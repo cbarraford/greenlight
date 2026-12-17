@@ -729,4 +729,162 @@ func runPerfOfflineUnitTests(check: (String, Bool) -> Void) {
                 && !suggestDue(tried, key: "k1", now: t0.addingTimeInterval(suggestRetrySecs - 1))
                 && suggestDue(tried, key: "k1", now: t0.addingTimeInterval(suggestRetrySecs)))
     }
+    // 11. LocalTmux: binary resolution, shlex tokenization, direct-tmux argv, live server options-once & deaf guard (#201)
+    do {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("gl-localtmux-\(UUID().uuidString)")
+        try? FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        // Binary resolution skips non-executable files & directories and finds the first executable `tmux` on PATH
+        let d1 = tmp.appendingPathComponent("d1"), d2 = tmp.appendingPathComponent("d2")
+        try? FileManager.default.createDirectory(at: d1.appendingPathComponent("tmux"), withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(at: d2, withIntermediateDirectories: true)
+        let fakeBin = d2.appendingPathComponent("tmux")
+        try? "#!/bin/sh\n".write(to: fakeBin, atomically: true, encoding: .utf8)
+        chmod(fakeBin.path, 0o755)
+        let found = LocalTmux.findBinary(env: ["PATH": "\(d1.path):\(d2.path)"])
+        check("perf: LocalTmux.findBinary skips directories and resolves executable tmux on PATH", found == fakeBin.path)
+
+        // shlexSplit + splitTmuxCommands parses every App.tmuxOpts + paneRecorderHooks entry cleanly
+        let allCmds = App.tmuxOpts + App.paneRecorderHooks(for: "local")
+        let splitToks = LocalTmux.splitTmuxCommands(allCmds)
+        let semiCount = splitToks.filter { $0 == ";" }.count
+        check("perf: LocalTmux.splitTmuxCommands tokenizes all App.tmuxOpts and paneRecorderHooks",
+              semiCount == allCmds.count && splitToks.contains("allow-passthrough") && splitToks.contains("mode-style"))
+
+        // directSessionArgs execs tmux directly (no /bin/sh, no repeated opts) with tmux 3.7 cwd resilience
+        let dirWithQuote = "/tmp/o'brien/ws"
+        let dArgs = LocalTmux.directSessionArgs(socket: "gl-sock", session: "mc-abc123", cwd: dirWithQuote, shell: "/bin/zsh")
+        let hasDirectFlags = dArgs.prefix(7) == ["-L", "gl-sock", "-f", "/dev/null", "new-session", "-A", "-s"]
+            && dArgs.contains("GREENLIGHT_SESSION=mc-abc123")
+            && dArgs.contains("GREENLIGHT_TMUX_SOCKET=gl-sock")
+            && !dArgs.contains("start-server") && !dArgs.contains("status")
+            && (dArgs.last?.contains("cd '/tmp/o'\\''brien/ws'") == true)
+            && (dArgs.last?.contains("exec '/bin/zsh' -l") == true)
+        check("perf: LocalTmux.directSessionArgs builds direct tmux argv without shell wrapper or repeated server opts", hasDirectFlags)
+
+        // Pty.ptyEnv unsets TMUX so direct tmux execs never fail when Greenlight starts inside tmux
+        let envCheck = Pty.ptyEnv()["TMUX"] == nil
+        check("perf: Pty.ptyEnv unsets TMUX for direct tmux exec", envCheck)
+
+        // Deaf server guard: ensure script exiting 3 marks server deaf and starts no tmux server
+        let deafScript = tmp.appendingPathComponent("deaf_ensure.py")
+        try? "import sys\nsys.exit(3)\n".write(to: deafScript, atomically: true, encoding: .utf8)
+        let pyBin = ["/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/usr/bin/python3"].first { FileManager.default.fileExists(atPath: $0) }
+        if let realTmux = LocalTmux.findBinary(), let pyBin {
+            let deafSock = "gl-deaf-test-\(getpid())"
+            let ltDeaf = LocalTmux()
+            let sigDeaf = LocalTmux.optsSignature(socket: deafSock, opts: ["set -g status off"], hooks: [])
+            let okDeaf = ltDeaf.warmSync(socket: deafSock, opts: ["set -g status off"], hooks: [], sig: sigDeaf,
+                                         ensureScript: deafScript.path, pyBin: pyBin, greenlightHome: tmp.path)
+            let serverCheck = LocalTmux.runWithTimeout(exe: realTmux, args: ["-L", deafSock, "list-sessions"], env: Pty.ptyEnv(), timeout: 3)
+            check("perf: LocalTmux refuses to start tmux when ensure exits 3 (deaf server)",
+                  !okDeaf && ltDeaf.isDeaf && ltDeaf.fastPathBinary(socket: deafSock, optsSig: sigDeaf) == nil && serverCheck.rc != 0)
+
+            // Live scratch tmux server: warmSync configures options once onto a running server, hits fastPath while alive, invalidates on server exit
+            let liveSock = "gl-live-test-\(getpid())"
+            let ltLive = LocalTmux()
+            let opts = App.tmuxOpts
+            let sigLive = LocalTmux.optsSignature(socket: liveSock, opts: opts, hooks: [])
+            // Empty socket: warmSync resolves tmux binary without leaving an empty server behind
+            let coldOk = ltLive.warmSync(socket: liveSock, opts: opts, hooks: [], sig: sigLive,
+                                         ensureScript: nil, pyBin: nil, greenlightHome: tmp.path)
+            let coldCheck = LocalTmux.runWithTimeout(exe: realTmux, args: ["-L", liveSock, "list-panes", "-a"], env: Pty.ptyEnv(), timeout: 3)
+            // Start one real session, then warmSync applies App.tmuxOpts once onto the live server
+            _ = LocalTmux.runWithTimeout(exe: realTmux, args: ["-L", liveSock, "-f", "/dev/null", "new-session", "-d", "-s", "mc-seed", "/bin/sh"], env: Pty.ptyEnv(), timeout: 5)
+            let okLive = ltLive.warmSync(socket: liveSock, opts: opts, hooks: [], sig: sigLive,
+                                         ensureScript: nil, pyBin: nil, greenlightHome: tmp.path)
+            let hitBefore = ltLive.fastPathBinary(socket: liveSock, optsSig: sigLive)
+            let hitWrongSig = ltLive.fastPathBinary(socket: liveSock, optsSig: sigLive + "x")
+            let modeStyle = LocalTmux.runWithTimeout(exe: realTmux, args: ["-L", liveSock, "show-option", "-gv", "mode-style"], env: Pty.ptyEnv(), timeout: 3)
+            _ = LocalTmux.runWithTimeout(exe: realTmux, args: ["-L", liveSock, "kill-server"], env: Pty.ptyEnv(), timeout: 3)
+            var hitAfterKill = ltLive.fastPathBinary(socket: liveSock, optsSig: sigLive)
+            let killDeadline = Date().addingTimeInterval(2.0)
+            while hitAfterKill != nil && Date() < killDeadline {
+                usleep(20_000)
+                hitAfterKill = ltLive.fastPathBinary(socket: liveSock, optsSig: sigLive)
+            }
+            check("perf: LocalTmux resolves binary without leaving empty server, configures live tmux opts once, and invalidates on exit",
+                  !coldOk && ltLive.resolvedBinaryIfHealthy() == realTmux && coldCheck.rc != 0
+                    && okLive && hitBefore == realTmux && hitWrongSig == nil
+                    && modeStyle.stdout.contains("reverse") && hitAfterKill == nil)
+        }
+    }
+    // 12. TermMetadataCache & sshHostsCached: off-main-thread cache + theme-file invalidation (#201)
+    do {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("gl-termmeta-\(UUID().uuidString)")
+        let gDir = tmp.appendingPathComponent(".config/ghostty")
+        let tDir = gDir.appendingPathComponent("themes")
+        try? FileManager.default.createDirectory(at: tDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let themeFile = tDir.appendingPathComponent("MyTheme")
+        let cfgFile = gDir.appendingPathComponent("config")
+        try? "background = #112233\nforeground = #ddeeff\n".write(to: themeFile, atomically: true, encoding: .utf8)
+        try? "theme = MyTheme\nfont-family = Menlo\n".write(to: cfgFile, atomically: true, encoding: .utf8)
+
+        let cache = TermMetadataCache()
+        let first = cache.cachedGhosttyLook(home: tmp.path)
+        let firstOk = first["background"] == "#112233" && first["foreground"] == "#ddeeff" && first["font"] == "Menlo"
+
+        // Mutate ONLY the referenced theme file (not config) and refresh off-main-thread
+        usleep(20_000)
+        try? "background = #445566\nforeground = #ffffff\n".write(to: themeFile, atomically: true, encoding: .utf8)
+        let sem = DispatchSemaphore(value: 0)
+        final class LookBox: @unchecked Sendable { var val: [String: String]? }
+        let updated = LookBox()
+        cache.refreshGhosttyLookAsync(home: tmp.path) { val in
+            updated.val = val
+            sem.signal()
+        }
+        _ = sem.wait(timeout: .now() + 3)
+        let after = cache.cachedGhosttyLook(home: tmp.path)
+        check("perf: TermMetadataCache caches Ghostty look off-main-thread and refreshes when theme file changes",
+              firstOk && updated.val?["background"] == "#445566" && after["background"] == "#445566")
+
+        // sshHostsCached returns warmed hosts without touching disk, and warmSshHostsAsync picks up changes
+        let sshCfg = tmp.appendingPathComponent("ssh_config")
+        try? "Host alpha\n  HostName 10.0.0.1\n".write(to: sshCfg, atomically: true, encoding: .utf8)
+        invalidateSshHostsCache()
+        let h1 = sshHostsCached(configPath: sshCfg.path)
+        try? "Host alpha\nHost beta\n".write(to: sshCfg, atomically: true, encoding: .utf8)
+        let cachedBeforeRefresh = sshHostsCached(configPath: sshCfg.path)
+        let sem2 = DispatchSemaphore(value: 0)
+        final class HostsBox: @unchecked Sendable { var val: [String]? }
+        let refreshedHosts = HostsBox()
+        warmSshHostsAsync(configPath: sshCfg.path) { hosts in
+            refreshedHosts.val = hosts
+            sem2.signal()
+        }
+        _ = sem2.wait(timeout: .now() + 3)
+        let h2 = sshHostsCached(configPath: sshCfg.path)
+        invalidateSshHostsCache()
+        check("perf: sshHostsCached serves cached hosts without disk I/O and warmSshHostsAsync refreshes off-main-thread",
+              h1 == ["alpha"] && cachedBeforeRefresh == ["alpha"] && refreshedHosts.val == ["alpha", "beta"] && h2 == ["alpha", "beta"])
+    }
+    // 13. PreopenedPane: active tab leaf extraction & bounded output buffering (#201 Tier 3)
+    do {
+        let saved: [String: Any] = [
+            "cur": 1,
+            "tabs": [
+                ["ws": "/w/zero", "tree": ["s": "mc-zero0000"]],
+                ["ws": "/w/one", "tree": ["col": false, "kids": [["s": "mc-first001"], ["s": "mc-second02"]]]],
+            ],
+        ]
+        let pick = PreopenedPane.firstSavedPane(from: saved)
+        let resumeSaved: [String: Any] = [
+            "cur": 0,
+            "tabs": [["ws": "/w/r", "tree": ["s": "mc-res0001", "agent": "claude"]]],
+        ]
+        let skipResume = PreopenedPane.firstSavedPane(from: resumeSaved)
+        let pre = PreopenedPane(wid: 0, session: "mc-first001", ws: "/w/one", cols: 80, rows: 24, via: "preopen_tmux", pty: Pty())
+        let c1 = pre.appendChunk(LocalTmux.tmuxMarkBase64, realOutput: false)
+        let c2 = pre.appendChunk("aGVsbG8=", realOutput: true)
+        let beforeOverflow = pre.chunks.count == 2 && pre.gotRealOutput && !pre.overflowed
+        let huge = String(repeating: "A", count: PreopenedPane.maxBufferBytes + 16)
+        let c3 = pre.appendChunk(huge, realOutput: true)
+        check("perf: PreopenedPane extracts st.cur first leaf, skips resume panes, and enforces bounded buffer",
+              pick?.session == "mc-first001" && pick?.ws == "/w/one" && skipResume == nil
+                && c1 && c2 && beforeOverflow && !c3 && pre.overflowed && pre.chunks.isEmpty)
+    }
 }

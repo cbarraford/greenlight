@@ -1177,3 +1177,153 @@ def test_large_paste_paused_reader_and_overflow(monkeypatch):
         bridge._flush_pane_write(pane)
     assert not pane.write_buf
     assert written == paste + b"x" + paste
+
+
+@pytest.mark.skipif(shutil.which("tmux") is None, reason="no tmux")
+def test_term_bridge_configures_tmux_opts_once_per_server_pid(tmp_path):
+    """#201: StandbyPool.ensure_opts_prefix leaves cold sockets untouched (returns inline prefix),
+    configures server-global tmux opts once per live server PID, skips repeating opts on subsequent panes,
+    and re-applies if opts change or the server restarts."""
+    sock = f"gl-tb-opts-once-{os.getpid()}"
+    tmux_bin = shutil.which("tmux")
+    env = term_bridge.build_env({"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "SHELL": "/bin/sh"})
+    pool = term_bridge.StandbyPool(tmux_bin, sock, env)
+    pool.set_opts(["set -g status off", "set -g mouse on"], [])
+    try:
+        # Cold socket (0 sessions): returns inline start-server + opts prefix without leaving an empty server behind
+        cold_prefix = pool.ensure_opts_prefix()
+        assert cold_prefix[0] == "start-server" and "mouse" in cold_prefix
+        assert pool._opts_server_pid is None
+
+        # Start one real session; now ensure_opts_prefix configures server once and returns []
+        subprocess.run([tmux_bin, "-L", sock, "-f", "/dev/null", "new-session", "-d", "-s", "mc-seed", "/bin/sh"], check=True, timeout=5)
+        prefix1 = pool.ensure_opts_prefix()
+        assert prefix1 == []
+        pid1 = pool._opts_server_pid
+        assert pid1 and pid1 > 0
+        out = subprocess.run([tmux_bin, "-L", sock, "show-option", "-gv", "mouse"], capture_output=True, text=True, timeout=5)
+        assert out.stdout.strip() == "on"
+
+        # Second call reuses the live PID/inode cache without re-running start-server/opts
+        prefix2 = pool.ensure_opts_prefix()
+        assert prefix2 == [] and pool._opts_server_pid == pid1
+
+        # Changing options invalidates cache and applies the new option
+        pool.set_opts(["set -g status off", "set -g mouse off"], [])
+        assert pool._opts_server_pid is None
+        assert pool.ensure_opts_prefix() == []
+        out2 = subprocess.run([tmux_bin, "-L", sock, "show-option", "-gv", "mouse"], capture_output=True, text=True, timeout=5)
+        assert out2.stdout.strip() == "off"
+
+        # Killing the server invalidates the live PID check so the next cold pane falls back to inline prefix
+        subprocess.run([tmux_bin, "-L", sock, "kill-server"], capture_output=True, timeout=5)
+        deadline = time.monotonic() + 2.0
+        while pool._opts_live() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert pool._opts_live() is False
+        assert pool.ensure_opts_prefix()[0] == "start-server"
+
+        # Restart with a live session: new server PID is configured once and OSC 6973 FRESH_MARK stays in sync
+        subprocess.run([tmux_bin, "-L", sock, "-f", "/dev/null", "new-session", "-d", "-s", "mc-seed2", "/bin/sh"], check=True, timeout=5)
+        assert pool.ensure_opts_prefix() == []
+        assert pool._opts_server_pid and pool._opts_server_pid != pid1
+
+        bridge = object.__new__(term_bridge.TermBridge)
+        bridge.tmux_bin = tmux_bin
+        bridge.socket = sock
+        bridge.env = env
+        bridge.pool = pool
+        bridge.tmux_mark = term_bridge.DEFAULT_TMUX_MARK
+        bridge.run_mark = term_bridge.DEFAULT_RUN_MARK
+        bridge.fresh_mark = term_bridge.DEFAULT_FRESH_MARK
+        argv_fresh, _, marks_fresh, _ = bridge._build_launch_argv("mc-fresh-1", str(tmp_path), "")
+        assert "start-server" not in argv_fresh
+        assert term_bridge.DEFAULT_TMUX_MARK.encode() in marks_fresh[0]
+        assert term_bridge.DEFAULT_FRESH_MARK.encode() in marks_fresh[0]
+        subprocess.run([tmux_bin, "-L", sock, "new-session", "-d", "-s", "mc-fresh-1", "/bin/sh"], check=True, timeout=5)
+        _, _, marks_live, _ = bridge._build_launch_argv("mc-fresh-1", str(tmp_path), "")
+        assert term_bridge.DEFAULT_TMUX_MARK.encode() in marks_live[0]
+        assert term_bridge.DEFAULT_FRESH_MARK.encode() not in marks_live[0]
+    finally:
+        subprocess.run([tmux_bin, "-L", sock, "kill-server"], capture_output=True, timeout=5)
+
+
+def test_ensure_opts_prefix_edge_cases(tmp_path, monkeypatch):
+    # No tmux binary: falls back to inline prefix; empty opts_argv returns []
+    pool_none = term_bridge.StandbyPool(None, "gl-none", {})
+    pool_none.set_opts(["set -g status off"], [])
+    assert pool_none.ensure_opts_prefix()[0] == "start-server"
+    pool_empty = term_bridge.StandbyPool("/usr/bin/tmux", "gl-empty", {})
+    assert pool_empty.ensure_opts_prefix() == []
+
+    # Inode mismatch invalidates live cache
+    sock_file = tmp_path / "sock"
+    sock_file.write_text("x")
+    pool = term_bridge.StandbyPool("/usr/bin/tmux", "gl-edge", {})
+    pool.set_opts(["set -g status off"], [])
+    pool._opts_server_pid = os.getpid()
+    pool._opts_socket_path = str(sock_file)
+    pool._opts_socket_ino = sock_file.stat().st_ino + 1
+    assert pool._opts_live() is False and pool._opts_server_pid is None
+
+    # Probe timeout kills proc and falls back to inline prefix
+    killed = []
+
+    class HangProbe:
+        returncode = None
+
+        def communicate(self, timeout=None):
+            raise subprocess.TimeoutExpired(["tmux"], timeout or 1)
+
+        def kill(self):
+            killed.append("probe")
+
+        def wait(self, timeout=None):
+            return -9
+
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **k: HangProbe())
+    assert pool.ensure_opts_prefix()[0] == "start-server" and killed == ["probe"]
+
+    # Apply timeout kills apply_proc and falls back to inline prefix
+    calls = {"n": 0}
+
+    class OkProbe:
+        returncode = 0
+
+        def communicate(self, timeout=None):
+            return f"{os.getpid()}\t{sock_file}\n".encode(), b""
+
+    class HangApply:
+        returncode = None
+
+        def wait(self, timeout=None):
+            if self.returncode is None:
+                self.returncode = -9
+                raise subprocess.TimeoutExpired(["tmux"], timeout or 1)
+            return -9
+
+        def kill(self):
+            killed.append("apply")
+
+    def fake_popen(*a, **k):
+        calls["n"] += 1
+        return OkProbe() if calls["n"] == 1 else HangApply()
+
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+    assert pool.ensure_opts_prefix()[0] == "start-server" and killed == ["probe", "apply"]
+
+    # OSError falls back cleanly
+    def fail_popen(*a, **k):
+        raise OSError("boom")
+
+    monkeypatch.setattr(subprocess, "Popen", fail_popen)
+    assert pool.ensure_opts_prefix()[0] == "start-server"
+
+    # Config fresh_mark override
+    bridge = object.__new__(term_bridge.TermBridge)
+    bridge.pool = pool
+    bridge.tmux_mark = term_bridge.DEFAULT_TMUX_MARK
+    bridge.run_mark = term_bridge.DEFAULT_RUN_MARK
+    bridge.fresh_mark = term_bridge.DEFAULT_FRESH_MARK
+    bridge._handle_config({"tmux_opts": ["set -g status off"], "hooks": [], "fresh_mark": "FM"})
+    assert bridge.fresh_mark == "FM"

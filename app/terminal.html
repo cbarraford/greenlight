@@ -1031,10 +1031,11 @@ const GLDiff = (() => {
 // page → app: open/in/size/close (by pane id; open carries the tmux session and workspace), turn (a pane's session: how its agent's turn ended), name (a tab's recent output → a short name), save, trees, tree (op, path; cfg writes a repo's .greenlight.json), hide, rescan (a greenlight scan, the footer's ↻), settings (open them: {tab: "Projects"} for Edit projects…, or a repo's prompt), window (open one: {only: project ids | null}), only (this window's projects, changed in place), look (prompt → term.looked(the model's reply)), band (the strip's color for the title band), side (the sidebar opened or closed: the app shows the orb up to Greenlight Center only while it's open)
 const q = new URLSearchParams(location.search), post = m => webkit.messageHandlers.term.postMessage(m);
 // look: the app's theme with your Ghostty config's theme + colors + font over it (ghostty-web ITheme keys, plus font/size)
-const look = JSON.parse(q.get("look") || "{}"), {font, size, mode: mode0, lightBg: _lb, lightFg: _lf, optAlt, ...colors} = look, root = document.documentElement.style;
+const look = JSON.parse(q.get("look") || "{}"), {font, size, mode: mode0, lightBg: _lb, lightFg: _lf, optAlt: optAlt0, ...colors} = look, root = document.documentElement.style;
 // the window bar's Auto/Light/Dark (term.mode): the chrome follows it; the terminal screen keeps its own colors, always
-let mode = mode0;  // the app's lightBg/lightFg are retired: the tokens draw the light chrome
-const own = !colors.background, sys = matchMedia("(prefers-color-scheme: light)"), base = {...colors};  // own: no app/Ghostty background, so the page follows macOS live
+let mode = mode0, optAlt = optAlt0, standbyMode = q.get("standby") === "1";  // the app's lightBg/lightFg are retired: the tokens draw the light chrome
+let own = !colors.background;
+const sys = matchMedia("(prefers-color-scheme: light)"), base = {...colors};  // own: no app/Ghostty background, so the page follows macOS live
 /* drift-ok:start terminal ANSI 16-color palette */
 const LIGHT = {black: "#24292F", red: "#CF222E", green: "#116329", yellow: "#7D4E00", blue: "#0550AE", magenta: "#8250DF", cyan: "#1B7C83", white: "#6E7781",
   brightBlack: "#57606A", brightRed: "#A40E26", brightGreen: "#1A7F37", brightYellow: "#633C01", brightBlue: "#0969DA", brightMagenta: "#A475F9", brightCyan: "#3192AA", brightWhite: "#8C959F"};
@@ -1053,7 +1054,19 @@ function paint(){
   // a look (Colors, Local Lights) sets the skin keys over the tokens; whatever it doesn't set goes back to them
   const wear = preview || worn();
   for (const k in SKIN) if (k in wear) root.setProperty("--" + k, wear[k]); else root.removeProperty("--" + k);  // CSS only: the terminals draw from the JS theme
-  requestAnimationFrame(() => { footFitW = -1; post({cmd: "band", color: getComputedStyle($("bar")).backgroundColor}) });  // the app paints the title band to match
+  if (!standbyMode) requestAnimationFrame(() => { footFitW = -1; post({cmd: "band", color: getComputedStyle($("bar")).backgroundColor}) });  // the app paints the title band to match
+}
+function applyLook(l){
+  if (!l || typeof l !== "object") return;
+  const {font: nf, size: ns, mode: nm, lightBg: _nlb, lightFg: _nlf, optAlt: noa, ...ncolors} = l;
+  for (const k in base) delete base[k];
+  Object.assign(base, ncolors);
+  own = !base.background;
+  if (nm !== undefined) mode = nm;
+  if (noa !== undefined) optAlt = noa;
+  if (typeof nf === "string" && /^[\w .+-]{1,60}$/.test(nf)) FONT = nf;
+  if (!store("termSize") && +ns) px = +ns;
+  paint();
 }
 // a window's look: your prompt → CSS variables over the chrome (sidebar, strip, menus), never the terminals; undo walks back
 const SKIN = {strip: "sidebar and tab strip background", fg: "chrome text", dim: "secondary text", hair: "lines, borders and hover", accent: "buttons and selection",
@@ -1583,7 +1596,7 @@ function reconnect(p, manual){
   p.aliveT = setTimeout(() => { if (panes.has(p.id) && !p.dead) p.reconnN = 0 }, 5000);  // stable connection resets backoff (not ssh stderr)
   post(openMsg(p));
 }
-function openMsg(p){ return {cmd: "open", id: p.id, session: p.session, ws: p.tab.ws, cols: p.t.cols, rows: p.t.rows, ...p.run ? {run: p.run} : {}} }
+function openMsg(p){ return {cmd: "open", id: p.id, session: p.session, ws: p.tab.ws, cols: p.t.cols, rows: p.t.rows, ...p.run ? {run: p.run} : {}, ...(p.attaching || p.restoredResume) ? {checkFresh: true} : {}} }
 // a new shell (⌘T, ⌘D, the + and split buttons, the menus, the palette) in the workspace you're in starts in the folder its pane
 // is in now (the host asks tmux for that session's pane_current_path; none, or another host: the workspace's own folder, as before).
 // Another workspace's tab, an agent's command or an attach to a running session starts where it always has.
@@ -2925,7 +2938,7 @@ function drawNext(nx = $("card").querySelector(".nx")){
 const infoPending = new Map();
 const facts = new Map();  // path → dash.py tree info, so the next open starts from the last answer
 const dfn = o => o && (o.added || o.removed) ? `+${o.added | 0} −${o.removed | 0}` : "";  // the card's Diff button: branch plus uncommitted, in lines
-const EDITOR = q.get("editor") || "Editor";  // the app's pick: Zed, Cursor or VS Code
+let EDITOR = q.get("editor") || "Editor";  // the app's pick: Zed, Cursor or VS Code
 const DLG_KEYS = "button:not(:disabled), textarea:not(:disabled), input:not(:disabled), select:not(:disabled), summary";  // what Tab reaches in a dialog
 let dlgClose = null, dlgAt = null;  // closes/resolves the active #dlg modal before another replaces it; dlgAt: the control in it that last had focus
 $("dlg").addEventListener("focusin", e => dlgAt = e.target);
@@ -3339,9 +3352,9 @@ const wsHost = w => w && w.nativeHost !== false ? (w._runHost || (w.ade ? HOST :
 // the Hosts rows: "" is GREENLIGHT_HOST's home (where workspaces live), "@name" another host's home (~/.ssh/config, from the app)
 const hostOf = ws => ws?.[0] === "@" ? ws.slice(1) : HOST;
 let uses = {};  // how many shells each Hosts row has opened: the Hosts sort
-const HAS_HOSTS_PARAM = q.has("hosts");
-const HOMES = ["", ...(HOST !== "local" ? ["@local"] : []), ...JSON.parse(q.get("hosts") || "[]").filter(h => h !== HOST).map(h => "@" + h)];
-const KNOWN_HOSTS = new Set([...HOMES, "@" + HOST, "@local"]);
+let HAS_HOSTS_PARAM = q.has("hosts");
+let HOMES = ["", ...(HOST !== "local" ? ["@local"] : []), ...JSON.parse(q.get("hosts") || "[]").filter(h => h !== HOST).map(h => "@" + h)];
+let KNOWN_HOSTS = new Set([...HOMES, "@" + HOST, "@local"]);
 let LOCALNAME = q.get("localname") || "Local";  // this Mac: its hostname unless renamed (Settings › Terminal › Hosts, or Rename here)
 const wsName = ws => !ws || ws[0] === "@" ? (hostOf(ws) === "local" ? LOCALNAME : hostOf(ws)) : wsInfo(ws)?.name || ws.split("/").pop();
 const LOCAL = HOST === "local" ? "" : "@local";
@@ -4273,7 +4286,7 @@ function toggleSide(cut){
   const b = document.body, s = $("side"), st = $("stage"), sw = st.offsetWidth, from = sliding && getComputedStyle(s).marginLeft;  // a re-toggle mid-slide turns back from where it is
   clearTimeout(slideTimer); slideTimer = 0; sliding?.cancel(); sliding = null;
   umClose(); fsClose();
-  const open = !b.classList.toggle("noside"); post({cmd: "side", open}); render();
+  const open = !b.classList.toggle("noside"); post({cmd: "side", open, ...booting ? {boot: true} : {}}); render();
   const end = () => { clearTimeout(slideTimer); slideTimer = 0; sliding = null; b.classList.remove("sliding"); st.style.width = ""; basementFit(); setTimeout(() => cur && paneOf(cur).forEach(p => p.fit.fit()), 0) };
   if (cut || !(slide > 0) || matchMedia("(prefers-reduced-motion: reduce)").matches) return end();
   b.classList.add("sliding"); st.style.width = sw + "px";
@@ -5896,9 +5909,22 @@ window.term = {
   restore,
   bootstrap: cfg => {
     if (!cfg || typeof cfg !== "object") return;
+    standbyMode = false;
     booting = true; bootDirty = false;
     try {
       const step = (name, fn) => { try { fn(); } catch (e) { console.error("term.bootstrap " + name + ":", e); } };
+      if (typeof cfg.main === "boolean") MAIN = cfg.main;
+      if (typeof cfg.editor === "string") EDITOR = cfg.editor || "Editor";
+      if (typeof cfg.localname === "string") LOCALNAME = cfg.localname || "Local";
+      if (Array.isArray(cfg.hosts)) {
+        HAS_HOSTS_PARAM = true;
+        HOMES = ["", ...(HOST !== "local" ? ["@local"] : []), ...cfg.hosts.filter(h => typeof h === "string" && h !== HOST).map(h => "@" + h)];
+        KNOWN_HOSTS = new Set([...HOMES, "@" + HOST, "@local"]);
+      }
+      if ("only" in cfg) ONLY = Array.isArray(cfg.only) && cfg.only.length ? cfg.only : null;
+      if (cfg.look) step("look", () => applyLook(cfg.look));
+      if ("accent" in cfg) step("accent", () => window.term.accent(cfg.accent));
+      if ("font" in cfg) step("font", () => window.term.font(cfg.font));
       if ("asked" in cfg) step("asked", () => window.term.asked(cfg.asked));
       step("projects", () => window.term.projects(cfg.projects ?? null));
       if ("slide" in cfg) step("slide", () => window.term.slide(cfg.slide));
@@ -5967,7 +5993,8 @@ window.term = {
 // The main window runs it once per workspace, job and head commit, in a tab of its own that doesn't take focus; one job per workspace,
 // none beside a tab already on that job. The tab closes once its job is gone from the moves and Claude is idle; idle with nothing pushed: it needs you.
 // Never in a dev copy (?dev=<workspace>): it's a branch's page and Python under test, and Greenlight is already running these.
-const MAIN = q.get("main") === "1", DEV = q.get("dev") || "", autoMerge = new Set();
+let MAIN = q.get("main") === "1";
+const DEV = q.get("dev") || "", autoMerge = new Set();
 let autoDone = [];  // "path|kind|sha" tried; saved with the layout
 const AUTO_NAME = {ci: () => "Fix CI", conflicts: () => "Fix conflicts", review: () => "Review", threads: x => `Resolve ${x.n} thread${x.n > 1 ? "s" : ""}`};
 const tabBusy = t => paneOf(t).some(p => Date.now() - (p.out || 0) < 5000);  // output in the last 5s: Claude Code's TUI animates its spinner while it works, tool calls included, and goes quiet when idle (its title doesn't change). ponytail: a pane tailing a log reads busy
@@ -6000,6 +6027,20 @@ function autoRun(){
     } finally { hist.nav = false }
   }
 }
-// ready → the app answers with term.restore(saved layout or null)
-addEventListener("DOMContentLoaded", async () => { await GhosttyWeb.init(); ready = true; post({cmd: "ready"}) });  // ghostty-web.js is deferred: it runs just before this
+// Decode ghostty-web's embedded data:application/wasm;base64,... directly without a WebKit fetch() round trip (issue 201).
+async function initGhosttyFast(){
+  const origFetch = window.fetch;
+  window.fetch = function(u, ...rest){
+    const s = typeof u === "string" ? u : u?.href || String(u);
+    if (s.startsWith("data:application/wasm;base64,")) {
+      const raw = atob(s.slice(29)), bytes = new Uint8Array(raw.length);
+      for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+      return Promise.resolve({ok: true, status: 200, statusText: "OK", arrayBuffer: () => Promise.resolve(bytes.buffer)});
+    }
+    return origFetch.call(this, u, ...rest);
+  };
+  try { await GhosttyWeb.init() } finally { window.fetch = origFetch }
+}
+// ready → the app answers with term.bootstrap(payload)
+addEventListener("DOMContentLoaded", async () => { await initGhosttyFast(); ready = true; post({cmd: "ready"}) });  // ghostty-web.js is deferred: it runs just before this
 </script></body></html>

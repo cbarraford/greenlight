@@ -61,6 +61,7 @@ WARM_DEADLINE = 15.0  # secs a standby's start-server/new-session client may run
 WARM_PID_RE = re.compile(r"^gl-warm-(\d+)-[0-9a-f]+\Z")
 DEFAULT_TMUX_MARK = "\x1b]6973;greenlight-tmux\x07"
 DEFAULT_RUN_MARK = "\x1b]6973;greenlight-run\x07"
+DEFAULT_FRESH_MARK = "\x1b]6973;greenlight-fresh\x07"
 NON_POSIX_SHELLS = frozenset({"fish", "csh", "tcsh", "nu", "xonsh"})
 MAX_IN_BUF = 4 * 1024 * 1024
 # Leave room for another paste or keys while a reader is paused. Each frame
@@ -258,9 +259,95 @@ class StandbyPool:
         self._retired_at: dict[subprocess.Popen[bytes], float] = {}
         self._pending_kills: list[tuple[subprocess.Popen[bytes], str, float]] = []
         self._swept = False
+        self._opts_server_pid: int | None = None
+        self._opts_socket_path: str = ""
+        self._opts_socket_ino: int | None = None
 
     def set_opts(self, tmux_opts: list[str], hooks: list[str]) -> None:
-        self.opts_argv = _split_tmux_cmds([*tmux_opts, *hooks])
+        new_argv = _split_tmux_cmds([*tmux_opts, *hooks])
+        if new_argv != self.opts_argv:
+            self.opts_argv = new_argv
+            self._opts_server_pid = None
+            self._opts_socket_path = ""
+            self._opts_socket_ino = None
+
+    def _opts_live(self) -> bool:
+        if not self._opts_server_pid or not self._opts_socket_path or self._opts_socket_ino is None:
+            return False
+        try:
+            os.kill(self._opts_server_pid, 0)
+            st = os.stat(self._opts_socket_path)
+        except OSError:
+            self._opts_server_pid = None
+            self._opts_socket_path = ""
+            self._opts_socket_ino = None
+            return False
+        if st.st_ino != self._opts_socket_ino:
+            self._opts_server_pid = None
+            self._opts_socket_path = ""
+            self._opts_socket_ino = None
+            return False
+        return True
+
+    def ensure_opts_prefix(self) -> list[str]:
+        """Configure server-global tmux options/hooks once per live tmux server PID.
+        Returns `[]` when an already-running server has `opts_argv` applied (fast path),
+        or `["start-server", *opts_argv, ";"]` on a cold server with zero sessions (never
+        leaves an empty `exit-empty off` server behind, where `tmux list-panes -a` fails)."""
+        if not self.tmux_bin:
+            return ["start-server", *self.opts_argv, ";"]
+        if not self.opts_argv:
+            return []
+        if self._opts_live():
+            return []
+        proc: subprocess.Popen[bytes] | None = None
+        try:
+            # Probe whether a server with live sessions already exists (no start-server).
+            proc = subprocess.Popen(
+                [self.tmux_bin, "-L", self.socket, "display-message", "-p", "#{pid}\t#{socket_path}"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                env=self.env,
+                close_fds=True,
+            )
+            out_b, _ = proc.communicate(timeout=4.0)
+            if proc.returncode == 0:
+                parts = out_b.decode("utf-8", errors="replace").strip().split("\t", 1)
+                if len(parts) == 2 and parts[0].isdigit() and parts[1]:
+                    pid = int(parts[0])
+                    st = os.stat(parts[1])
+                    if pid > 0:
+                        # Apply server-global options once onto this live server.
+                        apply_proc = subprocess.Popen(
+                            [*self._base(), *self.opts_argv[1:]],
+                            stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            env=self.env,
+                            close_fds=True,
+                        )
+                        try:
+                            apply_proc.wait(timeout=5.0)
+                        except subprocess.TimeoutExpired:
+                            with contextlib.suppress(OSError):
+                                apply_proc.kill()
+                            with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                                apply_proc.wait(timeout=0.5)
+                        if apply_proc.returncode == 0:
+                            self._opts_server_pid = pid
+                            self._opts_socket_path = parts[1]
+                            self._opts_socket_ino = st.st_ino
+                            return []
+        except subprocess.TimeoutExpired:
+            if proc is not None:
+                with contextlib.suppress(OSError):
+                    proc.kill()  # SIGKILL: tmux client waiting on socket lock ignores SIGTERM
+                with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                    proc.wait(timeout=0.5)
+        except OSError:
+            pass
+        return ["start-server", *self.opts_argv, ";"]
 
     def set_size(self, cols: int, rows: int) -> None:
         self.last_size = (cols, rows)
@@ -474,9 +561,7 @@ class StandbyPool:
         cols, rows = self.last_size
         argv = [
             *self._base(),
-            "start-server",
-            *self.opts_argv,
-            ";",
+            *self.ensure_opts_prefix(),
             "new-session",
             "-d",
             "-s",
@@ -672,6 +757,7 @@ class TermBridge:
         self.pool = StandbyPool(self.tmux_bin, self.socket, self.env)
         self.tmux_mark = DEFAULT_TMUX_MARK
         self.run_mark = DEFAULT_RUN_MARK
+        self.fresh_mark = DEFAULT_FRESH_MARK
         self.in_fd = sys.stdin.fileno() if in_fd is None else in_fd
         self.out_fd = sys.stdout.fileno() if out_fd is None else out_fd
         self.wake_fd = wake_fd
@@ -813,8 +899,10 @@ class TermBridge:
             return [shell, "-l"], False, marks, None
 
         live = self.pool.has_session(session)
+        fresh_mark = getattr(self, "fresh_mark", DEFAULT_FRESH_MARK)
+        tmux_chunk = self.tmux_mark + ("" if live else fresh_mark)
         if not run and not live and self.pool.claim(cwd, session):
-            marks.append(self.tmux_mark.encode("utf-8", errors="replace"))
+            marks.append(tmux_chunk.encode("utf-8", errors="replace"))
             return [self.tmux_bin, "-L", self.socket, "attach-session", "-t", f"={session}"], True, marks, None
 
         if why := ensure_server(self.socket, self.tmux_bin, self.env):  # a plain shell that says why, never a 2nd server
@@ -833,9 +921,11 @@ class TermBridge:
                 tmp_file or "/dev/null/live",
             )
 
-        marks.append(self.tmux_mark.encode("utf-8", errors="replace"))
+        marks.append(tmux_chunk.encode("utf-8", errors="replace"))
         base = [self.tmux_bin, "-L", self.socket, "-f", "/dev/null"]
-        argv = [*base, "start-server", *self.pool.opts_argv, ";", "new-session", "-A", "-s", session, "-c", cwd]
+        prefix_fn = getattr(self.pool, "ensure_opts_prefix", None)
+        prefix = prefix_fn() if callable(prefix_fn) else ["start-server", *self.pool.opts_argv, ";"]
+        argv = [*base, *prefix, "new-session", "-A", "-s", session, "-c", cwd]
         argv.append(_in_dir(cwd, run_cmd or f"exec {shlex.quote(shell)} -l"))  # -A onto a live session: tmux ignores it
         return argv, False, marks, tmp_file
 
@@ -1021,6 +1111,9 @@ class TermBridge:
         run_mark = sanitize_text(msg.get("run_mark"))
         if run_mark:
             self.run_mark = run_mark
+        fresh_mark = sanitize_text(msg.get("fresh_mark"))
+        if fresh_mark:
+            self.fresh_mark = fresh_mark
 
     def _handle_message(self, msg: dict[str, Any]) -> None:
         op = msg.get("op")

@@ -19,6 +19,7 @@ final class Pty {
     static func ptyEnv() -> [String: String] {
         let home = NSHomeDirectory()
         var env = ProcessInfo.processInfo.environment
+        env.removeValue(forKey: "TMUX")  // a launch from inside tmux must not refuse to nest when execing tmux directly
         env["TERM"] = "xterm-256color"; env["COLORTERM"] = "truecolor"; env["TERM_PROGRAM"] = "Greenlight"
         let extra = ["\(home)/.local/bin", "/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin",
                      "/nix/var/nix/profiles/default/bin", "\(home)/.nix-profile/bin"]
@@ -587,7 +588,8 @@ final class TermBridgePool {
                             self.cooldown[b.host] = nil
                             Self.lifecycle("ready", key: b.host, bridge: b)
                             b.send(["op": "config", "tmux_opts": App.tmuxOpts, "hooks": App.paneRecorderHooks(for: b.host),
-                                    "tmux_mark": "\u{1b}]6973;greenlight-tmux\u{07}", "run_mark": "\u{1b}]6973;greenlight-run\u{07}"])
+                                    "tmux_mark": "\u{1b}]6973;greenlight-tmux\u{07}", "run_mark": "\u{1b}]6973;greenlight-run\u{07}",
+                                    "fresh_mark": "\u{1b}]6973;greenlight-fresh\u{07}"])
                             if let hint = self.lastWarm[b.host] { b.send(hint) }
                             b.send(["op": "metrics"])
                         case let .opened(id, warm):
@@ -875,6 +877,656 @@ final class TermFeedBatcher {
         let key = ObjectIdentifier(web)
         entries[key]?.work?.cancel()
         entries.removeValue(forKey: key)
+    }
+}
+
+/// Off-main-thread cache for `loadTerm` / `termTheme` metadata: Ghostty config (+ its resolved theme file)
+/// and the installed editor bundle (`NSWorkspace.urlForApplication`). MainActor reads never hit disk or
+/// LaunchServices once warmed; background refreshes re-check file stats and notify on changes.
+final class TermMetadataCache: @unchecked Sendable {
+    struct EditorInfo: Equatable, Sendable {
+        let bid: String
+        let url: URL
+        let name: String
+    }
+
+    struct StatTuple: Equatable {
+        let ino: UInt64
+        let mtimeSec: Int
+        let mtimeNsec: Int
+        let size: Int64
+    }
+
+    private let lock = NSLock()
+    private let q = DispatchQueue(label: "greenlight.termmeta", qos: .utility)
+
+    private var ghosttyLoaded = false
+    private var ghosttyHome = ""
+    private var ghosttyConfigSig = ""
+    private var ghosttyThemePath: String?
+    private var ghosttyThemeStat: StatTuple?
+    private var ghosttyVal: [String: String] = [:]
+    private var ghosttyRefreshing = false
+
+    private var editorLoaded = false
+    private var editorAt: Date = .distantPast
+    private var editorVal: EditorInfo?
+    private var editorRefreshing = false
+    static let editorTTL: TimeInterval = 60
+
+    private static func statTuple(_ path: String) -> StatTuple? {
+        guard let k = fileStatKey(path) else { return nil }
+        return StatTuple(ino: k.ino, mtimeSec: k.mtimeSec, mtimeNsec: k.mtimeNsec, size: k.size)
+    }
+
+    private static func ghosttyConfigPaths(home: String) -> [String] {
+        ["\(home)/.config/ghostty/config", "\(home)/Library/Application Support/com.mitchellh.ghostty/config"]
+    }
+
+    private static func ghosttyConfigSignature(home: String) -> String {
+        home + "|" + ghosttyConfigPaths(home: home).map { p in
+            if let k = fileStatKey(p) { return "\(k.ino):\(k.mtimeSec).\(k.mtimeNsec):\(k.size)" }
+            return "-"
+        }.joined(separator: "|")
+    }
+
+    /// Parses Ghostty config files plus the referenced theme file (pure, safe off MainActor).
+    static func parseGhosttyLook(home: String) -> (sig: String, themePath: String?, themeStat: StatTuple?, val: [String: String]) {
+        let paths = ghosttyConfigPaths(home: home)
+        let sig = ghosttyConfigSignature(home: home)
+        func lines(_ path: String) -> [(String, String)] {
+            ((try? String(contentsOfFile: path, encoding: .utf8)) ?? "").split(separator: "\n").compactMap { l in
+                let l = l.trimmingCharacters(in: .whitespaces)
+                guard !l.hasPrefix("#"), let eq = l.firstIndex(of: "=") else { return nil }
+                return (l[..<eq].trimmingCharacters(in: .whitespaces), l[l.index(after: eq)...].trimmingCharacters(in: .whitespaces))
+            }
+        }
+        let cfg = paths.flatMap(lines)
+        var all = cfg
+        var resolvedThemePath: String?
+        if var name = cfg.last(where: { $0.0 == "theme" })?.1 {
+            if name.contains(":") {  // light:A,dark:B
+                let parts = Dictionary(name.split(separator: ",").compactMap { p -> (String, String)? in
+                    let kv = p.split(separator: ":", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
+                    return kv.count == 2 ? (kv[0], kv[1]) : nil
+                }, uniquingKeysWith: { a, _ in a })
+                name = parts["dark"] ?? parts.values.first ?? name
+            }
+            let dirs = ["\(home)/.config/ghostty/themes", "/Applications/Ghostty.app/Contents/Resources/ghostty/themes"]
+            let file = dirs.lazy.compactMap { d in
+                let direct = "\(d)/\(name)"
+                if FileManager.default.fileExists(atPath: direct) { return direct }
+                return (try? FileManager.default.contentsOfDirectory(atPath: d))?.first { $0.lowercased() == name.lowercased() }.map { "\(d)/\($0)" }
+            }.first
+            resolvedThemePath = file
+            all = (file.map(lines) ?? []) + cfg  // the config's own lines win
+        }
+        let ansi = ["black", "red", "green", "yellow", "blue", "magenta", "cyan", "white"]
+        let keys = ["background": "background", "foreground": "foreground", "cursor-color": "cursor", "cursor-text": "cursorAccent",
+                    "selection-background": "selectionBackground", "selection-foreground": "selectionForeground",
+                    "font-family": "font", "font-size": "size", "macos-option-as-alt": "optAlt"]
+        var out = [String: String]()
+        for (k, v) in all {
+            if let key = keys[k] { out[key] = ["font", "size", "optAlt"].contains(key) ? v : (v.hasPrefix("#") ? v : "#" + v) }
+            else if k == "palette", let eq = v.firstIndex(of: "="), let n = Int(v[..<eq]), (0..<16).contains(n) {
+                let c = String(v[v.index(after: eq)...])
+                out[n < 8 ? ansi[n] : "bright" + ansi[n - 8].capitalized] = c.hasPrefix("#") ? c : "#" + c
+            }
+        }
+        let themeStat = resolvedThemePath.flatMap { statTuple($0) }
+        return (sig, resolvedThemePath, themeStat, out)
+    }
+
+    static func resolveEditorApp() -> EditorInfo? {
+        [("dev.zed.Zed", "Zed"), ("com.todesktop.230313mzl4w4u92", "Cursor"), ("com.microsoft.VSCode", "VS Code")].lazy
+            .compactMap { bid, name in
+                NSWorkspace.shared.urlForApplication(withBundleIdentifier: bid).map { EditorInfo(bid: bid, url: $0, name: name) }
+            }.first
+    }
+
+    /// Returns cached Ghostty look (pre-warmed off MainActor at startup). Re-checks only cheap stat()
+    /// keys so unchanged calls skip all file reads and theme-directory scans while external edits land immediately.
+    func cachedGhosttyLook(home: String) -> [String: String] {
+        let curSig = Self.ghosttyConfigSignature(home: home)
+        lock.lock()
+        if ghosttyLoaded && ghosttyHome == home && ghosttyConfigSig == curSig {
+            let tPath = ghosttyThemePath
+            let tStat = ghosttyThemeStat
+            let hit = ghosttyVal
+            lock.unlock()
+            if tPath.flatMap({ Self.statTuple($0) }) == tStat {
+                return hit
+            }
+        } else {
+            lock.unlock()
+        }
+        let parsed = Self.parseGhosttyLook(home: home)
+        lock.lock()
+        ghosttyLoaded = true
+        ghosttyHome = home
+        ghosttyConfigSig = parsed.sig
+        ghosttyThemePath = parsed.themePath
+        ghosttyThemeStat = parsed.themeStat
+        ghosttyVal = parsed.val
+        lock.unlock()
+        return parsed.val
+    }
+
+    /// Re-checks Ghostty config & theme file stats off the main thread; re-parses only when files changed.
+    func refreshGhosttyLookAsync(home: String, onChange: (@Sendable ([String: String]) -> Void)? = nil) {
+        lock.lock()
+        if ghosttyRefreshing { lock.unlock(); return }
+        ghosttyRefreshing = true
+        let prevLoaded = ghosttyLoaded && ghosttyHome == home
+        let prevSig = ghosttyConfigSig
+        let prevThemePath = ghosttyThemePath
+        let prevThemeStat = ghosttyThemeStat
+        let prevVal = ghosttyVal
+        lock.unlock()
+        q.async { [weak self] in
+            guard let self else { return }
+            let curSig = Self.ghosttyConfigSignature(home: home)
+            let curThemeStat = prevThemePath.flatMap { Self.statTuple($0) }
+            if prevLoaded && curSig == prevSig && curThemeStat == prevThemeStat {
+                self.lock.lock()
+                self.ghosttyRefreshing = false
+                self.lock.unlock()
+                return
+            }
+            let parsed = Self.parseGhosttyLook(home: home)
+            self.lock.lock()
+            self.ghosttyLoaded = true
+            self.ghosttyHome = home
+            self.ghosttyConfigSig = parsed.sig
+            self.ghosttyThemePath = parsed.themePath
+            self.ghosttyThemeStat = parsed.themeStat
+            self.ghosttyVal = parsed.val
+            self.ghosttyRefreshing = false
+            self.lock.unlock()
+            if let onChange, !prevLoaded || parsed.val != prevVal {
+                onChange(parsed.val)
+            }
+        }
+    }
+
+    /// Returns cached editor app without LaunchServices IPC on the calling thread once warmed;
+    /// triggers a background refresh when the 60s TTL elapses.
+    func cachedEditorApp() -> EditorInfo? {
+        lock.lock()
+        if editorLoaded {
+            let hit = editorVal
+            let stale = Date().timeIntervalSince(editorAt) >= Self.editorTTL
+            lock.unlock()
+            if stale { refreshEditorAppAsync() }
+            return hit
+        }
+        lock.unlock()
+        let found = Self.resolveEditorApp()
+        lock.lock()
+        editorLoaded = true
+        editorAt = Date()
+        editorVal = found
+        lock.unlock()
+        return found
+    }
+
+    /// Resolves the installed editor off the main thread.
+    func refreshEditorAppAsync(force: Bool = false, onChange: (@Sendable (EditorInfo?) -> Void)? = nil) {
+        lock.lock()
+        if editorRefreshing || (!force && editorLoaded && Date().timeIntervalSince(editorAt) < Self.editorTTL) {
+            lock.unlock()
+            return
+        }
+        editorRefreshing = true
+        let prevLoaded = editorLoaded
+        let prevVal = editorVal
+        lock.unlock()
+        q.async { [weak self] in
+            guard let self else { return }
+            let found = Self.resolveEditorApp()
+            self.lock.lock()
+            self.editorLoaded = true
+            self.editorAt = Date()
+            self.editorVal = found
+            self.editorRefreshing = false
+            self.lock.unlock()
+            if let onChange, !prevLoaded || found != prevVal {
+                onChange(found)
+            }
+        }
+    }
+
+    func invalidate() {
+        lock.lock()
+        ghosttyLoaded = false; ghosttyHome = ""; ghosttyConfigSig = ""; ghosttyThemePath = nil; ghosttyThemeStat = nil; ghosttyVal = [:]
+        editorLoaded = false; editorAt = .distantPast; editorVal = nil
+        lock.unlock()
+    }
+}
+
+/// Resolves the local `tmux` binary once off the main thread and configures server-global options/hooks once
+/// per live tmux server PID so localhost panes can exec `tmux` directly via `Pty.start` without spawning
+/// `/bin/sh`, re-running `tmux_server.py ensure`, or re-sending all `App.tmuxOpts` on every pane.
+final class LocalTmux: @unchecked Sendable {
+    static let tmuxMarkData = Data("\u{1b}]6973;greenlight-tmux\u{07}".utf8)
+    static let tmuxMarkBase64 = tmuxMarkData.base64EncodedString()
+
+    private let lock = NSLock()
+    private let q = DispatchQueue(label: "greenlight.localtmux", qos: .userInitiated)
+
+    private var binResolved = false
+    private var resolvedBin: String?
+    private var configuredSocket = ""
+    private var configuredOptsSig = ""
+    private var serverPid: pid_t = 0
+    private var socketPath = ""
+    private var socketIno: UInt64?
+    private var serverDeaf = false
+    private var warming = false
+
+    /// Resolves `tmux` from `env["PATH"]` (defaulting to `Pty.ptyEnv()`). Pure and thread-safe.
+    static func findBinary(env: [String: String] = Pty.ptyEnv()) -> String? {
+        let pathStr = env["PATH"] ?? ""
+        let fm = FileManager.default
+        for rawDir in pathStr.split(separator: ":") {
+            let dir = String(rawDir)
+            guard !dir.isEmpty else { continue }
+            let cand = dir.hasSuffix("/") ? "\(dir)tmux" : "\(dir)/tmux"
+            var isDir: ObjCBool = false
+            if fm.fileExists(atPath: cand, isDirectory: &isDir), !isDir.boolValue, fm.isExecutableFile(atPath: cand) {
+                return cand
+            }
+        }
+        return nil
+    }
+
+    /// POSIX shell tokenization matching Python `shlex.split` for `App.tmuxOpts` and `App.paneRecorderHooks`.
+    static func shlexSplit(_ input: String) -> [String]? {
+        var tokens = [String]()
+        var cur = ""
+        var inToken = false
+        var inSingle = false
+        var inDouble = false
+        var escaped = false
+        for ch in input {
+            if escaped {
+                if inDouble && ch != "\"" && ch != "\\" && ch != "$" && ch != "`" {
+                    cur.append("\\")
+                }
+                cur.append(ch)
+                escaped = false
+                inToken = true
+                continue
+            }
+            if inSingle {
+                if ch == "'" { inSingle = false } else { cur.append(ch) }
+                continue
+            }
+            if inDouble {
+                if ch == "\\" { escaped = true }
+                else if ch == "\"" { inDouble = false }
+                else { cur.append(ch) }
+                continue
+            }
+            if ch == "\\" { escaped = true; inToken = true }
+            else if ch == "'" { inSingle = true; inToken = true }
+            else if ch == "\"" { inDouble = true; inToken = true }
+            else if ch == " " || ch == "\t" || ch == "\n" || ch == "\r" {
+                if inToken { tokens.append(cur); cur = ""; inToken = false }
+            } else {
+                cur.append(ch); inToken = true
+            }
+        }
+        if escaped || inSingle || inDouble { return nil }
+        if inToken { tokens.append(cur) }
+        return tokens
+    }
+
+    /// Converts tmux command strings (`App.tmuxOpts + App.paneRecorderHooks`) into `";"`-separated tmux argv tokens.
+    static func splitTmuxCommands(_ cmds: [String]) -> [String] {
+        var argv = [String]()
+        for raw in cmds {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, let toks = shlexSplit(trimmed), !toks.isEmpty else { continue }
+            argv.append(";")
+            argv.append(contentsOf: toks)
+        }
+        return argv
+    }
+
+    /// Direct `tmux` argv for `Pty.start(exe:args:cwd:)` on localhost: no `/bin/sh` wrapper, no repeated server opts.
+    /// Keeps explicit `cd '<dir>'` inside the pane shell command so tmux 3.7 still opens in `dir` even if the server's own cwd was removed.
+    static func directSessionArgs(socket: String, session: String, cwd: String, shell: String) -> [String] {
+        let dir = cwd.isEmpty ? NSHomeDirectory() : cwd
+        let escapedDir = dir.replacingOccurrences(of: "'", with: "'\\''")
+        let resolvedShell = shell.isEmpty ? "/bin/zsh" : shell
+        let escapedShell = resolvedShell.replacingOccurrences(of: "'", with: "'\\''")
+        let paneShellCmd = "cd '\(escapedDir)' 2>/dev/null || cd; exec '\(escapedShell)' -l"
+        return [
+            "-L", socket, "-f", "/dev/null",
+            "new-session", "-A", "-s", session,
+            "-c", dir,
+            "-e", "GREENLIGHT_SESSION=\(session)",
+            "-e", "GREENLIGHT_TMUX_SOCKET=\(socket)",
+            paneShellCmd,
+        ]
+    }
+
+    /// Direct `tmux` argv for `Pty.start(exe:args:cwd:)` on localhost when the server needs initial options
+    /// (first pane on a cold socket with zero existing sessions): still execs `tmux` directly with no `/bin/sh`.
+    static func directColdSessionArgs(socket: String, session: String, cwd: String, shell: String, opts: [String], hooks: [String]) -> [String] {
+        let base = directSessionArgs(socket: socket, session: session, cwd: cwd, shell: shell)
+        // Insert `start-server ; <opts> ; <hooks> ;` right before `new-session` (index 4).
+        return Array(base.prefix(4)) + ["start-server"] + splitTmuxCommands(opts + hooks) + [";"] + Array(base.dropFirst(4))
+    }
+    /// Runs a child process with a hard deadline, using SIGKILL on timeout (a tmux client blocked on the socket lock ignores SIGTERM).
+    @discardableResult
+    static func runWithTimeout(exe: String, args: [String], env: [String: String], timeout: TimeInterval) -> (rc: Int32, stdout: String) {
+        let p = Process(), outPipe = Pipe()
+        p.executableURL = URL(fileURLWithPath: exe)
+        p.arguments = args
+        p.environment = env
+        p.standardInput = FileHandle.nullDevice
+        p.standardOutput = outPipe
+        p.standardError = FileHandle.nullDevice
+        final class DataBox: @unchecked Sendable { var data = Data() }
+        let box = DataBox()
+        let ioQ = DispatchQueue(label: "greenlight.localtmux.io")
+        let reader = PipeReader(outPipe.fileHandleForReading, on: ioQ) { box.data.append($0) }
+        do { try p.run() } catch {
+            reader.cancel()
+            return (127, "")
+        }
+        let sem = DispatchSemaphore(value: 0)
+        p.terminationHandler = { _ in sem.signal() }
+        if sem.wait(timeout: .now() + timeout) == .timedOut {
+            let pid = p.processIdentifier
+            if pid > 0 { kill(pid, SIGKILL) }
+            _ = sem.wait(timeout: .now() + 0.5)
+            reader.cancel()
+            return (-1, "")
+        }
+        reader.finish(until: .now() + 0.25)
+        return (p.terminationStatus, String(decoding: box.data, as: UTF8.self))
+    }
+
+    static func optsSignature(socket: String, opts: [String], hooks: [String]) -> String {
+        ([socket] + opts + hooks).joined(separator: "\0")
+    }
+
+    /// Ensures the local tmux server (via `tmux_server.py ensure` so macOS uses launchd and deaf servers never spawn
+    /// a second server) and applies server-global options/hooks once, off the main thread.
+    func warm(socket: String, opts: [String], hooks: [String], ensureScript: String?, pyBin: String?, greenlightHome: String?,
+              env: [String: String]? = nil, completion: (@Sendable (Bool) -> Void)? = nil) {
+        let sig = Self.optsSignature(socket: socket, opts: opts, hooks: hooks)
+        lock.lock()
+        if warming { lock.unlock(); return }
+        if !serverDeaf, let bin = resolvedBin, configuredSocket == socket, configuredOptsSig == sig,
+           serverPid > 0, !socketPath.isEmpty, kill(serverPid, 0) == 0,
+           let curIno = fileStatKey(socketPath)?.ino, curIno == socketIno,
+           FileManager.default.isExecutableFile(atPath: bin) {
+            lock.unlock()
+            completion?(true)
+            return
+        }
+        warming = true
+        lock.unlock()
+
+        q.async { [weak self] in
+            guard let self else { return }
+            let ok = self.warmSync(socket: socket, opts: opts, hooks: hooks, sig: sig,
+                                   ensureScript: ensureScript, pyBin: pyBin, greenlightHome: greenlightHome,
+                                   env: env ?? Pty.ptyEnv())
+            self.lock.lock()
+            self.warming = false
+            self.lock.unlock()
+            completion?(ok)
+        }
+    }
+
+    /// Synchronous core used by `warm(...)` (off-main-thread) and unit tests.
+    @discardableResult
+    func warmSync(socket: String, opts: [String], hooks: [String], sig: String? = nil,
+                  ensureScript: String?, pyBin: String?, greenlightHome: String?,
+                  env: [String: String] = Pty.ptyEnv()) -> Bool {
+        let targetSig = sig ?? Self.optsSignature(socket: socket, opts: opts, hooks: hooks)
+        lock.lock()
+        let existingBin = binResolved ? resolvedBin : nil
+        let alreadyResolved = binResolved
+        lock.unlock()
+
+        let bin: String?
+        if alreadyResolved, let existingBin, FileManager.default.isExecutableFile(atPath: existingBin) {
+            bin = existingBin
+        } else {
+            let found = Self.findBinary(env: env)
+            lock.lock()
+            binResolved = true
+            resolvedBin = found
+            lock.unlock()
+            bin = found
+        }
+        guard let tmuxBin = bin else { return false }
+
+        var runEnv = env
+        runEnv["GREENLIGHT_TMUX_SOCKET"] = socket
+        if let greenlightHome { runEnv["GREENLIGHT_HOME"] = greenlightHome }
+
+        // Ensure the server through tmux_server.py first: on macOS `greenlight` starts under launchd;
+        // rc 3 means a deaf server already holds the socket and we must not start a second server.
+        if let pyBin, let ensureScript, FileManager.default.fileExists(atPath: ensureScript) {
+            let res = Self.runWithTimeout(exe: pyBin, args: [ensureScript, "ensure"], env: runEnv, timeout: 10)
+            if res.rc == 3 {
+                lock.lock()
+                serverDeaf = true
+                serverPid = 0
+                socketPath = ""
+                socketIno = nil
+                lock.unlock()
+                return false
+            }
+        }
+
+        // Only configure options on an already-running server that has live sessions — never leave a 0-session
+        // server behind with `exit-empty off`, because `tmux list-panes -a` fails with "no current target" on empty servers.
+        let probe = Self.runWithTimeout(exe: tmuxBin, args: ["-L", socket, "display-message", "-p", "#{pid}\t#{socket_path}"], env: runEnv, timeout: 4)
+        guard probe.rc == 0 else {
+            lock.lock()
+            serverDeaf = false
+            lock.unlock()
+            return false
+        }
+        let line = probe.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parts = line.split(separator: "\t", maxSplits: 1).map(String.init)
+        guard parts.count == 2, let pid = pid_t(parts[0]), pid > 0, !parts[1].isEmpty,
+              let st = fileStatKey(parts[1]) else { return false }
+
+        // If this exact server PID + socket inode already had targetSig applied, skip re-sending opts.
+        lock.lock()
+        let alreadyApplied = configuredSocket == socket && configuredOptsSig == targetSig
+            && serverPid == pid && socketPath == parts[1] && socketIno == st.ino
+        lock.unlock()
+        if !alreadyApplied {
+            let toks = Self.splitTmuxCommands(opts + hooks)
+            if !toks.isEmpty {
+                // Drop the leading ";" separator because there is no preceding command.
+                let optArgs = ["-L", socket, "-f", "/dev/null"] + Array(toks.dropFirst())
+                let res = Self.runWithTimeout(exe: tmuxBin, args: optArgs, env: runEnv, timeout: 8)
+                guard res.rc == 0 else { return false }
+            }
+        }
+
+        lock.lock()
+        configuredSocket = socket
+        configuredOptsSig = targetSig
+        serverPid = pid
+        socketPath = parts[1]
+        socketIno = st.ino
+        serverDeaf = false
+        lock.unlock()
+        return true
+    }
+
+    /// Records that a direct cold pane just started & configured `socket` with `optsSig` (probed off-main-thread).
+    func noteColdStartConfigured(socket: String, optsSig: String, env: [String: String] = Pty.ptyEnv()) {
+        q.async { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            let bin = self.resolvedBin
+            let deaf = self.serverDeaf
+            self.lock.unlock()
+            guard !deaf, let tmuxBin = bin else { return }
+            let probe = Self.runWithTimeout(exe: tmuxBin, args: ["-L", socket, "display-message", "-p", "#{pid}\t#{socket_path}"], env: env, timeout: 4)
+            guard probe.rc == 0 else { return }
+            let parts = probe.stdout.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: "\t", maxSplits: 1).map(String.init)
+            guard parts.count == 2, let pid = pid_t(parts[0]), pid > 0, !parts[1].isEmpty,
+                  let st = fileStatKey(parts[1]) else { return }
+            self.lock.lock()
+            self.configuredSocket = socket
+            self.configuredOptsSig = optsSig
+            self.serverPid = pid
+            self.socketPath = parts[1]
+            self.socketIno = st.ino
+            self.lock.unlock()
+        }
+    }
+
+    /// Returns the resolved `tmux` binary if already resolved off-main-thread and the server is not known deaf.
+    func resolvedBinaryIfHealthy() -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !serverDeaf, binResolved else { return nil }
+        return resolvedBin
+    }
+
+    /// Fast (<5us) lock + pid/inode check on MainActor: returns the resolved `tmux` path if and only if
+    /// the exact ensured, options-configured server is alive on `socket`. Returns `nil` if cold, dead, or deaf.
+    func fastPathBinary(socket: String, optsSig: String) -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !serverDeaf,
+              let bin = resolvedBin,
+              configuredSocket == socket,
+              configuredOptsSig == optsSig,
+              serverPid > 0,
+              !socketPath.isEmpty else { return nil }
+        if kill(serverPid, 0) == 0, let cur = fileStatKey(socketPath), cur.ino == socketIno {
+            return bin
+        }
+        serverPid = 0
+        socketPath = ""
+        socketIno = nil
+        return nil
+    }
+
+    var isDeaf: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return serverDeaf
+    }
+
+    func invalidateServer() {
+        lock.lock()
+        serverPid = 0
+        socketPath = ""
+        socketIno = nil
+        serverDeaf = false
+        lock.unlock()
+    }
+
+    func reset() {
+        lock.lock()
+        binResolved = false
+        resolvedBin = nil
+        configuredSocket = ""
+        configuredOptsSig = ""
+        serverPid = 0
+        socketPath = ""
+        socketIno = nil
+        serverDeaf = false
+        lock.unlock()
+    }
+}
+
+/// Buffers output from a first PTY pre-forked while a cold terminal WKWebView loads (Tier 3),
+/// so `openPane` can adopt the already-running PTY and flush its output on mount without re-spawning.
+final class PreopenedPane {
+    static let maxBufferBytes = 512 * 1024  // cap raw base64 bytes; overflow drops the preopen so openPane gets a clean tmux redraw
+    static let lifetime: TimeInterval = 10
+
+    let wid: Int
+    let session: String
+    let ws: String
+    let cols: Int
+    let rows: Int
+    let via: String
+    let pty: Pty
+    var cleanup: (() -> Void)?
+    var chunks: [String] = []
+    var bufferedBytes = 0
+    var gotRealOutput = false
+    var exitedCode: Int32?
+    var overflowed = false
+    var expiry: DispatchWorkItem?
+    let startedAt = Date()
+
+    init(wid: Int, session: String, ws: String, cols: Int, rows: Int, via: String, pty: Pty) {
+        self.wid = wid
+        self.session = session
+        self.ws = ws
+        self.cols = cols
+        self.rows = rows
+        self.via = via
+        self.pty = pty
+    }
+
+    /// Appends one base64 chunk; returns false if buffer cap was exceeded (caller should discard the preopen).
+    @discardableResult
+    func appendChunk(_ b64: String, realOutput: Bool = true) -> Bool {
+        guard !overflowed else { return false }
+        let n = b64.utf8.count
+        if bufferedBytes + n > Self.maxBufferBytes {
+            overflowed = true
+            chunks.removeAll()
+            bufferedBytes = 0
+            return false
+        }
+        chunks.append(b64)
+        bufferedBytes += n
+        if realOutput { gotRealOutput = true }
+        return true
+    }
+
+    func cancelAndStop() {
+        expiry?.cancel()
+        expiry = nil
+        cleanup?()
+        cleanup = nil
+        pty.onOutputBase64 = nil
+        pty.onExit = { _ in }
+        pty.stop()  // detaches client only; never kills the tmux session
+        chunks.removeAll()
+        bufferedBytes = 0
+    }
+
+    /// Extracts the first active tab's leaf `(session, ws)` from a saved `terminals*.json` object,
+    /// skipping tabs with `resume`/`agent` metadata (which rely on `FRESH_MARK` checks).
+    static func firstSavedPane(from stateObj: Any?) -> (session: String, ws: String)? {
+        guard let root = stateObj as? [String: Any],
+              let tabs = root["tabs"] as? [[String: Any]], !tabs.isEmpty else { return nil }
+        let curIdx = min(max(0, root["cur"] as? Int ?? 0), tabs.count - 1)
+        let tab = tabs[curIdx]
+        guard let ws = tab["ws"] as? String else { return nil }
+        func firstLeaf(_ node: Any?) -> [String: Any]? {
+            guard let n = node as? [String: Any] else { return nil }
+            if n["s"] is String { return n }
+            if let kids = n["kids"] as? [Any], let first = kids.first { return firstLeaf(first) }
+            return nil
+        }
+        guard let leaf = firstLeaf(tab["tree"]),
+              let session = leaf["s"] as? String, isValidSessionName(session) else { return nil }
+        if leaf["resume"] != nil || leaf["agent"] != nil { return nil }
+        return (session, ws)
     }
 }
 

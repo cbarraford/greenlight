@@ -5767,6 +5767,92 @@ test("relaunch state: split focus, pane zoom, divider drag persist; removed SSH 
   } finally { await p3.close() }
 });
 
+test("standby warm page: quiet until term.bootstrap claims it with only, look, accent, font, editor, hosts in one render (#201)", async page => {
+  const b = page.context().browser();
+  const standby = await b.newPage({viewport: {width: 1200, height: 800}, colorScheme: "dark"});
+  await standby.addInitScript(() => {
+    window.__posts = [];
+    window.__wasmFetched = false;
+    const origFetch = window.fetch;
+    window.fetch = function(u, ...rest) {
+      if (String(u).startsWith("data:application/wasm")) window.__wasmFetched = true;
+      return origFetch ? origFetch.call(this, u, ...rest) : Promise.reject(new Error("no fetch"));
+    };
+    window.webkit = {messageHandlers: {term: {postMessage: m => window.__posts.push(JSON.parse(JSON.stringify(m)))}}};
+  });
+  const errs = []; standby.on("pageerror", e => errs.push(e.message));
+  try {
+    await standby.goto(PAGE + "?standby=1&side=0&host=devbox");
+    await standby.waitForFunction(() => window.__posts.some(m => m.cmd === "ready"));
+    await standby.waitForTimeout(80);
+    assert.equal(await standby.evaluate(() => window.__wasmFetched), false, "ghostty-vt.wasm decoded directly without fetch(data:...)");
+    assert.equal((await posts(standby, "band")).length, 0, "standby posts no band before claim");
+    assert.equal((await posts(standby, "painted")).length, 0, "standby does not paint before claim");
+
+    // Count renders during single-shot term.bootstrap claim
+    await standby.evaluate(() => {
+      window.__renderCalls = 0;
+      const origRender = render;
+      render = function(...a) { if (!booting) window.__renderCalls++; return origRender.apply(this, a); };
+    });
+    await standby.evaluate(({proj, trees}) => {
+      term.bootstrap({
+        main: false,
+        only: ["p1"],
+        look: {background: "#102030", foreground: "#EEEEEE", mode: "dark", font: "Menlo"},
+        accent: "teal",
+        font: "Menlo",
+        localname: "Studio",
+        editor: "Zed",
+        hosts: ["mini"],
+        asked: [],
+        slide: 0.25,
+        opens: "basement",
+        projects: proj,
+        workspaces: trees,
+        restore: null,
+      });
+    }, {proj: PROJ, trees: TREES});
+    await standby.waitForFunction(() => window.__posts.some(m => m.cmd === "painted"));
+    const st = await standby.evaluate(() => ({
+      renders: window.__renderCalls,
+      only: ONLY,
+      main: MAIN,
+      editor: EDITOR,
+      localname: LOCALNAME,
+      homes: HOMES,
+      accent: document.documentElement.dataset.accent,
+      font: FONT,
+      bg: getComputedStyle(document.documentElement).getPropertyValue("--term-bg").trim(),
+      noside: document.body.classList.contains("noside"),
+      sliding: document.body.classList.contains("sliding"),
+      wsNames: [...document.querySelectorAll("#tree .ws")].map(el => el.dataset.k),
+    }));
+    assert.equal(st.renders, 1, "one term.bootstrap message renders once");
+    assert.deepEqual(st.only, ["p1"]);
+    assert.equal(st.main, false);
+    assert.equal(st.editor, "Zed");
+    assert.equal(st.localname, "Studio");
+    assert.ok(st.homes.includes("@mini"), "updated hosts applied from bootstrap");
+    assert.equal(st.accent, "teal");
+    assert.equal(st.font, "Menlo");
+    assert.equal(st.bg, "#102030");
+    assert.equal(st.noside, false, "opens: basement expands sidebar");
+    assert.equal(st.sliding, false, "opens on claimed standby is a cut, not a slide");
+    assert.ok(st.wsNames.includes("w/w/fix-login") && !st.wsNames.includes("w/w/sidebar"), "only filter applied immediately");
+    const sidePosts = await posts(standby, "side");
+    assert.ok(sidePosts.length > 0 && sidePosts.every(m => m.boot === true), "boot-time side post marked boot:true");
+
+    // checkFresh flag on open: omitted for plain new shells, sent when attaching or restoring an agent resume
+    const plainOpen = (await posts(standby, "open"))[0];
+    assert.equal(plainOpen.checkFresh, undefined, "plain new shell omits checkFresh for direct-tmux fast path");
+    await standby.evaluate(() => newTab("/w/fix-login", undefined, false, "mc-attach01"));
+    const attachOpen = (await posts(standby, "open")).pop();
+    assert.equal(attachOpen.checkFresh, true, "attaching to an existing session requests FRESH_MARK check");
+    assert.deepEqual(errs, []);
+  } finally { await standby.close() }
+});
+
 (async () => {
   const browser = await launchBrowser();
   let failed = 0;

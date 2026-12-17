@@ -249,6 +249,31 @@ func sshHosts(configPath: String = NSHomeDirectory() + "/.ssh/config") -> [Strin
     sshHostsLock.unlock()
     return result
 }
+
+/// Returns cached SSH hosts without hitting disk on the calling thread once warmed.
+/// Falls back synchronously only on the first cold read (or a non-default path).
+func sshHostsCached(configPath: String = NSHomeDirectory() + "/.ssh/config", refreshInBackground: Bool = false) -> [String] {
+    sshHostsLock.lock()
+    let hit = sshHostsCache.loaded && sshHostsCache.path == configPath ? sshHostsCache.hosts : nil
+    sshHostsLock.unlock()
+    if let hit {
+        if refreshInBackground { warmSshHostsAsync(configPath: configPath) }
+        return hit
+    }
+    return sshHosts(configPath: configPath)
+}
+
+/// Refreshes the SSH host cache off the main thread; invokes `onChange` on the background queue if the list changed.
+func warmSshHostsAsync(configPath: String = NSHomeDirectory() + "/.ssh/config", onChange: (@Sendable ([String]) -> Void)? = nil) {
+    DispatchQueue.global(qos: .utility).async {
+        sshHostsLock.lock()
+        let prevLoaded = sshHostsCache.loaded && sshHostsCache.path == configPath
+        let prev = prevLoaded ? sshHostsCache.hosts : nil
+        sshHostsLock.unlock()
+        let cur = sshHosts(configPath: configPath)
+        if let onChange, prev != cur { onChange(cur) }
+    }
+}
 /// Whether a Basement tab's home runs greenlight's scripts (dash.py turn can read its pane there): a workspace or the home on
 /// the scripts' host (also as @<host>, a tab saved before GREENLIGHT_HOST moved there), and @local (this Mac). Another @host has none. terminal.html's scriptsOn is the same rule.
 func runsScripts(_ ws: String) -> Bool { !ws.hasPrefix("@") || ws == "@local" || ws == "@" + host }

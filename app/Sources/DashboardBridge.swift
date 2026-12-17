@@ -19,6 +19,15 @@ extension App {
         guard m.frameInfo.isMainFrame, trustedOrigin(m.webView, for: m.name) else { return }
         if m.name == "term" {
             if let b = m.body as? [String: Any], let cmd = b["cmd"] as? String, let w = m.webView {
+                if w === standbyTermWeb {
+                    if cmd == "ready" { standbyTermReady = true }
+                    else if cmd == "error" {
+                        NSLog("greenlight standby terminal error: %@", b["text"] as? String ?? "")
+                        Diag.event("js_error", ["page": "terminal", "name": b["name"] ?? NSNull(), "line": b["line"] ?? NSNull(), "col": b["col"] ?? NSNull()])
+                        discardStandbyTermWeb()
+                    }
+                    return
+                }
                 if cmd == "ready" { paintedWebs.remove(ObjectIdentifier(w)) }  // a (re)loaded page: nothing of it drawn yet
                 if cmd == "painted" { painted(w) }
             }
@@ -455,6 +464,14 @@ extension App {
         (w as? CenterWeb)?.resetLeaving()
     }
 
+    func webView(_ w: WKWebView, didFailProvisionalNavigation _: WKNavigation!, withError _: Error) {
+        if w === standbyTermWeb { discardStandbyTermWeb() }
+    }
+
+    func webView(_ w: WKWebView, didFail _: WKNavigation!, withError _: Error) {
+        if w === standbyTermWeb { discardStandbyTermWeb() }
+    }
+
     // Links in the dashboard/terminal open in the browser, never navigating privileged WebViews to arbitrary URLs or file:// links.
     func webView(_ w: WKWebView, decidePolicyFor a: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
         if a.navigationType == .linkActivated {
@@ -463,7 +480,7 @@ extension App {
         }
         guard let u = a.request.url else { decisionHandler(.cancel); return }
         if u.scheme == "about" { decisionHandler(.allow); return }
-        let isTerm = termWebs.contains { $0 === w }
+        let isTerm = w === standbyTermWeb || termWebs.contains { $0 === w }
         if u.scheme == "file" {
             let ok = isTerm ? (u.path == page("terminal")?.path)
                 : (u.path == page("dashboard")?.path || (!greenlight.fluidURL.isEmpty && u.path == URL(fileURLWithPath: (greenlight.fluidURL.trimmingCharacters(in: .whitespaces) as NSString).expandingTildeInPath).path))

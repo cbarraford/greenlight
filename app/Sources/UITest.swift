@@ -461,6 +461,8 @@ final class UITestServer {
                     "riding": app.riding, "rideNext": app.rideNextName, "keysOnShow": app.keysOnShow,
                     "keys": UITestServer.responder(app.window, app.fluid), "keysShown": app.keysShown,  // who has Center's keys (natively); how often show() handed them over
                     "ptyExes": Set(app.ptys.values.map(\.exe)).sorted(),  // what the open panes run (a fixture's: never a real ssh)
+                    "standbyReady": app.standbyTermReady,
+                    "standbyClaims": app.standbyTermClaims,
                     "termSide": app.termSide,
                     "chatShown": app.chatShown,
                     "chatDraft": app.greenlight.input,
