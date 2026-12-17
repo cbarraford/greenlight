@@ -3634,11 +3634,6 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             return
         }
         if info["openChat"] as? Bool == true {
-            if let sid = (info["session"] as? NSNumber)?.intValue, sid > 0, let l = l1s[sid] {
-                if l.down { l1Up(l) } else { presentWindow(l.w) }
-                if l.chatHidden { setChat(l, hidden: false) }
-                return
-            }
             setChat(hidden: false)
             show()
             return
