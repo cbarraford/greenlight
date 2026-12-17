@@ -743,6 +743,79 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         }
     }
 
+    /// Applies freshly fetched usage from `sourceHost` to both Center and Basement caches and republishes immediately.
+    /// Returns the merged usage list now live for the requesting surface (Basement when `forTerminal`, else Center).
+    @discardableResult func applyUsageUpdate(_ freshUsage: [[String: Any]], from sourceHost: String, forTerminal: Bool = false) -> [[String: Any]] {
+        let onSecondary = isLocalHost(sourceHost) && !isLocalHost(host)
+        if onSecondary {
+            if var snap = localSnapObj { snap["usage"] = freshUsage; localSnapObj = snap }
+            if var trees = localTreesObj { trees["usage"] = freshUsage; localTreesObj = trees }
+        } else {
+            if var snap = serverSnapObj { snap["usage"] = freshUsage; serverSnapObj = snap }
+            if var trees = serverTreesObj { trees["usage"] = freshUsage; serverTreesObj = trees }
+        }
+        if serverSnapObj != nil || localSnapObj != nil {
+            publishDashSnap(heartbeat: true)
+        } else {
+            greenlight.updateUsageCaps(freshUsage)
+            glance.update(usage: freshUsage, asked: askedWorkspaces)
+        }
+        if serverTreesObj != nil || localTreesObj != nil {
+            publishTrees()
+        }
+        let primary = forTerminal ? (lastTreesObj?["usage"] as? [[String: Any]]) : (dashSnapObj?["usage"] as? [[String: Any]])
+        let secondary = forTerminal ? (dashSnapObj?["usage"] as? [[String: Any]]) : (lastTreesObj?["usage"] as? [[String: Any]])
+        return primary ?? secondary ?? freshUsage
+    }
+
+    /// Executes a confirmed on-demand subscription usage reset via `dash.py usage-reset` on the owning host (issue 701).
+    func runUsageReset(_ b: [String: Any], from web: WKWebView?, replyFn: String, fallbackHost: String) {
+        let provider = (b["provider"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let sub = (b["subscription"] as? String ?? "default").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard isValidUsageToken(provider), sub == "default" || isValidUsageToken(sub) else {
+            web?.callJS(replyFn, [["ok": false, "status": "failed", "uncertain": false,
+                                   "provider": provider, "subscription": sub,
+                                   "message": "Invalid provider or subscription identifier."]])
+            return
+        }
+        var reqBody = [String: Any]()
+        if let cid = b["creditId"] as? String, isValidResetToken(cid) { reqBody["credit_id"] = cid }
+        if let idem = b["idempotencyKey"] as? String, isValidResetToken(idem) { reqBody["idempotency_key"] = idem }
+        let bodyJSON: String = {
+            guard !reqBody.isEmpty, let data = try? JSONSerialization.data(withJSONObject: reqBody),
+                  let str = String(data: data, encoding: .utf8) else { return "{}" }
+            return str
+        }()
+        let explicitHost = b["host"] as? String
+        let serverUsage = (serverSnapObj?["usage"] as? [[String: Any]]) ?? (serverTreesObj?["usage"] as? [[String: Any]])
+        let localUsage = (localSnapObj?["usage"] as? [[String: Any]]) ?? (localTreesObj?["usage"] as? [[String: Any]])
+        let h = resolveUsageHost(
+            provider: provider, explicit: explicitHost,
+            serverUsage: serverUsage, localUsage: localUsage,
+            primaryHost: host, fallbackHost: fallbackHost
+        )
+        greenlight.active()
+        var out = ""
+        ssh("\(pyCmd(on: h))/dash.py usage-reset \(shellQuote(provider)) \(shellQuote(sub))", on: h, stdin: bodyJSON,
+            onLine: { out += $0 }, onExit: { [weak self, weak web] code in
+            let parsed = out.hasPrefix("{") ? out.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } : nil
+            if var obj = parsed, JSONSerialization.isValidJSONObject(obj) {
+                if let fresh = obj["usage"] as? [[String: Any]], let self {
+                    obj["usage"] = self.applyUsageUpdate(fresh, from: h, forTerminal: replyFn.contains("term."))
+                }
+                web?.callJS(replyFn, [obj])
+            } else {
+                let hostLabel = hostDisplayName(h)
+                let fallback: [String: Any] = [
+                    "ok": false, "status": "uncertain", "uncertain": true,
+                    "provider": provider, "subscription": sub,
+                    "message": "Reset outcome is uncertain: couldn't reach \(hostLabel) to confirm whether the reset completed (exit \(code)). Check your usage before trying again.",
+                ]
+                web?.callJS(replyFn, [fallback])
+            }
+        })
+    }
+
     /// A fresh greenlight scan, at launch and from the footer's ↻; the stream picks up the new last.json.
     func rescan() {
         guard !rescanning else { return }

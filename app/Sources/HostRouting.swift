@@ -228,7 +228,7 @@ func mergedDashboardMetadata(_ primary: [String: Any]?, _ secondary: [String: An
     } else if let err = pErr ?? sErr {
         out["scan_error"] = err
     }
-    out["usage"] = usageOf(primary, secondary)
+    out["usage"] = usageOf(primary, secondary, primaryHost: primaryHost, secondaryHost: secondaryHost)
     if let fs = primary?["full_send"] ?? secondary?["full_send"] { out["full_send"] = fs }  // the Full send chip: greenlight's host's model
     if let pCap = primary?["max_concurrent_agents"] as? Int, let sCap = secondary?["max_concurrent_agents"] as? Int {
         out["max_concurrent_agents"] = pCap + sCap
@@ -251,10 +251,20 @@ func mergedDashboardMetadata(_ primary: [String: Any]?, _ secondary: [String: An
 
 /// The footer's plan meters (dash.py `usage`) from a merged pair, one per agent: greenlight's host's reading of an agent wins
 /// unless it failed while the Mac has a healthy (or windowed) reading; agents only the Mac reports are added after them. nil when neither host sent any.
-func usageOf(_ primary: [String: Any]?, _ secondary: [String: Any]?) -> [[String: Any]]? {
+/// When host names are given, each entry (and its subscriptions) is tagged with `_host` so actions like usage reset route to the owning host.
+func usageOf(_ primary: [String: Any]?, _ secondary: [String: Any]?, primaryHost: String? = nil, secondaryHost: String? = nil) -> [[String: Any]]? {
     let p = (primary?["usage"] as? [Any])?.compactMap { $0 as? [String: Any] }
     let s = (secondary?["usage"] as? [Any])?.compactMap { $0 as? [String: Any] }
     guard p != nil || s != nil else { return nil }
+    let tagHost: ([String: Any], String?) -> [String: Any] = { entry, h in
+        guard let h else { return entry }
+        var out = entry
+        out["_host"] = h
+        if let subs = out["subscriptions"] as? [[String: Any]] {
+            out["subscriptions"] = subs.map { var s = $0; s["_host"] = h; return s }
+        }
+        return out
+    }
     let hasWin: ([String: Any]) -> Bool = { entry in
         if !(entry["windows"] as? [Any] ?? []).isEmpty { return true }
         return (entry["subscriptions"] as? [[String: Any]] ?? []).contains { !(($0["windows"] as? [Any])?.isEmpty ?? true) }
@@ -269,13 +279,41 @@ func usageOf(_ primary: [String: Any]?, _ secondary: [String: Any]?) -> [[String
     var seen = Set<String>(), out = [[String: Any]]()
     for item in p ?? [] {
         guard let id = item["id"] as? String, seen.insert(id).inserted else { continue }
-        out.append(sById[id].map { better(item, $0) ? $0 : item } ?? item)
+        if let alt = sById[id], better(item, alt) {
+            out.append(tagHost(alt, secondaryHost))
+        } else {
+            out.append(tagHost(item, primaryHost))
+        }
     }
     for item in s ?? [] {
         guard let id = item["id"] as? String, seen.insert(id).inserted else { continue }
-        out.append(item)
+        out.append(tagHost(item, secondaryHost))
     }
     return out
+}
+
+/// Resolves which host owns a provider's usage entry for `dash.py usage-reset`: explicit valid host first, else whichever host
+/// reports a healthy entry for that provider, else any host reporting it, else fallback.
+func resolveUsageHost(
+    provider: String,
+    explicit: String?,
+    serverUsage: [[String: Any]]?,
+    localUsage: [[String: Any]]?,
+    primaryHost: String,
+    fallbackHost: String
+) -> String {
+    if let explicit, explicit == primaryHost || explicit == "local" { return explicit }
+    let entry: ([[String: Any]]?) -> [String: Any]? = { list in list?.first { ($0["id"] as? String) == provider } }
+    let se = entry(serverUsage), le = entry(localUsage)
+    if let se, let le {
+        let ss = se["state"] as? String, ls = le["state"] as? String
+        return ((ss == "failed" || ss == "out") && ls == "ok") ? "local" : primaryHost
+    }
+    if se != nil { return primaryHost }
+    if le != nil { return "local" }
+    if serverUsage != nil && localUsage == nil { return primaryHost }
+    if localUsage != nil && serverUsage == nil { return "local" }
+    return fallbackHost
 }
 
 /// Merges `dash.py trees` payloads from server and local Mac, deduplicating by path (native host wins) and combining `repoHosts`.
@@ -322,7 +360,7 @@ func mergeTreesPayload(_ primary: [String: Any]?, _ secondary: [String: Any]?, p
     let pEvents = (primary?["pane_events"] as? [[String: Any]] ?? []) + (secondary?["pane_events"] as? [[String: Any]] ?? [])
     var out: [String: Any] = ["trees": merged, "panes": panes, "repoHosts": hosts]
     if !pEvents.isEmpty { out["pane_events"] = pEvents }
-    out["usage"] = usageOf(primary, secondary)
+    out["usage"] = usageOf(primary, secondary, primaryHost: primaryHost, secondaryHost: secondaryHost)
     if let hm = hostMetricsOf(primary, secondary, primaryHost: primaryHost, secondaryHost: secondaryHost) {
         out["hostMetrics"] = hm
     }

@@ -617,6 +617,46 @@ test("the Basement shows separate subscription resets in one provider popover", 
   assert.deepEqual(await page.$$eval("#umpop .urow", rows => rows.map(r => [r.dataset.id, r.querySelector(".urh b").textContent])),
     [["a", "Work"], ["b", "Personal"]]);
   assert.deepEqual(await page.$$eval("#umpop .urow .upct", rows => rows.map(r => r.textContent)), ["100%", "23%"]);
+  assert.equal(await page.$$eval("#umpop .ureset-btn", b => b.length), 0, "hidden when reset support is absent");
+  assert.deepEqual(page._errs, []); await page.close();
+});
+
+test("the Basement usage pop-up confirms, executes, and refreshes a supported subscription reset", async page => {
+  page = await boot(page.context().browser());
+  const now = Math.floor(Date.now() / 1000);
+  const usage = [{id: "codex", name: "Codex", state: "ok", _host: "local", subscriptions: [
+    {id: "a", provider: "codex", label: "Work", name: "Codex", state: "ok", plan: "ChatGPT Pro", at: now, _host: "local",
+     windows: [{label: "5h", pct: 100, resets: now + 1800}],
+     reset: {supported: true, available: 1, credit_id: "cred-a",
+             cost: "Uses 1 of 1 available reset credit (free, cannot be undone).",
+             effect: "Resets eligible Codex usage windows for this subscription."}},
+    {id: "b", provider: "codex", label: "Personal", name: "Codex", state: "ok", at: now, _host: "local",
+     windows: [{label: "5h", pct: 23, resets: now + 7200}]},
+  ]}];
+  await page.evaluate(t => term.workspaces(t), {...TREES, usage});
+  await page.click("#bfoot .um[data-id=codex]");
+  assert.equal(await page.$$eval("#umpop .urow[data-id=a] .ureset-btn", b => b.length), 1);
+  assert.equal(await page.$$eval("#umpop .urow[data-id=b] .ureset-btn", b => b.length), 0);
+  await page.click("#umpop .urow[data-id=a] .ureset-btn");
+  assert.match(await page.textContent("#umpop .uconfirm"), /Subscription: Work \(ChatGPT Pro\)/);
+  await page.click("#umpop .ucancel-btn");
+  assert.deepEqual(await posts(page, "usageReset"), [], "cancel sends no reset");
+  await page.click("#umpop .urow[data-id=a] .ureset-btn");
+  await page.click("#umpop .uconfirm-btn");
+  const sent = await posts(page, "usageReset");
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].provider, "codex");
+  assert.equal(sent[0].subscription, "a");
+  assert.equal(sent[0].host, "local");
+  const updated = [{id: "codex", name: "Codex", state: "ok", _host: "local", subscriptions: [
+    {id: "a", provider: "codex", label: "Work", name: "Codex", state: "ok", plan: "ChatGPT Pro", at: now + 5, _host: "local",
+     windows: [{label: "5h", pct: 0, resets: now + 18000}]},
+    usage[0].subscriptions[1],
+  ]}];
+  await page.evaluate(u => term.usageResetResult({ok: true, status: "reset", provider: "codex", subscription: "a",
+    message: "Usage reset confirmed and refreshed.", usage: u}), updated);
+  assert.deepEqual(await page.$$eval("#umpop .urow .upct", rows => rows.map(r => r.textContent)), ["0%", "23%"]);
+  assert.match(await page.textContent("#umpop .urow[data-id=a] .uresult.ok"), /Usage reset confirmed/);
   assert.deepEqual(page._errs, []); await page.close();
 });
 

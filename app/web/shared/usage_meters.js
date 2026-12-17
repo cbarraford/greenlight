@@ -1,8 +1,18 @@
 // usage meters (issue 193): each configured agent's plan usage (usage.py, through the snapshot or dash.py trees). The footer shows one
 // meter per agent, in config `agents` order: its mark, a bar, % used and the tightest window's reset; clicking a meter opens that provider's windows.
-const UM = {list: [], pop: null, at: "", hint: "", clear: () => 0};  // clear: what the page keeps free at its right
+const UM = {list: [], pop: null, at: "", hint: "", clear: () => 0, reset: null, confirm: null, busy: new Set(), feedback: new Map()};  // clear: what the page keeps free at its right
 const UM_STALE = 600;  // seconds: older windows say how old they are
 function umEl(tag, cls, ...kids){ const e = document.createElement(tag); if (cls) e.className = cls; for (const k of kids) if (k != null && k !== false) e.append(k); return e }
+const umRowKey = (provider, sub) => `${provider}#${sub || "default"}`;
+const umCanReset = p => typeof UM.reset === "function" && !!p && p.state === "ok" && !!p.reset && p.reset.supported === true;
+function umUuid(){
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") return crypto.randomUUID();
+  return "gl-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 12);
+}
+function umExpiry(ts){
+  if (!(ts > 0)) return "";
+  try { return new Date(ts * 1000).toLocaleDateString([], {month: "short", day: "numeric"}) } catch { return "" }
+}
 const umMark = id => ({claude: "claude", codex: "openai", agy: "agy", gemini: "agy"}[id] || "terminal");
 const umTone = pct => { const r = Math.round(pct); return r >= 100 ? "full" : r >= 80 ? "near" : "" };  // amber near the limit, red at it
 function umWins(p){
@@ -87,8 +97,59 @@ function umNote(p, w){
   if (p.note) return umEl("div", "unote", dsIcon("info", 12), p.note);
   return null;
 }
-function umRow(p){
-  const w = umTight(p), r = umEl("div", "urow"); r.dataset.id = p.id; r.dataset.state = p.state;
+function umRowsOf(p){
+  return Array.isArray(p.subscriptions) ? p.subscriptions.map(s => [s, p]) : [[p, null]];
+}
+function umRowMeta(p, parent){
+  const provider = p.provider || p.id;
+  const providerName = (parent && parent.name) || p.name || provider;
+  const subscription = p.provider ? p.id : "default";
+  const subLabel = p.provider ? (p.label || p.id) : (p.label || "Default");
+  const host = p._host || (parent && parent._host) || "";
+  return {provider, providerName, subscription, subLabel, host, key: umRowKey(provider, subscription)};
+}
+function umConfirmBox(p, m){
+  const busy = UM.busy.has(m.key), reset = p.reset || {};
+  const box = umEl("div", "uconfirm");
+  box.setAttribute("role", "region");
+  box.setAttribute("aria-label", `Confirm usage reset for ${m.providerName} ${m.subLabel}`);
+  box.append(
+    umEl("div", "uconfirm-h", `Reset ${m.providerName} usage?`),
+    umEl("div", "uconfirm-target", `Subscription: ${m.subLabel}` + (p.plan ? ` (${p.plan})` : ""))
+  );
+  const details = umEl("div", "uconfirm-d");
+  if (reset.title) details.append(umEl("div", "", reset.title));
+  details.append(umEl("div", "", reset.cost || "Uses a provider usage reset (cannot be undone)."));
+  if (reset.description) details.append(umEl("div", "", reset.description));
+  const exp = umExpiry(reset.expires_at);
+  if (exp) details.append(umEl("div", "", `Credit expires ${exp}.`));
+  details.append(umEl("div", "", reset.effect || "Resets eligible usage windows for this subscription. Other subscriptions are not affected."));
+  box.append(details);
+  const cancel = umEl("button", "ubtn ucancel-btn", "Cancel");
+  Object.assign(cancel, {type: "button", disabled: busy});
+  cancel.addEventListener("click", () => {
+    if (UM.busy.has(m.key)) return;
+    UM.confirm = null;
+    if (UM.pop) { umFill(UM.pop); umPlace(); UM.pop.querySelector(`.ureset-btn[data-key="${CSS.escape(m.key)}"]`)?.focus() }
+  });
+  const go = umEl("button", "ubtn danger uconfirm-btn",
+    busy ? dsIcon("working", 12, {cls: "uspin"}) : null,
+    busy ? "Resetting…" : "Confirm reset");
+  Object.assign(go, {type: "button", disabled: busy});
+  go.addEventListener("click", () => {
+    if (UM.busy.has(m.key) || !UM.confirm || typeof UM.reset !== "function") return;
+    const req = {provider: m.provider, subscription: m.subscription, host: m.host,
+      creditId: UM.confirm.creditId || "", idempotencyKey: UM.confirm.idempotencyKey};
+    UM.busy.add(m.key); UM.feedback.delete(m.key);
+    if (UM.pop) { umFill(UM.pop); umPlace() }
+    UM.reset(req);
+  });
+  box.append(umEl("div", "uconfirm-acts", cancel, go));
+  return box;
+}
+function umRow(p, parent){
+  const w = umTight(p), r = umEl("div", "urow"), m = umRowMeta(p, parent);
+  r.dataset.id = p.id; r.dataset.state = p.state; r.dataset.sub = m.subscription;
   if (p.state !== "failed" && umStale(p)) r.classList.add("stale");
   const wLeft = w && p.state !== "na" ? umIn(w.resets) : "";
   r.append(umEl("div", "urh", dsIcon(umMark(p.provider || p.id), 16, {cls: "umk"}), umEl("b", "", p.label || p.name), p.plan ? umEl("span", "uplan", p.plan) : null, umEl("span", "sp"),
@@ -104,20 +165,72 @@ function umRow(p){
   if (umWins(p).some(x => x.family) || ["agy", "claude", "pi", "gemini"].includes(p.provider || p.id) && umWins(p).some(x => /^(opus|sonnet|fable|haiku|claude|gpt|gemini|flash|pro|lite)$/i.test(x.label)))
     r.append(umEl("div", "unote", "When a family pool is full, routing skips its models until reset."));
   const n = umNote(p, w); if (n) r.append(n);
+  const isConfirm = UM.confirm && UM.confirm.key === m.key;
+  if (isConfirm) {
+    r.append(umConfirmBox(p, m));
+  } else if (umCanReset(p)) {
+    const busy = UM.busy.has(m.key);
+    const avail = Number.isFinite(p.reset.available) && p.reset.available > 0 ? p.reset.available : 0;
+    const availText = avail ? `${avail} reset ${avail === 1 ? "credit" : "credits"} available` : "Reset available";
+    const btn = umEl("button", "ubtn ureset-btn",
+      busy ? dsIcon("working", 12, {cls: "uspin"}) : dsIcon("undo", 12),
+      busy ? "Resetting…" : "Reset…");
+    Object.assign(btn, {type: "button", disabled: busy});
+    btn.dataset.key = m.key;
+    btn.setAttribute("aria-label", `Reset usage for ${m.providerName} (${m.subLabel})`);
+    btn.addEventListener("click", () => {
+      UM.feedback.delete(m.key);
+      UM.confirm = {...m, creditId: p.reset.credit_id || "", idempotencyKey: umUuid()};
+      if (UM.pop) { umFill(UM.pop); umPlace(); UM.pop.querySelector(".ucancel-btn")?.focus() }
+    });
+    r.append(umEl("div", "uact", umEl("span", "uavail", availText), btn));
+  }
+  const fb = UM.feedback.get(m.key);
+  if (fb && !isConfirm) {
+    const ic = fb.tone === "ok" ? "done-fill" : fb.tone === "warn" ? "needs-fill" : "crashed-fill";
+    const res = umEl("div", `unote uresult ${fb.tone}`, dsIcon(ic, 12), fb.text);
+    res.setAttribute("role", "status");
+    r.append(res);
+  }
   return r;
 }
 function umFill(pop){
   const p = UM.list.find(x => x.id === UM.at);
   if (!p) return umClose();
+  const rows = umRowsOf(p);
+  if (UM.confirm && !UM.busy.has(UM.confirm.key)) {
+    const hit = rows.find(([row, par]) => umRowMeta(row, par).key === UM.confirm.key);
+    if (!hit || !umCanReset(hit[0])) {
+      if (hit) UM.feedback.set(UM.confirm.key, {tone: "warn", text: "Reset is no longer available for this subscription."});
+      UM.confirm = null;
+    }
+  }
+  const ae = document.activeElement, focusCls = pop.contains(ae) ? (ae.classList.contains("ucancel-btn") ? ".ucancel-btn" : ae.classList.contains("uconfirm-btn") ? ".uconfirm-btn" : ae.classList.contains("ureset-btn") && ae.dataset.key ? `.ureset-btn[data-key="${CSS.escape(ae.dataset.key)}"]` : null) : null;
   pop.setAttribute("aria-label", `${p.name} plan usage`);
-  pop.replaceChildren(umEl("div", "urows", ...(Array.isArray(p.subscriptions) ? p.subscriptions.map(umRow) : [umRow(p)])),
+  pop.replaceChildren(umEl("div", "urows", ...rows.map(([row, par]) => umRow(row, par))),
     umEl("div", "ufoot", "Refreshes every minute" + (UM.hint ? `; ${UM.hint}` : ".")));
+  if (focusCls) pop.querySelector(focusCls)?.focus({preventScroll: true});
+}
+function umResetResult(r){
+  if (!r || typeof r !== "object") return;
+  const provider = String(r.provider || ""), sub = String(r.subscription || "default");
+  const key = umRowKey(provider, sub);
+  UM.busy.delete(key);
+  if (UM.confirm && UM.confirm.key === key) UM.confirm = null;
+  const status = String(r.status || "");
+  const isUncertain = status === "uncertain" || r.uncertain === true;
+  const tone = status === "reset" ? "ok" : (status === "reset_refresh_failed" || isUncertain) ? "warn" : "bad";
+  const text = String(r.message || (isUncertain
+    ? (r.error ? `Reset outcome is uncertain: ${r.error}. Check your usage before trying again.` : "Reset outcome is uncertain. Check your usage before trying again.")
+    : (r.error || (tone === "ok" ? "Usage reset confirmed and refreshed." : "Reset failed."))));
+  UM.feedback.set(key, {tone, text});
+  if (UM.pop) { umFill(UM.pop); umPlace() }
 }
 const umFind = id => [...document.querySelectorAll(".um")].find(x => x.dataset.id === id);
 const umFocusId = f => f.contains(document.activeElement) && document.activeElement.classList.contains("um") ? document.activeElement.dataset.id : null;
 const umRestoreFocus = (f, id) => { if (id) [...f.querySelectorAll(".um")].find(x => x.dataset.id === id)?.focus({preventScroll: true}) };
 function umSync(){ document.querySelectorAll(".um").forEach(b => b.setAttribute("aria-expanded", String(!!UM.pop && UM.at === b.dataset.id))) }
-function umClose(){ if (!UM.pop) return; UM.pop.remove(); UM.pop = null; UM.at = ""; umSync() }
+function umClose(){ if (!UM.pop) return; UM.pop.remove(); UM.pop = null; UM.at = ""; UM.confirm = null; UM.feedback.clear(); umSync() }
 function umPlace(){
   if (!UM.pop) return;
   const anchor = umFind(UM.at) || document.querySelector(".um");
@@ -131,7 +244,7 @@ function umPlace(){
 function umToggle(anchor){
   const id = anchor.dataset.id;
   if (UM.pop && UM.at === id) return umClose();
-  UM.at = id;
+  UM.at = id; UM.confirm = null; UM.feedback.clear();
   if (!UM.pop) {
     const pop = UM.pop = umEl("div", "umpop"); pop.id = "umpop"; pop.tabIndex = -1; pop.setAttribute("role", "dialog");
     document.body.append(pop);
@@ -140,11 +253,17 @@ function umToggle(anchor){
   umPlace(); umSync(); UM.pop.focus({preventScroll: true});
 }
 addEventListener("pointerdown", e => { if (UM.pop && !e.target?.closest?.("#umpop, .um")) umClose() }, true);
-// Esc closes it only from inside it or its meter: a terminal or find bar elsewhere keeps its own Esc
+// Esc cancels an open reset confirmation first, then closes the popover; terminals and find bars elsewhere keep their own Esc
 addEventListener("keydown", e => {
   const ae = document.activeElement;
   if (e.key !== "Escape" || !UM.pop || !(UM.pop.contains(ae) || ae?.classList.contains("um") || ae === document.body)) return;
   e.stopPropagation(); e.preventDefault();
+  if (UM.confirm && !UM.busy.has(UM.confirm.key)) {
+    const k = UM.confirm.key; UM.confirm = null;
+    umFill(UM.pop); umPlace();
+    UM.pop.querySelector(`.ureset-btn[data-key="${CSS.escape(k)}"]`)?.focus();
+    return;
+  }
   const at = UM.at; umClose();
   (umFind(at) || document.querySelector(".um"))?.focus();
 }, true);

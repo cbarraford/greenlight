@@ -1089,6 +1089,24 @@ def usage_now(since=0):
         return []
 
 
+def usage_reset(provider, sub_id="default", raw_body=""):
+    """Execute a provider-supported on-demand usage reset for one confirmed subscription (issue 701)."""
+    opts: dict = {}
+    if raw_body and raw_body.strip():
+        try:
+            parsed = json.loads(raw_body)
+            if isinstance(parsed, dict):
+                opts = parsed
+        except ValueError:
+            pass
+    return usage.reset_subscription(
+        provider,
+        sub_id=sub_id,
+        credit_id=opts.get("credit_id") if isinstance(opts.get("credit_id"), str) else None,
+        idempotency_key=opts.get("idempotency_key") if isinstance(opts.get("idempotency_key"), str) else None,
+    )
+
+
 def tasks_now():
     """Chief's task ledger items for Center's Chief's list and the menu bar Glance; a failure never costs the snapshot."""
     try:
@@ -5028,6 +5046,10 @@ def _cli_misc(a):
             fullsend.main(a[1:])
         except SystemExit:
             print(json.dumps({"ok": False, "error": "usage: dash.py fullsend config [--model M] [--effort E]", **fullsend.conf()}))
+    elif a[:1] == ["usage-reset"] and len(a) == 3 and NAME_RE.match(a[1]) and (a[2] == "default" or subscriptions.ID_RE.fullmatch(a[2])):
+        _cli_json(a, lambda: usage_reset(a[1], a[2], sys.stdin.read(4096)),
+                  {"provider": a[1], "subscription": a[2]}, cap=300,
+                  err_extra={"ok": False, "status": "uncertain", "uncertain": True})
     elif a[:1] == ["tree"] and len(a) >= 3 and a[1] in _TREE_OPS and re.fullmatch(r"/[\w./@+-]{1,300}", a[2]) and ".." not in a[2]:
         _cli_tree(a)
     else:

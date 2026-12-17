@@ -119,6 +119,7 @@ extension App {
             if let color = parseCSSColor(b["color"] as? String ?? "") { web?.window?.backgroundColor = color }
         case "trees": pushTrees()  // the sidebar's ↻: a fetch (its spinner stops on the list it publishes, which a poke's unchanged frame never does)
         case "rescan": rescan()  // the Basement footer's ↻, as Greenlight Center's
+        case "usageReset": runUsageReset(b, from: web, replyFn: "window.term && term.usageResetResult", fallbackHost: greenlight.chatHost)
         case "turn":  // a Claude pane's spinner stayed gone: dash.py turn reads its screen (greenlight's agent_state), answered with term.turn
             guard let session, let ws = b["ws"] as? String, runsScripts(ws), let at = paneTarget(ws) else { return }  // @host shells: no scripts there; @local: this Mac's own
             let rpcKey = "turn:\(id)"

@@ -57,7 +57,7 @@ extension App {
             if let st = b["state"] as? [String: Any] { saveDashState(for: from, state: st) }
             return
         }
-        if ["run", "merge", "undraft", "signoff", "ask", "answer", "answerPing", "approve", "deny", "park", "basement", "connectSession", "editPrompt", "steward", "fullsend", "chiefTask", "askChief", "resetAttempts", "tree", "goal"].contains(cmd) { greenlight.active() }
+        if ["run", "merge", "undraft", "signoff", "ask", "answer", "answerPing", "approve", "deny", "park", "basement", "connectSession", "editPrompt", "steward", "fullsend", "chiefTask", "askChief", "resetAttempts", "tree", "goal", "usageReset"].contains(cmd) { greenlight.active() }
         if cmd == "detach", let v = b["view"] as? String { detach(v) }
         if cmd == "unpick" {  // a click on a lit hex clears them in every window (on its chat's)
             if let gone = b["gone"] as? [String] {  // a refresh dropped these: every window already let go of them, so just forget them, or a reload lights them again
@@ -142,6 +142,7 @@ extension App {
             }
         }
         if cmd == "rescan" { rescan() }
+        if cmd == "usageReset" { runUsageReset(b, from: from, replyFn: "window.mc && mc.usageResetResult", fallbackHost: l?.c.chatHost ?? greenlight.chatHost) }
         // Names go into a shell command: allow only what workspace names use (dash.py checks again).
         let isWsName = isValidWorkspaceName
         let badNameErr = "Unsupported characters in workspace name."

@@ -3902,6 +3902,18 @@ func runGlanceOfflineUnitTests(check: (String, Bool) -> Void) {
     let healthySecondary: [String: Any] = ["usage": [["id": "claude", "state": "ok", "windows": [["label": "5h", "pct": 24]]]]]
     check("host usage: healthy secondary wins when primary subscriptions are all signed out",
           usageOf(signedOutPrimary, healthySecondary)?.first?["state"] as? String == "ok")
+    let taggedUsage = usageOf(signedOutPrimary, healthySecondary, primaryHost: "devbox", secondaryHost: "local")
+    check("host usage: usageOf tags winning host onto provider and subscriptions for reset routing",
+          taggedUsage?.first?["_host"] as? String == "local"
+          && usageOf(["usage": [["id": "codex", "state": "ok", "subscriptions": [["id": "work", "state": "ok"]]]]], nil, primaryHost: "devbox", secondaryHost: "local")?
+              .first.flatMap { ($0["subscriptions"] as? [[String: Any]])?.first?["_host"] as? String } == "devbox")
+    check("host usage: resolveUsageHost prefers explicit valid host, else healthy owning host, rejecting unknown hosts",
+          resolveUsageHost(provider: "codex", explicit: "local", serverUsage: [["id": "codex", "state": "ok"]], localUsage: nil, primaryHost: "devbox", fallbackHost: "devbox") == "local"
+          && resolveUsageHost(provider: "codex", explicit: "evil", serverUsage: [["id": "codex", "state": "out"]], localUsage: [["id": "codex", "state": "ok"]], primaryHost: "devbox", fallbackHost: "devbox") == "local"
+          && resolveUsageHost(provider: "codex", explicit: nil, serverUsage: [["id": "codex", "state": "ok"]], localUsage: [["id": "codex", "state": "ok"]], primaryHost: "devbox", fallbackHost: "local") == "devbox")
+    check("usage reset validation: accepts safe provider/subscription/reset tokens and rejects shell metacharacters",
+          isValidUsageToken("codex") && isValidUsageToken("work_1-a") && !isValidUsageToken("../bad") && !isValidUsageToken("")
+          && isValidResetToken("cred_123:abc-456.7") && !isValidResetToken("bad;rm -rf /") && !isValidResetToken(""))
     check("glance: says a bar for VoiceOver", glanceSays(GlanceBar(pct: 42.4)) == "42% used" && glanceSays(GlanceBar(pct: nil)) == "reset since" && glanceSays(nil) == "not reported")
     check("glance: agents' marks", glanceMark("codex") == "openai" && glanceMark("claude") == "claude" && glanceMark("gemini") == "agy" && glanceMark("pi") == "terminal")
 

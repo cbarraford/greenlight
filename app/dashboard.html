@@ -163,7 +163,27 @@ body.hasdock main{padding-right:var(--dock-w)}
 .urow .uwin .ul{overflow-wrap:anywhere}
 .urow .uwin .ubar{width:100%} .urow .uwin .upct{text-align:right} .urow .uwin .ur{text-align:right}
 .urow .unote{display:flex;gap:var(--ds-space-4);align-items:flex-start;padding-left:var(--ds-space-24);color:var(--ds-fg-muted);font:var(--ds-type-caption)}
-.urow .unote.bad{color:var(--ds-status-crashed-fg)} .urow .unote .dsi{flex-shrink:0;margin-top:1px}
+.urow .unote.bad{color:var(--ds-status-crashed-fg)} .urow .unote.warn{color:var(--ds-status-needs-fg)} .urow .unote .dsi{flex-shrink:0;margin-top:1px}
+.urow .uact{display:flex;align-items:center;justify-content:space-between;gap:var(--ds-space-8);padding-left:var(--ds-space-24);margin-top:var(--ds-space-4)}
+.urow .uavail{color:var(--ds-fg-muted);font:var(--ds-type-caption);min-width:0}
+.umpop .ubtn{display:inline-flex;align-items:center;justify-content:center;gap:var(--ds-space-4);height:24px;padding:0 var(--ds-space-8);border:0;border-radius:var(--ds-radius-sm);background:var(--ds-element-hover);color:var(--ds-fg-default);font:var(--ds-type-label);white-space:nowrap;cursor:default;flex-shrink:0}
+.umpop .ubtn:hover:not(:disabled){background:var(--ds-element-active)}
+.umpop .ubtn:active:not(:disabled){transform:scale(.97)}
+.umpop .ubtn:focus-visible{outline:none;box-shadow:var(--ds-ring)}
+.umpop .ubtn:disabled{background:var(--ds-element-rest);color:var(--ds-fg-faint)}
+.umpop .ubtn.danger{background:var(--ds-status-crashed-solid);color:var(--ds-status-crashed-on-solid)}
+.umpop .ubtn.danger:hover:not(:disabled){background:var(--ds-red-10)}
+.umpop .ubtn.danger:disabled{background:var(--ds-element-rest);color:var(--ds-fg-faint)}
+.urow .uconfirm{display:flex;flex-direction:column;gap:var(--ds-space-8);margin-left:var(--ds-space-24);margin-top:var(--ds-space-4);padding:var(--ds-space-8);border:1px solid var(--ds-border-subtle);border-radius:var(--ds-radius-md);background:var(--ds-bg-sunken)}
+.urow .uconfirm-h{font:var(--ds-type-strong);color:var(--ds-fg-default)}
+.urow .uconfirm-target{font:var(--ds-type-label);color:var(--ds-fg-default)}
+.urow .uconfirm-d{display:flex;flex-direction:column;gap:var(--ds-space-4);font:var(--ds-type-caption);color:var(--ds-fg-muted)}
+.urow .uconfirm-acts{display:flex;align-items:center;justify-content:flex-end;gap:var(--ds-space-8)}
+.urow .uconfirm .ubtn:not(.danger){background:var(--ds-bg-raised);border:1px solid var(--ds-border-subtle)}
+.urow .uconfirm .ubtn:not(.danger):hover:not(:disabled){background:var(--ds-element-hover)}
+.umpop .uspin{animation:uspin var(--ds-duration-spinner) linear infinite}
+@keyframes uspin{to{transform:rotate(360deg)}}
+@media (prefers-reduced-motion: reduce){.umpop .uspin{animation:none}}
 .umpop .ufoot{color:var(--ds-fg-faint);font:var(--ds-type-caption)}
 /* usage-meters:end */
 #umpop{z-index:40} .foot .ums{margin-left:auto} .foot.tightest .ums{flex-shrink:1;min-width:0;overflow-x:auto;scrollbar-width:none}  /* the meters end the footer (issue 393), on a workspace page too (no spacer there) */
@@ -2774,9 +2794,19 @@ function barTail(){  // bell and chat toggle; new tasks start from Chief in the 
 // usage-meters:start
 // usage meters (issue 193): each configured agent's plan usage (usage.py, through the snapshot or dash.py trees). The footer shows one
 // meter per agent, in config `agents` order: its mark, a bar, % used and the tightest window's reset; clicking a meter opens that provider's windows.
-const UM = {list: [], pop: null, at: "", hint: "", clear: () => 0};  // clear: what the page keeps free at its right
+const UM = {list: [], pop: null, at: "", hint: "", clear: () => 0, reset: null, confirm: null, busy: new Set(), feedback: new Map()};  // clear: what the page keeps free at its right
 const UM_STALE = 600;  // seconds: older windows say how old they are
 function umEl(tag, cls, ...kids){ const e = document.createElement(tag); if (cls) e.className = cls; for (const k of kids) if (k != null && k !== false) e.append(k); return e }
+const umRowKey = (provider, sub) => `${provider}#${sub || "default"}`;
+const umCanReset = p => typeof UM.reset === "function" && !!p && p.state === "ok" && !!p.reset && p.reset.supported === true;
+function umUuid(){
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") return crypto.randomUUID();
+  return "gl-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 12);
+}
+function umExpiry(ts){
+  if (!(ts > 0)) return "";
+  try { return new Date(ts * 1000).toLocaleDateString([], {month: "short", day: "numeric"}) } catch { return "" }
+}
 const umMark = id => ({claude: "claude", codex: "openai", agy: "agy", gemini: "agy"}[id] || "terminal");
 const umTone = pct => { const r = Math.round(pct); return r >= 100 ? "full" : r >= 80 ? "near" : "" };  // amber near the limit, red at it
 function umWins(p){
@@ -2861,8 +2891,59 @@ function umNote(p, w){
   if (p.note) return umEl("div", "unote", dsIcon("info", 12), p.note);
   return null;
 }
-function umRow(p){
-  const w = umTight(p), r = umEl("div", "urow"); r.dataset.id = p.id; r.dataset.state = p.state;
+function umRowsOf(p){
+  return Array.isArray(p.subscriptions) ? p.subscriptions.map(s => [s, p]) : [[p, null]];
+}
+function umRowMeta(p, parent){
+  const provider = p.provider || p.id;
+  const providerName = (parent && parent.name) || p.name || provider;
+  const subscription = p.provider ? p.id : "default";
+  const subLabel = p.provider ? (p.label || p.id) : (p.label || "Default");
+  const host = p._host || (parent && parent._host) || "";
+  return {provider, providerName, subscription, subLabel, host, key: umRowKey(provider, subscription)};
+}
+function umConfirmBox(p, m){
+  const busy = UM.busy.has(m.key), reset = p.reset || {};
+  const box = umEl("div", "uconfirm");
+  box.setAttribute("role", "region");
+  box.setAttribute("aria-label", `Confirm usage reset for ${m.providerName} ${m.subLabel}`);
+  box.append(
+    umEl("div", "uconfirm-h", `Reset ${m.providerName} usage?`),
+    umEl("div", "uconfirm-target", `Subscription: ${m.subLabel}` + (p.plan ? ` (${p.plan})` : ""))
+  );
+  const details = umEl("div", "uconfirm-d");
+  if (reset.title) details.append(umEl("div", "", reset.title));
+  details.append(umEl("div", "", reset.cost || "Uses a provider usage reset (cannot be undone)."));
+  if (reset.description) details.append(umEl("div", "", reset.description));
+  const exp = umExpiry(reset.expires_at);
+  if (exp) details.append(umEl("div", "", `Credit expires ${exp}.`));
+  details.append(umEl("div", "", reset.effect || "Resets eligible usage windows for this subscription. Other subscriptions are not affected."));
+  box.append(details);
+  const cancel = umEl("button", "ubtn ucancel-btn", "Cancel");
+  Object.assign(cancel, {type: "button", disabled: busy});
+  cancel.addEventListener("click", () => {
+    if (UM.busy.has(m.key)) return;
+    UM.confirm = null;
+    if (UM.pop) { umFill(UM.pop); umPlace(); UM.pop.querySelector(`.ureset-btn[data-key="${CSS.escape(m.key)}"]`)?.focus() }
+  });
+  const go = umEl("button", "ubtn danger uconfirm-btn",
+    busy ? dsIcon("working", 12, {cls: "uspin"}) : null,
+    busy ? "Resetting…" : "Confirm reset");
+  Object.assign(go, {type: "button", disabled: busy});
+  go.addEventListener("click", () => {
+    if (UM.busy.has(m.key) || !UM.confirm || typeof UM.reset !== "function") return;
+    const req = {provider: m.provider, subscription: m.subscription, host: m.host,
+      creditId: UM.confirm.creditId || "", idempotencyKey: UM.confirm.idempotencyKey};
+    UM.busy.add(m.key); UM.feedback.delete(m.key);
+    if (UM.pop) { umFill(UM.pop); umPlace() }
+    UM.reset(req);
+  });
+  box.append(umEl("div", "uconfirm-acts", cancel, go));
+  return box;
+}
+function umRow(p, parent){
+  const w = umTight(p), r = umEl("div", "urow"), m = umRowMeta(p, parent);
+  r.dataset.id = p.id; r.dataset.state = p.state; r.dataset.sub = m.subscription;
   if (p.state !== "failed" && umStale(p)) r.classList.add("stale");
   const wLeft = w && p.state !== "na" ? umIn(w.resets) : "";
   r.append(umEl("div", "urh", dsIcon(umMark(p.provider || p.id), 16, {cls: "umk"}), umEl("b", "", p.label || p.name), p.plan ? umEl("span", "uplan", p.plan) : null, umEl("span", "sp"),
@@ -2878,20 +2959,72 @@ function umRow(p){
   if (umWins(p).some(x => x.family) || ["agy", "claude", "pi", "gemini"].includes(p.provider || p.id) && umWins(p).some(x => /^(opus|sonnet|fable|haiku|claude|gpt|gemini|flash|pro|lite)$/i.test(x.label)))
     r.append(umEl("div", "unote", "When a family pool is full, routing skips its models until reset."));
   const n = umNote(p, w); if (n) r.append(n);
+  const isConfirm = UM.confirm && UM.confirm.key === m.key;
+  if (isConfirm) {
+    r.append(umConfirmBox(p, m));
+  } else if (umCanReset(p)) {
+    const busy = UM.busy.has(m.key);
+    const avail = Number.isFinite(p.reset.available) && p.reset.available > 0 ? p.reset.available : 0;
+    const availText = avail ? `${avail} reset ${avail === 1 ? "credit" : "credits"} available` : "Reset available";
+    const btn = umEl("button", "ubtn ureset-btn",
+      busy ? dsIcon("working", 12, {cls: "uspin"}) : dsIcon("undo", 12),
+      busy ? "Resetting…" : "Reset…");
+    Object.assign(btn, {type: "button", disabled: busy});
+    btn.dataset.key = m.key;
+    btn.setAttribute("aria-label", `Reset usage for ${m.providerName} (${m.subLabel})`);
+    btn.addEventListener("click", () => {
+      UM.feedback.delete(m.key);
+      UM.confirm = {...m, creditId: p.reset.credit_id || "", idempotencyKey: umUuid()};
+      if (UM.pop) { umFill(UM.pop); umPlace(); UM.pop.querySelector(".ucancel-btn")?.focus() }
+    });
+    r.append(umEl("div", "uact", umEl("span", "uavail", availText), btn));
+  }
+  const fb = UM.feedback.get(m.key);
+  if (fb && !isConfirm) {
+    const ic = fb.tone === "ok" ? "done-fill" : fb.tone === "warn" ? "needs-fill" : "crashed-fill";
+    const res = umEl("div", `unote uresult ${fb.tone}`, dsIcon(ic, 12), fb.text);
+    res.setAttribute("role", "status");
+    r.append(res);
+  }
   return r;
 }
 function umFill(pop){
   const p = UM.list.find(x => x.id === UM.at);
   if (!p) return umClose();
+  const rows = umRowsOf(p);
+  if (UM.confirm && !UM.busy.has(UM.confirm.key)) {
+    const hit = rows.find(([row, par]) => umRowMeta(row, par).key === UM.confirm.key);
+    if (!hit || !umCanReset(hit[0])) {
+      if (hit) UM.feedback.set(UM.confirm.key, {tone: "warn", text: "Reset is no longer available for this subscription."});
+      UM.confirm = null;
+    }
+  }
+  const ae = document.activeElement, focusCls = pop.contains(ae) ? (ae.classList.contains("ucancel-btn") ? ".ucancel-btn" : ae.classList.contains("uconfirm-btn") ? ".uconfirm-btn" : ae.classList.contains("ureset-btn") && ae.dataset.key ? `.ureset-btn[data-key="${CSS.escape(ae.dataset.key)}"]` : null) : null;
   pop.setAttribute("aria-label", `${p.name} plan usage`);
-  pop.replaceChildren(umEl("div", "urows", ...(Array.isArray(p.subscriptions) ? p.subscriptions.map(umRow) : [umRow(p)])),
+  pop.replaceChildren(umEl("div", "urows", ...rows.map(([row, par]) => umRow(row, par))),
     umEl("div", "ufoot", "Refreshes every minute" + (UM.hint ? `; ${UM.hint}` : ".")));
+  if (focusCls) pop.querySelector(focusCls)?.focus({preventScroll: true});
+}
+function umResetResult(r){
+  if (!r || typeof r !== "object") return;
+  const provider = String(r.provider || ""), sub = String(r.subscription || "default");
+  const key = umRowKey(provider, sub);
+  UM.busy.delete(key);
+  if (UM.confirm && UM.confirm.key === key) UM.confirm = null;
+  const status = String(r.status || "");
+  const isUncertain = status === "uncertain" || r.uncertain === true;
+  const tone = status === "reset" ? "ok" : (status === "reset_refresh_failed" || isUncertain) ? "warn" : "bad";
+  const text = String(r.message || (isUncertain
+    ? (r.error ? `Reset outcome is uncertain: ${r.error}. Check your usage before trying again.` : "Reset outcome is uncertain. Check your usage before trying again.")
+    : (r.error || (tone === "ok" ? "Usage reset confirmed and refreshed." : "Reset failed."))));
+  UM.feedback.set(key, {tone, text});
+  if (UM.pop) { umFill(UM.pop); umPlace() }
 }
 const umFind = id => [...document.querySelectorAll(".um")].find(x => x.dataset.id === id);
 const umFocusId = f => f.contains(document.activeElement) && document.activeElement.classList.contains("um") ? document.activeElement.dataset.id : null;
 const umRestoreFocus = (f, id) => { if (id) [...f.querySelectorAll(".um")].find(x => x.dataset.id === id)?.focus({preventScroll: true}) };
 function umSync(){ document.querySelectorAll(".um").forEach(b => b.setAttribute("aria-expanded", String(!!UM.pop && UM.at === b.dataset.id))) }
-function umClose(){ if (!UM.pop) return; UM.pop.remove(); UM.pop = null; UM.at = ""; umSync() }
+function umClose(){ if (!UM.pop) return; UM.pop.remove(); UM.pop = null; UM.at = ""; UM.confirm = null; UM.feedback.clear(); umSync() }
 function umPlace(){
   if (!UM.pop) return;
   const anchor = umFind(UM.at) || document.querySelector(".um");
@@ -2905,7 +3038,7 @@ function umPlace(){
 function umToggle(anchor){
   const id = anchor.dataset.id;
   if (UM.pop && UM.at === id) return umClose();
-  UM.at = id;
+  UM.at = id; UM.confirm = null; UM.feedback.clear();
   if (!UM.pop) {
     const pop = UM.pop = umEl("div", "umpop"); pop.id = "umpop"; pop.tabIndex = -1; pop.setAttribute("role", "dialog");
     document.body.append(pop);
@@ -2914,16 +3047,23 @@ function umToggle(anchor){
   umPlace(); umSync(); UM.pop.focus({preventScroll: true});
 }
 addEventListener("pointerdown", e => { if (UM.pop && !e.target?.closest?.("#umpop, .um")) umClose() }, true);
-// Esc closes it only from inside it or its meter: a terminal or find bar elsewhere keeps its own Esc
+// Esc cancels an open reset confirmation first, then closes the popover; terminals and find bars elsewhere keep their own Esc
 addEventListener("keydown", e => {
   const ae = document.activeElement;
   if (e.key !== "Escape" || !UM.pop || !(UM.pop.contains(ae) || ae?.classList.contains("um") || ae === document.body)) return;
   e.stopPropagation(); e.preventDefault();
+  if (UM.confirm && !UM.busy.has(UM.confirm.key)) {
+    const k = UM.confirm.key; UM.confirm = null;
+    umFill(UM.pop); umPlace();
+    UM.pop.querySelector(`.ureset-btn[data-key="${CSS.escape(k)}"]`)?.focus();
+    return;
+  }
   const at = UM.at; umClose();
   (umFind(at) || document.querySelector(".um"))?.focus();
 }, true);
 // usage-meters:end
 UM.hint = "↻ in the footer refreshes it with the scan.";
+UM.reset = req => post({cmd: "usageReset", ...req});
 UM.clear = () => {  // the meters end the footer (issue 393): while the orb shows, a popover keeps clear of its default spot and the dock gutter, the sum #fsbox uses (a dragged orb can still cover it; with orbs hidden it may overlay the dock until closed)
   const s = getComputedStyle(document.documentElement), orb = parseFloat(s.getPropertyValue("--orb-w")) || 0;
   return orb ? (parseFloat(s.getPropertyValue("--dock-w")) || 0) + orb + 8 : 0 };
@@ -8245,6 +8385,14 @@ window.mc = {
     const sameRows = !beforeEdit.size;
     if (!sameRows) snap.pucks = snap.pucks.map(p => beforeEdit.get(p) || p);
     receiveBoard(snap, sameRows);
+  },
+  usageResetResult(r){
+    if (r && Array.isArray(r.usage)) {
+      if (ui.raw) ui.raw = {...ui.raw, usage: r.usage};
+      if (ui.snap) ui.snap = {...ui.snap, usage: r.usage};
+      footer();
+    }
+    umResetResult(r);
   },
   update(snap){ receiveBoard(snap) },
   answerState(r){  // Core.answer: an answer's sending/sent/done (no agent work)/failed/stale, for each workspace it's about

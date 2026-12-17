@@ -821,3 +821,265 @@ def test_usage_default_order_combines_subscriptions_and_active_sources(gl_home, 
     assert [(s["id"], s["name"], s["state"]) for s in result[0]["subscriptions"]] == [
         ("work", "Claude", "ok"), ("personal", "Claude", "out")]
     assert result[1]["pools"] == [{"label": "Week", "pct": 100, "family": "Gemini", "retained": True}]
+
+
+def _write_fake_codex(tmp_path, script_body):
+    exe = tmp_path / "fake-codex"
+    exe.write_text("#!/usr/bin/env python3\n" + script_body)
+    exe.chmod(0o755)
+    return str(exe)
+
+
+def test_codex_reset_capability_gated_by_credits_and_cli_support(provider_home, monkeypatch, tmp_path):
+    """Reset metadata appears only when Codex reports applicable credits AND codex app-server confirms support;
+    rollout fallbacks, failed refreshes, pi, and unsupported providers never expose reset."""
+    codex_dir = provider_home / ".codex"
+    codex_dir.mkdir(exist_ok=True)
+    (codex_dir / "auth.json").write_text(json.dumps({"tokens": {"access_token": "tok-c", "account_id": "acc-1"}}))
+    future_exp = int(time.time()) + 86400 * 5
+
+    # 1. available_count == 0 or applicable_available_count == 0 -> hidden, no app-server spawn
+    orig_rpc = usage._codex_rpc
+    spawned = []
+    monkeypatch.setattr(usage, "_codex_rpc", lambda *a, **kw: spawned.append(a) or ("ok", {}))
+    for rlc in (None, {"available_count": 0, "applicable_available_count": 0}, {"available_count": 2, "applicable_available_count": 0}):
+        rec = {**CODEX_REC, **({"rate_limit_reset_credits": rlc} if rlc is not None else {})}
+        monkeypatch.setattr(usage, "_get", lambda url, hdr, body=None, r=rec: r)
+        entry = usage.fetch("codex")
+        assert entry["state"] == "ok" and "reset" not in entry and "reset" not in usage.view(entry)
+    assert not spawned, "no app-server probe when no applicable credits exist"
+
+    # 2. pi calling _codex_api never inherits reset even if wham/usage returns applicable credits
+    (provider_home / "pi" / "auth.json").write_text(json.dumps({"openai-codex": {"type": "oauth", "access": "tok-pi", "expires": int(time.time()) + 3600}}))
+    with_credits = {**CODEX_REC, "rate_limit_reset_credits": {"available_count": 2, "applicable_available_count": 1}}
+    monkeypatch.setattr(usage, "_get", lambda url, hdr, body=None: with_credits)
+    pi_entry = usage.fetch("pi")
+    assert pi_entry["state"] == "ok" and "reset" not in pi_entry and not spawned
+
+    # 3. Real fake codex app-server subprocess verifies support and returns disclosure metadata
+    fake_bin = _write_fake_codex(tmp_path, f"""
+import json, os, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    if m == "initialize":
+        print(json.dumps({{"jsonrpc": "2.0", "id": msg["id"], "result": {{"userAgent": "fake"}}}}), flush=True)
+    elif m == "account/rateLimits/read":
+        print(json.dumps({{"jsonrpc": "2.0", "id": msg["id"], "result": {{
+            "rateLimits": {{}},
+            "rateLimitResetCredits": {{
+                "availableCount": 2,
+                "credits": [
+                    {{"id": "cred_exp", "resetType": "codexRateLimits", "status": "redeemed", "grantedAt": 1}},
+                    {{"id": "cred_ok", "resetType": "codexRateLimits", "status": "available", "grantedAt": 1,
+                      "expiresAt": {future_exp}, "title": "Referral reset", "description": "Clears active Codex limits."}}
+                ]
+            }}
+        }}}}), flush=True)
+""")
+    monkeypatch.setattr(usage, "_codex_rpc", orig_rpc)
+    monkeypatch.setattr(usage.harness, "binary", lambda name: fake_bin if name == "codex" else name)
+    monkeypatch.setattr(usage, "_get", lambda url, hdr, body=None: with_credits)
+    ok_entry = usage.fetch("codex")
+    assert ok_entry["state"] == "ok"
+    v = usage.view(ok_entry)
+    assert v["reset"]["supported"] is True
+    assert v["reset"]["available"] == 1 and v["reset"]["total"] == 2
+    assert v["reset"]["credit_id"] == "cred_ok" and v["reset"]["title"] == "Referral reset"
+    assert v["reset"]["expires_at"] == future_exp
+    assert "cannot be undone" in v["reset"]["cost"]
+
+    # 4. Failed refresh drops reset (never keeps stale capability when state is failed)
+    failed = usage.merge(ok_entry, {"id": "codex", "name": "Codex", "state": "failed", "note": "network", "tried": int(time.time()), "next": int(time.time()) + 60})
+    assert failed["state"] == "failed" and "reset" not in usage.view(failed)
+
+    # 5. Old/unsupported codex CLI hides reset instead of exposing a dead button
+    bad_bin = _write_fake_codex(tmp_path, """
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg.get("method") == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {}}), flush=True)
+    elif msg.get("method") == "account/rateLimits/read":
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32601, "message": "Method not found"}}), flush=True)
+""")
+    monkeypatch.setattr(usage.harness, "binary", lambda name: bad_bin if name == "codex" else name)
+    no_cli = usage.fetch("codex")
+    assert no_cli["state"] == "ok" and "reset" not in usage.view(no_cli)
+
+
+def test_reset_subscription_executes_scoped_codex_reset_and_refreshes(provider_home, monkeypatch, tmp_path):
+    """Executing a Codex reset runs codex app-server under only the confirmed subscription's CODEX_HOME,
+    refreshes only that subscription's usage and next reset time, and leaves sibling subscriptions untouched."""
+    import greenlight
+
+    work_dir = tmp_path / "codex-work"
+    pers_dir = tmp_path / "codex-personal"
+    for d, tok in ((work_dir, "tok-work"), (pers_dir, "tok-pers")):
+        d.mkdir()
+        (d / "auth.json").write_text(json.dumps({"tokens": {"access_token": tok, "account_id": d.name}}))
+
+    monkeypatch.delenv("GREENLIGHT_USAGE", raising=False)
+    monkeypatch.setitem(greenlight.CONFIG, "agents", ["codex"])
+    monkeypatch.setitem(greenlight.CONFIG, "harnesses", {"codex": {"subscriptions": [
+        {"id": "work", "label": "Work", "home": str(work_dir)},
+        {"id": "personal", "label": "Personal", "home": str(pers_dir)},
+    ]}})
+    now = int(time.time())
+    usage._save({"p": {
+        "codex#work": {"id": "codex#work", "name": "Codex", "state": "ok", "at": now - 60, "plan": "ChatGPT Pro",
+                       "windows": [{"label": "5h", "pct": 100.0, "resets": now + 1800}],
+                       "reset": {"supported": True, "available": 1, "credit_id": "cred_w"}},
+        "codex#personal": {"id": "codex#personal", "name": "Codex", "state": "ok", "at": now - 30, "plan": "ChatGPT Plus",
+                           "windows": [{"label": "5h", "pct": 42.0, "resets": now + 7200}]},
+    }})
+
+    log_file = tmp_path / "rpc-log.json"
+    fake_bin = _write_fake_codex(tmp_path, f"""
+import json, os, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    if m == "initialize":
+        print(json.dumps({{"jsonrpc": "2.0", "id": msg["id"], "result": {{}}}}), flush=True)
+    elif m == "account/rateLimitResetCredit/consume":
+        with open({str(log_file)!r}, "w") as f:
+            json.dump({{"codex_home": os.environ.get("CODEX_HOME"), "params": msg.get("params")}}, f)
+        print(json.dumps({{"jsonrpc": "2.0", "id": msg["id"], "result": {{"outcome": "reset"}}}}), flush=True)
+""")
+    monkeypatch.setattr(usage.harness, "binary", lambda name: fake_bin if name == "codex" else name)
+    fetched_tokens = []
+    new_reset = now + 5 * 3600
+
+    def fake_get(url, hdr, body=None):
+        fetched_tokens.append(hdr.get("Authorization"))
+        return {"plan_type": "pro", "rate_limit": {"primary_window": {"used_percent": 0, "limit_window_seconds": 18000, "reset_at": new_reset}},
+                "rate_limit_reset_credits": {"available_count": 0, "applicable_available_count": 0}}
+
+    monkeypatch.setattr(usage, "_get", fake_get)
+    res = usage.reset_subscription("codex", "work", credit_id="cred_w", idempotency_key="idem-123")
+    assert res["ok"] is True and res["status"] == "reset" and res["refresh_ok"] is True
+    assert fetched_tokens == ["Bearer tok-work"], "only the confirmed subscription was refreshed"
+    logged = json.loads(log_file.read_text())
+    assert logged["codex_home"] == str(work_dir)
+    assert logged["params"] == {"idempotencyKey": "idem-123", "creditId": "cred_w"}
+
+    # Verify refreshed usage and untouched sibling subscription
+    subs = {s["id"]: s for s in res["usage"][0]["subscriptions"]}
+    assert subs["work"]["windows"][0]["pct"] == 0.0 and subs["work"]["windows"][0]["resets"] == new_reset
+    assert "reset" not in subs["work"], "credit consumed -> Reset hidden"
+    assert subs["personal"]["windows"][0]["pct"] == 42.0 and subs["personal"]["windows"][0]["resets"] == now + 7200
+    assert subs["personal"]["at"] == now - 30, "sibling subscription untouched"
+
+
+def test_reset_subscription_failure_modes_and_dash_wrapper(provider_home, monkeypatch, tmp_path):
+    """Distinguishes failed display refresh from failed reset, reports uncertain outcomes,
+    handles provider rejections, and rejects unsupported providers without touching state."""
+    import dash
+
+    codex_dir = provider_home / ".codex"
+    codex_dir.mkdir(exist_ok=True)
+    (codex_dir / "auth.json").write_text(json.dumps({"tokens": {"access_token": "tok-c", "account_id": "acc"}}))
+    monkeypatch.delenv("GREENLIGHT_USAGE", raising=False)
+    now = int(time.time())
+    usage._save({"p": {"codex": {"id": "codex", "name": "Codex", "state": "ok", "at": now - 60,
+                                 "windows": [{"label": "5h", "pct": 95.0, "resets": now + 900}],
+                                 "reset": {"supported": True, "available": 1}}}})
+
+    # 1. Unsupported providers fail cleanly without spawning anything
+    for prov in ("claude", "agy", "gemini", "opencode", "pi"):
+        r = usage.reset_subscription(prov)
+        assert r["ok"] is False and r["status"] == "unsupported" and r["uncertain"] is False
+
+    # 2. Unknown subscription rejected
+    r_bad_sub = usage.reset_subscription("codex", "nope")
+    assert r_bad_sub["ok"] is False and r_bad_sub["status"] == "failed" and r_bad_sub["uncertain"] is False
+
+    orig_rpc = usage._codex_rpc
+    # 3. Confirmed reset + failed display refresh -> ok: True, status: reset_refresh_failed, refresh_ok: False
+    monkeypatch.setattr(usage, "_codex_rpc", lambda env, m, p, timeout=20: ("ok", {"outcome": "reset"}))
+    monkeypatch.setattr(usage, "_get", lambda *a, **kw: (_ for _ in ()).throw(usage.Failed("can't reach the usage API", "network")))
+    r_ref_fail = usage.reset_subscription("codex")
+    assert r_ref_fail["ok"] is True and r_ref_fail["status"] == "reset_refresh_failed" and r_ref_fail["refresh_ok"] is False
+    assert "succeeded" in r_ref_fail["message"] and "refreshing" in r_ref_fail["message"]
+    assert "reset" not in usage._load()["codex"], "stale reset capability cleared after confirmed reset"
+
+    # 4. Provider declines: nothingToReset & noCredit
+    monkeypatch.setattr(usage, "_get", lambda *a, **kw: CODEX_REC)
+    monkeypatch.setattr(usage, "_codex_rpc", lambda env, m, p, timeout=20: ("ok", {"outcome": "nothingToReset"}))
+    r_ntr = usage.reset_subscription("codex")
+    assert r_ntr["ok"] is False and r_ntr["status"] == "nothing_to_reset" and r_ntr["uncertain"] is False
+
+    monkeypatch.setattr(usage, "_codex_rpc", lambda env, m, p, timeout=20: ("ok", {"outcome": "noCredit"}))
+    r_nc = usage.reset_subscription("codex")
+    assert r_nc["ok"] is False and r_nc["status"] == "no_credit" and r_nc["uncertain"] is False
+
+    # 5. Drop/EOF AFTER sending consume -> uncertain outcome
+    eof_bin = _write_fake_codex(tmp_path, """
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg.get("method") == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {}}), flush=True)
+    elif msg.get("method") == "account/rateLimitResetCredit/consume":
+        sys.exit(1)
+""")
+    monkeypatch.setattr(usage, "_codex_rpc", orig_rpc)
+    monkeypatch.setattr(usage.harness, "binary", lambda name: eof_bin if name == "codex" else name)
+    monkeypatch.setattr(usage, "_get", lambda *a, **kw: CODEX_REC)
+    r_unc = usage.reset_subscription("codex")
+    assert r_unc["ok"] is False and r_unc["status"] == "uncertain" and r_unc["uncertain"] is True
+    assert "uncertain" in r_unc["message"].lower()
+
+    # 6. Pre-send failure (initialize fails) -> definite failed, NOT uncertain
+    pre_bin = _write_fake_codex(tmp_path, "import sys; sys.exit(1)\n")
+    monkeypatch.setattr(usage.harness, "binary", lambda name: pre_bin if name == "codex" else name)
+    r_pre = usage.reset_subscription("codex")
+    assert r_pre["ok"] is False and r_pre["status"] == "failed" and r_pre["uncertain"] is False
+
+    # 7. RPC deterministic vs transient error classification + dash.usage_reset JSON wrapper
+    monkeypatch.setattr(usage, "_codex_rpc", lambda env, m, p, timeout=20: ("rpc_error", {"code": -32601, "message": "Method not found"}))
+    r_det = dash.usage_reset("codex", "default", json.dumps({"idempotency_key": "k-1"}))
+    assert r_det["ok"] is False and r_det["status"] == "failed" and r_det["uncertain"] is False
+
+    monkeypatch.setattr(usage, "_codex_rpc", lambda env, m, p, timeout=20: ("rpc_error", {"code": -32000, "message": "HTTP 503 service unavailable"}))
+    r_tr = dash.usage_reset("codex", "default", "{}")
+    assert r_tr["ok"] is False and r_tr["status"] == "uncertain" and r_tr["uncertain"] is True
+
+
+def test_codex_rpc_handles_coalesced_notifications_and_post_reset_skips_stale_rollout(provider_home, monkeypatch, tmp_path):
+    """Coalesced notification + response frames in one pipe write do not hang select(), and a post-reset API
+    failure never falls back to a stale pre-reset rollout file to falsely claim refresh_ok."""
+    codex_dir = provider_home / ".codex"
+    codex_dir.mkdir(exist_ok=True)
+    (codex_dir / "auth.json").write_text(json.dumps({"tokens": {"access_token": "tok-c", "account_id": "acc"}}))
+    # Write a fresh local rollout file with pre-reset 98% usage
+    rdir = codex_dir / "sessions" / "2026" / "12" / "16"
+    rdir.mkdir(parents=True)
+    now = int(time.time())
+    (rdir / "rollout-recent.jsonl").write_text(json.dumps(_rollout_line(resets_at=now + 3600, ts=datetime.fromtimestamp(now, UTC).isoformat(), pct=98.0)) + "\n")
+    monkeypatch.delenv("GREENLIGHT_USAGE", raising=False)
+
+    # Fake codex writes an async notification AND the id:2 response in a single write() call
+    burst_bin = _write_fake_codex(tmp_path, """
+import json, os, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    if m == "initialize":
+        os.write(1, (json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {}}) + "\\n").encode())
+    elif m == "account/rateLimitResetCredit/consume":
+        payload = (
+            json.dumps({"jsonrpc": "2.0", "method": "account/rateLimits/updated", "params": {}}) + "\\n"
+            + json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"outcome": "reset"}}) + "\\n"
+        ).encode()
+        os.write(1, payload)
+""")
+    monkeypatch.setattr(usage.harness, "binary", lambda name: burst_bin if name == "codex" else name)
+    monkeypatch.setattr(usage, "_get", lambda *a, **kw: (_ for _ in ()).throw(usage.Failed("can't reach the usage API", "network")))
+
+    t0 = time.monotonic()
+    res = usage.reset_subscription("codex")
+    assert time.monotonic() - t0 < 5.0, "coalesced notification + response must not block until timeout"
+    assert res["ok"] is True and res["status"] == "reset_refresh_failed" and res["refresh_ok"] is False
+    assert "succeeded, but refreshing displayed usage failed" in res["message"]

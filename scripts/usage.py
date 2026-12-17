@@ -32,12 +32,15 @@ import http.client
 import json
 import math
 import os
+import re
+import select
 import subprocess
 import sys
 import time
 import unicodedata
 import urllib.error
 import urllib.request
+import uuid
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
@@ -46,10 +49,12 @@ from typing import TypeGuard
 
 import diag
 import harness
+import harness_limits
 import subscriptions
 from greenlight import CONFIG, DEFAULT_AGENTS, STATE
 
-TTL, RATE_WAIT, KEYCHAIN_WAIT, TIMEOUT = 60, 300, 6 * 3600, 8
+TTL, RATE_WAIT, KEYCHAIN_WAIT, TIMEOUT, RESET_TIMEOUT = 60, 300, 6 * 3600, 8, 20
+_SAFE_TOKEN_RE = re.compile(r"[A-Za-z0-9_.:-]{1,256}\Z")
 NAMES = {"claude": "Claude", "codex": "Codex", "opencode": "OpenCode", "pi": "Pi", "agy": "Antigravity", "gemini": "Gemini"}
 CLAUDE_URL = "https://api.anthropic.com/api/oauth/usage"
 CODEX_URL = "https://chatgpt.com/backend-api/wham/usage"
@@ -257,10 +262,159 @@ def _plan(p):
     return {"plan": f"ChatGPT {p.title()}"} if isinstance(p, str) and p else {}
 
 
-def _codex_api(token, account):
+def _codex_reset_counts(d):
+    """Extract (applicable, total) banked reset credit counts from wham/usage, or (0, 0) when absent/unusable."""
+    rlc = d.get("rate_limit_reset_credits")
+    if not isinstance(rlc, dict):
+        return 0, 0
+    raw_avail = rlc.get("available_count")
+    avail = max(0, int(raw_avail)) if _num(raw_avail) else 0
+    if "applicable_available_count" in rlc:
+        raw_app = rlc.get("applicable_available_count")
+        applicable = max(0, int(raw_app)) if _num(raw_app) else 0
+    else:
+        applicable = avail
+    return applicable, max(avail, applicable)
+
+
+def _codex_env(explicit_root=None):
+    """Environment for `codex app-server`: isolated to a configured subscription's CODEX_HOME, or inherited when None."""
+    env = os.environ.copy()
+    if explicit_root is not None:
+        if subscriptions.is_default("codex", explicit_root):
+            env.pop("CODEX_HOME", None)
+        else:
+            env["CODEX_HOME"] = str(explicit_root)
+    return env
+
+
+def _codex_rpc_read(fd, buf, req_id, deadline):
+    """Read newline-delimited JSON-RPC frames from unbuffered fd using `buf`, draining buffered lines before select()."""
+    while True:
+        while (nl := buf.find(b"\n")) != -1:
+            raw = bytes(buf[:nl])
+            del buf[:nl + 1]
+            with contextlib.suppress(ValueError, UnicodeDecodeError):
+                msg = json.loads(raw.decode("utf-8"))
+                if isinstance(msg, dict) and msg.get("id") == req_id:
+                    if "error" in msg and isinstance(msg["error"], dict):
+                        return "rpc_error", msg["error"]
+                    if "result" in msg:
+                        return "ok", msg["result"]
+                    return "bad_reply", None
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return "timeout", None
+        ready, _, _ = select.select([fd], [], [], min(0.5, left))
+        if not ready:
+            continue
+        chunk = os.read(fd, 4096)
+        if not chunk:
+            return "eof", None
+        buf.extend(chunk)
+
+
+def _codex_rpc(env, method, params=None, timeout=15):
+    """Run one official `codex app-server` JSON-RPC request scoped to `env`.
+    Returns (kind, payload):
+      ('ok', result) | ('rpc_error', error_dict) | ('pre_error', note) | ('uncertain', note).
+    Failures after `method` is written to stdin are reported as 'uncertain' so callers never misreport a completed reset."""
+    cmd = [harness.binary("codex"), "app-server", "--listen", "stdio://"]
+    try:
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0, env=env)
+    except OSError:
+        return "pre_error", "Codex CLI could not be started"
+    sent = False
+    try:
+        assert proc.stdin is not None and proc.stdout is not None
+        fd, buf = proc.stdout.fileno(), bytearray()
+        deadline = time.monotonic() + timeout
+        proc.stdin.write((json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                                      "params": {"clientInfo": {"name": "greenlight", "version": "1.0"}}}) + "\n").encode("utf-8"))
+        proc.stdin.flush()
+        ikind, ires = _codex_rpc_read(fd, buf, 1, deadline)
+        if ikind != "ok":
+            msg = ires.get("message") if isinstance(ires, dict) and isinstance(ires.get("message"), str) else ikind
+            return "pre_error", f"Codex app-server could not initialize ({msg})"
+        proc.stdin.write((json.dumps({"jsonrpc": "2.0", "method": "initialized"}) + "\n").encode("utf-8"))
+        req = {"jsonrpc": "2.0", "id": 2, "method": method, "params": {} if params is None else params}
+        proc.stdin.write((json.dumps(req) + "\n").encode("utf-8"))
+        proc.stdin.flush()
+        sent = True
+        rkind, rres = _codex_rpc_read(fd, buf, 2, deadline)
+        if rkind in ("ok", "rpc_error"):
+            return rkind, rres
+        why = "timed out waiting for confirmation" if rkind == "timeout" else "closed before confirming" if rkind == "eof" else "sent an unreadable reply"
+        return "uncertain", f"Codex {why}"
+    except OSError:
+        return ("uncertain", "Codex stopped responding before confirming") if sent else ("pre_error", "Codex CLI closed before sending the request")
+    finally:
+        with contextlib.suppress(OSError):
+            if proc.stdin:
+                proc.stdin.close()
+        with contextlib.suppress(OSError):
+            if proc.stdout:
+                proc.stdout.close()
+        with contextlib.suppress(OSError):
+            proc.terminate()
+            proc.wait(timeout=2)
+        with contextlib.suppress(OSError):
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=2)
+
+
+def _codex_reset_meta(explicit_root, applicable, avail):
+    """Verify Codex CLI reset support and build disclosure metadata via `account/rateLimits/read`. Returns None if unavailable."""
+    if applicable <= 0:
+        return None
+    kind, res = _codex_rpc(_codex_env(explicit_root), "account/rateLimits/read", {}, timeout=10)
+    if kind != "ok" or not isinstance(res, dict):
+        return None
+    rlc = res.get("rateLimitResetCredits")
+    if not isinstance(rlc, dict) or not _num(rlc.get("availableCount")) or int(rlc["availableCount"]) <= 0:
+        return None
+    credits = rlc.get("credits")
+    picked = None
+    count = min(applicable, int(rlc["availableCount"]))
+    if isinstance(credits, list):
+        eligible = [c for c in credits if isinstance(c, dict)
+                    and c.get("status") == "available" and c.get("resetType") == "codexRateLimits"]
+        if not eligible:
+            return None
+        if len(credits) >= int(rlc["availableCount"]):
+            count = min(count, len(eligible))
+        picked = min(eligible, key=lambda c: c["expiresAt"] if _num(c.get("expiresAt")) and c["expiresAt"] > 0 else float("inf"))
+    noun = "credit" if count == 1 else "credits"
+    meta = {
+        "supported": True,
+        "kind": "banked_credit",
+        "available": count,
+        "total": max(count, int(rlc["availableCount"]), avail),
+        "cost": f"Uses 1 of {count} available reset {noun} (free, cannot be undone).",
+        "effect": "Resets eligible Codex usage windows for this subscription and starts a new rolling window.",
+    }
+    if picked:
+        if isinstance(picked.get("id"), str) and _SAFE_TOKEN_RE.fullmatch(picked["id"]):
+            meta["credit_id"] = picked["id"]
+        if isinstance(picked.get("title"), str) and picked["title"].strip():
+            meta["title"] = picked["title"].strip()[:120]
+        if isinstance(picked.get("description"), str) and picked["description"].strip():
+            meta["description"] = picked["description"].strip()[:240]
+        if _num(picked.get("expiresAt")) and picked["expiresAt"] > 0:
+            meta["expires_at"] = int(picked["expiresAt"])
+    return meta
+
+
+def _codex_api(token, account, *, allow_reset=False, explicit_root=None):
     d = _get(CODEX_URL, {"Authorization": f"Bearer {token}", **({"ChatGPT-Account-Id": account} if account else {})})
     rl = d.get("rate_limit") if isinstance(d.get("rate_limit"), dict) else {}
-    return {"windows": codex_windows(rl), "src": "api", **_plan(d.get("plan_type"))}
+    out = {"windows": codex_windows(rl), "src": "api", **_plan(d.get("plan_type"))}
+    if allow_reset:
+        applicable, avail = _codex_reset_counts(d)
+        if applicable > 0 and (meta := _codex_reset_meta(explicit_root, applicable, avail)):
+            out["reset"] = meta
+    return out
 
 
 def _mtime(f):
@@ -308,23 +462,24 @@ def codex_rollout(root):
     return None
 
 
-def codex(root=None):
+def codex(root=None, *, allow_rollout=True):
+    explicit_root = root
     root = Path(root) if root is not None else Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
     try:
         tok = (_json(root / "auth.json") or {}).get("tokens")
     except Failed as e:  # torn mid-write or unreadable: the rollouts still say; without them it's a failed read, not a sign-out
-        if fall := codex_rollout(root):
+        if allow_rollout and (fall := codex_rollout(root)):
             return {**fall, "note": f"{e.note}; from the last session instead", "_fail": e.note}
         raise
     if isinstance(tok, dict) and tok.get("access_token"):
         try:
-            return _codex_api(tok["access_token"], tok.get("account_id"))
+            return _codex_api(tok["access_token"], tok.get("account_id"), allow_reset=True, explicit_root=explicit_root)
         except Failed as e:
-            if fall := codex_rollout(root):
+            if allow_rollout and (fall := codex_rollout(root)):
                 return {**fall, "note": f"{e.note}; from the last session instead", "_fail": e.note,
                         **({"wait": e.wait} if e.wait > TTL else {})}
             raise
-    if fall := codex_rollout(root):
+    if allow_rollout and (fall := codex_rollout(root)):
         return fall
     raise SignedOut()
 
@@ -508,7 +663,7 @@ SOURCES: dict[str, Callable[..., dict]] = {"claude": claude, "codex": codex, "op
 
 # the cache ------------------------------------------------------------------------------------------------------------
 
-def fetch(name):
+def fetch(name, *, allow_rollout=True):
     """One provider's usage now: an entry for the cache (state out: leave it out of the footer)."""
     now = int(time.time())
     provider, sub = subscriptions.split(name)
@@ -519,7 +674,10 @@ def fetch(name):
             if fn is None:
                 raise Unavailable("Greenlight has no usage source for this agent yet")
             location = subscriptions.directory(provider, sub)
-            out = fn(location) if location else fn()
+            if provider == "codex" and not allow_rollout:
+                out = codex(location, allow_rollout=False)
+            else:
+                out = fn(location) if location else fn()
         except SignedOut:
             sp["state"] = "out"
             return {**base, "state": "out", "next": now + TTL * 5}
@@ -612,6 +770,9 @@ def view(e):
     is also what the app's desktop helpers route on (Core.isLocallyCapped): its windows and its Claude and GPT pools (`other`),
     each pool's `family` standing in for the scope harness_limits reads."""
     out = {k: e[k] for k in ("id", "name", "state", "plan", "note", "windows", "at", "src") if k in e}
+    reset = e.get("reset")
+    if e.get("state") == "ok" and isinstance(reset, dict) and reset.get("supported") is True:
+        out["reset"] = dict(reset)
     if e.get("id") == "agy":
         pools = []
         for key in ("windows", "other"):
@@ -627,6 +788,37 @@ def view(e):
     if isinstance(out.get("windows"), list):
         out["windows"] = [{k: v for k, v in w.items() if k != "scope"} if isinstance(w, dict) else w for w in out["windows"]]
     return out
+
+
+def _configured_names(agents=None):
+    if agents is None:
+        cfg = CONFIG.get("agents") or DEFAULT_AGENTS
+        raw = [*cfg, *SOURCES] if isinstance(cfg, (list, tuple)) else list(DEFAULT_AGENTS)
+        raw = [a for a in raw if isinstance(a, str) and harness.conf(harness.canonical(a)).get("enabled") is not False]
+    else:
+        raw = list(agents) if isinstance(agents, (list, tuple)) else list(DEFAULT_AGENTS)
+    return list(dict.fromkeys(c for a in raw if isinstance(a, str) and (c := harness.canonical(a).strip())))
+
+
+def _format_entries(entries, names):
+    result = []
+    for name in names:
+        subs = subscriptions.for_harness(name)
+        if len(subs) == 1 and subs[0]["id"] == "default" and "subscriptions" not in ((CONFIG.get("harnesses") or {}).get(name) or {}):
+            entry = entries.get(name)
+            if isinstance(entry, dict) and entry.get("state") in ("ok", "failed", "na"):
+                result.append(view(entry))
+            continue
+        shown = []
+        for sub in subs:
+            entry = entries.get(subscriptions.key(name, sub["id"]))
+            if isinstance(entry, dict):
+                shown.append({**view(entry), "id": sub["id"], "provider": name, "label": sub["label"]})
+        if shown:
+            state = next((state for state in ("ok", "failed", "na", "out") if any(s.get("state") == state for s in shown)), "out")
+            result.append({"id": name, "name": NAMES.get(name, name.title()), "state": state,
+                           "subscriptions": shown})
+    return result
 
 
 def refresh(entries, names, since=0, force=False):
@@ -652,13 +844,7 @@ def current(agents=None, refresh_ok=True, since=0, force=False):
     """The footer's providers, in config `agents` order. GREENLIGHT_USAGE=off (the tests) reads nothing."""
     if os.environ.get("GREENLIGHT_USAGE") == "off":
         return []
-    if agents is None:
-        cfg = CONFIG.get("agents") or DEFAULT_AGENTS
-        raw = [*cfg, *SOURCES] if isinstance(cfg, (list, tuple)) else list(DEFAULT_AGENTS)
-        raw = [a for a in raw if isinstance(a, str) and harness.conf(harness.canonical(a)).get("enabled") is not False]
-    else:
-        raw = list(agents) if isinstance(agents, (list, tuple)) else list(DEFAULT_AGENTS)
-    names = list(dict.fromkeys(c for a in raw if isinstance(a, str) and (c := harness.canonical(a).strip())))
+    names = _configured_names(agents)
     keys = [subscriptions.key(name, sub["id"]) for name in names for sub in subscriptions.for_harness(name)]
     entries = None
     if refresh_ok:
@@ -673,24 +859,139 @@ def current(agents=None, refresh_ok=True, since=0, force=False):
             pass
     if entries is None:
         entries = _load()
-    result = []
-    for name in names:
-        subs = subscriptions.for_harness(name)
-        if len(subs) == 1 and subs[0]["id"] == "default" and "subscriptions" not in ((CONFIG.get("harnesses") or {}).get(name) or {}):
-            entry = entries.get(name)
-            if isinstance(entry, dict) and entry.get("state") in ("ok", "failed", "na"):
-                result.append(view(entry))
-            continue
-        shown = []
-        for sub in subs:
-            entry = entries.get(subscriptions.key(name, sub["id"]))
-            if isinstance(entry, dict):
-                shown.append({**view(entry), "id": sub["id"], "provider": name, "label": sub["label"]})
-        if shown:
-            state = next((state for state in ("ok", "failed", "na", "out") if any(s.get("state") == state for s in shown)), "out")
-            result.append({"id": name, "name": NAMES.get(name, name.title()), "state": state,
-                           "subscriptions": shown})
-    return result
+    return _format_entries(entries, names)
+
+
+def _refresh_single(provider, sub_id, *, clear_reset_on_fail=False, require_live=False):
+    """Force-refresh ONLY (provider, sub_id) in usage.json, leaving every other subscription untouched.
+    When `require_live` is True (post-reset), skips stale local rollout fallback so a failed API read is reported accurately."""
+    key = subscriptions.key(provider, sub_id)
+    for attempt in range(20):
+        try:
+            with _lock() as mine:
+                if not mine:
+                    if attempt < 19:
+                        time.sleep(0.1)
+                    continue
+                entries = _load()
+                new = fetch(key, allow_rollout=not require_live)
+                entries[key] = merge(entries.get(key), new)
+                if clear_reset_on_fail and (entries[key].get("state") != "ok" or (require_live and entries[key].get("src") != "api")):
+                    entries[key].pop("reset", None)
+                with contextlib.suppress(OSError):
+                    _save({"p": entries})
+                return entries[key], _format_entries(entries, _configured_names())
+        except OSError:
+            break
+    entries = _load()
+    new = fetch(key, allow_rollout=not require_live)
+    merged = merge(entries.get(key), new)
+    if clear_reset_on_fail and (merged.get("state") != "ok" or (require_live and merged.get("src") != "api")):
+        merged.pop("reset", None)
+    entries[key] = merged
+    return merged, _format_entries(entries, _configured_names())
+
+
+def _is_uncertain_rpc_error(err):
+    """Distinguish transient/transport errors after sending a reset from deterministic provider rejections."""
+    msg = str(err.get("message") or "").lower() if isinstance(err, dict) else ""
+    code = err.get("code") if isinstance(err, dict) else None
+    if code in (-32600, -32601, -32602):
+        return False
+    if any(k in msg for k in ("unauthorized", "forbidden", "invalid", "not found", "method not found",
+                              "no credit", "no_credit", "nothing to reset", "not eligible", "401", "403", "400", "404", "409", "422")):
+        return False
+    return any(k in msg for k in ("timeout", "timed out", "network", "connection", "500", "502", "503", "504",
+                                  "internal", "unavailable", "reset by peer", "eof", "broken pipe"))
+
+
+def reset_subscription(provider, sub_id="default", credit_id=None, idempotency_key=None):
+    """Execute a provider-supported on-demand usage reset scoped strictly to (provider, sub_id)."""
+    canon = harness.canonical(str(provider or "").strip())
+    sub = str(sub_id or "default").strip()
+    base = {"provider": canon, "subscription": sub}
+    if canon != "codex":
+        label = NAMES.get(canon, canon.title() if canon else "This provider")
+        return {**base, "ok": False, "status": "unsupported", "uncertain": False,
+                "message": f"{label} does not offer a supported on-demand usage reset."}
+    try:
+        subs = subscriptions.for_harness(canon)
+    except subscriptions.ConfigError as e:
+        return {**base, "ok": False, "status": "failed", "uncertain": False, "message": str(e)}
+    if not any(s["id"] == sub for s in subs):
+        return {**base, "ok": False, "status": "failed", "uncertain": False,
+                "message": f"Unknown Codex subscription: {sub}."}
+    idem = idempotency_key if isinstance(idempotency_key, str) and _SAFE_TOKEN_RE.fullmatch(idempotency_key) else str(uuid.uuid4())
+    params: dict[str, object] = {"idempotencyKey": idem}
+    if isinstance(credit_id, str) and _SAFE_TOKEN_RE.fullmatch(credit_id):
+        params["creditId"] = credit_id
+    env = subscriptions.child_env(os.environ, canon, sub)
+    with diag.span("usage_reset", provider=canon, sub_h=diag.h(sub)) as sp:
+        kind, payload = _codex_rpc(env, "account/rateLimitResetCredit/consume", params, timeout=RESET_TIMEOUT)
+        out = _finish_codex_reset(base, canon, sub, idem, kind, payload)
+        sp["status"] = out["status"]
+        if out.get("outcome"):
+            sp["outcome"] = out["outcome"]
+        if "refresh_ok" in out:
+            sp["refresh_ok"] = bool(out["refresh_ok"])
+        if not out["ok"]:
+            sp["ok"] = False
+            sp["reason"] = out["status"]
+        return out
+
+
+def _finish_codex_reset(base, canon, sub, idem, kind, payload):
+    if kind == "pre_error":
+        return {**base, "ok": False, "status": "failed", "uncertain": False, "idempotency_key": idem,
+                "message": f"Reset failed before reaching Codex: {payload}."}
+    if kind == "uncertain":
+        entry, usage_list = _refresh_single(canon, sub)
+        ref_ok = entry.get("state") == "ok"
+        ref_note = "" if ref_ok else f" Display refresh also failed: {entry.get('note') or 'no answer'}."
+        return {**base, "ok": False, "status": "uncertain", "uncertain": True, "idempotency_key": idem,
+                "refresh_ok": ref_ok, "usage": usage_list,
+                "message": f"Reset outcome is uncertain: {payload}. Check your usage before trying again.{ref_note}"}
+    if kind == "rpc_error":
+        msg = str(payload.get("message") or "provider rejected the reset") if isinstance(payload, dict) else "provider rejected the reset"
+        uncertain = _is_uncertain_rpc_error(payload)
+        entry, usage_list = _refresh_single(canon, sub)
+        ref_ok = entry.get("state") == "ok"
+        if uncertain:
+            ref_note = "" if ref_ok else f" Display refresh also failed: {entry.get('note') or 'no answer'}."
+            return {**base, "ok": False, "status": "uncertain", "uncertain": True, "idempotency_key": idem,
+                    "refresh_ok": ref_ok, "usage": usage_list,
+                    "message": f"Reset outcome is uncertain: {msg}. Check your usage before trying again.{ref_note}"}
+        return {**base, "ok": False, "status": "failed", "uncertain": False, "idempotency_key": idem,
+                "refresh_ok": ref_ok, "usage": usage_list, "message": f"Reset failed: {msg}."}
+    outcome = payload.get("outcome") if isinstance(payload, dict) else None
+    if outcome in ("reset", "alreadyRedeemed"):
+        with contextlib.suppress(Exception):
+            harness_limits.clear_limit(subscriptions.key(canon, sub))
+        entry, usage_list = _refresh_single(canon, sub, clear_reset_on_fail=True, require_live=True)
+        if entry.get("state") == "ok" and entry.get("src") == "api":
+            return {**base, "ok": True, "status": "reset", "outcome": outcome, "uncertain": False,
+                    "idempotency_key": idem, "refresh_ok": True, "usage": usage_list,
+                    "message": "Usage reset confirmed and refreshed."}
+        err = entry.get("note") or "couldn't read updated usage"
+        return {**base, "ok": True, "status": "reset_refresh_failed", "outcome": outcome, "uncertain": False,
+                "idempotency_key": idem, "refresh_ok": False, "refresh_error": err, "usage": usage_list,
+                "message": f"Usage reset succeeded, but refreshing displayed usage failed: {err}."}
+    if outcome == "nothingToReset":
+        entry, usage_list = _refresh_single(canon, sub)
+        return {**base, "ok": False, "status": "nothing_to_reset", "outcome": outcome, "uncertain": False,
+                "idempotency_key": idem, "refresh_ok": entry.get("state") == "ok", "usage": usage_list,
+                "message": "Reset not applied: no usage window is currently eligible for reset on this subscription."}
+    if outcome == "noCredit":
+        entry, usage_list = _refresh_single(canon, sub)
+        return {**base, "ok": False, "status": "no_credit", "outcome": outcome, "uncertain": False,
+                "idempotency_key": idem, "refresh_ok": entry.get("state") == "ok", "usage": usage_list,
+                "message": "Reset not applied: no reset credits are available for this subscription."}
+    entry, usage_list = _refresh_single(canon, sub)
+    ref_ok = entry.get("state") == "ok"
+    ref_note = "" if ref_ok else f" Display refresh also failed: {entry.get('note') or 'no answer'}."
+    return {**base, "ok": False, "status": "uncertain", "uncertain": True, "idempotency_key": idem,
+            "refresh_ok": ref_ok, "usage": usage_list,
+            "message": f"Reset outcome is uncertain: Codex returned an unrecognized response. Check your usage before trying again.{ref_note}"}
 
 
 if __name__ == "__main__":

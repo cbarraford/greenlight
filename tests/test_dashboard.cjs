@@ -5525,6 +5525,102 @@ test("usage popover: each meter opens only its own provider, switches on another
   assert.equal(await page.$("#foot .ums"), null, "no agent reports: no meters");
 });
 
+test("usage pop-up Reset is capability-gated, confirms with disclosures, cancels safely, scopes to one subscription, and distinguishes errors", async page => {
+  const now = NOW_S();
+  const baseUsage = () => [
+    {id: "claude", name: "Claude", state: "ok", plan: "Claude Max", at: now,
+     windows: [{label: "5h", pct: 80, resets: now + 3600}]},
+    {id: "codex", name: "Codex", state: "ok", _host: "devbox", subscriptions: [
+      {id: "work", provider: "codex", label: "Work", name: "Codex", state: "ok", plan: "ChatGPT Pro", at: now, _host: "devbox",
+       windows: [{label: "5h", pct: 95, resets: now + 1800}],
+       reset: {supported: true, kind: "banked_credit", available: 2, total: 2, credit_id: "cred-work-1",
+               title: "Earned reset", cost: "Uses 1 of 2 available reset credits (free, cannot be undone).",
+               effect: "Resets eligible Codex usage windows for this subscription and starts a new rolling window.",
+               expires_at: now + 86400 * 10}},
+      {id: "personal", provider: "codex", label: "Personal", name: "Codex", state: "ok", plan: "ChatGPT Plus", at: now, _host: "devbox",
+       windows: [{label: "5h", pct: 42, resets: now + 7200}]},
+    ]},
+    {id: "agy", name: "Antigravity", state: "ok", at: now, windows: [{label: "Gemini", pct: 30, resets: now + 3600}]},
+    {id: "opencode", name: "OpenCode", state: "na", note: "OpenCode publishes no usage API"},
+  ];
+  await page.evaluate(u => { window.__posts.length = 0; mc.update({ts: Date.now() / 1000, scanned: 1, pucks: [], usage: u}) }, baseUsage());
+
+  // Unsupported providers hide Reset completely
+  for (const id of ["claude", "agy", "opencode"]) {
+    await page.click(`#foot .um[data-id=${id}]`);
+    assert.equal(await page.$$eval("#umpop .ureset-btn", b => b.length), 0, `${id} must hide Reset`);
+  }
+
+  // Multi-subscription Codex: Reset shows ONLY on the supported subscription ("work"), hidden on "personal"
+  await page.click("#foot .um[data-id=codex]");
+  assert.equal(await page.$$eval("#umpop .urow[data-id=work] .ureset-btn", b => b.length), 1);
+  assert.equal(await page.$$eval("#umpop .urow[data-id=personal] .ureset-btn", b => b.length), 0);
+  assert.match(await page.textContent("#umpop .urow[data-id=work] .uavail"), /2 reset credits available/);
+
+  // Clicking Reset… opens confirmation identifying provider, subscription, plan, cost and consequences, without executing
+  await page.click("#umpop .urow[data-id=work] .ureset-btn");
+  const confirmText = await page.textContent("#umpop .urow[data-id=work] .uconfirm");
+  assert.match(confirmText, /Reset Codex usage\?/);
+  assert.match(confirmText, /Subscription: Work \(ChatGPT Pro\)/);
+  assert.match(confirmText, /Uses 1 of 2 available reset credits/);
+  assert.match(confirmText, /Earned reset/);
+  assert.match(confirmText, /starts a new rolling window/);
+  assert.deepEqual(await page.evaluate(() => window.__posts.filter(m => m.cmd === "usageReset")), [], "nothing sent before explicit confirmation");
+
+  // Cancelling via button leaves usage unchanged and sends nothing
+  await page.click("#umpop .ucancel-btn");
+  assert.equal(await page.$("#umpop .uconfirm"), null);
+  assert.deepEqual(await page.$$eval("#umpop .urow .upct", xs => xs.map(x => x.textContent)), ["95%", "42%"]);
+  assert.deepEqual(await page.evaluate(() => window.__posts.filter(m => m.cmd === "usageReset")), []);
+
+  // Cancelling via Escape dismisses confirmation without closing the pop-up
+  await page.click("#umpop .urow[data-id=work] .ureset-btn");
+  assert.ok(await page.$("#umpop .uconfirm"));
+  await page.keyboard.press("Escape");
+  assert.equal(await page.$("#umpop .uconfirm"), null, "Escape cancels confirm first");
+  assert.ok(await page.$("#umpop"), "pop-up stays open after cancelling confirm");
+
+  // Explicit confirmation executes scoped reset, shows busy state, then updates usage + reset time while leaving personal untouched
+  await page.click("#umpop .urow[data-id=work] .ureset-btn");
+  await page.click("#umpop .uconfirm-btn");
+  assert.equal(await page.getAttribute("#umpop .uconfirm-btn", "disabled"), "");
+  assert.match(await page.textContent("#umpop .uconfirm-btn"), /Resetting/);
+  const sent = await page.evaluate(() => window.__posts.filter(m => m.cmd === "usageReset"));
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].provider, "codex");
+  assert.equal(sent[0].subscription, "work");
+  assert.equal(sent[0].host, "devbox");
+  assert.equal(sent[0].creditId, "cred-work-1");
+  assert.ok(sent[0].idempotencyKey && sent[0].idempotencyKey.length >= 8);
+
+  const afterReset = baseUsage();
+  afterReset[1].subscriptions[0].windows = [{label: "5h", pct: 0, resets: now + 5 * 3600}];
+  delete afterReset[1].subscriptions[0].reset;
+  await page.evaluate(u => mc.usageResetResult({ok: true, status: "reset", provider: "codex", subscription: "work",
+    message: "Usage reset confirmed and refreshed.", usage: u}), afterReset);
+  assert.equal(await page.$("#umpop .uconfirm"), null);
+  assert.deepEqual(await page.$$eval("#umpop .urow .upct", xs => xs.map(x => x.textContent)), ["0%", "42%"]);
+  assert.match(await page.textContent("#umpop .urow[data-id=work] .urr"), /^Resets in (4h 5\dm|5h 0m)$/);
+  assert.equal(await page.$$eval("#umpop .urow[data-id=work] .ureset-btn", b => b.length), 0, "hidden once credits exhausted");
+  assert.match(await page.textContent("#umpop .urow[data-id=work] .uresult.ok"), /Usage reset confirmed/);
+
+  // Distinguish failed display refresh from failed reset, plus uncertain outcome and definite failure
+  await page.evaluate(() => mc.usageResetResult({ok: true, status: "reset_refresh_failed", provider: "codex", subscription: "work",
+    message: "Usage reset succeeded, but refreshing displayed usage failed: network."}));
+  assert.match(await page.textContent("#umpop .urow[data-id=work] .uresult.warn"), /succeeded, but refreshing displayed usage failed/);
+
+  await page.evaluate(() => mc.usageResetResult({ok: false, status: "uncertain", uncertain: true, provider: "codex", subscription: "work",
+    message: "Reset outcome is uncertain: Codex timed out."}));
+  assert.match(await page.textContent("#umpop .urow[data-id=work] .uresult.warn"), /outcome is uncertain/);
+
+  await page.evaluate(() => mc.usageResetResult({ok: false, status: "nothing_to_reset", uncertain: false, provider: "codex", subscription: "work",
+    message: "Reset not applied: no usage window is currently eligible."}));
+  assert.match(await page.textContent("#umpop .urow[data-id=work] .uresult.bad"), /Reset not applied/);
+
+  await page.keyboard.press("Escape");
+  assert.equal(await page.$("#umpop"), null);
+});
+
 // ---------- the agent log view, phases 2-3 (issue 191) ----------
 const LOGNOW = Date.now();
 function paneLog(){  // a Claude Code pane: two prompts, tool calls with output, two failing lines
