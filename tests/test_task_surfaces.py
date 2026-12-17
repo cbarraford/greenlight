@@ -247,8 +247,9 @@ def test_nudge_manual_young_task_missing_scan_and_concurrent_close(gl_home, monk
         tasks.close(t_race["id"], evidence="closed concurrently", now=now)
         return "opened"
 
-    after_race, _ = tasks.nudge(t_race["id"], [], forge=racing_forge, now=now)
+    after_race, race_summary = tasks.nudge(t_race["id"], [], forge=racing_forge, now=now)
     assert after_race["status"] == "done" and after_race["next_check"] is None
+    assert "already done" in race_summary
     assert not any(h.get("note") == "checked now" for h in after_race["history"])
 
 

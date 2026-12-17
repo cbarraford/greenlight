@@ -7219,7 +7219,11 @@ test("chief's list: empty state renders cleanly with no count badge and works wi
   assert.equal(await page.getAttribute("#bar .seg button[data-view=tasks]", "aria-pressed"), "true");
   assert.match(await page.textContent("#chief-list .clempty h3"), /Chief's list is clear/);
   assert.equal(await page.locator("#chief-list .clrow").count(), 0);
-  // Zero-workspace board never traps the user in Chief's list: Overview becomes clickable to return.
+  // Zero-workspace board never traps the user in Chief's list or List: Overview becomes clickable to return.
+  assert.equal(await page.locator("#bar .seg button[data-view=overview]").isDisabled(), false);
+  await page.click("#bar .seg button[data-view=overview]");
+  assert.equal(await page.getAttribute("#bar .seg button[data-view=overview]", "aria-pressed"), "true");
+  await page.evaluate(() => { ui.view = "list"; render() });
   assert.equal(await page.locator("#bar .seg button[data-view=overview]").isDisabled(), false);
   await page.click("#bar .seg button[data-view=overview]");
   assert.equal(await page.getAttribute("#bar .seg button[data-view=overview]", "aria-pressed"), "true");
@@ -7359,13 +7363,14 @@ test("chief's list: nudge, close, drop, chat actions and narrow 480px layout wit
   assert.equal(await page.locator(".clrow[data-task=t-2222bbbb]").count(), 0);
 
   // Cross-window broadcast (wasBusy === false) updates Chief's list silently without popping a duplicate toast.
-  await page.evaluate(() => document.getElementById("note")?.remove());
+  if (await page.locator(".toast .btn.x").count()) await page.click(".toast .btn.x");
+  assert.equal(await page.locator(".toast").count(), 0, "toast dismissed before broadcast check");
   await page.evaluate(ts => mc.chiefTask({ok: true, op: "nudge", id: "t-1111aaaa", summary: "Broadcast update",
     task: {id: "t-1111aaaa", ts: ts - 1200, status: "done", stalled: false, text: "Peer updated title",
       done_when: "mr_merged", next_check: null, links: {workspaces: ["plan-a"], mr: "#50"},
       last_note: "closed: peer", last_note_ts: ts, closed_at: ts}}), now);
   assert.match(await page.textContent(".clrow[data-task=t-1111aaaa] .cltitle"), /Peer updated title/);
-  assert.equal(await page.locator("#note").count(), 0, "peer broadcast does not pop a toast");
+  assert.equal(await page.locator(".toast").count(), 0, "peer broadcast does not pop a toast");
 });
 
 (async () => {
