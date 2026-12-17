@@ -256,7 +256,7 @@ STATUS_BAR_RE = re.compile(
     r"^\s*\[[^\]\n]{2,60}\]\s*(?:[█▓▒░]{2,}(?:\s*\d+%)?|\d+%\s*\||\S.*\s\|\s*(?:[🖥📁✏️🚀]|\+\d+\s+-\d+|\d+(?:\.\d+)?\s*tok/s))"
 )  # agy/Claude/TUI bottom status bar
 TIP_RE = re.compile(r"^\s*[└╰]\s*Tip:", re.I)  # single-line tip chrome beneath a spinner
-BUSY_TAIL_RE = re.compile(r"^\s{2,}(?:⎿\s+)?[●○✓✔✗×⊘]\s+\S|^\s*●\s+\[\d{2}:\d{2}:\d{2}\]\s+\S")  # indented step list or bg-task tray below spinner
+BUSY_TAIL_RE = re.compile(r"^\s{2,}(?:⎿\s+)?[●○✓✔✗×⊘]\s+\S|^\s*●\s+(?:\[\d{2}:\d{2}:\d{2}\]\s+\S|Agent\s*\()")  # indented step list or agy task/subagent tray below spinner
 ASK_RE = re.compile(r"^\s*(?:[❯›●▸]\s*\d\.\s+\S|Do you want to|Allow (?:execution|command|this)|"
                     r"Waiting for (?:your )?(?:approval|confirmation|input))|(?:\(y/n\)|\[Y/n\]|\[y/N\])\s*$", re.I | re.M)
 HEURISTIC_P = 0.75  # a pattern hit: above the 0.7 that greenlight acts on, as the regexes it replaces were acted on
@@ -751,7 +751,7 @@ def footer_start(rows):
 
 
 CLAUDE_SPIN_RE = re.compile(r"^[·✢✳✶✻✽*]\s\S.*…\s*\(\d+[hms]\b")  # its status text may hold a ( before the …
-TRAY_RE = re.compile(r"^●\s+\[\d{2}:\d{2}:\d{2}\]")  # agy's background-task row: under its spinner, not its output
+TRAY_RE = re.compile(r"^●\s+(?:\[\d{2}:\d{2}:\d{2}\]|Agent\s*\()")  # agy's background-task / subagent row: under its spinner or divider, not its output
 
 
 def spinner_above(lines):
@@ -1020,6 +1020,7 @@ BG_SHELLS_MAX_H = 2  # ponytail: a server an agent left running reads as work th
 _SHELLS_CHIP_RE = re.compile(r"(?:^|\s·)\s*\d+ shells?(?:\s+·|$)")  # Claude's mode line: "-- INSERT -- ⏵⏵ … · 2 shells · ← 1 agent"
 _MODE_LINE_RE = re.compile(r"^(?:-- (?:INSERT|NORMAL|VISUAL(?:\s+(?:LINE|BLOCK))?|REPLACE) --|⏵⏵|⏸|\? for shor)")
 _AGY_TASK_DONE_RE = re.compile(r"\b(?:done|completed|finished|failed|error|exited|cancelled|canceled|stopped)\b", re.I)
+_AGY_TASK_ACTIVE_RE = re.compile(r"\b(?:running|working|generating|thinking)\b", re.I)
 
 
 def _shells_first_seen(turn, now_ms):
@@ -1098,9 +1099,9 @@ def _agy_task_entries(foot):
 
 
 def agy_bg_tasks(lines, now_ms=None):
-    """agy ended its turn at an idle `>` prompt, but its background-task strip below the input divider still shows
-    a running task (`● [HH:MM:SS] ... running`, or a narrow-pane clipped `● [HH:MM:SS] ...…` row without a completed
-    status). Only inspects rows below the bottom input divider so transcript text above the box never matches."""
+    """agy ended its turn at an idle `>` prompt, but its background-task or subagent strip below the input divider
+    still shows an active row (`● [HH:MM:SS] ... running`, `● Agent(...) · Generating/Working`, or a narrow-pane clipped
+    row without a completed status). Only inspects rows below the bottom input divider so transcript text never matches."""
     raw = [p.rstrip() for x in lines if (p := plain(str(x))).strip()]
     rows = [t.strip() for t in raw]
     rules = [i for i, t in enumerate(rows) if re.fullmatch(r"[─━═╭╮╰╯]{3,}", re.sub(r"\s", "", t))]
@@ -1112,7 +1113,7 @@ def agy_bg_tasks(lines, now_ms=None):
     foot, width = rows[rules[-1] + 1:], len(rows[rules[-1]])
     running = any(
         not _AGY_TASK_DONE_RE.search(e)
-        and (re.search(r"\brunning\b", e, re.I) or e.endswith(("…", "...")) or len(e) >= max(16, width - 4))
+        and (_AGY_TASK_ACTIVE_RE.search(e) or e.endswith(("…", "...")) or len(e) >= max(16, width - 4))
         for e in _agy_task_entries(foot)
     )
     if not running:

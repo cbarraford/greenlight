@@ -31,6 +31,17 @@ assert dash.state_of(blk_row(state="merged", owner="done", step="done", agent="w
 assert dash.state_of(blk_row(state="merged", owner="done", step="done", agent="waiting"))[0] == "needs"
 assert dash.state_of(blk_row(state="merged", owner="agent", step="deploy", agent="working"))[0] == "working"
 assert dash.state_of(blk_row(owner="done", step="done", agent="working"))[0] == "working"
+# stale scan owner="working" after the agent finished must not stay blue as "CI running"
+assert dash.state_of(row(owner="working", step="mr_open", agent="done")) == ("queued", dash.dashboard_rows.NEXT_SCAN if hasattr(dash, "dashboard_rows") else "Waiting for the next scan")
+assert dash.state_of(row(owner="working", step="freeform", agent="none", action="run by an Orca automation")) == ("working", "run by an Orca automation")
+assert dash.state_of(row(owner="working", step="mr_open", agent="none", action="claude runs here outside Greenlight: waiting")) == ("working", "claude runs here outside Greenlight: waiting")
+# live_state preserves scan's confident screen.state="working" on an unchanged pane when fast inventory reports "done"
+_sc_work = {"state": "working", "screen": {"state": "working", "prob": 0.9, "provider": "anthropic"}, "read_at": 5000, "pane_key": "basement:%9"}
+assert dash.live_state(_sc_work, {"state": "done", "paneKey": "basement:%9"}, {"lastOutputAt": 5000}) == "working"
+assert dash.live_state(_sc_work, {"state": "done", "paneKey": "basement:%9"}, {"lastOutputAt": 6000}) == "done"
+assert dash.live_state(_sc_work, {"state": "done", "paneKey": "basement:%10"}, {"lastOutputAt": 5000}) == "done"
+_sc_low = {**_sc_work, "screen": {"state": "working", "prob": 0.5, "provider": "local"}}
+assert dash.live_state(_sc_low, {"state": "done", "paneKey": "basement:%9"}, {"lastOutputAt": 5000}) == "done"
 
 v = dash.validate({"puck": {"widget": "files", "props": {}},  # files can't sit in a puck
                    "tiles": [{"widget": "stat", "props": {"value": "1"}}, {"widget": "script", "props": {}},
@@ -2204,6 +2215,29 @@ dash.ws_state.save(_big_card)
 _reloaded = dash.ws_state.load("fleet-hist")
 assert len(dash.ws_state.activity_of(_reloaded, limit=dash.ws_state.CAPS["activity"])) == 150
 print("dash hardening & backfill ok")
+
+# End-to-end snapshot() reconciliation: scan screen.state="working" on unchanged pane keeps p.agent.state and p.state aligned
+_rec_wt = {"id": "rec-1", "displayName": "rec-1", "path": "/w/rec-1", "repo": "acme/widgets",
+           "branch": "refs/heads/rec-1", "comment": "Keep working visible", "lastOutputAt": 9000,
+           "agents": [{"state": "done", "agentType": "agy", "paneKey": "basement:%42"}]}
+_rec_row = {"id": "rec-1", "name": "rec-1", "path": "/w/rec-1", "project": "acme/widgets", "goal": "Keep working visible",
+            "mr": None, "next": {"step": "mr_open", "owner": "working", "action": "working"},
+            "agent": {"state": "working", "type": "agy", "last": "", "pane_key": "basement:%42", "read_at": 9000,
+                      "screen": {"state": "working", "prob": 0.9, "provider": "anthropic"}}}
+(dash.greenlight.STATE / "last.json").write_text(json.dumps({"ts": 100, "rows": [_rec_row]}))
+dash.clear_caches()
+with mock.patch.object(dash, "live_agents", return_value={"rec-1": (_rec_wt, _rec_wt["agents"][0])}), \
+     mock.patch.object(dash.blocking, "cached", return_value={}), \
+     mock.patch.object(dash.placement, "machines", return_value={}):
+    _rec_snap = dash.snapshot()
+_rec_p = _rec_snap["pucks"][0]
+assert (_rec_p["state"], _rec_p["agent"]["state"]) == ("working", "working"), _rec_p
+with mock.patch.object(dash, "live_agents", return_value={"rec-1": ({**_rec_wt, "lastOutputAt": 9500}, _rec_wt["agents"][0])}), \
+     mock.patch.object(dash.blocking, "cached", return_value={}), \
+     mock.patch.object(dash.placement, "machines", return_value={}):
+    _rec_snap2 = dash.snapshot()
+_rec_p2 = _rec_snap2["pucks"][0]
+assert (_rec_p2["state"], _rec_p2["agent"]["state"]) == ("queued", "done"), _rec_p2
 
 # The app tells an out-of-date host by this (Config.swift ssh → noAnswer): a command dash.py doesn't know exits 1 with its
 # usage, whose last 4 KB of stderr (all the app keeps) lists commands as "\n    dash.py ". Reword the docstring, fix both.

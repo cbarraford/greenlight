@@ -2538,7 +2538,8 @@ const askLabel = p => asking(p) ? (trustAsking(p) ? "Open workspace" : "Answer")
   : p.step === "milestone" ? "Set milestone" : p.state === "crashed" ? "Inspect failure" : p.state === "needs" ? "View request" : "Review MR";  // only an agent asking (a question, or a chat's reply) has one
 const agentRank = p => asking(p) ? 0 : p.state === "crashed" && p.agent.state !== "working" ? 1 : 2;  // urgency order: needs you, crashed, working
 function agentsStrip(docked){  // docked: the overview's strip, where idle crashed workspaces show only in the "N crashed" chip; every live agent shows, whatever its workspace's state
-  const busy = p => p.agent.state === "working" || asking(p), all = shown();
+  const detached = !docked && ui.only === "agents";
+  const busy = p => p.agent.state === "working" || asking(p), all = detached ? [...shown(), ...fsPucks()] : shown();
   const cand = all.filter(p => busy(p) || !docked && p.state === "crashed"), live = cand.filter(matches).sort((a, b) => byMatch(a, b) || agentRank(a) - agentRank(b)), hid = live.length < cand.length;  // detached: crashed workspaces show as cards too (docked, idle ones show only in the chip); hid: the search hides some
   if (!docked && searching() && live.length) SEARCH.top = live[0].name;  // the agents' own window: Enter opens its first card
   const crashed = all.filter(p => p.state === "crashed").length;  // crashed workspaces, as the footer, the hexes and the chip's own filter count them
@@ -2546,7 +2547,6 @@ function agentsStrip(docked){  // docked: the overview's strip, where idle crash
   const working = live.filter(p => p.agent.state === "working").length;  // the pills count the cards below them
   const waiting = live.filter(asking).length;
   const pills = [working ? statusPill("blue", `Working ${working}`) : null, waiting ? statusPill("orange", `${waiting} need${waiting === 1 ? "s" : ""} you`, {title:"Agents waiting on your answer"}) : null];  // agents only: waiting-on-others and done sit on the shelf
-  const detached = !docked && ui.only === "agents";
   const crashFilter = ui.q.trim().toLowerCase() === "crashed";
   const emptyBody = detached && !live.length ? h("div", {class:"aempty"},
     icon(hid ? "search" : "terminal", 20, "aemic"),

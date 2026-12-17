@@ -5757,6 +5757,38 @@ test("detached Agents window fills the full height (no 240px cap or empty box be
   } finally { await det.close() }
 });
 
+test("Agent View surfaces live working agents on full_send (detached) and done workspaces", async page => {
+  const mk = (name, state, extra = {}) => ({
+    ...SNAP.pucks[1], name, path: `/w/${name}`, goal: `Goal for ${name}`, state,
+    agent: {state: "working", type: "agy", last: "Working on it", since: Date.now() - 30000},
+    ...extra,
+  });
+  const pucks = [
+    mk("fs-live", "working", {full_send: true, full_send_since: Math.floor(Date.now() / 1000) - 600}),
+    mk("done-live", "done", {mr: {iid: 99, ref: "#99", title: "Merged work", state: "merged"}}),
+  ];
+  // Docked overview strip keeps full_send in its own tab, but surfaces the live working agent on a done workspace
+  await page.evaluate(s => mc.update(s), {...SNAP, pucks});
+  assert.equal(await page.locator(".agents .acard[data-name='fs-live']").count(), 0, "docked strip excludes full_send");
+  assert.equal(await page.locator(".agents .acard[data-name='done-live']").count(), 1, "docked strip includes working agent on done workspace");
+  // Detached Agents window has no Full send tab, so it surfaces both full_send and done live working agents
+  const det = await page.context().browser().newPage({viewport: {width: 960, height: 900}});
+  await det.addInitScript(() => {
+    window.__posts = [];
+    window.webkit = {messageHandlers: {mc: {postMessage: m => window.__posts.push(JSON.parse(JSON.stringify(m)))}}};
+  });
+  const errs = [];
+  det.on("pageerror", e => errs.push(e.message));
+  try {
+    await det.goto(PAGE);
+    await det.evaluate(s => { window.mc.update(s); window.mc.mode({only: "agents", away: []}) }, {...SNAP, pucks});
+    const names = await det.$$eval(".agents.detached .acard", es => es.map(e => e.dataset.name).sort());
+    assert.deepEqual(names, ["done-live", "fs-live"]);
+    assert.match(await det.textContent(".agents.detached .pill.blue"), /Working 2/);
+    assert.deepEqual(errs, []);
+  } finally { await det.close() }
+});
+
 test("a replacement menu or command in the same second refreshes the answer sheet once", async page => {
   await page.click(".acard.wait .open.ans");
   const show = label => page.evaluate(s => mc.asked({name: "plan-a", kind: "menu", question: "Which one?",

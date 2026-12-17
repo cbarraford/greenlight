@@ -805,6 +805,22 @@ def test_agy_bg_tasks_below_divider():
     assert ade_common.agy_bg_tasks(running, 0)
     assert not ade_common.agy_bg_tasks(running, ade_common.BG_SHELLS_MAX_H * 3_600_000)
 
+    # 8. Active subagent rows below the divider (`● Agent(...) · Generating/Working`) count as working
+    for status in ("Generating", "Working", "Running", "Thinking"):
+        subagent = ["Delegated research.", rule, ">", rule, f"● Agent(Codebase Researcher) · {status}", bar]
+        assert ade_common.agy_bg_tasks(subagent, 0), status
+        assert ade_common.agent_state(subagent, agent="agy")["state"] == "working", status
+    for done_status in ("Done", "Completed", "Failed", "Cancelled"):
+        subagent_done = ["Finished.", rule, ">", rule, f"● Agent(Codebase Researcher) · {done_status}", bar]
+        assert not ade_common.agy_bg_tasks(subagent_done, 0), done_status
+    quoted_subagent = ["Observed: ● Agent(Codebase Researcher) · Generating", rule, ">", rule, bar]
+    assert not ade_common.agy_bg_tasks(quoted_subagent, 0)
+    narrow_subagent = ["Delegated.", narrow_rule, ">", narrow_rule, "● Agent(Researcher) · Gener…", bar]
+    assert ade_common.agy_bg_tasks(narrow_subagent, 0)
+    # Active subagent tray row below a live spinner keeps screen_state("working")
+    spin_with_subagent = ["⠋ Working (12s · esc to cancel)", "● Agent(Codebase Researcher) · Generating", rule, ">", rule, bar]
+    assert ade_common.screen_state(spin_with_subagent)["state"] == "working"
+
 
 # Claude Code with a custom status line: a live screen whose merge greenlight held as "working" (#313). The box's bottom
 # rule, then the status line and the permission-mode line: the input box isn't the last row.
