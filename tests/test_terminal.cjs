@@ -4329,9 +4329,9 @@ test("issue 236: spinner titles and refreshes keep tab close button & basement w
   const id = await page.evaluate(() => cur.focus.id);
   const feed = s => page.evaluate(([i, d]) => term.feed(i, d), [id, Buffer.from(s).toString("base64")]);
   await feed("\x1b]0;⠋ Working on fix\x07");
-  // The spinner makes the pane "work" on its next scan (up to 500 ms on), and that render adds the Working section above the rows.
+  // The spinner makes the pane "work" on its next scan (up to 500 ms on), and after WORK_DWELL that render adds the Working section above the rows.
   // Let it land first: on a loaded CI runner it landed mid-test and moved the hovered row out from under the pointer.
-  await page.waitForFunction(i => panes.get(i)?.st === "work", id);
+  await page.waitForFunction(i => panes.get(i)?.st === "work" && panes.get(i)?.workShow !== false, id);
   // Pin references to the active tab's close button and another workspace's sidebar row.
   await page.evaluate(() => {
     window.__x = document.querySelector("#tabs .tab.on .x");
@@ -5912,6 +5912,34 @@ test("merged cleanup-skipped workspace stays in Done with badge and card callout
   assert.match(cskip, /Inspect diff/);
   assert.match(cskip, /Follow-up PR/);
   assert.match(cskip, /Discard & remove/);
+});
+
+test("Working section dwells before mounting and ignores stale syncPanes after trailing idle output", async page => {
+  await page.evaluate(() => { WORK_DWELL = 400; TURN_QUIET = 5000; openWs("/w/fix-login") });
+  const {id, session} = await page.evaluate(() => ({id: cur.focus.id, session: cur.focus.session}));
+  const feed = s => page.evaluate(([i, d]) => term.feed(i, d), [id, Buffer.from(s).toString("base64")]);
+  // 1. Sub-dwell spinner blip enters st="work" briefly, then returns to idle before WORK_DWELL: Working section never mounts.
+  await feed("\x1b]0;⠋ Quick blip\x07");
+  await page.waitForFunction(i => panes.get(i)?.st === "work", id);
+  assert.equal(await page.locator("#tree .s-work").count(), 0, "Working section stays hidden during WORK_DWELL");
+  await feed("\x1b]0;✳ Idle again\x07");
+  await page.waitForFunction(i => panes.get(i)?.st === "idle", id);
+  await page.waitForTimeout(500);
+  assert.equal(await page.locator("#tree .s-work").count(), 0, "transient working blip never mounts Working section");
+
+  // 2. Trailing PTY output after idleAt (bumping p.out > p.idleAt) must not let a stale syncPanes("working") bounce it back.
+  await feed("prompt redraw\r\n");
+  await page.evaluate(([t, s]) => term.workspaces({...t, panes: {[s]: {state: "working", title: "⠋ Quick blip"}}}), [TREES, session]);
+  assert.equal(await page.evaluate(i => panes.get(i)?.st, id), "idle", "stale syncPanes does not override recently-idle live pane with pending scan");
+  await page.waitForTimeout(600);
+  await page.evaluate(([t, s]) => term.workspaces({...t, panes: {[s]: {state: "working", title: "⠋ Quick blip"}}}), [TREES, session]);
+  assert.equal(await page.evaluate(i => panes.get(i)?.st, id), "idle", "stale syncPanes does not override recently-idle live pane already scanned idle");
+  assert.equal(await page.locator("#tree .s-work").count(), 0, "stale syncPanes never mounts Working section");
+
+  // 3. Sustained working past WORK_DWELL mounts the Working section.
+  await feed("\x1b]0;⠋ Real turn\x07");
+  await page.waitForFunction(i => panes.get(i)?.st === "work" && panes.get(i)?.workShow === true, id);
+  assert.equal(await page.locator("#tree .s-work .ws", {hasText: "fix-login"}).count(), 1, "sustained working mounts Working section after WORK_DWELL");
 });
 
 (async () => {

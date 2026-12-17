@@ -1688,7 +1688,7 @@ function drag(e, dv, down){
 // was deleted (a failed fetch marks its host's trees stale: listOk), its session goes
 const keeps = (p, end) => !end && !!p.keep && (!treesIn || !listOk || hostsPending || !p.tab.seenHere
   || trees.some(w => w.resume?.session === p.session || w.agentSessions?.includes(p.session)));
-function kill(p, end){ if (cm.on && cm.p === p) exitCopyMode(); clearTimeout(p.scanT); clearTimeout(p.endT); clearTimeout(p.askT); clearTimeout(p.lnkT); clearTimeout(p.reconnT); clearTimeout(p.aliveT); pinged.delete(p.id); post({cmd: "close", id: p.id, session: p.session, ws: p.tab.ws, ...keeps(p, end) ? {keep: true} : {}}); panes.delete(p.id); if (p.tab._panes) { const pi = p.tab._panes.indexOf(p); if (pi >= 0) p.tab._panes.splice(pi, 1) } offscreen.unobserve(p.box.querySelector(".t")); p.t.dispose && p.t.dispose() }
+function kill(p, end){ if (cm.on && cm.p === p) exitCopyMode(); clearTimeout(p.scanT); clearTimeout(p.workT); clearTimeout(p.endT); clearTimeout(p.askT); clearTimeout(p.lnkT); clearTimeout(p.reconnT); clearTimeout(p.aliveT); pinged.delete(p.id); post({cmd: "close", id: p.id, session: p.session, ws: p.tab.ws, ...keeps(p, end) ? {keep: true} : {}}); panes.delete(p.id); if (p.tab._panes) { const pi = p.tab._panes.indexOf(p); if (pi >= 0) p.tab._panes.splice(pi, 1) } offscreen.unobserve(p.box.querySelector(".t")); p.t.dispose && p.t.dispose() }
 function closePane(p){
   kill(p);
   const tab = p.tab; unsplit(p);
@@ -1849,7 +1849,7 @@ function parseOsc7501(payload){
 function applyOsc7501(p, info){
   const was = p.st, prevKey = p.osc7501Key;
   if (info.state === "idle") {
-    p.osc7501 = null; p.osc7501Key = ""; p.st = "idle"; p.wait = false;
+    p.osc7501 = null; p.osc7501Key = ""; p.st = "idle"; p.wait = false; leaveWork(p);
     clearTimeout(p.endT); clearTimeout(p.askT); p.endT = p.askT = 0;
     return;
   }
@@ -1860,8 +1860,9 @@ function applyOsc7501(p, info){
     pinged.delete(p.id);
     clearTimeout(p.endT); clearTimeout(p.askT); p.endT = p.askT = 0;
     if (was !== "work") p.workAt = Date.now();
+    enterWork(p, true);
   } else if (info.state === "blocked") {
-    p.st = "idle"; p.wait = true;
+    p.st = "idle"; p.wait = true; leaveWork(p);
     clearTimeout(p.endT); clearTimeout(p.askT); p.endT = p.askT = 0;
     const key = `blocked:${info.kind}:${info.msg}`;
     if (prevKey !== key) {
@@ -1871,12 +1872,12 @@ function applyOsc7501(p, info){
       ping(p, what, info.msg || paneTitle(p), why);
     }
   } else if (info.state === "error") {
-    p.st = "idle"; p.wait = true;
+    p.st = "idle"; p.wait = true; leaveWork(p);
     clearTimeout(p.endT); clearTimeout(p.askT); p.endT = p.askT = 0;
     const key = `error:${info.msg}`;
     if (prevKey !== key) { p.osc7501Key = key; ping(p, "failed", info.msg || paneTitle(p), "Failed") }
   } else if (info.state === "done") {
-    p.st = "idle"; p.wait = false; p.osc7501Key = "done";
+    p.st = "idle"; p.wait = false; p.osc7501Key = "done"; leaveWork(p);
     clearTimeout(p.endT); clearTimeout(p.askT); p.endT = p.askT = 0;
     if (was === "work") { p.idleAt = Date.now(); ping(p, `${who} finished`, info.msg || paneTitle(p), "Finished") }
   }
@@ -1970,7 +1971,7 @@ function sniff(p, s, deferRender = false){
   const hasEsc = s.indexOf("\x1b") >= 0, hasBel = s.indexOf("\x07") >= 0;
   if (!hasEsc && !hasBel) {
     if (isAgent(p) && !p.osc7501 && !p.scanT) p.scanT = setTimeout(() => { p.scanT = 0; working(p) }, 500);
-    else if (!hasStatus(p)) { p.st = ""; p.wait = false; clearTimeout(p.endT); clearTimeout(p.askT); p.endT = p.askT = 0 }
+    else if (!hasStatus(p)) { p.st = ""; p.wait = false; leaveWork(p); clearTimeout(p.endT); clearTimeout(p.askT); p.endT = p.askT = 0 }
     return false;
   }
   if (hasEsc) {
@@ -2026,7 +2027,7 @@ function sniff(p, s, deferRender = false){
   }
   if (hasBel && (hasOsc ? s.replace(OSC, "") : s).includes("\x07") && !(p === cur?.focus && document.hasFocus())) { p.bell = true; if (hasStatus(p)) ping(p, "needs you", paneTitle(p)) }
   if (isAgent(p) && !p.osc7501 && !p.scanT) p.scanT = setTimeout(() => { p.scanT = 0; working(p) }, 500);  // at most twice a second, and once after the last chunk
-  else if (!hasStatus(p)) { p.st = ""; p.wait = false; clearTimeout(p.endT); clearTimeout(p.askT); p.endT = p.askT = 0 }
+  else if (!hasStatus(p)) { p.st = ""; p.wait = false; leaveWork(p); clearTimeout(p.endT); clearTimeout(p.askT); p.endT = p.askT = 0 }
   // ponytail: OSC 9/777 only arrive when tmux passes them through (allow-passthrough); the bell and the title always do
   if (hasOsc) for (const [, v] of s.matchAll(/\x1b\](?:9;(?!4;)|777;notify;)([^\x07\x1b]*)(?:\x07|\x1b\\)/g)) ping(p, "says", v.replace(/;/, ": "));
   // Spinner-only OSC title frames ("⠋ Foo" → "⠙ Foo") keep the same visible title and agent; skip render() so hover/clicks stay steady.
@@ -2108,6 +2109,16 @@ function claudeSpinLines(rawLines){
     : rawLines.slice(-CLAUDE_SPIN_WIN);
   return above.map(r => r.trim()).filter(s => !isKnownClaudeFooter(s));
 }
+// Brief working blips (stale trees polls, sub-second title spinners, mid-redraw frames) must stay "work" for WORK_DWELL before
+// mounting the sidebar's Working section, so the workspace list doesn't jump down and back up in a split second.
+var WORK_DWELL = 1500;
+function enterWork(p, immediate = false){
+  if (immediate) { clearTimeout(p.workT); p.workT = 0; p.workShow = true; return }
+  if (p.workShow === true || p.workT) return;
+  p.workShow = false;
+  p.workT = setTimeout(() => { p.workT = 0; if (panes.has(p.id) && p.st === "work") { p.workShow = true; if (!editing) render() } }, WORK_DWELL);
+}
+function leaveWork(p){ clearTimeout(p.workT); p.workT = 0; p.workShow = false }
 function working(p){
   if (!panes.has(p.id)) return;
   const b = p.t.buffer.active, was = p.st, claude = isClaude(p); let spin = /^[⠀-⣿]/.test(p.title || "");
@@ -2124,10 +2135,12 @@ function working(p){
         const l = b.getLine(y)?.translateToString(true).trim(); if (l) { n++; spin = BUSY_OTHER.test(l) } }
     }
   }
+  const now = Date.now();
+  p.scanAt = now;
   p.st = spin ? "work" : "idle";
-  if (was !== "work" && p.st === "work") p.workAt = Date.now();  // the Working section counts from here
+  if (was !== "work" && p.st === "work") { p.workAt = now; enterWork(p) }  // the Working section counts from here (shown after WORK_DWELL)
   if (p.st === "work") { p.wait = false; clearTimeout(p.endT); clearTimeout(p.askT); p.endT = p.askT = 0 }  // back at work: that wasn't the end
-  else if (was === "work") { p.idleAt = Date.now(); p.endT = setTimeout(() => turnEnded(p), TURN_QUIET) }
+  else if (was === "work") { leaveWork(p); p.idleAt = now; p.endT = setTimeout(() => turnEnded(p), TURN_QUIET) }
   if ((was === "work") !== (p.st === "work") && !editing) render();
 }
 // Backend state() (ade_basement.py via dash.py trees): keeps restored or background panes in sync even before PTY output arrives.
@@ -2145,24 +2158,27 @@ function syncPanes(map){
     if (!scriptsOn(p.tab.ws)) continue;
     const info = map[p.session];
     if (!info || typeof info !== "object") continue;
+    const was = p.st, st = info.state;
+    // A live PTY pane that just went idle shouldn't bounce back to working (or take a stale spinner title) from an in-flight
+    // trees poll (trailing prompt/status bytes bump p.out after p.idleAt; if work really resumed, working(p) sees it in <=500ms).
+    if (st === "working" && was === "idle" && p.idleAt && now - p.idleAt < 15e3
+        && ((p.out || 0) <= p.idleAt || (p.scanAt || 0) >= (p.out || 0) || p.scanT)) continue;
     if (typeof info.title === "string" && info.title && (!p.title || now - (p.out || 0) > 2000)) {
       const pref = info.agent === "codex" ? "⌬ " : info.agent === "agy" ? "◈ " : "";
       p.title = pref && !info.title.startsWith(pref) ? pref + info.title : info.title;
     }
-    const was = p.st, st = info.state;
     if (info.kind || info.msg || (info.agent && !isClaude(p) && !isCodex(p) && !isAgy(p))) {
       p.osc7501 = {state: st === "waiting" ? "blocked" : st, kind: info.kind || "", app: info.agent || "", msg: info.msg || "", at: now};
     }
     if (st === "working") {
-      if (was === "idle" && p.idleAt && now - p.idleAt < 15e3 && (p.out || 0) <= p.idleAt) continue;  // stale poll from before live PTY saw it finish
       p.st = "work"; p.wait = false; clearTimeout(p.endT); clearTimeout(p.askT); p.endT = p.askT = 0;
-      if (was !== "work") p.workAt = now;
+      if (was !== "work") { p.workAt = now; enterWork(p) }
     } else if (st === "waiting") {
-      p.st = "idle"; clearTimeout(p.endT); clearTimeout(p.askT); p.endT = p.askT = 0;
+      p.st = "idle"; leaveWork(p); clearTimeout(p.endT); clearTimeout(p.askT); p.endT = p.askT = 0;
       const why = info.kind ? (OSC7501_WHY[info.kind] || "Blocked") : undefined;
       if (!p.wait) { p.wait = true; if (!p.bell) ping(p, "needs you", info.msg || paneTitle(p), why) }
     } else if (st === "done") {
-      p.st = "idle"; p.wait = false;
+      p.st = "idle"; p.wait = false; leaveWork(p);
       if (was === "work" && !p.endT && !p.askT) { p.idleAt = now; turnEnded(p) }
     }
   }
@@ -3977,7 +3993,7 @@ function renderSide(){
   };
   const cl = [...panes.values()].filter(p => tabInView(p.tab) && hasStatus(p));
   alerts("need", "Needs you", cl.filter(p => p.bell), p => el("span", "badge k-o", g16(G.needs) + esc(p.why || "Asking")));
-  alerts("work", "Working", cl.filter(p => p.st === "work" && !p.bell), p => el("span", "why", p.workAt ? dur(p.workAt) : ""));
+  alerts("work", "Working", cl.filter(p => p.st === "work" && !p.bell && p.workShow !== false), p => el("span", "why", p.workAt ? dur(p.workAt) : ""));
   for (const [sk, label, byProj] of sideGroups()) {
     rows.length = 0;
     const secItems = [...byProj.values()].flat();
@@ -4594,7 +4610,7 @@ function build(tab, n, mounts){
   if (n.s) {
     const {p, mount} = newPane(tab, undefined, n.s);
     if (n.keep === true) p.keep = true;
-    if (n.st === "work") { p.st = "work"; p.workAt = Date.now() }
+    if (n.st === "work") { p.st = "work"; p.workAt = Date.now(); p.workShow = true }
     if (typeof n.title === "string") p.title = n.title;
     if (n.resume && typeof n.resume === "object" && Array.isArray(n.resume.argv)) {
       const clean = validResumeArgv(n.resume.argv);
@@ -5990,7 +6006,7 @@ window.term = {
     merge(); setTitle(); render(); if (!$("pal").hidden) palRender() },
   // the window is closing for good: every pane's tmux session, for the app to end; nothing is saved after
   closeAll: () => { restored = false; cancelOpen(); firstWait = false; clearTimeout(saveT); clearTimeout(focusWsT); focusWsT = 0; lastWarmSession = null; const out = [...panes.values()].map(p => ({session: p.session, ws: p.tab.ws, ...keeps(p) ? {keep: true} : {}}));
-    panes.forEach(p => { clearTimeout(p.scanT); clearTimeout(p.endT); clearTimeout(p.askT); clearTimeout(p.lnkT); clearTimeout(p.reconnT); clearTimeout(p.aliveT); p.t.dispose?.() }); panes.clear(); pinged.clear(); lastPanes = null; pendingPaneEvents = [];
+    panes.forEach(p => { clearTimeout(p.scanT); clearTimeout(p.workT); clearTimeout(p.endT); clearTimeout(p.askT); clearTimeout(p.lnkT); clearTimeout(p.reconnT); clearTimeout(p.aliveT); p.t.dispose?.() }); panes.clear(); pinged.clear(); lastPanes = null; pendingPaneEvents = [];
     tabs.forEach(t => { clearTimeout(t.quiet); clearTimeout(t.retry); t.r.remove() }); tabs.length = 0; cur = null; hist.back.length = hist.fwd.length = 0; lastScrollTab = lastScrollWs = null; return out },
   workspaces: o => {
     basementFoot(o?.usage); const hmChanged = o?.hostMetrics ? applyHostMetrics(o.hostMetrics, false) : false;
