@@ -673,7 +673,8 @@ def test_verify_records_immediate_microtick_and_prompts_lifecycle_contract(isola
     assert used <= allowed, f"unknown placeholders in prompts/verify.md: {used - allowed}"
     assert "pre-baked" in verify_md.lower() and "--reuse-ci" in verify_md
 
-    doc = gl.lifecycle_doc("cbarraford/greenlight")
+    gl_lc = ROOT / ".greenlight" / "lifecycle.md"
+    doc = gl._parse_lifecycle(gl_lc, gl_lc.read_text(), "repo")
     md = gl.lifecycle_md("greenlight", doc)
     assert "verified" in md and "docs" in md
 

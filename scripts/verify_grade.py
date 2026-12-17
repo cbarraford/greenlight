@@ -58,10 +58,10 @@ DIMENSIONS: tuple[dict[str, Any], ...] = (
         "title": "UX & Visual Craft",
         "always": False,
         "rubric": (
-            "Rate UI/visual polish against Greenlight's design spec (neutral chrome, hierarchy/squint test, "
-            "light+dark parity, contrast, responsive widths, native feel, zero banned copy/slop). "
+            "Rate UI/visual polish against the repository's design spec and UI conventions (visual hierarchy, "
+            "light+dark parity, contrast, responsive widths, native feel, clean copy). "
             "1: broken layout or severe regression; 2: noticeable visual/contrast defects; 3: acceptable with minor rough spots; "
-            "4: clean, native-feeling, on-token across themes; 5: crisp, restrained, and cohesive."
+            "4: clean, native-feeling, consistent across themes; 5: crisp, restrained, and cohesive."
         ),
     },
     {
@@ -90,8 +90,8 @@ DIMENSIONS: tuple[dict[str, Any], ...] = (
 DIM_MAP = {d["key"]: d for d in DIMENSIONS}
 DIM_KEYS = tuple(d["key"] for d in DIMENSIONS)
 UI_TIERS = frozenset({"web", "swift", "macos", "full"})
-TIERS = frozenset({"docs", "python", *UI_TIERS})
-_TIER_RANK = {"docs": 0, "python": 1, "web": 2, "macos": 3, "swift": 4, "full": 5}
+TIERS = frozenset({"docs", "code", "python", *UI_TIERS})
+_TIER_RANK = {"docs": 0, "code": 1, "python": 1, "web": 2, "macos": 3, "swift": 4, "full": 5}
 # web_env.py's checks: for a web-tier verdict they stand in for the make targets (a web repo has no `make test-js`).
 WEB_ENV_GATES = ("dev_server_health", "screenshots", "console_errors", "page_errors", "network_failures")
 PRODUCER_GATES = {"web": frozenset(WEB_ENV_GATES)}  # tier -> the one producer's exact checks that replace its make targets
@@ -133,19 +133,21 @@ def _file_categories(rel: str) -> set[str]:
         return {"swift"}
     if (p.startswith(("app/", "brand/")) and pl.endswith((".html", ".js", ".css", ".svg", ".md"))) or (p.startswith("tests/") and pl.endswith(".cjs")):
         return {"web"}
+    if pl.endswith((".tsx", ".jsx", ".vue", ".svelte", ".astro", ".html", ".css", ".scss")):
+        return {"web"}
     if pl.endswith((".swift", ".entitlements")) or p in ("Package.swift", "project.yml", "Project.swift"):
         return {"macos"}
     if (p.startswith(("scripts/", "tests/")) and pl.endswith(".py")) or p.startswith(("prompts/", "lifecycles/", ".githooks/")) or pl.endswith(".sh"):
         return {"python"}
     if pl.endswith((".md", ".txt", ".rst", ".json", ".toml", ".yml", ".yaml")):
         return {"docs"}
-    return {"python"}
+    return {"code"}
 
 
 def _pick_tier(cats: set[str]) -> str:
     if "swift" in cats:
         return "full" if ("web" in cats or "python" in cats) else "swift"
-    for name in ("macos", "web", "python"):
+    for name in ("macos", "web", "python", "code"):
         if name in cats:
             return name
     return "docs"
@@ -153,6 +155,8 @@ def _pick_tier(cats: set[str]) -> str:
 
 def _gates_for(cats: set[str], tier: str) -> list[str]:
     """The hard gates (make targets) a diff in these categories, at this tier, must run."""
+    if tier == "code" and not (cats - {"code", "docs"}):
+        return []
     gates: list[str] = ["lint"]
     if "python" in cats or tier == "full":
         gates.append("test-py")
@@ -440,8 +444,8 @@ def evaluate_grade(
     missing_dims = [k for k in req_dims if k not in norm_scores]
     declared = [str(g).strip() for g in (required_gates or ()) if str(g).strip()]
     ran = {g["name"] for g in norm_gates}
-    # a known producer's exact checks (web_env, bughunt) replace the tier's make targets; any other list only adds to them
-    own = producer_profile(declared, tier) or not gate_floor
+    # a known producer's exact checks (web_env, bughunt) or a generic code tier replace the tier's make targets; any other list only adds to them
+    own = producer_profile(declared, tier) or not gate_floor or tier == "code"
     floor = [] if own else tier_gates(tier)
     req_gates = list(dict.fromkeys([*floor, *declared])) if own or floor else []  # no tier: only a producer's list counts
     missing_gates = [g for g in req_gates if g not in ran]

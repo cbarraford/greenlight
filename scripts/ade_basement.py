@@ -1480,11 +1480,17 @@ def _spawn(s, path, agent, argv, respawn=False, env_path=None, extra_env=None, u
     # -i: the agent's PATH (~/.local/bin for claude) is set in .zshrc/.bashrc, which a bare `sh -c` from tmux never reads
     # cd guard: if the worktree vanishes between check and tmux spawn, fail instead of launching in $HOME
     abs_path = os.path.abspath(path)
-    unsets = "".join(f"unset {var}; " for var in unset_env if re.fullmatch(r"[A-Z_][A-Z0-9_]*", var))
+    unset_vars = [var for var in unset_env if re.fullmatch(r"[A-Z_][A-Z0-9_]*", var)]
+    env_unsets = "".join(f" -u {var}" for var in unset_vars)
+    unsets = "".join(f"unset {var}; " for var in unset_vars)
     inner_cmd = f"{unsets}cd -- {shlex.quote(abs_path)} || exit 1; " + shlex.join(_pane_argv(agent, argv))
     clear_launch = f"{shlex.quote(tmux_bin())} -L {shlex.quote(TMUX_SOCKET)} set-environment -t {shlex.quote('=' + s)} -u GREENLIGHT_LAUNCH 2>/dev/null || true"
-    shell_cmd = (f"env -u GREENLIGHT_RUN $SHELL -lic {shlex.quote(inner_cmd)}; "
-                 f"{clear_launch}; exec env -u GREENLIGHT_RUN $SHELL -l")
+    non_posix = Path(os.environ.get("SHELL") or "").name.lower() in {"", "fish", "csh", "tcsh", "nu", "xonsh"}
+    runner = "/bin/sh -lc" if non_posix else "$SHELL -lic"
+    tail_shell = "${SHELL:-/bin/sh}" if non_posix else "$SHELL"
+    shell_cmd = (f"env -u GREENLIGHT_RUN{env_unsets} {runner} {shlex.quote(inner_cmd)}; "
+                 f"{clear_launch}; exec env -u GREENLIGHT_RUN {tail_shell} -l")
+    spawn_cmd = ["/bin/sh", "-c", shell_cmd] if non_posix else [shell_cmd]
     env_flags: list[str] = []
     env_map: dict[str, str] = {"GREENLIGHT_SESSION": s, "GREENLIGHT_TMUX_SOCKET": TMUX_SOCKET,
                                "GREENLIGHT_HOME": str(HOME),
@@ -1515,9 +1521,9 @@ def _spawn(s, path, agent, argv, respawn=False, env_path=None, extra_env=None, u
         persist += [";", "set-environment", "-t", f"={s}", "GREENLIGHT_LAUNCH", "1"]
         persist += [a for var in unset_env for a in (";", "set-environment", "-r", "-t", f"={s}", var)]
         persist += [";", "set-environment", "-u", "-t", f"={s}", "GREENLIGHT_RUN"]
-        tmux("respawn-pane", "-k", "-t", f"={s}:", "-c", path, *env_flags, shell_cmd, *persist)
+        tmux("respawn-pane", "-k", "-t", f"={s}:", "-c", path, *env_flags, *spawn_cmd, *persist)
         return
-    tmux_args = ["new-session", "-d", "-s", s, "-c", path, *env_flags, shell_cmd,
+    tmux_args = ["new-session", "-d", "-s", s, "-c", path, *env_flags, *spawn_cmd,
                  *[a for var in unset_env for a in (";", "set-environment", "-r", "-t", f"={s}", var)],
                  ";", "set-environment", "-u", "-t", f"={s}", "GREENLIGHT_RUN"]
     try:

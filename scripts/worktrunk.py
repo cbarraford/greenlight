@@ -5,9 +5,36 @@ itself; importing another workspace app remains a separate, read-only operation.
 """
 import json
 import os
+import re
 import subprocess
+from pathlib import Path
 
 import bins
+
+
+class _WtMissing(RuntimeError):
+    """Raised when bare `wt` is not installed on the system (eligible for git-worktree fallback)."""
+
+
+def _git_wt_dest(repo, branch):
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", branch).strip("-") or "worktree"
+    base = Path(os.environ.get("GREENLIGHT_WORKTREES") or Path.home() / ".worktrees").expanduser().resolve()
+    root = base / Path(repo).resolve().name
+    root.mkdir(parents=True, exist_ok=True)
+    return str(root / slug)
+
+
+def _git_worktree(repo, *args, timeout=120):
+    git_bin = bins.find("git") or "git"
+    try:
+        p = subprocess.run([git_bin, "-C", repo, "worktree", *args], capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired as e:
+        raise RuntimeError(f"git worktree timed out after {timeout}s") from e
+    except OSError as e:
+        raise RuntimeError(f"git worktree: {e}") from e
+    if p.returncode:
+        raise RuntimeError(f"git worktree: {(p.stderr or p.stdout).strip()[:300]}")
+    return p.stdout
 
 
 _VALUE_FLAGS = frozenset({"-C", "--config", "--config-set"})
@@ -52,8 +79,8 @@ def run(repo, *args, timeout=120):
     except FileNotFoundError:
         if binary != "wt":  # WORKTRUNK_BIN or bins.wt names a binary that isn't there
             raise RuntimeError(f"Worktrunk not found at {binary} (WORKTRUNK_BIN or bins.wt in config.json)") from None
-        raise RuntimeError(f"Worktrunk (`wt`) is required to create and remove workspaces: not found on PATH or in "
-                           f"{bins.searched()} (set WORKTRUNK_BIN, or bins.wt in config.json, to its path)") from None
+        raise _WtMissing(f"Worktrunk (`wt`) is required to create and remove workspaces: not found on PATH or in "
+                         f"{bins.searched()} (set WORKTRUNK_BIN, or bins.wt in config.json, to its path)") from None
     except subprocess.TimeoutExpired:
         raise RuntimeError(f"{label} timed out") from None
     except OSError as e:  # an override that isn't executable, or is a folder
@@ -98,20 +125,33 @@ def _switch_path(repo, branch, stdout):
 
 
 def create(repo, branch, base=None):
-    """Create a branch and worktree; return its actual path from Worktrunk."""
+    """Create a branch and worktree; return its actual path from Worktrunk (or git worktree fallback)."""
     if not _valid_ref(branch) or (base is not None and not _valid_ref(base)):
         raise RuntimeError("wt switch: invalid branch or base ref")
     args = ["switch", "--create", "--no-cd", "--no-hooks", "--format=json", branch]
     if base is not None:
         args.extend(["--base", base])
-    return _switch_path(repo, branch, run(repo, *args))
+    try:
+        return _switch_path(repo, branch, run(repo, *args))
+    except _WtMissing:
+        dest = _git_wt_dest(repo, branch)
+        git_args = ["add", "-b", branch, dest]
+        if base is not None:
+            git_args.append(base)
+        _git_worktree(repo, *git_args)
+        return dest
 
 
 def attach(repo, branch):
     """Attach a worktree to an existing local branch without modifying its commits."""
     if not _valid_ref(branch):
         raise RuntimeError("wt switch: invalid branch or base ref")
-    return _switch_path(repo, branch, run(repo, "switch", "--no-cd", "--no-hooks", "--format=json", branch))
+    try:
+        return _switch_path(repo, branch, run(repo, "switch", "--no-cd", "--no-hooks", "--format=json", branch))
+    except _WtMissing:
+        dest = _git_wt_dest(repo, branch)
+        _git_worktree(repo, "add", dest, branch)
+        return dest
 
 
 def remove(repo, path, force=False):
@@ -121,4 +161,8 @@ def remove(repo, path, force=False):
     args = ["remove", "--foreground", "--no-hooks", "--no-delete-branch"]
     if force:
         args.append("--force")
-    run(repo, *args, "--", path, timeout=300)
+    try:
+        run(repo, *args, "--", path, timeout=300)
+    except _WtMissing:
+        git_args = ["remove", *(("--force",) if force else ()), "--", path]
+        _git_worktree(repo, *git_args, timeout=300)

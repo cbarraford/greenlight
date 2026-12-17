@@ -16,6 +16,7 @@ permissions:
 
 jobs:
   health:
+    if: github.repository == 'cbarraford/greenlight' || vars.USE_SELF_HOSTED == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -64,6 +65,7 @@ jobs:
           exit $fail
 
   queued:
+    if: github.repository == 'cbarraford/greenlight' || vars.USE_SELF_HOSTED == 'true'
     # GitHub-hosted (free on a public repo): a self-hosted watcher holds a slot whose job then looks stuck.
     runs-on: ubuntu-latest
     timeout-minutes: 20

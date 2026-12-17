@@ -516,6 +516,26 @@ def _has_token(data: Any, *keys: str) -> bool:
     return isinstance(data, dict) and any(isinstance(data.get(k), str) and data[k].strip() for k in keys)
 
 
+_CLAUDE_AUTH_TOKEN_VARS = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN")
+_CLAUDE_ENTERPRISE_BOOL_VARS = ("CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY")
+_FALSY_ENV = frozenset({"", "0", "false", "no", "off"})
+
+
+def claude_enterprise_auth(env=None, *, include_oauth_token: bool = True) -> bool:
+    """Whether env selects API-key, auth-token, or cloud-provider auth instead of consumer OAuth."""
+    src = os.environ if env is None else env
+    tokens = _CLAUDE_AUTH_TOKEN_VARS if include_oauth_token else _CLAUDE_AUTH_TOKEN_VARS[:2]
+    if any(src.get(v, "").strip() for v in tokens):
+        return True
+    return any(src.get(v, "").strip().lower() not in _FALSY_ENV for v in _CLAUDE_ENTERPRISE_BOOL_VARS)
+
+
+def agy_home(env=None) -> Path:
+    """Directory holding Antigravity CLI state and OAuth credentials."""
+    src = os.environ if env is None else env
+    return Path(src.get("AGY_HOME") or Path.home() / ".gemini" / "antigravity-cli")
+
+
 def unavailable(name: str, sub: str = "default") -> str | None:
     """Local preflight, independent of model quota. Never start a paid turn to probe login.
     `sub`: a configured subscription, checked in its own credential directory."""
@@ -527,8 +547,7 @@ def unavailable(name: str, sub: str = "default") -> str | None:
     except ValueError:
         return "missing"
     if name == "claude":
-        if not (os.environ.get("ANTHROPIC_API_KEY", "").strip() or os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "").strip()
-                or _probe_login(name, env)):
+        if not (claude_enterprise_auth() or _probe_login(name, env)):
             return "auth"
     elif name == "codex" and not os.environ.get("OPENAI_API_KEY", "").strip():
         # A subscription at the CLI's own default directory runs with CODEX_HOME unset (subscriptions.child_env): ~/.codex.
@@ -537,7 +556,7 @@ def unavailable(name: str, sub: str = "default") -> str | None:
         if not (_has_token(auth, "OPENAI_API_KEY", "token") or _has_token(auth.get("tokens"), "access_token", "refresh_token")):
             return None if _probe_login(name, env) else "auth"  # Codex can keep credentials in the OS keyring
     elif name == "agy":
-        token = _credentials(Path.home() / ".gemini" / "antigravity-cli" / "antigravity-oauth-token").get("token")
+        token = _credentials(agy_home() / "antigravity-oauth-token").get("token")
         if not _has_token(token, "access_token", "refresh_token"):
             return "auth"
     return None

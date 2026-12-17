@@ -15,4 +15,4 @@ Repo standing rules:
 
 6. Show me each resolution: the file, what each side wanted, what you kept.
 
-When I say so: run `python3 ~/.claude/skills/greenlight/scripts/greenlight.py scan --workspace .`, then `python3 ~/.claude/skills/greenlight/scripts/audit.py gate push --execute --force-with-lease` from the clean worktree. The gate pushes the audited commit; do not run a separate git push. If someone pushed to {branch} since {sha}, stop and tell me instead. Once pushed, stop and exit cleanly — do not poll or sleep waiting for CI or review bots.
+When I say so: run `python3 {scripts_dir}/greenlight.py scan --workspace .`, then `python3 {scripts_dir}/audit.py gate push --execute --force-with-lease` from the clean worktree. The gate pushes the audited commit; do not run a separate git push. If someone pushed to {branch} since {sha}, stop and tell me instead. Once pushed, stop and exit cleanly — do not poll or sleep waiting for CI or review bots.

@@ -33,6 +33,7 @@ import re
 import subprocess
 import sys
 import time
+import urllib.parse
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -103,8 +104,8 @@ def repo_map():
         if not key and r.get("path"):  # cmux/herdr/T3 shims, or an Orca repo without the field
             key = git(r["path"], "remote", "get-url", "origin", check=False)
         host, proj = parse_remote(key)
-        if host in ("gitlab.com", "github.com"):
-            out.setdefault(proj, {"id": r["id"], "path": r["path"], "forge": host.split(".")[0]})
+        if host and proj and (forge := greenlight.forge_for_host(host)):
+            out.setdefault(proj, {"id": r["id"], "path": r["path"], "forge": forge})
     return out
 
 
@@ -125,7 +126,8 @@ def project_of(m):
     full = (m.get("references") or {}).get("full") or ""
     if "!" in full:
         return full.rsplit("!", 1)[0]
-    return m["web_url"].split("gitlab.com/", 1)[1].split("/-/", 1)[0]
+    parsed = urllib.parse.urlparse(m["web_url"])
+    return parsed.path.lstrip("/").split("/-/", 1)[0]
 
 
 def cand(m):

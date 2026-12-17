@@ -123,14 +123,22 @@ def review(row, head, target):
     try:
         if not (binding := _binding(row, head, target)) or not (prompt := _prompt(row["path"], binding)):
             return None
+        import greenlight  # noqa: PLC0415
+
         timing: dict = {}
+        default_model = greenlight.CONFIG.get("llm_harness") or "claude"
+        fs_cfg = greenlight.CONFIG.get("full_send")
+        allow_same = isinstance(fs_cfg, dict) and bool(fs_cfg.get("allow_same_harness_review"))
         with diag.span("rewrite_review"):
-            raw = harness.ask(prompt, model="claude", slot="review", exclude=(binding["builder"],),
+            raw = harness.ask(prompt, model=default_model, slot="review", exclude=(binding["builder"],),
                               timeout=90, timing=timing)
+            if not raw and allow_same and not timing.get("quota_wait"):
+                timing.clear()
+                raw = harness.ask(prompt, model=default_model, slot="review", timeout=90, timing=timing)
         if timing.get("quota_wait"):
             return QUOTA_WAIT
         reviewer = harness.canonical(timing.get("harness"))
-        if reviewer not in harness.H or reviewer == binding["builder"]:
+        if reviewer not in harness.H or (reviewer == binding["builder"] and not allow_same):
             return None
         if findings := _findings(raw):
             return findings

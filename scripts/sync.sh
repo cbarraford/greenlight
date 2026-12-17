@@ -5,8 +5,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 H=${GREENLIGHT_HOST:-$(defaults read dev.greenlight.app host 2>/dev/null || true)}
+D=${GREENLIGHT_CODE:-.claude/skills/greenlight}
 [ -n "$H" ] && [ "$H" != local ] && [ "${H#-}" = "$H" ] || { echo "usage: GREENLIGHT_HOST=<ssh host> scripts/sync.sh" >&2; exit 1; }
-[ -d memory ] && { rsync -au "$H":.claude/skills/greenlight/memory/ memory/ 2>/dev/null || true; }  # pull notes the host's runs wrote
+[ -d memory ] && { rsync -au "$H":"$D"/memory/ memory/ 2>/dev/null || true; }  # pull notes the host's runs wrote
 git rev-parse --short HEAD > VERSION  # the host's copy has no .git: diag.py reads its version from here
-rsync -a --exclude .git --exclude .gitignore --exclude memory --exclude app ./ "$H":.claude/skills/greenlight/
-if [ -d memory ]; then rsync -au memory/ "$H":.claude/skills/greenlight/memory/; fi
+rsync -a --exclude .git --exclude .gitignore --exclude memory --exclude app ./ "$H":"$D"/
+if [ -d memory ]; then rsync -au memory/ "$H":"$D"/memory/; fi

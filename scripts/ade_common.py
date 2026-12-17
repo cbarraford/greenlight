@@ -11,6 +11,7 @@ import subprocess
 import tempfile
 import time
 import unicodedata
+import urllib.parse
 from pathlib import Path
 
 import bins
@@ -43,10 +44,41 @@ def git(path, *args):
     return p.stdout.strip() if p.returncode == 0 else ""
 
 
+SSH_HOST_ALIASES = {"ssh.github.com": "github.com", "altssh.gitlab.com": "gitlab.com"}
+
+
+def parse_remote_url(remote):
+    """Parse SSH/HTTPS/SCP git remote URL -> (host, path) or (None, None).
+    Normalizes ssh.github.com / altssh.gitlab.com, strips userinfo, ports, and trailing .git/."""
+    u = (remote or "").strip()
+    if not u:
+        return None, None
+    if "://" in u:
+        p = urllib.parse.urlparse(u)
+        host = (p.hostname or "").lower()
+        path = p.path.lstrip("/")
+    else:
+        m = re.fullmatch(r"(?:[A-Za-z0-9._-]+@)?([^:/]+):(.+)", u)
+        if not m:
+            return None, None
+        host, path = m[1].lower(), m[2].lstrip("/")
+    host = SSH_HOST_ALIASES.get(host, host)
+    path = re.sub(r"\.git/?$", "", path).rstrip("/")
+    return (host, path) if host and path else (None, None)
+
+
 def project_id(remote):
     # git@gitlab.com:acme/widgets.git | https://gitlab.com/acme/widgets -> git:gitlab.com/acme/widgets
-    m = re.search(r"(?:@|://)([^/:]+)[:/](.+?)(?:\.git)?/?$", remote)
-    return f"git:{m[1]}/{m[2]}" if m else None
+    host, path = parse_remote_url(remote)
+    return f"git:{host}/{path}" if host and path else None
+
+
+def _primary_remote_url(path):
+    for name in ("origin", "upstream"):
+        if url := git(path, "remote", "get-url", name):
+            return url
+    remotes = [r for r in git(path, "remote").splitlines() if r.strip()]
+    return git(path, "remote", "get-url", remotes[0]) if len(remotes) == 1 else ""
 
 
 def git_roots(path):
@@ -62,7 +94,7 @@ def git_info(path):
     return {"path": path, "branch": git(path, "symbolic-ref", "-q", "HEAD") if common else "",
             "isMainWorktree": bool(common) and git(path, "rev-parse", "--path-format=absolute", "--git-dir") == common,
             "repoId": repo, "repo": Path(repo).name if repo else "",
-            "projectId": common and project_id(git(path, "remote", "get-url", "origin"))}
+            "projectId": common and project_id(_primary_remote_url(path))}
 
 
 SCRATCH_ROOTS = None  # tests: a tuple in place of scratch_roots()'s

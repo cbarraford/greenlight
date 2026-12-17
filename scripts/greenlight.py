@@ -105,6 +105,8 @@ DEFAULTS = {
     "model_fallbacks": {},            # per slot (chat/page/suggest/auto/decide/dispatch/bughunt/review) or per harness; see harness.py
     "llm_harness": "claude",          # runs the dashboard's own LLM calls (design, suggestions)
     "merge_method": "merge",          # merge | squash | rebase
+    "auto_ready": False,              # automatically mark draft MRs/PRs ready when CI & conflicts are green; False asks you first
+    "auto_merge": False,              # automatically merge approved MRs/PRs; False asks you first (repo `automerge`/`auto_merge` opts in)
     "auto_stack": False,              # a stacked MR whose parent merged: greenlight retargets it and dispatches its rebase (stacks.py);
                                       # False asks you first. A lifecycle's `auto_stack` / `auto_stack=false` option wins for its repo
     "require_human_approval": True,   # without automerge a human signs off: a reviewer where the forge requires approvals, else you ("merge it?");
@@ -118,15 +120,24 @@ DEFAULTS = {
     "mr_cache_ttl": 600,              # seconds an unchanged MR's cached details (discussions, approvals, jobs) are reused; 0 = off
     "mr_cache_full_every": 6,         # every Nth full scan refetches every MR anyway (approvals/CI that don't bump updated_at)
     "forge_concurrency": 8,           # max concurrent glab/gh calls across all processes on this host; 0 = unlimited
+    "forges": {},                     # self-hosted forge host map, e.g. {"gitlab.corp.com": "gitlab", "github.corp.com": "github"}
     "delivery": {},                   # per ping kind: "banner" | "desk" | "board" (overrides autonomy.DELIVERY_DEFAULTS)
 }
 
 
 def config():
+    p = STATE / "config.json"
     try:
-        return {**DEFAULTS, **json.loads((STATE / "config.json").read_text())}
+        raw = json.loads(p.read_text())
     except FileNotFoundError:
         return dict(DEFAULTS)
+    except (OSError, json.JSONDecodeError) as e:
+        print(f"greenlight: invalid {p}: {e}", file=sys.stderr)
+        return dict(DEFAULTS)
+    if not isinstance(raw, dict):
+        print(f"greenlight: invalid {p}: expected a JSON object", file=sys.stderr)
+        return dict(DEFAULTS)
+    return {**DEFAULTS, **raw}
 
 
 CONFIG = config()
@@ -731,15 +742,64 @@ def without_change(args):
     return drop_flag(args, "change")
 
 
-def gl(path):
-    return json.loads(run(["glab", "api", path], timeout=45, tries=3))  # worst case ~2.4 min
+PROJECT_HOST: dict[str, str] = {}  # project -> custom hostname when not github.com/gitlab.com
 
 
-def gl_all(path):
+def forge_host(project):
+    """Custom hostname for a self-hosted project, or '' for github.com/gitlab.com."""
+    key = project or ""
+    if not key:
+        return ""
+    if key in PROJECT_HOST:
+        return PROJECT_HOST[key]
+    if not CONFIG.get("forges"):
+        return ""
+    main_path = repo_main(key)
+    if main_path:
+        url = ade_common._primary_remote_url(main_path)
+        host, _ = ade_common.parse_remote_url(url)
+        h = ade_common.SSH_HOST_ALIASES.get((host or "").strip().lower(), (host or "").strip().lower())
+        if h and h not in ("github.com", "gitlab.com") and forge_for_host(h):
+            PROJECT_HOST[key] = h
+            return h
+    PROJECT_HOST[key] = ""
+    return ""
+
+
+def forge_repo(project):
+    """Host-qualified repo spec for gh/glab -R when self-hosted, else bare owner/repo."""
+    h = forge_host(project)
+    return f"{h}/{project}" if h else project
+
+
+def _gh_host_flags(project):
+    h = forge_host(project)
+    return ["--hostname", h] if h else []
+
+
+def _host_for_gl_path(path):
+    if path.startswith("projects/"):
+        parts = path.split("/", 2)
+        if len(parts) >= 2:
+            return forge_host(urllib.parse.unquote(parts[1].split("?", 1)[0]))
+    return ""
+
+
+def gl(path, host=""):
+    h = host or _host_for_gl_path(path)
+    cmd = ["glab", "api"]
+    if h and h != "gitlab.com":
+        cmd += ["--hostname", h]
+    cmd.append(path)
+    return json.loads(run(cmd, timeout=45, tries=3))  # worst case ~2.4 min
+
+
+def gl_all(path, host=""):
     # ponytail: manual paging; `glab api --paginate` concatenates arrays inconsistently across versions
     out, page = [], 1
     while True:
-        batch = gl(f"{path}{'&' if '?' in path else '?'}per_page=100&page={page}")
+        url = f"{path}{'&' if '?' in path else '?'}per_page=100&page={page}"
+        batch = gl(url, host=host) if host else gl(url)
         out += batch
         if len(batch) < 100:
             return out
@@ -750,14 +810,33 @@ def pid(project):
     return urllib.parse.quote(project, safe="")
 
 
+def forge_for_host(host):
+    """Map a git remote hostname to 'github' | 'gitlab' | None (respecting config.json 'forges')."""
+    h = (host or "").strip().lower()
+    h = ade_common.SSH_HOST_ALIASES.get(h, h)
+    if h == "github.com":
+        return "github"
+    if h == "gitlab.com":
+        return "gitlab"
+    custom = CONFIG.get("forges")
+    if isinstance(custom, dict):
+        for k, v in custom.items():
+            if isinstance(k, str) and k.strip().lower() == h and v in ("github", "gitlab"):
+                return v
+    return None
+
+
 def forge_project(project_id):
     """Orca projectId -> (forge, "owner/repo"), or None for repos greenlight can't track."""
     kind, _, rest = (project_id or "").partition(":")
     if kind == "github" and rest:  # "github:octo/greenlight"
+        PROJECT_HOST[rest] = ""
         return "github", rest
     host, _, path = rest.partition("/")
-    if kind == "git" and host in ("gitlab.com", "github.com") and path:  # "git:gitlab.com/acme/widgets"
-        return host.split(".")[0], path
+    if kind == "git" and path and (forge := forge_for_host(host)):  # "git:gitlab.com/acme/widgets" or self-hosted
+        h = ade_common.SSH_HOST_ALIASES.get(host.strip().lower(), host.strip().lower())
+        PROJECT_HOST[path] = "" if h in ("github.com", "gitlab.com") else h
+        return forge, path
     return None
 
 
@@ -1362,6 +1441,28 @@ def repo_auto_stack(project):
     if "auto_stack" in opts:
         return opt_val(opts, "auto_stack").strip().lower() not in ("false", "no", "off", "0")
     return CONFIG.get("auto_stack") is True
+
+
+def _repo_auto_opt(opts, key):
+    if key in opts:
+        return opt_val(opts, key).strip().lower() not in ("false", "no", "off", "0")
+    if "automerge" in opts:
+        return True
+    return CONFIG.get(key) is True
+
+
+def repo_auto_ready(opts):
+    """Whether greenlight marks draft PRs/MRs ready automatically: the lifecycle's `auto_ready` option
+    (`auto_ready=false` turns it off; `automerge` implies it unless `auto_ready=false`),
+    else config.json "auto_ready" (default off: asks you first)."""
+    return _repo_auto_opt(opts, "auto_ready")
+
+
+def repo_auto_merge(opts):
+    """Whether greenlight merges approved PRs/MRs automatically: the lifecycle's `auto_merge` option
+    (`auto_merge=false` turns it off; `automerge` implies it unless `auto_merge=false`),
+    else config.json "auto_merge" (default off: asks you first)."""
+    return _repo_auto_opt(opts, "auto_merge")
 
 
 def repo_human_approval(opts):
@@ -1969,7 +2070,11 @@ def _verify_tier_and_gates(a, gf):
     tier = verify_grade.stricter_tier(plan.get("tier"), claimed)
     # a claimed tier the diff outranks keeps its own gates too (macos claimed on a swift diff still needs macos-test)
     plan_gates = [*(plan.get("required_gates") or ()), *(verify_grade.tier_gates(claimed) if plan and claimed != tier else ())]
-    if plan and verify_grade.producer_profile(declared, tier):  # only the make targets this repo can run, from any list
+    use_repo_targets = bool(plan) and (
+        verify_grade.producer_profile(declared, tier)
+        or plan.get("tier") == "code"
+    )
+    if use_repo_targets:  # only the make targets this repo can run, from any list
         plan_gates = [x for x in plan_gates if x in plan["make_targets"]]
         declared = [x for x in declared if x not in verify_grade.MAKE_TARGETS or x in plan["make_targets"]]
     return tier, list(dict.fromkeys([*plan_gates, *declared])) or None
@@ -2035,7 +2140,8 @@ def release_milestone(project, forge="gitlab"):
     """The active milestone named <prefix>x.y.z (prefix from `milestone=`, default Release-) due latest."""
     prefix = re.escape(opt_val(lifecycle_opts(project), "milestone") or "Release-")
     if forge == "github":
-        ms = [{**m, "due_date": (m.get("due_on") or "")[:10]} for m in gh("api", f"repos/{project}/milestones?state=open&per_page=100")]
+        ms = [{**m, "due_date": (m.get("due_on") or "")[:10]}
+              for m in gh("api", *_gh_host_flags(project), f"repos/{project}/milestones?state=open&per_page=100")]
     else:
         ms = gl_all(f"projects/{pid(project)}/milestones?state=active")
     ms = [m for m in ms if re.fullmatch(prefix + r"\d+\.\d+\.\d+", m["title"]) and m.get("due_date")]
@@ -2280,7 +2386,7 @@ def gh(*args):
 
 
 def gh_open_prs(project):
-    return gh("pr", "list", "-R", project, "--state", "open", "--limit", "500",
+    return gh("pr", "list", "-R", forge_repo(project), "--state", "open", "--limit", "500",
               "--json", "number,headRefName,baseRefName,closingIssuesReferences,updatedAt,headRefOid,isDraft,reviewDecision")
 
 
@@ -2288,7 +2394,7 @@ def mr_state(forge, project, iid):
     """{state (opened|merged|closed), target, sha} of one MR/PR by number, or None when the forge can't say."""
     try:
         if forge == "github":
-            p = gh("pr", "view", str(iid), "-R", project, "--json", "state,baseRefName,headRefOid")
+            p = gh("pr", "view", str(iid), "-R", forge_repo(project), "--json", "state,baseRefName,headRefOid")
             return {"state": GH_STATE.get(p.get("state"), str(p.get("state")).lower()), "target": p.get("baseRefName"), "sha": p.get("headRefOid")}
         m = gl(f"projects/{pid(project)}/merge_requests/{iid}")
         return {"state": m.get("state"), "target": m.get("target_branch"), "sha": m.get("sha")}
@@ -2300,7 +2406,7 @@ def branch_exists(forge, project, branch):
     """Whether the branch is still on the forge; None when the forge can't say (a lookup error isn't a deletion)."""
     try:
         if forge == "github":
-            run(["gh", "api", f"repos/{project}/branches/{urllib.parse.quote(branch, safe='')}", "--silent"], timeout=45)
+            run(["gh", "api", *_gh_host_flags(project), f"repos/{project}/branches/{urllib.parse.quote(branch, safe='')}", "--silent"], timeout=45)
         else:
             gl(f"projects/{pid(project)}/repository/branches/{urllib.parse.quote(branch, safe='')}")
         return True
@@ -2352,8 +2458,9 @@ def stack_step(ws, mr):
     github = forge == "github"
     pref = ref(forge, c["parent"]) if c.get("parent") is not None else "its parent"
     target = c.get("target") or mr.get("_default_branch")
-    retarget = ((["gh", "pr", "edit", str(iid), "-R", proj, "--base", target] if github
-                 else ["glab", "mr", "update", str(iid), "-R", proj, "--target-branch", target]) if target else None)
+    repo_ref = forge_repo(proj)
+    retarget = ((["gh", "pr", "edit", str(iid), "-R", repo_ref, "--base", target] if github
+                 else ["glab", "mr", "update", str(iid), "-R", repo_ref, "--target-branch", target]) if target else None)
     auto = repo_auto_stack(proj)
     if c["phase"] == "cycle":
         loop = " → ".join(ref(forge, int(m.rsplit("#", 1)[1])) for m in c.get("members") or [])
@@ -2368,7 +2475,7 @@ def stack_step(ws, mr):
         return "me", f"{pref} merged: retarget onto {target or 'the default branch'}? (stack cascade; {why})", retarget
     if not auto:
         return None  # rebase phase without auto_stack: the lifecycle as usual (a conflict still asks for a rebase)
-    rebase = ["gh", "pr", "update-branch", str(iid), "-R", proj, "--rebase"] if github else ["glab", "mr", "rebase", str(iid), "-R", proj]
+    rebase = ["gh", "pr", "update-branch", str(iid), "-R", repo_ref, "--rebase"] if github else ["glab", "mr", "rebase", str(iid), "-R", repo_ref]
     if hold := _mod("stacks").human_hold(mr, _me(), repo_bot(proj)):
         return "me", (f"{pref} merged and this now targets {target}: the cascade rebase force-pushes, which resets {hold}. "
                       "Rebase it now?"), rebase
@@ -2420,7 +2527,8 @@ def _save_approval_rules(f, key, entry):
 
 def gh_branch_rules(project, branch):
     try:
-        pages = gh("api", "--paginate", "--slurp", f"repos/{project}/rules/branches/{urllib.parse.quote(branch, safe='')}?per_page=100")
+        pages = gh("api", *_gh_host_flags(project), "--paginate", "--slurp",
+                   f"repos/{project}/rules/branches/{urllib.parse.quote(branch, safe='')}?per_page=100")
         if isinstance(pages, list) and all(isinstance(pg, list) for pg in pages):
             return [r for pg in pages for r in pg]
     except Exception:  # noqa: BLE001 - unknown, not zero
@@ -2464,7 +2572,7 @@ def gh_pr(project, number):
     """A GitHub PR in the GitLab MR shape mr_details returns. The gh user (the viewer) becomes ME,
     so every author/approver test in check() and evaluate() reads the same for both forges."""
     owner, name = project.split("/", 1)
-    d = json.loads(run(["gh", "api", "graphql", "-F", f"owner={owner}", "-F", f"name={name}", "-F", f"n={number}",
+    d = json.loads(run(["gh", "api", *_gh_host_flags(project), "graphql", "-F", f"owner={owner}", "-F", f"name={name}", "-F", f"n={number}",
                         "-f", f"query={GH_PR_QUERY}"], timeout=45, tries=3))["data"]
     me, repo, p = d["viewer"]["login"], d["repository"], d["repository"]["pullRequest"]
     gl_me = _me()
@@ -2729,7 +2837,7 @@ def _ref_resolved(forge, project, sigil, iid):
         else:
             # GitHub's REST issues endpoint returns state for both issues and PRs (merged PRs have state="closed"),
             # avoiding noisy `gh pr view` 404s on issue references.
-            raw = gh("api", f"repos/{project}/issues/{iid}")
+            raw = gh("api", *_gh_host_flags(project), f"repos/{project}/issues/{iid}")
         st = (raw or {}).get("state")
         if st is None:
             return False
@@ -3038,7 +3146,8 @@ def _check_metadata(step, mr, ws, milestone):
     """Build the forge edit only for a review assignment, milestone or draft transition."""
     iid, proj = mr["iid"], ws["project"]
     github = ws.get("forge") == "github"
-    upd = ["gh", "pr", "edit", str(iid), "-R", proj] if github else ["glab", "mr", "update", str(iid), "-R", proj]
+    repo_ref = forge_repo(proj)
+    upd = ["gh", "pr", "edit", str(iid), "-R", repo_ref] if github else ["glab", "mr", "update", str(iid), "-R", repo_ref]
     if step == "review_bot":
         bot = repo_bot(proj)
         if not bot:
@@ -3058,9 +3167,11 @@ def _check_metadata(step, mr, ws, milestone):
         return "greenlight", f"set milestone {milestone['title']}", upd + ["--milestone", milestone["title"]]
     if not mr["draft"]:
         return None
-    ready = ["gh", "pr", "ready", str(iid), "-R", proj] if github else upd + ["--ready"]
+    ready = ["gh", "pr", "ready", str(iid), "-R", repo_ref] if github else upd + ["--ready"]
     if intents(ws, mr)["stay_draft"]:
         return "me", "goal says keep draft but everything else is green: take it out of draft?", ready  # the card's Mark ready runs it
+    if not repo_auto_ready(lifecycle_opts(proj)):
+        return "me", "everything is green: mark ready for review?", ready
     return "greenlight", "mark ready for review", ready
 
 
@@ -3104,12 +3215,14 @@ def _merge_approval(ws, mr, opts, merge):
     """Decide who may merge after the forge, hold and base checks have all passed."""
     proj = ws["project"]
     if not repo_human_approval(opts) or set(mr.get("_approved_by", [])) - {_me(), repo_bot(proj)}:
+        if not repo_auto_merge(opts):
+            return "me", "approved and mergeable: merge it?", merge
         return _audited_merge(ws, mr, merge)
 
     keys = [s["key"] for s in lifecycle_doc(proj)["stages"]]
     before = keys[:keys.index("merge")] if "merge" in keys else keys
     checks = [k for k in before if k not in BUILTIN or k == "verified"]
-    if "automerge" in opts and checks:
+    if "automerge" in opts and repo_auto_merge(opts) and checks:
         return _audited_merge(ws, mr, merge)
 
     # With no required reviewer, the user's own merge can supply the human signoff.
@@ -3134,11 +3247,12 @@ def _check_merge(mr, ws):
 
     github = ws.get("forge") == "github"
     how = repo_merge_method(proj, opts)
-    merge = (["gh", "pr", "merge", str(iid), "-R", proj, f"--{how}"] if github
-             else ["glab", "mr", "merge", str(iid), "-R", proj, "--yes"] + ([f"--{how}"] if how != "merge" else []))
+    repo_ref = forge_repo(proj)
+    merge = (["gh", "pr", "merge", str(iid), "-R", repo_ref, f"--{how}"] if github
+             else ["glab", "mr", "merge", str(iid), "-R", repo_ref, "--yes"] + ([f"--{how}"] if how != "merge" else []))
     if intents(ws, mr)["is_held"]:
         return "me", "mergeable, but the goal says hold: merge now?", merge  # yes runs it (the card's Merge button too)
-    base, default = mr.get("target_branch"), mr.get("_default_branch")
+    base, default = mr.get("target_branch"), mr.get("_default_branch") or _repo_default_branch(ws.get("path"))
     if default and base != default and "merge_any_base" not in opts:
         # a stacked PR: it lands with (or after) its base, never auto-merged into a side branch
         if mr.get("_base_mr"):
@@ -3364,7 +3478,8 @@ def holds_tip(r, mr):
     if r["forge"] == "gitlab":
         heads = [v.get("head_commit_sha") for v in gl(f"projects/{pid(r['project'])}/merge_requests/{mr['iid']}/versions?per_page=100")]
     else:
-        heads = [c["sha"] for page in gh("api", "--paginate", "--slurp", f"repos/{r['project']}/pulls/{mr['iid']}/commits?per_page=100")
+        heads = [c["sha"] for page in gh("api", *_gh_host_flags(r["project"]), "--paginate", "--slurp",
+                                         f"repos/{r['project']}/pulls/{mr['iid']}/commits?per_page=100")
                  for c in page]
     return any(h and (tip == h or off_default(tip, h) or bool(default) and anc(h, tip) and was_at(h)) for h in heads)
 
@@ -4820,7 +4935,7 @@ class RowScanner:
     def by_branch(r, branch):
         """Newest MR/PR of any state whose source branch is this one."""
         if r["forge"] == "github":
-            hits = gh("pr", "list", "-R", r["project"], "--head", branch, "--state", "all", "--limit", "1", "--json", "number")
+            hits = gh("pr", "list", "-R", forge_repo(r["project"]), "--head", branch, "--state", "all", "--limit", "1", "--json", "number")
             return hits[0]["number"] if hits else None
         q = urllib.parse.urlencode({"source_branch": branch, "state": "all", "order_by": "created_at"})
         hits = gl(f"projects/{pid(r['project'])}/merge_requests?{q}")

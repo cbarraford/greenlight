@@ -4297,7 +4297,7 @@ def repo_hosts(tree_rows=None):
         if not d.is_dir():
             continue
         for f in sorted(d.glob("*.md")):
-            if f.name == "default.md" or (d == greenlight.ROOT / "lifecycles" and f.name in ("ios.md", "macos.md")):
+            if f.name == "default.md" or (d == greenlight.ROOT / "lifecycles" and f.name in ("ios.md", "macos.md", "web.md")):
                 continue
             names.add(f.stem.replace("__", "/"))
     out = {n: greenlight.resolve_repo_host(n, path=paths.get(n) or paths.get(n.rsplit("/", 1)[-1]))

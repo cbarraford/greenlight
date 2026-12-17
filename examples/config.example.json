@@ -1,0 +1,21 @@
+{
+  "agents": ["claude", "codex", "agy"],
+  "llm_harness": "claude",
+  "merge_method": "merge",
+  "auto_ready": false,
+  "auto_merge": false,
+  "auto_stack": false,
+  "require_human_approval": true,
+  "system_one": {
+    "provider": "haiku"
+  },
+  "audit": {
+    "require_model": true,
+    "threshold": 0.8
+  },
+  "forges": {},
+  "bins": {},
+  "full_send": {
+    "allow_same_harness_review": false
+  }
+}

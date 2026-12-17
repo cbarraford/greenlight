@@ -67,6 +67,11 @@ ws = lambda goal="": {"project": "acme/widgets", "goal": goal, "branch": "b"}
 nxt = lambda m, w=None: (lambda r: (r["step"], r["owner"]))(greenlight.evaluate(w or ws(), m, {"title": "Release-9.9.9"}))
 thread = lambda who, last: {"notes": [{"resolvable": True, "resolved": False, "author": U(who)}, {"author": U(last)}]}
 
+# By default, auto_ready and auto_merge are opt-in (off): greenlight asks before marking ready or merging
+assert nxt(mr()) == ("merge", "me")
+assert nxt(mr(draft=True)) == ("ready", "me")
+greenlight.CONFIG["auto_ready"] = True
+greenlight.CONFIG["auto_merge"] = True
 assert nxt(mr()) == ("merge", "greenlight")
 assert nxt(mr(), ws("hold until release")) == ("merge", "me")
 # a hold is something I wrote in the goal, never words in the MR title that "Merge !N: <title>" copies in
@@ -676,6 +681,8 @@ for checks, phase in [
 for _status, _phase in [("pending", "ci_queued"), ("running", "ci_running"), ("failed", None)]:
     assert greenlight.mr_summary(gws() | {"forge": "gitlab"}, gh_pr() | {"head_pipeline": {"status": _status}})["ci_phase"] == _phase
 ev = lambda m, w=None: greenlight.evaluate(w or gws(), m, None)
+(greenlight.STATE / "lifecycles").mkdir(parents=True, exist_ok=True)
+(greenlight.STATE / "lifecycles" / "greenlight.md").write_text((greenlight.ROOT / ".greenlight" / "lifecycle.md").read_text())
 # greenlight.md puts reviewed before verified (review fixes are commits, which would void a passed verify's SHA pin):
 # an unreviewed PR stops at reviewed, a reviewed one without a SHA-pinned verify pass at verified
 e_unr = ev(gh_pr(labels={"nodes": []}))
@@ -889,7 +896,7 @@ with mock.patch.object(greenlight, "post_merge", return_value=["deploy"]):
 print("github ok")
 
 # --- config.json knobs
-(greenlight.STATE / "config.json").write_text('{"merge_method": "squash"}')
+(greenlight.STATE / "config.json").write_text('{"merge_method": "squash", "auto_merge": true}')
 assert greenlight.config()["merge_method"] == "squash" and greenlight.config()["agents"] == ["claude", "codex", "agy"]
 cfg, greenlight.CONFIG = greenlight.CONFIG, greenlight.config()
 with mock.patch.object(audit, "merge_verdict", return_value={"ok": True, "failed": [], "target_oid": "base1"}):

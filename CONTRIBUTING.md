@@ -3,6 +3,7 @@
 Issues and pull requests are welcome. For anything large, open an issue first.
 
 - Setup, layout and tests are in [README.md](README.md). Run `make setup-hooks` once per clone.
+- Development prerequisites for the full local verification suite (`make lint`, `make test-py`, `make test-js`, `make typecheck`): Python 3.12+, `ruff`, `mypy`, `pytest`, `shellcheck`, `node`, and `playwright-core` (optional: `uv` to manage Python test/typecheck tools automatically).
 - The quality bar, the privacy rules for the diagnostic trail, and the checks to run before a PR are in [AGENTS.md](AGENTS.md). Coding agents read it too.
 - `scripts/` is Python stdlib only. Keep functions small and add tests in `tests/test_<module>.py`.
 - CI on a PR from a fork waits for a maintainer's approval, then runs on GitHub-hosted runners.

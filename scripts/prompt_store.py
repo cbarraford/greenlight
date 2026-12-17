@@ -19,7 +19,7 @@ block_of = lifestage.block_of
 
 
 PROMPTS = greenlight.ROOT / "prompts"  # the defaults everyone starts from: <kind>.md
-COMMON = ("mr", "url", "title", "branch", "target", "sha", "rules", "checklist")  # rules, checklist: the lifecycle's ## Rules and ## Checklist
+COMMON = ("mr", "url", "title", "branch", "target", "sha", "rules", "checklist", "scripts_dir")  # rules, checklist: the lifecycle's ## Rules and ## Checklist
 KINDS = {"review": ("last_review_sha", "last_review_base"), "threads": ("threads",), "ci": ("failed_jobs", "pipeline_url", "ci_notes"), "conflicts": (),
          "verify": ("goal", "project", "iid")}  # card order is MOVES
 
@@ -267,7 +267,7 @@ def prompt_vals(r, ci=False):
     greenlight.seed_row_main(r)
     doc = greenlight.lifecycle_doc(r["project"])
     return dict(zip(COMMON, (mr.get("ref"), mr.get("web_url"), mr.get("title"), mr.get("source_branch") or r.get("branch"), mr.get("target_branch"), mr.get("sha"),
-                             doc["rules"] or None, doc["checklist"] or None)),
+                             doc["rules"] or None, doc["checklist"] or None, str(greenlight.HERE))),
                 last_review_sha=mr.get("reviewed_sha"), last_review_base=mr.get("reviewed_base"), threads=lines(mr.get("todo_threads") or []), pipeline_url=mr.get("pipeline_url"),
                 failed_jobs=lines(s for j in mr.get("failed_jobs") or [] if (s := _failed_job_line(j))),
                 goal=r.get("goal") or None, project=r["project"], iid=mr.get("iid"), ci_notes=lines(_ci_notes(r)) if ci else None)

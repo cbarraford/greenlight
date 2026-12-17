@@ -28,50 +28,56 @@ trap 'rm -rf "$bin" "$stage" ${t:+"$t"}' EXIT
 # Ad-hoc signing changes the app's identity every build, so macOS asks for the mic and speech again. Without an Apple
 # Development cert (below), a self-signed "Greenlight Dev" one keeps those, though not the Keychain keys. It lives in its own
 # keychain (password in a 0600 file), because codesign can't use a key in the login keychain over ssh (errSecInternalComponent).
+# GREENLIGHT_SIGN=auto|apple|self-signed|adhoc controls code signing (default: auto).
+sign_mode=${GREENLIGHT_SIGN:-auto}
+case "$sign_mode" in
+  auto|apple|self-signed|adhoc) ;;
+  *) echo "build.sh: error: invalid GREENLIGHT_SIGN: $sign_mode (expected auto|apple|self-signed|adhoc)" >&2; exit 1 ;;
+esac
 d=~/.config/greenlight kc=~/.config/greenlight/signing.keychain-db
-if [ ! -f "$kc" ]; then
-  (umask 077; mkdir -p "$d"; openssl rand -hex 16 > "$d/signing.pass"); t=$(umask 077; mktemp -d)
-  security create-keychain -p "$(cat "$d/signing.pass")" "$kc" && security set-keychain-settings "$kc"
-  openssl req -x509 -newkey rsa:2048 -nodes -keyout "$t/k" -out "$t/c" -days 3650 -subj "/CN=Greenlight Dev" -addext basicConstraints=critical,CA:false \
-    -addext keyUsage=critical,digitalSignature -addext extendedKeyUsage=critical,codeSigning 2>/dev/null
-  openssl pkcs12 -export -legacy -inkey "$t/k" -in "$t/c" -out "$t/p.p12" -passout pass:x 2>/dev/null || openssl pkcs12 -export -inkey "$t/k" -in "$t/c" -out "$t/p.p12" -passout pass:x
-  security unlock-keychain -p "$(cat "$d/signing.pass")" "$kc" && security import "$t/p.p12" -k "$kc" -P x -T /usr/bin/codesign >/dev/null; rm -rf "$t"; t=""
-  security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$(cat "$d/signing.pass")" "$kc" >/dev/null
+devid="" apple="" cn="" team=""
+if [ "$sign_mode" = auto ] || [ "$sign_mode" = apple ]; then
+  line=$(security find-identity -v -p codesigning | grep '"Apple Development: ' | sort -t'"' -k2 | head -1 || true)
+  if [ -z "$line" ] && security find-identity -p codesigning | grep '"Apple Development: ' >/dev/null; then
+    if [ "$sign_mode" = apple ]; then
+      echo "build.sh: error: your Apple Development cert isn't valid: renew it if it expired (Xcode → Settings → Accounts → Manage Certificates), install Apple's WWDR intermediate if it's missing, or set GREENLIGHT_SIGN=self-signed" >&2; exit 1
+    fi
+    echo "build.sh: warning: Apple Development cert is expired or invalid; falling back to Greenlight Dev (set GREENLIGHT_SIGN=apple to require it)" >&2
+  elif [ -z "$line" ] && [ "$sign_mode" = apple ]; then
+    echo "build.sh: error: GREENLIGHT_SIGN=apple requires a valid Apple Development certificate (none found; set GREENLIGHT_SIGN=self-signed or adhoc)" >&2; exit 1
+  fi
+  apple=$(printf %s "$line" | awk '{print $2}') cn=$(printf %s "$line" | cut -d'"' -f2)
+  team=$([ -n "$apple" ] && security find-certificate -a -Z -p | awk -v h="$apple" '/^SHA-1 hash:/{on=($3==h)} on; /END CERTIFICATE/{on=0}' |
+    openssl x509 -noout -subject 2>/dev/null | sed -n 's/.*OU *= *\([A-Z0-9]\{10\}\).*/\1/p' || true)
+  if [ -n "$apple" ] && [ -z "$team" ]; then echo "build.sh: error: couldn't read the team (OU) from \"$cn\"" >&2; exit 1; fi
 fi
-security unlock-keychain -p "$(cat "$d/signing.pass")" "$kc"
-# codesign only finds identities in keychains on the search list (--keychain alone says "no identity found"): add it once, keeping the rest
-kcs=(); while IFS= read -r l; do l=${l#*\"}; kcs+=("${l%\"}"); done < <(security list-keychains -d user)
-case " ${kcs[*]:-} " in *" $kc "*) ;; *) security list-keychains -d user -s ${kcs[@]+"${kcs[@]}"} "$kc" ;; esac
-devid=$(security find-identity -p codesigning "$kc" | awk '/"Greenlight Dev"/{print $2; exit}')
-# The Keychain pins a key Greenlight saves to the build that saved it, unless the build has a Team ID: its partition list says
-# `cdhash:<this build>` (seen in a login keychain on macOS 26.5), so every rebuild of Greenlight or of a dev copy asked for your
-# password again, for each key it read. An Apple Development cert (free with an Apple ID: Xcode → Settings → Accounts → Manage
-# Certificates) gives the build one, and the key is pinned to `teamid:` instead, so set one up and every build after it uses it.
-# Its requirement names the cert, not the bundle id: every workspace's dev copy has its own id (scripts/dev.py), and Keychain
-# entries trust apps by this requirement. Any code signed with your cert matches (and could claim Greenlight's id anyway): once
-# codesign may use the cert's key without asking, a process running as you can sign with it, as it could with Greenlight Dev.
-# (`identifier` takes no wildcard, and the Keychain didn't match a copy on `info[CFBundleIdentifier]`.) Greenlight Dev keeps
-# codesign's default: its builds are pinned to `cdhash:` whatever the requirement, and a new one would cost your mic and speech grants.
-# Yours by name too, not just the team's: on a shared team, a teammate's builds would match the team alone. A renewed cert
-# keeps both. Picked by name, not by the listing's order, so one with two teams doesn't switch between them.
-line=$(security find-identity -v -p codesigning | grep '"Apple Development: ' | sort -t'"' -k2 | head -1 || true)
-# An expired one (or one that no longer validates) isn't listed with -v: fail, not Greenlight Dev, which your grants don't match
-if [ -z "$line" ] && security find-identity -p codesigning | grep '"Apple Development: ' >/dev/null; then
-  echo "build.sh: error: your Apple Development cert isn't valid: renew it if it expired (Xcode → Settings → Accounts → Manage Certificates), install Apple's WWDR intermediate if it's missing, or delete the cert to sign with Greenlight Dev again" >&2; exit 1
+if [ "$sign_mode" = self-signed ] || { [ "$sign_mode" = auto ] && [ -z "$apple" ]; }; then
+  if [ ! -f "$kc" ]; then
+    (umask 077; mkdir -p "$d"; openssl rand -hex 16 > "$d/signing.pass"); t=$(umask 077; mktemp -d)
+    security create-keychain -p "$(cat "$d/signing.pass")" "$kc" && security set-keychain-settings "$kc"
+    openssl req -x509 -newkey rsa:2048 -nodes -keyout "$t/k" -out "$t/c" -days 3650 -subj "/CN=Greenlight Dev" -addext basicConstraints=critical,CA:false \
+      -addext keyUsage=critical,digitalSignature -addext extendedKeyUsage=critical,codeSigning 2>/dev/null
+    openssl pkcs12 -export -legacy -inkey "$t/k" -in "$t/c" -out "$t/p.p12" -passout pass:x 2>/dev/null || openssl pkcs12 -export -inkey "$t/k" -in "$t/c" -out "$t/p.p12" -passout pass:x
+    security unlock-keychain -p "$(cat "$d/signing.pass")" "$kc" && security import "$t/p.p12" -k "$kc" -P x -T /usr/bin/codesign >/dev/null; rm -rf "$t"; t=""
+    security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$(cat "$d/signing.pass")" "$kc" >/dev/null
+  fi
+  security unlock-keychain -p "$(cat "$d/signing.pass")" "$kc"
+  # codesign only finds identities in keychains on the search list (--keychain alone says "no identity found"): add it once, keeping the rest
+  kcs=(); while IFS= read -r l; do l=${l#*\"}; kcs+=("${l%\"}"); done < <(security list-keychains -d user)
+  case " ${kcs[*]:-} " in *" $kc "*) ;; *) security list-keychains -d user -s ${kcs[@]+"${kcs[@]}"} "$kc" ;; esac
+  devid=$(security find-identity -p codesigning "$kc" | awk '/"Greenlight Dev"/{print $2; exit}')
 fi
-apple=$(printf %s "$line" | awk '{print $2}') cn=$(printf %s "$line" | cut -d'"' -f2)
-# Its team is the cert's OU. Signing asks for the key once ("codesign wants to sign using…": Always Allow), on screen even
-# for a dev copy's unattended build, which waits for it.
-team=$([ -n "$apple" ] && security find-certificate -a -Z -p | awk -v h="$apple" '/^SHA-1 hash:/{on=($3==h)} on; /END CERTIFICATE/{on=0}' |
-  openssl x509 -noout -subject 2>/dev/null | sed -n 's/.*OU *= *\([A-Z0-9]\{10\}\).*/\1/p' || true)
-if [ -n "$apple" ] && [ -z "$team" ]; then echo "build.sh: error: couldn't read the team (OU) from \"$cn\"" >&2; exit 1; fi
-# The macOS 27 SDK's @State is a macro from SwiftUIMacros, a plugin only Xcode ships: build with Xcode's toolchain when it has it
-# (as the Makefile does), else the Command Line Tools with an SDK sdk.sh picks.
-tc=/Applications/Xcode.app/Contents/Developer
-if [ -e "$tc/Platforms/MacOSX.platform/Developer/usr/lib/swift/host/plugins/libSwiftUIMacros.dylib" ] &&
-   sdk=$(env -u SDKROOT DEVELOPER_DIR="$tc" xcrun --sdk macosx --show-sdk-path 2>/dev/null) && [ -n "$sdk" ]; then
-  SDKROOT=$sdk; export SDKROOT
-else
+# The macOS 27 SDK's @State is a macro from SwiftUIMacros, a plugin only Xcode ships: build with the active Xcode toolchain
+# (xcode-select -p, else /Applications/Xcode.app/Contents/Developer), else Command Line Tools with an SDK sdk.sh picks.
+sel=$(xcode-select -p 2>/dev/null || true)
+tc=""
+for cand in "$sel" /Applications/Xcode.app/Contents/Developer; do
+  if [ -n "$cand" ] && [ -e "$cand/Platforms/MacOSX.platform/Developer/usr/lib/swift/host/plugins/libSwiftUIMacros.dylib" ] &&
+     sdk=$(env -u SDKROOT DEVELOPER_DIR="$cand" xcrun --sdk macosx --show-sdk-path 2>/dev/null) && [ -n "$sdk" ]; then
+    tc=$cand; SDKROOT=$sdk; export SDKROOT; break
+  fi
+done
+if [ -z "$tc" ]; then
   tc=/Library/Developer/CommandLineTools; SDKROOT=$(./sdk.sh); export SDKROOT
 fi
 # Production builds compile ONLY Sources/*.swift without -DGREENLIGHT_TESTS so Tests/*.swift never ships in Greenlight.app.

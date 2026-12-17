@@ -800,6 +800,15 @@ def _model_identity(agent, model):
     return slug
 
 
+def allow_same_harness_review():
+    """Whether single-harness setups opt into letting the builder's harness review/verify."""
+    try:
+        c = json.loads((STATE / "config.json").read_text()).get("full_send")
+    except (OSError, ValueError, AttributeError):
+        c = None
+    return isinstance(c, dict) and bool(c.get("allow_same_harness_review"))
+
+
 def verifier_candidates(row, candidates):
     """Remove the Full send model from every fresh-verifier route, including defaults and fallbacks."""
     if not is_member(row):
@@ -815,7 +824,10 @@ def verifier_candidates(row, candidates):
             return name != agent  # an unknown default on the same harness could be the builder
         return model != blocked
 
-    return [candidate for candidate in candidates if independent(candidate)]
+    filtered = [candidate for candidate in candidates if independent(candidate)]
+    if not filtered and allow_same_harness_review():
+        return list(candidates)
+    return filtered
 
 
 def label(c=None):

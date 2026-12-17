@@ -1,6 +1,6 @@
 # Over-the-air updates: design
 
-Status: draft spec, nothing built yet.
+Status: backend updater and release pipeline built (`scripts/update.py`, `scripts/release.py`, `app/release.sh`, `.github/workflows/release.yml`); in-app update UI pending.
 
 ## Goals (decided)
 

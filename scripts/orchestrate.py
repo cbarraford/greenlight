@@ -510,7 +510,7 @@ def brief(r, card, handoff=""):
                 "in-scope defects with regression tests. After any repair, repeat checks and reviews, commit normally "
                 "and stop for a fresh audited push turn on the new head. Stop on other changes or unresolved failures. "
                 "For the unchanged clean head, refresh the workspace scan. "
-                f"Use only `python3 ~/.claude/skills/greenlight/scripts/audit.py gate push --execute{flags}`. "
+                f"Use only `python3 {shlex.quote(str(greenlight.HERE / 'audit.py'))} gate push --execute{flags}`. "
                 "Report any refusal and stop. Do not merge." + _lost_question(r))
     if r.get("_repair"):
         return _repair_brief(r, card, handoff)
@@ -598,7 +598,7 @@ NO_PUSH_LINES = (("Don't push, post, resolve or retry anything until I say so.",
 def _repeat_conflict_prompt(r, text):
     generation = r.get("_fs_generation") or fullsend.generation(r)
     target = r["mr"]["target_branch"]
-    command = ("python3 ~/.claude/skills/greenlight/scripts/fullsend.py integrate "
+    command = (f"python3 {shlex.quote(str(greenlight.HERE / 'fullsend.py'))} integrate "
                f"--full-send-generation {shlex.quote(generation)} --head {shlex.quote(r['mr']['sha'])}")
     text = text.replace("OK to git push --force-with-lease", "Use the audited push gate")
     text = text.replace(f"Rebase onto origin/{target}. Merge instead if this repo's rules say so.", f"Run `{command}`.")
@@ -635,7 +635,7 @@ def _fix_prompt(r, m):
         if m["kind"] == "conflicts" and r.get("card") and fullsend.conflict_history(r, ws_state.load(r["card"]))["attempts"]:
             return _pin_push(r, _repeat_conflict_prompt(r, text))
         text += ("\nFull send authorizes audited pushes to this PR without asking for push approval. "
-                 "If rebasing, use the installed `python3 ~/.claude/skills/greenlight/scripts/fullsend.py rebase` "
+                 f"If rebasing, use the installed `python3 {shlex.quote(str(greenlight.HERE / 'fullsend.py'))} rebase` "
                  "and the same command with --continue after resolving each conflict. Never skip commits. "
                  "Use --force-with-lease --recorded-rebase together only after a rebase recorded by Greenlight or Git. "
                  "For a normal push omit both. Stop if the audit or lease check fails.")

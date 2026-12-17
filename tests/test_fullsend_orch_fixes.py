@@ -227,11 +227,11 @@ def test_wake_deferred_siblings_on_merge_and_finished_turn(gl_home, tmp_path, mo
     assert woke_unblocked == ["wait-b"]
 
 
-# ---- Fix 3: re-review stop rule in lifecycles/greenlight.md
+# ---- Fix 3: re-review stop rule in .greenlight/lifecycle.md
 
 
 def test_greenlight_lifecycle_allows_third_rereview_on_distinct_new_findings():
-    text = (Path(__file__).resolve().parents[1] / "lifecycles" / "greenlight.md").read_text()
+    text = (Path(__file__).resolve().parents[1] / ".greenlight" / "lifecycle.md").read_text()
     assert "distinct new localized findings" in text
     assert "Never start a fourth" in text
 

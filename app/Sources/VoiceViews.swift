@@ -22,7 +22,13 @@ let appleOnDevice = SFSpeechRecognizer()?.supportsOnDeviceRecognition ?? false  
 let engines = [("apple", appleOnDevice ? "Apple (on-device)" : "Apple (Apple servers)"), ("whisper", "Whisper (local whisper.cpp)"), ("openai", "OpenAI Whisper API")]
 let voiceFile = FileManager.default.temporaryDirectory.appendingPathComponent("greenlight-voice.wav")
 var recognizer: SFSpeechRecognizer?  // must outlive its task
-func whisperBin() -> String { ud.string(forKey: "whisperBin") ?? "/opt/homebrew/bin/whisper-cli" }
+func whisperBin() -> String {
+    if let configured = ud.string(forKey: "whisperBin"), !configured.isEmpty { return configured }
+    for path in ["/opt/homebrew/bin/whisper-cli", "/usr/local/bin/whisper-cli"] where FileManager.default.isExecutableFile(atPath: path) {
+        return path
+    }
+    return "/opt/homebrew/bin/whisper-cli"
+}
 func whisperModel() -> String { ud.string(forKey: "whisperModel") ?? support.deletingLastPathComponent().appendingPathComponent("Greenlight/ggml-large-v3-turbo-q5_0.bin").path }  // one model, copies included
 
 

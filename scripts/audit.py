@@ -205,6 +205,15 @@ def cfg():
     return {**DEF, **(greenlight.CONFIG.get("audit") or {})}
 
 
+def _no_model_error():
+    d = _decide()
+    if hasattr(d, "conf") and d.conf().get("provider") == "local":
+        return ("a contract has no model answer (system_one is 'local'; run "
+                "'python3 scripts/decide.py config --provider haiku' or set "
+                "audit.require_model=false in ~/.greenlight/config.json)")
+    return "a contract has no model answer (config audit.require_model)"
+
+
 def state_dir():
     import greenlight
     d = greenlight.STATE / "audit"
@@ -620,7 +629,7 @@ def contracts(state, checks, *, goal="", diff="", replies=(), outbound="", full_
     if ans and any(low(r.get("provider")) for r in ans.values()):  # any unchecked contract needs another try
         out["unverified"] = True
         if not failed and cfg().get("require_model"):
-            out["ok"], out["error"] = False, "a contract has no model answer (config audit.require_model)"
+            out["ok"], out["error"] = False, _no_model_error()
     return out
 
 
@@ -915,7 +924,7 @@ def scope_rejudge(state, row, res, goal, diff, handoff, *, sha="", target="", ta
         return {**res, "scope_rejudge": record}
     out = {**{k: v for k, v in res.items() if k != "inconclusive"}, "ok": True, "failed": [], "scope_rejudged": record}
     if out.get("unverified") and cfg().get("require_model"):  # as contracts(): a pass with a guessed contract still holds
-        out["ok"], out["error"] = False, "a contract has no model answer (config audit.require_model)"
+        out["ok"], out["error"] = False, _no_model_error()
     return out
 
 
@@ -1129,18 +1138,12 @@ def origin_push_url(path, project, forge):
     url = urls[0]
     if not url or url.startswith("-") or any(c.isspace() or ord(c) < 32 for c in url):
         return None
-    host: str | None
-    repo: str | None
-    if "://" in url:
-        parsed = urlparse(url)
-        if parsed.scheme.lower() not in ("https", "http", "ssh"):
-            return None
-        host, repo = parsed.hostname, parsed.path.lstrip("/")
-    else:
-        m = re.fullmatch(r"(?:[A-Za-z0-9._-]+@)?([^:/]+):(.+)", url)
-        host, repo = (m[1], m[2]) if m else (None, None)
-    expected_host = "github.com" if forge == "github" else "gitlab.com" if forge == "gitlab" else None
-    if host and repo and host.lower() == expected_host and repo.removesuffix(".git").rstrip("/").lower() == project.lower():
+    import ade_common  # noqa: PLC0415
+    import greenlight  # noqa: PLC0415
+    if "://" in url and urlparse(url).scheme.lower() not in ("https", "http", "ssh"):
+        return None
+    host, repo = ade_common.parse_remote_url(url)
+    if host and repo and greenlight.forge_for_host(host) == forge and repo.lower() == project.lower():
         return url
     return None
 
@@ -1356,13 +1359,15 @@ def forge_head(project, iid, forge):
 
 def source_is_origin(project, iid, forge):
     """A push to origin is safe only when the MR's source branch belongs to this repository."""
+    import greenlight  # noqa: PLC0415
+    repo_ref = greenlight.forge_repo(project)
     if forge == "github":
-        out = _run(["gh", "pr", "view", str(iid), "-R", project, "--json", "isCrossRepository"], timeout=60)
+        out = _run(["gh", "pr", "view", str(iid), "-R", repo_ref, "--json", "isCrossRepository"], timeout=60)
         try:
             return json.loads(out or "").get("isCrossRepository") is False
         except ValueError:
             return False
-    out = _run(["glab", "mr", "view", str(iid), "-R", project, "-F", "json"], timeout=60)
+    out = _run(["glab", "mr", "view", str(iid), "-R", repo_ref, "-F", "json"], timeout=60)
     try:
         d = json.loads(out or "")
         return bool(d.get("source_project_id")) and d.get("source_project_id") == d.get("target_project_id")
@@ -1399,13 +1404,14 @@ def _mr_closed(mr):
 
 def forge_refs(project, iid, forge):
     """Read the live source head, target name and target commit."""
+    import greenlight  # noqa: PLC0415
     if forge == "github":
         owner, _, repo = project.partition("/")
         # baseRefOid can survive a deleted branch. Read the live ref's target instead.
         query = ("query($owner:String!,$repo:String!,$number:Int!){repository(owner:$owner,name:$repo){"
                  "pullRequest(number:$number){state headRefOid baseRefName mergeCommit{oid} baseRef{target{oid}}}}}")
-        out = _run(["gh", "api", "graphql", "-f", f"query={query}", "-f", f"owner={owner}", "-f", f"repo={repo}",
-                    "-F", f"number={iid}"], timeout=60)
+        out = _run(["gh", "api", *greenlight._gh_host_flags(project), "graphql", "-f", f"query={query}",
+                    "-f", f"owner={owner}", "-f", f"repo={repo}", "-F", f"number={iid}"], timeout=60)
         try:
             payload = json.loads(out or "{}")
             pr = payload["data"]["repository"]["pullRequest"]
@@ -1418,7 +1424,7 @@ def forge_refs(project, iid, forge):
         except (ValueError, KeyError, TypeError, AttributeError):
             pass
         return None
-    out = _run(["glab", "mr", "view", str(iid), "-R", project, "-F", "json"], timeout=60)
+    out = _run(["glab", "mr", "view", str(iid), "-R", greenlight.forge_repo(project), "-F", "json"], timeout=60)
     try:
         d = json.loads(out or "")
     except ValueError:
@@ -1426,7 +1432,9 @@ def forge_refs(project, iid, forge):
     target = d.get("target_branch")
     if (d.get("state") or "").lower() in ("merged", "closed"):
         return _ForgeRefs(d.get("sha"), target, None, closed=True)
-    branch = _run(["glab", "api", f"projects/{quote(project, safe='')}/repository/branches/{quote(target or '', safe='')}"], timeout=60) if target else None
+    gl_host = greenlight.forge_host(project)
+    gl_flags = ["--hostname", gl_host] if gl_host else []
+    branch = _run(["glab", "api", *gl_flags, f"projects/{quote(project, safe='')}/repository/branches/{quote(target or '', safe='')}"], timeout=60) if target else None
     try:
         oid = (json.loads(branch or "").get("commit") or {}).get("id")
     except ValueError:
@@ -1719,8 +1727,10 @@ def check_merge_drift(forge, project, iid, target, sha):
 
 def checked_merge(forge, project, iid, target, sha, target_oid, cmd):
     """Run the forge merge only while its head, target and target commit still match the audited pair and card baseline."""
-    valid = (["gh", "pr", "merge", str(iid), "-R", project] if forge == "github" else
-             ["glab", "mr", "merge", str(iid), "-R", project, "--yes"])
+    import greenlight  # noqa: PLC0415
+    repo_ref = greenlight.forge_repo(project)
+    valid = (["gh", "pr", "merge", str(iid), "-R", repo_ref] if forge == "github" else
+             ["glab", "mr", "merge", str(iid), "-R", repo_ref, "--yes"])
     methods = {"--merge", "--squash", "--rebase"}
     tail = cmd[len(valid):] if cmd else []
     if not cmd or cmd[:len(valid)] != valid or not (len(tail) == 1 and tail[0] in methods or forge == "gitlab" and not tail):
@@ -1739,7 +1749,6 @@ def checked_merge(forge, project, iid, target, sha, target_oid, cmd):
         print(f"AUDIT ERROR {drift_err}")
         return 4
     pin = ["--match-head-commit" if forge == "github" else "--sha", sha]
-    import greenlight
     try:  # through greenlight.run(): traced, and a 429 waits and retries (the merge wasn't processed); no 5xx retry
         out, rc = greenlight.run(cmd + pin, timeout=90), 0
     except subprocess.TimeoutExpired as e:
@@ -1908,7 +1917,7 @@ def _merge_rejudge(path, state, res, *, goal="", diff="", outbound=""):
         return {**res, "rejudged": record}
     out = {**{k: v for k, v in res.items() if k != "inconclusive"}, "ok": True, "failed": [], "rejudged": record}
     if out.get("unverified") and cfg().get("require_model"):  # as contracts(): a pass with a guessed contract still holds
-        out["ok"], out["error"] = False, "a contract has no model answer (config audit.require_model)"
+        out["ok"], out["error"] = False, _no_model_error()
     return out
 
 
@@ -2591,18 +2600,34 @@ def _review_subject(path, target):
 def _cmd_review(path, requested_target, det_only):
     root = Path(path or ".").resolve()
     errs = []
-    for label, cmd in (
-        ("ruff", ["ruff", "check", "scripts/", "tests/", "app/kokoro.py"]),
-        ("safety", [sys.executable, str(root / "scripts" / "check_safety.py")]),
-    ):
-        try:
-            p = subprocess.run(cmd, cwd=root, capture_output=True, text=True, timeout=60)
-            if p.returncode != 0:
-                errs.append(f"{label} failed:\n{(p.stderr or p.stdout).strip()[:800]}")
-        except FileNotFoundError:
-            errs.append(f"{label}: tool not installed")
-        except (OSError, subprocess.TimeoutExpired) as e:
-            errs.append(f"{label} failed: {type(e).__name__}")
+    if (root / "scripts" / "check_safety.py").is_file():
+        for label, cmd in (
+            ("ruff", ["ruff", "check", "scripts/", "tests/", "app/kokoro.py"]),
+            ("safety", [sys.executable, str(root / "scripts" / "check_safety.py")]),
+        ):
+            try:
+                p = subprocess.run(cmd, cwd=root, capture_output=True, text=True, timeout=60)
+                if p.returncode != 0:
+                    errs.append(f"{label} failed:\n{(p.stderr or p.stdout).strip()[:800]}")
+            except FileNotFoundError:
+                errs.append(f"{label}: tool not installed")
+            except (OSError, subprocess.TimeoutExpired) as e:
+                errs.append(f"{label} failed: {type(e).__name__}")
+    else:
+        import local_gates  # noqa: PLC0415
+        row = row_for(str(root))
+        proj = (row or {}).get("project")
+        tgt = requested_target or default_target(str(root))
+        res = local_gates.run(str(root), proj, "push", tgt)
+        errs.extend(
+            f"{item['name']} failed (rc={item.get('rc')}):\n{(item.get('tail') or '').strip()[:800]}"
+            for item in res.get("ran") or ()
+            if item.get("result") != "pass"
+        )
+        if not res.get("ok") and not errs:
+            failed = res.get("failed") or {}
+            errs.append(f"{failed.get('name', 'local_gates')} failed ({failed.get('result', 'error')}):\n"
+                        f"{(failed.get('tail') or '').strip()[:800]}")
     if errs:
         print("\n".join(errs))
         return 3

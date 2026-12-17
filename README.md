@@ -51,12 +51,12 @@ Compare [Claude Code, Antigravity and Codex](docs/harness-parity.md) before swit
 
 ## Requirements
 
-- Python 3.10+ (stdlib only).
+- Python 3.12+ (stdlib only).
 - `glab` (GitLab) and/or `gh` (GitHub), authenticated.
 - At least one coding agent CLI: `claude`, `codex`, `agy` (Antigravity), `opencode`, `pi` or `gemini` (Gemini CLI).
 - Install [Worktrunk](https://worktrunk.dev/) (`wt`), `git`, and `tmux`; `diag.py doctor` checks all three. Orca and other ADEs are not required to run Greenlight. Greenlight creates and removes workspaces through Worktrunk with Worktrunk hooks disabled, since Greenlight runs its own repo setup and teardown. It lists the resulting Git worktrees, stores registered repos in `~/.greenlight/repos.json` (`greenlight.py repos add <path>`, `greenlight.py repos rm <path|name>`, or Settings → Repositories), runs agents in `tmux -L greenlight` (`tmux -L greenlight attach`; on a Mac that server starts from the LaunchAgent `dev.greenlight.tmux` (`scripts/tmux_server.py`), so a Force Quit of a Greenlight app, which ends everything in its process coalition, doesn't take the agents with it; `diag.py doctor` flags a server still in an app's coalition), and stores goals in `~/.greenlight/goals.json`. `GREENLIGHT_ADE`, if set, must be `native` (setting `GREENLIGHT_ADE=orca` or another legacy name raises an error), while existing `config.json` `"ade"` settings auto-migrate to `native` on the next run; the first native listing imports their repos and goals when those sources are available. `wt remove` keeps branches when Greenlight cleans up a workspace.
 - Coming from another ADE: `greenlight.py import` to preview, `greenlight.py import apply` to do it (or Settings → Import, offered on first launch) copies Orca's, T3 Code's, cmux's or herdr's repos and workspace goals in, read-only on their side; `--path DIR` adds the git repos under a folder (Rex, plain terminals). The first native listing runs it once by itself (not when `repos.json` already exists; a source that wasn't up is tried again later). While another app runs an agent in a worktree, Greenlight sees it (`scripts/external.py`) and keeps off that worktree: no dispatch, merge or delete under that agent.
-- The menubar app: macOS with the Command Line Tools (`swiftc`). The backend also runs on Linux.
+- The menubar app: macOS with Xcode or the Command Line Tools (`swiftc`). The backend runs on macOS and Linux (Windows requires WSL2).
 
 ## Quick start
 
@@ -64,9 +64,11 @@ Compare [Claude Code, Antigravity and Codex](docs/harness-parity.md) before swit
 git clone https://github.com/cbarraford/greenlight ~/.claude/skills/greenlight   # Claude Code's personal-skill path
 cd ~/.claude/skills/greenlight
 python3 scripts/diag.py doctor         # checks glab/gh auth, agent CLIs and the rest of the setup
+python3 scripts/greenlight.py repos add /path/to/your/repo   # register your first repo
+python3 scripts/decide.py config --provider haiku            # enable model-backed semantic audit (or set audit.require_model=false)
 python3 scripts/greenlight.py report   # first scan: writes ~/.greenlight/report.html
-python3 scripts/auto.py install        # the scheduler (systemd user timer, or launchd on macOS)
-app/build.sh                           # optional: ~/Applications/Greenlight.app
+python3 scripts/auto.py install        # the scheduler (systemd user timer, or launchd on macOS; remove with `auto.py uninstall`)
+app/build.sh                           # optional: ~/Applications/Greenlight.app (set GREENLIGHT_SIGN=adhoc to skip keychain setup)
 ```
 
 For Claude Code, Antigravity or Codex, [set up the harness on each agent host](#set-up-a-workspace-agent).
@@ -155,7 +157,7 @@ To verify, open Greenlight Center, launch a Basement agent, and make it reach a 
 
 ## Configuration
 
-State and config live in `$GREENLIGHT_HOME` (default `~/.greenlight`). `config.json` there overrides these defaults; each key replaces the default whole.
+State and config live in `$GREENLIGHT_HOME` (default `~/.greenlight`). Start from [examples/config.example.json](examples/config.example.json); `config.json` overrides these defaults (each key replaces its default whole).
 
 | key | default | what |
 |---|---|---|
@@ -166,6 +168,10 @@ State and config live in `$GREENLIGHT_HOME` (default `~/.greenlight`). `config.j
 | `harnesses` | `{}` | per agent: `{"bypass": true}` for full access, `{"bin": "/path"}`, or `subscriptions` for separate Claude/Codex logins |
 | `llm_harness` | `"claude"` | runs the dashboard's own LLM calls (page design, suggestions) |
 | `merge_method` | `"merge"` | `merge`, `squash` or `rebase` |
+| `auto_ready` | `false` | automatically mark draft MRs/PRs ready once CI & conflicts are green (`false` asks you first; per-repo `Options: auto_ready` or `automerge` opts in) |
+| `auto_merge` | `false` | automatically merge approved MRs/PRs after semantic audit (`false` asks you first; per-repo `Options: auto_merge` or `automerge` opts in) |
+| `system_one` | `{"provider": "local"}` | fast decision/audit model (`decide.py config --provider haiku` or `jev`; required when `audit.require_model` is `true`) |
+| `audit` | `{"require_model": true, "threshold": 0.8, ...}` | semantic audit gates (`require_model: false` allows pushes/PRs without a configured `system_one` model; deterministic secret/PII scan still runs) |
 | `require_human_approval` | `true` | without `automerge`, a human signs off every merge: a reviewer where the forge requires approvals, else you ("merge it?"); `false`: a mergeable MR with no other human's approval merges anyway |
 | `adopt` | `{"cap": 10, "roles": ["author", "reviewer"]}` | workspaces `adopt.py` creates per run, and for which of your MRs |
 | `intake` | `null` | `intake.py`: tracker issues (GitHub, GitLab, Linear, Jira) tagged with a label or state, by an allowlisted author or labeler, become workspaces (`{"enabled": true, "cap": 2, "max_active": 2, "sources": [...]}`, see its docstring); `null` turns it off |
@@ -520,8 +526,10 @@ See [workspace parity checks](docs/HARNESS_PARITY.md) for the offline harness ma
 `make test` runs all of these plus a Swift typecheck; `make help` lists the other targets (build, report, sync, dev-status).
 
 ```bash
-for t in tests/test_*.py; do python3 "$t" || echo "FAIL $t"; done   # test_chat.py needs pytest: uv run --with pytest python -m pytest tests/test_chat.py
-node tests/test_dashboard.cjs; node tests/test_terminal.cjs; node tests/test_stage.cjs       # need playwright-core and Chrome
+make lint      # ruff, static safety checks, tokens, icons, JS lint, shellcheck
+make test-py   # all Python script and pytest suites
+make test-js   # Playwright Chromium UI & security tests
+make typecheck # Python mypy ratchet + Swift typecheck
 ```
 
 ### Prioritize native Mac checks

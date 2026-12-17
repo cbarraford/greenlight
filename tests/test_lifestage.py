@@ -104,7 +104,7 @@ def lifestage_env(gl_home, monkeypatch):
     return gl_home
 
 
-def test_define_build_verify_review_land_and_done(lifestage_env):
+def test_define_build_verify_review_land_and_done(lifestage_env, monkeypatch):
     # Define and Build: no MR yet
     assert _life(None) == ("1.1", "yours", "you", "Set a goal")
     assert _life(None, branch="auto-nightly") == ("1.1", "yours", "you", "Delete it or set a goal")
@@ -129,6 +129,9 @@ def test_define_build_verify_review_land_and_done(lifestage_env):
     r = _row(_mr(milestone=None))
     r["next"] = greenlight.evaluate(r, _mr(milestone=None), None)
     assert lifestage.place(r)["suggestion"] == {"label": "Pick a milestone", "kind": "you"} and lifestage.place(r)["pile"] == "yours"
+    assert _life(_mr(draft=True)) == ("4.1", "yours", "you", "Mark it ready")
+    monkeypatch.setitem(greenlight.CONFIG, "auto_ready", True)
+    monkeypatch.setitem(greenlight.CONFIG, "auto_merge", True)
     assert _life(_mr(draft=True)) == ("4.1", "working", "Greenlight", "Mark it ready")
     assert _life(_mr(draft=True), goal="x (keep draft)") == ("4.1", "yours", "you", "Take it out of draft?")
     assert _life(_mr(_discussions=[_thread("alice", "alice"), _thread("bob", "bob")])) == ("4.3", "yours", "your agent", "Resolve 2 threads")
@@ -321,7 +324,7 @@ def test_preflight_done_condition_and_checks(lifestage_env):
     assert lifestage.place(_row(None, goal="add retries, and a dashboard"))["checks"]["done_condition"] is None
 
 
-def test_selftest_cli_freshness_and_undrafting(lifestage_env, tmp_path):
+def test_selftest_cli_freshness_and_undrafting(lifestage_env, tmp_path, monkeypatch):
     wt = tmp_path / "wt"
     subprocess.run(["git", "init", "-q", "-b", "main", str(wt)], check=True)
     g = lambda *a: subprocess.run(["git", "-C", str(wt), *a], check=True, capture_output=True, text=True).stdout.strip()
@@ -358,6 +361,8 @@ def test_selftest_cli_freshness_and_undrafting(lifestage_env, tmp_path):
     assert "a.py" in g("status", "--porcelain", "--untracked-files=all") or not g("status", "--porcelain")
 
     dr = lambda **kw: _row(_mr(draft=True), path=str(wt), **kw)["life"]["do"]
+    assert dr() == "Everything else on !7 is green. Mark it ready for review."
+    monkeypatch.setitem(greenlight.CONFIG, "auto_ready", True)
     assert dr() == "!7 is still a draft. Greenlight marks it ready on its next run."
     (wt / "a.py").write_text("x = 3\n")
     g("commit", "-qam", "four")
