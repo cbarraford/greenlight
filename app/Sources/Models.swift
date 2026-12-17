@@ -205,11 +205,13 @@ struct AwayHours: Equatable {
         return AwayHours(enabled: enabled, startMinutes: start, endMinutes: end, interruptKinds: kinds)
     }
 
+    /// True when away hours are enabled with a non-empty window (`start != end`).
+    var isActive: Bool { enabled && Self.clampMinutes(startMinutes) != Self.clampMinutes(endMinutes) }
+
     /// True when `minutes` (0..<1440) falls in `[start, end)`. Equal start and end never hold banners.
     func isAway(minutes raw: Int) -> Bool {
-        guard enabled else { return false }
+        guard isActive else { return false }
         let s = Self.clampMinutes(startMinutes), e = Self.clampMinutes(endMinutes)
-        guard s != e else { return false }
         let m = Self.clampMinutes(raw)
         return s < e ? (m >= s && m < e) : (m >= s || m < e)
     }

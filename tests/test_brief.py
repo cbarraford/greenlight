@@ -90,9 +90,9 @@ def _seed_rich_morning(home: Path) -> None:
         # Third unique merge via cleanup
         {"ts": NOW - 4 * 3600, "name": "ws-merge-3", "repo": "acme/cli", "forge": "github",
          "reason": "PR #55 merged", "removed": True},
-        # Fourth unique merge via orchestrator audit.py checked-merge positional forge (no --)
+        # Fourth unique merge via orchestrator audit.py checked-merge with spaces in paths & positional forge
         {"ts": NOW - 2 * 3600, "ws": "ws-merge-4", "repo": "acme/ops", "forge": "github", "mr": "#88",
-         "did": "ran /usr/bin/python3 /opt/scripts/audit.py checked-merge github", "ok": True},
+         "did": "ran /Applications/Py 3/bin/python3 /opt/Green Light/scripts/audit.py checked-merge github", "ok": True},
         # Cleanup of a PR that merged 5 days ago (cleanup.py writes merged_at in epoch ms!) -> must NOT count as overnight
         {"ts": NOW - 2 * 3600, "name": "ws-old-merge", "repo": "acme/cli", "forge": "github",
          "reason": "PR #12 merged", "removed": True, "merged_at": (NOW - 5 * 86400) * 1000},
@@ -642,10 +642,29 @@ def test_multi_workspace_decisions_dst_and_malformed_fields():
         assert res_h["facts"]["will_decide"]["auto_kinds"] == ["milestone"]
         assert res_h["facts"]["will_decide"]["loop_limit"] == 4
 
-        # Malformed non-list `auto` scalar doesn't crash or split characters
-        _write_json(home / "autonomy.json", {"auto": "keep-draft"})
+        # Malformed non-list `auto` scalar doesn't crash or split characters; loop_limit=11 accepted and >11 clamped to 11
+        _write_json(home / "autonomy.json", {"auto": "keep-draft", "loop_limit": 11})
         res_h2 = brief.generate("handoff", state=home, now=NOW, use_model=False, tz=UTC)
         assert res_h2["facts"]["will_decide"]["auto_kinds"] == []
+        assert res_h2["facts"]["will_decide"]["loop_limit"] == 11
+
+        _write_json(home / "autonomy.json", {"loop_limit": 25})
+        res_h3 = brief.generate("handoff", state=home, now=NOW, use_model=False, tz=UTC)
+        assert res_h3["facts"]["will_decide"]["loop_limit"] == 11
+
+        # Distinct MRs merged on a reused workspace stay distinct; malformed non-string dict workspace falls back to name
+        _write_jsonl(home / "log.jsonl", [
+            {"ts": NOW - 3600, "ws": "ws-reused", "repo": "acme/api", "forge": "github", "mr": "#10", "did": "ran gh pr merge 10", "ok": True},
+            {"ts": NOW - 1800, "ws": "ws-reused", "repo": "acme/api", "forge": "github", "mr": "#11", "did": "ran gh pr merge 11", "ok": True},
+        ])
+        _write_jsonl(home / "decisions.jsonl", [{
+            "id": "d-bad-ws", "ts": NOW - 600, "kind": "goal", "workspace": None,
+            "workspaces": [{"workspace": 123, "name": "ws-real"}],
+            "question": "Check ws?", "answer": None, "closed": None,
+        }])
+        res_m2 = brief.generate("morning", state=home, now=NOW, use_model=False, rows=[], tz=UTC)
+        assert res_m2["facts"]["overnight"]["merged_count"] == 2
+        assert res_m2["facts"]["waiting"]["decisions"][0]["ws"] == "ws-real"
 
     # DST fall-back morning (2026-11-01 00:30 EDT in America/New_York): date-only task due 2026-11-01 must NOT be dropped
     with tempfile.TemporaryDirectory() as td:

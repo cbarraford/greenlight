@@ -40,10 +40,10 @@ MAX_MARKDOWN_CHARS = 6000
 MAX_HEADLINE_CHARS = 180
 MAX_SPOKEN_CHARS = 600
 AUTONOMY_GATES = frozenset({"signoff", "merge-held"})
-LOOP_MAX = 10
+LOOP_MAX = 11
 
 _MERGE_CMD_RE = re.compile(
-    r"^(?:ran\s+)?(?:gh\s+pr\s+merge\b|glab\s+mr\s+merge\b|\S+\s+\S*audit\.py\s+checked-merge\s+(?:github|gitlab)\b)",
+    r"^(?:ran\s+)?(?:gh\s+pr\s+merge\b|glab\s+mr\s+merge\b|.+?[\s/]audit\.py\s+checked-merge\s+(?:github|gitlab)\b)",
     re.I,
 )
 _MERGED_REASON_RE = re.compile(r"\bmerged\b", re.I)
@@ -134,15 +134,13 @@ def _parse_due(val: Any, tz: Any = None) -> int | None:
     return _parse_ts(raw, tz=tz)
 
 
-def _local_day_bounds(now: int, *, day_offset: int = 0, tz: Any = None) -> tuple[int, int]:
-    """Local [00:00:00, 23:59:59] epoch bounds for `now`'s local calendar day + `day_offset` (DST-safe)."""
+def _local_day_end(now: int, *, day_offset: int = 0, tz: Any = None) -> int:
+    """Local 23:59:59 epoch bound for `now`'s local calendar day + `day_offset` (DST-safe)."""
     dt = datetime.fromtimestamp(now, tz=tz) if tz is not None else datetime.fromtimestamp(now).astimezone()
     day = dt.date() + timedelta(days=day_offset)
-    start_naive = datetime(day.year, day.month, day.day, 0, 0, 0)
     end_naive = datetime(day.year, day.month, day.day, 23, 59, 59)
-    start = start_naive.replace(tzinfo=tz) if tz is not None else start_naive.astimezone()
     end = end_naive.replace(tzinfo=tz) if tz is not None else end_naive.astimezone()
-    return int(start.timestamp()), int(end.timestamp())
+    return int(end.timestamp())
 
 
 def _clean_text(text: Any, limit: int = 120) -> str:
@@ -195,9 +193,15 @@ def _extract_ws_list(r: dict[str, Any]) -> list[str]:
     seen: set[str] = set()
     for field in ("workspaces", "ws"):
         for x in _as_list(r.get(field)):
-            name = x.strip() if isinstance(x, str) else (
-                str(x.get("workspace") or x.get("name") or "").strip() if isinstance(x, dict) else ""
-            )
+            name = ""
+            if isinstance(x, str):
+                name = x.strip()
+            elif isinstance(x, dict):
+                for k in ("workspace", "name"):
+                    v = x.get(k)
+                    if isinstance(v, str) and v.strip():
+                        name = v.strip()
+                        break
             if name and name.lower() not in seen:
                 seen.add(name.lower())
                 out.append(name)
@@ -206,6 +210,23 @@ def _extract_ws_list(r: dict[str, Any]) -> list[str]:
         if isinstance(w, str) and w.strip():
             out.append(w.strip())
     return out
+
+
+def _target_dedupe_key(
+    by_key: dict[str, dict[str, Any]],
+    ws_to_key: dict[str, str],
+    key: str,
+    ws_l: str,
+    mr_ref: str,
+) -> str:
+    if key in by_key:
+        return key
+    alt = ws_to_key.get(ws_l)
+    if alt and alt in by_key:
+        n1, n2 = _mr_num(by_key[alt].get("mr")), _mr_num(mr_ref)
+        if not (n1 and n2 and n1 != n2):
+            return alt
+    return key
 
 
 def _fill_missing(dst: dict[str, Any], src: dict[str, Any]) -> None:
@@ -246,7 +267,7 @@ def _collect_merged(rows: list[dict[str, Any]], logs: list[dict[str, Any]], sinc
     def add(item: dict[str, Any]) -> None:
         key = _merge_key(item.get("repo", ""), item.get("mr", ""), item.get("ws", ""))
         ws_l = (item.get("ws") or "").lower()
-        target_key = key if key in by_key else ws_to_key.get(ws_l, key)
+        target_key = _target_dedupe_key(by_key, ws_to_key, key, ws_l, item.get("mr", ""))
         prev = by_key.get(target_key)
         if prev is None:
             by_key[target_key] = item
@@ -344,7 +365,7 @@ def _collect_moved(
         ws_l = (item.get("ws") or "").lower()
         if key in merged_keys or (ws_l and ws_l in merged_ws):
             return
-        target_key = key if key in by_key else ws_to_key.get(ws_l, key)
+        target_key = _target_dedupe_key(by_key, ws_to_key, key, ws_l, item.get("mr", ""))
         prev = by_key.get(target_key)
         if prev is None:
             by_key[target_key] = item
@@ -486,7 +507,7 @@ def _task_stall_info(task: dict[str, Any], now_ts: int) -> tuple[bool, float]:
 
 
 def _collect_tasks(task_list: list[dict[str, Any]], now: int, yesterday_since: int, tz: Any = None) -> dict[str, Any]:
-    _, today_end = _local_day_bounds(now, tz=tz)
+    today_end = _local_day_end(now, tz=tz)
     due_today: list[dict[str, Any]] = []
     stalled: list[dict[str, Any]] = []
     closed: list[dict[str, Any]] = []
@@ -705,7 +726,7 @@ def _collect_running_workspaces(rows: list[dict[str, Any]]) -> list[dict[str, An
 
 
 def _collect_held_tasks(task_list: list[dict[str, Any]], now_ts: int, tz: Any = None) -> list[dict[str, Any]]:
-    tomorrow_end = _local_day_bounds(now_ts, day_offset=1, tz=tz)[1]
+    tomorrow_end = _local_day_end(now_ts, day_offset=1, tz=tz)
     out: list[dict[str, Any]] = []
     for t in task_list:
         if str(t.get("status") or "").lower() not in ACTIVE_TASK_STATUSES:
@@ -721,8 +742,8 @@ def _collect_held_tasks(task_list: list[dict[str, Any]], now_ts: int, tz: Any = 
 
 
 def _valid_loop_limit(val: Any) -> int | None:
-    if isinstance(val, int) and not isinstance(val, bool) and 0 <= val <= LOOP_MAX:
-        return val
+    if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+        return min(val, LOOP_MAX)
     return None
 
 

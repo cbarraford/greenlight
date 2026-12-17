@@ -2537,10 +2537,12 @@ final class Core: ObservableObject {
     }
     private var briefCaughtUp = false
     private var briefInFlightSlot: String?
+    private var briefRequestGen: UInt64 = 0
     private var briefRetryAfter: Date = .distantPast
     func resetBriefRuntimeState() {
         lastBriefSlot = ""
         briefInFlightSlot = nil
+        briefRequestGen &+= 1
         briefRetryAfter = .distantPast
         briefCaughtUp = true
     }
@@ -2684,10 +2686,9 @@ final class Core: ObservableObject {
     /// or `nil` (mid-day rounds or slots inside away hours). Day order starts at away-hours end (or 04:00 when away hours are inactive).
     static func roundBriefKind(slotLabel: String, roundTimes: [String], away: AwayHours) -> String? {
         let parsed = parseRoundTimes(roundTimes)
-        let awayActive = away.enabled && AwayHours.clampMinutes(away.startMinutes) != AwayHours.clampMinutes(away.endMinutes)
         let daySlots = parsed.filter { !away.isAway(minutes: $0.hour * 60 + $0.minute) }
         guard !daySlots.isEmpty else { return nil }
-        let wakeMin = awayActive ? AwayHours.clampMinutes(away.endMinutes) : 4 * 60
+        let wakeMin = away.isActive ? AwayHours.clampMinutes(away.endMinutes) : 4 * 60
         let ordered = daySlots.sorted {
             let a = ($0.hour * 60 + $0.minute - wakeMin + 1440) % 1440
             let b = ($1.hour * 60 + $1.minute - wakeMin + 1440) % 1440
@@ -2778,21 +2779,23 @@ final class Core: ObservableObject {
             return nil
         }
         briefInFlightSlot = due.slotKey
-        let awayActive = away.enabled && AwayHours.clampMinutes(away.startMinutes) != AwayHours.clampMinutes(away.endMinutes)
-        let awayUntil = kind == "handoff" && awayActive ? AwayHours.formatMinutes(away.endMinutes) : nil
+        briefRequestGen &+= 1
+        let reqGen = briefRequestGen
+        let awayUntil = kind == "handoff" && away.isActive ? AwayHours.formatMinutes(away.endMinutes) : nil
         let finish: (BriefPayload?) -> Void = { [weak self] payload in
             let work = {
                 guard let self else { return }
-                let wasActive = self.briefInFlightSlot == due.slotKey
+                let wasActive = self.briefInFlightSlot == due.slotKey && self.briefRequestGen == reqGen
                 if wasActive { self.briefInFlightSlot = nil }
                 guard wasActive, self.briefsEnabled, self.lastBriefSlot != due.slotKey else { return }
+                let doneAt = max(now, self.awayClock())
                 guard let payload, !payload.markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                    self.briefRetryAfter = max(now, self.awayClock()).addingTimeInterval(60)
+                    self.briefRetryAfter = doneAt.addingTimeInterval(60)
                     return
                 }
                 self.briefCaughtUp = true
                 self.lastBriefSlot = due.slotKey
-                self.deliverBrief(payload, slot: due.slotKey, now: now, calendar: calendar)
+                self.deliverBrief(payload, slot: due.slotKey, now: doneAt, calendar: calendar)
             }
             if Thread.isMainThread { work() } else { DispatchQueue.main.async(execute: work) }
         }
@@ -2834,8 +2837,7 @@ final class Core: ObservableObject {
         notify(title: title, body: body, subtitle: nil, reply: false, id: "brief:\(slot)",
                delivery: "banner", pingKind: pk, now: now, calendar: calendar, openChat: true)
         let quietOrAway = ud.bool(forKey: "quiet") || awayHoursConfig.shouldHold(pingKind: pk, at: now, calendar: calendar)
-        if speakBriefs && voice.on && !quietOrAway && run == nil && !voice.holdsFloor
-            && !payload.spoken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        if speakBriefs && !quietOrAway && !payload.spoken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             voice.presentBrief(title: body, markdown: md, spoken: payload.spoken)
         }
     }
