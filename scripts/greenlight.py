@@ -5233,7 +5233,7 @@ def _publication_changed(key, binding, reuse, started):
     return bool(stuck_moot(key, {"ts": started} | binding, row, {}))
 
 
-def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, *, auto_ok=False, reuse=None, never_auto=False, verbatim=False, dedupe=True, publication=None, extra=None, meta=None):
+def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, *, auto_ok=False, reuse=None, never_auto=False, verbatim=False, dedupe=True, publication=None, extra=None, meta=None, infer_ws=True):
     """Serialize the decision, audit and outbox path across concurrent scans. A question about a Full send workspace goes out as
     asks.compose writes it. auto_ok: its first option may be given for you though it's an `ask`. reuse: a record whose answers this repeats.
     never_auto: an `ask` whose written answers are never given for you either (you opened its answer window: asks.write_for).
@@ -5269,7 +5269,7 @@ def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, *, auto_o
             return {"superseded": True}
         if publication and q:
             q["binding"] = publication
-        return _ping(text, key, ws, kind, proactive, ask, q, publication=publication, extra=extra, reuse=bool(reuse), never_auto=never_auto or verbatim, dedupe=dedupe, meta=meta)
+        return _ping(text, key, ws, kind, proactive, ask, q, publication=publication, extra=extra, reuse=bool(reuse), never_auto=never_auto or verbatim, dedupe=dedupe, meta=meta, infer_ws=infer_ws)
 
 
 def _full_send_of(keys, *, generation=False):
@@ -5490,11 +5490,11 @@ def _answer_for_you(ev, prop, fs, slug, kind, decision_ws):
     return {"auto": prop["choice"], "id": a["id"]}
 
 
-def _deliver(ev, decision_ws, kind, prop, ask, *, meta=None):
+def _deliver(ev, decision_ws, kind, prop, ask, *, meta=None, infer_ws=True):
     """Record the question and send it to the app."""
     key, text = ev.get("key"), ev["text"]
     # Undo must be able to link the user's eventual answer before the app sees this re-ask.
-    rid = _mod("decisions").asked(text, "ping", key, decision_ws, kind, proposal=prop, extra=meta)
+    rid = _mod("decisions").asked(text, "ping", key, decision_ws, kind, proposal=prop, infer_ws=infer_ws, extra=meta)
     # a crash after this exact decision was already delivered: only its key is missing
     sent = not ask and key and not key.startswith("@") and any(
         e.get("record") == rid and e.get("key") == key and e.get("text") == text and e.get("ts", 0) > time.time() - FLAP for e in outbox_events())
@@ -5610,7 +5610,7 @@ def _schedule_deadline_wake(decision_ws, deadline):
 
 
 def _ping_dedupe_and_send(ev, q, prop, auto_failed, dedupe, text, key, display_ws, decision_ws, kind, ask,
-                          decisions_mod, delivery_meta, trail, publication=None, extra=None, deadline=None, extra_meta=None):
+                          decisions_mod, delivery_meta, trail, publication=None, extra=None, deadline=None, extra_meta=None, infer_ws=True):
     """Dedupe by situation fingerprint when allowed, then deliver the composed or plain question."""
     match = None
     if dedupe and not auto_failed and not (key or "").startswith("@undo:"):
@@ -5628,13 +5628,13 @@ def _ping_dedupe_and_send(ev, q, prop, auto_failed, dedupe, text, key, display_w
     else:
         if prop and prop["tier"] == 2:
             ev["suggest"] = {f: prop[f] for f in ("choice", "index", "prob", "count", "agree")}
-        res = _deliver(ev, decision_ws, kind, prop, ask, meta=meta)
+        res = _deliver(ev, decision_ws, kind, prop, ask, meta=meta, infer_ws=infer_ws)
     if deadline and isinstance(res, dict) and res.get("asked"):
         _schedule_deadline_wake(decision_ws, deadline)
     return res
 
 
-def _ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, q=None, *, publication=None, extra=None, reuse=False, never_auto=False, dedupe=True, meta=None):
+def _ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, q=None, *, publication=None, extra=None, reuse=False, never_auto=False, dedupe=True, meta=None, infer_ws=True):
     """ws: the workspaces (names) it's about; a workspace key counts as one. The app lifts their hexes until it's answered.
     kind: the sort of question, for the decision record (decisions.py); guessed from the key or the lifecycle step when not given.
     A kind autonomy.py knows gets its proposal (tier 1: answered for you and returned as {"auto": option, "id": audit id};
@@ -5677,14 +5677,14 @@ def _ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, q=None, 
         prop, auto_failed = None, True
     if q and q["auto"] is not None:
         diag.event("ping", **trail)
-        return _send_composed(q, key, display_ws, decision_ws, kind, delivery_meta)
+        return _send_composed(q, key, display_ws, decision_ws, kind, delivery_meta, meta=meta)
     deadline = _deadline_for_ping(eff_kind, text, q, key, decision_ws, ask, proactive, reuse, never_auto, publication, autonomy_mod, decisions_mod)
     if deadline:
         delivery_meta = delivery_meta | {"delivery": "desk"}
         trail = trail | {"delivery": "desk"}
         ev = ev | {"delivery": "desk", "deadline": deadline}
     return _ping_dedupe_and_send(ev, q, prop, auto_failed, dedupe, text, key, display_ws, decision_ws, kind, ask,
-                                 decisions_mod, delivery_meta, trail, publication=publication, extra=extra, deadline=deadline, extra_meta=meta)
+                                 decisions_mod, delivery_meta, trail, publication=publication, extra=extra, deadline=deadline, extra_meta=meta, infer_ws=infer_ws)
 
 
 FLAP = 24 * 3600

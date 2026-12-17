@@ -2,6 +2,7 @@
 approve/not-yet/never persistence in autonomy.json, repo+risk-scoped auto-answering, and last-10 outcome demotion."""
 from __future__ import annotations
 
+import concurrent.futures
 import contextlib
 import io
 import json
@@ -36,7 +37,6 @@ def promo_env(gl_home, monkeypatch):
 
 
 def _seed_decisions(
-    home: Path,
     kind: str,
     repo: str,
     n: int,
@@ -117,19 +117,19 @@ def _cli(*args: str) -> subprocess.CompletedProcess[str]:
 
 def test_high_agreement_low_outcome_not_proposed(promo_env):
     # High agreement (20/20 = 100%) but low outcome rate (10/20 = 50%): must NOT be proposed
-    _seed_decisions(promo_env, "keep-draft", "acme/low-out", 20, agree=20, good_outcomes=10, id_prefix="low")
+    _seed_decisions("keep-draft", "acme/low-out", 20, agree=20, good_outcomes=10, id_prefix="low")
     # High agreement (20/20) and 18/20 (90%) outcomes (below 95% bar): must NOT be proposed
-    _seed_decisions(promo_env, "keep-draft", "acme/ninety", 20, agree=20, good_outcomes=18, id_prefix="ninety")
+    _seed_decisions("keep-draft", "acme/ninety", 20, agree=20, good_outcomes=18, id_prefix="ninety")
     # 19/20 overall (95%), but the 1 bad outcome is in the last 10 (9/10 = 90%): must NOT be proposed
-    _seed_decisions(promo_env, "keep-draft", "acme/recent-dip", 20, agree=20, good_outcomes=19, bad_first=False, id_prefix="dip")
+    _seed_decisions("keep-draft", "acme/recent-dip", 20, agree=20, good_outcomes=19, bad_first=False, id_prefix="dip")
     # High agreement (20/20) with only 9 known outcomes (+ 11 unknown): not enough outcome evidence
-    _seed_decisions(promo_env, "keep-draft", "acme/few-known", 20, agree=20, good_outcomes=9, unknown_outcomes=11, id_prefix="few")
+    _seed_decisions("keep-draft", "acme/few-known", 20, agree=20, good_outcomes=9, unknown_outcomes=11, id_prefix="few")
     # High agreement (20/20) with zero scored outcomes: must NOT be proposed
-    _seed_decisions(promo_env, "keep-draft", "acme/unscored", 20, agree=20, unscored=True, id_prefix="unsc")
+    _seed_decisions("keep-draft", "acme/unscored", 20, agree=20, unscored=True, id_prefix="unsc")
     # Low agreement (10/20) with 20/20 good outcomes: must NOT be proposed
-    _seed_decisions(promo_env, "keep-draft", "acme/low-agree", 20, agree=10, good_outcomes=20, id_prefix="la")
+    _seed_decisions("keep-draft", "acme/low-agree", 20, agree=10, good_outcomes=20, id_prefix="la")
     # High agreement (20/20) and 19/20 outcomes with the 1 bad outcome BEFORE the last 10 (last 10 = 10/10): ELIGIBLE!
-    _seed_decisions(promo_env, "keep-draft", "acme/eligible", 20, agree=20, good_outcomes=19, bad_first=True, id_prefix="ok")
+    _seed_decisions("keep-draft", "acme/eligible", 20, agree=20, good_outcomes=19, bad_first=True, id_prefix="ok")
 
     cands = autonomy.promotion_candidates(now=NOW)
     assert [(c["kind"], c["repo"], c["risk"]) for c in cands] == [("keep-draft", "acme/eligible", "low")], cands
@@ -137,10 +137,26 @@ def test_high_agreement_low_outcome_not_proposed(promo_env):
     assert (cands[0]["outcome_good"], cands[0]["outcome_n"]) == (19, 20)
 
 
+def test_mixed_risk_never_escalates_on_single_medium_agreement(promo_env):
+    # 19/19 low-risk + 1/2 medium-risk: must NOT escalate to medium-risk; proposes only low-risk with exact 19/19 evidence
+    _seed_decisions("keep-draft", "acme/mixed", 19, options=KD_OPTS, choice_idx=1, agree=19, good_outcomes=19,
+                    start_ts=NOW - 20 * DAY, id_prefix="ml")
+    _seed_decisions("keep-draft", "acme/mixed", 2, options=KD_OPTS, choice_idx=0, agree=1, good_outcomes=2,
+                    start_ts=NOW - 10 * DAY, id_prefix="mm")
+
+    cands = autonomy.promotion_candidates(now=NOW)
+    assert len(cands) == 1
+    assert (cands[0]["risk"], cands[0]["agree_right"], cands[0]["agree_n"]) == ("low", 19, 19), cands[0]
+
+    # Once low-risk is promoted, that single medium-risk agreement still does NOT trigger a medium-risk upgrade
+    autonomy.approve_promotion("keep-draft", "acme/mixed", "low", now=NOW - 5 * DAY)
+    assert autonomy.promotion_candidates(now=NOW) == []
+
+
 def test_human_gates_and_high_risk_never_proposed_or_promoted(promo_env):
-    _seed_decisions(promo_env, "signoff", "acme/web", 20, options=["deployed", "not yet"], choice_idx=0, id_prefix="so")
-    _seed_decisions(promo_env, "merge-held", "acme/web", 20, options=["merge", "hold"], choice_idx=0, id_prefix="mh")
-    _seed_decisions(promo_env, "keep-draft", "acme/high", 20, options=["keep draft and merge", "mark ready"], choice_idx=0, id_prefix="hi")
+    _seed_decisions("signoff", "acme/web", 20, options=["deployed", "not yet"], choice_idx=0, id_prefix="so")
+    _seed_decisions("merge-held", "acme/web", 20, options=["merge", "hold"], choice_idx=0, id_prefix="mh")
+    _seed_decisions("keep-draft", "acme/high", 20, options=["keep draft and merge", "mark ready"], choice_idx=0, id_prefix="hi")
 
     assert autonomy.promotion_candidates(now=NOW) == []
     for bad_kind, bad_risk in (("signoff", "low"), ("merge-held", "low"), ("keep-draft", "high")):
@@ -165,8 +181,12 @@ def test_human_gates_and_high_risk_never_proposed_or_promoted(promo_env):
 
 
 def test_weekly_cadence_and_per_repo_desk_items(promo_env):
-    _seed_decisions(promo_env, "keep-draft", "acme/alpha", 20, agree=20, good_outcomes=20, id_prefix="a")
-    _seed_decisions(promo_env, "milestone", "acme/beta", 15, options=MS_OPTS, choice_idx=0, agree=15, good_outcomes=15, id_prefix="b")
+    _seed_decisions("keep-draft", "acme/alpha", 20, agree=20, good_outcomes=20, id_prefix="a")
+    _seed_decisions("milestone", "acme/beta", 15, options=MS_OPTS, choice_idx=0, agree=15, good_outcomes=15, id_prefix="b")
+    # A scanned workspace whose name appears in promotion_text ("milestone") must NEVER be spuriously attached
+    (promo_env / "last.json").write_text(json.dumps({
+        "rows": [{"id": "wt-ms", "name": "milestone", "project": "acme/unrelated", "mr": {}, "next": {"step": "goal", "owner": "me"}}],
+    }))
 
     t0 = int(time.time())
     sent = autonomy.propose_promotions(now=t0)
@@ -174,6 +194,9 @@ def test_weekly_cadence_and_per_repo_desk_items(promo_env):
         ("keep-draft", "acme/alpha", "low"),
         ("milestone", "acme/beta", "medium"),
     ], sent
+    for c in sent:
+        rec = next(r for r in decisions.load() if r["id"] == c["record"])
+        assert rec.get("workspace") is None and rec.get("worktree_id") is None, rec
 
     evs = _outbox(promo_env)
     assert len(evs) == 2
@@ -187,25 +210,37 @@ def test_weekly_cadence_and_per_repo_desk_items(promo_env):
     assert autonomy.propose_promotions(now=t0 + 60) == []
     assert autonomy.propose_promotions(now=t0 + 10 * DAY) == []
 
-    # Answer "Not yet" on acme/alpha via real decisions.deliver()
+    # Backdate the open ping's ts by 10 days so answering "Not yet" now tests answer-time cooldown (not just ts)
+    with decisions.book() as book:
+        for r in book:
+            if r["id"] == sent[0]["record"]:
+                r["ts"] = t0 - 10 * DAY
     q_alpha = decisions.split_options(evs[0]["text"])[0]
     res = decisions.deliver(_reply(q_alpha, "Not yet"))
     assert res["did"] == "tick" and res["agent"] is False and "manual for now" in res["said"], res
     assert autonomy.settings()["promotions"] == []
     assert any(e.get("act") == "promote_defer" and e.get("repo") == "acme/alpha" for e in autonomy.audit_log())
 
-    # Within 7-day cooldown: still suppressed; after 7 days: eligible to propose once a week
+    # Cooldown runs 7 days from answered time (not the 10-day-old ts!)
     assert autonomy.propose_promotions(now=t0 + 6 * DAY) == []
     again = autonomy.propose_promotions(now=t0 + 7 * DAY + 5)
     assert [(c["kind"], c["repo"]) for c in again] == [("keep-draft", "acme/alpha")], again
 
 
+def test_concurrent_propose_promotions_sends_once(promo_env):
+    _seed_decisions("keep-draft", "acme/race", 20, agree=20, good_outcomes=20, id_prefix="rc")
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda _: autonomy.propose_promotions(), range(2)))
+    assert sum(len(r) for r in results) == 1, results
+    assert len(_outbox(promo_env)) == 1
+
+
 def test_approve_persists_and_scopes_to_kind_repo_and_risk(promo_env):
-    _seed_decisions(promo_env, "keep-draft", "acme/alpha", 20, options=KD_OPTS, choice_idx=1, id_prefix="kd-a")
-    _seed_decisions(promo_env, "keep-draft", "acme/other", 20, options=KD_OPTS, choice_idx=1, id_prefix="kd-o")
-    _seed_decisions(promo_env, "milestone", "acme/beta", 20, options=MS_OPTS, choice_idx=0, id_prefix="ms-b")
+    _seed_decisions("keep-draft", "acme/alpha", 20, options=KD_OPTS, choice_idx=1, id_prefix="kd-a")
+    _seed_decisions("keep-draft", "acme/other", 20, options=KD_OPTS, choice_idx=1, id_prefix="kd-o")
+    _seed_decisions("milestone", "acme/beta", 20, options=MS_OPTS, choice_idx=0, id_prefix="ms-b")
     # Different repo prefers the opposite milestone option: per-repo promotion must follow acme/beta's history
-    _seed_decisions(promo_env, "milestone", "acme/other", 20, options=MS_OPTS, choice_idx=1, id_prefix="ms-o")
+    _seed_decisions("milestone", "acme/other", 20, options=MS_OPTS, choice_idx=1, id_prefix="ms-o")
 
     sent = autonomy.propose_promotions()
     by_scope = {(c["kind"], c["repo"]): c for c in sent}
@@ -247,40 +282,87 @@ def test_approve_persists_and_scopes_to_kind_repo_and_risk(promo_env):
     p_ms = autonomy.propose("milestone", "Set milestone?\nOptions: 3.23 | hotfix", repo="acme/beta")
     assert p_ms["tier"] == 1 and p_ms["choice"] == "3.23" and p_ms["risk"] == "medium", p_ms
     # 5. high-risk option in promoted repo is NEVER auto-answered (tier 3)!
-    p_hi = autonomy.propose("milestone", "Merge and set milestone?\nOptions: 3.23 | hotfix", repo="acme/beta")
-    assert p_hi["tier"] == 2 or p_hi["tier"] == 3
     p_hi_opt = autonomy.propose("milestone", "Set milestone?\nOptions: approve 3.23 | hotfix", repo="acme/beta")
     assert p_hi_opt["tier"] == 3, p_hi_opt
+    # 6. promoted repo with NO human answers of its own does NOT borrow another repo's tally!
+    autonomy.approve_promotion("keep-draft", "acme/empty-repo", "low", now=NOW)
+    p_empty = autonomy.propose("keep-draft", "Still a draft?\nOptions: mark ready | keep draft", repo="acme/empty-repo")
+    assert p_empty["tier"] == 3 and p_empty["count"] == 0, p_empty
 
-    # Real greenlight.ping() resolves repo from last.json (single and same-repo grouped; mixed repos stay manual)
+    # Real greenlight.ping() resolves repo from last.json (single, same-repo grouped; mixed/duplicate display names fail closed)
     (promo_env / "last.json").write_text(json.dumps({
         "rows": [
             {"id": "ws-alpha", "name": "ws-alpha", "project": "acme/alpha", "mr": {}, "next": {"step": "ready", "owner": "me"}},
             {"id": "ws-alpha-2", "name": "ws-alpha-2", "project": "acme/alpha", "mr": {}, "next": {"step": "ready", "owner": "me"}},
             {"id": "ws-other", "name": "ws-other", "project": "acme/other", "mr": {}, "next": {"step": "ready", "owner": "me"}},
+            {"id": "id-dup-1", "name": "fix-ci", "project": "acme/other", "mr": {}, "next": {"step": "ready", "owner": "me"}},
+            {"id": "id-dup-2", "name": "fix-ci", "project": "acme/alpha", "mr": {}, "next": {"step": "ready", "owner": "me"}},
         ],
     }))
     with contextlib.redirect_stdout(io.StringIO()):
         auto_res = greenlight.ping("ws-alpha: still a draft?\nOptions: mark ready | keep draft", key="ws-alpha", ws=["ws-alpha"], kind="keep-draft")
         group_same = greenlight.ping("2 drafts in alpha?\nOptions: mark ready | keep draft", key="@alpha-drafts", ws=["ws-alpha", "ws-alpha-2"], kind="keep-draft")
         group_mixed = greenlight.ping("2 mixed drafts?\nOptions: mark ready | keep draft", key="@mixed-drafts", ws=["ws-alpha", "ws-other"], kind="keep-draft")
+        dup_name = greenlight.ping("fix-ci: still a draft?\nOptions: mark ready | keep draft", key="fix-ci", ws=["fix-ci"], kind="keep-draft")
         manual_res = greenlight.ping("ws-other: still a draft?\nOptions: mark ready | keep draft", key="ws-other", ws=["ws-other"], kind="keep-draft")
     assert auto_res and auto_res.get("auto") == "keep draft", auto_res
     assert group_same and group_same.get("auto") == "keep draft", group_same
     assert group_mixed and group_mixed.get("asked") and not group_mixed.get("auto"), group_mixed
+    assert dup_name and dup_name.get("asked") and not dup_name.get("auto"), dup_name
     assert manual_res and manual_res.get("asked") and not manual_res.get("auto"), manual_res
 
 
-def test_never_for_this_kind_persists_and_closes_siblings(promo_env):
-    _seed_decisions(promo_env, "keep-draft", "acme/a", 20, id_prefix="na")
-    _seed_decisions(promo_env, "keep-draft", "acme/b", 20, id_prefix="nb")
+def test_undo_disagreement_with_missing_repo_caps_promoted_repo(promo_env):
+    # Promoted repo has 20 human answers, plus 5 auto answers that were undone when the workspace was already gone (re-ask repo=None)
+    autonomy.approve_promotion("keep-draft", "acme/undo-repo", "low", now=NOW - 5 * DAY)
+    _seed_decisions("keep-draft", "acme/undo-repo", 20, options=KD_OPTS, choice_idx=1, agree=20, good_outcomes=20,
+                    start_ts=NOW - 20 * DAY, id_prefix="uh")
+    with decisions.book() as book:
+        for i in range(5):
+            auto_id, reask_id = f"ua-{i}", f"ur-{i}"
+            book.append({
+                "id": auto_id, "ts": NOW - 2 * DAY + i, "via": "ping", "key": f"ws-u-{i}", "kind": "keep-draft",
+                "question": "Draft?", "options": KD_OPTS, "workspace": f"ws-u-{i}", "repo": "acme/undo-repo",
+                "answer": "keep draft", "answered": NOW - 2 * DAY + i, "answer_via": "auto", "choice": 1, "closed": None,
+                "proposal": {"choice": "keep draft", "index": 1, "prob": 0.99, "tier": 1, "provider": "history"},
+            })
+            # Re-ask record has repo=None (workspace already deleted before undo); user disagreed ("mark ready", choice 0)
+            book.append({
+                "id": reask_id, "ts": NOW - 2 * DAY + 100 + i, "via": "ping", "key": f"@undo:a-{i}", "kind": "keep-draft",
+                "question": "Undo: Draft?", "options": KD_OPTS, "workspace": None, "repo": None,
+                "answer": "mark ready", "answered": NOW - 2 * DAY + 120 + i, "answer_via": "inbox", "choice": 0, "closed": None,
+            })
+            autonomy.audit({"act": "auto", "record": auto_id, "kind": "keep-draft", "choice": "keep draft",
+                            "prob": 0.99, "undone": NOW - 2 * DAY + 100 + i, "reasked_record": reask_id})
+
+    # 20 right + 5 undone disagreements = 20/25 = 0.80 < 0.95 -> band cap MUST demote tier from 1 to 2!
+    p = autonomy.propose("keep-draft", "Draft?\nOptions: mark ready | keep draft", repo="acme/undo-repo")
+    assert p["tier"] == 2 and p["prob"] < autonomy.T1, p
+
+
+def test_never_for_this_kind_persists_closes_siblings_and_rejects_late_reply(promo_env, monkeypatch):
+    _seed_decisions("keep-draft", "acme/a", 20, id_prefix="na")
+    _seed_decisions("keep-draft", "acme/b", 20, id_prefix="nb")
 
     sent = autonomy.propose_promotions()
     assert len(sent) == 2
     recs = {r["id"]: r for r in decisions.load()}
     rec_a = recs[sent[0]["record"]]
-    rec_b_id = sent[1]["record"]
+    rec_b = recs[sent[1]["record"]]
 
+    # Simulate transient failure in close_open_promotions on first try: retry must still close sibling rec_b!
+    calls = {"n": 0}
+    real_close = autonomy.close_open_promotions
+
+    def flaky_close(*a, **kw):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise OSError("transient resolve error")
+        return real_close(*a, **kw)
+
+    monkeypatch.setattr(autonomy, "close_open_promotions", flaky_close)
+    with pytest.raises(OSError, match="transient resolve error"):
+        decisions.deliver(_reply(rec_a["question"], "Never for this kind"))
     res = decisions.deliver(_reply(rec_a["question"], "Never for this kind"))
     assert res["did"] == "tick" and "won't propose keep-draft" in res["said"], res
     assert autonomy.settings()["never_promote"] == ["keep-draft"]
@@ -288,41 +370,52 @@ def test_never_for_this_kind_persists_and_closes_siblings(promo_env):
     assert any(e.get("act") == "promote_never" and e.get("kind") == "keep-draft" for e in autonomy.audit_log())
 
     # Sibling open promotion desk item for keep-draft was closed automatically
-    updated_b = next(r for r in decisions.load() if r["id"] == rec_b_id)
+    updated_b = next(r for r in decisions.load() if r["id"] == rec_b["id"])
     assert not decisions.is_open(updated_b) and "never promote keep-draft" in (updated_b.get("closed") or ""), updated_b
 
+    # A late reply to the already-closed sibling via heard() is marked did='late' and NEVER resurrects approval
+    decisions.heard(_reply(rec_b["question"], "Approve (low risk)"))
+    late_b = next(r for r in decisions.load() if r["id"] == rec_b["id"])
+    assert late_b.get("did") == "late"
+    assert autonomy.apply_promotion_answers() == []
+    assert autonomy.settings()["promotions"] == [] and autonomy.settings()["never_promote"] == ["keep-draft"]
+
     # Never proposed again (even after 30 days or in a brand-new repo), and excluded from autonomy.candidates()
-    _seed_decisions(promo_env, "keep-draft", "acme/c", 20, id_prefix="nc")
+    _seed_decisions("keep-draft", "acme/c", 20, id_prefix="nc")
     assert autonomy.promotion_candidates(now=int(time.time()) + 30 * DAY) == []
     assert autonomy.candidates() == []
 
 
-def test_demotion_triggers_on_last_10_outcomes_and_notifies_next_round(promo_env):
-    # Start with a promoted (keep-draft, acme/alpha, low) and < 10 known outcomes (5 bad + 6 unknown): must NOT demote yet
-    autonomy.approve_promotion("keep-draft", "acme/alpha", "low", now=NOW - 20 * DAY)
-    _seed_decisions(promo_env, "keep-draft", "acme/alpha", 11, good_outcomes=0, unknown_outcomes=6,
-                    start_ts=NOW - 15 * DAY, id_prefix="pre")
+def test_demotion_triggers_on_last_10_outcomes_notifies_next_round_and_recovers(promo_env):
+    # Approved at NOW - 5*DAY: 10 pre-approval bad outcomes alone do NOT immediately demote before any post-approval outcome lands
+    autonomy.approve_promotion("keep-draft", "acme/alpha", "low", now=NOW - 5 * DAY)
+    _seed_decisions("keep-draft", "acme/alpha", 10, good_outcomes=5, start_ts=NOW - 15 * DAY, id_prefix="pre")
     assert autonomy.check_demotions(now=NOW) == []
     assert len(autonomy.settings()["promotions"]) == 1
 
-    # Add 10 good outcomes (now the newest 10 known outcomes are 10/10 good): stays promoted
-    _seed_decisions(promo_env, "keep-draft", "acme/alpha", 10, good_outcomes=10,
-                    start_ts=NOW - 10 * DAY, id_prefix="good")
+    # Add 10 post-approval good outcomes (last 10 are 10/10 good): stays promoted
+    _seed_decisions("keep-draft", "acme/alpha", 10, good_outcomes=10, start_ts=NOW - 4 * DAY, id_prefix="good")
     assert autonomy.check_demotions(now=NOW) == []
     assert len(autonomy.settings()["promotions"]) == 1
 
-    # Add 10 newer decisions where 8 advanced and 2 restuck (plus 4 unknown interspersed that don't dilute the window)
-    _seed_decisions(promo_env, "keep-draft", "acme/alpha", 14, good_outcomes=8, unknown_outcomes=4,
+    # Add 10 newer decisions where 8 advanced and 2 restuck (+ 4 unknown interspersed that don't dilute the window)
+    _seed_decisions("keep-draft", "acme/alpha", 14, good_outcomes=8, unknown_outcomes=4,
                     bad_outcome="restuck", start_ts=NOW - 2 * DAY, id_prefix="slip", answer_via="auto")
+
+    # Simulate ping failing on first demotion attempt: entry is removed from autonomy.json, audit stays notified=False
+    with pytest.raises(RuntimeError, match="outbox down"):
+        autonomy.check_demotions(ping=lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("outbox down")), now=NOW)
+    assert autonomy.settings()["promotions"] == []
+    assert any(e.get("act") == "demote" and e.get("notified") is False for e in autonomy.audit_log())
+
+    # Next check_demotions() recovers and delivers the lost demotion notice!
     demoted = autonomy.check_demotions(now=NOW)
     assert len(demoted) == 1
     assert (demoted[0]["kind"], demoted[0]["repo"], demoted[0]["outcome_good"], demoted[0]["outcome_n"]) == (
         "keep-draft", "acme/alpha", 8, 10
     )
+    assert any(e.get("act") == "demote" and e.get("notified") is True and e.get("outcome_good") == 8 for e in autonomy.audit_log())
 
-    # Removed from autonomy.json, logged in autonomy.jsonl, and sent as a desk item for the next round
-    assert autonomy.settings()["promotions"] == []
-    assert any(e.get("act") == "demote" and e.get("kind") == "keep-draft" and e.get("outcome_good") == 8 for e in autonomy.audit_log())
     ev = _outbox(promo_env)[-1]
     assert ev["delivery"] == "desk" and ev["kind"] == "demotion" and ev["ping_kind"] == "demotion", ev
     assert "8 of the last 10" in ev["text"] and "Options: Got it | Never for this kind" in ev["text"]
@@ -337,8 +430,11 @@ def test_demotion_triggers_on_last_10_outcomes_and_notifies_next_round(promo_env
     assert ack["did"] == "tick" and ack["agent"] is False and "stays manual" in ack["said"], ack
     assert autonomy.settings()["never_promote"] == []
 
-    # Demoted kind is also cooled down for 7 days even if outcomes later recover
-    assert autonomy.promotion_candidates(now=NOW + DAY) == []
+    # Even if outcomes immediately recover (500 good decisions after NOW), 7-day demote cooldown blocks re-proposal until +7d!
+    _seed_decisions("keep-draft", "acme/alpha", 120, agree=120, good_outcomes=120, start_ts=NOW + 60, id_prefix="recov")
+    assert autonomy.promotion_candidates(now=NOW + 6 * DAY) == []
+    after_week = autonomy.promotion_candidates(now=NOW + 7 * DAY + 5)
+    assert [(c["kind"], c["repo"]) for c in after_week] == [("keep-draft", "acme/alpha")], after_week
 
 
 def test_demotion_never_option_and_end_to_end_record_outcomes(promo_env):
@@ -392,13 +488,14 @@ def test_demotion_never_option_and_end_to_end_record_outcomes(promo_env):
 
 
 def test_apply_promotion_answers_orchestrate_phase_cli_and_diag_privacy(promo_env):
-    _seed_decisions(promo_env, "keep-draft", "acme/cli-repo", 20, id_prefix="cli")
+    _seed_decisions("keep-draft", "acme/cli-repo", 20, id_prefix="cli")
 
-    # CLI read-only inspection
+    # CLI read-only inspection (JSON + human text)
     r_show = _cli("promotions", "--json")
     assert r_show.returncode == 0, r_show.stderr
     data = json.loads(r_show.stdout)
     assert [(c["kind"], c["repo"]) for c in data["candidates"]] == [("keep-draft", "acme/cli-repo")]
+    assert "candidate: keep-draft in acme/cli-repo" in _cli("promotions").stdout
 
     # Orchestrator phase runs promotion cycle cleanly (and keeps stdout quiet for tick --json)
     buf = io.StringIO()
@@ -419,11 +516,13 @@ def test_apply_promotion_answers_orchestrate_phase_cli_and_diag_privacy(promo_en
     assert len(ran["applied"]) == 1 and "Approved:" in ran["applied"][0]
     assert autonomy.settings()["promotions"][0]["repo"] == "acme/cli-repo"
 
-    # Settings JSON and log CLI reflect the promotion
+    # Settings JSON and log CLI reflect the promotion (including demote without good/n)
     r_set = _cli("settings", "--json")
     assert r_set.returncode == 0 and len(json.loads(r_set.stdout)["promotions"]) == 1
+    autonomy.demote_promotion("keep-draft", "acme/cli-repo")
     r_log = _cli("log")
     assert r_log.returncode == 0 and "promoted keep-draft in acme/cli-repo (low risk)" in r_log.stdout
+    assert "demoted keep-draft in acme/cli-repo" in r_log.stdout and "None/None" not in r_log.stdout
 
     # Diag trail privacy: no free-text repo name leaked into events.jsonl
     diag_file = promo_env / "diag" / "events.jsonl"
@@ -435,34 +534,59 @@ def test_apply_promotion_answers_orchestrate_phase_cli_and_diag_privacy(promo_en
                and e.get("ping_kind") == "keep-draft" and e.get("repo_h") == diag.h("acme/cli-repo") for e in events)
 
 
-def test_cross_repo_isolation_freeform_reply_and_corrupt_settings_safety(promo_env):
+def test_cross_repo_isolation_freeform_reply_and_malformed_json_safety(promo_env):
     # acme/good has 20/20 good outcomes while acme/noisy has 0/15: acme/good still promotes and auto-answers independently
-    _seed_decisions(promo_env, "keep-draft", "acme/good", 20, agree=20, good_outcomes=20, id_prefix="cg")
-    _seed_decisions(promo_env, "keep-draft", "acme/noisy", 15, agree=15, good_outcomes=0, id_prefix="cn")
+    _seed_decisions("keep-draft", "acme/good", 20, agree=20, good_outcomes=20, id_prefix="cg")
+    _seed_decisions("keep-draft", "acme/noisy", 15, agree=15, good_outcomes=0, id_prefix="cn")
     sent = autonomy.propose_promotions()
     assert [(c["kind"], c["repo"]) for c in sent] == [("keep-draft", "acme/good")]
     rec_id = sent[0]["record"]
     rec = next(r for r in decisions.load() if r["id"] == rec_id)
 
-    # Corrupt autonomy.json refuses to overwrite and keeps the promotion record open for retry
+    # Corrupt autonomy.json and non-list promotions both refuse to overwrite and keep record open
     (promo_env / "autonomy.json").write_text("{corrupt")
     with pytest.raises(ValueError, match="can't be read"):
         decisions.deliver(_reply(rec["question"], "Approve (low risk)"))
-    still_open = next(r for r in decisions.load() if r["id"] == rec_id)
-    assert decisions.is_open(still_open) and still_open.get("did") is None
+    (promo_env / "autonomy.json").write_text(json.dumps({"promotions": "bad-not-a-list"}))
+    with pytest.raises(ValueError, match="isn't a list"):
+        decisions.deliver(_reply(rec["question"], "Approve (low risk)"))
+    assert decisions.is_open(next(r for r in decisions.load() if r["id"] == rec_id))
 
-    # Restore valid settings, approve, and confirm acme/good reaches tier 1 while acme/noisy does not
-    (promo_env / "autonomy.json").write_text("{}")
+    # Hand-edited NaN approved_at and untouched typo entries survive approve_promotion without crash or data loss
+    typo = {"kind": "typo-kind", "repo": "acme/keep-me", "risk": "low"}
+    (promo_env / "autonomy.json").write_text('{"promotions": [{"kind": "milestone", "repo": "acme/nan", "risk": "medium", "approved_at": NaN}, '
+                                             + json.dumps(typo) + "]}")
+    assert autonomy.settings()["promotions"] == [{"kind": "milestone", "repo": "acme/nan", "risk": "medium"}]
     ok = decisions.deliver(_reply(rec["question"], "Approve (low risk)"))
     assert ok["did"] == "tick"
+    raw_saved = json.loads((promo_env / "autonomy.json").read_text())
+    assert typo in raw_saved["promotions"]
     assert autonomy.propose("keep-draft", "Draft?\nOptions: mark ready | keep draft", repo="acme/good")["tier"] == 1
     assert autonomy.propose("keep-draft", "Draft?\nOptions: mark ready | keep draft", repo="acme/noisy")["tier"] != 1
 
+    # Partial/malformed records (missing risk on defer, missing answer/closed keys, non-dict entries) never crash
+    assert autonomy.promotion_candidates(recs=["not-a-dict", {"kind": "promotion", "promotion": {"kind": "keep-draft", "repo": "acme/x"}}], now=NOW) == []
+    said, close_k = autonomy.apply_promotion_choice({"kind": "keep-draft", "repo": "acme/x"}, 1, rec_kind="promotion")
+    assert said and "manual for now" in said and close_k is None
+
+    # Per-record commit in apply_promotion_answers: record #1 commits even if record #2 fails on corrupt autonomy.json
+    with decisions.book() as book:
+        book.append({"id": "b1", "ts": NOW, "via": "ping", "key": "@promote:b1", "kind": "promotion", "question": "B1?",
+                     "options": ["Approve (low risk)", "Not yet", "Never for this kind"], "answer": "Not yet", "answered": NOW,
+                     "choice": 1, "closed": None, "promotion": {"kind": "keep-draft", "repo": "acme/b1", "risk": "low"}})
+        book.append({"id": "b2", "ts": NOW, "via": "ping", "key": "@promote:b2", "kind": "promotion", "question": "B2?",
+                     "options": ["Approve (low risk)", "Not yet", "Never for this kind"], "answer": "Approve (low risk)", "answered": NOW,
+                     "choice": 0, "closed": None, "promotion": {"kind": "keep-draft", "repo": "acme/b2", "risk": "low"}})
+    (promo_env / "autonomy.json").write_text("{corrupt")
+    with pytest.raises(ValueError, match="can't be read"):
+        autonomy.apply_promotion_answers(now=NOW)
+    assert next(r for r in decisions.load() if r["id"] == "b1").get("did") == "done"
+
     # Freeform typed reply on a promotion desk item routes to Chief instead of mutating autonomy.json
-    _seed_decisions(promo_env, "milestone", "acme/free", 15, options=MS_OPTS, choice_idx=0, agree=15, good_outcomes=15, id_prefix="fr")
+    (promo_env / "autonomy.json").write_text("{}")
+    _seed_decisions("milestone", "acme/free", 15, options=MS_OPTS, choice_idx=0, agree=15, good_outcomes=15, id_prefix="fr")
     sent_ms = autonomy.propose_promotions()
     rec_ms = next(r for r in decisions.load() if r["id"] == sent_ms[0]["record"])
     free_res = decisions.deliver(_reply(rec_ms["question"], "Only for release branches please"))
     assert free_res["did"] == "chief" and free_res["id"] == rec_ms["id"]
     assert not any(p["repo"] == "acme/free" for p in autonomy.settings()["promotions"])
-

@@ -23,6 +23,7 @@ kinds can't be opted in at all (not even their "not yet"): the lifecycle's human
     autonomy.py settings [--json]       # opted-in kinds, gate threshold, calibration, candidates, recent auto acts, delivery policy
     autonomy.py set [--auto K on|off]... [--deadline K on|off]... [--round-times CSV|off] [--tz TZ] [--gate 0.35] [--delivery K banner|desk|board]...
     autonomy.py set --written-bar <0.5-1.0|off> [--repo OWNER/REPO] [--kinds k1,k2] [--answers tell,fix,verify]
+    autonomy.py promotions [--run] [--json]  # weekly kind x repo promotion cases, active promotions, and demotion check
     autonomy.py undo <audit id>         # ask again after an auto answer; does not reverse an action
     autonomy.py log [--json]            # autonomy.jsonl: auto answers, held pings, undos
 
@@ -312,8 +313,9 @@ def _live_promotions(listed):
             continue
         seen.add(key)
         item: dict[str, Any] = {"kind": kind, "repo": repo, "risk": e["risk"]}
-        if isinstance(e.get("approved_at"), int | float) and not isinstance(e["approved_at"], bool):
-            item["approved_at"] = int(e["approved_at"])
+        approved_at = decisions._num(e.get("approved_at"))
+        if approved_at is not None:
+            item["approved_at"] = int(approved_at)
         out.append(item)
     return out
 
@@ -453,6 +455,14 @@ def set_delivery(updates, *, state=None):
 def settings_lock():
     STATE.mkdir(parents=True, exist_ok=True)
     with (STATE / "autonomy-settings.lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+@contextlib.contextmanager
+def promotions_lock():
+    STATE.mkdir(parents=True, exist_ok=True)
+    with (STATE / "autonomy-promotions.lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         yield
 
@@ -832,16 +842,14 @@ def outcome_holds(kind, cal=None):
     return bool(kind) and outcome_cap(cal.get(kind), 1.0, []) < T1
 
 
-def _apply_caps(p, cal, cal_fallback, why):
-    """Apply outcome and band-agreement caps until P settles across bands."""
+def _apply_caps(p, cal, out_cal, why):
+    """Apply outcome (`out_cal`) and band-agreement (`cal`) caps until P settles across bands."""
     for _ in range(len(decisions.BANDS) + 1):
         before = p
         b = (cal or {}).get("bands", {}).get(decisions.band(p))
         floor = T1 if p >= T1 else T2 if p >= T2 else 0
         # both caps of P's band apply to P as it entered that band: the agreement cap moving P down first must never skip it
-        caps = [outcome_cap(cal, before, why)]
-        if cal_fallback is not None and (cal or {}).get("outcome_n", 0) < MIN_OUTCOMES:
-            caps.append(outcome_cap(cal_fallback, before, why))
+        caps = [outcome_cap(out_cal, before, why)]
         if b and b["n"] >= MIN_BAND and b["acc"] < floor:  # a band whose proposals measured below its floor caps P at that
             why.append(f"capped at {b['right'] * 100 // b['n'] / 100:.2f}: {b['right']} of {b['n']} such proposals were right")
             caps.append(b["acc"])
@@ -851,24 +859,34 @@ def _apply_caps(p, cal, cal_fallback, why):
     return p
 
 
+def _single_repo(projects):
+    """Single non-empty repo shared by all entries in `projects` (case-insensitive), else None."""
+    if not projects or any(not isinstance(p, str) or not p.strip() for p in projects):
+        return None
+    repos = {p.strip().lower(): p.strip() for p in projects if isinstance(p, str)}
+    return next(iter(repos.values())) if len(repos) == 1 else None
+
+
 def _resolve_repo(ws=(), text=""):
     """Single repo shared by every workspace named in `ws` (or inferred from `text`), else None (fail closed)."""
     ws_list = [ws] if isinstance(ws, str) else [w for w in (ws or ()) if isinstance(w, str) and w]
     if ws_list:
         scanned = decisions.rows()
-        by = {r["id"]: r for r in scanned if r.get("id")} | {r["name"]: r for r in scanned if r.get("name")}
-        if any(w not in by for w in ws_list):
-            return None
-        projects = [by[w].get("project") for w in ws_list]
-        if any(not isinstance(p, str) or not p.strip() for p in projects):
-            return None
-        repos = {p.strip().lower(): p.strip() for p in projects if isinstance(p, str)}
-        return next(iter(repos.values())) if len(repos) == 1 else None
-    sits = decisions.situations((), text)
-    if not sits or any(not isinstance(s.get("repo"), str) or not s["repo"].strip() for s in sits):
-        return None
-    repos = {s["repo"].strip().lower(): s["repo"].strip() for s in sits}
-    return next(iter(repos.values())) if len(repos) == 1 else None
+        by_id = {r["id"]: r for r in scanned if isinstance(r, dict) and r.get("id")}
+        by_name: dict[str, list[dict[str, Any]]] = {}
+        for r in scanned:
+            if isinstance(r, dict) and r.get("name"):
+                by_name.setdefault(r["name"], []).append(r)
+        projects: list[Any] = []
+        for w in ws_list:
+            if w in by_id:
+                projects.append(by_id[w].get("project"))
+            elif w in by_name:
+                projects.extend(r.get("project") for r in by_name[w])
+            else:
+                return None
+        return _single_repo(projects)
+    return _single_repo([s.get("repo") for s in decisions.situations((), text)])
 
 
 def propose(kind, text, recs=None, s=None, full_send=None, *, ws=None, step=None, now=None, repo=None):
@@ -886,7 +904,7 @@ def propose(kind, text, recs=None, s=None, full_send=None, *, ws=None, step=None
     repo_promo = _promo_match(kind, repo, "low", s)
     repo_recs = ([r for r in recs if isinstance(r.get("repo"), str) and r["repo"].strip().lower() == repo.strip().lower()]
                  if repo_promo and isinstance(repo, str) else None)
-    tally_recs = repo_recs if repo_recs and any(r.get("kind") == kind and human(r) for r in repo_recs) else recs
+    tally_recs = repo_recs if repo_recs is not None else recs
     counts, n = tally(kind, options, tally_recs)
     k = len(options)
     if kind == "agent-stuck" and (loop := loop_state(kind, ws=ws, text=question, step=step, recs=recs, s=s, now=now)):
@@ -907,9 +925,9 @@ def propose(kind, text, recs=None, s=None, full_send=None, *, ws=None, step=None
     if sure:
         i, p = m["index"], max(post[m["index"]], m["prob"])
     why: list[str] = []
-    cal_all = calibrate(recs).get(kind)
-    cal = calibrate(repo_recs).get(kind) if repo_recs is not None else cal_all
-    p = _apply_caps(p, cal, cal_all if repo_recs is not None else None, why)
+    cal = calibrate(repo_recs, verdicts=recs).get(kind) if repo_recs is not None else calibrate(recs).get(kind)
+    out_cal = cal if (repo_recs is None or (cal or {}).get("outcome_n", 0) >= MIN_OUTCOMES) else calibrate(recs).get(kind)
+    p = _apply_caps(p, cal, out_cal, why)
     r = risk(options[i])
     promo = _promo_match(kind, repo, r, s)
     opted = kind in s["auto"] and kind not in GATES
@@ -922,9 +940,9 @@ def propose(kind, text, recs=None, s=None, full_send=None, *, ws=None, step=None
         why.append(f"full send: answered on {full_send}")
     elif promoted and t == 1 and promo:
         why.append(f"promoted: {kind} in {promo['repo']} ({promo['risk']} risk)")
-    elif r != "low":
+    elif r != "low" and not promoted:
         why.append(f"{options[i]!r} is {r} risk: {'always asked' if r == 'high' else 'never answered for you'}")
-    elif p >= T1 and not opted:
+    elif p >= T1 and not opted and not promoted:
         why.append(f"{kind} isn't opted in to auto answers")
     prob = round(p, 3) if decisions.band(round(p, 3)) == decisions.band(p) else math.floor(p * 1000) / 1000  # 0.9496 is no 0.95
     return {"kind": kind, "choice": options[i], "index": i, "prob": prob, "tier": t, "risk": r,
@@ -1245,6 +1263,21 @@ def deadline_kinds(s=None):
     return [{"kind": k, "eligible": deadline_eligible(k), "opted": deadline_eligible(k) and k in opted} for k in ordered]
 
 
+def _is_open_safe(r):
+    """Open check that tolerates partial/hand-edited decision dicts without KeyError."""
+    return isinstance(r, dict) and r.get("answer") is None and not r.get("closed")
+
+
+def _promo_scope_key(obj):
+    """Extract normalized (slug(kind), repo.strip().lower()) from a dict, or None."""
+    if not isinstance(obj, dict):
+        return None
+    k, repo = obj.get("kind"), obj.get("repo")
+    pk = decisions.slug(k) if isinstance(k, str) and k else ""
+    pr = repo.strip().lower() if isinstance(repo, str) and repo.strip() else ""
+    return (pk, pr) if pk and pr else None
+
+
 def _promo_sort_key(r, idx):
     ts = decisions._num(r.get("answered"))
     if ts is None:
@@ -1252,30 +1285,32 @@ def _promo_sort_key(r, idx):
     return (ts if ts is not None else 0.0, idx)
 
 
-def _promo_blocked_scopes(recs, audit_entries, now):
+def _recent_known_outcomes(recs):
+    """Chronologically newest DEMOTE_WINDOW known-outcome decisions from `recs` (list of (sort_key, rec))."""
+    known = [(_promo_sort_key(r, idx), r) for idx, r in enumerate(recs)
+             if isinstance(r, dict) and r.get("answer") is not None
+             and isinstance(r.get("outcome"), str) and r["outcome"] in decisions.KNOWN_OUTCOMES]
+    return sorted(known, key=lambda x: x[0])[-DEMOTE_WINDOW:]
+
+
+def _promo_blocked_scopes(valid_recs, audit_entries, now):
     """(kind, repo.lower()) pairs that already have an open promotion ping or hit the 7-day cooldown."""
     blocked: set[tuple[str, str]] = set()
-    for r in recs:
-        if r.get("kind") != "promotion" or not isinstance(r.get("promotion"), dict):
+    for r in valid_recs:
+        if r.get("kind") != "promotion" or not (scope := _promo_scope_key(r.get("promotion"))):
             continue
-        p = r["promotion"]
-        pk = decisions.slug(p.get("kind") or "") if isinstance(p.get("kind"), str) else ""
-        p_repo = p.get("repo")
-        pr = p_repo.strip().lower() if isinstance(p_repo, str) and p_repo.strip() else ""
-        if not (pk and pr):
-            continue
-        ts = decisions._num(r.get("ts")) or 0.0
-        if decisions.is_open(r) or now - ts < PROMOTE_COOLDOWN:
-            blocked.add((pk, pr))
+        times = [t for t in (decisions._num(r.get("ts")), decisions._num(r.get("answered")), decisions._num(r.get("closed_ts"))) if t is not None]
+        last_ts = max(times, default=0.0)
+        if _is_open_safe(r) or now - last_ts < PROMOTE_COOLDOWN:
+            blocked.add(scope)
     for e in audit_entries:
-        if not isinstance(e, dict) or e.get("act") != "demote":
+        if not isinstance(e, dict) or e.get("act") not in ("demote", "promote_defer"):
             continue
-        dk = decisions.slug(e.get("kind") or "") if isinstance(e.get("kind"), str) else ""
-        d_repo = e.get("repo")
-        dr = d_repo.strip().lower() if isinstance(d_repo, str) and d_repo.strip() else ""
+        if not (scope := _promo_scope_key(e)):
+            continue
         ts = decisions._num(e.get("ts")) or 0.0
-        if dk and dr and now - ts < PROMOTE_COOLDOWN:
-            blocked.add((dk, dr))
+        if now - ts < PROMOTE_COOLDOWN:
+            blocked.add(scope)
     return blocked
 
 
@@ -1291,12 +1326,22 @@ def _promo_choice_risk(r, prop):
     return risk(choice_text) if isinstance(choice_text, str) and choice_text.strip() else "medium"
 
 
+def _promo_outcome_risk(r, prop):
+    """Risk level of a carried-out decision for scoping outcome evidence ('low', 'medium', or 'high')."""
+    if prop is not None:
+        return _promo_choice_risk(r, prop)
+    if HIGH_RE.search(str(r.get("question") or "")):
+        return "high"
+    ans = r.get("answer")
+    return risk(ans) if isinstance(ans, str) and ans.strip() else "medium"
+
+
 def _eval_promo_group(kind, repo, group_recs, by_id, reasked, s):
-    """Evaluate one (kind, repo) group for promotion eligibility (agreement + outcome evidence). None if ineligible."""
-    agree_n = agree_right = auto_out_n = auto_out_good = 0
-    agreed_risks: set[str] = set()
-    known: list[tuple[tuple[float, int], dict[str, Any]]] = []
-    for idx, r in enumerate(group_recs):
+    """Evaluate one (kind, repo) group per risk level (medium then low) for promotion eligibility. None if ineligible."""
+    agree: dict[str, list[int]] = {"low": [0, 0], "medium": [0, 0]}
+    auto_out: dict[str, list[int]] = {"low": [0, 0], "medium": [0, 0]}
+    known_by_risk: dict[str, list[dict[str, Any]]] = {"low": [], "medium": []}
+    for r in group_recs:
         prop = r.get("proposal") if isinstance(r.get("proposal"), dict) else None
         rid = r.get("id") if isinstance(r.get("id"), str) else None
         prob = decisions._num(prop.get("prob")) if prop else None
@@ -1305,36 +1350,41 @@ def _eval_promo_group(kind, repo, group_recs, by_id, reasked, s):
         if (prop and bname == "auto" and verdict is not None and verdict.get("answer") is not None
                 and isinstance(prop.get("index"), int) and not isinstance(prop["index"], bool)):
             c_risk = _promo_choice_risk(r, prop)
-            if c_risk != "high":
-                agree_n += 1
-                if verdict.get("choice") == prop["index"]:
-                    agree_right += 1
-                    agreed_risks.add(c_risk)
+            if c_risk in PROMOTE_RISKS:
+                agree[c_risk][0] += 1
+                agree[c_risk][1] += int(verdict.get("choice") == prop["index"])
         out_val = r.get("outcome")
         if isinstance(out_val, str) and out_val in decisions.KNOWN_OUTCOMES:
-            known.append((_promo_sort_key(r, idx), r))
-            if bname == "auto":
-                auto_out_n += 1
-                auto_out_good += int(out_val in decisions.GOOD_OUTCOMES)
-    if agree_n < GRADUATE or agree_right / agree_n < PROMOTE_BAR or not agreed_risks:
+            o_risk = _promo_outcome_risk(r, prop)
+            if o_risk in PROMOTE_RISKS:
+                known_by_risk[o_risk].append(r)
+                if bname == "auto":
+                    auto_out[o_risk][0] += 1
+                    auto_out[o_risk][1] += int(out_val in decisions.GOOD_OUTCOMES)
+    all_recent = [r for _, r in _recent_known_outcomes(group_recs)]
+    if len(all_recent) >= DEMOTE_WINDOW and sum(1 for r in all_recent if r["outcome"] in decisions.GOOD_OUTCOMES) / len(all_recent) < PROMOTE_BAR:
         return None
-    promo_risk = "medium" if "medium" in agreed_risks else "low"
-    if _promo_covers(kind, repo, promo_risk, s) or len(known) < MIN_OUTCOMES:
-        return None
-    outcome_n = len(known)
-    outcome_good = sum(1 for _, r in known if r["outcome"] in decisions.GOOD_OUTCOMES)
-    if outcome_good / outcome_n < PROMOTE_BAR:
-        return None
-    if auto_out_n >= MIN_OUTCOMES and auto_out_good / auto_out_n < PROMOTE_BAR:
-        return None
-    recent = [r for _, r in sorted(known, key=lambda x: x[0])[-DEMOTE_WINDOW:]]
-    if sum(1 for r in recent if r["outcome"] in decisions.GOOD_OUTCOMES) / len(recent) < PROMOTE_BAR:
-        return None
-    return {
-        "kind": kind, "repo": repo, "risk": promo_risk,
-        "agree_n": agree_n, "agree_right": agree_right, "agree_rate": round(agree_right / agree_n, 3),
-        "outcome_n": outcome_n, "outcome_good": outcome_good, "outcome_rate": round(outcome_good / outcome_n, 3),
-    }
+    for promo_risk in ("medium", "low"):
+        a_n, a_right = agree[promo_risk]
+        if a_n < GRADUATE or a_right / a_n < PROMOTE_BAR or _promo_covers(kind, repo, promo_risk, s):
+            continue
+        r_known = known_by_risk[promo_risk]
+        if len(r_known) < MIN_OUTCOMES:
+            continue
+        o_n = len(r_known)
+        o_good = sum(1 for r in r_known if r["outcome"] in decisions.GOOD_OUTCOMES)
+        ao_n, ao_good = auto_out[promo_risk]
+        if o_good / o_n < PROMOTE_BAR or (ao_n >= MIN_OUTCOMES and ao_good / ao_n < PROMOTE_BAR):
+            continue
+        r_recent = [r for _, r in _recent_known_outcomes(r_known)]
+        if sum(1 for r in r_recent if r["outcome"] in decisions.GOOD_OUTCOMES) / len(r_recent) < PROMOTE_BAR:
+            continue
+        return {
+            "kind": kind, "repo": repo, "risk": promo_risk,
+            "agree_n": a_n, "agree_right": a_right, "agree_rate": round(a_right / a_n, 3),
+            "outcome_n": o_n, "outcome_good": o_good, "outcome_rate": round(o_good / o_n, 3),
+        }
+    return None
 
 
 def promotion_candidates(recs=None, s=None, now=None):
@@ -1347,8 +1397,8 @@ def promotion_candidates(recs=None, s=None, now=None):
     reasked = {e["record"]: e.get("reasked_record") for e in audit_entries
                if isinstance(e, dict) and e.get("undone") and isinstance(e.get("record"), str)
                and isinstance(e.get("reasked_record"), str | type(None))}
-    blocked = _promo_blocked_scopes(recs, audit_entries, now_ts)
     valid_recs = [r for r in recs if isinstance(r, dict)]
+    blocked = _promo_blocked_scopes(valid_recs, audit_entries, now_ts)
     by_id = {r["id"]: r for r in valid_recs if isinstance(r.get("id"), str) and r["id"]}
     groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
     display_repo: dict[tuple[str, str], str] = {}
@@ -1392,24 +1442,38 @@ def demotion_text(kind, repo, risk_, good, n):
 
 
 def propose_promotions(recs=None, s=None, ping=None, now=None):
-    """Send at most one desk item per eligible kind x repo (weekly cooldown). Returns the proposed candidates."""
-    cands = promotion_candidates(recs=recs, s=s, now=now)
-    if not cands:
-        return []
-    if ping is None:
-        import greenlight  # noqa: PLC0415 - lazy import: greenlight reads config on load
-        ping = greenlight.ping
-    sent: list[dict[str, Any]] = []
-    for c in cands:
-        meta = {"promotion": {k: c[k] for k in ("kind", "repo", "risk", "agree_n", "agree_right", "outcome_n", "outcome_good")}}
-        res = ping(promotion_text(c), key=f"@promote:{c['kind']}:{c['repo']}", ws=(), kind="promotion", ask=True, dedupe=False, meta=meta)
-        if res:
-            sent.append(c | ({"record": res["asked"]} if isinstance(res, dict) and res.get("asked") else {}))
-    return sent
+    """Send at most one desk item per eligible kind x repo (weekly cooldown), serialized under promotions_lock."""
+    with promotions_lock():
+        cands = promotion_candidates(recs=recs, s=s, now=now)
+        if not cands:
+            return []
+        if ping is None:
+            import greenlight  # noqa: PLC0415 - lazy import: greenlight reads config on load
+            ping = greenlight.ping
+        sent: list[dict[str, Any]] = []
+        for c in cands:
+            meta = {"promotion": {k: c[k] for k in ("kind", "repo", "risk", "agree_n", "agree_right", "outcome_n", "outcome_good")}}
+            res = ping(promotion_text(c), key=f"@promote:{c['kind']}:{c['repo']}", ws=(), kind="promotion",
+                       ask=True, dedupe=False, meta=meta, infer_ws=False)
+            if res:
+                sent.append(c | ({"record": res["asked"]} if isinstance(res, dict) and res.get("asked") else {}))
+        return sent
+
+
+def _settings_for_promo_edit(field):
+    """autonomy.json as written, keeping every key; ValueError when unreadable or `field` isn't a list."""
+    raw = _settings_for_edit()
+    if not isinstance(raw.get(field, []), list):
+        raise ValueError(f"autonomy.json {field} isn't a list; fix it by hand first")
+    return raw
+
+
+def _matches_promo_entry(e, slug, repo_l):
+    return _promo_valid(e) and decisions.slug(e["kind"]) == slug and e["repo"].strip().lower() == repo_l
 
 
 def approve_promotion(kind, repo, risk_, now=None, record_id=None):
-    """Persist an approved (kind, repo, risk) promotion to autonomy.json under settings_lock."""
+    """Persist an approved (kind, repo, risk) promotion to autonomy.json under settings_lock, preserving untouched entries."""
     slug = decisions.slug(kind or "")
     if slug not in KINDS or slug in GATES:
         raise ValueError(f"promotion kind {kind!r} is not eligible")
@@ -1417,65 +1481,82 @@ def approve_promotion(kind, repo, risk_, now=None, record_id=None):
         raise ValueError("promotion repo must be a non-empty string")
     if risk_ not in PROMOTE_RISKS:
         raise ValueError(f"promotion risk must be one of {', '.join(PROMOTE_RISKS)}")
-    clean_repo = repo.strip()
-    entry: dict[str, Any] = {"kind": slug, "repo": clean_repo, "risk": risk_, "approved_at": int(time.time() if now is None else now)}
+    clean_repo, repo_l = repo.strip(), repo.strip().lower()
+    now_ts = int(time.time() if now is None else now)
+    entry: dict[str, Any] = {"kind": slug, "repo": clean_repo, "risk": risk_, "approved_at": now_ts}
     with settings_lock():
-        raw = _settings_for_edit()
-        cur = [e for e in _live_promotions(raw.get("promotions")) if not (e["kind"] == slug and e["repo"].lower() == clean_repo.lower())]
+        raw = _settings_for_promo_edit("promotions")
+        cur = [e for e in raw.get("promotions", []) if not _matches_promo_entry(e, slug, repo_l)]
         cur.append(entry)
         raw["promotions"] = cur
         if isinstance(raw.get("never_promote"), list):
-            raw["never_promote"] = [k for k in _clean_never_promote(raw["never_promote"]) if k != slug]
+            raw["never_promote"] = [k for k in raw["never_promote"] if not (isinstance(k, str) and decisions.slug(k) == slug)]
         save_settings(raw)
-    audit({"act": "promote", "kind": slug, "repo": clean_repo, "risk": risk_} | ({"record": record_id} if record_id else {}))
+    audit({"act": "promote", "kind": slug, "repo": clean_repo, "risk": risk_}
+          | ({"ts": now_ts} if now is not None else {}) | ({"record": record_id} if record_id else {}))
     diag.event("guard", guard="promotion", did="approved", ping_kind=slug, repo_h=diag.h(clean_repo))
     return entry
 
 
-def never_promote(kind, repo=None, record_id=None):
-    """Remember 'never for this kind' in autonomy.json['never_promote'] under settings_lock."""
+def never_promote(kind, repo=None, record_id=None, now=None):
+    """Remember 'never for this kind' in autonomy.json['never_promote'] under settings_lock, preserving untouched entries."""
     slug = decisions.slug(kind or "")
     if slug not in KINDS or slug in GATES:
         raise ValueError(f"promotion kind {kind!r} is not eligible")
     with settings_lock():
-        raw = _settings_for_edit()
-        never = sorted(set(_clean_never_promote(raw.get("never_promote"))) | {slug})
-        raw["never_promote"] = never
+        raw = _settings_for_promo_edit("never_promote")
+        cur = list(raw.get("never_promote", []))
+        if not any(isinstance(k, str) and decisions.slug(k) == slug for k in cur):
+            cur.append(slug)
+        raw["never_promote"] = sorted(cur) if all(isinstance(k, str) for k in cur) else cur
         save_settings(raw)
     clean_repo = repo.strip() if isinstance(repo, str) and repo.strip() else None
-    audit({"act": "promote_never", "kind": slug} | ({"repo": clean_repo} if clean_repo else {})
+    audit({"act": "promote_never", "kind": slug}
+          | ({"ts": int(now)} if now is not None else {}) | ({"repo": clean_repo} if clean_repo else {})
           | ({"record": record_id} if record_id else {}))
     diag.event("guard", guard="promotion", did="never", ping_kind=slug,
                **({"repo_h": diag.h(clean_repo)} if clean_repo else {}))
-    return never
+    return _clean_never_promote(raw["never_promote"])
 
 
-def demote_promotion(kind, repo, good=None, n=None):
-    """Remove a promoted (kind, repo) from autonomy.json['promotions'] under settings_lock. Returns the removed entry or None."""
+def _demote_and_audit(kind, repo, good=None, n=None, now=None, notified=None):
+    """Remove a promoted (kind, repo) from autonomy.json and log audit + diag. Returns (removed, audit_entry) or (None, None)."""
     slug = decisions.slug(kind or "")
     if not slug or not isinstance(repo, str) or not repo.strip():
-        return None
+        return None, None
     repo_l = repo.strip().lower()
     removed = None
     with settings_lock():
-        raw = _settings_for_edit()
-        kept: list[dict[str, Any]] = []
-        for e in _live_promotions(raw.get("promotions")):
-            if e["kind"] == slug and e["repo"].lower() == repo_l and removed is None:
-                removed = e
+        raw = _settings_for_promo_edit("promotions")
+        kept: list[Any] = []
+        for e in raw.get("promotions", []):
+            if _matches_promo_entry(e, slug, repo_l):
+                if removed is None:
+                    removed = {"kind": slug, "repo": e["repo"].strip(), "risk": e["risk"]}
             else:
                 kept.append(e)
         if removed is None:
-            return None
+            return None, None
         raw["promotions"] = kept
         save_settings(raw)
     ev: dict[str, Any] = {"act": "demote", "kind": slug, "repo": removed["repo"], "risk": removed["risk"]}
-    if isinstance(good, int) and isinstance(n, int) and n > 0:
+    if now is not None:
+        ev["ts"] = int(now)
+    if notified is not None:
+        ev["notified"] = bool(notified)
+    good_ok = isinstance(good, int) and not isinstance(good, bool)
+    n_ok = isinstance(n, int) and not isinstance(n, bool) and n > 0
+    if good_ok and n_ok:
         ev |= {"outcome_good": good, "outcome_n": n, "outcome_rate": round(good / n, 3)}
-    audit(ev)
+    entry = audit(ev)
     diag.event("guard", guard="promotion", did="demoted", ping_kind=slug, repo_h=diag.h(removed["repo"]),
-               **({"n": n} if isinstance(n, int) else {}))
-    return removed
+               **({"n": n} if n_ok else {}))
+    return removed, entry
+
+
+def demote_promotion(kind, repo, good=None, n=None, now=None):
+    """Remove a promoted (kind, repo) from autonomy.json['promotions'] under settings_lock. Returns the removed entry or None."""
+    return _demote_and_audit(kind, repo, good=good, n=n, now=now)[0]
 
 
 def close_open_promotions(kind, exclude_id=None, resolve=None):
@@ -1483,17 +1564,14 @@ def close_open_promotions(kind, exclude_id=None, resolve=None):
     slug = decisions.slug(kind or "")
     if not slug:
         return 0
-    keys = [r["key"] for r in decisions.load() if r.get("kind") == "promotion" and decisions.is_open(r)
+    keys = [r["key"] for r in decisions.load() if _is_open_safe(r) and r.get("kind") == "promotion"
             and r.get("id") != exclude_id and isinstance(r.get("promotion"), dict)
             and decisions.slug(r["promotion"].get("kind") or "") == slug and isinstance(r.get("key"), str) and r["key"]]
     if not keys:
         return 0
     if resolve is None:
-        try:
-            import greenlight  # noqa: PLC0415
-            resolve = greenlight.resolve
-        except Exception:  # noqa: BLE001
-            resolve = decisions.resolve
+        import greenlight  # noqa: PLC0415
+        resolve = greenlight.resolve
     for k in dict.fromkeys(keys):
         resolve(k, f"never promote {slug}")
     return len(keys)
@@ -1534,84 +1612,109 @@ def apply_promotion_choice(meta, choice_idx, *, rec_kind="promotion", record_id=
             approve_promotion(kind, repo, meta["risk"], now=now, record_id=record_id)
             return said, None
         if choice_idx == 1:
-            audit({"act": "promote_defer", "kind": decisions.slug(kind), "repo": repo.strip(), "risk": meta["risk"]}
-                  | ({"record": record_id} if record_id else {}))
+            risk_ = meta.get("risk")
+            audit({"act": "promote_defer", "kind": decisions.slug(kind), "repo": repo.strip()}
+                  | ({"risk": risk_} if risk_ in PROMOTE_RISKS else {})
+                  | ({"ts": int(now)} if now is not None else {}) | ({"record": record_id} if record_id else {}))
             return said, None
-        never_promote(kind, repo=repo, record_id=record_id)
+        never_promote(kind, repo=repo, record_id=record_id, now=now)
         return said, decisions.slug(kind)
     if choice_idx == 1:
-        never_promote(kind, repo=repo, record_id=record_id)
+        never_promote(kind, repo=repo, record_id=record_id, now=now)
         return said, decisions.slug(kind)
     return said, None
 
 
 def apply_promotion_answers(resolve=None, now=None):
-    """Idempotently apply any answered promotion/demotion records not yet marked did='done'."""
+    """Idempotently apply any answered promotion/demotion records not yet marked did='done', one transaction per record."""
     now_ts = int(time.time() if now is None else now)
+    pending_ids = [r["id"] for r in decisions.load() if isinstance(r, dict) and isinstance(r.get("id"), str) and r["id"]
+                   and r.get("kind") in ("promotion", "demotion") and r.get("answer") is not None and not r.get("did")
+                   and not r.get("closed")]
     applied: list[str] = []
     close_kinds: list[tuple[str, str]] = []
-    with decisions.book() as recs:
-        for r in recs:
-            rk = r.get("kind")
-            if rk not in ("promotion", "demotion") or r.get("answer") is None or r.get("did"):
+    for rid in pending_ids:
+        with decisions.book() as recs:
+            r = next((x for x in recs if isinstance(x, dict) and x.get("id") == rid), None)
+            if not r or r.get("answer") is None or r.get("did") or r.get("closed"):
                 continue
-            meta = r.get(rk)
-            c = r.get("choice")
+            rk, c = r.get("kind"), r.get("choice")
+            meta = r.get(rk) if rk in ("promotion", "demotion") else None
             if not isinstance(meta, dict) or not isinstance(c, int) or isinstance(c, bool):
                 continue
-            said, never_kind = apply_promotion_choice(meta, c, rec_kind=rk, record_id=r.get("id"), now=now_ts)
+            said, never_kind = apply_promotion_choice(meta, c, rec_kind=rk, record_id=rid, now=now_ts)
             if said is None:
                 continue
             r["did"], r["did_at"] = "done", now_ts
             applied.append(said)
             if never_kind:
-                close_kinds.append((never_kind, r.get("id") or ""))
+                close_kinds.append((never_kind, rid))
     for kind, rid in close_kinds:
         close_open_promotions(kind, exclude_id=rid, resolve=resolve)
     return applied
 
 
+def _send_demotion_notice(ev, ping):
+    """Deliver a demotion notice for audit entry `ev` and mark `notified=True` on success. Returns info dict."""
+    kind, repo, risk_ = ev["kind"], ev["repo"], ev.get("risk") or "low"
+    good, n = ev.get("outcome_good") or 0, ev.get("outcome_n") or DEMOTE_WINDOW
+    ts = int(decisions._num(ev.get("ts")) or time.time())
+    if ping is None:
+        import greenlight  # noqa: PLC0415
+        ping = greenlight.ping
+    meta = {"demotion": {"kind": kind, "repo": repo, "risk": risk_, "outcome_good": good, "outcome_n": n}}
+    res = ping(demotion_text(kind, repo, risk_, good, n), key=f"@demote:{kind}:{repo}:{ts}",
+               ws=(), kind="demotion", ask=True, dedupe=False, meta=meta, infer_ws=False)
+    info: dict[str, Any] = {"kind": kind, "repo": repo, "risk": risk_, "outcome_good": good, "outcome_n": n,
+                            "outcome_rate": round(good / n, 3) if n else 0.0}
+    if res:
+        rec_id = res.get("asked") if isinstance(res, dict) else None
+        amend_audit(ev["id"], notified=True, **({"record": rec_id} if rec_id else {}))
+        if rec_id:
+            info["record"] = rec_id
+    return info
+
+
 def check_demotions(recs=None, s=None, ping=None, now=None):
-    """Demote any promoted (kind, repo) whose outcome rate over the last DEMOTE_WINDOW known decisions dropped below PROMOTE_BAR."""
-    recs = decisions.load() if recs is None else recs
-    s = settings() if s is None else s
-    promos = _live_promotions(s.get("promotions"))
-    if not promos:
-        return []
-    now_ts = int(time.time() if now is None else now)
-    valid_recs = [r for r in recs if isinstance(r, dict)]
-    demoted: list[dict[str, Any]] = []
-    for entry in promos:
-        kind, repo, risk_ = entry["kind"], entry["repo"], entry["risk"]
-        repo_l = repo.lower()
-        known = [(_promo_sort_key(r, idx), r) for idx, r in enumerate(valid_recs)
-                 if r.get("kind") == kind and isinstance(r.get("repo"), str) and r["repo"].strip().lower() == repo_l
-                 and r.get("answer") is not None and isinstance(r.get("outcome"), str) and r["outcome"] in decisions.KNOWN_OUTCOMES]
-        if len(known) < DEMOTE_WINDOW:
-            continue
-        window = [r for _, r in sorted(known, key=lambda x: x[0])[-DEMOTE_WINDOW:]]
-        good = sum(1 for r in window if r["outcome"] in decisions.GOOD_OUTCOMES)
-        if good / len(window) >= PROMOTE_BAR:
-            continue
-        if not demote_promotion(kind, repo, good=good, n=len(window)):
-            continue
-        if ping is None:
-            import greenlight  # noqa: PLC0415
-            ping = greenlight.ping
-        meta = {"demotion": {"kind": kind, "repo": repo, "risk": risk_, "outcome_good": good, "outcome_n": len(window)}}
-        res = ping(demotion_text(kind, repo, risk_, good, len(window)), key=f"@demote:{kind}:{repo}:{now_ts}",
-                   ws=(), kind="demotion", ask=True, dedupe=False, meta=meta)
-        info: dict[str, Any] = {"kind": kind, "repo": repo, "risk": risk_, "outcome_good": good, "outcome_n": len(window),
-                                "outcome_rate": round(good / len(window), 3)}
-        if isinstance(res, dict) and res.get("asked"):
-            info["record"] = res["asked"]
-        demoted.append(info)
-    return demoted
+    """Demote any promoted (kind, repo) whose last DEMOTE_WINDOW known outcomes dropped below PROMOTE_BAR,
+    requiring at least one post-approval outcome when approved_at is set, and retrying unnotified demotions."""
+    with promotions_lock():
+        demoted: list[dict[str, Any]] = [
+            _send_demotion_notice(ev, ping) for ev in audit_log()
+            if isinstance(ev, dict) and ev.get("act") == "demote" and ev.get("notified") is False and ev.get("id")
+        ]
+        cur_recs = decisions.load() if recs is None else recs
+        cur_s = settings() if s is None else s
+        promos = _live_promotions(cur_s.get("promotions"))
+        if not promos:
+            return demoted
+        now_ts = int(time.time() if now is None else now)
+        valid_recs = [r for r in cur_recs if isinstance(r, dict)]
+        for entry in promos:
+            kind, repo = entry["kind"], entry["repo"]
+            repo_l = repo.lower()
+            matched = [r for r in valid_recs if r.get("kind") == kind and isinstance(r.get("repo"), str)
+                       and r["repo"].strip().lower() == repo_l]
+            window = _recent_known_outcomes(matched)
+            if len(window) < DEMOTE_WINDOW:
+                continue
+            approved_at = entry.get("approved_at")
+            if isinstance(approved_at, int) and not any(key[0] >= approved_at for key, _ in window):
+                continue
+            good = sum(1 for _, r in window if r["outcome"] in decisions.GOOD_OUTCOMES)
+            if good / len(window) >= PROMOTE_BAR:
+                continue
+            removed, ev = _demote_and_audit(kind, repo, good=good, n=len(window), now=now_ts, notified=False)
+            if removed and ev:
+                demoted.append(_send_demotion_notice(ev, ping))
+        return demoted
 
 
 def run_promotions(ping=None, resolve=None, now=None):
-    """Run one promotions cycle: apply pending answers, check demotions, propose weekly promotion cases."""
+    """Run one promotions cycle: apply pending answers, close orphaned never-promote items, check demotions, propose cases."""
     applied = apply_promotion_answers(resolve=resolve, now=now)
+    for kind in settings().get("never_promote") or ():
+        close_open_promotions(kind, resolve=resolve)
     demoted = check_demotions(ping=ping, now=now)
     proposed = propose_promotions(ping=ping, now=now)
     return {"applied": applied, "demoted": demoted, "proposed": proposed}
@@ -1797,7 +1900,8 @@ def _format_audit_what(e):
     if act_name == "promote_never":
         return f"never promote {e.get('kind')}"
     if act_name == "demote":
-        return f"demoted {e.get('kind')} in {e.get('repo')} ({e.get('outcome_good')}/{e.get('outcome_n')} ok)"
+        stats = f" ({e['outcome_good']}/{e['outcome_n']} ok)" if e.get("outcome_good") is not None and e.get("outcome_n") is not None else ""
+        return f"demoted {e.get('kind')} in {e.get('repo')}{stats}"
     if e.get("why") == "loop":
         return f"held {e.get('kind')}: loop ({e.get('count')} >= {e.get('limit')} on {e.get('step') or '?'})"
     return f"held {e.get('kind')}: score {e.get('score')} < {e.get('threshold')}"

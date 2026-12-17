@@ -595,7 +595,10 @@ def _apply_promotion_reply(r, answer, via):
     import autonomy  # noqa: PLC0415
     if r["answer"] is not None and r.get("did") == "done":
         said = autonomy.promotion_said(rk, r[rk], c)
-        return (said, None) if said is not None else None
+        if said is None:
+            return None
+        never_kind = slug(r[rk]["kind"]) if (rk == "promotion" and c == 2) or (rk == "demotion" and c == 1) else None
+        return said, never_kind
     said, never_kind = autonomy.apply_promotion_choice(r[rk], c, rec_kind=rk, record_id=r.get("id"))
     if said is None:
         return None
@@ -603,6 +606,15 @@ def _apply_promotion_reply(r, answer, via):
         settle(r, answer, via, now=False)
     r["did"], r["did_at"] = "done", int(time.time())
     return said, never_kind
+
+
+def _finish_promotion(promo_done):
+    """Post-lock cleanup after a promotion/demotion option pick: close sibling open promotions if 'never' was picked."""
+    rid, said, never_kind = promo_done
+    if never_kind:
+        import autonomy  # noqa: PLC0415
+        autonomy.close_open_promotions(never_kind, exclude_id=rid)
+    return rid, said
 
 
 def deliver(message):
@@ -644,10 +656,8 @@ def deliver(message):
     if claimed_review is not None:
         return _deliver_fleet_review(*claimed_review)
     if promo_done is not None:
-        if promo_done[2]:
-            import autonomy  # noqa: PLC0415
-            autonomy.close_open_promotions(promo_done[2], exclude_id=promo_done[0])
-        return {"did": "tick", "id": promo_done[0], "said": promo_done[1], "agent": False}
+        rid, said = _finish_promotion(promo_done)
+        return {"did": "tick", "id": rid, "said": said, "agent": False}
     if not tick:
         return {"did": "chief", "id": r["id"]}
     with contextlib.suppress(Exception):
@@ -678,10 +688,7 @@ def tick_answer(message):
             settle(hit[0], hit[1], via)
             act = asks.chosen(hit[0])
     if promo_done is not None:
-        if promo_done[2]:
-            import autonomy  # noqa: PLC0415
-            autonomy.close_open_promotions(promo_done[2], exclude_id=promo_done[0])
-        return promo_done[1]
+        return _finish_promotion(promo_done)[1]
     return _said(act)
 
 
@@ -706,7 +713,7 @@ def heard(message, chat=None):
                     return None
                 late = not is_open(hit[0])
                 settle(hit[0], hit[1], via)
-                if late and hit[0].get("acts"):  # closed before you answered: Chief weighs it, the tick never carries it out
+                if late and (hit[0].get("acts") or hit[0].get("kind") in ("promotion", "demotion")):  # closed before you answered: never carried out
                     hit[0]["did"] = "late"
                 return hit[0]
             m = REPLY_RE.fullmatch(message)  # asked before this record existed: keep the answer anyway
@@ -1411,16 +1418,18 @@ def _out_bucket():
     return {"outcome_n": 0, "outcome_good": 0}
 
 
-def calibrate(recs=None):
+def calibrate(recs=None, *, verdicts=None):
     """Empirical agreement and outcome rates of decisions per kind and P band:
     {kind: {n, right, acc, outcome_n, outcome_good, outcome_rate, bands: {auto|suggest|ask: {n, right, acc}},
     outcome_bands: {auto|suggest|ask: {outcome_n, outcome_good, outcome_rate}}}}.
-    Right: you picked the proposed option. Outcome rate: (advanced + merged) / known outcomes."""
+    Right: you picked the proposed option. Outcome rate: (advanced + merged) / known outcomes.
+    verdicts: optional wider record list for resolving undo re-ask records when `recs` is a filtered subset."""
     recs = load() if recs is None else recs
     reasked = {e["record"]: e.get("reasked_record") for e in _read_strict(STATE / "autonomy.jsonl")  # unreadable: raises
                if e.get("undone") and isinstance(e.get("record"), str) and isinstance(e.get("reasked_record"), str | type(None))}
     recs = [r for r in recs if isinstance(r, dict)]
-    by_id = {r["id"]: r for r in recs if isinstance(r.get("id"), str) and r["id"]}
+    lookup = recs if verdicts is None else [r for r in verdicts if isinstance(r, dict)]
+    by_id = {r["id"]: r for r in lookup if isinstance(r.get("id"), str) and r["id"]}
     out: dict[str, dict[str, Any]] = {}
     for r in recs:
         if r.get("answer") is None or not isinstance(r.get("kind"), str) or not r["kind"]:
