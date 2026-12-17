@@ -152,6 +152,13 @@ def test_mixed_risk_never_escalates_on_single_medium_agreement(promo_env):
     autonomy.approve_promotion("keep-draft", "acme/mixed", "low", now=NOW - 5 * DAY)
     assert autonomy.promotion_candidates(now=NOW) == []
 
+    # Rejected medium-risk proposals where the user actually carried out low-risk "keep draft" must NOT supply medium-risk outcomes
+    _seed_decisions("keep-draft", "acme/rejected-med", 15, options=KD_OPTS, choice_idx=0, agree=15, unscored=True,
+                    start_ts=NOW - 5 * DAY, id_prefix="rm-u")
+    _seed_decisions("keep-draft", "acme/rejected-med", 10, options=KD_OPTS, choice_idx=0, agree=0, good_outcomes=10,
+                    prob=0.55, start_ts=NOW - 20 * DAY, id_prefix="rm-d")
+    assert not any(c["repo"] == "acme/rejected-med" for c in autonomy.promotion_candidates(now=NOW))
+
 
 def test_human_gates_and_high_risk_never_proposed_or_promoted(promo_env):
     _seed_decisions("signoff", "acme/web", 20, options=["deployed", "not yet"], choice_idx=0, id_prefix="so")
@@ -373,11 +380,13 @@ def test_never_for_this_kind_persists_closes_siblings_and_rejects_late_reply(pro
     updated_b = next(r for r in decisions.load() if r["id"] == rec_b["id"])
     assert not decisions.is_open(updated_b) and "never promote keep-draft" in (updated_b.get("closed") or ""), updated_b
 
-    # A late reply to the already-closed sibling via heard() is marked did='late' and NEVER resurrects approval
+    # A late reply to the already-closed sibling via heard() is marked did='late' and NEVER resurrects approval (via apply or deliver)
     decisions.heard(_reply(rec_b["question"], "Approve (low risk)"))
     late_b = next(r for r in decisions.load() if r["id"] == rec_b["id"])
     assert late_b.get("did") == "late"
     assert autonomy.apply_promotion_answers() == []
+    stale_deliv = decisions.deliver(_reply(rec_b["question"], "Approve (low risk)"))
+    assert stale_deliv["did"] == "stale", stale_deliv
     assert autonomy.settings()["promotions"] == [] and autonomy.settings()["never_promote"] == ["keep-draft"]
 
     # Never proposed again (even after 30 days or in a brand-new repo), and excluded from autonomy.candidates()
@@ -430,11 +439,20 @@ def test_demotion_triggers_on_last_10_outcomes_notifies_next_round_and_recovers(
     assert ack["did"] == "tick" and ack["agent"] is False and "stays manual" in ack["said"], ack
     assert autonomy.settings()["never_promote"] == []
 
-    # Even if outcomes immediately recover (500 good decisions after NOW), 7-day demote cooldown blocks re-proposal until +7d!
+    # Even if outcomes immediately recover (120 good decisions after NOW), 7-day demote cooldown blocks re-proposal until +7d!
     _seed_decisions("keep-draft", "acme/alpha", 120, agree=120, good_outcomes=120, start_ts=NOW + 60, id_prefix="recov")
     assert autonomy.promotion_candidates(now=NOW + 6 * DAY) == []
     after_week = autonomy.promotion_candidates(now=NOW + 7 * DAY + 5)
     assert [(c["kind"], c["repo"]) for c in after_week] == [("keep-draft", "acme/alpha")], after_week
+
+    # Malformed unnotified demote audit entries never wedge check_demotions, and already-sent @demote keys never duplicate outbox
+    autonomy.audit({"act": "demote", "notified": False})
+    autonomy.audit({"act": "demote", "kind": "keep-draft", "repo": "acme/alpha", "outcome_good": "bad", "outcome_n": "bad",
+                    "ts": NOW, "notified": False})
+    before_outbox = len(_outbox(promo_env))
+    recovered_existing = autonomy.check_demotions(now=NOW)
+    assert len(recovered_existing) == 1 and len(_outbox(promo_env)) == before_outbox
+    assert all(e.get("notified") is not False for e in autonomy.audit_log() if e.get("repo") == "acme/alpha")
 
 
 def test_demotion_never_option_and_end_to_end_record_outcomes(promo_env):
@@ -564,10 +582,17 @@ def test_cross_repo_isolation_freeform_reply_and_malformed_json_safety(promo_env
     assert autonomy.propose("keep-draft", "Draft?\nOptions: mark ready | keep draft", repo="acme/good")["tier"] == 1
     assert autonomy.propose("keep-draft", "Draft?\nOptions: mark ready | keep draft", repo="acme/noisy")["tier"] != 1
 
-    # Partial/malformed records (missing risk on defer, missing answer/closed keys, non-dict entries) never crash
+    # Partial/malformed records (missing risk on defer, missing answer/closed keys, non-dict entries, unhashable scan rows) never crash
     assert autonomy.promotion_candidates(recs=["not-a-dict", {"kind": "promotion", "promotion": {"kind": "keep-draft", "repo": "acme/x"}}], now=NOW) == []
     said, close_k = autonomy.apply_promotion_choice({"kind": "keep-draft", "repo": "acme/x"}, 1, rec_kind="promotion")
     assert said and "manual for now" in said and close_k is None
+    (promo_env / "last.json").write_text(json.dumps({
+        "rows": [{"id": ["bad"], "name": {"bad": 1}, "project": "acme/x"},
+                 {"id": "ws-ok", "name": "ws-ok", "project": "acme/good", "mr": {}, "next": {"step": "ready", "owner": "me"}}],
+    }))
+    assert autonomy._resolve_repo("", "ws-ok: still a draft?") == "acme/good"
+    assert autonomy._resolve_repo(["ws-ok"], "") == "acme/good"
+    (promo_env / "last.json").unlink()
 
     # Per-record commit in apply_promotion_answers: record #1 commits even if record #2 fails on corrupt autonomy.json
     with decisions.book() as book:

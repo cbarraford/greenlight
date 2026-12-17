@@ -597,8 +597,9 @@ def _apply_promotion_reply(r, answer, via):
         said = autonomy.promotion_said(rk, r[rk], c)
         if said is None:
             return None
-        never_kind = slug(r[rk]["kind"]) if (rk == "promotion" and c == 2) or (rk == "demotion" and c == 1) else None
-        return said, never_kind
+        return said, autonomy.promotion_never_kind(rk, r[rk], c)
+    if r.get("did"):
+        return None
     said, never_kind = autonomy.apply_promotion_choice(r[rk], c, rec_kind=rk, record_id=r.get("id"))
     if said is None:
         return None
@@ -640,6 +641,8 @@ def deliver(message):
             return {"did": "stale", "why": why}
         if r["answer"] is None and r["closed"]:
             return {"did": "stale", "why": str(r["closed"]).removeprefix("resolved: ")}
+        if r.get("did") == "late":
+            return {"did": "stale", "why": "it was closed before you answered"}
         claimed_review, early = _claim_review_act(r, answer, via)
         if early is not None:
             return early
