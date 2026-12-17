@@ -141,7 +141,7 @@ function umConfirmBox(p, m){
   go.addEventListener("click", () => {
     if (UM.busy.has(m.key) || !UM.confirm || typeof UM.reset !== "function") return;
     const req = {provider: m.provider, subscription: m.subscription, host: m.host,
-      creditId: UM.confirm.creditId || "", idempotencyKey: UM.confirm.idempotencyKey};
+      creditId: reset.credit_id || "", idempotencyKey: umUuid()};
     UM.busy.add(m.key); UM.feedback.delete(m.key);
     if (UM.pop) { umFill(UM.pop); umPlace() }
     UM.reset(req);
@@ -182,7 +182,7 @@ function umRow(p, parent){
     btn.setAttribute("aria-label", `Reset usage for ${m.providerName} (${m.subLabel})`);
     btn.addEventListener("click", () => {
       UM.feedback.delete(m.key);
-      UM.confirm = {...m, creditId: p.reset.credit_id || "", idempotencyKey: umUuid()};
+      UM.confirm = {key: m.key};
       if (UM.pop) { umFill(UM.pop); umPlace(); UM.pop.querySelector(".ucancel-btn")?.focus() }
     });
     r.append(umEl("div", "uact", umEl("span", "uavail", availText), btn));
@@ -197,9 +197,9 @@ function umRow(p, parent){
   }
   return r;
 }
-function umPruneFeedback(onlyProvider){
+function umPruneFeedback(){
   for (const [k, fb] of UM.feedback) {
-    if (fb && fb.seen && (!onlyProvider || k.startsWith(`${onlyProvider}#`))) UM.feedback.delete(k);
+    if (fb && fb.seen) UM.feedback.delete(k);
   }
 }
 function umFill(pop){
@@ -211,12 +211,6 @@ function umFill(pop){
     if (!hit || !umCanReset(hit[0])) {
       if (hit) UM.feedback.set(UM.confirm.key, {tone: "warn", text: "Reset is no longer available for this subscription.", seen: false});
       UM.confirm = null;
-    } else {
-      const nextCredit = hit[0].reset.credit_id || "";
-      if (nextCredit !== UM.confirm.creditId) {
-        UM.confirm.creditId = nextCredit;
-        UM.confirm.idempotencyKey = umUuid();
-      }
     }
   }
   const ae = document.activeElement, focusCls = pop.contains(ae) ? (ae.classList.contains("ucancel-btn") ? ".ucancel-btn" : ae.classList.contains("uconfirm-btn") ? ".uconfirm-btn" : ae.classList.contains("ureset-btn") && ae.dataset.key ? `.ureset-btn[data-key="${CSS.escape(ae.dataset.key)}"]` : null) : null;
@@ -244,7 +238,7 @@ const umFind = id => [...document.querySelectorAll(".um")].find(x => x.dataset.i
 const umFocusId = f => f.contains(document.activeElement) && document.activeElement.classList.contains("um") ? document.activeElement.dataset.id : null;
 const umRestoreFocus = (f, id) => { if (id) [...f.querySelectorAll(".um")].find(x => x.dataset.id === id)?.focus({preventScroll: true}) };
 function umSync(){ document.querySelectorAll(".um").forEach(b => b.setAttribute("aria-expanded", String(!!UM.pop && UM.at === b.dataset.id))) }
-function umClose(){ if (!UM.pop) return; const prev = UM.at; UM.pop.remove(); UM.pop = null; UM.at = ""; UM.confirm = null; umPruneFeedback(prev); umSync() }
+function umClose(){ if (!UM.pop) return; UM.pop.remove(); UM.pop = null; UM.at = ""; UM.confirm = null; umPruneFeedback(); umSync() }
 function umPlace(){
   if (!UM.pop) return;
   const anchor = umFind(UM.at) || document.querySelector(".um");
@@ -258,7 +252,7 @@ function umPlace(){
 function umToggle(anchor){
   const id = anchor.dataset.id;
   if (UM.pop && UM.at === id) return umClose();
-  if (UM.pop) umPruneFeedback(UM.at);
+  if (UM.pop) umPruneFeedback();
   UM.at = id; UM.confirm = null;
   if (!UM.pop) {
     const pop = UM.pop = umEl("div", "umpop"); pop.id = "umpop"; pop.tabIndex = -1; pop.setAttribute("role", "dialog");

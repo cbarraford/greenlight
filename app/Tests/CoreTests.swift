@@ -3914,16 +3914,17 @@ func runGlanceOfflineUnitTests(check: (String, Bool) -> Void) {
           && resolveUsageHost(provider: "codex", explicit: nil, serverUsage: [["id": "codex", "state": "ok"]], localUsage: [["id": "codex", "state": "ok"]], primaryHost: "devbox", fallbackHost: "local") == "devbox")
     var resetGate = UsageResetGate()
     let kWork = resetGate.begin(host: "devbox", provider: "codex", subscription: "work")
-    check("usage reset gate: blocks concurrent reset for same (host, provider, subscription), allows siblings and re-entry after end",
-          kWork != nil
-          && resetGate.isActive(host: "devbox", provider: "codex", subscription: "work")
+    let kLocal = resetGate.begin(host: "", provider: "codex", subscription: "work")
+    check("usage reset gate: blocks concurrent reset for same (host, provider, subscription), normalizes local aliases, allows siblings",
+          kWork != nil && kLocal != nil
           && resetGate.begin(host: "devbox", provider: "codex", subscription: "work") == nil
-          && resetGate.begin(host: "devbox", provider: "codex", subscription: "personal") != nil
-          && resetGate.begin(host: "local", provider: "codex", subscription: "work") != nil)
+          && resetGate.begin(host: "local", provider: "codex", subscription: "work") == nil
+          && resetGate.begin(host: "devbox", provider: "codex", subscription: "personal") != nil)
     if let kWork { resetGate.end(kWork) }
+    if let kLocal { resetGate.end(kLocal) }
     check("usage reset gate: releases key on end",
-          !resetGate.isActive(host: "devbox", provider: "codex", subscription: "work")
-          && resetGate.begin(host: "devbox", provider: "codex", subscription: "work") != nil)
+          resetGate.begin(host: "devbox", provider: "codex", subscription: "work") != nil
+          && resetGate.begin(host: "local", provider: "codex", subscription: "work") != nil)
     check("usage reset validation: accepts safe provider/subscription/reset tokens and rejects shell metacharacters",
           isValidUsageToken("codex") && isValidUsageToken("work_1-a") && !isValidUsageToken("../bad") && !isValidUsageToken("")
           && isValidResetToken("cred_123:abc-456.7") && !isValidResetToken("bad;rm -rf /") && !isValidResetToken(""))

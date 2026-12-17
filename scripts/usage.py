@@ -56,8 +56,8 @@ from greenlight import CONFIG, DEFAULT_AGENTS, STATE
 TTL, RATE_WAIT, KEYCHAIN_WAIT, TIMEOUT, RESET_TIMEOUT = 60, 300, 6 * 3600, 8, 20
 _CODEX_RPC_MAX_BUF = 4 * 1024 * 1024
 _SAFE_TOKEN_RE = re.compile(r"[A-Za-z0-9_.:-]{1,256}\Z")
-_HTTP_CLIENT_ERR_RE = re.compile(r"\b(?:400|401|403|404|409|422)\b")
-_HTTP_SERVER_ERR_RE = re.compile(r"\b(?:500|502|503|504)\b")
+_HTTP_CLIENT_ERR_RE = re.compile(r"(?:http|status)[\s:/=-]*(?:400|401|403|404|409|422)\b")
+_HTTP_SERVER_ERR_RE = re.compile(r"(?:http|status)[\s:/=-]*(?:500|502|503|504)\b")
 NAMES = {"claude": "Claude", "codex": "Codex", "opencode": "OpenCode", "pi": "Pi", "agy": "Antigravity", "gemini": "Gemini"}
 CLAUDE_URL = "https://api.anthropic.com/api/oauth/usage"
 CODEX_URL = "https://chatgpt.com/backend-api/wham/usage"

@@ -324,7 +324,7 @@ struct UsageResetGate {
     private var inFlight = Set<String>()
 
     static func key(host: String, provider: String, subscription: String) -> String {
-        "\(host):\(provider)#\(subscription)"
+        "\(hostNorm(host)):\(provider)#\(subscription)"
     }
 
     mutating func begin(host: String, provider: String, subscription: String) -> String? {
@@ -334,10 +334,6 @@ struct UsageResetGate {
 
     mutating func end(_ key: String) {
         inFlight.remove(key)
-    }
-
-    func isActive(host: String, provider: String, subscription: String) -> Bool {
-        inFlight.contains(Self.key(host: host, provider: provider, subscription: subscription))
     }
 }
 

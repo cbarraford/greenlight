@@ -1120,6 +1120,23 @@ for line in sys.stdin:
     kind2, res2 = usage._codex_rpc(os.environ.copy(), "account/rateLimits/read", {}, timeout=5)
     assert kind2 == "ok" and res2 == {"rateLimitResetCredits": {"availableCount": 1}}
 
+    # Oversized frame exceeding _CODEX_RPC_MAX_BUF is rejected as bad_reply -> uncertain post-send
+    huge_bin = _write_fake_codex(tmp_path, """
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {}}), flush=True)
+    elif m == "account/rateLimitResetCredit/consume":
+        sys.stdout.write("x" * 200)
+        sys.stdout.flush()
+""")
+    monkeypatch.setattr(usage, "_CODEX_RPC_MAX_BUF", 64)
+    monkeypatch.setattr(usage.harness, "binary", lambda name: huge_bin if name == "codex" else name)
+    kind3, note3 = usage._codex_rpc(os.environ.copy(), "account/rateLimitResetCredit/consume", {"idempotencyKey": "k-big"}, timeout=5)
+    assert kind3 == "uncertain" and "unreadable reply" in note3
+
 
 def test_refresh_single_waits_for_held_usage_lock_and_persists(provider_home, monkeypatch):
     """_refresh_single serializes behind an in-flight usage.current() holding usage.lock >2s and persists to usage.json."""
@@ -1175,9 +1192,10 @@ def test_uncertain_reset_skips_stale_rollout_and_normalizes_reset_edge_cases(pro
     (rdir / "rollout-recent.jsonl").write_text(json.dumps(_rollout_line(resets_at=now + 3600, ts=datetime.fromtimestamp(now, UTC).isoformat(), pct=98.0)) + "\n")
     monkeypatch.delenv("GREENLIGHT_USAGE", raising=False)
 
-    # 1. Uncertain RPC error (-32603 and request ID containing '404' + timeout) skips rollout fallback
+    # 1. Uncertain RPC error (-32603, bare 400 ms / req-404 on 502) skips rollout fallback
     assert usage._is_uncertain_rpc_error({"code": -32603, "message": "upstream failure"}) is True
-    assert usage._is_uncertain_rpc_error({"code": -32000, "message": "request 140412 timed out"}) is True
+    assert usage._is_uncertain_rpc_error({"code": -32603, "message": "upstream timed out after 400 ms"}) is True
+    assert usage._is_uncertain_rpc_error({"code": -32000, "message": "HTTP 502 upstream error (req-404)"}) is True
     assert usage._is_uncertain_rpc_error({"code": -32000, "message": "HTTP 404 resource missing"}) is False
 
     monkeypatch.setattr(usage, "_codex_rpc", lambda env, m, p, timeout=20: ("rpc_error", {"code": -32603, "message": "upstream failure"}))
