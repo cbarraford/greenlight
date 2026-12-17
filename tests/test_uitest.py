@@ -73,7 +73,12 @@ def assert_clean_web(ui: uitest.UITestSession, label: str) -> dict:
 
 def verify_terminal_pty_and_tabs(ui1: uitest.UITestSession, shot_dir: Path) -> None:
     """Verify Pipe -> Basement floor transition, real PTY echo, ⌘J palette, multi-tab ops, and openWorkspace."""
-    ui1.wait_for("terminal", "Boolean(window.term && document.querySelector('#tabs .tab'))", timeout=15)
+    try:
+        ui1.wait_for("terminal", "Boolean(window.term && document.querySelector('#tabs .tab'))", timeout=15)
+    except TimeoutError:
+        st = ui1.state()
+        diag_js = ui1.eval("terminal", "({term: Boolean(window.term), restored: Boolean(window.term && term.isRestored && term.isRestored()), tabs: typeof tabs !== 'undefined' ? tabs.length : -1, trees: typeof trees !== 'undefined' ? trees.length : -1, errs: window.__uitestErrors || [], cerrs: window.__uitestConsoleErrors || []})")
+        raise AssertionError(f"terminal tab never appeared; diag={diag_js}; webErrors={st.get('webErrors')}; consoleErrors={st.get('consoleErrors')}; trees={st.get('trees')}") from None
     s_pipe = shot_dir / "pipe.png"
     r = ui1.screenshot(s_pipe, window="terminal")
     assert r["ok"], r
