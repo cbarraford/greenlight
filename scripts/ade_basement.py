@@ -1295,11 +1295,11 @@ def _live_working_agent(path):
         if not cwd or _owner_of(cwd, pm) != owner_target:
             continue
         kind = agent_type(p.get("title"), p.get("cmd", ""))
-        if not kind:
-            continue
         created = int(p["created"]) if str(p.get("created") or "").isdigit() else 0
         if LAUNCHED_RE.fullmatch(p.get("session") or "") and created and 0 <= now - created < _LAUNCH_GRACE_SECS:
-            return kind, p["handle"]
+            return kind or "agent", p["handle"]
+        if not kind:
+            continue
         scr = screen(p["handle"])
         if scr is None:
             continue
@@ -1381,7 +1381,7 @@ def _spawn(s, path, agent, argv, respawn=False, env_path=None, extra_env=None, u
     abs_path = os.path.abspath(path)
     unsets = "".join(f"unset {var}; " for var in unset_env if re.fullmatch(r"[A-Z_][A-Z0-9_]*", var))
     inner_cmd = f"{unsets}cd -- {shlex.quote(abs_path)} || exit 1; " + shlex.join(_pane_argv(agent, argv))
-    shell_cmd = "env -u GREENLIGHT_RUN $SHELL -lic " + shlex.quote(inner_cmd) + "; exec $SHELL -l"
+    shell_cmd = "unset GREENLIGHT_RUN; $SHELL -lic " + shlex.quote(inner_cmd) + "; exec $SHELL -l"
     env_flags: list[str] = []
     env_map: dict[str, str] = {"GREENLIGHT_SESSION": s, "GREENLIGHT_TMUX_SOCKET": TMUX_SOCKET,
                                "GREENLIGHT_HOME": str(HOME),

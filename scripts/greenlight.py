@@ -3969,7 +3969,9 @@ def _mechanical_step(ws, state, idle):
     if ag["state"] == "done":
         # A turn can end while commands still run.
         if state == "working":
-            ag["state"] = nxt["owner"] = "working"
+            ag["state"] = "working"
+            if not (nxt.get("step") == "ready" and _pass_verdict_in_session(ws)):
+                nxt["owner"] = "working"
         elif state == "waiting_for_user":
             _wait_at_prompt(ws)
         elif state == "unsent_draft":  # typed after the turn ended (the Basement's read drops Claude's grey suggestion):

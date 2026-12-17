@@ -61,6 +61,16 @@ def test_launch_grace_covers_agy_cold_start(tmp_path):
     ):
         assert ade_basement._live_working_agent(str(wt)) is None
 
+    # Freshly spawned mc-* pane still inside login shell (cmd="zsh", no agent glyph yet)
+    shell_pane = pane_at(2) | {"cmd": "zsh", "title": ""}
+    with (
+        mock.patch.object(ade_basement.time, "time", return_value=now),
+        mock.patch.object(ade_basement, "worktrees", return_value=[{"path": str(wt)}]),
+        mock.patch.object(ade_basement, "panes", return_value=[shell_pane]),
+        mock.patch.object(ade_basement, "screen", return_value=[]),
+    ):
+        assert ade_basement._live_working_agent(str(wt)) == ("agent", "%42")
+
 
 def test_launch_refuses_when_live_working_agent_present(tmp_path, monkeypatch):
     """ade_basement.launch() checks _live_working_agent() under the lock and refuses without spawning."""
@@ -162,14 +172,14 @@ def test_spawn_unsets_greenlight_run_in_shell_and_session(tmp_path, monkeypatch)
 
     ade_basement._spawn("mc-aaaabbbb", str(wt), "agy", ["agy", "go"])
     new_cmd = calls[-1]
-    assert any("env -u GREENLIGHT_RUN $SHELL -lic " in str(a) for a in new_cmd)
+    assert any("unset GREENLIGHT_RUN; $SHELL -lic " in str(a) for a in new_cmd)
     assert ("set-environment", "-u", "-t", "=mc-aaaabbbb", "GREENLIGHT_RUN") in {
         tuple(new_cmd[i:i + 5]) for i in range(len(new_cmd))
     }
 
     ade_basement._spawn("mc-aaaabbbb", str(wt), "agy", ["agy", "go"], respawn=True)
     respawn_cmd = calls[-1]
-    assert any("env -u GREENLIGHT_RUN $SHELL -lic " in str(a) for a in respawn_cmd)
+    assert any("unset GREENLIGHT_RUN; $SHELL -lic " in str(a) for a in respawn_cmd)
     assert ("set-environment", "-u", "-t", "=mc-aaaabbbb", "GREENLIGHT_RUN") in {
         tuple(respawn_cmd[i:i + 5]) for i in range(len(respawn_cmd))
     }
