@@ -685,7 +685,7 @@ def test_deadline_defaults_and_promotions_coexist(promo_env):
             "answer": KD_OPTS[0], "answered": NOW - 30, "answer_via": "inbox", "choice": 0, "closed": None,
         })
     autonomy.audit({"act": "deadline", "record": "dlu-0", "kind": "keep-draft", "choice": KD_OPTS[1],
-                    "undone": True, "reasked_record": "dlu-reask"})
+                    "undone": NOW - 45, "reasked_record": "dlu-reask"})
     assert autonomy.promotion_candidates(now=NOW) == []
 
     # Report surfaces both deadline and promotion fields, and audit log formats deadline entries cleanly
@@ -693,5 +693,5 @@ def test_deadline_defaults_and_promotions_coexist(promo_env):
     for field in ("deadline", "deadline_kinds", "round_times", "round_tz", "promotions", "never_promote", "promotion_candidates"):
         assert field in rep
     assert autonomy._format_audit_what(
-        {"act": "deadline", "kind": "keep-draft", "choice": "keep draft", "undone": True}
+        {"act": "deadline", "kind": "keep-draft", "choice": "keep draft", "undone": NOW - 45}
     ) == "deadline keep-draft: keep draft UNDONE"
