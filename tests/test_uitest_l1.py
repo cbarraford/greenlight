@@ -535,14 +535,16 @@ def _capture_clear_hover(ui, a, shots, prefix, chats, check_contrast=False):
     assert rest["ok"] and shot.read_bytes().startswith(b"\x89PNG"), shot
     rest_pixels = _clear_button_pixels(shot, rest)
     hover = shots / f"{prefix}{contrast}-hover.png"
+    hover_pixels = rest_pixels
     for _ in range(3):  # a background Mac window can lose its preview hint before the frame is captured
         assert ui.action("previewChatHover", window=f"l1:{a}", on=True)["ok"]
         preview = ui.screenshot(hover, window=f"l1:{a}")
         assert preview["ok"] and hover.read_bytes().startswith(b"\x89PNG"), hover
-        if _clear_button_pixels(hover, preview) != rest_pixels:
+        hover_pixels = _clear_button_pixels(hover, preview)
+        if hover_pixels != rest_pixels:
             break
     assert hover.read_bytes() != shot.read_bytes(), f"{prefix}: the hovered chat window rendered the same pixels as at rest"
-    assert _clear_button_pixels(hover, preview) != rest_pixels, f"{prefix}: Clear rendered the same pixels as at rest"
+    assert hover_pixels != rest_pixels, f"{prefix}: Clear rendered the same pixels as at rest"
     assert ui.action("previewChatHover", window=f"l1:{a}", on=False)["ok"]
 
 
@@ -592,22 +594,22 @@ def chat_pane(ui, a, shots):
     assert mine["headerKnobs"] == main["headerKnobs"] >= 4, ("style, voice and pop-out in L1's header too", main, mine)
     knobs = mine["headerKnobs"]
     print(f"ok  L1 {a}'s chat pane matches the main one's: 1px edge, chat {mine['chatWidth']}pt in a {mine['paneWidth']}pt pane, {knobs} header controls")
-    typed_default_frames = mine["footerFrames"]
     _assert_footer_actions(ui, a, chats, "typed chat")
     for mode in ("light", "dark"):
         assert ui.action("setAppearance", mode=mode)["ok"]
         _capture_clear_hover(ui, a, shots, f"l1-chat-footer-{mode}", chats, check_contrast=True)
+    typed_default_frames = chats()[1]["footerFrames"]
 
     # Phosphor look (typed chat): rest + hover, then live voice view sharing the exact same footer
     base_look = chats()[1]["look"]
     assert ui.action("press", steps=[knob(3)])["ok"]
     wait(lambda: chats()[1]["look"] != base_look and chats()[0]["look"] == chats()[1]["look"], what="switch to Phosphor look")
-    typed_phosphor_frames = chats()[1]["footerFrames"]
-    _assert_footer_order(f"l1:{a}:phosphor", chats()[1])
     _capture_clear_hover(ui, a, shots, "l1-chat-footer-phosphor", chats)
+    _assert_footer_order(f"l1:{a}:phosphor", chats()[1])
+    typed_phosphor_frames = chats()[1]["footerFrames"]
 
     # Live voice view (#633): keeps StageQuickBar above the exact same shared footer in Phosphor and Default
-    assert ui.action("previewVoiceStage", window=f"l1:{a}", on=True)["ok"]
+    assert ui.action("voiceDemo", window=f"l1:{a}", to="stage")["ok"]
     try:
         wait(lambda: chats()[1]["voiceOn"], what="L1 a switched into live voice stage preview")
         time.sleep(0.3)
@@ -629,7 +631,7 @@ def chat_pane(ui, a, shots):
             assert ui.action("setAppearance", mode=mode)["ok"]
             _capture_clear_hover(ui, a, shots, f"l1-live-footer-{mode}", chats, check_contrast=True)
     finally:
-        assert ui.action("previewVoiceStage", window=f"l1:{a}", on=False)["ok"]
+        assert ui.action("voiceDemo", window=f"l1:{a}", to="off")["ok"]
         wait(lambda: not chats()[1]["voiceOn"], what="L1 a restored to typed chat")
         if chats()[1]["look"] != base_look:
             assert ui.action("press", steps=[knob(3)])["ok"]

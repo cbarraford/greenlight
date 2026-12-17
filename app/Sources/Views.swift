@@ -655,7 +655,6 @@ struct ChatView: View, Looked {
             }
         }.padding(DS.Space.s24)
     }
-    var chrome: Color { mono ? bg : Color(DS.Palette.bgChrome, dark: lk.dark) }
     var stateWord: String { c.connected ? (busy ? "working" : "idle") : "offline" }
     var inset: CGFloat { DS.Space.s16 }
     /// A chrome label in the look's face: mono for Phosphor, tabular figures, sentence case (§3).
@@ -925,8 +924,6 @@ struct ChatView: View, Looked {
             .padding(DS.Space.s12).allowsHitTesting(false).accessibilityHidden(true)
     }
 
-    /// Corners for the look's controls: radius sm (Default), square (Phosphor).
-    var corner: CGFloat { mono ? 0 : DS.Radius.sm }
     var padSize: CGFloat { DS.Layout.controlHeightMd }
     var greeting: String { mono ? "talk to \(c.name.lowercased())_" : "Talk to \(c.name)…" }
 
@@ -961,8 +958,6 @@ struct ChatFooterBar: View, Looked {
     static func performClear(_ c: Core) {
         if c.voice.on { c.voice.run(.reset) } else { c.clear() }
     }
-    private var chrome: Color { mono ? bg : Color(DS.Palette.bgChrome, dark: lk.dark) }
-    private var corner: CGFloat { mono ? 0 : DS.Radius.sm }
 
     var body: some View {
         HStack(spacing: DS.Space.s4) {
@@ -982,7 +977,7 @@ struct ChatFooterBar: View, Looked {
         let label = mono ? "--model \(m.lowercased().replacingOccurrences(of: " ", with: "-"))" + (e.map { " --effort \($0.lowercased())" } ?? "") : m + (e.map { " · \($0)" } ?? "")
         return Button { c.settingsOpen = true } label: {
             HStack(spacing: DS.Space.s4) {
-                Text(label).font(ui(DS.TypeRole.caption).monospacedDigit()).lineLimit(1).truncationMode(.middle)  // after the hint, the model gives way
+                Text(label).lineLimit(1).truncationMode(.middle)  // after the hint, the model gives way
                 if !mono { Image(ds: "chevron-up-down", size: iconSize(9), medium: true) }
             }.foregroundColor(mono ? fg : dim)
                 .padding(.horizontal, DS.Space.s8).frame(height: DS.Layout.controlHeightSm).contentShape(Rectangle())
@@ -1039,7 +1034,7 @@ struct ContextButton: View, Looked {
                 }
                 Text(mono ? "ctx \(c.ctxShort)" : "Context \(c.ctxShort)").lineLimit(1).fixedSize().font(ui(DS.TypeRole.caption).monospacedDigit())
             }.foregroundColor(high ? needsInk : mono ? fg : dim).padding(.horizontal, DS.Space.s8).frame(height: DS.Layout.controlHeightSm)
-                .background(RoundedRectangle(cornerRadius: mono ? 0 : DS.Radius.sm).fill(c.ctxOpen ? card : .clear)).contentShape(Rectangle())
+                .background(RoundedRectangle(cornerRadius: corner).fill(c.ctxOpen ? card : .clear)).contentShape(Rectangle())
         }.buttonStyle(.plain).accessibilityLabel("Context, \(c.ctxSpoken)").modifier(CtxPop(c: c))
     }
 }

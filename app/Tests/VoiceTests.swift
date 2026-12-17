@@ -1416,6 +1416,7 @@ func runTranscriptTests(check: (String, Bool) -> Void) {
     // Issues #604 & #633: shared chat footer across typed and live voice views, with Clear right of Context
     do {
         let fc = Core(session: -9633)
+        fc.light = { _, _ in }  // keep global delegate untouched during --unittest / selfTest
         let savedSSH = sshOverride
         sshOverride = { _, _, _, _, onExit in onExit(0); return Process() }
         defer { sshOverride = savedSSH }
@@ -1423,41 +1424,60 @@ func runTranscriptTests(check: (String, Bool) -> Void) {
         defer { fc.voice.look = savedLook }
         check("chat footer: Clear tooltip names Clear, not Start over (#604)",
               ChatFooterBar.clearTip.hasPrefix("Clear") && !ChatFooterBar.clearTip.localizedCaseInsensitiveContains("start over"))
-        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 420, height: 640), styleMask: [.titled], backing: .buffered, defer: false)
-        let h = NSHostingView(rootView: ChatView(c: fc)); h.sizingOptions = []; w.contentView = h
-        w.orderBack(nil)
-        defer { w.orderOut(nil); w.contentView = nil }
-        func footerFrames() -> [NSRect] {
-            RunLoop.main.run(until: Date() + 0.2)
-            h.layoutSubtreeIfNeeded()
-            RunLoop.main.run(until: Date() + 0.1)
-            h.layoutSubtreeIfNeeded()
-            return h.subviews.filter { k in
-                String(describing: type(of: k)) == "KeyViewProxy" && (h.isFlipped ? h.bounds.height - k.frame.maxY : k.frame.minY) < DS.Layout.footerHeight
-            }.sorted { $0.frame.minX < $1.frame.minX }.map(\.frame)
+        var same = true, quickBarAbove = true, detail = ""
+        for width in [CGFloat(420), CGFloat(320)] {
+            let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: width, height: 640), styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+            let h = NSHostingView(rootView: ChatView(c: fc)); h.sizingOptions = []; w.contentView = h
+            w.orderBack(nil)
+            defer { w.orderOut(nil); w.contentView = nil }
+            func settleLayout() {
+                RunLoop.main.run(until: Date() + 0.2)
+                h.layoutSubtreeIfNeeded()
+                RunLoop.main.run(until: Date() + 0.1)
+                h.layoutSubtreeIfNeeded()
+            }
+            func footerFrames() -> [NSRect] {
+                settleLayout()
+                return h.subviews.filter { k in
+                    String(describing: type(of: k)) == "KeyViewProxy" && (h.isFlipped ? h.bounds.height - k.frame.maxY : k.frame.minY) < DS.Layout.footerHeight
+                }.sorted { $0.frame.minX < $1.frame.minX }.map(\.frame)
+            }
+            func hasQuickBarAboveFooter() -> Bool {
+                func all(_ v: NSView) -> [NSView] { [v] + v.subviews.flatMap(all) }
+                let fields = all(h).compactMap { $0 as? NSTextField }.filter { $0.isEditable }
+                return fields.contains { f in
+                    let r = f.convert(f.bounds, to: h)
+                    let distFromBottom = h.isFlipped ? h.bounds.height - r.maxY : r.minY
+                    return distFromBottom >= DS.Layout.footerHeight && r.height > 0 && r.width > 0
+                }
+            }
+            for lookId in ["default", "phosphor"] {
+                fc.voice.look = lookNamed(lookId)
+                fc.voice.on = false
+                let typed = footerFrames()
+                fc.voice.on = true
+                let live = footerFrames()
+                let qb = hasQuickBarAboveFooter()
+                let fits: ([NSRect]) -> Bool = { fs in
+                    fs.count == 3
+                    && fs.allSatisfy { $0.minX >= 0 && $0.maxX <= h.bounds.width }
+                    && zip(fs, fs.dropFirst()).allSatisfy { $0.0.maxX <= $0.1.minX }
+                }
+                let aligned = typed.count == live.count && zip(typed, live).allSatisfy {
+                    abs($0.0.minX - $0.1.minX) <= 1 && abs($0.0.minY - $0.1.minY) <= 1
+                    && abs($0.0.width - $0.1.width) <= 1 && abs($0.0.height - $0.1.height) <= 1
+                }
+                if !(fits(typed) && fits(live) && aligned) {
+                    same = false
+                    detail += "\(lookId)@\(Int(width)): typed=\(typed) live=\(live) bounds=\(h.bounds); "
+                }
+                if !qb {
+                    quickBarAbove = false
+                    detail += "\(lookId)@\(Int(width)): missing StageQuickBar above footer; "
+                }
+            }
         }
-        var same = true, detail = ""
-        for lookId in ["default", "phosphor"] {
-            fc.voice.look = lookNamed(lookId)
-            fc.voice.on = false
-            let typed = footerFrames()
-            fc.voice.on = true
-            let live = footerFrames()
-            let fits: ([NSRect]) -> Bool = { fs in
-                fs.count == 3
-                && fs.allSatisfy { $0.minX >= 0 && $0.maxX <= h.bounds.width }
-                && zip(fs, fs.dropFirst()).allSatisfy { $0.0.maxX <= $0.1.minX }
-            }
-            let aligned = typed.count == live.count && zip(typed, live).allSatisfy {
-                abs($0.0.minX - $0.1.minX) <= 1 && abs($0.0.minY - $0.1.minY) <= 1
-                && abs($0.0.width - $0.1.width) <= 1 && abs($0.0.height - $0.1.height) <= 1
-            }
-            if !(fits(typed) && fits(live) && aligned) {
-                same = false
-                detail += "\(lookId): typed=\(typed) live=\(live) bounds=\(h.bounds); "
-            }
-        }
-        check("chat footer: typed and live voice views share the exact same 3 footer controls (model, Context, Clear) in Default and Phosphor (#633) \(detail)", same)
+        check("chat footer: typed and live voice views share the exact same 3 footer controls (model, Context, Clear) at 420pt and 320pt with StageQuickBar above in Default and Phosphor (#633) \(detail)", same && quickBarAbove)
         // Clear in live voice mode hushes speech and clears context; Clear in typed mode clears context directly
         fc.voice.on = true; fc.voice.speaking = 1; fc.voice.lines = ["Still speaking."]; fc.context = 4200
         ChatFooterBar.performClear(fc)

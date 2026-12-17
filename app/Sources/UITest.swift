@@ -372,6 +372,7 @@ final class UITestServer {
     /// A Center window's chat as it's laid out: in its pane (under the pane's 1px edge) or its own window, hidden or not, and how many
     /// controls its header and footer hold (SwiftUI's KeyViewProxy: footer model, Context, Clear).
     static func chatState(_ c: Core, _ chat: NSView, slot: NSView, hidden: Bool, shown: Bool, win: NSWindow?) -> [String: Any] {
+        chat.layoutSubtreeIfNeeded()  // flush pending SwiftUI re-renders (e.g., look or voice mode switches) before reading KeyViewProxy frames
         let edge = slot.subviews.first { $0 is NSBox }
         let knobs = chat.subviews.filter { k in
             String(describing: type(of: k)) == "KeyViewProxy" && (chat.isFlipped ? k.frame.minY : chat.bounds.height - k.frame.maxY) < DS.Layout.barHeight
@@ -841,13 +842,6 @@ final class UITestServer {
                     c.hint = tip  // a queued hover-exit may have cleared it while the pointer was away
                     done(["ok": true])
                 }
-            case "previewVoiceStage":  // show or hide the live voice stage view without requiring a microphone grant
-                let target = req["window"] as? String ?? "dashboard"
-                guard let c = target == "dashboard" ? app.greenlight : l1(target, app: app)?.c else {
-                    return done(["ok": false, "error": "no chat: \(target)"])
-                }
-                c.voice.on = req["on"] as? Bool == true
-                done(["ok": true, "voiceOn": c.voice.on])
             case "textSize":  // --to 11…17 (a number or a string): Settings › Text size, whole points as its slider sets them
                 guard let v = (req["to"] as? Double) ?? (req["to"] as? String).flatMap({ Double($0.trimmingCharacters(in: .whitespaces)) }),
                       v.isFinite else { return done(["ok": false, "error": "textSize needs --to 11…17"]) }

@@ -185,6 +185,8 @@ extension Looked {
     var sub: Color { hx(lk.text2) }
     var youInk: Color { hx(lk.you) }  // what you said, apart from Chief's words in fg
     var bubble: Color { hx(lk.card) }
+    var chrome: Color { mono ? bg : Color(DS.Palette.bgChrome, dark: lk.dark) }
+    var corner: CGFloat { mono ? 0 : DS.Radius.sm }
     var mono: Bool { lk.id == "phosphor" }
     /// Status colours (§2.4), one meaning each, in the look's appearance: never the accent.
     func state(_ c: DSColor) -> Color { Color(c, dark: lk.dark) }
