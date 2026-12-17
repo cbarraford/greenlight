@@ -2060,7 +2060,7 @@ function bellSvg(px, fill){ return icon(fill ? "bell-fill" : "bell", px, "") }  
 const inRepos = w => !!(ui.repoSet && w.repo && ui.repoSet.has(w.repo));
 const viewPaths = () => ui.paths && [...new Set([...ui.paths, ...arr(ui.snap?.pucks).filter(inRepos).map(p => p.path),
   ...arr(ui.snap?.trees).filter(w => inRepos({repo: w.project})).map(w => w.path)])];
-const inView = p => !ui.paths || (ui.pathSet && ui.pathSet.has(p.path)) || inRepos(p) || (ui.repoSet && ui.treeRepoByPath && ui.repoSet.has(ui.treeRepoByPath.get(p.path)));
+const inView = p => !ui.paths || (ui.pathSet && ui.pathSet.has(p.path)) || (p.path && pathInDirs(normWsPath(p.path), ui.dirs)) || inRepos(p) || (ui.repoSet && ui.treeRepoByPath && ui.repoSet.has(ui.treeRepoByPath.get(p.path)));
 function shown(){  // the workspaces in the picked project (all of them when none is picked), minus "(parked)" ones unless shown
   return ui.snap.pucks.filter(p => inView(p) && (ui.showParked || !isParked(p)) && !(p.name in ui.acting) && !isFS(p));  // acting: a card action is on it; full send: Chief has it, in its own view
 }
@@ -4267,9 +4267,7 @@ const isTaskStalled = t => isActiveTask(t) && (!!t.stalled || t.status === "bloc
 const taskHostMatches = (t, row) => !t?._runHost || !row?._runHost || t._runHost === row._runHost;
 function normWsPath(p){
   const s = String(p || "").trim();
-  if (!s) return "";
-  const stripped = s.replace(/\/+$/, "");
-  return stripped || (s.startsWith("/") ? "/" : "");
+  return s ? (s.replace(/\/+$/, "") || "/") : "";
 }
 function taskRefProject(ref){
   const s = String(ref || "").trim();
@@ -4278,8 +4276,8 @@ function taskRefProject(ref){
     try {
       const m = new URL(s).pathname.match(/^\/(.+?)\/(merge_requests|pulls?|issues)\/\d+(?:\.[A-Za-z]+)?(?:\/.*)?$/);
       if (m) {
-        const p = m[2] === "merge_requests" || m[2] === "issues" ? m[1].replace(/\/-$/, "") : m[1];
-        return p.replace(/^\/+|\/+$/g, "");
+        const p = (m[2] === "merge_requests" || m[2] === "issues" ? m[1].replace(/\/-$/, "") : m[1]).replace(/^\/+|\/+$/g, "");
+        return p === "-" ? "" : p;
       }
     } catch {}
     return "";
@@ -4310,7 +4308,7 @@ function taskPathsOf(t){
   return out;
 }
 function pathInDirs(np, dirs){
-  return !!(np && dirs && dirs.length && dirs.some(d => np === d || np.startsWith(d === "/" ? "/" : d + "/")));
+  return !!(np && dirs?.some(d => np === d || np.startsWith(d === "/" ? "/" : d + "/")));
 }
 function viewProjectScope(){
   const full = new Set(), tails = new Set(), repos = new Set(), bare = new Set();
@@ -4342,17 +4340,19 @@ function treeInView(tr, s){
   return !!(np && s.pathNorm && s.pathNorm.has(np)) || pathInDirs(np, s.dirs) || !!(ui.repoSet && tr?.project && ui.repoSet.has(tr.project));
 }
 function matchingWsRows(rows, ws, t){
-  const norm = normWsPath(ws);
+  const key = String(ws || "").trim();
+  if (!key) return [];
+  const norm = normWsPath(key);
   const pool = arr(rows).filter(r => r && taskHostMatches(t, r));
   for (const fn of [
     r => r.path && normWsPath(r.path) === norm,
-    r => r.name === ws,
-    r => r.branch === ws,
+    r => r.name === key,
+    r => r.branch === key,
   ]) {
     const hits = pool.filter(fn);
     if (hits.length) return hits;
   }
-  if (ws.includes("/")) return [];
+  if (key.includes("/")) return [];
   return pool.filter(r => r.path && normWsPath(r.path).split("/").pop() === norm);
 }
 function taskInView(t, vs = null){
@@ -4450,14 +4450,17 @@ function taskNextCheckEl(t, now){
   const label = diff <= 60 ? "Next check now" : `Next check in ${taskSpan(diff)}`;
   return h("span", {class: "clnext", title: `Scheduled check at ${taskWhenClock(t.next_check)}`}, label);
 }
+function taskWsHits(ws, t = null){
+  return ui.snap && ws ? matchingWsRows(ui.snap.pucks, ws, t) : [];
+}
 function taskWsPuck(ws, t = null){
-  if (!ui.snap || !ws) return null;
-  const pool = arr(ui.snap.pucks).filter(p => !ui.paths || inView(p));
-  return matchingWsRows(pool, ws, t)[0] || null;
+  return taskWsHits(ws, t).find(p => !ui.paths || inView(p)) || null;
 }
 function taskHexChip(ws, tid, idx, t = null){
-  const p = taskWsPuck(ws, t);
-  const label = p ? p.name : ws.split("/").pop() || ws;
+  const rawWs = String(ws || "").trim();
+  const hits = taskWsHits(rawWs, t);
+  const p = hits.find(x => !ui.paths || inView(x)) || null;
+  const label = p ? p.name : rawWs.split("/").pop() || rawWs;
   const st = p && STATE[p.state];
   const col = st ? c(st.color) : "var(--ds-border-default)";
   const hexSvg = s("svg", {width: 14, height: 14, viewBox: "-8 -8 16 16", "aria-hidden": "true"},
@@ -4473,8 +4476,8 @@ function taskHexChip(ws, tid, idx, t = null){
     return h("button", {type: "button", id: `cl-hex-${tid}-${idx}`, class: "clhex", "data-ws": p.name, title: `Open ${p.name} (${st?.label || p.state || ""})`, onclick: () => openPuck(p)},
       hexSvg, h("span", {}, label));
   }
-  const hiddenOut = !!ui.paths && matchingWsRows(arr(ui.snap?.pucks).filter(x => !inView(x)), ws, t).length > 0;
-  return h("span", {class: "clhex gone", "data-ws": ws, title: hiddenOut ? `${ws} (outside this window's projects)` : `${ws} (not currently on the board)`}, hexSvg, h("span", {}, label));
+  const hiddenOut = !!ui.paths && hits.length > 0;
+  return h("span", {class: "clhex gone", "data-ws": rawWs, title: hiddenOut ? `${rawWs} (outside this window's projects)` : `${rawWs} (not currently on the board)`}, hexSvg, h("span", {}, label));
 }
 function actChiefTask(t, op){
   if (ui.taskBusy[t.id]) return;

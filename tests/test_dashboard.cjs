@@ -7785,12 +7785,13 @@ test("chief's list: mc.paths scopes rows, badge counts, empty state, search, dua
   const now = Math.floor(Date.now() / 1000);
   const s = tasksSnap([]);
   s.pucks = [
-    {...puck("ws-alpha", "Alpha work", "working"), path: "/wt/alpha/ws-alpha", repo: "alpha", project: "acme/alpha", _runHost: "devbox"},
+    {...puck("ws-alpha", "Alpha work", "working"), path: "/wt/alpha/ws-alpha", branch: "ws-beta", repo: "alpha", project: "acme/alpha", _runHost: "devbox"},
     {...puck("ws-beta", "Beta work", "working"), path: "/wt/beta/ws-beta", repo: "beta", project: "acme/beta", _runHost: "devbox"},
     {...puck("beta", "Beta checkout", "working"), path: "/wt/beta/beta", repo: "beta", project: "acme/beta", _runHost: "devbox"},
     {...puck("twin-ws", "Twin on devbox", "working"), path: "/wt/alpha/twin-ws", repo: "alpha", project: "acme/alpha", _runHost: "devbox"},
     {...puck("twin-ws", "Twin on local", "working"), path: "/wt/beta/twin-ws", repo: "beta", project: "acme/beta", _runHost: "local"},
     {...puck("shared-idle", "Beta active twin", "working"), path: "/wt/beta/shared-idle", repo: "beta", project: "acme/beta", _runHost: "devbox"},
+    {...puck("live-dir-ws", "Dir live work", "working"), path: "/wt/dirproj/live-dir-ws", repo: "dirrepo", project: "acme/dirproj", _runHost: "devbox"},
   ];
   s.trees = [
     {name: "shared-idle", path: "/wt/alpha/shared-idle", project: "alpha", branch: "feat/shared-idle", _runHost: "devbox"},
@@ -7811,6 +7812,9 @@ test("chief's list: mc.paths scopes rows, badge counts, empty state, search, dua
     {id: "t-a-idle-tree", ts: now - 1400, status: "open", stalled: false, text: "Alpha idle tree task",
       done_when: "manual", links: {workspaces: ["shared-idle"], mr: null, issue: null, chat: "main"},
       projects: [], paths: [], _runHost: "devbox", last_note: "created", last_note_ts: now - 1400},
+    {id: "t-a-tree-branch", ts: now - 1350, status: "open", stalled: false, text: "Alpha tree branch task",
+      done_when: "manual", links: {workspaces: ["feat/shared-idle"], mr: null, issue: null, chat: "main"},
+      projects: [], paths: [], _runHost: "devbox", last_note: "created", last_note_ts: now - 1350},
     {id: "t-b-ws", ts: now - 1200, status: "open", stalled: false, text: "Beta active task",
       done_when: "mr_merged", links: {workspaces: ["ws-beta"], mr: "#2", issue: null, chat: "main"},
       projects: ["acme/beta"], paths: ["/wt/beta/ws-beta"], _runHost: "devbox", last_note: "in review", last_note_ts: now - 100},
@@ -7829,6 +7833,12 @@ test("chief's list: mc.paths scopes rows, badge counts, empty state, search, dua
     {id: "t-dir-only", ts: now - 620, status: "open", stalled: false, text: "Dir-only cleaned task",
       done_when: "manual", links: {workspaces: ["old-dir-ws"], mr: null, issue: null, chat: "main"},
       projects: [], paths: ["/wt/dirproj/old-dir-ws"], _runHost: "devbox", last_note: "created", last_note_ts: now - 620},
+    {id: "t-dir-live", ts: now - 615, status: "open", stalled: false, text: "Dir-only live puck task",
+      done_when: "manual", links: {workspaces: ["live-dir-ws"], mr: null, issue: null, chat: "main"},
+      projects: [], paths: [], _runHost: "devbox", last_note: "created", last_note_ts: now - 615},
+    {id: "t-dir-mr", ts: now - 610, status: "open", stalled: false, text: "Dir-only project MR task",
+      done_when: "mr_merged", links: {workspaces: [], mr: "acme/dirproj#11", issue: null, chat: "main"},
+      projects: ["acme/dirproj"], paths: [], _runHost: "devbox", last_note: "created", last_note_ts: now - 610},
     {id: "t-cross", ts: now - 600, status: "open", stalled: false, text: "Cross-project coordination",
       done_when: "manual", links: {workspaces: ["ws-alpha", "ws-beta"], mr: null, issue: null, chat: "main"},
       projects: [], paths: [], _runHost: "devbox", last_note: "created", last_note_ts: now - 600},
@@ -7839,18 +7849,19 @@ test("chief's list: mc.paths scopes rows, badge counts, empty state, search, dua
   await page.evaluate(snap => mc.update(snap), s);
   await page.click("#bar .seg button[data-view=tasks]");
 
-  // All projects: all 13 tasks visible; stalled count is 1 (with asks class).
-  assert.equal(await page.locator("#chief-list .clrow").count(), 13);
+  // All projects: all 16 tasks visible; stalled count is 1 (with asks class).
+  assert.equal(await page.locator("#chief-list .clrow").count(), 16);
   assert.equal(await page.textContent("#bar .seg button[data-view=tasks] .fsn"), "1");
   assert.equal(await page.locator("#bar .seg button[data-view=tasks] .fsn.asks").count(), 1);
 
-  // Select alpha: alpha tasks + idle tree + cross + devbox twin cross + global (8 total: 7 active, 1 stalled, 1 done).
+  // Select alpha: alpha tasks + idle tree + tree branch + cross + devbox twin cross + global (9 total: 8 active, 1 stalled, 1 done).
+  // Note ws-alpha has branch "ws-beta", proving exact out-of-view name "ws-beta" is NOT shadowed by in-view branch match!
   await page.evaluate(() => mc.paths(["/wt/alpha/ws-alpha", "/wt/alpha/twin-ws", "/wt/alpha/shared-idle"], ["alpha"]));
   const alphaIds = await page.$$eval("#chief-list .clrow", es => es.map(e => e.dataset.task).sort());
-  assert.deepEqual(alphaIds, ["t-a-gone", "t-a-idle-tree", "t-a-slash", "t-a-unlinked", "t-a-ws", "t-cross", "t-devbox-twin-cross", "t-global"]);
+  assert.deepEqual(alphaIds, ["t-a-gone", "t-a-idle-tree", "t-a-slash", "t-a-tree-branch", "t-a-unlinked", "t-a-ws", "t-cross", "t-devbox-twin-cross", "t-global"]);
   assert.equal(await page.textContent("#bar .seg button[data-view=tasks] .fsn"), "1");
-  assert.equal(await page.getAttribute("#bar .seg button[data-view=tasks]", "aria-label"), "Chief's list, 7 open, 1 stalled");
-  // Cross-project task's in-view hex chip is a clickable button, while out-of-scope ws-beta is a non-clickable span.
+  assert.equal(await page.getAttribute("#bar .seg button[data-view=tasks]", "aria-label"), "Chief's list, 8 open, 1 stalled");
+  // Cross-project task's in-view hex chip is a clickable button, while out-of-scope ws-beta is a non-clickable span (never shadowed by ws-alpha's branch).
   assert.equal(await page.locator(".clrow[data-task=t-cross] button.clhex[data-ws=ws-alpha]").count(), 1);
   assert.equal(await page.locator(".clrow[data-task=t-cross] button.clhex[data-ws=ws-beta]").count(), 0);
   assert.equal(await page.locator(".clrow[data-task=t-cross] span.clhex.gone[data-ws=ws-beta]").count(), 1);
@@ -7865,10 +7876,11 @@ test("chief's list: mc.paths scopes rows, badge counts, empty state, search, dua
   assert.equal(await page.locator(".clrow[data-task=t-devbox-twin-cross] button.clhex[data-ws=twin-ws]").count(), 0, "devbox task never binds chip to local twin-ws");
   assert.equal(await page.locator(".clrow[data-task=t-devbox-twin-cross] span.clhex.gone[data-ws=twin-ws]").count(), 1);
 
-  // Dir-only project (dirs passed as 3rd argument to mc.paths) includes t-dir-only + t-global.
+  // Dir-only project (dirs passed as 3rd argument to mc.paths) includes cleaned, live puck, project MR, and global tasks, with clickable live hex chip.
   await page.evaluate(() => mc.paths([], [], ["/wt/dirproj"]));
   const dirIds = await page.$$eval("#chief-list .clrow", es => es.map(e => e.dataset.task).sort());
-  assert.deepEqual(dirIds, ["t-dir-only", "t-global"]);
+  assert.deepEqual(dirIds, ["t-dir-live", "t-dir-mr", "t-dir-only", "t-global"]);
+  assert.equal(await page.locator(".clrow[data-task=t-dir-live] button.clhex[data-ws=live-dir-ws]").count(), 1);
 
   // Search inside beta never matches hidden alpha tasks.
   await page.evaluate(() => mc.paths(["/wt/beta/ws-beta", "/wt/beta/twin-ws"], ["beta"]));
@@ -7886,7 +7898,7 @@ test("chief's list: mc.paths scopes rows, badge counts, empty state, search, dua
   assert.match(await page.textContent("#chief-list .clempty h3"), /No tasks in this project/);
   await page.click("#chief-list .clempty button");
   assert.deepEqual((await posts(page, "project")).at(-1), {cmd: "project", only: null});
-  assert.equal(await page.locator("#chief-list .clrow").count(), 12);
+  assert.equal(await page.locator("#chief-list .clrow").count(), 15);
 });
 
 (async () => {

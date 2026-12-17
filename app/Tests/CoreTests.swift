@@ -5492,6 +5492,10 @@ func runProjectNotificationTests(check: (String, Bool) -> Void) {
          "links": ["workspaces": ["feat/metrics"]], "projects": ["acme/auth"], "_runHost": "devbox"],
         ["id": "t-auth-idle", "status": "open", "stalled": false, "text": "Auth idle tree task",
          "links": ["workspaces": ["shared-idle"]], "_runHost": "devbox"],
+        ["id": "t-auth-tree-branch", "status": "open", "stalled": false, "text": "Auth tree branch task",
+         "links": ["workspaces": ["feat/auth-idle"]], "_runHost": "devbox"],
+        ["id": "t-bad-url", "status": "open", "stalled": false, "text": "Malformed URL task",
+         "links": ["workspaces": [] as [String], "mr": "http://[bad/acme/metrics#1"], "_runHost": "devbox"],
         ["id": "t-met-mr", "status": "open", "stalled": false, "text": "Watch metrics PR", "due_ts": 1_800_000_500,
          "links": ["workspaces": [] as [String], "mr": "https://github.com/acme/metrics/pull/42"], "_runHost": "devbox"],
         ["id": "t-met-issue-url", "status": "waiting", "stalled": false, "text": "Watch self-hosted metrics issue",
@@ -5513,12 +5517,12 @@ func runProjectNotificationTests(check: (String, Bool) -> Void) {
     let unionTaskIDs = Set(appScopedTasks(sampleTasks, scopes: [authScope, metricsScope], pucks: taskPucks, trees: taskTrees, defaultHost: "devbox").compactMap { $0["id"] as? String })
     let dirScope = ProjectScope(paths: [], repos: [], dirs: ["/wt/dirproj"])
     let dirTaskIDs = Set(appScopedTasks(sampleTasks, scopes: [dirScope], pucks: taskPucks, trees: taskTrees, defaultHost: "devbox").compactMap { $0["id"] as? String })
-    check("appScopedTasks: single, union, namesake-org exclusion, slashed-branch, idle-tree, URL fallback, dual-host, dir-only & global tasks",
+    check("appScopedTasks: single, union, namesake-org exclusion, slashed-branch, idle-tree, tree-branch, URL fallback, dual-host, dir-only & global tasks",
           allTaskIDs.count == sampleTasks.count
-          && authTaskIDs == ["t-auth-ws", "t-auth-gone", "t-auth-slash", "t-auth-idle", "t-global"]
-          && metTaskIDs == ["t-auth-idle", "t-met-mr", "t-met-issue-url", "t-local-same", "t-global"]
-          && unionTaskIDs == ["t-auth-ws", "t-auth-gone", "t-auth-slash", "t-auth-idle", "t-met-mr", "t-met-issue-url", "t-local-same", "t-global"]
-          && dirTaskIDs == ["t-dir-only", "t-global"])
+          && authTaskIDs == ["t-auth-ws", "t-auth-gone", "t-auth-slash", "t-auth-idle", "t-auth-tree-branch", "t-bad-url", "t-global"]
+          && metTaskIDs == ["t-auth-idle", "t-bad-url", "t-met-mr", "t-met-issue-url", "t-local-same", "t-global"]
+          && unionTaskIDs == ["t-auth-ws", "t-auth-gone", "t-auth-slash", "t-auth-idle", "t-auth-tree-branch", "t-bad-url", "t-met-mr", "t-met-issue-url", "t-local-same", "t-global"]
+          && dirTaskIDs == ["t-dir-only", "t-bad-url", "t-global"])
 
     // Glance updates open/stalled/nextDue as window scopes switch, and clears to 0 on an empty project.
     let g = Glance()
@@ -5529,13 +5533,13 @@ func runProjectNotificationTests(check: (String, Bool) -> Void) {
     g.update(tasks: appScopedTasks(sampleTasks, scopes: [authScope, metricsScope], pucks: taskPucks, trees: taskTrees, defaultHost: "devbox"), asked: [])
     let gUnion = g.tasks
     let emptyScope = ProjectScope(paths: [], repos: ["empty-proj"], dirs: [])
-    let noGlobalTasks = sampleTasks.filter { ($0["id"] as? String) != "t-global" }
+    let noGlobalTasks = sampleTasks.filter { !["t-global", "t-bad-url"].contains($0["id"] as? String ?? "") }
     g.update(tasks: appScopedTasks(noGlobalTasks, scopes: [emptyScope], pucks: taskPucks, trees: taskTrees, defaultHost: "devbox"), asked: [])
     let gEmpty = g.tasks
     check("Glance tasks: open/stalled/nextDue update across project switches and multi-window unions",
-          gAuth.open == 5 && gAuth.stalled == 1 && gAuth.nextDue?.title == "Fix auth CI"
-          && gMet.open == 5 && gMet.stalled == 0 && gMet.nextDue?.title == "Watch metrics PR"
-          && gUnion.open == 8 && gUnion.stalled == 1 && gUnion.nextDue?.title == "Watch metrics PR"
+          gAuth.open == 7 && gAuth.stalled == 1 && gAuth.nextDue?.title == "Fix auth CI"
+          && gMet.open == 6 && gMet.stalled == 0 && gMet.nextDue?.title == "Watch metrics PR"
+          && gUnion.open == 10 && gUnion.stalled == 1 && gUnion.nextDue?.title == "Watch metrics PR"
           && gEmpty.open == 0 && gEmpty.stalled == 0 && gEmpty.nextDue == nil)
 
     // selectTasksTarget routes Glance .tasks tap to the window whose scope actually has open tasks.

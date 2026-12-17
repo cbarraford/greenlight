@@ -476,8 +476,6 @@ def _find_index(recs: list[dict[str, Any]], task_id: str) -> int:
 
 def _task_dedupe_key(task: dict[str, Any]) -> tuple[Any, ...]:
     links = task.get("links") or {}
-    has_links = bool((links.get("workspaces") or ()) or links.get("mr") or links.get("issue"))
-    projs = () if has_links else tuple(sorted(p.lower() for p in _norm_projects(task.get("projects"))))
     return (
         str(task.get("text") or "").strip().casefold(),
         str(task.get("done_when") or ""),
@@ -485,8 +483,21 @@ def _task_dedupe_key(task: dict[str, Any]) -> tuple[Any, ...]:
         links.get("mr"),
         links.get("issue"),
         task.get("due"),
-        projs,
     )
+
+
+def _task_same_active(existing: dict[str, Any], candidate: dict[str, Any]) -> bool:
+    """True when candidate duplicates an active task: identical base fields, plus compatible project scope
+    (disjoint explicit projects on bare refs or shared workspace names stay distinct; legacy/unscoped links dedupe)."""
+    if _task_dedupe_key(existing) != _task_dedupe_key(candidate):
+        return False
+    links = candidate.get("links") or {}
+    has_links = bool((links.get("workspaces") or ()) or links.get("mr") or links.get("issue"))
+    ep = {p.lower() for p in task_projects(existing)}
+    cp = {p.lower() for p in task_projects(candidate)}
+    if not has_links:
+        return ep == cp
+    return not ep or not cp or bool(ep & cp)
 
 
 def _norm_projects(projects: Iterable[str] | str | None) -> list[str]:
@@ -510,8 +521,7 @@ def _norm_path(path: str) -> str:
     s = path.strip()
     if not s:
         return ""
-    stripped = s.rstrip("/")
-    return stripped or ("/" if s.startswith("/") else "")
+    return s.rstrip("/") or "/"
 
 
 def _ref_project(ref: str | None) -> str | None:
@@ -526,7 +536,8 @@ def _ref_project(ref: str | None) -> str | None:
             return None
         if m := re.fullmatch(r"/(.+)/(merge_requests|pulls?|issues)/\d+(?:\.[A-Za-z]+)?(?:/.*)?", path):
             proj = m.group(1).removesuffix("/-") if m.group(2) in ("merge_requests", "issues") else m.group(1)
-            return proj.strip("/") or None
+            proj = proj.strip("/")
+            return None if not proj or proj == "-" else proj
         return None
     if m := re.fullmatch(r"(.+?)[#!]\d+", s):
         return m.group(1).strip() or None
@@ -575,9 +586,7 @@ def project_matches(project: str, inside: Iterable[str]) -> bool:
     ins = [x.strip() for x in inside if isinstance(x, str) and x.strip()]
     if "/" in p:
         return window_scope.project_in(p, ins)
-    ins_low = {x.lower() for x in ins}
-    tails = {x.rsplit("/", 1)[-1] for x in ins_low if "/" in x}
-    return p in ins_low or p in tails
+    return any(x.lower().rsplit("/", 1)[-1] == p for x in ins)
 
 
 def _scan_rows() -> list[dict[str, Any]]:
@@ -670,8 +679,16 @@ def _scope_projects_for_links(
             if (p := r.get("project") or window_scope.repo_of(r))
         )
         if ws_projects:
-            matched = [p for p in ws_projects if project_matches(p, scope_projects)]
-            return matched or None
+            matched: list[str] = []
+            for p in ws_projects:
+                if not project_matches(p, scope_projects):
+                    continue
+                if "/" not in p:
+                    qual = [s for s in scope_projects if "/" in s and s.rsplit("/", 1)[-1].lower() == p.lower()]
+                    matched.append(qual[0] if len(qual) == 1 else p)
+                else:
+                    matched.append(p)
+            return _norm_projects(matched) or None
     return scope_projects
 
 
@@ -786,7 +803,7 @@ def capture_reply(
     scan_cache: list[dict[str, Any]] | None = None
     created: list[dict[str, Any]] = []
     with _book() as recs:
-        active_keys = {_task_dedupe_key(r) for r in recs if r.get("status") in ACTIVE_STATUSES}
+        active_recs = [r for r in recs if r.get("status") in ACTIVE_STATUSES]
         for spec in specs:
             links = dict(spec["links"])
             if chat and not links.get("chat"):
@@ -800,10 +817,9 @@ def capture_reply(
                 chat=None, due=spec["due"], next_check=None, note=None, now=now,
                 issue_forge=spec.get("issue_forge"), projects=use_projects,
             )
-            key = _task_dedupe_key(task)
-            if key in active_keys:
+            if any(_task_same_active(existing, task) for existing in active_recs):
                 continue
-            active_keys.add(key)
+            active_recs.append(task)
             recs.append(task)
             created.append(dict(task))
     for task in created:

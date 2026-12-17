@@ -487,6 +487,26 @@ def test_task_project_metadata_snapshot_capture_and_chat_context(gl_home, monkey
     )
     assert dup == []
 
+    # Bare #N ref captured across distinct projects must NOT collide and silently drop the second project's task.
+    bare_a = tasks.capture_reply(
+        "[task: Merge PR | done when: mr_merged | links: #42]",
+        chat="main_window", projects=["acme/alpha"], now=now - 32,
+    )
+    bare_b = tasks.capture_reply(
+        "[task: Merge PR | done when: mr_merged | links: #42]",
+        chat="main_window", projects=["acme/beta"], now=now - 31,
+    )
+    assert len(bare_a) == 1 and bare_a[0]["projects"] == ["acme/alpha"]
+    assert len(bare_b) == 1 and bare_b[0]["projects"] == ["acme/beta"]
+
+    # Forge-less row (repo: "alpha", project: "") inside ["acme/alpha"] window preserves qualified "acme/alpha" and degenerate URL returns None.
+    assert tasks._ref_project("https://example.com/-/issues/1") is None
+    assert tasks._scope_projects_for_links(
+        {"workspaces": ["ws-bare-a"], "mr": None, "issue": None, "chat": None},
+        ["acme/alpha"],
+        [{"name": "ws-bare-a", "path": "/wt/alpha/ws-bare-a", "repo": "alpha", "project": ""}],
+    ) == ["acme/alpha"]
+
     # Duplicate unlinked marker in another project window is NOT deduped against alpha's.
     captured_beta = tasks.capture_reply(
         "[task: Remind me to tag v2 | done when: manual]",

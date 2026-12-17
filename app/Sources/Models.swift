@@ -602,7 +602,8 @@ func appScopedPucks(_ pucks: [[String: Any]], scopes: [ProjectScope], trees: [[S
 
 private func taskRefProject(_ ref: String?) -> String? {
     guard let raw = ref?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
-    if let url = URL(string: raw), let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" {
+    if raw.contains("://") {
+        guard let url = URL(string: raw), let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else { return nil }
         let parts = url.path.split(separator: "/").map(String.init)
         if let idx = parts.lastIndex(where: { $0 == "merge_requests" || $0 == "pull" || $0 == "pulls" || $0 == "issues" }),
            idx >= 1, idx + 1 < parts.count {
