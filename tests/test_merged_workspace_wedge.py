@@ -174,8 +174,23 @@ def test_cleanup_save_and_drop_skipped(tmp_path, monkeypatch):
     assert saved[str(wt)]["commits"] == ["827f40b9 follow-up tweak"]
     loaded = dash._read_cleanup_skipped()
     assert str(wt) in loaded
+    cleanup.drop_skipped("")
     cleanup.drop_skipped(str(wt))
     assert dash._read_cleanup_skipped() == {}
+    cleanup.drop_skipped(str(wt))  # already absent
+
+    # Exercise all _skip_code branches and dirty/non-dir _skip_entry paths
+    assert cleanup._skip_code("MR #1 merged, but has uncommitted/untracked changes") == "dirty"
+    assert cleanup._skip_code("MR #1 merged, but its agent is stopped on a prompt waiting for you") == "waiting_prompt"
+    assert cleanup._skip_code("MR #1 closed, but its agent holds text you haven't sent") == "unsent_draft"
+    assert cleanup._skip_code("MR #1 merged, but claude runs in it outside Greenlight") == "outside_agent"
+    assert cleanup._skip_code("something else") == "other"
+    assert cleanup._skip_entry({"path": str(tmp_path / "missing"), "reason": "MR #1 merged, but has uncommitted/untracked changes"})["code"] == "dirty"
+    with mock.patch.object(cleanup, "git", return_value=" M a.py\n?? b.py\n"):
+        dirty_entry = cleanup._skip_entry({"path": str(wt), "reason": "MR #1 merged, but has uncommitted/untracked changes"})
+    assert dirty_entry["code"] == "dirty" and dirty_entry["dirty"] == 2
+    assert dash._cleanup_skip_for(str(wt), {str(wt): dirty_entry})["dirty"] == 2
+    assert dash._cleanup_skip_for(str(wt), {str(wt): {"code": "other"}}) is None
 
 
 def test_dash_attaches_cleanup_skip_to_sidebar_and_puck(tmp_path, monkeypatch):
@@ -202,12 +217,20 @@ def test_dash_attaches_cleanup_skip_to_sidebar_and_puck(tmp_path, monkeypatch):
     assert item["state"] == "done"
     assert item["cleanup_skip"]["code"] == "local_commits"
     assert item["cleanup_skip"]["commits"] == ["827f40b9 follow-up tweak"]
+    hosts = dash.WorkspaceHosts({})
+    puck = dash._dashboard_puck(row, {"path": str(wt), "branch": "oss-phase-1", "agents": []}, frame, hosts, {}, {})
+    assert puck["cleanup_skip"]["code"] == "local_commits"
 
 
-def test_tree_merge_blocks_unpushed_local_commits(tmp_path, monkeypatch):
+def test_unpushed_ahead_of_mr_and_tree_merge_guard(tmp_path, monkeypatch):
     monkeypatch.setattr(greenlight, "STATE", tmp_path)
+    assert dash._unpushed_ahead_of_mr("", "deadbeef") is False
     wt = tmp_path / "ws1"
     wt.mkdir()
+    with mock.patch.object(dash.subprocess, "run", return_value=mock.Mock(returncode=0, stdout="827f40b9\n")):
+        assert dash._unpushed_ahead_of_mr(str(wt), "deadbeef") is True
+    with mock.patch.object(dash.subprocess, "run", side_effect=OSError("no git")):
+        assert dash._unpushed_ahead_of_mr(str(wt), "deadbeef") is False
     row = {
         "id": "w1", "name": "ws1", "path": str(wt), "project": "cbarraford/greenlight",
         "forge": "github", "agent": {"state": "done"},
