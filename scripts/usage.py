@@ -56,8 +56,16 @@ from greenlight import CONFIG, DEFAULT_AGENTS, STATE
 TTL, RATE_WAIT, KEYCHAIN_WAIT, TIMEOUT, RESET_TIMEOUT = 60, 300, 6 * 3600, 8, 20
 _CODEX_RPC_MAX_BUF = 4 * 1024 * 1024
 _SAFE_TOKEN_RE = re.compile(r"[A-Za-z0-9_.:-]{1,256}\Z")
-_HTTP_CLIENT_ERR_RE = re.compile(r"(?:http|status)[\s:/=-]*(?:400|401|403|404|409|422)\b")
-_HTTP_SERVER_ERR_RE = re.compile(r"(?:http|status)[\s:/=-]*(?:500|502|503|504)\b")
+_HTTP_PREFIX = r"(?:http(?:/\d(?:\.\d)?)?(?:\s+(?:status|error))?|status(?:\s+code|_code)?)"
+_HTTP_SEP = r"(?:(?:\s*[:=](?!//)|\s+)[(\s]*|\s*\(\s*)"
+_HTTP_CLIENT_ERR_RE = re.compile(
+    rf"\b(?:{_HTTP_PREFIX}(?:\s+client\s+error)?{_HTTP_SEP}(?:400|401|403|404|409|422)"
+    r"|400\s+bad\s+request|401\s+unauthorized|403\s+forbidden|404\s+not\s+found|409\s+conflict|422\s+unprocessable)\b"
+)
+_HTTP_SERVER_ERR_RE = re.compile(
+    rf"\b(?:{_HTTP_PREFIX}(?:\s+server\s+error)?{_HTTP_SEP}(?:500|502|503|504)"
+    r"|500\s+internal\s+server\s+error|502\s+bad\s+gateway|503\s+service\s+unavailable|504\s+gateway\s+timeout)\b"
+)
 NAMES = {"claude": "Claude", "codex": "Codex", "opencode": "OpenCode", "pi": "Pi", "agy": "Antigravity", "gemini": "Gemini"}
 CLAUDE_URL = "https://api.anthropic.com/api/oauth/usage"
 CODEX_URL = "https://chatgpt.com/backend-api/wham/usage"

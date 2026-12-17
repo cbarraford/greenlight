@@ -1192,11 +1192,20 @@ def test_uncertain_reset_skips_stale_rollout_and_normalizes_reset_edge_cases(pro
     (rdir / "rollout-recent.jsonl").write_text(json.dumps(_rollout_line(resets_at=now + 3600, ts=datetime.fromtimestamp(now, UTC).isoformat(), pct=98.0)) + "\n")
     monkeypatch.delenv("GREENLIGHT_USAGE", raising=False)
 
-    # 1. Uncertain RPC error (-32603, bare 400 ms / req-404 on 502) skips rollout fallback
+    # 1. Uncertain RPC error classification: reqwest/HTTP/codex-rs 5xx vs 4xx + false-positive guards
     assert usage._is_uncertain_rpc_error({"code": -32603, "message": "upstream failure"}) is True
     assert usage._is_uncertain_rpc_error({"code": -32603, "message": "upstream timed out after 400 ms"}) is True
     assert usage._is_uncertain_rpc_error({"code": -32000, "message": "HTTP 502 upstream error (req-404)"}) is True
+    assert usage._is_uncertain_rpc_error({"code": -32000, "message": "HTTP status server error (502 Bad Gateway) for url (https://chatgpt.com/x)"}) is True
+    assert usage._is_uncertain_rpc_error({"code": -32000, "message": "HTTP/1.1 502 Bad Gateway"}) is True
+    assert usage._is_uncertain_rpc_error({"code": -32000, "message": "status code 502"}) is True
+    assert usage._is_uncertain_rpc_error({"code": -32000, "message": "POST http://400.local/consume failed: 502 Bad Gateway"}) is True
     assert usage._is_uncertain_rpc_error({"code": -32000, "message": "HTTP 404 resource missing"}) is False
+    assert usage._is_uncertain_rpc_error({"code": -32603, "message": "HTTP status client error (400 Bad Request) for url (https://chatgpt.com/x)"}) is False
+    assert usage._is_uncertain_rpc_error({"code": -32603, "message": "POST https://chatgpt.com/consume failed: 400 Bad Request; body={}"}) is False
+    assert usage._is_uncertain_rpc_error({"code": -32603, "message": "POST https://chatgpt.com/consume failed: 422 Unprocessable Entity"}) is False
+    assert usage._is_uncertain_rpc_error({"code": -32603, "message": "HTTP/1.1 409 Conflict"}) is False
+    assert usage._is_uncertain_rpc_error({"code": -32000, "message": "failed fetching http://500.example.com/x"}) is False
 
     monkeypatch.setattr(usage, "_codex_rpc", lambda env, m, p, timeout=20: ("rpc_error", {"code": -32603, "message": "upstream failure"}))
     monkeypatch.setattr(usage, "_get", lambda *a, **kw: (_ for _ in ()).throw(usage.Failed("can't reach the usage API", "network")))
