@@ -17,7 +17,6 @@ to diag; only enum-like tokens and integer counts. Stdlib only.
 import argparse
 import json
 import math
-import os
 import re
 import sys
 import time
@@ -30,25 +29,26 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import diag  # noqa: E402
 from _gl import state_io  # noqa: E402
 
-STATE = Path(os.environ.get("GREENLIGHT_HOME") or Path.home() / ".greenlight")
 KINDS = ("morning", "handoff")
 ACTIVE_TASK_STATUSES = frozenset({"open", "waiting", "blocked"})
 STALL_AFTER = 24 * 3600
 OVERNIGHT_DEFAULT_SECS = 16 * 3600
-YESTERDAY_SECS = 24 * 3600
+DAY_SECS = 24 * 3600
 MAX_WAITING_DECISIONS = 3
 MAX_HIGHLIGHTS = 5
 MAX_MARKDOWN_CHARS = 6000
 MAX_HEADLINE_CHARS = 180
 MAX_SPOKEN_CHARS = 600
+AUTONOMY_GATES = frozenset({"signoff", "merge-held"})
+LOOP_MAX = 10
 
 _MERGE_CMD_RE = re.compile(
-    r"^(?:ran\s+)?(?:(?:(gh)\s+pr\s+merge\b|(glab)\s+mr\s+merge\b)|.*audit\.py\s+checked-merge\b.*--(github|gitlab)\b)",
+    r"^(?:ran\s+)?(?:gh\s+pr\s+merge\b|glab\s+mr\s+merge\b|\S+\s+\S*audit\.py\s+checked-merge\s+(?:github|gitlab)\b)",
     re.I,
 )
 _MERGED_REASON_RE = re.compile(r"\bmerged\b", re.I)
 _REASON_MR_RE = re.compile(r"\b(?:MR|PR)\s+([#!]\d+)\b", re.I)
-_MOVED_DID_PREFIXES = ("dispatched", "auto-verified", "re-reviewed", "adopt", "ci-retry", "backfilled goal")
+_MOVED_DID_PREFIXES = ("dispatched", "auto-verified", "re-reviewed", "ci-retry", "backfilled goal")
 _CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*\n(.*?)\n```\s*\Z", re.S)
 _HUMAN_GATE_STEPS = frozenset({"merge", "merge-held", "approved", "ready", "signoff", "audit-blocked"})
 _AGENT_WAIT_KINDS = frozenset({"agent-waiting", "agent-stuck", "trust-prompt", "trust"})
@@ -61,19 +61,19 @@ _STEP_MOVE_PRIORITY = {
 
 
 def _state_dir(state: Path | None = None) -> Path:
-    return state if state is not None else Path(os.environ.get("GREENLIGHT_HOME") or STATE)
+    return state if state is not None else diag.home()
 
 
 def _as_dict(val: Any) -> dict[str, Any]:
     return val if isinstance(val, dict) else {}
 
 
+def _as_list(val: Any) -> list[Any]:
+    return val if isinstance(val, list) else []
+
+
 def _read_json_obj(path: Path) -> dict[str, Any]:
-    try:
-        data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
-        return {}
+    return _as_dict(state_io.read_json(path))
 
 
 def _read_jsonl(path: Path) -> list[dict[str, Any]]:
@@ -96,13 +96,17 @@ def _read_jsonl(path: Path) -> list[dict[str, Any]]:
 
 
 def _parse_ts(val: Any, tz: Any = None) -> int | None:
-    """Parse an epoch-seconds number or ISO-8601 string into int epoch seconds, else None."""
+    """Parse epoch seconds, epoch milliseconds (cleanup.py), or ISO-8601 string into int epoch seconds."""
     if isinstance(val, bool) or val is None:
         return None
     if isinstance(val, (int, float)):
-        if not math.isfinite(val) or val < 100_000_000 or val > 10_000_000_000:
+        if not math.isfinite(val):
             return None
-        return int(val)
+        if 100_000_000 <= val <= 10_000_000_000:
+            return int(val)
+        if 100_000_000_000 <= val <= 10_000_000_000_000:
+            return int(val / 1000)
+        return None
     if not isinstance(val, str):
         return None
     raw = val.strip()
@@ -119,27 +123,25 @@ def _parse_ts(val: Any, tz: Any = None) -> int | None:
 
 
 def _parse_due(val: Any, tz: Any = None) -> int | None:
-    """Parse a task due date/datetime; date-only YYYY-MM-DD counts as end of that local day."""
+    """Parse a task due date/datetime; date-only YYYY-MM-DD maps to 23:59:59 local time."""
     if not isinstance(val, str):
         return None
     raw = val.strip()
     if not raw:
         return None
     if re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw):
-        try:
-            d = datetime.fromisoformat(raw)
-        except ValueError:
-            return None
-        d = d.replace(hour=23, minute=59, second=59)
-        d = d.replace(tzinfo=tz) if tz is not None else d.astimezone()
-        return int(d.timestamp())
+        raw = f"{raw}T23:59:59"
     return _parse_ts(raw, tz=tz)
 
 
-def _local_day_bounds(now: int, tz: Any = None) -> tuple[int, int]:
+def _local_day_bounds(now: int, *, day_offset: int = 0, tz: Any = None) -> tuple[int, int]:
+    """Local [00:00:00, 23:59:59] epoch bounds for `now`'s local calendar day + `day_offset` (DST-safe)."""
     dt = datetime.fromtimestamp(now, tz=tz) if tz is not None else datetime.fromtimestamp(now).astimezone()
-    start = dt.replace(hour=0, minute=0, second=0, microsecond=0)
-    end = start + timedelta(days=1) - timedelta(seconds=1)
+    day = dt.date() + timedelta(days=day_offset)
+    start_naive = datetime(day.year, day.month, day.day, 0, 0, 0)
+    end_naive = datetime(day.year, day.month, day.day, 23, 59, 59)
+    start = start_naive.replace(tzinfo=tz) if tz is not None else start_naive.astimezone()
+    end = end_naive.replace(tzinfo=tz) if tz is not None else end_naive.astimezone()
     return int(start.timestamp()), int(end.timestamp())
 
 
@@ -165,7 +167,7 @@ def _mr_ref_str(mr_val: Any, forge: str = "") -> str:
         if isinstance(ref, str) and ref.strip():
             return ref.strip()
         iid = mr_val.get("iid")
-        if isinstance(iid, int):
+        if isinstance(iid, int) and not isinstance(iid, bool):
             sigil = "!" if (mr_val.get("forge") or forge) == "gitlab" else "#"
             return f"{sigil}{iid}"
         return ""
@@ -188,26 +190,71 @@ def _is_open_decision(r: dict[str, Any]) -> bool:
 
 
 def _extract_ws_list(r: dict[str, Any]) -> list[str]:
-    wss = r.get("workspaces") or r.get("ws")
-    if isinstance(wss, list):
-        return [str(x).strip() for x in wss if isinstance(x, str) and x.strip()]
-    w = r.get("workspace")
-    return [w.strip()] if isinstance(w, str) and w.strip() else []
+    """Extract workspace names from `workspaces` (list of situation dicts or strings), `ws`, or `workspace`."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for field in ("workspaces", "ws"):
+        for x in _as_list(r.get(field)):
+            name = x.strip() if isinstance(x, str) else (
+                str(x.get("workspace") or x.get("name") or "").strip() if isinstance(x, dict) else ""
+            )
+            if name and name.lower() not in seen:
+                seen.add(name.lower())
+                out.append(name)
+    if not out:
+        w = r.get("workspace")
+        if isinstance(w, str) and w.strip():
+            out.append(w.strip())
+    return out
+
+
+def _fill_missing(dst: dict[str, Any], src: dict[str, Any]) -> None:
+    for f in ("title", "repo", "mr", "ws"):
+        if not dst.get(f) and src.get(f):
+            dst[f] = src[f]
+
+
+def _merged_log_item(e: dict[str, Any], since: int, now: int) -> dict[str, Any] | None:
+    ets = _parse_ts(e.get("ts"))
+    if ets is None or not (since <= ets <= now):
+        return None
+    did = str(e.get("did") or "")
+    reason = str(e.get("reason") or "")
+    is_cmd_merge = e.get("ok") is True and bool(_MERGE_CMD_RE.match(did))
+    is_cleanup_merge = e.get("removed") is True and bool(_MERGED_REASON_RE.search(reason))
+    if not (is_cmd_merge or is_cleanup_merge):
+        return None
+    explicit_mts = _parse_ts(e.get("merged_at"))
+    if explicit_mts is not None and explicit_mts < since:
+        return None
+    ws = str(e.get("ws") or e.get("name") or "").strip()
+    repo = str(e.get("repo") or e.get("project") or "").strip()
+    ref = _mr_ref_str(e.get("mr"), str(e.get("forge") or ""))
+    if not ref:
+        m = _REASON_MR_RE.search(reason)
+        if m:
+            ref = m.group(1)
+    if not (ws or ref):
+        return None
+    return {"ws": ws, "repo": repo, "mr": ref, "title": "", "ts": explicit_mts or ets}
 
 
 def _collect_merged(rows: list[dict[str, Any]], logs: list[dict[str, Any]], since: int, now: int) -> list[dict[str, Any]]:
     by_key: dict[str, dict[str, Any]] = {}
+    ws_to_key: dict[str, str] = {}
 
-    def add(key: str, item: dict[str, Any]) -> None:
-        prev = by_key.get(key)
+    def add(item: dict[str, Any]) -> None:
+        key = _merge_key(item.get("repo", ""), item.get("mr", ""), item.get("ws", ""))
+        ws_l = (item.get("ws") or "").lower()
+        target_key = key if key in by_key else ws_to_key.get(ws_l, key)
+        prev = by_key.get(target_key)
         if prev is None:
-            by_key[key] = item
-            return
-        # Prefer richer metadata (title, repo, mr, ws) and latest timestamp
-        for f in ("title", "repo", "mr", "ws"):
-            if not prev.get(f) and item.get(f):
-                prev[f] = item[f]
-        prev["ts"] = max(int(prev.get("ts") or 0), int(item.get("ts") or 0))
+            by_key[target_key] = item
+        else:
+            _fill_missing(prev, item)
+            prev["ts"] = max(int(prev.get("ts") or 0), int(item.get("ts") or 0))
+        if ws_l:
+            ws_to_key[ws_l] = target_key
 
     for row in rows:
         mr = _as_dict(row.get("mr"))
@@ -216,39 +263,17 @@ def _collect_merged(rows: list[dict[str, Any]], logs: list[dict[str, Any]], sinc
         mts = _parse_ts(mr.get("merged_at"))
         if mts is None or not (since <= mts <= now):
             continue
-        ws = str(row.get("name") or "").strip()
-        repo = str(row.get("project") or "").strip()
-        ref = _mr_ref_str(mr, str(row.get("forge") or ""))
-        add(_merge_key(repo, ref, ws), {
-            "ws": ws, "repo": repo, "mr": ref, "title": _clean_text(mr.get("title") or row.get("goal") or "", 90), "ts": mts,
+        add({
+            "ws": str(row.get("name") or "").strip(),
+            "repo": str(row.get("project") or "").strip(),
+            "mr": _mr_ref_str(mr, str(row.get("forge") or "")),
+            "title": _clean_text(mr.get("title") or row.get("goal") or "", 90),
+            "ts": mts,
         })
 
     for e in logs:
-        ets = _parse_ts(e.get("ts"))
-        if ets is None or not (since <= ets <= now):
-            continue
-        did = str(e.get("did") or "")
-        reason = str(e.get("reason") or "")
-        is_cmd_merge = e.get("ok") is True and bool(_MERGE_CMD_RE.match(did))
-        is_cleanup_merge = e.get("removed") is True and bool(_MERGED_REASON_RE.search(reason))
-        if not (is_cmd_merge or is_cleanup_merge):
-            continue
-        # If cleanup recorded an explicit merged_at before the window, don't count it as overnight
-        explicit_mts = _parse_ts(e.get("merged_at"))
-        if explicit_mts is not None and explicit_mts < since:
-            continue
-        ws = str(e.get("ws") or e.get("name") or "").strip()
-        repo = str(e.get("repo") or "").strip()
-        ref = _mr_ref_str(e.get("mr"), str(e.get("forge") or ""))
-        if not ref:
-            m = _REASON_MR_RE.search(reason)
-            if m:
-                ref = m.group(1)
-        if not (ws or ref):
-            continue
-        add(_merge_key(repo, ref, ws), {
-            "ws": ws, "repo": repo, "mr": ref, "title": "", "ts": explicit_mts or ets,
-        })
+        if (item := _merged_log_item(e, since, now)) is not None:
+            add(item)
 
     return sorted(by_key.values(), key=lambda x: (-int(x.get("ts") or 0), x.get("ws") or ""))
 
@@ -261,13 +286,45 @@ def _move_summary(did: str) -> str:
         return "auto-verified"
     if "re-reviewed" in low:
         return "re-reviewed diff"
-    if low.startswith("adopt"):
+    if low == "adopt":
         return "adopted workspace"
     if "ci-retry" in low:
         return "retried CI"
     if "backfilled goal" in low:
         return "backfilled goal"
     return _clean_text(did, 70)
+
+
+def _is_moved_log(e: dict[str, Any]) -> bool:
+    if e.get("ok") is False or e.get("error"):
+        return False
+    did = str(e.get("did") or "").strip()
+    if not did or _MERGE_CMD_RE.match(did):
+        return False
+    low = did.lower()
+    if "failed" in low:
+        return False
+    return low == "adopt" or low.startswith(_MOVED_DID_PREFIXES) or low.startswith("ran ")
+
+
+def _moved_row_item(row: dict[str, Any], since: int, now: int) -> dict[str, Any] | None:
+    mr = _as_dict(row.get("mr"))
+    if str(mr.get("state") or "").lower() not in ("opened", "open"):
+        return None
+    uts = _parse_ts(mr.get("updated_at"))
+    if uts is None or not (since <= uts <= now):
+        return None
+    step = str(_as_dict(row.get("next")).get("step") or "").strip()
+    return {
+        "ws": str(row.get("name") or "").strip(),
+        "repo": str(row.get("project") or "").strip(),
+        "mr": _mr_ref_str(mr, str(row.get("forge") or "")),
+        "title": _clean_text(mr.get("title") or "", 80),
+        "step": step,
+        "summary": f"at {step}" if step else "PR updated",
+        "ts": uts,
+        "rank": _STEP_MOVE_PRIORITY.get(step, 7),
+    }
 
 
 def _collect_moved(
@@ -279,55 +336,48 @@ def _collect_moved(
 ) -> list[dict[str, Any]]:
     merged_keys = {_merge_key(m.get("repo", ""), m.get("mr", ""), m.get("ws", "")) for m in merged}
     merged_ws = {m["ws"].lower() for m in merged if m.get("ws")}
-    by_ws: dict[str, dict[str, Any]] = {}
+    by_key: dict[str, dict[str, Any]] = {}
+    ws_to_key: dict[str, str] = {}
 
-    def record(key: str, item: dict[str, Any]) -> None:
-        if key in merged_keys or (item.get("ws") and item["ws"].lower() in merged_ws):
+    def record(item: dict[str, Any]) -> None:
+        key = _merge_key(item.get("repo", ""), item.get("mr", ""), item.get("ws", ""))
+        ws_l = (item.get("ws") or "").lower()
+        if key in merged_keys or (ws_l and ws_l in merged_ws):
             return
-        prev = by_ws.get(key)
-        if prev is None or item["rank"] < prev["rank"] or (item["rank"] == prev["rank"] and item["ts"] > prev["ts"]):
-            by_ws[key] = item
+        target_key = key if key in by_key else ws_to_key.get(ws_l, key)
+        prev = by_key.get(target_key)
+        if prev is None:
+            by_key[target_key] = item
+        elif item["rank"] < prev["rank"] or (item["rank"] == prev["rank"] and item["ts"] > prev["ts"]):
+            _fill_missing(item, prev)
+            by_key[target_key] = item
+        else:
+            _fill_missing(prev, item)
+        if ws_l:
+            ws_to_key[ws_l] = target_key
 
     for row in rows:
-        mr = _as_dict(row.get("mr"))
-        if str(mr.get("state") or "").lower() not in ("opened", "open"):
-            continue
-        uts = _parse_ts(mr.get("updated_at"))
-        if uts is None or not (since <= uts <= now):
-            continue
-        ws = str(row.get("name") or "").strip()
-        repo = str(row.get("project") or "").strip()
-        ref = _mr_ref_str(mr, str(row.get("forge") or ""))
-        step = str((row.get("next") or {}).get("step") or "").strip()
-        rank = _STEP_MOVE_PRIORITY.get(step, 7)
-        summary = f"at {step}" if step else "PR updated"
-        record(_merge_key(repo, ref, ws), {
-            "ws": ws, "repo": repo, "mr": ref, "title": _clean_text(mr.get("title") or "", 80),
-            "step": step, "summary": summary, "ts": uts, "rank": rank,
-        })
+        if (item := _moved_row_item(row, since, now)) is not None:
+            record(item)
 
     for e in logs:
         ets = _parse_ts(e.get("ts"))
-        if ets is None or not (since <= ets <= now):
-            continue
-        did = str(e.get("did") or "").strip()
-        if not did or e.get("ok") is False or _MERGE_CMD_RE.match(did):
-            continue
-        if not (did.lower().startswith(_MOVED_DID_PREFIXES) or did.lower().startswith("ran ")):
-            continue
         ws = str(e.get("ws") or e.get("name") or "").strip()
-        if not ws:
+        if ets is None or not ws or not (since <= ets <= now) or not _is_moved_log(e):
             continue
-        repo = str(e.get("repo") or "").strip()
-        ref = _mr_ref_str(e.get("mr"), str(e.get("forge") or ""))
         step = str(e.get("step") or "").strip()
-        rank = _STEP_MOVE_PRIORITY.get(step, 6)
-        record(_merge_key(repo, ref, ws), {
-            "ws": ws, "repo": repo, "mr": ref, "title": "", "step": step,
-            "summary": _move_summary(did), "ts": ets, "rank": rank,
+        record({
+            "ws": ws,
+            "repo": str(e.get("repo") or e.get("project") or "").strip(),
+            "mr": _mr_ref_str(e.get("mr"), str(e.get("forge") or "")),
+            "title": "",
+            "step": step,
+            "summary": _move_summary(str(e.get("did") or "").strip()),
+            "ts": ets,
+            "rank": _STEP_MOVE_PRIORITY.get(step, 6),
         })
 
-    items = sorted(by_ws.values(), key=lambda x: (x["rank"], -int(x.get("ts") or 0), x.get("ws") or ""))
+    items = sorted(by_key.values(), key=lambda x: (x["rank"], -int(x.get("ts") or 0), x.get("ws") or ""))
     for it in items:
         it.pop("rank", None)
     return items
@@ -359,8 +409,9 @@ def _collect_waiting(rows: list[dict[str, Any]], decs: list[dict[str, Any]]) -> 
             covered_ws.add(w.lower())
         kind = str(r.get("kind") or "other")
         step = str(r.get("step") or "")
-        qtext = _clean_text(r.get("shown") or r.get("question") or "", 140)
-        opts = [str(o) for o in (r.get("options") or []) if isinstance(o, str) and o.strip()][:3]
+        qtext = _clean_text(r.get("question") or "", 140)
+        raw_opts = _as_list(r.get("shown")) or _as_list(r.get("options"))
+        opts = [o.strip() for o in raw_opts if isinstance(o, str) and o.strip()][:3]
         items.append({
             "id": str(r.get("id") or ""),
             "kind": kind,
@@ -412,19 +463,26 @@ def _collect_waiting(rows: list[dict[str, Any]], decs: list[dict[str, Any]]) -> 
 
 
 def _task_closed_ts(task: dict[str, Any]) -> int | None:
-    hist = task.get("history")
-    if isinstance(hist, list):
-        for entry in reversed(hist):
-            if isinstance(entry, dict) and str(entry.get("note") or "").lower().startswith("closed"):
-                ts = _parse_ts(entry.get("ts"))
-                if ts is not None:
-                    return ts
-        for entry in reversed(hist):
-            if isinstance(entry, dict):
-                ts = _parse_ts(entry.get("ts"))
-                if ts is not None:
-                    return ts
+    hist = _as_list(task.get("history"))
+    for entry in reversed(hist):
+        if isinstance(entry, dict) and str(entry.get("note") or "").lower().startswith("closed"):
+            ts = _parse_ts(entry.get("ts"))
+            if ts is not None:
+                return ts
+    for entry in reversed(hist):
+        if isinstance(entry, dict):
+            ts = _parse_ts(entry.get("ts"))
+            if ts is not None:
+                return ts
     return _parse_ts(task.get("ts"))
+
+
+def _task_stall_info(task: dict[str, Any], now_ts: int) -> tuple[bool, float]:
+    watch = _as_dict(task.get("watch"))
+    moved_at = _parse_ts(watch.get("moved_at")) or _parse_ts(task.get("ts")) or now_ts
+    age = max(0, now_ts - moved_at)
+    stalled = _parse_ts(watch.get("stalled_at")) is not None or age >= STALL_AFTER
+    return stalled, round(age / 3600, 1)
 
 
 def _collect_tasks(task_list: list[dict[str, Any]], now: int, yesterday_since: int, tz: Any = None) -> dict[str, Any]:
@@ -432,7 +490,6 @@ def _collect_tasks(task_list: list[dict[str, Any]], now: int, yesterday_since: i
     due_today: list[dict[str, Any]] = []
     stalled: list[dict[str, Any]] = []
     closed: list[dict[str, Any]] = []
-    open_total = 0
 
     for t in task_list:
         if not isinstance(t, dict):
@@ -443,33 +500,37 @@ def _collect_tasks(task_list: list[dict[str, Any]], now: int, yesterday_since: i
         if not text:
             continue
         if status in ACTIVE_TASK_STATUSES:
-            open_total += 1
             due_raw = t.get("due")
             due_ts = _parse_due(due_raw, tz=tz)
             if due_ts is not None and due_ts <= today_end:
                 due_today.append({
                     "id": tid, "text": text, "status": status,
-                    "due": str(due_raw), "overdue": due_ts < now, "due_ts": due_ts,
+                    "due": str(due_raw), "overdue": due_ts < now, "_sort": due_ts,
                 })
-            watch = _as_dict(t.get("watch"))
-            moved_at = _parse_ts(watch.get("moved_at")) or _parse_ts(t.get("ts")) or now
-            stalled_at = _parse_ts(watch.get("stalled_at"))
-            age = max(0, now - moved_at)
-            if stalled_at is not None or age >= STALL_AFTER:
-                stalled.append({
-                    "id": tid, "text": text, "status": status, "stalled_h": round(age / 3600, 1),
-                })
+            is_stalled, stalled_h = _task_stall_info(t, now)
+            if is_stalled:
+                stalled.append({"id": tid, "text": text, "status": status, "stalled_h": stalled_h})
         elif status == "done":
             cts = _task_closed_ts(t)
             if cts is not None and yesterday_since <= cts <= now:
                 closed.append({
-                    "id": tid, "text": text, "evidence": _clean_text(t.get("evidence") or "", 90), "closed_ts": cts,
+                    "id": tid, "text": text, "evidence": _clean_text(t.get("evidence") or "", 90), "_sort": cts,
                 })
 
-    due_today.sort(key=lambda x: (not x["overdue"], x["due_ts"], x["id"]))
+    due_today.sort(key=lambda x: (not x["overdue"], x["_sort"], x["id"]))
     stalled.sort(key=lambda x: (-x["stalled_h"], x["id"]))
-    closed.sort(key=lambda x: (-x["closed_ts"], x["id"]))
-    return {"open_total": open_total, "due_today": due_today, "stalled": stalled, "closed_since_yesterday": closed}
+    closed.sort(key=lambda x: (-x["_sort"], x["id"]))
+    for group in (due_today, closed):
+        for item in group:
+            item.pop("_sort", None)
+    return {
+        "due_today_total": len(due_today),
+        "due_today": due_today[:MAX_HIGHLIGHTS],
+        "stalled_total": len(stalled),
+        "stalled": stalled[:MAX_HIGHLIGHTS],
+        "closed_total": len(closed),
+        "closed_since_yesterday": closed[:MAX_HIGHLIGHTS],
+    }
 
 
 def _collect_auto_decided(
@@ -479,14 +540,19 @@ def _collect_auto_decided(
     now: int,
 ) -> list[dict[str, Any]]:
     by_key: dict[str, dict[str, Any]] = {}
+    excluded_records: set[str] = set()
 
     for e in autos:
-        if e.get("act") != "auto" or e.get("undone") or e.get("cancelled"):
+        if e.get("act") != "auto":
+            continue
+        rec_id = str(e.get("record") or "").strip()
+        if e.get("undone") or e.get("cancelled"):
+            if rec_id:
+                excluded_records.add(rec_id)
             continue
         ets = _parse_ts(e.get("ts"))
         if ets is None or not (since <= ets <= now):
             continue
-        rec_id = str(e.get("record") or "").strip()
         dedupe = f"rec:{rec_id}" if rec_id else f"key:{e.get('key') or e.get('id')}:{ets}"
         wss = _extract_ws_list(e)
         by_key[dedupe] = {
@@ -500,12 +566,14 @@ def _collect_auto_decided(
         }
 
     for r in decs:
-        if r.get("answer_via") != "auto" or r.get("undone"):
+        if r.get("answer_via") != "auto" or r.get("undone") or r.get("did") == "undone":
+            continue
+        rec_id = str(r.get("id") or "").strip()
+        if rec_id and rec_id in excluded_records:
             continue
         ats = _parse_ts(r.get("answered"))
         if ats is None or not (since <= ats <= now):
             continue
-        rec_id = str(r.get("id") or "").strip()
         dedupe = f"rec:{rec_id}" if rec_id else f"key:{r.get('key')}:{ats}"
         if dedupe in by_key:
             continue
@@ -515,7 +583,7 @@ def _collect_auto_decided(
             "kind": str(r.get("kind") or "other"),
             "ws": wss[0] if wss else "",
             "choice": _clean_text(r.get("answer") or "", 60),
-            "prob": (r.get("proposal") or {}).get("prob") if isinstance(r.get("proposal"), dict) else None,
+            "prob": _as_dict(r.get("proposal")).get("prob"),
             "text": _clean_text(r.get("question") or "", 100),
             "ts": ats,
         }
@@ -523,27 +591,13 @@ def _collect_auto_decided(
     return sorted(by_key.values(), key=lambda x: (-int(x.get("ts") or 0), x.get("kind") or ""))
 
 
-def _load_sources(state: Path, rows: list[dict[str, Any]] | None = None) -> dict[str, Any]:
-    if rows is None:
-        last = _read_json_obj(state / "last.json")
-        raw_rows = last.get("rows")
-        scan_rows = [r for r in raw_rows if isinstance(r, dict)] if isinstance(raw_rows, list) else []
-    else:
-        scan_rows = [r for r in rows if isinstance(r, dict)]
-    tasks_raw = _read_json_obj(state / "tasks.json").get("tasks")
-    task_list = [t for t in tasks_raw if isinstance(t, dict)] if isinstance(tasks_raw, list) else []
-    autos_cfg = _read_json_obj(state / "autonomy.json")
-    automations = _read_json_obj(state / "automations.json")
-    return {
-        "rows": scan_rows,
-        "decisions": _read_jsonl(state / "decisions.jsonl"),
-        "autonomy": _read_jsonl(state / "autonomy.jsonl"),
-        "autonomy_cfg": autos_cfg,
-        "logs": _read_jsonl(state / "log.jsonl"),
-        "tasks": task_list,
-        "automations": automations,
-        "brief_state": _read_json_obj(state / "brief.json"),
-    }
+def _load_rows(state: Path, rows: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+    raw = _as_list(_read_json_obj(state / "last.json").get("rows")) if rows is None else rows
+    return [r for r in raw if isinstance(r, dict)]
+
+
+def _load_tasks(state: Path) -> list[dict[str, Any]]:
+    return [t for t in _as_list(_read_json_obj(state / "tasks.json").get("tasks")) if isinstance(t, dict)]
 
 
 def collect_morning_facts(
@@ -557,27 +611,31 @@ def collect_morning_facts(
     """Assemble structured facts for Chief's morning brief."""
     st = _state_dir(state)
     now_ts = int(time.time()) if now is None else int(now)
-    src = _load_sources(st, rows=rows)
+    scan_rows = _load_rows(st, rows=rows)
+    decs = _read_jsonl(st / "decisions.jsonl")
+    autos = _read_jsonl(st / "autonomy.jsonl")
+    logs = _read_jsonl(st / "log.jsonl")
+    task_list = _load_tasks(st)
     if since is not None:
         overnight_since = int(since)
         yesterday_since = int(since)
     else:
-        last_handoff = _parse_ts(src["brief_state"].get("last_handoff_ts"))
-        if last_handoff is not None and (now_ts - YESTERDAY_SECS) <= last_handoff <= (now_ts - 3600):
+        last_handoff = _parse_ts(_read_json_obj(st / "brief.json").get("last_handoff_ts"))
+        if last_handoff is not None and (now_ts - DAY_SECS) <= last_handoff <= (now_ts - 3600):
             overnight_since = last_handoff
         else:
             overnight_since = now_ts - OVERNIGHT_DEFAULT_SECS
-        yesterday_since = now_ts - YESTERDAY_SECS
+        yesterday_since = now_ts - DAY_SECS
 
-    merged = _collect_merged(src["rows"], src["logs"], overnight_since, now_ts)
-    moved = _collect_moved(src["rows"], src["logs"], merged, overnight_since, now_ts)
-    waiting = _collect_waiting(src["rows"], src["decisions"])
-    task_facts = _collect_tasks(src["tasks"], now_ts, yesterday_since, tz=tz)
-    auto_decided = _collect_auto_decided(src["autonomy"], src["decisions"], overnight_since, now_ts)
+    merged = _collect_merged(scan_rows, logs, overnight_since, now_ts)
+    moved = _collect_moved(scan_rows, logs, merged, overnight_since, now_ts)
+    waiting = _collect_waiting(scan_rows, decs)
+    task_facts = _collect_tasks(task_list, now_ts, yesterday_since, tz=tz)
+    auto_decided = _collect_auto_decided(autos, decs, overnight_since, now_ts)
     empty = (
         len(waiting) == 0
-        and len(task_facts["due_today"]) == 0
-        and len(task_facts["stalled"]) == 0
+        and task_facts["due_today_total"] == 0
+        and task_facts["stalled_total"] == 0
         and len(auto_decided) == 0
     )
     return {
@@ -647,7 +705,7 @@ def _collect_running_workspaces(rows: list[dict[str, Any]]) -> list[dict[str, An
 
 
 def _collect_held_tasks(task_list: list[dict[str, Any]], now_ts: int, tz: Any = None) -> list[dict[str, Any]]:
-    tomorrow_end = _local_day_bounds(now_ts + YESTERDAY_SECS, tz=tz)[1]
+    tomorrow_end = _local_day_bounds(now_ts, day_offset=1, tz=tz)[1]
     out: list[dict[str, Any]] = []
     for t in task_list:
         if str(t.get("status") or "").lower() not in ACTIVE_TASK_STATUSES:
@@ -655,13 +713,26 @@ def _collect_held_tasks(task_list: list[dict[str, Any]], now_ts: int, tz: Any = 
         text = _clean_text(t.get("text") or "", 100)
         if not text:
             continue
-        watch = _as_dict(t.get("watch"))
         due_ts = _parse_due(t.get("due"), tz=tz)
-        moved_at = _parse_ts(watch.get("moved_at")) or _parse_ts(t.get("ts")) or now_ts
-        stalled = bool(watch.get("stalled_at")) or (now_ts - moved_at) >= STALL_AFTER
+        stalled, _ = _task_stall_info(t, now_ts)
         if stalled or (due_ts is not None and due_ts <= tomorrow_end):
             out.append({"id": str(t.get("id") or ""), "text": text, "due": str(t.get("due") or ""), "stalled": stalled})
     return out
+
+
+def _valid_loop_limit(val: Any) -> int | None:
+    if isinstance(val, int) and not isinstance(val, bool) and 0 <= val <= LOOP_MAX:
+        return val
+    return None
+
+
+def _resolve_loop_limit(state: Path, acfg: dict[str, Any]) -> int:
+    if (lim := _valid_loop_limit(acfg.get("loop_limit"))) is not None:
+        return lim
+    cfg_auto = _as_dict(_read_json_obj(state / "config.json").get("autonomy"))
+    if (lim := _valid_loop_limit(cfg_auto.get("loop_limit"))) is not None:
+        return lim
+    return 2
 
 
 def collect_handoff_facts(
@@ -675,18 +746,22 @@ def collect_handoff_facts(
     """Assemble structured facts for Chief's end-of-day handoff."""
     st = _state_dir(state)
     now_ts = int(time.time()) if now is None else int(now)
-    src = _load_sources(st, rows=rows)
+    scan_rows = _load_rows(st, rows=rows)
+    decs = _read_jsonl(st / "decisions.jsonl")
+    task_list = _load_tasks(st)
+    acfg = _read_json_obj(st / "autonomy.json")
+    automations = _read_json_obj(st / "automations.json")
 
-    enabled_autos = _collect_enabled_automations(src["automations"])
-    running_ws = _collect_running_workspaces(src["rows"])
-    acfg = src["autonomy_cfg"]
-    auto_kinds = sorted({str(k).strip() for k in (acfg.get("auto") or []) if isinstance(k, str) and k.strip()})
-    raw_bars = acfg.get("written_bar")
-    written_bar = [b for b in raw_bars if isinstance(b, dict)] if isinstance(raw_bars, list) else []
-    raw_lim = acfg.get("loop_limit")
-    loop_limit = raw_lim if isinstance(raw_lim, int) and not isinstance(raw_lim, bool) else 2
-    waiting = _collect_waiting(src["rows"], src["decisions"])
-    held_tasks = _collect_held_tasks(src["tasks"], now_ts, tz=tz)
+    enabled_autos = _collect_enabled_automations(automations)
+    running_ws = _collect_running_workspaces(scan_rows)
+    auto_kinds = sorted({
+        k.strip() for k in _as_list(acfg.get("auto"))
+        if isinstance(k, str) and k.strip() and k.strip() not in AUTONOMY_GATES
+    })
+    written_bar = [b for b in _as_list(acfg.get("written_bar")) if isinstance(b, dict)]
+    loop_limit = _resolve_loop_limit(st, acfg)
+    waiting = _collect_waiting(scan_rows, decs)
+    held_tasks = _collect_held_tasks(task_list, now_ts, tz=tz)
 
     empty = not (enabled_autos or running_ws or auto_kinds or written_bar or waiting or held_tasks)
     return {
@@ -744,10 +819,11 @@ def _morning_headline(ov: dict[str, Any], wt: dict[str, Any], tk: dict[str, Any]
         parts.append(f"{ov['merged_count']} merged overnight")
     elif ov["moved_count"]:
         parts.append(f"{ov['moved_count']} moved overnight")
-    if tk["due_today"]:
-        parts.append(f"{len(tk['due_today'])} {'task' if len(tk['due_today']) == 1 else 'tasks'} due today")
-    elif tk["stalled"]:
-        parts.append(f"{len(tk['stalled'])} stalled")
+    due_n, stall_n = int(tk["due_today_total"]), int(tk["stalled_total"])
+    if due_n:
+        parts.append(f"{due_n} {'task' if due_n == 1 else 'tasks'} due today")
+    elif stall_n:
+        parts.append(f"{stall_n} stalled")
     if au["total"]:
         parts.append(f"{au['total']} decided alone")
     return " · ".join(parts) if parts else "Morning brief ready"
@@ -787,8 +863,9 @@ def _morning_spoken(ov: dict[str, Any], wt: dict[str, Any], tk: dict[str, Any], 
     if wt["total"]:
         verb = "decision is" if wt["total"] == 1 else "decisions are"
         bits.append(f"{wt['total']} {verb} waiting on you, starting with {_item_label(wt['decisions'][0])}.")
-    t_s = [c for c in (f"{len(tk['due_today'])} due today" if tk["due_today"] else "",
-                       f"{len(tk['stalled'])} stalled" if tk["stalled"] else "") if c]
+    due_n, stall_n = int(tk["due_today_total"]), int(tk["stalled_total"])
+    t_s = [c for c in (f"{due_n} due today" if due_n else "",
+                       f"{stall_n} stalled" if stall_n else "") if c]
     if t_s:
         bits.append(f"Tasks: {', '.join(t_s)}.")
     if au["total"]:
@@ -806,8 +883,8 @@ def _render_morning_template(facts: dict[str, Any]) -> dict[str, str]:
             lines.append("- Merged: " + ", ".join(_item_label(m) for m in ov["merged_highlights"][:3]))
         if ov["moved_highlights"]:
             lines.append("- Moved: " + ", ".join(f"{_item_label(m)} ({m['summary']})" for m in ov["moved_highlights"][:3]))
-        if tk["closed_since_yesterday"]:
-            lines.append(f"- Tasks closed since yesterday: {len(tk['closed_since_yesterday'])}")
+        if tk["closed_total"]:
+            lines.append(f"- Tasks closed since yesterday: {tk['closed_total']}")
         return {"headline": headline[:MAX_HEADLINE_CHARS], "markdown": "\n".join(lines), "spoken": f"Good morning. {headline}."[:MAX_SPOKEN_CHARS]}
 
     lines = ["**Morning brief**", *_morning_overnight_lines(ov)]
@@ -976,22 +1053,18 @@ def _parse_model_output(raw: str, fallback: dict[str, str]) -> dict[str, str] | 
     try:
         parsed = json.loads(candidate)
     except ValueError:
-        parsed = None
-    if isinstance(parsed, dict):
-        md = str(parsed.get("markdown") or "").strip()
-        if not md:
-            return None
-        headline = _clean_text(parsed.get("headline") or fallback["headline"], MAX_HEADLINE_CHARS)
-        spoken = _clean_text(parsed.get("spoken") or fallback["spoken"], MAX_SPOKEN_CHARS)
-        return {"headline": headline, "markdown": md[:MAX_MARKDOWN_CHARS], "spoken": spoken}
-    # Plain markdown response without JSON wrapper
-    if len(text) >= 8 and not text.startswith("{"):
-        return {
-            "headline": fallback["headline"],
-            "markdown": text[:MAX_MARKDOWN_CHARS],
-            "spoken": fallback["spoken"],
-        }
-    return None
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    raw_md = parsed.get("markdown")
+    md = raw_md.strip() if isinstance(raw_md, str) else ""
+    if not md:
+        return None
+    raw_hl = parsed.get("headline")
+    raw_sp = parsed.get("spoken")
+    headline = _clean_text(raw_hl if isinstance(raw_hl, str) and raw_hl.strip() else fallback["headline"], MAX_HEADLINE_CHARS)
+    spoken = _clean_text(raw_sp if isinstance(raw_sp, str) and raw_sp.strip() else fallback["spoken"], MAX_SPOKEN_CHARS)
+    return {"headline": headline, "markdown": md[:MAX_MARKDOWN_CHARS], "spoken": spoken}
 
 
 def _call_cheap_model(prompt: str, *, model: str | None, effort: str, timeout: int, timing: dict[str, Any]) -> str:
@@ -1006,25 +1079,27 @@ def _call_cheap_model(prompt: str, *, model: str | None, effort: str, timeout: i
         default=default_h,
         slot="brief",
         timeout=timeout,
+        deadline=time.monotonic() + max(1, int(timeout)),
         timing=timing,
     )
 
 
 def _record_brief(state: Path, kind: str, result: dict[str, Any]) -> None:
     path = state / "brief.json"
-    cur = _read_json_obj(path)
-    ts = int(result["ts"])
-    cur[f"last_{kind}_ts"] = ts
-    cur["latest"] = {
-        "kind": kind,
-        "ts": ts,
-        "empty": bool(result["empty"]),
-        "source": result["source"],
-        "headline": result["headline"],
-        "markdown": result["markdown"],
-        "spoken": result["spoken"],
-    }
-    state_io.write_json_atomic(path, cur, indent=2, mode=0o600, trailing_newline=True)
+    with state_io.file_lock(state / "brief.lock", mode=0o600):
+        cur = _read_json_obj(path)
+        ts = int(result["ts"])
+        cur[f"last_{kind}_ts"] = ts
+        cur["latest"] = {
+            "kind": kind,
+            "ts": ts,
+            "empty": bool(result["empty"]),
+            "source": result["source"],
+            "headline": result["headline"],
+            "markdown": result["markdown"],
+            "spoken": result["spoken"],
+        }
+        state_io.write_json_atomic(path, cur, indent=2, mode=0o600, trailing_newline=True)
 
 
 def _diag_counts(kind: str, facts: dict[str, Any]) -> dict[str, int]:
@@ -1033,9 +1108,9 @@ def _diag_counts(kind: str, facts: dict[str, Any]) -> dict[str, int]:
             "merged_n": int(facts["overnight"]["merged_count"]),
             "moved_n": int(facts["overnight"]["moved_count"]),
             "waiting_n": int(facts["waiting"]["total"]),
-            "tasks_due_n": len(facts["tasks"]["due_today"]),
-            "tasks_stalled_n": len(facts["tasks"]["stalled"]),
-            "tasks_closed_n": len(facts["tasks"]["closed_since_yesterday"]),
+            "tasks_due_n": int(facts["tasks"]["due_today_total"]),
+            "tasks_stalled_n": int(facts["tasks"]["stalled_total"]),
+            "tasks_closed_n": int(facts["tasks"]["closed_total"]),
             "auto_n": int(facts["auto_decided"]["total"]),
         }
     return {

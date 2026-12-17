@@ -1823,10 +1823,11 @@ func runDeskUnitTests(check: (String, Bool) -> Void) {
 
 /// Unit tests for Chief's morning brief and end-of-day handoff (#645).
 func runBriefUnitTests(check: (String, Bool) -> Void) {
-    // 1. roundBriefKind classification across schedules and away hours
+    // 1. roundBriefKind classification across schedules and away hours (including start == end inactive away hours)
     let defaultAway = AwayHours(enabled: true, startMinutes: 180, endMinutes: 480, interruptKinds: [])  // 03:00-08:00
     let nineToFiveAway = AwayHours(enabled: true, startMinutes: 22 * 60, endMinutes: 7 * 60, interruptKinds: [])  // 22:00-07:00
     let noAway = AwayHours(enabled: false, startMinutes: 180, endMinutes: 480, interruptKinds: [])
+    let equalAway = AwayHours(enabled: true, startMinutes: 12 * 60, endMinutes: 12 * 60, interruptKinds: [])
     check("brief: roundBriefKind picks first day round as morning and last day round as handoff, skipping mid-day and away slots",
           Core.roundBriefKind(slotLabel: "08:30", roundTimes: Core.defaultRoundTimes, away: defaultAway) == "morning"
           && Core.roundBriefKind(slotLabel: "12:30", roundTimes: Core.defaultRoundTimes, away: defaultAway) == nil
@@ -1838,7 +1839,9 @@ func runBriefUnitTests(check: (String, Bool) -> Void) {
           && Core.roundBriefKind(slotLabel: "04:00", roundTimes: ["04:00"], away: defaultAway) == nil
           && Core.roundBriefKind(slotLabel: "09:00", roundTimes: ["09:00"], away: defaultAway) == "morning"
           && Core.roundBriefKind(slotLabel: "06:00", roundTimes: ["06:00", "12:00", "18:00"], away: noAway) == "morning"
-          && Core.roundBriefKind(slotLabel: "18:00", roundTimes: ["06:00", "12:00", "18:00"], away: noAway) == "handoff")
+          && Core.roundBriefKind(slotLabel: "18:00", roundTimes: ["06:00", "12:00", "18:00"], away: noAway) == "handoff"
+          && Core.roundBriefKind(slotLabel: "08:30", roundTimes: ["08:30", "17:00"], away: equalAway) == "morning"
+          && Core.roundBriefKind(slotLabel: "17:00", roundTimes: ["08:30", "17:00"], away: equalAway) == "handoff")
 
     // 2. checkBrief fires morning brief even in empty state (n=0, settled=0), posts in chat + 1 notification, zero budget spent
     let c = Core(session: 0)
@@ -1903,6 +1906,7 @@ func runBriefUnitTests(check: (String, Bool) -> Void) {
           && eodBanner?["openChat"] as? Bool == true)
 
     // 3. briefsEnabled = false and secondary windows suppress briefs; transient failure retries after backoff
+    c.awayClock = { tMorning }
     c.briefsEnabled = false; c.lastBriefSlot = ""; c.lastBanner = nil
     let disabledBrief = c.checkBrief(now: tMorning, calendar: cal)
     c.briefsEnabled = true
@@ -1923,7 +1927,7 @@ func runBriefUnitTests(check: (String, Bool) -> Void) {
           && firstTry == "morning" && duringBackoff == nil && afterBackoff == "morning"
           && c.msgs.last?.text == "**Morning brief** recovered")
 
-    // 4. Voice stage: spoken only when voice.on AND speakBriefs == true
+    // 4. Voice stage: spoken only when voice.on AND speakBriefs == true (and not quiet), resets chiefDrew for next watch/check-in
     let sample = BriefPayload(kind: "morning", headline: "Nothing needs you; 4 merged overnight",
                               markdown: "**Morning brief** — Nothing needs you; 4 merged overnight.",
                               spoken: "Good morning. Nothing needs you; four merged overnight.", empty: true)
@@ -1934,12 +1938,60 @@ func runBriefUnitTests(check: (String, Bool) -> Void) {
     c.speakBriefs = true
     c.deliverBrief(sample, slot: "2026-12-16 08:30", now: tMorning, calendar: cal)
     let spokeWhenSettingOn = c.voice.lastSpoken.contains("four merged overnight")
+    let chiefDrewReset = !c.voice.chiefDrew  // next watch/checkIn turn must still draw on stage
+    // While voice holds the floor (queued speech from above), a second brief does not cut in
+    c.voice.lastSpoken = ""
+    c.deliverBrief(sample, slot: "2026-12-16 08:30", now: tMorning, calendar: cal)
+    let silentWhenHoldingFloor = c.voice.lastSpoken.isEmpty
+    c.voice.hush(); c.voice.muted = false  // release floor so Quiet is tested on its own
+    c.voice.lastSpoken = ""
+    ud.set(true, forKey: "quiet")
+    c.deliverBrief(sample, slot: "2026-12-16 08:30", now: tMorning, calendar: cal)
+    let silentWhenQuiet = c.voice.lastSpoken.isEmpty
+    ud.set(false, forKey: "quiet")
     c.voice.on = false; c.voice.lastSpoken = ""
     c.deliverBrief(sample, slot: "2026-12-16 08:30", now: tMorning, calendar: cal)
     let silentWhenVoiceOff = c.voice.lastSpoken.isEmpty
     c.speakBriefs = false
-    check("brief voice: speaks on voice stage only when voice is on AND speakBriefs setting is enabled",
-          silentWhenSettingOff && spokeWhenSettingOn && silentWhenVoiceOff)
+    check("brief voice: speaks on voice stage only when voice is on, speakBriefs enabled, idle, and not quiet; resets chiefDrew",
+          silentWhenSettingOff && spokeWhenSettingOn && chiefDrewReset && silentWhenHoldingFloor && silentWhenQuiet && silentWhenVoiceOff)
+
+    // 4b. Stale completion & mid-flight briefsEnabled=false guard; launch catch-up survives transient failure
+    c.resetBriefRuntimeState()
+    var pendingDone: ((BriefPayload?) -> Void)?
+    c.briefRunner = { _, _, _, done in pendingDone = done }
+    let startedStale = c.checkBrief(now: tMorning, calendar: cal)
+    c.briefsEnabled = false
+    pendingDone?(sample)  // toggled off while in-flight -> must NOT deliver or stamp lastBriefSlot
+    let droppedWhenDisabled = c.lastBriefSlot == ""
+    c.briefsEnabled = true; c.resetBriefRuntimeState()
+    var firstCallback: ((BriefPayload?) -> Void)?
+    c.briefRunner = { _, _, _, done in firstCallback = done }
+    _ = c.checkBrief(now: tMorning, calendar: cal)
+    c.resetBriefRuntimeState()  // supersedes the hung in-flight request
+    let msgsBeforeStale = c.msgs.count
+    firstCallback?(sample)
+    let staleIgnored = c.msgs.count == msgsBeforeStale && c.lastBriefSlot == ""
+    c.roundTimes = Core.defaultRoundTimes  // saved schedule for launchCore to read at init (keeping briefCaughtUp = false)
+    let launchCore = Core(session: 0)
+    defer { try? FileManager.default.removeItem(at: launchCore.questionsURL); try? FileManager.default.removeItem(at: launchCore.transcriptFile) }
+    launchCore.awayCalendar = cal; launchCore.awayHoursEnabled = true; launchCore.awayStartMinutes = 180; launchCore.awayEndMinutes = 480
+    launchCore.briefsEnabled = true; launchCore.lastBriefSlot = ""
+    launchCore.deskSince = utc(2026, 12, 16, 8, 59); launchCore.deskReady = true
+    var launchFailOnce = true
+    launchCore.briefRunner = { _, _, _, done in
+        if launchFailOnce { launchFailOnce = false; done(nil); return }
+        done(sample)
+    }
+    let tLaunch1 = utc(2026, 12, 16, 9, 1)  // past 08:30+30m, eligible via launchWindow
+    launchCore.awayClock = { tLaunch1 }
+    let launchTry1 = launchCore.checkBrief(now: tLaunch1, calendar: cal)
+    let tLaunch2 = tLaunch1.addingTimeInterval(65)
+    launchCore.awayClock = { tLaunch2 }
+    let launchTry2 = launchCore.checkBrief(now: tLaunch2, calendar: cal)
+    check("brief races: drops disabled/stale in-flight completions and preserves launch catch-up across transient failure",
+          startedStale == "morning" && droppedWhenDisabled && staleIgnored
+          && launchTry1 == "morning" && launchTry2 == "morning" && launchCore.lastBriefSlot == "2026-12-16 08:30")
 
     // 5. HeldBanner preserves openChat across away hours hold & replay
     let tAway = utc(2026, 12, 16, 4, 0)

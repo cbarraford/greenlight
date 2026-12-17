@@ -7,6 +7,7 @@ import sys
 import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS = ROOT / "scripts"
@@ -89,12 +90,21 @@ def _seed_rich_morning(home: Path) -> None:
         # Third unique merge via cleanup
         {"ts": NOW - 4 * 3600, "name": "ws-merge-3", "repo": "acme/cli", "forge": "github",
          "reason": "PR #55 merged", "removed": True},
-        # Cleanup of a PR that merged 5 days ago -> must NOT count as overnight
+        # Fourth unique merge via orchestrator audit.py checked-merge positional forge (no --)
+        {"ts": NOW - 2 * 3600, "ws": "ws-merge-4", "repo": "acme/ops", "forge": "github", "mr": "#88",
+         "did": "ran /usr/bin/python3 /opt/scripts/audit.py checked-merge github", "ok": True},
+        # Cleanup of a PR that merged 5 days ago (cleanup.py writes merged_at in epoch ms!) -> must NOT count as overnight
         {"ts": NOW - 2 * 3600, "name": "ws-old-merge", "repo": "acme/cli", "forge": "github",
-         "reason": "PR #12 merged", "removed": True, "merged_at": _iso(NOW - 5 * 86400)},
-        # Moved via dispatch
+         "reason": "PR #12 merged", "removed": True, "merged_at": (NOW - 5 * 86400) * 1000},
+        # Moved via dispatch for ws-moved-1 WITHOUT repo -> must dedupe against last.json's ws-moved-1!
+        {"ts": NOW - 1 * 3600, "ws": "ws-moved-1", "mr": "#105",
+         "did": "dispatched claude for verified", "step": "verified", "ok": True},
+        # Moved via dispatch (unique workspace)
         {"ts": NOW - 2 * 3600, "ws": "ws-moved-2", "repo": "acme/worker", "forge": "github", "mr": "#77",
          "did": "dispatched codex for ci_green", "step": "ci_green", "ok": True},
+        # Failed adoption (adopt.py logs no ok=False, only error + "adopt failed") -> must NOT count as moved!
+        {"ts": NOW - 1 * 3600, "ws": "ws-bad-adopt", "project": "acme/worker",
+         "did": "adopt failed", "error": "git worktree add failed"},
     ]
     _write_jsonl(home / "log.jsonl", logs)
 
@@ -111,6 +121,7 @@ def _seed_rich_morning(home: Path) -> None:
             "step": "merge",
             "question": "Merge #99 to main now?",
             "options": ["Merge", "Hold"],
+            "shown": ["Merge now", "Hold"],
             "answer": None,
             "closed": None,
         },
@@ -178,6 +189,18 @@ def _seed_rich_morning(home: Path) -> None:
             "question": "Set next milestone?",
             "answer": "v2.4",
             "answered": NOW - 5 * 3600,
+            "answer_via": "auto",
+            "closed": None,
+        },
+        # Plain auto-answer undone in autonomy.jsonl ONLY (decisions.jsonl has no undone field!) -> must NOT leak back
+        {
+            "id": "d-undone",
+            "ts": NOW - 5 * 3600,
+            "kind": "cleanup",
+            "workspace": "ws-undo",
+            "question": "Delete ws-undo?",
+            "answer": "Delete",
+            "answered": NOW - 4 * 3600,
             "answer_via": "auto",
             "closed": None,
         },
@@ -264,13 +287,16 @@ def test_morning_brief_all_sections_and_ranking():
         assert res["source"] == "template"
 
         facts = res["facts"]
-        assert facts["overnight"]["merged_count"] == 3  # deduped ws-merge-1, excluded ws-old-merge
-        assert facts["overnight"]["moved_count"] == 2
+        assert facts["overnight"]["merged_count"] == 4  # deduped ws-merge-1, included checked-merge github, excluded ms ws-old-merge
+        assert facts["overnight"]["moved_count"] == 2  # deduped ws-moved-1 across last.json+log.jsonl, excluded adopt failed & checked-merge
         assert facts["waiting"]["total"] == 5
         assert len(facts["waiting"]["decisions"]) == 3  # capped at 3
         assert facts["waiting"]["overflow"] == 2
         # Priority order: merge-held (#0) > agent-waiting (#1) > ci-outage (#2)
         assert [d["kind"] for d in facts["waiting"]["decisions"]] == ["merge-held", "agent-waiting", "ci-outage"]
+        # Real decisions.jsonl `shown` is options list, never replaces `question`
+        assert facts["waiting"]["decisions"][0]["question"] == "Merge #99 to main now?"
+        assert facts["waiting"]["decisions"][0]["options"] == ["Merge now", "Hold"]
 
         assert len(facts["tasks"]["due_today"]) == 2
         assert facts["tasks"]["due_today"][0]["id"] == "t-overdue" and facts["tasks"]["due_today"][0]["overdue"] is True
@@ -278,12 +304,12 @@ def test_morning_brief_all_sections_and_ranking():
         assert [t["id"] for t in facts["tasks"]["stalled"]] == ["t-stalled"]
         assert [t["id"] for t in facts["tasks"]["closed_since_yesterday"]] == ["t-closed-recent"]
 
-        assert facts["auto_decided"]["total"] == 2  # d-auto-1 deduped, a-undone & a-held excluded
+        assert facts["auto_decided"]["total"] == 2  # d-auto-1 deduped, d-undone excluded even though decisions.jsonl lacks undone
 
         md = res["markdown"]
         for heading in ("### Overnight", "### Waiting on you", "### Chief's tasks", "### Decided alone overnight"):
             assert heading in md, f"missing {heading!r} in:\n{md}"
-        assert "3 merged, 2 moved" in md
+        assert "4 merged, 2 moved" in md
         assert "+2 more waiting in the Desk." in md
         assert "Cut v2.4 release notes (due today)" in md
         assert "Rotate staging webhook secret (overdue)" in md
@@ -437,14 +463,20 @@ def test_cheap_model_call_and_fallback():
         assert res_err["source"] == "template"
         assert "### Waiting on you" in res_err["markdown"]
 
-        # Plain markdown (non-JSON) response keeps template headline/spoken
-        res_plain = brief.generate(
+        # Non-JSON / CLI refusal prose and non-string JSON fields fall back safely to template
+        res_refusal = brief.generate(
             "morning", state=home, now=NOW, use_model=True,
-            ask_fn=lambda _p, _t: "**Morning brief**\n- Quick plain markdown summary.", tz=UTC,
+            ask_fn=lambda _p, _t: "Error: API usage limit exceeded, please retry later.", tz=UTC,
         )
-        assert res_plain["source"] == "model"
-        assert "Quick plain markdown summary." in res_plain["markdown"]
-        assert res_plain["headline"]
+        assert res_refusal["source"] == "template"
+        assert "### Overnight" in res_refusal["markdown"]
+
+        res_bad_types = brief.generate(
+            "morning", state=home, now=NOW, use_model=True,
+            ask_fn=lambda _p, _t: json.dumps({"headline": ["not-a-str"], "markdown": ["not-a-str"], "spoken": 123}),
+            tz=UTC,
+        )
+        assert res_bad_types["source"] == "template"
 
         # Harness cheap-model slot routing for "brief"
         assert harness.default_model_for("claude", "brief")[0] == harness.HAIKU
@@ -569,9 +601,66 @@ def test_cli_round_trip_and_malformed_inputs():
         assert out3["kind"] == "handoff"
         assert "until 08:00" in out3["markdown"]
 
-        # Read-only brief commands are permitted in Chief's profile
-        for cmd in ("brief.py show", "brief.py morning", "brief.py handoff"):
-            assert cmd in chief_perms.SCRIPT_READS
+        # Only strictly read-only brief.py show is permitted in Chief's safe profile (never morning/handoff --record)
+        assert "brief.py show" in chief_perms.SCRIPT_READS
+        assert "brief.py morning" not in chief_perms.SCRIPT_READS
+        assert "brief.py handoff" not in chief_perms.SCRIPT_READS
+
+
+def test_multi_workspace_decisions_dst_and_malformed_fields():
+    with tempfile.TemporaryDirectory() as td:
+        home = Path(td)
+        # Multi-workspace decision stores `workspaces` as list of situation dicts + `workspace: None`
+        _write_json(home / "last.json", {
+            "ts": NOW,
+            "rows": [
+                {"name": "ws-grp-a", "project": "acme/api", "next": {"step": "merge", "owner": "me"}, "life": {"pile": "yours"}},
+                {"name": "ws-grp-b", "project": "acme/api", "next": {"step": "merge", "owner": "me"}, "life": {"pile": "yours"}},
+                # Malformed non-dict `next` must never crash
+                {"name": "ws-bad-next", "project": "acme/api", "mr": {"iid": 9, "state": "opened", "updated_at": _iso(NOW - 600)}, "next": "bad"},
+            ],
+        })
+        _write_jsonl(home / "decisions.jsonl", [{
+            "id": "d-grp", "ts": NOW - 1000, "kind": "merge-held", "workspace": None,
+            "workspaces": [{"workspace": "ws-grp-a", "repo": "acme/api"}, {"workspace": "ws-grp-b", "repo": "acme/api"}],
+            "question": "Merge both PRs?", "options": "not-a-list", "answer": None, "closed": None,
+        }])
+        _write_json(home / "autonomy.json", {
+            "auto": ["signoff", "merge-held", "milestone"],
+            "loop_limit": -5,
+        })
+        _write_json(home / "config.json", {"autonomy": {"loop_limit": 4}})
+
+        res_m = brief.generate("morning", state=home, now=NOW, use_model=False, tz=UTC)
+        # ws-grp-a and ws-grp-b are covered by d-grp -> exactly 1 waiting decision, no duplicates
+        assert res_m["facts"]["waiting"]["total"] == 1
+        assert res_m["facts"]["waiting"]["decisions"][0]["ws"] == "ws-grp-a"
+        assert res_m["facts"]["waiting"]["decisions"][0]["options"] == []
+
+        # Handoff filters human gates (signoff, merge-held) out of auto_kinds and falls back from invalid loop_limit to config.json (4)
+        res_h = brief.generate("handoff", state=home, now=NOW, use_model=False, tz=UTC)
+        assert res_h["facts"]["will_decide"]["auto_kinds"] == ["milestone"]
+        assert res_h["facts"]["will_decide"]["loop_limit"] == 4
+
+        # Malformed non-list `auto` scalar doesn't crash or split characters
+        _write_json(home / "autonomy.json", {"auto": "keep-draft"})
+        res_h2 = brief.generate("handoff", state=home, now=NOW, use_model=False, tz=UTC)
+        assert res_h2["facts"]["will_decide"]["auto_kinds"] == []
+
+    # DST fall-back morning (2026-11-01 00:30 EDT in America/New_York): date-only task due 2026-11-01 must NOT be dropped
+    with tempfile.TemporaryDirectory() as td:
+        home = Path(td)
+        ny = ZoneInfo("America/New_York")
+        fall_back_now = int(datetime(2026, 11, 1, 0, 30, 0, tzinfo=ny).timestamp())
+        _write_json(home / "tasks.json", {
+            "tasks": [{
+                "id": "t-dst", "ts": fall_back_now - 3600, "status": "open",
+                "text": "Ship DST release", "due": "2026-11-01",
+                "watch": {"moved_at": fall_back_now - 600}, "history": [],
+            }],
+        })
+        res_dst = brief.generate("morning", state=home, now=fall_back_now, use_model=False, tz=ny)
+        assert [t["id"] for t in res_dst["facts"]["tasks"]["due_today"]] == ["t-dst"]
 
 
 def test_last_handoff_window_used_for_next_morning():

@@ -2538,6 +2538,12 @@ final class Core: ObservableObject {
     private var briefCaughtUp = false
     private var briefInFlightSlot: String?
     private var briefRetryAfter: Date = .distantPast
+    func resetBriefRuntimeState() {
+        lastBriefSlot = ""
+        briefInFlightSlot = nil
+        briefRetryAfter = .distantPast
+        briefCaughtUp = true
+    }
     /// Test hook overriding the SSH call to `scripts/brief.py` (params: kind, slotKey, awayUntil, completion).
     var briefRunner: ((String, String, String?, @escaping (BriefPayload?) -> Void) -> Void)?
     /// The round whose banner fired and whose queue hasn't been worked yet: kept in `ud`, so a restart (or a banner Quiet
@@ -2675,12 +2681,13 @@ final class Core: ObservableObject {
     }
 
     /// Maps a round slot label (`"HH:MM"`) to `"morning"` (first day round), `"handoff"` (last day round, when >= 2 day rounds),
-    /// or `nil` (mid-day rounds or slots inside away hours). Day order starts at away-hours end (or 04:00 when away hours are off).
+    /// or `nil` (mid-day rounds or slots inside away hours). Day order starts at away-hours end (or 04:00 when away hours are inactive).
     static func roundBriefKind(slotLabel: String, roundTimes: [String], away: AwayHours) -> String? {
         let parsed = parseRoundTimes(roundTimes)
+        let awayActive = away.enabled && AwayHours.clampMinutes(away.startMinutes) != AwayHours.clampMinutes(away.endMinutes)
         let daySlots = parsed.filter { !away.isAway(minutes: $0.hour * 60 + $0.minute) }
         guard !daySlots.isEmpty else { return nil }
-        let wakeMin = away.enabled ? AwayHours.clampMinutes(away.endMinutes) : 4 * 60
+        let wakeMin = awayActive ? AwayHours.clampMinutes(away.endMinutes) : 4 * 60
         let ordered = daySlots.sorted {
             let a = ($0.hour * 60 + $0.minute - wakeMin + 1440) % 1440
             let b = ($1.hour * 60 + $1.minute - wakeMin + 1440) % 1440
@@ -2725,11 +2732,10 @@ final class Core: ObservableObject {
     /// Checks whether a scheduled round slot is due; fires at most once per slot with "Round: N decisions, M settled without you".
     @discardableResult
     func checkRound(now: Date = Date(), calendar: Calendar = .current) -> RoundState? {
-        let slots = Self.parseRoundTimes(roundTimes)
         let timedOut = now.timeIntervalSince(deskSince) >= Self.deskReadyWait
         let launchWindow = !deskCaughtUp  // until a check with every input in, a slot due at launch stays due
         if deskReady { deskCaughtUp = true }  // with rounds off too: turning them on later never reaches back to the launch
-        guard !slots.isEmpty, deskReady || timedOut else { return nil }
+        guard deskReady || timedOut else { return nil }
         guard let due = dueRoundSlot(now: now, calendar: calendar, launchWindow: launchWindow), due.slotKey != lastRoundSlot else { return nil }
         let n = roundDecisionCount(now: now)
         let settledTimes = deskSettledTimes, cutoff = due.date.timeIntervalSince1970
@@ -2758,23 +2764,33 @@ final class Core: ObservableObject {
     func checkBrief(now: Date = Date(), calendar: Calendar = .current) -> String? {
         let timedOut = now.timeIntervalSince(deskSince) >= Self.deskReadyWait
         let launchWindow = !briefCaughtUp
-        if deskReady { briefCaughtUp = true }
-        guard session == 0, briefsEnabled, deskReady || timedOut, now >= briefRetryAfter else { return nil }
+        guard session == 0, briefsEnabled, deskReady || timedOut else {
+            if deskReady && !briefsEnabled { briefCaughtUp = true }  // turning briefs on later never reaches back to the launch
+            return nil
+        }
+        guard now >= briefRetryAfter else { return nil }
+        let away = awayHoursConfig
         guard let due = dueRoundSlot(now: now, calendar: calendar, launchWindow: launchWindow),
-              let kind = Self.roundBriefKind(slotLabel: due.label, roundTimes: roundTimes, away: awayHoursConfig),
+              let kind = Self.roundBriefKind(slotLabel: due.label, roundTimes: roundTimes, away: away),
               due.slotKey != lastBriefSlot,
-              briefInFlightSlot != due.slotKey else { return nil }
+              briefInFlightSlot != due.slotKey else {
+            if deskReady && briefInFlightSlot == nil { briefCaughtUp = true }
+            return nil
+        }
         briefInFlightSlot = due.slotKey
-        briefCaughtUp = true
-        let awayUntil = kind == "handoff" && awayHoursEnabled ? AwayHours.formatMinutes(awayEndMinutes) : nil
+        let awayActive = away.enabled && AwayHours.clampMinutes(away.startMinutes) != AwayHours.clampMinutes(away.endMinutes)
+        let awayUntil = kind == "handoff" && awayActive ? AwayHours.formatMinutes(away.endMinutes) : nil
         let finish: (BriefPayload?) -> Void = { [weak self] payload in
             let work = {
                 guard let self else { return }
-                if self.briefInFlightSlot == due.slotKey { self.briefInFlightSlot = nil }
+                let wasActive = self.briefInFlightSlot == due.slotKey
+                if wasActive { self.briefInFlightSlot = nil }
+                guard wasActive, self.briefsEnabled, self.lastBriefSlot != due.slotKey else { return }
                 guard let payload, !payload.markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                    self.briefRetryAfter = now.addingTimeInterval(60)
+                    self.briefRetryAfter = max(now, self.awayClock()).addingTimeInterval(60)
                     return
                 }
+                self.briefCaughtUp = true
                 self.lastBriefSlot = due.slotKey
                 self.deliverBrief(payload, slot: due.slotKey, now: now, calendar: calendar)
             }
@@ -2817,7 +2833,9 @@ final class Core: ObservableObject {
         let pk = isMorning ? "morning-brief" : "eod-handoff"
         notify(title: title, body: body, subtitle: nil, reply: false, id: "brief:\(slot)",
                delivery: "banner", pingKind: pk, now: now, calendar: calendar, openChat: true)
-        if speakBriefs && voice.on && !payload.spoken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        let quietOrAway = ud.bool(forKey: "quiet") || awayHoursConfig.shouldHold(pingKind: pk, at: now, calendar: calendar)
+        if speakBriefs && voice.on && !quietOrAway && run == nil && !voice.holdsFloor
+            && !payload.spoken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             voice.presentBrief(title: body, markdown: md, spoken: payload.spoken)
         }
     }

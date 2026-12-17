@@ -795,18 +795,19 @@ final class Voice: NSObject, ObservableObject {
     }
     /// Present Chief's morning brief or end-of-day handoff on the voice stage and speak its spoken summary (when voice is on).
     func presentBrief(title: String, markdown: String, spoken: String) {
-        guard on else { return }
+        guard on, !holdsFloor, core?.run == nil else { return }
         let md = markdown.trimmingCharacters(in: .whitespacesAndNewlines)
         let sp = spoken.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !md.isEmpty || !sp.isEmpty else { return }
-        clearStatus()
+        defer { chiefDrew = false }  // watch/checkIn turns skip began(); clear so the next turn can draw
         endStream()
         took()
         put("stage.text", [["lead": plain(title), "md": md]], by: "chief")
         stageOptions = []
         js("stage.options", [[]])
         pushVoiceFX(force: true, thinking: false)
-        if !sp.isEmpty {
+        // Live backends (GPT-Live / Gemini Live) can only speak inside an active user-initiated readCall, never unsolicited.
+        if !isLive, !sp.isEmpty {
             sentences(sp + "\n", from: 0).said.forEach { say(forEar($0)) }
         }
     }
