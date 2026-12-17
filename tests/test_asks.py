@@ -2049,3 +2049,36 @@ def test_autonomy_set_refuses_corrupt_autonomy_json(gl_home, monkeypatch):
     with pytest.raises(SystemExit, match="autonomy.json can't be read"):
         autonomy.main()
     assert f.read_text() == bad
+
+
+def test_ask_model_clamps_timeout_to_budget_and_records_quota_wait(member, monkeypatch):
+    import diag
+    _, _ = member
+    asks._spent[0] = asks.BUDGET_SECS - 12.0
+    seen = {}
+    events = []
+    monkeypatch.setattr(diag, "event", lambda kind, **kw: events.append((kind, kw)))
+
+    def capped_ask(prompt, **kw):
+        seen.update(kw)
+        kw["timing"]["quota_wait"] = True
+        return ""
+
+    monkeypatch.setattr(harness, "ask", capped_ask)
+    got = asks._ask_model({"goal": "g", "stage": "s"}, [{"id": "leave", "label": "Leave", "does": ""}], "k-cap", "raw")
+    assert got is None and seen["timeout"] == pytest.approx(12.0, abs=0.01)
+    assert any(k == "ask_write" and kw.get("op") == "quota_wait" and kw.get("quota_wait") is True for k, kw in events), events
+
+
+def test_ask_model_records_timeout_op_when_deadline_elapsed(member, monkeypatch):
+    import diag
+    _, _ = member
+    asks._spent[0] = asks.BUDGET_SECS - 5.0
+    events = []
+    ticks = iter([100.0, 100.0, 106.0])
+    monkeypatch.setattr(asks.time, "monotonic", lambda: next(ticks, 106.0))
+    monkeypatch.setattr(diag, "event", lambda kind, **kw: events.append((kind, kw)))
+    monkeypatch.setattr(harness, "ask", lambda prompt, **kw: "")
+    got = asks._ask_model({"goal": "g", "stage": "s"}, [{"id": "leave", "label": "Leave", "does": ""}], "k-to", "raw")
+    assert got is None
+    assert any(k == "ask_write" and kw.get("op") == "timeout" for k, kw in events), events

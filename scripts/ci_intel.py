@@ -515,6 +515,15 @@ class Budget:
             self.stopped, self.left = True, 0
 
 
+def _fetch_gh_annotations(project, jid, run):
+    """Check-run annotation messages for a GitHub job whose `--log-failed` returned empty (e.g. runner cancellation)."""
+    raw = run(["gh", "api", f"repos/{project}/check-runs/{jid}/annotations"], timeout=30, tries=2)
+    items = json.loads(raw or "[]")
+    if not isinstance(items, list):
+        return ""
+    return "\n".join(str(a["message"]) for a in items if isinstance(a, dict) and a.get("message"))[-LOG_TAIL:]
+
+
 def fetch_log(forge, project, job, budget, run=None, *, prune_old=True):
     """The job's log tail: cached by (project, job id), else fetched within the budget. None: not now."""
     _, jid = job_ref(job)
@@ -538,6 +547,15 @@ def fetch_log(forge, project, job, budget, run=None, *, prune_old=True):
             if cls in ("rate_limit", "auth"):
                 budget.stop()
             return None
+        if forge == "github" and not text.strip():
+            try:
+                text = _fetch_gh_annotations(project, jid, run)
+            except Exception as e:  # noqa: BLE001 - annotations are a best-effort fallback
+                cls = getattr(e, "_gl_class", None) or diag.classify(e)
+                if cls in ("rate_limit", "auth"):
+                    d.update(msg_class=cls, outcome="failed")
+                    budget.stop()
+                    return None
         d.update(outcome="fetched")
     _cache_log(project, jid, text, prune_old=prune_old)
     return text
@@ -752,8 +770,8 @@ def _cached_ci(r, now=None):
     for job in jobs:
         if job.get("outage") and (key := _target_key(r, job)):
             item = led["targets"].get("passes|" + "|".join(key), {})
-            if now - item.get("ts", 0) < TARGET_TTL and not _keep_holding(outage_key(project, job["sig"]), now):
-                _apply_target_pass(led, project, job, item, now)
+            if now - item.get("ts", 0) < TARGET_TTL:
+                _apply_target_pass(led, project, job, item, now, o)
     return {"jobs": jobs}
 
 
@@ -900,21 +918,30 @@ def _target_passes(key, run):
     return passes
 
 
-def _apply_target_pass(led, project, job, item, now):
+def _apply_target_pass(led, project, job, item, now, o=None):
     passed = item.get("passes", {}).get(job["name"])
-    seen = led["sigs"].get(job["sig"], {}).get("seen", [])
-    last = max((s.get("failed_at", s["ts"]) for s in seen if s["p"] == project), default=now)
-    if passed and passed.get("sha") and last < passed["ts"] <= now:
-        job.update(outage=None, target_pass=passed["sha"])
-        return passed
-    return None
+    if not (passed and passed.get("sha") and passed["ts"] <= now):
+        return None
+    seen = [s for s in led["sigs"].get(job["sig"], {}).get("seen", []) if s["p"] == project]
+    base_seen = [s for s in seen if s.get("base")]
+    if base_seen:
+        last_base = max(s.get("failed_at", s["ts"]) for s in base_seen)
+        if passed["ts"] <= last_base:
+            return None
+    else:
+        o = o or opts()
+        last = max((s.get("failed_at", s["ts"]) for s in seen), default=now)
+        if passed["ts"] <= last and passed["ts"] < now - o["window_hours"] * 3600:
+            return None
+    job.update(outage=None, target_pass=passed["sha"])
+    return passed
 
 
 def _recover_targets(rows, run, now, budget=None):
     if run is None:
         import greenlight  # noqa: PLC0415
         run = greenlight.run
-    led = load()
+    led, o = load(), opts()
     recovered: set[str] = set()
     reads = 0
     for row in rows:
@@ -924,7 +951,7 @@ def _recover_targets(rows, run, now, budget=None):
                 continue
             key = _target_key(row, job)
             group = outage_key(project, job["sig"])
-            if not key or _keep_holding(group, now):
+            if not key:
                 continue
             cache = "passes|" + "|".join(key)
             item = led["targets"].get(cache, {})
@@ -943,7 +970,7 @@ def _recover_targets(rows, run, now, budget=None):
                 item = led["targets"][cache] = {"ts": now, "passes": passes}
                 with locked() as latest:
                     latest["targets"][cache] = item
-            if passed := _apply_target_pass(led, project, job, item, now):
+            if passed := _apply_target_pass(led, project, job, item, now, o):
                 with locked() as latest:
                     sig = latest["sigs"].get(job["sig"], {})
                     reports = sig.setdefault("target_passes", {})
@@ -1107,7 +1134,13 @@ def recovered_rows(rows, groups):
         project = row.get("project") or ""
         for job in (row.get("mr") or {}).get("failed_jobs") or []:
             hit = led["jobs"].get(f"{project}|{job_ref(job)[1]}")
-            if hit and (key := outage_key(project, hit["sig"])) in groups and not _keep_holding(key, None):
+            if not hit:
+                continue
+            key = outage_key(project, hit["sig"])
+            if key not in groups:
+                continue
+            sig = led["sigs"].get(hit["sig"]) or {}
+            if (sig.get("target_passes") or {}).get(key) or not _keep_holding(key, None):
                 yield row
                 break
 

@@ -1958,7 +1958,7 @@ with mock.patch.object(orchestrate, "script", side_effect=_mc_script), \
         mock.patch.object(orchestrate, "phase_ci", lambda rows, cards, **kw: {"ok": True}), \
         mock.patch.object(orchestrate, "phase_tasks", lambda *a, **kw: {"ok": True}), \
         mock.patch.object(orchestrate, "_stop_merged_agents", lambda rows: []), \
-        mock.patch.object(_peers_mod, "poke_cleanup", side_effect=lambda: (_mc_poked.append(1), ["horcrux"])[1]), \
+        mock.patch.object(_peers_mod, "poke_cleanup", side_effect=lambda: (_mc_poked.append(1), ["peer-box"])[1]), \
         mock.patch.object(greenlight, "note", lambda *a, **k: None):
     _mc_out = orchestrate.tick(workspace=str(_mc_wt))
 assert ("cleanup.py", ("apply",)) in _mc_scripts, _mc_scripts

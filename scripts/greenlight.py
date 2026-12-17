@@ -2710,26 +2710,35 @@ BUILDS_ON_WAIT_RE = re.compile(
 )
 
 
+_REF_RESOLVED_TTL = 120
+_REF_RESOLVED_CACHE: dict[tuple[str, str, str, int], tuple[float, bool]] = {}
+
+
 def _ref_resolved(forge, project, sigil, iid):
     """True when PR/MR or issue `iid` (with sigil '!' or '#') is merged or closed; False when open or unknown."""
-    if forge != "github":
-        if sigil == "!":
-            return (mr_state(forge, project, iid) or {}).get("state") in ("merged", "closed")
-        try:
-            iss = gl(f"projects/{pid(project)}/issues/{iid}")
-            return str(iss.get("state") or "").lower() == "closed"
-        except (RuntimeError, ValueError, TypeError, AttributeError):
-            return False
-    st = (mr_state(forge, project, iid) or {}).get("state")
-    if st in ("merged", "closed"):
-        return True
-    if st is not None:
-        return False
+    key = (forge, project, sigil, iid)
+    now = time.monotonic()
+    if (cached := _REF_RESOLVED_CACHE.get(key)) is not None and now - cached[0] < _REF_RESOLVED_TTL:
+        return cached[1]
     try:
-        iss = gh("issue", "view", str(iid), "-R", project, "--json", "state")
-        return str(iss.get("state") or "").upper() == "CLOSED"
+        if forge != "github":
+            if sigil == "!":
+                st = (mr_state(forge, project, iid) or {}).get("state")
+                if st is None:
+                    return False
+                resolved = st in ("merged", "closed")
+            else:
+                iss = gl(f"projects/{pid(project)}/issues/{iid}")
+                resolved = str(iss.get("state") or "").lower() == "closed"
+        else:
+            # GitHub's REST issues endpoint returns state for both issues and PRs (merged PRs have state="closed"),
+            # avoiding noisy `gh pr view` 404s on issue references.
+            iss = gh("api", f"repos/{project}/issues/{iid}")
+            resolved = str((iss or {}).get("state") or "").lower() == "closed"
     except (RuntimeError, ValueError, TypeError, AttributeError):
         return False
+    _REF_RESOLVED_CACHE[key] = (now, resolved)
+    return resolved
 
 
 def _strip_resolved_builds_on(ws, mr, text):
@@ -3972,7 +3981,8 @@ def _mechanical_step(ws, state, idle):
         if state == "waiting_for_user":
             remember_ask(ws.get("id"), prompt_text(ag) or ag.get("last") or "", **_born(ag))
     elif not idle:
-        nxt["owner"] = "working"
+        if not (nxt.get("step") == "ready" and _pass_verdict_in_session(ws)):
+            nxt["owner"] = "working"
 
 
 def _rate_limited_agent(nxt, ag):
@@ -4054,6 +4064,11 @@ def _verdict_in_session(ws):
     v, created = mr.get("verify") or {}, ws["agent"].get("created")
     return bool(v.get("verdict") and not v.get("stale") and v.get("sha") and v["sha"] == mr.get("sha")
                 and created and (v.get("ts") or 0) * 1000 >= created)
+
+
+def _pass_verdict_in_session(ws):
+    """True when this session's verifier already recorded a fresh PASS verdict for the current head."""
+    return _verdict_in_session(ws) and ((ws.get("mr") or {}).get("verify") or {}).get("verdict") == "pass"
 
 
 def agent_overlay(ws, terminals):
@@ -4682,7 +4697,11 @@ def _scan_rows(wts, projects, backfills, save=False):
             continue
         row, superseded = workspace_row(w, branch, forge, project, backfills)
         if rebase:
-            row.update(rebase=rebase, mr=None, next={"step": "no_conflicts", "owner": "me", "action": "Resume interrupted rebase"})
+            working = (row.get("agent") or {}).get("state") == "working" or any(
+                a.get("state") == "working" for a in w.get("agents") or ())
+            nxt = {"step": "no_conflicts", "owner": "working", "action": "Rebasing"} if working else {
+                "step": "no_conflicts", "owner": "me", "action": "Resume interrupted rebase"}
+            row.update(rebase=rebase, mr=None, next=nxt)
             row["life"] = _mod("lifestage").place(row)
         elif local:
             row.update(local=local, mr=None, next=workbench.local_step(local), goal=row["goal"] or local.get("goal", ""))

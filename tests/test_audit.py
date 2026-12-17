@@ -1415,6 +1415,118 @@ assert not v_sc_fail["ok"] and not v_sc_fail["rejudged"]["passed"], v_sc_fail
 assert not any(st.get("independent_scope_review") for st, _, _ in sc), sc
 assert sum(1 for st, _, _ in sc if st.get("merge_rejudge")) == 1 and guards[0]["result"] == "block", (sc, guards)
 print("merge audit rejudge ok")
+
+# ---- Cluster B regression tests: usage_cap re-judge fallback + post-merge duplicate audit guard ----
+import harness as _harness
+
+# 1. Scope re-judge falls back from pinned=True to pinned=False when the pinned model's harness is at usage_cap
+cap_calls = []
+
+
+def _cap_fallback_batch(state, questions, model=None, pinned=False):
+    if model is None:
+        return _batch(state, questions)
+    cap_calls.append((model, pinned))
+    if pinned:
+        return {k: {"value": True, "prob": 0.5, "provider": "local"} for k in questions}
+    return {k: {"value": True, "prob": 0.93, "provider": "haiku"} for k in questions}
+
+
+scope_blocked = {"ok": False, "failed": [{"check": "diff_matches_goal", "contract": "NoScopeCreep", "p_broken": 0.9, "provider": "jev", "evidence": "app.py: changes x"}]}
+with mock.patch.object(fake, "batch", side_effect=_cap_fallback_batch), \
+        mock.patch.object(_harness, "is_capped", return_value="usage_cap"), \
+        mock.patch.object(audit, "row_for", return_value=rj_row), \
+        mock.patch.object(fullsend, "is_member", return_value=True), \
+        mock.patch.object(fullsend, "generation", return_value="gen-1"), \
+        mock.patch.object(fullsend, "model", return_value="claude-opus-5-5"), \
+        mock.patch.object(greenlight, "run", return_value=issue_json):
+    got_cap = audit.scope_rejudge({"cwd": wt}, rj_row, scope_blocked, rj_row["goal"], DIFF, "gen-1")
+assert got_cap["ok"] and got_cap["scope_rejudged"]["passed"] and cap_calls == [("claude-opus-5-5", True), ("claude-opus-5-5", False)], (got_cap, cap_calls)
+
+# Without usage_cap (e.g. auth failure / unconfigured), pinned=True local answer still fails closed without fallback
+cap_calls.clear()
+with mock.patch.object(fake, "batch", side_effect=_cap_fallback_batch), \
+        mock.patch.object(_harness, "is_capped", return_value=None), \
+        mock.patch.object(audit, "row_for", return_value=rj_row), \
+        mock.patch.object(fullsend, "is_member", return_value=True), \
+        mock.patch.object(fullsend, "generation", return_value="gen-1"), \
+        mock.patch.object(fullsend, "model", return_value="claude-opus-5-5"), \
+        mock.patch.object(greenlight, "run", return_value=issue_json):
+    got_nocap = audit.scope_rejudge({"cwd": wt}, rj_row, scope_blocked, rj_row["goal"], DIFF, "gen-1")
+assert not got_nocap["ok"] and not got_nocap["scope_rejudge"]["passed"] and cap_calls == [("claude-opus-5-5", True)], (got_nocap, cap_calls)
+
+# Assignment expiration between pinned attempt and cap fallback aborts before unpinned call
+cap_calls.clear()
+cur_states = iter([True, False])
+with mock.patch.object(fake, "batch", side_effect=_cap_fallback_batch), \
+        mock.patch.object(_harness, "is_capped", return_value="usage_cap"):
+    got = audit._rejudge_ask({}, {"q0": {"type": "bool", "question": "In scope?", "context": "c"}}, "claude-opus-5-5", lambda: next(cur_states, False))
+assert got == {} and cap_calls == [("claude-opus-5-5", True)], (got, cap_calls)
+
+# Merge re-judge also falls back on usage_cap
+cap_calls.clear()
+with mock.patch.object(_harness, "is_capped", return_value="usage_cap"):
+    def _merge_cap_batch(state, questions, **kwargs):
+        if state.get("merge_rejudge"):
+            cap_calls.append((kwargs.get("model"), kwargs.get("pinned")))
+            if kwargs.get("pinned"):
+                return {k: {"value": True, "prob": 0.5, "provider": "local"} for k in questions}
+            return {k: {"value": True, "prob": 0.94, "provider": "haiku"} for k in questions}
+        return {k: {"value": False, "prob": 0.1, "provider": "jev"} if k == "no_secrets_or_pii" else {"value": True, "prob": 0.95, "provider": "jev"} for k in questions}
+    v_cap, _, _ = _run_merge_rejudge("rj-member-cap", _merge_cap_batch, member=True, model="claude-opus-5-5")
+assert v_cap["ok"] and v_cap["rejudged"]["passed"] and cap_calls == [("claude-opus-5-5", True), ("claude-opus-5-5", False)], (v_cap, cap_calls)
+
+# 2. Post-merge duplicate semantic merge audit guard
+gh_merged = {"data": {"repository": {"pullRequest": {
+    "state": "MERGED", "headRefOid": "abc", "baseRefName": "main",
+    "mergeCommit": {"oid": "merge1"}, "baseRef": {"target": {"oid": "merge1"}},
+}}}}
+with mock.patch.object(audit, "_run", return_value=json.dumps(gh_merged)):
+    r_gh = audit.forge_refs("o/x", 1, "github")
+assert r_gh == ("abc", "main", "merge1") and getattr(r_gh, "closed", False) is True
+
+gh_own_merge = {"data": {"repository": {"pullRequest": {
+    "state": "OPEN", "headRefOid": "abc", "baseRefName": "main",
+    "mergeCommit": {"oid": "merge1"}, "baseRef": {"target": {"oid": "merge1"}},
+}}}}
+with mock.patch.object(audit, "_run", return_value=json.dumps(gh_own_merge)):
+    r_own = audit.forge_refs("o/x", 1, "github")
+assert getattr(r_own, "closed", False) is True
+
+with mock.patch.object(audit, "_run", return_value=json.dumps({"sha": "def", "target_branch": "main", "state": "merged"})) as gl_run:
+    r_gl = audit.forge_refs("o/x", 2, "gitlab")
+assert r_gl == ("def", "main", None) and getattr(r_gl, "closed", False) is True and gl_run.call_count == 1
+
+with mock.patch.object(audit, "_run", side_effect=[
+    json.dumps({"sha": "def", "target_branch": "main", "state": "opened", "squash_commit_sha": "sq1"}),
+    json.dumps({"commit": {"id": "sq1"}}),
+]):
+    r_gl_sq = audit.forge_refs("o/x", 2, "gitlab")
+assert r_gl_sq == ("def", "main", "sq1") and getattr(r_gl_sq, "closed", False) is True
+
+# merge_verdict exits cleanly without kicking when MR state is already merged/closed or forge reports closed
+with mock.patch.object(audit.subprocess, "Popen") as po, mock.patch.object(audit, "forge_refs") as fr:
+    v_state = audit.merge_verdict(_scoped_ws, {**_scoped_mr, "state": "merged"})
+assert v_state == {"ok": False, "failed": [], "closed": True} and not po.called and not fr.called
+assert audit.summary(v_state) == "already merged or closed"
+
+with mock.patch.object(audit, "forge_refs", return_value=audit._ForgeRefs("6" * 40, "main", "merge1", closed=True)), \
+        mock.patch.object(audit.subprocess, "Popen") as po:
+    v_post = audit.merge_verdict(_scoped_ws, _scoped_mr)
+assert v_post == {"ok": False, "failed": [], "closed": True} and not po.called
+
+# _cmd_merge / merge_audit exit cleanly (rc=0, no escalate, no microtick, no contracts) when already merged
+with mock.patch.object(audit, "row_for", return_value={**_scoped_ws, "mr": {**_scoped_mr, "state": "merged"}}), \
+        mock.patch.object(audit, "merge_audit") as ma, mock.patch.object(audit, "escalate") as esc:
+    code, out = cli("merge", wt, "--escalate")
+assert code == 0 and json.loads(out)["closed"] is True and not ma.called and not esc.called, (code, out)
+
+with mock.patch.object(audit, "row_for", return_value={**_scoped_ws, "mr": {**_scoped_mr, "sha": "9" * 40}}), \
+        mock.patch.object(audit, "forge_refs", return_value=audit._ForgeRefs("9" * 40, "main", "merge1", closed=True)), \
+        mock.patch.object(audit, "contracts") as ct, mock.patch.object(audit, "escalate") as esc:
+    code, out = cli("merge", wt, "--escalate")
+assert code == 0 and json.loads(out)["closed"] is True and not ct.called and not esc.called, (code, out)
+print("cluster b ok")
 with mock.patch.object(audit, "branch_diff", return_value=None):
     code, out = cli("gate", "push", "--path", wt)
 assert code == 4 and out.startswith("AUDIT ERROR") and "don't push" in out

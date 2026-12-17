@@ -221,6 +221,21 @@ def remove_if_same(path, expected):
     return True
 
 
+def _rebase_done(record, row):
+    """True once the PR head has moved past the recorded rebase (pushed result or advanced off its original remote)."""
+    mr_sha = (row.get("mr") or {}).get("sha")
+    if not mr_sha or not isinstance(record, dict):
+        return False
+    result = record.get("result")
+    remote = (record.get("identity") or {}).get("remote")
+    orig = record.get("original")
+    if result and mr_sha == result:
+        return True
+    if remote:
+        return mr_sha != remote
+    return bool(orig and mr_sha != orig)
+
+
 def prune(rows):
     """Drop members whose work is over: its scan row shows the MR merged or closed, another worktree or branch now at its path,
     or (a worktree on this Mac's disk) the folder gone. A member on another host is never dropped for missing from one scan
@@ -243,10 +258,18 @@ def prune(rows):
         data = load()
         gone = [k for k, v in data["members"].items() if over(k, v)]
         removed = [data["members"].pop(k) for k in gone]
-        if gone:
+        cleaned = False
+        for k, v in data["members"].items():
+            if "rebase" in v and (r := by_path.get(k)) is not None and _rebase_done(v["rebase"], r):
+                v.pop("rebase", None)
+                cleaned = True
+        if gone or cleaned:
             _write(FILE, data)
+        if gone:
             for entry in removed:
                 _restore_steward(entry)
+    for k, entry in zip(gone, removed):
+        diag.event("full_send", did="off", ws_h=diag.h(entry.get("name") or k))
     return gone
 
 

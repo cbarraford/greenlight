@@ -547,7 +547,8 @@ def _ci_edges(rows: dict[str, Any], prev: dict[str, Any], settled) -> tuple[list
     fired, out = {p: s for p, s in (prev.get("ci") or {}).items() if p in rows}, []
     ci_items: list[tuple[str, dict[str, Any]]] = []
     for p, r in rows.items():
-        if (r.get("next") or {}).get("owner") != "ci":
+        nxt = r.get("next") or {}
+        if nxt.get("owner") != "ci" or (nxt.get("step") == "merge" and "semantic audit" in str(nxt.get("action") or "").lower()):
             fired.pop(p, None)  # not waiting on CI now: when it is again (a retry at the same head), its finish queues
         else:
             ci_items.append((p, r))

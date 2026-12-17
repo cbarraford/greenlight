@@ -439,8 +439,9 @@ def test_apply_saves_state_dedupes_pings_and_records_history(gl_home):
     c = dict(mine, key="acme/widgets!5", project="acme/widgets", name="me/x")
     with mock.patch.object(adopt, "create", return_value={"path": "/w/x", "branch": "me/x"}):
         adopt.apply(plan | {"create": [c], "pings": []})
-    assert json.loads(adopt.LOG.read_text().splitlines()[-1])["did"] == "adopt"
-    assert "adopted !5 (author)" in greenlight.history_file("me/x").read_text()
+    rec = json.loads(adopt.LOG.read_text().splitlines()[-1])
+    assert rec["did"] == "adopt" and rec["ws"] == "x"
+    assert "adopted !5 (author)" in greenlight.history_file("x").read_text()
     assert "acme/widgets!5" in json.loads(adopt.STATE_FILE.read_text())["created"]
 
 

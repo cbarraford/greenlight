@@ -455,9 +455,15 @@ def test_basement_run_clock_concurrent_flicker_launch_and_hygiene(tmp_path):
     mid_poll: list = []
     mid_loop: list = []
     ext_map: dict = {}
+    spawned = [False]
 
     def fake_tmux(*args):
+        if args[0] in ("new-session", "respawn-pane"):
+            spawned[0] = True
+            return ""
         if args[:2] == ("list-panes", "-a"):
+            if not spawned[0]:
+                return ""
             return "\t".join([pane["handle"], pane["session"], wt_path, pane["title"], pane["at"], "claude"]) + "\n"
         if args[0] == "capture-pane":
             return pane["tail"]

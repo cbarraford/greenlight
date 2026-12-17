@@ -502,8 +502,9 @@ def apply(p):
             c.update(created=True, **out)
             created[c["key"]] = now
             r = greenlight.ref(c["forge"], c["iid"])
-            log({"ws": c["name"], "mr": r, "did": "adopt", "project": c["project"], "role": c["role"]})
-            greenlight.note(c["name"], f"adopted {r} ({c['role']}): no workspace existed"
+            ws_name = Path(out["path"]).name if out.get("path") else c["name"]
+            log({"ws": ws_name, "mr": r, "did": "adopt", "project": c["project"], "role": c["role"]})
+            greenlight.note(ws_name, f"adopted {r} ({c['role']}): no workspace existed"
                             + (f"; {out['setup_error']}" if out.get("setup_error") else ""))
         except Exception as e:
             c.update(created=False, error=str(e)[-300:])

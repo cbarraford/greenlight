@@ -229,13 +229,16 @@ def _ask_model(f, acts, key, raw, sha=None):
     with contextlib.suppress(OSError, ValueError):
         if time.time() - cache.stat().st_mtime < CACHE_SECS:
             return json.loads(cache.read_text())
-    if _spent[0] >= BUDGET_SECS:
+    rem = BUDGET_SECS - _spent[0]
+    if rem <= 0:
         return None
+    secs = min(MODEL_SECS, rem)
     t = time.monotonic()
     with diag.span("ask_write") as sp:
-        out = harness.ask(_prompt(f, acts), model=fullsend.model(), effort="medium", timeout=MODEL_SECS, deadline=t + MODEL_SECS, slot="fullsend")
+        out = harness.ask(_prompt(f, acts), model=fullsend.model(), effort="medium", timeout=secs, deadline=t + secs,
+                          slot="fullsend", timing=sp)
         q = _parse(out or "", acts)
-        sp["op"] = "asked" if q else "failed"
+        sp["op"] = "asked" if q else ("quota_wait" if sp.get("quota_wait") else "timeout" if not out and time.monotonic() - t >= secs else "failed")
     _spent[0] += time.monotonic() - t
     if q:
         cache.parent.mkdir(parents=True, exist_ok=True)

@@ -142,7 +142,8 @@ assert orchestrate._review_round(r, r["mr"] | {"sha": ""}) == "" == orchestrate.
 # the step's own action (greenlight._check_custom puts the step's whole text there), so a user copy's own text is what it quotes
 import greenlight
 RULE = ("If the second re-review still confirms a blocking finding, start a third only when it confirmed fewer blocking findings "
-        "than the first re-review; otherwise ask the user. Never start a fourth: if the third still confirms one, ask the user.")
+        "than the first re-review or only distinct new localized findings (not repeating or oscillating on an earlier finding); "
+        "otherwise ask the user. Never start a fourth: if the third still confirms one, ask the user.")
 gl = r | {"project": "cbarraford/greenlight"}
 owner, action, _ = greenlight._check_custom("reviewed", gl["mr"] | {"labels": []}, gl)
 assert owner == "agent" and RULE in action and "each round's confirmed blocking count" in action, action

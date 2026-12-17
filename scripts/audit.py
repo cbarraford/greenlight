@@ -766,6 +766,35 @@ def _rejudge_questions(row, res, goal, diff, constraints="", *, issue=None):
     return qs
 
 
+def _model_capped(model):
+    """Whether every login of `model`'s harness is currently at a usage cap or cooldown."""
+    import guardrails  # noqa: PLC0415
+    import harness  # noqa: PLC0415
+    pair = guardrails.parse(model)
+    if not pair:
+        return False
+    h, m = pair
+    return bool(harness.is_capped(h, m or harness.default_model_for(h)[0]))
+
+
+def _rejudge_batch(dc, state, group, model, current=None):
+    """Ask the pinned Full send model; if every login of its harness is at a usage cap, fall back to an available harness."""
+    if current and not current():
+        return {}
+    try:
+        ans = dc.batch(state, group, model=model, pinned=True) or {}
+    except Exception:  # noqa: BLE001  its parts stay unanswered: blocked
+        return {}
+    if not any(_model_answered(group[k], ans.get(k)) for k in group) and _model_capped(model):
+        if current and not current():
+            return {}
+        try:
+            return dc.batch(state, group, model=model, pinned=False) or {}
+        except Exception:  # noqa: BLE001  fallback failure still leaves parts unanswered: blocked
+            return {}
+    return ans
+
+
 def _rejudge_ask(state, qs, model, current):
     """The pinned Full send model's answers, in the batches ask() uses: {key: answer}. A batch that fails, or that would start
     once `current()` is false (the workspace left Full send), gives no answers; the others keep theirs."""
@@ -773,17 +802,10 @@ def _rejudge_ask(state, qs, model, current):
     if dc is None:
         return {}
     state = safe_state({**state, "scope_rejudge": True})
-    def one(group):
-        if not current():
-            return {}
-        try:
-            return dc.batch(state, group, model=model, pinned=True) or {}
-        except Exception:  # noqa: BLE001  its parts stay unanswered: blocked
-            return {}
     out: dict = {}
     groups = batches(qs)
     with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(groups))) as ex:
-        for got in ex.map(one, groups):
+        for got in ex.map(lambda group: _rejudge_batch(dc, state, group, model, current), groups):
             out.update(got)
     return out
 
@@ -1348,20 +1370,39 @@ def source_is_origin(project, iid, forge):
         return False
 
 
+class _ForgeRefs(tuple):
+    """(head, target, target_oid) with `.closed` set when the forge reports the PR/MR is already merged or closed."""
+
+    closed: bool
+
+    def __new__(cls, head, target, target_oid, *, closed=False):
+        self = super().__new__(cls, (head, target, target_oid))
+        self.closed = closed
+        return self
+
+
+def _mr_closed(mr):
+    return (mr or {}).get("state") is not None and str(mr["state"]).strip().lower() in ("merged", "closed")
+
+
 def forge_refs(project, iid, forge):
     """Read the live source head, target name and target commit."""
     if forge == "github":
         owner, _, repo = project.partition("/")
         # baseRefOid can survive a deleted branch. Read the live ref's target instead.
         query = ("query($owner:String!,$repo:String!,$number:Int!){repository(owner:$owner,name:$repo){"
-                 "pullRequest(number:$number){headRefOid baseRefName baseRef{target{oid}}}}}")
+                 "pullRequest(number:$number){state headRefOid baseRefName mergeCommit{oid} baseRef{target{oid}}}}}")
         out = _run(["gh", "api", "graphql", "-f", f"query={query}", "-f", f"owner={owner}", "-f", f"repo={repo}",
                     "-F", f"number={iid}"], timeout=60)
         try:
             payload = json.loads(out or "{}")
             pr = payload["data"]["repository"]["pullRequest"]
             if not payload.get("errors"):
-                return pr["headRefOid"], pr["baseRefName"], ((pr["baseRef"] or {}).get("target") or {}).get("oid")
+                target_oid = ((pr["baseRef"] or {}).get("target") or {}).get("oid")
+                merge_oid = (pr.get("mergeCommit") or {}).get("oid")
+                state = (pr.get("state") or "").upper()
+                closed = state in ("MERGED", "CLOSED") or bool(merge_oid and target_oid and merge_oid == target_oid)
+                return _ForgeRefs(pr["headRefOid"], pr["baseRefName"], target_oid, closed=closed)
         except (ValueError, KeyError, TypeError, AttributeError):
             pass
         return None
@@ -1371,12 +1412,15 @@ def forge_refs(project, iid, forge):
     except ValueError:
         return None
     target = d.get("target_branch")
+    if (d.get("state") or "").lower() in ("merged", "closed"):
+        return _ForgeRefs(d.get("sha"), target, None, closed=True)
     branch = _run(["glab", "api", f"projects/{quote(project, safe='')}/repository/branches/{quote(target or '', safe='')}"], timeout=60) if target else None
     try:
         oid = (json.loads(branch or "").get("commit") or {}).get("id")
     except ValueError:
         oid = None
-    return d.get("sha"), target, oid
+    merge_oids = {x for x in (d.get("merge_commit_sha"), d.get("squash_commit_sha")) if x}
+    return _ForgeRefs(d.get("sha"), target, oid, closed=bool(oid and oid in merge_oids))
 
 
 def live_thread_snapshot(project, iid, forge, tid):
@@ -1586,7 +1630,8 @@ def same_target(c, project, iid, forge, sha, target):
     """A cached verdict is usable only while the target commit it reviewed is still current."""
     if not c or not c.get("target_oid"):
         return bool(c and not c.get("ok"))  # a failed fetch has no target to compare; its normal retry window applies
-    return forge_refs(project, iid, forge) == (sha, target, c["target_oid"])
+    refs = forge_refs(project, iid, forge)
+    return not getattr(refs, "closed", False) and refs == (sha, target, c["target_oid"])
 
 
 def _pause_card_drift(card_key, row, ref, kind, expected, actual, sha, target):
@@ -1670,7 +1715,7 @@ def checked_merge(forge, project, iid, target, sha, target_oid, cmd):
         print("AUDIT ERROR invalid merge command")
         return 4
     refs = forge_refs(project, iid, forge)
-    if refs != (sha, target, target_oid):
+    if getattr(refs, "closed", False) or refs != (sha, target, target_oid):
         if isinstance(refs, tuple) and len(refs) == 3:
             if refs[1] and refs[1] != target:
                 _pause_merge_drift(forge, project, iid, "target_changed", target, refs[1], refs[0] or "", refs[1])
@@ -1797,16 +1842,10 @@ def _merge_rejudge_ask(state, qs, model):
     redacted_qs = {k: {**q, "context": redact_diff_pii(redact_secrets(q.get("context", "")))} for k, q in qs.items()}
     safe_st = safe_state(rejudge_state)
 
-    def one(group):
-        try:
-            return dc.batch(safe_st, group, model=model, pinned=True) or {}
-        except Exception:  # noqa: BLE001  fail closed: unanswered parts stay blocked
-            return {}
-
     out: dict = {}
     groups = batches(redacted_qs)
     with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(groups))) as ex:
-        for got in ex.map(one, groups):
+        for got in ex.map(lambda group: _rejudge_batch(dc, safe_st, group, model), groups):
             out.update(got)
     return out
 
@@ -1861,17 +1900,35 @@ def _merge_rejudge(path, state, res, *, goal="", diff="", outbound=""):
     return out
 
 
+def _reuse_merge_cache(c, scoped, project, iid, forge, sha, target):
+    """Return (verdict_or_None, refs_or_None) for a fresh cached merge audit, short-circuiting if closed on the forge."""
+    if not fresh(c):
+        return None, None
+    if not scoped or (not c.get("target_oid") and not c.get("ok")):
+        return c, None
+    if not c.get("target_oid"):
+        return None, None
+    refs = forge_refs(project, iid, forge)
+    if getattr(refs, "closed", False):
+        return {"ok": False, "failed": [], "closed": True}, refs
+    return (c if refs == (sha, target, c["target_oid"]) else None), refs
+
+
 def merge_audit(path, *, sha, target=None, goal="", project=None, iid=None, forge=None, tag="", refresh=False):
     """The contracts on the MR's diff at `sha`, cached per (worktree, head). A scoped MR uses exact local source and target
     commits checked against the forge, with binary content exposed by --text. An audit that can't read the diff or reach decide
     is saved as {error} (blocking); that and a pass no model looked at are asked again after RETRY."""
     scoped = bool(project and iid and forge and target)
-    if not refresh and fresh(c := cached(path, sha, tag)) and (not scoped or same_target(c, project, iid, forge, sha, target)):
-        return c
+    hit, refs = (None, None) if refresh else _reuse_merge_cache(cached(path, sha, tag), scoped, project, iid, forge, sha, target)
+    if hit is not None:
+        return hit
     try:
+        if scoped and refs is None:
+            refs = forge_refs(project, iid, forge)
+        if getattr(refs, "closed", False):
+            return {"ok": False, "failed": [], "closed": True}
         if not goal.strip() or goal.startswith("(none given:"):
             raise RuntimeError("no principal goal for merge audit")
-        refs = forge_refs(project, iid, forge) if scoped else None
         if scoped and (not refs or refs[:2] != (sha, target) or not refs[2]):
             raise RuntimeError("the MR head or target commit changed before the audit")
         if scoped and refs:
@@ -1906,19 +1963,21 @@ def merge_audit(path, *, sha, target=None, goal="", project=None, iid=None, forg
 def merge_verdict(ws, mr):
     """greenlight.py's automerge, from a scan: this head's cached merge audit, else {pending} with the audit started in the
     background (the scan never waits on a model). ws: the scan's workspace row; mr: the forge's."""
+    if _mr_closed(mr):
+        return {"ok": False, "failed": [], "closed": True}
     path, sha, tag = ws.get("path") or "", mr.get("sha") or "", ident(ws, mr)
-    c = cached(path, sha, tag)
-    if fresh(c) and (not (ws.get("project") and mr.get("iid") and ws.get("forge") and mr.get("target_branch"))
-                     or same_target(c, ws["project"], mr["iid"], ws["forge"], sha, mr["target_branch"])):
-        if not c.get("ok"):
+    scoped = bool(ws.get("project") and mr.get("iid") and ws.get("forge") and mr.get("target_branch"))
+    hit, _ = _reuse_merge_cache(cached(path, sha, tag), scoped, ws.get("project"), mr.get("iid"), ws.get("forge"), sha, mr.get("target_branch"))
+    if hit is not None:
+        if not hit.get("ok") and not hit.get("closed"):
             try:
-                escalate({**ws, "mr": mr}, c)
+                escalate({**ws, "mr": mr}, hit)
             except Exception:  # a notification failure must not break the scan; the next scan retries
                 pass
-        return c
+        return hit
     kick(path, sha, tag=tag, escalate=True, spec={"target": mr.get("target_branch"), "goal": goal_of(ws, mr), "project": ws.get("project"),
                                    "iid": mr.get("iid"), "forge": ws.get("forge"), "name": ws.get("name"),
-                                   "ref": mr.get("ref"), "web_url": mr.get("web_url")})
+                                   "ref": mr.get("ref"), "web_url": mr.get("web_url"), "state": mr.get("state")})
     return {"ok": False, "failed": [], "pending": True}
 
 
@@ -1945,6 +2004,8 @@ def summary(res):
         kept.sort(key=lambda f: 0 if _base_check(f.get("check")) == "no_secrets_or_pii" else 1 if _base_check(f.get("check")) != "diff_matches_goal" else 2)
         found = _failures(kept)
         return "Scope audit inconclusive after reassessment: a file or change and reason are missing" + (f". Found: {found}" if found else "")
+    if res.get("closed"):
+        return "already merged or closed"
     if res.get("pending"):
         return "auditing"
     if res.get("error"):
@@ -2453,7 +2514,7 @@ def _cmd_merge(target_arg, req, esc):
         Path(req).unlink(missing_ok=True)
         row = {"path": sp["path"], "name": sp.get("name"), "project": sp.get("project"), "forge": sp.get("forge"), "goal": sp.get("goal"),
                "mr": {"sha": sp["sha"], "target_branch": sp.get("target"), "iid": sp.get("iid"),
-                      "ref": sp.get("ref"), "web_url": sp.get("web_url")}}
+                      "ref": sp.get("ref"), "web_url": sp.get("web_url"), "state": sp.get("state")}}
         goal, tag = sp.get("goal") or "", sp.get("tag") or ""
     else:
         row = row_for(target_arg)
@@ -2462,11 +2523,19 @@ def _cmd_merge(target_arg, req, esc):
     if not row or not mr.get("sha"):
         print(json.dumps({"error": f"no scanned MR at {target_arg}"}))
         return 4
+    lock = state_dir() / f"{key(row['path'], mr['sha'], tag)}.lock"
+    if _mr_closed(mr):
+        lock.unlink(missing_ok=True)
+        print(json.dumps({"ok": False, "failed": [], "closed": True}))
+        return 0
     try:
         res = merge_audit(row["path"], sha=mr["sha"], target=mr.get("target_branch"), goal=goal, project=row.get("project"),
                           iid=mr.get("iid"), forge=row.get("forge"), tag=tag)
     finally:
-        (state_dir() / f"{key(row['path'], mr['sha'], tag)}.lock").unlink(missing_ok=True)
+        lock.unlink(missing_ok=True)
+    if res.get("closed"):
+        print(json.dumps(res))
+        return 0
     if esc and not res["ok"]:
         escalate(row, res, tag=tag)
     if res["ok"] and mr.get("iid"):  # the scan saw "auditing": merge now, not at the next tick

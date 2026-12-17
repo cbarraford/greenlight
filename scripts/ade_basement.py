@@ -7,6 +7,7 @@ other ADE or terminal runs in a worktree (external.py) is listed too, as `extern
 done once it sits at its prompt. Never driven, and never deleted under while it's at work (#195 passive coexistence).
 """
 import contextlib
+import hashlib
 import json
 import re
 import os
@@ -78,6 +79,15 @@ def tmux_bin():
     return bins.find("tmux") or "tmux"  # config.json's bins.tmux, PATH, then ~/.local/bin and the like
 
 
+def _tmux_env():
+    """Child env for tmux without GREENLIGHT_RUN, so spawned agents don't inherit the caller's diag run id."""
+    if "GREENLIGHT_RUN" not in os.environ:
+        return None
+    env = dict(os.environ)
+    env.pop("GREENLIGHT_RUN", None)
+    return env
+
+
 def tmux(*args):
     exe = tmux_bin()
     override = bins.configured("tmux")
@@ -91,7 +101,7 @@ def tmux(*args):
         except Exception:  # noqa: BLE001, S110 - anything else: start it here as before
             pass
     try:
-        p = subprocess.run([exe, "-L", TMUX_SOCKET, *args], capture_output=True, text=True, timeout=20)
+        p = subprocess.run([exe, "-L", TMUX_SOCKET, *args], capture_output=True, text=True, timeout=20, env=_tmux_env())
     except FileNotFoundError:  # no tmux: nothing of ours runs (a listing goes on); starting an agent can't
         if override:
             raise RuntimeError(f"tmux not found at {exe} (bins.tmux in config.json)") from None
@@ -1256,7 +1266,13 @@ def surface_trust_prompt(path, agent, ask, *, session=None, name=None, wid=None)
             diag.event("trust_surface", op="poke", **diag.failure(e))
 
 
-_LAUNCH_GRACE_SECS = 20
+_LAUNCH_GRACE_SECS = 60
+
+
+def _launch_lock(path):
+    """Per-worktree exclusive lock serializing launch's live-agent check and tmux spawn."""
+    key = hashlib.sha256(os.path.realpath(path).encode()).hexdigest()[:16]
+    return ade_common.locked(HOME / "locks" / f"launch-{key}")
 
 
 def _live_working_agent(path):
@@ -1303,30 +1319,33 @@ def launch(path, agent, prompt, model=None, effort=None, subscription=None):
         raise RuntimeError(f"worktree not found: no native workspace at {path}{peers.hint(path)}")
     if out := outside(path):
         raise RuntimeError(f"{out} runs in {path} outside Greenlight: no second agent beside it")
-    if prompt and ("\n" in prompt or len(prompt.encode()) > 800):  # as herdr: a long brief goes by file
-        BRIEFS.mkdir(mode=0o700, parents=True, exist_ok=True)
-        brief = BRIEFS / f"{Path(path).name}-{int(time.time())}-{secrets.token_hex(4)}.md"
-        fd = os.open(str(brief), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd, "w") as bf:
-            bf.write(prompt)
-        prompt = f"Your brief is in {brief}. Read it and follow it."
-    s = f"mc-{secrets.token_hex(4)}"
-    provider = harness.canonical(agent)
-    chosen = subscription or subscriptions.for_harness(provider)[0]["id"]
-    extra_env = {**subscriptions.environment(provider, chosen),
-                 **({"GREENLIGHT_SUBSCRIPTION": chosen} if chosen != "default" else {})}
-    argv = harness.interactive(agent, prompt, cwd=path, model=model, effort=effort)
-    unset_env = subscriptions.unset(provider, chosen)
-    try:
-        _spawn(s, path, agent, argv, extra_env=extra_env, unset_env=unset_env)
-    except subprocess.TimeoutExpired:
-        # A timed-out client can leave a running agent. Match our exact session and its launch directory,
-        # never a different worker in the same tree. Avoid putting TimeoutExpired's argv in the card.
-        workspace = ""
-        with contextlib.suppress(RuntimeError, subprocess.TimeoutExpired):
-            workspace = tmux("show-environment", "-t", f"={s}", "GREENLIGHT_WORKSPACE").rstrip("\n")
-        if workspace != f"GREENLIGHT_WORKSPACE={os.path.abspath(path)}":
-            raise RuntimeError("tmux new-session timed out, launch unconfirmed") from None
+    with _launch_lock(path):
+        if active := _live_working_agent(path):
+            raise RuntimeError(f"{active[0]} is already working in {path} ({active[1]}): no second agent beside it")
+        if prompt and ("\n" in prompt or len(prompt.encode()) > 800):  # as herdr: a long brief goes by file
+            BRIEFS.mkdir(mode=0o700, parents=True, exist_ok=True)
+            brief = BRIEFS / f"{Path(path).name}-{int(time.time())}-{secrets.token_hex(4)}.md"
+            fd = os.open(str(brief), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w") as bf:
+                bf.write(prompt)
+            prompt = f"Your brief is in {brief}. Read it and follow it."
+        s = f"mc-{secrets.token_hex(4)}"
+        provider = harness.canonical(agent)
+        chosen = subscription or subscriptions.for_harness(provider)[0]["id"]
+        extra_env = {**subscriptions.environment(provider, chosen),
+                     **({"GREENLIGHT_SUBSCRIPTION": chosen} if chosen != "default" else {})}
+        argv = harness.interactive(agent, prompt, cwd=path, model=model, effort=effort)
+        unset_env = subscriptions.unset(provider, chosen)
+        try:
+            _spawn(s, path, agent, argv, extra_env=extra_env, unset_env=unset_env)
+        except subprocess.TimeoutExpired:
+            # A timed-out client can leave a running agent. Match our exact session and its launch directory,
+            # never a different worker in the same tree. Avoid putting TimeoutExpired's argv in the card.
+            workspace = ""
+            with contextlib.suppress(RuntimeError, subprocess.TimeoutExpired):
+                workspace = tmux("show-environment", "-t", f"={s}", "GREENLIGHT_WORKSPACE").rstrip("\n")
+            if workspace != f"GREENLIGHT_WORKSPACE={os.path.abspath(path)}":
+                raise RuntimeError("tmux new-session timed out, launch unconfirmed") from None
     launch_ms = int(time.time() * 1000)
     with contextlib.suppress(OSError):  # the workspace page's Basement button attaches to it (last_agent.py); panes can't tell codex apart
         last_agent.note({path: (agent, s, launch_ms)}, force=True)
@@ -1362,7 +1381,7 @@ def _spawn(s, path, agent, argv, respawn=False, env_path=None, extra_env=None, u
     abs_path = os.path.abspath(path)
     unsets = "".join(f"unset {var}; " for var in unset_env if re.fullmatch(r"[A-Z_][A-Z0-9_]*", var))
     inner_cmd = f"{unsets}cd -- {shlex.quote(abs_path)} || exit 1; " + shlex.join(_pane_argv(agent, argv))
-    shell_cmd = "$SHELL -lic " + shlex.quote(inner_cmd) + "; exec $SHELL -l"
+    shell_cmd = "env -u GREENLIGHT_RUN $SHELL -lic " + shlex.quote(inner_cmd) + "; exec $SHELL -l"
     env_flags: list[str] = []
     env_map: dict[str, str] = {"GREENLIGHT_SESSION": s, "GREENLIGHT_TMUX_SOCKET": TMUX_SOCKET,
                                "GREENLIGHT_HOME": str(HOME),
@@ -1390,10 +1409,12 @@ def _spawn(s, path, agent, argv, respawn=False, env_path=None, extra_env=None, u
             raise RuntimeError("Cannot revive a tab belonging to another subscription")
         persist = [a for k, v in (extra_env or {}).items() for a in (";", "set-environment", "-t", f"={s}", k, v)] if marker else []
         persist += [a for var in unset_env for a in (";", "set-environment", "-r", "-t", f"={s}", var)]
+        persist += [";", "set-environment", "-u", "-t", f"={s}", "GREENLIGHT_RUN"]
         tmux("respawn-pane", "-k", "-t", f"={s}:", "-c", path, *env_flags, shell_cmd, *persist)
         return
     tmux_args = ["new-session", "-d", "-s", s, "-c", path, *env_flags, shell_cmd,
-                 *[a for var in unset_env for a in (";", "set-environment", "-r", "-t", f"={s}", var)]]
+                 *[a for var in unset_env for a in (";", "set-environment", "-r", "-t", f"={s}", var)],
+                 ";", "set-environment", "-u", "-t", f"={s}", "GREENLIGHT_RUN"]
     try:
         import pane_log
 

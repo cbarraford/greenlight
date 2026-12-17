@@ -1125,6 +1125,128 @@ assert all(h and h["do"] == "ci_hold" for h in holds), holds
 grp = ci_intel.outage_groups(oh)
 assert list(grp) == [holds[0]["group"]] and sorted(grp[holds[0]["group"]]["ws"]) == sorted(r["id"] for r in oh), grp
 
+# ---- GitHub Actions runner cancellation fallback (check-run annotations when --log-failed is empty)
+reset()
+ann_calls = []
+
+
+def gh_cancel_run(cmd, timeout=None, tries=1):
+    ann_calls.append(cmd)
+    if cmd[:3] == ["gh", "run", "view"] and "--log-failed" in cmd:
+        return ""
+    if cmd[:2] == ["gh", "api"] and cmd[2].endswith("/check-runs/31/annotations"):
+        return json.dumps([{"annotation_level": "failure", "message": "The operation was canceled."}])
+    raise AssertionError(cmd)
+
+
+canceled = gh_row("canceled", gate=False)
+ci_intel.phase([canceled], run=gh_cancel_run)
+assert ["gh", "api", "repos/octo/app/check-runs/31/annotations"] in ann_calls, ann_calls
+cj = canceled["_ci"]["jobs"][0]
+assert cj["kind"] == "infra" and cj["infra"] == "runner", cj
+cg = ci_intel.gate(canceled, ws_state.load("canceled"))
+assert cg and cg["do"] == "ci_retry" and cg["why"] == "infra (runner)", cg
+# rate-limited annotations fallback stops budget and does not cache empty log
+reset()
+rl_err = RuntimeError("gh: 429 Too Many Requests")
+rl_err._gl_class = "rate_limit"
+
+
+def gh_cancel_rl(cmd, timeout=None, tries=1):
+    if cmd[:3] == ["gh", "run", "view"] and "--log-failed" in cmd:
+        return ""
+    raise rl_err
+
+
+rl_budget = ci_intel.Budget(3)
+assert ci_intel.fetch_log("github", "octo/app", canceled["mr"]["failed_jobs"][0], rl_budget, run=gh_cancel_rl) is None
+assert rl_budget.stopped and not ci_intel._log_file("octo/app", "31").exists()
+
+# ---- false base_broken avoided when main already has a recent green pass
+reset()
+import datetime as _dt  # noqa: E402
+t_now = time.time()
+main_passed_ts = _dt.datetime.fromtimestamp(t_now - 600, _dt.UTC).isoformat()
+TEST_FAIL = "FAILED tests/test_dash.py::test_layout - AssertionError: wrong height\n1 failed"
+bb1 = row("bb1", sha="1111aaaa2222bb", forge="github",
+          jobs=[{"name": "macos-swift", "stage": "tests", "url": "https://github.com/octo/app/actions/runs/10/job/401"}])
+bb2 = row("bb2", sha="3333cccc4444dd", forge="github",
+          jobs=[{"name": "macos-swift", "stage": "tests", "url": "https://github.com/octo/app/actions/runs/11/job/402"}])
+green_main = gh_forge(
+    {"401": TEST_FAIL, "402": TEST_FAIL},
+    runs=[{"databaseId": 88, "headSha": "main-green-sha", "conclusion": "success"}],
+    main_jobs=[{"name": "macos-swift", "conclusion": "success", "completedAt": main_passed_ts}],
+)
+res_gm = ci_intel.phase([bb1, bb2], run=green_main, now=t_now)
+assert res_gm["outages"] == [], res_gm
+assert bb1["_ci"]["jobs"][0]["outage"] is None and bb1["_ci"]["jobs"][0]["target_pass"] == "main-green-sha"
+assert bb2["_ci"]["jobs"][0]["outage"] is None and bb2["_ci"]["jobs"][0]["target_pass"] == "main-green-sha"
+assert ci_intel.gate(bb1, {}, now=t_now) is None and ci_intel.gate(bb2, {}, now=t_now) is None
+
+# stale main pass (older than window_hours and before failure) still holds suspected base_broken
+reset()
+stale_ts = _dt.datetime.fromtimestamp(t_now - 14 * 86400, _dt.UTC).isoformat()
+sb1 = row("sb1", sha="1111aaaa2222bb", forge="github",
+          jobs=[{"name": "macos-swift", "stage": "tests", "url": "https://github.com/octo/app/actions/runs/12/job/403"}])
+sb2 = row("sb2", sha="3333cccc4444dd", forge="github",
+          jobs=[{"name": "macos-swift", "stage": "tests", "url": "https://github.com/octo/app/actions/runs/13/job/404"}])
+stale_main = gh_forge(
+    {"403": TEST_FAIL, "404": TEST_FAIL},
+    runs=[{"databaseId": 89, "headSha": "old-main-sha", "conclusion": "success"}],
+    main_jobs=[{"name": "macos-swift", "conclusion": "success", "completedAt": stale_ts}],
+)
+res_sm = ci_intel.phase([sb1, sb2], run=stale_main, now=t_now)
+assert len(res_sm["outages"]) == 1 and ci_intel.gate(sb1, {}, now=t_now)["do"] == "ci_hold", res_sm
+
+# when base itself failed, only a pass strictly after base's failure lifts the hold (even if a stale feature branch failed later)
+reset()
+led_b = ci_intel.blank()
+info_b = ci_intel.classify("macos-swift", TEST_FAIL)
+ci_intel.record_failure(led_b, "octo/app", "main", "base111", info_b, base=True, now=t_now - 200, job_id="501")
+ci_intel.record_failure(led_b, "octo/app", "feat", "feat111", info_b, base=False, now=t_now - 50, job_id="502")
+job_b = {"name": "macos-swift", "sig": info_b["sig"], "outage": {"class": "base_broken"}}
+old_pass = {"passes": {"macos-swift": {"sha": "before", "ts": t_now - 300}}}
+assert ci_intel._apply_target_pass(led_b, "octo/app", job_b, old_pass, t_now) is None and job_b["outage"]
+new_pass = {"passes": {"macos-swift": {"sha": "fixed-sha", "ts": t_now - 100}}}
+assert ci_intel._apply_target_pass(led_b, "octo/app", job_b, new_pass, t_now) == new_pass["passes"]["macos-swift"]
+assert job_b["outage"] is None and job_b["target_pass"] == "fixed-sha"
+
+# ---- "Keep holding" (choice=0) still auto-recovers base_broken once main passes
+reset()
+kh1 = row("kh1", sha="aaaa1111bbbb22", forge="github",
+          jobs=[{"name": "macos-swift", "stage": "tests", "url": "https://github.com/octo/app/actions/runs/20/job/601"}])
+kh2 = row("kh2", sha="cccc3333dddd44", forge="github",
+          jobs=[{"name": "macos-swift", "stage": "tests", "url": "https://github.com/octo/app/actions/runs/21/job/602"}])
+red_main = gh_forge(
+    {"601": TEST_FAIL, "602": TEST_FAIL},
+    runs=[{"databaseId": 90, "headSha": "broken-sha", "conclusion": "failure"}],
+    main_jobs=[{"name": "macos-swift", "conclusion": "failure"}],
+)
+res_kh = ci_intel.phase([kh1, kh2], run=red_main, now=t_now)
+assert len(res_kh["outages"]) == 1, res_kh
+kh_group = res_kh["outages"][0]
+(HOME / "decisions.jsonl").write_text(json.dumps({"key": kh_group, "answered": int(t_now), "choice": 0}) + "\n")
+ci_intel.clear_caches()
+# while main is still red, Keep holding keeps both held
+res_still = ci_intel.phase([kh1, kh2], run=red_main, now=t_now + 10)
+assert res_still["outages"] == [kh_group] and ci_intel.gate(kh1, {}, now=t_now + 10)["do"] == "ci_hold"
+# once main passes (after TARGET_TTL), _recover_targets and recovered_rows lift the hold despite choice=0
+t_fixed = t_now + ci_intel.TARGET_TTL + 10
+fixed_ts = _dt.datetime.fromtimestamp(t_fixed - 5, _dt.UTC).isoformat()
+fixed_main = gh_forge(
+    {"601": TEST_FAIL, "602": TEST_FAIL},
+    runs=[{"databaseId": 91, "headSha": "main-fixed-sha", "conclusion": "success"}],
+    main_jobs=[{"name": "macos-swift", "conclusion": "success", "completedAt": fixed_ts}],
+)
+res_rec = ci_intel.phase([kh1, kh2], run=fixed_main, now=t_fixed)
+assert res_rec["outages"] == [] and res_rec["recovered"] == [kh_group], res_rec
+assert ci_intel.gate(kh1, {}, now=t_fixed) is None and ci_intel.gate(kh2, {}, now=t_fixed) is None
+assert list(ci_intel.recovered_rows([kh1, kh2], res_rec["recovered"])) == [kh1, kh2]
+# saved_hold() / _cached_ci() also sees the target pass despite choice=0
+plain_kh1 = {k: v for k, v in kh1.items() if k != "_ci"}
+with mock.patch.object(time, "time", return_value=t_fixed + 1):
+    assert ci_intel.saved_hold(plain_kh1) is None
+
 # privacy: the diag trail carries no names, paths or log text
 ev = (HOME / "diag" / "events.jsonl").read_text() if (HOME / "diag" / "events.jsonl").exists() else ""
 assert "octo/app" not in ev and "test_net" not in ev and "alpha" not in ev

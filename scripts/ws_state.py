@@ -902,6 +902,22 @@ def _flow_attempts(card, row, flow):
         flow["recovery"] = {k: recovery[k] for k in ("key", "attempts", "repeats")}
 
 
+def _flow_split(flow, old, state, at, since, now):
+    """Resolve the split point (old_owner, edge) between the prior sample and now."""
+    edge = now if since is None else since
+    if old == state == "working" and since is not None and at < since:
+        if flow.get("launch_pending"):
+            # Launch was recorded before the agent started working; the gap before state_since wasn't work.
+            old = "other"
+            if flow["windows"][-1][0] == at:
+                flow["windows"].pop()
+            flow["windows"].append([at, old])
+        else:
+            # Already actively working: a brief activity pause can reset state_since without ending the spell.
+            edge = now
+    return old, edge
+
+
 def record_flow(card, row, state, now):
     """Under the card lock, charge each second to one observed Full send state. Rescans never replay the prior interval."""
     generation = row.get("_fs_generation")
@@ -922,13 +938,7 @@ def record_flow(card, row, state, now):
     flow["iid"] = iid or flow.get("iid")
     old, at = flow["state"], flow["at"]
     since = _flow_edge(flow, row, state, now)
-    edge = now if since is None else since
-    if old == state == "working" and since is not None and at < since:
-        # A new spell started between samples. The end of the old spell is unknown.
-        old = "other"
-        if flow["windows"][-1][0] == at:
-            flow["windows"].pop()
-        flow["windows"].append([at, old])
+    old, edge = _flow_split(flow, old, state, at, since, now)
     if state != old:
         flow["windows"] = [*flow["windows"], [edge, state]][-CAPS["activity"]:]
     for owner, elapsed in ((old, edge - at), (state, now - edge)):
@@ -942,6 +952,10 @@ def record_flow(card, row, state, now):
             reason = _verify_reason(mr)
             flow["rounds"][reason] = flow["rounds"].get(reason, 0) + 1
     _flow_attempts(card, row, flow)
+    if state != "working" or (row.get("agent") or {}).get("state") == "working":
+        flow.pop("launch_pending", None)
+    elif row.get("_flow_launch"):
+        flow["launch_pending"] = True
     flow.update(at=now, state=state)
     if before == flow and not reason:
         return False

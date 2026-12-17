@@ -4510,8 +4510,8 @@ def fullsend_op(op, arg):
     """Hand a workspace to Chief (on) or give it back (off). Joining turns Steward on; leaving restores it as it was."""
     key, row = ws_state.resolve_card_key(arg)
     # A rejoin must read the previous Steward setting only after the last leave has restored it.
-    # Use the resolved card so an MR ref and a workspace name share the same lock.
-    with fullsend._lock(f"fullsend-toggle-{hashlib.sha256(key.encode()).hexdigest()[:16]}.lock"):
+    # A single shared toggle lock serializes every spelling without leaking per-card lock files.
+    with fullsend._lock("fullsend-toggle.lock"):
         return _toggle_fullsend(op, arg, key, row or {})
 
 
@@ -4520,6 +4520,11 @@ def _toggle_fullsend(op, arg, key, row):
     if op == "on" and not path:  # never pre-authorise a name: a workspace made later under it would inherit the merge
         return {"ok": False, "error": f"{arg}: no such workspace in the last scan"}
     if op == "on":
+        mr_state = (row.get("mr") or {}).get("state")
+        step = (row.get("next") or {}).get("step")
+        if mr_state in ("merged", "closed") or step == "done":
+            why = f"MR is already {mr_state}" if mr_state in ("merged", "closed") else "workspace is already done"
+            return {"ok": False, "error": f"{name}: {why}"}
         entry, _ = fullsend.set_member(path, name, key, True, wid=row.get("id") or "",
                                        branch=fullsend._branch(row), joining=True)
         if fullsend.finish_join(row, entry):

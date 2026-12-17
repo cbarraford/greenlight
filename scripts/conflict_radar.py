@@ -454,6 +454,13 @@ def _tie(row):
     return (row.get("name") or "", row.get("id") or "")
 
 
+def _busy_defers(sib, row):
+    """A ready-to-merge PR is not deferred behind an earlier-stage working sibling that isn't merging or verifying."""
+    if landing(row) != "merging":
+        return True
+    return bool(landing(sib)) or (sib.get("next") or {}).get("step") == "verified"
+
+
 def deferrals(rows, config=None, held_ids=None, *, stack_edges=None):
     """Resolve stacks first, then let an overdue sibling drain the workers on its hunks."""
     if not options(config)["defer"]:
@@ -482,7 +489,8 @@ def deferrals(rows, config=None, held_ids=None, *, stack_edges=None):
                 r["_hunk"]["behind"] = True
             continue
         neighbors = {o.get("id") for o in r.get("overlaps") or [] if isinstance(o, dict) and o.get("severity") == HUNK}
-        ahead = [s for k, s in contenders.items() if k in neighbors and repo_key(s) == repo_key(r) and (k in busy or not _stacked_on(s, r))]
+        ahead = [s for k, s in contenders.items() if k in neighbors and repo_key(s) == repo_key(r)
+                 and (_busy_defers(s, r) if k in busy else not _stacked_on(s, r))]
         if ahead and r.get("_hunk"):
             # A–B–C: C can work while B waits for A, but renewing C's turn could starve B forever.
             r["_hunk"]["behind"] = True

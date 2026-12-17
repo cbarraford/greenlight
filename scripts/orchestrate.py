@@ -1419,7 +1419,7 @@ def _interrupted_rereview_guard(r, card, sha, target, records):
 def _review_paused(r):
     nxt = r.get("next") or {}
     return (nxt.get("owner") in ("parked", "dependency", "me", "working", "done", "author") or
-            nxt.get("step") in ("parked", "plan") or r.get("_watchdog") or r.get("_deferred"))
+            nxt.get("step") in ("parked", "plan") or r.get("_watchdog"))
 
 
 def _review_question_delivered(hold):
@@ -1530,6 +1530,9 @@ def _steward_plan_guard(r, card, records=None):
     if any(d.get("pending") for d in card.get("dispatches") or []):
         return None  # let plan()'s pending/interrupted-launch handler settle uncertain launches first
     pending_sha = card.get("steward_pending_rereview_sha") or ""
+    nxt = r.get("next") or {}
+    if nxt.get("step") == "no_conflicts" and mr.get("conflicts"):
+        return None
     if sha and pending_sha == sha and sha != card.get("steward_reviewed_sha"):
         return _review_plan(r, card, sha, target, records)
     return None
@@ -2121,7 +2124,13 @@ def _priority_blocked(r, card, generation, records, at_capacity):
     wait = card.get("full_send_wait") or {}
     if wait.get("generation", generation) != generation:
         wait = {}
-    cached_wait = wait.get("state") in ("human", "approval", "audit") or str(wait.get("why")).startswith("Decision required")
+    why = str(wait.get("why") or "")
+    audit_wait = (wait.get("state") == "audit"
+                  and not why.startswith("Checking published changes")
+                  and not why.endswith("diff re-review waits for the workspace to resume")
+                  and not (mr.get("sha") and card.get("steward_reviewed_sha") == mr.get("sha")
+                           and not card.get("rereview_hold") and not why.startswith("Publication blocked")))
+    cached_wait = wait.get("state") in ("human", "approval") or audit_wait or why.startswith("Decision required")
     if nxt["owner"] != "working" and cached_wait and (wait.get("sha"), wait.get("step")) == (mr.get("sha"), nxt["step"]):
         return True
     if (not generation and card.get("hunk_priority") and nxt["owner"] != "working" or r.get("_fs_generation", generation) != generation
@@ -2193,11 +2202,21 @@ def _plan_pending_interrupted(r, card, pending):
     return {"do": "fork", "sig": s, "why": why, "pending_sig": pending["sig"], "verdict": verdict}
 
 
+def _fresh_verify_pass(r):
+    """True when a fresh verifier PASS verdict is already recorded for the current head SHA."""
+    mr = r.get("mr") or {}
+    v = mr.get("verify") or r.get("verify") or {}
+    sha = mr.get("sha") or ""
+    return bool(sha and v.get("verdict") == "pass" and not v.get("stale") and v.get("sha") == sha)
+
+
 def _before_nonagent(r, card, nxt, records):
     """A stopped builder can leave commits while the old published head moves through CI to merge."""
     if nxt["owner"] not in ("ci", "greenlight") or nxt["step"] not in ("ci_green", "ready", "merge", "verified"):
         return None, records
     if (r.get("agent") or {}).get("state") == "working":
+        if nxt["step"] == "ready" and _fresh_verify_pass(r):
+            return None, records
         return {"do": "skip", "why": "Agent is still working"}, records
     if records is None:
         records = ws_state.decision_records()
@@ -3309,7 +3328,7 @@ def act(rows, cards, acts):
         try:
             result = act_one(r, name, a, cards, live_snapshot, rows)
             done += result
-            chain_after(r, a["do"], result)
+            chain_after(r, a["do"], result, peers=list(by.values()))
             if a["do"] in ("cmd", "ci_retry") and any(x.startswith(("ran ", "FAILED ", "ci-retried ")) for x in result):
                 forge_actions += 1
             if a["do"] == "goal" and any(x.startswith("backfilled ") for x in result):
@@ -3392,10 +3411,12 @@ def take_tick_lock(lk, workspace):
             want.unlink()
 
 
-def chain_after(r, do, result):
+def chain_after(r, do, result, peers=()):
     """Queue the micro-tick an act_one result calls for: a mechanical step went through ("step"), or its plan was stale
     ("stale": re-plan from a fresh scan now, not at the next scheduled tick). A CI retry is a step too: its scan sees the
     re-run running, so the row is `ci`-owned and the poll sees it finish (at this head, which the poll forgets now)."""
+    if r.get("_merged_now") and peers:
+        _wake_deferred_siblings(r, peers)
     if do == "ci_retry" and any(x.startswith("ci-retried ") for x in result):
         with contextlib.suppress(Exception):
             import microtick  # noqa: PLC0415
@@ -3415,6 +3436,45 @@ def chain_step(r, reason="step"):
     with contextlib.suppress(Exception):  # best effort: the scheduled tick still comes
         import microtick  # noqa: PLC0415
         microtick.enqueue(r["path"], reason=reason, blocking=False)
+
+
+def _wake_after_microtick(workspace, merged_now, rows, peers, acts, cards):
+    if not workspace or merged_now:
+        return
+    dispatched_ids = {a["id"] for a in acts if a["do"] == "dispatch"}
+    row_ids = {r.get("id") for r in rows}
+    other_peers = [p for p in peers if p.get("id") not in row_ids]
+    for r in rows:
+        if (r.get("next") or {}).get("owner") != "working" and r.get("id") not in dispatched_ids:
+            _wake_deferred_siblings(r, other_peers, only_waiting=True, cards=cards)
+
+
+def _wake_deferred_siblings(r, peers, *, only_waiting=False, cards=None):
+    """Wake hunk-overlapping or stacked siblings when a blocking sibling merges or finishes its turn."""
+    rid = r.get("id")
+    if not rid or not peers:
+        return []
+    woke = []
+    for p in peers:
+        pid = p.get("id")
+        if not pid or pid == rid or not p.get("path"):
+            continue
+        if (p.get("next") or {}).get("owner") in ("done", "parked") or (p.get("mr") or {}).get("state") in ("merged", "closed"):
+            continue
+        overlaps = any(isinstance(o, dict) and o.get("id") == rid and o.get("severity") == conflict_radar.HUNK
+                       for o in p.get("overlaps") or ())
+        if not (overlaps or conflict_radar._stacked_on(p, r)):
+            continue
+        if only_waiting:
+            card = (cards or {}).get(p.get("card")) or (ws_state.load(p["card"]) if p.get("card") else {})
+            if (card.get("full_send_wait") or {}).get("state") != "sibling" and not (card.get("hunk_priority") or {}).get("waiting"):
+                continue
+        if fullsend.is_member(p):
+            fullsend.wake(p)
+        else:
+            chain_step(p, "sibling")
+        woke.append(p.get("name") or pid)
+    return woke
 
 
 def _act_goal(r, name, a, ref, snapshot):
@@ -3680,6 +3740,14 @@ def _recover_local(r, card, ask=False):
             "hold": {"status": status, "head": head, "tried": tried, "waiting": waiting, "human": status == "merging"}}
 
 
+def _has_open_waiting_ping(r):
+    rid = r.get("id")
+    if not rid or rid not in greenlight.pinged():
+        return False
+    return any(d.get("key") == rid and d.get("kind") == "agent-waiting" and greenlight.decisions.is_open(d)
+               for d in greenlight.decisions.load())
+
+
 def waiting_publish(r, card, parked_row=False):
     """Issue 665: while a Full send row's agent waits (not works) on you, or its row is parked, the question about its
     rewritten or unpushed branch still goes out: the push gate reads only that one. On a parked row only your own answer
@@ -3688,6 +3756,8 @@ def waiting_publish(r, card, parked_row=False):
     if (r.get("agent") or {}).get("state") == "working" or not (a := _recover_local(r, card, ask=True)):
         return None
     if not (a.get("local_hold") and a["hold"]["status"] in ("diverged", "ahead")):
+        return None
+    if a["hold"]["status"] == "ahead" and not _waits_on_push(r) and _has_open_waiting_ping(r):
         return None
     return {**a, "hold": {**a["hold"], "human": True}} if parked_row else a
 
@@ -4124,16 +4194,19 @@ def _wait_state(r, a):
         return nxt["owner"], ""
     if wait := _publication_wait(r, a):
         return wait
-    if a.get("ask_review") or str(a.get("why")).startswith("diff re-review"):
+    if r.get("_deferred") and a.get("why") == r["_deferred"]:
+        return "sibling", "Waiting on sibling · " + r["_deferred"].removeprefix("deferred: ")
+    if a.get("ask_review") or (str(a.get("why")).startswith("diff re-review")
+                               and a.get("why") != "diff re-review waits for the workspace to resume"):
         return "audit", "Audit blocked · " + (a.get("why") or "Review the findings")
     if a.get("do") == "rereview":
+        if nxt["owner"] == "ci":
+            return ("ci", "Waiting on CI · " + nxt["action"]) if nxt["step"] == "ci_green" else ("other", nxt["action"])
         return "audit", "Checking published changes · Awaiting the audit"
     if a.get("do") == "ci_hold":
         return "ci", "CI outage · " + a["why"]
     if (r.get("agent") or {}).get("state") == "working":
         return "working", ""
-    if r.get("_deferred") and a.get("why") == r["_deferred"]:
-        return "sibling", "Waiting on sibling · " + r["_deferred"].removeprefix("deferred: ")
     if (a.get("state") == "human" or nxt["owner"] in ("me", "reviewers") or _agent_waits(r) or a.get("do") == "drift"
             or (a.get("verdict") or {}).get("choice") == FORK[-1]):
         return "human", "Decision required · " + (a.get("why") or nxt["action"])
@@ -4563,6 +4636,7 @@ def tick(workspace=None, generation=None):
         if stopped := _stop_merged_agents(rows):
             out["phases"]["stop_merged"] = {"ok": True, "stopped": stopped}
     merged_now = any(r.get("_merged_now") for r in rows)
+    _wake_after_microtick(workspace, merged_now, rows, peers, acts, cards)
     code = 0
     if not workspace or merged_now or (any(r["next"]["owner"] == "done" for r in rows) and not cleanup_ran_lately()):
         code, text = script("cleanup.py", "apply")
