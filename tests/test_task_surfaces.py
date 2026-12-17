@@ -437,27 +437,55 @@ def test_task_project_metadata_snapshot_capture_and_chat_context(gl_home, monkey
     t_global = tasks.add("General global reminder", now=now - 50)
 
     by_id = {it["id"]: it for it in tasks.snapshot_items(now=now)}
-    assert by_id[t_scoped_a["id"]]["project"] == "acme/alpha"
     assert by_id[t_scoped_a["id"]]["projects"] == ["acme/alpha"]
     assert by_id[t_scoped_a["id"]]["paths"] == []
-    assert by_id[t_mr["id"]]["project"] == "acme/alpha"
-    assert by_id[t_url_issue["id"]]["project"] == "team/svc"
-    assert by_id[t_cleaned["id"]]["project"] == "acme/alpha"
+    assert by_id[t_mr["id"]]["projects"] == ["acme/alpha"]
+    assert by_id[t_url_issue["id"]]["projects"] == ["team/svc"]
+    assert by_id[t_cleaned["id"]]["projects"] == ["acme/alpha"]
     assert by_id[t_cleaned["id"]]["paths"] == ["/wt/alpha/gone-a"]
-    assert by_id[t_global["id"]]["project"] is None and by_id[t_global["id"]]["projects"] == []
+    assert by_id[t_global["id"]]["projects"] == []
 
-    # 2. capture_reply attaches creation scope to unlinked/in-project tasks, but not to explicit outside-project links.
+    # 2. capture_reply attaches creation scope to unlinked/in-project tasks, but not to explicit MR/issue or outside links.
+    # Also verify multi-project window does NOT stamp sibling projects onto a single-project workspace/MR task,
+    # and a forge-less local row (repo only, no project) outside scope is not stamped.
+    (gl_home / "last.json").write_text(json.dumps({"ts": now, "rows": [
+        {"id": "/wt/alpha/ws-a", "name": "ws-a", "path": "/wt/alpha/ws-a", "repo": "alpha", "project": "acme/alpha", "forge": "github"},
+        {"id": "/wt/beta/ws-b", "name": "ws-b", "path": "/wt/beta/ws-b", "repo": "beta", "project": "acme/beta", "forge": "github"},
+        {"id": "/wt/gamma/ws-g", "name": "ws-g", "path": "/wt/gamma/ws-g", "repo": "gamma", "project": "", "forge": None},
+    ]}))
     reply = "\n".join([
         "[task: Remind me to tag v2 | done when: manual]",
         "[task: Watch beta PR explicitly | done when: mr_merged | links: acme/beta#99]",
         "[task: Watch beta ws explicitly | done when: ci_green | links: ws-b]",
+        "[task: Watch local gamma ws | done when: manual | links: ws-g]",
     ])
     captured = tasks.capture_reply(reply, chat="main_window", projects=["acme/alpha"], now=now - 40)
-    assert len(captured) == 3
+    assert len(captured) == 4
     cap_by_text = {c["text"]: c for c in captured}
     assert cap_by_text["Remind me to tag v2"]["projects"] == ["acme/alpha"]
     assert "projects" not in cap_by_text["Watch beta PR explicitly"]
     assert "projects" not in cap_by_text["Watch beta ws explicitly"]
+    assert "projects" not in cap_by_text["Watch local gamma ws"]
+
+    # Multi-project window (alpha + beta): single-project ws-a task keeps ONLY acme/alpha, and explicit MR keeps None.
+    multi = tasks.capture_reply(
+        "[task: Alpha ws in multi window | done when: ci_green | links: ws-a]\n"
+        "[task: Alpha MR in multi window | done when: mr_merged | links: acme/alpha#77]",
+        chat="main_window", projects=["acme/alpha", "acme/beta"], now=now - 35,
+    )
+    multi_by_text = {c["text"]: c for c in multi}
+    assert multi_by_text["Alpha ws in multi window"]["projects"] == ["acme/alpha"]
+    assert "projects" not in multi_by_text["Alpha MR in multi window"]
+    assert not tasks.task_in_scope(multi_by_text["Alpha ws in multi window"], {"paths": ["/wt/beta/ws-b"], "repos": ["beta"]})
+    assert not tasks.task_in_scope(multi_by_text["Alpha MR in multi window"], {"paths": ["/wt/beta/ws-b"], "repos": ["beta"]})
+
+    # Re-capturing an active legacy/unscoped linked task inside a scoped window dedupes instead of duplicating.
+    tasks.add("Legacy linked watch", done_when="ci_green", workspaces=["ws-a"], now=now - 34)
+    dup = tasks.capture_reply(
+        "[task: Legacy linked watch | done when: ci_green | links: ws-a]",
+        chat="main_window", projects=["acme/alpha"], now=now - 33,
+    )
+    assert dup == []
 
     # Duplicate unlinked marker in another project window is NOT deduped against alpha's.
     captured_beta = tasks.capture_reply(
@@ -546,6 +574,26 @@ def test_tasks_list_and_cli_respect_greenlight_only(gl_home, monkeypatch):
     p_add_global = subprocess.run([sys.executable, script, "add", "CLI global task", "--global", "--json"], capture_output=True, text=True, check=False, env=env)
     assert p_add_global.returncode == 0, p_add_global.stderr
     assert "projects" not in json.loads(p_add_global.stdout)
+
+    # CLI --project flag and `tasks.py show` formatting.
+    p_add_proj = subprocess.run(
+        [sys.executable, script, "add", "CLI explicit projects", "--project", "acme/alpha", "--project", "acme/beta", "--json"],
+        capture_output=True, text=True, check=False, env=env,
+    )
+    assert p_add_proj.returncode == 0, p_add_proj.stderr
+    added_proj = json.loads(p_add_proj.stdout)
+    assert added_proj["projects"] == ["acme/alpha", "acme/beta"]
+    p_show = subprocess.run([sys.executable, script, "show", added_proj["id"]], capture_output=True, text=True, check=False, env=env)
+    assert p_show.returncode == 0 and "projects:   acme/alpha, acme/beta" in p_show.stdout
+
+    # Peer cache (peers-cache.json) resolves peer workspaces in tasks.list_tasks() and tolerates malformed watch.paths.
+    (gl_home / "peers-cache.json").write_text(json.dumps({"peers": {"mac": {"rows": [
+        {"id": "/mac/peer-b", "name": "peer-beta-ws", "path": "/mac/peer-b", "repo": "beta", "project": "acme/beta", "forge": "github"},
+    ]}}}))
+    t_peer_b = tasks.add("Peer beta task", workspaces=["peer-beta-ws"], now=now - 45)
+    assert t_peer_b["id"] not in {r["id"] for r in tasks.list_tasks()}
+    assert t_peer_b["id"] in {r["id"] for r in tasks.list_tasks(only={"paths": ["/mac/peer-b"], "repos": ["beta"]})}
+    assert tasks.task_in_scope({**t_a_ws, "watch": {"paths": {"ws-a": 12345}}}, {"paths": ["/wt/alpha/ws-a"], "repos": ["alpha"]}) is True
 
     # _record_reply_unlocked passes window scope projects into tasks.capture_reply.
     monkeypatch.setattr(chat, "DIR", str(gl_home / "chat"))

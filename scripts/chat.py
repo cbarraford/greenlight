@@ -581,7 +581,7 @@ def _task_in_window(task, allowed_names, terms, query):
         if any(tasks.project_matches(p, inside) for p in proj_list):
             return True
         return any(_named(query, p, NAME_MIN) for p in proj_list)
-    blob = " ".join(str(x) for x in (task.get("text") or "", *ws_list, *proj_list, links.get("mr") or "", links.get("issue") or "") if x)
+    blob = " ".join(str(x) for x in (task.get("text") or "", *ws_list, links.get("mr") or "", links.get("issue") or "") if x)
     return in_window_note(blob, terms, query)
 
 

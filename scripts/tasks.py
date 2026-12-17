@@ -476,7 +476,8 @@ def _find_index(recs: list[dict[str, Any]], task_id: str) -> int:
 
 def _task_dedupe_key(task: dict[str, Any]) -> tuple[Any, ...]:
     links = task.get("links") or {}
-    projs = tuple(sorted(p.lower() for p in _norm_projects(task.get("projects"))))
+    has_links = bool((links.get("workspaces") or ()) or links.get("mr") or links.get("issue"))
+    projs = () if has_links else tuple(sorted(p.lower() for p in _norm_projects(task.get("projects"))))
     return (
         str(task.get("text") or "").strip().casefold(),
         str(task.get("done_when") or ""),
@@ -507,7 +508,10 @@ def _norm_projects(projects: Iterable[str] | str | None) -> list[str]:
 
 def _norm_path(path: str) -> str:
     s = path.strip()
-    return s.rstrip("/") if len(s) > 1 else s
+    if not s:
+        return ""
+    stripped = s.rstrip("/")
+    return stripped or ("/" if s.startswith("/") else "")
 
 
 def _ref_project(ref: str | None) -> str | None:
@@ -515,18 +519,14 @@ def _ref_project(ref: str | None) -> str | None:
     if not isinstance(ref, str) or not ref.strip():
         return None
     s = ref.strip()
-    for rx in (_GH_PR_RE, _GH_ISSUE_RE, _GL_MR_RE, _GL_ISSUE_RE):
-        if m := rx.fullmatch(s):
-            return m.group(1)
     if "://" in s:
-        if p := _url_project(s):
-            return p
         try:
             path = urllib.parse.urlsplit(s).path
         except ValueError:
             return None
-        if m := re.fullmatch(r"/(.+)/issues/\d+(?:\.[A-Za-z]+)?(?:/.*)?", path):
-            return m.group(1).removesuffix("/-").strip("/") or None
+        if m := re.fullmatch(r"/(.+)/(merge_requests|pulls?|issues)/\d+(?:\.[A-Za-z]+)?(?:/.*)?", path):
+            proj = m.group(1).removesuffix("/-") if m.group(2) in ("merge_requests", "issues") else m.group(1)
+            return proj.strip("/") or None
         return None
     if m := re.fullmatch(r"(.+?)[#!]\d+", s):
         return m.group(1).strip() or None
@@ -544,8 +544,6 @@ def task_projects(task: dict[str, Any]) -> list[str]:
     raw.extend(p for ref in (w.get("mr"), links.get("mr"), links.get("issue")) if (p := _ref_project(ref if isinstance(ref, str) else None)))
     if isinstance(task.get("projects"), list):
         raw.extend(p for p in task["projects"] if isinstance(p, str))
-    if isinstance(task.get("project"), str):
-        raw.append(task["project"])
     return _norm_projects(raw)
 
 
@@ -569,21 +567,21 @@ def task_paths(task: dict[str, Any]) -> list[str]:
     return out
 
 
-def project_matches(project: str, inside: Iterable[str], repos: Iterable[str] = ()) -> bool:
+def project_matches(project: str, inside: Iterable[str]) -> bool:
     """True when a task's project/repo matches a window's `inside` projects (window_scope.window_projects)."""
     p = (project or "").strip().lower()
     if not p:
         return False
-    ins = {x.strip().lower() for x in inside if isinstance(x, str) and x.strip()}
+    ins = [x.strip() for x in inside if isinstance(x, str) and x.strip()]
     if "/" in p:
-        return p in ins or p.rsplit("/", 1)[-1] in {x for x in ins if "/" not in x}
-    tails = {x.rsplit("/", 1)[-1] for x in ins if "/" in x}
-    repo_low = {r.strip().lower() for r in repos if isinstance(r, str) and r.strip()}
-    return p in ins or p in tails or p in repo_low
+        return window_scope.project_in(p, ins)
+    ins_low = {x.lower() for x in ins}
+    tails = {x.rsplit("/", 1)[-1] for x in ins_low if "/" in x}
+    return p in ins_low or p in tails
 
 
 def _scan_rows() -> list[dict[str, Any]]:
-    """Read local scan rows (last.json) and cached peer rows (peers.json) for window-scope resolution."""
+    """Read local scan rows (last.json) and cached peer rows (peers-cache.json) for window-scope resolution."""
     rows: list[dict[str, Any]] = []
     try:
         loaded = json.loads((STATE / "last.json").read_text())
@@ -592,7 +590,7 @@ def _scan_rows() -> list[dict[str, Any]]:
     except (OSError, ValueError):
         pass
     try:
-        peers_raw = json.loads((STATE / "peers.json").read_text())
+        peers_raw = json.loads((STATE / "peers-cache.json").read_text())
         peers_map = peers_raw.get("peers") if isinstance(peers_raw, dict) else None
         if isinstance(peers_map, dict):
             for entry in peers_map.values():
@@ -603,9 +601,9 @@ def _scan_rows() -> list[dict[str, Any]]:
     return rows
 
 
-def _matching_rows(ws: str, rows: list[dict[str, Any]], seen: str | None = None) -> list[dict[str, Any]]:
+def _matching_rows(ws: str, rows: list[dict[str, Any]], seen: Any = None) -> list[dict[str, Any]]:
     """All scan rows matching a workspace link (exact pinned folder first, else id/path, name, branch, folder basename)."""
-    if seen:
+    if isinstance(seen, str) and seen.strip():
         norm = _norm_path(seen)
         return [r for r in rows if norm in (_norm_path(str(r.get("id") or "")), _norm_path(str(r.get("path") or "")))]
     key = _norm_path(ws) if ws.startswith("/") else ws
@@ -626,7 +624,6 @@ def task_in_scope(task: dict[str, Any], scope: dict[str, Any] | None, rows: list
     scan = _scan_rows() if rows is None else rows
     inside, _ = window_scope.window_projects(scan, scope)
     scope_paths = {_norm_path(str(p)) for p in (scope.get("paths") or ()) if isinstance(p, str) and p.strip()}
-    scope_repos = [str(r).strip() for r in (scope.get("repos") or ()) if isinstance(r, str) and r.strip()]
     has_signal = False
     for p in task_paths(task):
         has_signal = True
@@ -649,7 +646,7 @@ def task_in_scope(task: dict[str, Any], scope: dict[str, Any] | None, rows: list
     t_projects = task_projects(task)
     if t_projects:
         has_signal = True
-        if any(project_matches(p, inside, scope_repos) for p in t_projects):
+        if any(project_matches(p, inside) for p in t_projects):
             return True
     return not has_signal
 
@@ -659,31 +656,23 @@ def _scope_projects_for_links(
     scope_projects: list[str],
     scan: list[dict[str, Any]] | None = None,
 ) -> list[str] | None:
-    """Keep creation scope projects unless the task explicitly links an MR/issue or workspace outside them."""
+    """Creation-scope projects for a task: None when an explicit MR/issue already pins its project; only the matched
+    workspace project(s) when a linked workspace resolves in the scan; full scope_projects for unlinked/unscanned tasks."""
     if not scope_projects:
         return None
-    explicit = [p for ref in (links.get("mr"), links.get("issue")) if (p := _ref_project(ref))]
-    if explicit and not any(project_matches(p, scope_projects, scope_projects) for p in explicit):
+    if any(_ref_project(ref) for ref in (links.get("mr"), links.get("issue"))):
         return None
     ws_list = [str(w).strip() for w in (links.get("workspaces") or ()) if isinstance(w, str) and w.strip()]
     if ws_list:
         rows = _scan_rows() if scan is None else scan
-        ws_projects = [str(r["project"]) for w in ws_list for r in _matching_rows(w, rows) if r.get("project")]
-        if ws_projects and not any(project_matches(p, scope_projects, scope_projects) for p in ws_projects):
-            return None
+        ws_projects = _norm_projects(
+            str(p) for w in ws_list for r in _matching_rows(w, rows)
+            if (p := r.get("project") or window_scope.repo_of(r))
+        )
+        if ws_projects:
+            matched = [p for p in ws_projects if project_matches(p, scope_projects)]
+            return matched or None
     return scope_projects
-
-
-def _env_window_projects() -> list[str]:
-    """Current GREENLIGHT_ONLY window's inside project names (empty when unscoped or invalid)."""
-    try:
-        scope = window_scope.window_only()
-    except ValueError:
-        return []
-    if scope is None:
-        return []
-    inside, _ = window_scope.window_projects(_scan_rows(), scope)
-    return inside
 
 
 def _build_task(
@@ -1983,7 +1972,6 @@ def snapshot_item(task: dict[str, Any], now: int | float | None = None) -> dict[
         "stalled_at": _safe_int(w.get("stalled_at")),
         "gone_at": _safe_int(w.get("gone_at")),
         "evidence": task.get("evidence") if isinstance(task.get("evidence"), str) else None,
-        "project": proj_list[0] if proj_list else None,
         "projects": proj_list,
         "paths": path_list,
         "links": {
@@ -2311,13 +2299,18 @@ def _dispatch(args: argparse.Namespace) -> int:
     if args.cmd == "add":
         projs: list[str] | None = _norm_projects(args.projects) or None
         if projs is None and not args.global_scope and os.environ.get("GREENLIGHT_ONLY"):
-            env_projs = _env_window_projects()
-            if env_projs:
-                norm_links = parse_links(
-                    args.links, done_when=validate_done_when(args.done_when),
-                    workspaces=args.ws, mr=args.mr, issue=args.issue, chat=args.chat,
-                )
-                projs = _scope_projects_for_links(norm_links, env_projs)
+            scope = None
+            with contextlib.suppress(ValueError):
+                scope = window_scope.window_only()
+            if scope is not None:
+                scan = _scan_rows()
+                inside, _ = window_scope.window_projects(scan, scope)
+                if inside:
+                    norm_links = parse_links(
+                        args.links, done_when=validate_done_when(args.done_when),
+                        workspaces=args.ws, mr=args.mr, issue=args.issue, chat=args.chat,
+                    )
+                    projs = _scope_projects_for_links(norm_links, inside, scan)
         task = add(
             args.text, source=args.source, status=args.status, done_when=args.done_when,
             links=args.links, workspaces=args.ws, mr=args.mr, issue=args.issue, chat=args.chat,

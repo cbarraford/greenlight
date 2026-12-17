@@ -7787,10 +7787,14 @@ test("chief's list: mc.paths scopes rows, badge counts, empty state, search, dua
   s.pucks = [
     {...puck("ws-alpha", "Alpha work", "working"), path: "/wt/alpha/ws-alpha", repo: "alpha", project: "acme/alpha", _runHost: "devbox"},
     {...puck("ws-beta", "Beta work", "working"), path: "/wt/beta/ws-beta", repo: "beta", project: "acme/beta", _runHost: "devbox"},
+    {...puck("beta", "Beta checkout", "working"), path: "/wt/beta/beta", repo: "beta", project: "acme/beta", _runHost: "devbox"},
     {...puck("twin-ws", "Twin on devbox", "working"), path: "/wt/alpha/twin-ws", repo: "alpha", project: "acme/alpha", _runHost: "devbox"},
     {...puck("twin-ws", "Twin on local", "working"), path: "/wt/beta/twin-ws", repo: "beta", project: "acme/beta", _runHost: "local"},
+    {...puck("shared-idle", "Beta active twin", "working"), path: "/wt/beta/shared-idle", repo: "beta", project: "acme/beta", _runHost: "devbox"},
   ];
-  s.trees = [];
+  s.trees = [
+    {name: "shared-idle", path: "/wt/alpha/shared-idle", project: "alpha", branch: "feat/shared-idle", _runHost: "devbox"},
+  ];
   s.tasks = [
     {id: "t-a-ws", ts: now - 100000, status: "open", stalled: true, text: "Alpha stalled task",
       done_when: "ci_green", links: {workspaces: ["ws-alpha"], mr: "#1", issue: null, chat: "main"},
@@ -7801,18 +7805,30 @@ test("chief's list: mc.paths scopes rows, badge counts, empty state, search, dua
     {id: "t-a-unlinked", ts: now - 1800, status: "open", stalled: false, text: "Alpha unlinked reminder",
       done_when: "manual", links: {workspaces: [], mr: null, issue: null, chat: "main_window"},
       projects: ["acme/alpha"], paths: [], _runHost: "devbox", last_note: "created", last_note_ts: now - 1800},
+    {id: "t-a-slash", ts: now - 1500, status: "open", stalled: false, text: "Alpha slashed branch",
+      done_when: "manual", links: {workspaces: ["feat/beta"], mr: null, issue: null, chat: "main"},
+      projects: ["acme/alpha"], paths: [], _runHost: "devbox", last_note: "created", last_note_ts: now - 1500},
+    {id: "t-a-idle-tree", ts: now - 1400, status: "open", stalled: false, text: "Alpha idle tree task",
+      done_when: "manual", links: {workspaces: ["shared-idle"], mr: null, issue: null, chat: "main"},
+      projects: [], paths: [], _runHost: "devbox", last_note: "created", last_note_ts: now - 1400},
     {id: "t-b-ws", ts: now - 1200, status: "open", stalled: false, text: "Beta active task",
       done_when: "mr_merged", links: {workspaces: ["ws-beta"], mr: "#2", issue: null, chat: "main"},
       projects: ["acme/beta"], paths: ["/wt/beta/ws-beta"], _runHost: "devbox", last_note: "in review", last_note_ts: now - 100},
-    {id: "t-b-mr", ts: now - 900, status: "waiting", stalled: false, text: "Beta MR-only task",
-      done_when: "mr_merged", links: {workspaces: [], mr: "acme/beta#99", issue: null, chat: "main"},
-      projects: ["acme/beta"], paths: [], _runHost: "devbox", last_note: "waiting", last_note_ts: now - 50},
+    {id: "t-b-mr-url", ts: now - 900, status: "waiting", stalled: false, text: "Beta legacy URL MR task",
+      done_when: "mr_merged", links: {workspaces: [], mr: "https://gitlab.example.com/acme/beta/-/merge_requests/99", issue: null, chat: "main"},
+      _runHost: "devbox", last_note: "waiting", last_note_ts: now - 50},
     {id: "t-other-org", ts: now - 800, status: "open", stalled: false, text: "Other org alpha namesake",
       done_when: "mr_merged", links: {workspaces: [], mr: "otherorg/alpha#5", issue: null, chat: "main"},
-      projects: ["otherorg/alpha"], paths: [], _runHost: "devbox", last_note: "created", last_note_ts: now - 800},
+      _runHost: "devbox", last_note: "created", last_note_ts: now - 800},
     {id: "t-twin-local", ts: now - 700, status: "open", stalled: false, text: "Local twin beta task",
       done_when: "manual", links: {workspaces: ["twin-ws"], mr: null, issue: null, chat: "main"},
       projects: [], paths: [], _runHost: "local", last_note: "created", last_note_ts: now - 700},
+    {id: "t-devbox-twin-cross", ts: now - 650, status: "open", stalled: false, text: "Devbox cross host twin",
+      done_when: "manual", links: {workspaces: ["twin-ws", "ws-beta"], mr: null, issue: null, chat: "main"},
+      projects: [], paths: [], _runHost: "devbox", last_note: "created", last_note_ts: now - 650},
+    {id: "t-dir-only", ts: now - 620, status: "open", stalled: false, text: "Dir-only cleaned task",
+      done_when: "manual", links: {workspaces: ["old-dir-ws"], mr: null, issue: null, chat: "main"},
+      projects: [], paths: ["/wt/dirproj/old-dir-ws"], _runHost: "devbox", last_note: "created", last_note_ts: now - 620},
     {id: "t-cross", ts: now - 600, status: "open", stalled: false, text: "Cross-project coordination",
       done_when: "manual", links: {workspaces: ["ws-alpha", "ws-beta"], mr: null, issue: null, chat: "main"},
       projects: [], paths: [], _runHost: "devbox", last_note: "created", last_note_ts: now - 600},
@@ -7823,31 +7839,39 @@ test("chief's list: mc.paths scopes rows, badge counts, empty state, search, dua
   await page.evaluate(snap => mc.update(snap), s);
   await page.click("#bar .seg button[data-view=tasks]");
 
-  // All projects: all 9 tasks visible; stalled count is 1 (with asks class).
-  assert.equal(await page.locator("#chief-list .clrow").count(), 9);
+  // All projects: all 13 tasks visible; stalled count is 1 (with asks class).
+  assert.equal(await page.locator("#chief-list .clrow").count(), 13);
   assert.equal(await page.textContent("#bar .seg button[data-view=tasks] .fsn"), "1");
   assert.equal(await page.locator("#bar .seg button[data-view=tasks] .fsn.asks").count(), 1);
 
-  // Select alpha: only alpha + cross + global tasks appear (5 total: 4 active, 1 stalled, 1 done).
-  await page.evaluate(() => mc.paths(["/wt/alpha/ws-alpha", "/wt/alpha/twin-ws"], ["alpha"]));
+  // Select alpha: alpha tasks + idle tree + cross + devbox twin cross + global (8 total: 7 active, 1 stalled, 1 done).
+  await page.evaluate(() => mc.paths(["/wt/alpha/ws-alpha", "/wt/alpha/twin-ws", "/wt/alpha/shared-idle"], ["alpha"]));
   const alphaIds = await page.$$eval("#chief-list .clrow", es => es.map(e => e.dataset.task).sort());
-  assert.deepEqual(alphaIds, ["t-a-gone", "t-a-unlinked", "t-a-ws", "t-cross", "t-global"]);
+  assert.deepEqual(alphaIds, ["t-a-gone", "t-a-idle-tree", "t-a-slash", "t-a-unlinked", "t-a-ws", "t-cross", "t-devbox-twin-cross", "t-global"]);
   assert.equal(await page.textContent("#bar .seg button[data-view=tasks] .fsn"), "1");
-  assert.equal(await page.getAttribute("#bar .seg button[data-view=tasks]", "aria-label"), "Chief's list, 4 open, 1 stalled");
+  assert.equal(await page.getAttribute("#bar .seg button[data-view=tasks]", "aria-label"), "Chief's list, 7 open, 1 stalled");
   // Cross-project task's in-view hex chip is a clickable button, while out-of-scope ws-beta is a non-clickable span.
   assert.equal(await page.locator(".clrow[data-task=t-cross] button.clhex[data-ws=ws-alpha]").count(), 1);
   assert.equal(await page.locator(".clrow[data-task=t-cross] button.clhex[data-ws=ws-beta]").count(), 0);
   assert.equal(await page.locator(".clrow[data-task=t-cross] span.clhex.gone[data-ws=ws-beta]").count(), 1);
 
-  // Select beta: beta + local twin + cross + global appear (5 active, 0 stalled -> badge shows 5 without .asks).
-  await page.evaluate(() => mc.paths(["/wt/beta/ws-beta", "/wt/beta/twin-ws"], ["beta"]));
+  // Select beta: slashed branch feat/beta in alpha must NOT leak into beta; devbox twin-ws chip must NOT bind to local's twin-ws.
+  await page.evaluate(() => mc.paths(["/wt/beta/ws-beta", "/wt/beta/beta", "/wt/beta/twin-ws", "/wt/beta/shared-idle"], ["beta"]));
   const betaIds = await page.$$eval("#chief-list .clrow", es => es.map(e => e.dataset.task).sort());
-  assert.deepEqual(betaIds, ["t-b-mr", "t-b-ws", "t-cross", "t-global", "t-twin-local"]);
-  assert.equal(await page.textContent("#bar .seg button[data-view=tasks] .fsn"), "5");
+  assert.deepEqual(betaIds, ["t-a-idle-tree", "t-b-mr-url", "t-b-ws", "t-cross", "t-devbox-twin-cross", "t-global", "t-twin-local"]);
+  assert.equal(await page.textContent("#bar .seg button[data-view=tasks] .fsn"), "7");
   assert.equal(await page.locator("#bar .seg button[data-view=tasks] .fsn.asks").count(), 0);
-  assert.equal(await page.getAttribute("#bar .seg button[data-view=tasks]", "aria-label"), "Chief's list, 5 open");
+  assert.equal(await page.getAttribute("#bar .seg button[data-view=tasks]", "aria-label"), "Chief's list, 7 open");
+  assert.equal(await page.locator(".clrow[data-task=t-devbox-twin-cross] button.clhex[data-ws=twin-ws]").count(), 0, "devbox task never binds chip to local twin-ws");
+  assert.equal(await page.locator(".clrow[data-task=t-devbox-twin-cross] span.clhex.gone[data-ws=twin-ws]").count(), 1);
+
+  // Dir-only project (dirs passed as 3rd argument to mc.paths) includes t-dir-only + t-global.
+  await page.evaluate(() => mc.paths([], [], ["/wt/dirproj"]));
+  const dirIds = await page.$$eval("#chief-list .clrow", es => es.map(e => e.dataset.task).sort());
+  assert.deepEqual(dirIds, ["t-dir-only", "t-global"]);
 
   // Search inside beta never matches hidden alpha tasks.
+  await page.evaluate(() => mc.paths(["/wt/beta/ws-beta", "/wt/beta/twin-ws"], ["beta"]));
   await page.fill("#q", "Alpha unlinked");
   assert.match(await page.textContent("#chief-list .clempty h3"), /No matching tasks/);
   await page.fill("#q", "");
@@ -7862,7 +7886,7 @@ test("chief's list: mc.paths scopes rows, badge counts, empty state, search, dua
   assert.match(await page.textContent("#chief-list .clempty h3"), /No tasks in this project/);
   await page.click("#chief-list .clempty button");
   assert.deepEqual((await posts(page, "project")).at(-1), {cmd: "project", only: null});
-  assert.equal(await page.locator("#chief-list .clrow").count(), 8);
+  assert.equal(await page.locator("#chief-list .clrow").count(), 12);
 });
 
 (async () => {

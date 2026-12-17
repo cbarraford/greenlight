@@ -2771,8 +2771,9 @@ function topBar(fsAll){
     B.tailEl.replaceChildren(...barTail().filter(Boolean));
   }
 }
-function setPathFilter(r, repos){
+function setPathFilter(r, repos, dirs){
   ui.paths = r; ui.repos = r && arr(repos);
+  ui.dirs = r && arr(dirs).map(normWsPath).filter(Boolean);
   ui.pathSet = Array.isArray(r) ? new Set(r) : null;
   ui.repoSet = Array.isArray(ui.repos) ? new Set(ui.repos) : null;
 }
@@ -4264,18 +4265,18 @@ const TASK_ACTIVE = new Set(["open", "waiting", "blocked"]);
 const isActiveTask = t => !!t && TASK_ACTIVE.has(t.status);
 const isTaskStalled = t => isActiveTask(t) && (!!t.stalled || t.status === "blocked");
 const taskHostMatches = (t, row) => !t?._runHost || !row?._runHost || t._runHost === row._runHost;
-function normWsPath(p){ const s = String(p || "").trim(); return s.length > 1 ? s.replace(/\/+$/, "") : s }
+function normWsPath(p){
+  const s = String(p || "").trim();
+  if (!s) return "";
+  const stripped = s.replace(/\/+$/, "");
+  return stripped || (s.startsWith("/") ? "/" : "");
+}
 function taskRefProject(ref){
   const s = String(ref || "").trim();
   if (!s) return "";
-  let m = s.match(/^https?:\/\/(?:www\.)?github\.com\/([^/\s]+\/[^/\s]+)\/(?:pull|issues)\/\d+(?:[/?#].*)?$/i);
-  if (m) return m[1];
-  m = s.match(/^https?:\/\/(?:www\.)?gitlab\.com\/(.+?)\/-\/(?:merge_requests|issues)\/\d+(?:[/?#].*)?$/i);
-  if (m) return m[1];
   if (s.includes("://")) {
     try {
-      const path = new URL(s).pathname;
-      m = path.match(/^\/(.+?)\/(merge_requests|pulls?|issues)\/\d+(?:\.[A-Za-z]+)?(?:\/.*)?$/);
+      const m = new URL(s).pathname.match(/^\/(.+?)\/(merge_requests|pulls?|issues)\/\d+(?:\.[A-Za-z]+)?(?:\/.*)?$/);
       if (m) {
         const p = m[2] === "merge_requests" || m[2] === "issues" ? m[1].replace(/\/-$/, "") : m[1];
         return p.replace(/^\/+|\/+$/g, "");
@@ -4283,12 +4284,12 @@ function taskRefProject(ref){
     } catch {}
     return "";
   }
-  m = s.match(/^(.+?)[#!]\d+$/);
+  const m = s.match(/^(.+?)[#!]\d+$/);
   return m ? m[1].trim() : "";
 }
 function taskProjectsOf(t){
   const links = t.links && typeof t.links === "object" ? t.links : {};
-  const raw = [...arr(t.projects), t.project, taskRefProject(links.mr), taskRefProject(links.issue)];
+  const raw = [...arr(t.projects), taskRefProject(links.mr), taskRefProject(links.issue)];
   const seen = new Set(), out = [];
   for (const item of raw) {
     if (typeof item !== "string") continue;
@@ -4308,34 +4309,51 @@ function taskPathsOf(t){
   }
   return out;
 }
+function pathInDirs(np, dirs){
+  return !!(np && dirs && dirs.length && dirs.some(d => np === d || np.startsWith(d === "/" ? "/" : d + "/")));
+}
 function viewProjectScope(){
-  const full = new Set(), tails = new Set(), repoLow = new Set(), bare = new Set();
+  const full = new Set(), tails = new Set(), repos = new Set(), bare = new Set();
   for (const p of arr(ui.snap?.pucks)) {
     if (!inView(p)) continue;
     if (p.project) {
       const pl = String(p.project).trim().toLowerCase();
       if (pl) { full.add(pl); if (pl.includes("/")) tails.add(pl.split("/").pop()) }
     }
-    if (p.repo) repoLow.add(String(p.repo).trim().toLowerCase());
+    if (p.repo) repos.add(String(p.repo).trim().toLowerCase());
   }
   for (const r of ui.repoSet || []) {
     const rl = String(r || "").trim().toLowerCase();
-    if (rl) repoLow.add(rl);
+    if (rl) repos.add(rl);
   }
-  for (const rl of repoLow) if (!tails.has(rl)) bare.add(rl);
+  for (const rl of repos) if (!tails.has(rl)) bare.add(rl);
   const pathNorm = ui.pathSet ? new Set([...ui.pathSet].map(normWsPath)) : null;
-  return {full, tails, repoLow, bare, pathNorm};
+  return {full, tails, bare, pathNorm, dirs: arr(ui.dirs)};
 }
 function taskProjectMatches(proj, vs){
   const pl = String(proj || "").trim().toLowerCase();
   if (!pl) return false;
   if (pl.includes("/")) return vs.full.has(pl) || vs.bare.has(pl.split("/").pop());
-  return vs.full.has(pl) || vs.bare.has(pl) || vs.tails.has(pl) || vs.repoLow.has(pl);
+  return vs.full.has(pl) || vs.bare.has(pl) || vs.tails.has(pl);
 }
-function treeInView(tr, pathNorm){
+function treeInView(tr, s){
   if (!ui.paths) return true;
   const np = tr && tr.path ? normWsPath(tr.path) : "";
-  return !!(np && pathNorm && pathNorm.has(np)) || !!(ui.repoSet && tr?.project && ui.repoSet.has(tr.project));
+  return !!(np && s.pathNorm && s.pathNorm.has(np)) || pathInDirs(np, s.dirs) || !!(ui.repoSet && tr?.project && ui.repoSet.has(tr.project));
+}
+function matchingWsRows(rows, ws, t){
+  const norm = normWsPath(ws);
+  const pool = arr(rows).filter(r => r && taskHostMatches(t, r));
+  for (const fn of [
+    r => r.path && normWsPath(r.path) === norm,
+    r => r.name === ws,
+    r => r.branch === ws,
+  ]) {
+    const hits = pool.filter(fn);
+    if (hits.length) return hits;
+  }
+  if (ws.includes("/")) return [];
+  return pool.filter(r => r.path && normWsPath(r.path).split("/").pop() === norm);
 }
 function taskInView(t, vs = null){
   if (!ui.paths) return true;
@@ -4345,28 +4363,24 @@ function taskInView(t, vs = null){
   let hasSignal = false;
   for (const np of taskPathsOf(t)) {
     hasSignal = true;
-    if (s.pathNorm && s.pathNorm.has(np)) return true;
+    if ((s.pathNorm && s.pathNorm.has(np)) || pathInDirs(np, s.dirs)) return true;
     const hitPuck = pucks.find(p => p.path && normWsPath(p.path) === np && taskHostMatches(t, p));
     if (hitPuck && inView(hitPuck)) return true;
     const hitTree = trees.find(tr => tr && tr.path && normWsPath(tr.path) === np && taskHostMatches(t, tr));
-    if (hitTree && treeInView(hitTree, s.pathNorm)) return true;
+    if (hitTree && treeInView(hitTree, s)) return true;
   }
   for (const rawWs of arr(links.workspaces)) {
     const ws = String(rawWs || "").trim();
     if (!ws || ws.startsWith("/")) continue;
-    const wsBase = ws.split("/").pop();
-    const mPucks = pucks.filter(p => taskHostMatches(t, p) && (p.name === ws || p.path === ws || p.branch === ws
-      || (p.path && normWsPath(p.path).split("/").pop() === wsBase)));
+    const mPucks = matchingWsRows(pucks, ws, t);
     if (mPucks.length) {
       hasSignal = true;
       if (mPucks.some(inView)) return true;
-      continue;
     }
-    const mTrees = trees.filter(tr => tr && taskHostMatches(t, tr) && (tr.name === ws || tr.path === ws
-      || (tr.path && normWsPath(tr.path).split("/").pop() === wsBase)));
+    const mTrees = matchingWsRows(trees, ws, t);
     if (mTrees.length) {
       hasSignal = true;
-      if (mTrees.some(tr => treeInView(tr, s.pathNorm))) return true;
+      if (mTrees.some(tr => treeInView(tr, s))) return true;
     }
   }
   const projs = taskProjectsOf(t);
@@ -4438,15 +4452,8 @@ function taskNextCheckEl(t, now){
 }
 function taskWsPuck(ws, t = null){
   if (!ui.snap || !ws) return null;
-  const norm = normWsPath(ws), base = norm.split("/").pop();
   const pool = arr(ui.snap.pucks).filter(p => !ui.paths || inView(p));
-  const pick = list => list.find(p => p.path === ws || (p.path && normWsPath(p.path) === norm) || p.name === ws)
-    || list.find(p => p.name === base || p.branch === ws) || null;
-  if (t && t._runHost) {
-    const hit = pick(pool.filter(p => taskHostMatches(t, p)));
-    if (hit) return hit;
-  }
-  return pick(pool);
+  return matchingWsRows(pool, ws, t)[0] || null;
 }
 function taskHexChip(ws, tid, idx, t = null){
   const p = taskWsPuck(ws, t);
@@ -4466,9 +4473,7 @@ function taskHexChip(ws, tid, idx, t = null){
     return h("button", {type: "button", id: `cl-hex-${tid}-${idx}`, class: "clhex", "data-ws": p.name, title: `Open ${p.name} (${st?.label || p.state || ""})`, onclick: () => openPuck(p)},
       hexSvg, h("span", {}, label));
   }
-  const norm = normWsPath(ws), base = norm.split("/").pop();
-  const hiddenOut = !!ui.paths && arr(ui.snap?.pucks).some(x => taskHostMatches(t, x) && !inView(x)
-    && (x.path === ws || (x.path && normWsPath(x.path) === norm) || x.name === ws || x.name === base || x.branch === ws));
+  const hiddenOut = !!ui.paths && matchingWsRows(arr(ui.snap?.pucks).filter(x => !inView(x)), ws, t).length > 0;
   return h("span", {class: "clhex gone", "data-ws": ws, title: hiddenOut ? `${ws} (outside this window's projects)` : `${ws} (not currently on the board)`}, hexSvg, h("span", {}, label));
 }
 function actChiefTask(t, op){
@@ -8335,7 +8340,7 @@ window.mc = {
     const card = document.getElementById("hcard");
     if (on.length === 1 && open !== false) showCard(...on[0]); else if (card && was.has(card.dataset.name)) hideCard();
   },
-  paths(r, repos){ setPathFilter(r, repos); render() },  // the projects picked: their worktrees' paths and their repos, or null for all
+  paths(r, repos, dirs){ setPathFilter(r, repos, dirs); render() },  // the projects picked: their worktrees' paths, repos, and dirs, or null for all
   pickProjects,  // L1's project chip
   bell(n, open, asked){  // asked: waiting pings that name workspaces [{id, text, options, ts, ws}]
     ui.bell = {n, open, asked: arr(asked)};

@@ -1701,14 +1701,15 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     }
     var l1Paths: [String]? { sel(l1Only, "paths") }
     var l1Repos: [String]? { sel(l1Only, "repos") }  // the dashboard matches them against its own fresh trees: l1Paths is only as new as the last trees
+    var l1Dirs: [String]? { sel(l1Only, "dirs") }
     func canShowDash(for web: WKWebView) -> Bool { canShowDashboard(only: l1(web).map(\.only) ?? mainOnly, projectsLoaded: projectsLoaded) }
     func pushPaths(to web: WKWebView) {
         let o = l1(web).map { live($0.only) } ?? l1Only
-        web.callJS("window.mc && mc.paths", [sel(o, "paths") ?? NSNull(), sel(o, "repos") ?? NSNull()])
+        web.callJS("window.mc && mc.paths", [sel(o, "paths") ?? NSNull(), sel(o, "repos") ?? NSNull(), sel(o, "dirs") ?? NSNull()])
     }
     func syncDashPaths() {
         let json = { (v: [String]?) in v.flatMap { try? JSONSerialization.data(withJSONObject: $0) }.flatMap { String(data: $0, encoding: .utf8) } ?? "null" }
-        let mainKey = "\(json(l1Paths)), \(json(l1Repos))", mainChanged = pushedRepos != mainKey
+        let mainKey = "\(json(l1Paths)), \(json(l1Repos)), \(json(l1Dirs))", mainChanged = pushedRepos != mainKey
         if mainChanged { pushedRepos = mainKey }
         for web in mainWebs {
             let id = ObjectIdentifier(web)
@@ -1722,7 +1723,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         }
         for l in l1s.values {
             let id = ObjectIdentifier(l.web), o = live(l.only)
-            let key = "\(json(sel(o, "paths"))), \(json(sel(o, "repos")))", changed = l.pushedRepos != key
+            let key = "\(json(sel(o, "paths"))), \(json(sel(o, "repos"))), \(json(sel(o, "dirs")))", changed = l.pushedRepos != key
             if changed { l.pushedRepos = key }
             if waitingDash.contains(id), canShowDash(for: l.web) {
                 waitingDash.remove(id); readyDash.insert(id)
