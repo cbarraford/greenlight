@@ -21,7 +21,7 @@ kinds can't be opted in at all (not even their "not yet"): the lifecycle's human
     autonomy.py calibrate [--json]      # per kind: how often proposals were right, by tier; graduation candidates
     autonomy.py gate --kind K [<text>]  # may a proactive question go out now? JSON {ok, score, ...}; exit 1 when held
     autonomy.py settings [--json]       # opted-in kinds, gate threshold, calibration, candidates, recent auto acts, delivery policy
-    autonomy.py set [--auto K on|off]... [--gate 0.35] [--delivery K banner|desk|board]...
+    autonomy.py set [--auto K on|off]... [--deadline K on|off]... [--round-times CSV|off] [--tz TZ] [--gate 0.35] [--delivery K banner|desk|board]...
     autonomy.py set --written-bar <0.5-1.0|off> [--repo OWNER/REPO] [--kinds k1,k2] [--answers tell,fix,verify]
     autonomy.py undo <audit id>         # ask again after an auto answer; does not reverse an action
     autonomy.py log [--json]            # autonomy.jsonl: auto answers, held pings, undos
@@ -40,6 +40,7 @@ at load (undo does, lazily, to ask again). scripts/decide.py (system one) is opt
 proposals rest on past answers alone.
 """
 import contextlib
+import datetime
 import fcntl
 import json
 import math
@@ -50,6 +51,7 @@ import time
 from collections import Counter
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import decisions  # noqa: E402
@@ -67,6 +69,10 @@ ROOT = Path(__file__).resolve().parent.parent
 MEMORY = ROOT / "memory" / "MEMORY.md"
 KINDS = ("delete-workspace", "keep-draft", "merge-held", "milestone", "agent-stuck", "signoff")
 GATES = ("signoff", "merge-held")  # the lifecycle's human gates: never answered for you, whatever the history says
+DEADLINE_EXCLUDED = frozenset((*GATES, "goal", "asked", "delete-workspace", "cleanup", "merge", "trust", "trust-prompt"))
+DEADLINE_EXTRA_KINDS = ("review-verdict", "agent-waiting", "task-stalled")
+DEFAULT_ROUND_TIMES = ("08:30", "12:30", "16:30", "00:30")
+DEADLINE_UNDO_SECS = 24 * 3600
 PROACTIVE = ("check-in", "watch")  # questions greenlight raises on its own, gated by gate()
 DELIVERY_MODES = ("banner", "desk", "board")
 DELIVERY_DEFAULT = "banner"
@@ -90,7 +96,10 @@ HALF_LIFE = 14 * 86400  # the gate forgets a dismissal (and an answer) by half e
 STALE = 24 * 3600     # a proactive question left unanswered this long was ignored
 LOOP_WINDOW = 24 * 3600  # window for counting repeated stucks on the same workspace + step
 LOOP_MAX = 11  # the highest limit the state card can show: ws_state keeps its 12 newest dispatches
-DEFAULTS: dict[str, Any] = {"auto": [], "gate": 0.35, "written_bar": [], "loop_limit": 2}  # written_bar: asks.bar (Full send's own answers), set_written_bar
+DEFAULTS: dict[str, Any] = {
+    "auto": [], "deadline": [], "round_times": list(DEFAULT_ROUND_TIMES), "round_tz": "",
+    "gate": 0.35, "written_bar": [], "loop_limit": 2,
+}  # written_bar: asks.bar (Full send's own answers), set_written_bar
 RUBRIC = ("Is this message worth interrupting the user for right now? 1 when it is concrete and new: it names a "
           "specific workspace or MR, says what changed, and asks for one decision only they can make. 0 when it is "
           "filler, a status recap, a repeat, or something greenlight could do or wait out by itself.")
@@ -106,6 +115,116 @@ NOOP_RE = re.compile(r"^\s*(?:keep draft|keep it a draft|keep workspace|keep the
 HIGH_RE = re.compile(r"\b(?:merge[sd]?|deploy(?:ed)?|sign(?:ed)?[ -]?off|approve[sd]?|release[sd]?|publish(?:ed)?|force|ship)\b", re.I)
 GONE_RE = re.compile(r"\b(?:delete[sd]?|remove[sd]?|close[sd]?|discard(?:ed)?|drop(?:ped)?|kill(?:ed)?|abandon(?:ed)?|wipe[sd]?|reset|stop)\b", re.I)
 LOOP_NON_DISPATCH_RE = re.compile(r"^(?:leave|park|stop|skip|wait|hold|keep|no|cancel|abort|i['\u2019]ll|i will)\b", re.I)  # I'll / I’ll
+_DEADLINE_EXCLUDED_KIND_RE = re.compile(
+    r"(?:^|-)(?:delete|deletes|remove|cleanup|stop|stops|reset|resets|merge|merges|signoff|sign-off|trust|asked|goal)(?:-|$)", re.I,
+)
+_BARE_AFFIRM_RE = re.compile(r"^\s*(?:yes|y|ok|okay|sure|proceed|confirm|continue|do it|go ahead)\s*[.!]?\s*$", re.I)
+_TIME_RE = re.compile(r"^(\d{1,2}):(\d{2})$")
+
+
+def deadline_eligible(kind):
+    """Whether a ping kind may be opted in to deadline defaults.
+    Never gates (signoff, merge-held), deletes, stops, resets, merges, trust prompts, or asks.NEVER_AUTO."""
+    import asks  # noqa: PLC0415
+    slug = decisions.slug(kind or "")
+    if not slug or slug in DEADLINE_EXCLUDED or slug in asks.NEVER_AUTO:
+        return False
+    return not _DEADLINE_EXCLUDED_KIND_RE.search(slug)
+
+
+def deadline_option_allowed(option, question="", *, first_act=None, raw=""):
+    """Whether a ping's first option is safe to carry out automatically at a deadline.
+    Never gates, deletes, stops, resets, merges, overrides, pushes, or risky instructions."""
+    import asks  # noqa: PLC0415
+    opt = str(option or "").strip()
+    if not opt or GONE_RE.search(opt):
+        return False
+    # "use latest release" is orchestrate._me_prompt's reversible milestone pick, not a release/deploy gate
+    if norm(opt) != "use latest release" and HIGH_RE.search(opt):
+        return False
+    if _BARE_AFFIRM_RE.fullmatch(opt) and (HIGH_RE.search(question or "") or GONE_RE.search(question or "")):
+        return False
+    if first_act is not None:
+        if not isinstance(first_act, dict) or first_act.get("id") not in (*asks.ACTING, "o0", "leave"):
+            return False
+        if first_act.get("pushes") or asks.overrides(first_act, raw or question or "") or asks.risky_say(first_act.get("say")):
+            return False
+    return True
+
+
+def _parse_time_token(tok):
+    m = _TIME_RE.fullmatch(str(tok or "").strip())
+    if not m:
+        return None
+    h, mi = int(m[1]), int(m[2])
+    return (h, mi, f"{h:02d}:{mi:02d}") if 0 <= h <= 23 and 0 <= mi <= 59 else None
+
+
+def parse_round_times(raw, *, strict=False):
+    """Parse HH:MM round times (list or CSV/whitespace string) into sorted, deduplicated 'HH:MM' strings."""
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not s or s.lower() == "off":
+            return []
+        tokens = [t for t in re.split(r"[,\s]+", s) if t]
+    elif isinstance(raw, list):
+        tokens = [str(t).strip() for t in raw if str(t).strip()]
+    else:
+        if strict:
+            raise ValueError("round times must be comma-separated HH:MM values or 'off'")
+        return list(DEFAULT_ROUND_TIMES)
+    seen: set[int] = set()
+    parsed: list[tuple[int, str]] = []
+    bad: list[str] = []
+    for tok in tokens:
+        hit = _parse_time_token(tok)
+        if not hit:
+            bad.append(tok)
+            continue
+        mins = hit[0] * 60 + hit[1]
+        if mins not in seen:
+            seen.add(mins)
+            parsed.append((mins, hit[2]))
+    if strict and bad:
+        raise ValueError(f"invalid round time(s): {', '.join(bad)} (expected HH:MM, 00:00–23:59)")
+    return [label for _, label in sorted(parsed)]
+
+
+def round_times(s=None):
+    """Configured Desk round times as sorted 'HH:MM' strings; empty list turns rounds off."""
+    cur = settings() if s is None else s
+    raw = cur.get("round_times") if isinstance(cur, dict) else None
+    if isinstance(raw, list):
+        return parse_round_times(raw)
+    return list(DEFAULT_ROUND_TIMES)
+
+
+def _round_tz(tz_name=None):
+    if isinstance(tz_name, str) and tz_name.strip():
+        with contextlib.suppress(ZoneInfoNotFoundError, ValueError):
+            return ZoneInfo(tz_name.strip())
+    return datetime.datetime.now().astimezone().tzinfo
+
+
+def next_round_at(now=None, s=None):
+    """(epoch_seconds, 'HH:MM') of the next scheduled Desk round strictly after `now`, or None when rounds are off."""
+    cur = settings() if s is None else s
+    times = round_times(cur)
+    if not times:
+        return None
+    tz = _round_tz(cur.get("round_tz") if isinstance(cur, dict) else None)
+    now_ts = time.time() if now is None else float(now)
+    now_dt = datetime.datetime.fromtimestamp(now_ts, tz=tz)
+    best: tuple[float, str] | None = None
+    for day_offset in range(3):
+        day = now_dt.date() + datetime.timedelta(days=day_offset)
+        for label in times:
+            h, mi = int(label[:2]), int(label[3:])
+            cand = datetime.datetime(day.year, day.month, day.day, h, mi, tzinfo=tz)
+            cand_ts = cand.timestamp()
+            if cand_ts > now_ts and (best is None or cand_ts < best[0]):
+                best = (cand_ts, label)
+    return (int(best[0]), best[1]) if best else None
 
 
 def risk(option):
@@ -150,6 +269,15 @@ def settings():
         if k == "loop_limit":
             if (lim := _valid_limit(v)) is not None:
                 out[k] = lim
+        elif k == "deadline":
+            if isinstance(v, list):
+                out[k] = sorted({decisions.slug(x) for x in v if isinstance(x, str) and deadline_eligible(x)})
+        elif k == "round_times":
+            if isinstance(v, list):
+                out[k] = parse_round_times(v)
+        elif k == "round_tz":
+            if isinstance(v, str):
+                out[k] = v.strip()
         else:
             out[k] = v
     return out
@@ -294,7 +422,7 @@ def record_outcomes(outcomes, marker=None, owe=False):
         log = audit_log() if got and f.exists() else []
         n = 0
         for e in log:
-            hit = got.get(e["record"]) if isinstance(e, dict) and e.get("act") == "auto" and not e.get("cancelled") \
+            hit = got.get(e["record"]) if isinstance(e, dict) and e.get("act") in ("auto", "deadline") and not e.get("cancelled") \
                 and isinstance(e.get("record"), str) and e.get("outcome") is None else None
             if hit:
                 e["outcome"], e["outcome_at"] = hit
@@ -334,8 +462,8 @@ def match(label, options):
 
 
 def human(r):
-    """Answered by the user (not by autonomy, not dismissed)."""
-    return r.get("answer") is not None and r.get("answer_via") != "auto"
+    """Answered by the user (not by autonomy or deadline default, not dismissed)."""
+    return r.get("answer") is not None and r.get("answer_via") not in ("auto", "deadline")
 
 
 def tally(kind, options, recs):
@@ -476,7 +604,7 @@ def _auto_dispatch_times(recs, wid, ws_name, step, cutoff, reset_ts=0):
     """Prior auto-answered agent-stuck dispatch records for the same workspace + step within the loop window."""
     candidates = []
     for r in recs:
-        if r.get("answer_via") != "auto" or r.get("kind") != "agent-stuck":
+        if r.get("answer_via") not in ("auto", "deadline") or r.get("kind") != "agent-stuck":
             continue
         ts = r.get("answered") or r.get("ts") or 0
         if ts < cutoff or (reset_ts and ts <= reset_ts) or not _same_ws(r, wid, ws_name):
@@ -489,7 +617,7 @@ def _auto_dispatch_times(recs, wid, ws_name, step, cutoff, reset_ts=0):
     if not candidates:
         return []
     # Plain answers have no queued action, so undo records their withdrawal only in the audit.
-    undone = {e["record"] for e in audit_log() if isinstance(e, dict) and e.get("act") == "auto"
+    undone = {e["record"] for e in audit_log() if isinstance(e, dict) and e.get("act") in ("auto", "deadline")
               and e.get("undone") and isinstance(e.get("record"), str)}
     return [ts for rid, ts in candidates if rid not in undone]
 
@@ -754,34 +882,42 @@ def act(rec_id, prop, text, key=None, ws=()):
     return entry
 
 
-def undo(aid):
-    """Reask an auto answer, then record the user's correction for calibration."""
-    hit = [e for e in audit_log() if e.get("id") == aid and e.get("act") == "auto"]
+def undo(aid, *, now=None):
+    """Reask an auto or deadline answer, then record the user's correction for calibration.
+    Deadline answers may be undone within 24 h (DEADLINE_UNDO_SECS)."""
+    hit = [e for e in audit_log() if e.get("id") == aid and e.get("act") in ("auto", "deadline")]
     if not hit:
-        sys.exit(f"autonomy.py undo: no auto answer {aid}")
+        sys.exit(f"autonomy.py undo: no auto or deadline answer {aid}")
     e = hit[0]
     if e.get("undone"):
         return e
+    now_ts = time.time() if now is None else float(now)
+    is_dl = e.get("act") == "deadline"
+    if is_dl and now_ts - float(e.get("ts") or 0) > DEADLINE_UNDO_SECS:
+        sys.exit(f"autonomy.py undo: deadline undo window (24h) expired for {aid}")
     import greenlight  # lazily: its import reads config
     q, opts = decisions.split_options(e["text"])
-    rec = next((r for r in decisions.load() if r["id"] == e["record"] and r.get("acts")), None)  # asks.py's: the same answers, doing the same
-    asked = greenlight.ping(f"Undo: greenlight answered {e['choice']!r} for you; it's yours now.\n{q}" + ("" if rec else f"\nOptions: {' | '.join(opts)}"),
-                            f"@undo:{aid}", e.get("ws") or (), e["kind"], ask=True, reuse=rec)
+    rec_all = next((r for r in decisions.load() if r["id"] == e["record"]), None)
+    rec = rec_all if rec_all and rec_all.get("acts") else None  # asks.py's: the same answers, doing the same
+    lead = (f"Undo: deadline default carried out {e['choice']!r}; it's yours now." if is_dl
+            else f"Undo: greenlight answered {e['choice']!r} for you; it's yours now.")
+    asked = greenlight.ping(f"{lead}\n{q}" + ("" if rec else (f"\nOptions: {' | '.join(opts)}" if opts else "")),
+                            f"@undo:{aid}", e.get("ws") or (), e["kind"], ask=True, reuse=rec, never_auto=is_dl)
     if not asked or not (asked.get("asked") or asked.get("superseded")):
         raise RuntimeError("re-ask was not recorded")
-    if rec:  # the tick hasn't carried it out yet: now it never will (asks.run_answers, fullsend.push_approval)
+    if rec_all:  # mark original record undone; if tick hasn't carried it out yet, it never will
         with decisions.book() as book:
             for r in book:
-                if r["id"] == rec["id"]:
+                if r["id"] == rec_all["id"]:
                     r["undone"] = True
                     if not r.get("did"):
-                        r.update(did="undone", did_at=int(time.time()))
-    return amend_audit(aid, undone=int(time.time()), reasked_record=asked.get("asked"))
+                        r.update(did="undone", did_at=int(now_ts))
+    return amend_audit(aid, undone=int(now_ts), reasked_record=asked.get("asked"))
 
 
 BAR_MIN = 0.5  # the lowest written_bar `min` the setter takes: below it the writer is guessing
 BAR_BANDS = ((0.0, 0.5), (0.5, 0.7), (0.7, 0.8), (0.8, 0.9), (0.9, 1.0))  # the writer's confidence, as bar_bands reports agreement by it
-SET_FLAGS = ("--auto", "--loop-limit", "--gate", "--delivery", "--written-bar", "--repo", "--kinds", "--answers")  # what `set` reads
+SET_FLAGS = ("--auto", "--deadline", "--round-times", "--tz", "--loop-limit", "--gate", "--delivery", "--written-bar", "--repo", "--kinds", "--answers")  # what `set` reads
 REPO_RE = re.compile(r"^[\w.-]+(?:/[\w.-]+)+$")  # owner/repo, or a GitLab group/subgroup/repo
 
 
@@ -923,7 +1059,7 @@ def _bar_answers(recs=None):
         acts, conf = r.get("acts"), r.get("sure")
         if (not isinstance(acts, list) or not acts or not isinstance(acts[0], dict) or acts[0].get("id") not in asks.ACTING
                 or isinstance(conf, bool) or not isinstance(conf, int | float) or not 0 <= conf <= 1
-                or r.get("answer") is None or r.get("answer_via") == "auto"
+                or r.get("answer") is None or r.get("answer_via") in ("auto", "deadline")
                 or decisions.slug(r.get("kind") or "") in asks.NEVER_AUTO or not isinstance(acts[0].get("say") or "", str)  # a hand edit
                 or asks.risky_say(acts[0].get("say"))):  # never given for you
             continue
@@ -973,13 +1109,23 @@ def written_bar_report(s=None, recs=None):
             "bar_repos": sorted(repos), "bar_bands": bar_bands(answered), "bar_ignored": len(listed) - len(live)}
 
 
+def deadline_kinds(s=None):
+    """Per-kind eligibility and opt-in state for Settings → Autonomy → Defaults with a deadline."""
+    cur = settings() if s is None else s
+    opted = set(cur.get("deadline") or ())
+    ordered = list(dict.fromkeys((*KINDS, *DEADLINE_EXTRA_KINDS, *sorted(opted))))
+    return [{"kind": k, "eligible": deadline_eligible(k), "opted": deadline_eligible(k) and k in opted} for k in ordered]
+
+
 def report(s=None):
     s = settings() if s is None else s
     cal = calibrate()
-    recent = [e for e in audit_log() if e.get("act") == "auto" and not e.get("cancelled")][-20:]
+    recent = [e for e in audit_log() if e.get("act") in ("auto", "deadline") and not e.get("cancelled")][-20:]
     delivery = [{"kind": k, "policy": delivery_policy(k), "default": DELIVERY_DEFAULTS.get(k, DELIVERY_DEFAULT)}
                 for k in delivery_kinds()]
-    return {"auto": s["auto"], "gate": s["gate"], "loop_limit": s["loop_limit"],
+    return {"auto": s["auto"], "deadline": s["deadline"], "deadline_kinds": deadline_kinds(s),
+            "round_times": round_times(s), "round_tz": s.get("round_tz") or "",
+            "gate": s["gate"], "loop_limit": s["loop_limit"],
             "kinds": [{"kind": k, "eligible": k not in GATES, "opted": k in s["auto"] and k not in GATES,
                        **{f: cal.get(k, {}).get(f) for f in ("n", "right", "acc", "outcome_n", "outcome_rate")},
                        "bands": cal.get(k, {}).get("bands"),
@@ -999,8 +1145,81 @@ def _parse_loop_limit(lim_opt):
     return lim
 
 
+def _parse_deadline_updates(updates):
+    """Validate repeatable `--deadline <kind> on|off` updates; rejects excluded or unknown kinds on 'on'."""
+    out: list[tuple[str, str]] = []
+    known: set[str] | None = None
+    for kind, on in updates:
+        slug = decisions.slug(kind or "")
+        if not slug or on not in ("on", "off"):
+            sys.exit("autonomy.py set --deadline: <kind> on|off")
+        if on == "on":
+            if not deadline_eligible(slug):
+                sys.exit(f"autonomy.py set --deadline: {slug!r} cannot be opted in (gates, deletes, stops, resets, merges and NEVER_AUTO are excluded)")
+            if known is None:
+                known = set(KINDS) | set(DELIVERY_KINDS) | set(bar_kinds())
+            if slug not in known:
+                sys.exit(f"autonomy.py set --deadline: unknown kind {slug!r}")
+        out.append((slug, on))
+    return out
+
+
+def _parse_round_opts(times_opt, tz_opt):
+    """Validate optional --round-times and --tz flags."""
+    times_val: list[str] | None = None
+    if times_opt is not None:
+        if times_opt is True:
+            sys.exit("autonomy.py set --round-times: expected comma-separated HH:MM or 'off'")
+        try:
+            times_val = parse_round_times(times_opt, strict=True)
+        except ValueError as e:
+            sys.exit(f"autonomy.py set --round-times: {e}")
+    tz_val: str | None = None
+    if tz_opt is not None:
+        if tz_opt is True:
+            sys.exit("autonomy.py set --tz: expected an IANA timezone name or 'local'")
+        tz_s = str(tz_opt).strip()
+        if tz_s.lower() in ("", "local"):
+            tz_val = ""
+        else:
+            try:
+                ZoneInfo(tz_s)
+            except (ZoneInfoNotFoundError, ValueError):
+                sys.exit(f"autonomy.py set --tz: unknown timezone {tz_s!r}")
+            tz_val = tz_s
+    return times_val, tz_val
+
+
+def _apply_settings_updates(auto_updates, deadline_updates, times_val, tz_val, gate_val, lim_val):
+    with settings_lock():
+        try:
+            raw = _settings_for_edit()
+        except ValueError as e:
+            sys.exit(f"autonomy.py set: {e}")
+        cur = settings()
+        s = {k: v for k, v in (raw | cur).items() if k != "loop_limit"}
+        if _valid_limit(raw.get("loop_limit")) is not None:  # keep only a valid explicit override
+            s["loop_limit"] = cur["loop_limit"]
+        for kind, on in auto_updates:
+            s["auto"] = sorted(set(s["auto"]) | {kind}) if on == "on" else [k for k in s["auto"] if k != kind]
+        for kind, on in deadline_updates:
+            s["deadline"] = sorted(set(s["deadline"]) | {kind}) if on == "on" else [k for k in s["deadline"] if k != kind]
+        if times_val is not None:
+            s["round_times"] = times_val
+        if tz_val is not None:
+            s["round_tz"] = tz_val
+        if gate_val is not None:
+            s["gate"] = gate_val
+        if lim_val is not None:
+            s["loop_limit"] = lim_val
+        save_settings(s)
+        return dict(settings())  # under the lock: a concurrent `set` can't swap in its values
+
+
 def _cmd_set(opt):
     auto_updates = opt("--auto") or []
+    deadline_updates = _parse_deadline_updates(opt("--deadline") or [])
+    times_val, tz_val = _parse_round_opts(opt("--round-times"), opt("--tz"))
     gate_opt = opt("--gate")
     delivery_updates = opt("--delivery") or []
     for kind, on in auto_updates:
@@ -1026,24 +1245,8 @@ def _cmd_set(opt):
             set_written_bar(bar_opt, opt("--repo"), split["--kinds"], split["--answers"])
         except ValueError as e:
             sys.exit(f"autonomy.py set --written-bar: {e}")
-    if auto_updates or gate_val is not None or lim_val is not None:
-        with settings_lock():
-            try:
-                raw = _settings_for_edit()
-            except ValueError as e:
-                sys.exit(f"autonomy.py set: {e}")
-            cur = settings()
-            s = {k: v for k, v in (raw | cur).items() if k != "loop_limit"}
-            if _valid_limit(raw.get("loop_limit")) is not None:  # keep only a valid explicit override
-                s["loop_limit"] = cur["loop_limit"]
-            for kind, on in auto_updates:
-                s["auto"] = sorted(set(s["auto"]) | {kind}) if on == "on" else [k for k in s["auto"] if k != kind]
-            if gate_val is not None:
-                s["gate"] = gate_val
-            if lim_val is not None:
-                s["loop_limit"] = lim_val
-            save_settings(s)
-            out = dict(settings())  # under the lock: a concurrent `set` can't swap in its values
+    if auto_updates or deadline_updates or times_val is not None or tz_val is not None or gate_val is not None or lim_val is not None:
+        out = _apply_settings_updates(auto_updates, deadline_updates, times_val, tz_val, gate_val, lim_val)
     else:
         out = dict(settings())
     if delivery_updates:
@@ -1064,9 +1267,9 @@ def main():
             flags[x] = next(it, "")
         elif x in ("--kind", "--gate", "--key"):
             flags[x] = next(it, None)
-        elif x in ("--written-bar", "--repo", "--kinds", "--answers"):
+        elif x in ("--written-bar", "--repo", "--kinds", "--answers", "--round-times", "--tz"):
             flags[x] = next(it, True)  # True: given with no value, a usage error rather than "any"
-        elif x in ("--auto", "--delivery"):  # repeatable two-arg flags
+        elif x in ("--auto", "--deadline", "--delivery"):  # repeatable two-arg flags
             flags.setdefault(x, []).append((next(it, None), next(it, None)))
         elif x.startswith("--"):
             flags[x] = True
@@ -1103,6 +1306,8 @@ def main():
             when = time.strftime("%Y-%m-%d %H:%M", time.localtime(e["ts"]))
             if e.get("act") == "auto":
                 what = f"auto {e['kind']}: {e['choice']} (P {e['prob']}){' UNDONE' if e.get('undone') else ''}"
+            elif e.get("act") == "deadline":
+                what = f"deadline {e['kind']}: {e['choice']}{' UNDONE' if e.get('undone') else ''}"
             elif e.get("why") == "loop":
                 what = f"held {e.get('kind')}: loop ({e.get('count')} >= {e.get('limit')} on {e.get('step') or '?'})"
             else:
@@ -1112,7 +1317,8 @@ def main():
         r = report()
         if opt("--json"):
             return print(json.dumps(r))
-        print(f"auto answers: {', '.join(r['auto']) or 'none'}   ping gate: {r['gate']}   loop limit: {r['loop_limit']}")
+        print(f"auto answers: {', '.join(r['auto']) or 'none'}   deadline defaults: {', '.join(r['deadline']) or 'none'}   "
+              f"ping gate: {r['gate']}   loop limit: {r['loop_limit']}")
         for k in r["kinds"]:
             print(f"  {k['kind']:18} {'on ' if k['opted'] else 'off'}  {k['right'] or 0}/{k['n'] or 0} proposals right")
         print("ping delivery:")

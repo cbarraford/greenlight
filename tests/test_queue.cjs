@@ -1235,6 +1235,50 @@ test("Issue #664: Decision Queue and bell count scope pings and board items to t
   assert.equal(await page.evaluate(() => dqCount()), 7);
 });
 
+test("Deadline default notice: shows countdown in queue and at 480 px, and a user override wins", async page => {
+  const futureAt = Math.floor(Date.now() / 1000) + 5400;  // 1h 30m ahead
+  const dueAt = Math.floor(Date.now() / 1000) - 5;        // already due
+  for (const scheme of ["light", "dark"]) {
+    await page.emulateMedia({colorScheme: scheme});
+    await page.setViewportSize({width: 480, height: 800});
+    await page.evaluate(([futureAt, dueAt]) => {
+      localStorage.clear();
+      window.mc.update({ts: 1600, scanned: 1600, pucks: []});
+      window.mc.decisions({busy: false, claude: true, approvals: [], pings: [
+        {id: "dl-1", text: "ws-1: PR #7 is ready. Mark ready or keep draft?", options: ["mark ready", "keep draft"], ts: 1, ws: ["ws-1"], ping: true,
+          delivery: "desk", kind: "keep-draft", deadline: {at: futureAt, label: "16:00", choice: "mark ready"}},
+        {id: "dl-2", text: "ws-2: Milestone for PR #8?", options: ["use latest release", "choose another"], ts: 2, ws: ["ws-2"], ping: true,
+          delivery: "desk", kind: "milestone", deadline: {at: dueAt, label: "12:30", choice: "use latest release"}},
+      ]});
+      window.mc.queue(true);
+    }, [futureAt, dueAt]);
+    await page.waitForSelector("#dq .dqrow[data-key='q:dl-1']");
+    // Header countdown badge and expanded notice line both render without overflowing 480 px
+    const badge = await page.textContent("#dq .dqsel .dqdl .dqdlt");
+    assert.match(badge, /^16:00 · in 1h (29|30)m$/, `${scheme}: header countdown badge (${badge})`);
+    const notice = await page.textContent("#dq .dqsel .dqn.dl");
+    assert.match(notice, /I’ll do “mark ready” at 16:00 \(in 1h (29|30)m\) unless you say otherwise\./, `${scheme}: expanded notice`);
+    assert.equal(await page.getAttribute("#dq .dqsel .dqa .btn[data-i='0']", "data-deadline"), "true");
+    const box = await page.$eval("#dq .dqsel .dqdl", e => ({r: e.getBoundingClientRect().right, list: e.closest(".dqlist").getBoundingClientRect().right}));
+    assert.ok(box.r <= box.list + 0.5, `${scheme}: deadline pill stays inside 480 px list`);
+    // Second row (unselected) shows its own due-now countdown pill in the header
+    assert.equal(await page.textContent("#dq .dqrow[data-key='q:dl-2'] .dqdl .dqdlt"), "12:30 · due now");
+    await page.keyboard.press("Escape");
+  }
+  // Real keyboard override: pressing '2' before the deadline sends the user's pick ("keep draft")
+  await page.setViewportSize({width: 1100, height: 800});
+  await page.evaluate(futureAt => {
+    window.mc.decisions({busy: false, claude: true, approvals: [], pings: [
+      {id: "dl-pick", text: "ws-1: PR #7 is ready.", options: ["mark ready", "keep draft"], ts: 1, ws: ["ws-1"], ping: true,
+        delivery: "desk", kind: "keep-draft", deadline: {at: futureAt, label: "16:00", choice: "mark ready"}},
+    ]});
+    window.mc.queue(true);
+  }, futureAt);
+  await page.waitForSelector("#dq .dqrow[data-key='q:dl-pick']");
+  await page.keyboard.press("2");
+  assert.deepEqual((await posts(page, "answerPing")).map(m => [m.id, m.text]), [["dl-pick", "keep draft"]]);
+});
+
 (async () => {
   const browser = await launchBrowser();
   let failed = 0;

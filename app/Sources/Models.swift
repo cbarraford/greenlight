@@ -105,6 +105,7 @@ struct Question: Codable, Identifiable {
     var key: String? = nil  // the workspace a ping is about; greenlight sends {"resolve": key} when it goes stale
     var ws: [String]? = nil  // workspaces it names (`greenlight.py ping --ws`): the dashboard lifts their hexes while it waits. Optional so old questions.json decodes
     var suggest: Suggest? = nil  // autonomy.py's tier 2: the option you'd likely pick, preselected with a badge
+    var deadline: Deadline? = nil  // #647: default with a deadline — first option carries out at the next round unless answered first
     var auto: String? = nil  // autonomy.py's tier 1: greenlight answered it for you; the audit id Undo sends back
     var host: String? = nil  // the host whose outbox sent the ping: its reply goes to that host's Chief, wherever the chat is switched
     var rows: [String]? = nil  // a chat question's: the workspaces Chief tagged ([hexes: …]), whose dashboard rows show its answer going out
@@ -268,11 +269,15 @@ struct Answering { let q: Question; let text: String; var recorded = false; weak
 /// autonomy.py's guess at a ping's answer: the option, how likely, and how many past answers of its kind (agree: picked it).
 struct Suggest: Codable { let choice: String; let prob: Double; let count: Int; let agree: Int }
 
+/// A ping opted in to defaults with a deadline (#647): carries out `choice` at `at` (local time `label`) unless answered first.
+struct Deadline: Codable, Equatable { let at: Double; let label: String; let choice: String }
+
 /// `autonomy.py settings --json`: which kinds greenlight may answer for you, how its guesses did, and what it answered lately.
 struct AutonomyReport: Decodable {
     struct Kind: Decodable { let kind: String; let eligible: Bool; let opted: Bool; let n: Int?; let right: Int?; let acc: Double? }
+    struct DeadlineKind: Decodable, Equatable { let kind: String; let eligible: Bool; let opted: Bool }
     struct Candidate: Decodable { let kind: String; let n: Int; let right: Int }
-    struct Act: Decodable, Identifiable { let id: String; let ts: Double; let kind: String; let choice: String; let prob: Double; let text: String?; let undone: Double? }
+    struct Act: Decodable, Identifiable { let id: String; let ts: Double; let kind: String; let choice: String; let prob: Double?; let act: String?; let text: String?; let undone: Double? }
     struct Delivery: Decodable, Equatable {
         let kind: String
         let policy: String
@@ -287,10 +292,13 @@ struct AutonomyReport: Decodable {
     }
     let auto: [String], gate: Double, kinds: [Kind], candidates: [Candidate], recent: [Act]
     let delivery: [Delivery]?
+    // Defaults with a deadline (#647; absent from an older host)
+    let deadline: [String]?, deadlineKinds: [DeadlineKind]?, roundTimes: [String]?, roundTz: String?
     // Full send answers (absent from a host older than #682: the box isn't shown)
     let writtenBar: [Bar]?, barDefault: Double?, barDefaultEvidence: Evidence?, barKinds: [String]?, barRepos: [String]?, barIgnored: Int?
     enum CodingKeys: String, CodingKey {
-        case auto, gate, kinds, candidates, recent, delivery
+        case auto, gate, kinds, candidates, recent, delivery, deadline
+        case deadlineKinds = "deadline_kinds", roundTimes = "round_times", roundTz = "round_tz"
         case writtenBar = "written_bar", barDefault = "bar_default", barDefaultEvidence = "bar_default_evidence", barKinds = "bar_kinds", barRepos = "bar_repos", barIgnored = "bar_ignored"
     }
 }

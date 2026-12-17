@@ -94,7 +94,7 @@ extension SettingsView {
                             "milestone": "Set a milestone", "agent-stuck": "Unstick an agent", "signoff": "Sign off a step"]
     static let deliveryTitle = ["review-verdict": "Review verdict", "merge-held": "Merge held", "goal": "Workspace goal",
                                 "audit-blocked": "Audit blocked", "cleanup": "Cleanup", "agent-waiting": "Agent waiting",
-                                "watch": "Watch workspaces", "check-in": "Idle check-in"]
+                                "task-stalled": "Stalled task", "watch": "Watch workspaces", "check-in": "Idle check-in"]
     func kindStats(_ k: AutonomyReport.Kind) -> String? {
         let past = k.n.map { n in "\(k.right ?? 0) of \(n) guesses matched your answer." }  // none checked yet: no hint, the section says it once
         return k.eligible ? past : "A human gate: Greenlight never answers this for you, nor preselects it."
@@ -153,6 +153,22 @@ extension SettingsView {
                         }
                     }
                 }
+                if let dlKinds = r.deadlineKinds, !dlKinds.isEmpty {
+                    box("Defaults with a deadline", aside: "For kinds you opt in here, pings become Desk notices whose first option runs at the next round unless you pick otherwise. Undo within 24 h re-opens the question. Gates, deletes, stops, resets and merges are never eligible.\(c.roundTimes.isEmpty ? " Scheduled rounds are off — set Round times above for deadlines to run." : "")") {
+                        ForEach(dlKinds, id: \.kind) { k in
+                            let title = Self.kindTitle[k.kind] ?? Self.deliveryTitle[k.kind] ?? k.kind
+                            row(title, k.eligible ? "Carries out the first option at the next round unless you answer first."
+                                : "Never eligible: gates, deletes, stops, resets and merges always ask.") {
+                                if k.eligible {
+                                    Toggle("\(title) deadline default", isOn: Binding(get: { k.opted }, set: { c.setAutonomy(["--deadline", k.kind, $0 ? "on" : "off"]) }))
+                                        .labelsHidden().toggleStyle(.switch)
+                                } else {
+                                    Label { Text("Always asks") } icon: { Image(ds: "lock") }.font(ds(DS.TypeRole.body)).foregroundColor(sub)
+                                }
+                            }
+                        }
+                    }
+                }
                 box("Questions nobody asked for") {
                     row("Ping gate", "Idle check-ins and the watch go out only while you act on them more often than you dismiss them (✕, or left unanswered a day).") {
                         Picker("Ping gate", selection: Binding(get: { r.gate }, set: { c.setAutonomy(["--gate", "\($0)"]) })) {
@@ -180,7 +196,7 @@ extension SettingsView {
                 if !r.recent.isEmpty {
                     box("Answered for you lately") {
                         ForEach(r.recent) { a in
-                            ruled(AutonomyActRow(a: a, title: Self.kindTitle[a.kind] ?? a.kind, fg: fg, dim: dim) { c.undoAudit(a.id) })
+                            ruled(AutonomyActRow(a: a, title: Self.kindTitle[a.kind] ?? Self.deliveryTitle[a.kind] ?? a.kind, fg: fg, dim: dim) { c.undoAudit(a.id) })
                         }
                     }
                 }

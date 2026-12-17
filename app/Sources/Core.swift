@@ -971,7 +971,8 @@ final class Core: ObservableObject {
             else {
                 for i in self.questions.indices where self.questions[i].auto == id {
                     self.questions[i].auto = nil
-                    self.questions[i].answer = "Reconsidering: " + (self.questions[i].answer ?? "").replacingOccurrences(of: "Auto: ", with: "")
+                    let prev = (self.questions[i].answer ?? "").replacingOccurrences(of: "Auto: ", with: "").replacingOccurrences(of: "Deadline: ", with: "")
+                    self.questions[i].answer = "Reconsidering: " + prev
                 }
             }
             self.loadAutonomy()
@@ -1116,8 +1117,10 @@ final class Core: ObservableObject {
     var asked: [[String: Any]] {
         openQuestions.compactMap { q in
             guard let ws = q.ws, !ws.isEmpty else { return nil }
-            return ["id": q.id.uuidString, "text": q.text, "options": q.options, "ts": q.ts.timeIntervalSince1970, "ws": ws, "delivery": q.deliveryPolicy]
+            var row: [String: Any] = ["id": q.id.uuidString, "text": q.text, "options": q.options, "ts": q.ts.timeIntervalSince1970, "ws": ws, "delivery": q.deliveryPolicy]
                 .merging(hostFields(q)) { $1 }
+            if let dl = q.deadline { row["deadline"] = ["at": dl.at, "label": dl.label, "choice": dl.choice] }
+            return row
         }
     }
     /// The host a question was asked on: a ping's outbox's (`host` for one saved before the field), a chat question's chat's.
@@ -1185,6 +1188,7 @@ final class Core: ObservableObject {
                 .merging(owner.hostFields(q)) { $1 }
             if let k = q.kind, !k.isEmpty { row["kind"] = k }
             if let s = q.suggest { row["suggest"] = ["choice": s.choice, "prob": s.prob, "count": s.count, "agree": s.agree] }
+            if let dl = q.deadline { row["deadline"] = ["at": dl.at, "label": dl.label, "choice": dl.choice] }
             return row
         }
         let open = msgs.filter { $0.decided == nil && !$0.approvals.isEmpty && ($0.approvalsAt.map { now.timeIntervalSince($0) < Self.approvalTTL } ?? true) }
@@ -2205,6 +2209,7 @@ final class Core: ObservableObject {
                 questions[i].ts = ts
                 if let d = j["delivery"] as? String { questions[i].delivery = normalizeDelivery(d) }  // today's policy for its kind (#636)
                 if let pk = j["ping_kind"] as? String { questions[i].kind = Self.normalizePingKind(pk, key: newKey) }
+                questions[i].deadline = Self.parseDeadline(j["deadline"])
                 if questions[i].ws?.isEmpty ?? true, let w = (j["ws"] as? [String])?.filter({ !$0.isEmpty }), !w.isEmpty {
                     questions[i].ws = w  // a board ping lives on its cards; never move one that already names its own
                 }
@@ -2214,6 +2219,7 @@ final class Core: ObservableObject {
                 var q = Question(text: text, options: j["options"] as? [String] ?? [], ping: true, ts: ts, key: newKey,
                                  ws: ws?.isEmpty == false ? ws : nil, delivery: normalizeDelivery(j["delivery"] as? String),
                                  kind: Self.normalizePingKind(j["ping_kind"] as? String, key: newKey))
+                q.deadline = Self.parseDeadline(j["deadline"])
                 q.host = h
                 questions.append(q)
             }
@@ -2222,13 +2228,16 @@ final class Core: ObservableObject {
         guard let raw = j["text"] as? String else { return }
         let (text, options) = splitOptions(raw)  // pings live in the bell inbox + banner only, not the chat
         let key = j["key"] as? String
+        let recId = j["record"] as? String
         let pk = Self.normalizePingKind(j["ping_kind"] as? String, key: key)
         let ws = (j["ws"] as? [String])?.filter { !$0.isEmpty }
         let delivery = normalizeDelivery(j["delivery"] as? String)
+        let deadline = Self.parseDeadline(j["deadline"])
         let auto = j["auto"] as? [String: Any], aid = auto?["id"] as? String, chose = auto?["choice"] as? String
         let exempt = (j["kind"] as? String).map { alwaysInterruptSet.contains(Self.normalizePingKind($0)) } == true  // a custom kind's ping_kind is "custom"
         if aid == nil, let i = questions.firstIndex(where: { mine($0) && $0.answer == nil && $0.text == text && $0.options == options && $0.key == key && $0.deliveryPolicy == delivery }) {
-            if let r = j["record"] as? String, questions[i].record != r { questions[i].record = r }  // asked again under a new record (its head moved): answer that one
+            if let r = recId, questions[i].record != r { questions[i].record = r }  // asked again under a new record (its head moved): answer that one
+            if questions[i].deadline != deadline { questions[i].deadline = deadline }
             if questions[i].kind != pk || (questions[i].budgetExempt == true) != exempt {  // re-classified: a held one is released by its new kind, its banner rebuilt with it (flushAwayHeld)
                 questions[i].kind = pk; questions[i].budgetExempt = exempt ? true : nil
                 heldBanners.removeAll { $0.questionID == questions[i].id }
@@ -2236,11 +2245,13 @@ final class Core: ObservableObject {
             logNotify(pingKind: pk, shown: false, why: bannerSuppression(pk, delivery: delivery, workspaces: questions[i].targetWorkspaces, pingHost: askedOn(questions[i])) ?? "replaced", reply: session == 0)  // a desk/board/quiet/project/away repeat never had a banner to replace
             return
         }
+        let sameOpen: (Question) -> Bool = { q in
+            mine(q) && ((recId != nil && q.record == recId) || (key != nil && q.key == key) || (key == nil && q.key == nil && q.text == text))
+        }
         var fresh = true  // a newer ping about the same workspace replaces the open one
-        closeSending(where: { q in mine(q) && ((key != nil && q.key == key) || (key == nil && q.key == nil && q.text == text)) }, as: "(superseded)")
-        unmarkEarlierSends { q in mine(q) && ((key != nil && q.key == key) || (key == nil && q.key == nil && q.text == text)) }
-        for i in questions.indices where mine(questions[i]) && questions[i].answer == nil &&
-            ((key != nil && questions[i].key == key) || (key == nil && questions[i].key == nil && questions[i].text == text)) {
+        closeSending(where: sameOpen, as: "(superseded)")
+        unmarkEarlierSends(where: sameOpen)
+        for i in questions.indices where questions[i].answer == nil && sameOpen(questions[i]) {
             questions[i].answer = "(superseded)"
             questions[i].awayHeldAt = nil
             if replyingTo == questions[i].id { replyingTo = nil }
@@ -2249,13 +2260,17 @@ final class Core: ObservableObject {
         var q = Question(text: text, options: options, ping: true, ts: (j["ts"] as? Double).map { Date(timeIntervalSince1970: $0) } ?? Date(), key: key,
                          ws: ws?.isEmpty == false ? ws : nil, delivery: delivery, kind: pk)
         let nid = (sameHost(h, host) ? "" : hostNorm(h) + ":") + (key ?? "question:\(text)")  // one banner per host's key
-        q.record = j["record"] as? String
+        q.record = recId
+        q.deadline = deadline
         q.host = h  // the reply goes to the host that asked; a ping saved before this field answers on `host` (answer())
         let qWs = q.targetWorkspaces, qHost = askedOn(q)
-        if let aid, let chose {  // answered for you (an opted-in kind, sure and inert): in Answered
-            q.answer = "Auto: \(chose)"; q.auto = aid
+        if let aid, let chose {  // answered for you (auto tier 1, or a deadline default at the round): in Answered
+            let isDeadline = (auto?["via"] as? String) == "deadline"
+            q.answer = isDeadline ? "Deadline: \(chose)" : "Auto: \(chose)"; q.auto = aid
             questions.append(q)
-            return notify(title: name, body: "Answered for you: \(chose). Ask again under Answered in the bell.\n\(text)", subtitle: nil, reply: false, id: nid,
+            let body = isDeadline ? "Deadline default carried out: \(chose). Undo within 24 h under Answered.\n\(text)"
+                : "Answered for you: \(chose). Ask again under Answered in the bell.\n\(text)"
+            return notify(title: name, body: body, subtitle: nil, reply: false, id: nid,
                           delivery: q.deliveryPolicy, pingKind: pk, ts: q.ts, workspaces: qWs, pingHost: qHost)
         }
         if let s = j["suggest"] as? [String: Any], let ch = s["choice"] as? String, options.contains(ch) {
@@ -2270,6 +2285,14 @@ final class Core: ObservableObject {
         }
         notify(title: name, body: text, subtitle: nil, reply: true, id: nid, questionID: q.id, delivery: q.deliveryPolicy, pingKind: pk, ts: q.ts, budget: !exempt,
                workspaces: qWs, pingHost: qHost)
+    }
+
+    static func parseDeadline(_ raw: Any?) -> Deadline? {
+        guard let d = raw as? [String: Any],
+              let at = (d["at"] as? NSNumber)?.doubleValue, at > 0,
+              let label = d["label"] as? String, !label.isEmpty,
+              let choice = d["choice"] as? String, !choice.isEmpty else { return nil }
+        return Deadline(at: at, label: label, choice: choice)
     }
 
     static let notifyWhyTokens: Set<String> = ["shown", "quiet", "policy_desk", "policy_board", "replaced", "away", "budget", "project"]
@@ -2404,9 +2427,13 @@ final class Core: ObservableObject {
             return
         }
         let parsed = Self.parseRoundTimesCSV(roundTimesDraft)
+        let changed = parsed != roundTimes
         roundTimesError = nil
         roundTimes = parsed
         roundTimesDraft = parsed.joined(separator: ", ")
+        if changed && !unittest {
+            setAutonomy(["--round-times", parsed.isEmpty ? "off" : parsed.joined(separator: ","), "--tz", TimeZone.current.identifier])
+        }
     }
     func commitAlwaysInterrupt() {
         let parsed = Self.parseAlwaysInterruptCSV(alwaysInterruptDraft)

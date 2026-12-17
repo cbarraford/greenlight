@@ -247,7 +247,7 @@ def _ask_model(f, acts, key, raw, sha=None):
 def _acted_before(row, recs):
     """Greenlight already answered one itself at this commit and step: the next is yours."""
     sha, step = (row.get("mr") or {}).get("sha"), (row.get("next") or {}).get("step")
-    return any(r.get("acts") and r.get("answer_via") == "auto" and r.get("worktree_id") == row.get("id") and r.get("step") == step
+    return any(r.get("acts") and r.get("answer_via") in ("auto", "deadline") and r.get("worktree_id") == row.get("id") and r.get("step") == step
                and (r.get("sha") == sha if sha else r["ts"] > time.time() - CACHE_SECS) for r in recs)
 
 
@@ -620,12 +620,224 @@ def _say_back(rec, row, act, why, fresh=False):
                            ask=True, reuse=rec, dedupe=False)
 
 
-def run_answers(rows):
-    """Carry out each answered question's action, once: claimed on its record before anything runs. One that couldn't be done
-    is asked again with the reason."""
+def _deadline_first(rec):
+    """(choice_text, first_act) for a deadline record, or (None, None) when it has no valid first option."""
+    acts = rec.get("acts")
+    if isinstance(acts, list) and acts and isinstance(acts[0], dict):
+        shown = rec.get("shown") or []
+        label = shown[0] if shown and isinstance(shown[0], str) else acts[0].get("label")
+        return (label.strip(), acts[0]) if isinstance(label, str) and label.strip() else (None, None)
+    opts = rec.get("options") or []
+    return (opts[0].strip(), None) if opts and isinstance(opts[0], str) and opts[0].strip() else (None, None)
+
+
+def _deadline_stale(rec, row):
+    """Whether a workspace moved off the PR head, goal, or lifecycle step recorded on a deadline notice."""
+    mr = row.get("mr") or {}
+    if (rec.get("sha"), rec.get("goal")) != (mr.get("sha"), row.get("goal")):
+        return True
+    step = (row.get("next") or {}).get("step")
+    return bool(rec.get("step") and step and rec["step"] != step)
+
+
+def _record_text(rec):
+    opts = rec.get("shown") if rec.get("acts") else rec.get("options")
+    return rec["question"] + (f"\nOptions: {' | '.join(opts)}" if opts else "")
+
+
+def _record_ws(rec):
+    if rec.get("workspaces"):
+        return [w["workspace"] for w in rec["workspaces"] if isinstance(w, dict) and w.get("workspace")]
+    return [rec["workspace"]] if rec.get("workspace") else []
+
+
+def _close_stale_deadline(rec, now_ts):
+    import greenlight  # noqa: PLC0415
+    with decisions.book() as book:
+        mine = next((r for r in book if r["id"] == rec["id"] and decisions.is_open(r)), None)
+        if not mine:
+            return
+        mine["closed"] = "resolved: stale at deadline"
+        mine["closed_ts"] = int(now_ts)
+    if rec.get("key"):
+        with contextlib.suppress(Exception):
+            greenlight.resolve(rec["key"], "stale at deadline")
+
+
+def _settle_deadline(rec, choice_text, slug, deadline, now_ts):
+    """Atomically settle an open deadline record with answer_via='deadline', audit it, and notify the outbox."""
+    import autonomy  # noqa: PLC0415
+    import diag  # noqa: PLC0415
+    import greenlight  # noqa: PLC0415
+    entry, settled = None, None
+    try:
+        with decisions.book() as book:
+            mine = next((r for r in book if r["id"] == rec["id"] and decisions.is_open(r)), None)
+            if not mine:
+                return None, None
+            decisions.settle(mine, choice_text, "deadline")
+            full_text, ws_names = _record_text(mine), _record_ws(mine)
+            entry = autonomy.audit({
+                "act": "deadline", "record": mine["id"], "kind": slug, "choice": choice_text,
+                "prob": 1.0, "provider": "deadline", "deadline_at": deadline["at"],
+                "deadline_label": deadline.get("label") or "", "text": full_text,
+                "key": mine.get("key"), "ws": ws_names,
+            } | ({"raw": mine["raw"]} if mine.get("raw") else {}))
+            settled = dict(mine)
+    except Exception:
+        if entry:
+            autonomy.amend_audit(entry["id"], cancelled=int(now_ts))
+        raise
+    ws_names = _record_ws(settled)
+    full_text = _record_text(settled)
+    pk = greenlight._outbox_kind(slug, settled.get("key"), ws_names, full_text, decisions, resolved=slug)
+    greenlight.outbox({
+        "record": settled["id"], "text": full_text,
+        **({"key": settled["key"]} if settled.get("key") else {}),
+        **({"ws": ws_names} if ws_names else {}),
+        "delivery": "desk", "ping_kind": pk, "kind": slug,
+        "auto": {"id": entry["id"], "choice": choice_text, "via": "deadline"},
+    })
+    diag.event("deadline", ping_kind=pk, did="fired", ws_h=diag.h(settled.get("workspace") or settled.get("worktree_id")))
+    return settled, entry
+
+
+def fire_deadlines(rows, now=None):
+    """Settle every open, due, still-opted-in deadline notice with its first option (`answer_via: 'deadline'`)."""
+    import autonomy  # noqa: PLC0415
+    now_ts = time.time() if now is None else float(now)
+    by = {r["id"]: r for r in rows}
+    opted = set(autonomy.settings().get("deadline") or ())
+    fired: list[tuple[dict, dict | None]] = []
+    for rec in decisions.load():
+        dl = rec.get("deadline")
+        if (not decisions.is_open(rec) or not isinstance(dl, dict)
+                or isinstance(dl.get("at"), bool) or not isinstance(dl.get("at"), int | float) or now_ts < dl["at"]):
+            continue
+        slug = decisions.slug(rec.get("kind") or "")
+        if not autonomy.deadline_eligible(slug) or slug not in opted:
+            continue
+        choice_text, first_act = _deadline_first(rec)
+        if not choice_text or not autonomy.deadline_option_allowed(choice_text, rec.get("question") or "", first_act=first_act, raw=rec.get("raw") or ""):
+            continue
+        row = by.get(rec["worktree_id"]) if rec.get("worktree_id") else None
+        if rec.get("worktree_id"):
+            if not row or row.get("_stale_forge"):
+                continue
+            if _deadline_stale(rec, row):
+                _close_stale_deadline(rec, now_ts)
+                continue
+        settled, _entry = _settle_deadline(rec, choice_text, slug, dl, now_ts)
+        if settled:
+            fired.append((settled, row))
+    return fired
+
+
+def _claim_plain_deadline(rec_id, now_ts):
+    with decisions.book() as book:
+        mine = next((r for r in book if r["id"] == rec_id and not r.get("did")), None)
+        if not mine:
+            return False
+        mine.update(did="done", did_at=int(now_ts))
+    return True
+
+
+def _do_plain_deadline(rec, row, choice_text, now_ts):
+    """Carry out a settled plain (or o0/leave) deadline answer when Greenlight owns its mechanical action."""
+    import autonomy  # noqa: PLC0415
     import dash  # noqa: PLC0415
-    import fullsend  # noqa: PLC0415
+    import greenlight  # noqa: PLC0415
     import ws_state  # noqa: PLC0415
+    label = (row or {}).get("name") or rec.get("workspace") or rec.get("kind") or "deadline"
+    act = chosen(rec)
+    if autonomy.NOOP_RE.fullmatch(choice_text) or (act and act.get("id") == "leave"):
+        if _claim_plain_deadline(rec["id"], now_ts) and row and row.get("card"):
+            ws_state.record_activity(row["card"], f"Deadline default: {choice_text}", kind="decided", step=(row.get("next") or {}).get("step") or "", ok=True)
+        return f"{label}: {choice_text} (deadline)"
+    step = (row.get("next") or {}).get("step") if row else None
+    low = autonomy.norm(choice_text)
+    if row and not row.get("_stale_forge") and step == "ready" and low == "mark ready" and row.get("path"):
+        if not _claim_plain_deadline(rec["id"], now_ts):
+            return None
+        res = dash.tree_ready(row["path"])
+        if res.get("error"):
+            with decisions.book() as book:
+                next(r for r in book if r["id"] == rec["id"])["did"] = "failed"
+            return f"deadline failed on {row['name']}: {_line(res['error'], 120)}"
+        row["next"] = {**row["next"], "owner": "working", "action": "marked ready (deadline default)", "cmd": None}
+        dash.poke_streams()
+        if row.get("card"):
+            ws_state.record_activity(row["card"], f"Deadline default: {choice_text}", kind="decided", step=step, ok=True)
+        return f"{row['name']}: {choice_text} (deadline)"
+    if row and not row.get("_stale_forge") and step == "milestone" and low == "use latest release" and (row.get("next") or {}).get("cmd"):
+        if not _claim_plain_deadline(rec["id"], now_ts):
+            return None
+        try:
+            greenlight.run(row["next"]["cmd"], timeout=90)
+        except Exception as e:  # noqa: BLE001
+            with decisions.book() as book:
+                next(r for r in book if r["id"] == rec["id"])["did"] = "failed"
+            return f"deadline failed on {row['name']}: {_line(e, 120)}"
+        row["next"] = {**row["next"], "owner": "working", "action": "set milestone (deadline default)", "cmd": None}
+        dash.poke_streams()
+        if row.get("card"):
+            ws_state.record_activity(row["card"], f"Deadline default: {choice_text}", kind="decided", step=step, ok=True)
+        return f"{row['name']}: {choice_text} (deadline)"
+    return f"{label}: {choice_text} (deadline)"
+
+
+def _run_one_answer(rec, row, act, now_ts):
+    """Claim and carry out one composed answer record, returning its summary line or None."""
+    import dash  # noqa: PLC0415
+    import ws_state  # noqa: PLC0415
+    via = rec.get("answer_via")
+    mr, late = row.get("mr") or {}, now_ts - (rec.get("answered") or 0) > LATE_SECS
+    stale = late or (rec.get("sha"), rec.get("goal")) != (mr.get("sha"), row.get("goal"))
+    # a loop breaker's answer is about the step that looped: a step that moved on (CI went green on the same commit) makes it stale
+    if rec.get("loop_breaker"):
+        stale = stale or rec.get("branch") != row.get("branch") or bool(rec.get("step") and rec["step"] != (row.get("next") or {}).get("step"))
+    with decisions.book() as book:
+        mine = next((r for r in book if r["id"] == rec["id"] and not r.get("did")), None)
+        if mine:  # before anything runs: a crash here loses the answer, never runs it twice
+            # A crash may follow a successful launch. Leave the claim unconfirmed permanently in that case:
+            # never replay it and never grant a fresh dispatch budget without a confirmed intervention.
+            claimed = "unconfirmed" if rec.get("loop_breaker") else "done"
+            mine.update(did="stale" if stale else claimed, did_at=int(now_ts))
+    if mine and stale and not late:  # it moved between your answer and this tick: you hear why, and answer for where it is now
+        _say_back(rec, row, act, "its PR or goal changed since you were asked", fresh=True)
+    if not mine or stale:
+        return None
+    who = "fullsend" if via == "auto" else "deadline" if via == "deadline" else "user"
+    try:
+        _do(row, act, who, rec.get("loop_snapshot", {}) if rec.get("loop_breaker") else None)
+    except StaleAnswer as e:  # it moved after the check above: stale, as if the check had seen it
+        with decisions.book() as book:
+            next(r for r in book if r["id"] == rec["id"])["did"] = "stale"
+        _say_back(rec, row, act, str(e), fresh=True)
+        return None
+    except Exception as e:  # noqa: BLE001 - the reason goes back to the user with the question
+        with decisions.book() as book:
+            next(r for r in book if r["id"] == rec["id"])["did"] = "failed"
+        _say_back(rec, row, act, _line(e, 200))
+        return f"answer failed on {row['name']}: {_line(e, 120)}"
+    if rec.get("loop_breaker"):
+        with decisions.book() as book:
+            next(r for r in book if r["id"] == rec["id"])["did"] = "done"
+    dash.poke_streams()  # the frame that shows its agent taking it now, not up to 5 s on
+    actor = "Chief" if via == "auto" else "Deadline default" if via == "deadline" else "You"
+    if row.get("card"):
+        ws_state.record_activity(row["card"], f"{actor} chose: {act['label']}", kind="decided", step=row["next"]["step"],
+                                 detail=act.get("does") or "", ok=True)
+    return f"{row['name']}: {act['label']}" + (" (deadline)" if via == "deadline" else "")
+
+
+def run_answers(rows, now=None):
+    """Carry out each answered question's action, once: claimed on its record before anything runs. Due deadline defaults
+    fire first (`answer_via: 'deadline'`). One that couldn't be done is asked again with the reason."""
+    import fullsend  # noqa: PLC0415
+    now_ts = time.time() if now is None else float(now)
+    fired = fire_deadlines(rows, now=now_ts)
+    fired_plain = {m["id"]: (m, r) for m, r in fired}
     by, done = {r["id"]: r for r in rows}, []
     for rec in (recs := decisions.load()):
         act, row = chosen(rec), by.get(rec.get("worktree_id"))
@@ -633,43 +845,13 @@ def run_answers(rows):
             if act["id"] != "park":  # parked: nothing runs, so nothing finishes to ask again after
                 _ask_again(rec, row, recs)
             continue
-        if not act or act["id"] not in OWN or rec.get("did") or not row or not (fullsend.is_member(row) or rec.get("loop_breaker")) or row.get("_stale_forge"):
+        via = rec.get("answer_via")
+        if not act or act["id"] not in OWN or rec.get("did") or not row or not (fullsend.is_member(row) or rec.get("loop_breaker") or via == "deadline") or row.get("_stale_forge"):
             continue
-        mr, late = row.get("mr") or {}, time.time() - (rec.get("answered") or 0) > LATE_SECS
-        stale = late or (rec.get("sha"), rec.get("goal")) != (mr.get("sha"), row.get("goal"))
-        # a loop breaker's answer is about the step that looped: a step that moved on (CI went green on the same commit) makes it stale
-        if rec.get("loop_breaker"):
-            stale = stale or rec.get("branch") != row.get("branch") or bool(rec.get("step") and rec["step"] != (row.get("next") or {}).get("step"))
-        with decisions.book() as book:
-            mine = next((r for r in book if r["id"] == rec["id"] and not r.get("did")), None)
-            if mine:  # before anything runs: a crash here loses the answer, never runs it twice
-                # A crash may follow a successful launch. Leave the claim unconfirmed permanently in that case:
-                # never replay it and never grant a fresh dispatch budget without a confirmed intervention.
-                claimed = "unconfirmed" if rec.get("loop_breaker") else "done"
-                mine.update(did="stale" if stale else claimed, did_at=int(time.time()))
-        if mine and stale and not late:  # it moved between your answer and this tick: you hear why, and answer for where it is now
-            _say_back(rec, row, act, "its PR or goal changed since you were asked", fresh=True)
-        if not mine or stale:
-            continue
-        auto = rec.get("answer_via") == "auto"
-        try:
-            _do(row, act, "fullsend" if auto else "user", rec.get("loop_snapshot", {}) if rec.get("loop_breaker") else None)
-        except StaleAnswer as e:  # it moved after the check above: stale, as if the check had seen it
-            with decisions.book() as book:
-                next(r for r in book if r["id"] == rec["id"])["did"] = "stale"
-            _say_back(rec, row, act, str(e), fresh=True)
-            continue
-        except Exception as e:  # noqa: BLE001 - the reason goes back to the user with the question
-            with decisions.book() as book:
-                next(r for r in book if r["id"] == rec["id"])["did"] = "failed"
-            _say_back(rec, row, act, _line(e, 200))
-            done.append(f"answer failed on {row['name']}: {_line(e, 120)}")
-            continue
-        if rec.get("loop_breaker"):
-            with decisions.book() as book:
-                next(r for r in book if r["id"] == rec["id"])["did"] = "done"
-        dash.poke_streams()  # the frame that shows its agent taking it now, not up to 5 s on
-        ws_state.record_activity(row["card"], f"{'Chief' if auto else 'You'} chose: {act['label']}", kind="decided", step=row["next"]["step"],
-                                 detail=act.get("does") or "", ok=True)
-        done.append(f"{row['name']}: {act['label']}")
+        fired_plain.pop(rec["id"], None)
+        if msg := _run_one_answer(rec, row, act, now_ts):
+            done.append(msg)
+    for mine, row in fired_plain.values():
+        if msg := _do_plain_deadline(mine, row, mine["answer"], now_ts):
+            done.append(msg)
     return done

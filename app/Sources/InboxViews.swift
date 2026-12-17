@@ -72,14 +72,16 @@ struct Inbox: View {
                     ForEach(Array(done)) { q in
                         HStack(spacing: DS.Space.s8) {
                             let dismissed = q.answer == "(dismissed)"
-                            Image(ds: q.auto != nil ? "sparkles" : dismissed ? "close" : "check", size: iconSize(DS.TypeRole.caption.size), medium: true)
+                            let isDeadline = q.answer?.hasPrefix("Deadline: ") == true
+                            let canUndo = q.auto != nil && (!isDeadline || Date().timeIntervalSince(q.ts) <= 86400)
+                            Image(ds: isDeadline ? "waiting" : q.auto != nil ? "sparkles" : dismissed ? "close" : "check", size: iconSize(DS.TypeRole.caption.size), medium: true)
                                 .foregroundColor(q.auto != nil ? accent : dismissed ? dim : StatusInk.done).frame(width: 12)
                             Text(q.title(c.name)).foregroundColor(sub).lineLimit(1).frame(width: 92, alignment: .leading)
                             Text(dismissed ? "Dismissed" : q.answer ?? "").foregroundColor(dim).lineLimit(1).help(q.text)
                             Spacer(minLength: DS.Space.s8)
-                            if q.auto != nil {
+                            if canUndo {
                                 Button("Ask again") { c.undoAuto(q) }.buttonStyle(.plain).foregroundColor(accent)
-                                    .help("Greenlight will ask again. This does not reverse an action already taken.")
+                                    .help(isDeadline ? "Re-opens the question (available within 24 h)." : "Greenlight will ask again. This does not reverse an action already taken.")
                             }
                         }.font(sys(size: DS.TypeRole.label.size))
                     }
@@ -159,7 +161,8 @@ struct InboxLine: View {
                 Text(q.title(c.name)).font(sys(size: DS.TypeRole.label.size, weight: .semibold)).lineLimit(1).frame(width: 92, alignment: .leading)
                 Text(q.label.1).font(sys(size: DS.TypeRole.label.size)).foregroundColor(sub).lineLimit(1)
                 Spacer(minLength: DS.Space.s4)
-                Text(ago(q.ts)).font(sys(size: DS.TypeRole.caption.size)).foregroundColor(dim)
+                Text(q.deadline.map { "\($0.label) · \(deadlineCountdown($0.at))" } ?? ago(q.ts))
+                    .font(sys(size: DS.TypeRole.caption.size)).monospacedDigit().foregroundColor(dim)
             }.padding(.horizontal, DS.Space.s16).frame(height: 32).background(hover.on ? surface : .clear).contentShape(Rectangle())
         }.buttonStyle(.plain).onHover { hover.on = $0 }.accessibilityLabel("\(q.title(c.name)): \(q.label.1)").accessibilityHint("Opens the question")
     }
@@ -178,7 +181,8 @@ struct QuestionRow: View {
                 Text(q.title(c.name)).font(sys(size: DS.TypeRole.label.size, weight: .semibold)).lineLimit(1)
                 if let mr { Text(mr).font(sys(size: DS.TypeRole.label.size)).foregroundColor(sub) }
                 Spacer(minLength: 0)
-                Text(ago(q.ts)).font(sys(size: DS.TypeRole.caption.size)).foregroundColor(dim)
+                Text(q.deadline.map { "\($0.label) · \(deadlineCountdown($0.at))" } ?? ago(q.ts))
+                    .font(sys(size: DS.TypeRole.caption.size)).monospacedDigit().foregroundColor(dim)
             }
             Text(md(said)).font(chatFace(size: DS.TypeRole.body.size)).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
             let chips = Group {  // equal weight, unless autonomy.py's past answers make one likely (tier 2): that one is preselected
@@ -206,6 +210,13 @@ struct QuestionRow: View {
                     }.buttonStyle(.plain).accessibilityLabel("Send reply")
                 }.padding(.leading, DS.Space.s12).padding(.trailing, 2).padding(.vertical, 2)
                     .background(RoundedRectangle(cornerRadius: DS.Radius.sm).fill(bg)).overlay(RoundedRectangle(cornerRadius: DS.Radius.sm).stroke(accent))
+            }
+            if let dl = q.deadline {
+                HStack(spacing: DS.Space.s4) {
+                    Image(ds: "waiting", size: 12)
+                    Text("I’ll do “\(dl.choice)” at \(dl.label) (\(deadlineCountdown(dl.at))) unless you say otherwise.")
+                        .monospacedDigit().lineLimit(2)
+                }.font(sys(size: DS.TypeRole.caption.size)).foregroundColor(sub)
             }
             HStack(spacing: DS.Space.s4) {
                 if let s = q.suggest {
@@ -249,16 +260,33 @@ struct AutonomyActRow: View {
     let a: AutonomyReport.Act, title: String, fg: Color, dim: Color, undo: () -> Void
     var body: some View {
         let said = a.text.map { String(splitOptions($0).0.prefix(120)) } ?? ""
+        let isDeadline = a.act == "deadline"
+        let expired = isDeadline && Date().timeIntervalSince1970 - a.ts > 24 * 3600
+        let detail = isDeadline
+            ? "\(ago(Date(timeIntervalSince1970: a.ts))) · Deadline default · \(said)"
+            : "\(ago(Date(timeIntervalSince1970: a.ts))) · \(Int(((a.prob ?? 0) * 100).rounded()))% sure · \(said)"
         HStack(alignment: .firstTextBaseline, spacing: DS.Space.s12) {
             VStack(alignment: .leading, spacing: 2) {
                 Text("\(a.choice) · \(title)").font(sys(size: DS.TypeRole.body.size, weight: .medium)).foregroundColor(fg)
-                Text("\(ago(Date(timeIntervalSince1970: a.ts))) · \(Int((a.prob * 100).rounded()))% sure · \(said)")
+                Text(detail)
                     .font(sys(size: DS.TypeRole.label.size)).foregroundColor(dim).fixedSize(horizontal: false, vertical: true)
             }.frame(minWidth: 0, maxWidth: .infinity, alignment: .leading).padding(.trailing, DS.Space.s12)
             if a.undone != nil { Text("Asked again").font(sys(size: DS.TypeRole.caption.size)).foregroundColor(dim) }
-            else { Button("Ask me again", action: undo).help("Asks you again; it does not reverse an action already taken") }
+            else if expired { Text("Undo expired").font(sys(size: DS.TypeRole.caption.size)).foregroundColor(dim) }
+            else { Button("Ask me again", action: undo).help(isDeadline ? "Re-opens the question (available within 24 h)" : "Asks you again; it does not reverse an action already taken") }
         }.padding(.horizontal, DS.Space.s16).padding(.vertical, 10)
     }
+}
+
+/// Relative countdown string for a deadline epoch timestamp (e.g. "in 2h 15m", "in 4m", "due now").
+func deadlineCountdown(_ at: Double, now: Date = Date()) -> String {
+    let diff = max(0, Int((at - now.timeIntervalSince1970).rounded()))
+    if diff == 0 { return "due now" }
+    if diff < 60 { return "in <1m" }
+    let mins = (diff + 59) / 60
+    if mins < 60 { return "in \(mins)m" }
+    let hrs = mins / 60, rem = mins % 60
+    return rem == 0 ? "in \(hrs)h" : "in \(hrs)h \(rem)m"
 }
 
 /// The badge under a preselected chip: "Likely: keep · you picked it 6 of 7 times (86%)".

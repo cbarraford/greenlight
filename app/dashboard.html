@@ -1128,6 +1128,9 @@ pre.dqx{font:var(--ds-type-code);padding:var(--sp-2);border-radius:var(--r-1);ba
 .dqa .btn.danger{background:var(--red);color:var(--on-red)} .dqa .btn.danger:hover:not(:disabled){background:var(--red)}
 .dqmode{flex-shrink:0}
 .dqdraft{flex-shrink:0;max-width:34%;padding:0 var(--sp-2);height:20px;display:inline-flex;align-items:center;border-radius:var(--r-1);background:var(--fill-hover);color:var(--text2);font:var(--ds-type-caption);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dqdl{flex-shrink:0;max-width:44%;padding:var(--sp-0) var(--sp-2);display:inline-flex;align-items:center;gap:var(--sp-1);border-radius:var(--r-1);background:var(--fill-hover);color:var(--text2);font:var(--ds-type-caption);font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dqdl>svg{flex-shrink:0}
+.dqn.dl{font-variant-numeric:tabular-nums}
 .dqrow.dqsel .dqh{height:auto;min-height:32px;padding:var(--sp-1) 0}
 .dqrow.dqsel .dqt{white-space:normal;overflow-wrap:anywhere}  /* the selected question in full: two that differ only at the end stay apart before ↵ */
 .dqroll{margin:var(--sp-2) var(--sp-2) var(--sp-1);padding:var(--sp-2) var(--sp-3);border-radius:var(--r-1);background:var(--fill);font:var(--ds-type-caption);color:var(--text3);font-variant-numeric:tabular-nums}
@@ -7185,14 +7188,27 @@ function dqPings(){
   // board pings stay on the workspace card/hex only (covers both mc.decisions and the ui.bell.asked fallback)
   return list.filter(q => q && q.delivery !== "board" && dqPingInView(q));
 }
+function dqCountdown(at, nowSec = Date.now() / 1000){
+  const diff = Math.max(0, Math.round(num(at) - nowSec));
+  if (diff === 0) return "due now";
+  if (diff < 60) return "in <1m";
+  const mins = Math.ceil(diff / 60);
+  if (mins < 60) return `in ${mins}m`;
+  const hrs = Math.floor(mins / 60), rem = mins % 60;
+  return rem ? `in ${hrs}h ${rem}m` : `in ${hrs}h`;
+}
+const dqDeadlineNote = (dl, nowSec) => `I’ll do “${dl.choice}” at ${dl.label} (${dqCountdown(dl.at, nowSec)}) unless you say otherwise.`;
 function dqPingItem(q){
   const opts = arr(q.options).map(String), info = q.ping !== false && !opts.length, ws = arr(q.ws), send = t => { dqSendStart(q.id); ansPost({...q, ws}, t) };
   const sug = q.suggest && typeof q.suggest === "object" && q.suggest.choice ? q.suggest : null;
+  const rawDl = q.deadline && typeof q.deadline === "object" ? q.deadline : null;
+  const dl = rawDl && num(rawDl.at) > 0 && rawDl.label && rawDl.choice ? {at: num(rawDl.at), label: String(rawDl.label), choice: String(rawDl.choice)} : null;
   const noteText = sug ? (sug.count ? `Suggested: ${sug.choice} (${sug.agree}/${sug.count} before)` : `Suggested: ${sug.choice}`) : null;
-  return {key: "q:" + q.id, sig: q.id, tier: info ? "info" : "ask", kind: String(q.kind || "").toLowerCase(), wsAll: ws.map(String), asker: q, glyph: info ? "info" : "needs-fill", tone: info ? null : "--orange",
+  return {key: "q:" + q.id, sig: q.id, tier: info ? "info" : "ask", kind: String(q.kind || "").toLowerCase(), wsAll: ws.map(String), asker: q,
+    glyph: dl ? "waiting" : info ? "info" : "needs-fill", tone: info ? null : "--orange", deadline: dl,
     title: dqLine(q.text), text: String(q.text || "").trim().split("\n").slice(1).join("\n").trim(), meta: ws.length ? ws.join(", ") : "Greenlight", ts: num(q.ts), ...dqWs(ws[0], q),
     note: noteText,
-    actions: [...opts.map(o => ({label: o, suggested: !!(sug && sug.choice === o), run: () => send(o)})), ...(info ? [{label: "Dismiss", run: () => post({cmd: "answerPing", id: q.id, text: "-", dismiss: true})}] : [])],
+    actions: [...opts.map((o, i) => ({label: o, suggested: !!(sug && sug.choice === o), deadline: !!(dl && i === 0), detail: dl && i === 0 ? `Default at ${dl.label} unless you say otherwise` : null, run: () => send(o)})), ...(info ? [{label: "Dismiss", run: () => post({cmd: "answerPing", id: q.id, text: "-", dismiss: true})}] : [])],
     reply: send};
 }
 function dqApprovalItem(a){
@@ -7449,8 +7465,10 @@ function dqRow(it, on, inRound){
   const armed = on && ui.dq.armed && ui.dq.armed.key === it.key ? ui.dq.armed.i : -1;
   const draftIdx = inRound ? dqDraftIndex(it) : -1, draftAct = draftIdx >= 0 ? it.actions[draftIdx] : null;
   const glyph = h("span", {class: "dqg", style: it.tone ? `color:${ink(it.tone)}` : null}, icon(it.glyph, 12, ""));
+  const dlTag = it.deadline ? h("span", {class: "dqdl", "data-dl-at": String(it.deadline.at), "data-dl-label": it.deadline.label, title: dqDeadlineNote(it.deadline)},
+    icon("waiting", 12, ""), h("span", {class: "dqdlt"}, `${it.deadline.label} · ${dqCountdown(it.deadline.at)}`)) : null;
   const draftTag = draftAct && !on ? h("span", {class: "dqdraft", title: "Drafted answer (Enter to accept)"}, `↵ ${draftAct.label}`) : null;  // selected: its button and note say it
-  const head = h("div", {class: "dqh"}, glyph, h("span", {class: "dqt", title: on ? null : it.title || null}, it.title || "(no text)"), draftTag, h("span", {class: "dqm"}, it.meta));
+  const head = h("div", {class: "dqh"}, glyph, h("span", {class: "dqt", title: on ? null : it.title || null}, it.title || "(no text)"), dlTag || draftTag, h("span", {class: "dqm"}, it.meta));
   const attrs = {id: on ? "dq-active" : null, class: "dqrow" + (on ? " dqsel" : "") + (it.tone && !it.sending ? "" : " quiet"), role: "option", "aria-busy": it.sending ? "true" : null, "aria-selected": String(on), tabindex: on ? "0" : "-1", "data-key": it.key,
     onclick: e => { if (on || e.target.closest("button,input,textarea")) return; ui.dq.sel = it.key; ui.dq.armed = null; ui.dq.reply = false; syncQueue(); dqFocus() }};
   if (!on) return h("div", attrs, head);
@@ -7458,14 +7476,18 @@ function dqRow(it, on, inRound){
   const acts = shown.map(i => {
     const a = it.actions[i], isDraft = inRound && i === draftIdx;
     return h("button", {type: "button", class: "btn sm" + (armed === i ? " danger" : isDraft ? " draft" : a.suggested ? " sug" : ""), disabled: a.disabled || null, title: a.detail || null,
-      "aria-label": a.suggested ? `${a.label}, suggested` : isDraft ? `${a.label}, drafted` : null, "data-i": String(i), "data-draft": isDraft ? "true" : null, onclick: () => dqPick(i)},
+      "aria-label": a.suggested ? `${a.label}, suggested` : isDraft ? `${a.label}, drafted` : a.deadline ? `${a.label}, default at ${it.deadline.label}` : null,
+      "data-i": String(i), "data-draft": isDraft ? "true" : null, "data-deadline": a.deadline ? "true" : null, onclick: () => dqPick(i)},
       i < 9 ? KBD(String(i + 1)) : null, a.suggested && armed !== i ? icon("sparkles", 12, "") : null, h("span", {class: "dql"}, armed === i ? `Confirm ${a.label}` : a.label + (a.danger ? "…" : "")), isDraft && armed !== i ? KBD("↵") : null);
   });
   const armedA = armed >= 0 && it.actions[armed];
   const noteText = it.note || (inRound && draftAct ? `Draft: ${draftAct.label} · Enter to accept` : null);
+  const dlLine = it.deadline ? h("p", {class: "dqn dl", "data-dl-at": String(it.deadline.at), "data-dl-label": it.deadline.label, "data-dl-choice": it.deadline.choice},
+    dqDeadlineNote(it.deadline)) : null;
   return h("div", attrs, head,
     h("div", {class: "dqb"},
       it.text && it.text !== it.title ? h(it.code ? "pre" : "p", {class: "dqx"}, it.text.length > 1600 ? it.text.slice(0, 1599) + "…" : it.text) : null,
+      dlLine,
       noteText ? h("p", {class: "dqn"}, noteText) : null,
       it.loading ? h("p", {class: "dqn"}, "Finding the answers…") : null,
       acts.length ? h("div", {class: "dqa", role: "group", "aria-label": "Choices"}, acts) : null,
@@ -7522,14 +7544,28 @@ function queueEl(){
           snzN ? h("button", {type: "button", class: "lnk", title: "Show snoozed items again", onclick: dqUnsnooze}, `${snzN} snoozed`) : null,
           h("button", {type: "button", class: "lnk", onclick: () => { dqClose(); post({cmd: "inbox"}) }}, "All questions…")))));
 }
+function dqTickDeadlines(){
+  const root = document.getElementById("dq");
+  if (!root || !ui.dq.open) { clearInterval(ui.dqDlTimer); ui.dqDlTimer = null; return }
+  const nowSec = Date.now() / 1000;
+  for (const el of root.querySelectorAll(".dqdl[data-dl-at]")) {
+    const t = el.querySelector(".dqdlt");
+    if (t) t.textContent = `${el.dataset.dlLabel} · ${dqCountdown(el.dataset.dlAt, nowSec)}`;
+  }
+  for (const el of root.querySelectorAll(".dqn.dl[data-dl-at]")) {
+    el.textContent = dqDeadlineNote({at: num(el.dataset.dlAt), label: el.dataset.dlLabel, choice: el.dataset.dlChoice}, nowSec);
+  }
+}
 function syncQueue(){
   const old = document.querySelector("body > .dqbg");
-  if (!ui.dq.open) { if (old) old.remove(); return }
+  if (!ui.dq.open) { clearInterval(ui.dqDlTimer); ui.dqDlTimer = null; if (old) old.remove(); return }
   dqRoundSettle();
   const ae = document.activeElement, typing = ae && ae.id === "dq-reply", sel = typing && [ae.selectionStart, ae.selectionEnd];
   const list = old && old.querySelector(".dqlist"), top = list ? list.scrollTop : 0;
   const fresh = queueEl();
   if (old) { fresh.querySelector(".dqp").style.animation = "none"; old.replaceWith(fresh) } else document.body.append(fresh);
+  if (fresh.querySelector("[data-dl-at]")) { if (!ui.dqDlTimer) ui.dqDlTimer = setInterval(dqTickDeadlines, 15000) }
+  else { clearInterval(ui.dqDlTimer); ui.dqDlTimer = null }
   const nl = fresh.querySelector(".dqlist"); if (nl) nl.scrollTop = top;
   const s = fresh.querySelector(".dqsel"); if (s && s.scrollIntoView) s.scrollIntoView({block: "nearest"});
   const selKey = s && s.dataset.key;

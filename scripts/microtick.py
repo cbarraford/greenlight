@@ -53,7 +53,7 @@ HERE = Path(__file__).resolve().parent
 DEFAULTS: dict[str, Any] = {"local": False, "debounce": 8, "max_wait": 60, "cooldown": 30, "retry": 10, "timeout": 900, "settle": 120,
                            "lock_wait": 600}
 REASONS = frozenset({"pane_done", "pane_waiting", "pane_exit", "ci", "mr", "review", "comment", "verify", "manual", "step",
-                     "stale", "agent_done", "agent_waiting", "answer", "auto_answer", "full_send", "recheck"})
+                     "stale", "agent_done", "agent_waiting", "answer", "auto_answer", "deadline", "full_send", "recheck"})
 CHAINED = frozenset({"step", "stale", "auto_answer", "recheck"})  # greenlight's own re-queues are bounded
 CHAIN_MAX = 6  # CHAINED: a step that went through (or went stale, or greenlight answered itself) queues the next; this many in
                # a row, then a real trigger must come
