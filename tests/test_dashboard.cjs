@@ -2576,6 +2576,158 @@ test("full send: the log's top edge drags to resize it, by pointer and keys, bou
     try { await p3.evaluate(s => mc.update(s), s); assert.ok(Math.abs((await geo(p3)).log - g0.log) <= 1, `a stored ${bad} broke the default`) } finally { await p3.close() }
   }
 });
+test("full send: dragging inside the top timeline scrubs with fixed duration, edge handles resize independently, and the log updates live and stays put on release (issue 692)", async page => {
+  const now = Math.floor(Date.now() / 1000), s = fsSnap(), p = s.pucks[2];
+  Object.assign(p, {steps: ["mr_open", "ci_green", "no_conflicts", "verified", "merge"], step: "ci_green", step_index: 1, full_send_since: now - 19 * 3600, activity: swimLog(now),
+    mr: {iid: 563, ref: "#563", title: "Helpers", web_url: "https://example.invalid/pr/563"}});
+  Object.assign(s.pucks[0], {full_send: true, full_send_since: now - 4 * 3600, activity: [{ts: now - 600, kind: "decided", summary: "Chief kept going"}]});
+  await resizeTo(page, 1300, 1000);
+  await page.evaluate(s => { ui.fsWin = null; ui.fsRanges = {}; mc.update(s); mc.paletteAction("view", "fullsend") }, s);
+  await page.click(".fsrow[data-fs='plan-c']");
+  const state = () => page.evaluate(() => {
+    const br = document.getElementById("fs-brush"), bl = document.getElementById("fs-brush-l"), bh = document.getElementById("fs-brush-r"), st = document.getElementById("fs-strip");
+    const r = e => e.getBoundingClientRect();
+    return {
+      w0: Number(br.dataset.w0), w1: Number(br.dataset.w1), r0: Number(br.dataset.r0), r1: Number(br.dataset.r1),
+      strip: r(st), br: r(br), bl: r(bl), bh: r(bh),
+      range: document.getElementById("fs-wrange")?.textContent || "",
+      wsum: document.getElementById("fs-wsum")?.textContent || "",
+      rows: document.querySelectorAll(".fslog .fse").length,
+      offs: document.querySelectorAll(".fsoff").length,
+      nowLines: document.querySelectorAll(".fslanes .fsnowl").length,
+      pressed: [...document.querySelectorAll(".fslh .seg button")].filter(b => b.getAttribute("aria-pressed") === "true").map(b => b.id),
+      scrubbing: document.body.classList.contains("fsscrub"),
+      resizing: document.body.classList.contains("fsedge"),
+    };
+  });
+  const s0 = await state();
+  assert.equal(await page.$eval("#fs-brush", e => getComputedStyle(e).cursor), "grab", "brush body should show grab cursor");
+  assert.equal(await page.$eval("#fs-brush-l", e => getComputedStyle(e).cursor), "ew-resize", "left handle should show ew-resize cursor");
+  assert.equal(await page.$eval("#fs-brush-r", e => getComputedStyle(e).cursor), "ew-resize", "right handle should show ew-resize cursor");
+  assert.deepEqual(s0.pressed, ["fsw-2h"], "starts on 2h 30m preset");
+  assert.match(s0.range, / to now$/);
+  assert.equal(s0.nowLines, 5, "live window shows the now line in all 5 lanes");
+  const dur0 = s0.w1 - s0.w0;
+  assert.ok(Math.abs(dur0 - 9000) < 5, `initial duration should be ~9000s (got ${dur0})`);
+
+  // 1. Scrubbing inside the selection moves earlier while preserving duration, updates live mid-drag, survives a refresh, and holds on release
+  const midX = s0.br.x + s0.br.width / 2, midY = s0.br.y + s0.br.height / 2;
+  await page.mouse.move(midX, midY); await page.mouse.down();
+  await page.mouse.move(midX - 180, midY, {steps: 6});
+  const scrubMid = await state();
+  assert.equal(scrubMid.scrubbing, true, "body should mark active scrub drag");
+  assert.ok(scrubMid.w0 < s0.w0 - 1000 && scrubMid.w1 < s0.w1 - 1000, "scrubbing left didn't move both ends earlier");
+  assert.ok(Math.abs((scrubMid.w1 - scrubMid.w0) - dur0) <= 2, `scrubbing changed duration (${dur0} → ${scrubMid.w1 - scrubMid.w0})`);
+  assert.doesNotMatch(scrubMid.range, / to now$/, "scrubbed range heading didn't update live off 'to now'");
+  assert.equal(scrubMid.nowLines, 0, "scrubbed earlier window shouldn't show the live now line");
+  assert.deepEqual(scrubMid.pressed, [], "custom range should clear preset aria-pressed");
+  assert.notEqual(scrubMid.wsum, s0.wsum, "window summary didn't update live while scrubbing");
+  assert.notEqual(scrubMid.rows, s0.rows, "activity log rows didn't update live while scrubbing");
+  // A live snapshot refresh arrives while dragging: the drag continues without losing position
+  await page.evaluate(s => mc.update({...s, ts: 21, pucks: s.pucks.map(x => ({...x, sig: x.sig + "s"}))}), s);
+  await page.mouse.move(midX - 240, midY, {steps: 4});
+  const scrubAfterRefresh = await state();
+  assert.ok(scrubAfterRefresh.w0 < scrubMid.w0 - 500, "a refresh mid-drag broke scrubbing");
+  assert.ok(Math.abs((scrubAfterRefresh.w1 - scrubAfterRefresh.w0) - dur0) <= 2, "duration drifted after mid-drag refresh");
+  // Drag far past the left edge: clamps to r0 while STILL preserving duration
+  await page.mouse.move(s0.strip.x - 200, midY, {steps: 4});
+  const scrubClamped = await state();
+  assert.ok(Math.abs(scrubClamped.w0 - scrubClamped.r0) <= 2, "clamping past left edge didn't stop at r0");
+  assert.ok(Math.abs((scrubClamped.w1 - scrubClamped.w0) - dur0) <= 2, "clamping at left edge shrank duration");
+  // Move back into the middle and release
+  await page.mouse.move(midX - 150, midY, {steps: 4});
+  const beforeUp = await state();
+  await page.mouse.up();
+  const afterUp = await state();
+  assert.equal(afterUp.scrubbing, false, "fsscrub class should clear on release");
+  assert.ok(Math.abs(afterUp.w0 - beforeUp.w0) <= 1 && Math.abs(afterUp.w1 - beforeUp.w1) <= 1, "selected range wasn't preserved on release");
+  await page.mouse.move(midX + 100, midY);  // moving after release changes nothing
+  const afterMove = await state();
+  assert.equal(afterMove.w0, afterUp.w0); assert.equal(afterMove.w1, afterUp.w1);
+  // A snapshot refresh after release preserves the custom range
+  await page.evaluate(s => mc.update({...s, ts: 22, pucks: s.pucks.map(x => ({...x, sig: x.sig + "p"}))}), s);
+  const afterPostRefresh = await state();
+  assert.ok(Math.abs(afterPostRefresh.w0 - afterUp.w0) <= 1 && Math.abs(afterPostRefresh.w1 - afterUp.w1) <= 1, "refresh after release lost custom range");
+
+  // 2. Resizing the left edge independently widens/narrows while keeping the right edge fixed
+  const leftBefore = await state();
+  const lx = leftBefore.bl.x + leftBefore.bl.width / 2, ly = leftBefore.bl.y + leftBefore.bl.height / 2;
+  await page.mouse.move(lx, ly); await page.mouse.down();
+  await page.mouse.move(lx - 140, ly, {steps: 5});
+  const leftWiden = await state();
+  assert.equal(leftWiden.resizing, true, "body should mark active edge resize");
+  assert.ok(leftWiden.w0 < leftBefore.w0 - 1000, "dragging left edge left didn't widen start earlier");
+  assert.ok(Math.abs(leftWiden.w1 - leftBefore.w1) <= 1, `left-edge resize moved right edge (${leftBefore.w1} → ${leftWiden.w1})`);
+  assert.ok(leftWiden.rows >= leftBefore.rows, "widening left edge didn't update log live");
+  // Dragging left edge far right narrows without crossing right edge
+  await page.mouse.move(leftBefore.bh.x + 120, ly, {steps: 5});
+  const leftNarrow = await state();
+  assert.ok(leftNarrow.w0 > leftBefore.w0 && leftNarrow.w0 < leftNarrow.w1, "left edge crossed or collapsed onto right edge");
+  assert.ok(Math.abs(leftNarrow.w1 - leftBefore.w1) <= 1, "narrowing left edge moved right edge");
+  await page.mouse.move(lx - 100, ly, {steps: 4});
+  const leftBeforeUp = await state();
+  await page.mouse.up();
+  const leftAfterUp = await state();
+  assert.equal(leftAfterUp.resizing, false);
+  assert.ok(Math.abs(leftAfterUp.w0 - leftBeforeUp.w0) <= 1 && Math.abs(leftAfterUp.w1 - leftBefore.w1) <= 1, "left-edge range wasn't kept on release");
+
+  // 3. Resizing the right edge independently widens/narrows while keeping the left edge fixed
+  const rightBefore = await state();
+  const rx = rightBefore.bh.x + rightBefore.bh.width / 2, ry = rightBefore.bh.y + rightBefore.bh.height / 2;
+  await page.mouse.move(rx, ry); await page.mouse.down();
+  await page.mouse.move(rx + 120, ry, {steps: 5});
+  const rightWiden = await state();
+  assert.equal(rightWiden.resizing, true);
+  assert.ok(rightWiden.w1 > rightBefore.w1 + 1000, "dragging right edge right didn't widen end later");
+  assert.ok(Math.abs(rightWiden.w0 - rightBefore.w0) <= 1, `right-edge resize moved left edge (${rightBefore.w0} → ${rightWiden.w0})`);
+  // Drag right edge all the way to the right end (now), then pull back left
+  await page.mouse.move(rightBefore.strip.x + rightBefore.strip.width + 60, ry, {steps: 4});
+  const rightAtNow = await state();
+  assert.match(rightAtNow.range, / to now$/, "dragging right edge to end didn't snap to now");
+  assert.equal(rightAtNow.nowLines, 5);
+  assert.ok(Math.abs(rightAtNow.w0 - rightBefore.w0) <= 1, "right edge to now moved left edge");
+  await page.mouse.move(rx - 60, ry, {steps: 5});
+  const rightNarrow = await state();
+  assert.ok(rightNarrow.w1 < rightBefore.w1 - 500, "dragging right edge left didn't narrow end earlier");
+  assert.ok(Math.abs(rightNarrow.w0 - rightBefore.w0) <= 1, "narrowing right edge moved left edge");
+  await page.mouse.up();
+  const rightAfterUp = await state();
+  assert.equal(rightAfterUp.resizing, false);
+  assert.ok(Math.abs(rightAfterUp.w0 - rightBefore.w0) <= 1 && Math.abs(rightAfterUp.w1 - rightNarrow.w1) <= 1, "right-edge range wasn't kept on release");
+
+  // 4. Keyboard arrows scrub and resize while keeping focus; workspace isolation; preset resets; narrow viewport has no overflow
+  await page.focus("#fs-brush"); await page.keyboard.press("ArrowRight");
+  const afterKeyMove = await state();
+  assert.equal(await page.evaluate(() => document.activeElement.id), "fs-brush", "ArrowRight on brush dropped focus");
+  assert.ok(afterKeyMove.w0 > rightAfterUp.w0 && Math.abs((afterKeyMove.w1 - afterKeyMove.w0) - (rightAfterUp.w1 - rightAfterUp.w0)) <= 2, "keyboard scrub didn't preserve duration");
+  await page.focus("#fs-brush-l"); await page.keyboard.press("ArrowLeft");
+  const afterKeyLeft = await state();
+  assert.equal(await page.evaluate(() => document.activeElement.id), "fs-brush-l");
+  assert.ok(afterKeyLeft.w0 < afterKeyMove.w0 && Math.abs(afterKeyLeft.w1 - afterKeyMove.w1) <= 1);
+  await page.focus("#fs-brush-r"); await page.keyboard.press("ArrowLeft");
+  const afterKeyRight = await state();
+  assert.equal(await page.evaluate(() => document.activeElement.id), "fs-brush-r");
+  assert.ok(afterKeyRight.w1 < afterKeyLeft.w1 && Math.abs(afterKeyRight.w0 - afterKeyLeft.w0) <= 1);
+
+  // Switching to another workspace doesn't leak plan-c's range, and returning keeps plan-c's range
+  await page.click(".fsrow[data-fs='plan-a']");
+  assert.deepEqual((await state()).pressed, ["fsw-2h"], "custom range leaked onto another workspace");
+  await page.click(".fsrow[data-fs='plan-c']");
+  const backOnC = await state();
+  assert.ok(Math.abs(backOnC.w0 - afterKeyRight.w0) <= 1 && Math.abs(backOnC.w1 - afterKeyRight.w1) <= 1, "returning to workspace lost its custom range");
+  // Clicking a preset clears the custom range; a clamped no-op scrub on All keeps All pressed
+  await page.click("#fsw-all");
+  const allState = await state();
+  assert.deepEqual(allState.pressed, ["fsw-all"], "clicking All preset didn't clear custom range");
+  assert.equal(await page.locator(".fslog .fse").count(), p.activity.length - 3);
+  await page.mouse.move(allState.br.x + allState.br.width / 2, allState.br.y + allState.br.height / 2);
+  await page.mouse.down(); await page.mouse.move(allState.br.x + allState.br.width / 2 - 40, allState.br.y + allState.br.height / 2, {steps: 3}); await page.mouse.up();
+  assert.deepEqual((await state()).pressed, ["fsw-all"], "a no-op scrub on full All selection shouldn't unpress All");
+  // Narrow viewport check with handles at 0% and 100%: zero horizontal overflow
+  await resizeTo(page, 480, 700);
+  assert.ok(await page.evaluate(() => [".fsv", ".fslog", ".fspb"].every(q => { const e = document.querySelector(q); return e.scrollWidth <= e.clientWidth })), "narrow viewport overflowed with edge handles at 0% and 100%");
+  assert.deepEqual(page._errs, []);
+});
 test("full send: when Chief stops to ask, the segment shows the needs badge and the row's Answer opens its question with a Jump down to its session", async page => {
   const s = fsSnap();
   Object.assign(s.pucks[2], {state: "needs"}); Object.assign(s.pucks[2].agent, {state: "waiting", last: "Rebase or merge main?"});

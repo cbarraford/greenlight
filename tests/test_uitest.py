@@ -32,6 +32,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -1477,6 +1478,100 @@ def fs_click(ui1: uitest.UITestSession, folded: bool) -> None:
     assert fs_folded(ui1) is folded, f"a click didn't {'fold' if folded else 'open'} the log"
 
 
+def verify_fullsend_timeline_drag(
+    ui1: uitest.UITestSession, name: str, path: str, branch: str, home: Path, shot_dir: Path, refreshed,
+) -> None:
+    """Native WKWebView drag checks on the Full send workspace log timeline (issue 692): left/right edge resize,
+    inside scrubbing with fixed duration, live updates during held drag, survival across refresh, and release."""
+    now = int(time.time())
+    state_dir = home / "state"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    card_path = state_dir / f"{urllib.parse.quote(name, safe='')}.json"
+    prev_card = card_path.read_text() if card_path.exists() else None
+    fs_path = home / "fullsend.json"
+    prev_fs = fs_path.read_text() if fs_path.exists() else None
+    acts = [
+        {"ts": now - 9 * 3600 - 1800, "kind": "stage", "step": "mr_open", "summary": "(new) → 1.0 mr_open/agent", "ok": True},
+        {"ts": now - 9 * 3600, "kind": "dispatch", "step": "mr_open", "summary": "Dispatched claude for mr_open", "agent": "claude", "ok": True},
+        {"ts": now - 8 * 3600, "kind": "agent_done", "step": "mr_open", "summary": "claude finished mr_open", "agent": "claude", "secs": 3600, "ok": True},
+        {"ts": now - 7 * 3600, "kind": "decided", "step": "ci_green", "summary": "Chief answered for you: rerun CI", "ok": True},
+        {"ts": now - 6 * 3600, "kind": "stage", "step": "ci_green", "summary": "1.0 mr_open/agent → 2.0 ci_green/ci", "ok": True},
+        {"ts": now - 5 * 3600, "kind": "dispatch", "step": "verified", "summary": "Dispatched codex for verified", "agent": "codex", "ok": True},
+        {"ts": now - 4 * 3600, "kind": "agent_done", "step": "verified", "summary": "codex finished verified", "agent": "codex", "secs": 3600, "ok": True},
+        {"ts": now - 3 * 3600, "kind": "decided", "step": "verified", "summary": "Chief answered for you: keep going", "ok": True},
+        {"ts": now - 2 * 3600, "kind": "dispatch", "step": "verified", "summary": "Dispatched claude for verified", "agent": "claude", "ok": True},
+        {"ts": now - 3600, "kind": "agent_done", "step": "verified", "summary": "claude finished verified", "agent": "claude", "secs": 3600, "ok": True},
+        {"ts": now - 600, "kind": "decided", "step": "merge", "summary": "Chief answered for you: ready to merge", "ok": True},
+    ]
+    br_js = (
+        "(() => { const br = document.getElementById('fs-brush'); if (!br) return null;"
+        " return {w0: Number(br.dataset.w0), w1: Number(br.dataset.w1), r0: Number(br.dataset.r0), r1: Number(br.dataset.r1),"
+        " range: document.getElementById('fs-wrange')?.textContent || '',"
+        " rows: document.querySelectorAll('.fslog .fse').length,"
+        " nowLines: document.querySelectorAll('.fslanes .fsnowl').length,"
+        " scrub: document.body.classList.contains('fsscrub'), edge: document.body.classList.contains('fsedge')}; })()"
+    )
+    try:
+        fs_path.write_text(json.dumps({"members": {path: {"name": name, "card": name, "since": now - 10 * 3600, "branch": branch}}}))
+        card_path.write_text(json.dumps({"ws": name, "activity": list(reversed(acts))}))
+        refreshed()
+        row_sel = f".fsrow[data-fs={json.dumps(name)}]"
+        assert ui1.native_click("dashboard", row_sel)["ok"]
+        ui1.wait_for("dashboard", "Boolean(document.getElementById('fs-brush'))", timeout=10)
+
+        s0 = ui1.eval("dashboard", br_js)["result"]
+        assert s0 and s0["nowLines"] == 5 and s0["range"].endswith(" to now"), s0
+
+        assert ui1.native_drag("dashboard", "#fs-brush-l", hold=True, dx=-120)["ok"]
+        ui1.wait_for("dashboard", f"document.body.classList.contains('fsedge') && Number(document.getElementById('fs-brush').dataset.w0) < {s0['w0'] - 600}", timeout=5)
+        l_mid = ui1.eval("dashboard", br_js)["result"]
+        assert abs(l_mid["w1"] - s0["w1"]) <= 5 and l_mid["rows"] > s0["rows"], (s0, l_mid)
+        assert ui1.native_drag("dashboard", None, dx=0)["ok"]
+        ui1.wait_for("dashboard", "!document.body.classList.contains('fsedge')", timeout=5)
+        l_rel = ui1.eval("dashboard", br_js)["result"]
+        assert abs(l_rel["w0"] - l_mid["w0"]) <= 2 and abs(l_rel["w1"] - l_mid["w1"]) <= 5, (l_mid, l_rel)
+        print("ok  native drag on left timeline edge widens live with right edge fixed and holds on release")
+
+        assert ui1.native_drag("dashboard", "#fs-brush-r", hold=True, dx=-90)["ok"]
+        ui1.wait_for("dashboard", f"document.body.classList.contains('fsedge') && Number(document.getElementById('fs-brush').dataset.w1) < {l_rel['w1'] - 600}", timeout=5)
+        r_mid = ui1.eval("dashboard", br_js)["result"]
+        assert abs(r_mid["w0"] - l_rel["w0"]) <= 2 and r_mid["nowLines"] == 0 and not r_mid["range"].endswith(" to now"), (l_rel, r_mid)
+        assert ui1.native_drag("dashboard", None, dx=0)["ok"]
+        ui1.wait_for("dashboard", "!document.body.classList.contains('fsedge')", timeout=5)
+        r_rel = ui1.eval("dashboard", br_js)["result"]
+        assert abs(r_rel["w0"] - l_rel["w0"]) <= 2 and abs(r_rel["w1"] - r_mid["w1"]) <= 2, (r_mid, r_rel)
+        print("ok  native drag on right timeline edge narrows live with left edge fixed and holds on release")
+
+        dur = r_rel["w1"] - r_rel["w0"]
+        assert ui1.native_drag("dashboard", "#fs-brush", hold=True, dx=-90)["ok"]
+        ui1.wait_for("dashboard", f"document.body.classList.contains('fsscrub') && Number(document.getElementById('fs-brush').dataset.w0) < {r_rel['w0'] - 600}", timeout=5)
+        sc_mid = ui1.eval("dashboard", br_js)["result"]
+        assert abs((sc_mid["w1"] - sc_mid["w0"]) - dur) <= 5, (dur, sc_mid)
+        refreshed()
+        assert ui1.native_drag("dashboard", None, dx=30)["ok"]
+        ui1.wait_for("dashboard", "!document.body.classList.contains('fsscrub')", timeout=5)
+        sc_rel = ui1.eval("dashboard", br_js)["result"]
+        assert sc_rel["w0"] > sc_mid["w0"] + 100 and abs((sc_rel["w1"] - sc_rel["w0"]) - dur) <= 5, (sc_mid, sc_rel)
+        print("ok  native drag inside timeline scrubs live with fixed duration, survives refresh, and holds on release")
+
+        for look in ("light", "dark"):
+            ui1.action("setAppearance", mode=look)
+            time.sleep(0.4)
+            assert ui1.screenshot(shot := shot_dir / f"fullsend-timeline-{look}.png", window="dashboard")["ok"]
+            assert_png(shot)
+        ui1.action("setAppearance", mode="system")
+        assert ui1.native_click("dashboard", "#fs-close")["ok"]
+        ui1.wait_for("dashboard", "!document.getElementById('fs-brush')", timeout=5)
+    finally:
+        ui1.native_drag("dashboard", None, 0)
+        if prev_card is None:
+            card_path.unlink(missing_ok=True)
+        else:
+            card_path.write_text(prev_card)
+        if prev_fs is not None:
+            fs_path.write_text(prev_fs)
+
+
 def verify_fullsend_panel(ui1: uitest.UITestSession, shot_dir: Path) -> None:
     """Full send's log panel along the bottom (fsLog), in the real WKWebView: a real click folds and opens it; a real drag on
     its top edge resizes it, a drag held across a refresh carries on, and a double click restores the default; Tab reaches
@@ -1566,6 +1661,7 @@ def verify_fullsend_panel(ui1: uitest.UITestSession, shot_dir: Path) -> None:
         assert fs_folded(ui1) is True, "a reload opened the folded log"
         print("ok  ⌘R reloads Center on Full send with the log still folded")
         fs_click(ui1, False)
+        verify_fullsend_timeline_drag(ui1, name, path, branch, home, shot_dir, refreshed)
 
         # Issue 421: the row's right-hand button (Jump here: the fixture's agent isn't asking) goes down to its session
         go = "#fsans-" + ui1.eval("dashboard", f"cssId({name!r})")["result"]
@@ -2893,13 +2989,20 @@ def verify_native_pointer(ui: uitest.UITestSession) -> None:
             r = uitest.rpc(ui.socket_path, {"cmd": "nativeDrag", "target": "dashboard", "dy": 10, "hold": True, "mods": ["shift"]})
             assert not r["ok"] and "keeps its press's mods" in r["error"], f"a carry-on's mods were dropped unseen: {r}"
         finally:
+            ui.eval("dashboard", "(() => { window.__probe.length = 0; return true })()")
             released = ui.native_drag("dashboard", None, 0)  # not asserted here: a failure in finally would hide the one above
         assert released["ok"], f"the held drag released: {released}"
-        r = uitest.rpc(ui.socket_path, {"cmd": "nativeDrag", "target": "dashboard", "selector": "#up-a", "dy": 10, "dx": 5})
-        assert not r["ok"] and "dy only" in r["error"], f"a drag's dx was dropped unseen: {r}"
+        probe_seen(ui, "e.id === 'up-a' && e.t === 'mouseup'", "the held drag's release")
+        ui.eval("dashboard", "(() => { window.__probe.length = 0; return true })()")
+        assert ui.native_drag("dashboard", "#up-a", 10, dx=20)["ok"]
+        up = probe_seen(ui, "e.id === 'up-a' && e.t === 'mouseup'", "a dx/dy drag's release")[-1]
+        down = probe_seen(ui, "e.id === 'up-a' && e.t === 'mousedown'", "a dx/dy drag's press")[0]
+        assert abs((up["x"] - down["x"]) - 20) <= 1 and abs((up["y"] - down["y"]) - 10) <= 1, (down, up)
+        r = uitest.rpc(ui.socket_path, {"cmd": "nativeDrag", "target": "dashboard", "selector": "#up-a", "dx": 1e20})
+        assert not r["ok"] and "out of range" in r["error"], f"an out-of-range drag dx wasn't refused: {r}"
         r = uitest.rpc(ui.socket_path, {"cmd": "nativeHover", "target": "dashboard", "leave": True, "selector": "#up-a"})
         assert not r["ok"] and "leave goes off the page" in r["error"], f"leave dropped its selector unseen: {r}"
-        print("ok  refused, not dropped: mods on a carried-on drag, a drag's dx, a selector with leave")
+        print("ok  nativeDrag moves dx/dy accurately; refused, not dropped: mods on a carried-on drag, huge dx, a selector with leave")
 
         ui.eval("dashboard", "(() => { addEventListener('keydown', window.__probeKey = e => window.__probe.push({t: 'key', key: e.key, ctrl: e.ctrlKey}), true); return true })()")
         k = ui.key("dashboard", "x", ctrl=True)

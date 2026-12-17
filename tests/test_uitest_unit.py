@@ -354,6 +354,13 @@ def test_session_native_drag_holds_then_carries_on():
     with mock.patch.object(uitest, "rpc", return_value={"ok": True}) as m_rpc:
         sess.native_drag("dashboard", "#row", 30, mods=("shift",))  # a ⇧-drag: held from the press to the release
     assert m_rpc.call_args.args[1]["mods"] == ["shift"] and sess.trace[-1]["args"]["mods"] == ["shift"]
+    with mock.patch.object(uitest, "rpc", return_value={"ok": True}) as m_rpc:
+        sess.native_drag("dashboard", "#fs-brush", dx=-80, hold=True)
+        sess.native_drag("dashboard", None, dx=40)
+    assert [c.args[1] for c in m_rpc.call_args_list] == [
+        {"cmd": "nativeDrag", "target": "dashboard", "dy": 0, "dx": -80, "hold": True, "selector": "#fs-brush"},
+        {"cmd": "nativeDrag", "target": "dashboard", "dy": 0, "dx": 40, "hold": False},
+    ]
     with mock.patch.object(uitest, "rpc") as m_rpc, pytest.raises(ValueError, match="keeps its press's mods"):
         sess.native_drag("dashboard", None, 30, mods=("shift",))  # a carry-on keeps its press's mods: none to drop unseen
     m_rpc.assert_not_called()

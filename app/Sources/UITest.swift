@@ -418,7 +418,7 @@ final class UITestServer {
         // locked screen: the reply's "active" and "key" (nativeClick's and nativeKey's "focus": {"active", "key"}) say whether it took.
         case "nativeClick":  // a real AppKit mouse click on a selector's centre, delivered in-process: no Accessibility grant ("right": a right click; "count": 2 a double click; "mods": ["cmd", "alt", "shift", "ctrl"] held)
             nativeClick(req, app: app, done: done)
-        case "nativeDrag":  // a real AppKit drag: press on a selector's centre, move dy points down (negative: up) in steps, release
+        case "nativeDrag":  // a real AppKit drag: press on a selector's centre, move dx right / dy down (negative: left / up) in steps, release
             nativeDrag(req, app: app, done: done)  // unless "hold"; no selector: carry on the held press from where it is; "mods" held throughout
         case "nativeKey":  // a real AppKit key press (Tab, Escape, Return, Space, Left, Right or one character; "meta": ⌘, "option": ⌥, "ctrl": ⌃) into the target's page
             nativeKey(req, app: app, done: done)
@@ -1138,8 +1138,7 @@ final class UITestServer {
     /// from the press to the release (a carried-on drag keeps its press's).
     private func nativeDrag(_ req: [String: Any], app: App, done: @escaping ([String: Any]) -> Void) {
         let hold = req["hold"] as? Bool ?? false
-        guard req["dx"] == nil else { return done(["ok": false, "error": "a drag moves dy only: no dx"]) }
-        guard let (_, dy) = UITestServer.offset(req, done) else { return }  // before the press: a huge dy traps the step count or blocks the main thread
+        guard let (dx, dy) = UITestServer.offset(req, done) else { return }  // before the press: a huge dx/dy traps the step count or blocks the main thread
         var flags = held?.flags ?? []
         func ev(_ type: NSEvent.EventType, _ at: NSPoint, _ win: NSWindow) -> NSEvent? {
             NSEvent.mouseEvent(with: type, location: at, modifierFlags: flags, timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: win.windowNumber,
@@ -1147,10 +1146,12 @@ final class UITestServer {
         }
         func drag(_ web: WKWebView, from: NSPoint) {
             guard let win = web.window else { held = nil; UITestServer.pressed(false); return done(["ok": false, "error": "no window"]) }
-            let steps = max(1, Int((abs(dy) / 4).rounded(.up)))
+            let dist = hypot(dx, dy)
+            let steps = max(1, Int((dist / 4).rounded(.up)))
             var at = from
-            for i in 1...steps where dy != 0 {
-                at = NSPoint(x: from.x, y: from.y - dy * Double(i) / Double(steps))  // window y runs up, the page's down
+            for i in 1...steps where dist > 0 {
+                let frac = Double(i) / Double(steps)
+                at = NSPoint(x: from.x + dx * frac, y: from.y - dy * frac)  // window y runs up, the page's down
                 if let e = ev(.leftMouseDragged, at, win) { web.mouseDragged(with: e) }
             }
             if hold {

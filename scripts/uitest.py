@@ -15,7 +15,7 @@ CLI usage:
     python3 scripts/uitest.py click      --socket SOCK --target dashboard|terminal "<css-selector>"
     python3 scripts/uitest.py type       --socket SOCK --target dashboard|terminal "<css-selector>" "<text>"
     python3 scripts/uitest.py nclick     --socket SOCK --target dashboard|terminal "<css-selector>" [--right] [--count 2] [--mod cmd|alt|shift|ctrl ...] [--focus]   (a real AppKit click)
-    python3 scripts/uitest.py ndrag      --socket SOCK --target dashboard|terminal --dy N ["<css-selector>"] [--hold] [--mod ...]   (a real drag; mods held throughout, set on the press)
+    python3 scripts/uitest.py ndrag      --socket SOCK --target dashboard|terminal [--dx N] [--dy N] ["<css-selector>"] [--hold] [--mod ...]   (a real drag; mods held throughout, set on the press)
     python3 scripts/uitest.py key        --socket SOCK --target dashboard|terminal tab|escape|return|space|<char> [--shift] [--ctrl] [--focus]
     python3 scripts/uitest.py nhover     --socket SOCK --target dashboard|terminal "<css-selector>" [--dx N] [--dy N] | --leave [--mod ...]   (:hover, pointerover)
     python3 scripts/uitest.py nwheel     --socket SOCK --target dashboard|terminal "<css-selector>" [--dx N] [--dy N] [--mod ...]   (a real wheel, whole pixels; dy > 0 scrolls down)
@@ -119,11 +119,12 @@ def click_req(target, selector, right, count=1, mods=(), focus=False):
             **({"count": count} if count > 1 else {}), **_opt(mods, focus)}
 
 
-def drag_req(target, selector, dy, hold, mods=()):
+def drag_req(target, selector, dy=0, hold=False, mods=(), dx=0):
     """nativeDrag's request: no selector carries on the held press, with its press's mods (so none may be given)."""
     if mods and not selector:
         raise ValueError("a held drag keeps its press's mods: give none to carry it on")
-    return {"cmd": "nativeDrag", "target": target, "dy": dy, "hold": hold, **({"selector": selector} if selector else {}), **_opt(mods)}
+    return {"cmd": "nativeDrag", "target": target, "dy": dy, "hold": hold, **({"dx": dx} if dx else {}),
+            **({"selector": selector} if selector else {}), **_opt(mods)}
 
 
 def key_req(target, key, shift=False, ctrl=False, focus=False):
@@ -1745,10 +1746,10 @@ class UITestSession:
         count 2: a double click; mods: modifiers held on the event ("cmd", "alt", "shift", "ctrl"); focus: see focus()."""
         return self._native("nclick", click_req(target, selector, right, count, mods, focus))
 
-    def native_drag(self, target, selector, dy, hold=False, mods=()):
-        """A real AppKit drag: press on selector's centre, move dy px down (negative: up), release unless hold; mods held
-        throughout. selector None: carry on the held press (with its mods)."""
-        return self._native("ndrag", drag_req(target, selector, dy, hold, mods))
+    def native_drag(self, target, selector, dy=0, hold=False, mods=(), dx=0):
+        """A real AppKit drag: press on selector's centre, move dx px right / dy px down (negative: left / up), release unless
+        hold; mods held throughout. selector None: carry on the held press (with its mods)."""
+        return self._native("ndrag", drag_req(target, selector, dy, hold, mods, dx=dx))
 
     def native_hover(self, target, selector=None, dx=0, dy=0, leave=False, mods=()):
         """A real AppKit mouse move onto selector's centre (dx/dy points off it), in the background: the page's :hover,
@@ -1866,7 +1867,8 @@ def add_native_parsers(sub):
     nc.add_argument("selector")
 
     nd = native("ndrag", "a real AppKit drag; no selector carries on a held one")
-    nd.add_argument("--dy", type=float, required=True, help="points down (negative: up)")
+    nd.add_argument("--dx", type=float, default=0.0, help="points right (negative: left)")
+    nd.add_argument("--dy", type=float, default=0.0, help="points down (negative: up)")
     nd.add_argument("--hold", action="store_true", help="keep the button pressed at the end")
     mod(nd)
     nd.add_argument("selector", nargs="?")
@@ -1905,7 +1907,7 @@ def _native_cli_req(a):
     if a.cmd == "nclick":
         return click_req(a.target, a.selector, a.right, a.count, a.mod, a.focus)
     if a.cmd == "ndrag":
-        return drag_req(a.target, a.selector, a.dy, a.hold, a.mod)
+        return drag_req(a.target, a.selector, a.dy, a.hold, a.mod, dx=a.dx)
     if a.cmd == "key":
         return key_req(a.target, a.key, a.shift, a.ctrl, a.focus)
     if a.cmd == "nhover":
