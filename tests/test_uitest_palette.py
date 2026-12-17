@@ -154,10 +154,11 @@ def drag_and_double_click(ui, target):
     rev = f"""(() => {{ const t = cur.focus.t, l = t.buffer.active.getLine(t.getScrollbackLength() - t.getViewportY() + {rows[2] - 1});
       return [6, 7, 8, 9, 10].every(x => l?.getCell(x)?.isInverse()) }})()"""
 
-    def mark(col, row):  # a point for nativeDrag / nativeClick to press on: its centre is the cell's
-        js = f"""(() => {{ let d = document.getElementById('sel457'); if (!d) {{ d = document.createElement('div'); d.id = 'sel457';
+    def mark(col, row):  # a point for nativeDrag / nativeClick to press on: its centre is the cell's (measured live)
+        js = f"""(() => {{ const t = cur.focus.t, r = t.renderer.getCanvas().getBoundingClientRect(), w = r.width / t.cols, h = r.height / t.rows;
+          let d = document.getElementById('sel457'); if (!d) {{ d = document.createElement('div'); d.id = 'sel457';
           d.style.cssText = 'position:fixed;pointer-events:none;width:2px;height:2px'; document.body.append(d) }}
-          d.style.left = '{g["x"] + (col - 0.5) * g["w"] - 1}px'; d.style.top = '{g["y"] + (row - 0.5) * g["h"] - 1}px'; return true }})()"""
+          d.style.left = (r.x + ({col} - 0.5) * w - 1) + 'px'; d.style.top = (r.y + ({row} - 0.5) * h - 1) + 'px'; return true }})()"""
         assert ui.eval(target, js)["result"] is True
 
     def bravo():  # those cells as drawn: ghostty-web's own render, now (an unfocused --uitest window gets no animation frames)

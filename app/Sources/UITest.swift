@@ -1366,9 +1366,7 @@ extension UITestServer {
                                  context: nil, characters: c, charactersIgnoringModifiers: c, isARepeat: false, keyCode: code)
             }
             guard let down = ev(.keyDown), let up = ev(.keyUp) else { return "no event" }
-            // Dispatch directly to the window's current first responder (never moved here): macOS 27's NSWindow.sendEvent
-            // drops keyDown on background non-key windows even when firstResponder is set.
-            if let fr = win.firstResponder { fr.keyDown(with: down); fr.keyUp(with: up) } else { win.sendEvent(down); win.sendEvent(up) }
+            win.sendEvent(down); win.sendEvent(up)  // the window's own dispatch: to its first responder, never moved here
         } else if what == "toggle" || what == "up" {  // "toggle@W", "up@W": ⌘⇧T and ⌘⇧G with W the key window (--uitest never makes one key)
             what == "toggle" ? app.toggleTerm(in: win) : app.goUp(in: win)
         } else if what == "keys", let web = webView(for: target, app: app) {

@@ -1236,8 +1236,8 @@ def ringed(ui1: uitest.UITestSession) -> str | None:
 
 def ring_moves(ui1: uitest.UITestSession, name: str) -> str:
     """A key typed to whatever has Center's window's keys (j, or k from the last hex) moves the ring off `name`."""
-    order = ui1.eval("dashboard", "[...document.querySelectorAll('#main .cell')].map(e => e.dataset.name)")["result"]
-    k = "k" if order.index(name) == len(order) - 1 else "j"  # the order moves: read it now
+    order = ui1.eval("dashboard", "navEls().map(e => e.dataset.name)")["result"]
+    k = "k" if order.index(name) == len(order) - 1 else "j"  # visual reading order (navEls), matching navMove()
     press(ui1, f"key:{k}@dashboard")
     try:
         ui1.wait_for("dashboard", f"Boolean(document.activeElement?.dataset?.name) && document.activeElement.dataset.name !== {name!r}", timeout=5)
