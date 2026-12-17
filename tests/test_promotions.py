@@ -130,6 +130,11 @@ def test_high_agreement_low_outcome_not_proposed(promo_env):
     _seed_decisions("keep-draft", "acme/low-agree", 20, agree=10, good_outcomes=20, id_prefix="la")
     # High agreement (20/20) and 19/20 outcomes with the 1 bad outcome BEFORE the last 10 (last 10 = 10/10): ELIGIBLE!
     _seed_decisions("keep-draft", "acme/eligible", 20, agree=20, good_outcomes=19, bad_first=True, id_prefix="ok")
+    # Overall outcomes pass (29/30 = 96.7%) and last-10 pass (10/10), but auto-band outcomes fail (9/10 = 90%): NOT eligible!
+    _seed_decisions("keep-draft", "acme/auto-bad", 10, agree=10, good_outcomes=9, bad_first=True,
+                    prob=0.99, start_ts=NOW - 30 * DAY, id_prefix="ab-hi")
+    _seed_decisions("keep-draft", "acme/auto-bad", 20, agree=20, good_outcomes=20,
+                    prob=0.55, start_ts=NOW - 10 * DAY, id_prefix="ab-lo")
 
     cands = autonomy.promotion_candidates(now=NOW)
     assert [(c["kind"], c["repo"], c["risk"]) for c in cands] == [("keep-draft", "acme/eligible", "low")], cands
@@ -291,6 +296,25 @@ def test_approve_persists_and_scopes_to_kind_repo_and_risk(promo_env):
     # 5. high-risk option in promoted repo is NEVER auto-answered (tier 3)!
     p_hi_opt = autonomy.propose("milestone", "Set milestone?\nOptions: approve 3.23 | hotfix", repo="acme/beta")
     assert p_hi_opt["tier"] == 3, p_hi_opt
+    # 5b. irreversible GONE_RE option or question is NEVER auto-answered even under a medium-risk promotion!
+    p_gone_opt = autonomy.propose(
+        "milestone", "Clean up?\nOptions: discard | wait",
+        recs=[{"kind": "milestone", "repo": "acme/beta", "question": "Clean up?", "options": ["discard", "wait"],
+               "answer": "discard", "choice": 0, "answer_via": "inbox"}] * 25,
+        repo="acme/beta",
+    )
+    assert p_gone_opt["tier"] == 2 and p_gone_opt["risk"] == "medium", p_gone_opt
+    p_gone_q = autonomy.propose(
+        "milestone", "Reset it onto main?\nOptions: 3.23 | hotfix", repo="acme/beta",
+    )
+    assert p_gone_q["tier"] == 2 and p_gone_q["risk"] == "medium", p_gone_q
+    # 5c. GONE_RE decisions never qualify for medium-risk promotion, while inert low-risk NOOP_RE ("keep workspace") still qualifies
+    _seed_decisions("delete-workspace", "acme/del-med", 20, options=["delete", "keep workspace"], choice_idx=0, id_prefix="dm")
+    _seed_decisions("delete-workspace", "acme/del-low", 20, options=["delete", "keep workspace"], choice_idx=1, id_prefix="dl")
+    del_cands = [c for c in autonomy.promotion_candidates(now=NOW) if c["kind"] == "delete-workspace"]
+    assert [(c["repo"], c["risk"]) for c in del_cands] == [("acme/del-low", "low")], del_cands
+    assert autonomy._promo_choice_risk({"question": "Draft?", "options": []}, {"index": 0}) == "high"
+    assert autonomy._promo_outcome_risk({"question": "Draft?", "answer": ""}) == "high"
     # 6. promoted repo with NO human answers of its own does NOT borrow another repo's tally!
     autonomy.approve_promotion("keep-draft", "acme/empty-repo", "low", now=NOW)
     p_empty = autonomy.propose("keep-draft", "Still a draft?\nOptions: mark ready | keep draft", repo="acme/empty-repo")
@@ -404,6 +428,11 @@ def test_demotion_triggers_on_last_10_outcomes_notifies_next_round_and_recovers(
 
     # Add 10 post-approval good outcomes (last 10 are 10/10 good): stays promoted
     _seed_decisions("keep-draft", "acme/alpha", 10, good_outcomes=10, start_ts=NOW - 4 * DAY, id_prefix="good")
+    # Out-of-scope manual medium-risk ("mark ready") and high-risk failures must NOT demote a low-risk promotion!
+    _seed_decisions("keep-draft", "acme/alpha", 2, options=KD_OPTS, choice_idx=0, good_outcomes=0,
+                    bad_outcome="restuck", start_ts=NOW - 3 * DAY, id_prefix="oos-med")
+    _seed_decisions("keep-draft", "acme/alpha", 2, options=["keep draft and merge", "mark ready"], choice_idx=0,
+                    good_outcomes=0, bad_outcome="restuck", start_ts=NOW - 3 * DAY + 300, id_prefix="oos-hi")
     assert autonomy.check_demotions(now=NOW) == []
     assert len(autonomy.settings()["promotions"]) == 1
 
@@ -588,11 +617,31 @@ def test_cross_repo_isolation_freeform_reply_and_malformed_json_safety(promo_env
     assert said and "manual for now" in said and close_k is None
     (promo_env / "last.json").write_text(json.dumps({
         "rows": [{"id": ["bad"], "name": {"bad": 1}, "project": "acme/x"},
-                 {"id": "ws-ok", "name": "ws-ok", "project": "acme/good", "mr": {}, "next": {"step": "ready", "owner": "me"}}],
+                 {"id": "ws-ok", "name": "ws-ok", "project": "acme/good", "mr": {}, "next": {"step": "ready", "owner": "me"}},
+                 {"id": "ws-two", "name": "ws-two", "project": "acme/noisy", "mr": {}, "next": {"step": "ready", "owner": "me"}}],
     }))
     assert autonomy._resolve_repo("", "ws-ok: still a draft?") == "acme/good"
+    assert autonomy._resolve_repo("", "ws-ok and ws-two: still drafts?") is None
     assert autonomy._resolve_repo(["ws-ok"], "") == "acme/good"
     (promo_env / "last.json").unlink()
+
+    # Out-of-order answers in apply_promotion_answers run in answered_ns/answered order (later Never beats earlier Approve)
+    (promo_env / "autonomy.json").write_text("{}")
+    with decisions.book() as book:
+        book.append({"id": "ord-never", "ts": NOW - 200, "via": "ping", "key": "@promote:keep-draft:acme/ord-a", "kind": "promotion",
+                     "question": "Ord A?", "options": ["Approve (low risk)", "Not yet", "Never for this kind"],
+                     "answer": "Never for this kind", "answered": NOW, "answered_ns": NOW * 1_000_000_000 + 500, "choice": 2, "closed": None,
+                     "promotion": {"kind": "keep-draft", "repo": "acme/ord-a", "risk": "low"}})
+        book.append({"id": "ord-approve", "ts": NOW - 100, "via": "ping", "key": "@promote:keep-draft:acme/ord-b", "kind": "promotion",
+                     "question": "Ord B?", "options": ["Approve (low risk)", "Not yet", "Never for this kind"],
+                     "answer": "Approve (low risk)", "answered": NOW, "answered_ns": NOW * 1_000_000_000 + 100, "choice": 0, "closed": None,
+                     "promotion": {"kind": "keep-draft", "repo": "acme/ord-b", "risk": "low"}})
+    autonomy.apply_promotion_answers(now=NOW)
+    assert "keep-draft" in autonomy.settings()["never_promote"]
+    # Exact nanosecond sort key orders integer answered+answered_ns cleanly against float/answered_ns-only records in same second
+    assert autonomy._promo_sort_key({"answered": NOW, "answered_ns": NOW * 1_000_000_000 + 800_000_000}, 0) > (
+        autonomy._promo_sort_key({"answered_ns": NOW * 1_000_000_000 + 200_000_000}, 1)
+    )
 
     # Per-record commit in apply_promotion_answers: record #1 commits even if record #2 fails on corrupt autonomy.json
     with decisions.book() as book:

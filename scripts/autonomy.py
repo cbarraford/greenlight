@@ -933,7 +933,7 @@ def propose(kind, text, recs=None, s=None, full_send=None, *, ws=None, step=None
     r = risk(options[i])
     promo = _promo_match(kind, repo, r, s)
     opted = kind in s["auto"] and kind not in GATES
-    promoted = bool(promo) and not any(HIGH_RE.search(t) for t in (options[i], question))
+    promoted = bool(promo) and _promo_text_risk(options[i], question) in PROMOTE_RISKS
     # full send answers a sure medium-risk pick too, never a gate's, and never one undo can't take back (delete, stop, reset, merge...),
     # whether the option or the question says so ("reset it onto main? yes")
     full = sure and kind != "delete-workspace" and not any(x.search(t) for x in (GONE_RE, HIGH_RE) for t in (options[i], question))
@@ -1281,10 +1281,14 @@ def _promo_scope_key(obj):
 
 
 def _promo_sort_key(r, idx):
+    """Exact integer nanosecond sort key (ns, idx) from answered_ns, else answered, else ts."""
+    raw_ns = r.get("answered_ns")
+    if isinstance(raw_ns, int) and not isinstance(raw_ns, bool):
+        return (raw_ns, idx)
     ts = decisions._num(r.get("answered"))
     if ts is None:
         ts = decisions._num(r.get("ts"))
-    return (ts if ts is not None else 0.0, idx)
+    return (round(ts * 1_000_000_000) if ts is not None else 0, idx)
 
 
 def _recent_known_outcomes(recs):
@@ -1316,24 +1320,32 @@ def _promo_blocked_scopes(valid_recs, audit_entries, now):
     return blocked
 
 
+def _promo_text_risk(option_text, question):
+    """Risk level of an option+question pair for promotion scoping ('low', 'medium', or 'high').
+    Fails closed to 'high' when option text is missing, when HIGH_RE matches option or question,
+    or when a non-low option or its question matches GONE_RE (irreversible actions undo cannot take back)."""
+    q = str(question or "")
+    if HIGH_RE.search(q) or not isinstance(option_text, str) or not option_text.strip():
+        return "high"
+    r = risk(option_text)
+    if r != "low" and (GONE_RE.search(option_text) or GONE_RE.search(q)):
+        return "high"
+    return r
+
+
 def _promo_choice_risk(r, prop):
     """Risk level of a proposal's chosen option for promotion eligibility ('low', 'medium', or 'high')."""
-    if HIGH_RE.search(str(r.get("question") or "")):
-        return "high"
     choice_text = prop.get("choice")
     if not isinstance(choice_text, str) or not choice_text.strip():
         opts = r.get("options") if isinstance(r.get("options"), list) else []
         idx = prop.get("index")
         choice_text = opts[idx] if isinstance(idx, int) and not isinstance(idx, bool) and 0 <= idx < len(opts) else ""
-    return risk(choice_text) if isinstance(choice_text, str) and choice_text.strip() else "medium"
+    return _promo_text_risk(choice_text, r.get("question"))
 
 
 def _promo_outcome_risk(r):
     """Risk level of a carried-out decision's actual answer for scoping outcome evidence ('low', 'medium', or 'high')."""
-    if HIGH_RE.search(str(r.get("question") or "")):
-        return "high"
-    ans = picked(r) or r.get("answer")
-    return risk(ans) if isinstance(ans, str) and ans.strip() else "medium"
+    return _promo_text_risk(picked(r) or r.get("answer"), r.get("question"))
 
 
 def _eval_promo_group(kind, repo, group_recs, by_id, reasked, s):
@@ -1638,9 +1650,12 @@ def apply_promotion_choice(meta, choice_idx, *, rec_kind="promotion", record_id=
 def apply_promotion_answers(resolve=None, now=None):
     """Idempotently apply any answered promotion/demotion records not yet marked did='done', one transaction per record."""
     now_ts = int(time.time() if now is None else now)
-    pending_ids = [r["id"] for r in decisions.load() if isinstance(r, dict) and isinstance(r.get("id"), str) and r["id"]
-                   and r.get("kind") in ("promotion", "demotion") and r.get("answer") is not None and not r.get("did")
-                   and not r.get("closed")]
+    pending = [(idx, r) for idx, r in enumerate(decisions.load())
+               if isinstance(r, dict) and isinstance(r.get("id"), str) and r["id"]
+               and r.get("kind") in ("promotion", "demotion") and r.get("answer") is not None and not r.get("did")
+               and not r.get("closed")]
+    pending.sort(key=lambda pair: _promo_sort_key(pair[1], pair[0]))
+    pending_ids = [r["id"] for _, r in pending]
     applied: list[str] = []
     for rid in pending_ids:
         never_kind = None
@@ -1714,15 +1729,16 @@ def check_demotions(recs=None, s=None, ping=None, now=None):
             return demoted
         now_ts = int(time.time() if now is None else now)
         for entry in promos:
-            kind, repo = entry["kind"], entry["repo"]
+            kind, repo, max_rank = entry["kind"], entry["repo"], _RISK_RANK[entry["risk"]]
             repo_l = repo.lower()
             matched = [r for r in valid_recs if r.get("kind") == kind and isinstance(r.get("repo"), str)
-                       and r["repo"].strip().lower() == repo_l]
+                       and r["repo"].strip().lower() == repo_l
+                       and _RISK_RANK.get(_promo_outcome_risk(r), 99) <= max_rank]
             window = _recent_known_outcomes(matched)
             if len(window) < DEMOTE_WINDOW:
                 continue
             approved_at = entry.get("approved_at")
-            if isinstance(approved_at, int) and not any(key[0] >= approved_at for key, _ in window):
+            if isinstance(approved_at, int) and not any(key[0] >= approved_at * 1_000_000_000 for key, _ in window):
                 continue
             good = sum(1 for _, r in window if r["outcome"] in decisions.GOOD_OUTCOMES)
             if good / len(window) >= PROMOTE_BAR:
