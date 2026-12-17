@@ -4679,3 +4679,177 @@ func runAwayBudgetTests(check: (String, Bool) -> Void) {
     check("away budget: after a restart a rebuilt held decision spends one of the day's three",
           fresh.flushAwayHeld() == 1 && whys(since: m) == ["shown"] && fresh.bannerBudgetUsed() == 1)
 }
+
+/// Issue #664: Scope notifications (banners, inbox, menu bar count, Decision Queue, rounds, away hours, chat replies)
+/// to each window's project selector, with two windows selecting different projects and project-less pings showing everywhere.
+func runProjectNotificationTests(check: (String, Bool) -> Void) {
+    let authScope = ProjectScope(paths: ["/wt/auth/fix-login"], repos: ["auth"], dirs: ["/wt/auth"])
+    let metricsScope = ProjectScope(paths: ["/wt/metrics/add-metrics"], repos: ["metrics"], dirs: ["/wt/metrics"])
+    let pucks: [[String: Any]] = [
+        ["name": "fix-login", "path": "/wt/auth/fix-login", "repo": "auth", "state": "needs", "owner": "me", "hidden": false,
+         "agent": ["state": "waiting"]],
+        ["name": "add-metrics", "path": "/wt/metrics/add-metrics", "repo": "metrics", "state": "raised", "owner": "me", "hidden": false,
+         "agent": ["state": "idle"]],
+        ["name": "fix-billing", "path": "/wt/billing/fix-billing", "repo": "billing", "state": "needs", "owner": "me", "hidden": false,
+         "agent": ["state": "waiting"]],
+        ["name": "twin-ws", "path": "/wt/auth/twin-ws", "repo": "auth", "_runHost": "devbox", "state": "working", "owner": "agent", "hidden": false],
+        ["name": "twin-ws", "path": "/wt/metrics/twin-ws", "repo": "metrics", "_runHost": "local", "state": "working", "owner": "agent", "hidden": false],
+    ]
+    let trees: [[String: Any]] = [
+        ["name": "tree-only", "path": "/wt/metrics/tree-only", "project": "metrics", "_runHost": "devbox"],
+    ]
+
+    // 1. Pure scope matching: project-bound, multi-ws, tree fallback, host-twin disambiguation, project-less, and All projects
+    check("project scope: Auth matches fix-login, rejects add-metrics and fix-billing",
+          scopeMatchesPing(ws: ["fix-login"], in: authScope, pucks: pucks, trees: trees)
+          && !scopeMatchesPing(ws: ["add-metrics"], in: authScope, pucks: pucks, trees: trees)
+          && !scopeMatchesPing(ws: ["fix-billing"], in: authScope, pucks: pucks, trees: trees))
+    check("project scope: All projects matches every workspace (behaviour unchanged)",
+          scopeMatchesPing(ws: ["fix-login"], in: .all, pucks: pucks, trees: trees)
+          && scopeMatchesPing(ws: ["fix-billing"], in: .all, pucks: pucks, trees: trees))
+    check("project scope: pings belonging to no project (nil, empty, or unknown ws) show everywhere",
+          scopeMatchesPing(ws: nil, in: authScope, pucks: pucks, trees: trees)
+          && scopeMatchesPing(ws: [], in: authScope, pucks: pucks, trees: trees)
+          && scopeMatchesPing(ws: ["deleted-ws"], in: authScope, pucks: pucks, trees: trees))
+    check("project scope: multi-workspace group ping matches any window covering one of its workspaces",
+          scopeMatchesPing(ws: ["fix-login", "add-metrics"], in: authScope, pucks: pucks, trees: trees)
+          && scopeMatchesPing(ws: ["fix-login", "add-metrics"], in: metricsScope, pucks: pucks, trees: trees)
+          && !scopeMatchesPing(ws: ["add-metrics", "fix-billing"], in: authScope, pucks: pucks, trees: trees))
+    check("project scope: falls back to trees when a workspace isn't in pucks yet",
+          scopeMatchesPing(ws: ["tree-only"], in: metricsScope, pucks: pucks, trees: trees)
+          && !scopeMatchesPing(ws: ["tree-only"], in: authScope, pucks: pucks, trees: trees))
+    check("project scope: POSIX path matches by path or project dir (terminal alerts)",
+          scopeMatchesPing(ws: ["/wt/auth/brand-new"], in: authScope, pucks: pucks, trees: trees)
+          && !scopeMatchesPing(ws: ["/wt/billing/brand-new"], in: authScope, pucks: pucks, trees: trees))
+    check("project scope: host twins resolve to the asking host's project only",
+          scopeMatchesPing(ws: ["twin-ws"], pingHost: "devbox", in: authScope, pucks: pucks, trees: trees, defaultHost: "devbox")
+          && !scopeMatchesPing(ws: ["twin-ws"], pingHost: "devbox", in: metricsScope, pucks: pucks, trees: trees, defaultHost: "devbox")
+          && scopeMatchesPing(ws: ["twin-ws"], pingHost: "local", in: metricsScope, pucks: pucks, trees: trees, defaultHost: "devbox")
+          && !scopeMatchesPing(ws: ["twin-ws"], pingHost: "local", in: authScope, pucks: pucks, trees: trees, defaultHost: "devbox"))
+
+    // 2. Banner click target selection across two windows with different project selections
+    let twoWins = [OpenWindowScope(target: .mainCenter, scope: authScope), OpenWindowScope(target: .l1(2), scope: metricsScope)]
+    check("banner target: two windows (main=Auth, L1#2=Metrics) route Auth -> main, Metrics -> L1#2, Billing -> nil, project-less -> key/main",
+          selectBannerTarget(ws: ["fix-login"], openWindows: twoWins, keyTarget: .l1(2), pucks: pucks) == .mainCenter
+          && selectBannerTarget(ws: ["add-metrics"], openWindows: twoWins, keyTarget: .mainCenter, pucks: pucks) == .l1(2)
+          && selectBannerTarget(ws: ["fix-billing"], openWindows: twoWins, keyTarget: .mainCenter, pucks: pucks) == nil
+          && selectBannerTarget(ws: nil, openWindows: twoWins, keyTarget: .l1(2), pucks: pucks) == .l1(2)
+          && selectBannerTarget(ws: nil, openWindows: twoWins, keyTarget: nil, pucks: pucks) == .mainCenter)
+    let allAndSpecific = [OpenWindowScope(target: .mainCenter, scope: .all), OpenWindowScope(target: .l1(3), scope: metricsScope)]
+    check("banner target: with main=All and L1#3=Metrics, Metrics ping prefers the dedicated L1#3 window; Auth opens main",
+          selectBannerTarget(ws: ["add-metrics"], openWindows: allAndSpecific, keyTarget: .mainCenter, pucks: pucks) == .l1(3)
+          && selectBannerTarget(ws: ["fix-login"], openWindows: allAndSpecific, keyTarget: .l1(3), pucks: pucks) == .mainCenter)
+
+    // 3. Core.ping + Core.notify with two windows (main=Auth, L1=Metrics): banners, inbox, unread, missed, budget, away hours
+    let prevBudget = ud.object(forKey: "bannerBudget")
+    let prevAway = ud.object(forKey: AwayHours.enabledKey)
+    let prevQuiet = ud.object(forKey: "quiet")
+    let prevGrace = Core.outboxGrace
+    Core.outboxGrace = 0
+    defer {
+        if let prevBudget { ud.set(prevBudget, forKey: "bannerBudget") } else { ud.removeObject(forKey: "bannerBudget") }
+        if let prevAway { ud.set(prevAway, forKey: AwayHours.enabledKey) } else { ud.removeObject(forKey: AwayHours.enabledKey) }
+        if let prevQuiet { ud.set(prevQuiet, forKey: "quiet") } else { ud.removeObject(forKey: "quiet") }
+        Core.outboxGrace = prevGrace
+    }
+    ud.set(false, forKey: "quiet")
+    let c = Core(session: -9064)
+    let l1 = Core(session: -9065)
+    defer {
+        for f in [c.transcriptFile, c.questionsURL, l1.transcriptFile, l1.questionsURL] { try? FileManager.default.removeItem(at: f) }
+    }
+    var cal = Calendar(identifier: .gregorian); cal.timeZone = TimeZone(secondsFromGMT: 0)!
+    let at: (Int, Int) -> Date = { h, m in cal.date(from: DateComponents(year: 2026, month: 6, day: 15, hour: h, minute: m))! }
+    var clock = at(10, 0)
+    c.awayCalendar = cal; c.awayClock = { clock }; c.awayHoursEnabled = false
+    c.bannerBudget = 3; c.resetBannerBudget()
+    c.pucks = pucks; l1.pucks = pucks
+    c.treesProvider = { trees }; l1.treesProvider = { trees }
+    c.ownScope = { authScope }; l1.ownScope = { metricsScope }
+    var openScopes = [authScope, metricsScope]
+    c.visibleScopes = { openScopes }; l1.visibleScopes = { openScopes }
+    c.popoverShown = { false }
+
+    func diagWhys(since n: Int) -> [String] {
+        Diag.q.sync {}
+        guard let txt = try? String(contentsOf: Diag.url, encoding: .utf8) else { return [] }
+        return txt.split(separator: "\n").dropFirst(n).compactMap { line in
+            guard let d = line.data(using: .utf8), let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+                  o["kind"] as? String == "notify" else { return nil }
+            return o["why"] as? String
+        }
+    }
+    func diagCount() -> Int {
+        Diag.q.sync {}
+        return ((try? String(contentsOf: Diag.url, encoding: .utf8)) ?? "").split(separator: "\n").count
+    }
+
+    c.ping("#start 0")
+    var m = diagCount(); c.lastBanner = nil
+    c.ping(#"{"text": "fix-login: ship it?\nOptions: Yes | No", "key": "fix-login", "ws": ["fix-login"], "ping_kind": "agent-stuck"}"#)
+    check("two windows: Auth ping banners, increments unread & main missed, and spends 1 budget",
+          c.lastBanner?["text"] as? String == "fix-login: ship it?" && (c.lastBanner?["ws"] as? [String]) == ["fix-login"]
+          && c.unread == 1 && c.missed == 1 && c.bannerBudgetUsed(on: Date(), calendar: .current) == 1 && diagWhys(since: m) == ["shown"])
+
+    m = diagCount(); c.lastBanner = nil
+    c.ping(#"{"text": "add-metrics: deploy?\nOptions: Yes | No", "key": "add-metrics", "ws": ["add-metrics"], "ping_kind": "agent-stuck"}"#)
+    check("two windows: Metrics ping banners (L1 includes it), increments app unread but NOT main missed",
+          c.lastBanner?["text"] as? String == "add-metrics: deploy?" && (c.lastBanner?["ws"] as? [String]) == ["add-metrics"]
+          && c.unread == 2 && c.missed == 1 && diagWhys(since: m) == ["shown"])
+
+    m = diagCount(); c.lastBanner = nil
+    c.ping(#"{"text": "fix-billing: refund?\nOptions: Yes | No", "key": "fix-billing", "ws": ["fix-billing"], "ping_kind": "agent-stuck"}"#)
+    check("two windows: Billing ping (no open window) posts NO banner, logs why=project, spends NO budget, does NOT bump unread/missed, and stays in inbox",
+          c.lastBanner == nil && diagWhys(since: m) == ["project"] && c.unread == 2 && c.missed == 1
+          && c.bannerBudgetUsed(on: Date(), calendar: .current) == 2 && c.waiting.contains { $0.key == "fix-billing" })
+
+    m = diagCount(); c.lastBanner = nil
+    c.ping(#"{"text": "GitHub is down\nOptions: Wait | Retry", "key": "@outage:gh", "ping_kind": "forge-outage"}"#)
+    check("two windows: project-less ping banners everywhere and increments both unread and missed",
+          c.lastBanner?["text"] as? String == "GitHub is down" && c.unread == 3 && c.missed == 2 && diagWhys(since: m) == ["shown"])
+
+    // 4. Scoped inbox, app-scoped menu bar / Glance counts, clearInbox safety, and per-window decisions
+    check("two windows: main scopedWaiting has Auth + project-less (2); appScopedWaiting has Auth + Metrics + project-less (3); total waiting has all 4",
+          c.scopedWaiting.count == 2 && c.otherProjectWaitingCount == 2 && c.appScopedWaiting.count == 3 && c.waiting.count == 4)
+    let mainPings = ((c.decisions(pingsFrom: nil, scope: authScope)["pings"] as? [[String: Any]]) ?? []).compactMap { $0["text"] as? String }
+    let l1Pings = ((l1.decisions(pingsFrom: c, scope: metricsScope)["pings"] as? [[String: Any]]) ?? []).compactMap { $0["text"] as? String }
+    check("two windows: main Decision Queue has Auth + project-less; L1 Decision Queue has Metrics + project-less",
+          Set(mainPings) == Set(["fix-login: ship it?", "GitHub is down"])
+          && Set(l1Pings) == Set(["add-metrics: deploy?", "GitHub is down"]))
+    // L1's own Chief approval appears in L1's decisions, NOT main's
+    let l1AppMsg = Msg(.greenlight, "run metrics deploy"); l1AppMsg.approvals = [Approval(id: "m1", tool: "Bash", what: "deploy-metrics")]; l1AppMsg.approvalsAt = Date()
+    l1.msgs.append(l1AppMsg)
+    check("two windows: L1 Chief approvals stay in L1's Decision Queue and do not leak to main",
+          ((l1.decisions(pingsFrom: c, scope: metricsScope)["approvals"] as? [[String: Any]])?.count == 1)
+          && ((c.decisions(pingsFrom: nil, scope: authScope)["approvals"] as? [[String: Any]])?.isEmpty == true))
+
+    // clearInbox with inboxShowAll=false only clears visible (scoped) questions, never silently wiping hidden other-project questions
+    c.inboxShowAll = false
+    c.clearInbox()
+    check("inbox Clear all: dismisses only visible (Auth + project-less) questions, preserving hidden Metrics + Billing questions",
+          c.scopedWaiting.isEmpty && Set(c.waiting.compactMap(\.key)) == Set(["add-metrics", "fix-billing"]))
+
+    // 5. Away hours + project scope interaction (preserves daily budget & exemptions)
+    c.questions = []; c.bannerBudget = 0; c.resetBannerBudget(); c.awayHoursEnabled = true
+    clock = at(4, 0); m = diagCount(); c.lastBanner = nil
+    c.ping(#"{"text": "fix-billing: 4am?\nOptions: ok | no", "key": "fix-billing-4am", "ws": ["fix-billing"], "ping_kind": "agent-stuck"}"#)
+    check("away + project scope: out-of-scope 04:00 ping logs why=project immediately and is NOT held for morning",
+          c.lastBanner == nil && diagWhys(since: m) == ["project"] && c.waiting.first { $0.key == "fix-billing-4am" }?.awayHeldAt == nil)
+
+    // Hold a Metrics ping at 04:00 while Metrics window is open; close Metrics window before 08:00; morning flush logs why=project (not budget or shown)
+    c.ping(#"{"text": "add-metrics: 4am?\nOptions: ok | no", "key": "add-metrics-4am", "ws": ["add-metrics"], "ping_kind": "agent-stuck"}"#)
+    check("away + project scope: in-scope 04:00 Metrics ping IS held for morning",
+          c.waiting.first { $0.key == "add-metrics-4am" }?.awayHeldAt == at(4, 0))
+    openScopes = [authScope]  // user closed the Metrics window before morning
+    clock = at(8, 30); m = diagCount(); c.lastBanner = nil
+    check("away + project scope: morning flush suppresses held Metrics ping with why=project after its window closed",
+          c.flushAwayHeld() == 0 && c.lastBanner == nil && diagWhys(since: m) == ["project"]
+          && c.waiting.contains { $0.key == "add-metrics-4am" && $0.awayHeldAt == nil })
+
+    // 6. Desk round count & Glance pucks scoped to open windows' union
+    openScopes = [authScope]
+    let authGlancePucks = appScopedPucks(pucks, scopes: openScopes, trees: trees)
+    check("glance + round scope: with only Auth open, appScopedPucks and roundDecisionCount exclude Metrics & Billing",
+          authGlancePucks.compactMap { $0["name"] as? String }.sorted() == ["fix-login", "twin-ws"]
+          && c.roundDecisionCount() == 1)  // only fix-login's waiting agent; fix-billing & add-metrics excluded
+}

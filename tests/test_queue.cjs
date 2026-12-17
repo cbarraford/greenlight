@@ -1185,6 +1185,56 @@ test("Desk round footer: Return's action is shown only where it does something; 
   assert.match(await page.textContent("#dq .dqft"), /Esc close/);
 });
 
+test("Issue #664: Decision Queue and bell count scope pings and board items to the window's project selector; project-less pings show everywhere", async page => {
+  const mk = (name, repo, extra = {}) => ({name, path: `/wt/${repo}/${name}`, repo, project: `acme/${repo}`, goal: "Goal",
+    state: "working", why: "", progress: 0, steps: [], step_index: 0, step: "ci", owner: "agent", hidden: false, action: "",
+    changed: null, agent: {state: "idle", type: "claude", last: "", since: 1, task: "", tool: "", input: ""}, mr: null,
+    branch: name, puck: null, sig: name, built: true, ...extra});
+  const pucks = [
+    mk("fix-auth", "auth", {state: "needs", agent: {state: "waiting", type: "claude", last: "Run auth tests?", since: 100, task: "", tool: "", input: ""}}),
+    mk("add-metrics", "metrics", {state: "working"}),
+    mk("ready-metrics", "metrics", {state: "raised", moves: [{kind: "merge", target: "main"}]}),
+    mk("fix-billing", "billing", {state: "needs", agent: {state: "waiting", type: "claude", last: "Check invoice?", since: 100, task: "", tool: "", input: ""}}),
+  ];
+  const pings = [
+    {id: "p-auth", text: "Auth ping: ship fix-auth?", options: ["Yes", "No"], ts: 10, ws: ["fix-auth"], ping: true, delivery: "banner"},
+    {id: "p-metrics", text: "Metrics ping: deploy add-metrics?", options: ["Yes", "No"], ts: 20, ws: ["add-metrics"], ping: true, delivery: "banner"},
+    {id: "p-billing", text: "Billing ping: refund fix-billing?", options: ["Yes", "No"], ts: 30, ws: ["fix-billing"], ping: true, delivery: "banner"},
+    {id: "p-global", text: "Forge outage: retry?", options: ["Retry", "Wait"], ts: 40, ws: [], ping: true, delivery: "banner"},
+  ];
+  await page.evaluate(([pk, ps]) => {
+    localStorage.clear();
+    window.mc.update({ts: 3000, scanned: 3000, pucks: pk});
+    window.mc.bell(ps.length, false, ps.filter(p => p.ws.length));
+    window.mc.decisions({busy: false, claude: true, approvals: [], pings: ps});
+  }, [pucks, pings]);
+
+  // All projects (paths == null): every ping + board item is counted (unchanged)
+  assert.equal(await page.evaluate(() => dqCount()), 7);  // 4 pings + 2 waiting agents + 1 raised MR
+
+  // Window 1 scoped to Auth: only Auth ping, project-less ping, and Auth waiting agent
+  await page.evaluate(() => window.mc.paths(["/wt/auth/fix-auth"], ["auth"]));
+  assert.equal(await page.evaluate(() => dqCount()), 3);
+  await page.click("button.dqbtn");
+  await page.waitForSelector("#dq");
+  assert.deepEqual((await rows(page)).map(r => r.key), ["q:p-auth", "q:p-global", "w:fix-auth"]);
+  await page.keyboard.press("Escape");
+
+  // Window 2 scoped to Metrics: only Metrics ping, project-less ping, and Metrics raised MR
+  await page.evaluate(() => window.mc.paths(["/wt/metrics/add-metrics", "/wt/metrics/ready-metrics"], ["metrics"]));
+  assert.equal(await page.evaluate(() => dqCount()), 3);
+  // Clicking a Metrics banner opens the queue directly on q:p-metrics
+  await page.evaluate(() => window.mc.queue(true, "q:p-metrics"));
+  await page.waitForSelector("#dq");
+  assert.deepEqual((await rows(page)).map(r => r.key), ["q:p-metrics", "q:p-global", "m:ready-metrics"]);
+  assert.equal((await sel(page)).key, "q:p-metrics", "banner click opens Decision Queue focused on its ping");
+  await page.keyboard.press("Escape");
+
+  // Back to All projects (null): every item returns
+  await page.evaluate(() => window.mc.paths(null, null));
+  assert.equal(await page.evaluate(() => dqCount()), 7);
+});
+
 (async () => {
   const browser = await launchBrowser();
   let failed = 0;

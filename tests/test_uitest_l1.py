@@ -21,6 +21,7 @@ Proves, against the real WKWebView dashboards and the app's own window bookkeepi
   window's floor that's up, as ⌘N from Settings copies it. UITEST_FULLSCREEN=1 also checks Chief's scope in a full-screen
   Center (opt in: it takes over the display's Spaces).
 """
+import contextlib
 import json
 import os
 import subprocess
@@ -991,7 +992,105 @@ def main():
         wait(lambda: not any(d.get("l1") for d in l1(ui)["savedTerms"]) and a_base not in terms(ui), what="their Basements to go with them")
 
         print("ok  closing every extra L1 window forgets it (nothing left to reopen); zero page errors")
+
+        # 7. Issue #664: Notifications follow each window's project selector across two windows (Main=Auth, L1=Metrics)
+        project_notifications(ui)
     print(f"all L1 multi-window uitest checks passed (shots in {shots})")
+
+
+def project_notifications(ui):
+    """Issue #664: Two Center windows with different project selections (Main=Auth, L1=Metrics) scope banners,
+    banner clicks, Decision Queue items, inbox counts, and menu bar counts; project-less pings show everywhere."""
+    env = {**os.environ, "GREENLIGHT_HOME": str(ui.home)}
+    keys = ["uitest-p664-auth", "uitest-p664-metrics", "uitest-p664-global", "uitest-p664-closed"]
+
+    def cli(*args):
+        p = subprocess.run([sys.executable, str(ROOT / "scripts" / "greenlight.py"), *args],
+                           env=env, capture_output=True, text=True, timeout=15)
+        assert p.returncode == 0, (args, p.stdout, p.stderr)
+
+    def send_ping(key, text, ws=None, kind="agent-stuck"):
+        box = ui.home / "outbox.jsonl"
+        before = box.stat().st_size if box.exists() else 0
+        args = ["ping", "--key", key, "--kind", kind]
+        if ws:
+            args += ["--ws", ws]
+        args.append(f"{text}\nOptions: Ship | Wait")
+        cli(*args)
+        with open(box, "rb") as f:
+            f.seek(before)
+            new = [json.loads(b) for b in f.read().splitlines() if b.strip()]
+        assert any(e.get("key") == key for e in new), (key, new)
+
+    # Close leftover standalone terminal windows from earlier sections so only Main (Auth) and L1 (Metrics) are open,
+    # and widen Main back from the narrow relaunch-frame test so hex cells render normally.
+    for tid in sorted(k for k in terms(ui) if k != 0):
+        ui.action("close", window=f"terminal:{tid}")
+    wait(lambda: all(k == 0 for k in terms(ui)), what="extra terminal windows closed")
+    assert ui.action("setFrame", window="dashboard", x=40, y=90, width=1280, height=800)["ok"]
+    pick(ui, "dashboard", ["pauth"])
+    wait(lambda: l1(ui)["main"]["only"] == ["pauth"], what="main window scoped to Auth")
+    m_id = ui.action("newL1", only=["pmetrics"])["id"]
+    wait(lambda: json.loads(ui.eval("dashboard", SHOWN).get("result") or "[]") == ["fix-auth"], what="main dashboard filtered to fix-auth")
+    assert shown(ui, f"l1:{m_id}") == ["add-metrics"]
+    try:
+        # 1. Auth ping: banners, shows in Main (Auth) DQ only, NOT L1 (Metrics) DQ; banner click opens Main inbox
+        ui.action("lastBanner", clear=True)
+        send_ping(keys[0], "Auth p664: ship fix-auth?", ws="fix-auth")
+        b_auth = wait(lambda: (b := ui.action("lastBanner")["info"]) and b.get("text") == "Auth p664: ship fix-auth?" and b,
+                      what="Auth ping banner")
+        ui.wait_for("dashboard", "JSON.stringify(dqItems()).includes('Auth p664: ship fix-auth?')", timeout=15)
+        assert not ui.eval(f"l1:{m_id}", "JSON.stringify(dqItems()).includes('Auth p664: ship fix-auth?')")["result"]
+        assert ui.action("bannerClick", info=b_auth)["ok"]
+        wait(lambda: ui.state()["inboxOpen"] is True, what="Auth banner click opens Main inbox")
+        assert ui.action("closeInbox")["ok"]
+
+        # 2. Metrics ping: banners, shows in L1 (Metrics) DQ only, NOT Main (Auth) DQ; banner click opens L1's DQ on that ping
+        ui.action("lastBanner", clear=True)
+        send_ping(keys[1], "Metrics p664: deploy add-metrics?", ws="add-metrics")
+        b_met = wait(lambda: (b := ui.action("lastBanner")["info"]) and b.get("text") == "Metrics p664: deploy add-metrics?" and b,
+                     what="Metrics ping banner")
+        ui.wait_for(f"l1:{m_id}", "JSON.stringify(dqItems()).includes('Metrics p664: deploy add-metrics?')", timeout=15)
+        assert not ui.eval("dashboard", "JSON.stringify(dqItems()).includes('Metrics p664: deploy add-metrics?')")["result"]
+        assert ui.action("bannerClick", info=b_met)["ok"]
+        qid = b_met["questionID"]
+        ui.wait_for(f"l1:{m_id}", f"ui.dq.open && dqSel() === 'q:{qid}'", timeout=10)
+        assert ui.state()["inboxOpen"] is False, "Metrics banner click must open L1's Decision Queue, not Main's inbox"
+        ui.eval(f"l1:{m_id}", "dqClose(true)")
+
+        # 3. Project-less ping: banners and appears in BOTH windows' Decision Queues
+        ui.action("lastBanner", clear=True)
+        send_ping(keys[2], "Global p664: forge outage?")
+        wait(lambda: (b := ui.action("lastBanner")["info"]) and b.get("text") == "Global p664: forge outage?",
+             what="project-less ping banner")
+        ui.wait_for("dashboard", "JSON.stringify(dqItems()).includes('Global p664: forge outage?')", timeout=15)
+        ui.wait_for(f"l1:{m_id}", "JSON.stringify(dqItems()).includes('Global p664: forge outage?')", timeout=15)
+
+        # 4. Close the Metrics L1 window (now only Main=Auth is open): a Metrics ping posts NO banner,
+        # does not raise scopedWaitingCount / appScopedWaitingCount / menuBarCount, and stays in inbox (waitingCount)
+        assert ui.action("close", window=f"l1:{m_id}")["ok"]
+        wait(lambda: not l1(ui)["others"], what="Metrics L1 window closed")
+        before_st = ui.state()
+        ui.action("lastBanner", clear=True)
+        send_ping(keys[3], "Closed metrics p664: still in inbox?", ws="add-metrics", kind="keep-draft")
+        wait(lambda: any(q["key"] == keys[3] and not q["answer"] for q in ui.state()["inbox"]),
+             what="out-of-scope Metrics ping stays in inbox")
+        time.sleep(0.5)
+        after_st = ui.state()
+        assert ui.action("lastBanner")["info"] is None, "out-of-scope ping must not post a banner"
+        assert after_st["waitingCount"] == before_st["waitingCount"] + 1, (before_st, after_st)
+        assert after_st["scopedWaitingCount"] == before_st["scopedWaitingCount"], (before_st, after_st)
+        assert after_st["appScopedWaitingCount"] == before_st["appScopedWaitingCount"], (before_st, after_st)
+        assert after_st["menuBarCount"] == before_st["menuBarCount"], (before_st, after_st)
+        assert not ui.eval("dashboard", "JSON.stringify(dqItems()).includes('Closed metrics p664: still in inbox?')")["result"]
+        print("ok  #664: two windows (Main=Auth, L1=Metrics) scope banners, click routing, Decision Queues, inbox, and menu bar counts")
+    finally:
+        for k in keys:
+            with contextlib.suppress(AssertionError):
+                cli("resolve", k, "uitest cleanup")
+        if any(o["id"] == m_id for o in l1(ui)["others"]):
+            ui.action("close", window=f"l1:{m_id}")
+        pick(ui, "dashboard", ["*"])
 
 
 if __name__ == "__main__":

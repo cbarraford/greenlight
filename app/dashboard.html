@@ -6885,11 +6885,32 @@ function dqWs(name, q){  // the asking host's workspace of that name, not a same
   const p = name && ui.snap && ui.snap.pucks.find(p => p.name === name && askedHere(q, p));
   return p ? {ws: p.name, path: p.path} : {};
 }
+function dqPingInView(q){
+  if (!ui.paths) return true;  // All projects selected: behaviour unchanged
+  const ws = arr(q.ws).filter(Boolean);
+  if (!ws.length) return true;  // Pings that belong to no project show everywhere
+  const pucks = arr(ui.snap?.pucks), trees = arr(ui.snap?.trees);
+  let resolved = 0;
+  for (const name of ws) {
+    const matchedPucks = pucks.filter(p => p.name === name && askedHere(q, p));
+    if (matchedPucks.length) {
+      resolved += matchedPucks.length;
+      if (matchedPucks.some(inView)) return true;
+      continue;
+    }
+    const matchedTrees = trees.filter(t => t && (t.name === name || t.path === name) && askedHere(q, t));
+    if (matchedTrees.length) {
+      resolved += matchedTrees.length;
+      if (matchedTrees.some(t => (ui.pathSet && ui.pathSet.has(t.path)) || (ui.repoSet && t.project && ui.repoSet.has(t.project)))) return true;
+    }
+  }
+  return resolved === 0;  // Unresolved workspace (e.g. before snapshot loads or deleted): show everywhere
+}
 function dqPings(){
   const d = ui.decisions;
   const list = d ? arr(d.pings) : arr(ui.bell.asked).map(q => ({...q, ping: true}));
   // board pings stay on the workspace card/hex only (covers both mc.decisions and the ui.bell.asked fallback)
-  return list.filter(q => q && q.delivery !== "board");
+  return list.filter(q => q && q.delivery !== "board" && dqPingInView(q));
 }
 function dqPingItem(q){
   const opts = arr(q.options).map(String), info = q.ping !== false && !opts.length, ws = arr(q.ws), send = t => { dqSendStart(q.id); ansPost({...q, ws}, t) };
@@ -6947,7 +6968,7 @@ function dqLandItem(p){
 function dqAll(){  // every item, in queue order, before skips and snoozes
   const out = [...dqPings().map(dqPingItem), ...(ui.decisions ? arr(ui.decisions.approvals) : []).map(dqApprovalItem)];
   for (const p of ui.snap ? ui.snap.pucks : []) {
-    if (isParked(p) || ui.acting[p.name]) continue;  // one in flight left with its click, as its hex did
+    if (!inView(p) || isParked(p) || ui.acting[p.name]) continue;  // one outside this window's projects or in flight is skipped, as its hex is
     if (p.agent && p.agent.state === "waiting") out.push(dqAgentItem(p));
     if (p.steward_drift) out.push(dqDriftItem(p));
     if ((p.answering ? p.was : p.state) === "raised") out.push(dqLandItem(p));  // a question answered on it leaves its merge or sign-off waiting
@@ -7567,7 +7588,18 @@ window.mc = {
   },
   chat(open, n){ ui.chat = {open, n}; render() },
   decisions(d){ ui.decisions = d && typeof d === "object" ? {pings: arr(d.pings), approvals: arr(d.approvals), busy: !!d.busy, claude: d.claude !== false, round: d.round && typeof d.round === "object" ? d.round : null} : null; dqReturned(); render() },  // the queue's app-side gates
-  queue(force){ dqToggle(!!force) },  // ⌘⇧U from the menu
+  queue(force, selectKey){  // ⌘⇧U from the menu, or a clicked banner selecting its ping
+    if (selectKey) {
+      ui.dq.t = 0;
+      if (ui.dq.round) dqExitRound();
+      dqOpen();
+      ui.dq.sel = String(selectKey);
+      render();
+      dqFocus();
+      return;
+    }
+    dqToggle(!!force);
+  },
   round(opts){ dqOpenRound(opts) },  // Desk round: ranked by cost of waiting, drafted answers, capped at 10
   mode(m){
     ui.only = m.only || null; ui.away = m.away || [];

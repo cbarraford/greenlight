@@ -28,7 +28,7 @@ extension App {
         guard let b = m.body as? [String: Any], let cmd = b["cmd"] as? String, let from = m.webView else { return }
         Diag.enter("dash:" + cmd); defer { Diag.leave() }
         let l = l1(from)  // a second Greenlight Center window: its own projects and chat
-        if cmd == "ready", let l { l.pushedRepos = ""; l.pushedChat = ""; l.c.attached = [] }
+        if cmd == "ready", let l { l.pushedRepos = ""; l.pushedChat = ""; l.pushedBell = ""; l.pushedDecisions = ""; l.pushedDecisionsSig = ""; l.c.attached = [] }
         if cmd == "ready" {
             painted(from)
             from.callJSRawJSON("window.mc && mc.mode", modeJSON(for: from))
@@ -111,24 +111,27 @@ extension App {
             let secs = max(0.0, (b["secs"] as? NSNumber)?.doubleValue ?? 0.0)
             let slot = String((b["slot"] as? String ?? "").prefix(40))
             greenlight.recordRound(slot: slot, n: n, settled: settled, answered: answered, secs: secs)
-            pushedDecisions = ""; tick()
+            invalidateScopedSurfaces(); tick()
         }
-        // An answer from a lifted workspace's page: the same as answering that question in the bell.
+        // An answer from a lifted workspace's page or Decision Queue: answers that window's chat question or greenlight's outbox ping.
         if cmd == "answerPing", let id = b["id"] as? String, let text = b["text"] as? String,
            !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            if let q = greenlight.openQuestions.first(where: { $0.id.uuidString == id }) {
+            if let l, let q = l.c.openQuestions.first(where: { $0.id.uuidString == id }) {
+                l.c.recordPingOpen(q, via: "board")
+                b["dismiss"] as? Bool == true ? l.c.answer(q, "(dismissed)", send: false) : l.c.answer(q, text)
+            } else if let q = greenlight.openQuestions.first(where: { $0.id.uuidString == id }) {
                 greenlight.recordPingOpen(q, via: "board")
-                b["dismiss"] as? Bool == true ? greenlight.answer(q, "(dismissed)", send: false) : greenlight.answer(q, text)
+                b["dismiss"] as? Bool == true ? greenlight.answer(q, "(dismissed)", send: false) : greenlight.answer(q, text, replyTo: l?.c)
             } else {  // closed or answered elsewhere first: the queue hears it now, not after its give-up timer (not counted as answered)
                 broadcastJS("window.mc && mc.answerState", [["id": id, "ws": [String](), "state": "stale", "why": "already closed"]])
             }
-            pushedBell = ""; pushedDecisions = ""; tick()  // re-push even when it was already answered elsewhere, so the page drops its "Sending…"
+            invalidateScopedSurfaces(); tick()  // re-push even when it was already answered elsewhere, so the page drops its "Sending…"
         }
         if cmd == "toggleChat" { toggleChat(in: l) }  // the window's own chat
         if cmd == "queue" { lastQueue = Date(); greenlight.inboxOpen = false }  // the page opened its own queue on ⌘⇧U or the bell: close the native inbox and dedupe the menu key
-        // The Decision Queue's Approve & run / Deny of a Chief call (the main chat's; the page arms Bash first)
+        // The Decision Queue's Approve & run / Deny of a Chief call (this window's Chief; the page arms Bash first)
         if cmd == "approve" || cmd == "deny", let id = b["id"] as? String, UUID(uuidString: id) != nil {
-            greenlight.decideApproval(id, approve: cmd == "approve", always: b["always"] as? Bool == true); pushedDecisions = ""; tick()
+            (l?.c ?? greenlight).decideApproval(id, approve: cmd == "approve", always: b["always"] as? Bool == true); invalidateScopedSurfaces(); tick()
         }
         if cmd == "context", let items = b["items"] as? [[String: Any]] {
             let c = l?.c ?? greenlight

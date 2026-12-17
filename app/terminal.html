@@ -2881,7 +2881,7 @@ function readyDone(o){
   box.innerHTML = o.error ? `<b>Didn't mark it ready</b><code>${esc(o.error)}</code>` : I.check + `<span><b>${esc(o.ref)} is ready for review</b><small>Out of draft</small></span>`;
 }
 function mergeDone(o){
-  if (autoMerge.delete(o.path)) return post({cmd: "notify", kind: "auto-merge", title: o.error ? `Didn't merge ${wsName(o.path)}` : `Merged ${o.ref} into ${o.target}`, body: o.error || "Auto-run: greenlight merged it"});
+  if (autoMerge.delete(o.path)) return post({cmd: "notify", kind: "auto-merge", ws: o.path || "", title: o.error ? `Didn't merge ${wsName(o.path)}` : `Merged ${o.ref} into ${o.target}`, body: o.error || "Auto-run: greenlight merged it"});
   const box = cardWs === o.path && !$("card").hidden && $("card").querySelector(".mg.st");
   if (!box) return o.error ? ask({icon: "warn", title: `Didn't merge ${wsName(o.path)}`, text: esc(o.error), cancel: false}) : toast(`Merged ${o.ref} into ${o.target}`);
   box.className = "mg " + (o.error ? "no" : "ok");
@@ -5840,9 +5840,9 @@ function autoRun(){
       if (!mv.some(x => x.kind === t.auto.kind)) {
         if (t === cur && document.hasFocus()) continue;  // you're in it: it closes once you look away
         if (t.auto.kind === "ci" && /^(created|waiting|preparing|pending|running|scheduled)/.test(w.mr?.pipeline || "")) continue;  // done when it passes, not while it runs
-        post({cmd: "notify", kind: "auto-run-done", title: `Done: ${tabName(t)}`, body: `Auto-run on ${wsName(w.path)} finished; its tab closed`}); closeTab(t);
+        post({cmd: "notify", kind: "auto-run-done", ws: w.path || "", title: `Done: ${tabName(t)}`, body: `Auto-run on ${wsName(w.path)} finished; its tab closed`}); closeTab(t);
       } else if (!t.auto.told && (!w.pushed || w.pushed === w.mr?.sha)) {  // still there once greenlight has seen what's pushed: it stopped at its gate, or couldn't fix it
-        t.auto.told = true; save(); post({cmd: "notify", kind: "auto-run-stuck", title: `${tabName(t)} needs you`, body: `Auto-run on ${wsName(w.path)} stopped; its tab is waiting in the Basement`});
+        t.auto.told = true; save(); post({cmd: "notify", kind: "auto-run-stuck", ws: w.path || "", title: `${tabName(t)} needs you`, body: `Auto-run on ${wsName(w.path)} stopped; its tab is waiting in the Basement`});
       }
     }
     const key = x => `${w.path}|${x.kind}|${x.sha}`, x = mv.find(x => x.auto && !(w.attempts?.stuck && x.kind !== "merge") && !autoDone.includes(key(x)));  // the most urgent not yet tried on this head

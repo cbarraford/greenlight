@@ -19,7 +19,7 @@ struct Tip: ViewModifier {
 struct Inbox: View {
     @ObservedObject var c: Core
     var body: some View {
-        let w = c.waiting, open = c.inboxFocus?.id
+        let w = c.inboxWaiting, otherN = c.otherProjectWaitingCount, open = c.inboxFocus?.id
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: DS.Space.s8) {
                 Text("Inbox").font(sys(size: DS.TypeRole.label.size, weight: .medium)).foregroundColor(dim)
@@ -29,13 +29,24 @@ struct Inbox: View {
                         .accessibilityLabel("\(w.count) waiting")
                 }
                 Spacer()  // no close button: Esc, the bell or a click outside closes it, as a popover
+                if c.inboxShowAll && otherN > 0 {
+                    Button("This project") { c.inboxShowAll = false }
+                        .buttonStyle(.plain).font(sys(size: DS.TypeRole.caption.size)).foregroundColor(sub)
+                        .help("Show only questions in this window's selected projects")
+                }
             }.padding(.horizontal, DS.Space.s16).padding(.top, DS.Space.s12).padding(.bottom, DS.Space.s4)
             if w.isEmpty {
                 HStack(alignment: .top, spacing: DS.Space.s12) {
                     Image(ds: "done", size: iconSize(DS.TypeRole.title.size)).foregroundColor(dim)
                     VStack(alignment: .leading, spacing: 2) {
                         Text("No questions waiting").fontWeight(.semibold)
-                        Text("The bell lights up when \(c.name) needs a decision.").font(sys(size: DS.TypeRole.label.size)).foregroundColor(dim)
+                        Text(otherN > 0 ? "\(otherN) waiting in other projects." : "The bell lights up when \(c.name) needs a decision.")
+                            .font(sys(size: DS.TypeRole.label.size)).foregroundColor(dim)
+                        if otherN > 0 {
+                            Button("Show all projects (\(otherN))") { c.inboxShowAll = true }
+                                .buttonStyle(.plain).font(sys(size: DS.TypeRole.label.size)).foregroundColor(accent)
+                                .padding(.top, DS.Space.s4)
+                        }
                     }
                 }.frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, DS.Space.s16).padding(.top, DS.Space.s8).padding(.bottom, DS.Space.s16)
             } else {
@@ -43,6 +54,13 @@ struct Inbox: View {
                     ForEach(w) { q in if q.id == open { QuestionRow(c: c, q: q) } else { InboxLine(c: c, q: q) } }
                 }.padding(.vertical, DS.Space.s4)
                 ViewThatFits(in: .vertical) { rows; ScrollView { rows } }
+                if !c.inboxShowAll && otherN > 0 {
+                    HStack {
+                        Button("Show \(otherN) from other projects") { c.inboxShowAll = true }
+                            .buttonStyle(.plain).font(sys(size: DS.TypeRole.caption.size)).foregroundColor(sub)
+                        Spacer()
+                    }.padding(.horizontal, DS.Space.s16).padding(.bottom, DS.Space.s8)
+                }
             }
             // the last few answered, and every answer greenlight gave for you in the last day (each with its Undo)
             let answered = c.questions.filter { $0.answer != nil }, last = Set(answered.suffix(3).map(\.id))

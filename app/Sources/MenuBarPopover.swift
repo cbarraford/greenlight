@@ -157,9 +157,10 @@ struct GlanceView: View {
 
     var body: some View {
         let _ = c.look  // re-render when appearance, accent or text size flips while open
+        let visibleWaiting = c.appScopedWaiting
         VStack(alignment: .leading, spacing: DS.Space.s16) {  // sections parted by space, not lines (§4)
             strip
-            if let q = c.waiting.first { question(q, more: c.waiting.count - 1) }
+            if let q = visibleWaiting.first { question(q, more: visibleWaiting.count - 1) }
             else if let p = g.prompt { agentPrompt(p, more: g.promptMore) }
             if !g.meters.isEmpty { meters.id(c.look) }  // rows and bars keep their ink across a light/dark flip unless rebuilt (their data didn't change)
             triggers

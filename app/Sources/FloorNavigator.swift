@@ -211,19 +211,32 @@ extension App {
         DispatchQueue.main.async { self.window.makeFirstResponder(self.fluid) }  // pull focus out of the native chat composer so j/k/1-9/Esc hit the queue
         fluid.callJS("window.mc && mc.queue", [away])
     }
-    /// Opens the Decision Queue in Desk Round mode (from a round banner click).
-    func openRound(settled: Int = 0, slot: String = "") {
+    /// Opens the Decision Queue in Desk Round mode (from a round banner click), in `l` when provided or the main Center otherwise.
+    func openRound(settled: Int = 0, slot: String = "", in l: L1? = nil) {
         lastQueue = Date(); greenlight.inboxOpen = false
+        if let l {
+            if l.down { l1Up(l) } else { presentWindow(l.w) }
+            DispatchQueue.main.async { l.w.makeFirstResponder(l.web) }
+            l.web.callJS("window.mc && mc.round", [["settled": max(0, settled), "slot": slot]])
+            return
+        }
         if !headedUp { ride(up: true) } else if !riding { show() }
         DispatchQueue.main.async { self.window.makeFirstResponder(self.fluid) }
         fluid.callJS("window.mc && mc.round", [["settled": max(0, settled), "slot": slot]])
     }
-    /// Opens the Decision Queue directly (never toggles shut), e.g. from a post-away-hours morning summary banner.
-    func openDecisionQueue() {
+    /// Opens the Decision Queue directly (never toggles shut), e.g. from a banner click or away-hours summary, in `l` or main Center.
+    func openDecisionQueue(in l: L1? = nil, selectKey: String? = nil) {
         greenlight.inboxOpen = false
+        let args: [Any] = selectKey.map { [true, $0] } ?? [true]
+        if let l {
+            if l.down { l1Up(l) } else { presentWindow(l.w) }
+            DispatchQueue.main.async { l.w.makeFirstResponder(l.web) }
+            l.web.callJS("window.mc && mc.queue", args)
+            return
+        }
         if !headedUp { ride(up: true) } else if !riding { show() }
         DispatchQueue.main.async { self.window.makeFirstResponder(self.fluid) }
-        fluid.callJS("window.mc && mc.queue", [true])
+        fluid.callJS("window.mc && mc.queue", args)
     }
     @objc func appGoUp() { goUp(in: keyCenterWindow) }
     /// ⌘⇧G in window `k`: a second Center's Basement or popped-out chat goes up to that Center; in that Center, it stays up (issue

@@ -206,10 +206,13 @@ extension App {
             let n = String((b["name"] as? String ?? "").trimmingCharacters(in: .whitespaces).prefix(60)); greenlight.localName = n == localDefault ? "" : n
         case "notify":  // auto-run's jobs, and an agent that finished or wants you (the page sends one per change, any window)
             if let t = b["title"] as? String, let body = b["body"] as? String {
-                let pane: [String: Any]? = (b["pane"] as? Int).map { ["wid": wid, "windowNumber": web?.window?.windowNumber ?? -1, "pane": $0, "session": String((b["session"] as? String ?? "").prefix(100)), "ws": String((b["ws"] as? String ?? "").prefix(300))] }
+                let wsRaw = String((b["ws"] as? String ?? "").prefix(300))
+                let pane: [String: Any]? = (b["pane"] as? Int).map { ["wid": wid, "windowNumber": web?.window?.windowNumber ?? -1, "pane": $0, "session": String((b["session"] as? String ?? "").prefix(100)), "ws": wsRaw] }
                 let rawKind = (b["kind"] as? String) ?? ""
                 let pingKind = terminalNotifyKinds.contains(rawKind) ? rawKind : (pane != nil ? "terminal" : "auto-run")
-                greenlight.notify(title: String(t.prefix(200)), body: String(body.prefix(500)), subtitle: nil, reply: false, pane: pane, pingKind: pingKind)
+                let wsHost = wsRaw.isEmpty ? nil : workspaceHost(path: wsRaw, fallback: greenlight.chatHost)
+                greenlight.notify(title: String(t.prefix(200)), body: String(body.prefix(500)), subtitle: nil, reply: false, pane: pane, pingKind: pingKind,
+                                  workspaces: wsRaw.isEmpty ? nil : [wsRaw], pingHost: wsHost)
             }
         case "copy":
             if let s = b["text"] as? String { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(s, forType: .string) }
