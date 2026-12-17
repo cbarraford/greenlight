@@ -1674,7 +1674,7 @@ def _send_demotion_notice(ev, ping, *, existing_keys=None):
     risk_ = ev["risk"] if ev.get("risk") in PROMOTE_RISKS else "low"
     raw_good, raw_n = decisions._num(ev.get("outcome_good")), decisions._num(ev.get("outcome_n"))
     good = int(raw_good) if raw_good is not None and raw_good >= 0 else 0
-    n = int(raw_n) if raw_n is not None and raw_n > 0 else DEMOTE_WINDOW
+    n = int(raw_n) if raw_n is not None and raw_n >= 1 else DEMOTE_WINDOW
     ts = int(decisions._num(ev.get("ts")) or time.time())
     key = f"@demote:{kind}:{repo}:{ts}"
     info: dict[str, Any] = {"kind": kind, "repo": repo, "risk": risk_, "outcome_good": good, "outcome_n": n,
