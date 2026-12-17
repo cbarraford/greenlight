@@ -497,8 +497,16 @@ struct MsgView: View, Looked {
     }
 }
 
-/// Greenlight's markdown as blocks: paragraphs, and list items with a hanging indent (md() alone leaves "- " literal).
+/// Greenlight's markdown as blocks: headings, paragraphs, and list items with a hanging indent (md() alone leaves "- " and "### " literal).
 struct MDText: View, Looked {
+    struct Block: Equatable, Sendable {
+        var mark: String? = nil
+        var indent: Int = 0
+        var heading: Int = 0  // ATX heading level 1...6, or 0 for paragraphs and list items
+        var text: String
+        var gap: Bool = true
+    }
+
     let text: String
     var body: some View {
         let bs = blocks
@@ -510,18 +518,29 @@ struct MDText: View, Looked {
                         Text(md(b.text)).fixedSize(horizontal: false, vertical: true)
                     }
                     .padding(.leading, CGFloat(b.indent) * DS.Space.s16).padding(.top, b.gap ? 0 : -DS.Space.s4)  // items 4pt apart, paragraphs 8
+                } else if b.heading > 0 {
+                    Text(md(b.text))
+                        .font(headingFont(b.heading))
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.top, i > 0 ? DS.Space.s4 : 0)
+                        .accessibilityAddTraits(.isHeader)
                 } else {
                     Text(md(b.text)).fixedSize(horizontal: false, vertical: true)
                 }
             }
         }
     }
+    /// Heading typography (§3, §10.18): `#` uses title-sm, `##`–`######` use strong, scaled with Settings › Text size.
+    func headingFont(_ level: Int) -> Font {
+        let role = level == 1 ? DS.TypeRole.titleSm : DS.TypeRole.strong
+        return chatFace(size: role.size, weight: mono ? .bold : role.fontWeight)
+    }
     /// The list mark: the item's own (a number, or a muted dot), Phosphor's `*`.
     func bullet(_ mark: String, _ n: Int) -> Text {
         Text(mono && mark == "•" ? "*" : mark).foregroundColor(dim)
     }
     /// Item i's place (from 1) in its list, counting back to the item that opened it.
-    func nth(_ bs: [(mark: String?, indent: Int, text: String, gap: Bool)], _ i: Int) -> Int {
+    func nth(_ bs: [Block], _ i: Int) -> Int {
         var n = 0, j = i
         while j >= 0, bs[j].mark != nil, bs[j].indent >= bs[i].indent {
             if bs[j].indent == bs[i].indent { n += 1; if bs[j].gap { break } }
@@ -530,32 +549,59 @@ struct MDText: View, Looked {
         return max(n, 1)
     }
     private static let listMarkRegex = try! NSRegularExpression(pattern: #"^ *([-*+•]|\d+[.)]) +"#)
+    private static let headingRegex = try! NSRegularExpression(pattern: #"^ {0,3}(#{1,6})[ \t]+"#)
     private final class BlocksBox {
-        let blocks: [(mark: String?, indent: Int, text: String, gap: Bool)]
-        init(_ b: [(mark: String?, indent: Int, text: String, gap: Bool)]) { blocks = b }
+        let blocks: [Block]
+        init(_ b: [Block]) { blocks = b }
     }
     nonisolated(unsafe) private static let blocksCache: NSCache<NSString, BlocksBox> = {
         let c = NSCache<NSString, BlocksBox>()
         c.countLimit = 512
         return c
     }()
+    /// Strips CommonMark's optional closing `#` run when preceded by whitespace (or covering the whole string).
+    private static func headingBody(_ raw: Substring) -> String {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard s.hasSuffix("#") else { return s }
+        var end = s.endIndex
+        while end > s.startIndex, s[s.index(before: end)] == "#" { end = s.index(before: end) }
+        if end == s.startIndex { return "" }
+        let before = s[s.index(before: end)]
+        if before == " " || before == "\t" {
+            return String(s[..<end]).trimmingCharacters(in: .whitespaces)
+        }
+        return s
+    }
     /// gap: a list item that starts a list (paragraph spacing above) rather than continuing one.
-    var blocks: [(mark: String?, indent: Int, text: String, gap: Bool)] {
+    var blocks: [Block] { Self.parseBlocks(text) }
+
+    static func parseBlocks(_ text: String) -> [Block] {
         let key = text as NSString
         if let hit = Self.blocksCache.object(forKey: key) { return hit.blocks }
-        var out: [(mark: String?, indent: Int, text: String, gap: Bool)] = [], para: [String] = [], fence = false
-        func flush() { if !para.isEmpty { out.append((nil, 0, para.joined(separator: "\n"), true)); para = [] } }
+        var out: [Block] = [], para: [String] = [], fence = false
+        func flush() { if !para.isEmpty { out.append(Block(text: para.joined(separator: "\n"))); para = [] } }
         for line in text.components(separatedBy: "\n") {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             if trimmed.hasPrefix("```") { fence.toggle(); para.append(line); continue }
             if fence { para.append(line); continue }
             let ns = line as NSString
-            if let m = Self.listMarkRegex.firstMatch(in: line, range: NSRange(location: 0, length: ns.length)),
+            let fullRange = NSRange(location: 0, length: ns.length)
+            if let hm = Self.headingRegex.firstMatch(in: line, range: fullRange),
+               let fullR = Range(hm.range, in: line),
+               let hashesR = Range(hm.range(at: 1), in: line) {
+                let body = headingBody(line[fullR.upperBound...])
+                if !body.isEmpty {
+                    flush()
+                    out.append(Block(heading: line[hashesR].count, text: body))
+                    continue
+                }
+            }
+            if let m = Self.listMarkRegex.firstMatch(in: line, range: fullRange),
                let r = Range(m.range, in: line) {
                 let gap = !para.isEmpty || out.last?.mark == nil
                 flush()
                 let mark = line[r].trimmingCharacters(in: .whitespaces)
-                out.append((mark.first?.isNumber == true ? mark : "•", line.prefix { $0 == " " }.count / 2, String(line[r.upperBound...]), gap))
+                out.append(Block(mark: mark.first?.isNumber == true ? mark : "•", indent: line.prefix { $0 == " " }.count / 2, text: String(line[r.upperBound...]), gap: gap))
             } else if trimmed.isEmpty {
                 flush()
             } else if para.isEmpty, line.hasPrefix("  "), let last = out.last, last.mark != nil {

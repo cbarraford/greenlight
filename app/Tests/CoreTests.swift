@@ -2037,6 +2037,51 @@ func runBriefUnitTests(check: (String, Bool) -> Void) {
           SettingsView.matches(SettingsView.gl, query: "morning").contains { $0.0 == "Autonomy" }
           && SettingsView.matches(SettingsView.gl, query: "handoff").contains { $0.0 == "Autonomy" }
           && SettingsView.matches(SettingsView.mac, query: "briefs").contains { $0.0 == "Chat & voice" })
+
+    // 7. MDText parses ATX headings (#..######) cleanly for briefs and general chat markdown without leaking literal hashes
+    let briefMD = """
+    **Morning brief**
+
+    ### Overnight
+    1 merged, 1 moved.
+    - Merged: acme/api#101 — Fix auth retry
+
+    ### Waiting on you
+    1. **acme/api#99** — Merge #99 to main now?
+    2. **ws-ci** — Pause dispatches?
+    """
+    let briefBlocks = MDText.parseBlocks(briefMD)
+    let briefHeadings = briefBlocks.filter { $0.heading > 0 }
+    let edgeMD = """
+    # Title
+    ## Section ###
+    ### C#
+    ###### Deep #1
+    ### Status 🟢\r
+    #123 is an issue ref
+    ####### seven hashes
+        # indented code
+    ###\u{20}\u{20}\u{20}
+    ### ###
+    ```python
+    # comment inside fence
+    ```
+    """
+    let edgeBlocks = MDText.parseBlocks(edgeMD)
+    let edgeHeadings = edgeBlocks.filter { $0.heading > 0 }
+    let edgeParas = edgeBlocks.filter { $0.heading == 0 && $0.mark == nil }.map(\.text).joined(separator: "\n")
+    check("brief markdown: MDText parses ATX headings (#..######), strips closing hashes, preserves non-headings and fenced code",
+          briefHeadings.map(\.heading) == [3, 3]
+          && briefHeadings.map(\.text) == ["Overnight", "Waiting on you"]
+          && briefBlocks.allSatisfy { !$0.text.hasPrefix("### ") }
+          && briefBlocks.first(where: { $0.mark == "1." })?.gap == true
+          && briefBlocks.first(where: { $0.mark == "2." })?.gap == false
+          && edgeHeadings.map(\.heading) == [1, 2, 3, 6, 3]
+          && edgeHeadings.map(\.text) == ["Title", "Section", "C#", "Deep #1", "Status 🟢"]
+          && edgeParas.contains("#123 is an issue ref")
+          && edgeParas.contains("####### seven hashes")
+          && edgeParas.contains("# indented code")
+          && edgeParas.contains("# comment inside fence"))
 }
 
 /// Runs the main run loop until `done()` holds or `secs` pass: a fixed short spin flakes on a loaded runner, where the
@@ -4071,6 +4116,37 @@ func runSettingsChoiceAccessibilityTest(check: (String, Bool) -> Void) {
     let button = choice()
     check("Settings choice exposes a named button and activates through accessibility",
           button?.accessibilityRole?() == .button && button?.accessibilityPerformPress?() == true && presses == 1)
+
+    // Real rendered MDText view: brief ATX headings must render their titles with zero literal "###" syntax.
+    let mdSample = "**Morning brief**\n\n### Overnight\n1 merged.\n\n### Waiting on you\n1. **acme/api#99** — Merge?"
+    let mdView = NSHostingView(rootView: MDText(text: mdSample).frame(width: 360))
+    let mdWin = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 380, height: 260), styleMask: [.titled], backing: .buffered, defer: false)
+    mdWin.contentView = mdView
+    mdWin.orderBack(nil)
+    defer { mdWin.orderOut(nil) }
+    mdView.layoutSubtreeIfNeeded()
+    let valueSel = NSSelectorFromString("accessibilityValue")
+    func renderedStrings(_ node: AnyObject) -> [String] {
+        var out: [String] = []
+        if let st = node as? NSAccessibilityStaticText, let v = st.accessibilityValue(), !v.isEmpty {
+            out.append(v)
+        } else if let obj = node as? NSObject, obj.responds(to: valueSel),
+                  let v = obj.perform(valueSel)?.takeUnretainedValue() as? String, !v.isEmpty {
+            out.append(v)
+        }
+        if let l = node.accessibilityLabel?(), !l.isEmpty { out.append(l) }
+        if let t = node.accessibilityTitle?(), !t.isEmpty { out.append(t) }
+        for child in (node.accessibilityChildren?() as? [AnyObject]) ?? [] {
+            out.append(contentsOf: renderedStrings(child))
+        }
+        return out
+    }
+    spin(until: { renderedStrings(mdView).contains(where: { $0.contains("Overnight") }) })
+    let mdTexts = renderedStrings(mdView)
+    let joined = mdTexts.joined(separator: "\n")
+    check("MDText renders ATX headings in Center chat without literal ### syntax",
+          joined.contains("Morning brief") && joined.contains("Overnight") && joined.contains("Waiting on you")
+          && joined.contains("acme/api#99") && !joined.contains("###"))
 }
 
 /// Use real pipes, exit codes and stream framing without relying on a signed-in CLI.
