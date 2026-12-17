@@ -16,6 +16,7 @@ Stdlib only.
 import contextlib
 import hashlib
 import json
+import math
 import os
 import re
 import time
@@ -631,13 +632,59 @@ def _deadline_first(rec):
     return (opts[0].strip(), None) if opts and isinstance(opts[0], str) and opts[0].strip() else (None, None)
 
 
+def deadline_executable(choice_text, kind, row=None, first_act=None):
+    """Whether Greenlight has a real execution path for this deadline default (never silently claim execution)."""
+    import autonomy  # noqa: PLC0415
+    if first_act is not None:
+        aid = first_act.get("id")
+        if aid in (*ACTING, "leave"):
+            return True
+        if aid != "o0":
+            return False
+    if autonomy.DEADLINE_NOOP_RE.fullmatch(choice_text or ""):
+        return True
+    low = autonomy.norm(choice_text or "")
+    if kind == "agent-stuck" and low in ("dispatch again", "continue", "retry on next tick"):
+        return True
+    if row:
+        step = (row.get("next") or {}).get("step")
+        if step == "ready" and low == "mark ready" and row.get("path"):
+            return True
+        if step == "milestone" and low == "use latest release" and (row.get("next") or {}).get("cmd"):
+            return True
+    return False
+
+
 def _deadline_stale(rec, row):
-    """Whether a workspace moved off the PR head, goal, or lifecycle step recorded on a deadline notice."""
+    """Whether a workspace moved off the PR head, goal, branch, or lifecycle step recorded on a deadline notice."""
     mr = row.get("mr") or {}
     if (rec.get("sha"), rec.get("goal")) != (mr.get("sha"), row.get("goal")):
         return True
+    if rec.get("branch") and row.get("branch") and rec["branch"] != row["branch"]:
+        return True
     step = (row.get("next") or {}).get("step")
     return bool(rec.get("step") and step and rec["step"] != step)
+
+
+def _deadline_targets_state(rec, by, full):
+    """('ok'|'wait'|'stale', row_or_None) for single-workspace, multi-workspace, or workspace-less deadline notices."""
+    if targets := rec.get("workspaces"):
+        for t in targets:
+            wid = t.get("worktree_id") if isinstance(t, dict) else None
+            if not wid:
+                continue
+            r = by.get(wid)
+            if not r or r.get("_stale_forge"):
+                return "wait", None
+            if _deadline_stale(t, r):
+                return "stale", None
+        return "ok", None
+    if rec.get("worktree_id"):
+        row = by.get(rec["worktree_id"])
+        if not row or row.get("_stale_forge"):
+            return "wait", None
+        return ("stale", row) if _deadline_stale(rec, row) else ("ok", row)
+    return ("ok", None) if full else ("wait", None)
 
 
 def _record_text(rec):
@@ -653,32 +700,62 @@ def _record_ws(rec):
 
 def _close_stale_deadline(rec, now_ts):
     import greenlight  # noqa: PLC0415
+    if rec.get("key"):
+        greenlight.resolve(rec["key"], "stale at deadline")
+        return
     with decisions.book() as book:
         mine = next((r for r in book if r["id"] == rec["id"] and decisions.is_open(r)), None)
         if not mine:
             return
         mine["closed"] = "resolved: stale at deadline"
         mine["closed_ts"] = int(now_ts)
-    if rec.get("key"):
-        with contextlib.suppress(Exception):
-            greenlight.resolve(rec["key"], "stale at deadline")
+    greenlight.outbox({"resolve_record": rec["id"], "reason": "stale at deadline"})
+
+
+def _emit_deadline_outbox(rec_id, full_text, key, ws_names, slug, entry_id, choice_text):
+    import greenlight  # noqa: PLC0415
+    pk = greenlight._outbox_kind(slug, key, ws_names, full_text, decisions, resolved=slug)
+    greenlight.outbox({
+        "record": rec_id, "text": full_text,
+        **({"key": key} if key else {}),
+        **({"ws": ws_names} if ws_names else {}),
+        "delivery": "desk", "ping_kind": pk, "kind": slug,
+        "auto": {"id": entry_id, "choice": choice_text, "via": "deadline"},
+    })
+    return pk
+
+
+def recover_deadline_outbox():
+    """Re-emit any committed deadline settlement whose outbox append failed before the app saw it."""
+    import autonomy  # noqa: PLC0415
+    import greenlight  # noqa: PLC0415
+    seen_ids = {e.get("auto", {}).get("id") for e in greenlight.outbox_events() if isinstance(e.get("auto"), dict)}
+    repaired = 0
+    for a in autonomy.audit_log():
+        if a.get("act") != "deadline" or a.get("cancelled") or a.get("undone") or a.get("id") in seen_ids:
+            continue
+        if not (a.get("record") and a.get("text") and a.get("choice")):
+            continue
+        _emit_deadline_outbox(a["record"], a["text"], a.get("key"), a.get("ws") or [], a.get("kind") or "", a["id"], a["choice"])
+        repaired += 1
+    return repaired
 
 
 def _settle_deadline(rec, choice_text, slug, deadline, now_ts):
     """Atomically settle an open deadline record with answer_via='deadline', audit it, and notify the outbox."""
     import autonomy  # noqa: PLC0415
     import diag  # noqa: PLC0415
-    import greenlight  # noqa: PLC0415
-    entry, settled = None, None
+    entry, settled, full_text, ws_names = None, None, "", []
     try:
         with decisions.book() as book:
             mine = next((r for r in book if r["id"] == rec["id"] and decisions.is_open(r)), None)
             if not mine:
                 return None, None
-            decisions.settle(mine, choice_text, "deadline")
+            decisions.settle(mine, choice_text, "deadline", at=now_ts, enqueue=False)
             full_text, ws_names = _record_text(mine), _record_ws(mine)
+            # prob: 1.0 kept for backward compat with older Mac builds expecting non-optional Double on AutonomyReport.Act
             entry = autonomy.audit({
-                "act": "deadline", "record": mine["id"], "kind": slug, "choice": choice_text,
+                "ts": int(now_ts), "act": "deadline", "record": mine["id"], "kind": slug, "choice": choice_text,
                 "prob": 1.0, "provider": "deadline", "deadline_at": deadline["at"],
                 "deadline_label": deadline.get("label") or "", "text": full_text,
                 "key": mine.get("key"), "ws": ws_names,
@@ -688,22 +765,13 @@ def _settle_deadline(rec, choice_text, slug, deadline, now_ts):
         if entry:
             autonomy.amend_audit(entry["id"], cancelled=int(now_ts))
         raise
-    ws_names = _record_ws(settled)
-    full_text = _record_text(settled)
-    pk = greenlight._outbox_kind(slug, settled.get("key"), ws_names, full_text, decisions, resolved=slug)
-    greenlight.outbox({
-        "record": settled["id"], "text": full_text,
-        **({"key": settled["key"]} if settled.get("key") else {}),
-        **({"ws": ws_names} if ws_names else {}),
-        "delivery": "desk", "ping_kind": pk, "kind": slug,
-        "auto": {"id": entry["id"], "choice": choice_text, "via": "deadline"},
-    })
+    pk = _emit_deadline_outbox(settled["id"], full_text, settled.get("key"), ws_names, slug, entry["id"], choice_text)
     diag.event("deadline", ping_kind=pk, did="fired", ws_h=diag.h(settled.get("workspace") or settled.get("worktree_id")))
     return settled, entry
 
 
-def fire_deadlines(rows, now=None):
-    """Settle every open, due, still-opted-in deadline notice with its first option (`answer_via: 'deadline'`)."""
+def fire_deadlines(rows, now=None, *, full=True):
+    """Settle every open, due, still-opted-in, executable deadline notice with its first option (`answer_via: 'deadline'`)."""
     import autonomy  # noqa: PLC0415
     now_ts = time.time() if now is None else float(now)
     by = {r["id"]: r for r in rows}
@@ -711,22 +779,26 @@ def fire_deadlines(rows, now=None):
     fired: list[tuple[dict, dict | None]] = []
     for rec in decisions.load():
         dl = rec.get("deadline")
-        if (not decisions.is_open(rec) or not isinstance(dl, dict)
-                or isinstance(dl.get("at"), bool) or not isinstance(dl.get("at"), int | float) or now_ts < dl["at"]):
+        at = dl.get("at") if isinstance(dl, dict) else None
+        if (not decisions.is_open(rec) or isinstance(at, bool) or not isinstance(at, int | float)
+                or not math.isfinite(at) or now_ts < at):
             continue
         slug = decisions.slug(rec.get("kind") or "")
         if not autonomy.deadline_eligible(slug) or slug not in opted:
             continue
         choice_text, first_act = _deadline_first(rec)
-        if not choice_text or not autonomy.deadline_option_allowed(choice_text, rec.get("question") or "", first_act=first_act, raw=rec.get("raw") or ""):
+        native0 = (rec.get("options") or [None])[0]
+        if not choice_text or not autonomy.deadline_option_allowed(
+                choice_text, rec.get("question") or "", first_act=first_act, raw=rec.get("raw") or "", native_option=native0):
             continue
-        row = by.get(rec["worktree_id"]) if rec.get("worktree_id") else None
-        if rec.get("worktree_id"):
-            if not row or row.get("_stale_forge"):
-                continue
-            if _deadline_stale(rec, row):
-                _close_stale_deadline(rec, now_ts)
-                continue
+        state, row = _deadline_targets_state(rec, by, full)
+        if state == "wait":
+            continue
+        if state == "stale":
+            _close_stale_deadline(rec, now_ts)
+            continue
+        if not deadline_executable(choice_text, slug, row=row, first_act=first_act):
+            continue
         settled, _entry = _settle_deadline(rec, choice_text, slug, dl, now_ts)
         if settled:
             fired.append((settled, row))
@@ -742,48 +814,70 @@ def _claim_plain_deadline(rec_id, now_ts):
     return True
 
 
-def _do_plain_deadline(rec, row, choice_text, now_ts):
-    """Carry out a settled plain (or o0/leave) deadline answer when Greenlight owns its mechanical action."""
-    import autonomy  # noqa: PLC0415
+def _fail_plain_deadline(rec, row, choice_text, err):
+    with decisions.book() as book:
+        next(r for r in book if r["id"] == rec["id"])["did"] = "failed"
+    msg = _line(err, 200)
+    if row:
+        _say_back(rec, row, {"label": choice_text}, msg)
+    name = (row or {}).get("name") or rec.get("workspace") or "workspace"
+    return f"deadline failed on {name}: {_line(err, 120)}"
+
+
+def _finish_plain_deadline(row, step, action_text, choice_text):
     import dash  # noqa: PLC0415
+    import ws_state  # noqa: PLC0415
+    row["next"] = {**row["next"], "owner": "working", "action": action_text, "cmd": None}
+    dash.poke_streams()
+    if row.get("card"):
+        ws_state.record_activity(row["card"], f"Deadline default: {choice_text}", kind="decided", step=step, ok=True)
+    return f"{row['name']}: {choice_text} (deadline)"
+
+
+def _run_ready_deadline(rec, row, choice_text, now_ts):
+    import dash  # noqa: PLC0415
+    if not _claim_plain_deadline(rec["id"], now_ts):
+        return None
+    try:
+        res = dash.tree_ready(row["path"])
+    except Exception as e:  # noqa: BLE001 - mark failed and re-ask instead of aborting remaining answers
+        return _fail_plain_deadline(rec, row, choice_text, e)
+    if res.get("error"):
+        return _fail_plain_deadline(rec, row, choice_text, res["error"])
+    return _finish_plain_deadline(row, "ready", "marked ready (deadline default)", choice_text)
+
+
+def _run_milestone_deadline(rec, row, choice_text, now_ts):
     import greenlight  # noqa: PLC0415
+    if not _claim_plain_deadline(rec["id"], now_ts):
+        return None
+    try:
+        greenlight.run(row["next"]["cmd"], timeout=90)
+    except Exception as e:  # noqa: BLE001
+        return _fail_plain_deadline(rec, row, choice_text, e)
+    return _finish_plain_deadline(row, "milestone", "set milestone (deadline default)", choice_text)
+
+
+def _do_plain_deadline(rec, row, choice_text, now_ts):
+    """Carry out a settled plain (or o0/leave) deadline answer from decisions.jsonl, claiming `did` once."""
+    import autonomy  # noqa: PLC0415
     import ws_state  # noqa: PLC0415
     label = (row or {}).get("name") or rec.get("workspace") or rec.get("kind") or "deadline"
-    act = chosen(rec)
-    if autonomy.NOOP_RE.fullmatch(choice_text) or (act and act.get("id") == "leave"):
-        if _claim_plain_deadline(rec["id"], now_ts) and row and row.get("card"):
+    act, low = chosen(rec), autonomy.norm(choice_text)
+    if autonomy.DEADLINE_NOOP_RE.fullmatch(choice_text) or (act and act.get("id") == "leave"):
+        if not _claim_plain_deadline(rec["id"], now_ts):
+            return None
+        if row and row.get("card"):
             ws_state.record_activity(row["card"], f"Deadline default: {choice_text}", kind="decided", step=(row.get("next") or {}).get("step") or "", ok=True)
         return f"{label}: {choice_text} (deadline)"
+    if decisions.slug(rec.get("kind") or "") == "agent-stuck" and low in ("dispatch again", "continue", "retry on next tick"):
+        return f"{label}: {choice_text} (deadline)" if _claim_plain_deadline(rec["id"], now_ts) else None
     step = (row.get("next") or {}).get("step") if row else None
-    low = autonomy.norm(choice_text)
     if row and not row.get("_stale_forge") and step == "ready" and low == "mark ready" and row.get("path"):
-        if not _claim_plain_deadline(rec["id"], now_ts):
-            return None
-        res = dash.tree_ready(row["path"])
-        if res.get("error"):
-            with decisions.book() as book:
-                next(r for r in book if r["id"] == rec["id"])["did"] = "failed"
-            return f"deadline failed on {row['name']}: {_line(res['error'], 120)}"
-        row["next"] = {**row["next"], "owner": "working", "action": "marked ready (deadline default)", "cmd": None}
-        dash.poke_streams()
-        if row.get("card"):
-            ws_state.record_activity(row["card"], f"Deadline default: {choice_text}", kind="decided", step=step, ok=True)
-        return f"{row['name']}: {choice_text} (deadline)"
+        return _run_ready_deadline(rec, row, choice_text, now_ts)
     if row and not row.get("_stale_forge") and step == "milestone" and low == "use latest release" and (row.get("next") or {}).get("cmd"):
-        if not _claim_plain_deadline(rec["id"], now_ts):
-            return None
-        try:
-            greenlight.run(row["next"]["cmd"], timeout=90)
-        except Exception as e:  # noqa: BLE001
-            with decisions.book() as book:
-                next(r for r in book if r["id"] == rec["id"])["did"] = "failed"
-            return f"deadline failed on {row['name']}: {_line(e, 120)}"
-        row["next"] = {**row["next"], "owner": "working", "action": "set milestone (deadline default)", "cmd": None}
-        dash.poke_streams()
-        if row.get("card"):
-            ws_state.record_activity(row["card"], f"Deadline default: {choice_text}", kind="decided", step=step, ok=True)
-        return f"{row['name']}: {choice_text} (deadline)"
-    return f"{label}: {choice_text} (deadline)"
+        return _run_milestone_deadline(rec, row, choice_text, now_ts)
+    return None
 
 
 def _run_one_answer(rec, row, act, now_ts):
@@ -831,13 +925,13 @@ def _run_one_answer(rec, row, act, now_ts):
     return f"{row['name']}: {act['label']}" + (" (deadline)" if via == "deadline" else "")
 
 
-def run_answers(rows, now=None):
+def run_answers(rows, now=None, *, full=True):
     """Carry out each answered question's action, once: claimed on its record before anything runs. Due deadline defaults
     fire first (`answer_via: 'deadline'`). One that couldn't be done is asked again with the reason."""
     import fullsend  # noqa: PLC0415
     now_ts = time.time() if now is None else float(now)
-    fired = fire_deadlines(rows, now=now_ts)
-    fired_plain = {m["id"]: (m, r) for m, r in fired}
+    recover_deadline_outbox()
+    fire_deadlines(rows, now=now_ts, full=full)
     by, done = {r["id"]: r for r in rows}, []
     for rec in (recs := decisions.load()):
         act, row = chosen(rec), by.get(rec.get("worktree_id"))
@@ -846,12 +940,12 @@ def run_answers(rows, now=None):
                 _ask_again(rec, row, recs)
             continue
         via = rec.get("answer_via")
-        if not act or act["id"] not in OWN or rec.get("did") or not row or not (fullsend.is_member(row) or rec.get("loop_breaker") or via == "deadline") or row.get("_stale_forge"):
+        if rec.get("did") or rec.get("undone"):
             continue
-        fired_plain.pop(rec["id"], None)
-        if msg := _run_one_answer(rec, row, act, now_ts):
-            done.append(msg)
-    for mine, row in fired_plain.values():
-        if msg := _do_plain_deadline(mine, row, mine["answer"], now_ts):
-            done.append(msg)
+        if act and act["id"] in OWN and row and not row.get("_stale_forge") and (fullsend.is_member(row) or rec.get("loop_breaker") or via == "deadline"):
+            if msg := _run_one_answer(rec, row, act, now_ts):
+                done.append(msg)
+        elif via == "deadline" and rec.get("answer") and (not act or act["id"] not in OWN):
+            if msg := _do_plain_deadline(rec, row, rec["answer"], now_ts):
+                done.append(msg)
     return done

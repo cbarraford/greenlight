@@ -160,8 +160,11 @@ extension SettingsView {
                             row(title, k.eligible ? "Carries out the first option at the next round unless you answer first."
                                 : "Never eligible: gates, deletes, stops, resets and merges always ask.") {
                                 if k.eligible {
-                                    Toggle("\(title) deadline default", isOn: Binding(get: { k.opted }, set: { c.setAutonomy(["--deadline", k.kind, $0 ? "on" : "off"]) }))
-                                        .labelsHidden().toggleStyle(.switch)
+                                    Toggle("\(title) deadline default", isOn: Binding(get: { k.opted }, set: { on in
+                                        var args = ["--deadline", k.kind, on ? "on" : "off"]
+                                        if on { args += c.roundTimesSyncArgs() }
+                                        c.setAutonomy(args)
+                                    })).labelsHidden().toggleStyle(.switch)
                                 } else {
                                     Label { Text("Always asks") } icon: { Image(ds: "lock") }.font(ds(DS.TypeRole.body)).foregroundColor(sub)
                                 }

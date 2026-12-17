@@ -5321,12 +5321,13 @@ def delivery_policy(kind, cfg=None):
     return _mod("autonomy").delivery_policy(kind, cfg=cfg, state=STATE)
 
 
-def _dedupe_ping(text, key, display_ws, decision_ws, kind, decisions_mod, delivery_meta, trail, *, mute_dismissed=True):
+def _dedupe_ping(text, key, display_ws, decision_ws, kind, decisions_mod, delivery_meta, trail, *, mute_dismissed=True, deadline=None):
     """Dedupe pings by situation fingerprint (kind, worktree, step, normalised options). trail: the ping's diag fields, logged
     once here with outcome="deduped" in place of the delivered event (#654).
     Returns (deduped_result, match_info). When deduped_result is not None, no new record or banner is sent."""
     try:
-        match = decisions_mod.match_ping(text, key=key, ws=decision_ws, kind=kind, window=FLAP, mute_dismissed=mute_dismissed)
+        match = decisions_mod.match_ping(text, key=key, ws=decision_ws, kind=kind, window=FLAP,
+                                         mute_dismissed=mute_dismissed, deadline=deadline)
     except OSError:
         return None, None
     if not match["deduped"]:
@@ -5559,10 +5560,10 @@ def _ping_proposal(q, slug, eff_kind, key, decision_ws, text, reuse, never_auto,
     return loop, fs, prop, q
 
 
-def _deadline_for_ping(eff_kind, text, q, key, ask, proactive, reuse, never_auto, publication, autonomy_mod, decisions_mod):
-    """Build {at, label, choice} for an opted-in, eligible deadline ping, or None when it must ask normally."""
-    if (ask or proactive or reuse or never_auto or publication or str(key or "").startswith("@undo:")
-            or (q and (q.get("loop") or q.get("loop_breaker")))):
+def _deadline_for_ping(eff_kind, text, q, key, decision_ws, ask, proactive, reuse, never_auto, publication, autonomy_mod, decisions_mod):
+    """Build {at, label, choice} for an opted-in, eligible, executable deadline ping, or None when it must ask normally."""
+    if (ask or proactive or eff_kind in autonomy_mod.PROACTIVE or reuse or never_auto or publication
+            or str(key or "").startswith("@undo:") or (q and (q.get("loop") or q.get("loop_breaker")))):
         return None
     if not autonomy_mod.deadline_eligible(eff_kind):
         return None
@@ -5574,16 +5575,20 @@ def _deadline_for_ping(eff_kind, text, q, key, ask, proactive, reuse, never_auto
         if not acts or not shown:
             return None
         first_label, first_act = shown[0], acts[0]
+        native0 = (q.get("options") or [None])[0]
         question = decisions_mod.split_options(q["text"])[0]
-        if not autonomy_mod.deadline_option_allowed(first_label, question, first_act=first_act, raw=q.get("raw") or text):
+        if not autonomy_mod.deadline_option_allowed(first_label, question, first_act=first_act, raw=q.get("raw") or text, native_option=native0):
             return None
     else:
         question, opts = decisions_mod.split_options(text)
         if not opts:
             return None
-        first_label = opts[0]
+        first_label, first_act = opts[0], None
         if not autonomy_mod.deadline_option_allowed(first_label, question):
             return None
+    row = autonomy_mod.resolve_row(decision_ws, text)
+    if not _mod("asks").deadline_executable(first_label, eff_kind, row=row, first_act=first_act):
+        return None
     nxt = autonomy_mod.next_round_at(s=s)
     if not nxt:
         return None
@@ -5610,8 +5615,10 @@ def _ping_dedupe_and_send(ev, q, prop, auto_failed, dedupe, text, key, display_w
     match = None
     if dedupe and not auto_failed and not (key or "").startswith("@undo:"):
         done, match = _dedupe_ping(text, key, display_ws, decision_ws, kind, decisions_mod, delivery_meta, trail,
-                                   mute_dismissed=dedupe != "open")
+                                   mute_dismissed=dedupe != "open", deadline=deadline)
         if done is not None:
+            if deadline and done.get("open"):
+                _schedule_deadline_wake(decision_ws, deadline)
             return done
     diag.event("ping", **trail)  # one trail event per ping: delivered here, or an early exit's outcome
     meta = ((publication or {}) | ({"repeat": match["repeat"]} if match and match["repeat"] else {})
@@ -5671,7 +5678,7 @@ def _ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, q=None, 
     if q and q["auto"] is not None:
         diag.event("ping", **trail)
         return _send_composed(q, key, display_ws, decision_ws, kind, delivery_meta)
-    deadline = _deadline_for_ping(eff_kind, text, q, key, ask, proactive, reuse, never_auto, publication, autonomy_mod, decisions_mod)
+    deadline = _deadline_for_ping(eff_kind, text, q, key, decision_ws, ask, proactive, reuse, never_auto, publication, autonomy_mod, decisions_mod)
     if deadline:
         delivery_meta = delivery_meta | {"delivery": "desk"}
         trail = trail | {"delivery": "desk"}
@@ -5885,12 +5892,14 @@ def _load_stale_ping_context(open_pings, ws_prefixes):
 
 
 def _holds_undo(row, key):
-    """A diff re-review hold waits on this Undo's question (orchestrate's auto_id, found again from its record if a crash lost
-    it): it stays open while the hold does. Reads the card without its lock (close_stale already holds it); fails closed to
-    the question staying open."""
+    """A diff re-review hold or a 24h deadline undo waits on this Undo's question: it stays open while the workspace is
+    alive so close_stale doesn't auto-resolve a re-opened question right after the deadline action moved it off `me`."""
     try:
         import orchestrate  # noqa: PLC0415
         import ws_state  # noqa: PLC0415
+        aid_from_key = key.removeprefix("@undo:") if isinstance(key, str) and key.startswith("@undo:") else ""
+        if aid_from_key and any(e.get("id") == aid_from_key and e.get("act") == "deadline" for e in _mod("autonomy").audit_log()):
+            return True
         card = ws_state.load(row["card"]) if row.get("card") and ws_state.path(row["card"]).exists() else {}
         hold = card.get("rereview_hold") or {}
         if hold and not hold.get("auto_id"):

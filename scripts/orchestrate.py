@@ -1920,7 +1920,9 @@ def fork_record(v, records):
 
 def fork_answer(v, records):
     rec = fork_record(v, records)
-    return rec if rec and greenlight._is_num(rec.get("answered")) and rec["answered"] >= v.get("ts", 0) else None
+    if not rec or rec.get("undone") or rec.get("did") == "undone":
+        return None
+    return rec if greenlight._is_num(rec.get("answered")) and rec["answered"] >= v.get("ts", 0) else None
 
 
 def _human_verdict(v, records):
@@ -2211,8 +2213,7 @@ def _plan_nonagent(r, card, nxt, records):
     if prior_question.get("awaiting_nonagent"):
         if records is None:
             records = ws_state.decision_records()
-        answered = next((d for d in records if d.get("key") == prior_question.get("ping_key")
-                         and d.get("answered", 0) and d["answered"] >= prior_question.get("ts", 0)), None)
+        answered = fork_answer(_with_auto_id(prior_question, records), records)
         if not answered:
             return {"do": "skip", "why": "interrupted launch needs the user's answer"}, records
         if answered.get("choice") != 0:
@@ -2242,6 +2243,8 @@ def _plan_agent_fork(r, card, nxt, s, why, judge, records, attempts, generation)
     cached = card["forks"].get(s)
     if cached and cached.get("ping_key") and records is None:
         records = ws_state.decision_records()
+    if cached and cached.get("ping_key"):
+        cached = _with_auto_id(cached, records or [])
     answered = fork_answer(cached, records or []) if cached else None
     if cached and not cached.get("done") and cached.get("ping_key") and cached.get("provider") in ("auto", "deadline", "user"):
         cached = cached | {"choice": FORK[-1], "done": True}  # interrupted between planning a retry and launching
@@ -4529,7 +4532,7 @@ def tick(workspace=None, generation=None):
     card_failures = [r for r in rows if r.get("_card_error")]
     out["phases"]["cards"] = {"ok": not card_failures, "moved": moved}
     try:  # first: an answer moves its workspace off the user before anything asks about it again
-        out["phases"]["answers"] = {"ok": True, "done": asks.run_answers(rows)}
+        out["phases"]["answers"] = {"ok": True, "done": asks.run_answers(rows, full=not workspace)}
     except Exception as e:  # noqa: BLE001 - one answer that can't be carried out never stops the tick
         out["phases"]["answers"] = {"ok": False, "error": str(e)[:200]}
     try:  # before `me` and the plan: a stalled agent's workspace is the user's this tick

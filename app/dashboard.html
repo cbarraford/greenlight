@@ -7465,8 +7465,8 @@ function dqRow(it, on, inRound){
   const armed = on && ui.dq.armed && ui.dq.armed.key === it.key ? ui.dq.armed.i : -1;
   const draftIdx = inRound ? dqDraftIndex(it) : -1, draftAct = draftIdx >= 0 ? it.actions[draftIdx] : null;
   const glyph = h("span", {class: "dqg", style: it.tone ? `color:${ink(it.tone)}` : null}, icon(it.glyph, 12, ""));
-  const dlTag = it.deadline ? h("span", {class: "dqdl", "data-dl-at": String(it.deadline.at), "data-dl-label": it.deadline.label, title: dqDeadlineNote(it.deadline)},
-    icon("waiting", 12, ""), h("span", {class: "dqdlt"}, `${it.deadline.label} · ${dqCountdown(it.deadline.at)}`)) : null;
+  const dlTag = it.deadline ? h("span", {class: "dqdl", "data-dl-at": String(it.deadline.at), "data-dl-label": it.deadline.label, "data-dl-choice": it.deadline.choice, title: dqDeadlineNote(it.deadline)},
+    h("span", {class: "dqdlt"}, `${it.deadline.label} · ${dqCountdown(it.deadline.at)}`)) : null;
   const draftTag = draftAct && !on ? h("span", {class: "dqdraft", title: "Drafted answer (Enter to accept)"}, `↵ ${draftAct.label}`) : null;  // selected: its button and note say it
   const head = h("div", {class: "dqh"}, glyph, h("span", {class: "dqt", title: on ? null : it.title || null}, it.title || "(no text)"), dlTag || draftTag, h("span", {class: "dqm"}, it.meta));
   const attrs = {id: on ? "dq-active" : null, class: "dqrow" + (on ? " dqsel" : "") + (it.tone && !it.sending ? "" : " quiet"), role: "option", "aria-busy": it.sending ? "true" : null, "aria-selected": String(on), tabindex: on ? "0" : "-1", "data-key": it.key,
@@ -7551,6 +7551,7 @@ function dqTickDeadlines(){
   for (const el of root.querySelectorAll(".dqdl[data-dl-at]")) {
     const t = el.querySelector(".dqdlt");
     if (t) t.textContent = `${el.dataset.dlLabel} · ${dqCountdown(el.dataset.dlAt, nowSec)}`;
+    if (el.dataset.dlChoice) el.title = dqDeadlineNote({at: num(el.dataset.dlAt), label: el.dataset.dlLabel, choice: el.dataset.dlChoice}, nowSec);
   }
   for (const el of root.querySelectorAll(".dqn.dl[data-dl-at]")) {
     el.textContent = dqDeadlineNote({at: num(el.dataset.dlAt), label: el.dataset.dlLabel, choice: el.dataset.dlChoice}, nowSec);

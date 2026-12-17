@@ -73,7 +73,7 @@ struct Inbox: View {
                         HStack(spacing: DS.Space.s8) {
                             let dismissed = q.answer == "(dismissed)"
                             let isDeadline = q.answer?.hasPrefix("Deadline: ") == true
-                            let canUndo = q.auto != nil && (!isDeadline || Date().timeIntervalSince(q.ts) <= 86400)
+                            let canUndo = q.auto != nil && (!isDeadline || canUndoDeadline(ts: q.ts.timeIntervalSince1970))
                             Image(ds: isDeadline ? "waiting" : q.auto != nil ? "sparkles" : dismissed ? "close" : "check", size: iconSize(DS.TypeRole.caption.size), medium: true)
                                 .foregroundColor(q.auto != nil ? accent : dismissed ? dim : StatusInk.done).frame(width: 12)
                             Text(q.title(c.name)).foregroundColor(sub).lineLimit(1).frame(width: 92, alignment: .leading)
@@ -261,7 +261,7 @@ struct AutonomyActRow: View {
     var body: some View {
         let said = a.text.map { String(splitOptions($0).0.prefix(120)) } ?? ""
         let isDeadline = a.act == "deadline"
-        let expired = isDeadline && Date().timeIntervalSince1970 - a.ts > 24 * 3600
+        let expired = isDeadline && !canUndoDeadline(ts: a.ts)
         let detail = isDeadline
             ? "\(ago(Date(timeIntervalSince1970: a.ts))) · Deadline default · \(said)"
             : "\(ago(Date(timeIntervalSince1970: a.ts))) · \(Int(((a.prob ?? 0) * 100).rounded()))% sure · \(said)"
@@ -276,6 +276,11 @@ struct AutonomyActRow: View {
             else { Button("Ask me again", action: undo).help(isDeadline ? "Re-opens the question (available within 24 h)" : "Asks you again; it does not reverse an action already taken") }
         }.padding(.horizontal, DS.Space.s16).padding(.vertical, 10)
     }
+}
+
+/// Whether a deadline default settled at `ts` is still within its 24-hour undo window.
+func canUndoDeadline(ts: Double, now: Date = Date()) -> Bool {
+    now.timeIntervalSince1970 - ts <= 24 * 3600
 }
 
 /// Relative countdown string for a deadline epoch timestamp (e.g. "in 2h 15m", "in 4m", "due now").

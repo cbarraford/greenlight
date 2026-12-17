@@ -403,10 +403,186 @@ def test_milestone_noop_and_error_deadline_paths_and_log(dl_env, monkeypatch):
     assert any("deadline failed on ws-err" in d for d in done), done
     assert ran_cmds == [["gh", "pr", "edit", "7", "--milestone", "Release-1"]]
 
-    recs = {r["workspace"]: r for r in decisions.load()}
+    recs = {r["workspace"]: r for r in decisions.load() if r.get("answer_via") == "deadline"}
     assert recs["ws-ms"]["did"] == "done" and recs["ws-noop"]["did"] == "done" and recs["ws-err"]["did"] == "failed"
+    assert any(r.get("workspace") == "ws-err" and decisions.is_open(r) and "couldn't do" in r["question"] for r in decisions.load())
 
     # CLI log prints deadline entries cleanly
     log_out = _cli("log")
     assert log_out.returncode == 0 and "deadline milestone: use latest release" in log_out.stdout
+
+
+def test_tree_ready_exception_marks_failed_says_back_and_continues(dl_env, monkeypatch):
+    assert _cli("set", "--deadline", "keep-draft", "on", "--round-times", "16:00", "--tz", "UTC").returncode == 0
+    r1 = _row(name="ws-boom", path="/tmp/ws-boom", step="ready", owner="me", cmd=["gh", "pr", "ready", "1"])
+    r2 = _row(name="ws-ok", path="/tmp/ws-ok", step="ready", owner="me", cmd=["gh", "pr", "ready", "2"])
+    _write_scan(dl_env, [r1, r2])
+
+    def _boom_then_ok(path):
+        if path == "/tmp/ws-boom":
+            raise RuntimeError("gh timeout")
+        return {"op": "ready", "path": path, "ok": True}
+
+    monkeypatch.setattr(dash, "tree_ready", _boom_then_ok)
+    monkeypatch.setattr(dash, "poke_streams", lambda: None)
+
+    greenlight.ping("ws-boom: ready?\nOptions: mark ready | keep draft", key="ws-boom", ws=["ws-boom"], kind="keep-draft")
+    greenlight.ping("ws-ok: ready?\nOptions: mark ready | keep draft", key="ws-ok", ws=["ws-ok"], kind="keep-draft")
+    dl_at = decisions.load()[-1]["deadline"]["at"]
+
+    done = asks.run_answers([r1, r2], now=dl_at)
+    assert any("deadline failed on ws-boom: gh timeout" in d for d in done), done
+    assert "ws-ok: mark ready (deadline)" in done, done
+
+    recs = decisions.load()
+    failed = next(r for r in recs if r.get("workspace") == "ws-boom" and r.get("answer_via") == "deadline")
+    assert failed["did"] == "failed"
+    # _say_back re-asked the failed workspace
+    reasked = [r for r in recs if r.get("workspace") == "ws-boom" and decisions.is_open(r)]
+    assert len(reasked) == 1 and "couldn't do" in reasked[0]["question"]
+
+
+def test_crash_recovery_runs_settled_plain_deadline_and_recovers_outbox(dl_env, monkeypatch):
+    assert _cli("set", "--deadline", "keep-draft", "on", "--round-times", "16:00", "--tz", "UTC").returncode == 0
+    r = _row(name="ws-crash", path="/tmp/ws-crash", step="ready", owner="me", cmd=["gh", "pr", "ready", "7"])
+    _write_scan(dl_env, [r])
+
+    called: list[str] = []
+    monkeypatch.setattr(dash, "tree_ready", lambda path: (called.append(path), {"op": "ready", "path": path, "ok": True})[1])
+    monkeypatch.setattr(dash, "poke_streams", lambda: None)
+
+    greenlight.ping("ws-crash: ready?\nOptions: mark ready | keep draft", key="ws-crash", ws=["ws-crash"], kind="keep-draft")
+    rec = decisions.load()[-1]
+    dl_at = rec["deadline"]["at"]
+
+    # Simulate crash right after fire_deadlines settled record & audit, before outbox and plain execution ran
+    with decisions.book() as book:
+        mine = next(x for x in book if x["id"] == rec["id"])
+        decisions.settle(mine, "mark ready", "deadline", at=dl_at, enqueue=False)
+    aud = autonomy.audit({
+        "ts": int(dl_at), "act": "deadline", "record": rec["id"], "kind": "keep-draft", "choice": "mark ready",
+        "prob": 1.0, "provider": "deadline", "text": "ws-crash: ready?\nOptions: mark ready | keep draft",
+        "key": "ws-crash", "ws": ["ws-crash"],
+    })
+
+    # Next tick's run_answers recovers missing outbox settlement AND executes the unclaimed plain deadline!
+    done = asks.run_answers([r], now=dl_at + 5)
+    assert done == ["ws-crash: mark ready (deadline)"], done
+    assert called == ["/tmp/ws-crash"]
+    assert any(isinstance(e.get("auto"), dict) and e["auto"].get("id") == aud["id"] and e["auto"].get("via") == "deadline"
+               for e in _outbox(dl_env))
+
+
+def test_unexecutable_milestone_and_unmapped_plain_pings_never_get_deadline(dl_env):
+    assert _cli("set", "--deadline", "milestone", "on", "--deadline", "review-verdict", "on",
+                "--round-times", "16:00", "--tz", "UTC").returncode == 0
+    # Real ambiguous milestone ping has cmd=None -> never silently claims execution
+    r_ambig = _row(name="ws-ambig", path="/tmp/ws-ambig", step="milestone", owner="me", cmd=None)
+    _write_scan(dl_env, [r_ambig])
+    greenlight.ping("ws-ambig: milestone?\nOptions: use latest release | choose another", key="ws-ambig", ws=["ws-ambig"], kind="milestone")
+    assert "deadline" not in decisions.load()[-1]
+
+    # Unmapped plain option on review-verdict -> no deadline
+    greenlight.ping("ws-ambig: custom review?\nOptions: escalate to tech lead | wait", key="ws-rv", ws=["ws-ambig"], kind="review-verdict")
+    assert "deadline" not in decisions.load()[-1]
+
+
+def test_deadline_wake_enqueues_microtick_and_reopen_syncs_deadline(dl_env, monkeypatch):
+    import microtick
+    assert _cli("set", "--deadline", "keep-draft", "on", "--round-times", "16:00", "--tz", "UTC").returncode == 0
+    r = _row(name="ws-wake", path="/tmp/ws-wake", step="ready", owner="me", cmd=["gh", "pr", "ready", "7"])
+    _write_scan(dl_env, [r])
+
+    enqueued: list[tuple] = []
+    monkeypatch.setattr(microtick, "orchestrator_enabled", lambda: True)
+    monkeypatch.setattr(microtick, "enqueue", lambda path, reason="manual", **kw: enqueued.append((path, reason, kw)))
+
+    greenlight.ping("ws-wake: ready?\nOptions: mark ready | keep draft", key="ws-wake", ws=["ws-wake"], kind="keep-draft")
+    rec = decisions.load()[-1]
+    assert enqueued == [("/tmp/ws-wake", "deadline", {"due_at": rec["deadline"]["at"]})]
+
+    # Auto-resolve and reopen while consent is still ON -> refreshes deadline and re-enqueues wake
+    greenlight.resolve("ws-wake", "temporary")
+    enqueued.clear()
+    res = greenlight.ping("ws-wake: ready?\nOptions: mark ready | keep draft", key="ws-wake", ws=["ws-wake"], kind="keep-draft")
+    assert res and res.get("deduped") and res.get("open")
+    assert decisions.load()[-1].get("deadline") is not None
+    assert len(enqueued) == 1 and enqueued[0][1] == "deadline"
+
+    # Revoke consent, resolve, reopen -> strips deadline and keeps normal delivery (not desk)
+    assert _cli("set", "--deadline", "keep-draft", "off").returncode == 0
+    greenlight.resolve("ws-wake", "temporary 2")
+    greenlight.ping("ws-wake: ready?\nOptions: mark ready | keep draft", key="ws-wake", ws=["ws-wake"], kind="keep-draft")
+    assert "deadline" not in decisions.load()[-1]
+    assert _outbox(dl_env)[-1].get("deadline") is None
+
+
+def test_undo_agent_stuck_deadline_stops_fork_and_survives_close_stale(dl_env):
+    assert _cli("set", "--deadline", "agent-stuck", "on", "--round-times", "16:00", "--tz", "UTC").returncode == 0
+    r = _row(name="ws-fork", path="/tmp/ws-fork", step="ci_green", owner="agent", draft=False)
+    _write_scan(dl_env, [r])
+
+    ping_key = "@stuck:ws-fork:ci_green@abc1234"
+    greenlight.ping("ws-fork: stalled.\nOptions: dispatch again | leave it", key=ping_key, ws=["ws-fork"], kind="agent-stuck")
+    rec = decisions.load()[-1]
+    dl_at = rec["deadline"]["at"]
+    asks.run_answers([r], now=dl_at)
+
+    # Undo within 24h: must prevent _plan_agent_fork from dispatching on the undone deadline
+    aid = [e for e in autonomy.audit_log() if e.get("act") == "deadline"][0]["id"]
+    autonomy.undo(aid, now=dl_at + 60)
+
+    card = {"dispatches": [], "forks": {"ci_green@abc1234": {"choice": orchestrate.FORK[-1], "done": True, "ping_key": ping_key, "ts": rec["ts"] - 1}}}
+    plan, consumed, _ = orchestrate._plan_agent_fork(r, card, r["next"], "ci_green@abc1234", "stalled", True, decisions.load(), 0, None)
+    assert not consumed and plan["verdict"]["choice"] == orchestrate.FORK[-1], f"undone deadline must not dispatch: {plan}"
+
+    # close_stale must NOT immediately auto-resolve the @undo:<aid> ping even though owner != 'me'
+    greenlight.close_stale([r])
+    reasked = next(x for x in decisions.load() if x.get("key") == f"@undo:{aid}")
+    assert decisions.is_open(reasked), f"deadline undo ping must stay open across scan: {reasked}"
+
+
+def test_deliver_rejects_same_option_after_deadline_fired_and_safety_hardening(dl_env):
+    assert _cli("set", "--deadline", "keep-draft", "on", "--round-times", "16:00", "--tz", "UTC").returncode == 0
+    r = _row(name="ws-race", path="/tmp/ws-race", step="ready", owner="me", cmd=["gh", "pr", "ready", "7"])
+    _write_scan(dl_env, [r])
+
+    greenlight.ping("ws-race: ready?\nOptions: keep draft | mark ready", key="ws-race", ws=["ws-race"], kind="keep-draft")
+    rec = decisions.load()[-1]
+    asks.run_answers([r], now=rec["deadline"]["at"])
+
+    # User clicks the exact same option right after deadline fired -> must return stale, never double-execute via Chief
+    reply = f'(Replying to your question: "{rec["question"]}")\nkeep draft'
+    assert decisions.deliver(reply)["did"] == "stale"
+
+    # Proactive kinds, inflected stop/reset, risky composed say/does, and long native o0 options are all rejected
+    assert not autonomy.deadline_eligible("watch") and not autonomy.deadline_eligible("check-in")
+    assert _cli("set", "--deadline", "watch", "on").returncode != 0
+    assert not autonomy.deadline_option_allowed("Stops the worker", "Stuck")
+    assert not autonomy.deadline_option_allowed("Resets state", "Stuck")
+    assert not autonomy.deadline_option_allowed("Clean up", "Stuck", first_act={"id": "tell", "label": "Clean up", "does": "Pushes a force update", "say": "run tests"})
+    assert not autonomy.deadline_option_allowed("Clean up", "Stuck", first_act={"id": "tell", "label": "Clean up", "does": "Fixes code", "say": "run git push --force origin feat"})
+    assert not autonomy.deadline_option_allowed("Keep the branch", "Stuck", native_option="Keep the branch and then delete everything else")
+
+    # Multi-workspace deadline ping respects per-workspace staleness and doesn't fire on unrelated single-workspace micro-ticks
+    r_a = _row(name="ws-a", path="/tmp/ws-a", step="ready", owner="me", sha="sha-a")
+    r_b = _row(name="ws-b", path="/tmp/ws-b", step="ready", owner="me", sha="sha-b")
+    _write_scan(dl_env, [r_a, r_b])
+    dl_at = int(time.time()) + 60
+    rid = decisions.asked("Both drafts?\nOptions: keep draft | mark ready", "ping", "@both", ["/tmp/ws-a", "/tmp/ws-b"], "keep-draft",
+                          extra={"deadline": {"at": dl_at, "label": "16:00", "choice": "keep draft"}})
+    assert asks.run_answers([r_a], now=dl_at, full=False) == []  # ws-b missing -> wait
+    assert decisions.is_open(next(x for x in decisions.load() if x["id"] == rid))
+    r_b_stale = _row(name="ws-b", path="/tmp/ws-b", step="ready", owner="me", sha="sha-b-new")
+    assert asks.run_answers([r_a, r_b_stale], now=dl_at, full=True) == []  # ws-b moved -> stale closed
+    assert not decisions.is_open(next(x for x in decisions.load() if x["id"] == rid))
+
+    # DST spring-forward check in America/New_York (2026-03-08 02:00 -> 03:00)
+    s_dst = {"round_times": ["08:30"], "round_tz": "America/New_York"}
+    before_dst = datetime.datetime(2026, 3, 7, 22, 0, tzinfo=datetime.timezone(datetime.timedelta(hours=-5))).timestamp()
+    at_dst, lbl_dst = autonomy.next_round_at(now=before_dst, s=s_dst)
+    assert lbl_dst == "08:30"
+    expected_edt = datetime.datetime(2026, 3, 8, 8, 30, tzinfo=datetime.timezone(datetime.timedelta(hours=-4))).timestamp()
+    assert at_dst == int(expected_edt)
+
 

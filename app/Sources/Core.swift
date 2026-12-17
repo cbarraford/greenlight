@@ -953,9 +953,22 @@ final class Core: ObservableObject {
         var out = ""
         ssh("\(py)/autonomy.py settings --json", onLine: { out += $0 }, onExit: { [weak self] code in
             guard let self else { return }
-            if code == 0, let r = try? JSONDecoder().decode(AutonomyReport.self, from: Data(out.utf8)) { self.autonomy = r; self.autonomyNote = "" }
-            else { self.autonomyNote = "Couldn't read autonomy settings from \(host)." }
+            if code == 0, let r = try? JSONDecoder().decode(AutonomyReport.self, from: Data(out.utf8)) {
+                self.autonomy = r; self.autonomyNote = ""
+                if !unittest && !uitest && !self.didSyncRoundTimes && !(r.deadline ?? []).isEmpty && self.needsRoundTimesSync(r) {
+                    self.didSyncRoundTimes = true
+                    self.setAutonomy(self.roundTimesSyncArgs())
+                }
+            } else { self.autonomyNote = "Couldn't read autonomy settings from \(host)." }
         })
+    }
+    private var didSyncRoundTimes = false
+    func roundTimesSyncArgs(_ times: [String]? = nil, tz: String = TimeZone.current.identifier) -> [String] {
+        let t = times ?? roundTimes
+        return ["--round-times", t.isEmpty ? "off" : t.joined(separator: ","), "--tz", tz]
+    }
+    func needsRoundTimesSync(_ r: AutonomyReport, tz: String = TimeZone.current.identifier) -> Bool {
+        r.roundTimes != roundTimes || (r.roundTz ?? "") != tz
     }
     /// autonomy.py set's arguments (`["--auto", "milestone", "on"]`, `["--gate", "0.35"]`), then the report again.
     func setAutonomy(_ args: [String]) {
@@ -2199,6 +2212,16 @@ final class Core: ObservableObject {
             }
             return
         }
+        if let rid = j["resolve_record"] as? String {  // keyless deadline closed as stale on the host
+            let why = (j["reason"] as? String) ?? "stale"
+            for i in questions.indices where questions[i].answer == nil && questions[i].record == rid && mine(questions[i]) {
+                questions[i].answer = "(resolved: \(why))"
+                questions[i].awayHeldAt = nil
+                if replyingTo == questions[i].id { replyingTo = nil }
+                if questions[i].inQueue { noteDeskSettled(at: (j["ts"] as? Double).map { Date(timeIntervalSince1970: $0) } ?? Date()) }
+            }
+            return
+        }
         if let oldKey = j["reopen"] as? String {  // situation dedupe reopened an auto-resolved ping quietly (no new banner)
             let newKey = (j["key"] as? String) ?? (oldKey.isEmpty ? nil : oldKey)
             let ts = (j["ts"] as? Double).map { Date(timeIntervalSince1970: $0) } ?? Date()
@@ -2207,6 +2230,7 @@ final class Core: ObservableObject {
                 questions[i].answer = nil
                 questions[i].key = newKey
                 questions[i].ts = ts
+                if let r = j["record"] as? String { questions[i].record = r }
                 if let d = j["delivery"] as? String { questions[i].delivery = normalizeDelivery(d) }  // today's policy for its kind (#636)
                 if let pk = j["ping_kind"] as? String { questions[i].kind = Self.normalizePingKind(pk, key: newKey) }
                 questions[i].deadline = Self.parseDeadline(j["deadline"])
@@ -2219,6 +2243,7 @@ final class Core: ObservableObject {
                 var q = Question(text: text, options: j["options"] as? [String] ?? [], ping: true, ts: ts, key: newKey,
                                  ws: ws?.isEmpty == false ? ws : nil, delivery: normalizeDelivery(j["delivery"] as? String),
                                  kind: Self.normalizePingKind(j["ping_kind"] as? String, key: newKey))
+                q.record = j["record"] as? String
                 q.deadline = Self.parseDeadline(j["deadline"])
                 q.host = h
                 questions.append(q)
@@ -2289,7 +2314,8 @@ final class Core: ObservableObject {
 
     static func parseDeadline(_ raw: Any?) -> Deadline? {
         guard let d = raw as? [String: Any],
-              let at = (d["at"] as? NSNumber)?.doubleValue, at > 0,
+              let rawAt = d["at"], !(rawAt is Bool),
+              let at = (rawAt as? NSNumber)?.doubleValue, at.isFinite, at > 0,
               let label = d["label"] as? String, !label.isEmpty,
               let choice = d["choice"] as? String, !choice.isEmpty else { return nil }
         return Deadline(at: at, label: label, choice: choice)
@@ -2431,8 +2457,10 @@ final class Core: ObservableObject {
         roundTimesError = nil
         roundTimes = parsed
         roundTimesDraft = parsed.joined(separator: ", ")
-        if changed && !unittest {
-            setAutonomy(["--round-times", parsed.isEmpty ? "off" : parsed.joined(separator: ","), "--tz", TimeZone.current.identifier])
+        let hostDrifted = autonomy.map { needsRoundTimesSync($0) } ?? false
+        if (changed || hostDrifted) && !unittest {
+            didSyncRoundTimes = true
+            setAutonomy(roundTimesSyncArgs(parsed))
         }
     }
     func commitAlwaysInterrupt() {

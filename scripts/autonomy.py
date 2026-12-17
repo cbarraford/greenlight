@@ -69,7 +69,6 @@ ROOT = Path(__file__).resolve().parent.parent
 MEMORY = ROOT / "memory" / "MEMORY.md"
 KINDS = ("delete-workspace", "keep-draft", "merge-held", "milestone", "agent-stuck", "signoff")
 GATES = ("signoff", "merge-held")  # the lifecycle's human gates: never answered for you, whatever the history says
-DEADLINE_EXCLUDED = frozenset((*GATES, "goal", "asked", "delete-workspace", "cleanup", "merge", "trust", "trust-prompt"))
 DEADLINE_EXTRA_KINDS = ("review-verdict", "agent-waiting", "task-stalled")
 DEFAULT_ROUND_TIMES = ("08:30", "12:30", "16:30", "00:30")
 DEADLINE_UNDO_SECS = 24 * 3600
@@ -112,11 +111,16 @@ PREFLIGHT_RUBRICS = {
 
 # Only these complete answers are inert enough to answer without the user. Other actions still get a suggestion.
 NOOP_RE = re.compile(r"^\s*(?:keep draft|keep it a draft|keep workspace|keep the workspace)\s*[.!]?\s*$", re.I)
+DEADLINE_NOOP_RE = re.compile(r"^\s*(?:keep draft|keep it a draft|keep workspace|keep the workspace|keep waiting|leave it|ignore)\s*[.!]?\s*$", re.I)
 HIGH_RE = re.compile(r"\b(?:merge[sd]?|deploy(?:ed)?|sign(?:ed)?[ -]?off|approve[sd]?|release[sd]?|publish(?:ed)?|force|ship)\b", re.I)
-GONE_RE = re.compile(r"\b(?:delete[sd]?|remove[sd]?|close[sd]?|discard(?:ed)?|drop(?:ped)?|kill(?:ed)?|abandon(?:ed)?|wipe[sd]?|reset|stop)\b", re.I)
+GONE_RE = re.compile(r"\b(?:delete[sd]?|remove[sd]?|close[sd]?|discard(?:ed)?|drop(?:ped)?|kill(?:ed)?|abandon(?:ed)?|wipe[sd]?|reset(?:s|ting)?|stop(?:s|ped|ping)?)\b", re.I)
 LOOP_NON_DISPATCH_RE = re.compile(r"^(?:leave|park|stop|skip|wait|hold|keep|no|cancel|abort|i['\u2019]ll|i will)\b", re.I)  # I'll / I’ll
 _DEADLINE_EXCLUDED_KIND_RE = re.compile(
     r"(?:^|-)(?:delete|deletes|remove|cleanup|stop|stops|reset|resets|merge|merges|signoff|sign-off|trust|asked|goal)(?:-|$)", re.I,
+)
+_DEADLINE_RISKY_ACT_RE = re.compile(
+    r"\b(?:git\s+push|--force(?:-with-lease)?|gh\s+pr\s+close|glab\s+mr\s+close|git\s+branch\s+-[dD]|rm\s+-[a-z]*r[a-z]*f|"
+    r"merge[sd]?|deploy(?:ed)?|sign(?:ed)?[ -]?off|approve[sd]?|publish(?:ed)?|delete[sd]?|discard(?:ed)?|wipe[sd]?|reset(?:s|ting)?|stop(?:s|ped|ping)?)\b", re.I,
 )
 _BARE_AFFIRM_RE = re.compile(r"^\s*(?:yes|y|ok|okay|sure|proceed|confirm|continue|do it|go ahead)\s*[.!]?\s*$", re.I)
 _TIME_RE = re.compile(r"^(\d{1,2}):(\d{2})$")
@@ -124,30 +128,45 @@ _TIME_RE = re.compile(r"^(\d{1,2}):(\d{2})$")
 
 def deadline_eligible(kind):
     """Whether a ping kind may be opted in to deadline defaults.
-    Never gates (signoff, merge-held), deletes, stops, resets, merges, trust prompts, or asks.NEVER_AUTO."""
+    Never gates (signoff, merge-held), deletes, stops, resets, merges, trust prompts, proactive pings, or asks.NEVER_AUTO."""
     import asks  # noqa: PLC0415
     slug = decisions.slug(kind or "")
-    if not slug or slug in DEADLINE_EXCLUDED or slug in asks.NEVER_AUTO:
+    if not slug or slug in asks.NEVER_AUTO or slug in PROACTIVE:
         return False
     return not _DEADLINE_EXCLUDED_KIND_RE.search(slug)
 
 
-def deadline_option_allowed(option, question="", *, first_act=None, raw=""):
+def _risky_deadline_text(text):
+    """Whether a composed act's `say` mentions a destructive/gate/push action without forbidding it in the same clause."""
+    import asks  # noqa: PLC0415
+    clauses = asks.CLAUSE_RE.split(text or "")
+    for i, clause in enumerate(clauses):
+        other_ref = any(asks.PRONOUN_RE.search(c) for j, c in enumerate(clauses) if j != i)
+        for m in _DEADLINE_RISKY_ACT_RE.finditer(clause):
+            if other_ref or not asks._forbidden(clause, m):
+                return True
+    return False
+
+
+def deadline_option_allowed(option, question="", *, first_act=None, raw="", native_option=None):
     """Whether a ping's first option is safe to carry out automatically at a deadline.
     Never gates, deletes, stops, resets, merges, overrides, pushes, or risky instructions."""
     import asks  # noqa: PLC0415
     opt = str(option or "").strip()
-    if not opt or GONE_RE.search(opt):
+    if not opt:
         return False
-    # "use latest release" is orchestrate._me_prompt's reversible milestone pick, not a release/deploy gate
-    if norm(opt) != "use latest release" and HIGH_RE.search(opt):
-        return False
+    for text in (opt, *(str(native_option).strip() for _ in (0,) if native_option)):
+        if GONE_RE.search(text) or (norm(text) != "use latest release" and HIGH_RE.search(text)):
+            return False
     if _BARE_AFFIRM_RE.fullmatch(opt) and (HIGH_RE.search(question or "") or GONE_RE.search(question or "")):
         return False
     if first_act is not None:
         if not isinstance(first_act, dict) or first_act.get("id") not in (*asks.ACTING, "o0", "leave"):
             return False
-        if first_act.get("pushes") or asks.overrides(first_act, raw or question or "") or asks.risky_say(first_act.get("say")):
+        does, say = str(first_act.get("does") or ""), str(first_act.get("say") or "")
+        if first_act.get("pushes") or asks.overrides(first_act, raw or question or "") or asks.risky_say(say):
+            return False
+        if _DEADLINE_RISKY_ACT_RE.search(does) or re.search(r"\bpush(?:es|ed|ing)?\b", does, re.I) or _risky_deadline_text(say):
             return False
     return True
 
@@ -194,16 +213,17 @@ def round_times(s=None):
     """Configured Desk round times as sorted 'HH:MM' strings; empty list turns rounds off."""
     cur = settings() if s is None else s
     raw = cur.get("round_times") if isinstance(cur, dict) else None
-    if isinstance(raw, list):
+    if isinstance(raw, list | str):
         return parse_round_times(raw)
     return list(DEFAULT_ROUND_TIMES)
 
 
 def _round_tz(tz_name=None):
+    """ZoneInfo for configured IANA timezone, or None to use DST-aware local time per candidate date."""
     if isinstance(tz_name, str) and tz_name.strip():
         with contextlib.suppress(ZoneInfoNotFoundError, ValueError):
             return ZoneInfo(tz_name.strip())
-    return datetime.datetime.now().astimezone().tzinfo
+    return None
 
 
 def next_round_at(now=None, s=None):
@@ -214,16 +234,18 @@ def next_round_at(now=None, s=None):
         return None
     tz = _round_tz(cur.get("round_tz") if isinstance(cur, dict) else None)
     now_ts = time.time() if now is None else float(now)
-    now_dt = datetime.datetime.fromtimestamp(now_ts, tz=tz)
+    now_dt = datetime.datetime.fromtimestamp(now_ts, tz=tz) if tz is not None else datetime.datetime.fromtimestamp(now_ts).astimezone()
     best: tuple[float, str] | None = None
     for day_offset in range(3):
         day = now_dt.date() + datetime.timedelta(days=day_offset)
         for label in times:
             h, mi = int(label[:2]), int(label[3:])
-            cand = datetime.datetime(day.year, day.month, day.day, h, mi, tzinfo=tz)
-            cand_ts = cand.timestamp()
-            if cand_ts > now_ts and (best is None or cand_ts < best[0]):
-                best = (cand_ts, label)
+            for fold in (0, 1):
+                cand = (datetime.datetime(day.year, day.month, day.day, h, mi, fold=fold, tzinfo=tz) if tz is not None
+                        else datetime.datetime(day.year, day.month, day.day, h, mi, fold=fold).astimezone())
+                cand_ts = cand.timestamp()
+                if cand_ts > now_ts and (best is None or cand_ts < best[0]):
+                    best = (cand_ts, label)
     return (int(best[0]), best[1]) if best else None
 
 
@@ -273,7 +295,7 @@ def settings():
             if isinstance(v, list):
                 out[k] = sorted({decisions.slug(x) for x in v if isinstance(x, str) and deadline_eligible(x)})
         elif k == "round_times":
-            if isinstance(v, list):
+            if isinstance(v, list | str):
                 out[k] = parse_round_times(v)
         elif k == "round_tz":
             if isinstance(v, str):
@@ -902,7 +924,7 @@ def undo(aid, *, now=None):
     lead = (f"Undo: deadline default carried out {e['choice']!r}; it's yours now." if is_dl
             else f"Undo: greenlight answered {e['choice']!r} for you; it's yours now.")
     asked = greenlight.ping(f"{lead}\n{q}" + ("" if rec else (f"\nOptions: {' | '.join(opts)}" if opts else "")),
-                            f"@undo:{aid}", e.get("ws") or (), e["kind"], ask=True, reuse=rec, never_auto=is_dl)
+                            f"@undo:{aid}", e.get("ws") or (), e["kind"], ask=True, reuse=rec)
     if not asked or not (asked.get("asked") or asked.get("superseded")):
         raise RuntimeError("re-ask was not recorded")
     if rec_all:  # mark original record undone; if tick hasn't carried it out yet, it never will

@@ -1259,8 +1259,10 @@ test("Deadline default notice: shows countdown in queue and at 480 px, and a use
     const notice = await page.textContent("#dq .dqsel .dqn.dl");
     assert.match(notice, /I’ll do “mark ready” at 16:00 \(in 1h (29|30)m\) unless you say otherwise\./, `${scheme}: expanded notice`);
     assert.equal(await page.getAttribute("#dq .dqsel .dqa .btn[data-i='0']", "data-deadline"), "true");
-    const box = await page.$eval("#dq .dqsel .dqdl", e => ({r: e.getBoundingClientRect().right, list: e.closest(".dqlist").getBoundingClientRect().right}));
+    const box = await page.$eval("#dq .dqsel .dqdl", e => ({r: e.getBoundingClientRect().right, list: e.closest(".dqlist").getBoundingClientRect().right, svgs: e.querySelectorAll("svg").length, title: e.title}));
     assert.ok(box.r <= box.list + 0.5, `${scheme}: deadline pill stays inside 480 px list`);
+    assert.equal(box.svgs, 0, `${scheme}: no duplicate hourglass icon inside deadline pill`);
+    assert.match(box.title, /I’ll do “mark ready” at 16:00/, `${scheme}: pill tooltip explains default`);
     // Second row (unselected) shows its own due-now countdown pill in the header
     assert.equal(await page.textContent("#dq .dqrow[data-key='q:dl-2'] .dqdl .dqdlt"), "12:30 · due now");
     await page.keyboard.press("Escape");

@@ -252,7 +252,7 @@ def _dedupable(r, cut, *, mute_dismissed=True):
     return (r.get("closed_ts") or r.get("ts") or 0) > cut
 
 
-def match_ping(text, key=None, ws=(), kind=None, window=24 * 3600, now=None, *, mute_dismissed=True):
+def match_ping(text, key=None, ws=(), kind=None, window=24 * 3600, now=None, *, mute_dismissed=True, deadline=None):
     """Match a ping against prior records by situation fingerprint.
 
     If the newest matching record is open or closed within `window` seconds without a user answer (and not
@@ -282,7 +282,9 @@ def match_ping(text, key=None, ws=(), kind=None, window=24 * 3600, now=None, *, 
             if reopened:
                 latest["closed"] = None
                 latest.pop("closed_ts", None)
-                if isinstance(latest.get("deadline"), dict) and (latest["deadline"].get("at") or 0) <= now_ts:
+                if deadline:
+                    latest["deadline"] = deadline
+                else:
                     latest.pop("deadline", None)
                 if key:
                     latest["key"] = key
@@ -400,6 +402,10 @@ def asked(text, via="ping", key=None, ws=(), kind=None, chat=None, proposal=None
                     r["proposal"] = proposal
                 else:
                     r.pop("proposal", None)
+                if extra and "deadline" in extra:
+                    r["deadline"] = extra["deadline"]
+                else:
+                    r.pop("deadline", None)
                 return r["id"]
             if via == "ping" and (_new_attempt(r, rec) or (key and _owns_key(r, key)) or (key is None and r["key"] is None and r["question"] == rec["question"])):
                 r["closed"] = "superseded"
@@ -436,13 +442,15 @@ def _pick(r, text):
     return r
 
 
-def settle(r, text, via, now=False):
+def settle(r, text, via, now=False, *, at=None, enqueue=True):
     """Record the answer. now: its workspace's micro-tick is due at once (deliver: the tick carries it out), not debounced."""
-    t = time.time()  # answered_ns orders answers within one second (tasks.py: an answer just after a task starts)
+    t = time.time() if at is None else float(at)  # answered_ns orders answers within one second (tasks.py: an answer just after a task starts)
     ns = int(t) * 1_000_000_000 + round((t - int(t)) * 1_000_000_000)
     r.update(answer=text, answered=ns // 1_000_000_000, answered_ns=ns, answer_via=via, choice=choice(r["options"], text),
              closed=None)
     _pick(r, text)
+    if not enqueue:
+        return
     with contextlib.suppress(Exception):  # an answer moves its workspace within a minute, not at the next scheduled tick
         import microtick  # noqa: PLC0415 - stdlib + diag only, like this module
         if not microtick.orchestrator_enabled():
@@ -523,8 +531,9 @@ def deliver(message):
         answer = message[len(f'{prefix}{r["question"]}")\n'):].strip() if r else ""
         if not r or not answer:
             return {"did": "chief"}  # a chat question's, or one asked before its record: Chief's turn records it (heard)
-        if r["answer"] is not None and r["answer"] != answer:
-            return {"did": "stale", "why": "it was already answered"}
+        if r["answer"] is not None and (r["answer"] != answer or r.get("answer_via") in ("auto", "deadline")):
+            why = "it was already carried out by deadline default" if r.get("answer_via") == "deadline" else "it was already answered"
+            return {"did": "stale", "why": why}
         if r["answer"] is None and r["closed"]:
             return {"did": "stale", "why": str(r["closed"]).removeprefix("resolved: ")}
         tick = asks.by_tick(_pick(dict(r), answer)) and microtick.orchestrator_enabled()
