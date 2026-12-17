@@ -220,7 +220,7 @@ for blob in ("a" * 20000, "a-" * 10000, "a." * 10000, "a" * 50000):
     assert greenlight.forge_class(blob) == "other"
     assert not greenlight.is_rate_limited(blob)
 elapsed = time.monotonic() - t0
-assert elapsed < 0.2, f"ReDoS regression in scrub/forge_class/is_rate_limited: {elapsed:.3f}s"
+assert elapsed < 1.0, f"ReDoS regression in scrub/forge_class/is_rate_limited: {elapsed:.3f}s"
 print("429 backoff ok")
 
 

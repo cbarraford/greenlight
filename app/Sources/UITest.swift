@@ -1005,21 +1005,25 @@ final class UITestServer {
             return done(["ok": false, "error": "invalid target or missing selector"])
         }
         guard let flags = UITestServer.mods(req, done) else { return }
-        maybeFocus(req, win, web) { focused in self.centre(of: sel, in: web, done: done) { xy, p in
-            let t = ProcessInfo.processInfo.systemUptime, right = req["right"] as? Bool ?? false, count = max(1, req["count"] as? Int ?? 1)
-            func ev(_ type: NSEvent.EventType, _ n: Int) -> NSEvent? {
-                NSEvent.mouseEvent(with: type, location: p, modifierFlags: flags, timestamp: t, windowNumber: win.windowNumber,
-                                   context: nil, eventNumber: 0, clickCount: n, pressure: type == .leftMouseDown || type == .rightMouseDown ? 1 : 0)
-            }
+        maybeFocus(req, win, web) { focused in
+            // Make the WKWebView first responder before the centre() JS round trip so WebKit's
+            // focus IPC settles before mouseDown/mouseUp are dispatched.
             win.makeFirstResponder(web)
-            for n in 1...count {  // "count": 2 a double click, as AppKit numbers one: each press carries its click's number
-                guard let down = ev(right ? .rightMouseDown : .leftMouseDown, n), let up = ev(right ? .rightMouseUp : .leftMouseUp, n) else {
-                    return done(["ok": false, "error": "no event"])
+            self.centre(of: sel, in: web, done: done) { xy, p in
+                let t = ProcessInfo.processInfo.systemUptime, right = req["right"] as? Bool ?? false, count = max(1, req["count"] as? Int ?? 1)
+                func ev(_ type: NSEvent.EventType, _ n: Int) -> NSEvent? {
+                    NSEvent.mouseEvent(with: type, location: p, modifierFlags: flags, timestamp: t, windowNumber: win.windowNumber,
+                                       context: nil, eventNumber: 0, clickCount: n, pressure: type == .leftMouseDown || type == .rightMouseDown ? 1 : 0)
                 }
-                if right { web.rightMouseDown(with: down); web.rightMouseUp(with: up) } else { web.mouseDown(with: down); web.mouseUp(with: up) }
+                for n in 1...count {  // "count": 2 a double click, as AppKit numbers one: each press carries its click's number
+                    guard let down = ev(right ? .rightMouseDown : .leftMouseDown, n), let up = ev(right ? .rightMouseUp : .leftMouseUp, n) else {
+                        return done(["ok": false, "error": "no event"])
+                    }
+                    if right { web.rightMouseDown(with: down); web.rightMouseUp(with: up) } else { web.mouseDown(with: down); web.mouseUp(with: up) }
+                }
+                done(focused.merging(["ok": true, "x": xy[0], "y": xy[1]]) { $1 })
             }
-            done(focused.merging(["ok": true, "x": xy[0], "y": xy[1]]) { $1 })
-        } }
+        }
     }
 
     /// The modifiers a native event holds, "mods": ["cmd", "alt", "shift", "ctrl"]; nil (and the error replied) for one it doesn't know.

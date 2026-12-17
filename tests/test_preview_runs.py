@@ -34,13 +34,20 @@ def _project(path, delay):
     (path / "index.html").write_text("<h1>Preview</h1>")
 
 
+@pytest.fixture(autouse=True)
+def _posix_shell(monkeypatch):
+    # Avoid slow interactive zsh login profiles in pane._wrap_rc_cmd on macOS CI runners.
+    monkeypatch.setenv("SHELL", "/bin/sh")
+
+
 @pytest.mark.skipif(not shutil.which("tmux"), reason="managed preview needs tmux")
 def test_reattach_scope_and_evidence(gl_home, tmp_path):
     path = tmp_path / "web"
     path.mkdir()
     _project(path, 5000)
     try:
-        assert _call(path, "open")["port"]
+        opened = _call(path, "open")
+        assert opened.get("port"), opened
         assert not _call(path)["run"]
         assert not web_env.stop(path, owner="stale")["killed"]
         (path / "index.html").unlink()  # Hold the real readiness probe without depending on a browser install.

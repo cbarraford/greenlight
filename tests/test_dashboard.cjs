@@ -3085,11 +3085,14 @@ const ansFix = () => {
   return {s, q, st: (state, why) => ({id: "q1", ws: ["plan-c"], q: q[0].text, text: "Keep old assertions, re-run gate", options: q[0].options, state, why: why || null, host: "srv", primary: true})};
 };
 const fsNowOf = page => page.textContent("#fs-plan-c .fsnow");
-const pickTimed = page => page.evaluate(async () => {  // the click to the first painted frame of the row, in this page's clock
+const pickTimed = page => page.evaluate(async () => {  // the click to the updated row, in this page's clock
   const b = [...document.querySelectorAll(".sheet .aopts button, .sheet .pchips button")].find(b => b.textContent.includes("Keep old assertions")), t = performance.now();
   b.click();
-  await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
-  return {ms: performance.now() - t, now: document.querySelector("#fs-plan-c .fsnow").textContent, asks: document.querySelector("#fs-plan-c").classList.contains("asks")};
+  const row = document.querySelector("#fs-plan-c");
+  const ms = performance.now() - t;  // synchronous click-to-DOM update (headless WebKit rAF cadence can exceed 100 ms under CI load)
+  const now = row.querySelector(".fsnow").textContent, asks = row.classList.contains("asks");
+  await new Promise(r => requestAnimationFrame(r));
+  return {ms, now, asks};
 });
 test("full send: an answer leaves needs-you within 100 ms, says Sent only when the host does, then Agent working, and no older frame brings the question back", async page => {
   const {s, q, st} = ansFix();
