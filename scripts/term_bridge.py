@@ -263,13 +263,16 @@ class StandbyPool:
         self._opts_socket_path: str = ""
         self._opts_socket_ino: int | None = None
 
+    def _clear_opts_cache(self) -> None:
+        self._opts_server_pid = None
+        self._opts_socket_path = ""
+        self._opts_socket_ino = None
+
     def set_opts(self, tmux_opts: list[str], hooks: list[str]) -> None:
         new_argv = _split_tmux_cmds([*tmux_opts, *hooks])
         if new_argv != self.opts_argv:
             self.opts_argv = new_argv
-            self._opts_server_pid = None
-            self._opts_socket_path = ""
-            self._opts_socket_ino = None
+            self._clear_opts_cache()
 
     def _opts_live(self) -> bool:
         if not self._opts_server_pid or not self._opts_socket_path or self._opts_socket_ino is None:
@@ -278,16 +281,22 @@ class StandbyPool:
             os.kill(self._opts_server_pid, 0)
             st = os.stat(self._opts_socket_path)
         except OSError:
-            self._opts_server_pid = None
-            self._opts_socket_path = ""
-            self._opts_socket_ino = None
+            self._clear_opts_cache()
             return False
         if st.st_ino != self._opts_socket_ino:
-            self._opts_server_pid = None
-            self._opts_socket_path = ""
-            self._opts_socket_ino = None
+            self._clear_opts_cache()
             return False
         return True
+
+    @staticmethod
+    def _kill_timed_out(proc: subprocess.Popen[bytes]) -> None:
+        with contextlib.suppress(OSError):
+            proc.kill()  # SIGKILL: tmux client waiting on socket lock ignores SIGTERM
+        with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+            proc.wait(timeout=0.5)
+        if getattr(proc, "stdout", None) is not None:
+            with contextlib.suppress(OSError):
+                proc.stdout.close()  # type: ignore[union-attr]
 
     def ensure_opts_prefix(self) -> list[str]:
         """Configure server-global tmux options/hooks once per live tmux server PID.
@@ -330,10 +339,7 @@ class StandbyPool:
                         try:
                             apply_proc.wait(timeout=5.0)
                         except subprocess.TimeoutExpired:
-                            with contextlib.suppress(OSError):
-                                apply_proc.kill()
-                            with contextlib.suppress(OSError, subprocess.TimeoutExpired):
-                                apply_proc.wait(timeout=0.5)
+                            self._kill_timed_out(apply_proc)
                         if apply_proc.returncode == 0:
                             self._opts_server_pid = pid
                             self._opts_socket_path = parts[1]
@@ -341,10 +347,7 @@ class StandbyPool:
                             return []
         except subprocess.TimeoutExpired:
             if proc is not None:
-                with contextlib.suppress(OSError):
-                    proc.kill()  # SIGKILL: tmux client waiting on socket lock ignores SIGTERM
-                with contextlib.suppress(OSError, subprocess.TimeoutExpired):
-                    proc.wait(timeout=0.5)
+                self._kill_timed_out(proc)
         except OSError:
             pass
         return ["start-server", *self.opts_argv, ";"]
@@ -1016,6 +1019,8 @@ class TermBridge:
             for mark in marks:
                 self._emit_out(pane_id, mark, mark=True)
             self.send({"e": "opened", "id": pane_id, "warm": warm})
+            # Flush `opened` + marks before standby replenishment so the client never waits on `warm()`'s tmux calls.
+            self._flush_out()
             # A background launch without a source must not displace the focused pane's standby.
             if not run and (not self.pool.warm_name or valid_session(msg.get("from"))):
                 self.pool.warm(cwd)

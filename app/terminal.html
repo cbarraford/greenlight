@@ -1063,9 +1063,9 @@ function applyLook(l){
   Object.assign(base, ncolors);
   own = !base.background;
   if (nm !== undefined) mode = nm;
-  if (noa !== undefined) optAlt = noa;
+  optAlt = noa;
   if (typeof nf === "string" && /^[\w .+-]{1,60}$/.test(nf)) FONT = nf;
-  if (!store("termSize") && +ns) px = +ns;
+  px = +(store("termSize") || ns || 15);
   paint();
 }
 // a window's look: your prompt → CSS variables over the chrome (sidebar, strip, menus), never the terminals; undo walks back
@@ -6037,7 +6037,7 @@ async function initGhosttyFast(){
       for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
       return Promise.resolve({ok: true, status: 200, statusText: "OK", arrayBuffer: () => Promise.resolve(bytes.buffer)});
     }
-    return origFetch.call(this, u, ...rest);
+    return origFetch.call(window, u, ...rest);
   };
   try { await GhosttyWeb.init() } finally { window.fetch = origFetch }
 }

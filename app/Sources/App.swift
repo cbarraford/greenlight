@@ -2011,9 +2011,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     /// (a Basement button's workspace and its agent's session) or else, with `follow`, on the tab of the workspace the Center's keys act
     /// on (as followDown: never a new tab). A page still loading gets the floor and the workspace in its ready handler.
     func l1Down(_ l: L1, to f: String? = "basement", ws: (path: String, resume: [String: String])? = nil, follow: Bool = true) {
-        let beforeBooted = standbyBootedNow
+        let existed = l.tid.flatMap { termWins[$0] } != nil
         let (w, tid) = l1Basement(l, floor: f, ws: ws), web = w.contentView as? WKWebView
-        let bootedNow = standbyBootedNow != beforeBooted
+        let bootedNow = !existed && pendingFloor[tid] == nil && (ws == nil || pendingTermLaunch[tid] == nil)
         l.down = true
         if !bootedNow {
             if let f { pendingFloor[tid] = f }
@@ -2107,7 +2107,6 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     var standbyTermSig = ""
     var standbyTermWork: DispatchWorkItem?
     var standbyTermClaims = 0
-    var standbyBootedNow = 0
     private var lastSavedTermStateData = [Int: Data]()
     var termSaveWork = [Int: DispatchWorkItem]()  // internal for PerfTests: a held save's work item
     let termSaveQ = DispatchQueue(label: "greenlight.termsave", qos: .utility)  // the one queue every layout write and delete goes through, in order
@@ -2244,15 +2243,19 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         standbyTermWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
-    func warmStandbyTermWeb() {
-        guard !unittest, standbyTermWeb == nil, page("terminal") != nil else { return }
+    func makeTermWeb(frame: NSRect) -> WKWebView {
         let cfg = WKWebViewConfiguration()
         cfg.userContentController.add(self, name: "term")
         UITestServer.installErrorCollector(cfg)
-        let web = WKWebView(frame: NSRect(x: 0, y: 0, width: 760, height: 460), configuration: cfg)
+        let web = WKWebView(frame: frame, configuration: cfg)
         Diag.track(web)
         web.navigationDelegate = self
         web.setValue(false, forKey: "drawsBackground")
+        return web
+    }
+    func warmStandbyTermWeb() {
+        guard !unittest, standbyTermWeb == nil, page("terminal") != nil else { return }
+        let web = makeTermWeb(frame: NSRect(x: 0, y: 0, width: 760, height: 460))
         standbyTermWeb = web
         standbyTermReady = false
         standbyTermSig = standbySignature()
@@ -2261,6 +2264,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     func discardStandbyTermWeb() {
         standbyTermWork?.cancel(); standbyTermWork = nil
         if let web = standbyTermWeb {
+            web.stopLoading()
+            web.navigationDelegate = nil
             paintedWebs.remove(ObjectIdentifier(web))
             web.configuration.userContentController.removeScriptMessageHandler(forName: "term")
         }
@@ -2274,7 +2279,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             discardStandbyTermWeb()
             return nil
         }
-        guard standbyTermReady else { return nil }
+        guard standbyTermReady, !web.isLoading else { return nil }
         standbyTermWeb = nil
         standbyTermReady = false
         standbyTermSig = ""
@@ -2295,19 +2300,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         w.animationBehavior = greenlight.rideTime > 0 ? .default : .none
         w.delegate = self
         let claimed = claimStandbyTermWeb()
-        let web: WKWebView
-        if let claimed {
-            web = claimed
-        } else {
-            let cfg = WKWebViewConfiguration()
-            cfg.userContentController.add(self, name: "term")
-            UITestServer.installErrorCollector(cfg)
-            let v = WKWebView(frame: .zero, configuration: cfg)
-            Diag.track(v)
-            v.navigationDelegate = self
-            v.setValue(false, forKey: "drawsBackground")
-            web = v
-        }
+        let web = claimed ?? makeTermWeb(frame: .zero)
         w.contentView = web
         let name = id == 0 ? "terminal" : "terminal-\(id)"
         if !w.setFrameUsingName(name) { w.center() }
@@ -2327,8 +2320,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         floorBar(w, Floors(s: fs, look: greenlight.chromeLook, pick: { [weak web] in web?.callJS("window.pickProjects", [true]) }, go: go))
         if let claimed {
             applyTermWindowColors(claimed, look: termLook())
-            standbyBootedNow += 1
-            bootTerm(wid: id, web: claimed, only: only, fromStandby: true)
+            bootTerm(wid: id, web: claimed, only: only)
         } else {
             loadTerm(web, only: only)
             maybePreopenFirstPane(wid: id, window: w)
@@ -2424,7 +2416,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         termMetadata.cachedGhosttyLook(home: ghosttyHome())
     }
     /// Refreshes Ghostty config/theme, installed editor app, and ~/.ssh/config hosts off the main thread.
-    func warmTermMetadata(forceEditor: Bool = false) {
+    func warmTermMetadata() {
         let gHome = ghosttyHome()
         termMetadata.refreshGhosttyLookAsync(home: gHome) { [weak self] _ in
             DispatchQueue.main.async {
@@ -2432,7 +2424,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                 self.termWebs.forEach(self.termTheme)
             }
         }
-        termMetadata.refreshEditorAppAsync(force: forceEditor)
+        termMetadata.refreshEditorAppAsync()
         warmSshHostsAsync()
     }
     var localTmuxOptsSig: String {
@@ -2791,50 +2783,56 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         if let muxSocket { return (sshBin, SshMux.slaveArgs(host: host, sockPath: muxSocket, devArgs: devSsh(host), remoteCmd: remote)) }
         return (sshBin, SshMux.directArgs(host: host, devArgs: devSsh(host), remoteCmd: remote))
     }
-    /// Pre-forks the first restored pane's PTY while a cold WKWebView loads (Tier 3), buffering output until `openPane` adopts it.
+    /// Pre-forks the first restored local pane's PTY while a cold WKWebView loads (Tier 3),
+    /// buffering output until `openPane` adopts it. Skipped when `termBridge` is already ready on local
+    /// or when the target is remote (which relies on `termBridge` / `SshMux` watchdogs).
     func maybePreopenFirstPane(wid: Int, window: NSWindow) {
         guard !unittest, pendingTermLaunch[wid] == nil, wid != 0 || wantWs == nil else { return }
         guard let target = PreopenedPane.firstSavedPane(from: termStateOnDisk(wid)),
-              let at = paneTarget(target.ws) else { return }
+              let at = paneTarget(target.ws),
+              isLocalHost(at.host),
+              !(runsScripts(target.ws) && termBridge.isReady(on: at.host)) else { return }
         if target.ws.hasPrefix("@") {
             let known = Set(["@local", "@" + host] + sshHostsCached().map { "@" + $0 })
             if !known.contains(target.ws) { return }
         }
         discardPreopen(wid: wid)
-        let isRemote = !isLocalHost(at.host)
         let sideOffset: CGFloat = (wid == 0 ? opensBasement : pendingFloor[wid] == "basement") ? 280 : 0
         let cols = max(40, min(240, Int(max(320, window.frame.width - sideOffset - 16) / 9)))
         let rows = max(12, min(100, Int(max(200, window.frame.height - 64) / 18)))
-        let muxSlot = isRemote ? sshMux.acquire(host: at.host) : nil
-        let directBin = !isRemote ? localTmux.fastPathBinary(socket: tmuxSocketName, optsSig: localTmuxOptsSig) : nil
+        let directBin = localTmux.fastPathBinary(socket: tmuxSocketName, optsSig: localTmuxOptsSig)
         let exe: String
         let args: [String]
         let cwd: String?
-        let via: String
         if let directBin {
             let shell = ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh"
             exe = directBin
             args = LocalTmux.directSessionArgs(socket: tmuxSocketName, session: target.session, cwd: at.cwd, shell: shell)
             cwd = at.cwd.isEmpty ? NSHomeDirectory() : at.cwd
-            via = "preopen_tmux"
         } else {
-            let launch = paneLaunch(session: target.session, cwd: at.cwd, on: at.host, muxSocket: muxSlot?.sockPath)
+            let launch = paneLaunch(session: target.session, cwd: at.cwd, on: at.host)
             exe = launch.exe; args = launch.args; cwd = nil
-            via = muxSlot != nil ? "preopen_mux" : (isRemote ? "preopen_direct" : "preopen_local")
         }
         let p = Pty()
-        let pre = PreopenedPane(wid: wid, session: target.session, ws: target.ws, cols: cols, rows: rows, via: via, pty: p)
-        var released = false
-        pre.cleanup = { [weak self] in
-            guard !released else { return }
-            released = true
-            if let muxSlot { self?.sshMux.release(muxSlot) }
-        }
-        if directBin != nil {
-            pre.appendChunk(LocalTmux.tmuxMarkBase64, realOutput: false)
-        }
+        let pre = PreopenedPane(wid: wid, host: at.host, session: target.session, ws: target.ws, cols: cols, rows: rows,
+                                usedDirectTmux: directBin != nil, pty: p)
+        var heldPreAttach = [String]()
+        var heldBytes = 0
         p.onOutputBase64 = { [weak self, weak pre] b64 in
             guard let self, let pre, self.preopenedPanes[wid] === pre else { return }
+            if pre.usedDirectTmux && !pre.directAttached {
+                if LocalTmux.containsTerminalInit(base64: b64) {
+                    pre.directAttached = true
+                    if !pre.appendChunk(LocalTmux.tmuxMarkBase64, realOutput: false) { self.discardPreopen(wid: wid); return }
+                    for h in heldPreAttach {
+                        if !pre.appendChunk(h, realOutput: true) { self.discardPreopen(wid: wid); return }
+                    }
+                    heldPreAttach.removeAll(); heldBytes = 0
+                } else {
+                    if heldBytes + b64.utf8.count <= 4096 { heldPreAttach.append(b64); heldBytes += b64.utf8.count }
+                    return
+                }
+            }
             if !pre.appendChunk(b64, realOutput: true) {
                 self.discardPreopen(wid: wid)
             }
@@ -2842,6 +2840,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         p.onExit = { [weak self, weak pre] code in
             guard let self, let pre, self.preopenedPanes[wid] === pre else { return }
             pre.exitedCode = code
+            if pre.usedDirectTmux && !pre.directAttached && code != 0 {
+                self.localTmux.invalidateServer()
+                self.warmLocalTmux()
+            }
             self.discardPreopen(wid: wid)
         }
         let exp = DispatchWorkItem { [weak self, weak pre] in
@@ -2868,41 +2870,62 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         ptyWs[id] = ws
         let isRemote = !isLocalHost(at.host)
         if run.isEmpty && from.isEmpty && !checkFresh,
-           let pre = preopenedPanes[wid], pre.session == session, pre.ws == ws, pre.exitedCode == nil, !pre.overflowed {
+           let pre = preopenedPanes[wid], pre.host == at.host, pre.session == session, pre.ws == ws,
+           pre.exitedCode == nil, !pre.overflowed {
             preopenedPanes.removeValue(forKey: wid)
             pre.expiry?.cancel(); pre.expiry = nil
             let p = pre.pty
-            let cleanup = pre.cleanup
-            pre.cleanup = nil
+            let usedDirect = pre.usedDirectTmux
+            var directAttached = pre.directAttached
             var gotOutput = pre.gotRealOutput
+            var heldPreAttach = [String]()
+            var heldBytes = 0
             let t0 = Date()
             p.onOutputBase64 = { [weak self, weak web] b64 in
+                if usedDirect && !directAttached {
+                    if LocalTmux.containsTerminalInit(base64: b64) {
+                        directAttached = true
+                        if let web {
+                            self?.termFeedBatcher.enqueue(web: web, tid: tid, b64: LocalTmux.tmuxMarkBase64)
+                            for h in heldPreAttach { self?.termFeedBatcher.enqueue(web: web, tid: tid, b64: h) }
+                        }
+                        heldPreAttach.removeAll(); heldBytes = 0
+                    } else {
+                        if heldBytes + b64.utf8.count <= 4096 { heldPreAttach.append(b64); heldBytes += b64.utf8.count }
+                        return
+                    }
+                }
                 if !gotOutput {
                     gotOutput = true
                     self?.ptyPendingIn[id] = nil
                     Diag.event("pane_open", ["secs": (Date().timeIntervalSince(t0) * 1000).rounded() / 1000,
-                                             "name": "preopen", "host_kind": isRemote ? "remote" : "local", "fallback": false, "why": "preopen"])
+                                             "name": "preopen", "host_kind": "local", "fallback": false, "why": "preopen"])
                 }
                 if let web { self?.termFeedBatcher.enqueue(web: web, tid: tid, b64: b64) }
             }
             p.onExit = { [weak self, weak web, weak p] code in
-                cleanup?()
                 guard let self, let p, self.ptys[id] === p else { return }
+                if usedDirect && !directAttached && code != 0 {
+                    self.localTmux.invalidateServer()
+                    self.warmLocalTmux()
+                    let sz = self.ptySize[id] ?? (cols: cols, rows: rows)
+                    self.openPane(wid: wid, tid: tid, session: session, ws: ws, cols: sz.cols, rows: sz.rows, run: run, from: from, web: web, allowMux: allowMux, allowBridge: false, allowDirectTmux: false, checkFresh: checkFresh, keepPendingIn: true, why: "direct_tmux_fallback")
+                    return
+                }
                 if let web { self.termFeedBatcher.flush(web: web) }
                 self.ptys[id] = nil; self.ptyCleanup[id] = nil; self.ptySize[id] = nil; self.ptyPendingIn[id] = nil
                 web?.callJS("window.term && term.exited", [tid, Int(code)])
             }
-            ptyCleanup[id] = cleanup
             ptySize[id] = (cols, rows)
             ptys[id] = p; ptySession[id] = session
-            ptyPendingIn[id] = nil
+            if usedDirect && !directAttached { ptyPendingIn[id] = ptyPendingIn[id] ?? [] } else { ptyPendingIn[id] = nil }
             if pre.cols != cols || pre.rows != rows { p.resize(cols: cols, rows: rows) }
             if let web {
                 for chunk in pre.chunks { termFeedBatcher.enqueue(web: web, tid: tid, b64: chunk) }
             }
             if pre.gotRealOutput {
                 Diag.event("pane_open", ["secs": (Date().timeIntervalSince(t0) * 1000).rounded() / 1000,
-                                         "name": "preopen", "host_kind": isRemote ? "remote" : "local", "fallback": false, "why": "preopen"])
+                                         "name": "preopen", "host_kind": "local", "fallback": false, "why": "preopen"])
             }
             if allowBridge && runsScripts(ws) { termBridge.warm(host: at.host, cwd: at.cwd, from: from) }
             return
@@ -2975,27 +2998,16 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         let directBin = (allowDirectTmux && !isRemote && run.isEmpty && from.isEmpty && !checkFresh)
             ? localTmux.fastPathBinary(socket: tmuxSocketName, optsSig: localTmuxOptsSig)
             : nil
-        let coldDirectBin: String? = (directBin == nil && allowDirectTmux && !isRemote && run.isEmpty && from.isEmpty && !checkFresh && tmuxSocketName != "greenlight")
-            ? localTmux.resolvedBinaryIfHealthy()
-            : nil
         if !isRemote && directBin == nil && !localTmux.isDeaf { warmLocalTmux() }
         let muxSlot = (allowMux && isRemote) ? sshMux.acquire(host: at.host) : nil
         let exe: String
         let args: [String]
         let launchCwd: String?
         let via: String
-        let usedDirectTmux = directBin != nil || coldDirectBin != nil
         if let directBin {
             let shell = ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh"
             exe = directBin
             args = LocalTmux.directSessionArgs(socket: tmuxSocketName, session: session, cwd: at.cwd, shell: shell)
-            launchCwd = at.cwd.isEmpty ? NSHomeDirectory() : at.cwd
-            via = "local_tmux"
-        } else if let coldDirectBin {
-            let shell = ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh"
-            exe = coldDirectBin
-            args = LocalTmux.directColdSessionArgs(socket: tmuxSocketName, session: session, cwd: at.cwd, shell: shell,
-                                                   opts: App.tmuxOpts, hooks: App.paneRecorderHooks(for: "local"))
             launchCwd = at.cwd.isEmpty ? NSHomeDirectory() : at.cwd
             via = "local_tmux"
         } else {
@@ -3006,7 +3018,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         let fallback = (isRemote && !allowMux) || (!isRemote && !allowDirectTmux)
         let p = Pty()
         let t0 = Date()
-        var gotOutput = false, fellBack = false, released = false
+        var gotOutput = false, directAttached = false, fellBack = false, released = false
+        var heldPreAttach = [String]()
+        var heldBytes = 0
         var watchdog: DispatchWorkItem?
         let releaseSlot: () -> Void = { [weak self] in
             guard !released else { return }
@@ -3015,16 +3029,26 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             if let muxSlot { self?.sshMux.release(muxSlot) }
         }
         p.onOutputBase64 = { [weak self, weak web] b64 in
+            if directBin != nil && !directAttached {
+                if LocalTmux.containsTerminalInit(base64: b64) {
+                    directAttached = true
+                    if let web {
+                        // Emit OSC 6973 TMUX_MARK only once direct tmux -N confirms terminal attach (never on stderr failure).
+                        self?.termFeedBatcher.enqueue(web: web, tid: tid, b64: LocalTmux.tmuxMarkBase64)
+                        for h in heldPreAttach { self?.termFeedBatcher.enqueue(web: web, tid: tid, b64: h) }
+                    }
+                    heldPreAttach.removeAll(); heldBytes = 0
+                } else {
+                    if heldBytes + b64.utf8.count <= 4096 { heldPreAttach.append(b64); heldBytes += b64.utf8.count }
+                    return
+                }
+            }
             if !gotOutput {
                 gotOutput = true
                 watchdog?.cancel(); watchdog = nil
                 self?.ptyPendingIn[id] = nil
-                if !isRemote && directBin == nil {
-                    if coldDirectBin != nil {
-                        self?.localTmux.noteColdStartConfigured(socket: tmuxSocketName, optsSig: self?.localTmuxOptsSig ?? "")
-                    } else if self?.localTmux.isDeaf == false {
-                        self?.warmLocalTmux()
-                    }
+                if !isRemote && directBin == nil && self?.localTmux.isDeaf == false {
+                    self?.warmLocalTmux()
                 }
                 Diag.event("pane_open", ["secs": (Date().timeIntervalSince(t0) * 1000).rounded() / 1000,
                                          "name": via, "host_kind": isRemote ? "remote" : "local", "fallback": fallback, "why": skip])
@@ -3034,14 +3058,15 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         p.onExit = { [weak self, weak web, weak p] code in
             releaseSlot()
             guard let self, !fellBack, let p, self.ptys[id] === p else { return }
-            if let web { self.termFeedBatcher.flush(web: web) }
-            if usedDirectTmux, !gotOutput, code != 0 {
+            if directBin != nil, !directAttached, code != 0 {
+                // Direct `tmux -N` failed before terminal init (server died or deaf): discard stderr and fall back cleanly.
                 self.localTmux.invalidateServer()
                 self.warmLocalTmux()
                 let sz = self.ptySize[id] ?? (cols: cols, rows: rows)
                 self.openPane(wid: wid, tid: tid, session: session, ws: ws, cols: sz.cols, rows: sz.rows, run: run, from: from, web: web, allowMux: allowMux, allowBridge: false, allowDirectTmux: false, checkFresh: checkFresh, keepPendingIn: true, why: "direct_tmux_fallback")
                 return
             }
+            if let web { self.termFeedBatcher.flush(web: web) }
             if let muxSlot, !gotOutput, code != 0 {
                 self.sshMux.fail(muxSlot)
                 let sz = self.ptySize[id] ?? (cols: cols, rows: rows)
@@ -3065,17 +3090,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         }
         ptyCleanup[id] = releaseSlot
         ptySize[id] = (cols, rows)
-        if muxSlot != nil || usedDirectTmux { ptyPendingIn[id] = ptyPendingIn[id] ?? [] }
+        if muxSlot != nil || directBin != nil { ptyPendingIn[id] = ptyPendingIn[id] ?? [] }
         ptys[id] = p; ptySession[id] = session
-        if usedDirectTmux, let web {
-            // Keep OSC 6973 TMUX_MARK in sync with paneCmd and term_bridge.py before direct tmux output lands.
-            termFeedBatcher.enqueue(web: web, tid: tid, b64: LocalTmux.tmuxMarkBase64)
-        }
         p.start(cols: cols, rows: rows, exe: exe, args: args, cwd: launchCwd)
         if keepPendingIn, let queued = ptyPendingIn[id], !queued.isEmpty {
             for chunk in queued { p.write(chunk) }
         }
-        if muxSlot == nil && !usedDirectTmux { ptyPendingIn[id] = nil }
+        if muxSlot == nil && directBin == nil { ptyPendingIn[id] = nil }
     }
     var netMonitor: NWPathMonitor?, wakeObs: NSObjectProtocol?, wakeWork: DispatchWorkItem?, wasNetDown = false, lastNetIfaces: [String]?
     var historyProcs = [String: Process]()

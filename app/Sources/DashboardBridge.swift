@@ -455,6 +455,7 @@ extension App {
     }
 
     func webView(_ w: WKWebView, didStartProvisionalNavigation _: WKNavigation!) {
+        if w === standbyTermWeb { standbyTermReady = false; return }
         let id = ObjectIdentifier(w)
         readyDash.remove(id); waitingDash.remove(id)
     }

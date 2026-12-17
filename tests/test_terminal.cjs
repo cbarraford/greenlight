@@ -5782,12 +5782,14 @@ test("standby warm page: quiet until term.bootstrap claims it with only, look, a
   });
   const errs = []; standby.on("pageerror", e => errs.push(e.message));
   try {
-    await standby.goto(PAGE + "?standby=1&side=0&host=devbox");
+    await standby.goto(PAGE + "?standby=1&side=0&host=devbox&look=" + encodeURIComponent(JSON.stringify({optAlt: "true", size: "14"})));
     await standby.waitForFunction(() => window.__posts.some(m => m.cmd === "ready"));
     await standby.waitForTimeout(80);
     assert.equal(await standby.evaluate(() => window.__wasmFetched), false, "ghostty-vt.wasm decoded directly without fetch(data:...)");
     assert.equal((await posts(standby, "band")).length, 0, "standby posts no band before claim");
     assert.equal((await posts(standby, "painted")).length, 0, "standby does not paint before claim");
+    // Simulate another window updating zoomed font size after standby warmed
+    await standby.evaluate(() => { store("termSize", "18") });
 
     // Count renders during single-shot term.bootstrap claim
     await standby.evaluate(() => {
@@ -5823,6 +5825,8 @@ test("standby warm page: quiet until term.bootstrap claims it with only, look, a
       homes: HOMES,
       accent: document.documentElement.dataset.accent,
       font: FONT,
+      optAlt,
+      px,
       bg: getComputedStyle(document.documentElement).getPropertyValue("--term-bg").trim(),
       noside: document.body.classList.contains("noside"),
       sliding: document.body.classList.contains("sliding"),
@@ -5836,6 +5840,8 @@ test("standby warm page: quiet until term.bootstrap claims it with only, look, a
     assert.ok(st.homes.includes("@mini"), "updated hosts applied from bootstrap");
     assert.equal(st.accent, "teal");
     assert.equal(st.font, "Menlo");
+    assert.equal(st.optAlt, undefined, "removed optAlt cleared on standby claim");
+    assert.equal(st.px, 18, "updated termSize picked up on standby claim");
     assert.equal(st.bg, "#102030");
     assert.equal(st.noside, false, "opens: basement expands sidebar");
     assert.equal(st.sliding, false, "opens on claimed standby is a cut, not a slide");
@@ -5849,6 +5855,30 @@ test("standby warm page: quiet until term.bootstrap claims it with only, look, a
     await standby.evaluate(() => newTab("/w/fix-login", undefined, false, "mc-attach01"));
     const attachOpen = (await posts(standby, "open")).pop();
     assert.equal(attachOpen.checkFresh, true, "attaching to an existing session requests FRESH_MARK check");
+
+    // Reloading a claimed standby page (URL still has ?standby=1) restores main/only/metadata via term.bootstrap
+    await standby.reload();
+    await standby.waitForFunction(() => window.__posts.some(m => m.cmd === "ready"));
+    await standby.evaluate(({proj, trees}) => {
+      term.bootstrap({
+        main: true,
+        only: ["p1"],
+        look: {background: "#203040", foreground: "#FFFFFF", mode: "dark", font: "Menlo"},
+        accent: "signal",
+        font: "Menlo",
+        localname: "Studio",
+        editor: "Cursor",
+        hosts: ["mini"],
+        asked: [],
+        slide: 0.25,
+        opens: "basement",
+        projects: proj,
+        workspaces: trees,
+        restore: null,
+      });
+    }, {proj: PROJ, trees: TREES});
+    const reloaded = await standby.evaluate(() => ({main: MAIN, only: ONLY, editor: EDITOR, bg: getComputedStyle(document.documentElement).getPropertyValue("--term-bg").trim()}));
+    assert.deepEqual(reloaded, {main: true, only: ["p1"], editor: "Cursor", bg: "#203040"}, "reloaded standby preserves main, only, editor, and look");
     assert.deepEqual(errs, []);
   } finally { await standby.close() }
 });

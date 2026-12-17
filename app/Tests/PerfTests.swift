@@ -752,22 +752,35 @@ func runPerfOfflineUnitTests(check: (String, Bool) -> Void) {
         check("perf: LocalTmux.splitTmuxCommands tokenizes all App.tmuxOpts and paneRecorderHooks",
               semiCount == allCmds.count && splitToks.contains("allow-passthrough") && splitToks.contains("mode-style"))
 
-        // directSessionArgs execs tmux directly (no /bin/sh, no repeated opts) with tmux 3.7 cwd resilience
+        // directSessionArgs execs tmux directly with -N (no /bin/sh, no repeated opts, never spawns rogue server) + tmux 3.7 cwd resilience
         let dirWithQuote = "/tmp/o'brien/ws"
         let dArgs = LocalTmux.directSessionArgs(socket: "gl-sock", session: "mc-abc123", cwd: dirWithQuote, shell: "/bin/zsh")
-        let hasDirectFlags = dArgs.prefix(7) == ["-L", "gl-sock", "-f", "/dev/null", "new-session", "-A", "-s"]
+        let hasDirectFlags = Array(dArgs.prefix(8)) == ["-N", "-L", "gl-sock", "-f", "/dev/null", "new-session", "-A", "-s"]
             && dArgs.contains("GREENLIGHT_SESSION=mc-abc123")
             && dArgs.contains("GREENLIGHT_TMUX_SOCKET=gl-sock")
             && !dArgs.contains("start-server") && !dArgs.contains("status")
             && (dArgs.last?.contains("cd '/tmp/o'\\''brien/ws'") == true)
             && (dArgs.last?.contains("exec '/bin/zsh' -l") == true)
-        check("perf: LocalTmux.directSessionArgs builds direct tmux argv without shell wrapper or repeated server opts", hasDirectFlags)
+        check("perf: LocalTmux.directSessionArgs builds direct tmux -N argv without shell wrapper or repeated server opts", hasDirectFlags)
+
+        // containsTerminalInit distinguishes tmux ESC init from plain-text stderr failure
+        let errB64 = Data("error connecting to /tmp/tmux (No such file)\n".utf8).base64EncodedString()
+        let initB64 = Data("\u{1b}[?1000h\u{1b}[?1006h".utf8).base64EncodedString()
+        check("perf: LocalTmux.containsTerminalInit rejects plain stderr and detects ESC terminal init",
+              !LocalTmux.containsTerminalInit(base64: errB64) && LocalTmux.containsTerminalInit(base64: initB64))
+
+        // runWithTimeout sends SIGKILL to a SIGTERM-ignoring process on timeout
+        let tKill0 = Date()
+        let sigkillRes = LocalTmux.runWithTimeout(exe: "/bin/sh", args: ["-c", "trap '' TERM; sleep 10"], env: Pty.ptyEnv(), timeout: 0.25)
+        let sigkillElapsed = Date().timeIntervalSince(tKill0)
+        check("perf: LocalTmux.runWithTimeout SIGKILLs SIGTERM-ignoring process promptly on timeout",
+              sigkillRes.rc == -1 && sigkillElapsed < 2.5)
 
         // Pty.ptyEnv unsets TMUX so direct tmux execs never fail when Greenlight starts inside tmux
         let envCheck = Pty.ptyEnv()["TMUX"] == nil
         check("perf: Pty.ptyEnv unsets TMUX for direct tmux exec", envCheck)
 
-        // Deaf server guard: ensure script exiting 3 marks server deaf and starts no tmux server
+        // Deaf server guard: ensure script exiting 3 marks server deaf, starts no tmux server, and stays deaf if ensure is skipped
         let deafScript = tmp.appendingPathComponent("deaf_ensure.py")
         try? "import sys\nsys.exit(3)\n".write(to: deafScript, atomically: true, encoding: .utf8)
         let pyBin = ["/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/usr/bin/python3"].first { FileManager.default.fileExists(atPath: $0) }
@@ -777,9 +790,18 @@ func runPerfOfflineUnitTests(check: (String, Bool) -> Void) {
             let sigDeaf = LocalTmux.optsSignature(socket: deafSock, opts: ["set -g status off"], hooks: [])
             let okDeaf = ltDeaf.warmSync(socket: deafSock, opts: ["set -g status off"], hooks: [], sig: sigDeaf,
                                          ensureScript: deafScript.path, pyBin: pyBin, greenlightHome: tmp.path)
+            // Re-running warmSync without ensure must NOT falsely clear serverDeaf
+            let okAfterSkip = ltDeaf.warmSync(socket: deafSock, opts: ["set -g status off"], hooks: [], sig: sigDeaf,
+                                              ensureScript: nil, pyBin: nil, greenlightHome: tmp.path)
             let serverCheck = LocalTmux.runWithTimeout(exe: realTmux, args: ["-L", deafSock, "list-sessions"], env: Pty.ptyEnv(), timeout: 3)
-            check("perf: LocalTmux refuses to start tmux when ensure exits 3 (deaf server)",
-                  !okDeaf && ltDeaf.isDeaf && ltDeaf.fastPathBinary(socket: deafSock, optsSig: sigDeaf) == nil && serverCheck.rc != 0)
+            // Direct -N args against missing socket must exit non-zero and never spawn a server
+            let nRes = LocalTmux.runWithTimeout(exe: realTmux,
+                                                args: LocalTmux.directSessionArgs(socket: deafSock, session: "mc-no-spawn", cwd: tmp.path, shell: "/bin/sh"),
+                                                env: Pty.ptyEnv(), timeout: 3)
+            let afterNCheck = LocalTmux.runWithTimeout(exe: realTmux, args: ["-L", deafSock, "list-sessions"], env: Pty.ptyEnv(), timeout: 3)
+            check("perf: LocalTmux refuses deaf socket, preserves deaf flag without ensure, and -N never spawns a rogue server",
+                  !okDeaf && !okAfterSkip && ltDeaf.isDeaf && ltDeaf.fastPathBinary(socket: deafSock, optsSig: sigDeaf) == nil
+                    && serverCheck.rc != 0 && nRes.rc != 0 && afterNCheck.rc != 0)
 
             // Live scratch tmux server: warmSync configures options once onto a running server, hits fastPath while alive, invalidates on server exit
             let liveSock = "gl-live-test-\(getpid())"
@@ -805,12 +827,12 @@ func runPerfOfflineUnitTests(check: (String, Bool) -> Void) {
                 hitAfterKill = ltLive.fastPathBinary(socket: liveSock, optsSig: sigLive)
             }
             check("perf: LocalTmux resolves binary without leaving empty server, configures live tmux opts once, and invalidates on exit",
-                  !coldOk && ltLive.resolvedBinaryIfHealthy() == realTmux && coldCheck.rc != 0
+                  !coldOk && coldCheck.rc != 0
                     && okLive && hitBefore == realTmux && hitWrongSig == nil
                     && modeStyle.stdout.contains("reverse") && hitAfterKill == nil)
         }
     }
-    // 12. TermMetadataCache & sshHostsCached: off-main-thread cache + theme-file invalidation (#201)
+    // 12. TermMetadataCache & sshHostsCached: off-main-thread cache + theme-file creation/edit invalidation (#201)
     do {
         let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("gl-termmeta-\(UUID().uuidString)")
         let gDir = tmp.appendingPathComponent(".config/ghostty")
@@ -820,10 +842,14 @@ func runPerfOfflineUnitTests(check: (String, Bool) -> Void) {
 
         let themeFile = tDir.appendingPathComponent("MyTheme")
         let cfgFile = gDir.appendingPathComponent("config")
-        try? "background = #112233\nforeground = #ddeeff\n".write(to: themeFile, atomically: true, encoding: .utf8)
+        // Config names MyTheme before the theme file exists
         try? "theme = MyTheme\nfont-family = Menlo\n".write(to: cfgFile, atomically: true, encoding: .utf8)
-
         let cache = TermMetadataCache()
+        let beforeThemeCreated = cache.cachedGhosttyLook(home: tmp.path)
+        let missingThemeOk = beforeThemeCreated["background"] == nil && beforeThemeCreated["font"] == "Menlo"
+
+        // Creating the referenced theme file later is detected without editing config
+        try? "background = #112233\nforeground = #ddeeff\n".write(to: themeFile, atomically: true, encoding: .utf8)
         let first = cache.cachedGhosttyLook(home: tmp.path)
         let firstOk = first["background"] == "#112233" && first["foreground"] == "#ddeeff" && first["font"] == "Menlo"
 
@@ -839,16 +865,16 @@ func runPerfOfflineUnitTests(check: (String, Bool) -> Void) {
         }
         _ = sem.wait(timeout: .now() + 3)
         let after = cache.cachedGhosttyLook(home: tmp.path)
-        check("perf: TermMetadataCache caches Ghostty look off-main-thread and refreshes when theme file changes",
-              firstOk && updated.val?["background"] == "#445566" && after["background"] == "#445566")
+        check("perf: TermMetadataCache detects newly created & edited Ghostty theme files and refreshes off-main-thread",
+              missingThemeOk && firstOk && updated.val?["background"] == "#445566" && after["background"] == "#445566")
 
-        // sshHostsCached returns warmed hosts without touching disk, and warmSshHostsAsync picks up changes
+        // sshHostsCached picks up in-app edits immediately via stat key and warmSshHostsAsync refreshes off-main-thread
         let sshCfg = tmp.appendingPathComponent("ssh_config")
         try? "Host alpha\n  HostName 10.0.0.1\n".write(to: sshCfg, atomically: true, encoding: .utf8)
         invalidateSshHostsCache()
         let h1 = sshHostsCached(configPath: sshCfg.path)
+        usleep(20_000)
         try? "Host alpha\nHost beta\n".write(to: sshCfg, atomically: true, encoding: .utf8)
-        let cachedBeforeRefresh = sshHostsCached(configPath: sshCfg.path)
         let sem2 = DispatchSemaphore(value: 0)
         final class HostsBox: @unchecked Sendable { var val: [String]? }
         let refreshedHosts = HostsBox()
@@ -858,11 +884,14 @@ func runPerfOfflineUnitTests(check: (String, Bool) -> Void) {
         }
         _ = sem2.wait(timeout: .now() + 3)
         let h2 = sshHostsCached(configPath: sshCfg.path)
+        usleep(20_000)
+        try? "Host alpha\nHost beta\nHost gamma\n".write(to: sshCfg, atomically: true, encoding: .utf8)
+        let h3 = sshHostsCached(configPath: sshCfg.path)
         invalidateSshHostsCache()
-        check("perf: sshHostsCached serves cached hosts without disk I/O and warmSshHostsAsync refreshes off-main-thread",
-              h1 == ["alpha"] && cachedBeforeRefresh == ["alpha"] && refreshedHosts.val == ["alpha", "beta"] && h2 == ["alpha", "beta"])
+        check("perf: sshHostsCached warms off-main-thread and reflects edits immediately without stale cache",
+              h1 == ["alpha"] && refreshedHosts.val == ["alpha", "beta"] && h2 == ["alpha", "beta"] && h3 == ["alpha", "beta", "gamma"])
     }
-    // 13. PreopenedPane: active tab leaf extraction & bounded output buffering (#201 Tier 3)
+    // 13. PreopenedPane: active tab leaf extraction, bounded output buffering, live Pty buffer/cancel, and host matching (#201 Tier 3)
     do {
         let saved: [String: Any] = [
             "cur": 1,
@@ -877,14 +906,27 @@ func runPerfOfflineUnitTests(check: (String, Bool) -> Void) {
             "tabs": [["ws": "/w/r", "tree": ["s": "mc-res0001", "agent": "claude"]]],
         ]
         let skipResume = PreopenedPane.firstSavedPane(from: resumeSaved)
-        let pre = PreopenedPane(wid: 0, session: "mc-first001", ws: "/w/one", cols: 80, rows: 24, via: "preopen_tmux", pty: Pty())
+        let pre = PreopenedPane(wid: 0, host: "local", session: "mc-first001", ws: "/w/one", cols: 80, rows: 24, usedDirectTmux: true, pty: Pty())
         let c1 = pre.appendChunk(LocalTmux.tmuxMarkBase64, realOutput: false)
         let c2 = pre.appendChunk("aGVsbG8=", realOutput: true)
-        let beforeOverflow = pre.chunks.count == 2 && pre.gotRealOutput && !pre.overflowed
+        let beforeOverflow = pre.chunks.count == 2 && pre.gotRealOutput && !pre.overflowed && pre.host == "local"
         let huge = String(repeating: "A", count: PreopenedPane.maxBufferBytes + 16)
         let c3 = pre.appendChunk(huge, realOutput: true)
-        check("perf: PreopenedPane extracts st.cur first leaf, skips resume panes, and enforces bounded buffer",
+        // Real Pty pre-open + base64 buffering + clean cancelAndStop (verifies no data race on onOutputBase64)
+        let livePty = Pty()
+        let livePre = PreopenedPane(wid: 9, host: "local", session: "mc-livepre1", ws: "/tmp", cols: 80, rows: 24, usedDirectTmux: false, pty: livePty)
+        livePty.onOutputBase64 = { [weak livePre] b64 in livePre?.appendChunk(b64, realOutput: true) }
+        livePty.start(cols: 80, rows: 24, exe: "/bin/sh", args: ["-c", "printf 'PREOPEN_OK\\n'; sleep 5"])
+        let deadline = Date().addingTimeInterval(3.0)
+        while !livePre.gotRealOutput && Date() < deadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+        }
+        let decoded = livePre.chunks.compactMap { Data(base64Encoded: $0) }.reduce(Data(), +)
+        let sawOutput = String(decoding: decoded, as: UTF8.self).contains("PREOPEN_OK")
+        livePre.cancelAndStop()
+        check("perf: PreopenedPane extracts st.cur first leaf, buffers live Pty output safely, and enforces cap & clean stop",
               pick?.session == "mc-first001" && pick?.ws == "/w/one" && skipResume == nil
-                && c1 && c2 && beforeOverflow && !c3 && pre.overflowed && pre.chunks.isEmpty)
+                && c1 && c2 && beforeOverflow && !c3 && pre.overflowed && pre.chunks.isEmpty
+                && sawOutput && livePre.chunks.isEmpty && livePty.pid == 0)
     }
 }

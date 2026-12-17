@@ -11,28 +11,26 @@ func cancelableTreeRead(_ op: String, previewAction: String?) -> Bool {
 
 extension App {
     /// Builds and dispatches the single `term.bootstrap(boot)` payload for a terminal window.
-    /// Folds `accent`/`font` (previously separate `termTheme` calls) and, when claiming a warm standby
-    /// `WKWebView`, full window metadata (`main`, `only`, `look`, `localname`, `editor`, `hosts`) into one message.
-    func bootTerm(wid: Int, web: WKWebView, only: [String]?, fromStandby: Bool) {
+    /// Always includes live window metadata (`main`, `only`, `look`, `accent`, `font`, `localname`, `editor`, `hosts`)
+    /// so cold loads, claimed standby WebViews, and subsequent reloads (WebContent crash recovery or dev reload) share one path.
+    func bootTerm(wid: Int, web: WKWebView, only: [String]?) {
         termLoaded = true
         termFeedBatcher.clear(web: web)
         let look = termLook()
         let opens = pendingFloor.removeValue(forKey: wid) ?? (wid != 0 || !opensBasement ? "pipe" : "basement")
         var boot: [String: Any] = [
+            "main": (wid == 0),
+            "only": livePick(only, known: nil) ?? NSNull(),
+            "look": look,
+            "localname": greenlight.localShown,
+            "editor": editorApp()?.name ?? "",
+            "hosts": sshHostsCached(),
             "accent": accentSet.id,
             "font": look["font"] ?? codeFont,
             "asked": askedWorkspaces.sorted(),
             "slide": greenlight.sidebarSlide,
             "opens": opens,  // New windows: the Pipe; an L1's Basement: as l1Down asked
         ]
-        if fromStandby {
-            boot["main"] = (wid == 0)
-            boot["only"] = livePick(only, known: nil) ?? NSNull()
-            boot["look"] = look
-            boot["localname"] = greenlight.localShown
-            boot["editor"] = editorApp()?.name ?? ""
-            boot["hosts"] = sshHostsCached()
-        }
         // the floor and the trees before the layout (issue 196): the sidebar is out before the first frame, and a one-project window
         // has its host and folder at restore, so its first shell doesn't wait on dash.py trees
         let projs = savedProjects
@@ -74,7 +72,7 @@ extension App {
             // ponytail: a reattach shows tmux's current screen only (older scrollback stays in tmux), and sessions a crash
             // orphaned before a save stay on the socket; reap ones not in the saved layout here if they pile up
             if let web {
-                bootTerm(wid: wid, web: web, only: termOnly(wid), fromStandby: false)
+                bootTerm(wid: wid, web: web, only: termOnly(wid))
             } else {
                 termLoaded = true
             }

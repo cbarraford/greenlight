@@ -390,8 +390,8 @@ def test_server_opts_configured_once_apply_to_direct_new_session():
     try:
         r = subprocess.run(["/bin/sh", "-c", init_cmd], capture_output=True, text=True, timeout=10)
         assert r.returncode == 0, r.stderr
-        # Direct new-session without repeating any tmuxOpts (matches LocalTmux.directSessionArgs)
-        direct_cmd = f"exec tmux -L {sock} -f /dev/null new-session -A -s s2 'PS1=\"$ \" exec /bin/sh -i'"
+        # Direct new-session with -N and without repeating any tmuxOpts (matches LocalTmux.directSessionArgs)
+        direct_cmd = f"exec tmux -N -L {sock} -f /dev/null new-session -A -s s2 'PS1=\"$ \" exec /bin/sh -i'"
         client = PtyClient(direct_cmd, EDITOR="nano")
         try:
             fcntl.ioctl(client.fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
