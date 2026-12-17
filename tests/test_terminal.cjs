@@ -5564,6 +5564,20 @@ test("nativePalette=1 forwards ⌘J, ⌘⇧P, and #jump to Swift while keeping �
   const inAfter = (await posts(page, "in")).slice(inBefore);
   assert.ok(inAfter.some(m => m.d === "\x0c"), "⌘K still clears the terminal pane");
   assert.equal((await posts(page, "palette")).length, palPosts.length, "⌘K never triggers palette");
+
+  // Palette openWs with resume forwards the transcript session-resume command to the workspace tab
+  const openBefore = (await posts(page, "open")).length;
+  const ran = await page.evaluate(() => term.runPaletteAction("openWs", {
+    ws: "/w/fix-login",
+    resume: {harness: "claude", sessionId: "11111111-1111-4111-8111-111111111111"},
+    app: true,
+  }));
+  assert.equal(ran, true);
+  const openAfter = (await posts(page, "open")).slice(openBefore);
+  assert.equal(openAfter.length, 1, "openWs with resume opens one tab");
+  assert.equal(openAfter[0].ws, "/w/fix-login");
+  assert.deepEqual(await ins(page, openAfter[0].id), ["claude --resume 11111111-1111-4111-8111-111111111111\r"],
+    "openWs with resume types the harness session-resume command");
 }, "?nativePalette=1");
 
 test("term.bootstrap still runs restore even when an earlier step throws", async page => {

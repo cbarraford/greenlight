@@ -1189,6 +1189,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     var palettePanel: PalettePanel?
     weak var paletteReturnWindow: NSWindow?
     weak var paletteTermWeb: WKWebView?
+    private var transcriptSearchWork: DispatchWorkItem?
+    private var transcriptSearchProcs: [Process] = []
+    private var transcriptSearchGen: Int = 0
+    private var transcriptIndexLastKick: Date = .distantPast
+    private var paletteSelectedProjects: [String]? = nil
+    private var paletteSavedProjects: [[String: Any]] = []
+    private var paletteConfiguredProjects: [[String: Any]] = []
 
     private func ensurePalettePanel() -> PalettePanel {
         if let p = palettePanel { return p }
@@ -1199,6 +1206,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         p.onDismiss = { [weak self] in self?.closePalette(restoreFocus: false) }
         paletteModel.onClose = { [weak self] in self?.closePalette(restoreFocus: true) }
         paletteModel.onExecute = { [weak self] target in self?.executePaletteAction(target) }
+        paletteModel.onTranscriptSearch = { [weak self] query, scope in self?.scheduleTranscriptSearch(query: query, scope: scope) }
         palettePanel = p
         return p
     }
@@ -1251,6 +1259,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         let configuredList = savedProjects
         let rawOnly = windowPick(anchorWin)
         let activeOnly: [String]? = projectsLoaded ? live(rawOnly) : rawOnly
+        paletteSelectedProjects = activeOnly
+        paletteSavedProjects = projectsList
+        paletteConfiguredProjects = configuredList
         let forwardedList = Array(tunnels.keys)
         let build: ([String: Any]?) -> [PaletteItem] = { [weak self] termSnap in
             guard let self else { return [] }
@@ -1273,6 +1284,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         }
 
         let panel = ensurePalettePanel()
+        cancelTranscriptSearch()
         panel.appearance = appAppearance
         let screenFrame = (anchorWin?.screen ?? NSScreen.main)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
         let geom = paletteFrame(host: anchorWin?.frame, screen: screenFrame)
@@ -1289,7 +1301,96 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         }
     }
 
+    private func cancelTranscriptSearch() {
+        transcriptSearchWork?.cancel()
+        transcriptSearchWork = nil
+        transcriptSearchGen &+= 1
+        let procs = transcriptSearchProcs
+        transcriptSearchProcs.removeAll()
+        for p in procs where p.isRunning { p.terminate() }
+    }
+
+    private func scheduleTranscriptSearch(query: String, scope: PaletteScope) {
+        cancelTranscriptSearch()
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !paletteModel.actionsMode, scope == .transcript || (scope == .all && trimmed.count >= 2) else {
+            paletteModel.transcriptSearching = false
+            paletteModel.transcriptPending = 0
+            return
+        }
+        let gen = transcriptSearchGen
+        paletteModel.transcriptSearching = true
+        let delay: TimeInterval = (scope == .transcript && trimmed.isEmpty) ? 0.0 : 0.12
+        let work = DispatchWorkItem { [weak self] in
+            self?.runTranscriptSearch(query: trimmed, gen: gen)
+        }
+        transcriptSearchWork = work
+        if delay == 0 {
+            work.perform()
+        } else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+        }
+    }
+
+    private func runTranscriptSearch(query: String, gen: Int) {
+        guard gen == transcriptSearchGen, palettePanel?.isVisible == true else { return }
+        let targetHosts: [String] = isLocalHost(host) ? ["local"] : [host, "local"]
+        var remaining = targetHosts.count
+        var mergedHits: [PaletteTranscriptHit] = []
+        var totalPending = 0
+        var pendingHosts: [String] = []
+
+        for h in targetHosts {
+            var out = ""
+            let cmd = query.isEmpty
+                ? "\(pyCmd(on: h))/transcript_search.py recent --limit 25 --budget 0.4 --sync-ttl 5"
+                : "\(pyCmd(on: h))/transcript_search.py search --stdin --limit 25 --budget 0.4 --sync-ttl 5"
+            let proc = ssh(cmd, on: h, stdin: query, onLine: { out += $0 }, onExit: { [weak self] _ in
+                guard let self, gen == self.transcriptSearchGen else { return }
+                if let data = out.data(using: .utf8),
+                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                    let parsed = PaletteBuilder.parseTranscriptHits(obj, host: h)
+                    mergedHits.append(contentsOf: parsed.hits)
+                    if parsed.pending > 0 {
+                        totalPending += parsed.pending
+                        pendingHosts.append(h)
+                    }
+                }
+                remaining -= 1
+                guard remaining == 0 else { return }
+                self.transcriptSearchProcs.removeAll()
+                guard self.palettePanel?.isVisible == true else { return }
+                mergedHits.sort { a, b in
+                    if query.isEmpty { return a.tsMs > b.tsMs }
+                    if a.score != b.score { return a.score > b.score }
+                    return a.tsMs > b.tsMs
+                }
+                self.paletteModel.transcriptItems = PaletteBuilder.buildTranscriptItems(
+                    hits: mergedHits,
+                    pucks: self.greenlight.pucks,
+                    treesObj: self.lastTreesObj,
+                    primaryHost: host,
+                    localHostLabel: self.greenlight.localShown,
+                    selectedProjects: self.paletteSelectedProjects,
+                    savedProjects: self.paletteSavedProjects,
+                    configuredProjects: self.paletteConfiguredProjects
+                )
+                self.paletteModel.transcriptPending = totalPending
+                self.paletteModel.transcriptSearching = false
+                if totalPending > 0, Date().timeIntervalSince(self.transcriptIndexLastKick) > 60 {
+                    self.transcriptIndexLastKick = Date()
+                    for ph in pendingHosts {
+                        ssh("\(pyCmd(on: ph))/transcript_search.py index --budget 8 >/dev/null 2>&1", on: ph)
+                    }
+                }
+            })
+            transcriptSearchProcs.append(proc)
+        }
+    }
+
     func closePalette(restoreFocus: Bool) {
+        cancelTranscriptSearch()
+        paletteModel.transcriptSearching = false
         guard let p = palettePanel, p.isVisible else { return }
         p.orderOut(nil)
         // Background UI tests route keys by window. A late makeKey after Escape can
@@ -1322,9 +1423,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         }
     }
     /// The palette's jump to a workspace: in the New window it was opened from (that window's tabs), else the main Basement.
-    private func toWorkspaceHere(_ path: String) {
-        guard let web = paletteTermWeb, let win = web.window, win !== termWindow, win.isVisible else { return toWorkspace(path, from: paletteCenter) }
-        paletteRun(web, ["openWs", ["ws": path, "app": true]])
+    private func toWorkspaceHere(_ path: String, resume: [String: String] = [:]) {
+        guard let web = paletteTermWeb, let win = web.window, win !== termWindow, win.isVisible else { return toWorkspace(path, resume: resume, from: paletteCenter) }
+        var payload: [String: Any] = ["ws": path, "app": true]
+        if !resume.isEmpty { payload["resume"] = resume }
+        paletteRun(web, ["openWs", payload])
     }
     /// The second Greenlight Center window the palette opened over, if it did: a jump down from it comes back up to it.
     private var paletteL1: NSWindow? { centerL1(paletteReturnWindow)?.w }  // over its popped-out chat too
@@ -1364,6 +1467,19 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             } else {
                 paletteRun(paletteTargetTermWeb(), [newSet ? "openWsNewSet" : "openWsSplit", path])
             }
+        case let .resumeSession(path, harness, sessionId, bin, home, runHost):
+            var raw: [String: Any] = ["harness": harness, "sessionId": sessionId]
+            if let bin { raw["bin"] = bin }
+            if let home { raw["home"] = home }
+            let normHost = isLocalHost(runHost) ? "local" : runHost
+            if wsHostByPath[path] == nil { cachedWsHostByPath[path] = normHost }
+            var clean = resumeOf(raw)
+            clean["_runHost"] = normHost
+            toWorkspaceHere(path, resume: clean)
+        case let .copyText(text, label):
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(text, forType: .string)
+            if let web = paletteTermWeb { toastTerm(web, "Copied \(label)") }
         case let .openCenterPage(name):
             fluid.callJS("window.mc && mc.openPage", [name])
             show()
@@ -3462,7 +3578,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         if hintStale { (hintCore ?? greenlight).hint = "" }  // a window hidden or moved mid-hover: drop the hint
         if greenlight.prompting, tab.isVisible != NSApp.isActive { NSApp.isActive ? tab.orderFront(nil) : tab.orderOut(nil) }  // the prompt waits with the recorder
         if case let t = l1Title(l1Floor.project), window.title != t { window.title = t }  // the Window menu tells the Greenlight Centers apart
-        if NSApp.appearance?.name != appAppearance?.name { NSApp.appearance = appAppearance }  // Settings › Appearance: System, Light or Dark, every window
+        if NSApp.appearance?.name != appAppearance?.name { NSApp.appearance = appAppearance; palettePanel?.appearance = appAppearance }  // Settings › Appearance: System, Light or Dark, every window
         if let p = glancePop, p.isShown, p.appearance?.name != appAppearance?.name { p.appearance = appAppearance }
         if pushedDark != isDark { pushedDark = isDark; greenlight.look += 1 }  // the appearance flipped, so every view re-renders
         if pushedTerm != theme.name { pushedTerm = theme.name  // the terminals' chrome follows the mode; their screens stay as they are

@@ -4814,7 +4814,7 @@ function runPaletteAction(id, arg){
   switch (id) {
     case "showTab": { const t = tabByKey(arg); if (t) { show(t); return true } return false }
     case "showTabSplit": { const t = tabByKey(arg); if (t) { show(t); split(cur.focus); return true } return false }
-    case "openWs": { if (typeof arg === "string") { openWs(arg); return true } if (arg && typeof arg.ws === "string") { openWs(arg.ws, {}, arg.app === true); return true } return false }
+    case "openWs": { if (typeof arg === "string") { openWs(arg); return true } if (arg && typeof arg.ws === "string") { openWs(arg.ws, arg.resume || {}, arg.app === true); return true } return false }
     case "openWsNewSet": { if (typeof arg === "string") { newTab(arg, undefined, true); return true } return false }
     case "openWsSplit": { if (typeof arg === "string") { const had = wsTabs(arg).length > 0; openWs(arg); if (had && cur) split(cur.focus); return true } return false }
     case "fixCI": { if (arg && typeof arg.ws === "string" && typeof arg.prompt === "string") { newTab(arg.ws, defCmd(arg.ws, arg.prompt)); return true } return false }

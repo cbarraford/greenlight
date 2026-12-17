@@ -375,4 +375,146 @@ func runPaletteOfflineUnitTests(check: (String, Bool) -> Void) {
           && !nmlIds.contains("ws:/w/auth/auth-fix") && !nmlIds.contains("ws:/w/auth/remote-only")
           && !nmlIds.contains("ws:/w/metrics/shared-name") && !nmlIds.contains("ws:/w/auto/main")
           && !nmlIds.contains("tab:t-auth") && !nmlIds.contains("tab:t-metrics"))
+
+    // 11. Issue #125: Transcript search parsing, item building, jump/resume targets, ranking, and project scoping.
+    let rawTranscriptJSON: [String: Any] = [
+        "query": "pkce verifier",
+        "pending": 12,
+        "hits": [
+            [
+                "harness": "claude",
+                "session_id": "11111111-1111-4111-8111-111111111111",
+                "cwd": "/w/auth/auth-fix",
+                "workspace": "auth-fix",
+                "exists": true,
+                "title": "",
+                "role": "assistant",
+                "snippet": "Updated the PKCE verifier and OAuth callback handler.",
+                "excerpt": "Updated the PKCE verifier and OAuth callback handler to validate state.",
+                "ts_ms": 1797500000000.0,
+                "match_count": 3,
+                "score": 8.5,
+                "bin": "/usr/local/bin/claude",
+                "home": "~",
+            ],
+            [
+                "harness": "codex",
+                "session_id": "22222222-2222-4222-8222-222222222222",
+                "cwd": "/w/metrics/shared-name",
+                "workspace": "shared-name",
+                "exists": true,
+                "title": "Metrics tuning",
+                "role": "user",
+                "snippet": "Check PKCE verifier latency in metrics.",
+                "excerpt": "Check PKCE verifier latency in metrics.",
+                "ts_ms": 1797490000000.0,
+                "match_count": 1,
+                "score": 6.2,
+            ],
+            [
+                "harness": "agy",
+                "session_id": "33333333-3333-4333-8333-333333333333",
+                "cwd": "/tmp/standalone-folder",
+                "workspace": "standalone-folder",
+                "exists": true,
+                "title": "Ad-hoc debug",
+                "role": "user",
+                "snippet": "Standalone PKCE verifier scratchpad.",
+                "excerpt": "Standalone PKCE verifier scratchpad.",
+                "ts_ms": 1797480000000.0,
+                "match_count": 1,
+                "score": 5.0,
+            ],
+            [
+                "harness": "opencode",
+                "session_id": "ses-gone-444",
+                "cwd": "/tmp/deleted-folder",
+                "workspace": "deleted-folder",
+                "exists": false,
+                "title": "",
+                "role": "assistant",
+                "snippet": "Deleted workspace PKCE note.",
+                "excerpt": "Deleted workspace PKCE note.",
+                "ts_ms": 1797470000000.0,
+                "match_count": 1,
+                "score": 4.0,
+            ],
+        ],
+    ]
+    let parsedTr = PaletteBuilder.parseTranscriptHits(rawTranscriptJSON, host: "devbox")
+    check("palette transcripts: parses hits and pending count from backend JSON",
+          parsedTr.hits.count == 4 && parsedTr.pending == 12
+          && parsedTr.hits[0].harness == "claude" && parsedTr.hits[0].matchCount == 3
+          && parsedTr.hits[0].bin == "/usr/local/bin/claude" && parsedTr.hits[0].home == "~")
+
+    let trAllItems = PaletteBuilder.buildTranscriptItems(
+        hits: parsedTr.hits,
+        pucks: multiPucks,
+        treesObj: multiTrees,
+        primaryHost: "devbox",
+        localHostLabel: "Studio Mac",
+        selectedProjects: nil,
+        savedProjects: builtProjList,
+        configuredProjects: cfgProjs
+    )
+    let knownTr = trAllItems.first { $0.id == "tr:devbox:claude:11111111-1111-4111-8111-111111111111" }
+    let standaloneTr = trAllItems.first { $0.id == "tr:devbox:agy:33333333-3333-4333-8333-333333333333" }
+    let deletedTr = trAllItems.first { $0.id == "tr:devbox:opencode:ses-gone-444" }
+    let expectedResume = PaletteActionTarget.resumeSession(
+        path: "/w/auth/auth-fix", harness: "claude", sessionId: "11111111-1111-4111-8111-111111111111",
+        bin: "/usr/local/bin/claude", home: "~", host: "devbox"
+    )
+    check("palette transcripts: live workspace jumps on ↵ and resumes on ⌘↵; standalone resumes on ↵; removed copies ID",
+          trAllItems.count == 4
+          && knownTr?.target == .openWorkspace(path: "/w/auth/auth-fix", newSet: false, split: false)
+          && knownTr?.cmdEnterTarget == expectedResume
+          && knownTr?.optEnterTarget == .openWorkspace(path: "/w/auth/auth-fix", newSet: false, split: true)
+          && knownTr?.icon == "claude"
+          && standaloneTr?.target == .resumeSession(path: "/tmp/standalone-folder", harness: "agy", sessionId: "33333333-3333-4333-8333-333333333333", bin: nil, home: nil, host: "devbox")
+          && deletedTr?.target == .copyText(text: "ses-gone-444", label: "session ID"))
+
+    // Project scope filters out transcripts from unselected projects
+    let trAuthOnly = PaletteBuilder.buildTranscriptItems(
+        hits: parsedTr.hits,
+        pucks: multiPucks,
+        treesObj: multiTrees,
+        primaryHost: "devbox",
+        localHostLabel: "Studio Mac",
+        selectedProjects: ["pauth"],
+        savedProjects: builtProjList,
+        configuredProjects: cfgProjs
+    )
+    check("palette transcripts: window project scope hides out-of-scope transcripts",
+          trAuthOnly.map(\.id) == ["tr:devbox:claude:11111111-1111-4111-8111-111111111111"])
+
+    // Model integration: Transcripts scope triggers search, disables DWIM, promotes top hit on query, and merges in All scope
+    let trModel = PaletteModel()
+    var searchCalls: [(String, PaletteScope)] = []
+    var trExecuted: [PaletteActionTarget] = []
+    trModel.onTranscriptSearch = { q, sc in searchCalls.append((q, sc)) }
+    trModel.onExecute = { trExecuted.append($0) }
+    trModel.reset(items: items, actionsMode: false)
+    trModel.query = "pkce verifier"
+    let triggeredAllSearch = searchCalls.last?.0 == "pkce verifier" && searchCalls.last?.1 == .all
+    trModel.transcriptItems = trAllItems
+    let promotedInAll = trModel.topHit?.item.id == knownTr?.id && trModel.ranked.count == 4
+    trModel.executeSelected(cmd: true, opt: false)
+    let cmdEnterResumed = trExecuted == [expectedResume]
+
+    // When a local workspace matches, it stays Top Hit and transcripts appear below it in All scope
+    trModel.query = "fix-login"
+    trModel.transcriptItems = trAllItems
+    let localWinsTopHit = trModel.topHit?.item.id == "ws:/w/acme/fix-login"
+        && trModel.ranked.contains { $0.item.kind == .transcript }
+
+    // Transcripts scope isolates transcript hits and never falls back to DWIM
+    searchCalls.removeAll()
+    trModel.scope = .transcript
+    trModel.query = ""
+    let recentTriggered = searchCalls.contains { $0.0 == "" && $0.1 == .transcript }
+    trModel.transcriptItems = []
+    trModel.query = "nonexistent-transcript-phrase"
+    let noDwimInTranscriptScope = !trModel.canRunDWIM && trModel.ranked.isEmpty
+    check("palette transcripts: model triggers async search, merges in All, isolates in Transcripts scope, and disables DWIM in Transcripts",
+          triggeredAllSearch && promotedInAll && cmdEnterResumed && localWinsTopHit && recentTriggered && noDwimInTranscriptScope)
 }

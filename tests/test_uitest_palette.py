@@ -373,6 +373,76 @@ def sidebar_states(ui):
     subprocess.run(["tmux", "-L", ui.tmux_socket, "kill-session", "-t", "mc-uitest-park"], capture_output=True)
 
 
+def transcript_search(ui, tr_root):
+    """Issue #125: real end-to-end transcript search in ⌘J (Claude + Codex fixtures -> transcript_search.py -> native
+    CommandPaletteView): Transcripts scope tab, full-text snippet match, light/dark screenshots, and Return jump."""
+    wt = ui.root / "worktrees"
+    add_ws = wt / "add-metrics"
+    fix_ws = wt / "fix-auth"
+    claude_sid = "11111111-1111-4111-8111-111111111111"
+    codex_sid = "22222222-2222-4222-8222-222222222222"
+
+    proj = tr_root / "claude" / "projects" / ("-" + str(add_ws).lstrip("/").replace("/", "-"))
+    proj.mkdir(parents=True, exist_ok=True)
+    with (proj / f"{claude_sid}.jsonl").open("w", encoding="utf-8") as fh:
+        fh.write(json.dumps({
+            "type": "user", "cwd": str(add_ws), "timestamp": "2026-12-17T10:00:00Z",
+            "message": {"role": "user", "content": "Add Prometheus histogram buckets for latency telemetry"},
+        }) + "\n")
+        fh.write(json.dumps({
+            "type": "assistant", "cwd": str(add_ws), "timestamp": "2026-12-17T10:00:05Z",
+            "message": {"role": "assistant", "content": [{"type": "text", "text": "Wired histogram_quasar_bucket telemetry into the metrics collector."}]},
+        }) + "\n")
+
+    now = time.gmtime()
+    cdir = tr_root / "codex" / "sessions" / f"{now.tm_year:04d}" / f"{now.tm_mon:02d}" / f"{now.tm_mday:02d}"
+    cdir.mkdir(parents=True, exist_ok=True)
+    with (cdir / f"rollout-2026-12-17T11-00-00-{codex_sid}.jsonl").open("w", encoding="utf-8") as fh:
+        fh.write(json.dumps({"timestamp": "2026-12-17T11:00:00Z", "type": "session_meta", "payload": {"id": codex_sid, "cwd": str(fix_ws)}}) + "\n")
+        fh.write(json.dumps({"timestamp": "2026-12-17T11:00:05Z", "payload": {"type": "agent_message", "message": "Patched oauth_nebula_verifier token refresh race."}}) + "\n")
+
+    # 1. Open ⌘J, cycle 3x Tab to Transcripts scope, verify recent sessions load, then search and shoot light/dark.
+    open_palette(ui, "terminal")
+    for _ in range(3):
+        assert ui.key("palette", "tab")["ok"]
+    wait(lambda: ui.action("paletteState")["scope"] == "transcript", "Transcripts scope active")
+    wait(lambda: ui.action("paletteState")["transcriptCount"] >= 2, "recent transcripts loaded", timeout=15)
+
+    wait(lambda: ui.action("paletteText", text="histogram_quasar_bucket")["ok"], "palette transcript query")
+    wait(
+        lambda: (st := ui.action("paletteState")) and st["selected"].startswith(f"tr:local:claude:{claude_sid}") and not st["transcriptSearching"],
+        "Claude transcript hit selected",
+        timeout=15,
+    )
+
+    shots = Path(os.environ.get("UITEST_SHOT_DIR") or tempfile.mkdtemp(prefix="gl-uitest-transcript-"))
+    shots.mkdir(parents=True, exist_ok=True)
+    for mode in ("light", "dark"):
+        assert ui.action("setAppearance", mode=mode)["ok"]
+        time.sleep(0.4)
+        out = shots / f"palette-transcript-{mode}.png"
+        res = ui.screenshot(out, window="palette")
+        assert res["ok"] and out.read_bytes().startswith(b"\x89PNG"), res
+    assert ui.action("setAppearance", mode="system")["ok"]
+
+    assert uitest.rpc(ui.socket_path, {"cmd": "nativeKey", "target": "palette", "key": "return"})["ok"]
+    wait(lambda: not ui.action("paletteState")["visible"], "palette closing after transcript pick")
+    ui.wait_for("terminal", "curWs.endsWith('/add-metrics')")
+
+    # 2. Search from All scope for a Codex transcript phrase not in any workspace name; Return jumps to fix-auth.
+    open_palette(ui, "terminal")
+    wait(lambda: ui.action("paletteText", text="oauth_nebula_verifier")["ok"], "palette All-scope transcript query")
+    wait(
+        lambda: (st := ui.action("paletteState")) and st["selected"].startswith(f"tr:local:codex:{codex_sid}") and not st["transcriptSearching"],
+        "Codex transcript promoted to Top Hit in All scope",
+        timeout=15,
+    )
+    assert uitest.rpc(ui.socket_path, {"cmd": "nativeKey", "target": "palette", "key": "return"})["ok"]
+    wait(lambda: not ui.action("paletteState")["visible"], "palette closing after Codex transcript pick")
+    ui.wait_for("terminal", "curWs.endsWith('/fix-auth')")
+    print(f"ok  ⌘J transcript search finds Claude & Codex sessions, shows snippets, and jumps to workspace; shots: {shots}")
+
+
 def main():
     if sys.platform != "darwin":
         print("skip test_uitest_palette.py (macOS only)")
@@ -380,9 +450,32 @@ def main():
     binary = Path(os.environ["UITEST_BINARY"]) if os.environ.get("UITEST_BINARY") else uitest.build_test_binary()
     with (
         tempfile.TemporaryDirectory(prefix="gl-uitest-ghostty-") as _ghostty_dir,  # the app reads Ghostty's config here, never the Mac's own
-        uitest.UITestSession(fixture="projects", binary=binary, args=["-ghosttyHome", _ghostty_dir]) as ui,
+        tempfile.TemporaryDirectory(prefix="gl-uitest-transcripts-") as _tr_dir,
     ):
-        ghostty_home = Path(_ghostty_dir)
+        tr_root = Path(_tr_dir)
+        for sub in ("claude", "codex", "agy", "opencode", "gemini", "pi"):
+            (tr_root / sub).mkdir(parents=True, exist_ok=True)
+        prev_env = {k: os.environ.get(k) for k in ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "AGY_HOME", "OPENCODE_DATA_HOME", "GEMINI_HOME", "PI_CODING_AGENT_DIR")}
+        os.environ.update({
+            "CLAUDE_CONFIG_DIR": str(tr_root / "claude"),
+            "CODEX_HOME": str(tr_root / "codex"),
+            "AGY_HOME": str(tr_root / "agy"),
+            "OPENCODE_DATA_HOME": str(tr_root / "opencode"),
+            "GEMINI_HOME": str(tr_root / "gemini"),
+            "PI_CODING_AGENT_DIR": str(tr_root / "pi"),
+        })
+        try:
+            with uitest.UITestSession(fixture="projects", binary=binary, args=["-ghosttyHome", _ghostty_dir]) as ui:
+                _run_suite(ui, Path(_ghostty_dir), tr_root)
+        finally:
+            for k, v in prev_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+
+def _run_suite(ui, ghostty_home, tr_root):
         assert ui.action("floor", to="basement")["ok"]
         ui.wait_for("terminal", "Boolean(window.term && term.isRestored() && tabs.length)")
         wait(lambda: ui.state()["dashPuckCount"] >= 2, "palette workspace data")
@@ -448,6 +541,7 @@ def main():
         print("ok  native palette Find handoff keeps keyboard focus after deferred pane focus")
         assert ui.key("terminal", "escape")["ok"]
         history(ui)
+        transcript_search(ui, tr_root)
 
         assert ui.action("newWindow", window="terminal")["ok"]
         wid = max(t["id"] for t in ui.action("l1State")["l1"]["terms"])
