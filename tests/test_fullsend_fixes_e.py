@@ -42,6 +42,7 @@ def test_launch_grace_covers_agy_cold_start(tmp_path):
             mock.patch.object(ade_basement.time, "time", return_value=now),
             mock.patch.object(ade_basement, "worktrees", return_value=[{"path": str(wt)}]),
             mock.patch.object(ade_basement, "panes", return_value=[pane_at(age)]),
+            mock.patch.object(ade_basement, "_session_launched", return_value=True),
             mock.patch.object(ade_basement, "screen", return_value=[]),
         ):
             assert ade_basement._live_working_agent(str(wt)) == ("agy", "%42")
@@ -50,6 +51,7 @@ def test_launch_grace_covers_agy_cold_start(tmp_path):
         mock.patch.object(ade_basement.time, "time", return_value=now),
         mock.patch.object(ade_basement, "worktrees", return_value=[{"path": str(wt)}]),
         mock.patch.object(ade_basement, "panes", return_value=[pane_at(61)]),
+        mock.patch.object(ade_basement, "_session_launched", return_value=True),
         mock.patch.object(ade_basement, "screen", return_value=[]),
     ):
         assert ade_basement._live_working_agent(str(wt)) is None
@@ -64,30 +66,40 @@ def test_launch_grace_covers_agy_cold_start(tmp_path):
     ):
         assert ade_basement._live_working_agent(str(wt)) == ("agent", "%42")
 
-    # Non-agent pane.py mc-* pane (dev server or shell, no GREENLIGHT_LAUNCH) or exited agent must NOT block launches.
-    with (
-        mock.patch.object(ade_basement.time, "time", return_value=now),
-        mock.patch.object(ade_basement, "worktrees", return_value=[{"path": str(wt)}]),
-        mock.patch.object(ade_basement, "panes", return_value=[shell_pane]),
-        mock.patch.object(ade_basement, "_session_launched", return_value=False),
-    ):
-        assert ade_basement._live_working_agent(str(wt)) is None
+    # Non-agent pane.py mc-* pane or exited agent (even with stale agent/braille title glyph) must NOT block launches.
+    for stale_title in ("", "✳ Claude Code", "⠋ Working"):
+        with (
+            mock.patch.object(ade_basement.time, "time", return_value=now),
+            mock.patch.object(ade_basement, "worktrees", return_value=[{"path": str(wt)}]),
+            mock.patch.object(ade_basement, "panes", return_value=[shell_pane | {"title": stale_title}]),
+            mock.patch.object(ade_basement, "_session_launched", return_value=False),
+        ):
+            assert ade_basement._live_working_agent(str(wt)) is None
 
-    # Agent pane inside grace that already hit rate_limited, logged_out, or finished at idle prompt must NOT block handoff.
-    for screen_info in (
-        {"state": "rate_limited", "idle_prompt": False},
-        {"state": "logged_out", "idle_prompt": False},
-        {"state": "finished", "idle_prompt": True},
+    # Real screen_state path: rate_limited, logged_out, and finished-idle prompts inside grace must NOT block handoffs.
+    for real_lines in (
+        ["You've hit your limit · resets 5pm"],
+        ["Please run /login"],
+        ["All tests passed.", "❯ "],
     ):
         with (
             mock.patch.object(ade_basement.time, "time", return_value=now),
             mock.patch.object(ade_basement, "worktrees", return_value=[{"path": str(wt)}]),
-            mock.patch.object(ade_basement, "panes", return_value=[pane_at(10)]),
-            mock.patch.object(ade_basement, "screen", return_value=["done"]),
-            mock.patch.object(ade_basement, "_state", return_value=("done", False)),
-            mock.patch.object(ade_basement, "screen_state", return_value=screen_info),
+            mock.patch.object(ade_basement, "panes", return_value=[pane_at(10) | {"cmd": "claude", "title": "✳ Claude"}]),
+            mock.patch.object(ade_basement, "_session_launched", return_value=True),
+            mock.patch.object(ade_basement, "screen", return_value=real_lines),
         ):
-            assert ade_basement._live_working_agent(str(wt)) is None
+            assert ade_basement._live_working_agent(str(wt)) is None, real_lines
+
+    # A waiting menu picker detected by _state() inside grace must NOT block as working.
+    with (
+        mock.patch.object(ade_basement.time, "time", return_value=now),
+        mock.patch.object(ade_basement, "worktrees", return_value=[{"path": str(wt)}]),
+        mock.patch.object(ade_basement, "panes", return_value=[pane_at(10) | {"cmd": "claude", "title": "✳ Claude"}]),
+        mock.patch.object(ade_basement, "_session_launched", return_value=True),
+        mock.patch.object(ade_basement, "screen", return_value=["Choose:", "❯ 1. Yes", "  2. No"]),
+    ):
+        assert ade_basement._live_working_agent(str(wt)) is None
 
 
 def test_launch_refuses_when_live_working_agent_present(tmp_path, monkeypatch):
@@ -188,12 +200,13 @@ def test_spawn_unsets_greenlight_run_in_shell_and_session(tmp_path, monkeypatch)
     wt.mkdir()
     calls = []
     monkeypatch.setattr(ade_basement, "tmux", lambda *a: calls.append(a) or "")
+    monkeypatch.setattr(ade_basement, "tmux_bin", lambda: "/opt/homebrew/bin/tmux")
     monkeypatch.setattr(ade_basement, "session_subscription", lambda *a, **kw: None)
 
     ade_basement._spawn("mc-aaaabbbb", str(wt), "agy", ["agy", "go"])
     new_cmd = calls[-1]
     assert any("env -u GREENLIGHT_RUN $SHELL -lic " in str(a) for a in new_cmd)
-    assert any("set-environment" in str(a) and "-u GREENLIGHT_LAUNCH" in str(a) for a in new_cmd)
+    assert any("/opt/homebrew/bin/tmux -L " in str(a) and "-u GREENLIGHT_LAUNCH" in str(a) for a in new_cmd)
     assert "GREENLIGHT_LAUNCH=1" in new_cmd
     assert ("set-environment", "-u", "-t", "=mc-aaaabbbb", "GREENLIGHT_RUN") in {
         tuple(new_cmd[i:i + 5]) for i in range(len(new_cmd))

@@ -2093,9 +2093,11 @@ def test_ask_model_records_timeout_op_when_deadline_elapsed(member, monkeypatch)
     assert asks._spent[0] > start_spent + 0.1
     assert any(k == "ask_write" and kw.get("op") == "timeout" for k, kw in events), events
 
-    # Even if an unexpected exception occurs, finally still charges _spent.
+    # Even if an unexpected exception occurs, finally still charges elapsed time to _spent.
     asks._spent[0] = 0.0
+    ticks = iter([10.0, 12.5])
+    monkeypatch.setattr(asks.time, "monotonic", lambda: next(ticks, 12.5))
     monkeypatch.setattr(harness, "ask", lambda *a, **kw: (_ for _ in ()).throw(subprocess.SubprocessError("boom")))
     with pytest.raises(subprocess.SubprocessError):
         asks._ask_model({"goal": "g", "stage": "s"}, [{"id": "leave", "label": "Leave", "does": ""}], "k-err", "raw")
-    assert asks._spent[0] >= 0.0
+    assert asks._spent[0] == pytest.approx(2.5)

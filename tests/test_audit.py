@@ -2039,12 +2039,16 @@ with mock.patch.object(audit, "forge_diff", return_value=DIFF), \
     else:
         raise AssertionError("stale GitLab diff_refs must fail")
 
-# _ForgeRefs equality compares .closed against another _ForgeRefs while preserving tuple compatibility
+# _ForgeRefs equality compares .closed against another _ForgeRefs while preserving tuple & None semantics
 open_ref = audit._ForgeRefs("sha1", "main", "base1", closed=False)
 closed_ref = audit._ForgeRefs("sha1", "main", "base1", closed=True)
 assert open_ref == ("sha1", "main", "base1")
 assert closed_ref == ("sha1", "main", "base1")
 assert open_ref != closed_ref
+missing = None
+assert (open_ref != missing) and (missing != open_ref)
+assert (closed_ref != missing) and (missing != closed_ref)
+assert hash(open_ref) == hash(("sha1", "main", "base1"))
 
 with mock.patch.object(audit, "forge_refs", side_effect=[open_ref, closed_ref]), \
         mock.patch.object(audit, "_refresh_audit_target"), \

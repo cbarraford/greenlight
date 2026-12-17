@@ -2712,6 +2712,7 @@ BUILDS_ON_WAIT_RE = re.compile(
 
 _REF_RESOLVED_TTL = 120
 _REF_RESOLVED_MAX = 512
+_REF_RESOLVED_LOCK = threading.Lock()
 _REF_RESOLVED_CACHE: dict[tuple[str, str, str, int], tuple[float, bool]] = {}
 
 
@@ -2719,36 +2720,30 @@ def _ref_resolved(forge, project, sigil, iid):
     """True when PR/MR or issue `iid` (with sigil '!' or '#') is merged or closed; False when open or unknown."""
     key = (forge, project, sigil, iid)
     now = time.monotonic()
-    if (cached := _REF_RESOLVED_CACHE.get(key)) is not None and now - cached[0] < _REF_RESOLVED_TTL:
-        return cached[1]
+    with _REF_RESOLVED_LOCK:
+        if (cached := _REF_RESOLVED_CACHE.get(key)) is not None and now - cached[0] < _REF_RESOLVED_TTL:
+            return cached[1]
     try:
         if forge != "github":
-            if sigil == "!":
-                st = (mr_state(forge, project, iid) or {}).get("state")
-                if st is None:
-                    return False
-                resolved = st in ("merged", "closed")
-            else:
-                st = (gl(f"projects/{pid(project)}/issues/{iid}") or {}).get("state")
-                if st is None:
-                    return False
-                resolved = str(st).lower() == "closed"
+            raw = mr_state(forge, project, iid) if sigil == "!" else gl(f"projects/{pid(project)}/issues/{iid}")
         else:
             # GitHub's REST issues endpoint returns state for both issues and PRs (merged PRs have state="closed"),
             # avoiding noisy `gh pr view` 404s on issue references.
-            st = (gh("api", f"repos/{project}/issues/{iid}") or {}).get("state")
-            if st is None:
-                return False
-            resolved = str(st).lower() == "closed"
+            raw = gh("api", f"repos/{project}/issues/{iid}")
+        st = (raw or {}).get("state")
+        if st is None:
+            return False
+        resolved = str(st).lower() in ("merged", "closed")
     except (RuntimeError, ValueError, TypeError, AttributeError):
         return False
-    if len(_REF_RESOLVED_CACHE) >= _REF_RESOLVED_MAX:
-        expired = [k for k, (ts, _) in _REF_RESOLVED_CACHE.items() if now - ts >= _REF_RESOLVED_TTL]
-        for k in expired:
-            _REF_RESOLVED_CACHE.pop(k, None)
+    with _REF_RESOLVED_LOCK:
         if len(_REF_RESOLVED_CACHE) >= _REF_RESOLVED_MAX:
-            _REF_RESOLVED_CACHE.clear()
-    _REF_RESOLVED_CACHE[key] = (now, resolved)
+            expired = [k for k, (ts, _) in _REF_RESOLVED_CACHE.items() if now - ts >= _REF_RESOLVED_TTL]
+            for k in expired:
+                _REF_RESOLVED_CACHE.pop(k, None)
+            if len(_REF_RESOLVED_CACHE) >= _REF_RESOLVED_MAX:
+                _REF_RESOLVED_CACHE.clear()
+        _REF_RESOLVED_CACHE[key] = (now, resolved)
     return resolved
 
 

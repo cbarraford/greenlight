@@ -318,10 +318,16 @@ def test_ready_step_not_blocked_by_working_agent_when_fresh_verify_pass(gl_home,
     cmd, err = orchestrate.guard_merge(r, ["gh", "pr", "ready", "1"], peers=[r])
     assert err is None and cmd == ["gh", "pr", "ready", "1"]
 
-    # Waiting prompt on the same pane blocks ready.
+    # Waiting prompt, unreadable screen, or screen error on the same pane blocks ready (fail-closed).
     monkeypatch.setattr(greenlight, "screen", lambda peer, terms: {"state": "waiting_for_user", "prob": 0.95, "idle_prompt": False})
     _, err_wait = orchestrate.guard_merge(r, ["gh", "pr", "ready", "1"], peers=[r])
     assert err_wait and "still working" in err_wait
+    monkeypatch.setattr(greenlight, "screen", lambda peer, terms: None)
+    _, err_none = orchestrate.guard_merge(r, ["gh", "pr", "ready", "1"], peers=[r])
+    assert err_none and "still working" in err_none
+    monkeypatch.setattr(greenlight, "screen", lambda peer, terms: (_ for _ in ()).throw(RuntimeError("tmux down")))
+    _, err_exc = orchestrate.guard_merge(r, ["gh", "pr", "ready", "1"], peers=[r])
+    assert err_exc and "still working" in err_exc
 
     # Merge still blocks even while verifier is merely wrapping up.
     monkeypatch.setattr(greenlight, "screen", lambda peer, terms: {"state": "working", "prob": 0.9, "idle_prompt": False})
@@ -330,8 +336,8 @@ def test_ready_step_not_blocked_by_working_agent_when_fresh_verify_pass(gl_home,
 
 
 def test_busy_worktree_refusal_is_rejected_without_fallback_or_orphan_pending(gl_home, monkeypatch):
-    """ade_basement's busy-worktree RuntimeError is recognized by _launch_rejected, stops fallback, and clears pending."""
-    err_msg = "agy is already working in /tmp/w (%42): no second agent beside it"
+    """ade_basement's busy-worktree RuntimeError is recognized by _launch_rejected (even on timeout/eof paths), stops fallback, and clears pending."""
+    err_msg = "agy is already working in /tmp/fix-ask-timeout-eof (%42): no second agent beside it"
     assert orchestrate._launch_rejected(err_msg)
 
     r = _row("w", 1, step="ci_green", owner="agent")
@@ -361,3 +367,14 @@ def test_busy_worktree_refusal_is_rejected_without_fallback_or_orphan_pending(gl
     )
     assert any("already working" in line for line in out)
     assert not any(d.get("pending") for d in ws_state.load("w")["dispatches"])
+
+    # _rereview_dispatch_fix leaves quietly without failing closed when an agent is already working.
+    monkeypatch.setattr(orchestrate, "_rereview_live_ready", lambda *a, **kw: None)
+    monkeypatch.setattr(orchestrate, "launch_hold", lambda *a, **kw: None)
+    pings = []
+    monkeypatch.setattr(greenlight, "ping", lambda *a, **kw: pings.append(a))
+    rr_out = orchestrate._rereview_dispatch_fix(r, "w", "abc123", "main", "contract failed", [r])
+    assert rr_out == [f"left w: {err}"]
+    assert not ws_state.load("w").get("rereview_hold")
+    assert not any(d.get("pending") for d in ws_state.load("w")["dispatches"])
+    assert pings == []

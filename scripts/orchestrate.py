@@ -364,19 +364,16 @@ def merge_agent_blocks(live, r, *, allow_verified_ready=False):
     pane = (r.get("agent") or {}).get("pane_key")
     if not pane or any(a.get("paneKey") != pane for a in active):
         return True
-    if allow_verified_ready and greenlight._pass_verdict_in_session(r):
-        try:
-            terminals = _terminals_for(r)
-            seen = greenlight.screen(r, {r["id"]: terminals})
-        except Exception:
-            seen = None
-        return bool(seen and seen.get("prob", 0) >= greenlight.SURE and seen.get("state") in ("waiting_for_user", "unsent_draft"))
     try:
         terminals = _terminals_for(r)
         seen = greenlight.screen(r, {r["id"]: terminals})
     except Exception:
         return True
-    return not (seen and seen.get("prob", 0) >= greenlight.SURE and seen.get("state") == "finished" and seen.get("idle_prompt"))
+    if not seen:
+        return True
+    if allow_verified_ready and greenlight._pass_verdict_in_session(r):
+        return bool(seen.get("prob", 0) >= greenlight.SURE and seen.get("state") in ("waiting_for_user", "unsent_draft"))
+    return not (seen.get("prob", 0) >= greenlight.SURE and seen.get("state") == "finished" and seen.get("idle_prompt"))
 
 
 def sig(r):
@@ -1119,15 +1116,20 @@ def _dispatch_failure(r, name, reason):
     return [f"{status} {name}: {reason}"]
 
 
+_BUSY_LAUNCH_RE = re.compile(r"already working|no second agent beside it", re.I)
+
+
 def _launch_rejected(err):
     """Positive evidence of a refused launch. A timeout, EOF or transport error may have started an agent."""
     if err.startswith(("rejected: could not prepare the brief (", "rejected: could not recheck workspace before quota fallback:")):
         return True  # these timeouts happened before calling the launch adapter
     failure = err.removeprefix("orca agent launch: ")
+    if _BUSY_LAUNCH_RE.search(failure):
+        return True  # pre-spawn busy-worktree refusal; path may contain "timeout" or "eof"
     if re.search(r"timed? ?out|timeout|\bEOF\b|connection (?:reset|lost)", failure, re.I):
         return False
     return bool(harness.fallback_reason(failure) or re.search(
-        r"rejected|invalid agent|unknown agent|not configured|unsupported agent|no such agent|worktree not found|permission denied|already working|no second agent beside it",
+        r"rejected|invalid agent|unknown agent|not configured|unsupported agent|no such agent|worktree not found|permission denied",
         failure, re.I))
 
 
@@ -1319,7 +1321,7 @@ def dispatch(r, card, first=None, why_handoff="", assignment=None, exhausted=(),
             failure = str(exc)
             if not _launch_rejected(failure):
                 return None, "launch unconfirmed, waiting for the next scan"
-            if re.search(r"already working|no second agent beside it", failure, re.I):
+            if _BUSY_LAUNCH_RE.search(failure):
                 return None, "rejected: an agent is already working in this workspace"
             try:
                 card, handoff = _handoff_after_failure(
@@ -1772,7 +1774,7 @@ def _rereview_dispatch_fix(r, name, sha, target, summary, peers):
         return [f"dispatched {agent} to {name}: re-review fix ({summary[:80]})"]
     if _launch_rejected(err):
         clear_pending(r, fix_sig, assignment)
-        if "already working" in err:
+        if _BUSY_LAUNCH_RE.search(err):
             return [f"left {name}: {err}"]
         return _rereview_fail_closed(r, name, sha, target, f"{summary}; dispatch failed: {err[:120]}", "Re-review fix dispatch failed")
     with ws_state.lock():
@@ -3456,6 +3458,10 @@ def _wake_after_microtick(workspace, merged_now, rows, peers, acts, cards):
     if not workspace or merged_now:
         return []
     dispatched_ids = {a["id"] for a in acts if a["do"] == "dispatch"}
+    wakers = [r for r in rows if (r.get("next") or {}).get("owner") != "working"
+              and r.get("id") not in dispatched_ids and not r.get("_deferred")]
+    if not wakers:
+        return []
     row_ids = {r.get("id") for r in rows}
     other_peers = [p for p in peers if p.get("id") not in row_ids]
     if not other_peers:
@@ -3466,9 +3472,8 @@ def _wake_after_microtick(workspace, merged_now, rows, peers, acts, cards):
     if not unblocked:
         return []
     woke = []
-    for r in rows:
-        if (r.get("next") or {}).get("owner") != "working" and r.get("id") not in dispatched_ids and not r.get("_deferred"):
-            woke.extend(_wake_deferred_siblings(r, unblocked, only_waiting=True, cards=fresh_cards))
+    for r in wakers:
+        woke.extend(_wake_deferred_siblings(r, unblocked, only_waiting=True, cards=fresh_cards))
     return woke
 
 

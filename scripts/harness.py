@@ -1011,6 +1011,8 @@ def ask(prompt, model=None, effort=None, default="claude", timeout=180, cwd=None
             with restricted_workspace("greenlight-llm-", run_env) as (empty, child):
                 p = _run_toolless(h, cmd, text, remaining, empty, timing, child)
         except subprocess.TimeoutExpired:
+            if timing is not None:
+                timing.pop("harness", None)
             return ""
         except OSError as exc:
             if has_next:

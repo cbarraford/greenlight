@@ -1286,24 +1286,27 @@ def _session_launched(session):
 
 def _pane_working_or_starting(p, now):
     """Return (kind, handle) when pane `p` is actively working or still in its startup grace window."""
-    kind = agent_type(p.get("title"), p.get("cmd", ""))
+    cmd = p.get("cmd", "")
     created = int(p["created"]) if str(p.get("created") or "").isdigit() else 0
     in_grace = bool(LAUNCHED_RE.fullmatch(p.get("session") or "") and created and 0 <= now - created < _LAUNCH_GRACE_SECS)
+    if cmd and osc.is_bare_shell(cmd):
+        return ("agent", p["handle"]) if in_grace and _session_launched(p.get("session")) else None
+    kind = agent_type(p.get("title"), cmd)
     if not kind:
-        if in_grace and _session_launched(p.get("session")):
-            return "agent", p["handle"]
-        return None
+        return ("agent", p["handle"]) if in_grace and _session_launched(p.get("session")) else None
     scr = screen(p["handle"])
     if scr is None:
         return None
-    st, _ = _state(p.get("title"), scr, p.get("cmd", ""))
+    st, _ = _state(p.get("title"), scr, cmd)
     if st == "working":
         return kind, p["handle"]
-    if in_grace:
+    if st == "waiting":
+        return None
+    if in_grace and (agent_type("", cmd) or _session_launched(p.get("session"))):
         ss = screen_state(scr)
         if ss["state"] in ("rate_limited", "logged_out", "waiting_for_user"):
             return None
-        if ss["state"] == "finished" and ss.get("idle_prompt"):
+        if ss["state"] == "finished" and ss.get("idle"):
             return None
         return kind, p["handle"]
     return None
@@ -1405,7 +1408,7 @@ def _spawn(s, path, agent, argv, respawn=False, env_path=None, extra_env=None, u
     abs_path = os.path.abspath(path)
     unsets = "".join(f"unset {var}; " for var in unset_env if re.fullmatch(r"[A-Z_][A-Z0-9_]*", var))
     inner_cmd = f"{unsets}cd -- {shlex.quote(abs_path)} || exit 1; " + shlex.join(_pane_argv(agent, argv))
-    clear_launch = f"tmux -L {shlex.quote(TMUX_SOCKET)} set-environment -t {shlex.quote('=' + s)} -u GREENLIGHT_LAUNCH 2>/dev/null || true"
+    clear_launch = f"{shlex.quote(tmux_bin())} -L {shlex.quote(TMUX_SOCKET)} set-environment -t {shlex.quote('=' + s)} -u GREENLIGHT_LAUNCH 2>/dev/null || true"
     shell_cmd = (f"env -u GREENLIGHT_RUN $SHELL -lic {shlex.quote(inner_cmd)}; "
                  f"{clear_launch}; exec env -u GREENLIGHT_RUN $SHELL -l")
     env_flags: list[str] = []
