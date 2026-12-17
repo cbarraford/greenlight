@@ -753,6 +753,59 @@ def test_screen_state_agy_working_with_tip_checklist_and_status_bar():
     assert ade_common.screen_state(["[ERROR] dial tcp timeout | retrying"] * 6)["state"] == "stuck_looping"
 
 
+def test_agy_bg_tasks_below_divider():
+    """agy background-task strip below the input divider keeps an ended turn working without transcript false positives."""
+    rule = "─" * 50
+    narrow_rule = "─" * 30
+    bar = "[Gemini 4 Neon ⚡high] █░░░░░░░░░ 10% | 🖥 devbox | 📁 widgets (main)"
+
+    # 1. Idle `>` prompt with running task strip below the divider -> working
+    running = ["Started tests.", rule, ">", rule, "● [00:01:23] pytest -q  running", bar]
+    assert ade_common.agy_bg_tasks(running, 0)
+    assert ade_common.agent_state(running, agent="agy")["state"] == "working"
+
+    # 2. Idle `>` prompt with no task strip -> finished/done
+    idle = ["All done.", rule, ">", rule, bar]
+    assert not ade_common.agy_bg_tasks(idle, 0)
+
+    # 3. Completed / failed / exited task below the divider -> not running (even if command text says "running")
+    for status in ("done", "completed", "failed", "exited (0)"):
+        ended = ["Finished.", rule, ">", rule, f"● [00:01:23] check running jobs  {status}", bar]
+        assert not ade_common.agy_bg_tasks(ended, 0), status
+
+    # 4. Transcript quoting a running task strip ABOVE the input divider -> not running
+    quoted = [
+        "Observed footer: ● [00:01:23] pytest -q  running",
+        "● [00:02:00] make test-py  running",
+        rule, ">", rule, bar,
+    ]
+    assert not ade_common.agy_bg_tasks(quoted, 0)
+
+    # 5. Multiple tasks: one completed + one running -> running
+    multi = [
+        "Launched two jobs.",
+        rule, ">", rule,
+        "● [00:02:10] make lint  done",
+        "● [00:00:45] make test-py  running",
+        bar,
+    ]
+    assert ade_common.agy_bg_tasks(multi, 0)
+
+    # 6. Narrow pane: ellipsis-clipped, width-clipped, and wrapped `running` rows
+    narrow_ellipsis = ["Started.", narrow_rule, ">", narrow_rule, "● [00:01:23] make test-py …", bar]
+    assert ade_common.agy_bg_tasks(narrow_ellipsis, 0)
+    narrow_clipped = ["Started.", narrow_rule, ">", narrow_rule, "● [00:01:23] make test-py  run", bar]
+    assert ade_common.agy_bg_tasks(narrow_clipped, 0)
+    narrow_wrapped = ["Started.", narrow_rule, ">", narrow_rule, "● [00:01:23] make test-py", "  running", bar]
+    assert ade_common.agy_bg_tasks(narrow_wrapped, 0)
+    narrow_done = ["Started.", narrow_rule, ">", narrow_rule, "● [00:01:23] pytest done …", bar]
+    assert not ade_common.agy_bg_tasks(narrow_done, 0)
+
+    # 7. 2h cap via _shells_first_seen prevents a forgotten background task from reading as working forever
+    assert ade_common.agy_bg_tasks(running, 0)
+    assert not ade_common.agy_bg_tasks(running, ade_common.BG_SHELLS_MAX_H * 3_600_000)
+
+
 # Claude Code with a custom status line: a live screen whose merge greenlight held as "working" (#313). The box's bottom
 # rule, then the status line and the permission-mode line: the input box isn't the last row.
 RULE = "─" * 60

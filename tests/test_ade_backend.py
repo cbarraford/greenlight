@@ -683,3 +683,167 @@ def test_remove_closes_worktree_tmux_panes_and_ignores_trashed_cwds(home, monkey
     assert ade_basement._owner_of("/repo.feat/build (deleted)", ["/repo", "/repo.feat"]) == "/repo.feat"
     assert ade_basement._owner_of("/repo.feat (deleted)", ["/repo", "/repo.feat"]) == "/repo.feat"  # its root, once removed
     assert ade_basement._owner_of("/repo/subdir", ["/repo"]) == "/repo"
+
+
+def test_ade_cli_skips_capped_agent_on_create_and_launch(home, monkeypatch, capsys):
+    import harness
+    import harness_limits
+
+    harness_limits.clear_caches()
+    monkeypatch.setattr(greenlight, "CONFIG", {**greenlight.CONFIG, "agents": ["claude", "codex", "agy"]})
+    monkeypatch.setattr(harness, "unavailable", lambda name, *a, **kw: None)
+    # Mark claude and codex capped via provider-limits.json; agy remains available.
+    harness_limits.record_limit("claude", "You've hit your limit · resets in 2h")
+    harness_limits.record_limit("codex", "rate_limit_exceeded")
+
+    seen = []
+
+    def fake_orca(*args):
+        seen.append(args)
+        if args[:2] == ("worktree", "create"):
+            out = {"worktree": {"id": "/wt/fix", "path": "/wt/fix"}}
+            if "--agent" in args:
+                out["terminal"] = {"handle": "%7", "session": "mc-1234"}
+            return out
+        if args[:2] == ("agent", "launch"):
+            return {"terminal": {"handle": "%8", "session": "mc-5678"}}
+        return {"ok": True}
+
+    monkeypatch.setattr(greenlight, "orca", fake_orca)
+
+    # 1. worktree create --agent claude skips capped claude & codex and launches agy
+    greenlight._run_ade_cli(["worktree", "create", "--repo", "/r", "--name", "fix", "--comment", "Fix bug",
+                             "--agent", "claude", "--prompt", "do it"])
+    out = json.loads(capsys.readouterr().out)
+    assert out["agent"] == "agy" and out["terminal"]["handle"] == "%7"
+    assert "--agent" in seen[-1] and seen[-1][seen[-1].index("--agent") + 1] == "agy"
+
+    # 2. worktree create --agent auto also selects agy
+    greenlight._run_ade_cli(["worktree", "create", "--repo", "/r", "--name", "fix2", "--agent", "auto", "--prompt", "go"])
+    out = json.loads(capsys.readouterr().out)
+    assert out["agent"] == "agy"
+    assert seen[-1][seen[-1].index("--agent") + 1] == "agy"
+
+    # 3. worktree create without --agent does not start an agent
+    greenlight._run_ade_cli(["worktree", "create", "--repo", "/r", "--name", "bare"])
+    out = json.loads(capsys.readouterr().out)
+    assert "agent" not in out and "--agent" not in seen[-1]
+
+    # 4. agent launch --agent claude falls back to agy
+    greenlight._run_ade_cli(["agent", "launch", "--worktree", "id:/wt/fix", "--agent", "claude", "--prompt", "go"])
+    out = json.loads(capsys.readouterr().out)
+    assert out["agent"] == "agy"
+    assert seen[-1][seen[-1].index("--agent") + 1] == "agy"
+
+    # 5. Unknown agent name is not coerced to claude
+    rewritten, meta, blocked = greenlight._resolve_ade_launch(
+        ["worktree", "create", "--repo", "/r", "--name", "bad", "--agent", "no-such-agent", "--prompt", "go"]
+    )
+    assert rewritten == ["worktree", "create", "--repo", "/r", "--name", "bad", "--agent", "no-such-agent", "--prompt", "go"]
+    assert meta == {} and blocked == ""
+
+    # 6. When every configured agent is capped:
+    #    - worktree create still creates the worktree without launching an agent and exits 1 with an error
+    #    - even when --prompt starts with `--`, its value is stripped cleanly and never leaks as a top-level flag
+    #    - agent launch refuses without calling orca and exits 1
+    harness_limits.record_limit("agy", "usage_limit_reached")
+    with pytest.raises(SystemExit) as exc:
+        greenlight._run_ade_cli(["worktree", "create", "--repo", "/r", "--name", "fix3", "--agent", "claude",
+                                 "--prompt", "--agent=claude do not leak"])
+    assert exc.value.code == 1
+    out = json.loads(capsys.readouterr().out)
+    assert out["worktree"]["path"] == "/wt/fix"
+    assert "no eligible agent is available" in out["error"]
+    assert "--agent" not in seen[-1] and "--prompt" not in seen[-1]
+    assert not any(a.startswith("--agent=") for a in seen[-1])
+
+    before = len(seen)
+    with pytest.raises(SystemExit) as exc:
+        greenlight._run_ade_cli(["agent", "launch", "--worktree", "id:/wt/fix", "--agent", "claude", "--prompt", "go"])
+    assert exc.value.code == 1
+    out = json.loads(capsys.readouterr().out)
+    assert "No eligible workspace models" in out["error"]
+    assert len(seen) == before
+
+    # 7. ade.dispatch forwards model/effort/subscription on worktree create
+    b, calls = fake()
+    ade.dispatch(b, "worktree", "create", "--repo", "id:/r", "--name", "feat", "--agent", "claude",
+                 "--prompt", "go", "--model", "opus", "--effort", "high", "--subscription", "work")
+    assert calls == [("create", ("/r", "feat", None, "", "claude", "go"),
+                      {"model": "opus", "effort": "high", "subscription": "work"})]
+
+    # 8. ade_basement._launch_created forwards model/effort/subscription to launch()
+    out_obj: dict = {"worktree": {"id": "/wt/x", "path": "/wt/x"}}
+    with mock.patch.object(ade_basement, "launch", return_value={"terminal": {"handle": "%9", "session": "mc-9"}}) as la:
+        ade_basement._launch_created("/wt/x", "codex", "go", "gpt-5.4", "high", "work", out_obj)
+    la.assert_called_once_with("/wt/x", "codex", "go", model="gpt-5.4", effort="high", subscription="work")
+    assert out_obj["terminal"]["handle"] == "%9"
+
+    # 9. Flag-like values inside --prompt/--comment and missing flag values do not corrupt argv
+    harness_limits.clear_limit("agy")
+    rewritten, meta, blocked = greenlight._resolve_ade_launch([
+        "worktree", "create", "--repo=/r", "--name=fix4", "--agent=claude",
+        "--comment", "--model=opus", "--prompt", "--agent=claude --subscription=work",
+    ])
+    assert not blocked and meta == {"agent": "agy"}
+    assert "--comment" in rewritten and rewritten[rewritten.index("--comment") + 1] == "--model=opus"
+    assert "--prompt" in rewritten and rewritten[rewritten.index("--prompt") + 1] == "--agent=claude --subscription=work"
+
+    rewritten2, meta2, blocked2 = greenlight._resolve_ade_launch([
+        "agent", "launch", "--worktree", "id:/wt/fix", "--model", "--prompt", "keep me",
+    ])
+    assert not blocked2 and meta2 == {"agent": "agy"}
+    assert "--prompt" in rewritten2 and rewritten2[rewritten2.index("--prompt") + 1] == "keep me"
+
+    # 10. Explicit --subscription keeps alternate models on the same subscription in the fallback chain
+    harness_limits.clear_limit("claude")
+    harness_limits.record_limit("claude#work", "model_capacity_exhausted", model="claude-opus-5-5")
+    cfg = {
+        **greenlight.CONFIG,
+        "agents": ["claude", "agy"],
+        "model_fallbacks": {"dispatch": ["claude:claude-sonnet-4-6"]},
+        "harnesses": {**(greenlight.CONFIG.get("harnesses") or {}), "claude": {"subscriptions": [{"id": "work", "label": "Work", "config_dir": str(home / "claude-work")}]}},
+    }
+    monkeypatch.setattr(greenlight, "CONFIG", cfg)
+    monkeypatch.setattr(harness, "CONFIG", cfg)
+    rewritten3, meta3, blocked3 = greenlight._resolve_ade_launch([
+        "agent", "launch", "--worktree", "id:/wt/fix", "--agent", "claude",
+        "--model", "claude-opus-5-5", "--subscription", "work", "--prompt", "go",
+    ])
+    assert not blocked3
+    assert meta3 == {"agent": "claude", "model": "claude-sonnet-4-6", "subscription": "work"}
+    assert "--model" in rewritten3 and rewritten3[rewritten3.index("--model") + 1] == "claude-sonnet-4-6"
+
+
+def test_agy_bg_tasks_state_and_osc_override(home, monkeypatch):
+    import osc
+
+    rule = "─" * 50
+    bar = "[Gemini 4 Neon ⚡high] █░░░░░░░░░ 10% | 🖥 devbox | 📁 widgets (main)"
+    running_screen = [
+        "Launched background test suite.",
+        rule, ">", rule,
+        "● [00:01:23] make test-py  running",
+        bar,
+    ]
+    idle_screen = [
+        "All done.",
+        rule, ">", rule,
+        bar,
+    ]
+    assert ade_basement._state("◈ agy", running_screen, "agy") == ("working", True)
+    assert ade_basement._state("◈ agy", idle_screen, "agy") == ("done", False)
+
+    # OSC 7501 reporting done while agy's background task strip is still running must resolve to working in pane_states
+    osc.save_session_state("mc-agy1", {"status": {"state": "done", "app": "agy"}}, home=home)
+    pane = {"handle": "%21", "session": "mc-agy1", "title": "◈ agy", "cmd": "agy", "cwd": str(home), "pid": 99999}
+    monkeypatch.setattr(ade_basement, "HOME", home)
+    monkeypatch.setattr(ade_basement, "screen", lambda h: running_screen)
+    monkeypatch.setattr(ade_basement, "_load_recs", dict)
+    states = ade_basement.pane_states(listing=[pane])
+    assert states["mc-agy1"]["state"] == "working"
+
+    # Once the task strip disappears, OSC done resolves to done
+    monkeypatch.setattr(ade_basement, "screen", lambda h: idle_screen)
+    states2 = ade_basement.pane_states(listing=[pane])
+    assert states2["mc-agy1"]["state"] == "done"

@@ -6222,6 +6222,108 @@ def scan_args(argv):
     return cmd, _scan_flags(cmd, rest)
 
 
+def _strip_ade_flags(args, drop):
+    """Strip flags named in `drop` from an `ade <noun> <verb> ...` argv without misreading another flag's value."""
+    out, i = list(args[:2]), 2
+    while i < len(args):
+        tok = args[i]
+        if tok.startswith("--") and "=" in tok:
+            k = tok[2:].partition("=")[0]
+            if k not in drop:
+                out.append(tok)
+            i += 1
+        elif tok.startswith("--"):
+            k = tok[2:]
+            has_val = i + 1 < len(args) and not args[i + 1].startswith("--")
+            if k in ade_common.VALUE_FLAGS and i + 1 < len(args) and (k not in drop or k in ("prompt", "comment", "text")):
+                has_val = True
+            if k not in drop:
+                out.extend(args[i:i + (2 if has_val else 1)])
+            i += 2 if has_val else 1
+        else:
+            out.append(tok)
+            i += 1
+    return out
+
+
+def _ade_launch_pick(agent, model, effort, sub):
+    """Return (ready, skips) for a CLI `ade` launch using the same quota/availability rules as the dashboard."""
+    import harness  # noqa: PLC0415
+    import prompt_store  # noqa: PLC0415
+    import subscriptions  # noqa: PLC0415
+    chain = prompt_store.workspace_chain((agent, model, effort))
+    if sub and sub != "default":
+        primary = (subscriptions.key(agent, sub), model, effort)
+        expanded = [primary]
+        expanded.extend(
+            cand for h, m, e in chain for s in subscriptions.for_harness(h)
+            if (cand := (subscriptions.key(h, s["id"]), m, e)) != primary
+        )
+        return harness.eligible(expanded, record=True, local=True)
+    return harness.subscription_eligible(chain, record=True, local=True)
+
+
+def _resolve_ade_launch(args):
+    """Apply quota and availability fallback to CLI `ade worktree create --agent` and `ade agent launch`.
+    Returns (rewritten_args, meta, blocked_error)."""
+    is_create, is_launch = args[:2] == ["worktree", "create"], args[:2] == ["agent", "launch"]
+    if not (is_create or is_launch):
+        return list(args), {}, ""
+    parsed = ade_common.flags(args[2:])
+    if is_create and any(parsed.get(k) in (None, True, "") for k in ("repo", "name")):
+        return list(args), {}, ""
+    raw_agent = parsed.get("agent") if isinstance(parsed.get("agent"), str) else ""
+    if is_create and not raw_agent:
+        return list(args), {}, ""
+    import harness  # noqa: PLC0415
+    import subscriptions  # noqa: PLC0415
+    agent = harness.canonical(ade_common.default_agent() if not raw_agent or raw_agent == "auto" else raw_agent)
+    if raw_agent and raw_agent != "auto" and agent not in harness.H:
+        return list(args), {}, ""
+    model = parsed.get("model") if isinstance(parsed.get("model"), str) and parsed.get("model") else None
+    effort = parsed.get("effort") if isinstance(parsed.get("effort"), str) and parsed.get("effort") else None
+    sub = parsed.get("subscription") if isinstance(parsed.get("subscription"), str) and parsed.get("subscription") else None
+    ready, skips = _ade_launch_pick(agent, model, effort, sub)
+    cleaned = _strip_ade_flags(args, {"agent", "model", "effort", "subscription"})
+    if not ready:
+        if is_create:
+            return _strip_ade_flags(cleaned, {"prompt"}), {}, f"the workspace was made, but no eligible agent is available: {', '.join(skips)}"
+        return cleaned, {}, "No eligible workspace models: " + ", ".join(skips)
+    keyed, chosen_model, chosen_effort = ready[0]
+    chosen_agent, chosen_sub = subscriptions.split(keyed)
+    rewritten = [*cleaned, "--agent", chosen_agent]
+    for opt_name, val in (("model", chosen_model), ("effort", chosen_effort), ("subscription", chosen_sub if chosen_sub != "default" else None)):
+        if val:
+            rewritten += [f"--{opt_name}", val]
+    meta = {"agent": chosen_agent, **({"model": chosen_model} if chosen_model else {}), **({"subscription": chosen_sub} if chosen_sub != "default" else {})}
+    return rewritten, meta, ""
+
+
+def _run_ade_cli(raw_args):
+    if why := create_refused(raw_args):
+        print(why, file=sys.stderr)
+        sys.exit(3)
+    os.environ.pop("GREENLIGHT_REQUEST", None)  # not for the ADE: a tmux server started here would hand it to every pane
+    cleaned = [a for a in without_change(raw_args) if a != "--json"]
+    rewritten, meta, blocked = _resolve_ade_launch(cleaned)
+    if blocked and cleaned[:2] == ["agent", "launch"]:
+        out = {"error": blocked}
+    else:
+        try:
+            out = orca(*rewritten)
+        except ade.Usage as e:  # a mistyped call (an agent's, usually): say what's missing, not a traceback
+            print(f"greenlight.py ade: {e}", file=sys.stderr)
+            sys.exit(2)
+        if isinstance(out, dict):
+            if blocked and not out.get("error"):
+                out["error"] = blocked
+            elif meta and out.get("terminal"):
+                out.update(meta)
+    print(json.dumps(out, indent=1))
+    if isinstance(out, dict) and out.get("error"):  # done in part (native: made, but its agent didn't start)
+        sys.exit(1)
+
+
 def main():
     cmd = sys.argv[1] if len(sys.argv) > 1 else "scan"
     if cmd == "note":  # greenlight.py note <workspace> "<what happened>"
@@ -6234,18 +6336,7 @@ def main():
         resolve(sys.argv[2], " ".join(sys.argv[3:]) or "no longer needed")
         return
     if cmd == "ade":  # greenlight.py ade worktree set --worktree id:<id> --comment "<goal>"
-        if why := create_refused(sys.argv[2:]):
-            print(why, file=sys.stderr)
-            sys.exit(3)
-        os.environ.pop("GREENLIGHT_REQUEST", None)  # not for the ADE: a tmux server started here would hand it to every pane
-        try:
-            out = orca(*[a for a in without_change(sys.argv[2:]) if a != "--json"])
-        except ade.Usage as e:  # a mistyped call (an agent's, usually): say what's missing, not a traceback
-            print(f"greenlight.py ade: {e}", file=sys.stderr)
-            sys.exit(2)
-        print(json.dumps(out, indent=1))
-        if isinstance(out, dict) and out.get("error"):  # done in part (native: made, but its agent didn't start)
-            sys.exit(1)
+        _run_ade_cli(sys.argv[2:])
         return
     if cmd == "pane":  # greenlight.py pane ls|split|run|send|capture|wait|status|skill: agent-facing Basement pane CLI
         import pane

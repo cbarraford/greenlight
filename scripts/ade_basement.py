@@ -33,7 +33,7 @@ import ade_common
 import bins
 import diag
 import worktrunk
-from ade_common import MENU_ITEM_RE, bg_shells, draft, prompt_ask, git, git_info, goals, plain, repo_list, screen_line, screen_state
+from ade_common import MENU_ITEM_RE, agy_bg_tasks, bg_shells, draft, prompt_ask, git, git_info, goals, plain, repo_list, screen_line, screen_state
 
 HOME = Path(os.environ.get("GREENLIGHT_HOME") or Path.home() / ".greenlight")
 REPOS, BRIEFS = HOME / "repos.json", HOME / "briefs"
@@ -297,7 +297,7 @@ def agent_type(title, cmd=""):
 
 
 def _state(title, tail=None, cmd="", _ask_checked=False):
-    """Return (state, shells) for an agent pane; shells is True only when Claude's turn ended on live background shells."""
+    """Return (state, shells) for an agent pane; shells is True when an ended turn still has live background shells/tasks."""
     kind = agent_type(title, cmd)
     if not kind:
         return None, False
@@ -321,6 +321,8 @@ def _state(title, tail=None, cmd="", _ask_checked=False):
     if seen == "working":
         return "working", False
     if kind == "claude" and seen == "finished" and bg_shells(tail or []):
+        return "working", True
+    if kind == "agy" and seen == "finished" and agy_bg_tasks(tail or []):
         return "working", True
     return "done", False
 
@@ -1908,12 +1910,8 @@ def remove(worktree_id, force=False, hooks=True):
     _close_panes(targets, ws["path"], tree_paths)  # last: run from one of these panes, it dies here
 
 
-def create(repo, name, base=None, comment="", agent=None, prompt="", hooks=True):
-    """A new worktree of repo (its path, or a known repo's folder name) on branch name; its goal; and, when agent is
-    named (as Orca's `worktree create --agent`), that agent launched in it on prompt. A launch that fails leaves the
-    workspace and its goal (greenlight dispatches to it later) and says why in `error`. hooks: the repo's
-    .greenlight.json setup runs in it first, only when trust.py says you approved it; one that fails keeps the
-    workspace, starts no agent and says why in `error` (an unapproved one is skipped, pinged, and noted in `warn`)."""
+def _resolve_create_main(repo):
+    """Resolve a repo path or registered folder name to its main git checkout."""
     if not Path(repo).is_absolute():
         named = [r for r in saved() if Path(r).name == repo]
         if len(named) != 1:  # never a folder relative to wherever this runs
@@ -1922,6 +1920,28 @@ def create(repo, name, base=None, comment="", agent=None, prompt="", hooks=True)
         repo = named[0]
     if not (main := main_checkout(repo)):
         raise RuntimeError(f"not a git checkout: {repo}")
+    return main
+
+
+def _launch_created(path, agent, prompt, model, effort, subscription, out):
+    """Launch an agent in a newly created worktree, recording its terminal or error into out."""
+    try:
+        launch_kw = {k: v for k, v in (("model", model), ("effort", effort), ("subscription", subscription)) if v}
+        launched = launch(path, agent, prompt, **launch_kw)
+        out["terminal"] = launched["terminal"]
+        if launched.get("waiting") == "trust":
+            out.update(status=launched["status"], waiting="trust", asking=launched["asking"])
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as e:  # ValueError: a harness name harness.py lacks
+        out["error"] = f"the workspace was made, but {agent} didn't start: {str(e)[:300]}"
+
+
+def create(repo, name, base=None, comment="", agent=None, prompt="", hooks=True, model=None, effort=None, subscription=None):
+    """A new worktree of repo (its path, or a known repo's folder name) on branch name; its goal; and, when agent is
+    named (as Orca's `worktree create --agent`), that agent launched in it on prompt. A launch that fails leaves the
+    workspace and its goal (greenlight dispatches to it later) and says why in `error`. hooks: the repo's
+    .greenlight.json setup runs in it first, only when trust.py says you approved it; one that fails keeps the
+    workspace, starts no agent and says why in `error` (an unapproved one is skipped, pinged, and noted in `warn`)."""
+    main = _resolve_create_main(repo)
     # An untrusted verdict goes on the branch before it exists: a create that fails partway (Worktrunk under a held
     # .git/config.lock makes the branch, then can't write its upstream) leaves no unflagged branch to base a child on
     pre = not ade_common.git(main, "rev-parse", "--verify", "-q", f"refs/heads/{name}") \
@@ -1960,13 +1980,7 @@ def create(repo, name, base=None, comment="", agent=None, prompt="", hooks=True)
         out["error"] = f"the workspace was made, but the repo's setup failed ({err}): no agent started"
         return out
     if agent:
-        try:
-            launched = launch(path, agent, prompt)
-            out["terminal"] = launched["terminal"]
-            if launched.get("waiting") == "trust":
-                out.update(status=launched["status"], waiting="trust", asking=launched["asking"])
-        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as e:  # ValueError: a harness name harness.py lacks
-            out["error"] = f"the workspace was made, but {agent} didn't start: {str(e)[:300]}"
+        _launch_created(path, agent, prompt, model, effort, subscription, out)
     return out
 
 

@@ -1019,6 +1019,7 @@ BG_SHELLS_MAX_H = 2  # ponytail: a server an agent left running reads as work th
 # then done; the shells' own pids would tell a server from a slow test run if 2h proves wrong
 _SHELLS_CHIP_RE = re.compile(r"(?:^|\s·)\s*\d+ shells?(?:\s+·|$)")  # Claude's mode line: "-- INSERT -- ⏵⏵ … · 2 shells · ← 1 agent"
 _MODE_LINE_RE = re.compile(r"^(?:-- (?:INSERT|NORMAL|VISUAL(?:\s+(?:LINE|BLOCK))?|REPLACE) --|⏵⏵|⏸|\? for shor)")
+_AGY_TASK_DONE_RE = re.compile(r"\b(?:done|completed|finished|failed|error|exited|cancelled|canceled|stopped)\b", re.I)
 
 
 def _shells_first_seen(turn, now_ms):
@@ -1080,6 +1081,47 @@ def bg_shells(lines, now_ms=None):
     return now_ms - _shells_first_seen("\n".join(key), now_ms) < BG_SHELLS_MAX_H * 3_600_000
 
 
+def _agy_task_entries(foot):
+    """Join each `● [HH:MM:SS] ...` row in an agy footer with any wrapped continuation rows beneath it."""
+    entries: list[str] = []
+    active = False
+    for t in foot:
+        if TRAY_RE.match(t):
+            entries.append(t)
+            active = True
+        elif active and not (STATUS_BAR_RE.match(t) or TIP_RE.match(t) or t.lower() == "? for shortcuts"
+                             or re.fullmatch(r"[─━═╭╮╰╯]{3,}", re.sub(r"\s", "", t))):
+            entries[-1] = f"{entries[-1]} {t}"
+        else:
+            active = False
+    return entries
+
+
+def agy_bg_tasks(lines, now_ms=None):
+    """agy ended its turn at an idle `>` prompt, but its background-task strip below the input divider still shows
+    a running task (`● [HH:MM:SS] ... running`, or a narrow-pane clipped `● [HH:MM:SS] ...…` row without a completed
+    status). Only inspects rows below the bottom input divider so transcript text above the box never matches."""
+    raw = [p.rstrip() for x in lines if (p := plain(str(x))).strip()]
+    rows = [t.strip() for t in raw]
+    rules = [i for i, t in enumerate(rows) if re.fullmatch(r"[─━═╭╮╰╯]{3,}", re.sub(r"\s", "", t))]
+    if not rules or len(rows) - rules[-1] > 12:
+        return False
+    top = rules[-2] if len(rules) > 1 else max(0, rules[-1] - 3)
+    if not any(_empty_prompt(t) for t in rows[top:rules[-1]]) or spinner_above(raw[:top]):
+        return False
+    foot, width = rows[rules[-1] + 1:], len(rows[rules[-1]])
+    running = any(
+        not _AGY_TASK_DONE_RE.search(e)
+        and (re.search(r"\brunning\b", e, re.I) or e.endswith(("…", "...")) or len(e) >= max(16, width - 4))
+        for e in _agy_task_entries(foot)
+    )
+    if not running:
+        return False
+    now_ms = int(time.time() * 1000) if now_ms is None else now_ms
+    key = rows[max(0, top - 8):top] or rows[:rules[-1]]
+    return now_ms - _shells_first_seen("agy\n" + "\n".join(key), now_ms) < BG_SHELLS_MAX_H * 3_600_000
+
+
 def agent_state(lines, agent=""):
     """The agent's state from its terminal's last ~60 lines, any harness: one System One choice over STATES
     ({state, prob, probs, provider}; `draft` too when it's unsent_draft). With no model set up (provider local), the patterns decide."""
@@ -1093,8 +1135,9 @@ def agent_state(lines, agent=""):
                     or r["choice"] == "working" and h.get("idle"))
         if r["provider"] != "local" and r["confidence"] >= 0.7 and not invented:
             h = {"state": r["choice"], "prob": r["confidence"], "probs": r["probs"], "provider": r["provider"]}
-    # its turn ended, its background shells didn't: still at it. After the model, so a question it ended on reaches you
-    if h["state"] == "finished" and (not agent or "claude" in agent.lower()) and bg_shells(ls):
+    # its turn ended, its background shells/tasks didn't: still at it. After the model, so a question it ended on reaches you
+    if h["state"] == "finished" and (((not agent or "claude" in agent.lower()) and bg_shells(ls))
+                                     or ((not agent or "agy" in agent.lower()) and agy_bg_tasks(ls))):
         h = _state_result("working", HEURISTIC_P)
     if h["state"] == "unsent_draft":
         h["draft"] = draft(ls)

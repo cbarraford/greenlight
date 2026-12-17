@@ -169,8 +169,9 @@ def dispatch(b, *args):
         return {"removed": wid}
     if noun == "worktree" and verb == "create":
         comment = f.get("comment")
+        launch_kw = {k: f[k] for k in ("model", "effort", "subscription") if isinstance(f.get(k), str) and f[k]}
         return b.create(str(f["repo"]).removeprefix("id:"), f["name"], f.get("base-branch") or f.get("base"),
-                        comment if isinstance(comment, str) else "", f.get("agent") or None, f.get("prompt") or "", **off)
+                        comment if isinstance(comment, str) else "", f.get("agent") or None, f.get("prompt") or "", **off, **launch_kw)
     if noun == "repo" and verb == "list":
         return b.repos()
     raise RuntimeError(f"orca {noun} {verb} has no {getattr(b, 'NAME', 'backend')} equivalent")
