@@ -187,6 +187,14 @@ func mergeSnapshots(_ primary: [String: Any]?, _ secondary: [String: Any]?, prim
     var out = mergedDashboardMetadata(primary, secondary, primaryHost: primaryHost, secondaryHost: secondaryHost)
     out["pucks"] = pucks
     out["trees"] = trees
+    let taggedTasks = tag(primary?["tasks"] as? [[String: Any]] ?? [], primaryHost)
+        + tag(secondary?["tasks"] as? [[String: Any]] ?? [], secondaryHost)
+    var seenTasks = Set<String>(), mergedTasks = [[String: Any]]()
+    for t in taggedTasks {
+        let id = (t["id"] as? String) ?? UUID().uuidString
+        if seenTasks.insert(id).inserted { mergedTasks.append(t) }
+    }
+    out["tasks"] = mergedTasks
     return out
 }
 
@@ -759,7 +767,7 @@ struct DashStreamState {
             snap["pucks"] = pucks
             boardChanged = true
         }
-        for key in ["trees", "scanned", "scan_started", "scan_error", "full_send", "max_concurrent_agents"] {
+        for key in ["trees", "tasks", "scanned", "scan_started", "scan_error", "full_send", "max_concurrent_agents"] {
             guard let value = frame[key] else { continue }
             if !(value is NSNull) || snap[key] != nil { boardChanged = true }
             snap[key] = value is NSNull ? nil : value

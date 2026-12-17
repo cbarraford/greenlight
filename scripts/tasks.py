@@ -58,6 +58,10 @@ SIMPLE_DONE_WHEN = frozenset({
     "mr_merged", "ci_green", "workspace_removed", "issue_closed", "answer_given", "manual",
 })
 DIAG_OPS = frozenset({"add", "close", "reopen", "drop", "stall", "gone"})
+RECENT_DONE_SECS = 7 * 24 * 3600  # recently done tasks shown in Center's Chief's list
+RECENT_DONE_CAP = 20
+INITIAL_CLOSED_SECS = 24 * 3600   # fresh chat session mentions tasks closed within the last day
+TASKS_CONTEXT_CHARS = 1600        # ~400-token cap on chat.context_note's TASKS block
 
 STEP_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}\Z")
 ISO_PREFIX_RE = re.compile(r"^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?\Z", re.I)
@@ -1609,6 +1613,294 @@ def check(
         if line:
             out.append(line)
     return out
+
+
+# ---- Surfaces (#646): Center's Chief's list, Glance counts, chat.context_note TASKS block, and nudge ----------------
+
+
+def _safe_int(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    if not math.isfinite(value):
+        return None
+    return int(value)
+
+
+def _clip(text: str, limit: int) -> str:
+    s = " ".join(str(text or "").split())
+    return s if len(s) <= limit else s[: max(0, limit - 1)].rstrip() + "…"
+
+
+def due_epoch(task: dict[str, Any]) -> int | None:
+    """Epoch seconds for a task's due date (or time:<iso> done_when), or None if absent/malformed."""
+    due = task.get("due")
+    if isinstance(due, str) and due.strip():
+        with contextlib.suppress(ValueError):
+            return parse_iso(due)[1]
+    with contextlib.suppress(ValueError):
+        if dw := done_when_time(str(task.get("done_when") or "")):
+            return dw[1]
+    return None
+
+
+def is_stalled(task: dict[str, Any], now: int | float | None = None) -> bool:
+    """True when an active task is blocked, overdue, marked stalled/gone by the watch, or idle past stall_after."""
+    if task.get("status") not in ACTIVE_STATUSES:
+        return False
+    if task.get("status") == "blocked":
+        return True
+    ts = int(time.time() if now is None else now)
+    raw_w = task.get("watch")
+    w: dict[str, Any] = raw_w if isinstance(raw_w, dict) else {}
+    if _safe_int(w.get("stalled_at")) or _safe_int(w.get("gone_at")):
+        return True
+    due = due_epoch(task)
+    if due is not None and due < ts:
+        return True
+    after = task.get("stall_after")
+    limit = int(after) if isinstance(after, int | float) and not isinstance(after, bool) and after > 0 else STALL_AFTER
+    moved = _safe_int(w.get("moved_at")) or _safe_int(task.get("ts")) or ts
+    return (ts - moved) >= limit
+
+
+def closed_at(task: dict[str, Any]) -> int | None:
+    """Epoch seconds when a done task was closed (from its history, else task.ts), or None when not done."""
+    if task.get("status") != "done":
+        return None
+    raw_hist = task.get("history")
+    hist: list[Any] = raw_hist if isinstance(raw_hist, list) else []
+    fallback: int | None = None
+    for entry in reversed(hist):
+        if not isinstance(entry, dict):
+            continue
+        ts = _safe_int(entry.get("ts"))
+        if ts is None:
+            continue
+        if fallback is None:
+            fallback = ts
+        if str(entry.get("note") or "").strip().lower().startswith("closed"):
+            return ts
+    return fallback if fallback is not None else _safe_int(task.get("ts"))
+
+
+def last_note(task: dict[str, Any]) -> tuple[int | None, str]:
+    """Latest (ts, note) from a task's history."""
+    raw_hist = task.get("history")
+    hist: list[Any] = raw_hist if isinstance(raw_hist, list) else []
+    for entry in reversed(hist):
+        if not isinstance(entry, dict):
+            continue
+        note = _clean(entry.get("note"))
+        if note:
+            return _safe_int(entry.get("ts")), note
+    return _safe_int(task.get("ts")), ""
+
+
+def _active_sort_key(task: dict[str, Any], now: int) -> tuple[Any, ...]:
+    """Priority order for active tasks: stalled first, then due soon, then open before waiting, then next_check/ts."""
+    stalled = is_stalled(task, now)
+    due = due_epoch(task)
+    raw_w = task.get("watch")
+    w: dict[str, Any] = raw_w if isinstance(raw_w, dict) else {}
+    nc = _safe_int(task.get("next_check"))
+    ts = _safe_int(task.get("ts")) or 0
+    status_rank = 0 if task.get("status") == "blocked" else 1 if task.get("status") == "open" else 2
+    return (
+        0 if stalled else 1,
+        0 if due is not None else 1,
+        due if due is not None else 0,
+        status_rank,
+        nc if nc is not None else 10**18,
+        _safe_int(w.get("stalled_at")) or _safe_int(w.get("moved_at")) or ts,
+        ts,
+    )
+
+
+def snapshot_item(task: dict[str, Any], now: int | float | None = None) -> dict[str, Any]:
+    """Compact UI snapshot record for one task (Center's Chief's list and the menu bar Glance)."""
+    ts_now = int(time.time() if now is None else now)
+    links = _links(task)
+    raw_w = task.get("watch")
+    w: dict[str, Any] = raw_w if isinstance(raw_w, dict) else {}
+    note_ts, note_text = last_note(task)
+    ws_list = [str(x).strip() for x in (links.get("workspaces") or ()) if isinstance(x, str) and x.strip()]
+    return {
+        "id": str(task.get("id") or ""),
+        "ts": _safe_int(task.get("ts")),
+        "source": str(task.get("source") or "chat"),
+        "text": str(task.get("text") or ""),
+        "status": str(task.get("status") or "open"),
+        "stalled": is_stalled(task, ts_now),
+        "done_when": str(task.get("done_when") or "manual"),
+        "due": task.get("due") if isinstance(task.get("due"), str) else None,
+        "due_ts": due_epoch(task),
+        "next_check": _safe_int(task.get("next_check")),
+        "closed_at": closed_at(task),
+        "moved_at": _safe_int(w.get("moved_at")) or _safe_int(task.get("ts")),
+        "stalled_at": _safe_int(w.get("stalled_at")),
+        "gone_at": _safe_int(w.get("gone_at")),
+        "evidence": task.get("evidence") if isinstance(task.get("evidence"), str) else None,
+        "links": {
+            "workspaces": ws_list,
+            "mr": links.get("mr") if isinstance(links.get("mr"), str) else None,
+            "issue": links.get("issue") if isinstance(links.get("issue"), str) else None,
+            "chat": links.get("chat") if isinstance(links.get("chat"), str) else None,
+        },
+        "last_note": note_text,
+        "last_note_ts": note_ts,
+    }
+
+
+def snapshot_items(now: int | float | None = None) -> list[dict[str, Any]]:
+    """Active tasks (stalled first, then due soon) plus recently done tasks for Center and the Glance."""
+    ts_now = int(time.time() if now is None else now)
+    recs = load()
+    active = sorted((t for t in recs if t.get("status") in ACTIVE_STATUSES), key=lambda t: _active_sort_key(t, ts_now))
+    done_pairs: list[tuple[int, dict[str, Any]]] = []
+    for t in recs:
+        if t.get("status") != "done":
+            continue
+        ca = closed_at(t)
+        if ca is not None and ts_now - ca <= RECENT_DONE_SECS:
+            done_pairs.append((ca, t))
+    done_pairs.sort(key=lambda pair: pair[0], reverse=True)
+    return [snapshot_item(t, ts_now) for t in (*active, *(t for _, t in done_pairs[:RECENT_DONE_CAP]))]
+
+
+def nudge(
+    task_id: str,
+    rows: list[dict[str, Any]],
+    *,
+    ping: Any = None,
+    forge: Any = None,
+    judge: Any = None,
+    resolve: Any = None,
+    now: int | float | None = None,
+) -> tuple[dict[str, Any], str]:
+    """Run an immediate watch check on one active task (from Center's Nudge / Check now button)."""
+    ts = int(time.time() if now is None else now)
+    with _book() as recs:
+        task = recs[_find_index(recs, task_id)]
+        if task.get("status") not in ACTIVE_STATUSES:
+            raise ValueError(f"task {task['id']} is {task.get('status')}, not active")
+        task["next_check"] = ts
+        if task.get("done_when") == "manual" and isinstance(task.get("watch"), dict):
+            task["watch"].pop("judged_at", None)
+        cur = json.loads(json.dumps(task))
+    decisions_recs = None
+    if cur.get("done_when") == "answer_given":
+        import decisions  # noqa: PLC0415
+        decisions_recs = decisions.load()
+    hooks = {"ping": ping, "forge": forge, "judge": judge, "resolve": resolve}
+    line = _check_task(cur, rows, full=True, hooks=hooks, now=ts, decisions_recs=decisions_recs)
+    updated = show(cur["id"])
+    if updated.get("status") in ACTIVE_STATUSES and not line:
+        updated = add_note(cur["id"], "checked now", next_check=ts + RECHECK, now=ts)
+        line = f"task {cur['id']}: checked (still {updated.get('status')})"
+    return updated, line or f"task {cur['id']}: checked"
+
+
+def _ctx_open_line(task: dict[str, Any], now: int) -> str:
+    tag = "STALLED" if is_stalled(task, now) else str(task.get("status") or "open")
+    title = _clip(str(task.get("text") or ""), 80)
+    bits: list[str] = []
+    if due := task.get("due"):
+        bits.append(f"due {due}")
+    links = _links(task)
+    ws = [str(w).strip() for w in (links.get("workspaces") or ()) if isinstance(w, str) and w.strip()]
+    if ws:
+        bits.append("ws: " + ", ".join(ws[:3]))
+    if links.get("mr"):
+        bits.append(str(links["mr"]))
+    elif links.get("issue"):
+        bits.append(str(links["issue"]))
+    _, note = last_note(task)
+    if note and note != "created":
+        bits.append(_clip(note, 70))
+    tail = f" ({'; '.join(bits)})" if bits else ""
+    return f"- [{tag}] {task['id']} {title}{tail}"
+
+
+def _ctx_closed_line(task: dict[str, Any], ca: int) -> str:
+    when = time.strftime("%H:%M", time.localtime(ca))
+    title = _clip(str(task.get("text") or ""), 70)
+    ev = _clip(str(task.get("evidence") or last_note(task)[1] or "done"), 90)
+    return f"- [DONE {when}] {task['id']} {title}: {ev}"
+
+
+def _pack_lines(lines: list[str], budget: int, more_label: str) -> tuple[list[str], int]:
+    """Keep as many leading lines as fit within budget chars, appending a '(+N more ...)' line when truncated."""
+    kept: list[str] = []
+    used = 0
+    total = len(lines)
+    for i, line in enumerate(lines):
+        rem = total - i - 1
+        reserve = len(f"(+{rem} more {more_label})\n") if rem > 0 else 0
+        need = len(line) + 1
+        if used + need + reserve <= budget:
+            kept.append(line)
+            used += need
+        else:
+            omit = total - i
+            tail = f"(+{omit} more {more_label})"
+            if used + len(tail) + 1 <= budget:
+                kept.append(tail)
+            return kept, len(kept) - (1 if kept and kept[-1].startswith("(+") else 0)
+    return kept, len(kept)
+
+
+def format_context(
+    recs: list[dict[str, Any]],
+    *,
+    since: int | None = None,
+    reported: dict[str, int] | None = None,
+    cap: int = TASKS_CONTEXT_CHARS,
+    now: int | float | None = None,
+) -> tuple[str, dict[str, int]]:
+    """Format the capped TASKS block for chat.context_note: open tasks first (stalled, then due soon), then closures
+    since the last turn with their evidence. Returns (block_text, {task_id: closed_ts} emitted as closed)."""
+    ts_now = int(time.time() if now is None else now)
+    rep = dict(reported or {})
+    active = sorted((t for t in recs if t.get("status") in ACTIVE_STATUSES), key=lambda t: _active_sort_key(t, ts_now))
+    closed_pairs: list[tuple[int, dict[str, Any]]] = []
+    for t in recs:
+        if t.get("status") != "done":
+            continue
+        ca = closed_at(t)
+        if ca is None or rep.get(str(t.get("id") or "")) == ca:
+            continue
+        if (since is not None and ca >= since) or (since is None and 0 <= ts_now - ca <= INITIAL_CLOSED_SECS):
+            closed_pairs.append((ca, t))
+    closed_pairs.sort(key=lambda pair: pair[0], reverse=True)
+    if not active and not closed_pairs:
+        return "", {}
+    header = "TASKS (Chief's open tasks and recent closures; mention closures unprompted, e.g. \"Done: <title> <evidence>\"):\n"
+    closed_hdr = "Closed since last turn:\n"
+    avail = max(0, cap - len(header) - 1)  # trailing extra newline for block separation
+    if avail < 24:
+        return "", {}
+    open_lines = [_ctx_open_line(t, ts_now) for t in active]
+    closed_lines = [_ctx_closed_line(t, ca) for ca, t in closed_pairs]
+    closed_reserve = 0
+    if closed_lines:
+        closed_need = len(closed_hdr) + sum(len(x) + 1 for x in closed_lines)
+        closed_reserve = closed_need if not open_lines else min(closed_need, avail // 3)
+    open_budget = max(0, avail - closed_reserve) if open_lines else 0
+    kept_open, _ = _pack_lines(open_lines, open_budget, "open") if open_lines else ([], 0)
+    open_text = ("\n".join(kept_open) + "\n") if kept_open else ""
+    rem_budget = max(0, avail - len(open_text))
+    emitted_closed: dict[str, int] = {}
+    closed_text = ""
+    if closed_lines and rem_budget > len(closed_hdr):
+        kept_closed, n_closed = _pack_lines(closed_lines, rem_budget - len(closed_hdr), "closed")
+        if kept_closed:
+            closed_text = closed_hdr + "\n".join(kept_closed) + "\n"
+            for ca, t in closed_pairs[:n_closed]:
+                emitted_closed[str(t["id"])] = ca
+    if not open_text and not closed_text:
+        return "", {}
+    out = header + open_text + closed_text + "\n"
+    return out[:cap], emitted_closed
 
 
 def _format_links(links: dict[str, Any]) -> str:

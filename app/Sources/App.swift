@@ -730,7 +730,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         syncHostMetrics(snapMetrics, pushToTerm: true)
         // nil means the rows did not change. An empty array still clears every consumer.
         let rows = compact ? nil : (obj["pucks"] as? [[String: Any]] ?? [])
-        glance.update(pucks: rows, usage: obj["usage"] as? [[String: Any]], asked: askedWorkspaces)
+        let taskRows = compact ? nil : (obj["tasks"] as? [[String: Any]] ?? [])
+        glance.update(pucks: rows, usage: obj["usage"] as? [[String: Any]], tasks: taskRows, asked: askedWorkspaces)
         for w in webs where readyDash.contains(ObjectIdentifier(w)) {
             w.callJSRawJSON(compact ? "window.mc && mc.heartbeat" : "window.mc && mc.update", js)
         }
@@ -3161,6 +3162,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         case .filter(let k):
             greenlight.inboxOpen = false; greenlight.settingsOpen = false
             show(); web(showing: "hex").callJS("window.mc && mc.glance", [k])
+        case .tasks:
+            greenlight.inboxOpen = false; greenlight.settingsOpen = false
+            show(); web(showing: "hex").callJS("window.mc && mc.glance", ["tasks"])
         case .center: goUp()  // as the other ways up: Center rings the tab's workspace; mid-ride it queues
         case .basement: followDown(); basement()
         case .voice:  // the glance's switch is the main chat's voice (a start there stops another window's: Voice.start)

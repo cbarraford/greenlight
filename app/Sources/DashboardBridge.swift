@@ -57,7 +57,7 @@ extension App {
             if let st = b["state"] as? [String: Any] { saveDashState(for: from, state: st) }
             return
         }
-        if ["run", "merge", "undraft", "signoff", "ask", "answer", "answerPing", "approve", "deny", "park", "basement", "connectSession", "editPrompt", "steward", "fullsend", "askChief", "resetAttempts", "tree", "goal"].contains(cmd) { greenlight.active() }
+        if ["run", "merge", "undraft", "signoff", "ask", "answer", "answerPing", "approve", "deny", "park", "basement", "connectSession", "editPrompt", "steward", "fullsend", "chiefTask", "askChief", "resetAttempts", "tree", "goal"].contains(cmd) { greenlight.active() }
         if cmd == "detach", let v = b["view"] as? String { detach(v) }
         if cmd == "unpick" {  // a click on a lit hex clears them in every window (on its chat's)
             if let gone = b["gone"] as? [String] {  // a refresh dropped these: every window already let go of them, so just forget them, or a reload lights them again
@@ -327,6 +327,22 @@ extension App {
                 guard (obj["ok"] as? Bool) == true, obj["error"] == nil else { return from.callJS("window.mc && mc.fullsend", [obj]) }  // only the asker's toast
                 for w in self?.webs ?? [] where self?.readyDash.contains(ObjectIdentifier(w)) == true {
                     w.callJS("window.mc && mc.fullsend", [obj])
+                }
+            })
+        }
+        // Chief's task ledger actions from Center's Chief's list: close, drop, or nudge (check now).
+        if cmd == "chiefTask", let op = b["op"] as? String, ["close", "drop", "nudge"].contains(op), let id = b["id"] as? String {
+            guard isValidTaskID(id) else { from.callJS("window.mc && mc.chiefTask", [["ok": false, "op": op, "id": id, "error": "Invalid task id."]]); return }
+            var out = ""
+            let h = (b["host"] as? String).flatMap { $0 == host || $0 == "local" ? $0 : nil } ?? winHost
+            greenlight.log(.greenlight, "Chief's list", .action, "\(op) task \(id)")
+            ssh("\(pyCmd(on: h))/dash.py chief-task \(op) \(shellQuote(id))", on: h, onLine: { out += $0 }, onExit: { [weak self] code in
+                var obj = (out.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] })
+                    ?? ["ok": false, "op": op, "id": id, "error": noAnswer(h, code)]
+                obj["host"] = h
+                guard (obj["ok"] as? Bool) == true, obj["error"] == nil else { return from.callJS("window.mc && mc.chiefTask", [obj]) }
+                for w in self?.webs ?? [] where self?.readyDash.contains(ObjectIdentifier(w)) == true {
+                    w.callJS("window.mc && mc.chiefTask", [obj])
                 }
             })
         }
