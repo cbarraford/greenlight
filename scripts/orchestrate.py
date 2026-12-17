@@ -148,6 +148,37 @@ def _custom_hint(doc):
     return ", including " + ", ".join(f"`{k}`" for k in custom)
 
 
+def _min_confidence():
+    """Live orchestrator.min_confidence from config.json, falling back to OPTS['min_confidence']."""
+    live = fullsend.min_confidence(default=None)
+    if live is not None:
+        return live
+    v = fullsend._valid_confidence(OPTS.get("min_confidence"))
+    return fullsend.DEFAULT_MIN_CONFIDENCE if v is None else v
+
+
+def _triage_rig_min(thresh=None):
+    """Effective rig-only confidence bar for fullsend_triage: Balanced (0.75) keeps TRIAGE_RIG_MIN (0.5);
+    Cautious (> 0.75) raises it to match; lower thresholds lower it down to 0.0 in YOLO mode."""
+    t = _min_confidence() if thresh is None else thresh
+    if t > fullsend.DEFAULT_MIN_CONFIDENCE:
+        return t
+    return min(TRIAGE_RIG_MIN, t)
+
+
+def _released_by_dial(cached, answered, generation):
+    """True when lowering the Full send confidence dial clears a cached confidence-only fork hold."""
+    if (not generation or not cached or answered or cached.get("human_only") or cached.get("awaiting_nonagent")
+            or cached.get("choice") != FORK[-1]):
+        return False
+    picked, conf = cached.get("picked"), cached.get("confidence")
+    provider = str(cached.get("provider") or "local")
+    if (picked not in (FORK[0], FORK[1]) or isinstance(conf, bool) or not isinstance(conf, int | float)
+            or provider in ("rule", "user", "auto", "deadline") or provider.startswith(("local", "decide error"))):
+        return False
+    return float(conf) >= _min_confidence()
+
+
 def decide_choice(state, question, options, context="", model=None):
     """decide.choice (scripts/decide.py, System One) when it's there, else its contract's local low-confidence answer.
     model: ask that model instead of System One's (a full-send workspace's calls)."""
@@ -2285,6 +2316,10 @@ def _plan_agent_fork(r, card, nxt, s, why, judge, records, attempts, generation)
         cached = {**cached, "choice": FORK[-1], "provider": "user", "done": True, "why": "the user left it"}
         if judge:
             set_fork(r["card"], s, cached, ws_state.fork_token(card))
+    if _released_by_dial(cached, answered, generation):
+        cached = {**cached, "choice": cached["picked"], "done": False}
+        if judge:
+            set_fork(r["card"], s, cached, ws_state.fork_token(card))
     stale = None
     if stale_for_full_send(r, cached, answered):
         stale, why, cached = cached, cached.get("why") or why, None
@@ -2313,7 +2348,9 @@ def _judge_new_fork(r, card, nxt, s, why, stale, generation):
     )
     if generation != fullsend.generation(r):
         return None, {"do": "skip", "why": "Full send handoff changed during judgment"}
-    low = ans.get("confidence", 0) < OPTS["min_confidence"] or ans.get("provider") == "local"
+    thresh = _min_confidence()
+    provider = str(ans.get("provider") or "local")
+    low = ans.get("confidence", 0) < thresh or provider.startswith(("local", "decide error"))
     cached = {"choice": FORK[-1] if low else ans["choice"], "picked": ans["choice"], "confidence": ans.get("confidence"),
               "provider": ans.get("provider"), "why": why, "ts": int(time.time()), **ci_mark(r)}
     if generation and not stale and str(ans.get("provider") or "local").startswith(("local", "decide error")):
@@ -3160,8 +3197,9 @@ def fullsend_triage(rows):
             fullsend.wake(r, time.time() + REJUDGE_EVERY)
             continue  # a non-answer, or it left full send while the model ran: the verdict stays the user's
         who = [ans.get(str(i)) or {} for i in range(len(gaps))]
+        rig_min = _triage_rig_min()
         provable = [g for g, a in zip(gaps, who) if a.get("choice") == "builder"]
-        rig = [g for g, a in zip(gaps, who) if a.get("choice") == "rig" and a.get("confidence", 0) >= TRIAGE_RIG_MIN]
+        rig = [g for g, a in zip(gaps, who) if a.get("choice") == "rig" and a.get("confidence", 0) >= rig_min]
         if not (rec := greenlight.verify_triage(r["project"], mr["iid"], v.get("sha"), provable, rig_only=rig)):
             continue
         mr["verify"] = greenlight.verify_status(r["project"], mr["iid"], mr.get("sha"))

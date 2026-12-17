@@ -315,8 +315,41 @@ extension App {
                 }
             })
         }
-        // Full send: hand a workspace to Chief or give it back (dash.py fullsend on|off <name>); "settings" opens its model.
+        // Full send: hand a workspace to Chief or give it back (dash.py fullsend on|off <name>); "settings" opens its model; "confidence" saves orchestrator.min_confidence.
         if cmd == "fullsend", b["op"] as? String == "settings" { greenlight.settingsTab = "Automation"; appSettings() }
+        if cmd == "fullsend", b["op"] as? String == "confidence" {
+            let seq = (b["seq"] as? NSNumber).flatMap { CFGetTypeID($0) != CFBooleanGetTypeID() ? $0.intValue : nil }
+            guard let num = b["value"] as? NSNumber, CFGetTypeID(num) != CFBooleanGetTypeID(),
+                  num.doubleValue.isFinite, num.doubleValue >= 0.0, num.doubleValue <= 1.0 else {
+                var err: [String: Any] = ["ok": false, "error": "Confidence threshold must be between 0 and 1."]
+                if let seq { err["seq"] = seq }
+                from.callJS("window.mc && mc.fullsendConf", [err])
+                return
+            }
+            let valStr = String(format: "%.4f", num.doubleValue)
+            var out = ""
+            let h = host
+            greenlight.log(.greenlight, "Full send", .action, "confidence \(valStr)")
+            let args = " --min-confidence \(shellQuote(valStr))"
+            if h != "local" { ssh("\(pyCmd(on: "local"))/dash.py fullsend config\(args)", on: "local") }
+            ssh("\(pyCmd(on: h))/dash.py fullsend config\(args)", on: h, onLine: { out += $0 }, onExit: { [weak self] code in
+                var obj = (out.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] })
+                    ?? ["ok": false, "error": noAnswer(h, code)]
+                if let seq { obj["seq"] = seq }
+                guard (obj["ok"] as? Bool) == true, obj["error"] == nil else {
+                    return from.callJS("window.mc && mc.fullsendConf", [obj])
+                }
+                if var snap = self?.serverSnapObj {
+                    var fs = (snap["full_send"] as? [String: Any]) ?? [:]
+                    for k in ["model", "effort", "label", "min_confidence", "zone", "yolo"] where obj[k] != nil { fs[k] = obj[k] }
+                    snap["full_send"] = fs
+                    self?.serverSnapObj = snap
+                }
+                for w in self?.webs ?? [] where self?.readyDash.contains(ObjectIdentifier(w)) == true {
+                    w.callJS("window.mc && mc.fullsendConf", [obj])
+                }
+            })
+        }
         if cmd == "fullsend", let op = b["op"] as? String, ["on", "off"].contains(op), let name = b["name"] as? String {
             guard isWsName(name) else { from.callJS("window.mc && mc.fullsend", [["ok": false, "name": name, "error": badNameErr]]); return }
             var out = ""

@@ -7781,6 +7781,118 @@ test("chief's list: nudge, close, drop, chat actions and narrow 480px layout wit
   assert.equal(await page.locator(".toast").count(), 0, "peer broadcast does not pop a toast");
 });
 
+test("full send confidence dial: detents, slider keyboard control, YOLO indicator, persistence and error rollback (#743)", async page => {
+  // Visible even when Full send has zero workspaces
+  await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, {ts: 1, scanned: 1, pucks: [puck("plan-a", "Alpha", "working")]});
+  assert.ok(await page.isVisible("#fs-dial"), "dial should render on empty Full send view too");
+  assert.equal(await page.getAttribute("#fs-dial", "data-zone"), "balanced");
+  assert.equal(await page.textContent("#fs-conf-badge"), "75%");
+  assert.match(await page.textContent("#fs-conf-desc"), /75%/);
+  assert.equal(await page.evaluate(() => document.getElementById("fs-dial").classList.contains("yolo")), false);
+
+  // Switch to a populated Full send snapshot
+  await page.evaluate(s => mc.update(s), fsSnap({full_send: {model: "claude-opus-5-5", effort: "high", label: "Opus 5.5 · high", min_confidence: 0.75, zone: "balanced", yolo: false}}));
+  assert.equal(await page.getAttribute("#fs-conf-z-balanced", "aria-pressed"), "true");
+
+  // Click Bold detent -> posts confidence command, updates live summary and badge
+  await page.click("#fs-conf-z-bold");
+  let sent = await posts(page, "fullsend");
+  assert.equal(sent.length, 1);
+  assert.deepEqual({cmd: sent[0].cmd, op: sent[0].op, value: sent[0].value}, {cmd: "fullsend", op: "confidence", value: 0.5});
+  assert.equal(await page.getAttribute("#fs-dial", "data-zone"), "bold");
+  assert.equal(await page.textContent("#fs-conf-badge"), "50%");
+  assert.match(await page.textContent("#fs-conf-desc"), /50%/);
+  await page.evaluate(seq => mc.fullsendConf({ok: true, min_confidence: 0.5, zone: "bold", yolo: false, seq}), sent[0].seq);
+  assert.equal(await page.getAttribute("#fs-conf-z-bold", "aria-pressed"), "true");
+
+  // Keyboard ArrowRight on range slider turns dial all the way to YOLO mode
+  await page.focus("#fs-conf-dial");
+  await page.keyboard.press("ArrowRight");
+  sent = await posts(page, "fullsend");
+  assert.equal(sent.length, 2);
+  assert.deepEqual({cmd: sent[1].cmd, op: sent[1].op, value: sent[1].value}, {cmd: "fullsend", op: "confidence", value: 0});
+  assert.equal(await page.evaluate(() => document.getElementById("fs-dial").classList.contains("yolo")), true, "YOLO class missing");
+  assert.equal(await page.getAttribute("#fs-dial", "data-zone"), "yolo");
+  assert.match(await page.textContent("#fs-conf-badge"), /YOLO · 0%/);
+  assert.match(await page.textContent("#fs-conf-desc"), /No confidence pauses.*safety guards/i);
+  await page.evaluate(seq => mc.fullsendConf({ok: true, min_confidence: 0, zone: "yolo", yolo: true, seq}), sent[1].seq);
+
+  // Snapshot reload keeps YOLO persisted
+  await page.evaluate(s => mc.update(s), fsSnap({ts: 5, full_send: {model: "claude-opus-5-5", effort: "high", label: "Opus 5.5 · high", min_confidence: 0, zone: "yolo", yolo: true}}));
+  assert.equal(await page.evaluate(() => document.getElementById("fs-dial").classList.contains("yolo")), true);
+  assert.equal(await page.getAttribute("#fs-conf-z-yolo", "aria-pressed"), "true");
+
+  // Save failure shows error toast and rolls dial back to last persisted setting (YOLO)
+  await page.click("#fs-conf-z-cautious");
+  sent = await posts(page, "fullsend");
+  assert.equal(sent.at(-1).value, 0.9);
+  assert.equal(await page.getAttribute("#fs-dial", "data-zone"), "cautious");
+  await page.evaluate(seq => mc.fullsendConf({ok: false, error: "config.json read-only", seq}), sent.at(-1).seq);
+  assert.match(await page.textContent(".toast"), /Confidence dial didn't save.*read-only/);
+  assert.equal(await page.getAttribute("#fs-dial", "data-zone"), "yolo", "failed save did not revert dial");
+  await page.click(".toast button[aria-label='Dismiss']");
+
+  // Hand-edited custom threshold in config.json displays exact percentage
+  await page.evaluate(s => mc.update(s), fsSnap({ts: 6, full_send: {model: "claude-opus-5-5", effort: "high", label: "Opus 5.5 · high", min_confidence: 0.65, zone: "balanced", yolo: false}}));
+  assert.equal(await page.getAttribute("#fs-dial", "data-zone"), "balanced");
+  assert.equal(await page.textContent("#fs-conf-badge"), "65%");
+});
+
+test("full send confidence dial: explainability popover, Escape/outside-click close, and 480px layout in light and dark (#743)", async page => {
+  await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, fsSnap({full_send: {model: "claude-opus-5-5", effort: "high", label: "Opus 5.5 · high", min_confidence: 0.65, zone: "balanced", yolo: false}}));
+  await page.click(".fsrow[data-fs='plan-c']");
+  assert.equal(await page.evaluate(() => ui.fsSel), "plan-c");
+
+  // Info button opens explainability popover with all 4 zones, custom indicator, and YOLO boundaries
+  await page.click("#fs-conf-info");
+  assert.equal(await page.getAttribute("#fs-conf-info", "aria-expanded"), "true");
+  assert.ok(await page.isVisible("#fs-conf-pop"));
+  const popText = await page.textContent("#fs-conf-pop");
+  assert.match(popText, /orchestrator\.min_confidence/);
+  assert.match(popText, /Cautious.*Balanced.*Bold.*YOLO/s);
+  assert.match(popText, /65% \(custom\)/);
+  assert.match(popText, /Always stops, even in YOLO/);
+  assert.match(popText, /Human gates:.*sign-offs.*held merges/i);
+
+  // Escape closes popover and restores focus to info button WITHOUT clearing selected row
+  await page.keyboard.press("Escape");
+  assert.equal(await page.locator("#fs-conf-pop").count(), 0);
+  assert.equal(await page.getAttribute("#fs-conf-info", "aria-expanded"), "false");
+  assert.equal(await page.evaluate(() => document.activeElement.id), "fs-conf-info");
+  assert.equal(await page.evaluate(() => ui.fsSel), "plan-c", "Esc on popover cleared selected workspace");
+
+  // Outside click closes popover
+  await page.click("#fs-conf-info");
+  assert.ok(await page.isVisible("#fs-conf-pop"));
+  await page.click(".fshead h2");
+  assert.equal(await page.locator("#fs-conf-pop").count(), 0);
+
+  // Narrow 480px layout in both light and dark modes (YOLO active): zero horizontal overflow and popover stays inside viewport
+  await resizeTo(page, 480, 640);
+  await page.evaluate(s => mc.update(s), fsSnap({ts: 9, full_send: {model: "claude-opus-5-5", effort: "high", label: "Opus 5.5 · high", min_confidence: 0, zone: "yolo", yolo: true}}));
+  for (const app of ["light", "dark"]) {
+    await page.evaluate(a => document.documentElement.setAttribute("data-appearance", a), app);
+    await page.click("#fs-conf-info");
+    const fit = await page.evaluate(() => {
+      const dial = document.getElementById("fs-dial"), pop = document.getElementById("fs-conf-pop"), btn = document.getElementById("fs-conf-info");
+      const dr = dial.getBoundingClientRect(), pr = pop.getBoundingClientRect(), br = btn.getBoundingClientRect();
+      return {
+        dialScroll: dial.scrollWidth <= dial.clientWidth + 1,
+        dialIn: dr.left >= 0 && dr.right <= innerWidth + 1,
+        popIn: pr.left >= 8 && pr.right <= innerWidth - 8 && pr.top >= br.bottom && pr.bottom <= innerHeight - 8,
+      };
+    });
+    assert.deepEqual(fit, {dialScroll: true, dialIn: true, popIn: true}, `480px ${app} overflow: ${JSON.stringify(fit)}`);
+    await page.keyboard.press("Escape");
+  }
+
+  // Leaving Full send closes the popover cleanly
+  await page.click("#fs-conf-info");
+  assert.ok(await page.isVisible("#fs-conf-pop"));
+  await page.click("#bar .seg button[data-view=overview]");
+  assert.equal(await page.locator("#fs-conf-pop").count(), 0);
+});
+
 (async () => {
   const browser = await launchBrowser();
   let failed = 0;

@@ -291,19 +291,35 @@ def _bar_entry(e, repo, kind, answer):
             and ("answers" not in e or isinstance(answers, list) and answer in answers))
 
 
+def _dial_bar():
+    """Default confidence bar for Full send written answers, reflecting the confidence dial.
+    Balanced (0.75, default) keeps SURE (0.9); Cautious (> 0.75) raises it (1.0 -> inf: always ask);
+    Bold (< 0.75) lowers it to the dial's threshold; YOLO (0.0) lowers it to 0.0."""
+    import fullsend  # noqa: PLC0415
+    thresh = fullsend.min_confidence()
+    if thresh >= 1.0:
+        return float("inf")
+    if thresh > fullsend.DEFAULT_MIN_CONFIDENCE:
+        return max(SURE, thresh)
+    if thresh < fullsend.DEFAULT_MIN_CONFIDENCE:
+        return thresh
+    return SURE
+
+
 def bar(row, kind, answer):
     """How sure the writer must be before `answer` (an answer id) is given for you: the first matching autonomy.json `written_bar`
-    entry's min for an answer that sends an agent (infinity for a min of 1.0: never), else SURE. kind: resolved and slugged, as compose makes it."""
+    entry's min for an answer that sends an agent (infinity for a min of 1.0: never), else the Full send confidence dial's bar
+    (SURE at default 0.75). kind: resolved and slugged, as compose makes it."""
     import autonomy  # noqa: PLC0415
     if answer not in ACTING:
-        return SURE
+        return _dial_bar()
     try:
         entries = autonomy.settings().get("written_bar")
     except AttributeError:  # a hand-edited autonomy.json that isn't an object: no bar of its own
-        return SURE
+        return _dial_bar()
     hit = next((e for e in entries if _bar_entry(e, row.get("project"), kind, answer)), None) if isinstance(entries, list) else None
     if not hit:
-        return SURE
+        return _dial_bar()
     return float(hit["min"]) if hit["min"] < 1 else float("inf")  # 1.0: ask me always, even a writer that says it's certain
 
 
@@ -463,7 +479,7 @@ def compose(text, key, ws, kind, ask, auto_ok=False, *, never_auto=False):
     body, first, auto = _text(row, f, q), answers[0] if answers else None, None
     # what the record calls it: from the key or the step when none is given (stage keys like ci_green, slugged as entries' kinds are)
     kind_r = decisions.slug(decisions.kind_of(kind, key, [decisions.situation(row)]))
-    if first and not looped and q["confidence"] >= bar(row, kind_r, first["id"]) and kind_r not in NEVER_AUTO and not overrides(first, raw) \
+    if first and led and not looped and q["confidence"] >= bar(row, kind_r, first["id"]) and kind_r not in NEVER_AUTO and not overrides(first, raw) \
             and not risky_say(first.get("say")):
         mine = first["id"] in ACTING or first["id"] == "o0" and kind in TICK_KINDS and (auto_ok or not ask)
         if mine and not _acted_before(row, decisions.load()):

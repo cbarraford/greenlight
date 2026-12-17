@@ -40,7 +40,7 @@
                                                     --chat: talk its question over ("Chat about this"), also once it replied ("done")
     dash.py park <ws> on|off                        add or drop "(parked)" on that workspace's goal (the left dock)
     dash.py fullsend on|off <ws>                    hand a workspace to Chief (full send) or give it back (scripts/fullsend.py)
-    dash.py fullsend config [--model M] [--effort E]  the full-send model, as JSON (Settings › Automation)
+    dash.py fullsend config [--model M] [--effort E] [--min-confidence V]  the full-send model and confidence threshold, as JSON
     dash.py task repos -                            one JSON line: Orca's repos with a GitHub/GitLab remote (Settings)
 
 Pucks join ~/.greenlight/last.json (lifecycle, MR, next step from greenlight.py scan, refreshed by every greenlight run; the interval is in Greenlight Settings → Dashboard)
@@ -4498,7 +4498,7 @@ def steward_op(op, arg):
 
 def _full_send_conf():
     c = fullsend.conf()
-    return {**c, "label": fullsend.label(c)}
+    return {**c, "label": fullsend.label(c), **fullsend.confidence_info()}
 
 
 def _max_concurrent_agents():
@@ -5050,7 +5050,8 @@ def _cli_misc(a):
         try:
             fullsend.main(a[1:])
         except SystemExit:
-            print(json.dumps({"ok": False, "error": "usage: dash.py fullsend config [--model M] [--effort E]", **fullsend.conf()}))
+            print(json.dumps({"ok": False, "error": "usage: dash.py fullsend config [--model M] [--effort E] [--min-confidence V]",
+                              **fullsend.conf(), **fullsend.confidence_info()}))
     elif a[:1] == ["usage-reset"] and len(a) == 3 and NAME_RE.match(a[1]) and (a[2] == "default" or subscriptions.ID_RE.fullmatch(a[2])):
         _cli_json(a, lambda: usage_reset(a[1], a[2], sys.stdin.read(4096)),
                   {"provider": a[1], "subscription": a[2]}, cap=300,
