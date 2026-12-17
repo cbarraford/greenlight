@@ -1011,12 +1011,13 @@ final class UITestServer {
             win.makeFirstResponder(web)
             self.centre(of: sel, in: web, done: done) { xy, p in
                 let t = ProcessInfo.processInfo.systemUptime, right = req["right"] as? Bool ?? false, count = max(1, req["count"] as? Int ?? 1)
-                func ev(_ type: NSEvent.EventType, _ n: Int) -> NSEvent? {
-                    NSEvent.mouseEvent(with: type, location: p, modifierFlags: flags, timestamp: t, windowNumber: win.windowNumber,
-                                       context: nil, eventNumber: 0, clickCount: n, pressure: type == .leftMouseDown || type == .rightMouseDown ? 1 : 0)
+                func ev(_ type: NSEvent.EventType, _ n: Int, _ dt: Double) -> NSEvent? {
+                    NSEvent.mouseEvent(with: type, location: p, modifierFlags: flags, timestamp: t + dt, windowNumber: win.windowNumber,
+                                       context: nil, eventNumber: n, clickCount: n, pressure: type == .leftMouseDown || type == .rightMouseDown ? 1 : 0)
                 }
                 for n in 1...count {  // "count": 2 a double click, as AppKit numbers one: each press carries its click's number
-                    guard let down = ev(right ? .rightMouseDown : .leftMouseDown, n), let up = ev(right ? .rightMouseUp : .leftMouseUp, n) else {
+                    let base = Double(n - 1) * 0.02
+                    guard let down = ev(right ? .rightMouseDown : .leftMouseDown, n, base), let up = ev(right ? .rightMouseUp : .leftMouseUp, n, base + 0.01) else {
                         return done(["ok": false, "error": "no event"])
                     }
                     if right { web.rightMouseDown(with: down); web.rightMouseUp(with: up) } else { web.mouseDown(with: down); web.mouseUp(with: up) }
@@ -1365,7 +1366,9 @@ extension UITestServer {
                                  context: nil, characters: c, charactersIgnoringModifiers: c, isARepeat: false, keyCode: code)
             }
             guard let down = ev(.keyDown), let up = ev(.keyUp) else { return "no event" }
-            win.sendEvent(down); win.sendEvent(up)  // the window's own dispatch: to its first responder, never moved here
+            // Dispatch directly to the window's current first responder (never moved here): macOS 27's NSWindow.sendEvent
+            // drops keyDown on background non-key windows even when firstResponder is set.
+            if let fr = win.firstResponder { fr.keyDown(with: down); fr.keyUp(with: up) } else { win.sendEvent(down); win.sendEvent(up) }
         } else if what == "toggle" || what == "up" {  // "toggle@W", "up@W": ⌘⇧T and ⌘⇧G with W the key window (--uitest never makes one key)
             what == "toggle" ? app.toggleTerm(in: win) : app.goUp(in: win)
         } else if what == "keys", let web = webView(for: target, app: app) {

@@ -190,8 +190,13 @@ def drag_and_double_click(ui, target):
     wait(lambda: fmt() == "0", "tmux leaving copy-mode")
     ui.wait_for(target, f"!{rev}", timeout=10)  # tmux's redraw out of copy-mode has reached the page
     mark(9, rows[2])
-    assert ui.native_click(target, "#sel457", count=2)["ok"]
-    ui.wait_for(target, "cur.focus.t.getSelection() === 'bravo'", timeout=5)  # the double-click is ghostty-web's word selection
+    click2 = ui.native_click(target, "#sel457", count=2)
+    assert click2["ok"], click2
+    try:
+        ui.wait_for(target, "cur.focus.t.getSelection() === 'bravo'", timeout=5)  # the double-click is ghostty-web's word selection
+    except TimeoutError:
+        sel = ui.eval(target, "({sel: cur.focus.t.getSelection(), has: cur.focus.t.hasSelection(), mode: cur.focus.t.wasmTerm?.getMode?.(1000, false)})")
+        raise AssertionError(f"double-click did not select 'bravo': click2={click2} fmt={fmt()!r} sel={sel}") from None
     assert fmt() == "0" and ui.eval(target, rev)["result"] is False, "the double-click stayed out of tmux"
     own = bravo()
     fg = ui.eval(target, "fg")["result"]
