@@ -147,7 +147,7 @@ final class Glance: ObservableObject {
 }
 
 /// A tap in the glance. The App closes the popover first, then acts (except toggles and inline answers).
-enum GlanceAction: Equatable { case filter(String), center, basement, voice, quiet, inbox, open(String), answer(UUID, String), answered, quit }
+enum GlanceAction: Equatable { case filter(String), center, basement, voice, quiet, inbox, open(String), answer(UUID, String), quit }
 
 struct GlanceView: View {
     @ObservedObject var c: Core

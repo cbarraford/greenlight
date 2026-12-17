@@ -1503,7 +1503,7 @@ extension UITestServer {
         app.syncGlance()
         let host = NSHostingView(rootView: GlanceView(c: app.greenlight, v: app.greenlight.voice, g: app.glance) { [weak app] a in
             let keepOpen: Bool
-            switch a { case .quiet, .answer, .answered: keepOpen = true; default: keepOpen = false }
+            switch a { case .quiet, .answer: keepOpen = true; default: keepOpen = false }
             if !keepOpen { UITestServer.glanceWin?.orderOut(nil) }  // a tap closes it, as it closes the popover
             app?.glanceDid(a)
         })

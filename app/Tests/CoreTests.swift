@@ -4856,13 +4856,31 @@ func runProjectNotificationTests(check: (String, Bool) -> Void) {
     let roundWins = [OpenWindowScope(target: .mainCenter, scope: authScope),
                      OpenWindowScope(target: .l1(2), scope: billingScope),
                      OpenWindowScope(target: .l1(3), scope: metricsScope)]
-    check("round target: picks a Center window that actually has decisions (board or pings), never an empty L1",
-          selectRoundTarget(openWindows: roundWins, keyTarget: nil) { w in
-              w.target == .mainCenter ? 1 : 0  // Main has board decision (0 pings), L1s empty
+    // Direct single-window roundDecisionCount(pingsFrom:scope:) covering board pucks, outbox pings, L1 own chat question & L1 approval
+    c.questions = []; c.msgs = []; l1.questions = []; l1.msgs = []
+    var metOutbox = Question(text: "add-metrics: ship?", options: ["Ship"], ping: true, ts: at(9, 0), key: "met-round", ws: ["add-metrics"])
+    metOutbox.host = host; c.questions = [metOutbox]
+    var l1Chat = Question(text: "L1 Chief asks?", options: ["Ok"], ping: false, ts: at(9, 1))
+    l1Chat.host = host; l1.questions = [l1Chat]
+    let l1Approval = Msg(.greenlight, "Run tool?")
+    l1Approval.approvals = [Approval(id: "r1", tool: "Bash", what: "ls")]; l1Approval.approvalsAt = at(9, 1)
+    l1.msgs = [l1Approval]
+    check("single-window roundDecisionCount: Main counts Auth board puck; L1 counts Metrics outbox + own chat + approval (excludes Auth)",
+          c.roundDecisionCount(pingsFrom: nil, scope: authScope, now: at(9, 2)) == 1
+          && l1.roundDecisionCount(pingsFrom: c, scope: metricsScope, now: at(9, 2)) == 3
+          && c.roundDecisionCount(pingsFrom: nil, scope: billingScope, now: at(9, 2)) == 1)  // fix-billing waiting agent puck
+    check("round target: wired to roundDecisionCount picks window with decisions, never an empty L1",
+          selectRoundTarget(openWindows: roundWins, keyTarget: .l1(2)) { w in
+              switch w.target {
+              case .mainCenter: return c.roundDecisionCount(pingsFrom: nil, scope: w.scope, now: at(9, 2))
+              case .l1(3): return l1.roundDecisionCount(pingsFrom: c, scope: w.scope, now: at(9, 2))
+              default: return 0  // pretend L1#2 is empty
+              }
           } == .mainCenter
           && selectRoundTarget(openWindows: roundWins, keyTarget: .mainCenter) { w in
-              w.target == .l1(3) ? 2 : 0  // Main & L1#2 empty, L1#3 has decisions
+              w.target == .l1(3) ? l1.roundDecisionCount(pingsFrom: c, scope: w.scope, now: at(9, 2)) : 0
           } == .l1(3))
+    l1.questions = []; l1.msgs = []
     // checkRound emptySlot guard: an older out-of-scope Billing ping must NOT defeat emptySlot when a newer Auth ping arrives
     let prevRoundTimes = c.roundTimes
     let prevLastSlot = c.lastRoundSlot, prevEmptySlot = c.emptySlot, prevPending = c.pendingRound
@@ -4938,13 +4956,23 @@ func runProjectNotificationTests(check: (String, Bool) -> Void) {
     c.reply(to: "gone ping 2", "my reply 2", questionID: UUID(), freeform: false, replyTo: l1)
     check("cross-Core reply: closed target L1 falls back cleanly to Main chat",
           c.msgs.count == cBeforeClosed + 1)
-    // Freeform reply NEVER misroutes to L1
+    // Freeform reply NEVER misroutes to L1 (mock sshOverride so --unittest never spawns real chat.py)
     l1.closed = false; let l1BeforeFree = l1.msgs.count
     var chatQ = Question(text: "Main Chief asks?", options: ["A"], ping: false, ts: at(10, 2))
     chatQ.host = host; c.questions.append(chatQ)
+    let prevSsh = sshOverride
+    var freeformCalls = 0
+    sshOverride = { _, _, _, onLine, onExit in
+        freeformCalls += 1
+        onLine(#"{"e":"done","ok":true,"text":"Done."}"#)
+        onExit(0)
+        return Process()
+    }
     c.reply(to: "Main Chief asks?", "A", questionID: chatQ.id, freeform: true, replyTo: l1)
+    sshOverride = prevSsh
+    c.run = nil; c.queue = []
     check("cross-Core reply: freeform Main Chief reply stays on Main and never routes to L1",
-          l1.msgs.count == l1BeforeFree && c.questions.first { $0.id == chatQ.id }?.answer == "A")
+          l1.msgs.count == l1BeforeFree && freeformCalls == 1 && c.questions.first { $0.id == chatQ.id }?.answer == "A")
 
     // 9. pucksRev bumps on snapshot update & host-keyed appScopedPucks disambiguates identical paths across hosts
     let rev0 = c.pucksRev

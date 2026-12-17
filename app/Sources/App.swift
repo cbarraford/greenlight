@@ -735,8 +735,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         // nil means the rows did not change. An empty array still clears every consumer.
         let rows = compact ? nil : (obj["pucks"] as? [[String: Any]] ?? [])
         updateDashboardWork(rows)
-        syncGlance(pucks: rows, usage: obj["usage"] as? [[String: Any]])
-        if rows != nil && greenlight.inboxOpen { greenlight.objectWillChange.send() }
+        syncGlance(pucks: rows, usage: obj["usage"] as? [[String: Any]], refreshPucks: rows != nil)
+        if rows != nil && (greenlight.inboxOpen || glancePop?.isShown == true) { greenlight.objectWillChange.send() }
         for w in webs where readyDash.contains(ObjectIdentifier(w)) {
             w.callJSRawJSON(compact ? "window.mc && mc.heartbeat" : "window.mc && mc.update", js)
         }
@@ -1528,12 +1528,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     var currentTrees: [[String: Any]] { (lastTreesObj?["trees"] as? [[String: Any]]) ?? [] }
     /// Effective project filter for a window's raw `only` pick (#664). Falls back to `savedProjects` before trees load so narrowed windows stay scoped at launch.
     func projectScope(for only: [String]?) -> ProjectScope {
-        let list = projList.isEmpty ? effectiveProjList() : projList
+        let list = effectiveProjList()
         guard !list.isEmpty, let o = livePick(only, known: list.compactMap { $0["id"] as? String }) else { return .all }
         let ps = o.compactMap { id in list.first { $0["id"] as? String == id } }
         let paths = Set(ps.flatMap { ($0["paths"] as? [String] ?? []).map(wsPath) })
         let repos = Set(ps.flatMap { $0["repos"] as? [String] ?? [] })
-        let dirs = ps.flatMap { ($0["dirs"] as? [String] ?? []).map(wsPath) }.filter { !$0.isEmpty }
+        let dirs = Array(Set(ps.flatMap { ($0["dirs"] as? [String] ?? []).map(wsPath) }.filter { !$0.isEmpty })).sorted()
+        if projList.isEmpty && (o.contains("") || (paths.isEmpty && repos.isEmpty && dirs.isEmpty)) { return .all }
         return ProjectScope(paths: paths, repos: repos, dirs: dirs)
     }
     var mainCenterOpenBeforeHide = false
@@ -1549,12 +1550,15 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     /// True when any currently open window (or fallback main Center) is narrowed to a subset of projects.
     var hasNarrowedOpenWindow: Bool {
         if mainOnly != nil { return true }
-        if l1s.values.contains(where: { $0.only != nil || ($0.down && ($0.tid.map(termOnly) ?? nil) != nil) }) { return true }
+        if l1s.values.contains(where: { $0.only != nil || ($0.down && $0.tid.flatMap(termOnly) != nil) }) { return true }
         return termWins.keys.contains { !closingTermWins.contains($0) && termOnly($0) != nil }
     }
-    /// True once project lists and board/tree facts are loaded (or no window is narrowed), preventing cold-start away-hours leaks (#664).
+    /// True once project lists and board/tree facts are loaded for every active host (or no window is narrowed), preventing cold-start away-hours leaks (#664).
     var isScopeReady: Bool {
-        !hasNarrowedOpenWindow || (projectsLoaded && (dashSnapObj != nil || !currentTrees.isEmpty))
+        guard hasNarrowedOpenWindow else { return true }
+        let serverReady = serverSnapObj != nil || serverTreesObj != nil || initialServerTreesDone
+        let localReady = !macSide || localSnapObj != nil || localTreesObj != nil || initialLocalTreesDone
+        return projectsLoaded && serverReady && localReady
     }
     /// Every currently open window and its project scope (for app-wide banners, menu bar count, glance, and click routing; #664).
     /// When no window is visible at all (menu-bar-only mode), falls back to the main Center's selection so All-projects behaviour stays unchanged.
@@ -1566,15 +1570,16 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             out.append(OpenWindowScope(target: .mainCenter, scope: projectScope(for: mainOnly)))
         }
         for l in l1s.values.sorted(by: { $0.id < $1.id }) {
+            let centerScope = projectScope(for: l.only)
             if l.down, let tid = l.tid, termWins[tid] != nil, !closingTermWins.contains(tid) {
-                let termPick = termOnly(tid)
-                if live(termPick) == live(l.only) {
-                    out.append(OpenWindowScope(target: .l1(l.id), scope: projectScope(for: l.only)))
+                let termScope = projectScope(for: termOnly(tid))
+                if termScope == centerScope {
+                    out.append(OpenWindowScope(target: .l1(l.id), scope: centerScope))
                 } else {
-                    out.append(OpenWindowScope(target: .terminal(tid), scope: projectScope(for: termPick)))
+                    out.append(OpenWindowScope(target: .terminal(tid), scope: termScope))
                 }
             } else {
-                out.append(OpenWindowScope(target: .l1(l.id), scope: projectScope(for: l.only)))
+                out.append(OpenWindowScope(target: .l1(l.id), scope: centerScope))
             }
         }
         let mainBasementOpen = hidden ? mainBasementOpenBeforeHide : isMainBasementOpen
@@ -1595,11 +1600,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         if let l = l1Owning(k) { return .l1(l.id) }
         return .mainCenter
     }
-    func syncGlance(pucks rows: [[String: Any]]? = nil, usage: [[String: Any]]?? = nil) {
+    func syncGlance(pucks rows: [[String: Any]]? = nil, usage: [[String: Any]]?? = nil, refreshPucks: Bool = true) {
         let scopes = openWindowScopes().map(\.scope)
+        let scoped = (refreshPucks || lastGlanceScopes != scopes) ? appScopedPucks(rows ?? greenlight.pucks, scopes: scopes, trees: currentTrees) : nil
         lastGlanceScopes = scopes
-        let scoped = (rows ?? greenlight.pucks)
-        glance.update(pucks: appScopedPucks(scoped, scopes: scopes, trees: currentTrees), usage: usage, asked: appScopedAskedWorkspaces)
+        glance.update(pucks: scoped, usage: usage, asked: appScopedAskedWorkspaces)
     }
     func invalidateScopedSurfaces() {
         pushedBell = ""; pushedDecisions = ""; pushedDecisionsSig = ""
@@ -1877,7 +1882,6 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         if hintCore === l.c { hintCore = nil; showTab("") }  // closed mid-hover: its hover-exit won't come
         dropShare(l.w); floorGo[ObjectIdentifier(l.w)] = nil
         preZoomFrames[ObjectIdentifier(l.w)] = nil; preFullScreen[ObjectIdentifier(l.w)] = nil
-        if let tid = l.tid { closingTermWins.insert(tid) }
         l.c.subs.removeAll(); l1s[l.id] = nil; saveL1s()
         l.w.setFrameAutosaveName(""); NSWindow.removeFrame(usingName: l1FrameName(l.id))
         l.split.autosaveName = nil; ud.removeObject(forKey: "NSSplitView Subview Frames \(l1FrameName(l.id, "chatSplit"))")
@@ -2123,6 +2127,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         return true
     }
     func makeTermWindow(_ id: Int, only: [String]?) -> NSWindow {
+        closingTermWins.remove(id)
         let w = FloorWindow(contentRect: NSRect(x: 0, y: 0, width: 760, height: 460), styleMask: [.titled, .closable, .miniaturizable, .resizable],
                             backing: .buffered, defer: false)
         w.title = "Terminal"
@@ -3311,7 +3316,6 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                 greenlight.answer(q, option, replyTo: targetCore)
             }
             syncGlance(); return
-        case .answered: syncGlance(); return
         default: break
         }
         closeGlance()
@@ -3327,7 +3331,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             v.toggle()
         case .inbox:
             greenlight.settingsOpen = false
-            if greenlight.scopedWaiting.count < greenlight.appScopedWaiting.count { greenlight.inboxShowAll = true }
+            let ownIDs = Set(greenlight.scopedWaiting.map(\.id))
+            if greenlight.appScopedWaiting.contains(where: { !ownIDs.contains($0.id) }) { greenlight.inboxShowAll = true }
             greenlight.inboxOpen = true
             show()
         case .open(let name):
@@ -3339,7 +3344,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                 greenlight.openPage(name)
             }
         case .quit: NSApp.terminate(nil)
-        case .quiet, .answer, .answered: break
+        case .quiet, .answer: break
         }
     }
 
@@ -3641,18 +3646,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             openDecisionQueue()
             return
         }
-        if let qid {
-            if greenlight.scopedWaiting.contains(where: { $0.id == qid }) {
-                greenlight.inboxShowAll = false
-                greenlight.inboxPick = qid
-                greenlight.inboxOpen = true
-            } else if greenlight.waiting.contains(where: { $0.id == qid }) {
-                greenlight.inboxShowAll = true
-                greenlight.inboxPick = qid
-                greenlight.inboxOpen = true
-            } else {
-                greenlight.inboxOpen = !greenlight.scopedWaiting.isEmpty
-            }
+        if let qid, greenlight.waiting.contains(where: { $0.id == qid }) {
+            greenlight.inboxShowAll = !greenlight.scopedWaiting.contains(where: { $0.id == qid })
+            greenlight.inboxPick = qid
+            greenlight.inboxOpen = true
         } else {
             greenlight.inboxOpen = !greenlight.scopedWaiting.isEmpty
         }

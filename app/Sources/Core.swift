@@ -1224,7 +1224,7 @@ final class Core: ObservableObject {
         notify(title: name, body: "That notification is no longer open. Your reply is saved in chat.", subtitle: nil, reply: false, id: "expired:\(about)", pingKind: "expired")
     }
     func reply(to about: String, _ text: String, questionID: UUID? = nil, freeform: Bool = false, replyTo targetCore: Core? = nil) {
-        let sink = (targetCore != nil && !targetCore!.closed) ? targetCore : nil
+        let sink = targetCore.flatMap { $0.closed ? nil : $0 }
         if let questionID, !freeform {
             guard let q = notificationQuestion(about, id: questionID) else {
                 (sink ?? self).expiredNotification(about, reply: text)
@@ -1265,7 +1265,7 @@ final class Core: ObservableObject {
             }
         }
         // a ping's reply (or its follow-up Options reply) goes to the Chief on the host that asked: its decisions.jsonl holds the question and its board the workspace
-        let chatTarget = (targetCore != nil && targetCore !== self && !targetCore!.closed) ? targetCore : nil
+        let chatTarget = targetCore.flatMap { ($0 !== self && !$0.closed) ? $0 : nil }
         if doSend {
             let tag = q.decisionID.map { "@\($0)" } ?? ""
             let prefix = q.ping ? "(Replying to your question: " : "(Replying to your chat question #\(number)\(tag): "
@@ -1284,7 +1284,7 @@ final class Core: ObservableObject {
         _ = ssh("\(pyCmd(on: h))/decisions.py answer", on: h, stdin: msg, onLine: { out += $0 }, onExit: { [weak self, weak chatTarget] rc in
             guard let self else { return }
             let r = out.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
-            let sink = (chatTarget != nil && !chatTarget!.closed) ? chatTarget! : self
+            let sink = chatTarget.flatMap { $0.closed ? nil : $0 } ?? self
             switch rc == 0 ? r["did"] as? String : nil {
             case "tick":
                 sink.msgs.append(Msg(.you, text)); sink.msgs.append(Msg(.note, r["said"] as? String ?? "Sent."))
@@ -2561,19 +2561,14 @@ final class Core: ObservableObject {
         let pingSource = source ?? self
         let scopes = scope.map { [$0] } ?? visibleScopes()
         let trees = pingSource.treesProvider()
-        let actionablePings: Int
-        if let scope {
-            let outbox = pingSource.waiting.filter {
-                ($0.ping || source == nil) && (!$0.ping || !$0.options.isEmpty)
-                    && scopeMatchesPing(ws: $0.targetWorkspaces, pingHost: pingSource.askedOn($0), in: scope, pucks: pingSource.pucks, trees: trees)
-            }.count
-            let own = source == nil ? 0 : waiting.filter {
-                !$0.ping && scopeMatchesPing(ws: $0.targetWorkspaces, pingHost: askedOn($0), in: scope, pucks: pucks, trees: treesProvider())
-            }.count
-            actionablePings = outbox + own
-        } else {
-            actionablePings = appScopedWaiting.filter { !$0.ping || !$0.options.isEmpty }.count
-        }
+        let outboxPings = pingSource.waiting.filter {
+            ($0.ping || source == nil) && (!$0.ping || !$0.options.isEmpty)
+                && anyScopeMatchesPing(ws: $0.targetWorkspaces, pingHost: pingSource.askedOn($0), in: scopes, pucks: pingSource.pucks, trees: trees)
+        }.count
+        let ownPings = source == nil ? 0 : waiting.filter {
+            !$0.ping && anyScopeMatchesPing(ws: $0.targetWorkspaces, pingHost: askedOn($0), in: scopes, pucks: pucks, trees: treesProvider())
+        }.count
+        let actionablePings = outboxPings + ownPings
         let openApprovals = msgs.filter {
             $0.decided == nil && !$0.approvals.isEmpty && ($0.approvalsAt.map { now.timeIntervalSince($0) < Self.approvalTTL } ?? true)
         }.count

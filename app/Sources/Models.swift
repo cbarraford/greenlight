@@ -521,50 +521,47 @@ func appScopedPucks(_ pucks: [[String: Any]], scopes: [ProjectScope], trees: [[S
     }
 }
 
-/// Picks which open Center window should open on a clicked notification banner (or take an inline banner reply).
-/// For project-bound pings: prefers a specifically-scoped matching Center window (key first, then main, then lowest L1 id),
-/// then an all-projects Center window (key first, then main, then lowest L1 id). For project-less pings: key, main, then lowest L1 id.
-func selectBannerTarget(ws: [String]?, pingHost: String? = nil, openWindows: [OpenWindowScope], keyTarget: OpenWindowScope.Target? = nil,
-                        pucks: [[String: Any]], trees: [[String: Any]] = [], defaultHost: String = host) -> OpenWindowScope.Target? {
-    let centers = openWindows.filter {
+private func openCenterWindows(_ openWindows: [OpenWindowScope]) -> [OpenWindowScope] {
+    openWindows.filter {
         switch $0.target {
         case .mainCenter, .l1: return true
         case .terminal: return false
         }
     }
+}
+
+private func pickCenterTarget(from pool: [OpenWindowScope], keyTarget: OpenWindowScope.Target?) -> OpenWindowScope.Target? {
+    if let k = keyTarget, pool.contains(where: { $0.target == k }) { return k }
+    if pool.contains(where: { $0.target == .mainCenter }) { return .mainCenter }
+    return pool.first?.target
+}
+
+/// Picks which open Center window should open on a clicked notification banner (or take an inline banner reply).
+/// For project-bound pings: prefers a specifically-scoped matching Center window (key first, then main, then lowest L1 id),
+/// then an all-projects Center window (key first, then main, then lowest L1 id). For project-less pings: key, main, then lowest L1 id.
+func selectBannerTarget(ws: [String]?, pingHost: String? = nil, openWindows: [OpenWindowScope], keyTarget: OpenWindowScope.Target? = nil,
+                        pucks: [[String: Any]], trees: [[String: Any]] = [], defaultHost: String = host) -> OpenWindowScope.Target? {
+    let centers = openCenterWindows(openWindows)
     let targets = resolvePingWorkspaces(ws: ws, pingHost: pingHost, pucks: pucks, trees: trees, defaultHost: defaultHost)
     let matching: [OpenWindowScope] = targets.isEmpty ? centers : centers.filter { w in
         w.scope.isAll || targets.contains { w.scope.matches(path: $0.path, repo: $0.repo) }
     }
     guard !matching.isEmpty else { return nil }
-    func pickBest(from pool: [OpenWindowScope]) -> OpenWindowScope.Target? {
-        if let k = keyTarget, pool.contains(where: { $0.target == k }) { return k }
-        if pool.contains(where: { $0.target == .mainCenter }) { return .mainCenter }
-        return pool.first?.target
-    }
     if !targets.isEmpty {
         let specific = matching.filter { !$0.scope.isAll }
-        if !specific.isEmpty { return pickBest(from: specific) }
+        if !specific.isEmpty { return pickCenterTarget(from: specific, keyTarget: keyTarget) }
     }
-    return pickBest(from: matching)
+    return pickCenterTarget(from: matching, keyTarget: keyTarget)
 }
 
 /// Picks which open Center window should open a clicked Desk round banner: prefers a window that actually has
 /// decisions waiting (key first, then main Center, then lowest L1 id), falling back to key / main / first L1.
 func selectRoundTarget(openWindows: [OpenWindowScope], keyTarget: OpenWindowScope.Target? = nil,
                        decisionCountFor: (OpenWindowScope) -> Int) -> OpenWindowScope.Target? {
-    let centers = openWindows.filter {
-        switch $0.target {
-        case .mainCenter, .l1: return true
-        case .terminal: return false
-        }
-    }
+    let centers = openCenterWindows(openWindows)
     guard !centers.isEmpty else { return nil }
     let withDecisions = centers.filter { decisionCountFor($0) > 0 }
-    let pool = withDecisions.isEmpty ? centers : withDecisions
-    if let k = keyTarget, pool.contains(where: { $0.target == k }) { return k }
-    if pool.contains(where: { $0.target == .mainCenter }) { return .mainCenter }
-    return pool.first?.target
+    return pickCenterTarget(from: withDecisions.isEmpty ? centers : withDecisions, keyTarget: keyTarget)
 }
 
 func ago(_ d: Date) -> String {
