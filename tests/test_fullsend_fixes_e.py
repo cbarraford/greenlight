@@ -3,21 +3,14 @@
 import os
 import shutil
 import subprocess
-import sys
-import tempfile
 import threading
 import time
-from pathlib import Path
 from unittest import mock
 
 import pytest
 
-_TMP_HOME = Path(tempfile.mkdtemp(prefix="gl-fixes-e-"))
-os.environ["GREENLIGHT_HOME"] = str(_TMP_HOME)
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
-
-import ade_basement  # noqa: E402
-import ws_state  # noqa: E402
+import ade_basement
+import ws_state
 
 
 # ---------------------------------------------------------------------------
@@ -61,15 +54,40 @@ def test_launch_grace_covers_agy_cold_start(tmp_path):
     ):
         assert ade_basement._live_working_agent(str(wt)) is None
 
-    # Freshly spawned mc-* pane still inside login shell (cmd="zsh", no agent glyph yet)
+    # Freshly spawned mc-* agent pane still inside login shell (cmd="zsh", GREENLIGHT_LAUNCH set)
     shell_pane = pane_at(2) | {"cmd": "zsh", "title": ""}
     with (
         mock.patch.object(ade_basement.time, "time", return_value=now),
         mock.patch.object(ade_basement, "worktrees", return_value=[{"path": str(wt)}]),
         mock.patch.object(ade_basement, "panes", return_value=[shell_pane]),
-        mock.patch.object(ade_basement, "screen", return_value=[]),
+        mock.patch.object(ade_basement, "_session_launched", return_value=True),
     ):
         assert ade_basement._live_working_agent(str(wt)) == ("agent", "%42")
+
+    # Non-agent pane.py mc-* pane (dev server or shell, no GREENLIGHT_LAUNCH) or exited agent must NOT block launches.
+    with (
+        mock.patch.object(ade_basement.time, "time", return_value=now),
+        mock.patch.object(ade_basement, "worktrees", return_value=[{"path": str(wt)}]),
+        mock.patch.object(ade_basement, "panes", return_value=[shell_pane]),
+        mock.patch.object(ade_basement, "_session_launched", return_value=False),
+    ):
+        assert ade_basement._live_working_agent(str(wt)) is None
+
+    # Agent pane inside grace that already hit rate_limited, logged_out, or finished at idle prompt must NOT block handoff.
+    for screen_info in (
+        {"state": "rate_limited", "idle_prompt": False},
+        {"state": "logged_out", "idle_prompt": False},
+        {"state": "finished", "idle_prompt": True},
+    ):
+        with (
+            mock.patch.object(ade_basement.time, "time", return_value=now),
+            mock.patch.object(ade_basement, "worktrees", return_value=[{"path": str(wt)}]),
+            mock.patch.object(ade_basement, "panes", return_value=[pane_at(10)]),
+            mock.patch.object(ade_basement, "screen", return_value=["done"]),
+            mock.patch.object(ade_basement, "_state", return_value=("done", False)),
+            mock.patch.object(ade_basement, "screen_state", return_value=screen_info),
+        ):
+            assert ade_basement._live_working_agent(str(wt)) is None
 
 
 def test_launch_refuses_when_live_working_agent_present(tmp_path, monkeypatch):
@@ -138,6 +156,8 @@ def test_launch_serializes_concurrent_callers_per_worktree(tmp_path, monkeypatch
     assert spawn_count == 1
     assert len(results) == 1
     assert len(errors) == 1 and "already working" in str(errors[0])
+    # Uses a single shared launch.lock file (no per-worktree lock leak).
+    assert [p.name for p in (tmp_path / "gl" / "locks").glob("*.lock")] == ["launch.lock"]
 
 
 # ---------------------------------------------------------------------------
@@ -173,6 +193,8 @@ def test_spawn_unsets_greenlight_run_in_shell_and_session(tmp_path, monkeypatch)
     ade_basement._spawn("mc-aaaabbbb", str(wt), "agy", ["agy", "go"])
     new_cmd = calls[-1]
     assert any("env -u GREENLIGHT_RUN $SHELL -lic " in str(a) for a in new_cmd)
+    assert any("set-environment" in str(a) and "-u GREENLIGHT_LAUNCH" in str(a) for a in new_cmd)
+    assert "GREENLIGHT_LAUNCH=1" in new_cmd
     assert ("set-environment", "-u", "-t", "=mc-aaaabbbb", "GREENLIGHT_RUN") in {
         tuple(new_cmd[i:i + 5]) for i in range(len(new_cmd))
     }
@@ -180,6 +202,9 @@ def test_spawn_unsets_greenlight_run_in_shell_and_session(tmp_path, monkeypatch)
     ade_basement._spawn("mc-aaaabbbb", str(wt), "agy", ["agy", "go"], respawn=True)
     respawn_cmd = calls[-1]
     assert any("env -u GREENLIGHT_RUN $SHELL -lic " in str(a) for a in respawn_cmd)
+    assert ("set-environment", "-t", "=mc-aaaabbbb", "GREENLIGHT_LAUNCH", "1") in {
+        tuple(respawn_cmd[i:i + 5]) for i in range(len(respawn_cmd))
+    }
     assert ("set-environment", "-u", "-t", "=mc-aaaabbbb", "GREENLIGHT_RUN") in {
         tuple(respawn_cmd[i:i + 5]) for i in range(len(respawn_cmd))
     }

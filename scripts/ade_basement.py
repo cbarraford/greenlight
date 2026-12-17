@@ -7,7 +7,6 @@ other ADE or terminal runs in a worktree (external.py) is listed too, as `extern
 done once it sits at its prompt. Never driven, and never deleted under while it's at work (#195 passive coexistence).
 """
 import contextlib
-import hashlib
 import json
 import re
 import os
@@ -1269,10 +1268,45 @@ def surface_trust_prompt(path, agent, ask, *, session=None, name=None, wid=None)
 _LAUNCH_GRACE_SECS = 60
 
 
-def _launch_lock(path):
-    """Per-worktree exclusive lock serializing launch's live-agent check and tmux spawn."""
-    key = hashlib.sha256(os.path.realpath(path).encode()).hexdigest()[:16]
-    return ade_common.locked(HOME / "locks" / f"launch-{key}")
+def _launch_lock():
+    """Single exclusive lock serializing launch's live-agent check and tmux spawn without leaking per-worktree lock files."""
+    return ade_common.locked(HOME / "locks" / "launch")
+
+
+def _session_launched(session):
+    """True while a Greenlight-launched tmux session's agent command is still running (cleared on exit to fallback shell)."""
+    if not session:
+        return False
+    try:
+        out = tmux("show-environment", "-t", f"={session}", "GREENLIGHT_LAUNCH").strip()
+    except Exception:  # noqa: BLE001 - session may have vanished or server unreachable
+        return False
+    return out == "GREENLIGHT_LAUNCH=1"
+
+
+def _pane_working_or_starting(p, now):
+    """Return (kind, handle) when pane `p` is actively working or still in its startup grace window."""
+    kind = agent_type(p.get("title"), p.get("cmd", ""))
+    created = int(p["created"]) if str(p.get("created") or "").isdigit() else 0
+    in_grace = bool(LAUNCHED_RE.fullmatch(p.get("session") or "") and created and 0 <= now - created < _LAUNCH_GRACE_SECS)
+    if not kind:
+        if in_grace and _session_launched(p.get("session")):
+            return "agent", p["handle"]
+        return None
+    scr = screen(p["handle"])
+    if scr is None:
+        return None
+    st, _ = _state(p.get("title"), scr, p.get("cmd", ""))
+    if st == "working":
+        return kind, p["handle"]
+    if in_grace:
+        ss = screen_state(scr)
+        if ss["state"] in ("rate_limited", "logged_out", "waiting_for_user"):
+            return None
+        if ss["state"] == "finished" and ss.get("idle_prompt"):
+            return None
+        return kind, p["handle"]
+    return None
 
 
 def _live_working_agent(path):
@@ -1294,18 +1328,8 @@ def _live_working_agent(path):
         cwd = p.get("cwd") or ""
         if not cwd or _owner_of(cwd, pm) != owner_target:
             continue
-        kind = agent_type(p.get("title"), p.get("cmd", ""))
-        created = int(p["created"]) if str(p.get("created") or "").isdigit() else 0
-        if LAUNCHED_RE.fullmatch(p.get("session") or "") and created and 0 <= now - created < _LAUNCH_GRACE_SECS:
-            return kind or "agent", p["handle"]
-        if not kind:
-            continue
-        scr = screen(p["handle"])
-        if scr is None:
-            continue
-        st, _ = _state(p.get("title"), scr, p.get("cmd", ""))
-        if st == "working":
-            return kind, p["handle"]
+        if active := _pane_working_or_starting(p, now):
+            return active
     return None
 
 
@@ -1319,7 +1343,7 @@ def launch(path, agent, prompt, model=None, effort=None, subscription=None):
         raise RuntimeError(f"worktree not found: no native workspace at {path}{peers.hint(path)}")
     if out := outside(path):
         raise RuntimeError(f"{out} runs in {path} outside Greenlight: no second agent beside it")
-    with _launch_lock(path):
+    with _launch_lock():
         if active := _live_working_agent(path):
             raise RuntimeError(f"{active[0]} is already working in {path} ({active[1]}): no second agent beside it")
         if prompt and ("\n" in prompt or len(prompt.encode()) > 800):  # as herdr: a long brief goes by file
@@ -1381,11 +1405,14 @@ def _spawn(s, path, agent, argv, respawn=False, env_path=None, extra_env=None, u
     abs_path = os.path.abspath(path)
     unsets = "".join(f"unset {var}; " for var in unset_env if re.fullmatch(r"[A-Z_][A-Z0-9_]*", var))
     inner_cmd = f"{unsets}cd -- {shlex.quote(abs_path)} || exit 1; " + shlex.join(_pane_argv(agent, argv))
-    shell_cmd = "env -u GREENLIGHT_RUN $SHELL -lic " + shlex.quote(inner_cmd) + "; exec env -u GREENLIGHT_RUN $SHELL -l"
+    clear_launch = f"tmux -L {shlex.quote(TMUX_SOCKET)} set-environment -t {shlex.quote('=' + s)} -u GREENLIGHT_LAUNCH 2>/dev/null || true"
+    shell_cmd = (f"env -u GREENLIGHT_RUN $SHELL -lic {shlex.quote(inner_cmd)}; "
+                 f"{clear_launch}; exec env -u GREENLIGHT_RUN $SHELL -l")
     env_flags: list[str] = []
     env_map: dict[str, str] = {"GREENLIGHT_SESSION": s, "GREENLIGHT_TMUX_SOCKET": TMUX_SOCKET,
                                "GREENLIGHT_HOME": str(HOME),
-                               "GREENLIGHT_WORKSPACE": os.path.abspath(env_path or path)}
+                               "GREENLIGHT_WORKSPACE": os.path.abspath(env_path or path),
+                               "GREENLIGHT_LAUNCH": "1"}
     env_map.update(extra_env or {})
     with contextlib.suppress(Exception):
         import ios
@@ -1408,6 +1435,7 @@ def _spawn(s, path, agent, argv, respawn=False, env_path=None, extra_env=None, u
         if existing and existing != marker:
             raise RuntimeError("Cannot revive a tab belonging to another subscription")
         persist = [a for k, v in (extra_env or {}).items() for a in (";", "set-environment", "-t", f"={s}", k, v)] if marker else []
+        persist += [";", "set-environment", "-t", f"={s}", "GREENLIGHT_LAUNCH", "1"]
         persist += [a for var in unset_env for a in (";", "set-environment", "-r", "-t", f"={s}", var)]
         persist += [";", "set-environment", "-u", "-t", f"={s}", "GREENLIGHT_RUN"]
         tmux("respawn-pane", "-k", "-t", f"={s}:", "-c", path, *env_flags, shell_cmd, *persist)

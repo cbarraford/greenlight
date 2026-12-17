@@ -1380,9 +1380,20 @@ class _ForgeRefs(tuple):
         self.closed = closed
         return self
 
+    def __eq__(self, other):
+        if isinstance(other, _ForgeRefs):
+            return super().__eq__(other) and self.closed == other.closed
+        return super().__eq__(other)
+
+    def __ne__(self, other):
+        return not self.__eq__(other)
+
+    def __hash__(self):
+        return hash((super().__hash__(), self.closed))
+
 
 def _mr_closed(mr):
-    return (mr or {}).get("state") is not None and str(mr["state"]).strip().lower() in ("merged", "closed")
+    return str((mr or {}).get("state") or "").strip().lower() in ("merged", "closed")
 
 
 def forge_refs(project, iid, forge):
@@ -1938,7 +1949,10 @@ def merge_audit(path, *, sha, target=None, goal="", project=None, iid=None, forg
             history = branch_history(path, target, sha)
             if messages is None or history is None:
                 raise RuntimeError("cannot read the MR's commit history")
-            if forge_refs(project, iid, forge) != refs:
+            latest = forge_refs(project, iid, forge)
+            if getattr(latest, "closed", False):
+                return {"ok": False, "failed": [], "closed": True}
+            if latest != refs:
                 raise RuntimeError("the MR head or target commit changed while it was audited")
         else:
             diff = forge_diff(project, iid, forge, sha) if project and iid else None

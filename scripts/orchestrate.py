@@ -353,7 +353,7 @@ def active_agent_blocks(live, r, rate_limit_handoff=False):
     return False
 
 
-def merge_agent_blocks(live, r):
+def merge_agent_blocks(live, r, *, allow_verified_ready=False):
     active = _active_agents(live)
     if not active:
         return False
@@ -364,6 +364,13 @@ def merge_agent_blocks(live, r):
     pane = (r.get("agent") or {}).get("pane_key")
     if not pane or any(a.get("paneKey") != pane for a in active):
         return True
+    if allow_verified_ready and greenlight._pass_verdict_in_session(r):
+        try:
+            terminals = _terminals_for(r)
+            seen = greenlight.screen(r, {r["id"]: terminals})
+        except Exception:
+            seen = None
+        return bool(seen and seen.get("prob", 0) >= greenlight.SURE and seen.get("state") in ("waiting_for_user", "unsent_draft"))
     try:
         terminals = _terminals_for(r)
         seen = greenlight.screen(r, {r["id"]: terminals})
@@ -1120,7 +1127,8 @@ def _launch_rejected(err):
     if re.search(r"timed? ?out|timeout|\bEOF\b|connection (?:reset|lost)", failure, re.I):
         return False
     return bool(harness.fallback_reason(failure) or re.search(
-        r"rejected|invalid agent|unknown agent|not configured|unsupported agent|no such agent|worktree not found|permission denied", failure, re.I))
+        r"rejected|invalid agent|unknown agent|not configured|unsupported agent|no such agent|worktree not found|permission denied|already working|no second agent beside it",
+        failure, re.I))
 
 
 def _peer_left(peer_card, peer, s, pushes):
@@ -1311,6 +1319,8 @@ def dispatch(r, card, first=None, why_handoff="", assignment=None, exhausted=(),
             failure = str(exc)
             if not _launch_rejected(failure):
                 return None, "launch unconfirmed, waiting for the next scan"
+            if re.search(r"already working|no second agent beside it", failure, re.I):
+                return None, "rejected: an agent is already working in this workspace"
             try:
                 card, handoff = _handoff_after_failure(
                     r, order, i, assignment, failure.removeprefix("orca agent launch: "), full_send is not None,
@@ -1715,6 +1725,8 @@ def _repair_row(r):
 
 def _rereview_dispatch_fix(r, name, sha, target, summary, peers):
     """Dispatch one fix agent for contract failures on sha; fail closed without advancing steward_reviewed_sha."""
+    if r.get("_deferred"):
+        return [f"left {name}: {r['_deferred']}"]
     key, ref = r["card"], ref_of(r)
     fix_sig = f"rereview@{sha}"
     card = ws_state.load(key)
@@ -1760,6 +1772,8 @@ def _rereview_dispatch_fix(r, name, sha, target, summary, peers):
         return [f"dispatched {agent} to {name}: re-review fix ({summary[:80]})"]
     if _launch_rejected(err):
         clear_pending(r, fix_sig, assignment)
+        if "already working" in err:
+            return [f"left {name}: {err}"]
         return _rereview_fail_closed(r, name, sha, target, f"{summary}; dispatch failed: {err[:120]}", "Re-review fix dispatch failed")
     with ws_state.lock():
         c = ws_state.load(key)
@@ -1815,6 +1829,9 @@ def _act_rereview(r, name, a, peers=()):
                                         **({"refresh": True} if a.get("retry_review") else {}))
         except Exception as e:  # noqa: BLE001 - fail closed on any audit error
             verdict = {"ok": False, "failed": [], "error": f"{type(e).__name__}: {e}"}
+    if verdict.get("closed"):
+        _resolve_rereview_ping(key, "PR/MR already merged or closed")
+        return [f"left {name}: already merged or closed"]
     if verdict.get("ok") and not verdict.get("unverified"):
         detail = audit.summary(verdict)
         with ws_state.lock():
@@ -2129,7 +2146,7 @@ def _priority_blocked(r, card, generation, records, at_capacity):
                   and not why.startswith("Checking published changes")
                   and not why.endswith("diff re-review waits for the workspace to resume")
                   and not (mr.get("sha") and card.get("steward_reviewed_sha") == mr.get("sha")
-                           and not card.get("rereview_hold") and not why.startswith("Publication blocked")))
+                           and not card.get("rereview_hold") and not why.startswith("Publication ")))
     cached_wait = wait.get("state") in ("human", "approval") or audit_wait or why.startswith("Decision required")
     if nxt["owner"] != "working" and cached_wait and (wait.get("sha"), wait.get("step")) == (mr.get("sha"), nxt["step"]):
         return True
@@ -2202,27 +2219,21 @@ def _plan_pending_interrupted(r, card, pending):
     return {"do": "fork", "sig": s, "why": why, "pending_sig": pending["sig"], "verdict": verdict}
 
 
-def _fresh_verify_pass(r):
-    """True when a fresh verifier PASS verdict is already recorded for the current head SHA."""
-    mr = r.get("mr") or {}
-    v = mr.get("verify") or r.get("verify") or {}
-    sha = mr.get("sha") or ""
-    return bool(sha and v.get("verdict") == "pass" and not v.get("stale") and v.get("sha") == sha)
-
-
 def _before_nonagent(r, card, nxt, records):
     """A stopped builder can leave commits while the old published head moves through CI to merge."""
     if nxt["owner"] not in ("ci", "greenlight") or nxt["step"] not in ("ci_green", "ready", "merge", "verified"):
         return None, records
-    if (r.get("agent") or {}).get("state") == "working":
-        if nxt["step"] == "ready" and _fresh_verify_pass(r):
-            return None, records
+    working = (r.get("agent") or {}).get("state") == "working"
+    ready_verified = working and nxt["step"] == "ready" and greenlight._pass_verdict_in_session(r)
+    if working and not ready_verified:
         return {"do": "skip", "why": "Agent is still working"}, records
     if records is None:
         records = ws_state.decision_records()
     if _agent_waits(r) or parked(r, {r["card"]: card}, records) or open_question(r):
         return waiting_publish(r, card, parked_row=True) or {"do": "skip", "why": "Waiting for your answer", "state": "human"}, records
     recovery = _recover_local(r, card)
+    if recovery and working:
+        return {"do": "skip", "why": "Agent is still working"}, records
     if recovery and recovery["do"] == "dispatch" and r.get("_deferred"):
         return {"do": "skip", "why": r["_deferred"]}, records
     return recovery, records
@@ -2699,12 +2710,12 @@ def _guard_steward_merge(r, sha):
     return None
 
 
-def _check_matching_peers(matching, by_id, *, merging, readying, goal_msg, check_holds=False):
+def _check_matching_peers(matching, by_id, *, merging, readying, goal_msg, check_holds=False, allow_ready_id=None):
     for peer in matching:
         fresh = by_id.get(peer["id"])
         if _workspace_changed(peer, fresh):
             return goal_msg
-        if merge_agent_blocks(fresh, peer):
+        if merge_agent_blocks(fresh, peer, allow_verified_ready=bool(allow_ready_id and peer["id"] == allow_ready_id)):
             return "an agent started on a linked workspace"
         if check_holds and merging and held(peer, fresh.get("comment") or ""):
             return "a linked workspace says hold now"
@@ -2762,6 +2773,7 @@ def _check_newly_linked_rows(r, rows, known_ids, repo_id, projects_by_repo, *,
 
 def _guard_initial_linked_peers(r, live, snapshot, peers, *, merging, readying):
     matching = [r, *_linked_peers(r, peers)]
+    allow_ready_id = r["id"] if readying and not merging else None
     for peer in matching:
         try:
             fresh = live_worktree(peer, snapshot)
@@ -2769,7 +2781,7 @@ def _guard_initial_linked_peers(r, live, snapshot, peers, *, merging, readying):
             return None, None, f"couldn't re-read merge goal: {str(e)[:100]}"
         if fresh is None or branch_changed(peer, fresh) or link_changed(peer, fresh):
             return None, None, "a linked workspace changed since the scan"
-        if merge_agent_blocks(fresh, peer):
+        if merge_agent_blocks(fresh, peer, allow_verified_ready=bool(allow_ready_id and peer["id"] == allow_ready_id)):
             return None, None, "an agent is still working on a linked workspace"
         if (fresh.get("comment") or "").strip() != (peer.get("comment") or "").strip():
             return None, None, "a linked workspace goal changed since the scan"
@@ -2783,7 +2795,8 @@ def _guard_initial_linked_peers(r, live, snapshot, peers, *, merging, readying):
         return None, None, f"couldn't recheck linked workspaces: {str(e)[:100]}"
     by_id = {w.get("worktreeId"): w for w in fresh_rows}
     if err := _check_matching_peers(matching, by_id, merging=merging, readying=readying,
-                                    goal_msg="a linked workspace goal changed during final check"):
+                                    goal_msg="a linked workspace goal changed during final check",
+                                    allow_ready_id=allow_ready_id):
         return None, None, err
     projects_by_repo, err = _check_newly_linked_rows(
         r, fresh_rows, {p["id"] for p in matching}, live.get("repoId"), None,
@@ -2871,7 +2884,8 @@ def guard_merge(r, cmd, snapshot=None, peers=()):
             return None, f"couldn't recheck linked workspaces after forge read: {str(e)[:100]}"
         final_by_id = {w.get("worktreeId"): w for w in final_rows}
         if err := _check_matching_peers(matching, final_by_id, merging=merging, readying=readying,
-                                        goal_msg="a linked workspace goal changed during final check", check_holds=True):
+                                        goal_msg="a linked workspace goal changed during final check", check_holds=True,
+                                        allow_ready_id=r["id"] if readying and not merging else None):
             return None, err
         _, err = _check_newly_linked_rows(
             r, final_rows, {p["id"] for p in matching}, live.get("repoId"), projects_by_repo,
@@ -3440,13 +3454,22 @@ def chain_step(r, reason="step"):
 
 def _wake_after_microtick(workspace, merged_now, rows, peers, acts, cards):
     if not workspace or merged_now:
-        return
+        return []
     dispatched_ids = {a["id"] for a in acts if a["do"] == "dispatch"}
     row_ids = {r.get("id") for r in rows}
     other_peers = [p for p in peers if p.get("id") not in row_ids]
+    if not other_peers:
+        return []
+    fresh_cards = {k: (ws_state.load(k) if ws_state.path(k).exists() else v) for k, v in (cards or {}).items()}
+    still_deferred, _ = _deferrals([dict(p) for p in peers], fresh_cards)
+    unblocked = [p for p in other_peers if not still_deferred.get(p.get("id"))]
+    if not unblocked:
+        return []
+    woke = []
     for r in rows:
-        if (r.get("next") or {}).get("owner") != "working" and r.get("id") not in dispatched_ids:
-            _wake_deferred_siblings(r, other_peers, only_waiting=True, cards=cards)
+        if (r.get("next") or {}).get("owner") != "working" and r.get("id") not in dispatched_ids and not r.get("_deferred"):
+            woke.extend(_wake_deferred_siblings(r, unblocked, only_waiting=True, cards=fresh_cards))
+    return woke
 
 
 def _wake_deferred_siblings(r, peers, *, only_waiting=False, cards=None):
@@ -4199,9 +4222,7 @@ def _wait_state(r, a):
     if a.get("ask_review") or (str(a.get("why")).startswith("diff re-review")
                                and a.get("why") != "diff re-review waits for the workspace to resume"):
         return "audit", "Audit blocked · " + (a.get("why") or "Review the findings")
-    if a.get("do") == "rereview":
-        if nxt["owner"] == "ci":
-            return ("ci", "Waiting on CI · " + nxt["action"]) if nxt["step"] == "ci_green" else ("other", nxt["action"])
+    if a.get("do") == "rereview" and nxt["owner"] != "ci":
         return "audit", "Checking published changes · Awaiting the audit"
     if a.get("do") == "ci_hold":
         return "ci", "CI outage · " + a["why"]

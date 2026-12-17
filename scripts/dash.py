@@ -4538,9 +4538,9 @@ def _toggle_fullsend(op, arg, key, row):
     if op == "on" and not path:  # never pre-authorise a name: a workspace made later under it would inherit the merge
         return {"ok": False, "error": f"{arg}: no such workspace in the last scan"}
     if op == "on":
-        mr_state = (row.get("mr") or {}).get("state")
-        step = (row.get("next") or {}).get("step")
-        if mr_state in ("merged", "closed") or step == "done":
+        mr_state = str((row.get("mr") or {}).get("state") or "").strip().lower()
+        nxt = row.get("next") or {}
+        if mr_state in ("merged", "closed") or nxt.get("step") == "done" or nxt.get("owner") == "done":
             why = f"MR is already {mr_state}" if mr_state in ("merged", "closed") else "workspace is already done"
             return {"ok": False, "error": f"{name}: {why}"}
         entry, _ = fullsend.set_member(path, name, key, True, wid=row.get("id") or "",
