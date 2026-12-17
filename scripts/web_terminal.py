@@ -32,10 +32,10 @@ Stdlib only.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import hmac
 import html
-import http.cookies
 import http.server
 import ipaddress
 import json
@@ -80,6 +80,7 @@ COOKIE_NAME = "gl_wt"
 COOKIE_PURPOSE = b"greenlight-web-terminal-cookie-v1"
 RATE_WINDOW_SECS = 60.0
 RATE_MAX_FAILS = 10
+_TREES_LOCK = threading.Lock()
 
 TAILSCALE_V4 = ipaddress.ip_network("100.64.0.0/10")
 TAILSCALE_V6 = ipaddress.ip_network("fd7a:115c:a1e0::/48")
@@ -236,32 +237,39 @@ def valid_socket(name: str) -> str:
 
 
 def load_token() -> tuple[bytes | None, str]:
-    """Return (token_bytes, reason). Rejects symlinks, weak permissions, and short tokens."""
+    """Return (token_bytes, reason). Rejects symlinks, weak permissions, non-UTF-8, and short tokens."""
     env_tok = os.environ.get(TOKEN_ENV, "").strip()
     if env_tok:
         if len(env_tok) < MIN_TOKEN_LEN:
             return None, "token_too_short"
-        return env_tok.encode("utf-8"), "env"
+        return env_tok.encode(), "env"
     p = token_path()
-    if p.is_symlink():
-        return None, "token_symlink"
     try:
-        st = p.stat()
+        fd = os.open(str(p), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
     except FileNotFoundError:
         return None, "missing"
+    except OSError as exc:
+        if p.is_symlink() or exc.errno == getattr(os, "ELOOP", 40):
+            return None, "token_symlink"
+        return None, "unreadable"
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None, "not_file"
+        if stat.S_IMODE(st.st_mode) & 0o077:
+            return None, "insecure_perms"
+        data = os.read(fd, 4096)
     except OSError:
         return None, "unreadable"
-    if not stat.S_ISREG(st.st_mode):
-        return None, "not_file"
-    if stat.S_IMODE(st.st_mode) & 0o077:
-        return None, "insecure_perms"
+    finally:
+        os.close(fd)
     try:
-        raw = p.read_text(encoding="utf-8").strip()
-    except OSError:
+        raw = data.decode("utf-8").strip()
+    except UnicodeDecodeError:
         return None, "unreadable"
     if len(raw) < MIN_TOKEN_LEN:
         return None, "token_too_short"
-    return raw.encode("utf-8"), "file"
+    return raw.encode(), "file"
 
 
 def init_token(*, rotate: bool = False) -> tuple[Path, bool]:
@@ -270,18 +278,32 @@ def init_token(*, rotate: bool = False) -> tuple[Path, bool]:
     if p.is_symlink():
         raise ValueError(f"refusing symlink token path: {p}")
     p.parent.mkdir(parents=True, exist_ok=True)
-    if p.exists() and not rotate:
-        os.chmod(p, 0o600)
-        return p, False
+    if p.exists():
+        st = p.lstat()
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"refusing non-regular token path: {p}")
+        if not rotate:
+            os.chmod(p, 0o600)
+            return p, False
     tok = secrets.token_urlsafe(32)
-    tmp = p.with_name(f".{p.name}.{os.getpid()}.tmp")
-    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    tmp = p.with_name(f".{p.name}.{os.getpid()}.{secrets.token_hex(8)}.tmp")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(tmp), flags, 0o600)
     try:
-        os.write(fd, (tok + "\n").encode("utf-8"))
+        os.write(fd, (tok + "\n").encode())
         os.fchmod(fd, 0o600)
-    finally:
+    except BaseException:
         os.close(fd)
-    os.replace(tmp, p)
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        raise
+    os.close(fd)
+    try:
+        os.replace(tmp, p)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        raise
     return p, True
 
 
@@ -313,6 +335,22 @@ def verify_cookie(cookie_val: str, token: bytes, *, now: float | None = None) ->
     return hmac.compare_digest(sig, want)
 
 
+def _iter_cookie_values(headers: Any, name: str) -> list[str]:
+    raw_list: list[str]
+    if hasattr(headers, "get_all"):
+        raw_list = [str(v) for v in (headers.get_all("Cookie") or ()) if v]
+    else:
+        single = headers.get("Cookie") or ""
+        raw_list = [str(single)] if single else []
+    vals: list[str] = []
+    for header in raw_list:
+        for chunk in header.split(";"):
+            k, sep, v = chunk.partition("=")
+            if sep and k.strip() == name:
+                vals.append(v.strip().strip('"'))
+    return vals
+
+
 def verify_auth(headers: Any, token: bytes | None, *, require_auth: bool, now: float | None = None) -> bool:
     if not require_auth:
         return True
@@ -320,20 +358,10 @@ def verify_auth(headers: Any, token: bytes | None, *, require_auth: bool, now: f
         return False
     auth = (headers.get("Authorization") or "").strip()
     if auth.lower().startswith("bearer "):
-        cand = auth[7:].strip().encode("utf-8")
+        cand = auth[7:].strip().encode()
         if cand and hmac.compare_digest(cand, token):
             return True
-    raw_cookie = headers.get("Cookie") or ""
-    if raw_cookie:
-        jar: http.cookies.SimpleCookie = http.cookies.SimpleCookie()
-        try:
-            jar.load(raw_cookie)
-        except http.cookies.CookieError:
-            return False
-        morsel = jar.get(COOKIE_NAME)
-        if morsel is not None and verify_cookie(morsel.value, token, now=now):
-            return True
-    return False
+    return any(verify_cookie(val, token, now=now) for val in _iter_cookie_values(headers, COOKIE_NAME))
 
 
 def _extract_host(host_header: str) -> str:
@@ -428,31 +456,32 @@ def _run_tmux_ro(socket_name: str, args: list[str], timeout: float = 5.0) -> tup
 
 def list_live_sessions(socket_name: str) -> list[dict[str, Any]]:
     """List active tmux sessions on Greenlight's socket (first pane per session, excluding gl-warm-*)."""
+    # Put #{pane_title} last so split(SEP, 8) preserves titles even if they contain a literal tab.
     fmt = SEP.join((
         "#{session_name}",
         "#{pane_id}",
         "#{pane_current_path}",
-        "#{pane_title}",
         "#{pane_current_command}",
         "#{window_activity}",
         "#{session_created}",
         "#{pane_width}",
         "#{pane_height}",
+        "#{pane_title}",
     ))
     rc, out, _ = _run_tmux_ro(socket_name, ["list-panes", "-a", "-F", fmt])
     if rc != 0 or not out:
         return []
+    host_name = socket.gethostname()
     seen: set[str] = set()
     sessions: list[dict[str, Any]] = []
     for line in out.splitlines():
-        parts = line.split(SEP)
+        parts = line.split(SEP, 8)
         if len(parts) != 9:
             continue
-        sess, pane_id, cwd, title, cmd, at_s, created_s, cols_s, rows_s = parts
+        sess, pane_id, cwd, cmd, at_s, created_s, cols_s, rows_s, title = parts
         if not valid_session(sess) or sess in seen:
             continue
         seen.add(sess)
-        host_name = socket.gethostname()
         clean_title = "" if title.strip() == host_name else title
         sessions.append({
             "session": sess,
@@ -489,15 +518,15 @@ def capture_session(socket_name: str, session: str, scrollback: int = DEFAULT_SC
     rc, out, _ = _run_tmux_ro(socket_name, ["capture-pane", "-p", "-e", "-J", "-S", f"-{limit}", "-t", target])
     if rc != 0:
         return None
-    meta_fmt = SEP.join(("#{pane_width}", "#{pane_height}", "#{pane_title}", "#{pane_current_command}", "#{pane_current_path}"))
+    meta_fmt = SEP.join(("#{pane_width}", "#{pane_height}", "#{pane_current_command}", "#{pane_current_path}", "#{pane_title}"))
     mrc, mout, _ = _run_tmux_ro(socket_name, ["display-message", "-p", "-t", target, meta_fmt])
     cols, rows, title, cmd, cwd = 80, 24, "", "", ""
     if mrc == 0 and mout:
-        mp = mout.rstrip("\n").split(SEP)
+        mp = mout.rstrip("\n").split(SEP, 4)
         if len(mp) == 5:
             cols = int(mp[0]) if mp[0].isdigit() else 80
             rows = int(mp[1]) if mp[1].isdigit() else 24
-            title, cmd, cwd = mp[2], mp[3], mp[4]
+            cmd, cwd, title = mp[2], mp[3], mp[4]
     ansi = format_capture_ansi(out)
     digest = hashlib.blake2b(
         f"{cols}x{rows}|{title}|{cmd}\n{ansi}".encode("utf-8", errors="replace"),
@@ -558,21 +587,24 @@ def match_workspace(cwd: str, session: str, trees: list[dict[str, Any]]) -> str:
 
 def build_state_payload(socket_name: str, *, include_trees: bool = True) -> dict[str, Any]:
     """Build the read-only `/api/state` JSON payload combining workspaces and active tmux sessions."""
-    workspaces: dict[str, Any] = {"trees": [], "listOk": True, "panes": {}, "ts": int(time.time())}
+    workspaces: dict[str, Any] = {"trees": [], "listOk": False, "panes": {}, "ts": int(time.time())}
     if include_trees:
         try:
             import dash  # noqa: PLC0415
 
-            prev_sock = ade_basement.TMUX_SOCKET
-            ade_basement.TMUX_SOCKET = socket_name
-            try:
-                tp = dash.trees_payload()
-                if isinstance(tp, dict):
-                    workspaces = tp
-            finally:
-                ade_basement.TMUX_SOCKET = prev_sock
+            with _TREES_LOCK:
+                prev_sock = ade_basement.TMUX_SOCKET
+                ade_basement.TMUX_SOCKET = socket_name
+                try:
+                    tp = dash.trees_payload()
+                finally:
+                    ade_basement.TMUX_SOCKET = prev_sock
+            if isinstance(tp, dict):
+                workspaces = {k: v for k, v in tp.items() if k != "pane_events"}
         except Exception as exc:  # noqa: BLE001
             diag.event("web_terminal", op="state", outcome="trees_fallback", **diag.failure(exc))
+    else:
+        workspaces["listOk"] = True
     raw_trees = workspaces.get("trees")
     trees: list[dict[str, Any]] = [w for w in raw_trees if isinstance(w, dict)] if isinstance(raw_trees, list) else []
     raw_panes = workspaces.get("panes")
@@ -727,6 +759,8 @@ class WebTerminalHandler(http.server.BaseHTTPRequestHandler):
         self.send_response(code)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
+        if self.close_connection:
+            self.send_header("Connection", "close")
         self._send_security_headers(csp=csp)
         for k, v in extra_headers or ():
             self.send_header(k, v)
@@ -734,23 +768,34 @@ class WebTerminalHandler(http.server.BaseHTTPRequestHandler):
         if not head_only:
             self.wfile.write(body)
 
-    def _send_json(self, code: int, obj: dict[str, Any], *, head_only: bool = False) -> None:
-        body = json.dumps(obj, separators=(",", ":")).encode("utf-8")
-        self._send_bytes(code, body, "application/json; charset=utf-8", head_only=head_only)
+    def _send_json(
+        self,
+        code: int,
+        obj: dict[str, Any],
+        *,
+        head_only: bool = False,
+        extra_headers: list[tuple[str, str]] | None = None,
+    ) -> None:
+        body = json.dumps(obj, separators=(",", ":")).encode()
+        self._send_bytes(code, body, "application/json; charset=utf-8", extra_headers=extra_headers, head_only=head_only)
 
     def _redirect(self, location: str, *, extra_headers: list[tuple[str, str]] | None = None) -> None:
         self.send_response(303)
         self.send_header("Location", location)
         self.send_header("Content-Length", "0")
+        if self.close_connection:
+            self.send_header("Connection", "close")
         self._send_security_headers()
         for k, v in extra_headers or ():
             self.send_header(k, v)
         self.end_headers()
 
-    def _guard_request(self) -> bool:
+    def _guard_request(self, *, head_only: bool = False, close_on_fail: bool = False) -> bool:
         if not is_allowed_peer(self._peer_ip(), allow_private_lan=self.server.allow_private_lan):
+            if close_on_fail:
+                self.close_connection = True
             diag.event("web_terminal", op="guard", outcome="peer_denied", status="403")
-            self._send_json(403, {"error": "forbidden_peer"})
+            self._send_json(403, {"error": "forbidden_peer"}, head_only=head_only)
             return False
         if not is_allowed_host(
             self.headers.get("Host") or "",
@@ -758,8 +803,10 @@ class WebTerminalHandler(http.server.BaseHTTPRequestHandler):
             allow_private_lan=self.server.allow_private_lan,
             allowed_hosts=self.server.allowed_hosts,
         ):
+            if close_on_fail:
+                self.close_connection = True
             diag.event("web_terminal", op="guard", outcome="host_denied", status="403")
-            self._send_json(403, {"error": "forbidden_host"})
+            self._send_json(403, {"error": "forbidden_host"}, head_only=head_only)
             return False
         return True
 
@@ -770,11 +817,11 @@ class WebTerminalHandler(http.server.BaseHTTPRequestHandler):
         secure = "; Secure" if self._is_https() else ""
         return ("Set-Cookie", f"{COOKIE_NAME}={value}; HttpOnly; SameSite=Strict; Path=/; Max-Age={max_age}{secure}")
 
-    def _require_auth_or_reject(self, *, is_api: bool) -> bool:
+    def _require_auth_or_reject(self, *, is_api: bool, head_only: bool = False) -> bool:
         if self._authed():
             return True
         if is_api:
-            self._send_json(401, {"error": "unauthorized"})
+            self._send_json(401, {"error": "unauthorized"}, head_only=head_only)
         else:
             self._redirect("/login")
         return False
@@ -857,23 +904,26 @@ class WebTerminalHandler(http.server.BaseHTTPRequestHandler):
 
     def _handle_api_get(self, path: str, qs: dict[str, list[str]], *, head_only: bool) -> bool:
         if path == "/api/state":
-            if self._require_auth_or_reject(is_api=True):
+            if self._require_auth_or_reject(is_api=True, head_only=head_only):
                 refresh = qs.get("refresh", ["0"])[0] == "1"
                 with diag.span("web_terminal", op="state"):
                     data = self.server.get_state(refresh=refresh)
                 self._send_json(200, data, head_only=head_only)
             return True
         if path.startswith("/api/capture/"):
-            if self._require_auth_or_reject(is_api=True):
+            if self._require_auth_or_reject(is_api=True, head_only=head_only):
                 self._serve_capture(urllib.parse.unquote(path[len("/api/capture/"):]), head_only=head_only)
             return True
         if path.startswith("/api/history/"):
-            if self._require_auth_or_reject(is_api=True):
+            if self._require_auth_or_reject(is_api=True, head_only=head_only):
                 self._serve_history(urllib.parse.unquote(path[len("/api/history/"):]), head_only=head_only)
             return True
-        if path.startswith("/api/stream/") and not head_only:
-            if self._require_auth_or_reject(is_api=True):
-                self._handle_stream(urllib.parse.unquote(path[len("/api/stream/"):]))
+        if path.startswith("/api/stream/"):
+            if self._require_auth_or_reject(is_api=True, head_only=head_only):
+                if head_only:
+                    self._send_json(405, {"error": "method_not_allowed"}, head_only=True, extra_headers=[("Allow", "GET")])
+                else:
+                    self._handle_stream(urllib.parse.unquote(path[len("/api/stream/"):]))
             return True
         return False
 
@@ -898,7 +948,7 @@ class WebTerminalHandler(http.server.BaseHTTPRequestHandler):
         self._send_json(200, {"session": sess, "text": hist}, head_only=head_only)
 
     def _handle_get(self, *, head_only: bool = False) -> None:
-        if not self._guard_request():
+        if not self._guard_request(head_only=head_only):
             return
         parsed = urllib.parse.urlsplit(self.path)
         path = parsed.path
@@ -912,11 +962,11 @@ class WebTerminalHandler(http.server.BaseHTTPRequestHandler):
                 self._send_bytes(200, render_login_page(), "text/html; charset=utf-8", csp=LOGIN_CSP, head_only=head_only)
             return
         if path in ("/", "/terminal.html"):
-            if self._require_auth_or_reject(is_api=False):
+            if self._require_auth_or_reject(is_api=False, head_only=head_only):
                 self._serve_file("app/terminal.html", "text/html; charset=utf-8", csp=TERMINAL_CSP, head_only=head_only)
             return
         if path == "/ghostty-web.js":
-            if self._require_auth_or_reject(is_api=True):
+            if self._require_auth_or_reject(is_api=True, head_only=head_only):
                 self._serve_file("app/vendor/ghostty-web.js", "application/javascript; charset=utf-8", head_only=head_only)
             return
         if path.startswith("/api/") and self._handle_api_get(path, urllib.parse.parse_qs(parsed.query), head_only=head_only):
@@ -926,6 +976,7 @@ class WebTerminalHandler(http.server.BaseHTTPRequestHandler):
     def _read_post_body(self) -> tuple[int, bytes]:
         raw_len = (self.headers.get("Content-Length") or "").strip()
         if not raw_len or not (raw_len.isascii() and raw_len.isdigit()):
+            self.close_connection = True
             return 411, b""
         n = int(raw_len)
         if n > MAX_LOGIN_BODY:
@@ -936,7 +987,10 @@ class WebTerminalHandler(http.server.BaseHTTPRequestHandler):
         except OSError:
             self.close_connection = True
             return 400, b""
-        return (200, body) if len(body) == n else (400, b"")
+        if len(body) != n:
+            self.close_connection = True
+            return 400, b""
+        return 200, body
 
     def _same_origin_post(self) -> bool:
         sfs = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
@@ -945,12 +999,19 @@ class WebTerminalHandler(http.server.BaseHTTPRequestHandler):
         origin = (self.headers.get("Origin") or "").strip()
         if not origin:
             return True
-        parsed = urllib.parse.urlsplit(origin)
+        try:
+            parsed = urllib.parse.urlsplit(origin)
+            origin_port = parsed.port
+        except ValueError:
+            return False
+        if parsed.scheme not in ("http", "https"):
+            return False
         raw_host = (self.headers.get("Host") or "").strip()
         host = _extract_host(raw_host)
         if not (parsed.hostname and host and parsed.hostname.lower() == host):
             return False
-        origin_port = parsed.port
+        default_port = 443 if parsed.scheme == "https" else 80
+        eff_origin_port = origin_port if origin_port is not None else default_port
         host_port: int | None = None
         if raw_host.startswith("["):
             rest = raw_host.split("]", 1)[1]
@@ -960,18 +1021,21 @@ class WebTerminalHandler(http.server.BaseHTTPRequestHandler):
             p_str = raw_host.rsplit(":", 1)[1]
             if p_str.isdigit():
                 host_port = int(p_str)
-        return origin_port == host_port
+        eff_host_port = host_port if host_port is not None else (443 if self._is_https() else default_port)
+        return eff_origin_port == eff_host_port
 
     def _handle_login(self) -> None:
         if not self._same_origin_post():
+            self.close_connection = True
             self._send_json(403, {"error": "cross_origin"})
             return
         peer = self._peer_ip()
         if self.server.rate_limiter.blocked(peer):
+            self.close_connection = True
             diag.event("web_terminal", op="login", outcome="rate_limited", status="429")
             self._send_bytes(
                 429,
-                json.dumps({"error": "rate_limited"}).encode("utf-8"),
+                json.dumps({"error": "rate_limited"}).encode(),
                 "application/json; charset=utf-8",
                 extra_headers=[("Retry-After", str(int(RATE_WINDOW_SECS)))],
             )
@@ -994,7 +1058,7 @@ class WebTerminalHandler(http.server.BaseHTTPRequestHandler):
             form = urllib.parse.parse_qs(body.decode("utf-8", errors="replace"), keep_blank_values=True)
             cand = (form.get("token") or [""])[0].strip()
         tok = self.server.token
-        if not tok or not cand or not hmac.compare_digest(cand.encode("utf-8"), tok):
+        if not tok or not cand or not hmac.compare_digest(cand.encode(), tok):
             self.server.rate_limiter.record_failure(peer)
             diag.event("web_terminal", op="login", outcome="rejected", status="401")
             if want_json:
@@ -1017,6 +1081,7 @@ class WebTerminalHandler(http.server.BaseHTTPRequestHandler):
             self._redirect("/", extra_headers=hdr)
 
     def _handle_logout(self) -> None:
+        self.close_connection = True
         if not self._same_origin_post():
             self._send_json(403, {"error": "cross_origin"})
             return
@@ -1035,10 +1100,10 @@ class WebTerminalHandler(http.server.BaseHTTPRequestHandler):
 
     def _reject_read_only(self) -> None:
         self.close_connection = True
-        self._send_json(405, {"error": "read_only"})
+        self._send_json(405, {"error": "read_only"}, extra_headers=[("Allow", "GET, HEAD")])
 
     def do_POST(self) -> None:  # noqa: N802
-        if not self._guard_request():
+        if not self._guard_request(close_on_fail=True):
             return
         path = urllib.parse.urlsplit(self.path).path
         if path == "/auth/login":
@@ -1050,13 +1115,29 @@ class WebTerminalHandler(http.server.BaseHTTPRequestHandler):
         self._reject_read_only()
 
     def do_PUT(self) -> None:  # noqa: N802
+        if not self._guard_request(close_on_fail=True):
+            return
         self._reject_read_only()
 
     def do_DELETE(self) -> None:  # noqa: N802
+        if not self._guard_request(close_on_fail=True):
+            return
         self._reject_read_only()
 
     def do_PATCH(self) -> None:  # noqa: N802
+        if not self._guard_request(close_on_fail=True):
+            return
         self._reject_read_only()
+
+
+def _parse_int_setting(val: Any, name: str, default: int) -> int:
+    raw = default if val is None else val
+    if isinstance(raw, bool):
+        raise ValueError(f"{name} must be an integer (got bool)")
+    try:
+        return int(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be an integer (got {raw!r})") from exc
 
 
 def resolve_server_settings(
@@ -1072,8 +1153,7 @@ def resolve_server_settings(
     allow_lan = cfg.get("allow_private_lan") is True
     raw_bind = bind_override if bind_override is not None else str(cfg.get("bind") or DEFAULT_BIND)
     bind_addr, zone = validate_bind(raw_bind, allow_private_lan=allow_lan)
-    port_raw = port_override if port_override is not None else cfg.get("port", DEFAULT_PORT)
-    port = int(port_raw)
+    port = _parse_int_setting(port_override if port_override is not None else cfg.get("port"), "port", DEFAULT_PORT)
     if port != 0 and not (1024 <= port <= 65535):
         raise ValueError(f"port must be between 1024 and 65535 (got {port})")
     req_auth = cfg.get("require_auth", True) is not False
@@ -1088,9 +1168,13 @@ def resolve_server_settings(
     sock = valid_socket(socket_override or os.environ.get("GREENLIGHT_TMUX_SOCKET") or "greenlight")
     allowed_hosts_raw = cfg.get("allowed_hosts")
     allowed_hosts = tuple(str(h).strip() for h in allowed_hosts_raw if isinstance(h, str) and h.strip()) if isinstance(allowed_hosts_raw, list) else ()
-    ttl = int(cfg.get("session_ttl_secs", DEFAULT_TTL))
-    poll_ms = int(poll_ms_override if poll_ms_override is not None else cfg.get("poll_ms", DEFAULT_POLL_MS))
-    scrollback = int(scrollback_override if scrollback_override is not None else cfg.get("scrollback_lines", DEFAULT_SCROLLBACK))
+    ttl = _parse_int_setting(cfg.get("session_ttl_secs"), "session_ttl_secs", DEFAULT_TTL)
+    poll_ms = _parse_int_setting(poll_ms_override if poll_ms_override is not None else cfg.get("poll_ms"), "poll_ms", DEFAULT_POLL_MS)
+    scrollback = _parse_int_setting(
+        scrollback_override if scrollback_override is not None else cfg.get("scrollback_lines"),
+        "scrollback_lines",
+        DEFAULT_SCROLLBACK,
+    )
     return {
         "bind": bind_addr,
         "zone": zone,
@@ -1112,35 +1196,50 @@ def check_status(cfg: dict[str, Any]) -> dict[str, Any]:
     enabled = cfg.get("enabled") is True
     allow_lan = cfg.get("allow_private_lan") is True
     raw_bind = str(cfg.get("bind") or DEFAULT_BIND)
-    bind_ok = True
-    bind_addr = ""
-    zone = ""
-    bind_err = ""
-    try:
-        bind_addr, zone = validate_bind(raw_bind, allow_private_lan=allow_lan)
-    except ValueError as exc:
-        bind_ok = False
-        bind_err = str(exc)
-    tok, tok_src = load_token()
-    req_auth = cfg.get("require_auth", True) is not False or (bind_ok and zone != "loopback")
     sock = os.environ.get("GREENLIGHT_TMUX_SOCKET") or "greenlight"
+    tok, tok_src = load_token()
     tmux_path = bins.find("tmux")
-    sessions = list_live_sessions(sock) if tmux_path and SOCKET_RE.fullmatch(sock) else []
-    ready = enabled and bind_ok and (not req_auth or tok is not None)
+    try:
+        opts = resolve_server_settings(cfg)
+    except ValueError as exc:
+        err = str(exc)
+        bind_ok, bind_addr, zone = True, raw_bind, "invalid"
+        try:
+            bind_addr, zone = validate_bind(raw_bind, allow_private_lan=allow_lan)
+        except ValueError:
+            bind_ok = False
+        req_auth = cfg.get("require_auth", True) is not False or (bind_ok and zone != "loopback")
+        return {
+            "enabled": enabled,
+            "ready": False,
+            "bind": bind_addr,
+            "zone": zone,
+            "bind_ok": bind_ok,
+            "config_error": err,
+            "port": cfg.get("port", DEFAULT_PORT),
+            "allow_private_lan": allow_lan,
+            "require_auth": req_auth,
+            "token_configured": tok is not None,
+            "token_source": tok_src,
+            "tmux_available": bool(tmux_path),
+            "socket": sock,
+            "live_sessions": 0,
+            "read_only": True,
+        }
+    sessions = list_live_sessions(opts["socket"]) if tmux_path else []
     return {
         "enabled": enabled,
-        "ready": ready,
-        "bind": bind_addr or raw_bind,
-        "zone": zone or "invalid",
-        "bind_ok": bind_ok,
-        **({"bind_error": bind_err} if bind_err else {}),
-        "port": int(cfg.get("port", DEFAULT_PORT)),
+        "ready": enabled,
+        "bind": opts["bind"],
+        "zone": opts["zone"],
+        "bind_ok": True,
+        "port": opts["port"],
         "allow_private_lan": allow_lan,
-        "require_auth": req_auth,
+        "require_auth": opts["require_auth"],
         "token_configured": tok is not None,
         "token_source": tok_src,
         "tmux_available": bool(tmux_path),
-        "socket": sock,
+        "socket": opts["socket"],
         "live_sessions": len(sessions),
         "read_only": True,
     }
@@ -1177,7 +1276,16 @@ def main(argv: list[str] | None = None) -> int:
     cfg = load_config()
     if args.cmd == "check":
         st = check_status(cfg)
-        print(json.dumps(st, indent=2))
+        if args.json:
+            print(json.dumps(st, indent=2))
+        else:
+            status_word = "ready" if st["ready"] else "not ready"
+            err = f" ({st['config_error']})" if st.get("config_error") else ""
+            print(
+                f"web_terminal: {status_word} | enabled={st['enabled']} bind={st['bind']}:{st['port']} "
+                f"zone={st['zone']} auth={st['require_auth']} token={st['token_source']} "
+                f"tmux={st['tmux_available']} sessions={st['live_sessions']}{err}"
+            )
         return 0 if st["ready"] else 1
     if args.cmd == "serve":
         if cfg.get("enabled") is not True:

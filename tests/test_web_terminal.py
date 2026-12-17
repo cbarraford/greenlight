@@ -60,6 +60,34 @@ def test_validate_bind_guardrails() -> None:
             wt.validate_bind(bad, allow_private_lan=True)
 
 
+def test_validate_bind_tailscale_resolution(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(wt.bins, "find", lambda name: "/usr/bin/tailscale" if name == "tailscale" else None)
+
+    class _Res:
+        def __init__(self, rc: int, out: str) -> None:
+            self.returncode = rc
+            self.stdout = out
+
+    # IPv4 Tailscale address
+    monkeypatch.setattr(wt.subprocess, "run", lambda argv, **_kw: _Res(0, "100.77.88.99\n") if "-4" in argv else _Res(1, ""))
+    assert wt.validate_bind("tailscale") == ("100.77.88.99", "tailscale")
+
+    # IPv6 fallback when IPv4 fails
+    monkeypatch.setattr(wt.subprocess, "run", lambda argv, **_kw: _Res(1, "") if "-4" in argv else _Res(0, "fd7a:115c:a1e0::5\n"))
+    assert wt.validate_bind("tailscale") == ("fd7a:115c:a1e0::5", "tailscale")
+
+    # Non-tailscale IP refused
+    monkeypatch.setattr(wt.subprocess, "run", lambda _argv, **_kw: _Res(0, "8.8.8.8\n"))
+    with pytest.raises(ValueError, match="no active Tailscale IP"):
+        wt.validate_bind("tailscale")
+
+    # Missing CLI refused
+    monkeypatch.setattr(wt.bins, "find", lambda _name: None)
+    monkeypatch.setattr(wt.shutil, "which", lambda _name: None)
+    with pytest.raises(ValueError, match="tailscale CLI not found"):
+        wt.validate_bind("tailscale")
+
+
 def test_allowed_peer_and_host_guards() -> None:
     assert wt.is_allowed_peer("127.0.0.1")
     assert wt.is_allowed_peer("100.77.1.2")
@@ -121,6 +149,20 @@ def test_token_lifecycle_and_permissions(tmp_path: Path, monkeypatch: pytest.Mon
     with pytest.raises(ValueError, match="symlink"):
         wt.init_token()
 
+    # Invalid UTF-8 rejected cleanly as unreadable
+    path.unlink()
+    path.write_bytes(b"\xff\xfe\xfa\xfb" * 10)
+    os.chmod(path, 0o600)
+    assert wt.load_token() == (None, "unreadable")
+    path.unlink()
+
+    # Non-regular file (directory) rejected by init_token & load_token
+    path.mkdir()
+    assert wt.load_token() == (None, "not_file")
+    with pytest.raises(ValueError, match="non-regular"):
+        wt.init_token(rotate=False)
+    path.rmdir()
+
     # Env override works and validates length
     monkeypatch.setenv(wt.TOKEN_ENV, "short")
     assert wt.load_token() == (None, "token_too_short")
@@ -141,6 +183,17 @@ def test_cookie_and_auth_verification() -> None:
     assert wt.verify_auth({"Authorization": f"Bearer {VALID_TOKEN}"}, tok, require_auth=True)
     assert not wt.verify_auth({"Authorization": "Bearer wrong"}, tok, require_auth=True)
     assert wt.verify_auth({"Cookie": f"{wt.COOKIE_NAME}={cookie}"}, tok, require_auth=True, now=now + 10)
+    # Non-RFC2109 sibling cookies and multi-Cookie headers still authenticate cleanly
+    assert wt.verify_auth({"Cookie": f"bad[key]=1; bad@x=2; {wt.COOKIE_NAME}={cookie}"}, tok, require_auth=True, now=now + 10)
+
+    class _MultiHdrs:
+        def get(self, _k: str, d: str = "") -> str:
+            return d
+
+        def get_all(self, k: str) -> list[str]:
+            return ["other=1", f"{wt.COOKIE_NAME}={cookie}"] if k == "Cookie" else []
+
+    assert wt.verify_auth(_MultiHdrs(), tok, require_auth=True, now=now + 10)
     assert not wt.verify_auth({}, tok, require_auth=True)
     assert wt.verify_auth({}, None, require_auth=False)
 
@@ -213,7 +266,7 @@ def test_cli_opt_in_and_check(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, c
     out = json.loads(capsys.readouterr().out)
     assert out["enabled"] is False and out["ready"] is False and out["token_configured"] is False
 
-    # init-token + enable in config -> check reports ready
+    # init-token + enable in config -> check reports ready (both JSON and human output)
     assert wt.main(["init-token"]) == 0
     _ = capsys.readouterr()
     (tmp_path / "config.json").write_text(json.dumps({"web_terminal": {"enabled": True}}), encoding="utf-8")
@@ -221,6 +274,16 @@ def test_cli_opt_in_and_check(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, c
     out2 = json.loads(capsys.readouterr().out)
     assert out2["enabled"] is True and out2["ready"] is True and out2["token_configured"] is True
     assert VALID_TOKEN not in json.dumps(out2)
+    assert wt.main(["check"]) == 0
+    assert "web_terminal: ready" in capsys.readouterr().out
+
+    # check_status rejects port 80 and non-integer port (matching resolve_server_settings)
+    st_low = wt.check_status({"enabled": True, "port": 80})
+    assert st_low["ready"] is False and "port" in st_low["config_error"]
+    st_bad = wt.check_status({"enabled": True, "port": "not-a-port"})
+    assert st_bad["ready"] is False and "integer" in st_bad["config_error"]
+    st_bool = wt.check_status({"enabled": True, "port": True})
+    assert st_bool["ready"] is False and "integer" in st_bool["config_error"]
 
 
 # ---- Live HTTP + SSE + tmux integration test
@@ -256,7 +319,7 @@ def test_live_http_auth_capture_and_sse_stream(tmp_path: Path, monkeypatch: pyte
     try:
         subprocess.run(
             ["tmux", "-L", sock, "new-session", "-d", "-s", "mc-alpha", "-c", str(ws_dir), "-x", "110", "-y", "32",
-             "printf '\\033[32mALPHA_READY\\033[0m\\n'; sleep 0.9; printf 'ALPHA_LIVE_UPDATE\\n'; sleep 30"],
+             "sh -c \"printf '\\033[32mALPHA_READY\\033[0m\\n'; cat\""],
             check=True,
         )
         subprocess.run(
@@ -305,10 +368,15 @@ def test_live_http_auth_capture_and_sse_stream(tmp_path: Path, monkeypatch: pyte
             assert _req(port, "GET", "/ghostty-web.js")[0] == 401
             assert _req(port, "GET", "/api/capture/mc-alpha")[0] == 401
 
-            # 4. Strictly read-only HTTP methods
+            # 4. Strictly read-only HTTP methods + HEAD error has empty body
             for meth, p in (("PUT", "/api/state"), ("DELETE", "/api/capture/mc-alpha"), ("PATCH", "/"), ("POST", "/api/in")):
-                code, _, body = _req(port, meth, p, body=b"{}")
+                code, hdrs, body = _req(port, meth, p, body=b"{}")
                 assert code == 405 and json.loads(body)["error"] == "read_only"
+                assert hdrs.get("allow") == "GET, HEAD" and hdrs.get("connection") == "close"
+            code, _, body = _req(port, "HEAD", "/api/state")
+            assert code == 401 and body == b""
+            code, _, body = _req(port, "HEAD", "/api/stream/mc-alpha")
+            assert code == 401 and body == b""
 
             # 5. Login failure + cookie login
             form_bad = urllib.parse.urlencode({"token": "wrong-token"}).encode("utf-8")
@@ -376,8 +444,11 @@ def test_live_http_auth_capture_and_sse_stream(tmp_path: Path, monkeypatch: pyte
             ev1, d1 = read_event()
             assert ev1 == "frame" and "ALPHA_READY" in str(d1.get("ansi"))
 
-            # Wait for live output update streamed as a second SSE frame
+            # Deterministically trigger live output after ev1 arrives
+            subprocess.run(["tmux", "-L", sock, "send-keys", "-t", "=mc-alpha:", "ALPHA_LIVE_UPDATE", "Enter"], check=True)
             ev2, d2 = read_event()
+            while ev2 == "frame" and "ALPHA_LIVE_UPDATE" not in str(d2.get("ansi")):
+                ev2, d2 = read_event()
             assert ev2 == "frame" and "ALPHA_LIVE_UPDATE" in str(d2.get("ansi"))
 
             # Verify viewing NEVER resized the tmux pane
@@ -430,6 +501,87 @@ def test_bearer_auth_and_rate_limit_http(tmp_path: Path, monkeypatch: pytest.Mon
         assert _req(port, "POST", "/auth/login", headers={"Content-Type": "application/json"}, body=bad)[0] == 401
         code, hdrs, body = _req(port, "POST", "/auth/login", headers={"Content-Type": "application/json"}, body=bad)
         assert code == 429 and "retry-after" in hdrs and json.loads(body)["error"] == "rate_limited"
+        assert hdrs.get("connection") == "close"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_same_origin_post_secure_cookie_body_limits_and_stream_cap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GREENLIGHT_HOME", str(tmp_path))
+    srv = wt.WebTerminalServer(
+        "127.0.0.1",
+        0,
+        socket_name=f"gl-wt-sec-{os.getpid()}",
+        token=VALID_TOKEN.encode(),
+        require_auth=True,
+        include_trees=False,
+    )
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        ok_body = json.dumps({"token": VALID_TOKEN}).encode()
+        # Cross-origin Origin rejected with 403 + Connection: close
+        code, hdrs, body = _req(
+            port, "POST", "/auth/login",
+            headers={"Content-Type": "application/json", "Origin": "https://evil.example"},
+            body=ok_body,
+        )
+        assert code == 403 and json.loads(body)["error"] == "cross_origin" and hdrs.get("connection") == "close"
+
+        # Cross-site Sec-Fetch-Site rejected
+        code, _, body = _req(
+            port, "POST", "/auth/login",
+            headers={"Content-Type": "application/json", "Sec-Fetch-Site": "cross-site"},
+            body=ok_body,
+        )
+        assert code == 403 and json.loads(body)["error"] == "cross_origin"
+
+        # Malformed Origin ports return 403 (never 500)
+        for bad_origin in ("http://127.0.0.1:99999", "http://127.0.0.1:abc", "http://[::1"):
+            code, _, body = _req(
+                port, "POST", "/auth/login",
+                headers={"Content-Type": "application/json", "Origin": bad_origin},
+                body=ok_body,
+            )
+            assert code == 403 and json.loads(body)["error"] == "cross_origin", bad_origin
+
+        # Default-port normalization + X-Forwarded-Proto: https sets Secure cookie
+        code, hdrs, _ = _req(
+            port, "POST", "/auth/login",
+            headers={
+                "Content-Type": "application/json",
+                "Host": "127.0.0.1:443",
+                "Origin": "https://127.0.0.1",
+                "X-Forwarded-Proto": "https",
+            },
+            body=ok_body,
+        )
+        assert code == 200 and "; Secure" in hdrs["set-cookie"]
+
+        # Body limits: missing Content-Length -> 411, oversized -> 413
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.putrequest("POST", "/auth/login")
+        conn.putheader("Content-Type", "application/json")
+        conn.endheaders()
+        r411 = conn.getresponse()
+        r411.read()
+        assert r411.status == 411 and r411.getheader("Connection") == "close"
+        conn.close()
+
+        big = b"x" * (wt.MAX_LOGIN_BODY + 16)
+        code, hdrs, _ = _req(port, "POST", "/auth/login", headers={"Content-Type": "application/json"}, body=big)
+        assert code == 413 and hdrs.get("connection") == "close"
+
+        # MAX_STREAMS cap -> 503 too_many_streams
+        srv._stream_sem = threading.BoundedSemaphore(1)
+        assert srv._stream_sem.acquire(blocking=False)
+        try:
+            code, _, body = _req(port, "GET", "/api/stream/mc-any", headers={"Authorization": f"Bearer {VALID_TOKEN}"})
+            assert code == 503 and json.loads(body)["error"] == "too_many_streams"
+        finally:
+            srv._stream_sem.release()
     finally:
         srv.shutdown()
         srv.server_close()

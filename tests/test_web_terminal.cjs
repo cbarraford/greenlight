@@ -114,14 +114,14 @@ async function readTermBuffer(page) {
   let browser = null;
 
   try {
-    // Launch two live tmux sessions: one in demo-repo, one in tmp (host shell)
+    // Launch two live tmux sessions: one interactive `cat` in demo-repo (so any stray keystroke would echo), one in tmp
     execFileSync("tmux", [
       "-L", sock, "new-session", "-d", "-s", "mc-work1", "-c", repo, "-x", "120", "-y", "32",
-      "printf '\\033[32mWORK_SESSION_ALPHA\\033[0m\\nline two in work\\n'; sleep 60",
+      "seq -f 'scroll-line-%02g' 1 90; printf '\\033[32mWORK_SESSION_ALPHA\\033[0m\\n'; cat",
     ]);
     execFileSync("tmux", [
       "-L", sock, "new-session", "-d", "-s", "mc-shell2", "-c", tmp, "-x", "120", "-y", "32",
-      "printf '\\033[36mHOST_SHELL_BETA\\033[0m\\nsecond session ready\\n'; sleep 60",
+      "sh -c \"printf '\\033[36mHOST_SHELL_BETA\\033[0m\\nsecond session ready\\n'; cat\"",
     ]);
     await new Promise((r) => setTimeout(r, 350));
 
@@ -176,10 +176,19 @@ async function readTermBuffer(page) {
         { timeout: 8000 }
       );
 
-      // Typing keys in terminal must never mutate tmux or trigger errors
+      // Typing keys in terminal must never mutate the interactive tmux pane
       await page.click("#stage");
-      await page.keyboard.type("echo SHOULD_NOT_SEND\n");
+      await page.keyboard.type("SHOULD_NOT_SEND\n");
       await page.waitForTimeout(150);
+      const captured = execFileSync("tmux", ["-L", sock, "capture-pane", "-p", "-t", "=mc-work1:"], { encoding: "utf8" });
+      assert.ok(!captured.includes("SHOULD_NOT_SEND"), "read-only terminal leaked keystrokes into tmux!");
+
+      // Read-only tab context menu omits mutating actions (Close/Rename/Split)
+      await page.locator("#tabs .tab.on").click({ button: "right" });
+      await page.waitForSelector("#menu:not([hidden])");
+      const menuText = await page.textContent("#menu");
+      assert.ok(menuText.includes("Copy session name") && !menuText.includes("Close tab") && !menuText.includes("Rename"), `unexpected ro tab menu: ${menuText}`);
+      await page.keyboard.press("Escape");
 
       // Switch between both live sessions via sidebar
       const rows = page.locator("#tree .tm");
@@ -210,6 +219,10 @@ async function readTermBuffer(page) {
       await page.waitForSelector("#ro-empty:not([hidden])");
       const emptyTxt = await page.textContent("#ro-empty");
       assert.ok(emptyTxt.includes("No active terminal"), `unexpected empty state: ${emptyTxt}`);
+
+      // Re-selecting the already-active session hides #ro-empty and returns cleanly to the terminal
+      await page.locator("#tree .tm.on").click();
+      await page.waitForSelector("#ro-empty", { state: "hidden" });
 
       // Verify tmux pane count is still strictly 2 (no session created!)
       const livePanes = execFileSync("tmux", ["-L", sock, "list-sessions", "-F", "#{session_name}"], { encoding: "utf8" }).trim().split("\n");
@@ -270,6 +283,10 @@ async function readTermBuffer(page) {
       await page.click("#side-scrim", { position: { x: width - 10, y: Math.floor(height / 2) } });
       assert.equal(await page.evaluate(() => document.body.classList.contains("noside")), true, `${name}: scrim click should close drawer`);
 
+      // Sign out button on phone is never squashed to 36px
+      const signOutWidth = await page.locator('button:has-text("Sign out")').evaluate((el) => el.getBoundingClientRect().width);
+      assert.ok(signOutWidth > 44, `${name}: Sign out button squashed (${signOutWidth}px)`);
+
       // Sign out returns to /login and invalidates session
       await page.click('button:has-text("Sign out")');
       await page.waitForURL("**/login", { timeout: 5000 });
@@ -279,6 +296,59 @@ async function readTermBuffer(page) {
       assert.deepEqual(errs, [], `${name} pageerrors: ${errs.join("; ")}`);
       await context.close();
       console.log(`ok  web terminal phone ${name} (${width}x${height}, ${ENGINE})`);
+    }
+
+    // 3. Hash deep-link, malformed hash resilience, scroll-up pendingFrame/#ro-jump, session exit, and 0-session empty state
+    {
+      const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, colorScheme: "dark" });
+      const page = await context.newPage();
+      const errs = [];
+      page.on("pageerror", (e) => errs.push(e.message));
+
+      // Log in via API so we can test direct hash navigation
+      const loginResp = await context.request.post(srv.url + "/auth/login", {
+        data: { token: TOKEN },
+        headers: { "Content-Type": "application/json" },
+      });
+      assert.equal(loginResp.status(), 200);
+
+      // Malformed #session=%ZZ must not brick boot
+      await page.goto(srv.url + "/#session=%ZZ");
+      await page.waitForSelector("body.web-ro");
+      await page.waitForFunction(() => document.querySelector("#ro-pill")?.dataset?.state === "live", null, { timeout: 8000 });
+
+      // Deep-link #session=mc-work1 selects mc-work1 directly
+      await page.goto(srv.url + "/#session=mc-work1");
+      await page.waitForFunction(() => cur?.focus?.session === "mc-work1" && document.querySelector("#ro-pill")?.dataset?.state === "live", null, { timeout: 8000 });
+      await page.waitForFunction(() => {
+        const b = cur?.focus?.t?.buffer?.active;
+        return b && b.length > cur.focus.t.rows;
+      }, null, { timeout: 5000 });
+
+      // Scroll up, push live output to tmux -> #ro-jump appears, clicking flushes new output
+      await page.evaluate(() => cur.focus.t.scrollLines(-10));
+      await page.waitForFunction(() => cur.focus.t.getViewportY() > 0, null, { timeout: 3000 });
+      execFileSync("tmux", ["-L", sock, "send-keys", "-t", "=mc-work1:", "JUMP_TO_BOTTOM_OK", "Enter"]);
+      await page.waitForSelector("#ro-jump:not([hidden])", { timeout: 5000 });
+      await page.click("#ro-jump");
+      await page.waitForSelector("#ro-jump", { state: "hidden" });
+      const flushed = await readTermBuffer(page);
+      assert.ok(flushed.includes("JUMP_TO_BOTTOM_OK"), "clicking #ro-jump did not flush pending frame");
+
+      // Killing mc-work1 emits SSE exited -> pill switches to Ended
+      execFileSync("tmux", ["-L", sock, "kill-session", "-t", "=mc-work1"]);
+      await page.waitForFunction(() => document.querySelector("#ro-pill")?.dataset?.state === "ended", null, { timeout: 5000 });
+
+      // Killing remaining session + refresh -> 0-session "No active terminals" empty state
+      execFileSync("tmux", ["-L", sock, "kill-session", "-t", "=mc-shell2"]);
+      await page.goto(srv.url + "/");
+      await page.waitForSelector("#ro-empty:not([hidden])", { timeout: 5000 });
+      const zeroTxt = await page.textContent("#ro-empty");
+      assert.ok(zeroTxt.includes("No active terminals"), `expected 0-session empty state, got: ${zeroTxt}`);
+
+      assert.deepEqual(errs, [], `deep-link/scroll/exit pageerrors: ${errs.join("; ")}`);
+      await context.close();
+      console.log(`ok  web terminal hash deep-link, scroll pause/#ro-jump, exit & 0-session (${ENGINE})`);
     }
   } finally {
     if (browser) await browser.close();
