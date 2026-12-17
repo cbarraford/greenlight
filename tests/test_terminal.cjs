@@ -42,23 +42,32 @@ const lastSave = async page => { await page.waitForTimeout(650); return (await p
 const tests = [];
 const test = (name, fn, query) => tests.push({name, fn, query});
 
-test("workspace host labels distinguish the same branch across hosts only", async page => {
+test("workspace host labels always show for native hosts and update on host change", async page => {
   const server = {...TREES.trees[0], _runHost: "build-server", mr: {ref: "#554", state: "opened", pipeline: "failed"}};
-  const mac = {...server, _runHost: "local", path: "/mac/widgets", name: "local-widgets"};
-  const trees = [server, mac, {...mac, project: "other/widgets", path: "/other/widgets"},
-    {...server, branch: "topic", path: "/w/topic"}, {...server, branch: "topic", path: "/w/topic2"}];
+  const mac = {...server, _runHost: "local", path: "/mac/widgets", name: "local-widgets", branch: "unique-mac"};
+  const remote = {...mac, nativeHost: false, path: "/remote/widgets", name: "remote-widgets", branch: "remote-only"};
+  const topic = {...server, branch: "topic", path: "/w/topic", name: "topic"};
+  const trees = [server, mac, remote, topic];
   const show = rows => page.evaluate(trees => term.workspaces({trees}), rows);
   const labels = () => page.$$eval("#tree .ws-host", els => els.map(e => [e.closest(".ws").dataset.k, e.textContent]));
   await show(trees);
-  assert.deepEqual(await labels(), [["w/w/widgets", "build-server"], ["w/mac/widgets", "Mac"]]);
+  assert.deepEqual(await labels(), [
+    ["w/w/widgets", "build-server"],
+    ["w/mac/widgets", "Mac"],
+    ["w/w/topic", "build-server"]
+  ]);
   await page.evaluate(() => { $("side").style.width = "200px" });
   assert.ok(await page.$$eval("#tree .ws-host", hosts => hosts.every(host =>
+    host.querySelector("span").getBoundingClientRect().width > 0 &&
     host.getBoundingClientRect().right <= host.parentElement.querySelector(".chips").getBoundingClientRect().left)));
   for (const w of [mac, server]) {
     await page.click(`#tree .ws[data-k="w${w.path}"] .ws-host`);
     assert.equal(await page.evaluate(() => curWs), w.path);
   }
-  await show(trees.slice(1));
+  // Row-cache regression: changing _runHost or nativeHost must rebuild the cached row.
+  await show([{...topic, _runHost: "local"}]);
+  assert.deepEqual(await labels(), [["w/w/topic", "Mac"]]);
+  await show([{...topic, _runHost: "local", nativeHost: false}]);
   assert.deepEqual(await labels(), []);
 }, "?host=build-server");
 
