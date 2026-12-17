@@ -2043,8 +2043,9 @@ def left_it(v):
     """Check for a late hold or a withdrawn retry authorization before launching."""
     if not v or not v.get("ping_key"):
         return False
-    ans = fork_answer(v, ws_state.decision_records())
-    if v.get("provider") in ("auto", "user") and v.get("choice") == FORK[0] and not ans:
+    records = ws_state.decision_records()
+    ans = fork_answer(_with_auto_id(v, records), records)
+    if v.get("provider") in ("auto", "deadline", "user") and v.get("choice") == FORK[0] and not ans:
         return True
     return bool(ans and ans.get("choice") != 0)
 
@@ -4000,7 +4001,7 @@ def _act_dispatch_or_fork(r, name, a, key, ref, cards, snapshot, peers):
         expected = ws_state.fork_token(cards[key]) if key in cards else None
         # Keep the question on the card until record_dispatch confirms a worker took the retry.
         # Otherwise a late Undo can cancel the launch, then lose its re-ask to close_stale on the next scan.
-        retry = v.get("ping_key") and v.get("provider") in ("auto", "user") and v["choice"] == FORK[0]
+        retry = v.get("ping_key") and v.get("provider") in ("auto", "deadline", "user") and v["choice"] == FORK[0]
         saved = v | {"choice": FORK[-1], "done": True, "why": a["why"]} if retry else v
         if not set_fork(key, a["sig"], saved, expected,
                         f"greenlight: judged ({v['provider']}, {v.get('confidence')}) → {v['choice']}: {a['why']}"):

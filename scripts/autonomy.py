@@ -119,7 +119,7 @@ _DEADLINE_EXCLUDED_KIND_RE = re.compile(
     r"(?:^|-)(?:delete|deletes|remove|cleanup|stop|stops|reset|resets|merge|merges|signoff|sign-off|trust|asked|goal)(?:-|$)", re.I,
 )
 _DEADLINE_RISKY_ACT_RE = re.compile(
-    r"\b(?:git\s+push|--force(?:-with-lease)?|gh\s+pr\s+close|glab\s+mr\s+close|git\s+branch\s+-[dD]|rm\s+-[a-z]*r[a-z]*f|"
+    r"(?<![\w-])--force(?:-with-lease)?\b|\b(?:git\s+push|gh\s+pr\s+close|glab\s+mr\s+close|git\s+branch\s+-[dD]|rm\s+-[a-z]*r[a-z]*f|"
     r"merge[sd]?|deploy(?:ed)?|sign(?:ed)?[ -]?off|approve[sd]?|publish(?:ed)?|delete[sd]?|discard(?:ed)?|wipe[sd]?|reset(?:s|ting)?|stop(?:s|ped|ping)?)\b", re.I,
 )
 _BARE_AFFIRM_RE = re.compile(r"^\s*(?:yes|y|ok|okay|sure|proceed|confirm|continue|do it|go ahead)\s*[.!]?\s*$", re.I)
@@ -136,18 +136,6 @@ def deadline_eligible(kind):
     return not _DEADLINE_EXCLUDED_KIND_RE.search(slug)
 
 
-def _risky_deadline_text(text):
-    """Whether a composed act's `say` mentions a destructive/gate/push action without forbidding it in the same clause."""
-    import asks  # noqa: PLC0415
-    clauses = asks.CLAUSE_RE.split(text or "")
-    for i, clause in enumerate(clauses):
-        other_ref = any(asks.PRONOUN_RE.search(c) for j, c in enumerate(clauses) if j != i)
-        for m in _DEADLINE_RISKY_ACT_RE.finditer(clause):
-            if other_ref or not asks._forbidden(clause, m):
-                return True
-    return False
-
-
 def deadline_option_allowed(option, question="", *, first_act=None, raw="", native_option=None):
     """Whether a ping's first option is safe to carry out automatically at a deadline.
     Never gates, deletes, stops, resets, merges, overrides, pushes, or risky instructions."""
@@ -155,7 +143,8 @@ def deadline_option_allowed(option, question="", *, first_act=None, raw="", nati
     opt = str(option or "").strip()
     if not opt:
         return False
-    for text in (opt, *(str(native_option).strip() for _ in (0,) if native_option)):
+    texts = (opt, str(native_option).strip()) if native_option else (opt,)
+    for text in texts:
         if GONE_RE.search(text) or (norm(text) != "use latest release" and HIGH_RE.search(text)):
             return False
     if _BARE_AFFIRM_RE.fullmatch(opt) and (HIGH_RE.search(question or "") or GONE_RE.search(question or "")):
@@ -166,7 +155,7 @@ def deadline_option_allowed(option, question="", *, first_act=None, raw="", nati
         does, say = str(first_act.get("does") or ""), str(first_act.get("say") or "")
         if first_act.get("pushes") or asks.overrides(first_act, raw or question or "") or asks.risky_say(say):
             return False
-        if _DEADLINE_RISKY_ACT_RE.search(does) or re.search(r"\bpush(?:es|ed|ing)?\b", does, re.I) or _risky_deadline_text(say):
+        if _DEADLINE_RISKY_ACT_RE.search(does) or re.search(r"\bpush(?:es|ed|ing)?\b", does, re.I) or asks.risky_say(say, pattern=_DEADLINE_RISKY_ACT_RE):
             return False
     return True
 
@@ -226,6 +215,16 @@ def _round_tz(tz_name=None):
     return None
 
 
+def _cand_timestamps(day, h, mi, tz):
+    """Epoch timestamps for a local wall time (fold=0, plus fold=1 only on a genuine DST fall-back repeat)."""
+    def _mk(fold):
+        if tz is not None:
+            return datetime.datetime(day.year, day.month, day.day, h, mi, fold=fold, tzinfo=tz).timestamp()
+        return datetime.datetime(day.year, day.month, day.day, h, mi, fold=fold).astimezone().timestamp()
+    t0, t1 = _mk(0), _mk(1)
+    return (t0, t1) if t1 > t0 else (t0,)
+
+
 def next_round_at(now=None, s=None):
     """(epoch_seconds, 'HH:MM') of the next scheduled Desk round strictly after `now`, or None when rounds are off."""
     cur = settings() if s is None else s
@@ -240,10 +239,7 @@ def next_round_at(now=None, s=None):
         day = now_dt.date() + datetime.timedelta(days=day_offset)
         for label in times:
             h, mi = int(label[:2]), int(label[3:])
-            for fold in (0, 1):
-                cand = (datetime.datetime(day.year, day.month, day.day, h, mi, fold=fold, tzinfo=tz) if tz is not None
-                        else datetime.datetime(day.year, day.month, day.day, h, mi, fold=fold).astimezone())
-                cand_ts = cand.timestamp()
+            for cand_ts in _cand_timestamps(day, h, mi, tz):
                 if cand_ts > now_ts and (best is None or cand_ts < best[0]):
                     best = (cand_ts, label)
     return (int(best[0]), best[1]) if best else None

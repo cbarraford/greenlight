@@ -5562,7 +5562,7 @@ def _ping_proposal(q, slug, eff_kind, key, decision_ws, text, reuse, never_auto,
 
 def _deadline_for_ping(eff_kind, text, q, key, decision_ws, ask, proactive, reuse, never_auto, publication, autonomy_mod, decisions_mod):
     """Build {at, label, choice} for an opted-in, eligible, executable deadline ping, or None when it must ask normally."""
-    if (ask or proactive or eff_kind in autonomy_mod.PROACTIVE or reuse or never_auto or publication
+    if (ask or proactive or reuse or never_auto or publication
             or str(key or "").startswith("@undo:") or (q and (q.get("loop") or q.get("loop_breaker")))):
         return None
     if not autonomy_mod.deadline_eligible(eff_kind):
@@ -5617,8 +5617,8 @@ def _ping_dedupe_and_send(ev, q, prop, auto_failed, dedupe, text, key, display_w
         done, match = _dedupe_ping(text, key, display_ws, decision_ws, kind, decisions_mod, delivery_meta, trail,
                                    mute_dismissed=dedupe != "open", deadline=deadline)
         if done is not None:
-            if deadline and done.get("open"):
-                _schedule_deadline_wake(decision_ws, deadline)
+            if done.get("open") and match and match.get("deadline"):
+                _schedule_deadline_wake(decision_ws, match["deadline"])
             return done
     diag.event("ping", **trail)  # one trail event per ping: delivered here, or an early exit's outcome
     meta = ((publication or {}) | ({"repeat": match["repeat"]} if match and match["repeat"] else {})
@@ -5898,7 +5898,9 @@ def _holds_undo(row, key):
         import orchestrate  # noqa: PLC0415
         import ws_state  # noqa: PLC0415
         aid_from_key = key.removeprefix("@undo:") if isinstance(key, str) and key.startswith("@undo:") else ""
-        if aid_from_key and any(e.get("id") == aid_from_key and e.get("act") == "deadline" for e in _mod("autonomy").audit_log()):
+        if (aid_from_key and (row.get("next") or {}).get("owner") != "done"
+                and any(e.get("id") == aid_from_key and e.get("act") == "deadline" for e in _mod("autonomy").audit_log())
+                and any(r.get("key") == key and _mod("decisions").is_open(r) for r in _mod("decisions").load())):
             return True
         card = ws_state.load(row["card"]) if row.get("card") and ws_state.path(row["card"]).exists() else {}
         hold = card.get("rereview_hold") or {}

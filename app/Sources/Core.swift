@@ -955,20 +955,28 @@ final class Core: ObservableObject {
             guard let self else { return }
             if code == 0, let r = try? JSONDecoder().decode(AutonomyReport.self, from: Data(out.utf8)) {
                 self.autonomy = r; self.autonomyNote = ""
-                if !unittest && !uitest && !self.didSyncRoundTimes && !(r.deadline ?? []).isEmpty && self.needsRoundTimesSync(r) {
-                    self.didSyncRoundTimes = true
+                let key = self.roundTimesSyncKey()
+                if !unittest && !uitest && self.syncedRoundKey != key && !(r.deadline ?? []).isEmpty && self.needsRoundTimesSync(r) {
+                    self.syncedRoundKey = key
                     self.setAutonomy(self.roundTimesSyncArgs())
                 }
-            } else { self.autonomyNote = "Couldn't read autonomy settings from \(host)." }
+            } else {
+                self.syncedRoundKey = ""
+                self.autonomyNote = "Couldn't read autonomy settings from \(host)."
+            }
         })
     }
-    private var didSyncRoundTimes = false
+    private var syncedRoundKey = ""
+    private func roundTimesSyncKey(_ times: [String]? = nil, tz: String = TimeZone.current.identifier) -> String {
+        "\(hostNorm(host))|\(Self.parseRoundTimes(times ?? roundTimes).map(\.label).joined(separator: ","))|\(tz)"
+    }
     func roundTimesSyncArgs(_ times: [String]? = nil, tz: String = TimeZone.current.identifier) -> [String] {
-        let t = times ?? roundTimes
+        let t = Self.parseRoundTimes(times ?? roundTimes).map(\.label)
         return ["--round-times", t.isEmpty ? "off" : t.joined(separator: ","), "--tz", tz]
     }
     func needsRoundTimesSync(_ r: AutonomyReport, tz: String = TimeZone.current.identifier) -> Bool {
-        r.roundTimes != roundTimes || (r.roundTz ?? "") != tz
+        guard let hostTimes = r.roundTimes else { return true }
+        return Self.parseRoundTimes(hostTimes).map(\.label) != Self.parseRoundTimes(roundTimes).map(\.label) || (r.roundTz ?? "") != tz
     }
     /// autonomy.py set's arguments (`["--auto", "milestone", "on"]`, `["--gate", "0.35"]`), then the report again.
     func setAutonomy(_ args: [String]) {
@@ -2214,9 +2222,13 @@ final class Core: ObservableObject {
         }
         if let rid = j["resolve_record"] as? String {  // keyless deadline closed as stale on the host
             let why = (j["reason"] as? String) ?? "stale"
+            closeSending(where: { $0.record == rid && mine($0) }, as: "(resolved: \(why))")
+            unmarkEarlierSends { $0.record == rid && mine($0) }
             for i in questions.indices where questions[i].answer == nil && questions[i].record == rid && mine(questions[i]) {
                 questions[i].answer = "(resolved: \(why))"
                 questions[i].awayHeldAt = nil
+                heldBanners.removeAll { $0.questionID == questions[i].id }
+                activeBannerIDs.remove(bannerKey(for: questions[i]))
                 if replyingTo == questions[i].id { replyingTo = nil }
                 if questions[i].inQueue { noteDeskSettled(at: (j["ts"] as? Double).map { Date(timeIntervalSince1970: $0) } ?? Date()) }
             }
@@ -2224,13 +2236,16 @@ final class Core: ObservableObject {
         }
         if let oldKey = j["reopen"] as? String {  // situation dedupe reopened an auto-resolved ping quietly (no new banner)
             let newKey = (j["key"] as? String) ?? (oldKey.isEmpty ? nil : oldKey)
+            let recId = j["record"] as? String
             let ts = (j["ts"] as? Double).map { Date(timeIntervalSince1970: $0) } ?? Date()
-            if let i = questions.lastIndex(where: { mine($0) && ($0.answer?.hasPrefix("(resolved:") == true)
-                && ($0.key == oldKey || (newKey != nil && $0.key == newKey)) }) {
+            let matchesKeyOrRec: (Question) -> Bool = { q in
+                (recId != nil && q.record == recId) || (!oldKey.isEmpty && q.key == oldKey) || (newKey != nil && q.key == newKey)
+            }
+            if let i = questions.lastIndex(where: { mine($0) && ($0.answer?.hasPrefix("(resolved:") == true) && matchesKeyOrRec($0) }) {
                 questions[i].answer = nil
                 questions[i].key = newKey
                 questions[i].ts = ts
-                if let r = j["record"] as? String { questions[i].record = r }
+                if let r = recId { questions[i].record = r }
                 if let d = j["delivery"] as? String { questions[i].delivery = normalizeDelivery(d) }  // today's policy for its kind (#636)
                 if let pk = j["ping_kind"] as? String { questions[i].kind = Self.normalizePingKind(pk, key: newKey) }
                 questions[i].deadline = Self.parseDeadline(j["deadline"])
@@ -2238,12 +2253,12 @@ final class Core: ObservableObject {
                     questions[i].ws = w  // a board ping lives on its cards; never move one that already names its own
                 }
             } else if let text = j["question"] as? String, !text.isEmpty,
-                      !questions.contains(where: { mine($0) && $0.answer == nil && newKey != nil && $0.key == newKey }) {
+                      !questions.contains(where: { mine($0) && $0.answer == nil && matchesKeyOrRec($0) }) {
                 let ws = (j["ws"] as? [String])?.filter { !$0.isEmpty }
                 var q = Question(text: text, options: j["options"] as? [String] ?? [], ping: true, ts: ts, key: newKey,
                                  ws: ws?.isEmpty == false ? ws : nil, delivery: normalizeDelivery(j["delivery"] as? String),
                                  kind: Self.normalizePingKind(j["ping_kind"] as? String, key: newKey))
-                q.record = j["record"] as? String
+                q.record = recId
                 q.deadline = Self.parseDeadline(j["deadline"])
                 q.host = h
                 questions.append(q)
@@ -2459,7 +2474,7 @@ final class Core: ObservableObject {
         roundTimesDraft = parsed.joined(separator: ", ")
         let hostDrifted = autonomy.map { needsRoundTimesSync($0) } ?? false
         if (changed || hostDrifted) && !unittest {
-            didSyncRoundTimes = true
+            syncedRoundKey = roundTimesSyncKey(parsed)
             setAutonomy(roundTimesSyncArgs(parsed))
         }
     }

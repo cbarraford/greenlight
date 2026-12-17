@@ -1800,15 +1800,24 @@ func runDeskUnitTests(check: (String, Bool) -> Void) {
     c.ping(#"{"record": "rec-keyless", "text": "Keyless?\nOptions: keep draft | mark ready", "delivery": "desk", "deadline": {"at": \#(dlAt), "label": "16:00", "choice": "keep draft"}}"#)
     c.ping(#"{"resolve_record": "rec-keyless", "reason": "stale at deadline"}"#)
     let resolveRecOk = c.waiting.isEmpty && c.questions.first?.answer == "(resolved: stale at deadline)"
-    // Round times sync args, drift detection, and 24h undo window boundary
+    // Keyless reopen matches resolved record by record ID in place (no duplicate appended)
+    c.ping(#"{"reopen": "", "record": "rec-keyless", "question": "Keyless?", "options": ["keep draft", "mark ready"], "delivery": "desk", "deadline": {"at": \#(dlAt), "label": "16:00", "choice": "keep draft"}}"#)
+    let keylessReopenOk = c.questions.count == 1 && c.waiting.count == 1 && c.waiting.first?.record == "rec-keyless"
+    // Round times sync args, drift detection (order-independent against sorted host output), and 24h undo window boundary
     c.roundTimes = ["09:00", "17:00"]
-    let syncOk = c.roundTimesSyncArgs(tz: "America/New_York") == ["--round-times", "09:00,17:00", "--tz", "America/New_York"]
+    let sortedDefaultJSON = #"{"auto":[],"deadline":["keep-draft"],"round_times":["00:30","08:30","12:30","16:30"],"round_tz":"UTC","gate":0.35,"kinds":[],"candidates":[],"recent":[]}"#
+    let sortedDefaultRep = try? JSONDecoder().decode(AutonomyReport.self, from: Data(sortedDefaultJSON.utf8))
+    c.roundTimes = Core.defaultRoundTimes
+    let orderInsensitiveSyncOk = sortedDefaultRep.map { !c.needsRoundTimesSync($0, tz: "UTC") } == true
+    c.roundTimes = ["09:00", "17:00"]
+    let syncOk = orderInsensitiveSyncOk
+        && c.roundTimesSyncArgs(tz: "America/New_York") == ["--round-times", "09:00,17:00", "--tz", "America/New_York"]
         && c.roundTimesSyncArgs([], tz: "UTC") == ["--round-times", "off", "--tz", "UTC"]
         && (decoded.map { c.needsRoundTimesSync($0, tz: "UTC") } == true)
     let undoWinOk = canUndoDeadline(ts: baseNow.timeIntervalSince1970 - 3600, now: baseNow)
         && !canUndoDeadline(ts: baseNow.timeIntervalSince1970 - 24 * 3600 - 1, now: baseNow)
     check("deadline defaults: desk notice parse/forward, deadline settlement, countdown, report decode, reopen/resolve, sync, and 24h undo",
-          hadOpen && settledOk && cdOk && decodeOk && badDl && reopenOk && resolveRecOk && syncOk && undoWinOk)
+          hadOpen && settledOk && cdOk && decodeOk && badDl && reopenOk && resolveRecOk && keylessReopenOk && syncOk && undoWinOk)
     c.roundTimes = Core.defaultRoundTimes
     c.questions = []
 }

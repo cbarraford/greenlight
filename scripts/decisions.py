@@ -402,9 +402,7 @@ def asked(text, via="ping", key=None, ws=(), kind=None, chat=None, proposal=None
                     r["proposal"] = proposal
                 else:
                     r.pop("proposal", None)
-                if extra and "deadline" in extra:
-                    r["deadline"] = extra["deadline"]
-                else:
+                if not (extra and extra.get("deadline")):
                     r.pop("deadline", None)
                 return r["id"]
             if via == "ping" and (_new_attempt(r, rec) or (key and _owns_key(r, key)) or (key is None and r["key"] is None and r["question"] == rec["question"])):

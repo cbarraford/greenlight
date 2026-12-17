@@ -437,9 +437,10 @@ def test_tree_ready_exception_marks_failed_says_back_and_continues(dl_env, monke
     recs = decisions.load()
     failed = next(r for r in recs if r.get("workspace") == "ws-boom" and r.get("answer_via") == "deadline")
     assert failed["did"] == "failed"
-    # _say_back re-asked the failed workspace
+    # _say_back re-asked the failed workspace and preserved its options for plain records
     reasked = [r for r in recs if r.get("workspace") == "ws-boom" and decisions.is_open(r)]
     assert len(reasked) == 1 and "couldn't do" in reasked[0]["question"]
+    assert reasked[0]["options"] == ["mark ready", "keep draft"]
 
 
 def test_crash_recovery_runs_settled_plain_deadline_and_recovers_outbox(dl_env, monkeypatch):
@@ -584,5 +585,114 @@ def test_deliver_rejects_same_option_after_deadline_fired_and_safety_hardening(d
     assert lbl_dst == "08:30"
     expected_edt = datetime.datetime(2026, 3, 8, 8, 30, tzinfo=datetime.timezone(datetime.timedelta(hours=-4))).timestamp()
     assert at_dst == int(expected_edt)
+
+
+def test_deadline_risky_patterns_and_dst_gap_handling(dl_env):
+    # Standalone --force / --force-with-lease must be rejected even without "git push"
+    assert not autonomy.deadline_option_allowed("Apply patch", "Stuck", first_act={"id": "tell", "label": "Apply", "say": "run --force on branch"})
+    assert not autonomy.deadline_option_allowed("Apply patch", "Stuck", first_act={"id": "tell", "label": "Apply", "say": "use --force-with-lease"})
+    assert not autonomy.deadline_option_allowed("Apply patch", "Stuck", first_act={"id": "tell", "label": "Apply", "does": "runs --force update", "say": "check"})
+    # Negated phrasing in composed say is allowed by asks.risky_say(..., pattern=_DEADLINE_RISKY_ACT_RE)
+    assert autonomy.deadline_option_allowed("Run tests", "Stuck", first_act={"id": "tell", "label": "Run tests", "say": "Run pytest. Do not delete or merge anything."})
+
+    # DST spring-forward gap: 2026-03-08 02:30 does not exist in America/New_York (clocks jump 02:00 -> 03:00).
+    # From 01:00 EST, next_round_at must NOT jump backward to 01:30 EST; it must land on 03:30 EDT (07:30 UTC).
+    est = datetime.timezone(datetime.timedelta(hours=-5))
+    edt = datetime.timezone(datetime.timedelta(hours=-4))
+    s_gap = {"round_times": ["02:30"], "round_tz": "America/New_York"}
+    t_0100_est = datetime.datetime(2026, 3, 8, 1, 0, tzinfo=est).timestamp()
+    at_gap, lbl_gap = autonomy.next_round_at(now=t_0100_est, s=s_gap)
+    assert lbl_gap == "02:30"
+    assert at_gap == int(datetime.datetime(2026, 3, 8, 3, 30, tzinfo=edt).timestamp())
+
+    # DST fall-back ambiguous time: 2026-11-01 01:30 occurs twice (EDT then EST).
+    s_fall = {"round_times": ["01:30"], "round_tz": "America/New_York"}
+    t_before_fall = datetime.datetime(2026, 11, 1, 0, 30, tzinfo=edt).timestamp()
+    at_fall1, _ = autonomy.next_round_at(now=t_before_fall, s=s_fall)
+    assert at_fall1 == int(datetime.datetime(2026, 11, 1, 1, 30, tzinfo=edt).timestamp())
+    t_between_fall = datetime.datetime(2026, 11, 1, 1, 45, tzinfo=edt).timestamp()
+    at_fall2, _ = autonomy.next_round_at(now=t_between_fall, s=s_fall)
+    assert at_fall2 == int(datetime.datetime(2026, 11, 1, 1, 30, tzinfo=est).timestamp())
+
+
+def test_plain_deadline_recovery_staleness_scope_and_outbox_bounds(dl_env, monkeypatch):
+    assert _cli("set", "--deadline", "keep-draft", "on", "--round-times", "16:00", "--tz", "UTC").returncode == 0
+    r_a = _row(name="ws-a", path="/tmp/ws-a", step="ready", owner="me", sha="sha-a", cmd=["gh", "pr", "ready", "1"])
+    r_b = _row(name="ws-b", path="/tmp/ws-b", step="ready", owner="me", sha="sha-b", cmd=["gh", "pr", "ready", "2"])
+    r_late = _row(name="ws-late", path="/tmp/ws-late", step="ready", owner="me", sha="sha-l", cmd=["gh", "pr", "ready", "3"])
+    _write_scan(dl_env, [r_a, r_b, r_late])
+
+    called: list[str] = []
+    monkeypatch.setattr(dash, "tree_ready", lambda path: (called.append(path), {"op": "ready", "path": path, "ok": True})[1])
+    monkeypatch.setattr(dash, "poke_streams", lambda: None)
+
+    for row in (r_a, r_b, r_late):
+        greenlight.ping(f"{row['name']}: ready?\nOptions: mark ready | keep draft", key=row["name"], ws=[row["name"]], kind="keep-draft")
+    recs = {r["workspace"]: r for r in decisions.load()}
+    dl_at = recs["ws-a"]["deadline"]["at"]
+
+    # Simulate crash after settle (before execution) for ws-a, ws-b, ws-late
+    with decisions.book() as book:
+        for r in book:
+            at = dl_at - asks.LATE_SECS - 10 if r["workspace"] == "ws-late" else dl_at
+            decisions.settle(r, "mark ready", "deadline", at=at, enqueue=False)
+
+    # Micro-tick (full=False) for only ws-a must NOT touch ws-b or ws-late; ws-a moved sha -> marked did='stale'
+    r_a_moved = _row(name="ws-a", path="/tmp/ws-a", step="ready", owner="me", sha="sha-a-new", cmd=["gh", "pr", "ready", "1"])
+    assert asks.run_answers([r_a_moved], now=dl_at + 5, full=False) == []
+    assert called == []
+    after_micro = {r["workspace"]: r for r in decisions.load()}
+    assert after_micro["ws-a"]["did"] == "stale"
+    assert "did" not in after_micro["ws-b"] and "did" not in after_micro["ws-late"]
+
+    # Full tick: ws-late is older than LATE_SECS -> did='stale'; ws-b is fresh -> executes once
+    done = asks.run_answers([r_a_moved, r_b, r_late], now=dl_at + 5, full=True)
+    assert done == ["ws-b: mark ready (deadline)"]
+    assert called == ["/tmp/ws-b"]
+    after_full = {r["workspace"]: r for r in decisions.load()}
+    assert after_full["ws-late"]["did"] == "stale" and after_full["ws-b"]["did"] == "done"
+
+    # recover_deadline_outbox: skips >24h old entries, skips undone/unsettled records, preserves a["ts"]
+    now_ts = int(dl_at) + 100
+    old_aud = autonomy.audit({"ts": now_ts - autonomy.DEADLINE_UNDO_SECS - 5, "act": "deadline", "record": recs["ws-b"]["id"],
+                              "kind": "keep-draft", "choice": "mark ready", "text": "old", "key": "ws-b", "ws": ["ws-b"]})
+    good_ts = int(dl_at) + 7
+    good_aud = autonomy.audit({"ts": good_ts, "act": "deadline", "record": recs["ws-b"]["id"],
+                               "kind": "keep-draft", "choice": "mark ready", "text": "good", "key": "ws-b", "ws": ["ws-b"]})
+    asks.recover_deadline_outbox(now_ts=now_ts)
+    evs = [e for e in _outbox(dl_env) if isinstance(e.get("auto"), dict)]
+    by_id = {e["auto"]["id"]: e for e in evs}
+    assert old_aud["id"] not in by_id
+    assert good_aud["id"] in by_id and by_id[good_aud["id"]]["ts"] == good_ts
+
+
+def test_orchestrate_left_it_and_holds_undo_lifecycle(dl_env, monkeypatch):
+    assert _cli("set", "--deadline", "agent-stuck", "on", "--round-times", "16:00", "--tz", "UTC").returncode == 0
+    r = _row(name="ws-life", path="/tmp/ws-life", step="ci_green", owner="agent", draft=False)
+    _write_scan(dl_env, [r])
+
+    ping_key = "@stuck:ws-life:ci_green@abc1234"
+    greenlight.ping("ws-life: stalled.\nOptions: dispatch again | leave it", key=ping_key, ws=["ws-life"], kind="agent-stuck")
+    rec = decisions.load()[-1]
+    dl_at = rec["deadline"]["at"]
+    asks.run_answers([r], now=dl_at)
+
+    verdict = {"choice": orchestrate.FORK[0], "provider": "deadline", "ping_key": ping_key, "ts": rec["ts"] - 1}
+    assert not orchestrate.left_it(verdict), "active deadline retry must be allowed to launch"
+
+    # Undoing the deadline retry before launch must cause left_it() to abort the launch
+    aid = [e for e in autonomy.audit_log() if e.get("act") == "deadline"][0]["id"]
+    autonomy.undo(aid, now=dl_at + 30)
+    assert orchestrate.left_it(verdict), "undone deadline retry must abort launch in left_it()"
+
+    # _holds_undo holds while workspace is alive, but releases once workspace reaches owner == 'done'
+    undo_key = f"@undo:{aid}"
+    assert greenlight._holds_undo(r, undo_key)
+    r_done = _row(name="ws-life", path="/tmp/ws-life", step="merged", owner="done", draft=False)
+    assert not greenlight._holds_undo(r_done, undo_key)
+    greenlight.close_stale([r_done])
+    reasked = next(x for x in decisions.load() if x.get("key") == undo_key)
+    assert not decisions.is_open(reasked)
+
 
 
