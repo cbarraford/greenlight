@@ -16,9 +16,9 @@ diag, bug reports, or commits). Each task is:
 
 CLI:
     tasks.py add <text> [--done-when COND] [--source S] [--status S] [--ws NAME ...]
-             [--mr REF] [--issue REF] [--chat ID] [--links CSV] [--due ISO]
-             [--next-check TS|ISO] [--note NOTE] [--json]
-    tasks.py list [--status S] [--all] [--source S] [--ws NAME] [--json]
+             [--mr REF] [--issue REF] [--chat ID] [--links CSV] [--project P ...]
+             [--global] [--due ISO] [--next-check TS|ISO] [--note NOTE] [--json]
+    tasks.py list [--status S] [--all] [--all-projects] [--source S] [--ws NAME] [--json]
     tasks.py show <id> [--json]
     tasks.py close <id> [--evidence TEXT] [--note TEXT] [--json]
     tasks.py reopen <id> [--status S] [--note TEXT] [--next-check TS|ISO] [--json]
@@ -49,6 +49,7 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import diag  # noqa: E402
+import window_scope  # noqa: E402
 
 STATE = Path(os.environ.get("GREENLIGHT_HOME") or Path.home() / ".greenlight")
 SOURCES = ("chat", "voice", "reply", "promise")
@@ -475,6 +476,7 @@ def _find_index(recs: list[dict[str, Any]], task_id: str) -> int:
 
 def _task_dedupe_key(task: dict[str, Any]) -> tuple[Any, ...]:
     links = task.get("links") or {}
+    projs = tuple(sorted(p.lower() for p in _norm_projects(task.get("projects"))))
     return (
         str(task.get("text") or "").strip().casefold(),
         str(task.get("done_when") or ""),
@@ -482,7 +484,206 @@ def _task_dedupe_key(task: dict[str, Any]) -> tuple[Any, ...]:
         links.get("mr"),
         links.get("issue"),
         task.get("due"),
+        projs,
     )
+
+
+def _norm_projects(projects: Iterable[str] | str | None) -> list[str]:
+    """Normalize optional project/repo names into a case-insensitively deduplicated list."""
+    if projects is None:
+        return []
+    raw = [projects] if isinstance(projects, str) else list(projects)
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in raw:
+        if not isinstance(item, str):
+            continue
+        p = item.strip()
+        if p and p.lower() not in seen:
+            seen.add(p.lower())
+            out.append(p)
+    return out
+
+
+def _norm_path(path: str) -> str:
+    s = path.strip()
+    return s.rstrip("/") if len(s) > 1 else s
+
+
+def _ref_project(ref: str | None) -> str | None:
+    """Extract a forge project path from a qualified MR/issue ref or URL; None for bare #N/!N or invalid values."""
+    if not isinstance(ref, str) or not ref.strip():
+        return None
+    s = ref.strip()
+    for rx in (_GH_PR_RE, _GH_ISSUE_RE, _GL_MR_RE, _GL_ISSUE_RE):
+        if m := rx.fullmatch(s):
+            return m.group(1)
+    if "://" in s:
+        if p := _url_project(s):
+            return p
+        try:
+            path = urllib.parse.urlsplit(s).path
+        except ValueError:
+            return None
+        if m := re.fullmatch(r"/(.+)/issues/\d+(?:\.[A-Za-z]+)?(?:/.*)?", path):
+            return m.group(1).removesuffix("/-").strip("/") or None
+        return None
+    if m := re.fullmatch(r"(.+?)[#!]\d+", s):
+        return m.group(1).strip() or None
+    return None
+
+
+def task_projects(task: dict[str, Any]) -> list[str]:
+    """Deduplicated project/repo identifiers for a task (watch, qualified MR/issue, explicit creation scope)."""
+    links = _links(task)
+    raw_w = task.get("watch")
+    w: dict[str, Any] = raw_w if isinstance(raw_w, dict) else {}
+    raw = [w[k].strip() for k in ("project", "issue_project") if isinstance(w.get(k), str) and w[k].strip()]
+    if isinstance(w.get("issue_forge"), dict) and isinstance(w["issue_forge"].get("project"), str):
+        raw.append(w["issue_forge"]["project"].strip())
+    raw.extend(p for ref in (w.get("mr"), links.get("mr"), links.get("issue")) if (p := _ref_project(ref if isinstance(ref, str) else None)))
+    if isinstance(task.get("projects"), list):
+        raw.extend(p for p in task["projects"] if isinstance(p, str))
+    if isinstance(task.get("project"), str):
+        raw.append(task["project"])
+    return _norm_projects(raw)
+
+
+def task_paths(task: dict[str, Any]) -> list[str]:
+    """Deduplicated worktree paths remembered for a task (watch.paths and absolute workspace links)."""
+    links = _links(task)
+    raw_w = task.get("watch")
+    w: dict[str, Any] = raw_w if isinstance(raw_w, dict) else {}
+    raw: list[str] = []
+    w_paths = w.get("paths")
+    if isinstance(w_paths, dict):
+        raw.extend(v for v in w_paths.values() if isinstance(v, str) and v.strip())
+    raw.extend(ws for ws in (links.get("workspaces") or ()) if isinstance(ws, str) and ws.strip().startswith("/"))
+    seen: set[str] = set()
+    out: list[str] = []
+    for p in raw:
+        norm = _norm_path(p)
+        if norm and norm not in seen:
+            seen.add(norm)
+            out.append(norm)
+    return out
+
+
+def project_matches(project: str, inside: Iterable[str], repos: Iterable[str] = ()) -> bool:
+    """True when a task's project/repo matches a window's `inside` projects (window_scope.window_projects)."""
+    p = (project or "").strip().lower()
+    if not p:
+        return False
+    ins = {x.strip().lower() for x in inside if isinstance(x, str) and x.strip()}
+    if "/" in p:
+        return p in ins or p.rsplit("/", 1)[-1] in {x for x in ins if "/" not in x}
+    tails = {x.rsplit("/", 1)[-1] for x in ins if "/" in x}
+    repo_low = {r.strip().lower() for r in repos if isinstance(r, str) and r.strip()}
+    return p in ins or p in tails or p in repo_low
+
+
+def _scan_rows() -> list[dict[str, Any]]:
+    """Read local scan rows (last.json) and cached peer rows (peers.json) for window-scope resolution."""
+    rows: list[dict[str, Any]] = []
+    try:
+        loaded = json.loads((STATE / "last.json").read_text())
+        if isinstance(loaded, dict) and isinstance(loaded.get("rows"), list):
+            rows.extend(r for r in loaded["rows"] if isinstance(r, dict))
+    except (OSError, ValueError):
+        pass
+    try:
+        peers_raw = json.loads((STATE / "peers.json").read_text())
+        peers_map = peers_raw.get("peers") if isinstance(peers_raw, dict) else None
+        if isinstance(peers_map, dict):
+            for entry in peers_map.values():
+                if isinstance(entry, dict) and isinstance(entry.get("rows"), list):
+                    rows.extend(r for r in entry["rows"] if isinstance(r, dict))
+    except (OSError, ValueError):
+        pass
+    return rows
+
+
+def _matching_rows(ws: str, rows: list[dict[str, Any]], seen: str | None = None) -> list[dict[str, Any]]:
+    """All scan rows matching a workspace link (exact pinned folder first, else id/path, name, branch, folder basename)."""
+    if seen:
+        norm = _norm_path(seen)
+        return [r for r in rows if norm in (_norm_path(str(r.get("id") or "")), _norm_path(str(r.get("path") or "")))]
+    key = _norm_path(ws) if ws.startswith("/") else ws
+    for keys in (("id", "path"), ("name",), ("branch",)):
+        hits = [r for r in rows if any(_norm_path(str(r.get(k) or "")) == key for k in keys)]
+        if hits:
+            return hits
+    if "/" in ws:
+        return []
+    base = os.path.basename(ws.rstrip("/"))
+    return [r for r in rows if os.path.basename(str(r.get("path") or "").rstrip("/")) == base]
+
+
+def task_in_scope(task: dict[str, Any], scope: dict[str, Any] | None, rows: list[dict[str, Any]] | None = None) -> bool:
+    """True when task belongs to a GREENLIGHT_ONLY window scope (truly project-less tasks show everywhere)."""
+    if scope is None:
+        return True
+    scan = _scan_rows() if rows is None else rows
+    inside, _ = window_scope.window_projects(scan, scope)
+    scope_paths = {_norm_path(str(p)) for p in (scope.get("paths") or ()) if isinstance(p, str) and p.strip()}
+    scope_repos = [str(r).strip() for r in (scope.get("repos") or ()) if isinstance(r, str) and r.strip()]
+    has_signal = False
+    for p in task_paths(task):
+        has_signal = True
+        if p in scope_paths:
+            return True
+        if any(_norm_path(str(r.get("path") or "")) == p and window_scope.in_window(r, scope) for r in scan):
+            return True
+    raw_w = task.get("watch")
+    raw_paths = raw_w.get("paths") if isinstance(raw_w, dict) else None
+    w_paths: dict[str, Any] = raw_paths if isinstance(raw_paths, dict) else {}
+    for ws in _links(task).get("workspaces") or ():
+        ws_s = str(ws).strip()
+        if not ws_s or ws_s.startswith("/"):
+            continue
+        hits = _matching_rows(ws_s, scan, w_paths.get(ws_s))
+        if hits:
+            has_signal = True
+            if any(window_scope.in_window(r, scope) for r in hits):
+                return True
+    t_projects = task_projects(task)
+    if t_projects:
+        has_signal = True
+        if any(project_matches(p, inside, scope_repos) for p in t_projects):
+            return True
+    return not has_signal
+
+
+def _scope_projects_for_links(
+    links: dict[str, Any],
+    scope_projects: list[str],
+    scan: list[dict[str, Any]] | None = None,
+) -> list[str] | None:
+    """Keep creation scope projects unless the task explicitly links an MR/issue or workspace outside them."""
+    if not scope_projects:
+        return None
+    explicit = [p for ref in (links.get("mr"), links.get("issue")) if (p := _ref_project(ref))]
+    if explicit and not any(project_matches(p, scope_projects, scope_projects) for p in explicit):
+        return None
+    ws_list = [str(w).strip() for w in (links.get("workspaces") or ()) if isinstance(w, str) and w.strip()]
+    if ws_list:
+        rows = _scan_rows() if scan is None else scan
+        ws_projects = [str(r["project"]) for w in ws_list for r in _matching_rows(w, rows) if r.get("project")]
+        if ws_projects and not any(project_matches(p, scope_projects, scope_projects) for p in ws_projects):
+            return None
+    return scope_projects
+
+
+def _env_window_projects() -> list[str]:
+    """Current GREENLIGHT_ONLY window's inside project names (empty when unscoped or invalid)."""
+    try:
+        scope = window_scope.window_only()
+    except ValueError:
+        return []
+    if scope is None:
+        return []
+    inside, _ = window_scope.window_projects(_scan_rows(), scope)
+    return inside
 
 
 def _build_task(
@@ -502,6 +703,7 @@ def _build_task(
     note: str | None,
     now: int | float | None,
     issue_forge: dict[str, str] | None = None,
+    projects: Iterable[str] | str | None = None,
 ) -> dict[str, Any]:
     clean_text = _clean(text)
     if not clean_text:
@@ -544,6 +746,8 @@ def _build_task(
         task["ts_ns"] = ts_ns  # whole-second time has nothing to add, so its order in that second stays unknown
     if held := issue_forge or _url_issue_forge(links, norm_links.get("issue")):
         task["watch"] = {"issue_forge": held}  # forge_evidence asks the URL's forge, never a namesake project's
+    if norm_projects := _norm_projects(projects):
+        task["projects"] = norm_projects
     return task
 
 
@@ -562,13 +766,14 @@ def add(
     next_check: str | int | float | None = None,
     note: str | None = None,
     now: int | float | None = None,
+    projects: Iterable[str] | str | None = None,
 ) -> dict[str, Any]:
     """Create and persist a task, emitting one token-only diag event."""
     with _book() as recs:
         task = _build_task(
             recs, text, source=source, status=status, done_when=done_when,
             links=links, workspaces=workspaces, mr=mr, issue=issue, chat=chat,
-            due=due, next_check=next_check, note=note, now=now,
+            due=due, next_check=next_check, note=note, now=now, projects=projects,
         )
         recs.append(task)
     _emit_diag("add", source, status)
@@ -581,12 +786,15 @@ def capture_reply(
     default_source: str = "chat",
     chat: str | None = None,
     now: int | float | None = None,
+    projects: Iterable[str] | str | None = None,
 ) -> list[dict[str, Any]]:
     """Parse hidden [task: ...] markers from a Chief reply and persist new active tasks (deduping active duplicates)."""
     specs = parse_markers(reply)
     if not specs:
         return []
     src_fallback = default_source if default_source in SOURCES else "chat"
+    scope_projects = _norm_projects(projects)
+    scan_cache: list[dict[str, Any]] | None = None
     created: list[dict[str, Any]] = []
     with _book() as recs:
         active_keys = {_task_dedupe_key(r) for r in recs if r.get("status") in ACTIVE_STATUSES}
@@ -594,10 +802,14 @@ def capture_reply(
             links = dict(spec["links"])
             if chat and not links.get("chat"):
                 links["chat"] = chat
+            if scope_projects and links.get("workspaces") and scan_cache is None:
+                scan_cache = _scan_rows()
+            use_projects = _scope_projects_for_links(links, scope_projects, scan_cache)
             task = _build_task(
                 recs, spec["text"], source=spec["source"] or src_fallback, status=spec["status"],
                 done_when=spec["done_when"], links=links, workspaces=(), mr=None, issue=None,
-                chat=None, due=spec["due"], next_check=None, note=None, now=now, issue_forge=spec.get("issue_forge"),
+                chat=None, due=spec["due"], next_check=None, note=None, now=now,
+                issue_forge=spec.get("issue_forge"), projects=use_projects,
             )
             key = _task_dedupe_key(task)
             if key in active_keys:
@@ -631,9 +843,15 @@ def list_tasks(
     include_all: bool = False,
     source: str | None = None,
     workspace: str | None = None,
+    only: Any = None,
 ) -> list[dict[str, Any]]:
-    """List tasks (active by default unless include_all or status is given)."""
+    """List tasks (active by default unless include_all or status is given; respects GREENLIGHT_ONLY unless only=False or include_all)."""
     recs = load()
+    effective_only = False if (only is False or (only is None and include_all)) else only
+    scope = window_scope.window_only(effective_only)
+    if scope is not None:
+        scan = _scan_rows()
+        recs = [r for r in recs if task_in_scope(r, scope, scan)]
     if status and status != "all":
         if status not in STATUSES:
             raise ValueError(f"invalid status {status!r}")
@@ -1747,6 +1965,8 @@ def snapshot_item(task: dict[str, Any], now: int | float | None = None) -> dict[
     w: dict[str, Any] = raw_w if isinstance(raw_w, dict) else {}
     note_ts, note_text = last_note(task)
     ws_list = [str(x).strip() for x in (links.get("workspaces") or ()) if isinstance(x, str) and x.strip()]
+    proj_list = task_projects(task)
+    path_list = task_paths(task)
     return {
         "id": str(task.get("id") or ""),
         "ts": _safe_int(task.get("ts")),
@@ -1763,6 +1983,9 @@ def snapshot_item(task: dict[str, Any], now: int | float | None = None) -> dict[
         "stalled_at": _safe_int(w.get("stalled_at")),
         "gone_at": _safe_int(w.get("gone_at")),
         "evidence": task.get("evidence") if isinstance(task.get("evidence"), str) else None,
+        "project": proj_list[0] if proj_list else None,
+        "projects": proj_list,
+        "paths": path_list,
         "links": {
             "workspaces": ws_list,
             "mr": links.get("mr") if isinstance(links.get("mr"), str) else None,
@@ -2013,6 +2236,8 @@ def _format_detail(task: dict[str, Any]) -> str:
     linked = _format_links(task.get("links") or {})
     if linked:
         lines.append(f"links:      {linked}")
+    if projs := _norm_projects(task.get("projects")):
+        lines.append(f"projects:   {', '.join(projs)}")
     if task.get("evidence"):
         lines.append(f"evidence:   {task['evidence']}")
     hist = task.get("history") or []
@@ -2036,6 +2261,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_add.add_argument("--issue", help="Linked issue ref")
     p_add.add_argument("--chat", help="Linked chat id")
     p_add.add_argument("--links", help="Comma-separated link refs")
+    p_add.add_argument("--project", dest="projects", action="append", default=[], help="Project/repo scope (repeatable)")
+    p_add.add_argument("--global", dest="global_scope", action="store_true", help="Keep task unscoped even when GREENLIGHT_ONLY is set")
     p_add.add_argument("--due", help="ISO-8601 due date/time")
     p_add.add_argument("--next-check", help="Next check time (epoch or ISO-8601)")
     p_add.add_argument("--note", help="Initial history note")
@@ -2043,7 +2270,8 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_list = sub.add_parser("list", help="List tasks")
     p_list.add_argument("--status", choices=(*STATUSES, "all"), help="Filter by status")
-    p_list.add_argument("--all", dest="include_all", action="store_true", help="Include done and dropped tasks")
+    p_list.add_argument("--all", dest="include_all", action="store_true", help="Include done/dropped tasks and all projects (ignore GREENLIGHT_ONLY)")
+    p_list.add_argument("--all-projects", dest="all_projects", action="store_true", help="Include tasks from all projects (ignore GREENLIGHT_ONLY)")
     p_list.add_argument("--source", choices=SOURCES, help="Filter by source")
     p_list.add_argument("--ws", "--workspace", dest="ws", help="Filter by linked workspace")
     p_list.add_argument("--json", action="store_true", help="Output JSON")
@@ -2081,10 +2309,19 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def _dispatch(args: argparse.Namespace) -> int:
     if args.cmd == "add":
+        projs: list[str] | None = _norm_projects(args.projects) or None
+        if projs is None and not args.global_scope and os.environ.get("GREENLIGHT_ONLY"):
+            env_projs = _env_window_projects()
+            if env_projs:
+                norm_links = parse_links(
+                    args.links, done_when=validate_done_when(args.done_when),
+                    workspaces=args.ws, mr=args.mr, issue=args.issue, chat=args.chat,
+                )
+                projs = _scope_projects_for_links(norm_links, env_projs)
         task = add(
             args.text, source=args.source, status=args.status, done_when=args.done_when,
             links=args.links, workspaces=args.ws, mr=args.mr, issue=args.issue, chat=args.chat,
-            due=args.due, next_check=args.next_check, note=args.note,
+            due=args.due, next_check=args.next_check, note=args.note, projects=projs,
         )
         print(json.dumps(task) if args.json else f"added {_format_line(task)}")
         return 0
@@ -2092,6 +2329,7 @@ def _dispatch(args: argparse.Namespace) -> int:
         rows = list_tasks(
             status=args.status, include_all=args.include_all,
             source=args.source, workspace=args.ws,
+            only=False if args.all_projects else None,
         )
         if args.json:
             print(json.dumps(rows))

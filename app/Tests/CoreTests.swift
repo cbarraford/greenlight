@@ -5469,4 +5469,73 @@ func runProjectNotificationTests(check: (String, Bool) -> Void) {
           && !scopeInputsReady(hasNarrowed: true, projectsLoaded: true, macSide: true, serverBoard: true, serverTrees: false, serverTreesDone: false, localBoard: true, localTrees: true, localTreesDone: true)
           && scopeInputsReady(hasNarrowed: true, projectsLoaded: true, macSide: true, serverBoard: true, serverTrees: false, serverTreesDone: true, localBoard: true, localTrees: true, localTreesDone: true)
           && scopeInputsReady(hasNarrowed: true, projectsLoaded: false, macSide: true, serverBoard: false, serverTrees: false, serverTreesDone: false, localBoard: false, localTrees: false, localTreesDone: false, timedOut: true))
+
+    // 11. appScopedTasks, Glance task counts across single/multi-window project switches, and selectTasksTarget (#737)
+    let taskPucks: [[String: Any]] = [
+        ["name": "fix-login", "path": "/wt/auth/fix-login", "repo": "auth", "project": "acme/auth", "_runHost": "devbox"],
+        ["name": "add-metrics", "path": "/wt/metrics/add-metrics", "repo": "metrics", "project": "acme/metrics", "_runHost": "devbox"],
+        ["name": "fix-billing", "path": "/wt/billing/fix-billing", "repo": "billing", "project": "acme/billing", "_runHost": "devbox"],
+        ["name": "same-ws", "path": "/shared/wt", "repo": "auth", "project": "acme/auth", "_runHost": "devbox"],
+        ["name": "same-ws", "path": "/shared/wt", "repo": "metrics", "project": "acme/metrics", "_runHost": "local"],
+    ]
+    let sampleTasks: [[String: Any]] = [
+        ["id": "t-auth-ws", "status": "open", "stalled": true, "text": "Fix auth CI", "due_ts": 1_800_001_000,
+         "links": ["workspaces": ["fix-login"]], "projects": ["acme/auth"], "paths": ["/wt/auth/fix-login"], "_runHost": "devbox"],
+        ["id": "t-auth-gone", "status": "open", "stalled": false, "text": "Follow up auth cleanup",
+         "links": ["workspaces": ["gone-auth"]], "projects": ["acme/auth"], "paths": ["/wt/auth/gone-auth"], "_runHost": "devbox"],
+        ["id": "t-met-mr", "status": "open", "stalled": false, "text": "Watch metrics PR", "due_ts": 1_800_000_500,
+         "links": ["workspaces": [] as [String], "mr": "acme/metrics#42"], "projects": ["acme/metrics"], "_runHost": "devbox"],
+        ["id": "t-bill-unlinked", "status": "waiting", "stalled": false, "text": "Billing unlinked task",
+         "links": ["workspaces": [] as [String]], "projects": ["acme/billing"], "_runHost": "devbox"],
+        ["id": "t-other-org", "status": "open", "stalled": false, "text": "Other org auth",
+         "links": ["workspaces": [] as [String], "mr": "otherorg/auth#7"], "projects": ["otherorg/auth"], "_runHost": "devbox"],
+        ["id": "t-local-same", "status": "open", "stalled": false, "text": "Local metrics twin",
+         "links": ["workspaces": ["same-ws"]], "projects": [] as [String], "_runHost": "local"],
+        ["id": "t-dir-only", "status": "open", "stalled": false, "text": "Dir-only project task",
+         "links": ["workspaces": ["old-dir-ws"]], "paths": ["/wt/dirproj/old-dir-ws"], "_runHost": "devbox"],
+        ["id": "t-global", "status": "waiting", "stalled": false, "text": "Global reminder",
+         "links": ["workspaces": [] as [String]], "projects": [] as [String], "_runHost": "devbox"],
+    ]
+    let allTaskIDs = Set(appScopedTasks(sampleTasks, scopes: [.all], pucks: taskPucks, defaultHost: "devbox").compactMap { $0["id"] as? String })
+    let authTaskIDs = Set(appScopedTasks(sampleTasks, scopes: [authScope], pucks: taskPucks, defaultHost: "devbox").compactMap { $0["id"] as? String })
+    let metTaskIDs = Set(appScopedTasks(sampleTasks, scopes: [metricsScope], pucks: taskPucks, defaultHost: "devbox").compactMap { $0["id"] as? String })
+    let unionTaskIDs = Set(appScopedTasks(sampleTasks, scopes: [authScope, metricsScope], pucks: taskPucks, defaultHost: "devbox").compactMap { $0["id"] as? String })
+    let dirScope = ProjectScope(paths: [], repos: [], dirs: ["/wt/dirproj"])
+    let dirTaskIDs = Set(appScopedTasks(sampleTasks, scopes: [dirScope], pucks: taskPucks, defaultHost: "devbox").compactMap { $0["id"] as? String })
+    check("appScopedTasks: single, union, namesake-org exclusion, dual-host disambiguation, dir-only & global tasks",
+          allTaskIDs.count == sampleTasks.count
+          && authTaskIDs == ["t-auth-ws", "t-auth-gone", "t-global"]
+          && metTaskIDs == ["t-met-mr", "t-local-same", "t-global"]
+          && unionTaskIDs == ["t-auth-ws", "t-auth-gone", "t-met-mr", "t-local-same", "t-global"]
+          && dirTaskIDs == ["t-dir-only", "t-global"])
+
+    // Glance updates open/stalled/nextDue as window scopes switch, and clears to 0 on an empty project.
+    let g = Glance()
+    g.update(tasks: appScopedTasks(sampleTasks, scopes: [authScope], pucks: taskPucks, defaultHost: "devbox"), asked: [])
+    let gAuth = g.tasks
+    g.update(tasks: appScopedTasks(sampleTasks, scopes: [metricsScope], pucks: taskPucks, defaultHost: "devbox"), asked: [])
+    let gMet = g.tasks
+    g.update(tasks: appScopedTasks(sampleTasks, scopes: [authScope, metricsScope], pucks: taskPucks, defaultHost: "devbox"), asked: [])
+    let gUnion = g.tasks
+    let emptyScope = ProjectScope(paths: [], repos: ["empty-proj"], dirs: [])
+    let noGlobalTasks = sampleTasks.filter { ($0["id"] as? String) != "t-global" }
+    g.update(tasks: appScopedTasks(noGlobalTasks, scopes: [emptyScope], pucks: taskPucks, defaultHost: "devbox"), asked: [])
+    let gEmpty = g.tasks
+    check("Glance tasks: open/stalled/nextDue update across project switches and multi-window unions",
+          gAuth.open == 3 && gAuth.stalled == 1 && gAuth.nextDue?.title == "Fix auth CI"
+          && gMet.open == 3 && gMet.stalled == 0 && gMet.nextDue?.title == "Watch metrics PR"
+          && gUnion.open == 5 && gUnion.stalled == 1 && gUnion.nextDue?.title == "Watch metrics PR"
+          && gEmpty.open == 0 && gEmpty.stalled == 0 && gEmpty.nextDue == nil)
+
+    // selectTasksTarget routes Glance .tasks tap to the window whose scope actually has open tasks.
+    let metOnlyTasks = sampleTasks.filter { ($0["id"] as? String) == "t-met-mr" }
+    let taskWins = [
+        OpenWindowScope(target: .mainCenter, scope: authScope),
+        OpenWindowScope(target: .l1(2), scope: metricsScope),
+    ]
+    let pickedL1 = selectTasksTarget(tasks: metOnlyTasks, openWindows: taskWins, keyTarget: .mainCenter, pucks: taskPucks, defaultHost: "devbox")
+    let pickedKeyL1 = selectTasksTarget(tasks: sampleTasks, openWindows: taskWins, keyTarget: .l1(2), pucks: taskPucks, defaultHost: "devbox")
+    let pickedMain = selectTasksTarget(tasks: sampleTasks, openWindows: taskWins, keyTarget: nil, pucks: taskPucks, defaultHost: "devbox")
+    check("selectTasksTarget: routes to L1 when main window has no open tasks, prefers key window when both have tasks",
+          pickedL1 == .l1(2) && pickedKeyL1 == .l1(2) && pickedMain == .mainCenter)
 }

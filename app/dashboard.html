@@ -4263,8 +4263,127 @@ function renderFullSend(main){
 const TASK_ACTIVE = new Set(["open", "waiting", "blocked"]);
 const isActiveTask = t => !!t && TASK_ACTIVE.has(t.status);
 const isTaskStalled = t => isActiveTask(t) && (!!t.stalled || t.status === "blocked");
-function chiefTasks(){
+const taskHostMatches = (t, row) => !t?._runHost || !row?._runHost || t._runHost === row._runHost;
+function normWsPath(p){ const s = String(p || "").trim(); return s.length > 1 ? s.replace(/\/+$/, "") : s }
+function taskRefProject(ref){
+  const s = String(ref || "").trim();
+  if (!s) return "";
+  let m = s.match(/^https?:\/\/(?:www\.)?github\.com\/([^/\s]+\/[^/\s]+)\/(?:pull|issues)\/\d+(?:[/?#].*)?$/i);
+  if (m) return m[1];
+  m = s.match(/^https?:\/\/(?:www\.)?gitlab\.com\/(.+?)\/-\/(?:merge_requests|issues)\/\d+(?:[/?#].*)?$/i);
+  if (m) return m[1];
+  if (s.includes("://")) {
+    try {
+      const path = new URL(s).pathname;
+      m = path.match(/^\/(.+?)\/(merge_requests|pulls?|issues)\/\d+(?:\.[A-Za-z]+)?(?:\/.*)?$/);
+      if (m) {
+        const p = m[2] === "merge_requests" || m[2] === "issues" ? m[1].replace(/\/-$/, "") : m[1];
+        return p.replace(/^\/+|\/+$/g, "");
+      }
+    } catch {}
+    return "";
+  }
+  m = s.match(/^(.+?)[#!]\d+$/);
+  return m ? m[1].trim() : "";
+}
+function taskProjectsOf(t){
+  const links = t.links && typeof t.links === "object" ? t.links : {};
+  const raw = [...arr(t.projects), t.project, taskRefProject(links.mr), taskRefProject(links.issue)];
+  const seen = new Set(), out = [];
+  for (const item of raw) {
+    if (typeof item !== "string") continue;
+    const s = item.trim(), k = s.toLowerCase();
+    if (s && !seen.has(k)) { seen.add(k); out.push(s) }
+  }
+  return out;
+}
+function taskPathsOf(t){
+  const links = t.links && typeof t.links === "object" ? t.links : {};
+  const raw = [...arr(t.paths), ...arr(links.workspaces).filter(w => typeof w === "string" && w.trim().startsWith("/"))];
+  const seen = new Set(), out = [];
+  for (const item of raw) {
+    if (typeof item !== "string") continue;
+    const np = normWsPath(item);
+    if (np && !seen.has(np)) { seen.add(np); out.push(np) }
+  }
+  return out;
+}
+function viewProjectScope(){
+  const full = new Set(), tails = new Set(), repoLow = new Set(), bare = new Set();
+  for (const p of arr(ui.snap?.pucks)) {
+    if (!inView(p)) continue;
+    if (p.project) {
+      const pl = String(p.project).trim().toLowerCase();
+      if (pl) { full.add(pl); if (pl.includes("/")) tails.add(pl.split("/").pop()) }
+    }
+    if (p.repo) repoLow.add(String(p.repo).trim().toLowerCase());
+  }
+  for (const r of ui.repoSet || []) {
+    const rl = String(r || "").trim().toLowerCase();
+    if (rl) repoLow.add(rl);
+  }
+  for (const rl of repoLow) if (!tails.has(rl)) bare.add(rl);
+  const pathNorm = ui.pathSet ? new Set([...ui.pathSet].map(normWsPath)) : null;
+  return {full, tails, repoLow, bare, pathNorm};
+}
+function taskProjectMatches(proj, vs){
+  const pl = String(proj || "").trim().toLowerCase();
+  if (!pl) return false;
+  if (pl.includes("/")) return vs.full.has(pl) || vs.bare.has(pl.split("/").pop());
+  return vs.full.has(pl) || vs.bare.has(pl) || vs.tails.has(pl) || vs.repoLow.has(pl);
+}
+function treeInView(tr, pathNorm){
+  if (!ui.paths) return true;
+  const np = tr && tr.path ? normWsPath(tr.path) : "";
+  return !!(np && pathNorm && pathNorm.has(np)) || !!(ui.repoSet && tr?.project && ui.repoSet.has(tr.project));
+}
+function taskInView(t, vs = null){
+  if (!ui.paths) return true;
+  const s = vs || viewProjectScope();
+  const pucks = arr(ui.snap?.pucks), trees = arr(ui.snap?.trees);
+  const links = t.links && typeof t.links === "object" ? t.links : {};
+  let hasSignal = false;
+  for (const np of taskPathsOf(t)) {
+    hasSignal = true;
+    if (s.pathNorm && s.pathNorm.has(np)) return true;
+    const hitPuck = pucks.find(p => p.path && normWsPath(p.path) === np && taskHostMatches(t, p));
+    if (hitPuck && inView(hitPuck)) return true;
+    const hitTree = trees.find(tr => tr && tr.path && normWsPath(tr.path) === np && taskHostMatches(t, tr));
+    if (hitTree && treeInView(hitTree, s.pathNorm)) return true;
+  }
+  for (const rawWs of arr(links.workspaces)) {
+    const ws = String(rawWs || "").trim();
+    if (!ws || ws.startsWith("/")) continue;
+    const wsBase = ws.split("/").pop();
+    const mPucks = pucks.filter(p => taskHostMatches(t, p) && (p.name === ws || p.path === ws || p.branch === ws
+      || (p.path && normWsPath(p.path).split("/").pop() === wsBase)));
+    if (mPucks.length) {
+      hasSignal = true;
+      if (mPucks.some(inView)) return true;
+      continue;
+    }
+    const mTrees = trees.filter(tr => tr && taskHostMatches(t, tr) && (tr.name === ws || tr.path === ws
+      || (tr.path && normWsPath(tr.path).split("/").pop() === wsBase)));
+    if (mTrees.length) {
+      hasSignal = true;
+      if (mTrees.some(tr => treeInView(tr, s.pathNorm))) return true;
+    }
+  }
+  const projs = taskProjectsOf(t);
+  if (projs.length) {
+    hasSignal = true;
+    if (projs.some(p => taskProjectMatches(p, s))) return true;
+  }
+  return !hasSignal;
+}
+function rawChiefTasks(){
   return arr(ui.snap?.tasks).filter(t => t && typeof t === "object" && typeof t.id === "string" && t.status !== "dropped");
+}
+function chiefTasks(){
+  const raw = rawChiefTasks();
+  if (!ui.paths) return raw;
+  const vs = viewProjectScope();
+  return raw.filter(t => taskInView(t, vs));
 }
 function taskMatches(t){
   const q = ui.q.trim().toLowerCase();
@@ -4317,13 +4436,20 @@ function taskNextCheckEl(t, now){
   const label = diff <= 60 ? "Next check now" : `Next check in ${taskSpan(diff)}`;
   return h("span", {class: "clnext", title: `Scheduled check at ${taskWhenClock(t.next_check)}`}, label);
 }
-function taskWsPuck(ws){
+function taskWsPuck(ws, t = null){
   if (!ui.snap || !ws) return null;
-  const base = ws.split("/").pop();
-  return ui.puckMap?.get(ws) || arr(ui.snap.pucks).find(p => p.path === ws || p.name === base || p.branch === ws) || null;
+  const norm = normWsPath(ws), base = norm.split("/").pop();
+  const pool = arr(ui.snap.pucks).filter(p => !ui.paths || inView(p));
+  const pick = list => list.find(p => p.path === ws || (p.path && normWsPath(p.path) === norm) || p.name === ws)
+    || list.find(p => p.name === base || p.branch === ws) || null;
+  if (t && t._runHost) {
+    const hit = pick(pool.filter(p => taskHostMatches(t, p)));
+    if (hit) return hit;
+  }
+  return pick(pool);
 }
-function taskHexChip(ws, tid, idx){
-  const p = taskWsPuck(ws);
+function taskHexChip(ws, tid, idx, t = null){
+  const p = taskWsPuck(ws, t);
   const label = p ? p.name : ws.split("/").pop() || ws;
   const st = p && STATE[p.state];
   const col = st ? c(st.color) : "var(--ds-border-default)";
@@ -4340,7 +4466,10 @@ function taskHexChip(ws, tid, idx){
     return h("button", {type: "button", id: `cl-hex-${tid}-${idx}`, class: "clhex", "data-ws": p.name, title: `Open ${p.name} (${st?.label || p.state || ""})`, onclick: () => openPuck(p)},
       hexSvg, h("span", {}, label));
   }
-  return h("span", {class: "clhex gone", "data-ws": ws, title: `${ws} (not currently on the board)`}, hexSvg, h("span", {}, label));
+  const norm = normWsPath(ws), base = norm.split("/").pop();
+  const hiddenOut = !!ui.paths && arr(ui.snap?.pucks).some(x => taskHostMatches(t, x) && !inView(x)
+    && (x.path === ws || (x.path && normWsPath(x.path) === norm) || x.name === ws || x.name === base || x.branch === ws));
+  return h("span", {class: "clhex gone", "data-ws": ws, title: hiddenOut ? `${ws} (outside this window's projects)` : `${ws} (not currently on the board)`}, hexSvg, h("span", {}, label));
 }
 function actChiefTask(t, op){
   if (ui.taskBusy[t.id]) return;
@@ -4399,7 +4528,7 @@ function taskRowEl(t, now){
         links.mr ? h("span", {class: "cltag"}, links.mr) : null,
         links.issue ? h("span", {class: "cltag"}, links.issue) : null),
       ws.length || whenBits.some(Boolean) ? h("div", {class: "clmeta"},
-        ws.length ? h("span", {class: "clhexes"}, ws.map((w, idx) => taskHexChip(w, tid, idx))) : null,
+        ws.length ? h("span", {class: "clhexes"}, ws.map((w, idx) => taskHexChip(w, tid, idx, t))) : null,
         whenBits.some(Boolean) ? h("span", {class: "clwhen"}, ...whenBits.filter(Boolean)) : null) : null,
       noteText ? h("div", {class: "clnote"}, noteText + noteAge) : null),
     h("div", {class: "clact"}, ...actions));
@@ -4433,11 +4562,15 @@ function renderTasks(main){
     summaryBits.length ? h("span", {class: "muted"}, summaryBits.join(" · ")) : null,
     all.length && searching() ? searchNote(matched.length) : null);
   if (!all.length) {
+    const hiddenByProject = !!ui.paths && rawChiefTasks().length > 0;
     return main.append(h("div", {class: "clv", id: "chief-list", tabindex: "-1"}, head,
       h("div", {class: "clempty"},
         icon("bookmark", 20, "clic"),
-        h("h3", {}, "Chief's list is clear"),
-        h("p", {}, "Tasks Chief owns or promises in chat appear here with their linked workspaces, next check, and latest note."))));
+        h("h3", {}, hiddenByProject ? "No tasks in this project" : "Chief's list is clear"),
+        h("p", {}, hiddenByProject
+          ? "Tasks belonging to other projects are hidden by the project selector."
+          : "Tasks Chief owns or promises in chat appear here with their linked workspaces, next check, and latest note."),
+        hiddenByProject ? h("button", {type: "button", class: "btn", onclick: () => { setPathFilter(null, null); post({cmd: "project", only: null}); render() }}, "Show all projects") : null)));
   }
   if (!matched.length) {
     return main.append(h("div", {class: "clv", id: "chief-list", tabindex: "-1"}, head,

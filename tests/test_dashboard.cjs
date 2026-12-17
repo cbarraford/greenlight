@@ -7781,6 +7781,90 @@ test("chief's list: nudge, close, drop, chat actions and narrow 480px layout wit
   assert.equal(await page.locator(".toast").count(), 0, "peer broadcast does not pop a toast");
 });
 
+test("chief's list: mc.paths scopes rows, badge counts, empty state, search, dual-host and workspace hex chips (#737)", async page => {
+  const now = Math.floor(Date.now() / 1000);
+  const s = tasksSnap([]);
+  s.pucks = [
+    {...puck("ws-alpha", "Alpha work", "working"), path: "/wt/alpha/ws-alpha", repo: "alpha", project: "acme/alpha", _runHost: "devbox"},
+    {...puck("ws-beta", "Beta work", "working"), path: "/wt/beta/ws-beta", repo: "beta", project: "acme/beta", _runHost: "devbox"},
+    {...puck("twin-ws", "Twin on devbox", "working"), path: "/wt/alpha/twin-ws", repo: "alpha", project: "acme/alpha", _runHost: "devbox"},
+    {...puck("twin-ws", "Twin on local", "working"), path: "/wt/beta/twin-ws", repo: "beta", project: "acme/beta", _runHost: "local"},
+  ];
+  s.trees = [];
+  s.tasks = [
+    {id: "t-a-ws", ts: now - 100000, status: "open", stalled: true, text: "Alpha stalled task",
+      done_when: "ci_green", links: {workspaces: ["ws-alpha"], mr: "#1", issue: null, chat: "main"},
+      projects: ["acme/alpha"], paths: ["/wt/alpha/ws-alpha"], _runHost: "devbox", last_note: "CI red", last_note_ts: now - 300},
+    {id: "t-a-gone", ts: now - 7200, status: "done", stalled: false, text: "Alpha cleaned-up task",
+      done_when: "workspace_removed", links: {workspaces: ["gone-alpha"], mr: null, issue: null, chat: "main"},
+      projects: ["acme/alpha"], paths: ["/wt/alpha/gone-alpha"], _runHost: "devbox", evidence: "removed", closed_at: now - 200},
+    {id: "t-a-unlinked", ts: now - 1800, status: "open", stalled: false, text: "Alpha unlinked reminder",
+      done_when: "manual", links: {workspaces: [], mr: null, issue: null, chat: "main_window"},
+      projects: ["acme/alpha"], paths: [], _runHost: "devbox", last_note: "created", last_note_ts: now - 1800},
+    {id: "t-b-ws", ts: now - 1200, status: "open", stalled: false, text: "Beta active task",
+      done_when: "mr_merged", links: {workspaces: ["ws-beta"], mr: "#2", issue: null, chat: "main"},
+      projects: ["acme/beta"], paths: ["/wt/beta/ws-beta"], _runHost: "devbox", last_note: "in review", last_note_ts: now - 100},
+    {id: "t-b-mr", ts: now - 900, status: "waiting", stalled: false, text: "Beta MR-only task",
+      done_when: "mr_merged", links: {workspaces: [], mr: "acme/beta#99", issue: null, chat: "main"},
+      projects: ["acme/beta"], paths: [], _runHost: "devbox", last_note: "waiting", last_note_ts: now - 50},
+    {id: "t-other-org", ts: now - 800, status: "open", stalled: false, text: "Other org alpha namesake",
+      done_when: "mr_merged", links: {workspaces: [], mr: "otherorg/alpha#5", issue: null, chat: "main"},
+      projects: ["otherorg/alpha"], paths: [], _runHost: "devbox", last_note: "created", last_note_ts: now - 800},
+    {id: "t-twin-local", ts: now - 700, status: "open", stalled: false, text: "Local twin beta task",
+      done_when: "manual", links: {workspaces: ["twin-ws"], mr: null, issue: null, chat: "main"},
+      projects: [], paths: [], _runHost: "local", last_note: "created", last_note_ts: now - 700},
+    {id: "t-cross", ts: now - 600, status: "open", stalled: false, text: "Cross-project coordination",
+      done_when: "manual", links: {workspaces: ["ws-alpha", "ws-beta"], mr: null, issue: null, chat: "main"},
+      projects: [], paths: [], _runHost: "devbox", last_note: "created", last_note_ts: now - 600},
+    {id: "t-global", ts: now - 500, status: "waiting", stalled: false, text: "Global unscoped task",
+      done_when: "manual", links: {workspaces: [], mr: null, issue: null, chat: "main"},
+      projects: [], paths: [], _runHost: "devbox", last_note: "created", last_note_ts: now - 500},
+  ];
+  await page.evaluate(snap => mc.update(snap), s);
+  await page.click("#bar .seg button[data-view=tasks]");
+
+  // All projects: all 9 tasks visible; stalled count is 1 (with asks class).
+  assert.equal(await page.locator("#chief-list .clrow").count(), 9);
+  assert.equal(await page.textContent("#bar .seg button[data-view=tasks] .fsn"), "1");
+  assert.equal(await page.locator("#bar .seg button[data-view=tasks] .fsn.asks").count(), 1);
+
+  // Select alpha: only alpha + cross + global tasks appear (5 total: 4 active, 1 stalled, 1 done).
+  await page.evaluate(() => mc.paths(["/wt/alpha/ws-alpha", "/wt/alpha/twin-ws"], ["alpha"]));
+  const alphaIds = await page.$$eval("#chief-list .clrow", es => es.map(e => e.dataset.task).sort());
+  assert.deepEqual(alphaIds, ["t-a-gone", "t-a-unlinked", "t-a-ws", "t-cross", "t-global"]);
+  assert.equal(await page.textContent("#bar .seg button[data-view=tasks] .fsn"), "1");
+  assert.equal(await page.getAttribute("#bar .seg button[data-view=tasks]", "aria-label"), "Chief's list, 4 open, 1 stalled");
+  // Cross-project task's in-view hex chip is a clickable button, while out-of-scope ws-beta is a non-clickable span.
+  assert.equal(await page.locator(".clrow[data-task=t-cross] button.clhex[data-ws=ws-alpha]").count(), 1);
+  assert.equal(await page.locator(".clrow[data-task=t-cross] button.clhex[data-ws=ws-beta]").count(), 0);
+  assert.equal(await page.locator(".clrow[data-task=t-cross] span.clhex.gone[data-ws=ws-beta]").count(), 1);
+
+  // Select beta: beta + local twin + cross + global appear (5 active, 0 stalled -> badge shows 5 without .asks).
+  await page.evaluate(() => mc.paths(["/wt/beta/ws-beta", "/wt/beta/twin-ws"], ["beta"]));
+  const betaIds = await page.$$eval("#chief-list .clrow", es => es.map(e => e.dataset.task).sort());
+  assert.deepEqual(betaIds, ["t-b-mr", "t-b-ws", "t-cross", "t-global", "t-twin-local"]);
+  assert.equal(await page.textContent("#bar .seg button[data-view=tasks] .fsn"), "5");
+  assert.equal(await page.locator("#bar .seg button[data-view=tasks] .fsn.asks").count(), 0);
+  assert.equal(await page.getAttribute("#bar .seg button[data-view=tasks]", "aria-label"), "Chief's list, 5 open");
+
+  // Search inside beta never matches hidden alpha tasks.
+  await page.fill("#q", "Alpha unlinked");
+  assert.match(await page.textContent("#chief-list .clempty h3"), /No matching tasks/);
+  await page.fill("#q", "");
+
+  // Narrow to an empty project with no global tasks -> project-filtered empty state with Show all projects button.
+  const noGlobal = structuredClone(s);
+  noGlobal.tasks = noGlobal.tasks.filter(t => t.id !== "t-global");
+  await page.evaluate(snap => mc.update(snap), noGlobal);
+  await page.evaluate(() => mc.paths([], ["gamma"]));
+  assert.equal(await page.locator("#chief-list .clrow").count(), 0);
+  assert.equal(await page.locator("#bar .seg button[data-view=tasks] .fsn").count(), 0);
+  assert.match(await page.textContent("#chief-list .clempty h3"), /No tasks in this project/);
+  await page.click("#chief-list .clempty button");
+  assert.deepEqual((await posts(page, "project")).at(-1), {cmd: "project", only: null});
+  assert.equal(await page.locator("#chief-list .clrow").count(), 8);
+});
+
 (async () => {
   const browser = await launchBrowser();
   let failed = 0;

@@ -1683,9 +1683,15 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     }
     func syncGlance(pucks rows: [[String: Any]]? = nil, usage: [[String: Any]]?? = nil, tasks: [[String: Any]]? = nil, refreshPucks: Bool = true) {
         let scopes = openWindowScopes().map(\.scope)
-        let scoped = (refreshPucks || lastGlanceScopes != scopes) ? appScopedPucks(rows ?? greenlight.pucks, scopes: scopes, trees: currentTrees) : nil
+        let scopesChanged = lastGlanceScopes != scopes
+        let allPucks = rows ?? greenlight.pucks
+        if let tasks { rawGlanceTasks = tasks }
+        let scoped = (refreshPucks || scopesChanged) ? appScopedPucks(allPucks, scopes: scopes, trees: currentTrees) : nil
+        let scopedTasks = (tasks != nil || refreshPucks || scopesChanged)
+            ? appScopedTasks(rawGlanceTasks, scopes: scopes, pucks: allPucks, trees: currentTrees)
+            : nil
         lastGlanceScopes = scopes
-        glance.update(pucks: scoped, usage: usage, tasks: tasks, asked: appScopedAskedWorkspaces)
+        glance.update(pucks: scoped, usage: usage, tasks: scopedTasks, asked: appScopedAskedWorkspaces)
     }
     func invalidateScopedSurfaces() {
         pushedBell = ""; pushedDecisions = ""; pushedDecisionsSig = ""
@@ -3160,6 +3166,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     private var lastThemeVarsKey = "", lastThemeVarsVal = ""
     private var pushedBellSig = "", pushedDecisionsSig = ""
     private var lastGlanceScopes = [ProjectScope]()
+    private var rawGlanceTasks: [[String: Any]] = []
 
     func pushDecisionsIfNeeded() {
         let hasPendingApprovals = greenlight.msgs.contains { !$0.approvals.isEmpty && $0.decided == nil }
@@ -3407,7 +3414,14 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             show(); web(showing: "hex").callJS("window.mc && mc.glance", [k])
         case .tasks:
             greenlight.inboxOpen = false; greenlight.settingsOpen = false
-            show(); web(showing: "hex").callJS("window.mc && mc.glance", ["tasks"])
+            if case let .l1(id) = selectTasksTarget(tasks: rawGlanceTasks, openWindows: openWindowScopes(), keyTarget: keyBannerTarget(),
+                                                    pucks: greenlight.pucks, trees: currentTrees),
+               let l = l1s[id] {
+                if l.down { l1Up(l) } else { presentWindow(l.w) }
+                l.web.callJS("window.mc && mc.glance", ["tasks"])
+            } else {
+                show(); web(showing: "hex").callJS("window.mc && mc.glance", ["tasks"])
+            }
         case .center: goUp()  // as the other ways up: Center rings the tab's workspace; mid-ride it queues
         case .basement: followDown(); basement()
         case .voice:  // the glance's switch is the main chat's voice (a start there stops another window's: Voice.start)
