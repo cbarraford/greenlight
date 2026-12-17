@@ -136,4 +136,28 @@ func runSessionUnitTests(check: (String, Bool) -> Void) {
         check("session: clearing chat and emptying composer clears persisted draft and scroll",
               r1Again.input.isEmpty && r1Again.savedScroll == nil)
     }
+
+    // 7. pendingMinimize preserves miniaturized: true during restore capture and clears once minimized
+    do {
+        final class FakeMinWindow: NSWindow {
+            var fakeMin = false
+            var minCalls = 0
+            override var isMiniaturized: Bool { fakeMin }
+            override func miniaturize(_ sender: Any?) { minCalls += 1; fakeMin = true }
+        }
+        let app = App()
+        let w = FakeMinWindow(contentRect: NSRect(x: 40, y: 40, width: 900, height: 600),
+                              styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                              backing: .buffered, defer: false)
+        app.pendingMinimize.insert(ObjectIdentifier(w))
+        let midSnap = app.captureWindowSnap(id: "l1:3", w: w, split: nil, paneShown: false)
+        check("session: pendingMinimize preserves miniaturized=true and visible=true before WindowServer commits",
+              midSnap.miniaturized && midSnap.visible)
+        app.miniaturizePending([w])
+        check("session: miniaturizePending calls miniaturize(nil) on un-minimized pending windows",
+              w.minCalls == 1 && w.isMiniaturized)
+        app.miniaturizePending([w])
+        check("session: miniaturizePending clears pendingMinimize once window reports isMiniaturized",
+              w.minCalls == 1 && !app.pendingMinimize.contains(ObjectIdentifier(w)))
+    }
 }

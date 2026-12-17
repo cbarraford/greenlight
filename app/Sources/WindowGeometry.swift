@@ -378,7 +378,7 @@ extension App {
         let isFS = w.styleMask.contains(.fullScreen)
         let isGuest = fsShare?.guest === w
         let isZoom = !isFS && !isGuest && w.isZoomed
-        let isMin = w.isMiniaturized
+        let isMin = w.isMiniaturized || pendingMinimize.contains(oid)
         let normalFrame: NSRect
         if let rf = restoreFrames[oid] {
             normalFrame = rf
@@ -623,10 +623,13 @@ extension App {
                 guard let self, let w = n.object as? NSWindow, self.sessionWinId(for: w) != nil else { return }
                 if name == NSWindow.didMoveNotification || name == NSWindow.didResizeNotification || name == NSWindow.didEndLiveResizeNotification {
                     self.noteNormalFrame(w)
+                } else if name == NSWindow.didMiniaturizeNotification || name == NSWindow.didDeminiaturizeNotification {
+                    self.pendingMinimize.remove(ObjectIdentifier(w))
                 } else if name == NSWindow.willCloseNotification {
                     let oid = ObjectIdentifier(w)
                     self.preZoomFrames[oid] = nil
                     self.preFullScreen[oid] = nil
+                    self.pendingMinimize.remove(oid)
                 }
                 self.scheduleSessionSave()
             }
@@ -663,7 +666,7 @@ extension App {
                 pendingFloor[id] = validTermFloor(tf)
             }
             let w = makeTermWindow(id, only: termOnly(id))
-            if let web = w.contentView as? WKWebView { revealOnPaint(w, web) }
+            if byId["term:\(id)"]?.miniaturized != true, let web = w.contentView as? WKWebView { revealOnPaint(w, web) }
         }
 
         // 3. Extra Center windows (l1Windows) and any L1 Basement that was active or sharing full screen
@@ -681,10 +684,10 @@ extension App {
                 let bFloor = floor != "greenlight" ? floor : "basement"
                 let (bw, _) = l1Basement(l, floor: bFloor)
                 l.down = (floor != "greenlight")
-                if let web = bw.contentView as? WKWebView { revealOnPaint(bw, web) }
+                if byId[baseId]?.miniaturized != true, let web = bw.contentView as? WKWebView { revealOnPaint(bw, web) }
             } else {
                 l.down = false
-                revealOnPaint(l.w, l.web)
+                if byId["l1:\(id)"]?.miniaturized != true { revealOnPaint(l.w, l.web) }
             }
         }
 
@@ -709,11 +712,11 @@ extension App {
         if needMainCenter {
             _ = window
             placeChat(present: false)
-            revealOnPaint(window, fluid)
+            if byId["main"]?.miniaturized != true { revealOnPaint(window, fluid) }
         }
         if needMainTerm {
             _ = termWindow
-            if let web = termWindow.contentView as? WKWebView { revealOnPaint(termWindow, web) }
+            if byId["term:0"]?.miniaturized != true, let web = termWindow.contentView as? WKWebView { revealOnPaint(termWindow, web) }
             wantTrees(.visit)
         }
         // Main popped-out chat window (even when launching into Basement/Pipe)
@@ -773,7 +776,7 @@ extension App {
             guard let w = liveWindows[id], let ws = byId[id] else { continue }
             if uitest { w.ignoresMouseEvents = true }
             if ws.miniaturized {
-                if uitest { w.orderBack(nil) } else { w.orderFront(nil) }
+                w.orderBack(nil)
                 if ws.zoomed && !w.isZoomed { w.zoom(nil) }
                 toMinimize.append(w)
                 continue
@@ -808,9 +811,16 @@ extension App {
             }
         }
 
-        // 10. Miniaturize minimized windows
-        for w in toMinimize {
-            if !w.isMiniaturized { w.miniaturize(nil) }
+        // 10. Miniaturize minimized windows asynchronously after applicationDidFinishLaunching commits orderBack,
+        // with a short retry in case macOS drops the first transition during launch activation or full-screen entry.
+        if !toMinimize.isEmpty {
+            pendingMinimize = Set(toMinimize.map { ObjectIdentifier($0) })
+            DispatchQueue.main.async { [weak self] in
+                self?.miniaturizePending(toMinimize)
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+                self?.miniaturizePending(toMinimize)
+            }
         }
 
         // 11. Re-enter full screen (and reattach any full-screen guest once its host finishes entering)
@@ -843,6 +853,7 @@ extension App {
                         self.syncOrbs()
                     }
                     self.pendingFSHosts.removeAll()
+                    self.pendingMinimize.removeAll()
                     if self.restoringSession {
                         self.restoringSession = false
                         self.scheduleSessionSave()
@@ -860,10 +871,22 @@ extension App {
 
         // Allow saving once the initial launch layout has settled (full-screen restores clear this in didEnterFullScreenNotification)
         if fsHosts.isEmpty {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            let settle = toMinimize.isEmpty ? 0.5 : 0.9
+            DispatchQueue.main.asyncAfter(deadline: .now() + settle) { [weak self] in
                 guard let self else { return }
+                self.pendingMinimize.removeAll()
                 self.restoringSession = false
                 self.scheduleSessionSave()
+            }
+        }
+    }
+
+    func miniaturizePending(_ wins: [NSWindow]) {
+        for w in wins where pendingMinimize.contains(ObjectIdentifier(w)) {
+            if w.isMiniaturized {
+                pendingMinimize.remove(ObjectIdentifier(w))
+            } else {
+                w.miniaturize(nil)
             }
         }
     }

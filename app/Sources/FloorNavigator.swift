@@ -143,6 +143,18 @@ extension App {
                 syncOrbs()
             }
             pendingFSHosts.remove(ObjectIdentifier(w))
+            if !pendingMinimize.isEmpty {
+                miniaturizePending(trackedWindows().map(\.w))
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                    guard let self else { return }
+                    self.pendingMinimize.removeAll()
+                    if self.pendingFSHosts.isEmpty && self.restoringSession {
+                        self.restoringSession = false
+                    }
+                    self.scheduleSessionSave()
+                }
+                return
+            }
             if pendingFSHosts.isEmpty && restoringSession {
                 restoringSession = false
             }

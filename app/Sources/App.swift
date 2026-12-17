@@ -45,6 +45,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     var lastKeyWindowId: String?
     var preZoomFrames = [ObjectIdentifier: NSRect]()
     var pendingFSHosts = Set<ObjectIdentifier>()
+    var pendingMinimize = Set<ObjectIdentifier>()
     var pendingRestoreShare: (host: NSWindow, guest: NSWindow, frame: NSRect)?
     let sessionSaveQ = DispatchQueue(label: "greenlight.sessionsave", qos: .utility)
     var sessionSaveWork: DispatchWorkItem?
