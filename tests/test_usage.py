@@ -1083,3 +1083,130 @@ for line in sys.stdin:
     assert time.monotonic() - t0 < 5.0, "coalesced notification + response must not block until timeout"
     assert res["ok"] is True and res["status"] == "reset_refresh_failed" and res["refresh_ok"] is False
     assert "succeeded, but refreshing displayed usage failed" in res["message"]
+
+
+def test_codex_rpc_kills_sigterm_ignoring_child_and_handles_unterminated_eof(monkeypatch, tmp_path):
+    """_codex_rpc suppresses TimeoutExpired in finally so proc.kill() runs and a confirmed result is preserved,
+    and _codex_rpc_read parses a trailing frame without a final newline on EOF."""
+    stubborn_bin = _write_fake_codex(tmp_path, """
+import json, signal, sys, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {}}), flush=True)
+    elif m == "account/rateLimitResetCredit/consume":
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"outcome": "reset"}}), flush=True)
+        time.sleep(30)
+""")
+    monkeypatch.setattr(usage.harness, "binary", lambda name: stubborn_bin if name == "codex" else name)
+    kind, res = usage._codex_rpc(os.environ.copy(), "account/rateLimitResetCredit/consume", {"idempotencyKey": "k-term"}, timeout=5)
+    assert kind == "ok" and res == {"outcome": "reset"}
+
+    no_nl_bin = _write_fake_codex(tmp_path, """
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {}}), flush=True)
+    elif m == "account/rateLimits/read":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"rateLimitResetCredits": {"availableCount": 1}}}))
+        sys.stdout.flush()
+        sys.exit(0)
+""")
+    monkeypatch.setattr(usage.harness, "binary", lambda name: no_nl_bin if name == "codex" else name)
+    kind2, res2 = usage._codex_rpc(os.environ.copy(), "account/rateLimits/read", {}, timeout=5)
+    assert kind2 == "ok" and res2 == {"rateLimitResetCredits": {"availableCount": 1}}
+
+
+def test_refresh_single_waits_for_held_usage_lock_and_persists(provider_home, monkeypatch):
+    """_refresh_single serializes behind an in-flight usage.current() holding usage.lock >2s and persists to usage.json."""
+    import fcntl
+    import threading
+
+    codex_dir = provider_home / ".codex"
+    codex_dir.mkdir(exist_ok=True)
+    (codex_dir / "auth.json").write_text(json.dumps({"tokens": {"access_token": "tok-c", "account_id": "acc"}}))
+    monkeypatch.delenv("GREENLIGHT_USAGE", raising=False)
+    now = int(time.time())
+    usage._save({"p": {"codex": {"id": "codex", "name": "Codex", "state": "ok", "at": now - 60,
+                                 "windows": [{"label": "5h", "pct": 95.0, "resets": now + 900}]}}})
+    fresh_rec = {
+        "plan_type": "pro",
+        "rate_limit": {"primary_window": {"used_percent": 0, "limit_window_seconds": 18000, "reset_at": now + 18000}},
+    }
+    monkeypatch.setattr(usage, "_get", lambda *a, **kw: fresh_rec)
+
+    usage.STATE.mkdir(parents=True, exist_ok=True)
+    lock_held = threading.Event()
+
+    def hold_lock():
+        with open(usage.STATE / "usage.lock", "w") as lf:
+            fcntl.flock(lf, fcntl.LOCK_EX)
+            lock_held.set()
+            time.sleep(2.2)  # exceeds the old 1.9s retry limit
+
+    holder = threading.Thread(target=hold_lock)
+    holder.start()
+    lock_held.wait(timeout=2.0)
+    try:
+        entry, _ = usage._refresh_single("codex", "default", require_live=True)
+    finally:
+        holder.join(timeout=5.0)
+    assert entry["state"] == "ok" and entry["windows"][0]["pct"] == 0.0
+    saved = usage._load()["codex"]
+    assert saved["windows"][0]["pct"] == 0.0, "post-reset usage must be persisted to usage.json after lock release"
+
+
+def test_uncertain_reset_skips_stale_rollout_and_normalizes_reset_edge_cases(provider_home, monkeypatch, capsys):
+    """Uncertain resets skip stale rollout fallback, normalize null counts & ISO/ms expiry, classify -32603/word-boundary HTTP errors, and work via dash CLI."""
+    import io
+
+    import dash
+
+    codex_dir = provider_home / ".codex"
+    codex_dir.mkdir(exist_ok=True)
+    (codex_dir / "auth.json").write_text(json.dumps({"tokens": {"access_token": "tok-c", "account_id": "acc"}}))
+    rdir = codex_dir / "sessions" / "2026" / "12" / "16"
+    rdir.mkdir(parents=True)
+    now = int(time.time())
+    (rdir / "rollout-recent.jsonl").write_text(json.dumps(_rollout_line(resets_at=now + 3600, ts=datetime.fromtimestamp(now, UTC).isoformat(), pct=98.0)) + "\n")
+    monkeypatch.delenv("GREENLIGHT_USAGE", raising=False)
+
+    # 1. Uncertain RPC error (-32603 and request ID containing '404' + timeout) skips rollout fallback
+    assert usage._is_uncertain_rpc_error({"code": -32603, "message": "upstream failure"}) is True
+    assert usage._is_uncertain_rpc_error({"code": -32000, "message": "request 140412 timed out"}) is True
+    assert usage._is_uncertain_rpc_error({"code": -32000, "message": "HTTP 404 resource missing"}) is False
+
+    monkeypatch.setattr(usage, "_codex_rpc", lambda env, m, p, timeout=20: ("rpc_error", {"code": -32603, "message": "upstream failure"}))
+    monkeypatch.setattr(usage, "_get", lambda *a, **kw: (_ for _ in ()).throw(usage.Failed("can't reach the usage API", "network")))
+    res_unc = usage.reset_subscription("codex")
+    assert res_unc["ok"] is False and res_unc["status"] == "uncertain" and res_unc["refresh_ok"] is False
+    assert "Display refresh also failed" in res_unc["message"]
+
+    # 2. null applicable_available_count falls back to available_count; ISO & ms expiresAt normalize to epoch seconds
+    assert usage._codex_reset_counts({"rate_limit_reset_credits": {"available_count": 2, "applicable_available_count": None}}) == (2, 2)
+    iso_exp = datetime.fromtimestamp(now + 86400, UTC).isoformat()
+    monkeypatch.setattr(usage, "_codex_rpc", lambda env, m, p, timeout=10: ("ok", {
+        "rateLimitResetCredits": {"availableCount": 2, "credits": [
+            {"id": "c-ms", "status": "available", "resetType": "codexRateLimits", "expiresAt": (now + 172800) * 1000},
+            {"id": "c-iso", "status": "available", "resetType": "codexRateLimits", "expiresAt": iso_exp},
+        ]},
+    }))
+    meta = usage._codex_reset_meta(None, 2, 2)
+    assert meta is not None and meta["credit_id"] == "c-iso" and meta["expires_at"] == now + 86400
+
+    # 3. dash._cli_misc(['usage-reset', ...]) dispatches cleanly and returns uncertain JSON on uncaught error
+    monkeypatch.setattr(dash.sys, "stdin", io.StringIO("{}"))
+    monkeypatch.setattr(usage, "reset_subscription", lambda prov, sub_id="default", **kw: {"ok": True, "status": "reset", "provider": prov, "subscription": sub_id})
+    assert dash._cli_misc(["usage-reset", "codex", "default"]) is True
+    cli_out = json.loads(capsys.readouterr().out)
+    assert cli_out["ok"] is True and cli_out["status"] == "reset"
+
+    monkeypatch.setattr(dash.sys, "stdin", io.StringIO("{}"))
+    monkeypatch.setattr(usage, "reset_subscription", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("boom")))
+    assert dash._cli_misc(["usage-reset", "codex", "default"]) is True
+    err_out = json.loads(capsys.readouterr().out)
+    assert err_out["ok"] is False and err_out["status"] == "uncertain" and err_out["uncertain"] is True

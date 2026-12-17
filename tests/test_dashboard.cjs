@@ -5580,17 +5580,27 @@ test("usage pop-up Reset is capability-gated, confirms with disclosures, cancels
   assert.equal(await page.$("#umpop .uconfirm"), null, "Escape cancels confirm first");
   assert.ok(await page.$("#umpop"), "pop-up stays open after cancelling confirm");
 
-  // Explicit confirmation executes scoped reset, shows busy state, then updates usage + reset time while leaving personal untouched
+  // Background poll while confirm is open updates creditId without closing confirm, and hides invalid expiry dates
   await page.click("#umpop .urow[data-id=work] .ureset-btn");
+  const rotated = baseUsage();
+  rotated[1].subscriptions[0].reset.credit_id = "cred-work-2";
+  rotated[1].subscriptions[0].reset.expires_at = 1e20;
+  await page.evaluate(u => mc.heartbeat({ts: Date.now() / 1000, scanned: 1, pucks: [], usage: u}), rotated);
+  assert.ok(await page.$("#umpop .uconfirm"), "confirm box stays open across heartbeat");
+  assert.doesNotMatch(await page.textContent("#umpop .uconfirm"), /Invalid Date/, "out-of-range expiry omitted");
+
+  // Explicit confirmation executes scoped reset, spins working icon, blocks duplicate clicks, then updates usage + reset time while leaving personal untouched
   await page.click("#umpop .uconfirm-btn");
   assert.equal(await page.getAttribute("#umpop .uconfirm-btn", "disabled"), "");
   assert.match(await page.textContent("#umpop .uconfirm-btn"), /Resetting/);
+  assert.equal(await page.$eval("#umpop .uconfirm-btn svg[data-icon=working]", el => getComputedStyle(el).animationName), "spin", "busy spinner must animate");
+  await page.evaluate(() => document.querySelector("#umpop .uconfirm-btn")?.dispatchEvent(new MouseEvent("click", {bubbles: true})));
   const sent = await page.evaluate(() => window.__posts.filter(m => m.cmd === "usageReset"));
   assert.equal(sent.length, 1);
   assert.equal(sent[0].provider, "codex");
   assert.equal(sent[0].subscription, "work");
   assert.equal(sent[0].host, "devbox");
-  assert.equal(sent[0].creditId, "cred-work-1");
+  assert.equal(sent[0].creditId, "cred-work-2");
   assert.ok(sent[0].idempotencyKey && sent[0].idempotencyKey.length >= 8);
 
   const afterReset = baseUsage();
@@ -5616,6 +5626,28 @@ test("usage pop-up Reset is capability-gated, confirms with disclosures, cancels
   await page.evaluate(() => mc.usageResetResult({ok: false, status: "nothing_to_reset", uncertain: false, provider: "codex", subscription: "work",
     message: "Reset not applied: no usage window is currently eligible."}));
   assert.match(await page.textContent("#umpop .urow[data-id=work] .uresult.bad"), /Reset not applied/);
+
+  // Background poll removing reset while confirm is open dismisses confirm with status note
+  await page.evaluate(u => mc.update({ts: Date.now() / 1000, scanned: 1, pucks: [], usage: u}), baseUsage());
+  await page.click("#umpop .urow[data-id=work] .ureset-btn");
+  assert.ok(await page.$("#umpop .uconfirm"));
+  await page.evaluate(u => mc.heartbeat({ts: Date.now() / 1000, scanned: 1, pucks: [], usage: u}), afterReset);
+  assert.equal(await page.$("#umpop .uconfirm"), null);
+  assert.match(await page.textContent("#umpop .urow[data-id=work] .uresult.warn"), /no longer available/);
+
+  // Unread reset feedback arriving while pop-up is closed survives reopening, then clears after being viewed
+  await page.evaluate(u => mc.update({ts: Date.now() / 1000, scanned: 1, pucks: [], usage: u}), baseUsage());
+  await page.click("#umpop .urow[data-id=work] .ureset-btn");
+  await page.click("#umpop .uconfirm-btn");
+  await page.keyboard.press("Escape");  // closes pop-up while reset is still in flight
+  assert.equal(await page.$("#umpop"), null);
+  await page.evaluate(() => mc.usageResetResult({ok: false, status: "uncertain", uncertain: true, provider: "codex", subscription: "work",
+    message: "Reset outcome is uncertain: transport dropped."}));
+  await page.click("#foot .um[data-id=codex]");
+  assert.match(await page.textContent("#umpop .urow[data-id=work] .uresult.warn"), /transport dropped/, "unread feedback must be shown on reopen");
+  await page.keyboard.press("Escape");
+  await page.click("#foot .um[data-id=codex]");
+  assert.equal(await page.$("#umpop .urow[data-id=work] .uresult"), null, "seen feedback clears after close");
 
   await page.keyboard.press("Escape");
   assert.equal(await page.$("#umpop"), null);

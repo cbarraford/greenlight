@@ -181,9 +181,6 @@ body.hasdock main{padding-right:var(--dock-w)}
 .urow .uconfirm-acts{display:flex;align-items:center;justify-content:flex-end;gap:var(--ds-space-8)}
 .urow .uconfirm .ubtn:not(.danger){background:var(--ds-bg-raised);border:1px solid var(--ds-border-subtle)}
 .urow .uconfirm .ubtn:not(.danger):hover:not(:disabled){background:var(--ds-element-hover)}
-.umpop .uspin{animation:uspin var(--ds-duration-spinner) linear infinite}
-@keyframes uspin{to{transform:rotate(360deg)}}
-@media (prefers-reduced-motion: reduce){.umpop .uspin{animation:none}}
 .umpop .ufoot{color:var(--ds-fg-faint);font:var(--ds-type-caption)}
 /* usage-meters:end */
 #umpop{z-index:40} .foot .ums{margin-left:auto} .foot.tightest .ums{flex-shrink:1;min-width:0;overflow-x:auto;scrollbar-width:none}  /* the meters end the footer (issue 393), on a workspace page too (no spacer there) */
@@ -2805,7 +2802,9 @@ function umUuid(){
 }
 function umExpiry(ts){
   if (!(ts > 0)) return "";
-  try { return new Date(ts * 1000).toLocaleDateString([], {month: "short", day: "numeric"}) } catch { return "" }
+  const d = new Date(ts * 1000);
+  if (!Number.isFinite(d.getTime())) return "";
+  try { return d.toLocaleDateString([], {month: "short", day: "numeric"}) } catch { return "" }
 }
 const umMark = id => ({claude: "claude", codex: "openai", agy: "agy", gemini: "agy"}[id] || "terminal");
 const umTone = pct => { const r = Math.round(pct); return r >= 100 ? "full" : r >= 80 ? "near" : "" };  // amber near the limit, red at it
@@ -2927,7 +2926,7 @@ function umConfirmBox(p, m){
     if (UM.pop) { umFill(UM.pop); umPlace(); UM.pop.querySelector(`.ureset-btn[data-key="${CSS.escape(m.key)}"]`)?.focus() }
   });
   const go = umEl("button", "ubtn danger uconfirm-btn",
-    busy ? dsIcon("working", 12, {cls: "uspin"}) : null,
+    busy ? dsIcon("working", 12) : null,
     busy ? "Resetting…" : "Confirm reset");
   Object.assign(go, {type: "button", disabled: busy});
   go.addEventListener("click", () => {
@@ -2967,7 +2966,7 @@ function umRow(p, parent){
     const avail = Number.isFinite(p.reset.available) && p.reset.available > 0 ? p.reset.available : 0;
     const availText = avail ? `${avail} reset ${avail === 1 ? "credit" : "credits"} available` : "Reset available";
     const btn = umEl("button", "ubtn ureset-btn",
-      busy ? dsIcon("working", 12, {cls: "uspin"}) : dsIcon("undo", 12),
+      busy ? dsIcon("working", 12) : dsIcon("undo", 12),
       busy ? "Resetting…" : "Reset…");
     Object.assign(btn, {type: "button", disabled: busy});
     btn.dataset.key = m.key;
@@ -2981,12 +2980,18 @@ function umRow(p, parent){
   }
   const fb = UM.feedback.get(m.key);
   if (fb && !isConfirm) {
+    fb.seen = true;
     const ic = fb.tone === "ok" ? "done-fill" : fb.tone === "warn" ? "needs-fill" : "crashed-fill";
     const res = umEl("div", `unote uresult ${fb.tone}`, dsIcon(ic, 12), fb.text);
     res.setAttribute("role", "status");
     r.append(res);
   }
   return r;
+}
+function umPruneFeedback(onlyProvider){
+  for (const [k, fb] of UM.feedback) {
+    if (fb && fb.seen && (!onlyProvider || k.startsWith(`${onlyProvider}#`))) UM.feedback.delete(k);
+  }
 }
 function umFill(pop){
   const p = UM.list.find(x => x.id === UM.at);
@@ -2995,8 +3000,14 @@ function umFill(pop){
   if (UM.confirm && !UM.busy.has(UM.confirm.key)) {
     const hit = rows.find(([row, par]) => umRowMeta(row, par).key === UM.confirm.key);
     if (!hit || !umCanReset(hit[0])) {
-      if (hit) UM.feedback.set(UM.confirm.key, {tone: "warn", text: "Reset is no longer available for this subscription."});
+      if (hit) UM.feedback.set(UM.confirm.key, {tone: "warn", text: "Reset is no longer available for this subscription.", seen: false});
       UM.confirm = null;
+    } else {
+      const nextCredit = hit[0].reset.credit_id || "";
+      if (nextCredit !== UM.confirm.creditId) {
+        UM.confirm.creditId = nextCredit;
+        UM.confirm.idempotencyKey = umUuid();
+      }
     }
   }
   const ae = document.activeElement, focusCls = pop.contains(ae) ? (ae.classList.contains("ucancel-btn") ? ".ucancel-btn" : ae.classList.contains("uconfirm-btn") ? ".uconfirm-btn" : ae.classList.contains("ureset-btn") && ae.dataset.key ? `.ureset-btn[data-key="${CSS.escape(ae.dataset.key)}"]` : null) : null;
@@ -3017,14 +3028,14 @@ function umResetResult(r){
   const text = String(r.message || (isUncertain
     ? (r.error ? `Reset outcome is uncertain: ${r.error}. Check your usage before trying again.` : "Reset outcome is uncertain. Check your usage before trying again.")
     : (r.error || (tone === "ok" ? "Usage reset confirmed and refreshed." : "Reset failed."))));
-  UM.feedback.set(key, {tone, text});
+  UM.feedback.set(key, {tone, text, seen: false});
   if (UM.pop) { umFill(UM.pop); umPlace() }
 }
 const umFind = id => [...document.querySelectorAll(".um")].find(x => x.dataset.id === id);
 const umFocusId = f => f.contains(document.activeElement) && document.activeElement.classList.contains("um") ? document.activeElement.dataset.id : null;
 const umRestoreFocus = (f, id) => { if (id) [...f.querySelectorAll(".um")].find(x => x.dataset.id === id)?.focus({preventScroll: true}) };
 function umSync(){ document.querySelectorAll(".um").forEach(b => b.setAttribute("aria-expanded", String(!!UM.pop && UM.at === b.dataset.id))) }
-function umClose(){ if (!UM.pop) return; UM.pop.remove(); UM.pop = null; UM.at = ""; UM.confirm = null; UM.feedback.clear(); umSync() }
+function umClose(){ if (!UM.pop) return; const prev = UM.at; UM.pop.remove(); UM.pop = null; UM.at = ""; UM.confirm = null; umPruneFeedback(prev); umSync() }
 function umPlace(){
   if (!UM.pop) return;
   const anchor = umFind(UM.at) || document.querySelector(".um");
@@ -3038,7 +3049,8 @@ function umPlace(){
 function umToggle(anchor){
   const id = anchor.dataset.id;
   if (UM.pop && UM.at === id) return umClose();
-  UM.at = id; UM.confirm = null; UM.feedback.clear();
+  if (UM.pop) umPruneFeedback(UM.at);
+  UM.at = id; UM.confirm = null;
   if (!UM.pop) {
     const pop = UM.pop = umEl("div", "umpop"); pop.id = "umpop"; pop.tabIndex = -1; pop.setAttribute("role", "dialog");
     document.body.append(pop);

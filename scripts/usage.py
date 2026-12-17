@@ -54,7 +54,10 @@ import subscriptions
 from greenlight import CONFIG, DEFAULT_AGENTS, STATE
 
 TTL, RATE_WAIT, KEYCHAIN_WAIT, TIMEOUT, RESET_TIMEOUT = 60, 300, 6 * 3600, 8, 20
+_CODEX_RPC_MAX_BUF = 4 * 1024 * 1024
 _SAFE_TOKEN_RE = re.compile(r"[A-Za-z0-9_.:-]{1,256}\Z")
+_HTTP_CLIENT_ERR_RE = re.compile(r"\b(?:400|401|403|404|409|422)\b")
+_HTTP_SERVER_ERR_RE = re.compile(r"\b(?:500|502|503|504)\b")
 NAMES = {"claude": "Claude", "codex": "Codex", "opencode": "OpenCode", "pi": "Pi", "agy": "Antigravity", "gemini": "Gemini"}
 CLAUDE_URL = "https://api.anthropic.com/api/oauth/usage"
 CODEX_URL = "https://chatgpt.com/backend-api/wham/usage"
@@ -269,8 +272,8 @@ def _codex_reset_counts(d):
         return 0, 0
     raw_avail = rlc.get("available_count")
     avail = max(0, int(raw_avail)) if _num(raw_avail) else 0
-    if "applicable_available_count" in rlc:
-        raw_app = rlc.get("applicable_available_count")
+    raw_app = rlc.get("applicable_available_count")
+    if raw_app is not None:
         applicable = max(0, int(raw_app)) if _num(raw_app) else 0
     else:
         applicable = avail
@@ -288,20 +291,27 @@ def _codex_env(explicit_root=None):
     return env
 
 
+def _parse_rpc_line(raw, req_id):
+    """Parse one JSON-RPC line matching `req_id`, or return None to keep reading."""
+    with contextlib.suppress(ValueError, UnicodeDecodeError):
+        msg = json.loads(raw.decode("utf-8"))
+        if isinstance(msg, dict) and msg.get("id") == req_id:
+            if "error" in msg and isinstance(msg["error"], dict):
+                return "rpc_error", msg["error"]
+            if "result" in msg:
+                return "ok", msg["result"]
+            return "bad_reply", None
+    return None
+
+
 def _codex_rpc_read(fd, buf, req_id, deadline):
     """Read newline-delimited JSON-RPC frames from unbuffered fd using `buf`, draining buffered lines before select()."""
     while True:
         while (nl := buf.find(b"\n")) != -1:
             raw = bytes(buf[:nl])
             del buf[:nl + 1]
-            with contextlib.suppress(ValueError, UnicodeDecodeError):
-                msg = json.loads(raw.decode("utf-8"))
-                if isinstance(msg, dict) and msg.get("id") == req_id:
-                    if "error" in msg and isinstance(msg["error"], dict):
-                        return "rpc_error", msg["error"]
-                    if "result" in msg:
-                        return "ok", msg["result"]
-                    return "bad_reply", None
+            if (parsed := _parse_rpc_line(raw, req_id)) is not None:
+                return parsed
         left = deadline - time.monotonic()
         if left <= 0:
             return "timeout", None
@@ -310,7 +320,12 @@ def _codex_rpc_read(fd, buf, req_id, deadline):
             continue
         chunk = os.read(fd, 4096)
         if not chunk:
+            if buf.strip() and (parsed := _parse_rpc_line(bytes(buf), req_id)) is not None:
+                buf.clear()
+                return parsed
             return "eof", None
+        if len(buf) + len(chunk) > _CODEX_RPC_MAX_BUF:
+            return "bad_reply", None
         buf.extend(chunk)
 
 
@@ -355,10 +370,10 @@ def _codex_rpc(env, method, params=None, timeout=15):
         with contextlib.suppress(OSError):
             if proc.stdout:
                 proc.stdout.close()
-        with contextlib.suppress(OSError):
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
             proc.terminate()
             proc.wait(timeout=2)
-        with contextlib.suppress(OSError):
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
             if proc.poll() is None:
                 proc.kill()
                 proc.wait(timeout=2)
@@ -384,7 +399,7 @@ def _codex_reset_meta(explicit_root, applicable, avail):
             return None
         if len(credits) >= int(rlc["availableCount"]):
             count = min(count, len(eligible))
-        picked = min(eligible, key=lambda c: c["expiresAt"] if _num(c.get("expiresAt")) and c["expiresAt"] > 0 else float("inf"))
+        picked = min(eligible, key=lambda c: exp if (exp := _epoch(c.get("expiresAt"))) and exp > 0 else float("inf"))
     noun = "credit" if count == 1 else "credits"
     meta = {
         "supported": True,
@@ -401,8 +416,8 @@ def _codex_reset_meta(explicit_root, applicable, avail):
             meta["title"] = picked["title"].strip()[:120]
         if isinstance(picked.get("description"), str) and picked["description"].strip():
             meta["description"] = picked["description"].strip()[:240]
-        if _num(picked.get("expiresAt")) and picked["expiresAt"] > 0:
-            meta["expires_at"] = int(picked["expiresAt"])
+        if (exp := _epoch(picked.get("expiresAt"))) and exp > 0:
+            meta["expires_at"] = exp
     return meta
 
 
@@ -862,34 +877,32 @@ def current(agents=None, refresh_ok=True, since=0, force=False):
     return _format_entries(entries, names)
 
 
-def _refresh_single(provider, sub_id, *, clear_reset_on_fail=False, require_live=False):
+def _refresh_single(provider, sub_id, *, require_live=False, lock_wait=25.0):
     """Force-refresh ONLY (provider, sub_id) in usage.json, leaving every other subscription untouched.
+    Waits up to `lock_wait` seconds for usage.lock so post-reset refreshes serialize behind in-flight polls.
     When `require_live` is True (post-reset), skips stale local rollout fallback so a failed API read is reported accurately."""
     key = subscriptions.key(provider, sub_id)
-    for attempt in range(20):
+
+    def _run(save):
+        entries = _load()
+        entries[key] = merge(entries.get(key), fetch(key, allow_rollout=not require_live))
+        if save:
+            with contextlib.suppress(OSError):
+                _save({"p": entries})
+        return entries[key], _format_entries(entries, _configured_names())
+
+    deadline = time.monotonic() + max(0.0, float(lock_wait))
+    while True:
         try:
             with _lock() as mine:
-                if not mine:
-                    if attempt < 19:
-                        time.sleep(0.1)
-                    continue
-                entries = _load()
-                new = fetch(key, allow_rollout=not require_live)
-                entries[key] = merge(entries.get(key), new)
-                if clear_reset_on_fail and (entries[key].get("state") != "ok" or (require_live and entries[key].get("src") != "api")):
-                    entries[key].pop("reset", None)
-                with contextlib.suppress(OSError):
-                    _save({"p": entries})
-                return entries[key], _format_entries(entries, _configured_names())
+                if mine:
+                    return _run(save=True)
         except OSError:
             break
-    entries = _load()
-    new = fetch(key, allow_rollout=not require_live)
-    merged = merge(entries.get(key), new)
-    if clear_reset_on_fail and (merged.get("state") != "ok" or (require_live and merged.get("src") != "api")):
-        merged.pop("reset", None)
-    entries[key] = merged
-    return merged, _format_entries(entries, _configured_names())
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.05)
+    return _run(save=False)
 
 
 def _is_uncertain_rpc_error(err):
@@ -899,10 +912,12 @@ def _is_uncertain_rpc_error(err):
     if code in (-32600, -32601, -32602):
         return False
     if any(k in msg for k in ("unauthorized", "forbidden", "invalid", "not found", "method not found",
-                              "no credit", "no_credit", "nothing to reset", "not eligible", "401", "403", "400", "404", "409", "422")):
+                              "no credit", "no_credit", "nothing to reset", "not eligible")) or _HTTP_CLIENT_ERR_RE.search(msg):
         return False
-    return any(k in msg for k in ("timeout", "timed out", "network", "connection", "500", "502", "503", "504",
-                                  "internal", "unavailable", "reset by peer", "eof", "broken pipe"))
+    if code == -32603:
+        return True
+    return any(k in msg for k in ("timeout", "timed out", "network", "connection",
+                                  "internal", "unavailable", "reset by peer", "eof", "broken pipe")) or bool(_HTTP_SERVER_ERR_RE.search(msg))
 
 
 def reset_subscription(provider, sub_id="default", credit_id=None, idempotency_key=None):
@@ -941,33 +956,31 @@ def reset_subscription(provider, sub_id="default", credit_id=None, idempotency_k
 
 
 def _finish_codex_reset(base, canon, sub, idem, kind, payload):
+    def _uncertain(detail):
+        entry, usage_list = _refresh_single(canon, sub, require_live=True)
+        ref_ok = entry.get("state") == "ok" and entry.get("src") == "api"
+        ref_note = "" if ref_ok else f" Display refresh also failed: {entry.get('note') or 'no answer'}."
+        return {**base, "ok": False, "status": "uncertain", "uncertain": True, "idempotency_key": idem,
+                "refresh_ok": ref_ok, "usage": usage_list,
+                "message": f"Reset outcome is uncertain: {detail}. Check your usage before trying again.{ref_note}"}
+
     if kind == "pre_error":
         return {**base, "ok": False, "status": "failed", "uncertain": False, "idempotency_key": idem,
                 "message": f"Reset failed before reaching Codex: {payload}."}
     if kind == "uncertain":
-        entry, usage_list = _refresh_single(canon, sub)
-        ref_ok = entry.get("state") == "ok"
-        ref_note = "" if ref_ok else f" Display refresh also failed: {entry.get('note') or 'no answer'}."
-        return {**base, "ok": False, "status": "uncertain", "uncertain": True, "idempotency_key": idem,
-                "refresh_ok": ref_ok, "usage": usage_list,
-                "message": f"Reset outcome is uncertain: {payload}. Check your usage before trying again.{ref_note}"}
+        return _uncertain(payload)
     if kind == "rpc_error":
         msg = str(payload.get("message") or "provider rejected the reset") if isinstance(payload, dict) else "provider rejected the reset"
-        uncertain = _is_uncertain_rpc_error(payload)
+        if _is_uncertain_rpc_error(payload):
+            return _uncertain(msg)
         entry, usage_list = _refresh_single(canon, sub)
-        ref_ok = entry.get("state") == "ok"
-        if uncertain:
-            ref_note = "" if ref_ok else f" Display refresh also failed: {entry.get('note') or 'no answer'}."
-            return {**base, "ok": False, "status": "uncertain", "uncertain": True, "idempotency_key": idem,
-                    "refresh_ok": ref_ok, "usage": usage_list,
-                    "message": f"Reset outcome is uncertain: {msg}. Check your usage before trying again.{ref_note}"}
         return {**base, "ok": False, "status": "failed", "uncertain": False, "idempotency_key": idem,
-                "refresh_ok": ref_ok, "usage": usage_list, "message": f"Reset failed: {msg}."}
+                "refresh_ok": entry.get("state") == "ok", "usage": usage_list, "message": f"Reset failed: {msg}."}
     outcome = payload.get("outcome") if isinstance(payload, dict) else None
     if outcome in ("reset", "alreadyRedeemed"):
         with contextlib.suppress(Exception):
             harness_limits.clear_limit(subscriptions.key(canon, sub))
-        entry, usage_list = _refresh_single(canon, sub, clear_reset_on_fail=True, require_live=True)
+        entry, usage_list = _refresh_single(canon, sub, require_live=True)
         if entry.get("state") == "ok" and entry.get("src") == "api":
             return {**base, "ok": True, "status": "reset", "outcome": outcome, "uncertain": False,
                     "idempotency_key": idem, "refresh_ok": True, "usage": usage_list,
@@ -986,12 +999,7 @@ def _finish_codex_reset(base, canon, sub, idem, kind, payload):
         return {**base, "ok": False, "status": "no_credit", "outcome": outcome, "uncertain": False,
                 "idempotency_key": idem, "refresh_ok": entry.get("state") == "ok", "usage": usage_list,
                 "message": "Reset not applied: no reset credits are available for this subscription."}
-    entry, usage_list = _refresh_single(canon, sub)
-    ref_ok = entry.get("state") == "ok"
-    ref_note = "" if ref_ok else f" Display refresh also failed: {entry.get('note') or 'no answer'}."
-    return {**base, "ok": False, "status": "uncertain", "uncertain": True, "idempotency_key": idem,
-            "refresh_ok": ref_ok, "usage": usage_list,
-            "message": f"Reset outcome is uncertain: Codex returned an unrecognized response. Check your usage before trying again.{ref_note}"}
+    return _uncertain("Codex returned an unrecognized response")
 
 
 if __name__ == "__main__":

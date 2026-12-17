@@ -747,12 +747,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     /// Returns the merged usage list now live for the requesting surface (Basement when `forTerminal`, else Center).
     @discardableResult func applyUsageUpdate(_ freshUsage: [[String: Any]], from sourceHost: String, forTerminal: Bool = false) -> [[String: Any]] {
         let onSecondary = isLocalHost(sourceHost) && !isLocalHost(host)
+        var updatedSnap = false, updatedTrees = false
         if onSecondary {
-            if var snap = localSnapObj { snap["usage"] = freshUsage; localSnapObj = snap }
-            if var trees = localTreesObj { trees["usage"] = freshUsage; localTreesObj = trees }
+            if var snap = localSnapObj { snap["usage"] = freshUsage; localSnapObj = snap; updatedSnap = true }
+            if var trees = localTreesObj { trees["usage"] = freshUsage; localTreesObj = trees; updatedTrees = true }
         } else {
-            if var snap = serverSnapObj { snap["usage"] = freshUsage; serverSnapObj = snap }
-            if var trees = serverTreesObj { trees["usage"] = freshUsage; serverTreesObj = trees }
+            if var snap = serverSnapObj { snap["usage"] = freshUsage; serverSnapObj = snap; updatedSnap = true }
+            if var trees = serverTreesObj { trees["usage"] = freshUsage; serverTreesObj = trees; updatedTrees = true }
         }
         if serverSnapObj != nil || localSnapObj != nil {
             publishDashSnap(heartbeat: true)
@@ -763,13 +764,16 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         if serverTreesObj != nil || localTreesObj != nil {
             publishTrees()
         }
-        let primary = forTerminal ? (lastTreesObj?["usage"] as? [[String: Any]]) : (dashSnapObj?["usage"] as? [[String: Any]])
-        let secondary = forTerminal ? (dashSnapObj?["usage"] as? [[String: Any]]) : (lastTreesObj?["usage"] as? [[String: Any]])
-        return primary ?? secondary ?? freshUsage
+        let dashUsage = updatedSnap ? (dashSnapObj?["usage"] as? [[String: Any]]) : nil
+        let treesUsage = updatedTrees ? (lastTreesObj?["usage"] as? [[String: Any]]) : nil
+        return (forTerminal ? (treesUsage ?? dashUsage) : (dashUsage ?? treesUsage)) ?? freshUsage
     }
 
+    private var usageResetGate = UsageResetGate()
+
     /// Executes a confirmed on-demand subscription usage reset via `dash.py usage-reset` on the owning host (issue 701).
-    func runUsageReset(_ b: [String: Any], from web: WKWebView?, replyFn: String, fallbackHost: String) {
+    func runUsageReset(_ b: [String: Any], from web: WKWebView?, forTerminal: Bool, fallbackHost: String) {
+        let replyFn = forTerminal ? "window.term && term.usageResetResult" : "window.mc && mc.usageResetResult"
         let provider = (b["provider"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let sub = (b["subscription"] as? String ?? "default").trimmingCharacters(in: .whitespacesAndNewlines)
         guard isValidUsageToken(provider), sub == "default" || isValidUsageToken(sub) else {
@@ -794,14 +798,21 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             serverUsage: serverUsage, localUsage: localUsage,
             primaryHost: host, fallbackHost: fallbackHost
         )
+        guard let gateKey = usageResetGate.begin(host: h, provider: provider, subscription: sub) else {
+            web?.callJS(replyFn, [["ok": false, "status": "failed", "uncertain": false,
+                                   "provider": provider, "subscription": sub,
+                                   "message": "A usage reset is already in progress for this subscription."]])
+            return
+        }
         greenlight.active()
         var out = ""
         ssh("\(pyCmd(on: h))/dash.py usage-reset \(shellQuote(provider)) \(shellQuote(sub))", on: h, stdin: bodyJSON,
             onLine: { out += $0 }, onExit: { [weak self, weak web] code in
+            self?.usageResetGate.end(gateKey)
             let parsed = out.hasPrefix("{") ? out.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } : nil
             if var obj = parsed, JSONSerialization.isValidJSONObject(obj) {
                 if let fresh = obj["usage"] as? [[String: Any]], let self {
-                    obj["usage"] = self.applyUsageUpdate(fresh, from: h, forTerminal: replyFn.contains("term."))
+                    obj["usage"] = self.applyUsageUpdate(fresh, from: h, forTerminal: forTerminal)
                 }
                 web?.callJS(replyFn, [obj])
             } else {

@@ -293,7 +293,7 @@ func usageOf(_ primary: [String: Any]?, _ secondary: [String: Any]?, primaryHost
 }
 
 /// Resolves which host owns a provider's usage entry for `dash.py usage-reset`: explicit valid host first, else whichever host
-/// reports a healthy entry for that provider, else any host reporting it, else fallback.
+/// `usageOf` selects for that provider, else any host reporting usage, else fallback.
 func resolveUsageHost(
     provider: String,
     explicit: String?,
@@ -303,17 +303,42 @@ func resolveUsageHost(
     fallbackHost: String
 ) -> String {
     if let explicit, explicit == primaryHost || explicit == "local" { return explicit }
-    let entry: ([[String: Any]]?) -> [String: Any]? = { list in list?.first { ($0["id"] as? String) == provider } }
-    let se = entry(serverUsage), le = entry(localUsage)
-    if let se, let le {
-        let ss = se["state"] as? String, ls = le["state"] as? String
-        return ((ss == "failed" || ss == "out") && ls == "ok") ? "local" : primaryHost
+    let merged = usageOf(
+        serverUsage.map { ["usage": $0] },
+        localUsage.map { ["usage": $0] },
+        primaryHost: primaryHost,
+        secondaryHost: "local"
+    )
+    if let match = merged?.first(where: { ($0["id"] as? String) == provider }),
+       let owner = match["_host"] as? String {
+        return owner
     }
-    if se != nil { return primaryHost }
-    if le != nil { return "local" }
     if serverUsage != nil && localUsage == nil { return primaryHost }
     if localUsage != nil && serverUsage == nil { return "local" }
     return fallbackHost
+}
+
+/// Tracks active on-demand usage resets across all Center and Basement windows so the same subscription
+/// cannot launch concurrent credit-consuming RPCs with distinct idempotency keys.
+struct UsageResetGate {
+    private var inFlight = Set<String>()
+
+    static func key(host: String, provider: String, subscription: String) -> String {
+        "\(host):\(provider)#\(subscription)"
+    }
+
+    mutating func begin(host: String, provider: String, subscription: String) -> String? {
+        let k = Self.key(host: host, provider: provider, subscription: subscription)
+        return inFlight.insert(k).inserted ? k : nil
+    }
+
+    mutating func end(_ key: String) {
+        inFlight.remove(key)
+    }
+
+    func isActive(host: String, provider: String, subscription: String) -> Bool {
+        inFlight.contains(Self.key(host: host, provider: provider, subscription: subscription))
+    }
 }
 
 /// Merges `dash.py trees` payloads from server and local Mac, deduplicating by path (native host wins) and combining `repoHosts`.

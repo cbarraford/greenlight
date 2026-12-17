@@ -142,7 +142,7 @@ extension App {
             }
         }
         if cmd == "rescan" { rescan() }
-        if cmd == "usageReset" { runUsageReset(b, from: from, replyFn: "window.mc && mc.usageResetResult", fallbackHost: l?.c.chatHost ?? greenlight.chatHost) }
+        if cmd == "usageReset" { runUsageReset(b, from: from, forTerminal: false, fallbackHost: l?.c.chatHost ?? greenlight.chatHost) }
         // Names go into a shell command: allow only what workspace names use (dash.py checks again).
         let isWsName = isValidWorkspaceName
         let badNameErr = "Unsupported characters in workspace name."

@@ -43,7 +43,4 @@
 .urow .uconfirm-acts{display:flex;align-items:center;justify-content:flex-end;gap:var(--ds-space-8)}
 .urow .uconfirm .ubtn:not(.danger){background:var(--ds-bg-raised);border:1px solid var(--ds-border-subtle)}
 .urow .uconfirm .ubtn:not(.danger):hover:not(:disabled){background:var(--ds-element-hover)}
-.umpop .uspin{animation:uspin var(--ds-duration-spinner) linear infinite}
-@keyframes uspin{to{transform:rotate(360deg)}}
-@media (prefers-reduced-motion: reduce){.umpop .uspin{animation:none}}
 .umpop .ufoot{color:var(--ds-fg-faint);font:var(--ds-type-caption)}
