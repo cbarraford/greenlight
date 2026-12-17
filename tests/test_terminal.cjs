@@ -5053,6 +5053,58 @@ test("OSC 7501 Program Status Protocol: working, blocked (with kind/msg), done, 
   assert.deepEqual(await page.evaluate(id => ({app: panes.get(id).osc7501?.app, kind: panes.get(id).osc7501?.kind}), p2), {app: "terraform", kind: "permission"});
 });
 
+test("project filter scopes Needs you, Working, and header waiting badge to in-view projects", async page => {
+  const trees = [
+    ...TREES.trees,
+    {ade: "cmux", project: "acme/other", name: "other-ws", path: "/w/other-ws", branch: "other-ws", main: false, agent: "done", state: "raised"},
+    {ade: "cmux", project: "acme/other", name: "other-work", path: "/w/other-work", branch: "other-work", main: false, agent: "working", state: "working"},
+  ];
+  await page.evaluate(t => {
+    term.projects([
+      {id: "proj-a", name: "Alpha", repos: ["octo/greenlight", "acme/widgets"], dirs: []},
+      {id: "proj-b", name: "Beta", repos: ["acme/other"], dirs: []},
+    ]);
+    term.workspaces({trees: t});
+  }, trees);
+  await page.evaluate(() => newTab("/w/other-ws"));
+  const pNeed = (await posts(page, "open")).pop().id;
+  await page.evaluate(() => newTab("/w/other-work"));
+  const pWork = (await posts(page, "open")).pop().id;
+  await page.evaluate(() => newTab("/w/fix-login"));
+  const pAlpha = (await posts(page, "open")).pop().id;
+  await page.evaluate(() => newTab("/w/sidebar"));  // move focus away so other tabs are in background
+  await page.evaluate(([a, b]) => {
+    term.feed(a, btoa(`\x1b]7501;state=working:app=claude\x1b\\`));
+    term.feed(a, btoa(`\x1b]7501;state=done:app=claude\x1b\\`));
+    term.feed(b, btoa(`\x1b]7501;state=working:app=claude\x1b\\`));
+  }, [pNeed, pWork]);
+  assert.equal(await page.locator("#tree .s-need .ws", {hasText: "other-ws"}).count(), 1, "All projects shows other-ws under Needs you");
+  assert.equal(await page.locator("#tree .s-work .ws", {hasText: "other-work"}).count(), 1, "All projects shows other-work under Working");
+  assert.equal(await page.locator("#shead .wait").isHidden(), false, "header wait badge visible in All projects");
+  assert.equal((await page.textContent("#shead .wait")).trim(), "1");
+  // Switch to Alpha only: Beta panes disappear from Needs you, Working, and header wait badge
+  await page.evaluate(() => term.only(["proj-a"]));
+  assert.equal(await page.locator("#tree .s-need").count(), 0, "Needs you hides out-of-project panes");
+  assert.equal(await page.locator("#tree .s-work").count(), 0, "Working hides out-of-project panes");
+  assert.equal(await page.locator("#shead .wait").isHidden(), true, "header wait badge hides out-of-project bells");
+  assert.equal((await posts(page, "badge")).at(-1).n, 0, "Dock badge drops out-of-project bells");
+  // An Alpha pane finishing appears in Needs you and clicking header wait badge jumps to it, not Beta's
+  await page.evaluate(id => {
+    term.feed(id, btoa(`\x1b]7501;state=working:app=claude\x1b\\`));
+    term.feed(id, btoa(`\x1b]7501;state=done:app=claude\x1b\\`));
+  }, pAlpha);
+  assert.equal(await page.locator("#tree .s-need .ws", {hasText: "fix-login"}).count(), 1, "in-project pane shows under Needs you");
+  assert.equal(await page.locator("#tree .s-need .ws", {hasText: "other-ws"}).count(), 0, "out-of-project pane stays hidden");
+  assert.equal((await page.textContent("#shead .wait")).trim(), "1");
+  await page.click("#shead .wait");
+  assert.equal(await page.evaluate(() => curWs), "/w/fix-login", "header wait badge focuses in-project pane");
+  // Switching back to All projects reveals Beta's pending bell and working pane again
+  await page.evaluate(() => term.only(null));
+  assert.equal(await page.locator("#tree .s-need .ws", {hasText: "other-ws"}).count(), 1, "All projects restores other-ws under Needs you");
+  assert.equal(await page.locator("#tree .s-work .ws", {hasText: "other-work"}).count(), 1, "All projects restores other-work under Working");
+  assert.equal((await page.textContent("#shead .wait")).trim(), "1");
+});
+
 test("OSC 8 hyperlinks and file:line paths show destination preview, require ⌘-click or Open button, and reject HTTP/1.1 false positives", async page => {
   await page.evaluate(() => openWs("/w/fix-login"));
   const id = (await posts(page, "open")).pop().id;
