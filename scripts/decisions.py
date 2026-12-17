@@ -553,20 +553,17 @@ def _deliver_fleet_review(rec_id, review_act, token):
         res = fleet_review.apply_proposal(prop_arg, state=STATE)
     except Exception as exc:  # noqa: BLE001 - release claim so user can retry on transient failure
         res = {"ok": False, "error": str(exc)[:200]}
-    if res.get("ok"):
-        said = str(res.get("summary") or "Applied.")
-        with book() as recs:
-            target = next((x for x in recs if x["id"] == rec_id), None)
-            if target is not None and target.get("did") == "running" and target.get("did_token") == token:
-                target.update(did="done", did_at=int(time.time()), did_said=said, action_id=res.get("action_id"))
-                target.pop("did_token", None)
-        return {"did": "tick", "id": rec_id, "said": said, "agent": False}
-    why = str(res.get("error") or "could not apply proposal")
+    ok = bool(res.get("ok"))
+    said = str(res.get("summary") or "Applied.") if ok else str(res.get("error") or "could not apply proposal")
     with book() as recs:
         target = next((x for x in recs if x["id"] == rec_id), None)
         if target is not None and target.get("did") == "running" and target.get("did_token") == token:
-            _reset_review_claim(target)
-    return {"did": "failed", "id": rec_id, "why": why}
+            if ok:
+                target.update(did="done", did_at=int(time.time()), did_said=said, action_id=res.get("action_id"))
+                target.pop("did_token", None)
+            else:
+                _reset_review_claim(target)
+    return {"did": "tick", "id": rec_id, "said": said, "agent": False} if ok else {"did": "failed", "id": rec_id, "why": said}
 
 
 def _claim_review_act(r, answer, via):

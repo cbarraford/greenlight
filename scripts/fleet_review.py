@@ -104,9 +104,8 @@ def _hash_for_state(value: Any, state: Path | None = None) -> str | None:
         return None
     if _is_default_state(state):
         return diag.h(value)
-    assert state is not None
     try:
-        salt_bytes = (Path(state) / "diag" / "salt").read_bytes()
+        salt_bytes = (_base(state) / "diag" / "salt").read_bytes()
         if len(salt_bytes) < 16:
             return None
         digest = hmac.new(salt_bytes, str(value).encode(), hashlib.sha256).hexdigest()
@@ -119,8 +118,7 @@ def _read_diag_events(after: float, now: float, state: Path | None = None) -> li
     if _is_default_state(state):
         raw = diag.read(after)
     else:
-        assert state is not None
-        base = Path(state) / "diag" / "events.jsonl"
+        base = _base(state) / "diag" / "events.jsonl"
         raw = []
         for f in [Path(f"{base}.{i}") for i in range(diag.KEEP, 0, -1)] + [base]:
             raw.extend(e for e in _read_jsonl(f) if (ts := _num(e.get("ts"))) is not None and ts >= after)
@@ -370,7 +368,7 @@ def _last_moves_by_ws(all_moves: list[dict[str, Any]]) -> dict[str, tuple[float,
     last_move: dict[str, tuple[float, str]] = {}
     for m in all_moves:
         ws_h, ts = m.get("ws_h"), _num(m.get("ts"))
-        if isinstance(ws_h, str) and ts is not None and ts >= last_move.get(ws_h, (-1.0, ""))[0]:
+        if isinstance(ws_h, str) and ws_h and ts is not None and ts >= last_move.get(ws_h, (-1.0, ""))[0]:
             last_move[ws_h] = (ts, str(m.get("to") or ""))
     return last_move
 
@@ -385,7 +383,8 @@ def _index_decision_names(
         ws = rec.get("workspace")
         if not isinstance(ws, str) or not ws:
             continue
-        name_by_h[_hash_for_state(ws, state) or ""] = ws
+        if ws_h := _hash_for_state(ws, state):
+            name_by_h[ws_h] = ws
         if rec.get("outcome") in ("merged", "removed"):
             closed_ws.add(ws)
     return name_by_h, closed_ws
@@ -410,7 +409,8 @@ def _unlisted_loopers(
         ws = rec.get("workspace")
         if not isinstance(ws, str) or not ws or ws in skip or not _is_stuck_decision(rec):
             continue
-        mv_ts, mv_to = last_move.get(_hash_for_state(ws, state) or "", (-1.0, ""))
+        ws_h = _hash_for_state(ws, state)
+        mv_ts, mv_to = last_move.get(ws_h, (-1.0, "")) if ws_h else (-1.0, "")
         ts = _decision_ts(rec, now)
         if mv_to in INACTIVE_STEPS or ts is None or ts < max(after, mv_ts):
             continue
@@ -720,6 +720,13 @@ def harness_by_step(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 # ---- throughput -------------------------------------------------------------------------------------------------------
 
+def _ws_merge_key(ws_name: Any, state: Path | None, fallback: str | None = None) -> str | None:
+    if isinstance(ws_name, str) and ws_name:
+        ws_h = _hash_for_state(ws_name, state)
+        return f"ws:{ws_h}" if ws_h else f"name:{ws_name}"
+    return fallback
+
+
 def compute_throughput(
     events: list[dict[str, Any]],
     rows: list[dict[str, Any]],
@@ -744,19 +751,15 @@ def compute_throughput(
                 merge_keys.add(f"ev:{anon}")
     for r in rows:
         mr = _as_dict(r.get("mr"))
-        if mr.get("state") == "merged":
-            mt = _parse_iso_ts(mr.get("merged_at"))
-            if mt is not None and after <= mt <= now:
-                ws_h = _hash_for_state(r.get("name"), state)
-                merge_keys.add(f"ws:{ws_h}" if ws_h else f"mr:{r.get('project')}:{mr.get('iid')}")
+        if mr.get("state") == "merged" and (mt := _parse_iso_ts(mr.get("merged_at"))) is not None and after <= mt <= now:
+            if key := _ws_merge_key(r.get("name"), state, f"mr:{r.get('project')}:{mr.get('iid')}"):
+                merge_keys.add(key)
     for entry in log_entries:
         ts = _num(entry.get("ts"))
         did = str(entry.get("did") or "")
         if ts is not None and after <= ts <= now and entry.get("ok") is not False and decisions_mod._MERGE_CMD_RE.match(did):
-            ws = entry.get("ws")
-            ws_h = _hash_for_state(ws, state) if isinstance(ws, str) and ws else None
-            if ws_h:
-                merge_keys.add(f"ws:{ws_h}")
+            if key := _ws_merge_key(entry.get("ws"), state):
+                merge_keys.add(key)
     days = max(0.0, (now - after) / 86400.0)
     merges, dispatches_n = len(merge_keys), len(ds)
     return {
@@ -1524,13 +1527,14 @@ def _has_unpushed_commits(path: str) -> bool:
         return True
 
 
-def _has_live_agent(path: str, wid: str, live_map: dict[str, Any] | None) -> str | None:
+def _live_agent_error(path: str, wid: str, live_map: dict[str, Any] | None) -> str | None:
     """Return refusal reason if an active agent is running or live-agent verification failed (fail closed)."""
     if live_map is None:
         return "could not verify live agents"
     try:
         import ade_basement  # noqa: PLC0415
-        if ade_basement._live_working_agent(path):
+        live_fn = getattr(ade_basement, "_live_working_agent", None)
+        if callable(live_fn) and live_fn(path):
             return "active agent running in worktree"
     except Exception:  # noqa: BLE001 - tmux server may not be running; dash.live_agents still guards below
         pass
@@ -1554,7 +1558,7 @@ def _kill_safety_error(
         return "dirty or unreadable worktree"
     if _has_unpushed_commits(path):
         return "unpushed local commits"
-    if live_err := _has_live_agent(path, str(wid), live_map):
+    if live_err := _live_agent_error(path, str(wid), live_map):
         return live_err
     if "head" in target and _git_head(path) != target["head"]:
         return "worktree HEAD changed since review"

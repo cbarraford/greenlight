@@ -641,7 +641,11 @@ def test_scoped_proposal_ids_preserve_stale_desk_targets(home, monkeypatch):
 
 def _init_repo_with_commit(repo_dir, *, push_to=None, extra_unpushed=False):
     repo_dir.mkdir(parents=True, exist_ok=True)
-    env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@e", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@e"}
+    env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@e", "GIT_AUTHOR_DATE": "2026-01-01T00:00:00Z",
+        "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@e", "GIT_COMMITTER_DATE": "2026-01-01T00:00:00Z",
+    }
     subprocess.run(["git", "init", "-q"], cwd=repo_dir, check=True, env=env)
     (repo_dir / "f.txt").write_text("v1\n", encoding="utf-8")
     subprocess.run(["git", "add", "f.txt"], cwd=repo_dir, check=True, env=env)
@@ -966,19 +970,33 @@ def test_deliver_fleet_review_failure_release_and_stale_running_reclaim(home, mo
     assert d_ok["did"] == "tick" and d_ok["agent"] is False
     assert json.loads(cfg_path.read_text())["routing"]["steps"]["verified"][0] == "agy"
 
-    # 4. A late-finishing caller holding the old token must NOT overwrite or wipe the completed record
+    # 4. A late-finishing caller holding an old token must NOT clobber an active reclaimed running claim (ok=False or ok=True)
     rec_id = decisions.load()[0]["id"]
+    with decisions.book() as recs:
+        recs[0].update(answer=tap_label, answered=int(NOW), did="running", did_at=int(time.time()), did_token="tok-new")
     monkeypatch.setattr(fleet_review, "apply_proposal", lambda *a, **kw: {"ok": False, "error": "late timeout"})
     decisions._deliver_fleet_review(rec_id, {"proposal_id": "x"}, "tok-old")
-    after_late = decisions.load()[0]
-    assert after_late["did"] == "done" and after_late["answer"] == tap_label
+    mid = decisions.load()[0]
+    assert mid["did"] == "running" and mid["did_token"] == "tok-new"
+    monkeypatch.setattr(fleet_review, "apply_proposal", lambda *a, **kw: {"ok": True, "summary": "late ok", "action_id": "act-late"})
+    decisions._deliver_fleet_review(rec_id, {"proposal_id": "x"}, "tok-old")
+    mid2 = decisions.load()[0]
+    assert mid2["did"] == "running" and mid2["did_token"] == "tok-new" and mid2.get("action_id") != "act-late"
 
 
 def test_custom_state_isolation_parse_since_and_grouped_duplicate_match(home, tmp_path):
     custom = tmp_path / "custom-home"
     (custom / "diag").mkdir(parents=True)
-    # Missing salt in custom state must return None (never touch or match default home salt)
+    # Missing salt in custom state must return None (never touch default home salt), while log.jsonl merges still count & dedupe!
     assert fleet_review._hash_for_state("alpha", state=custom) is None
+    ts_in = datetime.datetime.fromtimestamp(NOW - 1 * DAY, tz=datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    (custom / "last.json").write_text(json.dumps({"rows": [_row("w1", step="done", owner="done", mr_state="merged", iid=1, merged_at=ts_in)]}), encoding="utf-8")
+    _write_jsonl(custom / "log.jsonl", [
+        {"ts": NOW - 1 * DAY, "ws": "w1", "did": "ran gh pr merge 1 --squash", "ok": True},
+        {"ts": NOW - 1 * DAY, "ws": "w2", "did": "ran gh pr merge 2 --squash", "ok": True},
+    ])
+    rev_nosalt = fleet_review.compute(NOW - 7 * DAY, now=NOW, state=custom)
+    assert rev_nosalt["throughput"]["merges"] == 2
 
     (custom / "diag" / "salt").write_bytes(b"0123456789abcdef0123456789abcdef")
     h_custom = fleet_review._hash_for_state("alpha", state=custom)
@@ -988,6 +1006,17 @@ def test_custom_state_isolation_parse_since_and_grouped_duplicate_match(home, tm
     ])
     rev = fleet_review.compute(0.0, now=100.0, state=custom)
     assert rev["throughput"]["merges"] == 1
+
+    # write_report LRU recency refresh keeps re-emitted proposal IDs when proposals.json exceeds 100 entries
+    rdir = custom / "reports"
+    rdir.mkdir(parents=True, exist_ok=True)
+    seed = {f"p-{i}": {"id": f"p-{i}", "kind": "finish_first"} for i in range(100)}
+    (rdir / "proposals.json").write_text(json.dumps(seed), encoding="utf-8")
+    def _ff(pid):
+        return {"id": pid, "kind": "finish_first", "title": pid, "rationale": "r", "label": "Hold intake"}
+    fleet_review.write_report({**rev, "proposals": [_ff("p-0"), _ff("p-new")]}, state=custom)
+    idx_after = json.loads((rdir / "proposals.json").read_text(encoding="utf-8"))
+    assert len(idx_after) == 100 and "p-0" in idx_after and "p-new" in idx_after and "p-1" not in idx_after
 
     # _parse_since handles weeks and rejects invalid specs cleanly
     assert fleet_review._parse_since("2w", NOW) == NOW - 14 * DAY
