@@ -664,3 +664,34 @@ def test_cross_repo_isolation_freeform_reply_and_malformed_json_safety(promo_env
     free_res = decisions.deliver(_reply(rec_ms["question"], "Only for release branches please"))
     assert free_res["did"] == "chief" and free_res["id"] == rec_ms["id"]
     assert not any(p["repo"] == "acme/free" for p in autonomy.settings()["promotions"])
+
+
+def test_deadline_defaults_and_promotions_coexist(promo_env):
+    """Deadline-defaulted answers never self-confirm promotion agreement; promotion/demotion are excluded from deadlines."""
+    assert not autonomy.deadline_eligible("promotion")
+    assert not autonomy.deadline_eligible("demotion")
+
+    # 12 deadline-defaulted records with auto-band proposals: must NOT count as user agreement for promotion
+    _seed_decisions("keep-draft", "acme/dl", 12, agree=12, good_outcomes=12, id_prefix="dl", answer_via="deadline")
+    assert autonomy.promotion_candidates(now=NOW) == []
+
+    # 10 user-answered records + 1 undone deadline record whose re-ask the user disagreed with (10/11 < 95%) blocks promotion
+    _seed_decisions("keep-draft", "acme/dl2", 10, agree=10, good_outcomes=10, id_prefix="u", answer_via="inbox")
+    _seed_decisions("keep-draft", "acme/dl2", 1, agree=1, good_outcomes=1, id_prefix="dlu", answer_via="deadline")
+    with decisions.book() as book:
+        book.append({
+            "id": "dlu-reask", "ts": NOW - 60, "via": "ping", "key": "@undo:dl1", "kind": "keep-draft",
+            "question": "Undo: keep draft?", "options": list(KD_OPTS), "repo": "acme/dl2",
+            "answer": KD_OPTS[0], "answered": NOW - 30, "answer_via": "inbox", "choice": 0, "closed": None,
+        })
+    autonomy.audit({"act": "deadline", "record": "dlu-0", "kind": "keep-draft", "choice": KD_OPTS[1],
+                    "undone": True, "reasked_record": "dlu-reask"})
+    assert autonomy.promotion_candidates(now=NOW) == []
+
+    # Report surfaces both deadline and promotion fields, and audit log formats deadline entries cleanly
+    rep = autonomy.report()
+    for field in ("deadline", "deadline_kinds", "round_times", "round_tz", "promotions", "never_promote", "promotion_candidates"):
+        assert field in rep
+    assert autonomy._format_audit_what(
+        {"act": "deadline", "kind": "keep-draft", "choice": "keep draft", "undone": True}
+    ) == "deadline keep-draft: keep draft UNDONE"

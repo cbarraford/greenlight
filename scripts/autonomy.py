@@ -1358,7 +1358,7 @@ def _eval_promo_group(kind, repo, group_recs, by_id, reasked, s):
         rid = r.get("id") if isinstance(r.get("id"), str) else None
         prob = decisions._num(prop.get("prob")) if prop else None
         bname = decisions.band(prob) if prob is not None else ("auto" if r.get("answer_via") == "auto" else None)
-        verdict = (by_id.get(reasked.get(rid)) if r.get("answer_via") == "auto" else r) if prop else None
+        verdict = (by_id.get(reasked.get(rid)) if r.get("answer_via") in ("auto", "deadline") else r) if prop else None
         if (prop and bname == "auto" and verdict is not None and verdict.get("answer") is not None
                 and isinstance(prop.get("index"), int) and not isinstance(prop["index"], bool)):
             c_risk = _promo_choice_risk(r, prop)
