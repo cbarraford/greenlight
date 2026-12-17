@@ -198,6 +198,26 @@ func mergeSnapshots(_ primary: [String: Any]?, _ secondary: [String: Any]?, prim
     return out
 }
 
+/// Resolves which host owns a Chief task for `dash.py chief-task`: explicit valid host first, else whichever host's
+/// current snapshot lists that task id (so single-snapshot mode never routes a server task to a Mac-scoped window's
+/// `winHost` or vice versa), else the active snapshot's host or fallback.
+func resolveTaskHost(
+    id: String,
+    explicit: String?,
+    serverTasks: [[String: Any]]?,
+    localTasks: [[String: Any]]?,
+    primaryHost: String,
+    fallbackHost: String
+) -> String {
+    if let explicit, explicit == primaryHost || explicit == "local" { return explicit }
+    let hasTask: ([[String: Any]]?) -> Bool = { list in list?.contains { ($0["id"] as? String) == id } == true }
+    if hasTask(serverTasks) { return primaryHost }
+    if hasTask(localTasks) { return "local" }
+    if serverTasks != nil && localTasks == nil { return primaryHost }
+    if localTasks != nil && serverTasks == nil { return "local" }
+    return fallbackHost
+}
+
 // Heartbeats share the full merge's clock and meter rules without tagging or deduplicating rows.
 func mergedDashboardMetadata(_ primary: [String: Any]?, _ secondary: [String: Any]?, primaryHost: String, secondaryHost: String) -> [String: Any] {
     var out: [String: Any] = ["ts": max(primary?["ts"] as? Int ?? 0, secondary?["ts"] as? Int ?? 0),

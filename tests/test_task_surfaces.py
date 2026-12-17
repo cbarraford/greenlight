@@ -1,5 +1,6 @@
 """Tests for Chief's task ledger surfaces (#646): chat.context_note TASKS block, snapshot items, nudge, and dash.py actions."""
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -140,6 +141,84 @@ def test_context_note_respects_scoped_window_and_prompt_mentions_closures(gl_hom
     note_disambig = chat.context_note("status", seen=disambig_seen, allow={"ws-in@id-deadbeef": ("github", "acme/alpha", "#1", "sha1")}, now=now)
     assert t_in["id"] in note_disambig and t_out["id"] not in note_disambig
 
+    # Cleaned-up workspace closure whose watch.project matches the scoped window is still announced unprompted.
+    t_cleaned = tasks.add("Clean up fixture branch", done_when="workspace_removed", workspaces=["gone-fix"], now=now - 1000)
+    raw = json.loads(tasks.file().read_text())
+    for r in raw["tasks"]:
+        if r["id"] == t_cleaned["id"]:
+            r["watch"] = {"project": "acme/alpha"}
+    tasks.file().write_text(json.dumps(raw))
+    tasks.close(t_cleaned["id"], evidence="workspace removed: gone-fix", now=now - 30)
+    allow_with_proj = dash.BoardAllow({})
+    allow_with_proj.projects = ["acme/alpha"]
+    allow_with_proj.outside = ["other/repo"]
+    clean_seen = {"key": "claude:s5d", "board": None, "lines": {}, "context": {}}
+    note_cleaned = chat.context_note("status", seen=clean_seen, allow=allow_with_proj, now=now)
+    assert t_cleaned["id"] in note_cleaned and "workspace removed: gone-fix" in note_cleaned
+
+
+def test_future_time_reminder_not_stalled_and_nudge_preserves_schedule(gl_home, monkeypatch):
+    import ws_state
+
+    monkeypatch.setattr(ws_state, "top", lambda *a, **kw: [])
+    now = 1_800_000_000
+    # Created 48h ago, due 72h in the future -> must NOT be stalled.
+    future_iso = "2027-01-20T09:00:00Z"
+    t_rem = tasks.add("Send Friday release notes", done_when=f"time:{future_iso}", now=now - 48 * 3600)
+    expected_nc = tasks.parse_iso(future_iso)[1]
+    assert not tasks.is_stalled(t_rem, now=now)
+    snap = tasks.snapshot_items(now=now)
+    assert snap[0]["id"] == t_rem["id"] and snap[0]["stalled"] is False
+
+    seen = {"key": "claude:rem", "board": None, "lines": {}, "context": {}}
+    note = chat.context_note("hi", seen=seen, now=now)
+    assert t_rem["id"] in note and "[STALLED]" not in note
+
+    # Nudging a future reminder preserves its scheduled reminder timestamp instead of clobbering to ts + 3600.
+    nudged, _ = tasks.nudge(t_rem["id"], [], now=now)
+    assert nudged["next_check"] == expected_nc
+
+    # Once past the reminder time, it IS stalled.
+    assert tasks.is_stalled(nudged, now=expected_nc + 60)
+
+    # Non-finite stall_after falls back to STALL_AFTER (24h) without crashing.
+    assert tasks.is_stalled({**t_rem, "done_when": "manual", "due": None, "stall_after": float("inf")}, now=now) is True
+
+
+def test_nudge_manual_young_task_missing_scan_and_concurrent_close(gl_home, monkeypatch):
+    now = 1_800_000_000
+    rows = [
+        {"id": "1", "name": "ws-m", "path": "/w/ws-m", "project": "acme/repo", "forge": "github",
+         "next": {"step": "done", "owner": "me"}, "mr": {"ref": "#5", "state": "merged"}},
+    ]
+    # 1. Manual task younger than 24h still invokes judge on nudge.
+    t_man = tasks.add("Verify deploy logs", done_when="manual", workspaces=["ws-m"], now=now - 120)
+    judged = []
+
+    def fake_judge(state, question):
+        judged.append((state, question))
+        return {"value": True, "prob": 0.95}
+
+    closed_man, _ = tasks.nudge(t_man["id"], rows, judge=fake_judge, now=now)
+    assert len(judged) == 1 and closed_man["status"] == "done"
+
+    # 2. Nudging via dash.chief_task_op when last.json is absent never falsely closes a workspace_removed task.
+    t_rm = tasks.add("Wait for worktree removal", done_when="workspace_removed", workspaces=["remote-ws"], now=now - 36 * 3600)
+    monkeypatch.setattr(dash, "poke_streams", lambda: None)
+    res_no_scan = dash.chief_task_op("nudge", t_rm["id"])
+    assert res_no_scan["ok"] is True and res_no_scan["task"]["status"] == "open"
+
+    # 3. Concurrent close during a slow forge check is never overwritten with 'checked now' / next_check.
+    t_race = tasks.add("Watch MR merge", done_when="mr_merged", mr="acme/repo#88", now=now - 600)
+
+    def racing_forge(kind, project, number, forge_name):
+        tasks.close(t_race["id"], evidence="closed concurrently", now=now)
+        return "opened"
+
+    after_race, _ = tasks.nudge(t_race["id"], [], forge=racing_forge, now=now)
+    assert after_race["status"] == "done" and after_race["next_check"] is None
+    assert not any(h.get("note") == "checked now" for h in after_race["history"])
+
 
 def test_context_note_carries_over_closures_truncated_by_cap(gl_home, monkeypatch):
     import ws_state
@@ -167,6 +246,14 @@ def test_context_note_carries_over_closures_truncated_by_cap(gl_home, monkeypatc
 
     note3 = chat.context_note("done", seen=seen, task_cap=1600, now=now + 20)
     assert note3 == ""
+
+    # Tight cap never wedges with an empty "Closed since last turn:\n(+N more closed)" header, and huge timestamps don't crash.
+    t_huge = tasks.add("Huge ts task", now=now - 500)
+    tasks.close(t_huge["id"], evidence="done with odd ts", now=10**18)
+    block_huge, emitted_huge = tasks.format_context(tasks.load(), since=now - 100, cap=190, now=now)
+    assert len(block_huge) <= 190
+    assert "(+1 more closed)" not in block_huge
+    assert t_huge["id"] in emitted_huge
 
 
 def test_snapshot_items_and_malformed_records_are_resilient(gl_home):
@@ -217,7 +304,7 @@ def test_nudge_closes_satisfied_task_or_notes_checked_now(gl_home):
 
     closed_rec, closed_line = tasks.nudge(t_ci["id"], rows, now=now)
     assert closed_rec["status"] == "done"
-    assert "CI green" in (closed_rec.get("evidence") or "") or "passed" in (closed_rec.get("evidence") or "") or closed_rec.get("evidence")
+    assert "CI green" in (closed_rec.get("evidence") or "") or "passed" in (closed_rec.get("evidence") or "")
     assert "closed" in closed_line
 
     still_rec, still_line = tasks.nudge(t_open["id"], rows, now=now)
@@ -261,7 +348,7 @@ def test_dash_chief_task_op_and_cli_and_stream_delta(gl_home, monkeypatch):
     proc = subprocess.run(
         [sys.executable, str(Path(__file__).resolve().parent.parent / "scripts" / "dash.py"), "chief-task", "nudge", t3["id"]],
         capture_output=True, text=True, check=False,
-        env={**__import__("os").environ, "GREENLIGHT_HOME": str(gl_home)},
+        env={**os.environ, "GREENLIGHT_HOME": str(gl_home)},
     )
     assert proc.returncode == 0, proc.stderr
     parsed = json.loads(proc.stdout)
@@ -271,7 +358,7 @@ def test_dash_chief_task_op_and_cli_and_stream_delta(gl_home, monkeypatch):
     proc_missing = subprocess.run(
         [sys.executable, str(Path(__file__).resolve().parent.parent / "scripts" / "dash.py"), "chief-task", "close", "t-deadbeef"],
         capture_output=True, text=True, check=False,
-        env={**__import__("os").environ, "GREENLIGHT_HOME": str(gl_home)},
+        env={**os.environ, "GREENLIGHT_HOME": str(gl_home)},
     )
     parsed_missing = json.loads(proc_missing.stdout)
     assert parsed_missing["ok"] is False

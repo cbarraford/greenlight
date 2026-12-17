@@ -7213,10 +7213,16 @@ test("chief's list: empty state renders cleanly with no count badge and works wi
   await page.evaluate(s => mc.update(s), {...tasksSnap([]), pucks: []});
   assert.equal(await page.locator("#bar .seg button[data-view=tasks] .fsn").count(), 0);
   assert.equal(await page.locator("#bar .seg button[data-view=tasks]").isDisabled(), false);
+  assert.equal(await page.locator("#bar .seg button[data-view=overview]").isDisabled(), true);
+  assert.equal(await page.locator("#bar .seg button[data-view=list]").isDisabled(), true);
   await page.click("#bar .seg button[data-view=tasks]");
   assert.equal(await page.getAttribute("#bar .seg button[data-view=tasks]", "aria-pressed"), "true");
   assert.match(await page.textContent("#chief-list .clempty h3"), /Chief's list is clear/);
   assert.equal(await page.locator("#chief-list .clrow").count(), 0);
+  // Zero-workspace board never traps the user in Chief's list: Overview becomes clickable to return.
+  assert.equal(await page.locator("#bar .seg button[data-view=overview]").isDisabled(), false);
+  await page.click("#bar .seg button[data-view=overview]");
+  assert.equal(await page.getAttribute("#bar .seg button[data-view=overview]", "aria-pressed"), "true");
 });
 
 test("chief's list: renders stalled, open, waiting and done states with hexes, next check, last note and search", async page => {

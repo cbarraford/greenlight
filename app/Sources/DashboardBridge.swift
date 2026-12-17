@@ -334,7 +334,14 @@ extension App {
         if cmd == "chiefTask", let op = b["op"] as? String, ["close", "drop", "nudge"].contains(op), let id = b["id"] as? String {
             guard isValidTaskID(id) else { from.callJS("window.mc && mc.chiefTask", [["ok": false, "op": op, "id": id, "error": "Invalid task id."]]); return }
             var out = ""
-            let h = (b["host"] as? String).flatMap { $0 == host || $0 == "local" ? $0 : nil } ?? winHost
+            let h = resolveTaskHost(
+                id: id,
+                explicit: b["host"] as? String,
+                serverTasks: serverSnapObj?["tasks"] as? [[String: Any]],
+                localTasks: localSnapObj?["tasks"] as? [[String: Any]],
+                primaryHost: host,
+                fallbackHost: winHost
+            )
             greenlight.log(.greenlight, "Chief's list", .action, "\(op) task \(id)")
             ssh("\(pyCmd(on: h))/dash.py chief-task \(op) \(shellQuote(id))", on: h, onLine: { out += $0 }, onExit: { [weak self] code in
                 var obj = (out.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] })

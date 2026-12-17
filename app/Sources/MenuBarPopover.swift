@@ -126,7 +126,6 @@ func glanceQuestionOpen(_ q: Question) -> (title: String, action: GlanceAction) 
 struct GlanceTaskDue: Equatable {
     let title: String
     let dueTs: TimeInterval
-    let overdue: Bool
 }
 
 /// Chief's open tasks summary for the Glance: open count, stalled count, and the earliest due task (if any).
@@ -136,17 +135,18 @@ struct GlanceTasks: Equatable {
     var nextDue: GlanceTaskDue?
 }
 
-func glanceTasks(_ tasks: [[String: Any]]?, now: TimeInterval = Date().timeIntervalSince1970) -> GlanceTasks {
+func glanceTasks(_ tasks: [[String: Any]]?) -> GlanceTasks {
     var out = GlanceTasks()
     let activeStatuses: Set<String> = ["open", "waiting", "blocked"]
     for t in tasks ?? [] {
         guard let status = t["status"] as? String, activeStatuses.contains(status) else { continue }
         out.open += 1
         if t["stalled"] as? Bool == true || status == "blocked" { out.stalled += 1 }
-        if let due = (t["due_ts"] as? NSNumber)?.doubleValue, due > 0 {
+        if let num = t["due_ts"] as? NSNumber, CFGetTypeID(num) != CFBooleanGetTypeID() {
+            let due = num.doubleValue
             let title = (t["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            if !title.isEmpty, out.nextDue == nil || due < out.nextDue!.dueTs {
-                out.nextDue = GlanceTaskDue(title: title, dueTs: due, overdue: due < now)
+            if due.isFinite, due > 0, !title.isEmpty, out.nextDue == nil || due < out.nextDue!.dueTs {
+                out.nextDue = GlanceTaskDue(title: title, dueTs: due)
             }
         }
     }
@@ -155,8 +155,10 @@ func glanceTasks(_ tasks: [[String: Any]]?, now: TimeInterval = Date().timeInter
 
 func glanceDueText(_ due: GlanceTaskDue, now: TimeInterval = Date().timeIntervalSince1970) -> String {
     let diff = due.dueTs - now
+    guard diff.isFinite else { return "due now" }
     let span: (Double) -> String = { s in
-        let m = max(1, Int((s / 60).rounded()))
+        let clamped = min(s, 365.0 * 100.0 * 86400.0)
+        let m = max(1, Int((clamped / 60).rounded()))
         if m < 60 { return "\(m)m" }
         let h = m / 60
         if h < 48 { return "\(h)h" }
@@ -422,16 +424,18 @@ struct GlanceTasksRow: View {
     let action: () -> Void
     @StateObject private var hover = Flag()
     var body: some View {
+        let now = Date().timeIntervalSince1970
         let countText = "\(tasks.open) open \(tasks.open == 1 ? "task" : "tasks")"
         let stalledText = tasks.stalled > 0 ? " · \(tasks.stalled) stalled" : ""
-        let dueLine = tasks.nextDue.map { "\($0.title) (\(glanceDueText($0)))" } ?? ""
+        let dueText = tasks.nextDue.map { glanceDueText($0, now: now) } ?? ""
+        let dueLine = tasks.nextDue.map { "\($0.title) (\(dueText))" } ?? ""
         Button(action: action) {
             VStack(alignment: .leading, spacing: DS.Space.s2) {
                 HStack(spacing: DS.Space.s8) {
                     Image(ds: tasks.stalled > 0 ? "needs-fill" : "bookmark", size: 12)
                         .foregroundColor(tasks.stalled > 0 ? StatusInk.needs : sub)
                         .accessibilityHidden(true)
-                    Text(countText).font(ds(DS.TypeRole.label)).fontWeight(.semibold).foregroundColor(fg)
+                    Text(countText).font(ds(DS.TypeRole.label).monospacedDigit()).fontWeight(.semibold).foregroundColor(fg)
                     if tasks.stalled > 0 {
                         Text("\(tasks.stalled) stalled").font(ds(DS.TypeRole.caption).monospacedDigit()).foregroundColor(StatusInk.needsInk)
                     }
@@ -439,12 +443,11 @@ struct GlanceTasksRow: View {
                     Image(ds: "chevron-right", size: 12).foregroundColor(dim).accessibilityHidden(true)
                 }
                 if let due = tasks.nextDue {
-                    let now = Date().timeIntervalSince1970
-                    let overdue = due.overdue || due.dueTs < now
+                    let overdue = due.dueTs < now
                     HStack(spacing: DS.Space.s8) {
                         Text(due.title).font(ds(DS.TypeRole.caption)).foregroundColor(sub).lineLimit(1)
                         Spacer(minLength: 0)
-                        Text(glanceDueText(due, now: now)).font(ds(DS.TypeRole.caption).monospacedDigit())
+                        Text(dueText).font(ds(DS.TypeRole.caption).monospacedDigit())
                             .foregroundColor(overdue ? StatusInk.needsInk : dim)
                     }
                 }

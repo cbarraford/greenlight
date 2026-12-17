@@ -3628,26 +3628,30 @@ func runGlanceOfflineUnitTests(check: (String, Bool) -> Void) {
     check("Glance: a question change recounts from the last pucks, keeping the meters and clearing stale prompt",
           g.counts.needs == before.needs + 1 && !g.meters.isEmpty && g.prompt == nil && g.promptMore == 0)
 
-    // Chief's task ledger in Glance (#646): open count, stalled count, earliest due task, due formatting, and mergeSnapshots.
+    // Chief's task ledger in Glance (#646): open count, stalled count, earliest due task, due formatting, host routing, and mergeSnapshots.
     let taskRows: [[String: Any]] = [
         ["id": "t-1111aaaa", "status": "open", "stalled": false, "text": "Cut release notes", "due_ts": now + 7200],
         ["id": "t-2222bbbb", "status": "waiting", "stalled": true, "text": "Unstick CI", "due_ts": now - 1800],
-        ["id": "t-3333cccc", "status": "blocked", "stalled": false, "text": "Wait on token"],
+        ["id": "t-3333cccc", "status": "blocked", "stalled": false, "text": "Wait on token", "due_ts": true],
         ["id": "t-4444dddd", "status": "done", "stalled": false, "text": "Already done", "due_ts": now - 9000],
         ["id": "t-5555eeee", "status": "dropped", "stalled": false, "text": "Dropped", "due_ts": now - 9000],
     ]
-    let gt = glanceTasks(taskRows, now: now)
-    check("glance tasks: counts active tasks only, counts stalled/blocked, picks earliest active due_ts: \(gt)",
-          gt.open == 3 && gt.stalled == 2 && gt.nextDue == GlanceTaskDue(title: "Unstick CI", dueTs: now - 1800, overdue: true))
+    let gt = glanceTasks(taskRows)
+    check("glance tasks: counts active tasks only, ignores boolean due_ts, counts stalled/blocked, picks earliest active due_ts: \(gt)",
+          gt.open == 3 && gt.stalled == 2 && gt.nextDue == GlanceTaskDue(title: "Unstick CI", dueTs: now - 1800))
     check("glance tasks: nil or done-only tasks yield zero open and nil nextDue",
-          glanceTasks(nil, now: now) == GlanceTasks() && glanceTasks([["id": "t-done0001", "status": "done", "text": "Done"]], now: now) == GlanceTasks())
+          glanceTasks(nil) == GlanceTasks() && glanceTasks([["id": "t-done0001", "status": "done", "text": "Done"]]) == GlanceTasks())
     check("glance due text: formats due now, upcoming, and overdue cleanly",
-          glanceDueText(GlanceTaskDue(title: "A", dueTs: now + 20, overdue: false), now: now) == "due now"
-          && glanceDueText(GlanceTaskDue(title: "B", dueTs: now + 7200, overdue: false), now: now) == "in 2h"
-          && glanceDueText(GlanceTaskDue(title: "C", dueTs: now - 1800, overdue: true), now: now) == "overdue 30m"
-          && glanceDueText(GlanceTaskDue(title: "D", dueTs: now + 3 * 86400, overdue: false), now: now) == "in 3d")
+          glanceDueText(GlanceTaskDue(title: "A", dueTs: now + 20), now: now) == "due now"
+          && glanceDueText(GlanceTaskDue(title: "B", dueTs: now + 7200), now: now) == "in 2h"
+          && glanceDueText(GlanceTaskDue(title: "C", dueTs: now - 1800), now: now) == "overdue 30m"
+          && glanceDueText(GlanceTaskDue(title: "D", dueTs: now + 3 * 86400), now: now) == "in 3d")
     check("isValidTaskID: accepts t-<hex> and rejects shell metacharacters or short prefixes",
           isValidTaskID("t-deadbeef") && !isValidTaskID("t-ab") && !isValidTaskID("t-dead;rm") && !isValidTaskID("../t-deadbeef"))
+    check("resolveTaskHost: routes single-snapshot server tasks to primaryHost even from a local-scoped window",
+          resolveTaskHost(id: "t-1111aaaa", explicit: nil, serverTasks: [["id": "t-1111aaaa"]], localTasks: nil, primaryHost: "srv", fallbackHost: "local") == "srv"
+          && resolveTaskHost(id: "t-2222bbbb", explicit: nil, serverTasks: nil, localTasks: [["id": "t-2222bbbb"]], primaryHost: "srv", fallbackHost: "srv") == "local"
+          && resolveTaskHost(id: "t-1111aaaa", explicit: "local", serverTasks: [["id": "t-1111aaaa"]], localTasks: nil, primaryHost: "srv", fallbackHost: "srv") == "local")
     g.update(tasks: taskRows, asked: [])
     check("Glance.update(tasks:): refreshes published open task count and nextDue",
           g.tasks.open == 3 && g.tasks.stalled == 2 && g.tasks.nextDue?.title == "Unstick CI")

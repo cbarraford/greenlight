@@ -1111,40 +1111,38 @@ def chief_task_op(op, task_id):
         raise ValueError(f"unknown task op: {op}")
     if not TASK_ID_RE.match(task_id or ""):
         raise ValueError(f"invalid task id: {task_id}")
-    if op == "close":
-        try:
-            rec = tasks.close(task_id, note="closed from Center")
-        except KeyError as exc:
-            raise ValueError(exc.args[0] if exc.args else str(exc)) from exc
-        _resolve_task_asks(rec, "task closed from Center")
-        poke_streams()
-        return {"ok": True, "op": op, "id": rec["id"], "task": tasks.snapshot_item(rec)}
-    if op == "drop":
-        try:
-            rec = tasks.drop(task_id, reason="dropped from Center")
-        except KeyError as exc:
-            raise ValueError(exc.args[0] if exc.args else str(exc)) from exc
-        _resolve_task_asks(rec, "task dropped from Center")
-        poke_streams()
-        return {"ok": True, "op": op, "id": rec["id"], "task": tasks.snapshot_item(rec)}
+    summary = None
     try:
-        rows = _load_last_json(copy_data=False).get("rows") or []
-    except (FileNotFoundError, OSError, ValueError):
-        rows = []
-    import orchestrate  # noqa: PLC0415
-    with contextlib.redirect_stdout(sys.stderr):
-        try:
-            rec, line = tasks.nudge(
-                task_id, rows,
-                ping=greenlight.ping,
-                forge=orchestrate.task_forge_state,
-                judge=orchestrate.task_judge,
-                resolve=greenlight.resolve,
-            )
-        except KeyError as exc:
-            raise ValueError(exc.args[0] if exc.args else str(exc)) from exc
+        if op == "close":
+            rec = tasks.close(task_id, note="closed from Center")
+            _resolve_task_asks(rec, "task closed from Center")
+        elif op == "drop":
+            rec = tasks.drop(task_id, reason="dropped from Center")
+            _resolve_task_asks(rec, "task dropped from Center")
+        else:
+            try:
+                loaded = _load_last_json(copy_data=False)
+                raw_rows = loaded.get("rows") if isinstance(loaded, dict) else None
+                rows = raw_rows if isinstance(raw_rows, list) else None
+            except (FileNotFoundError, OSError, ValueError):
+                rows = None
+            import orchestrate  # noqa: PLC0415
+            with contextlib.redirect_stdout(sys.stderr):
+                rec, summary = tasks.nudge(
+                    task_id, rows,
+                    full=rows is not None,
+                    ping=greenlight.ping,
+                    forge=orchestrate.task_forge_state,
+                    judge=orchestrate.task_judge,
+                    resolve=greenlight.resolve,
+                )
+    except KeyError as exc:
+        raise ValueError(exc.args[0] if exc.args else str(exc)) from exc
     poke_streams()
-    return {"ok": True, "op": op, "id": rec["id"], "summary": line, "task": tasks.snapshot_item(rec)}
+    out = {"ok": True, "op": op, "id": rec["id"], "task": tasks.snapshot_item(rec)}
+    if summary is not None:
+        out["summary"] = summary
+    return out
 
 
 def host_metrics_now():

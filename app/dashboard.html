@@ -97,7 +97,8 @@ button:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-vis
 :root{color-scheme:dark} @media (prefers-color-scheme: light){:root{color-scheme:light}}  /* following the system: light-dark() and the native scrollbars need it said (data-appearance says its own) */
 .seg{display:inline-flex;padding:2px;border-radius:var(--r-1);background:var(--fill)}
 .seg button{height:24px;padding:0 var(--sp-3);border:0;border-radius:var(--r-0);background:none;font-size:var(--fs-2);font-weight:500;color:var(--text2)}
-.seg button:hover{color:var(--text)}
+.seg button:hover:not(:disabled){color:var(--text)}
+.seg button:disabled{color:var(--ds-fg-faint);cursor:default}
 .seg button[aria-pressed=true],.seg button[aria-checked=true]{background:light-dark(var(--sheet),var(--ds-element-active));color:var(--text);box-shadow:var(--shadow-sm)}
 .search{height:28px;width:180px;border-radius:var(--r-1);border:1px solid var(--line);background:light-dark(var(--ds-bg-surface),var(--ds-element-rest));color:var(--text);padding:0 var(--sp-2);font:inherit;font-size:var(--fs-3)}
 .search:hover{border-color:var(--line-hover)} .search:focus{border-color:var(--accent)} .search::placeholder{color:var(--faint)}
@@ -463,7 +464,7 @@ button.aline:hover .aexp,button.aline:focus-visible .aexp{opacity:1}
 .fan.open .hub{left:var(--cx);top:var(--cy);transform:scale(var(--hs,.55))}
 .badge{position:absolute;left:50%;bottom:14%;transform:translateX(-50%);min-width:16px;height:16px;padding:0 5px;border-radius:var(--ds-radius-full);background:color-mix(in srgb,currentColor 14%,transparent);color:var(--hink);
   font:var(--ds-type-label-sm);line-height:16px;font-variant-numeric:tabular-nums;text-align:center}  /* a count badge in the hex's own ink (§10.5) */
-@media (prefers-reduced-motion: reduce){.fan .fp,.fan .backdrop,.fan .hub,.fieldwrap>.cell,.fan,.btn,.acard,.acard .open,.asid,.aconn,button.aline,button.aline .aexp,.hx .halo{transition:none}
+@media (prefers-reduced-motion: reduce){.fan .fp,.fan .backdrop,.fan .hub,.fieldwrap>.cell,.fan,.btn,.acard,.acard .open,.asid,.aconn,button.aline,button.aline .aexp,button.clhex,.hx .halo{transition:none}
   .hx .pulse,.stagepop,.spin,#hcard,#hcard .gl.working,.rescan.on,#hcard .mg .go i{animation:none}}
 
 /* docks: the chat's context (right) and the park (left) */
@@ -575,7 +576,7 @@ button.clsh:focus-visible{outline:none;box-shadow:var(--ds-ring)}
 .clrow:hover{background:var(--ds-element-rest)}
 .clrow:focus-visible{outline:2px solid var(--ds-accent-ring);outline-offset:-2px;box-shadow:none}
 @media (prefers-contrast: more){.clrow:focus-visible{outline-width:3px;outline-offset:-3px}}
-.clgl{display:flex;align-items:center;justify-content:center;height:16px;margin-top:2px;color:var(--ds-fg-muted)}
+.clgl{display:flex;align-items:center;justify-content:center;height:16px;margin-top:var(--ds-space-2);color:var(--ds-fg-muted)}
 .clgl.stalled{color:var(--ds-status-needs-solid)}
 .clbody{display:flex;flex-direction:column;gap:var(--ds-space-4);min-width:0}
 .cltop{display:flex;flex-wrap:wrap;align-items:center;gap:var(--ds-space-4) var(--ds-space-8);min-width:0}
@@ -585,7 +586,7 @@ button.clsh:focus-visible{outline:none;box-shadow:var(--ds-ring)}
 .clrow:hover .cltag{background:var(--ds-element-hover)}
 .clmeta{display:flex;flex-wrap:wrap;align-items:center;gap:var(--ds-space-4) var(--ds-space-12);font:var(--ds-type-caption);color:var(--ds-fg-muted);font-variant-numeric:tabular-nums}
 .clhexes{display:inline-flex;flex-wrap:wrap;align-items:center;gap:var(--ds-space-4)}
-.clhex{display:inline-flex;align-items:center;gap:var(--ds-space-4);height:20px;padding:0 var(--ds-space-8) 0 var(--ds-space-4);border:0;border-radius:var(--ds-radius-xs);background:var(--ds-element-rest);color:var(--ds-fg-default);font:var(--ds-type-label-sm);white-space:nowrap;max-width:200px}
+.clhex{display:inline-flex;align-items:center;gap:var(--ds-space-4);height:var(--ds-layout-control-height-sm);padding:0 var(--ds-space-8) 0 var(--ds-space-4);border:0;border-radius:var(--ds-radius-xs);background:var(--ds-element-rest);color:var(--ds-fg-default);font:var(--ds-type-label-sm);white-space:nowrap;max-width:200px}
 .clhex span{overflow:hidden;text-overflow:ellipsis}
 button.clhex{transition:transform var(--ds-duration-press) var(--ds-easing-out)}
 button.clhex:hover{background:var(--ds-element-hover)}
@@ -597,7 +598,7 @@ button.clhex:focus-visible{outline:none;box-shadow:var(--ds-ring)}
 .clhex svg{flex-shrink:0}
 .clwhen{display:inline-flex;flex-wrap:wrap;align-items:center;gap:var(--ds-space-8)}
 .cldue.overdue{color:var(--ds-status-needs-fg);font-weight:500}
-.clnote{font:var(--ds-type-body);color:var(--ds-fg-muted);overflow-wrap:anywhere;max-width:68ch}
+.clnote{font:var(--ds-type-body-copy);letter-spacing:var(--ds-type-body-copy-track);color:var(--ds-fg-muted);overflow-wrap:anywhere;max-width:var(--ds-layout-measure)}
 .clact{display:flex;align-items:center;gap:var(--ds-space-4);flex-shrink:0}
 .clact .btn.quiet{height:var(--ds-layout-control-height-sm);padding:0 var(--ds-space-8);background:none;color:var(--ds-fg-muted);gap:var(--ds-space-4)}
 .clact .btn.quiet:hover:not(:disabled){background:var(--ds-element-hover);color:var(--ds-fg-default)}
@@ -2694,12 +2695,13 @@ function topBar(fsAll){
       if (oldI) oldI.replaceWith(ni); else B.titleEl.append(ni);
     }
   }
-  const segReady = live || (!!ui.snap && (ui.view === "tasks" || taskAll.length > 0));
+  const segReady = !!ui.snap;
   B.segEl.className = "seg" + (segReady ? "" : " wait");
   for (const v of VIEWS) {
     const b = B.segBtns.get(v);
     b.setAttribute("aria-pressed", String(ui.view === v));
-    b.disabled = !live && !(v === "tasks" && !!ui.snap);
+    const canSwitch = !!ui.snap && (v === "tasks" || (v === "overview" && (ui.view === "tasks" || taskAll.length > 0)));
+    b.disabled = !live && !canSwitch;
     if (v === "fullsend") {
       const al = (fsN ? `Full send, ${fsN} driving` : "Full send") + (fsW ? `, ${fsW} need${fsW === 1 ? "s" : ""} you` : "");
       if (b.getAttribute("aria-label") !== al) b.setAttribute("aria-label", al);
@@ -3959,7 +3961,10 @@ function taskDoneWhenLabel(dw){
   if (dw === "workspace_removed") return "Workspace removed";
   if (dw === "issue_closed") return "Issue closed";
   if (dw === "answer_given") return "Answer given";
-  if (dw.startsWith("step_reached:")) return `Step: ${STEP_NAMES[dw.slice(13)] || dw.slice(13)}`;
+  if (dw.startsWith("step_reached:")) {
+    const step = dw.slice(13);
+    return `Step: ${Object.hasOwn(STEP_NAMES, step) ? STEP_NAMES[step] : step}`;
+  }
   if (dw.startsWith("time:")) return "Reminder";
   return dw;
 }
@@ -3998,7 +4003,7 @@ function taskWsPuck(ws){
   const base = ws.split("/").pop();
   return ui.puckMap?.get(ws) || arr(ui.snap.pucks).find(p => p.path === ws || p.name === base || p.branch === ws) || null;
 }
-function taskHexChip(ws){
+function taskHexChip(ws, tid, idx){
   const p = taskWsPuck(ws);
   const label = p ? p.name : ws.split("/").pop() || ws;
   const st = p && STATE[p.state];
@@ -4013,7 +4018,7 @@ function taskHexChip(ws){
       "stroke-dasharray": p ? null : "2 1.5",
     }));
   if (p) {
-    return h("button", {type: "button", class: "clhex", "data-ws": p.name, title: `Open ${p.name} (${st.label})`, onclick: () => openPuck(p)},
+    return h("button", {type: "button", id: `cl-hex-${tid}-${idx}`, class: "clhex", "data-ws": p.name, title: `Open ${p.name} (${st?.label || p.state || ""})`, onclick: () => openPuck(p)},
       hexSvg, h("span", {}, label));
   }
   return h("span", {class: "clhex gone", "data-ws": ws, title: `${ws} (not currently on the board)`}, hexSvg, h("span", {}, label));
@@ -4045,11 +4050,14 @@ function taskRowEl(t, now){
   const dwTag = taskDoneWhenLabel(t.done_when);
   const rawNote = done ? (t.evidence || t.last_note || "") : (t.last_note || "");
   const noteText = !done && rawNote === "created" ? "" : rawNote;
-  const noteAge = !done && noteText && t.last_note_ts > 0 ? ` · ${taskSpan(now - t.last_note_ts)} ago` : "";
+  const noteAgeSecs = !done && noteText && t.last_note_ts > 0 ? Math.max(0, now - t.last_note_ts) : -1;
+  const noteAge = noteAgeSecs < 0 ? "" : noteAgeSecs < 60 ? " · just now" : ` · ${taskSpan(noteAgeSecs)} ago`;
   const whenBits = done
     ? [t.closed_at > 0 ? h("span", {class: "clclosed", title: new Date(t.closed_at * 1000).toLocaleString()}, `Done ${taskWhenClock(t.closed_at)}`) : null]
     : [taskDueEl(t, now), taskNextCheckEl(t, now)];
   const tid = cssId(t.id);
+  const chatBtn = h("button", {type: "button", id: `cl-act-${tid}-chat`, class: "btn quiet sm", "data-act": "chat", title: "Open chat with Chief about this task",
+    onclick: () => openTaskChat(t)}, icon("chat", 14), "Chat");
   const actions = active ? [
     h("button", {type: "button", id: `cl-act-${tid}-nudge`, class: "btn quiet sm", "data-act": "nudge", disabled: !!busy, title: "Check this task now",
       onclick: () => actChiefTask(t, "nudge")}, icon("refresh", 14), busy === "nudge" ? "Checking…" : "Check now"),
@@ -4057,12 +4065,8 @@ function taskRowEl(t, now){
       onclick: () => actChiefTask(t, "close")}, icon("check", 14), busy === "close" ? "Closing…" : "Close"),
     h("button", {type: "button", id: `cl-act-${tid}-drop`, class: "btn quiet sm", "data-act": "drop", disabled: !!busy, title: "Drop this task",
       onclick: () => actChiefTask(t, "drop")}, icon("trash", 14), busy === "drop" ? "Dropping…" : "Drop"),
-    h("button", {type: "button", id: `cl-act-${tid}-chat`, class: "btn quiet sm", "data-act": "chat", title: "Open chat with Chief about this task",
-      onclick: () => openTaskChat(t)}, icon("chat", 14), "Chat"),
-  ] : [
-    h("button", {type: "button", id: `cl-act-${tid}-chat`, class: "btn quiet sm", "data-act": "chat", title: "Open chat with Chief about this task",
-      onclick: () => openTaskChat(t)}, icon("chat", 14), "Chat"),
-  ];
+    chatBtn,
+  ] : [chatBtn];
   return h("article", {
     id: `cl-row-${tid}`,
     class: "clrow" + (stalled ? " stalled" : done ? " done" : t.status === "waiting" ? " waiting" : " open"),
@@ -4076,7 +4080,7 @@ function taskRowEl(t, now){
         links.mr ? h("span", {class: "cltag"}, links.mr) : null,
         links.issue ? h("span", {class: "cltag"}, links.issue) : null),
       ws.length || whenBits.some(Boolean) ? h("div", {class: "clmeta"},
-        ws.length ? h("span", {class: "clhexes"}, ws.map(taskHexChip)) : null,
+        ws.length ? h("span", {class: "clhexes"}, ws.map((w, idx) => taskHexChip(w, tid, idx))) : null,
         whenBits.some(Boolean) ? h("span", {class: "clwhen"}, ...whenBits.filter(Boolean)) : null) : null,
       noteText ? h("div", {class: "clnote"}, noteText + noteAge) : null),
     h("div", {class: "clact"}, ...actions));
@@ -7853,6 +7857,7 @@ window.mc = {
   },
   chiefTask(r){  // dash.py chief-task close|drop|nudge callback
     if (!r || typeof r !== "object") return;
+    const wasBusy = !!(r.id && ui.taskBusy[r.id]);
     if (r.id) delete ui.taskBusy[r.id];
     if (r.error || r.ok === false) { note("Task action failed", String(r.error || "Couldn't update task"), true); render(); return }
     if (ui.raw) {
@@ -7868,9 +7873,11 @@ window.mc = {
       ui.raw.tasks = cur;
       relift();
     }
-    const label = r.op === "close" ? "Task closed" : r.op === "drop" ? "Task dropped" : (r.task?.status === "done" ? "Task closed" : "Task checked");
-    const detail = r.op === "nudge" ? (r.summary || r.task?.last_note || "Checked now") : (r.task?.text || r.id || "");
-    note(label, detail);
+    if (wasBusy) {
+      const label = r.op === "close" ? "Task closed" : r.op === "drop" ? "Task dropped" : (r.task?.status === "done" ? "Task closed" : "Task checked");
+      const detail = r.op === "nudge" ? (r.summary || r.task?.last_note || "Checked now") : (r.task?.text || r.id || "");
+      note(label, detail);
+    }
     render();
   },
   goaled(r){ goaled(r) },  // dash.py tree goal's answer to g
@@ -8107,7 +8114,7 @@ document.addEventListener("keydown", e => {
   else if (e.key === "Escape" && ui.page && document.activeElement?.closest?.("#main .gldiff, #main .wgoal")) document.activeElement.blur();  // a note or the goal: Esc leaves the field, not the page
   else if (e.key === "Escape" && ui.page) closePage();
   else if (e.key === "Escape" && ui.view === "fullsend" && ui.fsSel && !ui.page) { const n = ui.fsSel; ui.fsSel = null; ui.fsCardWin = null; renderMain(); fsKeysFor(n)?.focus({preventScroll: true}) }  // its row, or its group's header when a fold or the search hides it
-  else if (e.key === "Escape" && ui.drill && ui.view !== "fullsend") drill(null);  // the drill is the Overview's: hidden behind Full send, Esc leaves it be
+  else if (e.key === "Escape" && ui.drill && ui.view !== "fullsend" && ui.view !== "tasks") drill(null);  // the drill is the Overview's: hidden behind Full send / Chief's list, Esc leaves it be
   else if (e.key === "Escape" && navName(document.activeElement)) { lastRinged = ""; document.activeElement.blur(); scheduleDashSave() }  // j/k's ring goes
   else if (e.key === "/" && !ui.page && !ui.stats && !/INPUT|TEXTAREA/.test(document.activeElement.tagName)) { const i = document.getElementById("q"); if (i) { e.preventDefault(); i.focus() } }
 });
