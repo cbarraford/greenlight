@@ -4521,6 +4521,18 @@ def _stop_merged_agents(rows):
     return stopped
 
 
+def _phase_promotions():
+    """Apply answered promotion desk items, demote slipping promoted kinds, and propose weekly promotion cases."""
+    import autonomy  # noqa: PLC0415
+    with contextlib.redirect_stdout(sys.stderr):  # a ping's stdout line must never corrupt tick --json
+        res = autonomy.run_promotions(ping=greenlight.ping, resolve=greenlight.resolve)
+    return (
+        [f"applied: {s}" for s in res["applied"]]
+        + [f"demoted: {d['kind']} {d['repo']} ({d['outcome_good']}/{d['outcome_n']})" for d in res["demoted"]]
+        + [f"proposed: {c['kind']} {c['repo']} ({c['risk']})" for c in res["proposed"]]
+    )
+
+
 def tick(workspace=None, generation=None):
     """One orchestrator run. A micro-tick only acts on its workspace and runs cleanup if it finished."""
     global _gate_deadline
@@ -4577,6 +4589,10 @@ def tick(workspace=None, generation=None):
             out["phases"]["outcomes"] = {"ok": True, "done": [f"{o['kind'] or '-'} {o['outcome']}" for o in greenlight.decisions.record_outcomes()]}
         except Exception as e:  # noqa: BLE001 - the outcome ledger never stops the tick
             out["phases"]["outcomes"] = {"ok": False, "error": str(e)[:200]}
+        try:  # after outcomes: apply promotion answers, demote slipping kinds, propose weekly promotion cases
+            out["phases"]["promotions"] = {"ok": True, "done": _phase_promotions()}
+        except Exception as e:  # noqa: BLE001 - promotion cases never stop the tick
+            out["phases"]["promotions"] = {"ok": False, "error": str(e)[:200]}
     if adopt_failed or card_failures or failures or code or not out["phases"]["me"]["ok"]:
         out["error"] = "; ".join((["adopt failed"] if adopt_failed else []) +
                                   ([f"card refresh failed for {len(card_failures)} workspace(s)"] if card_failures else []) +

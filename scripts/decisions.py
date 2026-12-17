@@ -584,6 +584,27 @@ def _claim_review_act(r, answer, via):
     return (r["id"], review_act, token), None
 
 
+def _apply_promotion_reply(r, answer, via):
+    """Apply a promotion or demotion option pick in place under decisions.book(). Returns (said, close_never_kind) or None."""
+    rk = r.get("kind")
+    if rk not in ("promotion", "demotion") or not isinstance(r.get(rk), dict):
+        return None
+    c = choice(r.get("options") or (), answer)
+    if c is None:
+        return None
+    import autonomy  # noqa: PLC0415
+    if r["answer"] is not None and r.get("did") == "done":
+        said = autonomy.promotion_said(rk, r[rk], c)
+        return (said, None) if said is not None else None
+    said, never_kind = autonomy.apply_promotion_choice(r[rk], c, rec_kind=rk, record_id=r.get("id"))
+    if said is None:
+        return None
+    if r["answer"] is None:
+        settle(r, answer, via, now=False)
+    r["did"], r["did_at"] = "done", int(time.time())
+    return said, never_kind
+
+
 def deliver(message):
     """The app's answer to a ping, recorded before any chat turn so the dashboard hears at once what became of it:
     {"did": "tick", "said", "agent"}: the tick carries it out, due now (agent: an agent gets work from it); {"did": "chief"}: Chief
@@ -594,6 +615,7 @@ def deliver(message):
     message = reply_of(message)
     via, prefix = next(((v, p) for v, p in REPLY.items() if message.startswith(p)), (None, None))
     claimed_review = None
+    promo_done = None
     with book() as recs:
         hits = [r for r in recs if via and r["via"] == "ping" and message.startswith(f'{prefix}{r["question"]}")\n')]
         r = max(hits, key=lambda r: (is_open(r), r["ts"]), default=None)  # an open one first, then the newest
@@ -610,14 +632,22 @@ def deliver(message):
         if early is not None:
             return early
         if claimed_review is None:
-            tick = asks.by_tick(_pick(dict(r), answer)) and microtick.orchestrator_enabled()
-            if r["answer"] is None and not tick and (why := _stale_diagnostic(r)):
-                return {"did": "stale", "why": why}
-            if r["answer"] is None:  # else a retry of what's recorded: it stands, and runs once (run_answers claims it)
-                settle(r, answer, via, now=tick)
-            act = asks.chosen(r)
+            if (promo := _apply_promotion_reply(r, answer, via)) is not None:
+                promo_done = (r["id"], promo[0], promo[1])
+            else:
+                tick = asks.by_tick(_pick(dict(r), answer)) and microtick.orchestrator_enabled()
+                if r["answer"] is None and not tick and (why := _stale_diagnostic(r)):
+                    return {"did": "stale", "why": why}
+                if r["answer"] is None:  # else a retry of what's recorded: it stands, and runs once (run_answers claims it)
+                    settle(r, answer, via, now=tick)
+                act = asks.chosen(r)
     if claimed_review is not None:
         return _deliver_fleet_review(*claimed_review)
+    if promo_done is not None:
+        if promo_done[2]:
+            import autonomy  # noqa: PLC0415
+            autonomy.close_open_promotions(promo_done[2], exclude_id=promo_done[0])
+        return {"did": "tick", "id": promo_done[0], "said": promo_done[1], "agent": False}
     if not tick:
         return {"did": "chief", "id": r["id"]}
     with contextlib.suppress(Exception):
@@ -633,14 +663,25 @@ def tick_answer(message):
     import microtick  # noqa: PLC0415
     message = reply_of(message)
     via, prefix = next(((v, p) for v, p in REPLY.items() if message.startswith(p)), (None, None))
-    if not via or not microtick.orchestrator_enabled():
+    if not via:
         return None
+    promo_done = None
     with book() as recs:
         hit = _quoted(message, prefix, recs)
-        if not hit or not is_open(hit[0]) or not asks.by_tick(_pick(dict(hit[0]), hit[1])):
+        if not hit or not is_open(hit[0]):
             return None
-        settle(hit[0], hit[1], via)
-        act = asks.chosen(hit[0])
+        if (promo := _apply_promotion_reply(hit[0], hit[1], via)) is not None:
+            promo_done = (hit[0]["id"], promo[0], promo[1])
+        else:
+            if not microtick.orchestrator_enabled() or not asks.by_tick(_pick(dict(hit[0]), hit[1])):
+                return None
+            settle(hit[0], hit[1], via)
+            act = asks.chosen(hit[0])
+    if promo_done is not None:
+        if promo_done[2]:
+            import autonomy  # noqa: PLC0415
+            autonomy.close_open_promotions(promo_done[2], exclude_id=promo_done[0])
+        return promo_done[1]
     return _said(act)
 
 

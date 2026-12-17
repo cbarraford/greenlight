@@ -85,8 +85,8 @@ KNOWN_KINDS = frozenset(  # question kinds safe to name in the trail and bench; 
     STEPS
     | {s.replace("_", "-") for s in STEPS}
     | {"agent-stuck", "agent-stalled", "agent-waiting", "asked", "audit-blocked", "auth-outage", "automation-failed",
-       "bughunt-summary", "check-in", "ci-outage", "cleanup", "delete-workspace", "eod-handoff", "fleet-review", "forge-outage", "keep-draft",
-       "merge-held", "milestone", "morning-brief", "proactive", "rereview", "review-request", "review-verdict", "signoff", "task-due", "task-stalled",
+       "bughunt-summary", "check-in", "ci-outage", "cleanup", "delete-workspace", "demotion", "eod-handoff", "fleet-review", "forge-outage", "keep-draft",
+       "merge-held", "milestone", "morning-brief", "proactive", "promotion", "rereview", "review-request", "review-verdict", "signoff", "task-due", "task-stalled",
        "trust", "trust-prompt", "watch",
        "custom", "other"}
 )
