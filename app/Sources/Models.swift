@@ -434,8 +434,8 @@ func resolveProjectScope(only: [String]?, projList: [[String: Any]], savedProjec
     for p in savedProjects {
         if let id = p["id"] as? String, !id.isEmpty, savedByID[id] == nil { savedByID[id] = p }
     }
-    let paths = Set(ps.flatMap { ($0["paths"] as? [String] ?? []).map(wsPath) })
-    var repos = Set(ps.flatMap { $0["repos"] as? [String] ?? [] })
+    let paths = Set(ps.flatMap { ($0["paths"] as? [String] ?? []).map(wsPath) }.filter { !$0.isEmpty })
+    var repos = Set(ps.flatMap { $0["repos"] as? [String] ?? [] }.filter { !$0.isEmpty })
     var dirSet = Set(ps.flatMap { ($0["dirs"] as? [String] ?? []).map(wsPath) }.filter { !$0.isEmpty })
     for id in o where !id.isEmpty {
         guard let sp = savedByID[id] else { continue }
@@ -449,6 +449,11 @@ func resolveProjectScope(only: [String]?, projList: [[String: Any]], savedProjec
     let treesIncomplete = !treesLoaded || hostsPending
     if treesIncomplete && (o.contains("") || (paths.isEmpty && repos.isEmpty && dirs.isEmpty)) { return .all }
     return ProjectScope(paths: paths, repos: repos, dirs: dirs)
+}
+
+/// True when at least one active host's tree list is still missing or pending, so No Man's Land / empty scopes stay open (#664).
+func scopeHostsPending(treesObjPending: Bool, macSide: Bool, serverTrees: Bool, localTrees: Bool) -> Bool {
+    treesObjPending || !serverTrees || (macSide && !localTrees)
 }
 
 /// True once every active host has loaded board/tree facts (or the startup wait timed out),

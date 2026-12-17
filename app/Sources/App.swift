@@ -1528,7 +1528,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     var currentTrees: [[String: Any]] { (lastTreesObj?["trees"] as? [[String: Any]]) ?? [] }
     /// Effective project filter for a window's raw `only` pick (#664). Falls back to `savedProjects` before trees load so narrowed windows stay scoped at launch.
     func projectScope(for only: [String]?) -> ProjectScope {
-        let hostsPending = lastTreesObj?["hostsPending"] as? Bool ?? false
+        let hostsPending = scopeHostsPending(treesObjPending: lastTreesObj?["hostsPending"] as? Bool ?? false,
+                                             macSide: macSide, serverTrees: serverTreesObj != nil, localTrees: localTreesObj != nil)
         return resolveProjectScope(only: only, projList: effectiveProjList(), savedProjects: savedProjects,
                                    treesLoaded: lastTreesObj != nil, hostsPending: hostsPending)
     }

@@ -5006,16 +5006,24 @@ func runProjectNotificationTests(check: (String, Bool) -> Void) {
         ["id": "pServer", "repos": [], "dirs": [], "paths": []],  // local trees arrived before server trees
         ["id": "", "repos": [], "dirs": [], "paths": []],
     ]
+    let authFallbackScope = resolveProjectScope(only: ["pAuth"], projList: fallbackList, savedProjects: savedP, treesLoaded: false)
+    let srvPartialScope = resolveProjectScope(only: ["pServer"], projList: partialList, savedProjects: savedP, treesLoaded: true, hostsPending: true)
     check("resolveProjectScope: post-fallback treesLoaded=false keeps NML open (.all) and saved projects scoped; dirs equality is order-insensitive",
           resolveProjectScope(only: [""], projList: fallbackList, savedProjects: savedP, treesLoaded: false) == .all
           && resolveProjectScope(only: ["pAuth", ""], projList: fallbackList, savedProjects: savedP, treesLoaded: false) == .all
-          && resolveProjectScope(only: ["pAuth"], projList: fallbackList, savedProjects: savedP, treesLoaded: false).matches(path: nil, repo: "auth")
+          && !authFallbackScope.isAll && authFallbackScope.matches(path: nil, repo: "auth") && !authFallbackScope.matches(path: nil, repo: "other")
           && resolveProjectScope(only: ["pAuth"], projList: fallbackList, savedProjects: savedP, treesLoaded: true).dirs
              == resolveProjectScope(only: ["pAuth"], projList: partialList, savedProjects: savedP, treesLoaded: true).dirs)
-    check("resolveProjectScope: dual-host hostsPending=true preserves saved repos for pending server project and keeps NML open",
-          resolveProjectScope(only: ["pServer"], projList: partialList, savedProjects: savedP, treesLoaded: true, hostsPending: true).matches(path: nil, repo: "backend")
-          && resolveProjectScope(only: [""], projList: partialList, savedProjects: savedP, treesLoaded: true, hostsPending: true) == .all
-          && resolveProjectScope(only: [""], projList: partialList, savedProjects: savedP, treesLoaded: true, hostsPending: false) != .all)
+    let dualBrokenServerPending = scopeHostsPending(treesObjPending: false, macSide: true, serverTrees: false, localTrees: true)
+    let dualBrokenLocalPending = scopeHostsPending(treesObjPending: false, macSide: true, serverTrees: true, localTrees: false)
+    let dualHealthyPending = scopeHostsPending(treesObjPending: false, macSide: true, serverTrees: true, localTrees: true)
+    let singleHealthyPending = scopeHostsPending(treesObjPending: false, macSide: false, serverTrees: true, localTrees: false)
+    check("resolveProjectScope & scopeHostsPending: dual-host missing trees keeps NML open even after hostsPending clears; saved repos stay scoped",
+          !srvPartialScope.isAll && srvPartialScope.matches(path: nil, repo: "backend") && !srvPartialScope.matches(path: nil, repo: "other")
+          && dualBrokenServerPending && dualBrokenLocalPending && !dualHealthyPending && !singleHealthyPending
+          && resolveProjectScope(only: [""], projList: partialList, savedProjects: savedP, treesLoaded: true, hostsPending: dualBrokenServerPending) == .all
+          && resolveProjectScope(only: [""], projList: partialList, savedProjects: savedP, treesLoaded: true, hostsPending: dualBrokenLocalPending) == .all
+          && resolveProjectScope(only: [""], projList: partialList, savedProjects: savedP, treesLoaded: true, hostsPending: dualHealthyPending) != .all)
     check("scopeInputsReady: blocks failed-trees-without-snapshot & partial macSide; allows 0-tree payload, broken-trees+snap, and timeout",
           !scopeInputsReady(hasNarrowed: true, projectsLoaded: true, macSide: false, serverBoard: false, serverTrees: false, serverTreesDone: true, localBoard: false, localTrees: false, localTreesDone: true)
           && scopeInputsReady(hasNarrowed: true, projectsLoaded: true, macSide: false, serverBoard: false, serverTrees: true, serverTreesDone: true, localBoard: false, localTrees: false, localTreesDone: true)
