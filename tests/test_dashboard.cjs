@@ -2099,6 +2099,7 @@ test("full send: distinguish CI queue, running and scan failure even on a narrow
   const held = page.locator(".fsfl[data-fs=plan-c] .fsbar.q").first();
   assert.equal(await held.evaluate(el => getComputedStyle(el).borderBottomStyle), "dashed");
   await page.emulateMedia({contrast: "more"});
+  await page.waitForFunction(() => matchMedia("(prefers-contrast: more)").matches && getComputedStyle(document.querySelector(".fsfl[data-fs=plan-c] .fsbar.q")).borderBottomStyle === "none");
   const row = page.locator("#fs-plan-c");
   await row.focus();
   await page.keyboard.press("ArrowUp");

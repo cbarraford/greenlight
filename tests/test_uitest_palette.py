@@ -196,7 +196,7 @@ def drag_and_double_click(ui, target):
     try:
         ui.wait_for(target, "cur.focus.t.getSelection() === 'bravo'", timeout=5)  # the double-click is ghostty-web's word selection
     except TimeoutError:
-        sel = ui.eval(target, "({sel: cur.focus.t.getSelection(), has: cur.focus.t.hasSelection(), mode: cur.focus.t.wasmTerm?.getMode?.(1000, false)})")
+        sel = ui.eval(target, "(() => { const t = cur.focus.t, r = t.renderer.getCanvas().getBoundingClientRect(), m = t.renderer.getMetrics(); return {sel: t.getSelection(), has: t.hasSelection(), rx: r.x, rw: r.width, cols: t.cols, mw: m.width, sideW, iw: innerWidth} })()")
         raise AssertionError(f"double-click did not select 'bravo': click2={click2} fmt={fmt()!r} sel={sel}") from None
     assert fmt() == "0" and ui.eval(target, rev)["result"] is False, "the double-click stayed out of tmux"
     own = bravo()
@@ -364,6 +364,7 @@ def sidebar_states(ui):
     print("ok  an unscanned parked workspace whose agent waits on you is listed as Needs you, not hidden as parked")
 
     shoot("needs", (200, 264, 480))
+    assert ui.eval("terminal", "(sideW = 264, $('side').style.width = '264px', basementFit(), true)")["result"]
     print(f"ok  sidebar shots, light and dark (Parked at 264 px; Needs you at 200/264/480 px): {shots}")
     subprocess.run(["tmux", "-L", ui.tmux_socket, "kill-session", "-t", "mc-uitest-park"], capture_output=True)
 
