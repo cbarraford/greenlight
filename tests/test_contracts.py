@@ -372,59 +372,46 @@ def test_every_harness_list_names_every_harness():
     assert any(".claude/skills/harness/SKILL.md" in b for b in hits), hits
 
 
-def _swift_without_comments(text: str) -> str:
-    """Swift source with // and nested /* */ comments removed while preserving string literals."""
-    out, i, n = [], 0, len(text)
-    while i < n:
-        end = check_safety._skip_swift_string(text, i)
-        if end is not None:
-            out.append(text[i:end])
-            i = end
-        elif text.startswith("//", i):
-            j = text.find("\n", i)
-            i = n if j == -1 else j
-        elif text.startswith("/*", i):
-            depth, j = 1, i + 2
-            while j < n and depth:
-                if text.startswith("/*", j):
-                    depth, j = depth + 1, j + 2
-                elif text.startswith("*/", j):
-                    depth, j = depth - 1, j + 2
-                else:
-                    j += 1
-            out.append(" " + "\n" * text.count("\n", i, j))
-            i = j
-        else:
-            out.append(text[i])
-            i += 1
-    return "".join(out)
+def _keychain_accounts(src: str) -> tuple[set[str], set[str]]:
+    """Return (asked, read) Keychain account literals from askKey("<acct>", ...) and keychain("<acct>") calls."""
+    literals: list[str] = []
+    code = _swift_code_only(src, literals)
+    it = iter(range(len(literals)))
+    indexed = re.sub(r'""', lambda _: f'"<{next(it)}>"', code)
 
+    def _literal_account(idx_str: str) -> str | None:
+        m = re.fullmatch(r'"([^"\\\n]+)"', literals[int(idx_str)])
+        return m.group(1) if m else None
 
-def _unreferenced_keychain_accounts(src: str) -> set[str]:
-    """Keychain accounts written via askKey("<acct>", ...) that have no keychain("<acct>") reader."""
-    clean = _swift_without_comments(src)
-    asked = set(re.findall(r'\baskKey\(\s*"([a-z0-9_-]+)"', clean))
-    read = set(re.findall(r'\bkeychain\(\s*"([a-z0-9_-]+)"\s*\)', clean))
-    return asked - read
+    asked = {a for i in re.findall(r'\baskKey\(\s*"<(\d+)>"', indexed) if (a := _literal_account(i))}
+    read = {a for i in re.findall(r'\bkeychain\(\s*"<(\d+)>"\s*\)', indexed) if (a := _literal_account(i))}
+    return asked, read
 
 
 def test_settings_keychain_accounts_have_readers():
     """Every Settings Keychain prompt writes an account that the app actually reads (#208: no orphaned Anthropic key)."""
     src = _swift_source()
-    clean = _swift_without_comments(src)
-    asked = set(re.findall(r'\baskKey\(\s*"([a-z0-9_-]+)"', clean))
+    asked, read = _keychain_accounts(src)
     assert {"openai", "gemini", "elevenlabs"} <= asked
     assert "anthropic" not in asked
-    assert _unreferenced_keychain_accounts(src) == set()
-    # Probe appended after all real Swift sources, preceded by nested interpolation/comment/hash delimiters,
-    # to prove the lexer stays in step across every file and ignores comments and write-only keychain calls.
-    tricky = 'let s = #"a \\#("b /* } #") c"#\n'
+    assert asked - read == set()
+    # Probe appended after all real Swift sources, preceded by nested interpolation/comment/hash delimiters
+    # and raw/multiline strings mentioning keychain("Orphan.Key"), to prove the lexer stays in step and ignores
+    # non-code strings, comments, and write-only keychain calls across arbitrary account names.
+    tricky = (
+        'let s = #"a \\#("b /* } #") c"#\n'
+        'let raw = #"keychain("Orphan.Key") askKey("Spoof", "S", "t")"#\n'
+        'let multi = """\nkeychain("Orphan.Key")\n"""\n'
+    )
     probe = (
         tricky
-        + '/* nested /* comment */ keychain("orphan") */\n'
-        + '// keychain("orphan")\n'
-        + 'actions.askKey("orphan", "Orphan", "test")\n'
-        + '_ = keychain("orphan", set: "x")\n'
+        + '/* nested /* comment */ keychain("Orphan.Key") */\n'
+        + '// keychain("Orphan.Key")\n'
+        + 'actions.askKey("Orphan.Key", "Orphan", "test")\n'
+        + '_ = keychain("Orphan.Key", set: "x")\n'
     )
-    assert _unreferenced_keychain_accounts(src + "\n" + probe) == {"orphan"}
-    assert _unreferenced_keychain_accounts(src + "\n" + probe + '_ = keychain("orphan")\n') == set()
+    p_asked, p_read = _keychain_accounts(src + "\n" + probe)
+    assert p_asked - p_read == {"Orphan.Key"}
+    assert "Spoof" not in p_asked
+    p2_asked, p2_read = _keychain_accounts(src + "\n" + probe + '_ = keychain("Orphan.Key")\n')
+    assert p2_asked - p2_read == set()
