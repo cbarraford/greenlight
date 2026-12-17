@@ -1261,15 +1261,16 @@ struct ChatScrollObserver: NSViewRepresentable {
         }
 
         func syncSaved() {
-            if c.savedScroll == nil { pendingRestore = nil }
+            if c.savedScroll == nil {
+                pendingRestore = nil
+                restoring = false
+            }
         }
 
         @discardableResult
         private func applyPending(_ sv: NSScrollView) -> Bool {
-            guard c.savedScroll != nil, let saved = pendingRestore, let doc = sv.documentView else {
-                if c.savedScroll == nil { pendingRestore = nil }
-                return false
-            }
+            syncSaved()
+            guard let saved = pendingRestore, let doc = sv.documentView else { return false }
             let maxY = max(0.0, Double(doc.bounds.height - sv.contentView.bounds.height))
             guard maxY > 2 else { return false }
             restoring = true
@@ -1286,10 +1287,11 @@ struct ChatScrollObserver: NSViewRepresentable {
             guard pendingRestore != nil else { return }
             restoring = true
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self, weak sv] in
-                guard let self, let sv else { return }
+                guard let self, let sv, self.pendingRestore != nil else { return }
                 if !self.applyPending(sv) {
+                    guard self.pendingRestore != nil else { return }
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self, weak sv] in
-                        guard let self, let sv else { return }
+                        guard let self, let sv, self.pendingRestore != nil else { return }
                         if !self.applyPending(sv) { self.restoring = false }
                     }
                 }

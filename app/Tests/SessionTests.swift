@@ -168,14 +168,13 @@ func runSessionUnitTests(check: (String, Bool) -> Void) {
             ((v as? NSScrollView).map { [$0] } ?? []) + v.subviews.flatMap(findScrollViews)
         }
         let s = -9103
+        let c = Core(session: s)
         defer {
             ud.removeObject(forKey: Core.draftKey(s))
             ud.removeObject(forKey: Core.scrollKey(s))
-            let tmp = Core(session: s)
-            try? FileManager.default.removeItem(at: tmp.transcriptFile)
-            try? FileManager.default.removeItem(at: tmp.questionsURL)
+            try? FileManager.default.removeItem(at: c.transcriptFile)
+            try? FileManager.default.removeItem(at: c.questionsURL)
         }
-        let c = Core(session: s)
         c.light = { _, _ in }
         let prevSsh = sshOverride
         sshOverride = { _, _, _, _, onExit in onExit(0); return Process() }
@@ -216,5 +215,52 @@ func runSessionUnitTests(check: (String, Bool) -> Void) {
         let finalClipY = sv?.contentView.bounds.origin.y ?? 0
         check("session: ChatView collapses cleanly after a tall RunCard with no phantom scroll or blank viewport",
               tallDocH > finalVisH && tallClipY > 0 && finalDocH < finalVisH && finalClipY <= 1)
+    }
+
+    // 9. ChatScrollObserver: clearing chat cancels a pending savedScroll restore so later tall content stays at bottom
+    do {
+        func findScrollViews(_ v: NSView) -> [NSScrollView] {
+            ((v as? NSScrollView).map { [$0] } ?? []) + v.subviews.flatMap(findScrollViews)
+        }
+        let s = -9104
+        let seeded = Core.ChatScrollSnap(top: 120, frac: 0.2)
+        ud.set(try? JSONEncoder().encode(seeded), forKey: Core.scrollKey(s))
+        let c = Core(session: s)
+        defer {
+            ud.removeObject(forKey: Core.draftKey(s))
+            ud.removeObject(forKey: Core.scrollKey(s))
+            try? FileManager.default.removeItem(at: c.transcriptFile)
+            try? FileManager.default.removeItem(at: c.questionsURL)
+        }
+        c.light = { _, _ in }
+        let prevSsh = sshOverride
+        sshOverride = { _, _, _, _, onExit in onExit(0); return Process() }
+        defer { sshOverride = prevSsh }
+
+        let hadSeeded = c.savedScroll?.top == 120
+        let view = NSHostingView(rootView: ChatView(c: c))
+        view.sizingOptions = []
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 380, height: 500),
+                         styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+        w.contentView = view
+        w.layoutIfNeeded()
+        // Short chat: ChatScrollObserver attaches with pendingRestore = 120, but maxY <= 2 so it stays pending
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+
+        c.clear()
+        for i in 1...18 {
+            c.msgs.append(Msg(i % 2 == 1 ? .you : .greenlight, "Message \(i) " + String(repeating: "line\n", count: 3)))
+        }
+        // Wait past both restoreIfNeeded timers (0.08s + 0.2s)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.35))
+        w.layoutIfNeeded()
+
+        let sv = findScrollViews(view).first
+        let docH = sv?.documentView?.bounds.height ?? 0
+        let visH = sv?.contentView.bounds.height ?? 0
+        let maxY = max(0, docH - visH)
+        let clipY = sv?.contentView.bounds.origin.y ?? 0
+        check("session: ChatScrollObserver cancels stale pendingRestore after clear() when chat later grows",
+              hadSeeded && c.savedScroll == nil && maxY > 400 && clipY > maxY - 60)
     }
 }
