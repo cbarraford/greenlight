@@ -1333,9 +1333,8 @@ func runVoiceEngineUnitTests(check: (String, Bool) -> Void) {
         cc.canvas.collapsed = false; if let before { ud.set(before, forKey: "canvasCollapsed") } else { ud.removeObject(forKey: "canvasCollapsed") }
         check("voice: a typed reply with a table draws the canvas and is marked for it; prose isn't; collapsing is kept (issue 208)", marked && prose && saved && kept)
         try? FileManager.default.removeItem(at: Diag.url)  // the folder is the test run's support folder too
-        // the status line (issue 176): after a quiet stretch of a running turn, a line on the strip (the fallback without a key);
+        // the status line (issue 176): after a quiet stretch of a running turn, a line on the strip (the fallback when no helper answers);
         // the same work again shows nothing new; a clear (speech, the turn's end) takes it down and drops a line on its way
-        keyLock.lock(); let savedA = keys["anthropic"]; keys["anthropic"] = .some(nil); keyLock.unlock()
         let sr = Run("status?"); sr.steps = [Step(id: "s1", title: "Running the tests", detail: "")]
         c.run = sr; v.on = true; v.isLive = false; v.hush(); v.statusShown = []; v.statusAsking = false
         v.quietSince = Date() - 5; v.statusTick(sr, v.tickGen)
@@ -1368,7 +1367,7 @@ func runVoiceEngineUnitTests(check: (String, Bool) -> Void) {
         v.statusShown = []; v.quietSince = Date() - statusQuiet - 1; v.statusTick(sr, g0)
         let screenResumes = v.statusUp && v.statusShown == ["Checking CI again."]
         c.run = nil
-        keyLock.lock(); keys["anthropic"] = savedA; keyLock.unlock(); v.hush()
+        v.hush()
         check("voice: the status line waits for 20 s of quiet, shows the newest step, doesn't repeat, and clears on speech or the reply",
               notYet && firstLine && noRepeat && cleared && afterReply && staleRun)
         check("voice: the wait word doesn't hold the status line back; a cleared chat and a muted reply take it down (#180 review)",

@@ -370,3 +370,61 @@ def test_every_harness_list_names_every_harness():
     # the lifecycle's checklist trigger that sends reviewers to the skill survives bughunt's cap (first 15, 320 chars each)
     hits = bughunt_quality._match_lifecycle_checklist(ROOT, {"app/Sources/ModelCatalog.swift", "scripts/harness.py", "scripts/usage.py"})
     assert any(".claude/skills/harness/SKILL.md" in b for b in hits), hits
+
+
+def _swift_without_comments(text: str) -> str:
+    """Swift source with // and nested /* */ comments removed while preserving string literals."""
+    out, i, n = [], 0, len(text)
+    while i < n:
+        end = check_safety._skip_swift_string(text, i)
+        if end is not None:
+            out.append(text[i:end])
+            i = end
+        elif text.startswith("//", i):
+            j = text.find("\n", i)
+            i = n if j == -1 else j
+        elif text.startswith("/*", i):
+            depth, j = 1, i + 2
+            while j < n and depth:
+                if text.startswith("/*", j):
+                    depth, j = depth + 1, j + 2
+                elif text.startswith("*/", j):
+                    depth, j = depth - 1, j + 2
+                else:
+                    j += 1
+            out.append(" " + "\n" * text.count("\n", i, j))
+            i = j
+        else:
+            out.append(text[i])
+            i += 1
+    return "".join(out)
+
+
+def _unreferenced_keychain_accounts(src: str) -> set[str]:
+    """Keychain accounts written via askKey("<acct>", ...) that have no keychain("<acct>") reader."""
+    clean = _swift_without_comments(src)
+    asked = set(re.findall(r'\baskKey\(\s*"([a-z0-9_-]+)"', clean))
+    read = set(re.findall(r'\bkeychain\(\s*"([a-z0-9_-]+)"\s*\)', clean))
+    return asked - read
+
+
+def test_settings_keychain_accounts_have_readers():
+    """Every Settings Keychain prompt writes an account that the app actually reads (#208: no orphaned Anthropic key)."""
+    src = _swift_source()
+    clean = _swift_without_comments(src)
+    asked = set(re.findall(r'\baskKey\(\s*"([a-z0-9_-]+)"', clean))
+    assert {"openai", "gemini", "elevenlabs"} <= asked
+    assert "anthropic" not in asked
+    assert _unreferenced_keychain_accounts(src) == set()
+    # Probe appended after all real Swift sources, preceded by nested interpolation/comment/hash delimiters,
+    # to prove the lexer stays in step across every file and ignores comments and write-only keychain calls.
+    tricky = 'let s = #"a \\#("b /* } #") c"#\n'
+    probe = (
+        tricky
+        + '/* nested /* comment */ keychain("orphan") */\n'
+        + '// keychain("orphan")\n'
+        + 'actions.askKey("orphan", "Orphan", "test")\n'
+        + '_ = keychain("orphan", set: "x")\n'
+    )
+    assert _unreferenced_keychain_accounts(src + "\n" + probe) == {"orphan"}
+    assert _unreferenced_keychain_accounts(src + "\n" + probe + '_ = keychain("orphan")\n') == set()
