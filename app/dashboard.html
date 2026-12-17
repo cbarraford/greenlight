@@ -1998,11 +1998,19 @@ function questionsByWorkspace(asked){
   }
   return byName;
 }
+function cleanupSkipLabel(cs){
+  if (!cs) return "";
+  if (cs.code === "local_commits") return "local commits";
+  if (cs.code === "dirty") return "uncommitted";
+  if (cs.code === "waiting_prompt") return "prompt open";
+  if (cs.code === "outside_agent") return "agent active";
+  return "cleanup skipped";
+}
 function lift(p, questions){
   const a = ui.ansd[p.name], mine = a && askedHere(a, p), back = mine && ANS_BACK.includes(a.state);
   if (mine && !back) return Object.assign({}, p, {state: a.state === "working" ? "working" : "queued", was: p.state, why: ansSay(a), action: ansSay(a), asked: null,
     answering: a, agent: {...p.agent, state: a.state === "working" ? "working" : "none"}});  // its question is answered: never "needs you" again from an older frame
-  const q = questions.get(p.name)?.find(q => askedHere(q, p)) || (back && a.state === "failed" ? ansQ(a, p.name) : null);  // stale: closed there, so not offered again
+  const q = questions.get(p.name)?.find(q => askedHere(q, p) && !(p.state === "done" && q.kind === "cleanup")) || (back && a.state === "failed" ? ansQ(a, p.name) : null);  // cleanup pings keep done pucks on the shelf with their cleanup_skip badge
   const l = q ? Object.assign({}, p, {state: "needs", was: p.state, why: "greenlight asked: " + String(q.text).split("\n")[0], asked: q}) : p;
   return back ? {...l, answerErr: a} : l;
 }
@@ -3152,8 +3160,8 @@ function renderOverview(main, prevCells){
   const rows = SHELF.map(k => [k, shelf.filter(p => p.state === k).sort(byMatch)]).filter(([, ps]) => ps.length);  // a search: its matches lead the row, never behind "+N more"
   const shelfEl = rows.length ? main.appendChild(h("div", {class:"shelf" + (ui.shelfAll ? " all" : "")}, rows.map(([k, ps]) => h("div", {class:"shrow"},
     h("span", {class:"slab"}, stateGlyph(STATE[k]), STATE[k].label, h("b", {}, ps.length)),
-    h("div", {class:"chips"}, ps.map(p => h("button", {class:"chip" + (matches(p) ? "" : " dim"), onclick: () => openPuck(p), title: `${p.name}\n${p.action || p.why}`},
-      h("span", {class:"mono"}, short(p.name, 28)), h("span", {class:"rs"}, k === "done" && p.mr && p.mr.state === "merged" ? "merged" : short((p.why || "").replace(/^waiting on /, ""), 22))))))))) : null;
+    h("div", {class:"chips"}, ps.map(p => h("button", {class:"chip" + (matches(p) ? "" : " dim"), onclick: () => openPuck(p), title: `${p.name}\n${p.cleanup_skip?.reason || p.action || p.why}`},
+      h("span", {class:"mono"}, short(p.name, 28)), h("span", {class:"rs"}, k === "done" && p.cleanup_skip ? `${p.mr && p.mr.state === "merged" ? "merged · " : ""}${cleanupSkipLabel(p.cleanup_skip)}` : k === "done" && p.mr && p.mr.state === "merged" ? "merged" : short((p.why || "").replace(/^waiting on /, ""), 22))))))))) : null;
   if (ui.shelfAll) main.querySelectorAll(".shrow .chips").forEach(row => {  // expanded: a row that wraps folds back from its end
     const kids = [...row.children];
     if (kids.some(k => k.offsetTop > kids[0].offsetTop)) row.append(h("button", {class:"chip more", "aria-expanded":"true", onclick: () => { ui.shelfAll = false; render() }}, "Show less"));
@@ -4811,6 +4819,7 @@ function renderPage(main){
 .flatMap((x, k) => k ? [h("span", {}, "·"), typeof x === "string" ? h("span", {}, x) : x] : [typeof x === "string" ? h("span", {}, x) : x])))),
     box ? null : h("div", {class:"panel now" + (st === "raised" ? " yellow" : "")}, h("div", {class:"tx"}, h("b", {}, brief), fl ? h("span", {class:"why"}, fl) : null),
       safeHttpUrl(mr.web_url) ? h("a", {class:"btn nact" + (st === "raised" ? " yellow" : ""), href: mr.web_url}, `${you ? "Review" : "Open"} in ${forgeName(mr)}`, icon("external", 13)) : null),
+    p.cleanup_skip ? cleanupSkipBox(p) : null,
     p.asked || p.answering?.state === "sending" ? h("section", {class:"needs"}, pingBox(p.asked || ansQ(p.answering, p.name), p.name)) : null,  // where you answered: held, unclickable, until the host has it
     box ? h("section", {class:"needs"}, answerBox(p, true)) : null,
     fixCI(p) ? ciActions(p, true) : null,
@@ -4894,6 +4903,21 @@ function pageBar(p){
       h("button", {type:"button", id:"wp-del", class:"btn sm" + (pg.del ? " on" : ""), "aria-expanded": String(!!pg.del), title: "Delete the worktree (its branch stays)",
         onclick: () => { if (pg.del) pg.del = null; else if (badTreePath(p.path)) return note(`Couldn't delete ${p.name}`, "Greenlight can't act on a workspace at this path (spaces or unusual characters).", true);
           else { pg.del = {loading: true}; post({cmd: "tree", op: "info", path: p.path}) } render() }}, icon("trash", 13), "Delete")));
+}
+function cleanupSkipBox(p){
+  const cs = p.cleanup_skip, pg = ui.page;
+  const commits = arr(cs.commits).slice(0, 5);
+  return h("section", {class:"panel now yellow", id:"wp-cskip"},
+    h("div", {class:"tx"},
+      h("b", {}, icon("alert", 13), " Cleanup skipped"),
+      h("span", {class:"why"}, cs.reason),
+      commits.length ? h("div", {class:"mono", style:"margin-top:4px;font-size:var(--fs-1);color:var(--text2);white-space:pre-line"}, commits.join("\n")) : null),
+    h("div", {class:"wrow", style:"flex-shrink:0;gap:6px"},
+      h("button", {type:"button", class:"btn sm", onclick: () => { pg.tab = "diff"; reviewFor(p).tab = "diff"; loadDiff(p); render() }}, icon("diff", 13), "Inspect diff"),
+      h("button", {type:"button", class:"btn sm danger", onclick: () => {
+        if (badTreePath(p.path)) return note(`Couldn't delete ${p.name}`, "Greenlight can't act on a workspace at this path (spaces or unusual characters).", true);
+        pg.del = {loading: true}; post({cmd: "tree", op: "info", path: p.path}); render();
+      }}, icon("trash", 13), "Discard & remove")));
 }
 function goalBox(p){
   const g = ui.page.goal, save = () => {

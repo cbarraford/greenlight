@@ -806,6 +806,88 @@ def goal_met_still_candidate(r):
 CHIEF_KEY = "@cleanup"
 
 
+def _skipped_path():
+    return greenlight.STATE / "cleanup_skipped.json"
+
+
+def _skip_code(reason):
+    if "local commits" in reason:
+        return "local_commits"
+    if "uncommitted/untracked" in reason:
+        return "dirty"
+    if "waiting for you" in reason:
+        return "waiting_prompt"
+    if "holds text" in reason:
+        return "unsent_draft"
+    if "outside Greenlight" in reason:
+        return "outside_agent"
+    return "other"
+
+
+def _actionable_skips(rows):
+    return [r for r in rows if r["verdict"] == "skip" and ", but " in r["reason"]
+            and "terminal was active" not in r["reason"] and "background shells" not in r["reason"]]
+
+
+def _skip_entry(r):
+    reason = r.get("reason") or ""
+    code = _skip_code(reason)
+    entry = {"code": code, "reason": reason, "tip": r.get("tip") or "", "ts": int(time.time())}
+    path = r.get("path")
+    if not path or not os.path.isdir(path):
+        return entry
+    if code == "local_commits":
+        raw = git(path, "log", "--no-show-signature", "--format=%h %s", "HEAD", "--not", "--remotes", check=False)
+        commits = [ln.strip()[:120] for ln in raw.splitlines() if ln.strip()][:10]
+        if commits:
+            entry["commits"] = commits
+    elif code == "dirty":
+        raw = git(path, "status", "--porcelain", "--untracked-files=normal", check=False)
+        n = len([ln for ln in raw.splitlines() if ln.strip()]) if raw else 0
+        if n:
+            entry["dirty"] = n
+    return entry
+
+
+def _write_skipped_file(data):
+    path = _skipped_path()
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(data, f, indent=1)
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
+def save_skipped(rows):
+    """Persist actionable skipped workspaces for dashboard/sidebar display."""
+    data = {os.path.normpath(r["path"]): _skip_entry(r) for r in _actionable_skips(rows) if r.get("path")}
+    _write_skipped_file(data)
+    return data
+
+
+def drop_skipped(path):
+    """Remove a deleted workspace from cleanup_skipped.json."""
+    if not path:
+        return
+    sp = _skipped_path()
+    try:
+        data = json.loads(sp.read_text())
+    except (OSError, ValueError):
+        return
+    if not isinstance(data, dict):
+        return
+    key = os.path.normpath(path)
+    if key in data:
+        data.pop(key, None)
+        _write_skipped_file(data)
+
+
 def _skip_detail(r):
     """Short git delta summary for a skipped workspace in ask_chief, or '' when unavailable."""
     path = r.get("path")
@@ -825,8 +907,9 @@ def _skip_detail(r):
 def ask_chief(rows):
     """Finished workspaces apply couldn't clear go to Chief as one question, each with its reason; the question closes once
     none is left. A failed lookup, an agent mid-turn or one waiting on its background shells isn't asked about: the next tick retries it. Re-asked at most daily (greenlight.ping)."""
-    left = [r for r in rows if r["verdict"] == "skip" and ", but " in r["reason"] and "terminal was active" not in r["reason"]
-            and "background shells" not in r["reason"]]  # both pass on their own: the next tick retries
+    left = _actionable_skips(rows)
+    with contextlib.suppress(OSError):
+        save_skipped(rows)
     with contextlib.redirect_stdout(sys.stderr):  # ping prints; `apply --json` owns stdout
         if left:
             greenlight.ping("Finished workspaces cleanup.py won't delete on its own (something could be lost):\n"

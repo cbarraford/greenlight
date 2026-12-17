@@ -3632,9 +3632,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     }
 
     /// The workspaces waiting pings name: they count as needing you, as the dashboard lifts their hexes (mc.bell's asked).
-    var askedWorkspaces: Set<String> { Set(greenlight.waiting.flatMap { q in (q.ws ?? []).map { askedKey($0, q.host) } }) }
+    /// Cleanup pings don't lift finished workspaces out of Done into active Workspaces; those carry their own `cleanup_skip` badge.
+    var askedWorkspaces: Set<String> { Set(greenlight.waiting.filter { $0.kind != "cleanup" }.flatMap { q in (q.ws ?? []).map { askedKey($0, q.host) } }) }
     /// Waiting pings scoped to the union of open windows' selected projects (for Glance counts; #664).
-    var appScopedAskedWorkspaces: Set<String> { Set(greenlight.appScopedWaiting.flatMap { q in (q.ws ?? []).map { askedKey($0, q.host) } }) }
+    var appScopedAskedWorkspaces: Set<String> { Set(greenlight.appScopedWaiting.filter { $0.kind != "cleanup" }.flatMap { q in (q.ws ?? []).map { askedKey($0, q.host) } }) }
     /// Menu bar unread badge: scoped to waiting pings included by at least one open window (#664).
     var menuBarBadgeCount: Int { min(greenlight.unread, greenlight.appScopedWaiting.count) }
 

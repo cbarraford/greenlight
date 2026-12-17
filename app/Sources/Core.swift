@@ -1141,6 +1141,7 @@ final class Core: ObservableObject {
             guard let ws = q.ws, !ws.isEmpty else { return nil }
             var row: [String: Any] = ["id": q.id.uuidString, "text": q.text, "options": q.options, "ts": q.ts.timeIntervalSince1970, "ws": ws, "delivery": q.deliveryPolicy]
                 .merging(hostFields(q)) { $1 }
+            if let k = q.kind, !k.isEmpty { row["kind"] = k }
             if let dl = q.deadline { row["deadline"] = ["at": dl.at, "label": dl.label, "choice": dl.choice] }
             return row
         }

@@ -5883,6 +5883,37 @@ test("standby warm page: quiet until term.bootstrap claims it with only, look, a
   } finally { await standby.close() }
 });
 
+test("merged cleanup-skipped workspace stays in Done with badge and card callout", async page => {
+  await page.evaluate(() => {
+    const t = [
+      {ade: "native", project: "repo", name: "repo", path: "/r/repo", branch: "main", main: true, agent: "none"},
+      {ade: "native", project: "repo", name: "oss-phase-1", puck: "oss-phase-1", path: "/r/oss-phase-1",
+       branch: "oss-phase-1", main: false, agent: "done", state: "done", why: "goal reached", step: "done", owner: "done",
+       mr: {ref: "#740", state: "merged", title: "OSS phase 1"},
+       cleanup_skip: {code: "local_commits", reason: "MR #740 merged, but local commits aren't in the MR head or any remote", commits: ["827f40b9 follow-up tweak"]}},
+    ];
+    term.asked(["oss-phase-1"]);
+    term.workspaces({trees: t});
+  });
+  // Stays in collapsed Done section (not lifted into Workspaces), with "1 skipped" on Done header
+  assert.equal(await page.locator(".box.s-ws .ws[data-k='w/r/oss-phase-1']").count(), 0, "done workspace not lifted into active Workspaces");
+  assert.match(await page.textContent(".box.s-done .grp.sec"), /1 skipped/);
+  // Expand Done section and verify badge, merged chip, and card callout
+  await page.click(".box.s-done .grp.sec");
+  const row = page.locator(".box.s-done .ws[data-k='w/r/oss-phase-1']");
+  assert.equal(await row.count(), 1, "merged workspace appears under Done when expanded");
+  assert.match(await row.textContent(), /Local commits/);
+  assert.match(await row.textContent(), /#740/);
+  await row.click({button: "right"});
+  await page.waitForSelector("#card:not([hidden]) .cskip");
+  const cskip = await page.textContent("#card .cskip");
+  assert.match(cskip, /Cleanup skipped/);
+  assert.match(cskip, /827f40b9 follow-up tweak/);
+  assert.match(cskip, /Inspect diff/);
+  assert.match(cskip, /Follow-up PR/);
+  assert.match(cskip, /Discard & remove/);
+});
+
 (async () => {
   const browser = await launchBrowser();
   let failed = 0;

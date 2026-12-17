@@ -413,6 +413,13 @@ button:focus-visible,.tab:focus-visible,select:focus-visible,summary:focus-visib
 #card .mg .lnk{height:28px;padding:0 8px;border:0;border-radius:var(--r-sm);background:none;color:var(--dim);font:500 var(--fs-lbl)/16px var(--font)} #card .mg .lnk:hover{background:var(--fill);color:var(--fg)}
 #card .mg.st .go{background:var(--fill);color:var(--dim)} #card .mg.st svg{animation:spin .9s linear infinite}
 #card .mg.ok{padding:8px 12px;border-radius:var(--r-md);background:var(--fill);color:var(--fg)} #card .mg.ok span{display:grid;gap:2px} #card .mg.ok svg{color:var(--dim)}
+#card .cskip{display:grid;gap:6px;padding:8px 10px;border-radius:var(--r-md);background:var(--ds-status-needs-bg);box-shadow:inset 0 0 0 1px var(--ds-status-needs-border);color:var(--fg);font:400 var(--fs-cap)/16px var(--font)}
+#card .cskip .csh{display:flex;align-items:center;gap:6px;font:600 var(--fs-lbl)/16px var(--font);color:var(--ds-status-needs-fg)}
+#card .cskip .cslist{margin:0;padding:0;list-style:none;display:grid;gap:2px;font:400 var(--fs-cap)/15px var(--mono);color:var(--dim)} #card .cskip .cslist li{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#card .cskip .csacts{display:flex;flex-wrap:wrap;gap:4px;margin-top:2px}
+#card .cskip .csacts button{display:inline-flex;align-items:center;gap:4px;height:24px;padding:0 8px;border:0;border-radius:var(--r-sm);background:var(--fill);color:var(--fg);font:500 var(--fs-cap)/14px var(--font)} #card .cskip .csacts button:hover:not(:disabled){background:var(--fill-h)}
+#card .cskip .csacts button.del{color:var(--r)}
+.grp .ct.k-o{color:var(--ds-status-needs-fg)}
 #card .mg.no{display:grid;gap:4px;padding:8px 12px;border-radius:var(--r-md);background:var(--ds-status-crashed-bg);color:var(--r)} #card .mg.no code{font:400 var(--fs-cap)/18px var(--mono);white-space:pre-wrap;word-break:break-word;color:var(--fg)}
 #card .rvp{max-height:160px;overflow:auto;margin:0;padding:8px 12px;border-radius:var(--r-sm);background:var(--sunken);color:var(--dim);font:400 var(--fs-cap)/18px var(--mono);white-space:pre-wrap} #card .rvp[hidden]{display:none}
 #card .ft{display:flex;align-items:center;gap:4px;padding-top:8px;box-shadow:inset 0 1px 0 var(--hair)} #card .ft button{display:flex;align-items:center;gap:4px;height:28px;padding:0 8px;border:0;border-radius:var(--r-sm);background:none;color:var(--dim);font:500 var(--fs-lbl)/16px var(--font)}
@@ -2682,6 +2689,24 @@ function wsMenu(e, ws, w, into){
   }
   let g = goal(); c.append(g);
   if (tags.length) c.append(el("div", "tags", tags.join("")));
+  if (w.cleanup_skip?.reason) {
+    const cs = w.cleanup_skip, box = el("div", "cskip");
+    box.insertAdjacentHTML("beforeend", `<div class="csh">${g16("alert")}<span>Cleanup skipped</span></div><div class="cswhy">${esc(cs.reason)}</div>`);
+    if (Array.isArray(cs.commits) && cs.commits.length) {
+      const ul = el("ul", "cslist");
+      cs.commits.slice(0, 5).forEach(ln => { const li = el("li"); li.textContent = ln; ul.append(li) });
+      box.append(ul);
+    }
+    const ca = el("div", "csacts");
+    ca.append(btn("", ico("diff", 12) + "Inspect diff", act(() => diffOpen(ws))));
+    if (cs.code === "local_commits") {
+      const followPrompt = `This workspace's PR (${m.ref || w.branch || w.name}) is already merged, but local commits remain unpushed. Create a new branch off origin/main (or the repo's default branch), cherry-pick the unpushed local commits cleanly, run tests, push the new branch, and open a follow-up PR.`;
+      ca.append(btn("", g16(G.branch) + "Follow-up PR", act(() => newTab(ws, defCmd(ws, followPrompt))), busy));
+    }
+    if (!w.main) ca.append(btn("del", I.x(11) + "Discard & remove…", act(() => delWs(ws))));
+    box.append(ca);
+    c.append(box);
+  }
   const st = el("div", "st", stats(facts.get(ws))), mt = el("div", "meta", meta(w, facts.get(ws)));
   const life = lifeEls(w), rec = life.filter(x => x.classList.contains("rec")), pr = el("div", "ports"); portsFill(pr, ws, facts.get(ws));
   c.append(...rec);
@@ -3582,11 +3607,20 @@ const FILLED = {needs: "needs-fill", crashed: "crashed-fill", done: "done-fill"}
 const pillHTML = (b, cls = "badge") => `<span class="${cls} k-${b[1]}">${g16(FILLED[b[2]] || b[2])}${esc(b[0])}</span>`;
 // the one most urgent thing about a workspace: [label, colour, glyph]
 let ASKED = new Set();  // workspaces greenlight's own questions name (term.asked): they need you, as Center lifts them
-const needsYou = w => w.agent === "waiting" || w.state === "needs" || ASKED.has(w.puck);  // one rule for the badge, the section and the footer
+const needsYou = w => w.agent === "waiting" || w.state === "needs" || (w.state !== "done" && ASKED.has(w.puck));  // one rule for the badge, the section and the footer; done workspaces stay in Done
+function cleanupSkipBadge(cs){
+  if (!cs) return null;
+  if (cs.code === "local_commits") return ["Local commits", "o", "alert"];
+  if (cs.code === "dirty") return ["Uncommitted", "o", "alert"];
+  if (cs.code === "waiting_prompt") return ["Prompt open", "o", "alert"];
+  if (cs.code === "outside_agent") return ["Agent active", "o", "alert"];
+  return ["Cleanup skipped", "o", "alert"];
+}
 function badge(w){
   const m = w.mr?.state === "opened" ? w.mr : {};
   // Center's words and order (dashboard.html STATE): needs you, crashed, your move, then what's red on the MR, then working
   if (needsYou(w)) return ["Needs you", "o", G.needs];
+  if (w.state === "done" && w.cleanup_skip) return cleanupSkipBadge(w.cleanup_skip);
   if (w.parked) return ["Parked", "dim", "pause"];  // its goal says (parked): Center hides it until Show parked
   if (w.external) return ["Elsewhere", "b", G.run];  // an agent another ADE or terminal runs here (issue 195): greenlight keeps off it
   if (w.state === "crashed") return ["Crashed", "r", G.bad];
@@ -3858,7 +3892,7 @@ function renderSide(){
     // visible data changes, but always give the menu the latest action targets.
     const runHost = wsHost(w);
     const sig = w && JSON.stringify([ws === curWs, wsName(ws), ades, bell, bd, w.main, w.ade,
-      w.agent, w.state, w.why, runHost, w.branch, w.mr, w.steward, w.steward_drift]);
+      w.agent, w.state, w.why, runHost, w.branch, w.mr, w.steward, w.steward_drift, w.cleanup_skip]);
     const old = prior.get("w" + ws);
     prior.delete("w" + ws);
     if (sig && old?._rowSig === sig) {
@@ -3873,7 +3907,7 @@ function renderSide(){
     l1.append(dotEl(bd && AGENT_G[w.agent]?.[0] === bd[2] ? "" : w?.agent));  // the pill already says it: status once (§10.12)
     const n = el("span", "wn"); n.textContent = wsName(ws); l1.append(n);
     if (!bd && w?.state === "quiet" && w.why) { const y = el("span", "wy"); y.textContent = w.why.replace(/^waiting on /, ""); l1.append(y) }
-    if (bd) { l1.insertAdjacentHTML("beforeend", pillHTML(bd)); l1.lastChild.title = w.why || bd[0] }
+    if (bd) { l1.insertAdjacentHTML("beforeend", pillHTML(bd)); l1.lastChild.title = w.cleanup_skip?.reason || w.why || bd[0] }
     if (ades && w?.ade) { const g = el("span", "tag"); g.textContent = {orca: "Orca", cmux: "cmux", herdr: "herdr", t3: "T3", basement: "Basement", native: "Basement"}[w.ade] || w.ade; l1.append(g) }
     if (bell) l1.insertAdjacentHTML("beforeend", I.bell(12));
     l1.append(iconBtn("ib", I.plus(13), "New set of tabs here", () => newTab(ws, undefined, true)));
@@ -3946,7 +3980,12 @@ function renderSide(){
   alerts("work", "Working", cl.filter(p => p.st === "work" && !p.bell), p => el("span", "why", p.workAt ? dur(p.workAt) : ""));
   for (const [sk, label, byProj] of sideGroups()) {
     rows.length = 0;
-    grp("§" + sk, label, [...byProj.values()].flat().length, "sec");
+    const secItems = [...byProj.values()].flat();
+    const secHdr = grp("§" + sk, label, secItems.length, "sec");
+    if (sk === "done") {
+      const skippedN = secItems.filter(w => w.cleanup_skip).length;
+      if (skippedN) secHdr.append(el("span", "ct k-o", `${skippedN} skipped`));
+    }
     if (!isShut("§" + sk)) for (const [proj, ws] of byProj) {
       grp(sk + "/" + proj, proj, ws.length, "prj");
       if (!isShut(sk + "/" + proj)) ws.forEach(w => wsRow(w.path, w));

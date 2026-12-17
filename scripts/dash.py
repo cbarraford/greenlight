@@ -354,6 +354,46 @@ def _live_goal_guard(path, r, push=False):
     return None
 
 
+def _unpushed_ahead_of_mr(path, sha):
+    """True when `path` has local commits not in `sha` or any remote ref."""
+    if not path or not sha or not os.path.isdir(path):
+        return False
+    try:
+        p = subprocess.run(["git", "-C", path, "rev-list", "-1", "HEAD", "--not", sha, "--not", "--remotes"],
+                           capture_output=True, text=True, timeout=10)
+        return p.returncode == 0 and bool(p.stdout.strip())
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def _read_cleanup_skipped():
+    """Read cleanup.py's persisted skipped-workspace reasons, or {} when absent/unreadable."""
+    try:
+        raw = json.loads((greenlight.STATE / "cleanup_skipped.json").read_text())
+    except (OSError, ValueError):
+        return {}
+    return raw if isinstance(raw, dict) else {}
+
+
+def _cleanup_skip_for(path, skipped):
+    """Sanitized cleanup_skip payload for one workspace path, or None."""
+    if not path or not skipped:
+        return None
+    entry = skipped.get(os.path.normpath(path))
+    if not isinstance(entry, dict) or not isinstance(entry.get("reason"), str) or not entry["reason"]:
+        return None
+    out = {"code": str(entry.get("code") or "other"), "reason": entry["reason"]}
+    if isinstance(entry.get("commits"), list):
+        commits = [str(c) for c in entry["commits"] if isinstance(c, str) and c][:10]
+        if commits:
+            out["commits"] = commits
+    if isinstance(entry.get("dirty"), int) and entry["dirty"] > 0:
+        out["dirty"] = entry["dirty"]
+    if isinstance(entry.get("ts"), int):
+        out["ts"] = entry["ts"]
+    return out
+
+
 def tree_merge(path, automatic=False):
     """The card's Merge: greenlight's own merge cmd for this workspace's MR, pinned to the head greenlight saw, so a push since
     can't land unseen. The forge still checks everything else; its refusal comes back verbatim."""
@@ -371,6 +411,8 @@ def tree_merge(path, automatic=False):
             return {"error": f"campaign hold: {camp_hold['hold']}"}
         if (r.get("agent") or {}).get("state") == "working":
             return {"error": "an agent is actively working in this workspace; wait for it to finish before merging"}
+        if _unpushed_ahead_of_mr(path, r["mr"].get("sha")):
+            return {"error": "workspace has unpushed local commits ahead of the MR head; push or discard them before merging"}
     mr_identity = (r.get("id"), r.get("forge"), r.get("project"), r["mr"].get("iid"), r["mr"].get("sha"))
     if drift_err := audit.check_merge_drift(r.get("forge"), r.get("project"), r["mr"].get("iid"),
                                             r["mr"].get("target_branch") or "", r["mr"].get("sha") or ""):
@@ -863,6 +905,10 @@ class DisplayFrame:
         return blocking.cached()
 
     @cached_property
+    def cleanup_skipped(self):
+        return _read_cleanup_skipped()
+
+    @cached_property
     def auto(self):
         return autorun()
 
@@ -1034,6 +1080,9 @@ def _dashboard_puck(r, w, frame, hosts, members, card):
         "blocking": (block_of(r, blk) or {}).get("reason"),  # the reason I'm blocking its MR, if I am
         "life": live_stage(r, r.get("life") or lifestage.place(r), blk),
     }
+    if (cs := _cleanup_skip_for(r["path"], frame.cleanup_skipped)) and (
+            state == "done" or (r.get("mr") or {}).get("state") in ("merged", "closed")):
+        puck["cleanup_skip"] = cs
     att = ws_state.stage_attempts(card, r, check_local=True, local_cache=frame.local_work, live_agents=w.get("agents"))
     if att:
         puck["attempts"] = att
@@ -1316,6 +1365,9 @@ def _apply_sidebar_scan(item, r, w, ag, frame, blk):
         item["mr"] = {k: mr.get(k) for k in ("ref", "web_url", "title", "state", "draft", "pipeline", "conflicts",
                                                  "rebase", "threads", "mergeable", "by", "assignees", "pipeline_url",
                                                  "target_branch", "labels", "milestone", "description", "sha", "verify")}
+    if (cs := _cleanup_skip_for(item["path"], frame.cleanup_skipped)) and (
+            item["state"] == "done" or (r.get("mr") or {}).get("state") in ("merged", "closed")):
+        item["cleanup_skip"] = cs
 
 
 def mark_external(rows):
@@ -1524,6 +1576,9 @@ def tree_rm(path, force=False, teardown=""):
             warn = f"Teardown failed ({err}); deleted anyway"
     # ponytail: only Orca and the Basement honour --force; the other git-backed ADEs still refuse a dirty tree, and that error reaches the page
     call("worktree", "rm", "--worktree", f"id:{w.get('worktreeId') or w['id']}", *(["--force"] if force else []), *page_hooks(call))
+    with contextlib.suppress(Exception):
+        import cleanup  # noqa: PLC0415
+        cleanup.drop_skipped(path)
     return {"ok": True, **({"warn": warn} if warn else {})}
 
 

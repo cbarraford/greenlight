@@ -7932,6 +7932,30 @@ test("hover card disables stage action buttons and suppresses stuck UI when any 
   assert.equal(await page.locator("#hcard .mv .go").isDisabled(), true, "stage action button disabled while pane is waiting");
 });
 
+test("cleanup-skipped merged puck stays on Done shelf and shows page callout", async page => {
+  const merged = {
+    name: "oss-phase-1", path: "/r/oss-phase-1", project: "cbarraford/greenlight", repo: "greenlight",
+    goal: "OSS phase 1", state: "done", why: "goal reached", step: "done", owner: "done",
+    agent: {state: "done", type: "agy", last: ""},
+    mr: {iid: 740, ref: "#740", title: "OSS phase 1", state: "merged", target_branch: "main"},
+    cleanup_skip: {code: "local_commits", reason: "MR #740 merged, but local commits aren't in the MR head or any remote", commits: ["827f40b9 follow-up tweak"]},
+  };
+  await page.evaluate(s => {
+    mc.bell(1, false, [{id: "q-clean", text: "Finished workspaces cleanup.py won't delete", options: [], ws: ["oss-phase-1"], kind: "cleanup"}]);
+    mc.update(s);
+  }, {...SNAP, pucks: [merged]});
+  assert.equal(await page.locator(".cell[data-name='oss-phase-1']").count(), 0, "cleanup ping does not lift merged puck onto active hex field");
+  const chip = page.locator(".shelf .chip").first();
+  assert.match(await chip.textContent(), /merged · local commits/);
+  await chip.click();
+  await page.waitForSelector("#wp-cskip");
+  const box = await page.textContent("#wp-cskip");
+  assert.match(box, /Cleanup skipped/);
+  assert.match(box, /827f40b9 follow-up tweak/);
+  assert.match(box, /Inspect diff/);
+  assert.match(box, /Discard & remove/);
+});
+
 (async () => {
   const browser = await launchBrowser();
   let failed = 0;

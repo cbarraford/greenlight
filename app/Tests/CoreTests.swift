@@ -5553,4 +5553,17 @@ func runProjectNotificationTests(check: (String, Bool) -> Void) {
     let pickedMain = selectTasksTarget(tasks: sampleTasks, openWindows: taskWins, keyTarget: nil, pucks: taskPucks, trees: taskTrees, defaultHost: "devbox")
     check("selectTasksTarget: routes to L1 when main window has no open tasks, prefers key window when both have tasks",
           pickedL1 == .l1(2) && pickedKeyL1 == .l1(2) && pickedMain == .mainCenter)
+
+    // Cleanup pings forward kind in Core.asked and do not lift workspaces in App.askedWorkspaces.
+    let cClean = Core()
+    cClean.ping(#"{"text": "Finished workspaces cleanup.py won't delete", "key": "@cleanup", "ws": ["oss-phase-1"], "ping_kind": "cleanup"}"#)
+    cClean.ping(#"{"text": "Need answer", "key": "ws-real", "ws": ["active-ws"], "ping_kind": "goal"}"#)
+    let askedKinds = Dictionary(uniqueKeysWithValues: cClean.asked.compactMap { row -> (String, String)? in
+        guard let ws = (row["ws"] as? [String])?.first, let k = row["kind"] as? String else { return nil }
+        return (ws, k)
+    })
+    let nonCleanupAsked = Set(cClean.waiting.filter { $0.kind != "cleanup" }.flatMap { q in (q.ws ?? []).map { askedKey($0, q.host) } })
+    check("cleanup ping: kind forwarded in Core.asked and excluded from askedWorkspaces",
+          askedKinds["oss-phase-1"] == "cleanup" && askedKinds["active-ws"] == "goal"
+          && !nonCleanupAsked.contains("oss-phase-1") && nonCleanupAsked.contains("active-ws"))
 }
