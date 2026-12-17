@@ -214,19 +214,24 @@ def _extract_ws_list(r: dict[str, Any]) -> list[str]:
 
 def _target_dedupe_key(
     by_key: dict[str, dict[str, Any]],
-    ws_to_key: dict[str, str],
+    ws_to_keys: dict[str, list[str]],
     key: str,
     ws_l: str,
     mr_ref: str,
 ) -> str:
     if key in by_key:
         return key
-    alt = ws_to_key.get(ws_l)
-    if alt and alt in by_key:
-        n1, n2 = _mr_num(by_key[alt].get("mr")), _mr_num(mr_ref)
-        if not (n1 and n2 and n1 != n2):
-            return alt
-    return key
+    alts = [k for k in ws_to_keys.get(ws_l, ()) if k in by_key]
+    n2 = _mr_num(mr_ref)
+    if n2:
+        for alt in alts:
+            if _mr_num(by_key[alt].get("mr")) == n2:
+                return alt
+        for alt in alts:
+            if not _mr_num(by_key[alt].get("mr")):
+                return alt
+        return key
+    return alts[0] if alts else key
 
 
 def _fill_missing(dst: dict[str, Any], src: dict[str, Any]) -> None:
@@ -262,12 +267,12 @@ def _merged_log_item(e: dict[str, Any], since: int, now: int) -> dict[str, Any] 
 
 def _collect_merged(rows: list[dict[str, Any]], logs: list[dict[str, Any]], since: int, now: int) -> list[dict[str, Any]]:
     by_key: dict[str, dict[str, Any]] = {}
-    ws_to_key: dict[str, str] = {}
+    ws_to_keys: dict[str, list[str]] = {}
 
     def add(item: dict[str, Any]) -> None:
         key = _merge_key(item.get("repo", ""), item.get("mr", ""), item.get("ws", ""))
         ws_l = (item.get("ws") or "").lower()
-        target_key = _target_dedupe_key(by_key, ws_to_key, key, ws_l, item.get("mr", ""))
+        target_key = _target_dedupe_key(by_key, ws_to_keys, key, ws_l, item.get("mr", ""))
         prev = by_key.get(target_key)
         if prev is None:
             by_key[target_key] = item
@@ -275,7 +280,9 @@ def _collect_merged(rows: list[dict[str, Any]], logs: list[dict[str, Any]], sinc
             _fill_missing(prev, item)
             prev["ts"] = max(int(prev.get("ts") or 0), int(item.get("ts") or 0))
         if ws_l:
-            ws_to_key[ws_l] = target_key
+            keys = ws_to_keys.setdefault(ws_l, [])
+            if target_key not in keys:
+                keys.append(target_key)
 
     for row in rows:
         mr = _as_dict(row.get("mr"))
@@ -358,14 +365,14 @@ def _collect_moved(
     merged_keys = {_merge_key(m.get("repo", ""), m.get("mr", ""), m.get("ws", "")) for m in merged}
     merged_ws = {m["ws"].lower() for m in merged if m.get("ws")}
     by_key: dict[str, dict[str, Any]] = {}
-    ws_to_key: dict[str, str] = {}
+    ws_to_keys: dict[str, list[str]] = {}
 
     def record(item: dict[str, Any]) -> None:
         key = _merge_key(item.get("repo", ""), item.get("mr", ""), item.get("ws", ""))
         ws_l = (item.get("ws") or "").lower()
         if key in merged_keys or (ws_l and ws_l in merged_ws):
             return
-        target_key = _target_dedupe_key(by_key, ws_to_key, key, ws_l, item.get("mr", ""))
+        target_key = _target_dedupe_key(by_key, ws_to_keys, key, ws_l, item.get("mr", ""))
         prev = by_key.get(target_key)
         if prev is None:
             by_key[target_key] = item
@@ -375,7 +382,9 @@ def _collect_moved(
         else:
             _fill_missing(prev, item)
         if ws_l:
-            ws_to_key[ws_l] = target_key
+            keys = ws_to_keys.setdefault(ws_l, [])
+            if target_key not in keys:
+                keys.append(target_key)
 
     for row in rows:
         if (item := _moved_row_item(row, since, now)) is not None:

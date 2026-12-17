@@ -652,18 +652,30 @@ def test_multi_workspace_decisions_dst_and_malformed_fields():
         res_h3 = brief.generate("handoff", state=home, now=NOW, use_model=False, tz=UTC)
         assert res_h3["facts"]["will_decide"]["loop_limit"] == 11
 
-        # Distinct MRs merged on a reused workspace stay distinct; malformed non-string dict workspace falls back to name
+        # Reused workspace with interleaved repo-less logs (#10 then #11) must dedupe #11 against repo-bearing row #11
         _write_jsonl(home / "log.jsonl", [
-            {"ts": NOW - 3600, "ws": "ws-reused", "repo": "acme/api", "forge": "github", "mr": "#10", "did": "ran gh pr merge 10", "ok": True},
-            {"ts": NOW - 1800, "ws": "ws-reused", "repo": "acme/api", "forge": "github", "mr": "#11", "did": "ran gh pr merge 11", "ok": True},
+            {"ts": NOW - 3600, "ws": "ws-reused-m", "mr": "#20", "did": "ran gh pr merge 20", "ok": True},
+            {"ts": NOW - 1800, "ws": "ws-reused-m", "mr": "#21", "did": "ran gh pr merge 21", "ok": True},
+            {"ts": NOW - 3000, "ws": "ws-reused-mv", "mr": "#10", "did": "dispatched codex for ci_green", "ok": True},
+            {"ts": NOW - 900, "ws": "ws-reused-mv", "mr": "#11", "did": "auto-verified", "ok": True},
         ])
         _write_jsonl(home / "decisions.jsonl", [{
             "id": "d-bad-ws", "ts": NOW - 600, "kind": "goal", "workspace": None,
             "workspaces": [{"workspace": 123, "name": "ws-real"}],
             "question": "Check ws?", "answer": None, "closed": None,
         }])
-        res_m2 = brief.generate("morning", state=home, now=NOW, use_model=False, rows=[], tz=UTC)
+        reused_rows = [
+            {"name": "ws-reused-m", "project": "acme/api", "forge": "github",
+             "mr": {"iid": 21, "ref": "#21", "state": "merged", "title": "Second merge", "merged_at": _iso(NOW - 1200)}},
+            {"name": "ws-reused-mv", "project": "acme/api", "forge": "github",
+             "mr": {"iid": 11, "ref": "#11", "state": "opened", "title": "Second move", "updated_at": _iso(NOW - 1200)},
+             "next": {"step": "ready", "owner": "greenlight"}},
+        ]
+        res_m2 = brief.generate("morning", state=home, now=NOW, use_model=False, rows=reused_rows, tz=UTC)
         assert res_m2["facts"]["overnight"]["merged_count"] == 2
+        assert {m["mr"] for m in res_m2["facts"]["overnight"]["merged_highlights"]} == {"#20", "#21"}
+        assert res_m2["facts"]["overnight"]["moved_count"] == 2
+        assert {m["mr"] for m in res_m2["facts"]["overnight"]["moved_highlights"]} == {"#10", "#11"}
         assert res_m2["facts"]["waiting"]["decisions"][0]["ws"] == "ws-real"
 
     # DST fall-back morning (2026-11-01 00:30 EDT in America/New_York): date-only task due 2026-11-01 must NOT be dropped

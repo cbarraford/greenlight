@@ -1965,13 +1965,41 @@ func runBriefUnitTests(check: (String, Bool) -> Void) {
     pendingDone?(sample)  // toggled off while in-flight -> must NOT deliver or stamp lastBriefSlot
     let droppedWhenDisabled = c.lastBriefSlot == ""
     c.briefsEnabled = true; c.resetBriefRuntimeState()
-    var firstCallback: ((BriefPayload?) -> Void)?
-    c.briefRunner = { _, _, _, done in firstCallback = done }
-    _ = c.checkBrief(now: tMorning, calendar: cal)
-    c.resetBriefRuntimeState()  // supersedes the hung in-flight request
+    var abaCallbacks: [(BriefPayload?) -> Void] = []
+    c.briefRunner = { _, _, _, done in abaCallbacks.append(done) }
+    c.awayClock = { tMorning }
+    _ = c.checkBrief(now: tMorning, calendar: cal)  // request #1 for 08:30
+    c.resetBriefRuntimeState()  // supersedes #1
+    let startedSecond = c.checkBrief(now: tMorning, calendar: cal)  // request #2 for the SAME 08:30 slot (ABA)
     let msgsBeforeStale = c.msgs.count
-    firstCallback?(sample)
+    let stalePayload = BriefPayload(kind: "morning", headline: "Stale #1", markdown: "**Morning brief** STALE #1", spoken: "Stale.", empty: false)
+    let freshPayload = BriefPayload(kind: "morning", headline: "Fresh #2", markdown: "**Morning brief** FRESH #2", spoken: "Fresh.", empty: false)
+    abaCallbacks[0](nil)  // stale failure from #1 must not clear in-flight or poison #2
+    abaCallbacks[0](stalePayload)  // stale success from #1 must not deliver or stamp lastBriefSlot
     let staleIgnored = c.msgs.count == msgsBeforeStale && c.lastBriefSlot == ""
+    abaCallbacks[1](freshPayload)  // #2 must still deliver cleanly
+    let secondDelivered = c.msgs.last?.text == "**Morning brief** FRESH #2" && c.lastBriefSlot == "2026-12-16 08:30"
+
+    // Completion-time away check (doneAt): starts at 02:59 (outside away 03:00-08:00), finishes at 03:02 (inside away) -> voice stays silent & banner held
+    c.roundTimes = ["02:50", "17:00"]; c.resetBriefRuntimeState()
+    c.voice.on = true; c.voice.hush(); c.voice.muted = false; c.voice.lastSpoken = ""
+    c.speakBriefs = true; c.lastBanner = nil
+    var awayCrossingDone: ((BriefPayload?) -> Void)?
+    c.briefRunner = { _, _, _, done in awayCrossingDone = done }
+    let tPreAway = utc(2026, 12, 16, 2, 59)
+    c.awayClock = { tPreAway }
+    let startedPreAway = c.checkBrief(now: tPreAway, calendar: cal)
+    c.awayClock = { utc(2026, 12, 16, 3, 2) }  // away hours began while brief.py was running
+    let handoffPayload = BriefPayload(kind: "handoff", headline: "1 running overnight",
+                                      markdown: "**End-of-day handoff** crossing away",
+                                      spoken: "End of day handoff crossing into away hours.", empty: false)
+    awayCrossingDone?(handoffPayload)
+    let doneAtSuppressedVoice = startedPreAway == "handoff" && c.lastBriefSlot == "2026-12-16 02:50"
+        && c.msgs.last?.text == "**End-of-day handoff** crossing away"
+        && c.lastBanner == nil && c.voice.lastSpoken.isEmpty
+    c.voice.on = false; c.speakBriefs = false
+    c.awayClock = { utc(2026, 12, 16, 8, 5) }; _ = c.flushAwayHeld(); c.lastBanner = nil  // drain held banner from above
+
     c.roundTimes = Core.defaultRoundTimes  // saved schedule for launchCore to read at init (keeping briefCaughtUp = false)
     let launchCore = Core(session: 0)
     defer { try? FileManager.default.removeItem(at: launchCore.questionsURL); try? FileManager.default.removeItem(at: launchCore.transcriptFile) }
@@ -1989,9 +2017,9 @@ func runBriefUnitTests(check: (String, Bool) -> Void) {
     let tLaunch2 = tLaunch1.addingTimeInterval(65)
     launchCore.awayClock = { tLaunch2 }
     let launchTry2 = launchCore.checkBrief(now: tLaunch2, calendar: cal)
-    check("brief races: drops disabled/stale in-flight completions and preserves launch catch-up across transient failure",
-          startedStale == "morning" && droppedWhenDisabled && staleIgnored
-          && launchTry1 == "morning" && launchTry2 == "morning" && launchCore.lastBriefSlot == "2026-12-16 08:30")
+    check("brief races: drops disabled/ABA-stale completions, suppresses voice on doneAt away crossing, preserves launch catch-up",
+          startedStale == "morning" && droppedWhenDisabled && startedSecond == "morning" && staleIgnored && secondDelivered
+          && doneAtSuppressedVoice && launchTry1 == "morning" && launchTry2 == "morning" && launchCore.lastBriefSlot == "2026-12-16 08:30")
 
     // 5. HeldBanner preserves openChat across away hours hold & replay
     let tAway = utc(2026, 12, 16, 4, 0)
