@@ -410,7 +410,7 @@ def test_tree_new_preflight_gates(signed_in_agents, lifestage_env):
         assert lifestage.record("preflight", {"path": "/w/new"})["forced"]
 
 
-def test_tree_new_starts_default_harness_in_basement_preserving_goal_newlines(signed_in_agents, monkeypatch):
+def test_tree_new_starts_default_harness_in_basement_preserving_goal_newlines(gl_home, signed_in_agents, monkeypatch):
     import ade_basement
 
     create_calls, launches = [], []
@@ -442,7 +442,7 @@ def test_tree_new_starts_default_harness_in_basement_preserving_goal_newlines(si
     assert launches[0][2].startswith(goal) and "gate push --execute" in launches[0][2]
 
 
-def test_tree_new_warns_on_basement_launch_failure_and_remote_missing_id(signed_in_agents, monkeypatch):
+def test_tree_new_warns_on_basement_launch_failure_and_remote_missing_id(gl_home, signed_in_agents, monkeypatch):
     import ade_basement
 
     def local_call(*args):

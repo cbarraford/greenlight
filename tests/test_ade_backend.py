@@ -18,10 +18,9 @@ import greenlight
 
 
 @pytest.fixture
-def home(tmp_path, monkeypatch):
-    monkeypatch.setenv("GREENLIGHT_HOME", str(tmp_path))
+def home(gl_home, monkeypatch):
     monkeypatch.delenv("GREENLIGHT_ADE", raising=False)
-    return tmp_path
+    return gl_home
 
 
 def test_settle_new_and_existing_installs(home):
@@ -695,6 +694,7 @@ def test_ade_cli_skips_capped_agent_on_create_and_launch(home, monkeypatch, caps
     # Mark claude and codex capped via provider-limits.json; agy remains available.
     harness_limits.record_limit("claude", "You've hit your limit · resets in 2h")
     harness_limits.record_limit("codex", "rate_limit_exceeded")
+    assert (home / "provider-limits.json").exists()  # stays isolated from the shared pytest boot home
 
     seen = []
 
