@@ -2172,7 +2172,7 @@ function syncPanes(map){
     }
     if (st === "working") {
       p.st = "work"; p.wait = false; clearTimeout(p.endT); clearTimeout(p.askT); p.endT = p.askT = 0;
-      if (was !== "work") { p.workAt = now; enterWork(p) }
+      if (was !== "work") { p.workAt = now; enterWork(p, !was && !p.out) }
     } else if (st === "waiting") {
       p.st = "idle"; leaveWork(p); clearTimeout(p.endT); clearTimeout(p.askT); p.endT = p.askT = 0;
       const why = info.kind ? (OSC7501_WHY[info.kind] || "Blocked") : undefined;
