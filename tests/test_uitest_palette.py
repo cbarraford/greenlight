@@ -156,10 +156,14 @@ def drag_and_double_click(ui, target):
 
     def mark(col, row):  # a point for nativeDrag / nativeClick to press on: its centre is the cell's (measured live)
         js = f"""(() => {{ const t = cur.focus.t, r = t.renderer.getCanvas().getBoundingClientRect(), w = r.width / t.cols, h = r.height / t.rows;
-          let d = document.getElementById('sel457'); if (!d) {{ d = document.createElement('div'); d.id = 'sel457';
-          d.style.cssText = 'position:fixed;pointer-events:none;width:2px;height:2px'; document.body.append(d) }}
-          d.style.left = (r.x + ({col} - 0.5) * w - 1) + 'px'; d.style.top = (r.y + ({row} - 0.5) * h - 1) + 'px'; return true }})()"""
-        assert ui.eval(target, js)["result"] is True
+          document.querySelectorAll('#sel457').forEach(e => e.remove());
+          const d = document.createElement('div'); d.id = 'sel457';
+          const lx = r.x + ({col} - 0.5) * w - 1, ty = r.y + ({row} - 0.5) * h - 1;
+          d.style.cssText = `position:fixed;pointer-events:none;width:2px;height:2px;left:${{lx}}px;top:${{ty}}px`;
+          document.body.append(d);
+          const b = d.getBoundingClientRect(); return [b.left + 1, b.top + 1, lx + 1, ty + 1] }})()"""
+        got = ui.eval(target, js)["result"]
+        assert got and abs(got[0] - got[2]) < 2 and abs(got[1] - got[3]) < 2, (col, row, got)
 
     def bravo():  # those cells as drawn: ghostty-web's own render, now (an unfocused --uitest window gets no animation frames)
         js = f"""(() => {{ const t = cur.focus.t; t.renderer.render(t.wasmTerm, true, t.viewportY, t, t.scrollbarOpacity);
