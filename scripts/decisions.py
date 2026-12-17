@@ -32,6 +32,7 @@ import json
 import math
 import os
 import re
+import secrets
 import sys
 import threading
 import time
@@ -526,6 +527,14 @@ def _match_review_proposal(rec, answer):
     return next((p for p in props if isinstance(p, dict) and " ".join(str(p.get("label") or "").lower().split()) == norm), None)
 
 
+def _reset_review_claim(r):
+    """Release a fleet-review Desk item's answer and running claim fields."""
+    r["answer"] = r["answered"] = r["answered_ns"] = r["answer_via"] = r["choice"] = None
+    r.pop("did", None)
+    r.pop("did_at", None)
+    r.pop("did_token", None)
+
+
 def _clear_stale_review_claim(r):
     """Release an abandoned fleet-review 'running' claim left behind by a crash/SIGKILL."""
     if r.get("kind") != "fleet-review" or r.get("did") != "running":
@@ -533,13 +542,11 @@ def _clear_stale_review_claim(r):
     did_at = r.get("did_at")
     if isinstance(did_at, (int, float)) and time.time() - did_at < _REVIEW_RUNNING_TTL:
         return
-    r["answer"] = r["answered"] = r["answered_ns"] = r["answer_via"] = r["choice"] = None
-    r.pop("did", None)
-    r.pop("did_at", None)
+    _reset_review_claim(r)
 
 
-def _deliver_fleet_review(rec_id, review_act):
-    """Execute one tapped weekly fleet-review proposal synchronously and record the result."""
+def _deliver_fleet_review(rec_id, review_act, token):
+    """Execute one tapped weekly fleet-review proposal synchronously and record the result if still claim owner."""
     try:
         import fleet_review  # noqa: PLC0415
         prop_arg = review_act.get("proposal") if isinstance(review_act.get("proposal"), dict) else str(review_act.get("proposal_id") or "")
@@ -550,16 +557,15 @@ def _deliver_fleet_review(rec_id, review_act):
         said = str(res.get("summary") or "Applied.")
         with book() as recs:
             target = next((x for x in recs if x["id"] == rec_id), None)
-            if target is not None:
+            if target is not None and target.get("did") == "running" and target.get("did_token") == token:
                 target.update(did="done", did_at=int(time.time()), did_said=said, action_id=res.get("action_id"))
+                target.pop("did_token", None)
         return {"did": "tick", "id": rec_id, "said": said, "agent": False}
     why = str(res.get("error") or "could not apply proposal")
     with book() as recs:
         target = next((x for x in recs if x["id"] == rec_id), None)
-        if target is not None:
-            target["answer"] = target["answered"] = target["answered_ns"] = target["answer_via"] = target["choice"] = None
-            target.pop("did", None)
-            target.pop("did_at", None)
+        if target is not None and target.get("did") == "running" and target.get("did_token") == token:
+            _reset_review_claim(target)
     return {"did": "failed", "id": rec_id, "why": why}
 
 
@@ -576,8 +582,9 @@ def _claim_review_act(r, answer, via):
     if review_act.get("action") == "dismiss":
         r.update(did="done", did_at=int(time.time()), did_said="Dismissed.")
         return None, {"did": "tick", "id": r["id"], "said": "Dismissed.", "agent": False}
-    r.update(did="running", did_at=int(time.time()))
-    return (r["id"], review_act), None
+    token = secrets.token_hex(8)
+    r.update(did="running", did_at=int(time.time()), did_token=token)
+    return (r["id"], review_act, token), None
 
 
 def deliver(message):

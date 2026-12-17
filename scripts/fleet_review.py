@@ -90,29 +90,40 @@ def _num(x: Any) -> float | None:
     return bench._num(x)
 
 
+def _is_default_state(state: Path | None) -> bool:
+    if state is None:
+        return True
+    try:
+        return Path(state).resolve() == diag.home().resolve()
+    except OSError:
+        return Path(state) == diag.home()
+
+
 def _hash_for_state(value: Any, state: Path | None = None) -> str | None:
     if value is None or value == "":
         return None
-    if state is None or Path(state) == diag.home():
+    if _is_default_state(state):
         return diag.h(value)
+    assert state is not None
     try:
         salt_bytes = (Path(state) / "diag" / "salt").read_bytes()
         if len(salt_bytes) < 16:
-            return diag.h(value)
+            return None
         digest = hmac.new(salt_bytes, str(value).encode(), hashlib.sha256).hexdigest()
         return next((digest[i:i + 10] for i in range(len(digest) - 9) if not digest[i:i + 10].isdigit()), digest[:10])
     except OSError:
-        return diag.h(value)
+        return None
 
 
 def _read_diag_events(after: float, now: float, state: Path | None = None) -> list[dict[str, Any]]:
-    if state is None or Path(state) == diag.home():
+    if _is_default_state(state):
         raw = diag.read(after)
     else:
+        assert state is not None
         base = Path(state) / "diag" / "events.jsonl"
         raw = []
         for f in [Path(f"{base}.{i}") for i in range(diag.KEEP, 0, -1)] + [base]:
-            raw.extend(e for e in _read_jsonl(f) if (_num(e.get("ts")) or -1) >= after)
+            raw.extend(e for e in _read_jsonl(f) if (ts := _num(e.get("ts"))) is not None and ts >= after)
         raw.sort(key=lambda e: _num(e.get("ts")) or 0.0)
     return [e for e in raw if (ts := _num(e.get("ts"))) is not None and ts <= now]
 
@@ -253,10 +264,10 @@ def _member_matches_ws(item: dict[str, Any], name: str, wid: str | None) -> bool
 
 
 def _decision_matches_ws(rec: dict[str, Any], name: str, wid: str | None) -> bool:
-    if _member_matches_ws(rec, name, wid):
-        return True
     members = rec.get("workspaces")
-    return isinstance(members, list) and any(isinstance(m, dict) and _member_matches_ws(m, name, wid) for m in members)
+    if isinstance(members, list) and members:
+        return any(isinstance(m, dict) and _member_matches_ws(m, name, wid) for m in members)
+    return _member_matches_ws(rec, name, wid)
 
 
 def _decision_asked_count(rec: dict[str, Any]) -> int:
@@ -764,31 +775,27 @@ def _proposal_tag(parts: Any) -> str:
     return hashlib.sha1(raw).hexdigest()[:6]
 
 
+def _parse_route_specs(items: list[Any]) -> list[tuple[str, str]]:
+    parsed: list[tuple[str, str]] = []
+    seen_specs: set[tuple[str, str | None]] = set()
+    for item in items:
+        if (spec := guardrails_mod.parse(item)) and spec not in seen_specs:
+            seen_specs.add(spec)
+            parsed.append((spec[0], str(item).strip()))
+    return parsed
+
+
 def _current_step_route(step: str, config: dict[str, Any]) -> tuple[list[tuple[str, str]], str]:
     """([(canonical_harness, raw_spec)], source) preserving multi-model specs validated by guardrails.parse."""
-    rt = _as_dict(config.get("routing"))
-    steps = _as_dict(rt.get("steps"))
+    steps = _as_dict(_as_dict(config.get("routing")).get("steps"))
     raw_step = steps.get(step)
     if isinstance(raw_step, str):
         raw_step = [raw_step]
-    if isinstance(raw_step, list):
-        parsed: list[tuple[str, str]] = []
-        seen_specs: set[tuple[str, str | None]] = set()
-        for item in raw_step:
-            if (spec := guardrails_mod.parse(item)) and spec not in seen_specs:
-                seen_specs.add(spec)
-                parsed.append((spec[0], str(item).strip()))
-        if parsed:
-            return parsed, "routing.steps"
+    if isinstance(raw_step, list) and (parsed := _parse_route_specs(raw_step)):
+        return parsed, "routing.steps"
     raw_agents = config.get("agents")
     agents = raw_agents if isinstance(raw_agents, list) else list(greenlight_mod.DEFAULT_AGENTS)
-    fallback: list[tuple[str, str]] = []
-    seen_specs = set()
-    for a in agents:
-        if (spec := guardrails_mod.parse(a)) and spec not in seen_specs:
-            seen_specs.add(spec)
-            fallback.append((spec[0], str(a).strip()))
-    return fallback, "agents"
+    return _parse_route_specs(agents), "agents"
 
 
 def _metric_slice(row: dict[str, Any], metric: str) -> tuple[int, float | None]:
@@ -1246,7 +1253,9 @@ def write_report(review: dict[str, Any], *, out_path: str | Path | None = None, 
         idx = dict(raw_idx) if isinstance(raw_idx, dict) else {}
         for prop in review.get("proposals") or ():
             if isinstance(prop, dict) and prop.get("id"):
-                idx[str(prop["id"])] = prop
+                pid = str(prop["id"])
+                idx.pop(pid, None)
+                idx[pid] = prop
         if len(idx) > 100:
             idx = dict(list(idx.items())[-100:])
         state_io.write_json_atomic(rdir / "proposals.json", idx, indent=1, mode=0o600, trailing_newline=True)
@@ -1310,16 +1319,15 @@ def _record_action(action: dict[str, Any], state: Path | None = None) -> None:
 
 def _sync_live_config(data: dict[str, Any], state: Path | None = None) -> None:
     """Keep in-process greenlight.CONFIG in sync when modifying the active GREENLIGHT_HOME config.json."""
-    if state is not None and Path(state) != diag.home():
+    if not _is_default_state(state):
         return
-    gl = sys.modules.get("greenlight")
-    if gl is None or not isinstance(getattr(gl, "CONFIG", None), dict):
+    if not isinstance(getattr(greenlight_mod, "CONFIG", None), dict):
         return
     for key in ("routing", "intake"):
         if key in data:
-            gl.CONFIG[key] = data[key]
+            greenlight_mod.CONFIG[key] = data[key]
         else:
-            gl.CONFIG.pop(key, None)
+            greenlight_mod.CONFIG.pop(key, None)
 
 
 def _edit_config(state: Path | None, fn: Any) -> Any:
@@ -1359,10 +1367,11 @@ def _find_proposal(proposal_id: str, state: Path | None = None) -> dict[str, Any
 def _apply_routing(proposal: dict[str, Any], state: Path | None = None) -> dict[str, Any]:
     step = str(proposal.get("step") or "").strip()
     raw_route = proposal.get("route")
-    new_route = [str(x).strip() for x in raw_route if isinstance(x, str) and x.strip()] if isinstance(raw_route, list) else []
-    parsed_specs = [guardrails_mod.parse(x) for x in new_route]
-    if not step or not new_route or any(p is None for p in parsed_specs):
-        return {"ok": False, "error": f"invalid routing proposal for step {step!r}: {new_route!r}"}
+    parsed_specs = [guardrails_mod.parse(x) for x in raw_route] if isinstance(raw_route, list) else []
+    if not step or step in NON_ROUTABLE_STEPS or not parsed_specs or any(p is None for p in parsed_specs):
+        return {"ok": False, "error": f"invalid routing proposal for step {step!r}: {raw_route!r}"}
+    assert isinstance(raw_route, list)
+    new_route = [str(x).strip() for x in raw_route]
     primary_h, primary_m = parsed_specs[0] or (None, None)
 
     def _mutate(data: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
@@ -1515,26 +1524,28 @@ def _has_unpushed_commits(path: str) -> bool:
         return True
 
 
-def _has_live_agent(path: str, wid: str | None) -> bool:
-    """True when a live working/waiting agent pane is currently attached to this worktree."""
+def _has_live_agent(path: str, wid: str, live_map: dict[str, Any] | None) -> str | None:
+    """Return refusal reason if an active agent is running or live-agent verification failed (fail closed)."""
+    if live_map is None:
+        return "could not verify live agents"
     try:
         import ade_basement  # noqa: PLC0415
         if ade_basement._live_working_agent(path):
-            return True
-    except Exception:  # noqa: BLE001 - best-effort check alongside dash.live_agents
+            return "active agent running in worktree"
+    except Exception:  # noqa: BLE001 - tmux server may not be running; dash.live_agents still guards below
         pass
-    try:
-        import dash  # noqa: PLC0415
-        if wid and (entry := dash.live_agents().get(wid)):
-            _w, ag = entry
-            if isinstance(ag, dict) and ag.get("state") in ("working", "waiting", "running", "asking"):
-                return True
-    except Exception:  # noqa: BLE001
-        pass
-    return False
+    if entry := live_map.get(wid):
+        _w, ag = entry
+        if isinstance(ag, dict) and ag.get("state") in ("working", "waiting", "running", "asking"):
+            return "active agent running in worktree"
+    return None
 
 
-def _kill_safety_error(target: dict[str, Any], state: Path | None) -> str | None:
+def _kill_safety_error(
+    target: dict[str, Any],
+    live_map: dict[str, Any] | None,
+    last_rows: list[dict[str, Any]],
+) -> str | None:
     """Verify worktree is safe to permanently remove; return refusal reason or None."""
     wid, path = target.get("worktree_id"), target.get("path")
     if not wid:
@@ -1543,14 +1554,12 @@ def _kill_safety_error(target: dict[str, Any], state: Path | None) -> str | None
         return "dirty or unreadable worktree"
     if _has_unpushed_commits(path):
         return "unpushed local commits"
-    if _has_live_agent(path, str(wid)):
-        return "active agent running in worktree"
-    if expected_head := target.get("head"):
-        cur_head = _git_head(path)
-        if cur_head != expected_head:
-            return "worktree HEAD changed since review"
+    if live_err := _has_live_agent(path, str(wid), live_map):
+        return live_err
+    if "head" in target and _git_head(path) != target["head"]:
+        return "worktree HEAD changed since review"
     if expected_step := target.get("step"):
-        cur_row = next((r for r in _read_last_rows(state) if str(r.get("id") or "") == str(wid)), None)
+        cur_row = next((r for r in last_rows if str(r.get("id") or "") == str(wid)), None)
         if cur_row is not None and str(_as_dict(cur_row.get("next")).get("step") or "") != str(expected_step):
             return "workspace step changed since review"
     return None
@@ -1565,6 +1574,15 @@ def _apply_zombies(proposal: dict[str, Any], *, mode: str | None = None, state: 
     targets = proposal.get("targets") or []
     acted: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
+    live_map: dict[str, Any] | None = None
+    last_rows: list[dict[str, Any]] = []
+    if eff_mode == "kill":
+        last_rows = _read_last_rows(state)
+        try:
+            raw_live = dash.live_agents()
+            live_map = raw_live if isinstance(raw_live, dict) else None
+        except Exception:  # noqa: BLE001 - fail closed when live-agent check cannot run
+            live_map = None
     for t in targets:
         name, wid = t.get("name"), t.get("worktree_id")
         if eff_mode == "park":
@@ -1578,7 +1596,7 @@ def _apply_zombies(proposal: dict[str, Any], *, mode: str | None = None, state: 
             else:
                 skipped.append({"name": name, "reason": res.get("error") or "park failed"})
         else:
-            if reason := _kill_safety_error(t, state):
+            if reason := _kill_safety_error(t, live_map, last_rows):
                 skipped.append({"name": name, "reason": reason})
                 continue
             try:

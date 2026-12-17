@@ -1,8 +1,10 @@
 """Fixture and integration tests for weekly fleet review (scripts/fleet_review.py, bench.py review, diag.py review)."""
+import datetime
 import json
 import os
 import stat
 import subprocess
+import time
 
 import pytest
 
@@ -493,7 +495,7 @@ def test_desk_dismiss_and_freeform_reply_fallback(home):
 def test_cli_bench_and_diag_review_apply_undo(home, capsys):
     cfg_path = home / "config.json"
     cfg_path.write_text(json.dumps({"agents": ["codex", "agy"]}), encoding="utf-8")
-    now = int(os.environ.get("FAKE_NOW") or 0) or int(__import__("time").time())
+    now = int(os.environ.get("FAKE_NOW") or 0) or int(time.time())
     evs = []
     for i in range(20):
         for h, ok in (("codex", i < 5), ("agy", i < 16)):
@@ -659,35 +661,52 @@ def test_kill_guards_unpushed_live_agent_and_stale_head(home, tmp_path, monkeypa
     unpushed_repo = tmp_path / "unpushed"
     busy_repo = tmp_path / "busy"
     moved_repo = tmp_path / "moved"
+    step_moved_repo = tmp_path / "step-moved"
+    unborn_repo = tmp_path / "unborn"
     _init_repo_with_commit(safe_repo, push_to=bare)
     _init_repo_with_commit(unpushed_repo, push_to=bare, extra_unpushed=True)
     _init_repo_with_commit(busy_repo, push_to=bare)
     _init_repo_with_commit(moved_repo, push_to=bare)
+    _init_repo_with_commit(step_moved_repo, push_to=bare)
+    unborn_repo.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=unborn_repo, check=True)
 
     rows = [
         _row("z-safe", step="ci_green", iid=1, path=str(safe_repo)),
         _row("z-unpushed", step="ci_green", iid=2, path=str(unpushed_repo)),
         _row("z-busy", step="ci_green", iid=3, path=str(busy_repo)),
         _row("z-moved", step="ci_green", iid=4, path=str(moved_repo)),
+        _row("z-step", step="ci_green", iid=5, path=str(step_moved_repo)),
+        _row("z-unborn", step="ci_green", iid=6, path=str(unborn_repo)),
     ]
     (home / "last.json").write_text(json.dumps({"rows": rows}), encoding="utf-8")
-    for n in ("z-safe", "z-unpushed", "z-busy", "z-moved"):
+    for n in ("z-safe", "z-unpushed", "z-busy", "z-moved", "z-step", "z-unborn"):
         _write_card(home, n, transitions=[{"ts": NOW - 10 * DAY, "from": "1.1 mr_open/agent", "to": "2.1 ci_green/agent"}])
 
     out = fleet_review.run(since="7d", now=NOW, desk=False)
     zp = next(p for p in out["proposals"] if p["kind"] == "zombies")
 
-    # Advance moved_repo HEAD and push it AFTER review was generated (TOCTOU)
+    # Advance moved_repo HEAD and unborn_repo HEAD after review, and advance z-step's step in last.json
     env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@e", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@e"}
     (moved_repo / "f.txt").write_text("v3\n", encoding="utf-8")
     subprocess.run(["git", "commit", "-q", "-am", "post-review"], cwd=moved_repo, check=True, env=env)
     subprocess.run(["git", "push", "-q", "origin", "HEAD"], cwd=moved_repo, check=True, env=env)
+    bare_unborn = tmp_path / "remote-unborn.git"
+    subprocess.run(["git", "init", "--bare", "-q", str(bare_unborn)], check=True)
+    _init_repo_with_commit(unborn_repo, push_to=bare_unborn)
+    rows[4]["next"]["step"] = "threads"
+    (home / "last.json").write_text(json.dumps({"rows": rows}), encoding="utf-8")
 
-    # Simulate live active agent on z-busy
-    monkeypatch.setattr(dash, "live_agents", lambda: {"wt-z-busy": ({}, {"state": "working"})})
+    # Fail-closed check: if dash.live_agents() raises, even z-safe MUST be skipped!
+    monkeypatch.setattr(dash, "live_agents", lambda: (_ for _ in ()).throw(RuntimeError("orca down")))
     rm_calls = []
     monkeypatch.setattr(greenlight, "orca", lambda *a: rm_calls.append(a) or {"ok": True})
+    res_down = fleet_review.apply_proposal(zp["id"], mode="kill")
+    assert res_down["ok"] is False and rm_calls == []
+    assert any(s["name"] == "z-safe" and "live agents" in s["reason"] for s in res_down["skipped"])
 
+    # With live_agents healthy: z-safe kills; unpushed, busy, moved HEAD, unborn->committed, and step-changed all skipped
+    monkeypatch.setattr(dash, "live_agents", lambda: {"wt-z-busy": ({}, {"state": "working"})})
     res = fleet_review.apply_proposal(zp["id"], mode="kill")
     assert res["ok"] is True
     assert [k["name"] for k in res["killed"]] == ["z-safe"]
@@ -695,6 +714,8 @@ def test_kill_guards_unpushed_live_agent_and_stale_head(home, tmp_path, monkeypa
     assert "unpushed" in reasons["z-unpushed"]
     assert "agent" in reasons["z-busy"]
     assert "HEAD" in reasons["z-moved"]
+    assert "HEAD" in reasons["z-unborn"]
+    assert "step changed" in reasons["z-step"]
 
 
 def test_partial_park_exception_and_partial_undo_retry(home, monkeypatch):
@@ -885,7 +906,6 @@ def test_looper_stuck_share_bounded_and_duplicate_names_isolated(home):
 
 def test_throughput_merged_at_and_log_jsonl_dedupe_and_audit_metric_fallback(home):
     # w1 merged in both step_move AND mr.merged_at -> deduped to 1; w2 in mr.merged_at only; w3 in log.jsonl only -> total 3
-    import datetime
     ts_in = datetime.datetime.fromtimestamp(NOW - 2 * DAY, tz=datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     rows = [
         _row("w1", step="done", owner="done", mr_state="merged", iid=1, merged_at=ts_in),
@@ -934,14 +954,55 @@ def test_deliver_fleet_review_failure_release_and_stale_running_reclaim(home, mo
 
     # 2. Active "running" claim returns "Already applying."
     with decisions.book() as recs:
-        recs[0].update(answer=tap_label, answered=int(NOW), did="running", did_at=int(__import__("time").time()))
+        recs[0].update(answer=tap_label, answered=int(NOW), did="running", did_at=int(time.time()), did_token="tok-live")
     d_busy = decisions.deliver(msg)
     assert d_busy["did"] == "tick" and d_busy["said"] == "Already applying."
 
     # 3. Stale "running" claim (e.g. crashed > 60s ago) is reclaimed and executes cleanly
     monkeypatch.setattr(fleet_review, "apply_proposal", orig_apply)
     with decisions.book() as recs:
-        recs[0].update(did="running", did_at=1)
+        recs[0].update(did="running", did_at=1, did_token="tok-old")
     d_ok = decisions.deliver(msg)
     assert d_ok["did"] == "tick" and d_ok["agent"] is False
     assert json.loads(cfg_path.read_text())["routing"]["steps"]["verified"][0] == "agy"
+
+    # 4. A late-finishing caller holding the old token must NOT overwrite or wipe the completed record
+    rec_id = decisions.load()[0]["id"]
+    monkeypatch.setattr(fleet_review, "apply_proposal", lambda *a, **kw: {"ok": False, "error": "late timeout"})
+    decisions._deliver_fleet_review(rec_id, {"proposal_id": "x"}, "tok-old")
+    after_late = decisions.load()[0]
+    assert after_late["did"] == "done" and after_late["answer"] == tap_label
+
+
+def test_custom_state_isolation_parse_since_and_grouped_duplicate_match(home, tmp_path):
+    custom = tmp_path / "custom-home"
+    (custom / "diag").mkdir(parents=True)
+    # Missing salt in custom state must return None (never touch or match default home salt)
+    assert fleet_review._hash_for_state("alpha", state=custom) is None
+
+    (custom / "diag" / "salt").write_bytes(b"0123456789abcdef0123456789abcdef")
+    h_custom = fleet_review._hash_for_state("alpha", state=custom)
+    assert h_custom is not None and h_custom != diag.h("alpha")
+    _write_jsonl(custom / "diag" / "events.jsonl", [
+        {"ts": 0, "v": "abc", "comp": "t", "pid": 1, "kind": "step_move", "ws_h": h_custom, "step": "merge", "to": "done"},
+    ])
+    rev = fleet_review.compute(0.0, now=100.0, state=custom)
+    assert rev["throughput"]["merges"] == 1
+
+    # _parse_since handles weeks and rejects invalid specs cleanly
+    assert fleet_review._parse_since("2w", NOW) == NOW - 14 * DAY
+    with pytest.raises(SystemExit):
+        fleet_review._parse_since("bogus", NOW)
+
+    # Grouped decision for two "fix-ci" worktrees (wt-1, wt-2) must NOT match a third "fix-ci" worktree (wt-3)
+    grp = {
+        "workspace": "fix-ci",
+        "worktree_id": None,
+        "workspaces": [{"workspace": "fix-ci", "worktree_id": "wt-1"}, {"workspace": "fix-ci", "worktree_id": "wt-2"}],
+    }
+    assert fleet_review._decision_matches_ws(grp, "fix-ci", "wt-1") is True
+    assert fleet_review._decision_matches_ws(grp, "fix-ci", "wt-3") is False
+
+    # _apply_routing rejects non-routable steps and non-string route items
+    assert fleet_review.apply_proposal({"id": "r1", "kind": "routing", "step": "custom", "route": ["agy"]})["ok"] is False
+    assert fleet_review.apply_proposal({"id": "r2", "kind": "routing", "step": "verified", "route": ["agy", 123]})["ok"] is False
