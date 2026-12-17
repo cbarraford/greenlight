@@ -32,7 +32,7 @@ def _dispatch(age_secs, ws_name, step, harness_name, *, repo="acme/app", mr_id=N
         "orch",
         did="dispatched",
         ws_h=diag.h(ws_name),
-        wt_h=diag.h(f"/tmp/{ws_name}"),
+        wt_h=diag.h(os.path.realpath(f"/tmp/{ws_name}")),
         mrid_h=mr_h,
         repo_h=diag.h(repo),
         step=step,
@@ -264,7 +264,7 @@ def test_proposals_strictly_capped_at_three(home):
     rows = [
         _row("z1", step="ci_green", iid=1),
         _row("land-1", step="merge", life_stage="land", iid=2),
-        _row("land-2", step="ready", life_stage="land", iid=3),
+        _row("land-2", step="merge", life_stage="land", iid=3),
     ]
     (home / "last.json").write_text(json.dumps({"rows": rows}), encoding="utf-8")
     _write_card(home, "z1", transitions=[{"ts": NOW - 10 * DAY, "from": "1.1 mr_open/agent", "to": "2.1 ci_green/agent"}])
@@ -343,7 +343,7 @@ def test_finish_first_holds_intake_until_land_queue_drains_and_undoes(home, monk
     greenlight.CONFIG["intake"] = dict(intake_cfg)
     rows = [
         _row("land-1", step="merge", life_stage="land", iid=1),
-        _row("land-2", step="ready", life_stage="land", iid=2),
+        _row("land-2", step="merge", life_stage="land", iid=2),
     ]
     (home / "last.json").write_text(json.dumps({"rows": rows}), encoding="utf-8")
 
@@ -406,12 +406,12 @@ def test_apply_zombies_park_and_undo_and_safe_kill(home, tmp_path, monkeypatch):
 
     # Explicit kill refuses dirty worktree and only removes clean worktree; kill cannot be undone
     rm_calls = []
-    monkeypatch.setattr(greenlight, "orca", lambda *a: rm_calls.append(a) or {"ok": True})
+    monkeypatch.setattr(greenlight, "orca", lambda *a: rm_calls.append(a) or ({"worktrees": []} if a[:2] == ("worktree", "ps") else {"ok": True}))
     res_kill = fleet_review.apply_proposal(zp["id"], mode="kill")
     assert res_kill["ok"] is True
     assert [k["name"] for k in res_kill["killed"]] == ["z-clean"]
     assert [s["name"] for s in res_kill["skipped"]] == ["z-dirty"]
-    assert rm_calls == [("worktree", "rm", "--worktree", "id:wt-z-clean")]
+    assert [c for c in rm_calls if c[:2] == ("worktree", "rm")] == [("worktree", "rm", "--worktree", "id:wt-z-clean")]
     assert fleet_review.undo_action(res_kill["action_id"])["ok"] is False
 
 
@@ -504,12 +504,19 @@ def test_cli_bench_and_diag_review_apply_undo(home, capsys):
 
     bench.main(["review", "--since", "7d", "--no-desk", "--json"])
     out_bench = json.loads(capsys.readouterr().out)
-    assert out_bench["proposals"][0]["id"] == "route-verified-agy"
+    assert out_bench["proposals"][0]["id"].startswith("route-verified-agy-")
 
     diag.main(["review", "--since", "7d", "--no-desk", "--json"])
     out_diag = json.loads(capsys.readouterr().out)
-    assert out_diag["proposals"][0]["id"] == "route-verified-agy"
+    assert out_diag["proposals"][0]["id"] == out_bench["proposals"][0]["id"]
 
+    # Proposals subcommand lists current proposals and recorded actions
+    bench.main(["review", "proposals", "--json"])
+    listed = json.loads(capsys.readouterr().out)
+    assert listed["proposals"][0]["id"] == out_bench["proposals"][0]["id"]
+    assert listed["actions"] == []
+
+    # CLI shorthand prefix matches the unique latest proposal
     bench.main(["review", "apply", "route-verified-agy", "--json"])
     applied = json.loads(capsys.readouterr().out)
     assert applied["ok"] is True
@@ -568,3 +575,373 @@ def test_all_skipped_zombies_no_empty_action_and_custom_out_preserves_dir_mode(h
     assert "action_id" not in res
     assert "z-only" in res["error"]
     assert not (home / "reports" / "actions.jsonl").exists()
+
+
+# ---- Regression tests from independent review round 1 --------------------------------------------------------
+
+def test_corrupt_config_fails_closed_without_wiping(home):
+    cfg_path = home / "config.json"
+    bad_text = '{"me": "alice", "agents": ["codex",],}'  # trailing comma syntax error
+    cfg_path.write_text(bad_text, encoding="utf-8")
+
+    prop = {"id": "route-verified-agy-111111", "kind": "routing", "step": "verified", "route": ["agy", "codex"]}
+    res = fleet_review.apply_proposal(prop)
+    assert res["ok"] is False
+    assert cfg_path.read_text(encoding="utf-8") == bad_text
+
+    ff_prop = {"id": "finish-first-intake-111111", "kind": "finish_first"}
+    res_ff = fleet_review.apply_proposal(ff_prop)
+    assert res_ff["ok"] is False
+    assert cfg_path.read_text(encoding="utf-8") == bad_text
+
+
+def test_land_queue_excludes_draft_and_unapproved_prs(home):
+    rows = [
+        _row("draft-pr", step="ready", life_stage="review", iid=1),
+        _row("awaiting-review", step="approved", life_stage="review", iid=2),
+        _row("in-land-stage", step="merge", life_stage="land", iid=3),
+        _row("merge-step-only", step="merge", life_stage="verify", iid=4),
+        {"id": "wt-malformed", "name": "malformed", "next": "bad", "mr": "bad", "life": "bad"},
+    ]
+    assert [r["name"] for r in intake.land_queue(rows)] == ["in-land-stage", "merge-step-only"]
+    (home / "config.json").write_text(json.dumps({"intake": {"enabled": True}}), encoding="utf-8")
+    (home / "last.json").write_text(json.dumps({"rows": rows[:2]}), encoding="utf-8")
+    rev = fleet_review.compute(NOW - 7 * DAY, now=NOW)
+    assert rev["land_queue"] == []
+    assert not any(p["kind"] == "finish_first" for p in rev["proposals"])
+
+
+def test_scoped_proposal_ids_preserve_stale_desk_targets(home, monkeypatch):
+    # Week 1: Desk card offers to park alpha, beta
+    rows_w1 = [_row("alpha", step="ci_green", iid=1), _row("beta", step="ci_green", iid=2)]
+    (home / "last.json").write_text(json.dumps({"rows": rows_w1}), encoding="utf-8")
+    for n in ("alpha", "beta"):
+        _write_card(home, n, transitions=[{"ts": NOW - 10 * DAY, "from": "1.1 mr_open/agent", "to": "2.1 ci_green/agent"}])
+    w1 = fleet_review.run(since="7d", now=NOW, desk=True)
+    q1 = decisions.load()[0]["question"]
+    lbl1 = next(p["label"] for p in w1["proposals"] if p["kind"] == "zombies")
+
+    # Week 2 runs with completely different zombies (gamma, delta, eps)
+    rows_w2 = [_row("gamma", step="ci_green", iid=3), _row("delta", step="ci_green", iid=4), _row("eps", step="ci_green", iid=5)]
+    (home / "last.json").write_text(json.dumps({"rows": rows_w2}), encoding="utf-8")
+    for n in ("gamma", "delta", "eps"):
+        _write_card(home, n, transitions=[{"ts": NOW - 9 * DAY, "from": "1.1 mr_open/agent", "to": "2.1 ci_green/agent"}])
+    w2 = fleet_review.run(since="7d", now=NOW + 7 * DAY, desk=False)
+    assert w1["proposals"][0]["id"] != w2["proposals"][0]["id"]
+
+    # Tapping Week 1's Desk card MUST park alpha & beta, NEVER gamma/delta/eps!
+    parked = []
+    monkeypatch.setattr(dash, "park", lambda name, on, worktree_id=None: (parked.append(name), {"ok": True})[1])
+    res = decisions.deliver(f'(Replying to your question: "{q1}")\n{lbl1}')
+    assert res["did"] == "tick"
+    assert parked == ["alpha", "beta"]
+
+
+def _init_repo_with_commit(repo_dir, *, push_to=None, extra_unpushed=False):
+    repo_dir.mkdir(parents=True, exist_ok=True)
+    env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@e", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@e"}
+    subprocess.run(["git", "init", "-q"], cwd=repo_dir, check=True, env=env)
+    (repo_dir / "f.txt").write_text("v1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "f.txt"], cwd=repo_dir, check=True, env=env)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo_dir, check=True, env=env)
+    if push_to is not None:
+        subprocess.run(["git", "remote", "add", "origin", str(push_to)], cwd=repo_dir, check=True, env=env)
+        subprocess.run(["git", "push", "-q", "-u", "origin", "HEAD"], cwd=repo_dir, check=True, env=env)
+    if extra_unpushed:
+        (repo_dir / "f.txt").write_text("v2\n", encoding="utf-8")
+        subprocess.run(["git", "commit", "-q", "-am", "local-only"], cwd=repo_dir, check=True, env=env)
+
+
+def test_kill_guards_unpushed_live_agent_and_stale_head(home, tmp_path, monkeypatch):
+    bare = tmp_path / "remote.git"
+    subprocess.run(["git", "init", "--bare", "-q", str(bare)], check=True)
+    safe_repo = tmp_path / "safe"
+    unpushed_repo = tmp_path / "unpushed"
+    busy_repo = tmp_path / "busy"
+    moved_repo = tmp_path / "moved"
+    _init_repo_with_commit(safe_repo, push_to=bare)
+    _init_repo_with_commit(unpushed_repo, push_to=bare, extra_unpushed=True)
+    _init_repo_with_commit(busy_repo, push_to=bare)
+    _init_repo_with_commit(moved_repo, push_to=bare)
+
+    rows = [
+        _row("z-safe", step="ci_green", iid=1, path=str(safe_repo)),
+        _row("z-unpushed", step="ci_green", iid=2, path=str(unpushed_repo)),
+        _row("z-busy", step="ci_green", iid=3, path=str(busy_repo)),
+        _row("z-moved", step="ci_green", iid=4, path=str(moved_repo)),
+    ]
+    (home / "last.json").write_text(json.dumps({"rows": rows}), encoding="utf-8")
+    for n in ("z-safe", "z-unpushed", "z-busy", "z-moved"):
+        _write_card(home, n, transitions=[{"ts": NOW - 10 * DAY, "from": "1.1 mr_open/agent", "to": "2.1 ci_green/agent"}])
+
+    out = fleet_review.run(since="7d", now=NOW, desk=False)
+    zp = next(p for p in out["proposals"] if p["kind"] == "zombies")
+
+    # Advance moved_repo HEAD and push it AFTER review was generated (TOCTOU)
+    env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@e", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@e"}
+    (moved_repo / "f.txt").write_text("v3\n", encoding="utf-8")
+    subprocess.run(["git", "commit", "-q", "-am", "post-review"], cwd=moved_repo, check=True, env=env)
+    subprocess.run(["git", "push", "-q", "origin", "HEAD"], cwd=moved_repo, check=True, env=env)
+
+    # Simulate live active agent on z-busy
+    monkeypatch.setattr(dash, "live_agents", lambda: {"wt-z-busy": ({}, {"state": "working"})})
+    rm_calls = []
+    monkeypatch.setattr(greenlight, "orca", lambda *a: rm_calls.append(a) or {"ok": True})
+
+    res = fleet_review.apply_proposal(zp["id"], mode="kill")
+    assert res["ok"] is True
+    assert [k["name"] for k in res["killed"]] == ["z-safe"]
+    reasons = {s["name"]: s["reason"] for s in res["skipped"]}
+    assert "unpushed" in reasons["z-unpushed"]
+    assert "agent" in reasons["z-busy"]
+    assert "HEAD" in reasons["z-moved"]
+
+
+def test_partial_park_exception_and_partial_undo_retry(home, monkeypatch):
+    prop = {
+        "id": "zombies-park-abc123",
+        "kind": "zombies",
+        "mode": "park",
+        "targets": [
+            {"name": "z1", "worktree_id": "wt-z1", "path": "/tmp/z1"},
+            {"name": "z2", "worktree_id": "wt-z2", "path": "/tmp/z2"},
+            {"name": "z3", "worktree_id": "wt-z3", "path": "/tmp/z3"},
+        ],
+    }
+
+    def park_flaky(name, on, worktree_id=None):
+        if on and name == "z2":
+            raise RuntimeError("transient orca timeout")
+        return {"ok": True}
+
+    monkeypatch.setattr(dash, "park", park_flaky)
+    res_apply = fleet_review.apply_proposal(prop)
+    assert res_apply["ok"] is True
+    assert [x["name"] for x in res_apply["parked"]] == ["z1", "z3"]
+    assert res_apply["skipped"][0]["name"] == "z2"
+    aid = res_apply["action_id"]
+
+    # Partial undo failure: z1 succeeds, z3 fails transiently; retry must NOT deadlock on z1!
+    calls = []
+
+    def unpark_flaky(name, on, worktree_id=None):
+        calls.append(name)
+        if name == "z3" and calls.count("z3") == 1:
+            return {"error": "transient failure"}
+        if name == "z1" and calls.count("z1") > 1:
+            return {"error": "z1 has no (parked) in its goal: nothing to unpark"}
+        return {"ok": True}
+
+    monkeypatch.setattr(dash, "park", unpark_flaky)
+    u1 = fleet_review.undo_action(aid)
+    assert u1["ok"] is False
+    assert u1["unparked"] == ["z1"]
+    u2 = fleet_review.undo_action(aid)
+    assert u2["ok"] is True
+    assert u2["unparked"] == ["z3"]
+
+
+def test_undo_refuses_config_clobber_and_double_apply_idempotent(home):
+    cfg_path = home / "config.json"
+    cfg_path.write_text(json.dumps({"agents": ["codex", "agy"]}), encoding="utf-8")
+    prop = {"id": "route-verified-agy-111", "kind": "routing", "step": "verified", "route": ["agy", "codex"]}
+
+    a1 = fleet_review.apply_proposal(prop)
+    assert a1["ok"] is True and a1.get("action_id")
+    # Second apply is idempotent and does NOT record a bogus duplicate action
+    a2 = fleet_review.apply_proposal(prop)
+    assert a2["ok"] is True and a2.get("already_applied") is True
+    actions = [json.loads(ln) for ln in (home / "reports" / "actions.jsonl").read_text().splitlines() if ln.strip()]
+    assert len(actions) == 1
+
+    # User manually edits routing.steps.verified -> undo must refuse to clobber it!
+    cfg = json.loads(cfg_path.read_text())
+    cfg["routing"]["steps"]["verified"] = ["claude", "agy"]
+    cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+    u_refused = fleet_review.undo_action(a1["action_id"])
+    assert u_refused["ok"] is False
+    assert "changed since apply" in u_refused["error"]
+    assert json.loads(cfg_path.read_text())["routing"]["steps"]["verified"] == ["claude", "agy"]
+
+    # Finish-first double apply is also idempotent and refuses clobber if manually toggled off
+    ff = {"id": "finish-first-intake-111", "kind": "finish_first"}
+    f1 = fleet_review.apply_proposal(ff)
+    f2 = fleet_review.apply_proposal(ff)
+    assert f1["ok"] is True and f2.get("already_applied") is True
+    cfg = json.loads(cfg_path.read_text())
+    cfg["intake"]["finish_first"] = False
+    cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+    assert fleet_review.undo_action(f1["action_id"])["ok"] is False
+
+
+def test_custom_step_excluded_multi_model_preserved_and_diag_tokens_clean(home):
+    # Multi-model same-harness specs preserved; malformed "codex:" rejected; custom step never proposed
+    (home / "config.json").write_text(json.dumps({
+        "agents": ["codex", "opencode", "claude"],
+        "routing": {"steps": {"verified": ["codex:", "codex:gpt-5", "codex:o3", "opencode:openai/gpt-5", "claude:opus"]}},
+    }), encoding="utf-8")
+    evs = _verify_events("codex", 6, 14, start_id=100) + _verify_events("opencode", 17, 3, start_id=200)
+    # Also add n>=20 on "custom" step -> must NOT produce a routing proposal
+    for i in range(22):
+        evs.append(_dispatch(5 * DAY - i * 1000, f"c-cx-{i}", "custom", "codex"))
+        evs.append(_dispatch(4 * DAY - i * 1000, f"c-ag-{i}", "custom", "agy"))
+        evs.append(_ev(4 * DAY - i * 1000 - 100, "step_move", ws_h=diag.h(f"c-ag-{i}"), step="custom", to="done", secs=100))
+    _write_jsonl(diag.path(), evs)
+
+    rev = fleet_review.compute(NOW - 7 * DAY, now=NOW)
+    assert not any(p["kind"] == "routing" and p["step"] == "custom" for p in rev["proposals"])
+    rp = next(p for p in rev["proposals"] if p["kind"] == "routing" and p["step"] == "verified")
+    # Both codex:gpt-5 AND codex:o3 preserved; malformed "codex:" dropped!
+    assert rp["route"] == ["opencode:openai/gpt-5", "codex:gpt-5", "codex:o3", "claude:opus"]
+
+    # Applying emits canonical harness="opencode" and model="openai:gpt-5" with ZERO dropped fields in diag trail
+    res = fleet_review.apply_proposal(rp)
+    assert res["ok"] is True
+    trail = [json.loads(ln) for ln in diag.path().read_text().splitlines() if ln.strip()]
+    guard_evs = [e for e in trail if e.get("kind") == "guard" and e.get("did") == "review_apply"]
+    assert len(guard_evs) == 1
+    assert guard_evs[0]["harness"] == "opencode"
+    assert guard_evs[0]["model"] == "openai:gpt-5"
+    assert "dropped" not in guard_evs[0]
+
+
+def test_harness_alias_merging_ws_h_none_and_verify_grader_attribution(home):
+    # Empty agents list + alias buckets ("claude" + "claude-code") must merge cleanly without ValueError crash
+    (home / "config.json").write_text(json.dumps({"agents": []}), encoding="utf-8")
+    evs = []
+    # 12 dispatches as "claude", 10 as "claude-code" (merged n=22) vs 20 as "codex", with grader provider="claude" on codex verifies!
+    for i in range(20):
+        mr = 500 + i
+        age = 5 * DAY - i * 1000
+        evs.append(_dispatch(age + 500, f"cx-{mr}", "verified", "codex", mr_id=mr))
+        # provider="claude" is the GRADER, not the coding harness -> must still attribute to codex!
+        evs.append(_ev(age, "verify", mr_h=diag.h(f"acme/app#{mr}"), provider="claude", verdict="fail", round=1))
+    for i in range(22):
+        mr = 600 + i
+        age = 4 * DAY - i * 1000
+        evs.append(_dispatch(age + 500, f"cl-{mr}", "verified", "claude" if i < 12 else "claude-code", mr_id=mr))
+        evs.append(_ev(age, "verify", mr_h=diag.h(f"acme/app#{mr}"), provider="codex", verdict="pass", round=0))
+    # Unattributed dispatches (ws_h=None) must NOT inflate retries, advance, or episodes
+    evs.extend(_ev(2 * DAY - i * 100, "orch", did="dispatched", step="ci_green", harness="codex") for i in range(5))
+    _write_jsonl(diag.path(), evs)
+
+    rev = fleet_review.compute(NOW - 7 * DAY, now=NOW)
+    by = {(r["step"], r["harness"]): r for r in rev["by_step"]}
+    assert by[("verified", "codex")]["verify"]["n"] == 20
+    assert by[("verified", "codex")]["verify"]["pass_rate"] == 0.0
+    assert by[("verified", "claude")]["verify"]["n"] == 22
+    assert by[("verified", "claude")]["verify"]["pass_rate"] == 1.0
+    assert ("verified", "claude-code") not in by
+    # ws_h=None dispatches counted in dispatches, NOT retries/advance/rounds
+    assert by[("ci_green", "codex")]["dispatches"] == 5
+    assert by[("ci_green", "codex")]["retries"] == 0
+    assert by[("ci_green", "codex")]["advance"]["n"] == 0
+    assert by[("ci_green", "codex")]["rounds"] is None
+
+    # Verify fallback round counting when no dispatches exist: round=0 -> 1.0, round=1 -> 1.0 (not 2.0)
+    fallback_rows = fleet_review.harness_by_step([
+        _ev(1000, "verify", harness="codex", verdict="pass", round=0),
+        _ev(900, "verify", harness="codex", verdict="fail", round=1),
+    ])
+    assert fallback_rows[0]["rounds"] == 1.0
+
+
+def test_looper_stuck_share_bounded_and_duplicate_names_isolated(home):
+    # Two repos sharing display name "fix-ci": wt-a is a 12-day zombie, wt-b is brand-new (no card yet)
+    r_a = _row("fix-ci", step="ci_green", project="acme/a", iid=1, path="/tmp/a-fix-ci")
+    r_a["id"] = "wt-a"
+    r_b = _row("fix-ci", step="ci_green", project="acme/b", iid=2, path="/tmp/b-fix-ci")
+    r_b["id"] = "wt-b"
+    r_c = _row("bad-tr", step="ci_green", project="acme/c", iid=3)
+    (home / "last.json").write_text(json.dumps({"rows": [r_a, r_b, r_c]}), encoding="utf-8")
+    # Card for wt-a stored under bare name fix-ci.json with id="wt-a"; malformed transition in bad-tr
+    (home / "state").mkdir(parents=True, exist_ok=True)
+    (home / "state" / "fix-ci.json").write_text(json.dumps({
+        "id": "wt-a", "ws": "fix-ci",
+        "transitions": [{"ts": NOW - 12 * DAY, "from": "1.1 mr_open/agent", "to": "2.1 ci_green/agent"}],
+    }), encoding="utf-8")
+    _write_card(home, "bad-tr", transitions=[None, "junk", {"ts": NOW - 9 * DAY, "from": "1.1 mr_open/agent", "to": "2.1 ci_green/agent"}])
+    # Transient "error" step_move must NOT reset zombie clock!
+    _write_jsonl(diag.path(), [
+        _ev(1 * DAY, "step_move", ws_h=diag.h("fix-ci"), wt_h=diag.h(os.path.realpath("/tmp/a-fix-ci")), step="ci_green", to="error"),
+    ])
+    # Pre-window stuck asks + grouped decision + future decision after NOW
+    _write_jsonl(home / "decisions.jsonl", [
+        {"id": "old-1", "ts": NOW - 10 * DAY, "workspace": "fix-ci", "worktree_id": "wt-a", "step": "ci_green", "kind": "agent-stuck"},
+        {"id": "old-2", "ts": NOW - 9 * DAY, "workspace": "fix-ci", "worktree_id": "wt-a", "step": "ci_green", "kind": "agent-stuck"},
+        {"id": "grp-1", "ts": NOW - 1 * DAY, "kind": "agent-stuck", "step": "ci_green", "asked": 2,
+         "workspaces": [{"workspace": "fix-ci", "worktree_id": "wt-a"}, {"workspace": "bad-tr", "worktree_id": "wt-bad-tr"}]},
+        {"id": "future-1", "ts": NOW + 5 * DAY, "workspace": "fix-ci", "worktree_id": "wt-b", "step": "ci_green", "kind": "agent-stuck"},
+    ])
+    rev = fleet_review.compute(NOW - 7 * DAY, now=NOW)
+    assert [(z["name"], z["worktree_id"]) for z in rev["zombies"]] == [("fix-ci", "wt-a"), ("bad-tr", "wt-bad-tr")]
+    # wt-b did NOT inherit wt-a's card or stuck asks, and future-1 did not leak in!
+    assert all(x["worktree_id"] != "wt-b" for x in rev["loopers"])
+    # looper_stuck_share must be bounded <= 1.0 (grouped decision counted once, pre-window excluded)
+    assert rev["looper_stats"]["total_stuck_asks"] == 2
+    assert rev["looper_stats"]["looper_stuck_asks"] == 2
+    assert rev["looper_stats"]["looper_stuck_share"] == 1.0
+
+
+def test_throughput_merged_at_and_log_jsonl_dedupe_and_audit_metric_fallback(home):
+    # w1 merged in both step_move AND mr.merged_at -> deduped to 1; w2 in mr.merged_at only; w3 in log.jsonl only -> total 3
+    import datetime
+    ts_in = datetime.datetime.fromtimestamp(NOW - 2 * DAY, tz=datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    rows = [
+        _row("w1", step="done", owner="done", mr_state="merged", iid=1, merged_at=ts_in),
+        _row("w2", step="done", owner="done", mr_state="merged", iid=2, merged_at=ts_in),
+    ]
+    (home / "last.json").write_text(json.dumps({"rows": rows}), encoding="utf-8")
+    _write_jsonl(home / "log.jsonl", [
+        {"ts": NOW - 1 * DAY, "ws": "w3", "did": "ran gh pr merge 3 --squash", "ok": True},
+        {"ts": NOW - 1 * DAY, "ws": "w2", "did": "ran gh pr merge 2 --squash", "ok": True},  # duplicate of w2
+    ])
+    # Also exercise audit metric fallback for routing when step_advance n=0 (dispatches without ws_h + 20 audits each)
+    (home / "config.json").write_text(json.dumps({"agents": ["codex", "claude"]}), encoding="utf-8")
+    wt_cx, wt_cl = diag.h("/tmp/aud-cx"), diag.h("/tmp/aud-cl")
+    evs = [
+        _ev(2 * DAY, "step_move", ws_h=diag.h("w1"), step="merge", to="done", secs=100),
+        _ev(4 * DAY, "orch", did="dispatched", wt_h=wt_cx, step="mr_open", harness="codex"),
+        _ev(4 * DAY, "orch", did="dispatched", wt_h=wt_cl, step="mr_open", harness="claude"),
+    ]
+    for i in range(20):
+        evs.append(_ev(3 * DAY - i * 10, "audit", op="gate", wt_h=wt_cx, harness="codex", verdict="pass" if i < 6 else "blocked"))
+        evs.append(_ev(2 * DAY - i * 10, "audit", op="gate", wt_h=wt_cl, harness="claude", verdict="pass" if i < 18 else "blocked"))
+    _write_jsonl(diag.path(), evs)
+
+    rev = fleet_review.compute(NOW - 7 * DAY, now=NOW)
+    assert rev["throughput"]["merges"] == 3
+    rp = next(p for p in rev["proposals"] if p["kind"] == "routing" and p["step"] == "mr_open")
+    assert rp["metric"] == "audit" and rp["to_harness"] == "claude"
+
+
+def test_deliver_fleet_review_failure_release_and_stale_running_reclaim(home, monkeypatch):
+    cfg_path = home / "config.json"
+    cfg_path.write_text(json.dumps({"agents": ["codex", "agy"]}), encoding="utf-8")
+    _write_jsonl(diag.path(), _verify_events("codex", 6, 14, start_id=100) + _verify_events("agy", 16, 4, start_id=200))
+    out = fleet_review.run(since="7d", now=NOW, desk=True)
+    q = decisions.load()[0]["question"]
+    tap_label = out["proposals"][0]["label"]
+    msg = f'(Replying to your question: "{q}")\n{tap_label}'
+
+    # 1. Transient failure releases claim so retry succeeds
+    orig_apply = fleet_review.apply_proposal
+    monkeypatch.setattr(fleet_review, "apply_proposal", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("boom")))
+    d_fail = decisions.deliver(msg)
+    assert d_fail["did"] == "failed" and "boom" in d_fail["why"]
+    rec_after_fail = decisions.load()[0]
+    assert rec_after_fail["answer"] is None and "did" not in rec_after_fail
+
+    # 2. Active "running" claim returns "Already applying."
+    with decisions.book() as recs:
+        recs[0].update(answer=tap_label, answered=int(NOW), did="running", did_at=int(__import__("time").time()))
+    d_busy = decisions.deliver(msg)
+    assert d_busy["did"] == "tick" and d_busy["said"] == "Already applying."
+
+    # 3. Stale "running" claim (e.g. crashed > 60s ago) is reclaimed and executes cleanly
+    monkeypatch.setattr(fleet_review, "apply_proposal", orig_apply)
+    with decisions.book() as recs:
+        recs[0].update(did="running", did_at=1)
+    d_ok = decisions.deliver(msg)
+    assert d_ok["did"] == "tick" and d_ok["agent"] is False
+    assert json.loads(cfg_path.read_text())["routing"]["steps"]["verified"][0] == "agy"

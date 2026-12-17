@@ -560,7 +560,7 @@ def main(argv=None):
     args = list(sys.argv[1:] if argv is None else argv)
     if args[:1] == ["review"]:
         import fleet_review  # noqa: PLC0415 - lazy so bench.py keeps its lightweight imports
-        rc = fleet_review.main(args[1:])
+        rc = fleet_review.main(args[1:], prog="bench.py review")
         if rc:
             sys.exit(rc)
         return

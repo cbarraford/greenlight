@@ -18,7 +18,7 @@ ending in at most 3 one-tap proposals:
   - a guardrails routing change for a step when n >= 20 on both sides
   - finish-first: hold new intake until the land queue drains
 
-Stdlib only; never imports greenlight.py at module load.
+Stdlib only; lazy-imported by bench.py and diag.py.
 """
 from __future__ import annotations
 
@@ -26,9 +26,10 @@ import argparse
 import bisect
 import contextlib
 import datetime
+import hashlib
+import hmac
 import html as html_mod
 import json
-import math
 import os
 import re
 import secrets
@@ -42,7 +43,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import bench  # noqa: E402
 import decisions as decisions_mod  # noqa: E402
 import diag  # noqa: E402
+import greenlight as greenlight_mod  # noqa: E402
+import guardrails as guardrails_mod  # noqa: E402
 import harness as harness_mod  # noqa: E402
+import intake as intake_mod  # noqa: E402
 import tokens as tokens_mod  # noqa: E402
 import ws_state  # noqa: E402
 from _gl import state_io  # noqa: E402
@@ -58,35 +62,13 @@ TOP_LOOPERS = 15
 
 INACTIVE_OWNERS = frozenset({"done", "parked"})
 INACTIVE_STEPS = frozenset({"done", "parked", "plan"})
-LAND_STEPS = frozenset({"merge", "ready", "approved"})
+NON_ROUTABLE_STEPS = frozenset({"unknown", "done", "parked", "error", "custom", "plan", "automation", "goal"})
 STUCK_ASK_KINDS = frozenset({
     "agent-stuck", "agent-stalled", "agent-waiting", "audit-blocked", "review-verdict", "task-stalled",
 })
 VERIFY_STEPS = frozenset({"verified", "verify"})
-PARKED_RE = re.compile(r"\(\s*parked\s*\)", re.I)
 SAFE_URL_RE = re.compile(r"^https?://", re.I)
-
-_FALLBACK_TOKENS_CSS = (
-    '<style id="ds-tokens">:root{'
-    "--ds-bg-canvas:#1E1E1E;--ds-bg-surface:#282828;--ds-bg-sunken:#1E1E1E;--ds-bg-raised:#303030;"
-    "--ds-border-subtle:#494949;--ds-border-default:#555555;--ds-fg-default:#EEEEEE;--ds-fg-muted:#BEBEBE;"
-    "--ds-fg-faint:#7A7A7A;--ds-accent-solid:#05893E;--ds-accent-fg:#8BD19A;--ds-accent-subtle:#1F3724;"
-    "--ds-accent-on-solid:#FFFFFF;--ds-status-needs-bg:#432A13;--ds-status-needs-border:#673E14;--ds-status-needs-fg:#F5AC6A;"
-    "--ds-status-crashed-bg:#4A2321;--ds-status-crashed-border:#7C2927;--ds-status-crashed-fg:#FFA098;"
-    "--ds-status-working-bg:#1B324B;--ds-status-working-border:#154A7F;--ds-status-working-fg:#8CC2FE;"
-    "--ds-status-done-bg:#303030;--ds-status-done-border:#494949;--ds-status-done-fg:#BEBEBE;"
-    "--ds-type-family-ui:-apple-system,BlinkMacSystemFont,system-ui,sans-serif;"
-    '--ds-type-family-mono:ui-monospace,"SF Mono",Menlo,monospace;'
-    "--ds-type-caption:400 11px/14px var(--ds-type-family-ui);--ds-type-label-sm:500 11px/14px var(--ds-type-family-ui);"
-    "--ds-type-label:500 12px/16px var(--ds-type-family-ui);--ds-type-body:400 13px/16px var(--ds-type-family-ui);"
-    "--ds-type-body-copy:400 13px/19px var(--ds-type-family-ui);--ds-type-strong:600 13px/16px var(--ds-type-family-ui);"
-    "--ds-type-title-sm:600 15px/20px var(--ds-type-family-ui);--ds-type-title:600 17px/22px var(--ds-type-family-ui);"
-    "--ds-type-title-lg:700 22px/26px var(--ds-type-family-ui);--ds-type-display:700 28px/34px var(--ds-type-family-ui);"
-    "--ds-type-code:400 12px/18px var(--ds-type-family-mono);"
-    "--ds-space-2:2px;--ds-space-4:4px;--ds-space-8:8px;--ds-space-12:12px;--ds-space-16:16px;--ds-space-24:24px;"
-    "--ds-radius-xs:4px;--ds-radius-sm:6px;--ds-radius-md:8px;--ds-radius-full:999px;"
-    "}</style><!-- /ds-tokens -->"
-)
+_DS_TOKENS_RE = re.compile(r'<style id="ds-tokens">.*?</style><!-- /ds-tokens -->', re.S)
 
 
 def _base(state: Path | None = None) -> Path:
@@ -105,12 +87,41 @@ def _ensure_private_dir(d: Path) -> Path:
 
 
 def _num(x: Any) -> float | None:
-    if isinstance(x, bool) or not isinstance(x, (int, float)):
+    return bench._num(x)
+
+
+def _hash_for_state(value: Any, state: Path | None = None) -> str | None:
+    if value is None or value == "":
         return None
+    if state is None or Path(state) == diag.home():
+        return diag.h(value)
     try:
-        return float(x) if math.isfinite(x) else None
-    except OverflowError:
-        return None
+        salt_bytes = (Path(state) / "diag" / "salt").read_bytes()
+        if len(salt_bytes) < 16:
+            return diag.h(value)
+        digest = hmac.new(salt_bytes, str(value).encode(), hashlib.sha256).hexdigest()
+        return next((digest[i:i + 10] for i in range(len(digest) - 9) if not digest[i:i + 10].isdigit()), digest[:10])
+    except OSError:
+        return diag.h(value)
+
+
+def _read_diag_events(after: float, now: float, state: Path | None = None) -> list[dict[str, Any]]:
+    if state is None or Path(state) == diag.home():
+        raw = diag.read(after)
+    else:
+        base = Path(state) / "diag" / "events.jsonl"
+        raw = []
+        for f in [Path(f"{base}.{i}") for i in range(diag.KEEP, 0, -1)] + [base]:
+            raw.extend(e for e in _read_jsonl(f) if (_num(e.get("ts")) or -1) >= after)
+        raw.sort(key=lambda e: _num(e.get("ts")) or 0.0)
+    return [e for e in raw if (ts := _num(e.get("ts"))) is not None and ts <= now]
+
+
+def _canonical_harness(name: Any) -> str:
+    if not isinstance(name, str) or not name.strip():
+        return "unknown"
+    canon = harness_mod.canonical(name.strip())
+    return canon if canon in harness_mod.H else name.strip()
 
 
 def _parse_iso_ts(val: Any) -> float | None:
@@ -140,27 +151,29 @@ def _read_last_rows(state: Path | None = None) -> list[dict[str, Any]]:
     return [r for r in rows if isinstance(r, dict) and r.get("name")] if isinstance(rows, list) else []
 
 
+def _card_candidates(r: dict[str, Any]) -> list[str]:
+    name, wid = str(r.get("name") or ""), str(r.get("id") or "")
+    keys: list[str] = []
+    if r.get("card"):
+        keys.append(str(r["card"]))
+    if wid and name:
+        keys.append(f"{name}@id-{ws_state.digest(wid)}")
+    if name:
+        keys.append(name)
+    return list(dict.fromkeys(keys))
+
+
 def _read_cards(rows: list[dict[str, Any]], state: Path | None = None) -> dict[str, dict[str, Any]]:
-    """Map workspace id and name -> card dict without mutating state files."""
+    """Map workspace id (or bare name when id is absent) -> card dict without cross-contaminating duplicates."""
     cards: dict[str, dict[str, Any]] = {}
     sdir = _base(state) / "state"
-    if rows:
-        for r in rows:
-            for key in dict.fromkeys(x for x in (r.get("card"), r.get("name")) if x):
-                raw = state_io.read_json(sdir / ws_state._card_filename(str(key)), None)
-                if isinstance(raw, dict) and raw.get("id") in (None, r.get("id")):
-                    if r.get("id"):
-                        cards[str(r["id"])] = raw
-                    cards[str(r["name"])] = raw
-                    break
-        return cards
-    if sdir.is_dir():
-        for p in sorted(sdir.glob("*.json")):
-            raw = state_io.read_json(p, None)
-            if isinstance(raw, dict) and raw.get("ws"):
-                cards[str(raw["ws"])] = raw
-                if raw.get("id"):
-                    cards[str(raw["id"])] = raw
+    for r in rows:
+        wid = str(r.get("id") or "")
+        for key in _card_candidates(r):
+            raw = state_io.read_json(sdir / f"{ws_state.safe(key)}.json", None)
+            if isinstance(raw, dict) and (not wid or raw.get("id") in (None, wid)):
+                cards[wid or str(r["name"])] = raw
+                break
     return cards
 
 
@@ -189,36 +202,33 @@ def _is_active_row(r: dict[str, Any]) -> bool:
         return False
     if mr.get("state") in ("merged", "closed"):
         return False
-    return not any(isinstance(r.get(f), str) and PARKED_RE.search(r[f]) for f in ("goal", "comment"))
+    return not any(isinstance(r.get(f), str) and greenlight_mod.PARKED_RE.search(r[f]) for f in ("goal", "comment"))
 
 
 def _land_queue_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Active, unparked workspaces sitting in the land phase / waiting to merge (mirrors intake.land_queue)."""
+    """Active, unparked workspaces sitting in the land phase / waiting to merge (shared with intake.land_queue)."""
     out = []
-    for r in rows:
-        if not _is_active_row(r):
-            continue
-        nxt, mr, life = _as_dict(r.get("next")), _as_dict(r.get("mr")), _as_dict(r.get("life"))
-        if (life.get("stage") == "land" and life.get("sub") != "merged") or nxt.get("step") in LAND_STEPS:
-            url = mr.get("web_url")
-            out.append({
-                "name": str(r["name"]),
-                "repo": r.get("project") or None,
-                "step": str(nxt.get("step") or "unknown"),
-                "owner": str(nxt.get("owner") or "unknown"),
-                "mr": mr.get("ref") or None,
-                "mr_url": url if isinstance(url, str) and SAFE_URL_RE.match(url) else None,
-            })
+    for r in intake_mod.land_queue(rows):
+        nxt, mr = _as_dict(r.get("next")), _as_dict(r.get("mr"))
+        url = mr.get("web_url")
+        out.append({
+            "name": str(r["name"]),
+            "repo": r.get("project") or None,
+            "step": str(nxt.get("step") or "unknown"),
+            "owner": str(nxt.get("owner") or "unknown"),
+            "mr": mr.get("ref") or None,
+            "mr_url": url if isinstance(url, str) and SAFE_URL_RE.match(url) else None,
+        })
     return out
 
 
-def _row_hashes(r: dict[str, Any]) -> tuple[str | None, str | None]:
-    ws_h = diag.h(r.get("name")) if r.get("name") else None
+def _row_hashes(r: dict[str, Any], state: Path | None = None) -> tuple[str | None, str | None]:
+    ws_h = _hash_for_state(r.get("name"), state) if r.get("name") else None
     path = r.get("path")
     wt_h = None
     if isinstance(path, str) and path:
         with contextlib.suppress(OSError, ValueError):
-            wt_h = diag.h(os.path.realpath(path))
+            wt_h = _hash_for_state(os.path.realpath(path), state)
     return ws_h, wt_h
 
 
@@ -227,17 +237,26 @@ def _is_stuck_decision(rec: dict[str, Any]) -> bool:
     return kind in STUCK_ASK_KINDS or rec.get("loop_breaker") is True or rec.get("outcome") == "restuck"
 
 
+def _decision_ts(rec: dict[str, Any], now: float) -> float | None:
+    """Latest decision timestamp <= now (falling back to creation ts when last_ts is after now)."""
+    last_ts, ts = _num(rec.get("last_ts")), _num(rec.get("ts"))
+    if last_ts is not None and last_ts <= now:
+        return last_ts
+    return ts if ts is not None and ts <= now else None
+
+
+def _member_matches_ws(item: dict[str, Any], name: str, wid: str | None) -> bool:
+    rwid = item.get("worktree_id")
+    if wid and rwid:
+        return bool(rwid == wid)
+    return bool(name and item.get("workspace") == name)
+
+
 def _decision_matches_ws(rec: dict[str, Any], name: str, wid: str | None) -> bool:
-    if wid and rec.get("worktree_id") == wid:
-        return True
-    if name and rec.get("workspace") == name:
+    if _member_matches_ws(rec, name, wid):
         return True
     members = rec.get("workspaces")
-    if isinstance(members, list):
-        for m in members:
-            if isinstance(m, dict) and ((wid and m.get("worktree_id") == wid) or (name and m.get("workspace") == name)):
-                return True
-    return False
+    return isinstance(members, list) and any(isinstance(m, dict) and _member_matches_ws(m, name, wid) for m in members)
 
 
 def _decision_asked_count(rec: dict[str, Any]) -> int:
@@ -248,7 +267,9 @@ def _decision_asked_count(rec: dict[str, Any]) -> int:
 def _step_move_events(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [
         e for e in events
-        if e.get("kind") == "step_move" and _num(e.get("ts")) is not None and e.get("step") != e.get("to")
+        if e.get("kind") == "step_move"
+        and _num(e.get("ts")) is not None
+        and e.get("to") not in (None, "", "error", e.get("step"))
     ]
 
 
@@ -284,25 +305,26 @@ def _last_step_change(
     now: float,
 ) -> float | None:
     """When this workspace last changed lifecycle step (owner flips on the same step don't reset the clock)."""
-    transitions = card.get("transitions") if isinstance(card.get("transitions"), list) else []
+    raw_tr = card.get("transitions")
+    transitions = [tr for tr in raw_tr if isinstance(tr, dict)] if isinstance(raw_tr, list) else []
     card_since = _num(ws_state.step_since(transitions, step)) if transitions and step else None
     if card_since is None and transitions:
-        card_since = _num((transitions[0] or {}).get("ts"))
-    trail_move = max((_num(e.get("ts")) or 0.0 for e in step_moves), default=None)
-    candidates = [t for t in (card_since, trail_move) if t is not None and t <= now + 300]
+        card_since = _num(transitions[0].get("ts"))
+    trail_move = max((ts for e in step_moves if (ts := _num(e.get("ts"))) is not None and ts <= now), default=None)
+    candidates = [t for t in (card_since, trail_move) if t is not None and t <= now]
     if candidates:
         return max(candidates)
     fallback = [
         ts for d in _real_card_dispatches(card, step)
-        if (ts := _num(d.get("ts"))) is not None and ts <= now + 300
+        if (ts := _num(d.get("ts"))) is not None and ts <= now
     ]
     fallback.extend(
         ts for d in ws_dispatches
-        if (not step or d.get("step") in (None, "unknown", step)) and (ts := _num(d.get("ts"))) is not None
+        if (not step or d.get("step") in (None, "unknown", step)) and (ts := _num(d.get("ts"))) is not None and ts <= now
     )
     fallback.extend(
         ts for rec in ws_decisions
-        if (not step or rec.get("step") in (None, step)) and (ts := _num(rec.get("ts"))) is not None
+        if (not step or rec.get("step") in (None, step)) and (ts := _num(rec.get("ts"))) is not None and ts <= now
     )
     return min(fallback) if fallback else None
 
@@ -314,20 +336,21 @@ def _count_without_move(
     ws_dispatches: list[dict[str, Any]],
     ws_decisions: list[dict[str, Any]],
     after: float,
+    now: float,
 ) -> tuple[int, int]:
     since = last_change if last_change is not None else after
     trail_d = sum(
         1 for d in ws_dispatches
-        if (_num(d.get("ts")) or 0) >= since and (not step or d.get("step") in (None, "unknown", step))
+        if (ts := _num(d.get("ts"))) is not None and since <= ts <= now and (not step or d.get("step") in (None, "unknown", step))
     )
-    card_d = len(_real_card_dispatches(card, step, since=since))
+    card_d = sum(1 for d in _real_card_dispatches(card, step, since=since) if (_num(d.get("ts")) or 0) <= now)
     dispatches_n = max(trail_d, card_d)
     stuck_n = 0
     for rec in ws_decisions:
         if not _is_stuck_decision(rec):
             continue
-        ts = _num(rec.get("last_ts")) or _num(rec.get("ts")) or 0
-        if ts >= since:
+        ts = _decision_ts(rec, now)
+        if ts is not None and ts >= since:
             stuck_n += _decision_asked_count(rec)
     return dispatches_n, stuck_n
 
@@ -341,14 +364,17 @@ def _last_moves_by_ws(all_moves: list[dict[str, Any]]) -> dict[str, tuple[float,
     return last_move
 
 
-def _index_decision_names(decisions_recs: list[dict[str, Any]]) -> tuple[dict[str, str], set[str]]:
+def _index_decision_names(
+    decisions_recs: list[dict[str, Any]],
+    state: Path | None = None,
+) -> tuple[dict[str, str], set[str]]:
     name_by_h: dict[str, str] = {}
     closed_ws: set[str] = set()
     for rec in decisions_recs:
         ws = rec.get("workspace")
         if not isinstance(ws, str) or not ws:
             continue
-        name_by_h[diag.h(ws) or ""] = ws
+        name_by_h[_hash_for_state(ws, state) or ""] = ws
         if rec.get("outcome") in ("merged", "removed"):
             closed_ws.add(ws)
     return name_by_h, closed_ws
@@ -361,9 +387,10 @@ def _unlisted_loopers(
     listed_names: set[str],
     after: float,
     now: float,
+    state: Path | None = None,
 ) -> list[dict[str, Any]]:
-    """Detect loopers from decisions.jsonl/events.jsonl that aren't in last.json (excluding merged/done/removed)."""
-    name_by_h, closed_ws = _index_decision_names(decisions_recs)
+    """Detect loopers from decisions.jsonl/events.jsonl that aren't in last.json (excluding merged/done/parked/removed)."""
+    name_by_h, closed_ws = _index_decision_names(decisions_recs, state)
     last_move = _last_moves_by_ws(all_moves)
     skip = listed_names | closed_ws
     by_ws: dict[str, dict[str, Any]] = {}
@@ -372,9 +399,9 @@ def _unlisted_loopers(
         ws = rec.get("workspace")
         if not isinstance(ws, str) or not ws or ws in skip or not _is_stuck_decision(rec):
             continue
-        mv_ts, mv_to = last_move.get(diag.h(ws) or "", (-1.0, ""))
-        ts = _num(rec.get("last_ts")) or _num(rec.get("ts")) or 0
-        if mv_to == "done" or ts < max(after, mv_ts):
+        mv_ts, mv_to = last_move.get(_hash_for_state(ws, state) or "", (-1.0, ""))
+        ts = _decision_ts(rec, now)
+        if mv_to in INACTIVE_STEPS or ts is None or ts < max(after, mv_ts):
             continue
         item = by_ws.setdefault(ws, {"name": ws, "step": rec.get("step") or "unknown", "dispatches": 0, "stuck_asks": 0,
                                      "last_ts": mv_ts if mv_ts >= 0 else None, "repo": rec.get("repo")})
@@ -387,7 +414,8 @@ def _unlisted_loopers(
         if not ws or ws in skip:
             continue
         mv_ts, mv_to = last_move.get(str(ws_h), (-1.0, ""))
-        if mv_to == "done" or (_num(d.get("ts")) or 0) < max(after, mv_ts):
+        ts = _num(d.get("ts"))
+        if mv_to in INACTIVE_STEPS or ts is None or ts > now or ts < max(after, mv_ts):
             continue
         item = by_ws.setdefault(ws, {"name": ws, "step": d.get("step") or "unknown", "dispatches": 0, "stuck_asks": 0,
                                      "last_ts": mv_ts if mv_ts >= 0 else None, "repo": None})
@@ -397,13 +425,38 @@ def _unlisted_loopers(
         {
             "name": it["name"], "worktree_id": None, "path": None, "repo": it["repo"],
             "step": it["step"], "owner": "unknown", "mr": None, "mr_url": None, "goal": "",
-            "last_step_change_ts": int(it["last_ts"]) if it["last_ts"] else None,
+            "last_step_change_ts": int(it["last_ts"]) if it["last_ts"] is not None else None,
             "stale_days": round((now - it["last_ts"]) / 86400, 1) if it["last_ts"] is not None else None,
             "dispatches": it["dispatches"], "stuck_asks": it["stuck_asks"], "active": False,
         }
         for it in by_ws.values()
         if it["dispatches"] >= LOOPER_MIN_DISPATCHES or it["stuck_asks"] >= LOOPER_MIN_STUCK_ASKS
     ]
+
+
+def _looper_stuck_stats(
+    loopers: list[dict[str, Any]],
+    decisions_recs: list[dict[str, Any]],
+    after: float,
+    now: float,
+) -> dict[str, Any]:
+    """Compute deduplicated in-window looper share of stuck asks (guaranteed 0 <= share <= 1)."""
+    in_window = [
+        (rec, _decision_asked_count(rec))
+        for rec in decisions_recs
+        if _is_stuck_decision(rec) and (dts := _decision_ts(rec, now)) is not None and after <= dts <= now
+    ]
+    total_stuck = sum(cnt for _, cnt in in_window)
+    looper_keys = [(x["name"], x.get("worktree_id")) for x in loopers]
+    looper_stuck = sum(
+        cnt for rec, cnt in in_window
+        if any(_decision_matches_ws(rec, name, wid) for name, wid in looper_keys)
+    )
+    return {
+        "total_stuck_asks": total_stuck,
+        "looper_stuck_asks": looper_stuck,
+        "looper_stuck_share": round(looper_stuck / total_stuck, 3) if total_stuck else None,
+    }
 
 
 def detect_zombies_and_loopers(
@@ -415,32 +468,30 @@ def detect_zombies_and_loopers(
     now: float,
     *,
     zombie_days: int = ZOMBIE_DAYS,
+    state: Path | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
     """Detect zombies (no step change in >= zombie_days) and loopers (most dispatches/stuck asks without a step change)."""
     all_moves = _step_move_events(events)
     all_dispatches = bench.dispatches(events)
+    bounded_decs = [r for r in decisions_recs if _decision_ts(r, now) is not None]
     zombie_cut = zombie_days * 86400
     zombies: list[dict[str, Any]] = []
     loopers: list[dict[str, Any]] = []
     listed_names = {str(r["name"]) for r in rows}
 
-    total_stuck = sum(
-        _decision_asked_count(r) for r in decisions_recs
-        if _is_stuck_decision(r) and (_num(r.get("last_ts")) or _num(r.get("ts")) or 0) >= after
-    )
     for r in rows:
         if not _is_active_row(r):
             continue
         name, wid = str(r["name"]), str(r.get("id") or "")
         nxt, mr = _as_dict(r.get("next")), _as_dict(r.get("mr"))
         step, owner = str(nxt.get("step") or ""), str(nxt.get("owner") or "")
-        card = cards.get(wid) or cards.get(name) or {}
-        ws_h, wt_h = _row_hashes(r)
+        card = (cards.get(wid) if wid else cards.get(name)) or {}
+        ws_h, wt_h = _row_hashes(r, state)
         ws_moves = _matching_events(all_moves, ws_h, wt_h)
         ws_ds = _matching_events(all_dispatches, ws_h, wt_h)
-        ws_decs = [d for d in decisions_recs if _decision_matches_ws(d, name, wid)]
+        ws_decs = [d for d in bounded_decs if _decision_matches_ws(d, name, wid)]
         last_change = _last_step_change(card, step, ws_moves, ws_ds, ws_decs, now)
-        dispatches_n, stuck_n = _count_without_move(card, step, last_change, ws_ds, ws_decs, after)
+        dispatches_n, stuck_n = _count_without_move(card, step, last_change, ws_ds, ws_decs, after, now)
         stale_secs = (now - last_change) if last_change is not None else None
         stale_days = round(stale_secs / 86400, 1) if stale_secs is not None else None
         url = mr.get("web_url")
@@ -465,15 +516,10 @@ def detect_zombies_and_loopers(
         if dispatches_n >= LOOPER_MIN_DISPATCHES or stuck_n >= LOOPER_MIN_STUCK_ASKS:
             loopers.append(entry)
 
-    loopers.extend(_unlisted_loopers(all_dispatches, all_moves, decisions_recs, listed_names, after, now))
+    loopers.extend(_unlisted_loopers(all_dispatches, all_moves, bounded_decs, listed_names, after, now, state))
     zombies.sort(key=lambda x: (-(x["stale_days"] or 0.0), -x["stuck_asks"], -x["dispatches"], x["name"]))
     loopers.sort(key=lambda x: (-(x["stuck_asks"] * 2 + x["dispatches"]), -x["stuck_asks"], -x["dispatches"], x["name"]))
-    looper_stuck = sum(x["stuck_asks"] for x in loopers)
-    stats = {
-        "total_stuck_asks": total_stuck,
-        "looper_stuck_asks": looper_stuck,
-        "looper_stuck_share": round(looper_stuck / total_stuck, 3) if total_stuck else None,
-    }
+    stats = _looper_stuck_stats(loopers, bounded_decs, after, now)
     return zombies, loopers[:TOP_LOOPERS], stats
 
 
@@ -515,7 +561,8 @@ def _record_episodes(
     for ep in episodes:
         by_h: dict[str, int] = {}
         for d in ep:
-            by_h[d["harness"]] = by_h.get(d["harness"], 0) + 1
+            h_name = _canonical_harness(d.get("harness"))
+            by_h[h_name] = by_h.get(h_name, 0) + 1
         for h_name, cnt in by_h.items():
             b = buckets.setdefault((step, h_name), _new_step_bucket(step, h_name))
             b["episodes"] += 1
@@ -527,13 +574,19 @@ def _accumulate_step_dispatches(
     ds: list[dict[str, Any]],
     moves: dict[tuple[str, str], list[float]],
 ) -> None:
-    by_ws_step: dict[tuple[str | None, str], list[dict[str, Any]]] = {}
+    by_ws_step: dict[tuple[str, str], list[dict[str, Any]]] = {}
     for d in ds:
-        by_ws_step.setdefault((d.get("ws_h"), d["step"]), []).append(d)
+        ws_h = d.get("ws_h")
+        if not ws_h:
+            h_name = _canonical_harness(d.get("harness"))
+            b = buckets.setdefault((d["step"], h_name), _new_step_bucket(d["step"], h_name))
+            b["dispatches"] += 1
+            continue
+        by_ws_step.setdefault((str(ws_h), d["step"]), []).append(d)
 
     for (ws_h, step), grp in by_ws_step.items():
         grp.sort(key=lambda x: x["ts"])
-        mv_ts = moves.get((ws_h, step), []) if ws_h else []
+        mv_ts = moves.get((ws_h, step), [])
         episodes: list[list[dict[str, Any]]] = []
         cur: list[dict[str, Any]] = []
         for i, d in enumerate(grp):
@@ -541,10 +594,10 @@ def _accumulate_step_dispatches(
             next_ts = grp[i + 1]["ts"] if i + 1 < len(grp) else float("inf")
             pos = bisect.bisect_right(mv_ts, d["ts"])
             moved = pos < len(mv_ts) and mv_ts[pos] <= next_ts
-            b = buckets.setdefault((step, d["harness"]), _new_step_bucket(step, d["harness"]))
+            h_name = _canonical_harness(d.get("harness"))
+            b = buckets.setdefault((step, h_name), _new_step_bucket(step, h_name))
             b["dispatches"] += 1
-            if ws_h:
-                b["workspaces"].add(ws_h)
+            b["workspaces"].add(ws_h)
             b["retries"] += int(len(cur) > 1)
             b["advance"]["n"] += 1
             b["advance"]["pass"] += int(moved)
@@ -558,7 +611,7 @@ def _accumulate_step_dispatches(
 
 def _verify_harness_and_step(e: dict[str, Any], idx: bench.Index) -> tuple[str, str]:
     d = idx.latest("mrid_h", e.get("mr_h"), e["ts"])
-    direct = e.get("harness") or e.get("provider")
+    direct = e.get("harness")
     h_name = (
         harness_mod.canonical(direct)
         if isinstance(direct, str) and harness_mod.canonical(direct) in harness_mod.H
@@ -580,7 +633,8 @@ def _accumulate_audits_and_verifies(
     for e in events:
         kind = e.get("kind")
         if kind == "audit" and e.get("op") in bench.GATE_OPS and e.get("verdict") in ("pass", "blocked"):
-            h_name, _model, step, _repo, _sub = bench._audit_who(e, idx)
+            raw_h, _model, step, _repo, _sub = bench._audit_who(e, idx)
+            h_name = _canonical_harness(raw_h)
             b = buckets.setdefault((step, h_name), _new_step_bucket(step, h_name))
             b["audit"]["n"] += 1
             b["audit"]["pass"] += int(e["verdict"] == "pass")
@@ -594,7 +648,7 @@ def _accumulate_audits_and_verifies(
                 b["verify"]["score_sum"] += sc
             if (rd := _num(e.get("round"))) is not None and rd >= 0:
                 b["verify"]["round_n"] += 1
-                b["verify"]["round_sum"] += rd + 1
+                b["verify"]["round_sum"] += 1.0 if rd == 0 else rd
 
 
 def _choose_primary_metric(b: dict[str, Any]) -> tuple[str | None, int, float | None]:
@@ -661,6 +715,8 @@ def compute_throughput(
     log_entries: list[dict[str, Any]],
     after: float,
     now: float,
+    *,
+    state: Path | None = None,
 ) -> dict[str, Any]:
     """Merges per day and dispatches per merge over [after, now], deduping merges across trails."""
     ds = bench.dispatches(events)
@@ -680,14 +736,14 @@ def compute_throughput(
         if mr.get("state") == "merged":
             mt = _parse_iso_ts(mr.get("merged_at"))
             if mt is not None and after <= mt <= now:
-                ws_h = diag.h(r.get("name"))
+                ws_h = _hash_for_state(r.get("name"), state)
                 merge_keys.add(f"ws:{ws_h}" if ws_h else f"mr:{r.get('project')}:{mr.get('iid')}")
     for entry in log_entries:
         ts = _num(entry.get("ts"))
         did = str(entry.get("did") or "")
         if ts is not None and after <= ts <= now and entry.get("ok") is not False and decisions_mod._MERGE_CMD_RE.match(did):
             ws = entry.get("ws")
-            ws_h = diag.h(ws) if isinstance(ws, str) and ws else None
+            ws_h = _hash_for_state(ws, state) if isinstance(ws, str) and ws else None
             if ws_h:
                 merge_keys.add(f"ws:{ws_h}")
     days = max(0.0, (now - after) / 86400.0)
@@ -703,22 +759,13 @@ def compute_throughput(
 
 # ---- proposals (strictly at most 3, each one tap) ---------------------------------------------------------------------
 
-def _spec_harness(spec: Any) -> str | None:
-    if not isinstance(spec, str) or not (s := spec.strip()):
-        return None
-    if (c := harness_mod.canonical(s)) in harness_mod.H:
-        return c
-    if ":" in s:
-        head = harness_mod.canonical(s.split(":", 1)[0])
-        return head if head in harness_mod.H else None
-    if harness_mod.MODEL_RE.fullmatch(s) and harness_mod.harness_of(s) is not None:
-        h, _ = harness_mod.route(s)
-        return h if h in harness_mod.H else None
-    return None
+def _proposal_tag(parts: Any) -> str:
+    raw = json.dumps(parts, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha1(raw).hexdigest()[:6]
 
 
 def _current_step_route(step: str, config: dict[str, Any]) -> tuple[list[tuple[str, str]], str]:
-    """([(canonical_harness, raw_spec)], source) preserving `:model` / model-id specs."""
+    """([(canonical_harness, raw_spec)], source) preserving multi-model specs validated by guardrails.parse."""
     rt = _as_dict(config.get("routing"))
     steps = _as_dict(rt.get("steps"))
     raw_step = steps.get(step)
@@ -726,21 +773,21 @@ def _current_step_route(step: str, config: dict[str, Any]) -> tuple[list[tuple[s
         raw_step = [raw_step]
     if isinstance(raw_step, list):
         parsed: list[tuple[str, str]] = []
-        seen: set[str] = set()
+        seen_specs: set[tuple[str, str | None]] = set()
         for item in raw_step:
-            if (h := _spec_harness(item)) and h not in seen:
-                seen.add(h)
-                parsed.append((h, str(item).strip()))
+            if (spec := guardrails_mod.parse(item)) and spec not in seen_specs:
+                seen_specs.add(spec)
+                parsed.append((spec[0], str(item).strip()))
         if parsed:
             return parsed, "routing.steps"
     raw_agents = config.get("agents")
-    agents = raw_agents if isinstance(raw_agents, list) else ["claude", "codex", "agy"]
+    agents = raw_agents if isinstance(raw_agents, list) else list(greenlight_mod.DEFAULT_AGENTS)
     fallback: list[tuple[str, str]] = []
-    seen = set()
+    seen_specs = set()
     for a in agents:
-        if (h := _spec_harness(a)) and h not in seen:
-            seen.add(h)
-            fallback.append((h, h))
+        if (spec := guardrails_mod.parse(a)) and spec not in seen_specs:
+            seen_specs.add(spec)
+            fallback.append((spec[0], str(a).strip()))
     return fallback, "agents"
 
 
@@ -758,9 +805,9 @@ def _qualified_for_step(step: str, rows: list[dict[str, Any]], min_n: int) -> tu
     metrics = ("verify",) if step in VERIFY_STEPS else ("step_advance", "audit")
     for m in metrics:
         qualified = [
-            (row, n, rate)
+            (row, pair[0], pair[1])
             for row in rows
-            if (pair := _metric_slice(row, m))[0] >= min_n and (n := pair[0]) >= min_n and (rate := pair[1]) is not None
+            if (pair := _metric_slice(row, m))[0] >= min_n and pair[1] is not None
         ]
         if len(qualified) >= 2:
             return m, qualified
@@ -789,16 +836,20 @@ def _routing_proposal_for_step(
         if base_tuple is None:
             return None  # incumbent itself must have n >= min_n before demoting it
     else:
-        base_tuple = max((t for t in qualified if t[0]["harness"] != best_row["harness"]), key=lambda t: (t[1], -t[2]))
+        others = [t for t in qualified if t[0]["harness"] != best_row["harness"]]
+        if not others:
+            return None
+        base_tuple = max(others, key=lambda t: (t[1], -t[2]))
     base_row, base_n, base_rate = base_tuple
     delta = round(best_rate - base_rate, 3)
     if delta < min_delta:
         return None
-    best_spec = next((spec for h, spec in cur_pairs if h == best_row["harness"]), best_row["harness"])
-    new_route = [best_spec, *[spec for h, spec in cur_pairs if h != best_row["harness"]]]
+    best_specs = [spec for h, spec in cur_pairs if h == best_row["harness"]] or [best_row["harness"]]
+    new_route = [*best_specs, *[spec for h, spec in cur_pairs if h != best_row["harness"]]]
     pct_best, pct_base = round(best_rate * 100), round(base_rate * 100)
+    tag = _proposal_tag([step, new_route])
     return {
-        "id": f"route-{step}-{best_row['harness']}",
+        "id": f"route-{step}-{best_row['harness']}-{tag}",
         "kind": "routing",
         "step": step,
         "metric": metric,
@@ -829,7 +880,7 @@ def _routing_candidates(
     by_step: dict[str, list[dict[str, Any]]] = {}
     for row in step_rows:
         h_name = harness_mod.canonical(row["harness"])
-        if h_name not in harness_mod.H or row["step"] in ("unknown", "done", "parked", "error"):
+        if h_name not in harness_mod.H or row["step"] in NON_ROUTABLE_STEPS:
             continue
         by_step.setdefault(row["step"], []).append({**row, "harness": h_name})
     proposals = [
@@ -840,21 +891,36 @@ def _routing_candidates(
     return proposals
 
 
+def _git_head(path: Any) -> str | None:
+    if not isinstance(path, str) or not path or not os.path.isdir(path):
+        return None
+    try:
+        p = subprocess.run(["git", "-C", path, "rev-parse", "--verify", "HEAD"], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return p.stdout.strip() if p.returncode == 0 and p.stdout.strip() else None
+
+
 def _zombie_proposal(zombies: list[dict[str, Any]], zombie_days: int) -> dict[str, Any] | None:
     if not zombies:
         return None
     names = [z["name"] for z in zombies]
     shown = ", ".join(names[:5]) + (f" (+{len(names) - 5} more)" if len(names) > 5 else "")
     plural = "zombie" if len(zombies) == 1 else "zombies"
+    targets = [
+        {
+            "name": z["name"], "worktree_id": z.get("worktree_id"), "path": z.get("path"),
+            "step": z.get("step"), "head": _git_head(z.get("path")), "stale_days": z["stale_days"],
+        }
+        for z in zombies
+    ]
+    tag = _proposal_tag([(t["name"], t["worktree_id"]) for t in targets])
     return {
-        "id": "zombies-park",
+        "id": f"zombies-park-{tag}",
         "kind": "zombies",
         "mode": "park",
         "actions": ["park", "kill"],
-        "targets": [
-            {"name": z["name"], "worktree_id": z.get("worktree_id"), "path": z.get("path"), "stale_days": z["stale_days"]}
-            for z in zombies
-        ],
+        "targets": targets,
         "label": f"Park {len(zombies)} {plural}",
         "title": f"Park {len(zombies)} {plural}: {shown}",
         "rationale": f"{len(zombies)} workspace(s) have had no step change in {zombie_days}+ days (oldest: {zombies[0]['stale_days']}d).",
@@ -874,8 +940,9 @@ def _finish_first_proposal(
     if len(land_queue) < threshold:
         return None
     names = [r["name"] for r in land_queue[:4]]
+    tag = _proposal_tag([r["name"] for r in land_queue])
     return {
-        "id": "finish-first-intake",
+        "id": f"finish-first-intake-{tag}",
         "kind": "finish_first",
         "land_queue": names,
         "land_queue_count": len(land_queue),
@@ -928,7 +995,7 @@ def compute(
 ) -> dict[str, Any]:
     """Compute the weekly fleet review payload over [after, now]."""
     t = time.time() if now is None else float(now)
-    events = [e for e in diag.read(after) if _num(e.get("ts")) is not None and e["ts"] <= t + 300]
+    events = _read_diag_events(after, t, state)
     rows = _read_last_rows(state)
     cards = _read_cards(rows, state)
     decisions_recs = _read_jsonl(_base(state) / "decisions.jsonl")
@@ -936,10 +1003,10 @@ def compute(
     config = _read_config(state)
 
     zombies, loopers, looper_stats = detect_zombies_and_loopers(
-        rows, cards, events, decisions_recs, after, t, zombie_days=zombie_days,
+        rows, cards, events, decisions_recs, after, t, zombie_days=zombie_days, state=state,
     )
     step_rows = harness_by_step(events)
-    tp = compute_throughput(events, rows, log_entries, after, t)
+    tp = compute_throughput(events, rows, log_entries, after, t, state=state)
     lq = _land_queue_rows(rows)
     proposals = build_proposals(
         zombies, step_rows, lq, config, zombie_days=zombie_days, min_n=min_n, min_delta=min_delta,
@@ -971,8 +1038,12 @@ def compute(
 def _tokens_css() -> str:
     try:
         return tokens_mod.css_block(tokens_mod.load(), "weekly-review")
-    except Exception:  # noqa: BLE001 - fallback when DESIGN.md isn't beside scripts/
-        return _FALLBACK_TOKENS_CSS
+    except Exception:  # noqa: BLE001 - fallback to generated block from app/dashboard.html when DESIGN.md is absent
+        dash_html = Path(__file__).resolve().parent.parent / "app" / "dashboard.html"
+        with contextlib.suppress(OSError):
+            if m := _DS_TOKENS_RE.search(dash_html.read_text(encoding="utf-8", errors="replace")):
+                return m.group(0)
+        return '<style id="ds-tokens">:root{color-scheme:light dark}</style><!-- /ds-tokens -->'
 
 
 def _e(v: Any) -> str:
@@ -1170,14 +1241,15 @@ def write_report(review: dict[str, Any], *, out_path: str | Path | None = None, 
     if out_path is None:
         state_io.atomic_write_text(rdir / "latest.html", page, mode=0o600)
     state_io.write_json_atomic(rdir / "latest.json", review, indent=1, mode=0o600, trailing_newline=True)
-    raw_idx = state_io.read_json(rdir / "proposals.json", {})
-    idx = dict(raw_idx) if isinstance(raw_idx, dict) else {}
-    for prop in review.get("proposals") or ():
-        if isinstance(prop, dict) and prop.get("id"):
-            idx[str(prop["id"])] = prop
-    if len(idx) > 30:
-        idx = dict(list(idx.items())[-30:])
-    state_io.write_json_atomic(rdir / "proposals.json", idx, indent=1, mode=0o600, trailing_newline=True)
+    with state_io.file_lock(rdir / "proposals.lock", mode=0o600):
+        raw_idx = state_io.read_json(rdir / "proposals.json", {})
+        idx = dict(raw_idx) if isinstance(raw_idx, dict) else {}
+        for prop in review.get("proposals") or ():
+            if isinstance(prop, dict) and prop.get("id"):
+                idx[str(prop["id"])] = prop
+        if len(idx) > 100:
+            idx = dict(list(idx.items())[-100:])
+        state_io.write_json_atomic(rdir / "proposals.json", idx, indent=1, mode=0o600, trailing_newline=True)
     return dest
 
 
@@ -1185,8 +1257,6 @@ def write_report(review: dict[str, Any], *, out_path: str | Path | None = None, 
 
 def post_desk_item(review: dict[str, Any], html_path: Path) -> dict[str, Any] | None:
     """Emit one Desk item (kind='fleet-review', delivery='desk') with one-tap proposal buttons."""
-    import greenlight  # noqa: PLC0415
-
     tp = review["throughput"]
     mpd = "0" if not tp["merges_per_day"] else f"{tp['merges_per_day']:.2f}"
     dpm = f"{tp['dispatches_per_merge']:.1f} dispatches/merge" if tp["dispatches_per_merge"] is not None else f"{tp['dispatches']} dispatches, 0 merges"
@@ -1200,16 +1270,16 @@ def post_desk_item(review: dict[str, Any], html_path: Path) -> dict[str, Any] | 
         lines.append("")
         for i, p in enumerate(proposals, 1):
             lines.append(f"{i}. {p['title']} — {p['rationale']}")
-            review_proposals.append({"proposal_id": p["id"], "label": p["label"], "action": "apply"})
+            review_proposals.append({"proposal_id": p["id"], "label": p["label"], "action": "apply", "proposal": p})
     else:
         lines.append("No fleet changes proposed this week.")
     review_proposals.append({"label": "Dismiss", "action": "dismiss"})
-    lines.append(f"\nReport: file://{html_path}")
+    lines.append(f"\nReport: {html_path.resolve().as_uri()}")
     lines.append("Options: " + " | ".join(p["label"] for p in review_proposals))
     text = "\n".join(lines)
     key = f"@fleet-review:{review['date']}"
     with contextlib.redirect_stdout(sys.stderr):
-        return greenlight.ping(
+        return greenlight_mod.ping(
             text, key=key, ws=(), kind="fleet-review", verbatim=True, extra={"review_proposals": review_proposals},
         )
 
@@ -1252,60 +1322,94 @@ def _sync_live_config(data: dict[str, Any], state: Path | None = None) -> None:
             gl.CONFIG.pop(key, None)
 
 
-def _find_proposal(proposal_id: str, state: Path | None = None) -> dict[str, Any] | None:
-    latest = state_io.read_json(reports_dir(state) / "latest.json", {})
-    props = latest.get("proposals") if isinstance(latest, dict) else None
-    if isinstance(props, list):
-        found = next((p for p in props if isinstance(p, dict) and p.get("id") == proposal_id), None)
-        if found is not None:
-            return found
-    idx = state_io.read_json(reports_dir(state) / "proposals.json", {})
-    cand = idx.get(proposal_id) if isinstance(idx, dict) else None
-    return cand if isinstance(cand, dict) else None
-
-
-def _apply_routing(proposal: dict[str, Any], state: Path | None = None) -> dict[str, Any]:
-    step = str(proposal["step"])
-    new_route = list(proposal["route"])
+def _edit_config(state: Path | None, fn: Any) -> Any:
+    """Lock config.json, load strictly (fail closed on corrupt/unreadable JSON), mutate, and write atomically."""
     cfg_path = _base(state) / "config.json"
     _ensure_private_dir(cfg_path.parent)
     with state_io.file_lock(cfg_path.with_suffix(".lock"), mode=0o600):
-        data = state_io.read_json(cfg_path, {}) if cfg_path.exists() else {}
-        if not isinstance(data, dict):
-            raise ValueError("config.json must contain a JSON object")
+        if cfg_path.exists():
+            data = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("config.json must contain a JSON object")
+        else:
+            data = {}
+        changed, result = fn(data)
+        if changed:
+            state_io.write_json_atomic(cfg_path, data, indent=2, mode=0o600, trailing_newline=True)
+            _sync_live_config(data, state)
+        return result
+
+
+def _find_proposal(proposal_id: str, state: Path | None = None) -> dict[str, Any] | None:
+    rdir = reports_dir(state)
+    latest = state_io.read_json(rdir / "latest.json", {})
+    raw_props = latest.get("proposals") if isinstance(latest, dict) else None
+    props = [p for p in raw_props if isinstance(p, dict)] if isinstance(raw_props, list) else []
+    if exact := next((p for p in props if p.get("id") == proposal_id), None):
+        return exact
+    idx = state_io.read_json(rdir / "proposals.json", {})
+    cand = idx.get(proposal_id) if isinstance(idx, dict) else None
+    if isinstance(cand, dict):
+        return cand
+    # Convenience shorthand on CLI (e.g. `zombies-park` or `route-verified-agy` -> unique match in latest.json).
+    prefix_hits = [p for p in props if str(p.get("id") or "").startswith(f"{proposal_id}-")]
+    return prefix_hits[0] if len(prefix_hits) == 1 else None
+
+
+def _apply_routing(proposal: dict[str, Any], state: Path | None = None) -> dict[str, Any]:
+    step = str(proposal.get("step") or "").strip()
+    raw_route = proposal.get("route")
+    new_route = [str(x).strip() for x in raw_route if isinstance(x, str) and x.strip()] if isinstance(raw_route, list) else []
+    parsed_specs = [guardrails_mod.parse(x) for x in new_route]
+    if not step or not new_route or any(p is None for p in parsed_specs):
+        return {"ok": False, "error": f"invalid routing proposal for step {step!r}: {new_route!r}"}
+    primary_h, primary_m = parsed_specs[0] or (None, None)
+
+    def _mutate(data: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
         prev_had_routing = "routing" in data
         rt = dict(data["routing"]) if isinstance(data.get("routing"), dict) else {}
         prev_had_steps = "steps" in rt
         steps = dict(rt["steps"]) if isinstance(rt.get("steps"), dict) else {}
-        prev_had_step = step in steps
-        prev_value = steps.get(step)
+        if steps.get(step) == new_route:
+            return False, {"already": True}
+        prev_had_step, prev_value = step in steps, steps.get(step)
         steps[step] = new_route
         rt["steps"] = steps
         data["routing"] = rt
-        state_io.write_json_atomic(cfg_path, data, indent=2, mode=0o600, trailing_newline=True)
-        _sync_live_config(data, state)
+        return True, {"already": False, "prev_had_routing": prev_had_routing, "prev_had_steps": prev_had_steps,
+                      "prev_had_step": prev_had_step, "prev_value": prev_value}
+
+    try:
+        meta = _edit_config(state, _mutate)
+    except (OSError, ValueError) as exc:
+        return {"ok": False, "error": f"could not update config.json: {exc}"}
+    if meta["already"]:
+        return {"ok": True, "already_applied": True, "kind": "routing", "step": step, "route": new_route,
+                "summary": f"Routing for {step} already set to {new_route[0]}."}
     action_id = f"act-{int(time.time())}-{secrets.token_hex(3)}"
     summary = f"Routed {step} -> {new_route[0]} (undo: bench.py review undo {action_id})"
     _record_action({
-        "action_id": action_id, "ts": int(time.time()), "proposal_id": proposal["id"], "kind": "routing",
-        "step": step, "new_route": new_route, "prev_had_routing": prev_had_routing,
-        "prev_had_steps": prev_had_steps, "prev_had_step": prev_had_step, "prev_value": prev_value,
+        "action_id": action_id, "ts": int(time.time()), "proposal_id": proposal.get("id"), "kind": "routing",
+        "step": step, "new_route": new_route, "prev_had_routing": meta["prev_had_routing"],
+        "prev_had_steps": meta["prev_had_steps"], "prev_had_step": meta["prev_had_step"], "prev_value": meta["prev_value"],
         "reversible": True, "undone": False,
     }, state)
-    diag.event("guard", guard="routing", did="review_apply", harness=new_route[0] if new_route else None,
-               step=step if step in diag.STEPS else "custom")
+    ev_fields: dict[str, Any] = {"harness": primary_h, **guardrails_mod.step_fields(step)}
+    if primary_m and (mtok := guardrails_mod.model_token(primary_m)):
+        ev_fields["model"] = mtok
+    diag.event("guard", guard="routing", did="review_apply", **ev_fields)
     return {"ok": True, "action_id": action_id, "kind": "routing", "step": step, "route": new_route, "summary": summary}
 
 
 def _undo_routing(act: dict[str, Any], state: Path | None = None) -> dict[str, Any]:
     step = str(act["step"])
-    cfg_path = _base(state) / "config.json"
-    with state_io.file_lock(cfg_path.with_suffix(".lock"), mode=0o600):
-        data = state_io.read_json(cfg_path, {}) if cfg_path.exists() else {}
-        if not isinstance(data, dict):
-            raise ValueError("config.json must contain a JSON object")
+    expected = act.get("new_route")
+
+    def _mutate(data: dict[str, Any]) -> tuple[bool, str | None]:
         rt = dict(data["routing"]) if isinstance(data.get("routing"), dict) else {}
         steps = dict(rt["steps"]) if isinstance(rt.get("steps"), dict) else {}
+        if expected is not None and steps.get(step) != expected:
+            return False, f"routing.steps.{step} changed since apply; refusing to overwrite current config"
         if act.get("prev_had_step"):
             steps[step] = act.get("prev_value")
             rt["steps"] = steps
@@ -1320,44 +1424,50 @@ def _undo_routing(act: dict[str, Any], state: Path | None = None) -> dict[str, A
                 data["routing"] = rt
             else:
                 data.pop("routing", None)
-        state_io.write_json_atomic(cfg_path, data, indent=2, mode=0o600, trailing_newline=True)
-        _sync_live_config(data, state)
-    diag.event("guard", guard="routing", did="review_undo", step=step if step in diag.STEPS else "custom")
+        return True, None
+
+    try:
+        err = _edit_config(state, _mutate)
+    except (OSError, ValueError) as exc:
+        return {"ok": False, "action_id": act["action_id"], "error": f"could not update config.json: {exc}"}
+    if err:
+        return {"ok": False, "action_id": act["action_id"], "kind": "routing", "step": step, "error": err}
+    diag.event("guard", guard="routing", did="review_undo", **guardrails_mod.step_fields(step))
     return {"ok": True, "action_id": act["action_id"], "kind": "routing", "step": step, "undone": True}
 
 
 def _apply_finish_first(proposal: dict[str, Any], state: Path | None = None) -> dict[str, Any]:
-    cfg_path = _base(state) / "config.json"
-    _ensure_private_dir(cfg_path.parent)
-    with state_io.file_lock(cfg_path.with_suffix(".lock"), mode=0o600):
-        data = state_io.read_json(cfg_path, {}) if cfg_path.exists() else {}
-        if not isinstance(data, dict):
-            raise ValueError("config.json must contain a JSON object")
+    def _mutate(data: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
         prev_had_intake = "intake" in data
         intake = dict(data["intake"]) if isinstance(data.get("intake"), dict) else {}
-        prev_had_ff = "finish_first" in intake
-        prev_ff = intake.get("finish_first")
+        if intake.get("finish_first") is True:
+            return False, {"already": True}
+        prev_had_ff, prev_ff = "finish_first" in intake, intake.get("finish_first")
         intake["finish_first"] = True
         data["intake"] = intake
-        state_io.write_json_atomic(cfg_path, data, indent=2, mode=0o600, trailing_newline=True)
-        _sync_live_config(data, state)
+        return True, {"already": False, "prev_had_intake": prev_had_intake, "prev_had_ff": prev_had_ff, "prev_ff": prev_ff}
+
+    try:
+        meta = _edit_config(state, _mutate)
+    except (OSError, ValueError) as exc:
+        return {"ok": False, "error": f"could not update config.json: {exc}"}
+    if meta["already"]:
+        return {"ok": True, "already_applied": True, "kind": "finish_first", "summary": "Finish-first intake hold is already enabled."}
     action_id = f"act-{int(time.time())}-{secrets.token_hex(3)}"
     summary = f"Enabled finish-first intake hold until land queue drains (undo: bench.py review undo {action_id})"
     _record_action({
-        "action_id": action_id, "ts": int(time.time()), "proposal_id": proposal["id"], "kind": "finish_first",
-        "prev_had_intake": prev_had_intake, "prev_had_ff": prev_had_ff, "prev_ff": prev_ff,
+        "action_id": action_id, "ts": int(time.time()), "proposal_id": proposal.get("id"), "kind": "finish_first",
+        "prev_had_intake": meta["prev_had_intake"], "prev_had_ff": meta["prev_had_ff"], "prev_ff": meta["prev_ff"],
         "reversible": True, "undone": False,
     }, state)
     return {"ok": True, "action_id": action_id, "kind": "finish_first", "summary": summary}
 
 
 def _undo_finish_first(act: dict[str, Any], state: Path | None = None) -> dict[str, Any]:
-    cfg_path = _base(state) / "config.json"
-    with state_io.file_lock(cfg_path.with_suffix(".lock"), mode=0o600):
-        data = state_io.read_json(cfg_path, {}) if cfg_path.exists() else {}
-        if not isinstance(data, dict):
-            raise ValueError("config.json must contain a JSON object")
+    def _mutate(data: dict[str, Any]) -> tuple[bool, str | None]:
         intake = dict(data["intake"]) if isinstance(data.get("intake"), dict) else {}
+        if intake.get("finish_first") is not True:
+            return False, "intake.finish_first changed since apply; refusing to overwrite current config"
         if act.get("prev_had_ff"):
             intake["finish_first"] = act.get("prev_ff")
             data["intake"] = intake
@@ -1367,8 +1477,14 @@ def _undo_finish_first(act: dict[str, Any], state: Path | None = None) -> dict[s
                 data["intake"] = intake
             else:
                 data.pop("intake", None)
-        state_io.write_json_atomic(cfg_path, data, indent=2, mode=0o600, trailing_newline=True)
-        _sync_live_config(data, state)
+        return True, None
+
+    try:
+        err = _edit_config(state, _mutate)
+    except (OSError, ValueError) as exc:
+        return {"ok": False, "action_id": act["action_id"], "error": f"could not update config.json: {exc}"}
+    if err:
+        return {"ok": False, "action_id": act["action_id"], "kind": "finish_first", "error": err}
     return {"ok": True, "action_id": act["action_id"], "kind": "finish_first", "undone": True}
 
 
@@ -1383,9 +1499,65 @@ def _is_dirty_worktree(path: Any) -> bool:
     return p.returncode != 0 or bool(p.stdout.strip())
 
 
+def _has_unpushed_commits(path: str) -> bool:
+    """True when `path` has committed work not reachable from any remote (fail closed on git error)."""
+    try:
+        head = subprocess.run(["git", "-C", path, "rev-parse", "--verify", "HEAD"], capture_output=True, text=True, timeout=10)
+        if head.returncode != 0:
+            return False  # unborn clean repo with zero commits
+        up = subprocess.run(["git", "-C", path, "rev-parse", "--verify", "--quiet", "@{u}"], capture_output=True, text=True, timeout=10)
+        rev_cmd = (["git", "-C", path, "rev-list", "--count", "@{u}..HEAD"]
+                   if up.returncode == 0
+                   else ["git", "-C", path, "rev-list", "--count", "HEAD", "--not", "--remotes"])
+        cnt = subprocess.run(rev_cmd, capture_output=True, text=True, timeout=10)
+        return cnt.returncode != 0 or int(cnt.stdout.strip() or "0") > 0
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return True
+
+
+def _has_live_agent(path: str, wid: str | None) -> bool:
+    """True when a live working/waiting agent pane is currently attached to this worktree."""
+    try:
+        import ade_basement  # noqa: PLC0415
+        if ade_basement._live_working_agent(path):
+            return True
+    except Exception:  # noqa: BLE001 - best-effort check alongside dash.live_agents
+        pass
+    try:
+        import dash  # noqa: PLC0415
+        if wid and (entry := dash.live_agents().get(wid)):
+            _w, ag = entry
+            if isinstance(ag, dict) and ag.get("state") in ("working", "waiting", "running", "asking"):
+                return True
+    except Exception:  # noqa: BLE001
+        pass
+    return False
+
+
+def _kill_safety_error(target: dict[str, Any], state: Path | None) -> str | None:
+    """Verify worktree is safe to permanently remove; return refusal reason or None."""
+    wid, path = target.get("worktree_id"), target.get("path")
+    if not wid:
+        return "missing worktree_id"
+    if not isinstance(path, str) or _is_dirty_worktree(path):
+        return "dirty or unreadable worktree"
+    if _has_unpushed_commits(path):
+        return "unpushed local commits"
+    if _has_live_agent(path, str(wid)):
+        return "active agent running in worktree"
+    if expected_head := target.get("head"):
+        cur_head = _git_head(path)
+        if cur_head != expected_head:
+            return "worktree HEAD changed since review"
+    if expected_step := target.get("step"):
+        cur_row = next((r for r in _read_last_rows(state) if str(r.get("id") or "") == str(wid)), None)
+        if cur_row is not None and str(_as_dict(cur_row.get("next")).get("step") or "") != str(expected_step):
+            return "workspace step changed since review"
+    return None
+
+
 def _apply_zombies(proposal: dict[str, Any], *, mode: str | None = None, state: Path | None = None) -> dict[str, Any]:
     import dash  # noqa: PLC0415
-    import greenlight  # noqa: PLC0415
 
     eff_mode = mode or proposal.get("mode") or "park"
     if eff_mode not in ("park", "kill"):
@@ -1394,22 +1566,23 @@ def _apply_zombies(proposal: dict[str, Any], *, mode: str | None = None, state: 
     acted: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
     for t in targets:
-        name, wid, path = t.get("name"), t.get("worktree_id"), t.get("path")
+        name, wid = t.get("name"), t.get("worktree_id")
         if eff_mode == "park":
-            res = dash.park(name, True, worktree_id=wid)
+            try:
+                res = dash.park(name, True, worktree_id=wid)
+            except Exception as exc:  # noqa: BLE001 - keep going so earlier parked items still get recorded
+                skipped.append({"name": name, "reason": str(exc)[:160]})
+                continue
             if res.get("ok"):
                 acted.append({"name": name, "worktree_id": wid})
             else:
                 skipped.append({"name": name, "reason": res.get("error") or "park failed"})
         else:
-            if not wid:
-                skipped.append({"name": name, "reason": "missing worktree_id"})
-                continue
-            if _is_dirty_worktree(path):
-                skipped.append({"name": name, "reason": "dirty or unreadable worktree"})
+            if reason := _kill_safety_error(t, state):
+                skipped.append({"name": name, "reason": reason})
                 continue
             try:
-                greenlight.orca("worktree", "rm", "--worktree", f"id:{wid}")
+                greenlight_mod.orca("worktree", "rm", "--worktree", f"id:{wid}")
                 acted.append({"name": name, "worktree_id": wid})
             except Exception as exc:  # noqa: BLE001
                 skipped.append({"name": name, "reason": str(exc)[:160]})
@@ -1419,7 +1592,7 @@ def _apply_zombies(proposal: dict[str, Any], *, mode: str | None = None, state: 
         return {"ok": False, "kind": "zombies", "mode": eff_mode, key: [], "skipped": skipped, "error": f"skipped all zombies ({reasons})"}
     action_id = f"act-{int(time.time())}-{secrets.token_hex(3)}"
     _record_action({
-        "action_id": action_id, "ts": int(time.time()), "proposal_id": proposal["id"], "kind": "zombies",
+        "action_id": action_id, "ts": int(time.time()), "proposal_id": proposal.get("id"), "kind": "zombies",
         "mode": eff_mode, "targets": acted, "reversible": eff_mode == "park", "undone": False,
     }, state)
     verb = "Parked" if eff_mode == "park" else "Killed"
@@ -1438,13 +1611,24 @@ def _undo_zombies(act: dict[str, Any]) -> dict[str, Any]:
 
     unparked: list[str] = []
     errors: list[dict[str, Any]] = []
+    remaining: list[dict[str, Any]] = []
     for t in act.get("targets") or []:
-        res = dash.park(t["name"], False, worktree_id=t.get("worktree_id"))
-        if res.get("ok"):
+        try:
+            res = dash.park(t["name"], False, worktree_id=t.get("worktree_id"))
+        except Exception as exc:  # noqa: BLE001
+            errors.append({"name": t["name"], "error": str(exc)[:160]})
+            remaining.append(t)
+            continue
+        err = str(res.get("error") or "")
+        if res.get("ok") or "has no (parked) in its goal" in err:
             unparked.append(t["name"])
         else:
-            errors.append({"name": t["name"], "error": res.get("error") or "unpark failed"})
-    return {"ok": not errors, "action_id": act["action_id"], "kind": "zombies", "unparked": unparked, "errors": errors, "undone": not errors}
+            errors.append({"name": t["name"], "error": err or "unpark failed"})
+            remaining.append(t)
+    return {
+        "ok": not errors, "action_id": act["action_id"], "kind": "zombies",
+        "unparked": unparked, "errors": errors, "remaining": remaining, "undone": not errors,
+    }
 
 
 def apply_proposal(
@@ -1453,7 +1637,7 @@ def apply_proposal(
     mode: str | None = None,
     state: Path | None = None,
 ) -> dict[str, Any]:
-    """Apply a proposal by id (from latest.json) or dict directly."""
+    """Apply a proposal by id (from latest.json / proposals.json) or dict directly."""
     proposal = proposal_or_id if isinstance(proposal_or_id, dict) else _find_proposal(proposal_or_id, state=state)
     if not proposal:
         return {"ok": False, "error": f"proposal not found: {proposal_or_id}"}
@@ -1494,17 +1678,23 @@ def undo_action(action_id: str | None = None, *, latest: bool = False, state: Pa
             target["undone"] = True
             target["undone_at"] = int(time.time())
             _save_actions(items, state)
+        elif kind == "zombies" and isinstance(res.get("remaining"), list) and len(res["remaining"]) < len(target.get("targets") or []):
+            target["targets"] = res["remaining"]
+            _save_actions(items, state)
         return res
 
 
 # ---- top-level run + CLI ----------------------------------------------------------------------------------------------
 
-def _duration_secs(spec: str, default: float) -> float:
-    m = re.fullmatch(r"\s*(\d+)\s*([smhdw])\s*", str(spec or ""))
+def _parse_since(spec: str, now: float) -> float:
+    """Parse a window spec like 30m, 2h, 7d, 2w identically whether `now` is live or fixed."""
+    if not spec:
+        return 0.0
+    m = re.fullmatch(r"(\d+)([smhdw])", str(spec).strip())
     if not m:
-        return default
+        raise SystemExit(f"--since: use like 30m, 2h, 7d, 2w (got {spec!r})")
     mult = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 7 * 86400}[m.group(2)]
-    return float(int(m.group(1)) * mult)
+    return max(0.0, now - int(m.group(1)) * mult)
 
 
 def run(
@@ -1517,7 +1707,7 @@ def run(
 ) -> dict[str, Any]:
     """Compute the weekly review, write the private HTML report, and optionally post one Desk item."""
     t = time.time() if now is None else float(now)
-    after = max(0.0, t - _duration_secs(since, 7 * 86400)) if now is not None else diag.since(since)
+    after = _parse_since(since, t)
     with diag.span("review") as sp:
         review = compute(after, now=t, state=state)
         html_path = write_report(review, out_path=out_path, state=state)
@@ -1542,10 +1732,10 @@ def _print_summary(res: dict[str, Any]) -> None:
         print("  proposals: none")
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, *, prog: str = "bench.py review") -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     if args[:1] == ["apply"]:
-        ap = argparse.ArgumentParser(prog="bench.py review apply")
+        ap = argparse.ArgumentParser(prog=f"{prog} apply")
         ap.add_argument("proposal_id")
         ap.add_argument("--mode", choices=("park", "kill"), default=None)
         ap.add_argument("--json", action="store_true")
@@ -1554,7 +1744,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(res, indent=1) if a.json else (res.get("summary") or res.get("error") or json.dumps(res)))
         return 0 if res.get("ok") else 1
     if args[:1] == ["undo"]:
-        ap = argparse.ArgumentParser(prog="bench.py review undo")
+        ap = argparse.ArgumentParser(prog=f"{prog} undo")
         ap.add_argument("action_id", nargs="?")
         ap.add_argument("--latest", action="store_true")
         ap.add_argument("--json", action="store_true")
@@ -1563,14 +1753,14 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(res, indent=1) if a.json else (f"Undone {res.get('action_id')}" if res.get("ok") else str(res.get("error"))))
         return 0 if res.get("ok") else 1
     if args[:1] == ["proposals"]:
-        ap = argparse.ArgumentParser(prog="bench.py review proposals")
+        ap = argparse.ArgumentParser(prog=f"{prog} proposals")
         ap.add_argument("--json", action="store_true")
         ap.parse_args(args[1:])
         latest = state_io.read_json(reports_dir() / "latest.json", {})
         out = {"proposals": latest.get("proposals", []) if isinstance(latest, dict) else [], "actions": _load_actions()}
         print(json.dumps(out, indent=1))
         return 0
-    ap = argparse.ArgumentParser(prog="bench.py review", description="Build the weekly fleet review HTML page and one Desk item.")
+    ap = argparse.ArgumentParser(prog=prog, description="Build the weekly fleet review HTML page and one Desk item.")
     ap.add_argument("--since", default="7d", help="review window (default: 7d)")
     ap.add_argument("--out", help="override HTML report path (default: ~/.greenlight/reports/weekly-YYYY-MM-DD.html)")
     ap.add_argument("--no-desk", action="store_true", help="write the HTML report without posting a Desk item")

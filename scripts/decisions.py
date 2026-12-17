@@ -514,6 +514,9 @@ def _stale_diagnostic(rec):
     return None
 
 
+_REVIEW_RUNNING_TTL = 60  # reclaim a crashed/SIGKILLed fleet-review running claim after 60 s
+
+
 def _match_review_proposal(rec, answer):
     """Match a one-tap answer against a fleet-review Desk item's review_proposals list."""
     props = rec.get("review_proposals")
@@ -523,17 +526,24 @@ def _match_review_proposal(rec, answer):
     return next((p for p in props if isinstance(p, dict) and " ".join(str(p.get("label") or "").lower().split()) == norm), None)
 
 
+def _clear_stale_review_claim(r):
+    """Release an abandoned fleet-review 'running' claim left behind by a crash/SIGKILL."""
+    if r.get("kind") != "fleet-review" or r.get("did") != "running":
+        return
+    did_at = r.get("did_at")
+    if isinstance(did_at, (int, float)) and time.time() - did_at < _REVIEW_RUNNING_TTL:
+        return
+    r["answer"] = r["answered"] = r["answered_ns"] = r["answer_via"] = r["choice"] = None
+    r.pop("did", None)
+    r.pop("did_at", None)
+
+
 def _deliver_fleet_review(rec_id, review_act):
     """Execute one tapped weekly fleet-review proposal synchronously and record the result."""
-    if review_act.get("action") == "dismiss":
-        with book() as recs:
-            target = next((x for x in recs if x["id"] == rec_id), None)
-            if target is not None:
-                target.update(did="done", did_at=int(time.time()), did_said="Dismissed.")
-        return {"did": "tick", "id": rec_id, "said": "Dismissed.", "agent": False}
     try:
         import fleet_review  # noqa: PLC0415
-        res = fleet_review.apply_proposal(str(review_act.get("proposal_id") or ""), state=STATE)
+        prop_arg = review_act.get("proposal") if isinstance(review_act.get("proposal"), dict) else str(review_act.get("proposal_id") or "")
+        res = fleet_review.apply_proposal(prop_arg, state=STATE)
     except Exception as exc:  # noqa: BLE001 - release claim so user can retry on transient failure
         res = {"ok": False, "error": str(exc)[:200]}
     if res.get("ok"):
@@ -549,6 +559,7 @@ def _deliver_fleet_review(rec_id, review_act):
         if target is not None:
             target["answer"] = target["answered"] = target["answered_ns"] = target["answer_via"] = target["choice"] = None
             target.pop("did", None)
+            target.pop("did_at", None)
     return {"did": "failed", "id": rec_id, "why": why}
 
 
@@ -562,7 +573,10 @@ def _claim_review_act(r, answer, via):
     if r.get("did") == "running":
         return None, {"did": "tick", "id": r["id"], "said": "Already applying.", "agent": False}
     settle(r, answer, via)
-    r["did"] = "running"
+    if review_act.get("action") == "dismiss":
+        r.update(did="done", did_at=int(time.time()), did_said="Dismissed.")
+        return None, {"did": "tick", "id": r["id"], "said": "Dismissed.", "agent": False}
+    r.update(did="running", did_at=int(time.time()))
     return (r["id"], review_act), None
 
 
@@ -582,6 +596,7 @@ def deliver(message):
         answer = message[len(f'{prefix}{r["question"]}")\n'):].strip() if r else ""
         if not r or not answer:
             return {"did": "chief"}  # a chat question's, or one asked before its record: Chief's turn records it (heard)
+        _clear_stale_review_claim(r)
         if r["answer"] is not None and (r["answer"] != answer or r.get("answer_via") in ("auto", "deadline")):
             why = "it was already carried out by deadline default" if r.get("answer_via") == "deadline" else "it was already answered"
             return {"did": "stale", "why": why}

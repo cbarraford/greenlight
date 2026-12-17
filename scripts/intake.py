@@ -470,8 +470,7 @@ def _verdict(src, iss, ctx):
     return "create", why
 
 
-LAND_STEPS = frozenset({"merge", "ready", "approved"})
-PARKED_RE = re.compile(r"\(\s*parked\s*\)", re.I)
+LAND_STEPS = frozenset({"merge"})
 
 
 def land_queue(rows):
@@ -480,14 +479,16 @@ def land_queue(rows):
     for r in rows or ():
         if not isinstance(r, dict):
             continue
-        nxt, mr = r.get("next") or {}, r.get("mr") or {}
-        if nxt.get("hidden") or nxt.get("step") in ("done", "parked") or nxt.get("owner") in ("done", "parked"):
+        raw_nxt, raw_mr, raw_life = r.get("next"), r.get("mr"), r.get("life")
+        nxt = raw_nxt if isinstance(raw_nxt, dict) else {}
+        mr = raw_mr if isinstance(raw_mr, dict) else {}
+        if nxt.get("hidden") or nxt.get("step") in ("done", "parked", "plan") or nxt.get("owner") in ("done", "parked"):
             continue
         if mr.get("state") in ("merged", "closed"):
             continue
-        if any(isinstance(r.get(f), str) and PARKED_RE.search(r[f]) for f in ("goal", "comment")):
+        if any(isinstance(r.get(f), str) and greenlight.PARKED_RE.search(r[f]) for f in ("goal", "comment")):
             continue
-        life = r.get("life") or {}
+        life = raw_life if isinstance(raw_life, dict) else {}
         if (life.get("stage") == "land" and life.get("sub") != "merged") or nxt.get("step") in LAND_STEPS:
             out.append(r)
     return out

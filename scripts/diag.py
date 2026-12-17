@@ -991,13 +991,18 @@ def report(title, text, app_events=(), execute=False, inline=False, shown=None):
     return {**out, "filed": True, "url": p.stdout.strip().splitlines()[-1] if p.stdout.strip() else ""}
 
 
+def _maybe_run_review(raw_args):
+    if raw_args[:1] != ["review"]:
+        return False
+    import fleet_review  # noqa: PLC0415 - lazy so diag.py runs standalone (update.py smoke test)
+    if rc := fleet_review.main(raw_args[1:], prog="diag.py review"):
+        sys.exit(rc)
+    return True
+
+
 def main(argv=None):
     raw_args = list(sys.argv[1:] if argv is None else argv)
-    if raw_args[:1] == ["review"]:
-        import fleet_review  # noqa: PLC0415 - lazy so diag.py runs standalone (update.py smoke test)
-        rc = fleet_review.main(raw_args[1:])
-        if rc:
-            sys.exit(rc)
+    if _maybe_run_review(raw_args):
         return
     import argparse
     ap = argparse.ArgumentParser(prog="diag.py", description=__doc__.split("\n\n")[0])
