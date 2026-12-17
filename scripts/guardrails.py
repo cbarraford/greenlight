@@ -210,15 +210,21 @@ def throttled(agent, model, cfg, now=None):
 
 
 def emit_quota(held, step=None, did="skip"):
-    """Emit one `guard` diag event per held candidate in `held` (throttled, or `cap`: a known limit holds it)."""
+    """Emit one `guard` diag event per distinct (provider, subscription, reason) in `held`."""
     if not did:
         return
     sf = step_fields(step)
+    seen: set[tuple[str, str, str]] = set()
     for agent, model, why in held:
         import subscriptions  # noqa: PLC0415 - a subscription id must be hashed before leaving this process
 
         provider, sub = subscriptions.split(agent)
-        diag.event("guard", guard="quota", did=did, harness=provider, reason=_reason_token(why),
+        reason = _reason_token(why)
+        key = (provider, sub, reason)
+        if key in seen:
+            continue
+        seen.add(key)
+        diag.event("guard", guard="quota", did=did, harness=provider, reason=reason,
                    model=model_token(model), sub_h=diag.h(sub), **sf)
 
 

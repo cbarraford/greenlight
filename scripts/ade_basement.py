@@ -1255,6 +1255,43 @@ def surface_trust_prompt(path, agent, ask, *, session=None, name=None, wid=None)
             diag.event("trust_surface", op="poke", **diag.failure(e))
 
 
+_LAUNCH_GRACE_SECS = 20
+
+
+def _live_working_agent(path):
+    """Return (kind, handle) if a Greenlight-managed tmux pane in `path` already has a working (or just-launched) agent."""
+    try:
+        ps = panes()
+    except Exception:  # noqa: BLE001 - no tmux server yet or transient tmux error
+        return None
+    try:
+        tree_paths = [w["path"] for w in worktrees() if w.get("path")]
+    except Exception:  # noqa: BLE001 - fall back to checking only the target path
+        tree_paths = []
+    if path not in tree_paths:
+        tree_paths.append(path)
+    pm = _path_map(tree_paths)
+    owner_target = _owner_of(path, pm) or path
+    now = time.time()
+    for p in ps:
+        cwd = p.get("cwd") or ""
+        if not cwd or _owner_of(cwd, pm) != owner_target:
+            continue
+        kind = agent_type(p.get("title"), p.get("cmd", ""))
+        if not kind:
+            continue
+        created = int(p["created"]) if str(p.get("created") or "").isdigit() else 0
+        if LAUNCHED_RE.fullmatch(p.get("session") or "") and created and 0 <= now - created < _LAUNCH_GRACE_SECS:
+            return kind, p["handle"]
+        scr = screen(p["handle"])
+        if scr is None:
+            continue
+        st, _ = _state(p.get("title"), scr, p.get("cmd", ""))
+        if st == "working":
+            return kind, p["handle"]
+    return None
+
+
 def launch(path, agent, prompt, model=None, effort=None, subscription=None):
     """A detached tmux session in the worktree running the agent; the page attaches a tab to it (mc-… is the page's own naming).
     Never beside an agent another ADE or terminal runs there (a second agent would fight it). model: a routed model id
@@ -1907,6 +1944,8 @@ def remove(worktree_id, force=False, hooks=True):
     tree_paths = [w["path"] for w in trees]
     if out := outside(ws["path"], tree_paths, idle_ok=True):
         raise RuntimeError(f"{out} runs in {worktree_id} outside Greenlight: it isn't removed under it")
+    if not ws.get("repoId"):
+        raise RuntimeError(f"cannot remove {worktree_id}: unknown repository path")
     harness.keep_untrusted_verdict(ws["path"])  # its branch stays: so does a goal- or scan-only verdict
     if hooks:
         _teardown(ws["repoId"], ws["path"])

@@ -1105,12 +1105,27 @@ def agy_bg_tasks(lines, now_ms=None):
     raw = [p.rstrip() for x in lines if (p := plain(str(x))).strip()]
     rows = [t.strip() for t in raw]
     rules = [i for i, t in enumerate(rows) if re.fullmatch(r"[─━═╭╮╰╯]{3,}", re.sub(r"\s", "", t))]
-    if not rules or len(rows) - rules[-1] > 12:
+    if not rules:
         return False
-    top = rules[-2] if len(rules) > 1 else max(0, rules[-1] - 3)
-    if not any(_empty_prompt(t) for t in rows[top:rules[-1]]) or spinner_above(raw[:top]):
+    # agy may draw a third rule below the background-task strip (above the status bar).
+    # Walk from the bottom to find the divider directly beneath the idle `>` prompt box.
+    r_idx = None
+    for idx in range(len(rules) - 1, -1, -1):
+        bottom = rules[idx]
+        if len(rows) - bottom > 12:
+            break
+        top = rules[idx - 1] if idx > 0 else max(0, bottom - 3)
+        if any(_empty_prompt(t) for t in rows[top:bottom]):
+            r_idx = idx
+            break
+    if r_idx is None:
         return False
-    foot, width = rows[rules[-1] + 1:], len(rows[rules[-1]])
+    bottom = rules[r_idx]
+    top = rules[r_idx - 1] if r_idx > 0 else max(0, bottom - 3)
+    if spinner_above(raw[:top]):
+        return False
+    end = rules[r_idx + 1] if r_idx + 1 < len(rules) else len(rows)
+    foot, width = rows[bottom + 1:end], len(rows[bottom])
     running = any(
         not _AGY_TASK_DONE_RE.search(e)
         and (_AGY_TASK_ACTIVE_RE.search(e) or e.endswith(("…", "...")) or len(e) >= max(16, width - 4))
@@ -1119,7 +1134,7 @@ def agy_bg_tasks(lines, now_ms=None):
     if not running:
         return False
     now_ms = int(time.time() * 1000) if now_ms is None else now_ms
-    key = rows[max(0, top - 8):top] or rows[:rules[-1]]
+    key = rows[max(0, top - 8):top] or rows[:bottom]
     return now_ms - _shells_first_seen("agy\n" + "\n".join(key), now_ms) < BG_SHELLS_MAX_H * 3_600_000
 
 

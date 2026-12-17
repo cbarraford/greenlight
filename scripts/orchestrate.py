@@ -4498,7 +4498,7 @@ def _stop_merged_agents(rows):
         handle = pane_key.removeprefix("basement:") if pane_key.startswith("basement:") else ag.get("terminal")
         created = ag.get("created")
         merged_ms = cleanup._ms(mr.get("merged_at"))
-        if ag.get("state") != "working" or not handle or not created or not merged_ms or created >= merged_ms:
+        if ag.get("state") not in ("working", "waiting") or not handle or not created or not merged_ms or created >= merged_ms:
             continue
         try:
             info = ade_basement.tmux("display-message", "-p", "-t", handle, "#{session_name}\t#{session_attached}").strip()
@@ -4506,6 +4506,8 @@ def _stop_merged_agents(rows):
             if not session_reaper.LAUNCHED_SESSION_RE.fullmatch(sess) or attached != "0":
                 continue
             ade_basement.tmux("send-keys", "-t", handle, "Escape")
+            if ag.get("state") == "working" and ag.get("type") == "agy":
+                ade_basement.tmux("send-keys", "-t", handle, "C-c")
             log({"ws": r.get("name"), "mr": mr.get("ref"), "did": "interrupted pre-merge agent", "session": sess})
             stopped.append(r.get("name") or sess)
         except Exception:  # noqa: BLE001 - best-effort interrupt never fails a tick

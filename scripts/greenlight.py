@@ -2702,6 +2702,55 @@ def without_pause(text, n):
     return re.sub(r"[ \t]{2,}", " ", out).strip()
 
 
+_DEP_REF = r"(?:(?:the\s+)?(?:PR|MR|issue)s?\s+)?[!#](\d+)"
+BUILDS_ON_WAIT_RE = re.compile(
+    rf"(?:\b(?:builds?\s+on|depends?\s+on|blocked\s+(?:on|by))\s+(?P<refs>{_DEP_REF}(?:\s*(?:,|and|&)\s*{_DEP_REF})*)\s*[:;\-–—]?\s*)?"
+    rf"\bwait(?:ing)?\s+(?:for|until)\s+(?P<wait>(?:both|all|\d+|{_DEP_REF})[^.;\n]*?\b(?:merg\w*|land\w*)\b(?:,?\s*then\s+rebase\b[^.;\n]*)?)[.!]?",
+    re.I,
+)
+
+
+def _ref_resolved(forge, project, sigil, iid):
+    """True when PR/MR or issue `iid` (with sigil '!' or '#') is merged or closed; False when open or unknown."""
+    if forge != "github":
+        if sigil == "!":
+            return (mr_state(forge, project, iid) or {}).get("state") in ("merged", "closed")
+        try:
+            iss = gl(f"projects/{pid(project)}/issues/{iid}")
+            return str(iss.get("state") or "").lower() == "closed"
+        except (RuntimeError, ValueError, TypeError, AttributeError):
+            return False
+    st = (mr_state(forge, project, iid) or {}).get("state")
+    if st in ("merged", "closed"):
+        return True
+    if st is not None:
+        return False
+    try:
+        iss = gh("issue", "view", str(iid), "-R", project, "--json", "state")
+        return str(iss.get("state") or "").upper() == "CLOSED"
+    except (RuntimeError, ValueError, TypeError, AttributeError):
+        return False
+
+
+def _strip_resolved_builds_on(ws, mr, text):
+    """Remove resolved dependency-wait clauses like 'Builds on #644 and #641: wait for both PRs to merge, then rebase onto main'
+    once every referenced PR/MR/issue is merged or closed so System One does not keep is_held=True."""
+    if not text or PARKED_RE.search(text) or (mr and mr.get("state") in ("merged", "closed")):
+        return text
+    forge, project = ws.get("forge"), ws.get("project")
+    if not project:
+        return text
+
+    def _cut(m):
+        refs = [(sig, int(n)) for sig, n in re.findall(r"([!#])(\d+)", m.group(0))]
+        if not refs:
+            return m.group(0)
+        return " " if all(_ref_resolved(forge, project, sig, n) for sig, n in refs) else m.group(0)
+
+    out = BUILDS_ON_WAIT_RE.sub(_cut, text)
+    return re.sub(r"[ \t]{2,}", " ", out).strip()
+
+
 def mr_pause(ws, mr, text):
     """(n, state) when the goal pauses the work until MR n merges; state is opened/merged/closed, or None when the forge
     can't say. None when a "(parked)" (a park by hand wins) or the workspace's own MR is merged or closed.
@@ -2726,6 +2775,7 @@ def intents(ws, mr=None):
         if not (other := paused_on_mr(text)) or other == pause[0]:
             break
         pause = mr_pause(ws, mr, text)  # another dependency can still park the workspace
+    text = _strip_resolved_builds_on(ws, mr, text)
     out = {"is_held": bool(HOLD_RE.search(text)), "stay_draft": bool(KEEP_DRAFT_RE.search(text)),
            "is_parked": bool(PARKED_RE.search(text)), "revisit_date": (m := REVISIT_RE.search(text)) and m[1]}
     decide_mod = _mod("decide")
@@ -4309,6 +4359,10 @@ def stale_forge_row(r, prev, cls, roster=None, reason=None, since=None, down=Fal
 class WorkspaceNotFound(LookupError):
     """`scan --workspace` named no scannable workspace (or more than one)."""
 
+    def __init__(self, msg, *, ambiguous=False):
+        super().__init__(msg)
+        self.ambiguous = ambiguous
+
 
 def pick_workspace(rows, target):
     """The one scanned row `--workspace` names: a path (the worktree or a directory inside it), a worktree id, or a name."""
@@ -4323,7 +4377,7 @@ def pick_workspace(rows, target):
     if not hits:
         raise WorkspaceNotFound(f"no tracked workspace matches {t!r} (main checkouts, detached HEADs and untracked repos aren't scanned)")
     if len(hits) > 1:
-        raise WorkspaceNotFound(f"{t!r} matches {len(hits)} workspaces; pass its path or worktree id")
+        raise WorkspaceNotFound(f"{t!r} matches {len(hits)} workspaces; pass its path or worktree id", ambiguous=True)
     return hits
 
 
@@ -4365,6 +4419,39 @@ def _newer_patch_rows(new_rows, prev, started_ns, clock_id):
             continue
         kept.append(r)
     return kept
+
+
+def _drop_workspace_from_last(target):
+    """Remove a gone workspace from last.json (and row_patches) so a micro-tick skips cleanly instead of acting on stale rows."""
+    t = str(target or "").strip()
+    if not t or not (STATE / "last.json").exists():
+        return None
+    real = os.path.realpath(os.path.expanduser(t))
+    import ws_state  # noqa: PLC0415
+    with backfill_lock(), ws_state.lock():
+        try:
+            prev = json.loads((STATE / "last.json").read_text())
+        except (OSError, ValueError):
+            return None
+        if not isinstance(prev, dict) or not isinstance(prev.get("rows"), list) or not prev.get("scan_id"):
+            return prev if isinstance(prev, dict) else None
+
+        def _gone(r):
+            if not isinstance(r, dict):
+                return False
+            rp = os.path.realpath(r["path"]) if r.get("path") else ""
+            return rp == real or r.get("id") == t or r.get("name") == t
+
+        matched = [r for r in prev["rows"] if _gone(r)]
+        if len(matched) != 1:
+            return prev
+        gone_id = matched[0].get("id")
+        kept = [r for r in prev["rows"] if not (isinstance(r, dict) and r.get("id") == gone_id)]
+        kept_ids = {r.get("id") for r in kept if isinstance(r, dict)}
+        patches = [pt for pt in prev.get("row_patches") or [] if isinstance(pt, dict) and pt.get("id") in kept_ids]
+        updated = prev | {"rows": kept, "row_patches": patches}
+        _write_last(updated)
+        return updated
 
 
 def keep_rows(new_rows, started_ns, clock_id, expected_backfill_revision=ANY_BACKFILL_REVISION, started=None):
@@ -6299,12 +6386,30 @@ def _resolve_ade_launch(args):
     return rewritten, meta, ""
 
 
+def _ade_launch_busy(cleaned):
+    """Return an error string if `ade agent launch` targets a native worktree with an active working agent."""
+    if cleaned[:2] != ["agent", "launch"] or not ade.is_native():
+        return ""
+    parsed = ade_common.flags(cleaned[2:])
+    raw_wt = parsed.get("worktree")
+    wid = raw_wt.removeprefix("id:") if isinstance(raw_wt, str) else ""
+    if not wid:
+        return ""
+    import ade_basement  # noqa: PLC0415
+    if active := ade_basement._live_working_agent(wid):
+        return f"{active[0]} is already working in {wid} ({active[1]}): no second agent beside it"
+    return ""
+
+
 def _run_ade_cli(raw_args):
     if why := create_refused(raw_args):
         print(why, file=sys.stderr)
         sys.exit(3)
     os.environ.pop("GREENLIGHT_REQUEST", None)  # not for the ADE: a tmux server started here would hand it to every pane
     cleaned = [a for a in without_change(raw_args) if a != "--json"]
+    if busy := _ade_launch_busy(cleaned):
+        print(json.dumps({"error": busy}, indent=1))
+        sys.exit(1)
     rewritten, meta, blocked = _resolve_ade_launch(cleaned)
     if blocked and cleaned[:2] == ["agent", "launch"]:
         out = {"error": blocked}
@@ -6314,6 +6419,10 @@ def _run_ade_cli(raw_args):
         except ade.Usage as e:  # a mistyped call (an agent's, usually): say what's missing, not a traceback
             print(f"greenlight.py ade: {e}", file=sys.stderr)
             sys.exit(2)
+        except RuntimeError as e:  # expected ADE refusal/failure on remove/launch: JSON error, not uncaught traceback
+            if cleaned[:2] not in (["worktree", "remove"], ["agent", "launch"]):
+                raise
+            out = {"error": str(e) or type(e).__name__}
         if isinstance(out, dict):
             if blocked and not out.get("error"):
                 out["error"] = blocked
@@ -6401,7 +6510,10 @@ def scan_main(argv):
         print(f"greenlight.py: {e}", file=sys.stderr)
         if cmd != "report" or not (STATE / "last.json").exists():
             sys.exit(2)
-        res = json.loads((STATE / "last.json").read_text())  # a micro-tick for a gone workspace: nothing to rescan, skip cleanly
+        if e.ambiguous:
+            res = json.loads((STATE / "last.json").read_text())
+        else:
+            res = _drop_workspace_from_last(opts["workspace"]) or json.loads((STATE / "last.json").read_text())
     if cmd == "precheck":
         precheck_cli(res)
     if cmd == "report":

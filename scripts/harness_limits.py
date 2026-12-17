@@ -570,7 +570,18 @@ def parse_fallback_flags(args: Sequence[str], value_flags: Collection[str] = ())
 
 
 
+_FALLBACK_SEEN: dict[tuple[str, str, str, str], float] = {}
+_FALLBACK_DEDUPE_SECS = 5.0
+
+
 def emit_fallback(from_h: str, to_h: str, to_model: str | None, reason: str) -> None:
-    """Emit a privacy-safe diag event recording a provider/model fallback."""
+    """Emit a privacy-safe diag event recording a provider/model fallback (deduped within a short burst window)."""
     tok_model = (to_model or "default").replace("/", ":")
-    diag.event("model_fallback", harness=from_h, to=to_h, model=tok_model if diag.token(tok_model) else "custom", reason=reason)
+    model_tok = tok_model if diag.token(tok_model) else "custom"
+    key = (from_h, to_h, model_tok, reason)
+    now = time.monotonic()
+    prev = _FALLBACK_SEEN.get(key)
+    if prev is not None and now - prev < _FALLBACK_DEDUPE_SECS:
+        return
+    _FALLBACK_SEEN[key] = now
+    diag.event("model_fallback", harness=from_h, to=to_h, model=model_tok, reason=reason)
