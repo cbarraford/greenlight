@@ -2604,11 +2604,30 @@ test("full send: dragging inside the top timeline scrubs with fixed duration, ed
   assert.equal(await page.$eval("#fs-brush", e => getComputedStyle(e).cursor), "grab", "brush body should show grab cursor");
   assert.equal(await page.$eval("#fs-brush-l", e => getComputedStyle(e).cursor), "ew-resize", "left handle should show ew-resize cursor");
   assert.equal(await page.$eval("#fs-brush-r", e => getComputedStyle(e).cursor), "ew-resize", "right handle should show ew-resize cursor");
+  assert.deepEqual(await page.evaluate(() => {
+    const br = document.getElementById("fs-brush"), bl = document.getElementById("fs-brush-l"), bh = document.getElementById("fs-brush-r");
+    return {
+      nested: br.querySelectorAll("[role=slider],[tabindex]").length,
+      sameParent: br.parentElement.id === "fs-strip" && bl.parentElement === br.parentElement && bh.parentElement === br.parentElement,
+      vmin: Number(br.getAttribute("aria-valuemin")), vnow: Number(br.getAttribute("aria-valuenow")), vmax: Number(br.getAttribute("aria-valuemax")),
+      maxStart: Math.round(Number(br.dataset.r1) - (Number(br.dataset.w1) - Number(br.dataset.w0))),
+    };
+  }), {nested: 0, sameParent: true, vmin: Math.round(s0.r0), vnow: Math.round(s0.w0), vmax: Math.round(s0.r1 - (s0.w1 - s0.w0)), maxStart: Math.round(s0.r1 - (s0.w1 - s0.w0))}, "brush and edge handles must be sibling sliders with accurate valuemax");
   assert.deepEqual(s0.pressed, ["fsw-2h"], "starts on 2h 30m preset");
   assert.match(s0.range, / to now$/);
   assert.equal(s0.nowLines, 5, "live window shows the now line in all 5 lanes");
   const dur0 = s0.w1 - s0.w0;
   assert.ok(Math.abs(dur0 - 9000) < 5, `initial duration should be ~9000s (got ${dur0})`);
+
+  // 0. Clicking the track outside the brush while a preset is active centers the window there and preserves duration
+  const trClickX = s0.strip.x + s0.strip.width * 0.25, trClickY = s0.strip.y + s0.strip.height / 2;
+  await page.mouse.click(trClickX, trClickY);
+  const afterTrackClick = await state();
+  assert.deepEqual(afterTrackClick.pressed, [], "track click from preset should clear preset aria-pressed");
+  assert.ok(afterTrackClick.w0 < s0.w0 - 20000 && afterTrackClick.w1 < s0.w1 - 20000, "track click from preset didn't jump earlier");
+  assert.ok(Math.abs((afterTrackClick.w1 - afterTrackClick.w0) - dur0) <= 2, "track click changed window duration");
+  assert.equal(afterTrackClick.nowLines, 0);
+  await page.click("#fsw-2h");  // restore 2h 30m preset before brush scrub test
 
   // 1. Scrubbing inside the selection moves earlier while preserving duration, updates live mid-drag, survives a refresh, and holds on release
   const midX = s0.br.x + s0.br.width / 2, midY = s0.br.y + s0.br.height / 2;
@@ -2726,6 +2745,79 @@ test("full send: dragging inside the top timeline scrubs with fixed duration, ed
   // Narrow viewport check with handles at 0% and 100%: zero horizontal overflow
   await resizeTo(page, 480, 700);
   assert.ok(await page.evaluate(() => [".fsv", ".fslog", ".fspb"].every(q => { const e = document.querySelector(q); return e.scrollWidth <= e.clientWidth })), "narrow viewport overflowed with edge handles at 0% and 100%");
+
+  // 5. Fleet off-card jumps: keep custom range when off.at is inside, clear it when off.at is outside
+  await resizeTo(page, 1300, 1000);
+  await page.click("#fsw-2h");
+  const preOff = await state();
+  // Narrow to earliest slice via track click (excludes recent fleet off cards in last 6h)
+  await page.mouse.click(preOff.strip.x + preOff.strip.width * 0.15, preOff.strip.y + preOff.strip.height / 2);
+  const earlyCustom = await state();
+  assert.ok(earlyCustom.w1 < now - 10 * 3600, "early track click should end well before recent off cards");
+  await page.click("#fs-close");
+  await page.click(".fsoff.fsfc button");
+  const afterOutOff = await state();
+  assert.ok(afterOutOff.pressed.length === 1 && afterOutOff.w1 >= now - 10, "jumping to an out-of-range fleet off card should clear the custom range");
+  assert.ok(await page.evaluate(() => document.activeElement?.classList.contains("fsoff")), "jumping to fleet off card should focus the off card");
+  // Widen left edge (still pinned at now, so recent fleet off card is inside custom range) and verify jumping keeps it
+  const lOff = await state();
+  await page.mouse.move(lOff.bl.x + lOff.bl.width / 2, lOff.bl.y + lOff.bl.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(lOff.bl.x - 100, lOff.bl.y + lOff.bl.height / 2, {steps: 4});
+  await page.mouse.up();
+  const wideCustom = await state();
+  assert.deepEqual(wideCustom.pressed, []);
+  await page.click("#fs-close");
+  await page.click(".fsoff.fsfc button");
+  const afterInOff = await state();
+  assert.deepEqual(afterInOff.pressed, [], "jumping to an in-range fleet off card should preserve the custom range");
+  assert.ok(Math.abs(afterInOff.w0 - wideCustom.w0) <= 2, "preserved custom range start shifted unexpectedly");
+
+  // 6. Live-pinned (atNow) custom range survives FS_KEPT (500-event) rollover past stale w1
+  const rolledActs = Array.from({length: 500}, (_, i) => ({ts: now - 3 * 3600 + i * 20, kind: "decided", summary: `Move ${i}`}));
+  await page.evaluate(({s, rolledActs, now}) => {
+    ui.fsRanges["plan-c"] = {w0: now - 10 * 3600, w1: now - 5 * 3600, atNow: true};  // 5h-old live-pinned drag before rollover
+    const next = structuredClone(s); next.ts = 25;
+    next.pucks[2].activity = rolledActs; next.pucks[2].sig += "roll";
+    mc.update(next);
+  }, {s, rolledActs, now});
+  const afterRoll = await state();
+  assert.deepEqual(afterRoll.pressed, [], "atNow custom range shouldn't snap back to a preset after FS_KEPT rollover");
+  assert.ok(Math.abs(afterRoll.w0 - afterRoll.r0) <= 2, "rolled-over atNow custom range should clamp start to r0");
+  assert.match(afterRoll.range, / to now$/);
+
+  // 7. Mid-drag view switch cancels active drag cleanly (no leaked body class or range mutation)
+  await page.evaluate(s => mc.update({...s, ts: 26}), s);
+  const preCancel = await state();
+  await page.mouse.move(preCancel.br.x + preCancel.br.width / 2, preCancel.br.y + preCancel.br.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(preCancel.br.x + preCancel.br.width / 2 - 40, preCancel.br.y + preCancel.br.height / 2, {steps: 3});
+  const midCancel = await state();
+  assert.equal(midCancel.scrubbing, true);
+  await page.evaluate(() => mc.paletteAction("view", "overview"));
+  assert.equal(await page.evaluate(() => document.body.classList.contains("fsscrub") || !!ui.fsDrag), false, "switching view mid-drag should cancel drag and clear body class");
+  await page.mouse.move(preCancel.br.x - 200, preCancel.br.y + preCancel.br.height / 2, {steps: 3});
+  await page.mouse.up();
+  await page.click("#bar .seg button[data-view=fullsend]");
+  const afterCancel = await state();
+  assert.ok(Math.abs(afterCancel.w0 - midCancel.w0) <= 2 && Math.abs(afterCancel.w1 - midCancel.w1) <= 2, "pointer movement after view switch shouldn't mutate custom range");
+
+  // 8. Removing a workspace from full send (snapshot drop and Return to the board) prunes its custom range
+  await page.evaluate(s => {
+    const gone = structuredClone(s); gone.ts = 27;
+    gone.pucks[2].full_send = false; gone.pucks[2].sig += "off";
+    mc.update(gone);
+  }, s);
+  assert.equal(await page.evaluate(() => Object.hasOwn(ui.fsRanges, "plan-c")), false, "leaving full send should prune workspace's custom range");
+  await page.evaluate(s => mc.update({...s, ts: 28, pucks: s.pucks.map(x => ({...x, sig: x.sig + "back"}))}), s);
+  await page.click(".fsrow[data-fs='plan-c']");
+  assert.deepEqual((await state()).pressed, ["fsw-2h"], "re-entering full send after pruning should start fresh on preset");
+  // Also verify Return to the board button prunes custom range immediately
+  const beforeRet = await state();
+  await page.mouse.click(beforeRet.strip.x + beforeRet.strip.width * 0.3, beforeRet.strip.y + beforeRet.strip.height / 2);
+  assert.equal(await page.evaluate(() => Object.hasOwn(ui.fsRanges, "plan-c")), true);
+  await page.click("#fs-pret");
+  assert.equal(await page.evaluate(() => Object.hasOwn(ui.fsRanges, "plan-c")), false, "Return to the board should prune workspace's custom range");
   assert.deepEqual(page._errs, []);
 });
 test("full send: when Chief stops to ask, the segment shows the needs badge and the row's Answer opens its question with a Jump down to its session", async page => {

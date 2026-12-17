@@ -668,11 +668,11 @@ body.fsrsz,body.fsrsz *{cursor:row-resize;-webkit-user-select:none;user-select:n
 .fsstrip-tr{position:absolute;inset:0;border-radius:var(--ds-radius-xs);overflow:hidden;pointer-events:none}
 .fsstrip .on{position:absolute;top:0;bottom:0;min-width:1px;background:var(--ds-fg-muted)}
 .fsstrip .tk{position:absolute;top:0;bottom:0;width:2px;background:var(--off-fg)}
-.fsstrip .br{position:absolute;top:0;bottom:0;border:1px solid var(--ds-fg-default);border-radius:var(--ds-radius-xs);background:color-mix(in srgb,var(--ds-fg-default) 8%,transparent);box-sizing:border-box;cursor:grab}
+.fsstrip .br{position:absolute;top:0;bottom:0;left:var(--bl);width:var(--bw);border:1px solid var(--ds-fg-default);border-radius:var(--ds-radius-xs);background:color-mix(in srgb,var(--ds-fg-default) 8%,transparent);box-sizing:border-box;cursor:grab}
 .fsstrip .br:hover{background:color-mix(in srgb,var(--ds-fg-default) 13%,transparent)}
 .fsstrip .br:focus-visible{outline:none;box-shadow:var(--ds-ring)}
-.fsstrip .fsh{position:absolute;top:0;bottom:0;width:10px;cursor:ew-resize;display:flex;align-items:center;justify-content:center}
-.fsstrip .fsh.l{left:-5px} .fsstrip .fsh.r{right:-5px}
+.fsstrip .fsh{position:absolute;top:0;bottom:0;width:10px;z-index:1;cursor:ew-resize;display:flex;align-items:center;justify-content:center}
+.fsstrip .fsh.l{left:calc(var(--bl) - 5px)} .fsstrip .fsh.r{left:calc(var(--bl) + var(--bw) - 5px)}
 .fsstrip .fsh::after{content:"";width:4px;height:12px;border-radius:var(--ds-radius-full);background:var(--ds-bg-surface);border:1px solid var(--ds-fg-default);box-sizing:border-box;transition:background-color var(--ds-duration-fast) var(--ds-easing-color)}
 .fsstrip .fsh:hover::after,.fsstrip .fsh:focus-visible::after{background:var(--ds-fg-default)}
 .fsstrip .fsh:focus-visible{outline:none} .fsstrip .fsh:focus-visible::after{box-shadow:var(--ds-ring)}
@@ -683,7 +683,7 @@ body.fsedge,body.fsedge *,body.fsedge .fsstrip .br,body.fsedge .fsstrip .fsh{cur
 .fslh{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-2) var(--sp-3)} .fslh h4{margin:0;font:var(--ds-type-strong);color:var(--ds-fg-default);font-variant-numeric:tabular-nums}
 .fslh .muted{flex:1;font:var(--ds-type-label);color:var(--ds-fg-muted);font-variant-numeric:tabular-nums;white-space:nowrap}
 .fslsc{overflow-x:auto} .fslin{min-width:600px}
-.fsx>.fsoffs,.fsx>.fsleg{margin-top:var(--sp-2)}
+.fsx>.fsleg,#fs-swim-body>.fsoffs,#fs-swim-body>.fsleg{margin-top:var(--sp-2)}
 .fsl{display:grid;grid-template-columns:112px minmax(0,1fr);align-items:center;min-height:32px;border-top:1px solid var(--ds-border-subtle)}
 .fsl>span{font:var(--ds-type-label);color:var(--ds-fg-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .fsl.ax{min-height:16px;border:0} .fslt{position:relative;height:32px} .fsl.ax .fslt{height:16px}
@@ -3300,7 +3300,7 @@ function fullSend(names, on, rows = []){  // hand to Chief (on) or back to the b
     if (hosts.length) for (const host of hosts) post({cmd: "fullsend", op: on ? "on" : "off", name: n, host});
     else post({cmd: "fullsend", op: on ? "on" : "off", name: n});
   }
-  if (!on && names.includes(ui.fsSel)) ui.fsSel = null;
+  if (!on) { for (const n of names) delete ui.fsRanges[n]; if (names.includes(ui.fsSel)) ui.fsSel = null }
   hideCard(); render();
   return sent;
 }
@@ -3504,7 +3504,7 @@ function fsRow(p, primary){
 function fsTip(name, open){ return `${name} · ${open ? "Hide" : "Show"} the log` }
 function fsLogToggle(e){  // in place, not a re-render: the button keeps the keys, and the log its scroll
   const b = e.currentTarget, pb = document.getElementById("fslog-b"), k = b.closest(".fsv").dataset.k, open = pb.hidden;
-  if (!open) ui.fsPb = [k, pb.scrollTop];  // a hidden log reads 0: keep where it was
+  if (!open) { ui.fsDrag?.cancel?.(); ui.fsPb = [k, pb.scrollTop] }  // a hidden log reads 0: keep where it was
   ui.fsLogOpen = open; localSet("fsLog", open ? "" : "0"); pb.hidden = !open;
   b.setAttribute("aria-expanded", String(open)); b.title = fsTip(b.querySelector("span").textContent, open); b.querySelector(".ic").replaceWith(icon(open ? "chevron-down" : "chevron-up", 16));
   if (open && ui.fsPb && ui.fsPb[0] === k) pb.scrollTop = ui.fsPb[1];
@@ -3748,28 +3748,24 @@ function fsTiming(p, now){
 const FS_BR_MIN_PX = 18;
 const fsPos = (t, a, b) => b <= a ? 0 : Math.max(0, Math.min(100, (t - a) / (b - a) * 100));
 const fsBox = (t0, t1, a, b) => `left:${fsPos(t0, a, b)}%;width:${fsPos(t1, a, b) - fsPos(t0, a, b)}%`;
-function fsBrushStyle(a, b, r0, r1){
-  const l = fsPos(a, r0, r1), w = Math.max(0, fsPos(b, r0, r1) - l);
-  return `left:min(${l}%,calc(100% - ${FS_BR_MIN_PX}px));width:max(${w}%,${FS_BR_MIN_PX}px)`;
-}
-function fsMinSpan(r0, r1, stripW = 600){
+function fsMinSpan(r0, r1, stripW = 600, dur0 = Infinity){
   const total = Math.max(60, r1 - r0);
-  return Math.min(total, Math.max(60, total * (FS_BR_MIN_PX / Math.max(stripW, 100))));
+  return Math.min(total, Math.max(60, Math.min(dur0, total * (FS_BR_MIN_PX / Math.max(stripW, 100)))));
 }
 function fsRangeBounds(p, acts, now){
-  const r1 = ui.fsDrag?.ws === p.name ? ui.fsDrag.r1 : now;
+  const drag = ui.fsDrag?.ws === p.name ? ui.fsDrag : null, r1 = drag ? drag.r1 : now;
   const full = arr(p.activity).length >= FS_KEPT, since = num(p.full_send_since);
-  const r0 = Math.min(r1 - 60, full || !since ? num(acts[0]?.ts) || r1 - 60 : Math.min(since, num(acts[0]?.ts) || since));
+  const r0 = drag ? drag.r0 : Math.min(r1 - 60, full || !since ? num(acts[0]?.ts) || r1 - 60 : Math.min(since, num(acts[0]?.ts) || since));
   const rng = ui.fsRanges[p.name];
-  if (rng && rng.w1 > r0) {
+  if (rng && (rng.atNow || rng.w1 > r0)) {
     const atNow = !!rng.atNow;
     const w1 = atNow ? r1 : Math.max(r0, Math.min(r1, rng.w1));
     const w0 = Math.max(r0, Math.min(w1, rng.w0));
-    if (w1 - w0 >= 1) return {r0, r1, full, since, w0, w1, effW0: w0, effW1: w1, win: null, custom: true, atNow: atNow || r1 - w1 < 1};
+    if (w1 - w0 >= 1) return {r0, r1, full, since, w0, w1, effW0: w0, win: null, custom: true, atNow};
   }
   const pick = ui.fsCardWin || ui.fsWin || (acts.some(e => num(e.ts) >= r1 - FS_WIN[1][1]) ? "2h" : "all");  // unpicked: 2h 30m, or All when nothing moved in it
   const win = FS_WIN.find(w => w[0] === pick) || FS_WIN[1], w0 = win[1] ? r1 - win[1] : r0, w1 = r1;
-  return {r0, r1, full, since, w0, w1, effW0: Math.max(r0, Math.min(w0, r1)), effW1: r1, win, custom: false, atNow: true};
+  return {r0, r1, full, since, w0, w1, effW0: Math.max(r0, Math.min(w0, r1)), win, custom: false, atNow: true};
 }
 function fsSwimData(p, acts, all){
   const b = fsRangeBounds(p, acts, Date.now() / 1000), now = b.r1;
@@ -3843,41 +3839,56 @@ function fsActivityEl(p, acts, f, pins, listW0, listW1){
   return activityLogEl(p, {id: "fs-actlog", items: fsFoldList(newest(acts.filter(e => inList(e) && FS_FILTER[f][1](e)))), rich: true, label: `${p.name} log`, pins,
     empty: acts.some(inList) ? "Nothing of this kind in this window." : acts.length ? "Nothing in this window. Pick a longer one above." : "Nothing yet. Chief's moves on this workspace show up here."});
 }
-function fsBrushSync(b){
-  const br = document.getElementById("fs-brush"), bl = document.getElementById("fs-brush-l"), bh = document.getElementById("fs-brush-r");
-  if (!br) return;
-  const rangeText = `${fsClock(b.effW0)} to ${b.atNow ? "now" : fsClock(b.effW1)}`;
-  br.setAttribute("style", fsBrushStyle(b.effW0, b.effW1, b.r0, b.r1));
-  br.dataset.w0 = String(b.effW0); br.dataset.w1 = String(b.effW1); br.dataset.r0 = String(b.r0); br.dataset.r1 = String(b.r1);
-  br.setAttribute("aria-valuemin", String(Math.round(b.r0))); br.setAttribute("aria-valuemax", String(Math.round(b.r1)));
+function fsBrushSync(b, strip = document.getElementById("fs-strip"), br = document.getElementById("fs-brush"), bl = document.getElementById("fs-brush-l"), bh = document.getElementById("fs-brush-r")){
+  if (!strip || !br) return;
+  const l = fsPos(b.effW0, b.r0, b.r1), w = Math.max(0, fsPos(b.w1, b.r0, b.r1) - l);
+  strip.style.setProperty("--bl", `min(${l}%,calc(100% - ${FS_BR_MIN_PX}px))`);
+  strip.style.setProperty("--bw", `max(${w}%,${FS_BR_MIN_PX}px)`);
+  const rangeText = `${fsClock(b.w0)} to ${b.atNow ? "now" : fsClock(b.w1)}`;
+  const maxStart = Math.round(b.r1 - Math.max(0, b.w1 - b.effW0));
+  br.dataset.w0 = String(b.effW0); br.dataset.w1 = String(b.w1); br.dataset.r0 = String(b.r0); br.dataset.r1 = String(b.r1);
+  br.setAttribute("aria-valuemin", String(Math.round(b.r0))); br.setAttribute("aria-valuemax", String(maxStart));
   br.setAttribute("aria-valuenow", String(Math.round(b.effW0))); br.setAttribute("aria-valuetext", rangeText);
   if (bl) {
-    bl.setAttribute("aria-valuemin", String(Math.round(b.r0))); bl.setAttribute("aria-valuemax", String(Math.round(b.effW1)));
+    bl.setAttribute("aria-valuemin", String(Math.round(b.r0))); bl.setAttribute("aria-valuemax", String(Math.round(b.w1)));
     bl.setAttribute("aria-valuenow", String(Math.round(b.effW0))); bl.setAttribute("aria-valuetext", fsClock(b.effW0));
   }
   if (bh) {
     bh.setAttribute("aria-valuemin", String(Math.round(b.effW0))); bh.setAttribute("aria-valuemax", String(Math.round(b.r1)));
-    bh.setAttribute("aria-valuenow", String(Math.round(b.effW1))); bh.setAttribute("aria-valuetext", b.atNow ? "now" : fsClock(b.effW1));
+    bh.setAttribute("aria-valuenow", String(Math.round(b.w1))); bh.setAttribute("aria-valuetext", b.atNow ? "now" : fsClock(b.w1));
   }
 }
 function fsApplyRange(ws){
   const all = fsPucks(), p = all.find(x => x.name === ws);
-  const sx = document.querySelector(".fsx"), sc = sx?.querySelector(".fsstripc"), actEl = document.getElementById("fs-actlog");
-  if (!p || ui.fsSel !== ws || !sx || !sc || !actEl) { renderMain(); return }
+  const body = document.getElementById("fs-swim-body"), actEl = document.getElementById("fs-actlog");
+  if (!p || ui.fsSel !== ws || !body || !actEl) { renderMain(); return }
   const pb = document.getElementById("fslog-b"), keepTop = pb ? pb.scrollTop : 0;
   const acts = arr(p.activity).filter(e => e && typeof e === "object"), asc = fsAsc(acts);
   const data = fsSwimData(p, asc, all);
   fsBrushSync(data.b);
   const {nodes, pins, listW0, listW1} = fsSwimBody(p, asc, data);
-  while (sc.nextSibling) sc.nextSibling.remove();
-  sx.append(...nodes);
+  body.replaceChildren(...nodes);
   const f = Object.hasOwn(FS_FILTER, ui.fsFilter) ? ui.fsFilter : "all";
   actEl.replaceWith(fsActivityEl(p, acts, f, pins, listW0, listW1));
   if (pb) pb.scrollTop = keepTop;
 }
+function fsStepRange(mode, dt, r0, r1, w0, w1, minSpan){
+  if (mode === "move") { const dur0 = Math.max(1, w1 - w0), nextW0 = Math.max(r0, Math.min(r1 - dur0, w0 + dt)); return [nextW0, nextW0 + dur0] }
+  if (mode === "left") return [Math.max(r0, Math.min(w1 - minSpan, w0 + dt)), w1];
+  return [w0, Math.max(w0 + minSpan, Math.min(r1, w1 + dt))];
+}
+function fsCommitRange(ws, b0, mode, nextW0, nextW1, force = false){
+  if (!force && !b0.custom && Math.abs(nextW0 - b0.effW0) < 0.5 && Math.abs(nextW1 - b0.w1) < 0.5) return false;
+  const atNow = mode === "left" ? b0.atNow : (b0.r1 - nextW1 < 0.5);
+  ui.fsCardWin = null;
+  ui.fsRanges[ws] = {w0: nextW0, w1: atNow ? b0.r1 : nextW1, atNow};
+  fsApplyRange(ws);
+  return true;
+}
 function fsStripDrag(e, ws, mode){  // drag the strip selection or either edge: tracked on window so a mid-drag refresh never drops it
   if (e.button !== 0) return;
   e.preventDefault(); e.stopPropagation();
+  ui.fsDrag?.cancel?.();
   const strip = document.getElementById("fs-strip"), rect = strip?.getBoundingClientRect();
   if (!rect || rect.width <= 0) return;
   const p = fsPucks().find(x => x.name === ws);
@@ -3885,44 +3896,40 @@ function fsStripDrag(e, ws, mode){  // drag the strip selection or either edge: 
   const acts = fsAsc(arr(p.activity).filter(x => x && typeof x === "object"));
   const b0 = fsRangeBounds(p, acts, Date.now() / 1000);
   const r0 = b0.r0, r1 = b0.r1, total = Math.max(60, r1 - r0);
-  let w0 = b0.effW0, w1 = b0.effW1;
-  const x0 = e.clientX, dur0 = Math.max(1, w1 - w0), pinnedNow = b0.atNow;
-  const minSpan = Math.min(total, Math.max(60, Math.min(dur0, fsMinSpan(r0, r1, rect.width))));
-  let dragMode = mode, moved = false;
+  let w0 = b0.effW0, w1 = b0.w1;
+  const x0 = e.clientX, pointerId = e.pointerId, dur0 = Math.max(1, w1 - w0);
+  const minSpan = fsMinSpan(r0, r1, rect.width, dur0);
+  let dragMode = mode, moved = false, committed = b0.custom;
   if (mode === "track") {  // click outside the selection: center its duration there and carry on scrubbing
     const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
     w0 = Math.max(r0, Math.min(r1 - dur0, r0 + frac * total - dur0 / 2));
     w1 = w0 + dur0; dragMode = "move"; moved = true;
   }
-  ui.fsDrag = {ws, mode: dragMode, r0, r1};
-  try { e.currentTarget.setPointerCapture?.(e.pointerId) } catch {}
-  document.body.classList.add(dragMode === "move" ? "fsscrub" : "fsedge");
-  const commit = (nextW0, nextW1) => {
-    if (!b0.custom && !ui.fsRanges[ws] && Math.abs(nextW0 - w0) < 0.5 && Math.abs(nextW1 - w1) < 0.5) return;
-    const atNow = dragMode === "left" ? pinnedNow : (r1 - nextW1 < 0.5);
-    ui.fsCardWin = null;
-    ui.fsRanges[ws] = {w0: nextW0, w1: atNow ? r1 : nextW1, atNow};
-    fsApplyRange(ws);
-  };
-  if (moved) commit(w0, w1);
+  const commit = (nextW0, nextW1) => { if (fsCommitRange(ws, b0, dragMode, nextW0, nextW1, committed)) committed = true };
+  const active = () => ui.view === "fullsend" && !ui.page && ui.fsLogOpen && ui.fsSel === ws && !!document.getElementById("fs-strip");
   const applyAt = clientX => {
-    if (ui.fsSel !== ws) { done(); return }
+    if (!active()) { done(); return }
     const curRect = document.getElementById("fs-strip")?.getBoundingClientRect();
     const width = curRect?.width > 0 ? curRect.width : rect.width, dx = clientX - x0;
     if (!moved && Math.abs(dx) < 2) return;
     moved = true;
-    const dt = (dx / width) * total;
-    if (dragMode === "move") { const nextW0 = Math.max(r0, Math.min(r1 - dur0, w0 + dt)); commit(nextW0, nextW0 + dur0) }
-    else if (dragMode === "left") commit(Math.max(r0, Math.min(w1 - minSpan, w0 + dt)), w1);
-    else commit(w0, Math.max(w0 + minSpan, Math.min(r1, w1 + dt)));
+    const [nextW0, nextW1] = fsStepRange(dragMode, (dx / width) * total, r0, r1, w0, w1, minSpan);
+    commit(nextW0, nextW1);
   };
-  const move = ev => !(ev.buttons & 1) ? done() : applyAt(ev.clientX);
+  const samePtr = ev => ev.pointerId == null || pointerId == null || ev.pointerId === pointerId;
+  const move = ev => { if (samePtr(ev)) !(ev.buttons & 1) ? done() : applyAt(ev.clientX) };
   const done = ev => {
+    if (ev && ev.type !== "blur" && !samePtr(ev)) return;
     if (ev?.type === "pointerup" && Number.isFinite(ev.clientX) && (moved || Math.abs(ev.clientX - x0) >= 2)) applyAt(ev.clientX);
     document.body.classList.remove("fsscrub", "fsedge");
-    ui.fsDrag = null;
+    if (ui.fsDrag?.cancel === cancel) ui.fsDrag = null;
     removeEventListener("pointermove", move); removeEventListener("pointerup", done); removeEventListener("pointercancel", done); removeEventListener("blur", done);
   };
+  const cancel = () => done();
+  ui.fsDrag = {ws, r0, r1, cancel};
+  try { e.currentTarget.setPointerCapture?.(pointerId) } catch {}
+  document.body.classList.add(dragMode === "move" ? "fsscrub" : "fsedge");
+  if (moved) commit(w0, w1);
   addEventListener("pointermove", move); addEventListener("pointerup", done); addEventListener("pointercancel", done); addEventListener("blur", done);
 }
 function fsStripKey(e, ws, mode){  // ← → scrub or resize the selected time range; Shift: 4× step
@@ -3933,50 +3940,38 @@ function fsStripKey(e, ws, mode){  // ← → scrub or resize the selected time 
   if (!p) return;
   const acts = fsAsc(arr(p.activity).filter(x => x && typeof x === "object"));
   const b = fsRangeBounds(p, acts, Date.now() / 1000);
-  const r0 = b.r0, r1 = b.r1, total = Math.max(60, r1 - r0), w0 = b.effW0, w1 = b.effW1, dur0 = Math.max(1, w1 - w0);
-  const stripW = document.getElementById("fs-strip")?.getBoundingClientRect().width || 600;
-  const minSpan = Math.min(total, Math.max(60, Math.min(dur0, fsMinSpan(r0, r1, stripW))));
+  const total = Math.max(60, b.r1 - b.r0), stripW = document.getElementById("fs-strip")?.getBoundingClientRect().width || 600;
+  const minSpan = fsMinSpan(b.r0, b.r1, stripW, Math.max(1, b.w1 - b.effW0));
   const step = Math.max(60, total * (e.shiftKey ? 0.1 : 0.025)) * dir;
-  let nextW0 = w0, nextW1 = w1;
-  if (mode === "move") { nextW0 = Math.max(r0, Math.min(r1 - dur0, w0 + step)); nextW1 = nextW0 + dur0 }
-  else if (mode === "left") nextW0 = Math.max(r0, Math.min(w1 - minSpan, w0 + step));
-  else nextW1 = Math.max(w0 + minSpan, Math.min(r1, w1 + step));
-  if (!b.custom && Math.abs(nextW0 - w0) < 0.5 && Math.abs(nextW1 - w1) < 0.5) return;
-  const atNow = mode === "left" ? b.atNow : (r1 - nextW1 < 0.5);
-  ui.fsCardWin = null;
-  ui.fsRanges[ws] = {w0: nextW0, w1: atNow ? r1 : nextW1, atNow};
-  fsApplyRange(ws);
+  const [nextW0, nextW1] = fsStepRange(mode, step, b.r0, b.r1, b.effW0, b.w1, minSpan);
+  fsCommitRange(ws, b, mode, nextW0, nextW1);
 }
 function fsSwim(p, acts, all){  // the strip, the lanes and the cards over a workspace's log (acts oldest first)
   const data = fsSwimData(p, acts, all), {b, now, offs, timing, work} = data;
-  const {r0, r1, full, since, effW0, effW1, atNow} = b;
+  const {r0, r1, full, since} = b;
   const {nodes, pins, listW0, listW1} = fsSwimBody(p, acts, data);
   const runs = acts.filter(fsStart).length, working = timing?.working ?? fsLegacyWork(acts, since || r0, now);
-  const rangeText = `${fsClock(effW0)} to ${atNow ? "now" : fsClock(effW1)}`;
+  const br = h("div", {id: "fs-brush", class: "br", role: "slider", tabindex: "0", "aria-label": "Visible time range",
+    title: "Drag to move the visible time range; drag either edge to resize",
+    onpointerdown: e => fsStripDrag(e, p.name, "move"), onkeydown: e => fsStripKey(e, p.name, "move")});
+  const bl = h("span", {id: "fs-brush-l", class: "fsh l", role: "slider", tabindex: "0", "aria-label": "Start of visible time range",
+    title: "Drag or use ← → to resize the start edge",
+    onpointerdown: e => fsStripDrag(e, p.name, "left"), onkeydown: e => fsStripKey(e, p.name, "left")});
+  const bh = h("span", {id: "fs-brush-r", class: "fsh r", role: "slider", tabindex: "0", "aria-label": "End of visible time range",
+    title: "Drag or use ← → to resize the end edge",
+    onpointerdown: e => fsStripDrag(e, p.name, "right"), onkeydown: e => fsStripKey(e, p.name, "right")});
+  const strip = h("div", {id: "fs-strip", class: "fsstrip", role: "group", "aria-label": "Visible time range", onpointerdown: e => fsStripDrag(e, p.name, "track")},
+    h("div", {class: "fsstrip-tr", "aria-hidden": "true"},
+      ...work.map(s => h("span", {class: "on", style: fsBox(s.t0, s.t1, r0, r1)})),
+      ...offs.map(o => h("span", {class: "tk", style: `left:${fsPos(o.at, r0, r1)}%`}))),
+    br, bl, bh);
+  fsBrushSync(b, strip, br, bl, bh);
   return [h("section", {class: "fsx", "aria-label": "Timeline"},
     h("div", {class: "fswh"}, h("b", {}, timing ? `${dur(timing.elapsed)} observed` : full ? `${dur(now - r0)} in the last ${FS_KEPT} moves` : `${dur(now - r0)} in full send`),
       h("span", {class: "r", id: "fs-sum"}, `agents working ${dur(working)} · ${fsN(runs, "run")} · ${offs.length} off`)),
-    timing?.details,
-    h("div", {id: "fs-strip", class: "fsstrip", role: "group", "aria-label": "Visible time range", "data-ws": p.name, onpointerdown: e => fsStripDrag(e, p.name, "track")},
-      h("div", {class: "fsstrip-tr", "aria-hidden": "true"},
-        ...work.map(s => h("span", {class: "on", style: fsBox(s.t0, s.t1, r0, r1)})),
-        ...offs.map(o => h("span", {class: "tk", style: `left:${fsPos(o.at, r0, r1)}%`}))),
-      h("div", {id: "fs-brush", class: "br", role: "slider", tabindex: "0", "aria-label": "Visible time range",
-        "aria-valuemin": String(Math.round(r0)), "aria-valuemax": String(Math.round(r1)), "aria-valuenow": String(Math.round(effW0)), "aria-valuetext": rangeText,
-        "data-w0": String(effW0), "data-w1": String(effW1), "data-r0": String(r0), "data-r1": String(r1),
-        title: "Drag to move the visible time range; drag either edge to resize",
-        style: fsBrushStyle(effW0, effW1, r0, r1),
-        onpointerdown: e => fsStripDrag(e, p.name, "move"), onkeydown: e => fsStripKey(e, p.name, "move")},
-        h("span", {id: "fs-brush-l", class: "fsh l", role: "slider", tabindex: "0", "aria-label": "Start of visible time range",
-          "aria-valuemin": String(Math.round(r0)), "aria-valuemax": String(Math.round(effW1)), "aria-valuenow": String(Math.round(effW0)), "aria-valuetext": fsClock(effW0),
-          title: "Drag or use ← → to resize the start edge",
-          onpointerdown: e => fsStripDrag(e, p.name, "left"), onkeydown: e => fsStripKey(e, p.name, "left")}),
-        h("span", {id: "fs-brush-r", class: "fsh r", role: "slider", tabindex: "0", "aria-label": "End of visible time range",
-          "aria-valuemin": String(Math.round(effW0)), "aria-valuemax": String(Math.round(r1)), "aria-valuenow": String(Math.round(effW1)), "aria-valuetext": atNow ? "now" : fsClock(effW1),
-          title: "Drag or use ← → to resize the end edge",
-          onpointerdown: e => fsStripDrag(e, p.name, "right"), onkeydown: e => fsStripKey(e, p.name, "right")}))),
+    timing?.details, strip,
     h("div", {class: "fsstripc", "aria-hidden": "true"}, h("span", {}, fsClock(r0)), h("span", {}, "now")),
-    ...nodes),
+    h("div", {id: "fs-swim-body"}, ...nodes)),
     {pins, listW0, listW1}];
 }
 const FS_FWIN = [["1h", 3600], ["6h", 21600], ["24h", 86400]];
@@ -6244,6 +6239,7 @@ function renderMain(hasFullSend = fsPucks().length > 0){
   else if (!board.length) renderNone(main);  // one empty state for every view
   else if (liveList || ui.view === "list" || main.clientWidth < 560) renderList(main, liveList, board);
   else renderOverview(main, prevCells);
+  if (ui.fsDrag && (ui.view !== "fullsend" || ui.page || !ui.fsLogOpen || ui.fsSel !== ui.fsDrag.ws || !document.getElementById("fs-strip"))) ui.fsDrag.cancel();
   if (hasFullSend && !ui.page && shows("hex") && ui.view !== "fullsend" && main.scrollHeight > main.clientHeight) main.append(h("div", {class: "fsgap", "aria-hidden": "true"}));  // scrolled to the end, nothing stays under the Full send box
   main.scrollTop = keep;
   const newAcards = main.querySelector(".acards");
@@ -8162,7 +8158,7 @@ window.mc = {
       if (!t) ui.fsTwinOf[r.name] = {k: fsTwin(p), at: {[r.host]: !!r.full_send}};
       else if (t.at && fsTwin(p) === t.k) t.at[r.host] = !!r.full_send;
     }
-    if (!r.full_send && ui.fsSel === r.name) ui.fsSel = null;
+    if (!r.full_send) { delete ui.fsRanges[r.name]; if (ui.fsSel === r.name) ui.fsSel = null }
     relift(); render();
   },
   steward(r){
