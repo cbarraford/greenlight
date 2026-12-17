@@ -837,9 +837,10 @@ def _build_worktree_agents(path, mine, status_by_handle, osc_states, ext_list, b
                   **({"asking": ask} if ask else {}), **({"shells": True} if shells else {})}
             if s == "waiting" and p.get("menu_h"):
                 ag["menu_h"] = p["menu_h"]
-            if kind == "claude" and s in ("waiting", "done") and (
-                    said := ade_common.claude_turn(path, since_ms=ag["createdAt"], login=_claude_home(p.get("session")))[1]):
-                ag["said"] = said[-4000:]
+            if kind in ("claude", "agy", "codex") and s in ("waiting", "done"):
+                login = _claude_home(p.get("session")) if kind == "claude" else _agent_home(p.get("session"), kind)
+                if said := ade_common.agent_said(kind, path, since_ms=ag["createdAt"], login=login):
+                    ag["said"] = said[-4000:]
             ags.append(ag)
             seen_runs.setdefault(key, (s, at_ms, []))[2].append(ag)
             if s == "working":
@@ -1499,12 +1500,17 @@ def session_home(session, name):
     return None
 
 
-def _claude_home(session):
+def _agent_home(session, kind):
     """session_home for a reader of replies; "" (no transcript at all) when tmux didn't answer, so no other login speaks for it."""
     try:
-        return session_home(session, "claude")
+        return session_home(session, kind)
     except (RuntimeError, subprocess.TimeoutExpired):
         return ""
+
+
+def _claude_home(session):
+    """session_home for a reader of replies; "" (no transcript at all) when tmux didn't answer, so no other login speaks for it."""
+    return _agent_home(session, "claude")
 
 
 def _lsof_writers(lines):

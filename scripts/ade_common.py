@@ -676,6 +676,18 @@ def claude_transcripts(path, login=None):
     return [f for root in ([Path(login) / "projects"] if login else claude_projects()) for f in (root / folder).glob("*.jsonl")]
 
 
+def _scan_turn_file(f, st, kind, scanner):
+    key = (kind, str(f), st.st_mtime, st.st_size)
+    if key not in _TURNS:
+        with f.open("rb") as fh:
+            fh.seek(max(0, st.st_size - TURN_TAIL))
+            lines = fh.read().split(b"\n")[1 if st.st_size > TURN_TAIL else 0:]  # a line cut by the seek is dropped
+        if len(_TURNS) >= 128:
+            _TURNS.clear()
+        _TURNS[key] = scanner(x.decode("utf-8", "replace") for x in lines if x.strip())
+    return _TURNS[key]
+
+
 def claude_turn(path, since_ms=None, login=None):
     """claude_scan of the newest Claude transcript of a session in path: (pending AskUserQuestion block, last reply).
     since_ms: one written before then is another session's (the pane's own has said nothing yet). login: the directory of the
@@ -685,16 +697,139 @@ def claude_turn(path, since_ms=None, login=None):
         st = f.stat()
         if since_ms and st.st_mtime * 1000 < since_ms:
             return None, ""
-        key = (str(f), st.st_mtime, st.st_size)
-        if key not in _TURNS:
-            with f.open("rb") as fh:
-                fh.seek(max(0, st.st_size - TURN_TAIL))
-                lines = fh.read().split(b"\n")[1 if st.st_size > TURN_TAIL else 0:]  # a line cut by the seek is dropped
-            _TURNS.clear()  # ponytail: one entry per process is enough for a listing; keyed by stat, so never stale
-            _TURNS[key] = claude_scan(x.decode("utf-8", "replace") for x in lines if x.strip())
-        return _TURNS[key]
+        return _scan_turn_file(f, st, "claude", claude_scan)
     except (OSError, ValueError):  # no transcript (max of nothing), or it went away
         return None, ""
+
+
+def agy_scan(lines):
+    """The last assistant reply in Antigravity transcript.jsonl lines. A USER_INPUT resets it for the new turn."""
+    said = ""
+    for line in lines:
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(d, dict):
+            continue
+        kind = d.get("type")
+        if kind == "USER_INPUT":
+            said = ""
+        elif kind == "PLANNER_RESPONSE" and (text := str(d.get("content") or "").strip()):
+            said = text
+    return said
+
+
+def codex_scan(lines):
+    """The last assistant reply in Codex rollout JSONL lines. A user turn resets it so an earlier reply is never reused."""
+    said = ""
+    for line in lines:
+        try:
+            d = json.loads(line)
+            p = (d.get("payload") or {}) if isinstance(d, dict) else {}
+        except (ValueError, AttributeError):
+            continue
+        if not isinstance(p, dict):
+            continue
+        ptype = p.get("type")
+        if ptype == "user_message":
+            said = ""
+        elif ptype == "agent_message" and (msg := str(p.get("message") or "").strip()):
+            said = msg
+        elif ptype == "message" and p.get("role") in ("user", "assistant"):
+            parts = [t for b in (p.get("content") or []) if isinstance(b, dict)
+                     and (t := str(b.get("text") or "").strip()) and not t.startswith("<")]
+            if parts:
+                said = "" if p["role"] == "user" else "\n\n".join(parts)
+    return said
+
+
+def agy_turn(path, since_ms=None):
+    """The latest assistant reply from Antigravity's newest transcript.jsonl for `path`, scoped to `since_ms`."""
+    import agent_sessions  # noqa: PLC0415 - imports greenlight, which imports this module
+
+    root = Path(os.environ.get("AGY_HOME") or Path.home() / ".gemini/antigravity-cli")
+    db_path = root / "conversation_summaries.db"
+    try:
+        if not path or not db_path.is_file():
+            return ""
+    except OSError:
+        return ""
+    uri_map = agent_sessions._agy_uri_map({path})
+    best = None
+    for sid, keys, _ in agent_sessions._load_agy_rows(db_path):
+        if not any(k in uri_map for k in keys):
+            continue
+        tr = root / "brain" / sid / ".system_generated" / "logs" / "transcript.jsonl"
+        try:
+            st = tr.stat()
+        except OSError:
+            continue
+        if st.st_size <= 0 or (since_ms and st.st_mtime * 1000 < since_ms):
+            continue
+        if best is None or st.st_mtime > best[0]:
+            best = (st.st_mtime, tr, st)
+    if not best:
+        return ""
+    try:
+        return _scan_turn_file(best[1], best[2], "agy", agy_scan)
+    except OSError:
+        return ""
+
+
+def _iter_codex_rollouts(roots, cutoff):
+    import agent_sessions  # noqa: PLC0415 - imports greenlight, which imports this module
+
+    for root in roots:
+        for day_dir in agent_sessions._codex_day_dirs(root, cutoff, prune=False):
+            try:
+                entries = list(os.scandir(day_dir))
+            except OSError:
+                continue
+            for ent in entries:
+                if ent.name.startswith("rollout-") and ent.name.endswith(".jsonl") and ent.is_file():
+                    yield ent
+
+
+def codex_turn(path, since_ms=None, login=None):
+    """The latest assistant reply from Codex's newest rollout for `path`, scoped to `since_ms` and `login`."""
+    if not path or login == "":
+        return ""
+    import agent_sessions  # noqa: PLC0415 - imports greenlight, which imports this module
+    import subscriptions  # noqa: PLC0415 - imports greenlight, which imports this module
+
+    roots = [Path(login) / "sessions"] if login else subscriptions.transcripts("codex")
+    cutoff = max(0.0, since_ms / 1000.0 - 1.0) if since_ms else (time.time() - 30 * 86400)
+    want = agent_sessions._path_alias_map({path})
+    best = None
+    for ent in _iter_codex_rollouts(roots, cutoff):
+        try:
+            st = ent.stat()
+        except OSError:
+            continue
+        if st.st_size <= 0 or (since_ms and st.st_mtime * 1000 < since_ms) or (best and st.st_mtime <= best[0]):
+            continue
+        ep = Path(ent.path)
+        cwd, real_cwd, _ = agent_sessions._codex_rollout_head(ep, st.st_ino, st.st_size)
+        if cwd in want or (real_cwd and real_cwd in want):
+            best = (st.st_mtime, ep, st)
+    if not best:
+        return ""
+    try:
+        return _scan_turn_file(best[1], best[2], "codex", codex_scan)
+    except OSError:
+        return ""
+
+
+def agent_said(kind, path, since_ms=None, login=None):
+    """Latest assistant reply from the transcript for Claude, Antigravity, or Codex, scoped to `since_ms`."""
+    if kind == "claude":
+        return claude_turn(path, since_ms=since_ms, login=login)[1]
+    if kind == "agy":
+        return agy_turn(path, since_ms=since_ms)
+    if kind == "codex":
+        return codex_turn(path, since_ms=since_ms, login=login)
+    return ""
 
 
 SAID_H_TAIL = 2000  # chars of a reply its hash covers: under every copy's cut (the scan row keeps 3000, the live listing 4000)

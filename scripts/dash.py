@@ -3130,10 +3130,100 @@ def _codex_labels(opts, qs, tail):
     return ade_common.clean_prompt_str(question), labels, details
 
 
+_PANE_BOX_RULE_RE = re.compile(r"^\s*[│┃╭╮╰╯─━═╌┄┈]{3,}\s*$")
+_PANE_FOOTER_RE = re.compile(
+    r"^\s*(?:⏵⏵\s+|(?:esc|enter|tab|ctrl\+\w|shift\+tab)\s+(?:to\s+|for\s+)|\?\s+for\s+shortcuts\b|.*\(shift\+tab to cycle\)\s*$)",
+    re.I,
+)
+_PANE_COMPOSER_RE = re.compile(r"^\s*[❯›>](?:\s+(.*))?$")
+_PANE_TOOL_RE = re.compile(
+    r"^\s*(?:[⎿└├]|[•●⏺]\s+(?:Edited|Updated|Created|Deleted|Wrote|Executed|Searched|Listed|Viewed|Ran|Running|Read|Explored|Called)\b|[●⏺]\s+\w+\()"
+)
+_PANE_USER_RE = re.compile(r"^(?:\s*[❯›](?:\s|$)|>\s+\S)")
+_PANE_ASSISTANT_MARK_RE = re.compile(r"^([⏺•])\s+(\S.*)")
+
+
+def _pane_chrome_line(raw):
+    s = raw.strip()
+    if not s:
+        return True
+    return bool(
+        _PANE_BOX_RULE_RE.fullmatch(s)
+        or ade_common.STATUS_BAR_RE.match(raw)
+        or ade_common.CODEX_STATUS_RE.search(s)
+        or ade_common.CODEX_HINT_RE.match(raw)
+        or ade_common.TIP_RE.match(raw)
+        or _PANE_FOOTER_RE.match(raw)
+        or ade_common.PLACEHOLDER_RE.fullmatch(s)
+    )
+
+
+def _pane_composer_line(raw):
+    inner = ade_common.BOX_RE.sub("", raw.strip()).strip()
+    m = _PANE_COMPOSER_RE.fullmatch(inner)
+    if not m:
+        return False
+    body = (m[1] or "").strip()
+    return not body or bool(ade_common.PLACEHOLDER_RE.fullmatch(body))
+
+
+def _pane_turn_boundary(raw):
+    return bool(
+        _PANE_USER_RE.match(raw)
+        or ade_common.OUTPUT_RE.match(raw)
+        or ade_common.BUSY_TAIL_RE.match(raw)
+        or _PANE_TOOL_RE.match(raw)
+        or (_pane_chrome_line(raw) and raw.strip())
+    )
+
+
+def _strip_pane_picker(rows, end):
+    """If the trimmed tail ends with a live numbered picker (with a cursor glyph), strip its option rows."""
+    i = end
+    has_cursor = False
+    while i > 0 and (not rows[i - 1].strip() or ade_common.OPTION_RE.match(rows[i - 1])):
+        if ade_common.MENU_ITEM_RE.search(rows[i - 1]):
+            has_cursor = True
+        i -= 1
+    return i if has_cursor else end
+
+
 def _pane_question(tail):
-    """Plain TUI questions without an ADE message or a known permission header."""
-    return next((ade_common.clean_prompt_str(x) for raw in reversed(tail) if (x := ade_common.plain(str(raw)).strip()).endswith(
-        ("?", "(y/n)", "[y/N]", "[Y/n]"))), "")
+    """Plain TUI questions without an ADE message or a known permission header: the full last assistant block,
+    stripped of bottom prompt chrome and bounded above by earlier turns or tool output."""
+    rows = [ade_common.plain(str(raw)).rstrip() for raw in tail]
+    end = len(rows)
+    while end > 0 and (_pane_chrome_line(rows[end - 1]) or _pane_composer_line(rows[end - 1])):
+        end -= 1
+    end = _strip_pane_picker(rows, end)
+    while end > 0 and _pane_chrome_line(rows[end - 1]):
+        end -= 1
+    block: list[str] = []
+    for i in range(end - 1, -1, -1):
+        raw = rows[i]
+        if _pane_turn_boundary(raw):
+            break
+        if m := _PANE_ASSISTANT_MARK_RE.match(raw):
+            block.append(m[2])
+            if m[1] == "⏺" or i == 0 or not _PANE_ASSISTANT_MARK_RE.match(rows[i - 1]):
+                break
+            continue
+        block.append(raw)
+    block.reverse()
+    while block and not block[0].strip():
+        block.pop(0)
+    while block and not block[-1].strip():
+        block.pop()
+    if not any(x.strip().endswith(("?", "(y/n)", "[y/N]", "[Y/n]")) for x in block):
+        return ""
+    cleaned: list[str] = []
+    for line in block:
+        if not line.strip():
+            if cleaned and cleaned[-1] != "":
+                cleaned.append("")
+        elif s := ade_common.clean_prompt_str(line):
+            cleaned.append(s)
+    return "\n".join(cleaned).strip()
 
 
 def _picker_closed(h):
