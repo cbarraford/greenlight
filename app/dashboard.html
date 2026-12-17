@@ -4883,8 +4883,9 @@ function pageBar(p){
         onclick: () => { pg.goal = pg.goal ? null : {draft: pageGoal(p), saving: false}; render(); if (pg.goal) document.getElementById("wp-goaltext")?.focus() }}, icon("edit", 13), "Edit goal"),
       tog("wp-steward", p.steward, "flag", "Steward", open ? (p.steward ? "Turn off steward mode" : "Watch this MR to merge") : "Steward watches an open MR to merge",
         () => post({cmd: "steward", op: p.steward ? "off" : "on", name: p.name}), !open && !p.steward),
-      tog("wp-fullsend", fsOn(p), "bolt", fsOn(p) ? "In full send" : "Full send", fsOn(p) ? "Return to the board: you drive it again" : "Full send: hand it to Chief to drive to merge",
-        () => fullSend([p.name], !fsOn(p), [p])),
+      tog("wp-fullsend", fsOn(p), "bolt", fsOn(p) ? "In full send" : "Full send",
+        fsOn(p) ? "Return to the board: you drive it again" : (mr.state === "merged" || mr.state === "closed" ? `MR is already ${mr.state}` : p.step === "done" ? "Workspace is already done" : "Full send: hand it to Chief to drive to merge"),
+        () => fullSend([p.name], !fsOn(p), [p]), (mr.state === "merged" || mr.state === "closed" || p.step === "done") && !fsOn(p)),
       p.auto_parked ? tog("wp-park", true, "pause", "Parked automatically", `${p.action || "It waits"}. It comes back on its own.`, null, true)
         : tog("wp-park", parked, "pause", parked ? "Parked" : "Park", parked ? "Unpark: greenlight works on it again" : "Park: greenlight leaves it alone, and it's hidden", () => park([p.name], !parked)),
       tog("wp-hold", held, "lock", held ? "Held" : "Hold", held ? "Release the hold: greenlight may merge it" : "Hold: greenlight never merges it",

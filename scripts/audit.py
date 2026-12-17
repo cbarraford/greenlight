@@ -2243,6 +2243,8 @@ def _preflight_push_gate(path, row, mr):
         raise RuntimeError("cannot identify the commit to push")
     scoped = bool(row.get("project") and row.get("forge") and mr.get("iid") and mr.get("target_branch"))
     refs = forge_refs(row["project"], mr["iid"], row["forge"]) if scoped else None
+    if scoped and refs and getattr(refs, "closed", False):
+        raise RuntimeError("MR/PR is already merged or closed; don't push to it")
     if scoped and (not refs or refs[0] != mr.get("sha") or refs[1] != mr["target_branch"] or not refs[2]
                    or (git(path, "rev-parse", f"origin/{mr['target_branch']}") or "").strip() != refs[2]):
         raise RuntimeError("scanned MR head or local target ref is stale; rescan and fetch before the push audit")
@@ -2492,6 +2494,8 @@ def _load_post_context(path, comments, kind):
                 raise RuntimeError("reply needs an unresolved live thread_id; fetch the discussion and rescan")
             cm["thread"] = threads[tid]  # never trust caller-supplied thread text for NoBrushOff
     refs = forge_refs(row["project"], mr["iid"], row["forge"])
+    if refs and getattr(refs, "closed", False):
+        raise RuntimeError("MR/PR is already merged or closed; don't post to it")
     receipt = cached(path, mr["sha"], action="push") if kind == "reply" else None
     pushed = (receipt and receipt.get("project") == row["project"] and receipt.get("iid") == mr["iid"]
               and receipt.get("target") == mr["target_branch"] and receipt.get("source") == mr.get("source_branch")
@@ -2597,8 +2601,25 @@ def _review_subject(path, target):
     return None
 
 
+def _review_mr_closed(root):
+    """Return a reason string when `root` is on a branch whose scanned MR/PR is already merged or closed, else None."""
+    row = row_for(str(root))
+    mr = (row or {}).get("mr") or {}
+    if not row or not mr.get("iid"):
+        return None
+    branch = (git(str(root), "branch", "--show-current") or "").strip()
+    if branch and row.get("branch") and branch != row["branch"]:
+        return None
+    if _mr_closed(mr):
+        return f"MR/PR {mr.get('ref') or mr['iid']} is already {mr.get('state') or 'closed'}"
+    return None
+
+
 def _cmd_review(path, requested_target, det_only):
     root = Path(path or ".").resolve()
+    if closed_why := _review_mr_closed(root):
+        print(f"AUDIT ERROR {closed_why}; skip review")
+        return 4
     errs = []
     if (root / "scripts" / "check_safety.py").is_file():
         for label, cmd in (

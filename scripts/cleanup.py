@@ -433,6 +433,39 @@ def idle_since_ms(wt):
 
 
 TRANSCRIPTS = ("claude", "codex", "agy")  # agents whose sessions last_turn_ms can read
+_DISCARDABLE_UNTRACKED = frozenset({
+    ".ruff_cache", ".mypy_cache", ".pytest_cache", "__pycache__",
+    "coverage.xml", ".coverage", "playwright-report", "test-results",
+})
+
+
+def _has_real_dirty(path, *, merged=False):
+    """True when `path` has uncommitted/untracked changes worth keeping. On a merged worktree, untracked tool caches alone don't block cleanup."""
+    raw = git(path, "status", "--porcelain", "--untracked-files=normal")
+    if not raw:
+        return False
+    if not merged:
+        return True
+    for line in raw.splitlines():
+        if not line.startswith("?? "):
+            return True
+        top = line[3:].strip().strip('"').split("/", 1)[0]
+        if top not in _DISCARDABLE_UNTRACKED and not top.startswith(".coverage."):
+            return True
+    return False
+
+
+def _stale_pre_merge_prompt(wt, merged_ms):
+    """True when a merged worktree's waiting prompt is from a transcript turn that predates the merge."""
+    if not merged_ms:
+        return False
+    ags = [a for a in wt.get("agents") or [] if not a.get("external")]
+    if not ags or any(a.get("agentType") not in TRANSCRIPTS for a in ags):
+        return False
+    if any((a.get("stateStartedAt") or 0) > merged_ms for a in ags):
+        return False
+    last = last_turn_ms(wt["path"])
+    return last is not None and last <= merged_ms
 
 
 def _waiting_prompt(wt):
@@ -611,14 +644,16 @@ def evaluate(wt, repo, busy):
             return "keep", f"no MR/PR, tip in {repo.base} but never pushed and idle only {idle_h:.0f}h (fresh branch?)"
         reason = f"no MR/PR, branch merged into {repo.base}"
 
-    if git(path, "status", "--porcelain", "--untracked-files=normal"):
+    is_merged = bool(mrs and mrs[0]["state"] == "merged")
+    merged_at = mrs[0].get("merged_at") if is_merged else None
+    if _has_real_dirty(path, merged=is_merged):
         return "skip", f"{reason}, but has uncommitted/untracked changes"
-    if _waiting_prompt(wt):
+    if _waiting_prompt(wt) and not _stale_pre_merge_prompt(wt, merged_at):
         return "skip", f"{reason}, but its agent is stopped on a prompt waiting for you"  # quiet, so the busy check misses it
     if any(a.get("shells") for a in wt.get("agents") or []):  # ade_basement: its turn ended, its background shells run on
         return "skip", f"{reason}, but its agent is waiting on its background shells"  # quiet too
-    wt["merged_at"] = mrs[0].get("merged_at") if mrs and mrs[0]["state"] == "merged" else None
-    wt["verify_key"] = f"{repo.project}#{mrs[0]['iid']}" if mrs and mrs[0]["state"] == "merged" else None  # its receipt goes with it
+    wt["merged_at"] = merged_at
+    wt["verify_key"] = f"{repo.project}#{mrs[0]['iid']}" if is_merged else None  # its receipt goes with it
     # merged, an unsent draft keeps it only as long as in_use does (its session wrote in the last ACTIVE_MINUTES, or a
     # shell printed): after that the text goes with it, and the reason says so
     draft = _unsent_draft(wt)
@@ -746,7 +781,7 @@ def still_busy(r):
     live = [w for w in dedupe(orca("worktree", "list", "--limit", "10000").get("worktrees") or [])
             if os.path.normpath(w["path"]) == os.path.normpath(r["path"])]
     wt["agents"] = live[0].get("agents") if live else None  # its agents, live: a prompt or a draft may have come since the scan
-    if _waiting_prompt(wt):
+    if _waiting_prompt(wt) and not _stale_pre_merge_prompt(wt, r.get("merged_at")):
         return True
     draft = _unsent_draft(wt)
     if draft and not r.get("merged_at"):
@@ -771,6 +806,22 @@ def goal_met_still_candidate(r):
 CHIEF_KEY = "@cleanup"
 
 
+def _skip_detail(r):
+    """Short git delta summary for a skipped workspace in ask_chief, or '' when unavailable."""
+    path = r.get("path")
+    if not path or not os.path.isdir(path):
+        return ""
+    reason = r.get("reason") or ""
+    if "local commits" in reason:
+        subj = git(path, "log", "-1", "--no-show-signature", "--format=%h %s", check=False)
+        return f" (HEAD: {subj[:80]})" if subj else ""
+    if "uncommitted/untracked" in reason:
+        raw = git(path, "status", "--porcelain", "--untracked-files=normal", check=False)
+        n = len([ln for ln in raw.splitlines() if ln.strip()]) if raw else 0
+        return f" ({n} file{'s' if n != 1 else ''})" if n else ""
+    return ""
+
+
 def ask_chief(rows):
     """Finished workspaces apply couldn't clear go to Chief as one question, each with its reason; the question closes once
     none is left. A failed lookup, an agent mid-turn or one waiting on its background shells isn't asked about: the next tick retries it. Re-asked at most daily (greenlight.ping)."""
@@ -779,7 +830,7 @@ def ask_chief(rows):
     with contextlib.redirect_stdout(sys.stderr):  # ping prints; `apply --json` owns stdout
         if left:
             greenlight.ping("Finished workspaces cleanup.py won't delete on its own (something could be lost):\n"
-                            + "\n".join(f"- {r['name']}: {r['reason']}" for r in left)
+                            + "\n".join(f"- {r['name']}: {r['reason']}{_skip_detail(r)}" for r in left)
                             + "\nDelete them by hand once you've checked, or tell me what to keep.",
                             key=CHIEF_KEY, ws=[r["name"] for r in left], kind="cleanup")
         elif CHIEF_KEY in greenlight.pinged():
@@ -881,7 +932,7 @@ def main():
                     cur_tip = git(r["path"], "rev-parse", "HEAD")
                     if r.get("tip") and cur_tip and cur_tip != r["tip"]:
                         raise RuntimeError("HEAD changed since scan")
-                    if git(r["path"], "status", "--porcelain", "--untracked-files=normal"):
+                    if _has_real_dirty(r["path"], merged=bool(r.get("merged_at"))):
                         raise RuntimeError("uncommitted/untracked changes appeared since scan")
                     if still_busy(r):
                         raise RuntimeError("terminal became active since scan")

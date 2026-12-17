@@ -369,6 +369,8 @@ def tree_merge(path, automatic=False):
         import campaigns  # noqa: PLC0415
         if camp_hold := campaigns.active_hold(path, original["rows"]):
             return {"error": f"campaign hold: {camp_hold['hold']}"}
+        if (r.get("agent") or {}).get("state") == "working":
+            return {"error": "an agent is actively working in this workspace; wait for it to finish before merging"}
     mr_identity = (r.get("id"), r.get("forge"), r.get("project"), r["mr"].get("iid"), r["mr"].get("sha"))
     if drift_err := audit.check_merge_drift(r.get("forge"), r.get("project"), r["mr"].get("iid"),
                                             r["mr"].get("target_branch") or "", r["mr"].get("sha") or ""):
@@ -392,6 +394,9 @@ def tree_merge(path, automatic=False):
         pin = "--match-head-commit" if manual[0] == "gh" else "--sha"
         guarded = manual if manual[-2:] == [pin, r["mr"]["sha"]] else manual + [pin, r["mr"]["sha"]]
     greenlight.run(guarded, timeout=90)
+    with contextlib.suppress(Exception):
+        import orchestrate  # noqa: PLC0415
+        orchestrate._stop_merged_agents([r | {"_merged_now": True}], force_attached=True)
     import campaigns  # noqa: PLC0415
     with contextlib.suppress(Exception):
         campaigns.record_merged_path(path)
@@ -2593,6 +2598,9 @@ def _prepare_run(name, prompt, worktree_id, kind, saved, unattended):
             return {"error": err}
         if generation:  # a fix that may publish asks the unanswered question first, whatever the last agent's state
             prompt += orchestrate._lost_question(row, any_state=True)
+    mr_state = str(((row or {}).get("mr") or {}).get("state") or "").strip().lower()
+    if mr_state in ("merged", "closed") and kind != "recovery":
+        return {"error": f"MR is already {mr_state}; discard or branch off local work before launching another agent"}
     return {"w": w, "row": row, "prompt": prompt, "push_rule": push_rule, "generation": generation}
 
 

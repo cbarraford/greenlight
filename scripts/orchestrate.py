@@ -3541,6 +3541,8 @@ def _act_cmd(r, name, a, key, ref, snapshot, peers):
     ok, out = run_cmd(cmd)
     if ok and _is_merge_cmd(a["cmd"]):
         r["_merged_now"] = True
+        with contextlib.suppress(Exception):
+            _stop_merged_agents([r], force_attached=True)
         if r.get("path"):
             import campaigns  # noqa: PLC0415
             with contextlib.suppress(Exception):
@@ -4582,8 +4584,8 @@ def phase_tasks(peers, rows, workspace=None):
         return {"ok": False, "error": str(e)[:200]}
 
 
-def _stop_merged_agents(rows):
-    """Interrupt detached Greenlight-launched agents started before their PR merged so they don't make orphaned post-merge commits."""
+def _stop_merged_agents(rows, *, force_attached=False):
+    """Interrupt Greenlight-launched agents started before their PR merged so they don't make orphaned post-merge commits."""
     import ade  # noqa: PLC0415
     import ade_basement  # noqa: PLC0415
     import cleanup  # noqa: PLC0415
@@ -4596,19 +4598,22 @@ def _stop_merged_agents(rows):
         if not greenlight.is_local(r):
             continue
         mr = r.get("mr") or {}
-        if mr.get("state") != "merged":
+        merged_now = bool(r.get("_merged_now"))
+        if mr.get("state") != "merged" and not merged_now:
             continue
         ag = r.get("agent") or {}
         pane_key = ag.get("pane_key") or ""
         handle = pane_key.removeprefix("basement:") if pane_key.startswith("basement:") else ag.get("terminal")
         created = ag.get("created")
         merged_ms = cleanup._ms(mr.get("merged_at"))
-        if ag.get("state") not in ("working", "waiting") or not handle or not created or not merged_ms or created >= merged_ms:
+        if ag.get("state") not in ("working", "waiting") or not handle:
+            continue
+        if not merged_now and (not created or not merged_ms or created >= merged_ms):
             continue
         try:
             info = ade_basement.tmux("display-message", "-p", "-t", handle, "#{session_name}\t#{session_attached}").strip()
             sess, attached = (info.split("\t", 1) + [""])[:2]
-            if not session_reaper.LAUNCHED_SESSION_RE.fullmatch(sess) or attached != "0":
+            if not session_reaper.LAUNCHED_SESSION_RE.fullmatch(sess) or (attached != "0" and not force_attached):
                 continue
             ade_basement.tmux("send-keys", "-t", handle, "Escape")
             if ag.get("state") == "working" and ag.get("type") == "agy":
@@ -4676,7 +4681,9 @@ def tick(workspace=None, generation=None):
     merged_now = any(r.get("_merged_now") for r in rows)
     _wake_after_microtick(workspace, merged_now, rows, peers, acts, cards)
     code = 0
-    if not workspace or merged_now or (any(r["next"]["owner"] == "done" for r in rows) and not cleanup_ran_lately()):
+    if (not workspace or merged_now
+            or (any(r["next"]["owner"] == "done" or (r.get("mr") or {}).get("state") == "merged" for r in rows)
+                and not cleanup_ran_lately())):
         code, text = script("cleanup.py", "apply")
         out["phases"]["cleanup"] = {"ok": code == 0, "out": text[-1500:]}
     if merged_now:

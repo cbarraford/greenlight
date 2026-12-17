@@ -1,0 +1,157 @@
+"""Tests for merged-workspace prevention and recovery fixes."""
+
+import json
+import os
+import sys
+import tempfile
+from pathlib import Path
+from unittest import mock
+
+import pytest
+
+os.environ.setdefault("GREENLIGHT_HOME", tempfile.mkdtemp(prefix="gl-merged-wedge-"))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+
+import ade  # noqa: E402
+import ade_basement  # noqa: E402
+import agent_hook  # noqa: E402
+import asks  # noqa: E402
+import audit  # noqa: E402
+import cleanup  # noqa: E402
+import dash  # noqa: E402
+import fullsend  # noqa: E402
+import greenlight  # noqa: E402
+import orchestrate  # noqa: E402
+
+
+def test_audit_preflight_push_rejects_closed_refs(monkeypatch):
+    row = {"project": "org/repo", "forge": "github", "branch": "feat", "goal": "fix bug"}
+    mr = {"iid": 42, "sha": "aaa111", "target_branch": "main", "source_branch": "feat"}
+    closed_refs = audit._ForgeRefs("aaa111", "main", "bbb222", closed=True)
+    monkeypatch.setattr(audit, "git", lambda _p, *args: "" if args[0] == "status" else "aaa111" if args[1] == "HEAD" else "bbb222")
+    monkeypatch.setattr(audit, "forge_refs", lambda *_a: closed_refs)
+    with pytest.raises(RuntimeError, match="already merged or closed"):
+        audit._preflight_push_gate("/tmp/wt", row, mr)
+
+
+def test_audit_post_context_rejects_closed_refs(monkeypatch):
+    row = {"project": "org/repo", "forge": "github", "mr": {"iid": 42, "sha": "aaa111", "target_branch": "main"}}
+    closed_refs = audit._ForgeRefs("aaa111", "main", "bbb222", closed=True)
+    monkeypatch.setattr(audit, "row_for", lambda _p: row)
+    monkeypatch.setattr(audit, "forge_refs", lambda *_a: closed_refs)
+    with pytest.raises(RuntimeError, match="already merged or closed"):
+        audit._load_post_context("/tmp/wt", [{"body": "hi"}], "review")
+
+
+def test_audit_cmd_review_skips_when_mr_merged(monkeypatch, capsys):
+    row = {"project": "org/repo", "forge": "github", "branch": "feat", "mr": {"iid": 42, "ref": "#42", "state": "merged"}}
+    monkeypatch.setattr(audit, "row_for", lambda _p: row)
+    monkeypatch.setattr(audit, "git", lambda _p, *_a: "feat")
+    rc = audit._cmd_review("/tmp/wt", "main", det_only=True)
+    assert rc == 4
+    assert "already merged" in capsys.readouterr().out
+
+
+def test_fullsend_integrate_rejects_closed_refs(monkeypatch):
+    row = {
+        "project": "org/repo", "forge": "github", "card": "c1",
+        "mr": {"iid": 42, "sha": "aaa111", "target_branch": "main", "source_branch": "feat", "conflicts": True},
+    }
+    closed_refs = audit._ForgeRefs("aaa111", "main", "bbb222", closed=True)
+    monkeypatch.setattr(audit, "row_for", lambda _p: row)
+    monkeypatch.setattr(audit, "unread_row", lambda _r: False)
+    monkeypatch.setattr(audit, "source_is_origin", lambda *_a: True)
+    monkeypatch.setattr(audit, "forge_refs", lambda *_a: closed_refs)
+    monkeypatch.setattr(fullsend, "generation", lambda _r: "g1")
+    monkeypatch.setattr(fullsend, "conflict_history", lambda *_a: {"attempts": 3})
+    monkeypatch.setattr(fullsend, "conflict_target", lambda _r: "bbb222")
+    monkeypatch.setattr(fullsend, "_integration_method", lambda _r: "merge")
+    monkeypatch.setattr(orchestrate, "may_push", lambda _r: True)
+    with pytest.raises(ValueError, match="Source or target changed"):
+        fullsend.integrate(expected="g1", head="aaa111")
+
+
+def test_stop_merged_agents_handles_merged_now_and_force_attached(monkeypatch):
+    sent = []
+    monkeypatch.setattr(ade, "is_native", lambda: True)
+    monkeypatch.setattr(greenlight, "is_local", lambda _r: True)
+    monkeypatch.setattr(orchestrate, "log", lambda _e: None)
+
+    def fake_tmux(*args):
+        if args[0] == "display-message":
+            return "mc-12345678\t1"  # attached session
+        sent.append(args)
+        return ""
+
+    monkeypatch.setattr(ade_basement, "tmux", fake_tmux)
+    row = {
+        "name": "ws1",
+        "_merged_now": True,
+        "mr": {"state": "opened", "ref": "#741"},
+        "agent": {"state": "working", "type": "agy", "pane_key": "basement:%9"},
+    }
+    assert orchestrate._stop_merged_agents([row], force_attached=False) == []
+    assert orchestrate._stop_merged_agents([row], force_attached=True) == ["ws1"]
+    assert ("send-keys", "-t", "%9", "Escape") in sent
+    assert ("send-keys", "-t", "%9", "C-c") in sent
+
+
+def test_prepare_run_refuses_merged_mr(monkeypatch):
+    w = {"worktreeId": "w1", "displayName": "ws1", "path": "/tmp/ws1", "branch": "feat", "agents": []}
+    monkeypatch.setattr(dash, "live_agents", lambda: {"/tmp/ws1": (w, None)})
+    monkeypatch.setattr(dash, "_active_pane_error", lambda *_a: "")
+    monkeypatch.setattr(dash, "_scanned_row_for", lambda **_k: {"mr": {"state": "merged"}})
+    res = dash._prepare_run("ws1", "fix it", "w1", "", False, False)
+    assert "already merged" in res["error"]
+
+
+def test_asks_still_current_rejects_merged_mr(monkeypatch):
+    monkeypatch.setattr(dash, "_scanned_row_for", lambda **_k: {
+        "id": "w1", "branch": "feat", "goal": "g", "mr": {"state": "merged", "sha": "aaa"}, "next": {"step": "done"},
+    })
+    row = {"id": "w1", "branch": "feat", "goal": "g", "mr": {"state": "opened", "sha": "aaa"}, "next": {"step": "reviewed"}}
+    with pytest.raises(asks.StaleAnswer, match="already merged"):
+        asks._still_current(row)
+
+
+def test_agent_hooks_skip_when_workspace_merged(tmp_path, monkeypatch):
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    (wt / "scripts").mkdir()
+    (wt / "scripts" / "check_safety.py").write_text("# ok\n")
+    home = tmp_path / "gl"
+    home.mkdir()
+    (home / "last.json").write_text(json.dumps({"rows": [{"path": str(wt), "mr": {"state": "merged"}}]}))
+    monkeypatch.setenv("GREENLIGHT_HOME", str(home))
+    assert agent_hook._workspace_is_merged(wt) is True
+    assert agent_hook.handle_agy_stop({"cwd": str(wt)}, root=wt) == {}
+    assert agent_hook.handle_claude_stop_ask({"cwd": str(wt), "last_assistant_message": "Should I push?"}) == {}
+
+
+def test_agent_overlay_short_circuits_on_done_done():
+    ws = {
+        "id": "w1",
+        "next": {"step": "done", "owner": "done", "action": "MR merged: cleanup.py removes it"},
+        "agent": {"state": "done", "said": "Should I open a follow-up PR?"},
+    }
+    greenlight.agent_overlay(ws, {})
+    assert ws["next"]["owner"] == "done"
+    assert ws["next"]["step"] == "done"
+
+
+def test_cleanup_discardable_untracked_and_stale_pre_merge_prompt(monkeypatch):
+    with mock.patch.object(cleanup, "git", return_value="?? .ruff_cache/\n?? .pytest_cache/\n?? coverage.xml\n"):
+        assert cleanup._has_real_dirty("/tmp/wt", merged=True) is False
+        assert cleanup._has_real_dirty("/tmp/wt", merged=False) is True
+    with mock.patch.object(cleanup, "git", return_value="?? .ruff_cache/\n M scripts/foo.py\n"):
+        assert cleanup._has_real_dirty("/tmp/wt", merged=True) is True
+    with mock.patch.object(cleanup, "git", return_value="?? scratch.txt\n"):
+        assert cleanup._has_real_dirty("/tmp/wt", merged=True) is True
+
+    wt = {"path": "/tmp/wt", "agents": [{"agentType": "agy", "state": "waiting", "asking": True, "stateStartedAt": 1000.0}]}
+    with mock.patch.object(cleanup, "last_turn_ms", return_value=1000.0):
+        assert cleanup._stale_pre_merge_prompt(wt, 2000.0) is True
+        assert cleanup._stale_pre_merge_prompt(wt, 500.0) is False
+    wt_new_prompt = {"path": "/tmp/wt", "agents": [{"agentType": "agy", "state": "waiting", "asking": True, "stateStartedAt": 2500.0}]}
+    with mock.patch.object(cleanup, "last_turn_ms", return_value=1000.0):
+        assert cleanup._stale_pre_merge_prompt(wt_new_prompt, 2000.0) is False

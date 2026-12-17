@@ -668,8 +668,9 @@ def integrate(expected, head):
     target = mr["target_branch"]
     oid = conflict_target(row)
     method = _integration_method(row)
+    refs = audit.forge_refs(row["project"], mr["iid"], row["forge"])
     if (not oid or not audit.source_is_origin(row["project"], mr["iid"], row["forge"])
-            or audit.forge_refs(row["project"], mr["iid"], row["forge"]) != (head, target, oid)
+            or not refs or getattr(refs, "closed", False) or refs != (head, target, oid)
             or (local_gates._git(path, "rev-parse", "--verify", f"refs/remotes/origin/{target}") or "").strip() != oid):
         raise ValueError("Source or target changed, fetch and rescan before integrating")
     if (dash._live_goal_guard(path, row, push=True) or orchestrate.held(row) or orchestrate.open_question(row)

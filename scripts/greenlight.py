@@ -4197,6 +4197,8 @@ def _pass_verdict_in_session(ws):
 def agent_overlay(ws, terminals):
     """Reconcile the lifecycle owner and agent using at most one reading of the terminal."""
     nxt, ag = ws["next"], ws["agent"]
+    if nxt.get("step") == "done" and nxt.get("owner") == "done":
+        return
     q = reply_ask(ag) if ag.get("state") == "done" else ""
     push = bool(q) and _full_send_push_question(ws, q)
     seen = None
