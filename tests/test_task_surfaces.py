@@ -156,6 +156,25 @@ def test_context_note_respects_scoped_window_and_prompt_mentions_closures(gl_hom
     note_cleaned = chat.context_note("status", seen=clean_seen, allow=allow_with_proj, now=now)
     assert t_cleaned["id"] in note_cleaned and "workspace removed: gone-fix" in note_cleaned
 
+    # Word-boundary matching in query: partial substring ('ws-out-2') stays filtered, exact mention ('ws-out') passes.
+    wb_seen = {"key": "claude:s5e", "board": None, "lines": {}, "context": {}}
+    assert t_out["id"] not in chat.context_note("check ws-out-2 please", seen=wb_seen, allow=allow, now=now)
+    assert t_out["id"] in chat.context_note("check ws-out please", seen=wb_seen, allow=allow, now=now)
+
+    # Scoped window with missing board (allow=None, board="") suppresses tasks without advancing tasks_at.
+    miss_seen = {"key": "claude:s5f", "board": None, "lines": {}, "context": {}, "tasks_at": now - 500}
+    assert chat.context_note("status", board="", seen=miss_seen, allow=None, now=now) == ""
+    assert miss_seen["tasks_at"] == now - 500
+
+    # Corrupt tasks.json leaves tasks_at untouched so closures aren't dropped on recovery.
+    monkeypatch.delenv("GREENLIGHT_ONLY", raising=False)
+    saved_raw = tasks.file().read_text()
+    tasks.file().write_text("{corrupt")
+    corrupt_seen = {"key": "claude:s5g", "board": None, "lines": {}, "context": {}, "tasks_at": now - 500}
+    assert chat.context_note("status", seen=corrupt_seen, now=now) == ""
+    assert corrupt_seen["tasks_at"] == now - 500
+    tasks.file().write_text(saved_raw)
+
 
 def test_future_time_reminder_not_stalled_and_nudge_preserves_schedule(gl_home, monkeypatch):
     import ws_state
@@ -177,6 +196,19 @@ def test_future_time_reminder_not_stalled_and_nudge_preserves_schedule(gl_home, 
     # Nudging a future reminder preserves its scheduled reminder timestamp instead of clobbering to ts + 3600.
     nudged, _ = tasks.nudge(t_rem["id"], [], now=now)
     assert nudged["next_check"] == expected_nc
+
+    # Nudging a future reminder linked to a workspace that moved persists BOTH watch state and movement note.
+    t_rem_ws = tasks.add("Check deploy on Friday", done_when=f"time:{future_iso}", workspaces=["ws-rem"], now=now - 3600)
+    r1 = [{"id": "r1", "name": "ws-rem", "path": "/w/ws-rem", "project": "acme/repo", "forge": "github",
+           "next": {"step": "ci_green", "owner": "agent"}, "mr": {"ref": "#8", "state": "opened", "pipeline": "running"}}]
+    r2 = [{"id": "r1", "name": "ws-rem", "path": "/w/ws-rem", "project": "acme/repo", "forge": "github",
+           "next": {"step": "merge", "owner": "greenlight"}, "mr": {"ref": "#8", "state": "opened", "pipeline": "success"}}]
+    first_nudge, _ = tasks.nudge(t_rem_ws["id"], r1, now=now)
+    assert (first_nudge.get("watch") or {}).get("sig"), "initial watch signature persisted on time: nudge"
+    moved_nudge, moved_line = tasks.nudge(t_rem_ws["id"], r2, now=now + 60)
+    assert "moved:" in moved_line
+    assert any("moved: ws-rem at merge" in h.get("note", "") for h in moved_nudge["history"])
+    assert (moved_nudge.get("watch") or {}).get("sig") != (first_nudge.get("watch") or {}).get("sig")
 
     # Once past the reminder time, it IS stalled.
     assert tasks.is_stalled(nudged, now=expected_nc + 60)

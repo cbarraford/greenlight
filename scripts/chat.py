@@ -554,14 +554,10 @@ def _allowed_task_workspaces(allow_map):
     if not isinstance(allow_map, dict):
         return None
     names: set[str] = set()
-    for k in allow_map:
-        ks = str(k)
+    for raw in (*allow_map, *(getattr(allow_map, "done", None) or ())):
+        ks = str(raw)
         names.add(ks)
         names.add(ks.split("@id-")[0])
-    for done_name in getattr(allow_map, "done", None) or ():
-        dn = str(done_name)
-        names.add(dn)
-        names.add(dn.split("@id-")[0])
     return names
 
 
@@ -587,10 +583,10 @@ def _task_in_window(task, allowed_names, terms, query):
     return in_window_note(blob, terms, query)
 
 
-def _tasks_context(query, allow_map, terms, seen, *, task_cap=None, now=None, board_missing=False):
+def _tasks_context(query, allow_map, terms, seen, *, task_cap=None, now=None):
     """Build the capped TASKS block for context_note and update seen's closed-task tracking."""
     try:
-        recs = tasks._load_strict()
+        recs = tasks.load_strict()
     except Exception:
         return "", False
     ts_now = int(time.time() if now is None else now)
@@ -599,7 +595,7 @@ def _tasks_context(query, allow_map, terms, seen, *, task_cap=None, now=None, bo
             seen["tasks_at"] = ts_now
             return "", True
         return "", False
-    if board_missing and os.environ.get("GREENLIGHT_ONLY") and allow_map is None:
+    if os.environ.get("GREENLIGHT_ONLY") and allow_map is None:
         # Board unavailable in a scoped window: don't advance tasks_at and risk dropping closures.
         return "", False
     allowed_names = _allowed_task_workspaces(allow_map)
@@ -648,7 +644,7 @@ def context_note(query, board="", seen=None, allow=None, *, task_cap=None, now=N
                 f"for a whole card; ask about a specific workspace for more context):\n{body}\n\n"
             )
     tasks_block, tasks_dirty = _tasks_context(
-        query, None if board_missing else allow_map, terms, seen, task_cap=task_cap, now=now, board_missing=board_missing,
+        query, None if board_missing else allow_map, terms, seen, task_cap=task_cap, now=now,
     )
     if own and (dirty or tasks_dirty):
         seen_save(seen)

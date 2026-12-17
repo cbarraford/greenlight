@@ -3641,11 +3641,14 @@ func runGlanceOfflineUnitTests(check: (String, Bool) -> Void) {
           gt.open == 3 && gt.stalled == 2 && gt.nextDue == GlanceTaskDue(title: "Unstick CI", dueTs: now - 1800))
     check("glance tasks: nil or done-only tasks yield zero open and nil nextDue",
           glanceTasks(nil) == GlanceTasks() && glanceTasks([["id": "t-done0001", "status": "done", "text": "Done"]]) == GlanceTasks())
-    check("glance due text: formats due now, upcoming, and overdue cleanly",
+    check("glance due text: formats due now, upcoming, overdue, and non-finite/extreme values safely",
           glanceDueText(GlanceTaskDue(title: "A", dueTs: now + 20), now: now) == "due now"
           && glanceDueText(GlanceTaskDue(title: "B", dueTs: now + 7200), now: now) == "in 2h"
           && glanceDueText(GlanceTaskDue(title: "C", dueTs: now - 1800), now: now) == "overdue 30m"
-          && glanceDueText(GlanceTaskDue(title: "D", dueTs: now + 3 * 86400), now: now) == "in 3d")
+          && glanceDueText(GlanceTaskDue(title: "D", dueTs: now + 3 * 86400), now: now) == "in 3d"
+          && glanceDueText(GlanceTaskDue(title: "NaN", dueTs: .nan), now: now) == "due now"
+          && glanceDueText(GlanceTaskDue(title: "Inf", dueTs: .infinity), now: now) == "due now"
+          && glanceDueText(GlanceTaskDue(title: "Huge", dueTs: 1e20), now: now) == "in 36500d")
     check("isValidTaskID: accepts t-<hex> and rejects shell metacharacters or short prefixes",
           isValidTaskID("t-deadbeef") && !isValidTaskID("t-ab") && !isValidTaskID("t-dead;rm") && !isValidTaskID("../t-deadbeef"))
     check("resolveTaskHost: routes single-snapshot server tasks to primaryHost even from a local-scoped window",

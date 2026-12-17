@@ -1130,7 +1130,6 @@ def chief_task_op(op, task_id):
             with contextlib.redirect_stdout(sys.stderr):
                 rec, summary = tasks.nudge(
                     task_id, rows,
-                    full=rows is not None,
                     ping=greenlight.ping,
                     forge=orchestrate.task_forge_state,
                     judge=orchestrate.task_judge,

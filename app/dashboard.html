@@ -2700,7 +2700,7 @@ function topBar(fsAll){
   for (const v of VIEWS) {
     const b = B.segBtns.get(v);
     b.setAttribute("aria-pressed", String(ui.view === v));
-    const canSwitch = !!ui.snap && (v === "tasks" || (v === "overview" && (ui.view === "tasks" || taskAll.length > 0)));
+    const canSwitch = !!ui.snap && (v === "tasks" || (v === "overview" && (ui.view !== "overview" || taskAll.length > 0)));
     b.disabled = !live && !canSwitch;
     if (v === "fullsend") {
       const al = (fsN ? `Full send, ${fsN} driving` : "Full send") + (fsW ? `, ${fsW} need${fsW === 1 ? "s" : ""} you` : "");

@@ -7357,6 +7357,15 @@ test("chief's list: nudge, close, drop, chat actions and narrow 480px layout wit
   await page.click(".clrow[data-task=t-2222bbbb] button[data-act=drop]");
   await page.evaluate(() => mc.chiefTask({ok: true, op: "drop", id: "t-2222bbbb"}));
   assert.equal(await page.locator(".clrow[data-task=t-2222bbbb]").count(), 0);
+
+  // Cross-window broadcast (wasBusy === false) updates Chief's list silently without popping a duplicate toast.
+  await page.evaluate(() => document.getElementById("note")?.remove());
+  await page.evaluate(ts => mc.chiefTask({ok: true, op: "nudge", id: "t-1111aaaa", summary: "Broadcast update",
+    task: {id: "t-1111aaaa", ts: ts - 1200, status: "done", stalled: false, text: "Peer updated title",
+      done_when: "mr_merged", next_check: null, links: {workspaces: ["plan-a"], mr: "#50"},
+      last_note: "closed: peer", last_note_ts: ts, closed_at: ts}}), now);
+  assert.match(await page.textContent(".clrow[data-task=t-1111aaaa] .cltitle"), /Peer updated title/);
+  assert.equal(await page.locator("#note").count(), 0, "peer broadcast does not pop a toast");
 });
 
 (async () => {

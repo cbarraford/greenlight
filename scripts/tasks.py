@@ -398,6 +398,11 @@ def _load_strict() -> list[dict[str, Any]]:
     return [dict(t) for t in items if isinstance(t, dict) and isinstance(t.get("id"), str)]
 
 
+def load_strict() -> list[dict[str, Any]]:
+    """Read tasks.json strictly; raises on unreadable or malformed files so callers don't mistake corruption for empty."""
+    return _load_strict()
+
+
 def load() -> list[dict[str, Any]]:
     """Load all tasks from $GREENLIGHT_HOME/tasks.json, oldest first (tolerant of missing or corrupt files)."""
     try:
@@ -1542,14 +1547,17 @@ def _save(task: dict[str, Any], w: dict[str, Any], note: str | None, next_check:
 
 def _check_due(task: dict[str, Any], found: list[dict[str, Any]], missing: list[str], rows: list[dict[str, Any]],
                w: dict[str, Any], note: str | None, *, full: bool, hooks: dict[str, Any], now: int,
-               force_judge: bool = False) -> str | None:
+               force: bool = False) -> str | None:
     """The full check of a task whose next_check has passed: forge, System One, then a stall or gone ask."""
     if at := done_when_time(str(task.get("done_when") or "")):
-        return _remind(task, at, hooks.get("ping"), now)
+        reminded = _remind(task, at, hooks.get("ping"), now)
+        if reminded is None and (w != (task.get("watch") or {}) or note):
+            _save(task, w, note, None, now)
+        return reminded
     watched = task | {"watch": w}
     ev = forge_evidence(watched, found, rows, hooks["forge"]) if hooks.get("forge") is not None else None
     if ev is None and task.get("done_when") == "manual":
-        ev, judged = _judge(watched, found, missing, hooks.get("judge"), now, force=force_judge)
+        ev, judged = _judge(watched, found, missing, hooks.get("judge"), now, force=force)
         if judged:
             w["judged_at"] = now
     if ev:
@@ -1561,7 +1569,7 @@ def _check_due(task: dict[str, Any], found: list[dict[str, Any]], missing: list[
 
 def _check_task(task: dict[str, Any], rows: list[dict[str, Any]], *, full: bool, hooks: dict[str, Any],
                 now: int, decisions_recs: list[dict[str, Any]] | None,
-                force_due: bool = False, force_judge: bool = False) -> str | None:
+                force: bool = False) -> str | None:
     found, missing = linked_rows(task, rows)
     w, note = _progress(task, found, rows, now)
     if ev := row_evidence(task | {"watch": w}, found, missing, full=full, decisions_recs=decisions_recs, rows=rows):
@@ -1569,11 +1577,11 @@ def _check_task(task: dict[str, Any], rows: list[dict[str, Any]], *, full: bool,
     if ev := untimed_merge_evidence(task | {"watch": w}, found, hooks.get("forge")):
         return _end(task | {"watch": w}, now, ev, hooks.get("resolve"))
     nc = task.get("next_check")
-    if not force_due and isinstance(nc, int | float) and nc > now:  # movement is seen every tick, not only at the hourly check
+    if not force and isinstance(nc, int | float) and nc > now:  # movement is seen every tick, not only at the hourly check
         if w != (task.get("watch") or {}):
             _save(task, w, note, None, now)
         return f"task {task['id']}: {note}" if note else None
-    line = _check_due(task, found, missing, rows, w, note, full=full, hooks=hooks, now=now, force_judge=force_judge)
+    line = _check_due(task, found, missing, rows, w, note, full=full, hooks=hooks, now=now, force=force)
     return line or (f"task {task['id']}: {note}" if note else None)
 
 
@@ -1670,7 +1678,7 @@ def is_stalled(task: dict[str, Any], now: int | float | None = None) -> bool:
     if due is not None and due < ts:
         return True
     with contextlib.suppress(ValueError):
-        if done_when_time(str(task.get("done_when") or "")) is not None:
+        if (at := done_when_time(str(task.get("done_when") or ""))) is not None and at[1] >= ts:
             return False  # future time:<iso> reminders wait quietly until their reminder time
     after = _safe_int(task.get("stall_after"))
     limit = after if after is not None and after > 0 else STALL_AFTER
@@ -1799,7 +1807,6 @@ def nudge(
     task_id: str,
     rows: list[dict[str, Any]] | None,
     *,
-    full: bool = True,
     ping: Any = None,
     forge: Any = None,
     judge: Any = None,
@@ -1807,8 +1814,7 @@ def nudge(
     now: int | float | None = None,
 ) -> tuple[dict[str, Any], str]:
     """Run an immediate watch check on one active task (from Center's Nudge / Check now button).
-    Pass rows=None (or full=False with empty rows) when no scan is available so missing scans never clear stalls or mark
-    workspaces gone."""
+    Pass rows=None when no scan is available so missing scans never clear stalls or mark workspaces gone."""
     ts = int(time.time() if now is None else now)
     with _book() as recs:
         task = recs[_find_index(recs, task_id)]
@@ -1831,15 +1837,16 @@ def nudge(
             import decisions  # noqa: PLC0415
             decisions_recs = decisions.load()
         line = _check_task(
-            cur, rows, full=full, hooks=hooks, now=ts, decisions_recs=decisions_recs,
-            force_due=True, force_judge=True,
+            cur, rows, full=True, hooks=hooks, now=ts, decisions_recs=decisions_recs, force=True,
         )
     next_nc = dw_time[1] if dw_time is not None and dw_time[1] > ts else (ts + RECHECK)
     if line:
         updated = show(cur["id"])
         return updated, line
     updated = _record_checked_now(cur, ts, next_nc)
-    return updated, f"task {cur['id']}: checked (still {updated.get('status')})"
+    st = updated.get("status")
+    summary = f"task {cur['id']}: already {st}" if st not in ACTIVE_STATUSES else f"task {cur['id']}: checked (still {st})"
+    return updated, summary
 
 
 def _ctx_open_line(task: dict[str, Any], now: int) -> str:
@@ -1941,13 +1948,14 @@ def format_context_with_pending(
     rem_budget = max(0, avail - len(open_text))
     emitted_closed: dict[str, int] = {}
     closed_text = ""
+    n_closed = 0
     if closed_lines and rem_budget > len(closed_hdr):
         kept_closed, n_closed = _pack_lines(closed_lines, rem_budget - len(closed_hdr), "closed")
         if n_closed > 0:
             closed_text = closed_hdr + "\n".join(kept_closed) + "\n"
             for ca, t in closed_pairs[:n_closed]:
                 emitted_closed[str(t["id"])] = ca
-    has_more_closed = len(emitted_closed) < len(closed_pairs)
+    has_more_closed = n_closed < len(closed_pairs)
     if not open_text and not closed_text:
         return "", {}, has_more_closed
     out = header + open_text + closed_text + "\n"
