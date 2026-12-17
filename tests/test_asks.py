@@ -2095,21 +2095,21 @@ def test_ask_model_records_timeout_op_when_deadline_elapsed(member, monkeypatch)
 
     # Fallback-then-timeout clears stale timing["harness"] from the earlier failed candidate.
     timing: dict[str, object] = {}
+    tried: list[str] = []
     monkeypatch.setattr(harness, "fallback_chain", lambda *a, **kw: [("claude", "haiku", "medium"), ("codex", "gpt-5", "medium")])
     monkeypatch.setattr(harness, "subscription_fallbacks", lambda cands: cands)
     monkeypatch.setattr(harness, "record_limit", lambda *a, **kw: None)
     monkeypatch.setattr(harness, "_emit_fallback", lambda *a, **kw: None)
-    monkeypatch.setattr(
-        harness,
-        "argv",
-        lambda h, prompt, **kw: (
-            [sys.executable, "-c", "import sys; sys.stderr.write('429 rate limit exceeded\\n'); sys.exit(1)"]
-            if h == "claude"
-            else [sys.executable, "-c", "import time; time.sleep(5)"],
-            "",
-        ),
-    )
-    assert _REAL_HARNESS_ASK("hi", timeout=0.15, timing=timing) == ""
+
+    def _fallback_argv(h, prompt, **kw):
+        tried.append(h)
+        if h == "claude":
+            return [sys.executable, "-S", "-c", "import sys; sys.stderr.write('429 rate limit exceeded\\n'); sys.exit(1)"], ""
+        return [sys.executable, "-S", "-c", "import time; time.sleep(5)"], ""
+
+    monkeypatch.setattr(harness, "argv", _fallback_argv)
+    assert _REAL_HARNESS_ASK("hi", timeout=0.5, timing=timing) == ""
+    assert tried == ["claude", "codex"]
     assert "harness" not in timing
 
     # Even if an unexpected exception occurs, finally still charges elapsed time to _spent.
