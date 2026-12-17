@@ -147,7 +147,7 @@ final class Glance: ObservableObject {
 }
 
 /// A tap in the glance. The App closes the popover first, then acts (except toggles and inline answers).
-enum GlanceAction: Equatable { case filter(String), center, basement, voice, quiet, inbox, open(String), answered, quit }
+enum GlanceAction: Equatable { case filter(String), center, basement, voice, quiet, inbox, open(String), answer(UUID, String), answered, quit }
 
 struct GlanceView: View {
     @ObservedObject var c: Core
@@ -231,7 +231,7 @@ struct GlanceView: View {
 
     @ViewBuilder func answers(_ q: Question, _ opts: [String]) -> some View {
         ForEach(Array(opts.enumerated()), id: \.offset) { _, o in
-            AnswerChip(title: o, key: nil, likely: q.suggest?.choice == o) { c.recordPingOpen(q, via: "glance"); c.answer(q, o); act(.answered) }
+            AnswerChip(title: o, key: nil, likely: q.suggest?.choice == o) { act(.answer(q.id, o)) }
         }
         let open = glanceQuestionOpen(q)
         GlanceButton(title: open.title, glyph: "external") { c.recordPingOpen(q, via: "glance"); act(open.action) }

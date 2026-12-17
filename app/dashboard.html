@@ -6892,7 +6892,7 @@ function dqPingInView(q){
   const pucks = arr(ui.snap?.pucks), trees = arr(ui.snap?.trees);
   let resolved = 0;
   for (const name of ws) {
-    const matchedPucks = pucks.filter(p => p.name === name && askedHere(q, p));
+    const matchedPucks = pucks.filter(p => (p.name === name || p.path === name) && askedHere(q, p));
     if (matchedPucks.length) {
       resolved += matchedPucks.length;
       if (matchedPucks.some(inView)) return true;

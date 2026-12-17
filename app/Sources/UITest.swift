@@ -1500,9 +1500,11 @@ extension UITestServer {
     static var glanceWin: NSPanel?
     private func openGlance(_ app: App) {
         UITestServer.glanceWin?.orderOut(nil)
-        app.glance.update(asked: app.askedWorkspaces)
+        app.syncGlance()
         let host = NSHostingView(rootView: GlanceView(c: app.greenlight, v: app.greenlight.voice, g: app.glance) { [weak app] a in
-            if a != .quiet && a != .answered { UITestServer.glanceWin?.orderOut(nil) }  // a tap closes it, as it closes the popover
+            let keepOpen: Bool
+            switch a { case .quiet, .answer, .answered: keepOpen = true; default: keepOpen = false }
+            if !keepOpen { UITestServer.glanceWin?.orderOut(nil) }  // a tap closes it, as it closes the popover
             app?.glanceDid(a)
         })
         let p = NSPanel(contentRect: NSRect(origin: .zero, size: host.fittingSize), styleMask: [.titled, .nonactivatingPanel], backing: .buffered, defer: false)

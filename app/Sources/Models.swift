@@ -441,17 +441,24 @@ func puckMatchesHost(_ row: [String: Any], pingHost: String?, defaultHost: Strin
     return sameHost(ph, defaultHost)
 }
 
+/// Maps normalized worktree paths to their ADE repo name from `trees`, filtered by `pingHost` when specified.
+func treeRepoMap(_ trees: [[String: Any]], pingHost: String? = nil, defaultHost: String = host) -> [String: String] {
+    var out = [String: String]()
+    for t in trees {
+        guard puckMatchesHost(t, pingHost: pingHost, defaultHost: defaultHost),
+              let p = t["path"] as? String, !p.isEmpty,
+              let r = t["project"] as? String, !r.isEmpty else { continue }
+        out[wsPath(p)] = r
+    }
+    return out
+}
+
 /// Resolves workspace names or POSIX paths against snapshot pucks and trees on `pingHost`.
 /// Empty result means the ping belongs to no known project ("show everywhere").
 func resolvePingWorkspaces(ws: [String]?, pingHost: String? = nil, pucks: [[String: Any]], trees: [[String: Any]] = [],
                            defaultHost: String = host) -> [(path: String?, repo: String?)] {
     guard let ws, !ws.isEmpty else { return [] }
-    var treeRepoByPath = [String: String]()
-    for t in trees {
-        if let p = t["path"] as? String, !p.isEmpty, let r = t["project"] as? String, !r.isEmpty {
-            treeRepoByPath[wsPath(p)] = r
-        }
-    }
+    let treeRepoByPath = treeRepoMap(trees, pingHost: pingHost, defaultHost: defaultHost)
     var out = [(path: String?, repo: String?)]()
     for raw in ws {
         let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -485,10 +492,7 @@ func resolvePingWorkspaces(ws: [String]?, pingHost: String? = nil, pucks: [[Stri
 /// True when a ping for `ws` on `pingHost` belongs to `scope`. Pings with no resolvable workspace/project show everywhere.
 func scopeMatchesPing(ws: [String]?, pingHost: String? = nil, in scope: ProjectScope, pucks: [[String: Any]], trees: [[String: Any]] = [],
                       defaultHost: String = host) -> Bool {
-    if scope.isAll { return true }
-    let targets = resolvePingWorkspaces(ws: ws, pingHost: pingHost, pucks: pucks, trees: trees, defaultHost: defaultHost)
-    if targets.isEmpty { return true }
-    return targets.contains { scope.matches(path: $0.path, repo: $0.repo) }
+    anyScopeMatchesPing(ws: ws, pingHost: pingHost, in: [scope], pucks: pucks, trees: trees, defaultHost: defaultHost)
 }
 
 /// True when at least one scope in `scopes` includes the ping (empty `scopes` falls open to avoid silent drops when unconfigured).
@@ -501,17 +505,18 @@ func anyScopeMatchesPing(ws: [String]?, pingHost: String? = nil, in scopes: [Pro
 }
 
 /// Filters board pucks to the union of open windows' scopes (for app-wide Glance and Desk rounds).
-func appScopedPucks(_ pucks: [[String: Any]], scopes: [ProjectScope], trees: [[String: Any]] = []) -> [[String: Any]] {
+func appScopedPucks(_ pucks: [[String: Any]], scopes: [ProjectScope], trees: [[String: Any]] = [], defaultHost: String = host) -> [[String: Any]] {
     if scopes.isEmpty || scopes.contains(where: \.isAll) { return pucks }
-    var treeRepoByPath = [String: String]()
+    var treeRepoByHostPath = [String: String]()
     for t in trees {
-        if let p = t["path"] as? String, !p.isEmpty, let r = t["project"] as? String, !r.isEmpty {
-            treeRepoByPath[wsPath(p)] = r
-        }
+        guard let p = t["path"] as? String, !p.isEmpty, let r = t["project"] as? String, !r.isEmpty else { continue }
+        let h = hostNorm((t["_runHost"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? defaultHost)
+        treeRepoByHostPath["\(h)\n\(wsPath(p))"] = r
     }
     return pucks.filter { p in
         let path = (p["path"] as? String).flatMap { $0.isEmpty ? nil : wsPath($0) }
-        let repo = (p["repo"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? path.flatMap { treeRepoByPath[$0] }
+        let h = hostNorm((p["_runHost"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? defaultHost)
+        let repo = (p["repo"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? path.flatMap { treeRepoByHostPath["\(h)\n\($0)"] }
         return scopes.contains { $0.matches(path: path, repo: repo) }
     }
 }
@@ -542,6 +547,24 @@ func selectBannerTarget(ws: [String]?, pingHost: String? = nil, openWindows: [Op
         if !specific.isEmpty { return pickBest(from: specific) }
     }
     return pickBest(from: matching)
+}
+
+/// Picks which open Center window should open a clicked Desk round banner: prefers a window that actually has
+/// decisions waiting (key first, then main Center, then lowest L1 id), falling back to key / main / first L1.
+func selectRoundTarget(openWindows: [OpenWindowScope], keyTarget: OpenWindowScope.Target? = nil,
+                       decisionCountFor: (OpenWindowScope) -> Int) -> OpenWindowScope.Target? {
+    let centers = openWindows.filter {
+        switch $0.target {
+        case .mainCenter, .l1: return true
+        case .terminal: return false
+        }
+    }
+    guard !centers.isEmpty else { return nil }
+    let withDecisions = centers.filter { decisionCountFor($0) > 0 }
+    let pool = withDecisions.isEmpty ? centers : withDecisions
+    if let k = keyTarget, pool.contains(where: { $0.target == k }) { return k }
+    if pool.contains(where: { $0.target == .mainCenter }) { return .mainCenter }
+    return pool.first?.target
 }
 
 func ago(_ d: Date) -> String {

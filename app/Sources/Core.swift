@@ -70,6 +70,8 @@ final class Core: ObservableObject {
     let chromeLook = ChromeLook()
     private(set) var questionsRev = 0
     private(set) var approvalsRev = 0
+    private(set) var pucksRev = 0
+    var closed = false  // true once closeL1 tears down a second window's Core, so in-flight deliver() callbacks fall back to greenlight
     private var shownCache: [Msg]?
     private var questionCache: [UUID: Question]?
     let persistQ = DispatchQueue(  // internal: a test queues an older write on it
@@ -1131,6 +1133,8 @@ final class Core: ObservableObject {
     var ownScope: () -> ProjectScope = { .all }
     /// Latest worktree list from `dash.py trees` (fallback when a workspace isn't in `pucks` yet; #664).
     var treesProvider: () -> [[String: Any]] = { [] }
+    /// True once project lists and board/tree facts are loaded (or no window is narrowed), so away-hours replays don't leak on cold start (#664).
+    var scopeReady: () -> Bool = { true }
 
     /// True when at least one open window includes the notification's project (or it belongs to no project).
     func allowsBanner(workspaces: [String]?, pingHost: String? = nil) -> Bool {
@@ -1193,8 +1197,11 @@ final class Core: ObservableObject {
         if let pr = pingSource.pendingRound { out["round"] = ["slot": pr.slot, "settled": pr.settled] }
         return out
     }
+    static func jsonKey(_ d: [String: Any]) -> String {
+        (try? JSONSerialization.data(withJSONObject: d, options: [.sortedKeys])).flatMap { String(data: $0, encoding: .utf8) } ?? ""
+    }
     func decisionsKey(pingsFrom source: Core? = nil, scope: ProjectScope? = nil) -> String {
-        (try? JSONSerialization.data(withJSONObject: decisions(pingsFrom: source, scope: scope), options: [.sortedKeys])).flatMap { String(data: $0, encoding: .utf8) } ?? ""
+        Self.jsonKey(decisions(pingsFrom: source, scope: scope))
     }
     var decisions: [String: Any] { decisions(pingsFrom: nil, scope: ownScope()) }
     var decisionsKey: String { decisionsKey(pingsFrom: nil, scope: ownScope()) }
@@ -1217,23 +1224,24 @@ final class Core: ObservableObject {
         notify(title: name, body: "That notification is no longer open. Your reply is saved in chat.", subtitle: nil, reply: false, id: "expired:\(about)", pingKind: "expired")
     }
     func reply(to about: String, _ text: String, questionID: UUID? = nil, freeform: Bool = false, replyTo targetCore: Core? = nil) {
+        let sink = (targetCore != nil && !targetCore!.closed) ? targetCore : nil
         if let questionID, !freeform {
             guard let q = notificationQuestion(about, id: questionID) else {
-                expiredNotification(about, reply: text)
+                (sink ?? self).expiredNotification(about, reply: text)
                 return
             }
             unread = max(0, unread - 1)
-            answer(q, text, replyTo: targetCore)
+            answer(q, text, replyTo: sink)
             return
         }
         guard freeform else {  // older banners have no reliable ping identity, so answer from the current bell instead
-            expiredNotification(about, reply: text)
+            (sink ?? self).expiredNotification(about, reply: text)
             return
         }
         unread = max(0, unread - 1)
         let q = questionID.flatMap { id in waiting.first { !$0.ping && $0.id == id } } ?? waiting.first { !$0.ping && $0.text == about }
-        if let q { answer(q, text, replyTo: targetCore) }
-        else { (targetCore ?? self).send("(Replying to your notification: \"\(about)\")\n\(text)", shown: text) }
+        if let q { answer(q, text) }
+        else { send("(Replying to your notification: \"\(about)\")\n\(text)", shown: text) }
     }
 
     /// Answers only the selected inbox question (chip, reply field, banner reply or chat chip).
@@ -1257,7 +1265,7 @@ final class Core: ObservableObject {
             }
         }
         // a ping's reply (or its follow-up Options reply) goes to the Chief on the host that asked: its decisions.jsonl holds the question and its board the workspace
-        let chatTarget = (targetCore != nil && targetCore !== self) ? targetCore : nil
+        let chatTarget = (targetCore != nil && targetCore !== self && !targetCore!.closed) ? targetCore : nil
         if doSend {
             let tag = q.decisionID.map { "@\($0)" } ?? ""
             let prefix = q.ping ? "(Replying to your question: " : "(Replying to your chat question #\(number)\(tag): "
@@ -1276,14 +1284,13 @@ final class Core: ObservableObject {
         _ = ssh("\(pyCmd(on: h))/decisions.py answer", on: h, stdin: msg, onLine: { out += $0 }, onExit: { [weak self, weak chatTarget] rc in
             guard let self else { return }
             let r = out.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
+            let sink = (chatTarget != nil && !chatTarget!.closed) ? chatTarget! : self
             switch rc == 0 ? r["did"] as? String : nil {
             case "tick":
-                let sink = chatTarget ?? self
                 sink.msgs.append(Msg(.you, text)); sink.msgs.append(Msg(.note, r["said"] as? String ?? "Sent."))
                 self.answerLanded(q, text, r["agent"] as? Bool == true ? "sent" : "done")
             case "chief":  // recorded (an id), or Chief's turn records it: Sent once it has; its turn's end is the last word
                 if r["id"] != nil { self.onAnswer(q, text, "sent", nil) }
-                let sink = chatTarget ?? self
                 sink.send(msg, shown: text, on: h, answering: Answering(q: q, text: text, recorded: r["id"] != nil, owner: sink === self ? nil : self))
             case "stale":  // closed or answered otherwise there: it stays closed here too; the dashboard offers a question written for now
                 let closed = self.answersSending.removeValue(forKey: q.id)?.closed  // superseded here first: that stands over a later resolve's reason
@@ -1293,6 +1300,18 @@ final class Core: ObservableObject {
             default: self.answerBack(q, text, "failed", r["why"] as? String ?? "\(hostDisplayName(h)) didn't answer (exit \(rc))")
             }
         })
+    }
+
+    /// Settles recorded answers and reopens unrecorded cross-Core answers when a window closes or clears mid-reply (#664).
+    func abandonPendingAnswers(reason: String, includeQueue: Bool = true) {
+        var items = [Answering]()
+        if let a = run?.answering { items.append(a) }
+        if includeQueue { items.append(contentsOf: queue.compactMap(\.answering)) }
+        for a in items {
+            let owner = a.owner ?? self
+            if a.recorded || a.owner == nil { owner.settleAnswer(a.q.id) }
+            else { owner.answerBack(a.q, a.text, "failed", reason) }
+        }
     }
     /// Not delivered: the question waits again, and the dashboard says why with Retry.
     /// `q` is the question as it was asked, so one away hours held keeps its hold (#643): it is still presented when they end.
@@ -1691,7 +1710,8 @@ final class Core: ObservableObject {
         let peers = isLocalHost(h) && !isLocalHost(host) ? "GREENLIGHT_PEERS=\(shellQuote(host)) " : ""  // Chief on the Mac sees the server's workspaces (peers.py, #292)
         return "\(peers)\(chief(on: h)) send --model \(shellQuote(model)) --effort \(shellQuote(effort))\(fbs) --name \(shellQuote(name))" + only + (verbose ? " --verbose" : "")
     }
-    var pucks: [[String: Any]] = [], picks = 0  // the latest snapshot's workspaces; picks: the newest highlight asked for
+    var pucks: [[String: Any]] = [] { didSet { pucksRev &+= 1 } }  // the latest snapshot's workspaces
+    var picks = 0  // the newest highlight asked for
     @Published var agents: [Agent] = []  // the agents in your workspaces: the activity feed is live while one works
     var needs: [String: String]?, fresh = [String: String](), watchedAt = Date.distantPast
     func watched(_ pucks: [[String: Any]]) {
@@ -1754,10 +1774,10 @@ final class Core: ObservableObject {
         launchWorks.removeAll()
         for t in toasts where t.pending { toastListeners.removeValue(forKey: t.id) }
         toasts.removeAll { $0.pending }
-        if let a = run?.answering { (a.owner ?? self).settleAnswer(a.q.id) }  // its turn is dropped: no answerBack will come for it
+        abandonPendingAnswers(reason: "chat cleared before sending", includeQueue: !keepQueue)
         if let r = run { r.files = []; keepDone(r.told + doneSince); r.told = []; stop(); run = nil }  // discard late events from the cleared conversation; the new one hears its buttons
         ud.removeObject(forKey: pendingKey); ud.removeObject(forKey: lostKey)
-        if !keepQueue { for m in queue { if let a = m.answering { (a.owner ?? self).settleAnswer(a.q.id) } }; queue = [] }  // dropped unsent: no answerBack either
+        if !keepQueue { queue = [] }
         refused = []  // about the old conversation's files
         if clearAttached {
             let old = attached
@@ -2535,19 +2555,33 @@ final class Core: ObservableObject {
         ud.removeObject(forKey: "bannerBudgetUsed")
     }
 
-    /// Actionable decisions waiting across pings, Chief approvals, and board workspaces (matches dashboard.html's dqCount),
-    /// scoped to the union of open windows' selected projects (#664).
-    func roundDecisionCount(now: Date = Date()) -> Int {
-        let scopes = visibleScopes(), trees = treesProvider()
-        let actionablePings = appScopedWaiting.filter { !$0.ping || !$0.options.isEmpty }.count
+    /// Actionable decisions waiting across pings, Chief approvals, and board workspaces (matches dashboard.html's dqCount).
+    /// When `scope` is nil, counts across `visibleScopes()` (app-wide Desk round); when `scope` is provided, counts for that single window (#664).
+    func roundDecisionCount(pingsFrom source: Core? = nil, scope: ProjectScope? = nil, now: Date = Date()) -> Int {
+        let pingSource = source ?? self
+        let scopes = scope.map { [$0] } ?? visibleScopes()
+        let trees = pingSource.treesProvider()
+        let actionablePings: Int
+        if let scope {
+            let outbox = pingSource.waiting.filter {
+                ($0.ping || source == nil) && (!$0.ping || !$0.options.isEmpty)
+                    && scopeMatchesPing(ws: $0.targetWorkspaces, pingHost: pingSource.askedOn($0), in: scope, pucks: pingSource.pucks, trees: trees)
+            }.count
+            let own = source == nil ? 0 : waiting.filter {
+                !$0.ping && scopeMatchesPing(ws: $0.targetWorkspaces, pingHost: askedOn($0), in: scope, pucks: pucks, trees: treesProvider())
+            }.count
+            actionablePings = outbox + own
+        } else {
+            actionablePings = appScopedWaiting.filter { !$0.ping || !$0.options.isEmpty }.count
+        }
         let openApprovals = msgs.filter {
             $0.decided == nil && !$0.approvals.isEmpty && ($0.approvalsAt.map { now.timeIntervalSince($0) < Self.approvalTTL } ?? true)
         }.count
         // a workspace an open question names (board-only pings too) is lifted to "needs" by the page's lift(): its question is
         // the decision, so dqAll offers no separate raised row for it (askedKey matches its askedHere, host by host)
-        let asked = Set(openQuestions.flatMap { q in (q.ws ?? []).map { askedKey($0, askedOn(q)) } })
+        let asked = Set(pingSource.openQuestions.flatMap { q in (q.ws ?? []).map { askedKey($0, pingSource.askedOn(q)) } })
         var boardDecisions = 0
-        for p in appScopedPucks(pucks, scopes: scopes, trees: trees) {
+        for p in appScopedPucks(pingSource.pucks, scopes: scopes, trees: trees) {
             let owner = p["owner"] as? String ?? ""
             let hidden = p["hidden"] as? Bool ?? false
             if hidden || owner == "parked" { continue }
@@ -2600,7 +2634,7 @@ final class Core: ObservableObject {
             if deskReady { emptySlot = due.slotKey }  // past the wait with a host still out, the board may be missing: not known empty
             return nil
         }
-        if emptySlot == due.slotKey && settled == 0 && !waiting.contains(where: { (!$0.ping || !$0.options.isEmpty) && $0.ts <= due.date }) {
+        if emptySlot == due.slotKey && settled == 0 && !appScopedWaiting.contains(where: { (!$0.ping || !$0.options.isEmpty) && $0.ts <= due.date }) {
             return nil  // empty at its time, and only newer items since: they had their own banners and wait for the next round
         }
         lastRoundSlot = due.slotKey; deskCaughtUp = true  // fired: the launch's slot is spent
@@ -2663,11 +2697,14 @@ final class Core: ObservableObject {
         guard !ud.bool(forKey: "quiet") else { return 0 }  // Quiet would drop them: they wait until it's off
         let now = awayClock(), cfg = awayHoursConfig
         var qs = questions, due: [Question] = [], changed = false
+        let ready = scopeReady()
         for i in qs.indices {
             guard let at = qs[i].awayHeldAt else { continue }
             let q = qs[i], pk = q.kind ?? Self.normalizePingKind(nil, key: q.key)
             if q.answer == nil && q.deliveryPolicy == "banner" {
-                guard cfg.isDue(heldAt: at, pingKind: pk, at: now, calendar: awayCalendar), !q.ping || outboxCaughtUp(askedOn(q)) else { continue }
+                guard cfg.isDue(heldAt: at, pingKind: pk, at: now, calendar: awayCalendar),
+                      !q.ping || outboxCaughtUp(askedOn(q)),
+                      q.targetWorkspaces.isEmpty || ready else { continue }
                 due.append(q)
             }
             qs[i].awayHeldAt = nil; changed = true
@@ -2678,7 +2715,8 @@ final class Core: ObservableObject {
         var alerts: [HeldBanner] = []
         heldBanners.removeAll { b in
             if let qid = b.questionID { return !held.contains(qid) }  // presented now, or closed meanwhile
-            guard cfg.isDue(heldAt: b.heldAt, pingKind: b.pingKind, at: now, calendar: awayCalendar) else { return false }
+            guard cfg.isDue(heldAt: b.heldAt, pingKind: b.pingKind, at: now, calendar: awayCalendar),
+                  (b.workspaces?.isEmpty ?? true) || ready else { return false }
             alerts.append(b); return true
         }
         var visibleDue: [Question] = []

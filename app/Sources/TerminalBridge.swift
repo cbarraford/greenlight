@@ -102,7 +102,7 @@ extension App {
         case "hide":  // its last tab closed: as its close button (upstairs it's out of sight already); a second Center's Basement goes up to it
             if wid == 0 { if !upstairs, !closeShare(termWindow) { hideLevel(termWindow) } } else if let l = basementOwner(wid) { l1Up(l) } else { closeTermWindow(wid) }
         case "title": floors[wid]?.project = String((b["text"] as? String ?? "").prefix(80)); floors[wid]?.colors = b["colors"] as? [String] ?? []
-            if let l = b["list"] as? [[String: Any]] { projList = l; projectsLoaded = true; syncL1(); syncDashPaths() }
+            if let l = b["list"] as? [[String: Any]] { projList = l; projectsLoaded = true; syncL1(); syncDashPaths(); invalidateScopedSurfaces() }
         case "side": floors[wid]?.at = b["open"] as? Bool ?? false ? "basement" : "pipe"; if wid == 0 { termSide = b["open"] as? Bool ?? false; syncOrbs() }; scheduleSessionSave()  // the green light shows only while the Basement's sidebar is open
         case "only":  // the title's Show projects: this window's set, changed in place (its shells stay)
             let only = b["only"] as? [String]
@@ -210,7 +210,7 @@ extension App {
                 let pane: [String: Any]? = (b["pane"] as? Int).map { ["wid": wid, "windowNumber": web?.window?.windowNumber ?? -1, "pane": $0, "session": String((b["session"] as? String ?? "").prefix(100)), "ws": wsRaw] }
                 let rawKind = (b["kind"] as? String) ?? ""
                 let pingKind = terminalNotifyKinds.contains(rawKind) ? rawKind : (pane != nil ? "terminal" : "auto-run")
-                let wsHost = wsRaw.isEmpty ? nil : workspaceHost(path: wsRaw, fallback: greenlight.chatHost)
+                let wsHost = wsRaw.isEmpty ? nil : (paneTarget(wsRaw)?.host ?? workspaceHost(path: wsRaw, fallback: greenlight.chatHost))
                 greenlight.notify(title: String(t.prefix(200)), body: String(body.prefix(500)), subtitle: nil, reply: false, pane: pane, pingKind: pingKind,
                                   workspaces: wsRaw.isEmpty ? nil : [wsRaw], pingHost: wsHost)
             }

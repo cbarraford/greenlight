@@ -4846,10 +4846,118 @@ func runProjectNotificationTests(check: (String, Bool) -> Void) {
           c.flushAwayHeld() == 0 && c.lastBanner == nil && diagWhys(since: m) == ["project"]
           && c.waiting.contains { $0.key == "add-metrics-4am" && $0.awayHeldAt == nil })
 
-    // 6. Desk round count & Glance pucks scoped to open windows' union
+    // 6. Desk round count, selectRoundTarget, checkRound emptySlot, and Glance pucks scoped to open windows' union
     openScopes = [authScope]
-    let authGlancePucks = appScopedPucks(pucks, scopes: openScopes, trees: trees)
+    let authGlancePucks = appScopedPucks(pucks, scopes: openScopes, trees: trees, defaultHost: "devbox")
     check("glance + round scope: with only Auth open, appScopedPucks and roundDecisionCount exclude Metrics & Billing",
           authGlancePucks.compactMap { $0["name"] as? String }.sorted() == ["fix-login", "twin-ws"]
           && c.roundDecisionCount() == 1)  // only fix-login's waiting agent; fix-billing & add-metrics excluded
+    let billingScope = ProjectScope(paths: ["/wt/billing/fix-billing"], repos: ["billing"], dirs: ["/wt/billing"])
+    let roundWins = [OpenWindowScope(target: .mainCenter, scope: authScope),
+                     OpenWindowScope(target: .l1(2), scope: billingScope),
+                     OpenWindowScope(target: .l1(3), scope: metricsScope)]
+    check("round target: picks a Center window that actually has decisions (board or pings), never an empty L1",
+          selectRoundTarget(openWindows: roundWins, keyTarget: nil) { w in
+              w.target == .mainCenter ? 1 : 0  // Main has board decision (0 pings), L1s empty
+          } == .mainCenter
+          && selectRoundTarget(openWindows: roundWins, keyTarget: .mainCenter) { w in
+              w.target == .l1(3) ? 2 : 0  // Main & L1#2 empty, L1#3 has decisions
+          } == .l1(3))
+    // checkRound emptySlot guard: an older out-of-scope Billing ping must NOT defeat emptySlot when a newer Auth ping arrives
+    let prevRoundTimes = c.roundTimes
+    let prevLastSlot = c.lastRoundSlot, prevEmptySlot = c.emptySlot, prevPending = c.pendingRound
+    defer { c.roundTimes = prevRoundTimes; c.lastRoundSlot = prevLastSlot; c.emptySlot = prevEmptySlot; c.pendingRound = prevPending }
+    c.questions = []; c.pucks = []; c.awayHoursEnabled = false; c.deskReady = true
+    c.roundTimes = ["09:00"]; c.lastRoundSlot = ""; c.emptySlot = ""; c.pendingRound = nil
+    c.pucks = [
+        ["name": "fix-login", "path": "/wt/auth/fix-login", "repo": "auth", "state": "working", "owner": "agent", "hidden": false],
+        ["name": "fix-billing", "path": "/wt/billing/fix-billing", "repo": "billing", "state": "working", "owner": "agent", "hidden": false],
+    ]
+    var oldBilling = Question(text: "fix-billing: old?", options: ["ok"], ping: true, ts: at(8, 30), key: "old-bill", ws: ["fix-billing"])
+    oldBilling.host = host
+    c.questions = [oldBilling]
+    check("round emptySlot: 09:00 with only out-of-scope Billing ping records emptySlot and fires no round",
+          c.checkRound(now: at(9, 0), calendar: cal) == nil && c.emptySlot.hasSuffix(" 09:00"))
+    var freshAuth = Question(text: "fix-login: fresh?", options: ["ok"], ping: true, ts: at(9, 5), key: "fresh-auth", ws: ["fix-login"])
+    freshAuth.host = host
+    c.questions.append(freshAuth)
+    check("round emptySlot: newer Auth ping at 09:05 does NOT re-fire 09:00 round due to older out-of-scope Billing ping",
+          c.checkRound(now: at(9, 6), calendar: cal) == nil)
+
+    // 7. Mixed-scope away-hours morning summary (visibleDue.count > 1), held terminal alerts, and cold-start scopeReady gating
+    c.questions = []; c.pucks = pucks; c.awayHoursEnabled = true; c.bannerBudget = 3; c.resetBannerBudget()
+    openScopes = [authScope, metricsScope]
+    var isReady = false
+    c.scopeReady = { isReady }
+    clock = at(4, 0)
+    c.ping(#"{"text": "fix-login: q1?\nOptions: a | b", "key": "auth-q1", "ws": ["fix-login"], "ping_kind": "agent-stuck"}"#)
+    c.ping(#"{"text": "fix-login: q2?\nOptions: a | b", "key": "auth-q2", "ws": ["fix-login"], "ping_kind": "keep-draft"}"#)
+    c.ping(#"{"text": "add-metrics: m1?\nOptions: a | b", "key": "met-m1", "ws": ["add-metrics"], "ping_kind": "agent-stuck"}"#)
+    c.notify(title: "Auth term", body: "auth pane done", subtitle: nil, reply: false, id: "term-auth", pane: ["wid": 1], pingKind: "agent-finished", workspaces: ["/wt/auth/fix-login"])
+    c.notify(title: "Metrics term", body: "metrics pane done", subtitle: nil, reply: false, id: "term-met", pane: ["wid": 2], pingKind: "agent-finished", workspaces: ["/wt/metrics/add-metrics"])
+    openScopes = [authScope]  // Metrics window closed before 08:30
+    clock = at(8, 30); c.lastBanner = nil
+    check("away cold start: flushAwayHeld waits while scopeReady is false (no leak before projects/pucks load)",
+          c.flushAwayHeld() == 0 && c.lastBanner == nil && c.waiting.filter { $0.awayHeldAt != nil }.count == 3)
+    isReady = true; m = diagCount(); c.lastBanner = nil
+    let mixedFlushed = c.flushAwayHeld()
+    let mixedWhys = diagWhys(since: m)
+    check("away mixed scope: morning flush posts Auth 2-question summary + Auth alert, suppresses Metrics question & alert with why=project",
+          mixedFlushed == 3 && mixedWhys.filter { $0 == "project" }.count == 2 && mixedWhys.filter { $0 == "shown" }.count == 2
+          && c.lastBanner?["text"] as? String == "auth pane done")
+    c.scopeReady = { true }
+
+    // 8. Cross-Core Answering.owner & replyTo lifecycle: abandonPendingAnswers on L1 close, closed guard, and freeform Main isolation
+    c.questions = []; c.msgs = []; l1.msgs = []; l1.closed = false; c.awayHoursEnabled = false
+    var metQ = Question(text: "add-metrics: confirm?", options: ["Yes", "No"], ping: true, ts: at(10, 0), key: "met-close", ws: ["add-metrics"])
+    metQ.host = host
+    c.questions = [metQ]
+    // Simulate an in-flight unrecorded turn + a queued recorded turn on l1 owned by c (greenlight)
+    c.answer(metQ, "Yes", send: false)
+    var recQ = Question(text: "add-metrics: recorded?", options: ["Ok"], ping: true, ts: at(10, 1), key: "met-rec", ws: ["add-metrics"])
+    recQ.host = host
+    c.questions.append(recQ)
+    c.answer(recQ, "Ok", send: false)
+    // Mark metQ as answered with its original text so answerBack can reopen it
+    for i in c.questions.indices where c.questions[i].id == metQ.id { c.questions[i].answer = "Yes" }
+    for i in c.questions.indices where c.questions[i].id == recQ.id { c.questions[i].answer = "Ok" }
+    let rInFlight = Run("Yes", on: host); rInFlight.answering = Answering(q: metQ, text: "Yes", recorded: false, owner: c)
+    l1.run = rInFlight
+    l1.queue = [Core.Queued(text: "Ok", answering: Answering(q: recQ, text: "Ok", recorded: true, owner: c))]
+    l1.closed = true
+    l1.abandonPendingAnswers(reason: "window closed before sending")
+    l1.run = nil; l1.queue = []
+    check("cross-Core abandonPendingAnswers: unrecorded L1 reply reopens on owner (greenlight); recorded stays answered",
+          c.waiting.contains { $0.id == metQ.id } && !c.waiting.contains { $0.id == recQ.id })
+    // Expired inline banner reply routes to target L1 when open, falls back to Main when L1 is closed
+    l1.closed = false; let l1Before = l1.msgs.count, cBefore = c.msgs.count
+    c.reply(to: "gone ping", "my reply", questionID: UUID(), freeform: false, replyTo: l1)
+    check("cross-Core reply: expired non-freeform banner reply lands in target L1 chat when open",
+          l1.msgs.count == l1Before + 1 && c.msgs.count == cBefore)
+    l1.closed = true; let cBeforeClosed = c.msgs.count
+    c.reply(to: "gone ping 2", "my reply 2", questionID: UUID(), freeform: false, replyTo: l1)
+    check("cross-Core reply: closed target L1 falls back cleanly to Main chat",
+          c.msgs.count == cBeforeClosed + 1)
+    // Freeform reply NEVER misroutes to L1
+    l1.closed = false; let l1BeforeFree = l1.msgs.count
+    var chatQ = Question(text: "Main Chief asks?", options: ["A"], ping: false, ts: at(10, 2))
+    chatQ.host = host; c.questions.append(chatQ)
+    c.reply(to: "Main Chief asks?", "A", questionID: chatQ.id, freeform: true, replyTo: l1)
+    check("cross-Core reply: freeform Main Chief reply stays on Main and never routes to L1",
+          l1.msgs.count == l1BeforeFree && c.questions.first { $0.id == chatQ.id }?.answer == "A")
+
+    // 9. pucksRev bumps on snapshot update & host-keyed appScopedPucks disambiguates identical paths across hosts
+    let rev0 = c.pucksRev
+    c.pucks = pucks
+    let samePathPucks: [[String: Any]] = [
+        ["name": "same-a", "path": "/shared/wt", "_runHost": "devbox"],
+        ["name": "same-b", "path": "/shared/wt", "_runHost": "local"],
+    ]
+    let samePathTrees: [[String: Any]] = [
+        ["name": "same-a", "path": "/shared/wt", "project": "auth", "_runHost": "devbox"],
+        ["name": "same-b", "path": "/shared/wt", "project": "metrics", "_runHost": "local"],
+    ]
+    let hostFiltered = appScopedPucks(samePathPucks, scopes: [authScope], trees: samePathTrees, defaultHost: "devbox")
+    check("pucksRev & host-keyed treeRepoMap: pucksRev bumps on update and identical paths on two hosts stay distinct",
+          c.pucksRev == rev0 + 1 && hostFiltered.compactMap { $0["name"] as? String } == ["same-a"])
 }
