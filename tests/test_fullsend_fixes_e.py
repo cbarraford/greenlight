@@ -172,14 +172,14 @@ def test_spawn_unsets_greenlight_run_in_shell_and_session(tmp_path, monkeypatch)
 
     ade_basement._spawn("mc-aaaabbbb", str(wt), "agy", ["agy", "go"])
     new_cmd = calls[-1]
-    assert any("unset GREENLIGHT_RUN; $SHELL -lic " in str(a) for a in new_cmd)
+    assert any("env -u GREENLIGHT_RUN $SHELL -lic " in str(a) for a in new_cmd)
     assert ("set-environment", "-u", "-t", "=mc-aaaabbbb", "GREENLIGHT_RUN") in {
         tuple(new_cmd[i:i + 5]) for i in range(len(new_cmd))
     }
 
     ade_basement._spawn("mc-aaaabbbb", str(wt), "agy", ["agy", "go"], respawn=True)
     respawn_cmd = calls[-1]
-    assert any("unset GREENLIGHT_RUN; $SHELL -lic " in str(a) for a in respawn_cmd)
+    assert any("env -u GREENLIGHT_RUN $SHELL -lic " in str(a) for a in respawn_cmd)
     assert ("set-environment", "-u", "-t", "=mc-aaaabbbb", "GREENLIGHT_RUN") in {
         tuple(respawn_cmd[i:i + 5]) for i in range(len(respawn_cmd))
     }

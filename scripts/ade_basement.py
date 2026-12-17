@@ -1381,7 +1381,7 @@ def _spawn(s, path, agent, argv, respawn=False, env_path=None, extra_env=None, u
     abs_path = os.path.abspath(path)
     unsets = "".join(f"unset {var}; " for var in unset_env if re.fullmatch(r"[A-Z_][A-Z0-9_]*", var))
     inner_cmd = f"{unsets}cd -- {shlex.quote(abs_path)} || exit 1; " + shlex.join(_pane_argv(agent, argv))
-    shell_cmd = "unset GREENLIGHT_RUN; $SHELL -lic " + shlex.quote(inner_cmd) + "; exec $SHELL -l"
+    shell_cmd = "env -u GREENLIGHT_RUN $SHELL -lic " + shlex.quote(inner_cmd) + "; exec env -u GREENLIGHT_RUN $SHELL -l"
     env_flags: list[str] = []
     env_map: dict[str, str] = {"GREENLIGHT_SESSION": s, "GREENLIGHT_TMUX_SOCKET": TMUX_SOCKET,
                                "GREENLIGHT_HOME": str(HOME),
