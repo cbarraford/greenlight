@@ -176,7 +176,13 @@ async function readTermBuffer(page) {
         { timeout: 8000 }
       );
 
-      // Typing keys in terminal must never mutate the interactive tmux pane
+      // Typing keys in terminal must never mutate the interactive tmux pane; host must not invite soft keyboard
+      const hostAttrs = await page.evaluate(() => {
+        const h = document.querySelector("#stage .root:not([hidden]) .t");
+        return { ce: h?.getAttribute("contenteditable"), im: h?.getAttribute("inputmode") };
+      });
+      assert.equal(hostAttrs.ce, null, "terminal host must not have contenteditable in read-only mode");
+      assert.equal(hostAttrs.im, "none", "terminal host must have inputmode=none in read-only mode");
       await page.click("#stage");
       await page.keyboard.type("SHOULD_NOT_SEND\n");
       await page.waitForTimeout(150);

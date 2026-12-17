@@ -149,9 +149,12 @@ def test_token_lifecycle_and_permissions(tmp_path: Path, monkeypatch: pytest.Mon
     with pytest.raises(ValueError, match="symlink"):
         wt.init_token()
 
-    # Invalid UTF-8 rejected cleanly as unreadable
+    # Invalid UTF-8 and oversized (>4096 bytes) rejected cleanly as unreadable
     path.unlink()
     path.write_bytes(b"\xff\xfe\xfa\xfb" * 10)
+    os.chmod(path, 0o600)
+    assert wt.load_token() == (None, "unreadable")
+    path.write_bytes(b"a" * 4097)
     os.chmod(path, 0o600)
     assert wt.load_token() == (None, "unreadable")
     path.unlink()
@@ -283,6 +286,16 @@ def test_cli_opt_in_and_check(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, c
     assert wt.main(["check"]) == 0
     assert "web_terminal: ready" in capsys.readouterr().out
 
+    # check_status preserves resolved bind/zone for named binds ("localhost", "tailscale") on post-bind errors
+    st_loc = wt.check_status({"enabled": True, "bind": "localhost", "require_auth": False, "port": 80})
+    assert st_loc["bind_ok"] is True and st_loc["bind"] == "127.0.0.1" and st_loc["zone"] == "loopback" and st_loc["require_auth"] is False
+
+    monkeypatch.setattr(wt, "resolve_tailscale_ip", lambda: "100.77.88.99")
+    (tmp_path / "web-terminal.token").unlink()
+    st_ts = wt.check_status({"enabled": True, "bind": "tailscale"})
+    assert st_ts["bind_ok"] is True and st_ts["bind"] == "100.77.88.99" and st_ts["zone"] == "tailscale" and st_ts["require_auth"] is True
+    assert st_ts["ready"] is False and "auth token required" in st_ts["config_error"]
+
     # check_status rejects port 80 and non-integer port (matching resolve_server_settings)
     st_low = wt.check_status({"enabled": True, "port": 80})
     assert st_low["ready"] is False and "port" in st_low["config_error"]
@@ -361,9 +374,9 @@ def test_live_http_auth_capture_and_sse_stream(tmp_path: Path, monkeypatch: pyte
             assert hdrs["referrer-policy"] == "same-origin"
             assert hdrs["cache-control"] == "no-store"
 
-            # 2. DNS rebinding Host guard
-            code, _, body = _req(port, "GET", "/healthz", headers={"Host": "evil.example:8788"})
-            assert code == 403 and json.loads(body)["error"] == "forbidden_host"
+            # 2. DNS rebinding Host guard (also closes connection)
+            code, hdrs, body = _req(port, "GET", "/healthz", headers={"Host": "evil.example:8788"})
+            assert code == 403 and json.loads(body)["error"] == "forbidden_host" and hdrs.get("connection") == "close"
 
             # 3. Unauthenticated gating
             code, hdrs, _ = _req(port, "GET", "/")
@@ -596,14 +609,14 @@ def test_same_origin_post_secure_cookie_body_limits_and_stream_cap(tmp_path: Pat
         srv.server_close()
 
 
-def test_build_state_payload_non_destructive_and_tab_title(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("GREENLIGHT_HOME", str(tmp_path))
+def test_build_state_payload_non_destructive_and_tab_title(gl_home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("GREENLIGHT_ADE", "native")
     monkeypatch.setenv("GREENLIGHT_USAGE", "off")
-    # Queue a real pane event on disk; build_state_payload must NOT drain or delete it!
-    events_file = tmp_path / "pane-events.jsonl"
+    # Queue a real pane event in gl_home (rebound into greenlight.STATE); build_state_payload must NOT drain it!
+    events_file = gl_home / "pane-events.jsonl"
     events_file.write_text('{"op":"split","target":"mc-1","session":"mc-2"}\n', encoding="utf-8")
     payload = wt.build_state_payload(f"gl-wt-nd-{os.getpid()}", include_trees=True)
+    assert "listedAt" in payload["workspaces"]
     assert events_file.is_file() and "mc-2" in events_file.read_text(encoding="utf-8")
     assert "pane_events" not in payload["workspaces"]
 

@@ -6186,7 +6186,7 @@ function autoRun(){
 }
 // ---- Read-only web & phone companion mode (scripts/web_terminal.py) ----
 const isMobileViewport = () => matchMedia("(max-width:720px)").matches;
-let webES = null, webSession = "", webAuthCheck = 0, webBooted = false, webFetchSeq = 0, webForcedInFlight = false, webSignOutBtn = null;
+let webES = null, webSession = "", webAuthCheck = 0, webBooted = false, webFetchSeq = 0, webSignOutBtn = null;
 
 function webCloseDrawer(){
   if (isMobileViewport() && !document.body.classList.contains("noside")) toggleSide(true);
@@ -6432,9 +6432,7 @@ function webSyncState(data){
 
 async function webFetchState(force = false){
   if (!WEB_RO) return;
-  if (!force && webForcedInFlight) return;
   const mySeq = ++webFetchSeq;
-  if (force) webForcedInFlight = true;
   refreshing(true);
   try {
     const r = await fetch("/api/state" + (force ? "?refresh=1" : ""), {credentials: "same-origin"});
@@ -6447,10 +6445,7 @@ async function webFetchState(force = false){
   } catch {
     if (mySeq === webFetchSeq && (!webES || webES.readyState !== 1)) setRoPill("reconnecting", "Offline");
   } finally {
-    if (mySeq === webFetchSeq) {
-      webForcedInFlight = false;
-      refreshing(false);
-    }
+    if (mySeq === webFetchSeq) refreshing(false);
   }
 }
 

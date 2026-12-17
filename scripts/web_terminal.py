@@ -260,8 +260,7 @@ def load_token() -> tuple[bytes | None, str]:
             return None, "not_file"
         if stat.S_IMODE(st.st_mode) & 0o077:
             return None, "insecure_perms"
-        data = os.read(fd, 4097)
-        if len(data) > 4096:
+        if st.st_size > 4096 or len(data := os.read(fd, 4097)) > 4096:
             return None, "unreadable"
     except OSError:
         return None, "unreadable"
@@ -1190,19 +1189,21 @@ def check_status(cfg: dict[str, Any]) -> dict[str, Any]:
         "tmux_available": bool(tmux_path),
         "read_only": True,
     }
+    bind_addr, zone = raw_bind, "invalid"
     try:
-        opts = resolve_server_settings(cfg)
+        bind_addr, zone = validate_bind(raw_bind, allow_private_lan=allow_lan)
+        opts = resolve_server_settings(cfg, bind_override=bind_addr)
     except ValueError as exc:
         tok, tok_src = load_token()
-        bind_ok = not str(exc).startswith(("refusing ", "tailscale ", "no active Tailscale"))
+        bind_ok = zone != "invalid"
         port_raw = cfg.get("port")
         port_val = DEFAULT_PORT if port_raw is None else port_raw
-        req_auth = cfg.get("require_auth", True) is not False or (bind_ok and ip_zone(raw_bind) != "loopback")
+        req_auth = cfg.get("require_auth", True) is not False or (bind_ok and zone != "loopback")
         return {
             **base,
             "ready": False,
-            "bind": raw_bind,
-            "zone": ip_zone(raw_bind) if bind_ok else "invalid",
+            "bind": bind_addr,
+            "zone": zone,
             "bind_ok": bind_ok,
             "config_error": str(exc),
             "port": port_val,
