@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import errno
 import hashlib
 import hmac
 import html
@@ -244,12 +245,13 @@ def load_token() -> tuple[bytes | None, str]:
             return None, "token_too_short"
         return env_tok.encode(), "env"
     p = token_path()
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
-        fd = os.open(str(p), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        fd = os.open(str(p), flags)
     except FileNotFoundError:
         return None, "missing"
     except OSError as exc:
-        if p.is_symlink() or exc.errno == getattr(os, "ELOOP", 40):
+        if p.is_symlink() or exc.errno == errno.ELOOP:
             return None, "token_symlink"
         return None, "unreadable"
     try:
@@ -258,7 +260,9 @@ def load_token() -> tuple[bytes | None, str]:
             return None, "not_file"
         if stat.S_IMODE(st.st_mode) & 0o077:
             return None, "insecure_perms"
-        data = os.read(fd, 4096)
+        data = os.read(fd, 4097)
+        if len(data) > 4096:
+            return None, "unreadable"
     except OSError:
         return None, "unreadable"
     finally:
@@ -290,15 +294,11 @@ def init_token(*, rotate: bool = False) -> tuple[Path, bool]:
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(str(tmp), flags, 0o600)
     try:
-        os.write(fd, (tok + "\n").encode())
-        os.fchmod(fd, 0o600)
-    except BaseException:
-        os.close(fd)
-        with contextlib.suppress(OSError):
-            tmp.unlink()
-        raise
-    os.close(fd)
-    try:
+        try:
+            os.write(fd, (tok + "\n").encode())
+            os.fchmod(fd, 0o600)
+        finally:
+            os.close(fd)
         os.replace(tmp, p)
     except BaseException:
         with contextlib.suppress(OSError):
@@ -596,7 +596,7 @@ def build_state_payload(socket_name: str, *, include_trees: bool = True) -> dict
                 prev_sock = ade_basement.TMUX_SOCKET
                 ade_basement.TMUX_SOCKET = socket_name
                 try:
-                    tp = dash.trees_payload()
+                    tp = dash.trees_payload(drain_pane_events=False)
                 finally:
                     ade_basement.TMUX_SOCKET = prev_sock
             if isinstance(tp, dict):
@@ -790,10 +790,9 @@ class WebTerminalHandler(http.server.BaseHTTPRequestHandler):
             self.send_header(k, v)
         self.end_headers()
 
-    def _guard_request(self, *, head_only: bool = False, close_on_fail: bool = False) -> bool:
+    def _guard_request(self, *, head_only: bool = False) -> bool:
         if not is_allowed_peer(self._peer_ip(), allow_private_lan=self.server.allow_private_lan):
-            if close_on_fail:
-                self.close_connection = True
+            self.close_connection = True
             diag.event("web_terminal", op="guard", outcome="peer_denied", status="403")
             self._send_json(403, {"error": "forbidden_peer"}, head_only=head_only)
             return False
@@ -803,8 +802,7 @@ class WebTerminalHandler(http.server.BaseHTTPRequestHandler):
             allow_private_lan=self.server.allow_private_lan,
             allowed_hosts=self.server.allowed_hosts,
         ):
-            if close_on_fail:
-                self.close_connection = True
+            self.close_connection = True
             diag.event("web_terminal", op="guard", outcome="host_denied", status="403")
             self._send_json(403, {"error": "forbidden_host"}, head_only=head_only)
             return False
@@ -1033,12 +1031,7 @@ class WebTerminalHandler(http.server.BaseHTTPRequestHandler):
         if self.server.rate_limiter.blocked(peer):
             self.close_connection = True
             diag.event("web_terminal", op="login", outcome="rate_limited", status="429")
-            self._send_bytes(
-                429,
-                json.dumps({"error": "rate_limited"}).encode(),
-                "application/json; charset=utf-8",
-                extra_headers=[("Retry-After", str(int(RATE_WINDOW_SECS)))],
-            )
+            self._send_json(429, {"error": "rate_limited"}, extra_headers=[("Retry-After", str(int(RATE_WINDOW_SECS)))])
             return
         rc, body = self._read_post_body()
         if rc != 200:
@@ -1103,7 +1096,7 @@ class WebTerminalHandler(http.server.BaseHTTPRequestHandler):
         self._send_json(405, {"error": "read_only"}, extra_headers=[("Allow", "GET, HEAD")])
 
     def do_POST(self) -> None:  # noqa: N802
-        if not self._guard_request(close_on_fail=True):
+        if not self._guard_request():
             return
         path = urllib.parse.urlsplit(self.path).path
         if path == "/auth/login":
@@ -1114,20 +1107,13 @@ class WebTerminalHandler(http.server.BaseHTTPRequestHandler):
             return
         self._reject_read_only()
 
-    def do_PUT(self) -> None:  # noqa: N802
-        if not self._guard_request(close_on_fail=True):
-            return
-        self._reject_read_only()
+    def _handle_mutating(self) -> None:
+        if self._guard_request():
+            self._reject_read_only()
 
-    def do_DELETE(self) -> None:  # noqa: N802
-        if not self._guard_request(close_on_fail=True):
-            return
-        self._reject_read_only()
-
-    def do_PATCH(self) -> None:  # noqa: N802
-        if not self._guard_request(close_on_fail=True):
-            return
-        self._reject_read_only()
+    do_PUT = _handle_mutating
+    do_DELETE = _handle_mutating
+    do_PATCH = _handle_mutating
 
 
 def _parse_int_setting(val: Any, name: str, default: int) -> int:
@@ -1197,51 +1183,48 @@ def check_status(cfg: dict[str, Any]) -> dict[str, Any]:
     allow_lan = cfg.get("allow_private_lan") is True
     raw_bind = str(cfg.get("bind") or DEFAULT_BIND)
     sock = os.environ.get("GREENLIGHT_TMUX_SOCKET") or "greenlight"
-    tok, tok_src = load_token()
     tmux_path = bins.find("tmux")
+    base: dict[str, Any] = {
+        "enabled": enabled,
+        "allow_private_lan": allow_lan,
+        "tmux_available": bool(tmux_path),
+        "read_only": True,
+    }
     try:
         opts = resolve_server_settings(cfg)
     except ValueError as exc:
-        err = str(exc)
-        bind_ok, bind_addr, zone = True, raw_bind, "invalid"
-        try:
-            bind_addr, zone = validate_bind(raw_bind, allow_private_lan=allow_lan)
-        except ValueError:
-            bind_ok = False
-        req_auth = cfg.get("require_auth", True) is not False or (bind_ok and zone != "loopback")
+        tok, tok_src = load_token()
+        bind_ok = not str(exc).startswith(("refusing ", "tailscale ", "no active Tailscale"))
+        port_raw = cfg.get("port")
+        port_val = DEFAULT_PORT if port_raw is None else port_raw
+        req_auth = cfg.get("require_auth", True) is not False or (bind_ok and ip_zone(raw_bind) != "loopback")
         return {
-            "enabled": enabled,
+            **base,
             "ready": False,
-            "bind": bind_addr,
-            "zone": zone,
+            "bind": raw_bind,
+            "zone": ip_zone(raw_bind) if bind_ok else "invalid",
             "bind_ok": bind_ok,
-            "config_error": err,
-            "port": cfg.get("port", DEFAULT_PORT),
-            "allow_private_lan": allow_lan,
+            "config_error": str(exc),
+            "port": port_val,
             "require_auth": req_auth,
             "token_configured": tok is not None,
             "token_source": tok_src,
-            "tmux_available": bool(tmux_path),
             "socket": sock,
             "live_sessions": 0,
-            "read_only": True,
         }
     sessions = list_live_sessions(opts["socket"]) if tmux_path else []
     return {
-        "enabled": enabled,
+        **base,
         "ready": enabled,
         "bind": opts["bind"],
         "zone": opts["zone"],
         "bind_ok": True,
         "port": opts["port"],
-        "allow_private_lan": allow_lan,
         "require_auth": opts["require_auth"],
-        "token_configured": tok is not None,
-        "token_source": tok_src,
-        "tmux_available": bool(tmux_path),
+        "token_configured": opts["token"] is not None,
+        "token_source": opts["token_source"],
         "socket": opts["socket"],
         "live_sessions": len(sessions),
-        "read_only": True,
     }
 
 

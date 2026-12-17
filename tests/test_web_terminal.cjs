@@ -317,9 +317,15 @@ async function readTermBuffer(page) {
       await page.waitForSelector("body.web-ro");
       await page.waitForFunction(() => document.querySelector("#ro-pill")?.dataset?.state === "live", null, { timeout: 8000 });
 
-      // Deep-link #session=mc-work1 selects mc-work1 directly
-      await page.goto(srv.url + "/#session=mc-work1");
-      await page.waitForFunction(() => cur?.focus?.session === "mc-work1" && document.querySelector("#ro-pill")?.dataset?.state === "live", null, { timeout: 8000 });
+      // Switch to the other session via same-page hashchange, then deep-link to mc-work1
+      const initialSess = await page.evaluate(() => cur?.focus?.session);
+      const otherSess = initialSess === "mc-work1" ? "mc-shell2" : "mc-work1";
+      await page.goto(srv.url + "/#session=" + otherSess);
+      await page.waitForFunction((want) => cur?.focus?.session === want && document.querySelector("#ro-pill")?.dataset?.state === "live", otherSess, { timeout: 8000 });
+      if (otherSess !== "mc-work1") {
+        await page.goto(srv.url + "/#session=mc-work1");
+        await page.waitForFunction(() => cur?.focus?.session === "mc-work1" && document.querySelector("#ro-pill")?.dataset?.state === "live", null, { timeout: 8000 });
+      }
       await page.waitForFunction(() => {
         const b = cur?.focus?.t?.buffer?.active;
         return b && b.length > cur.focus.t.rows;

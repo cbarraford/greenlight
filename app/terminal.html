@@ -573,9 +573,9 @@ button:focus-visible,.tab:focus-visible,select:focus-visible,summary:focus-visib
 body.web-ro #ro-drawer{display:flex}
 body.web-ro #ro-pill{display:inline-flex}
 body.web-ro #newtab,body.web-ro .tab .x,body.web-ro .tm .ib,body.web-ro .ws .ib,body.web-ro .ws .ca,body.web-ro .hchips,body.web-ro #jump,body.web-ro #bfoot,body.web-ro #pvbtn,body.web-ro .ro-hide{display:none!important}
-body.web-ro #tools button.ro-btn{width:auto;min-width:var(--ds-layout-hit-target-primary);padding:0 var(--ds-space-8);gap:var(--ds-space-4);font:var(--ds-type-label-sm);white-space:nowrap}
+body.web-ro .tools .ro-btn{width:auto;min-width:var(--ds-layout-hit-target-primary);padding:0 var(--ds-space-8);gap:var(--ds-space-4);font:var(--ds-type-label-sm);white-space:nowrap}
 body.web-ro #shead .ttl:hover{background:none}
-body.web-ro #tools button.ro-btn[hidden]{display:none}
+body.web-ro .tools .ro-btn[hidden]{display:none}
 body.web-ro #stage{touch-action:none}
 @media (max-width:720px){
   body.web-ro:not(.noside) #side-scrim{display:block}
@@ -584,9 +584,9 @@ body.web-ro #stage{touch-action:none}
   body.web-ro #ro-drawer,body.web-ro #ro-close-side{display:flex}
   body.web-ro #bar{box-sizing:border-box;padding-top:env(safe-area-inset-top);height:calc(var(--ds-layout-bar-height) + env(safe-area-inset-top));padding-left:env(safe-area-inset-left);padding-right:env(safe-area-inset-right)}
   body.web-ro #stage>.root{bottom:env(safe-area-inset-bottom)}
-  body.web-ro #bar .ib,body.web-ro #tools button{width:36px;height:36px}
+  body.web-ro #bar .ib{width:36px;height:36px}
   body.web-ro .tools{padding:0 var(--ds-space-4);gap:var(--ds-space-2)}
-  body.web-ro #tools button.ro-btn{width:auto;min-width:var(--ds-layout-control-height-lg);height:var(--ds-layout-control-height-lg);padding:0 var(--ds-space-8)}
+  body.web-ro .tools .ro-btn{min-width:var(--ds-layout-control-height-lg);height:var(--ds-layout-control-height-lg);padding:0 var(--ds-space-8)}
   body.web-ro .tab{min-width:84px;height:var(--ds-layout-control-height-lg)}
   body.web-ro #tree .ws,body.web-ro #tree .tm,body.web-ro #tree .grp{min-height:36px}
   body.web-ro #find{left:var(--ds-space-8);right:var(--ds-space-8);width:auto;max-width:none}
@@ -1274,6 +1274,8 @@ function newPane(tab, cmd, session = sid(), from){  // from: the pane whose live
     ownBlocks(t); edgeScroll(t); dragCursor(p); fit.fit(); fit.observeResize(); idleOffscreen(p, host); if (tab.r.hidden) drawLoop(p, false);  // the app's split into a tab not on screen
     if (WEB_RO) {
       t.inputHandler?.dispose?.();
+      host.removeAttribute("contenteditable");
+      host.setAttribute("inputmode", "none");
       const ta = host.querySelector("textarea");
       if (ta) { ta.readOnly = true; ta.setAttribute("inputmode", "none") }
       attachTouchScroll(p, host);
@@ -2542,10 +2544,7 @@ function buildTab(x, i, prev){
     if (to !== undefined) { e.preventDefault(); all.forEach(t => t.tabIndex = -1); all[to].tabIndex = 0; all[to].focus() }
     else if (e.key === "Enter" || e.key === " ") { e.preventDefault(); show(x) }
   };
-  b.onclick = () => {
-    if (x === cur) { cancelOpen(); if (WEB_RO) { webHideEmpty(); if (isMobileViewport() && !document.body.classList.contains("noside")) toggleSide(true) } }
-    else show(x);
-  };
+  b.onclick = () => pickTab(x);
   b.onmousedown = e => { if (!WEB_RO) tabDrag(e, x) };
   b.ondblclick = e => { if (WEB_RO || e.target.closest(".ib")) return; rename(x) };
   b.oncontextmenu = e => { e.preventDefault(); menu(e, x) };
@@ -3988,10 +3987,7 @@ function renderSide(){
   const tmRow = (x, cls) => {
     const r = el("div", "tm" + (x === cur ? " on" : "") + cls); r.setAttribute("role", "treeitem"); r.dataset.k = "t" + x.key; r.setAttribute("aria-selected", x === cur);
     r.insertAdjacentHTML("beforeend", x.auto ? I.bolt(12) : paneIcon(x.focus, 12));
-    r.onclick = () => {
-      if (x === cur) { cancelOpen(); if (WEB_RO) { webHideEmpty(); if (isMobileViewport() && !document.body.classList.contains("noside")) toggleSide(true) } }
-      else show(x);
-    }; r.oncontextmenu = e => { e.preventDefault(); menu(e, x, true) };  // the current one: no re-render or refocus, so a double-click lands and its field keeps focus
+    r.onclick = () => pickTab(x); r.oncontextmenu = e => { e.preventDefault(); menu(e, x, true) };  // the current one: no re-render or refocus, so a double-click lands and its field keeps focus
     if (editing === x && editSide) { nameField(x, r); return r }
     const n = el("span", "wn"); n.textContent = shown(tabName(x)); r.append(n); r.title = WEB_RO ? (x.focus?.cwd || x.focus?.session || "") : "Double-click to rename";
     if (x !== cur && paneOf(x).some(p => p.bell)) r.insertAdjacentHTML("beforeend", I.bell(12));
@@ -6190,7 +6186,20 @@ function autoRun(){
 }
 // ---- Read-only web & phone companion mode (scripts/web_terminal.py) ----
 const isMobileViewport = () => matchMedia("(max-width:720px)").matches;
-let webES = null, webSession = "", webAuthCheck = 0, webBooted = false, webFetchSeq = 0, webSignOutBtn = null;
+let webES = null, webSession = "", webAuthCheck = 0, webBooted = false, webFetchSeq = 0, webForcedInFlight = false, webSignOutBtn = null;
+
+function webCloseDrawer(){
+  if (isMobileViewport() && !document.body.classList.contains("noside")) toggleSide(true);
+}
+
+function pickTab(x){
+  if (x === cur) {
+    cancelOpen();
+    if (WEB_RO) { webHideEmpty(); webCloseDrawer() }
+  } else {
+    show(x);
+  }
+}
 
 function setRoPill(state, label){
   const pill = $("ro-pill");
@@ -6276,13 +6285,13 @@ function webConnect(p){
   if (webSession === p.session && webES && webES.readyState !== 2) return;
   webCloseStream();
   webSession = p.session;
+  $("ro-jump").hidden = true;
   if (p.ended) {
     if (p.pendingFrame) webRenderFrame(p, p.pendingFrame);
     setRoPill("ended", "Ended");
     return;
   }
   p.pendingFrame = null;
-  $("ro-jump").hidden = true;
   setRoPill("connecting", "Connecting…");
   if (typeof EventSource !== "function") return;
   const es = new EventSource("/api/stream/" + encodeURIComponent(p.session));
@@ -6328,7 +6337,7 @@ function webOnShow(tab){
   webHideEmpty();
   webConnect(tab.focus);
   try { history.replaceState(null, "", "#session=" + encodeURIComponent(tab.focus.session)) } catch { }
-  if (isMobileViewport() && !document.body.classList.contains("noside")) toggleSide(true);
+  webCloseDrawer();
 }
 
 function webEnsureTab(s){
@@ -6341,7 +6350,10 @@ function webEnsureTab(s){
       if (s.cwd) p.cwd = s.cwd;
       p.ended = false;
     }
-    if (existing.ws !== ws) { existing.ws = ws; existing.set = "ro:" + ws }
+    if (existing.ws !== ws) {
+      existing.ws = ws; existing.set = "ro:" + ws;
+      if (existing === cur) curWs = ws;
+    }
     return existing;
   }
   const tab = mkTab(ws, {set: "ro:" + ws, name: ""});
@@ -6420,7 +6432,9 @@ function webSyncState(data){
 
 async function webFetchState(force = false){
   if (!WEB_RO) return;
+  if (!force && webForcedInFlight) return;
   const mySeq = ++webFetchSeq;
+  if (force) webForcedInFlight = true;
   refreshing(true);
   try {
     const r = await fetch("/api/state" + (force ? "?refresh=1" : ""), {credentials: "same-origin"});
@@ -6433,7 +6447,10 @@ async function webFetchState(force = false){
   } catch {
     if (mySeq === webFetchSeq && (!webES || webES.readyState !== 1)) setRoPill("reconnecting", "Offline");
   } finally {
-    if (mySeq === webFetchSeq) refreshing(false);
+    if (mySeq === webFetchSeq) {
+      webForcedInFlight = false;
+      refreshing(false);
+    }
   }
 }
 
@@ -6473,7 +6490,8 @@ function webBoot(){
   document.addEventListener("visibilitychange", () => { if (!document.hidden) webFetchState(false) });
   addEventListener("hashchange", () => {
     const want = webHashSession();
-    if (!want || cur?.focus?.session === want) return;
+    if (!want) return;
+    if (cur?.focus?.session === want) { webHideEmpty(); webCloseDrawer(); return }
     const target = tabs.find(t => t.focus?.session === want);
     if (target) show(target, false, false);
   });

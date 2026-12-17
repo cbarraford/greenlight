@@ -4694,7 +4694,7 @@ def oops(a, e):
     diag.event("dash_error", op=a[0], sub=a[1] if a[0] in ("task", "tree", "steward") else None, **diag.failure(e))
 
 
-def trees_payload(listings=None, listed_at=None, *, frame=None, board=None):
+def trees_payload(listings=None, listed_at=None, *, frame=None, board=None, drain_pane_events=True):
     """The Basement's sidebar: every worktree with its live agent and greenlight's state, the tmux panes' states, usage.
     listedAt: when its worktrees were listed, on this host's clock (listed_at: the stream's, taken before its listing), so the app
     never takes an older listing over a newer one that landed first."""
@@ -4705,7 +4705,7 @@ def trees_payload(listings=None, listed_at=None, *, frame=None, board=None):
     tmux_ok = add_resume(ts, [(w["path"], {"state": w["agent"]}) for w in ts], **shared)
     if board is not None and frame is not None:
         ug, hm = board["usage"], board.get("hostMetrics")
-        bp, rh, pe = basement_panes(frame.tmux[0]), repo_hosts(ts), pane_events()
+        bp, rh, pe = basement_panes(frame.tmux[0]), repo_hosts(ts), (pane_events() if drain_pane_events else [])
         sf = {k: board[k] for k in ("ts", "scanned", "scan_error") if k in board}
     else:
         from concurrent.futures import ThreadPoolExecutor  # noqa: PLC0415
@@ -4714,7 +4714,7 @@ def trees_payload(listings=None, listed_at=None, *, frame=None, board=None):
             f_rh = pool.submit(repo_hosts, ts)
             f_ug = pool.submit(usage_now)
             f_hm = pool.submit(host_metrics_now)
-            sf, pe = scan_facts(), pane_events()
+            sf, pe = scan_facts(), (pane_events() if drain_pane_events else [])
             bp, rh = f_bp.result(), f_rh.result()
             ug, hm = f_ug.result(), f_hm.result()
     # listOk: the listing is complete (tmux and every ADE answered): a worktree or session it lacks may still be there

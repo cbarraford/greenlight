@@ -156,12 +156,18 @@ def test_token_lifecycle_and_permissions(tmp_path: Path, monkeypatch: pytest.Mon
     assert wt.load_token() == (None, "unreadable")
     path.unlink()
 
-    # Non-regular file (directory) rejected by init_token & load_token
+    # Non-regular file (directory and FIFO) rejected non-blockingly by load_token & init_token
     path.mkdir()
     assert wt.load_token() == (None, "not_file")
     with pytest.raises(ValueError, match="non-regular"):
         wt.init_token(rotate=False)
     path.rmdir()
+
+    os.mkfifo(path)
+    try:
+        assert wt.load_token() == (None, "not_file")
+    finally:
+        path.unlink()
 
     # Env override works and validates length
     monkeypatch.setenv(wt.TOKEN_ENV, "short")
@@ -396,6 +402,9 @@ def test_live_http_auth_capture_and_sse_stream(tmp_path: Path, monkeypatch: pyte
             assert "frame-ancestors 'none'" in hdrs["content-security-policy"]
             assert _req(port, "GET", "/ghostty-web.js", headers={"Cookie": cookie_pair})[0] == 200
 
+            code, hdrs, body = _req(port, "HEAD", "/api/stream/mc-alpha", headers={"Cookie": cookie_pair})
+            assert code == 405 and hdrs.get("allow") == "GET" and body == b""
+
             code, _, body = _req(port, "GET", "/api/state?refresh=1", headers={"Cookie": cookie_pair})
             assert code == 200
             state = json.loads(body)
@@ -585,3 +594,31 @@ def test_same_origin_post_secure_cookie_body_limits_and_stream_cap(tmp_path: Pat
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_build_state_payload_non_destructive_and_tab_title(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GREENLIGHT_HOME", str(tmp_path))
+    monkeypatch.setenv("GREENLIGHT_ADE", "native")
+    monkeypatch.setenv("GREENLIGHT_USAGE", "off")
+    # Queue a real pane event on disk; build_state_payload must NOT drain or delete it!
+    events_file = tmp_path / "pane-events.jsonl"
+    events_file.write_text('{"op":"split","target":"mc-1","session":"mc-2"}\n', encoding="utf-8")
+    payload = wt.build_state_payload(f"gl-wt-nd-{os.getpid()}", include_trees=True)
+    assert events_file.is_file() and "mc-2" in events_file.read_text(encoding="utf-8")
+    assert "pane_events" not in payload["workspaces"]
+
+    # When dash.trees_payload raises, fallback sets listOk=False (never wipes client tabs)
+    import dash
+
+    def _boom(**_kw: object) -> dict[str, object]:
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(dash, "trees_payload", _boom)
+    fb = wt.build_state_payload(f"gl-wt-nd-{os.getpid()}", include_trees=True)
+    assert fb["workspaces"]["listOk"] is False
+
+    # Tab characters inside #{pane_title} must not drop the session or corrupt metadata
+    line = "\t".join(["mc-tab1", "%1", "/tmp/ws", "claude", "1700000000", "1699999900", "120", "40", "title\twith\ttabs"])
+    monkeypatch.setattr(wt, "_run_tmux_ro", lambda _s, _a, timeout=5.0: (0, line + "\n", ""))
+    live = wt.list_live_sessions("greenlight")
+    assert len(live) == 1 and live[0]["session"] == "mc-tab1" and live[0]["title"] == "title\twith\ttabs"
