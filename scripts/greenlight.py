@@ -5233,7 +5233,7 @@ def _publication_changed(key, binding, reuse, started):
     return bool(stuck_moot(key, {"ts": started} | binding, row, {}))
 
 
-def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, *, auto_ok=False, reuse=None, never_auto=False, verbatim=False, dedupe=True, publication=None):
+def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, *, auto_ok=False, reuse=None, never_auto=False, verbatim=False, dedupe=True, publication=None, extra=None):
     """Serialize the decision, audit and outbox path across concurrent scans. A question about a Full send workspace goes out as
     asks.compose writes it. auto_ok: its first option may be given for you though it's an `ask`. reuse: a record whose answers this repeats.
     never_auto: an `ask` whose written answers are never given for you either (you opened its answer window: asks.write_for).
@@ -5269,7 +5269,7 @@ def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, *, auto_o
             return {"superseded": True}
         if publication and q:
             q["binding"] = publication
-        return _ping(text, key, ws, kind, proactive, ask, q, publication=publication, reuse=bool(reuse), never_auto=never_auto or verbatim, dedupe=dedupe)
+        return _ping(text, key, ws, kind, proactive, ask, q, publication=publication, extra=extra, reuse=bool(reuse), never_auto=never_auto or verbatim, dedupe=dedupe)
 
 
 def _full_send_of(keys, *, generation=False):
@@ -5610,7 +5610,7 @@ def _schedule_deadline_wake(decision_ws, deadline):
 
 
 def _ping_dedupe_and_send(ev, q, prop, auto_failed, dedupe, text, key, display_ws, decision_ws, kind, ask,
-                          decisions_mod, delivery_meta, trail, publication=None, deadline=None):
+                          decisions_mod, delivery_meta, trail, publication=None, extra=None, deadline=None):
     """Dedupe by situation fingerprint when allowed, then deliver the composed or plain question."""
     match = None
     if dedupe and not auto_failed and not (key or "").startswith("@undo:"):
@@ -5621,7 +5621,7 @@ def _ping_dedupe_and_send(ev, q, prop, auto_failed, dedupe, text, key, display_w
                 _schedule_deadline_wake(decision_ws, match["deadline"])
             return done
     diag.event("ping", **trail)  # one trail event per ping: delivered here, or an early exit's outcome
-    meta = ((publication or {}) | ({"repeat": match["repeat"]} if match and match["repeat"] else {})
+    meta = ((publication or {}) | (extra or {}) | ({"repeat": match["repeat"]} if match and match["repeat"] else {})
             | ({"deadline": deadline} if deadline else {})) or None
     if q:  # no tier-1 answer for the caller's own options: the question asks.py wrote (or its plain one)
         res = _send_composed(q, key, display_ws, decision_ws, kind, delivery_meta, meta=meta)
@@ -5634,7 +5634,7 @@ def _ping_dedupe_and_send(ev, q, prop, auto_failed, dedupe, text, key, display_w
     return res
 
 
-def _ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, q=None, *, publication=None, reuse=False, never_auto=False, dedupe=True):
+def _ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, q=None, *, publication=None, extra=None, reuse=False, never_auto=False, dedupe=True):
     """ws: the workspaces (names) it's about; a workspace key counts as one. The app lifts their hexes until it's answered.
     kind: the sort of question, for the decision record (decisions.py); guessed from the key or the lifecycle step when not given.
     A kind autonomy.py knows gets its proposal (tier 1: answered for you and returned as {"auto": option, "id": audit id};
@@ -5684,7 +5684,7 @@ def _ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, q=None, 
         trail = trail | {"delivery": "desk"}
         ev = ev | {"delivery": "desk", "deadline": deadline}
     return _ping_dedupe_and_send(ev, q, prop, auto_failed, dedupe, text, key, display_ws, decision_ws, kind, ask,
-                                 decisions_mod, delivery_meta, trail, publication=publication, deadline=deadline)
+                                 decisions_mod, delivery_meta, trail, publication=publication, extra=extra, deadline=deadline)
 
 
 FLAP = 24 * 3600

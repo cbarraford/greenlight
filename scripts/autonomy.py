@@ -84,6 +84,7 @@ DELIVERY_DEFAULTS: dict[str, str] = {
     "cleanup": "desk",
     "agent-waiting": "desk",
     "task-stalled": "desk",  # Chief's task watch (tasks.check): a stalled task waits at the desk, not as a banner
+    "fleet-review": "desk",  # Weekly fleet review (fleet_review.py): one Desk item with up to 3 one-tap proposals
 }
 DELIVERY_KINDS = tuple(dict.fromkeys((*DELIVERY_DEFAULTS, *KINDS, *PROACTIVE)))
 T1, T2 = decisions.T1, decisions.T2

@@ -514,6 +514,58 @@ def _stale_diagnostic(rec):
     return None
 
 
+def _match_review_proposal(rec, answer):
+    """Match a one-tap answer against a fleet-review Desk item's review_proposals list."""
+    props = rec.get("review_proposals")
+    if rec.get("kind") != "fleet-review" or not isinstance(props, list):
+        return None
+    norm = " ".join(str(answer or "").lower().split())
+    return next((p for p in props if isinstance(p, dict) and " ".join(str(p.get("label") or "").lower().split()) == norm), None)
+
+
+def _deliver_fleet_review(rec_id, review_act):
+    """Execute one tapped weekly fleet-review proposal synchronously and record the result."""
+    if review_act.get("action") == "dismiss":
+        with book() as recs:
+            target = next((x for x in recs if x["id"] == rec_id), None)
+            if target is not None:
+                target.update(did="done", did_at=int(time.time()), did_said="Dismissed.")
+        return {"did": "tick", "id": rec_id, "said": "Dismissed.", "agent": False}
+    try:
+        import fleet_review  # noqa: PLC0415
+        res = fleet_review.apply_proposal(str(review_act.get("proposal_id") or ""), state=STATE)
+    except Exception as exc:  # noqa: BLE001 - release claim so user can retry on transient failure
+        res = {"ok": False, "error": str(exc)[:200]}
+    if res.get("ok"):
+        said = str(res.get("summary") or "Applied.")
+        with book() as recs:
+            target = next((x for x in recs if x["id"] == rec_id), None)
+            if target is not None:
+                target.update(did="done", did_at=int(time.time()), did_said=said, action_id=res.get("action_id"))
+        return {"did": "tick", "id": rec_id, "said": said, "agent": False}
+    why = str(res.get("error") or "could not apply proposal")
+    with book() as recs:
+        target = next((x for x in recs if x["id"] == rec_id), None)
+        if target is not None:
+            target["answer"] = target["answered"] = target["answered_ns"] = target["answer_via"] = target["choice"] = None
+            target.pop("did", None)
+    return {"did": "failed", "id": rec_id, "why": why}
+
+
+def _claim_review_act(r, answer, via):
+    """If `r` is a fleet-review Desk item and `answer` matches a proposal button, claim it or return an early response."""
+    review_act = _match_review_proposal(r, answer)
+    if review_act is None:
+        return None, None
+    if r.get("did") == "done":
+        return None, {"did": "tick", "id": r["id"], "said": str(r.get("did_said") or "Done."), "agent": False}
+    if r.get("did") == "running":
+        return None, {"did": "tick", "id": r["id"], "said": "Already applying.", "agent": False}
+    settle(r, answer, via)
+    r["did"] = "running"
+    return (r["id"], review_act), None
+
+
 def deliver(message):
     """The app's answer to a ping, recorded before any chat turn so the dashboard hears at once what became of it:
     {"did": "tick", "said", "agent"}: the tick carries it out, due now (agent: an agent gets work from it); {"did": "chief"}: Chief
@@ -523,6 +575,7 @@ def deliver(message):
     import microtick  # noqa: PLC0415
     message = reply_of(message)
     via, prefix = next(((v, p) for v, p in REPLY.items() if message.startswith(p)), (None, None))
+    claimed_review = None
     with book() as recs:
         hits = [r for r in recs if via and r["via"] == "ping" and message.startswith(f'{prefix}{r["question"]}")\n')]
         r = max(hits, key=lambda r: (is_open(r), r["ts"]), default=None)  # an open one first, then the newest
@@ -534,12 +587,18 @@ def deliver(message):
             return {"did": "stale", "why": why}
         if r["answer"] is None and r["closed"]:
             return {"did": "stale", "why": str(r["closed"]).removeprefix("resolved: ")}
-        tick = asks.by_tick(_pick(dict(r), answer)) and microtick.orchestrator_enabled()
-        if r["answer"] is None and not tick and (why := _stale_diagnostic(r)):
-            return {"did": "stale", "why": why}
-        if r["answer"] is None:  # else a retry of what's recorded: it stands, and runs once (run_answers claims it)
-            settle(r, answer, via, now=tick)
-        act = asks.chosen(r)
+        claimed_review, early = _claim_review_act(r, answer, via)
+        if early is not None:
+            return early
+        if claimed_review is None:
+            tick = asks.by_tick(_pick(dict(r), answer)) and microtick.orchestrator_enabled()
+            if r["answer"] is None and not tick and (why := _stale_diagnostic(r)):
+                return {"did": "stale", "why": why}
+            if r["answer"] is None:  # else a retry of what's recorded: it stands, and runs once (run_answers claims it)
+                settle(r, answer, via, now=tick)
+            act = asks.chosen(r)
+    if claimed_review is not None:
+        return _deliver_fleet_review(*claimed_review)
     if not tick:
         return {"did": "chief", "id": r["id"]}
     with contextlib.suppress(Exception):

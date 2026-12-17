@@ -10,6 +10,7 @@
     diag.py doctor --quick                                  the same without network checks (update.py's smoke test)
     diag.py version                                         {version, schema, compat, protocol}: the app checks it matches
     diag.py bench [--since 30d] [--json]                    the outcome scorecard per harness, model, step and repo, decision outcome rates (bench.py)
+    diag.py review [--since 7d] [--no-desk] [--json]        weekly fleet review page + one Desk item with up to 3 proposals (fleet_review.py)
 
 Events go to $GREENLIGHT_HOME/diag/events.jsonl, and the app's own events go to ~/Library/Logs/Greenlight/app.jsonl.
 Both files rotate at 5 MB and keep three old copies. Nothing is uploaded.
@@ -84,7 +85,7 @@ KNOWN_KINDS = frozenset(  # question kinds safe to name in the trail and bench; 
     STEPS
     | {s.replace("_", "-") for s in STEPS}
     | {"agent-stuck", "agent-stalled", "agent-waiting", "asked", "audit-blocked", "auth-outage", "automation-failed",
-       "bughunt-summary", "check-in", "ci-outage", "cleanup", "delete-workspace", "eod-handoff", "forge-outage", "keep-draft",
+       "bughunt-summary", "check-in", "ci-outage", "cleanup", "delete-workspace", "eod-handoff", "fleet-review", "forge-outage", "keep-draft",
        "merge-held", "milestone", "morning-brief", "proactive", "rereview", "review-request", "review-verdict", "signoff", "task-due", "task-stalled",
        "trust", "trust-prompt", "watch",
        "custom", "other"}
@@ -991,6 +992,13 @@ def report(title, text, app_events=(), execute=False, inline=False, shown=None):
 
 
 def main(argv=None):
+    raw_args = list(sys.argv[1:] if argv is None else argv)
+    if raw_args[:1] == ["review"]:
+        import fleet_review  # noqa: PLC0415 - lazy so diag.py runs standalone (update.py smoke test)
+        rc = fleet_review.main(raw_args[1:])
+        if rc:
+            sys.exit(rc)
+        return
     import argparse
     ap = argparse.ArgumentParser(prog="diag.py", description=__doc__.split("\n\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -1014,7 +1022,7 @@ def main(argv=None):
     r.add_argument("--body-file", help="the description: a file, or - for stdin")
     r.add_argument("--json", action="store_true", help='stdin is {"title", "body", "app_events", "shown"} (the app); the result includes the bundle')
     r.add_argument("--execute", action="store_true", help="file it; without this, only a preview")
-    a = ap.parse_args(argv)
+    a = ap.parse_args(raw_args)
     if a.cmd == "tail":
         ev = [e for e in read(since(a.since)) if (not a.kind or e.get("kind") == a.kind) and (not a.run or e.get("run") == a.run)]
         for e in (ev[-a.n:] if a.n > 0 else []):

@@ -557,10 +557,17 @@ def compute(after, now=None):
 
 
 def main(argv=None):
+    args = list(sys.argv[1:] if argv is None else argv)
+    if args[:1] == ["review"]:
+        import fleet_review  # noqa: PLC0415 - lazy so bench.py keeps its lightweight imports
+        rc = fleet_review.main(args[1:])
+        if rc:
+            sys.exit(rc)
+        return
     import argparse
     ap = argparse.ArgumentParser(prog="bench.py", description=__doc__.split("\n\n")[0])
     ap.add_argument("--since", default="30d")
-    a = ap.parse_args(argv)
+    a = ap.parse_args(args)
     with diag.span("bench"):
         out = compute(diag.since(a.since))
     print(json.dumps(out, indent=1))
