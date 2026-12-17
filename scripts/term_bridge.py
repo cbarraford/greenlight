@@ -1022,7 +1022,7 @@ class TermBridge:
             # Flush `opened` + marks before standby replenishment so the client never waits on `warm()`'s tmux calls.
             self._flush_out()
             # A background launch without a source must not displace the focused pane's standby.
-            if not run and (not self.pool.warm_name or valid_session(msg.get("from"))):
+            if not self._stop and not run and (not self.pool.warm_name or valid_session(msg.get("from"))):
                 self.pool.warm(cwd)
         except (OSError, ValueError):
             if tmp_file:

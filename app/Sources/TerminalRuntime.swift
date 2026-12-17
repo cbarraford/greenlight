@@ -77,7 +77,7 @@ final class Pty {
                 let data = combined
                 let b64: String? = encodeBase64 ? data.base64EncodedString() : nil
                 DispatchQueue.main.async { [weak self] in
-                    guard let self else { return }
+                    guard let self, self.fd == master else { return }
                     if let b64, let cb = self.onOutputBase64 { cb(b64) } else { self.onOutput(data) }
                 }
                 if !eof { return }
@@ -140,6 +140,9 @@ final class Pty {
         _ = ioctl(fd, TIOCSWINSZ, &ws)
     }
     func stop() {
+        onOutputBase64 = nil
+        onOutput = { _ in }
+        onExit = { _ in }
         let child = pid
         guard child > 0 else { return }
         pid = 0; src?.cancel(); src = nil; fd = -1
@@ -907,9 +910,15 @@ final class TermMetadataCache: @unchecked Sendable {
     private var ghosttyConfigSig = ""
     private var ghosttyThemeName: String?
     private var ghosttyThemePath: String?
+    private let builtinThemesDir: String
     private var ghosttyThemeStat: StatTuple?
+    private var ghosttyThemeDirStats: [StatTuple?] = []
     private var ghosttyVal: [String: String] = [:]
     private var ghosttyRefreshing = false
+
+    init(builtinThemesDir: String = "/Applications/Ghostty.app/Contents/Resources/ghostty/themes") {
+        self.builtinThemesDir = builtinThemesDir
+    }
 
     private var editorLoaded = false
     private var editorAt: Date = .distantPast
@@ -933,18 +942,22 @@ final class TermMetadataCache: @unchecked Sendable {
         }.joined(separator: "|")
     }
 
-    private static func themeFileUnchanged(home: String, themeName: String?, themePath: String?, themeStat: StatTuple?) -> Bool {
+    private static func ghosttyThemeDirs(home: String, builtinThemesDir: String) -> [String] {
+        ["\(home)/.config/ghostty/themes", builtinThemesDir]
+    }
+
+    private static func themeFileUnchanged(home: String, builtinThemesDir: String, themeName: String?, themePath: String?, themeStat: StatTuple?, themeDirStats: [StatTuple?]) -> Bool {
+        guard let themeName, !themeName.isEmpty else { return true }
+        let curDirStats = ghosttyThemeDirs(home: home, builtinThemesDir: builtinThemesDir).map { statTuple($0) }
+        guard curDirStats == themeDirStats else { return false }
         if let themePath {
             return statTuple(themePath) == themeStat
         }
-        guard let themeName, !themeName.isEmpty else { return true }
-        // Theme was named in config before the file existed: check if a direct theme file appeared.
-        let candidates = ["\(home)/.config/ghostty/themes/\(themeName)", "/Applications/Ghostty.app/Contents/Resources/ghostty/themes/\(themeName)"]
-        return candidates.allSatisfy { statTuple($0) == nil }
+        return true
     }
 
     /// Parses Ghostty config files plus the referenced theme file (pure, safe off MainActor).
-    static func parseGhosttyLook(home: String) -> (sig: String, themeName: String?, themePath: String?, themeStat: StatTuple?, val: [String: String]) {
+    static func parseGhosttyLook(home: String, builtinThemesDir: String = "/Applications/Ghostty.app/Contents/Resources/ghostty/themes") -> (sig: String, themeName: String?, themePath: String?, themeStat: StatTuple?, themeDirStats: [StatTuple?], val: [String: String]) {
         let paths = ghosttyConfigPaths(home: home)
         let sig = ghosttyConfigSignature(home: home)
         func lines(_ path: String) -> [(String, String)] {
@@ -958,6 +971,8 @@ final class TermMetadataCache: @unchecked Sendable {
         var all = cfg
         var resolvedThemeName: String?
         var resolvedThemePath: String?
+        let dirs = ghosttyThemeDirs(home: home, builtinThemesDir: builtinThemesDir)
+        var themeDirStats: [StatTuple?] = []
         if var name = cfg.last(where: { $0.0 == "theme" })?.1 {
             if name.contains(":") {  // light:A,dark:B
                 let parts = Dictionary(name.split(separator: ",").compactMap { p -> (String, String)? in
@@ -967,7 +982,7 @@ final class TermMetadataCache: @unchecked Sendable {
                 name = parts["dark"] ?? parts.values.first ?? name
             }
             resolvedThemeName = name
-            let dirs = ["\(home)/.config/ghostty/themes", "/Applications/Ghostty.app/Contents/Resources/ghostty/themes"]
+            themeDirStats = dirs.map { statTuple($0) }
             let file = dirs.lazy.compactMap { d in
                 let direct = "\(d)/\(name)"
                 if FileManager.default.fileExists(atPath: direct) { return direct }
@@ -989,7 +1004,7 @@ final class TermMetadataCache: @unchecked Sendable {
             }
         }
         let themeStat = resolvedThemePath.flatMap { statTuple($0) }
-        return (sig, resolvedThemeName, resolvedThemePath, themeStat, out)
+        return (sig, resolvedThemeName, resolvedThemePath, themeStat, themeDirStats, out)
     }
 
     static func resolveEditorApp() -> EditorInfo? {
@@ -997,6 +1012,17 @@ final class TermMetadataCache: @unchecked Sendable {
             .compactMap { bid, name in
                 NSWorkspace.shared.urlForApplication(withBundleIdentifier: bid).map { EditorInfo(bid: bid, url: $0, name: name) }
             }.first
+    }
+
+    private func storeGhosttyLocked(home: String, parsed: (sig: String, themeName: String?, themePath: String?, themeStat: StatTuple?, themeDirStats: [StatTuple?], val: [String: String])) {
+        ghosttyLoaded = true
+        ghosttyHome = home
+        ghosttyConfigSig = parsed.sig
+        ghosttyThemeName = parsed.themeName
+        ghosttyThemePath = parsed.themePath
+        ghosttyThemeStat = parsed.themeStat
+        ghosttyThemeDirStats = parsed.themeDirStats
+        ghosttyVal = parsed.val
     }
 
     /// Returns cached Ghostty look (pre-warmed off MainActor at startup). Re-checks only cheap stat()
@@ -1008,23 +1034,18 @@ final class TermMetadataCache: @unchecked Sendable {
             let tName = ghosttyThemeName
             let tPath = ghosttyThemePath
             let tStat = ghosttyThemeStat
+            let tDirStats = ghosttyThemeDirStats
             let hit = ghosttyVal
             lock.unlock()
-            if Self.themeFileUnchanged(home: home, themeName: tName, themePath: tPath, themeStat: tStat) {
+            if Self.themeFileUnchanged(home: home, builtinThemesDir: builtinThemesDir, themeName: tName, themePath: tPath, themeStat: tStat, themeDirStats: tDirStats) {
                 return hit
             }
         } else {
             lock.unlock()
         }
-        let parsed = Self.parseGhosttyLook(home: home)
+        let parsed = Self.parseGhosttyLook(home: home, builtinThemesDir: builtinThemesDir)
         lock.lock()
-        ghosttyLoaded = true
-        ghosttyHome = home
-        ghosttyConfigSig = parsed.sig
-        ghosttyThemeName = parsed.themeName
-        ghosttyThemePath = parsed.themePath
-        ghosttyThemeStat = parsed.themeStat
-        ghosttyVal = parsed.val
+        storeGhosttyLocked(home: home, parsed: parsed)
         lock.unlock()
         return parsed.val
     }
@@ -1039,27 +1060,22 @@ final class TermMetadataCache: @unchecked Sendable {
         let prevThemeName = ghosttyThemeName
         let prevThemePath = ghosttyThemePath
         let prevThemeStat = ghosttyThemeStat
+        let prevThemeDirStats = ghosttyThemeDirStats
         let prevVal = ghosttyVal
         lock.unlock()
         q.async { [weak self] in
             guard let self else { return }
             let curSig = Self.ghosttyConfigSignature(home: home)
             if prevLoaded && curSig == prevSig
-                && Self.themeFileUnchanged(home: home, themeName: prevThemeName, themePath: prevThemePath, themeStat: prevThemeStat) {
+                && Self.themeFileUnchanged(home: home, builtinThemesDir: self.builtinThemesDir, themeName: prevThemeName, themePath: prevThemePath, themeStat: prevThemeStat, themeDirStats: prevThemeDirStats) {
                 self.lock.lock()
                 self.ghosttyRefreshing = false
                 self.lock.unlock()
                 return
             }
-            let parsed = Self.parseGhosttyLook(home: home)
+            let parsed = Self.parseGhosttyLook(home: home, builtinThemesDir: self.builtinThemesDir)
             self.lock.lock()
-            self.ghosttyLoaded = true
-            self.ghosttyHome = home
-            self.ghosttyConfigSig = parsed.sig
-            self.ghosttyThemeName = parsed.themeName
-            self.ghosttyThemePath = parsed.themePath
-            self.ghosttyThemeStat = parsed.themeStat
-            self.ghosttyVal = parsed.val
+            self.storeGhosttyLocked(home: home, parsed: parsed)
             self.ghosttyRefreshing = false
             self.lock.unlock()
             if let onChange, !prevLoaded || parsed.val != prevVal {
@@ -1414,6 +1430,42 @@ final class LocalTmux: @unchecked Sendable {
     }
 }
 
+/// Gates direct `tmux -N` output until tmux emits terminal-init ESC bytes (`0x1b`),
+/// holding pre-ESC bytes (up to 4 KiB) so plain-text stderr failures never emit a false
+/// `TMUX_MARK` or leak into the terminal, while preserving pre-attach output across handoff.
+final class DirectTmuxGate {
+    static let maxHeldBytes = 4096
+    private(set) var attached = false
+    private var held: [String] = []
+    private var heldBytes = 0
+
+    /// Processes one base64 chunk. Returns `nil` while waiting for tmux terminal init,
+    /// `[tmuxMarkBase64] + held + [b64]` on the first ESC chunk, or `[b64]` once attached.
+    func accept(_ b64: String) -> [String]? {
+        if attached { return [b64] }
+        if LocalTmux.containsTerminalInit(base64: b64) {
+            attached = true
+            var out = [LocalTmux.tmuxMarkBase64]
+            out.append(contentsOf: held)
+            out.append(b64)
+            held.removeAll()
+            heldBytes = 0
+            return out
+        }
+        let n = b64.utf8.count
+        if heldBytes + n <= Self.maxHeldBytes {
+            held.append(b64)
+            heldBytes += n
+        }
+        return nil
+    }
+
+    func reset() {
+        held.removeAll()
+        heldBytes = 0
+    }
+}
+
 /// Buffers output from a first local PTY pre-forked while a cold terminal WKWebView loads (Tier 3),
 /// so `openPane` can adopt the already-running PTY and flush its output on mount without re-spawning.
 final class PreopenedPane {
@@ -1426,9 +1478,8 @@ final class PreopenedPane {
     let ws: String
     let cols: Int
     let rows: Int
-    let usedDirectTmux: Bool
+    let directGate: DirectTmuxGate?
     let pty: Pty
-    var directAttached = false
     var chunks: [String] = []
     var bufferedBytes = 0
     var gotRealOutput = false
@@ -1436,14 +1487,14 @@ final class PreopenedPane {
     var overflowed = false
     var expiry: DispatchWorkItem?
 
-    init(wid: Int, host: String, session: String, ws: String, cols: Int, rows: Int, usedDirectTmux: Bool, pty: Pty) {
+    init(wid: Int, host: String, session: String, ws: String, cols: Int, rows: Int, directGate: DirectTmuxGate?, pty: Pty) {
         self.wid = wid
         self.host = host
         self.session = session
         self.ws = ws
         self.cols = cols
         self.rows = rows
-        self.usedDirectTmux = usedDirectTmux
+        self.directGate = directGate
         self.pty = pty
     }
 
@@ -1467,9 +1518,8 @@ final class PreopenedPane {
     func cancelAndStop() {
         expiry?.cancel()
         expiry = nil
-        pty.onOutputBase64 = nil
-        pty.onExit = { _ in }
-        pty.stop()  // detaches client only; never kills the tmux session
+        directGate?.reset()
+        pty.stop()  // detaches client and clears callbacks; never kills the tmux session
         chunks.removeAll()
         bufferedBytes = 0
     }

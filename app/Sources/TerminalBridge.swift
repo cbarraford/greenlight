@@ -24,7 +24,7 @@ extension App {
             "look": look,
             "localname": greenlight.localShown,
             "editor": editorApp()?.name ?? "",
-            "hosts": sshHostsCached(),
+            "hosts": sshHosts(),
             "accent": accentSet.id,
             "font": look["font"] ?? codeFont,
             "asked": askedWorkspaces.sorted(),

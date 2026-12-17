@@ -1246,7 +1246,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         paletteTermWeb = termWeb
         let currentFloor: String = activeTermId.map { floors[$0]?.at ?? "basement" } ?? "center"
 
-        let hostsList = sshHostsCached()
+        let hostsList = sshHosts()
         let projectsList = effectiveProjList()
         let configuredList = savedProjects
         let rawOnly = windowPick(anchorWin)
@@ -2012,8 +2012,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     /// on (as followDown: never a new tab). A page still loading gets the floor and the workspace in its ready handler.
     func l1Down(_ l: L1, to f: String? = "basement", ws: (path: String, resume: [String: String])? = nil, follow: Bool = true) {
         let existed = l.tid.flatMap { termWins[$0] } != nil
+        let claimsBefore = standbyTermClaims
         let (w, tid) = l1Basement(l, floor: f, ws: ws), web = w.contentView as? WKWebView
-        let bootedNow = !existed && pendingFloor[tid] == nil && (ws == nil || pendingTermLaunch[tid] == nil)
+        let bootedNow = !existed && standbyTermClaims != claimsBefore
         l.down = true
         if !bootedNow {
             if let f { pendingFloor[tid] = f }
@@ -2263,15 +2264,16 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     }
     func discardStandbyTermWeb() {
         standbyTermWork?.cancel(); standbyTermWork = nil
-        if let web = standbyTermWeb {
-            web.stopLoading()
-            web.navigationDelegate = nil
-            paintedWebs.remove(ObjectIdentifier(web))
-            web.configuration.userContentController.removeScriptMessageHandler(forName: "term")
-        }
+        let web = standbyTermWeb
         standbyTermWeb = nil
         standbyTermReady = false
         standbyTermSig = ""
+        if let web {
+            web.navigationDelegate = nil
+            web.stopLoading()
+            paintedWebs.remove(ObjectIdentifier(web))
+            web.configuration.userContentController.removeScriptMessageHandler(forName: "term")
+        }
     }
     func claimStandbyTermWeb() -> WKWebView? {
         guard let web = standbyTermWeb else { return nil }
@@ -2466,7 +2468,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         let json = String(data: (try? JSONSerialization.data(withJSONObject: look)) ?? Data(), encoding: .utf8) ?? "{}"
         let side = !standby && (main ? opensBasement : termId(web).flatMap { pendingFloor[$0] } == "basement")  // a second Center's Basement: as l1Down asked
         q.queryItems = [.init(name: "main", value: main ? "1" : "0"), .init(name: "dev", value: devName ?? ""), .init(name: "look", value: json), .init(name: "home", value: host.isEmpty || host == "local" ? NSHomeDirectory() : ""), .init(name: "host", value: host), .init(name: "localname", value: greenlight.localShown), .init(name: "editor", value: editorApp()?.name ?? ""), .init(name: "side", value: side ? "1" : "0"), .init(name: "nativePalette", value: "1"),
-                        .init(name: "hosts", value: String(data: (try? JSONSerialization.data(withJSONObject: sshHostsCached())) ?? Data(), encoding: .utf8))]
+                        .init(name: "hosts", value: String(data: (try? JSONSerialization.data(withJSONObject: sshHosts())) ?? Data(), encoding: .utf8))]
         if standby { q.queryItems?.append(.init(name: "standby", value: "1")) }
         if let only { q.queryItems?.append(.init(name: "only", value: String(data: (try? JSONSerialization.data(withJSONObject: only)) ?? Data(), encoding: .utf8))) }
         web.loadFileURL(q.url!, allowingReadAccessTo: u.deletingLastPathComponent())
@@ -2791,11 +2793,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         guard let target = PreopenedPane.firstSavedPane(from: termStateOnDisk(wid)),
               let at = paneTarget(target.ws),
               isLocalHost(at.host),
-              !(runsScripts(target.ws) && termBridge.isReady(on: at.host)) else { return }
-        if target.ws.hasPrefix("@") {
-            let known = Set(["@local", "@" + host] + sshHostsCached().map { "@" + $0 })
-            if !known.contains(target.ws) { return }
-        }
+              !termBridge.isReady(on: at.host) else { return }
         discardPreopen(wid: wid)
         let sideOffset: CGFloat = (wid == 0 ? opensBasement : pendingFloor[wid] == "basement") ? 280 : 0
         let cols = max(40, min(240, Int(max(320, window.frame.width - sideOffset - 16) / 9)))
@@ -2814,33 +2812,33 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             exe = launch.exe; args = launch.args; cwd = nil
         }
         let p = Pty()
+        let gate = directBin != nil ? DirectTmuxGate() : nil
         let pre = PreopenedPane(wid: wid, host: at.host, session: target.session, ws: target.ws, cols: cols, rows: rows,
-                                usedDirectTmux: directBin != nil, pty: p)
-        var heldPreAttach = [String]()
-        var heldBytes = 0
+                                directGate: gate, pty: p)
         p.onOutputBase64 = { [weak self, weak pre] b64 in
             guard let self, let pre, self.preopenedPanes[wid] === pre else { return }
-            if pre.usedDirectTmux && !pre.directAttached {
-                if LocalTmux.containsTerminalInit(base64: b64) {
-                    pre.directAttached = true
-                    if !pre.appendChunk(LocalTmux.tmuxMarkBase64, realOutput: false) { self.discardPreopen(wid: wid); return }
-                    for h in heldPreAttach {
-                        if !pre.appendChunk(h, realOutput: true) { self.discardPreopen(wid: wid); return }
-                    }
-                    heldPreAttach.removeAll(); heldBytes = 0
-                } else {
-                    if heldBytes + b64.utf8.count <= 4096 { heldPreAttach.append(b64); heldBytes += b64.utf8.count }
+            let emittedMark: Bool
+            let chunks: [String]
+            if let gate = pre.directGate {
+                let wasAttached = gate.attached
+                guard let ready = gate.accept(b64) else { return }
+                emittedMark = !wasAttached
+                chunks = ready
+            } else {
+                emittedMark = false
+                chunks = [b64]
+            }
+            for (idx, chunk) in chunks.enumerated() {
+                if !pre.appendChunk(chunk, realOutput: !(emittedMark && idx == 0)) {
+                    self.discardPreopen(wid: wid)
                     return
                 }
-            }
-            if !pre.appendChunk(b64, realOutput: true) {
-                self.discardPreopen(wid: wid)
             }
         }
         p.onExit = { [weak self, weak pre] code in
             guard let self, let pre, self.preopenedPanes[wid] === pre else { return }
             pre.exitedCode = code
-            if pre.usedDirectTmux && !pre.directAttached && code != 0 {
+            if let gate = pre.directGate, !gate.attached, code != 0 {
                 self.localTmux.invalidateServer()
                 self.warmLocalTmux()
             }
@@ -2875,37 +2873,31 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             preopenedPanes.removeValue(forKey: wid)
             pre.expiry?.cancel(); pre.expiry = nil
             let p = pre.pty
-            let usedDirect = pre.usedDirectTmux
-            var directAttached = pre.directAttached
+            let gate = pre.directGate
             var gotOutput = pre.gotRealOutput
-            var heldPreAttach = [String]()
-            var heldBytes = 0
             let t0 = Date()
-            p.onOutputBase64 = { [weak self, weak web] b64 in
-                if usedDirect && !directAttached {
-                    if LocalTmux.containsTerminalInit(base64: b64) {
-                        directAttached = true
-                        if let web {
-                            self?.termFeedBatcher.enqueue(web: web, tid: tid, b64: LocalTmux.tmuxMarkBase64)
-                            for h in heldPreAttach { self?.termFeedBatcher.enqueue(web: web, tid: tid, b64: h) }
-                        }
-                        heldPreAttach.removeAll(); heldBytes = 0
-                    } else {
-                        if heldBytes + b64.utf8.count <= 4096 { heldPreAttach.append(b64); heldBytes += b64.utf8.count }
-                        return
-                    }
+            p.onOutputBase64 = { [weak self, weak web, weak p] b64 in
+                guard let self, let p, self.ptys[id] === p else { return }
+                let chunks: [String]
+                if let gate {
+                    guard let ready = gate.accept(b64) else { return }
+                    chunks = ready
+                } else {
+                    chunks = [b64]
                 }
                 if !gotOutput {
                     gotOutput = true
-                    self?.ptyPendingIn[id] = nil
+                    self.ptyPendingIn[id] = nil
                     Diag.event("pane_open", ["secs": (Date().timeIntervalSince(t0) * 1000).rounded() / 1000,
                                              "name": "preopen", "host_kind": "local", "fallback": false, "why": "preopen"])
                 }
-                if let web { self?.termFeedBatcher.enqueue(web: web, tid: tid, b64: b64) }
+                if let web {
+                    for chunk in chunks { self.termFeedBatcher.enqueue(web: web, tid: tid, b64: chunk) }
+                }
             }
             p.onExit = { [weak self, weak web, weak p] code in
                 guard let self, let p, self.ptys[id] === p else { return }
-                if usedDirect && !directAttached && code != 0 {
+                if let gate, !gate.attached, code != 0 {
                     self.localTmux.invalidateServer()
                     self.warmLocalTmux()
                     let sz = self.ptySize[id] ?? (cols: cols, rows: rows)
@@ -2918,7 +2910,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             }
             ptySize[id] = (cols, rows)
             ptys[id] = p; ptySession[id] = session
-            if usedDirect && !directAttached { ptyPendingIn[id] = ptyPendingIn[id] ?? [] } else { ptyPendingIn[id] = nil }
+            if let gate, !gate.attached { ptyPendingIn[id] = ptyPendingIn[id] ?? [] } else { ptyPendingIn[id] = nil }
             if pre.cols != cols || pre.rows != rows { p.resize(cols: cols, rows: rows) }
             if let web {
                 for chunk in pre.chunks { termFeedBatcher.enqueue(web: web, tid: tid, b64: chunk) }
@@ -3018,9 +3010,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         let fallback = (isRemote && !allowMux) || (!isRemote && !allowDirectTmux)
         let p = Pty()
         let t0 = Date()
-        var gotOutput = false, directAttached = false, fellBack = false, released = false
-        var heldPreAttach = [String]()
-        var heldBytes = 0
+        let gate = directBin != nil ? DirectTmuxGate() : nil
+        var gotOutput = false, fellBack = false, released = false
         var watchdog: DispatchWorkItem?
         let releaseSlot: () -> Void = { [weak self] in
             guard !released else { return }
@@ -3028,37 +3019,33 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             watchdog?.cancel(); watchdog = nil
             if let muxSlot { self?.sshMux.release(muxSlot) }
         }
-        p.onOutputBase64 = { [weak self, weak web] b64 in
-            if directBin != nil && !directAttached {
-                if LocalTmux.containsTerminalInit(base64: b64) {
-                    directAttached = true
-                    if let web {
-                        // Emit OSC 6973 TMUX_MARK only once direct tmux -N confirms terminal attach (never on stderr failure).
-                        self?.termFeedBatcher.enqueue(web: web, tid: tid, b64: LocalTmux.tmuxMarkBase64)
-                        for h in heldPreAttach { self?.termFeedBatcher.enqueue(web: web, tid: tid, b64: h) }
-                    }
-                    heldPreAttach.removeAll(); heldBytes = 0
-                } else {
-                    if heldBytes + b64.utf8.count <= 4096 { heldPreAttach.append(b64); heldBytes += b64.utf8.count }
-                    return
-                }
+        p.onOutputBase64 = { [weak self, weak web, weak p] b64 in
+            guard let self, let p, self.ptys[id] === p else { return }
+            let chunks: [String]
+            if let gate {
+                guard let ready = gate.accept(b64) else { return }
+                chunks = ready
+            } else {
+                chunks = [b64]
             }
             if !gotOutput {
                 gotOutput = true
                 watchdog?.cancel(); watchdog = nil
-                self?.ptyPendingIn[id] = nil
-                if !isRemote && directBin == nil && self?.localTmux.isDeaf == false {
-                    self?.warmLocalTmux()
+                self.ptyPendingIn[id] = nil
+                if !isRemote && directBin == nil && self.localTmux.isDeaf == false {
+                    self.warmLocalTmux()
                 }
                 Diag.event("pane_open", ["secs": (Date().timeIntervalSince(t0) * 1000).rounded() / 1000,
                                          "name": via, "host_kind": isRemote ? "remote" : "local", "fallback": fallback, "why": skip])
             }
-            if let web { self?.termFeedBatcher.enqueue(web: web, tid: tid, b64: b64) }
+            if let web {
+                for chunk in chunks { self.termFeedBatcher.enqueue(web: web, tid: tid, b64: chunk) }
+            }
         }
         p.onExit = { [weak self, weak web, weak p] code in
             releaseSlot()
             guard let self, !fellBack, let p, self.ptys[id] === p else { return }
-            if directBin != nil, !directAttached, code != 0 {
+            if let gate, !gate.attached, code != 0 {
                 // Direct `tmux -N` failed before terminal init (server died or deaf): discard stderr and fall back cleanly.
                 self.localTmux.invalidateServer()
                 self.warmLocalTmux()

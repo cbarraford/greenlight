@@ -832,23 +832,32 @@ func runPerfOfflineUnitTests(check: (String, Bool) -> Void) {
                     && modeStyle.stdout.contains("reverse") && hitAfterKill == nil)
         }
     }
-    // 12. TermMetadataCache & sshHostsCached: off-main-thread cache + theme-file creation/edit invalidation (#201)
+    // 12. TermMetadataCache & sshHosts: off-main-thread cache + theme-file creation/override/edit invalidation (#201)
     do {
         let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("gl-termmeta-\(UUID().uuidString)")
         let gDir = tmp.appendingPathComponent(".config/ghostty")
         let tDir = gDir.appendingPathComponent("themes")
+        let builtinDir = tmp.appendingPathComponent("builtin-themes")
         try? FileManager.default.createDirectory(at: tDir, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(at: builtinDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tmp) }
 
         let themeFile = tDir.appendingPathComponent("MyTheme")
         let cfgFile = gDir.appendingPathComponent("config")
-        // Config names MyTheme before the theme file exists
-        try? "theme = MyTheme\nfont-family = Menlo\n".write(to: cfgFile, atomically: true, encoding: .utf8)
-        let cache = TermMetadataCache()
+        // Config names lowercase `mytheme` before any file exists; verifies case-variant creation detection too
+        try? "theme = mytheme\nfont-family = Menlo\n".write(to: cfgFile, atomically: true, encoding: .utf8)
+        let cache = TermMetadataCache(builtinThemesDir: builtinDir.path)
         let beforeThemeCreated = cache.cachedGhosttyLook(home: tmp.path)
         let missingThemeOk = beforeThemeCreated["background"] == nil && beforeThemeCreated["font"] == "Menlo"
 
-        // Creating the referenced theme file later is detected without editing config
+        // Creating a bundled theme first resolves from builtinDir
+        usleep(20_000)
+        try? "background = #010203\nforeground = #abcdef\n".write(to: builtinDir.appendingPathComponent("MyTheme"), atomically: true, encoding: .utf8)
+        let fromBuiltin = cache.cachedGhosttyLook(home: tmp.path)
+        let builtinOk = fromBuiltin["background"] == "#010203" && fromBuiltin["font"] == "Menlo"
+
+        // Creating a user theme later shadows the bundled theme without editing config
+        usleep(20_000)
         try? "background = #112233\nforeground = #ddeeff\n".write(to: themeFile, atomically: true, encoding: .utf8)
         let first = cache.cachedGhosttyLook(home: tmp.path)
         let firstOk = first["background"] == "#112233" && first["foreground"] == "#ddeeff" && first["font"] == "Menlo"
@@ -865,14 +874,14 @@ func runPerfOfflineUnitTests(check: (String, Bool) -> Void) {
         }
         _ = sem.wait(timeout: .now() + 3)
         let after = cache.cachedGhosttyLook(home: tmp.path)
-        check("perf: TermMetadataCache detects newly created & edited Ghostty theme files and refreshes off-main-thread",
-              missingThemeOk && firstOk && updated.val?["background"] == "#445566" && after["background"] == "#445566")
+        check("perf: TermMetadataCache detects case-variant creation, user override of bundled theme, and off-main edits",
+              missingThemeOk && builtinOk && firstOk && updated.val?["background"] == "#445566" && after["background"] == "#445566")
 
-        // sshHostsCached picks up in-app edits immediately via stat key and warmSshHostsAsync refreshes off-main-thread
+        // sshHosts picks up in-app edits immediately via stat key and warmSshHostsAsync refreshes off-main-thread
         let sshCfg = tmp.appendingPathComponent("ssh_config")
         try? "Host alpha\n  HostName 10.0.0.1\n".write(to: sshCfg, atomically: true, encoding: .utf8)
         invalidateSshHostsCache()
-        let h1 = sshHostsCached(configPath: sshCfg.path)
+        let h1 = sshHosts(configPath: sshCfg.path)
         usleep(20_000)
         try? "Host alpha\nHost beta\n".write(to: sshCfg, atomically: true, encoding: .utf8)
         let sem2 = DispatchSemaphore(value: 0)
@@ -883,16 +892,38 @@ func runPerfOfflineUnitTests(check: (String, Bool) -> Void) {
             sem2.signal()
         }
         _ = sem2.wait(timeout: .now() + 3)
-        let h2 = sshHostsCached(configPath: sshCfg.path)
+        let h2 = sshHosts(configPath: sshCfg.path)
         usleep(20_000)
         try? "Host alpha\nHost beta\nHost gamma\n".write(to: sshCfg, atomically: true, encoding: .utf8)
-        let h3 = sshHostsCached(configPath: sshCfg.path)
+        let h3 = sshHosts(configPath: sshCfg.path)
         invalidateSshHostsCache()
-        check("perf: sshHostsCached warms off-main-thread and reflects edits immediately without stale cache",
+        check("perf: sshHosts warms off-main-thread and reflects edits immediately without stale cache",
               h1 == ["alpha"] && refreshedHosts.val == ["alpha", "beta"] && h2 == ["alpha", "beta"] && h3 == ["alpha", "beta", "gamma"])
     }
-    // 13. PreopenedPane: active tab leaf extraction, bounded output buffering, live Pty buffer/cancel, and host matching (#201 Tier 3)
+    // 13. PreopenedPane & DirectTmuxGate: active tab leaf extraction, gate buffering/cap/handoff, live Pty buffer/cancel (#201 Tier 3)
     do {
+        // DirectTmuxGate buffers pre-ESC chunks up to 4 KiB, flushes [TMUX_MARK] + held + ESC on first ESC, and preserves held chunks across handoff
+        let gate = DirectTmuxGate()
+        let pre1 = Data("pre1".utf8).base64EncodedString()
+        let pre2 = Data("pre2".utf8).base64EncodedString()
+        let oversized = String(repeating: "A", count: DirectTmuxGate.maxHeldBytes + 16)
+        let escInit = Data("\u{1b}[?1000h".utf8).base64EncodedString()
+        let after1 = Data("post".utf8).base64EncodedString()
+        let r1 = gate.accept(pre1)
+        let r2 = gate.accept(oversized)  // exceeds 4 KiB cap -> ignored without crashing
+        let r3 = gate.accept(pre2)
+        // Simulate handoff from PreopenedPane to openPane before ESC arrives
+        let handoffPre = PreopenedPane(wid: 0, host: "local", session: "mc-gate001", ws: "/w/one", cols: 80, rows: 24, directGate: gate, pty: Pty())
+        let adoptedGate = handoffPre.directGate
+        let beforeAttach = adoptedGate?.attached == false
+        let r4 = adoptedGate?.accept(escInit)
+        let r5 = adoptedGate?.accept(after1)
+        check("perf: DirectTmuxGate holds pre-ESC bytes with 4 KiB cap, preserves them across handoff, and flushes mark + held on ESC",
+              r1 == nil && r2 == nil && r3 == nil && beforeAttach
+                && adoptedGate?.attached == true
+                && r4 == [LocalTmux.tmuxMarkBase64, pre1, pre2, escInit]
+                && r5 == [after1])
+
         let saved: [String: Any] = [
             "cur": 1,
             "tabs": [
@@ -906,15 +937,15 @@ func runPerfOfflineUnitTests(check: (String, Bool) -> Void) {
             "tabs": [["ws": "/w/r", "tree": ["s": "mc-res0001", "agent": "claude"]]],
         ]
         let skipResume = PreopenedPane.firstSavedPane(from: resumeSaved)
-        let pre = PreopenedPane(wid: 0, host: "local", session: "mc-first001", ws: "/w/one", cols: 80, rows: 24, usedDirectTmux: true, pty: Pty())
+        let pre = PreopenedPane(wid: 0, host: "local", session: "mc-first001", ws: "/w/one", cols: 80, rows: 24, directGate: DirectTmuxGate(), pty: Pty())
         let c1 = pre.appendChunk(LocalTmux.tmuxMarkBase64, realOutput: false)
         let c2 = pre.appendChunk("aGVsbG8=", realOutput: true)
         let beforeOverflow = pre.chunks.count == 2 && pre.gotRealOutput && !pre.overflowed && pre.host == "local"
         let huge = String(repeating: "A", count: PreopenedPane.maxBufferBytes + 16)
         let c3 = pre.appendChunk(huge, realOutput: true)
-        // Real Pty pre-open + base64 buffering + clean cancelAndStop (verifies no data race on onOutputBase64)
+        // Real Pty pre-open + base64 buffering + clean cancelAndStop (verifies Pty.stop clears callbacks cleanly)
         let livePty = Pty()
-        let livePre = PreopenedPane(wid: 9, host: "local", session: "mc-livepre1", ws: "/tmp", cols: 80, rows: 24, usedDirectTmux: false, pty: livePty)
+        let livePre = PreopenedPane(wid: 9, host: "local", session: "mc-livepre1", ws: "/tmp", cols: 80, rows: 24, directGate: nil, pty: livePty)
         livePty.onOutputBase64 = { [weak livePre] b64 in livePre?.appendChunk(b64, realOutput: true) }
         livePty.start(cols: 80, rows: 24, exe: "/bin/sh", args: ["-c", "printf 'PREOPEN_OK\\n'; sleep 5"])
         let deadline = Date().addingTimeInterval(3.0)
@@ -927,6 +958,6 @@ func runPerfOfflineUnitTests(check: (String, Bool) -> Void) {
         check("perf: PreopenedPane extracts st.cur first leaf, buffers live Pty output safely, and enforces cap & clean stop",
               pick?.session == "mc-first001" && pick?.ws == "/w/one" && skipResume == nil
                 && c1 && c2 && beforeOverflow && !c3 && pre.overflowed && pre.chunks.isEmpty
-                && sawOutput && livePre.chunks.isEmpty && livePty.pid == 0)
+                && sawOutput && livePre.chunks.isEmpty && livePty.pid == 0 && livePty.onOutputBase64 == nil)
     }
 }

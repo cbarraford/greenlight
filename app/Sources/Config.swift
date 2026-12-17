@@ -250,12 +250,6 @@ func sshHosts(configPath: String = NSHomeDirectory() + "/.ssh/config") -> [Strin
     return result
 }
 
-/// Returns cached SSH hosts (pre-warmed off MainActor at startup). Re-checks only the single cheap
-/// `stat()` key so unchanged reads never open `~/.ssh/config` while in-app edits take effect immediately.
-func sshHostsCached(configPath: String = NSHomeDirectory() + "/.ssh/config") -> [String] {
-    sshHosts(configPath: configPath)
-}
-
 /// Refreshes the SSH host cache off the main thread; invokes `onChange` on the background queue if the list changed.
 func warmSshHostsAsync(configPath: String = NSHomeDirectory() + "/.ssh/config", onChange: (@Sendable ([String]) -> Void)? = nil) {
     DispatchQueue.global(qos: .utility).async {
