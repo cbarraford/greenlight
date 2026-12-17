@@ -4,6 +4,7 @@ import CoreAudio
 import Foundation
 import Network
 import Speech
+import SwiftUI
 
 // MARK: voice & GPT-Live unit tests
 
@@ -1411,6 +1412,82 @@ func runTranscriptTests(check: (String, Bool) -> Void) {
           heard([("Yes", false, false), ("Yes.", true, false), ("Yes", false, false), ("Yes.", true, true)]) == "Yes. Yes."
           && heard([("Hello there", false, false), ("", false, true)]) == "Hello there" && heard([("Hello", false, false), (" ", true, false)]) == "Hello")
     check("dictation: nothing heard is empty", heard([("", false, false), (" ", false, true)]).isEmpty)
+
+    // Issues #604 & #633: shared chat footer across typed and live voice views, with Clear right of Context
+    do {
+        let fc = Core(session: -9633)
+        fc.light = { _, _ in }  // keep global delegate untouched during --unittest / selfTest
+        let savedSSH = sshOverride
+        sshOverride = { _, _, _, _, onExit in onExit(0); return Process() }
+        defer { sshOverride = savedSSH }
+        let savedLook = fc.voice.look
+        defer { fc.voice.look = savedLook }
+        check("chat footer: Clear tooltip names Clear, not Start over (#604)",
+              ChatFooterBar.clearTip.hasPrefix("Clear") && !ChatFooterBar.clearTip.localizedCaseInsensitiveContains("start over"))
+        var same = true, quickBarAbove = true, detail = ""
+        for width in [CGFloat(420), CGFloat(320)] {
+            let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: width, height: 640), styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+            let h = NSHostingView(rootView: ChatView(c: fc)); h.sizingOptions = []; w.contentView = h
+            w.orderBack(nil)
+            defer { w.orderOut(nil); w.contentView = nil }
+            func settleLayout() {
+                RunLoop.main.run(until: Date() + 0.2)
+                h.layoutSubtreeIfNeeded()
+                RunLoop.main.run(until: Date() + 0.1)
+                h.layoutSubtreeIfNeeded()
+            }
+            func footerFrames() -> [NSRect] {
+                settleLayout()
+                return h.subviews.filter { k in
+                    String(describing: type(of: k)) == "KeyViewProxy" && (h.isFlipped ? h.bounds.height - k.frame.maxY : k.frame.minY) < DS.Layout.footerHeight
+                }.sorted { $0.frame.minX < $1.frame.minX }.map(\.frame)
+            }
+            func hasQuickBarAboveFooter() -> Bool {
+                func all(_ v: NSView) -> [NSView] { [v] + v.subviews.flatMap(all) }
+                let fields = all(h).compactMap { $0 as? NSTextField }.filter { $0.isEditable }
+                return fields.contains { f in
+                    let r = f.convert(f.bounds, to: h)
+                    let distFromBottom = h.isFlipped ? h.bounds.height - r.maxY : r.minY
+                    return distFromBottom >= DS.Layout.footerHeight && r.height > 0 && r.width > 0
+                }
+            }
+            for lookId in ["default", "phosphor"] {
+                fc.voice.look = lookNamed(lookId)
+                fc.voice.on = false
+                let typed = footerFrames()
+                fc.voice.on = true
+                let live = footerFrames()
+                let qb = hasQuickBarAboveFooter()
+                let fits: ([NSRect]) -> Bool = { fs in
+                    fs.count == 3
+                    && fs.allSatisfy { $0.minX >= 0 && $0.maxX <= h.bounds.width }
+                    && zip(fs, fs.dropFirst()).allSatisfy { $0.0.maxX <= $0.1.minX }
+                }
+                let aligned = typed.count == live.count && zip(typed, live).allSatisfy {
+                    abs($0.0.minX - $0.1.minX) <= 1 && abs($0.0.minY - $0.1.minY) <= 1
+                    && abs($0.0.width - $0.1.width) <= 1 && abs($0.0.height - $0.1.height) <= 1
+                }
+                if !(fits(typed) && fits(live) && aligned) {
+                    same = false
+                    detail += "\(lookId)@\(Int(width)): typed=\(typed) live=\(live) bounds=\(h.bounds); "
+                }
+                if !qb {
+                    quickBarAbove = false
+                    detail += "\(lookId)@\(Int(width)): missing StageQuickBar above footer; "
+                }
+            }
+        }
+        check("chat footer: typed and live voice views share the exact same 3 footer controls (model, Context, Clear) at 420pt and 320pt with StageQuickBar above in Default and Phosphor (#633) \(detail)", same && quickBarAbove)
+        // Clear in live voice mode hushes speech and clears context; Clear in typed mode clears context directly
+        fc.voice.on = true; fc.voice.speaking = 1; fc.voice.lines = ["Still speaking."]; fc.context = 4200
+        ChatFooterBar.performClear(fc)
+        let liveCleared = fc.voice.speaking == 0 && fc.voice.lines.isEmpty && fc.context == 0
+            && fc.msgs.first?.text.hasPrefix("Context cleared. New conversation.") == true
+        fc.voice.on = false; fc.context = 3100; fc.msgs = [Msg(.you, "hello")]
+        ChatFooterBar.performClear(fc)
+        let typedCleared = fc.context == 0 && fc.msgs.first?.text.hasPrefix("Context cleared. New conversation.") == true
+        check("chat footer: Clear resets context in typed mode and hushes + resets in live voice mode (#604, #633)", liveCleared && typedCleared)
+    }
 }
 
 /// Settings › Chat & voice › Microphone & speakers: the saved pick, its route as devices come and go, voice mode's restart when a pick moves, and the pin

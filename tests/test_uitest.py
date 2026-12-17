@@ -1236,10 +1236,14 @@ def ringed(ui1: uitest.UITestSession) -> str | None:
 
 def ring_moves(ui1: uitest.UITestSession, name: str) -> str:
     """A key typed to whatever has Center's window's keys (j, or k from the last hex) moves the ring off `name`."""
-    order = ui1.eval("dashboard", "[...document.querySelectorAll('#main .cell')].map(e => e.dataset.name)")["result"]
-    k = "k" if order.index(name) == len(order) - 1 else "j"  # the order moves: read it now
+    order = ui1.eval("dashboard", "navEls().map(e => e.dataset.name)")["result"]
+    k = "k" if order.index(name) == len(order) - 1 else "j"  # visual reading order (navEls), matching navMove()
     press(ui1, f"key:{k}@dashboard")
-    ui1.wait_for("dashboard", f"Boolean(document.activeElement?.dataset?.name) && document.activeElement.dataset.name !== {name!r}", timeout=5)
+    try:
+        ui1.wait_for("dashboard", f"Boolean(document.activeElement?.dataset?.name) && document.activeElement.dataset.name !== {name!r}", timeout=5)
+    except TimeoutError:
+        diag = ui1.eval("dashboard", "({active: document.activeElement?.tagName, name: document.activeElement?.dataset?.name, hasFocus: document.hasFocus(), page: ui.page?.name || null, view: ui.view, keysAway})")
+        raise AssertionError(f"ring_moves({name!r}) key={k!r} order={order} state.keys={ui1.state()['keys']!r} diag={diag}") from None
     return k
 
 
@@ -1962,6 +1966,8 @@ def verify_batch_keys(ui1: uitest.UITestSession) -> None:
            f"{ANSWER_PROBE}"
            "window.__sent = []; window.__post = post; post = m => m.cmd === 'answer' ? __sent.push(m) : __post(m); mc.update(ui.raw)")
         ui1.wait_for("dashboard", f"Boolean(document.querySelector('.acard[data-name={BATCH}] .open.ans'))", timeout=10)
+        # Let the initial ask RPC settle before clicking so mc.asked cannot re-render and replace the button mid-click.
+        ui1.wait_for("dashboard", f"Boolean(ui.ask[{BATCH!r}] && !ui.ask[{BATCH!r}].loading)", timeout=15)
         open_answer_sheet(ui1, BATCH)
         ok(f"mc.asked({{name: {BATCH!r}, kind: 'menu', question: 'Pick one', options: [{{key: '1', label: 'A'}}, {{key: '2', label: 'B'}}], "
            "questions: [{header: 'Q1', question: 'First?', options: ['A', 'B']}, {header: 'Q2', question: 'Second?', options: ['C', 'D']}]})")

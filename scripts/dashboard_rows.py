@@ -11,13 +11,38 @@ import placement
 import ws_state
 
 
+def _same_scanned_screen(scanned, ag, w):
+    """True when live `ag` is the same pane the scan read and the worktree hasn't printed since."""
+    if not ag or not isinstance(scanned, dict):
+        return False
+    if scanned.get("pane_key") and ag.get("paneKey") and ag["paneKey"] != scanned["pane_key"]:
+        return False
+    scanned_at = scanned.get("read_at") if scanned.get("read_at") is not None else scanned.get("out_at")
+    return scanned_at is not None and w.get("lastOutputAt") == scanned_at
+
+
+def _scanned_working(scanned):
+    """True when the scan's screen classifier (with confidence >= SURE) read the pane as working."""
+    if not isinstance(scanned, dict) or scanned.get("state") != "working":
+        return False
+    screen = scanned.get("screen")
+    if not isinstance(screen, dict) or screen.get("state") != "working":
+        return False
+    prob = screen.get("prob")
+    return prob is None or (isinstance(prob, int | float) and prob >= greenlight.SURE)
+
+
 def live_state(scanned, ag, w):
-    """The live agent's state over the scan's, except a question the scan read (agent_overlay) while only the agent's own
-    background shells keep it "working" and the worktree hasn't printed since that row's read (its `out_at`, per row: a
-    `scan --workspace` keeps the file's ts). An answer, a new turn or any other output drops the hold until a scan reads it."""
+    """The live agent's state over the scan's, preserving two unchanged-screen scan readings until the worktree prints:
+    (1) a question the scan read (agent_overlay) while only the agent's own background shells keep it "working";
+    (2) a "working" screen classification (agent.screen.state) when the fast live listing still reports "done"."""
     s = ag.get("state", scanned.get("state"))
     held = s == "working" and ag.get("shells") and scanned.get("state") == "waiting"
-    return "waiting" if held and scanned.get("out_at") is not None and w.get("lastOutputAt") == scanned["out_at"] else s
+    if held and scanned.get("out_at") is not None and w.get("lastOutputAt") == scanned["out_at"]:
+        return "waiting"
+    if s == "done" and _scanned_working(scanned) and _same_scanned_screen(scanned, ag, w):
+        return "working"
+    return s
 
 
 def live_asking(row_agent, ag):
@@ -68,8 +93,15 @@ def state_of(r, blk=None):
         return "done", "goal reached"  # merged, nothing left: the shelf, not a hex, even while an agent finishes its turn (cleanup waits on it)
     if nxt["owner"] == "ci" and nxt["step"] == "no_conflicts" and ag["state"] != "working":
         return "working", nxt["action"]
-    if ag["state"] == "working" or nxt["owner"] in ("working", "ci"):
-        return "working", "agent working" if ag["state"] == "working" else "CI running"
+    if ag["state"] == "working":
+        return "working", "agent working"
+    if nxt["owner"] == "ci":
+        return "working", "CI running"
+    if nxt["owner"] == "working":
+        action = nxt.get("action") or ""
+        if "Orca automation" in action or "outside Greenlight" in action:
+            return "working", action
+        return "queued", NEXT_SCAN
     if nxt.get("action") == NEXT_SCAN:
         return "queued", NEXT_SCAN
     if nxt["owner"] == "me":

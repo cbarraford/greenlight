@@ -1074,17 +1074,40 @@ def _is_fresh_rec(rec, now_ms):
     return bool(rec and now_ms is not None and rec.get("used") and 0 <= now_ms - rec["used"] < 15_000)
 
 
+def _pane_child_agent(p, rec=None):
+    """Detect a live agent child under pane_pid when tmux's pane_current_command momentarily flickers away (e.g. agy)."""
+    pid_s = str(p.get("pid") or "")
+    if not pid_s.isdigit():
+        return None
+    title_low = (p.get("title") or "").strip().lower()
+    if rec is None and not (title_low in ("agy", "antigravity") or title_low.startswith(("agy ", "agy\t", "antigravity "))):
+        return None
+    kids = _kids()
+    seen: set[int] = set()
+    stack = [int(pid_s)]
+    while stack:
+        cur = stack.pop()
+        for cpid, _et, args in kids.get(cur, ()):
+            if cpid in seen:
+                continue
+            seen.add(cpid)
+            exe = args.split(None, 1)[0] if args else ""
+            if kind := agent_type("", exe):
+                return kind
+            if len(seen) < 16:
+                stack.append(cpid)
+    return None
+
+
 def _pane_kind(p, owner=None, recs=None, now_ms=None):
     """Identify a Basement pane's harness without capturing its screen (handles wrapped and freshly launched panes)."""
     kind = agent_type(p["title"], p.get("cmd", ""))
     if kind:
         return kind
     rec = _pane_rec(p, owner, recs)
-    if rec is None:
-        return None
-    if last_agent.cmd(p) in last_agent.CMDS.get(rec["harness"], ()) or _is_fresh_rec(rec, now_ms):
+    if rec is not None and (last_agent.cmd(p) in last_agent.CMDS.get(rec["harness"], ()) or _is_fresh_rec(rec, now_ms)):
         return rec["harness"]
-    return None
+    return _pane_child_agent(p, rec)
 
 
 def _pane_agent_status(p, owner=None, recs=None, now_ms=None):
@@ -1093,10 +1116,11 @@ def _pane_agent_status(p, owner=None, recs=None, now_ms=None):
     direct = agent_type(title, cmd)
     rec = _pane_rec(p, owner, recs)
     fresh_rec = _is_fresh_rec(rec, now_ms)
-    kind = direct or _pane_kind(p, owner, recs, now_ms)
+    child = None if direct else _pane_child_agent(p, rec)
+    kind = direct or child or _pane_kind(p, owner, recs, now_ms)
     if not kind:
         return None, None, None, False, False
-    if not direct and rec is not None and last_agent.cmd(p) not in last_agent.CMDS.get(rec["harness"], ()):
+    if not direct and not child and rec is not None and last_agent.cmd(p) not in last_agent.CMDS.get(rec["harness"], ()):
         return kind, "working", None, False, False
     needs_tail = kind != "claude" or not ("⠀" <= title[:1] <= "⣿")
     tail = screen(p["handle"]) if needs_tail else None

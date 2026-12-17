@@ -1,7 +1,9 @@
 """Drive the native CLI in an isolated home with a real, unpublished Git worktree."""
 import json
+import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -16,7 +18,9 @@ def repo(tmp_path, monkeypatch):
     monkeypatch.setenv("GREENLIGHT_HOME", str(home))
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("GREENLIGHT_ADE", "native")
-    monkeypatch.setenv("TMUX_TMPDIR", str(tmp_path))
+    # Keep TMUX_TMPDIR short: macOS sockaddr_un.sun_path is capped at 104 bytes and pytest tmp_path exceeds it.
+    tmux_dir = tempfile.mkdtemp(prefix="gl-wb-", dir="/tmp")  # noqa: S108 - short socket dir for macOS UNIX_PATH_MAX
+    monkeypatch.setenv("TMUX_TMPDIR", tmux_dir)
     (home / "imported.json").write_text("{}")
     main.mkdir()
     git(main, "init", "-b", "main")
@@ -36,7 +40,10 @@ def repo(tmp_path, monkeypatch):
         "app": {"folder": "apps/web", "checks": ["web", "api", "docs", "publish"]},
         "fail": {"checks": ["broken"]}, "bad": {"checks": ["unknown"]},
         "escape": {"folder": "outside"}, "elsewhere": {"host": "-invalid", "checks": ["web"]}}}))
-    return tree
+    try:
+        yield tree
+    finally:
+        shutil.rmtree(tmux_dir, ignore_errors=True)
 
 
 def git(root, *args):
@@ -112,7 +119,6 @@ def test_profiles(repo):
 
 
 def test_profile_server(repo, monkeypatch):
-    import shutil
     if not shutil.which("tmux"):
         pytest.skip("Basement needs tmux")
     monkeypatch.setenv("SHELL", "/bin/sh")

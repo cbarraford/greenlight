@@ -97,7 +97,8 @@ button:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-vis
 :root{color-scheme:dark} @media (prefers-color-scheme: light){:root{color-scheme:light}}  /* following the system: light-dark() and the native scrollbars need it said (data-appearance says its own) */
 .seg{display:inline-flex;padding:2px;border-radius:var(--r-1);background:var(--fill)}
 .seg button{height:24px;padding:0 var(--sp-3);border:0;border-radius:var(--r-0);background:none;font-size:var(--fs-2);font-weight:500;color:var(--text2)}
-.seg button:hover{color:var(--text)}
+.seg button:hover:not(:disabled){color:var(--text)}
+.seg button:disabled{color:var(--ds-fg-faint);cursor:default}
 .seg button[aria-pressed=true],.seg button[aria-checked=true]{background:light-dark(var(--sheet),var(--ds-element-active));color:var(--text);box-shadow:var(--shadow-sm)}
 .search{height:28px;width:180px;border-radius:var(--r-1);border:1px solid var(--line);background:light-dark(var(--ds-bg-surface),var(--ds-element-rest));color:var(--text);padding:0 var(--sp-2);font:inherit;font-size:var(--fs-3)}
 .search:hover{border-color:var(--line-hover)} .search:focus{border-color:var(--accent)} .search::placeholder{color:var(--faint)}
@@ -463,7 +464,7 @@ button.aline:hover .aexp,button.aline:focus-visible .aexp{opacity:1}
 .fan.open .hub{left:var(--cx);top:var(--cy);transform:scale(var(--hs,.55))}
 .badge{position:absolute;left:50%;bottom:14%;transform:translateX(-50%);min-width:16px;height:16px;padding:0 5px;border-radius:var(--ds-radius-full);background:color-mix(in srgb,currentColor 14%,transparent);color:var(--hink);
   font:var(--ds-type-label-sm);line-height:16px;font-variant-numeric:tabular-nums;text-align:center}  /* a count badge in the hex's own ink (§10.5) */
-@media (prefers-reduced-motion: reduce){.fan .fp,.fan .backdrop,.fan .hub,.fieldwrap>.cell,.fan,.btn,.acard,.acard .open,.asid,.aconn,button.aline,button.aline .aexp,.hx .halo{transition:none}
+@media (prefers-reduced-motion: reduce){.fan .fp,.fan .backdrop,.fan .hub,.fieldwrap>.cell,.fan,.btn,.acard,.acard .open,.asid,.aconn,button.aline,button.aline .aexp,button.clhex,.hx .halo{transition:none}
   .hx .pulse,.stagepop,.spin,#hcard,#hcard .gl.working,.rescan.on,#hcard .mg .go i{animation:none}}
 
 /* docks: the chat's context (right) and the park (left) */
@@ -501,7 +502,7 @@ body.parkhot #park .dslot .sock polygon{stroke:var(--text2)}
 .seg button[data-view]{display:inline-flex;align-items:center;gap:var(--sp-1)}
 .seg .fsn,.fsgc{min-width:16px;height:16px;padding:0 5px;border-radius:var(--ds-radius-full);font:var(--ds-type-label-sm);line-height:16px;font-variant-numeric:tabular-nums;text-align:center;background:var(--ds-element-active);color:var(--ds-fg-default)}  /* a count badge (§10.5) */
 .seg .fsn.asks,.fsgc.asks{background:var(--ds-status-needs-solid);color:var(--ds-status-needs-on-solid)}  /* one of Chief's asks you: the attention badge (§10.11) */
-@media (max-width:900px){.seg button[data-view=fullsend] .sl{display:none}}  /* narrow: the bolt and its count say it; the button keeps its name */
+@media (max-width:900px){.seg button[data-view=fullsend] .sl,.seg button[data-view=tasks] .sl{display:none}}  /* narrow: the icon and count say it; the button keeps its name */
 #fsbox{position:fixed;right:calc(var(--dock-w) + var(--orb-w, 0px) + var(--sp-4));bottom:calc(var(--foot-h) + var(--sp-4));z-index:18;display:flex;align-items:center;gap:var(--sp-2);
   max-width:280px;height:var(--ds-layout-control-height-lg);padding:0 var(--sp-3);border:1px solid var(--ds-border-subtle);border-radius:var(--ds-radius-md);background:var(--ds-bg-surface);color:var(--ds-fg-default);text-align:left}  /* flat at rest (§5: content has no elevation) */
 #fsbox[hidden]{display:none} .fsgap{height:calc(2 * var(--sp-6))}
@@ -556,6 +557,57 @@ main.fsmode{overflow:hidden}
 @container (max-width:720px){.fsnow.recovery{display:block;grid-column:2 / -1;grid-row:2;font:var(--ds-type-label)}}
 @container (max-width:480px){.fsrow{grid-template-columns:16px minmax(0,1fr) 72px 128px} .fsage{display:none}}
 .fscols,.fsghn{display:none}  /* narrow: a group's name alone, each row keeps its bar */
+/* Chief's list panel (§10.5 pills/tags, §10.8 flat rows, §10.21 empty state) */
+.clv{display:flex;flex-direction:column;gap:var(--ds-space-16);padding:var(--ds-space-16) var(--ds-space-24) var(--ds-space-24);max-width:960px;container-type:inline-size}
+.clhead{display:flex;flex-wrap:wrap;align-items:baseline;gap:var(--ds-space-8) var(--ds-space-12);min-height:28px}
+.clhead h2{margin:0;font:var(--ds-type-title);letter-spacing:var(--ds-type-title-track);color:var(--ds-fg-default)}
+.clhead .muted{font:var(--ds-type-label);color:var(--ds-fg-muted);font-variant-numeric:tabular-nums}
+.clempty{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:var(--ds-space-8);padding:var(--ds-space-48) var(--ds-space-16);text-align:center}
+.clempty .clic{color:var(--ds-fg-faint)}
+.clempty h3{margin:0;font:var(--ds-type-title-sm);letter-spacing:var(--ds-type-title-sm-track);color:var(--ds-fg-default)}
+.clempty p{margin:0;max-width:44ch;font:var(--ds-type-body-copy);color:var(--ds-fg-muted)}
+.clsec{display:flex;flex-direction:column;gap:var(--ds-space-4)}
+.clsec h3{margin:0;font:var(--ds-type-label);color:var(--ds-fg-muted)}
+.clsh{display:inline-flex;align-items:center;gap:var(--ds-space-4);height:var(--ds-layout-control-height-sm);padding:0 var(--ds-space-8) 0 var(--ds-space-4);border:0;border-radius:var(--ds-radius-sm);background:none;font:inherit;color:inherit;cursor:default}
+button.clsh:hover{background:var(--ds-element-hover);color:var(--ds-fg-default)}
+button.clsh:focus-visible{outline:none;box-shadow:var(--ds-ring)}
+.clrows{display:flex;flex-direction:column;gap:var(--ds-space-2)} .clrows[hidden]{display:none}
+.clrow{display:grid;grid-template-columns:16px minmax(0,1fr) auto;gap:var(--ds-space-8) var(--ds-space-12);align-items:start;padding:var(--ds-space-8);border-radius:var(--ds-radius-sm)}
+.clrow:hover{background:var(--ds-element-rest)}
+.clrow:focus-visible{outline:2px solid var(--ds-accent-ring);outline-offset:-2px;box-shadow:none}
+@media (prefers-contrast: more){.clrow:focus-visible{outline-width:3px;outline-offset:-3px}}
+.clgl{display:flex;align-items:center;justify-content:center;height:16px;margin-top:var(--ds-space-2);color:var(--ds-fg-muted)}
+.clgl.stalled{color:var(--ds-status-needs-solid)}
+.clbody{display:flex;flex-direction:column;gap:var(--ds-space-4);min-width:0}
+.cltop{display:flex;flex-wrap:wrap;align-items:center;gap:var(--ds-space-4) var(--ds-space-8);min-width:0}
+.cltitle{font:var(--ds-type-strong);letter-spacing:var(--ds-type-strong-track);color:var(--ds-fg-default);overflow-wrap:anywhere}
+.clrow.done .cltitle{color:var(--ds-fg-muted)}
+.cltag{display:inline-flex;align-items:center;height:18px;padding:0 var(--ds-space-4);border-radius:var(--ds-radius-xs);background:var(--ds-element-rest);color:var(--ds-fg-muted);font:var(--ds-type-label-sm);font-variant-numeric:tabular-nums;white-space:nowrap}
+.clrow:hover .cltag{background:var(--ds-element-hover)}
+.clmeta{display:flex;flex-wrap:wrap;align-items:center;gap:var(--ds-space-4) var(--ds-space-12);font:var(--ds-type-caption);color:var(--ds-fg-muted);font-variant-numeric:tabular-nums}
+.clhexes{display:inline-flex;flex-wrap:wrap;align-items:center;gap:var(--ds-space-4)}
+.clhex{display:inline-flex;align-items:center;gap:var(--ds-space-4);height:var(--ds-layout-control-height-sm);padding:0 var(--ds-space-8) 0 var(--ds-space-4);border:0;border-radius:var(--ds-radius-xs);background:var(--ds-element-rest);color:var(--ds-fg-default);font:var(--ds-type-label-sm);white-space:nowrap;max-width:200px}
+.clhex span{overflow:hidden;text-overflow:ellipsis}
+button.clhex{transition:transform var(--ds-duration-press) var(--ds-easing-out)}
+button.clhex:hover{background:var(--ds-element-hover)}
+button.clhex:active{background:var(--ds-element-active);transform:scale(.97)}
+button.clhex:focus-visible{outline:none;box-shadow:var(--ds-ring)}
+.clrow:hover .clhex{background:var(--ds-element-hover)}
+.clrow:hover button.clhex:hover{background:var(--ds-element-active)}
+.clhex.gone{color:var(--ds-fg-muted)}
+.clhex svg{flex-shrink:0}
+.clwhen{display:inline-flex;flex-wrap:wrap;align-items:center;gap:var(--ds-space-8)}
+.cldue.overdue{color:var(--ds-status-needs-fg);font-weight:500}
+.clnote{font:var(--ds-type-body-copy);letter-spacing:var(--ds-type-body-copy-track);color:var(--ds-fg-muted);overflow-wrap:anywhere;max-width:var(--ds-layout-measure)}
+.clact{display:flex;align-items:center;gap:var(--ds-space-4);flex-shrink:0}
+.clact .btn.quiet{height:var(--ds-layout-control-height-sm);padding:0 var(--ds-space-8);background:none;color:var(--ds-fg-muted);gap:var(--ds-space-4)}
+.clact .btn.quiet:hover:not(:disabled){background:var(--ds-element-hover);color:var(--ds-fg-default)}
+.clact .btn.quiet:active:not(:disabled){background:var(--ds-element-active)}
+.clact .btn.quiet:disabled{color:var(--ds-fg-faint)}
+@container (max-width:720px){
+  .clrow{grid-template-columns:16px minmax(0,1fr)}
+  .clact{grid-column:2;flex-wrap:wrap;padding-top:var(--ds-space-4)}
+}
 @container (min-width:880px){  /* wide: the stage matrix. Each lifecycle's steps are columns; a row's bar becomes a rail with a dot per step */
   .fsrow,.fsgh{grid-template-columns:16px minmax(128px,220px) minmax(min(calc(var(--fsn) * 32px),340px),calc(var(--fsn) * 56px)) minmax(120px,1fr) 32px 128px}
   .fsgh{display:grid;gap:var(--sp-4);align-items:end;padding:0 var(--sp-2) var(--sp-1);position:sticky;top:0;z-index:1;background:var(--ds-bg-canvas)}
@@ -1227,7 +1279,7 @@ body:has(>main.ov){background:var(--canvas)}
 <main id="main" class="ov"><div class="empty" role="status"><span class="ehex wait" aria-hidden="true"><i class="spin"></i></span><h2 class="eh sm">Connecting</h2><p class="ep">Loading your workspaces and agent activity.</p><small class="etry"></small></div></main>
 <div class="foot" id="foot"></div>
 <script id="ds-icons">/* generated by scripts/icons.py from brand/icons: edit the SVGs, then run `icons.py generate`. The agent marks (claude, openai) are from lobe-icons, MIT: brand/icons/marks/LICENSE.lobe-icons */
-const DS_ICONS = {"agy":[24,"f",[["path",{"d":"M12 1.5l2.7 7.8L22.5 12l-7.8 2.7L12 22.5l-2.7-7.8L1.5 12l7.8-2.7L12 1.5z"}]]],"alert":[16,"s",[["path",{"d":"M7.13 2.5a1 1 0 0 1 1.74 0l5.4 9.5a1 1 0 0 1-.87 1.5H2.6a1 1 0 0 1-.87-1.5zM8 6.25v3M8 11.25h.01"}]]],"arrow-up":[16,"s",[["path",{"d":"M8 13.5v-11M3.5 7 8 2.5 12.5 7"}]]],"attach":[16,"s",[["path",{"d":"M13 7.25 7.9 12.35a3.2 3.2 0 0 1-4.53-4.53l5.3-5.3a2.13 2.13 0 0 1 3.02 3.02L6.4 10.83a1.07 1.07 0 0 1-1.51-1.51l4.6-4.6"}]]],"bell":[16,"s",[["path",{"d":"M4.5 7a3.5 3.5 0 0 1 7 0c0 3.5 1.75 5 1.75 5H2.75S4.5 10.5 4.5 7zM6.75 14h2.5"}]]],"bell-fill":[16,"f",[["path",{"d":"M4.5 7a3.5 3.5 0 0 1 7 0c0 3.5 1.75 5 1.75 5H2.75S4.5 10.5 4.5 7z"}],["path",{"d":"M6.5 13.25h3v1.25h-3z"}]]],"bolt":[16,"s",[["path",{"d":"M9 1.5 3.5 9H8l-1 5.5L12.5 7H8z"}]]],"bookmark":[16,"s",[["path",{"d":"M4 2.5h8v11l-4-3-4 3z"}]]],"branch":[16,"s",[["circle",{"cx":"5","cy":"3.5","r":"1.5"}],["circle",{"cx":"5","cy":"12.5","r":"1.5"}],["circle",{"cx":"11","cy":"4.5","r":"1.5"}],["path",{"d":"M5 5v6M11 6c0 2.75-2.5 3.5-6 4.75"}]]],"brush":[16,"s",[["path",{"d":"M13.5 2.5 8.25 7.75M8.25 7.75c-1.9-.35-3.5.9-3.5 2.85 0 1.25-.75 2.4-2.25 2.9 3.6.75 6.5-.85 6.5-3.6z"}]]],"captions":[16,"s",[["rect",{"height":"10","rx":"2","width":"12.5","x":"1.75","y":"3"}],["path",{"d":"M4.75 7h3M9.75 7h1.5M4.75 9.75h1.5M8.25 9.75h3"}]]],"captions-fill":[16,"f",[["path",{"d":"M3.5 2.25h9a2.5 2.5 0 0 1 2.5 2.5v6.5a2.5 2.5 0 0 1 -2.5 2.5h-9a2.5 2.5 0 0 1 -2.5 -2.5v-6.5a2.5 2.5 0 0 1 2.5 -2.5zM4.75 6.25h2.25a0.75 0.75 0 0 1 0.75 0.75v0a0.75 0.75 0 0 1 -0.75 0.75h-2.25a0.75 0.75 0 0 1 -0.75 -0.75v-0a0.75 0.75 0 0 1 0.75 -0.75zM9.75 6.25h1.5a0.75 0.75 0 0 1 0.75 0.75v0a0.75 0.75 0 0 1 -0.75 0.75h-1.5a0.75 0.75 0 0 1 -0.75 -0.75v-0a0.75 0.75 0 0 1 0.75 -0.75zM4.75 9h0.75a0.75 0.75 0 0 1 0.75 0.75v0a0.75 0.75 0 0 1 -0.75 0.75h-0.75a0.75 0.75 0 0 1 -0.75 -0.75v-0a0.75 0.75 0 0 1 0.75 -0.75zM8.25 9h3a0.75 0.75 0 0 1 0.75 0.75v0a0.75 0.75 0 0 1 -0.75 0.75h-3a0.75 0.75 0 0 1 -0.75 -0.75v-0a0.75 0.75 0 0 1 0.75 -0.75z","fill-rule":"evenodd"}]]],"chat":[16,"s",[["path",{"d":"M2.5 4.25A1.75 1.75 0 0 1 4.25 2.5h7.5a1.75 1.75 0 0 1 1.75 1.75v5.5a1.75 1.75 0 0 1-1.75 1.75H7.25L4.5 13.75v-2.25h-.25A1.75 1.75 0 0 1 2.5 9.75z"}]]],"chat-text":[16,"s",[["path",{"d":"M2.5 4.25A1.75 1.75 0 0 1 4.25 2.5h7.5a1.75 1.75 0 0 1 1.75 1.75v5.5a1.75 1.75 0 0 1-1.75 1.75H7.25L4.5 13.75v-2.25h-.25A1.75 1.75 0 0 1 2.5 9.75z"}],["path",{"d":"M5.5 5.75h5M5.5 8.25h3"}]]],"check":[16,"s",[["path",{"d":"M3 8.5l3.25 3.25L13 5"}]]],"chevron-down":[16,"s",[["path",{"d":"M3.5 6 8 10.5 12.5 6"}]]],"chevron-left":[16,"s",[["path",{"d":"M10 3.5 5.5 8 10 12.5"}]]],"chevron-right":[16,"s",[["path",{"d":"M6 3.5 10.5 8 6 12.5"}]]],"chevron-up":[16,"s",[["path",{"d":"M3.5 10 8 5.5 12.5 10"}]]],"chevron-up-down":[16,"s",[["path",{"d":"M5 6 8 3l3 3M5 10l3 3 3-3"}]]],"ci":[16,"s",[["circle",{"cx":"3.5","cy":"8","r":"1.5"}],["circle",{"cx":"8","cy":"8","r":"1.5"}],["circle",{"cx":"12.5","cy":"8","r":"1.5"}],["path",{"d":"M5 8h1.5M9.5 8H11"}]]],"claude":[24,"f",[["path",{"d":"M4.709 15.955l4.72-2.647.08-.23-.08-.128H9.2l-.79-.048-2.698-.073-2.339-.097-2.266-.122-.571-.121L0 11.784l.055-.352.48-.321.686.06 1.52.103 2.278.158 1.652.097 2.449.255h.389l.055-.157-.134-.098-.103-.097-2.358-1.596-2.552-1.688-1.336-.972-.724-.491-.364-.462-.158-1.008.656-.722.881.06.225.061.893.686 1.908 1.476 2.491 1.833.365.304.145-.103.019-.073-.164-.274-1.355-2.446-1.446-2.49-.644-1.032-.17-.619a2.97 2.97 0 01-.104-.729L6.283.134 6.696 0l.996.134.42.364.62 1.414 1.002 2.229 1.555 3.03.456.898.243.832.091.255h.158V9.01l.128-1.706.237-2.095.23-2.695.08-.76.376-.91.747-.492.584.28.48.685-.067.444-.286 1.851-.559 2.903-.364 1.942h.212l.243-.242.985-1.306 1.652-2.064.73-.82.85-.904.547-.431h1.033l.76 1.129-.34 1.166-1.064 1.347-.881 1.142-1.264 1.7-.79 1.36.073.11.188-.02 2.856-.606 1.543-.28 1.841-.315.833.388.091.395-.328.807-1.969.486-2.309.462-3.439.813-.042.03.049.061 1.549.146.662.036h1.622l3.02.225.79.522.474.638-.079.485-1.215.62-1.64-.389-3.829-.91-1.312-.329h-.182v.11l1.093 1.068 2.006 1.81 2.509 2.33.127.578-.322.455-.34-.049-2.205-1.657-.851-.747-1.926-1.62h-.128v.17l.444.649 2.345 3.521.122 1.08-.17.353-.608.213-.668-.122-1.374-1.925-1.415-2.167-1.143-1.943-.14.08-.674 7.254-.316.37-.729.28-.607-.461-.322-.747.322-1.476.389-1.924.315-1.53.286-1.9.17-.632-.012-.042-.14.018-1.434 1.967-2.18 2.945-1.726 1.845-.414.164-.717-.37.067-.662.401-.589 2.388-3.036 1.44-1.882.93-1.086-.006-.158h-.055L4.132 18.56l-1.13.146-.487-.456.061-.746.231-.243 1.908-1.312-.006.006z"}]]],"clear":[16,"s",[["circle",{"cx":"8","cy":"8","r":"6.25"}],["path",{"d":"M6 6l4 4M10 6l-4 4"}]]],"close":[16,"s",[["path",{"d":"M4 4l8 8M12 4l-8 8"}]]],"collapse":[16,"s",[["path",{"d":"M13.5 6.5h-4v-4M9.5 6.5l4-4M2.5 9.5h4v4M6.5 9.5l-4 4"}]]],"compose":[16,"s",[["path",{"d":"M13.5 9v3.5a1 1 0 0 1-1 1h-9a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1H7M11.5 1.75l2.75 2.75L9 9.75H6.25V7z"}]]],"conflict":[16,"s",[["circle",{"cx":"4.5","cy":"3.5","r":"1.5"}],["circle",{"cx":"4.5","cy":"12.5","r":"1.5"}],["path",{"d":"M4.5 5v6M9.5 6.5l4 4M13.5 6.5l-4 4"}]]],"contrast":[16,"s",[["circle",{"cx":"8","cy":"8","r":"6.25"}],["path",{"d":"M8 1.75v12.5M8 4.5h4.75M8 8h6.25M8 11.5h4.75"}]]],"copy":[16,"s",[["rect",{"height":"8","rx":"1.5","width":"8","x":"5.5","y":"5.5"}],["path",{"d":"M10.5 5.5V4A1.5 1.5 0 0 0 9 2.5H4A1.5 1.5 0 0 0 2.5 4v5A1.5 1.5 0 0 0 4 10.5h1.5"}]]],"crashed":[16,"s",[["path",{"d":"M14.01 10.49 10.49 14.01 5.51 14.01 1.99 10.49 1.99 5.51 5.51 1.99 10.49 1.99 14.01 5.51z"}],["path",{"d":"M6 6l4 4M10 6l-4 4"}]]],"crashed-fill":[16,"f",[["path",{"d":"M14.7 10.77 10.77 14.7 5.23 14.7 1.3 10.77 1.3 5.23 5.23 1.3 10.77 1.3 14.7 5.23zM9.63 5.24 10.76 6.37 9.13 8 10.76 9.63 9.63 10.76 8 9.13 6.37 10.76 5.24 9.63 6.87 8 5.24 6.37 6.37 5.24 8 6.87z","fill-rule":"evenodd"}]]],"diff":[16,"s",[["path",{"d":"M9 1.75H4.75a1 1 0 0 0-1 1v10.5a1 1 0 0 0 1 1h6.5a1 1 0 0 0 1-1V5zM9 1.75V5h3.25"}],["path",{"d":"M8 6.5v3M6.5 8h3M6.5 11.75h3"}]]],"done":[16,"s",[["circle",{"cx":"8","cy":"8","r":"6.25"}],["path",{"d":"M5.25 8.25 7.1 10.1l3.65-3.85"}]]],"done-fill":[16,"f",[["path",{"d":"M1 8a7 7 0 1 0 14 0a7 7 0 1 0 -14 0zM4.35 8.88 7.12 11.53 11.67 6.86 10.53 5.74 7.08 9.27 5.45 7.72z","fill-rule":"evenodd"}]]],"download":[16,"s",[["path",{"d":"M8 2.5v8M4.5 7 8 10.5 11.5 7M3 13.5h10"}]]],"edit":[16,"s",[["path",{"d":"M10.5 2.5l3 3L6 13H3v-3zM9 4l3 3"}]]],"expand":[16,"s",[["path",{"d":"M9.5 2.5h4v4M13.5 2.5 9.5 6.5M6.5 13.5h-4v-4M2.5 13.5l4-4"}]]],"external":[16,"s",[["path",{"d":"M9.5 2.5h4v4M13.5 2.5 7.5 8.5M12 9.5v3a1 1 0 0 1-1 1H3.5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1h3"}]]],"file":[16,"s",[["path",{"d":"M9 1.75H4.75a1 1 0 0 0-1 1v10.5a1 1 0 0 0 1 1h6.5a1 1 0 0 0 1-1V5zM9 1.75V5h3.25"}]]],"file-text":[16,"s",[["path",{"d":"M9 1.75H4.75a1 1 0 0 0-1 1v10.5a1 1 0 0 0 1 1h6.5a1 1 0 0 0 1-1V5zM9 1.75V5h3.25"}],["path",{"d":"M6 8.5h4M6 11h4"}]]],"flag":[16,"s",[["path",{"d":"M3.5 14V2.5M3.5 3H12l-1.75 3.25L12 9.5H3.5"}]]],"folder":[16,"s",[["path",{"d":"M2 4.5A1.5 1.5 0 0 1 3.5 3h2.6l1.5 1.5H12.5A1.5 1.5 0 0 1 14 6v6a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 12z"}]]],"graduation":[16,"s",[["path",{"d":"M8 3 1.5 6.25 8 9.5l6.5-3.25zM4 7.5v3.25c1 .95 2.4 1.5 4 1.5s3-.55 4-1.5V7.5M14.5 6.25v4"}]]],"grid":[16,"s",[["rect",{"height":"4.5","rx":"1","width":"4.5","x":"2.5","y":"2.5"}],["rect",{"height":"4.5","rx":"1","width":"4.5","x":"9","y":"2.5"}],["rect",{"height":"4.5","rx":"1","width":"4.5","x":"2.5","y":"9"}],["rect",{"height":"4.5","rx":"1","width":"4.5","x":"9","y":"9"}]]],"hammer":[16,"s",[["path",{"d":"M9.75 2.25l4 4-1.75 1.75-4-4zM8 6 2.5 11.5a1.41 1.41 0 0 0 2 2L10 8"}]]],"hex":[16,"s",[["path",{"d":"M8 1.75l5.4 3.13v6.24L8 14.25l-5.4-3.13V4.88z"}]]],"hex-fill":[16,"f",[["path",{"d":"M8 1 14.06 4.5 14.06 11.5 8 15 1.94 11.5 1.94 4.5z"}]]],"host":[16,"s",[["rect",{"height":"8.5","rx":"1.5","width":"12.5","x":"1.75","y":"2.5"}],["path",{"d":"M5.5 13.75h5M8 11v2.75"}]]],"info":[16,"s",[["circle",{"cx":"8","cy":"8","r":"6.25"}],["path",{"d":"M8 7.25v3.75M8 5h.01"}]]],"keyboard":[16,"s",[["rect",{"height":"8.5","rx":"1.75","width":"13","x":"1.5","y":"3.75"}],["path",{"d":"M4.25 6.5h.01M6.75 6.5h.01M9.25 6.5h.01M11.75 6.5h.01M5 9.5h6"}]]],"laptop":[16,"s",[["path",{"d":"M3.25 10.5V4.25A1.25 1.25 0 0 1 4.5 3h7a1.25 1.25 0 0 1 1.25 1.25v6.25M1.75 13h12.5l-1.5-2.5H3.25z"}]]],"lightbulb":[16,"s",[["path",{"d":"M6 12.25h4M6.75 14.25h2.5M5.75 10.25C4.6 9.4 3.75 8.1 3.75 6.5a4.25 4.25 0 0 1 8.5 0c0 1.6-.85 2.9-2 3.75z"}]]],"lock":[16,"s",[["rect",{"height":"7","rx":"1.5","width":"10","x":"3","y":"7"}],["path",{"d":"M5.25 7V5a2.75 2.75 0 0 1 5.5 0v2"}]]],"merge":[16,"s",[["circle",{"cx":"4.5","cy":"3.5","r":"1.5"}],["circle",{"cx":"4.5","cy":"12.5","r":"1.5"}],["circle",{"cx":"11.5","cy":"9","r":"1.5"}],["path",{"d":"M4.5 5v6M4.5 5c0 2.75 2.5 4 5.5 4"}]]],"mic":[16,"s",[["rect",{"height":"7.5","rx":"2.25","width":"4.5","x":"5.75","y":"1.75"}],["path",{"d":"M3.5 7.75a4.5 4.5 0 0 0 9 0M8 12.25v2"}]]],"mic-off":[16,"s",[["rect",{"height":"7.5","rx":"2.25","width":"4.5","x":"5.75","y":"1.75"}],["path",{"d":"M3.5 7.75a4.5 4.5 0 0 0 9 0M8 12.25v2"}],["path",{"d":"M2.5 2.5l11 11"}]]],"mr":[16,"s",[["circle",{"cx":"4.5","cy":"3.5","r":"1.5"}],["circle",{"cx":"4.5","cy":"12.5","r":"1.5"}],["circle",{"cx":"11.5","cy":"12.5","r":"1.5"}],["path",{"d":"M4.5 5v6M11.5 11V6.5a2 2 0 0 0-2-2H7M8.5 3 7 4.5 8.5 6"}]]],"needs":[16,"s",[["path",{"d":"M8 1.75 14.25 8 8 14.25 1.75 8z"}],["path",{"d":"M8 5.25v3.25M8 10.75h.01"}]]],"needs-fill":[16,"f",[["path",{"d":"M8 0.75 15.25 8 8 15.25 0.75 8zM7.2 4.5h1.6v4.5H7.2zM7.2 10.2h1.6v1.6H7.2z","fill-rule":"evenodd"}]]],"openai":[24,"f",[["path",{"d":"M9.205 8.658v-2.26c0-.19.072-.333.238-.428l4.543-2.616c.619-.357 1.356-.523 2.117-.523 2.854 0 4.662 2.212 4.662 4.566 0 .167 0 .357-.024.547l-4.71-2.759a.797.797 0 00-.856 0l-5.97 3.473zm10.609 8.8V12.06c0-.333-.143-.57-.429-.737l-5.97-3.473 1.95-1.118a.433.433 0 01.476 0l4.543 2.617c1.309.76 2.189 2.378 2.189 3.948 0 1.808-1.07 3.473-2.76 4.163zM7.802 12.703l-1.95-1.142c-.167-.095-.239-.238-.239-.428V5.899c0-2.545 1.95-4.472 4.591-4.472 1 0 1.927.333 2.712.928L8.23 5.067c-.285.166-.428.404-.428.737v6.898zM12 15.128l-2.795-1.57v-3.33L12 8.658l2.795 1.57v3.33L12 15.128zm1.796 7.23c-1 0-1.927-.332-2.712-.927l4.686-2.712c.285-.166.428-.404.428-.737v-6.898l1.974 1.142c.167.095.238.238.238.428v5.233c0 2.545-1.974 4.472-4.614 4.472zm-5.637-5.303l-4.544-2.617c-1.308-.761-2.188-2.378-2.188-3.948A4.482 4.482 0 014.21 6.327v5.423c0 .333.143.571.428.738l5.947 3.449-1.95 1.118a.432.432 0 01-.476 0zm-.262 3.9c-2.688 0-4.662-2.021-4.662-4.519 0-.19.024-.38.047-.57l4.686 2.71c.286.167.571.167.856 0l5.97-3.448v2.26c0 .19-.07.333-.237.428l-4.543 2.616c-.619.357-1.356.523-2.117.523zm5.899 2.83a5.947 5.947 0 005.827-4.756C22.287 18.339 24 15.84 24 13.296c0-1.665-.713-3.282-1.998-4.448.119-.5.19-.999.19-1.498 0-3.401-2.759-5.947-5.946-5.947-.642 0-1.26.095-1.88.31A5.962 5.962 0 0010.205 0a5.947 5.947 0 00-5.827 4.757C1.713 5.447 0 7.945 0 10.49c0 1.666.713 3.283 1.998 4.448-.119.5-.19 1-.19 1.499 0 3.401 2.759 5.946 5.946 5.946.642 0 1.26-.095 1.88-.309a5.96 5.96 0 004.162 1.713z"}]]],"palette":[16,"s",[["path",{"d":"M8 1.75a6.25 6.25 0 1 0 0 12.5c.9 0 1.4-.6 1.4-1.3 0-1-.95-1.35-.95-2.3 0-.85.6-1.4 1.5-1.4h1.6a2.7 2.7 0 0 0 2.7-2.7C14.25 4.3 11.5 1.75 8 1.75z"}],["circle",{"cx":"4.75","cy":"7.25","fill":"currentColor","r":".9","stroke":"none"}],["circle",{"cx":"6.25","cy":"4.5","fill":"currentColor","r":".9","stroke":"none"}],["circle",{"cx":"9.5","cy":"4.25","fill":"currentColor","r":".9","stroke":"none"}],["circle",{"cx":"11.75","cy":"6.25","fill":"currentColor","r":".9","stroke":"none"}]]],"panel":[16,"s",[["rect",{"height":"11","rx":"2","width":"12","x":"2","y":"2.5"}],["path",{"d":"M9.5 2.5v11"}]]],"pause":[16,"s",[["path",{"d":"M5.5 3.5v9M10.5 3.5v9"}]]],"play":[16,"s",[["path",{"d":"M5 3.25v9.5L12.75 8z"}]]],"plus":[16,"s",[["path",{"d":"M8 3v10M3 8h10"}]]],"question":[16,"s",[["circle",{"cx":"8","cy":"8","r":"6.25"}],["path",{"d":"M6.25 6.25a1.8 1.8 0 1 1 2.55 1.65c-.5.25-.8.7-.8 1.2v.4M8 11.5h.01"}]]],"queued":[16,"s",[["circle",{"cx":"8","cy":"8","r":"6.25","stroke-dasharray":"0.01 3.27"}]]],"rebase":[16,"s",[["circle",{"cx":"4.5","cy":"12.5","r":"1.5"}],["circle",{"cx":"11.5","cy":"3.5","r":"1.5"}],["path",{"d":"M4.5 11V7a1.5 1.5 0 0 1 1.5-1.5h3.75M8.25 3.5l1.75 2-1.75 2"}]]],"refresh":[16,"s",[["path",{"d":"M13.25 8a5.25 5.25 0 1 1-1.54-3.71M12.25 1.75v3h-3"}]]],"review":[16,"s",[["circle",{"cx":"7","cy":"7","r":"4.75"}],["path",{"d":"M10.5 10.5l3 3M5.25 7.1 6.6 8.45 9 6"}]]],"ring":[16,"s",[["circle",{"cx":"8","cy":"8","r":"6.25"}]]],"search":[16,"s",[["circle",{"cx":"7","cy":"7","r":"4.75"}],["path",{"d":"M10.5 10.5l3 3"}]]],"server":[16,"s",[["rect",{"height":"5","rx":"1.25","width":"12","x":"2","y":"2.25"}],["rect",{"height":"5","rx":"1.25","width":"12","x":"2","y":"8.75"}],["path",{"d":"M4.75 4.75h.01M4.75 11.25h.01M8 4.75h3.25M8 11.25h3.25"}]]],"settings":[16,"s",[["path",{"d":"M12.88 6.91 14.54 7.14 14.54 8.86 12.88 9.09 12.22 10.68 13.23 12.02 12.02 13.23 10.68 12.22 9.09 12.88 8.86 14.54 7.14 14.54 6.91 12.88 5.32 12.22 3.98 13.23 2.77 12.02 3.78 10.68 3.12 9.09 1.46 8.86 1.46 7.14 3.12 6.91 3.78 5.32 2.77 3.98 3.98 2.77 5.32 3.78 6.91 3.12 7.14 1.46 8.86 1.46 9.09 3.12 10.68 3.78 12.02 2.77 13.23 3.98 12.22 5.32z"}],["circle",{"cx":"8","cy":"8","r":"2"}]]],"sidebar":[16,"s",[["rect",{"height":"11","rx":"2","width":"12","x":"2","y":"2.5"}],["path",{"d":"M6.5 2.5v11"}]]],"sliders":[16,"s",[["path",{"d":"M2.5 4.5h6.5M12.5 4.5h1M2.5 11.5h1M7 11.5h6.5"}],["circle",{"cx":"10.75","cy":"4.5","r":"1.75"}],["circle",{"cx":"5.25","cy":"11.5","r":"1.75"}]]],"spark":[16,"s",[["path",{"d":"M8 2c.45 3.05 1.95 4.55 5 5-3.05.45-4.55 1.95-5 5-.45-3.05-1.95-4.55-5-5 3.05-.45 4.55-1.95 5-5z"}]]],"sparkles":[16,"s",[["path",{"d":"M6.5 4c.4 2.7 1.8 4.1 4.5 4.5-2.7.4-4.1 1.8-4.5 4.5-.4-2.7-1.8-4.1-4.5-4.5 2.7-.4 4.1-1.8 4.5-4.5zM12.25 1.5c.2 1.15.6 1.55 1.75 1.75-1.15.2-1.55.6-1.75 1.75-.2-1.15-.6-1.55-1.75-1.75 1.15-.2 1.55-.6 1.75-1.75z"}]]],"split-down":[16,"s",[["rect",{"height":"11","rx":"2","width":"12","x":"2","y":"2.5"}],["path",{"d":"M2 8h12"}]]],"split-right":[16,"s",[["rect",{"height":"11","rx":"2","width":"12","x":"2","y":"2.5"}],["path",{"d":"M8 2.5v11"}]]],"star":[16,"s",[["path",{"d":"M8 1.75l1.9 3.85 4.25.62-3.08 3 .73 4.23L8 11.45l-3.8 2 .73-4.23-3.08-3 4.25-.62z"}]]],"star-fill":[16,"f",[["path",{"d":"M8 1l2.35 4.76 5.25.77-3.8 3.7.9 5.23L8 12.99l-4.7 2.47.9-5.23-3.8-3.7 5.25-.77z"}]]],"stop":[16,"s",[["rect",{"height":"8.5","rx":"1.5","width":"8.5","x":"3.75","y":"3.75"}]]],"terminal":[16,"s",[["rect",{"height":"11","rx":"2","width":"12.5","x":"1.75","y":"2.5"}],["path",{"d":"M4.75 6.25 6.75 8l-2 1.75M8.5 10h3"}]]],"threads":[16,"s",[["path",{"d":"M2.5 3.75A1.25 1.25 0 0 1 3.75 2.5h6.5a1.25 1.25 0 0 1 1.25 1.25v4.5a1.25 1.25 0 0 1-1.25 1.25H6L3.75 11.25V9.5A1.25 1.25 0 0 1 2.5 8.25zM13.5 6.5v4.75a1.25 1.25 0 0 1-1.25 1.25H12v1.75L9.75 12.5H7.5"}]]],"trash":[16,"s",[["path",{"d":"M2.5 4h11M6 4V2.5h4V4M3.75 4l.7 9.1a1 1 0 0 0 1 .9h5.1a1 1 0 0 0 1-.9l.7-9.1M6.75 7v4M9.25 7v4"}]]],"undo":[16,"s",[["path",{"d":"M5.5 2.75 2.5 5.75l3 3M2.5 5.75H10a3.5 3.5 0 0 1 0 7H7"}]]],"verify":[16,"s",[["path",{"d":"M8 1.75 13.25 4v4c0 3.1-2.2 5.4-5.25 6.25C4.95 13.4 2.75 11.1 2.75 8V4z"}],["path",{"d":"M5.6 8.1 7.2 9.7 10.4 6.5"}]]],"waiting":[16,"s",[["path",{"d":"M4 1.75h8M4 14.25h8M4.75 1.75v2.5c0 1.6 3.25 2.6 3.25 3.75S4.75 10.15 4.75 11.75v2.5M11.25 1.75v2.5c0 1.6-3.25 2.6-3.25 3.75s3.25 2.15 3.25 3.75v2.5"}]]],"wand":[16,"s",[["path",{"d":"M2.5 13.5 9.5 6.5M8.25 5.25l2.5 2.5M12 1.75v3M10.5 3.25h3M4.5 2.25v2M3.5 3.25h2M13 9.5v2M12 10.5h2"}]]],"waveform":[16,"s",[["path",{"d":"M2.5 6.5v3M5.25 4v8M8 2.25v11.5M10.75 5v6M13.5 7v2"}]]],"window":[16,"s",[["rect",{"height":"8","rx":"1.5","width":"8.5","x":"2","y":"5.5"}],["path",{"d":"M5.5 5.5V4a1.5 1.5 0 0 1 1.5-1.5h5A1.5 1.5 0 0 1 13.5 4v5a1.5 1.5 0 0 1-1.5 1.5h-1.5"}]]],"working":[16,"s",[["path",{"d":"M8 1.75a6.25 6.25 0 1 1-6.25 6.25"}]]],"your-move":[16,"s",[["circle",{"cx":"8","cy":"8","r":"6.25"}],["path",{"d":"M5.25 8h5.25M8.25 5.5 10.75 8l-2.5 2.5"}]]],"zoom":[16,"s",[["path",{"d":"M2.5 6V2.5H6M10 2.5h3.5V6M13.5 10v3.5H10M6 13.5H2.5V10"}]]]};
+const DS_ICONS = {"agy":[24,"f",[["path",{"d":"M12 1.5l2.7 7.8L22.5 12l-7.8 2.7L12 22.5l-2.7-7.8L1.5 12l7.8-2.7L12 1.5z"}]]],"alert":[16,"s",[["path",{"d":"M7.13 2.5a1 1 0 0 1 1.74 0l5.4 9.5a1 1 0 0 1-.87 1.5H2.6a1 1 0 0 1-.87-1.5zM8 6.25v3M8 11.25h.01"}]]],"arrow-up":[16,"s",[["path",{"d":"M8 13.5v-11M3.5 7 8 2.5 12.5 7"}]]],"attach":[16,"s",[["path",{"d":"M13 7.25 7.9 12.35a3.2 3.2 0 0 1-4.53-4.53l5.3-5.3a2.13 2.13 0 0 1 3.02 3.02L6.4 10.83a1.07 1.07 0 0 1-1.51-1.51l4.6-4.6"}]]],"bell":[16,"s",[["path",{"d":"M4.5 7a3.5 3.5 0 0 1 7 0c0 3.5 1.75 5 1.75 5H2.75S4.5 10.5 4.5 7zM6.75 14h2.5"}]]],"bell-fill":[16,"f",[["path",{"d":"M4.5 7a3.5 3.5 0 0 1 7 0c0 3.5 1.75 5 1.75 5H2.75S4.5 10.5 4.5 7z"}],["path",{"d":"M6.5 13.25h3v1.25h-3z"}]]],"bolt":[16,"s",[["path",{"d":"M9 1.5 3.5 9H8l-1 5.5L12.5 7H8z"}]]],"bookmark":[16,"s",[["path",{"d":"M4 2.5h8v11l-4-3-4 3z"}]]],"branch":[16,"s",[["circle",{"cx":"5","cy":"3.5","r":"1.5"}],["circle",{"cx":"5","cy":"12.5","r":"1.5"}],["circle",{"cx":"11","cy":"4.5","r":"1.5"}],["path",{"d":"M5 5v6M11 6c0 2.75-2.5 3.5-6 4.75"}]]],"brush":[16,"s",[["path",{"d":"M13.5 2.5 8.25 7.75M8.25 7.75c-1.9-.35-3.5.9-3.5 2.85 0 1.25-.75 2.4-2.25 2.9 3.6.75 6.5-.85 6.5-3.6z"}]]],"captions":[16,"s",[["rect",{"height":"10","rx":"2","width":"12.5","x":"1.75","y":"3"}],["path",{"d":"M4.75 7h3M9.75 7h1.5M4.75 9.75h1.5M8.25 9.75h3"}]]],"captions-fill":[16,"f",[["path",{"d":"M3.5 2.25h9a2.5 2.5 0 0 1 2.5 2.5v6.5a2.5 2.5 0 0 1 -2.5 2.5h-9a2.5 2.5 0 0 1 -2.5 -2.5v-6.5a2.5 2.5 0 0 1 2.5 -2.5zM4.75 6.25h2.25a0.75 0.75 0 0 1 0.75 0.75v0a0.75 0.75 0 0 1 -0.75 0.75h-2.25a0.75 0.75 0 0 1 -0.75 -0.75v-0a0.75 0.75 0 0 1 0.75 -0.75zM9.75 6.25h1.5a0.75 0.75 0 0 1 0.75 0.75v0a0.75 0.75 0 0 1 -0.75 0.75h-1.5a0.75 0.75 0 0 1 -0.75 -0.75v-0a0.75 0.75 0 0 1 0.75 -0.75zM4.75 9h0.75a0.75 0.75 0 0 1 0.75 0.75v0a0.75 0.75 0 0 1 -0.75 0.75h-0.75a0.75 0.75 0 0 1 -0.75 -0.75v-0a0.75 0.75 0 0 1 0.75 -0.75zM8.25 9h3a0.75 0.75 0 0 1 0.75 0.75v0a0.75 0.75 0 0 1 -0.75 0.75h-3a0.75 0.75 0 0 1 -0.75 -0.75v-0a0.75 0.75 0 0 1 0.75 -0.75z","fill-rule":"evenodd"}]]],"chat":[16,"s",[["path",{"d":"M2.5 4.25A1.75 1.75 0 0 1 4.25 2.5h7.5a1.75 1.75 0 0 1 1.75 1.75v5.5a1.75 1.75 0 0 1-1.75 1.75H7.25L4.5 13.75v-2.25h-.25A1.75 1.75 0 0 1 2.5 9.75z"}]]],"chat-text":[16,"s",[["path",{"d":"M2.5 4.25A1.75 1.75 0 0 1 4.25 2.5h7.5a1.75 1.75 0 0 1 1.75 1.75v5.5a1.75 1.75 0 0 1-1.75 1.75H7.25L4.5 13.75v-2.25h-.25A1.75 1.75 0 0 1 2.5 9.75z"}],["path",{"d":"M5.5 5.75h5M5.5 8.25h3"}]]],"check":[16,"s",[["path",{"d":"M3 8.5l3.25 3.25L13 5"}]]],"chevron-down":[16,"s",[["path",{"d":"M3.5 6 8 10.5 12.5 6"}]]],"chevron-left":[16,"s",[["path",{"d":"M10 3.5 5.5 8 10 12.5"}]]],"chevron-right":[16,"s",[["path",{"d":"M6 3.5 10.5 8 6 12.5"}]]],"chevron-up":[16,"s",[["path",{"d":"M3.5 10 8 5.5 12.5 10"}]]],"chevron-up-down":[16,"s",[["path",{"d":"M5 6 8 3l3 3M5 10l3 3 3-3"}]]],"ci":[16,"s",[["circle",{"cx":"3.5","cy":"8","r":"1.5"}],["circle",{"cx":"8","cy":"8","r":"1.5"}],["circle",{"cx":"12.5","cy":"8","r":"1.5"}],["path",{"d":"M5 8h1.5M9.5 8H11"}]]],"claude":[24,"f",[["path",{"d":"M4.709 15.955l4.72-2.647.08-.23-.08-.128H9.2l-.79-.048-2.698-.073-2.339-.097-2.266-.122-.571-.121L0 11.784l.055-.352.48-.321.686.06 1.52.103 2.278.158 1.652.097 2.449.255h.389l.055-.157-.134-.098-.103-.097-2.358-1.596-2.552-1.688-1.336-.972-.724-.491-.364-.462-.158-1.008.656-.722.881.06.225.061.893.686 1.908 1.476 2.491 1.833.365.304.145-.103.019-.073-.164-.274-1.355-2.446-1.446-2.49-.644-1.032-.17-.619a2.97 2.97 0 01-.104-.729L6.283.134 6.696 0l.996.134.42.364.62 1.414 1.002 2.229 1.555 3.03.456.898.243.832.091.255h.158V9.01l.128-1.706.237-2.095.23-2.695.08-.76.376-.91.747-.492.584.28.48.685-.067.444-.286 1.851-.559 2.903-.364 1.942h.212l.243-.242.985-1.306 1.652-2.064.73-.82.85-.904.547-.431h1.033l.76 1.129-.34 1.166-1.064 1.347-.881 1.142-1.264 1.7-.79 1.36.073.11.188-.02 2.856-.606 1.543-.28 1.841-.315.833.388.091.395-.328.807-1.969.486-2.309.462-3.439.813-.042.03.049.061 1.549.146.662.036h1.622l3.02.225.79.522.474.638-.079.485-1.215.62-1.64-.389-3.829-.91-1.312-.329h-.182v.11l1.093 1.068 2.006 1.81 2.509 2.33.127.578-.322.455-.34-.049-2.205-1.657-.851-.747-1.926-1.62h-.128v.17l.444.649 2.345 3.521.122 1.08-.17.353-.608.213-.668-.122-1.374-1.925-1.415-2.167-1.143-1.943-.14.08-.674 7.254-.316.37-.729.28-.607-.461-.322-.747.322-1.476.389-1.924.315-1.53.286-1.9.17-.632-.012-.042-.14.018-1.434 1.967-2.18 2.945-1.726 1.845-.414.164-.717-.37.067-.662.401-.589 2.388-3.036 1.44-1.882.93-1.086-.006-.158h-.055L4.132 18.56l-1.13.146-.487-.456.061-.746.231-.243 1.908-1.312-.006.006z"}]]],"clear":[16,"s",[["circle",{"cx":"8","cy":"8","r":"6.25"}],["path",{"d":"M6 6l4 4M10 6l-4 4"}]]],"close":[16,"s",[["path",{"d":"M4 4l8 8M12 4l-8 8"}]]],"collapse":[16,"s",[["path",{"d":"M13.5 6.5h-4v-4M9.5 6.5l4-4M2.5 9.5h4v4M6.5 9.5l-4 4"}]]],"conflict":[16,"s",[["circle",{"cx":"4.5","cy":"3.5","r":"1.5"}],["circle",{"cx":"4.5","cy":"12.5","r":"1.5"}],["path",{"d":"M4.5 5v6M9.5 6.5l4 4M13.5 6.5l-4 4"}]]],"contrast":[16,"s",[["circle",{"cx":"8","cy":"8","r":"6.25"}],["path",{"d":"M8 1.75v12.5M8 4.5h4.75M8 8h6.25M8 11.5h4.75"}]]],"copy":[16,"s",[["rect",{"height":"8","rx":"1.5","width":"8","x":"5.5","y":"5.5"}],["path",{"d":"M10.5 5.5V4A1.5 1.5 0 0 0 9 2.5H4A1.5 1.5 0 0 0 2.5 4v5A1.5 1.5 0 0 0 4 10.5h1.5"}]]],"crashed":[16,"s",[["path",{"d":"M14.01 10.49 10.49 14.01 5.51 14.01 1.99 10.49 1.99 5.51 5.51 1.99 10.49 1.99 14.01 5.51z"}],["path",{"d":"M6 6l4 4M10 6l-4 4"}]]],"crashed-fill":[16,"f",[["path",{"d":"M14.7 10.77 10.77 14.7 5.23 14.7 1.3 10.77 1.3 5.23 5.23 1.3 10.77 1.3 14.7 5.23zM9.63 5.24 10.76 6.37 9.13 8 10.76 9.63 9.63 10.76 8 9.13 6.37 10.76 5.24 9.63 6.87 8 5.24 6.37 6.37 5.24 8 6.87z","fill-rule":"evenodd"}]]],"diff":[16,"s",[["path",{"d":"M9 1.75H4.75a1 1 0 0 0-1 1v10.5a1 1 0 0 0 1 1h6.5a1 1 0 0 0 1-1V5zM9 1.75V5h3.25"}],["path",{"d":"M8 6.5v3M6.5 8h3M6.5 11.75h3"}]]],"done":[16,"s",[["circle",{"cx":"8","cy":"8","r":"6.25"}],["path",{"d":"M5.25 8.25 7.1 10.1l3.65-3.85"}]]],"done-fill":[16,"f",[["path",{"d":"M1 8a7 7 0 1 0 14 0a7 7 0 1 0 -14 0zM4.35 8.88 7.12 11.53 11.67 6.86 10.53 5.74 7.08 9.27 5.45 7.72z","fill-rule":"evenodd"}]]],"download":[16,"s",[["path",{"d":"M8 2.5v8M4.5 7 8 10.5 11.5 7M3 13.5h10"}]]],"edit":[16,"s",[["path",{"d":"M10.5 2.5l3 3L6 13H3v-3zM9 4l3 3"}]]],"expand":[16,"s",[["path",{"d":"M9.5 2.5h4v4M13.5 2.5 9.5 6.5M6.5 13.5h-4v-4M2.5 13.5l4-4"}]]],"external":[16,"s",[["path",{"d":"M9.5 2.5h4v4M13.5 2.5 7.5 8.5M12 9.5v3a1 1 0 0 1-1 1H3.5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1h3"}]]],"file":[16,"s",[["path",{"d":"M9 1.75H4.75a1 1 0 0 0-1 1v10.5a1 1 0 0 0 1 1h6.5a1 1 0 0 0 1-1V5zM9 1.75V5h3.25"}]]],"file-text":[16,"s",[["path",{"d":"M9 1.75H4.75a1 1 0 0 0-1 1v10.5a1 1 0 0 0 1 1h6.5a1 1 0 0 0 1-1V5zM9 1.75V5h3.25"}],["path",{"d":"M6 8.5h4M6 11h4"}]]],"flag":[16,"s",[["path",{"d":"M3.5 14V2.5M3.5 3H12l-1.75 3.25L12 9.5H3.5"}]]],"folder":[16,"s",[["path",{"d":"M2 4.5A1.5 1.5 0 0 1 3.5 3h2.6l1.5 1.5H12.5A1.5 1.5 0 0 1 14 6v6a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 12z"}]]],"graduation":[16,"s",[["path",{"d":"M8 3 1.5 6.25 8 9.5l6.5-3.25zM4 7.5v3.25c1 .95 2.4 1.5 4 1.5s3-.55 4-1.5V7.5M14.5 6.25v4"}]]],"grid":[16,"s",[["rect",{"height":"4.5","rx":"1","width":"4.5","x":"2.5","y":"2.5"}],["rect",{"height":"4.5","rx":"1","width":"4.5","x":"9","y":"2.5"}],["rect",{"height":"4.5","rx":"1","width":"4.5","x":"2.5","y":"9"}],["rect",{"height":"4.5","rx":"1","width":"4.5","x":"9","y":"9"}]]],"hammer":[16,"s",[["path",{"d":"M9.75 2.25l4 4-1.75 1.75-4-4zM8 6 2.5 11.5a1.41 1.41 0 0 0 2 2L10 8"}]]],"hex":[16,"s",[["path",{"d":"M8 1.75l5.4 3.13v6.24L8 14.25l-5.4-3.13V4.88z"}]]],"hex-fill":[16,"f",[["path",{"d":"M8 1 14.06 4.5 14.06 11.5 8 15 1.94 11.5 1.94 4.5z"}]]],"host":[16,"s",[["rect",{"height":"8.5","rx":"1.5","width":"12.5","x":"1.75","y":"2.5"}],["path",{"d":"M5.5 13.75h5M8 11v2.75"}]]],"info":[16,"s",[["circle",{"cx":"8","cy":"8","r":"6.25"}],["path",{"d":"M8 7.25v3.75M8 5h.01"}]]],"keyboard":[16,"s",[["rect",{"height":"8.5","rx":"1.75","width":"13","x":"1.5","y":"3.75"}],["path",{"d":"M4.25 6.5h.01M6.75 6.5h.01M9.25 6.5h.01M11.75 6.5h.01M5 9.5h6"}]]],"laptop":[16,"s",[["path",{"d":"M3.25 10.5V4.25A1.25 1.25 0 0 1 4.5 3h7a1.25 1.25 0 0 1 1.25 1.25v6.25M1.75 13h12.5l-1.5-2.5H3.25z"}]]],"lightbulb":[16,"s",[["path",{"d":"M6 12.25h4M6.75 14.25h2.5M5.75 10.25C4.6 9.4 3.75 8.1 3.75 6.5a4.25 4.25 0 0 1 8.5 0c0 1.6-.85 2.9-2 3.75z"}]]],"lock":[16,"s",[["rect",{"height":"7","rx":"1.5","width":"10","x":"3","y":"7"}],["path",{"d":"M5.25 7V5a2.75 2.75 0 0 1 5.5 0v2"}]]],"merge":[16,"s",[["circle",{"cx":"4.5","cy":"3.5","r":"1.5"}],["circle",{"cx":"4.5","cy":"12.5","r":"1.5"}],["circle",{"cx":"11.5","cy":"9","r":"1.5"}],["path",{"d":"M4.5 5v6M4.5 5c0 2.75 2.5 4 5.5 4"}]]],"mic":[16,"s",[["rect",{"height":"7.5","rx":"2.25","width":"4.5","x":"5.75","y":"1.75"}],["path",{"d":"M3.5 7.75a4.5 4.5 0 0 0 9 0M8 12.25v2"}]]],"mic-off":[16,"s",[["rect",{"height":"7.5","rx":"2.25","width":"4.5","x":"5.75","y":"1.75"}],["path",{"d":"M3.5 7.75a4.5 4.5 0 0 0 9 0M8 12.25v2"}],["path",{"d":"M2.5 2.5l11 11"}]]],"mr":[16,"s",[["circle",{"cx":"4.5","cy":"3.5","r":"1.5"}],["circle",{"cx":"4.5","cy":"12.5","r":"1.5"}],["circle",{"cx":"11.5","cy":"12.5","r":"1.5"}],["path",{"d":"M4.5 5v6M11.5 11V6.5a2 2 0 0 0-2-2H7M8.5 3 7 4.5 8.5 6"}]]],"needs":[16,"s",[["path",{"d":"M8 1.75 14.25 8 8 14.25 1.75 8z"}],["path",{"d":"M8 5.25v3.25M8 10.75h.01"}]]],"needs-fill":[16,"f",[["path",{"d":"M8 0.75 15.25 8 8 15.25 0.75 8zM7.2 4.5h1.6v4.5H7.2zM7.2 10.2h1.6v1.6H7.2z","fill-rule":"evenodd"}]]],"openai":[24,"f",[["path",{"d":"M9.205 8.658v-2.26c0-.19.072-.333.238-.428l4.543-2.616c.619-.357 1.356-.523 2.117-.523 2.854 0 4.662 2.212 4.662 4.566 0 .167 0 .357-.024.547l-4.71-2.759a.797.797 0 00-.856 0l-5.97 3.473zm10.609 8.8V12.06c0-.333-.143-.57-.429-.737l-5.97-3.473 1.95-1.118a.433.433 0 01.476 0l4.543 2.617c1.309.76 2.189 2.378 2.189 3.948 0 1.808-1.07 3.473-2.76 4.163zM7.802 12.703l-1.95-1.142c-.167-.095-.239-.238-.239-.428V5.899c0-2.545 1.95-4.472 4.591-4.472 1 0 1.927.333 2.712.928L8.23 5.067c-.285.166-.428.404-.428.737v6.898zM12 15.128l-2.795-1.57v-3.33L12 8.658l2.795 1.57v3.33L12 15.128zm1.796 7.23c-1 0-1.927-.332-2.712-.927l4.686-2.712c.285-.166.428-.404.428-.737v-6.898l1.974 1.142c.167.095.238.238.238.428v5.233c0 2.545-1.974 4.472-4.614 4.472zm-5.637-5.303l-4.544-2.617c-1.308-.761-2.188-2.378-2.188-3.948A4.482 4.482 0 014.21 6.327v5.423c0 .333.143.571.428.738l5.947 3.449-1.95 1.118a.432.432 0 01-.476 0zm-.262 3.9c-2.688 0-4.662-2.021-4.662-4.519 0-.19.024-.38.047-.57l4.686 2.71c.286.167.571.167.856 0l5.97-3.448v2.26c0 .19-.07.333-.237.428l-4.543 2.616c-.619.357-1.356.523-2.117.523zm5.899 2.83a5.947 5.947 0 005.827-4.756C22.287 18.339 24 15.84 24 13.296c0-1.665-.713-3.282-1.998-4.448.119-.5.19-.999.19-1.498 0-3.401-2.759-5.947-5.946-5.947-.642 0-1.26.095-1.88.31A5.962 5.962 0 0010.205 0a5.947 5.947 0 00-5.827 4.757C1.713 5.447 0 7.945 0 10.49c0 1.666.713 3.283 1.998 4.448-.119.5-.19 1-.19 1.499 0 3.401 2.759 5.946 5.946 5.946.642 0 1.26-.095 1.88-.309a5.96 5.96 0 004.162 1.713z"}]]],"palette":[16,"s",[["path",{"d":"M8 1.75a6.25 6.25 0 1 0 0 12.5c.9 0 1.4-.6 1.4-1.3 0-1-.95-1.35-.95-2.3 0-.85.6-1.4 1.5-1.4h1.6a2.7 2.7 0 0 0 2.7-2.7C14.25 4.3 11.5 1.75 8 1.75z"}],["circle",{"cx":"4.75","cy":"7.25","fill":"currentColor","r":".9","stroke":"none"}],["circle",{"cx":"6.25","cy":"4.5","fill":"currentColor","r":".9","stroke":"none"}],["circle",{"cx":"9.5","cy":"4.25","fill":"currentColor","r":".9","stroke":"none"}],["circle",{"cx":"11.75","cy":"6.25","fill":"currentColor","r":".9","stroke":"none"}]]],"panel":[16,"s",[["rect",{"height":"11","rx":"2","width":"12","x":"2","y":"2.5"}],["path",{"d":"M9.5 2.5v11"}]]],"pause":[16,"s",[["path",{"d":"M5.5 3.5v9M10.5 3.5v9"}]]],"play":[16,"s",[["path",{"d":"M5 3.25v9.5L12.75 8z"}]]],"plus":[16,"s",[["path",{"d":"M8 3v10M3 8h10"}]]],"question":[16,"s",[["circle",{"cx":"8","cy":"8","r":"6.25"}],["path",{"d":"M6.25 6.25a1.8 1.8 0 1 1 2.55 1.65c-.5.25-.8.7-.8 1.2v.4M8 11.5h.01"}]]],"queued":[16,"s",[["circle",{"cx":"8","cy":"8","r":"6.25","stroke-dasharray":"0.01 3.27"}]]],"rebase":[16,"s",[["circle",{"cx":"4.5","cy":"12.5","r":"1.5"}],["circle",{"cx":"11.5","cy":"3.5","r":"1.5"}],["path",{"d":"M4.5 11V7a1.5 1.5 0 0 1 1.5-1.5h3.75M8.25 3.5l1.75 2-1.75 2"}]]],"refresh":[16,"s",[["path",{"d":"M13.25 8a5.25 5.25 0 1 1-1.54-3.71M12.25 1.75v3h-3"}]]],"review":[16,"s",[["circle",{"cx":"7","cy":"7","r":"4.75"}],["path",{"d":"M10.5 10.5l3 3M5.25 7.1 6.6 8.45 9 6"}]]],"ring":[16,"s",[["circle",{"cx":"8","cy":"8","r":"6.25"}]]],"search":[16,"s",[["circle",{"cx":"7","cy":"7","r":"4.75"}],["path",{"d":"M10.5 10.5l3 3"}]]],"server":[16,"s",[["rect",{"height":"5","rx":"1.25","width":"12","x":"2","y":"2.25"}],["rect",{"height":"5","rx":"1.25","width":"12","x":"2","y":"8.75"}],["path",{"d":"M4.75 4.75h.01M4.75 11.25h.01M8 4.75h3.25M8 11.25h3.25"}]]],"settings":[16,"s",[["path",{"d":"M12.88 6.91 14.54 7.14 14.54 8.86 12.88 9.09 12.22 10.68 13.23 12.02 12.02 13.23 10.68 12.22 9.09 12.88 8.86 14.54 7.14 14.54 6.91 12.88 5.32 12.22 3.98 13.23 2.77 12.02 3.78 10.68 3.12 9.09 1.46 8.86 1.46 7.14 3.12 6.91 3.78 5.32 2.77 3.98 3.98 2.77 5.32 3.78 6.91 3.12 7.14 1.46 8.86 1.46 9.09 3.12 10.68 3.78 12.02 2.77 13.23 3.98 12.22 5.32z"}],["circle",{"cx":"8","cy":"8","r":"2"}]]],"sidebar":[16,"s",[["rect",{"height":"11","rx":"2","width":"12","x":"2","y":"2.5"}],["path",{"d":"M6.5 2.5v11"}]]],"sliders":[16,"s",[["path",{"d":"M2.5 4.5h6.5M12.5 4.5h1M2.5 11.5h1M7 11.5h6.5"}],["circle",{"cx":"10.75","cy":"4.5","r":"1.75"}],["circle",{"cx":"5.25","cy":"11.5","r":"1.75"}]]],"spark":[16,"s",[["path",{"d":"M8 2c.45 3.05 1.95 4.55 5 5-3.05.45-4.55 1.95-5 5-.45-3.05-1.95-4.55-5-5 3.05-.45 4.55-1.95 5-5z"}]]],"sparkles":[16,"s",[["path",{"d":"M6.5 4c.4 2.7 1.8 4.1 4.5 4.5-2.7.4-4.1 1.8-4.5 4.5-.4-2.7-1.8-4.1-4.5-4.5 2.7-.4 4.1-1.8 4.5-4.5zM12.25 1.5c.2 1.15.6 1.55 1.75 1.75-1.15.2-1.55.6-1.75 1.75-.2-1.15-.6-1.55-1.75-1.75 1.15-.2 1.55-.6 1.75-1.75z"}]]],"split-down":[16,"s",[["rect",{"height":"11","rx":"2","width":"12","x":"2","y":"2.5"}],["path",{"d":"M2 8h12"}]]],"split-right":[16,"s",[["rect",{"height":"11","rx":"2","width":"12","x":"2","y":"2.5"}],["path",{"d":"M8 2.5v11"}]]],"star":[16,"s",[["path",{"d":"M8 1.75l1.9 3.85 4.25.62-3.08 3 .73 4.23L8 11.45l-3.8 2 .73-4.23-3.08-3 4.25-.62z"}]]],"star-fill":[16,"f",[["path",{"d":"M8 1l2.35 4.76 5.25.77-3.8 3.7.9 5.23L8 12.99l-4.7 2.47.9-5.23-3.8-3.7 5.25-.77z"}]]],"stop":[16,"s",[["rect",{"height":"8.5","rx":"1.5","width":"8.5","x":"3.75","y":"3.75"}]]],"terminal":[16,"s",[["rect",{"height":"11","rx":"2","width":"12.5","x":"1.75","y":"2.5"}],["path",{"d":"M4.75 6.25 6.75 8l-2 1.75M8.5 10h3"}]]],"threads":[16,"s",[["path",{"d":"M2.5 3.75A1.25 1.25 0 0 1 3.75 2.5h6.5a1.25 1.25 0 0 1 1.25 1.25v4.5a1.25 1.25 0 0 1-1.25 1.25H6L3.75 11.25V9.5A1.25 1.25 0 0 1 2.5 8.25zM13.5 6.5v4.75a1.25 1.25 0 0 1-1.25 1.25H12v1.75L9.75 12.5H7.5"}]]],"trash":[16,"s",[["path",{"d":"M2.5 4h11M6 4V2.5h4V4M3.75 4l.7 9.1a1 1 0 0 0 1 .9h5.1a1 1 0 0 0 1-.9l.7-9.1M6.75 7v4M9.25 7v4"}]]],"undo":[16,"s",[["path",{"d":"M5.5 2.75 2.5 5.75l3 3M2.5 5.75H10a3.5 3.5 0 0 1 0 7H7"}]]],"verify":[16,"s",[["path",{"d":"M8 1.75 13.25 4v4c0 3.1-2.2 5.4-5.25 6.25C4.95 13.4 2.75 11.1 2.75 8V4z"}],["path",{"d":"M5.6 8.1 7.2 9.7 10.4 6.5"}]]],"waiting":[16,"s",[["path",{"d":"M4 1.75h8M4 14.25h8M4.75 1.75v2.5c0 1.6 3.25 2.6 3.25 3.75S4.75 10.15 4.75 11.75v2.5M11.25 1.75v2.5c0 1.6-3.25 2.6-3.25 3.75s3.25 2.15 3.25 3.75v2.5"}]]],"wand":[16,"s",[["path",{"d":"M2.5 13.5 9.5 6.5M8.25 5.25l2.5 2.5M12 1.75v3M10.5 3.25h3M4.5 2.25v2M3.5 3.25h2M13 9.5v2M12 10.5h2"}]]],"waveform":[16,"s",[["path",{"d":"M2.5 6.5v3M5.25 4v8M8 2.25v11.5M10.75 5v6M13.5 7v2"}]]],"window":[16,"s",[["rect",{"height":"8","rx":"1.5","width":"8.5","x":"2","y":"5.5"}],["path",{"d":"M5.5 5.5V4a1.5 1.5 0 0 1 1.5-1.5h5A1.5 1.5 0 0 1 13.5 4v5a1.5 1.5 0 0 1-1.5 1.5h-1.5"}]]],"working":[16,"s",[["path",{"d":"M8 1.75a6.25 6.25 0 1 1-6.25 6.25"}]]],"your-move":[16,"s",[["circle",{"cx":"8","cy":"8","r":"6.25"}],["path",{"d":"M5.25 8h5.25M8.25 5.5 10.75 8l-2.5 2.5"}]]],"zoom":[16,"s",[["path",{"d":"M2.5 6V2.5H6M10 2.5h3.5V6M13.5 10v3.5H10M6 13.5H2.5V10"}]]]};
 // Icon `name` as an <svg>. Strokes stay 1.5px on screen at 16px and up (1.75px with {medium: true}) and scale down below it.
 function dsIcon(name, px = 16, opts = {}){
   const NS = "http://www.w3.org/2000/svg", i = DS_ICONS[name] || DS_ICONS.question, e = document.createElementNS(NS, "svg");
@@ -1735,9 +1787,10 @@ function footFit(f, steps = ["tight", "tighter", "tightest"], force = false){
 const WIN_ID = new URLSearchParams(location.search).get("win") || "main";
 const WIN_SCOPED_KEYS = new Set(["view", "listBy", "agentsFolded", "fsLog", "fsLogH", "fsFold", "gl.diff.compare"]);
 function winKey(k){ return WIN_ID !== "main" && WIN_SCOPED_KEYS.has(k) ? `w:${WIN_ID}:${k}` : k }
-const VIEWS = ["overview", "list", "fullsend"];
+const VIEWS = ["overview", "list", "fullsend", "tasks"];
 const ui = {view: VIEWS.includes(localGet("view")) ? localGet("view") : "overview",  // a view no longer offered (the old CI view) opens on Overview
   fsing: {}, fsTwinOf: {}, fsSel: null, fsFilter: "all", fsWin: null, fsCardWin: null, fsLogOpen: localGet("fsLog") !== "0", fsPb: null, fsFleetTop: null, fsFold: fsFoldGet(), fsH: (n => Number.isFinite(n) && n > 0 ? n : 0)(Number(localGet("fsLogH"))),  // full send: handed to Chief, not yet in a snapshot (as parking); the Full send view's selected row and log filter
+  taskBusy: {}, taskDoneFold: false,
   goaling: null,  // a goal edit on its way (g)
   listBy: localGet("listBy") || "state", listOnly: null, paths: null, showDone: false, showParked: false, parking: {}, acting: {}, agentsFolded: localGet("agentsFolded") === "1", q: "", snap: null, page: null, at: 0, ask: {}, answering: null, fullAsk: {}, picked: new Set(), out: null, stage: null, copiedSid: null, copiedSidTimer: 0};
 const CONN = {tries: 0, last: 0, failed: false, t: 0};  // no snapshot yet: after 15s say so, and offer Retry
@@ -2129,9 +2182,9 @@ const byMatch = (a, b) => searchScore(b) - searchScore(a);  // best first: a sta
 function setSearch(q){ ui.q = q; const i = document.getElementById("q"); if (i) i.value = q; render() }
 function searchNote(n, keep = () => true, aside = null){  // while searching: what this view found, and the matches it can't show (parked, Chief's or the board's,
   if (!searching() || !ui.snap) return null;  // aside: [count, label, show] the view hides itself: outside the stack, past the list's chip). keep: the view's own filter
-  const fsv = ui.view === "fullsend", quiet = (label, onclick) => h("button", {type: "button", class: "btn quiet sm", onclick}, label);
-  const parked = fsv || ui.showParked ? 0 : ui.snap.pucks.filter(p => isParked(p) && inView(p) && !isFS(p) && !(p.name in ui.acting) && keep(p) && matches(p)).length;
-  const other = fsv ? shown().filter(matches).length : fsPucks().filter(matches).length;
+  const fsv = ui.view === "fullsend", taskv = ui.view === "tasks", quiet = (label, onclick) => h("button", {type: "button", class: "btn quiet sm", onclick}, label);
+  const parked = fsv || taskv || ui.showParked ? 0 : ui.snap.pucks.filter(p => isParked(p) && inView(p) && !isFS(p) && !(p.name in ui.acting) && keep(p) && matches(p)).length;
+  const other = taskv ? 0 : fsv ? shown().filter(matches).length : fsPucks().filter(matches).length;
   return h("span", {class: "qnote", role: "status"}, h("span", {}, !n ? "No matches" : n === 1 ? "1 match" : `${n} matches`),
     aside && aside[0] ? quiet(aside[1], aside[2]) : null,
     parked ? quiet(`Show ${parked} parked`, () => { ui.showParked = true; render() }) : null,
@@ -2538,7 +2591,8 @@ const askLabel = p => asking(p) ? (trustAsking(p) ? "Open workspace" : "Answer")
   : p.step === "milestone" ? "Set milestone" : p.state === "crashed" ? "Inspect failure" : p.state === "needs" ? "View request" : "Review MR";  // only an agent asking (a question, or a chat's reply) has one
 const agentRank = p => asking(p) ? 0 : p.state === "crashed" && p.agent.state !== "working" ? 1 : 2;  // urgency order: needs you, crashed, working
 function agentsStrip(docked){  // docked: the overview's strip, where idle crashed workspaces show only in the "N crashed" chip; every live agent shows, whatever its workspace's state
-  const busy = p => p.agent.state === "working" || asking(p), all = shown();
+  const detached = !docked && ui.only === "agents";
+  const busy = p => p.agent.state === "working" || asking(p), all = detached ? [...shown(), ...fsPucks()] : shown();
   const cand = all.filter(p => busy(p) || !docked && p.state === "crashed"), live = cand.filter(matches).sort((a, b) => byMatch(a, b) || agentRank(a) - agentRank(b)), hid = live.length < cand.length;  // detached: crashed workspaces show as cards too (docked, idle ones show only in the chip); hid: the search hides some
   if (!docked && searching() && live.length) SEARCH.top = live[0].name;  // the agents' own window: Enter opens its first card
   const crashed = all.filter(p => p.state === "crashed").length;  // crashed workspaces, as the footer, the hexes and the chip's own filter count them
@@ -2546,7 +2600,6 @@ function agentsStrip(docked){  // docked: the overview's strip, where idle crash
   const working = live.filter(p => p.agent.state === "working").length;  // the pills count the cards below them
   const waiting = live.filter(asking).length;
   const pills = [working ? statusPill("blue", `Working ${working}`) : null, waiting ? statusPill("orange", `${waiting} need${waiting === 1 ? "s" : ""} you`, {title:"Agents waiting on your answer"}) : null];  // agents only: waiting-on-others and done sit on the shelf
-  const detached = !docked && ui.only === "agents";
   const crashFilter = ui.q.trim().toLowerCase() === "crashed";
   const emptyBody = detached && !live.length ? h("div", {class:"aempty"},
     icon(hid ? "search" : "terminal", 20, "aemic"),
@@ -2610,6 +2663,7 @@ function topBar(fsAll){
   const attn = att && `${att} need${att > 1 ? "" : "s"} attention`;
   const crashedOnly = !!(n.crashed && !n.needs);
   const fsN = fsAll.length, fsW = fsAll.filter(fsNeeds).length;
+  const taskAll = chiefTasks(), tOpen = taskAll.filter(isActiveTask).length, tStalled = taskAll.filter(isTaskStalled).length;
   const dqN = dqCount();
   if (bar._mode !== "board" || !bar._board) {
     bar.replaceChildren();
@@ -2617,7 +2671,9 @@ function topBar(fsAll){
     const segBtns = new Map();
     const segEl = h("div", {class:"seg", role:"group", "aria-label":"View"}, VIEWS.map(v => {
       const b = h("button", {"data-view": v, onclick: () => { ui.view = v; localSet("view", v); render() }},
-        v === "fullsend" ? [icon("bolt", 14), h("span", {class:"sl"}, "Full send")] : h("span", {class:"sl"}, v === "overview" ? "Overview" : "List"));
+        v === "fullsend" ? [icon("bolt", 14), h("span", {class:"sl"}, "Full send")]
+        : v === "tasks" ? [icon("bookmark", 14), h("span", {class:"sl"}, "Chief's list")]
+        : h("span", {class:"sl"}, v === "overview" ? "Overview" : "List"));
       segBtns.set(v, b); return b;
     }));
     const qInp = h("input", {class:"search", id:"q", type:"search", placeholder:"Search", "aria-label":"Search workspaces",
@@ -2626,7 +2682,7 @@ function topBar(fsAll){
     const tailEl = h("span", {class:"bartail", style:"display:contents"});
     bar.append(titleEl, segEl, qWrap, tailEl);
     bar._mode = "board";
-    bar._board = {titleEl, segEl, segBtns, qWrap, qInp, tailEl, tailSig: "", attSig: "", fsSig: ""};
+    bar._board = {titleEl, segEl, segBtns, qWrap, qInp, tailEl, tailSig: "", attSig: "", fsSig: "", taskSig: ""};
   }
   const B = bar._board;
   const attSig = `${att}|${crashedOnly}`;
@@ -2639,11 +2695,13 @@ function topBar(fsAll){
       if (oldI) oldI.replaceWith(ni); else B.titleEl.append(ni);
     }
   }
-  B.segEl.className = "seg" + (live ? "" : " wait");
+  const segReady = !!ui.snap;
+  B.segEl.className = "seg" + (segReady ? "" : " wait");
   for (const v of VIEWS) {
     const b = B.segBtns.get(v);
     b.setAttribute("aria-pressed", String(ui.view === v));
-    b.disabled = !live;
+    const canSwitch = !!ui.snap && (v === "tasks" || (v === "overview" && (ui.view !== "overview" || taskAll.length > 0)));
+    b.disabled = !live && !canSwitch;
     if (v === "fullsend") {
       const al = (fsN ? `Full send, ${fsN} driving` : "Full send") + (fsW ? `, ${fsW} need${fsW === 1 ? "s" : ""} you` : "");
       if (b.getAttribute("aria-label") !== al) b.setAttribute("aria-label", al);
@@ -2657,11 +2715,25 @@ function topBar(fsAll){
           if (oldF) oldF.replaceWith(nf); else b.append(nf);
         }
       }
+    } else if (v === "tasks") {
+      const al = (tOpen ? `Chief's list, ${tOpen} open` : "Chief's list") + (tStalled ? `, ${tStalled} stalled` : "");
+      if (b.getAttribute("aria-label") !== al) b.setAttribute("aria-label", al);
+      const taskSig = `${tOpen}|${tStalled}`;
+      if (B.taskSig !== taskSig) {
+        B.taskSig = taskSig;
+        const oldT = b.querySelector(".fsn");
+        if (!tOpen) { if (oldT) oldT.remove() }
+        else {
+          const nt = h("span", {class: "fsn" + (tStalled ? " asks" : ""), title: tStalled ? `${tStalled} stalled` : `${tOpen} open`}, String(tStalled || tOpen));
+          if (oldT) oldT.replaceWith(nt); else b.append(nt);
+        }
+      }
     }
   }
-  B.qWrap.className = "qwrap" + (live ? "" : " wait");
-  B.qInp.readOnly = !live;
-  if (live) B.qInp.removeAttribute("aria-disabled"); else B.qInp.setAttribute("aria-disabled", "true");
+  const searchLive = live || (ui.view === "tasks" && taskAll.length > 0);
+  B.qWrap.className = "qwrap" + (searchLive ? "" : " wait");
+  B.qInp.readOnly = !searchLive;
+  if (searchLive) B.qInp.removeAttribute("aria-disabled"); else B.qInp.setAttribute("aria-disabled", "true");
   if (B.qInp.value !== ui.q) B.qInp.value = ui.q;
   const tailSig = `${dqN}|${ui.dq.open}|${ui.only || ""}|${ui.chat.open}|${ui.chat.n}`;
   if (B.tailSig !== tailSig) {
@@ -3867,6 +3939,200 @@ function renderFullSend(main){
       gs.map(g => fsGroup(g)),
       ps.length ? null : h("p", {class: "fsnone"}, "Nothing matches the search"))),
     fsPanel(all)));
+}
+/* ---------- Chief's list: Chief's private task ledger (open, waiting, stalled, recently done) ---------- */
+const TASK_ACTIVE = new Set(["open", "waiting", "blocked"]);
+const isActiveTask = t => !!t && TASK_ACTIVE.has(t.status);
+const isTaskStalled = t => isActiveTask(t) && (!!t.stalled || t.status === "blocked");
+function chiefTasks(){
+  return arr(ui.snap?.tasks).filter(t => t && typeof t === "object" && typeof t.id === "string" && t.status !== "dropped");
+}
+function taskMatches(t){
+  const q = ui.q.trim().toLowerCase();
+  if (!q) return true;
+  const links = t.links && typeof t.links === "object" ? t.links : {};
+  const hay = [t.text, t.last_note, t.evidence, t.status, t.done_when, links.mr, links.issue, ...arr(links.workspaces)].filter(Boolean).join(" ").toLowerCase();
+  return hay.includes(q);
+}
+function taskDoneWhenLabel(dw){
+  if (!dw || dw === "manual") return "";
+  if (dw === "mr_merged") return "MR merged";
+  if (dw === "ci_green") return "CI green";
+  if (dw === "workspace_removed") return "Workspace removed";
+  if (dw === "issue_closed") return "Issue closed";
+  if (dw === "answer_given") return "Answer given";
+  if (dw.startsWith("step_reached:")) {
+    const step = dw.slice(13);
+    return `Step: ${Object.hasOwn(STEP_NAMES, step) ? STEP_NAMES[step] : step}`;
+  }
+  if (dw.startsWith("time:")) return "Reminder";
+  return dw;
+}
+function taskSpan(secs){
+  const s = Math.abs(secs);
+  if (s < 60) return "<1m";
+  const m = Math.round(s / 60);
+  if (m < 60) return `${m}m`;
+  const hr = Math.floor(m / 60);
+  if (hr < 48) return `${hr}h`;
+  return `${Math.floor(hr / 24)}d`;
+}
+function taskWhenClock(ts){
+  if (!(ts > 0)) return "";
+  const d = new Date(ts * 1000);
+  return d.toDateString() === new Date().toDateString()
+    ? d.toLocaleTimeString([], {hour: "2-digit", minute: "2-digit", hour12: false})
+    : d.toLocaleDateString([], {month: "short", day: "numeric"});
+}
+function taskDueEl(t, now){
+  if (!(t.due_ts > 0)) return null;
+  const diff = t.due_ts - now;
+  const over = diff < 0;
+  const label = Math.abs(diff) < 60 ? "Due now" : over ? `Overdue ${taskSpan(diff)}` : `Due in ${taskSpan(diff)}`;
+  return h("span", {class: "cldue" + (over ? " overdue" : ""), title: t.due || taskWhenClock(t.due_ts)}, label);
+}
+function taskNextCheckEl(t, now){
+  if (!isActiveTask(t)) return null;
+  if (!(t.next_check > 0)) return null;
+  const diff = t.next_check - now;
+  const label = diff <= 60 ? "Next check now" : `Next check in ${taskSpan(diff)}`;
+  return h("span", {class: "clnext", title: `Scheduled check at ${taskWhenClock(t.next_check)}`}, label);
+}
+function taskWsPuck(ws){
+  if (!ui.snap || !ws) return null;
+  const base = ws.split("/").pop();
+  return ui.puckMap?.get(ws) || arr(ui.snap.pucks).find(p => p.path === ws || p.name === base || p.branch === ws) || null;
+}
+function taskHexChip(ws, tid, idx){
+  const p = taskWsPuck(ws);
+  const label = p ? p.name : ws.split("/").pop() || ws;
+  const st = p && STATE[p.state];
+  const col = st ? c(st.color) : "var(--ds-border-default)";
+  const hexSvg = s("svg", {width: 14, height: 14, viewBox: "-8 -8 16 16", "aria-hidden": "true"},
+    s("polygon", {
+      points: hpoly(6.5),
+      fill: p ? col : "none",
+      "fill-opacity": !p ? 0 : (p.state === "quiet" || p.state === "done" ? .08 : .2),
+      stroke: col,
+      "stroke-width": 1.6,
+      "stroke-dasharray": p ? null : "2 1.5",
+    }));
+  if (p) {
+    return h("button", {type: "button", id: `cl-hex-${tid}-${idx}`, class: "clhex", "data-ws": p.name, title: `Open ${p.name} (${st?.label || p.state || ""})`, onclick: () => openPuck(p)},
+      hexSvg, h("span", {}, label));
+  }
+  return h("span", {class: "clhex gone", "data-ws": ws, title: `${ws} (not currently on the board)`}, hexSvg, h("span", {}, label));
+}
+function actChiefTask(t, op){
+  if (ui.taskBusy[t.id]) return;
+  ui.taskBusy[t.id] = op;
+  renderMain();
+  post({cmd: "chiefTask", op, id: t.id, ...(t._runHost ? {host: t._runHost} : {})});
+}
+function openTaskChat(t){
+  const links = t.links && typeof t.links === "object" ? t.links : {};
+  const ws = arr(links.workspaces);
+  const parts = [`Task ${t.id} (${t.stalled ? "stalled" : t.status}): ${t.text}`];
+  if (ws.length) parts.push(`Workspaces: ${ws.join(", ")}.`);
+  if (links.mr) parts.push(`MR: ${links.mr}.`);
+  if (links.issue) parts.push(`Issue: ${links.issue}.`);
+  if (t.status === "done" && t.evidence) parts.push(`Evidence: ${t.evidence}.`);
+  else if (t.last_note && t.last_note !== "created") parts.push(`Last note: ${t.last_note}.`);
+  parts.push("What's the current status and next step?");
+  post({cmd: "askChief", shown: `Let's check on: ${short(t.text, 120)}`, text: parts.join(" ")});
+}
+function taskRowEl(t, now){
+  const active = isActiveTask(t), stalled = isTaskStalled(t), done = t.status === "done";
+  const busy = ui.taskBusy[t.id];
+  const links = t.links && typeof t.links === "object" ? t.links : {};
+  const ws = arr(links.workspaces);
+  const glyphName = stalled ? "needs-fill" : done ? "done" : t.status === "waiting" ? "waiting" : "queued";
+  const dwTag = taskDoneWhenLabel(t.done_when);
+  const rawNote = done ? (t.evidence || t.last_note || "") : (t.last_note || "");
+  const noteText = !done && rawNote === "created" ? "" : rawNote;
+  const noteAgeSecs = !done && noteText && t.last_note_ts > 0 ? Math.max(0, now - t.last_note_ts) : -1;
+  const noteAge = noteAgeSecs < 0 ? "" : noteAgeSecs < 60 ? " · just now" : ` · ${taskSpan(noteAgeSecs)} ago`;
+  const whenBits = done
+    ? [t.closed_at > 0 ? h("span", {class: "clclosed", title: new Date(t.closed_at * 1000).toLocaleString()}, `Done ${taskWhenClock(t.closed_at)}`) : null]
+    : [taskDueEl(t, now), taskNextCheckEl(t, now)];
+  const tid = cssId(t.id);
+  const chatBtn = h("button", {type: "button", id: `cl-act-${tid}-chat`, class: "btn quiet sm", "data-act": "chat", title: "Open chat with Chief about this task",
+    onclick: () => openTaskChat(t)}, icon("chat", 14), "Chat");
+  const actions = active ? [
+    h("button", {type: "button", id: `cl-act-${tid}-nudge`, class: "btn quiet sm", "data-act": "nudge", disabled: !!busy, title: "Check this task now",
+      onclick: () => actChiefTask(t, "nudge")}, icon("refresh", 14), busy === "nudge" ? "Checking…" : "Check now"),
+    h("button", {type: "button", id: `cl-act-${tid}-close`, class: "btn quiet sm", "data-act": "close", disabled: !!busy, title: "Mark this task done",
+      onclick: () => actChiefTask(t, "close")}, icon("check", 14), busy === "close" ? "Closing…" : "Close"),
+    h("button", {type: "button", id: `cl-act-${tid}-drop`, class: "btn quiet sm", "data-act": "drop", disabled: !!busy, title: "Drop this task",
+      onclick: () => actChiefTask(t, "drop")}, icon("trash", 14), busy === "drop" ? "Dropping…" : "Drop"),
+    chatBtn,
+  ] : [chatBtn];
+  return h("article", {
+    id: `cl-row-${tid}`,
+    class: "clrow" + (stalled ? " stalled" : done ? " done" : t.status === "waiting" ? " waiting" : " open"),
+    "data-task": t.id, "data-state": stalled ? "stalled" : t.status, tabindex: "0",
+  },
+    h("span", {class: "clgl" + (stalled ? " stalled" : ""), "aria-label": stalled ? "Stalled" : done ? "Done" : t.status === "waiting" ? "Waiting" : "Open"}, icon(glyphName, 14)),
+    h("div", {class: "clbody"},
+      h("div", {class: "cltop"},
+        h("span", {class: "cltitle"}, t.text),
+        dwTag ? h("span", {class: "cltag"}, dwTag) : null,
+        links.mr ? h("span", {class: "cltag"}, links.mr) : null,
+        links.issue ? h("span", {class: "cltag"}, links.issue) : null),
+      ws.length || whenBits.some(Boolean) ? h("div", {class: "clmeta"},
+        ws.length ? h("span", {class: "clhexes"}, ws.map((w, idx) => taskHexChip(w, tid, idx))) : null,
+        whenBits.some(Boolean) ? h("span", {class: "clwhen"}, ...whenBits.filter(Boolean)) : null) : null,
+      noteText ? h("div", {class: "clnote"}, noteText + noteAge) : null),
+    h("div", {class: "clact"}, ...actions));
+}
+function taskSection(key, title, rows, now, opts = {}){
+  if (!rows.length) return null;
+  const folded = !!opts.foldable && !!ui.taskDoneFold && !searching();
+  const badge = h("span", {class: "fsgc" + (opts.needs ? " asks" : "")}, String(rows.length));
+  const head = opts.foldable
+    ? h("h3", {}, h("button", {type: "button", id: `cl-${key}-toggle`, class: "clsh", "aria-expanded": String(!folded),
+        onclick: () => { ui.taskDoneFold = !ui.taskDoneFold; renderMain() }},
+        icon(folded ? "chevron-right" : "chevron-down", 12), title, badge))
+    : h("h3", {}, h("span", {class: "clsh"}, title, badge));
+  return h("section", {class: "clsec", "data-sec": key},
+    head,
+    h("div", {class: "clrows", hidden: folded || null}, rows.map(t => taskRowEl(t, now))));
+}
+function renderTasks(main){
+  const all = chiefTasks(), matched = all.filter(taskMatches), now = hostNow();
+  const stalled = matched.filter(isTaskStalled);
+  const open = matched.filter(t => t.status === "open" && !isTaskStalled(t));
+  const waiting = matched.filter(t => t.status === "waiting" && !isTaskStalled(t));
+  const done = matched.filter(t => t.status === "done");
+  const allActive = all.filter(isActiveTask), allStalled = allActive.filter(isTaskStalled), allDone = all.filter(t => t.status === "done");
+  const summaryBits = [];
+  if (allActive.length) summaryBits.push(`${allActive.length} open`);
+  if (allStalled.length) summaryBits.push(`${allStalled.length} stalled`);
+  if (allDone.length) summaryBits.push(`${allDone.length} recently done`);
+  const head = h("div", {class: "clhead"},
+    h("h2", {}, "Chief's list"),
+    summaryBits.length ? h("span", {class: "muted"}, summaryBits.join(" · ")) : null,
+    all.length && searching() ? searchNote(matched.length) : null);
+  if (!all.length) {
+    return main.append(h("div", {class: "clv", id: "chief-list", tabindex: "-1"}, head,
+      h("div", {class: "clempty"},
+        icon("bookmark", 20, "clic"),
+        h("h3", {}, "Chief's list is clear"),
+        h("p", {}, "Tasks Chief owns or promises in chat appear here with their linked workspaces, next check, and latest note."))));
+  }
+  if (!matched.length) {
+    return main.append(h("div", {class: "clv", id: "chief-list", tabindex: "-1"}, head,
+      h("div", {class: "clempty"},
+        icon("search", 20, "clic"),
+        h("h3", {}, "No matching tasks"),
+        h("p", {}, "Nothing on Chief's list matches the current search."),
+        h("button", {type: "button", class: "btn", onclick: () => { ui.q = ""; render() }}, "Clear search"))));
+  }
+  main.append(h("div", {class: "clv", id: "chief-list", tabindex: "-1"}, head,
+    taskSection("stalled", "Stalled", stalled, now, {needs: true}),
+    taskSection("open", "Open", open, now),
+    taskSection("waiting", "Waiting", waiting, now),
+    taskSection("done", "Recently done", done, now, {foldable: true})));
 }
 /* ---------- the workspace page: fixed parts, plus the designer's Insights slot (≤3 tiles + 1 wide panel) ---------- */
 const QUIET = /\bunchanged\b|no action|SKIPPED again/i;  // automation runs that found nothing to do
@@ -5763,6 +6029,7 @@ function renderMain(hasFullSend = fsPucks().length > 0){
   const keep = main.scrollTop, acardsEl = main.querySelector(".acards"), keepAgents = acardsEl ? acardsEl.scrollTop : 0, inner = [...main.querySelectorAll(".w-log")].map(e => e.scrollTop);  // a refresh rebuilds them at the top; keepAgents is the detached window's own scroll (the docked strip never scrolls)
   const fe = document.activeElement, fid = document.hasFocus() && fe && main.contains(fe) && fe.id, fsel = fid && [fe.selectionStart, fe.selectionEnd];
   const fsName = fid && fe.closest(".fsrow")?.dataset.fs;  // a Full send row (or its button) whose group a refresh folds away: the keys go to that group's header
+  const clTask = fid && fe.closest(".clrow")?.dataset.task;  // a Chief's list row or action button: keep focus inside the list when disabled or removed
   const fname = !fid && fe && fe.matches && fe.matches(`#main :is(${NAV})`) && fe.dataset.name;  // j/k's ring: the same workspace after a refresh, focused or not (followUp rings it before Center is up)
   const fsv = main.querySelector(".fsv"), fsKeep = fsv && {tw: fsv.querySelector(".fstw")?.scrollTop || 0}, fsPb = fsv?.querySelector(".fspb:not([hidden])");  // Full send: its table and log, as .w-log
   if (fsPb) ui.fsPb = [fsv.dataset.k, fsPb.scrollTop];  // a folded log keeps the place it was folded at
@@ -5775,7 +6042,7 @@ function renderMain(hasFullSend = fsPucks().length > 0){
     }
     visibleDiff = null;
   }
-  const board = ui.snap && !ui.page && shows("hex") && ui.view !== "fullsend" ? shown() : [];
+  const board = ui.snap && !ui.page && shows("hex") && ui.view !== "fullsend" && ui.view !== "tasks" ? shown() : [];
   const liveList = board.length && main.firstElementChild?.classList.contains("list")
     && (ui.view === "list" || main.offsetWidth < 560) ? main.firstElementChild : null;
   if (liveList) main.querySelector(":scope > .fsgap")?.remove();
@@ -5798,6 +6065,7 @@ function renderMain(hasFullSend = fsPucks().length > 0){
   if (ui.page) renderPage(main);
   else if (!shows("hex")) { if (shows("agents")) main.append(agentsStrip()) }  // a view's own window; the hive stays in the main one
   else if (ui.view === "fullsend") renderFullSend(main);  // its own empty state; never the list's narrow fallback
+  else if (ui.view === "tasks") renderTasks(main);  // Chief's task ledger panel; its own empty state too
   else if (!board.length) renderNone(main);  // one empty state for every view
   else if (liveList || ui.view === "list" || main.clientWidth < 560) renderList(main, liveList, board);
   else renderOverview(main, prevCells);
@@ -5818,6 +6086,11 @@ function renderMain(hasFullSend = fsPucks().length > 0){
     let fi = document.getElementById(fid);
     if (!fi && fid === "wp-next") fi = document.getElementById("ci-link") || document.getElementById("wp-goal");
     if (!fi && fsName) fi = fsKeysFor(fsName);
+    if ((!fi || fi.disabled) && clTask) {
+      const tid = cssId(clTask);
+      fi = document.getElementById(`cl-act-${tid}-chat`) || document.getElementById(`cl-row-${tid}`)
+        || main.querySelector("#chief-list .clrow") || document.getElementById("chief-list");
+    }
     if (fi?.disabled && fi.classList.contains("aconn")) fi = fi.parentElement.querySelector(".asid");
     if (fi) { fi.focus({preventScroll: true}); try { fi.setSelectionRange(...fsel) } catch {} }
   });
@@ -7609,9 +7882,35 @@ window.mc = {
     render(); renderDock();
   },
   openPage(name, target){ openPage(name, target) },
-  glance(k){  // the menu bar glance: a count opens the list filtered to it
+  glance(k){  // the menu bar glance: a count opens the list filtered to it, or Chief's list
+    if (k === "tasks") { ui.page = null; ui.answering = null; ui.out = null; ui.view = "tasks"; localSet("view", "tasks"); render(); return }
     if (!LIST_GLANCE[k] && !STATE[k]) return;
     ui.page = null; ui.answering = null; ui.out = null; ui.view = "list"; ui.listOnly = k; render();
+  },
+  chiefTask(r){  // dash.py chief-task close|drop|nudge callback
+    if (!r || typeof r !== "object") return;
+    const wasBusy = !!(r.id && ui.taskBusy[r.id]);
+    if (r.id) delete ui.taskBusy[r.id];
+    if (r.error || r.ok === false) { note("Task action failed", String(r.error || "Couldn't update task"), true); render(); return }
+    if (ui.raw) {
+      const cur = arr(ui.raw.tasks).slice();
+      const idx = cur.findIndex(x => x && x.id === r.id);
+      if (r.op === "drop") {
+        if (idx >= 0) cur.splice(idx, 1);
+      } else if (r.task && typeof r.task === "object") {
+        const prevHost = idx >= 0 ? cur[idx]._runHost : null;
+        const nextTask = {...r.task, ...(r.host || prevHost ? {_runHost: r.host || prevHost} : {})};
+        if (idx >= 0) cur[idx] = nextTask; else cur.unshift(nextTask);
+      }
+      ui.raw.tasks = cur;
+      relift();
+    }
+    if (wasBusy) {
+      const label = r.op === "close" ? "Task closed" : r.op === "drop" ? "Task dropped" : (r.task?.status === "done" ? "Task closed" : "Task checked");
+      const detail = r.op === "nudge" ? (r.summary || r.task?.last_note || "Checked now") : (r.task?.text || r.id || "");
+      note(label, detail);
+    }
+    render();
   },
   goaled(r){ goaled(r) },  // dash.py tree goal's answer to g
   undock(key){ ui.dock = ui.dock.filter(d => d.key !== key); renderDock(); if (ui.snap) renderMain() },  // × on the chat's chip
@@ -7847,14 +8146,14 @@ document.addEventListener("keydown", e => {
   else if (e.key === "Escape" && ui.page && document.activeElement?.closest?.("#main .gldiff, #main .wgoal")) document.activeElement.blur();  // a note or the goal: Esc leaves the field, not the page
   else if (e.key === "Escape" && ui.page) closePage();
   else if (e.key === "Escape" && ui.view === "fullsend" && ui.fsSel && !ui.page) { const n = ui.fsSel; ui.fsSel = null; ui.fsCardWin = null; renderMain(); fsKeysFor(n)?.focus({preventScroll: true}) }  // its row, or its group's header when a fold or the search hides it
-  else if (e.key === "Escape" && ui.drill && ui.view !== "fullsend") drill(null);  // the drill is the Overview's: hidden behind Full send, Esc leaves it be
+  else if (e.key === "Escape" && ui.drill && ui.view !== "fullsend" && ui.view !== "tasks") drill(null);  // the drill is the Overview's: hidden behind Full send / Chief's list, Esc leaves it be
   else if (e.key === "Escape" && navName(document.activeElement)) { lastRinged = ""; document.activeElement.blur(); scheduleDashSave() }  // j/k's ring goes
   else if (e.key === "/" && !ui.page && !ui.stats && !/INPUT|TEXTAREA/.test(document.activeElement.tagName)) { const i = document.getElementById("q"); if (i) { e.preventDefault(); i.focus() } }
 });
 let rt; addEventListener("resize", () => {
   clearTimeout(rt); rt = setTimeout(() => {
     if (document.querySelector("main.fsmode")) fsGripAria();  // Full send reflows in CSS. Replacing a pressed button loses its click.
-    else renderMain();
+    else if (ui.view !== "tasks" || ui.page) renderMain();    // Chief's list reflows in CSS too: never tear down a pressed button on resize.
     footer();
   }, 60);
 });

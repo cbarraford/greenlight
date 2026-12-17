@@ -187,7 +187,35 @@ func mergeSnapshots(_ primary: [String: Any]?, _ secondary: [String: Any]?, prim
     var out = mergedDashboardMetadata(primary, secondary, primaryHost: primaryHost, secondaryHost: secondaryHost)
     out["pucks"] = pucks
     out["trees"] = trees
+    let taggedTasks = tag(primary?["tasks"] as? [[String: Any]] ?? [], primaryHost)
+        + tag(secondary?["tasks"] as? [[String: Any]] ?? [], secondaryHost)
+    var seenTasks = Set<String>(), mergedTasks = [[String: Any]]()
+    for t in taggedTasks {
+        let id = (t["id"] as? String) ?? UUID().uuidString
+        if seenTasks.insert(id).inserted { mergedTasks.append(t) }
+    }
+    out["tasks"] = mergedTasks
     return out
+}
+
+/// Resolves which host owns a Chief task for `dash.py chief-task`: explicit valid host first, else whichever host's
+/// current snapshot lists that task id (so single-snapshot mode never routes a server task to a Mac-scoped window's
+/// `winHost` or vice versa), else the active snapshot's host or fallback.
+func resolveTaskHost(
+    id: String,
+    explicit: String?,
+    serverTasks: [[String: Any]]?,
+    localTasks: [[String: Any]]?,
+    primaryHost: String,
+    fallbackHost: String
+) -> String {
+    if let explicit, explicit == primaryHost || explicit == "local" { return explicit }
+    let hasTask: ([[String: Any]]?) -> Bool = { list in list?.contains { ($0["id"] as? String) == id } == true }
+    if hasTask(serverTasks) { return primaryHost }
+    if hasTask(localTasks) { return "local" }
+    if serverTasks != nil && localTasks == nil { return primaryHost }
+    if localTasks != nil && serverTasks == nil { return "local" }
+    return fallbackHost
 }
 
 // Heartbeats share the full merge's clock and meter rules without tagging or deduplicating rows.
@@ -759,7 +787,7 @@ struct DashStreamState {
             snap["pucks"] = pucks
             boardChanged = true
         }
-        for key in ["trees", "scanned", "scan_started", "scan_error", "full_send", "max_concurrent_agents"] {
+        for key in ["trees", "tasks", "scanned", "scan_started", "scan_error", "full_send", "max_concurrent_agents"] {
             guard let value = frame[key] else { continue }
             if !(value is NSNull) || snap[key] != nil { boardChanged = true }
             snap[key] = value is NSNull ? nil : value

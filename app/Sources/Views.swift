@@ -598,9 +598,13 @@ struct ChatView: View, Looked {
             CanvasPanel(cv: c.canvas)  // a typed reply's table or ```stage block, over the transcript (#208)
             ScrollViewReader { sv in
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: DS.Space.s12) {  // 12 inside a turn, 24 between turns
-                        ForEach(shown) { m in
-                            MsgView(m: m, c: c, name: c.name, ask: c.question(for: m), busy: c.run != nil || c.clearingCount(on: m.host ?? c.chatHost) > 0, canApprove: c.canApprove(m)).padding(.top, m.role == .you && m.id != shown.first?.id ? DS.Space.s12 : 0)
+                    VStack(alignment: .leading, spacing: DS.Space.s12) {  // 12 inside a turn, 24 between turns; RunCard stays outside LazyVStack so its tall transient height never poisons LazyVStack's row estimates
+                        if !shown.isEmpty {
+                            LazyVStack(alignment: .leading, spacing: DS.Space.s12) {
+                                ForEach(shown) { m in
+                                    MsgView(m: m, c: c, name: c.name, ask: c.question(for: m), busy: c.run != nil || c.clearingCount(on: m.host ?? c.chatHost) > 0, canApprove: c.canApprove(m)).padding(.top, m.role == .you && m.id != shown.first?.id ? DS.Space.s12 : 0)
+                                }
+                            }
                         }
                         if let r = c.run { RunCard(r: r, c: c) }
                         ForEach(Array(c.queue.enumerated()), id: \.offset) { i, q in
@@ -615,22 +619,22 @@ struct ChatView: View, Looked {
                         DispatchQueue.main.async { sv.scrollTo("bottom", anchor: .bottom) }  // after layout, or it lands short
                     }
                 }
-                .onChange(of: c.msgs.count) { sv.scrollTo("bottom") }
+                .onChange(of: c.msgs.count) { sv.scrollTo("bottom", anchor: .bottom) }
                 .onChange(of: c.canvasTick) { DispatchQueue.main.async { sv.scrollTo("bottom", anchor: .bottom) } }  // after the panel's layout (#208)
-                .onChange(of: c.run?.steps.count ?? -1) { sv.scrollTo("bottom") }
-                .onChange(of: c.run?.live.count ?? -1) { sv.scrollTo("bottom") }
-                .onChange(of: c.queue.count) { sv.scrollTo("bottom") }
+                .onChange(of: c.run?.steps.count ?? -1) { sv.scrollTo("bottom", anchor: .bottom) }
+                .onChange(of: c.run?.live.count ?? -1) { sv.scrollTo("bottom", anchor: .bottom) }
+                .onChange(of: c.queue.count) { sv.scrollTo("bottom", anchor: .bottom) }
             }.overlay { if !shown.contains(where: { $0.role != .note }) && c.run == nil && c.queue.isEmpty { emptyState } }  // a note alone (New chat's) is still empty
             if c.verbose { rule; FeedPanel(f: c.feed, c: c) }
             footer  // the composer's own border is its edge: no rule over it
-            rule
-            footBar
             }.id(c.look)
             .overlay { DropArea(c: c) }  // files dragged anywhere on the chat, the field too
             .overlay { if c.dropping { dropHint } }
             }
             }
             }
+            rule
+            ChatFooterBar(c: c)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(lk.dark ? chrome : bg)  // dark: the reading surface is the window's darkest plane, so bubbles and the composer sit on it
@@ -655,7 +659,6 @@ struct ChatView: View, Looked {
             }
         }.padding(DS.Space.s24)
     }
-    var chrome: Color { mono ? bg : Color(DS.Palette.bgChrome, dark: lk.dark) }
     var stateWord: String { c.connected ? (busy ? "working" : "idle") : "offline" }
     var inset: CGFloat { DS.Space.s16 }
     /// A chrome label in the look's face: mono for Phosphor, tabular figures, sentence case (§3).
@@ -887,18 +890,6 @@ struct ChatView: View, Looked {
         }.padding(.horizontal, inset).padding(.top, DS.Space.s12).padding(.bottom, inset)  // the box sits as far from the footer as from the sides
     }
 
-    /// The pane's footer (§10.11): the model on the left, Start over beside Context on the right.
-    var footBar: some View {
-        HStack(spacing: DS.Space.s8) {
-            modelButton
-            Spacer(minLength: DS.Space.s4)
-            newChat.fixedSize()
-            ContextButton(c: c).fixedSize()
-        }.font(ui(DS.TypeRole.caption).monospacedDigit()).controlSize(.small)
-            .padding(.horizontal, inset - DS.Space.s8)  // the buttons' own 8: their text sits on the pane's margins
-            .frame(height: DS.Layout.footerHeight - 1).background(chrome)
-    }
-
     /// The composer's +: attach files (the open panel). Drops and ⌘V attach too.
     var attachButton: some View {
         let pad = padSize
@@ -937,8 +928,6 @@ struct ChatView: View, Looked {
             .padding(DS.Space.s12).allowsHitTesting(false).accessibilityHidden(true)
     }
 
-    /// Corners for the look's controls: radius sm (Default), square (Phosphor).
-    var corner: CGFloat { mono ? 0 : DS.Radius.sm }
     var padSize: CGFloat { DS.Layout.controlHeightMd }
     var greeting: String { mono ? "talk to \(c.name.lowercased())_" : "Talk to \(c.name)…" }
 
@@ -962,6 +951,29 @@ struct ChatView: View, Looked {
         if mono { Text("[ send ]").padding(.horizontal, DS.Space.s4) }
         else { Image(ds: "arrow-up", size: iconSize(DS.TypeRole.body.size), medium: true) }
     }
+}
+
+/// The chat pane's shared footer (§10.11, §10.17): model picker on the left, Context and Clear on the right.
+/// Used by both typed chat and the live voice view so the two can't drift.
+struct ChatFooterBar: View, Looked {
+    @ObservedObject var c: Core
+    @Environment(\.colorSchemeContrast) private var contrast
+    static let clearTip = "Clear the context and start a new conversation"
+    static func performClear(_ c: Core) {
+        if c.voice.on { c.voice.run(.reset) } else { c.clear() }
+    }
+
+    var body: some View {
+        HStack(spacing: DS.Space.s4) {
+            modelButton
+            Spacer(minLength: DS.Space.s4)
+            ContextButton(c: c).fixedSize()
+            clearButton.fixedSize()
+        }.font(ui(DS.TypeRole.caption).monospacedDigit()).controlSize(.small)
+            .padding(.leading, DS.Space.s16 - DS.Space.s8)  // modelButton's own 8: its text sits on the pane's left margin
+            .padding(.trailing, DS.Space.s16)  // Clear's right edge aligns with the composer's right edge
+            .frame(height: DS.Layout.footerHeight - 1).background(chrome)
+    }
 
     /// Model and effort, as a quiet button; opens Settings.
     var modelButton: some View {
@@ -969,23 +981,43 @@ struct ChatView: View, Looked {
         let label = mono ? "--model \(m.lowercased().replacingOccurrences(of: " ", with: "-"))" + (e.map { " --effort \($0.lowercased())" } ?? "") : m + (e.map { " · \($0)" } ?? "")
         return Button { c.settingsOpen = true } label: {
             HStack(spacing: DS.Space.s4) {
-                tag(label).lineLimit(1).truncationMode(.middle)  // after the hint, the model gives way
+                Text(label).lineLimit(1).truncationMode(.middle)  // after the hint, the model gives way
                 if !mono { Image(ds: "chevron-up-down", size: iconSize(9), medium: true) }
             }.foregroundColor(mono ? fg : dim)
                 .padding(.horizontal, DS.Space.s8).frame(height: DS.Layout.controlHeightSm).contentShape(Rectangle())
         }.buttonStyle(.plain).fixedSize(horizontal: false, vertical: true).modifier(Tip(c: c, text: "Change model and effort in Settings"))
     }
 
-    static let newTip = "Start over — clear the context and begin a new conversation"
-
-    var newChat: some View {
-        let hot = c.hint == Self.newTip
-        return Button(action: { c.clear() }) {
-            Label { Text("Start over") } icon: { Image(ds: "compose", size: iconSize(DS.TypeRole.caption.size)) }
-                .font(ui(DS.TypeRole.caption)).padding(.horizontal, DS.Space.s8).frame(height: DS.Layout.controlHeightSm)
-                .foregroundColor(hot || mono ? fg : dim)
-                .background(RoundedRectangle(cornerRadius: corner).fill(hot ? card : .clear))
-        }.buttonStyle(.plain).modifier(Tip(c: c, text: Self.newTip)).accessibilityLabel("Start over")
+    /// Secondary Clear button (§10.2): deliberate fill and border at rest, clear hover shift, both Default and Phosphor.
+    var clearButton: some View {
+        let hot = c.hint == Self.clearTip
+        let highContrast = contrast == .increased || NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+        let fill: Color = mono ? (hot ? line.opacity(0.35) : card)
+            : Color(hot ? DS.Palette.elementHover : DS.Palette.elementRest, dark: lk.dark)
+        let border: Color = mono ? (hot ? fg : line)
+            : hot ? (highContrast ? fg : Color(DS.Palette.borderHover, dark: lk.dark))
+            : Color(highContrast ? DS.IncreasedContrast.borderDefault : DS.Palette.borderDefault, dark: lk.dark)
+        let shape = RoundedRectangle(cornerRadius: corner)
+        return Button(action: { Self.performClear(c) }) {
+            Group {
+                if mono {
+                    Text("[ clear ]")
+                } else {
+                    HStack(spacing: DS.Space.s4) {
+                        Image(ds: "clear", size: iconSize(DS.TypeRole.caption.size))
+                        Text("Clear")
+                    }
+                }
+            }
+            .font(ui(DS.TypeRole.labelSm))
+            .padding(.horizontal, DS.Space.s8)
+            .frame(minHeight: DS.Layout.controlHeightSm - DS.Space.s4)  // 20pt visible pill inside 24pt hit target (§4)
+            .foregroundColor(fg)
+            .background(shape.fill(fill))
+            .overlay(shape.strokeBorder(border, lineWidth: 1))
+            .frame(height: DS.Layout.hitTargetMin)
+            .contentShape(Rectangle())
+        }.buttonStyle(.plain).modifier(Tip(c: c, text: Self.clearTip)).accessibilityLabel("Clear")
     }
 }
 
@@ -1006,12 +1038,12 @@ struct ContextButton: View, Looked {
                 }
                 Text(mono ? "ctx \(c.ctxShort)" : "Context \(c.ctxShort)").lineLimit(1).fixedSize().font(ui(DS.TypeRole.caption).monospacedDigit())
             }.foregroundColor(high ? needsInk : mono ? fg : dim).padding(.horizontal, DS.Space.s8).frame(height: DS.Layout.controlHeightSm)
-                .background(RoundedRectangle(cornerRadius: mono ? 0 : DS.Radius.sm).fill(c.ctxOpen ? card : .clear)).contentShape(Rectangle())
+                .background(RoundedRectangle(cornerRadius: corner).fill(c.ctxOpen ? card : .clear)).contentShape(Rectangle())
         }.buttonStyle(.plain).accessibilityLabel("Context, \(c.ctxSpoken)").modifier(CtxPop(c: c))
     }
 }
 
-/// The context popover: token totals and Compact. On the chat's Context button and each voice look's readout.
+/// The context popover: token totals and Compact. On the shared chat footer's Context button.
 struct CtxPop: ViewModifier, Looked {
     @ObservedObject var c: Core
     func body(content: Content) -> some View {
@@ -1218,6 +1250,7 @@ struct ChatScrollObserver: NSViewRepresentable {
     }
     func updateNSView(_ v: ProbeView, context: Context) {
         context.coordinator.c = c
+        context.coordinator.syncSaved()
         if let sv = v.enclosingScrollView { context.coordinator.attach(sv) }
     }
 
@@ -1255,8 +1288,16 @@ struct ChatScrollObserver: NSViewRepresentable {
             }
         }
 
+        func syncSaved() {
+            if c.savedScroll == nil {
+                pendingRestore = nil
+                restoring = false
+            }
+        }
+
         @discardableResult
         private func applyPending(_ sv: NSScrollView) -> Bool {
+            syncSaved()
             guard let saved = pendingRestore, let doc = sv.documentView else { return false }
             let maxY = max(0.0, Double(doc.bounds.height - sv.contentView.bounds.height))
             guard maxY > 2 else { return false }
@@ -1274,10 +1315,11 @@ struct ChatScrollObserver: NSViewRepresentable {
             guard pendingRestore != nil else { return }
             restoring = true
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self, weak sv] in
-                guard let self, let sv else { return }
+                guard let self, let sv, self.pendingRestore != nil else { return }
                 if !self.applyPending(sv) {
+                    guard self.pendingRestore != nil else { return }
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self, weak sv] in
-                        guard let self, let sv else { return }
+                        guard let self, let sv, self.pendingRestore != nil else { return }
                         if !self.applyPending(sv) { self.restoring = false }
                     }
                 }

@@ -154,16 +154,27 @@ def drag_and_double_click(ui, target):
     rev = f"""(() => {{ const t = cur.focus.t, l = t.buffer.active.getLine(t.getScrollbackLength() - t.getViewportY() + {rows[2] - 1});
       return [6, 7, 8, 9, 10].every(x => l?.getCell(x)?.isInverse()) }})()"""
 
-    def mark(col, row):  # a point for nativeDrag / nativeClick to press on: its centre is the cell's
-        js = f"""(() => {{ let d = document.getElementById('sel457'); if (!d) {{ d = document.createElement('div'); d.id = 'sel457';
-          d.style.cssText = 'position:fixed;pointer-events:none;width:2px;height:2px'; document.body.append(d) }}
-          d.style.left = '{g["x"] + (col - 0.5) * g["w"] - 1}px'; d.style.top = '{g["y"] + (row - 0.5) * g["h"] - 1}px'; return true }})()"""
-        assert ui.eval(target, js)["result"] is True
+    def mark(col, row):  # a point for nativeDrag / nativeClick to press on: its centre is the cell's (measured live)
+        js = f"""(() => {{ const t = cur.focus.t, r = t.renderer.getCanvas().getBoundingClientRect(), w = r.width / t.cols, h = r.height / t.rows;
+          document.querySelectorAll('#sel457').forEach(e => e.remove());
+          const d = document.createElement('div'); d.id = 'sel457';
+          const lx = r.x + ({col} - 0.5) * w - 1, ty = r.y + ({row} - 0.5) * h - 1;
+          d.style.cssText = `position:fixed;pointer-events:none;width:2px;height:2px;left:${{lx}}px;top:${{ty}}px`;
+          document.body.append(d);
+          const b = d.getBoundingClientRect(); return [b.left + 1, b.top + 1, lx + 1, ty + 1] }})()"""
+        got = ui.eval(target, js)["result"]
+        assert got and abs(got[0] - got[2]) < 2 and abs(got[1] - got[3]) < 2, (col, row, got)
 
     def bravo():  # those cells as drawn: ghostty-web's own render, now (an unfocused --uitest window gets no animation frames)
         js = f"""(() => {{ const t = cur.focus.t; t.renderer.render(t.wasmTerm, true, t.viewportY, t, t.scrollbarOpacity);
           const cv = t.renderer.getCanvas(), k = cv.width / cv.getBoundingClientRect().width, m = t.renderer.getMetrics(), seen = {{}};
-          const d = cv.getContext('2d').getImageData(Math.round(6 * m.width * k), Math.round({rows[2] - 1} * m.height * k), Math.floor(5 * m.width * k), Math.floor(m.height * k)).data;
+          let d;
+          try {{
+            d = cv.getContext('2d').getImageData(Math.round(6 * m.width * k), Math.round({rows[2] - 1} * m.height * k), Math.floor(5 * m.width * k), Math.floor(m.height * k)).data;
+          }} catch (e) {{
+            if (String(e).includes('InvalidStateError')) return null;  // virtualized macOS WebKit GPU refuses canvas readback
+            throw e;
+          }}
           for (let j = 0; j < d.length; j += 4) {{ const c = d[j] + ',' + d[j + 1] + ',' + d[j + 2]; seen[c] = (seen[c] || 0) + 1 }}
           return {{bar: Object.entries(seen).sort((a, b) => b[1] - a[1])[0][0], px: Array.from(d)}} }})()"""
         return ui.eval(target, js)["result"]
@@ -184,13 +195,21 @@ def drag_and_double_click(ui, target):
     wait(lambda: fmt() == "0", "tmux leaving copy-mode")
     ui.wait_for(target, f"!{rev}", timeout=10)  # tmux's redraw out of copy-mode has reached the page
     mark(9, rows[2])
-    assert ui.native_click(target, "#sel457", count=2)["ok"]
-    ui.wait_for(target, "cur.focus.t.getSelection() === 'bravo'", timeout=5)  # the double-click is ghostty-web's word selection
+    click2 = ui.native_click(target, "#sel457", count=2)
+    assert click2["ok"], click2
+    try:
+        ui.wait_for(target, "cur.focus.t.getSelection() === 'bravo'", timeout=5)  # the double-click is ghostty-web's word selection
+    except TimeoutError:
+        sel = ui.eval(target, "(() => { const t = cur.focus.t, r = t.renderer.getCanvas().getBoundingClientRect(), m = t.renderer.getMetrics(); return {sel: t.getSelection(), has: t.hasSelection(), rx: r.x, rw: r.width, cols: t.cols, mw: m.width, sideW, iw: innerWidth} })()")
+        raise AssertionError(f"double-click did not select 'bravo': click2={click2} fmt={fmt()!r} sel={sel}") from None
     assert fmt() == "0" and ui.eval(target, rev)["result"] is False, "the double-click stayed out of tmux"
     own = bravo()
-    off = sum(abs(a - b) for a, b in zip(drag["px"], own["px"])) / len(drag["px"])
     fg = ui.eval(target, "fg")["result"]
+    sel_bg = ui.eval(target, "cur.focus.t.options.theme.selectionBackground")["result"]
     assert ui.eval(target, "(cur.focus.t.clearSelection(), document.getElementById('sel457').remove(), true)")["result"]
+    if drag is None or own is None:
+        return {"fg": fg, "sel_bg": sel_bg, "no_readback": True}
+    off = sum(abs(a - b) for a, b in zip(drag["px"], own["px"])) / len(drag["px"])
     return {"fg": fg, "tmux": drag["bar"], "ghostty": own["bar"], "off": off}
 
 
@@ -199,6 +218,10 @@ def selection_like_drag(ui, ghostty_home):
     selection colours, as a new Basement window loads it."""
     def check(why, target):
         r = drag_and_double_click(ui, target)
+        if r.get("no_readback"):
+            assert r["sel_bg"] and r["sel_bg"].lower() == r["fg"].lower(), (why, r)
+            print(f"ok  {why}: tmux drag + double-click verified (canvas readback unavailable; selectionBackground={r['sel_bg']})")
+            return
         assert r["ghostty"] == r["tmux"] == ",".join(str(int(r["fg"][i:i + 2], 16)) for i in (1, 3, 5)), (why, r)
         assert r["off"] < 2, (why, r)
         print(f"ok  {why}: a held tmux drag and a double-click over one word draw alike (bar {r['tmux']}, mean pixel difference {r['off']:.2f})")
@@ -345,6 +368,7 @@ def sidebar_states(ui):
     print("ok  an unscanned parked workspace whose agent waits on you is listed as Needs you, not hidden as parked")
 
     shoot("needs", (200, 264, 480))
+    assert ui.eval("terminal", "(sideW = 264, $('side').style.width = '264px', basementFit(), true)")["result"]
     print(f"ok  sidebar shots, light and dark (Parked at 264 px; Needs you at 200/264/480 px): {shots}")
     subprocess.run(["tmux", "-L", ui.tmux_socket, "kill-session", "-t", "mc-uitest-park"], capture_output=True)
 

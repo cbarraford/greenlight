@@ -129,6 +129,21 @@ func runGeminiUnitTests(check: (String, Bool) -> Void) {
         l.close()
         check("gemini: a refused key ends the session saying so (\(evs))", evs == [.closed("refused the Gemini key (1007)")])
     }
+    do {  // rapid back-to-back loopback upgrades: hello is queued before connect so flush() on 101 never misses setup
+        let prevDelay = fake.setupDelay
+        fake.setupDelay = 0
+        defer { fake.setupDelay = prevDelay }
+        var ok = 0
+        for _ in 0..<5 {
+            let l = LiveVoice(); l.api = .gemini; l.endpoint = ("127.0.0.1", port, false)
+            var evs = [LiveEvent]()
+            l.open("nope") { evs.append($0) }
+            spin(3) { !evs.isEmpty }
+            l.close()
+            if evs == [.closed("refused the Gemini key (1007)")] { ok += 1 }
+        }
+        check("gemini: rapid loopback upgrades always deliver setup before 101 flush (\(ok)/5)", ok == 5)
+    }
     runGeminiVoiceTests(fake, port: port, check: check)
     if ProcessInfo.processInfo.environment["GREENLIGHT_GEMINI_TEST"] == "1", let key = ProcessInfo.processInfo.environment["GEMINI_API_KEY"] { runGeminiLiveTests(key, check: check) }
 }

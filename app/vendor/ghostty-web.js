@@ -45,7 +45,7 @@ if (scale !== 1) {
 if (!(now - this.sentinelAt < 250)) {
   const fresh = !this.sentinel, pixel = this.sentinel ??= document.createElement("canvas").getContext("2d");
   if (fresh) pixel.canvas.width = pixel.canvas.height = 1;
-  const lit = () => pixel.getImageData(0, 0, 1, 1).data[3] > 0;
+  const lit = () => { try { return pixel.getImageData(0, 0, 1, 1).data[3] > 0 } catch { return false } };
   const lost = !lit();
   if (lost) pixel.fillRect(0, 0, 1, 1);
   if (!lost || lit()) {  // a pixel that won't hold yet: the process is still down, look again next frame

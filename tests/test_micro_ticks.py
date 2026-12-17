@@ -651,13 +651,24 @@ def test_http_server_limits(gl_home, secrets_env, tmp_path):
                    "pull_request": {"number": 7, "head": {"ref": "feat"}}}
         assert post(*_gh("pull_request", payload)) == 202
         assert post(*_gh("pull_request", payload, sig=False)) == 401
+        # Oversized Content-Length returns 413 without reading the body; send headers only so macOS
+        # doesn't race TCP RST (Errno 54) while writing 256 KB into a socket the server closes.
+        import http.client
         big_h, big = _gh("pull_request", {"pad": "x" * (webhooks.MAX_BODY + 10)})
-        assert post(big_h, big) == 413
+        conn = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=5)
+        try:
+            conn.putrequest("POST", "/hook")
+            for k, v in big_h.items():
+                conn.putheader(k, v)
+            conn.putheader("Content-Length", str(len(big)))
+            conn.endheaders()
+            assert conn.getresponse().status == 413
+        finally:
+            conn.close()
         with pytest.raises(urllib.error.HTTPError) as get_err:
             urllib.request.urlopen(url, timeout=10)
         assert get_err.value.code == 405
         # Missing or non-ASCII Content-Length returns 411 instead of raising ValueError
-        import http.client
         conn = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=5)
         try:
             conn.putrequest("POST", "/hook")

@@ -272,11 +272,19 @@ final class LiveVoice {
         let e = endpoint ?? (api.host, 443, true)
         genLock.lock(); liveGen += 1; let g = liveGen; genLock.unlock()
         let s = Sock(NWConnection(host: .init(e.host), port: .init(rawValue: e.port)!, using: e.tls ? NWParameters(tls: tls) : .tcp), key, g, api)
-        q.async { self.sock = s; self.pending = Data() }
+        // Queue the hello frame before starting the connection so a fast loopback 101 upgrade
+        // can never run flush(s) before hello is enqueued (which would leave Gemini setup stuck).
+        if let d = try? JSONSerialization.data(withJSONObject: api.hello(voice, preview, h)),
+           let text = String(data: d, encoding: .utf8) {
+            s.queued.append(wsFrame(0x1, Data(text.utf8)))
+        }
         self.on = on
         s.c.stateUpdateHandler = { [weak self, weak s] st in if let s { self?.state(s, st) } }  // weak: the connection keeps its handler
-        s.c.start(queue: q)
-        send(api.hello(voice, preview, h))  // goes out once the upgrade is through
+        q.async {
+            self.sock = s
+            self.pending = Data()
+            s.c.start(queue: self.q)
+        }
         q.asyncAfter(deadline: .now() + 10) { [weak self] in if let self, !s.open { self.end(s, s.waited.map { LiveVoice.why(0, "", $0, api: s.api) } ?? "didn't answer in time") } }
     }
     private func state(_ s: Sock, _ st: NWConnection.State) {

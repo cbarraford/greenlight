@@ -185,6 +185,8 @@ extension Looked {
     var sub: Color { hx(lk.text2) }
     var youInk: Color { hx(lk.you) }  // what you said, apart from Chief's words in fg
     var bubble: Color { hx(lk.card) }
+    var chrome: Color { mono ? bg : Color(DS.Palette.bgChrome, dark: lk.dark) }
+    var corner: CGFloat { mono ? 0 : DS.Radius.sm }
     var mono: Bool { lk.id == "phosphor" }
     /// Status colours (§2.4), one meaning each, in the look's appearance: never the accent.
     func state(_ c: DSColor) -> Color { Color(c, dark: lk.dark) }
@@ -261,11 +263,6 @@ struct Live {
     var hint: String { v.micMuted ? (v.pttOn ? pttHint() : mutedHint) : talk == .speaking ? (!v.fallback.isEmpty && !v.isLive ? "Apple's voice: \(v.fallback)" : voiceInterruptible(live: v.isLive, vp: v.vp, bargeIn: v.bargeIn) ? "talk to interrupt" : "speaking") : talk == .thinking ? "say “stop” to cancel" : "say “goodbye” to end voice mode" }
     var heard: String { v.captions ? v.heard : "" }
     var said: String { v.captions ? v.caption : "" }  // the sentence being spoken: the stage shows the [screen] text, which can differ
-    var frac: Double { c.ctxFull }
-    var pct: Int { Int((frac * 100).rounded()) }
-    var known: Bool { c.window > 0 }  // else tokens only: an unknown window is no "0%"
-    var high: Bool { frac > 0.75 }
-    var tokens: String { c.window > 0 ? "\(kfmt(c.context)) of \(kfmt(c.window))" : kfmt(c.context) }
     var name: String { c.name }
     /// The live line, in the look's colors, while Chief works (off in Settings → Chat & voice).
     /// With verbose activity on, the live log's newest lines follow it.
@@ -277,20 +274,12 @@ struct Live {
             }.frame(maxWidth: .infinity, alignment: .leading)
         } else if c.liveLine, let r = c.run { Activity(c: c, r: r, fg: ink ?? hx(l.text), dim: hx(l.dim), accent: accent ?? hx(l.accent), size: size).frame(maxWidth: .infinity, alignment: .leading) }
     }
-    func clear() { v.run(.reset) }
     /// The stage, inset in its card so the card's rounded corners show (the web view itself is square); the header's
     /// transcript knob swaps in the conversation as text, without leaving voice mode.
     func stage(_ l: Look, r: CGFloat = DS.Radius.md, pad: CGFloat = DS.Space.s8, border: Color? = nil) -> some View {
         Group { if v.transcript { StageTranscript(c: c) } else { StageWeb(web: v.stageWeb).padding(pad) } }.frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(RoundedRectangle(cornerRadius: r).fill(hx(l.stage)))
             .overlay(RoundedRectangle(cornerRadius: r).stroke(border ?? .clear))
-    }
-    /// The context readout as a button: its popover has the totals and Compact.
-    func ctx<L: View>(@ViewBuilder _ label: () -> L) -> some View {
-        Button { c.ctxOpen.toggle() } label: { label() }.buttonStyle(.plain).accessibilityLabel("Context, \(c.ctxSpoken)").modifier(CtxPop(c: c))
-    }
-    func clearButton<L: View>(@ViewBuilder _ label: () -> L) -> some View {
-        Button(action: clear) { label() }.buttonStyle(.plain).help("Clear the context and start a new conversation (or say “reset”)").accessibilityLabel("Clear the context")
     }
 }
 
@@ -481,8 +470,7 @@ struct HLine: Shape { func path(in r: CGRect) -> Path { Path { $0.move(to: CGPoi
 /// Who has the floor, as a glyph: the meter's wave while either of you speaks, the working ring while Chief thinks.
 func talkGlyph(_ t: Talk) -> String { t == .thinking ? "working" : t == .muted ? "mic-off" : t == .listening ? "mic" : "waveform" }
 
-// MARK: Default: the system tokens. A header (name, who has the floor), the stage card, the captions, and a bar with the wave,
-// the context used and Start over.
+// MARK: Default: the system tokens. A header (name, who has the floor), the stage card, the captions, and the waveform meter.
 
 struct DefaultLook: View {
     let s: Live, l: Look
@@ -504,18 +492,8 @@ struct DefaultLook: View {
             }
             if !s.said.isEmpty { Text(s.said).font(ds(DS.TypeRole.bodyCopy, face: chatFont)).foregroundColor(hx(l.text)).lineLimit(4).frame(maxWidth: .infinity, alignment: .leading) }  // and what's being said
             s.activity(l)
-            HStack(spacing: DS.Space.s12) {
-                Bars(m: s.v.meter, n: 40, on: hx(l.accent), off: Color(DS.Palette.borderDefault, dark: l.dark))
-                Spacer(minLength: DS.Space.s4)
-                if s.c.context > 0 { s.ctx {
-                    Label { Text(s.known ? "\(s.pct)% context" : "\(s.tokens) tokens") } icon: { if s.high { Image(ds: "needs", size: iconSize(DS.TypeRole.label.size)) } }
-                        .font(ds(DS.TypeRole.label).monospacedDigit()).foregroundColor(s.high ? Color(DS.Palette.statusNeedsFg, dark: l.dark) : muted)
-                } }  // nothing to say until the conversation has used some
-                s.clearButton {
-                    Label { Text("Start over") } icon: { Image(ds: "compose", size: iconSize(DS.TypeRole.label.size)) }.font(ds(DS.TypeRole.label)).foregroundColor(hx(l.text))
-                        .padding(.horizontal, DS.Space.s8).frame(height: DS.Layout.controlHeightMd).background(RoundedRectangle(cornerRadius: DS.Radius.sm).fill(hx(l.card)))
-                }
-            }
+            Bars(m: s.v.meter, n: 40, on: hx(l.accent), off: Color(DS.Palette.borderDefault, dark: l.dark))
+                .frame(maxWidth: .infinity, alignment: .leading)
         }.padding(DS.Space.s16)
     }
 }
@@ -525,7 +503,7 @@ struct DefaultLook: View {
 struct PhosphorLook: View {
     let s: Live, l: Look
     var body: some View {
-        let ink = hx(l.text), faint = hx(l.dim), f = Int((s.frac * 10).rounded())
+        let ink = hx(l.text), faint = hx(l.dim)
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: DS.Space.s8) {
                 Text("\(s.name.lowercased())@greenlight"); Text("~/voice").foregroundColor(faint)
@@ -541,14 +519,6 @@ struct PhosphorLook: View {
             }.lineLimit(4).padding(DS.Space.s16)
             HStack(spacing: DS.Space.s12) { Text(s.talk == .speaking ? s.name.lowercased() : s.talk == .listening ? "you" : s.talk == .muted ? "muted" : "wait").foregroundColor(faint); Glyphs(m: s.v.meter, talk: s.talk) }
                 .padding(.horizontal, DS.Space.s16).padding(.bottom, DS.Space.s12)
-            HLine().stroke(faint, style: StrokeStyle(lineWidth: 1, dash: [4, 3])).frame(height: 1)
-            HStack(spacing: DS.Space.s12) {
-                s.ctx { Text("ctx [\(String(repeating: "#", count: f) + String(repeating: ".", count: 10 - f))] \(s.c.ctxShort)\(s.high ? " !" : "")")
-                    .foregroundColor(s.high ? Color(DS.Palette.statusNeedsFg, dark: true) : ink) }
-                Text(s.tokens).foregroundColor(faint).lineLimit(1)
-                Spacer()
-                s.clearButton { Text("[ clear ]").fontWeight(.semibold).foregroundColor(hx(l.page)).padding(.horizontal, DS.Space.s8).frame(height: DS.Layout.controlHeightMd).background(ink) }
-            }.padding(.horizontal, DS.Space.s16).padding(.vertical, DS.Space.s12)
         }.font(ds(DS.TypeRole.code, mono: true)).foregroundColor(ink)
     }
 }

@@ -3627,6 +3627,64 @@ func runGlanceOfflineUnitTests(check: (String, Bool) -> Void) {
     g.update(asked: ["c"])
     check("Glance: a question change recounts from the last pucks, keeping the meters and clearing stale prompt",
           g.counts.needs == before.needs + 1 && !g.meters.isEmpty && g.prompt == nil && g.promptMore == 0)
+
+    // Chief's task ledger in Glance (#646): open count, stalled count, earliest due task, due formatting, host routing, and mergeSnapshots.
+    let taskRows: [[String: Any]] = [
+        ["id": "t-1111aaaa", "status": "open", "stalled": false, "text": "Cut release notes", "due_ts": now + 7200],
+        ["id": "t-2222bbbb", "status": "waiting", "stalled": true, "text": "Unstick CI", "due_ts": now - 1800],
+        ["id": "t-3333cccc", "status": "blocked", "stalled": false, "text": "Wait on token", "due_ts": true],
+        ["id": "t-4444dddd", "status": "done", "stalled": false, "text": "Already done", "due_ts": now - 9000],
+        ["id": "t-5555eeee", "status": "dropped", "stalled": false, "text": "Dropped", "due_ts": now - 9000],
+    ]
+    let gt = glanceTasks(taskRows)
+    check("glance tasks: counts active tasks only, ignores boolean due_ts, counts stalled/blocked, picks earliest active due_ts: \(gt)",
+          gt.open == 3 && gt.stalled == 2 && gt.nextDue == GlanceTaskDue(title: "Unstick CI", dueTs: now - 1800))
+    check("glance tasks: nil or done-only tasks yield zero open and nil nextDue",
+          glanceTasks(nil) == GlanceTasks() && glanceTasks([["id": "t-done0001", "status": "done", "text": "Done"]]) == GlanceTasks())
+    check("glance due text: formats due now, upcoming, overdue, and non-finite/extreme values safely",
+          glanceDueText(GlanceTaskDue(title: "A", dueTs: now + 20), now: now) == "due now"
+          && glanceDueText(GlanceTaskDue(title: "B", dueTs: now + 7200), now: now) == "in 2h"
+          && glanceDueText(GlanceTaskDue(title: "C", dueTs: now - 1800), now: now) == "overdue 30m"
+          && glanceDueText(GlanceTaskDue(title: "D", dueTs: now + 3 * 86400), now: now) == "in 3d"
+          && glanceDueText(GlanceTaskDue(title: "NaN", dueTs: .nan), now: now) == "due now"
+          && glanceDueText(GlanceTaskDue(title: "Inf", dueTs: .infinity), now: now) == "due now"
+          && glanceDueText(GlanceTaskDue(title: "Huge", dueTs: 1e20), now: now) == "in 36500d")
+    check("isValidTaskID: accepts t-<hex> and rejects shell metacharacters or short prefixes",
+          isValidTaskID("t-deadbeef") && !isValidTaskID("t-ab") && !isValidTaskID("t-dead;rm") && !isValidTaskID("../t-deadbeef"))
+    check("resolveTaskHost: routes single-snapshot server tasks to primaryHost even from a local-scoped window",
+          resolveTaskHost(id: "t-1111aaaa", explicit: nil, serverTasks: [["id": "t-1111aaaa"]], localTasks: nil, primaryHost: "srv", fallbackHost: "local") == "srv"
+          && resolveTaskHost(id: "t-2222bbbb", explicit: nil, serverTasks: nil, localTasks: [["id": "t-2222bbbb"]], primaryHost: "srv", fallbackHost: "srv") == "local"
+          && resolveTaskHost(id: "t-1111aaaa", explicit: "local", serverTasks: [["id": "t-1111aaaa"]], localTasks: nil, primaryHost: "srv", fallbackHost: "srv") == "local")
+    g.update(tasks: taskRows, asked: [])
+    check("Glance.update(tasks:): refreshes published open task count and nextDue",
+          g.tasks.open == 3 && g.tasks.stalled == 2 && g.tasks.nextDue?.title == "Unstick CI")
+
+    let merged = mergeSnapshots(
+        ["ts": 2, "scanned": 2, "pucks": [], "trees": [], "tasks": [["id": "t-1111aaaa", "text": "Primary"]]],
+        ["ts": 1, "scanned": 1, "pucks": [], "trees": [], "tasks": [["id": "t-1111aaaa", "text": "Dup"], ["id": "t-2222bbbb", "text": "Local"]]],
+        primaryHost: "srv", secondaryHost: "local"
+    )
+    let mergedTasks = merged?["tasks"] as? [[String: Any]] ?? []
+    check("mergeSnapshots: merges and deduplicates tasks with _runHost tags",
+          mergedTasks.count == 2
+          && mergedTasks[0]["id"] as? String == "t-1111aaaa" && mergedTasks[0]["_runHost"] as? String == "srv"
+          && mergedTasks[1]["id"] as? String == "t-2222bbbb" && mergedTasks[1]["_runHost"] as? String == "local")
+
+    // DashStreamState.delta applies updated `tasks` from delta frames instead of leaving stale initial tasks.
+    var streamState = DashStreamState()
+    _ = streamState.apply(["kind": "full", "seq": 1, "rev": "s:1", "ts": 100, "scanned": 100, "pucks": [], "trees": [],
+                           "tasks": [["id": "t-1111aaaa", "status": "open", "text": "Initial"]]])
+    let deltaAction = streamState.apply(["kind": "delta", "seq": 2, "base_seq": 1, "rev": "s:2", "ts": 105,
+                                         "tasks": [["id": "t-1111aaaa", "status": "done", "text": "Initial"],
+                                                   ["id": "t-2222bbbb", "status": "open", "text": "Added"]]])
+    var deltaTaskCount = 0, deltaFirstStatus = ""
+    if case .update(let snap, _, let snapChanged, _, _, _) = deltaAction, snapChanged,
+       let ts = snap?["tasks"] as? [[String: Any]] {
+        deltaTaskCount = ts.count
+        deltaFirstStatus = ts.first?["status"] as? String ?? ""
+    }
+    check("DashStreamState.delta: carries updated tasks on delta frames (\(deltaTaskCount), \(deltaFirstStatus))",
+          deltaTaskCount == 2 && deltaFirstStatus == "done")
 }
 
 /// The open glance re-inks when light/dark flips under it: drawn after a flip, it matches a glance opened fresh in that appearance,
@@ -3635,8 +3693,11 @@ func runGlanceRenderUnitTests(_ c: Core, check: (String, Bool) -> Void) {
     let keep = ud.string(forKey: "appearance"), keepApp = NSApp.appearance
     defer { c.restyle { ud.set(keep, forKey: "appearance") }; NSApp.appearance = keepApp }
     let g = Glance()
+    let now = Date().timeIntervalSince1970
     g.update(usage: [["id": "claude", "name": "Claude", "state": "ok", "windows": [["label": "5h", "pct": 42], ["label": "Week", "pct": 81]]],
-                     ["id": "codex", "name": "Codex", "state": "failed", "windows": [["label": "5h", "pct": 100]]]], asked: [])
+                     ["id": "codex", "name": "Codex", "state": "failed", "windows": [["label": "5h", "pct": 100]]]],
+             tasks: [["id": "t-1111aaaa", "status": "open", "stalled": false, "text": "Ship release notes", "due_ts": now + 7200]],
+             asked: [])
     func flip(_ mode: String) { c.restyle { ud.set(mode, forKey: "appearance") }; NSApp.appearance = appAppearance }  // as Settings › Appearance does
     func open() -> (NSWindow, NSHostingView<GlanceView>) {
         let h = NSHostingView(rootView: GlanceView(c: c, v: c.voice, g: g) { _ in })

@@ -42,25 +42,52 @@ const lastSave = async page => { await page.waitForTimeout(650); return (await p
 const tests = [];
 const test = (name, fn, query) => tests.push({name, fn, query});
 
-test("workspace host labels distinguish the same branch across hosts only", async page => {
+test("workspace host labels always show for native hosts and update on host change", async page => {
   const server = {...TREES.trees[0], _runHost: "build-server", mr: {ref: "#554", state: "opened", pipeline: "failed"}};
-  const mac = {...server, _runHost: "local", path: "/mac/widgets", name: "local-widgets"};
-  const trees = [server, mac, {...mac, project: "other/widgets", path: "/other/widgets"},
-    {...server, branch: "topic", path: "/w/topic"}, {...server, branch: "topic", path: "/w/topic2"}];
+  const mac = {...server, _runHost: "local", path: "/mac/widgets", name: "local-widgets", branch: "unique-mac"};
+  const remote = {...mac, nativeHost: false, path: "/remote/widgets", name: "remote-widgets", branch: "remote-only"};
+  const topic = {...server, branch: "topic", path: "/w/topic", name: "topic"};
+  const untagged = {...TREES.trees[1], path: "/w/untagged", name: "untagged"};
+  const bare = {ade: "orca", project: "acme/widgets", name: "detached", path: "/w/detached", branch: "", main: false, agent: "none", _runHost: "local"};
+  const trees = [server, mac, remote, topic, untagged, bare];
   const show = rows => page.evaluate(trees => term.workspaces({trees}), rows);
   const labels = () => page.$$eval("#tree .ws-host", els => els.map(e => [e.closest(".ws").dataset.k, e.textContent]));
   await show(trees);
-  assert.deepEqual(await labels(), [["w/w/widgets", "build-server"], ["w/mac/widgets", "Mac"]]);
+  assert.deepEqual(await labels(), [
+    ["w/w/widgets", "build-server"],
+    ["w/mac/widgets", "Mac"],
+    ["w/w/topic", "build-server"],
+    ["w/w/untagged", "build-server"],
+    ["w/w/detached", "Mac"]
+  ]);
   await page.evaluate(() => { $("side").style.width = "200px" });
   assert.ok(await page.$$eval("#tree .ws-host", hosts => hosts.every(host =>
+    host.querySelector("span").getBoundingClientRect().width > 0 &&
     host.getBoundingClientRect().right <= host.parentElement.querySelector(".chips").getBoundingClientRect().left)));
   for (const w of [mac, server]) {
     await page.click(`#tree .ws[data-k="w${w.path}"] .ws-host`);
     assert.equal(await page.evaluate(() => curWs), w.path);
   }
-  await show(trees.slice(1));
+  // Row-cache regression: changing _runHost or nativeHost must rebuild the cached row.
+  await show([{...topic, _runHost: "local"}, bare]);
+  assert.deepEqual(await labels(), [["w/w/topic", "Mac"], ["w/w/detached", "Mac"]]);
+  await show([{...topic, _runHost: "local", nativeHost: false}, {...bare, nativeHost: false}]);
   assert.deepEqual(await labels(), []);
+  assert.equal(await page.$('#tree .ws[data-k="w/w/detached"] .l2'), null);
 }, "?host=build-server");
+
+test("workspace host labels fall back to Mac on single-host local payloads", async page => {
+  const labels = () => page.$$eval("#tree .ws-host", els => els.map(e => [e.closest(".ws").dataset.k, e.textContent]));
+  assert.ok((await labels()).length > 0 && (await labels()).every(([, txt]) => txt === "Mac"));
+  await page.evaluate(() => term.projects([{id: "folder", name: "Folder", repos: [], dirs: ["/tmp/folder"]}]));
+  await page.evaluate(row => term.workspaces({trees: [row, {...row, path: "/w/non-native", name: "non-native", nativeHost: false}]}), TREES.trees[0]);
+  assert.deepEqual(await labels(), [["w/w/widgets", "Mac"]]);
+  await page.click('#tree .ws[data-k="w/w/widgets"] .ws-host');
+  await page.evaluate(() => term.workspaces({trees: [], hostsPending: true}));
+  assert.ok(await page.$('#tree .ws[data-k="w/w/widgets"]'));
+  assert.ok(await page.$('#tree .ws[data-k="w/tmp/folder"]'));
+  assert.deepEqual(await labels(), []);
+});
 
 test("workspace card: a legacy answer in flight across a key change must be requested again", async page => {
   const tree = key => page.evaluate(suggest_key => term.workspaces({trees:[{ade:"cmux", project:"octo/greenlight",
@@ -1346,7 +1373,7 @@ test("host switch: first palette tab replaces a cold handoff, a pending open sur
 test("Chief's console that comes before the first trees waits for them, then attaches the live agent session", async page => {
   const b = page.context().browser(), fresh = await b.newPage({viewport: {width: 1200, height: 800}, colorScheme: "dark"});
   await fresh.addInitScript(() => { window.__posts = []; window.webkit = {messageHandlers: {term: {postMessage: m => window.__posts.push(JSON.parse(JSON.stringify(m)))}}} });
-  await fresh.goto(page.url()); await fresh.waitForFunction(() => window.term);
+  await fresh.goto(page.url()); await fresh.waitForFunction(() => window.__posts.some(m => m.cmd === "ready"));
   await fresh.evaluate(() => { term.ws("review"); term.restore({tabs: []}) });  // the app sends it before the layout
   // The Mac sees the remote worktree but cannot report its sessions. Only the server can.
   await fresh.evaluate(t => term.workspaces({...t, hostsPending: true}), {...TREES, trees: TREES.trees.map(w =>
@@ -1373,7 +1400,7 @@ test("Chief's console that comes before the first trees waits for them, then att
 test("host switch: trees that never come retry every 5 s without opening, then recover exactly once", async page => {
   const b = page.context().browser(), fresh = await b.newPage({viewport: {width: 1200, height: 800}, colorScheme: "dark"});
   await fresh.addInitScript(() => { window.__posts = []; window.webkit = {messageHandlers: {term: {postMessage: m => window.__posts.push(JSON.parse(JSON.stringify(m)))}}} });
-  await fresh.goto(page.url()); await fresh.waitForFunction(() => window.term);
+  await fresh.goto(page.url()); await fresh.waitForFunction(() => window.__posts.some(m => m.cmd === "ready"));
   await fresh.clock.install();
   await fresh.evaluate(() => { term.ws("/w/review"); term.restore({tabs: []}) });
   assert.equal(await fresh.evaluate(() => tabs.length), 0);
@@ -1406,7 +1433,7 @@ test("host switch: trees that never come retry every 5 s without opening, then r
   // a name that matches nothing, with the Basement focused while it waited: the home shell comes after, not a blank window
   const blank = await b.newPage({viewport: {width: 1200, height: 800}, colorScheme: "dark"});
   await blank.addInitScript(() => { window.__posts = []; window.webkit = {messageHandlers: {term: {postMessage: m => window.__posts.push(JSON.parse(JSON.stringify(m)))}}} });
-  await blank.goto(page.url()); await blank.waitForFunction(() => window.term);
+  await blank.goto(page.url()); await blank.waitForFunction(() => window.__posts.some(m => m.cmd === "ready"));
   await blank.evaluate(() => { term.ws("no-such-thing"); term.restore({tabs: []}); term.focus() });
   assert.equal(await blank.evaluate(() => tabs.length), 0);
   await blank.evaluate(t => term.workspaces(t), TREES);
@@ -1416,7 +1443,7 @@ test("host switch: trees that never come retry every 5 s without opening, then r
 test("a restored kept pane closed before the first trees keeps its agent", async page => {
   const b = page.context().browser(), fresh = await b.newPage({viewport: {width: 1200, height: 800}, colorScheme: "dark"});
   await fresh.addInitScript(() => { window.__posts = []; window.webkit = {messageHandlers: {term: {postMessage: m => window.__posts.push(JSON.parse(JSON.stringify(m)))}}} });
-  await fresh.goto(page.url()); await fresh.waitForFunction(() => window.term);
+  await fresh.goto(page.url()); await fresh.waitForFunction(() => window.__posts.some(m => m.cmd === "ready"));
   await fresh.evaluate(() => term.restore({cur: 0, tabs: [{ws: "/w/review", tree: {s: "mc-1a2b3c4d", keep: true}}, {ws: "/mac/app", tree: {s: "mc-5e6f7a8b", keep: true}}]}));
   await fresh.evaluate(() => closeTab(cur));
   assert.equal((await posts(fresh, "close")).pop().keep, true);
@@ -1659,7 +1686,7 @@ test("term.follow before the layout is in: restore shows that workspace's tab ov
   for (const [saved, want, at] of [[two, "/mac/app", 1], [two, "/w/nowhere", 0], [same, "/w/review", 1]]) {
     const fresh = await b.newPage({viewport: {width: 1200, height: 800}, colorScheme: "dark"});
     await fresh.addInitScript(() => { window.__posts = []; window.webkit = {messageHandlers: {term: {postMessage: m => window.__posts.push(JSON.parse(JSON.stringify(m)))}}} });
-    await fresh.goto(page.url()); await fresh.waitForFunction(() => window.term);
+    await fresh.goto(page.url()); await fresh.waitForFunction(() => window.__posts.some(m => m.cmd === "ready"));
     assert.equal(await fresh.evaluate(p => term.follow(p), want), false, "not restored yet: held");
     await fresh.evaluate(s => term.restore(s), saved);
     assert.equal(await fresh.evaluate(() => tabs.indexOf(cur)), at, want);

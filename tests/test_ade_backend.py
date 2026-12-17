@@ -847,3 +847,33 @@ def test_agy_bg_tasks_state_and_osc_override(home, monkeypatch):
     monkeypatch.setattr(ade_basement, "screen", lambda h: idle_screen)
     states2 = ade_basement.pane_states(listing=[pane])
     assert states2["mc-agy1"]["state"] == "done"
+
+    # Active agy subagent row below the divider keeps state working
+    subagent_screen = [
+        "Delegated work.",
+        rule, ">", rule,
+        "● Agent(Codebase Researcher) · Generating",
+        bar,
+    ]
+    assert ade_basement._state("agy --dangerously-skip-permissions", subagent_screen, "agy") == ("working", True)
+
+
+def test_agy_pane_child_fallback_prevents_none_flicker(home, monkeypatch):
+    """When tmux momentarily reports pane_current_command as zsh/subprocess while agy still runs under pane_pid,
+    _pane_agent_status must keep classifying the pane as agy instead of flickering to None."""
+    rule = "─" * 50
+    bar = "[Gemini 4 Neon ⚡high] █░░░░░░░░░ 10% | 🖥 devbox | 📁 widgets (main)"
+    working_screen = ["⠋ Working (5s · esc to cancel)", rule, ">", rule, bar]
+    pane = {
+        "handle": "%31", "session": "mc-agy2", "title": "agy --dangerously-skip-permissions",
+        "cmd": "zsh", "cwd": str(home), "pid": "1000",
+    }
+    monkeypatch.setattr(ade_basement, "screen", lambda h: working_screen)
+    monkeypatch.setattr(ade_basement, "_kids", lambda fresh=False: {1000: [(1001, "00:10", "/Users/u/.local/bin/agy --dangerously-skip-permissions")]})
+    kind, st, _ask, _shells, gone = ade_basement._pane_agent_status(pane, owner=str(home), recs={}, now_ms=10_000)
+    assert (kind, st, gone) == ("agy", "working", False)
+
+    # Once agy actually exits (no agy child under pane_pid), the bare zsh pane drops to None
+    monkeypatch.setattr(ade_basement, "_kids", lambda fresh=False: {})
+    kind2, st2, _ask2, _shells2, gone2 = ade_basement._pane_agent_status(pane, owner=str(home), recs={}, now_ms=10_000)
+    assert (kind2, st2, gone2) == (None, None, False)

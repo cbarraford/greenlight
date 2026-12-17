@@ -292,6 +292,8 @@ PROMPT = (
     "Do NOT add a `[task: …]` line when you only answer a question or report status. "
     "The app hides `[task: …]` lines (like `[hexes: …]`) and `chat.py` records them; you can also manage tasks with "
     "`python3 " + SCRIPTS + "/tasks.py add|list|show|close|reopen|drop|note`. "
+    "When a `TASKS` block lists tasks closed since the last turn, mention those closures unprompted right away with their evidence "
+    "(for example, `Done: the fixture fix merged at 14:02`). "
     "After everything else (even the Options line), end every reply with `[hexes: name, name]`: the workspaces the reply is about, "
     "by their exact board names, or `[hexes:]` when none. The app hides the line and lights those workspaces' hexes on the dashboard in "
     "every window until your next reply: it's how you highlight hexes when asked, and the only way. When they ask you to highlight, "
@@ -548,29 +550,105 @@ def context_k():
     return int(chat_config().get("context_k") or CONTEXT_K)
 
 
-def context_note(query, board="", seen=None, allow=None):
-    """CONTEXT ahead of the message: the context_k state cards and memory notes most relevant to it (ws_state.top), each
-    sent once per session until it changes. Cards are limited to the board's workspaces (the window's, when scoped)."""
-    if chat_config().get("chat_context") == "board":
-        return ""
+def _allowed_task_workspaces(allow_map):
+    if not isinstance(allow_map, dict):
+        return None
+    names: set[str] = set()
+    for raw in (*allow_map, *(getattr(allow_map, "done", None) or ())):
+        ks = str(raw)
+        names.add(ks)
+        names.add(ks.split("@id-")[0])
+    return names
+
+
+def _task_in_window(task, allowed_names, terms, query):
+    """In a scoped window, keep tasks linked to this window's workspaces or projects (including cleaned-up workspaces
+    remembered in watch.project), or unlinked tasks not naming another project."""
+    if not os.environ.get("GREENLIGHT_ONLY"):
+        return True
+    links = task.get("links") if isinstance(task.get("links"), dict) else {}
+    watch = task.get("watch") if isinstance(task.get("watch"), dict) else {}
+    ws_list = [str(w).strip() for w in (links.get("workspaces") or ()) if isinstance(w, str) and w.strip()]
+    if ws_list and allowed_names is not None:
+        if any(w in allowed_names or os.path.basename(w) in allowed_names for w in ws_list):
+            return True
+        if terms:
+            inside = terms[0]
+            proj_blob = " ".join(str(x) for x in (watch.get("project") or "", watch.get("mr") or "", links.get("mr") or "", links.get("issue") or "") if x)
+            if proj_blob and any(_named(proj_blob, p) for p in inside):
+                return True
+        q_low = (query or "").lower()
+        return any(bool(re.search(rf"(?<![\w-]){re.escape(w.lower())}(?![\w-])", q_low)) for w in ws_list)
+    blob = " ".join(str(x) for x in (task.get("text") or "", *ws_list, watch.get("project") or "", links.get("mr") or "", links.get("issue") or "") if x)
+    return in_window_note(blob, terms, query)
+
+
+def _tasks_context(query, allow_map, terms, seen, *, task_cap=None, now=None):
+    """Build the capped TASKS block for context_note and update seen's closed-task tracking."""
     try:
-        import ws_state
-        hits = ws_state.top(query, context_k(), allow=window_allow(board) if allow is None else allow)
-    except Exception:  # ponytail: no index yet, or it's locked: the chat goes on without it
-        return ""
-    terms = window_terms(allow)
-    hits = [h for h in hits if h["kind"] != "note" or in_window_note(h["text"] + " " + h["name"], terms, query)]  # another project's note: not in this window
+        recs = tasks.load_strict()
+    except Exception:
+        return "", False
+    ts_now = int(time.time() if now is None else now)
+    if not recs:
+        if seen.get("tasks_at") != ts_now:
+            seen["tasks_at"] = ts_now
+            return "", True
+        return "", False
+    if os.environ.get("GREENLIGHT_ONLY") and allow_map is None:
+        # Board unavailable in a scoped window: don't advance tasks_at and risk dropping closures.
+        return "", False
+    allowed_names = _allowed_task_workspaces(allow_map)
+    scoped = [t for t in recs if _task_in_window(t, allowed_names, terms, query)]
+    since = seen.get("tasks_at") if isinstance(seen.get("tasks_at"), int) else None
+    raw_rep = seen.get("tasks_reported")
+    reported = {str(k): int(v) for k, v in raw_rep.items() if isinstance(v, int)} if isinstance(raw_rep, dict) else {}
+    cap = tasks.TASKS_CONTEXT_CHARS if task_cap is None else int(task_cap)
+    try:
+        block, emitted, pending_closed = tasks.format_context_with_pending(scoped, since=since, reported=reported, cap=cap, now=ts_now)
+    except Exception:
+        return "", False
+    next_at = since if pending_closed and since is not None else (None if pending_closed else ts_now)
+    changed = seen.get("tasks_at") != next_at or bool(emitted)
+    if next_at is not None:
+        seen["tasks_at"] = next_at
+    if emitted:
+        seen["tasks_reported"] = reported | emitted
+    return block, changed
+
+
+def context_note(query, board="", seen=None, allow=None, *, task_cap=None, now=None):
+    """CONTEXT ahead of the message: the context_k state cards and memory notes most relevant to it (ws_state.top), each
+    sent once per session until it changes, plus a capped TASKS block of Chief's open and newly closed tasks."""
     own = seen is None
     seen = seen_load("") if own else seen
-    fresh = [h for h in hits if seen["context"].get(h["id"]) != ws_state.digest(h["text"])]
-    if not fresh:
-        return ""
-    seen["context"] |= {h["id"]: ws_state.digest(h["text"]) for h in fresh}
-    if own:
+    board_missing = allow is None and not board
+    allow_map = window_allow(board) if allow is None else allow
+    terms = window_terms(allow)
+    ctx_block = ""
+    dirty = False
+    if chat_config().get("chat_context") != "board":
+        try:
+            import ws_state
+            hits = ws_state.top(query, context_k(), allow=allow_map)
+        except Exception:  # ponytail: no index yet, or it's locked: the chat goes on without it
+            hits = []
+        hits = [h for h in hits if h["kind"] != "note" or in_window_note(h["text"] + " " + h["name"], terms, query)]  # another project's note: not in this window
+        fresh = [h for h in hits if seen["context"].get(h["id"]) != ws_state.digest(h["text"])]
+        if fresh:
+            seen["context"] |= {h["id"]: ws_state.digest(h["text"]) for h in fresh}
+            dirty = True
+            body = "\n".join(f"- {'workspace' if h['kind'] == 'card' else 'memory note'} {h['name']}: {h['text']}" for h in fresh)
+            ctx_block = (
+                f"CONTEXT (the workspace state cards and memory notes most relevant to this message; `python3 {SCRIPTS}/ws_state.py show <card-key> --exact` "
+                f"for a whole card; ask about a specific workspace for more context):\n{body}\n\n"
+            )
+    tasks_block, tasks_dirty = _tasks_context(
+        query, None if board_missing else allow_map, terms, seen, task_cap=task_cap, now=now,
+    )
+    if own and (dirty or tasks_dirty):
         seen_save(seen)
-    body = "\n".join(f"- {'workspace' if h['kind'] == 'card' else 'memory note'} {h['name']}: {h['text']}" for h in fresh)
-    return (f"CONTEXT (the workspace state cards and memory notes most relevant to this message; `python3 {SCRIPTS}/ws_state.py show <card-key> --exact` "
-            f"for a whole card; ask about a specific workspace for more context):\n{body}\n\n")
+    return ctx_block + tasks_block
 
 
 def _format_scan_time(scanned):

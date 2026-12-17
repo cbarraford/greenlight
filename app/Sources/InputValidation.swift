@@ -26,6 +26,10 @@ func isValidMoveKind(_ s: String) -> Bool {
     s.range(of: #"\A[a-z_]{1,32}\z"#, options: .regularExpression) != nil
 }
 
+func isValidTaskID(_ s: String) -> Bool {
+    s.range(of: #"\At-[0-9a-f]{4,32}\z"#, options: .regularExpression) != nil
+}
+
 /// Uniformly open an `EditorOpen` target (using `--` before `.zedCLI` arguments and discarding child stdio).
 func launchEditorTarget(_ target: EditorOpen, app: URL) {
     switch target {

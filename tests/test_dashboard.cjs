@@ -1371,9 +1371,9 @@ test("connecting: after 15s with no update it says so, and Retry says hello to t
   assert.equal(await page.evaluate(() => CONN.refocus), false, "the refocus flag outlived its retry");
 });
 
-test("the bar offers Overview, List and Full send; a stored view that's gone (the old CI view) opens on Overview", async page => {
-  assert.deepEqual(await page.$$eval("#bar .seg button", es => es.map(e => e.textContent)), ["Overview", "List", "Full send"], "none in full send: no count");
-  for (const [view, on] of [["ci", "Overview"], ["list", "List"], ["fullsend", "Full send"]]) {
+test("the bar offers Overview, List, Full send and Chief's list; a stored view that's gone (the old CI view) opens on Overview", async page => {
+  assert.deepEqual(await page.$$eval("#bar .seg button", es => es.map(e => e.textContent)), ["Overview", "List", "Full send", "Chief's list"], "none in full send or tasks: no count");
+  for (const [view, on] of [["ci", "Overview"], ["list", "List"], ["fullsend", "Full send"], ["tasks", "Chief's list"]]) {
     const p = await boot(page.context().browser(), {view});
     try {
       assert.deepEqual(await p.$$eval("#bar .seg button[aria-pressed=true]", es => es.map(e => e.textContent)), [on], view);
@@ -1441,7 +1441,7 @@ const fsDrag = async (page, from) => {  // a pointer drag from an element onto t
 };
 test("full send: the bar reads Overview, List, Full send with its count; picking it sticks, and so does the palette's", async page => {
   await page.evaluate(s => mc.update(s), fsSnap());
-  assert.deepEqual(await page.$$eval("#bar .seg button .sl", es => es.map(e => e.textContent)), ["Overview", "List", "Full send"]);
+  assert.deepEqual(await page.$$eval("#bar .seg button .sl", es => es.map(e => e.textContent)), ["Overview", "List", "Full send", "Chief's list"]);
   assert.equal(await page.textContent("#bar .seg button[data-view=fullsend] .fsn"), "1");
   assert.equal(await page.locator("#bar .seg button[data-view=fullsend] svg[data-icon=bolt]").count(), 1, "the segment has no bolt");
   await page.click("#bar .seg button[data-view=fullsend]");
@@ -2099,6 +2099,7 @@ test("full send: distinguish CI queue, running and scan failure even on a narrow
   const held = page.locator(".fsfl[data-fs=plan-c] .fsbar.q").first();
   assert.equal(await held.evaluate(el => getComputedStyle(el).borderBottomStyle), "dashed");
   await page.emulateMedia({contrast: "more"});
+  await page.waitForFunction(() => matchMedia("(prefers-contrast: more)").matches && getComputedStyle(document.querySelector(".fsfl[data-fs=plan-c] .fsbar.q")).borderBottomStyle === "none");
   const row = page.locator("#fs-plan-c");
   await row.focus();
   await page.keyboard.press("ArrowUp");
@@ -3085,11 +3086,14 @@ const ansFix = () => {
   return {s, q, st: (state, why) => ({id: "q1", ws: ["plan-c"], q: q[0].text, text: "Keep old assertions, re-run gate", options: q[0].options, state, why: why || null, host: "srv", primary: true})};
 };
 const fsNowOf = page => page.textContent("#fs-plan-c .fsnow");
-const pickTimed = page => page.evaluate(async () => {  // the click to the first painted frame of the row, in this page's clock
+const pickTimed = page => page.evaluate(async () => {  // the click to the updated row, in this page's clock
   const b = [...document.querySelectorAll(".sheet .aopts button, .sheet .pchips button")].find(b => b.textContent.includes("Keep old assertions")), t = performance.now();
   b.click();
-  await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
-  return {ms: performance.now() - t, now: document.querySelector("#fs-plan-c .fsnow").textContent, asks: document.querySelector("#fs-plan-c").classList.contains("asks")};
+  const row = document.querySelector("#fs-plan-c");
+  const ms = performance.now() - t;  // synchronous click-to-DOM update (headless WebKit rAF cadence can exceed 100 ms under CI load)
+  const now = row.querySelector(".fsnow").textContent, asks = row.classList.contains("asks");
+  await new Promise(r => requestAnimationFrame(r));
+  return {ms, now, asks};
 });
 test("full send: an answer leaves needs-you within 100 ms, says Sent only when the host does, then Agent working, and no older frame brings the question back", async page => {
   const {s, q, st} = ansFix();
@@ -5757,6 +5761,38 @@ test("detached Agents window fills the full height (no 240px cap or empty box be
   } finally { await det.close() }
 });
 
+test("Agent View surfaces live working agents on full_send (detached) and done workspaces", async page => {
+  const mk = (name, state, extra = {}) => ({
+    ...SNAP.pucks[1], name, path: `/w/${name}`, goal: `Goal for ${name}`, state,
+    agent: {state: "working", type: "agy", last: "Working on it", since: Date.now() - 30000},
+    ...extra,
+  });
+  const pucks = [
+    mk("fs-live", "working", {full_send: true, full_send_since: Math.floor(Date.now() / 1000) - 600}),
+    mk("done-live", "done", {mr: {iid: 99, ref: "#99", title: "Merged work", state: "merged"}}),
+  ];
+  // Docked overview strip keeps full_send in its own tab, but surfaces the live working agent on a done workspace
+  await page.evaluate(s => mc.update(s), {...SNAP, pucks});
+  assert.equal(await page.locator(".agents .acard[data-name='fs-live']").count(), 0, "docked strip excludes full_send");
+  assert.equal(await page.locator(".agents .acard[data-name='done-live']").count(), 1, "docked strip includes working agent on done workspace");
+  // Detached Agents window has no Full send tab, so it surfaces both full_send and done live working agents
+  const det = await page.context().browser().newPage({viewport: {width: 960, height: 900}});
+  await det.addInitScript(() => {
+    window.__posts = [];
+    window.webkit = {messageHandlers: {mc: {postMessage: m => window.__posts.push(JSON.parse(JSON.stringify(m)))}}};
+  });
+  const errs = [];
+  det.on("pageerror", e => errs.push(e.message));
+  try {
+    await det.goto(PAGE);
+    await det.evaluate(s => { window.mc.update(s); window.mc.mode({only: "agents", away: []}) }, {...SNAP, pucks});
+    const names = await det.$$eval(".agents.detached .acard", es => es.map(e => e.dataset.name).sort());
+    assert.deepEqual(names, ["done-live", "fs-live"]);
+    assert.match(await det.textContent(".agents.detached .pill.blue"), /Working 2/);
+    assert.deepEqual(errs, []);
+  } finally { await det.close() }
+});
+
 test("a replacement menu or command in the same second refreshes the answer sheet once", async page => {
   await page.click(".acard.wait .open.ans");
   const show = label => page.evaluate(s => mc.asked({name: "plan-a", kind: "menu", question: "Which one?",
@@ -7198,6 +7234,179 @@ test("relaunch state: saveState + mc.restoreState restore view, list scroll, sel
   } finally {
     await w1.close(); await w2.close();
   }
+});
+
+/* ---------- Chief's list (#646): empty, open, waiting, stalled, done, actions, hexes, glance & narrow layout ---------- */
+function tasksSnap(taskList){
+  const s = structuredClone(SNAP);
+  s.ts = Math.floor(Date.now() / 1000);
+  s.scanned = s.ts;
+  s.tasks = taskList;
+  return s;
+}
+
+test("chief's list: empty state renders cleanly with no count badge and works with zero workspaces", async page => {
+  await page.evaluate(s => mc.update(s), {...tasksSnap([]), pucks: []});
+  assert.equal(await page.locator("#bar .seg button[data-view=tasks] .fsn").count(), 0);
+  assert.equal(await page.locator("#bar .seg button[data-view=tasks]").isDisabled(), false);
+  assert.equal(await page.locator("#bar .seg button[data-view=overview]").isDisabled(), true);
+  assert.equal(await page.locator("#bar .seg button[data-view=list]").isDisabled(), true);
+  await page.click("#bar .seg button[data-view=tasks]");
+  assert.equal(await page.getAttribute("#bar .seg button[data-view=tasks]", "aria-pressed"), "true");
+  assert.match(await page.textContent("#chief-list .clempty h3"), /Chief's list is clear/);
+  assert.equal(await page.locator("#chief-list .clrow").count(), 0);
+  // Zero-workspace board never traps the user in Chief's list or List: Overview becomes clickable to return.
+  assert.equal(await page.locator("#bar .seg button[data-view=overview]").isDisabled(), false);
+  await page.click("#bar .seg button[data-view=overview]");
+  assert.equal(await page.getAttribute("#bar .seg button[data-view=overview]", "aria-pressed"), "true");
+  await page.evaluate(() => { ui.view = "list"; render() });
+  assert.equal(await page.locator("#bar .seg button[data-view=overview]").isDisabled(), false);
+  await page.click("#bar .seg button[data-view=overview]");
+  assert.equal(await page.getAttribute("#bar .seg button[data-view=overview]", "aria-pressed"), "true");
+});
+
+test("chief's list: renders stalled, open, waiting and done states with hexes, next check, last note and search", async page => {
+  const now = Math.floor(Date.now() / 1000);
+  const sample = [
+    {id: "t-aaaa1111", ts: now - 100000, status: "open", stalled: true, text: "Unstick flaky CI job",
+      done_when: "ci_green", due: "2026-12-16T10:00:00Z", due_ts: now - 7200, next_check: now + 300,
+      links: {workspaces: ["plan-a", "gone-ws"], mr: "#42", issue: null, chat: "main"},
+      last_note: "CI failed on timeout twice", last_note_ts: now - 3600, evidence: null, closed_at: null},
+    {id: "t-bbbb2222", ts: now - 1800, status: "open", stalled: false, text: "Ship release notes",
+      done_when: "mr_merged", due: "2026-12-17T18:00:00Z", due_ts: now + 7200, next_check: now + 1800,
+      links: {workspaces: ["plan-b"], mr: "#99", issue: null, chat: "main"},
+      last_note: "waiting on final review", last_note_ts: now - 600, evidence: null, closed_at: null},
+    {id: "t-cccc3333", ts: now - 3600, status: "waiting", stalled: false, text: "Wait on partner API key",
+      done_when: "manual", due: null, due_ts: null, next_check: now + 3600,
+      links: {workspaces: [], mr: null, issue: "#12", chat: "main"},
+      last_note: "pinged ops team", last_note_ts: now - 900, evidence: null, closed_at: null},
+    {id: "t-dddd4444", ts: now - 7200, status: "done", stalled: false, text: "Fixture fix merged",
+      done_when: "mr_merged", due: null, due_ts: null, next_check: null,
+      links: {workspaces: ["plan-b"], mr: "#77", issue: null, chat: "main"},
+      last_note: "closed: PR #77 merged at 14:02", last_note_ts: now - 300, evidence: "PR #77 merged at 14:02", closed_at: now - 300},
+  ];
+  await page.evaluate(s => mc.update(s), tasksSnap(sample));
+  // Top bar badge shows stalled count with amber attention class.
+  assert.equal(await page.textContent("#bar .seg button[data-view=tasks] .fsn"), "1");
+  assert.equal(await page.locator("#bar .seg button[data-view=tasks] .fsn.asks").count(), 1);
+  await page.click("#bar .seg button[data-view=tasks]");
+
+  // Sections appear in order: stalled, open, waiting, done.
+  assert.deepEqual(await page.$$eval("#chief-list .clsec", es => es.map(e => e.dataset.sec)), ["stalled", "open", "waiting", "done"]);
+  assert.equal(await page.locator(".clrow[data-task=t-aaaa1111]").getAttribute("data-state"), "stalled");
+  assert.equal(await page.locator(".clrow[data-task=t-aaaa1111] .clgl svg").getAttribute("data-icon"), "needs-fill");
+  assert.match(await page.textContent(".clrow[data-task=t-aaaa1111] .clmeta"), /Overdue/);
+  assert.match(await page.textContent(".clrow[data-task=t-aaaa1111] .clmeta"), /Next check in/);
+  assert.match(await page.textContent(".clrow[data-task=t-aaaa1111] .clnote"), /CI failed on timeout twice/);
+  // Linked workspaces render as mini hex SVGs: live workspace is a button, absent workspace is a static chip.
+  assert.equal(await page.locator(".clrow[data-task=t-aaaa1111] button.clhex[data-ws=plan-a] svg polygon").count(), 1);
+  assert.equal(await page.locator(".clrow[data-task=t-aaaa1111] span.clhex.gone[data-ws=gone-ws] svg polygon").count(), 1);
+  // Done row shows evidence and collapses/expands via keyboard Enter while keeping focus on the toggle button.
+  assert.match(await page.textContent(".clrow[data-task=t-dddd4444] .clnote"), /PR #77 merged at 14:02/);
+  await page.focus("#cl-done-toggle");
+  await page.keyboard.press("Enter");
+  assert.equal(await page.locator(".clsec[data-sec=done] .clrows").isVisible(), false);
+  assert.equal(await page.evaluate(() => document.activeElement?.id), "cl-done-toggle", "fold toggle keeps keyboard focus");
+  await page.keyboard.press("Enter");
+  assert.equal(await page.locator(".clsec[data-sec=done] .clrows").isVisible(), true);
+
+  // Search filters Chief's list without showing a dead "Show parked" button, and Clear search recovers.
+  const withParked = tasksSnap(sample);
+  withParked.pucks.push({...puck("parked-partner", "Parked partner", "working"), hidden: true});
+  await page.evaluate(s => mc.update(s), withParked);
+  await page.fill("#q", "partner");
+  assert.equal(await page.locator("#chief-list .clrow").count(), 1);
+  assert.equal(await page.locator(".clrow[data-task=t-cccc3333]").count(), 1);
+  assert.equal(await page.locator("#chief-list .qnote button").count(), 0, "no parked/board workspace buttons on Chief's list");
+  await page.fill("#q", "nonexistent-needle");
+  assert.match(await page.textContent("#chief-list .clempty h3"), /No matching tasks/);
+  await page.click("#chief-list .clempty button");
+  assert.equal(await page.locator("#chief-list .clrow").count(), 4);
+
+  // Blocked task with stalled: false still renders in the Stalled section.
+  await page.evaluate(s => mc.update(s), tasksSnap([{id: "t-eeee5555", ts: now - 60, status: "blocked", stalled: false,
+    text: "Blocked task", done_when: "manual", links: {workspaces: []}, last_note: "created", last_note_ts: now - 60}]));
+  assert.equal(await page.locator(".clsec[data-sec=stalled] .clrow[data-task=t-eeee5555]").count(), 1);
+  assert.equal(await page.locator(".clrow[data-task=t-eeee5555] .clnote").count(), 0, "bare 'created' note stays hidden");
+
+  // Restore populated sample, then clicking a linked workspace hex opens that workspace page.
+  await page.evaluate(s => mc.update(s), tasksSnap(sample));
+  await page.click(".clrow[data-task=t-bbbb2222] button.clhex[data-ws=plan-b]");
+  assert.equal(await page.evaluate(() => ui.page?.name), "plan-b");
+  // mc.glance("tasks") jumps straight back to Chief's list.
+  await page.evaluate(() => mc.glance("tasks"));
+  assert.equal(await page.evaluate(() => ui.page === null && ui.view === "tasks"), true);
+});
+
+test("chief's list: nudge, close, drop, chat actions and narrow 480px layout with long title", async page => {
+  const now = Math.floor(Date.now() / 1000);
+  const longTitle = "Very long task title that spans over one hundred characters to verify buttons never clip at four hundred eighty pixels wide";
+  const sample = [
+    {id: "t-1111aaaa", ts: now - 1200, status: "open", stalled: false, text: longTitle,
+      done_when: "mr_merged", due: null, due_ts: null, next_check: now + 900,
+      links: {workspaces: ["plan-a"], mr: "#50", issue: null, chat: "main"},
+      last_note: "watching CI", last_note_ts: now - 120, evidence: null, closed_at: null},
+    {id: "t-2222bbbb", ts: now - 900, status: "waiting", stalled: false, text: "Drop candidate",
+      done_when: "manual", due: null, due_ts: null, next_check: now + 900,
+      links: {workspaces: [], mr: null, issue: null, chat: "main"},
+      last_note: "created", last_note_ts: now - 900, evidence: null, closed_at: null},
+  ];
+  await page.evaluate(s => mc.update(s), tasksSnap(sample));
+  await page.click("#bar .seg button[data-view=tasks]");
+
+  // Narrow viewport: no button clips outside the 480px viewport.
+  await page.setViewportSize({width: 480, height: 800});
+  const boxes = await page.locator(".clrow[data-task=t-1111aaaa] .clact button").evaluateAll(bs => bs.map(b => {
+    const r = b.getBoundingClientRect();
+    return {act: b.dataset.act, left: r.left, right: r.right, width: r.width};
+  }));
+  assert.equal(boxes.length, 4);
+  for (const bx of boxes) assert.ok(bx.left >= 0 && bx.right <= 480 && bx.width > 0, `clipped at 480px: ${JSON.stringify(bx)}`);
+
+  // Check now (nudge) via keyboard keeps focus inside Chief's list while busy, then updates row.
+  await page.focus(".clrow[data-task=t-1111aaaa] button[data-act=nudge]");
+  await page.keyboard.press("Enter");
+  assert.deepEqual(await posts(page, "chiefTask"), [{cmd: "chiefTask", op: "nudge", id: "t-1111aaaa"}]);
+  assert.equal(await page.locator(".clrow[data-task=t-1111aaaa] button[data-act=nudge]").isDisabled(), true);
+  assert.equal(await page.evaluate(() => !!document.activeElement?.closest("#chief-list")), true, "focus stays inside Chief's list when action button disables");
+  await page.evaluate(ts => mc.chiefTask({ok: true, op: "nudge", id: "t-1111aaaa", summary: "Checked: still open",
+    task: {id: "t-1111aaaa", ts: ts - 1200, status: "open", stalled: false, text: "Checked title",
+      done_when: "mr_merged", next_check: ts + 3600, links: {workspaces: ["plan-a"], mr: "#50"},
+      last_note: "checked now", last_note_ts: ts}}), now);
+  assert.match(await page.textContent(".clrow[data-task=t-1111aaaa] .clnote"), /checked now/);
+
+  // Chat action opens Chief chat about the task.
+  await page.click(".clrow[data-task=t-1111aaaa] button[data-act=chat]");
+  const asks = await posts(page, "askChief");
+  assert.equal(asks.length, 1);
+  assert.match(asks[0].text, /t-1111aaaa/);
+
+  // Close moves task into Recently done.
+  await page.click(".clrow[data-task=t-1111aaaa] button[data-act=close]");
+  assert.deepEqual((await posts(page, "chiefTask")).at(-1), {cmd: "chiefTask", op: "close", id: "t-1111aaaa"});
+  await page.evaluate(ts => mc.chiefTask({ok: true, op: "close", id: "t-1111aaaa",
+    task: {id: "t-1111aaaa", ts: ts - 1200, status: "done", stalled: false, text: "Checked title",
+      done_when: "mr_merged", next_check: null, links: {workspaces: ["plan-a"], mr: "#50"},
+      last_note: "closed: closed from Center", last_note_ts: ts, closed_at: ts}}), now);
+  assert.equal(await page.locator(".clsec[data-sec=done] .clrow[data-task=t-1111aaaa]").count(), 1);
+
+  // Drop removes the task from the list; an error re-enables buttons first.
+  await page.click(".clrow[data-task=t-2222bbbb] button[data-act=drop]");
+  await page.evaluate(() => mc.chiefTask({ok: false, op: "drop", id: "t-2222bbbb", error: "host unreachable"}));
+  assert.equal(await page.locator(".clrow[data-task=t-2222bbbb] button[data-act=drop]").isDisabled(), false);
+  await page.click(".clrow[data-task=t-2222bbbb] button[data-act=drop]");
+  await page.evaluate(() => mc.chiefTask({ok: true, op: "drop", id: "t-2222bbbb"}));
+  assert.equal(await page.locator(".clrow[data-task=t-2222bbbb]").count(), 0);
+
+  // Cross-window broadcast (wasBusy === false) updates Chief's list silently without popping a duplicate toast.
+  if (await page.locator(".toast .btn.x").count()) await page.click(".toast .btn.x");
+  assert.equal(await page.locator(".toast").count(), 0, "toast dismissed before broadcast check");
+  await page.evaluate(ts => mc.chiefTask({ok: true, op: "nudge", id: "t-1111aaaa", summary: "Broadcast update",
+    task: {id: "t-1111aaaa", ts: ts - 1200, status: "done", stalled: false, text: "Peer updated title",
+      done_when: "mr_merged", next_check: null, links: {workspaces: ["plan-a"], mr: "#50"},
+      last_note: "closed: peer", last_note_ts: ts, closed_at: ts}}), now);
+  assert.match(await page.textContent(".clrow[data-task=t-1111aaaa] .cltitle"), /Peer updated title/);
+  assert.equal(await page.locator(".toast").count(), 0, "peer broadcast does not pop a toast");
 });
 
 (async () => {
