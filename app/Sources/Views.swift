@@ -644,13 +644,9 @@ struct ChatView: View, Looked {
             CanvasPanel(cv: c.canvas)  // a typed reply's table or ```stage block, over the transcript (#208)
             ScrollViewReader { sv in
                 ScrollView {
-                    VStack(alignment: .leading, spacing: DS.Space.s12) {  // 12 inside a turn, 24 between turns; RunCard stays outside LazyVStack so its tall transient height never poisons LazyVStack's row estimates
-                        if !shown.isEmpty {
-                            LazyVStack(alignment: .leading, spacing: DS.Space.s12) {
-                                ForEach(shown) { m in
-                                    MsgView(m: m, c: c, name: c.name, ask: c.question(for: m), busy: c.run != nil || c.clearingCount(on: m.host ?? c.chatHost) > 0, canApprove: c.canApprove(m)).padding(.top, m.role == .you && m.id != shown.first?.id ? DS.Space.s12 : 0)
-                                }
-                            }
+                    VStack(alignment: .leading, spacing: DS.Space.s12) {  // 12 inside a turn, 24 between turns; eager VStack avoids SwiftUI macOS LazyVStack stale row-height estimates (#722) and nested-LazyVStack blank rendering
+                        ForEach(shown) { m in
+                            MsgView(m: m, c: c, name: c.name, ask: c.question(for: m), busy: c.run != nil || c.clearingCount(on: m.host ?? c.chatHost) > 0, canApprove: c.canApprove(m)).padding(.top, m.role == .you && m.id != shown.first?.id ? DS.Space.s12 : 0)
                         }
                         if let r = c.run { RunCard(r: r, c: c) }
                         ForEach(Array(c.queue.enumerated()), id: \.offset) { i, q in
