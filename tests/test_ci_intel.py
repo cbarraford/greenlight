@@ -1331,6 +1331,9 @@ grp_nb = res_nb["outages"][0]
 led_rec["sigs"][sig_nb]["target_passes"] = {grp_nb: {"sha": "old-recovery", "ts": t_now - 10}}
 ci_intel.record_failure(led_rec, "octo/app", nb1["branch"], nb1["mr"]["sha"], ci_intel.classify("macos-swift", TEST_FAIL), now=t_now + 10, job_id="801b")
 assert grp_nb not in (led_rec["sigs"][sig_nb].get("target_passes") or {})
+led_rec["sigs"][sig_nb]["target_passes"] = {grp_nb: {"sha": "old-recovery", "ts": t_now - 10}}
+ci_intel.record_failure(led_rec, "octo/app", "new-branch", "ffff1111222233", ci_intel.classify("macos-swift", TEST_FAIL), now=t_now + 20, job_id="803")
+assert grp_nb not in (led_rec["sigs"][sig_nb].get("target_passes") or {})
 ci_intel.save(led_rec)
 (HOME / "decisions.jsonl").write_text(json.dumps({"key": grp_nb, "answered": int(t_now), "choice": 0}) + "\n")
 ci_intel.clear_caches()

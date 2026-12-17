@@ -2049,6 +2049,7 @@ missing = None
 assert (open_ref != missing) and (missing != open_ref)
 assert (closed_ref != missing) and (missing != closed_ref)
 assert hash(open_ref) == hash(("sha1", "main", "base1"))
+assert hash(closed_ref) == hash(("sha1", "main", "base1"))
 
 with mock.patch.object(audit, "forge_refs", side_effect=[open_ref, closed_ref]), \
         mock.patch.object(audit, "_refresh_audit_target"), \

@@ -2093,6 +2093,25 @@ def test_ask_model_records_timeout_op_when_deadline_elapsed(member, monkeypatch)
     assert asks._spent[0] > start_spent + 0.1
     assert any(k == "ask_write" and kw.get("op") == "timeout" for k, kw in events), events
 
+    # Fallback-then-timeout clears stale timing["harness"] from the earlier failed candidate.
+    timing: dict[str, object] = {}
+    monkeypatch.setattr(harness, "fallback_chain", lambda *a, **kw: [("claude", "haiku", "medium"), ("codex", "gpt-5", "medium")])
+    monkeypatch.setattr(harness, "subscription_fallbacks", lambda cands: cands)
+    monkeypatch.setattr(harness, "record_limit", lambda *a, **kw: None)
+    monkeypatch.setattr(harness, "_emit_fallback", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        harness,
+        "argv",
+        lambda h, prompt, **kw: (
+            [sys.executable, "-c", "import sys; sys.stderr.write('429 rate limit exceeded\\n'); sys.exit(1)"]
+            if h == "claude"
+            else [sys.executable, "-c", "import time; time.sleep(5)"],
+            "",
+        ),
+    )
+    assert _REAL_HARNESS_ASK("hi", timeout=0.15, timing=timing) == ""
+    assert "harness" not in timing
+
     # Even if an unexpected exception occurs, finally still charges elapsed time to _spent.
     asks._spent[0] = 0.0
     ticks = iter([10.0, 12.5])

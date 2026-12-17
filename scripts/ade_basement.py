@@ -1289,9 +1289,7 @@ def _pane_working_or_starting(p, now):
     cmd = p.get("cmd", "")
     created = int(p["created"]) if str(p.get("created") or "").isdigit() else 0
     in_grace = bool(LAUNCHED_RE.fullmatch(p.get("session") or "") and created and 0 <= now - created < _LAUNCH_GRACE_SECS)
-    if cmd and osc.is_bare_shell(cmd):
-        return ("agent", p["handle"]) if in_grace and _session_launched(p.get("session")) else None
-    kind = agent_type(p.get("title"), cmd)
+    kind = None if (cmd and osc.is_bare_shell(cmd)) else agent_type(p.get("title"), cmd)
     if not kind:
         return ("agent", p["handle"]) if in_grace and _session_launched(p.get("session")) else None
     scr = screen(p["handle"])
