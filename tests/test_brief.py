@@ -1,0 +1,593 @@
+"""Tests for scripts/brief.py: morning brief, EOD handoff, cheap model + template fallback, CLI, and diag privacy."""
+import json
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+from datetime import UTC, datetime
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+SCRIPTS = ROOT / "scripts"
+sys.path.insert(0, str(SCRIPTS))
+
+# Isolate GREENLIGHT_HOME before importing repo modules so tests never touch ~/.greenlight.
+_BOOT_HOME = tempfile.mkdtemp(prefix="gl-brief-boot-")
+os.environ["GREENLIGHT_HOME"] = _BOOT_HOME
+
+import brief  # noqa: E402
+import chief_perms  # noqa: E402
+import diag  # noqa: E402
+import harness  # noqa: E402
+
+NOW = int(datetime(2026, 12, 16, 8, 30, 0, tzinfo=UTC).timestamp())
+
+
+def _write_json(path: Path, obj: object) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(obj, indent=2), encoding="utf-8")
+
+
+def _write_jsonl(path: Path, rows: list[dict]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+
+
+def _iso(ts: int) -> str:
+    return datetime.fromtimestamp(ts, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _seed_rich_morning(home: Path) -> None:
+    """Populate scan rows, decisions, autonomy, logs, and tasks with realistic overnight activity."""
+    # 2 merged PRs in last.json + 1 duplicate in log.jsonl + 1 cleanup-only merged + 1 old cleanup (must NOT count)
+    rows = [
+        {
+            "name": "ws-merge-1",
+            "project": "acme/api",
+            "forge": "github",
+            "mr": {"iid": 101, "ref": "#101", "state": "merged", "title": "Fix auth retry", "merged_at": _iso(NOW - 3 * 3600)},
+            "next": {"step": "done", "owner": "done"},
+        },
+        {
+            "name": "ws-merge-2",
+            "project": "acme/web",
+            "forge": "github",
+            "mr": {"iid": 202, "ref": "#202", "state": "merged", "title": "Dark mode polish", "merged_at": _iso(NOW - 5 * 3600)},
+            "next": {"step": "done", "owner": "done"},
+        },
+        {
+            "name": "ws-moved-1",
+            "project": "acme/api",
+            "forge": "github",
+            "mr": {"iid": 105, "ref": "#105", "state": "opened", "title": "Batch exports", "updated_at": _iso(NOW - 2 * 3600)},
+            "next": {"step": "ready", "owner": "greenlight", "action": "Ready for review"},
+        },
+        {
+            "name": "ws-agent-wait",
+            "project": "acme/core",
+            "forge": "github",
+            "mr": {"iid": 301, "ref": "#301", "state": "opened", "title": "Refactor cache", "updated_at": _iso(NOW - 20 * 3600)},
+            "next": {"step": "mr_open", "owner": "me", "action": "Answer agent question"},
+            "agent": {"state": "waiting", "asking": {"question": "Keep legacy v1 cache endpoint?"}},
+            "life": {"pile": "yours", "do": "Answer agent question"},
+        },
+        {
+            "name": "ws-parked",
+            "project": "acme/old",
+            "forge": "github",
+            "next": {"step": "parked", "owner": "parked", "action": "Parked"},
+            "life": {"pile": "parked"},
+        },
+    ]
+    _write_json(home / "last.json", {"ts": NOW - 60, "rows": rows})
+
+    logs = [
+        # Duplicate of ws-merge-1 (must dedupe to 1)
+        {"ts": NOW - 3 * 3600, "ws": "ws-merge-1", "repo": "acme/api", "forge": "github", "mr": "#101",
+         "did": "ran gh pr merge 101 --squash", "ok": True},
+        # Third unique merge via cleanup
+        {"ts": NOW - 4 * 3600, "name": "ws-merge-3", "repo": "acme/cli", "forge": "github",
+         "reason": "PR #55 merged", "removed": True},
+        # Cleanup of a PR that merged 5 days ago -> must NOT count as overnight
+        {"ts": NOW - 2 * 3600, "name": "ws-old-merge", "repo": "acme/cli", "forge": "github",
+         "reason": "PR #12 merged", "removed": True, "merged_at": _iso(NOW - 5 * 86400)},
+        # Moved via dispatch
+        {"ts": NOW - 2 * 3600, "ws": "ws-moved-2", "repo": "acme/worker", "forge": "github", "mr": "#77",
+         "did": "dispatched codex for ci_green", "step": "ci_green", "ok": True},
+    ]
+    _write_jsonl(home / "log.jsonl", logs)
+
+    # 4 open decisions + 1 waiting row (ws-agent-wait) = 5 total waiting -> brief caps at 3!
+    decs = [
+        {
+            "id": "d-merge",
+            "ts": NOW - 4 * 3600,
+            "kind": "merge-held",
+            "workspace": "ws-land",
+            "repo": "acme/api",
+            "forge": "github",
+            "mr": "#99",
+            "step": "merge",
+            "question": "Merge #99 to main now?",
+            "options": ["Merge", "Hold"],
+            "answer": None,
+            "closed": None,
+        },
+        {
+            "id": "d-outage",
+            "ts": NOW - 2 * 3600,
+            "kind": "ci-outage",
+            "workspace": "ws-ci",
+            "repo": "acme/api",
+            "question": "CI runners failing across 3 PRs — pause dispatches?",
+            "options": ["Pause", "Keep trying"],
+            "answer": None,
+            "closed": None,
+        },
+        {
+            "id": "d-review",
+            "ts": NOW - 5 * 3600,
+            "kind": "review-verdict",
+            "workspace": "ws-rev",
+            "repo": "acme/web",
+            "mr": "#210",
+            "question": "Approve review #210?",
+            "options": ["Approve", "Request changes"],
+            "answer": None,
+            "closed": None,
+        },
+        {
+            "id": "d-low",
+            "ts": NOW - 1 * 3600,
+            "kind": "goal",
+            "workspace": "ws-low",
+            "question": "Confirm goal for ws-low?",
+            "options": ["Yes", "Edit"],
+            "answer": None,
+            "closed": None,
+        },
+        # Closed decision (must not show in waiting)
+        {
+            "id": "d-closed",
+            "ts": NOW - 6 * 3600,
+            "kind": "goal",
+            "workspace": "ws-done",
+            "question": "Already closed",
+            "answer": None,
+            "closed": "resolved: merged",
+        },
+        # Auto-answered overnight in decisions.jsonl (duped with autonomy.jsonl)
+        {
+            "id": "d-auto-1",
+            "ts": NOW - 7 * 3600,
+            "kind": "keep-draft",
+            "workspace": "ws-draft",
+            "question": "Keep draft?",
+            "answer": "Keep draft",
+            "answered": NOW - 6 * 3600,
+            "answer_via": "auto",
+            "closed": None,
+        },
+        # Auto-answered only in decisions.jsonl (no autonomy.jsonl line)
+        {
+            "id": "d-auto-2",
+            "ts": NOW - 6 * 3600,
+            "kind": "milestone",
+            "workspace": "ws-ms",
+            "question": "Set next milestone?",
+            "answer": "v2.4",
+            "answered": NOW - 5 * 3600,
+            "answer_via": "auto",
+            "closed": None,
+        },
+    ]
+    _write_jsonl(home / "decisions.jsonl", decs)
+
+    autos = [
+        # Duplicate of d-auto-1
+        {"id": "a-1", "ts": NOW - 6 * 3600, "act": "auto", "record": "d-auto-1", "kind": "keep-draft",
+         "ws": ["ws-draft"], "choice": "Keep draft", "prob": 0.97, "text": "Keep draft?"},
+        # Undone auto-decision -> must NOT appear
+        {"id": "a-undone", "ts": NOW - 4 * 3600, "act": "auto", "record": "d-undone", "kind": "cleanup",
+         "ws": ["ws-undo"], "choice": "Delete", "undone": NOW - 3 * 3600},
+        # Loop hold -> held, not decided alone
+        {"id": "a-held", "ts": NOW - 3 * 3600, "act": "held", "why": "loop", "kind": "agent-stuck",
+         "ws": ["ws-loop"], "text": "Loop held"},
+    ]
+    _write_jsonl(home / "autonomy.jsonl", autos)
+
+    tasks = {
+        "tasks": [
+            {
+                "id": "t-due",
+                "ts": NOW - 10 * 3600,
+                "status": "open",
+                "text": "Cut v2.4 release notes",
+                "due": "2026-12-16",
+                "watch": {"moved_at": NOW - 2 * 3600},
+                "history": [{"ts": NOW - 10 * 3600, "note": "added"}],
+            },
+            {
+                "id": "t-overdue",
+                "ts": NOW - 48 * 3600,
+                "status": "open",
+                "text": "Rotate staging webhook secret",
+                "due": "2026-12-15T18:00:00Z",
+                "watch": {"moved_at": NOW - 3 * 3600},
+                "history": [{"ts": NOW - 48 * 3600, "note": "added"}],
+            },
+            {
+                "id": "t-stalled",
+                "ts": NOW - 40 * 3600,
+                "status": "waiting",
+                "text": "Chase flaky integration shard",
+                "due": None,
+                "watch": {"moved_at": NOW - 30 * 3600, "stalled_at": NOW - 6 * 3600},
+                "history": [{"ts": NOW - 40 * 3600, "note": "added"}],
+            },
+            {
+                "id": "t-closed-recent",
+                "ts": NOW - 36 * 3600,
+                "status": "done",
+                "text": "Land retry backoff PR",
+                "evidence": "acme/api#101 merged",
+                "history": [
+                    {"ts": NOW - 36 * 3600, "note": "added"},
+                    {"ts": NOW - 4 * 3600, "note": "closed: mr_merged"},
+                ],
+            },
+            {
+                "id": "t-closed-old",
+                "ts": NOW - 72 * 3600,
+                "status": "done",
+                "text": "Old finished task",
+                "evidence": "done long ago",
+                "history": [
+                    {"ts": NOW - 72 * 3600, "note": "added"},
+                    {"ts": NOW - 48 * 3600, "note": "closed: manual"},
+                ],
+            },
+        ]
+    }
+    _write_json(home / "tasks.json", tasks)
+
+
+def test_morning_brief_all_sections_and_ranking():
+    with tempfile.TemporaryDirectory() as td:
+        home = Path(td)
+        _seed_rich_morning(home)
+        res = brief.generate("morning", state=home, now=NOW, use_model=False, tz=UTC)
+
+        assert res["kind"] == "morning"
+        assert res["empty"] is False
+        assert res["source"] == "template"
+
+        facts = res["facts"]
+        assert facts["overnight"]["merged_count"] == 3  # deduped ws-merge-1, excluded ws-old-merge
+        assert facts["overnight"]["moved_count"] == 2
+        assert facts["waiting"]["total"] == 5
+        assert len(facts["waiting"]["decisions"]) == 3  # capped at 3
+        assert facts["waiting"]["overflow"] == 2
+        # Priority order: merge-held (#0) > agent-waiting (#1) > ci-outage (#2)
+        assert [d["kind"] for d in facts["waiting"]["decisions"]] == ["merge-held", "agent-waiting", "ci-outage"]
+
+        assert len(facts["tasks"]["due_today"]) == 2
+        assert facts["tasks"]["due_today"][0]["id"] == "t-overdue" and facts["tasks"]["due_today"][0]["overdue"] is True
+        assert facts["tasks"]["due_today"][1]["id"] == "t-due" and facts["tasks"]["due_today"][1]["overdue"] is False
+        assert [t["id"] for t in facts["tasks"]["stalled"]] == ["t-stalled"]
+        assert [t["id"] for t in facts["tasks"]["closed_since_yesterday"]] == ["t-closed-recent"]
+
+        assert facts["auto_decided"]["total"] == 2  # d-auto-1 deduped, a-undone & a-held excluded
+
+        md = res["markdown"]
+        for heading in ("### Overnight", "### Waiting on you", "### Chief's tasks", "### Decided alone overnight"):
+            assert heading in md, f"missing {heading!r} in:\n{md}"
+        assert "3 merged, 2 moved" in md
+        assert "+2 more waiting in the Desk." in md
+        assert "Cut v2.4 release notes (due today)" in md
+        assert "Rotate staging webhook secret (overdue)" in md
+        assert "Chase flaky integration shard" in md
+        assert "Land retry backoff PR" in md
+        assert "keep-draft → Keep draft" in md
+        assert "milestone → v2.4" in md
+        assert res["headline"]
+        assert res["spoken"].startswith("Good morning.")
+
+
+def test_morning_empty_state_brief():
+    with tempfile.TemporaryDirectory() as td:
+        home = Path(td)
+        rows = [
+            {
+                "name": f"ws-m{i}",
+                "project": "acme/api",
+                "forge": "github",
+                "mr": {"iid": 400 + i, "ref": f"#{400 + i}", "state": "merged", "title": f"PR {i}", "merged_at": _iso(NOW - i * 1800)},
+                "next": {"step": "done", "owner": "done"},
+            }
+            for i in range(1, 5)
+        ]
+        _write_json(home / "last.json", {"ts": NOW - 30, "rows": rows})
+        res = brief.generate("morning", state=home, now=NOW, use_model=False, tz=UTC)
+
+        assert res["empty"] is True
+        assert res["headline"] == "Nothing needs you; 4 merged overnight"
+        assert "Nothing needs you; 4 merged overnight" in res["markdown"]
+        assert "Nothing needs you; 4 merged overnight" in res["spoken"]
+
+    # Completely quiet overnight
+    with tempfile.TemporaryDirectory() as td:
+        res_quiet = brief.generate("morning", state=Path(td), now=NOW, use_model=False, tz=UTC)
+        assert res_quiet["empty"] is True
+        assert res_quiet["headline"] == "Nothing needs you; quiet overnight"
+
+
+def test_handoff_all_sections_and_empty_state():
+    with tempfile.TemporaryDirectory() as td:
+        home = Path(td)
+        _write_json(home / "automations.json", {
+            "greenlight": {"schedule": "*/30 * * * *", "kind": "orchestrator", "enabled": True},
+            "nightly-sweep": {"schedule": "0 2 * * *", "kind": "agentic", "enabled": True},
+            "paused-job": {"schedule": "0 3 * * *", "kind": "agentic", "enabled": False},
+        })
+        _write_json(home / "last.json", {
+            "ts": NOW,
+            "rows": [
+                {
+                    "name": "ws-active",
+                    "project": "acme/api",
+                    "forge": "github",
+                    "mr": {"iid": 501, "ref": "#501", "state": "opened"},
+                    "next": {"step": "ci_green", "owner": "agent", "action": "Fix failing unit test"},
+                    "agent": {"state": "working"},
+                    "life": {"pile": "working"},
+                },
+                {
+                    "name": "ws-mine",
+                    "project": "acme/web",
+                    "forge": "github",
+                    "mr": {"iid": 502, "ref": "#502", "state": "opened"},
+                    "next": {"step": "approved", "owner": "me", "action": "Needs your sign-off"},
+                    "life": {"pile": "yours"},
+                },
+            ],
+        })
+        _write_json(home / "autonomy.json", {
+            "auto": ["keep-draft", "milestone"],
+            "written_bar": [{"repo": "acme/api", "kind": "ci", "bar": 0.9}],
+            "loop_limit": 2,
+        })
+        _write_jsonl(home / "decisions.jsonl", [
+            {"id": "d-hold", "ts": NOW - 600, "kind": "merge-held", "workspace": "ws-hold",
+             "question": "Hold release PR until morning?", "answer": None, "closed": None},
+        ])
+        _write_json(home / "tasks.json", {
+            "tasks": [
+                {"id": "t-tmrw", "ts": NOW - 3600, "status": "open", "text": "Review deploy checklist",
+                 "due": "2026-12-17", "watch": {"moved_at": NOW - 1000}, "history": []},
+            ],
+        })
+
+        res = brief.generate("handoff", state=home, now=NOW, away_until="08:00", use_model=False, tz=UTC)
+        assert res["kind"] == "handoff"
+        assert res["empty"] is False
+        facts = res["facts"]
+        assert [a["name"] for a in facts["will_run"]["automations"]] == ["greenlight", "nightly-sweep"]
+        assert [w["ws"] for w in facts["will_run"]["workspaces"]] == ["ws-active"]
+        assert facts["will_decide"]["auto_kinds"] == ["keep-draft", "milestone"]
+        assert facts["will_decide"]["written_bar_count"] == 1
+        assert facts["held_for_morning"]["decisions_total"] == 2
+        assert facts["held_for_morning"]["tasks_total"] == 1
+
+        md = res["markdown"]
+        assert "### Running overnight" in md
+        assert "Automation: greenlight" in md
+        assert "paused-job" not in md
+        assert "acme/api#501" in md
+        assert "### Chief may decide alone" in md
+        assert "keep-draft, milestone" in md
+        assert "### Held for the morning until 08:00" in md
+        assert "Hold release PR until morning?" in md
+        assert "Review deploy checklist" in md
+        assert "End of day handoff." in res["spoken"]
+
+    # Empty handoff
+    with tempfile.TemporaryDirectory() as td:
+        res_empty = brief.generate("handoff", state=Path(td), now=NOW, use_model=False, tz=UTC)
+        assert res_empty["empty"] is True
+        assert "Quiet night ahead" in res_empty["headline"]
+
+
+def test_cheap_model_call_and_fallback():
+    with tempfile.TemporaryDirectory() as td:
+        home = Path(td)
+        _seed_rich_morning(home)
+
+        calls: list[str] = []
+
+        def fake_ask_ok(prompt: str, timing: dict) -> str:
+            calls.append(prompt)
+            timing["harness"] = "claude"
+            timing["model"] = "claude-haiku-5-5"
+            return "```json\n" + json.dumps({
+                "headline": "5 decisions waiting · 3 merged overnight",
+                "markdown": "**Morning brief**\n\nCustom concise prose from Haiku.",
+                "spoken": "Good morning. Three merged overnight and five decisions wait.",
+            }) + "\n```"
+
+        res_ok = brief.generate("morning", state=home, now=NOW, use_model=True, ask_fn=fake_ask_ok, tz=UTC)
+        assert len(calls) == 1
+        assert "untrusted data" in calls[0].lower()
+        assert res_ok["source"] == "model"
+        assert res_ok["headline"] == "5 decisions waiting · 3 merged overnight"
+        assert "Custom concise prose from Haiku." in res_ok["markdown"]
+        assert "Three merged overnight" in res_ok["spoken"]
+
+        # Model returns empty string -> clean fallback to template
+        res_down = brief.generate("morning", state=home, now=NOW, use_model=True, ask_fn=lambda _p, _t: "", tz=UTC)
+        assert res_down["source"] == "template"
+        assert "### Overnight" in res_down["markdown"]
+
+        # Model raises exception -> clean fallback to template
+        def fake_boom(_p: str, _t: dict) -> str:
+            raise RuntimeError("network down")
+
+        res_err = brief.generate("morning", state=home, now=NOW, use_model=True, ask_fn=fake_boom, tz=UTC)
+        assert res_err["source"] == "template"
+        assert "### Waiting on you" in res_err["markdown"]
+
+        # Plain markdown (non-JSON) response keeps template headline/spoken
+        res_plain = brief.generate(
+            "morning", state=home, now=NOW, use_model=True,
+            ask_fn=lambda _p, _t: "**Morning brief**\n- Quick plain markdown summary.", tz=UTC,
+        )
+        assert res_plain["source"] == "model"
+        assert "Quick plain markdown summary." in res_plain["markdown"]
+        assert res_plain["headline"]
+
+        # Harness cheap-model slot routing for "brief"
+        assert harness.default_model_for("claude", "brief")[0] == harness.HAIKU
+
+
+def test_privacy_no_private_text_in_diag_or_bundle():
+    with tempfile.TemporaryDirectory() as td:
+        home = Path(td)
+        old_env = os.environ.get("GREENLIGHT_HOME")
+        old_leak = diag._leak
+        os.environ["GREENLIGHT_HOME"] = str(home)
+        diag._leak = False
+        try:
+            canaries = [
+                "SecretProjectOrion",
+                "ws-top-secret-alpha",
+                "Confidential payment migration PR",
+                "Should we deploy TopSecretVault to prod?",
+                "Promise to call Alice about SecretKeyRotation",
+                "AutoChoiceSecretWord",
+            ]
+            (home / "leak.re").write_text("SecretProjectOrion\nTopSecretVault\n", encoding="utf-8")
+            _write_json(home / "last.json", {
+                "ts": NOW,
+                "rows": [{
+                    "name": canaries[1],
+                    "project": f"org/{canaries[0]}",
+                    "forge": "github",
+                    "mr": {"iid": 9, "ref": "#9", "state": "merged", "title": canaries[2], "merged_at": _iso(NOW - 3600)},
+                    "next": {"step": "done", "owner": "done"},
+                }],
+            })
+            _write_jsonl(home / "decisions.jsonl", [{
+                "id": "d-priv", "ts": NOW - 1800, "kind": "merge-held", "workspace": canaries[1],
+                "repo": f"org/{canaries[0]}", "question": canaries[3], "answer": None, "closed": None,
+            }])
+            _write_jsonl(home / "autonomy.jsonl", [{
+                "id": "a-priv", "ts": NOW - 1800, "act": "auto", "record": "d-a", "kind": "milestone",
+                "ws": [canaries[1]], "choice": canaries[5], "text": canaries[3],
+            }])
+            _write_json(home / "tasks.json", {
+                "tasks": [{
+                    "id": "t-priv", "ts": NOW - 3600, "status": "open", "text": canaries[4],
+                    "due": "2026-12-16", "watch": {"moved_at": NOW - 1000}, "history": [],
+                }],
+            })
+
+            res_m = brief.generate("morning", state=home, now=NOW, use_model=False, record=True, tz=UTC)
+            res_h = brief.generate("handoff", state=home, now=NOW, use_model=False, record=True, tz=UTC)
+            assert canaries[2] in res_m["markdown"]
+            assert canaries[3] in res_h["markdown"]
+
+            # brief.json is private 0600
+            brief_file = home / "brief.json"
+            assert brief_file.exists()
+            assert stat.S_IMODE(brief_file.stat().st_mode) == 0o600
+
+            # diag/events.jsonl must contain zero canary strings and zero dropped fields
+            events_path = home / "diag" / "events.jsonl"
+            raw_diag = events_path.read_text(encoding="utf-8")
+            for c in canaries:
+                assert c not in raw_diag, f"private text {c!r} leaked into diag!"
+            evs = [json.loads(line) for line in raw_diag.splitlines() if line.strip()]
+            brief_evs = [e for e in evs if e.get("kind") == "brief"]
+            assert len(brief_evs) == 2
+            assert {e["op"] for e in brief_evs} == {"morning", "handoff"}
+            for e in brief_evs:
+                assert e.get("ok") is True
+                assert not e.get("dropped"), f"unexpected dropped fields in diag event: {e}"
+                assert e.get("source") == "template"
+
+            # diag.bundle() must never include brief.json or any private canary string
+            bundle_text = json.dumps(diag.bundle(after=0))
+            for c in canaries:
+                assert c not in bundle_text, f"private text {c!r} leaked into diag.bundle()!"
+
+            # KNOWN_KINDS includes both brief notification kinds
+            assert "morning-brief" in diag.KNOWN_KINDS
+            assert "eod-handoff" in diag.KNOWN_KINDS
+        finally:
+            if old_env is None:
+                os.environ.pop("GREENLIGHT_HOME", None)
+            else:
+                os.environ["GREENLIGHT_HOME"] = old_env
+            diag._leak = old_leak
+
+
+def test_cli_round_trip_and_malformed_inputs():
+    with tempfile.TemporaryDirectory() as td:
+        home = Path(td)
+        # Seed malformed inputs alongside valid data
+        (home / "decisions.jsonl").write_text("not-json\n[]\n" + json.dumps({
+            "id": "d1", "ts": NOW - 1200, "kind": "merge-held", "workspace": "ws-ok",
+            "question": "Ship it?", "answer": None, "closed": None,
+        }) + "\n", encoding="utf-8")
+        (home / "log.jsonl").write_text("{bad\n" + json.dumps({"ts": 99999999999999, "did": "ran gh pr merge 1", "ok": True}) + "\n", encoding="utf-8")
+        _write_json(home / "tasks.json", {"tasks": "corrupt"})
+
+        env = os.environ | {"GREENLIGHT_HOME": str(home)}
+        p1 = subprocess.run(
+            [sys.executable, str(SCRIPTS / "brief.py"), "morning", "--json", "--no-model", "--record"],
+            capture_output=True, text=True, check=True, env=env,
+        )
+        out1 = json.loads(p1.stdout)
+        assert out1["kind"] == "morning"
+        assert out1["facts"]["waiting"]["total"] == 1
+        assert out1["facts"]["overnight"]["merged_count"] == 0  # ms timestamp ignored safely
+
+        p2 = subprocess.run(
+            [sys.executable, str(SCRIPTS / "brief.py"), "show", "--json"],
+            capture_output=True, text=True, check=True, env=env,
+        )
+        shown = json.loads(p2.stdout)
+        assert shown["kind"] == "morning"
+        assert shown["markdown"] == out1["markdown"]
+
+        p3 = subprocess.run(
+            [sys.executable, str(SCRIPTS / "brief.py"), "handoff", "--json", "--no-model", "--away-until", "08:00"],
+            capture_output=True, text=True, check=True, env=env,
+        )
+        out3 = json.loads(p3.stdout)
+        assert out3["kind"] == "handoff"
+        assert "until 08:00" in out3["markdown"]
+
+        # Read-only brief commands are permitted in Chief's profile
+        for cmd in ("brief.py show", "brief.py morning", "brief.py handoff"):
+            assert cmd in chief_perms.SCRIPT_READS
+
+
+def test_last_handoff_window_used_for_next_morning():
+    with tempfile.TemporaryDirectory() as td:
+        home = Path(td)
+        # Handoff recorded 10 hours ago -> merges 12 hours ago are before handoff, merges 4 hours ago are after
+        _write_json(home / "brief.json", {"last_handoff_ts": NOW - 10 * 3600})
+        _write_json(home / "last.json", {
+            "ts": NOW,
+            "rows": [
+                {"name": "ws-before", "project": "acme/api", "forge": "github",
+                 "mr": {"iid": 1, "ref": "#1", "state": "merged", "merged_at": _iso(NOW - 12 * 3600)}},
+                {"name": "ws-after", "project": "acme/api", "forge": "github",
+                 "mr": {"iid": 2, "ref": "#2", "state": "merged", "merged_at": _iso(NOW - 4 * 3600)}},
+            ],
+        })
+        res = brief.generate("morning", state=home, now=NOW, use_model=False, tz=UTC)
+        assert res["facts"]["overnight"]["merged_count"] == 1
+        assert res["facts"]["overnight"]["merged_highlights"][0]["ws"] == "ws-after"

@@ -133,6 +133,9 @@ extension SettingsView {
                     .accessibilityLabel("Always interrupt kinds")
                     .onSubmit(c.commitAlwaysInterrupt)
             }
+            row("Morning brief & handoff", "Post Chief's morning brief at the first day round and end-of-day handoff at the last, in Center's chat and as one notification.") {
+                Toggle("Morning brief & handoff", isOn: $c.briefsEnabled).labelsHidden().toggleStyle(.switch)
+            }
         }.onAppear(perform: c.syncDeskDrafts).onDisappear { c.commitRoundTimes(); c.commitAlwaysInterrupt() }
         Group {
             if let r = c.autonomy {

@@ -1821,6 +1821,144 @@ func runDeskUnitTests(check: (String, Bool) -> Void) {
     c.questions = []
 }
 
+/// Unit tests for Chief's morning brief and end-of-day handoff (#645).
+func runBriefUnitTests(check: (String, Bool) -> Void) {
+    // 1. roundBriefKind classification across schedules and away hours
+    let defaultAway = AwayHours(enabled: true, startMinutes: 180, endMinutes: 480, interruptKinds: [])  // 03:00-08:00
+    let nineToFiveAway = AwayHours(enabled: true, startMinutes: 22 * 60, endMinutes: 7 * 60, interruptKinds: [])  // 22:00-07:00
+    let noAway = AwayHours(enabled: false, startMinutes: 180, endMinutes: 480, interruptKinds: [])
+    check("brief: roundBriefKind picks first day round as morning and last day round as handoff, skipping mid-day and away slots",
+          Core.roundBriefKind(slotLabel: "08:30", roundTimes: Core.defaultRoundTimes, away: defaultAway) == "morning"
+          && Core.roundBriefKind(slotLabel: "12:30", roundTimes: Core.defaultRoundTimes, away: defaultAway) == nil
+          && Core.roundBriefKind(slotLabel: "16:30", roundTimes: Core.defaultRoundTimes, away: defaultAway) == nil
+          && Core.roundBriefKind(slotLabel: "00:30", roundTimes: Core.defaultRoundTimes, away: defaultAway) == "handoff"
+          && Core.roundBriefKind(slotLabel: "08:30", roundTimes: ["08:30", "12:30", "17:30", "01:00"], away: nineToFiveAway) == "morning"
+          && Core.roundBriefKind(slotLabel: "17:30", roundTimes: ["08:30", "12:30", "17:30", "01:00"], away: nineToFiveAway) == "handoff"
+          && Core.roundBriefKind(slotLabel: "01:00", roundTimes: ["08:30", "12:30", "17:30", "01:00"], away: nineToFiveAway) == nil
+          && Core.roundBriefKind(slotLabel: "04:00", roundTimes: ["04:00"], away: defaultAway) == nil
+          && Core.roundBriefKind(slotLabel: "09:00", roundTimes: ["09:00"], away: defaultAway) == "morning"
+          && Core.roundBriefKind(slotLabel: "06:00", roundTimes: ["06:00", "12:00", "18:00"], away: noAway) == "morning"
+          && Core.roundBriefKind(slotLabel: "18:00", roundTimes: ["06:00", "12:00", "18:00"], away: noAway) == "handoff")
+
+    // 2. checkBrief fires morning brief even in empty state (n=0, settled=0), posts in chat + 1 notification, zero budget spent
+    let c = Core(session: 0)
+    defer { try? FileManager.default.removeItem(at: c.questionsURL); try? FileManager.default.removeItem(at: c.transcriptFile) }
+    var cal = Calendar(identifier: .gregorian)
+    cal.timeZone = TimeZone(secondsFromGMT: 0)!
+    func utc(_ y: Int, _ m: Int, _ d: Int, _ h: Int, _ min: Int) -> Date {
+        cal.date(from: DateComponents(year: y, month: m, day: d, hour: h, minute: min, second: 0))!
+    }
+    c.awayCalendar = cal
+    c.awayHoursEnabled = true; c.awayStartMinutes = 180; c.awayEndMinutes = 480
+    c.roundTimes = Core.defaultRoundTimes
+    c.briefsEnabled = true; c.speakBriefs = false
+    c.lastBriefSlot = ""; c.deskReady = true; c.questions = []; c.pucks = []; c.msgs = []; c.missed = 0
+    c.popoverShown = { false }
+    c.bannerBudget = 0; c.resetBannerBudget()
+
+    var runnerCalls: [(String, String, String?)] = []
+    c.briefRunner = { kind, slot, awayUntil, done in
+        runnerCalls.append((kind, slot, awayUntil))
+        if kind == "morning" {
+            done(BriefPayload(kind: "morning", headline: "Nothing needs you; 4 merged overnight",
+                              markdown: "**Morning brief** — Nothing needs you; 4 merged overnight.",
+                              spoken: "Good morning. Nothing needs you; 4 merged overnight.", empty: true))
+        } else {
+            done(BriefPayload(kind: "handoff", headline: "2 running overnight · 1 held for the morning",
+                              markdown: "**End-of-day handoff**\n\n### Running overnight\n- ws-1",
+                              spoken: "End of day handoff. Two running overnight.", empty: false))
+        }
+    }
+
+    let tMorning = utc(2026, 12, 16, 8, 30)
+    c.awayClock = { tMorning }
+    let firedMorning = c.checkBrief(now: tMorning, calendar: cal)
+    let repeatMorning = c.checkBrief(now: utc(2026, 12, 16, 8, 35), calendar: cal)
+    let morningBanner = c.lastBanner
+    let morningChatOk = c.msgs.last?.text == "**Morning brief** — Nothing needs you; 4 merged overnight." && c.missed == 1
+    check("brief: morning brief fires at first round even when empty, appends to chat, posts one openChat banner, deduplicates, spends no budget",
+          firedMorning == "morning" && repeatMorning == nil && runnerCalls.count == 1
+          && morningChatOk
+          && morningBanner?["pingKind"] as? String == "morning-brief"
+          && morningBanner?["text"] as? String == "Nothing needs you; 4 merged overnight"
+          && morningBanner?["openChat"] as? Bool == true
+          && c.bannerBudgetUsed(on: tMorning, calendar: cal) == 0)
+
+    // Mid-day round fires neither brief nor handoff
+    c.lastBanner = nil
+    let tNoon = utc(2026, 12, 16, 12, 30)
+    c.awayClock = { tNoon }
+    let noonBrief = c.checkBrief(now: tNoon, calendar: cal)
+    check("brief: mid-day round dispatches no brief", noonBrief == nil && c.lastBanner == nil)
+
+    // Last day round (00:30) fires handoff with awayUntil = "08:00"
+    let tEod = utc(2026, 12, 17, 0, 30)
+    c.awayClock = { tEod }
+    let firedEod = c.checkBrief(now: tEod, calendar: cal)
+    let eodBanner = c.lastBanner
+    check("brief: EOD handoff fires at last day round with awayUntil, appends to chat, posts eod-handoff banner",
+          firedEod == "handoff" && runnerCalls.last?.2 == "08:00"
+          && c.msgs.last?.text.contains("**End-of-day handoff**") == true
+          && eodBanner?["pingKind"] as? String == "eod-handoff"
+          && eodBanner?["openChat"] as? Bool == true)
+
+    // 3. briefsEnabled = false and secondary windows suppress briefs; transient failure retries after backoff
+    c.briefsEnabled = false; c.lastBriefSlot = ""; c.lastBanner = nil
+    let disabledBrief = c.checkBrief(now: tMorning, calendar: cal)
+    c.briefsEnabled = true
+    let secondary = Core(session: 1)
+    defer { try? FileManager.default.removeItem(at: secondary.questionsURL); try? FileManager.default.removeItem(at: secondary.transcriptFile) }
+    secondary.deskReady = true; secondary.roundTimes = Core.defaultRoundTimes; secondary.lastBriefSlot = ""
+    let secondaryBrief = secondary.checkBrief(now: tMorning, calendar: cal)
+    var failOnce = true
+    c.briefRunner = { _, _, _, done in
+        if failOnce { failOnce = false; done(nil); return }
+        done(BriefPayload(kind: "morning", headline: "Recovered brief", markdown: "**Morning brief** recovered", spoken: "Recovered.", empty: false))
+    }
+    let firstTry = c.checkBrief(now: tMorning, calendar: cal)
+    let duringBackoff = c.checkBrief(now: tMorning.addingTimeInterval(15), calendar: cal)
+    let afterBackoff = c.checkBrief(now: tMorning.addingTimeInterval(65), calendar: cal)
+    check("brief: briefsEnabled=false and secondary windows skip; transient failure backs off 60s then succeeds",
+          disabledBrief == nil && secondaryBrief == nil
+          && firstTry == "morning" && duringBackoff == nil && afterBackoff == "morning"
+          && c.msgs.last?.text == "**Morning brief** recovered")
+
+    // 4. Voice stage: spoken only when voice.on AND speakBriefs == true
+    let sample = BriefPayload(kind: "morning", headline: "Nothing needs you; 4 merged overnight",
+                              markdown: "**Morning brief** — Nothing needs you; 4 merged overnight.",
+                              spoken: "Good morning. Nothing needs you; four merged overnight.", empty: true)
+    c.voice.on = true; c.voice.lastSpoken = ""
+    c.speakBriefs = false
+    c.deliverBrief(sample, slot: "2026-12-16 08:30", now: tMorning, calendar: cal)
+    let silentWhenSettingOff = c.voice.lastSpoken.isEmpty
+    c.speakBriefs = true
+    c.deliverBrief(sample, slot: "2026-12-16 08:30", now: tMorning, calendar: cal)
+    let spokeWhenSettingOn = c.voice.lastSpoken.contains("four merged overnight")
+    c.voice.on = false; c.voice.lastSpoken = ""
+    c.deliverBrief(sample, slot: "2026-12-16 08:30", now: tMorning, calendar: cal)
+    let silentWhenVoiceOff = c.voice.lastSpoken.isEmpty
+    c.speakBriefs = false
+    check("brief voice: speaks on voice stage only when voice is on AND speakBriefs setting is enabled",
+          silentWhenSettingOff && spokeWhenSettingOn && silentWhenVoiceOff)
+
+    // 5. HeldBanner preserves openChat across away hours hold & replay
+    let tAway = utc(2026, 12, 16, 4, 0)
+    c.awayClock = { tAway }; c.lastBanner = nil
+    c.notify(title: "Greenlight: Morning brief", body: "Held brief", subtitle: nil, reply: false, id: "brief:held",
+             delivery: "banner", pingKind: "morning-brief", now: tAway, calendar: cal, openChat: true)
+    let heldDuringAway = c.lastBanner == nil
+    c.awayClock = { utc(2026, 12, 16, 8, 5) }
+    let flushed = c.flushAwayHeld()
+    check("brief away: HeldBanner preserves openChat across away-hours replay",
+          heldDuringAway && flushed == 1 && c.lastBanner?["openChat"] as? Bool == true && c.lastBanner?["pingKind"] as? String == "morning-brief")
+
+    // 6. Settings search finds both Autonomy (Morning brief & handoff) and Chat & voice (Speak daily briefs)
+    check("brief settings: search matches Autonomy and Chat & voice",
+          SettingsView.matches(SettingsView.gl, query: "morning").contains { $0.0 == "Autonomy" }
+          && SettingsView.matches(SettingsView.gl, query: "handoff").contains { $0.0 == "Autonomy" }
+          && SettingsView.matches(SettingsView.mac, query: "briefs").contains { $0.0 == "Chat & voice" })
+}
+
 /// Runs the main run loop until `done()` holds or `secs` pass: a fixed short spin flakes on a loaded runner, where the
 /// main-queue blocks it waits for haven't run yet. True when `done()` held.
 @discardableResult

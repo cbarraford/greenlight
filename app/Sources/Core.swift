@@ -98,6 +98,7 @@ final class Core: ObservableObject {
         both(\.model, \.$model); both(\.effort, \.$effort); both(\.modelFallbacks, \.$modelFallbacks); both(\.name, \.$name); both(\.verbose, \.$verbose)
         both(\.liveLine, \.$liveLine); both(\.vim, \.$vim); both(\.vimStart, \.$vimStart); both(\.look, \.$look); both(\.sent, \.$sent)
         both(\.bannerBudget, \.$bannerBudget); both(\.alwaysInterrupt, \.$alwaysInterrupt); both(\.roundTimes, \.$roundTimes)  // a second Center's banners spend the same budget
+        both(\.briefsEnabled, \.$briefsEnabled); both(\.speakBriefs, \.$speakBriefs)
         hostMetrics = m.hostMetrics
         $settingsOpen.filter { $0 }.sink { [weak self, weak m] _ in m?.settingsOpen = true; DispatchQueue.main.async { self?.settingsOpen = false } }.store(in: &subs)
     }
@@ -2444,7 +2445,13 @@ final class Core: ObservableObject {
     // --uitest starts with no rounds and no budget unless a test sets them: the wall clock mustn't post a round banner, or a
     // fourth banner vanish, mid-suite (its tests read `lastBanner`).
     @Published var roundTimes: [String] = ud.stringArray(forKey: "roundTimes") ?? (uitest ? [] : Core.defaultRoundTimes) {
-        didSet { ud.set(roundTimes, forKey: "roundTimes"); deskCaughtUp = true }  // a schedule set now never reaches back to the launch
+        didSet { ud.set(roundTimes, forKey: "roundTimes"); deskCaughtUp = true; briefCaughtUp = true }  // a schedule set now never reaches back to the launch
+    }
+    @Published var briefsEnabled: Bool = (ud.object(forKey: "briefsEnabled") as? Bool) ?? true {
+        didSet { ud.set(briefsEnabled, forKey: "briefsEnabled") }
+    }
+    @Published var speakBriefs: Bool = ud.bool(forKey: "speakBriefs") {
+        didSet { ud.set(speakBriefs, forKey: "speakBriefs") }
     }
     @Published var roundTimesDraft = ""  // the Settings field's text: syncDeskDrafts fills it when the pane appears
     @Published var bannerBudget: Int = (ud.object(forKey: "bannerBudget") as? Int) ?? (uitest ? -1 : Core.defaultBannerBudget) {
@@ -2524,6 +2531,15 @@ final class Core: ObservableObject {
         get { ud.string(forKey: "lastRoundSlot") ?? "" }
         set { ud.set(newValue, forKey: "lastRoundSlot") }
     }
+    var lastBriefSlot: String {
+        get { ud.string(forKey: "lastBriefSlot") ?? "" }
+        set { ud.set(newValue, forKey: "lastBriefSlot") }
+    }
+    private var briefCaughtUp = false
+    private var briefInFlightSlot: String?
+    private var briefRetryAfter: Date = .distantPast
+    /// Test hook overriding the SSH call to `scripts/brief.py` (params: kind, slotKey, awayUntil, completion).
+    var briefRunner: ((String, String, String?, @escaping (BriefPayload?) -> Void) -> Void)?
     /// The round whose banner fired and whose queue hasn't been worked yet: kept in `ud`, so a restart (or a banner Quiet
     /// held back) still opens "Start round" with its settled count.
     var pendingRound: RoundState? {
@@ -2658,16 +2674,28 @@ final class Core: ObservableObject {
         return actionablePings + openApprovals + boardDecisions
     }
 
-    /// Checks whether a scheduled round slot is due; fires at most once per slot with "Round: N decisions, M settled without you".
-    @discardableResult
-    func checkRound(now: Date = Date(), calendar: Calendar = .current) -> RoundState? {
+    /// Maps a round slot label (`"HH:MM"`) to `"morning"` (first day round), `"handoff"` (last day round, when >= 2 day rounds),
+    /// or `nil` (mid-day rounds or slots inside away hours). Day order starts at away-hours end (or 04:00 when away hours are off).
+    static func roundBriefKind(slotLabel: String, roundTimes: [String], away: AwayHours) -> String? {
+        let parsed = parseRoundTimes(roundTimes)
+        let daySlots = parsed.filter { !away.isAway(minutes: $0.hour * 60 + $0.minute) }
+        guard !daySlots.isEmpty else { return nil }
+        let wakeMin = away.enabled ? AwayHours.clampMinutes(away.endMinutes) : 4 * 60
+        let ordered = daySlots.sorted {
+            let a = ($0.hour * 60 + $0.minute - wakeMin + 1440) % 1440
+            let b = ($1.hour * 60 + $1.minute - wakeMin + 1440) % 1440
+            return a < b
+        }
+        if ordered.first?.label == slotLabel { return "morning" }
+        if ordered.count >= 2 && ordered.last?.label == slotLabel { return "handoff" }
+        return nil
+    }
+
+    private func dueRoundSlot(now: Date, calendar: Calendar, launchWindow: Bool) -> (slotKey: String, label: String, date: Date)? {
         let slots = Self.parseRoundTimes(roundTimes)
-        let timedOut = now.timeIntervalSince(deskSince) >= Self.deskReadyWait
-        let launchWindow = !deskCaughtUp  // until a check with every input in, a slot due at launch stays due
-        if deskReady { deskCaughtUp = true }  // with rounds off too: turning them on later never reaches back to the launch
-        guard !slots.isEmpty, deskReady || timedOut else { return nil }
-        var due: (slotKey: String, date: Date)?
-        var latestPast = Date.distantPast  // a launch slot stays due only while no later slot has passed
+        guard !slots.isEmpty else { return nil }
+        var due: (slotKey: String, label: String, date: Date)?
+        var latestPast = Date.distantPast
         for dayOffset in [-1, 0] {
             guard let baseDate = calendar.date(byAdding: .day, value: dayOffset, to: now) else { continue }
             let dayParts = calendar.dateComponents([.year, .month, .day], from: baseDate)
@@ -2687,11 +2715,22 @@ final class Core: ObservableObject {
                 let delta = now.timeIntervalSince(slotDate)
                 let dueAtLaunch = launchWindow && slotDate == latestPast && slotDate <= deskSince && deskSince.timeIntervalSince(slotDate) < Self.roundCatchUpSecs
                 if delta >= 0 && (delta < Self.roundCatchUpSecs || dueAtLaunch) {
-                    if due == nil || slotDate > due!.date { due = ("\(day) \(s.label)", slotDate) }
+                    if due == nil || slotDate > due!.date { due = ("\(day) \(s.label)", s.label, slotDate) }
                 }
             }
         }
-        guard let due, due.slotKey != lastRoundSlot else { return nil }
+        return due
+    }
+
+    /// Checks whether a scheduled round slot is due; fires at most once per slot with "Round: N decisions, M settled without you".
+    @discardableResult
+    func checkRound(now: Date = Date(), calendar: Calendar = .current) -> RoundState? {
+        let slots = Self.parseRoundTimes(roundTimes)
+        let timedOut = now.timeIntervalSince(deskSince) >= Self.deskReadyWait
+        let launchWindow = !deskCaughtUp  // until a check with every input in, a slot due at launch stays due
+        if deskReady { deskCaughtUp = true }  // with rounds off too: turning them on later never reaches back to the launch
+        guard !slots.isEmpty, deskReady || timedOut else { return nil }
+        guard let due = dueRoundSlot(now: now, calendar: calendar, launchWindow: launchWindow), due.slotKey != lastRoundSlot else { return nil }
         let n = roundDecisionCount(now: now)
         let settledTimes = deskSettledTimes, cutoff = due.date.timeIntervalSince1970
         let baseIn = deskSettledBaseTs < cutoff ? deskSettledBase : 0  // folded ones all settled before this slot, or all wait with the rest
@@ -2711,6 +2750,76 @@ final class Core: ObservableObject {
         notify(title: name, body: body, subtitle: nil, reply: false, id: "round:\(due.slotKey)",
                delivery: "banner", pingKind: "round", roundMeta: ["slot": due.slotKey, "settled": settled], now: now, calendar: calendar)
         return state
+    }
+
+    /// Checks whether Chief's morning brief (first day round) or end-of-day handoff (last day round) is due.
+    /// Fires at most once per slot, even when N == 0 and settled == 0 (empty-state brief). Returns the kind dispatched, if any.
+    @discardableResult
+    func checkBrief(now: Date = Date(), calendar: Calendar = .current) -> String? {
+        let timedOut = now.timeIntervalSince(deskSince) >= Self.deskReadyWait
+        let launchWindow = !briefCaughtUp
+        if deskReady { briefCaughtUp = true }
+        guard session == 0, briefsEnabled, deskReady || timedOut, now >= briefRetryAfter else { return nil }
+        guard let due = dueRoundSlot(now: now, calendar: calendar, launchWindow: launchWindow),
+              let kind = Self.roundBriefKind(slotLabel: due.label, roundTimes: roundTimes, away: awayHoursConfig),
+              due.slotKey != lastBriefSlot,
+              briefInFlightSlot != due.slotKey else { return nil }
+        briefInFlightSlot = due.slotKey
+        briefCaughtUp = true
+        let awayUntil = kind == "handoff" && awayHoursEnabled ? AwayHours.formatMinutes(awayEndMinutes) : nil
+        let finish: (BriefPayload?) -> Void = { [weak self] payload in
+            let work = {
+                guard let self else { return }
+                if self.briefInFlightSlot == due.slotKey { self.briefInFlightSlot = nil }
+                guard let payload, !payload.markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    self.briefRetryAfter = now.addingTimeInterval(60)
+                    return
+                }
+                self.lastBriefSlot = due.slotKey
+                self.deliverBrief(payload, slot: due.slotKey, now: now, calendar: calendar)
+            }
+            if Thread.isMainThread { work() } else { DispatchQueue.main.async(execute: work) }
+        }
+        if let runner = briefRunner {
+            runner(kind, due.slotKey, awayUntil, finish)
+        } else {
+            runBriefScript(kind: kind, awayUntil: awayUntil, done: finish)
+        }
+        return kind
+    }
+
+    private func runBriefScript(kind: String, awayUntil: String?, done: @escaping (BriefPayload?) -> Void) {
+        var cmd = "\(py)/brief.py \(kind) --json --record"
+        if uitest { cmd += " --no-model" }
+        if let u = awayUntil, !u.isEmpty { cmd += " --away-until \(shellQuote(u))" }
+        var out = ""
+        ssh(cmd, onLine: { out += $0 }, onExit: { code in
+            guard code == 0, let data = out.data(using: .utf8),
+                  let payload = try? JSONDecoder().decode(BriefPayload.self, from: data) else {
+                done(nil)
+                return
+            }
+            done(payload)
+        })
+    }
+
+    /// Delivers a brief/handoff to Center's chat, posts one notification (opening chat on click), and optionally speaks it on the voice stage.
+    func deliverBrief(_ payload: BriefPayload, slot: String, now: Date = Date(), calendar: Calendar = .current) {
+        let md = payload.markdown.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !md.isEmpty else { return }
+        msgs.append(Msg(.greenlight, md))
+        if !popoverShown() { missed += 1 }
+        let isMorning = payload.kind == "morning"
+        let title = isMorning ? "\(name): Morning brief" : "\(name): End-of-day handoff"
+        let body = payload.headline.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? String(md.prefix(160))
+            : payload.headline
+        let pk = isMorning ? "morning-brief" : "eod-handoff"
+        notify(title: title, body: body, subtitle: nil, reply: false, id: "brief:\(slot)",
+               delivery: "banner", pingKind: pk, now: now, calendar: calendar, openChat: true)
+        if speakBriefs && voice.on && !payload.spoken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            voice.presentBrief(title: body, markdown: md, spoken: payload.spoken)
+        }
     }
 
     /// slot: the round's slot ("" for one started by hand with none pending); only that slot's pending round clears.
@@ -2750,7 +2859,7 @@ final class Core: ObservableObject {
 
     private func post(_ b: HeldBanner) {
         notify(title: b.title, body: b.body, subtitle: b.subtitle, reply: b.reply, id: b.id, questionID: b.questionID, freeform: b.freeform,
-               pane: b.pane, pingKind: b.pingKind, ts: b.ts, budget: b.budget, roundMeta: b.roundMeta, bypassAway: true,
+               pane: b.pane, pingKind: b.pingKind, ts: b.ts, budget: b.budget, roundMeta: b.roundMeta, openChat: b.openChat, bypassAway: true,
                workspaces: b.workspaces, pingHost: b.pingHost)
     }
 
@@ -2831,7 +2940,7 @@ final class Core: ObservableObject {
     func notify(title: String, body: String, subtitle: String?, reply: Bool = true, id: String? = nil, questionID: UUID? = nil, freeform: Bool = false,
                 pane: [String: Any]? = nil, delivery: String = "banner", pingKind: String = "other", suppressWhy: String? = nil, ts: Date = Date(),
                 budget: Bool = false, roundMeta: [String: Any]? = nil, now: Date = Date(), calendar: Calendar = .current,
-                openQueue: Bool = false, bypassAway: Bool = false, workspaces: [String]? = nil, pingHost: String? = nil) {  // pane: a Basement ping's {wid, pane, ws}, so a click opens that pane, not the inbox
+                openQueue: Bool = false, openChat: Bool = false, bypassAway: Bool = false, workspaces: [String]? = nil, pingHost: String? = nil) {  // pane: a Basement ping's {wid, pane, ws}, so a click opens that pane, not the inbox
         if Self.suppressNotifyDiag { return }  // a dev copy or --selftest doesn't repeat Greenlight's banners or log them
         let pk = Self.normalizePingKind(pingKind)
         let canReply = reply && session == 0
@@ -2843,7 +2952,7 @@ final class Core: ObservableObject {
             if asked == nil && why == "away" {  // held for the morning (flushAwayHeld), as it would have been posted
                 holdForAway(HeldBanner(questionID: questionID, heldAt: awayClock(), title: title, body: body, subtitle: subtitle, reply: reply, id: bid,
                                        freeform: freeform, pane: pane, pingKind: pk, ts: ts, budget: budget, roundMeta: roundMeta,
-                                       workspaces: ws?.isEmpty == false ? ws : nil, pingHost: pingHost))
+                                       workspaces: ws?.isEmpty == false ? ws : nil, pingHost: pingHost, openChat: openChat))
             }
             logNotify(pingKind: pk, shown: false, why: why, reply: canReply)
             return
@@ -2867,6 +2976,7 @@ final class Core: ObservableObject {
         if let pane { info["pane"] = pane }
         if let roundMeta { info["round"] = roundMeta }
         if openQueue { info["openQueue"] = true }
+        if openChat { info["openChat"] = true }
         if let ws, !ws.isEmpty { info["ws"] = ws }
         if let pingHost, !pingHost.isEmpty { info["pingHost"] = pingHost }
         if session > 0 { info["session"] = session }

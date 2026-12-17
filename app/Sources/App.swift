@@ -3131,6 +3131,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         greenlight.checkIn()
         greenlight.deskReady = deskInputsReady
         greenlight.checkRound(now: greenlight.awayClock(), calendar: greenlight.awayCalendar)
+        greenlight.checkBrief(now: greenlight.awayClock(), calendar: greenlight.awayCalendar)
         greenlight.watchTurn()  // one held back by a running turn or the 5-minute gap
         greenlight.flushAwayHeld()
         if let p = treesProc, Date().timeIntervalSince(treesAt) > 60 { p.terminate() }  // hung (a dead link, a sleep): its exit marks the list stale, the next tick asks again
@@ -3630,6 +3631,16 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                 return nil
             }()
             openRound(settled: settled, slot: slot, in: roundTarget)
+            return
+        }
+        if info["openChat"] as? Bool == true {
+            if let sid = (info["session"] as? NSNumber)?.intValue, sid > 0, let l = l1s[sid] {
+                if l.down { l1Up(l) } else { presentWindow(l.w) }
+                if l.chatHidden { setChat(l, hidden: false) }
+                return
+            }
+            setChat(hidden: false)
+            show()
             return
         }
         let target = bannerTarget(for: info, qid: qid)

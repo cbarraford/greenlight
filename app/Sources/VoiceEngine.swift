@@ -793,6 +793,23 @@ final class Voice: NSObject, ObservableObject {
         else if instantUp { return }  // the instant card (or one you picked) stays: the gist alone says no more
         else { took(); put("stage.text", [["lead": plain(spoken), "md": ""]], by: "chief") }  // no [screen] part: the gist is the card, no second request
     }
+    /// Present Chief's morning brief or end-of-day handoff on the voice stage and speak its spoken summary (when voice is on).
+    func presentBrief(title: String, markdown: String, spoken: String) {
+        guard on else { return }
+        let md = markdown.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sp = spoken.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !md.isEmpty || !sp.isEmpty else { return }
+        clearStatus()
+        endStream()
+        took()
+        put("stage.text", [["lead": plain(title), "md": md]], by: "chief")
+        stageOptions = []
+        js("stage.options", [[]])
+        pushVoiceFX(force: true, thinking: false)
+        if !sp.isEmpty {
+            sentences(sp + "\n", from: 0).said.forEach { say(forEar($0)) }
+        }
+    }
     /// Chief's own drawing (a ```stage block, the [screen] text or the gist) takes the stage: the instant card, even on its way, doesn't land.
     func took() { chiefDrew = true; shown = true; instantUp = false; idleStage = false; boardUp = false; drawSeq += 1; clearStatus() }  // Chief's own drawing (a watch turn's too) is the reply: the strip goes, and the board
     /// The turn was stopped or failed: back to listening, saying why (unless you said stop).

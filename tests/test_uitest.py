@@ -2330,6 +2330,51 @@ def verify_away_hours(ui1: uitest.UITestSession) -> None:
         ui1.action("awayClock", reset=True, clearBanner=True)
 
 
+def verify_morning_brief(ui1: uitest.UITestSession) -> None:
+    """#645: First day round runs scripts/brief.py, appends Morning brief to Center's chat, posts one openChat banner,
+    and clicking that banner opens Center's chat."""
+    def main_chat() -> dict:
+        return ui1.action("l1State")["l1"]["main"]["chat"]
+
+    was_hidden = main_chat()["hidden"]
+    try:
+        # Start with Center's chat closed so clicking the brief banner proves openChat opens it.
+        if not was_hidden:
+            assert ui1.action("toggleChat")["ok"]
+        ui1.action("deskRound", reset=True)
+        ui1.action("awayClock", hour=8, minute=30, clearBanner=True)
+        rs = ui1.action("deskRound", times=["08:30", "17:00"], briefsEnabled=True)
+        assert rs["ok"], rs
+
+        deadline = time.monotonic() + 15
+        chat_st: dict = {}
+        banner = None
+        while time.monotonic() < deadline:
+            chat_st = main_chat()
+            banner = ui1.action("lastBanner").get("info")
+            if "**Morning brief**" in (chat_st.get("lastMsg") or "") and isinstance(banner, dict) and banner.get("pingKind") == "morning-brief":
+                break
+            time.sleep(0.25)
+
+        assert "**Morning brief**" in (chat_st.get("lastMsg") or ""), f"Morning brief missing from Center chat: {chat_st}"
+        assert isinstance(banner, dict) and banner.get("pingKind") == "morning-brief", f"Expected morning-brief banner: {banner}"
+        assert banner.get("openChat") is True, f"Expected openChat=true on morning-brief banner: {banner}"
+        assert chat_st.get("hidden") is True and chat_st.get("missed", 0) >= 1, f"Expected missed count while chat hidden: {chat_st}"
+
+        assert ui1.action("bannerClick", info=banner)["ok"]
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and main_chat()["hidden"]:
+            time.sleep(0.15)
+        opened = main_chat()
+        assert opened["hidden"] is False and "**Morning brief**" in (opened.get("lastMsg") or ""), opened
+        print("ok  morning brief: first day round runs brief.py, posts to Center chat + one morning-brief banner, click opens chat")
+    finally:
+        ui1.action("deskRound", reset=True)
+        ui1.action("awayClock", reset=True, clearBanner=True)
+        if main_chat()["hidden"] != was_hidden:
+            ui1.action("toggleChat")
+
+
 def verify_away_settings(ui: uitest.UITestSession, shot_dir: Path) -> None:
     """Settings › Autonomy › Away hours, by real clicks: its last switch (Agent stuck) joins the always-interrupt list and leaves it.
     The clicks start with the form at its top, the switch below the fold: SettingsSwitch has to scroll it into the clip first."""
@@ -3151,6 +3196,7 @@ def main() -> None:
         verify_queue_keeps_composer_keys(ui1)
         verify_queue_mid_ride(ui1)
         verify_away_hours(ui1)
+        verify_morning_brief(ui1)
         verify_window_floor_bars(ui1)
         verify_trees_and_ride_queues(ui1)
         verify_native_stats(ui1, shot_dir)

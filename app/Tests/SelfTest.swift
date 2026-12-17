@@ -82,6 +82,7 @@ func unitTest() {
     runInboxUnitTests(c, check: check)
     runNotifyDiagUnitTests(check: check)
     runDeskUnitTests(check: check)
+    runBriefUnitTests(check: check)
     runAwayHoursUnitTests(check: check)
     runAwaySendingReconcileTests(check: check)
     runAwayBudgetTests(check: check)

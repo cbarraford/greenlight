@@ -274,6 +274,9 @@ extension SettingsView {
                     Toggle("Interrupt by talking", isOn: Binding(get: { c.voice.bargeIn }, set: { ud.set($0, forKey: "voiceBargeIn"); c.objectWillChange.send() })).labelsHidden().toggleStyle(.switch)
                 }
             }
+            row("Speak daily briefs", "When voice mode is on, speak the morning brief and end-of-day handoff on the voice stage.") {
+                Toggle("Speak daily briefs", isOn: $c.speakBriefs).labelsHidden().toggleStyle(.switch)
+            }
         }
         HStack(spacing: DS.Space.s4) {
             note("Standing instructions for Greenlight have their own page:")

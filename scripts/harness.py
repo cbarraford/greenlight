@@ -750,7 +750,7 @@ def default_model_for(name: str, slot: str | None = None) -> tuple[str | None, s
     c = conf(name)
     m = c.get("model")
     e = c.get("effort")
-    if not m and name == "claude" and slot in ("page", "suggest", "naming", "decide"):
+    if not m and name == "claude" and slot in ("page", "suggest", "naming", "decide", "brief"):
         m = HAIKU
     return (m if isinstance(m, str) and m else None), (e if isinstance(e, str) and e else None)
 

@@ -393,7 +393,9 @@ final class UITestServer {
                 "increaseContrast": NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast,
                 "reduceTransparency": NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency,
                 "windowVisible": win?.isVisible ?? false,
-                "chatInWindow": win.map { chat.window === $0 } ?? false, "look": c.voice.look.id, "captions": c.voice.captions, "voiceOn": c.voice.on || c.voice.starting]
+                "chatInWindow": win.map { chat.window === $0 } ?? false, "look": c.voice.look.id, "captions": c.voice.captions, "voiceOn": c.voice.on || c.voice.starting,
+                "msgCount": c.shown.count, "lastMsg": c.shown.last?.text ?? "", "lastSpoken": c.voice.lastSpoken,
+                "briefsEnabled": c.briefsEnabled, "speakBriefs": c.speakBriefs]
     }
 
     private func dispatch(_ req: [String: Any], app: App, done: @escaping ([String: Any]) -> Void) {
@@ -810,12 +812,17 @@ final class UITestServer {
                     app.greenlight.roundTimes = []
                     app.greenlight.deskSettledSinceLastRound = 0
                     app.greenlight.lastRoundSlot = ""
+                    app.greenlight.lastBriefSlot = ""
                     app.greenlight.emptySlot = ""
                     app.greenlight.pendingRound = nil
                     app.greenlight.recordedRoundSlots = []
+                    app.greenlight.briefsEnabled = true
+                    app.greenlight.speakBriefs = false
                 } else {
                     if let times = req["times"] as? [String] { app.greenlight.roundTimes = times }
                     if let settled = req["settled"] as? Int { app.greenlight.deskSettledSinceLastRound = settled }
+                    if let be = req["briefsEnabled"] as? Bool { app.greenlight.briefsEnabled = be }
+                    if let sb = req["speakBriefs"] as? Bool { app.greenlight.speakBriefs = sb }
                 }
                 app.tick()
                 done(["ok": true, "roundTimes": app.greenlight.roundTimes, "settled": app.greenlight.deskSettledSinceLastRound,
