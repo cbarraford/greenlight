@@ -744,11 +744,27 @@ def codex_scan(lines):
     return said
 
 
-def agy_turn(path, since_ms=None):
-    """The latest assistant reply from Antigravity's newest transcript.jsonl for `path`, scoped to `since_ms`."""
+def _agy_turn_by_sid(root, session_id, since_ms):
+    tr = root / "brain" / str(session_id) / ".system_generated" / "logs" / "transcript.jsonl"
+    try:
+        st = tr.stat()
+    except OSError:
+        return ""
+    if st.st_size <= 0 or (since_ms and st.st_mtime * 1000 < since_ms):
+        return ""
+    try:
+        return _scan_turn_file(tr, st, "agy", agy_scan)
+    except OSError:
+        return ""
+
+
+def agy_turn(path, since_ms=None, *, session_id=None, exclude_sids=None):
+    """The latest assistant reply from Antigravity's transcript.jsonl for `path`, scoped to `since_ms` and optional `session_id`."""
+    root = Path(os.environ.get("AGY_HOME") or Path.home() / ".gemini/antigravity-cli")
+    if session_id:
+        return _agy_turn_by_sid(root, session_id, since_ms)
     import agent_sessions  # noqa: PLC0415 - imports greenlight, which imports this module
 
-    root = Path(os.environ.get("AGY_HOME") or Path.home() / ".gemini/antigravity-cli")
     db_path = root / "conversation_summaries.db"
     try:
         if not path or not db_path.is_file():
@@ -756,9 +772,10 @@ def agy_turn(path, since_ms=None):
     except OSError:
         return ""
     uri_map = agent_sessions._agy_uri_map({path})
+    excluded = set(exclude_sids) if exclude_sids else set()
     best = None
     for sid, keys, _ in agent_sessions._load_agy_rows(db_path):
-        if not any(k in uri_map for k in keys):
+        if sid in excluded or not any(k in uri_map for k in keys):
             continue
         tr = root / "brain" / sid / ".system_generated" / "logs" / "transcript.jsonl"
         try:
@@ -821,12 +838,12 @@ def codex_turn(path, since_ms=None, login=None):
         return ""
 
 
-def agent_said(kind, path, since_ms=None, login=None):
+def agent_said(kind, path, since_ms=None, login=None, *, session_id=None, exclude_sids=None):
     """Latest assistant reply from the transcript for Claude, Antigravity, or Codex, scoped to `since_ms`."""
     if kind == "claude":
         return claude_turn(path, since_ms=since_ms, login=login)[1]
     if kind == "agy":
-        return agy_turn(path, since_ms=since_ms)
+        return agy_turn(path, since_ms=since_ms, session_id=session_id, exclude_sids=exclude_sids)
     if kind == "codex":
         return codex_turn(path, since_ms=since_ms, login=login)
     return ""
@@ -886,7 +903,7 @@ def footer_start(rows):
 
 
 CLAUDE_SPIN_RE = re.compile(r"^[·✢✳✶✻✽*]\s\S.*…\s*\(\d+[hms]\b")  # its status text may hold a ( before the …
-TRAY_RE = re.compile(r"^●\s+(?:\[\d{2}:\d{2}:\d{2}\]|Agent\s*\()")  # agy's background-task / subagent row: under its spinner or divider, not its output
+TRAY_RE = re.compile(r"^[●◯]\s+(?:\[\d{2}:\d{2}:\d{2}\]|Agent\s*\(|\d+\s+(?:background\s+)?(?:tasks?|subagents?|agents?)\b)")  # agy's background-task / subagent row: under its spinner or divider, not its output
 
 
 def spinner_above(lines):
@@ -1155,7 +1172,7 @@ BG_SHELLS_MAX_H = 2  # ponytail: a server an agent left running reads as work th
 _SHELLS_CHIP_RE = re.compile(r"(?:^|\s·)\s*\d+ shells?(?:\s+·|$)")  # Claude's mode line: "-- INSERT -- ⏵⏵ … · 2 shells · ← 1 agent"
 _MODE_LINE_RE = re.compile(r"^(?:-- (?:INSERT|NORMAL|VISUAL(?:\s+(?:LINE|BLOCK))?|REPLACE) --|⏵⏵|⏸|\? for shor)")
 _AGY_TASK_DONE_RE = re.compile(r"\b(?:done|completed|finished|failed|error|exited|cancelled|canceled|stopped)\b", re.I)
-_AGY_TASK_ACTIVE_RE = re.compile(r"\b(?:running|working|generating|thinking)\b", re.I)
+_AGY_TASK_ACTIVE_RE = re.compile(r"\b(?:running|working|generating|thinking|waiting|starting|pending|queued|active|spawning)\b", re.I)
 
 
 def _shells_first_seen(turn, now_ms):

@@ -384,6 +384,7 @@ def pane_states(listing=None):
     """Map Basement tmux session -> {state, title, ...} for every agent or OSC 7501 pane on TMUX_SOCKET."""
     out: dict[str, dict[str, str]] = {}
     recs, now_ms = _load_recs(), int(time.time() * 1000)
+    run_before = _load_run_starts()
     rec_paths = _path_map(recs) if recs else None
     osc_states = osc.load_all_states(HOME)
     global _KIDS
@@ -398,6 +399,9 @@ def pane_states(listing=None):
         kind = detected or osc_app
         s = _osc_or_screen(osc_st, osc_raw, det_s)
         if shells and s == "done":
+            s = "working"
+        key = f"{p.get('session')}:{p['handle']}"
+        if _agy_grace_active(kind, s, key, run_before, now_ms, hard_stop=bool(p.get("_hard_stop")), osc_raw=osc_raw):
             s = "working"
         if not s or (not kind and not osc_st):
             continue
@@ -517,6 +521,24 @@ def _resolve_run_rec(k, disk, before, now_ms):
     return None
 
 
+def _recent_active_at(key, run_before, now_ms):
+    """Last active timestamp (ms) when `key` is still within RUN_IDLE_GRACE_MS, else None."""
+    rec = (run_before or {}).get(key)
+    if isinstance(rec, dict) and _valid_run_rec(rec, now_ms) and now_ms - rec["active"] < RUN_IDLE_GRACE_MS:
+        return rec["active"]
+    return None
+
+
+def _agy_grace_active(kind, s, key, run_before, now_ms, *, hard_stop=False, osc_raw=None):
+    """Keep a recently working agy pane in 'working' during RUN_IDLE_GRACE_MS so brief empty `>` frames
+    between subagent/tool turns don't flicker to 'done'. Never masks hard stops (rate_limited/logged_out/draft/error)."""
+    if kind != "agy" or s != "done" or hard_stop:
+        return False
+    if (osc_raw or {}).get("state") == "error":
+        return False
+    return _recent_active_at(key, run_before, now_ms) is not None
+
+
 def _run_since(before, key, s, at_ms, now_ms):
     if s not in ("working", "waiting"):
         return None
@@ -547,6 +569,11 @@ def _sync_run_starts(before, seen, now_ms):
                     merged[k] = {"start": start, "active": max(sync_now, start), "state": s}
                     for ag in ags:
                         ag["runStartedAt"] = start
+                elif s == "settling":
+                    if rec is not None and sync_now - rec["active"] < RUN_IDLE_GRACE_MS:
+                        merged[k] = {"start": rec["start"], "active": rec["active"], "state": "done"}
+                        for ag in ags:
+                            ag["runStartedAt"] = rec["start"]
                 elif (
                     (d := disk.get(k)) is not None
                     and _valid_run_rec(d, sync_now)
@@ -840,19 +867,25 @@ def _build_worktree_agents(path, mine, status_by_handle, osc_states, ext_list, b
         if kind and s:
             at_ms = int(p["at"] or 0) * 1000
             key = f"{p.get('session')}:{p['handle']}"
+            settling = _agy_grace_active(kind, s, key, run_before, now_ms, hard_stop=bool(p.get("_hard_stop")), osc_raw=osc_raw)
+            if settling:
+                s = "working"
+            recent_active = _recent_active_at(key, run_before, now_ms) if s == "done" else None
             ag = {"state": s, "agentType": kind, "updatedAt": at_ms, "createdAt": int(p.get("created") or 0) * 1000 or None,
                   "stateStartedAt": _since(before, kept, key, s, at_ms),
                   "runStartedAt": _run_since(run_before, key, s, at_ms, now_ms),
                   "handle": p["handle"], "session": p.get("session"), "paneKey": f"basement:{p['handle']}",
-                  **({"asking": ask} if ask else {}), **({"shells": True} if shells else {})}
+                  **({"asking": ask} if ask else {}), **({"shells": True} if shells else {}),
+                  **({"settling": True} if settling else {}),
+                  **({"recentActiveAt": recent_active} if recent_active is not None else {})}
             if s == "waiting" and p.get("menu_h"):
                 ag["menu_h"] = p["menu_h"]
-            if kind in ("claude", "agy", "codex") and s in ("waiting", "done"):
+            if kind in ("claude", "codex") and s in ("waiting", "done"):
                 login = _claude_home(p.get("session")) if kind == "claude" else _agent_home(p.get("session"), kind)
                 if said := ade_common.agent_said(kind, path, since_ms=ag["createdAt"], login=login):
                     ag["said"] = said[-4000:]
             ags.append(ag)
-            seen_runs.setdefault(key, (s, at_ms, []))[2].append(ag)
+            seen_runs.setdefault(key, ("settling" if settling else s, at_ms, []))[2].append(ag)
             if s == "working":
                 working.setdefault(key, (at_ms, []))[1].append(ag)
     for e in ext_list:
@@ -958,7 +991,36 @@ def _worktrees(target=None, *, display=False):
                 if rec.get("sid") and rec["harness"] == ag["agentType"]:
                     ag["sessionId"] = rec["sid"]
                     ag["sessionCwd"] = rec["cwd"]
+    for row in out:
+        _attach_agy_said(row)
     return out, paths, remaining
+
+
+def _attach_agy_said(row):
+    """Populate `said` for waiting/done agy panes using per-pane session attribution so a sibling pane
+    never inherits an active pane's transcript summary."""
+    path = row.get("path")
+    ags = row.get("agents") or []
+    agy_ags = [a for a in ags if a.get("agentType") == "agy" and not a.get("external")]
+    if not path or not agy_ags:
+        return
+    all_sids = {a["sessionId"] for a in agy_ags if a.get("sessionId")}
+    has_unidentified_active = any(
+        a.get("state") in ("working", "waiting") and not a.get("sessionId")
+        for a in agy_ags
+    )
+    for ag in agy_ags:
+        if ag.get("state") not in ("waiting", "done"):
+            continue
+        sid = ag.get("sessionId")
+        if sid:
+            said = ade_common.agent_said("agy", path, since_ms=ag.get("createdAt"), session_id=sid)
+        elif has_unidentified_active:
+            continue
+        else:
+            said = ade_common.agent_said("agy", path, since_ms=ag.get("createdAt"), exclude_sids=all_sids)
+        if said:
+            ag["said"] = said[-4000:]
 
 
 def worktrees():
@@ -1017,9 +1079,19 @@ def show(worktree_id):
         target, mine, status_by_handle, osc_states, ext.get(target.rstrip("/"), []),
         before, run_before, now_ms, kept, working, seen_runs, gone_handles,
     )
-    return {**info, "path": target, "id": target, "worktreeId": target, "displayName": Path(target).name, "comment": g.get(target, ""),
-            "isPinned": False, "linkedGitLabMR": None, "agents": ags,
-            "lastOutputAt": max((int(p["at"] or 0) * 1000 for p in live_mine), default=None)}
+    row = {**info, "path": target, "id": target, "worktreeId": target, "displayName": Path(target).name, "comment": g.get(target, ""),
+           "isPinned": False, "linkedGitLabMR": None, "agents": ags,
+           "lastOutputAt": max((int(p["at"] or 0) * 1000 for p in live_mine), default=None)}
+    if any(a.get("agentType") == "agy" and not a.get("external") for a in ags):
+        with contextlib.suppress(OSError, subscriptions.ConfigError):
+            live = _live(live_mine, pm, recs) or {}
+            for ag in ags:
+                rec = live.get(ag.get("session"), {})
+                if rec.get("sid") and rec["harness"] == ag["agentType"]:
+                    ag["sessionId"] = rec["sid"]
+                    ag["sessionCwd"] = rec["cwd"]
+        _attach_agy_said(row)
+    return row
 
 
 def read(handle, limit, *, join=False):
@@ -1144,9 +1216,15 @@ def _pane_agent_status(p, owner=None, recs=None, now_ms=None):
     if ask := prompt_ask(tail or []):  # the pane's own agent names it: Gemini 0.72's trust question is word for word Claude's
         return kind, "waiting", {**ask, "agent": kind}, False, False
     s, shells = _state(title, tail, kind, _ask_checked=True)
-    if (s == "done" and fresh_rec and rec is not None and last_agent.cmd(p) in last_agent.CMDS.get(rec["harness"], ())
-            and screen_state(tail or [], _ask_checked=True)["state"] not in ("rate_limited", "logged_out")):
-        s = "working"
+    hard_stop = False
+    if s == "done" and (kind == "agy" or (fresh_rec and rec is not None)):
+        seen_st = screen_state(tail or [], _ask_checked=True)["state"]
+        hard_stop = seen_st in ("rate_limited", "logged_out", "unsent_draft")
+        if kind == "agy" and hard_stop:
+            p["_hard_stop"] = True
+        if (fresh_rec and rec is not None and last_agent.cmd(p) in last_agent.CMDS.get(rec["harness"], ())
+                and seen_st not in ("rate_limited", "logged_out")):
+            s = "working"
     if s == "done" and kind == "claude" and _live_shells(p["handle"], p.get("pid")):  # a narrow pane can hide every shell marker
         s, shells = "working", True
     if kind == "claude" and s == "waiting" and owner:  # an AskUserQuestion picker: its question, from the transcript

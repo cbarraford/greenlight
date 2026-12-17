@@ -2035,7 +2035,49 @@ def _attempt_reason(count, same_sha, local):
     return f"Failed {count}× on this step"
 
 
-def stage_attempts(card, row, *, check_local=False, local_cache=None):
+_CONCURRENT_ABORT_RE = re.compile(
+    r"\b(?:another|other|existing|active|sibling|concurrent)\s+(?:agent|session|pane|worker)\b"
+    r".*\b(?:running|working|active|in progress|already|handling)\b"
+    r"|\b(?:aborting|stopping|exiting|stepping aside|not making changes|skipping|standing down)\b"
+    r".*\b(?:another|other|concurrent|already running|sibling)\s+(?:agent|session|pane|worker)\b",
+    re.I,
+)
+
+
+def _is_concurrent_abort(d, row, card, matching):
+    """True when dispatch `d` was a concurrent-launch self-abort rather than a genuine stage failure."""
+    if d.get("concurrent_abort") or d.get("aborted"):
+        return True
+    if not matching or d is not matching[0]:
+        return False
+    texts = [
+        (row.get("agent") or {}).get("last") or "",
+        card.get("current_hypothesis") or "",
+    ]
+    return any(_CONCURRENT_ABORT_RE.search(str(t)) for t in texts if t)
+
+
+def _worktree_pane_activity(row, live_agents=None):
+    """Return (any_working, any_active) across the row's agent and any live sibling panes in the worktree."""
+    ag = row.get("agent") or {}
+    ag_state = ag.get("state") or "none"
+    panes = list(live_agents) if live_agents is not None else list(row.get("agents") or ())
+    any_working = (
+        ag_state == "working"
+        or bool(ag.get("settling"))
+        or bool(ag.get("any_active"))
+        or int(ag.get("active_panes") or 0) > 0
+        or any(isinstance(p, dict) and (p.get("state") == "working" or p.get("settling")) for p in panes)
+    )
+    any_active = (
+        any_working
+        or ag_state == "waiting"
+        or any(isinstance(p, dict) and p.get("state") == "waiting" for p in panes)
+    )
+    return any_working, any_active
+
+
+def stage_attempts(card, row, *, check_local=False, local_cache=None, live_agents=None):
     """Completed attempts for row's current stage, and whether it is stuck (1 on same commit or 2 on same step)."""
     nxt = row.get("next") or {}
     step = nxt.get("step") or ""
@@ -2045,16 +2087,20 @@ def stage_attempts(card, row, *, check_local=False, local_cache=None):
     mr_iid, sha = mr.get("iid"), mr.get("sha") or ""
     cur_sig = attempt_sig(row, sha)
     matching = _matching_attempts(card, step, mr_iid, cur_sig)
-    ag_state = (row.get("agent") or {}).get("state") or "none"
+    any_working, any_active = _worktree_pane_activity(row, live_agents=live_agents)
+    dispatches = card.get("dispatches") or []
+    # Drop concurrent-launch self-aborts before dropping the in-flight dispatch so a self-aborted duplicate
+    # never masks the still-running dispatch or counts as a failed stage attempt.
+    non_aborted = [d for d in matching if not _is_concurrent_abort(d, row, card, matching)]
     # drop the running dispatch first: filtering first would make [1:] drop an older real failure instead
-    failed = [d for d in (matching[1:] if ag_state in ("working", "waiting") else matching) if not moved_on(d, row, card.get("dispatches") or [])]
+    failed = [d for d in (non_aborted[1:] if any_active else non_aborted) if not moved_on(d, row, dispatches)]
     if not failed:
         return None
     count = len(failed)
     here = [d.get("sig") == cur_sig or bool(sha and d.get("sha") == sha) for d in failed]
     same_sha = sum(here)
-    counted_here = [h for d, h in zip(failed, here, strict=True) if not died_on_quota(d, row, card.get("dispatches") or [])]  # listed, but a quota death never makes it stuck
-    stuck = bool(any(counted_here) or len(counted_here) >= 2)
+    counted_here = [h for d, h in zip(failed, here, strict=True) if not died_on_quota(d, row, dispatches)]  # listed, but a quota death never makes it stuck
+    stuck = False if any_working else bool(any(counted_here) or len(counted_here) >= 2)
     nxt_agent = nxt.get("agent")
     if stuck and count == 1 and "out of tokens" in (nxt.get("action") or "") and nxt_agent and nxt_agent not in {d.get("agent") for d in failed}:
         stuck = False

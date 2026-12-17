@@ -1029,7 +1029,7 @@ def _dashboard_puck(r, w, frame, hosts, members, card):
         "blocking": (block_of(r, blk) or {}).get("reason"),  # the reason I'm blocking its MR, if I am
         "life": live_stage(r, r.get("life") or lifestage.place(r), blk),
     }
-    att = ws_state.stage_attempts(card, r, check_local=True, local_cache=frame.local_work)
+    att = ws_state.stage_attempts(card, r, check_local=True, local_cache=frame.local_work, live_agents=w.get("agents"))
     if att:
         puck["attempts"] = att
     puck["moves"] = moves(r, blk, card=card, attempts=att, autorun_config=frame.auto)
@@ -1289,7 +1289,7 @@ def _apply_sidebar_scan(item, r, w, ag, frame, blk):
     live_asking(r["agent"], ag)
     rk = held_row(r, reply, ag)
     card = frame.card(r, r.get("name") or item["name"])
-    att = ws_state.stage_attempts(card, rk, check_local=True, local_cache=frame.local_work)
+    att = ws_state.stage_attempts(card, rk, check_local=True, local_cache=frame.local_work, live_agents=w.get("agents"))
     if att:
         item["attempts"] = att
     item.update({k: True for k in ("steward", "steward_drift") if card.get(k)})  # as Center's puck: watching to merge, or paused
@@ -2542,6 +2542,32 @@ def _run_trust_result(w, name, agent, result):
     return out
 
 
+def _active_pane_error(w, ag=None, *, now_ms=None):
+    """Return a user-facing error if ANY pane in worktree `w` is working, waiting, or within the post-activity settle grace."""
+    import ade_basement  # noqa: PLC0415
+
+    now_ms = int(time.time() * 1000) if now_ms is None else now_ms
+    grace_ms = ade_basement.RUN_IDLE_GRACE_MS
+    agents = [a for a in (w.get("agents") or ()) if isinstance(a, dict)]
+    if isinstance(ag, dict) and ag and all(a is not ag for a in agents):
+        agents.append(ag)
+    if any(a.get("state") == "working" or a.get("settling") for a in agents):
+        return "an agent in this worktree is still working (the view may be stale); wait for it to finish"
+    if any(a.get("state") == "waiting" for a in agents):
+        return "an agent in this worktree is waiting on an answer; answer it in its workspace or the chat"
+    for a in agents:
+        recent = a.get("recentActiveAt")
+        if type(recent) is int and 0 <= now_ms - recent < grace_ms:
+            return "an agent in this worktree just finished a turn and is still settling; wait a moment and refresh before launching another"
+    run_starts = ade_basement._load_run_starts()
+    if run_starts:
+        for a in agents:
+            sess, handle = a.get("session"), a.get("handle")
+            if sess and handle and ade_basement._recent_active_at(f"{sess}:{handle}", run_starts, now_ms) is not None:
+                return "an agent in this worktree just finished a turn and is still settling; wait a moment and refresh before launching another"
+    return ""
+
+
 def _prepare_run(name, prompt, worktree_id, kind, saved, unattended):
     """Validate live worktree/agent state and build the launch context for `run()`."""
     w, ag = next(((w, ag) for w, ag in live_agents().values() if w["worktreeId"] == worktree_id), (None, None)) if worktree_id else \
@@ -2549,10 +2575,8 @@ def _prepare_run(name, prompt, worktree_id, kind, saved, unattended):
     if not w:
         import peers  # noqa: PLC0415
         return {"error": f"no workspace {name}{peers.hint(worktree_id or name)}"}
-    if ag and ag.get("state") == "working":
-        return {"error": "its agent is still working; wait for it to finish"}
-    if ag and ag.get("state") == "waiting":
-        return {"error": "its agent is waiting on an answer; answer it in its workspace or the chat"}
+    if err := _active_pane_error(w, ag):
+        return {"error": err}
     row = _scanned_row_for(worktree_id=w["worktreeId"])
     if row.get("rebase") or (not w.get("branch") and fullsend.interrupted(w.get("path"), w["worktreeId"])):
         return {"error": "Resolve the interrupted rebase before launching another agent."}
@@ -2583,7 +2607,7 @@ def run(name, prompt, worktree_id=None, kind="", source="center", saved=False, u
     card_key = row.get("card") or name
     if row and "Prior attempt failed" not in prompt and (not saved or _attempt_step(row, kind, saved)):  # never another stage's failures
         card = ws_state.load(card_key)
-        if note := ws_state.retry_context(card, ws_state.stage_attempts(card, row, check_local=True)):
+        if note := ws_state.retry_context(card, ws_state.stage_attempts(card, row, check_local=True, live_agents=w.get("agents"))):
             prompt = f"{prompt}\n\n{note}"
     pick = fullsend.route() if (saved and kind != "verify" or source == "ask") and fullsend.is_member(row) else \
         prompt_agent(row["project"].rsplit("/", 1)[-1], kind) if kind in KINDS and row.get("project") else None  # full send: its model first (orchestrate.route_order)
@@ -2604,7 +2628,7 @@ def run(name, prompt, worktree_id=None, kind="", source="center", saved=False, u
             fresh, active = next(((item, worker) for item, worker in live_agents().values()
                                   if item["worktreeId"] == w["worktreeId"]), (None, None))
             if (not fresh or any(fresh.get(k) != w.get(k) for k in ("branch", "comment", "linkedPR", "linkedGitLabMR"))
-                    or (active or {}).get("state") in ("working", "waiting")):
+                    or bool(_active_pane_error(fresh, active))):
                 raise RuntimeError("The workspace changed before the fallback could start")
         return greenlight.orca("agent", "launch", "--agent", engine, "--worktree", f"id:{w['worktreeId']}",
                                "--prompt", prompt + push_rule, *launch_flags((engine, model, effort)),
@@ -2664,8 +2688,8 @@ def run_fresh(name, prompt, worktree_id, avoid_agent, *, expected=None):
     w, ag = next(((w, ag) for w, ag in live_agents().values() if w["worktreeId"] == worktree_id), (None, None))
     if not w:
         return {"error": f"no workspace {name}"}
-    if ag and ag.get("state") in ("working", "waiting"):
-        return {"error": f"its agent is {ag['state']}; wait for it"}
+    if err := _active_pane_error(w, ag):
+        return {"error": err}
     import asks  # noqa: PLC0415
     row = _scanned_row_for(worktree_id=worktree_id)
     if expected is not None and row.get("rebase"):
@@ -2691,7 +2715,7 @@ def run_fresh(name, prompt, worktree_id, avoid_agent, *, expected=None):
                 if (fresh.get("comment") or "").strip() != (scanned or "").strip():
                     raise asks.StaleAnswer("its live goal changed since you were asked")
             if (not fresh or any(fresh.get(k) != w.get(k) for k in ("branch", "comment", "linkedPR", "linkedGitLabMR"))
-                    or (active or {}).get("state") in ("working", "waiting")):
+                    or bool(_active_pane_error(fresh, active))):
                 raise RuntimeError("The workspace changed before the fallback could start" if retry else "The workspace changed before launch")
             current = asks._still_current(expected if expected is not None else row)
             action = (current.get("next") or {}).get("action") or "move the workspace past this step"

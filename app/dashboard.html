@@ -2678,10 +2678,10 @@ function topBar(fsAll){
     bar.append(h("button", {class:"btn back", onclick: closePage}, icon("chevron-left"), "Workspaces"),
       h("span", {class:"muted", "aria-hidden":"true"}, "›"), h("span", {class:"mono bcrumb", title: ui.page.name}, ui.page.name),
       h("span", {style:"flex-grow:1"}));
-    const busy = p && p.agent && p.agent.state === "working" ? "Its agent is working" : null;
+    const busy = agentBusy(p) || (p && ui.acting[p.name] ? "Greenlight is on it" : null);
     if (p && mr.iid) for (const y of currentMoves(p).filter(y => Object.hasOwn(MOVE, y.kind) && y.kind !== "review")) {  // the MR's fixes, as on the hover card: threads, CI, conflicts
       const [l, sub, short] = MOVE[y.kind](mr, y);
-      bar.append(h("button", {class:"btn", disabled: !!busy, title: busy || `${l}\n${sub}`, onclick: () => post(moveRequest(p, y))}, h("i", {class:"mdot", style:"background:" + DOT[y.kind]}), y.kind === "threads" ? l : short));
+      bar.append(h("button", {class:"btn", disabled: !!busy, title: busy || `${l}\n${sub}`, onclick: () => { if (!busy) act(p, "The agent didn't start", moveRequest(p, y)) }}, h("i", {class:"mdot", style:"background:" + DOT[y.kind]}), y.kind === "threads" ? l : short));
     }
     if (p) bar.append(h("button", {class:"btn", title: basementTip(p), onclick: () => toBasement(p.name)}, h("span", {class:"mono muted"}, "›_"), "Basement"));
     if (safeHttpUrl(mr.web_url)) bar.append(h("a", {class:"btn pri", href: mr.web_url}, `Open ${mrRef(mr)} in ${forgeName(mr)}`));
@@ -6783,6 +6783,7 @@ function render(){
   syncToast();
   syncSheet();
   syncQueue();
+  syncCard();
   if (q) {
     if (keysAway && ae && ae.isConnected) ae.blur();
     keysHere(() => { const i = document.getElementById(q); if (i && document.activeElement !== i) {  // the search field, a reply: the same wait for the keys
@@ -6898,7 +6899,7 @@ function hoverCard(p, tab = "overview"){
   const acts = asking(p) ? (trustAsking(p)
         ? h("div", {class: "hacts"}, h("button", {class: "btn sm ans", onclick: () => { hideCard(); openPuck(p) }}, "Open workspace"))
         : h("div", {class: "hacts"}, h("button", {class: "btn sm ans", onclick: () => { hideCard(); openAnswer(p.name) }}, "Answer"), open))  // its question, answered from here
-      : a.state === "working" ? null
+      : agentBusy(p) ? null
       : ["needs", "raised", "crashed"].includes(p.state) ? h("div", {class: "hacts"}, mv.length ? null : nextBtn(p), h("button", {class: "btn sm", onclick: () => { hideCard(); openPuck(p) }}, askLabel(p)))
       : mv.length ? null : nextBtn(p);
   const actsLen = arr(p.activity).length, drift = p.steward_drift;
@@ -6947,7 +6948,32 @@ function hoverCard(p, tab = "overview"){
       mr && safeHttpUrl(mr.web_url) ? h("a", {class: "lk", href: mr.web_url}, "Open ", h("span", {}, mrRef(mr)), h("span", {"aria-hidden": "true"}, "↗")) : null));
   card._target = cardTarget(p);
   card._pipeline = mr?.pipeline_url;
+  card._syncSig = cardSyncSig(p);
   return card;
+}
+function agentBusy(p){
+  const a = p && p.agent;
+  if (!a) return null;
+  if (a.state === "working" || a.settling || (a.active_panes | 0) > 0 || a.any_active) return "Its agent is working";
+  if (a.state === "waiting") return "Its agent is waiting on your answer";
+  return null;
+}
+function cardSyncSig(p){
+  const busy = !!(agentBusy(p) || ui.acting[p.name]);
+  const stuck = !!(p.attempts && p.attempts.stuck && !busy);
+  return `${cardTarget(p)}|${busy}|${stuck}|${p.attempts?.count || 0}|${p.attempts?.reason || ""}`;
+}
+function syncCard(){
+  const old = document.getElementById("hcard");
+  if (!old || !old.dataset.name) return;
+  const p = puckOf(old.dataset.name);
+  if (!p) return hideCard();
+  const sig = cardSyncSig(p);
+  if (old._syncSig === sig) return;
+  const fresh = hoverCard(p, old.dataset.tab || "overview");
+  fresh.style.left = old.style.left; fresh.style.top = old.style.top;
+  fresh.addEventListener("mouseleave", leaveCard);
+  old.replaceWith(fresh);
 }
 // the recommendation: dash.py's rule (p.advice), or when no rule covers the step (null) the suggestion's advice line
 function recEl(p){
@@ -7012,7 +7038,7 @@ function moveRequest(p, y){
 }
 function movesEl(p, mv){
   const land = mv.filter(y => ["merge", "ready", "signoff"].includes(y.kind)), fix = mv.filter(y => !land.includes(y) && Object.hasOwn(MOVE, y.kind));
-  const busy = p.agent && p.agent.state === "working" ? "Its agent is working" : null, [x, ...rest] = fix;
+  const busy = agentBusy(p) || (ui.acting[p.name] ? "Greenlight is on it" : null), [x, ...rest] = fix;
   const att = p.attempts || null, stuck = !!(att && att.stuck && !busy);
   const run = y => () => y.prompt ? act(p, "The agent didn't start", moveRequest(p, y)) : note("The agent didn't start", "This step has no prompt yet.", true);  // the app ignores an empty prompt (no reply): nothing hides  // as a new agent in that workspace, like the Next step
   let top = null, alsoBtns = rest.map(y => h("button", {class: "btn sm", disabled: !!busy, title: busy || y.prompt, onclick: run(y)}, h("i", {style: "background:" + DOT[y.kind]}), MOVE[y.kind](p.mr, y)[2]));
@@ -7136,7 +7162,7 @@ function currentMoves(p){
 function ciActions(p, page){
   const url = liveCIFor(p)?.pipeline_url || p.mr.pipeline_url;
   // The workspace toolbar already offers configured moves and Basement.
-  const prepare = page && !supersededCI(p) && !ui.acting[p.name] && !asking(p) && p.agent.state !== "working" && !p.attempts?.stuck && !arr(p.moves).length;
+  const prepare = page && !supersededCI(p) && !ui.acting[p.name] && !asking(p) && !agentBusy(p) && !p.attempts?.stuck && !arr(p.moves).length;
   if (page && !prepare && !safeHttpUrl(url)) return null;
   return h("div", {class: page ? "wgrp" : "hacts"},
     prepare ? nextBtn(p, true) : null,
@@ -7147,7 +7173,7 @@ function ciActions(p, page){
     safeHttpUrl(url) ? h("a", {id:"ci-link", class:"btn sm", href:url}, "View CI") : null);
 }
 function nextBtn(p, page = false){
-  if (arr(p.moves).length || (fixCI(p) && supersededCI(p))) return null;
+  if (arr(p.moves).length || (fixCI(p) && supersededCI(p)) || agentBusy(p)) return null;
   suggestCon(p.name);  // normally already written or on its way; the app never asks twice at once
   const sg = ui.sug[p.name]?.sig === skey(p) ? ui.sug[p.name] : {}, ready = !sg.stale && !!(sg.prompt || sg.error), mv = p.life && p.life.suggestion || {};
   const att = p.attempts || null;
@@ -7191,7 +7217,7 @@ function relabelCard(name){  // the open card's button now says what it will sen
 // The cache key intentionally survives some scans (including agent changes). A retry grants
 // permission for just this action on this target, even if the cached text is still useful.
 function nextTarget(p){
-  if (!p || (fixCI(p) && supersededCI(p)) || !skey(p) || asking(p) || p.agent.state === "working" || arr(p.moves).length) return null;
+  if (!p || (fixCI(p) && supersededCI(p)) || !skey(p) || asking(p) || agentBusy(p) || arr(p.moves).length) return null;
   return cardTarget(p);
 }
 // Swift encodes board and page dictionaries independently. Only array order is significant.

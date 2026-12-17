@@ -7901,6 +7901,37 @@ test("chief's list: mc.paths scopes rows, badge counts, empty state, search, dua
   assert.equal(await page.locator("#chief-list .clrow").count(), 15);
 });
 
+test("hover card disables stage action buttons and suppresses stuck UI when any live pane is active, and refreshes open card on snapshot update", async page => {
+  const base = {
+    ...puck("agy-live", "Fix agy flicker", "done"),
+    state: "raised",
+    owner: "agent",
+    step: "ci_green",
+    mr: {iid: 77, ref: "#77", title: "Fix agy flicker", state: "opened", pipeline: "failed", target_branch: "main"},
+    moves: [{kind: "ci", repo: "greenlight", prompt: "Fix CI", jobs: ["test-py"]}],
+    attempts: {count: 1, same_sha: 1, stuck: true, step: "ci_green", reason: "Tried 1× · 2 uncommitted files"},
+  };
+  await page.evaluate(s => mc.update(s), {...SNAP, pucks: [base]});
+  await page.hover(".cell[data-name='agy-live']");
+  await page.waitForSelector("#hcard");
+  // Initially idle + stuck -> shows stuck Ask Chief UI
+  assert.equal(await page.locator("#hcard .mv.stuck").count(), 1, "idle stuck puck shows stuck card");
+  assert.match(await page.textContent("#hcard .mv.stuck"), /Tried 1×/);
+
+  // Live snapshot arrives with a sibling active pane (any_active: true) while card is still open -> refreshes in place
+  const withActive = {...base, state: "working", agent: {...base.agent, state: "done", any_active: true, active_panes: 1}};
+  await page.evaluate(s => mc.update(s), {...SNAP, pucks: [withActive]});
+  assert.equal(await page.locator("#hcard .mv.stuck").count(), 0, "stuck UI suppressed when any live pane is active");
+  assert.equal(await page.locator("#hcard .mv .go").isDisabled(), true, "stage action button disabled while live pane is active");
+  assert.match(await page.textContent("#hcard .mv .go small"), /Unlocks when the agent stops/);
+
+  // Also suppressed when agent is settling or waiting
+  const waitingPuck = {...base, agent: {...base.agent, state: "waiting", any_active: true, active_panes: 1}};
+  await page.evaluate(s => mc.update(s), {...SNAP, pucks: [waitingPuck]});
+  assert.equal(await page.locator("#hcard .mv.stuck").count(), 0, "stuck UI suppressed while pane is waiting");
+  assert.equal(await page.locator("#hcard .mv .go").isDisabled(), true, "stage action button disabled while pane is waiting");
+});
+
 (async () => {
   const browser = await launchBrowser();
   let failed = 0;
