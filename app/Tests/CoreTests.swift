@@ -1804,7 +1804,6 @@ func runDeskUnitTests(check: (String, Bool) -> Void) {
     c.ping(#"{"reopen": "", "record": "rec-keyless", "question": "Keyless?", "options": ["keep draft", "mark ready"], "delivery": "desk", "deadline": {"at": \#(dlAt), "label": "16:00", "choice": "keep draft"}}"#)
     let keylessReopenOk = c.questions.count == 1 && c.waiting.count == 1 && c.waiting.first?.record == "rec-keyless"
     // Round times sync args, drift detection (order-independent against sorted host output), and 24h undo window boundary
-    c.roundTimes = ["09:00", "17:00"]
     let sortedDefaultJSON = #"{"auto":[],"deadline":["keep-draft"],"round_times":["00:30","08:30","12:30","16:30"],"round_tz":"UTC","gate":0.35,"kinds":[],"candidates":[],"recent":[]}"#
     let sortedDefaultRep = try? JSONDecoder().decode(AutonomyReport.self, from: Data(sortedDefaultJSON.utf8))
     c.roundTimes = Core.defaultRoundTimes

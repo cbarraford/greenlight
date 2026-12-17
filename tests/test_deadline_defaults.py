@@ -666,7 +666,7 @@ def test_plain_deadline_recovery_staleness_scope_and_outbox_bounds(dl_env, monke
     assert good_aud["id"] in by_id and by_id[good_aud["id"]]["ts"] == good_ts
 
 
-def test_orchestrate_left_it_and_holds_undo_lifecycle(dl_env, monkeypatch):
+def test_orchestrate_left_it_and_holds_undo_lifecycle(dl_env):
     assert _cli("set", "--deadline", "agent-stuck", "on", "--round-times", "16:00", "--tz", "UTC").returncode == 0
     r = _row(name="ws-life", path="/tmp/ws-life", step="ci_green", owner="agent", draft=False)
     _write_scan(dl_env, [r])
@@ -693,6 +693,28 @@ def test_orchestrate_left_it_and_holds_undo_lifecycle(dl_env, monkeypatch):
     greenlight.close_stale([r_done])
     reasked = next(x for x in decisions.load() if x.get("key") == undo_key)
     assert not decisions.is_open(reasked)
+
+    # Crash-recovered stale or unclaimed agent-stuck deadline must NOT be planned or launched by orchestrate
+    r_stale = _row(name="ws-stale-fork", path="/tmp/ws-stale-fork", step="ci_green", owner="agent", draft=False, goal="Old goal")
+    _write_scan(dl_env, [r_stale])
+    stale_key = "@stuck:ws-stale-fork:ci_green@abc1234"
+    greenlight.ping("ws-stale-fork: stalled.\nOptions: dispatch again | leave it", key=stale_key, ws=["ws-stale-fork"], kind="agent-stuck")
+    srec = decisions.load()[-1]
+    sdl_at = srec["deadline"]["at"]
+    with decisions.book() as book:
+        mine = next(x for x in book if x["id"] == srec["id"])
+        decisions.settle(mine, "dispatch again", "deadline", at=sdl_at, enqueue=False)
+    card = {"dispatches": [], "forks": {"ci_green@abc1234": {"choice": orchestrate.FORK[-1], "done": True, "ping_key": stale_key, "ts": srec["ts"] - 1}}}
+    # Before run_answers claims it (did=None): fork_answer ignores unclaimed deadline
+    plan_unclaimed, consumed_unclaimed, _ = orchestrate._plan_agent_fork(r_stale, card, r_stale["next"], "ci_green@abc1234", "stalled", True, decisions.load(), 0, None)
+    assert not consumed_unclaimed and plan_unclaimed["verdict"]["choice"] == orchestrate.FORK[-1]
+    # After goal changes and _do_plain_deadline marks it did='stale': _plan_agent_fork & left_it reject it
+    r_stale_changed = _row(name="ws-stale-fork", path="/tmp/ws-stale-fork", step="ci_green", owner="agent", draft=False, goal="New goal")
+    assert asks.run_answers([r_stale_changed], now=sdl_at + 5) == []
+    assert next(x for x in decisions.load() if x["id"] == srec["id"])["did"] == "stale"
+    plan_stale, consumed_stale, _ = orchestrate._plan_agent_fork(r_stale_changed, card, r_stale_changed["next"], "ci_green@abc1234", "stalled", True, decisions.load(), 0, None)
+    assert not consumed_stale and plan_stale["verdict"]["choice"] == orchestrate.FORK[-1]
+    assert orchestrate.left_it({"choice": orchestrate.FORK[0], "provider": "deadline", "ping_key": stale_key, "ts": srec["ts"] - 1})
 
 
 

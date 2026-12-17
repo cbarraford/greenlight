@@ -1920,7 +1920,8 @@ def fork_record(v, records):
 
 def fork_answer(v, records):
     rec = fork_record(v, records)
-    if not rec or rec.get("undone") or rec.get("did") == "undone":
+    if (not rec or rec.get("undone") or rec.get("did") in ("undone", "stale", "failed", "late")
+            or (rec.get("answer_via") == "deadline" and rec.get("did") not in ("done", "over"))):
         return None
     return rec if greenlight._is_num(rec.get("answered")) and rec["answered"] >= v.get("ts", 0) else None
 
