@@ -171,7 +171,7 @@ def own_floors(ui, a, b):
             wait(lambda base=base, only=only: term_only(ui, base) == only, what=f"L1 {wid}'s Basement page on its projects")
             ui.wait_for(base, "Boolean(window.term) && !document.body.classList.contains('noside')", timeout=15)  # the Basement, not the Pipe
             if jump:
-                ev = ui.eval(base, f"(term.ws({json.dumps(path)}, {{}}), 1)")
+                ev = ui.eval(base, f"(() => {{ try {{ term.ws({json.dumps(path)}, {{}}); return 1 }} catch (e) {{ return String(e) + ' :: ' + (e && e.stack || '') }} }})()")
                 assert ev.get("result") == 1, (ev, ui.state().get("webErrors"), ui.state().get("consoleErrors"))
                 ui.wait_for(base, f"term.focusInfo().path === {json.dumps(path)}", timeout=15)
             assert ui.action("press", steps=[f"click:Floors#0@{base}"])["ok"]
