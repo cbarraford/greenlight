@@ -73,12 +73,7 @@ def assert_clean_web(ui: uitest.UITestSession, label: str) -> dict:
 
 def verify_terminal_pty_and_tabs(ui1: uitest.UITestSession, shot_dir: Path) -> None:
     """Verify Pipe -> Basement floor transition, real PTY echo, ⌘J palette, multi-tab ops, and openWorkspace."""
-    try:
-        ui1.wait_for("terminal", "Boolean(window.term && document.querySelector('#tabs .tab'))", timeout=15)
-    except TimeoutError:
-        st = ui1.state()
-        diag_js = ui1.eval("terminal", "({term: Boolean(window.term), restored: Boolean(window.term && term.isRestored && term.isRestored()), tabs: typeof tabs !== 'undefined' ? tabs.length : -1, trees: typeof trees !== 'undefined' ? trees.length : -1, errs: window.__uitestErrors || [], cerrs: window.__uitestConsoleErrors || []})")
-        raise AssertionError(f"terminal tab never appeared; diag={diag_js}; webErrors={st.get('webErrors')}; consoleErrors={st.get('consoleErrors')}; trees={st.get('trees')}") from None
+    ui1.wait_for("terminal", "Boolean(window.term && document.querySelector('#tabs .tab'))", timeout=15)
     s_pipe = shot_dir / "pipe.png"
     r = ui1.screenshot(s_pipe, window="terminal")
     assert r["ok"], r
@@ -1244,7 +1239,11 @@ def ring_moves(ui1: uitest.UITestSession, name: str) -> str:
     order = ui1.eval("dashboard", "[...document.querySelectorAll('#main .cell')].map(e => e.dataset.name)")["result"]
     k = "k" if order.index(name) == len(order) - 1 else "j"  # the order moves: read it now
     press(ui1, f"key:{k}@dashboard")
-    ui1.wait_for("dashboard", f"Boolean(document.activeElement?.dataset?.name) && document.activeElement.dataset.name !== {name!r}", timeout=5)
+    try:
+        ui1.wait_for("dashboard", f"Boolean(document.activeElement?.dataset?.name) && document.activeElement.dataset.name !== {name!r}", timeout=5)
+    except TimeoutError:
+        diag = ui1.eval("dashboard", "({active: document.activeElement?.tagName, name: document.activeElement?.dataset?.name, hasFocus: document.hasFocus(), page: ui.page?.name || null, view: ui.view, keysAway})")
+        raise AssertionError(f"ring_moves({name!r}) key={k!r} order={order} state.keys={ui1.state()['keys']!r} diag={diag}") from None
     return k
 
 

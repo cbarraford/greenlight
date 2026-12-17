@@ -171,8 +171,8 @@ def own_floors(ui, a, b):
             wait(lambda base=base, only=only: term_only(ui, base) == only, what=f"L1 {wid}'s Basement page on its projects")
             ui.wait_for(base, "Boolean(window.term) && !document.body.classList.contains('noside')", timeout=15)  # the Basement, not the Pipe
             if jump:
-                ev = ui.eval(base, f"(() => {{ try {{ term.ws({json.dumps(path)}, {{}}); return 1 }} catch (e) {{ return String(e) + ' :: ' + (e && e.stack || '') }} }})()")
-                assert ev.get("result") == 1, (ev, ui.state().get("webErrors"), ui.state().get("consoleErrors"))
+                ev = ui.eval(base, f"(term.ws({json.dumps(path)}, {{}}), 1)")
+                assert ev.get("result") == 1, ev
                 ui.wait_for(base, f"term.focusInfo().path === {json.dumps(path)}", timeout=15)
             assert ui.action("press", steps=[f"click:Floors#0@{base}"])["ok"]
             settle(ui, was, f"up again to L1 {wid}, no other window moved")
@@ -913,7 +913,12 @@ def main():
         r = ui.action("setFrame", window=f"l1:{a}", x=-30000, y=-30000, width=1000, height=700)
         assert r["ok"], r
         # A narrow main window in this session is restored by THIS session's isolated session.json (not AppKit's global domain).
-        assert ui.action("setFrame", window="dashboard", x=40, y=90, width=801, height=760)["ok"]
+        # Fit the target height inside the runner's visible screen (hosted macOS VMs have a 1024x674 visible desktop).
+        scr = st["screens"][0]
+        want_h = min(760, scr[3] - 40)
+        want_y = max(scr[1], min(90, scr[1] + scr[3] - want_h))
+        want_frame = [40, want_y, 801, want_h]
+        assert ui.action("setFrame", window="dashboard", x=want_frame[0], y=want_frame[1], width=want_frame[2], height=want_frame[3])["ok"]
         kept = other(l1(ui), b)["frame"]
         a_base, b_base = other(l1(ui), a)["basement"], other(l1(ui), b)["basement"]
         shells = "[...panes.values()].filter(p => !p.keep).map(p => p.session)"
@@ -935,10 +940,10 @@ def main():
         st = l1(ui)
         # Issue #611: relaunching the same session restores dashboard's own saved frame from isolated support/session.json
         # (fresh sessions still ignore LEAKED_MAIN and keep paneWidth >= 400, verified at line 642).
-        assert st["main"]["frame"] == [40, 90, 801, 760], ("relaunch did not restore main window's saved frame", st["main"])
+        assert st["main"]["frame"] == want_frame, ("relaunch did not restore main window's saved frame", want_frame, st["main"])
         saved_session = json.loads((ui.home / "app-support" / "session.json").read_text())
         saved_main = next(w for w in saved_session["windows"] if w["id"] == "main")
-        assert [int(saved_main["frame"][k]) for k in ("x", "y", "width", "height")] == [40, 90, 801, 760], saved_main
+        assert [int(saved_main["frame"][k]) for k in ("x", "y", "width", "height")] == want_frame, saved_main
         got = {o["id"]: o["only"] for o in st["others"]}
         assert got == {a: ["pauth"], b: ["pauth", "pmetrics"], c: ["pmetrics"]}, got
         assert st["main"]["only"] == ["pmetrics"], st["main"]

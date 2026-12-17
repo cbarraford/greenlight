@@ -1191,6 +1191,7 @@ final class UITestServer {
     }
 
     private static let nativeKeys: [String: (UInt16, String)] = ["tab": (48, "\t"), "escape": (53, "\u{1b}"), "return": (36, "\r"), "space": (49, " "),
+        "j": (38, "j"), "k": (40, "k"),
                                                                          "left": (123, "\u{F702}"), "right": (124, "\u{F703}"), "[": (33, "["), "]": (30, "]")]
 
     private func nativeKey(_ req: [String: Any], app: App, done: @escaping ([String: Any]) -> Void) {
