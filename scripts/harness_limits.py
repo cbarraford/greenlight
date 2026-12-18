@@ -150,11 +150,11 @@ def _window_applies(name: str, label: str, note: str, model: str | None) -> bool
         if tokens & _SHARED_WINDOWS:
             mentioned = {f for f in ("claude", "gpt", "gemini") if f in f"{low} {note.lower()}"}
             if mentioned:
-                return bool(model and (fam in mentioned or (fam not in ("claude", "gpt") and "gemini" in mentioned)))
+                return fam in mentioned or (fam not in ("claude", "gpt") and "gemini" in mentioned)
             return True
         if low == "models":
             return True
-        return bool(model and (low == fam or (low == "gemini" and fam not in ("claude", "gpt"))))
+        return low == fam or (low == "gemini" and fam not in ("claude", "gpt"))
     if name == "gemini":
         if (tokens & _SHARED_WINDOWS) or low == "models":
             return True

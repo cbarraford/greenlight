@@ -5279,6 +5279,33 @@ test("Antigravity's meter reads its own windows: a full Claude + GPT pool stays 
   await page.keyboard.press("Escape");
 });
 
+test("Antigravity 5h and weekly pools render cleanly under Gemini and Claude + GPT without duplicating labels", async page => {
+  const r5h = NOW_S() + 10800, r1w = NOW_S() + 5 * 86400, r3p = NOW_S() + 86400;
+  const usage = [{
+    id: "agy", name: "Antigravity", state: "ok", plan: "Google AI Ultra", at: NOW_S(),
+    windows: [{label: "5h", pct: 19.5, resets: r5h}, {label: "Week", pct: 59.7, resets: r1w}],
+    pools: [
+      {label: "5h", pct: 19.5, resets: r5h, family: "Gemini"},
+      {label: "Week", pct: 59.7, resets: r1w, family: "Gemini"},
+      {label: "5h", pct: 0, resets: null, family: "Claude + GPT"},
+      {label: "Week", pct: 100, resets: r3p, family: "Claude + GPT"},
+    ],
+  }];
+  await page.evaluate(u => mc.update({...u, ts: Date.now() / 1000}), {...SNAP, usage});
+  const [m] = (await meters(page)).filter(x => x.id === "agy");
+  assert.match(m.text, /^60%4d 23h|60%5d 0h/, "footer headline picks the tightest Gemini window (Week over 5h), ignoring Claude + GPT 100%");
+  assert.equal(m.tone, "", "headline stays neutral when only Claude + GPT is at 100%");
+  assert.match(m.title, /Gemini 5h: 20% used[\s\S]*Gemini Week: 60% used[\s\S]*Claude \+ GPT 5h: 0% used[\s\S]*Claude \+ GPT Week: 100% used/);
+  assert.doesNotMatch(m.title, /Gemini Gemini|Claude \+ GPT Claude/, "tooltips never repeat family names");
+  await page.click("#foot .um[data-id=agy]");
+  assert.deepEqual(await page.locator("#umpop .uwin .ul").allTextContents(), ["5h", "Week", "5h", "Week"]);
+  assert.deepEqual(await page.locator("#umpop .uwin .upct").allTextContents(), ["20%", "60%", "0%", "100%"]);
+  const notes = await page.locator("#umpop .unote").allTextContents();
+  assert.deepEqual(notes.slice(0, 2), ["Gemini", "Claude + GPT"]);
+  await page.keyboard.press("Escape");
+  assert.equal(await page.$("#umpop"), null);
+});
+
 test("usage meters: one per agent at the footer's right end, in config order: normal, near the limit, n/a and failed", async page => {
   await page.evaluate(u => mc.update({ts: Date.now() / 1000, scanned: 1, pucks: [], usage: u}), USAGE());
   const m = await meters(page);
