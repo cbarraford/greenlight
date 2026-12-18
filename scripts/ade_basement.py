@@ -24,6 +24,7 @@ from pathlib import Path
 from _gl import state_io, tmux_screen
 import external
 import harness
+import harnesses
 import subscriptions
 import last_agent
 import osc
@@ -310,30 +311,7 @@ def _claude_spin_lines(raw_lines):
 
 def agent_type(title, cmd=""):
     """Identify a Basement pane's agent (claude, codex, agy, gemini, opencode, pi) from its title glyph or tmux command, else None."""
-    g = (title or "")[:1]
-    if g == "✳":
-        return "claude"
-    if g == "⌬":
-        return "codex"
-    if g == "◈":
-        return "agy"
-    low = os.path.basename((cmd or "").strip()).lower()
-    if low == "claude" or low.startswith("claude-"):
-        return "claude"
-    if low == "codex" or low.startswith("codex-"):
-        return "codex"
-    if low in ("agy", "antigravity") or low.startswith("agy-"):
-        return "agy"
-    if low == "gemini" or low.startswith("gemini-"):
-        return "gemini"
-    if low == "opencode" or low.startswith("opencode-"):
-        return "opencode"
-    if low == "pi":
-        return "pi"
-    # Codex also spins a braille title. Only infer Claude when the command is inconclusive.
-    if "⠀" <= g <= "⣿":
-        return "claude"
-    return None
+    return harnesses.identify_agent(title, cmd)
 
 
 def _state(title, tail=None, cmd="", _ask_checked=False):

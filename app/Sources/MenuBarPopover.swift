@@ -82,7 +82,7 @@ func shouldSuppressGlanceReopen(closedOnIconAt: Date, now: Date = Date()) -> Boo
 }
 
 /// The agent's mark for a plan meter.
-func glanceMark(_ id: String) -> String { ["claude": "claude", "codex": "openai", "agy": "agy", "gemini": "agy"][id] ?? "terminal" }
+func glanceMark(_ id: String) -> String { HarnessesGen.mark(id) }
 
 /// A waiting agent prompt from the snapshot, shown when the inbox has no ping waiting.
 struct GlancePrompt: Equatable {

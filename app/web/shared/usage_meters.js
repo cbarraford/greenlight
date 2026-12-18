@@ -15,7 +15,7 @@ function umExpiry(ts){
   if (!Number.isFinite(d.getTime())) return "";
   try { return d.toLocaleDateString([], {month: "short", day: "numeric"}) } catch { return "" }
 }
-const umMark = id => ({claude: "claude", codex: "openai", agy: "agy", gemini: "agy"}[id] || "terminal");
+const umMark = id => (Object.hasOwn(HARNESS_MARKS, id) ? HARNESS_MARKS[id] : "terminal");
 const umTone = pct => { const r = Math.round(pct); return r >= 100 ? "full" : r >= 80 ? "near" : "" };  // amber near the limit, red at it
 function umWins(p){
   if (Array.isArray(p.subscriptions)) return p.subscriptions.flatMap(umWins);

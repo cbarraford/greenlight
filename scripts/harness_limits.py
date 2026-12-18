@@ -15,6 +15,7 @@ import ade_common
 import diag
 import greenlight
 import subscriptions
+from _gl import harnesses_gen
 from _gl import state_io
 
 LIMIT_COOLDOWN = 300  # default 5m cooldown after a runtime cap hit when no reset timestamp is known
@@ -44,7 +45,7 @@ SPEC_RE = re.compile(r"[A-Za-z0-9_][\w.:/-]{0,79}(?:@[A-Za-z0-9_][\w.-]{0,39})?\
 REASON_RES = (ade_common.LIMIT_RE, EXTRA_LIMIT_RE, ade_common.DEAD_RE, AUTH_ERR_RE)  # what fallback_reason reads a reason from
 _SHARED_WINDOWS = {"5h", "week", "day", "limit"}
 _MODEL_POOLS = {"opus", "sonnet", "fable", "haiku"}
-KNOWN_HARNESSES = ("claude", "codex", "opencode", "pi", "gemini", "agy")
+KNOWN_HARNESSES = harnesses_gen.HARNESS_IDS
 
 
 def is_limit_error(text: str | None) -> bool:

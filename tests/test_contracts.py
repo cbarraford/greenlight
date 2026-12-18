@@ -252,6 +252,7 @@ def test_model_selector_swift_contracts():
         for name in ("SettingsMacPanes.swift", "SettingsHostPanes.swift", "SettingsView.swift", "Views.swift")
     )
     catalog_src = _read("app/Sources/ModelCatalog.swift")
+    harnesses_gen_swift = _read("app/Sources/HarnessesGen.swift")
 
     # Command Line Tools swiftc has no SwiftUI macro plugin: @State and @Observable are disallowed
     assert "@State " not in selector_src and "@Observable" not in selector_src
@@ -266,9 +267,10 @@ def test_model_selector_swift_contracts():
     assert errs == []
     m_mfg = re.search(r"enum ModelManufacturer.*?^\}", catalog_src, re.S | re.M)
     m_ico = re.search(r"func modelIcon\(.*?^\}", catalog_src, re.S | re.M)
-    m_har = re.search(r"func harnessIcon\(.*?^\}", catalog_src, re.S | re.M)
+    m_har = re.search(r"static let marks: \[String: String\] = \[(.*?)\]", harnesses_gen_swift, re.S)
     assert m_mfg and m_ico and m_har
-    referenced = set(re.findall(r'return\s+"([a-z0-9-]+)"', m_mfg.group(0) + "\n" + m_ico.group(0) + "\n" + m_har.group(0)))
+    referenced = set(re.findall(r'return\s+"([a-z0-9-]+)"', m_mfg.group(0) + "\n" + m_ico.group(0)))
+    referenced.update(re.findall(r':\s*"([a-z0-9-]+)"', m_har.group(1)))
     assert referenced and referenced <= set(available_icons), f"unknown icons: {referenced - set(available_icons)}"
 
 
@@ -286,6 +288,7 @@ def test_session_id_and_resume_contracts_across_python_swift_and_js():
 
     iv_swift = _read("app/Sources/InputValidation.swift")
     sessions_js = _read("app/web/shared/sessions.js")
+    harnesses_gen_js = _read("app/web/shared/harnesses_gen.js")
     dash_html = _read("app/dashboard.html")
     term_html = _read("app/terminal.html")
 
@@ -295,8 +298,10 @@ def test_session_id_and_resume_contracts_across_python_swift_and_js():
     assert r"\Amc-[\w-]{1,64}\z" in iv_swift
     assert "// web:sessions:start" in dash_html and "// web:sessions:end" in dash_html
     assert "// web:sessions:start" in term_html and "// web:sessions:end" in term_html
+    assert '<script id="harnesses-gen">' in dash_html and '<script id="harnesses-gen">' in term_html
+    assert "HARNESS_RESUME_ID" in sessions_js
     for h_name in harness.H:
-        assert f"{h_name}:" in sessions_js, f"missing RESUME_ID entry for harness {h_name}"
+        assert f"{h_name}:" in harnesses_gen_js, f"missing HARNESS_RESUME_ID entry for harness {h_name}"
 
 
 def test_thinking_visual_parity_between_swift_and_stage_html():
@@ -360,10 +365,10 @@ _HARNESS_LIST_SITES = [  # (file, regex whose group 1 holds the list, names it m
     ("scripts/uitest.py", r"stub_harnesses = .*? in \((.*?)\)\}", ()),
     ("scripts/uitest.py", r"for name in \((.*?)\):\n\s+p = bindir / name", ("claude", "codex")),  # those two have their own stubs
     ("app/Sources/App.swift", r'd\["harness"\] as\? String, \[(.*?)\]\.contains', ()),
-    ("app/Sources/ModelCatalog.swift", r"^let models = \[(.*?)\]$", ()),  # each harness's "default" entry
-    ("app/Sources/ModelCatalog.swift", r"let knownHarnesses: Set<String> = \[(.*?)\]", ()),
-    ("app/Sources/ModelCatalog.swift", r"let harnessFallbackOrder = \[(.*?)\]", ()),
-    ("app/Sources/ModelCatalog.swift", r"func harnessDisplayName\((.*?)^\}", ()),
+    ("app/Sources/HarnessesGen.swift", r"static let bundledModels: \[\(String, String\)\] = \[(.*?)\n    \]", ()),  # each harness's "default" entry
+    ("app/Sources/HarnessesGen.swift", r"static let knownHarnesses: Set<String> = \[(.*?)\]", ()),
+    ("app/Sources/HarnessesGen.swift", r"static let fallbackOrder: \[String\] = \[(.*?)\]", ()),
+    ("app/Sources/HarnessesGen.swift", r"static func displayName\((.*?)\n    \}", ()),
     ("app/dashboard.html", r"const HARNESS = \{(.*?)\};", ()),
     ("app/terminal.html", r"const KNOWN_AGENTS = new Set\(\[(.*?)\]\)", ()),
     ("app/terminal.html", r"const agentLabel = a => \(\{(.*?)\}\[", ()),

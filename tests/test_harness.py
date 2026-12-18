@@ -692,11 +692,15 @@ def test_codex_events_split_on_newlines_only():
 def test_desktop_helpers_use_the_same_tool_free_controls():
     """The app launches codex, agy and claude for its helpers (ModelCatalog.swift toollessControls): the same lists."""
     import re
-    src = (Path(harness.__file__).parent.parent / "app" / "Sources" / "ModelCatalog.swift").read_text()
+    root = Path(harness.__file__).parent.parent
+    src = (root / "app" / "Sources" / "ModelCatalog.swift").read_text()
+    gen_src = (root / "app" / "Sources" / "HarnessesGen.swift").read_text()
     def swift_list(name):
-        return re.findall(r'"([^"]+)"', re.search(rf"let {name} = \[(.*?)\]", src, re.S)[1])
+        return re.findall(r'"([^"]+)"', re.search(rf"static let {name}: \[String\] = \[(.*?)\n    \]", gen_src, re.S)[1])
     assert tuple(swift_list("codexToolFeatures")) == harness._CODEX_TOOL_FEATURES
     assert tuple(swift_list("agyTools")) == harness._AGY_TOOLS
+    assert "let codexToolFeatures = HarnessesGen.codexToolFeatures" in src
+    assert "let agyTools = HarnessesGen.agyTools" in src
     controls = re.search(r'case "codex":\s*return \[(.*?)\] \+ codexToolFeatures', src, re.S)[1]
     codex = [a for a in harness.TEXT_CONTROLS["codex"] if a != "--disable" and a not in harness._CODEX_TOOL_FEATURES]
     assert [raw or plain for raw, plain in re.findall(r'#"(.*?)"#|"([^"]*)"', controls)] == codex  # Swift raw strings, then plain ones

@@ -10,12 +10,75 @@ import re
 import subprocess
 import tempfile
 import time
-import unicodedata
 import urllib.parse
 from pathlib import Path
 
 import bins
+import harnesses
 from _gl import paths as _paths
+from harnesses.agy import (
+    AGY_FOOT_RE as AGY_FOOT_RE,
+    AGY_HEAD_RE as AGY_HEAD_RE,
+    AGY_OPTION_RE as AGY_OPTION_RE,
+    TRAY_RE as TRAY_RE,
+    agy_question as agy_question,
+    agy_scan as agy_scan,
+    agy_task_entries as _agy_task_entries,
+)
+from harnesses.claude import (
+    CLAUDE_NO_CMD_RE as _CLAUDE_NO_CMD_RE,
+    CLAUDE_SPIN_RE as CLAUDE_SPIN_RE,
+    TABS_RE as TABS_RE,
+    claude_scan as claude_scan,
+    on_screen as on_screen,
+)
+from harnesses.codex import (
+    CODEX_HINT_RE as CODEX_HINT_RE,
+    CODEX_QUESTION_RE as CODEX_QUESTION_RE,
+    CODEX_STATUS_RE as CODEX_STATUS_RE,
+    CODEX_TIMER_RE as CODEX_TIMER_RE,
+    CODEX_WAIT_RE as CODEX_WAIT_RE,
+    HOOK_COUNT_RE as HOOK_COUNT_RE,
+    HOOK_OPTIONS as HOOK_OPTIONS,
+    codex_footer as _codex_footer,
+    codex_question_menu as _codex_question_menu,
+    codex_scan as codex_scan,
+    hook_menu as _hook_menu,
+    join_codex_timer as _join_codex_timer,
+)
+from harnesses.screen_parse import (
+    ANSI_RE as ANSI_RE,
+    ANSWERED_RE as ANSWERED_RE,
+    ASK_RE as ASK_RE,
+    BOX_RE as BOX_RE,
+    BUSY_RE as BUSY_RE,
+    BUSY_TAIL_RE as BUSY_TAIL_RE,
+    CLOSE_RE as CLOSE_RE,
+    CMD_HEAD_RE as CMD_HEAD_RE,
+    CMD_RE as CMD_RE,
+    DIM_RE as DIM_RE,
+    FOOTER_MAX as FOOTER_MAX,
+    MENU_ITEM_RE as MENU_ITEM_RE,
+    NO_CMD_KINDS as _NO_CMD_KINDS,
+    OPTION_RE as OPTION_RE,
+    OUTPUT_RE as OUTPUT_RE,
+    PLACEHOLDER_RE as PLACEHOLDER_RE,
+    PROMPT_SPAN as PROMPT_SPAN,
+    PROMPT_TAIL as PROMPT_TAIL,
+    RULE_RE as RULE_RE,
+    STATUS_BAR_RE as STATUS_BAR_RE,
+    TIP_RE as TIP_RE,
+    WRAPPED_MAX as WRAPPED_MAX,
+    clean_prompt_str as clean_prompt_str,
+    code_span as code_span,
+    is_empty_prompt as _empty_prompt,
+    menu_restarts as _menu_restarts,
+    pane_width as pane_width,
+    plain as plain,
+    prompt_rows as _prompt_rows,
+    screen_line as screen_line,
+    wrapped_rest as wrapped_rest,
+)
 
 
 def _goals() -> Path:
@@ -26,26 +89,11 @@ def __getattr__(name: str):
     if name == "GOALS":
         return _paths.state_path("goals.json")
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-MENU_ITEM_RE = re.compile(r"[❯›●▸]\s*\d\.")  # a picker's highlighted row: Claude ❯, Codex ›, Gemini ●, agy ▸
-ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\r")
-DIM_RE = re.compile(r"\x1b\[2m.*?(?=\x1b\[(?:0|22)?m|$)")  # dim text: Claude's prompt suggestion, not a draft
 
 
 def default_agent():
     import greenlight  # here, not at the top: greenlight imports the adapters
     return greenlight.CONFIG["agents"][0]
-
-
-def plain(line, ghost=True):
-    return ANSI_RE.sub("", line if ghost else DIM_RE.sub("", line))
-
-
-def screen_line(line):
-    """A screen line as plain text, with the dim ghost text dropped from an input line (❯ › >): Claude's prompt suggestion
-    and the placeholders are grey, so read with its colours (capture-pane -e) it isn't mistaken for an unsent draft."""
-    t = plain(line)
-    lead = t.lstrip()[:1]
-    return plain(line, ghost=False) if lead and lead in "❯›>" else t
 
 
 def git(path, *args):
@@ -162,54 +210,6 @@ def flags(args):
     return out
 
 
-BOX_RE = re.compile(r"^[│┃|]\s?|\s?[│┃|]$")  # an input box's side borders (Gemini, opencode)
-CLOSE_RE = re.compile(r"[─━═╰╯]{3,}")  # an input box's bottom rule
-PLACEHOLDER_RE = re.compile(r'^(?:Type your message(?: or @path/to/file)?|Ask Codex to do anything|Ask anything|Send a message|Try "[^"]+"'
-                            r'|[\w-]+ mode: [^()\n]+ \(shift\+tab to cycle\))$', re.I)  # exact known placeholders only; agy's mode hint is grey, not dim
-CODEX_HINT_RE = re.compile(r"^\s*(?:[^\w\s] for agents|\? for shortcuts|esc again to edit previous message)(?:\s|$)")  # Codex's hint row under its box ("← for agents · ? for shortcuts", or after one Escape "esc again to edit previous message"): drawn only while the box is empty
-CODEX_STATUS_RE = re.compile(r"\bcontext\s+\d+%\s+(?:left|used)\b|\b\d+%\s+context\s+(?:left|used)\b", re.I)  # Codex's status line ("Context 3% used" since 0.177), even wrapped on a narrow pane
-
-
-def _codex_footer(rows, typed):
-    """Where Codex's footer starts in the rows under its › row, len(rows) when none: the last block after a blank row,
-    when it holds the hint row, or when text is typed above it and every row joins items with " · " (the status line) or,
-    joined, the rows name its context left (the status line wrapped on a narrow pane, a row with no " · ").
-    A bare › with text under it and no hint row (a draft begun with Ctrl+J) keeps every row. ponytail: with Codex's status
-    line off, a typed last paragraph with a " · " in it (or naming "context 82% left") reads as footer; the draft still
-    counts, minus that paragraph."""
-    end = max((i for i, x in enumerate(rows) if x.strip()), default=-1)
-    gap = max((i for i in range(end) if not rows[i].strip()), default=-1)
-    block = rows[gap + 1:end + 1]
-    status = CODEX_STATUS_RE.search(" ".join(x.strip() for x in block))
-    if gap < 0 or (len(block) > 3 and not status):
-        return len(rows)
-    if any(CODEX_HINT_RE.search(x) for x in block):
-        return gap
-    return gap if (typed or any(x.strip() for x in rows[:gap])) and (status or all(" · " in x for x in block)) else len(rows)
-
-
-CODEX_QUESTION_RE = re.compile(r"Question ([0-9]+)/([0-9]+) \([0-9]+ unanswered\)")
-
-
-def _codex_question_menu(rows, capture):
-    """A sent prompt can run straight into an indented request_user_input picker.
-    Require its final controls as well as the cursor. A notes editor has different
-    controls. capture-pane with dim text removed also drops the separators and keys.
-    """
-    cursor = max((i for i, x in enumerate(rows) if x.strip().startswith("›")), default=-1)
-    if cursor < 0 or not MENU_ITEM_RE.match(rows[cursor].strip()):
-        return False
-    if capture is not None:
-        # A pasted transcript has the same words but lacks the live reverse-video cursor.
-        if not re.search(r"\x1b\[(?:1;)?7m›", capture[cursor - len(rows)]):
-            return False
-    elif not any(CODEX_QUESTION_RE.fullmatch(x.strip()) for x in rows[:cursor]):
-        return False
-    footer = " ".join(" ".join(rows[cursor + 1:]).split())
-    return bool(re.search(r"\btab to add notes (?:\| enter )?to submit (?:answer|all) "
-                          r"(?:(?:\| ←/→ )?to navigate questions )?(?:\| )?(?:esc )?to interrupt$", footer))
-
-
 def draft(lines, *, capture=None):
     """Text in the agent's input box the user hasn't sent: Claude's ❯ box, Codex's ›, Gemini's │ > … │ (menu rows aren't).
     A plain-text read can't tell a dim placeholder from typed text: the known placeholders read as empty."""
@@ -291,45 +291,12 @@ LIMIT_RE = re.compile(r"^\s*\W{0,3}\s*(?:(?:API )?Error:?\s*)?"
                       r"|(?:weekly|5-?hour|5h|daily)(?:(?: usage)? limit:)?[ \t]*(?:only[ \t]+)?0% left\b"  # a cut notice at none left
                       r"|exceeded your current quota|insufficient_quota|(?:Individual |Team |Daily |Weekly )?quota reached"
                       r"|(?:You have )?exhausted your daily quota|(?:Your )?quota will reset after)", re.I | re.M)  # a bare RESOURCE_EXHAUSTED is any gRPC error
-BUSY_RE = re.compile(r"esc to interrupt|esc interrupt|\(esc to cancel\b|ctrl\+c to (?:interrupt|stop|cancel)|"
-                     r"^\W{0,3}\S[^(]{0,40}…\s*\(\d+[smh]\b|^\s*[⠀-⣿]\s|\bWorking\s*\((?:\d+[hm] )*\d+[hms]", re.I | re.M)  # spinners and timers
-STATUS_BAR_RE = re.compile(
-    r"^\s*\[[^\]\n]{2,60}\]\s*(?:[█▓▒░]{2,}(?:\s*\d+%)?|\d+%\s*\||\S.*\s\|\s*(?:[🖥📁✏️🚀]|\+\d+\s+-\d+|\d+(?:\.\d+)?\s*tok/s))"
-)  # agy/Claude/TUI bottom status bar
-TIP_RE = re.compile(r"^\s*[└╰]\s*Tip:", re.I)  # single-line tip chrome beneath a spinner
-BUSY_TAIL_RE = re.compile(r"^\s{2,}(?:⎿\s+)?[●○✓✔✗×⊘]\s+\S|^\s*●\s+(?:\[\d{2}:\d{2}:\d{2}\]\s+\S|Agent\s*\()")  # indented step list or agy task/subagent tray below spinner
-ASK_RE = re.compile(r"^\s*(?:[❯›●▸]\s*\d\.\s+\S|Do you want to|Allow (?:execution|command|this)|"
-                    r"Waiting for (?:your )?(?:approval|confirmation|input))|(?:\(y/n\)|\[Y/n\]|\[y/N\])\s*$", re.I | re.M)
 HEURISTIC_P = 0.75  # a pattern hit: above the 0.7 that greenlight acts on, as the regexes it replaces were acted on
 PROMPT_P = 0.9  # a known harness prompt with its options on the bottom rows: the agent is stopped until the user answers
 
-# Every harness's known blocking prompt, in one place: (harness, kind, a line of the prompt). A prompt is live when one of
-# these lines sits at most PROMPT_SPAN rows above the screen's last numbered option, and at most PROMPT_TAIL passive rows
-# (key hints, a status bar) follow that option: no composer, no newer output, no auth/quota error.
-PROMPTS = (
-    ("codex", "command", r"Would you like to run the following command\?"),
-    ("codex", "edit", r"Would you like to (?:make|apply) the following edits\?"),
-    ("codex", "trust", r"Trust this folder\?"),
-    ("codex", "approval", r"Press enter to confirm or esc to cancel"),
-    ("codex", "update", r"Update available(?:!|\s+·)(?:\s+\S+\s*(?:->|→)\s*\S+|\s*$)"),
-    ("codex", "hooks", r"Hooks need review"),
-    ("codex", "model_switch", r"Switch to [a-z0-9._-]+ for lower credit usage[?]"),
-    ("agy", "trust", r"Do you trust the contents of this (?:project|folder|workspace|directory)\?"),
-    ("agy", "command", r"Requesting permission for:?"),
-    ("agy", "command", r"Run this command\?"),
-    ("claude", "trust", r"Do you trust the files in this folder\?"),
-    ("claude", "trust", r"(?:Quick safety check:\s*)?Is this a project you created or one you trust\?"),
-    # the one-time bypass-mode warning (Enter picks "No, exit"): answered in the terminal like a trust prompt
-    ("claude", "trust", r"WARNING:\s*Claude Code running in Bypass Permissions mode"),
-    ("claude", "permission", r"Do you want to (?:proceed|make this edit|create|allow|run)\b.*\?"),
-    ("claude", "plan", r"(?:Claude has written up a plan\b.*)?Would you like to proceed\?"),  # ExitPlanMode's approval
-    ("gemini", "trust", r"Do you trust this folder\?"),
-    ("gemini", "command", r"Allow execution of\b.*\?"),
-    ("gemini", "edit", r"Apply this change\?"),
-)
+# Every harness's known blocking prompt, collected from registered harness adapters (scripts/harnesses/).
+PROMPTS = harnesses.all_prompts()
 PROMPT_RES = [(h, k, re.compile(r"^\s*(?:[^\w\s]{1,3}\s*)?" + rx, re.I)) for h, k, rx in PROMPTS]
-PROMPT_SPAN, PROMPT_TAIL = 21, 5
-OPTION_RE = re.compile(r"^\s*(?:[❯›●▸>]\s*)?(\d+)\.\s+(\S.*)")
 _TRUST_OPT_BODY = (
     r"(?:Yes(?:,\s*(?:I\s+accept|I\s+trust(?:\s+this)?\s+(?:folder|project|workspace|directory)(?:\s+and\s+its\s+repository)?"  # a linked worktree's
     r"|trust(?:\s+this)?\s+(?:folder|project|workspace|directory)|proceed))?"
@@ -340,19 +307,6 @@ _TRUST_OPT_BODY = (
 )
 _UNNUM_TRUST_OPT_RE = re.compile(r"^\s*(?:[❯›●▸>]\s*)?" + _TRUST_OPT_BODY + r"\s*$", re.I)
 _CURSOR_TRUST_OPT_RE = re.compile(r"^\s*[❯›●▸>]\s*" + _TRUST_OPT_BODY + r"\s*$", re.I)
-# output that only comes after a prompt was answered (a tool ran, an approval was noted); not a dialog's own `• Edited …`
-OUTPUT_RE = re.compile(r"^\s*(?:[•●⏺]\s+(?:Ran|Running|Read|Explored|Called)\b|⏺\s+\w+\(|✔\s+You approved)")
-ANSWERED_RE = re.compile(r"User selected|Command allowed|Approval granted|\bDone\.|Task completed", re.I)
-CMD_RE = re.compile(r"^\s*\$\s+(\S.*)$|^\s*(?:Bash|Shell|Run)\((.+)\)\s*$")
-RULE_RE = re.compile(r"[\s╌┄┈─━═\-]+")
-CMD_HEAD_RE = re.compile(r"^\s*(?:Requesting permission for:?|Bash command|Command)\s*$", re.I)
-_BOX_UNI_RE = re.compile(r"^[│┃]\s*|\s*[│┃]$")
-_CTRL_RE = re.compile(r"\x1b(?:P.*?\x1b\\|\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|.)|[\x00-\x1f\x7f-\x9f]")
-_NO_CMD_KINDS = frozenset({"edit", "trust", "update", "plan", "hooks"})
-HOOK_COUNT_RE = re.compile(r"^(\d+) hooks?\b", re.I)  # the rest of the sentence may wrap in a narrow pane
-HOOK_OPTIONS = ("Review hooks", "Trust all and continue", "Continue without trusting (hooks won't run)")
-_CLAUDE_NO_CMD_RE = re.compile(r"Do you want to (?:make this edit|create)\b", re.I)
-_GEMINI_CMD_RE = re.compile(r"Allow execution of:?\s*(.+?)\??$", re.I)
 _LIMIT_MENU_HEAD_RE = re.compile(
     r"^\s*(?:What (?:do you want|would you like) to do\??|How would you like to proceed\??|"
     r"Choose an option:?|Select an option:?|(?:Press )?Enter to confirm.*|Esc to cancel|"
@@ -410,24 +364,6 @@ def extract_last_user_reply(lines):
     return ""
 
 
-def clean_prompt_str(s):
-    """Sanitize untrusted terminal prompt text/cmd: strip ANSI/control chars, collapse whitespace, redact secrets."""
-    if s is None or isinstance(s, bool):
-        return ""
-    t = " ".join(_CTRL_RE.sub(" ", str(s)).split())
-    if not t:
-        return ""
-    import audit  # here: stdlib-only secret scrubber; keeps ade_common lightweight at import time
-    return audit.redact_secrets(t)
-
-
-def code_span(s):
-    """Wrap s in a CommonMark code span that backticks inside s cannot break out of."""
-    ticks = "`" * (max((len(m[0]) for m in re.finditer(r"`+", s)), default=0) + 1)
-    pad = " " if s.startswith("`") or s.endswith("`") else ""
-    return f"{ticks}{pad}{s}{pad}{ticks}"
-
-
 def format_prompt_text(asking):
     """Format a prompt_ask() dict into sanitized single-line text + safely fenced cmd; "" if absent or invalid."""
     if not isinstance(asking, dict):
@@ -443,25 +379,6 @@ def format_prompt_text(asking):
     if not text and not cmd:
         return ""
     return f"{text} {code_span(cmd)}".strip() if cmd else text
-
-
-def _prompt_rows(lines):
-    """Screen rows as prompt_ask reads them: plain, box sides stripped, blank and ─ rules gone; opencode's ┃ is its composer."""
-    out = []
-    for x in lines:
-        t = " ".join(_CTRL_RE.sub(" ", plain(str(x))).split())
-        if not t:
-            continue
-        if t == "┃" or (t.startswith("┃") and not t.endswith("┃")):
-            out.append("›")
-            continue
-        if t.startswith("|") and t.endswith("|") and len(t) >= 2:
-            t = t[1:-1].strip()
-        else:
-            t = _BOX_UNI_RE.sub("", t).strip()
-        if t and not re.fullmatch(r"[\s─━═\-–—╭╮╰╯]+", t):
-            out.append(t)
-    return out[-60:]
 
 
 def _prompt_match_text(agent, kind, rx, row):
@@ -524,46 +441,13 @@ def _trust_menu_row(row, lines):
     return bool(_UNNUM_TRUST_OPT_RE.match(row) and (ask := prompt_ask(lines)) and ask.get("kind") == "trust")
 
 
-def _menu_restarts(rows, start, end):
-    """True when rows[start:end + 1] starts a second numbered list (option number repeats or drops)."""
-    prev = 0
-    for x in rows[start:end + 1]:
-        if m := OPTION_RE.match(x):
-            n = int(m[1])
-            if n <= prev:
-                return True
-            prev = n
-    return False
-
-
-def _hook_menu(rows, start):
-    """Numbered hook choices, joining only continuation rows that complete a known choice."""
-    numbered = []
-    for i in range(start, len(rows)):
-        if not (m := OPTION_RE.match(rows[i])):
-            continue
-        number, label = int(m[1]), m[2].strip()
-        expected = HOOK_OPTIONS[number - 1] if 1 <= number <= len(HOOK_OPTIONS) else ""
-        j = i + 1
-        while expected.startswith(label) and label != expected and j < len(rows) and not OPTION_RE.match(rows[j]):
-            joined = next((candidate for candidate in (f"{label} {rows[j]}", f"{label}{rows[j]}")
-                           if expected.startswith(candidate)), "")
-            if not joined:
-                break
-            label, j = joined, j + 1
-        numbered.append((number, label))
-    return numbered
-
-
 def _prompt_cmd(rows, top, i, last, agent, kind="", text=""):
     """The command the prompt at rows[i] (its dialog from rows[top]) asks to run: in the dialog before its first option
-    (codex `$ …`, the row after agy's header), else the row after the header above it (Claude's `Bash command`, past its
-    description and ╌ rule; agy's `Command`), stopping at older options or output."""
+    (codex `$ …`, the row after agy's header), else delegated to the harness adapter's header extractor."""
     if kind in _NO_CMD_KINDS or (agent == "claude" and _CLAUDE_NO_CMD_RE.search(text)):
         return ""
     if agent == "gemini":
-        m = _GEMINI_CMD_RE.search(text)
-        return m[1].strip() if m else ""
+        return harnesses.get_adapter(agent).extract_prompt_cmd(rows, top, i, last, kind, text)
     first_opt = next((j for j in range(top, last + 1) if OPTION_RE.match(rows[j])), last)
     for j in range(top, first_opt):
         if m := CMD_RE.match(rows[j]):
@@ -572,60 +456,7 @@ def _prompt_cmd(rows, top, i, last, agent, kind="", text=""):
         for j in range(top, first_opt):
             if CMD_HEAD_RE.match(rows[j]) and j + 1 < first_opt and not any(rx.search(rows[j + 1]) for _, _, rx in PROMPT_RES):
                 return rows[j + 1].strip()
-    head = {"claude": r"\s*Bash command\s*", "agy": r"\s*(?:Command|Requesting permission for:?)\s*"}.get(agent)
-    if not head:
-        return ""
-    for j in range(i - 1, max(-1, i - 35), -1):
-        if OPTION_RE.match(rows[j]) or OUTPUT_RE.match(rows[j]):
-            return ""  # an older dialog's options, or output: its command isn't this one's
-        if re.fullmatch(head, rows[j], re.I):
-            k = next((k + 1 for k in range(j + 1, min(j + 4, i)) if RULE_RE.fullmatch(rows[k])), j + 1)
-            return rows[k].strip() if k < i else ""
-    return ""
-
-
-AGY_HEAD_RE = re.compile(r"Question (\d+)/(\d+):(?: (\S.*))?")
-AGY_OPTION_RE = re.compile(r"([> ]) (\d+)\.(?: \[([ x])\])?(?: (.*))?")
-AGY_FOOT_RE = re.compile(r"\s+(?:↑/↓ Nav|enter Submit)")  # cut short by a narrow pane; its permission prompts' starts the same
-
-
-def agy_question(lines):
-    """Antigravity's ask_question picker, when it's the last thing on screen, else None:
-    {index, total, question, options: [(digit, label)], checked: digits or None when only one can be picked, write: the digit
-    of Write-in, the last row only this picker has, cursor: the highlighted digit, writing: the Write-in box is open, typed:
-    the text in it}. Its rows wrap to the left edge, and a pane too short for it scrolls its question off (question "")."""
-    rows = [t for x in lines if (t := plain(str(x)).rstrip())]
-    feet = [i for i, x in enumerate(rows) if AGY_FOOT_RE.match(x)]
-    foot = feet[-1] if feet else -1
-    if foot < 0 or len(rows) - 1 - foot > PROMPT_TAIL or any(x.lstrip()[0] in "❯›>─●" for x in rows[foot + 1:]):
-        return None  # back at its composer, or at work
-    old = feet[-2] if len(feet) > 1 else -1  # an earlier picker's footer: what's above it isn't this one's
-    head = max((i for i in range(old + 1, foot) if AGY_HEAD_RE.fullmatch(rows[i])), default=-1)
-    start = max(old, head) + 1
-    box = next((i for i in range(start, foot) if rows[i].strip() == "Your answer:"), None)
-    m = AGY_HEAD_RE.fullmatch(rows[head]) if head >= 0 else None
-    body = rows[start:foot if box is None else box]
-    first = max((i for i, x in enumerate(body) if (o := AGY_OPTION_RE.fullmatch(x)) and o[2] == "1"), default=0)  # the question may hold a list too
-    question = " ".join([m[3] or "", *map(str.strip, body[:first])]).strip() if m else ""
-    opts: list[tuple[str, str]] = []
-    marks: list[str | None] = []
-    cursor: list[str] = []
-    for x in body[first:]:
-        o = AGY_OPTION_RE.fullmatch(x)
-        if o and opts and int(o[2]) != int(opts[-1][0]) + 1:
-            opts, marks, cursor = [], [], []  # option 1 scrolled off: a list in the reply above it
-        if o:
-            opts.append((o[2], o[4] or ""))
-            marks.append(o[3])
-            cursor += [o[2]] if o[1] == ">" else []
-        elif opts:
-            opts[-1] = (opts[-1][0], f"{opts[-1][1]} {x.strip()}".strip())
-    if len(cursor) != 1 or not re.fullmatch(r"Write-in(?:\.{3}|…)", opts[-1][1]):
-        return None
-    write = opts.pop()[0]
-    return {"index": int(m[1]) if m else 0, "total": int(m[2]) if m else 0, "question": question, "options": opts, "write": write,
-            "checked": {k for (k, _), c in zip(opts, marks, strict=False) if c == "x"} if opts and all(marks[:-1]) else None,
-            "cursor": cursor[0], "writing": box is not None, "typed": "" if box is None else " ".join(x.strip() for x in rows[box + 1:foot])}
+    return harnesses.get_adapter(agent).extract_prompt_cmd(rows, top, i, last, kind, text)
 
 
 def prompt_ask(lines):
@@ -671,35 +502,8 @@ def prompt_ask(lines):
     return {"agent": agent, "kind": kind, "text": text, "cmd": cmd}
 
 
-TABS_RE = re.compile(r"^\s*←.*(?:☐|☒)")  # Claude Code's picker for several questions: "←  ☒ Repo  ☐ Mechanism  ✔ Submit  →"
 TURN_TAIL = 256 << 10  # bytes of a Claude transcript read for its turn's end: a pending question and the last reply sit there
 _TURNS: dict = {}  # (transcript, mtime, size) -> claude_scan's answer: one read per transcript change, however many panes ask
-
-
-def claude_scan(lines):
-    """(the unanswered AskUserQuestion tool_use block or None, the last reply's text) in Claude transcript lines (JSON).
-    A prompt you typed after the reply starts a new turn: its text is no reply to show."""
-    pend, said = None, ""
-    for line in lines:
-        try:
-            d = json.loads(line)
-            content = (d.get("message") or {}).get("content") if isinstance(d, dict) else None
-        except (ValueError, AttributeError):
-            continue
-        if content is None:
-            continue
-        if d.get("type") == "user" and not d.get("isMeta") and (isinstance(content, str) or any(isinstance(b, dict) and b.get("type") == "text" for b in content or [])):
-            said = ""
-        for b in content if isinstance(content, list) else []:
-            if not isinstance(b, dict):
-                continue
-            if b.get("type") == "tool_use" and b.get("name") == "AskUserQuestion":
-                pend = b
-            elif b.get("type") == "tool_result" and pend and b.get("tool_use_id") == pend.get("id"):
-                pend = None
-            elif b.get("type") == "text" and d.get("type") == "assistant" and str(b.get("text") or "").strip():
-                said = str(b["text"]).strip()
-    return pend, said
 
 
 def claude_projects():
@@ -741,48 +545,6 @@ def claude_turn(path, since_ms=None, login=None):
         return _scan_turn_file(f, st, "claude", claude_scan)
     except (OSError, ValueError):  # no transcript (max of nothing), or it went away
         return None, ""
-
-
-def agy_scan(lines):
-    """The last assistant reply in Antigravity transcript.jsonl lines. A USER_INPUT resets it for the new turn."""
-    said = ""
-    for line in lines:
-        try:
-            d = json.loads(line)
-        except ValueError:
-            continue
-        if not isinstance(d, dict):
-            continue
-        kind = d.get("type")
-        if kind == "USER_INPUT":
-            said = ""
-        elif kind == "PLANNER_RESPONSE" and (text := str(d.get("content") or "").strip()):
-            said = text
-    return said
-
-
-def codex_scan(lines):
-    """The last assistant reply in Codex rollout JSONL lines. A user turn resets it so an earlier reply is never reused."""
-    said = ""
-    for line in lines:
-        try:
-            d = json.loads(line)
-            p = (d.get("payload") or {}) if isinstance(d, dict) else {}
-        except (ValueError, AttributeError):
-            continue
-        if not isinstance(p, dict):
-            continue
-        ptype = p.get("type")
-        if ptype == "user_message":
-            said = ""
-        elif ptype == "agent_message" and (msg := str(p.get("message") or "").strip()):
-            said = msg
-        elif ptype == "message" and p.get("role") in ("user", "assistant"):
-            parts = [t for b in (p.get("content") or []) if isinstance(b, dict)
-                     and (t := str(b.get("text") or "").strip()) and not t.startswith("<")]
-            if parts:
-                said = "" if p["role"] == "user" else "\n\n".join(parts)
-    return said
 
 
 def _agy_turn_by_sid(root, session_id, since_ms):
@@ -900,17 +662,6 @@ def said_hash(said):
     return hashlib.sha1(s.encode()).hexdigest()[:12] if s else ""
 
 
-def on_screen(questions, tail):
-    """Whether these (transcript) questions are the picker on screen: its tab bar, or one question's own words, show.
-    A stale question from a session that died waiting must never stand in for a permission prompt."""
-    if not questions:
-        return False
-    if any(TABS_RE.match(str(x)) for x in tail):
-        return True
-    screen = "".join("".join(str(x).lstrip("│ ") for x in tail).split())  # without spaces: a row can break at a hyphen
-    return any((w := "".join(" ".join(str(q.get("question") or "").split())[:40].split())) and w in screen for q in questions if isinstance(q, dict))
-
-
 def claude_ask(path, tail, login=None):
     """`asking` for the AskUserQuestion picker a Claude pane in path shows, from its transcript; None when the transcript's
     pending question isn't the one on screen. ponytail: per-worktree transcript, so two Claude panes in one worktree share
@@ -921,9 +672,6 @@ def claude_ask(path, tail, login=None):
     first = clean_prompt_str(str((qs[0] if isinstance(qs[0], dict) else {}).get("question") or ""))[:200]
     more = f" (+{len(qs) - 1} more)" if len(qs) > 1 else ""
     return {"agent": "claude", "kind": "question", "text": first + more, "cmd": ""} if first else None
-
-
-FOOTER_MAX = 6  # rows a harness draws under its input box's bottom rule (Claude: a status line, its mode line)
 
 
 def footer_start(rows):
@@ -943,10 +691,6 @@ def footer_start(rows):
     return rule + 1
 
 
-CLAUDE_SPIN_RE = re.compile(r"^[·✢✳✶✻✽*]\s\S.*…\s*\(\d+[hms]\b")  # its status text may hold a ( before the …
-TRAY_RE = re.compile(r"^[●◯]\s+(?:\[\d{2}:\d{2}:\d{2}\]|Agent\s*\(|\d+\s+(?:background\s+)?(?:tasks?|subagents?|agents?)\b)")  # agy's background-task / subagent row: under its spinner or divider, not its output
-
-
 def spinner_above(lines):
     """A running turn's spinner above the input box: scanning up to the agent's last output row (⏺ ● • ✦ at the left
     edge), a row BUSY_RE matches at the left edge (Claude's ✻ …, Codex's • Working …), or a braille spinner at any indent.
@@ -963,16 +707,6 @@ def spinner_above(lines):
         if x[:1] in "•✦":  # Codex's and Gemini's output, which may also be how their spinner row starts
             return False
     return False
-
-
-def _empty_prompt(x):
-    t = x.strip()
-    if t in ("┃", "│", "|"):
-        return True
-    if t[:1] in "❯›>" and (not t[1:].strip() or PLACEHOLDER_RE.match(t[1:].strip())):
-        return True
-    inner = BOX_RE.sub("", t).strip() if BOX_RE.search(t) else ""
-    return bool(inner.startswith(">") and (not inner[1:].strip() or PLACEHOLDER_RE.match(inner[1:].strip())))
 
 
 def _state_result(label, p, ask=None):
@@ -1087,42 +821,6 @@ def _find_ask(nonblank, passive, ask):
                 and all(passive(x) for x in nonblank[i + 3:])):
             ask = max(ask, i)
     return ask
-
-
-def _cells(text):
-    return sum(2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in text)
-
-
-def pane_width(rows):
-    """The widest row, which is the pane's width when one fills it (a wrapped row does, so does Codex's box). ponytail: one
-    less when a space was cut off the end of every full row, so a joined line can miss that space."""
-    return max((_cells(x) for x in rows), default=0)
-
-
-def wrapped_rest(prev, row, width):
-    """What row adds when the pane split prev's line into it (a space cut off at the edge comes back), else ""."""
-    if not row.strip() or re.match(r"^\s*[•◦›❯└─]", row) or _cells(prev) < width - 1:
-        return ""
-    return row if _cells(prev) >= width else " " + row
-
-
-# Codex's timer row without its spaces: a pane narrower than the row wraps it anywhere, dropping a space at the edge.
-CODEX_TIMER_RE = re.compile(r"[◦•][^()]{1,80}\((?:\d+[hms])+•esctointerrupt\)(?:·\d+backgroundterminals?running(?:·/pstoview)?(?:·/stoptoclose)?)?")
-CODEX_WAIT_RE = re.compile(r"^[◦•] Waiting for background terminal \(\d+[hms]\b.*esc to interrupt\)")
-WRAPPED_MAX = 6  # rows one wrapped timer or command may take
-
-
-def _join_codex_timer(rows):
-    """The last Codex timer on one row again when the pane wrapped it. Only its own text joins: any other row stays."""
-    i = next((i for i in range(len(rows) - 1, -1, -1) if re.match(r"^[◦•] [^()]{1,80}\(\d", rows[i])), -1)
-    if i < 0:
-        return rows
-    for n in range(min(WRAPPED_MAX, len(rows) - i), 1, -1):
-        if CODEX_TIMER_RE.fullmatch("".join("".join(rows[i:i + n]).split())):
-            label, _, rest = "".join(rows[i:i + n]).partition("(")
-            clock = " ".join(re.findall(r"\d+[hms]", rest.partition("•")[0]))
-            return [*rows[:i], f"{label.rstrip()} ({clock} • esc to interrupt)", *rows[i + n:]]
-    return rows
 
 
 def _busy_tail_start(rows, busy, width):
@@ -1273,22 +971,6 @@ def bg_shells(lines, now_ms=None):
     now_ms = int(time.time() * 1000) if now_ms is None else now_ms
     key = rows[min(turn, max(0, top - 8)):top]  # the turn's own row too, however long a notice under it
     return now_ms - _shells_first_seen("\n".join(key), now_ms) < BG_SHELLS_MAX_H * 3_600_000
-
-
-def _agy_task_entries(foot):
-    """Join each `● [HH:MM:SS] ...` row in an agy footer with any wrapped continuation rows beneath it."""
-    entries: list[str] = []
-    active = False
-    for t in foot:
-        if TRAY_RE.match(t):
-            entries.append(t)
-            active = True
-        elif active and not (STATUS_BAR_RE.match(t) or TIP_RE.match(t) or t.lower() == "? for shortcuts"
-                             or re.fullmatch(r"[─━═╭╮╰╯]{3,}", re.sub(r"\s", "", t))):
-            entries[-1] = f"{entries[-1]} {t}"
-        else:
-            active = False
-    return entries
 
 
 def agy_bg_tasks(lines, now_ms=None):

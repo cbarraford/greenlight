@@ -47,6 +47,7 @@ import diag
 import harness_limits
 import subscriptions
 import worktree_trust
+from _gl import harnesses_gen
 from greenlight import CONFIG, DEFAULT_AGENTS
 from harness_limits import (
     LIMIT_COOLDOWN as LIMIT_COOLDOWN,
@@ -88,20 +89,12 @@ from worktree_trust import (
 _emit_fallback = emit_fallback
 # safe/bypass: permission args. system: has a system-prompt flag (else it rides in the first message).
 H: dict[str, dict[str, Any]] = {
-    "claude": {"safe": ["--permission-mode", "acceptEdits"], "bypass": ["--permission-mode", "bypassPermissions"], "system": True},
-    "codex": {"safe": ["-c", "sandbox_mode=workspace-write"], "bypass": ["--dangerously-bypass-approvals-and-sandbox"], "system": False},
-    "opencode": {"safe": [], "bypass": ["--auto"], "system": False},
-    "pi": {"safe": None, "bypass": [], "system": True},
-    # Gemini CLI: headless when stdin isn't a TTY (the text rides on stdin); no system-prompt or effort flag. Headless in a
-    # folder it doesn't trust it refuses to start, so both modes pass --skip-trust (trust loads the folder's .gemini
-    # settings; what the agent may do is still the approval mode). An interactive session drops it unless `trust()`
-    # gives it back (an own worktree, or bypass on): there Gemini asks, and the board shows the trust prompt.
-    "gemini": {"safe": ["--approval-mode", "auto_edit", "--skip-trust"], "bypass": ["--approval-mode", "yolo", "--skip-trust"], "system": False},
-    "agy": {"safe": ["--mode", "accept-edits"], "bypass": ["--dangerously-skip-permissions"], "system": False},
+    k: {"safe": list(v["safe"]) if v["safe"] is not None else None, "bypass": list(v["bypass"]), "system": v["system"]}
+    for k, v in harnesses_gen.HARNESS_SPECS.items()
 }
-HAIKU = "claude-haiku-5-5"  # the cheap default for background calls when Claude runs them
-EFFORT_SUFFIX = re.compile(r"-(low|medium|high|xhigh|max)$")  # agy bakes effort into its model ids
-ALIASES = {"antigravity": "agy", "claude-code": "claude", "claude code": "claude", "gemini-cli": "gemini"}  # ADE-specific agent identifiers -> greenlight's harness name
+HAIKU = harnesses_gen.DEFAULT_FAST_MODEL  # the cheap default for background calls when Claude runs them
+EFFORT_SUFFIX = re.compile(r"-(" + "|".join(s.lstrip("-") for s in harnesses_gen.EFFORT_SUFFIXES) + r")$")  # agy bakes effort into its model ids
+ALIASES = dict(harnesses_gen.ALIASES)  # ADE-specific agent identifiers -> greenlight's harness name
 SESSION_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")  # fullmatch: ASCII-only safe session/conversation ID token (matches Swift & JS)
 MODEL_RE = re.compile(r"[A-Za-z0-9][\w.:/-]{0,79}")  # fullmatch: a model id passed as --model/-m's value (never a flag)
 
@@ -133,11 +126,11 @@ def harness_of(model):
     head, sep, _ = model.partition(":")
     if sep and head in H:
         return head
-    if model.startswith(("gemini-", "gpt-oss-")):
+    if model.startswith(harnesses_gen.ROUTING_PREFIXES["agy"]):
         return "agy"
-    if model.startswith("claude-"):
+    if model.startswith(harnesses_gen.ROUTING_PREFIXES["claude"]):
         return "claude"
-    if model.startswith(("gpt-", "codex-")) or re.fullmatch(r"o\d[\w.-]*", model):
+    if model.startswith(harnesses_gen.ROUTING_PREFIXES["codex"]) or re.fullmatch(r"o\d[\w.-]*", model):
         return "codex"
     return None
 
@@ -194,24 +187,10 @@ def permissions(name):
 
 # Codex keeps declaring an exec function with every tool feature off. With code mode off and no filesystem it fails
 # closed, and answer() drops a run whose event stream shows any tool item. --ignore-user-config drops user MCP servers.
-_CODEX_TOOL_FEATURES = ("shell_tool", "unified_exec", "code_mode_host", "apps", "plugins", "remote_plugin", "browser_use",
-                        "browser_use_external", "in_app_browser", "computer_use", "image_generation", "view_image", "hooks",
-                        "goals", "defer_goal_tools", "multi_agent", "multi_agent_v2", "sleep_tool", "tool_suggest", "shell_snapshot",
-                        "skill_mcp_dependency_install", "workspace_dependencies", "in_app_local_automation")
+_CODEX_TOOL_FEATURES = harnesses_gen.CODEX_TOOL_FEATURES
 # Antigravity has no deny-everything rule ("*" and "*(*)" deny nothing): every tool it declares, by name. Its temp-dir
 # reads pass allowNonWorkspaceAccess, so read_file is denied too. answer() drops a run that took any tool step.
-_AGY_TOOLS = ("ask_custom_permission", "ask_permission", "ask_question", "browser_click_element", "browser_drag_pixel_to_pixel",
-              "browser_get_dom", "browser_get_network_request", "browser_input", "browser_list_network_requests",
-              "browser_mouse_down", "browser_mouse_up", "browser_move_mouse", "browser_press_key", "browser_refresh_page",
-              "browser_resize_window", "browser_scroll", "browser_scroll_dom", "browser_select_option", "browser_subagent",
-              "call_mcp_tool", "capture_browser_console_logs", "capture_browser_screenshot", "click_browser_pixel",
-              "command", "command_status", "define_subagent", "delete_knowledge", "edit_file", "execute_browser_javascript",
-              "find_by_name", "generate_image", "grep_search", "invoke_subagent", "list_browser_pages", "list_dir",
-              "list_permissions", "list_plugin_accounts", "list_resources", "manage_inbox", "manage_subagents", "manage_task",
-              "multi_replace_file_content", "notebook_edit", "notebook_execution", "open_browser_url", "read_browser_page",
-              "read_file", "read_resource", "read_url_content", "replace_file_content", "run_command", "run_workflow",
-              "schedule", "search_marketplace", "search_web", "sed_file", "send_command_input", "send_message", "view_file",
-              "wait", "wait_5_seconds", "write_file", "write_to_file")
+_AGY_TOOLS = harnesses_gen.AGY_TOOLS
 
 # Text generation permits no tools. Review permits only the supplied prompt (including the diff),
 # so use the same stronger restriction in a fresh directory. A read-only shell can still read
@@ -219,7 +198,7 @@ _AGY_TOOLS = ("ask_custom_permission", "ask_permission", "ask_question", "browse
 TEXT_CONTROLS: dict[str, list[str] | None] = {
     # Claude expands @file references before the model turn even with an empty tool list.
     "claude": ["--safe-mode", "--strict-mcp-config", "--disable-slash-commands", "--tools", "", "--no-session-persistence",
-               "--settings", json.dumps({"permissions": {"deny": ["Read", "Bash", "Write", "Edit"]}})],
+               "--settings", json.dumps({"permissions": {"deny": list(harnesses_gen.CLAUDE_DENY_TOOLS)}})],
     "codex": ["--ephemeral", "--ignore-user-config", "--ignore-rules", "--json", "-s", "read-only",
               "-c", 'approval_policy="never"', "-c", 'web_search="disabled"', "-c", 'default_permissions="none"',
               "-c", 'permissions.none.filesystem={":minimal"="none"}', *[a for f in _CODEX_TOOL_FEATURES for a in ("--disable", f)]],
@@ -401,8 +380,7 @@ def resume_cmd(name, sid, binary_override=None):
     return [b, "--resume", sid]
 
 
-CONTINUE = {"claude": ["--continue"], "codex": ["resume", "--last"], "opencode": ["--continue"], "gemini": ["--resume", "latest"],
-            "pi": ["--continue"], "agy": ["--continue"]}  # its last session in the folder it starts in: terminal.html's RESUME
+CONTINUE = {k: list(v) for k, v in harnesses_gen.CONTINUE_ARGS.items()}  # its last session in the folder it starts in: terminal.html's RESUME
 
 
 def revive(name, cwd, sid=None, launched=True):
@@ -414,7 +392,7 @@ def revive(name, cwd, sid=None, launched=True):
     return [base[0], *tail, *base[1:]] if tail[0] == "resume" else [*base, *tail]
 
 
-EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max", "ultra")
+EFFORTS = harnesses_gen.EFFORTS
 
 
 _CODEX_CACHE_LOCK = threading.Lock()
@@ -473,8 +451,7 @@ def codex_effort(model, effort):
     return below[-1] if below else known[0]
 
 
-CLAUDE_MODELS = [("claude-opus-5-5", "Opus 5.5"), ("claude-sonnet-5-5", "Sonnet 5.5"), ("claude-haiku-5-5", "Haiku 5.5"),
-                 ("claude-fable-5-2", "Fable 5.2"), ("claude-fable-5-1", "Fable 5.1")]
+CLAUDE_MODELS = list(harnesses_gen.CLAUDE_MODELS)
 
 
 def installed(name):

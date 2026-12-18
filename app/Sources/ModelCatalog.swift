@@ -9,15 +9,9 @@ enum ModelDiscovery {
     }
 }
 
-let models = [("Opus 5.5", "claude-opus-5-5"), ("Sonnet 5.5", "claude-sonnet-5-5"), ("Haiku 5.5", "claude-haiku-5-5"),
-              ("Fable 5.1", "claude-fable-5-1"),
-              ("Gemini 4 Neon · Low", "gemini-4-neon-low"), ("Gemini 4 Neon · Medium", "gemini-4-neon-medium"),
-              ("Gemini 4 Neon · High", "gemini-4-neon-high"), ("Gemini 4 Neon · Extra high", "gemini-4-neon-xhigh"),
-              ("Gemini 4 Argon · Medium", "gemini-4-argon-medium"), ("Gemini 4 Hydrogen · Medium", "gemini-4-hydrogen-medium"),
-              ("Gemini 3.8 Flash · Medium", "gemini-3.8-flash-medium"),
-              ("Claude default", "claude"), ("Codex", "codex"), ("Antigravity", "agy"), ("OpenCode", "opencode"), ("Pi", "pi"), ("Gemini CLI", "gemini")]
-let knownHarnesses: Set<String> = ["claude", "codex", "agy", "opencode", "pi", "gemini"]
-let effortSuffixes = ["-low", "-medium", "-high", "-xhigh", "-max"]
+let models = HarnessesGen.bundledModels
+let knownHarnesses: Set<String> = HarnessesGen.knownHarnesses
+let effortSuffixes = HarnessesGen.effortSuffixes
 /// Which harness runs `model` (mirrors `harness.harness_of`): claude-*, gpt-*/codex-*/o<N>, gemini-*/gpt-oss-*, <harness>:<model>, or a harness name.
 func harnessOf(_ model: String) -> String {
     if knownHarnesses.contains(model) { return model }
@@ -56,23 +50,9 @@ func localHarnessBin(_ name: String) -> String {
     return candidates.first { FileManager.default.isExecutableFile(atPath: $0) } ?? "\(NSHomeDirectory())/.local/bin/\(name)"
 }
 // The tool-free controls harness.TEXT_CONTROLS gives each writer: the desktop helpers send untrusted text (terminal output)
-// too. tests/test_harness.py checks these lists against the Python ones.
-let codexToolFeatures = ["shell_tool", "unified_exec", "code_mode_host", "apps", "plugins", "remote_plugin", "browser_use",
-                         "browser_use_external", "in_app_browser", "computer_use", "image_generation", "view_image", "hooks",
-                         "goals", "defer_goal_tools", "multi_agent", "multi_agent_v2", "sleep_tool", "tool_suggest", "shell_snapshot",
-                         "skill_mcp_dependency_install", "workspace_dependencies", "in_app_local_automation"]
-let agyTools = ["ask_custom_permission", "ask_permission", "ask_question", "browser_click_element", "browser_drag_pixel_to_pixel",
-                "browser_get_dom", "browser_get_network_request", "browser_input", "browser_list_network_requests",
-                "browser_mouse_down", "browser_mouse_up", "browser_move_mouse", "browser_press_key", "browser_refresh_page",
-                "browser_resize_window", "browser_scroll", "browser_scroll_dom", "browser_select_option", "browser_subagent",
-                "call_mcp_tool", "capture_browser_console_logs", "capture_browser_screenshot", "click_browser_pixel",
-                "command", "command_status", "define_subagent", "delete_knowledge", "edit_file", "execute_browser_javascript",
-                "find_by_name", "generate_image", "grep_search", "invoke_subagent", "list_browser_pages", "list_dir",
-                "list_permissions", "list_plugin_accounts", "list_resources", "manage_inbox", "manage_subagents", "manage_task",
-                "multi_replace_file_content", "notebook_edit", "notebook_execution", "open_browser_url", "read_browser_page",
-                "read_file", "read_resource", "read_url_content", "replace_file_content", "run_command", "run_workflow",
-                "schedule", "search_marketplace", "search_web", "sed_file", "send_command_input", "send_message", "view_file",
-                "wait", "wait_5_seconds", "write_file", "write_to_file"]
+// too. tests/test_harness.py checks these lists against the Python ones (both generated from contracts/harnesses.json).
+let codexToolFeatures = HarnessesGen.codexToolFeatures
+let agyTools = HarnessesGen.agyTools
 func toollessControls(_ harness: String) -> [String] {
     switch harness {
     case "codex":
@@ -216,7 +196,7 @@ func savedModel(_ key: String, fallback: String) -> String {
     let stored = ud.string(forKey: key) ?? fallback
     return stored == "gemini-4-neon" ? "gemini-4-neon-medium" : stored
 }
-let efforts = ["low", "medium", "high", "xhigh", "max"]
+let efforts = HarnessesGen.efforts
 func effortName(_ e: String) -> String { e == "xhigh" ? "Extra high" : e.capitalized }  // display only; the stored value stays
 let effortNotes: [String: String] = [
     "low": "Fastest replies, least reasoning.",
@@ -225,7 +205,7 @@ let effortNotes: [String: String] = [
     "xhigh": "Extended reasoning for hard problems; noticeably slower.",
     "max": "The most reasoning; the slowest replies.",
 ]
-let writerHarnesses: Set<String> = ["claude", "codex", "agy"]
+let writerHarnesses: Set<String> = HarnessesGen.writerHarnesses
 
 /// Model manufacturer / provider buckets for the reusable Settings model selector.
 enum ModelManufacturer: String, CaseIterable, Equatable, Hashable, Sendable {
@@ -508,29 +488,16 @@ struct ModelFallback: Codable, Equatable, Hashable, Sendable, Identifiable {
     var effort: String
 }
 
-let harnessFallbackOrder = ["claude", "agy", "codex", "gemini", "opencode", "pi"]
+let harnessFallbackOrder = HarnessesGen.fallbackOrder
 
 /// Human-readable name for a harness/account provider.
 func harnessDisplayName(_ harness: String) -> String {
-    switch harness {
-    case "claude": return "Claude Code"
-    case "codex": return "Codex"
-    case "agy": return "Antigravity"
-    case "gemini": return "Gemini CLI"
-    case "opencode": return "OpenCode"
-    case "pi": return "Pi"
-    default: return harness.capitalized
-    }
+    HarnessesGen.displayName(harness)
 }
 
 /// DS icon name for a harness/account provider (every name exists in `brand/icons`).
 func harnessIcon(_ harness: String) -> String {
-    switch harness {
-    case "claude": return "claude"
-    case "codex": return "openai"
-    case "agy", "gemini": return "agy"
-    default: return "terminal"
-    }
+    HarnessesGen.mark(harness)
 }
 
 /// Configured harnesses present in `rawOptions` passing `keep`, in canonical fallback order.

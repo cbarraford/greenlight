@@ -50,6 +50,13 @@ BLOCKS: tuple[BlockSpec, ...] = (
         ("app/dashboard.html", "app/terminal.html"),
         after_marker="</script><!-- /ds-icons -->",
     ),
+    BlockSpec(
+        "harnesses-gen",
+        "app/web/shared/harnesses_gen.js",
+        "script",
+        ("app/dashboard.html", "app/terminal.html"),
+        after_marker="</script><!-- /ds-diff -->",
+    ),
     BlockSpec("usage-meters", "app/web/shared/usage_meters.css", "css", ("app/dashboard.html", "app/terminal.html")),
     BlockSpec("dom-shared", "app/web/shared/dom.js", "js", ("app/dashboard.html", "app/terminal.html")),
     BlockSpec("format-shared", "app/web/shared/format.js", "js", ("app/dashboard.html", "app/terminal.html")),
