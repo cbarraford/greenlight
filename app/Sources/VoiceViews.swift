@@ -215,7 +215,12 @@ extension Looked {
 struct Activity: View {
     @ObservedObject var c: Core
     @ObservedObject var r: Run
+    @ObservedObject var clock: Core.RunClock
     let fg: Color, dim: Color, accent: Color, size: CGFloat
+    init(c: Core, r: Run, fg: Color, dim: Color, accent: Color, size: CGFloat) {
+        self.c = c; self.r = r; _clock = ObservedObject(wrappedValue: c.runClock)
+        self.fg = fg; self.dim = dim; self.accent = accent; self.size = size
+    }
     var body: some View {
         let t = max(0, c.now.timeIntervalSince(r.start)), cur = r.steps.last.flatMap { $0.ok == nil ? $0 : nil }
         let w = r.stopping ? "Stopping…" : c.voice.waitWord.hasSuffix("…") ? c.voice.waitWord : c.voice.waitWord + "…"

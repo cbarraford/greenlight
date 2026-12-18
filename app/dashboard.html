@@ -7294,7 +7294,15 @@ addEventListener("pointermove", e => {
 }, {passive: true});
 const hexOn = n => document.querySelector(`.cell[data-dock="${CSS.escape(n)}"],.fp[data-dock="${CSS.escape(n)}"]`);  // a workspace's hex in the hive or a fan
 function dropGone(){  // a refresh without a workspace (merged, cleaned up): it leaves the selection, here and in the app
-  const live = ui.rawPuckMap, gone = [...ui.picked].filter(n => !live.has(n));
+  const live = ui.rawPuckMap;
+  if (live.size) {
+    for (const bag of [ui.ask, ui.sug, ui.ansd]) {
+      if (!bag) continue;
+      for (const k of Object.keys(bag)) if (!live.has(k)) delete bag[k];
+    }
+    while (reviews.size > 40) reviews.delete(reviews.keys().next().value);
+  }
+  const gone = [...ui.picked].filter(n => !live.has(n));
   if (!gone.length) return;
   ui.picked = new Set([...ui.picked].filter(n => live.has(n)));
   post({cmd: "unpick", gone});  // the app forgets just these (not a pick Chief made since), or a reload would light them again

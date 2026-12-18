@@ -201,6 +201,8 @@ struct FeedTail: View {
 struct RunCard: View, Looked {
     @ObservedObject var r: Run
     @ObservedObject var c: Core
+    @ObservedObject var clock: Core.RunClock
+    init(r: Run, c: Core) { self.r = r; self.c = c; _clock = ObservedObject(wrappedValue: c.runClock) }
     var body: some View {
         VStack(alignment: .leading, spacing: DS.Space.s8) {
             label

@@ -492,16 +492,34 @@ final class Core: ObservableObject {
 
     /// Providers currently flagged at 100% in usage.py's snapshot or cooling down after a local limit error (for desktop helpers).
     @Published var usageSnapshot: [[String: Any]]?  // published: Settings' Subscriptions box lists each login's usage from it and redraws as it arrives
+    private var usageSnapshotSig = ""
     var localLimitUntil = [String: Date]()
-    func updateUsageCaps(_ usage: [[String: Any]]?) { usageSnapshot = usage }
+    func updateUsageCaps(_ usage: [[String: Any]]?) {
+        let sig: String
+        if let usage, JSONSerialization.isValidJSONObject(usage),
+           let data = try? JSONSerialization.data(withJSONObject: usage, options: [.sortedKeys]),
+           let s = String(data: data, encoding: .utf8) {
+            sig = s
+        } else {
+            sig = usage == nil ? "nil" : UUID().uuidString
+        }
+        guard sig != usageSnapshotSig else { return }
+        usageSnapshotSig = sig
+        usageSnapshot = usage
+    }
     /// Live host resource readings keyed by host name (`"local"` or SSH host), from dash.py / term_bridge.py.
     @Published var hostMetrics: [String: HostMetricsSnapshot] = [:]
     func updateHostMetrics(_ raw: Any?, defaultHost: String = host) {
         let parsed = parseHostMetricsMap(raw, defaultHost: defaultHost)
         guard !parsed.isEmpty else { return }
         var next = hostMetrics
-        for (k, v) in parsed { next[k] = v }
-        if next != hostMetrics { hostMetrics = next }
+        var changed = false
+        for (k, v) in parsed {
+            if let old = next[k], old.sameReadings(as: v) { continue }
+            next[k] = v
+            changed = true
+        }
+        if changed { hostMetrics = next }
     }
     func isLocallyCapped(_ harness: String, model: String? = nil, now: Date = Date()) -> Bool {
         if let until = localLimitUntil[harness], until > now { return true }
@@ -602,7 +620,10 @@ final class Core: ObservableObject {
     var serverConnected = false
     func syncConnected() { connected = isLocalHost(chatHost) || serverConnected }
     @Published var unread = 0
-    @Published var now = Date()
+    /// Isolated 1 Hz clock observed only by `RunCard` and `Activity` so ticking elapsed time never invalidates `ChatView`.
+    final class RunClock: ObservableObject { @Published var now = Date() }
+    let runClock = RunClock()
+    var now: Date { get { runClock.now } set { runClock.now = newValue } }
     @Published var name = ud.string(forKey: "name") ?? "Greenlight" { didSet { ud.set(name, forKey: "name"); chromeLook.name = name } }
     @Published var editingName = false
     @Published var hint = ""  // hover text for the footer buttons; native tooltips are slow
