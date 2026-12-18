@@ -83,6 +83,67 @@ def test_build_and_evaluate_row_predicates() -> None:
     why, _ = ping_validity.evaluate(pred, rec, by_key={row["id"]: resolved_row}, scan_started=1001)
     assert "threads resolved" in why
 
+    # Clears when asking_kind disappears
+    no_ask_row = dict(row, agent={"asking": {}})
+    why, _ = ping_validity.evaluate(pred, rec, by_key={row["id"]: no_ask_row}, scan_started=1001)
+    assert "trust prompt cleared" in why
+
+    # Clears when workspace finishes (owner == "done")
+    done_row = dict(row, next={"owner": "done", "step": "done", "action": "done"})
+    why, token = ping_validity.evaluate(pred, rec, by_key={row["id"]: done_row}, scan_started=1001)
+    assert why == "workspace finished" and token == "done"
+
+    # Clears when local workspace directory is removed
+    ws_dir.rmdir()
+    why, _ = ping_validity.evaluate(pred, rec, by_key={}, scan_started=1001)
+    assert why == "workspace removed"
+
+    # Empty/invalid predicate fails open
+    assert ping_validity.evaluate({}, rec, by_key={}) == ("", "")
+    assert ping_validity.build_for_row(None) == {}
+
+
+def test_evaluate_prefix_row_and_playbook_and_fast_paths() -> None:
+    d = _reset_state()
+    repo = d / "pb-repo"
+    repo.mkdir()
+    (repo / ".greenlight.json").write_text(json.dumps({"setup": "echo 1"}), encoding="utf-8")
+    snap1 = trust.snapshot(str(repo))
+    # Untrusted and unchanged -> still valid
+    assert ping_validity.evaluate({"playbook_repo": snap1["repo"], "playbook_sha": snap1["sha"]}, {"ts": 100}, by_key={}) == ("", "")
+    # Playbook changed -> resolves
+    (repo / ".greenlight.json").write_text(json.dumps({"setup": "echo 2"}), encoding="utf-8")
+    why, token = ping_validity.evaluate({"playbook_repo": snap1["repo"], "playbook_sha": snap1["sha"]}, {"ts": 100}, by_key={})
+    assert why == "playbook changed" and token == "trust_gone"
+    # Playbook approved -> resolves
+    snap2 = trust.snapshot(str(repo))
+    trust.allow(str(repo))
+    why, token = ping_validity.evaluate({"playbook_repo": snap2["repo"], "playbook_sha": snap2["sha"]}, {"ts": 100}, by_key={})
+    assert why == "playbook approved" and token == "trust_gone"
+
+    # evaluate_prefix_row: done, head moved, uncertain
+    row_done = {"id": "r::1", "name": "w1", "next": {"owner": "done"}, "mr": {"state": "opened", "sha": "bbb"}}
+    assert ping_validity.evaluate_prefix_row("@watchdog:r::1", {}, row_done) == ("workspace finished", "done")
+    row_moved = {"id": "r::1", "name": "w1", "next": {"owner": "me"}, "mr": {"state": "opened", "sha": "bbbb22223333"}}
+    why, token = ping_validity.evaluate_prefix_row("@rereview:r::1", {"sha": "aaaa11112222"}, row_moved)
+    assert "head moved" in why and token == "head_moved"
+    assert ping_validity.evaluate_prefix_row("@drift:r::1", {}, dict(row_done, _stale_forge=True)) == ("", "")
+
+    # reconcile_workspace_fast: working=True, trust_cleared, keyless
+    ws = d / "ws-work"
+    ws.mkdir()
+    wid = f"repo::{ws}"
+    greenlight.pinged({f"@watchdog:{wid}": 100, f"@trust:{wid}": 100})
+    decisions.asked("stalled", "ping", f"@watchdog:{wid}", [wid], "agent-stalled", extra={"worktree_id": wid})
+    decisions.asked("trust?", "ping", f"@trust:{wid}", [wid], "trust-prompt", extra={"worktree_id": wid})
+    keyless_id = decisions.asked("freeform", "ping", None, [wid], "other", extra={"worktree_id": wid})
+    assert keyless_id
+    cleared = ping_validity.reconcile_workspace_fast(str(ws), working=True, reason="trust_cleared")
+    assert cleared >= 2
+    assert f"@watchdog:{wid}" not in greenlight.pinged()
+    assert f"@trust:{wid}" not in greenlight.pinged()
+    assert ping_validity.local_head_sha(str(d / "does-not-exist")) == ""
+
 
 def test_evaluate_automation_and_trust_allow_resolves() -> None:
     d = _reset_state()

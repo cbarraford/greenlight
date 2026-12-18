@@ -647,11 +647,12 @@ final class Core: ObservableObject {
     }
     @Published var inboxOpen = false {
         didSet {
-            if !inboxOpen { inboxConfirm = false; inboxShowAll = false }
+            if !inboxOpen { inboxConfirm = false; inboxShowAll = false; inboxShowAutoCleared = false }
             else if !oldValue, let q = inboxFocus { recordPingOpen(q, via: "inbox") }
         }
     }
     @Published var inboxShowAll = false  // when true, the main Inbox temporarily reveals waiting questions from other projects (#664)
+    @Published var inboxShowAutoCleared = false  // when true, expands the recently auto-cleared list with Reopen actions
     @Published var inboxPick: UUID? {  // the inbox's open row (inboxFocus), ↑↓ to move
         didSet {
             if inboxOpen, let q = inboxFocus { recordPingOpen(q, via: "inbox") }
@@ -2360,10 +2361,11 @@ final class Core: ObservableObject {
             if replyingTo == questions[i].id { replyingTo = nil }
             fresh = false
         }
-        if !supersededBanners.isEmpty { retractBanners(supersededBanners) }
+        let nid = (sameHost(h, host) ? "" : hostNorm(h) + ":") + (key ?? "question:\(text)")  // one banner per host's key
+        let staleSuperseded = supersededBanners.filter { $0 != nid }
+        if !staleSuperseded.isEmpty { retractBanners(staleSuperseded) }
         var q = Question(text: text, options: options, ping: true, ts: (j["ts"] as? Double).map { Date(timeIntervalSince1970: $0) } ?? Date(), key: key,
                          ws: ws?.isEmpty == false ? ws : nil, delivery: delivery, kind: pk)
-        let nid = (sameHost(h, host) ? "" : hostNorm(h) + ":") + (key ?? "question:\(text)")  // one banner per host's key
         q.record = recId
         q.deadline = deadline
         q.host = h  // the reply goes to the host that asked; a ping saved before this field answers on `host` (answer())
