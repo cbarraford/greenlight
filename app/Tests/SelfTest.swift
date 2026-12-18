@@ -125,6 +125,7 @@ func unitTest() {
         ("voice-engine", { runVoiceEngineUnitTests(check: check) }),
         ("gemini", { runGeminiUnitTests(check: check) }),
         ("settings-accessibility", { runSettingsChoiceAccessibilityTest(check: check) }),
+        ("self-clearing-notifications", { runSelfClearingNotificationUnitTests(check: check) }),
     ]
     let plan = selectUnitTestSuites(suites, filter: filter)
     filterChecks = plan.filterChecks

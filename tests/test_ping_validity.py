@@ -1,4 +1,4 @@
-"""Tests for self-clearing notification predicates, leak fixes, fast invalidation, and LLM re-verification."""
+"""Tests for self-clearing notification predicates, leak fixes, fast invalidation, reopen, and LLM re-verification."""
 from __future__ import annotations
 
 import json
@@ -6,6 +6,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from unittest import mock
 
 import pytest
 
@@ -14,6 +15,8 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 import decisions  # noqa: E402
 import greenlight  # noqa: E402
+import microtick  # noqa: E402
+import orchestrate  # noqa: E402
 import ping_reverify  # noqa: E402
 import ping_validity  # noqa: E402
 import trust  # noqa: E402
@@ -22,7 +25,26 @@ import trust  # noqa: E402
 @pytest.fixture()
 def isolated_home(gl_home: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setattr(greenlight, "_OUTBOX_CACHE", None, raising=False)
+    decisions.clear_cache()
     return gl_home
+
+
+def _diag_events(d: Path) -> list[dict]:
+    p = d / "diag" / "events.jsonl"
+    if not p.exists():
+        return []
+    return [json.loads(line) for line in p.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def _init_git_repo(repo: Path) -> str:
+    repo.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@example.com"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+    (repo / "f.txt").write_text("v1\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "f.txt"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "c1"], check=True)
+    return ping_validity.local_head_sha(str(repo))
 
 
 def test_build_and_evaluate_row_predicates(isolated_home: Path) -> None:
@@ -44,114 +66,112 @@ def test_build_and_evaluate_row_predicates(isolated_home: Path) -> None:
         },
         "agent": {"asking": {"kind": "trust"}},
     }
-    pred = ping_validity.build_for_row(row)
-    assert pred["ws_id"] == row["id"]
-    assert pred["head_sha"] == "aaaa111122223333"
-    assert pred["mr_state"] == "opened"
-    assert pred["asking_kind"] == "trust"
+    # Kind scoping: threads kind gets threads_fingerprint (not asking_kind); trust-prompt gets asking_kind; merge-held gets neither
+    pred_threads = ping_validity.build_for_row(row, kind="threads")
+    assert pred_threads["ws_id"] == row["id"]
+    assert pred_threads["head_sha"] == "aaaa111122223333"
+    assert pred_threads["threads_fingerprint"] == "fp-old"
+    assert "asking_kind" not in pred_threads
+
+    pred_ask = ping_validity.build_for_row(row, kind="trust-prompt")
+    assert pred_ask["asking_kind"] == "trust"
+    assert "threads_fingerprint" not in pred_ask
+
+    pred_merge = ping_validity.build_for_row(row, kind="merge-held")
+    assert "threads_fingerprint" not in pred_merge
+    assert "asking_kind" not in pred_merge
 
     rec = {"ts": 1000}
-    # Fail open when scan_started <= ping ts
-    why, _ = ping_validity.evaluate(pred, rec, by_key={row["id"]: row}, scan_started=999)
-    assert why == ""
+    # Fail open when scan_started <= ping ts (or last_ts after reopen)
+    assert ping_validity.evaluate(pred_threads, rec, by_key={row["id"]: row}, scan_started=999) == ("", "")
+    merged_row = dict(row, mr={**row["mr"], "state": "merged"})
+    assert ping_validity.evaluate(pred_threads, {"ts": 900, "last_ts": 1050}, by_key={row["id"]: merged_row}, scan_started=1020) == ("", "")
+
+    # Fail open when user explicitly reopened
+    assert ping_validity.evaluate(pred_threads, {"ts": 900, "user_reopened": True}, by_key={row["id"]: merged_row}, scan_started=1020) == ("", "")
+
+    # Fail open on partial scan when workspace not in scanned_ids
+    assert ping_validity.evaluate(pred_threads, rec, by_key={row["id"]: merged_row}, scan_started=1001, scanned_ids={"repo::/other"}) == ("", "")
+    assert ping_validity.evaluate(pred_threads, rec, by_key={row["id"]: merged_row}, scan_started=1001, scanned_ids={row["id"]}) == ("MR/PR merged", "merged")
 
     # Fail open on _stale_forge
     stale_row = dict(row, _stale_forge=True, mr={**row["mr"], "state": "merged"})
-    why, _ = ping_validity.evaluate(pred, rec, by_key={row["id"]: stale_row}, scan_started=1001)
-    assert why == ""
-
-    # Clears on MR merged
-    merged_row = dict(row, mr={**row["mr"], "state": "merged"})
-    why, token = ping_validity.evaluate(pred, rec, by_key={row["id"]: merged_row}, scan_started=1001)
-    assert "merged" in why and token == "merged"
+    assert ping_validity.evaluate(pred_threads, rec, by_key={row["id"]: stale_row}, scan_started=1001) == ("", "")
 
     # Clears on head moved
     moved_row = dict(row, mr={**row["mr"], "sha": "bbbb444455556666"})
-    why, token = ping_validity.evaluate(pred, rec, by_key={row["id"]: moved_row}, scan_started=1001)
+    why, token = ping_validity.evaluate(pred_threads, rec, by_key={row["id"]: moved_row}, scan_started=1001)
     assert "head moved" in why and token == "head_moved"
 
-    # Clears on threads resolved
+    # Clears on threads resolved (only for thread-scoped pred, NOT for merge-held pred)
     resolved_row = dict(row, mr={**row["mr"], "threads": 0, "threads_fingerprint": "fp-new", "todo_threads": []})
-    why, _ = ping_validity.evaluate(pred, rec, by_key={row["id"]: resolved_row}, scan_started=1001)
-    assert "threads resolved" in why
+    assert ping_validity.evaluate(pred_threads, rec, by_key={row["id"]: resolved_row}, scan_started=1001) == ("review threads resolved", "threads_resolved")
+    assert ping_validity.evaluate(pred_merge, rec, by_key={row["id"]: resolved_row}, scan_started=1001) == ("", "")
 
-    # Clears when asking_kind disappears
+    # Clears when asking_kind disappears (only for asking-scoped pred, NOT merge-held)
     no_ask_row = dict(row, agent={"asking": {}})
-    why, _ = ping_validity.evaluate(pred, rec, by_key={row["id"]: no_ask_row}, scan_started=1001)
-    assert "trust prompt cleared" in why
+    assert ping_validity.evaluate(pred_ask, rec, by_key={row["id"]: no_ask_row}, scan_started=1001) == ("trust prompt cleared", "trust_gone")
+    assert ping_validity.evaluate(pred_merge, rec, by_key={row["id"]: no_ask_row}, scan_started=1001) == ("", "")
 
     # Clears when workspace finishes (owner == "done")
     done_row = dict(row, next={"owner": "done", "step": "done", "action": "done"})
-    why, token = ping_validity.evaluate(pred, rec, by_key={row["id"]: done_row}, scan_started=1001)
-    assert why == "workspace finished" and token == "done"
+    assert ping_validity.evaluate(pred_merge, rec, by_key={row["id"]: done_row}, scan_started=1001) == ("workspace finished", "done")
 
-    # Clears when local workspace directory is removed
+    # Clears when local workspace directory is removed (and does not fall back to another workspace by name when ws_id is set)
     ws_dir.rmdir()
-    why, _ = ping_validity.evaluate(pred, rec, by_key={}, scan_started=1001)
-    assert why == "workspace removed"
+    other_same_name = {"id": "other-repo::/elsewhere", "name": "ws-a", "next": {"owner": "me"}, "mr": {"state": "opened", "sha": "aaaa111122223333"}}
+    assert ping_validity.evaluate(pred_merge, rec, by_key={"ws-a": other_same_name}, scan_started=1001) == ("workspace removed", "done")
 
     # Empty/invalid predicate fails open
     assert ping_validity.evaluate({}, rec, by_key={}) == ("", "")
     assert ping_validity.build_for_row(None) == {}
 
 
-def test_evaluate_prefix_row_and_playbook_and_fast_paths(isolated_home: Path) -> None:
+def test_evaluate_prefix_row_and_playbook_and_partial_scan(isolated_home: Path) -> None:
     d = isolated_home
     repo = d / "pb-repo"
     repo.mkdir()
     (repo / ".greenlight.json").write_text(json.dumps({"setup": "echo 1"}), encoding="utf-8")
     snap1 = trust.snapshot(str(repo))
-    # Untrusted and unchanged -> still valid
     assert ping_validity.evaluate({"playbook_repo": snap1["repo"], "playbook_sha": snap1["sha"]}, {"ts": 100}, by_key={}) == ("", "")
-    # Playbook changed -> resolves
     (repo / ".greenlight.json").write_text(json.dumps({"setup": "echo 2"}), encoding="utf-8")
-    why, token = ping_validity.evaluate({"playbook_repo": snap1["repo"], "playbook_sha": snap1["sha"]}, {"ts": 100}, by_key={})
-    assert why == "playbook changed" and token == "trust_gone"
-    # Playbook approved -> resolves
+    assert ping_validity.evaluate({"playbook_repo": snap1["repo"], "playbook_sha": snap1["sha"]}, {"ts": 100}, by_key={}) == ("playbook changed", "trust_gone")
     snap2 = trust.snapshot(str(repo))
     trust.allow(str(repo))
-    why, token = ping_validity.evaluate({"playbook_repo": snap2["repo"], "playbook_sha": snap2["sha"]}, {"ts": 100}, by_key={})
-    assert why == "playbook approved" and token == "trust_gone"
+    assert ping_validity.evaluate({"playbook_repo": snap2["repo"], "playbook_sha": snap2["sha"]}, {"ts": 100}, by_key={}) == ("playbook approved", "trust_gone")
 
-    # evaluate_prefix_row: done, head moved, uncertain
+    # evaluate_prefix_row respects scan_started, scanned_ids, user_reopened, and uncertain rows
     row_done = {"id": "r::1", "name": "w1", "next": {"owner": "done"}, "mr": {"state": "opened", "sha": "bbb"}}
-    assert ping_validity.evaluate_prefix_row("@watchdog:r::1", {}, row_done) == ("workspace finished", "done")
+    assert ping_validity.evaluate_prefix_row("@watchdog:r::1", {"ts": 500}, row_done, scan_started=400) == ("", "")
+    assert ping_validity.evaluate_prefix_row("@watchdog:r::1", {"ts": 500}, row_done, scan_started=600, scanned_ids={"r::2"}) == ("", "")
+    assert ping_validity.evaluate_prefix_row("@watchdog:r::1", {"ts": 500, "user_reopened": True}, row_done, scan_started=600) == ("", "")
+    assert ping_validity.evaluate_prefix_row("@watchdog:r::1", {"ts": 500}, row_done, scan_started=600, scanned_ids={"r::1"}) == ("workspace finished", "done")
     row_moved = {"id": "r::1", "name": "w1", "next": {"owner": "me"}, "mr": {"state": "opened", "sha": "bbbb22223333"}}
-    why, token = ping_validity.evaluate_prefix_row("@rereview:r::1", {"sha": "aaaa11112222"}, row_moved)
+    why, token = ping_validity.evaluate_prefix_row("@rereview:r::1", {"ts": 500, "sha": "aaaa11112222"}, row_moved, scan_started=600)
     assert "head moved" in why and token == "head_moved"
     assert ping_validity.evaluate_prefix_row("@drift:r::1", {}, dict(row_done, _stale_forge=True)) == ("", "")
 
-    # reconcile_workspace_fast: working=True, trust_cleared, keyless
-    ws = d / "ws-work"
-    ws.mkdir()
-    wid = f"repo::{ws}"
-    greenlight.pinged({f"@watchdog:{wid}": 100, f"@trust:{wid}": 100})
-    decisions.asked("stalled", "ping", f"@watchdog:{wid}", [wid], "agent-stalled", extra={"worktree_id": wid})
-    decisions.asked("trust?", "ping", f"@trust:{wid}", [wid], "trust-prompt", extra={"worktree_id": wid})
-    keyless_id = decisions.asked("freeform", "ping", None, [wid], "other", extra={"worktree_id": wid})
-    assert keyless_id
-    cleared = ping_validity.reconcile_workspace_fast(str(ws), working=True, reason="trust_cleared")
-    assert cleared >= 2
-    assert f"@watchdog:{wid}" not in greenlight.pinged()
-    assert f"@trust:{wid}" not in greenlight.pinged()
-    assert ping_validity.local_head_sha(str(d / "does-not-exist")) == ""
 
-
-def test_evaluate_automation_and_trust_allow_resolves(isolated_home: Path) -> None:
+def test_automation_skipped_vs_ok_and_corrupt_jsonl_and_trust_allow(isolated_home: Path) -> None:
     d = isolated_home
     auto_dir = d / "auto"
     auto_dir.mkdir()
+    # Corrupt JSON, non-dict JSON, and skipped precheck runs do NOT clear or crash
     (auto_dir / "runs.jsonl").write_text(
         json.dumps({"name": "nightly", "ts": 1000, "status": "failed"}) + "\n"
-        + json.dumps({"name": "nightly", "ts": 1100, "status": "ok"}) + "\n",
+        + "not-json\n"
+        + "null\n"
+        + "[]\n"
+        + json.dumps({"name": "nightly", "ts": 1050, "status": "skipped"}) + "\n",
         encoding="utf-8",
     )
-    why, token = ping_validity.evaluate(
-        {"automation": "nightly", "failed_ts": 1000},
-        {"ts": 1000},
-        by_key={},
-        scan_started=1200,
-    )
+    assert ping_validity.evaluate({"automation": "nightly", "failed_ts": 1000}, {"ts": 1000}, by_key={}, scan_started=1200) == ("", "")
+
+    # Subsequent ok run clears, even if followed by another skipped run
+    with open(auto_dir / "runs.jsonl", "a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"name": "nightly", "ts": 1100, "status": "ok"}) + "\n")
+        fh.write(json.dumps({"name": "nightly", "ts": 1150, "status": "skipped"}) + "\n")
+    why, token = ping_validity.evaluate({"automation": "nightly", "failed_ts": 1000}, {"ts": 1000}, by_key={}, scan_started=1200)
     assert "succeeded" in why and token == "auto_ok"
 
     # Trust allow resolves open @untrusted-playbook ping
@@ -168,100 +188,250 @@ def test_evaluate_automation_and_trust_allow_resolves(isolated_home: Path) -> No
     assert any(e.get("resolve") == key for e in ev)
 
 
-def test_close_stale_clears_drift_rereview_and_keyless(isolated_home: Path) -> None:
+def test_close_stale_clears_drift_rereview_keyless_and_respects_scanned_ids_and_privacy(isolated_home: Path) -> None:
     d = isolated_home
-    ws_dir = d / "ws-drift"
-    ws_dir.mkdir()
-    wid = f"repo::{ws_dir}"
-    row_merged = {
-        "id": wid,
-        "name": "ws-drift",
-        "path": str(ws_dir),
-        "next": {"owner": "me", "step": "review", "action": "check"},
-        "mr": {"iid": 7, "state": "merged", "sha": "cccc11112222"},
-    }
-    drift_key = f"@drift:{wid}"
-    greenlight.pinged({drift_key: 1000})
-    decisions.asked("drift detected", "ping", drift_key, [wid], "drift", extra={"worktree_id": wid})
+    ws1, ws2 = d / "ws-drift", d / "ws-other"
+    ws1.mkdir()
+    ws2.mkdir()
+    wid1, wid2 = f"repo::{ws1}", f"repo::{ws2}"
+    row1_merged = {"id": wid1, "name": "ws-drift", "path": str(ws1), "next": {"owner": "me", "step": "review"}, "mr": {"iid": 7, "state": "merged", "sha": "cccc1111"}}
+    row2_stale = {"id": wid2, "name": "ws-other", "path": str(ws2), "next": {"owner": "me", "step": "review"}, "mr": {"iid": 8, "state": "merged", "sha": "dddd2222"}}
 
-    # Keyless ping with valid_while
+    drift_key = f"@drift:{wid1}"
+    other_key = f"@drift:{wid2}"
+    greenlight.pinged({drift_key: 1000, other_key: 1000})
+    # Custom private step name must be clamped to "custom" in diag events
+    decisions.asked("drift detected", "ping", drift_key, [wid1], "deploy-secret-corp", extra={"worktree_id": wid1})
+    decisions.asked("other drift", "ping", other_key, [wid2], "drift", extra={"worktree_id": wid2})
     keyless_id = decisions.asked(
-        "keyless question",
-        "ping",
-        None,
-        [],
-        "other",
-        extra={"valid_while": {"ws_id": wid, "mr_state": "opened", "head_sha": "aaaa00001111"}},
+        "keyless question", "ping", None, [], "deploy-secret-corp",
+        extra={"valid_while": {"ws_id": wid1, "mr_state": "opened", "head_sha": "aaaa0000"}},
     )
-    assert keyless_id
+    # Open chat question with valid_while must NEVER be touched by reconcile_keyless
+    chat_id = decisions.asked(
+        "chat question", "chat", None, [], "other",
+        extra={"valid_while": {"ws_id": wid1, "mr_state": "opened", "head_sha": "aaaa0000"}},
+    )
 
-    greenlight.close_stale([row_merged], scan_started=time.time() + 10)
+    # Partial scan covering only wid1 clears wid1 (keyed + keyless) but leaves wid2 and chat question open
+    greenlight.close_stale([row1_merged, row2_stale], scan_started=time.time() + 10, scanned_ids={wid1})
     assert drift_key not in greenlight.pinged()
-    outbox = [json.loads(line) for line in (d / "outbox.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
-    assert any(e.get("resolve") == drift_key for e in outbox)
-    assert any(e.get("resolve_record") == keyless_id for e in outbox)
+    assert other_key in greenlight.pinged()
+    recs = {r["id"]: r for r in decisions.load()}
+    assert recs[keyless_id]["closed"] and recs[keyless_id]["closed"].startswith("resolved:")
+    assert decisions.is_open(recs[chat_id])
+
+    # Privacy check: custom kind clamped to "custom" in diag events
+    clear_evs = [e for e in _diag_events(d) if e.get("kind") == "ping_clear"]
+    assert len(clear_evs) >= 2
+    assert all(e.get("ping_kind") == "custom" for e in clear_evs)
+    assert all("secret" not in json.dumps(e) for e in clear_evs)
 
 
-def test_reconcile_workspace_fast_on_local_head_and_working(isolated_home: Path) -> None:
+def test_decisions_reopen_record_and_answer_flow(isolated_home: Path) -> None:
+    d = isolated_home
+    wid = f"repo::{d / 'ws-reopen'}"
+    key = f"@drift:{wid}"
+    greenlight.pinged({key: 1000})
+    rid = decisions.asked(
+        "Ship it now?\nOptions: Ship | Wait", "ping", key, [wid], "goal",
+        extra={"worktree_id": wid, "valid_while": {"ws_id": wid, "mr_state": "opened"}},
+    )
+    greenlight.resolve(key, "MR/PR merged")
+    assert key not in greenlight.pinged()
+
+    # Answering while resolved fails as stale
+    reply = '(Replying to your question: "Ship it now?")\nShip'
+    assert decisions.deliver(reply)["did"] == "stale"
+
+    # Reopen restores record, clears valid_while, sets user_reopened, restores pinged
+    res = decisions.reopen_record(rid)
+    assert res["ok"] is True and res["id"] == rid and res["key"] == key
+    assert key in greenlight.pinged()
+    rec = next(r for r in decisions.load() if r["id"] == rid)
+    assert decisions.is_open(rec) and "valid_while" not in rec and rec.get("user_reopened") is True
+
+    # Idempotent reopen when already open
+    assert decisions.reopen_record(rid).get("already_open") is True
+
+    # Answering now succeeds (no longer stale)
+    out = decisions.deliver(reply)
+    assert out["did"] in ("chief", "tick") and out["did"] != "stale"
+    # Already-answered record cannot be reopened
+    assert decisions.reopen_record(rid)["ok"] is False
+
+
+def test_greenlight_ping_valid_while_and_match_ping_reopen_no_flap(isolated_home: Path) -> None:
+    d = isolated_home
+    repo = d / "ws-flap"
+    local_sha = _init_git_repo(repo)
+    wid = f"repo::{repo}"
+    row_v1 = {
+        "id": wid, "name": "ws-flap", "path": str(repo),
+        "next": {"owner": "me", "step": "merge", "action": "merge"},
+        "mr": {"iid": 9, "state": "opened", "sha": "remote_sha_1", "threads": 1, "threads_fingerprint": "fp1"},
+        "agent": {"asking": {"kind": "trust"}},
+    }
+    (d / "last.json").write_text(json.dumps({"rows": [row_v1]}), encoding="utf-8")
+
+    # Initial ping auto-attaches kind-scoped valid_while with both head_sha and local_head_sha
+    res1 = greenlight.ping("Merge PR #9?\nOptions: Merge | Hold", key=wid, ws=[wid], kind="merge-held")
+    assert res1 and res1.get("asked")
+    rec = next(r for r in decisions.load() if r["id"] == res1["asked"])
+    pred = rec.get("valid_while") or {}
+    assert pred.get("head_sha") == "remote_sha_1"
+    assert pred.get("local_head_sha") == local_sha
+    assert "threads_fingerprint" not in pred and "asking_kind" not in pred
+
+    # Remote head moves -> scan resolves it
+    row_v2 = dict(row_v1, mr={**row_v1["mr"], "sha": "remote_sha_2"})
+    (d / "last.json").write_text(json.dumps({"rows": [row_v2]}), encoding="utf-8")
+    greenlight.close_stale([row_v2], scan_started=time.time() + 10)
+    assert wid not in greenlight.pinged()
+
+    # Same situation recurs at remote_sha_2 -> dedupe reopens AND refreshes valid_while["head_sha"] to remote_sha_2
+    res2 = greenlight.ping("Merge PR #9?\nOptions: Merge | Hold", key=wid, ws=[wid], kind="merge-held")
+    assert res2 and res2.get("deduped") == res1["asked"]
+    rec2 = next(r for r in decisions.load() if r["id"] == res1["asked"])
+    assert decisions.is_open(rec2)
+    assert rec2["valid_while"]["head_sha"] == "remote_sha_2"
+
+    # Next scan at remote_sha_2 must NOT flap/re-clear the reopened ping!
+    greenlight.close_stale([row_v2], scan_started=time.time() + 20)
+    assert wid in greenlight.pinged()
+
+
+def test_reconcile_workspace_fast_safety_and_microtick_integration(isolated_home: Path) -> None:
     d = isolated_home
     repo = d / "ws-fast"
-    repo.mkdir()
-    subprocess.run(["git", "init", "-q", str(repo)], check=True)
-    subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@example.com"], check=True)
-    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
-    (repo / "f.txt").write_text("v1\n", encoding="utf-8")
-    subprocess.run(["git", "-C", str(repo), "add", "f.txt"], check=True)
-    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "c1"], check=True)
-    old_sha = ping_validity.local_head_sha(str(repo))
-    assert old_sha
-
+    old_local = _init_git_repo(repo)
     wid = f"repo::{repo}"
-    key = f"@stuck:{wid}"
-    greenlight.pinged({key: 1000})
-    decisions.asked(
-        "agent stuck",
-        "ping",
-        key,
-        [wid],
-        "agent-stuck",
-        extra={"worktree_id": wid, "valid_while": {"ws_id": wid, "head_sha": old_sha}},
-    )
 
-    # New local commit clears immediately via reconcile_workspace_fast
+    # 1. Remote mr.sha != local HEAD does NOT false-clear pings without local_head_sha
+    # 2. :publish@ and @stuck: and via=="chat" are NOT cleared by fast local head or working
+    # 3. @watchdog: clears on working=True; normal ping with local_head_sha clears when local HEAD actually moves
+    pub_key = f"@stuck:{wid}:publish@abc"
+    stuck_key = f"@stuck:{wid}"
+    wd_key = f"@watchdog:{wid}"
+    norm_key = wid
+    greenlight.pinged({pub_key: 1000, stuck_key: 1000, wd_key: 1000, norm_key: 1000})
+    decisions.asked("publish?", "ping", pub_key, [wid], "agent-stuck", extra={"worktree_id": wid, "valid_while": {"ws_id": wid, "head_sha": "remote_other", "local_head_sha": old_local}})
+    decisions.asked("stuck?", "ping", stuck_key, [wid], "agent-stuck", extra={"worktree_id": wid, "valid_while": {"ws_id": wid, "head_sha": "remote_other"}})
+    decisions.asked("stalled?", "ping", wd_key, [wid], "agent-stalled", extra={"worktree_id": wid})
+    decisions.asked("review?", "ping", norm_key, [wid], "review", extra={"worktree_id": wid, "valid_while": {"ws_id": wid, "head_sha": "remote_other", "local_head_sha": old_local}})
+    chat_id = decisions.asked("chat q?", "chat", None, [wid], "other", extra={"worktree_id": wid})
+    keyless_id = decisions.asked("keyless local?", "ping", None, [wid], "deploy-custom-step", extra={"worktree_id": wid, "valid_while": {"ws_id": wid, "local_head_sha": old_local}})
+
+    # Unpushed local HEAD != remote_other, not working -> NOTHING clears!
+    assert ping_validity.reconcile_workspace_fast(str(repo), working=False) == 0
+    assert norm_key in greenlight.pinged() and pub_key in greenlight.pinged() and stuck_key in greenlight.pinged()
+
+    # microtick._reconcile_active_pings: already-busy workspace does NOT pass working=True
+    rows_map = {str(repo): {"id": wid, "path": str(repo), "next": {"owner": "me"}}}
+    microtick._reconcile_active_pings(rows_map, busy=[str(repo)], prev_busy=[str(repo)])
+    assert wd_key in greenlight.pinged()
+
+    # Idle -> busy transition clears ONLY @watchdog: (not @stuck:, not plain key, not chat)
+    microtick._reconcile_active_pings(rows_map, busy=[str(repo)], prev_busy=[])
+    assert wd_key not in greenlight.pinged()
+    assert stuck_key in greenlight.pinged() and norm_key in greenlight.pinged() and pub_key in greenlight.pinged()
+    assert decisions.is_open(next(r for r in decisions.load() if r["id"] == chat_id))
+
+    # New local commit clears norm_key and keyless_id (which tracked local_head_sha), leaves pub_key & stuck_key & chat_id intact
     (repo / "f.txt").write_text("v2\n", encoding="utf-8")
     subprocess.run(["git", "-C", str(repo), "commit", "-q", "-am", "c2"], check=True)
     cleared = ping_validity.reconcile_workspace_fast(str(repo), working=False)
-    assert cleared == 1
-    assert key not in greenlight.pinged()
+    assert cleared == 2
+    assert norm_key not in greenlight.pinged()
+    assert pub_key in greenlight.pinged() and stuck_key in greenlight.pinged()
+    recs = {r["id"]: r for r in decisions.load()}
+    assert recs[keyless_id]["closed"] and recs[keyless_id]["closed"].startswith("resolved:")
+    assert decisions.is_open(recs[chat_id])
+    # Keyless fast clear logs via="fast" and privacy-clamped ping_kind="custom"
+    fast_evs = [e for e in _diag_events(d) if e.get("kind") == "ping_clear" and e.get("via") == "fast"]
+    assert any(e.get("ping_kind") == "custom" and e.get("reason") == "head_moved" for e in fast_evs)
+
+    # OSError during Path.resolve() skips the record rather than falling through to clear an unrelated workspace
+    other_ws = d / "ws-unrelated"
+    other_ws.mkdir()
+    other_wid = f"repo::{other_ws}"
+    other_key = f"@watchdog:{other_wid}"
+    greenlight.pinged({other_key: 1000})
+    decisions.asked("other stalled", "ping", other_key, [other_wid], "agent-stalled", extra={"worktree_id": other_wid})
+    orig_resolve = Path.resolve
+    def flaky_resolve(self: Path, strict: bool = False) -> Path:
+        if "ws-unrelated" in str(self):
+            raise OSError("stale mount")
+        return orig_resolve(self, strict=strict)
+    with mock.patch.object(Path, "resolve", flaky_resolve):
+        assert ping_validity.reconcile_workspace_fast(str(repo), working=True) == 0
+    assert other_key in greenlight.pinged()
+    assert ping_validity.local_head_sha(str(d / "does-not-exist")) == ""
 
 
-def test_ping_reverify_confidence_gating_and_cooldown(isolated_home: Path) -> None:
+def test_ping_reverify_post_ping_evidence_boundaries_and_orchestrate(isolated_home: Path) -> None:
     d = isolated_home
     key = "@bughunt"
-    greenlight.pinged({key: 1000})
+    undo_key = "@undo:a1"
+    greenlight.pinged({key: 1000, undo_key: 1000})
     decisions.asked("Check ws-alpha draft PR", "ping", key, [], "bughunt-summary")
-    rows = [{"id": "repo::/tmp/ws-alpha", "name": "ws-alpha", "next": {"owner": "done", "step": "done", "action": "merged"}, "mr": {"state": "merged", "sha": "1234abcd"}}]
+    # Structured @undo:, chat question, and substring-only workspace name must NOT trigger reverify
+    decisions.asked("Undo something", "ping", undo_key, [], "other")
+    chat_id = decisions.asked("Check ws-alpha in chat", "chat", None, [], "other")
+    sub_id = decisions.asked("Running testing suite soon", "ping", None, [], "other")
+    keyless_id = decisions.asked("Check ws-alpha follow up", "ping", None, [], "deploy-private-step")
 
-    # Low confidence fails open (does not clear)
-    calls = []
-    def low_conf(state, question):
+    rows_v1 = [
+        {"id": "repo::/tmp/ws-alpha", "name": "ws-alpha", "next": {"owner": "done", "step": "done", "action": "merged"}, "mr": {"state": "merged", "sha": "1234abcd"}},
+        {"id": "repo::/tmp/test", "name": "test", "next": {"owner": "done", "step": "done", "action": "merged"}, "mr": {"state": "merged", "sha": "9999"}, "changed": ["merged"]},
+        {"id": "repo::/tmp/stale", "name": "ws-alpha", "_stale_forge": True, "next": {"owner": "done"}, "mr": {"state": "merged"}, "changed": ["merged"]},
+    ]
+    calls: list[dict] = []
+    def judge_ok(state, question):
         calls.append(state)
-        return {"value": True, "prob": 0.65, "reason": "maybe done"}
+        return {"value": True, "prob": 0.95, "provider": "claude"}
 
-    assert ping_reverify.reverify_open(rows, judge_fn=low_conf, now=2000) == 0
-    assert len(calls) == 1
-    assert key in greenlight.pinged()
+    # Tick 1: unchanged rows_v1 baselines without calling judge; "test" does not substring-match "testing"; chat & @undo: skipped
+    assert ping_reverify.reverify_open(rows_v1, judge_fn=judge_ok, now=2000) == 0
+    assert calls == []
+    assert key in greenlight.pinged() and undo_key in greenlight.pinged()
+    assert decisions.is_open(next(r for r in decisions.load() if r["id"] == sub_id))
+    assert decisions.is_open(next(r for r in decisions.load() if r["id"] == chat_id))
 
-    # Cooldown prevents immediate re-call on same evidence
-    assert ping_reverify.reverify_open(rows, judge_fn=low_conf, now=2100) == 0
-    assert len(calls) == 1
-
-    # After cooldown + changed evidence + high confidence -> clears!
+    # Tick 2: workspace actually changes -> transient error or "local" fallback does NOT poison cache
     rows_v2 = [{"id": "repo::/tmp/ws-alpha", "name": "ws-alpha", "next": {"owner": "done", "step": "done", "action": "cleaned"}, "mr": {"state": "merged", "sha": "5678efgh"}}]
-    def high_conf(state, question):
-        return {"value": True, "prob": 0.95, "reason": "PR already merged"}
+    assert ping_reverify.reverify_open(rows_v2, judge_fn=lambda s, q: {"value": False, "prob": 0.5, "provider": "local"}, now=2100) == 0
 
-    assert ping_reverify.reverify_open(rows_v2, judge_fn=high_conf, now=3500) == 1
+    # Immediate retry with low confidence succeeds as evaluated (caches digest & enforces cooldown)
+    low_calls: list[dict] = []
+    def low_conf(state, question):
+        low_calls.append(state)
+        return {"value": True, "prob": 0.65, "provider": "claude"}
+    assert ping_reverify.reverify_open(rows_v2, judge_fn=low_conf, now=2105) == 0
+    assert len(low_calls) == 2  # @bughunt + keyless_id
+    assert ping_reverify.reverify_open(rows_v2, judge_fn=low_conf, now=2200) == 0
+    assert len(low_calls) == 2  # cooldown holds
+
+    # After cooldown + newer evidence + high confidence -> clears both @bughunt and keyless_id, logs via="llm" & clamped kind, prunes cache
+    rows_v3 = [{"id": "repo::/tmp/ws-alpha", "name": "ws-alpha", "next": {"owner": "done", "step": "done", "action": "deleted"}, "mr": {"state": "merged", "sha": "9999ffff"}}]
+    assert ping_reverify.reverify_open(rows_v3, judge_fn=judge_ok, now=3500) == 2
     assert key not in greenlight.pinged()
-    outbox = [json.loads(line) for line in (d / "outbox.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
-    assert any(e.get("resolve") == key and "PR already merged" in str(e.get("why")) for e in outbox)
+    recs = {r["id"]: r for r in decisions.load()}
+    assert recs[keyless_id]["closed"] and recs[keyless_id]["closed"].startswith("resolved:")
+    assert decisions.is_open(recs[chat_id])
+    llm_evs = [e for e in _diag_events(d) if e.get("kind") == "ping_clear" and e.get("via") == "llm"]
+    assert len(llm_evs) == 2
+    assert any(e.get("ping_kind") == "custom" for e in llm_evs)
+    cache_after = json.loads((d / "ping_reverify.json").read_text(encoding="utf-8"))
+    assert keyless_id not in cache_after
+
+    # orchestrate.phase_tasks invokes ping_reverify.reverify_open on full ticks, skips on single-workspace micro-ticks
+    seen_reverify: list[list] = []
+    with (
+        mock.patch.object(ping_reverify, "reverify_open", side_effect=lambda rs, **kw: seen_reverify.append(rs) or 0),
+        mock.patch("tasks.check", return_value=[]),
+    ):
+        assert orchestrate.phase_tasks([], rows_v3, workspace=None)["ok"] is True
+        assert len(seen_reverify) == 1
+        assert orchestrate.phase_tasks([], rows_v3, workspace="ws-alpha")["ok"] is True
+        assert len(seen_reverify) == 1

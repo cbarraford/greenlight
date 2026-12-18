@@ -209,12 +209,14 @@ def allow(main, sha=None):
                                "hooks": sorted(snap["hooks"])}
         _save(repos)
     diag.event("trust", op="allow", state="trusted", repo_h=diag.h(snap["repo"]))
-    with contextlib.suppress(Exception):
+    try:
         import greenlight  # noqa: PLC0415
         prefix = f"@untrusted-playbook:{diag.h(snap['repo'])}:"
         for k in list(greenlight.pinged()):
             if k.startswith(prefix):
                 greenlight.resolve(k, "playbook approved")
+    except Exception as e:  # noqa: BLE001 - ping resolution never blocks trust approval
+        diag.event("trust", op="resolve", err=type(e).__name__)
     return snap
 
 

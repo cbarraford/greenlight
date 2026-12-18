@@ -317,7 +317,7 @@ def _dedupable(r, cut, *, mute_dismissed=True):
     return (r.get("closed_ts") or r.get("ts") or 0) > cut
 
 
-def match_ping(text, key=None, ws=(), kind=None, window=24 * 3600, now=None, *, mute_dismissed=True, deadline=None):
+def match_ping(text, key=None, ws=(), kind=None, window=24 * 3600, now=None, *, mute_dismissed=True, deadline=None, valid_while=None):
     """Match a ping against prior records by situation fingerprint.
 
     If the newest matching record is open or closed within `window` seconds without a user answer (and not
@@ -347,12 +347,17 @@ def match_ping(text, key=None, ws=(), kind=None, window=24 * 3600, now=None, *, 
             if reopened:
                 latest["closed"] = None
                 latest.pop("closed_ts", None)
+                latest.pop("user_reopened", None)
                 if deadline:
                     latest["deadline"] = deadline
                 else:
                     latest.pop("deadline", None)
                 if key:
                     latest["key"] = key
+            if (still_open or reopened) and isinstance(valid_while, dict) and valid_while:
+                latest["valid_while"] = dict(valid_while)
+            elif reopened and isinstance(latest.get("valid_while"), dict):
+                latest.pop("valid_while", None)  # never keep stale pre-reopen predicates
             if (still_open or reopened) and cand.get("sha") and not latest.get("acts"):
                 latest["sha"] = cand["sha"]
             return {"deduped": True, "id": latest["id"], "asked": latest["asked"],
@@ -1637,6 +1642,66 @@ def hook(payload):
     return out
 
 
+def _restore_pinged_key(key, ts):
+    """Re-add `key` to `STATE/pinged.json` atomically while the caller holds `ping.lock`."""
+    p = STATE / "pinged.json"
+    try:
+        cur = json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
+        if not isinstance(cur, dict):
+            cur = {}
+    except (OSError, ValueError):
+        cur = {}
+    cur[key] = ts
+    tmp = p.with_suffix(f".{os.getpid()}.{secrets.token_hex(4)}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(cur, fh)
+    os.replace(tmp, p)
+
+
+def reopen_record(record_id=None, *, key=None, text=None):
+    """Re-open an auto-resolved ping record when the user clicks Reopen in the Inbox.
+
+    Clears `closed`/`closed_ts`/`valid_while`, sets `user_reopened=True` so subsequent scans do not
+    immediately re-clear it, and restores `pinged.json` when keyed. Lock order matches `greenlight.resolve`
+    (`ping.lock` -> `book()`).
+    """
+    rid_s = str(record_id or "").strip()
+    key_s = str(key or "").strip()
+    text_s = str(text or "").strip()
+    if not (rid_s or key_s or text_s):
+        return {"ok": False, "why": "missing identifier"}
+    STATE.mkdir(parents=True, exist_ok=True)
+    with (STATE / "ping.lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        restored_key = None
+        now_ts = int(time.time())
+        result = {"ok": False, "why": "not found or already answered"}
+        with book() as recs:
+            matches = [
+                r for r in recs if r.get("via") == "ping" and (
+                    (rid_s and r.get("id") == rid_s)
+                    or (not rid_s and key_s and r.get("key") == key_s)
+                    or (not rid_s and not key_s and text_s and r.get("question") == text_s)
+                )
+            ]
+            target = matches[-1] if matches else None
+            if target is not None:
+                if is_open(target):
+                    result = {"ok": True, "id": target["id"], "key": target.get("key"), "already_open": True}
+                elif target.get("answer") is None and str(target.get("closed") or "").startswith("resolved:"):
+                    target["closed"] = None
+                    target.pop("closed_ts", None)
+                    target.pop("valid_while", None)
+                    target["user_reopened"] = True
+                    target["last_ts"] = now_ts
+                    restored_key = target.get("key")
+                    result = {"ok": True, "id": target["id"], "key": restored_key}
+        if restored_key:
+            _restore_pinged_key(str(restored_key), now_ts)
+        return result
+
+
 def main():
     cmd = sys.argv[1] if len(sys.argv) > 1 else "list"
     if cmd == "hook":
@@ -1653,6 +1718,15 @@ def main():
                         "cleared" if q.get("reason") == "cleared" else "dismissed", q.get("decision_id"), q.get("ordinal", 0))
         except Exception as e:
             print(f"decision record: {e}", file=sys.stderr)
+        return
+    if cmd == "reopen":  # the app's Inbox Reopen button on an auto-cleared ping
+        try:
+            d = json.loads(sys.stdin.read() or "{}")
+            if not isinstance(d, dict):
+                d = {}
+            print(json.dumps(reopen_record(d.get("record"), key=d.get("key"), text=d.get("text"))))
+        except Exception as e:  # noqa: BLE001 - return structured error to the app
+            print(json.dumps({"ok": False, "why": f"{type(e).__name__}: {e}"[:300]}))
         return
     if cmd == "answer":  # the app's answer to a ping (Core.deliver): what became of it, as JSON
         try:
