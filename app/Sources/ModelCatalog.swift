@@ -717,9 +717,9 @@ func usageWindowApplies(_ harness: String, label: String, note: String, model: S
         if shared {
             let text = low + " " + note.lowercased()
             let mentioned = Set(["claude", "gpt", "gemini"].filter { text.contains($0) })
-            return mentioned.isEmpty || (!m.isEmpty && (mentioned.contains(fam) || (geminiFamily && mentioned.contains("gemini"))))
+            return mentioned.isEmpty || mentioned.contains(fam) || (geminiFamily && mentioned.contains("gemini"))
         }
-        return low == "models" || (!m.isEmpty && (low == fam || (low == "gemini" && geminiFamily)))
+        return low == "models" || low == fam || (low == "gemini" && geminiFamily)
     case "gemini":
         return shared || low == "models" || (!m.isEmpty && (low == fam || low == "gemini" || m.contains(low)))
     default:

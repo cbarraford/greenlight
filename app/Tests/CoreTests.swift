@@ -87,6 +87,42 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
     let saveSecond = s1q.finished(), saveLast = s1q.finished()
     check("System One: rapid Settings saves run in selection order, then refresh",
           saveFirst == "provider" && saveEarly == nil && saveSecond == "fallback" && saveLast == nil && s1q.empty && !s1q.busy)
+    // DashStreamState.patchFullSend + FullSendConfQueue (#743)
+    var fsStream = DashStreamState()
+    fsStream.patchFullSend(["min_confidence": 0.0])  // no-op when lastSnap == nil
+    check("DashStreamState.patchFullSend: nil lastSnap stays nil", fsStream.lastSnap == nil)
+    _ = fsStream.apply(["kind": "full", "seq": 1, "rev": "s:1", "ts": 100, "pucks": [], "full_send": ["model": "claude-opus-5-5", "effort": "high", "min_confidence": 0.75]])
+    fsStream.patchFullSend(["min_confidence": 0.0, "zone": "yolo", "yolo": true])
+    let patchedFS = fsStream.lastSnap?["full_send"] as? [String: Any]
+    check("DashStreamState.patchFullSend: merges confidence fields without dropping model/effort",
+          patchedFS?["model"] as? String == "claude-opus-5-5" && patchedFS?["effort"] as? String == "high"
+          && (patchedFS?["min_confidence"] as? Double) == 0.0 && patchedFS?["zone"] as? String == "yolo"
+          && (patchedFS?["yolo"] as? Bool) == true)
+    _ = fsStream.apply(["kind": "heartbeat", "seq": 2, "ts": 105])
+    let afterHbFS = fsStream.lastSnap?["full_send"] as? [String: Any]
+    check("DashStreamState.patchFullSend: patched fields survive subsequent heartbeat",
+          (afterHbFS?["min_confidence"] as? Double) == 0.0 && afterHbFS?["zone"] as? String == "yolo")
+    var fsq = FullSendConfQueue()
+    let fs1 = fsq.enqueue(valStr: "0.5000", seq: 1, originID: "winA")
+    let fs2 = fsq.enqueue(valStr: "0.0000", seq: 1, originID: "winB")
+    check("FullSendConfQueue: rapid multi-window saves serialize and coalesce",
+          fs1?.gen == 1 && fs2 == nil && fsq.saving && fsq.latestGen == 2 && fsq.hadSuperseded)
+    let c1 = fsq.finish(gen: 1, valStr: "0.5000", ok: true, parsed: ["ok": true, "min_confidence": 0.5, "zone": "bold", "yolo": false])
+    check("FullSendConfQueue: superseded success still patches snapshots and mirrors local, then advances to queued item",
+          c1.shouldPatchSnapshots && c1.localMirrorVal == "0.5000" && !c1.broadcastSuccess && c1.next?.gen == 2 && c1.next?.originID == "winB")
+    let c2 = fsq.finish(gen: 2, valStr: "0.0000", ok: false, parsed: ["ok": false, "error": "ssh timeout"])
+    check("FullSendConfQueue: failed queued save notifies error with prior confirmed fallback and unlocks superseded windows",
+          !c2.shouldPatchSnapshots && c2.notifyError && c2.notifySupersededRollback
+          && (c2.fallbackBroadcast?["min_confidence"] as? Double) == 0.5 && c2.next == nil && !fsq.saving)
+    let mQueued = fsq.enqueueLocalMirror("0.9000")
+    let mNext = fsq.finishLocalMirror(), mDone = fsq.finishLocalMirror()
+    check("FullSendConfQueue: local mirror writes serialize without overlapping",
+          mQueued == nil && mNext == "0.9000" && mDone == nil && !fsq.localSaving)
+    var fsqLocal = FullSendConfQueue()
+    _ = fsqLocal.enqueue(valStr: "0.7500", seq: 1, originID: "winA")
+    let cLocal = fsqLocal.finish(gen: 1, valStr: "0.7500", ok: true, parsed: ["ok": true, "min_confidence": 0.75], mirrorLocal: false)
+    check("FullSendConfQueue: local-only saves do not mark localSaving dirty",
+          cLocal.shouldPatchSnapshots && cLocal.localMirrorVal == nil && !fsqLocal.localSaving)
     check("an inherited GREENLIGHT_HOME under this Mac's home goes to a host as its own $HOME, not this Mac's; other paths stay",
           shellPath(homeRelative(NSHomeDirectory() + "/.greenlight")) == "\"$HOME\"/'.greenlight'"
           && homeRelative("~/.greenlight") == "~/.greenlight" && homeRelative("/srv/gl") == "/srv/gl")
@@ -846,10 +882,29 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
         check("usage pools follow harness_limits' family rules",
               usageWindowApplies("agy", label: "Gemini", note: "", model: "gemini-4-neon-low")
               && !usageWindowApplies("agy", label: "Gemini", note: "", model: "claude-opus-5-5")
+              && usageWindowApplies("agy", label: "Week", note: "Gemini", model: nil)
+              && !usageWindowApplies("agy", label: "Week", note: "Claude + GPT", model: nil)
               && usageWindowApplies("agy", label: "5h", note: "", model: "gpt-6-luna")
               && !usageWindowApplies("agy", label: "5h", note: "Claude and GPT models", model: "gemini-4-neon-low")
               && usageWindowApplies("claude", label: "Opus", note: "", model: "claude-opus-5-5")
               && !usageWindowApplies("claude", label: "Opus", note: "", model: "claude-haiku-5-5"))
+        // Full 4-pool agy shape (Gemini 5h + Week, Claude + GPT 5h + Week): Gemini Week caps Gemini and default agy, not Claude
+        let agyFourPools: [[String: Any]] = [[
+            "id": "agy", "at": now,
+            "windows": [["label": "5h", "pct": 20, "resets": now + 3600], ["label": "Week", "pct": 100, "resets": now + 400_000]],
+            "pools": [
+                ["label": "5h", "pct": 20, "resets": now + 3600, "family": "Gemini"],
+                ["label": "Week", "pct": 100, "resets": now + 400_000, "family": "Gemini"],
+                ["label": "5h", "pct": 0, "family": "Claude + GPT"],
+                ["label": "Week", "pct": 0, "resets": now + 86_400, "family": "Claude + GPT"],
+            ],
+        ]]
+        core.updateUsageCaps(agyFourPools)
+        check("Antigravity Gemini weekly cap holds Gemini and default agy while leaving Claude on agy usable",
+              cappedHarnessesFromUsage(agyFourPools, now: now) == ["agy"]
+              && core.isLocallyCapped("agy", model: "gemini-4-neon-low", now: Date(timeIntervalSince1970: now))
+              && core.isLocallyCapped("agy", model: nil, now: Date(timeIntervalSince1970: now))
+              && !core.isLocallyCapped("agy", model: "claude-sonnet-5-5-low", now: Date(timeIntervalSince1970: now)))
         core.updateUsageCaps(nil)
         core.model = "opencode"; core.modelFallbacks = [codex]
         check("an unsupported primary skips to a writer", core.helperChain(.look) == [codex])
@@ -3898,6 +3953,20 @@ func runGlanceOfflineUnitTests(check: (String, Bool) -> Void) {
     ]]]
     check("glance meters: grouped subscriptions show the tightest 5h quota",
           glanceMeters(twoFiveHour, now: now).first?.short == GlanceBar(pct: 100))
+    let agyBothWindows: [[String: Any]] = [[
+        "id": "agy", "name": "Antigravity", "state": "ok",
+        "windows": [["label": "5h", "pct": 19.5, "resets": now + 10_800], ["label": "Week", "pct": 59.7, "resets": now + 400_000]],
+        "pools": [
+            ["label": "5h", "pct": 19.5, "resets": now + 10_800, "family": "Gemini"],
+            ["label": "Week", "pct": 59.7, "resets": now + 400_000, "family": "Gemini"],
+            ["label": "5h", "pct": 0, "family": "Claude + GPT"],
+            ["label": "Week", "pct": 100, "resets": now + 86_400, "family": "Claude + GPT"],
+        ],
+    ]]
+    let agyGlance = glanceMeters(agyBothWindows, now: now)
+    check("glance meters: Antigravity shows both Gemini 5h and Week bars without leaking Claude + GPT pools",
+          agyGlance.count == 1 && agyGlance[0].id == "agy" && agyGlance[0].name == "Antigravity"
+          && agyGlance[0].short == GlanceBar(pct: 19.5) && agyGlance[0].week == GlanceBar(pct: 59.7))
     let signedOutPrimary: [String: Any] = ["usage": [["id": "claude", "state": "out", "subscriptions": [["state": "out"]]]]]
     let healthySecondary: [String: Any] = ["usage": [["id": "claude", "state": "ok", "windows": [["label": "5h", "pct": 24]]]]]
     check("host usage: healthy secondary wins when primary subscriptions are all signed out",

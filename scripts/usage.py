@@ -15,12 +15,12 @@ that started after the last fetch (the footer's ↻) fetches again, except durin
             session rollout's rate_limits (no network)
   opencode  n/a: OpenCode publishes no usage API (OpenCode Go shows it only in its web console)
   pi        its default provider's plan: anthropic OAuth -> claude's endpoint, openai-codex OAuth -> codex's; else n/a
-  agy       POST daily-cloudcode-pa.googleapis.com/v1internal (the host agy itself calls; prod answers an unused plan) with
-            ~/.gemini/antigravity-cli/antigravity-oauth-token: retrieveUserQuota's per-model pools for Gemini (its own quota, no
-            5h or weekly window), loadCodeAssist's tier as the plan. retrieveUserQuotaSummary's grouped 5h and weekly windows
-            count only the Claude and GPT models agy also runs: they go in `other`, for routing
-            (harness_limits, guardrails), also shown under pools. A failed retrieveUserQuota is a
-            failed refresh; a failed retrieveUserQuotaSummary keeps the last summary windows that haven't reset, for routing
+  agy       `agy --no-server usage --json` (official CLI subcommand: grouped 5h and weekly windows for both Gemini and Claude/GPT
+            models) with loadCodeAssist's tier as the plan; falls back to POST daily-cloudcode-pa.googleapis.com/v1internal
+            (retrieveUserQuotaSummary + retrieveUserQuota) with ~/.gemini/antigravity-cli/antigravity-oauth-token if the CLI call
+            fails or omits Gemini. Gemini windows go in `windows` (the card, glance, footer meter); Claude and GPT windows go in
+            `other`, for routing (harness_limits, guardrails), also shown under `pools`. A failed refresh keeps the last reading;
+            a partial fallback keeps uncovered summary windows (such as a spent Gemini or Claude week) that haven't reset, for routing
   gemini    the same methods on cloudcode-pa.googleapis.com with Gemini CLI's ~/.gemini/oauth_creds.json: one window per
             model pool; an API-key or Vertex sign-in is n/a (billed, no plan quota)
   others    n/a: no usage source yet
@@ -65,6 +65,9 @@ _HTTP_CLIENT_ERR_RE = re.compile(
 _HTTP_SERVER_ERR_RE = re.compile(
     rf"\b(?:{_HTTP_PREFIX}(?:\s+server\s+error)?{_HTTP_SEP}(?:500|502|503|504)"
     r"|500\s+internal\s+server\s+error|502\s+bad\s+gateway|503\s+service\s+unavailable|504\s+gateway\s+timeout)\b"
+)
+_HTTP_RATE_LIMIT_RE = re.compile(
+    rf"\b(?:{_HTTP_PREFIX}{_HTTP_SEP}429|too\s+many\s+requests|rate[-_\s]?limit(?:ed|_error|_exceeded)?)\b"
 )
 NAMES = {"claude": "Claude", "codex": "Codex", "opencode": "OpenCode", "pi": "Pi", "agy": "Antigravity", "gemini": "Gemini"}
 CLAUDE_URL = "https://api.anthropic.com/api/oauth/usage"
@@ -547,9 +550,11 @@ def pi():
 
 AGY_URL = "https://daily-cloudcode-pa.googleapis.com/v1internal:"
 GEMINI_URL = "https://cloudcode-pa.googleapis.com/v1internal:"
-GOOGLE_SPANS = {"5h": "5h", "weekly": "Week", "daily": "Day"}
+AGY_CLI_TIMEOUT = 15
+GOOGLE_SPANS = {"5h": "5h", "weekly": "Week", "week": "Week", "1w": "Week", "7d": "Week", "daily": "Day", "day": "Day"}
 GOOGLE_META = {"ideType": "IDE_UNSPECIFIED", "platform": "PLATFORM_UNSPECIFIED", "pluginType": "GEMINI"}
 OTHERS = ("Claude", "GPT")  # model families that aren't Gemini
+ALL_GOOGLE_FAMS = frozenset(("Gemini", *OTHERS))
 
 
 def _family(model):
@@ -590,33 +595,68 @@ def google_pools(buckets, covered=frozenset()):
     return sorted((w for w, _ in out), key=lambda w: w["label"])
 
 
-def _summary_wins(g, prefix):
+def _bucket_rem(b):
+    rem = b.get("remainingFraction")
+    return b.get("remaining_fraction") if rem is None else rem
+
+
+def _bucket_reset(b):
+    reset = b.get("resetTime")
+    return b.get("reset_time") if reset is None else reset
+
+
+def _summary_wins(g):
     order = list(GOOGLE_SPANS)
-    bs = [(str(b.get("window")), b) for b in g.get("buckets") or [] if isinstance(b, dict) and _num(b.get("remainingFraction"))]
+    bs = [
+        (str(b.get("window") or "").strip().lower(), rem, _bucket_reset(b))
+        for b in g.get("buckets") or []
+        if isinstance(b, dict) and _num(rem := _bucket_rem(b))
+    ]
     bs.sort(key=lambda kb: order.index(kb[0]) if kb[0] in order else len(order))
-    return [w for k, b in bs if (w := _win(prefix + GOOGLE_SPANS.get(k, "Limit"), (1 - b["remainingFraction"]) * 100, b.get("resetTime")))]
+    return [w for k, rem, reset in bs if (w := _win(GOOGLE_SPANS.get(k, "Limit"), (1 - rem) * 100, reset))]
 
 
 def _scope_fams(text):
     return {fam for fam in (*OTHERS, "Gemini") if fam.lower() in text.lower()}
 
 
+def _collision_prefix(name, fams, peers):
+    words = name.split()
+    if not words:
+        return ""
+    fam_low = {f.lower() for f in fams}
+    shared = set.intersection(*({w.strip(":+-").lower() for w in p.split()} for p in peers)) if len(peers) > 1 else set()
+    skip = fam_low | shared | {""}
+    word = next((w for w in words if w.strip(":+-").lower() not in skip), words[0])
+    return f"{word} "
+
+
 def google_summary(d):
-    """retrieveUserQuotaSummary's groups -> (windows, the model families they cover). Each window's `scope` is its group's
-    name and description: the models it counts.
-    One group's windows are 5h and Week; with several, each is prefixed with its group's first word."""
+    """Quota summary groups (agy usage --json or retrieveUserQuotaSummary) -> (windows, the model families they cover).
+    Each window's `scope` is its group's name and description: the models it counts.
+    Groups with distinct family scopes use plain span labels (5h, Week); colliding same-family groups prefix their distinguishing word."""
     groups = [g for g in d.get("groups") if isinstance(g, dict)] if isinstance(d.get("groups"), list) else []
-    wins, covered = [], set()
+    parsed = []
+    fam_names: dict[frozenset[str], list[str]] = {}
     for g in groups:
-        name = str(g.get("displayName") or "")
-        got = _summary_wins(g, f"{name.split()[0]} " if len(groups) > 1 and name.strip() else "")
-        scope = f"{name} {g.get('description') or ''}".strip()  # the models it counts, whether the name or the description says so
+        name = str(g.get("displayName") or g.get("name") or "")
+        desc = g.get("description") or ""
+        scope = f"{name} {desc}".strip()  # the models it counts, whether the name or the description says so
+        fams = frozenset(_scope_fams(scope))
+        if got := _summary_wins(g):
+            parsed.append((name, scope, fams, got))
+            fam_names.setdefault(fams, []).append(name)
+    wins, covered = [], set[str]()
+    for name, scope, fams, got in parsed:
+        peers = fam_names[fams]
+        prefix = _collision_prefix(name, fams, peers) if len(peers) > 1 else ""
         for w in got:
+            if prefix:
+                w["label"] = prefix + w["label"]
             if scope:
                 w["scope"] = scope
         wins += got
-        if got:
-            covered |= _scope_fams(scope)
+        covered |= fams or ALL_GOOGLE_FAMS  # an unscoped group covers every family, matching counts_gemini / _window_applies
     return wins, covered
 
 
@@ -640,6 +680,44 @@ def _google_try(fn):
         return None, e
 
 
+def _agy_cli_usage():
+    """Run `agy --no-server usage --json` and return (windows, covered) from its summary groups, or raise Failed."""
+    cmd = [harness.binary("agy"), "--no-server", "usage", "--json"]
+    home = Path.home()
+    try:
+        p = subprocess.run(
+            cmd,
+            cwd=home if home.is_dir() else None,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=AGY_CLI_TIMEOUT,
+        )
+    except subprocess.TimeoutExpired as e:
+        raise Failed("agy usage timed out", "timeout") from e
+    except OSError as e:
+        raise Failed("couldn't run agy usage", "cli") from e
+    if p.returncode != 0:
+        msg = f"{p.stdout}\n{p.stderr}".lower()
+        if _HTTP_RATE_LIMIT_RE.search(msg):
+            raise Failed("rate limited: trying again in 5 minutes", "rate_limit", RATE_WAIT)
+        raise Failed("agy usage failed", "cli")
+    try:
+        d = json.loads(p.stdout)
+    except ValueError as e:
+        raise Failed("unreadable answer from agy usage", "parse") from e
+    cmd_obj = d.get("command") if isinstance(d, dict) else None
+    data = cmd_obj.get("data") if isinstance(cmd_obj, dict) else None
+    if not (isinstance(d, dict) and d.get("status") == "SUCCESS" and isinstance(data, dict) and isinstance(data.get("groups"), list)):
+        raise Failed("unreadable answer from agy usage", "parse")
+    wins, covered = google_summary(data)
+    if not wins:
+        raise Failed("agy usage returned no quota windows", "parse")
+    return wins, covered
+
+
 def agy():
     import harness  # noqa: PLC0415
     t = (_json(harness.agy_home() / "antigravity-oauth-token") or {}).get("token")
@@ -648,17 +726,32 @@ def agy():
     if _expired(t.get("expiry")):
         raise Failed("token expired: agy renews it on its next run", "expired")
     hdr = {"Authorization": f"Bearer {t['access_token']}", "User-Agent": "antigravity (greenlight-usage)"}
-    summary, e1 = _google_try(lambda: google_summary(_get(AGY_URL + "retrieveUserQuotaSummary", hdr, {})))
-    quota, e2 = _google_try(lambda: _get(AGY_URL + "retrieveUserQuota", hdr, {}))
-    if quota is None:  # the card is the Gemini pools: without them it's a failed refresh that keeps the last ones, not an empty card
-        raise e1 or e2 or Failed("no answer from the usage API")
-    wins, covered = summary or ([], frozenset())
-    wins = wins + google_pools(quota.get("buckets"), covered)
+    cli_summary, e_cli = _google_try(_agy_cli_usage)
+    if e_cli and e_cli.code == "rate_limit":
+        raise e_cli
+    src = "cli" if cli_summary is not None else "api"
+    summary, e1 = (cli_summary, None) if cli_summary is not None else _google_try(
+        lambda: google_summary(_get(AGY_URL + "retrieveUserQuotaSummary", hdr, {}))
+    )
+    wins, covered = summary or ([], set())
+    has_gemini_summary = any(counts_gemini(w) for w in wins)
+    all_covered = covered >= ALL_GOOGLE_FAMS
+    if not all_covered:
+        quota, e2 = _google_try(lambda: _get(AGY_URL + "retrieveUserQuota", hdr, {}))
+        if quota is None and not has_gemini_summary:  # without Gemini summary windows or per-model pools, fail and keep the last reading
+            raise e1 or e2 or Failed("no answer from the usage API")
+        if quota is not None:
+            wins = wins + google_pools(quota.get("buckets"), covered)
     lca, _ = _google_try(lambda: _get(AGY_URL + "loadCodeAssist", hdr, {"metadata": {**GOOGLE_META, "ideType": "ANTIGRAVITY"}}))
-    # Without the summary the per-model pools don't show its limits (a spent Claude week reads full): `_no_summary` has merge()
-    # keep the last summary windows that haven't reset, for routing.
-    return {"windows": [w for w in wins if counts_gemini(w)], "other": [w for w in wins if not counts_gemini(w)], "src": "api",
-            **_google_plan(lca or {}), **({"_no_summary": True} if summary is None else {})}
+    # Any family omitted from the summary keeps its last non-reset summary windows via merge() so partial responses never drop caps.
+    retain = {} if all_covered else {"_retain_except": sorted(covered)}
+    return {
+        "windows": [w for w in wins if counts_gemini(w)],
+        "other": [w for w in wins if not counts_gemini(w)],
+        "src": src,
+        **_google_plan(lca or {}),
+        **retain,
+    }
 
 
 def _gemini_auth(root):
@@ -725,11 +818,26 @@ def fetch(name, *, allow_rollout=True):
 KEPT = ("windows", "other", "at", "plan", "src")  # what a failed refresh keeps from the last good one
 
 
+def _retained_summary(old, now, covered=frozenset()):
+    """Non-reset summary windows from `old` whose family scope isn't already covered by the fresh summary."""
+    prev = [w for k in ("windows", "other") if isinstance(old.get(k), list) for w in old[k]]
+    out = []
+    for w in prev:
+        if not (isinstance(w, dict) and w.get("scope") and _num(w.get("resets")) and w["resets"] > now):
+            continue
+        fams = _scope_fams(str(w["scope"]))
+        if (fams or ALL_GOOGLE_FAMS) <= covered:
+            continue
+        out.append({**w, "retained": True})
+    return out
+
+
 def merge(old, new):
     """A failed refresh keeps the last windows it had (shown with their age). An older rollout fallback never clobbers a fresher reading.
-    An agy refresh without its summary keeps the last summary windows that haven't reset, in `other` (routing and display)."""
+    An agy refresh without a full summary keeps the last uncovered summary windows that haven't reset, in `other` (routing and display)."""
     fail_note = new.get("_fail")
-    clean = {k: v for k, v in new.items() if k not in ("_fail", "_no_summary")}
+    retain_except = new.get("_retain_except")
+    clean = {k: v for k, v in new.items() if k not in ("_fail", "_retain_except")}
     if not (isinstance(old, dict) and (old.get("windows") or old.get("other"))):
         return clean
     if clean["state"] == "failed":
@@ -739,11 +847,8 @@ def merge(old, new):
         if fail_note:
             kept.update(state="failed", note=fail_note)
         return kept
-    if new.get("_no_summary"):  # agy's summary failed: its last group windows (`scope`), on the card or not, stand for routing
-        now = time.time()  # until they reset (one without a reset would look fresh forever under the new `at`)
-        prev = [w for k in ("windows", "other") if isinstance(old.get(k), list) for w in old[k]]
-        last = [{**w, "retained": True} for w in prev if isinstance(w, dict) and w.get("scope") and _num(w.get("resets")) and w["resets"] > now]
-        clean["other"] = last + clean.get("other", [])
+    if isinstance(retain_except, list):
+        clean["other"] = _retained_summary(old, time.time(), frozenset(retain_except)) + clean.get("other", [])
     return clean
 
 

@@ -645,6 +645,28 @@ def test_agy_other_windows_cap_claude_models_only(harness_env, gl_home, monkeypa
     agy["other"] = "junk"
     (gl_home / "usage.json").write_text(json.dumps({"p": {"agy": agy}}))
     assert harness.is_capped("agy", "claude-opus-5-5-high", now=now) is None
+    # New agy 5h + Week Gemini shape: default (model=None) and Gemini models cap on Gemini Week, never on Claude+GPT Week
+    gem_scope = "Gemini Models Models within this group: Gemini 4 Neon, Gemini 4 Carbon"
+    agy_weekly = {
+        "id": "agy", "state": "ok", "at": int(now - 30),
+        "windows": [{"label": "5h", "pct": 20.0, "resets": int(now + 10_000), "scope": gem_scope},
+                    {"label": "Week", "pct": 100.0, "resets": int(now + 400_000), "scope": gem_scope}],
+        "other": [{"label": "5h", "pct": 0.0, "resets": None, "scope": scope},
+                  {"label": "Week", "pct": 0.0, "resets": int(now + 80_000), "scope": scope}],
+    }
+    (gl_home / "usage.json").write_text(json.dumps({"p": {"agy": agy_weekly}}))
+    assert harness.is_capped("agy", now=now) == "usage_cap"
+    assert harness_limits.cap_until("agy", now=now) == now + 400_000
+    assert harness.uncapped_first(["agy", "codex"], now=now) == ["codex", "agy"]
+    assert harness.is_capped("agy", "gemini-4-neon-high", now=now) == "usage_cap"
+    assert harness.is_capped("agy", "claude-opus-5-5-high", now=now) is None
+    # Flip: Gemini uncapped, Claude+GPT Week at 100% -> default agy stays uncapped, Claude model caps
+    agy_weekly["windows"][1]["pct"] = 60.0
+    agy_weekly["other"][1]["pct"] = 100.0
+    (gl_home / "usage.json").write_text(json.dumps({"p": {"agy": agy_weekly}}))
+    assert harness.is_capped("agy", now=now) is None
+    assert harness.uncapped_first(["agy", "codex"], now=now) == ["agy", "codex"]
+    assert harness.is_capped("agy", "claude-opus-5-5-high", now=now) == "usage_cap"
 
 
 def test_ask_never_reads_model_prose_or_events_as_provider_errors(harness_env, gl_home, monkeypatch):

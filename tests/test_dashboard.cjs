@@ -5279,6 +5279,33 @@ test("Antigravity's meter reads its own windows: a full Claude + GPT pool stays 
   await page.keyboard.press("Escape");
 });
 
+test("Antigravity 5h and weekly pools render cleanly under Gemini and Claude + GPT without duplicating labels", async page => {
+  const r5h = NOW_S() + 10800, r1w = NOW_S() + 5 * 86400, r3p = NOW_S() + 86400;
+  const usage = [{
+    id: "agy", name: "Antigravity", state: "ok", plan: "Google AI Ultra", at: NOW_S(),
+    windows: [{label: "5h", pct: 19.5, resets: r5h}, {label: "Week", pct: 59.7, resets: r1w}],
+    pools: [
+      {label: "5h", pct: 19.5, resets: r5h, family: "Gemini"},
+      {label: "Week", pct: 59.7, resets: r1w, family: "Gemini"},
+      {label: "5h", pct: 0, resets: null, family: "Claude + GPT"},
+      {label: "Week", pct: 100, resets: r3p, family: "Claude + GPT"},
+    ],
+  }];
+  await page.evaluate(u => mc.update({...u, ts: Date.now() / 1000}), {...SNAP, usage});
+  const [m] = (await meters(page)).filter(x => x.id === "agy");
+  assert.match(m.text, /^60%(?:4d 23h|5d 0h)$/, "footer headline picks the tightest Gemini window (Week over 5h), ignoring Claude + GPT 100%");
+  assert.equal(m.tone, "", "headline stays neutral when only Claude + GPT is at 100%");
+  assert.match(m.title, /Gemini 5h: 20% used[\s\S]*Gemini Week: 60% used[\s\S]*Claude \+ GPT 5h: 0% used[\s\S]*Claude \+ GPT Week: 100% used/);
+  assert.doesNotMatch(m.title, /Gemini Gemini|Claude \+ GPT Claude/, "tooltips never repeat family names");
+  await page.click("#foot .um[data-id=agy]");
+  assert.deepEqual(await page.locator("#umpop .uwin .ul").allTextContents(), ["5h", "Week", "5h", "Week"]);
+  assert.deepEqual(await page.locator("#umpop .uwin .upct").allTextContents(), ["20%", "60%", "0%", "100%"]);
+  const notes = await page.locator("#umpop .unote").allTextContents();
+  assert.deepEqual(notes.slice(0, 2), ["Gemini", "Claude + GPT"]);
+  await page.keyboard.press("Escape");
+  assert.equal(await page.$("#umpop"), null);
+});
+
 test("usage meters: one per agent at the footer's right end, in config order: normal, near the limit, n/a and failed", async page => {
   await page.evaluate(u => mc.update({ts: Date.now() / 1000, scanned: 1, pucks: [], usage: u}), USAGE());
   const m = await meters(page);
@@ -7661,6 +7688,277 @@ test("cleanup-skipped merged puck stays on Done shelf and shows page callout", a
   assert.match(box, /827f40b9 follow-up tweak/);
   assert.match(box, /Inspect diff/);
   assert.match(box, /Discard & remove/);
+});
+
+test("full send confidence dial: detents, slider keyboard control, YOLO indicator, persistence and error rollback (#743)", async page => {
+  // Visible even when Full send has zero workspaces
+  await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, {ts: 1, scanned: 1, pucks: [puck("plan-a", "Alpha", "working")]});
+  assert.ok(await page.isVisible("#fs-dial"), "dial should render on empty Full send view too");
+  assert.equal(await page.getAttribute("#fs-dial", "data-zone"), "balanced");
+  assert.equal(await page.textContent("#fs-conf-badge"), "75%");
+  assert.match(await page.textContent("#fs-conf-desc"), /75%/);
+  assert.equal(await page.evaluate(() => document.getElementById("fs-dial").classList.contains("yolo")), false);
+
+  // Switch to a populated Full send snapshot
+  await page.evaluate(s => mc.update(s), fsSnap({full_send: {model: "claude-opus-5-5", effort: "high", label: "Opus 5.5 · high", min_confidence: 0.75, zone: "balanced", yolo: false}}));
+  assert.equal(await page.getAttribute("#fs-conf-z-balanced", "aria-pressed"), "true");
+
+  // Click Bold detent -> posts confidence command, updates live summary and badge
+  await page.click("#fs-conf-z-bold");
+  let sent = await posts(page, "fullsend");
+  assert.equal(sent.length, 1);
+  assert.deepEqual({cmd: sent[0].cmd, op: sent[0].op, value: sent[0].value}, {cmd: "fullsend", op: "confidence", value: 0.5});
+  assert.equal(await page.getAttribute("#fs-dial", "data-zone"), "bold");
+  assert.equal(await page.textContent("#fs-conf-badge"), "50%");
+  assert.match(await page.textContent("#fs-conf-desc"), /50%/);
+  await page.evaluate(seq => mc.fullsendConf({ok: true, min_confidence: 0.5, zone: "bold", yolo: false, seq}), sent[0].seq);
+  assert.equal(await page.getAttribute("#fs-conf-z-bold", "aria-pressed"), "true");
+
+  // Keyboard ArrowRight on range slider turns dial all the way to YOLO mode
+  await page.focus("#fs-conf-dial");
+  await page.keyboard.press("ArrowRight");
+  sent = await posts(page, "fullsend");
+  assert.equal(sent.length, 2);
+  assert.deepEqual({cmd: sent[1].cmd, op: sent[1].op, value: sent[1].value}, {cmd: "fullsend", op: "confidence", value: 0});
+  assert.equal(await page.evaluate(() => document.getElementById("fs-dial").classList.contains("yolo")), true, "YOLO class missing");
+  assert.equal(await page.getAttribute("#fs-dial", "data-zone"), "yolo");
+  assert.match(await page.textContent("#fs-conf-badge"), /YOLO · 0%/);
+  assert.match(await page.textContent("#fs-conf-desc"), /No confidence pauses.*safety guards/i);
+  await page.evaluate(seq => mc.fullsendConf({ok: true, min_confidence: 0, zone: "yolo", yolo: true, seq}), sent[1].seq);
+
+  // Snapshot reload keeps YOLO persisted
+  await page.evaluate(s => mc.update(s), fsSnap({ts: 5, full_send: {model: "claude-opus-5-5", effort: "high", label: "Opus 5.5 · high", min_confidence: 0, zone: "yolo", yolo: true}}));
+  assert.equal(await page.evaluate(() => document.getElementById("fs-dial").classList.contains("yolo")), true);
+  assert.equal(await page.getAttribute("#fs-conf-z-yolo", "aria-pressed"), "true");
+
+  // Save failure shows error toast and rolls dial back to last persisted setting (YOLO)
+  await page.click("#fs-conf-z-cautious");
+  sent = await posts(page, "fullsend");
+  assert.equal(sent.at(-1).value, 0.9);
+  assert.equal(await page.getAttribute("#fs-dial", "data-zone"), "cautious");
+  await page.evaluate(seq => mc.fullsendConf({ok: false, error: "config.json read-only", seq}), sent.at(-1).seq);
+  assert.match(await page.textContent(".toast"), /Confidence dial didn't save.*read-only/);
+  assert.equal(await page.getAttribute("#fs-dial", "data-zone"), "yolo", "failed save did not revert dial");
+  await page.click(".toast button[aria-label='Dismiss']");
+
+  // Hand-edited custom threshold in config.json displays exact percentage (and tiny > 0 shows <1%)
+  await page.evaluate(s => mc.update(s), fsSnap({ts: 6, full_send: {model: "claude-opus-5-5", effort: "high", label: "Opus 5.5 · high", min_confidence: 0.65, zone: "balanced", yolo: false}}));
+  assert.equal(await page.getAttribute("#fs-dial", "data-zone"), "balanced");
+  assert.equal(await page.textContent("#fs-conf-badge"), "65%");
+  await page.evaluate(s => mc.update(s), fsSnap({ts: 7, full_send: {model: "claude-opus-5-5", effort: "high", label: "Opus 5.5 · high", min_confidence: 0.001, zone: "bold", yolo: false}}));
+  assert.equal(await page.getAttribute("#fs-dial", "data-zone"), "bold");
+  assert.equal(await page.textContent("#fs-conf-badge"), "<1%");
+  assert.match(await page.textContent("#fs-conf-desc"), /Proceeds above 0%/);
+
+  // Out-of-order seq replies, heartbeat non-clear, in-flight stream frame hold, multi-window superseding, and TTL expiry
+  await page.evaluate(s => mc.update(s), fsSnap({ts: 8, full_send: {model: "claude-opus-5-5", effort: "high", label: "Opus 5.5 · high", min_confidence: 0.75, zone: "balanced", yolo: false}}));
+  await page.click("#fs-conf-z-bold");
+  await page.click("#fs-conf-z-yolo");
+  sent = await posts(page, "fullsend");
+  const [seqBold, seqYolo] = sent.slice(-2).map(m => m.seq);
+  // Newer YOLO reply arrives first, then a heartbeat, then a stale pre-save snapshot, then stale seqBold: dial stays YOLO!
+  await page.evaluate(seq => mc.fullsendConf({ok: true, min_confidence: 0, zone: "yolo", yolo: true, seq, gen: 2}), seqYolo);
+  await page.evaluate(() => mc.heartbeat({ts: 9}));
+  await page.evaluate(s => mc.update(s), fsSnap({ts: 9, full_send: {model: "claude-opus-5-5", effort: "high", label: "Opus 5.5 · high", min_confidence: 0.75, zone: "balanced", yolo: false}}));
+  assert.equal(await page.getAttribute("#fs-dial", "data-zone"), "yolo", "heartbeat + in-flight pre-save snapshot snapped dial back");
+  await page.evaluate(seq => mc.fullsendConf({ok: true, min_confidence: 0.5, zone: "bold", yolo: false, seq, gen: 1}), seqBold);
+  assert.equal(await page.getAttribute("#fs-dial", "data-zone"), "yolo", "stale out-of-order seq overwrote newer YOLO");
+  // Multi-window superseding: local unacked click (saved: false) is cleanly unlocked by authoritative peer broadcast (higher gen, no seq)
+  await page.click("#fs-conf-z-bold");
+  await page.evaluate(() => mc.fullsendConf({ok: true, min_confidence: 0.9, zone: "cautious", yolo: false, gen: 3}));
+  assert.equal(await page.getAttribute("#fs-dial", "data-zone"), "cautious", "peer broadcast failed to unlock superseded window");
+  // Bounded TTL with string rev + heartbeats: external CLI edit arrives within 15s hold, then heartbeat after >15s expires hold and syncs dial in place
+  await page.evaluate(s => mc.update(s), fsSnap({ts: 10, rev: "boot:2", full_send: {model: "claude-opus-5-5", effort: "high", label: "Opus 5.5 · high", min_confidence: 0.65, zone: "balanced", yolo: false}}));
+  assert.equal(await page.getAttribute("#fs-dial", "data-zone"), "cautious", "external edit within 15s still held until grace window expires");
+  await page.evaluate(() => mc.heartbeat({ts: 10.5}));
+  assert.equal(await page.getAttribute("#fs-dial", "data-zone"), "cautious", "heartbeat within 15s must not clear hold");
+  await page.evaluate(() => { ui.fsConfPending.at = Date.now() - 20000; mc.heartbeat({ts: 11}) });
+  assert.equal(await page.getAttribute("#fs-dial", "data-zone"), "balanced", "heartbeat after >15s did not expire pending hold");
+  assert.equal(await page.textContent("#fs-conf-badge"), "65%", "heartbeat TTL expiry did not sync dial DOM on unchanged rev");
+  // Same-gen fallback broadcast followed by error reply keeps confirmed fallback hold; empty rollback clears unacked optimistic hold
+  await page.click("#fs-conf-z-yolo");
+  const seqErr = (await posts(page, "fullsend")).at(-1).seq;
+  await page.evaluate(seq => {
+    mc.fullsendConf({ok: true, min_confidence: 0.5, zone: "bold", yolo: false, gen: 4});
+    mc.fullsendConf({ok: false, error: "ssh failed", seq, gen: 4});
+  }, seqErr);
+  assert.equal(await page.getAttribute("#fs-dial", "data-zone"), "bold");
+  assert.equal(await page.evaluate(() => ui.fsConfPending?.saved === true && ui.fsConfPending?.val === 0.5), true, "same-gen error wiped confirmed fallback hold");
+  await page.click("#fs-conf-z-yolo");
+  await page.evaluate(() => mc.fullsendConf({ok: true, gen: 5}));
+  assert.equal(await page.evaluate(() => ui.fsConfPending), null, "empty rollback locked failed optimistic value");
+  await page.evaluate(s => mc.update(s), fsSnap({ts: 11.5, rev: "boot:3", full_send: {model: "claude-opus-5-5", effort: "high", label: "Opus 5.5 · high", min_confidence: 0.65, zone: "balanced", yolo: false}}));
+  assert.equal(await page.textContent("#fs-conf-badge"), "65%");
+
+  // Real pointer drag-and-return on custom 0.65 posts 0 saves and preserves 65%
+  const beforeDragN = (await posts(page, "fullsend")).length;
+  const rBox = await page.locator("#fs-conf-dial").boundingBox();
+  const yMid = rBox.y + rBox.height / 2;
+  const xBal = rBox.x + rBox.width * (1 / 3), xYolo = rBox.x + rBox.width - 2;
+  await page.mouse.move(xBal, yMid);
+  await page.mouse.down();
+  await page.mouse.move(xYolo, yMid, {steps: 4});
+  await page.mouse.move(xBal, yMid, {steps: 4});
+  await page.mouse.up();
+  await page.waitForTimeout(30);
+  assert.equal((await posts(page, "fullsend")).length, beforeDragN, "drag-and-return on custom 0.65 unexpectedly saved");
+  assert.equal(await page.textContent("#fs-conf-badge"), "65%", "drag-and-return clobbered custom 65%");
+  assert.equal(await page.evaluate(() => ui.fsConfDrag), null, "drag-and-return left ui.fsConfDrag stuck");
+
+  // Real pointer drag from Balanced to YOLO commits ONCE (no pointerup+change double-post)
+  await page.mouse.move(xBal, yMid);
+  await page.mouse.down();
+  await page.mouse.move(xYolo, yMid, {steps: 5});
+  await page.mouse.up();
+  await page.waitForTimeout(30);
+  const afterDrag = await posts(page, "fullsend");
+  assert.equal(afterDrag.length, beforeDragN + 1, "real pointer drag double-posted save RPC");
+  assert.equal(afterDrag.at(-1).value, 0);
+  await page.evaluate(seq => mc.fullsendConf({ok: true, min_confidence: 0, zone: "yolo", yolo: true, seq, gen: 6}), afterDrag.at(-1).seq);
+  await page.evaluate(s => mc.update(s), fsSnap({ts: 12, full_send: {model: "claude-opus-5-5", effort: "high", label: "Opus 5.5 · high", min_confidence: 0, zone: "yolo", yolo: true}}));
+
+  // Cancelled drag (pointercancel) reverts without saving; mid-drag DOM rebuild clears ui.fsConfDrag
+  const beforeCancelN = (await posts(page, "fullsend")).length;
+  await page.evaluate(() => {
+    const r = document.getElementById("fs-conf-dial");
+    r.value = "0"; r.dispatchEvent(new Event("input", {bubbles: true}));
+    r.dispatchEvent(new Event("pointercancel", {bubbles: true}));
+  });
+  assert.equal((await posts(page, "fullsend")).length, beforeCancelN, "pointercancel committed cancelled drag");
+  assert.equal(await page.getAttribute("#fs-dial", "data-zone"), "yolo");
+  assert.equal(await page.evaluate(() => ui.fsConfDrag), null);
+  await page.evaluate(() => {
+    const r = document.getElementById("fs-conf-dial");
+    r.value = "0"; r.dispatchEvent(new Event("input", {bubbles: true}));
+  });
+  await page.evaluate(s => { s.pucks[2].why = "CI updated mid-drag"; s.pucks[2].sig += ":drag"; mc.update(s) }, fsSnap({ts: 12, full_send: {model: "claude-opus-5-5", effort: "high", label: "Opus 5.5 · high", min_confidence: 0, zone: "yolo", yolo: true}}));
+  assert.equal(await page.evaluate(() => ui.fsConfDrag), null, "mid-drag DOM rebuild left ui.fsConfDrag stuck");
+  assert.equal(await page.getAttribute("#fs-dial", "data-zone"), "yolo");
+});
+
+test("full send confidence dial: explainability popover, Escape/outside-click close, and 480px layout in light and dark (#743)", async page => {
+  await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, fsSnap({full_send: {model: "claude-opus-5-5", effort: "high", label: "Opus 5.5 · high", min_confidence: 0.65, zone: "balanced", yolo: false}}));
+  await page.click(".fsrow[data-fs='plan-c']");
+  assert.equal(await page.evaluate(() => ui.fsSel), "plan-c");
+
+  // Info button opens explainability popover with all 4 zones, custom indicator, and YOLO boundaries
+  await page.click("#fs-conf-info");
+  assert.equal(await page.getAttribute("#fs-conf-info", "aria-expanded"), "true");
+  assert.ok(await page.isVisible("#fs-conf-pop"));
+  const popText = await page.textContent("#fs-conf-pop");
+  assert.match(popText, /orchestrator\.min_confidence/);
+  assert.match(popText, /Cautious.*Balanced.*Bold.*YOLO/s);
+  assert.match(popText, /65% \(custom\)/);
+  assert.match(popText, /Always stops, even in YOLO/);
+  assert.match(popText, /Human gates:.*sign-offs.*held merges/i);
+
+  // While popover is open, '?' and '/' do not bleed through to shortcuts sheet or search box
+  await page.keyboard.press("?");
+  assert.equal(await page.locator(".kdlg").count(), 0, "'?' opened shortcuts sheet behind open confidence popover");
+  await page.keyboard.press("/");
+  assert.notEqual(await page.evaluate(() => document.activeElement?.id), "q", "'/' stole focus to search behind open popover");
+
+  // Snapshot refresh updates popover in place without losing focus on close button
+  await page.focus("#fs-conf-pop-close");
+  await page.evaluate(s => mc.update(s), fsSnap({ts: 5, full_send: {model: "claude-opus-5-5", effort: "high", label: "Opus 5.5 · high", min_confidence: 0, zone: "yolo", yolo: true}}));
+  assert.equal(await page.evaluate(() => document.activeElement?.id), "fs-conf-pop-close", "snapshot refresh dropped focus inside popover");
+  assert.equal(await page.locator("#fs-conf-pop li[data-zone=yolo].cur").count(), 1, "popover highlight did not update in place");
+
+  // Escape closes popover and restores focus to info button WITHOUT clearing selected row
+  await page.keyboard.press("Escape");
+  assert.equal(await page.locator("#fs-conf-pop").count(), 0);
+  assert.equal(await page.getAttribute("#fs-conf-info", "aria-expanded"), "false");
+  assert.equal(await page.evaluate(() => document.activeElement.id), "fs-conf-info");
+  assert.equal(await page.evaluate(() => ui.fsSel), "plan-c", "Esc on popover cleared selected workspace");
+
+  // Selected zone button keeps a visible focus-visible ring when keyboard focused (Tab skips buttons on macOS WebKit without Full Keyboard Access)
+  await page.focus("#fs-conf-dial");
+  await page.keyboard.press("ArrowLeft"); await page.keyboard.press("ArrowRight");
+  await page.focus("#fs-conf-z-yolo");
+  const yoloFocus = await page.$eval("#fs-conf-z-yolo", el => ({active: document.activeElement === el, fv: el.matches(":focus-visible"), shadow: getComputedStyle(el).boxShadow}));
+  assert.ok(yoloFocus.active, "YOLO zone button was not focused");
+  if (ENGINE === "chromium" || yoloFocus.fv) assert.notEqual(yoloFocus.shadow, "none", `selected YOLO zone button lost its focus-visible ring: ${JSON.stringify(yoloFocus)}`);
+
+  // Outside click closes popover
+  await page.click("#fs-conf-info");
+  assert.ok(await page.isVisible("#fs-conf-pop"));
+  await page.click(".fshead h2");
+  assert.equal(await page.locator("#fs-conf-pop").count(), 0);
+
+  // CI 1024x642 split-window dashboard viewport (584x642 -> 508x570 .fsv): dial stays single-row (32px), zero overflow, and #fs-grip drags -60 then -40 reach h0+60 and h0+100
+  const yoloConf = {model: "claude-opus-5-5", effort: "high", label: "Opus 5.5 · high", min_confidence: 0, zone: "yolo", yolo: true};
+  await resizeTo(page, 584, 642);
+  let fsTs = 10;
+  for (const [label, fsConf] of [
+    ["balanced", {model: "claude-opus-5-5", effort: "high", label: "Opus 5.5 · high", min_confidence: 0.75, zone: "balanced", yolo: false}],
+    ["yolo", yoloConf],
+  ]) {
+    await page.evaluate(s => { fsGripReset(); mc.update(s) }, fsSnap({ts: fsTs++, full_send: fsConf}));
+    const d0 = await page.evaluate(() => {
+      const dial = document.getElementById("fs-dial"), log = document.querySelector(".fslog");
+      return {h0: log.offsetHeight, dialH: Math.round(dial.getBoundingClientRect().height), overflow: dial.scrollWidth > dial.clientWidth + 1};
+    });
+    assert.ok(d0.dialH <= 34 && !d0.overflow, `584x642 ${label} dial wrapped or overflowed: ${JSON.stringify(d0)}`);
+    for (const [dy, want] of [[-60, d0.h0 + 60], [-40, d0.h0 + 100]]) {
+      const g = await page.locator("#fs-grip").boundingBox();
+      const gx = g.x + g.width / 2, gy = g.y + g.height / 2;
+      await page.mouse.move(gx, gy); await page.mouse.down(); await page.mouse.move(gx, gy + dy, {steps: 4}); await page.mouse.up();
+      const got = await page.evaluate(() => document.querySelector(".fslog").offsetHeight);
+      assert.ok(Math.abs(got - want) <= 1, `584x642 ${label} drag ${dy}: expected ${want}, got ${got}`);
+    }
+  }
+  await page.evaluate(() => fsGripReset());
+
+  // Zero horizontal overflow or badge/info collision across every container breakpoint (YOLO active, normal + widened glyphs)
+  for (const wideFont of [false, true]) {
+    await page.evaluate(on => {
+      const v = on ? "0.4px" : "";
+      for (const el of document.querySelectorAll("#fs-dial, #fs-dial button")) el.style.letterSpacing = v;
+    }, wideFont);
+    for (const w of [480, 569, 570, 584, 714, 715, 804, 805, 1003, 1004, 1300]) {
+      await resizeTo(page, w, 642);
+      const ov = await page.evaluate(() => {
+        const dial = document.getElementById("fs-dial"), sum = dial.querySelector(".fsdial-sum");
+        const dr = dial.getBoundingClientRect(), br = document.getElementById("fs-conf-badge").getBoundingClientRect(), ir = document.getElementById("fs-conf-info").getBoundingClientRect();
+        const sameRow = Math.abs(br.top - ir.top) < br.height;
+        return {
+          w: innerWidth, sw: dial.scrollWidth, cw: dial.clientWidth,
+          sumSw: sum.scrollWidth, sumCw: sum.clientWidth,
+          inView: dr.left >= 0 && dr.right <= innerWidth + 1,
+          noOverlap: !sameRow || br.right <= ir.left + 0.5,
+        };
+      });
+      assert.ok(ov.sw <= ov.cw + 1 && ov.sumSw <= ov.sumCw + 1 && ov.inView && ov.noOverlap,
+        `YOLO dial collision/overflow at ${w}px (wideFont=${wideFont}): ${JSON.stringify(ov)}`);
+    }
+  }
+  await page.evaluate(() => {
+    for (const el of document.querySelectorAll("#fs-dial, #fs-dial button")) el.style.letterSpacing = "";
+  });
+
+  // Narrow 480px layout in both light and dark modes (YOLO active): zero horizontal overflow and popover stays inside viewport
+  await resizeTo(page, 480, 640);
+  for (const app of ["light", "dark"]) {
+    await page.evaluate(a => document.documentElement.setAttribute("data-appearance", a), app);
+    await page.click("#fs-conf-info");
+    const fit = await page.evaluate(() => {
+      const dial = document.getElementById("fs-dial"), pop = document.getElementById("fs-conf-pop"), btn = document.getElementById("fs-conf-info");
+      const dr = dial.getBoundingClientRect(), pr = pop.getBoundingClientRect(), br = btn.getBoundingClientRect();
+      return {
+        dialScroll: dial.scrollWidth <= dial.clientWidth + 1,
+        dialIn: dr.left >= 0 && dr.right <= innerWidth + 1,
+        popIn: pr.left >= 8 && pr.right <= innerWidth - 8 && pr.top >= br.bottom && pr.bottom <= innerHeight - 8,
+      };
+    });
+    assert.deepEqual(fit, {dialScroll: true, dialIn: true, popIn: true}, `480px ${app} overflow: ${JSON.stringify(fit)}`);
+    await page.keyboard.press("Escape");
+  }
+
+  // Leaving Full send closes the popover cleanly
+  await page.click("#fs-conf-info");
+  assert.ok(await page.isVisible("#fs-conf-pop"));
+  await page.click("#bar .seg button[data-view=overview]");
+  assert.equal(await page.locator("#fs-conf-pop").count(), 0);
 });
 
 (async () => {

@@ -890,6 +890,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     var dashProc: Process?, localDashProc: Process?
     var dashSnapJSON: ValidatedJSON?
     var serverStreamState = DashStreamState(), localStreamState = DashStreamState()
+    var fsConfQueue = FullSendConfQueue()
+    var fsConfWebs = [String: WKWebView]()
     private var lastServerResyncAt = Date.distantPast, lastLocalResyncAt = Date.distantPast
 
     private var waitingForFirstFrame = false

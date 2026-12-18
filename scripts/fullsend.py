@@ -7,7 +7,7 @@ you held, a forge or repo that requires a human approval, a call Chief isn't sur
     fullsend.py off <workspace>            give it back: Chief stops driving it; its agent and work stay
     fullsend.py list [--json]              the workspaces in full send
     fullsend.py integrate --full-send-generation G --head SHA   update a repeatedly conflicting branch under forge policy
-    fullsend.py config [--model M] [--effort E]   print (or change) the full-send model, as JSON
+    fullsend.py config [--model M] [--effort E] [--min-confidence V]   print (or change) the full-send model and confidence threshold, as JSON
 
 $GREENLIGHT_HOME/fullsend.json: {"members": {<worktree path>: {"name", "card", "since", "prev_steward"}}}.
 config.json "full_send": {"model": "claude-opus-5-5", "effort": "high"}: the model is any id or `harness:model` spec
@@ -22,6 +22,7 @@ import argparse
 import contextlib
 import fcntl
 import json
+import math
 import os
 import re
 import sys
@@ -37,6 +38,14 @@ STATE = Path(os.environ.get("GREENLIGHT_HOME") or Path.home() / ".greenlight")
 FILE = STATE / "fullsend.json"
 DEFAULTS = {"model": "claude-opus-5-5", "effort": "high"}
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
+DEFAULT_MIN_CONFIDENCE = 0.75
+YOLO_THRESHOLD = 0.0
+CONFIDENCE_ZONES = {
+    "cautious": 0.90,
+    "balanced": 0.75,
+    "bold": 0.50,
+    "yolo": 0.0,
+}
 
 
 def norm(path):
@@ -843,6 +852,93 @@ def label(c=None):
     return f"{' '.join(out)} · {c['effort']}"
 
 
+def valid_confidence(val):
+    """Return float in [0.0, 1.0] when valid (not bool, finite), else None."""
+    if isinstance(val, bool) or not isinstance(val, int | float):
+        return None
+    f = float(val)
+    if not (math.isfinite(f) and 0.0 <= f <= 1.0):
+        return None
+    r = round(f, 4)
+    return 0.0 if r == 0 else r
+
+
+def _resolve_confidence(threshold=None):
+    val = min_confidence() if threshold is None else valid_confidence(threshold)
+    return DEFAULT_MIN_CONFIDENCE if val is None else val
+
+
+def parse_confidence(raw):
+    """Parse a confidence threshold (0.0-1.0) or named zone (cautious|balanced|bold|yolo). Raises ValueError on bad input."""
+    if isinstance(raw, str):
+        s = raw.strip().lower()
+        if s in CONFIDENCE_ZONES:
+            return CONFIDENCE_ZONES[s]
+        try:
+            raw = float(s)
+        except ValueError:
+            raise ValueError(f"confidence must be 0.0-1.0 or one of {', '.join(CONFIDENCE_ZONES)}") from None
+    v = valid_confidence(raw)
+    if v is None:
+        raise ValueError(f"confidence must be 0.0-1.0 or one of {', '.join(CONFIDENCE_ZONES)}")
+    return v
+
+
+def min_confidence(default=DEFAULT_MIN_CONFIDENCE):
+    """Configured orchestrator.min_confidence from config.json (read live), or `default` when absent or invalid."""
+    try:
+        raw = json.loads((STATE / "config.json").read_text())
+    except (OSError, ValueError):
+        return default
+    orch = raw.get("orchestrator") if isinstance(raw, dict) else None
+    val = valid_confidence(orch.get("min_confidence")) if isinstance(orch, dict) else None
+    return default if val is None else val
+
+
+def confidence_zone(threshold=None):
+    """Map a confidence threshold in [0.0, 1.0] to its named zone: cautious, balanced, bold, or yolo."""
+    val = _resolve_confidence(threshold)
+    if val <= YOLO_THRESHOLD:
+        return "yolo"
+    if val <= 0.60:
+        return "bold"
+    if val <= 0.85:
+        return "balanced"
+    return "cautious"
+
+
+def is_yolo(threshold=None):
+    """True when the confidence threshold is at its minimum (0.0), eliminating confidence-based pauses."""
+    val = min_confidence() if threshold is None else valid_confidence(threshold)
+    return val is not None and val <= YOLO_THRESHOLD
+
+
+def confidence_info(threshold=None):
+    """Public confidence snapshot fields for Full send UI and CLI."""
+    val = _resolve_confidence(threshold)
+    return {"min_confidence": val, "zone": confidence_zone(val), "yolo": is_yolo(val)}
+
+
+def set_min_confidence(value):
+    """Persist orchestrator.min_confidence in config.json under config.lock, preserving all other keys."""
+    val = parse_confidence(value)
+    f = STATE / "config.json"
+    with _lock("config.lock"):
+        try:
+            d = json.loads(f.read_text())
+        except FileNotFoundError:
+            d = {}
+        if not isinstance(d, dict):
+            raise ValueError("config.json must be a JSON object")
+        orch = dict(d.get("orchestrator") or {}) if isinstance(d.get("orchestrator"), dict) else {}
+        orch["min_confidence"] = val
+        d["orchestrator"] = orch
+        _write(f, d, indent=2)
+    info = confidence_info(val)
+    diag.event("full_send", did="confidence", state=info["zone"], min_confidence=val)
+    return info
+
+
 def set_conf(model=None, effort=None):
     """Changes config.json's full_send keys, keeping everything else in the file. Raises ValueError on a bad value."""
     import guardrails  # noqa: PLC0415
@@ -876,6 +972,7 @@ def main(argv=None):
     cp = sub.add_parser("config")
     cp.add_argument("--model")
     cp.add_argument("--effort", choices=EFFORTS)
+    cp.add_argument("--min-confidence", dest="min_confidence")
     a = ap.parse_args(argv)
     if a.cmd in ("rebase", "integrate"):
         try:
@@ -887,11 +984,14 @@ def main(argv=None):
             return 1
     if a.cmd == "config":
         try:
+            # Validate all supplied inputs before mutating config.json so invalid combined flags never partially write.
+            parsed_conf = parse_confidence(a.min_confidence) if a.min_confidence is not None else None
             c = set_conf(a.model, a.effort) if a.model or a.effort else conf()
-        except ValueError as e:
+            ci = set_min_confidence(parsed_conf) if parsed_conf is not None else confidence_info()
+        except (ValueError, OSError) as e:
             print(json.dumps({"ok": False, "error": str(e)}))
             return 1
-        print(json.dumps({"ok": True, **c, "label": label(c)}))
+        print(json.dumps({"ok": True, **c, "label": label(c), **ci}))
         return 0
     if a.cmd == "list":
         m = members()

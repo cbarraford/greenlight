@@ -62,7 +62,7 @@
   --ring:var(--ds-ring);
 }
 /* on a raised surface (cards over the page, sheets, popovers) element fills sit one step up, or they vanish into it */
-#hcard,.sheet,.dqp,.stagepop,#pp form,.toast{--fill:var(--ds-element-hover);--fill-hover:var(--ds-element-active);--fill-active:var(--ds-border-subtle)}
+#hcard,.sheet,.dqp,.stagepop,.fspop,#pp form,.toast{--fill:var(--ds-element-hover);--fill-hover:var(--ds-element-active);--fill-active:var(--ds-border-subtle)}
 *{box-sizing:border-box}
 html,body{height:100%;margin:0}
 body{background:var(--bg);color:var(--text);font:var(--fs-3)/var(--lh-2) var(--font);letter-spacing:var(--ds-type-body-track);font-variant-numeric:tabular-nums;
@@ -533,11 +533,85 @@ body.fsdrag #fsbox .fsbi{color:var(--ds-accent-fg)}
 body.fshot #fsbox{border-style:solid}
 main.fsmode{overflow:hidden}
 .fsv{display:flex;flex-direction:column;height:100%;min-height:0}  /* the rows on top, Chief's moves in a panel along the bottom */
-.fsmain{flex:1 0 auto;min-width:0;display:flex;flex-direction:column;gap:var(--sp-4);padding:var(--sp-4) var(--sp-5) var(--sp-5)}
-.fshead{flex:none;display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-2) var(--sp-3);min-height:28px}  /* narrow: the model chip goes under (still at the right end), then the search note */
+.fsmain{flex:1 0 auto;min-width:0;display:flex;flex-direction:column;gap:var(--sp-2);padding:var(--sp-2) var(--sp-5)}
+.fshead{flex:none;display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-2) var(--sp-3);min-height:var(--ds-layout-control-height-sm)}  /* narrow: the model chip goes under (still at the right end), then the search note */
 .fshead h2{margin:0;font:var(--ds-type-title);color:var(--ds-fg-default)}
 .fshead .muted{font:var(--ds-type-label);color:var(--ds-fg-muted);font-variant-numeric:tabular-nums}
 .fshead .fschip{margin-left:auto}
+.fsdial{flex:none;display:flex;align-items:center;gap:var(--ds-space-12);min-height:var(--ds-layout-control-height-lg);padding:0 var(--ds-space-12);border:1px solid var(--ds-border-subtle);border-radius:var(--ds-radius-md);background:var(--ds-bg-surface);color:var(--ds-fg-default)}
+.fsdial.yolo{background:var(--ds-status-needs-bg);border-color:var(--ds-status-needs-border)}
+.fsdial-lbl{display:inline-flex;align-items:center;gap:var(--ds-space-4);font:var(--ds-type-label);color:var(--ds-fg-muted);white-space:nowrap;flex-shrink:0}
+.fsdial.yolo .fsdial-lbl{color:var(--ds-status-needs-fg)}
+.fsdial-ctl{display:inline-flex;align-items:center;gap:var(--ds-space-8);flex-shrink:0}
+.fsdial-track{position:relative;display:inline-flex;align-items:center;width:108px;height:var(--ds-layout-control-height-sm);flex-shrink:0}
+.fsdial-rail{position:absolute;left:0;right:0;top:50%;height:4px;margin-top:-2px;border-radius:var(--ds-radius-full);background:var(--ds-element-active);pointer-events:none;overflow:hidden}
+.fsdial-fill{display:block;height:100%;width:var(--fs-pct,33.3%);border-radius:inherit;background:var(--ds-fg-muted)}
+.fsdial.yolo .fsdial-fill{background:var(--ds-status-needs-solid)}
+.fsdial-ticks{position:absolute;left:7px;right:7px;top:50%;display:flex;justify-content:space-between;transform:translateY(-50%);pointer-events:none}
+.fsdial-ticks i{width:4px;height:4px;border-radius:var(--ds-radius-full);background:var(--ds-border-hover)}
+.fsdial-ticks i.on{background:var(--ds-fg-default)}
+.fsdial.yolo .fsdial-ticks i.on{background:var(--ds-status-needs-fg)}
+.fsdial-range{position:relative;z-index:1;width:100%;height:var(--ds-layout-control-height-sm);margin:0;-webkit-appearance:none;appearance:none;background:transparent;cursor:default}
+.fsdial-range:focus-visible{outline:none;box-shadow:var(--ds-ring);border-radius:var(--ds-radius-sm)}
+.fsdial-range::-webkit-slider-runnable-track{height:4px;background:transparent;border:0}
+.fsdial-range::-webkit-slider-thumb{-webkit-appearance:none;appearance:none;width:14px;height:14px;margin-top:-5px;border-radius:var(--ds-radius-full);background:var(--ds-bg-raised);border:2px solid var(--ds-fg-default);box-shadow:var(--ds-elevation-1);transition:transform var(--ds-duration-press) var(--ds-easing-out)}
+.fsdial-range:hover::-webkit-slider-thumb{background:var(--ds-element-hover)}
+.fsdial-range:active::-webkit-slider-thumb{transform:scale(.97)}
+.fsdial.yolo .fsdial-range::-webkit-slider-thumb{background:var(--ds-status-needs-solid);border-color:var(--ds-status-needs-on-solid)}
+.fsdial-zones{display:inline-flex;align-items:center;gap:var(--ds-space-2);padding:var(--ds-space-2);border-radius:var(--ds-radius-sm);background:var(--ds-element-rest);flex-shrink:0}
+.fsdial.yolo .fsdial-zones{background:var(--ds-bg-surface)}
+.fsdial-zones button{height:var(--ds-layout-control-height-sm);padding:0 var(--ds-space-8);border:0;border-radius:var(--ds-radius-xs);background:none;font:var(--ds-type-label-sm);color:var(--ds-fg-muted);white-space:nowrap;cursor:default;transition:transform var(--ds-duration-press) var(--ds-easing-out)}
+.fsdial-zones button:hover:not(:disabled):not([aria-pressed="true"]){color:var(--ds-fg-default);background:var(--ds-element-hover)}
+.fsdial-zones button:active:not(:disabled){transform:scale(.97)}
+.fsdial-zones button[aria-pressed="true"]{background:light-dark(var(--ds-bg-raised),var(--ds-element-active));color:var(--ds-fg-default);box-shadow:var(--ds-elevation-1)}
+.fsdial-zones button[data-zone="yolo"][aria-pressed="true"]{background:var(--ds-status-needs-solid);color:var(--ds-status-needs-on-solid);box-shadow:none}
+.fsdial-zones button:focus-visible,.fsdial-zones button[data-zone][aria-pressed="true"]:focus-visible{outline:none;box-shadow:var(--ds-ring)}
+.fsdial-sum{display:flex;align-items:center;gap:var(--ds-space-8);min-width:0;flex:1 1 auto}
+.fsdial-badge{display:inline-flex;align-items:center;gap:var(--ds-space-4);height:20px;padding:0 var(--ds-space-8);border-radius:var(--ds-radius-full);background:var(--ds-element-rest);color:var(--ds-fg-default);font:var(--ds-type-label-sm);font-variant-numeric:tabular-nums;white-space:nowrap;flex-shrink:0}
+.fsdial.yolo .fsdial-badge{background:var(--ds-status-needs-solid);color:var(--ds-status-needs-on-solid)}
+.fsdial-desc{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font:var(--ds-type-caption);color:var(--ds-fg-muted)}
+.fsdial.yolo .fsdial-desc{color:var(--ds-status-needs-fg)}
+.btn.ico.fsdial-info{flex-shrink:0;width:var(--ds-layout-control-height-sm);height:var(--ds-layout-control-height-sm);padding:0;margin-left:auto}
+@container (max-width:879px){
+  .fsdial{gap:var(--ds-space-8)}
+  .fsdial-track{width:76px}
+}
+@container (max-width:680px){
+  .fsdial-desc{display:none}
+}
+@container (max-width:590px){
+  .fsdial{gap:var(--ds-space-4);padding:0 var(--ds-space-8)}
+  .fsdial-track{display:none}
+  .fsdial-zones button{padding:0 var(--ds-space-4)}
+}
+@container (max-width:445px){
+  .fsdial{flex-wrap:wrap;gap:var(--ds-space-4) var(--ds-space-8);padding:var(--ds-space-8) var(--ds-space-12);min-height:0}
+  .fsdial-lbl{order:0}
+  .btn.ico.fsdial-info{order:1}
+  .fsdial-ctl{order:2;flex-basis:100%;max-width:100%;flex-shrink:1}
+  .fsdial-sum{flex-basis:100%;order:3}
+  .fsdial-desc{display:block;white-space:normal}
+  .fsdial-zones{flex-wrap:wrap;max-width:100%;flex-shrink:1}
+}
+.fspop{position:fixed;z-index:22;width:360px;max-width:calc(100vw - var(--ds-space-32));max-height:calc(100vh - var(--ds-space-64));overflow:auto;display:flex;flex-direction:column;gap:var(--ds-space-12);padding:var(--ds-space-16);border-radius:var(--ds-radius-lg);background:var(--ds-bg-raised);color:var(--ds-fg-default);box-shadow:var(--ds-elevation-2);font:var(--ds-type-body);animation:umin var(--ds-duration-fast) var(--ds-easing-out);outline:none}
+.fspop:focus,.fspop:focus-visible{outline:none;box-shadow:var(--ds-elevation-2)}
+@media (prefers-reduced-motion: reduce){.fspop{animation:none}.fsdial-range::-webkit-slider-thumb,.fsdial-zones button{transition:none}}
+.fspop-h{display:flex;align-items:center;justify-content:space-between;gap:var(--ds-space-8)}
+.fspop-h h3{margin:0;font:var(--ds-type-title-sm);color:var(--ds-fg-default)}
+.fspop-lead{margin:0;font:var(--ds-type-body-copy);color:var(--ds-fg-muted)}
+.fspop-lead code{font:var(--ds-type-code);padding:0 var(--ds-space-4);border-radius:var(--ds-radius-xs);background:var(--fill);color:var(--ds-fg-default)}
+.fspop-list{margin:0;padding:0;list-style:none;display:flex;flex-direction:column;gap:var(--ds-space-4)}
+.fspop-list li{display:flex;flex-direction:column;gap:var(--ds-space-2);padding:var(--ds-space-8);border-radius:var(--ds-radius-sm);background:var(--fill)}
+.fspop-list li.cur{background:var(--fill-hover)}
+.fspop-list li.yolo.cur{background:var(--ds-status-needs-bg)}
+.fspop-zt{display:flex;align-items:center;justify-content:space-between;gap:var(--ds-space-8)}
+.fspop-zt b{display:inline-flex;align-items:center;gap:var(--ds-space-4);font:var(--ds-type-strong);color:var(--ds-fg-default)}
+.fspop-list li.yolo.cur .fspop-zt b{color:var(--ds-status-needs-fg)}
+.fspop-zt span{font:var(--ds-type-label-sm);color:var(--ds-fg-muted);font-variant-numeric:tabular-nums}
+.fspop-list li p{margin:0;font:var(--ds-type-caption);color:var(--ds-fg-muted)}
+.fspop-guard{display:flex;flex-direction:column;gap:var(--ds-space-4);padding-top:var(--ds-space-8);border-top:1px solid var(--ds-border-subtle)}
+.fspop-guard h4{margin:0;display:inline-flex;align-items:center;gap:var(--ds-space-4);font:var(--ds-type-label);color:var(--ds-fg-default)}
+.fspop-guard ul{margin:0;padding-left:var(--ds-space-16);display:flex;flex-direction:column;gap:var(--ds-space-2);font:var(--ds-type-caption);color:var(--ds-fg-muted)}
 .fstw{flex:1 0 94px;min-height:0;overflow:auto;display:flex;flex-direction:column;gap:var(--sp-4)}  /* 94: what FS_TOP leaves the rows under a one-line heading, a group's tallest head (34, wide, with its columns) and its tallest row (58, a step off its lifecycle) with the gap between. A heading that wraps never takes them under it: from there the log gives up the lines */
 .fssec{display:flex;flex-direction:column;gap:2px}
 .fssec h3{margin:0;font:var(--ds-type-label);color:var(--ds-fg-muted)}  /* no margin: counted in .fstw's 94 */
@@ -609,7 +683,7 @@ main.fsmode{overflow:hidden}
 .fsempty h2{margin:0;font:var(--ds-type-title-sm);color:var(--ds-fg-default)}
 .fsempty p{margin:0;max-width:44ch;font:var(--ds-type-body-copy);color:var(--ds-fg-muted)}
 .fsempty .btn{margin-top:var(--sp-2)}
-.fslog{position:relative;flex-shrink:1;height:clamp(120px,var(--fs-h,clamp(200px,50%,560px)),max(120px,calc(100% - 178px)));min-height:120px;display:flex;flex-direction:column;background:var(--ds-bg-surface);border-top:1px solid var(--ds-border-subtle)}  /* --fs-h: the height dragged to; the clamp keeps 120 of log and 178 of rows above, however the window shrinks (FS_MIN, FS_TOP) */
+.fslog{position:relative;flex-shrink:1;height:clamp(120px,var(--fs-h,clamp(200px,50%,560px)),max(120px,calc(100% - 182px)));min-height:120px;display:flex;flex-direction:column;background:var(--ds-bg-surface);border-top:1px solid var(--ds-border-subtle)}  /* --fs-h: the height dragged to; the clamp keeps 120 of log and 182 of header, dial and rows above, however the window shrinks (FS_MIN, FS_TOP) */
 .fslog:has(> .fspb[hidden]){height:auto;min-height:0} .fslog:has(> .fspb[hidden]) > .fsgrip{display:none}  /* folded: its header bar alone */
 .fsgrip{position:absolute;left:0;right:0;top:-3px;height:6px;z-index:1;cursor:row-resize} .fsgrip:focus-visible{outline:none;box-shadow:var(--ds-ring)}  /* a divider's 6px hit area over the top border, no line of its own */
 body.fsrsz,body.fsrsz *{cursor:row-resize;-webkit-user-select:none;user-select:none}  /* mid-drag, whatever the pointer crosses */
@@ -1768,7 +1842,7 @@ const WIN_SCOPED_KEYS = new Set(["view", "listBy", "agentsFolded", "fsLog", "fsL
 function winKey(k){ return WIN_ID !== "main" && WIN_SCOPED_KEYS.has(k) ? `w:${WIN_ID}:${k}` : k }
 const VIEWS = ["overview", "list", "fullsend"];
 const ui = {view: VIEWS.includes(localGet("view")) ? localGet("view") : "overview",  // a view no longer offered (the old CI or tasks view) opens on Overview
-  fsing: {}, fsTwinOf: {}, fsSel: null, fsFilter: "all", fsWin: null, fsCardWin: null, fsRanges: {}, fsDrag: null, fsLogOpen: localGet("fsLog") !== "0", fsPb: null, fsFleetTop: null, fsFold: fsFoldGet(), fsH: (n => Number.isFinite(n) && n > 0 ? n : 0)(Number(localGet("fsLogH"))),  // full send: handed to Chief, not yet in a snapshot (as parking); the Full send view's selected row and log filter
+  fsing: {}, fsTwinOf: {}, fsSel: null, fsFilter: "all", fsWin: null, fsCardWin: null, fsRanges: {}, fsDrag: null, fsLogOpen: localGet("fsLog") !== "0", fsPb: null, fsFleetTop: null, fsFold: fsFoldGet(), fsH: (n => Number.isFinite(n) && n > 0 ? n : 0)(Number(localGet("fsLogH"))), fsConfPending: null, fsConfSeq: 0, fsConfGen: 0, fsConfPop: false, fsConfDrag: null,  // full send: handed to Chief, not yet in a snapshot (as parking); the Full send view's selected row, log filter and confidence dial
   goaling: null,  // a goal edit on its way (g)
   listBy: localGet("listBy") || "state", listOnly: null, paths: null, showDone: false, showParked: false, parking: {}, acting: {}, agentsFolded: localGet("agentsFolded") === "1", q: "", snap: null, page: null, at: 0, ask: {}, answering: null, fullAsk: {}, picked: new Set(), out: null, stage: null, copiedSid: null, copiedSidTimer: 0};
 const CONN = {tries: 0, last: 0, failed: false, t: 0};  // no snapshot yet: after 15s say so, and offer Retry
@@ -3359,8 +3433,187 @@ function renderList(main, live, all){
   if (!live) main.append(list);
 }
 /* ---------- Full send: workspaces handed to Chief, who drives each to merge on a strong model and stops only to ask ---------- */
-const FS_DEFAULT = {harness: "claude", model: "claude-opus-5-5", effort: "high", label: "Opus 5.5 · high"};  // an older backend sends none
+const FS_DEFAULT = {harness: "claude", model: "claude-opus-5-5", effort: "high", label: "Opus 5.5 · high", min_confidence: 0.75, zone: "balanced", yolo: false};  // an older backend sends none
 const fsConf = () => Object.assign({}, FS_DEFAULT, ui.snap && ui.snap.full_send && typeof ui.snap.full_send === "object" ? ui.snap.full_send : {});
+const FS_ZONES = [
+  {key: "cautious", name: "Cautious", threshold: 0.90, range: "≥ 90%",
+    summary: pct => `Proceeds at ≥ ${pct}% confidence; asks on most judgment calls.`,
+    detail: "Only proceeds when Chief is nearly certain. Asks you on almost every ambiguous fork or Full send escalation."},
+  {key: "balanced", name: "Balanced", threshold: 0.75, range: "≥ 75%",
+    summary: pct => `Proceeds at ≥ ${pct}% on clear calls; asks when uncertain.`,
+    detail: "Default. Proceeds on clear forks and asks you when options are ambiguous or uncertain."},
+  {key: "bold", name: "Bold", threshold: 0.50, range: "≥ 50%",
+    summary: pct => pct === "<1" ? "Proceeds above 0% on Chief's preferred path; pauses only when split." : `Proceeds at ≥ ${pct}% on Chief's preferred path; pauses only when split.`,
+    detail: "Proceeds whenever Chief has a preferred path on forks and Full send questions. Pauses only when split or stuck."},
+  {key: "yolo", name: "YOLO", threshold: 0.0, range: "0%",
+    summary: () => "No confidence pauses. Acts on Chief's best pick; safety guards still stop it.",
+    detail: "Eliminates confidence-based pauses so Full send drives forward on Chief's best pick. Hard safety boundaries still apply."},
+];
+function fsMinConf(){
+  if (ui.fsConfDrag != null) return ui.fsConfDrag;
+  if (ui.fsConfPending != null) return ui.fsConfPending.val;
+  const raw = fsConf().min_confidence;
+  const v = typeof raw === "number" && Number.isFinite(raw) && raw >= 0 && raw <= 1 ? raw : FS_DEFAULT.min_confidence;
+  return Math.round(v * 10000) / 10000;
+}
+function fsZoneIdx(val){
+  if (val <= 0) return 3;
+  if (val <= 0.60) return 2;
+  if (val <= 0.85) return 1;
+  return 0;
+}
+function fsConfState(val = fsMinConf()){
+  const idx = fsZoneIdx(val), zone = FS_ZONES[idx], yolo = idx === 3;
+  const pct = val > 0 && val < 0.005 ? "<1" : String(Math.round(val * 100));
+  const custom = Math.abs(val - zone.threshold) > 0.004;
+  return {val, idx, zone, pct, yolo, custom, fillPct: (idx / (FS_ZONES.length - 1)) * 100, summary: zone.summary(pct)};
+}
+function fsConfSync(val){  // live drag preview and save settlement in place without rebuilding the range input
+  const el = document.getElementById("fs-dial");
+  if (!el) return;
+  const st = fsConfState(val);
+  el.classList.toggle("yolo", st.yolo);
+  el.dataset.zone = st.zone.key;
+  const fill = el.querySelector(".fsdial-fill"); if (fill) fill.style.setProperty("--fs-pct", `${st.fillPct}%`);
+  el.querySelectorAll(".fsdial-ticks i").forEach((t, i) => t.classList.toggle("on", i <= st.idx));
+  el.querySelectorAll(".fsdial-zones button").forEach((b, i) => b.setAttribute("aria-pressed", String(i === st.idx)));
+  const rng = document.getElementById("fs-conf-dial");
+  if (rng) { rng.value = String(st.idx); rng.setAttribute("aria-valuetext", st.yolo ? "YOLO (0%)" : `${st.zone.name} (${st.pct}%)`) }
+  const badge = document.getElementById("fs-conf-badge");
+  if (badge) badge.replaceChildren(...(st.yolo ? [icon("bolt", 12), "YOLO · 0%"] : [`${st.pct}%`]));
+  const desc = document.getElementById("fs-conf-desc");
+  if (desc) { desc.textContent = st.summary; desc.title = st.summary }
+  if (ui.fsConfPop) fsConfPopRender();
+}
+function setFsConf(val){
+  const n = Number(val);
+  if (!Number.isFinite(n)) return;
+  const clamped = Math.round(Math.max(0, Math.min(1, n)) * 10000) / 10000;
+  const seq = ++ui.fsConfSeq;
+  ui.fsConfDrag = null;
+  ui.fsConfPending = {val: clamped, seq, saved: false, at: Date.now()};
+  post({cmd: "fullsend", op: "confidence", value: clamped, seq});
+  fsConfSync(clamped);
+}
+function fsConfPopPosition(pop){
+  const btn = document.getElementById("fs-conf-info");
+  if (!btn || !pop) return;
+  const r = btn.getBoundingClientRect(), pw = Math.min(360, innerWidth - 32);
+  const availBelow = innerHeight - r.bottom - 24, availAbove = r.top - 24;
+  const placeBelow = availBelow >= 160 || availBelow >= availAbove;
+  const maxH = Math.max(120, Math.floor(placeBelow ? availBelow : availAbove));
+  pop.style.maxHeight = `${maxH}px`;
+  const ph = Math.min(pop.offsetHeight || maxH, maxH);
+  const left = Math.max(16, Math.min(r.right - pw, innerWidth - pw - 16));
+  const top = placeBelow ? r.bottom + 8 : Math.max(16, r.top - ph - 8);
+  pop.style.left = `${Math.round(left)}px`;
+  pop.style.top = `${Math.round(top)}px`;
+}
+function fsConfPopClose(refocus = false){
+  if (!ui.fsConfPop && !document.getElementById("fs-conf-pop")) return;
+  ui.fsConfPop = false;
+  document.getElementById("fs-conf-pop")?.remove();
+  const btn = document.getElementById("fs-conf-info");
+  if (btn) { btn.setAttribute("aria-expanded", "false"); if (refocus) btn.focus({preventScroll: true}) }
+}
+function fsConfPopRender(){
+  const existing = document.getElementById("fs-conf-pop");
+  if (!ui.fsConfPop || ui.view !== "fullsend" || ui.page) { existing?.remove(); ui.fsConfPop = false; return }
+  const st = fsConfState();
+  if (existing) {
+    // Update active highlight and threshold text in place so snapshot refreshes preserve focus and scrollTop.
+    existing.querySelectorAll(".fspop-list li").forEach((li, i) => {
+      const z = FS_ZONES[i];
+      li.classList.toggle("cur", i === st.idx);
+      const sp = li.querySelector(".fspop-zt span");
+      if (sp && z) sp.textContent = i === st.idx && st.custom ? `${st.pct}% (custom)` : z.range;
+    });
+    fsConfPopPosition(existing);
+    return;
+  }
+  const pop = h("div", {id: "fs-conf-pop", class: "fspop", role: "dialog", tabindex: "-1", "aria-label": "How the confidence dial works"},
+    h("div", {class: "fspop-h"},
+      h("h3", {}, "Confidence dial"),
+      h("button", {type: "button", id: "fs-conf-pop-close", class: "btn ico sm", "aria-label": "Close confidence info", onclick: () => fsConfPopClose(true)}, icon("close", 14))),
+    h("p", {class: "fspop-lead"}, "Sets ", h("code", {}, "orchestrator.min_confidence"), " in ", h("code", {}, "config.json"),
+      ". Higher values ask you more often; lower values let Chief proceed on forks and Full send questions on its own."),
+    h("ul", {class: "fspop-list"}, FS_ZONES.map((z, i) => h("li", {class: (z.key === "yolo" ? "yolo" : "") + (i === st.idx ? " cur" : ""), "data-zone": z.key},
+      h("div", {class: "fspop-zt"},
+        h("b", {}, z.key === "yolo" ? icon("bolt", 12) : null, z.name),
+        h("span", {}, i === st.idx && st.custom ? `${st.pct}% (custom)` : z.range)),
+      h("p", {}, z.detail)))),
+    h("div", {class: "fspop-guard"},
+      h("h4", {}, icon("lock", 12), "Always stops, even in YOLO"),
+      h("ul", {},
+        h("li", {}, "Human gates: sign-offs, held merges, keep-draft goals, and required forge approvals."),
+        h("li", {}, "Safety guards: audit blocks, destructive git commands, and skipping failed checks."),
+        h("li", {}, "Loop and branch limits: repeated-failure retry caps, unprovable rewritten branches below 90%, dirty worktrees, and unreachable models."))));
+  document.body.append(pop);
+  fsConfPopPosition(pop);
+  const btn = document.getElementById("fs-conf-info");
+  if (btn) btn.setAttribute("aria-expanded", "true");
+}
+function fsConfPopToggle(){
+  if (ui.fsConfPop) { fsConfPopClose(true); return }
+  ui.fsConfPop = true;
+  fsConfPopRender();
+  document.getElementById("fs-conf-pop")?.focus({preventScroll: true});
+}
+function fsDial(){
+  const st = fsConfState();
+  const valText = st.yolo ? "YOLO (0%)" : `${st.zone.name} (${st.pct}%)`;
+  let dragTimer = 0;
+  const clearDragTimer = () => { if (dragTimer) { clearTimeout(dragTimer); dragTimer = 0 } };
+  const detachWinDrag = () => {
+    window.removeEventListener("pointerup", onPointerUp);
+    window.removeEventListener("pointercancel", cancelDrag);
+  };
+  const onInput = e => {
+    clearDragTimer();
+    const idx = Math.max(0, Math.min(FS_ZONES.length - 1, Math.round(Number(e.target.value))));
+    ui.fsConfDrag = FS_ZONES[idx].threshold;
+    fsConfSync(ui.fsConfDrag);
+  };
+  const onChange = e => {
+    clearDragTimer(); detachWinDrag();
+    const idx = Math.max(0, Math.min(FS_ZONES.length - 1, Math.round(Number(e.target.value))));
+    setFsConf(FS_ZONES[idx].threshold);
+  };
+  const cancelDrag = () => {
+    clearDragTimer(); detachWinDrag();
+    if (ui.fsConfDrag == null) return;
+    ui.fsConfDrag = null;
+    fsConfSync(fsMinConf());
+  };
+  const onPointerUp = () => {
+    // Defer one tick so a native `change` event commits once when changed; a drag-and-return reverts without saving.
+    clearDragTimer(); detachWinDrag();
+    dragTimer = setTimeout(cancelDrag, 0);
+  };
+  const onPointerDown = () => {
+    clearDragTimer(); detachWinDrag();
+    window.addEventListener("pointerup", onPointerUp);
+    window.addEventListener("pointercancel", cancelDrag);
+  };
+  return h("div", {id: "fs-dial", class: "fsdial" + (st.yolo ? " yolo" : ""), "data-zone": st.zone.key, role: "region", "aria-label": "Full send confidence threshold"},
+    h("span", {class: "fsdial-lbl"}, icon("sliders", 14), "Confidence"),
+    h("div", {class: "fsdial-ctl"},
+      h("div", {class: "fsdial-track"},
+        h("div", {class: "fsdial-rail", "aria-hidden": "true"}, h("span", {class: "fsdial-fill", style: `--fs-pct:${st.fillPct}%`})),
+        h("div", {class: "fsdial-ticks", "aria-hidden": "true"}, FS_ZONES.map((_, i) => h("i", {class: i <= st.idx ? "on" : null}))),
+        h("input", {type: "range", id: "fs-conf-dial", class: "fsdial-range", min: "0", max: String(FS_ZONES.length - 1), step: "1", value: String(st.idx),
+          "aria-label": "Full send confidence dial", "aria-valuetext": valText, oninput: onInput, onchange: onChange,
+          onpointerdown: onPointerDown, onpointerup: onPointerUp, onpointercancel: cancelDrag, onblur: cancelDrag})),
+      h("div", {class: "fsdial-zones", role: "group", "aria-label": "Confidence zones"}, FS_ZONES.map((z, i) =>
+        h("button", {type: "button", id: "fs-conf-z-" + z.key, "data-zone": z.key, "aria-pressed": String(i === st.idx),
+          title: `${z.name} (${z.range}): ${z.detail}`, onclick: () => setFsConf(z.threshold)}, z.name)))),
+    h("div", {class: "fsdial-sum"},
+      h("span", {id: "fs-conf-badge", class: "fsdial-badge"}, ...(st.yolo ? [icon("bolt", 12), "YOLO · 0%"] : [`${st.pct}%`])),
+      h("span", {id: "fs-conf-desc", class: "fsdial-desc", title: st.summary}, st.summary)),
+    h("button", {type: "button", id: "fs-conf-info", class: "btn ico sm fsdial-info", "aria-label": "How the confidence dial works",
+      "aria-expanded": String(ui.fsConfPop), "aria-controls": "fs-conf-pop", "aria-haspopup": "dialog",
+      title: "How the confidence dial and YOLO mode work", onclick: fsConfPopToggle}, icon("info", 14)));
+}
 function dur(secs){  // 45s, 4m, 1h 12m
   const s = Math.max(0, Math.round(num(secs)));
   if (s < 60) return `${s}s`;
@@ -3598,7 +3851,7 @@ function fsLogToggle(e){  // in place, not a re-render: the button keeps the key
   b.setAttribute("aria-expanded", String(open)); b.title = fsTip(b.querySelector("span").textContent, open); b.querySelector(".ic").replaceWith(icon(open ? "chevron-down" : "chevron-up", 16));
   if (open && ui.fsPb && ui.fsPb[0] === k) pb.scrollTop = ui.fsPb[1];
 }
-const FS_MIN = 120, FS_TOP = 178;  // px: the log's least height, and the rows' least above it: .fsmain's 84 (padding 16, heading 28, gap 16, padding 24) over .fstw's 94 (.fslog's clamp says the same)
+const FS_MIN = 120, FS_TOP = 182;  // px: the log's least height, and the rows' least above it: .fsmain's 88 (padding 8+8, heading 24, gap 8, dial 32, gap 8) over .fstw's 94 (.fslog's clamp says the same)
 function fsSetH(px){  // the log's height, bounded by the view now; in ui and localStorage, so a refresh mid-drag or a reload keeps it
   const v = document.querySelector(".fsv"), l = v?.querySelector(".fslog"); if (!l) return;
   ui.fsH = Math.round(Math.max(FS_MIN, Math.min(px, v.clientHeight - FS_TOP)));
@@ -4181,12 +4434,15 @@ function renderFullSend(main){
     h("span", {class: "muted"}, all.length ? `${all.length} driving` + (merged ? ` · ${merged} merged today` : "") : "None driving"), all.length ? searchNote(ps.length) : null,
     h("button", {type: "button", id: "fs-model", class: "btn quiet sm fschip", title: "The model Chief drives full send with. Change it in Settings", onclick: () => post({cmd: "fullsend", op: "settings"})},
       icon("spark", 14), h("span", {}, String(conf.label || FS_DEFAULT.label))));
+  const dial = fsDial();
   if (!all.length) {
     ui.fsFleetTop = null; ui.fsCardWin = null;
-    return main.append(h("div", {class: "fsv"}, h("div", {class: "fsmain"}, head,
+    main.append(h("div", {class: "fsv"}, h("div", {class: "fsmain"}, head, dial,
       h("div", {class: "fsempty"}, icon("bolt", 20, "ehx"), h("h2", {}, "Nothing in full send"),
         h("p", {}, "Drag a workspace onto Full send, or turn it on from its page. Chief drives it to merge and asks you only when it has to."),
         h("button", {type: "button", class: "btn", onclick: () => toView("overview")}, "Go to Overview")))));
+    if (ui.fsConfPop) fsConfPopRender();
+    return;
   }
   const order = ps.slice().sort((a, b) => byMatch(a, b) || fsRank(a) - fsRank(b)), gs = fsStages(order);  // a stable sort: the best match first, then the snapshot's order within a rank, so asks lead crashes
   if (searching()) {  // a search: the best match's group first, and first in it (equal scores keep the groups' order); Enter's is the first row a folded group doesn't hide
@@ -4194,10 +4450,11 @@ function renderFullSend(main){
     SEARCH.top = gs.find(g => !ui.fsFold.has(g.key))?.rows[0].name || null;
   }
   main.append(h("div", {class: "fsv", "data-k": ui.fsSel ? `${ui.fsSel}\n${ui.fsFilter}` : "fleet"},
-    h("div", {class: "fsmain"}, head, h("div", {class: "fstw"},
+    h("div", {class: "fsmain"}, head, dial, h("div", {class: "fstw"},
       gs.map(g => fsGroup(g)),
       ps.length ? null : h("p", {class: "fsnone"}, "Nothing matches the search"))),
     fsPanel(all)));
+  if (ui.fsConfPop) fsConfPopRender();
 }
 function normWsPath(p){
   const s = String(p || "").trim();
@@ -6136,6 +6393,7 @@ function renderMain(hasFullSend = fsPucks().length > 0){
   if (liveList) main.querySelector(":scope > .fsgap")?.remove();
   else {
     main.firstElementChild?._observer?.disconnect();
+    ui.fsConfDrag = null;  // never leave an uncommitted range drag stuck across a DOM rebuild
     main.replaceChildren();
   }
   main.classList.remove("ov", "fsmode"); main.style.overflowY = ""; ui.dk = {}; SEARCH.top = null;  // each view names its first match
@@ -6157,6 +6415,7 @@ function renderMain(hasFullSend = fsPucks().length > 0){
   else if (liveList || ui.view === "list" || main.clientWidth < 560) renderList(main, liveList, board);
   else renderOverview(main, prevCells);
   if (ui.fsDrag && (ui.view !== "fullsend" || ui.page || !ui.fsLogOpen || ui.fsSel !== ui.fsDrag.ws || !document.getElementById("fs-strip"))) ui.fsDrag.cancel();
+  if (ui.fsConfPop && (ui.view !== "fullsend" || ui.page)) fsConfPopClose();
   if (hasFullSend && !ui.page && shows("hex") && ui.view !== "fullsend" && main.scrollHeight > main.clientHeight) main.append(h("div", {class: "fsgap", "aria-hidden": "true"}));  // scrolled to the end, nothing stays under the Full send box
   main.scrollTop = keep;
   const newAcards = main.querySelector(".acards");
@@ -7832,7 +8091,7 @@ function navMove(d){
   return true;
 }
 const isTyping = t => !!(t && t.closest && t.closest("input,textarea,select,[contenteditable]:not([contenteditable='false'])"));
-const inDialog = () => !!(ui.out || ui.answering || ui.stats || ui.dq.open || document.querySelector(".kdlg,.vzoom,#pp:not([hidden]),#hcard:focus-within"));
+const inDialog = () => !!(ui.out || ui.answering || ui.stats || ui.dq.open || ui.fsConfPop || document.querySelector(".kdlg,.vzoom,#pp:not([hidden]),#hcard:focus-within"));
 function centerKeys(e){  // true: handled
   const k = e.key;
   if (e.metaKey || e.ctrlKey || e.altKey || e.isComposing || isTyping(e.target) || inDialog()) return false;
@@ -7876,7 +8135,7 @@ function updateHostClocks(snap){
     ui.hostSkew = {}; ui.hostTs = {};
   }
 }
-function reconcilePending(snap){
+function reconcilePending(snap, fromHeartbeat = false){
   for (const p of snap.pucks) {  // next steps written ahead (dash.py suggest's cache) for the puck's current state
     const sg = ui.sug[p.name], k = skey(p), old = !p.suggestion && p.suggestion_stale;
     if (p.suggestion && (!sg || sg.sig !== k || !sg.prompt || sg.stale)) { ui.sug[p.name] = {name: p.name, sig: k, ...p.suggestion}; relabelCard(p.name) }
@@ -7889,6 +8148,12 @@ function reconcilePending(snap){
   for (const n in ui.fsing) {  // full send too; a workspace gone takes its flag. By name, one in full send settles an on and none an off; per host, each twin its own
     const ps = snap.pucks.filter(x => x.name === n && fsHold(x) !== undefined), at = ui.fsTwinOf[n]?.at;
     if (!ps.length || (at ? ps.every(x => !!x.full_send === fsHold(x)) : ui.fsing[n] === ps.some(x => x.full_send))) { delete ui.fsing[n]; delete ui.fsTwinOf[n] }
+  }
+  if (ui.fsConfPending?.saved) {
+    const expired = Date.now() - (ui.fsConfPending.at || 0) > 15000;
+    const matched = !fromHeartbeat && snap.full_send && typeof snap.full_send.min_confidence === "number"
+      && Math.abs(snap.full_send.min_confidence - ui.fsConfPending.val) < 1e-4;
+    if (matched || expired) ui.fsConfPending = null;
   }
   if (ui.rescan && halves(snap).every(x => (x.host || "") in ui.rescan && (x.scanned || -1) !== ui.rescan[x.host || ""])) {  // every host's new scan landed (one not seen at the click waits for rescanned's grace)
     ui.rescan = 0;
@@ -7909,14 +8174,14 @@ function boardSignature(snap){
     : halvesRev ? "halves:" + snap.halves.map(x => `${x.host || ""}:${x.rev}`).join(",")
     : JSON.stringify({...snap, ts: 0, usage: null, halves: null, rev: 0});  // halves: a ts per frame, read by the footer only
 }
-function receiveBoard(snap, sameRows = false){
+function receiveBoard(snap, sameRows = false, fromHeartbeat = false){
   if (!snap || snap.error) return;
   beforeEdit.clear();
   clearTimeout(CONN.t); clearTimeout(CONN.t5); CONN.failed = CONN.refocus = false;
   updateHostClocks(snap);
   const hadSnap = !!ui.snap;
   const prevAct = Object.keys(ui.acting).join(","), prevPark = Object.keys(ui.parking).join(","), prevPick = ui.picked.size, prevFs = Object.keys(ui.fsing).join(",");
-  const prevRescan = ui.rescan, prevRescanErr = ui.rescanErr;
+  const prevRescan = ui.rescan, prevRescanErr = ui.rescanErr, prevFsConf = fsMinConf();
   const prevPagePuck = ui.page ? JSON.stringify(pagePuck() || null) : null;
   ui.raw = snap; ui.frameAt = Date.now();
   // Compact ticks still settle actions, advance clocks and refresh meters.
@@ -7938,7 +8203,7 @@ function receiveBoard(snap, sameRows = false){
     if (!arr(ui.snap?.pucks).some(x => x.name === name && nextTarget(x) === target) || ui.acting[name]) ui.autorun.delete(name);
   }
   refreshActionCard();
-  reconcilePending(snap);
+  reconcilePending(snap, fromHeartbeat);
   const nextSig = boardSignature(snap);
   const stateChanged = !hadSnap || nextSig !== ui.lastSnapSig
     || Object.keys(ui.acting).join(",") !== prevAct || Object.keys(ui.parking).join(",") !== prevPark || Object.keys(ui.fsing).join(",") !== prevFs
@@ -7967,6 +8232,7 @@ function receiveBoard(snap, sameRows = false){
   }
   if (!stateChanged) {
     if (ui.stage) document.getElementById("pg-" + cssId(ui.stage.name))?.classList.add("steady");
+    if (ui.view === "fullsend" && !ui.page && fsMinConf() !== prevFsConf) fsConfSync(fsMinConf());
     footer(); outHead(); return;
   }
   render(); outHead(); orphanCard();
@@ -8115,6 +8381,34 @@ window.mc = {
     if (!r.full_send) { delete ui.fsRanges[r.name]; if (ui.fsSel === r.name) ui.fsSel = null }
     relift(); render();
   },
+  fullsendConf(r){  // the app's answer to a Full send confidence dial save (or authoritative peer broadcast without seq)
+    if (!r || typeof r !== "object") return;
+    if (r.gen != null && r.gen < ui.fsConfGen) return;  // stale Swift generation
+    if (r.seq != null && r.seq < ui.fsConfSeq) return;  // always reject stale out-of-order replies from this window
+    const keepFallback = r.gen != null && r.gen === ui.fsConfGen && !!ui.fsConfPending?.saved;
+    if (r.gen != null) ui.fsConfGen = r.gen;
+    if (r.ok === false || r.error) {
+      if (!keepFallback) ui.fsConfPending = null;
+      ui.fsConfDrag = null;
+      note("Confidence dial didn't save", String(r.error || "no reason given"), true);
+      if (ui.view === "fullsend" && !ui.page) fsConfSync(fsMinConf());
+      return;
+    }
+    const patch = {};
+    for (const k of ["model", "effort", "label", "min_confidence", "zone", "yolo"]) if (r[k] !== undefined) patch[k] = r[k];
+    if (ui.raw && typeof ui.raw === "object") ui.raw.full_send = Object.assign({}, ui.raw.full_send, patch);
+    if (ui.snap && typeof ui.snap === "object") ui.snap.full_send = Object.assign({}, ui.snap.full_send, patch);
+    if (r.seq == null || r.seq >= ui.fsConfSeq) {
+      // Authoritative save or peer broadcast from Swift's serialized queue: supersedes any older unacked local edit and holds until a real snapshot catches up (max 15s).
+      if (typeof patch.min_confidence === "number") {
+        ui.fsConfPending = {val: patch.min_confidence, seq: ui.fsConfSeq, saved: true, at: Date.now()};
+      } else {
+        ui.fsConfPending = null;
+      }
+      ui.fsConfDrag = null;
+    }
+    if (ui.view === "fullsend" && !ui.page) fsConfSync(fsMinConf());
+  },
   steward(r){
     if (!r || !r.name) return;
     if (r.error) { delete ui.dq.done["d:" + r.name]; dqUnanswer("d:" + r.name); note("Steward update failed", r.error, true); render(); return }
@@ -8161,7 +8455,7 @@ window.mc = {
     }
     const sameRows = !beforeEdit.size;
     if (!sameRows) snap.pucks = snap.pucks.map(p => beforeEdit.get(p) || p);
-    receiveBoard(snap, sameRows);
+    receiveBoard(snap, sameRows, true);
   },
   usageResetResult(r){
     if (r && Array.isArray(r.usage)) {
@@ -8278,14 +8572,21 @@ document.addEventListener("keydown", e => {
   else if (e.key === "Escape" && ui.answering) closeAnswer();
   else if (e.key === "Escape" && ui.page && document.activeElement?.closest?.("#main .gldiff, #main .wgoal")) document.activeElement.blur();  // a note or the goal: Esc leaves the field, not the page
   else if (e.key === "Escape" && ui.page) closePage();
+  else if (e.key === "Escape" && ui.fsConfPop) fsConfPopClose(true);
   else if (e.key === "Escape" && ui.view === "fullsend" && ui.fsSel && !ui.page) { const n = ui.fsSel; ui.fsSel = null; ui.fsCardWin = null; renderMain(); fsKeysFor(n)?.focus({preventScroll: true}) }  // its row, or its group's header when a fold or the search hides it
   else if (e.key === "Escape" && ui.drill && ui.view !== "fullsend") drill(null);  // the drill is the Overview's: hidden behind Full send, Esc leaves it be
   else if (e.key === "Escape" && navName(document.activeElement)) { lastRinged = ""; document.activeElement.blur(); scheduleDashSave() }  // j/k's ring goes
-  else if (e.key === "/" && !ui.page && !ui.stats && !/INPUT|TEXTAREA/.test(document.activeElement.tagName)) { const i = document.getElementById("q"); if (i) { e.preventDefault(); i.focus() } }
+  else if (e.key === "/" && !ui.page && !ui.stats && !ui.fsConfPop && !/INPUT|TEXTAREA/.test(document.activeElement.tagName)) { const i = document.getElementById("q"); if (i) { e.preventDefault(); i.focus() } }
+});
+document.addEventListener("pointerdown", e => {
+  if (!ui.fsConfPop) return;
+  const pop = document.getElementById("fs-conf-pop"), btn = document.getElementById("fs-conf-info");
+  if (pop?.contains(e.target) || btn?.contains(e.target)) return;
+  fsConfPopClose(false);
 });
 let rt; addEventListener("resize", () => {
   clearTimeout(rt); rt = setTimeout(() => {
-    if (document.querySelector("main.fsmode")) fsGripAria();  // Full send reflows in CSS. Replacing a pressed button loses its click.
+    if (document.querySelector("main.fsmode")) { fsGripAria(); if (ui.fsConfPop) fsConfPopPosition(document.getElementById("fs-conf-pop")) }  // Full send reflows in CSS. Replacing a pressed button loses its click.
     else renderMain();
     footer();
   }, 60);
