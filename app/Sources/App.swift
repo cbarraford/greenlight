@@ -154,13 +154,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         greenlight.openPage = { [weak self] name in  // as the page's own openPage message
             guard let self, name.range(of: #"^[\w.@+/-]{1,200}$"#, options: .regularExpression) != nil else { return }
             self.greenlight.inboxOpen = false
-            self.web(showing: "hex").callJS("window.mc && mc.openPage", [name])
+            self.web(showing: "hex").dashboardJS.openPage(name)
             if let w = self.viewWindows["hex"] { self.presentWindow(w, activate: false) } else { self.show() }
         }
         greenlight.openBasement = { [weak self] path in self?.toWorkspace(path, from: self?.window) }
         greenlight.dockWorkspace = { [weak self] name in  // the stage's attach link (#14): the dashboard docks it, and tells the chat
             guard let self, name.range(of: #"^[\w.@+/-]{1,200}$"#, options: .regularExpression) != nil else { return }
-            self.web(showing: "hex").callJS("window.mc && mc.dock", [name])
+            self.web(showing: "hex").dashboardJS.dock(name)
         }
         greenlight.reloadFluid = { [weak self] in self?.loadFluid() }
         greenlight.onAnswer = { [weak self] q, text, state, why in  // the rows it's about leave "needs you" now, and hear each step
@@ -169,11 +169,12 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             if state == "failed" || state == "stale" {  // waiting again (or closed): the queue's list first, so its row is back with the word, not a tick later
                 self.pushDecisionsIfNeeded()
             }
-            self.broadcastJS("window.mc && mc.answerState", [["id": q.id.uuidString, "ws": ws, "q": q.text, "text": text, "options": q.options, "state": state,
-                                                              "why": why as Any? ?? NSNull()].merging(self.greenlight.hostFields(q)) { $1 }])
+            let payload: [String: Any] = ["id": q.id.uuidString, "ws": ws, "q": q.text, "text": text, "options": q.options, "state": state,
+                                          "why": why as Any? ?? NSNull()].merging(self.greenlight.hostFields(q)) { $1 }
+            self.webs.forEach { $0.dashboardJS.answerState(payload) }
         }
         greenlight.unattach = { [weak self] key in
-            self?.mainWebs.forEach { $0.callJS("window.mc && mc.undock", [key]) }
+            self?.mainWebs.forEach { $0.dashboardJS.undock(key) }
         }
         orbMonitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { [weak self] e in  // a click brings its window up: put the orbs back on top
             if let self, e.window != nil, e.window !== self.termOrb { self.raiseOrbs() }
@@ -340,7 +341,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     func flushPaintWaits(_ id: ObjectIdentifier) { (paintWaits.removeValue(forKey: id) ?? []).forEach { $0() } }
     func makeWeb() -> WKWebView {
         let cfg = WKWebViewConfiguration()
-        cfg.userContentController.add(self, name: "mc")  // dashboard.html → app: ready, page
+        cfg.userContentController.add(WeakScriptMessageProxy(self), name: "mc")  // dashboard.html → app: ready, page
         UITestServer.installErrorCollector(cfg)
         let v = CenterWeb(frame: .zero, configuration: cfg)
         Diag.track(v)
@@ -362,7 +363,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             guard super.resignFirstResponder() else { return false }
             let gen = leavingGen
             leaving += 1
-            callJS("window.keysLeft") { [weak self] _, _ in
+            dashboardJS.keysLeft { [weak self] _, _ in
                 guard let self, self.leavingGen == gen else { return }
                 self.leaving = max(0, self.leaving - 1)
             }  // run, or failed (no page, a crash): done either way
@@ -494,9 +495,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         }
     }
     func pushPicks(_ web: WKWebView) {
-        web.callJS("window.mc && mc.pick", [l1(web)?.picked ?? picked, l1(web)?.pickOpen ?? pickOpen])
+        web.dashboardJS.pick(l1(web)?.picked ?? picked, open: l1(web)?.pickOpen ?? pickOpen)
     }
-    func pushMode() { webs.forEach { $0.callJSRawJSON("window.mc && mc.mode", modeJSON(for: $0)) } }
+    func pushMode() { webs.forEach { $0.dashboardJS.mode(modeJSON(for: $0)) } }
     lazy var window: NSWindow = {
         let w = CenterWindow(contentRect: NSRect(x: 0, y: 0, width: 1280, height: 800), styleMask: [.titled, .closable, .miniaturizable, .resizable],
                              backing: .buffered, defer: false)
@@ -750,7 +751,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             let id = ObjectIdentifier(w)
             if !compact || isWebVisible(w) {
                 dirtyDashWebs.remove(id)
-                w.callJSRawJSON(compact ? "window.mc && mc.heartbeat" : "window.mc && mc.update", js)
+                if compact { w.dashboardJS.heartbeat(js) } else { w.dashboardJS.update(js) }
             } else {
                 dirtyDashWebs.insert(id)
             }
@@ -787,13 +788,15 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
 
     /// Executes a confirmed on-demand subscription usage reset via `dash.py usage-reset` on the owning host (issue 701).
     func runUsageReset(_ b: [String: Any], from web: WKWebView?, forTerminal: Bool, fallbackHost: String) {
-        let replyFn = forTerminal ? "window.term && term.usageResetResult" : "window.mc && mc.usageResetResult"
+        let sendResult: (WKWebView?, [String: Any]) -> Void = { target, payload in
+            if forTerminal { target?.terminalJS.usageResetResult(payload) } else { target?.dashboardJS.usageResetResult(payload) }
+        }
         let provider = (b["provider"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let sub = (b["subscription"] as? String ?? "default").trimmingCharacters(in: .whitespacesAndNewlines)
         guard isValidUsageToken(provider), sub == "default" || isValidUsageToken(sub) else {
-            web?.callJS(replyFn, [["ok": false, "status": "failed", "uncertain": false,
-                                   "provider": provider, "subscription": sub,
-                                   "message": "Invalid provider or subscription identifier."]])
+            sendResult(web, ["ok": false, "status": "failed", "uncertain": false,
+                             "provider": provider, "subscription": sub,
+                             "message": "Invalid provider or subscription identifier."])
             return
         }
         var reqBody = [String: Any]()
@@ -813,9 +816,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             primaryHost: host, fallbackHost: fallbackHost
         )
         guard let gateKey = usageResetGate.begin(host: h, provider: provider, subscription: sub) else {
-            web?.callJS(replyFn, [["ok": false, "status": "failed", "uncertain": false,
-                                   "provider": provider, "subscription": sub,
-                                   "message": "A usage reset is already in progress for this subscription."]])
+            sendResult(web, ["ok": false, "status": "failed", "uncertain": false,
+                             "provider": provider, "subscription": sub,
+                             "message": "A usage reset is already in progress for this subscription."])
             return
         }
         greenlight.active()
@@ -828,7 +831,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                 if let fresh = obj["usage"] as? [[String: Any]], let self {
                     obj["usage"] = self.applyUsageUpdate(fresh, from: h, forTerminal: forTerminal)
                 }
-                web?.callJS(replyFn, [obj])
+                sendResult(web, obj)
             } else {
                 let hostLabel = hostDisplayName(h)
                 let fallback: [String: Any] = [
@@ -836,7 +839,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                     "provider": provider, "subscription": sub,
                     "message": "Reset outcome is uncertain: couldn't reach \(hostLabel) to confirm whether the reset completed (exit \(code)). Check your usage before trying again.",
                 ]
-                web?.callJS(replyFn, [fallback])
+                sendResult(web, fallback)
             }
         })
     }
@@ -851,8 +854,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         ssh("\(py)/greenlight.py scan >/dev/null", onExit: { [weak self] code in
             self?.greenlight.acted("Greenlight", "rescan", code, "", tell: false)  // the board, not a workspace: nothing for Chief
             DispatchQueue.main.async {
-                self?.rescanning = false; self?.broadcastJS("window.mc && mc.rescanned", [code])
-                self?.termWebs.forEach { $0.callJS("window.term && term.rescanned", [code]) }; self?.wantTrees(.action, only: .server)  // the Basement's footer: its ↻ stops, the new scan time follows
+                self?.rescanning = false; self?.webs.forEach { $0.dashboardJS.rescanned(code) }
+                self?.termWebs.forEach { $0.terminalJS.rescanned(code) }; self?.wantTrees(.action, only: .server)  // the Basement's footer: its ↻ stops, the new scan time follows
                 if code == 0 { self?.cleanupOnRescan(on: h) }
             }
         })
@@ -937,7 +940,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                     let id = ObjectIdentifier(w)
                     if dirtyDashWebs.contains(id), readyDash.contains(id), isWebVisible(w) {
                         dirtyDashWebs.remove(id)
-                        w.callJSRawJSON("window.mc && mc.update", payload)
+                        w.dashboardJS.update(payload)
                     }
                 }
             }
@@ -951,7 +954,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                     let id = ObjectIdentifier(w)
                     if dirtyTermWebs.contains(id), isWebVisible(w) {
                         dirtyTermWebs.remove(id)
-                        w.callJSRawJSON("window.term && term.workspaces", payload)
+                        w.terminalJS.workspaces(payload)
                     }
                 }
             }
@@ -1023,7 +1026,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             if let b = basement { takeTrees(b, server: server) }
             else if waitingForFirstFrame { fetchMissingInitialTrees(only: server ? .server : .mac) }
             if server && serverSnapObj == nil && localSnapObj == nil {
-                for w in webs where readyDash.contains(ObjectIdentifier(w)) { w.callJS("window.mc && mc.update", [errObj]) }
+                for w in webs where readyDash.contains(ObjectIdentifier(w)) { w.dashboardJS.update(errObj) }
             }
         case let .heartbeat(_, _, paneEvents, fresh):
             noteFrame(server: server, listingFresh: fresh, listedAt: obj["listedAt"])
@@ -1083,8 +1086,17 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
 
     var dashboardWork = DashboardWork()
 
-    var pushedDark = false, pushedTerm = ""  // the first tick pushes both
-    var pushedRepos = "", pushedMono = "", pushedBell = "", pushedDecisions = "", pushedChat = "", pushedOrb = "", pushedMotion = 0.6, pushedSlide = 0.25, pushedLocal = localDefault
+    var pushedDark = false, pushedMotion = 0.6
+    var dashSync = DashboardSyncState()
+    var termSync = TerminalSyncState()
+    var pushedBell: String {
+        get { dashSync.bell }
+        set { dashSync.bell = newValue }
+    }
+    var pushedDecisions: String {
+        get { dashSync.decisions }
+        set { dashSync.decisions = newValue }
+    }
     /// A regular app now: app, Edit and Window menus. ⌘A/C/V/X/Z in text fields route through Edit.
     func mainMenu() {
         let bar = NSMenu()
@@ -1152,7 +1164,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             else if c.l == nil, c.w !== window, !viewWindows.values.contains(c.w) { frontMain() }  // the popped-out chat: its dialog is the main window's, so up it comes
             l1Pick(here: false, in: c.l, on: c.w.contentView as? WKWebView); return
         }
-        if let k, termWins.values.contains(k) { (k.contentView as? WKWebView)?.callJS("window.newWindowIfFree"); return }  // not over its dialog, palette or a rename
+        if let k, termWins.values.contains(k) { (k.contentView as? WKWebView)?.terminalJS.newWindowIfFree(); return }  // not over its dialog, palette or a rename
         frontMain(); l1Pick(here: false)  // Settings, the inbox…: Greenlight Center's, in front
     }
     @objc func appSettings() { greenlight.settingsOpen = true; greenlight.inboxOpen = false }
@@ -1365,7 +1377,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         Diag.event("action", ["cmd": "palette"])
 
         if let web = termWeb {
-            web.callJS("window.term && term.paletteSnapshot", []) { [weak self] res, _ in
+            web.terminalJS.paletteSnapshot { [weak self] res, _ in
                 guard let self, let snap = res as? [String: Any], self.palettePanel?.isVisible == true else { return }
                 self.paletteModel.allItems = build(snap)
             }
@@ -1487,7 +1499,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         if let win = web.window, win !== termWindow, win.isVisible { presentWindow(win) }
         else if let l = basementOwner(wid) { l1Down(l, to: nil, follow: false) } else { down(from: paletteCenter) }
         let at = Date()  // the hold runs from the pick, not from a stalled page's late answer
-        web.callJS("(...a) => window.term?.isRestored?.() ? (term.runPaletteAction(...a), 1) : 0", args) { [weak self, weak web] r, err in
+        web.terminalJS.runPaletteActionIfRestored(args) { [weak self, weak web] r, err in
             let threw = (err as? WKError)?.code == .javaScriptExceptionOccurred
             guard r as? Int == 0 || (r == nil && err != nil && !threw), let self, let web, termId(web) == wid else { return }  // ran, or threw mid-run: never again; navigation-abort errors still queue
             pendingPalette[wid, default: []].append((at, args)); flushPalette(web)  // restored since it answered: run now; else its ready does
@@ -1497,9 +1509,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     static let paletteHoldSecs: TimeInterval = 10  // a page that takes longer to restore (hung, reloading) drops the action: never a jump or a Fix CI minutes on
     func flushPalette(_ web: WKWebView?) {
         guard let web, let wid = termId(web), pendingPalette[wid] != nil else { return }
-        web.callJS("() => window.term?.isRestored?.() ? 1 : 0") { [weak self, weak web] r, _ in
+        web.terminalJS.isRestored { [weak self, weak web] r, _ in
             guard r as? Int == 1, let self, let web, termId(web) == wid, let q = pendingPalette.removeValue(forKey: wid) else { return }
-            q.filter { Date().timeIntervalSince($0.at) < App.paletteHoldSecs }.forEach { web.callJS("window.term && term.runPaletteAction", $0.args) }
+            q.filter { Date().timeIntervalSince($0.at) < App.paletteHoldSecs }.forEach { web.terminalJS.runPaletteAction($0.args) }
         }
     }
     /// The palette's jump to a workspace: in the New window it was opened from (that window's tabs), else the main Basement.
@@ -1527,7 +1539,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             guard let toastItem else { return }
             let msg = toastItem.pending ? "\(toastItem.text) in \(Int(Core.launchGrace)) s" : toastItem.text
             let act = toastItem.undoable ? (toastItem.pending ? "Cancel" : "Undo") : ""
-            web?.callJS("window.term && term.dwimToast", [msg, act, toastItem.id.uuidString])
+            web?.terminalJS.dwimToast(message: msg, action: act, id: toastItem.id.uuidString)
         }
         let ask: (String) -> Void = { [weak self, weak web] note in
             c.send(note + t, shown: t)
@@ -1565,7 +1577,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             NSPasteboard.general.setString(text, forType: .string)
             if let web = paletteTermWeb { toastTerm(web, "Copied \(label)") }
         case let .openCenterPage(name):
-            fluid.callJS("window.mc && mc.openPage", [name])
+            fluid.dashboardJS.openPage(name)
             show()
         case let .openHost(hostKey, newSet, split):
             if !newSet && !split {
@@ -1603,8 +1615,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             case "toggleChat": toggleChat(in: centerL1(paletteReturnWindow), active: NSApp.isActive)  // the chat of the Center it opened over
             case "toggleLive": live(in: paletteReturnWindow)
             case "inbox": greenlight.settingsOpen = false; show(); greenlight.inboxOpen = true
-            case "dashOverview": show(); fluid.callJS("window.mc && mc.paletteAction", ["view", "overview"])
-            case "dashList": show(); fluid.callJS("window.mc && mc.paletteAction", ["view", "list"])
+            case "dashOverview": show(); fluid.dashboardJS.paletteAction("view", "overview")
+            case "dashList": show(); fluid.dashboardJS.paletteAction("view", "list")
             case "rescan": rescan()
             case "reloadDash": appReload()
             case "openProjects": openProjects(in: paletteReturnWindow)
@@ -1801,7 +1813,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         case let .center(l): setPick(only, in: l)
         case let .terminal(wid):
             setTermOnly(wid, only)
-            (termWins[wid]?.contentView as? WKWebView)?.callJS("window.term && term.only", [livePick(only, known: nil) ?? NSNull()])
+            (termWins[wid]?.contentView as? WKWebView)?.terminalJS.only(livePick(only, known: nil))
         }
     }
     /// The project pick of window `k`, routed identically to `setPick(_:window:)`.
@@ -1902,8 +1914,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         glance.update(pucks: scoped, usage: usage, tasks: scopedTasks, asked: appScopedAskedWorkspaces)
     }
     func invalidateScopedSurfaces() {
-        pushedBell = ""; pushedDecisions = ""; pushedDecisionsSig = ""
-        for l in l1s.values { l.pushedDecisions = ""; l.pushedDecisionsSig = "" }
+        dashSync.invalidateScoped()
+        for l in l1s.values { l.sync.invalidateDecisions() }
         syncGlance()
         if greenlight.inboxOpen || glancePop?.isShown == true { greenlight.objectWillChange.send() }
     }
@@ -1913,30 +1925,30 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     func canShowDash(for web: WKWebView) -> Bool { canShowDashboard(only: l1(web).map(\.only) ?? mainOnly, projectsLoaded: projectsLoaded) }
     func pushPaths(to web: WKWebView) {
         let o = l1(web).map { live($0.only) } ?? l1Only
-        web.callJS("window.mc && mc.paths", [sel(o, "paths") ?? NSNull(), sel(o, "repos") ?? NSNull(), sel(o, "dirs") ?? NSNull()])
+        web.dashboardJS.paths(paths: sel(o, "paths"), repos: sel(o, "repos"), dirs: sel(o, "dirs"))
     }
     func syncDashPaths() {
         let json = { (v: [String]?) in v.flatMap { try? JSONSerialization.data(withJSONObject: $0) }.flatMap { String(data: $0, encoding: .utf8) } ?? "null" }
-        let mainKey = "\(json(l1Paths)), \(json(l1Repos)), \(json(l1Dirs))", mainChanged = pushedRepos != mainKey
-        if mainChanged { pushedRepos = mainKey }
+        let mainKey = "\(json(l1Paths)), \(json(l1Repos)), \(json(l1Dirs))", mainChanged = dashSync.repos != mainKey
+        if mainChanged { dashSync.repos = mainKey }
         for web in mainWebs {
             let id = ObjectIdentifier(web)
             if waitingDash.contains(id), canShowDash(for: web) {
                 waitingDash.remove(id); readyDash.insert(id)
                 pushPaths(to: web)
-                if let snap = dashSnapObj { web.callJS("window.mc && mc.update", [snap]) }
+                if let snap = dashSnapObj { web.dashboardJS.update(snap) }
             } else if mainChanged, readyDash.contains(id) {
                 pushPaths(to: web)
             }
         }
         for l in l1s.values {
             let id = ObjectIdentifier(l.web), o = live(l.only)
-            let key = "\(json(sel(o, "paths"))), \(json(sel(o, "repos"))), \(json(sel(o, "dirs")))", changed = l.pushedRepos != key
-            if changed { l.pushedRepos = key }
+            let key = "\(json(sel(o, "paths"))), \(json(sel(o, "repos"))), \(json(sel(o, "dirs")))", changed = l.sync.repos != key
+            if changed { l.sync.repos = key }
             if waitingDash.contains(id), canShowDash(for: l.web) {
                 waitingDash.remove(id); readyDash.insert(id)
                 pushPaths(to: l.web)
-                if let snap = dashSnapObj { l.web.callJS("window.mc && mc.update", [snap]) }
+                if let snap = dashSnapObj { l.web.dashboardJS.update(snap) }
             } else if changed, readyDash.contains(id) {
                 pushPaths(to: l.web)
             }
@@ -1997,7 +2009,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         let o = l == nil ? l1Only : live(l!.only)
         let view = l == nil ? web.flatMap { w in viewWindows.values.contains { $0.contentView === w } ? w : nil } : nil
         if l == nil, view == nil, !window.isVisible { frontMain() }  // the main window, closed: up again, or its dialog opens unseen
-        (l?.web ?? view ?? fluid).callJS("window.mc && mc.pickProjects", [shownList, o ?? NSNull(), here])
+        (l?.web ?? view ?? fluid).dashboardJS.pickProjects(shownList, only: o, here: here)
     }
 
     // MARK: more Greenlight Center windows (L1's Open projects → New window): each with its own projects and its own Chief (Core(session:)),
@@ -2005,7 +2017,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
 
     final class L1 {
         let id: Int, w: NSWindow, web: WKWebView, c: Core, chat: NSHostingView<ChatView>, split = Split(), floor = FloorState(), slot = App.chatPane()
-        var only: [String]?, picked = [String](), pickOpen = false, pushedRepos = "", pushedChat = "", pushedDecisions = "", pushedDecisionsSig = ""
+        var only: [String]?, picked = [String](), pickOpen = false, sync = DashboardSyncState()
         var chatWin: NSWindow?  // its chat's own window, once popped out
         /// Its chat pane hidden (the page's chat toggle, ⌘⇧C), as the main window's chatHidden.
         var chatHidden: Bool { didSet { ud.set(chatHidden, forKey: App.L1.hiddenKey(id)) } }
@@ -2047,8 +2059,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             guard let self, let l else { return }
             let ws = q.targetWorkspaces
             if state == "failed" || state == "stale" { self.pushDecisionsIfNeeded() }
-            l.web.callJS("window.mc && mc.answerState", [["id": q.id.uuidString, "ws": ws, "q": q.text, "text": text, "options": q.options, "state": state,
-                                                          "why": why as Any? ?? NSNull()].merging(l.c.hostFields(q)) { $1 }])
+            let payload: [String: Any] = ["id": q.id.uuidString, "ws": ws, "q": q.text, "text": text, "options": q.options, "state": state,
+                                          "why": why as Any? ?? NSNull()].merging(l.c.hostFields(q)) { $1 }
+            l.web.dashboardJS.answerState(payload)
         }
         c.popoverShown = { [weak l] in NSApp.isActive && l?.chatShown == true }  // as the main chat's: on screen while you're in the app is seen
         c.popChat = { [weak self, weak l] out in if let l { self?.popChat(l, out: out) } }
@@ -2060,16 +2073,16 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         }
         c.openPage = { [weak l] name in
             guard name.range(of: #"^[\w.@+/-]{1,200}$"#, options: .regularExpression) != nil else { return }
-            l?.web.callJS("window.mc && mc.openPage", [name])
+            l?.web.dashboardJS.openPage(name)
         }
         let downHere: (String) -> Void = { [weak self, weak w] p in self?.toWorkspace(p, from: w) }  // up comes back to this window, as its floor bar
         c.openBasement = downHere; c.openConsole = downHere  // its voice stage's board links (the canvas draws no board), and its Chief's [console: …]
         c.dockWorkspace = { [weak l] name in
             guard name.range(of: #"^[\w.@+/-]{1,200}$"#, options: .regularExpression) != nil else { return }
-            l?.web.callJS("window.mc && mc.dock", [name])
+            l?.web.dashboardJS.dock(name)
         }
         c.unattach = { [weak l] key in
-            l?.web.callJS("window.mc && mc.undock", [key])
+            l?.web.dashboardJS.undock(key)
         }
         l.floor.at = "greenlight"
         let go: (String) -> Void = { [unowned self] f in  // down to its own Basement or Pipe (issue 450); ponytail: a cut, the ride is the main window's
@@ -2232,8 +2245,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             if let f { pendingFloor[tid] = f }
             if let ws { pendingTermLaunch[tid] = ws }
             // 2: restored. Before that (its script runs before its ready) the floor stays pending, or ready would open the default over it
-            web?.callJS("window.term && ((v, c, p, r) => (v && term.opens(v, c), p && term.ws(p, r), term.isRestored?.() ? 2 : 1))",
-                        [f ?? NSNull(), !w.isVisible, ws?.path ?? NSNull(), ws?.resume ?? [:]]) { [weak self] r, _ in
+            web?.terminalJS.openAndCheckRestored(floor: f ?? NSNull(), collapsed: !w.isVisible, path: ws?.path ?? NSNull(), resume: ws?.resume ?? [:]) { [weak self] r, _ in
                 guard let n = r as? Int, n > 0, let self else { return }
                 if n == 2 { pendingFloor[tid] = nil }
                 if ws != nil { pendingTermLaunch[tid] = nil }  // the page has it
@@ -2244,7 +2256,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         if Date().timeIntervalSince(treesFreshAt) > 5 { pushTrees() }  // the sidebar as Center has it, as basement()
         if let web { revealOnPaint(w, web) }
         presentWindow(w)
-        if !uitest { web?.evaluateJavaScript("window.term && term.focus()") }  // safety-ok: a constant, as basement()
+        if !uitest { web?.terminalJS.focus() }
         scheduleSessionSave()
     }
     /// Up from a second Center's Basement to that Center, which takes its frame and rings the workspace of the tab you were on (followUp).
@@ -2437,7 +2449,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         savedProjectsCache = list
         savedProjectsCacheKey = fileStatKey(projectsFile.path)
         savedProjectsCacheLoaded = true
-        termWebs.forEach { $0.callJS("term.projects", [list]) }
+        termWebs.forEach { $0.terminalJS.projects(list) }
         if projectsLoaded { refreshProjects() }
         return true
     }
@@ -2458,7 +2470,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     }
     func makeTermWeb(frame: NSRect) -> WKWebView {
         let cfg = WKWebViewConfiguration()
-        cfg.userContentController.add(self, name: "term")
+        cfg.userContentController.add(WeakScriptMessageProxy(self), name: "term")
         UITestServer.installErrorCollector(cfg)
         let web = WKWebView(frame: frame, configuration: cfg)
         Diag.track(web)
@@ -2527,11 +2539,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         termWins[id] = w
         let fs = FloorState(); floors[id] = fs
         let go: (String) -> Void = { [unowned self, weak web] f in
-            if f != "greenlight" { web?.callJS("window.term && term.opens", [f]) } else if id == 0 { goUp(from: web) }
+            if f != "greenlight" { web?.terminalJS.opens(f) } else if id == 0 { goUp(from: web) }
             else if let l = basementOwner(id) { l1Up(l) } else { followUp(web); show(from: termWins[id]) }  // a second Center's: up to it
         }
         floorGo[ObjectIdentifier(w)] = (fs, go)
-        floorBar(w, Floors(s: fs, look: greenlight.chromeLook, pick: { [weak web] in web?.callJS("window.pickProjects", [true]) }, go: go))
+        floorBar(w, Floors(s: fs, look: greenlight.chromeLook, pick: { [weak web] in web?.terminalJS.pickProjects(true) }, go: go))
         if let claimed {
             applyTermWindowColors(claimed, look: termLook())
             bootTerm(wid: id, web: claimed, only: only)
@@ -2599,7 +2611,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         guard wid != 0, let w = termWins[wid], let web = w.contentView as? WKWebView else { return }
         closingTermWins.insert(wid)
         invalidateScopedSurfaces()
-        web.callJS("window.term && term.closeAll", []) { [weak self] r, _ in
+        web.terminalJS.closeAll { [weak self] r, _ in
             guard let self else { return }
             for p in r as? [[String: Any]] ?? [] { self.endSession(p, wid: wid) }
             for k in Set(Array(self.ptys.keys) + self.termBridge.paneIds(prefix: "\(wid):")) where k.hasPrefix("\(wid):") { self.stopPty(k); self.ptySession[k] = nil }
@@ -2659,8 +2671,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     /// The terminal page's look: the screen always wears darkTheme with your Ghostty colors and font over it; the chrome follows the mode.
     /// Settings' accent and code font, into a terminal page as it loads and whenever they change (the font: Ghostty's wins, as at load).
     func termTheme(_ web: WKWebView) {
-        web.callJS("window.term && term.accent", [accentSet.id])
-        web.callJS("window.term && term.font", [termLook()["font"] ?? codeFont])
+        web.terminalJS.accent(accentSet.id)
+        web.terminalJS.font(termLook()["font"] ?? codeFont)
     }
     func termLook() -> [String: String] {
         var look = ["background": "#" + rgb(darkTheme.bg), "foreground": "#" + rgb(darkTheme.fg), "font": codeFont, "size": "\(Int(fontSize))"]
@@ -2721,7 +2733,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         wantFloor = "basement"; wantWs = path; wantResume = resume
         let w = termWindow
         if existed || wantWs != nil {
-            (w.contentView as? WKWebView)?.callJS("window.term && ((p, r, c) => (term.opens('basement', c), term.ws(p, r), 1))", [path, resume, !w.isVisible]) { [weak self] r, _ in
+            (w.contentView as? WKWebView)?.terminalJS.openWorkspace(path: path, resume: resume, collapsed: !w.isVisible) { [weak self] r, _ in
                 if r as? Int == 1 { self?.wantWs = nil; self?.wantResume = [:]; self?.wantFloor = nil }
             }
         }
@@ -2738,9 +2750,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     func followDown(_ web: WKWebView? = nil, into term: WKWebView? = nil) {  // `term`: the Basement page (default: the main window's)
         guard web != nil || upstairs else { return }  // already down: the Basement keeps its tab
         let term = term ?? termWindow.contentView as? WKWebView
-        (web ?? fluid).callJS("window.mc && mc.focus") { r, _ in
+        (web ?? fluid).dashboardJS.focus { r, _ in
             guard let p = (r as? [String: Any])?["path"] as? String, !p.isEmpty else { return }
-            term?.callJS("window.term && term.follow", [p])
+            term?.terminalJS.follow(p)
         }
     }
     /// The floor bar's way down from a Center (`web`; default the main one) to the floor `f` (the Basement or the Pipe):
@@ -2751,7 +2763,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         let w = termWindow
         followDown(web)
         if existed || wantFloor != nil {
-            (w.contentView as? WKWebView)?.callJS("window.term && ((v, c) => (term.opens(v, c), 1))", [f, !w.isVisible]) { [weak self] r, _ in
+            (w.contentView as? WKWebView)?.terminalJS.openFloor(f, collapsed: !w.isVisible) { [weak self] r, _ in
                 if r as? Int == 1 { self?.wantFloor = nil }  // the page has it: a later load opens as Settings says
             }
         }
@@ -2760,9 +2772,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     /// and takes the keys so j/k, b, a and g act on it at once. `web`: the terminal page it leaves (default: the main window's).
     func followUp(_ web: WKWebView? = nil, into center: WKWebView? = nil) {
         let to = center ?? fluid
-        (web ?? termWindow.contentView as? WKWebView)?.callJS("window.term && term.focusInfo") { [weak self, weak to] r, _ in
+        (web ?? termWindow.contentView as? WKWebView)?.terminalJS.focusInfo { [weak self, weak to] r, _ in
             guard let self, let to, let p = (r as? [String: Any])?["path"] as? String, !p.isEmpty else { return }
-            to.callJS("window.mc && mc.ringPath", [p]) { [weak self, weak to] r, _ in
+            to.dashboardJS.ringPath(p) { [weak self, weak to] r, _ in
                 guard let self, let to, r as? Bool == true else { return }
                 if let w = to.window, w.isVisible, to !== fluid || upstairs { w.makeFirstResponder(to) }
                 else if to === fluid && headedUp { keysOnShow = true }  // the ride may still be on: show() hands them over
@@ -2774,7 +2786,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     /// that pane has closed since. A window closed since: Center, as any other banner.
     func toPane(wid: Int, windowNumber: Int, pane: Int, ws: String, session: String) {
         guard let w = termWins[wid], w.windowNumber == windowNumber, let web = w.contentView as? WKWebView else { return show() }
-        web.callJS("window.term && ((id, ws, session) => term.showPane(id, ws, session) || term.follow(ws))", [pane, ws, session])
+        web.terminalJS.showPaneOrFollow(pane: pane, ws: ws, session: session)
         if let l = basementOwner(wid) { return l1Down(l, to: nil, follow: false) }  // a second Center's Basement: in that Center's place
         if wid != 0 { return presentWindow(w) }
         down(from: nil)
@@ -2790,7 +2802,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         upstairs = false
         if let web = termWindow.contentView as? WKWebView { revealOnPaint(termWindow, web) }
         presentWindow(termWindow)
-        if !uitest { (termWindow.contentView as? WKWebView)?.callJS("window.term && term.focus", []) }
+        if !uitest { (termWindow.contentView as? WKWebView)?.terminalJS.focus() }
         syncOrbs()
         scheduleSessionSave()
     }
@@ -3118,7 +3130,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                 }
                 if let web { self.termFeedBatcher.flush(web: web) }
                 self.ptys[id] = nil; self.ptyCleanup[id] = nil; self.ptySize[id] = nil; self.ptyPendingIn[id] = nil
-                web?.callJS("window.term && term.exited", [tid, Int(code)])
+                web?.terminalJS.exited(tid: tid, code: Int(code))
             }
             ptySize[id] = (cols, rows)
             ptys[id] = p; ptySession[id] = session
@@ -3168,7 +3180,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                         return
                     }
                     self.ptyPendingIn[id] = nil
-                    web?.callJS("window.term && term.exited", [tid, Int(code)])
+                    web?.terminalJS.exited(tid: tid, code: Int(code))
                 }
             )
             hooks.inputRejected = { [weak self, weak web] in
@@ -3273,7 +3285,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                 return
             }
             self.ptys[id] = nil; self.ptyCleanup[id] = nil; self.ptySize[id] = nil; self.ptyPendingIn[id] = nil
-            web?.callJS("window.term && term.exited", [tid, Int(code)])
+            web?.terminalJS.exited(tid: tid, code: Int(code))
         }
         if let muxSlot {
             let wd = DispatchWorkItem { [weak self, weak web, weak p] in
@@ -3326,7 +3338,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     func scheduleNetworkReconnect() {
         wakeWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
-            self?.termWebs.forEach { $0.callJS("window.term && term.networkUp", []) }
+            self?.termWebs.forEach { $0.terminalJS.networkUp() }
         }
         wakeWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: work)
@@ -3337,10 +3349,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         termMetadata.cachedEditorApp().map { ($0.bid, $0.url, $0.name) }
     }
     func tunnelState(_ key: String, _ st: String) {  // a port row's tunnel: opening, open, failed, closed
-        termWebs.forEach { $0.callJS("window.term && term.tunnel", [key, st]) }
+        termWebs.forEach { $0.terminalJS.tunnel(key: key, state: st) }
     }
     func toastTerm(_ web: WKWebView?, _ text: String) {
-        web?.callJS("window.term && term.toast", [text])
+        web?.terminalJS.toast(text)
     }
     private func syncHostMetrics(_ raw: Any?, pushToTerm: Bool = false) {
         if termBridge.onMetrics == nil {
@@ -3352,7 +3364,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                 for l in self.l1s.values { l.c.updateHostMetrics(patch, defaultHost: host) }
                 if let js = encodeJSONLiteral(patch) {
                     for w in self.termWebs {
-                        if self.isWebVisible(w) { w.callJSRawJSON("window.term && term.setHostMetrics", js) }
+                        if self.isWebVisible(w) { w.terminalJS.setHostMetrics(js) }
                         else { self.dirtyTermWebs.insert(ObjectIdentifier(w)) }
                     }
                 }
@@ -3377,7 +3389,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             if lastTreesObj != nil { lastTreesObj?["hostMetrics"] = merged; lastTreesJSON = nil }
             if let js = encodeJSONLiteral(merged) {
                 for w in termWebs {
-                    if isWebVisible(w) { w.callJSRawJSON("window.term && term.setHostMetrics", js) }
+                    if isWebVisible(w) { w.terminalJS.setHostMetrics(js) }
                     else { dirtyTermWebs.insert(ObjectIdentifier(w)) }
                 }
             }
@@ -3491,7 +3503,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                 refreshProjects()
                 for w in termWebs {
                     dirtyTermWebs.remove(ObjectIdentifier(w))
-                    w.callJSRawJSON("window.term && term.workspaces", js)
+                    w.terminalJS.workspaces(js)
                 }
             } else if !projectsLoaded {
                 refreshProjects()
@@ -3627,7 +3639,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         if let l = l1s.values.first(where: { $0.chatWin === w }) { popChat(l, out: false); return false }  // an L1's chat, back on its window's wall
         if NSApp.currentEvent?.type != .keyDown, closeShare(w) { return false }  // the didExit that follows hides the host; the guest's gone already
         if let wid = termWins.first(where: { $0.value === w })?.key {  // ⌘W closes the tab; the close button hides the orb's window (shells kept), closes a New window one (shells killed)
-            if NSApp.currentEvent?.type == .keyDown { (w.contentView as? WKWebView)?.callJS("window.term && term.closeTab", []) }
+            if NSApp.currentEvent?.type == .keyDown { (w.contentView as? WKWebView)?.terminalJS.closeTab() }
             else if wid == 0 { w.orderOut(nil); hideFloaters(); scheduleSessionSave() }
             else if let l = basementOwner(wid) { l1Up(l) }  // a second Center's Basement: up to it, shells kept (as the main one's hides; its Center's closes both)
             else { closeTermWindow(wid) }
@@ -3658,28 +3670,27 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
 
     private var tickInterval: TimeInterval = 0
     private var lastThemeVarsKey = "", lastThemeVarsVal = ""
-    private var pushedBellSig = "", pushedDecisionsSig = ""
     private var lastGlanceScopes = [ProjectScope]()
     private var rawGlanceTasks: [[String: Any]] = []
 
     func pushDecisionsIfNeeded() {
         let now = Date()
         let hasExpiredApproval = greenlight.msgs.contains { !$0.approvals.isEmpty && $0.decided == nil && ($0.approvalsAt.map { now.timeIntervalSince($0) >= Core.approvalTTL } ?? false) }
-        let dqSig = "\(greenlight.questionsRev):\(greenlight.pucksRev):\(greenlight.approvalsRev):\(greenlight.run != nil):\(greenlight.clearing != 0):\(greenlight.isClaude):\(greenlight.pendingRound?.slot ?? ""):\(host):\(greenlight.chatHost):\(pushedRepos)"
-        if pushedDecisions.isEmpty || hasExpiredApproval || pushedDecisionsSig != dqSig {
-            pushedDecisionsSig = dqSig
+        let dqSig = "\(greenlight.questionsRev):\(greenlight.pucksRev):\(greenlight.approvalsRev):\(greenlight.run != nil):\(greenlight.clearing != 0):\(greenlight.isClaude):\(greenlight.pendingRound?.slot ?? ""):\(host):\(greenlight.chatHost):\(dashSync.repos)"
+        if dashSync.decisions.isEmpty || hasExpiredApproval || dashSync.decisionsSig != dqSig {
+            dashSync.decisionsSig = dqSig
             let d = greenlight.decisions(pingsFrom: nil)
             let dq = Core.jsonKey(d)
-            if pushedDecisions != dq { pushedDecisions = dq; mainWebs.forEach { $0.callJS("window.mc && mc.decisions", [d]) } }
+            if dashSync.decisions != dq { dashSync.decisions = dq; mainWebs.forEach { $0.dashboardJS.decisions(d) } }
         }
         for l in l1s.values {
             let lExpired = l.c.msgs.contains { !$0.approvals.isEmpty && $0.decided == nil && ($0.approvalsAt.map { now.timeIntervalSince($0) >= Core.approvalTTL } ?? false) }
-            let lSig = "\(greenlight.questionsRev):\(greenlight.pucksRev):\(l.c.questionsRev):\(l.c.approvalsRev):\(l.c.run != nil):\(l.c.clearing != 0):\(l.c.isClaude):\(greenlight.pendingRound?.slot ?? ""):\(host):\(l.c.chatHost):\(l.pushedRepos)"
-            if l.pushedDecisions.isEmpty || lExpired || l.pushedDecisionsSig != lSig {
-                l.pushedDecisionsSig = lSig
+            let lSig = "\(greenlight.questionsRev):\(greenlight.pucksRev):\(l.c.questionsRev):\(l.c.approvalsRev):\(l.c.run != nil):\(l.c.clearing != 0):\(l.c.isClaude):\(greenlight.pendingRound?.slot ?? ""):\(host):\(l.c.chatHost):\(l.sync.repos)"
+            if l.sync.decisions.isEmpty || lExpired || l.sync.decisionsSig != lSig {
+                l.sync.decisionsSig = lSig
                 let d = l.c.decisions(pingsFrom: greenlight)
                 let dq = Core.jsonKey(d)
-                if l.pushedDecisions != dq { l.pushedDecisions = dq; l.web.callJS("window.mc && mc.decisions", [d]) }
+                if l.sync.decisions != dq { l.sync.decisions = dq; l.web.dashboardJS.decisions(d) }
             }
         }
     }
@@ -3711,8 +3722,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         if NSApp.appearance?.name != appAppearance?.name { NSApp.appearance = appAppearance; palettePanel?.appearance = appAppearance }  // Settings › Appearance: System, Light or Dark, every window
         if let p = glancePop, p.isShown, p.appearance?.name != appAppearance?.name { p.appearance = appAppearance }
         if pushedDark != isDark { pushedDark = isDark; greenlight.look += 1 }  // the appearance flipped, so every view re-renders
-        if pushedTerm != theme.name { pushedTerm = theme.name  // the terminals' chrome follows the mode; their screens stay as they are
-            let m = termMode; termWebs.forEach { $0.callJS("window.term && term.mode", [m["mode"]!, m["lightBg"]!, m["lightFg"]!]) }
+        if termSync.themeName != theme.name { termSync.themeName = theme.name  // the terminals' chrome follows the mode; their screens stay as they are
+            let m = termMode; termWebs.forEach { $0.terminalJS.mode(mode: m["mode"]!, lightBg: m["lightBg"]!, lightFg: m["lightFg"]!) }
             if projectsLoaded { refreshProjects() } }
         if greenlight.run != nil { greenlight.now = Date() }
         greenlight.checkIn()
@@ -3731,24 +3742,24 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         syncOrbs()
         let scopes = openWindowScopes().map(\.scope)
         if lastGlanceScopes != scopes { syncGlance() }
-        let bellSig = "\(greenlight.questionsRev):\(greenlight.pucksRev):\(greenlight.inboxOpen):\(host):\(greenlight.chatHost):\(pushedRepos)"
-        if pushedBell.isEmpty || pushedBellSig != bellSig {
-            pushedBellSig = bellSig
+        let bellSig = "\(greenlight.questionsRev):\(greenlight.pucksRev):\(greenlight.inboxOpen):\(host):\(greenlight.chatHost):\(dashSync.repos)"
+        if dashSync.bell.isEmpty || dashSync.bellSig != bellSig {
+            dashSync.bellSig = bellSig
             let mainCount = greenlight.scopedWaiting.count
             let bell = "\(mainCount), \(greenlight.inboxOpen), \(greenlight.askedJSON)"  // re-pushed whenever a question changes, not only the count
-            if pushedBell != bell {
-                pushedBell = bell
-                broadcastJS("window.mc && mc.bell", [mainCount, greenlight.inboxOpen, greenlight.asked])
+            if dashSync.bell != bell {
+                dashSync.bell = bell
+                webs.forEach { $0.dashboardJS.bell(count: mainCount, inboxOpen: greenlight.inboxOpen, asked: greenlight.asked) }
                 glance.update(asked: appScopedAskedWorkspaces)
-                let asked = askedWorkspaces.sorted(); termWebs.forEach { $0.callJS("window.term && term.asked", [asked]) }
+                let asked = askedWorkspaces.sorted(); termWebs.forEach { $0.terminalJS.asked(asked) }
             }
         }
         pushDecisionsIfNeeded()
         let orb = greenlight.orbsHidden ? "0px" : "72px"  // the shelf keeps the orb's 56pt and some air clear at its right end
-        if pushedOrb != orb { pushedOrb = orb; fluid.callJS("((v) => { document.documentElement.style.setProperty('--orb-w', v); window.render && render(); })", [orb]) }
-        if !waitingDash.isEmpty || pushedRepos.isEmpty { syncDashPaths() }
+        if dashSync.orb != orb { dashSync.orb = orb; fluid.dashboardJS.setOrbWidth(orb) }
+        if !waitingDash.isEmpty || dashSync.repos.isEmpty { syncDashPaths() }
         for l in l1s.values {  // the other Greenlight Center windows: their own projects, their own chat pane
-            if case let chat = "\(!l.chatHidden),\(l.c.missed)", l.pushedChat != chat { l.pushedChat = chat; l.web.callJS("window.mc && mc.chat", [!l.chatHidden, l.c.missed]) }  // its chat toggle
+            if case let chat = "\(!l.chatHidden),\(l.c.missed)", l.sync.chat != chat { l.sync.chat = chat; l.web.dashboardJS.chat(open: !l.chatHidden, missed: l.c.missed) }  // its chat toggle
             if case let t = l1Title(l.floor.project), l.w.title != t { l.w.title = t; l.chatWin?.title = t }  // the Window menu tells them apart
             if l.c.run != nil { l.c.now = Date() }
             l.c.flushAwayHeld()
@@ -3756,16 +3767,16 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             let wantConnected = isLocalHost(l.c.chatHost) ? true : greenlight.serverConnected
             if l.c.run == nil, l.c.connected != wantConnected { l.c.connected = wantConnected }
         }
-        if pushedLocal != greenlight.localShown { pushedLocal = greenlight.localShown
-            termWebs.forEach { $0.callJS("window.term && term.localName", [pushedLocal]) } }
-        if pushedSlide != greenlight.sidebarSlide { pushedSlide = greenlight.sidebarSlide; termWebs.forEach { $0.callJS("window.term && term.slide", [greenlight.sidebarSlide]) } }
+        if termSync.localName != greenlight.localShown { termSync.localName = greenlight.localShown
+            termWebs.forEach { $0.terminalJS.localName(termSync.localName) } }
+        if termSync.sidebarSlide != greenlight.sidebarSlide { termSync.sidebarSlide = greenlight.sidebarSlide; termWebs.forEach { $0.terminalJS.slide(greenlight.sidebarSlide) } }
         if pushedMotion != greenlight.rideTime { pushedMotion = greenlight.rideTime
             (Array(termWins.values) + [window]).forEach { $0.animationBehavior = greenlight.rideTime > 0 ? .default : .none } }  // Animations off: no zoom in or out as a level comes or goes
         let chat = "\(!chatHidden),\(greenlight.missed)"
-        if pushedChat != chat { pushedChat = chat; mainWebs.forEach { $0.callJS("window.mc && mc.chat", [!chatHidden, greenlight.missed]) } }
+        if dashSync.chat != chat { dashSync.chat = chat; mainWebs.forEach { $0.dashboardJS.chat(open: !chatHidden, missed: greenlight.missed) } }
         let colors = themeVars()
-        if pushedMono != codeFont + colors {  // the dashboard's logs: Settings' code font, Nerd Font icons full-size like the terminal's
-            pushedMono = codeFont + colors
+        if dashSync.mono != codeFont + colors {  // the dashboard's logs: Settings' code font, Nerd Font icons full-size like the terminal's
+            dashSync.mono = codeFont + colors
             let stack = #""\#(codeFont)", "Symbols Nerd Font", "Hack Nerd Font", "MesloLGS Nerd Font", "MesloLGS NF", ui-monospace, Menlo, monospace"#
             let js = String(data: (try? JSONSerialization.data(withJSONObject: [stack])) ?? Data(), encoding: .utf8) ?? "[]"
             webs.forEach { $0.evaluateJavaScript("(s => { s.setProperty('--mono', \(js)[0]); \(colors) })(document.documentElement.style)") }  // safety-ok: JSONSerialization stack + ThemeBridge themeVars
@@ -3909,16 +3920,16 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         switch a {
         case .filter(let k):
             greenlight.inboxOpen = false; greenlight.settingsOpen = false
-            show(); web(showing: "hex").callJS("window.mc && mc.glance", [k])
+            show(); web(showing: "hex").dashboardJS.glance(k)
         case .tasks:
             greenlight.inboxOpen = false; greenlight.settingsOpen = false
             if case let .l1(id) = selectTasksTarget(tasks: rawGlanceTasks, openWindows: openWindowScopes(), keyTarget: keyBannerTarget(),
                                                     pucks: greenlight.pucks, trees: currentTrees),
                let l = l1s[id] {
                 if l.down { l1Up(l) } else { presentWindow(l.w) }
-                l.web.callJS("window.mc && mc.glance", ["tasks"])
+                l.web.dashboardJS.glance("tasks")
             } else {
-                show(); web(showing: "hex").callJS("window.mc && mc.glance", ["tasks"])
+                show(); web(showing: "hex").dashboardJS.glance("tasks")
             }
         case .center: goUp()  // as the other ways up: Center rings the tab's workspace; mid-ride it queues
         case .basement: followDown(); basement()
