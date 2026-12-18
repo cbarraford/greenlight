@@ -796,8 +796,13 @@ def app_health(events):
 
 
 def _is_real(x):
-    """True for a finite int or float (never bool; avoids math.isfinite OverflowError on huge ints)."""
-    return isinstance(x, (int, float)) and not isinstance(x, bool) and (isinstance(x, int) or math.isfinite(x))
+    """True for a finite int or float representable as a finite float (never bool)."""
+    if isinstance(x, bool) or not isinstance(x, (int, float)):
+        return False
+    try:
+        return math.isfinite(float(x))
+    except OverflowError:
+        return False
 
 
 def _tally_tokens(xs, k, default=None):
@@ -824,7 +829,7 @@ def _per_day(xs):
 
 def _round_summary(rounds):
     """Roll up `round {n, settled, answered, secs}` events into counts, per-day distribution, totals and duration."""
-    secs = [e["secs"] for e in rounds if _is_real(e.get("secs")) and e["secs"] >= 0]
+    secs = [float(e["secs"]) for e in rounds if _is_real(e.get("secs")) and e["secs"] >= 0]
 
     def total(k):
         return sum(e[k] for e in rounds if isinstance(e.get(k), int) and not isinstance(e.get(k), bool) and e[k] >= 0)
@@ -846,13 +851,9 @@ def _checkin_summary(checkins):
     short_no_action = 0
     for e in checkins:
         s = e.get("secs")
-        valid_s = False
-        if _is_real(s) and s >= 0:
-            with contextlib.suppress(OverflowError):
-                f = float(s)
-                if math.isfinite(f):
-                    secs.append(f)
-                    valid_s = True
+        valid_s = _is_real(s) and s >= 0
+        if valid_s:
+            secs.append(float(s))
         if e.get("acted") is False:
             no_action += 1
             if valid_s and s < 60:

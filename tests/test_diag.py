@@ -792,8 +792,8 @@ def test_attention_summary_and_privacy(diag_env, monkeypatch):
         {"ts": day3 + 250, "kind": "ping_open", "ping_kind": "agent-stuck", "via": "Fix login for ACME", "age_s": -5.0},
         {"ts": 1e20, "kind": "round", "n": -1, "settled": True, "answered": "ACME", "secs": -9.0},
         {"ts": 10 ** 400, "kind": "checkin", "via": "ACME secret", "state": "ACME state", "secs": 10 ** 400, "acted": "no"},
-        # json.loads keeps a 401-digit int ts; math.isfinite() raises OverflowError on it, so real() must short-circuit ints
-        {"ts": 10 ** 400, "kind": "round"},
+        # json.loads keeps a 401-digit int ts/secs; _is_real must reject ints that overflow float without raising
+        {"ts": 10 ** 400, "kind": "round", "secs": 10 ** 400},
     ]
     app.write_text("".join(json.dumps({"comp": "app", "v": "412", "run": "abcd1234", **r}) + "\n" for r in rows))
     s = diag.summary(0)

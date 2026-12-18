@@ -5889,4 +5889,87 @@ func runAllClearUntilUnitTests(check: (String, Bool) -> Void) {
     check("#650 Question Codable: round-trips new fields and decodes legacy questions.json",
           decodedQ?.deferredToRound == true && decodedQ?.bannerReason == "reason" && decodedQ?.bannerShortReason == "short"
           && legacyQ?.deferredToRound == nil && legacyQ?.isBannerWaiting == true)
+
+    // 10. Round-2 fixes: unified project/quiet out-of-scope deferral, flushAwayHeld !allowsBanner budget filter,
+    //     Core.finish popoverShown/stopping deferral, and pendingApprovalCount
+    let prevScopes = c.visibleScopes
+    let prevPopoverShown = c.popoverShown
+    defer {
+        c.visibleScopes = prevScopes
+        c.popoverShown = prevPopoverShown
+        c.pucks = []
+        ud.set(false, forKey: "quiet")
+    }
+    let authSc = ProjectScope(paths: ["/wt/auth/fix-auth"], repos: ["auth"], dirs: ["/wt/auth"])
+    let billSc = ProjectScope(paths: ["/wt/bill/fix-bill"], repos: ["bill"], dirs: ["/wt/bill"])
+    c.pucks = [
+        ["name": "fix-auth", "path": "/wt/auth/fix-auth", "repo": "auth", "_runHost": c.chatHost],
+        ["name": "fix-bill", "path": "/wt/bill/fix-bill", "repo": "bill", "_runHost": c.chatHost],
+    ]
+    var activeScopes = [authSc]
+    c.visibleScopes = { activeScopes }
+
+    // why == "project": defers during away hours even when budget remains; defers over-budget; preserves always-interrupt with reason
+    c.questions = []; c.bannerBudget = 3; c.resetBannerBudget(); c.awayHoursEnabled = true; ud.set(false, forKey: "quiet")
+    clock = at(4, 0)
+    c.ping(#"{"ts": 1797502000, "text": "bill-away: stuck?\nOptions: ok | no", "key": "bill-away", "ws": ["fix-bill"], "ping_kind": "agent-stuck", "delivery": "banner"}"#)
+    let projAwayDeferred = c.waiting.first { $0.key == "bill-away" }?.deferredToRound == true
+
+    clock = at(14, 0); c.bannerBudget = 0; c.questions = []
+    c.ping(#"{"ts": 1797517000, "text": "bill-ro: stuck?\nOptions: ok | no", "key": "bill-ro", "ws": ["fix-bill"], "ping_kind": "agent-stuck", "delivery": "banner"}"#)
+    c.ping(#"{"ts": 1797517010, "text": "bill-ci: CI down?\nOptions: Pause | Retry", "key": "bill-ci", "ws": ["fix-bill"], "ping_kind": "ci-outage", "delivery": "banner"}"#)
+    let projRoDeferred = c.waiting.first { $0.key == "bill-ro" }?.deferredToRound == true
+    let projCiHiddenWhileOut = c.appScopedBannerWaiting.isEmpty
+    activeScopes = [authSc, billSc]
+    let projCiVisibleInScope = c.appScopedBannerWaiting.contains { $0.key == "bill-ci" && $0.bannerReason == "Couldn’t wait: CI outage (always interrupts)" }
+    activeScopes = [authSc]
+
+    // why == "quiet" out-of-scope behaves identically to why == "project" (preserves always-interrupt for when project opens)
+    ud.set(true, forKey: "quiet"); c.questions = []
+    c.ping(#"{"ts": 1797517100, "text": "qbill-ci: CI down?\nOptions: Pause | Retry", "key": "qbill-ci", "ws": ["fix-bill"], "ping_kind": "ci-outage", "delivery": "banner"}"#)
+    let quietOutHidden = c.appScopedBannerWaiting.isEmpty
+    activeScopes = [authSc, billSc]
+    let quietOutCiPreserved = c.appScopedBannerWaiting.contains { $0.key == "qbill-ci" && $0.bannerReason == "Couldn’t wait: CI outage (always interrupts)" }
+    ud.set(false, forKey: "quiet")
+    check("#650 project & quiet out-of-scope: defer away/over-budget while preserving always-interrupt with reason when project opens",
+          projAwayDeferred && projRoDeferred && projCiHiddenWhileOut && projCiVisibleInScope && quietOutHidden && quietOutCiPreserved)
+
+    // flushAwayHeld !allowsBanner under spent budget: defers budgeted ping, does NOT wrongly defer non-budgeted chat reply
+    c.questions = []; c.bannerBudget = 0; c.resetBannerBudget(); activeScopes = [authSc, billSc]
+    clock = at(4, 0)
+    c.ping(#"{"ts": 1797503000, "text": "bill-aw-ping: stuck?\nOptions: ok | no", "key": "bill-aw-ping", "ws": ["fix-bill"], "ping_kind": "agent-stuck", "delivery": "banner"}"#)
+    var chatHeld = Question(text: "bill chat reply?", options: ["ok"], ping: false, key: "bill-aw-chat")
+    chatHeld.kind = "chat"; chatHeld.rows = ["fix-bill"]; chatHeld.host = c.chatHost; chatHeld.awayHeldAt = clock
+    c.questions.append(chatHeld)
+    activeScopes = [authSc]  // close billing window before morning flush
+    clock = at(8, 30)
+    let flushedOut = c.flushAwayHeld()
+    let outPingDeferred = c.waiting.first { $0.key == "bill-aw-ping" }?.deferredToRound == true
+    let outChatNotDeferred = c.waiting.first { $0.key == "bill-aw-chat" }?.deferredToRound == nil
+    check("#650 flushAwayHeld !allowsBanner: defers budgeted ping under spent budget without deferring non-budgeted chat reply",
+          flushedOut == 0 && outPingDeferred && outChatNotDeferred)
+
+    // Core.finish() marks chat question deferredToRound when popoverShown() or r.stopping
+    c.visibleScopes = { [.all] }; c.questions = []; c.bannerBudget = 3; c.resetBannerBudget(); c.lastBanner = nil
+    clock = at(14, 0)
+    c.popoverShown = { true }
+    c.finish(Run("chat-open"), ok: true, text: "Choose one?\nOptions: Alpha | Beta")
+    let openPopQ = c.waiting.last
+    let openPopDeferred = openPopQ?.deferredToRound == true && c.appScopedBannerWaiting.isEmpty && c.lastBanner == nil
+    c.popoverShown = { false }
+    let stoppingRun = Run("chat-stop"); stoppingRun.stopping = true
+    c.finish(stoppingRun, ok: true, text: "Stopped?\nOptions: Retry | Drop")
+    let stopQ = c.waiting.last
+    let stopDeferred = stopQ?.deferredToRound == true && c.appScopedBannerWaiting.isEmpty && c.lastBanner == nil
+    check("#650 Core.finish(): defers chat questions when popoverShown or r.stopping without posting banner or lighting needs-you",
+          openPopDeferred && stopDeferred)
+
+    // pendingApprovalCount counts live approvals and skips decided / expired approvals
+    c.msgs = []
+    let liveApp = Msg(.greenlight, "live"); liveApp.approvals = [Approval(id: "a1", tool: "Bash", what: "echo ok")]; liveApp.approvalsAt = Date()
+    let expApp = Msg(.greenlight, "exp"); expApp.approvals = [Approval(id: "a2", tool: "Bash", what: "echo old")]; expApp.approvalsAt = Date().addingTimeInterval(-Core.approvalTTL - 10)
+    let decApp = Msg(.greenlight, "dec"); decApp.approvals = [Approval(id: "a3", tool: "Bash", what: "echo done")]; decApp.approvalsAt = Date(); decApp.decided = "approved"
+    c.msgs = [liveApp, expApp, decApp]
+    check("#650 pendingApprovalCount: counts only live undecided approvals within TTL",
+          c.pendingApprovalCount() == 1 && c.hasPendingApproval)
 }

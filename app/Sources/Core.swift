@@ -243,9 +243,15 @@ final class Core: ObservableObject {
     /// A reply's choices still open in this chat, asked since you last did anything here: the chat is already asking you,
     /// so the idle check-in doesn't ask the same thing again. One asked before your last action doesn't hold it.
     var hasOpenChatQuestion: Bool { openChatQuestion.map { $0.ts > lastActive } ?? false }
+    func isPendingApproval(_ m: Msg, at now: Date = Date()) -> Bool {
+        m.decided == nil && !m.approvals.isEmpty && (m.approvalsAt.map { now.timeIntervalSince($0) < Self.approvalTTL } ?? true)
+    }
     var hasPendingApproval: Bool {
         let now = Date()
-        return msgs.contains { $0.decided == nil && !$0.approvals.isEmpty && ($0.approvalsAt.map { now.timeIntervalSince($0) < Self.approvalTTL } ?? true) }
+        return msgs.contains { isPendingApproval($0, at: now) }
+    }
+    func pendingApprovalCount(at now: Date = Date()) -> Int {
+        msgs.reduce(0) { $0 + (isPendingApproval($1, at: now) ? 1 : 0) }
     }
     @discardableResult
     func expireStaleApprovals(now: Date = Date()) -> Bool {
@@ -1241,7 +1247,7 @@ final class Core: ObservableObject {
             if let bsr = q.bannerShortReason, !bsr.isEmpty { row["bannerShortReason"] = bsr }
             return row
         }
-        let open = msgs.filter { $0.decided == nil && !$0.approvals.isEmpty && ($0.approvalsAt.map { now.timeIntervalSince($0) < Self.approvalTTL } ?? true) }
+        let open = msgs.filter { isPendingApproval($0, at: now) }
         let approvals: [[String: Any]] = open.map { m in
             ["id": m.id.uuidString, "ts": m.approvalsAt?.timeIntervalSince1970 ?? 0,
              "switchTo": canApprove(m) ? "" : harnessDisplayName(m.approvals.first(where: \.runnable)?.engine ?? "claude"),
@@ -2087,7 +2093,7 @@ final class Core: ObservableObject {
         }
     }
 
-    private func finish(_ r: Run, ok: Bool, text: String, questionStatus: String? = nil, questionID: String? = nil) {
+    func finish(_ r: Run, ok: Bool, text: String, questionStatus: String? = nil, questionID: String? = nil) {
         ud.removeObject(forKey: pendingKey)
         if let a = r.answering {  // a failed turn sends the question back, unless its host already recorded the answer (it stands there)
             let owner = a.owner ?? self
@@ -2141,6 +2147,7 @@ final class Core: ObservableObject {
         if drawsCanvas(r, ok: ok, voiceOn: voice.on), let call = canvasCall(st) { canvas.draw(call.f, call.arg); m.canvas = true }  // a typed reply's canvas (#208); voice mode has its stage
         msgs.append(m)
         var chatQ: Question?
+        let chatVisible = popoverShown()
         let turnKind = r.checkIn ? "check-in" : r.watch ? "watch" : "chat"
         if ok && !options.isEmpty {
             var q = Question(text: body, options: options, ping: false)
@@ -2149,7 +2156,7 @@ final class Core: ObservableObject {
             q.decisionID = questionID
             if r.checkIn || r.watch { q.delivery = r.delivery }
             q.kind = turnKind
-            if popoverShown() || r.stopping { q.deferredToRound = true }  // Chat is already open (no banner posted): never light menu bar needs-you (#650)
+            if chatVisible || r.stopping { q.deferredToRound = true }  // Chat is already open (no banner posted): never light menu bar needs-you (#650)
             questions.append(q); chatQ = q
         }
         if ok && !r.stopping && !parts.shown.isEmpty {  // light up the hexes it's about, until the next reply (cleared now, so a failed call can't leave old ones lit)
@@ -2183,7 +2190,7 @@ final class Core: ObservableObject {
                 else if left == 0 { self.next() }
             }
         }
-        if !popoverShown() && !r.stopping {
+        if !chatVisible && !r.stopping {
             let said = st.questionExpired ? Staged.expiredQuestionNotice :
                 [spoken, parts.detail ?? ""].filter { !$0.isEmpty }.joined(separator: "\n\n")
             let notifyWs = chatQ?.targetWorkspaces ?? st.hexes.map { resolveHexes($0, pucks, scope: onChat ? scope() : nil) }
@@ -2792,9 +2799,7 @@ final class Core: ObservableObject {
             !$0.ping && anyScopeMatchesPing(ws: $0.targetWorkspaces, pingHost: askedOn($0), in: scopes, pucks: pucks, trees: ownTrees)
         }.count
         let actionablePings = outboxPings + ownPings
-        let openApprovals = msgs.filter {
-            $0.decided == nil && !$0.approvals.isEmpty && ($0.approvalsAt.map { now.timeIntervalSince($0) < Self.approvalTTL } ?? true)
-        }.count
+        let openApprovals = pendingApprovalCount(at: now)
         // a workspace an open question names (board-only pings too) is lifted to "needs" by the page's lift(): its question is
         // the decision, so dqAll offers no separate raised row for it (askedKey matches its askedHere, host by host)
         let asked = Set(pingSource.openQuestions.flatMap { q in (q.ws ?? []).map { askedKey($0, pingSource.askedOn(q)) } })
@@ -3045,16 +3050,17 @@ final class Core: ObservableObject {
         var visibleDue: [Question] = []
         var deferredIDs = Set<UUID>()
         let budgetSpent = bannerBudget >= 0 && bannerBudgetUsed(on: Date(), calendar: .autoupdatingCurrent) >= bannerBudget
-        let isExemptQuestion: (Question) -> Bool = { q in
+        let isBudgeted: (Question) -> Bool = { q in
             let pk = q.kind ?? Self.normalizePingKind(nil, key: q.key)
-            return q.budgetExempt == true || self.alwaysInterruptSet.contains(pk)
+            return q.inQueue && q.budgetExempt != true && !self.alwaysInterruptSet.contains(pk)
+                && (q.ping || pk == "check-in" || pk == "watch")
         }
         for q in due {
             if allowsBanner(workspaces: q.targetWorkspaces, pingHost: askedOn(q)) {
                 visibleDue.append(q)
             } else {
                 let pk = q.kind ?? Self.normalizePingKind(nil, key: q.key)
-                if budgetSpent && !isExemptQuestion(q) { deferredIDs.insert(q.id) }
+                if budgetSpent && isBudgeted(q) { deferredIDs.insert(q.id) }
                 logNotify(pingKind: pk, shown: false, why: "project", reply: session == 0)
             }
         }
@@ -3062,7 +3068,7 @@ final class Core: ObservableObject {
             if let b = byQuestion[q.id] { post(b) } else {  // held before a restart: rebuilt from the question
                 let pk = q.kind ?? Self.normalizePingKind(nil, key: q.key)
                 let title = q.ping ? name : pk == "check-in" ? "\(name): what to work on next" : pk == "watch" ? "\(name) asks" : name
-                let budget = q.inQueue && q.budgetExempt != true && (q.ping || pk == "check-in" || pk == "watch")  // as ping() and a Chief turn spend it
+                let budget = isBudgeted(q)  // as ping() and a Chief turn spend it
                 notify(title: title,
                        body: q.ping ? q.text : String(q.text.prefix(240)), subtitle: nil, id: bannerKey(for: q), questionID: q.id,
                        freeform: !q.ping, pingKind: pk, ts: q.ts, budget: budget, bypassAway: true,
@@ -3071,9 +3077,7 @@ final class Core: ObservableObject {
         } else if visibleDue.count > 1 {
             // Multi-question morning round-up always banners; non-exempt items under Rounds-only/exhausted budget roll to the round (#650).
             if budgetSpent {
-                for q in visibleDue where !isExemptQuestion(q) && (q.ping || q.kind == "check-in" || q.kind == "watch") {
-                    deferredIDs.insert(q.id)
-                }
+                for q in visibleDue where isBudgeted(q) { deferredIDs.insert(q.id) }
             }
             let lines = visibleDue.prefix(2).map { $0.text.split(whereSeparator: \.isNewline).first.map { String($0.prefix(90)) } ?? "" }
             let more = visibleDue.count > 2 ? "\n+\(visibleDue.count - 2) more in the Decision Queue." : ""
@@ -3144,11 +3148,12 @@ final class Core: ObservableObject {
                 holdForAway(HeldBanner(questionID: questionID, heldAt: awayClock(), title: title, body: body, subtitle: subtitle, reply: reply, id: bid,
                                        freeform: freeform, pane: pane, pingKind: pk, ts: ts, budget: budget, roundMeta: roundMeta,
                                        workspaces: ws?.isEmpty == false ? ws : nil, pingHost: pingHost, openChat: openChat))
-            } else if asked == nil && why == "quiet" {
-                // Under Quiet, still check scope, away hours, and budget so muted items don't falsely light needs-you (#650).
-                let inScope = allowsBanner(workspaces: ws, pingHost: pingHost)
+            } else if asked == nil && (why == "quiet" || why == "project") {
+                // Quiet and Project suppress the macOS banner without changing whether the item belongs to a round:
+                // defer when away hours or an exhausted budget would also hold it; otherwise keep its break reason
+                // so turning Quiet off or switching into that project still surfaces urgent items (#650).
                 let inAway = !bypassAway && awayHoursConfig.shouldHold(pingKind: pk, at: scheduleNow, calendar: scheduleCal)
-                if !inScope || inAway || overBudget {
+                if inAway || overBudget {
                     updateQuestionBanner(at: qIdx, deferred: true, breakWhy: nil)
                 } else {
                     let whyBreak = bannerBreakReason(pingKind: pk, subtitle: subtitle, alwaysInterrupt: isAlways, budgetUsed: nil,
@@ -3157,8 +3162,6 @@ final class Core: ObservableObject {
                                                      hasRounds: !Self.parseRoundTimes(roundTimes).isEmpty)
                     updateQuestionBanner(at: qIdx, deferred: nil, breakWhy: whyBreak)
                 }
-            } else if asked == nil && why == "project" && overBudget {
-                updateQuestionBanner(at: qIdx, deferred: true, breakWhy: nil)
             }
             logNotify(pingKind: pk, shown: false, why: why, reply: canReply)
             return

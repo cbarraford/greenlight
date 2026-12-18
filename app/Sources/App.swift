@@ -3750,10 +3750,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         if Date().timeIntervalSince(metricsAt) > 30 { askBridgeMetrics() }
         syncOrbs()
         let scopes = openWindowScopes().map(\.scope)
-        let nowForApprovals = Date()
-        let openApprovals = greenlight.hasPendingApproval
-            ? greenlight.msgs.filter { $0.decided == nil && !$0.approvals.isEmpty && ($0.approvalsAt.map { nowForApprovals.timeIntervalSince($0) < Core.approvalTTL } ?? true) }.count
-            : 0
+        let openApprovals = greenlight.pendingApprovalCount()
         let deskSig = "\(greenlight.deskStateSig()):\(greenlight.questionsRev):\(greenlight.pucksRev):\(greenlight.approvalsRev):\(openApprovals):\(glance.counts.working)"
         if lastGlanceScopes != scopes || lastDeskSig != deskSig {
             lastDeskSig = deskSig
