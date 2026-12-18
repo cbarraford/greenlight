@@ -80,9 +80,14 @@ struct SidebarMaterial: NSViewRepresentable {
 }
 
 struct SettingsWindowView: View {
-    @ObservedObject var c: Core
+    let c: Core
+    @ObservedObject var settings: AppSettings
+    init(c: Core) {
+        self.c = c
+        self._settings = ObservedObject(wrappedValue: c.settings)
+    }
     var body: some View {
-        if c.settingsOpen { SettingsView(c: c) }
+        if settings.settingsOpen { SettingsView(c: c) }
     }
 }
 
@@ -106,11 +111,20 @@ struct SettingsActions {
 
 struct SettingsView: View {
     @ObservedObject var c: Core
+    @ObservedObject var settings: AppSettings
+    @ObservedObject var telemetry: TelemetryStore
     @ObservedObject var preview = LivePreview.shared
     @ObservedObject var audio = AudioDevices.shared  // the pickers follow devices plugged in or out while Settings is open
     @StateObject var rs = RulesStore()
     @FocusState private var searching: Bool
     var actions = SettingsActions()
+
+    init(c: Core, actions: SettingsActions = SettingsActions()) {
+        self._c = ObservedObject(wrappedValue: c)
+        self._settings = ObservedObject(wrappedValue: c.settings)
+        self._telemetry = ObservedObject(wrappedValue: c.telemetry)
+        self.actions = actions
+    }
     /// (pane, icon name, words the sidebar's search also matches). This Mac's panes, then greenlight's on its host.
     static let mac = [("General", "sliders", "startup opens launch center basement pipe dock icon menu bar glance window assistant name"),
                       ("Appearance", "contrast", "theme dark light system accent color colour contrast font size text chat look phosphor terminal theme dashboard source custom preview"),
@@ -130,22 +144,22 @@ struct SettingsView: View {
     var hostLabel: String { host.isEmpty || host == "local" ? "this Mac" : host }
 
     var body: some View {
-        let _ = c.look
+        let _ = settings.look
         HStack(spacing: 0) {
             sidebar.frame(width: 220).background(SidebarMaterial())
             Rectangle().fill(line).frame(width: 1)
             Group {
-                if Self.wide.contains(c.settingsTab) { widePane } else { formPane }
+                if Self.wide.contains(settings.settingsTab) { widePane } else { formPane }
             }.frame(maxWidth: .infinity, maxHeight: .infinity)
         }.frame(maxWidth: .infinity, maxHeight: .infinity).background(bg).ignoresSafeArea()
         .tint(accent)
         .onAppear { rs.load(); rs.projs = actions.savedProjects() }
-        .onChange(of: c.settingsTab) {
+        .onChange(of: settings.settingsTab) {
             rs.projs = actions.savedProjects()
             rs.q = ""
             searching = false
         }
-        .onChange(of: c.settingsOpen) { rs.projs = actions.savedProjects(); if !c.settingsOpen { preview.stop() } }
+        .onChange(of: settings.settingsOpen) { rs.projs = actions.savedProjects(); if !settings.settingsOpen { preview.stop() } }
     }
 
     /// Keep the title clear of scrolling controls, including while a long pane loads.

@@ -63,9 +63,12 @@ func runAwayHoursUnitTests(check: (String, Bool) -> Void) {
     var tnow = Date()
     Core.outboxNow = { tnow }  // before the Cores: their launch time is on the test clock too
     let savedBudget = ud.object(forKey: "bannerBudget")
+    let savedBudgetVal = AppSettings.shared.bannerBudget
     ud.set(-1, forKey: "bannerBudget")  // before the Cores: the morning's replays here are about away hours; runAwayBudgetTests spends the budget
+    AppSettings.shared.bannerBudget = -1
     let c = Core(session: 0), side = Core(session: -9021), fresh = Core(session: -9022)
     defer {
+        AppSettings.shared.bannerBudget = savedBudgetVal
         if let savedBudget { ud.set(savedBudget, forKey: "bannerBudget") } else { ud.removeObject(forKey: "bannerBudget") }
         for k in keys { ud.removeObject(forKey: k) }
         for x in [c, side, fresh] { x.questions = [] }

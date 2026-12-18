@@ -641,8 +641,8 @@ extension App {
             self.writeSessionSnap(self.captureSessionSnap(), sync: false)
         }
         sessionSubs.removeAll()
-        greenlight.$settingsOpen.dropFirst().receive(on: RunLoop.main).sink { [weak self] _ in self?.scheduleSessionSave() }.store(in: &sessionSubs)
-        greenlight.$settingsTab.dropFirst().receive(on: RunLoop.main).sink { [weak self] _ in self?.scheduleSessionSave() }.store(in: &sessionSubs)
+        greenlight.settings.$settingsOpen.dropFirst().receive(on: RunLoop.main).sink { [weak self] _ in self?.scheduleSessionSave() }.store(in: &sessionSubs)
+        greenlight.settings.$settingsTab.dropFirst().receive(on: RunLoop.main).sink { [weak self] _ in self?.scheduleSessionSave() }.store(in: &sessionSubs)
         greenlight.$inboxOpen.dropFirst().receive(on: RunLoop.main).sink { [weak self] _ in self?.scheduleSessionSave() }.store(in: &sessionSubs)
     }
 

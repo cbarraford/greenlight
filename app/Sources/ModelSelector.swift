@@ -12,7 +12,9 @@ final class ModelSelectorState: ObservableObject {
 /// Reusable Settings model selector: Favorites -> Provider buttons -> Model buttons -> Effort slider (with optional Fallbacks).
 /// Follows Greenlight's design tokens (brand/DESIGN.md §§2–6, §10.20) with zero literal colours, sizes, or radii.
 struct ModelSelector: View {
-    @ObservedObject var c: Core
+    @ObservedObject var settings: AppSettings
+    @ObservedObject var telemetry: TelemetryStore
+    let onLoadModels: () -> Void
     let title: String
     var hint: String? = nil
     let model: Binding<String>
@@ -32,7 +34,9 @@ struct ModelSelector: View {
         fallbacks: Binding<[ModelFallback]?>? = nil,
         tier: ModelTier = .capable
     ) {
-        self._c = ObservedObject(wrappedValue: c)
+        self._settings = ObservedObject(wrappedValue: c.settings)
+        self._telemetry = ObservedObject(wrappedValue: c.telemetry)
+        self.onLoadModels = { c.loadModels() }
         self.title = title
         self.hint = hint
         self.model = model
@@ -43,12 +47,12 @@ struct ModelSelector: View {
     }
 
     var body: some View {
-        let _ = c.look
+        let _ = settings.look
         let keep: (String) -> Bool = { id in
             guard let allowed = allowedHarnesses else { return true }
             return allowed.contains(harnessOf(id))
         }
-        let catalog = buildModelCatalog(from: c.availableModels, current: model.wrappedValue, where: keep)
+        let catalog = buildModelCatalog(from: telemetry.availableModels, current: model.wrappedValue, where: keep)
         let active = activeModelSelection(in: catalog, modelId: model.wrappedValue)
         let activeMfg = active?.group.manufacturer
         let activeChoice = active?.choice
@@ -64,7 +68,7 @@ struct ModelSelector: View {
                 }
             }
             if !catalog.isEmpty {
-                favoritesSection(c.modelFavorites.filter { keep($0.model) }, catalog: catalog, activeEffort: activeEffort)
+                favoritesSection(settings.modelFavorites.filter { keep($0.model) }, catalog: catalog, activeEffort: activeEffort)
                 VStack(alignment: .leading, spacing: DS.Space.s8) {
                     Text("Provider").font(ds(DS.TypeRole.labelSm)).foregroundColor(dim)
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: max(144, fontSize * 11)), spacing: DS.Space.s8)], spacing: DS.Space.s8) {
@@ -79,7 +83,7 @@ struct ModelSelector: View {
                 VStack(alignment: .leading, spacing: DS.Space.s8) {
                     HStack(spacing: DS.Space.s8) {
                         Text("Model").font(ds(DS.TypeRole.labelSm)).foregroundColor(dim)
-                        if let caption = c.modelDiscovery.caption(source: c.modelSources[model.wrappedValue]) {
+                        if let caption = telemetry.modelDiscovery.caption(source: telemetry.modelSources[model.wrappedValue]) {
                             Text(caption).font(ds(DS.TypeRole.caption)).foregroundColor(dim)
                         }
                     }
@@ -113,7 +117,7 @@ struct ModelSelector: View {
         .padding(.vertical, DS.Space.s12)
         .frame(maxWidth: .infinity, alignment: .leading)
         .onChange(of: activeMfg) { ui.query = "" }
-        .onAppear(perform: c.loadModels)
+        .onAppear(perform: onLoadModels)
     }
 
     private func manufacturerButton(_ group: ModelGroup, selected: Bool,
@@ -186,7 +190,7 @@ struct ModelSelector: View {
             .overlay(shape.strokeBorder(selected ? Color(accentSet.ring, dark: isDark) : hovered ? edge : line))
         }
         .buttonStyle(.plain)
-        .help("\(resolvedId) · \(choice.harness) · \(c.modelSources[resolvedId] ?? "local")")
+        .help("\(resolvedId) · \(choice.harness) · \(telemetry.modelSources[resolvedId] ?? "local")")
         .onHover { on in
             if on { ui.hoveredChoice = choice.id } else if ui.hoveredChoice == choice.id { ui.hoveredChoice = nil }
         }
@@ -240,7 +244,7 @@ struct ModelSelector: View {
         }
         .buttonStyle(.plain)
         .help(f.effort.isEmpty ? f.model : "\(f.model) · \(effortName(f.effort))")
-        .contextMenu { Button("Remove from favorites") { c.modelFavorites.removeAll { $0 == f } } }
+        .contextMenu { Button("Remove from favorites") { settings.modelFavorites.removeAll { $0 == f } } }
         .accessibilityLabel("Favorite \(label)\(selected ? ", selected" : "")")
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
@@ -248,9 +252,9 @@ struct ModelSelector: View {
     /// Stars `choice` at the effort the slider shows (filled when that exact pair is a favorite).
     private func starButton(_ choice: ModelChoice, desiredEffort: String) -> some View {
         let fav = modelFavorite(for: choice, desiredEffort: desiredEffort)
-        let on = c.modelFavorites.contains(fav)
+        let on = settings.modelFavorites.contains(fav)
         let what = fav.effort.isEmpty ? choice.name : "\(choice.name) at \(effortName(fav.effort))"
-        return Button { c.modelFavorites = togglingFavorite(fav, in: c.modelFavorites) } label: {
+        return Button { settings.modelFavorites = togglingFavorite(fav, in: settings.modelFavorites) } label: {
             Image(ds: on ? "star-fill" : "star", size: iconSize(DS.TypeRole.label.size))
                 .foregroundColor(on ? fg : faint)
                 .frame(width: DS.Layout.controlHeightSm, height: DS.Layout.controlHeightSm)
@@ -346,12 +350,12 @@ struct ModelSelector: View {
         let active = resolvedModelFallbacks(
             saved: fbBinding.wrappedValue,
             primaryModel: model.wrappedValue,
-            rawOptions: c.availableModels,
+            rawOptions: telemetry.availableModels,
             tier: tier,
             allowedHarnesses: allowedHarnesses
         )
-        let choices = configuredHarnesses(in: c.availableModels, where: keep).compactMap { h in
-            defaultFallbackChoice(for: h, in: c.availableModels, tier: tier, excluding: h == primaryHarness ? model.wrappedValue : nil)
+        let choices = configuredHarnesses(in: telemetry.availableModels, where: keep).compactMap { h in
+            defaultFallbackChoice(for: h, in: telemetry.availableModels, tier: tier, excluding: h == primaryHarness ? model.wrappedValue : nil)
         }
         let missing = choices.filter { choice in !active.contains(where: { $0.harness == choice.harness }) }
         if !choices.isEmpty || !active.isEmpty {
@@ -404,7 +408,7 @@ struct ModelSelector: View {
         primaryHarness: String,
         binding: Binding<[ModelFallback]?>
     ) -> some View {
-        let choices = harnessModelChoices(for: fb.harness, in: c.availableModels, current: fb.model).filter {
+        let choices = harnessModelChoices(for: fb.harness, in: telemetry.availableModels, current: fb.model).filter {
             fb.harness != primaryHarness || ($0.id != primaryHarness && !$0.matches(modelId: model.wrappedValue))
         }
         let selectedChoice = choices.first(where: { $0.matches(modelId: fb.model) }) ?? choices.first

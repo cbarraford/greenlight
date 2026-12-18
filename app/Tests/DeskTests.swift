@@ -375,9 +375,8 @@ func runDeskUnitTests(check: (String, Bool) -> Void) {
           c.roundBannerSettled(slot: "2026-12-14 23:50", settled: 2) == 0 && c.roundBannerSettled(slot: "2026-12-14 12:30", settled: 2) == 0
           && c.roundBannerSettled(slot: "2026-12-15 08:30", settled: 2) == 2)
 
-    // A second Center's chat follows the main one's budget and exempt list
+    // A second Center's chat shares the main one's budget and exempt list through AppSettings
     let second = Core(session: 9)
-    second.follow(c)
     c.bannerBudget = 0; c.alwaysInterrupt = ["ci-outage"]
     check("desk settings: a second Center follows the banner budget and always-interrupt list",
           second.bannerBudget == 0 && second.alwaysInterrupt == ["ci-outage"])

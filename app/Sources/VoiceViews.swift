@@ -325,8 +325,7 @@ struct StageView: View {
             if l.id == "phosphor" { PhosphorLook(s: s, l: l) } else { DefaultLook(s: s, l: l) }
         }.frame(maxWidth: .infinity, maxHeight: .infinity)
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            VStack(spacing: 0) { DwimToastBar(c: c, l: l).padding(.horizontal, DS.Space.s12).padding(.bottom, DS.Space.s8); StageFiles(c: c, l: l); StageQuickBar(v: v, c: c, l: l) }
-                .animation(.easeOut(duration: DS.Duration.fast), value: c.toast)
+            VStack(spacing: 0) { DwimToastBar(dwim: c.dwimStore, l: l).padding(.horizontal, DS.Space.s12).padding(.bottom, DS.Space.s8); StageFiles(c: c, l: l); StageQuickBar(v: v, c: c, l: l) }
         }
         .background(hx(l.page))
         .overlay { DropArea(c: c) }  // files dragged anywhere on the stage go with what you say next, as on the chat

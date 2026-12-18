@@ -14,14 +14,16 @@ import WebKit
 
 /// The Undo toast, over the chat's composer and the voice stage, in the look it sits in.
 struct DwimToastBar: View {
-    @ObservedObject var c: Core
+    @ObservedObject var dwim: DwimStore
     let l: Look
     var body: some View {
-        if !c.toasts.isEmpty {
-            ScrollView(.vertical, showsIndicators: false) {
-                VStack(spacing: DS.Space.s4) { ForEach(c.toasts) { t in row(t) } }
-            }.frame(maxHeight: 160)
-        }
+        Group {
+            if !dwim.toasts.isEmpty {
+                ScrollView(.vertical, showsIndicators: false) {
+                    VStack(spacing: DS.Space.s4) { ForEach(dwim.toasts) { t in row(t) } }
+                }.frame(maxHeight: 160)
+            }
+        }.animation(.easeOut(duration: DS.Duration.fast), value: dwim.toast)
     }
     private func row(_ t: DwimToast) -> some View {
         let r = l.id == "phosphor" ? 0 : DS.Radius.md
@@ -29,7 +31,7 @@ struct DwimToastBar: View {
                 if t.pending { ProgressView().controlSize(.mini) }
                 else { Image(ds: t.failed ? "needs" : "done", size: iconSize(DS.TypeRole.label.size, scaled: false))
                     .foregroundColor(Color(t.failed ? DS.Palette.statusNeedsFg : DS.Palette.statusDoneFg, dark: l.dark)) }
-                Text(t.pending ? "\(t.text) in \(Int(Core.launchGrace)) s" : t.text).font(ds(DS.TypeRole.label)).foregroundColor(hx(l.text))
+                Text(t.pending ? "\(t.text) in \(Int(DwimStore.launchGrace)) s" : t.text).font(ds(DS.TypeRole.label)).foregroundColor(hx(l.text))
                     .lineLimit(2).fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)
                 if t.undoable { action(t) }
@@ -39,10 +41,10 @@ struct DwimToastBar: View {
                 .transition(.move(edge: .bottom).combined(with: .opacity))
     }
     @ViewBuilder private func action(_ t: DwimToast) -> some View {
-        let button = Button(t.undoing ? "Undoing…" : t.pending ? "Cancel" : "Undo") { c.undoToast(t.id) }.buttonStyle(.plain)
+        let button = Button(t.undoing ? "Undoing…" : t.pending ? "Cancel" : "Undo") { dwim.undoToast(t.id) }.buttonStyle(.plain)
             .font(ds(DS.TypeRole.label)).foregroundColor(hx(l.link)).disabled(t.undoing)
             .help(t.pending ? "Don't start it" : "Put it back (⇧⌘Z)")
-        if c.latestUndoableToast?.id == t.id { button.keyboardShortcut("z", modifiers: [.command, .shift]) }
+        if dwim.latestUndoableToast?.id == t.id { button.keyboardShortcut("z", modifiers: [.command, .shift]) }
         else { button }
     }
 }
@@ -867,7 +869,7 @@ struct ChatView: View, Looked {
                     HStack(spacing: DS.Space.s8) { ForEach(c.files) { fileChip($0) } }
                 }
             }
-            DwimToastBar(c: c, l: lk).animation(.easeOut(duration: DS.Duration.fast), value: c.toast)
+            DwimToastBar(dwim: c.dwimStore, l: lk)
             if !c.fileNote.isEmpty {
                 Label { Text(c.fileNote) } icon: { Image(ds: "needs", size: iconSize(DS.TypeRole.caption.size)) }.font(ui(DS.TypeRole.caption)).foregroundColor(needsInk)
                     .fixedSize(horizontal: false, vertical: true).accessibilityLabel("Not attached: \(c.fileNote)")
@@ -1121,10 +1123,16 @@ extension Core {
 /// opening a resource metrics popover on hover or click.
 struct HostPill: View, Looked {
     @ObservedObject var c: Core
+    @ObservedObject var telemetry: TelemetryStore
     let tps: String
+    init(c: Core, tps: String) {
+        self._c = ObservedObject(wrappedValue: c)
+        self._telemetry = ObservedObject(wrappedValue: c.telemetry)
+        self.tps = tps
+    }
     var body: some View {
         let h = hostBadgeName(c.chatHost)
-        let metrics = hostMetricsEntry(in: c.hostMetrics, for: c.chatHost)
+        let metrics = hostMetricsEntry(in: telemetry.hostMetrics, for: c.chatHost)
         let lvl = metrics?.level ?? .ok
         let fgColor: Color = lvl == .critical ? crashedInk : (lvl == .warn ? needsInk : dim)
         let bgColor: Color = lvl == .critical ? state(DS.Palette.statusCrashedBg) : (lvl == .warn ? state(DS.Palette.statusNeedsBg) : .clear)

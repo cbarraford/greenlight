@@ -95,7 +95,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         }
         installSessionObservers()
         // Installed at launch (not lazily in `window`) so relaunch can restore an open Settings pane when starting on Basement/Pipe.
-        settingsSub = greenlight.$settingsOpen.dropFirst().receive(on: RunLoop.main).sink { [weak self] _ in
+        settingsSub = greenlight.settings.$settingsOpen.dropFirst().receive(on: RunLoop.main).sink { [weak self] _ in
             guard let self else { return }
             if self.greenlight.settingsOpen {
                 (self.hintCore ?? self.greenlight).hint = ""
@@ -2048,7 +2048,6 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         c.serverConnected = greenlight.serverConnected
         c.syncChatHost(resolveProjectHost(only: live(only) ?? only, projList: effectiveProjList(), savedProjects: savedProjects, repoHosts: repoHosts))
         ensureLocalDashIfNeeded()
-        c.follow(greenlight)
         c.$hint.receive(on: RunLoop.main).sink { [weak self, weak c] t in if let self, let c { self.hint(t, from: c) } }.store(in: &c.subs)  // its hover hints, by the cursor too
         c.scope = { [weak self, weak l] in l.flatMap { self?.scope($0.only) } }
         c.visibleScopes = { [weak self] in self?.openWindowScopes().map(\.scope) ?? [.all] }

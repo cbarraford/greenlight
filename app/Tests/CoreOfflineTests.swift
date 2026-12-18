@@ -740,7 +740,7 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
         selCore.modelFallbacks = [ModelFallback(harness: "agy", model: "gemini-4-neon-high", effort: "high")]
         let fbPersisted = savedModelFallbacks("modelFallbacks") == selCore.modelFallbacks
         var fallbackEvents = 0
-        let fbSub = selCore.$modelFallbacks.dropFirst().sink { _ in fallbackEvents += 1 }
+        let fbSub = selCore.settings.$modelFallbacks.dropFirst().sink { _ in fallbackEvents += 1 }
         selCore.model = "claude-sonnet-5-5"  // same harness, fallbacks unchanged: must not fire spurious @Published writeback
         let noSpuriousFallbackWrite = fallbackEvents == 0
         _ = fbSub
@@ -768,6 +768,7 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
         selCore.recordLocalLimit("agy", model: "gemini-4-neon-high", now: Date(timeIntervalSince1970: nowEpoch))
         let scopedCap = selCore.isLocallyCapped("agy", model: "gemini-4-neon-high", now: Date(timeIntervalSince1970: nowEpoch + 60))
             && !selCore.isLocallyCapped("agy", model: "gemini-3.8-flash-medium", now: Date(timeIntervalSince1970: nowEpoch + 60))
+        selCore.localLimitUntil = [:]
         check("config: per-provider model fallbacks auto-default by tier, dedupe, retain previous primary, format CLI args, and detect usage caps",
               autoCapable.map(\.harness) == ["agy", "codex"]
               && autoCapable[0].model == "gemini-4-neon-high" && autoCapable[1].model == "gpt-6.2-sol"
@@ -858,7 +859,7 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
         let saved = ["sidebarSlide", "rideTime"].map { ($0, ud.object(forKey: $0)) }  // --selftest runs this on the real defaults
         defer { for (k, v) in saved { if let v { ud.set(v, forKey: k) } else { ud.removeObject(forKey: k) } } }
         ud.set(Double.nan, forKey: "sidebarSlide"); ud.set(Double.infinity, forKey: "rideTime")
-        let nanLoaded = Core().sidebarSlide == 0.25 && storedSeconds("sidebarSlide") == nil && storedSeconds("rideTime") == nil
+        let nanLoaded = Core(settings: AppSettings()).sidebarSlide == 0.25 && storedSeconds("sidebarSlide") == nil && storedSeconds("rideTime") == nil
         ud.set(1.5, forKey: "sidebarSlide")
         let kept = storedSeconds("sidebarSlide") == 1.5
         check("seconds: NaN/∞ rejected, 0–5 clamp, a saved NaN loads the default",

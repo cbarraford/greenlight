@@ -12,17 +12,13 @@ import UniformTypeIdentifiers
 import UserNotifications
 import WebKit
 
-/// A Settings duration (Ride animation, Sidebar slide) clamped to 0–5 s; nil for NaN or ±∞, which the number field parses
-/// from "NaN" / "∞". NaN slips through `min`/`max`, and ∞ is rejected too rather than snapped to 5, so the setter keeps the old value.
-func clampedSeconds(_ v: Double) -> Double? { v.isFinite ? min(max(v, 0), 5) : nil }
-
-/// A stored duration, or nil when it's missing or non-finite (a NaN saved before `clampedSeconds` rejected it).
-func storedSeconds(_ key: String) -> Double? { (ud.object(forKey: key) as? Double).flatMap(clampedSeconds) }
-
 final class Core: ObservableObject {
     /// 0: the main chat. n > 0: a second Greenlight Center window's own Chief (chat.py's CHAT_DIR chat-<n>, its own transcript and questions).
     let session: Int
     var executor: RemoteExecutor
+    let settings: AppSettings
+    let telemetry: TelemetryStore
+    let dwimStore = DwimStore()
     let transcriptFile: URL, questionsURL: URL
     struct ChatScrollSnap: Codable, Equatable {
         var top: Double
@@ -34,17 +30,24 @@ final class Core: ObservableObject {
     var scrollKey: String { Core.scrollKey(session) }
     var savedScroll: ChatScrollSnap?
 
-    init(session: Int = 0, executor: RemoteExecutor = defaultExecutor) {
+    init(session: Int = 0, executor: RemoteExecutor = defaultExecutor, settings: AppSettings = .shared, telemetry: TelemetryStore = .shared) {
         self.session = session
         self.executor = executor
+        self.settings = settings
+        self.telemetry = telemetry
+        _vimMode = Published(initialValue: settings.vimStart)
         _chatOut = Published(initialValue: ud.bool(forKey: Core.chatOutKey(session)))
         _input = Published(initialValue: ud.string(forKey: Core.draftKey(session)) ?? "")
         savedScroll = ud.data(forKey: Core.scrollKey(session)).flatMap { try? JSONDecoder().decode(ChatScrollSnap.self, from: $0) }
         transcriptFile = session == 0 ? transcript : support.appendingPathComponent("transcript-\(session).json")
         questionsURL = session == 0 ? questionsFile : support.appendingPathComponent("questions-\(session).json")
+        dwimStore.core = self
+        chromeLook.name = settings.name
+        chromeLook.look = settings.look
         msgs = ((try? JSONDecoder().decode([Msg.Saved].self, from: Data(contentsOf: transcriptFile)))?.map(Msg.init)) ?? msgs
         if session == 0 && ud.string(forKey: "model") == "gemini-4-neon" {
             ud.set("gemini-4-neon-medium", forKey: "model")
+            if settings.model == "gemini-4-neon" { settings.model = "gemini-4-neon-medium" }
             msgs.append(Msg(.note, "Gemini chat now uses agy, which starts a new conversation. Your earlier Gemini CLI conversation remains available by selecting Gemini CLI."))
             try? FileManager.default.createDirectory(at: transcriptFile.deletingLastPathComponent(), withIntermediateDirectories: true)
             try? JSONEncoder().encode(msgs.suffix(300).map(\.saved)).write(to: transcriptFile, options: .atomic)
@@ -53,7 +56,40 @@ final class Core: ObservableObject {
         _questions = Published(initialValue: loaded)  // not through didSet: loading isn't a change, so a file that didn't decode stays as it was
         launchPending = Set(loaded.filter { $0.sending != nil }.map(\.id))
         context = ud.integer(forKey: meterKeys.context); window = ud.integer(forKey: meterKeys.window)
+        bindSettings()
         DispatchQueue.main.async { [weak self] in self?.resumeTurn() }  // a reply that was running when the app quit
+    }
+
+    private func bindSettings() {
+        settings.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &subs)
+        settings.modelDidChange.sink { [weak self] oldValue, newValue in
+            guard let self, harnessOf(newValue) != harnessOf(oldValue) else { return }
+            if !self.isClaude {
+                self.expireApprovals(as: "expired_harness", save: false, only: { card in
+                    card.approvals.contains { $0.needsClaude && $0.engine == nil }
+                })
+            }
+            self.approvalsRev &+= 1  // the issuing provider may now be selected
+            self.msgs.append(Msg(.note, "\(self.modelName) will continue with recent exchanges from this chat."))
+            self.context = 0; self.window = 0; self.run?.meterStale = true  // the meter was the other harness's: tokens only until this one reports
+            if self.run == nil && !self.hasPendingApproval { self.next() }
+        }.store(in: &subs)
+        settings.verboseDidChange.sink { [weak self] on in
+            guard let self else { return }
+            if !on { self.feed.clear() }
+            self.fedFrom = nil
+        }.store(in: &subs)
+        settings.nameDidChange.sink { [weak self] v in self?.chromeLook.name = v }.store(in: &subs)
+        settings.lookDidChange.sink { [weak self] v in self?.chromeLook.look = v }.store(in: &subs)
+        settings.vimDidChange.sink { [weak self] _ in
+            guard let self else { return }
+            self.vimKeys.mode = self.settings.vimStart
+        }.store(in: &subs)
+        settings.roundTimesDidChange.sink { [weak self] _ in
+            self?.deskCaughtUp = true
+            self?.briefCaughtUp = true
+        }.store(in: &subs)
+        settings.awayHoursDidChange.sink { [weak self] in self?.flushAwayHeld() }.store(in: &subs)
     }
     /// Set when the app quits: its ssh processes end, but their turns go on (chat.py runs each in its own session).
     static var quitting = false
@@ -80,7 +116,6 @@ final class Core: ObservableObject {
        label: "greenlight.persist", qos: .utility)
     private var transcriptSaveWork: DispatchWorkItem?
     private var questionsSaveWork: DispatchWorkItem?
-    private var sentSaveWork: DispatchWorkItem?
     private var draftSaveWork: DispatchWorkItem?
     private var scrollSaveWork: DispatchWorkItem?
     func chief(on h: String) -> String { chatCmdFor(session: session, on: h) }
@@ -88,22 +123,7 @@ final class Core: ObservableObject {
     var light: ([String], Bool) -> Void = { delegate.pick($0, open: $1) }  // the hexes a reply is about, lit in this chat's dashboard; true: open the lone one's card
     var browse: (URL) -> Void = { NSWorkspace.shared.open($0) }  // Chief's [open: URL]: a forge page in the default browser
     var openConsole: (String) -> Void = { delegate.toConsole($0) }  // Chief's [console: …]: that terminal tab, in front
-    var subs = Set<AnyCancellable>(), mirroring = false
-    /// A second window's chat keeps the main one's settings, both ways: Settings (the main chat's) and this chat's own name agree.
-    func follow(_ m: Core) {
-        func both<T: Equatable>(_ k: ReferenceWritableKeyPath<Core, T>, _ p: KeyPath<Core, Published<T>.Publisher>) {
-            self[keyPath: k] = m[keyPath: k]
-            // @Published sends before the value lands: the flag, not an equality check, stops the echo
-            m[keyPath: p].dropFirst().sink { [weak self] v in guard let self, !self.mirroring else { return }; self.mirroring = true; self[keyPath: k] = v; self.mirroring = false }.store(in: &subs)
-            self[keyPath: p].dropFirst().sink { [weak self, weak m] v in guard let self, !self.mirroring else { return }; self.mirroring = true; m?[keyPath: k] = v; self.mirroring = false }.store(in: &subs)
-        }
-        both(\.model, \.$model); both(\.effort, \.$effort); both(\.modelFallbacks, \.$modelFallbacks); both(\.name, \.$name); both(\.verbose, \.$verbose)
-        both(\.liveLine, \.$liveLine); both(\.vim, \.$vim); both(\.vimStart, \.$vimStart); both(\.look, \.$look); both(\.sent, \.$sent)
-        both(\.bannerBudget, \.$bannerBudget); both(\.alwaysInterrupt, \.$alwaysInterrupt); both(\.roundTimes, \.$roundTimes)  // a second Center's banners spend the same budget
-        both(\.briefsEnabled, \.$briefsEnabled); both(\.speakBriefs, \.$speakBriefs)
-        hostMetrics = m.hostMetrics
-        $settingsOpen.filter { $0 }.sink { [weak self, weak m] _ in m?.settingsOpen = true; DispatchQueue.main.async { self?.settingsOpen = false } }.store(in: &subs)
-    }
+    var subs = Set<AnyCancellable>()
     lazy var voice: Voice = { let v = Voice(); v.core = self; return v }()
     lazy var canvas: Canvas = { let c = Canvas(); c.core = self; return c }()  // typed chat's canvas (#208)
     @Published var canvasTick = 0  // the canvas drew, resized or folded: the transcript scrolls to its newest reply
@@ -184,10 +204,7 @@ final class Core: ObservableObject {
             try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
             try? JSONEncoder().encode(Self.persisted(questions)).write(to: questionsURL, options: .atomic)
         }
-        if let w = sentSaveWork {
-            w.cancel(); sentSaveWork = nil
-            ud.set(try? JSONEncoder().encode(sent), forKey: "sent")
-        }
+        settings.flushSent()
         if let w = draftSaveWork {
             w.cancel(); draftSaveWork = nil
             writeDraftNow()
@@ -350,118 +367,31 @@ final class Core: ObservableObject {
         return dropped(pb)
     }
     @Published var input = "" { didSet { if !recalling { hp = -1; saveDraft() } } }  // typing over a recalled prompt makes it the draft
-    // ponytail: newest first in UserDefaults, 500 kept; this Mac only
-    @Published var sent = (try? JSONDecoder().decode([Sent].self, from: ud.data(forKey: "sent") ?? Data())) ?? [] {
-        didSet {
-            if unittest { ud.set(try? JSONEncoder().encode(sent), forKey: "sent"); return }
-            sentSaveWork?.cancel()
-            let w = DispatchWorkItem { [weak self] in
-                guard let self else { return }
-                self.sentSaveWork = nil
-                let snapshot = self.sent
-                self.persistQ.async {
-                    if let d = try? JSONEncoder().encode(snapshot) {
-                        DispatchQueue.main.async { ud.set(d, forKey: "sent") }
-                    }
-                }
-            }
-            sentSaveWork = w
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: w)
-        }
-    }
+    // Prompt history (forwarded to shared AppSettings)
+    var sent: [Sent] { get { settings.sent } set { settings.sent = newValue } }
     @Published var hp = -1  // ↑ position in `sent`; -1 = the draft
     @Published var hq: String?  // the ⌃R query; nil = closed
     @Published var hsel = 0
     var hsaved = "", recalling = false, toEnd = false  // toEnd: the key monitor puts the caret at the end after this key
-    /// Typed UserDefaults keys for model/effort/fallback slots (avoids stringly-typed duplication across the 4 selectors).
-    enum ModelPrefKey {
-        case chat, design, termName, next
-        var modelKey: String {
-            switch self {
-            case .chat: return "model"
-            case .design: return "designModel"
-            case .termName: return "termNameModel"
-            case .next: return "nextModel"
-            }
-        }
-        var effortKey: String {
-            switch self {
-            case .chat: return "effort"
-            case .design: return "designEffort"
-            case .termName: return "termNameEffort"
-            case .next: return "nextEffort"
-            }
-        }
-        var fallbacksKey: String {
-            switch self {
-            case .chat: return "modelFallbacks"
-            case .design: return "designFallbacks"
-            case .termName: return "termNameFallbacks"
-            case .next: return "nextFallbacks"
-            }
-        }
-        var tier: ModelTier { self == .chat ? .capable : .fast }
-        var allowedHarnesses: Set<String>? { self == .chat ? nil : writerHarnesses }
-    }
 
-    private func didChangeModelSlot(_ slot: ModelPrefKey, oldValue: String, newValue: String, effort: String, fallbacks: ReferenceWritableKeyPath<Core, [ModelFallback]?>) {
-        ud.set(newValue, forKey: slot.modelKey)
-        let current = self[keyPath: fallbacks]
-        if let updated = updatingFallbacksAfterPrimaryChange(oldPrimary: oldValue, oldEffort: effort, newPrimary: newValue, saved: current),
-           updated != current {
-            self[keyPath: fallbacks] = updated
-        }
-    }
+    // MARK: Model preferences (forwarded to shared AppSettings)
 
-    @Published var model = savedModel(ModelPrefKey.chat.modelKey, fallback: "claude-opus-5-5") {
-        didSet {
-            didChangeModelSlot(.chat, oldValue: oldValue, newValue: model, effort: effort, fallbacks: \.modelFallbacks)
-            if harnessOf(model) != harnessOf(oldValue) {
-                if !isClaude {
-                    expireApprovals(as: "expired_harness", save: false, only: { card in
-                        card.approvals.contains { $0.needsClaude && $0.engine == nil }
-                    })
-                }
-                approvalsRev &+= 1  // the issuing provider may now be selected
-                msgs.append(Msg(.note, "\(modelName) will continue with recent exchanges from this chat."))
-                context = 0; window = 0; run?.meterStale = true  // the meter was the other harness's: tokens only until this one reports
-                if run == nil && !hasPendingApproval { next() }
-            }
-        }
-    }
-    @Published var effort = ud.string(forKey: ModelPrefKey.chat.effortKey) ?? "medium" { didSet { ud.set(effort, forKey: ModelPrefKey.chat.effortKey) } }
-    @Published var modelFallbacks: [ModelFallback]? = savedModelFallbacks(ModelPrefKey.chat.fallbacksKey) {
-        didSet { persistModelFallbacks(modelFallbacks, forKey: ModelPrefKey.chat.fallbacksKey) }
-    }
-    // The agent that designs dashboard pages and puck widgets: a Claude model, or a Gemini one through agy.
-    @Published var designModel = savedModel(ModelPrefKey.design.modelKey, fallback: "claude-haiku-5-5") {
-        didSet { didChangeModelSlot(.design, oldValue: oldValue, newValue: designModel, effort: designEffort, fallbacks: \.designFallbacks) }
-    }
-    @Published var designEffort = ud.string(forKey: ModelPrefKey.design.effortKey) ?? "low" { didSet { ud.set(designEffort, forKey: ModelPrefKey.design.effortKey) } }
-    @Published var designFallbacks: [ModelFallback]? = savedModelFallbacks(ModelPrefKey.design.fallbacksKey) {
-        didSet { persistModelFallbacks(designFallbacks, forKey: ModelPrefKey.design.fallbacksKey) }
-    }
-    /// The terminal's tab names: written by this model once a tab's output settles, unless you named it.
-    @Published var termNameModel = savedModel(ModelPrefKey.termName.modelKey, fallback: "claude-haiku-5-5") {
-        didSet { didChangeModelSlot(.termName, oldValue: oldValue, newValue: termNameModel, effort: termNameEffort, fallbacks: \.termNameFallbacks) }
-    }
-    @Published var termNameEffort = ud.string(forKey: ModelPrefKey.termName.effortKey) ?? "low" { didSet { ud.set(termNameEffort, forKey: ModelPrefKey.termName.effortKey) } }
-    @Published var termNameFallbacks: [ModelFallback]? = savedModelFallbacks(ModelPrefKey.termName.fallbacksKey) {
-        didSet { persistModelFallbacks(termNameFallbacks, forKey: ModelPrefKey.termName.fallbacksKey) }
-    }
-    /// Starred model + effort pairs, shared by every Settings model selector.
-    @Published var modelFavorites = savedModelFavorites() {
-        didSet { if let data = try? JSONEncoder().encode(modelFavorites) { ud.set(data, forKey: "modelFavorites") } }
-    }
-    @Published var termAutoName = ud.object(forKey: "termAutoName") as? Bool ?? true { didSet { ud.set(termAutoName, forKey: "termAutoName") } }
-    // The agent that writes the hover card's next step (dash.py suggest), ahead of time for every puck whose state moved.
-    @Published var nextModel = savedModel(ModelPrefKey.next.modelKey, fallback: "claude-haiku-5-5") {
-        didSet { didChangeModelSlot(.next, oldValue: oldValue, newValue: nextModel, effort: nextEffort, fallbacks: \.nextFallbacks) }
-    }
-    @Published var nextEffort = ud.string(forKey: ModelPrefKey.next.effortKey) ?? "low" { didSet { ud.set(nextEffort, forKey: ModelPrefKey.next.effortKey) } }
-    @Published var nextFallbacks: [ModelFallback]? = savedModelFallbacks(ModelPrefKey.next.fallbacksKey) {
-        didSet { persistModelFallbacks(nextFallbacks, forKey: ModelPrefKey.next.fallbacksKey) }
-    }
+    typealias ModelPrefKey = AppSettings.ModelPrefKey
+    var model: String { get { settings.model } set { settings.model = newValue } }
+    var effort: String { get { settings.effort } set { settings.effort = newValue } }
+    var modelFallbacks: [ModelFallback]? { get { settings.modelFallbacks } set { settings.modelFallbacks = newValue } }
+    var designModel: String { get { settings.designModel } set { settings.designModel = newValue } }
+    var designEffort: String { get { settings.designEffort } set { settings.designEffort = newValue } }
+    var designFallbacks: [ModelFallback]? { get { settings.designFallbacks } set { settings.designFallbacks = newValue } }
+    var termNameModel: String { get { settings.termNameModel } set { settings.termNameModel = newValue } }
+    var termNameEffort: String { get { settings.termNameEffort } set { settings.termNameEffort = newValue } }
+    var termNameFallbacks: [ModelFallback]? { get { settings.termNameFallbacks } set { settings.termNameFallbacks = newValue } }
+    var modelFavorites: [ModelFavorite] { get { settings.modelFavorites } set { settings.modelFavorites = newValue } }
+    var termAutoName: Bool { get { settings.termAutoName } set { settings.termAutoName = newValue } }
+    var nextModel: String { get { settings.nextModel } set { settings.nextModel = newValue } }
+    var nextEffort: String { get { settings.nextEffort } set { settings.nextEffort = newValue } }
+    var nextFallbacks: [ModelFallback]? { get { settings.nextFallbacks } set { settings.nextFallbacks = newValue } }
+    var designParallel: Int { get { settings.designParallel } set { settings.designParallel = newValue } }
     private func activeFallbacks(for slot: ModelPrefKey, saved: [ModelFallback]?, primary: String) -> [ModelFallback] {
         resolvedModelFallbacks(saved: saved, primaryModel: primary, rawOptions: availableModels, tier: slot.tier, allowedHarnesses: slot.allowedHarnesses)
     }
@@ -492,61 +422,26 @@ final class Core: ObservableObject {
         }
     }
 
-    /// Providers currently flagged at 100% in usage.py's snapshot or cooling down after a local limit error (for desktop helpers).
-    @Published var usageSnapshot: [[String: Any]]?  // published: Settings' Subscriptions box lists each login's usage from it and redraws as it arrives
-    private var usageSnapshotSig = ""
-    var localLimitUntil = [String: Date]()
-    func updateUsageCaps(_ usage: [[String: Any]]?) {
-        let sig: String
-        if let usage, JSONSerialization.isValidJSONObject(usage),
-           let data = try? JSONSerialization.data(withJSONObject: usage, options: [.sortedKeys]),
-           let s = String(data: data, encoding: .utf8) {
-            sig = s
-        } else {
-            sig = usage == nil ? "nil" : UUID().uuidString
-        }
-        guard sig != usageSnapshotSig else { return }
-        usageSnapshotSig = sig
-        usageSnapshot = usage
-    }
-    /// Live host resource readings keyed by host name (`"local"` or SSH host), from dash.py / term_bridge.py.
-    @Published var hostMetrics: [String: HostMetricsSnapshot] = [:]
-    func updateHostMetrics(_ raw: Any?, defaultHost: String = host) {
-        let parsed = parseHostMetricsMap(raw, defaultHost: defaultHost)
-        guard !parsed.isEmpty else { return }
-        var next = hostMetrics
-        var changed = false
-        for (k, v) in parsed {
-            if let old = next[k], old.sameReadings(as: v) { continue }
-            next[k] = v
-            changed = true
-        }
-        if changed { hostMetrics = next }
-    }
-    func isLocallyCapped(_ harness: String, model: String? = nil, now: Date = Date()) -> Bool {
-        if let until = localLimitUntil[harness], until > now { return true }
-        if let model, let until = localLimitUntil["\(harness):\(model)"], until > now { return true }
-        // agy's `pools` (usage.view) carry each pool's family, so a known model's caps are read per model, as harness_limits
-        // does; the harness-wide check covers a model-less pick, other harnesses and older backends
-        let t = now.timeIntervalSince1970
-        let pooled = model != nil && (usageSnapshot?.contains { $0["id"] as? String == harness && $0["pools"] != nil } ?? false)
-        return (!pooled && cappedHarnessesFromUsage(usageSnapshot, now: t).contains(harness))
-            || usageCapsModel(usageSnapshot, harness: harness, model: model, now: t)
-    }
-    func recordLocalLimit(_ harness: String, model: String? = nil, now: Date = Date()) {
-        localLimitUntil = localLimitUntil.filter { $0.value > now }
-        localLimitUntil[model.map { "\(harness):\($0)" } ?? harness] = now.addingTimeInterval(300)
-    }
-    @Published var designParallel = ud.object(forKey: "designParallel") as? Int ?? 3 { didSet { ud.set(designParallel, forKey: "designParallel") } }
+    // MARK: Telemetry (forwarded to shared TelemetryStore)
+
+    var usageSnapshot: [[String: Any]]? { get { telemetry.usageSnapshot } set { telemetry.usageSnapshot = newValue } }
+    var localLimitUntil: [String: Date] { get { telemetry.localLimitUntil } set { telemetry.localLimitUntil = newValue } }
+    func updateUsageCaps(_ usage: [[String: Any]]?) { telemetry.updateUsageCaps(usage) }
+    var hostMetrics: [String: HostMetricsSnapshot] { get { telemetry.hostMetrics } set { telemetry.hostMetrics = newValue } }
+    func updateHostMetrics(_ raw: Any?, defaultHost: String = host) { telemetry.updateHostMetrics(raw, defaultHost: defaultHost) }
+    func isLocallyCapped(_ harness: String, model: String? = nil, now: Date = Date()) -> Bool { telemetry.isLocallyCapped(harness, model: model, now: now) }
+    func recordLocalLimit(_ harness: String, model: String? = nil, now: Date = Date()) { telemetry.recordLocalLimit(harness, model: model, now: now) }
+    var modelSources: [String: String] { get { telemetry.modelSources } set { telemetry.modelSources = newValue } }
+    var availableModels: [(String, String)] { get { telemetry.availableModels } set { telemetry.availableModels = newValue } }
+    var modelDiscovery: ModelDiscovery { get { telemetry.modelDiscovery } set { telemetry.modelDiscovery = newValue } }
+    func loadModels() { telemetry.loadModels(using: executor) }
+    var modelName: String { telemetry.modelName(for: model) }
     @Published var context = 0 { didSet { ud.set(context, forKey: meterKeys.context) } }  // init reads this chat's
     @Published var window = 0 { didSet { ud.set(window, forKey: meterKeys.window) } }  // 0: unknown, the meter shows tokens only
     @Published var tps = 0.0
     @Published var outTok = 0  // this run's output tokens, for the live line
-    @Published var liveLine = ud.object(forKey: "liveLine") as? Bool ?? true { didSet { ud.set(liveLine, forKey: "liveLine") } }
-    /// Verbose activity: the chat's live log (Feed). Off: the concise view, and chat.py sends no more than it used to.
-    @Published var verbose = ud.bool(forKey: "verboseActivity") {
-        didSet { ud.set(verbose, forKey: "verboseActivity"); if !verbose { feed.clear() }; fedFrom = nil }
-    }
+    var liveLine: Bool { get { settings.liveLine } set { settings.liveLine = newValue } }
+    var verbose: Bool { get { settings.verbose } set { settings.verbose = newValue } }
     let feed = Feed()
     var fedFrom: [String: Watched]?  // the last snapshot the feed saw; nil: the next one is the baseline
     func log(_ src: FeedLine.Src, _ who: String, _ kind: FeedLine.Kind, _ text: String) { if verbose { feed.add(src, who, kind, text) } }
@@ -626,7 +521,7 @@ final class Core: ObservableObject {
     final class RunClock: ObservableObject { @Published var now = Date() }
     let runClock = RunClock()
     var now: Date { get { runClock.now } set { runClock.now = newValue } }
-    @Published var name = ud.string(forKey: "name") ?? "Greenlight" { didSet { ud.set(name, forKey: "name"); chromeLook.name = name } }
+    var name: String { get { settings.name } set { settings.name = newValue } }
     @Published var editingName = false
     @Published var hint = ""  // hover text for the footer buttons; native tooltips are slow
     @Published var voiceTest = ""  // Settings' Test of the speaking voice: what happened
@@ -656,50 +551,29 @@ final class Core: ObservableObject {
     @Published var inboxConfirm = false  // Clear all's "Dismiss all N?" in the footer
     @Published var replyingTo: UUID?
     @Published var replyText = ""
-    @Published var engine = ud.string(forKey: "engine") ?? "apple" { didSet { ud.set(engine, forKey: "engine") } }
-    @Published var voiceMods = ud.object(forKey: "voiceMods") as? Int ?? (controlKey | optionKey) { didSet { ud.set(voiceMods, forKey: "voiceMods") } }
-    @Published var voiceCode = ud.object(forKey: "voiceCode") as? Int ?? kVK_ANSI_V { didSet { ud.set(voiceCode, forKey: "voiceCode") } }
-    @Published var voiceKey = ud.string(forKey: "voiceKey") ?? "V" { didSet { ud.set(voiceKey, forKey: "voiceKey") } }
+    var engine: String { get { settings.engine } set { settings.engine = newValue } }
+    var voiceMods: Int { get { settings.voiceMods } set { settings.voiceMods = newValue } }
+    var voiceCode: Int { get { settings.voiceCode } set { settings.voiceCode = newValue } }
+    var voiceKey: String { get { settings.voiceKey } set { settings.voiceKey = newValue } }
     @Published var recording: Date?
     @Published var transcribing = false
     @Published var levels = [Float](repeating: 0, count: 28)  // recent mic levels 0...1, newest last
-    @Published var settingsOpen = false
-    @Published var settingsTab = "General"
-    // Settings' own light/dark toggle is gone: appearance is one setting for every window (§2.2).
-    @Published var settingsRepo = ""  // the hover card's "Edit <repo>'s prompt…": Repositories opens on it
-    @Published var orbsHidden = ud.bool(forKey: "orbsHidden") { didSet { ud.set(orbsHidden, forKey: "orbsHidden") } }
-    @Published var quiet = ud.bool(forKey: "quiet") { didSet { ud.set(quiet, forKey: "quiet") } }  // the glance's Quiet: no banners; questions still wait in the inbox
+    var settingsOpen: Bool { get { settings.settingsOpen } set { settings.settingsOpen = newValue } }
+    var settingsTab: String { get { settings.settingsTab } set { settings.settingsTab = newValue } }
+    var settingsRepo: String { get { settings.settingsRepo } set { settings.settingsRepo = newValue } }
+    var orbsHidden: Bool { get { settings.orbsHidden } set { settings.orbsHidden = newValue } }
+    var quiet: Bool { get { settings.quiet } set { settings.quiet = newValue } }
     // MARK: away hours (#643, app-only)
     /// --uitest/--unittest pin midday so banner tests never land in the real away window; tests move it to the hour they need.
     static let defaultAwayClock: () -> Date = (uitest || unittest)
         ? { Calendar.current.date(bySettingHour: 12, minute: 0, second: 0, of: Date()) ?? Date() } : { Date() }
     var awayClock: () -> Date = Core.defaultAwayClock
     var awayCalendar: Calendar = .autoupdatingCurrent  // follows a time zone change, as "local time on this Mac" says
-    @Published var awayHoursEnabled = ud.object(forKey: AwayHours.enabledKey) as? Bool ?? true {
-        didSet { ud.set(awayHoursEnabled, forKey: AwayHours.enabledKey); flushAwayHeld() }
-    }
-    @Published var awayStartMinutes = (ud.object(forKey: AwayHours.startKey) as? Int).map(AwayHours.clampMinutes) ?? AwayHours.defaultStartMinutes {
-        didSet {
-            let clamped = AwayHours.clampMinutes(awayStartMinutes)
-            if awayStartMinutes != clamped { awayStartMinutes = clamped }  // an assignment inside didSet doesn't run it again: save here
-            ud.set(clamped, forKey: AwayHours.startKey); flushAwayHeld()
-        }
-    }
-    @Published var awayEndMinutes = (ud.object(forKey: AwayHours.endKey) as? Int).map(AwayHours.clampMinutes) ?? AwayHours.defaultEndMinutes {
-        didSet {
-            let clamped = AwayHours.clampMinutes(awayEndMinutes)
-            if awayEndMinutes != clamped { awayEndMinutes = clamped }  // an assignment inside didSet doesn't run it again: save here
-            ud.set(clamped, forKey: AwayHours.endKey); flushAwayHeld()
-        }
-    }
-    @Published var awayInterruptKinds = AwayHours.savedKinds() {
-        didSet {
-            let norm = AwayHours.normalizeKinds(awayInterruptKinds)
-            if awayInterruptKinds != norm { awayInterruptKinds = norm }
-            ud.set(norm, forKey: AwayHours.interruptKey); flushAwayHeld()  // a kind that interrupts now lets its held ones go
-        }
-    }
-    var awayHoursConfig: AwayHours { AwayHours.load(from: ud) }
+    var awayHoursEnabled: Bool { get { settings.awayHoursEnabled } set { settings.awayHoursEnabled = newValue } }
+    var awayStartMinutes: Int { get { settings.awayStartMinutes } set { settings.awayStartMinutes = newValue } }
+    var awayEndMinutes: Int { get { settings.awayEndMinutes } set { settings.awayEndMinutes = newValue } }
+    var awayInterruptKinds: [String] { get { settings.awayInterruptKinds } set { settings.awayInterruptKinds = newValue } }
+    var awayHoursConfig: AwayHours { settings.awayHoursConfig }
     private var heldBanners: [HeldBanner] = []
     /// An answer on its way (#643): the question's held banner, if away hours held it, and how a resolve or a newer ping closed it
     /// meanwhile. A delivery that fails (answerBack) reopens it, held with that banner, or leaves it closed; one that lands settles it.
@@ -825,94 +699,36 @@ final class Core: ObservableObject {
         if let r = outboxStarted[k] { return now.timeIntervalSince(max(r, outboxWokeAt ?? r)) >= Self.outboxGrace }
         return now.timeIntervalSince(outboxDown[k] ?? outboxSince) >= Self.outboxGiveUp
     }
-    @Published var menuClick = ud.string(forKey: "menuClick") ?? "glance" { didSet { ud.set(menuClick, forKey: "menuClick") } }  // menuClickTarget: glance | window
-    @Published var termOpens = ud.string(forKey: "termOpens") ?? "pipe" { didSet { ud.set(termOpens, forKey: "termOpens") } }  // the app opens to: greenlight | basement | pipe (New windows: the Pipe)
-    /// The orb's ride between floors, in seconds; 0: a cut. Was the "animations" on/off.
-    @Published var rideTime = storedSeconds("rideTime") ?? (ud.object(forKey: "animations") as? Bool == false ? 0 : 0.6) { didSet { ud.set(rideTime, forKey: "rideTime") } }
-    @Published var localName = ud.string(forKey: "localName") ?? "" { didSet { ud.set(localName, forKey: "localName") } }  // empty: this Mac's hostname
-    var localShown: String { localName.trimmingCharacters(in: .whitespaces).isEmpty ? localDefault : localName.trimmingCharacters(in: .whitespaces) }
-    // Settings › Hosts: where greenlight runs. The globals host/greenlightHome/greenlightCode read these at launch, so a change asks for a relaunch.
-    @Published var runHost = ud.string(forKey: "host") ?? "local" { didSet { ud.set(runHost, forKey: "host"); hostCheck = "" } }
-    @Published var runHome = ud.string(forKey: "greenlightHome") ?? "" { didSet { runHome.isEmpty ? ud.removeObject(forKey: "greenlightHome") : ud.set(runHome, forKey: "greenlightHome"); hostCheck = "" } }  // empty: ~/.greenlight
-    @Published var runCode = ud.string(forKey: "greenlightCode") ?? "" { didSet { runCode.isEmpty ? ud.removeObject(forKey: "greenlightCode") : ud.set(runCode, forKey: "greenlightCode"); hostCheck = "" } }  // empty: ~/.claude/skills/greenlight
-    @Published var hostCheck = ""
-    var hostPending: Bool { ProcessInfo.processInfo.environment["GREENLIGHT_HOST"] == nil && runHost != host
-        || (runHome.isEmpty ? "~/.greenlight" : runHome) != greenlightHome || (runCode.isEmpty ? "~/.claude/skills/greenlight" : runCode) != greenlightCode }
-    /// Test: ssh in (or a shell here) and look for greenlight.py and python3 at the settings' paths.
-    func testHost() {
-        let h = runHost, code = runCode.isEmpty ? "~/.claude/skills/greenlight" : runCode
-        hostCheck = "Checking \(h)…"
-        executor.run("command -v python3 >/dev/null || { echo nopy; exit 3; }; test -f \(shellPath(code))/scripts/greenlight.py && echo ok", on: h) { [weak self] result in
-            let out = result.stdout.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: "\n").last.map(String.init) ?? ""
-            let rc = result.exitCode
-            self?.hostCheck = out == "ok" ? "✓ \(h) is ready: greenlight is at \(code)." : out == "nopy" ? "✗ \(h) has no python3."
-                : rc == 255 || rc == -1 ? "✗ Can't reach \(h) over ssh (BatchMode: it needs key auth)." : "✗ \(h) has no \(code)/scripts/greenlight.py. Clone the repo there."
-        }
-    }
-    func relaunch() {
-        let p = Process(); p.executableURL = URL(fileURLWithPath: "/bin/sh"); p.arguments = ["-c", "sleep 1; open \"$0\"", Bundle.main.bundlePath]
-        try? p.run(); NSApp.terminate(nil)
-    }
-    @Published var sidebarSlide = storedSeconds("sidebarSlide") ?? 0.25 { didSet { ud.set(sidebarSlide, forKey: "sidebarSlide") } }  // seconds; 0: no slide
-    // (The orb's up-face choice, Matte or Traffic light, is retired with those faces: §8.4.)
-    @Published var dockIcon = { () -> String in  // Default or Debug (the same icon, its light grey); a stored Orb/MergeLight/ThreeFloors falls back
-        let v = ud.string(forKey: "dockIcon") ?? ""
-        return ["Default", "Debug"].contains(v) ? v : devDir == nil ? "Default" : "Debug"  // a dev copy starts on Debug
-    }() { didSet { ud.set(dockIcon, forKey: "dockIcon"); showDockIcon() } }
-    func showDockIcon() { NSApp.applicationIconImage = Bundle.main.image(forResource: dockIcon == "Debug" ? "GreenlightDebug" : "Greenlight") }  // the running app's Dock tile; Finder shows the bundle's
-    @Published var vim = ud.bool(forKey: "vim") { didSet { ud.set(vim, forKey: "vim"); vimKeys.mode = vimStart } }
-    @Published var vimStart = ud.string(forKey: "vimStart") ?? "insert" { didSet { ud.set(vimStart, forKey: "vimStart") } }
-    @Published var vimMode = ud.string(forKey: "vimStart") ?? "insert"
+    // MARK: Window, host, vim & appearance settings (forwarded to shared AppSettings)
+
+    var menuClick: String { get { settings.menuClick } set { settings.menuClick = newValue } }
+    var termOpens: String { get { settings.termOpens } set { settings.termOpens = newValue } }
+    var rideTime: Double { get { settings.rideTime } set { settings.rideTime = newValue } }
+    var localName: String { get { settings.localName } set { settings.localName = newValue } }
+    var localShown: String { settings.localShown }
+    var runHost: String { get { settings.runHost } set { settings.runHost = newValue } }
+    var runHome: String { get { settings.runHome } set { settings.runHome = newValue } }
+    var runCode: String { get { settings.runCode } set { settings.runCode = newValue } }
+    var hostCheck: String { get { settings.hostCheck } set { settings.hostCheck = newValue } }
+    var hostPending: Bool { settings.hostPending }
+    func testHost() { settings.testHost(executor: executor) }
+    func relaunch() { settings.relaunch() }
+    var sidebarSlide: Double { get { settings.sidebarSlide } set { settings.sidebarSlide = newValue } }
+    var dockIcon: String { get { settings.dockIcon } set { settings.dockIcon = newValue } }
+    func showDockIcon() { settings.showDockIcon() }
+    var vim: Bool { get { settings.vim } set { settings.vim = newValue } }
+    var vimStart: String { get { settings.vimStart } set { settings.vimStart = newValue } }
+    @Published var vimMode = "insert"  // init sets from settings.vimStart
     lazy var vimKeys: Vim = {
         let v = Vim()
         v.mode = vimMode
         v.onMode = { [weak self] in self?.vimMode = $0 }
         return v
     }()
-    @Published var look = 0 { didSet { chromeLook.look = look } }  // bumped on any theme/font change so every view re-renders
-
-    func restyle(_ change: () -> Void) {
-        change()
-        ud.set(darkTheme.name, forKey: "darkTheme"); ud.set(lightTheme.name, forKey: "lightTheme"); ud.set(accentName, forKey: "accentName")
-        ud.set(chatFont, forKey: "chatFont"); ud.set(codeFont, forKey: "codeFont"); ud.set(fontSize, forKey: "fontSize")
-        look += 1
-    }
-
-    var modelSources = [String: String]()
-    @Published var availableModels: [(String, String)] = models
-    @Published var modelDiscovery = ModelDiscovery.idle
-    func loadModels() {
-        guard modelDiscovery == .idle || modelDiscovery == .failed else { return }
-        modelDiscovery = .loading
-        executor.run("\(py)/harness.py models") { [weak self] result in
-            let parsed: [(String, String)]
-            let sources: [String: String]
-            if result.succeeded, let rows = result.jsonArray() {
-                sources = rows.reduce(into: [:]) { map, row in
-                    if let id = row["id"] as? String { map[id] = row["source"] as? String }
-                }
-                parsed = rows.compactMap { r in
-                    guard let id = r["id"] as? String, !id.isEmpty, let name = r["name"] as? String, !name.isEmpty else { return nil }
-                    return (name, id)
-                }
-            } else {
-                sources = [:]
-                parsed = []
-            }
-            DispatchQueue.main.async {
-                guard let self else { return }
-                self.modelDiscovery = parsed.isEmpty ? .failed : .loaded
-                if !parsed.isEmpty {
-                    self.modelSources = sources
-                    self.availableModels = parsed
-                }
-            }
-        }
-    }
-
-    var modelName: String { availableModels.first { $0.1 == model }?.0 ?? models.first { $0.1 == model }?.0 ?? model }
+    var look: Int { get { settings.look } set { settings.look = newValue } }
+    func restyle(_ change: () -> Void) { settings.restyle(change) }
     var recorder: Dictation?
-    var shortcut: String { shortcutName(voiceMods, voiceKey) }
+    var shortcut: String { settings.shortcut }
     var popoverShown: () -> Bool = { false }  // the chat visible and in front
     /// In its own window, not the right pane: each Center window's chat on its own (a second window's from that window's knob).
     @Published var chatOut = false { didSet { ud.set(chatOut, forKey: Core.chatOutKey(session)) } }
@@ -940,9 +756,8 @@ final class Core: ObservableObject {
     @Published var hostMetricsOpen = false  // the chat header's host resource metrics popover
     var reloadFluid: () -> Void = {}
     var onAnswer: (_ q: Question, _ text: String, _ state: String, _ why: String?) -> Void = { _, _, _, _ in }  // App: the dashboard's mc.answerState
-    // Empty: the bundled dashboard.html.
-    @Published var customPage = false  // Settings' Source is Custom while its location field is still empty
-    @Published var fluidURL = ud.string(forKey: "customPageURL") ?? "" { didSet { ud.set(fluidURL, forKey: "customPageURL") } }
+    var customPage: Bool { get { settings.customPage } set { settings.customPage = newValue } }
+    var fluidURL: String { get { settings.fluidURL } set { settings.fluidURL = newValue } }
     var proc: Process?
     // The greenlight automation's interval in minutes (0 = off). It lives in greenlightHome/automations.json; this is the last value read.
     @Published var greenlightEvery = ud.object(forKey: "greenlightEvery") as? Int ?? 30
@@ -1708,7 +1523,7 @@ final class Core: ObservableObject {
     // The idle check-in: at the Mac but nothing done in Greenlight (chat, a card's button, typing in a Basement terminal) for
     // checkInMins, greenlight asks the chat what to work on next, once per quiet stretch.
     // ponytail: work outside Greenlight (an editor, a browser) doesn't count; count pushes from the scan if it nags then
-    @Published var checkInMins = ud.object(forKey: "checkInMins") as? Int ?? 30 { didSet { ud.set(checkInMins, forKey: "checkInMins") } }
+    var checkInMins: Int { get { settings.checkInMins } set { settings.checkInMins = newValue } }
     var onSubSessionActive: () -> Void = { delegate.greenlight.active() }
     var lastActive = Date(), checkedIn = false
     func active() { lastActive = Date(); checkedIn = false; if session > 0 { onSubSessionActive() } }  // the check-in is the main chat's
@@ -1741,7 +1556,7 @@ final class Core: ObservableObject {
     }
 
     // The watch: a workspace that newly needs the user gets the chat a quiet turn, and it asks only if it's worth asking.
-    @Published var watch = ud.object(forKey: "watch") as? Bool ?? true { didSet { ud.set(watch, forKey: "watch") } }
+    var watch: Bool { get { settings.watch } set { settings.watch = newValue } }
     var focus = "", focusSent = ""  // the window you were last in, described for Chief (noteFocus)
     // The projects this Chief's window shows (its own pick; the main one's: the floor that's up) as JSON, while it's up: Chief's BOARD
     // and the watch have only these. nil: every project (none picked, or no window up: you're in the menubar alone). App.pickScope.
@@ -1812,11 +1627,8 @@ final class Core: ObservableObject {
         chatEpoch += 1
         pointed = nil
         canvas.reset()  // a new conversation starts without the last one's canvas, its cards included (#208)
-        cancelPlans()
-        for work in launchWorks.values { work.cancel() }
-        launchWorks.removeAll()
-        for t in toasts where t.pending { toastListeners.removeValue(forKey: t.id) }
-        toasts.removeAll { $0.pending }
+        dwimStore.cancelPlans()
+        dwimStore.cancelPendingLaunches()
         abandonPendingAnswers(reason: "chat cleared before sending", includeQueue: !keepQueue)
         if let r = run { r.files = []; keepDone(r.told + doneSince); r.told = []; stop(); run = nil }  // discard late events from the cleared conversation; the new one hears its buttons
         ud.removeObject(forKey: pendingKey); ud.removeObject(forKey: lostKey)
@@ -2448,9 +2260,9 @@ final class Core: ObservableObject {
 
     // MARK: The Desk: scheduled rounds and daily interrupt budget (#644)
 
-    static let defaultRoundTimes = ["08:30", "12:30", "16:30", "00:30"]
-    static let defaultBannerBudget = 3
-    static let defaultAlwaysInterrupt = ["ci-outage", "forge-outage", "automation-failed"]
+    static var defaultRoundTimes: [String] { AppSettings.defaultRoundTimes }
+    static var defaultBannerBudget: Int { AppSettings.defaultBannerBudget }
+    static var defaultAlwaysInterrupt: [String] { AppSettings.defaultAlwaysInterrupt }
     static let roundCatchUpSecs: TimeInterval = 30 * 60
 
     struct RoundState: Equatable {
@@ -2459,24 +2271,12 @@ final class Core: ObservableObject {
         let settled: Int
     }
 
-    // --uitest starts with no rounds and no budget unless a test sets them: the wall clock mustn't post a round banner, or a
-    // fourth banner vanish, mid-suite (its tests read `lastBanner`).
-    @Published var roundTimes: [String] = ud.stringArray(forKey: "roundTimes") ?? (uitest ? [] : Core.defaultRoundTimes) {
-        didSet { ud.set(roundTimes, forKey: "roundTimes"); deskCaughtUp = true; briefCaughtUp = true }  // a schedule set now never reaches back to the launch
-    }
-    @Published var briefsEnabled: Bool = (ud.object(forKey: "briefsEnabled") as? Bool) ?? true {
-        didSet { ud.set(briefsEnabled, forKey: "briefsEnabled") }
-    }
-    @Published var speakBriefs: Bool = ud.bool(forKey: "speakBriefs") {
-        didSet { ud.set(speakBriefs, forKey: "speakBriefs") }
-    }
+    var roundTimes: [String] { get { settings.roundTimes } set { settings.roundTimes = newValue } }
+    var briefsEnabled: Bool { get { settings.briefsEnabled } set { settings.briefsEnabled = newValue } }
+    var speakBriefs: Bool { get { settings.speakBriefs } set { settings.speakBriefs = newValue } }
     @Published var roundTimesDraft = ""  // the Settings field's text: syncDeskDrafts fills it when the pane appears
-    @Published var bannerBudget: Int = (ud.object(forKey: "bannerBudget") as? Int) ?? (uitest ? -1 : Core.defaultBannerBudget) {
-        didSet { ud.set(bannerBudget, forKey: "bannerBudget") }
-    }
-    @Published var alwaysInterrupt: [String] = ud.stringArray(forKey: "alwaysInterrupt") ?? Core.defaultAlwaysInterrupt {
-        didSet { ud.set(alwaysInterrupt, forKey: "alwaysInterrupt") }
-    }
+    var bannerBudget: Int { get { settings.bannerBudget } set { settings.bannerBudget = newValue } }
+    var alwaysInterrupt: [String] { get { settings.alwaysInterrupt } set { settings.alwaysInterrupt = newValue } }
     @Published var alwaysInterruptDraft = ""
     func syncDeskDrafts() {
         roundTimesDraft = roundTimes.joined(separator: ", "); roundTimesError = nil  // the saved times again: nothing invalid shows
@@ -3028,175 +2828,26 @@ final class Core: ObservableObject {
         UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: bid, content: c, trigger: nil))
     }
 
-    // MARK: DWIM: board commands without a Chief turn (scripts/dwim.py)
+    // MARK: DWIM (forwarded to DwimStore)
 
-    @Published var toasts: [DwimToast] = []
-    var toast: DwimToast? { toasts.last }
-    var latestUndoableToast: DwimToast? { toasts.last(where: { $0.undoable }) }
-    var focusName: String?  // the workspace of the window you were last in (noteFocus): what "park this" means
-    var launchWorks: [UUID: DispatchWorkItem] = [:]  // each accepted launch keeps its own grace and Undo
-    var toastListeners: [UUID: (DwimToast?) -> Void] = [:]
-    var toastExpiry = [UUID: UUID]()
-    var plans = DwimPlans()
-    func cancelPlans() {
-        for text in plans.cancel() { msgs.append(Msg(.you, text)); msgs.append(Msg(.note, "Cancelled before applying.")) }
-    }
-    static let launchGrace = 5.0, toastFor = 8.0, planDeadline = 1.5
-    var dwimJSON: (Any) -> String = { o in (try? JSONSerialization.data(withJSONObject: o)).map { String(decoding: $0, as: UTF8.self) } ?? "{}" }
-
-    /// A board command: dwim.py plans it from the latest scoped snapshot (the grammar plus System One, under a deadline). Direct
-    /// actions get an Undo toast and a short spoken line once applied. Anything else, or no answer within planDeadline, goes to Chief;
-    /// `otherwise` gets a note for Chief when dwim.py read a board action it wouldn't do on its own (ambiguous, destructive).
+    var toasts: [DwimToast] { get { dwimStore.toasts } set { dwimStore.toasts = newValue } }
+    var toast: DwimToast? { dwimStore.toast }
+    var latestUndoableToast: DwimToast? { dwimStore.latestUndoableToast }
+    var focusName: String? { get { dwimStore.focusName } set { dwimStore.focusName = newValue } }
+    var launchWorks: [UUID: DispatchWorkItem] { get { dwimStore.launchWorks } set { dwimStore.launchWorks = newValue } }
+    var toastListeners: [UUID: (DwimToast?) -> Void] { get { dwimStore.toastListeners } set { dwimStore.toastListeners = newValue } }
+    var plans: DwimPlans { get { dwimStore.plans } set { dwimStore.plans = newValue } }
+    static var launchGrace: Double { DwimStore.launchGrace }
+    static var toastFor: Double { DwimStore.toastFor }
+    static var planDeadline: Double { DwimStore.planDeadline }
+    var dwimJSON: (Any) -> String { get { dwimStore.dwimJSON } set { dwimStore.dwimJSON = newValue } }
+    func cancelPlans() { dwimStore.cancelPlans() }
     func dwim(_ text: String, source: String, onToast: ((DwimToast?) -> Void)? = nil, otherwise: @escaping (String) -> Void) {
-        active()
-        let request = plans.begin(text)
-        let t0 = Date(), body = dwimJSON(["text": text, "source": source, "focus": focusName ?? "", "pucks": dwimPucks(dwimScopedPucks(pucks, scope()))])
-        var answered = false
-        let late = DispatchWorkItem { [weak self] in
-            guard let self, self.plans.finish(request), !answered else { return }
-            answered = true
-            self.log(.greenlight, "dwim", .failed, "no plan in \(Int(Core.planDeadline * 1000)) ms: asked Chief")
-            otherwise("")
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + Core.planDeadline, execute: late)
-        let targetHost = chatHost
-        executor.run("\(pyCmd(on: targetHost))/dwim.py plan", on: targetHost, stdin: body) { [weak self] result in
-            guard let self, self.plans.finish(request), !answered else { return }
-            answered = true; late.cancel()
-            let o = result.jsonObject() ?? [:], ms = Int(Date().timeIntervalSince(t0) * 1000)
-            NSLog("dwim: %@ in %d ms (dwim.py %@): %@", o["route"] as? String ?? "no answer", ms, "\(o["ms"] ?? "?")", o["why"] as? String ?? "")
-            guard o["route"] as? String == "direct" else {
-                let why = o["why"] as? String ?? "no answer"
-                self.log(.greenlight, "dwim", .status, "to Chief in \(ms) ms: \(why)")
-                let verb = o["verb"] as? String ?? ""  // a board action it read but won't do alone: Chief hears why, and asks or confirms
-                return otherwise(verb.isEmpty ? "" : "(Greenlight's fast path read this as \(verb) but didn't do it: \(why). Confirm with the user, or ask which, before acting.)\n")
-            }
-            self.direct(o, text: text, ms: ms, on: targetHost, onToast: onToast)
-        }
+        dwimStore.dwim(text, source: source, onToast: onToast, otherwise: otherwise)
     }
-
-    private func direct(_ o: [String: Any], text: String, ms: Int, on targetHost: String, onToast: ((DwimToast?) -> Void)?) {
-        let acts = o["actions"] as? [[String: Any]] ?? [], line = o["toast"] as? String ?? "", say = o["say"] as? String ?? line
-        msgs.append(Msg(.you, text))  // the chat keeps the record: Chief reads the board, not this
-        let pending = o["launch"] as? Bool == true
-        let notice = acts.isEmpty ? say : (pending ? "Starting after \(Int(Core.launchGrace)) seconds: \(line)" : "Applying: \(text)") + dwimSkipped(o)
-        msgs.append(Msg(.note, notice))
-        log(.greenlight, "dwim", .status, "\(o["verb"] as? String ?? "") planned in \(ms) ms: \(notice)")
-        if voice.on {
-            voice.say(notice)
-            if acts.isEmpty && run == nil { voice.show(["kind": "list", "eyebrow": "nothing to do", "title": line, "stat": "", "items": []]) }
-        }
-        if acts.isEmpty { return show(DwimToast(text: line, runHost: targetHost), for: Core.toastFor, onToast: onToast) }
-        if pending {  // an agent can't be un-started: it waits out the grace, and Undo cancels it
-            let t = DwimToast(text: line + dwimSkipped(o), pending: true, runHost: targetHost)
-            show(t, for: nil, onToast: onToast)
-            let w = DispatchWorkItem { [weak self] in
-                guard let self else { return }
-                guard self.launchWorks.removeValue(forKey: t.id) != nil else { return }  // Undo may have cancelled its grace
-                var now = t; now.pending = false; self.show(now, for: nil)
-                self.apply(o, text: text, id: t.id, on: targetHost)
-            }
-            launchWorks[t.id] = w
-            DispatchQueue.main.asyncAfter(deadline: .now() + Core.launchGrace, execute: w)
-        } else {
-            let t = DwimToast(text: "Applying: \(text)", applying: true, runHost: targetHost)
-            show(t, for: nil, onToast: onToast)
-            apply(o, text: text, id: t.id, on: targetHost)
-        }
-    }
-
-    private func apply(_ o: [String: Any], text: String, id: UUID, on targetHost: String) {
-        let acts = o["actions"] as? [[String: Any]] ?? []
-        let recovery = acts.contains { ["park", "unpark", "hold", "release"].contains($0["verb"] as? String ?? "") }
-            ? UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12).lowercased() : nil
-        let epoch = chatEpoch
-        executor.run("\(pyCmd(on: targetHost))/dwim.py apply", on: targetHost, stdin: dwimJSON(["text": text, "source": o["source"] ?? "chat", "actions": acts, "undo": recovery ?? ""])) { [weak self] result in
-            guard let self else { return }
-            let r = dwimApplyReply(result.stdout, failure: "\(hostDisplayName(targetHost)) didn't answer (exit \(result.exitCode)); outcome unknown", recovery: recovery)
-            let errs = r["errors"] as? [String] ?? [], done = r["done"] as? [String] ?? [], unchanged = r["unchanged"] as? [String] ?? [], undo = r["undo"] as? String
-            let line = (done.isEmpty ? "Nothing changed" : errs.isEmpty && unchanged.isEmpty ? (o["toast"] as? String ?? "Done") : "Changed \(done.joined(separator: ", "))") + (done.isEmpty ? "" : dwimSkipped(o))
-            let sameChat = self.chatEpoch == epoch
-            if sameChat {
-                if !done.isEmpty {
-                    self.msgs.append(Msg(.note, line))
-                    if self.voice.on {
-                        self.voice.say(line)
-                        if self.run == nil { self.voice.show(["kind": "list", "eyebrow": "done", "title": line, "stat": "",
-                                                            "items": done.map { ["label": $0, "detail": ""] }]) }
-                    }
-                }
-                if done.isEmpty && errs.isEmpty { self.msgs.append(Msg(.note, line)); if self.voice.on { self.voice.say(line) } }
-                if !errs.isEmpty {
-                    self.msgs.append(Msg(.note, "Didn't finish: " + errs.joined(separator: "; ")))
-                    if self.voice.on { self.voice.say("That didn't all work: \(errs.count == 1 ? errs[0] : "\(errs.count) failed").") }
-                }
-            }
-            self.log(.greenlight, "dwim", errs.isEmpty ? .action : .failed, "applied in \(r["ms"] ?? "?") ms" + (errs.isEmpty ? "" : ": " + errs.joined(separator: "; ")))
-            guard var t = self.toasts.first(where: { $0.id == id }) else { return }
-            t.undo = undo; t.failed = !errs.isEmpty; t.applying = false
-            t.text = errs.isEmpty ? line : done.isEmpty ? "Didn't finish: \(errs.joined(separator: "; "))" : "\(line) · \(errs.count) failed"
-            if t.undoing && undo != nil { t.undoing = false; self.show(t, for: nil); return self.undoToast(id) }  // Undo was pressed before the apply came back
-            t.undoing = false
-            self.show(t, for: Core.toastFor)
-        }
-    }
-
     func show(_ t: DwimToast, for secs: Double?, onToast: ((DwimToast?) -> Void)? = nil) {
-        if let onToast { toastListeners[t.id] = onToast }
-        toasts = keepingToast(toasts, t)
-        toastListeners[t.id]?(t)
-        let expiry = UUID(); toastExpiry[t.id] = expiry  // an update without a timer invalidates the old one too
-        guard let secs else { return }
-        DispatchQueue.main.asyncAfter(deadline: .now() + secs) { [weak self] in
-            if self?.toastExpiry[t.id] == expiry { self?.removeToast(t.id) }
-        }
+        dwimStore.show(t, for: secs, onToast: onToast)
     }
-
-    private func removeToast(_ id: UUID) { toasts.removeAll { $0.id == id }; toastListeners.removeValue(forKey: id); toastExpiry.removeValue(forKey: id) }
-
-    /// The toast's Undo (and "undo" said in voice mode): cancels a launch still in its grace, or puts the edited goals back.
-    func undoToast(_ id: UUID? = nil) {
-        guard let target = id ?? latestUndoableToast?.id, var t = toasts.first(where: { $0.id == target }), canBeginDwimUndo(t) else { return }
-        if t.pending {
-            launchWorks.removeValue(forKey: t.id)?.cancel()
-            msgs.append(Msg(.note, "Cancelled: \(t.text)"))
-            if voice.on { voice.say("Cancelled.") }
-            removeToast(t.id)
-            return show(DwimToast(text: "Cancelled", runHost: t.runHost), for: 3)
-        }
-        guard let u = t.undo else { if t.applying { t.undoing = true; show(t, for: nil) }; return }  // still applying: undone as soon as it's in
-        t.undoing = true; show(t, for: nil)
-        let targetHost = t.runHost, epoch = chatEpoch
-        executor.run("\(pyCmd(on: targetHost))/dwim.py undo \(shellQuote(u))", on: targetHost) { [weak self] result in
-            guard let self else { return }
-            let sameChat = self.chatEpoch == epoch
-            guard let r = dwimUndoReply(result.stdout, Int(result.exitCode)) else {
-                var retry = t; retry.undoing = false; retry.failed = true
-                self.show(retry, for: nil)
-                if sameChat {
-                    self.msgs.append(Msg(.note, "Undo didn't finish. Try Undo again."))
-                    if self.voice.on { self.voice.say("Undo didn't finish. Try again.") }
-                }
-                self.log(.greenlight, "dwim", .failed, "undo failed (exit \(result.exitCode))")
-                return
-            }
-            let back = r["undone"] as? [String] ?? [], kept = r["kept"] as? [String] ?? []
-            let said = r["error"] as? String ?? (back.isEmpty ? "Nothing to undo" : "Undid \(t.text.prefix(1).lowercased() + t.text.dropFirst())")
-                + (kept.isEmpty ? "" : ". Left \(kept.joined(separator: ", ")): edited since")
-            if sameChat {
-                self.msgs.append(Msg(.note, said))
-                if self.voice.on { self.voice.say(back.isEmpty ? said : "Undone.") }
-            }
-            self.log(.greenlight, "dwim", r["error"] == nil ? .action : .failed, said)
-            if !kept.isEmpty {
-                var retry = t; retry.undoing = false; retry.failed = true
-                self.show(retry, for: nil)
-                if sameChat { self.msgs.append(Msg(.note, "Undo the newer edit, then try this Undo again.")) }
-            } else {
-                self.removeToast(t.id)
-                self.show(DwimToast(text: said, runHost: targetHost), for: 4)
-            }
-        }
-    }
+    func undoToast(_ id: UUID? = nil) { dwimStore.undoToast(id) }
 }
 

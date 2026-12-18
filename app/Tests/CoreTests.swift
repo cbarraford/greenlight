@@ -29,7 +29,7 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
         return Process()
     }
 
-    // 1. Core.follow bidirectional settings sync + restyle + acted + fed + model switching
+    // 1. Shared AppSettings & TelemetryStore across Core sessions (no follow() mirror sinks) + restyle + acted + fed + model switching
     let mainC = Core(session: -9010), childC = Core(session: -9011)
     defer {
         try? FileManager.default.removeItem(at: mainC.transcriptFile)
@@ -37,12 +37,27 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
         try? FileManager.default.removeItem(at: childC.transcriptFile)
         try? FileManager.default.removeItem(at: childC.questionsURL)
     }
-    childC.follow(mainC)
     mainC.effort = "high"
     childC.name = "Buddy"
     let syncedEffort = childC.effort == "high", syncedName = mainC.name == "Buddy"
     let look0 = mainC.look
     mainC.restyle { fontSize = 14 }
+    let syncedLook = childC.look == look0 + 1 && childC.chromeLook.look == look0 + 1 && mainC.chromeLook.name == "Buddy"
+    let savedBudgetBefore = mainC.bannerBudget
+    childC.bannerBudget = 7
+    let syncedBudget = mainC.bannerBudget == 7
+    mainC.bannerBudget = savedBudgetBefore
+    mainC.settingsOpen = true
+    let syncedSettingsOpen = childC.settingsOpen
+    childC.settingsOpen = false
+    mainC.updateHostMetrics(["local": ["cpu": ["pct": 42.0], "mem": ["pct": 55.0]]], defaultHost: "local")
+    let syncedMetrics = childC.hostMetrics["local"]?.cpu?.pct == 42.0
+    mainC.show(DwimToast(text: "Session-local toast"), for: nil)
+    let isolatedToasts = !mainC.toasts.isEmpty && childC.toasts.isEmpty
+    mainC.toasts = []
+    check("core: two Core sessions share AppSettings and TelemetryStore directly without follow(), while keeping DwimStore toasts per-session",
+          mainC.settings === childC.settings && mainC.telemetry === childC.telemetry && mainC.dwimStore !== childC.dwimStore
+          && syncedEffort && syncedName && syncedLook && syncedBudget && syncedSettingsOpen && !mainC.settingsOpen && syncedMetrics && isolatedToasts)
     mainC.verbose = true
     mainC.acted("ws1", "merge", 0, "{}")
     mainC.acted("ws1", "merge", 1, #"{"error":"conflict"}"#)
