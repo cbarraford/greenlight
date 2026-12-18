@@ -8151,9 +8151,59 @@ test("full send confidence dial: explainability popover, Escape/outside-click cl
   await page.click(".fshead h2");
   assert.equal(await page.locator("#fs-conf-pop").count(), 0);
 
+  // CI 1024x642 split-window dashboard viewport (584x642 -> 508x570 .fsv): dial stays single-row (32px), zero overflow, and #fs-grip drags -60 then -40 reach h0+60 and h0+100
+  const yoloConf = {model: "claude-opus-5-5", effort: "high", label: "Opus 5.5 · high", min_confidence: 0, zone: "yolo", yolo: true};
+  await resizeTo(page, 584, 642);
+  let fsTs = 10;
+  for (const [label, fsConf] of [
+    ["balanced", {model: "claude-opus-5-5", effort: "high", label: "Opus 5.5 · high", min_confidence: 0.75, zone: "balanced", yolo: false}],
+    ["yolo", yoloConf],
+  ]) {
+    await page.evaluate(s => { fsGripReset(); mc.update(s) }, fsSnap({ts: fsTs++, full_send: fsConf}));
+    const d0 = await page.evaluate(() => {
+      const dial = document.getElementById("fs-dial"), log = document.querySelector(".fslog");
+      return {h0: log.offsetHeight, dialH: Math.round(dial.getBoundingClientRect().height), overflow: dial.scrollWidth > dial.clientWidth + 1};
+    });
+    assert.ok(d0.dialH <= 34 && !d0.overflow, `584x642 ${label} dial wrapped or overflowed: ${JSON.stringify(d0)}`);
+    for (const [dy, want] of [[-60, d0.h0 + 60], [-40, d0.h0 + 100]]) {
+      const g = await page.locator("#fs-grip").boundingBox();
+      const gx = g.x + g.width / 2, gy = g.y + g.height / 2;
+      await page.mouse.move(gx, gy); await page.mouse.down(); await page.mouse.move(gx, gy + dy, {steps: 4}); await page.mouse.up();
+      const got = await page.evaluate(() => document.querySelector(".fslog").offsetHeight);
+      assert.ok(Math.abs(got - want) <= 1, `584x642 ${label} drag ${dy}: expected ${want}, got ${got}`);
+    }
+  }
+  await page.evaluate(() => fsGripReset());
+
+  // Zero horizontal overflow or badge/info collision across every container breakpoint (YOLO active, normal + widened glyphs)
+  for (const wideFont of [false, true]) {
+    await page.evaluate(on => {
+      const v = on ? "0.4px" : "";
+      for (const el of document.querySelectorAll("#fs-dial, #fs-dial button")) el.style.letterSpacing = v;
+    }, wideFont);
+    for (const w of [480, 569, 570, 584, 714, 715, 804, 805, 1003, 1004, 1300]) {
+      await resizeTo(page, w, 642);
+      const ov = await page.evaluate(() => {
+        const dial = document.getElementById("fs-dial"), sum = dial.querySelector(".fsdial-sum");
+        const dr = dial.getBoundingClientRect(), br = document.getElementById("fs-conf-badge").getBoundingClientRect(), ir = document.getElementById("fs-conf-info").getBoundingClientRect();
+        const sameRow = Math.abs(br.top - ir.top) < br.height;
+        return {
+          w: innerWidth, sw: dial.scrollWidth, cw: dial.clientWidth,
+          sumSw: sum.scrollWidth, sumCw: sum.clientWidth,
+          inView: dr.left >= 0 && dr.right <= innerWidth + 1,
+          noOverlap: !sameRow || br.right <= ir.left + 0.5,
+        };
+      });
+      assert.ok(ov.sw <= ov.cw + 1 && ov.sumSw <= ov.sumCw + 1 && ov.inView && ov.noOverlap,
+        `YOLO dial collision/overflow at ${w}px (wideFont=${wideFont}): ${JSON.stringify(ov)}`);
+    }
+  }
+  await page.evaluate(() => {
+    for (const el of document.querySelectorAll("#fs-dial, #fs-dial button")) el.style.letterSpacing = "";
+  });
+
   // Narrow 480px layout in both light and dark modes (YOLO active): zero horizontal overflow and popover stays inside viewport
   await resizeTo(page, 480, 640);
-  await page.evaluate(s => mc.update(s), fsSnap({ts: 9, full_send: {model: "claude-opus-5-5", effort: "high", label: "Opus 5.5 · high", min_confidence: 0, zone: "yolo", yolo: true}}));
   for (const app of ["light", "dark"]) {
     await page.evaluate(a => document.documentElement.setAttribute("data-appearance", a), app);
     await page.click("#fs-conf-info");
