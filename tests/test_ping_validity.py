@@ -440,13 +440,52 @@ def test_ping_reverify_post_ping_evidence_boundaries_and_orchestrate(isolated_ho
     cache_after = json.loads((d / "ping_reverify.json").read_text(encoding="utf-8"))
     assert keyless_id not in cache_after
 
-    # orchestrate.phase_tasks invokes ping_reverify.reverify_open on full ticks, skips on single-workspace micro-ticks
-    seen_reverify: list[list] = []
+    # orchestrate.phase_tasks invokes ping_reverify.reverify_open on full ticks (forwarding scan_started), skips on micro-ticks
+    seen_reverify: list[tuple[list, float | None]] = []
     with (
-        mock.patch.object(ping_reverify, "reverify_open", side_effect=lambda rs, **kw: seen_reverify.append(rs) or 0),
+        mock.patch.object(ping_reverify, "reverify_open", side_effect=lambda rs, **kw: seen_reverify.append((rs, kw.get("scan_started"))) or 0),
         mock.patch("tasks.check", return_value=[]),
     ):
-        assert orchestrate.phase_tasks([], rows_v3, workspace=None)["ok"] is True
+        assert orchestrate.phase_tasks([], rows_v3, workspace=None, scan_started=4000)["ok"] is True
+        assert len(seen_reverify) == 1 and seen_reverify[0][1] == 4000
+        assert orchestrate.phase_tasks([], rows_v3, workspace="ws-alpha", scan_started=4001)["ok"] is True
         assert len(seen_reverify) == 1
-        assert orchestrate.phase_tasks([], rows_v3, workspace="ws-alpha")["ok"] is True
-        assert len(seen_reverify) == 1
+
+    # Positive first-sight branch + same-second fractional guard + cached-prev re-baseline guard
+    d2 = _reset_state()
+    old_id = decisions.asked("Check ws-beta status", "ping", None, [], "task-due")
+    same_sec_id = decisions.asked("Check ws-gamma status", "ping", None, [], "task-due")
+    no_scan_id = decisions.asked("Check ws-delta status", "ping", None, [], "task-due")
+    reasked_id = decisions.asked("Check ws-eps status", "ping", None, [], "task-due")
+    with decisions.book() as recs_list:
+        for r in recs_list:
+            if r["id"] in (old_id, same_sec_id, no_scan_id):
+                r["ts"] = 1000
+                r["last_ts"] = 1000
+            elif r["id"] == reasked_id:
+                r["ts"] = 1000
+                r["last_ts"] = 2005  # updated/re-asked during current tick after scan_started=2000
+    # Pre-seed baseline for reasked_id so prev is already a dict
+    (d2 / "ping_reverify.json").write_text(json.dumps({reasked_id: {"baseline": "stale0000000", "ts": 0}}), encoding="utf-8")
+
+    # 1. Same-second fractional scan_started (1000.9 -> int 1000 == ping_ts) fails open (baselines without judge)
+    row_gamma = [{"id": "repo::/tmp/ws-gamma", "name": "ws-gamma", "next": {"owner": "done"}, "mr": {"state": "merged", "sha": "g1"}, "changed": ["merged"]}]
+    seen_calls: list[dict] = []
+    assert ping_reverify.reverify_open(row_gamma, judge_fn=lambda s, q: seen_calls.append(s) or {"value": True, "prob": 0.95, "provider": "claude"}, now=1001, scan_started=1000.9) == 0
+    assert seen_calls == []
+
+    # 2. scan_started=None with has_changed=True fails open (baselines without judge)
+    row_delta = [{"id": "repo::/tmp/ws-delta", "name": "ws-delta", "next": {"owner": "done"}, "mr": {"state": "merged", "sha": "d1"}, "changed": ["merged"]}]
+    assert ping_reverify.reverify_open(row_delta, judge_fn=lambda s, q: seen_calls.append(s) or {"value": True, "prob": 0.95, "provider": "claude"}, now=2000, scan_started=None) == 0
+    assert seen_calls == []
+
+    # 3. Cached prev with last_ts >= int(scan_started) re-baselines without firing on pre-ask scan row
+    row_eps = [{"id": "repo::/tmp/ws-eps", "name": "ws-eps", "next": {"owner": "done"}, "mr": {"state": "merged", "sha": "e1"}, "changed": ["merged"]}]
+    assert ping_reverify.reverify_open(row_eps, judge_fn=lambda s, q: seen_calls.append(s) or {"value": True, "prob": 0.95, "provider": "claude"}, now=2010, scan_started=2000) == 0
+    assert seen_calls == []
+
+    # 4. First-sight has_changed=True with scan_started > ping_ts triggers judge immediately and clears
+    row_beta = [{"id": "repo::/tmp/ws-beta", "name": "ws-beta", "next": {"owner": "done"}, "mr": {"state": "merged", "sha": "b1"}, "changed": ["merged"]}]
+    assert ping_reverify.reverify_open(row_beta, judge_fn=lambda s, q: seen_calls.append(s) or {"value": True, "prob": 0.95, "provider": "claude"}, now=2010, scan_started=2000) == 1
+    assert len(seen_calls) == 1
+    assert not decisions.is_open(next(r for r in decisions.load() if r["id"] == old_id))

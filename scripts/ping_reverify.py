@@ -96,16 +96,17 @@ def _gather_evidence(
         if name in ws_names or _mentions_workspace(name, q_text):
             mr = r.get("mr") or {}
             nxt = r.get("next") or {}
-            if r.get("changed"):
-                has_changed = True
-            matched_rows.append({
-                "workspace": name,
-                "owner": nxt.get("owner"),
-                "step": nxt.get("step"),
-                "action": str(nxt.get("action") or "")[:120],
-                "mr_state": mr.get("state"),
-                "mr_sha": str(mr.get("sha") or "")[:12],
-            })
+            if len(matched_rows) < 5:
+                if r.get("changed"):
+                    has_changed = True
+                matched_rows.append({
+                    "workspace": name,
+                    "owner": nxt.get("owner"),
+                    "step": nxt.get("step"),
+                    "action": str(nxt.get("action") or "")[:120],
+                    "mr_state": mr.get("state"),
+                    "mr_sha": str(mr.get("sha") or "")[:12],
+                })
     newer_answers: list[dict[str, Any]] = []
     for d in recent_decisions:
         if d.get("id") == rec.get("id"):
@@ -134,7 +135,7 @@ def _has_post_ping_change(
 ) -> bool:
     if ev.get("newer_decisions"):
         return True
-    return bool(has_changed and scan_started is not None and ping_ts > 0 and ping_ts < scan_started)
+    return bool(has_changed and scan_started is not None and ping_ts > 0 and ping_ts < int(scan_started))
 
 
 def _evidence_digest(evidence: dict[str, Any]) -> str:
@@ -171,8 +172,11 @@ def find_candidates(
         if not ev:
             continue
         digest = _evidence_digest(ev)
+        ping_ts = ping_validity.effective_ping_ts(rec)
+        if scan_started is not None and ping_ts > 0 and ping_ts >= int(scan_started) and not ev.get("newer_decisions"):
+            seen[rid] = {"baseline": digest, "ts": 0}
+            continue
         if not isinstance(prev, dict):
-            ping_ts = ping_validity.effective_ping_ts(rec)
             if not _has_post_ping_change(ev, has_changed=has_changed, ping_ts=ping_ts, scan_started=scan_started):
                 seen[rid] = {"baseline": digest, "ts": 0}
                 continue

@@ -4203,7 +4203,7 @@ def tick(workspace=None, generation=None):
     global _gate_deadline
     _gate_deadline = None  # each tick gets its own TICK_GATE_BUDGET for local gates
     out: dict = {"phases": {}}
-    scan_started = time.time()
+    scan_started = int(time.time())
     rows, peers = _scan_tick(out, workspace, generation)
     if "error" in out or "skipped" in out:
         return out
