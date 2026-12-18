@@ -599,12 +599,14 @@ def test_unicode_search_large_gemini_and_pi_header_id(isolated_env: dict[str, Pa
     ws = tmp / "ws-uni"
     ws.mkdir()
 
-    # Unicode & diacritic search + snippet centering
+    # Unicode & diacritic search (both NFC and macOS NFD decomposed) + snippet centering
+    import unicodedata
     _write_claude_session(isolated_env["claude"], ws, "61111111-1111-4111-8111-111111111111", [
         {"type": "user", "cwd": str(ws), "message": {"role": "user", "content": ("padding " * 30) + "naïve café 日本語 ошибка"}},
         {"type": "assistant", "cwd": str(ws), "message": {"role": "assistant", "content": [{"type": "text", "text": "<div>html-assistant-reply</div>"}]}},
     ])
     assert len(ts.search("naïve")["hits"]) == 1
+    assert len(ts.search(unicodedata.normalize("NFD", "naïve"))["hits"]) == 1
     assert len(ts.search("日本語")["hits"]) == 1
     assert len(ts.search("ошибка")["hits"]) == 1
     cafe = ts.search("cafe")["hits"]
@@ -650,6 +652,7 @@ def test_transient_errors_recent_starvation_ttl_and_meta_updates(isolated_env: d
     assert len(ts.search("opencode-keep-canary")["hits"]) == 1
 
     # Simulated transient OpenCode discovery failure must NOT prune already-indexed OpenCode sessions
+    orig_discover_oc = ts._discover_opencode
     monkeypatch.setattr(ts, "_discover_opencode", lambda _cutoff: ([], False))
     assert len(ts.search("opencode-keep-canary")["hits"]) == 1
 
@@ -690,5 +693,51 @@ def test_transient_errors_recent_starvation_ttl_and_meta_updates(isolated_env: d
     finally:
         conn.close()
     assert ts.search("agy-meta-update-token")["hits"][0]["title"] == "Updated Title"
+
+    # Narrow-window sync (days < DEFAULT_DAYS) must NOT prune older existing files or OpenCode sessions
+    old_f = _write_claude_session(isolated_env["claude"], ws, "b1111111-1111-4111-8111-111111111111", [
+        {"type": "user", "cwd": str(ws), "message": {"role": "user", "content": "ten-day-old-claude-canary"}},
+    ])
+    ten_days_ago = time.time() - 10 * 86400
+    os.utime(old_f, (ten_days_ago, ten_days_ago))
+    oc_db = isolated_env["opencode"] / "opencode.db"
+    oc_conn = sqlite3.connect(str(oc_db))
+    try:
+        oc_conn.execute("UPDATE session SET time_updated = ? WHERE id = 'ses-oc-keep'", (int(ten_days_ago * 1000),))
+        oc_conn.commit()
+    finally:
+        oc_conn.close()
+    monkeypatch.setattr(ts, "_discover_opencode", orig_discover_oc)
+    assert len(ts.search("ten-day-old-claude-canary", days=30)["hits"]) == 1
+    assert len(ts.search("opencode-keep-canary", days=30)["hits"]) == 1
+    # Narrow 3-day sync keeps both 10-day-old entries in the shared 30-day cache
+    ts.search("filter-claude-only", days=3)
+    assert len(ts.search("ten-day-old-claude-canary", days=30, sync=False)["hits"]) == 1
+    assert len(ts.search("opencode-keep-canary", days=30, sync=False)["hits"]) == 1
+
+    # Wider window (days=90) must not be skipped by a recent days=30 TTL
+    ancient_f = _write_claude_session(isolated_env["claude"], ws, "c1111111-1111-4111-8111-111111111111", [
+        {"type": "user", "cwd": str(ws), "message": {"role": "user", "content": "sixty-day-old-canary"}},
+    ])
+    sixty_days_ago = time.time() - 60 * 86400
+    os.utime(ancient_f, (sixty_days_ago, sixty_days_ago))
+    ts.search("filter-claude-only", days=30, sync_ttl=0.0)
+    assert len(ts.search("sixty-day-old-canary", days=90, sync_ttl=60.0)["hits"]) == 1
+
+    # Budget enforcement & pending accounting when _index_one fails on dirty sources
+    f_bad1 = _write_claude_session(isolated_env["claude"], ws, "d1111111-1111-4111-8111-111111111111", [
+        {"type": "user", "cwd": str(ws), "message": {"role": "user", "content": "fail-one"}},
+    ])
+    f_bad2 = _write_claude_session(isolated_env["claude"], ws, "e1111111-1111-4111-8111-111111111111", [
+        {"type": "user", "cwd": str(ws), "message": {"role": "user", "content": "fail-two"}},
+    ])
+    assert f_bad1.exists() and f_bad2.exists()
+    monkeypatch.setattr(ts, "_index_one", lambda *_a, **_kw: False)
+    c_bud = ts.open_db()
+    try:
+        res_fail = ts.sync_index(c_bud, budget_secs=0.0)
+        assert res_fail["indexed"] == 0 and res_fail["pending"] == 1
+    finally:
+        c_bud.close()
 
 

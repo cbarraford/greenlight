@@ -22,19 +22,10 @@ final class PaletteModel: ObservableObject {
         didSet {
             if !suppressRecompute {
                 selectedIndex = 0
-                if actionsMode {
-                    suppressRecompute = true
-                    transcriptItems = []
-                    suppressRecompute = false
-                    transcriptSearching = false
-                    transcriptPending = 0
-                    recompute()
-                    onTranscriptSearch?("", .action)
-                } else {
-                    prepareTranscriptForTransition()
-                    recompute()
-                    triggerTranscriptSearch()
-                }
+                prepareTranscriptForTransition()
+                if actionsMode { transcriptSearching = false }
+                recompute()
+                triggerTranscriptSearch()
             }
         }
     }
@@ -768,21 +759,15 @@ struct CommandPaletteView: View {
         return out
     }
 
-    @ViewBuilder
     private func subtitleText(_ text: String, isTranscript: Bool) -> some View {
-        if isTranscript && !model.trimmedQuery.isEmpty {
-            Text(highlightedSnippet(text, query: model.trimmedQuery, boldRole: DS.TypeRole.label))
-                .font(ds(DS.TypeRole.label))
-                .foregroundColor(dim)
-                .lineLimit(1)
-                .truncationMode(.tail)
-        } else {
-            Text(text)
-                .font(ds(DS.TypeRole.label))
-                .foregroundColor(dim)
-                .lineLimit(1)
-                .truncationMode(.tail)
-        }
+        let content = (isTranscript && !model.trimmedQuery.isEmpty)
+            ? Text(highlightedSnippet(text, query: model.trimmedQuery, boldRole: DS.TypeRole.label))
+            : Text(text)
+        return content
+            .font(ds(DS.TypeRole.label))
+            .foregroundColor(dim)
+            .lineLimit(1)
+            .truncationMode(.tail)
     }
 
     private func highlightedSnippet(_ text: String, query: String, boldRole: DSType) -> AttributedString {

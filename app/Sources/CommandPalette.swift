@@ -676,16 +676,16 @@ enum PaletteBuilder {
         )
 
         var puckByHostPath: [String: [String: Any]] = [:]
-        for p in pucks {
+        for p in pucks where p["nativeHost"] as? Bool != false {
             if let path = p["path"] as? String, !path.isEmpty {
-                let hk = normHostKey(p["host"] as? String, fallback: primaryHost)
+                let hk = normHostKey(p["_runHost"] as? String, fallback: primaryHost)
                 puckByHostPath["\(hk)|\(path)"] = p
             }
         }
         var treeByHostPath: [String: [String: Any]] = [:]
-        for t in rawTrees {
+        for t in rawTrees where t["nativeHost"] as? Bool != false {
             if let path = t["path"] as? String, !path.isEmpty {
-                let hk = normHostKey(t["host"] as? String, fallback: primaryHost)
+                let hk = normHostKey(t["_runHost"] as? String, fallback: primaryHost)
                 treeByHostPath["\(hk)|\(path)"] = t
             }
         }
@@ -695,6 +695,14 @@ enum PaletteBuilder {
         var out: [PaletteItem] = []
         for hit in hits {
             let hitHost = normHostKey(hit.host, fallback: primaryHost)
+            let hostPathKey = "\(hitHost)|\(hit.cwd)"
+            let puck = !hit.cwd.isEmpty ? puckByHostPath[hostPathKey] : nil
+            let tree = !hit.cwd.isEmpty ? treeByHostPath[hostPathKey] : nil
+            let repo = nonEmpty(puck?["repo"] as? String) ?? nonEmpty(tree?["project"] as? String) ?? ""
+            if let scope = projectScope {
+                if hit.cwd.isEmpty || !scope.includesWorkspace(path: hit.cwd, repo: repo) { continue }
+            }
+
             let itemId: String
             if !hit.sessionId.isEmpty {
                 itemId = "tr:\(hitHost):\(hit.harness):\(hit.sessionId)"
@@ -702,16 +710,7 @@ enum PaletteBuilder {
             } else {
                 let emptyKey = "\(hitHost):\(hit.harness):\(hit.cwd):\(Int(hit.tsMs)):\(hit.snippet.prefix(40))"
                 if !seenEmpty.insert(emptyKey).inserted { continue }
-                itemId = "tr:\(hitHost):\(hit.harness):anon:\(out.count)"
-                seenIds.insert(itemId)
-            }
-
-            let hostPathKey = "\(hitHost)|\(hit.cwd)"
-            let puck = !hit.cwd.isEmpty ? puckByHostPath[hostPathKey] : nil
-            let tree = !hit.cwd.isEmpty ? treeByHostPath[hostPathKey] : nil
-            let repo = nonEmpty(puck?["repo"] as? String) ?? nonEmpty(tree?["project"] as? String) ?? ""
-            if let scope = projectScope {
-                if hit.cwd.isEmpty || !scope.includesWorkspace(path: hit.cwd, repo: repo) { continue }
+                itemId = "tr:\(hitHost):\(hit.harness):anon#\(out.count)"
             }
 
             let meta = transcriptHarnessMeta(hit.harness)

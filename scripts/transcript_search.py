@@ -155,7 +155,6 @@ def _init_schema(conn: sqlite3.Connection) -> None:
             ts_ms INTEGER NOT NULL DEFAULT 0,
             text TEXT NOT NULL
         );
-        CREATE INDEX IF NOT EXISTS idx_entries_source ON entries(source_id);
         CREATE INDEX IF NOT EXISTS idx_entries_source_seq ON entries(source_id, seq DESC);
         CREATE VIRTUAL TABLE IF NOT EXISTS entries_fts USING fts5(
             text,
@@ -203,8 +202,9 @@ def _is_corruption_error(exc: sqlite3.DatabaseError) -> bool:
 def open_db(db_path: Path | None = None) -> sqlite3.Connection:
     target = db_path or index_path()
     target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with contextlib.suppress(OSError):
-        os.chmod(target.parent, 0o700)
+    if db_path is None:
+        with contextlib.suppress(OSError):
+            os.chmod(target.parent, 0o700)
     for attempt in range(2):
         conn: sqlite3.Connection | None = None
         try:
@@ -576,7 +576,7 @@ def _probe_line_meta(raw: bytes, harness_name: str) -> tuple[str, str, bool]:
         if isinstance(p, dict):
             cwd = _norm_cwd(p.get("cwd"))
             sid = _valid_sid(p.get("id") or p.get("session_id")) if d.get("type") == "session_meta" else ""
-            return cwd, sid, bool(cwd)
+            return cwd, sid, bool(cwd and sid)
     elif harness_name == "claude":
         cwd, sid = _norm_cwd(d.get("cwd")), _valid_sid(d.get("sessionId"))
         return cwd, sid, bool(cwd and sid)
@@ -977,15 +977,18 @@ def _index_one(
 
 
 def _should_skip_sync(conn: sqlite3.Connection, sync_ttl: float, harness_filter: str | None, days: int) -> tuple[bool, int]:
-    if sync_ttl <= 0 or harness_filter is not None or days < DEFAULT_DAYS:
+    if sync_ttl <= 0 or harness_filter is not None:
         return False, 0
-    rows = dict(conn.execute("SELECT key, value FROM meta WHERE key IN ('last_sync_at', 'last_pending')").fetchall())
+    rows = dict(conn.execute("SELECT key, value FROM meta WHERE key IN ('last_sync_at', 'last_pending', 'last_sync_days')").fetchall())
     if "last_sync_at" not in rows:
         return False, 0
     try:
         last_at = float(rows["last_sync_at"])
         last_pending = int(rows.get("last_pending") or 0)
+        last_days = int(rows.get("last_sync_days") or DEFAULT_DAYS)
     except ValueError:
+        return False, 0
+    if days > last_days:
         return False, 0
     return (time.time() - last_at) < sync_ttl, last_pending
 
@@ -1020,7 +1023,7 @@ def _prune_stale_sources(
         h = str(row["harness"])
         if (harness_filter and h != harness_filter) or h in failed_harnesses or sk in discovered_keys:
             continue
-        if days < DEFAULT_DAYS and not sk.startswith("opencode:") and os.path.isfile(sk):
+        if days < DEFAULT_DAYS and (sk.startswith("opencode:") or os.path.isfile(sk)):
             continue
         _delete_source(conn, int(row["id"]))
         pruned += 1
@@ -1059,17 +1062,20 @@ def sync_index(
         or ex["size"] != s.size
     ]
     indexed = 0
+    attempted = 0
     now_s = int(time.time())
     for src in dirty:
-        if indexed > 0 and deadline is not None and time.monotonic() >= deadline:
+        if attempted > 0 and deadline is not None and time.monotonic() >= deadline:
             break
+        attempted += 1
         if _index_one(conn, src, existing_rows.get(src.source_key), now_s):
             conn.commit()
             indexed += 1
-    pending = max(0, len(dirty) - indexed)
+    pending = max(0, len(dirty) - attempted)
     if harness_filter is None and days >= DEFAULT_DAYS:
         conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('last_sync_at', ?)", (f"{time.time():.3f}",))
         conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('last_pending', ?)", (str(pending),))
+        conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('last_sync_days', ?)", (str(days),))
         conn.commit()
     return {
         "indexed": indexed,
@@ -1084,7 +1090,7 @@ def sync_index(
 
 def build_fts_query(raw: str) -> tuple[str, list[str]]:
     """Convert arbitrary user text into a safe FTS5 MATCH expression and highlight terms."""
-    text = raw.strip()
+    text = unicodedata.normalize("NFC", raw.strip())
     if not text:
         return "", []
     parts: list[str] = []

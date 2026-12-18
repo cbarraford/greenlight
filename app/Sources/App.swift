@@ -1482,9 +1482,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             if let home { raw["home"] = home }
             let normHost = isLocalHost(runHost) ? "local" : runHost
             var clean = resumeOf(raw)
-            if !clean.isEmpty {
+            if clean["harness"] != nil && clean["sessionId"] != nil {
                 if wsHostByPath[path] == nil { cachedWsHostByPath[path] = normHost }
                 clean["_runHost"] = normHost
+            } else {
+                clean = [:]
             }
             toWorkspaceHere(path, resume: clean)
         case let .copyText(text, label):

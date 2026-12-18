@@ -523,8 +523,23 @@ func runPaletteOfflineUnitTests(check: (String, Bool) -> Void) {
           triggeredAllSearch && promotedInAll && cmdEnterResumed && localWinsTopHit
           && staleClearedOnQueryChange && recentTriggered && noDwimInTranscriptScope)
 
-    // Dual-host path collision: a local transcript hit at /w/auth/auth-fix must NOT attach devbox's puck/Center page or route to devbox,
-    // and duplicate (host, harness, sessionId) hits with differing cwds deduplicate to unique SwiftUI ForEach IDs.
+    // Dual-host path collision + production `_runHost` matching:
+    // - Production pucks carry a machine display name in `"host"` (e.g. "MacBook-Pro.local") and routing host in `"_runHost"`
+    //   (omitted in single-host mode, falling back to primaryHost); trees carry `"_runHost"` and no `"host"`.
+    // - A local transcript hit at /w/auth/auth-fix must NOT attach devbox's puck/Center page or route to devbox,
+    //   a single-host local puck with `"host": "MacBook-Pro.local"` MUST match a local hit,
+    //   non-native (`nativeHost: false`) rows are skipped, and duplicate (host, harness, sessionId) hits deduplicate cleanly.
+    let prodPucks: [[String: Any]] = [
+        ["name": "dev-auth", "path": "/w/auth/auth-fix", "repo": "acme/auth", "host": "devbox-01", "_runHost": "devbox"],
+        ["name": "mac-only", "path": "/w/mac/local-ws", "repo": "acme/mac", "host": "MacBook-Pro.local", "_runHost": "local"],
+        ["name": "foreign-shadow", "path": "/w/mac/local-ws", "repo": "acme/other", "host": "devbox-01", "_runHost": "local", "nativeHost": false],
+    ]
+    let prodTrees: [String: Any] = [
+        "trees": [
+            ["name": "dev-auth", "path": "/w/auth/auth-fix", "project": "acme/auth", "_runHost": "devbox"],
+            ["name": "mac-only", "path": "/w/mac/local-ws", "project": "acme/mac", "_runHost": "local"],
+        ],
+    ]
     let collisionHits: [PaletteTranscriptHit] = [
         PaletteTranscriptHit(
             harness: "claude", sessionId: "same-sid-1", cwd: "/w/auth/auth-fix", workspace: "auth-fix",
@@ -536,23 +551,49 @@ func runPaletteOfflineUnitTests(check: (String, Bool) -> Void) {
             exists: true, title: "", role: "user", snippet: "dup sid different cwd", excerpt: "dup sid",
             tsMs: 1797499000000.0, matchCount: 1, score: 4.0, bin: nil, home: nil, host: "local"
         ),
+        PaletteTranscriptHit(
+            harness: "claude", sessionId: "mac-sid-2", cwd: "/w/mac/local-ws", workspace: "local-ws",
+            exists: true, title: "", role: "assistant", snippet: "on mac", excerpt: "on mac",
+            tsMs: 1797498000000.0, matchCount: 1, score: 3.0, bin: nil, home: nil, host: "local"
+        ),
     ]
     let collisionItems = PaletteBuilder.buildTranscriptItems(
         hits: collisionHits,
-        pucks: multiPucks,
-        treesObj: multiTrees,
+        pucks: prodPucks,
+        treesObj: prodTrees,
         primaryHost: "devbox",
         localHostLabel: "Studio Mac",
         selectedProjects: nil,
         savedProjects: builtProjList,
         configuredProjects: cfgProjs
     )
+    let localAuthItem = collisionItems.first { $0.id == "tr:local:claude:same-sid-1" }
+    let localMacItem = collisionItems.first { $0.id == "tr:local:claude:mac-sid-2" }
     let collisionTargetIsLocalResume: Bool = {
-        guard let first = collisionItems.first, case let .resumeSession(_, _, _, _, _, h) = first.target else { return false }
+        guard let first = localAuthItem, case let .resumeSession(_, _, _, _, _, h) = first.target else { return false }
         return h == "local"
     }()
-    check("palette transcripts: dual-host path collision respects hit.host and deduplicates identical sessionIds across cwds",
-          collisionItems.count == 1
-          && collisionItems.first?.centerName == nil
-          && collisionTargetIsLocalResume)
+    // Single-host local Mac puck (no `_runHost`, machine name in `"host"`) still matches local transcript hit
+    let singleHostPucks: [[String: Any]] = [
+        ["name": "mac-solo", "path": "/w/mac/solo", "repo": "acme/mac", "host": "MacBook-Pro.local"],
+    ]
+    let singleHostItems = PaletteBuilder.buildTranscriptItems(
+        hits: [PaletteTranscriptHit(
+            harness: "claude", sessionId: "solo-1", cwd: "/w/mac/solo", workspace: "solo",
+            exists: true, title: "", role: "user", snippet: "solo hit", excerpt: "solo hit",
+            tsMs: 1797498000000.0, matchCount: 1, score: 3.0, bin: nil, home: nil, host: "local"
+        )],
+        pucks: singleHostPucks,
+        treesObj: nil,
+        primaryHost: "local",
+        localHostLabel: "MacBook Pro"
+    )
+    check("palette transcripts: production _runHost matching isolates dual-host collisions, matches single-host machine names, skips non-native, and deduplicates sessionIds",
+          collisionItems.count == 2
+          && localAuthItem?.centerName == nil
+          && collisionTargetIsLocalResume
+          && localMacItem?.centerName == "mac-only"
+          && localMacItem?.target == .openWorkspace(path: "/w/mac/local-ws", newSet: false, split: false)
+          && singleHostItems.first?.centerName == "mac-solo"
+          && singleHostItems.first?.target == .openWorkspace(path: "/w/mac/solo", newSet: false, split: false))
 }
