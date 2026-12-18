@@ -472,7 +472,16 @@ final class TermBridgePool {
     private var stopping = false
     var onMetrics: ((String, [String: Any]) -> Void)?
     private var turnSeq: UInt64 = 0
-    private var turnCallbacks = [String: (host: String, done: ([String: Any]) -> Void)]()
+    private var turnCallbacks = [String: (bridgeId: ObjectIdentifier, done: ([String: Any]) -> Void)]()
+
+    private func failPendingTurns(for b: Bridge) {
+        let bid = ObjectIdentifier(b)
+        let matching = turnCallbacks.filter { $0.value.bridgeId == bid }
+        for (reqId, entry) in matching {
+            turnCallbacks.removeValue(forKey: reqId)
+            entry.done(["error": "bridge_closed"])
+        }
+    }
 
     static func hostKey(_ h: String) -> String { isLocalHost(h) ? "local" : h }
 
@@ -726,7 +735,7 @@ final class TermBridgePool {
         guard let b = bridges[key], b.ready else { return false }
         turnSeq &+= 1
         let reqId = "t-\(turnSeq)"
-        turnCallbacks[reqId] = (host: key, done: done)
+        turnCallbacks[reqId] = (bridgeId: ObjectIdentifier(b), done: done)
         b.send(["op": "turn", "id": reqId, "session": session])
         return true
     }
@@ -734,6 +743,7 @@ final class TermBridgePool {
     func fail(host targetHost: String, exceptPane: String? = nil) {
         let key = Self.hostKey(targetHost)
         guard let b = bridges.removeValue(forKey: key) else { return }
+        failPendingTurns(for: b)
         let active = b.panes
         Self.lifecycle("fail", key: key, bridge: b, ["panes": active.count])
         b.panes.removeAll()
@@ -754,6 +764,7 @@ final class TermBridgePool {
             bridges[key] = nil
             Self.lifecycle("retire", key: key, bridge: b, ["panes": b.panes.count])
             if b.panes.isEmpty {
+                failPendingTurns(for: b)
                 b.shutdown()
             } else {
                 draining.append(b)
@@ -766,8 +777,9 @@ final class TermBridgePool {
 
     func stopAll() {
         stopping = true
-        for b in bridges.values { b.shutdown() }
-        for b in draining { b.shutdown() }
+        for b in bridges.values { failPendingTurns(for: b); b.shutdown() }
+        for b in draining { failPendingTurns(for: b); b.shutdown() }
+        turnCallbacks.removeAll()
         bridges.removeAll()
         draining.removeAll()
         paneBridge.removeAll()
@@ -789,6 +801,7 @@ final class TermBridgePool {
             return
         }
         b.shutdown()
+        failPendingTurns(for: b)
         let active = b.panes
         Self.lifecycle("died", key: b.host, bridge: b,
                        ["rc": Int(b.proc.terminationStatus), "was_ready": b.wasReady, "draining": !wasActive, "panes": active.count])

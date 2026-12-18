@@ -239,11 +239,12 @@ def _prune_codex_cache(seen_keys: set[tuple[str, int, int]]) -> None:
                 _CODEX_HEAD_CACHE.pop(k, None)
 
 
-_CODEX_DAY_CACHE: dict[str, tuple[int, list[tuple[str, int, int, float]]]] = {}
+_CODEX_DAY_CACHE: dict[str, tuple[int, float, list[tuple[str, int, int, float]]]] = {}
+_CODEX_DAY_TTL = 60.0
 
 
 def _codex_day_entries(d: Path, is_today: bool, now: float) -> list[tuple[str, int, int, float]]:
-    """List (path, ino, size, mtime) for rollout JSONL files in one Codex day dir; quiescent past days (>24h) cache by dir mtime_ns."""
+    """List (path, ino, size, mtime) for rollout JSONL files in one Codex day dir; quiescent past days (>24h) cache by dir mtime_ns with a 60s TTL."""
     key = str(d)
     cacheable = False
     mtime_ns = 0
@@ -253,10 +254,14 @@ def _codex_day_entries(d: Path, is_today: bool, now: float) -> list[tuple[str, i
             mtime_ns = st_dir.st_mtime_ns
             cacheable = (now - st_dir.st_mtime) > 86400
         except OSError:
-            _CODEX_DAY_CACHE.pop(key, None)
+            with _CACHE_LOCK:
+                _CODEX_DAY_CACHE.pop(key, None)
             return []
-        if cacheable and (hit := _CODEX_DAY_CACHE.get(key)) is not None and hit[0] == mtime_ns:
-            return hit[1]
+        if cacheable:
+            with _CACHE_LOCK:
+                hit = _CODEX_DAY_CACHE.get(key)
+            if hit is not None and hit[0] == mtime_ns and (now - hit[1]) < _CODEX_DAY_TTL:
+                return hit[2]
     rows: list[tuple[str, int, int, float]] = []
     try:
         entries = list(os.scandir(d))
@@ -272,9 +277,10 @@ def _codex_day_entries(d: Path, is_today: bool, now: float) -> list[tuple[str, i
         if st.st_size > 0:
             rows.append((ent.path, st.st_ino, st.st_size, st.st_mtime))
     if cacheable and all((now - r[3]) > 86400 for r in rows):
-        if len(_CODEX_DAY_CACHE) >= 256:
-            _CODEX_DAY_CACHE.clear()
-        _CODEX_DAY_CACHE[key] = (mtime_ns, rows)
+        with _CACHE_LOCK:
+            if len(_CODEX_DAY_CACHE) >= 256:
+                _CODEX_DAY_CACHE.clear()
+            _CODEX_DAY_CACHE[key] = (mtime_ns, now, rows)
     return rows
 
 

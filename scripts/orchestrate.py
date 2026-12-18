@@ -2981,17 +2981,17 @@ def phase_cards(rows):
                 by_name.setdefault(name, []).append(rec)
     cards, moved = {}, []
     krows = keyed(rows)
-    pre_touch: dict[str, list[str]] = {}
-    touch_rows = {r["path"]: r for r in krows if isinstance(r.get("path"), str) and r["path"]}
-    if len(touch_rows) > 1:
+    pre_touches: list[Any] = [ws_state._UNSET] * len(krows)
+    if len(krows) > 1:
         from concurrent.futures import ThreadPoolExecutor  # noqa: PLC0415
-        with ThreadPoolExecutor(max_workers=min(6, len(touch_rows))) as pool:
-            futs = {p: pool.submit(ws_state.touched, row) for p, row in touch_rows.items()}
-            pre_touch = {p: f.result() for p, f in futs.items()}
-    for r in krows:
+        with ThreadPoolExecutor(max_workers=min(6, len(krows))) as pool:
+            futs = [pool.submit(ws_state._prefetch_touch, row) for row in krows]
+            for i, fut in enumerate(futs):
+                with contextlib.suppress(Exception):
+                    pre_touches[i] = fut.result()
+    for r, pt in zip(krows, pre_touches):
         try:
             candidates = by_id.get(r["id"], []) + by_name.get(r["name"], [])
-            pt = pre_touch.get(r.get("path", "")) if pre_touch else None
             c, t = ws_state.observe(r, contract(r), candidates, _precomputed_touch=pt)
             if (m := joining.get(fullsend.norm(r.get("path")))) and not r.get("_stale_forge") and not r.get("_mr_inconclusive"):
                 if fullsend.finish_join(r, m):

@@ -920,6 +920,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     private var dirtyDashWebs = Set<ObjectIdentifier>(), dirtyTermWebs = Set<ObjectIdentifier>()
     private var lastTreesJSON: ValidatedJSON?
     private var lastTermMetricsSig = "", lastProjectsSig = ""
+    private var serverStreamGen: UInt64 = 0, localStreamGen: UInt64 = 0
 
     private func isWebVisible(_ w: WKWebView) -> Bool {
         guard let win = w.window else { return true }
@@ -928,8 +929,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
 
     private func flushDirtyWebs() {
         if !dirtyDashWebs.isEmpty {
-            let payload: ValidatedJSON? = dashSnapJSON ?? dashSnapObj.flatMap { encodeJSONLiteral($0) }
-            if let payload {
+            let liveDash = Set(webs.map(ObjectIdentifier.init))
+            dirtyDashWebs.formIntersection(liveDash)
+            if !dirtyDashWebs.isEmpty, let payload: ValidatedJSON = dashSnapJSON ?? dashSnapObj.flatMap({ encodeJSONLiteral($0) }) {
                 if dashSnapJSON == nil { dashSnapJSON = payload }
                 for w in webs {
                     let id = ObjectIdentifier(w)
@@ -941,8 +943,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             }
         }
         if !dirtyTermWebs.isEmpty {
-            let payload: ValidatedJSON? = lastTreesJSON ?? lastTreesObj.flatMap { encodeJSONLiteral($0) }
-            if let payload {
+            let liveTerm = Set(termWebs.map(ObjectIdentifier.init))
+            dirtyTermWebs.formIntersection(liveTerm)
+            if !dirtyTermWebs.isEmpty, let payload: ValidatedJSON = lastTreesJSON ?? lastTreesObj.flatMap({ encodeJSONLiteral($0) }) {
                 if lastTreesJSON == nil { lastTreesJSON = payload }
                 for w in termWebs {
                     let id = ObjectIdentifier(w)
@@ -958,8 +961,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     func streamDash() {
         serverFrameAt = Date()
         serverStreamState.reset()
+        serverStreamGen &+= 1
+        let gen = serverStreamGen
         dashProc = ssh("\(pyCmd(on: host, env: "GREENLIGHT_STREAM_DELTA=1"))/dash.py stream 5 --trees", mux: false, keepStdin: true,
-                       onLine: { [weak self] l in self?.enqueueDashFrame(l, server: true) },
+                       onLine: { [weak self] l in self?.enqueueDashFrame(l, server: true, gen: gen) },
                        onExit: { [weak self] _ in
             self?.closeStdin(self?.dashProc)
             DispatchQueue.main.asyncAfter(deadline: .now() + 10) { self?.streamDash() }
@@ -981,21 +986,26 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         guard macSide else { return }
         localFrameAt = Date()
         localStreamState.reset()
+        localStreamGen &+= 1
+        let gen = localStreamGen
         localDashProc = ssh("\(pyCmd(on: "local", env: "GREENLIGHT_STREAM_DELTA=1"))/dash.py stream 5 --trees", on: "local", mux: false, keepStdin: true,
-                            onLine: { [weak self] l in self?.enqueueDashFrame(l, server: false) }, onExit: { [weak self] _ in
+                            onLine: { [weak self] l in self?.enqueueDashFrame(l, server: false, gen: gen) }, onExit: { [weak self] _ in
             self?.closeStdin(self?.localDashProc)
             self?.localDashProc = nil
             DispatchQueue.main.asyncAfter(deadline: .now() + 10) { self?.ensureLocalDashIfNeeded() }
         })
     }
 
-    private func enqueueDashFrame(_ l: String, server: Bool) {
+    private func enqueueDashFrame(_ l: String, server: Bool, gen: UInt64) {
         guard l.hasPrefix("{") else { return }
         streamParseQ.async { [weak self] in
             guard let d = l.data(using: .utf8),
                   let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { return }
             let box = UncheckedBox(value: obj)
-            DispatchQueue.main.async { self?.dashFrameParsed(box.value, server: server) }
+            DispatchQueue.main.async {
+                guard let self, gen == (server ? self.serverStreamGen : self.localStreamGen) else { return }
+                self.dashFrameParsed(box.value, server: server)
+            }
         }
     }
 
@@ -1026,11 +1036,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                 guard now.timeIntervalSince(lastServerResyncAt) > 5 else { return }
                 lastServerResyncAt = now
                 serverStreamState.reset()
+                serverStreamGen &+= 1
                 if let p = dashProc, p.isRunning { p.terminate() } else { pushTrees(server: true, local: false) }
             } else {
                 guard now.timeIntervalSince(lastLocalResyncAt) > 5 else { return }
                 lastLocalResyncAt = now
                 localStreamState.reset()
+                localStreamGen &+= 1
                 if let p = localDashProc, p.isRunning { p.terminate() } else { pushTrees(server: false, local: true) }
             }
         case let .update(snap, basement, _, basementChanged, fresh, paneEvents):
@@ -3362,6 +3374,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             let sig = Core.jsonKey(stripped)
             guard sig != lastTermMetricsSig else { return }
             lastTermMetricsSig = sig
+            if lastTreesObj != nil { lastTreesObj?["hostMetrics"] = merged; lastTreesJSON = nil }
             if let js = encodeJSONLiteral(merged) {
                 for w in termWebs {
                     if isWebVisible(w) { w.callJSRawJSON("window.term && term.setHostMetrics", js) }

@@ -1270,11 +1270,11 @@ def _ade_worktrees(name, failed=None, *, frame=None):
         return []
 
 
-_UPSTREAM_SHA_CACHE: dict[str, tuple[tuple, str | None]] = {}
+_UPSTREAM_SHA_CACHE: dict[str, tuple[str, tuple, str]] = {}
 
 
-def _git_refs_stamp(ws_path: str) -> tuple:
-    """Cheap stat fingerprint of HEAD + packed-refs + refs/remotes so unchanged upstream SHAs skip git rev-parse."""
+def _git_refs_stamp(ws_path: str, symref: str = "") -> tuple:
+    """Cheap stat fingerprint of HEAD + config + packed-refs + the loose upstream ref file."""
     gp = Path(ws_path) / ".git"
     try:
         if gp.is_file():
@@ -1287,8 +1287,11 @@ def _git_refs_stamp(ws_path: str) -> tuple:
         if commondir.is_file():
             cd = Path(commondir.read_text(errors="replace").strip())
             common = cd if cd.is_absolute() else (gp / cd)
+        targets = [gp / "HEAD", common / "config", common / "packed-refs"]
+        if symref:
+            targets.append(common / symref)
         parts: list = []
-        for p in (gp / "HEAD", common / "packed-refs", common / "refs" / "remotes"):
+        for p in targets:
             try:
                 st = p.stat()
                 parts.append((st.st_mtime_ns, st.st_size))
@@ -1300,19 +1303,27 @@ def _git_refs_stamp(ws_path: str) -> tuple:
 
 
 def _git_upstream_sha(ws_path: str) -> str | None:
-    """Resolve `@{u}` commit SHA live (stat-cached on git ref files so unchanged trees skip subprocesses)."""
-    stamp = _git_refs_stamp(ws_path)
-    if stamp and (hit := _UPSTREAM_SHA_CACHE.get(ws_path)) is not None and hit[0] == stamp:
-        return hit[1]
+    """Resolve `@{u}` commit SHA live (stat-cached on HEAD, config, packed-refs, and the loose upstream ref)."""
+    if (hit := _UPSTREAM_SHA_CACHE.get(ws_path)) is not None:
+        symref, prev_stamp, prev_sha = hit
+        if prev_stamp and _git_refs_stamp(ws_path, symref) == prev_stamp:
+            return prev_sha
     try:
-        h = subprocess.run(["git", "-C", ws_path, "rev-parse", "@{u}"], capture_output=True, text=True, timeout=10)
-        sha = h.stdout.strip() if h.returncode == 0 else None
+        h = subprocess.run(["git", "-C", ws_path, "rev-parse", "@{u}", "--symbolic-full-name", "@{u}"],
+                           capture_output=True, text=True, timeout=10)
+        lines = h.stdout.strip().splitlines() if h.returncode == 0 else []
+        sha = lines[0].strip() if lines else None
+        symref = lines[1].strip() if len(lines) > 1 and lines[1].strip().startswith("refs/") else ""
     except (OSError, subprocess.TimeoutExpired):
         return None
-    if stamp:
-        if len(_UPSTREAM_SHA_CACHE) >= 256:
-            _UPSTREAM_SHA_CACHE.clear()
-        _UPSTREAM_SHA_CACHE[ws_path] = (stamp, sha)
+    if sha and symref:
+        stamp = _git_refs_stamp(ws_path, symref)
+        if stamp:
+            if len(_UPSTREAM_SHA_CACHE) >= 256:
+                _UPSTREAM_SHA_CACHE.clear()
+            _UPSTREAM_SHA_CACHE[ws_path] = (symref, stamp, sha)
+    else:
+        _UPSTREAM_SHA_CACHE.pop(ws_path, None)
     return sha
 
 

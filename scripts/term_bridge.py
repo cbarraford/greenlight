@@ -1023,10 +1023,7 @@ class TermBridge:
             self._flush_out()
             # A background launch without a source must not displace the focused pane's standby.
             if not self._stop and not run and (not self.pool.warm_name or valid_session(msg.get("from"))):
-                if getattr(self, "_bg_thread", None) is not None:
-                    self._bg_jobs.put(("warm", cwd))
-                else:
-                    self.pool.warm(cwd)
+                self.pool.warm(cwd)
         except (OSError, ValueError):
             if tmp_file:
                 with contextlib.suppress(OSError):
@@ -1134,16 +1131,14 @@ class TermBridge:
         elif op == "close":
             self._handle_close(msg)
         elif op == "warm":
-            cwd = self._pane_dir(msg)
-            if getattr(self, "_bg_thread", None) is not None:
-                self._bg_jobs.put(("warm", cwd))
-            else:
-                self.pool.warm(cwd)
+            self.pool.warm(self._pane_dir(msg))
         elif op == "turn":
             req_id = sanitize_text(msg.get("id"))
             session = valid_session(msg.get("session"))
-            if req_id and session:
-                if getattr(self, "_bg_thread", None) is not None:
+            if req_id:
+                if not session:
+                    self.send({"e": "turn", "id": req_id, "result": {"error": "invalid_session"}})
+                elif getattr(self, "_bg_thread", None) is not None:
                     self._bg_jobs.put(("turn", (req_id, session)))
                 else:
                     self.send({"e": "turn", "id": req_id, "result": self._run_turn(session)})
@@ -1258,8 +1253,6 @@ class TermBridge:
                     req_id, session = arg
                     self._bg_results.put({"e": "turn", "id": req_id, "result": self._run_turn(session)})
                     self._wake_bg()
-                elif kind == "warm":
-                    self.pool.warm(arg)
                 elif kind == "sweep":
                     tmux_bin, sock, env_copy = arg
                     _sweep_stale_sessions(tmux_bin, sock, env_copy)
