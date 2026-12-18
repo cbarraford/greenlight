@@ -11,6 +11,8 @@ final class PaletteModel: ObservableObject {
     @Published var scope: PaletteScope = .all {
         didSet {
             if !suppressRecompute {
+                selectedIndex = 0
+                prepareTranscriptForTransition()
                 recompute()
                 triggerTranscriptSearch()
             }
@@ -19,13 +21,18 @@ final class PaletteModel: ObservableObject {
     @Published var actionsMode: Bool = false {
         didSet {
             if !suppressRecompute {
-                recompute()
+                selectedIndex = 0
                 if actionsMode {
+                    suppressRecompute = true
                     transcriptItems = []
+                    suppressRecompute = false
                     transcriptSearching = false
                     transcriptPending = 0
+                    recompute()
                     onTranscriptSearch?("", .action)
                 } else {
+                    prepareTranscriptForTransition()
+                    recompute()
                     triggerTranscriptSearch()
                 }
             }
@@ -189,6 +196,16 @@ final class PaletteModel: ObservableObject {
         return false
     }
 
+    /// Clears stale transcript hits before `recompute()` so a previous query's hits never linger or promote as Top Hit.
+    private func prepareTranscriptForTransition() {
+        if !transcriptItems.isEmpty {
+            suppressRecompute = true
+            transcriptItems = []
+            suppressRecompute = false
+        }
+        transcriptPending = 0
+    }
+
     private func triggerTranscriptSearch() {
         guard !actionsMode else {
             onTranscriptSearch?("", .action)
@@ -200,9 +217,6 @@ final class PaletteModel: ObservableObject {
         } else if scope == .all && q.count >= 2 {
             onTranscriptSearch?(q, .all)
         } else {
-            if !transcriptItems.isEmpty {
-                transcriptItems = []
-            }
             transcriptSearching = false
             transcriptPending = 0
             onTranscriptSearch?("", scope)
@@ -218,6 +232,8 @@ final class PaletteModel: ObservableObject {
             actionsMode = true
             return
         }
+        selectedIndex = 0
+        prepareTranscriptForTransition()
         recompute()
         triggerTranscriptSearch()
     }
@@ -625,19 +641,7 @@ struct CommandPaletteView: View {
                     .truncationMode(.tail)
                 let subText = entry.viaField ?? [entry.item.kind.kindLabel.lowercased(), entry.item.subtitle].filter { !$0.isEmpty }.joined(separator: " · ")
                 if !subText.isEmpty {
-                    if entry.item.kind == .transcript && !model.trimmedQuery.isEmpty {
-                        Text(highlightedSnippet(subText, query: model.trimmedQuery, boldRole: DS.TypeRole.label))
-                            .font(ds(DS.TypeRole.label))
-                            .foregroundColor(dim)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                    } else {
-                        Text(subText)
-                            .font(ds(DS.TypeRole.label))
-                            .foregroundColor(dim)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                    }
+                    subtitleText(subText, isTranscript: entry.item.kind == .transcript)
                 }
                 Spacer(minLength: DS.Space.s4)
                 if let label = entry.item.statusLabel, let tone = entry.item.statusTone {
@@ -697,19 +701,7 @@ struct CommandPaletteView: View {
                 .truncationMode(.tail)
             let subText = entry.viaField ?? entry.item.subtitle
             if !subText.isEmpty {
-                if entry.item.kind == .transcript && !model.trimmedQuery.isEmpty {
-                    Text(highlightedSnippet(subText, query: model.trimmedQuery, boldRole: DS.TypeRole.label))
-                        .font(ds(DS.TypeRole.label))
-                        .foregroundColor(dim)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                } else {
-                    Text(subText)
-                        .font(ds(DS.TypeRole.label))
-                        .foregroundColor(dim)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                }
+                subtitleText(subText, isTranscript: entry.item.kind == .transcript)
             }
             Spacer(minLength: DS.Space.s4)
             if showPill, let label = entry.item.statusLabel, let tone = entry.item.statusTone {
@@ -774,6 +766,23 @@ struct CommandPaletteView: View {
             out += part
         }
         return out
+    }
+
+    @ViewBuilder
+    private func subtitleText(_ text: String, isTranscript: Bool) -> some View {
+        if isTranscript && !model.trimmedQuery.isEmpty {
+            Text(highlightedSnippet(text, query: model.trimmedQuery, boldRole: DS.TypeRole.label))
+                .font(ds(DS.TypeRole.label))
+                .foregroundColor(dim)
+                .lineLimit(1)
+                .truncationMode(.tail)
+        } else {
+            Text(text)
+                .font(ds(DS.TypeRole.label))
+                .foregroundColor(dim)
+                .lineLimit(1)
+                .truncationMode(.tail)
+        }
     }
 
     private func highlightedSnippet(_ text: String, query: String, boldRole: DSType) -> AttributedString {
@@ -935,9 +944,12 @@ struct CommandPaletteView: View {
                 Spacer(minLength: 0)
             } else if let sel = model.selectedItem?.item, sel.kind == .transcript {
                 let primaryHint: String = {
-                    if case .resumeSession = sel.target { return "Resume session" }
-                    if case .copyText = sel.target { return "Copy ID" }
-                    return "Jump"
+                    switch sel.target {
+                    case .resumeSession: return "Resume session"
+                    case .openCenterPage: return "Open in Center"
+                    case let .copyText(_, label): return "Copy \(label)"
+                    default: return "Jump"
+                    }
                 }()
                 hintPair("↵", primaryHint)
                 if let res = sel.resumeTarget, res != sel.target {

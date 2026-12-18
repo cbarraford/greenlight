@@ -263,7 +263,7 @@ struct PaletteItem: Identifiable, Equatable, Sendable {
             case .openWorkspace: primaryLabel = "Jump to workspace"
             case .resumeSession: primaryLabel = "Resume session"
             case .openCenterPage: primaryLabel = "Open in Center"
-            case .copyText: primaryLabel = "Copy session ID"
+            case let .copyText(_, label): primaryLabel = "Copy \(label)"
             default: primaryLabel = "Open"
             }
             var out = [PaletteMove(id: "primary", label: primaryLabel, shortcut: "↵", isPrimary: true, target: target)]
@@ -648,9 +648,12 @@ enum PaletteBuilder {
         if secs < 3600 { return "\(Int(secs / 60))m ago" }
         if secs < 86400 { return "\(Int(secs / 3600))h ago" }
         if secs < 14 * 86400 { return "\(Int(secs / 86400))d ago" }
-        let fmt = DateFormatter()
-        fmt.dateFormat = "MMM d"
-        return fmt.string(from: Date(timeIntervalSince1970: tsMs / 1000.0))
+        return Date(timeIntervalSince1970: tsMs / 1000.0).formatted(.dateTime.month(.abbreviated).day())
+    }
+
+    private static func normHostKey(_ h: String?, fallback: String) -> String {
+        let raw = nonEmpty(h) ?? fallback
+        return isLocalHost(raw) ? "local" : raw
     }
 
     static func buildTranscriptItems(
@@ -665,8 +668,6 @@ enum PaletteBuilder {
         now: Date = Date()
     ) -> [PaletteItem] {
         let rawTrees = (treesObj?["trees"] as? [[String: Any]]) ?? []
-        let allTrees = indexTrees(rawTrees)
-        let allPuckByPath = indexPucks(pucks)
         let projectScope = PaletteProjectScope(
             selectedProjects: selectedProjects,
             savedProjects: savedProjects,
@@ -674,15 +675,41 @@ enum PaletteBuilder {
             rawTrees: rawTrees
         )
 
-        var seen = Set<String>()
+        var puckByHostPath: [String: [String: Any]] = [:]
+        for p in pucks {
+            if let path = p["path"] as? String, !path.isEmpty {
+                let hk = normHostKey(p["host"] as? String, fallback: primaryHost)
+                puckByHostPath["\(hk)|\(path)"] = p
+            }
+        }
+        var treeByHostPath: [String: [String: Any]] = [:]
+        for t in rawTrees {
+            if let path = t["path"] as? String, !path.isEmpty {
+                let hk = normHostKey(t["host"] as? String, fallback: primaryHost)
+                treeByHostPath["\(hk)|\(path)"] = t
+            }
+        }
+
+        var seenIds = Set<String>()
+        var seenEmpty = Set<String>()
         var out: [PaletteItem] = []
         for hit in hits {
-            let dedupKey = "\(hit.host):\(hit.harness):\(hit.sessionId):\(hit.cwd)"
-            if !seen.insert(dedupKey).inserted { continue }
+            let hitHost = normHostKey(hit.host, fallback: primaryHost)
+            let itemId: String
+            if !hit.sessionId.isEmpty {
+                itemId = "tr:\(hitHost):\(hit.harness):\(hit.sessionId)"
+                if !seenIds.insert(itemId).inserted { continue }
+            } else {
+                let emptyKey = "\(hitHost):\(hit.harness):\(hit.cwd):\(Int(hit.tsMs)):\(hit.snippet.prefix(40))"
+                if !seenEmpty.insert(emptyKey).inserted { continue }
+                itemId = "tr:\(hitHost):\(hit.harness):anon:\(out.count)"
+                seenIds.insert(itemId)
+            }
 
-            let puck = !hit.cwd.isEmpty ? allPuckByPath[hit.cwd] : nil
-            let tree = !hit.cwd.isEmpty ? allTrees.byPath[hit.cwd] : nil
-            let repo = repoOf(ws: hit.cwd, fallbackRepo: nil, puckByPath: allPuckByPath, treeByPath: allTrees.byPath)
+            let hostPathKey = "\(hitHost)|\(hit.cwd)"
+            let puck = !hit.cwd.isEmpty ? puckByHostPath[hostPathKey] : nil
+            let tree = !hit.cwd.isEmpty ? treeByHostPath[hostPathKey] : nil
+            let repo = nonEmpty(puck?["repo"] as? String) ?? nonEmpty(tree?["project"] as? String) ?? ""
             if let scope = projectScope {
                 if hit.cwd.isEmpty || !scope.includesWorkspace(path: hit.cwd, repo: repo) { continue }
             }
@@ -755,7 +782,7 @@ enum PaletteBuilder {
             }
 
             out.append(PaletteItem(
-                id: "tr:\(hit.host):\(hit.harness):\(hit.sessionId.isEmpty ? String(out.count) : hit.sessionId)",
+                id: itemId,
                 kind: .transcript,
                 group: "transcript",
                 title: wsDisplay,

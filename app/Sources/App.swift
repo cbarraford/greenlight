@@ -1333,7 +1333,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     }
 
     private func runTranscriptSearch(query: String, gen: Int) {
-        guard gen == transcriptSearchGen, palettePanel?.isVisible == true else { return }
+        guard gen == transcriptSearchGen else { return }
+        guard palettePanel?.isVisible == true else {
+            paletteModel.transcriptSearching = false
+            return
+        }
         let targetHosts: [String] = isLocalHost(host) ? ["local"] : [host, "local"]
         var remaining = targetHosts.count
         var mergedHits: [PaletteTranscriptHit] = []
@@ -1357,16 +1361,21 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                     }
                 }
                 remaining -= 1
-                guard remaining == 0 else { return }
-                self.transcriptSearchProcs.removeAll()
-                guard self.palettePanel?.isVisible == true else { return }
-                mergedHits.sort { a, b in
+                if remaining == 0 {
+                    self.transcriptSearchProcs.removeAll()
+                }
+                guard self.palettePanel?.isVisible == true else {
+                    self.paletteModel.transcriptSearching = false
+                    return
+                }
+                // Publish progressively as each host completes so a slow/offline remote host never blocks local hits.
+                let sortedHits = mergedHits.sorted { a, b in
                     if query.isEmpty { return a.tsMs > b.tsMs }
                     if a.score != b.score { return a.score > b.score }
                     return a.tsMs > b.tsMs
                 }
                 self.paletteModel.transcriptItems = PaletteBuilder.buildTranscriptItems(
-                    hits: mergedHits,
+                    hits: sortedHits,
                     pucks: self.greenlight.pucks,
                     treesObj: self.lastTreesObj,
                     primaryHost: host,
@@ -1376,8 +1385,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                     configuredProjects: self.paletteConfiguredProjects
                 )
                 self.paletteModel.transcriptPending = totalPending
-                self.paletteModel.transcriptSearching = false
-                if totalPending > 0, Date().timeIntervalSince(self.transcriptIndexLastKick) > 60 {
+                self.paletteModel.transcriptSearching = remaining > 0
+                if remaining == 0, totalPending > 0, Date().timeIntervalSince(self.transcriptIndexLastKick) > 60 {
                     self.transcriptIndexLastKick = Date()
                     for ph in pendingHosts {
                         ssh("\(pyCmd(on: ph))/transcript_search.py index --budget 8 >/dev/null 2>&1", on: ph)
@@ -1472,9 +1481,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             if let bin { raw["bin"] = bin }
             if let home { raw["home"] = home }
             let normHost = isLocalHost(runHost) ? "local" : runHost
-            if wsHostByPath[path] == nil { cachedWsHostByPath[path] = normHost }
             var clean = resumeOf(raw)
-            clean["_runHost"] = normHost
+            if !clean.isEmpty {
+                if wsHostByPath[path] == nil { cachedWsHostByPath[path] = normHost }
+                clean["_runHost"] = normHost
+            }
             toWorkspaceHere(path, resume: clean)
         case let .copyText(text, label):
             NSPasteboard.general.clearContents()

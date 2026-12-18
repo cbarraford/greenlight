@@ -507,14 +507,52 @@ func runPaletteOfflineUnitTests(check: (String, Bool) -> Void) {
     let localWinsTopHit = trModel.topHit?.item.id == "ws:/w/acme/fix-login"
         && trModel.ranked.contains { $0.item.kind == .transcript }
 
-    // Transcripts scope isolates transcript hits and never falls back to DWIM
+    // Transcripts scope isolates transcript hits and never falls back to DWIM; query change clears stale hits & resets selection
     searchCalls.removeAll()
     trModel.scope = .transcript
+    trModel.transcriptItems = trAllItems
+    trModel.selectedIndex = 2
+    trModel.query = "fresh-query"
+    let staleClearedOnQueryChange = trModel.transcriptItems.isEmpty && trModel.ranked.isEmpty && trModel.selectedIndex == 0
     trModel.query = ""
     let recentTriggered = searchCalls.contains { $0.0 == "" && $0.1 == .transcript }
     trModel.transcriptItems = []
     trModel.query = "nonexistent-transcript-phrase"
     let noDwimInTranscriptScope = !trModel.canRunDWIM && trModel.ranked.isEmpty
-    check("palette transcripts: model triggers async search, merges in All, isolates in Transcripts scope, and disables DWIM in Transcripts",
-          triggeredAllSearch && promotedInAll && cmdEnterResumed && localWinsTopHit && recentTriggered && noDwimInTranscriptScope)
+    check("palette transcripts: model triggers async search, clears stale hits/selection on change, merges in All, isolates in Transcripts, and disables DWIM",
+          triggeredAllSearch && promotedInAll && cmdEnterResumed && localWinsTopHit
+          && staleClearedOnQueryChange && recentTriggered && noDwimInTranscriptScope)
+
+    // Dual-host path collision: a local transcript hit at /w/auth/auth-fix must NOT attach devbox's puck/Center page or route to devbox,
+    // and duplicate (host, harness, sessionId) hits with differing cwds deduplicate to unique SwiftUI ForEach IDs.
+    let collisionHits: [PaletteTranscriptHit] = [
+        PaletteTranscriptHit(
+            harness: "claude", sessionId: "same-sid-1", cwd: "/w/auth/auth-fix", workspace: "auth-fix",
+            exists: true, title: "", role: "user", snippet: "local copy", excerpt: "local copy",
+            tsMs: 1797500000000.0, matchCount: 1, score: 5.0, bin: nil, home: nil, host: "local"
+        ),
+        PaletteTranscriptHit(
+            harness: "claude", sessionId: "same-sid-1", cwd: "/w/other/subdir", workspace: "subdir",
+            exists: true, title: "", role: "user", snippet: "dup sid different cwd", excerpt: "dup sid",
+            tsMs: 1797499000000.0, matchCount: 1, score: 4.0, bin: nil, home: nil, host: "local"
+        ),
+    ]
+    let collisionItems = PaletteBuilder.buildTranscriptItems(
+        hits: collisionHits,
+        pucks: multiPucks,
+        treesObj: multiTrees,
+        primaryHost: "devbox",
+        localHostLabel: "Studio Mac",
+        selectedProjects: nil,
+        savedProjects: builtProjList,
+        configuredProjects: cfgProjs
+    )
+    let collisionTargetIsLocalResume: Bool = {
+        guard let first = collisionItems.first, case let .resumeSession(_, _, _, _, _, h) = first.target else { return false }
+        return h == "local"
+    }()
+    check("palette transcripts: dual-host path collision respects hit.host and deduplicates identical sessionIds across cwds",
+          collisionItems.count == 1
+          && collisionItems.first?.centerName == nil
+          && collisionTargetIsLocalResume)
 }

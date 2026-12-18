@@ -24,6 +24,7 @@ import re
 import sqlite3
 import sys
 import time
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -35,12 +36,14 @@ import diag  # noqa: E402
 import harness  # noqa: E402
 import subscriptions  # noqa: E402
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 DEFAULT_DAYS = 30
 DEFAULT_LIMIT = 25
 MAX_LIMIT = 100
 DEFAULT_SEARCH_BUDGET = 1.2
 MAX_INITIAL_BYTES = 2 << 20  # 2 MiB tail cap for giant unindexed JSONL files
+MAX_GEMINI_BYTES = 32 << 20  # 32 MiB ceiling for monolithic Gemini JSON sessions
+MAX_HEAD_LINE_BYTES = 4 << 20  # 4 MiB ceiling when probing line 1 metadata
 MAX_ENTRY_CHARS = 4000
 MAX_ENTRIES_PER_SESSION = 2000
 SNIPPET_RADIUS = 64
@@ -52,7 +55,7 @@ _CLAUDE_CMD_RE = re.compile(r"<command-name>(.*?)</command-name>")
 _CLAUDE_ARGS_RE = re.compile(r"<command-args>(.*?)</command-args>", re.S)
 _SPACE_RE = re.compile(r"[ \t\r\f\v]+")
 _BLANK_LINES_RE = re.compile(r"\n{3,}")
-_WORD_RE = re.compile(r"[A-Za-z0-9_]+")
+_WORD_RE = re.compile(r"[^\W_]+(?:_+[^\W_]+)*", re.UNICODE)
 _QUOTED_RE = re.compile(r'"([^"]+)"')
 _AGY_ARG_KEYS = (
     "CommandLine", "Path", "AbsolutePath", "FilePath", "TargetFile", "Query", "Pattern", "Url", "Prompt",
@@ -103,12 +106,12 @@ def _clean_text(text: str, cap: int = MAX_ENTRY_CHARS) -> str:
     return s[:cap]
 
 
-def _head_hash(path: Path) -> str:
+def _head_hash(path: Path) -> str | None:
     try:
         with path.open("rb") as fh:
             head = fh.readline(4096)
     except OSError:
-        return ""
+        return None
     return hashlib.sha256(head).hexdigest()[:16]
 
 
@@ -153,6 +156,7 @@ def _init_schema(conn: sqlite3.Connection) -> None:
             text TEXT NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_entries_source ON entries(source_id);
+        CREATE INDEX IF NOT EXISTS idx_entries_source_seq ON entries(source_id, seq DESC);
         CREATE VIRTUAL TABLE IF NOT EXISTS entries_fts USING fts5(
             text,
             content='entries',
@@ -179,37 +183,54 @@ def _unlink_db_files(db_path: Path) -> None:
             Path(f"{db_path}{suffix}").unlink(missing_ok=True)
 
 
+def _chmod_db_files(db_path: Path) -> None:
+    for suffix in ("", "-wal", "-shm"):
+        p = Path(f"{db_path}{suffix}")
+        if p.exists():
+            with contextlib.suppress(OSError):
+                os.chmod(p, 0o600)
+
+
+def _is_corruption_error(exc: sqlite3.DatabaseError) -> bool:
+    msg = str(exc).lower()
+    if "locked" in msg or "busy" in msg:
+        return False
+    if not isinstance(exc, sqlite3.OperationalError):
+        return True
+    return any(tok in msg for tok in ("malformed", "not a database", "corrupt", "file is encrypted"))
+
+
 def open_db(db_path: Path | None = None) -> sqlite3.Connection:
     target = db_path or index_path()
-    target.parent.mkdir(parents=True, exist_ok=True)
+    target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with contextlib.suppress(OSError):
+        os.chmod(target.parent, 0o700)
     for attempt in range(2):
         conn: sqlite3.Connection | None = None
         try:
             conn = sqlite3.connect(str(target), timeout=5.0)
             conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA busy_timeout=5000")
             conn.execute("PRAGMA synchronous=NORMAL")
-            conn.execute("PRAGMA busy_timeout=2000")
-            ver_row = conn.execute(
-                "SELECT value FROM meta WHERE key='schema_version'"
-            ).fetchone() if conn.execute(
+            has_meta = conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'"
-            ).fetchone() else None
+            ).fetchone()
+            ver_row = conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone() if has_meta else None
             if ver_row is None or ver_row[0] != str(SCHEMA_VERSION):
                 if ver_row is not None:
                     conn.close()
                     _unlink_db_files(target)
                     continue
+                conn.execute("PRAGMA journal_mode=WAL")
                 _init_schema(conn)
                 conn.commit()
-            with contextlib.suppress(OSError):
-                os.chmod(target, 0o600)
+            _chmod_db_files(target)
             return conn
-        except sqlite3.DatabaseError:
+        except sqlite3.DatabaseError as exc:
             if conn is not None:
                 with contextlib.suppress(sqlite3.Error):
                     conn.close()
-            if attempt == 0:
+            if attempt == 0 and _is_corruption_error(exc):
                 _unlink_db_files(target)
                 continue
             raise
@@ -378,13 +399,13 @@ _OPENCODE_SESSION_SQL = {
 }
 
 
-def _discover_opencode(cutoff: float) -> list[DiscoveredSource]:
+def _discover_opencode(cutoff: float) -> tuple[list[DiscoveredSource], bool]:
     xdg = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local/share")
     root = Path(os.environ.get("OPENCODE_DATA_HOME") or Path(xdg) / "opencode")
     db_path = root / "opencode.db"
     try:
         if not db_path.is_file():
-            return []
+            return [], True
         db = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=2)
         try:
             cols = {r[1] for r in db.execute("pragma table_info(session)").fetchall()}
@@ -392,7 +413,7 @@ def _discover_opencode(cutoff: float) -> list[DiscoveredSource]:
         finally:
             db.close()
     except (OSError, sqlite3.Error, ValueError):
-        return []
+        return [], False
     out: list[DiscoveredSource] = []
     resolved = str(db_path.resolve())
     for sid_raw, directory, title, updated in rows:
@@ -407,7 +428,7 @@ def _discover_opencode(cutoff: float) -> list[DiscoveredSource]:
             cwd=_norm_cwd(directory), title=str(title or "").strip()[:160], login_home="",
             mtime_ns=ts_ms * 1_000_000, size=ts_ms, db_path=db_path,
         ))
-    return out
+    return out, True
 
 
 def _discover_gemini(cutoff: float) -> list[DiscoveredSource]:
@@ -485,29 +506,42 @@ def _discover_pi(cutoff: float) -> list[DiscoveredSource]:
     return out
 
 
-def discover_sources(days: int = DEFAULT_DAYS, harness_filter: str | None = None) -> list[DiscoveredSource]:
+def _discover_sources_with_status(
+    days: int = DEFAULT_DAYS, harness_filter: str | None = None
+) -> tuple[list[DiscoveredSource], set[str]]:
     cutoff = time.time() - max(1, days) * 86400
     scanners = (
         ("claude", _discover_claude),
         ("codex", _discover_codex),
         ("agy", _discover_agy),
-        ("opencode", _discover_opencode),
         ("gemini", _discover_gemini),
         ("pi", _discover_pi),
     )
     out: list[DiscoveredSource] = []
+    failed: set[str] = set()
     for name, fn in scanners:
         if harness_filter and harness_filter != name:
             continue
         out.extend(fn(cutoff))
+    if not harness_filter or harness_filter == "opencode":
+        oc_sources, oc_ok = _discover_opencode(cutoff)
+        if oc_ok:
+            out.extend(oc_sources)
+        else:
+            failed.add("opencode")
     out.sort(key=lambda s: s.mtime_ns, reverse=True)
-    return out
+    return out, failed
+
+
+def discover_sources(days: int = DEFAULT_DAYS, harness_filter: str | None = None) -> list[DiscoveredSource]:
+    sources, _ = _discover_sources_with_status(days=days, harness_filter=harness_filter)
+    return sources
 
 
 # ---------- transcript parsers (byte-offset incremental) ----------
 
 
-def _read_jsonl_lines(path: Path, offset: int) -> tuple[list[bytes], int]:
+def _read_jsonl_lines(path: Path, offset: int) -> tuple[list[bytes], int] | None:
     """Read complete JSONL lines from `offset`. On first read of giant files, tail the last MAX_INITIAL_BYTES."""
     lines: list[bytes] = []
     try:
@@ -524,7 +558,7 @@ def _read_jsonl_lines(path: Path, offset: int) -> tuple[list[bytes], int]:
                 offset += len(raw)
                 lines.append(raw)
     except OSError:
-        pass
+        return None
     return lines, offset
 
 
@@ -541,7 +575,8 @@ def _probe_line_meta(raw: bytes, harness_name: str) -> tuple[str, str, bool]:
         p = d.get("payload")
         if isinstance(p, dict):
             cwd = _norm_cwd(p.get("cwd"))
-            return cwd, _valid_sid(p.get("id") or p.get("session_id")), bool(cwd)
+            sid = _valid_sid(p.get("id") or p.get("session_id")) if d.get("type") == "session_meta" else ""
+            return cwd, sid, bool(cwd)
     elif harness_name == "claude":
         cwd, sid = _norm_cwd(d.get("cwd")), _valid_sid(d.get("sessionId"))
         return cwd, sid, bool(cwd and sid)
@@ -556,9 +591,14 @@ def _probe_head_meta(path: Path, harness_name: str) -> tuple[str, str]:
     try:
         with path.open("rb") as fh:
             for _ in range(30):
-                raw = fh.readline(65536)
+                raw = fh.readline(MAX_HEAD_LINE_BYTES)
                 if not raw:
                     break
+                if not raw.endswith(b"\n"):
+                    while chunk := fh.readline(65536):
+                        if chunk.endswith(b"\n"):
+                            break
+                    continue
                 lcwd, lsid, done = _probe_line_meta(raw, harness_name)
                 cwd = cwd or lcwd
                 sid = sid or lsid
@@ -576,7 +616,7 @@ def _claude_block_entry(b: dict[str, Any], role: str, ts: int) -> tuple[str, int
         if cmd := _CLAUDE_CMD_RE.search(t):
             args_m = _CLAUDE_ARGS_RE.search(t)
             t = cmd.group(1) + (" " + args_m.group(1) if args_m else "")
-        elif t.lstrip().startswith("<"):
+        elif role == "user" and t.lstrip().startswith("<"):
             return None
         cleaned = _clean_text(t)
         return (role, ts, cleaned) if cleaned else None
@@ -622,9 +662,11 @@ def _codex_payload_entries(p: dict[str, Any], ts: int) -> list[tuple[str, int, s
     entries: list[tuple[str, int, str]] = []
     if ptype == "message" and p.get("role") in ("user", "assistant"):
         role = str(p["role"])
-        for b in p.get("content") or []:
+        raw_ct = p.get("content")
+        blocks = [{"text": raw_ct}] if isinstance(raw_ct, str) else (raw_ct if isinstance(raw_ct, list) else [])
+        for b in blocks:
             t = str(b.get("text") or "") if isinstance(b, dict) else ""
-            if t.strip() and not t.lstrip().startswith("<") and (cleaned := _clean_text(t)):
+            if t.strip() and (role != "user" or not t.lstrip().startswith("<")) and (cleaned := _clean_text(t)):
                 entries.append((role, ts, cleaned))
     elif ptype in ("user_message", "agent_message"):
         t = str(p.get("message") or "")
@@ -649,7 +691,7 @@ def _parse_codex_line(raw: bytes) -> tuple[str, str, list[tuple[str, int, str]]]
     if not isinstance(p, dict):
         return "", "", []
     cwd = _norm_cwd(p.get("cwd"))
-    sid = _valid_sid(p.get("id") or p.get("session_id"))
+    sid = _valid_sid(p.get("id") or p.get("session_id")) if d.get("type") == "session_meta" else ""
     ts = agent_sessions._parse_ts_ms(d.get("timestamp") or p.get("timestamp")) or 0
     return cwd, sid, _codex_payload_entries(p, ts)
 
@@ -673,7 +715,8 @@ def _parse_agy_line(raw: bytes) -> tuple[str, str, list[tuple[str, int, str]]]:
     elif kind == "PLANNER_RESPONSE":
         if cleaned := _clean_text(str(d.get("content") or "")):
             entries.append(("assistant", ts, cleaned))
-        for tc in d.get("tool_calls") or []:
+        tcs = d.get("tool_calls")
+        for tc in tcs if isinstance(tcs, list) else ():
             if not isinstance(tc, dict):
                 continue
             raw_args = tc.get("args")
@@ -715,44 +758,55 @@ def _parse_pi_line(raw: bytes) -> tuple[str, str, list[tuple[str, int, str]]]:
     return "", "", entries
 
 
-def _parse_jsonl_source(src: DiscoveredSource, offset: int) -> tuple[str, str, list[tuple[str, int, str]], int]:
+_JSONL_PARSERS = {
+    "claude": _parse_claude_line,
+    "codex": _parse_codex_line,
+    "agy": _parse_agy_line,
+    "pi": _parse_pi_line,
+}
+
+
+def _parse_jsonl_source(src: DiscoveredSource, offset: int) -> tuple[str, str, list[tuple[str, int, str]], int] | None:
     assert src.path is not None
-    cwd, sid = src.cwd, src.session_id
-    if offset == 0 and (not cwd or not sid) and src.harness in ("claude", "codex", "pi"):
+    cwd = src.cwd
+    header_sid = ""
+    if offset == 0 and src.harness in ("claude", "codex", "pi"):
         h_cwd, h_sid = _probe_head_meta(src.path, src.harness)
         cwd = cwd or h_cwd
-        sid = sid or h_sid
-    lines, new_offset = _read_jsonl_lines(src.path, offset)
-    parser = {
-        "claude": _parse_claude_line,
-        "codex": _parse_codex_line,
-        "agy": _parse_agy_line,
-        "pi": _parse_pi_line,
-    }[src.harness]
+        header_sid = h_sid
+    read_res = _read_jsonl_lines(src.path, offset)
+    if read_res is None:
+        return None
+    lines, new_offset = read_res
+    parser = _JSONL_PARSERS[src.harness]
     entries: list[tuple[str, int, str]] = []
     for raw in lines:
         l_cwd, l_sid, l_entries = parser(raw)
         if not cwd and l_cwd:
             cwd = l_cwd
-        if not sid and l_sid:
-            sid = l_sid
+        if not header_sid and l_sid:
+            header_sid = l_sid
         entries.extend(l_entries)
+    sid = header_sid or src.session_id
     return cwd, sid, entries, new_offset
 
 
-def _parse_gemini_source(src: DiscoveredSource) -> tuple[str, str, list[tuple[str, int, str]]]:
+def _parse_gemini_source(src: DiscoveredSource) -> tuple[str, str, list[tuple[str, int, str]]] | None:
     assert src.path is not None
+    if src.size > MAX_GEMINI_BYTES:
+        return src.cwd, src.session_id, []
     try:
-        raw = src.path.read_bytes()[:MAX_INITIAL_BYTES]
+        raw = src.path.read_bytes()
         d = json.loads(raw.decode("utf-8", "replace"))
     except (OSError, ValueError):
-        return src.cwd, src.session_id, []
+        return None
     if not isinstance(d, dict):
         return src.cwd, src.session_id, []
     sid = _valid_sid(d.get("sessionId")) or src.session_id
     cwd = src.cwd or _norm_cwd(d.get("cwd"))
     entries: list[tuple[str, int, str]] = []
-    for msg in d.get("messages") or []:
+    msgs = d.get("messages")
+    for msg in msgs if isinstance(msgs, list) else ():
         if not isinstance(msg, dict):
             continue
         mtype = str(msg.get("type") or msg.get("role") or "").lower()
@@ -771,7 +825,7 @@ def _parse_gemini_source(src: DiscoveredSource) -> tuple[str, str, list[tuple[st
     return cwd, sid, entries
 
 
-def _parse_opencode_source(src: DiscoveredSource) -> list[tuple[str, int, str]]:
+def _parse_opencode_source(src: DiscoveredSource) -> list[tuple[str, int, str]] | None:
     assert src.db_path is not None
     entries: list[tuple[str, int, str]] = []
     try:
@@ -815,7 +869,7 @@ def _parse_opencode_source(src: DiscoveredSource) -> list[tuple[str, int, str]]:
         finally:
             db.close()
     except (OSError, sqlite3.Error, ValueError):
-        return []
+        return None
     return entries
 
 
@@ -833,17 +887,37 @@ def _upsert_entries(
     entries: list[tuple[str, int, str]],
     start_seq: int,
     replace: bool,
-) -> int:
+) -> None:
     if replace:
         conn.execute("DELETE FROM entries WHERE source_id = ?", (source_id,))
         start_seq = 0
-    remaining = max(0, MAX_ENTRIES_PER_SESSION - start_seq)
-    if remaining <= 0 or not entries:
-        return start_seq
-    batch = entries[-remaining:] if replace and len(entries) > remaining else entries[:remaining]
+    if not entries:
+        return
+    batch = entries[-MAX_ENTRIES_PER_SESSION:]
     rows = [(source_id, start_seq + i, role, ts, text) for i, (role, ts, text) in enumerate(batch)]
     conn.executemany("INSERT INTO entries(source_id, seq, role, ts_ms, text) VALUES (?, ?, ?, ?, ?)", rows)
-    return start_seq + len(rows)
+    if not replace:
+        total = int(conn.execute("SELECT COUNT(*) FROM entries WHERE source_id = ?", (source_id,)).fetchone()[0])
+        overflow = total - MAX_ENTRIES_PER_SESSION
+        if overflow > 0:
+            conn.execute(
+                "DELETE FROM entries WHERE id IN ("
+                "SELECT id FROM entries WHERE source_id = ? ORDER BY seq ASC LIMIT ?)",
+                (source_id, overflow),
+            )
+
+
+def _read_source_entries(
+    src: DiscoveredSource, existing: dict[str, Any] | None, append_ok: bool
+) -> tuple[str, str, list[tuple[str, int, str]], int] | None:
+    if src.harness in _JSONL_PARSERS:
+        offset = int(existing["byte_offset"]) if (append_ok and existing is not None) else 0
+        return _parse_jsonl_source(src, offset)
+    if src.harness == "gemini":
+        parsed_g = _parse_gemini_source(src)
+        return (*parsed_g, src.size) if parsed_g is not None else None
+    parsed_oc = _parse_opencode_source(src)
+    return (src.cwd, src.session_id, parsed_oc, src.size) if parsed_oc is not None else None
 
 
 def _index_one(
@@ -851,9 +925,14 @@ def _index_one(
     src: DiscoveredSource,
     existing: dict[str, Any] | None,
     now_s: int,
-) -> None:
-    is_jsonl = src.harness in ("claude", "codex", "agy", "pi")
-    hhash = _head_hash(src.path) if (is_jsonl and src.path) else ""
+) -> bool:
+    is_jsonl = src.harness in _JSONL_PARSERS
+    hhash = ""
+    if is_jsonl and src.path:
+        h = _head_hash(src.path)
+        if h is None:
+            return False
+        hhash = h
     append_ok = (
         is_jsonl
         and existing is not None
@@ -861,27 +940,16 @@ def _index_one(
         and hhash != ""
         and 0 < existing["byte_offset"] <= src.size
     )
-    offset = int(existing["byte_offset"]) if (append_ok and existing is not None) else 0
-
-    if is_jsonl:
-        cwd, sid, entries, new_offset = _parse_jsonl_source(src, offset)
-    elif src.harness == "gemini":
-        cwd, sid, entries = _parse_gemini_source(src)
-        new_offset = src.size
-    else:
-        cwd, sid = src.cwd, src.session_id
-        entries = _parse_opencode_source(src)
-        new_offset = src.size
+    parsed = _read_source_entries(src, existing, append_ok)
+    if parsed is None:
+        return False
+    cwd, sid, entries, new_offset = parsed
 
     if not cwd and existing:
         cwd = str(existing["cwd"] or "")
-    if not sid and existing:
-        sid = str(existing["session_id"] or "")
-    last_ts = max((ts for _, ts, _ in entries), default=0)
-    if existing and not last_ts:
-        last_ts = int(existing["last_ts_ms"] or 0)
-    if not last_ts:
-        last_ts = src.mtime_ns // 1_000_000
+    if existing and (not sid or (append_ok and existing.get("session_id"))):
+        sid = str(existing["session_id"] or sid)
+    last_ts = max((ts for _, ts, _ in entries), default=0) or (int(existing["last_ts_ms"] or 0) if existing else 0) or (src.mtime_ns // 1_000_000)
 
     if existing is None:
         cur = conn.execute(
@@ -891,8 +959,7 @@ def _index_one(
             (src.source_key, src.harness, sid, cwd, src.title, src.login_home,
              src.mtime_ns, src.size, new_offset, hhash, last_ts, now_s),
         )
-        source_id = int(cur.lastrowid or 0)
-        start_seq = 0
+        source_id, start_seq = int(cur.lastrowid or 0), 0
     else:
         source_id = int(existing["id"])
         conn.execute(
@@ -902,17 +969,15 @@ def _index_one(
             (sid, cwd, src.title or existing["title"], src.login_home,
              src.mtime_ns, src.size, new_offset, hhash, last_ts, now_s, source_id),
         )
-        if append_ok:
-            row = conn.execute("SELECT COALESCE(MAX(seq), -1) + 1 FROM entries WHERE source_id=?", (source_id,)).fetchone()
-            start_seq = int(row[0]) if row else 0
-        else:
-            start_seq = 0
+        row = conn.execute("SELECT COALESCE(MAX(seq), -1) + 1 FROM entries WHERE source_id=?", (source_id,)).fetchone() if append_ok else None
+        start_seq = int(row[0]) if row else 0
 
     _upsert_entries(conn, source_id, entries, start_seq, replace=not append_ok)
+    return True
 
 
-def _should_skip_sync(conn: sqlite3.Connection, sync_ttl: float) -> tuple[bool, int]:
-    if sync_ttl <= 0:
+def _should_skip_sync(conn: sqlite3.Connection, sync_ttl: float, harness_filter: str | None, days: int) -> tuple[bool, int]:
+    if sync_ttl <= 0 or harness_filter is not None or days < DEFAULT_DAYS:
         return False, 0
     rows = dict(conn.execute("SELECT key, value FROM meta WHERE key IN ('last_sync_at', 'last_pending')").fetchall())
     if "last_sync_at" not in rows:
@@ -925,6 +990,43 @@ def _should_skip_sync(conn: sqlite3.Connection, sync_ttl: float) -> tuple[bool, 
     return (time.time() - last_at) < sync_ttl, last_pending
 
 
+def _sync_meta_updates(conn: sqlite3.Connection, discovered: list[DiscoveredSource], existing_rows: dict[str, dict[str, Any]]) -> bool:
+    changed = False
+    for src in discovered:
+        ex = existing_rows.get(src.source_key)
+        if ex is None or ex["mtime_ns"] != src.mtime_ns or ex["size"] != src.size:
+            continue
+        new_cwd = src.cwd or str(ex["cwd"] or "")
+        new_title = src.title or str(ex["title"] or "")
+        if new_cwd != ex["cwd"] or new_title != ex["title"] or src.login_home != ex["login_home"]:
+            conn.execute(
+                "UPDATE sources SET cwd=?, title=?, login_home=? WHERE id=?",
+                (new_cwd, new_title, src.login_home, int(ex["id"])),
+            )
+            changed = True
+    return changed
+
+
+def _prune_stale_sources(
+    conn: sqlite3.Connection,
+    existing_rows: dict[str, dict[str, Any]],
+    discovered_keys: set[str],
+    harness_filter: str | None,
+    failed_harnesses: set[str],
+    days: int,
+) -> int:
+    pruned = 0
+    for sk, row in existing_rows.items():
+        h = str(row["harness"])
+        if (harness_filter and h != harness_filter) or h in failed_harnesses or sk in discovered_keys:
+            continue
+        if days < DEFAULT_DAYS and not sk.startswith("opencode:") and os.path.isfile(sk):
+            continue
+        _delete_source(conn, int(row["id"]))
+        pruned += 1
+    return pruned
+
+
 def sync_index(
     conn: sqlite3.Connection,
     days: int = DEFAULT_DAYS,
@@ -932,28 +1034,23 @@ def sync_index(
     budget_secs: float | None = DEFAULT_SEARCH_BUDGET,
     sync_ttl: float = 0.0,
 ) -> dict[str, int]:
-    skip, last_pending = _should_skip_sync(conn, sync_ttl)
+    skip, last_pending = _should_skip_sync(conn, sync_ttl, harness_filter, days)
     if skip:
         total = int(conn.execute("SELECT COUNT(*) FROM sources").fetchone()[0])
         return {"indexed": 0, "pending": last_pending, "pruned": 0, "total_sources": total}
-    discovered = discover_sources(days=days, harness_filter=harness_filter)
+    discovered, failed_harnesses = _discover_sources_with_status(days=days, harness_filter=harness_filter)
     deadline = (time.monotonic() + budget_secs) if budget_secs is not None else None
     existing_rows = {
         row["source_key"]: dict(row)
         for row in conn.execute(
-            "SELECT id, source_key, harness, session_id, cwd, title, mtime_ns, size, byte_offset, first_line_hash, last_ts_ms FROM sources"
+            "SELECT id, source_key, harness, session_id, cwd, title, login_home, mtime_ns, size, byte_offset, first_line_hash, last_ts_ms FROM sources"
         ).fetchall()
     }
     discovered_keys = {s.source_key for s in discovered}
-
-    # Prune stale/deleted sources when running a full-harness discovery.
-    pruned = 0
-    for sk, row in existing_rows.items():
-        if harness_filter and row["harness"] != harness_filter:
-            continue
-        if sk not in discovered_keys:
-            _delete_source(conn, int(row["id"]))
-            pruned += 1
+    pruned = _prune_stale_sources(conn, existing_rows, discovered_keys, harness_filter, failed_harnesses, days)
+    meta_changed = _sync_meta_updates(conn, discovered, existing_rows)
+    if pruned or meta_changed:
+        conn.commit()
 
     dirty = [
         s for s in discovered
@@ -966,12 +1063,14 @@ def sync_index(
     for src in dirty:
         if indexed > 0 and deadline is not None and time.monotonic() >= deadline:
             break
-        _index_one(conn, src, existing_rows.get(src.source_key), now_s)
-        indexed += 1
+        if _index_one(conn, src, existing_rows.get(src.source_key), now_s):
+            conn.commit()
+            indexed += 1
     pending = max(0, len(dirty) - indexed)
-    conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('last_sync_at', ?)", (f"{time.time():.3f}",))
-    conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('last_pending', ?)", (str(pending),))
-    conn.commit()
+    if harness_filter is None and days >= DEFAULT_DAYS:
+        conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('last_sync_at', ?)", (f"{time.time():.3f}",))
+        conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('last_pending', ?)", (str(pending),))
+        conn.commit()
     return {
         "indexed": indexed,
         "pending": pending,
@@ -999,13 +1098,17 @@ def build_fts_query(raw: str) -> tuple[str, list[str]]:
         return " "
 
     remainder = _QUOTED_RE.sub(_collect_quoted, text) if text.count('"') >= 2 else text
-    tokens = _WORD_RE.findall(remainder)
-    for idx, tok in enumerate(tokens[:16]):
+    tokens = _WORD_RE.findall(remainder)[:16]
+    for idx, tok in enumerate(tokens):
         low = tok.lower()
         terms.append(low)
         use_prefix = len(tok) >= 2 and (idx == len(tokens) - 1 or len(tok) >= 3)
         parts.append(f'"{tok}"*' if use_prefix else f'"{tok}"')
     return " ".join(parts), terms
+
+
+def _fold_diacritics(s: str) -> str:
+    return "".join(ch for ch in unicodedata.normalize("NFD", s) if unicodedata.category(ch) != "Mn").lower()
 
 
 def _find_match_span(text: str, terms: list[str]) -> tuple[int, int]:
@@ -1019,7 +1122,26 @@ def _find_match_span(text: str, terms: list[str]) -> tuple[int, int]:
         if pos >= 0 and (best_pos < 0 or pos < best_pos):
             best_pos = pos
             best_len = len(term)
-    return best_pos, best_len
+    if best_pos >= 0:
+        return best_pos, best_len
+    folded_chars: list[str] = []
+    orig_idx: list[int] = []
+    for i, ch in enumerate(text):
+        fch = _fold_diacritics(ch)
+        for c in fch:
+            folded_chars.append(c)
+            orig_idx.append(i)
+    folded = "".join(folded_chars)
+    for term in terms:
+        ft = _fold_diacritics(term)
+        if not ft:
+            continue
+        pos = folded.find(ft)
+        if pos >= 0:
+            start = orig_idx[pos]
+            end = orig_idx[min(pos + len(ft) - 1, len(orig_idx) - 1)] + 1
+            return start, end - start
+    return -1, 0
 
 
 def _make_window(text: str, pos: int, match_len: int, radius: int, single_line: bool) -> str:
@@ -1076,12 +1198,31 @@ def _format_hit(
     return hit
 
 
-def _harness_bins() -> dict[str, str]:
+def _harness_bins(harnesses: set[str] | None = None) -> dict[str, str]:
     out: dict[str, str] = {}
-    for h in KNOWN_HARNESSES:
+    for h in (harnesses if harnesses is not None else KNOWN_HARNESSES):
         if b := agent_sessions.harness_bin(h):
             out[h] = b
     return out
+
+
+def _safe_sync(
+    conn: sqlite3.Connection,
+    *,
+    days: int,
+    harness_filter: str | None,
+    budget_secs: float | None,
+    sync_ttl: float,
+) -> dict[str, int]:
+    try:
+        return sync_index(conn, days=days, harness_filter=harness_filter, budget_secs=budget_secs, sync_ttl=sync_ttl)
+    except sqlite3.OperationalError:
+        with contextlib.suppress(sqlite3.Error):
+            conn.rollback()
+        total = 0
+        with contextlib.suppress(sqlite3.Error):
+            total = int(conn.execute("SELECT COUNT(*) FROM sources").fetchone()[0])
+        return {"indexed": 0, "pending": 0, "pruned": 0, "total_sources": total}
 
 
 def search(
@@ -1100,7 +1241,7 @@ def search(
     conn = open_db(db_path)
     try:
         stats = (
-            sync_index(conn, days=days, harness_filter=harness_filter, budget_secs=budget_secs, sync_ttl=sync_ttl)
+            _safe_sync(conn, days=days, harness_filter=harness_filter, budget_secs=budget_secs, sync_ttl=sync_ttl)
             if sync
             else {"indexed": 0, "pending": 0, "pruned": 0, "total_sources": 0}
         )
@@ -1144,7 +1285,7 @@ def search(
                 grouped[key] = (score, row, cnt + 1) if score > best_score else (best_score, best_row, cnt + 1)
 
         ranked = sorted(grouped.values(), key=lambda x: (x[0], int(x[1]["mtime_ns"])), reverse=True)[:limit]
-        bins = _harness_bins()
+        bins = _harness_bins({str(row["harness"]) for _, row, _ in ranked})
         hits = [_format_hit(row, terms, cnt, sc, bins) for sc, row, cnt in ranked]
         return {"query": query, "hits": hits, **stats}
     finally:
@@ -1165,34 +1306,43 @@ def recent_sessions(
     conn = open_db(db_path)
     try:
         stats = (
-            sync_index(conn, days=days, harness_filter=harness_filter, budget_secs=budget_secs, sync_ttl=sync_ttl)
+            _safe_sync(conn, days=days, harness_filter=harness_filter, budget_secs=budget_secs, sync_ttl=sync_ttl)
             if sync
             else {"indexed": 0, "pending": 0, "pruned": 0, "total_sources": 0}
         )
         cutoff_ns = int((time.time() - max(1, days) * 86400) * 1_000_000_000)
         sql = (
             "SELECT s.id, s.harness, s.session_id, s.cwd, s.title, s.login_home, s.mtime_ns, s.last_ts_ms,"
-            " (SELECT e.text FROM entries e WHERE e.source_id = s.id AND e.role IN ('user', 'assistant')"
-            "  ORDER BY e.seq DESC LIMIT 1) AS text,"
-            " (SELECT e.role FROM entries e WHERE e.source_id = s.id AND e.role IN ('user', 'assistant')"
-            "  ORDER BY e.seq DESC LIMIT 1) AS role,"
-            " (SELECT e.ts_ms FROM entries e WHERE e.source_id = s.id AND e.role IN ('user', 'assistant')"
-            "  ORDER BY e.seq DESC LIMIT 1) AS ts_ms"
-            " FROM sources s WHERE s.mtime_ns >= ?"
+            " e.text AS text, e.role AS role, e.ts_ms AS ts_ms"
+            " FROM sources s"
+            " LEFT JOIN entries e ON e.id = ("
+            "   SELECT e2.id FROM entries e2"
+            "   WHERE e2.source_id = s.id AND e2.role IN ('user', 'assistant')"
+            "   ORDER BY e2.seq DESC LIMIT 1"
+            " )"
+            " WHERE s.mtime_ns >= ?"
+            " AND (s.title != '' OR e.id IS NOT NULL)"
         )
         params: list[Any] = [cutoff_ns]
         if harness_filter:
             sql += " AND s.harness = ?"
             params.append(harness_filter)
         sql += " ORDER BY s.mtime_ns DESC LIMIT ?"
-        params.append(limit)
+        params.append(min(MAX_LIMIT * 2, limit * 2))
         rows = conn.execute(sql, params).fetchall()
-        bins = _harness_bins()
-        hits = [
-            _format_hit(row, [], 0, float(row["mtime_ns"]) / 1e18, bins)
-            for row in rows
-            if row["text"] or row["title"]
-        ]
+        deduped: list[sqlite3.Row] = []
+        seen: set[tuple[str, str]] = set()
+        for row in rows:
+            sid = str(row["session_id"] or "")
+            key = (str(row["harness"]), sid if sid else f"src:{row['id']}")
+            if key in seen:
+                continue
+            seen.add(key)
+            deduped.append(row)
+            if len(deduped) >= limit:
+                break
+        bins = _harness_bins({str(row["harness"]) for row in deduped})
+        hits = [_format_hit(row, [], 0, 0.0, bins) for row in deduped]
         return {"query": "", "hits": hits, **stats}
     finally:
         conn.close()

@@ -534,3 +534,161 @@ def test_cli_in_process_and_edge_cases(isolated_env: dict[str, Path], capsys: py
     finally:
         c2.close()
 
+
+def test_lock_resilience_and_permissions(isolated_env: dict[str, Path], monkeypatch: pytest.MonkeyPatch) -> None:
+    ts = isolated_env["mod"]
+    ws = isolated_env["tmp"] / "ws-lock"
+    ws.mkdir()
+    _write_claude_session(isolated_env["claude"], ws, "41111111-1111-4111-8111-111111111111", [
+        {"type": "user", "cwd": str(ws), "message": {"role": "user", "content": "lock-survivor-token"}},
+    ])
+    assert len(ts.search("lock-survivor-token")["hits"]) == 1
+
+    # Verify permissions: 0o700 dir and 0o600 DB file
+    db_file = ts.index_path()
+    assert (db_file.parent.stat().st_mode & 0o777) == 0o700
+    assert (db_file.stat().st_mode & 0o777) == 0o600
+
+    # A database-is-locked OperationalError in open_db must NEVER unlink the DB
+    assert ts._is_corruption_error(sqlite3.OperationalError("database is locked")) is False
+    assert ts._is_corruption_error(sqlite3.OperationalError("database table is locked")) is False
+    assert ts._is_corruption_error(sqlite3.DatabaseError("file is not a database")) is True
+
+    # If sync_index raises OperationalError("database is locked"), search still serves indexed rows
+    def _boom(*_a: object, **_kw: object) -> dict[str, int]:
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(ts, "sync_index", _boom)
+    res = ts.search("lock-survivor-token")
+    assert len(res["hits"]) == 1
+    assert db_file.exists()
+
+
+def test_rolling_window_past_max_entries_and_partial_jsonl_line(isolated_env: dict[str, Path], monkeypatch: pytest.MonkeyPatch) -> None:
+    ts = isolated_env["mod"]
+    ws = isolated_env["tmp"] / "ws-roll"
+    ws.mkdir()
+    monkeypatch.setattr(ts, "MAX_ENTRIES_PER_SESSION", 4)
+    sid = "51111111-1111-4111-8111-111111111111"
+    f = _write_claude_session(isolated_env["claude"], ws, sid, [
+        {"type": "user", "cwd": str(ws), "message": {"role": "user", "content": f"turn-{i}-marker"}}
+        for i in range(4)
+    ])
+    assert len(ts.search("turn-0-marker")["hits"]) == 1
+
+    # Write a partial line without newline: ignored until completed
+    partial_json = json.dumps({"type": "assistant", "cwd": str(ws), "message": {"role": "assistant", "content": [{"type": "text", "text": "turn-4-newest-marker"}]}})
+    with f.open("a", encoding="utf-8") as fh:
+        fh.write(partial_json[:20])
+    assert ts.search("turn-4-newest-marker")["hits"] == []
+
+    # Complete the partial line + append turn-5: rolling window keeps newest 4, evicts oldest 2
+    with f.open("a", encoding="utf-8") as fh:
+        fh.write(partial_json[20:] + "\n")
+        fh.write(json.dumps({"type": "assistant", "cwd": str(ws), "message": {"role": "assistant", "content": [{"type": "text", "text": "turn-5-latest-marker"}]}}) + "\n")
+
+    assert len(ts.search("turn-5-latest-marker")["hits"]) == 1
+    assert len(ts.search("turn-4-newest-marker")["hits"]) == 1
+    assert ts.search("turn-0-marker")["hits"] == []
+    assert ts.search("turn-1-marker")["hits"] == []
+
+
+def test_unicode_search_large_gemini_and_pi_header_id(isolated_env: dict[str, Path], monkeypatch: pytest.MonkeyPatch) -> None:
+    ts = isolated_env["mod"]
+    tmp = isolated_env["tmp"]
+    ws = tmp / "ws-uni"
+    ws.mkdir()
+
+    # Unicode & diacritic search + snippet centering
+    _write_claude_session(isolated_env["claude"], ws, "61111111-1111-4111-8111-111111111111", [
+        {"type": "user", "cwd": str(ws), "message": {"role": "user", "content": ("padding " * 30) + "naïve café 日本語 ошибка"}},
+        {"type": "assistant", "cwd": str(ws), "message": {"role": "assistant", "content": [{"type": "text", "text": "<div>html-assistant-reply</div>"}]}},
+    ])
+    assert len(ts.search("naïve")["hits"]) == 1
+    assert len(ts.search("日本語")["hits"]) == 1
+    assert len(ts.search("ошибка")["hits"]) == 1
+    cafe = ts.search("cafe")["hits"]
+    assert len(cafe) == 1 and "café" in cafe[0]["snippet"]
+    # Assistant reply starting with '<' is preserved
+    assert len(ts.search("html-assistant-reply")["hits"]) == 1
+
+    # Large Gemini JSON > MAX_INITIAL_BYTES still parses whole JSON
+    monkeypatch.setattr(ts, "MAX_INITIAL_BYTES", 512)
+    _write_gemini_session(isolated_env["gemini"], ws, "gem-big", [
+        {"type": "user", "content": "filler " * 150},
+        {"type": "gemini", "content": "gemini-large-tail-canary"},
+    ])
+    assert len(ts.search("gemini-large-tail-canary")["hits"]) == 1
+
+    # Timestamp-prefixed Pi filename uses header session id, not filename stem
+    pi_dir = isolated_env["pi"] / "sessions" / "proj-ts"
+    pi_dir.mkdir(parents=True, exist_ok=True)
+    pi_file = pi_dir / "2026-12-17T14-00-00_wrapper.jsonl"
+    with pi_file.open("w", encoding="utf-8") as fh:
+        fh.write(json.dumps({"type": "session", "id": "pi-real-header-id", "cwd": str(ws)}) + "\n")
+        fh.write(json.dumps({"type": "message", "message": {"role": "user", "content": "pi-header-precedence-token"}}) + "\n")
+    pi_hits = ts.search("pi-header-precedence-token")["hits"]
+    assert len(pi_hits) == 1 and pi_hits[0]["session_id"] == "pi-real-header-id"
+
+    # Malformed non-list JSON fields never crash indexing
+    _write_codex_rollout(isolated_env["codex"], ws, "71111111-1111-4111-8111-111111111111", [
+        {"payload": {"type": "message", "id": "msg_fake", "role": "user", "content": 12345}},
+        {"payload": {"type": "message", "role": "assistant", "content": "codex-str-content-token"}},
+    ])
+    codex_hits = ts.search("codex-str-content-token")["hits"]
+    assert len(codex_hits) == 1 and codex_hits[0]["session_id"] == "71111111-1111-4111-8111-111111111111"
+
+
+def test_transient_errors_recent_starvation_ttl_and_meta_updates(isolated_env: dict[str, Path], monkeypatch: pytest.MonkeyPatch) -> None:
+    ts = isolated_env["mod"]
+    tmp = isolated_env["tmp"]
+    ws = tmp / "ws-resilience"
+    ws.mkdir()
+
+    # Seed OpenCode session and index it
+    _write_opencode_session(isolated_env["opencode"], ws, "ses-oc-keep", "Keep me", [("user", "opencode-keep-canary")])
+    assert len(ts.search("opencode-keep-canary")["hits"]) == 1
+
+    # Simulated transient OpenCode discovery failure must NOT prune already-indexed OpenCode sessions
+    monkeypatch.setattr(ts, "_discover_opencode", lambda _cutoff: ([], False))
+    assert len(ts.search("opencode-keep-canary")["hits"]) == 1
+
+    # Filtered sync must not poison global sync_ttl for other harnesses
+    c0 = ts.open_db()
+    c0.execute("DELETE FROM meta WHERE key IN ('last_sync_at', 'last_pending')")
+    c0.commit()
+    c0.close()
+    _write_claude_session(isolated_env["claude"], ws, "81111111-1111-4111-8111-111111111111", [
+        {"type": "user", "cwd": str(ws), "message": {"role": "user", "content": "filter-claude-only"}},
+    ])
+    assert len(ts.search("filter-claude-only", harness_filter="claude", sync_ttl=60.0)["hits"]) == 1
+    _write_codex_rollout(isolated_env["codex"], ws, "91111111-1111-4111-8111-111111111111", [
+        {"payload": {"type": "agent_message", "message": "unpoisoned-codex-token"}},
+    ])
+    assert len(ts.search("unpoisoned-codex-token", sync_ttl=60.0)["hits"]) == 1
+
+    # Recent sessions must not be starved by newer empty/sidechain-only JSONL files
+    for i in range(5):
+        ef = _write_claude_session(isolated_env["claude"], ws, f"9999999{i}-1111-4111-8111-111111111111", [
+            {"type": "user", "cwd": str(ws), "isSidechain": True, "message": {"role": "user", "content": "sidechain"}},
+        ])
+        os.utime(ef, (time.time() + 100 + i, time.time() + 100 + i))
+    rec = ts.recent_sessions(limit=2)
+    assert len(rec["hits"]) == 2
+
+    # Antigravity metadata update in DB propagates even when transcript.jsonl stat is unchanged
+    cid = "a1111111-1111-4111-8111-111111111111"
+    _write_agy_session(isolated_env["agy"], ws, cid, "Old Title", [
+        {"type": "USER_INPUT", "content": "agy-meta-update-token"},
+    ])
+    assert ts.search("agy-meta-update-token")["hits"][0]["title"] == "Old Title"
+    db_path = isolated_env["agy"] / "conversation_summaries.db"
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.execute("UPDATE conversation_summaries SET title = 'Updated Title' WHERE conversation_id = ?", (cid,))
+        conn.commit()
+    finally:
+        conn.close()
+    assert ts.search("agy-meta-update-token")["hits"][0]["title"] == "Updated Title"
+
+
