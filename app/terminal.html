@@ -1258,9 +1258,8 @@ function newPane(tab, cmd, session = sid(), from){  // from: the pane whose live
     // non-Mono Nerd Fonts: their icons are full-size like Orca's; the Mono variants squeeze each icon into one cell
     fontFamily: fontStack(),
     // This WASM build budgets bytes in pages, allocated as output arrives.
-    // tmux keeps the full scrollback history; 2 MiB retains ~1k+ rows at 160 cols
-    // locally without bloating WebContent RSS across many open panes.
-    cursorBlink: !WEB_RO, disableStdin: WEB_RO, scrollback: 2 * 1024 * 1024, theme: theme()});
+    // 24 MiB retains over 10k rows at 160 columns. tmux keeps its own history.
+    cursorBlink: !WEB_RO, disableStdin: WEB_RO, scrollback: 24 * 1024 * 1024, theme: theme()});
   // ghostty-web's focus() focuses again on a 0 ms timer; that retry mustn't take focus back from whatever took it since (⌘J's input, Find…); a host that couldn't take it yet still gets it
   t.focus = () => { if (!t.element) return; t.element.focus(); const was = document.activeElement; setTimeout(() => { if ([was, document.body].includes(document.activeElement)) t.element?.focus() }) };
   const fit = new GhosttyWeb.FitAddon();

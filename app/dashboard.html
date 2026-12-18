@@ -2714,13 +2714,8 @@ function topBar(fsAll){
         : h("span", {class:"sl"}, v === "overview" ? "Overview" : "List"));
       segBtns.set(v, b); return b;
     }));
-    let qT = 0;
     const qInp = h("input", {class:"search", id:"q", type:"search", placeholder:"Search", "aria-label":"Search workspaces",
-      oninput: e => {
-        ui.q = e.target.value;
-        clearTimeout(qT);
-        qT = setTimeout(() => { renderMain(); renderPark(true) }, ui.q ? 50 : 0);
-      }, onkeydown: searchKey});
+      oninput: e => { ui.q = e.target.value; renderMain(); renderPark(true) }, onkeydown: searchKey});
     const qWrap = h("span", {class:"qwrap"}, icon("search"), qInp);
     const tailEl = h("span", {class:"bartail", style:"display:contents"});
     bar.append(titleEl, segEl, qWrap, tailEl);

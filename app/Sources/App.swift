@@ -748,7 +748,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         if rows != nil && (greenlight.inboxOpen || glancePop?.isShown == true) { greenlight.objectWillChange.send() }
         for w in webs where readyDash.contains(ObjectIdentifier(w)) {
             let id = ObjectIdentifier(w)
-            if isWebVisible(w) {
+            if !compact || isWebVisible(w) {
                 dirtyDashWebs.remove(id)
                 w.callJSRawJSON(compact ? "window.mc && mc.heartbeat" : "window.mc && mc.update", js)
             } else {
@@ -3490,13 +3490,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                 syncHostMetrics(hm)
                 refreshProjects()
                 for w in termWebs {
-                    let id = ObjectIdentifier(w)
-                    if isWebVisible(w) {
-                        dirtyTermWebs.remove(id)
-                        w.callJSRawJSON("window.term && term.workspaces", js)
-                    } else {
-                        dirtyTermWebs.insert(id)
-                    }
+                    dirtyTermWebs.remove(ObjectIdentifier(w))
+                    w.callJSRawJSON("window.term && term.workspaces", js)
                 }
             } else if !projectsLoaded {
                 refreshProjects()
