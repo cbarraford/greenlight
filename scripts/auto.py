@@ -389,7 +389,7 @@ def execute(name):
                     kind="automation-failed",
                     meta={"valid_while": {"automation": name, "failed_ts": rec.get("ts") or int(time.time())}},
                 )
-            elif fail_key in pinged():
+            elif rec["status"] == "ok" and fail_key in pinged():
                 resolve(fail_key, f"automation {name} succeeded")
         finally:
             pid_file.unlink(missing_ok=True)

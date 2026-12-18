@@ -105,7 +105,7 @@ extension App {
             if !termBridge.write(id: id, text: text) { ptys[id]?.write(text) }
             greenlight.active()
             if typedKeys(text) {
-                greenlight.retractPaneBanners(wid: wid, pane: tid, ws: ptyWs[id])
+                greenlight.retractPaneBanners(wid: wid, pane: tid, ws: nil)
                 if let cwd = ptyWs[id] { allCenters.forEach { $0.core.typed(in: cwd) } }  // answering an agent Chief pointed at
             }
 
@@ -113,10 +113,9 @@ extension App {
             let id = "\(wid):\(tid)"
             ptySize[id] = (cols, rows)
             if !termBridge.resize(id: id, cols: cols, rows: rows) { ptys[id]?.resize(cols: cols, rows: rows) }
-
         case .close(let tid, let session, let ws, let raw):  // you closed it: the session goes too, but an agent's own (keep) only detaches, as quitting the app does
             let id = "\(wid):\(tid)"
-            greenlight.retractPaneBanners(wid: wid, pane: tid, ws: ws)
+            greenlight.retractPaneBanners(wid: wid, pane: tid, ws: nil)
             if let web { termFeedBatcher.clear(web: web, tid: tid) }
             let kill = App.closeEnds(raw, session: session) { self.heldElsewhere($0, except: { $0 == id }) }
             let wasBridged = termBridge.hasPane(id)

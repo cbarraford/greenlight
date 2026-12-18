@@ -13,9 +13,12 @@ import contextlib
 import hashlib
 import json
 import os
+import re
+import secrets
 import sys
 import time
 from collections.abc import Callable
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -50,18 +53,41 @@ def _load_cache() -> dict[str, Any]:
 def _save_cache(data: dict[str, Any]) -> None:
     p = _cache_path()
     p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(".tmp")
+    tmp = p.with_name(f".{p.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(data, fh)
     os.replace(tmp, p)
 
 
 def _is_candidate(rec: dict[str, Any]) -> bool:
-    if rec.get("valid_while"):
+    if rec.get("valid_while") or rec.get("reopened_ts"):
         return False
     kind = str(rec.get("kind") or "other").lower()
     key = str(rec.get("key") or "")
     return not key or kind in UNSTRUCTURED_KINDS or key.startswith(("@bughunt", "@task:"))
+
+
+def _iso_ts(val: Any) -> float | None:
+    if not isinstance(val, str) or not val:
+        return None
+    try:
+        return datetime.fromisoformat(val.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def _row_has_post_ping_activity(row: dict[str, Any], ping_ts: float, active_ws: set[str]) -> bool:
+    if row.get("changed"):
+        return True
+    name = str(row.get("name") or "")
+    if name and name in active_ws:
+        return True
+    mr = row.get("mr") or {}
+    for field in ("merged_at", "updated_at"):
+        ts = _iso_ts(mr.get(field))
+        if ts is not None and ts > ping_ts:
+            return True
+    return False
 
 
 def _gather_evidence(rec: dict[str, Any], rows: list[dict[str, Any]], recent_decisions: list[dict[str, Any]]) -> dict[str, Any]:
@@ -72,37 +98,44 @@ def _gather_evidence(rec: dict[str, Any], rows: list[dict[str, Any]], recent_dec
         str(w.get("workspace") or "") for w in (rec.get("workspaces") or []) if isinstance(w, dict)
     }
     ws_names.discard("")
-    matched_rows: list[dict[str, Any]] = []
-    for r in rows:
-        name = str(r.get("name") or "")
-        if not name:
-            continue
-        if name in ws_names or (len(name) >= 4 and name.lower() in q_text):
-            mr = r.get("mr") or {}
-            nxt = r.get("next") or {}
-            matched_rows.append({
-                "workspace": name,
-                "owner": nxt.get("owner"),
-                "step": nxt.get("step"),
-                "action": str(nxt.get("action") or "")[:120],
-                "mr_state": mr.get("state"),
-                "mr_sha": str(mr.get("sha") or "")[:12],
-                "changed": r.get("changed"),
-            })
     newer_answers: list[dict[str, Any]] = []
+    active_ws: set[str] = set()
     for d in recent_decisions:
         if d.get("id") == rec.get("id"):
             continue
         ans_ts = d.get("answered") or d.get("closed_ts") or 0
-        if not isinstance(ans_ts, int | float) or float(ans_ts) <= ping_ts:
+        if not isinstance(ans_ts, int | float) or isinstance(ans_ts, bool) or float(ans_ts) <= ping_ts:
             continue
         d_ws = str(d.get("workspace") or "")
         if (d_ws and d_ws in ws_names) or (d.get("key") and d.get("key") == rec.get("key")):
+            if d_ws:
+                active_ws.add(d_ws)
             newer_answers.append({
                 "workspace": d_ws,
                 "question": str(d.get("question") or "")[:120],
                 "answer": str(d.get("answer") or d.get("closed") or "")[:120],
             })
+    matched_rows: list[dict[str, Any]] = []
+    for r in rows:
+        name = str(r.get("name") or "")
+        if not name:
+            continue
+        mentioned = name in ws_names or (
+            len(name) >= 4 and re.search(rf"(?<!\w){re.escape(name.lower())}(?!\w)", q_text) is not None
+        )
+        if not mentioned or not _row_has_post_ping_activity(r, ping_ts, active_ws):
+            continue
+        mr = r.get("mr") or {}
+        nxt = r.get("next") or {}
+        matched_rows.append({
+            "workspace": name,
+            "owner": nxt.get("owner"),
+            "step": nxt.get("step"),
+            "action": str(nxt.get("action") or "")[:120],
+            "mr_state": mr.get("state"),
+            "mr_sha": str(mr.get("sha") or "")[:12],
+            "changed": r.get("changed"),
+        })
     if not matched_rows and not newer_answers:
         return {}
     return {"workspaces": matched_rows[:5], "newer_decisions": newer_answers[:5]}
@@ -192,8 +225,16 @@ def reverify_open(
     t = time.time() if now is None else now
     recs = decisions.load()
     cache = _load_cache()
+    open_ids = {str(r.get("id") or r.get("key") or "") for r in recs if decisions.is_open(r)}
+    open_ids.discard("")
+    pruned = {k: v for k, v in cache.items() if k in open_ids}
+    cache_changed = len(pruned) != len(cache)
+    cache = pruned
     candidates = find_candidates(recs, rows, now=t, cache=cache)
     if not candidates:
+        if cache_changed:
+            with contextlib.suppress(OSError):
+                _save_cache(cache)
         return 0
     open_pings = greenlight.pinged()
     closed = 0
@@ -208,10 +249,13 @@ def reverify_open(
         ws_id = str(rec.get("worktree_id") or rec.get("workspace") or "") or None
         if key and key in open_pings:
             greenlight.resolve(key, f"auto-cleared: {why}")
-            diag.event("ping_clear", ping_kind=kind, via="llm", reason="obsolete", ws_h=diag.h(ws_id) if ws_id else None)
+            diag.event("ping_clear", ping_kind=ping_validity.diag_kind(kind), via="llm", reason="obsolete",
+                       ws_h=diag.h(ws_id) if ws_id else None)
+            cache.pop(rid, None)
             closed += 1
         elif not key and rec.get("id"):
-            if ping_validity._resolve_keyless_record(str(rec["id"]), f"auto-cleared: {why}", "obsolete", kind, ws_id):
+            if ping_validity.resolve_keyless_record(str(rec["id"]), f"auto-cleared: {why}", "obsolete", kind, ws_id, via="llm"):
+                cache.pop(rid, None)
                 closed += 1
     with contextlib.suppress(OSError):
         _save_cache(cache)

@@ -3829,7 +3829,7 @@ def _ping_dedupe_and_send(ev, q, prop, auto_failed, dedupe, text, key, display_w
     if auto_ok_key and not (isinstance(extra_meta, dict) and extra_meta.get("valid_while")) and len(decision_ws) == 1:
         with contextlib.suppress(Exception):
             row = _mod("autonomy").resolve_row(decision_ws, text)
-            if pred := _mod("ping_validity").build_for_row(row):
+            if pred := _mod("ping_validity").build_for_row(row, kind=kind, key=key_s):
                 auto_valid_while = {"valid_while": pred}
     meta = ((auto_valid_while or {}) | (extra_meta or {}) | (publication or {}) | (extra or {})
             | ({"repeat": match["repeat"]} if match and match["repeat"] else {})
@@ -4139,7 +4139,7 @@ def _holds_undo(row, key):
     return bool(aid) and key == f"@undo:{aid}"
 
 
-def _close_stale_with_predicates(rows, open_pings, by_key, ws_prefixes, scan_started):
+def _close_stale_with_predicates(rows, open_pings, by_key, ws_prefixes, scan_started, scanned_ids=None):
     """Evaluate `valid_while` predicates on open keyed and keyless records, plus `@drift:`/`@rereview:`/`@watchdog:`."""
     pv = _mod("ping_validity")
     all_open = [r for r in _mod("decisions").load() if _mod("decisions").is_open(r)]
@@ -4148,23 +4148,27 @@ def _close_stale_with_predicates(rows, open_pings, by_key, ws_prefixes, scan_sta
         if key.startswith(("@stuck:", "@trust:", "@undo:")):
             continue
         rec = by_rec_key.get(key)
-        if key.startswith(ws_prefixes) and not key.startswith(("@stuck:", "@trust:")):
+        if key.startswith(ws_prefixes):
             wid = (rec or {}).get("worktree_id") or ((rec or {}).get("valid_while") or {}).get("ws_id")
+            if scanned_ids is not None and wid and wid not in scanned_ids:
+                continue
             row = by_key.get(wid) if wid else None
-            why, token = pv.evaluate_prefix_row(key, rec, row)
+            why, token = pv.evaluate_prefix_row(key, rec, row, scan_started=scan_started)
             if why:
                 resolve(key, why)
-                diag.event("ping_clear", ping_kind=str((rec or {}).get("kind") or "other"), via="predicate", reason=token,
+                diag.event("ping_clear", ping_kind=pv.diag_kind((rec or {}).get("kind")), via="predicate", reason=token,
                            ws_h=diag.h(wid) if wid else None)
                 continue
         if rec and isinstance(rec.get("valid_while"), dict):
+            ws_id = rec["valid_while"].get("ws_id") or rec.get("worktree_id")
+            if scanned_ids is not None and ws_id and ws_id not in scanned_ids:
+                continue
             why, token = pv.evaluate(rec["valid_while"], rec, by_key=by_key, scan_started=scan_started)
             if why:
                 resolve(key, why)
-                ws_id = rec["valid_while"].get("ws_id") or rec.get("worktree_id")
-                diag.event("ping_clear", ping_kind=str(rec.get("kind") or "other"), via="predicate", reason=token,
+                diag.event("ping_clear", ping_kind=pv.diag_kind(rec.get("kind")), via="predicate", reason=token,
                            ws_h=diag.h(ws_id) if ws_id else None)
-    pv.reconcile_keyless(rows, scan_started=scan_started)
+    pv.reconcile_keyless(rows, scan_started=scan_started, scanned_ids=scanned_ids, open_recs=all_open, by_key=by_key)
 
 
 def close_stale(rows, *, scan_started=None, scanned_ids=None):
@@ -4201,7 +4205,7 @@ def close_stale(rows, *, scan_started=None, scanned_ids=None):
             elif r["next"]["owner"] != "me":
                 resolve(key, f"now {r['next']['owner']}: {r['next']['action'][:120]}")
     with contextlib.suppress(Exception):
-        _close_stale_with_predicates(rows, pinged(), by_key, ws_prefixes, scan_started)
+        _close_stale_with_predicates(rows, pinged(), by_key, ws_prefixes, scan_started, scanned_ids=scanned_ids)
 
 
 def report(res):

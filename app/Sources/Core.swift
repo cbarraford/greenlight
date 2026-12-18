@@ -1129,11 +1129,12 @@ final class Core: ObservableObject {
             questions[i].answer = text
             questions[i].awayHeldAt = nil
         }
+        let heldForRollback = heldBanners.first { $0.questionID == q.id }
         retractBanners([bannerKey(for: q)])
         if replyingTo == q.id { replyingTo = nil; replyText = "" }
         if q.answer == nil && (doSend || text != "(dismissed)") {  // a ✕ never sends, so never comes back
             answerSeq += 1
-            answersSending[q.id] = (heldBanners.first { $0.questionID == q.id }, nil, answerSeq)
+            answersSending[q.id] = (heldForRollback, nil, answerSeq)
             if answersSending.count > 20,  // a lost turn's or a queued one Clear kept: the oldest goes, never this one
                let oldest = answersSending.filter({ $0.key != q.id }).min(by: { $0.value.at < $1.value.at })?.key {
                 answersSending.removeValue(forKey: oldest)  // its saved mark stays: unconfirmed, a relaunch reconciles it if this run never hears back
@@ -1259,15 +1260,35 @@ final class Core: ObservableObject {
     /// Takes back an answer greenlight gave for you (autonomy.py undo): the question comes back to the inbox as a new ping.
     func undoAuto(_ q: Question) { if let aid = q.auto { undoAudit(aid, on: askedOn(q)) } }
 
-    /// Re-opens a question that was auto-cleared (`(resolved: ...)`), putting it back in the inbox without re-popping a banner.
+    /// Re-opens a question that was auto-cleared (`(resolved: ...)`), syncing with the host's decisions.jsonl
+    /// so subsequent answers succeed instead of returning `stale`.
     func reopenResolved(_ q: Question) {
         guard let i = questions.firstIndex(where: { $0.id == q.id }),
-              questions[i].answer?.hasPrefix("(resolved:") == true else { return }
+              let prevAnswer = questions[i].answer, prevAnswer.hasPrefix("(resolved:") else { return }
         var reopened = questions[i]
         reopened.answer = nil
         reopened.deferredToRound = true
         questions[i] = reopened
         inboxPick = reopened.id
+        guard !selftest && !unittest && !uitest else { return }
+        let h = hostNorm(askedOn(q))
+        let payload: [String: Any] = [
+            "text": q.text,
+            "key": q.key as Any? ?? NSNull(),
+            "ping": q.ping,
+            "decision_id": (q.record ?? q.decisionID) as Any? ?? NSNull(),
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: payload) else { return }
+        var out = ""
+        _ = ssh("\(pyCmd(on: h))/decisions.py reopen", on: h, stdin: String(decoding: data, as: UTF8.self), onLine: { out += $0 }, onExit: { [weak self] rc in
+            guard let self else { return }
+            let r = out.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+            if rc != 0 || r?["ok"] as? Bool != true {
+                for j in self.questions.indices where self.questions[j].id == q.id && self.questions[j].answer == nil {
+                    self.questions[j].answer = prevAnswer
+                }
+            }
+        })
     }
 
     /// autonomy.py's anti-slop gate for a question nobody asked for (the idle check-in, the watch): may it interrupt now?
@@ -1517,7 +1538,7 @@ final class Core: ObservableObject {
     func send(_ text: String, shown: String? = nil, files fs: [ChatFile] = [], spoken: Bool = false, on target: String? = nil, call: String? = nil,
               answering: Answering? = nil) {
         active()
-        retractChatBanners()
+        if answering == nil { retractChatBanners() }
         newerMessage()  // a newer message: the user moved on, or told Chief themselves
         let h = target ?? chatHost
         if run != nil || clearingCount(on: h) > 0 { queue.append(Queued(text: text, shown: shown, files: fs, spoken: spoken, on: target, call: call, answering: answering)); return }  // after Clear's `new`: it deletes attachments
@@ -2239,9 +2260,9 @@ final class Core: ObservableObject {
 
     /// Retracts delivered and pending macOS Notification Center banners and clears local tracking state.
     func retractBanners(_ ids: [String]) {
-        let unique = Array(Set(ids.filter { !$0.isEmpty }))
-        guard !unique.isEmpty else { return }
-        let idSet = Set(unique)
+        let idSet = Set(ids.filter { !$0.isEmpty })
+        guard !idSet.isEmpty else { return }
+        let unique = Array(idSet)
         activeBannerIDs.subtract(idSet)
         chatBannerIDs.subtract(idSet)
         roundBannerIDs.subtract(idSet)

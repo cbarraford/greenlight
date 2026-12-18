@@ -833,6 +833,29 @@ def dismiss(text, key=None, ping=True, chat=None, reason="dismissed", decision_i
     return None
 
 
+def reopen(text="", key=None, ping=True, decision_id=None):
+    """Re-open an auto-cleared (`closed` starting with `resolved:`) record so the user can still answer it."""
+    question = split_options(text)[0] if text else ""
+    with book() as recs:
+        matches = [
+            r for r in recs
+            if r.get("answer") is None
+            and isinstance(r.get("closed"), str) and r["closed"].startswith("resolved:")
+            and ((decision_id is not None and r.get("id") == decision_id)
+                 or (decision_id is None and r.get("via") == ("ping" if ping else "chat")
+                     and (not question or r.get("question") == question)
+                     and (not ping or r.get("key") == key)))
+        ]
+        target = matches[-1] if matches else None
+        if not target:
+            return None
+        target["closed"] = None
+        target.pop("closed_ts", None)
+        target["reopened_ts"] = int(time.time())
+        target.pop("valid_while", None)  # prevent immediate re-clearing on the next scan/poll
+        return dict(target)
+
+
 T1, T2 = 0.95, 0.65  # autonomy.py's tiers: auto-answer at T1+, preselect at T2+
 OUTCOMES = ("advanced", "restuck", "merged", "removed", "reverted", "unknown")
 KNOWN_OUTCOMES = frozenset(OUTCOMES) - {"unknown"}
@@ -1653,6 +1676,14 @@ def main():
                         "cleared" if q.get("reason") == "cleared" else "dismissed", q.get("decision_id"), q.get("ordinal", 0))
         except Exception as e:
             print(f"decision record: {e}", file=sys.stderr)
+        return
+    if cmd == "reopen":
+        try:
+            d = json.loads(sys.stdin.read() or "{}")
+            r = reopen(d.get("text", ""), d.get("key"), d.get("ping", True), d.get("decision_id"))
+            print(json.dumps({"ok": r is not None, "id": r["id"] if r else None}))
+        except Exception as e:  # noqa: BLE001 - return structured error to the app
+            print(json.dumps({"ok": False, "why": f"{type(e).__name__}: {e}"[:300]}))
         return
     if cmd == "answer":  # the app's answer to a ping (Core.deliver): what became of it, as JSON
         try:

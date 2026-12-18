@@ -587,12 +587,18 @@ def forget_ci(path: str | None) -> None:
 def _reconcile_active_pings(rows: dict[str, dict[str, Any]], busy: list[str], prev_busy: list[str]) -> None:
     """Fast local invalidation when an agent resumes working or local HEAD advances on a workspace with open pings."""
     try:
+        import decisions  # noqa: PLC0415
+        import greenlight  # noqa: PLC0415
         import ping_validity  # noqa: PLC0415
+        open_recs = [r for r in decisions.load() if decisions.is_open(r)]
+        if not open_recs:
+            return
+        open_pings = greenlight.pinged()
         busy_set, prev_set = set(busy), set(prev_busy)
-        targets = set(p for p in busy_set - prev_set if p in rows)
+        targets = {p for p in busy_set - prev_set if p in rows}
         targets |= {p for p, r in rows.items() if (r.get("next") or {}).get("owner") == "me"}
         for p in sorted(targets):
-            ping_validity.reconcile_workspace_fast(p, working=(p in busy_set), reason="poll")
+            ping_validity.reconcile_workspace_fast(p, working=(p in busy_set), open_recs=open_recs, open_pings=open_pings)
     except Exception:  # noqa: BLE001 - fast reconciliation never stops microtick polling
         return
 

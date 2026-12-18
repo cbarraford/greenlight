@@ -70,13 +70,15 @@ struct Inbox: View {
             if !autoCleared.isEmpty {
                 Divider().overlay(line)
                 VStack(alignment: .leading, spacing: DS.Space.s8) {
-                    HStack(spacing: DS.Space.s8) {
-                        Text("AUTO-CLEARED (\(autoCleared.count))").font(sys(size: DS.TypeRole.caption.size, weight: .semibold)).foregroundColor(dim)
-                        Spacer()
-                        Text(c.inboxShowAutoCleared ? "Hide" : "Show").font(sys(size: DS.TypeRole.caption.size)).foregroundColor(sub)
+                    Button { c.inboxShowAutoCleared.toggle() } label: {
+                        HStack(spacing: DS.Space.s8) {
+                            Text("AUTO-CLEARED (\(autoCleared.count))").font(sys(size: DS.TypeRole.caption.size, weight: .semibold)).foregroundColor(dim)
+                            Spacer()
+                            Text(c.inboxShowAutoCleared ? "Hide" : "Show").font(sys(size: DS.TypeRole.caption.size)).foregroundColor(sub)
+                        }
+                        .contentShape(Rectangle())
                     }
-                    .contentShape(Rectangle())
-                    .onTapGesture { c.inboxShowAutoCleared.toggle() }
+                    .buttonStyle(.plain)
                     if c.inboxShowAutoCleared {
                         ForEach(Array(autoCleared)) { q in
                             let raw = q.answer ?? ""
