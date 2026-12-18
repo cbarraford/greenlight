@@ -4,6 +4,11 @@
   "font_size": 0,
   "radius": 0
  },
+ "app/Sources/AppSettings.swift": {
+  "colour": 0,
+  "font_size": 0,
+  "radius": 0
+ },
  "app/Sources/AudioCore.swift": {
   "colour": 0,
   "font_size": 0,
@@ -59,6 +64,11 @@
   "font_size": 0,
   "radius": 0
  },
+ "app/Sources/DwimStore.swift": {
+  "colour": 0,
+  "font_size": 0,
+  "radius": 0
+ },
  "app/Sources/FloorChrome.swift": {
   "colour": 0,
   "font_size": 0,
@@ -70,6 +80,11 @@
   "radius": 0
  },
  "app/Sources/GeminiLive.swift": {
+  "colour": 0,
+  "font_size": 0,
+  "radius": 0
+ },
+ "app/Sources/HarnessesGen.swift": {
   "colour": 0,
   "font_size": 0,
   "radius": 0
@@ -104,6 +119,11 @@
   "font_size": 0,
   "radius": 0
  },
+ "app/Sources/LocalTmux.swift": {
+  "colour": 0,
+  "font_size": 0,
+  "radius": 0
+ },
  "app/Sources/MenuBarPopover.swift": {
   "colour": 0,
   "font_size": 0,
@@ -125,6 +145,11 @@
   "radius": 0
  },
  "app/Sources/ProcessSSH.swift": {
+  "colour": 0,
+  "font_size": 0,
+  "radius": 0
+ },
+ "app/Sources/Pty.swift": {
   "colour": 0,
   "font_size": 0,
   "radius": 0
@@ -164,17 +189,37 @@
   "font_size": 0,
   "radius": 0
  },
+ "app/Sources/SpeechTurnEngine.swift": {
+  "colour": 0,
+  "font_size": 0,
+  "radius": 0
+ },
+ "app/Sources/SshMux.swift": {
+  "colour": 0,
+  "font_size": 0,
+  "radius": 0
+ },
  "app/Sources/StageProtocol.swift": {
   "colour": 0,
   "font_size": 0,
   "radius": 0
  },
- "app/Sources/TerminalBridge.swift": {
+ "app/Sources/TelemetryStore.swift": {
   "colour": 0,
   "font_size": 0,
   "radius": 0
  },
- "app/Sources/TerminalRuntime.swift": {
+ "app/Sources/TermBridgePool.swift": {
+  "colour": 0,
+  "font_size": 0,
+  "radius": 0
+ },
+ "app/Sources/TermMetadataCache.swift": {
+  "colour": 0,
+  "font_size": 0,
+  "radius": 0
+ },
+ "app/Sources/TerminalBridge.swift": {
   "colour": 0,
   "font_size": 0,
   "radius": 0
@@ -190,6 +235,11 @@
   "radius": 0
  },
  "app/Sources/Vim.swift": {
+  "colour": 0,
+  "font_size": 0,
+  "radius": 0
+ },
+ "app/Sources/VoiceAudioPipeline.swift": {
   "colour": 0,
   "font_size": 0,
   "radius": 0
