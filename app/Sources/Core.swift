@@ -22,6 +22,7 @@ func storedSeconds(_ key: String) -> Double? { (ud.object(forKey: key) as? Doubl
 final class Core: ObservableObject {
     /// 0: the main chat. n > 0: a second Greenlight Center window's own Chief (chat.py's CHAT_DIR chat-<n>, its own transcript and questions).
     let session: Int
+    var executor: RemoteExecutor
     let transcriptFile: URL, questionsURL: URL
     struct ChatScrollSnap: Codable, Equatable {
         var top: Double
@@ -33,8 +34,9 @@ final class Core: ObservableObject {
     var scrollKey: String { Core.scrollKey(session) }
     var savedScroll: ChatScrollSnap?
 
-    init(session: Int = 0) {
+    init(session: Int = 0, executor: RemoteExecutor = defaultExecutor) {
         self.session = session
+        self.executor = executor
         _chatOut = Published(initialValue: ud.bool(forKey: Core.chatOutKey(session)))
         _input = Published(initialValue: ud.string(forKey: Core.draftKey(session)) ?? "")
         savedScroll = ud.data(forKey: Core.scrollKey(session)).flatMap { try? JSONDecoder().decode(ChatScrollSnap.self, from: $0) }
@@ -740,18 +742,17 @@ final class Core: ObservableObject {
         }
         guard !ids.isEmpty else { return }
         reconciling.formUnion(ids)
-        var out = ""
-        _ = ssh("\(pyCmd(on: h))/decisions.py list --open --json", on: h, onLine: { out += $0 + "\n" }, onExit: { [weak self] rc in
+        _ = executor.run("\(pyCmd(on: h))/decisions.py list --open --json", on: h) { [weak self] result in
             guard let self else { return }
             self.reconciling.subtract(ids)
-            guard rc == 0, let recs = out.data(using: .utf8).flatMap({ try? JSONSerialization.jsonObject(with: $0) as? [[String: Any]] }) else {
+            guard result.succeeded, let recs = result.jsonArray() else {
                 let wait = min(600, (self.reconcileBackoff[hostNorm(h)] ?? 30) * 2)
                 self.reconcileBackoff[hostNorm(h)] = wait
                 return self.retryReconcile(on: h, after: wait)
             }
             self.reconcileBackoff[hostNorm(h)] = nil
             self.reopenUnsent(Set(ids), open: recs, on: h)
-        })
+        }
     }
     private func retryReconcile(on h: String, after secs: TimeInterval) {  // one waiting retry per host, however many #starts fail
         guard reconcileRetrying.insert(hostNorm(h)).inserted else { return }
@@ -840,9 +841,10 @@ final class Core: ObservableObject {
     /// Test: ssh in (or a shell here) and look for greenlight.py and python3 at the settings' paths.
     func testHost() {
         let h = runHost, code = runCode.isEmpty ? "~/.claude/skills/greenlight" : runCode
-        var out = ""
         hostCheck = "Checking \(h)…"
-        ssh("command -v python3 >/dev/null || { echo nopy; exit 3; }; test -f \(shellPath(code))/scripts/greenlight.py && echo ok", on: h, onLine: { out = $0 }) { [weak self] rc in
+        executor.run("command -v python3 >/dev/null || { echo nopy; exit 3; }; test -f \(shellPath(code))/scripts/greenlight.py && echo ok", on: h) { [weak self] result in
+            let out = result.stdout.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: "\n").last.map(String.init) ?? ""
+            let rc = result.exitCode
             self?.hostCheck = out == "ok" ? "✓ \(h) is ready: greenlight is at \(code)." : out == "nopy" ? "✗ \(h) has no python3."
                 : rc == 255 || rc == -1 ? "✗ Can't reach \(h) over ssh (BatchMode: it needs key auth)." : "✗ \(h) has no \(code)/scripts/greenlight.py. Clone the repo there."
         }
@@ -882,12 +884,10 @@ final class Core: ObservableObject {
     func loadModels() {
         guard modelDiscovery == .idle || modelDiscovery == .failed else { return }
         modelDiscovery = .loading
-        var out = ""
-        ssh("\(py)/harness.py models", onLine: { out += $0 }, onExit: { [weak self] code in
+        executor.run("\(py)/harness.py models") { [weak self] result in
             let parsed: [(String, String)]
             let sources: [String: String]
-            if code == 0, let data = out.data(using: .utf8),
-               let rows = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
+            if result.succeeded, let rows = result.jsonArray() {
                 sources = rows.reduce(into: [:]) { map, row in
                     if let id = row["id"] as? String { map[id] = row["source"] as? String }
                 }
@@ -907,7 +907,7 @@ final class Core: ObservableObject {
                     self.availableModels = parsed
                 }
             }
-        })
+        }
     }
 
     var modelName: String { availableModels.first { $0.1 == model }?.0 ?? models.first { $0.1 == model }?.0 ?? model }
@@ -949,20 +949,19 @@ final class Core: ObservableObject {
     @Published var greenlightEveryNote = ""
 
     func loadGreenlightEvery() {
-        var line = ""
         greenlightEveryLoading = true
-        ssh("\(py)/auto.py show greenlight", onLine: { line += $0 }, onExit: { [weak self] code in
-            let a = (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any]
+        executor.run("\(py)/auto.py show greenlight") { [weak self] result in
+            let a = result.jsonObject()
             let m = (a?["schedule"] as? String).flatMap { $0.hasPrefix("*/") ? Int($0.dropFirst(2).prefix { $0.isNumber }) : nil }
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.greenlightEveryLoading = false
-                guard code == 0, let a else { self.greenlightEveryNote = "Couldn't read the schedule from \(host)."; return }
+                guard result.succeeded, let a else { self.greenlightEveryNote = "Couldn't read the schedule from \(host)."; return }
                 self.greenlightEvery = (a["enabled"] as? Bool ?? true) ? m ?? self.greenlightEvery : 0
                 self.greenlightEveryNote = ""
                 ud.set(self.greenlightEvery, forKey: "greenlightEvery")
             }
-        })
+        }
     }
 
     // Settings › Autonomy: autonomy.py on the host owns it (autonomy.json); this is the last report read
@@ -972,10 +971,9 @@ final class Core: ObservableObject {
     @Published var barDraftRepo = ""    // ...its add row's scope: "" all repos / all questions
     @Published var barDraftKind = ""
     func loadAutonomy() {
-        var out = ""
-        ssh("\(py)/autonomy.py settings --json", onLine: { out += $0 }, onExit: { [weak self] code in
+        executor.run("\(py)/autonomy.py settings --json") { [weak self] result in
             guard let self else { return }
-            if code == 0, let r = try? JSONDecoder().decode(AutonomyReport.self, from: Data(out.utf8)) {
+            if result.succeeded, let r = result.decode(AutonomyReport.self) {
                 self.autonomy = r; self.autonomyNote = ""
                 let key = self.roundTimesSyncKey()
                 if !unittest && !uitest && self.syncedRoundKey != key && !(r.deadline ?? []).isEmpty && self.needsRoundTimesSync(r) {
@@ -986,7 +984,7 @@ final class Core: ObservableObject {
                 self.syncedRoundKey = ""
                 self.autonomyNote = "Couldn't read autonomy settings from \(host)."
             }
-        })
+        }
     }
     private var syncedRoundKey = ""
     private func roundTimesSyncKey(_ times: [String]? = nil, tz: String = TimeZone.current.identifier) -> String {
@@ -1002,15 +1000,15 @@ final class Core: ObservableObject {
     }
     /// autonomy.py set's arguments (`["--auto", "milestone", "on"]`, `["--gate", "0.35"]`), then the report again.
     func setAutonomy(_ args: [String]) {
-        ssh("\(py)/autonomy.py set \(args.map(shellQuote).joined(separator: " "))", onExit: { [weak self] code in
-            if code != 0 { self?.autonomyNote = "Couldn't save that on \(host)." }
+        executor.run("\(py)/autonomy.py set \(args.map(shellQuote).joined(separator: " "))") { [weak self] result in
+            if !result.succeeded { self?.autonomyNote = "Couldn't save that on \(host)." }
             self?.loadAutonomy()
-        })
+        }
     }
     func undoAudit(_ id: String, on h: String = host) {  // on the host whose autonomy.py answered it
-        ssh("\(pyCmd(on: h))/autonomy.py undo \(shellQuote(id))", on: h, onExit: { [weak self] code in
+        executor.run("\(pyCmd(on: h))/autonomy.py undo \(shellQuote(id))", on: h) { [weak self] result in
             guard let self else { return }
-            if code != 0 { self.autonomyNote = "Couldn't ask again on \(hostDisplayName(h))." }
+            if !result.succeeded { self.autonomyNote = "Couldn't ask again on \(hostDisplayName(h))." }
             else {
                 for i in self.questions.indices where self.questions[i].auto == id {
                     self.questions[i].auto = nil
@@ -1019,14 +1017,15 @@ final class Core: ObservableObject {
                 }
             }
             self.loadAutonomy()
-        })
+        }
     }
 
     func setGreenlightEvery(_ m: Int) {
         greenlightEvery = m
         ud.set(m, forKey: "greenlightEvery")
-        ssh("\(py)/auto.py edit greenlight " + (m == 0 ? "--disabled" : "--enabled --schedule '*/\(m) * * * *'"),
-            onExit: { [weak self] code in DispatchQueue.main.async { self?.greenlightEveryNote = code == 0 ? "" : "Couldn't save the schedule on \(host)." } })
+        executor.run("\(py)/auto.py edit greenlight " + (m == 0 ? "--disabled" : "--enabled --schedule '*/\(m) * * * *'")) { [weak self] result in
+            DispatchQueue.main.async { self?.greenlightEveryNote = result.succeeded ? "" : "Couldn't save the schedule on \(host)." }
+        }
     }
 
     // System One (decide.py where greenlight runs): the model for its quick decisions. config.json's system_one is the truth; this is the last read.
@@ -1082,7 +1081,7 @@ final class Core: ObservableObject {
         if let effort { fsEffort = effort }
         fsVersion += 1
         let args = " --model \(shellQuote(fsModel)) --effort \(shellQuote(fsEffort))"
-        if host != "local" { ssh("\(pyCmd(on: "local"))/dash.py fullsend config\(args)", on: "local") }
+        if host != "local" { executor.run(DashCommand.fullsendConfig(model: fsModel, effort: fsEffort), on: "local") }
         if let first = fsSaves.enqueue(args) { fullSendSave(first) }
     }
     private func fullSendSave(_ args: String) {
@@ -1092,11 +1091,11 @@ final class Core: ObservableObject {
         }
     }
     private func fullSendRun(_ args: String, version: Int, finished: (() -> Void)? = nil) {
-        var out = ""
-        ssh("\(py)/dash.py fullsend config\(args)", onLine: { out += $0 }, onExit: { [weak self] _ in
+        let cmd = DashCommand.fullsendConfig().command(on: host) + args
+        executor.run(cmd) { [weak self] result in
             guard let self else { return }
             defer { finished?() }
-            guard let a = (try? JSONSerialization.jsonObject(with: Data(out.utf8))) as? [String: Any] else {
+            guard let a = result.jsonObject() else {
                 self.fsNote = "Couldn't reach dash.py on \(host)."; return
             }
             if (a["ok"] as? Bool) == false { self.fsNote = a["error"] as? String ?? "Couldn't save the full-send model."; return }
@@ -1104,21 +1103,20 @@ final class Core: ObservableObject {
             guard version == self.fsVersion else { return }  // a save: the read after the queue shows what stuck; a stale read: dropped
             if let m = a["model"] as? String { self.fsModel = m }
             if let e = a["effort"] as? String { self.fsEffort = e }
-        })
+        }
     }
     /// The TypeSafe key goes to decide.py on greenlight's host (its secrets file, 0600) over stdin: never on a command line.
     func setSystemOneKey(_ v: String) { systemOne(v.isEmpty ? "key --clear" : "key", stdin: v) }
     func systemOne(_ cmd: String, stdin: String = "", readConfig: Bool = false, finished: (() -> Void)? = nil) {
-        var out = ""
         let version = s1Version
         s1Pending += 1
         s1Loading = true
-        ssh("\(py)/decide.py \(cmd)", stdin: stdin, onLine: { out += $0 }, onExit: { [weak self] code in
+        executor.run("\(py)/decide.py \(cmd)", stdin: stdin) { [weak self] result in
             guard let self else { return }
             self.s1Pending -= 1
             self.s1Loading = self.s1Pending > 0
             defer { finished?() }
-            guard code == 0, let a = (try? JSONSerialization.jsonObject(with: Data(out.utf8))) as? [String: Any] else {
+            guard result.succeeded, let a = result.jsonObject() else {
                 if cmd.hasPrefix("config --") { self.s1WriteError = true }
                 self.s1Note = "Couldn't reach decide.py on \(host)."; return
             }
@@ -1131,21 +1129,20 @@ final class Core: ObservableObject {
                 self.s1Note = self.s1WriteError ? "Couldn't save a System One setting on \(host)." : ""
                 self.s1WriteError = false
             } else if !cmd.hasPrefix("config --") { self.s1Note = "" }
-        })
+        }
     }
     /// `decide.py test`: each model in the chain asked a question with a known answer; the result in a line.
     func testSystemOne() {
-        var out = ""
         s1Test = "Asking…"
-        ssh("\(py)/decide.py test", onLine: { out += $0 }, onExit: { [weak self] _ in
-            let a = (try? JSONSerialization.jsonObject(with: Data(out.utf8))) as? [String: Any]
+        executor.run("\(py)/decide.py test") { [weak self] result in
+            let a = result.jsonObject()
             let rows = a?["results"] as? [[String: Any]] ?? []
             self?.s1Test = a == nil ? "✗ No answer from decide.py on \(host)." : rows.isEmpty ? "Off: nothing to ask. Greenlight's own patterns decide."
                 : rows.map { r in
                     let p = (r["provider"] as? String ?? "?").capitalized, ms = r["ms"] as? Int ?? 0
                     return r["ok"] as? Bool == true ? "✓ \(p) answered in \(ms) ms" : "✗ \(p): \((r["error"] as? String).map { String($0.prefix(120)) } ?? "wrong answers")"
                 }.joined(separator: " · ")
-        })
+        }
     }
 
     var isClaude: Bool { harnessOf(model) == "claude" }
@@ -1328,12 +1325,11 @@ final class Core: ObservableObject {
     /// running turn): one the tick carries out starts there now with no Chief turn; Chief still gets a typed reply, or a kind only it
     /// acts on. One that didn't land, or whose question no longer stands, comes back to answer again with the reason.
     private func deliver(_ q: Question, _ text: String, _ msg: String, on h: String, replyTo chatTarget: Core? = nil) {
-        var out = ""
-        _ = ssh("\(pyCmd(on: h))/decisions.py answer", on: h, stdin: msg, onLine: { out += $0 }, onExit: { [weak self, weak chatTarget] rc in
+        _ = executor.run("\(pyCmd(on: h))/decisions.py answer", on: h, stdin: msg) { [weak self, weak chatTarget] result in
             guard let self else { return }
-            let r = out.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
+            let r = result.jsonObject() ?? [:]
             let sink = chatTarget.flatMap { $0.closed ? nil : $0 } ?? self
-            switch rc == 0 ? r["did"] as? String : nil {
+            switch result.succeeded ? r["did"] as? String : nil {
             case "tick":
                 sink.msgs.append(Msg(.you, text)); sink.msgs.append(Msg(.note, r["said"] as? String ?? "Sent."))
                 self.answerLanded(q, text, r["agent"] as? Bool == true ? "sent" : "done")
@@ -1345,9 +1341,9 @@ final class Core: ObservableObject {
                 self.unmarkSending(q.id)
                 for i in self.questions.indices where self.questions[i].id == q.id { self.questions[i].answer = closed ?? "(resolved: \(r["why"] as? String ?? "changed"))" }
                 self.onAnswer(q, text, "stale", r["why"] as? String ?? "the question changed")
-            default: self.answerBack(q, text, "failed", r["why"] as? String ?? "\(hostDisplayName(h)) didn't answer (exit \(rc))")
+            default: self.answerBack(q, text, "failed", r["why"] as? String ?? noAnswer(host: h, result: result))
             }
-        })
+        }
     }
 
     /// Settles recorded answers and reopens unrecorded cross-Core answers when a window closes or clears mid-reply (#664).
@@ -1396,7 +1392,7 @@ final class Core: ObservableObject {
     func dismissOn(_ qs: [Question], _ reason: String = "dismissed") {
         for (h, g) in Dictionary(grouping: qs, by: { hostNorm(askedOn($0)) }) {
             guard let d = try? JSONSerialization.data(withJSONObject: g.map { dismissal($0, reason, ordinal: qs.count == 1) }) else { continue }
-            ssh("\(pyCmd(on: h))/decisions.py dismiss", on: h, stdin: String(decoding: d, as: UTF8.self))
+            executor.run("\(pyCmd(on: h))/decisions.py dismiss", on: h, stdin: String(decoding: d, as: UTF8.self))
         }
     }
     /// The inbox row that's open: the one picked, else the oldest visible in the inbox.
@@ -1436,13 +1432,12 @@ final class Core: ObservableObject {
     /// autonomy.py's anti-slop gate for a question nobody asked for (the idle check-in, the watch): may it interrupt now?
     /// Only a clear "held" stops it: a host that can't say (ssh down, a checkout without autonomy.py) lets it through.
     func gate(_ kind: String, text: String, _ go: @escaping (Bool, String) -> Void) {
-        var out = ""
-        ssh("\(py)/autonomy.py gate --kind \(shellQuote(kind)) \(shellQuote(text))", onLine: { out += $0 }, onExit: { [weak self] code in
-            let j = out.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
-            let held = code == 1 && ((j?["ok"] as? Bool).map { !$0 } ?? out.contains("\"ok\": false"))
-            if held, let self { self.log(.chief, self.name, .status, "\(kind) held by the ping gate: \(out)") }
+        executor.run("\(py)/autonomy.py gate --kind \(shellQuote(kind)) \(shellQuote(text))") { [weak self] result in
+            let j = result.jsonObject()
+            let held = result.exitCode == 1 && ((j?["ok"] as? Bool).map { !$0 } ?? result.stdout.contains("\"ok\": false"))
+            if held, let self { self.log(.chief, self.name, .status, "\(kind) held by the ping gate: \(result.stdout)") }
             go(!held, normalizeDelivery(j?["delivery"] as? String))
-        })
+        }
     }
 
     /// Only the issuing provider can receive an approved call's output.
@@ -1851,13 +1846,13 @@ final class Core: ObservableObject {
     private func sendNew(on targetHost: String) {
         let key = hostNorm(targetHost)
         clearingByHost[key, default: 0] += 1
-        ssh("\(chief(on: targetHost)) new", on: targetHost, onExit: { [weak self] _ in
+        executor.run("\(chief(on: targetHost)) new", on: targetHost) { [weak self] _ in
             guard let self else { return }
             let left = max(0, (self.clearingByHost[key] ?? 1) - 1)
             self.clearingByHost[key] = left == 0 ? nil : left
             guard left == 0 else { return }
             self.next()
-        })
+        }
     }
 
     func clear(keepQueue: Bool = false) {
@@ -1886,7 +1881,7 @@ final class Core: ObservableObject {
         guard let r = run, !r.stopping else { return }
         r.stopping = true
         r.status = "Stopping"; r.thinking = false
-        ssh("\(chief(on: r.runHost)) stop", on: r.runHost)
+        executor.run("\(chief(on: r.runHost)) stop", on: r.runHost)
     }
 
     /// tellDone: a chat turn (all but Compact) takes the buttons pressed since the last one (acted) as chat.py's --done, kept
@@ -1902,9 +1897,9 @@ final class Core: ObservableObject {
         tps = 0; outTok = 0
         log(.chief, name, .status, r.watch ? "watch: \(r.question)" : r.checkIn ? "check-in: \(r.question)" : "asked: \(r.question)")
         if !r.watch && !r.checkIn { voice.began(r) }
-        proc = ssh(remote, on: r.runHost, stdin: stdin, mux: false, onLine: { [weak self] l in self?.event(l, r) }, onExit: { [weak self] code in
+        proc = executor.stream(remote, on: r.runHost, stdin: stdin, mux: false, onLine: { [weak self] l in self?.event(l, r) }, onFinish: { [weak self] result in
             guard let self, self.run === r, !r.gotDone else { return }
-            self.lost(r, code)
+            self.lost(r, result.exitCode)
         })
     }
 
@@ -1928,19 +1923,19 @@ final class Core: ObservableObject {
     /// and `send` streamed the same lines), so a refollow neither logs nor speaks anything twice.
     private func followTurn(_ r: Run, _ id: String) {
         r.seen = 0
-        proc = ssh("\(chief(on: r.runHost)) follow \(shellQuote(id))", on: r.runHost, mux: false, onLine: { [weak self] l in
+        proc = executor.stream("\(chief(on: r.runHost)) follow \(shellQuote(id))", on: r.runHost, mux: false, onLine: { [weak self] l in
             guard Core.turnLine(l) != nil else { return }  // counted as event() counts them
             r.seen += 1
             guard r.seen > r.applied else { return }
             r.refollows = 0  // something new: the connection works again
             self?.event(l, r)
-        }, onExit: { [weak self] code in
+        }, onFinish: { [weak self] result in
             guard let self, self.run === r, !r.gotDone else { return }
-            if code == 3 {  // pruned, or cleared from another window: nothing to wait for
+            if result.exitCode == 3 {  // pruned, or cleared from another window: nothing to wait for
                 self.finish(r, ok: false, text: r.resumed ? "The reply that was running when Greenlight quit is gone." : "This reply is no longer on \(hostDisplayName(r.runHost)).")
                 return
             }
-            self.lost(r, code)
+            self.lost(r, result.exitCode)
         })
     }
 
@@ -2204,10 +2199,10 @@ final class Core: ObservableObject {
     /// Tails `h`'s outbox.jsonl: the configured host's, and (macSide) this Mac's too, whose scan asks about its own workspaces.
     func tailOutbox(on h: String = host) {
         let n = seen(h), from = n < 0 ? "$(wc -l < \"$f\" | tr -d ' ')" : "\(n)", main = sameHost(h, host)
-        let p = ssh("f=\(shellPath(hostPaths(for: h).home))/outbox.jsonl; touch \"$f\"; n=\(from); echo \"#start $n $(wc -l < \"$f\" | tr -d ' ')\"; tail -n +$((n+1)) -F \"$f\" 2>/dev/null",
+        let p = executor.stream("f=\(shellPath(hostPaths(for: h).home))/outbox.jsonl; touch \"$f\"; n=\(from); echo \"#start $n $(wc -l < \"$f\" | tr -d ' ')\"; tail -n +$((n+1)) -F \"$f\" 2>/dev/null",
             on: h, mux: false,
             onLine: { [weak self] l in self?.ping(l, from: h) },
-            onExit: { [weak self] _ in  // network drop, sleep, host reboot: reconnect
+            onFinish: { [weak self] _ in  // network drop, sleep, host reboot: reconnect
                 self?.outboxExited(h)
                 if main { self?.serverConnected = false; self?.syncConnected() }
                 DispatchQueue.main.asyncAfter(deadline: .now() + 15) { self?.tailOutbox(on: h) }
@@ -2833,15 +2828,13 @@ final class Core: ObservableObject {
         var cmd = "\(py)/brief.py \(kind) --json --record"
         if uitest { cmd += " --no-model" }
         if let u = awayUntil, !u.isEmpty { cmd += " --away-until \(shellQuote(u))" }
-        var out = ""
-        ssh(cmd, onLine: { out += $0 }, onExit: { code in
-            guard code == 0, let data = out.data(using: .utf8),
-                  let payload = try? JSONDecoder().decode(BriefPayload.self, from: data) else {
+        executor.run(cmd) { result in
+            guard result.succeeded, let payload = result.decode(BriefPayload.self) else {
                 done(nil)
                 return
             }
             done(payload)
-        })
+        }
     }
 
     /// Delivers a brief/handoff to Center's chat, posts one notification (opening chat on click), and optionally speaks it on the voice stage.
@@ -3058,7 +3051,7 @@ final class Core: ObservableObject {
         active()
         let request = plans.begin(text)
         let t0 = Date(), body = dwimJSON(["text": text, "source": source, "focus": focusName ?? "", "pucks": dwimPucks(dwimScopedPucks(pucks, scope()))])
-        var out = "", answered = false
+        var answered = false
         let late = DispatchWorkItem { [weak self] in
             guard let self, self.plans.finish(request), !answered else { return }
             answered = true
@@ -3067,10 +3060,10 @@ final class Core: ObservableObject {
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + Core.planDeadline, execute: late)
         let targetHost = chatHost
-        ssh("\(pyCmd(on: targetHost))/dwim.py plan", on: targetHost, stdin: body, onLine: { out += $0 }, onExit: { [weak self] _ in
+        executor.run("\(pyCmd(on: targetHost))/dwim.py plan", on: targetHost, stdin: body) { [weak self] result in
             guard let self, self.plans.finish(request), !answered else { return }
             answered = true; late.cancel()
-            let o = (try? JSONSerialization.jsonObject(with: Data(out.utf8))) as? [String: Any] ?? [:], ms = Int(Date().timeIntervalSince(t0) * 1000)
+            let o = result.jsonObject() ?? [:], ms = Int(Date().timeIntervalSince(t0) * 1000)
             NSLog("dwim: %@ in %d ms (dwim.py %@): %@", o["route"] as? String ?? "no answer", ms, "\(o["ms"] ?? "?")", o["why"] as? String ?? "")
             guard o["route"] as? String == "direct" else {
                 let why = o["why"] as? String ?? "no answer"
@@ -3079,7 +3072,7 @@ final class Core: ObservableObject {
                 return otherwise(verb.isEmpty ? "" : "(Greenlight's fast path read this as \(verb) but didn't do it: \(why). Confirm with the user, or ask which, before acting.)\n")
             }
             self.direct(o, text: text, ms: ms, on: targetHost, onToast: onToast)
-        })
+        }
     }
 
     private func direct(_ o: [String: Any], text: String, ms: Int, on targetHost: String, onToast: ((DwimToast?) -> Void)?) {
@@ -3113,14 +3106,13 @@ final class Core: ObservableObject {
     }
 
     private func apply(_ o: [String: Any], text: String, id: UUID, on targetHost: String) {
-        var out = ""
         let acts = o["actions"] as? [[String: Any]] ?? []
         let recovery = acts.contains { ["park", "unpark", "hold", "release"].contains($0["verb"] as? String ?? "") }
             ? UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12).lowercased() : nil
         let epoch = chatEpoch
-        ssh("\(pyCmd(on: targetHost))/dwim.py apply", on: targetHost, stdin: dwimJSON(["text": text, "source": o["source"] ?? "chat", "actions": acts, "undo": recovery ?? ""]), onLine: { out += $0 }, onExit: { [weak self] code in
+        executor.run("\(pyCmd(on: targetHost))/dwim.py apply", on: targetHost, stdin: dwimJSON(["text": text, "source": o["source"] ?? "chat", "actions": acts, "undo": recovery ?? ""])) { [weak self] result in
             guard let self else { return }
-            let r = dwimApplyReply(out, failure: "\(hostDisplayName(targetHost)) didn't answer (exit \(code)); outcome unknown", recovery: recovery)
+            let r = dwimApplyReply(result.stdout, failure: "\(hostDisplayName(targetHost)) didn't answer (exit \(result.exitCode)); outcome unknown", recovery: recovery)
             let errs = r["errors"] as? [String] ?? [], done = r["done"] as? [String] ?? [], unchanged = r["unchanged"] as? [String] ?? [], undo = r["undo"] as? String
             let line = (done.isEmpty ? "Nothing changed" : errs.isEmpty && unchanged.isEmpty ? (o["toast"] as? String ?? "Done") : "Changed \(done.joined(separator: ", "))") + (done.isEmpty ? "" : dwimSkipped(o))
             let sameChat = self.chatEpoch == epoch
@@ -3146,7 +3138,7 @@ final class Core: ObservableObject {
             if t.undoing && undo != nil { t.undoing = false; self.show(t, for: nil); return self.undoToast(id) }  // Undo was pressed before the apply came back
             t.undoing = false
             self.show(t, for: Core.toastFor)
-        })
+        }
     }
 
     func show(_ t: DwimToast, for secs: Double?, onToast: ((DwimToast?) -> Void)? = nil) {
@@ -3174,19 +3166,18 @@ final class Core: ObservableObject {
         }
         guard let u = t.undo else { if t.applying { t.undoing = true; show(t, for: nil) }; return }  // still applying: undone as soon as it's in
         t.undoing = true; show(t, for: nil)
-        var out = ""
         let targetHost = t.runHost, epoch = chatEpoch
-        ssh("\(pyCmd(on: targetHost))/dwim.py undo \(shellQuote(u))", on: targetHost, onLine: { out += $0 }, onExit: { [weak self] code in
+        executor.run("\(pyCmd(on: targetHost))/dwim.py undo \(shellQuote(u))", on: targetHost) { [weak self] result in
             guard let self else { return }
             let sameChat = self.chatEpoch == epoch
-            guard let r = dwimUndoReply(out, Int(code)) else {
+            guard let r = dwimUndoReply(result.stdout, Int(result.exitCode)) else {
                 var retry = t; retry.undoing = false; retry.failed = true
                 self.show(retry, for: nil)
                 if sameChat {
                     self.msgs.append(Msg(.note, "Undo didn't finish. Try Undo again."))
                     if self.voice.on { self.voice.say("Undo didn't finish. Try again.") }
                 }
-                self.log(.greenlight, "dwim", .failed, "undo failed (exit \(code))")
+                self.log(.greenlight, "dwim", .failed, "undo failed (exit \(result.exitCode))")
                 return
             }
             let back = r["undone"] as? [String] ?? [], kept = r["kept"] as? [String] ?? []
@@ -3205,7 +3196,7 @@ final class Core: ObservableObject {
                 self.removeToast(t.id)
                 self.show(DwimToast(text: said, runHost: targetHost), for: 4)
             }
-        })
+        }
     }
 }
 

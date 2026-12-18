@@ -17,7 +17,11 @@ struct RepoHostSync {
 /// Settings → Repositories / Memory and the chat's instructions: each read and saved with `dash.py task <op> <arg>` where greenlight runs.
 final class RulesStore: ObservableObject {
     var hostSync: RepoHostSync
-    init(hostSync: RepoHostSync = RepoHostSync()) { self.hostSync = hostSync }
+    var executor: RemoteExecutor
+    init(hostSync: RepoHostSync = RepoHostSync(), executor: RemoteExecutor = defaultExecutor) {
+        self.hostSync = hostSync
+        self.executor = executor
+    }
     @Published var repos = [String]()
     @Published var repo = ""
     @Published var stages = [Stage]()
@@ -126,13 +130,12 @@ final class RulesStore: ObservableObject {
 
     func call(_ op: String, _ arg: String, _ stdin: String = "", onError: (() -> Void)? = nil, _ done: @escaping ([String: Any]) -> Void) {
         pending += 1; busy = true
-        var out = ""
-        ssh("\(py)/dash.py task \(shellQuote(op)) \(shellQuote(arg))", stdin: stdin, onLine: { out += $0 }, onExit: { [weak self] code in
+        executor.run(DashCommand.task(op, arg), on: host, stdin: stdin) { [weak self] result in
             guard let self else { return }
             self.pending = max(0, self.pending - 1); self.busy = self.pending > 0
-            let j = (try? JSONSerialization.jsonObject(with: Data(out.utf8))) as? [String: Any] ?? ["error": noAnswer(host, code)]
+            let j = result.jsonObject() ?? ["error": noAnswer(host: host, result: result)]
             if let e = j["error"] as? String { self.status = e; onError?() } else { done(j) }
-        })
+        }
     }
     private func addRepos(_ payload: [String: Any], local: Bool = false) {
         let list = (payload["repos"] as? [[String: Any]]) ?? []
@@ -179,7 +182,7 @@ final class RulesStore: ObservableObject {
         }) { [weak self] j in
             guard let self else { return }
             if !isLocalHost(host) && !uitest && !selftest {
-                ssh("\(pyCmd(on: "local"))/dash.py task repo-remove \(shellQuote(r))", on: "local", stdin: localBody)
+                self.executor.run(DashCommand.task("repo-remove", r), on: "local", stdin: localBody)
             }
             let aliases = Set([r] + self.repoPaths.filter { $0.value == r }.map(\.key))
             self.repos.removeAll { aliases.contains($0) }
@@ -213,13 +216,12 @@ final class RulesStore: ObservableObject {
             }
         }
         if !isLocalHost(host) && !uitest && !selftest {
-            var rOut = "", hOut = ""
-            ssh("\(pyCmd(on: "local"))/dash.py task repos -", on: "local", onLine: { rOut += $0 }, onExit: { [weak self] code in
-                guard code == 0, let j = (try? JSONSerialization.jsonObject(with: Data(rOut.utf8))) as? [String: Any] else { return }
+            executor.run(DashCommand.task("repos", "-"), on: "local") { [weak self] result in
+                guard result.succeeded, let j = result.jsonObject() else { return }
                 self?.addRepos(j, local: true)
-            })
-            ssh("\(pyCmd(on: "local"))/dash.py task repo-hosts -", on: "local", onLine: { hOut += $0 }, onExit: { [weak self] code in
-                guard code == 0, let self, let j = (try? JSONSerialization.jsonObject(with: Data(hOut.utf8))) as? [String: Any] else { return }
+            }
+            executor.run(DashCommand.task("repo-hosts", "-"), on: "local") { [weak self] result in
+                guard result.succeeded, let self, let j = result.jsonObject() else { return }
                 let parsed = parseRepoHosts(j["hosts"])
                 guard !parsed.isEmpty else { return }
                 // Keep server mode if already known; inherit local Mac-only repos and local needs_mac detection
@@ -236,7 +238,7 @@ final class RulesStore: ObservableObject {
                 }
                 self.repoHosts = combined
                 self.hostSync.merge(combined)
-            })
+            }
         }
         call("instructions-get", "-") { self.instructions = $0["text"] as? String ?? "" }
         call("chat-allow-list", "-") { self.chatAllow = $0["rules"] as? [String] ?? [] }
@@ -288,7 +290,7 @@ final class RulesStore: ObservableObject {
         }) { [weak self] j in
             guard let self else { return }
             if !isLocalHost(host) && !uitest && !selftest {
-                ssh("\(pyCmd(on: "local"))/dash.py task host-set \(shellQuote(r))", on: "local", stdin: mode)
+                self.executor.run(DashCommand.task("host-set", r), on: "local", stdin: mode)
             }
             guard self.hostSeqByRepo[r] == seq else { return }
             if let opts = j["options"] as? [String: String], self.repo == r { self.options = opts; self.loadedDoc["options"] = nil }  // yours now
@@ -377,7 +379,7 @@ final class RulesStore: ObservableObject {
         call("lifecycle-set", r, s) { [weak self] j in
             guard let self else { return }
             if !isLocalHost(host) && !uitest && !selftest {
-                ssh("\(pyCmd(on: "local"))/dash.py task lifecycle-set \(shellQuote(r))", on: "local", stdin: s)
+                self.executor.run(DashCommand.task("lifecycle-set", r), on: "local", stdin: s)
             }
             self.got(j, for: r, clearOnChange: true, applyHost: self.hostSeqByRepo[r] == seq)
             if self.repo == r { self.status = "Saved." }
@@ -394,7 +396,7 @@ final class RulesStore: ObservableObject {
         call("lifecycle-reset", r) { [weak self] j in
             guard let self else { return }
             if !isLocalHost(host) && !uitest && !selftest {
-                ssh("\(pyCmd(on: "local"))/dash.py task lifecycle-reset \(shellQuote(r))", on: "local")
+                self.executor.run(DashCommand.task("lifecycle-reset", r), on: "local")
             }
             self.got(j, for: r, clearOnChange: true, applyHost: self.hostSeqByRepo[r] == seq)
             if self.repo == r { self.status = "Back to the \(self.source) lifecycle." }

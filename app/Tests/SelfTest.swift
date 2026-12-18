@@ -7,6 +7,16 @@ import UserNotifications
 
 // MARK: test runners (--unittest, --selftest)
 
+/// Selects which test suites to run for `--unittest [--filter <substr>]`.
+/// When `filter` matches one or more suite names (case-insensitive substring), only those suites run (skipping all others)
+/// and every check inside them executes. When `filter` matches no suite name, all suites run with check-level substring filtering.
+func selectUnitTestSuites(_ suites: [(name: String, run: () -> Void)], filter: String?) -> (selected: [(name: String, run: () -> Void)], filterChecks: Bool) {
+    guard let f = filter?.lowercased(), !f.isEmpty else { return (suites, false) }
+    let matched = suites.filter { $0.name.lowercased().contains(f) }
+    if !matched.isEmpty { return (matched, false) }
+    return (suites, true)
+}
+
 /// Runs all deterministic offline unit checks (called by both `--unittest` and `--selftest`).
 func runOfflineUnitTests(check: (String, Bool) -> Void) {
     runCoreOfflineUnitTests(check: check)
@@ -16,6 +26,7 @@ func runOfflineUnitTests(check: (String, Bool) -> Void) {
     runPerfOfflineUnitTests(check: check)
     runSessionUnitTests(check: check)
     runRescanCleanupUnitTests(check: check)
+    runRPCUnitTests(check: check)
     check("InputValidation rejects trailing newline in paths and names",
           isValidPosixPath("/tmp/ws-1") && !isValidPosixPath("/tmp/ws-1\n") && !isValidPosixPath("/tmp/../etc")
           && isValidWorkspaceName("ws.1/a") && !isValidWorkspaceName("ws.1\n")
@@ -68,35 +79,75 @@ func unitTest() {
         return nil
     }()
     var total = 0, failed = 0
+    var filterChecks = false
     func check(_ what: String, _ ok: Bool) {
-        if let f = filter, !what.lowercased().contains(f) { return }
+        if filterChecks, let f = filter, !what.lowercased().contains(f) { return }
         total += 1
         if !ok { failed += 1 }
         print(ok ? "ok  " : "FAIL", what)
         fflush(stdout)
     }
-    runOfflineUnitTests(check: check)
-    check("--unittest keeps transcripts in a per-process dir, not the real Application Support", support.path.hasSuffix("greenlight-unittest-\(ProcessInfo.processInfo.processIdentifier)"))
-    let c = Core(session: -9003)
-    runGlanceRenderUnitTests(c, check: check)
-    runInboxUnitTests(c, check: check)
-    runNotifyDiagUnitTests(check: check)
-    runDeskUnitTests(check: check)
-    runBriefUnitTests(check: check)
-    runAwayHoursUnitTests(check: check)
-    runAwaySendingReconcileTests(check: check)
-    runAwayBudgetTests(check: check)
-    runProjectNotificationTests(check: check)
-    runAudioDeviceUnitTests(check: check)
-    try? FileManager.default.removeItem(at: c.transcriptFile)
-    try? FileManager.default.removeItem(at: c.questionsURL)
-    runCoreUnitTests(check: check)
-    runDesktopAnswerTests(check: check)
-    runVoiceEngineUnitTests(check: check)
+    var sharedCoreInstance: Core?
+    func sharedCore() -> Core {
+        if let existing = sharedCoreInstance { return existing }
+        let created = Core(session: -9003)
+        sharedCoreInstance = created
+        return created
+    }
+    let suites: [(name: String, run: () -> Void)] = [
+        ("core-offline", { runCoreOfflineUnitTests(check: check) }),
+        ("glance-offline", { runGlanceOfflineUnitTests(check: check) }),
+        ("voice-offline", { runVoiceOfflineUnitTests(check: check) }),
+        ("palette", { runPaletteOfflineUnitTests(check: check) }),
+        ("perf", { runPerfOfflineUnitTests(check: check) }),
+        ("session", { runSessionUnitTests(check: check) }),
+        ("rescan-cleanup", { runRescanCleanupUnitTests(check: check) }),
+        ("rpc", { runRPCUnitTests(check: check) }),
+        ("input-validation", {
+            check("InputValidation rejects trailing newline in paths and names",
+                  isValidPosixPath("/tmp/ws-1") && !isValidPosixPath("/tmp/ws-1\n") && !isValidPosixPath("/tmp/../etc")
+                  && isValidWorkspaceName("ws.1/a") && !isValidWorkspaceName("ws.1\n")
+                  && isValidRepoName("my-repo.1") && !isValidRepoName(".hidden") && !isValidRepoName("my-repo\n")
+                  && isValidSessionName("mc-abc_1") && !isValidSessionName("mc-abc\n")
+                  && isValidTranscriptCursor("ws.1:42") && !isValidTranscriptCursor("ws.1:42\n")
+                  && isValidMoveKind("fix_ci") && !isValidMoveKind("fix_ci\n"))
+            check("parseCSSColor parses rgb() and color(srgb ...)",
+                  parseCSSColor("rgb(255, 0, 128)") != nil
+                  && parseCSSColor("color(srgb 0.2 0.4 0.6)") != nil
+                  && parseCSSColor("rgba(0, 0, 0, 0.5)") == nil
+                  && parseCSSColor("not-a-color") == nil)
+        }),
+        ("unittest-env", {
+            check("--unittest keeps transcripts in a per-process dir, not the real Application Support",
+                  support.path.hasSuffix("greenlight-unittest-\(ProcessInfo.processInfo.processIdentifier)"))
+        }),
+        ("glance-render", { runGlanceRenderUnitTests(sharedCore(), check: check) }),
+        ("inbox", { runInboxUnitTests(sharedCore(), check: check) }),
+        ("notify-diag", { runNotifyDiagUnitTests(check: check) }),
+        ("desk", { runDeskUnitTests(check: check) }),
+        ("brief", { runBriefUnitTests(check: check) }),
+        ("away-hours", { runAwayHoursUnitTests(check: check) }),
+        ("away-reconcile", { runAwaySendingReconcileTests(check: check) }),
+        ("away-budget", { runAwayBudgetTests(check: check) }),
+        ("project-notifications", { runProjectNotificationTests(check: check) }),
+        ("audio-device", { runAudioDeviceUnitTests(check: check) }),
+        ("core", { runCoreUnitTests(check: check) }),
+        ("desktop-answer", { runDesktopAnswerTests(check: check) }),
+        ("voice-engine", { runVoiceEngineUnitTests(check: check) }),
+        ("gemini", { runGeminiUnitTests(check: check) }),
+        ("settings-accessibility", { runSettingsChoiceAccessibilityTest(check: check) }),
+    ]
+    let plan = selectUnitTestSuites(suites, filter: filter)
+    filterChecks = plan.filterChecks
+    for suite in plan.selected {
+        suite.run()
+    }
+    if let c = sharedCoreInstance {
+        try? FileManager.default.removeItem(at: c.transcriptFile)
+        try? FileManager.default.removeItem(at: c.questionsURL)
+    }
     try? FileManager.default.removeItem(at: transcript)
     try? FileManager.default.removeItem(at: questionsFile)
-    runGeminiUnitTests(check: check)
-    runSettingsChoiceAccessibilityTest(check: check)
     if let suite = uitestSuiteName { dropDomain(suite) }  // exit() skips applicationWillTerminate
     let elapsed = String(format: "%.2f", Date().timeIntervalSince(t0))
     if failed > 0 {
