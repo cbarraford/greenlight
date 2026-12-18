@@ -60,6 +60,7 @@ GUI_WAIT_SECS = 30 * 60  # The single desktop serves CI first, then local suites
 SYNC_EXCLUDES = (
     ".git", "DerivedData", ".build", "Pods", "node_modules", ".swiftpm", "Carthage",
     "*.xcresult", ".DS_Store", "__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache",
+    "target", "vendor", ".venv", "venv", ".gradle", ".terraform", "bin", "obj", "cmake-build-*",
 )
 # Mapping of gate name -> argv executed inside the checkout (no shell=True)
 GATE_CMDS: dict[str, list[str]] = {
@@ -89,7 +90,7 @@ CI_CHECK_GATE_MAP: dict[str, tuple[str, ...]] = {
 
 
 def default_local_max_slots() -> int:
-    """Default local tryout slot count: 1 on macOS (8 GB mini), up to 4 on multi-core non-macOS hosts."""
+    """Default local tryout slot count: 1 on macOS, up to 4 on multi-core non-macOS hosts."""
     if sys.platform == "darwin":
         return DEFAULT_MAX_SLOTS
     return min(4, max(1, (os.cpu_count() or 4) // 8))
@@ -1631,7 +1632,7 @@ def _execute_pending_gates(
             slot_wait_secs=slot_wait, gate_timeout=gate_to, budget_secs=eff_budget,
         )
         if _needs_mac_runner(pending, want_screenshots, want_fuzz) and sys.platform != "darwin" and not configured_hosts(cfg):
-            bundle.setdefault("unproven", []).append("macOS verification host not configured (set tryout.host or --host mini)")
+            bundle.setdefault("unproven", []).append("macOS verification host not configured (set tryout.host or --host <mac-host>)")
         return bundle
     loc_gates = [g for g in pending if g not in MAC_ONLY_GATES]
     rem_gates = [g for g in pending if g in MAC_ONLY_GATES]
@@ -1744,7 +1745,7 @@ def run_tryout(
     budget_secs: float | None = None,
     require: bool = False,
 ) -> dict[str, Any]:
-    """Orchestrate a full local or remote (`mini`) try-out run, pull artifacts, optionally grade and record."""
+    """Orchestrate a full local or remote try-out run, pull artifacts, optionally grade and record."""
     root = Path(os.path.realpath(str(cwd)))
     cfg = load_config(root)
     plan = make_plan(root, base=base, host=host)

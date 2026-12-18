@@ -212,9 +212,6 @@ extension SettingsView {
             row("Shortcut", "Press it in any app to dictate to the chat.") { shortcutEditor }
         }
         box("Voice mode") {
-            row("Anthropic key", "Says what \(c.name) is doing on the voice stage when it's been quiet a while. Stored in your Keychain; without it the line names the step.") {
-                Button("Set key…") { actions.askKey("anthropic", "Anthropic API key", "voice mode's status line (Claude Haiku 5.5)") }
-            }
             row("Speaking voice", Speech.shared.status.isEmpty ? speakingHint : Speech.shared.status) {
                 Picker("Speaking voice", selection: Binding(get: { Speech.shared.kind }, set: { ud.set($0, forKey: "speech"); preview.stop(); Speech.shared.stop(); Speech.shared.warm(); c.voiceTest = ""; c.objectWillChange.send() })) {
                     ForEach(Speech.kinds, id: \.0) { Text($0.1).tag($0.0) }

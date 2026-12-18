@@ -10,7 +10,7 @@ When running inside a Greenlight Basement pane, your shell has `GREENLIGHT_SESSI
 ## Common Commands
 
 ```sh
-gl_pane() { python3 "$HOME/.claude/skills/greenlight/scripts/greenlight.py" pane "$@"; }
+gl_pane() { python3 "${GREENLIGHT_CODE:-$HOME/.claude/skills/greenlight}/scripts/greenlight.py" pane "$@"; }
 
 # List all panes in the current workspace (marks your own session with current=true)
 gl_pane ls --workspace "$PWD" --json

@@ -23,6 +23,7 @@ def test_all_unattended_routes_require_a_pinned_audit(monkeypatch, forge, via, v
     monkeypatch.setattr(gl, "lifecycle_doc", lambda _: {"options": opts, "stages": [{"key": "verified"}, {"key": "merge"}]})
     monkeypatch.setattr(gl, "repo_bot", lambda _: "bot")
     monkeypatch.setattr(gl, "repo_human_approval", lambda _: via != "no_approval")
+    monkeypatch.setitem(gl.CONFIG, "auto_merge", True)
     full_send = Mock(return_value=via == "full_send")
     monkeypatch.setattr(gl, "_full_send_may_merge", full_send)
     check = Mock(return_value=verdict)

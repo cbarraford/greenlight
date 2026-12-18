@@ -7781,6 +7781,181 @@ test("chief's list: nudge, close, drop, chat actions and narrow 480px layout wit
   assert.equal(await page.locator(".toast").count(), 0, "peer broadcast does not pop a toast");
 });
 
+test("chief's list: mc.paths scopes rows, badge counts, empty state, search, dual-host and workspace hex chips (#737)", async page => {
+  const now = Math.floor(Date.now() / 1000);
+  const s = tasksSnap([]);
+  s.pucks = [
+    {...puck("ws-alpha", "Alpha work", "working"), path: "/wt/alpha/ws-alpha", branch: "ws-beta", repo: "alpha", project: "acme/alpha", _runHost: "devbox"},
+    {...puck("ws-beta", "Beta work", "working"), path: "/wt/beta/ws-beta", repo: "beta", project: "acme/beta", _runHost: "devbox"},
+    {...puck("beta", "Beta checkout", "working"), path: "/wt/beta/beta", repo: "beta", project: "acme/beta", _runHost: "devbox"},
+    {...puck("twin-ws", "Twin on devbox", "working"), path: "/wt/alpha/twin-ws", repo: "alpha", project: "acme/alpha", _runHost: "devbox"},
+    {...puck("twin-ws", "Twin on local", "working"), path: "/wt/beta/twin-ws", repo: "beta", project: "acme/beta", _runHost: "local"},
+    {...puck("shared-idle", "Beta active twin", "working"), path: "/wt/beta/shared-idle", repo: "beta", project: "acme/beta", _runHost: "devbox"},
+    {...puck("live-dir-ws", "Dir live work", "working"), path: "/wt/dirproj/live-dir-ws", repo: "dirrepo", project: "acme/dirproj", _runHost: "devbox"},
+  ];
+  s.trees = [
+    {name: "shared-idle", path: "/wt/alpha/shared-idle", project: "alpha", branch: "feat/shared-idle", _runHost: "devbox"},
+  ];
+  s.tasks = [
+    {id: "t-a-ws", ts: now - 100000, status: "open", stalled: true, text: "Alpha stalled task",
+      done_when: "ci_green", links: {workspaces: ["ws-alpha"], mr: "#1", issue: null, chat: "main"},
+      projects: ["acme/alpha"], paths: ["/wt/alpha/ws-alpha"], _runHost: "devbox", last_note: "CI red", last_note_ts: now - 300},
+    {id: "t-a-gone", ts: now - 7200, status: "done", stalled: false, text: "Alpha cleaned-up task",
+      done_when: "workspace_removed", links: {workspaces: ["gone-alpha"], mr: null, issue: null, chat: "main"},
+      projects: ["acme/alpha"], paths: ["/wt/alpha/gone-alpha"], _runHost: "devbox", evidence: "removed", closed_at: now - 200},
+    {id: "t-a-unlinked", ts: now - 1800, status: "open", stalled: false, text: "Alpha unlinked reminder",
+      done_when: "manual", links: {workspaces: [], mr: null, issue: null, chat: "main_window"},
+      projects: ["acme/alpha"], paths: [], _runHost: "devbox", last_note: "created", last_note_ts: now - 1800},
+    {id: "t-a-slash", ts: now - 1500, status: "open", stalled: false, text: "Alpha slashed branch",
+      done_when: "manual", links: {workspaces: ["feat/beta"], mr: null, issue: null, chat: "main"},
+      projects: ["acme/alpha"], paths: [], _runHost: "devbox", last_note: "created", last_note_ts: now - 1500},
+    {id: "t-a-idle-tree", ts: now - 1400, status: "open", stalled: false, text: "Alpha idle tree task",
+      done_when: "manual", links: {workspaces: ["shared-idle"], mr: null, issue: null, chat: "main"},
+      projects: [], paths: [], _runHost: "devbox", last_note: "created", last_note_ts: now - 1400},
+    {id: "t-a-tree-branch", ts: now - 1350, status: "open", stalled: false, text: "Alpha tree branch task",
+      done_when: "manual", links: {workspaces: ["feat/shared-idle"], mr: null, issue: null, chat: "main"},
+      projects: [], paths: [], _runHost: "devbox", last_note: "created", last_note_ts: now - 1350},
+    {id: "t-b-ws", ts: now - 1200, status: "open", stalled: false, text: "Beta active task",
+      done_when: "mr_merged", links: {workspaces: ["ws-beta"], mr: "#2", issue: null, chat: "main"},
+      projects: ["acme/beta"], paths: ["/wt/beta/ws-beta"], _runHost: "devbox", last_note: "in review", last_note_ts: now - 100},
+    {id: "t-b-mr-url", ts: now - 900, status: "waiting", stalled: false, text: "Beta legacy URL MR task",
+      done_when: "mr_merged", links: {workspaces: [], mr: "https://gitlab.example.com/acme/beta/-/merge_requests/99", issue: null, chat: "main"},
+      _runHost: "devbox", last_note: "waiting", last_note_ts: now - 50},
+    {id: "t-other-org", ts: now - 800, status: "open", stalled: false, text: "Other org alpha namesake",
+      done_when: "mr_merged", links: {workspaces: [], mr: "otherorg/alpha#5", issue: null, chat: "main"},
+      _runHost: "devbox", last_note: "created", last_note_ts: now - 800},
+    {id: "t-twin-local", ts: now - 700, status: "open", stalled: false, text: "Local twin beta task",
+      done_when: "manual", links: {workspaces: ["twin-ws"], mr: null, issue: null, chat: "main"},
+      projects: [], paths: [], _runHost: "local", last_note: "created", last_note_ts: now - 700},
+    {id: "t-devbox-twin-cross", ts: now - 650, status: "open", stalled: false, text: "Devbox cross host twin",
+      done_when: "manual", links: {workspaces: ["twin-ws", "ws-beta"], mr: null, issue: null, chat: "main"},
+      projects: [], paths: [], _runHost: "devbox", last_note: "created", last_note_ts: now - 650},
+    {id: "t-dir-only", ts: now - 620, status: "open", stalled: false, text: "Dir-only cleaned task",
+      done_when: "manual", links: {workspaces: ["old-dir-ws"], mr: null, issue: null, chat: "main"},
+      projects: [], paths: ["/wt/dirproj/old-dir-ws"], _runHost: "devbox", last_note: "created", last_note_ts: now - 620},
+    {id: "t-dir-live", ts: now - 615, status: "open", stalled: false, text: "Dir-only live puck task",
+      done_when: "manual", links: {workspaces: ["live-dir-ws"], mr: null, issue: null, chat: "main"},
+      projects: [], paths: [], _runHost: "devbox", last_note: "created", last_note_ts: now - 615},
+    {id: "t-dir-mr", ts: now - 610, status: "open", stalled: false, text: "Dir-only project MR task",
+      done_when: "mr_merged", links: {workspaces: [], mr: "acme/dirproj#11", issue: null, chat: "main"},
+      projects: ["acme/dirproj"], paths: [], _runHost: "devbox", last_note: "created", last_note_ts: now - 610},
+    {id: "t-cross", ts: now - 600, status: "open", stalled: false, text: "Cross-project coordination",
+      done_when: "manual", links: {workspaces: ["ws-alpha", "ws-beta"], mr: null, issue: null, chat: "main"},
+      projects: [], paths: [], _runHost: "devbox", last_note: "created", last_note_ts: now - 600},
+    {id: "t-global", ts: now - 500, status: "waiting", stalled: false, text: "Global unscoped task",
+      done_when: "manual", links: {workspaces: [], mr: null, issue: null, chat: "main"},
+      projects: [], paths: [], _runHost: "devbox", last_note: "created", last_note_ts: now - 500},
+  ];
+  await page.evaluate(snap => mc.update(snap), s);
+  await page.click("#bar .seg button[data-view=tasks]");
+
+  // All projects: all 16 tasks visible; stalled count is 1 (with asks class).
+  assert.equal(await page.locator("#chief-list .clrow").count(), 16);
+  assert.equal(await page.textContent("#bar .seg button[data-view=tasks] .fsn"), "1");
+  assert.equal(await page.locator("#bar .seg button[data-view=tasks] .fsn.asks").count(), 1);
+
+  // Select alpha: alpha tasks + idle tree + tree branch + cross + devbox twin cross + global (9 total: 8 active, 1 stalled, 1 done).
+  // Note ws-alpha has branch "ws-beta", proving exact out-of-view name "ws-beta" is NOT shadowed by in-view branch match!
+  await page.evaluate(() => mc.paths(["/wt/alpha/ws-alpha", "/wt/alpha/twin-ws", "/wt/alpha/shared-idle"], ["alpha"]));
+  const alphaIds = await page.$$eval("#chief-list .clrow", es => es.map(e => e.dataset.task).sort());
+  assert.deepEqual(alphaIds, ["t-a-gone", "t-a-idle-tree", "t-a-slash", "t-a-tree-branch", "t-a-unlinked", "t-a-ws", "t-cross", "t-devbox-twin-cross", "t-global"]);
+  assert.equal(await page.textContent("#bar .seg button[data-view=tasks] .fsn"), "1");
+  assert.equal(await page.getAttribute("#bar .seg button[data-view=tasks]", "aria-label"), "Chief's list, 8 open, 1 stalled");
+  // Cross-project task's in-view hex chip is a clickable button, while out-of-scope ws-beta is a non-clickable span (never shadowed by ws-alpha's branch).
+  assert.equal(await page.locator(".clrow[data-task=t-cross] button.clhex[data-ws=ws-alpha]").count(), 1);
+  assert.equal(await page.locator(".clrow[data-task=t-cross] button.clhex[data-ws=ws-beta]").count(), 0);
+  assert.equal(await page.locator(".clrow[data-task=t-cross] span.clhex.gone[data-ws=ws-beta]").count(), 1);
+
+  // Select beta: slashed branch feat/beta in alpha must NOT leak into beta; devbox twin-ws chip must NOT bind to local's twin-ws.
+  await page.evaluate(() => mc.paths(["/wt/beta/ws-beta", "/wt/beta/beta", "/wt/beta/twin-ws", "/wt/beta/shared-idle"], ["beta"]));
+  const betaIds = await page.$$eval("#chief-list .clrow", es => es.map(e => e.dataset.task).sort());
+  assert.deepEqual(betaIds, ["t-a-idle-tree", "t-b-mr-url", "t-b-ws", "t-cross", "t-devbox-twin-cross", "t-global", "t-twin-local"]);
+  assert.equal(await page.textContent("#bar .seg button[data-view=tasks] .fsn"), "7");
+  assert.equal(await page.locator("#bar .seg button[data-view=tasks] .fsn.asks").count(), 0);
+  assert.equal(await page.getAttribute("#bar .seg button[data-view=tasks]", "aria-label"), "Chief's list, 7 open");
+  assert.equal(await page.locator(".clrow[data-task=t-devbox-twin-cross] button.clhex[data-ws=twin-ws]").count(), 0, "devbox task never binds chip to local twin-ws");
+  assert.equal(await page.locator(".clrow[data-task=t-devbox-twin-cross] span.clhex.gone[data-ws=twin-ws]").count(), 1);
+
+  // Dir-only project (dirs passed as 3rd argument to mc.paths) includes cleaned, live puck, project MR, and global tasks, with clickable live hex chip.
+  await page.evaluate(() => mc.paths([], [], ["/wt/dirproj"]));
+  const dirIds = await page.$$eval("#chief-list .clrow", es => es.map(e => e.dataset.task).sort());
+  assert.deepEqual(dirIds, ["t-dir-live", "t-dir-mr", "t-dir-only", "t-global"]);
+  assert.equal(await page.locator(".clrow[data-task=t-dir-live] button.clhex[data-ws=live-dir-ws]").count(), 1);
+
+  // Search inside beta never matches hidden alpha tasks.
+  await page.evaluate(() => mc.paths(["/wt/beta/ws-beta", "/wt/beta/twin-ws"], ["beta"]));
+  await page.fill("#q", "Alpha unlinked");
+  assert.match(await page.textContent("#chief-list .clempty h3"), /No matching tasks/);
+  await page.fill("#q", "");
+
+  // Narrow to an empty project with no global tasks -> project-filtered empty state with Show all projects button.
+  const noGlobal = structuredClone(s);
+  noGlobal.tasks = noGlobal.tasks.filter(t => t.id !== "t-global");
+  await page.evaluate(snap => mc.update(snap), noGlobal);
+  await page.evaluate(() => mc.paths([], ["gamma"]));
+  assert.equal(await page.locator("#chief-list .clrow").count(), 0);
+  assert.equal(await page.locator("#bar .seg button[data-view=tasks] .fsn").count(), 0);
+  assert.match(await page.textContent("#chief-list .clempty h3"), /No tasks in this project/);
+  await page.click("#chief-list .clempty button");
+  assert.deepEqual((await posts(page, "project")).at(-1), {cmd: "project", only: null});
+  assert.equal(await page.locator("#chief-list .clrow").count(), 15);
+});
+
+test("hover card disables stage action buttons and suppresses stuck UI when any live pane is active, and refreshes open card on snapshot update", async page => {
+  const base = {
+    ...puck("agy-live", "Fix agy flicker", "done"),
+    state: "raised",
+    owner: "agent",
+    step: "ci_green",
+    mr: {iid: 77, ref: "#77", title: "Fix agy flicker", state: "opened", pipeline: "failed", target_branch: "main"},
+    moves: [{kind: "ci", repo: "greenlight", prompt: "Fix CI", jobs: ["test-py"]}],
+    attempts: {count: 1, same_sha: 1, stuck: true, step: "ci_green", reason: "Tried 1× · 2 uncommitted files"},
+  };
+  await page.evaluate(s => mc.update(s), {...SNAP, pucks: [base]});
+  await page.hover(".cell[data-name='agy-live']");
+  await page.waitForSelector("#hcard");
+  // Initially idle + stuck -> shows stuck Ask Chief UI
+  assert.equal(await page.locator("#hcard .mv.stuck").count(), 1, "idle stuck puck shows stuck card");
+  assert.match(await page.textContent("#hcard .mv.stuck"), /Tried 1×/);
+
+  // Live snapshot arrives with a sibling active pane (any_active: true) while card is still open -> refreshes in place
+  const withActive = {...base, state: "working", agent: {...base.agent, state: "done", any_active: true, active_panes: 1}};
+  await page.evaluate(s => mc.update(s), {...SNAP, pucks: [withActive]});
+  assert.equal(await page.locator("#hcard .mv.stuck").count(), 0, "stuck UI suppressed when any live pane is active");
+  assert.equal(await page.locator("#hcard .mv .go").isDisabled(), true, "stage action button disabled while live pane is active");
+  assert.match(await page.textContent("#hcard .mv .go small"), /Unlocks when the agent stops/);
+
+  // Also suppressed when agent is settling or waiting
+  const waitingPuck = {...base, agent: {...base.agent, state: "waiting", any_active: true, active_panes: 1}};
+  await page.evaluate(s => mc.update(s), {...SNAP, pucks: [waitingPuck]});
+  assert.equal(await page.locator("#hcard .mv.stuck").count(), 0, "stuck UI suppressed while pane is waiting");
+  assert.equal(await page.locator("#hcard .mv .go").isDisabled(), true, "stage action button disabled while pane is waiting");
+});
+
+test("cleanup-skipped merged puck stays on Done shelf and shows page callout", async page => {
+  const merged = {
+    name: "oss-phase-1", path: "/r/oss-phase-1", project: "cbarraford/greenlight", repo: "greenlight",
+    goal: "OSS phase 1", state: "done", why: "goal reached", step: "done", owner: "done",
+    agent: {state: "done", type: "agy", last: ""},
+    mr: {iid: 740, ref: "#740", title: "OSS phase 1", state: "merged", target_branch: "main"},
+    cleanup_skip: {code: "local_commits", reason: "MR #740 merged, but local commits aren't in the MR head or any remote", commits: ["827f40b9 follow-up tweak"]},
+  };
+  await page.evaluate(s => {
+    mc.bell(1, false, [{id: "q-clean", text: "Finished workspaces cleanup.py won't delete", options: [], ws: ["oss-phase-1"], kind: "cleanup"}]);
+    mc.update(s);
+  }, {...SNAP, pucks: [merged]});
+  assert.equal(await page.locator(".cell[data-name='oss-phase-1']").count(), 0, "cleanup ping does not lift merged puck onto active hex field");
+  const chip = page.locator(".shelf .chip").first();
+  assert.match(await chip.textContent(), /merged · local commits/);
+  await chip.click();
+  await page.waitForSelector("#wp-cskip");
+  const box = await page.textContent("#wp-cskip");
+  assert.match(box, /Cleanup skipped/);
+  assert.match(box, /827f40b9 follow-up tweak/);
+  assert.match(box, /Inspect diff/);
+  assert.match(box, /Discard & remove/);
+});
+
 test("full send confidence dial: detents, slider keyboard control, YOLO indicator, persistence and error rollback (#743)", async page => {
   // Visible even when Full send has zero workspaces
   await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, {ts: 1, scanned: 1, pucks: [puck("plan-a", "Alpha", "working")]});

@@ -11,6 +11,7 @@ import subprocess
 import tempfile
 import time
 import unicodedata
+import urllib.parse
 from pathlib import Path
 
 import bins
@@ -43,10 +44,41 @@ def git(path, *args):
     return p.stdout.strip() if p.returncode == 0 else ""
 
 
+SSH_HOST_ALIASES = {"ssh.github.com": "github.com", "altssh.gitlab.com": "gitlab.com"}
+
+
+def parse_remote_url(remote):
+    """Parse SSH/HTTPS/SCP git remote URL -> (host, path) or (None, None).
+    Normalizes ssh.github.com / altssh.gitlab.com, strips userinfo, ports, and trailing .git/."""
+    u = (remote or "").strip()
+    if not u:
+        return None, None
+    if "://" in u:
+        p = urllib.parse.urlparse(u)
+        host = (p.hostname or "").lower()
+        path = p.path.lstrip("/")
+    else:
+        m = re.fullmatch(r"(?:[A-Za-z0-9._-]+@)?([^:/]+):(.+)", u)
+        if not m:
+            return None, None
+        host, path = m[1].lower(), m[2].lstrip("/")
+    host = SSH_HOST_ALIASES.get(host, host)
+    path = re.sub(r"\.git/?$", "", path).rstrip("/")
+    return (host, path) if host and path else (None, None)
+
+
 def project_id(remote):
     # git@gitlab.com:acme/widgets.git | https://gitlab.com/acme/widgets -> git:gitlab.com/acme/widgets
-    m = re.search(r"(?:@|://)([^/:]+)[:/](.+?)(?:\.git)?/?$", remote)
-    return f"git:{m[1]}/{m[2]}" if m else None
+    host, path = parse_remote_url(remote)
+    return f"git:{host}/{path}" if host and path else None
+
+
+def _primary_remote_url(path):
+    for name in ("origin", "upstream"):
+        if url := git(path, "remote", "get-url", name):
+            return url
+    remotes = [r for r in git(path, "remote").splitlines() if r.strip()]
+    return git(path, "remote", "get-url", remotes[0]) if len(remotes) == 1 else ""
 
 
 def git_roots(path):
@@ -62,7 +94,7 @@ def git_info(path):
     return {"path": path, "branch": git(path, "symbolic-ref", "-q", "HEAD") if common else "",
             "isMainWorktree": bool(common) and git(path, "rev-parse", "--path-format=absolute", "--git-dir") == common,
             "repoId": repo, "repo": Path(repo).name if repo else "",
-            "projectId": common and project_id(git(path, "remote", "get-url", "origin"))}
+            "projectId": common and project_id(_primary_remote_url(path))}
 
 
 SCRATCH_ROOTS = None  # tests: a tuple in place of scratch_roots()'s
@@ -744,11 +776,27 @@ def codex_scan(lines):
     return said
 
 
-def agy_turn(path, since_ms=None):
-    """The latest assistant reply from Antigravity's newest transcript.jsonl for `path`, scoped to `since_ms`."""
+def _agy_turn_by_sid(root, session_id, since_ms):
+    tr = root / "brain" / str(session_id) / ".system_generated" / "logs" / "transcript.jsonl"
+    try:
+        st = tr.stat()
+    except OSError:
+        return ""
+    if st.st_size <= 0 or (since_ms and st.st_mtime * 1000 < since_ms):
+        return ""
+    try:
+        return _scan_turn_file(tr, st, "agy", agy_scan)
+    except OSError:
+        return ""
+
+
+def agy_turn(path, since_ms=None, *, session_id=None, exclude_sids=None):
+    """The latest assistant reply from Antigravity's transcript.jsonl for `path`, scoped to `since_ms` and optional `session_id`."""
+    root = Path(os.environ.get("AGY_HOME") or Path.home() / ".gemini/antigravity-cli")
+    if session_id:
+        return _agy_turn_by_sid(root, session_id, since_ms)
     import agent_sessions  # noqa: PLC0415 - imports greenlight, which imports this module
 
-    root = Path(os.environ.get("AGY_HOME") or Path.home() / ".gemini/antigravity-cli")
     db_path = root / "conversation_summaries.db"
     try:
         if not path or not db_path.is_file():
@@ -756,9 +804,10 @@ def agy_turn(path, since_ms=None):
     except OSError:
         return ""
     uri_map = agent_sessions._agy_uri_map({path})
+    excluded = set(exclude_sids) if exclude_sids else set()
     best = None
     for sid, keys, _ in agent_sessions._load_agy_rows(db_path):
-        if not any(k in uri_map for k in keys):
+        if sid in excluded or not any(k in uri_map for k in keys):
             continue
         tr = root / "brain" / sid / ".system_generated" / "logs" / "transcript.jsonl"
         try:
@@ -821,12 +870,12 @@ def codex_turn(path, since_ms=None, login=None):
         return ""
 
 
-def agent_said(kind, path, since_ms=None, login=None):
+def agent_said(kind, path, since_ms=None, login=None, *, session_id=None, exclude_sids=None):
     """Latest assistant reply from the transcript for Claude, Antigravity, or Codex, scoped to `since_ms`."""
     if kind == "claude":
         return claude_turn(path, since_ms=since_ms, login=login)[1]
     if kind == "agy":
-        return agy_turn(path, since_ms=since_ms)
+        return agy_turn(path, since_ms=since_ms, session_id=session_id, exclude_sids=exclude_sids)
     if kind == "codex":
         return codex_turn(path, since_ms=since_ms, login=login)
     return ""
@@ -886,7 +935,7 @@ def footer_start(rows):
 
 
 CLAUDE_SPIN_RE = re.compile(r"^[·✢✳✶✻✽*]\s\S.*…\s*\(\d+[hms]\b")  # its status text may hold a ( before the …
-TRAY_RE = re.compile(r"^●\s+(?:\[\d{2}:\d{2}:\d{2}\]|Agent\s*\()")  # agy's background-task / subagent row: under its spinner or divider, not its output
+TRAY_RE = re.compile(r"^[●◯]\s+(?:\[\d{2}:\d{2}:\d{2}\]|Agent\s*\(|\d+\s+(?:background\s+)?(?:tasks?|subagents?|agents?)\b)")  # agy's background-task / subagent row: under its spinner or divider, not its output
 
 
 def spinner_above(lines):
@@ -1155,7 +1204,7 @@ BG_SHELLS_MAX_H = 2  # ponytail: a server an agent left running reads as work th
 _SHELLS_CHIP_RE = re.compile(r"(?:^|\s·)\s*\d+ shells?(?:\s+·|$)")  # Claude's mode line: "-- INSERT -- ⏵⏵ … · 2 shells · ← 1 agent"
 _MODE_LINE_RE = re.compile(r"^(?:-- (?:INSERT|NORMAL|VISUAL(?:\s+(?:LINE|BLOCK))?|REPLACE) --|⏵⏵|⏸|\? for shor)")
 _AGY_TASK_DONE_RE = re.compile(r"\b(?:done|completed|finished|failed|error|exited|cancelled|canceled|stopped)\b", re.I)
-_AGY_TASK_ACTIVE_RE = re.compile(r"\b(?:running|working|generating|thinking)\b", re.I)
+_AGY_TASK_ACTIVE_RE = re.compile(r"\b(?:running|working|generating|thinking|waiting|starting|pending|queued|active|spawning)\b", re.I)
 
 
 def _shells_first_seen(turn, now_ms):

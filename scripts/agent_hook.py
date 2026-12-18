@@ -14,6 +14,7 @@ Modes:
 """
 import argparse
 import json
+import os
 import re
 import shlex
 import shutil
@@ -187,12 +188,32 @@ def handle_agy_pre_tool(payload):
     return {"decision": "ask"}
 
 
+def _workspace_is_merged(cwd):
+    """True when `$GREENLIGHT_HOME/last.json` already records `cwd`'s MR/PR as merged or closed (fast local check)."""
+    home = Path(os.environ.get("GREENLIGHT_HOME") or Path.home() / ".greenlight")
+    last = home / "last.json"
+    try:
+        data = json.loads(last.read_text())
+        target = os.path.normpath(os.path.realpath(str(cwd)))
+        for row in data.get("rows") or ():
+            rpath = row.get("path")
+            if not rpath:
+                continue
+            if os.path.normpath(os.path.realpath(rpath)) == target:
+                return str((row.get("mr") or {}).get("state") or "").lower() in ("merged", "closed")
+    except (OSError, ValueError, TypeError, AttributeError):
+        return False
+    return False
+
+
 def handle_agy_stop(payload, root=ROOT):
     if payload.get("continuationActive"):
         return {}
     if payload.get("terminationReason") not in (None, "", "NO_TOOL_CALL"):
         return {}
     cwd = Path(payload.get("cwd") or root)
+    if _workspace_is_merged(cwd):
+        return {}
     if not (cwd / "scripts" / "check_safety.py").is_file() or not _has_dirty_tracked(cwd):
         return {}
     errs = _fast_lint(cwd)
@@ -218,6 +239,8 @@ ASK_REASON = ("You ended your turn on a question to me in plain text, which I ca
 def handle_claude_stop_ask(payload):
     """Claude Stop: {"decision": "block", "reason"} when the turn ends on a question to me, else {}."""
     if payload.get("stop_hook_active"):
+        return {}
+    if payload.get("cwd") and _workspace_is_merged(payload["cwd"]):
         return {}
     text = ASK_NOISE.sub("", str(payload.get("last_assistant_message") or "")).strip()
     paras = re.split(r"\n\s*\n", text)

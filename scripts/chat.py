@@ -562,24 +562,26 @@ def _allowed_task_workspaces(allow_map):
 
 
 def _task_in_window(task, allowed_names, terms, query):
-    """In a scoped window, keep tasks linked to this window's workspaces or projects (including cleaned-up workspaces
-    remembered in watch.project), or unlinked tasks not naming another project."""
+    """In a scoped window, keep tasks linked to this window's workspaces or projects (including creation scope and
+    cleaned-up workspaces remembered in watch.project), or truly project-less tasks not naming another project."""
     if not os.environ.get("GREENLIGHT_ONLY"):
         return True
     links = task.get("links") if isinstance(task.get("links"), dict) else {}
-    watch = task.get("watch") if isinstance(task.get("watch"), dict) else {}
     ws_list = [str(w).strip() for w in (links.get("workspaces") or ()) if isinstance(w, str) and w.strip()]
+    proj_list = tasks.task_projects(task)
     if ws_list and allowed_names is not None:
         if any(w in allowed_names or os.path.basename(w) in allowed_names for w in ws_list):
             return True
-        if terms:
-            inside = terms[0]
-            proj_blob = " ".join(str(x) for x in (watch.get("project") or "", watch.get("mr") or "", links.get("mr") or "", links.get("issue") or "") if x)
-            if proj_blob and any(_named(proj_blob, p) for p in inside):
-                return True
+        if terms and proj_list and any(tasks.project_matches(p, terms[0]) for p in proj_list):
+            return True
         q_low = (query or "").lower()
         return any(bool(re.search(rf"(?<![\w-]){re.escape(w.lower())}(?![\w-])", q_low)) for w in ws_list)
-    blob = " ".join(str(x) for x in (task.get("text") or "", *ws_list, watch.get("project") or "", links.get("mr") or "", links.get("issue") or "") if x)
+    if terms and proj_list:
+        inside = terms[0]
+        if any(tasks.project_matches(p, inside) for p in proj_list):
+            return True
+        return any(_named(query, p, NAME_MIN) for p in proj_list)
+    blob = " ".join(str(x) for x in (task.get("text") or "", *ws_list, links.get("mr") or "", links.get("issue") or "") if x)
     return in_window_note(blob, terms, query)
 
 
@@ -3077,7 +3079,10 @@ def _record_reply_unlocked(request, result, question, forge_current, live_worktr
     silent_watch = request.kind == "watch" and (norm.reply or "").strip().lower().startswith("(nothing)")
     if not silent_watch:
         src = "promise" if request.kind else turn_source(request.text)
-        tasks.quiet("capture_reply", norm.reply or "", default_source=src, chat=chat_identity() or "main")
+        allow = request.snapshot[1] if isinstance(request.snapshot, tuple) and len(request.snapshot) > 1 else None
+        terms = window_terms(allow)
+        projects = terms[0] if terms and terms[0] else None
+        tasks.quiet("capture_reply", norm.reply or "", default_source=src, chat=chat_identity() or "main", projects=projects)
         TURN["pending_denials"] = list(norm.denials)
 
 

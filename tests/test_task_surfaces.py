@@ -404,3 +404,242 @@ def test_dash_chief_task_op_and_cli_and_stream_delta(gl_home, monkeypatch):
     f2 = dashboard_stream.encode_delta_frame({"ts": 2, "pucks": [], "trees": [], "tasks": tasks.snapshot_items(), "usage": []}, st)
     assert f2["kind"] == "delta" and f2["rev"] != f1["rev"]
     assert len(f2["tasks"]) >= 1
+
+
+def test_task_project_metadata_snapshot_capture_and_chat_context(gl_home, monkeypatch):
+    import ws_state
+
+    monkeypatch.setattr(ws_state, "top", lambda *a, **kw: [])
+    now = 1_800_000_000
+    (gl_home / "last.json").write_text(json.dumps({"ts": now, "rows": [
+        {"id": "/wt/alpha/ws-a", "name": "ws-a", "path": "/wt/alpha/ws-a", "repo": "alpha", "project": "acme/alpha", "forge": "github"},
+        {"id": "/wt/beta/ws-b", "name": "ws-b", "path": "/wt/beta/ws-b", "repo": "beta", "project": "acme/beta", "forge": "github"},
+    ]}))
+
+    # 1. Explicit projects on add() and snapshot_item() derivation from watch/links/projects.
+    t_scoped_a = tasks.add("Cut release notes", projects=["acme/alpha"], now=now - 100)
+    t_scoped_b = tasks.add("Cut release notes", projects=["acme/beta"], now=now - 90)
+    assert t_scoped_a["projects"] == ["acme/alpha"]
+    assert t_scoped_b["projects"] == ["acme/beta"]
+    assert t_scoped_a["id"] != t_scoped_b["id"]
+
+    t_mr = tasks.add("Watch MR", done_when="mr_merged", mr="acme/alpha#42", now=now - 80)
+    t_url_issue = tasks.add(
+        "Track self-hosted issue", done_when="issue_closed",
+        issue="https://git.corp.example/team/svc/-/issues/17", now=now - 70,
+    )
+    t_cleaned = tasks.add("Cleaned up ws", workspaces=["gone-a"], now=now - 60)
+    raw = json.loads(tasks.file().read_text())
+    for r in raw["tasks"]:
+        if r["id"] == t_cleaned["id"]:
+            r["watch"] = {"project": "acme/alpha", "paths": {"gone-a": "/wt/alpha/gone-a"}}
+    tasks.file().write_text(json.dumps(raw))
+    t_global = tasks.add("General global reminder", now=now - 50)
+
+    by_id = {it["id"]: it for it in tasks.snapshot_items(now=now)}
+    assert by_id[t_scoped_a["id"]]["projects"] == ["acme/alpha"]
+    assert by_id[t_scoped_a["id"]]["paths"] == []
+    assert by_id[t_mr["id"]]["projects"] == ["acme/alpha"]
+    assert by_id[t_url_issue["id"]]["projects"] == ["team/svc"]
+    assert by_id[t_cleaned["id"]]["projects"] == ["acme/alpha"]
+    assert by_id[t_cleaned["id"]]["paths"] == ["/wt/alpha/gone-a"]
+    assert by_id[t_global["id"]]["projects"] == []
+
+    # 2. capture_reply attaches creation scope to unlinked/in-project tasks, but not to explicit MR/issue or outside links.
+    # Also verify multi-project window does NOT stamp sibling projects onto a single-project workspace/MR task,
+    # and a forge-less local row (repo only, no project) outside scope is not stamped.
+    (gl_home / "last.json").write_text(json.dumps({"ts": now, "rows": [
+        {"id": "/wt/alpha/ws-a", "name": "ws-a", "path": "/wt/alpha/ws-a", "repo": "alpha", "project": "acme/alpha", "forge": "github"},
+        {"id": "/wt/beta/ws-b", "name": "ws-b", "path": "/wt/beta/ws-b", "repo": "beta", "project": "acme/beta", "forge": "github"},
+        {"id": "/wt/gamma/ws-g", "name": "ws-g", "path": "/wt/gamma/ws-g", "repo": "gamma", "project": "", "forge": None},
+    ]}))
+    reply = "\n".join([
+        "[task: Remind me to tag v2 | done when: manual]",
+        "[task: Watch beta PR explicitly | done when: mr_merged | links: acme/beta#99]",
+        "[task: Watch beta ws explicitly | done when: ci_green | links: ws-b]",
+        "[task: Watch local gamma ws | done when: manual | links: ws-g]",
+    ])
+    captured = tasks.capture_reply(reply, chat="main_window", projects=["acme/alpha"], now=now - 40)
+    assert len(captured) == 4
+    cap_by_text = {c["text"]: c for c in captured}
+    assert cap_by_text["Remind me to tag v2"]["projects"] == ["acme/alpha"]
+    assert "projects" not in cap_by_text["Watch beta PR explicitly"]
+    assert "projects" not in cap_by_text["Watch beta ws explicitly"]
+    assert "projects" not in cap_by_text["Watch local gamma ws"]
+
+    # Multi-project window (alpha + beta): single-project ws-a task keeps ONLY acme/alpha, and explicit MR keeps None.
+    multi = tasks.capture_reply(
+        "[task: Alpha ws in multi window | done when: ci_green | links: ws-a]\n"
+        "[task: Alpha MR in multi window | done when: mr_merged | links: acme/alpha#77]",
+        chat="main_window", projects=["acme/alpha", "acme/beta"], now=now - 35,
+    )
+    multi_by_text = {c["text"]: c for c in multi}
+    assert multi_by_text["Alpha ws in multi window"]["projects"] == ["acme/alpha"]
+    assert "projects" not in multi_by_text["Alpha MR in multi window"]
+    assert not tasks.task_in_scope(multi_by_text["Alpha ws in multi window"], {"paths": ["/wt/beta/ws-b"], "repos": ["beta"]})
+    assert not tasks.task_in_scope(multi_by_text["Alpha MR in multi window"], {"paths": ["/wt/beta/ws-b"], "repos": ["beta"]})
+
+    # Re-capturing an active legacy/unscoped linked task inside a scoped window dedupes instead of duplicating.
+    tasks.add("Legacy linked watch", done_when="ci_green", workspaces=["ws-a"], now=now - 34)
+    dup = tasks.capture_reply(
+        "[task: Legacy linked watch | done when: ci_green | links: ws-a]",
+        chat="main_window", projects=["acme/alpha"], now=now - 33,
+    )
+    assert dup == []
+
+    # Bare #N ref captured across distinct projects must NOT collide and silently drop the second project's task.
+    bare_a = tasks.capture_reply(
+        "[task: Merge PR | done when: mr_merged | links: #42]",
+        chat="main_window", projects=["acme/alpha"], now=now - 32,
+    )
+    bare_b = tasks.capture_reply(
+        "[task: Merge PR | done when: mr_merged | links: #42]",
+        chat="main_window", projects=["acme/beta"], now=now - 31,
+    )
+    assert len(bare_a) == 1 and bare_a[0]["projects"] == ["acme/alpha"]
+    assert len(bare_b) == 1 and bare_b[0]["projects"] == ["acme/beta"]
+
+    # Forge-less row (repo: "alpha", project: "") inside ["acme/alpha"] window preserves qualified "acme/alpha" and degenerate URL returns None.
+    assert tasks._ref_project("https://example.com/-/issues/1") is None
+    assert tasks._scope_projects_for_links(
+        {"workspaces": ["ws-bare-a"], "mr": None, "issue": None, "chat": None},
+        ["acme/alpha"],
+        [{"name": "ws-bare-a", "path": "/wt/alpha/ws-bare-a", "repo": "alpha", "project": ""}],
+    ) == ["acme/alpha"]
+
+    # Duplicate unlinked marker in another project window is NOT deduped against alpha's.
+    captured_beta = tasks.capture_reply(
+        "[task: Remind me to tag v2 | done when: manual]",
+        chat="main_window", projects=["acme/beta"], now=now - 30,
+    )
+    assert len(captured_beta) == 1 and captured_beta[0]["projects"] == ["acme/beta"]
+
+    # 3. chat.context_note keeps alpha's unlinked task in alpha's window and hides it in beta's window
+    # even when outside is empty (no other scanned rows), while global tasks show in both.
+    monkeypatch.setenv("GREENLIGHT_ONLY", json.dumps({"paths": ["/wt/beta/ws-b"], "repos": ["beta"]}))
+    allow_beta = dash.BoardAllow({"ws-b": ("github", "acme/beta", "#2", "sha2")})
+    allow_beta.projects = ["acme/beta"]
+    allow_beta.outside = []
+    note_beta = chat.context_note("status", seen={"key": "c:b", "board": None, "lines": {}, "context": {}}, allow=allow_beta, now=now)
+    assert t_scoped_b["id"] in note_beta
+    assert captured_beta[0]["id"] in note_beta
+    assert t_global["id"] in note_beta
+    assert t_scoped_a["id"] not in note_beta
+    assert cap_by_text["Remind me to tag v2"]["id"] not in note_beta
+    assert t_mr["id"] not in note_beta
+
+    # Explicit user mention of alpha in beta's window surfaces alpha's task.
+    note_beta_ask = chat.context_note("how is alpha looking?", seen={"key": "c:b2", "board": None, "lines": {}, "context": {}}, allow=allow_beta, now=now)
+    assert t_scoped_a["id"] in note_beta_ask
+
+
+def test_tasks_list_and_cli_respect_greenlight_only(gl_home, monkeypatch):
+    now = 1_800_000_000
+    (gl_home / "last.json").write_text(json.dumps({"ts": now, "rows": [
+        {"id": "/wt/alpha/ws-a", "name": "ws-a", "path": "/wt/alpha/ws-a", "repo": "alpha", "project": "acme/alpha", "forge": "github"},
+        {"id": "/wt/beta/ws-b", "name": "ws-b", "path": "/wt/beta/ws-b", "repo": "beta", "project": "acme/beta", "forge": "github"},
+    ]}))
+    t_a_ws = tasks.add("Alpha ws task", workspaces=["ws-a"], now=now - 100)
+    t_a_unlinked = tasks.add("Alpha unlinked", projects=["acme/alpha"], now=now - 90)
+    t_a_done = tasks.add("Alpha done", projects=["acme/alpha"], now=now - 85)
+    tasks.close(t_a_done["id"], evidence="shipped", now=now - 80)
+    t_b_ws = tasks.add("Beta ws task", workspaces=["ws-b"], now=now - 70)
+    t_b_mr = tasks.add("Beta MR task", mr="acme/beta#77", now=now - 60)
+    t_namesake = tasks.add("Other org alpha", mr="otherorg/alpha#5", now=now - 55)
+    t_global = tasks.add("Global task", now=now - 50)
+
+    only_alpha = json.dumps({"paths": ["/wt/alpha/ws-a"], "repos": ["alpha"]})
+    monkeypatch.setenv("GREENLIGHT_ONLY", only_alpha)
+
+    # Python API list_tasks() respects GREENLIGHT_ONLY and excludes other projects + namesake orgs.
+    scoped_ids = {r["id"] for r in tasks.list_tasks()}
+    assert scoped_ids == {t_a_ws["id"], t_a_unlinked["id"], t_global["id"]}
+    assert t_b_ws["id"] not in scoped_ids
+    assert t_b_mr["id"] not in scoped_ids
+    assert t_namesake["id"] not in scoped_ids
+
+    # status="all" includes done/dropped tasks while keeping GREENLIGHT_ONLY scoping.
+    scoped_all_status = {r["id"] for r in tasks.list_tasks(status="all")}
+    assert scoped_all_status == {t_a_ws["id"], t_a_unlinked["id"], t_a_done["id"], t_global["id"]}
+
+    # only=False or include_all=True opts out of GREENLIGHT_ONLY.
+    all_active_ids = {r["id"] for r in tasks.list_tasks(only=False)}
+    assert {t_a_ws["id"], t_b_ws["id"], t_b_mr["id"], t_namesake["id"], t_global["id"]} <= all_active_ids
+    assert t_a_done["id"] not in all_active_ids
+    assert t_a_done["id"] in {r["id"] for r in tasks.list_tasks(include_all=True)}
+
+    # CLI `tasks.py list`, `--all`, `--all-projects`, and `tasks.py add` under GREENLIGHT_ONLY.
+    script = str(Path(__file__).resolve().parent.parent / "scripts" / "tasks.py")
+    env = {**os.environ, "GREENLIGHT_HOME": str(gl_home), "GREENLIGHT_ONLY": only_alpha}
+
+    p_list = subprocess.run([sys.executable, script, "list", "--json"], capture_output=True, text=True, check=False, env=env)
+    assert p_list.returncode == 0, p_list.stderr
+    assert {r["id"] for r in json.loads(p_list.stdout)} == {t_a_ws["id"], t_a_unlinked["id"], t_global["id"]}
+
+    p_all = subprocess.run([sys.executable, script, "list", "--all", "--json"], capture_output=True, text=True, check=False, env=env)
+    assert p_all.returncode == 0, p_all.stderr
+    assert {t_a_ws["id"], t_a_done["id"], t_b_ws["id"], t_b_mr["id"], t_namesake["id"], t_global["id"]} <= {
+        r["id"] for r in json.loads(p_all.stdout)
+    }
+
+    p_all_proj = subprocess.run([sys.executable, script, "list", "--all-projects", "--json"], capture_output=True, text=True, check=False, env=env)
+    assert p_all_proj.returncode == 0, p_all_proj.stderr
+    all_proj_ids = {r["id"] for r in json.loads(p_all_proj.stdout)}
+    assert t_b_ws["id"] in all_proj_ids and t_a_done["id"] not in all_proj_ids
+
+    p_add_scoped = subprocess.run([sys.executable, script, "add", "CLI scoped task", "--json"], capture_output=True, text=True, check=False, env=env)
+    assert p_add_scoped.returncode == 0, p_add_scoped.stderr
+    assert json.loads(p_add_scoped.stdout)["projects"] == ["acme/alpha"]
+
+    p_add_global = subprocess.run([sys.executable, script, "add", "CLI global task", "--global", "--json"], capture_output=True, text=True, check=False, env=env)
+    assert p_add_global.returncode == 0, p_add_global.stderr
+    assert "projects" not in json.loads(p_add_global.stdout)
+
+    # CLI --project flag and `tasks.py show` formatting.
+    p_add_proj = subprocess.run(
+        [sys.executable, script, "add", "CLI explicit projects", "--project", "acme/alpha", "--project", "acme/beta", "--json"],
+        capture_output=True, text=True, check=False, env=env,
+    )
+    assert p_add_proj.returncode == 0, p_add_proj.stderr
+    added_proj = json.loads(p_add_proj.stdout)
+    assert added_proj["projects"] == ["acme/alpha", "acme/beta"]
+    p_show = subprocess.run([sys.executable, script, "show", added_proj["id"]], capture_output=True, text=True, check=False, env=env)
+    assert p_show.returncode == 0 and "projects:   acme/alpha, acme/beta" in p_show.stdout
+
+    # Peer cache (peers-cache.json) resolves peer workspaces in tasks.list_tasks() and tolerates malformed watch.paths.
+    (gl_home / "peers-cache.json").write_text(json.dumps({"peers": {"mac": {"rows": [
+        {"id": "/mac/peer-b", "name": "peer-beta-ws", "path": "/mac/peer-b", "repo": "beta", "project": "acme/beta", "forge": "github"},
+    ]}}}))
+    t_peer_b = tasks.add("Peer beta task", workspaces=["peer-beta-ws"], now=now - 45)
+    assert t_peer_b["id"] not in {r["id"] for r in tasks.list_tasks()}
+    assert t_peer_b["id"] in {r["id"] for r in tasks.list_tasks(only={"paths": ["/mac/peer-b"], "repos": ["beta"]})}
+    assert tasks.task_in_scope({**t_a_ws, "watch": {"paths": {"ws-a": 12345}}}, {"paths": ["/wt/alpha/ws-a"], "repos": ["alpha"]}) is True
+
+    # _record_reply_unlocked passes window scope projects into tasks.capture_reply.
+    monkeypatch.setattr(chat, "DIR", str(gl_home / "chat"))
+    (gl_home / "chat").mkdir(exist_ok=True)
+    allow_a = dash.BoardAllow({"ws-a": ("github", "acme/alpha", "#1", "sha1")})
+    allow_a.projects = ["acme/alpha"]
+    allow_a.outside = ["acme/beta"]
+
+    class _FakeNorm:
+        reply = "Sure, I'll follow up.\n[task: Follow up from alpha chat | done when: manual]\n[hexes:]"
+        pending_done = None
+        denials: list = []
+
+    class _FakeReq:
+        kind = ""
+        stale_note = ""
+        text = "please follow up"
+        prompt = "p"
+        snapshot = ("board", allow_a)
+        reservation = None
+
+    class _FakeRes:
+        engine = "claude"
+        norm = _FakeNorm()
+
+    monkeypatch.setattr(chat, "remember_exchange", lambda *a, **kw: None)
+    chat._record_reply_unlocked(_FakeReq(), _FakeRes(), None, {}, [])
+    captured_rows = [r for r in tasks.load() if r["text"] == "Follow up from alpha chat"]
+    assert len(captured_rows) == 1 and captured_rows[0]["projects"] == ["acme/alpha"]

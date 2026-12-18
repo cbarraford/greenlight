@@ -205,6 +205,15 @@ def cfg():
     return {**DEF, **(greenlight.CONFIG.get("audit") or {})}
 
 
+def _no_model_error():
+    d = _decide()
+    if hasattr(d, "conf") and d.conf().get("provider") == "local":
+        return ("a contract has no model answer (system_one is 'local'; run "
+                "'python3 scripts/decide.py config --provider haiku' or set "
+                "audit.require_model=false in ~/.greenlight/config.json)")
+    return "a contract has no model answer (config audit.require_model)"
+
+
 def state_dir():
     import greenlight
     d = greenlight.STATE / "audit"
@@ -620,7 +629,7 @@ def contracts(state, checks, *, goal="", diff="", replies=(), outbound="", full_
     if ans and any(low(r.get("provider")) for r in ans.values()):  # any unchecked contract needs another try
         out["unverified"] = True
         if not failed and cfg().get("require_model"):
-            out["ok"], out["error"] = False, "a contract has no model answer (config audit.require_model)"
+            out["ok"], out["error"] = False, _no_model_error()
     return out
 
 
@@ -915,7 +924,7 @@ def scope_rejudge(state, row, res, goal, diff, handoff, *, sha="", target="", ta
         return {**res, "scope_rejudge": record}
     out = {**{k: v for k, v in res.items() if k != "inconclusive"}, "ok": True, "failed": [], "scope_rejudged": record}
     if out.get("unverified") and cfg().get("require_model"):  # as contracts(): a pass with a guessed contract still holds
-        out["ok"], out["error"] = False, "a contract has no model answer (config audit.require_model)"
+        out["ok"], out["error"] = False, _no_model_error()
     return out
 
 
@@ -1129,18 +1138,12 @@ def origin_push_url(path, project, forge):
     url = urls[0]
     if not url or url.startswith("-") or any(c.isspace() or ord(c) < 32 for c in url):
         return None
-    host: str | None
-    repo: str | None
-    if "://" in url:
-        parsed = urlparse(url)
-        if parsed.scheme.lower() not in ("https", "http", "ssh"):
-            return None
-        host, repo = parsed.hostname, parsed.path.lstrip("/")
-    else:
-        m = re.fullmatch(r"(?:[A-Za-z0-9._-]+@)?([^:/]+):(.+)", url)
-        host, repo = (m[1], m[2]) if m else (None, None)
-    expected_host = "github.com" if forge == "github" else "gitlab.com" if forge == "gitlab" else None
-    if host and repo and host.lower() == expected_host and repo.removesuffix(".git").rstrip("/").lower() == project.lower():
+    import ade_common  # noqa: PLC0415
+    import greenlight  # noqa: PLC0415
+    if "://" in url and urlparse(url).scheme.lower() not in ("https", "http", "ssh"):
+        return None
+    host, repo = ade_common.parse_remote_url(url)
+    if host and repo and greenlight.forge_for_host(host) == forge and repo.lower() == project.lower():
         return url
     return None
 
@@ -1356,13 +1359,15 @@ def forge_head(project, iid, forge):
 
 def source_is_origin(project, iid, forge):
     """A push to origin is safe only when the MR's source branch belongs to this repository."""
+    import greenlight  # noqa: PLC0415
+    repo_ref = greenlight.forge_repo(project)
     if forge == "github":
-        out = _run(["gh", "pr", "view", str(iid), "-R", project, "--json", "isCrossRepository"], timeout=60)
+        out = _run(["gh", "pr", "view", str(iid), "-R", repo_ref, "--json", "isCrossRepository"], timeout=60)
         try:
             return json.loads(out or "").get("isCrossRepository") is False
         except ValueError:
             return False
-    out = _run(["glab", "mr", "view", str(iid), "-R", project, "-F", "json"], timeout=60)
+    out = _run(["glab", "mr", "view", str(iid), "-R", repo_ref, "-F", "json"], timeout=60)
     try:
         d = json.loads(out or "")
         return bool(d.get("source_project_id")) and d.get("source_project_id") == d.get("target_project_id")
@@ -1380,20 +1385,33 @@ class _ForgeRefs(tuple):
         self.closed = closed
         return self
 
+    def __eq__(self, other):
+        if isinstance(other, _ForgeRefs):
+            return super().__eq__(other) and self.closed == other.closed
+        return super().__eq__(other)
+
+    def __ne__(self, other):
+        eq = self.__eq__(other)
+        return NotImplemented if eq is NotImplemented else not eq
+
+    def __hash__(self):
+        return super().__hash__()
+
 
 def _mr_closed(mr):
-    return (mr or {}).get("state") is not None and str(mr["state"]).strip().lower() in ("merged", "closed")
+    return str((mr or {}).get("state") or "").strip().lower() in ("merged", "closed")
 
 
 def forge_refs(project, iid, forge):
     """Read the live source head, target name and target commit."""
+    import greenlight  # noqa: PLC0415
     if forge == "github":
         owner, _, repo = project.partition("/")
         # baseRefOid can survive a deleted branch. Read the live ref's target instead.
         query = ("query($owner:String!,$repo:String!,$number:Int!){repository(owner:$owner,name:$repo){"
                  "pullRequest(number:$number){state headRefOid baseRefName mergeCommit{oid} baseRef{target{oid}}}}}")
-        out = _run(["gh", "api", "graphql", "-f", f"query={query}", "-f", f"owner={owner}", "-f", f"repo={repo}",
-                    "-F", f"number={iid}"], timeout=60)
+        out = _run(["gh", "api", *greenlight._gh_host_flags(project), "graphql", "-f", f"query={query}",
+                    "-f", f"owner={owner}", "-f", f"repo={repo}", "-F", f"number={iid}"], timeout=60)
         try:
             payload = json.loads(out or "{}")
             pr = payload["data"]["repository"]["pullRequest"]
@@ -1406,7 +1424,7 @@ def forge_refs(project, iid, forge):
         except (ValueError, KeyError, TypeError, AttributeError):
             pass
         return None
-    out = _run(["glab", "mr", "view", str(iid), "-R", project, "-F", "json"], timeout=60)
+    out = _run(["glab", "mr", "view", str(iid), "-R", greenlight.forge_repo(project), "-F", "json"], timeout=60)
     try:
         d = json.loads(out or "")
     except ValueError:
@@ -1414,7 +1432,9 @@ def forge_refs(project, iid, forge):
     target = d.get("target_branch")
     if (d.get("state") or "").lower() in ("merged", "closed"):
         return _ForgeRefs(d.get("sha"), target, None, closed=True)
-    branch = _run(["glab", "api", f"projects/{quote(project, safe='')}/repository/branches/{quote(target or '', safe='')}"], timeout=60) if target else None
+    gl_host = greenlight.forge_host(project)
+    gl_flags = ["--hostname", gl_host] if gl_host else []
+    branch = _run(["glab", "api", *gl_flags, f"projects/{quote(project, safe='')}/repository/branches/{quote(target or '', safe='')}"], timeout=60) if target else None
     try:
         oid = (json.loads(branch or "").get("commit") or {}).get("id")
     except ValueError:
@@ -1707,8 +1727,10 @@ def check_merge_drift(forge, project, iid, target, sha):
 
 def checked_merge(forge, project, iid, target, sha, target_oid, cmd):
     """Run the forge merge only while its head, target and target commit still match the audited pair and card baseline."""
-    valid = (["gh", "pr", "merge", str(iid), "-R", project] if forge == "github" else
-             ["glab", "mr", "merge", str(iid), "-R", project, "--yes"])
+    import greenlight  # noqa: PLC0415
+    repo_ref = greenlight.forge_repo(project)
+    valid = (["gh", "pr", "merge", str(iid), "-R", repo_ref] if forge == "github" else
+             ["glab", "mr", "merge", str(iid), "-R", repo_ref, "--yes"])
     methods = {"--merge", "--squash", "--rebase"}
     tail = cmd[len(valid):] if cmd else []
     if not cmd or cmd[:len(valid)] != valid or not (len(tail) == 1 and tail[0] in methods or forge == "gitlab" and not tail):
@@ -1727,7 +1749,6 @@ def checked_merge(forge, project, iid, target, sha, target_oid, cmd):
         print(f"AUDIT ERROR {drift_err}")
         return 4
     pin = ["--match-head-commit" if forge == "github" else "--sha", sha]
-    import greenlight
     try:  # through greenlight.run(): traced, and a 429 waits and retries (the merge wasn't processed); no 5xx retry
         out, rc = greenlight.run(cmd + pin, timeout=90), 0
     except subprocess.TimeoutExpired as e:
@@ -1896,7 +1917,7 @@ def _merge_rejudge(path, state, res, *, goal="", diff="", outbound=""):
         return {**res, "rejudged": record}
     out = {**{k: v for k, v in res.items() if k != "inconclusive"}, "ok": True, "failed": [], "rejudged": record}
     if out.get("unverified") and cfg().get("require_model"):  # as contracts(): a pass with a guessed contract still holds
-        out["ok"], out["error"] = False, "a contract has no model answer (config audit.require_model)"
+        out["ok"], out["error"] = False, _no_model_error()
     return out
 
 
@@ -1938,7 +1959,10 @@ def merge_audit(path, *, sha, target=None, goal="", project=None, iid=None, forg
             history = branch_history(path, target, sha)
             if messages is None or history is None:
                 raise RuntimeError("cannot read the MR's commit history")
-            if forge_refs(project, iid, forge) != refs:
+            latest = forge_refs(project, iid, forge)
+            if getattr(latest, "closed", False):
+                return {"ok": False, "failed": [], "closed": True}
+            if latest != refs:
                 raise RuntimeError("the MR head or target commit changed while it was audited")
         else:
             diff = forge_diff(project, iid, forge, sha) if project and iid else None
@@ -2219,6 +2243,8 @@ def _preflight_push_gate(path, row, mr):
         raise RuntimeError("cannot identify the commit to push")
     scoped = bool(row.get("project") and row.get("forge") and mr.get("iid") and mr.get("target_branch"))
     refs = forge_refs(row["project"], mr["iid"], row["forge"]) if scoped else None
+    if scoped and refs and getattr(refs, "closed", False):
+        raise RuntimeError("MR/PR is already merged or closed; don't push to it")
     if scoped and (not refs or refs[0] != mr.get("sha") or refs[1] != mr["target_branch"] or not refs[2]
                    or (git(path, "rev-parse", f"origin/{mr['target_branch']}") or "").strip() != refs[2]):
         raise RuntimeError("scanned MR head or local target ref is stale; rescan and fetch before the push audit")
@@ -2468,6 +2494,8 @@ def _load_post_context(path, comments, kind):
                 raise RuntimeError("reply needs an unresolved live thread_id; fetch the discussion and rescan")
             cm["thread"] = threads[tid]  # never trust caller-supplied thread text for NoBrushOff
     refs = forge_refs(row["project"], mr["iid"], row["forge"])
+    if refs and getattr(refs, "closed", False):
+        raise RuntimeError("MR/PR is already merged or closed; don't post to it")
     receipt = cached(path, mr["sha"], action="push") if kind == "reply" else None
     pushed = (receipt and receipt.get("project") == row["project"] and receipt.get("iid") == mr["iid"]
               and receipt.get("target") == mr["target_branch"] and receipt.get("source") == mr.get("source_branch")
@@ -2573,21 +2601,54 @@ def _review_subject(path, target):
     return None
 
 
+def _review_mr_closed(root):
+    """Return a reason string when `root` is on a branch whose scanned MR/PR is already merged or closed, else None."""
+    row = row_for(str(root))
+    mr = (row or {}).get("mr") or {}
+    if not row or not mr.get("iid"):
+        return None
+    branch = (git(str(root), "branch", "--show-current") or "").strip()
+    if branch and row.get("branch") and branch != row["branch"]:
+        return None
+    if _mr_closed(mr):
+        return f"MR/PR {mr.get('ref') or mr['iid']} is already {mr.get('state') or 'closed'}"
+    return None
+
+
 def _cmd_review(path, requested_target, det_only):
     root = Path(path or ".").resolve()
+    if closed_why := _review_mr_closed(root):
+        print(f"AUDIT ERROR {closed_why}; skip review")
+        return 4
     errs = []
-    for label, cmd in (
-        ("ruff", ["ruff", "check", "scripts/", "tests/", "app/kokoro.py"]),
-        ("safety", [sys.executable, str(root / "scripts" / "check_safety.py")]),
-    ):
-        try:
-            p = subprocess.run(cmd, cwd=root, capture_output=True, text=True, timeout=60)
-            if p.returncode != 0:
-                errs.append(f"{label} failed:\n{(p.stderr or p.stdout).strip()[:800]}")
-        except FileNotFoundError:
-            errs.append(f"{label}: tool not installed")
-        except (OSError, subprocess.TimeoutExpired) as e:
-            errs.append(f"{label} failed: {type(e).__name__}")
+    if (root / "scripts" / "check_safety.py").is_file():
+        for label, cmd in (
+            ("ruff", ["ruff", "check", "scripts/", "tests/", "app/kokoro.py"]),
+            ("safety", [sys.executable, str(root / "scripts" / "check_safety.py")]),
+        ):
+            try:
+                p = subprocess.run(cmd, cwd=root, capture_output=True, text=True, timeout=60)
+                if p.returncode != 0:
+                    errs.append(f"{label} failed:\n{(p.stderr or p.stdout).strip()[:800]}")
+            except FileNotFoundError:
+                errs.append(f"{label}: tool not installed")
+            except (OSError, subprocess.TimeoutExpired) as e:
+                errs.append(f"{label} failed: {type(e).__name__}")
+    else:
+        import local_gates  # noqa: PLC0415
+        row = row_for(str(root))
+        proj = (row or {}).get("project")
+        tgt = requested_target or default_target(str(root))
+        res = local_gates.run(str(root), proj, "push", tgt)
+        errs.extend(
+            f"{item['name']} failed (rc={item.get('rc')}):\n{(item.get('tail') or '').strip()[:800]}"
+            for item in res.get("ran") or ()
+            if item.get("result") != "pass"
+        )
+        if not res.get("ok") and not errs:
+            failed = res.get("failed") or {}
+            errs.append(f"{failed.get('name', 'local_gates')} failed ({failed.get('result', 'error')}):\n"
+                        f"{(failed.get('tail') or '').strip()[:800]}")
     if errs:
         print("\n".join(errs))
         return 3

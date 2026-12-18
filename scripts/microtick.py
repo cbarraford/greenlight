@@ -53,8 +53,8 @@ HERE = Path(__file__).resolve().parent
 DEFAULTS: dict[str, Any] = {"local": False, "debounce": 8, "max_wait": 60, "cooldown": 30, "retry": 10, "timeout": 900, "settle": 120,
                            "lock_wait": 600}
 REASONS = frozenset({"pane_done", "pane_waiting", "pane_exit", "ci", "mr", "review", "comment", "verify", "manual", "step",
-                     "stale", "agent_done", "agent_waiting", "answer", "auto_answer", "deadline", "full_send", "recheck"})
-CHAINED = frozenset({"step", "stale", "auto_answer", "recheck"})  # greenlight's own re-queues are bounded
+                     "stale", "agent_done", "agent_waiting", "answer", "auto_answer", "deadline", "full_send", "recheck", "sibling"})
+CHAINED = frozenset({"step", "stale", "auto_answer", "recheck", "sibling"})  # greenlight's own re-queues are bounded
 CHAIN_MAX = 6  # CHAINED: a step that went through (or went stale, or greenlight answered itself) queues the next; this many in
                # a row, then a real trigger must come
 POLL_FORGET = 600  # s: agent states older than this (the poll off, the machine asleep, the ADE down) are first sight again
@@ -514,7 +514,7 @@ def _agent_states() -> dict[str, set[str]] | None:
     """{workspace path: its agents' states} from the ADE (every harness), or None when the ADE can't say."""
     try:
         import greenlight  # noqa: PLC0415
-        ps = greenlight.orca("worktree", "ps", "--limit", "10000")["worktrees"]
+        ps = greenlight.orca("worktree", "ps", "--limit", "10000", "--display")["worktrees"]
         ps = ps.values() if isinstance(ps, dict) else ps
         return {w["path"]: {str(a.get("state")) for a in w.get("agents") or []} for w in ps if w.get("path")}
     except Exception as e:  # noqa: BLE001 - the CI half still runs; the scheduled tick still comes

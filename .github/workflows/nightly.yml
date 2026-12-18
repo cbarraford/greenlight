@@ -9,7 +9,7 @@ permissions:
 
 jobs:
   python-full-coverage:
-    runs-on: [self-hosted, Linux]
+    runs-on: ${{ (github.repository == 'cbarraford/greenlight' || vars.USE_SELF_HOSTED == 'true') && fromJSON('["self-hosted", "Linux"]') || 'ubuntu-latest' }}
     timeout-minutes: 20
     env:
       PYTEST_ADDOPTS: --durations=10 -o faulthandler_timeout=60
@@ -79,7 +79,7 @@ jobs:
       - run: python3 scripts/run_py_tests.py
 
   js-full-coverage:
-    runs-on: [self-hosted, Linux]
+    runs-on: ${{ (github.repository == 'cbarraford/greenlight' || vars.USE_SELF_HOSTED == 'true') && fromJSON('["self-hosted", "Linux"]') || 'ubuntu-latest' }}
     timeout-minutes: 20
     strategy:
       fail-fast: false
@@ -115,6 +115,7 @@ jobs:
           fi
 
   macos-swift-coverage:
+    if: github.repository == 'cbarraford/greenlight' || vars.USE_SELF_HOSTED == 'true'
     runs-on: [self-hosted, macOS]
     timeout-minutes: 60  # 30 min queue, 17 for UI, 13 for the build, core suites and coverage
     steps:

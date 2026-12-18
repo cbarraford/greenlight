@@ -24,7 +24,7 @@ jobs:
   release:
     # Stable: every vX.Y.Z tag. Main: only once the repo variable RELEASE_MAIN is true (set it after the secrets, so main's
     # pushes don't fail while there's no key to sign with).
-    if: github.repository == 'cbarraford/greenlight' && (startsWith(github.ref, 'refs/tags/') || vars.RELEASE_MAIN == 'true')
+    if: (github.repository == 'cbarraford/greenlight' || vars.ENABLE_RELEASES == 'true') && (startsWith(github.ref, 'refs/tags/') || vars.RELEASE_MAIN == 'true')
     # Use a fresh GitHub-hosted VM for every signed release. The self-hosted Mac also runs PR code.
     # xcode-27 provides macOS 27 with Xcode 27
     # (macos-latest has only Xcode 26, whose Swift < 6.4 drops AudioCore.swift's macOS 27 paths).

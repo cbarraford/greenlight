@@ -4329,9 +4329,9 @@ test("issue 236: spinner titles and refreshes keep tab close button & basement w
   const id = await page.evaluate(() => cur.focus.id);
   const feed = s => page.evaluate(([i, d]) => term.feed(i, d), [id, Buffer.from(s).toString("base64")]);
   await feed("\x1b]0;⠋ Working on fix\x07");
-  // The spinner makes the pane "work" on its next scan (up to 500 ms on), and that render adds the Working section above the rows.
+  // The spinner makes the pane "work" on its next scan (up to 500 ms on), and after WORK_DWELL that render adds the Working section above the rows.
   // Let it land first: on a loaded CI runner it landed mid-test and moved the hovered row out from under the pointer.
-  await page.waitForFunction(i => panes.get(i)?.st === "work", id);
+  await page.waitForFunction(i => panes.get(i)?.st === "work" && panes.get(i)?.workShow !== false, id);
   // Pin references to the active tab's close button and another workspace's sidebar row.
   await page.evaluate(() => {
     window.__x = document.querySelector("#tabs .tab.on .x");
@@ -5564,6 +5564,20 @@ test("nativePalette=1 forwards ⌘J, ⌘⇧P, and #jump to Swift while keeping �
   const inAfter = (await posts(page, "in")).slice(inBefore);
   assert.ok(inAfter.some(m => m.d === "\x0c"), "⌘K still clears the terminal pane");
   assert.equal((await posts(page, "palette")).length, palPosts.length, "⌘K never triggers palette");
+
+  // Palette openWs with resume forwards the transcript session-resume command to the workspace tab
+  const openBefore = (await posts(page, "open")).length;
+  const ran = await page.evaluate(() => term.runPaletteAction("openWs", {
+    ws: "/w/fix-login",
+    resume: {harness: "claude", sessionId: "11111111-1111-4111-8111-111111111111"},
+    app: true,
+  }));
+  assert.equal(ran, true);
+  const openAfter = (await posts(page, "open")).slice(openBefore);
+  assert.equal(openAfter.length, 1, "openWs with resume opens one tab");
+  assert.equal(openAfter[0].ws, "/w/fix-login");
+  assert.deepEqual(await ins(page, openAfter[0].id), ["claude --resume 11111111-1111-4111-8111-111111111111\r"],
+    "openWs with resume types the harness session-resume command");
 }, "?nativePalette=1");
 
 test("term.bootstrap still runs restore even when an earlier step throws", async page => {
@@ -5765,6 +5779,181 @@ test("relaunch state: split focus, pane zoom, divider drag persist; removed SSH 
     assert.equal(got.active, "@mini", "skipping an earlier removed-host tab does not shift active cur to the wrong tab");
     assert.deepEqual(p3._errs, []);
   } finally { await p3.close() }
+});
+
+test("standby warm page: quiet until term.bootstrap claims it with only, look, accent, font, editor, hosts in one render (#201)", async page => {
+  const b = page.context().browser();
+  const standby = await b.newPage({viewport: {width: 1200, height: 800}, colorScheme: "dark"});
+  await standby.addInitScript(() => {
+    window.__posts = [];
+    window.__wasmFetched = false;
+    const origFetch = window.fetch;
+    window.fetch = function(u, ...rest) {
+      if (String(u).startsWith("data:application/wasm")) window.__wasmFetched = true;
+      return origFetch ? origFetch.call(this, u, ...rest) : Promise.reject(new Error("no fetch"));
+    };
+    window.webkit = {messageHandlers: {term: {postMessage: m => window.__posts.push(JSON.parse(JSON.stringify(m)))}}};
+  });
+  const errs = []; standby.on("pageerror", e => errs.push(e.message));
+  try {
+    await standby.goto(PAGE + "?standby=1&side=0&host=devbox&look=" + encodeURIComponent(JSON.stringify({optAlt: "true", size: "14"})));
+    await standby.waitForFunction(() => window.__posts.some(m => m.cmd === "ready"));
+    await standby.waitForTimeout(80);
+    assert.equal(await standby.evaluate(() => window.__wasmFetched), false, "ghostty-vt.wasm decoded directly without fetch(data:...)");
+    assert.equal((await posts(standby, "band")).length, 0, "standby posts no band before claim");
+    assert.equal((await posts(standby, "painted")).length, 0, "standby does not paint before claim");
+    // Simulate another window updating zoomed font size after standby warmed
+    await standby.evaluate(() => { store("termSize", "18") });
+
+    // Count renders during single-shot term.bootstrap claim
+    await standby.evaluate(() => {
+      window.__renderCalls = 0;
+      const origRender = render;
+      render = function(...a) { if (!booting) window.__renderCalls++; return origRender.apply(this, a); };
+    });
+    await standby.evaluate(({proj, trees}) => {
+      term.bootstrap({
+        main: false,
+        only: ["p1"],
+        look: {background: "#102030", foreground: "#EEEEEE", mode: "dark", font: "Menlo"},
+        accent: "teal",
+        font: "Menlo",
+        localname: "Studio",
+        editor: "Zed",
+        hosts: ["mini"],
+        asked: [],
+        slide: 0.25,
+        opens: "basement",
+        projects: proj,
+        workspaces: trees,
+        restore: null,
+      });
+    }, {proj: PROJ, trees: TREES});
+    await standby.waitForFunction(() => window.__posts.some(m => m.cmd === "painted"));
+    const st = await standby.evaluate(() => ({
+      renders: window.__renderCalls,
+      only: ONLY,
+      main: MAIN,
+      editor: EDITOR,
+      localname: LOCALNAME,
+      homes: HOMES,
+      accent: document.documentElement.dataset.accent,
+      font: FONT,
+      optAlt,
+      px,
+      bg: getComputedStyle(document.documentElement).getPropertyValue("--term-bg").trim(),
+      noside: document.body.classList.contains("noside"),
+      sliding: document.body.classList.contains("sliding"),
+      wsNames: [...document.querySelectorAll("#tree .ws")].map(el => el.dataset.k),
+    }));
+    assert.equal(st.renders, 1, "one term.bootstrap message renders once");
+    assert.deepEqual(st.only, ["p1"]);
+    assert.equal(st.main, false);
+    assert.equal(st.editor, "Zed");
+    assert.equal(st.localname, "Studio");
+    assert.ok(st.homes.includes("@mini"), "updated hosts applied from bootstrap");
+    assert.equal(st.accent, "teal");
+    assert.equal(st.font, "Menlo");
+    assert.equal(st.optAlt, undefined, "removed optAlt cleared on standby claim");
+    assert.equal(st.px, 18, "updated termSize picked up on standby claim");
+    assert.equal(st.bg, "#102030");
+    assert.equal(st.noside, false, "opens: basement expands sidebar");
+    assert.equal(st.sliding, false, "opens on claimed standby is a cut, not a slide");
+    assert.ok(st.wsNames.includes("w/w/fix-login") && !st.wsNames.includes("w/w/sidebar"), "only filter applied immediately");
+    const sidePosts = await posts(standby, "side");
+    assert.ok(sidePosts.length > 0 && sidePosts.every(m => m.boot === true), "boot-time side post marked boot:true");
+
+    // checkFresh flag on open: omitted for plain new shells, sent when attaching or restoring an agent resume
+    const plainOpen = (await posts(standby, "open"))[0];
+    assert.equal(plainOpen.checkFresh, undefined, "plain new shell omits checkFresh for direct-tmux fast path");
+    await standby.evaluate(() => newTab("/w/fix-login", undefined, false, "mc-attach01"));
+    const attachOpen = (await posts(standby, "open")).pop();
+    assert.equal(attachOpen.checkFresh, true, "attaching to an existing session requests FRESH_MARK check");
+
+    // Reloading a claimed standby page (URL still has ?standby=1) restores main/only/metadata via term.bootstrap
+    await standby.reload();
+    await standby.waitForFunction(() => window.__posts.some(m => m.cmd === "ready"));
+    await standby.evaluate(({proj, trees}) => {
+      term.bootstrap({
+        main: true,
+        only: ["p1"],
+        look: {background: "#203040", foreground: "#FFFFFF", mode: "dark", font: "Menlo"},
+        accent: "signal",
+        font: "Menlo",
+        localname: "Studio",
+        editor: "Cursor",
+        hosts: ["mini"],
+        asked: [],
+        slide: 0.25,
+        opens: "basement",
+        projects: proj,
+        workspaces: trees,
+        restore: null,
+      });
+    }, {proj: PROJ, trees: TREES});
+    const reloaded = await standby.evaluate(() => ({main: MAIN, only: ONLY, editor: EDITOR, bg: getComputedStyle(document.documentElement).getPropertyValue("--term-bg").trim()}));
+    assert.deepEqual(reloaded, {main: true, only: ["p1"], editor: "Cursor", bg: "#203040"}, "reloaded standby preserves main, only, editor, and look");
+    assert.deepEqual(errs, []);
+  } finally { await standby.close() }
+});
+
+test("merged cleanup-skipped workspace stays in Done with badge and card callout", async page => {
+  await page.evaluate(() => {
+    const t = [
+      {ade: "native", project: "repo", name: "repo", path: "/r/repo", branch: "main", main: true, agent: "none"},
+      {ade: "native", project: "repo", name: "oss-phase-1", puck: "oss-phase-1", path: "/r/oss-phase-1",
+       branch: "oss-phase-1", main: false, agent: "done", state: "done", why: "goal reached", step: "done", owner: "done",
+       mr: {ref: "#740", state: "merged", title: "OSS phase 1"},
+       cleanup_skip: {code: "local_commits", reason: "MR #740 merged, but local commits aren't in the MR head or any remote", commits: ["827f40b9 follow-up tweak"]}},
+    ];
+    term.asked(["oss-phase-1"]);
+    term.workspaces({trees: t});
+  });
+  // Stays in collapsed Done section (not lifted into Workspaces), with "1 skipped" on Done header
+  assert.equal(await page.locator(".box.s-ws .ws[data-k='w/r/oss-phase-1']").count(), 0, "done workspace not lifted into active Workspaces");
+  assert.match(await page.textContent(".box.s-done .grp.sec"), /1 skipped/);
+  // Expand Done section and verify badge, merged chip, and card callout
+  await page.click(".box.s-done .grp.sec");
+  const row = page.locator(".box.s-done .ws[data-k='w/r/oss-phase-1']");
+  assert.equal(await row.count(), 1, "merged workspace appears under Done when expanded");
+  assert.match(await row.textContent(), /Local commits/);
+  assert.match(await row.textContent(), /#740/);
+  await row.click({button: "right"});
+  await page.waitForSelector("#card:not([hidden]) .cskip");
+  const cskip = await page.textContent("#card .cskip");
+  assert.match(cskip, /Cleanup skipped/);
+  assert.match(cskip, /827f40b9 follow-up tweak/);
+  assert.match(cskip, /Inspect diff/);
+  assert.match(cskip, /Follow-up PR/);
+  assert.match(cskip, /Discard & remove/);
+});
+
+test("Working section dwells before mounting and ignores stale syncPanes after trailing idle output", async page => {
+  await page.evaluate(() => { WORK_DWELL = 400; TURN_QUIET = 5000; openWs("/w/fix-login") });
+  const {id, session} = await page.evaluate(() => ({id: cur.focus.id, session: cur.focus.session}));
+  const feed = s => page.evaluate(([i, d]) => term.feed(i, d), [id, Buffer.from(s).toString("base64")]);
+  // 1. Sub-dwell spinner blip enters st="work" briefly, then returns to idle before WORK_DWELL: Working section never mounts.
+  await feed("\x1b]0;⠋ Quick blip\x07");
+  await page.waitForFunction(i => panes.get(i)?.st === "work", id);
+  assert.equal(await page.locator("#tree .s-work").count(), 0, "Working section stays hidden during WORK_DWELL");
+  await feed("\x1b]0;✳ Idle again\x07");
+  await page.waitForFunction(i => panes.get(i)?.st === "idle", id);
+  await page.waitForTimeout(500);
+  assert.equal(await page.locator("#tree .s-work").count(), 0, "transient working blip never mounts Working section");
+
+  // 2. Trailing PTY output after idleAt (bumping p.out > p.idleAt) must not let a stale syncPanes("working") bounce it back.
+  await feed("prompt redraw\r\n");
+  await page.evaluate(([t, s]) => term.workspaces({...t, panes: {[s]: {state: "working", title: "⠋ Quick blip"}}}), [TREES, session]);
+  assert.equal(await page.evaluate(i => panes.get(i)?.st, id), "idle", "stale syncPanes does not override recently-idle live pane with pending scan");
+  await page.waitForTimeout(600);
+  await page.evaluate(([t, s]) => term.workspaces({...t, panes: {[s]: {state: "working", title: "⠋ Quick blip"}}}), [TREES, session]);
+  assert.equal(await page.evaluate(i => panes.get(i)?.st, id), "idle", "stale syncPanes does not override recently-idle live pane already scanned idle");
+  assert.equal(await page.locator("#tree .s-work").count(), 0, "stale syncPanes never mounts Working section");
+
+  // 3. Sustained working past WORK_DWELL mounts the Working section.
+  await feed("\x1b]0;⠋ Real turn\x07");
+  await page.waitForFunction(i => panes.get(i)?.st === "work" && panes.get(i)?.workShow === true, id);
+  assert.equal(await page.locator("#tree .s-work .ws", {hasText: "fix-login"}).count(), 1, "sustained working mounts Working section after WORK_DWELL");
 });
 
 (async () => {

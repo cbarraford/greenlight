@@ -1,4 +1,4 @@
-PY ?= uv run --no-project python
+PY ?= $(shell command -v uv >/dev/null 2>&1 && echo "uv run --no-project python" || echo python3)
 # An x86_64 make (Intel Homebrew under Rosetta) passes x86_64 to swiftc, which the arm64-only Command Line Tools can't load
 NATIVE := $(shell [ "$$(sysctl -n hw.optional.arm64 2>/dev/null)" = 1 ] && echo arch -arm64)
 # The app needs the macOS 27 SDK, whose @State is a macro from SwiftUIMacros: a plugin only Xcode ships, so use its
@@ -17,9 +17,15 @@ DARWIN := $(filter Darwin,$(shell uname -s))
 help: ## list targets
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-15s %s\n", $$1, $$2}'
 
-# Off a Mac, the Swift targets run on tryout.host (e.g. mini) and fail closed when they can't (--require); there they run for real
+# Off a Mac, typecheck runs Python mypy locally and also delegates Swift typecheck to tryout.host when configured.
 ifeq ($(DARWIN),)
-typecheck test-swift:
+typecheck: typecheck-py
+	@if $(PY) -c 'import json, os, pathlib, sys; h=pathlib.Path(os.environ.get("GREENLIGHT_HOME") or pathlib.Path.home()/".greenlight")/"config.json"; c=json.loads(h.read_text()) if h.exists() else {}; t=c.get("tryout") or {}; sys.exit(0 if isinstance(t, dict) and t.get("host") else 1)' 2>/dev/null; then \
+		$(PY) scripts/tryout.py run --require --gates typecheck; \
+	else \
+		echo "note: skipping Swift typecheck on non-macOS host (configure tryout.host to run it remotely)"; \
+	fi
+test-swift:
 	$(PY) scripts/tryout.py run --require --gates $@
 endif
 
@@ -162,7 +168,14 @@ sync: ## copy this checkout to GREENLIGHT_HOST (try a branch there; deploy main 
 deploy: ## pull main, pull GREENLIGHT_HOST's skill checkout, rebuild and restart the app
 	git pull --ff-only
 	@H=$${GREENLIGHT_HOST:-$$(defaults read dev.greenlight.app host 2>/dev/null || true)}; \
-	if [ -n "$$H" ] && [ "$$H" != local ]; then ssh "$$H" 'git -C ~/.claude/skills/greenlight pull --ff-only'; fi
+	if [ -n "$$H" ] && [ "$$H" != local ]; then \
+	  if [ -n "$${GREENLIGHT_CODE:-}" ]; then \
+	    D=$$(printf '%s' "$$GREENLIGHT_CODE" | sed "s/'/'\\\\''/g"); \
+	    ssh "$$H" "git -C '$$D' pull --ff-only"; \
+	  else \
+	    ssh "$$H" 'git -C ~/.claude/skills/greenlight pull --ff-only'; \
+	  fi; \
+	fi
 	$(MAKE) build restart
 
 dev-status: ## dev-copy agents and apps

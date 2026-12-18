@@ -693,19 +693,19 @@ print("ok")
 import json
 from pathlib import Path
 dash.MEMORY = Path(tempfile.mkdtemp())
-g = dash.settings("lifecycle-get", "greenlight", "")
-assert g["source"] == "bundled" and "automerge" in g["options"] and g["rules"] and g["checklist"], g
+g = dash.settings("lifecycle-get", "web", "")
+assert g["source"] == "bundled" and g["rules"] and g["checklist"], g
 assert "verified" in g["builtins"] and "verify" not in g["builtins"]  # `verify` stays a name for your own step (deploy, verify)
-dash.settings("lifecycle-set", "greenlight", json.dumps({**g, "rules": "Always add a test.", "checklist": "- `x.py`: check x"}))
-g2 = dash.settings("lifecycle-get", "greenlight", "")
+dash.settings("lifecycle-set", "web", json.dumps({**g, "rules": "Always add a test.", "checklist": "- `x.py`: check x"}))
+g2 = dash.settings("lifecycle-get", "web", "")
 assert (g2["source"], g2["rules"], g2["checklist"], g2["intro"]) == ("yours", "Always add a test.", "- `x.py`: check x", g["intro"])
 assert [s["key"] for s in g2["stages"]] == [s["key"] for s in g["stages"]]
-assert "<!-- greenlight-base: " in (dash.greenlight.STATE / "lifecycles/greenlight.md").read_text()  # saved over a base it can follow
+assert "<!-- greenlight-base: " in (dash.greenlight.STATE / "lifecycles/web.md").read_text()  # saved over a base it can follow
 # an older app that doesn't send "checklist" keeps it; an explicit "" clears it
-dash.settings("lifecycle-set", "greenlight", json.dumps({k: v for k, v in g2.items() if k != "checklist"} | {"rules": "Keep checklist."}))
-assert dash.settings("lifecycle-get", "greenlight", "")["checklist"] == "- `x.py`: check x"
-dash.settings("lifecycle-set", "greenlight", json.dumps({**g2, "checklist": ""}))
-assert dash.settings("lifecycle-get", "greenlight", "")["checklist"] == ""
+dash.settings("lifecycle-set", "web", json.dumps({k: v for k, v in g2.items() if k != "checklist"} | {"rules": "Keep checklist."}))
+assert dash.settings("lifecycle-get", "web", "")["checklist"] == "- `x.py`: check x"
+dash.settings("lifecycle-set", "web", json.dumps({**g2, "checklist": ""}))
+assert dash.settings("lifecycle-get", "web", "")["checklist"] == ""
 # the app never sends local checks, and the host picker only options: a followed base's (a dev copy's is the PR's) never
 # lands in your file, and they keep following it
 _lb = Path(tempfile.mkdtemp()) / "lc-base.md"
@@ -864,7 +864,7 @@ with mock.patch.object(dash.greenlight, "_base_source", lambda p, repo=True: (_p
     _g = dash.settings("lifecycle-get", "lc", "")
     assert (_g["rules"], _g["intro"]) == ("R2", "Mine 2.") and not _g.get("restamps"), _g  # stamped over this repo now
 dash.settings("lifecycle-reset", "lc", "")
-assert dash.settings("lifecycle-reset", "greenlight", "")["source"] == "bundled"
+assert dash.settings("lifecycle-reset", "web", "")["source"] == "bundled"
 assert dash.settings("lifecycle-get", "../x", "")["error"]
 assert dash.settings("instructions-set", "-", "be terse")["text"] == "be terse\n"
 dash.settings("memory-set", "a-note", "---\nname: a-note\ndescription: hi there\n---\nfact")
@@ -875,6 +875,8 @@ assert dash.settings("memory-set", "MEMORY", "x")["error"]
 print("settings ok")
 
 # the hover card's moves: most urgent first; vars filled once, missing → "none"; yours can pull in the default
+(dash.greenlight.STATE / "lifecycles").mkdir(parents=True, exist_ok=True)
+(dash.greenlight.STATE / "lifecycles" / "greenlight.md").write_text((dash.greenlight.ROOT / ".greenlight" / "lifecycle.md").read_text())
 r = {"project": "octo/greenlight", "branch": "b", "path": "/w/b", "next": {"owner": "me", "step": "review", "action": ""},
      "mr": {"state": "opened", "role": "review", "ref": "!58", "title": "{sha} in a title", "target_branch": "main", "sha": "abc123", "reviewed_sha": None}}
 mv = dash.moves(r)

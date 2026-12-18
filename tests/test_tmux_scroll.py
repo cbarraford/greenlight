@@ -380,3 +380,45 @@ def test_a_drag_shows_no_position_badge_and_the_wheel_still_does(pane):
     pane.send(UP * 5)
     assert pane.fmt("#{pane_in_mode} #{scroll_position}") == "1 4"
     assert BADGE.search(pane.out), "the wheel scrolled into the history still shows where it is"
+
+
+def test_server_opts_configured_once_apply_to_direct_new_session():
+    """#201 local direct-tmux fast path: configure App.tmuxOpts once on start-server, then attach a
+    second session via direct `tmux -L <sock> -f /dev/null new-session -A` without repeating tmuxOpts."""
+    sock = f"gl-direct-once-{os.getpid()}"
+    init_cmd = f"tmux -L {sock} -f /dev/null start-server \\; " + " \\; ".join(tmux_opts()) + " \\; new-session -d -s s1 '/bin/sh'"
+    try:
+        r = subprocess.run(["/bin/sh", "-c", init_cmd], capture_output=True, text=True, timeout=10)
+        assert r.returncode == 0, r.stderr
+        # Direct new-session with -N and without repeating any tmuxOpts (matches LocalTmux.directSessionArgs)
+        direct_cmd = f"exec tmux -N -L {sock} -f /dev/null new-session -A -s s2 'PS1=\"$ \" exec /bin/sh -i'"
+        client = PtyClient(direct_cmd, EDITOR="nano")
+        try:
+            fcntl.ioctl(client.fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+            out = client.read(5, until=b"$ ")
+            assert all(m in out for m in (b"?1000h", b"?1006h")), "mouse tracking active from once-configured server"
+
+            def tmux(*a: str) -> str:
+                return subprocess.run(["tmux", "-L", sock, *a], capture_output=True, text=True, timeout=10).stdout.strip()
+
+            os.write(client.fd, b"seq 1 120\r")
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                client.read(0.05)
+                if tmux("capture-pane", "-p", "-t", "s2").splitlines()[-2:] == ["120", "$"]:
+                    break
+            assert tmux("capture-pane", "-p", "-t", "s2").splitlines()[-2:] == ["120", "$"]
+
+            # Wheel scroll + copy-mode exit work identically without per-pane tmuxOpts
+            os.write(client.fd, UP * 6)
+            client.read(0.4)
+            assert tmux("display", "-p", "-t", "s2", "#{pane_in_mode} #{scroll_position}") == "1 5"
+            os.write(client.fd, EXIT + b"echo DIRECT_OK\r")
+            client.read(0.6)
+            assert tmux("display", "-p", "-t", "s2", "#{pane_in_mode}") == "0"
+            assert "DIRECT_OK" in tmux("capture-pane", "-p", "-t", "s2").splitlines()
+            assert "reverse" in tmux("show-option", "-gv", "mode-style")
+        finally:
+            client.close()
+    finally:
+        subprocess.run(["tmux", "-L", sock, "kill-server"], capture_output=True, timeout=10)

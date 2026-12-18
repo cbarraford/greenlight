@@ -571,6 +571,12 @@ struct HostMetricsSnapshot: Sendable, Equatable {
         self.cpu = cpu; self.mem = mem; self.swap = swap; self.disk = disk
     }
 
+    /// True when all displayed metrics match (ignoring `ts`, which advances every 5 s even when readings are unchanged).
+    func sameReadings(as other: HostMetricsSnapshot) -> Bool {
+        level == other.level && reasons == other.reasons
+            && cpu == other.cpu && mem == other.mem && swap == other.swap && disk == other.disk
+    }
+
     init?(dict: [String: Any]) {
         func dbl(_ v: Any?) -> Double? {
             if v is Bool { return nil }

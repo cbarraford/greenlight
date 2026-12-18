@@ -150,32 +150,48 @@ class Repo:
         except Exception as e:  # no origin, offline, ...
             self.error = str(e)
             return
-        u = url.removesuffix(".git")
-        if u.startswith("git@"):
-            host, proj = u[4:].split(":", 1)
-        else:
-            parsed = urllib.parse.urlparse(u)
-            host, proj = (parsed.hostname or ""), parsed.path.lstrip("/")
-        self.host, self.project, self._gh_me = host, proj, None
-        self.forge = "gitlab" if host == "gitlab.com" else "github" if host == "github.com" else None
-        if host not in ("gitlab.com", "github.com"):
-            self.error = f"unsupported forge {host}"
+        host, proj = greenlight.ade_common.parse_remote_url(url)
+        self.host, self.project, self._gh_me = host or "", proj or "", None
+        self._forge = greenlight.forge_for_host(self.host)
+        if not self._forge:
+            self.error = f"unsupported forge {self.host}"
+
+    @property
+    def forge(self):
+        return self._forge if hasattr(self, "_forge") else greenlight.forge_for_host(getattr(self, "host", ""))
+
+    def _glab(self, endpoint):
+        cmd = ["glab", "api"]
+        if self.host and self.host != "gitlab.com":
+            cmd += ["--hostname", self.host]
+        cmd.append(endpoint)
+        return json.loads(run(cmd).stdout)
+
+    def _gh_repo(self):
+        return f"{self.host}/{self.project}" if self.host and self.host != "github.com" else self.project
+
+    def _gh_api_cmd(self, *args):
+        cmd = ["gh", "api"]
+        if self.host and self.host != "github.com":
+            cmd += ["--hostname", self.host]
+        cmd.extend(args)
+        return cmd
 
     def mrs(self, branch, iids=()):
         """[{label, iid, state, sha}] for the given MR/PR numbers plus every MR/PR whose source branch is
         `branch` (skipped when None), deduped, newest first; state normalised to open/merged/closed."""
-        if self.host == "gitlab.com":
+        if self.forge == "gitlab":
             pid = urllib.parse.quote(self.project, safe="")
             ms = []
             for iid in iids:
                 try:
-                    ms.append(json.loads(run(["glab", "api", f"projects/{pid}/merge_requests/{iid}"]).stdout))
+                    ms.append(self._glab(f"projects/{pid}/merge_requests/{iid}"))
                 except RuntimeError as e:
                     if "404" not in str(e):  # a comment can name an MR that isn't in this project
                         raise
             if branch:
                 q = urllib.parse.urlencode({"source_branch": branch, "state": "all", "order_by": "created_at"})
-                ms += json.loads(run(["glab", "api", f"projects/{pid}/merge_requests?{q}"]).stdout)
+                ms += self._glab(f"projects/{pid}/merge_requests?{q}")
             norm = {"opened": "open", "locked": "open", "merged": "merged", "closed": "closed"}
             out = {}
             for m in ms:
@@ -184,7 +200,7 @@ class Repo:
                 state = norm[m["state"]]
                 if state == "open" and m["author"]["username"] != ME:
                     # Review checkout: my approval finishes my part, same as a merge would.
-                    ap = json.loads(run(["glab", "api", f"projects/{pid}/merge_requests/{m['iid']}/approvals"]).stdout)
+                    ap = self._glab(f"projects/{pid}/merge_requests/{m['iid']}/approvals")
                     blk = blocking.cached()
                     if blk is None or f"{self.project}!{m['iid']}" in blk:
                         pass  # still blocked on me, or blocking roster cache unavailable (fail closed): keep it
@@ -196,15 +212,16 @@ class Repo:
                                  "merged_at": _ms(m.get("merged_at")), "target": m.get("target_branch")}
             return sorted(out.values(), key=lambda m: -m["iid"])
         fields = "number,state,headRefOid,headRefName,author,latestReviews,mergedAt,baseRefName"
-        ps = [json.loads(run(["gh", "pr", "view", str(n), "-R", self.project, "--json", fields]).stdout) for n in iids]
+        repo_ref = self._gh_repo()
+        ps = [json.loads(run(["gh", "pr", "view", str(n), "-R", repo_ref, "--json", fields]).stdout) for n in iids]
         if branch:
-            ps += json.loads(run(["gh", "pr", "list", "-R", self.project, "--head", branch, "--state", "all",
+            ps += json.loads(run(["gh", "pr", "list", "-R", repo_ref, "--head", branch, "--state", "all",
                                   "--json", fields]).stdout)
         me = None
         if any(p["state"] == "OPEN" for p in ps):
             with _GH_ME_LOCK:
                 if getattr(self, "_gh_me", None) is None:
-                    self._gh_me = json.loads(run(["gh", "api", "user"]).stdout)["login"]
+                    self._gh_me = json.loads(run(self._gh_api_cmd("user")).stdout)["login"]
                 me = self._gh_me
         # gh states are OPEN / MERGED / CLOSED: a merged or closed PR finishes the workspace like a merged/closed MR.
         # Review checkout: my approval finishes my part. ponytail: GitHub has no "can't approve" case to mirror
@@ -217,10 +234,10 @@ class Repo:
 
     def _gh_graphql(self, query, fields=(), raw=()):
         """Run a read-only GitHub GraphQL query for this repo; returns `data` dict or None on any failure."""
-        if self.host != "github.com" or "/" not in self.project:
+        if self.forge != "github" or "/" not in self.project:
             return None
         owner, name = self.project.split("/", 1)
-        cmd = ["gh", "api", "graphql", "-f", f"owner={owner}", "-f", f"name={name}", "-f", f"query={query}"]
+        cmd = self._gh_api_cmd("graphql", "-f", f"owner={owner}", "-f", f"name={name}", "-f", f"query={query}")
         for k, v in fields:
             cmd += ["-F", f"{k}={v}"]
         for k, v in raw:
@@ -293,17 +310,17 @@ class Repo:
     def pushed_heads(self, iid):
         """Every head the MR/PR has had: GitLab diff versions, or GitHub force-push timeline commits.
         GitLab rebases an MR before merging and deletes its branch; GitHub force-pushes replace the PR head."""
-        if self.host == "gitlab.com":
+        if self.forge == "gitlab":
             pid = urllib.parse.quote(self.project, safe="")
-            vs = json.loads(run(["glab", "api", f"projects/{pid}/merge_requests/{iid}/versions?per_page=100"]).stdout)
+            vs = self._glab(f"projects/{pid}/merge_requests/{iid}/versions?per_page=100")
             return [v["head_commit_sha"] for v in vs if v.get("head_commit_sha")]
-        if self.host == "github.com":
+        if self.forge == "github":
             return self._gh_pushed_heads(iid)
         return []
 
     def commit_recoverable(self, sha):
         """Whether `sha` currently resolves as a Commit object in this GitHub repository."""
-        if not sha or self.host != "github.com":
+        if not sha or self.forge != "github":
             return False
         data = self._gh_graphql(GH_COMMIT_QUERY, raw=[("oid", sha)])
         obj = ((data or {}).get("repository") or {}).get("object")
@@ -329,7 +346,7 @@ def _pushed_head_safe(repo, tip, finished, contains):
     GitLab keeps permanent diff versions (ancestry is safe). GitHub force-push and squash-merged PR commits
     have no ref after branch deletion and prove neither that changes landed on a closed PR nor that the commit
     wasn't GC'd, so require a merged or approved-by-me PR, an exact commit ID match, and a live Commit object."""
-    if repo.host == "github.com":
+    if repo.forge == "github":
         eligible = [m for m in finished if m["state"] in ("merged", "approved by me")]
         return (
             any(tip in repo.pushed_heads(m["iid"]) or tip in repo._gh_pr_commits(m["iid"]) for m in eligible)
@@ -416,6 +433,39 @@ def idle_since_ms(wt):
 
 
 TRANSCRIPTS = ("claude", "codex", "agy")  # agents whose sessions last_turn_ms can read
+_DISCARDABLE_UNTRACKED = frozenset({
+    ".ruff_cache", ".mypy_cache", ".pytest_cache", "__pycache__",
+    "coverage.xml", ".coverage", "playwright-report", "test-results",
+})
+
+
+def _has_real_dirty(path, *, merged=False):
+    """True when `path` has uncommitted/untracked changes worth keeping. On a merged worktree, untracked tool caches alone don't block cleanup."""
+    raw = git(path, "status", "--porcelain", "--untracked-files=normal")
+    if not raw:
+        return False
+    if not merged:
+        return True
+    for line in raw.splitlines():
+        if not line.startswith("?? "):
+            return True
+        top = line[3:].strip().strip('"').split("/", 1)[0]
+        if top not in _DISCARDABLE_UNTRACKED and not top.startswith(".coverage."):
+            return True
+    return False
+
+
+def _stale_pre_merge_prompt(wt, merged_ms):
+    """True when a merged worktree's waiting prompt is from a transcript turn that predates the merge."""
+    if not merged_ms:
+        return False
+    ags = [a for a in wt.get("agents") or [] if not a.get("external")]
+    if not ags or any(a.get("agentType") not in TRANSCRIPTS for a in ags):
+        return False
+    if any((a.get("stateStartedAt") or 0) > merged_ms for a in ags):
+        return False
+    last = last_turn_ms(wt["path"])
+    return last is not None and last <= merged_ms
 
 
 def _waiting_prompt(wt):
@@ -513,7 +563,7 @@ def post_merge_left(path, project):
 
 def mr_numbers(wt, branch, repo):
     """MR/PR numbers the workspace itself names: Orca's link, then its comment or an mr-N branch."""
-    link = wt.get("linkedGitLabMR" if repo.host == "gitlab.com" else "linkedPR")
+    link = wt.get("linkedGitLabMR" if repo.forge == "gitlab" else "linkedPR")
     ns = [link.get("number") if isinstance(link, dict) else link,  # newer Orca links a PR as {"number": 39, ...}
           *(int(m[1]) for m in [MR_REF.match(wt.get("comment") or ""), MR_BRANCH.match(branch)] if m)]
     return list(dict.fromkeys(n for n in ns if n))
@@ -594,14 +644,16 @@ def evaluate(wt, repo, busy):
             return "keep", f"no MR/PR, tip in {repo.base} but never pushed and idle only {idle_h:.0f}h (fresh branch?)"
         reason = f"no MR/PR, branch merged into {repo.base}"
 
-    if git(path, "status", "--porcelain", "--untracked-files=normal"):
+    is_merged = bool(mrs and mrs[0]["state"] == "merged")
+    merged_at = mrs[0].get("merged_at") if is_merged else None
+    if _has_real_dirty(path, merged=is_merged):
         return "skip", f"{reason}, but has uncommitted/untracked changes"
-    if _waiting_prompt(wt):
+    if _waiting_prompt(wt) and not _stale_pre_merge_prompt(wt, merged_at):
         return "skip", f"{reason}, but its agent is stopped on a prompt waiting for you"  # quiet, so the busy check misses it
     if any(a.get("shells") for a in wt.get("agents") or []):  # ade_basement: its turn ended, its background shells run on
         return "skip", f"{reason}, but its agent is waiting on its background shells"  # quiet too
-    wt["merged_at"] = mrs[0].get("merged_at") if mrs and mrs[0]["state"] == "merged" else None
-    wt["verify_key"] = f"{repo.project}#{mrs[0]['iid']}" if mrs and mrs[0]["state"] == "merged" else None  # its receipt goes with it
+    wt["merged_at"] = merged_at
+    wt["verify_key"] = f"{repo.project}#{mrs[0]['iid']}" if is_merged else None  # its receipt goes with it
     # merged, an unsent draft keeps it only as long as in_use does (its session wrote in the last ACTIVE_MINUTES, or a
     # shell printed): after that the text goes with it, and the reason says so
     draft = _unsent_draft(wt)
@@ -729,7 +781,7 @@ def still_busy(r):
     live = [w for w in dedupe(orca("worktree", "list", "--limit", "10000").get("worktrees") or [])
             if os.path.normpath(w["path"]) == os.path.normpath(r["path"])]
     wt["agents"] = live[0].get("agents") if live else None  # its agents, live: a prompt or a draft may have come since the scan
-    if _waiting_prompt(wt):
+    if _waiting_prompt(wt) and not _stale_pre_merge_prompt(wt, r.get("merged_at")):
         return True
     draft = _unsent_draft(wt)
     if draft and not r.get("merged_at"):
@@ -754,15 +806,114 @@ def goal_met_still_candidate(r):
 CHIEF_KEY = "@cleanup"
 
 
+def _skipped_path():
+    return greenlight.STATE / "cleanup_skipped.json"
+
+
+def _skip_code(reason):
+    if "local commits" in reason:
+        return "local_commits"
+    if "uncommitted/untracked" in reason:
+        return "dirty"
+    if "waiting for you" in reason:
+        return "waiting_prompt"
+    if "holds text" in reason:
+        return "unsent_draft"
+    if "outside Greenlight" in reason:
+        return "outside_agent"
+    return "other"
+
+
+def _actionable_skips(rows):
+    return [r for r in rows if r["verdict"] == "skip" and ", but " in r["reason"]
+            and "terminal was active" not in r["reason"] and "background shells" not in r["reason"]]
+
+
+def _skip_entry(r):
+    reason = r.get("reason") or ""
+    code = _skip_code(reason)
+    entry = {"code": code, "reason": reason, "tip": r.get("tip") or "", "ts": int(time.time())}
+    path = r.get("path")
+    if not path or not os.path.isdir(path):
+        return entry
+    if code == "local_commits":
+        raw = git(path, "log", "--no-show-signature", "--format=%h %s", "HEAD", "--not", "--remotes", check=False)
+        commits = [ln.strip()[:120] for ln in raw.splitlines() if ln.strip()][:10]
+        if commits:
+            entry["commits"] = commits
+    elif code == "dirty":
+        raw = git(path, "status", "--porcelain", "--untracked-files=normal", check=False)
+        n = len([ln for ln in raw.splitlines() if ln.strip()]) if raw else 0
+        if n:
+            entry["dirty"] = n
+    return entry
+
+
+def _write_skipped_file(data):
+    path = _skipped_path()
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(data, f, indent=1)
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
+def save_skipped(rows):
+    """Persist actionable skipped workspaces for dashboard/sidebar display."""
+    data = {os.path.normpath(r["path"]): _skip_entry(r) for r in _actionable_skips(rows) if r.get("path")}
+    _write_skipped_file(data)
+    return data
+
+
+def drop_skipped(path):
+    """Remove a deleted workspace from cleanup_skipped.json."""
+    if not path:
+        return
+    sp = _skipped_path()
+    try:
+        data = json.loads(sp.read_text())
+    except (OSError, ValueError):
+        return
+    if not isinstance(data, dict):
+        return
+    key = os.path.normpath(path)
+    if key in data:
+        data.pop(key, None)
+        _write_skipped_file(data)
+
+
+def _skip_detail(r):
+    """Short git delta summary for a skipped workspace in ask_chief, or '' when unavailable."""
+    path = r.get("path")
+    if not path or not os.path.isdir(path):
+        return ""
+    reason = r.get("reason") or ""
+    if "local commits" in reason:
+        subj = git(path, "log", "-1", "--no-show-signature", "--format=%h %s", check=False)
+        return f" (HEAD: {subj[:80]})" if subj else ""
+    if "uncommitted/untracked" in reason:
+        raw = git(path, "status", "--porcelain", "--untracked-files=normal", check=False)
+        n = len([ln for ln in raw.splitlines() if ln.strip()]) if raw else 0
+        return f" ({n} file{'s' if n != 1 else ''})" if n else ""
+    return ""
+
+
 def ask_chief(rows):
     """Finished workspaces apply couldn't clear go to Chief as one question, each with its reason; the question closes once
     none is left. A failed lookup, an agent mid-turn or one waiting on its background shells isn't asked about: the next tick retries it. Re-asked at most daily (greenlight.ping)."""
-    left = [r for r in rows if r["verdict"] == "skip" and ", but " in r["reason"] and "terminal was active" not in r["reason"]
-            and "background shells" not in r["reason"]]  # both pass on their own: the next tick retries
+    left = _actionable_skips(rows)
+    with contextlib.suppress(OSError):
+        save_skipped(rows)
     with contextlib.redirect_stdout(sys.stderr):  # ping prints; `apply --json` owns stdout
         if left:
             greenlight.ping("Finished workspaces cleanup.py won't delete on its own (something could be lost):\n"
-                            + "\n".join(f"- {r['name']}: {r['reason']}" for r in left)
+                            + "\n".join(f"- {r['name']}: {r['reason']}{_skip_detail(r)}" for r in left)
                             + "\nDelete them by hand once you've checked, or tell me what to keep.",
                             key=CHIEF_KEY, ws=[r["name"] for r in left], kind="cleanup")
         elif CHIEF_KEY in greenlight.pinged():
@@ -864,7 +1015,7 @@ def main():
                     cur_tip = git(r["path"], "rev-parse", "HEAD")
                     if r.get("tip") and cur_tip and cur_tip != r["tip"]:
                         raise RuntimeError("HEAD changed since scan")
-                    if git(r["path"], "status", "--porcelain", "--untracked-files=normal"):
+                    if _has_real_dirty(r["path"], merged=bool(r.get("merged_at"))):
                         raise RuntimeError("uncommitted/untracked changes appeared since scan")
                     if still_busy(r):
                         raise RuntimeError("terminal became active since scan")

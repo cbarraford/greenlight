@@ -195,10 +195,18 @@ extension WKWebView {
 /// The process that runs a command where greenlight lives: a login shell here (so PATH and the user's exported tokens reach
 /// glab/gh/orca and the agents), or ssh (via ControlMaster when `muxSocket` is ready).
 /// Under --uitest/--selftest/--attachtest on local host, use plain `/bin/sh -c` so profile path_helper cannot reorder stub or Homebrew binaries on PATH.
+private let nonPosixShells: Set<String> = ["fish", "csh", "tcsh", "nu", "xonsh"]
+
+func posixLoginShell() -> String {
+    let sh = ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh"
+    let base = URL(fileURLWithPath: sh).lastPathComponent.lowercased()
+    return nonPosixShells.contains(base) ? "/bin/zsh" : sh
+}
+
 func remoteArgv(_ remote: String, on host: String = host, muxSocket: String? = nil) -> (String, [String]) {
     if host.isEmpty || host == "local" {
         if uitest || selftest { return ("/bin/sh", ["-c", remote]) }
-        return (ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh", ["-lc", localBackendPrefix() + remote])
+        return (posixLoginShell(), ["-lc", localBackendPrefix() + remote])
     }
     if let muxSocket {
         return (sshBin, SshMux.rpcArgs(host: host, sockPath: muxSocket, devArgs: devSsh(host), remoteCmd: remote))
@@ -248,6 +256,18 @@ func sshHosts(configPath: String = NSHomeDirectory() + "/.ssh/config") -> [Strin
     sshHostsCache = SshHostsCache(path: configPath, key: curKey, hosts: result, loaded: true)
     sshHostsLock.unlock()
     return result
+}
+
+/// Refreshes the SSH host cache off the main thread; invokes `onChange` on the background queue if the list changed.
+func warmSshHostsAsync(configPath: String = NSHomeDirectory() + "/.ssh/config", onChange: (@Sendable ([String]) -> Void)? = nil) {
+    DispatchQueue.global(qos: .utility).async {
+        sshHostsLock.lock()
+        let prevLoaded = sshHostsCache.loaded && sshHostsCache.path == configPath
+        let prev = prevLoaded ? sshHostsCache.hosts : nil
+        sshHostsLock.unlock()
+        let cur = sshHosts(configPath: configPath)
+        if let onChange, prev != cur { onChange(cur) }
+    }
 }
 /// Whether a Basement tab's home runs greenlight's scripts (dash.py turn can read its pane there): a workspace or the home on
 /// the scripts' host (also as @<host>, a tab saved before GREENLIGHT_HOST moved there), and @local (this Mac). Another @host has none. terminal.html's scriptsOn is the same rule.

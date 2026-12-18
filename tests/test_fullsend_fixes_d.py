@@ -1,28 +1,31 @@
 """Unit tests for Cluster D fullsend overnight fixes."""
 from __future__ import annotations
 
-import importlib
 import json
 import os
-import sys
-from pathlib import Path
 from unittest import mock
 
+import adopt
+import audit
+import dash
+import diag
+import fullsend
+import greenlight
+import microtick
 import pytest
-
-SCRIPTS = Path(__file__).resolve().parent.parent / "scripts"
-if str(SCRIPTS) not in sys.path:
-    sys.path.insert(0, str(SCRIPTS))
 
 
 @pytest.fixture
-def env(tmp_path, monkeypatch):
-    monkeypatch.setenv("GREENLIGHT_HOME", str(tmp_path))
-    mods = {}
-    for name in ("diag", "greenlight", "microtick", "fullsend", "ws_state", "dash", "adopt"):
-        mods[name] = importlib.reload(importlib.import_module(name))
-    mods["greenlight"]._REF_RESOLVED_CACHE.clear()
-    return tmp_path, mods
+def env(gl_home):
+    greenlight._REF_RESOLVED_CACHE.clear()
+    return gl_home, {
+        "diag": diag,
+        "greenlight": greenlight,
+        "microtick": microtick,
+        "fullsend": fullsend,
+        "dash": dash,
+        "adopt": adopt,
+    }
 
 
 def test_verifier_wrapping_up_does_not_block_ready(env):
@@ -109,12 +112,25 @@ def test_ref_resolved_github_issues_api_and_cache(env):
         assert gl._ref_resolved("github", "octo/app", "#", 641) is False
         assert m_gh.call_count == 1
 
-    # Transient API error returns False and is NOT cached.
+    # Transient API error or response missing "state" returns False and is NOT cached.
     with mock.patch.object(gl, "gh", side_effect=RuntimeError("network")) as m_gh:
+        assert gl._ref_resolved("github", "octo/app", "#", 699) is False
+    with mock.patch.object(gl, "gh", return_value={}) as m_gh:
         assert gl._ref_resolved("github", "octo/app", "#", 699) is False
     with mock.patch.object(gl, "gh", return_value={"state": "closed"}) as m_gh:
         assert gl._ref_resolved("github", "octo/app", "#", 699) is True
         assert m_gh.call_count == 1
+
+
+def test_audited_merge_handles_closed_verdict_without_escalating(env):
+    """_audited_merge returns ('done', ...) when merge_verdict reports closed=True instead of escalating to 'me'."""
+    _, m = env
+    gl = m["greenlight"]
+    ws = {"project": "octo/app", "forge": "github", "path": "/tmp/wt", "name": "wt"}
+    mr = {"iid": 7, "sha": "abc123", "target_branch": "main", "state": "opened"}
+    with mock.patch.object(audit, "merge_verdict", return_value={"ok": False, "failed": [], "closed": True}):
+        owner, action, cmd = gl._audited_merge(ws, mr, ["gh", "pr", "merge", "7"])
+    assert owner == "done" and "already merged or closed" in action and cmd is None
 
 
 def test_ci_edges_skips_semantic_merge_audit(env):
@@ -198,12 +214,16 @@ def test_dash_fullsend_op_rejects_done_and_uses_single_lock(env, tmp_path):
          "mr": {"state": "closed", "iid": 2}, "next": {"step": "done", "owner": "done"}},
         {"id": "w-done", "name": "ws-done", "card": "c-done", "path": wt_done, "branch": "b3",
          "mr": {"state": "opened", "iid": 3}, "next": {"step": "done", "owner": "done"}},
+        {"id": "w-owner-done", "name": "ws-owner-done", "card": "c-owner-done", "path": wt_done, "branch": "b3b",
+         "mr": {"state": "opened", "iid": 31}, "next": {"step": "merge", "owner": "done"}},
+        {"id": "w-upper", "name": "ws-upper", "card": "c-upper", "path": wt_done, "branch": "b3c",
+         "mr": {"state": "MERGED", "iid": 32}, "next": {"step": "merge", "owner": "greenlight"}},
         {"id": "w-open", "name": "ws-open", "card": "c-open", "path": wt_open, "branch": "b4",
          "mr": {"state": "opened", "iid": 4}, "next": {"step": "ci_green", "owner": "ci"}},
     ]
     (gl_home / "last.json").write_text(json.dumps({"rows": rows}))
 
-    for name in ("ws-merged", "ws-closed", "ws-done"):
+    for name in ("ws-merged", "ws-closed", "ws-done", "ws-owner-done", "ws-upper"):
         res = dash.fullsend_op("on", name)
         assert res["ok"] is False and "error" in res
 

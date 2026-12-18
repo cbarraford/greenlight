@@ -578,7 +578,7 @@ def test_set_scope_flags_need_a_written_bar(autonomy_env):
 
 def test_bar_kinds_include_lifecycle_steps_and_leave_out_never_auto(autonomy_env):
     (autonomy_env / "lifecycles").mkdir()
-    (autonomy_env / "lifecycles" / "mine.md").write_text("# mine\n\n1. `store_review` — The store took it.\n")
+    (autonomy_env / "lifecycles" / "mine.md").write_text("# mine\n\n1. `reviewed` — Reviewed.\n2. `store_review` — The store took it.\n")
     kinds = autonomy.bar_kinds()
     assert {"agent-waiting", "agent-stuck", "ci-green", "reviewed", "verified", "store-review"} <= set(kinds)
     assert not {"signoff", "merge-held", "goal", "asked", "custom"} & set(kinds)

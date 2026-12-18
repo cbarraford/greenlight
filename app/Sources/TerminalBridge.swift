@@ -10,6 +10,53 @@ func cancelableTreeRead(_ op: String, previewAction: String?) -> Bool {
 }
 
 extension App {
+    /// Builds and dispatches the single `term.bootstrap(boot)` payload for a terminal window.
+    /// Always includes live window metadata (`main`, `only`, `look`, `accent`, `font`, `localname`, `editor`, `hosts`)
+    /// so cold loads, claimed standby WebViews, and subsequent reloads (WebContent crash recovery or dev reload) share one path.
+    func bootTerm(wid: Int, web: WKWebView, only: [String]?) {
+        termLoaded = true
+        termFeedBatcher.clear(web: web)
+        let look = termLook()
+        let opens = pendingFloor.removeValue(forKey: wid) ?? (wid != 0 || !opensBasement ? "pipe" : "basement")
+        var boot: [String: Any] = [
+            "main": (wid == 0),
+            "only": livePick(only, known: nil) ?? NSNull(),
+            "look": look,
+            "localname": greenlight.localShown,
+            "editor": editorApp()?.name ?? "",
+            "hosts": sshHosts(),
+            "accent": accentSet.id,
+            "font": look["font"] ?? codeFont,
+            "asked": askedWorkspaces.sorted(),
+            "slide": greenlight.sidebarSlide,
+            "opens": opens,  // New windows: the Pipe; an L1's Basement: as l1Down asked
+        ]
+        // the floor and the trees before the layout (issue 196): the sidebar is out before the first frame, and a one-project window
+        // has its host and folder at restore, so its first shell doesn't wait on dash.py trees
+        let projs = savedProjects
+        if !projs.isEmpty { boot["projects"] = projs }
+        // every ready marks its window loaded, a payload or not (none held then: holding needs a published one)
+        let held = paneReplay.takeHeld(for: wid, open: Set(termWins.keys))
+        if var obj = paneReplay.replay(lastTreesObj) {
+            if !held.isEmpty { obj["pane_events"] = held }
+            boot["workspaces"] = obj
+        }
+        // a Basement button's worktree before the layout: restore opens it (pendingWs) in place of a first shell
+        if wid == 0 {
+            wantFloor = nil
+            if let p = wantWs { wantWs = nil; boot["ws"] = ["path": p, "resume": wantResume]; wantResume = [:] }
+        }
+        if let launch = pendingTermLaunch.removeValue(forKey: wid) {
+            boot["launch"] = ["path": launch.path, "resume": launch.resume]
+        }
+        if let st = termStateOnDisk(wid) { boot["restore"] = st }
+        web.callJS("window.term && term.bootstrap", [boot])
+        flushPalette(web)  // palette actions it missed
+        // a page's first load: a fetch publishes every host's pane states to it (a live stream's unchanged frames don't, and the
+        // boot's replay drops states over 5 s old)
+        if lastTreesObj == nil || Date().timeIntervalSince(treesFreshAt) > 5 { pushTrees() }
+    }
+
     func termMessage(_ b: [String: Any], from web: WKWebView?) {
         Diag.enter("term:" + (b["cmd"] as? String ?? "none")); defer { Diag.leave() }  // a hang's op: the token filter drops a bad cmd
         guard let wid = termId(web) else { return }  // a closed window's page, still flushing
@@ -24,46 +71,18 @@ extension App {
             for k in Set(Array(ptys.keys) + termBridge.paneIds(prefix: "\(wid):")) where k.hasPrefix("\(wid):") { stopPty(k); ptySession[k] = nil }  // a (re)loaded page starts with no tabs: detach, restore reattaches
             // ponytail: a reattach shows tmux's current screen only (older scrollback stays in tmux), and sessions a crash
             // orphaned before a save stay on the socket; reap ones not in the saved layout here if they pile up
-            termLoaded = true
             if let web {
-                termFeedBatcher.clear(web: web)
-                termTheme(web)
-                var boot: [String: Any] = [
-                    "asked": askedWorkspaces.sorted(),
-                    "slide": greenlight.sidebarSlide,
-                    "opens": pendingFloor.removeValue(forKey: wid) ?? (wid != 0 || !opensBasement ? "pipe" : "basement"),  // New windows: the Pipe; an L1's Basement: as l1Down asked
-                ]
-                // the floor and the trees before the layout (issue 196): the sidebar is out before the first frame, and a one-project window
-                // has its host and folder at restore, so its first shell doesn't wait on dash.py trees
-                let projs = savedProjects
-                if !projs.isEmpty { boot["projects"] = projs }
-                // every ready marks its window loaded, a payload or not (none held then: holding needs a published one)
-                let held = paneReplay.takeHeld(for: wid, open: Set(termWins.keys))
-                if var obj = paneReplay.replay(lastTreesObj) {
-                    if !held.isEmpty { obj["pane_events"] = held }
-                    boot["workspaces"] = obj
-                }
-                // a Basement button's worktree before the layout: restore opens it (pendingWs) in place of a first shell
-                if wid == 0 {
-                    wantFloor = nil
-                    if let p = wantWs { wantWs = nil; boot["ws"] = ["path": p, "resume": wantResume]; wantResume = [:] }
-                }
-                if let launch = pendingTermLaunch.removeValue(forKey: wid) {
-                    boot["launch"] = ["path": launch.path, "resume": launch.resume]
-                }
-                if let st = termStateOnDisk(wid) { boot["restore"] = st }
-                web.callJS("window.term && term.bootstrap", [boot])
+                bootTerm(wid: wid, web: web, only: termOnly(wid))
+            } else {
+                termLoaded = true
             }
-            flushPalette(web)  // palette actions it missed
-            // a page's first load: a fetch publishes every host's pane states to it (a live stream's unchanged frames don't, and the
-            // boot's replay drops states over 5 s old)
-            if lastTreesObj == nil || Date().timeIntervalSince(treesFreshAt) > 5 { pushTrees() }
-        case "painted": break  // its restored layout has drawn: userContentController reveals the window
+        case "painted":
+            discardPreopen(wid: wid)  // any unclaimed cold pre-open for this window detaches cleanly once restored layout paints
         case "open":
             guard let session else { return }
             let run = b["run"] as? String ?? ""; if !run.isEmpty { greenlight.active() }  // as a typed command ("in") counts
             openPane(wid: wid, tid: tid, session: session, ws: b["ws"] as? String ?? "", cols: cols, rows: rows, run: run,
-                     from: b["from"] as? String ?? "", web: web)  // inheritCd and term_bridge.py check the name
+                     from: b["from"] as? String ?? "", web: web, checkFresh: b["checkFresh"] as? Bool == true)  // inheritCd and term_bridge.py check the name
         case "focusWs":
             let ws = b["ws"] as? String ?? ""
             if runsScripts(ws), let at = paneTarget(ws) { termBridge.warm(host: at.host, cwd: at.cwd, from: session ?? "") }
@@ -120,10 +139,15 @@ extension App {
         case "trees": pushTrees()  // the sidebar's ↻: a fetch (its spinner stops on the list it publishes, which a poke's unchanged frame never does)
         case "rescan": rescan()  // the Basement footer's ↻, as Greenlight Center's
         case "usageReset": runUsageReset(b, from: web, forTerminal: true, fallbackHost: greenlight.chatHost)
-        case "turn":  // a Claude pane's spinner stayed gone: dash.py turn reads its screen (greenlight's agent_state), answered with term.turn
+        case "turn":  // a Claude pane's spinner stayed gone: check screen via persistent term_bridge when ready, else dash.py turn
             guard let session, let ws = b["ws"] as? String, runsScripts(ws), let at = paneTarget(ws) else { return }  // @host shells: no scripts there; @local: this Mac's own
             let rpcKey = "turn:\(id)"
             let token = beginCancelableRPC(rpcKey)
+            if termBridge.requestTurn(session: session, on: at.host, done: { [weak self, weak web] o in
+                self?.finishCancelableRPC(rpcKey, token: token)
+                guard self?.isCurrentRPC(rpcKey, token: token) ?? true else { return }
+                web?.callJS("window.term && term.turn", [o])
+            }) { return }
             var out = ""
             let proc = ssh("\(pyCmd(on: at.host))/dash.py turn \(shellQuote(session))", on: at.host, onLine: { out += $0 }, onExit: { [weak self, weak web] code in
                 self?.finishCancelableRPC(rpcKey, token: token)

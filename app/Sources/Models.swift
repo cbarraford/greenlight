@@ -575,20 +575,191 @@ func anyScopeMatchesPing(ws: [String]?, pingHost: String? = nil, in scopes: [Pro
     return scopes.contains { scope in targets.contains { scope.matches(path: $0.path, repo: $0.repo) } }
 }
 
-/// Filters board pucks to the union of open windows' scopes (for app-wide Glance and Desk rounds).
-func appScopedPucks(_ pucks: [[String: Any]], scopes: [ProjectScope], trees: [[String: Any]] = [], defaultHost: String = host) -> [[String: Any]] {
-    if scopes.isEmpty || scopes.contains(where: \.isAll) { return pucks }
-    var treeRepoByHostPath = [String: String]()
+private func treeRepoByHostPath(_ trees: [[String: Any]], defaultHost: String) -> [String: String] {
+    var out = [String: String]()
     for t in trees {
         guard let p = t["path"] as? String, !p.isEmpty, let r = t["project"] as? String, !r.isEmpty else { continue }
         let h = hostNorm((t["_runHost"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? defaultHost)
-        treeRepoByHostPath["\(h)\n\(wsPath(p))"] = r
+        out["\(h)\n\(wsPath(p))"] = r
     }
+    return out
+}
+
+private func puckRepo(_ p: [String: Any], path: String?, treeRepos: [String: String], defaultHost: String) -> String? {
+    let h = hostNorm((p["_runHost"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? defaultHost)
+    return (p["repo"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? path.flatMap { treeRepos["\(h)\n\($0)"] }
+}
+
+/// Filters board pucks to the union of open windows' scopes (for app-wide Glance and Desk rounds).
+func appScopedPucks(_ pucks: [[String: Any]], scopes: [ProjectScope], trees: [[String: Any]] = [], defaultHost: String = host) -> [[String: Any]] {
+    if scopes.isEmpty || scopes.contains(where: \.isAll) { return pucks }
+    let treeRepos = treeRepoByHostPath(trees, defaultHost: defaultHost)
     return pucks.filter { p in
         let path = (p["path"] as? String).flatMap { $0.isEmpty ? nil : wsPath($0) }
-        let h = hostNorm((p["_runHost"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? defaultHost)
-        let repo = (p["repo"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? path.flatMap { treeRepoByHostPath["\(h)\n\($0)"] }
-        return scopes.contains { $0.matches(path: path, repo: repo) }
+        return scopes.contains { $0.matches(path: path, repo: puckRepo(p, path: path, treeRepos: treeRepos, defaultHost: defaultHost)) }
+    }
+}
+
+private func taskRefProject(_ ref: String?) -> String? {
+    guard let raw = ref?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+    if raw.contains("://") {
+        guard let url = URL(string: raw), let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else { return nil }
+        let parts = url.path.split(separator: "/").map(String.init)
+        if let idx = parts.lastIndex(where: { $0 == "merge_requests" || $0 == "pull" || $0 == "pulls" || $0 == "issues" }),
+           idx >= 1, idx + 1 < parts.count {
+            let numPart = parts[idx + 1].split(separator: ".").first.map(String.init) ?? ""
+            if Int(numPart) != nil {
+                var head = Array(parts[0..<idx])
+                if head.last == "-" && (parts[idx] == "merge_requests" || parts[idx] == "issues") { head.removeLast() }
+                let joined = head.joined(separator: "/")
+                return joined.isEmpty ? nil : joined
+            }
+        }
+        return nil
+    }
+    if let sepIdx = raw.lastIndex(where: { $0 == "#" || $0 == "!" }) {
+        let after = raw[raw.index(after: sepIdx)...]
+        if !after.isEmpty, after.allSatisfy(\.isNumber) {
+            let before = raw[..<sepIdx].trimmingCharacters(in: .whitespacesAndNewlines)
+            return before.isEmpty ? nil : before
+        }
+    }
+    return nil
+}
+
+private func taskProjects(_ task: [String: Any]) -> [String] {
+    let links = task["links"] as? [String: Any] ?? [:]
+    var raw = [String]()
+    if let list = task["projects"] as? [String] { raw.append(contentsOf: list) }
+    if let mrProj = taskRefProject(links["mr"] as? String) { raw.append(mrProj) }
+    if let issueProj = taskRefProject(links["issue"] as? String) { raw.append(issueProj) }
+    var seen = Set<String>(), out = [String]()
+    for item in raw {
+        let s = item.trimmingCharacters(in: .whitespacesAndNewlines)
+        let k = s.lowercased()
+        if !s.isEmpty && seen.insert(k).inserted { out.append(s) }
+    }
+    return out
+}
+
+private func taskPaths(_ task: [String: Any]) -> [String] {
+    let links = task["links"] as? [String: Any] ?? [:]
+    var raw = [String]()
+    if let list = task["paths"] as? [String] { raw.append(contentsOf: list) }
+    if let ws = links["workspaces"] as? [String] {
+        for w in ws where w.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("/") { raw.append(w) }
+    }
+    var seen = Set<String>(), out = [String]()
+    for item in raw {
+        let np = wsPath(item)
+        if !np.isEmpty && seen.insert(np).inserted { out.append(np) }
+    }
+    return out
+}
+
+private struct ScopeProjectSet {
+    let full: Set<String>
+    let tails: Set<String>
+    let bare: Set<String>
+
+    init(scope: ProjectScope, pucks: [[String: Any]], treeRepos: [String: String], defaultHost: String) {
+        var f = Set<String>(), t = Set<String>(), r = Set<String>()
+        for p in pucks {
+            let path = (p["path"] as? String).flatMap { $0.isEmpty ? nil : wsPath($0) }
+            let repo = puckRepo(p, path: path, treeRepos: treeRepos, defaultHost: defaultHost)
+            guard scope.matches(path: path, repo: repo) else { continue }
+            if let proj = (p["project"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !proj.isEmpty {
+                f.insert(proj)
+                if proj.contains("/"), let tail = proj.split(separator: "/").last.map(String.init) { t.insert(tail) }
+            }
+            if let repo, !repo.isEmpty { r.insert(repo.lowercased()) }
+        }
+        for sr in scope.repos ?? [] {
+            let rl = sr.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !rl.isEmpty { r.insert(rl) }
+        }
+        full = f; tails = t; bare = r.subtracting(t)
+    }
+
+    func matches(_ proj: String) -> Bool {
+        let pl = proj.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !pl.isEmpty else { return false }
+        if pl.contains("/") {
+            if full.contains(pl) { return true }
+            if let tail = pl.split(separator: "/").last.map(String.init), bare.contains(tail) { return true }
+            return false
+        }
+        return full.contains(pl) || bare.contains(pl) || tails.contains(pl)
+    }
+}
+
+private func pathBaseName(_ path: String?) -> String? {
+    guard let p = path, !p.isEmpty else { return nil }
+    let norm = wsPath(p)
+    return norm.split(separator: "/").last.map(String.init)
+}
+
+private func matchingWsRows(in rows: [[String: Any]], ws: String, pingHost: String?, defaultHost: String) -> [[String: Any]] {
+    let pool = rows.filter { puckMatchesHost($0, pingHost: pingHost, defaultHost: defaultHost) }
+    let norm = wsPath(ws)
+    let byPath = pool.filter { ($0["path"] as? String).map(wsPath) == norm }
+    if !byPath.isEmpty { return byPath }
+    let byName = pool.filter { ($0["name"] as? String) == ws }
+    if !byName.isEmpty { return byName }
+    let byBranch = pool.filter { ($0["branch"] as? String) == ws }
+    if !byBranch.isEmpty { return byBranch }
+    if ws.contains("/") { return [] }
+    return pool.filter { pathBaseName($0["path"] as? String) == norm }
+}
+
+/// Filters Chief's tasks to the union of open windows' scopes (for app-wide Glance and task routing; #737).
+/// Truly project-less tasks (no workspace, path, MR/issue project, or creation scope) show everywhere, matching #724.
+func appScopedTasks(_ tasks: [[String: Any]], scopes: [ProjectScope], pucks: [[String: Any]], trees: [[String: Any]] = [],
+                    defaultHost: String = host) -> [[String: Any]] {
+    if scopes.isEmpty || scopes.contains(where: \.isAll) { return tasks }
+    let treeRepos = treeRepoByHostPath(trees, defaultHost: defaultHost)
+    let scopeProjects = scopes.map { ScopeProjectSet(scope: $0, pucks: pucks, treeRepos: treeRepos, defaultHost: defaultHost) }
+    return tasks.filter { t in
+        let tHost = (t["_runHost"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        let tHostNorm = hostNorm(tHost ?? defaultHost)
+        let links = t["links"] as? [String: Any] ?? [:]
+        var hasSignal = false
+        for np in taskPaths(t) {
+            hasSignal = true
+            let pMatch = pucks.first { ($0["path"] as? String).map(wsPath) == np && puckMatchesHost($0, pingHost: tHost, defaultHost: defaultHost) }
+            let repo = pMatch.flatMap { puckRepo($0, path: np, treeRepos: treeRepos, defaultHost: defaultHost) } ?? treeRepos["\(tHostNorm)\n\(np)"]
+            if scopes.contains(where: { $0.matches(path: np, repo: repo) }) { return true }
+        }
+        for rawWs in links["workspaces"] as? [String] ?? [] {
+            let ws = rawWs.trimmingCharacters(in: .whitespacesAndNewlines)
+            if ws.isEmpty || ws.hasPrefix("/") { continue }
+            let mPucks = matchingWsRows(in: pucks, ws: ws, pingHost: tHost, defaultHost: defaultHost)
+            if !mPucks.isEmpty {
+                hasSignal = true
+                let hit = mPucks.contains { p in
+                    let pp = (p["path"] as? String).flatMap { $0.isEmpty ? nil : wsPath($0) }
+                    let repo = puckRepo(p, path: pp, treeRepos: treeRepos, defaultHost: defaultHost)
+                    return scopes.contains { $0.matches(path: pp, repo: repo) }
+                }
+                if hit { return true }
+            }
+            let mTrees = matchingWsRows(in: trees, ws: ws, pingHost: tHost, defaultHost: defaultHost)
+            if !mTrees.isEmpty {
+                hasSignal = true
+                let hit = mTrees.contains { tr in
+                    let tp = (tr["path"] as? String).flatMap { $0.isEmpty ? nil : wsPath($0) }
+                    let repo = (tr["project"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                    return scopes.contains { $0.matches(path: tp, repo: repo) }
+                }
+                if hit { return true }
+            }
+        }
+        let projs = taskProjects(t)
+        if !projs.isEmpty {
+            hasSignal = true
+            if projs.contains(where: { p in scopeProjects.contains { $0.matches(p) } }) { return true }
+        }
+        return !hasSignal
     }
 }
 
@@ -633,6 +804,18 @@ func selectRoundTarget(openWindows: [OpenWindowScope], keyTarget: OpenWindowScop
     guard !centers.isEmpty else { return nil }
     let withDecisions = centers.filter { decisionCountFor($0) > 0 }
     return pickCenterTarget(from: withDecisions.isEmpty ? centers : withDecisions, keyTarget: keyTarget)
+}
+
+/// Picks which open Center window should open when clicking Chief's tasks in the menu bar Glance: prefers a window
+/// whose scope includes active tasks (key first, then main Center, then lowest L1 id), falling back to key / main / first L1.
+func selectTasksTarget(tasks: [[String: Any]], openWindows: [OpenWindowScope], keyTarget: OpenWindowScope.Target? = nil,
+                       pucks: [[String: Any]], trees: [[String: Any]] = [], defaultHost: String = host) -> OpenWindowScope.Target? {
+    let centers = openCenterWindows(openWindows)
+    guard !centers.isEmpty else { return nil }
+    let withOpen = centers.filter { w in
+        glanceTasks(appScopedTasks(tasks, scopes: [w.scope], pucks: pucks, trees: trees, defaultHost: defaultHost)).open > 0
+    }
+    return pickCenterTarget(from: withOpen.isEmpty ? centers : withOpen, keyTarget: keyTarget)
 }
 
 func ago(_ d: Date) -> String {

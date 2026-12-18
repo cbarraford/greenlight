@@ -761,14 +761,7 @@ def _detect_playwright_node_path(repo_dir: Path = ROOT) -> str | None:
     env_np = os.environ.get("NODE_PATH")
     if env_np and subprocess.run(["node", "-e", "require.resolve('playwright-core')"], capture_output=True).returncode == 0:
         return env_np
-    candidates: list[Path] = [repo_dir / "node_modules", Path.home() / "node_modules"]
-    workshop = Path.home() / "workshop"
-    if workshop.is_dir():
-        candidates.extend(sorted(p / "node_modules" for p in workshop.iterdir() if p.is_dir()))
-    for cand in candidates:
-        if (cand / "playwright-core").is_dir():
-            return str(cand)
-    return None
+    return _bq._detect_reaper_node_path(repo_dir)
 
 
 def _playwright_env(repo_dir: Path = ROOT) -> dict[str, str]:
@@ -2687,7 +2680,7 @@ def _format_track_b_context(track_b_context: dict[str, Any] | None) -> str:
     checklist = [str(x).lstrip("- ").strip() for x in (track_b_context.get("checklist_items") or [])[:15] if str(x).strip()]
     if checklist:
         c_items = "\n".join(f"- {line}" for line in checklist)
-        blocks.append(f"\nMatched `lifecycles/greenlight.md` checklist triggers to verify:\n{c_items}\n")
+        blocks.append(f"\nMatched `.greenlight/lifecycle.md` checklist triggers to verify:\n{c_items}\n")
     return "".join(blocks)
 
 

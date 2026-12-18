@@ -402,10 +402,14 @@ def both_centers_up(ui, a, down_and_up, on_main):
     assert ui.action("floorBar", window="terminal", to="greenlight")["ok"]
     wait(lambda: on_main(ui.state()), what="up after the main floor bar: the main Center, not L1 a")
     a_down()
+    wait(lambda: ui.state().get("standbyReady") is True, what="warm standby terminal WKWebView ready", timeout=20)
+    claims_before = ui.state().get("standbyClaims", 0)
     assert ui.action("newWindow", window="terminal")["ok"]
+    assert ui.state().get("standbyClaims", 0) == claims_before + 1, "New window claimed the warm standby terminal WKWebView"
     wid = max(t["id"] for t in ui.action("l1State")["l1"]["terms"])
     tw = f"terminal:{wid}"
     ui.wait_for(tw, "Boolean(window.term && term.isRestored())", timeout=20)
+    wait(lambda: ui.state().get("standbyReady") is True, what="replacement standby terminal WKWebView warmed in background", timeout=20)
     assert ui.action("floorBar", window=tw, to="basement")["ok"]  # a New window opens on the Pipe: its sidebar holds the Jump button
     # The sidebar drops noside before it slides into view. A native click needs Jump at its final coordinates.
     ui.wait_for(tw, "!document.body.classList.contains('noside') && !document.body.classList.contains('sliding')")

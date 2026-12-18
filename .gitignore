@@ -13,3 +13,6 @@ CLAUDE.local.md
 .pytest_cache/
 .ruff_cache/
 uv.lock
+.build/
+DerivedData/
+node_modules/

@@ -237,6 +237,9 @@ def claude(root=None):
     if not (isinstance(o, dict) and o.get("accessToken")):
         o = (_keychain(claude_service(root)) or {}).get("claudeAiOauth")
     if not (isinstance(o, dict) and o.get("accessToken")):
+        import harness  # noqa: PLC0415
+        if harness.claude_enterprise_auth(include_oauth_token=False):
+            raise Unavailable("billed per use / enterprise auth")
         raise SignedOut()
     if _expired(o.get("expiresAt")):
         raise Failed("token expired: Claude Code renews it on its next run", "expired")
@@ -638,7 +641,8 @@ def _google_try(fn):
 
 
 def agy():
-    t = (_json(Path.home() / ".gemini" / "antigravity-cli" / "antigravity-oauth-token") or {}).get("token")
+    import harness  # noqa: PLC0415
+    t = (_json(harness.agy_home() / "antigravity-oauth-token") or {}).get("token")
     if not (isinstance(t, dict) and isinstance(t.get("access_token"), str) and t["access_token"]):
         raise SignedOut()
     if _expired(t.get("expiry")):

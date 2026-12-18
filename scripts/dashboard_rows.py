@@ -37,6 +37,8 @@ def live_state(scanned, ag, w):
     (1) a question the scan read (agent_overlay) while only the agent's own background shells keep it "working";
     (2) a "working" screen classification (agent.screen.state) when the fast live listing still reports "done"."""
     s = ag.get("state", scanned.get("state"))
+    if s == "done" and any(isinstance(a, dict) and (a.get("state") == "working" or a.get("settling")) for a in (w.get("agents") or ())):
+        return "working"
     held = s == "working" and ag.get("shells") and scanned.get("state") == "waiting"
     if held and scanned.get("out_at") is not None and w.get("lastOutputAt") == scanned["out_at"]:
         return "waiting"
@@ -205,7 +207,7 @@ def advice(r, attempts=None):
         if isinstance(ag.get("asking"), dict) and ag["asking"].get("kind") == "trust":
             return "Confirm or decline the trust prompt in the workspace."
         return "Answer it from here, or open the workspace if it needs more than a reply."
-    if attempts and attempts.get("stuck") and ag.get("state") != "working":
+    if attempts and attempts.get("stuck") and ag.get("state") != "working" and not ag.get("any_active"):
         if local := attempts.get("local"):
             return f"A prior attempt left local work ({ws_state.local_summary(local)}) without advancing this stage — inspect the workspace or push before retrying."
         return f"A prior attempt failed without moving this stage ({attempts['reason'].lower()}) — ask Chief or inspect the last run before retrying."
@@ -310,6 +312,18 @@ def update_agent(r, w, ag, now, full):
                      input=(ag.get("toolInput") or "")[:160], since=ag.get("stateStartedAt"), run_since=ag.get("runStartedAt"))
     elif isinstance(w.get("agents"), list):
         agent.update(state="none", since=None, run_since=None)
+    live_list = [a for a in (w.get("agents") or ()) if isinstance(a, dict)]
+    active_panes = sum(1 for a in live_list if a.get("state") in ("working", "waiting") or a.get("settling"))
+    if active_panes > 0:
+        agent["active_panes"] = active_panes
+        agent["any_active"] = True
+    else:
+        agent.pop("active_panes", None)
+        agent.pop("any_active", None)
+    if (ag and ag.get("settling")) or any(a.get("settling") for a in live_list):
+        agent["settling"] = True
+    else:
+        agent.pop("settling", None)
     if scanned_rate_limited and agent.get("state") == "done":
         agent.pop("asking", None)
     else:
