@@ -575,20 +575,28 @@ func anyScopeMatchesPing(ws: [String]?, pingHost: String? = nil, in scopes: [Pro
     return scopes.contains { scope in targets.contains { scope.matches(path: $0.path, repo: $0.repo) } }
 }
 
-/// Filters board pucks to the union of open windows' scopes (for app-wide Glance and Desk rounds).
-func appScopedPucks(_ pucks: [[String: Any]], scopes: [ProjectScope], trees: [[String: Any]] = [], defaultHost: String = host) -> [[String: Any]] {
-    if scopes.isEmpty || scopes.contains(where: \.isAll) { return pucks }
-    var treeRepoByHostPath = [String: String]()
+private func treeRepoByHostPath(_ trees: [[String: Any]], defaultHost: String) -> [String: String] {
+    var out = [String: String]()
     for t in trees {
         guard let p = t["path"] as? String, !p.isEmpty, let r = t["project"] as? String, !r.isEmpty else { continue }
         let h = hostNorm((t["_runHost"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? defaultHost)
-        treeRepoByHostPath["\(h)\n\(wsPath(p))"] = r
+        out["\(h)\n\(wsPath(p))"] = r
     }
+    return out
+}
+
+private func puckRepo(_ p: [String: Any], path: String?, treeRepos: [String: String], defaultHost: String) -> String? {
+    let h = hostNorm((p["_runHost"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? defaultHost)
+    return (p["repo"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? path.flatMap { treeRepos["\(h)\n\($0)"] }
+}
+
+/// Filters board pucks to the union of open windows' scopes (for app-wide Glance and Desk rounds).
+func appScopedPucks(_ pucks: [[String: Any]], scopes: [ProjectScope], trees: [[String: Any]] = [], defaultHost: String = host) -> [[String: Any]] {
+    if scopes.isEmpty || scopes.contains(where: \.isAll) { return pucks }
+    let treeRepos = treeRepoByHostPath(trees, defaultHost: defaultHost)
     return pucks.filter { p in
         let path = (p["path"] as? String).flatMap { $0.isEmpty ? nil : wsPath($0) }
-        let h = hostNorm((p["_runHost"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? defaultHost)
-        let repo = (p["repo"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? path.flatMap { treeRepoByHostPath["\(h)\n\($0)"] }
-        return scopes.contains { $0.matches(path: path, repo: repo) }
+        return scopes.contains { $0.matches(path: path, repo: puckRepo(p, path: path, treeRepos: treeRepos, defaultHost: defaultHost)) }
     }
 }
 

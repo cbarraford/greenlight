@@ -1946,11 +1946,19 @@ function questionsByWorkspace(asked){
   }
   return byName;
 }
+function cleanupSkipLabel(cs){
+  if (!cs) return "";
+  if (cs.code === "local_commits") return "local commits";
+  if (cs.code === "dirty") return "uncommitted";
+  if (cs.code === "waiting_prompt") return "prompt open";
+  if (cs.code === "outside_agent") return "agent active";
+  return "cleanup skipped";
+}
 function lift(p, questions){
   const a = ui.ansd[p.name], mine = a && askedHere(a, p), back = mine && ANS_BACK.includes(a.state);
   if (mine && !back) return Object.assign({}, p, {state: a.state === "working" ? "working" : "queued", was: p.state, why: ansSay(a), action: ansSay(a), asked: null,
     answering: a, agent: {...p.agent, state: a.state === "working" ? "working" : "none"}});  // its question is answered: never "needs you" again from an older frame
-  const q = questions.get(p.name)?.find(q => askedHere(q, p)) || (back && a.state === "failed" ? ansQ(a, p.name) : null);  // stale: closed there, so not offered again
+  const q = questions.get(p.name)?.find(q => askedHere(q, p) && !(p.state === "done" && q.kind === "cleanup")) || (back && a.state === "failed" ? ansQ(a, p.name) : null);  // cleanup pings keep done pucks on the shelf with their cleanup_skip badge
   const l = q ? Object.assign({}, p, {state: "needs", was: p.state, why: "greenlight asked: " + String(q.text).split("\n")[0], asked: q}) : p;
   return back ? {...l, answerErr: a} : l;
 }
@@ -2008,7 +2016,7 @@ function bellSvg(px, fill){ return icon(fill ? "bell-fill" : "bell", px, "") }  
 const inRepos = w => !!(ui.repoSet && w.repo && ui.repoSet.has(w.repo));
 const viewPaths = () => ui.paths && [...new Set([...ui.paths, ...arr(ui.snap?.pucks).filter(inRepos).map(p => p.path),
   ...arr(ui.snap?.trees).filter(w => inRepos({repo: w.project})).map(w => w.path)])];
-const inView = p => !ui.paths || (ui.pathSet && ui.pathSet.has(p.path)) || inRepos(p) || (ui.repoSet && ui.treeRepoByPath && ui.repoSet.has(ui.treeRepoByPath.get(p.path)));
+const inView = p => !ui.paths || (ui.pathSet && ui.pathSet.has(p.path)) || (p.path && pathInDirs(normWsPath(p.path), ui.dirs)) || inRepos(p) || (ui.repoSet && ui.treeRepoByPath && ui.repoSet.has(ui.treeRepoByPath.get(p.path)));
 function shown(){  // the workspaces in the picked project (all of them when none is picked), minus "(parked)" ones unless shown
   return ui.snap.pucks.filter(p => inView(p) && (ui.showParked || !isParked(p)) && !(p.name in ui.acting) && !isFS(p));  // acting: a card action is on it; full send: Chief has it, in its own view
 }
@@ -2626,10 +2634,10 @@ function topBar(fsAll){
     bar.append(h("button", {class:"btn back", onclick: closePage}, icon("chevron-left"), "Workspaces"),
       h("span", {class:"muted", "aria-hidden":"true"}, "›"), h("span", {class:"mono bcrumb", title: ui.page.name}, ui.page.name),
       h("span", {style:"flex-grow:1"}));
-    const busy = p && p.agent && p.agent.state === "working" ? "Its agent is working" : null;
+    const busy = agentBusy(p) || (p && ui.acting[p.name] ? "Greenlight is on it" : null);
     if (p && mr.iid) for (const y of currentMoves(p).filter(y => Object.hasOwn(MOVE, y.kind) && y.kind !== "review")) {  // the MR's fixes, as on the hover card: threads, CI, conflicts
       const [l, sub, short] = MOVE[y.kind](mr, y);
-      bar.append(h("button", {class:"btn", disabled: !!busy, title: busy || `${l}\n${sub}`, onclick: () => post(moveRequest(p, y))}, h("i", {class:"mdot", style:"background:" + DOT[y.kind]}), y.kind === "threads" ? l : short));
+      bar.append(h("button", {class:"btn", disabled: !!busy, title: busy || `${l}\n${sub}`, onclick: () => { if (!busy) act(p, "The agent didn't start", moveRequest(p, y)) }}, h("i", {class:"mdot", style:"background:" + DOT[y.kind]}), y.kind === "threads" ? l : short));
     }
     if (p) bar.append(h("button", {class:"btn", title: basementTip(p), onclick: () => toBasement(p.name)}, h("span", {class:"mono muted"}, "›_"), "Basement"));
     if (safeHttpUrl(mr.web_url)) bar.append(h("a", {class:"btn pri", href: mr.web_url}, `Open ${mrRef(mr)} in ${forgeName(mr)}`));
@@ -2700,8 +2708,9 @@ function topBar(fsAll){
     B.tailEl.replaceChildren(...barTail().filter(Boolean));
   }
 }
-function setPathFilter(r, repos){
+function setPathFilter(r, repos, dirs){
   ui.paths = r; ui.repos = r && arr(repos);
+  ui.dirs = r && arr(dirs).map(normWsPath).filter(Boolean);
   ui.pathSet = Array.isArray(r) ? new Set(r) : null;
   ui.repoSet = Array.isArray(ui.repos) ? new Set(ui.repos) : null;
 }
@@ -3080,8 +3089,8 @@ function renderOverview(main, prevCells){
   const rows = SHELF.map(k => [k, shelf.filter(p => p.state === k).sort(byMatch)]).filter(([, ps]) => ps.length);  // a search: its matches lead the row, never behind "+N more"
   const shelfEl = rows.length ? main.appendChild(h("div", {class:"shelf" + (ui.shelfAll ? " all" : "")}, rows.map(([k, ps]) => h("div", {class:"shrow"},
     h("span", {class:"slab"}, stateGlyph(STATE[k]), STATE[k].label, h("b", {}, ps.length)),
-    h("div", {class:"chips"}, ps.map(p => h("button", {class:"chip" + (matches(p) ? "" : " dim"), onclick: () => openPuck(p), title: `${p.name}\n${p.action || p.why}`},
-      h("span", {class:"mono"}, short(p.name, 28)), h("span", {class:"rs"}, k === "done" && p.mr && p.mr.state === "merged" ? "merged" : short((p.why || "").replace(/^waiting on /, ""), 22))))))))) : null;
+    h("div", {class:"chips"}, ps.map(p => h("button", {class:"chip" + (matches(p) ? "" : " dim"), onclick: () => openPuck(p), title: `${p.name}\n${p.cleanup_skip?.reason || p.action || p.why}`},
+      h("span", {class:"mono"}, short(p.name, 28)), h("span", {class:"rs"}, k === "done" && p.cleanup_skip ? `${p.mr && p.mr.state === "merged" ? "merged · " : ""}${cleanupSkipLabel(p.cleanup_skip)}` : k === "done" && p.mr && p.mr.state === "merged" ? "merged" : short((p.why || "").replace(/^waiting on /, ""), 22))))))))) : null;
   if (ui.shelfAll) main.querySelectorAll(".shrow .chips").forEach(row => {  // expanded: a row that wraps folds back from its end
     const kids = [...row.children];
     if (kids.some(k => k.offsetTop > kids[0].offsetTop)) row.append(h("button", {class:"chip more", "aria-expanded":"true", onclick: () => { ui.shelfAll = false; render() }}, "Show less"));
@@ -3097,14 +3106,16 @@ function renderOverview(main, prevCells){
     }).filter(Boolean);
     for (const m of measured) {
       let i = m.i;
+      // Estimate "+N more" button width (~72px) from already-measured chip positions to avoid iterative DOM reflows.
+      const estW = 76;
+      while (i > 0 && m.lefts[i - 1] + m.widths[i - 1] + estW > m.rowRight) i--;
       const more = h("button", {class:"chip more", "aria-expanded":"false", onclick: () => { ui.shelfAll = true; render() }}, `+${m.kids.length - i} more`);
       m.row.insertBefore(more, m.kids[i]);
-      if (more.offsetTop > m.y) {
+      if (more.offsetTop > m.y && i > 0) {
         const mw = more.offsetWidth + 6;
         while (i > 0 && m.lefts[i - 1] + m.widths[i - 1] + mw > m.rowRight) i--;
         more.textContent = `+${m.kids.length - i} more`;
         m.row.insertBefore(more, m.kids[i]);
-        while (more.offsetTop > m.y && i-- > 0) { more.textContent = `+${m.kids.length - i} more`; m.row.insertBefore(more, m.kids[i]) }
       }
     }
   }
@@ -4188,6 +4199,13 @@ function renderFullSend(main){
       ps.length ? null : h("p", {class: "fsnone"}, "Nothing matches the search"))),
     fsPanel(all)));
 }
+function normWsPath(p){
+  const s = String(p || "").trim();
+  return s ? (s.replace(/\/+$/, "") || "/") : "";
+}
+function pathInDirs(np, dirs){
+  return !!(np && dirs?.some(d => np === d || np.startsWith(d === "/" ? "/" : d + "/")));
+}
 /* ---------- the workspace page: fixed parts, plus the designer's Insights slot (≤3 tiles + 1 wide panel) ---------- */
 const QUIET = /\bunchanged\b|no action|SKIPPED again/i;  // automation runs that found nothing to do
 function mrTitle(p){ return String((p.mr && p.mr.title) || p.goal || p.name).replace(/^Draft:\s*/i, "") }
@@ -4405,6 +4423,7 @@ function renderPage(main){
 .flatMap((x, k) => k ? [h("span", {}, "·"), typeof x === "string" ? h("span", {}, x) : x] : [typeof x === "string" ? h("span", {}, x) : x])))),
     box ? null : h("div", {class:"panel now" + (st === "raised" ? " yellow" : "")}, h("div", {class:"tx"}, h("b", {}, brief), fl ? h("span", {class:"why"}, fl) : null),
       safeHttpUrl(mr.web_url) ? h("a", {class:"btn nact" + (st === "raised" ? " yellow" : ""), href: mr.web_url}, `${you ? "Review" : "Open"} in ${forgeName(mr)}`, icon("external", 13)) : null),
+    p.cleanup_skip ? cleanupSkipBox(p) : null,
     p.asked || p.answering?.state === "sending" ? h("section", {class:"needs"}, pingBox(p.asked || ansQ(p.answering, p.name), p.name)) : null,  // where you answered: held, unclickable, until the host has it
     box ? h("section", {class:"needs"}, answerBox(p, true)) : null,
     fixCI(p) ? ciActions(p, true) : null,
@@ -4477,8 +4496,9 @@ function pageBar(p){
         onclick: () => { pg.goal = pg.goal ? null : {draft: pageGoal(p), saving: false}; render(); if (pg.goal) document.getElementById("wp-goaltext")?.focus() }}, icon("edit", 13), "Edit goal"),
       tog("wp-steward", p.steward, "flag", "Steward", open ? (p.steward ? "Turn off steward mode" : "Watch this MR to merge") : "Steward watches an open MR to merge",
         () => post({cmd: "steward", op: p.steward ? "off" : "on", name: p.name}), !open && !p.steward),
-      tog("wp-fullsend", fsOn(p), "bolt", fsOn(p) ? "In full send" : "Full send", fsOn(p) ? "Return to the board: you drive it again" : "Full send: hand it to Chief to drive to merge",
-        () => fullSend([p.name], !fsOn(p), [p])),
+      tog("wp-fullsend", fsOn(p), "bolt", fsOn(p) ? "In full send" : "Full send",
+        fsOn(p) ? "Return to the board: you drive it again" : (mr.state === "merged" || mr.state === "closed" ? `MR is already ${mr.state}` : p.step === "done" ? "Workspace is already done" : "Full send: hand it to Chief to drive to merge"),
+        () => fullSend([p.name], !fsOn(p), [p]), (mr.state === "merged" || mr.state === "closed" || p.step === "done") && !fsOn(p)),
       p.auto_parked ? tog("wp-park", true, "pause", "Parked automatically", `${p.action || "It waits"}. It comes back on its own.`, null, true)
         : tog("wp-park", parked, "pause", parked ? "Parked" : "Park", parked ? "Unpark: greenlight works on it again" : "Park: greenlight leaves it alone, and it's hidden", () => park([p.name], !parked)),
       tog("wp-hold", held, "lock", held ? "Held" : "Hold", held ? "Release the hold: greenlight may merge it" : "Hold: greenlight never merges it",
@@ -4487,6 +4507,21 @@ function pageBar(p){
       h("button", {type:"button", id:"wp-del", class:"btn sm" + (pg.del ? " on" : ""), "aria-expanded": String(!!pg.del), title: "Delete the worktree (its branch stays)",
         onclick: () => { if (pg.del) pg.del = null; else if (badTreePath(p.path)) return note(`Couldn't delete ${p.name}`, "Greenlight can't act on a workspace at this path (spaces or unusual characters).", true);
           else { pg.del = {loading: true}; post({cmd: "tree", op: "info", path: p.path}) } render() }}, icon("trash", 13), "Delete")));
+}
+function cleanupSkipBox(p){
+  const cs = p.cleanup_skip, pg = ui.page;
+  const commits = arr(cs.commits).slice(0, 5);
+  return h("section", {class:"panel now yellow", id:"wp-cskip"},
+    h("div", {class:"tx"},
+      h("b", {}, icon("alert", 13), " Cleanup skipped"),
+      h("span", {class:"why"}, cs.reason),
+      commits.length ? h("div", {class:"mono", style:"margin-top:4px;font-size:var(--fs-1);color:var(--text2);white-space:pre-line"}, commits.join("\n")) : null),
+    h("div", {class:"wrow", style:"flex-shrink:0;gap:6px"},
+      h("button", {type:"button", class:"btn sm", onclick: () => { pg.tab = "diff"; reviewFor(p).tab = "diff"; loadDiff(p); render() }}, icon("diff", 13), "Inspect diff"),
+      h("button", {type:"button", class:"btn sm danger", onclick: () => {
+        if (badTreePath(p.path)) return note(`Couldn't delete ${p.name}`, "Greenlight can't act on a workspace at this path (spaces or unusual characters).", true);
+        pg.del = {loading: true}; post({cmd: "tree", op: "info", path: p.path}); render();
+      }}, icon("trash", 13), "Discard & remove")));
 }
 function goalBox(p){
   const g = ui.page.goal, save = () => {
@@ -6370,6 +6405,7 @@ function render(){
   syncToast();
   syncSheet();
   syncQueue();
+  syncCard();
   if (q) {
     if (keysAway && ae && ae.isConnected) ae.blur();
     keysHere(() => { const i = document.getElementById(q); if (i && document.activeElement !== i) {  // the search field, a reply: the same wait for the keys
@@ -6485,7 +6521,7 @@ function hoverCard(p, tab = "overview"){
   const acts = asking(p) ? (trustAsking(p)
         ? h("div", {class: "hacts"}, h("button", {class: "btn sm ans", onclick: () => { hideCard(); openPuck(p) }}, "Open workspace"))
         : h("div", {class: "hacts"}, h("button", {class: "btn sm ans", onclick: () => { hideCard(); openAnswer(p.name) }}, "Answer"), open))  // its question, answered from here
-      : a.state === "working" ? null
+      : agentBusy(p) ? null
       : ["needs", "raised", "crashed"].includes(p.state) ? h("div", {class: "hacts"}, mv.length ? null : nextBtn(p), h("button", {class: "btn sm", onclick: () => { hideCard(); openPuck(p) }}, askLabel(p)))
       : mv.length ? null : nextBtn(p);
   const actsLen = arr(p.activity).length, drift = p.steward_drift;
@@ -6534,7 +6570,32 @@ function hoverCard(p, tab = "overview"){
       mr && safeHttpUrl(mr.web_url) ? h("a", {class: "lk", href: mr.web_url}, "Open ", h("span", {}, mrRef(mr)), h("span", {"aria-hidden": "true"}, "↗")) : null));
   card._target = cardTarget(p);
   card._pipeline = mr?.pipeline_url;
+  card._syncSig = cardSyncSig(p);
   return card;
+}
+function agentBusy(p){
+  const a = p && p.agent;
+  if (!a) return null;
+  if (a.state === "working" || a.settling || (a.active_panes | 0) > 0 || a.any_active) return "Its agent is working";
+  if (a.state === "waiting") return "Its agent is waiting on your answer";
+  return null;
+}
+function cardSyncSig(p){
+  const busy = !!(agentBusy(p) || ui.acting[p.name]);
+  const stuck = !!(p.attempts && p.attempts.stuck && !busy);
+  return `${cardTarget(p)}|${busy}|${stuck}|${p.attempts?.count || 0}|${p.attempts?.reason || ""}`;
+}
+function syncCard(){
+  const old = document.getElementById("hcard");
+  if (!old || !old.dataset.name) return;
+  const p = puckOf(old.dataset.name);
+  if (!p) return hideCard();
+  const sig = cardSyncSig(p);
+  if (old._syncSig === sig) return;
+  const fresh = hoverCard(p, old.dataset.tab || "overview");
+  fresh.style.left = old.style.left; fresh.style.top = old.style.top;
+  fresh.addEventListener("mouseleave", leaveCard);
+  old.replaceWith(fresh);
 }
 // the recommendation: dash.py's rule (p.advice), or when no rule covers the step (null) the suggestion's advice line
 function recEl(p){
@@ -6599,7 +6660,7 @@ function moveRequest(p, y){
 }
 function movesEl(p, mv){
   const land = mv.filter(y => ["merge", "ready", "signoff"].includes(y.kind)), fix = mv.filter(y => !land.includes(y) && Object.hasOwn(MOVE, y.kind));
-  const busy = p.agent && p.agent.state === "working" ? "Its agent is working" : null, [x, ...rest] = fix;
+  const busy = agentBusy(p) || (ui.acting[p.name] ? "Greenlight is on it" : null), [x, ...rest] = fix;
   const att = p.attempts || null, stuck = !!(att && att.stuck && !busy);
   const run = y => () => y.prompt ? act(p, "The agent didn't start", moveRequest(p, y)) : note("The agent didn't start", "This step has no prompt yet.", true);  // the app ignores an empty prompt (no reply): nothing hides  // as a new agent in that workspace, like the Next step
   let top = null, alsoBtns = rest.map(y => h("button", {class: "btn sm", disabled: !!busy, title: busy || y.prompt, onclick: run(y)}, h("i", {style: "background:" + DOT[y.kind]}), MOVE[y.kind](p.mr, y)[2]));
@@ -6723,7 +6784,7 @@ function currentMoves(p){
 function ciActions(p, page){
   const url = liveCIFor(p)?.pipeline_url || p.mr.pipeline_url;
   // The workspace toolbar already offers configured moves and Basement.
-  const prepare = page && !supersededCI(p) && !ui.acting[p.name] && !asking(p) && p.agent.state !== "working" && !p.attempts?.stuck && !arr(p.moves).length;
+  const prepare = page && !supersededCI(p) && !ui.acting[p.name] && !asking(p) && !agentBusy(p) && !p.attempts?.stuck && !arr(p.moves).length;
   if (page && !prepare && !safeHttpUrl(url)) return null;
   return h("div", {class: page ? "wgrp" : "hacts"},
     prepare ? nextBtn(p, true) : null,
@@ -6734,7 +6795,7 @@ function ciActions(p, page){
     safeHttpUrl(url) ? h("a", {id:"ci-link", class:"btn sm", href:url}, "View CI") : null);
 }
 function nextBtn(p, page = false){
-  if (arr(p.moves).length || (fixCI(p) && supersededCI(p))) return null;
+  if (arr(p.moves).length || (fixCI(p) && supersededCI(p)) || agentBusy(p)) return null;
   suggestCon(p.name);  // normally already written or on its way; the app never asks twice at once
   const sg = ui.sug[p.name]?.sig === skey(p) ? ui.sug[p.name] : {}, ready = !sg.stale && !!(sg.prompt || sg.error), mv = p.life && p.life.suggestion || {};
   const att = p.attempts || null;
@@ -6778,7 +6839,7 @@ function relabelCard(name){  // the open card's button now says what it will sen
 // The cache key intentionally survives some scans (including agent changes). A retry grants
 // permission for just this action on this target, even if the cached text is still useful.
 function nextTarget(p){
-  if (!p || (fixCI(p) && supersededCI(p)) || !skey(p) || asking(p) || p.agent.state === "working" || arr(p.moves).length) return null;
+  if (!p || (fixCI(p) && supersededCI(p)) || !skey(p) || asking(p) || agentBusy(p) || arr(p.moves).length) return null;
   return cardTarget(p);
 }
 // Swift encodes board and page dictionaries independently. Only array order is significant.
@@ -6830,7 +6891,15 @@ addEventListener("pointermove", e => {
 }, {passive: true});
 const hexOn = n => document.querySelector(`.cell[data-dock="${CSS.escape(n)}"],.fp[data-dock="${CSS.escape(n)}"]`);  // a workspace's hex in the hive or a fan
 function dropGone(){  // a refresh without a workspace (merged, cleaned up): it leaves the selection, here and in the app
-  const live = ui.rawPuckMap, gone = [...ui.picked].filter(n => !live.has(n));
+  const live = ui.rawPuckMap;
+  if (live.size) {
+    for (const bag of [ui.ask, ui.sug, ui.ansd]) {
+      if (!bag) continue;
+      for (const k of Object.keys(bag)) if (!live.has(k)) delete bag[k];
+    }
+    while (reviews.size > 40) reviews.delete(reviews.keys().next().value);
+  }
+  const gone = [...ui.picked].filter(n => !live.has(n));
   if (!gone.length) return;
   ui.picked = new Set([...ui.picked].filter(n => live.has(n)));
   post({cmd: "unpick", gone});  // the app forgets just these (not a pick Chief made since), or a reload would light them again
@@ -7930,7 +7999,7 @@ window.mc = {
     const card = document.getElementById("hcard");
     if (on.length === 1 && open !== false) showCard(...on[0]); else if (card && was.has(card.dataset.name)) hideCard();
   },
-  paths(r, repos){ setPathFilter(r, repos); render() },  // the projects picked: their worktrees' paths and their repos, or null for all
+  paths(r, repos, dirs){ setPathFilter(r, repos, dirs); render() },  // the projects picked: their worktrees' paths, repos, and dirs, or null for all
   pickProjects,  // L1's project chip
   bell(n, open, asked){  // asked: waiting pings that name workspaces [{id, text, options, ts, ws}]
     ui.bell = {n, open, asked: arr(asked)};

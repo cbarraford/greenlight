@@ -157,7 +157,8 @@ func hostCLISplit(_ output: String, mark: String) -> (out: String, err: String) 
 func askHostCLI(_ shell: String, stdin: String, on h: String, done: @escaping (Int32, String, String) -> Void) {
     let mark = "greenlight-stderr-" + UUID().uuidString  // per run: no reply or prompt can hold it
     var out = ""
-    ssh("exec $SHELL -lc " + shellQuote(hostCLICommand(shell, mark: mark)), on: h, stdin: stdin,
+    let dispatch = #"case "${SHELL##*/}" in fish|csh|tcsh|nu|xonsh|"") exec /bin/sh -lc "$1" ;; *) exec "$SHELL" -lc "$1" ;; esac"#
+    ssh("exec /bin/sh -c " + shellQuote(dispatch) + " _ " + shellQuote(hostCLICommand(shell, mark: mark)), on: h, stdin: stdin,
         onLine: { out += $0 + "\n" }, onExit: { code in let split = hostCLISplit(out, mark: mark); done(code, split.out, split.err) })
 }
 /// A toolless run's reply ("" when it failed or took a tool step anyway), as harness.answer reads a timed run: codex

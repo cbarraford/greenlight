@@ -461,6 +461,8 @@ final class UITestServer {
                     "riding": app.riding, "rideNext": app.rideNextName, "keysOnShow": app.keysOnShow,
                     "keys": UITestServer.responder(app.window, app.fluid), "keysShown": app.keysShown,  // who has Center's keys (natively); how often show() handed them over
                     "ptyExes": Set(app.ptys.values.map(\.exe)).sorted(),  // what the open panes run (a fixture's: never a real ssh)
+                    "standbyReady": app.standbyTermReady,
+                    "standbyClaims": app.standbyTermClaims,
                     "termSide": app.termSide,
                     "chatShown": app.chatShown,
                     "chatDraft": app.greenlight.input,
@@ -777,6 +779,8 @@ final class UITestServer {
                       "scope": app.paletteModel.scope.rawValue, "items": app.paletteModel.allItems.map { $0.id },
                       "ranked": app.paletteModel.ranked.map { $0.item.id },
                       "selected": app.paletteModel.selectedItem?.item.id ?? "",
+                      "transcriptSearching": app.paletteModel.transcriptSearching,
+                      "transcriptCount": app.paletteModel.transcriptItems.count,
                       "termWindow": app.paletteTermWeb?.window.map { UITestServer.name($0, app) } ?? NSNull(),  // the Basement its tab items are
                       "pending": Dictionary(uniqueKeysWithValues: app.pendingPalette.map { (String($0.key), $0.value.count) })])
             case "lastBanner":  // the userInfo of the banner Core.notify would have posted last (none: --uitest posts no OS banner)
@@ -1267,6 +1271,7 @@ final class UITestServer {
         }
         app.greenlight.restyle { ud.set(stored, forKey: "appearance") }
         NSApp.appearance = appAppearance
+        app.palettePanel?.appearance = appAppearance
         for l in app.l1s.values { l.c.look += 1 }
         if let sw = app.greenlight.voice.loadedStageWeb { sw.appearance = app.greenlight.voice.stageAppearance }
         for l in app.l1s.values {

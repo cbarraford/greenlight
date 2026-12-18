@@ -234,12 +234,14 @@ def _ask_model(f, acts, key, raw, sha=None):
         return None
     secs = min(MODEL_SECS, rem)
     t = time.monotonic()
-    with diag.span("ask_write") as sp:
-        out = harness.ask(_prompt(f, acts), model=fullsend.model(), effort="medium", timeout=secs, deadline=t + secs,
-                          slot="fullsend", timing=sp)
-        q = _parse(out or "", acts)
-        sp["op"] = "asked" if q else ("quota_wait" if sp.get("quota_wait") else "timeout" if not out and time.monotonic() - t >= secs else "failed")
-    _spent[0] += time.monotonic() - t
+    try:
+        with diag.span("ask_write") as sp:
+            out = harness.ask(_prompt(f, acts), model=fullsend.model(), effort="medium", timeout=secs, deadline=t + secs,
+                              slot="fullsend", timing=sp)
+            q = _parse(out or "", acts)
+            sp["op"] = "asked" if q else ("quota_wait" if sp.get("quota_wait") else "timeout" if not out and time.monotonic() - t >= secs else "failed")
+    finally:
+        _spent[0] += time.monotonic() - t
     if q:
         cache.parent.mkdir(parents=True, exist_ok=True)
         tmp = cache.with_suffix(f".{os.getpid()}.tmp")
@@ -551,6 +553,9 @@ def _still_current(row):
         raise StaleAnswer("its branch changed since you were asked")
     if cur.get("goal") != row.get("goal"):
         raise StaleAnswer("its goal changed since you were asked")
+    cur_mr = (cur.get("mr") or {}).get("state")
+    if cur_mr in ("merged", "closed") and (row.get("mr") or {}).get("state") not in ("merged", "closed"):
+        raise StaleAnswer(f"its MR is already {cur_mr}")
     if ((cur.get("next") or {}).get("step"), (cur.get("mr") or {}).get("sha")) != ((row.get("next") or {}).get("step"), (row.get("mr") or {}).get("sha")):
         raise StaleAnswer("its PR or step changed since you were asked")
     if "_loop_snapshot" in row and not attempts_current(row["_loop_snapshot"], cur):
@@ -588,6 +593,7 @@ def _do(row, act, by, snapshot=None):
         else:
             row["next"] = {**row["next"], "owner": "working", "action": "verification accepted: the next scan moves it on", "cmd": None}
         return
+    _still_current(expected)
     res = dash.answer(row["name"], act["say"]) if (row.get("agent") or {}).get("state") == "waiting" else dash.run(
         row["name"], act["say"] + f"\n\nWorkspace goal: {row.get('goal') or ''}\nPR: {mr.get('web_url') or 'none yet'}", worktree_id=row["id"], source="ask")
     if res.get("error"):

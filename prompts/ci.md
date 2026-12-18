@@ -22,4 +22,4 @@ What greenlight already knows about these failures (signature, infra vs test, ve
 
 5. Show me the cause in one line, the diff, and what you ran to prove it passes. If this failure exposed a class of bug that local verification missed, suggest one diff-triggered line for the repo's `## Checklist`.
 
-When I say so: run `python3 ~/.claude/skills/greenlight/scripts/greenlight.py scan --workspace .`, then `python3 ~/.claude/skills/greenlight/scripts/audit.py gate push --execute` from the clean worktree. The gate pushes the audited commit; do not run a separate git push. Retry a flaky job only when I say so. If {target} is broken too, say so and stop. Once pushed, stop and exit cleanly — do not poll or sleep waiting for the new pipeline.
+When I say so: run `python3 {scripts_dir}/greenlight.py scan --workspace .`, then `python3 {scripts_dir}/audit.py gate push --execute` from the clean worktree. The gate pushes the audited commit; do not run a separate git push. Retry a flaky job only when I say so. If {target} is broken too, say so and stop. Once pushed, stop and exit cleanly — do not poll or sleep waiting for the new pipeline.

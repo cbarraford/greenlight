@@ -92,6 +92,8 @@ def _setup_stub_home(base: Path) -> dict[str, str]:
         "GREENLIGHT_CODE": str(ROOT),
         "GREENLIGHT_HOME": str(home),
         "GREENLIGHT_ADE": "native",
+        "GREENLIGHT_ME": "ci",
+        "GREENLIGHT_USAGE": "off",
         "GREENLIGHT_TMUX_SOCKET": f"gl-swiftcov-{os.getpid()}",
     }
 
@@ -193,14 +195,20 @@ def main(argv: list[str] | None = None) -> int:
         binary, prof_dir = tmp_dir / "Greenlight-cov", tmp_dir / "prof"
         prof_dir.mkdir()
         compile_cmd = [
-            *_arch_prefix(), *swiftc, "-Onone", "-DGREENLIGHT_TESTS",
+            *_arch_prefix(), *swiftc, f"-j{os.cpu_count() or 4}", "-Onone", "-DGREENLIGHT_TESTS",
             "-profile-generate", "-profile-coverage-mapping", *srcs, "-o", str(binary),
         ]
         if not _run_step("swiftc (coverage-instrumented)", compile_cmd, dict(os.environ)):
             return 1
-        runs = _build_runs(binary, prof_dir, _setup_stub_home(tmp_dir), args.skip_attach, args.include_ui)
-        if any(not _run_step(label, cmd, env) for label, cmd, env in runs):
-            return 1
+        stub_env = _setup_stub_home(tmp_dir)
+        runs = _build_runs(binary, prof_dir, stub_env, args.skip_attach, args.include_ui)
+        try:
+            if any(not _run_step(label, cmd, env) for label, cmd, env in runs):
+                return 1
+        finally:
+            if shutil.which("tmux"):
+                subprocess.run(["tmux", "-L", stub_env["GREENLIGHT_TMUX_SOCKET"], "kill-server"],
+                               capture_output=True)
 
         raws = sorted(str(p) for p in prof_dir.glob("*.profraw"))
         merged = tmp_dir / "merged.profdata"

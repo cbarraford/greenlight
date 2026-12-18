@@ -50,6 +50,8 @@ def _patch_loaded_modules(monkeypatch, home: Path) -> None:
         monkeypatch.setattr(gl, "ME", "octo")
         monkeypatch.setattr(gl, "REPO_MAIN", {})  # project -> main checkout: never another test's repos
         monkeypatch.setattr(gl, "UNTRUSTED", {})
+        if hasattr(gl, "_REF_RESOLVED_CACHE"):
+            monkeypatch.setattr(gl, "_REF_RESOLVED_CACHE", {})
 
     bindings: dict[str, dict[str, object]] = {
         "ade_common": {"GOALS": home / "goals.json"},

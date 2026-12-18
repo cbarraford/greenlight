@@ -7,7 +7,6 @@ other ADE or terminal runs in a worktree (external.py) is listed too, as `extern
 done once it sits at its prompt. Never driven, and never deleted under while it's at work (#195 passive coexistence).
 """
 import contextlib
-import hashlib
 import json
 import re
 import os
@@ -380,24 +379,27 @@ def _osc_or_screen(osc_st, osc_raw, det_s):
     return "done" if (osc_raw or {}).get("state") == "error" and det_s == "done" else osc_st or det_s
 
 
-def pane_states(listing=None):
-    """Map Basement tmux session -> {state, title, ...} for every agent or OSC 7501 pane on TMUX_SOCKET."""
+def _pane_states_from(listing, recs, run_before, osc_states, now_ms, status_by_handle=None):
+    """Build {session: {state, title, ...}} from a pane listing, reusing precomputed _pane_agent_status results."""
     out: dict[str, dict[str, str]] = {}
-    recs, now_ms = _load_recs(), int(time.time() * 1000)
     rec_paths = _path_map(recs) if recs else None
-    osc_states = osc.load_all_states(HOME)
-    global _KIDS
-    if external.TTL == 0:
-        _KIDS = (0.0, {})
-    for p in panes() if listing is None else listing:
-        owner = _owner_of(p["cwd"], rec_paths) if rec_paths else None
-        detected, det_s, _ask, shells, gone = _pane_agent_status(p, owner, recs, now_ms)
+    pre = status_by_handle or {}
+    for p in listing:
+        h = p["handle"]
+        if h in pre:
+            detected, det_s, _ask, shells, gone = pre[h]
+        else:
+            owner = _owner_of(p["cwd"], rec_paths) if rec_paths else None
+            detected, det_s, _ask, shells, gone = _pane_agent_status(p, owner, recs, now_ms)
         if gone:
             continue
         osc_st, osc_app, osc_raw = _osc_status_for(p.get("session", ""), osc_states, cmd=p.get("cmd", ""), detected_agent=detected)
         kind = detected or osc_app
         s = _osc_or_screen(osc_st, osc_raw, det_s)
         if shells and s == "done":
+            s = "working"
+        key = f"{p.get('session')}:{p['handle']}"
+        if _agy_grace_active(kind, s, key, run_before, now_ms, hard_stop=bool(p.get("_hard_stop")), osc_raw=osc_raw):
             s = "working"
         if not s or (not kind and not osc_st):
             continue
@@ -415,6 +417,17 @@ def pane_states(listing=None):
         if prev is None or _STATE_PRIO[s] >= _STATE_PRIO[prev["state"]]:
             out[p["session"]] = entry
     return out
+
+
+def pane_states(listing=None):
+    """Map Basement tmux session -> {state, title, ...} for every agent or OSC 7501 pane on TMUX_SOCKET."""
+    recs, now_ms = _load_recs(), int(time.time() * 1000)
+    run_before = _load_run_starts()
+    osc_states = osc.load_all_states(HOME)
+    global _KIDS
+    if external.TTL == 0:
+        _KIDS = (0.0, {})
+    return _pane_states_from(panes() if listing is None else listing, recs, run_before, osc_states, now_ms)
 
 
 def saved():
@@ -517,6 +530,24 @@ def _resolve_run_rec(k, disk, before, now_ms):
     return None
 
 
+def _recent_active_at(key, run_before, now_ms):
+    """Last active timestamp (ms) when `key` is still within RUN_IDLE_GRACE_MS, else None."""
+    rec = (run_before or {}).get(key)
+    if isinstance(rec, dict) and _valid_run_rec(rec, now_ms) and now_ms - rec["active"] < RUN_IDLE_GRACE_MS:
+        return rec["active"]
+    return None
+
+
+def _agy_grace_active(kind, s, key, run_before, now_ms, *, hard_stop=False, osc_raw=None):
+    """Keep a recently working agy pane in 'working' during RUN_IDLE_GRACE_MS so brief empty `>` frames
+    between subagent/tool turns don't flicker to 'done'. Never masks hard stops (rate_limited/logged_out/draft/error)."""
+    if kind != "agy" or s != "done" or hard_stop:
+        return False
+    if (osc_raw or {}).get("state") == "error":
+        return False
+    return _recent_active_at(key, run_before, now_ms) is not None
+
+
 def _run_since(before, key, s, at_ms, now_ms):
     if s not in ("working", "waiting"):
         return None
@@ -547,6 +578,11 @@ def _sync_run_starts(before, seen, now_ms):
                     merged[k] = {"start": start, "active": max(sync_now, start), "state": s}
                     for ag in ags:
                         ag["runStartedAt"] = start
+                elif s == "settling":
+                    if rec is not None and sync_now - rec["active"] < RUN_IDLE_GRACE_MS:
+                        merged[k] = {"start": rec["start"], "active": rec["active"], "state": "done"}
+                        for ag in ags:
+                            ag["runStartedAt"] = rec["start"]
                 elif (
                     (d := disk.get(k)) is not None
                     and _valid_run_rec(d, sync_now)
@@ -822,7 +858,7 @@ def _collect_repo_paths(ps, *, display=False):
 
 
 def _build_worktree_agents(path, mine, status_by_handle, osc_states, ext_list, before, run_before,
-                           now_ms, kept, working, seen_runs, gone_handles):
+                           now_ms, kept, working, seen_runs, gone_handles, *, defer_agy_said=False):
     """Assemble agent dicts for one worktree from precomputed pane statuses and external agents."""
     live_mine, ags = [], []
     for p in mine:
@@ -840,19 +876,25 @@ def _build_worktree_agents(path, mine, status_by_handle, osc_states, ext_list, b
         if kind and s:
             at_ms = int(p["at"] or 0) * 1000
             key = f"{p.get('session')}:{p['handle']}"
+            settling = _agy_grace_active(kind, s, key, run_before, now_ms, hard_stop=bool(p.get("_hard_stop")), osc_raw=osc_raw)
+            if settling:
+                s = "working"
+            recent_active = _recent_active_at(key, run_before, now_ms) if s == "done" else None
             ag = {"state": s, "agentType": kind, "updatedAt": at_ms, "createdAt": int(p.get("created") or 0) * 1000 or None,
                   "stateStartedAt": _since(before, kept, key, s, at_ms),
                   "runStartedAt": _run_since(run_before, key, s, at_ms, now_ms),
                   "handle": p["handle"], "session": p.get("session"), "paneKey": f"basement:{p['handle']}",
-                  **({"asking": ask} if ask else {}), **({"shells": True} if shells else {})}
+                  **({"asking": ask} if ask else {}), **({"shells": True} if shells else {}),
+                  **({"settling": True} if settling else {}),
+                  **({"recentActiveAt": recent_active} if recent_active is not None else {})}
             if s == "waiting" and p.get("menu_h"):
                 ag["menu_h"] = p["menu_h"]
-            if kind in ("claude", "agy", "codex") and s in ("waiting", "done"):
+            if kind in ("claude", "codex") and s in ("waiting", "done"):
                 login = _claude_home(p.get("session")) if kind == "claude" else _agent_home(p.get("session"), kind)
                 if said := ade_common.agent_said(kind, path, since_ms=ag["createdAt"], login=login):
                     ag["said"] = said[-4000:]
             ags.append(ag)
-            seen_runs.setdefault(key, (s, at_ms, []))[2].append(ag)
+            seen_runs.setdefault(key, ("settling" if settling else s, at_ms, []))[2].append(ag)
             if s == "working":
                 working.setdefault(key, (at_ms, []))[1].append(ag)
     for e in ext_list:
@@ -860,6 +902,8 @@ def _build_worktree_agents(path, mine, status_by_handle, osc_states, ext_list, b
         ext_start = e["start"] * 1000 if e.get("start") else None
         ags.append({"state": ext_state, "agentType": e["agent"], "external": True, "pid": e["pid"], "updatedAt": 0,
                     "stateStartedAt": ext_start, "runStartedAt": ext_start if ext_state == "working" else None})
+    if not defer_agy_said:
+        _attach_agy_said({"path": path, "agents": ags})
     return ags, live_mine
 
 
@@ -885,7 +929,22 @@ def _scan_paths(paths, cwd_infos, target):
     return [p for p in paths if p in (root, path)]
 
 
-def _worktrees(target=None, *, display=False):
+def _attach_live_sessions(out, start, remaining, pm, recs, owned_panes, status_by_handle):
+    """Attach live session IDs/cwds to worktree agent rows from _note_live."""
+    with contextlib.suppress(OSError, subscriptions.ConfigError):  # a config.json mistake: the last record stands until it's fixed
+        for p, _ in owned_panes:
+            if (status_by_handle[p["handle"]][2] or {}).get("kind") == "update":
+                p["updating"] = True
+        live = _note_live(start, remaining, pm, recs) or {}
+        for row in out:
+            for ag in row["agents"]:
+                rec = live.get(ag.get("session"), {})
+                if rec.get("sid") and rec["harness"] == ag["agentType"]:
+                    ag["sessionId"] = rec["sid"]
+                    ag["sessionCwd"] = rec["cwd"]
+
+
+def _worktrees(target=None, *, display=False, with_pane_states=False):
     import importers  # here: importers imports this module
     importers.first_run()  # the first listing on this install brings the other ADEs' repos and goals in (and retries a
     # source that wasn't up, a few times); a no-op after that
@@ -939,7 +998,7 @@ def _worktrees(target=None, *, display=False):
     for path in scan_paths:
         ags, live_mine = _build_worktree_agents(
             path, owned.get(path, []), status_by_handle, osc_states, ext.get(path, []),
-            before, run_before, now_ms, kept, working, seen_runs, gone_handles,
+            before, run_before, now_ms, kept, working, seen_runs, gone_handles, defer_agy_said=True,
         )
         out.append({**infos[path], "id": path, "worktreeId": path, "displayName": Path(path).name, "comment": g.get(path, ""),
                     "isPinned": False, "linkedGitLabMR": None, "agents": ags,
@@ -947,18 +1006,36 @@ def _worktrees(target=None, *, display=False):
     _sync_starts(before, working)
     _sync_run_starts(run_before, seen_runs, now_ms)
     remaining = [p for p in ps if p["handle"] not in gone_handles]
-    with contextlib.suppress(OSError, subscriptions.ConfigError):  # a config.json mistake: the last record stands until it's fixed
-        for p, _ in owned_panes:
-            if (status_by_handle[p["handle"]][2] or {}).get("kind") == "update":
-                p["updating"] = True
-        live = _note_live(start, remaining, pm, recs) or {}
-        for row in out:
-            for ag in row["agents"]:
-                rec = live.get(ag.get("session"), {})
-                if rec.get("sid") and rec["harness"] == ag["agentType"]:
-                    ag["sessionId"] = rec["sid"]
-                    ag["sessionCwd"] = rec["cwd"]
+    _attach_live_sessions(out, start, remaining, pm, recs, owned_panes, status_by_handle)
+    for row in out:
+        _attach_agy_said(row)
+    if with_pane_states:
+        pstates = _pane_states_from(remaining, recs, run_before, osc_states, now_ms, status_by_handle)
+        return out, paths, remaining, pstates
     return out, paths, remaining
+
+
+def _attach_agy_said(row):
+    """Populate `said` for waiting/done agy panes using per-pane session attribution so a sibling pane
+    never inherits an active pane's transcript summary."""
+    path = row.get("path")
+    ags = row.get("agents") or []
+    agy_ags = [a for a in ags if a.get("agentType") == "agy" and not a.get("external")]
+    if not path or not agy_ags:
+        return
+    all_sids = {a["sessionId"] for a in agy_ags if a.get("sessionId")}
+    for ag in agy_ags:
+        if ag.get("state") not in ("waiting", "done"):
+            continue
+        sid = ag.get("sessionId")
+        if sid:
+            said = ade_common.agent_said("agy", path, since_ms=ag.get("createdAt"), session_id=sid)
+        elif any(other is not ag and other.get("state") in ("working", "waiting") and not other.get("sessionId") for other in agy_ags):
+            continue
+        else:
+            said = ade_common.agent_said("agy", path, since_ms=ag.get("createdAt"), exclude_sids=all_sids)
+        if said:
+            ag["said"] = said[-4000:]
 
 
 def worktrees():
@@ -967,8 +1044,8 @@ def worktrees():
 
 def display_listing():
     """Dashboard inputs from the same observation. Actions still use the full worktree contract."""
-    rows, _, listing = _worktrees(display=True)
-    return {"worktrees": rows, "panes": listing}
+    rows, _, listing, pstates = _worktrees(display=True, with_pane_states=True)
+    return {"worktrees": rows, "panes": listing, "pane_states": pstates}
 
 
 def scan_worktrees(target):
@@ -1015,11 +1092,21 @@ def show(worktree_id):
     gone_handles: set = set()
     ags, live_mine = _build_worktree_agents(
         target, mine, status_by_handle, osc_states, ext.get(target.rstrip("/"), []),
-        before, run_before, now_ms, kept, working, seen_runs, gone_handles,
+        before, run_before, now_ms, kept, working, seen_runs, gone_handles, defer_agy_said=True,
     )
-    return {**info, "path": target, "id": target, "worktreeId": target, "displayName": Path(target).name, "comment": g.get(target, ""),
-            "isPinned": False, "linkedGitLabMR": None, "agents": ags,
-            "lastOutputAt": max((int(p["at"] or 0) * 1000 for p in live_mine), default=None)}
+    row = {**info, "path": target, "id": target, "worktreeId": target, "displayName": Path(target).name, "comment": g.get(target, ""),
+           "isPinned": False, "linkedGitLabMR": None, "agents": ags,
+           "lastOutputAt": max((int(p["at"] or 0) * 1000 for p in live_mine), default=None)}
+    if any(a.get("agentType") == "agy" and not a.get("external") for a in ags):
+        with contextlib.suppress(OSError, subscriptions.ConfigError):
+            live = _live(live_mine, pm, recs) or {}
+            for ag in ags:
+                rec = live.get(ag.get("session"), {})
+                if rec.get("sid") and rec["harness"] == ag["agentType"]:
+                    ag["sessionId"] = rec["sid"]
+                    ag["sessionCwd"] = rec["cwd"]
+        _attach_agy_said(row)
+    return row
 
 
 def read(handle, limit, *, join=False):
@@ -1144,9 +1231,15 @@ def _pane_agent_status(p, owner=None, recs=None, now_ms=None):
     if ask := prompt_ask(tail or []):  # the pane's own agent names it: Gemini 0.72's trust question is word for word Claude's
         return kind, "waiting", {**ask, "agent": kind}, False, False
     s, shells = _state(title, tail, kind, _ask_checked=True)
-    if (s == "done" and fresh_rec and rec is not None and last_agent.cmd(p) in last_agent.CMDS.get(rec["harness"], ())
-            and screen_state(tail or [], _ask_checked=True)["state"] not in ("rate_limited", "logged_out")):
-        s = "working"
+    hard_stop = False
+    if s == "done" and (kind == "agy" or (fresh_rec and rec is not None)):
+        seen_st = screen_state(tail or [], _ask_checked=True)["state"]
+        hard_stop = seen_st in ("rate_limited", "logged_out", "unsent_draft")
+        if kind == "agy" and hard_stop:
+            p["_hard_stop"] = True
+        if (fresh_rec and rec is not None and last_agent.cmd(p) in last_agent.CMDS.get(rec["harness"], ())
+                and seen_st not in ("rate_limited", "logged_out")):
+            s = "working"
     if s == "done" and kind == "claude" and _live_shells(p["handle"], p.get("pid")):  # a narrow pane can hide every shell marker
         s, shells = "working", True
     if kind == "claude" and s == "waiting" and owner:  # an AskUserQuestion picker: its question, from the transcript
@@ -1269,10 +1362,46 @@ def surface_trust_prompt(path, agent, ask, *, session=None, name=None, wid=None)
 _LAUNCH_GRACE_SECS = 60
 
 
-def _launch_lock(path):
-    """Per-worktree exclusive lock serializing launch's live-agent check and tmux spawn."""
-    key = hashlib.sha256(os.path.realpath(path).encode()).hexdigest()[:16]
-    return ade_common.locked(HOME / "locks" / f"launch-{key}")
+def _launch_lock():
+    """Single exclusive lock serializing launch's live-agent check and tmux spawn without leaking per-worktree lock files."""
+    return ade_common.locked(HOME / "locks" / "launch")
+
+
+def _session_launched(session):
+    """True while a Greenlight-launched tmux session's agent command is still running (cleared on exit to fallback shell)."""
+    if not session:
+        return False
+    try:
+        out = tmux("show-environment", "-t", f"={session}", "GREENLIGHT_LAUNCH").strip()
+    except Exception:  # noqa: BLE001 - session may have vanished or server unreachable
+        return False
+    return out == "GREENLIGHT_LAUNCH=1"
+
+
+def _pane_working_or_starting(p, now):
+    """Return (kind, handle) when pane `p` is actively working or still in its startup grace window."""
+    cmd = p.get("cmd", "")
+    created = int(p["created"]) if str(p.get("created") or "").isdigit() else 0
+    in_grace = bool(LAUNCHED_RE.fullmatch(p.get("session") or "") and created and 0 <= now - created < _LAUNCH_GRACE_SECS)
+    kind = None if (cmd and osc.is_bare_shell(cmd)) else agent_type(p.get("title"), cmd)
+    if not kind:
+        return ("agent", p["handle"]) if in_grace and _session_launched(p.get("session")) else None
+    scr = screen(p["handle"])
+    if scr is None:
+        return None
+    st, _ = _state(p.get("title"), scr, cmd)
+    if st == "working":
+        return kind, p["handle"]
+    if st == "waiting":
+        return None
+    if in_grace and (agent_type("", cmd) or _session_launched(p.get("session"))):
+        ss = screen_state(scr)
+        if ss["state"] in ("rate_limited", "logged_out", "waiting_for_user"):
+            return None
+        if ss["state"] == "finished" and ss.get("idle"):
+            return None
+        return kind, p["handle"]
+    return None
 
 
 def _live_working_agent(path):
@@ -1294,18 +1423,8 @@ def _live_working_agent(path):
         cwd = p.get("cwd") or ""
         if not cwd or _owner_of(cwd, pm) != owner_target:
             continue
-        kind = agent_type(p.get("title"), p.get("cmd", ""))
-        created = int(p["created"]) if str(p.get("created") or "").isdigit() else 0
-        if LAUNCHED_RE.fullmatch(p.get("session") or "") and created and 0 <= now - created < _LAUNCH_GRACE_SECS:
-            return kind or "agent", p["handle"]
-        if not kind:
-            continue
-        scr = screen(p["handle"])
-        if scr is None:
-            continue
-        st, _ = _state(p.get("title"), scr, p.get("cmd", ""))
-        if st == "working":
-            return kind, p["handle"]
+        if active := _pane_working_or_starting(p, now):
+            return active
     return None
 
 
@@ -1319,7 +1438,7 @@ def launch(path, agent, prompt, model=None, effort=None, subscription=None):
         raise RuntimeError(f"worktree not found: no native workspace at {path}{peers.hint(path)}")
     if out := outside(path):
         raise RuntimeError(f"{out} runs in {path} outside Greenlight: no second agent beside it")
-    with _launch_lock(path):
+    with _launch_lock():
         if active := _live_working_agent(path):
             raise RuntimeError(f"{active[0]} is already working in {path} ({active[1]}): no second agent beside it")
         if prompt and ("\n" in prompt or len(prompt.encode()) > 800):  # as herdr: a long brief goes by file
@@ -1379,13 +1498,22 @@ def _spawn(s, path, agent, argv, respawn=False, env_path=None, extra_env=None, u
     # -i: the agent's PATH (~/.local/bin for claude) is set in .zshrc/.bashrc, which a bare `sh -c` from tmux never reads
     # cd guard: if the worktree vanishes between check and tmux spawn, fail instead of launching in $HOME
     abs_path = os.path.abspath(path)
-    unsets = "".join(f"unset {var}; " for var in unset_env if re.fullmatch(r"[A-Z_][A-Z0-9_]*", var))
+    unset_vars = [var for var in unset_env if re.fullmatch(r"[A-Z_][A-Z0-9_]*", var)]
+    env_unsets = "".join(f" -u {var}" for var in unset_vars)
+    unsets = "".join(f"unset {var}; " for var in unset_vars)
     inner_cmd = f"{unsets}cd -- {shlex.quote(abs_path)} || exit 1; " + shlex.join(_pane_argv(agent, argv))
-    shell_cmd = "env -u GREENLIGHT_RUN $SHELL -lic " + shlex.quote(inner_cmd) + "; exec env -u GREENLIGHT_RUN $SHELL -l"
+    clear_launch = f"{shlex.quote(tmux_bin())} -L {shlex.quote(TMUX_SOCKET)} set-environment -t {shlex.quote('=' + s)} -u GREENLIGHT_LAUNCH 2>/dev/null || true"
+    non_posix = Path(os.environ.get("SHELL") or "").name.lower() in {"", "fish", "csh", "tcsh", "nu", "xonsh"}
+    runner = "/bin/sh -lc" if non_posix else "$SHELL -lic"
+    tail_shell = "${SHELL:-/bin/sh}" if non_posix else "$SHELL"
+    shell_cmd = (f"env -u GREENLIGHT_RUN{env_unsets} {runner} {shlex.quote(inner_cmd)}; "
+                 f"{clear_launch}; exec env -u GREENLIGHT_RUN {tail_shell} -l")
+    spawn_cmd = ["/bin/sh", "-c", shell_cmd] if non_posix else [shell_cmd]
     env_flags: list[str] = []
     env_map: dict[str, str] = {"GREENLIGHT_SESSION": s, "GREENLIGHT_TMUX_SOCKET": TMUX_SOCKET,
                                "GREENLIGHT_HOME": str(HOME),
-                               "GREENLIGHT_WORKSPACE": os.path.abspath(env_path or path)}
+                               "GREENLIGHT_WORKSPACE": os.path.abspath(env_path or path),
+                               "GREENLIGHT_LAUNCH": "1"}
     env_map.update(extra_env or {})
     with contextlib.suppress(Exception):
         import ios
@@ -1408,11 +1536,12 @@ def _spawn(s, path, agent, argv, respawn=False, env_path=None, extra_env=None, u
         if existing and existing != marker:
             raise RuntimeError("Cannot revive a tab belonging to another subscription")
         persist = [a for k, v in (extra_env or {}).items() for a in (";", "set-environment", "-t", f"={s}", k, v)] if marker else []
+        persist += [";", "set-environment", "-t", f"={s}", "GREENLIGHT_LAUNCH", "1"]
         persist += [a for var in unset_env for a in (";", "set-environment", "-r", "-t", f"={s}", var)]
         persist += [";", "set-environment", "-u", "-t", f"={s}", "GREENLIGHT_RUN"]
-        tmux("respawn-pane", "-k", "-t", f"={s}:", "-c", path, *env_flags, shell_cmd, *persist)
+        tmux("respawn-pane", "-k", "-t", f"={s}:", "-c", path, *env_flags, *spawn_cmd, *persist)
         return
-    tmux_args = ["new-session", "-d", "-s", s, "-c", path, *env_flags, shell_cmd,
+    tmux_args = ["new-session", "-d", "-s", s, "-c", path, *env_flags, *spawn_cmd,
                  *[a for var in unset_env for a in (";", "set-environment", "-r", "-t", f"={s}", var)],
                  ";", "set-environment", "-u", "-t", f"={s}", "GREENLIGHT_RUN"]
     try:

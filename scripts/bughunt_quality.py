@@ -2,7 +2,7 @@
 """Phase 3 quality & compounding-loop helpers for Greenlight's nightly bug hunter.
 
 Reuses scripts/verify_grade.py, scripts/tryout.py, scripts/audit.py, scripts/harness.py,
-and lifecycles/greenlight.md directly (Python stdlib only).
+and .greenlight/lifecycle.md directly (Python stdlib only).
 
 Public API:
   - build_track_b_context(repo_dir, commits, recent_files, max_diff_lines=180)
@@ -402,7 +402,9 @@ def _pattern_matches_file(pattern: str, rel_file: str) -> bool:
 
 
 def _match_lifecycle_checklist(repo_dir: Path, recent_files: set[str]) -> list[str]:
-    lc_path = repo_dir / "lifecycles" / "greenlight.md"
+    lc_path = repo_dir / ".greenlight" / "lifecycle.md"
+    if not lc_path.is_file():
+        lc_path = repo_dir / "lifecycles" / "greenlight.md"
     if not lc_path.is_file() or not recent_files:
         return []
     try:
@@ -970,9 +972,12 @@ def _extract_pr_test_files(pr: dict[str, Any]) -> tuple[list[str], list[str]]:
 def _detect_reaper_node_path(wt: Path, real_home: Path | None = None) -> str | None:
     base_home = real_home if real_home is not None else Path.home()
     candidates: list[Path] = [wt / "node_modules", base_home / "node_modules"]
-    workshop = base_home / "workshop"
-    if workshop.is_dir():
-        candidates.extend(sorted(p / "node_modules" for p in workshop.iterdir() if p.is_dir()))
+    cache_dir = base_home / ".cache"
+    if cache_dir.is_dir():
+        candidates.extend(sorted(p / "node_modules" for p in cache_dir.glob("gl-pw-*") if p.is_dir()))
+    parent_dir = wt.parent
+    if parent_dir.is_dir() and parent_dir != base_home:
+        candidates.extend(sorted(p / "node_modules" for p in parent_dir.iterdir() if p.is_dir()))
     for cand in candidates:
         if (cand / "playwright-core").is_dir():
             return str(cand)

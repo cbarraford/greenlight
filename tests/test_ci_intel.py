@@ -1162,6 +1162,22 @@ rl_budget = ci_intel.Budget(3)
 assert ci_intel.fetch_log("github", "octo/app", canceled["mr"]["failed_jobs"][0], rl_budget, run=gh_cancel_rl) is None
 assert rl_budget.stopped and not ci_intel._log_file("octo/app", "31").exists()
 
+# transient non-404 annotations error (timeout / 502) does not poison the empty log cache
+reset()
+tr_err = RuntimeError("gh: HTTP 502 Bad Gateway")
+tr_err._gl_class = "transient"
+
+
+def gh_cancel_502(cmd, timeout=None, tries=1):
+    if cmd[:3] == ["gh", "run", "view"] and "--log-failed" in cmd:
+        return ""
+    raise tr_err
+
+
+tr_budget = ci_intel.Budget(3)
+assert ci_intel.fetch_log("github", "octo/app", canceled["mr"]["failed_jobs"][0], tr_budget, run=gh_cancel_502) is None
+assert not tr_budget.stopped and not ci_intel._log_file("octo/app", "31").exists()
+
 # ---- false base_broken avoided when main already has a recent green pass
 reset()
 import datetime as _dt  # noqa: E402
@@ -1246,6 +1262,89 @@ assert list(ci_intel.recovered_rows([kh1, kh2], res_rec["recovered"])) == [kh1, 
 plain_kh1 = {k: v for k, v in kh1.items() if k != "_ci"}
 with mock.patch.object(time, "time", return_value=t_fixed + 1):
     assert ci_intel.saved_hold(plain_kh1) is None
+
+# _cached_ci / saved_hold must NOT clear infra_outage when a recent passes|... entry is cached on main
+reset()
+inf_rows = [row(f"inf{i}", sha=f"{i}111aaaa2222bb", forge="github",
+                jobs=[{"name": "macos-swift", "stage": "tests", "url": f"https://github.com/octo/app/actions/runs/3{i}/job/70{i}"}])
+            for i in range(3)]
+ci_intel.phase(inf_rows, run=gh_forge({"700": OOM, "701": OOM, "702": OOM}), now=t_now)
+with ci_intel.locked() as led_i:
+    led_i["targets"]["passes|github|octo/app|main|tests"] = {
+        "ts": t_now + 5, "passes": {"macos-swift": {"sha": "main-green", "ts": t_now + 4}},
+    }
+plain_inf = {k: v for k, v in inf_rows[0].items() if k != "_ci"}
+with mock.patch.object(time, "time", return_value=t_now + 6):
+    assert ci_intel.saved_hold(plain_inf) is not None, "infra_outage must not be cleared by target pass"
+# recovered_rows() also refuses infra signatures even if target_passes is populated under Keep holding
+inf_sig = inf_rows[0]["_ci"]["jobs"][0]["sig"]
+inf_grp = ci_intel.outage_key("octo/app", inf_sig)
+with ci_intel.locked() as led_i2:
+    led_i2["sigs"][inf_sig]["target_passes"] = {inf_grp: {"sha": "main-green", "ts": t_now + 4}}
+(HOME / "decisions.jsonl").write_text(json.dumps({"key": inf_grp, "answered": int(t_now), "choice": 0}) + "\n")
+ci_intel.clear_caches()
+assert list(ci_intel.recovered_rows(inf_rows, [inf_grp])) == []
+
+# _cached_ci skips _protected(job) even when a recent passes|... entry exists on main
+reset()
+prot_rows = [row(f"pr{i}", sha=f"{i}222aaaa3333bb", forge="github",
+                 jobs=[{"name": "verify", "stage": "verify", "url": f"https://github.com/octo/app/actions/runs/5{i}/job/75{i}"}])
+             for i in range(2)]
+ci_intel.phase(prot_rows, run=gh_forge({"750": TEST_FAIL, "751": TEST_FAIL}), now=t_now)
+with ci_intel.locked() as led_pr:
+    led_pr["targets"]["passes|github|octo/app|main|verify"] = {
+        "ts": t_now + 5, "passes": {"verify": {"sha": "main-green", "ts": t_now + 4}},
+    }
+plain_pr = {k: v for k, v in prot_rows[0].items() if k != "_ci"}
+assert "target_pass" not in ci_intel._cached_ci(plain_pr, now=t_now + 6)["jobs"][0]
+
+# stale pre-breakage TARGET_TTL passes|... cache (item["ts"] < last_fail) must NOT clear a new base_broken outage
+reset()
+with ci_intel.locked() as led_p:
+    led_p["targets"]["passes|github|octo/app|main|tests"] = {
+        "ts": t_now - 60, "passes": {"macos-swift": {"sha": "pre-break-sha", "ts": t_now - 120}},
+    }
+nb1 = row("nb1", sha="aaaa9999bbbb11", forge="github",
+          jobs=[{"name": "macos-swift", "stage": "tests", "url": "https://github.com/octo/app/actions/runs/41/job/801"}])
+nb2 = row("nb2", sha="cccc9999dddd22", forge="github",
+          jobs=[{"name": "macos-swift", "stage": "tests", "url": "https://github.com/octo/app/actions/runs/42/job/802"}])
+broken_now = gh_forge(
+    {"801": TEST_FAIL, "802": TEST_FAIL},
+    runs=[{"databaseId": 99, "headSha": "broken-now", "conclusion": "failure"}],
+    main_jobs=[{"name": "macos-swift", "conclusion": "failure"}],
+)
+res_nb = ci_intel.phase([nb1, nb2], run=broken_now, now=t_now)
+assert len(res_nb["outages"]) == 1 and ci_intel.gate(nb1, {}, now=t_now)["do"] == "ci_hold", res_nb
+# Direct _apply_target_pass / _cached_ci check with stale item["ts"] < last_fail (no phase() refresh)
+with ci_intel.locked() as led_st:
+    led_st["targets"]["passes|github|octo/app|main|tests"] = {
+        "ts": t_now - 60, "passes": {"macos-swift": {"sha": "pre-break-sha", "ts": t_now - 120}},
+    }
+plain_nb1 = {k: v for k, v in nb1.items() if k != "_ci"}
+with mock.patch.object(time, "time", return_value=t_now + 5):
+    assert ci_intel.saved_hold(plain_nb1) is not None
+# fresh record_failure (both new branch and new job_id on existing hit) clears stale target_passes;
+# recovered_rows stays held under Keep holding, and prune() drops expired/malformed target_passes
+led_rec = ci_intel.load()
+sig_nb = nb1["_ci"]["jobs"][0]["sig"]
+grp_nb = res_nb["outages"][0]
+led_rec["sigs"][sig_nb]["target_passes"] = {grp_nb: {"sha": "old-recovery", "ts": t_now - 10}}
+ci_intel.record_failure(led_rec, "octo/app", nb1["branch"], nb1["mr"]["sha"], ci_intel.classify("macos-swift", TEST_FAIL), now=t_now + 10, job_id="801b")
+assert grp_nb not in (led_rec["sigs"][sig_nb].get("target_passes") or {})
+led_rec["sigs"][sig_nb]["target_passes"] = {grp_nb: {"sha": "old-recovery", "ts": t_now - 10}}
+ci_intel.record_failure(led_rec, "octo/app", "new-branch", "ffff1111222233", ci_intel.classify("macos-swift", TEST_FAIL), now=t_now + 20, job_id="803")
+assert grp_nb not in (led_rec["sigs"][sig_nb].get("target_passes") or {})
+ci_intel.save(led_rec)
+(HOME / "decisions.jsonl").write_text(json.dumps({"key": grp_nb, "answered": int(t_now), "choice": 0}) + "\n")
+ci_intel.clear_caches()
+assert list(ci_intel.recovered_rows([nb1, nb2], [grp_nb])) == []
+led_rec["sigs"][sig_nb]["target_passes"] = {
+    "expired": {"sha": "old", "ts": t_now - ci_intel.TTL - 5},
+    "bad": "not-a-dict",
+    "fresh": {"sha": "ok", "ts": t_now},
+}
+ci_intel.prune(led_rec, now=t_now)
+assert list(led_rec["sigs"][sig_nb]["target_passes"]) == ["fresh"]
 
 # privacy: the diag trail carries no names, paths or log text
 ev = (HOME / "diag" / "events.jsonl").read_text() if (HOME / "diag" / "events.jsonl").exists() else ""

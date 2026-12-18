@@ -1,0 +1,62 @@
+name: Set up Python CI environment
+description: Create or reuse a pinned, isolated Python venv for CI lint/typecheck/test runs.
+inputs:
+  with-worktrunk:
+    description: Install hash-pinned worktrunk package into the venv.
+    required: false
+    default: "false"
+  minimal:
+    description: Install only pytest and ruff (e.g. macOS Python suite).
+    required: false
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    - name: Set up isolated Python test venv
+      shell: bash
+      env:
+        WITH_WORKTRUNK: ${{ inputs.with-worktrunk }}
+        MINIMAL: ${{ inputs.minimal }}
+      run: |
+        set -euo pipefail
+        py_ver=$(python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')
+        req_file=".github/ci-requirements.txt"
+        wt_file=".github/worktrunk.req"
+
+        install_into() {
+          local venv_dir="$1"
+          rm -rf "$venv_dir"
+          python3 -m venv "$venv_dir"
+          if [ "$MINIMAL" = "true" ]; then
+            "$venv_dir/bin/pip" install -q pytest==9.2.0 ruff==0.17.6
+          else
+            "$venv_dir/bin/pip" install -q -r "$req_file"
+          fi
+          if [ "$WITH_WORKTRUNK" = "true" ]; then
+            "$venv_dir/bin/pip" install -q --require-hashes -r "$wt_file"
+          fi
+        }
+
+        if [ "${RUNNER_ENVIRONMENT:-}" = "self-hosted" ] && command -v flock >/dev/null 2>&1; then
+          hash_in=$(printf '%s\n%s\n%s\n' "$py_ver" "$MINIMAL" "$WITH_WORKTRUNK"; cat "$req_file"; [ "$WITH_WORKTRUNK" = "true" ] && cat "$wt_file" || true)
+          key=$(printf '%s' "$hash_in" | sha256sum | cut -c1-16)
+          cache_root="$HOME/.cache"
+          mkdir -p "$cache_root"
+          venv_dir="$cache_root/gl-venv-$key"
+          marker="$venv_dir/.ready"
+          if [ ! -f "$marker" ]; then
+            (
+              flock -x 9
+              if [ ! -f "$marker" ]; then
+                install_into "$venv_dir"
+                touch "$marker"
+              fi
+            ) 9>"$cache_root/gl-venv-$key.lock"
+          fi
+          echo "$venv_dir/bin" >> "$GITHUB_PATH"
+        else
+          venv_dir="$RUNNER_TEMP/venv"
+          install_into "$venv_dir"
+          echo "$venv_dir/bin" >> "$GITHUB_PATH"
+        fi

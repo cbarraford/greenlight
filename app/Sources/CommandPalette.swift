@@ -5,7 +5,7 @@ import SwiftUI
 
 /// Search scope tabs shown under the palette input (hidden in `>` actions mode).
 enum PaletteScope: String, CaseIterable, Identifiable, Sendable {
-    case all, tab, ws, host, action
+    case all, tab, ws, transcript, host, action
     var id: String { rawValue }
 
     var label: String {
@@ -13,6 +13,7 @@ enum PaletteScope: String, CaseIterable, Identifiable, Sendable {
         case .all: return "All"
         case .tab: return "Terminals"
         case .ws: return "Workspaces"
+        case .transcript: return "Transcripts"
         case .host: return "Hosts"
         case .action: return "Actions"
         }
@@ -23,6 +24,7 @@ enum PaletteScope: String, CaseIterable, Identifiable, Sendable {
         case .all: return true
         case .tab: return kind == .tab
         case .ws: return kind == .ws || kind == .project
+        case .transcript: return kind == .transcript
         case .host: return kind == .host || kind == .port
         case .action: return kind == .action || kind == .setting
         }
@@ -36,12 +38,13 @@ enum PaletteScope: String, CaseIterable, Identifiable, Sendable {
 }
 
 enum PaletteKind: String, Sendable {
-    case tab, ws, host, project, port, setting, action
+    case tab, ws, transcript, host, project, port, setting, action
 
     var kindLabel: String {
         switch self {
         case .tab: return "Terminal"
         case .ws: return "Workspace"
+        case .transcript: return "Transcript"
         case .host: return "Host"
         case .project: return "Project"
         case .port: return "Forwarded port"
@@ -140,6 +143,8 @@ struct PaletteMove: Identifiable, Equatable, Sendable {
 enum PaletteActionTarget: Equatable, Sendable {
     case showTab(key: String, split: Bool)
     case openWorkspace(path: String, newSet: Bool, split: Bool)
+    case resumeSession(path: String, harness: String, sessionId: String, bin: String?, home: String?, host: String)
+    case copyText(text: String, label: String)
     case openCenterPage(name: String)
     case openHost(hostKey: String, newSet: Bool, split: Bool)
     case switchProject(id: String?, name: String)
@@ -151,6 +156,24 @@ enum PaletteActionTarget: Equatable, Sendable {
     case openURL(url: String)
     case fixCI(wsPath: String, wsName: String, prompt: String)
     case dwim(text: String)
+}
+
+struct PaletteTranscriptHit: Equatable, Sendable {
+    let harness: String
+    let sessionId: String
+    let cwd: String
+    let workspace: String
+    let exists: Bool
+    let title: String
+    let role: String
+    let snippet: String
+    let excerpt: String
+    let tsMs: Double
+    let matchCount: Int
+    let score: Double
+    let bin: String?
+    let home: String?
+    let host: String
 }
 
 struct PaletteItem: Identifiable, Equatable, Sendable {
@@ -171,6 +194,7 @@ struct PaletteItem: Identifiable, Equatable, Sendable {
     let previewText: String
     let previewIsCode: Bool
     let target: PaletteActionTarget
+    let resumeTarget: PaletteActionTarget?
     let wsPath: String?
     let mrURL: String?
     let mrRef: String?
@@ -200,6 +224,7 @@ struct PaletteItem: Identifiable, Equatable, Sendable {
         previewText: String,
         previewIsCode: Bool,
         target: PaletteActionTarget,
+        resumeTarget: PaletteActionTarget? = nil,
         wsPath: String?,
         mrURL: String?,
         mrRef: String?,
@@ -211,7 +236,7 @@ struct PaletteItem: Identifiable, Equatable, Sendable {
         self.icon = icon; self.statusLabel = statusLabel; self.statusTone = statusTone; self.shortcut = shortcut
         self.sideNote = sideNote; self.searchFields = searchFields; self.facts = facts; self.previewKind = previewKind
         self.previewTitle = previewTitle; self.previewText = previewText; self.previewIsCode = previewIsCode
-        self.target = target; self.wsPath = wsPath; self.mrURL = mrURL; self.mrRef = mrRef
+        self.target = target; self.resumeTarget = resumeTarget; self.wsPath = wsPath; self.mrURL = mrURL; self.mrRef = mrRef
         self.ciPrompt = ciPrompt; self.centerName = centerName; self.recency = recency
         let tl = title.lowercased()
         self.titleLower = tl
@@ -232,6 +257,26 @@ struct PaletteItem: Identifiable, Equatable, Sendable {
                 ]
             }
             return [PaletteMove(id: "open", label: "Open", shortcut: "↵", isPrimary: true, target: target)]
+        case .transcript:
+            let primaryLabel: String
+            switch target {
+            case .openWorkspace: primaryLabel = "Jump to workspace"
+            case .resumeSession: primaryLabel = "Resume session"
+            case .openCenterPage: primaryLabel = "Open in Center"
+            case let .copyText(_, label): primaryLabel = "Copy \(label)"
+            default: primaryLabel = "Open"
+            }
+            var out = [PaletteMove(id: "primary", label: primaryLabel, shortcut: "↵", isPrimary: true, target: target)]
+            if let res = resumeTarget, res != target {
+                out.append(PaletteMove(id: "resume", label: "Resume session", shortcut: "⌘↵", isPrimary: false, target: res))
+            }
+            if let name = centerName, !name.isEmpty, target != .openCenterPage(name: name) {
+                out.append(PaletteMove(id: "center", label: "Open in Center", shortcut: "", isPrimary: false, target: .openCenterPage(name: name)))
+            }
+            if let url = mrURL, !url.isEmpty {
+                out.append(PaletteMove(id: "openMR", label: "Open \(mrRef ?? "MR")", shortcut: "⌘O", isPrimary: false, target: .openURL(url: url)))
+            }
+            return out
         case .tab, .ws, .host:
             var out = [PaletteMove(id: "jump", label: "Jump", shortcut: "↵", isPrimary: true, target: target)]
             if let ws = wsPath, (kind == .host || !ws.isEmpty) {
@@ -253,8 +298,9 @@ struct PaletteItem: Identifiable, Equatable, Sendable {
         }
     }
 
-    /// Target executed on ⌘↵ (new set of tabs for workspaces/tabs/hosts, close tunnel for ports, else primary).
+    /// Target executed on ⌘↵ (new set of tabs for workspaces/tabs/hosts, resume session for transcripts, close tunnel for ports, else primary).
     var cmdEnterTarget: PaletteActionTarget {
+        if kind == .transcript, let res = resumeTarget { return res }
         if kind == .port, case let .openPort(h, p) = target { return .closePort(host: h, port: p) }
         if kind == .host, let ws = wsPath { return .openHost(hostKey: ws, newSet: true, split: false) }
         if (kind == .ws || kind == .tab), let ws = wsPath, !ws.isEmpty { return .openWorkspace(path: ws, newSet: true, split: false) }
@@ -497,7 +543,7 @@ struct PaletteProjectScope {
 // MARK: - Pure Item Builder (Cross-Floor Data Assembly)
 
 enum PaletteBuilder {
-    static let groupOrder = ["needs", "tab", "ws", "project", "host", "port", "setting", "This tab", "Commands", "Basement", "Center", "Go to"]
+    static let groupOrder = ["needs", "tab", "ws", "transcript", "project", "host", "port", "setting", "This tab", "Commands", "Basement", "Center", "Go to"]
 
     private static func nonEmpty(_ value: String?) -> String? {
         value.flatMap { $0.isEmpty ? nil : $0 }
@@ -547,12 +593,221 @@ enum PaletteBuilder {
         case "needs": return "Needs you"
         case "tab": return "Recent terminals"
         case "ws": return "Workspaces"
+        case "transcript": return "Transcripts"
         case "project": return "Projects"
         case "host": return "Hosts"
         case "port": return "Forwarded ports"
         case "setting": return "Settings"
         default: return group
         }
+    }
+
+    static func parseTranscriptHits(_ obj: [String: Any], host: String) -> (hits: [PaletteTranscriptHit], pending: Int) {
+        let pending = (obj["pending"] as? Int) ?? 0
+        guard let rawHits = obj["hits"] as? [[String: Any]] else { return ([], pending) }
+        let hits: [PaletteTranscriptHit] = rawHits.compactMap { h in
+            guard let harness = h["harness"] as? String, !harness.isEmpty else { return nil }
+            let sid = (h["session_id"] as? String) ?? ""
+            let cwd = (h["cwd"] as? String) ?? ""
+            let ws = (h["workspace"] as? String) ?? (cwd.isEmpty ? "" : (cwd as NSString).lastPathComponent)
+            let exists = (h["exists"] as? Bool) ?? false
+            let title = (h["title"] as? String) ?? ""
+            let role = (h["role"] as? String) ?? "assistant"
+            let snippet = (h["snippet"] as? String) ?? ""
+            let excerpt = (h["excerpt"] as? String) ?? snippet
+            let tsMs = (h["ts_ms"] as? Double) ?? Double((h["ts_ms"] as? Int) ?? 0)
+            let matchCount = (h["match_count"] as? Int) ?? 0
+            let score = (h["score"] as? Double) ?? Double((h["score"] as? Int) ?? 0)
+            let bin = nonEmpty(h["bin"] as? String)
+            let home = nonEmpty(h["home"] as? String)
+            return PaletteTranscriptHit(
+                harness: harness, sessionId: sid, cwd: cwd, workspace: ws, exists: exists,
+                title: title, role: role, snippet: snippet, excerpt: excerpt,
+                tsMs: tsMs, matchCount: matchCount, score: score, bin: bin, home: home, host: host
+            )
+        }
+        return (hits, pending)
+    }
+
+    private static func transcriptHarnessMeta(_ harness: String) -> (label: String, icon: String) {
+        switch harness {
+        case "claude": return ("Claude", "claude")
+        case "codex": return ("Codex", "openai")
+        case "agy": return ("Antigravity", "agy")
+        case "gemini": return ("Gemini", "agy")
+        case "opencode": return ("OpenCode", "chat-text")
+        case "pi": return ("Pi", "chat-text")
+        default: return (harness.capitalized, "chat-text")
+        }
+    }
+
+    private static func transcriptRelativeAge(_ tsMs: Double, now: Date) -> String {
+        guard tsMs > 0 else { return "" }
+        let secs = max(0, now.timeIntervalSince1970 - tsMs / 1000.0)
+        if secs < 60 { return "just now" }
+        if secs < 3600 { return "\(Int(secs / 60))m ago" }
+        if secs < 86400 { return "\(Int(secs / 3600))h ago" }
+        if secs < 14 * 86400 { return "\(Int(secs / 86400))d ago" }
+        return Date(timeIntervalSince1970: tsMs / 1000.0).formatted(.dateTime.month(.abbreviated).day())
+    }
+
+    private static func normHostKey(_ h: String?, fallback: String) -> String {
+        let raw = nonEmpty(h) ?? fallback
+        return isLocalHost(raw) ? "local" : raw
+    }
+
+    static func buildTranscriptItems(
+        hits: [PaletteTranscriptHit],
+        pucks: [[String: Any]],
+        treesObj: [String: Any]?,
+        primaryHost: String,
+        localHostLabel: String,
+        selectedProjects: [String]? = nil,
+        savedProjects: [[String: Any]] = [],
+        configuredProjects: [[String: Any]] = [],
+        now: Date = Date()
+    ) -> [PaletteItem] {
+        let rawTrees = (treesObj?["trees"] as? [[String: Any]]) ?? []
+        let projectScope = PaletteProjectScope(
+            selectedProjects: selectedProjects,
+            savedProjects: savedProjects,
+            configuredProjects: configuredProjects,
+            rawTrees: rawTrees
+        )
+
+        var puckByHostPath: [String: [String: Any]] = [:]
+        for p in pucks where p["nativeHost"] as? Bool != false {
+            if let path = p["path"] as? String, !path.isEmpty {
+                let hk = normHostKey(p["_runHost"] as? String, fallback: primaryHost)
+                puckByHostPath["\(hk)|\(path)"] = p
+            }
+        }
+        var treeByHostPath: [String: [String: Any]] = [:]
+        for t in rawTrees where t["nativeHost"] as? Bool != false {
+            if let path = t["path"] as? String, !path.isEmpty {
+                let hk = normHostKey(t["_runHost"] as? String, fallback: primaryHost)
+                treeByHostPath["\(hk)|\(path)"] = t
+            }
+        }
+
+        var seenIds = Set<String>()
+        var seenEmpty = Set<String>()
+        var out: [PaletteItem] = []
+        for hit in hits {
+            let hitHost = normHostKey(hit.host, fallback: primaryHost)
+            let hostPathKey = "\(hitHost)|\(hit.cwd)"
+            let puck = !hit.cwd.isEmpty ? puckByHostPath[hostPathKey] : nil
+            let tree = !hit.cwd.isEmpty ? treeByHostPath[hostPathKey] : nil
+            let repo = nonEmpty(puck?["repo"] as? String) ?? nonEmpty(tree?["project"] as? String) ?? ""
+            if let scope = projectScope {
+                if hit.cwd.isEmpty || !scope.includesWorkspace(path: hit.cwd, repo: repo) { continue }
+            }
+
+            let itemId: String
+            if !hit.sessionId.isEmpty {
+                itemId = "tr:\(hitHost):\(hit.harness):\(hit.sessionId)"
+                if !seenIds.insert(itemId).inserted { continue }
+            } else {
+                let emptyKey = "\(hitHost):\(hit.harness):\(hit.cwd):\(Int(hit.tsMs)):\(hit.snippet.prefix(40))"
+                if !seenEmpty.insert(emptyKey).inserted { continue }
+                itemId = "tr:\(hitHost):\(hit.harness):anon#\(out.count)"
+            }
+
+            let meta = transcriptHarnessMeta(hit.harness)
+            let wsDisplay = nonEmpty(puck?["name"] as? String)
+                ?? nonEmpty(tree?["name"] as? String)
+                ?? nonEmpty(hit.workspace)
+                ?? nonEmpty(hit.title)
+                ?? (hit.sessionId.isEmpty ? meta.label : String(hit.sessionId.prefix(12)))
+            let rolePrefix: String
+            switch hit.role {
+            case "user": rolePrefix = "You"
+            case "tool": rolePrefix = "Tool"
+            default: rolePrefix = meta.label
+            }
+            let rawSub = hit.snippet.isEmpty ? hit.title : "\(rolePrefix): \(hit.snippet)"
+            let age = transcriptRelativeAge(hit.tsMs, now: now)
+            let sideNote: String
+            if hit.matchCount > 1 && !age.isEmpty {
+                sideNote = "\(hit.matchCount) hits · \(age)"
+            } else if hit.matchCount > 1 {
+                sideNote = "\(hit.matchCount) hits"
+            } else {
+                sideNote = age
+            }
+
+            let mr = (puck?["mr"] as? [String: Any]) ?? (tree?["mr"] as? [String: Any])
+            let mrRef = nonEmpty(mr?["ref"] as? String)
+            let mrURL = nonEmpty(mr?["web_url"] as? String)
+            let branch = nonEmpty(puck?["branch"] as? String) ?? nonEmpty(tree?["branch"] as? String) ?? ""
+            let centerName = nonEmpty(puck?["name"] as? String)
+            let hostShown = isLocalHost(hit.host) ? localHostLabel : hit.host
+
+            let canResume = hit.exists && !hit.cwd.isEmpty && !hit.sessionId.isEmpty
+            let resumeTarget: PaletteActionTarget? = canResume
+                ? .resumeSession(path: hit.cwd, harness: hit.harness, sessionId: hit.sessionId, bin: hit.bin, home: hit.home, host: hit.host)
+                : nil
+            let isKnownWs = puck != nil || tree != nil
+            let primaryTarget: PaletteActionTarget
+            if isKnownWs && hit.exists && !hit.cwd.isEmpty {
+                primaryTarget = .openWorkspace(path: hit.cwd, newSet: false, split: false)
+            } else if let res = resumeTarget {
+                primaryTarget = res
+            } else if let cname = centerName {
+                primaryTarget = .openCenterPage(name: cname)
+            } else {
+                let copyVal = !hit.sessionId.isEmpty ? hit.sessionId : (hit.snippet.isEmpty ? wsDisplay : hit.snippet)
+                primaryTarget = .copyText(text: copyVal, label: hit.sessionId.isEmpty ? "snippet" : "session ID")
+            }
+
+            var facts: [PaletteFact] = []
+            if !wsDisplay.isEmpty {
+                facts.append(PaletteFact("Workspace", hit.exists || hit.cwd.isEmpty ? wsDisplay : "\(wsDisplay) (removed)"))
+            }
+            facts.append(PaletteFact("Harness", meta.label))
+            if !hit.sessionId.isEmpty {
+                facts.append(PaletteFact("Session", String(hit.sessionId.prefix(16))))
+            }
+            if !hit.title.isEmpty && hit.title != wsDisplay {
+                facts.append(PaletteFact("Title", hit.title))
+            }
+            facts.append(PaletteFact("Speaker", rolePrefix))
+            if !age.isEmpty { facts.append(PaletteFact("When", age)) }
+            if !branch.isEmpty { facts.append(PaletteFact("Branch", branch)) }
+            if let mrRef { facts.append(PaletteFact("MR", mrRef)) }
+            facts.append(PaletteFact("Host", hostShown))
+            if hit.matchCount > 1 {
+                facts.append(PaletteFact("Matches", "\(hit.matchCount) in session"))
+            }
+
+            out.append(PaletteItem(
+                id: itemId,
+                kind: .transcript,
+                group: "transcript",
+                title: wsDisplay,
+                subtitle: rawSub,
+                icon: meta.icon,
+                statusLabel: nil,
+                statusTone: nil,
+                shortcut: "",
+                sideNote: sideNote,
+                searchFields: [],
+                facts: facts,
+                previewKind: "Transcript · \(meta.label)",
+                previewTitle: hit.matchCount > 0 ? "Matched snippet" : "Latest message",
+                previewText: hit.excerpt.isEmpty ? hit.snippet : hit.excerpt,
+                previewIsCode: hit.role == "tool",
+                target: primaryTarget,
+                resumeTarget: resumeTarget,
+                wsPath: hit.cwd.isEmpty ? nil : hit.cwd,
+                mrURL: mrURL,
+                mrRef: mrRef,
+                ciPrompt: nil,
+                centerName: centerName,
+                recency: hit.score > 0 ? hit.score : (hit.tsMs / 1_000_000_000.0)
+            ))
+        }
+        return out
     }
 
     static func buildItems(

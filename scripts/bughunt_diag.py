@@ -117,8 +117,9 @@ def _fetch_remote_events(host: str, since_hours: int, cutoff: float) -> list[dic
     hours = max(1, int(since_hours))
     remote_cmd = (
         'export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH" && '
-        f"if [ -f ~/.claude/skills/greenlight/scripts/diag.py ]; then "
-        f"python3 ~/.claude/skills/greenlight/scripts/diag.py tail -n {REMOTE_TAIL_LINES} --since {hours}h; "
+        'GL_DIR="${GREENLIGHT_CODE:-$HOME/.claude/skills/greenlight}" && '
+        f'if [ -f "$GL_DIR/scripts/diag.py" ]; then '
+        f'python3 "$GL_DIR/scripts/diag.py" tail -n {REMOTE_TAIL_LINES} --since {hours}h; '
         f"else "
         f"[ -f ~/.greenlight/diag/events.jsonl ] && tail -n {REMOTE_TAIL_LINES} ~/.greenlight/diag/events.jsonl; "
         f"[ -f ~/Library/Logs/Greenlight/app.jsonl ] && tail -n {REMOTE_TAIL_LINES} ~/Library/Logs/Greenlight/app.jsonl; "

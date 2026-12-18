@@ -2039,6 +2039,29 @@ with mock.patch.object(audit, "forge_diff", return_value=DIFF), \
     else:
         raise AssertionError("stale GitLab diff_refs must fail")
 
+# _ForgeRefs equality compares .closed against another _ForgeRefs while preserving tuple & None semantics
+open_ref = audit._ForgeRefs("sha1", "main", "base1", closed=False)
+closed_ref = audit._ForgeRefs("sha1", "main", "base1", closed=True)
+assert open_ref == ("sha1", "main", "base1")
+assert closed_ref == ("sha1", "main", "base1")
+assert open_ref != closed_ref
+missing = None
+assert (open_ref != missing) and (missing != open_ref)
+assert (closed_ref != missing) and (missing != closed_ref)
+assert hash(open_ref) == hash(("sha1", "main", "base1"))
+assert hash(closed_ref) == hash(("sha1", "main", "base1"))
+
+with mock.patch.object(audit, "forge_refs", side_effect=[open_ref, closed_ref]), \
+        mock.patch.object(audit, "_refresh_audit_target"), \
+        mock.patch.object(audit, "branch_diff", return_value=DIFF), \
+        mock.patch.object(audit, "branch_messages", return_value="msg"), \
+        mock.patch.object(audit, "branch_history", return_value="hist"), \
+        mock.patch.object(audit, "contracts") as m_contracts:
+    mid_closed = audit.merge_audit("/tmp/fake-wt", sha="sha1", target="main", goal="Fix bug",
+                                   project="o/x", iid=99, forge="github", refresh=True)
+    assert mid_closed == {"ok": False, "failed": [], "closed": True}, mid_closed
+    m_contracts.assert_not_called()
+
 with mock.patch.object(audit, "forge_diff", return_value=DIFF), mock.patch.object(audit, "_run", side_effect=[
     json.dumps({"sha": "abc", "diff_refs": {"base_sha": "b", "start_sha": "s", "head_sha": "abc"}}),
     json.dumps({"id": "D-bad", "notes": []}),

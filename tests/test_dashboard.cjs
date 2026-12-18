@@ -7608,6 +7608,61 @@ test("relaunch state: saveState + mc.restoreState restore view, list scroll, sel
   }
 });
 
+test("hover card disables stage action buttons and suppresses stuck UI when any live pane is active, and refreshes open card on snapshot update", async page => {
+  const base = {
+    ...puck("agy-live", "Fix agy flicker", "done"),
+    state: "raised",
+    owner: "agent",
+    step: "ci_green",
+    mr: {iid: 77, ref: "#77", title: "Fix agy flicker", state: "opened", pipeline: "failed", target_branch: "main"},
+    moves: [{kind: "ci", repo: "greenlight", prompt: "Fix CI", jobs: ["test-py"]}],
+    attempts: {count: 1, same_sha: 1, stuck: true, step: "ci_green", reason: "Tried 1× · 2 uncommitted files"},
+  };
+  await page.evaluate(s => mc.update(s), {...SNAP, pucks: [base]});
+  await page.hover(".cell[data-name='agy-live']");
+  await page.waitForSelector("#hcard");
+  // Initially idle + stuck -> shows stuck Ask Chief UI
+  assert.equal(await page.locator("#hcard .mv.stuck").count(), 1, "idle stuck puck shows stuck card");
+  assert.match(await page.textContent("#hcard .mv.stuck"), /Tried 1×/);
+
+  // Live snapshot arrives with a sibling active pane (any_active: true) while card is still open -> refreshes in place
+  const withActive = {...base, state: "working", agent: {...base.agent, state: "done", any_active: true, active_panes: 1}};
+  await page.evaluate(s => mc.update(s), {...SNAP, pucks: [withActive]});
+  assert.equal(await page.locator("#hcard .mv.stuck").count(), 0, "stuck UI suppressed when any live pane is active");
+  assert.equal(await page.locator("#hcard .mv .go").isDisabled(), true, "stage action button disabled while live pane is active");
+  assert.match(await page.textContent("#hcard .mv .go small"), /Unlocks when the agent stops/);
+
+  // Also suppressed when agent is settling or waiting
+  const waitingPuck = {...base, agent: {...base.agent, state: "waiting", any_active: true, active_panes: 1}};
+  await page.evaluate(s => mc.update(s), {...SNAP, pucks: [waitingPuck]});
+  assert.equal(await page.locator("#hcard .mv.stuck").count(), 0, "stuck UI suppressed while pane is waiting");
+  assert.equal(await page.locator("#hcard .mv .go").isDisabled(), true, "stage action button disabled while pane is waiting");
+});
+
+test("cleanup-skipped merged puck stays on Done shelf and shows page callout", async page => {
+  const merged = {
+    name: "oss-phase-1", path: "/r/oss-phase-1", project: "cbarraford/greenlight", repo: "greenlight",
+    goal: "OSS phase 1", state: "done", why: "goal reached", step: "done", owner: "done",
+    agent: {state: "done", type: "agy", last: ""},
+    mr: {iid: 740, ref: "#740", title: "OSS phase 1", state: "merged", target_branch: "main"},
+    cleanup_skip: {code: "local_commits", reason: "MR #740 merged, but local commits aren't in the MR head or any remote", commits: ["827f40b9 follow-up tweak"]},
+  };
+  await page.evaluate(s => {
+    mc.bell(1, false, [{id: "q-clean", text: "Finished workspaces cleanup.py won't delete", options: [], ws: ["oss-phase-1"], kind: "cleanup"}]);
+    mc.update(s);
+  }, {...SNAP, pucks: [merged]});
+  assert.equal(await page.locator(".cell[data-name='oss-phase-1']").count(), 0, "cleanup ping does not lift merged puck onto active hex field");
+  const chip = page.locator(".shelf .chip").first();
+  assert.match(await chip.textContent(), /merged · local commits/);
+  await chip.click();
+  await page.waitForSelector("#wp-cskip");
+  const box = await page.textContent("#wp-cskip");
+  assert.match(box, /Cleanup skipped/);
+  assert.match(box, /827f40b9 follow-up tweak/);
+  assert.match(box, /Inspect diff/);
+  assert.match(box, /Discard & remove/);
+});
+
 (async () => {
   const browser = await launchBrowser();
   let failed = 0;

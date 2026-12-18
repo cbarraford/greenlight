@@ -22,7 +22,13 @@ let appleOnDevice = SFSpeechRecognizer()?.supportsOnDeviceRecognition ?? false  
 let engines = [("apple", appleOnDevice ? "Apple (on-device)" : "Apple (Apple servers)"), ("whisper", "Whisper (local whisper.cpp)"), ("openai", "OpenAI Whisper API")]
 let voiceFile = FileManager.default.temporaryDirectory.appendingPathComponent("greenlight-voice.wav")
 var recognizer: SFSpeechRecognizer?  // must outlive its task
-func whisperBin() -> String { ud.string(forKey: "whisperBin") ?? "/opt/homebrew/bin/whisper-cli" }
+func whisperBin() -> String {
+    if let configured = ud.string(forKey: "whisperBin"), !configured.isEmpty { return configured }
+    for path in ["/opt/homebrew/bin/whisper-cli", "/usr/local/bin/whisper-cli"] where FileManager.default.isExecutableFile(atPath: path) {
+        return path
+    }
+    return "/opt/homebrew/bin/whisper-cli"
+}
 func whisperModel() -> String { ud.string(forKey: "whisperModel") ?? support.deletingLastPathComponent().appendingPathComponent("Greenlight/ggml-large-v3-turbo-q5_0.bin").path }  // one model, copies included
 
 
@@ -209,7 +215,12 @@ extension Looked {
 struct Activity: View {
     @ObservedObject var c: Core
     @ObservedObject var r: Run
+    @ObservedObject var clock: Core.RunClock
     let fg: Color, dim: Color, accent: Color, size: CGFloat
+    init(c: Core, r: Run, fg: Color, dim: Color, accent: Color, size: CGFloat) {
+        self.c = c; self.r = r; _clock = ObservedObject(wrappedValue: c.runClock)
+        self.fg = fg; self.dim = dim; self.accent = accent; self.size = size
+    }
     var body: some View {
         let t = max(0, c.now.timeIntervalSince(r.start)), cur = r.steps.last.flatMap { $0.ok == nil ? $0 : nil }
         let w = r.stopping ? "Stopping…" : c.voice.waitWord.hasSuffix("…") ? c.voice.waitWord : c.voice.waitWord + "…"

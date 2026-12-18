@@ -147,7 +147,7 @@ def remote(plan, action, base):
 
     expected = plan["session"] if action == "stop" else fingerprint(plan, base)
     args = [action, plan["profile"], "--cwd", plan["root"], "--base", base, "--expected", expected]
-    cmd = 'python3 "$HOME"/.claude/skills/greenlight/scripts/workbench.py ' + shlex.join(args)
+    cmd = 'python3 "${GREENLIGHT_CODE:-$HOME/.claude/skills/greenlight}/scripts/workbench.py" ' + shlex.join(args)
     timeout = 180 + sum(g["timeout"] for g in plan.get("checks", []))
     proc = tryout._ssh_run(plan["host"], cmd, timeout=timeout)
     if not proc.stdout:

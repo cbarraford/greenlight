@@ -352,6 +352,46 @@ def _live_goal_guard(path, r, push=False):
     return None
 
 
+def _unpushed_ahead_of_mr(path, sha):
+    """True when `path` has local commits not in `sha` or any remote ref."""
+    if not path or not sha or not os.path.isdir(path):
+        return False
+    try:
+        p = subprocess.run(["git", "-C", path, "rev-list", "-1", "HEAD", "--not", sha, "--not", "--remotes"],
+                           capture_output=True, text=True, timeout=10)
+        return p.returncode == 0 and bool(p.stdout.strip())
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def _read_cleanup_skipped():
+    """Read cleanup.py's persisted skipped-workspace reasons, or {} when absent/unreadable."""
+    try:
+        raw = json.loads((greenlight.STATE / "cleanup_skipped.json").read_text())
+    except (OSError, ValueError):
+        return {}
+    return raw if isinstance(raw, dict) else {}
+
+
+def _cleanup_skip_for(path, skipped):
+    """Sanitized cleanup_skip payload for one workspace path, or None."""
+    if not path or not skipped:
+        return None
+    entry = skipped.get(os.path.normpath(path))
+    if not isinstance(entry, dict) or not isinstance(entry.get("reason"), str) or not entry["reason"]:
+        return None
+    out = {"code": str(entry.get("code") or "other"), "reason": entry["reason"]}
+    if isinstance(entry.get("commits"), list):
+        commits = [str(c) for c in entry["commits"] if isinstance(c, str) and c][:10]
+        if commits:
+            out["commits"] = commits
+    if isinstance(entry.get("dirty"), int) and entry["dirty"] > 0:
+        out["dirty"] = entry["dirty"]
+    if isinstance(entry.get("ts"), int):
+        out["ts"] = entry["ts"]
+    return out
+
+
 def tree_merge(path, automatic=False):
     """The card's Merge: greenlight's own merge cmd for this workspace's MR, pinned to the head greenlight saw, so a push since
     can't land unseen. The forge still checks everything else; its refusal comes back verbatim."""
@@ -367,6 +407,10 @@ def tree_merge(path, automatic=False):
         import campaigns  # noqa: PLC0415
         if camp_hold := campaigns.active_hold(path, original["rows"]):
             return {"error": f"campaign hold: {camp_hold['hold']}"}
+        if (r.get("agent") or {}).get("state") == "working":
+            return {"error": "an agent is actively working in this workspace; wait for it to finish before merging"}
+        if _unpushed_ahead_of_mr(path, r["mr"].get("sha")):
+            return {"error": "workspace has unpushed local commits ahead of the MR head; push or discard them before merging"}
     mr_identity = (r.get("id"), r.get("forge"), r.get("project"), r["mr"].get("iid"), r["mr"].get("sha"))
     if drift_err := audit.check_merge_drift(r.get("forge"), r.get("project"), r["mr"].get("iid"),
                                             r["mr"].get("target_branch") or "", r["mr"].get("sha") or ""):
@@ -390,6 +434,9 @@ def tree_merge(path, automatic=False):
         pin = "--match-head-commit" if manual[0] == "gh" else "--sha"
         guarded = manual if manual[-2:] == [pin, r["mr"]["sha"]] else manual + [pin, r["mr"]["sha"]]
     greenlight.run(guarded, timeout=90)
+    with contextlib.suppress(Exception):
+        import orchestrate  # noqa: PLC0415
+        orchestrate._stop_merged_agents([r | {"_merged_now": True}], force_attached=True)
     import campaigns  # noqa: PLC0415
     with contextlib.suppress(Exception):
         campaigns.record_merged_path(path)
@@ -804,10 +851,15 @@ def _display_stages(r, cache):
 
 
 def _listed_worktrees(call, frame):
+    global _LAST_PANE_STATES
     flags = ["--display"] if frame is not None else []
     listing = call("worktree", "ps", "--limit", "10000", *flags)
-    if frame is not None and isinstance(listing.get("panes"), list):
-        frame.listed_panes = listing["panes"]
+    if frame is not None:
+        if isinstance(listing.get("panes"), list):
+            frame.listed_panes = listing["panes"]
+        if isinstance(listing.get("pane_states"), dict):
+            frame.pane_states = listing["pane_states"]
+            _LAST_PANE_STATES = (time.monotonic(), listing["pane_states"])
     return listing["worktrees"]
 
 
@@ -834,6 +886,7 @@ class DisplayFrame:
         self.previous: dict[str, dict] = {}
         self.bases: dict | None = None
         self.listed_panes: list[dict] | None = None
+        self.pane_states: dict[str, dict[str, str]] | None = None
 
     @cached_property
     def thumbnails(self):
@@ -854,6 +907,10 @@ class DisplayFrame:
     @cached_property
     def blocks(self):
         return blocking.cached()
+
+    @cached_property
+    def cleanup_skipped(self):
+        return _read_cleanup_skipped()
 
     @cached_property
     def auto(self):
@@ -1027,7 +1084,10 @@ def _dashboard_puck(r, w, frame, hosts, members, card):
         "blocking": (block_of(r, blk) or {}).get("reason"),  # the reason I'm blocking its MR, if I am
         "life": live_stage(r, r.get("life") or lifestage.place(r), blk),
     }
-    att = ws_state.stage_attempts(card, r, check_local=True, local_cache=frame.local_work)
+    if (cs := _cleanup_skip_for(r["path"], frame.cleanup_skipped)) and (
+            state == "done" or (r.get("mr") or {}).get("state") in ("merged", "closed")):
+        puck["cleanup_skip"] = cs
+    att = ws_state.stage_attempts(card, r, check_local=True, local_cache=frame.local_work, live_agents=w.get("agents"))
     if att:
         puck["attempts"] = att
     puck["moves"] = moves(r, blk, card=card, attempts=att, autorun_config=frame.auto)
@@ -1152,13 +1212,61 @@ def _ade_worktrees(name, failed=None, *, frame=None):
         return []
 
 
-def _git_upstream_sha(ws_path: str) -> str | None:
-    """Resolve `@{u}` commit SHA live so `git push`/`fetch` updates are never stale."""
+_UPSTREAM_SHA_CACHE: dict[str, tuple[str, tuple, str]] = {}
+
+
+def _git_refs_stamp(ws_path: str, symref: str = "") -> tuple:
+    """Cheap stat fingerprint of HEAD + config + packed-refs + the loose upstream ref file."""
+    gp = Path(ws_path) / ".git"
     try:
-        h = subprocess.run(["git", "-C", ws_path, "rev-parse", "@{u}"], capture_output=True, text=True, timeout=10)
-        return h.stdout.strip() if h.returncode == 0 else None
+        if gp.is_file():
+            line = gp.read_text(errors="replace").strip()
+            if line.startswith("gitdir:"):
+                gd = Path(line.split(":", 1)[1].strip())
+                gp = gd if gd.is_absolute() else (Path(ws_path) / gd)
+        common = gp
+        commondir = gp / "commondir"
+        if commondir.is_file():
+            cd = Path(commondir.read_text(errors="replace").strip())
+            common = cd if cd.is_absolute() else (gp / cd)
+        targets = [gp / "HEAD", common / "config", common / "packed-refs"]
+        if symref:
+            targets.append(common / symref)
+        parts: list = []
+        for p in targets:
+            try:
+                st = p.stat()
+                parts.append((st.st_mtime_ns, st.st_size))
+            except OSError:
+                parts.append(None)
+        return tuple(parts)
+    except OSError:
+        return ()
+
+
+def _git_upstream_sha(ws_path: str) -> str | None:
+    """Resolve `@{u}` commit SHA live (stat-cached on HEAD, config, packed-refs, and the loose upstream ref)."""
+    if (hit := _UPSTREAM_SHA_CACHE.get(ws_path)) is not None:
+        symref, prev_stamp, prev_sha = hit
+        if prev_stamp and _git_refs_stamp(ws_path, symref) == prev_stamp:
+            return prev_sha
+    try:
+        h = subprocess.run(["git", "-C", ws_path, "rev-parse", "@{u}", "--symbolic-full-name", "@{u}"],
+                           capture_output=True, text=True, timeout=10)
+        lines = h.stdout.strip().splitlines() if h.returncode == 0 else []
+        sha = lines[0].strip() if lines else None
+        symref = lines[1].strip() if len(lines) > 1 and lines[1].strip().startswith("refs/") else ""
     except (OSError, subprocess.TimeoutExpired):
         return None
+    if sha and symref:
+        stamp = _git_refs_stamp(ws_path, symref)
+        if stamp:
+            if len(_UPSTREAM_SHA_CACHE) >= 256:
+                _UPSTREAM_SHA_CACHE.clear()
+            _UPSTREAM_SHA_CACHE[ws_path] = (symref, stamp, sha)
+    else:
+        _UPSTREAM_SHA_CACHE.pop(ws_path, None)
+    return sha
 
 
 def trees(failed=None, listings=None, *, frame=None):
@@ -1231,7 +1339,7 @@ def _apply_sidebar_scan(item, r, w, ag, frame, blk):
     live_asking(r["agent"], ag)
     rk = held_row(r, reply, ag)
     card = frame.card(r, r.get("name") or item["name"])
-    att = ws_state.stage_attempts(card, rk, check_local=True, local_cache=frame.local_work)
+    att = ws_state.stage_attempts(card, rk, check_local=True, local_cache=frame.local_work, live_agents=w.get("agents"))
     if att:
         item["attempts"] = att
     item.update({k: True for k in ("steward", "steward_drift") if card.get(k)})  # as Center's puck: watching to merge, or paused
@@ -1253,6 +1361,9 @@ def _apply_sidebar_scan(item, r, w, ag, frame, blk):
         item["mr"] = {k: mr.get(k) for k in ("ref", "web_url", "title", "state", "draft", "pipeline", "conflicts",
                                                  "rebase", "threads", "mergeable", "by", "assignees", "pipeline_url",
                                                  "target_branch", "labels", "milestone", "description", "sha", "verify")}
+    if (cs := _cleanup_skip_for(item["path"], frame.cleanup_skipped)) and (
+            item["state"] == "done" or (r.get("mr") or {}).get("state") in ("merged", "closed")):
+        item["cleanup_skip"] = cs
 
 
 def mark_external(rows):
@@ -1335,8 +1446,13 @@ def add_resume_login(pucks):
 
 
 
+_LAST_PANE_STATES: tuple[float, dict[str, dict[str, str]]] | None = None
+
+
 def basement_panes(listing=None):
     """Live Basement tmux agent pane states ({session: {state, title}}), regardless of GREENLIGHT_ADE."""
+    if listing is None and _LAST_PANE_STATES is not None and (time.monotonic() - _LAST_PANE_STATES[0]) < 2.0:
+        return dict(_LAST_PANE_STATES[1])
     try:
         return importlib.import_module("ade_basement").pane_states(listing)
     except Exception:
@@ -1461,6 +1577,9 @@ def tree_rm(path, force=False, teardown=""):
             warn = f"Teardown failed ({err}); deleted anyway"
     # ponytail: only Orca and the Basement honour --force; the other git-backed ADEs still refuse a dirty tree, and that error reaches the page
     call("worktree", "rm", "--worktree", f"id:{w.get('worktreeId') or w['id']}", *(["--force"] if force else []), *page_hooks(call))
+    with contextlib.suppress(Exception):
+        import cleanup  # noqa: PLC0415
+        cleanup.drop_skipped(path)
     return {"ok": True, **({"warn": warn} if warn else {})}
 
 
@@ -2484,6 +2603,32 @@ def _run_trust_result(w, name, agent, result):
     return out
 
 
+def _active_pane_error(w, ag=None, *, now_ms=None):
+    """Return a user-facing error if ANY pane in worktree `w` is working, waiting, or within the post-activity settle grace."""
+    import ade_basement  # noqa: PLC0415
+
+    now_ms = int(time.time() * 1000) if now_ms is None else now_ms
+    grace_ms = ade_basement.RUN_IDLE_GRACE_MS
+    agents = [a for a in (w.get("agents") or ()) if isinstance(a, dict)]
+    if isinstance(ag, dict) and ag and all(a is not ag for a in agents):
+        agents.append(ag)
+    if any(a.get("state") == "working" or a.get("settling") for a in agents):
+        return "an agent in this worktree is still working (the view may be stale); wait for it to finish"
+    if any(a.get("state") == "waiting" for a in agents):
+        return "an agent in this worktree is waiting on an answer; answer it in its workspace or the chat"
+    for a in agents:
+        recent = a.get("recentActiveAt")
+        if type(recent) is int and 0 <= now_ms - recent < grace_ms:
+            return "an agent in this worktree just finished a turn and is still settling; wait a moment and refresh before launching another"
+    run_starts = ade_basement._load_run_starts()
+    if run_starts:
+        for a in agents:
+            sess, handle = a.get("session"), a.get("handle")
+            if sess and handle and ade_basement._recent_active_at(f"{sess}:{handle}", run_starts, now_ms) is not None:
+                return "an agent in this worktree just finished a turn and is still settling; wait a moment and refresh before launching another"
+    return ""
+
+
 def _prepare_run(name, prompt, worktree_id, kind, saved, unattended):
     """Validate live worktree/agent state and build the launch context for `run()`."""
     w, ag = next(((w, ag) for w, ag in live_agents().values() if w["worktreeId"] == worktree_id), (None, None)) if worktree_id else \
@@ -2491,10 +2636,8 @@ def _prepare_run(name, prompt, worktree_id, kind, saved, unattended):
     if not w:
         import peers  # noqa: PLC0415
         return {"error": f"no workspace {name}{peers.hint(worktree_id or name)}"}
-    if ag and ag.get("state") == "working":
-        return {"error": "its agent is still working; wait for it to finish"}
-    if ag and ag.get("state") == "waiting":
-        return {"error": "its agent is waiting on an answer; answer it in its workspace or the chat"}
+    if err := _active_pane_error(w, ag):
+        return {"error": err}
     row = _scanned_row_for(worktree_id=w["worktreeId"])
     if row.get("rebase") or (not w.get("branch") and fullsend.interrupted(w.get("path"), w["worktreeId"])):
         return {"error": "Resolve the interrupted rebase before launching another agent."}
@@ -2511,6 +2654,9 @@ def _prepare_run(name, prompt, worktree_id, kind, saved, unattended):
             return {"error": err}
         if generation:  # a fix that may publish asks the unanswered question first, whatever the last agent's state
             prompt += orchestrate._lost_question(row, any_state=True)
+    mr_state = str(((row or {}).get("mr") or {}).get("state") or "").strip().lower()
+    if mr_state in ("merged", "closed") and kind != "recovery":
+        return {"error": f"MR is already {mr_state}; discard or branch off local work before launching another agent"}
     return {"w": w, "row": row, "prompt": prompt, "push_rule": push_rule, "generation": generation}
 
 
@@ -2525,7 +2671,7 @@ def run(name, prompt, worktree_id=None, kind="", source="center", saved=False, u
     card_key = row.get("card") or name
     if row and "Prior attempt failed" not in prompt and (not saved or _attempt_step(row, kind, saved)):  # never another stage's failures
         card = ws_state.load(card_key)
-        if note := ws_state.retry_context(card, ws_state.stage_attempts(card, row, check_local=True)):
+        if note := ws_state.retry_context(card, ws_state.stage_attempts(card, row, check_local=True, live_agents=w.get("agents"))):
             prompt = f"{prompt}\n\n{note}"
     pick = fullsend.route() if (saved and kind != "verify" or source == "ask") and fullsend.is_member(row) else \
         prompt_agent(row["project"].rsplit("/", 1)[-1], kind) if kind in KINDS and row.get("project") else None  # full send: its model first (orchestrate.route_order)
@@ -2546,7 +2692,7 @@ def run(name, prompt, worktree_id=None, kind="", source="center", saved=False, u
             fresh, active = next(((item, worker) for item, worker in live_agents().values()
                                   if item["worktreeId"] == w["worktreeId"]), (None, None))
             if (not fresh or any(fresh.get(k) != w.get(k) for k in ("branch", "comment", "linkedPR", "linkedGitLabMR"))
-                    or (active or {}).get("state") in ("working", "waiting")):
+                    or bool(_active_pane_error(fresh, active))):
                 raise RuntimeError("The workspace changed before the fallback could start")
         return greenlight.orca("agent", "launch", "--agent", engine, "--worktree", f"id:{w['worktreeId']}",
                                "--prompt", prompt + push_rule, *launch_flags((engine, model, effort)),
@@ -2606,8 +2752,8 @@ def run_fresh(name, prompt, worktree_id, avoid_agent, *, expected=None):
     w, ag = next(((w, ag) for w, ag in live_agents().values() if w["worktreeId"] == worktree_id), (None, None))
     if not w:
         return {"error": f"no workspace {name}"}
-    if ag and ag.get("state") in ("working", "waiting"):
-        return {"error": f"its agent is {ag['state']}; wait for it"}
+    if err := _active_pane_error(w, ag):
+        return {"error": err}
     import asks  # noqa: PLC0415
     row = _scanned_row_for(worktree_id=worktree_id)
     if expected is not None and row.get("rebase"):
@@ -2633,7 +2779,7 @@ def run_fresh(name, prompt, worktree_id, avoid_agent, *, expected=None):
                 if (fresh.get("comment") or "").strip() != (scanned or "").strip():
                     raise asks.StaleAnswer("its live goal changed since you were asked")
             if (not fresh or any(fresh.get(k) != w.get(k) for k in ("branch", "comment", "linkedPR", "linkedGitLabMR"))
-                    or (active or {}).get("state") in ("working", "waiting")):
+                    or bool(_active_pane_error(fresh, active))):
                 raise RuntimeError("The workspace changed before the fallback could start" if retry else "The workspace changed before launch")
             current = asks._still_current(expected if expected is not None else row)
             action = (current.get("next") or {}).get("action") or "move the workspace past this step"
@@ -2704,15 +2850,45 @@ MENU_RE = re.compile(r"^\s*(?:[❯›●▸>]\s*)?(\d)\.\s+(\S.*)$")
 MENU_KEY_RE = re.compile(r"\d")  # what an option click sends: its digit, nothing else
 
 
+def _waiting_term_fast_native(name, wid):
+    """Single-workspace native lookup via last.json + ade_basement.scan_worktrees (avoids two full-fleet scans)."""
+    if not ade.is_native():
+        return None
+    try:
+        rows = (_load_last_json(copy_data=False) or {}).get("rows")
+    except (OSError, ValueError):
+        return None
+    if not isinstance(rows, list):
+        return None
+    row = next((r for r in rows if isinstance(r, dict) and (r.get("id") == wid if wid else r.get("name") == name)), None)
+    path = row.get("path") if isinstance(row, dict) else None
+    if not isinstance(path, str) or not path or not os.path.isdir(path):
+        return None
+    try:
+        bm = importlib.import_module("ade_basement")
+        wts, terms = bm.scan_worktrees(path)
+    except Exception:
+        return None
+    w = next((x for x in wts if x.get("worktreeId") == path or x.get("path") == path), None)
+    if not w:
+        return None
+    return w, greenlight.primary_agent(w.get("agents")), terms
+
+
 def waiting_term(name, done_ok=False, *, wid=None):
     """(worktree, agent, terminal handle, terminal read) for the workspace's waiting agent, or an error string.
     done_ok: an agent that ended its turn at its prompt ("done") counts too: a chat's reply ends that way.
     wid: resolve by unique worktreeId instead of bare displayName (required when callers must not collide across repos)."""
-    live = live_agents()
-    if wid:
-        w, ag = live.get(wid) or (None, None)
+    fast = _waiting_term_fast_native(name, wid)
+    if fast is not None:
+        w, ag, all_terms = fast
     else:
-        w, ag = next(((w, ag) for w, ag in live.values() if w["displayName"] == name), (None, None))
+        live = live_agents()
+        if wid:
+            w, ag = live.get(wid) or (None, None)
+        else:
+            w, ag = next(((w, ag) for w, ag in live.values() if w["displayName"] == name), (None, None))
+        all_terms = None
     if not w:
         return f"no workspace {name}"
     state = (ag or {}).get("state")
@@ -2722,7 +2898,8 @@ def waiting_term(name, done_ok=False, *, wid=None):
     if state != "waiting" and not (done_ok and state == "done"):
         return "its agent isn't waiting on you any more"
     pane = (ag or {}).get("paneKey")
-    terms = [t for t in greenlight.orca("terminal", "list", "--limit", "10000")["terminals"]
+    term_list = all_terms if all_terms is not None else greenlight.orca("terminal", "list", "--limit", "10000")["terminals"]
+    terms = [t for t in term_list
              if t.get("worktreeId") == w["worktreeId"]
              and (f'{t.get("tabId")}:{t.get("leafId")}' == pane if pane else t.get("agentIdentity"))]
     if not terms:
@@ -4215,7 +4392,7 @@ def repo_hosts(tree_rows=None):
         if not d.is_dir():
             continue
         for f in sorted(d.glob("*.md")):
-            if f.name == "default.md" or (d == greenlight.ROOT / "lifecycles" and f.name in ("ios.md", "macos.md")):
+            if f.name == "default.md" or (d == greenlight.ROOT / "lifecycles" and f.name in ("ios.md", "macos.md", "web.md")):
                 continue
             names.add(f.stem.replace("__", "/"))
     out = {n: greenlight.resolve_repo_host(n, path=paths.get(n) or paths.get(n.rsplit("/", 1)[-1]))
@@ -4480,9 +4657,9 @@ def _toggle_fullsend(op, arg, key, row):
     if op == "on" and not path:  # never pre-authorise a name: a workspace made later under it would inherit the merge
         return {"ok": False, "error": f"{arg}: no such workspace in the last scan"}
     if op == "on":
-        mr_state = (row.get("mr") or {}).get("state")
-        step = (row.get("next") or {}).get("step")
-        if mr_state in ("merged", "closed") or step == "done":
+        mr_state = str((row.get("mr") or {}).get("state") or "").strip().lower()
+        nxt = row.get("next") or {}
+        if mr_state in ("merged", "closed") or nxt.get("step") == "done" or nxt.get("owner") == "done":
             why = f"MR is already {mr_state}" if mr_state in ("merged", "closed") else "workspace is already done"
             return {"ok": False, "error": f"{name}: {why}"}
         entry, _ = fullsend.set_member(path, name, key, True, wid=row.get("id") or "",
@@ -4549,7 +4726,7 @@ def oops(a, e):
     diag.event("dash_error", op=a[0], sub=a[1] if a[0] in ("task", "tree", "steward") else None, **diag.failure(e))
 
 
-def trees_payload(listings=None, listed_at=None, *, frame=None, board=None):
+def trees_payload(listings=None, listed_at=None, *, frame=None, board=None, drain_pane_events=True):
     """The Basement's sidebar: every worktree with its live agent and greenlight's state, the tmux panes' states, usage.
     listedAt: when its worktrees were listed, on this host's clock (listed_at: the stream's, taken before its listing), so the app
     never takes an older listing over a newer one that landed first."""
@@ -4560,7 +4737,8 @@ def trees_payload(listings=None, listed_at=None, *, frame=None, board=None):
     tmux_ok = add_resume(ts, [(w["path"], {"state": w["agent"]}) for w in ts], **shared)
     if board is not None and frame is not None:
         ug, hm = board["usage"], board.get("hostMetrics")
-        bp, rh, pe = basement_panes(frame.tmux[0]), repo_hosts(ts), pane_events()
+        bp = frame.pane_states if frame.pane_states is not None else basement_panes(frame.tmux[0])
+        rh, pe = repo_hosts(ts), (pane_events() if drain_pane_events else [])
         sf = {k: board[k] for k in ("ts", "scanned", "scan_error") if k in board}
     else:
         from concurrent.futures import ThreadPoolExecutor  # noqa: PLC0415
@@ -4569,7 +4747,7 @@ def trees_payload(listings=None, listed_at=None, *, frame=None, board=None):
             f_rh = pool.submit(repo_hosts, ts)
             f_ug = pool.submit(usage_now)
             f_hm = pool.submit(host_metrics_now)
-            sf, pe = scan_facts(), pane_events()
+            sf, pe = scan_facts(), (pane_events() if drain_pane_events else [])
             bp, rh = f_bp.result(), f_rh.result()
             ug, hm = f_ug.result(), f_hm.result()
     # listOk: the listing is complete (tmux and every ADE answered): a worktree or session it lacks may still be there

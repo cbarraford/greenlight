@@ -442,12 +442,15 @@ def _place_open_for_review(step, mr, owner, why, ck):
             return spot("review", "open-for-review", "author", "you", "Pick a milestone",
                         f"{subject} has no milestone, and no single release stands out. Pick the milestone it ships in.", why)
         return spot("review", "open-for-review", "author", "greenlight", "Set the milestone", f"{subject} has no milestone. Greenlight sets it on its next run.", why)
-    if owner == "me":
-        return spot("review", "open-for-review", "author", "you", "Take it out of draft?",
-                    f"Everything else on {ref} is green, but your goal says to keep it a draft. Mark it ready for review, or leave it.", why)
     st = ck["self_test"]
     note = "" if not st or st["fresh"] and st["ok"] else \
         f" Its last self-test {'failed' if st['fresh'] else 'is older than its head commit'} (`{st['cmd']}`)."
+    if owner == "me":
+        if "keep draft" in why:
+            return spot("review", "open-for-review", "author", "you", "Take it out of draft?",
+                        f"Everything else on {ref} is green, but your goal says to keep it a draft. Mark it ready for review, or leave it.", why)
+        return spot("review", "open-for-review", "author", "you", "Mark it ready",
+                    f"Everything else on {ref} is green. Mark it ready for review.{note}", why)
     return spot("review", "open-for-review", "author", "greenlight", "Mark it ready", f"{subject} is still a draft. Greenlight marks it ready on its next run.{note}", why)
 
 

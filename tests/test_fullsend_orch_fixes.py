@@ -116,6 +116,41 @@ def test_priority_blocked_does_not_starve_on_transient_or_completed_rereview(gl_
     }
     assert orchestrate._priority_blocked(r, card_blocked, gen, [], False)
 
+    # Publication audit unavailable / blocked waits must release priority even after steward_reviewed_sha == sha.
+    for pub_why in (
+        "Publication blocked · Scope audit failed",
+        "Publication audit unavailable · Retry after backoff",
+        "Publication audit unavailable · Restore access and retry the audit",
+    ):
+        card_pub = ws_state.blank("a") | {
+            "steward_reviewed_sha": "sha1",
+            "full_send_wait": {"state": "audit", "why": pub_why,
+                               "sha": "sha1", "step": "verified", "generation": gen},
+        }
+        assert orchestrate._priority_blocked(r, card_pub, gen, [], False), pub_why
+
+
+def test_rereview_dispatch_fix_respects_sibling_deferral_and_closed_verdict(gl_home, monkeypatch):
+    """A failed diff re-review on a deferred sibling must not dispatch a builder over its blocker; closed PRs never escalate."""
+    r_def = _row("a", 1, step="verified", owner="agent", _deferred="deferred: hunk conflict with sibling lead")
+    dispatched = []
+    monkeypatch.setattr(orchestrate, "dispatch", lambda *a, **kw: dispatched.append(a) or ("claude", ""))
+    res = orchestrate._rereview_dispatch_fix(r_def, "a", "abc123", "main", "contract failed", [])
+    assert res == ["left a: deferred: hunk conflict with sibling lead"]
+    assert dispatched == []
+
+    # _act_rereview handles closed=True cleanly without failing closed or pinging the user.
+    import audit
+    r_open = _row("b", 2, step="verified", owner="agent", path=str(gl_home / "b"))
+    monkeypatch.setattr(orchestrate, "local_gate_failure", lambda *a, **kw: None)
+    monkeypatch.setattr(audit, "merge_audit", lambda *a, **kw: {"ok": False, "failed": [], "closed": True})
+    pings = []
+    monkeypatch.setattr(greenlight, "ping", lambda *a, **kw: pings.append(a))
+    out = orchestrate._act_rereview(r_open, "b", {"sha": "abc123", "target": "main"})
+    assert out == ["left b: already merged or closed"]
+    assert not ws_state.load("b").get("rereview_hold")
+    assert pings == []
+
 
 # ---- Fix 2: conflict_radar merge deferral + sibling wakeup
 
@@ -134,38 +169,69 @@ def test_merging_pr_not_deferred_behind_earlier_stage_working_sibling():
     assert "id-ready-merge" in d
 
 
-def test_wake_deferred_siblings_on_merge_and_finished_turn(gl_home, monkeypatch):
-    lead = _merge_row("lead", 1, overlaps=[_hunk_overlap("sib-fs"), _hunk_overlap("sib-plain")])
-    sib_fs = _row("sib-fs", 2, step="no_conflicts", owner="agent", overlaps=[_hunk_overlap("lead")])
-    sib_plain = _row("sib-plain", 3, step="no_conflicts", owner="agent", overlaps=[_hunk_overlap("lead")])
-    unrelated = _row("unrelated", 4, step="no_conflicts", owner="agent")
-    fullsend.set_member(sib_fs["path"], sib_fs["name"], sib_fs["card"], True, wid=sib_fs["id"], branch=sib_fs["branch"])
+def test_wake_deferred_siblings_on_merge_and_finished_turn(gl_home, tmp_path, monkeypatch):
+    """Real microtick queue path: sibling wakes record 'sibling' (bounded by CHAIN_MAX) and _wake_after_microtick avoids ping-pong."""
+    import microtick
+    monkeypatch.setattr(microtick, "orchestrator_enabled", lambda: True)
+    p_lead = tmp_path / "lead"
+    p_fs = tmp_path / "sib-fs"
+    p_plain = tmp_path / "sib-plain"
+    p_unrel = tmp_path / "unrelated"
+    for d in (p_lead, p_fs, p_plain, p_unrel):
+        d.mkdir()
+        (d / ".git").mkdir()
 
-    woken_fs, woken_chain = [], []
-    monkeypatch.setattr(fullsend, "wake", lambda r, *a, **kw: woken_fs.append(r["name"]))
-    monkeypatch.setattr(orchestrate, "chain_step", lambda r, reason="step": woken_chain.append((r["name"], reason)))
+    lead = _merge_row("lead", 1, path=str(p_lead), overlaps=[_hunk_overlap("sib-fs"), _hunk_overlap("sib-plain")])
+    sib_fs = _row("sib-fs", 2, step="no_conflicts", owner="agent", path=str(p_fs), overlaps=[_hunk_overlap("lead")])
+    sib_plain = _row("sib-plain", 3, step="no_conflicts", owner="agent", path=str(p_plain), overlaps=[_hunk_overlap("lead")])
+    unrelated = _row("unrelated", 4, step="no_conflicts", owner="agent", path=str(p_unrel))
+    fullsend.set_member(sib_fs["path"], sib_fs["name"], sib_fs["card"], True, wid=sib_fs["id"], branch=sib_fs["branch"])
 
     woke = orchestrate._wake_deferred_siblings(lead, [lead, sib_fs, sib_plain, unrelated])
     assert woke == ["sib-fs", "sib-plain"]
-    assert woken_fs == ["sib-fs"]
-    assert woken_chain == [("sib-plain", "sibling")]
+    entries = {e["path"]: e for e in microtick.entries()}
+    assert "recheck" in entries[str(p_fs.resolve())]["reasons"]
+    assert "sibling" in entries[str(p_plain.resolve())]["reasons"]
+    assert "manual" not in entries[str(p_plain.resolve())]["reasons"]
 
-    # With only_waiting=True (turn finished without merge), only siblings marked waiting are woken.
-    woken_fs.clear()
-    woken_chain.clear()
-    c_fs = ws_state.load("sib-fs")
-    c_fs["full_send_wait"] = {"state": "sibling"}
-    ws_state.save(c_fs)
-    woke_waiting = orchestrate._wake_deferred_siblings(lead, [lead, sib_fs, sib_plain], only_waiting=True)
-    assert woke_waiting == ["sib-fs"]
-    assert woken_fs == ["sib-fs"] and woken_chain == []
+    # Non-fullsend "sibling" wakes are bounded by microtick.CHAIN_MAX.
+    for _ in range(microtick.CHAIN_MAX):
+        microtick.enqueue(str(p_plain), reason="sibling")
+    assert microtick.enqueue(str(p_plain), reason="sibling") is None
+
+    # Ping-pong guard: two waiting siblings B and C both overlapping working blocker A must NOT wake each other.
+    p_a = tmp_path / "blk-a"
+    p_b = tmp_path / "wait-b"
+    p_c = tmp_path / "wait-c"
+    for d in (p_a, p_b, p_c):
+        d.mkdir()
+        (d / ".git").mkdir()
+    a_blk = _row("blk-a", 10, step="verified", owner="working", at="4.1", path=str(p_a),
+                 overlaps=[_hunk_overlap("wait-b"), _hunk_overlap("wait-c")])
+    b_wait = _row("wait-b", 11, step="verified", owner="agent", at="4.1", path=str(p_b),
+                  _deferred="deferred: hunk conflict with sibling blk-a",
+                  overlaps=[_hunk_overlap("blk-a"), _hunk_overlap("wait-c")])
+    c_wait = _row("wait-c", 12, step="verified", owner="agent", at="4.1", path=str(p_c),
+                  overlaps=[_hunk_overlap("blk-a"), _hunk_overlap("wait-b")])
+    for sib in (b_wait, c_wait):
+        fullsend.set_member(sib["path"], sib["name"], sib["card"], True, wid=sib["id"], branch=sib["branch"])
+        card = ws_state.load(sib["card"])
+        card["full_send_wait"] = {"state": "sibling"}
+        ws_state.save(card)
+    assert orchestrate._wake_after_microtick(str(p_b), False, [b_wait], [a_blk, b_wait, c_wait], [], {}) == []
+
+    # Once blocker A moves to human-held (yielding priority), A's microtick wakes unblocked waiting sibling B.
+    a_held = _row("blk-a", 10, step="verified", owner="me", at="4.1", path=str(p_a),
+                  overlaps=[_hunk_overlap("wait-b")])
+    woke_unblocked = orchestrate._wake_after_microtick(str(p_a), False, [a_held], [a_held, b_wait], [], {})
+    assert woke_unblocked == ["wait-b"]
 
 
-# ---- Fix 3: re-review stop rule in lifecycles/greenlight.md
+# ---- Fix 3: re-review stop rule in .greenlight/lifecycle.md
 
 
 def test_greenlight_lifecycle_allows_third_rereview_on_distinct_new_findings():
-    text = (Path(__file__).resolve().parents[1] / "lifecycles" / "greenlight.md").read_text()
+    text = (Path(__file__).resolve().parents[1] / ".greenlight" / "lifecycle.md").read_text()
     assert "distinct new localized findings" in text
     assert "Never start a fourth" in text
 
@@ -196,11 +262,11 @@ def test_waiting_publish_suppresses_ahead_duplicate_when_agent_waiting_open(gl_h
 # ---- Fix 5: ready step with fresh verifier PASS verdict
 
 
-def test_ready_step_not_blocked_by_working_agent_when_fresh_verify_pass(gl_home):
+def test_ready_step_not_blocked_by_working_agent_when_fresh_verify_pass(gl_home, monkeypatch):
     r = _row("v", 1, step="ready", owner="greenlight",
-             agent={"state": "working", "type": "codex"},
+             agent={"state": "working", "type": "codex", "pane_key": "mc-1:%1", "created": 1_000_000},
              nxt={"cmd": ["gh", "pr", "ready", "1"]},
-             mrx={"sha": "head1", "verify": {"verdict": "pass", "sha": "head1", "stale": False}})
+             mrx={"sha": "head1", "verify": {"verdict": "pass", "sha": "head1", "stale": False, "ts": 2000}})
     fullsend.set_member(r["path"], r["name"], r["card"], True, wid=r["id"], branch=r["branch"])
 
     res, _ = orchestrate._before_nonagent(r, ws_state.blank("v"), r["next"], [])
@@ -209,16 +275,106 @@ def test_ready_step_not_blocked_by_working_agent_when_fresh_verify_pass(gl_home)
         acts = orchestrate.plan([r], {}, judge=False)
     assert acts[0]["do"] == "cmd" and acts[0]["cmd"] == ["gh", "pr", "ready", "1"]
 
-    # Stale or mismatched SHA verdict still waits for the working agent.
-    r_stale = _row("v", 1, step="ready", owner="greenlight",
-                   agent={"state": "working", "type": "codex"},
-                   nxt={"cmd": ["gh", "pr", "ready", "1"]},
-                   mrx={"sha": "head1", "verify": {"verdict": "pass", "sha": "oldsha", "stale": False}})
-    res_stale, _ = orchestrate._before_nonagent(r_stale, ws_state.blank("v"), r_stale["next"], [])
-    assert res_stale == {"do": "skip", "why": "Agent is still working"}
+    # Open question or unpublished local work is NOT bypassed by the ready pass exception.
+    greenlight.remember_ask(r["id"], "Need input")
+    res_q, _ = orchestrate._before_nonagent(r, ws_state.blank("v"), r["next"], None)
+    assert res_q and res_q["do"] == "skip"
+    greenlight._forget_ask(r)
+    with mock.patch.object(orchestrate, "_recover_local", return_value={"do": "dispatch", "why": "push"}):
+        res_loc, _ = orchestrate._before_nonagent(r, ws_state.blank("v"), r["next"], [])
+    assert res_loc == {"do": "skip", "why": "Agent is still working"}
 
-    # Merge step still waits for a working agent even with a pass verdict.
-    r_merge = _merge_row("v", 1, agent={"state": "working", "type": "codex"},
-                         mrx={"sha": "head1", "verify": {"verdict": "pass", "sha": "head1", "stale": False}})
+    # Stale, mismatched SHA, or earlier-session verdict still waits for the working agent.
+    for mutate_v in (
+        {"verdict": "pass", "sha": "oldsha", "stale": False, "ts": 2000},
+        {"verdict": "pass", "sha": "head1", "stale": False, "ts": 500},  # predates agent created=1_000_000 ms
+    ):
+        r_bad = _row("v", 1, step="ready", owner="greenlight",
+                     agent={"state": "working", "type": "codex", "pane_key": "mc-1:%1", "created": 1_000_000},
+                     nxt={"cmd": ["gh", "pr", "ready", "1"]},
+                     mrx={"sha": "head1", "verify": mutate_v})
+        res_bad, _ = orchestrate._before_nonagent(r_bad, ws_state.blank("v"), r_bad["next"], [])
+        assert res_bad == {"do": "skip", "why": "Agent is still working"}
+
+    # Merge step still waits for a working agent even with an in-session pass verdict.
+    r_merge = _merge_row("v", 1,
+                         agent={"state": "working", "type": "codex", "pane_key": "mc-1:%1", "created": 1_000_000},
+                         mrx={"sha": "head1", "verify": {"verdict": "pass", "sha": "head1", "stale": False, "ts": 2000}})
     res_merge, _ = orchestrate._before_nonagent(r_merge, ws_state.blank("v"), r_merge["next"], [])
     assert res_merge == {"do": "skip", "why": "Agent is still working"}
+
+    # End-to-end execution guard: guard_merge allows `gh pr ready` while the same verifier pane wraps up,
+    # while still blocking `gh pr merge` and blocking when screen shows waiting_for_user.
+    live_wt = {
+        "worktreeId": r["id"], "repoId": "repo-1", "branch": r["branch"], "comment": "",
+        "linkedPR": 1, "agents": [{"state": "working", "agentType": "codex", "paneKey": "mc-1:%1"}],
+    }
+    monkeypatch.setattr(orchestrate, "live_worktree", lambda peer, snapshot=None: live_wt)
+    monkeypatch.setattr(orchestrate, "current_mr_state", lambda peer: orchestrate.scanned_mr_state(peer))
+    monkeypatch.setattr(orchestrate, "_terminals_for", lambda peer: [{"handle": "%1"}])
+    monkeypatch.setattr(greenlight, "screen", lambda peer, terms: {"state": "working", "prob": 0.9, "idle_prompt": False})
+    monkeypatch.setattr(greenlight, "orca", lambda *a, **kw: {"worktrees": [live_wt]})
+    monkeypatch.setattr(fullsend, "relation", lambda peer: "synchronized")
+    cmd, err = orchestrate.guard_merge(r, ["gh", "pr", "ready", "1"], peers=[r])
+    assert err is None and cmd == ["gh", "pr", "ready", "1"]
+
+    # Waiting prompt, unreadable screen, or screen error on the same pane blocks ready (fail-closed).
+    monkeypatch.setattr(greenlight, "screen", lambda peer, terms: {"state": "waiting_for_user", "prob": 0.95, "idle_prompt": False})
+    _, err_wait = orchestrate.guard_merge(r, ["gh", "pr", "ready", "1"], peers=[r])
+    assert err_wait and "still working" in err_wait
+    monkeypatch.setattr(greenlight, "screen", lambda peer, terms: None)
+    _, err_none = orchestrate.guard_merge(r, ["gh", "pr", "ready", "1"], peers=[r])
+    assert err_none and "still working" in err_none
+    monkeypatch.setattr(greenlight, "screen", lambda peer, terms: (_ for _ in ()).throw(RuntimeError("tmux down")))
+    _, err_exc = orchestrate.guard_merge(r, ["gh", "pr", "ready", "1"], peers=[r])
+    assert err_exc and "still working" in err_exc
+
+    # Merge still blocks even while verifier is merely wrapping up.
+    monkeypatch.setattr(greenlight, "screen", lambda peer, terms: {"state": "working", "prob": 0.9, "idle_prompt": False})
+    _, err_m = orchestrate.guard_merge(r_merge, ["gh", "pr", "merge", "1", "--squash"], peers=[r_merge])
+    assert err_m and "still working" in err_m
+
+
+def test_busy_worktree_refusal_is_rejected_without_fallback_or_orphan_pending(gl_home, monkeypatch):
+    """ade_basement's busy-worktree RuntimeError is recognized by _launch_rejected (even on timeout/eof paths), stops fallback, and clears pending."""
+    err_msg = "agy is already working in /tmp/fix-ask-timeout-eof (%42): no second agent beside it"
+    assert orchestrate._launch_rejected(err_msg)
+
+    r = _row("w", 1, step="ci_green", owner="agent")
+    card = ws_state.load("w")
+    ws_state.save(card)
+    calls = []
+
+    def fake_launch(agent, wid, prompt, **kw):
+        calls.append(agent)
+        raise RuntimeError(err_msg)
+
+    monkeypatch.setattr(orchestrate, "_dispatch_candidates", lambda *a, **kw: ([("agy", "m1"), ("claude", "m2")], ""))
+    monkeypatch.setattr(orchestrate, "brief", lambda *a, **kw: "prompt")
+    monkeypatch.setattr(orchestrate, "launch", fake_launch)
+    agent, err = orchestrate.dispatch(r, card)
+    assert agent is None and err.startswith("rejected:") and "already working" in err
+    assert calls == ["agy"]  # did NOT fall back to claude
+
+    # _launch_and_record_dispatch clears pending immediately on this refusal.
+    s = orchestrate.sig(r)
+    live_idle = {"worktreeId": r["id"], "repoId": "repo-1", "branch": r["branch"], "comment": "", "linkedPR": 1, "agents": []}
+    monkeypatch.setattr(orchestrate, "live_worktree", lambda peer, snapshot=None: live_idle)
+    monkeypatch.setattr(orchestrate, "dispatch", lambda *a, **kw: (None, err))
+    monkeypatch.setattr(orchestrate, "log", lambda *a, **kw: None)
+    out = orchestrate._launch_and_record_dispatch(
+        r, "w", {"sig": s, "do": "dispatch"}, "w", "#1", card, None, "", {}, False, None, False, [], [r],
+    )
+    assert any("already working" in line for line in out)
+    assert not any(d.get("pending") for d in ws_state.load("w")["dispatches"])
+
+    # _rereview_dispatch_fix leaves quietly without failing closed when an agent is already working.
+    monkeypatch.setattr(orchestrate, "_rereview_live_ready", lambda *a, **kw: None)
+    monkeypatch.setattr(orchestrate, "launch_hold", lambda *a, **kw: None)
+    pings = []
+    monkeypatch.setattr(greenlight, "ping", lambda *a, **kw: pings.append(a))
+    rr_out = orchestrate._rereview_dispatch_fix(r, "w", "abc123", "main", "contract failed", [r])
+    assert rr_out == [f"left w: {err}"]
+    assert not ws_state.load("w").get("rereview_hold")
+    assert not any(d.get("pending") for d in ws_state.load("w")["dispatches"])
+    assert pings == []

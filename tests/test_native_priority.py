@@ -14,6 +14,7 @@ def test_native_ui_runs_on_hosted_xcode27():
     assert "tests/test_uitest.py" in job
     assert "tests/test_uitest_l1.py" in job
     assert "tests/test_uitest_palette.py" in job
+    assert "matrix.name" in job
     assert "NATIVE_UI: ${{ needs.macos-native-ui.result }}" in NATIVE
 
 

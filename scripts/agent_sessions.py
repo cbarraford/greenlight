@@ -239,32 +239,70 @@ def _prune_codex_cache(seen_keys: set[tuple[str, int, int]]) -> None:
                 _CODEX_HEAD_CACHE.pop(k, None)
 
 
+_CODEX_DAY_CACHE: dict[str, tuple[int, float, list[tuple[str, int, int, float]]]] = {}
+_CODEX_DAY_TTL = 60.0
+
+
+def _codex_day_entries(d: Path, is_today: bool, now: float) -> list[tuple[str, int, int, float]]:
+    """List (path, ino, size, mtime) for rollout JSONL files in one Codex day dir; quiescent past days (>24h) cache by dir mtime_ns with a 60s TTL."""
+    key = str(d)
+    cacheable = False
+    mtime_ns = 0
+    if not is_today:
+        try:
+            st_dir = d.stat()
+            mtime_ns = st_dir.st_mtime_ns
+            cacheable = (now - st_dir.st_mtime) > 86400
+        except OSError:
+            with _CACHE_LOCK:
+                _CODEX_DAY_CACHE.pop(key, None)
+            return []
+        if cacheable:
+            with _CACHE_LOCK:
+                hit = _CODEX_DAY_CACHE.get(key)
+            if hit is not None and hit[0] == mtime_ns and (now - hit[1]) < _CODEX_DAY_TTL:
+                return hit[2]
+    rows: list[tuple[str, int, int, float]] = []
+    try:
+        entries = list(os.scandir(d))
+    except OSError:
+        return []
+    for ent in entries:
+        if not (ent.name.startswith("rollout-") and ent.name.endswith(".jsonl") and ent.is_file()):
+            continue
+        try:
+            st = ent.stat()
+        except OSError:
+            continue
+        if st.st_size > 0:
+            rows.append((ent.path, st.st_ino, st.st_size, st.st_mtime))
+    if cacheable and all((now - r[3]) > 86400 for r in rows):
+        with _CACHE_LOCK:
+            if len(_CODEX_DAY_CACHE) >= 256:
+                _CODEX_DAY_CACHE.clear()
+            _CODEX_DAY_CACHE[key] = (mtime_ns, now, rows)
+    return rows
+
+
 def _codex_latest_sessions(paths: set[str], cutoff: float) -> dict[str, tuple[float, str, Path]]:
     """Each path's newest session over every login: (mtime, id, the login's directory)."""
     want = _path_alias_map(paths)
     best: dict[str, tuple[float, str, Path]] = {}
     seen_keys: set[tuple[str, int, int]] = set()
+    now = time.time()
+    today_parts = time.strftime("%Y/%m/%d").split("/")
     for home, d in [(h, d) for h in subscriptions.directories("codex") for d in _codex_day_dirs(h / "sessions", cutoff)]:
-        try:
-            entries = list(os.scandir(d))
-        except OSError:
-            continue
-        for ent in entries:
-            if not (ent.name.startswith("rollout-") and ent.name.endswith(".jsonl") and ent.is_file()):
+        is_today = list(d.parts[-3:]) == today_parts
+        for ent_path, ino, size, mtime in _codex_day_entries(d, is_today, now):
+            if mtime <= cutoff:
                 continue
-            try:
-                st = ent.stat()
-            except OSError:
-                continue
-            if st.st_mtime <= cutoff or st.st_size <= 0:
-                continue
-            seen_keys.add((ent.path, st.st_ino, st.st_size))
-            cwd, real_cwd, sid = _codex_rollout_head(Path(ent.path), st.st_ino, st.st_size)
+            seen_keys.add((ent_path, ino, size))
+            cwd, real_cwd, sid = _codex_rollout_head(Path(ent_path), ino, size)
             if not sid or not cwd:
                 continue
             orig = want.get(cwd) or (real_cwd and want.get(real_cwd))
-            if orig and (orig not in best or st.st_mtime > best[orig][0]):
-                best[orig] = (st.st_mtime, sid, home)
+            if orig and (orig not in best or mtime > best[orig][0]):
+                best[orig] = (mtime, sid, home)
     _prune_codex_cache(seen_keys)
     return best
 

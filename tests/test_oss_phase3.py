@@ -1,0 +1,222 @@
+"""Regression tests for Phase 3 OSS compatibility (self-hosted forges, URLs, shells, wt fallback, enterprise AI)."""
+
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS = ROOT / "scripts"
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
+
+
+def test_parse_remote_url_handles_ssh443_userinfo_ports_and_self_hosted():
+    import ade_common
+
+    at = "@"
+    assert ade_common.parse_remote_url(f"ssh://git{at}ssh.github.com:443/octo/repo.git") == ("github.com", "octo/repo")
+    assert ade_common.parse_remote_url(f"ssh://git{at}altssh.gitlab.com:443/acme/widgets.git") == ("gitlab.com", "acme/widgets")
+    assert ade_common.parse_remote_url(f"https://alice{at}github.com/octo/repo.git") == ("github.com", "octo/repo")
+    assert ade_common.parse_remote_url(f"alice{at}github.com:octo/repo.git") == ("github.com", "octo/repo")
+    assert ade_common.parse_remote_url("https://gitlab.corp.com:8443/team/sub/repo.git") == ("gitlab.corp.com", "team/sub/repo")
+    assert ade_common.project_id(f"ssh://git{at}ssh.github.com:443/octo/repo.git") == "git:github.com/octo/repo"
+
+
+def test_self_hosted_forge_map_works_across_greenlight_and_adopt(monkeypatch):
+    import json
+
+    import adopt
+    import cleanup
+    import greenlight
+
+    monkeypatch.setitem(greenlight.CONFIG, "forges", {"gitlab.corp.com": "gitlab", "github.corp.com": "github"})
+    monkeypatch.setattr(greenlight, "PROJECT_HOST", {})
+    assert greenlight.forge_for_host("gitlab.corp.com") == "gitlab"
+    assert greenlight.forge_for_host("github.corp.com") == "github"
+    assert greenlight.forge_project("git:gitlab.corp.com/team/app") == ("gitlab", "team/app")
+    assert greenlight.forge_project("git:github.corp.com/org/svc") == ("github", "org/svc")
+    assert greenlight.forge_host("team/app") == "gitlab.corp.com"
+    assert greenlight.forge_repo("org/svc") == "github.corp.com/org/svc"
+    assert adopt.project_of({"web_url": "https://gitlab.corp.com/team/sub/app/-/merge_requests/9"}) == "team/sub/app"
+
+    gl_cmds = []
+    monkeypatch.setattr(greenlight, "run", lambda argv, **kw: (gl_cmds.append(argv), "[]")[1])
+    greenlight.gl(f"projects/{greenlight.pid('team/app')}/merge_requests")
+    greenlight.gh_open_prs("org/svc")
+    assert gl_cmds[0][:4] == ["glab", "api", "--hostname", "gitlab.corp.com"]
+    assert gl_cmds[1][:5] == ["gh", "pr", "list", "-R", "github.corp.com/org/svc"]
+
+    # cleanup.Repo propagates --hostname / host-qualified -R for self-hosted forges
+    cl_cmds = []
+    monkeypatch.setattr(cleanup, "run", lambda argv, **kw: (cl_cmds.append(argv), subprocess.CompletedProcess(argv, 0, "[]", ""))[1])
+    r_gl = cleanup.Repo.__new__(cleanup.Repo)
+    r_gl.host, r_gl.project, r_gl._forge, r_gl._gh_me = "gitlab.corp.com", "team/app", "gitlab", None
+    r_gl.mrs("feat")
+    assert cl_cmds[-1][:4] == ["glab", "api", "--hostname", "gitlab.corp.com"]
+
+    r_gh = cleanup.Repo.__new__(cleanup.Repo)
+    r_gh.host, r_gh.project, r_gh._forge, r_gh._gh_me = "github.corp.com", "org/svc", "github", None
+    r_gh.mrs("feat")
+    assert cl_cmds[-1][:5] == ["gh", "pr", "list", "-R", "github.corp.com/org/svc"]
+    monkeypatch.setattr(cleanup, "run", lambda argv, **kw: (cl_cmds.append(argv), subprocess.CompletedProcess(argv, 0, json.dumps({"data": {}}), ""))[1])
+    r_gh._gh_graphql("query{}")
+    assert cl_cmds[-1][:4] == ["gh", "api", "--hostname", "github.corp.com"]
+
+    # audit.forge_refs propagates --hostname / host-qualified -R for self-hosted GitHub & GitLab
+    import audit
+
+    ref_cmds = []
+
+    def fake_audit_run(argv, **kw):
+        ref_cmds.append(argv)
+        if argv[:2] == ["gh", "api"]:
+            return json.dumps({"data": {"repository": {"pullRequest": {
+                "state": "OPEN", "headRefOid": "sha1234", "baseRefName": "main",
+                "mergeCommit": None, "baseRef": {"target": {"oid": "base123"}},
+            }}}})
+        if argv[:3] == ["glab", "mr", "view"]:
+            return json.dumps({"state": "opened", "sha": "glsha", "target_branch": "main"})
+        return json.dumps({"commit": {"id": "glbase"}})
+
+    monkeypatch.setattr(audit, "_run", fake_audit_run)
+    assert audit.forge_refs("org/svc", 7, "github") == ("sha1234", "main", "base123")
+    assert ref_cmds[-1][:4] == ["gh", "api", "--hostname", "github.corp.com"]
+    assert audit.forge_refs("team/app", 9, "gitlab") == ("glsha", "main", "glbase")
+    assert ref_cmds[-2][:5] == ["glab", "mr", "view", "9", "-R"] and ref_cmds[-2][5] == "gitlab.corp.com/team/app"
+    assert ref_cmds[-1][:4] == ["glab", "api", "--hostname", "gitlab.corp.com"]
+
+    # audit.checked_merge accepts host-qualified -R from _check_merge on self-hosted forges
+    merged_cmds = []
+    monkeypatch.setattr(audit, "forge_refs", lambda proj, iid, forge: ("sha1234", "main", "base123"))
+    monkeypatch.setattr(audit, "check_merge_drift", lambda *a, **k: None)
+    monkeypatch.setattr(greenlight, "run", lambda argv, **kw: (merged_cmds.append(argv), "ok")[1])
+    rc = audit.checked_merge("github", "org/svc", 7, "main", "sha1234", "base123",
+                             ["gh", "pr", "merge", "7", "-R", "github.corp.com/org/svc", "--merge"])
+    assert rc == 0
+    assert merged_cmds[-1][:6] == ["gh", "pr", "merge", "7", "-R", "github.corp.com/org/svc"]
+
+    # forge_host resolves from repo_main when PROJECT_HOST wasn't pre-populated in this process
+    greenlight.PROJECT_HOST.clear()
+    monkeypatch.setattr(greenlight, "repo_main", lambda p: "/fake/repo" if p == "org/svc" else None)
+    monkeypatch.setattr(greenlight.ade_common, "_primary_remote_url", lambda p: "https://github.corp.com/org/svc.git")
+    assert greenlight.forge_host("org/svc") == "github.corp.com"
+
+
+def test_worktrunk_falls_back_to_plain_git_worktree_when_wt_missing(tmp_path, monkeypatch):
+    import worktrunk
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "t"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@t"], check=True)
+    (repo / "a.txt").write_text("hi\n")
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "init"], check=True)
+
+    monkeypatch.setenv("GREENLIGHT_WORKTREES", str(tmp_path / "wts"))
+    monkeypatch.delenv("WORKTRUNK_BIN", raising=False)
+    monkeypatch.setattr(worktrunk, "binary_path", lambda: "wt")
+    real_run = subprocess.run
+
+    def fake_run(argv, *a, **k):
+        if argv and argv[0] == "wt":
+            raise FileNotFoundError("wt")
+        return real_run(argv, *a, **k)
+
+    monkeypatch.setattr(worktrunk.subprocess, "run", fake_run)
+    dest = worktrunk.create(str(repo), "feat/plain-git", "main")
+    assert Path(dest).is_dir() and (Path(dest) / "a.txt").read_text() == "hi\n"
+    worktrunk.remove(str(repo), dest, force=True)
+    assert not Path(dest).exists()
+
+    dest2 = worktrunk.attach(str(repo), "feat/plain-git")
+    assert Path(dest2).is_dir()
+    worktrunk.remove(str(repo), dest2, force=True)
+
+    # "." resolves to the repo directory's name rather than ""
+    monkeypatch.chdir(repo)
+    assert Path(worktrunk._git_wt_dest(".", "feat/dot")).parent.name == repo.name
+
+
+def test_enterprise_ai_env_vars_and_review_controls(tmp_path, monkeypatch):
+    import json
+
+    monkeypatch.setenv("GREENLIGHT_HOME", str(tmp_path))
+    import ade_basement
+    import decide
+    import fullsend
+    import greenlight
+    import harness
+    import rewrite_review
+    import usage
+
+    monkeypatch.setattr(decide, "HOME", tmp_path)
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://gateway.corp.internal/anthropic/")
+    assert decide.conf()["anthropic_url"] == "https://gateway.corp.internal/anthropic/v1/messages"
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://gateway.corp.internal/v1")
+    assert decide.conf()["anthropic_url"] == "https://gateway.corp.internal/v1/messages"
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://gateway.corp.internal/v1/messages")
+    assert decide.conf()["anthropic_url"] == "https://gateway.corp.internal/v1/messages"
+
+    for v in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN",
+              "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"):
+        monkeypatch.delenv(v, raising=False)
+    monkeypatch.setenv("CLAUDE_CODE_USE_BEDROCK", "0")
+    assert harness.claude_enterprise_auth() is False
+    monkeypatch.setenv("CLAUDE_CODE_USE_BEDROCK", "false")
+    assert harness.claude_enterprise_auth() is False
+
+    monkeypatch.setenv("CLAUDE_CODE_USE_BEDROCK", "1")
+    monkeypatch.setattr(harness, "installed", lambda name: True)
+    assert harness.unavailable("claude") is None
+    with pytest.raises(usage.Unavailable, match="billed per use"):
+        usage.claude(root=tmp_path / "empty-claude")
+
+    monkeypatch.delenv("CLAUDE_CODE_USE_BEDROCK", raising=False)
+    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "corp-token")
+    assert harness.unavailable("claude") is None
+    with pytest.raises(usage.Unavailable, match="billed per use"):
+        usage.claude(root=tmp_path / "empty-claude")
+
+    # Real config.json path (no mocking fullsend.conf)
+    monkeypatch.setattr(fullsend, "STATE", tmp_path)
+    (tmp_path / "config.json").write_text(json.dumps({"full_send": {"allow_same_harness_review": True}}))
+    monkeypatch.setattr(fullsend, "is_member", lambda row: True)
+    monkeypatch.setattr(fullsend, "route", lambda: ("claude", "claude-opus-5-5", "high"))
+    assert fullsend.verifier_candidates({}, [("claude", "claude-opus-5-5", None)]) == [("claude", "claude-opus-5-5", None)]
+
+    # rewrite_review handles allow_same_harness_review fallback and non-dict full_send safely
+    monkeypatch.setattr(rewrite_review, "_binding", lambda r, h, t: {"builder": "claude", "repo": "r", "head": h, "target": t, "key": "k"})
+    monkeypatch.setattr(rewrite_review, "_prompt", lambda p, b: "check")
+    monkeypatch.setattr(rewrite_review, "_file", lambda b: tmp_path / "receipt.json")
+    monkeypatch.setattr(rewrite_review, "_key", lambda create=False: b"secret")
+    asks = []
+
+    def fake_ask(prompt, **kw):
+        asks.append(kw.get("exclude"))
+        if kw.get("exclude"):
+            return ""
+        kw["timing"]["harness"] = "claude"
+        return json.dumps({"approve": True, "findings": ""})
+
+    monkeypatch.setattr(rewrite_review.harness, "ask", fake_ask)
+    monkeypatch.setitem(greenlight.CONFIG, "full_send", {"allow_same_harness_review": True})
+    assert rewrite_review.review({"path": str(tmp_path)}, "abc", "main") is True
+    assert asks == [("claude",), None]
+    monkeypatch.setitem(greenlight.CONFIG, "full_send", "not-a-dict")
+    assert rewrite_review.review({"path": str(tmp_path)}, "abc", "main") is None
+
+    # Non-POSIX shell spawn passes ["/bin/sh", "-c", ...] directly to tmux so fish/nu never parses POSIX quoting
+    tmux_calls = []
+    monkeypatch.setenv("SHELL", "/usr/local/bin/fish")
+    monkeypatch.setattr(ade_basement, "tmux", lambda *a, **k: tmux_calls.append(a))
+    wt_dir = tmp_path / "it's-a-wt"
+    wt_dir.mkdir()
+    ade_basement._spawn("mc-fish", str(wt_dir), "claude", ["claude", "--print"], respawn=True)
+    assert "/bin/sh" in tmux_calls[-1] and "-c" in tmux_calls[-1]
+    sh_idx = tmux_calls[-1].index("/bin/sh")
+    assert tmux_calls[-1][sh_idx + 1] == "-c"
+    assert "/bin/sh -lc" in tmux_calls[-1][sh_idx + 2]

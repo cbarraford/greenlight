@@ -9,22 +9,43 @@ final class PaletteModel: ObservableObject {
         didSet { handleQueryChange() }
     }
     @Published var scope: PaletteScope = .all {
-        didSet { if !suppressRecompute { recompute() } }
+        didSet {
+            if !suppressRecompute {
+                selectedIndex = 0
+                prepareTranscriptForTransition()
+                recompute()
+                triggerTranscriptSearch()
+            }
+        }
     }
     @Published var actionsMode: Bool = false {
-        didSet { if !suppressRecompute { recompute() } }
+        didSet {
+            if !suppressRecompute {
+                selectedIndex = 0
+                prepareTranscriptForTransition()
+                if actionsMode { transcriptSearching = false }
+                recompute()
+                triggerTranscriptSearch()
+            }
+        }
     }
     @Published var selectedIndex: Int = 0
     @Published var ranked: [PaletteRankedItem] = []
     @Published var showPreview: Bool = true
     @Published var focusTick: Int = 0
+    @Published var transcriptSearching: Bool = false
+    @Published var transcriptPending: Int = 0
 
     var allItems: [PaletteItem] = [] {
+        didSet { if !suppressRecompute { recompute() } }
+    }
+    var transcriptItems: [PaletteItem] = [] {
         didSet { if !suppressRecompute { recompute() } }
     }
 
     var onExecute: ((PaletteActionTarget) -> Void)?
     var onClose: (() -> Void)?
+    var onTranscriptSearch: ((_ query: String, _ scope: PaletteScope) -> Void)?
 
     private var suppressQuerySideEffect = false
     private var suppressRecompute = false
@@ -35,6 +56,9 @@ final class PaletteModel: ObservableObject {
         suppressRecompute = true
         suppressQuerySideEffect = true
         self.allItems = items
+        self.transcriptItems = []
+        self.transcriptSearching = false
+        self.transcriptPending = 0
         self.showPreview = showPreview
         self.query = ""
         self.scope = .all
@@ -60,7 +84,7 @@ final class PaletteModel: ObservableObject {
     }
 
     var canRunDWIM: Bool {
-        ranked.isEmpty && !trimmedQuery.isEmpty && !actionsMode
+        ranked.isEmpty && !trimmedQuery.isEmpty && !actionsMode && scope != .transcript
     }
 
     func moveSelection(_ delta: Int) {
@@ -163,6 +187,33 @@ final class PaletteModel: ObservableObject {
         return false
     }
 
+    /// Clears stale transcript hits before `recompute()` so a previous query's hits never linger or promote as Top Hit.
+    private func prepareTranscriptForTransition() {
+        if !transcriptItems.isEmpty {
+            suppressRecompute = true
+            transcriptItems = []
+            suppressRecompute = false
+        }
+        transcriptPending = 0
+    }
+
+    private func triggerTranscriptSearch() {
+        guard !actionsMode else {
+            onTranscriptSearch?("", .action)
+            return
+        }
+        let q = trimmedQuery
+        if scope == .transcript {
+            onTranscriptSearch?(q, .transcript)
+        } else if scope == .all && q.count >= 2 {
+            onTranscriptSearch?(q, .all)
+        } else {
+            transcriptSearching = false
+            transcriptPending = 0
+            onTranscriptSearch?("", scope)
+        }
+    }
+
     private func handleQueryChange() {
         if suppressQuerySideEffect { return }
         if !actionsMode, query.hasPrefix(">") {
@@ -172,7 +223,10 @@ final class PaletteModel: ObservableObject {
             actionsMode = true
             return
         }
+        selectedIndex = 0
+        prepareTranscriptForTransition()
         recompute()
+        triggerTranscriptSearch()
     }
 
     func recompute() {
@@ -181,6 +235,22 @@ final class PaletteModel: ObservableObject {
         let lowered = raw.lowercased()
         let compact = lowered.filter { !$0.isWhitespace }
         let words = lowered.split(whereSeparator: \.isWhitespace).map(String.init)
+
+        // Pure Transcripts scope renders async FTS5 hits (or recent sessions when query is empty).
+        if !actionsMode && scope == .transcript {
+            let entries = transcriptItems.enumerated().map { idx, item in
+                PaletteRankedItem(
+                    item: item,
+                    score: item.recency,
+                    hitIndices: [],
+                    viaField: item.subtitle.isEmpty ? nil : item.subtitle,
+                    isTopHit: idx == 0 && !compact.isEmpty
+                )
+            }
+            ranked = Array(entries.prefix(60))
+            selectedIndex = ranked.isEmpty ? 0 : min(selectedIndex, ranked.count - 1)
+            return
+        }
 
         let candidates: [PaletteItem]
         if actionsMode {
@@ -238,10 +308,18 @@ final class PaletteModel: ObservableObject {
                 if a.score != b.score { return a.score > b.score }
                 return a.item.title.localizedCaseInsensitiveCompare(b.item.title) == .orderedAscending
             }
+            let trRanked: [PaletteRankedItem] = (!actionsMode && scope == .all)
+                ? transcriptItems.map { item in
+                    PaletteRankedItem(item: item, score: item.recency, hitIndices: [], viaField: item.subtitle.isEmpty ? nil : item.subtitle, isTopHit: false)
+                }
+                : []
             if let first = scored.first {
                 let rest = Array(scored.dropFirst())
                 let top = PaletteRankedItem(item: first.item, score: first.score, hitIndices: first.hitIndices, viaField: first.viaField, isTopHit: true)
-                ordered = [top] + groupSorted(rest)
+                ordered = [top] + groupSorted(rest + trRanked)
+            } else if let firstTr = trRanked.first {
+                let top = PaletteRankedItem(item: firstTr.item, score: firstTr.score, hitIndices: [], viaField: firstTr.viaField, isTopHit: true)
+                ordered = [top] + Array(trRanked.dropFirst())
             } else {
                 ordered = []
             }
@@ -402,7 +480,9 @@ struct CommandPaletteView: View {
                     .accessibilityHidden(true)
             }
             TextField(
-                model.actionsMode ? "Run an action across Greenlight" : "Jump to a workspace, terminal, host or action…",
+                model.actionsMode
+                    ? "Run an action across Greenlight"
+                    : (model.scope == .transcript ? "Search agent transcripts…" : "Jump to a workspace, terminal, transcript, host or action…"),
                 text: $model.query
             )
             .textFieldStyle(.plain)
@@ -415,9 +495,18 @@ struct CommandPaletteView: View {
                 Text("⌫ back to Jump")
                     .font(ds(DS.TypeRole.caption))
                     .foregroundColor(dim)
+            } else if model.transcriptSearching && (model.scope == .transcript || model.ranked.isEmpty) {
+                Text("Searching…")
+                    .font(ds(DS.TypeRole.caption))
+                    .foregroundColor(dim)
             } else if !model.trimmedQuery.isEmpty {
-                Text("\(model.ranked.count) match\(model.ranked.count == 1 ? "" : "es")")
+                let idxSuffix = model.transcriptPending > 0 && model.scope == .transcript ? " · indexing" : ""
+                Text("\(model.ranked.count) match\(model.ranked.count == 1 ? "" : "es")\(idxSuffix)")
                     .font(ds(DS.TypeRole.caption).monospacedDigit())
+                    .foregroundColor(dim)
+            } else if model.scope == .transcript && model.transcriptPending > 0 {
+                Text("Indexing…")
+                    .font(ds(DS.TypeRole.caption))
                     .foregroundColor(dim)
             }
             if !model.query.isEmpty {
@@ -465,37 +554,41 @@ struct CommandPaletteView: View {
     // MARK: Results list
 
     private var resultsPane: some View {
-        ScrollViewReader { proxy in
+        let _ = look.look
+        return ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: DS.Space.s2) {
+                VStack(alignment: .leading, spacing: DS.Space.s2) {
                     if model.ranked.isEmpty {
                         emptyState
                     } else {
                         let counts = groupCounts()
                         ForEach(Array(model.ranked.enumerated()), id: \.element.id) { idx, entry in
-                            if let header = sectionHeader(at: idx, counts: counts) {
-                                HStack(spacing: DS.Space.s8) {
-                                    Text(header.title)
-                                        .font(ds(DS.TypeRole.label))
-                                        .foregroundColor(dim)
-                                    Spacer(minLength: 0)
-                                    if let c = header.count {
-                                        Text("\(c)")
-                                            .font(ds(DS.TypeRole.caption).monospacedDigit())
-                                            .foregroundColor(faint)
+                            VStack(alignment: .leading, spacing: 0) {
+                                if let header = sectionHeader(at: idx, counts: counts) {
+                                    HStack(spacing: DS.Space.s8) {
+                                        Text(header.title)
+                                            .font(ds(DS.TypeRole.label))
+                                            .foregroundColor(dim)
+                                        Spacer(minLength: 0)
+                                        if let c = header.count {
+                                            Text("\(c)")
+                                                .font(ds(DS.TypeRole.caption).monospacedDigit())
+                                                .foregroundColor(faint)
+                                        }
                                     }
+                                    .padding(.horizontal, DS.Space.s12)
+                                    .padding(.top, idx == 0 ? DS.Space.s4 : DS.Space.s8)
+                                    .padding(.bottom, DS.Space.s2)
                                 }
-                                .padding(.horizontal, DS.Space.s12)
-                                .padding(.top, idx == 0 ? DS.Space.s4 : DS.Space.s8)
-                                .padding(.bottom, DS.Space.s2)
+                                if entry.isTopHit {
+                                    topHitRow(entry, index: idx)
+                                        .id("top:\(entry.id)")
+                                } else {
+                                    resultRow(entry, index: idx)
+                                        .id("row:\(entry.id)")
+                                }
                             }
-                            if entry.isTopHit {
-                                topHitRow(entry, index: idx)
-                                    .id(entry.id)
-                            } else {
-                                resultRow(entry, index: idx)
-                                    .id(entry.id)
-                            }
+                            .id(entry.id)
                         }
                     }
                 }
@@ -539,15 +632,17 @@ struct CommandPaletteView: View {
                     .truncationMode(.tail)
                 let subText = entry.viaField ?? [entry.item.kind.kindLabel.lowercased(), entry.item.subtitle].filter { !$0.isEmpty }.joined(separator: " · ")
                 if !subText.isEmpty {
-                    Text(subText)
-                        .font(ds(DS.TypeRole.label))
-                        .foregroundColor(dim)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
+                    subtitleText(subText, isTranscript: entry.item.kind == .transcript)
                 }
                 Spacer(minLength: DS.Space.s4)
                 if let label = entry.item.statusLabel, let tone = entry.item.statusTone {
                     statusPill(label: label, tone: tone)
+                }
+                if entry.item.kind == .transcript && !entry.item.sideNote.isEmpty {
+                    Text(entry.item.sideNote)
+                        .font(ds(DS.TypeRole.caption))
+                        .foregroundColor(faint)
+                        .lineLimit(1)
                 }
             }
             HStack(spacing: DS.Space.s8) {
@@ -597,11 +692,7 @@ struct CommandPaletteView: View {
                 .truncationMode(.tail)
             let subText = entry.viaField ?? entry.item.subtitle
             if !subText.isEmpty {
-                Text(subText)
-                    .font(ds(DS.TypeRole.label))
-                    .foregroundColor(dim)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
+                subtitleText(subText, isTranscript: entry.item.kind == .transcript)
             }
             Spacer(minLength: DS.Space.s4)
             if showPill, let label = entry.item.statusLabel, let tone = entry.item.statusTone {
@@ -668,46 +759,90 @@ struct CommandPaletteView: View {
         return out
     }
 
+    private func subtitleText(_ text: String, isTranscript: Bool) -> some View {
+        let content = (isTranscript && !model.trimmedQuery.isEmpty)
+            ? Text(highlightedSnippet(text, query: model.trimmedQuery, boldRole: DS.TypeRole.label))
+            : Text(text)
+        return content
+            .font(ds(DS.TypeRole.label))
+            .foregroundColor(dim)
+            .lineLimit(1)
+            .truncationMode(.tail)
+    }
+
+    private func highlightedSnippet(_ text: String, query: String, boldRole: DSType) -> AttributedString {
+        var out = AttributedString(text)
+        let terms = query.lowercased()
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { $0.count >= 2 }
+        guard !terms.isEmpty else { return out }
+        for term in terms {
+            var searchRange = out.startIndex..<out.endIndex
+            while let r = out[searchRange].range(of: term, options: [.caseInsensitive, .diacriticInsensitive]) {
+                out[r].font = ds(boldRole).weight(.semibold)
+                out[r].foregroundColor = fg
+                searchRange = r.upperBound..<out.endIndex
+            }
+        }
+        return out
+    }
+
     private var emptyState: some View {
         VStack(alignment: .leading, spacing: DS.Space.s8) {
-            Text(model.trimmedQuery.isEmpty ? "Nothing here yet." : "No matches for \"\(model.trimmedQuery)\"")
-                .font(ds(DS.TypeRole.strong))
-                .foregroundColor(fg)
-            if model.actionsMode {
-                Text("Press ⌫ to return to Jump.")
-                    .font(ds(DS.TypeRole.label))
-                    .foregroundColor(dim)
-            } else if model.canRunDWIM {
-                Text("Press ↵ to run with Greenlight or ask \(look.name) (e.g. \"park the red ones\", \"hold #42\").")
-                    .font(ds(DS.TypeRole.label))
-                    .foregroundColor(dim)
-                    .fixedSize(horizontal: false, vertical: true)
-                Button {
-                    model.execute(.dwim(text: model.trimmedQuery))
-                } label: {
-                    HStack(spacing: DS.Space.s4) {
-                        Image(ds: "sparkles", size: iconSize(DS.TypeRole.label.size))
-                            .accessibilityHidden(true)
-                        Text("Run \"\(model.trimmedQuery)\"")
-                            .font(ds(DS.TypeRole.label))
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                        kbdChip("↵")
-                    }
+            if model.scope == .transcript && model.transcriptSearching {
+                Text(model.trimmedQuery.isEmpty ? "Loading recent transcripts…" : "Searching transcripts for \"\(model.trimmedQuery)\"…")
+                    .font(ds(DS.TypeRole.strong))
                     .foregroundColor(fg)
-                    .padding(.horizontal, DS.Space.s12)
-                    .frame(height: DS.Layout.controlHeightMd)
-                    .background(RoundedRectangle(cornerRadius: DS.Radius.sm).fill(hoverBg))
-                }
-                .buttonStyle(.plain)
-            } else if model.scope != .all {
-                Text("Press ⇥ to widen the scope to All.")
+                Text("Scanning agent sessions across Claude, Codex, Antigravity, OpenCode, Gemini and Pi.")
+                    .font(ds(DS.TypeRole.label))
+                    .foregroundColor(dim)
+            } else if model.scope == .transcript {
+                Text(model.trimmedQuery.isEmpty ? "No recent transcripts yet." : "No transcript matches for \"\(model.trimmedQuery)\"")
+                    .font(ds(DS.TypeRole.strong))
+                    .foregroundColor(fg)
+                Text(model.trimmedQuery.isEmpty ? "Type a phrase to search across agent transcripts, or press ⇥ to change scope." : "Try fewer words, or press ⇥ to search across All.")
                     .font(ds(DS.TypeRole.label))
                     .foregroundColor(dim)
             } else {
-                Text("Type > for actions.")
-                    .font(ds(DS.TypeRole.label))
-                    .foregroundColor(dim)
+                Text(model.trimmedQuery.isEmpty ? "Nothing here yet." : "No matches for \"\(model.trimmedQuery)\"")
+                    .font(ds(DS.TypeRole.strong))
+                    .foregroundColor(fg)
+                if model.actionsMode {
+                    Text("Press ⌫ to return to Jump.")
+                        .font(ds(DS.TypeRole.label))
+                        .foregroundColor(dim)
+                } else if model.canRunDWIM {
+                    Text("Press ↵ to run with Greenlight or ask \(look.name) (e.g. \"park the red ones\", \"hold #42\").")
+                        .font(ds(DS.TypeRole.label))
+                        .foregroundColor(dim)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button {
+                        model.execute(.dwim(text: model.trimmedQuery))
+                    } label: {
+                        HStack(spacing: DS.Space.s4) {
+                            Image(ds: "sparkles", size: iconSize(DS.TypeRole.label.size))
+                                .accessibilityHidden(true)
+                            Text("Run \"\(model.trimmedQuery)\"")
+                                .font(ds(DS.TypeRole.label))
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                            kbdChip("↵")
+                        }
+                        .foregroundColor(fg)
+                        .padding(.horizontal, DS.Space.s12)
+                        .frame(height: DS.Layout.controlHeightMd)
+                        .background(RoundedRectangle(cornerRadius: DS.Radius.sm).fill(hoverBg))
+                    }
+                    .buttonStyle(.plain)
+                } else if model.scope != .all {
+                    Text("Press ⇥ to widen the scope to All.")
+                        .font(ds(DS.TypeRole.label))
+                        .foregroundColor(dim)
+                } else {
+                    Text("Type > for actions.")
+                        .font(ds(DS.TypeRole.label))
+                        .foregroundColor(dim)
+                }
             }
         }
         .padding(DS.Space.s16)
@@ -757,6 +892,11 @@ struct CommandPaletteView: View {
                                     .padding(DS.Space.s8)
                                     .background(RoundedRectangle(cornerRadius: DS.Radius.sm).fill(sunkenBg))
                                     .fixedSize(horizontal: false, vertical: true)
+                            } else if item.kind == .transcript && !model.trimmedQuery.isEmpty {
+                                Text(highlightedSnippet(item.previewText, query: model.trimmedQuery, boldRole: DS.TypeRole.bodyCopy))
+                                    .font(ds(DS.TypeRole.bodyCopy))
+                                    .foregroundColor(dim)
+                                    .fixedSize(horizontal: false, vertical: true)
                             } else {
                                 Text(item.previewText)
                                     .font(ds(DS.TypeRole.bodyCopy))
@@ -787,6 +927,26 @@ struct CommandPaletteView: View {
                     .font(ds(DS.TypeRole.caption))
                     .foregroundColor(faint)
                 Spacer(minLength: 0)
+            } else if let sel = model.selectedItem?.item, sel.kind == .transcript {
+                let primaryHint: String = {
+                    switch sel.target {
+                    case .resumeSession: return "Resume session"
+                    case .openCenterPage: return "Open in Center"
+                    case let .copyText(_, label): return "Copy \(label)"
+                    default: return "Jump"
+                    }
+                }()
+                hintPair("↵", primaryHint)
+                if let res = sel.resumeTarget, res != sel.target {
+                    hintPair("⌘↵", "Resume session")
+                }
+                if case .openWorkspace = sel.target {
+                    hintPair("⌥↵", "Split right")
+                }
+                Spacer(minLength: 0)
+                Text("Esc clears · Esc again closes")
+                    .font(ds(DS.TypeRole.caption))
+                    .foregroundColor(faint)
             } else if !model.trimmedQuery.isEmpty {
                 hintPair("↵", model.canRunDWIM ? "Run with Greenlight" : "Jump")
                 if !model.canRunDWIM {

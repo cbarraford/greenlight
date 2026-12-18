@@ -57,7 +57,7 @@ HASH = re.compile(r"[0-9a-f]{10}")
 KEYS = {"kind", "comp", "v", "run", "tool", "sub", "sub_h", "err", "msg_class", "op", "name", "gate", "verdict", "provider",
         "harness", "model", "status", "engine", "did", "reason", "cmd", "page", "to", "forge", "ade", "step", "owner",
         "state", "on", "verb", "host_kind", "macos", "phase", "ping_kind", "role", "check", "outcome", "draw", "by", "card",
-        "source", "tier", "runner", "guard", "result", "why", "via", "last", "last2", "last3", "turn_kind", "changed", "delivery"}
+        "source", "tier", "runner", "guard", "result", "why", "via", "last", "last2", "last3", "turn_kind", "changed", "delivery", "version"}
 # Built-in lifecycle / orchestrator step tokens allowed verbatim under `step`; custom stage names go hashed in `step_h`.
 STEPS = frozenset({"mr_open", "ci_green", "no_conflicts", "verified", "review_bot", "milestone", "ready", "threads",
                    "approved", "merge", "plan", "parked", "automation", "goal", "freeform", "review", "done", "error",
@@ -570,13 +570,33 @@ def doctor(quick=False):
             add(f"{tool}_auth", p.returncode == 0, rc=p.returncode, msg_class=cls)
         except (OSError, subprocess.SubprocessError) as e:
             add(f"{tool}_auth", False, **{k: v for k, v in failure(e).items() if k != "ok"})
-    try:
-        agents = json.loads((home() / "config.json").read_text()).get("agents") or ["claude"]
-    except (OSError, ValueError, AttributeError):
-        agents = ["claude"]
-    for a in agents if isinstance(agents, list) else []:
-        if a in _AGENT_CLIS:
-            add(f"agent_{a}", _cli(a))
+    add("python", sys.version_info >= (3, 12), version=f"{sys.version_info.major}.{sys.version_info.minor}")
+    cfg_path = home() / "config.json"
+    cfg_raw: dict[str, Any] = {}
+    if cfg_path.exists():
+        try:
+            parsed = json.loads(cfg_path.read_text())
+            if isinstance(parsed, dict):
+                cfg_raw = parsed
+                add("config_json", True)
+            else:
+                add("config_json", False, state="invalid")
+        except (OSError, ValueError):
+            add("config_json", False, state="invalid")
+    agents = cfg_raw.get("agents")
+    if isinstance(agents, list) and agents:
+        for a in agents:
+            if a in _AGENT_CLIS:
+                add(f"agent_{a}", _cli(a))
+    else:
+        found = [a for a in _AGENT_CLIS if _cli(a)]
+        add("agent_cli", bool(found), n=len(found))
+    s1 = cfg_raw.get("system_one")
+    s1_prov = s1 if isinstance(s1, str) else s1.get("provider", "local") if isinstance(s1, dict) else "local"
+    aud_raw = cfg_raw.get("audit")
+    aud = aud_raw if isinstance(aud_raw, dict) else {}
+    if s1_prov == "local" and aud.get("require_model", True):
+        add("system_one", None, state="local")
     with contextlib.suppress(OSError):
         free = shutil.disk_usage(home() if home().exists() else Path.home()).free / 1e9
         add("disk", free > 1, free_gb=round(free, 1))
@@ -632,13 +652,17 @@ def _doctor_driver(add, autos, now=None, quick=False):
             ps = subprocess.run([exe, "-axo", "pid=,etime=,command="], capture_output=True, text=True, timeout=10).stdout
     watch = bool(re.search(r"python[\w.]*\s+\S*microtick\.py watch", ps, re.I))  # the watcher (Homebrew's is .../Python), not a grep for it
     timed = any(isinstance(a, dict) and a.get("enabled", True) for a in autos.values())  # ponytail: any automation
-    if timed or ps:  # no process list (quick, or ps failed): a watcher can't be ruled out
-        add("tick_driver", timed or watch, state="timer" if timed else "watch" if watch else "none")
-    late = 0
+    late, pending = 0, 0
     for f in (home() / "microticks").glob("*.json"):
         with contextlib.suppress(OSError, ValueError, TypeError, AttributeError):
             rec = json.loads(f.read_text())
-            late += bool(rec.get("pending") and now - float(rec.get("due") or now) > 300)
+            if rec.get("pending"):
+                pending += 1
+                late += bool(now - float(rec.get("due") or now) > 300)
+    if timed or ps:  # no process list (quick, or ps failed): a watcher can't be ruled out
+        need_driver = bool(autos) or pending > 0
+        ok_driver: bool | None = True if (timed or watch) else (False if need_driver else None)
+        add("tick_driver", ok_driver, state="timer" if timed else "watch" if watch else "none")
     add("microticks_overdue", late == 0, n=late)
     stray = 0
     for ln in ps.splitlines():
@@ -880,7 +904,7 @@ def summary(after, events=None):
 
 # ---- export: a bug-report bundle and the issue it files. Only ever on the user's say-so.
 
-REPO = "cbarraford/greenlight"
+REPO = os.environ.get("GREENLIGHT_BUG_REPO") or "cbarraford/greenlight"
 ISSUE_MAX = 60000  # GitHub's issue body limit is 65536
 BUNDLE_EVENTS = 500
 

@@ -70,7 +70,16 @@ def conf():
     except (OSError, ValueError, AttributeError):
         c = None
     c = {"provider": c} if isinstance(c, str) else c if isinstance(c, dict) else {}
-    return {"provider": "local", "fallback": None, "model": "jev-latest", "url": JEV_URL, "haiku_model": HAIKU, "anthropic_url": ANTHROPIC_URL, "timeout": 20, **c}
+    base_url = os.environ.get("ANTHROPIC_BASE_URL", "").strip().rstrip("/")
+    if base_url.endswith("/v1/messages"):
+        default_anthropic_url = base_url
+    elif base_url.endswith("/v1"):
+        default_anthropic_url = f"{base_url}/messages"
+    elif base_url:
+        default_anthropic_url = f"{base_url}/v1/messages"
+    else:
+        default_anthropic_url = ANTHROPIC_URL
+    return {"provider": "local", "fallback": None, "model": "jev-latest", "url": JEV_URL, "haiku_model": HAIKU, "anthropic_url": default_anthropic_url, "timeout": 20, **c}
 
 
 def chain(c=None):

@@ -353,7 +353,7 @@ def active_agent_blocks(live, r, rate_limit_handoff=False):
     return False
 
 
-def merge_agent_blocks(live, r):
+def merge_agent_blocks(live, r, *, allow_verified_ready=False):
     active = _active_agents(live)
     if not active:
         return False
@@ -369,7 +369,11 @@ def merge_agent_blocks(live, r):
         seen = greenlight.screen(r, {r["id"]: terminals})
     except Exception:
         return True
-    return not (seen and seen.get("prob", 0) >= greenlight.SURE and seen.get("state") == "finished" and seen.get("idle_prompt"))
+    if not seen:
+        return True
+    if allow_verified_ready and greenlight._pass_verdict_in_session(r):
+        return bool(seen.get("prob", 0) >= greenlight.SURE and seen.get("state") in ("waiting_for_user", "unsent_draft"))
+    return not (seen.get("prob", 0) >= greenlight.SURE and seen.get("state") == "finished" and seen.get("idle_prompt"))
 
 
 def sig(r):
@@ -506,7 +510,7 @@ def brief(r, card, handoff=""):
                 "in-scope defects with regression tests. After any repair, repeat checks and reviews, commit normally "
                 "and stop for a fresh audited push turn on the new head. Stop on other changes or unresolved failures. "
                 "For the unchanged clean head, refresh the workspace scan. "
-                f"Use only `python3 ~/.claude/skills/greenlight/scripts/audit.py gate push --execute{flags}`. "
+                f"Use only `python3 {shlex.quote(str(greenlight.HERE / 'audit.py'))} gate push --execute{flags}`. "
                 "Report any refusal and stop. Do not merge." + _lost_question(r))
     if r.get("_repair"):
         return _repair_brief(r, card, handoff)
@@ -594,7 +598,7 @@ NO_PUSH_LINES = (("Don't push, post, resolve or retry anything until I say so.",
 def _repeat_conflict_prompt(r, text):
     generation = r.get("_fs_generation") or fullsend.generation(r)
     target = r["mr"]["target_branch"]
-    command = ("python3 ~/.claude/skills/greenlight/scripts/fullsend.py integrate "
+    command = (f"python3 {shlex.quote(str(greenlight.HERE / 'fullsend.py'))} integrate "
                f"--full-send-generation {shlex.quote(generation)} --head {shlex.quote(r['mr']['sha'])}")
     text = text.replace("OK to git push --force-with-lease", "Use the audited push gate")
     text = text.replace(f"Rebase onto origin/{target}. Merge instead if this repo's rules say so.", f"Run `{command}`.")
@@ -631,7 +635,7 @@ def _fix_prompt(r, m):
         if m["kind"] == "conflicts" and r.get("card") and fullsend.conflict_history(r, ws_state.load(r["card"]))["attempts"]:
             return _pin_push(r, _repeat_conflict_prompt(r, text))
         text += ("\nFull send authorizes audited pushes to this PR without asking for push approval. "
-                 "If rebasing, use the installed `python3 ~/.claude/skills/greenlight/scripts/fullsend.py rebase` "
+                 f"If rebasing, use the installed `python3 {shlex.quote(str(greenlight.HERE / 'fullsend.py'))} rebase` "
                  "and the same command with --continue after resolving each conflict. Never skip commits. "
                  "Use --force-with-lease --recorded-rebase together only after a rebase recorded by Greenlight or Git. "
                  "For a normal push omit both. Stop if the audit or lease check fails.")
@@ -1112,15 +1116,21 @@ def _dispatch_failure(r, name, reason):
     return [f"{status} {name}: {reason}"]
 
 
+_BUSY_LAUNCH_RE = re.compile(r"already working|no second agent beside it", re.I)
+
+
 def _launch_rejected(err):
     """Positive evidence of a refused launch. A timeout, EOF or transport error may have started an agent."""
     if err.startswith(("rejected: could not prepare the brief (", "rejected: could not recheck workspace before quota fallback:")):
         return True  # these timeouts happened before calling the launch adapter
     failure = err.removeprefix("orca agent launch: ")
+    if _BUSY_LAUNCH_RE.search(failure):
+        return True  # pre-spawn busy-worktree refusal; path may contain "timeout" or "eof"
     if re.search(r"timed? ?out|timeout|\bEOF\b|connection (?:reset|lost)", failure, re.I):
         return False
     return bool(harness.fallback_reason(failure) or re.search(
-        r"rejected|invalid agent|unknown agent|not configured|unsupported agent|no such agent|worktree not found|permission denied", failure, re.I))
+        r"rejected|invalid agent|unknown agent|not configured|unsupported agent|no such agent|worktree not found|permission denied",
+        failure, re.I))
 
 
 def _peer_left(peer_card, peer, s, pushes):
@@ -1311,6 +1321,8 @@ def dispatch(r, card, first=None, why_handoff="", assignment=None, exhausted=(),
             failure = str(exc)
             if not _launch_rejected(failure):
                 return None, "launch unconfirmed, waiting for the next scan"
+            if _BUSY_LAUNCH_RE.search(failure):
+                return None, "rejected: an agent is already working in this workspace"
             try:
                 card, handoff = _handoff_after_failure(
                     r, order, i, assignment, failure.removeprefix("orca agent launch: "), full_send is not None,
@@ -1715,6 +1727,8 @@ def _repair_row(r):
 
 def _rereview_dispatch_fix(r, name, sha, target, summary, peers):
     """Dispatch one fix agent for contract failures on sha; fail closed without advancing steward_reviewed_sha."""
+    if r.get("_deferred"):
+        return [f"left {name}: {r['_deferred']}"]
     key, ref = r["card"], ref_of(r)
     fix_sig = f"rereview@{sha}"
     card = ws_state.load(key)
@@ -1760,6 +1774,8 @@ def _rereview_dispatch_fix(r, name, sha, target, summary, peers):
         return [f"dispatched {agent} to {name}: re-review fix ({summary[:80]})"]
     if _launch_rejected(err):
         clear_pending(r, fix_sig, assignment)
+        if _BUSY_LAUNCH_RE.search(err):
+            return [f"left {name}: {err}"]
         return _rereview_fail_closed(r, name, sha, target, f"{summary}; dispatch failed: {err[:120]}", "Re-review fix dispatch failed")
     with ws_state.lock():
         c = ws_state.load(key)
@@ -1815,6 +1831,9 @@ def _act_rereview(r, name, a, peers=()):
                                         **({"refresh": True} if a.get("retry_review") else {}))
         except Exception as e:  # noqa: BLE001 - fail closed on any audit error
             verdict = {"ok": False, "failed": [], "error": f"{type(e).__name__}: {e}"}
+    if verdict.get("closed"):
+        _resolve_rereview_ping(key, "PR/MR already merged or closed")
+        return [f"left {name}: already merged or closed"]
     if verdict.get("ok") and not verdict.get("unverified"):
         detail = audit.summary(verdict)
         with ws_state.lock():
@@ -2129,7 +2148,7 @@ def _priority_blocked(r, card, generation, records, at_capacity):
                   and not why.startswith("Checking published changes")
                   and not why.endswith("diff re-review waits for the workspace to resume")
                   and not (mr.get("sha") and card.get("steward_reviewed_sha") == mr.get("sha")
-                           and not card.get("rereview_hold") and not why.startswith("Publication blocked")))
+                           and not card.get("rereview_hold") and not why.startswith("Publication ")))
     cached_wait = wait.get("state") in ("human", "approval") or audit_wait or why.startswith("Decision required")
     if nxt["owner"] != "working" and cached_wait and (wait.get("sha"), wait.get("step")) == (mr.get("sha"), nxt["step"]):
         return True
@@ -2202,27 +2221,21 @@ def _plan_pending_interrupted(r, card, pending):
     return {"do": "fork", "sig": s, "why": why, "pending_sig": pending["sig"], "verdict": verdict}
 
 
-def _fresh_verify_pass(r):
-    """True when a fresh verifier PASS verdict is already recorded for the current head SHA."""
-    mr = r.get("mr") or {}
-    v = mr.get("verify") or r.get("verify") or {}
-    sha = mr.get("sha") or ""
-    return bool(sha and v.get("verdict") == "pass" and not v.get("stale") and v.get("sha") == sha)
-
-
 def _before_nonagent(r, card, nxt, records):
     """A stopped builder can leave commits while the old published head moves through CI to merge."""
     if nxt["owner"] not in ("ci", "greenlight") or nxt["step"] not in ("ci_green", "ready", "merge", "verified"):
         return None, records
-    if (r.get("agent") or {}).get("state") == "working":
-        if nxt["step"] == "ready" and _fresh_verify_pass(r):
-            return None, records
+    working = (r.get("agent") or {}).get("state") == "working"
+    ready_verified = working and nxt["step"] == "ready" and greenlight._pass_verdict_in_session(r)
+    if working and not ready_verified:
         return {"do": "skip", "why": "Agent is still working"}, records
     if records is None:
         records = ws_state.decision_records()
     if _agent_waits(r) or parked(r, {r["card"]: card}, records) or open_question(r):
         return waiting_publish(r, card, parked_row=True) or {"do": "skip", "why": "Waiting for your answer", "state": "human"}, records
     recovery = _recover_local(r, card)
+    if recovery and working:
+        return {"do": "skip", "why": "Agent is still working"}, records
     if recovery and recovery["do"] == "dispatch" and r.get("_deferred"):
         return {"do": "skip", "why": r["_deferred"]}, records
     return recovery, records
@@ -2699,12 +2712,12 @@ def _guard_steward_merge(r, sha):
     return None
 
 
-def _check_matching_peers(matching, by_id, *, merging, readying, goal_msg, check_holds=False):
+def _check_matching_peers(matching, by_id, *, merging, readying, goal_msg, check_holds=False, allow_ready_id=None):
     for peer in matching:
         fresh = by_id.get(peer["id"])
         if _workspace_changed(peer, fresh):
             return goal_msg
-        if merge_agent_blocks(fresh, peer):
+        if merge_agent_blocks(fresh, peer, allow_verified_ready=bool(allow_ready_id and peer["id"] == allow_ready_id)):
             return "an agent started on a linked workspace"
         if check_holds and merging and held(peer, fresh.get("comment") or ""):
             return "a linked workspace says hold now"
@@ -2762,6 +2775,7 @@ def _check_newly_linked_rows(r, rows, known_ids, repo_id, projects_by_repo, *,
 
 def _guard_initial_linked_peers(r, live, snapshot, peers, *, merging, readying):
     matching = [r, *_linked_peers(r, peers)]
+    allow_ready_id = r["id"] if readying and not merging else None
     for peer in matching:
         try:
             fresh = live_worktree(peer, snapshot)
@@ -2769,7 +2783,7 @@ def _guard_initial_linked_peers(r, live, snapshot, peers, *, merging, readying):
             return None, None, f"couldn't re-read merge goal: {str(e)[:100]}"
         if fresh is None or branch_changed(peer, fresh) or link_changed(peer, fresh):
             return None, None, "a linked workspace changed since the scan"
-        if merge_agent_blocks(fresh, peer):
+        if merge_agent_blocks(fresh, peer, allow_verified_ready=bool(allow_ready_id and peer["id"] == allow_ready_id)):
             return None, None, "an agent is still working on a linked workspace"
         if (fresh.get("comment") or "").strip() != (peer.get("comment") or "").strip():
             return None, None, "a linked workspace goal changed since the scan"
@@ -2783,7 +2797,8 @@ def _guard_initial_linked_peers(r, live, snapshot, peers, *, merging, readying):
         return None, None, f"couldn't recheck linked workspaces: {str(e)[:100]}"
     by_id = {w.get("worktreeId"): w for w in fresh_rows}
     if err := _check_matching_peers(matching, by_id, merging=merging, readying=readying,
-                                    goal_msg="a linked workspace goal changed during final check"):
+                                    goal_msg="a linked workspace goal changed during final check",
+                                    allow_ready_id=allow_ready_id):
         return None, None, err
     projects_by_repo, err = _check_newly_linked_rows(
         r, fresh_rows, {p["id"] for p in matching}, live.get("repoId"), None,
@@ -2871,7 +2886,8 @@ def guard_merge(r, cmd, snapshot=None, peers=()):
             return None, f"couldn't recheck linked workspaces after forge read: {str(e)[:100]}"
         final_by_id = {w.get("worktreeId"): w for w in final_rows}
         if err := _check_matching_peers(matching, final_by_id, merging=merging, readying=readying,
-                                        goal_msg="a linked workspace goal changed during final check", check_holds=True):
+                                        goal_msg="a linked workspace goal changed during final check", check_holds=True,
+                                        allow_ready_id=r["id"] if readying and not merging else None):
             return None, err
         _, err = _check_newly_linked_rows(
             r, final_rows, {p["id"] for p in matching}, live.get("repoId"), projects_by_repo,
@@ -2964,10 +2980,19 @@ def phase_cards(rows):
             for name in {t.get("workspace") for t in targets if t.get("workspace")}:
                 by_name.setdefault(name, []).append(rec)
     cards, moved = {}, []
-    for r in keyed(rows):
+    krows = keyed(rows)
+    pre_touches: list[Any] = [ws_state._UNSET] * len(krows)
+    if len(krows) > 1:
+        from concurrent.futures import ThreadPoolExecutor  # noqa: PLC0415
+        with ThreadPoolExecutor(max_workers=min(6, len(krows))) as pool:
+            futs = [pool.submit(ws_state._prefetch_touch, row) for row in krows]
+            for i, fut in enumerate(futs):
+                with contextlib.suppress(Exception):
+                    pre_touches[i] = fut.result()
+    for r, pt in zip(krows, pre_touches):
         try:
             candidates = by_id.get(r["id"], []) + by_name.get(r["name"], [])
-            c, t = ws_state.observe(r, contract(r), candidates)
+            c, t = ws_state.observe(r, contract(r), candidates, _precomputed_touch=pt)
             if (m := joining.get(fullsend.norm(r.get("path")))) and not r.get("_stale_forge") and not r.get("_mr_inconclusive"):
                 if fullsend.finish_join(r, m):
                     c = ws_state.load(r["card"])
@@ -3440,13 +3465,25 @@ def chain_step(r, reason="step"):
 
 def _wake_after_microtick(workspace, merged_now, rows, peers, acts, cards):
     if not workspace or merged_now:
-        return
+        return []
     dispatched_ids = {a["id"] for a in acts if a["do"] == "dispatch"}
+    wakers = [r for r in rows if (r.get("next") or {}).get("owner") != "working"
+              and r.get("id") not in dispatched_ids and not r.get("_deferred")]
+    if not wakers:
+        return []
     row_ids = {r.get("id") for r in rows}
     other_peers = [p for p in peers if p.get("id") not in row_ids]
-    for r in rows:
-        if (r.get("next") or {}).get("owner") != "working" and r.get("id") not in dispatched_ids:
-            _wake_deferred_siblings(r, other_peers, only_waiting=True, cards=cards)
+    if not other_peers:
+        return []
+    fresh_cards = {k: (ws_state.load(k) if ws_state.path(k).exists() else v) for k, v in (cards or {}).items()}
+    still_deferred, _ = _deferrals([dict(p) for p in peers], fresh_cards)
+    unblocked = [p for p in other_peers if not still_deferred.get(p.get("id"))]
+    if not unblocked:
+        return []
+    woke = []
+    for r in wakers:
+        woke.extend(_wake_deferred_siblings(r, unblocked, only_waiting=True, cards=fresh_cards))
+    return woke
 
 
 def _wake_deferred_siblings(r, peers, *, only_waiting=False, cards=None):
@@ -3513,6 +3550,8 @@ def _act_cmd(r, name, a, key, ref, snapshot, peers):
     ok, out = run_cmd(cmd)
     if ok and _is_merge_cmd(a["cmd"]):
         r["_merged_now"] = True
+        with contextlib.suppress(Exception):
+            _stop_merged_agents([r], force_attached=True)
         if r.get("path"):
             import campaigns  # noqa: PLC0415
             with contextlib.suppress(Exception):
@@ -4199,9 +4238,7 @@ def _wait_state(r, a):
     if a.get("ask_review") or (str(a.get("why")).startswith("diff re-review")
                                and a.get("why") != "diff re-review waits for the workspace to resume"):
         return "audit", "Audit blocked · " + (a.get("why") or "Review the findings")
-    if a.get("do") == "rereview":
-        if nxt["owner"] == "ci":
-            return ("ci", "Waiting on CI · " + nxt["action"]) if nxt["step"] == "ci_green" else ("other", nxt["action"])
+    if a.get("do") == "rereview" and nxt["owner"] != "ci":
         return "audit", "Checking published changes · Awaiting the audit"
     if a.get("do") == "ci_hold":
         return "ci", "CI outage · " + a["why"]
@@ -4556,8 +4593,8 @@ def phase_tasks(peers, rows, workspace=None):
         return {"ok": False, "error": str(e)[:200]}
 
 
-def _stop_merged_agents(rows):
-    """Interrupt detached Greenlight-launched agents started before their PR merged so they don't make orphaned post-merge commits."""
+def _stop_merged_agents(rows, *, force_attached=False):
+    """Interrupt Greenlight-launched agents started before their PR merged so they don't make orphaned post-merge commits."""
     import ade  # noqa: PLC0415
     import ade_basement  # noqa: PLC0415
     import cleanup  # noqa: PLC0415
@@ -4570,19 +4607,22 @@ def _stop_merged_agents(rows):
         if not greenlight.is_local(r):
             continue
         mr = r.get("mr") or {}
-        if mr.get("state") != "merged":
+        merged_now = bool(r.get("_merged_now"))
+        if mr.get("state") != "merged" and not merged_now:
             continue
         ag = r.get("agent") or {}
         pane_key = ag.get("pane_key") or ""
         handle = pane_key.removeprefix("basement:") if pane_key.startswith("basement:") else ag.get("terminal")
         created = ag.get("created")
         merged_ms = cleanup._ms(mr.get("merged_at"))
-        if ag.get("state") not in ("working", "waiting") or not handle or not created or not merged_ms or created >= merged_ms:
+        if ag.get("state") not in ("working", "waiting") or not handle:
+            continue
+        if not merged_now and (not created or not merged_ms or created >= merged_ms):
             continue
         try:
             info = ade_basement.tmux("display-message", "-p", "-t", handle, "#{session_name}\t#{session_attached}").strip()
             sess, attached = (info.split("\t", 1) + [""])[:2]
-            if not session_reaper.LAUNCHED_SESSION_RE.fullmatch(sess) or attached != "0":
+            if not session_reaper.LAUNCHED_SESSION_RE.fullmatch(sess) or (attached != "0" and not force_attached):
                 continue
             ade_basement.tmux("send-keys", "-t", handle, "Escape")
             if ag.get("state") == "working" and ag.get("type") == "agy":
@@ -4650,7 +4690,9 @@ def tick(workspace=None, generation=None):
     merged_now = any(r.get("_merged_now") for r in rows)
     _wake_after_microtick(workspace, merged_now, rows, peers, acts, cards)
     code = 0
-    if not workspace or merged_now or (any(r["next"]["owner"] == "done" for r in rows) and not cleanup_ran_lately()):
+    if (not workspace or merged_now
+            or (any(r["next"]["owner"] == "done" or (r.get("mr") or {}).get("state") == "merged" for r in rows)
+                and not cleanup_ran_lately())):
         code, text = script("cleanup.py", "apply")
         out["phases"]["cleanup"] = {"ok": code == 0, "out": text[-1500:]}
     if merged_now:

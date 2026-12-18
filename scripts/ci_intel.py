@@ -349,6 +349,8 @@ def prune(led, now=None):
     for s in led["sigs"].values():
         s["seen"] = [x for x in s.get("seen", []) if x.get("ts", 0) >= cut][-MAX_SEEN:]
         s["passed"] = [x for x in s.get("passed", []) if x.get("ts", 0) >= cut][-MAX_PASSED:]
+        if isinstance(s.get("target_passes"), dict):
+            s["target_passes"] = {k: v for k, v in s["target_passes"].items() if isinstance(v, dict) and v.get("ts", 0) >= cut}
     led["sigs"] = _newest({k: s for k, s in led["sigs"].items() if s.get("last", 0) >= cut}, MAX_SIGS,
                           lambda s: s.get("last", 0))
     led["pending"] = _newest({k: p for k, p in led["pending"].items() if p.get("ts", 0) >= cut}, MAX_PENDING)
@@ -382,6 +384,7 @@ def record_failure(led, project, branch, sha, info, base=False, now=None, *, job
     s.update({k: info[k] for k in ("kind", "infra", "tests", "paths", "line", "job")}, last=now)
     b, sha = branch_h(branch), (sha or "")[:12]
     hit = next((x for x in s["seen"] if x["p"] == project and x["b"] == b and x["sha"] == sha), None)
+    fresh_failure = hit is None
     if hit is None:
         s["seen"].append({"p": project, "b": b, "sha": sha, "ts": now, "base": bool(base),
                           "job_ids": [job_id] if job_id else [], "failed_at": now})
@@ -391,8 +394,11 @@ def record_failure(led, project, branch, sha, info, base=False, now=None, *, job
         ids = hit.get("job_ids") or []
         if job_id and job_id not in ids:
             hit.update(job_ids=(ids + [job_id])[-JOBS_PER_ROW:], failed_at=now)
+            fresh_failure = True
         hit["ts"] = now
         hit["base"] = bool(hit.get("base") or base)
+    if fresh_failure and isinstance(s.get("target_passes"), dict):
+        s["target_passes"].pop(outage_key(project, info["sig"]), None)
     if sha:
         pend = led["pending"].setdefault(f"{project}|{sha}", {"sigs": [], "ts": now})
         pend["ts"] = now
@@ -550,11 +556,12 @@ def fetch_log(forge, project, job, budget, run=None, *, prune_old=True):
         if forge == "github" and not text.strip():
             try:
                 text = _fetch_gh_annotations(project, jid, run)
-            except Exception as e:  # noqa: BLE001 - annotations are a best-effort fallback
+            except Exception as e:  # noqa: BLE001 - transient annotation errors must not poison the empty log cache
                 cls = getattr(e, "_gl_class", None) or diag.classify(e)
-                if cls in ("rate_limit", "auth"):
+                if cls != "not_found":
                     d.update(msg_class=cls, outcome="failed")
-                    budget.stop()
+                    if cls in ("rate_limit", "auth"):
+                        budget.stop()
                     return None
         d.update(outcome="fetched")
     _cache_log(project, jid, text, prune_old=prune_old)
@@ -768,7 +775,7 @@ def _cached_ci(r, now=None):
                                                  "verified": s.get("verified"),
                                                  "outage": outage(led, project, sig, o, now)} if s else {}))
     for job in jobs:
-        if job.get("outage") and (key := _target_key(r, job)):
+        if (job.get("outage") or {}).get("class") == "base_broken" and not _protected(job) and (key := _target_key(r, job)):
             item = led["targets"].get("passes|" + "|".join(key), {})
             if now - item.get("ts", 0) < TARGET_TTL:
                 _apply_target_pass(led, project, job, item, now, o)
@@ -931,10 +938,15 @@ def _apply_target_pass(led, project, job, item, now, o=None):
     else:
         o = o or opts()
         last = max((s.get("failed_at", s["ts"]) for s in seen), default=now)
-        if passed["ts"] <= last and passed["ts"] < now - o["window_hours"] * 3600:
+        if passed["ts"] <= last and (item.get("ts", 0) < last or passed["ts"] < now - o["window_hours"] * 3600):
             return None
     job.update(outage=None, target_pass=passed["sha"])
     return passed
+
+
+def _last_sig_failure(led, project, sig):
+    seen = [s for s in led["sigs"].get(sig, {}).get("seen", []) if s["p"] == project]
+    return max((s.get("failed_at", s["ts"]) for s in seen), default=0)
 
 
 def _recover_targets(rows, run, now, budget=None):
@@ -955,7 +967,8 @@ def _recover_targets(rows, run, now, budget=None):
                 continue
             cache = "passes|" + "|".join(key)
             item = led["targets"].get(cache, {})
-            if now - item.get("ts", 0) >= TARGET_TTL:
+            last_fail = _last_sig_failure(led, project, job["sig"])
+            if now - item.get("ts", 0) >= TARGET_TTL or item.get("ts", 0) < last_fail:
                 if reads >= MAX_TARGETS:
                     continue
                 reads += 1
@@ -1140,7 +1153,8 @@ def recovered_rows(rows, groups):
             if key not in groups:
                 continue
             sig = led["sigs"].get(hit["sig"]) or {}
-            if (sig.get("target_passes") or {}).get(key) or not _keep_holding(key, None):
+            target_recovered = sig.get("kind") != "infra" and bool((sig.get("target_passes") or {}).get(key))
+            if target_recovered or not _keep_holding(key, None):
                 yield row
                 break
 

@@ -14,6 +14,8 @@ import microtick
 import orchestrate
 import ws_state
 
+_REAL_HARNESS_ASK = harness.ask
+
 
 def _reply(**kw):
     return json.dumps({"question": "Send #7 back to fix the footer?", "about": "Add a footer to the list.", "now": "The footer hides the last row at 600 px.",
@@ -2071,14 +2073,50 @@ def test_ask_model_clamps_timeout_to_budget_and_records_quota_wait(member, monke
 
 
 def test_ask_model_records_timeout_op_when_deadline_elapsed(member, monkeypatch):
+    """Real timeout path: subprocess.TimeoutExpired inside harness.ask returns '', records op='timeout', and charges _spent."""
     import diag
+    import subprocess
+    import sys
     _, _ = member
-    asks._spent[0] = asks.BUDGET_SECS - 5.0
+    start_spent = asks.BUDGET_SECS - 0.15
+    asks._spent[0] = start_spent
     events = []
-    ticks = iter([100.0, 100.0, 106.0])
-    monkeypatch.setattr(asks.time, "monotonic", lambda: next(ticks, 106.0))
     monkeypatch.setattr(diag, "event", lambda kind, **kw: events.append((kind, kw)))
-    monkeypatch.setattr(harness, "ask", lambda prompt, **kw: "")
+    monkeypatch.setattr(harness, "ask", _REAL_HARNESS_ASK)
+    monkeypatch.setattr(harness, "fallback_chain", lambda *a, **kw: [("claude", "haiku", "medium")])
+    monkeypatch.setattr(harness, "subscription_fallbacks", lambda cands: cands)
+    monkeypatch.setattr(harness, "argv", lambda h, prompt, **kw: ([sys.executable, "-c", "import time; time.sleep(5)"], ""))
+    monkeypatch.setattr(harness, "timed_argv", lambda h, cmd: cmd)
+
     got = asks._ask_model({"goal": "g", "stage": "s"}, [{"id": "leave", "label": "Leave", "does": ""}], "k-to", "raw")
     assert got is None
+    assert asks._spent[0] > start_spent + 0.1
     assert any(k == "ask_write" and kw.get("op") == "timeout" for k, kw in events), events
+
+    # Fallback-then-timeout clears stale timing["harness"] from the earlier failed candidate.
+    timing: dict[str, object] = {}
+    tried: list[str] = []
+    monkeypatch.setattr(harness, "fallback_chain", lambda *a, **kw: [("claude", "haiku", "medium"), ("codex", "gpt-5", "medium")])
+    monkeypatch.setattr(harness, "subscription_fallbacks", lambda cands: cands)
+    monkeypatch.setattr(harness, "record_limit", lambda *a, **kw: None)
+    monkeypatch.setattr(harness, "_emit_fallback", lambda *a, **kw: None)
+
+    def _fallback_argv(h, prompt, **kw):
+        tried.append(h)
+        if h == "claude":
+            return [sys.executable, "-S", "-c", "import sys; sys.stderr.write('429 rate limit exceeded\\n'); sys.exit(1)"], ""
+        return [sys.executable, "-S", "-c", "import time; time.sleep(5)"], ""
+
+    monkeypatch.setattr(harness, "argv", _fallback_argv)
+    assert _REAL_HARNESS_ASK("hi", timeout=0.5, timing=timing) == ""
+    assert tried == ["claude", "codex"]
+    assert "harness" not in timing
+
+    # Even if an unexpected exception occurs, finally still charges elapsed time to _spent.
+    asks._spent[0] = 0.0
+    ticks = iter([10.0, 12.5])
+    monkeypatch.setattr(asks.time, "monotonic", lambda: next(ticks, 12.5))
+    monkeypatch.setattr(harness, "ask", lambda *a, **kw: (_ for _ in ()).throw(subprocess.SubprocessError("boom")))
+    with pytest.raises(subprocess.SubprocessError):
+        asks._ask_model({"goal": "g", "stage": "s"}, [{"id": "leave", "label": "Leave", "does": ""}], "k-err", "raw")
+    assert asks._spent[0] == pytest.approx(2.5)

@@ -283,7 +283,7 @@ def test_release_and_dev_builds_share_the_bundle_and_agree_on_macos():
 
 def test_release_workflow_runs_only_here_and_keeps_expressions_out_of_scripts():
     wf = (ROOT / ".github" / "workflows" / "release.yml").read_text()
-    assert "if: github.repository == 'cbarraford/greenlight'" in wf and "vars.RELEASE_MAIN == 'true'" in wf
+    assert "github.repository == 'cbarraford/greenlight'" in wf and "vars.RELEASE_MAIN == 'true'" in wf
     assert "pull_request" not in wf  # a fork's PR never reaches the signing secrets
     in_run = False
     for line in wf.splitlines():

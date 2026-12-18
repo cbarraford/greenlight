@@ -220,7 +220,7 @@ def test_your_override_wins_and_bundled_is_last(repo):
     (greenlight.STATE / "lifecycles" / "widgets.md").write_text("1. `merge` — mine\n")
     doc = greenlight.lifecycle_doc(str(repo))
     assert doc["source"] == "yours" and [s["key"] for s in doc["stages"]] == ["merge"]
-    assert greenlight.lifecycle_doc("greenlight")["source"] == "bundled"  # no checkout known: the bundled one
+    assert greenlight.lifecycle_doc("web")["source"] == "bundled"  # no checkout known: the bundled one
     assert greenlight.lifecycle_file("acme/unknown").name == "default.md"
 
 

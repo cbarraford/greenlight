@@ -117,7 +117,9 @@ def test_remote_done_check_stages_are_untouched(gl_home):
 
 
 def test_bundled_greenlight_lifecycle_declares_lint():
-    gates, bad = local_gates.parse(greenlight.lifecycle_doc("cbarraford/greenlight")["local_checks"])
+    gl_lc = greenlight.ROOT / ".greenlight" / "lifecycle.md"
+    doc = greenlight._parse_lifecycle(gl_lc, gl_lc.read_text(), "repo")
+    gates, bad = local_gates.parse(doc["local_checks"])
     assert not bad and any(g["name"] == "lint" and g["cmd"] == "make lint" for g in gates)
 
 
@@ -516,7 +518,9 @@ def test_run_reads_the_cache_once_per_gate(branch):
 
 
 def test_bundled_lint_gate_covers_its_own_config():
-    gates, _ = local_gates.parse(greenlight.lifecycle_doc("cbarraford/greenlight")["local_checks"])
+    gl_lc = greenlight.ROOT / ".greenlight" / "lifecycle.md"
+    doc = greenlight._parse_lifecycle(gl_lc, gl_lc.read_text(), "repo")
+    gates, _ = local_gates.parse(doc["local_checks"])
     lint = next(g for g in gates if g["name"] == "lint")
     for f in ("Makefile", "ruff.toml", "pyproject.toml", "app/build.sh", "scripts/x.py"):
         assert local_gates.applies(lint, [f], "push"), f

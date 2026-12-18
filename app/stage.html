@@ -981,7 +981,10 @@ const fx = (() => {
     g.clearRect(0, 0, w, h);
     g.lineCap = document.documentElement.dataset.look === "phosphor" ? "butt" : "round";
     g.lineWidth = lw; g.strokeStyle = ink;
+    let mask = 0;
+    for (let i = 0; i < n; i++) if (lev[i] > 0) mask |= 1 << lev[i];
     for (let l = 1; l <= 16; l++) {
+      if (!(mask & (1 << l))) continue;
       g.globalAlpha = l / 16; g.beginPath();
       for (let i = 0; i < n; i++) if (lev[i] === l) { const j = i * 4; g.moveTo(seg[j], seg[j + 1]); g.lineTo(seg[j + 2], seg[j + 3]); }
       g.stroke();
@@ -1013,6 +1016,7 @@ const fx = (() => {
     raf = 0;
     if (mode !== "off" && !onFast()) return stop();
     if (isPaused()) { last = 0; return; }
+    if (mode === "ambient" && last && now - last < 38) { raf = requestAnimationFrame(frame); return; }
     const dt = Math.min(40, now - (last || now)), e = now - t0; last = now;
     if (!ink) readInk();
     sEnergy += (vEnergy - sEnergy) * Math.min(1, dt / 110);

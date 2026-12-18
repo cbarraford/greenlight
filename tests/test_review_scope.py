@@ -141,6 +141,8 @@ assert orchestrate._review_round(r, r["mr"] | {"sha": ""}) == "" == orchestrate.
 # the round limit (issue 668): the bundled greenlight lifecycle words it, and the `reviewed` brief quotes it once, through
 # the step's own action (greenlight._check_custom puts the step's whole text there), so a user copy's own text is what it quotes
 import greenlight
+(greenlight.STATE / "lifecycles").mkdir(parents=True, exist_ok=True)
+(greenlight.STATE / "lifecycles" / "greenlight.md").write_text((greenlight.ROOT / ".greenlight" / "lifecycle.md").read_text())
 RULE = ("If the second re-review still confirms a blocking finding, start a third only when it confirmed fewer blocking findings "
         "than the first re-review or only distinct new localized findings (not repeating or oscillating on an earlier finding); "
         "otherwise ask the user. Never start a fourth: if the third still confirms one, ask the user.")

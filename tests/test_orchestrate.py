@@ -1719,6 +1719,8 @@ with mock.patch.object(orchestrate, "live_worktree", side_effect=lambda x: _rr_l
 # Standing ## Rules from the repo lifecycle must reach every dispatch brief (normal + fullsend),
 # including ci_green / no_conflicts / threads routed through prompts/{ci,conflicts,threads}.md.
 import fullsend
+(greenlight.STATE / "lifecycles").mkdir(parents=True, exist_ok=True)
+(greenlight.STATE / "lifecycles" / "greenlight.md").write_text((greenlight.ROOT / ".greenlight" / "lifecycle.md").read_text())
 _gl_doc = greenlight.lifecycle_doc("cbarraford/greenlight")
 _gl_rules = _gl_doc["rules"]
 assert "Once the PR has the `reviewed` label" in _gl_rules, _gl_rules

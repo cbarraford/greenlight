@@ -370,3 +370,48 @@ def test_every_harness_list_names_every_harness():
     # the lifecycle's checklist trigger that sends reviewers to the skill survives bughunt's cap (first 15, 320 chars each)
     hits = bughunt_quality._match_lifecycle_checklist(ROOT, {"app/Sources/ModelCatalog.swift", "scripts/harness.py", "scripts/usage.py"})
     assert any(".claude/skills/harness/SKILL.md" in b for b in hits), hits
+
+
+def _keychain_accounts(src: str) -> tuple[set[str], set[str]]:
+    """Return (asked, read) Keychain account literals from askKey("<acct>", ...) and keychain("<acct>") calls."""
+    literals: list[str] = []
+    code = _swift_code_only(src, literals)
+    it = iter(range(len(literals)))
+    indexed = re.sub(r'""', lambda _: f'"<{next(it)}>"', code)
+
+    def _literal_account(idx_str: str) -> str | None:
+        m = re.fullmatch(r'"([^"\\\n]+)"', literals[int(idx_str)])
+        return m.group(1) if m else None
+
+    asked = {a for i in re.findall(r'\baskKey\(\s*"<(\d+)>"', indexed) if (a := _literal_account(i))}
+    read = {a for i in re.findall(r'\bkeychain\(\s*"<(\d+)>"\s*\)', indexed) if (a := _literal_account(i))}
+    return asked, read
+
+
+def test_settings_keychain_accounts_have_readers():
+    """Every Settings Keychain prompt writes an account that the app actually reads (#208: no orphaned Anthropic key)."""
+    src = _swift_source()
+    asked, read = _keychain_accounts(src)
+    assert {"openai", "gemini", "elevenlabs"} <= asked
+    assert "anthropic" not in asked
+    assert asked - read == set()
+    # Probe appended after all real Swift sources, preceded by nested interpolation/comment/hash delimiters
+    # and raw/multiline strings mentioning keychain("Orphan.Key"), to prove the lexer stays in step and ignores
+    # non-code strings, comments, and write-only keychain calls across arbitrary account names.
+    tricky = (
+        'let s = #"a \\#("b /* } #") c"#\n'
+        'let raw = #"keychain("Orphan.Key") askKey("Spoof", "S", "t")"#\n'
+        'let multi = """\nkeychain("Orphan.Key")\n"""\n'
+    )
+    probe = (
+        tricky
+        + '/* nested /* comment */ keychain("Orphan.Key") */\n'
+        + '// keychain("Orphan.Key")\n'
+        + 'actions.askKey("Orphan.Key", "Orphan", "test")\n'
+        + '_ = keychain("Orphan.Key", set: "x")\n'
+    )
+    p_asked, p_read = _keychain_accounts(src + "\n" + probe)
+    assert p_asked - p_read == {"Orphan.Key"}
+    assert "Spoof" not in p_asked
+    p2_asked, p2_read = _keychain_accounts(src + "\n" + probe + '_ = keychain("Orphan.Key")\n')
+    assert p2_asked - p2_read == set()
