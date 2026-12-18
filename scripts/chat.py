@@ -283,7 +283,7 @@ PROMPT = (
     "When you ask a question with a few likely answers, end with one final line: `Options: first | second | third`. "
     "When the user asks you to reset, clear the context or start over, say a short ok and add a line `[chat: reset]`: the app clears "
     "the conversation after your reply. "
-    "Chief's internal TODO: whenever you accept a request the user hands you (work to drive, a follow-up, a reminder) or make a promise "
+    "Your internal TODO: whenever you accept a request the user hands you (work to drive, a follow-up, a reminder) or make a promise "
     "(\"I'll check back…\"), add one hidden marker line per item right before `[hexes: …]`: "
     "`[task: <short title> | done when: <condition> | links: <names>]` "
     "(add `| source: promise` when it is your own promise, and `| due: <iso>` when there is a deadline). "

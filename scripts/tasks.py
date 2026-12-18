@@ -1361,6 +1361,47 @@ def _apply(seen: dict[str, Any], fn: Any) -> dict[str, Any] | None:
         return dict(task)
 
 
+def _clear_asked(task_id: str, settled: set[str]) -> None:
+    """Prune settled ask keys from a non-active task's watch.asked under the ledger lock."""
+    if not settled:
+        return
+    with _book() as recs:
+        try:
+            task = recs[_find_index(recs, task_id)]
+        except (KeyError, ValueError):
+            return
+        if task.get("status") in ACTIVE_STATUSES:
+            return
+        w = task.get("watch")
+        if not isinstance(w, dict) or not isinstance(w.get("asked"), list):
+            return
+        kept = [k for k in w["asked"] if k not in settled]
+        if kept:
+            w["asked"] = kept
+        else:
+            w.pop("asked", None)
+
+
+def _resolve_asked(task: dict[str, Any], why: str, resolve: Any) -> None:
+    """Resolve open watch.asked keys for a non-active task and prune only the ones that settled cleanly."""
+    if resolve is None:
+        return
+    raw_w = task.get("watch")
+    asked = raw_w.get("asked") if isinstance(raw_w, dict) else None
+    if not isinstance(asked, list) or not asked:
+        return
+    settled: set[str] = set()
+    for key in asked:
+        if not isinstance(key, str) or not key:
+            continue
+        try:
+            resolve(key, why)
+        except Exception:  # noqa: BLE001 - retry unresolved ask on the next tick
+            continue
+        settled.add(key)
+    _clear_asked(str(task.get("id") or ""), settled)
+
+
 def _end(task: dict[str, Any], now: int, evidence: str, resolve: Any) -> str | None:
     """Close a task the watch looked at, only if it is still active, and settle any question it had asked about it."""
     def fn(t: dict[str, Any]) -> None:
@@ -1371,9 +1412,7 @@ def _end(task: dict[str, Any], now: int, evidence: str, resolve: Any) -> str | N
     if _apply(task, fn) is None:
         return None
     _emit_diag("close", str(task.get("source") or "chat"), "done")
-    for key in (task.get("watch") or {}).get("asked") or () if resolve is not None else ():
-        with contextlib.suppress(Exception):  # the task is closed; an open question about it only lingers
-            resolve(key, f"task done: {evidence}")
+    _resolve_asked(task, f"task done: {evidence}", resolve)
     return f"task {task['id']}: closed ({evidence})"
 
 
@@ -1598,7 +1637,20 @@ def check(
     tested on the rows each tick (free); a task whose next_check passed also gets forge lookups, System One (`manual`,
     daily) and the stall/gone check. ping(text, key, ws, kind), forge(kind, project, number, forge) -> state,
     judge(state, question) -> {value, prob} and resolve(key, why) come from orchestrate.py (left out: that part is skipped)."""
-    active = [t for t in load() if t.get("status") in ACTIVE_STATUSES]
+    all_recs = load()
+    if resolve is not None:
+        for t in all_recs:
+            if t.get("status") in ACTIVE_STATUSES:
+                continue
+            raw_w = t.get("watch")
+            if isinstance(raw_w, dict) and raw_w.get("asked"):
+                if t.get("status") == "done":
+                    ev = str(t.get("evidence") or "").strip()
+                    why = f"task done: {ev}" if ev else "task closed"
+                else:
+                    why = "task dropped"
+                _resolve_asked(t, why, resolve)
+    active = [t for t in all_recs if t.get("status") in ACTIVE_STATUSES]
     if only is not None:
         active = [t for t in active if _about(t, rows, only)]
     if not active:

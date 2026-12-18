@@ -851,6 +851,7 @@ struct DashStreamState {
         // A full snapshot starts a new sequence, including legacy frames without a kind.
         var frame = rawFrame
         let basement = frame.removeValue(forKey: "basement") as? [String: Any]
+        frame.removeValue(forKey: "tasks")
         if frame["error"] != nil {
             if let basement { lastBasement = basement }
             return .error(frame, basement: basement)

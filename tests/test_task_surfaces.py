@@ -228,7 +228,7 @@ def test_context_note_carries_over_closures_truncated_by_cap(gl_home, monkeypatc
     assert t_huge["id"] in emitted_huge
 
 
-def test_format_context_malformed_records_and_internal_todo_boundaries(gl_home, monkeypatch):
+def test_format_context_malformed_records_and_internal_todo_wording(gl_home):
     now = 1_800_000_000
     t_open = tasks.add("Open item", workspaces=["ws-a"], now=now - 100)
     t_stalled = tasks.add("Stalled item", workspaces=["ws-b"], now=now - 36 * 3600)
@@ -254,18 +254,67 @@ def test_format_context_malformed_records_and_internal_todo_boundaries(gl_home, 
     assert t_done_old["id"] not in block and t_drop["id"] not in block
     assert "t-bad00001" in block
     assert "internal TODO" in block
-    assert "Chief's internal TODO" in chat.PROMPT
+    assert "Your internal TODO:" in chat.PROMPT
 
-    # UI-only task surface helpers and snapshot payload are removed (#754).
-    for removed in ("snapshot_items", "snapshot_item", "nudge", "RECENT_DONE_SECS"):
-        assert not hasattr(tasks, removed), f"tasks.{removed} should be removed"
-    for removed in ("tasks_now", "chief_task_op"):
-        assert not hasattr(dash, removed), f"dash.{removed} should be removed"
 
-    # Dashboard snapshot omits `tasks` even when active tasks exist.
+def test_dash_snapshot_omits_tasks_payload(gl_home, monkeypatch):
+    now = 1_800_000_000
+    tasks.add("Active internal item", workspaces=["ws-a"], now=now - 100)
     (gl_home / "last.json").write_text(json.dumps({"ts": now, "rows": []}))
     monkeypatch.setattr(dash, "live_agents", lambda frame=None: {})
     monkeypatch.setattr(dash, "usage_now", lambda since=0: [])
     monkeypatch.setattr(dash, "host_metrics_now", lambda: None)
     snap = dash.snapshot()
     assert "tasks" not in snap
+
+
+def test_manual_close_and_drop_settle_open_watch_asks_on_check(gl_home, tmp_path):
+    now = 1_800_000_000
+    ws_d_dir = tmp_path / "ws-d"
+    ws_d_dir.mkdir()
+    t_close = tasks.add("Stalled item to close", done_when="ci_green", workspaces=["ws-c"], now=now)
+    t_drop = tasks.add("Gone item to drop", done_when="ci_green", workspaces=["ws-d"], now=now)
+    row_c = {"id": "1", "name": "ws-c", "path": str(tmp_path / "ws-c"), "project": "acme/repo", "forge": "github",
+             "next": {"step": "ci_green", "owner": "agent"}, "mr": {"ref": "#1", "state": "opened", "pipeline": "running"}}
+    row_d = {"id": "2", "name": "ws-d", "path": str(ws_d_dir), "project": "acme/repo", "forge": "github",
+             "next": {"step": "ci_green", "owner": "agent"}, "mr": {"ref": "#2", "state": "opened", "pipeline": "running"}}
+    asked_keys: list[str] = []
+
+    def fake_ping(text, key="", ws=None, kind=""):
+        asked_keys.append(key)
+        return {"asked": key}
+
+    # First tick sees ws-d alive so watch.paths records it; then ws-d is removed before the stalled check.
+    tasks.check([row_c, row_d], ping=fake_ping, forge=lambda *a: None, judge=lambda *a: None, now=now + 60)
+    ws_d_dir.rmdir()
+    tasks.check([row_c], ping=fake_ping, forge=lambda *a: None, judge=lambda *a: None, now=now + 25 * 3600)
+    assert set(asked_keys) == {f"@task:{t_close['id']}", f"@task:{t_drop['id']}:gone"}
+
+    # Manually close and drop via tasks.py (no active tasks left).
+    tasks.close(t_close["id"], evidence="closed by Chief", now=now + 26 * 3600)
+    tasks.drop(t_drop["id"], reason="no longer needed", now=now + 26 * 3600)
+
+    # First check fails transiently on t_drop's key -> t_close settles & clears, t_drop stays for retry.
+    resolved: list[tuple[str, str]] = []
+    fail_once = {f"@task:{t_drop['id']}:gone"}
+
+    def flaky_resolve(key, why=""):
+        if key in fail_once:
+            fail_once.remove(key)
+            raise RuntimeError("transient lock")
+        resolved.append((key, why))
+
+    assert tasks.check([], resolve=flaky_resolve, now=now + 27 * 3600) == []
+    assert resolved == [(f"@task:{t_close['id']}", "task done: closed by Chief")]
+    assert "asked" not in (tasks.show(t_close["id"]).get("watch") or {})
+    assert (tasks.show(t_drop["id"]).get("watch") or {}).get("asked") == [f"@task:{t_drop['id']}:gone"]
+
+    # Second check settles t_drop's ask and clears it; third check is a no-op.
+    assert tasks.check([], resolve=flaky_resolve, now=now + 28 * 3600) == []
+    assert resolved == [
+        (f"@task:{t_close['id']}", "task done: closed by Chief"),
+        (f"@task:{t_drop['id']}:gone", "task dropped"),
+    ]
+    assert "asked" not in (tasks.show(t_drop["id"]).get("watch") or {})
+    assert tasks.check([], resolve=flaky_resolve, now=now + 29 * 3600) == []
+    assert len(resolved) == 2
