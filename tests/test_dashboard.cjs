@@ -8353,16 +8353,98 @@ test("#650 Center top bar: All clear until, round pending, banner waiting with r
   }));
   assert.equal((await page.locator(".bar .deskline[data-state=clear]").textContent()).trim(), "All clear until 16:30 · 2 working");
 
-  // 4. Responsive check at 900px and 480px: top bar never overflows or clips attention count
-  for (const width of [900, 480]) {
+  // 4. Icon .ic class, status color preservation on hover (light & dark), and narrow-width non-shrinking under truncation
+  await page.evaluate(ts => mc.decisions({
+    pings: [
+      {id: "p-auto-fail", text: "Nightly automation failed\nOptions: Retry | Skip", options: ["Retry", "Skip"], ts: ts + 30, ws: [], ping: true, delivery: "banner", kind: "automation-failed",
+       bannerReason: "Couldn’t wait for 16:30: automation failed (1/3 today)", bannerShortReason: "automation failed"},
+    ],
+    approvals: [], busy: false, claude: true,
+    desk: {nextRound: "16:30", budgetLeft: 2, budgetTotal: 3, awayUntil: null, quiet: false},
+  }), now);
+  await page.mouse.move(0, 0);
+  for (const look of ["light", "dark"]) {
+    await page.evaluate(l => { document.documentElement.dataset.appearance = l }, look);
+    const bBtn = page.locator(".bar button.deskline[data-state=banner]");
+    const restColors = await bBtn.evaluate(el => {
+      const svg = el.querySelector("svg");
+      return {hasIc: !!svg && svg.classList.contains("ic"), btn: getComputedStyle(el).color, svg: svg ? getComputedStyle(svg).color : ""};
+    });
+    assert.equal(restColors.hasIc, true, `banner icon has .ic class (${look})`);
+    assert.equal(restColors.svg, restColors.btn, `banner icon matches status fg at rest (${look})`);
+    await bBtn.hover();
+    const hoverColors = await bBtn.evaluate(el => {
+      const svg = el.querySelector("svg.ic");
+      return {btn: getComputedStyle(el).color, svg: svg ? getComputedStyle(svg).color : ""};
+    });
+    assert.notEqual(hoverColors.btn, restColors.btn, `banner label shifts to default fg on hover (${look})`);
+    assert.equal(hoverColors.svg, restColors.svg, `banner icon keeps amber status fg on hover (${look})`);
+    await page.mouse.move(0, 0);
+  }
+  await page.evaluate(() => { delete document.documentElement.dataset.appearance });
+
+  for (const width of [760, 640]) {
+    await page.setViewportSize({width, height: 700});
+    const iconGeom = await page.evaluate(() => {
+      const line = document.querySelector(".bar .deskline[data-state=banner]");
+      const svg = line && line.querySelector("svg.ic");
+      const dlt = line && line.querySelector(".dlt");
+      const r = svg ? svg.getBoundingClientRect() : null;
+      return {
+        hasIc: !!svg,
+        w: r ? r.width : 0,
+        h: r ? r.height : 0,
+        dltScroll: dlt ? dlt.scrollWidth : 0,
+        dltClient: dlt ? dlt.clientWidth : 0,
+      };
+    });
+    assert.equal(iconGeom.hasIc, true, `banner svg.ic rendered at ${width}px`);
+    assert.ok(iconGeom.w >= 11.9 && iconGeom.h >= 11.9, `banner svg.ic never squashes under truncation at ${width}px: ${JSON.stringify(iconGeom)}`);
+    if (width === 640) assert.ok(iconGeom.dltScroll > iconGeom.dltClient, `label actually truncates at 640px: ${JSON.stringify(iconGeom)}`);
+  }
+
+  // Also verify round and clear state icons keep .ic class, token-distinct colors, and >=12px width at 640px
+  await page.evaluate(ts => mc.decisions({
+    pings: [{id: "p-desk-2", text: "work-a: review verdict?\nOptions: Approve | Hold", options: ["Approve", "Hold"], ts, ws: ["work-a"], ping: true, delivery: "desk", kind: "review-verdict"}],
+    approvals: [], busy: false, claude: true,
+    desk: {nextRound: "12:30", budgetLeft: 3, budgetTotal: 3, awayUntil: null, quiet: false},
+  }), now);
+  const roundGeom = await page.evaluate(() => {
+    const line = document.querySelector(".bar button.deskline[data-state=round]");
+    const svg = line && line.querySelector("svg.ic");
+    const r = svg ? svg.getBoundingClientRect() : null;
+    return {hasIc: !!svg, w: r ? r.width : 0, h: r ? r.height : 0, btnColor: line ? getComputedStyle(line).color : "", svgColor: svg ? getComputedStyle(svg).color : ""};
+  });
+  assert.equal(roundGeom.hasIc, true, "round deskline svg has .ic class");
+  assert.ok(roundGeom.w >= 11.9 && roundGeom.h >= 11.9, `round svg.ic never squashes at 640px: ${JSON.stringify(roundGeom)}`);
+  assert.notEqual(roundGeom.svgColor, roundGeom.btnColor, "round icon uses muted fg distinct from default label");
+
+  await page.evaluate(() => mc.decisions({
+    pings: [], approvals: [], busy: false, claude: true,
+    desk: {nextRound: "16:30", budgetLeft: 3, budgetTotal: 3, awayUntil: null, quiet: false},
+  }));
+  const clearGeom = await page.evaluate(() => {
+    const line = document.querySelector(".bar .deskline[data-state=clear]");
+    const svg = line && line.querySelector("svg.ic");
+    const r = svg ? svg.getBoundingClientRect() : null;
+    return {hasIc: !!svg, w: r ? r.width : 0, h: r ? r.height : 0, lineColor: line ? getComputedStyle(line).color : "", svgColor: svg ? getComputedStyle(svg).color : ""};
+  });
+  assert.equal(clearGeom.hasIc, true, "clear deskline svg has .ic class");
+  assert.ok(clearGeom.w >= 11.9 && clearGeom.h >= 11.9, `clear svg.ic never squashes at 640px: ${JSON.stringify(clearGeom)}`);
+  assert.notEqual(clearGeom.svgColor, clearGeom.lineColor, "clear icon uses faint fg distinct from muted label");
+
+  // 5. Responsive check at 900px, 600px (deskwrap hidden cleanly), and 480px: top bar never overflows or clips attention count
+  for (const width of [900, 600, 480]) {
     await page.setViewportSize({width, height: 700});
     const geom = await page.evaluate(() => {
       const bar = document.getElementById("bar");
       const title = bar.querySelector(".title");
-      return {barScroll: bar.scrollWidth, barClient: bar.clientWidth, titleRect: title.getBoundingClientRect().width};
+      const dw = bar.querySelector(".deskwrap");
+      return {barScroll: bar.scrollWidth, barClient: bar.clientWidth, titleRect: title.getBoundingClientRect().width, deskHidden: getComputedStyle(dw).display === "none"};
     });
     assert.ok(geom.barScroll <= geom.barClient + 1, `bar overflow at ${width}px: ${JSON.stringify(geom)}`);
     assert.ok(geom.titleRect > 40, `title intact at ${width}px`);
+    if (width <= 600) assert.equal(geom.deskHidden, true, `deskwrap hides cleanly at ${width}px`);
   }
 });
 
