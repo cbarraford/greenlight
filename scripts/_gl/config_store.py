@@ -1,0 +1,197 @@
+"""Mtime-cached config.json reader, atomic validated updater, and schema validator.
+
+Stdlib-only leaf module (Tier 0): must not import any top-level `scripts/*.py` module.
+"""
+from __future__ import annotations
+
+import copy
+import json
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from . import paths, state_io
+
+DEFAULT_AGENTS: tuple[str, ...] = ("claude", "codex", "agy")
+
+DEFAULTS: dict[str, Any] = {
+    "me": None,
+    "review_bot": None,
+    "agents": list(DEFAULT_AGENTS),
+    "bins": {},
+    "harnesses": {},
+    "model_fallbacks": {},
+    "llm_harness": "claude",
+    "merge_method": "merge",
+    "auto_ready": False,
+    "auto_merge": False,
+    "auto_stack": False,
+    "require_human_approval": True,
+    "adopt": {"cap": 10, "roles": ["author", "reviewer"]},
+    "intake": None,
+    "blocking": None,
+    "suggest_rules": [],
+    "name": "greenlight",
+    "scan_fresh_secs": 0,
+    "mr_cache_ttl": 600,
+    "mr_cache_full_every": 6,
+    "forge_concurrency": 8,
+    "forges": {},
+    "delivery": {},
+}
+
+_NONE_TYPE = type(None)
+
+# Known top-level config.json keys and their accepted runtime types.
+# Used by validate_config() to warn on unknown or mistyped keys while keeping runtime forward-compatible.
+SCHEMA: dict[str, tuple[type[Any], ...]] = {
+    "me": (str, _NONE_TYPE),
+    "review_bot": (str, _NONE_TYPE),
+    "agents": (list,),
+    "bins": (dict,),
+    "harnesses": (dict,),
+    "model_fallbacks": (dict,),
+    "llm_harness": (str,),
+    "merge_method": (str,),
+    "auto_ready": (bool,),
+    "auto_merge": (bool,),
+    "auto_stack": (bool,),
+    "require_human_approval": (bool,),
+    "adopt": (dict,),
+    "intake": (dict, _NONE_TYPE),
+    "blocking": (dict, _NONE_TYPE),
+    "suggest_rules": (list,),
+    "name": (str,),
+    "scan_fresh_secs": (int, float),
+    "mr_cache_ttl": (int, float),
+    "mr_cache_full_every": (int,),
+    "forge_concurrency": (int,),
+    "forges": (dict,),
+    "delivery": (dict,),
+    # Optional subsystem sections across scripts/
+    "ade": (str, _NONE_TYPE),
+    "ade_set_because": (str, _NONE_TYPE),
+    "audit": (dict,),
+    "auto": (dict,),
+    "autonomy": (dict,),
+    "bughunt": (dict,),
+    "chat_context": (dict, int, _NONE_TYPE),
+    "ci_intel": (dict,),
+    "finish_first": (bool, dict),
+    "full_send": (dict,),
+    "host_metrics": (dict,),
+    "hosts": (dict, list),
+    "ios": (dict,),
+    "local_gates": (dict,),
+    "macos": (dict,),
+    "orchestrator": (dict,),
+    "routing": (dict,),
+    "scrollback_lines": (int,),
+    "self_update": (dict,),
+    "subscriptions": (dict,),
+    "system_one": (str, dict, _NONE_TYPE),
+    "tryout": (dict,),
+    "usage": (dict,),
+    "verify": (dict,),
+    "web": (dict,),
+    "web_terminal": (dict,),
+    "webhooks": (dict,),
+}
+
+
+def config_path(path: str | Path | None = None) -> Path:
+    """Return the active `config.json` path."""
+    return Path(path) if path is not None else paths.state_path("config.json")
+
+
+def _matches_types(val: Any, expected: tuple[type[Any], ...]) -> bool:
+    if isinstance(val, bool):
+        return bool in expected
+    return isinstance(val, expected)
+
+
+def _format_types(expected: tuple[type[Any], ...]) -> str:
+    names = ["null" if t is _NONE_TYPE else t.__name__ for t in expected]
+    return " | ".join(names)
+
+
+def validate_config(cfg: Any) -> list[str]:
+    """Validate a raw `config.json` object, returning warning strings for unknown or mistyped top-level keys."""
+    if not isinstance(cfg, dict):
+        return [f"config must be a JSON object, got {type(cfg).__name__}"]
+    warnings: list[str] = []
+    for key, val in cfg.items():
+        if not isinstance(key, str):
+            warnings.append(f"non-string key {key!r}")
+            continue
+        expected = SCHEMA.get(key)
+        if expected is None:
+            warnings.append(f"unknown key {key!r}")
+        elif not _matches_types(val, expected):
+            warnings.append(f"key {key!r}: expected {_format_types(expected)}, got {type(val).__name__}")
+    return warnings
+
+
+def config(
+    *,
+    path: str | Path | None = None,
+    defaults: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Return mtime-cached effective config (`defaults` merged with `config.json`)."""
+    base = copy.deepcopy(DEFAULTS if defaults is None else defaults)
+    raw = state_io.stat_cached_json(config_path(path), default=None, copy_result=False)
+    if not isinstance(raw, dict):
+        return base
+    merged = {**base, **copy.deepcopy(raw)}
+    return merged
+
+
+def get_section(
+    name: str,
+    default: Any = None,
+    *,
+    path: str | Path | None = None,
+) -> Any:
+    """Return a single top-level config section (or `default` when absent)."""
+    cfg = config(path=path)
+    if name in cfg:
+        return cfg[name]
+    return copy.deepcopy(default)
+
+
+def update(
+    patch_or_fn: dict[str, Any] | Callable[[dict[str, Any]], dict[str, Any] | None],
+    *,
+    path: str | Path | None = None,
+    mode: int = 0o600,
+) -> dict[str, Any]:
+    """Atomically read-modify-write `config.json` under `config.lock` with `0600` permissions.
+
+    Accepts either a dict patch (shallow-merged into the on-disk JSON object) or a mutator
+    callable `fn(raw) -> dict | None`. Returns the merged effective config.
+    """
+    p = config_path(path)
+    lock = p.parent / "config.lock"
+    with state_io.file_lock(lock, mode=mode):
+        raw: dict[str, Any] = {}
+        if p.exists():
+            try:
+                loaded = json.loads(p.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                raise ValueError(f"cannot update invalid {p}: {exc}") from exc
+            if not isinstance(loaded, dict):
+                raise ValueError(f"cannot update {p}: expected a JSON object")
+            raw = loaded
+        if callable(patch_or_fn):
+            res = patch_or_fn(raw)
+            updated = raw if res is None else res
+        elif isinstance(patch_or_fn, dict):
+            updated = {**raw, **patch_or_fn}
+        else:
+            raise TypeError("patch_or_fn must be a dict or callable")
+        if not isinstance(updated, dict):
+            raise ValueError("updated config must be a JSON object")
+        text = json.dumps(updated, indent=2) + "\n"
+        state_io.write_private_atomic(p, text, mode=mode)
+        state_io.clear_json_cache(p)
+    return {**copy.deepcopy(DEFAULTS), **copy.deepcopy(updated)}

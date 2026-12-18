@@ -63,7 +63,17 @@ import greenlight  # noqa: E402
 ACTIVE_MINUTES = 30
 FRESH_HOURS = 48
 ME = greenlight.ME
-LOG = greenlight.STATE / "log.jsonl"
+from _gl import paths as _paths
+
+
+def _log_file() -> Path:
+    return globals().get("LOG") or _paths.state_path("log.jsonl")
+
+
+def __getattr__(name: str):
+    if name == "LOG":
+        return _paths.state_path("log.jsonl")
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 NOW_MS = time.time() * 1000
 MR_REF = re.compile(r"^(?:Review|Merge) [!#](\d+)\b")  # greenlight's workspace comments: "Review !1768: ..." / "Merge #12: ..."
 MR_BRANCH = re.compile(r"^mr-(\d+)$")  # review checkouts of someone else's MR: `mr-1768`
@@ -751,10 +761,11 @@ def scan():
 
 
 def log(entry):
-    LOG.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    log_f = _log_file()
+    log_f.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     with contextlib.suppress(OSError):
-        os.chmod(LOG.parent, 0o700)
-    fd = os.open(LOG, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        os.chmod(log_f.parent, 0o700)
+    fd = os.open(log_f, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
     with os.fdopen(fd, "a") as f:
         f.write(json.dumps({"ts": int(time.time()), **entry}) + "\n")
     diag.event("cleanup", ws_h=diag.h(entry.get("name")), ok=entry.get("removed"),  # not reason: it's text with names in it

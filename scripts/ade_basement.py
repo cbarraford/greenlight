@@ -35,10 +35,41 @@ import diag
 import worktrunk
 from ade_common import MENU_ITEM_RE, agy_bg_tasks, bg_shells, draft, prompt_ask, git, git_info, goals, plain, repo_list, screen_line, screen_state
 
-HOME = Path(os.environ.get("GREENLIGHT_HOME") or Path.home() / ".greenlight")
-REPOS, BRIEFS = HOME / "repos.json", HOME / "briefs"
-STARTS = HOME / "work-starts.json"  # {pane key: ms}: when each pane's agent that's working now started
-RUN_STARTS = HOME / "run-starts.json"  # {pane key: {start, active, state}}: active run clock across pauses/flickers
+from _gl import paths as _paths
+
+
+def _home() -> Path:
+    return globals().get("HOME") or _paths.home()
+
+
+def _repos() -> Path:
+    return globals().get("REPOS") or (_home() / "repos.json")
+
+
+def _briefs() -> Path:
+    return globals().get("BRIEFS") or (_home() / "briefs")
+
+
+def _starts() -> Path:
+    return globals().get("STARTS") or (_home() / "work-starts.json")
+
+
+def _run_starts() -> Path:
+    return globals().get("RUN_STARTS") or (_home() / "run-starts.json")
+
+
+def __getattr__(name: str):
+    if name == "HOME":
+        return _paths.home()
+    if name == "REPOS":
+        return _paths.state_path("repos.json")
+    if name == "BRIEFS":
+        return _paths.state_path("briefs")
+    if name == "STARTS":
+        return _paths.state_path("work-starts.json")
+    if name == "RUN_STARTS":
+        return _paths.state_path("run-starts.json")
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 RUN_IDLE_GRACE_MS = 30_000  # brief done flickers (< 30 s) keep the same run elapsed clock
 FRESH_ACTIVITY_MS = 60_000  # ignore stale window_activity older than this when starting a new run
 SEP = tmux_screen.SEP
@@ -423,7 +454,7 @@ def pane_states(listing=None):
     """Map Basement tmux session -> {state, title, ...} for every agent or OSC 7501 pane on TMUX_SOCKET."""
     recs, now_ms = _load_recs(), int(time.time() * 1000)
     run_before = _load_run_starts()
-    osc_states = osc.load_all_states(HOME)
+    osc_states = osc.load_all_states(_home())
     global _KIDS
     if external.TTL == 0:
         _KIDS = (0.0, {})
@@ -432,7 +463,7 @@ def pane_states(listing=None):
 
 def saved():
     try:
-        return [r for r in json.loads(REPOS.read_text()) if isinstance(r, str)]
+        return [r for r in json.loads(_repos().read_text()) if isinstance(r, str)]
     except (OSError, ValueError):
         return []
 
@@ -463,7 +494,7 @@ def _load_json_dict(path):
 
 
 def _load_starts():
-    return _load_json_dict(STARTS)
+    return _load_json_dict(_starts())
 
 
 def _write_json_0600(path, data):
@@ -485,7 +516,7 @@ def _save_json_0600(path, data):
 
 
 def _save_starts(starts):
-    _save_json_0600(STARTS, starts)
+    _save_json_0600(_starts(), starts)
 
 
 def _valid_run_rec(v, now_ms=0):
@@ -506,18 +537,19 @@ def _new_run_start(at_ms, now_ms):
 
 
 def _load_run_starts():
-    return _load_json_dict(RUN_STARTS)
+    return _load_json_dict(_run_starts())
 
 
 def _note_run_start(key, at_ms):
     if not key or type(at_ms) is not int or at_ms <= 0:
         return
     with contextlib.suppress(OSError):
-        RUN_STARTS.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        with ade_common.locked(RUN_STARTS):
+        rs = _run_starts()
+        rs.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with ade_common.locked(rs):
             disk = _load_run_starts()
             disk[key] = {"start": at_ms, "active": at_ms, "state": "working"}
-            _save_json_0600(RUN_STARTS, disk)
+            _save_json_0600(_run_starts(), disk)
 
 
 def _resolve_run_rec(k, disk, before, now_ms):
@@ -562,8 +594,9 @@ def _sync_run_starts(before, seen, now_ms):
     if not seen and not before:
         return
     with contextlib.suppress(OSError):
-        RUN_STARTS.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        with ade_common.locked(RUN_STARTS):
+        rs = _run_starts()
+        rs.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with ade_common.locked(rs):
             sync_now = max(now_ms, int(time.time() * 1000))
             disk = _load_run_starts()
             merged: dict[str, dict] = {
@@ -594,7 +627,7 @@ def _sync_run_starts(before, seen, now_ms):
                 elif rec is not None and sync_now - rec["active"] < RUN_IDLE_GRACE_MS:
                     merged[k] = {"start": rec["start"], "active": rec["active"], "state": "done"}
             if merged != disk:
-                _save_json_0600(RUN_STARTS, merged)
+                _save_json_0600(_run_starts(), merged)
 
 
 def _sync_starts(before, working):
@@ -602,8 +635,9 @@ def _sync_starts(before, working):
     if not working and not before:
         return
     with contextlib.suppress(OSError):  # a listing never fails over it: the clock just restarts
-        STARTS.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        with ade_common.locked(STARTS):
+        st = _starts()
+        st.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with ade_common.locked(st):
             disk = _load_starts()
             # Preserve entries concurrently added/restarted while this poll was in flight
             merged: dict[str, int] = {
@@ -622,17 +656,17 @@ def _sync_starts(before, working):
 
 
 def _save_repos(repos):
-    state_io.write_json_atomic(REPOS, repos, indent=1)
+    state_io.write_json_atomic(_repos(), repos, indent=1)
 
 
 def remember(repo):
-    with ade_common.locked(REPOS):
+    with ade_common.locked(_repos()):
         if repo not in (have := saved()):
             _save_repos([*have, repo])
 
 
 def forget(repo):
-    with ade_common.locked(REPOS):
+    with ade_common.locked(_repos()):
         if repo in (have := saved()):
             _save_repos([r for r in have if r != repo])
 
@@ -978,7 +1012,7 @@ def _worktrees(target=None, *, display=False, with_pane_states=False):
         with _KIDS_LOCK:
             _KIDS = (0.0, {})
     recs, now_ms = _load_recs(), int(time.time() * 1000)
-    osc_states = osc.load_all_states(HOME)
+    osc_states = osc.load_all_states(_home())
     missing_git = [p for p in scan_paths if p not in cwd_infos]
     if len(missing_git) + len(owned_panes) > 0:
         with ThreadPoolExecutor(max_workers=8) as ex:
@@ -1076,7 +1110,7 @@ def show(worktree_id):
         with _KIDS_LOCK:
             _KIDS = (0.0, {})
     recs, now_ms = _load_recs(), int(time.time() * 1000)
-    osc_states = osc.load_all_states(HOME)
+    osc_states = osc.load_all_states(_home())
     before, run_before = _load_starts(), _load_run_starts()
     if mine:
         with ThreadPoolExecutor(max_workers=min(8, len(mine) + 1)) as ex:
@@ -1364,7 +1398,7 @@ _LAUNCH_GRACE_SECS = 60
 
 def _launch_lock():
     """Single exclusive lock serializing launch's live-agent check and tmux spawn without leaking per-worktree lock files."""
-    return ade_common.locked(HOME / "locks" / "launch")
+    return ade_common.locked(_home() / "locks" / "launch")
 
 
 def _session_launched(session):
@@ -1442,8 +1476,9 @@ def launch(path, agent, prompt, model=None, effort=None, subscription=None):
         if active := _live_working_agent(path):
             raise RuntimeError(f"{active[0]} is already working in {path} ({active[1]}): no second agent beside it")
         if prompt and ("\n" in prompt or len(prompt.encode()) > 800):  # as herdr: a long brief goes by file
-            BRIEFS.mkdir(mode=0o700, parents=True, exist_ok=True)
-            brief = BRIEFS / f"{Path(path).name}-{int(time.time())}-{secrets.token_hex(4)}.md"
+            br = _briefs()
+            br.mkdir(mode=0o700, parents=True, exist_ok=True)
+            brief = br / f"{Path(path).name}-{int(time.time())}-{secrets.token_hex(4)}.md"
             fd = os.open(str(brief), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(fd, "w") as bf:
                 bf.write(prompt)
@@ -1511,7 +1546,7 @@ def _spawn(s, path, agent, argv, respawn=False, env_path=None, extra_env=None, u
     spawn_cmd = ["/bin/sh", "-c", shell_cmd] if non_posix else [shell_cmd]
     env_flags: list[str] = []
     env_map: dict[str, str] = {"GREENLIGHT_SESSION": s, "GREENLIGHT_TMUX_SOCKET": TMUX_SOCKET,
-                               "GREENLIGHT_HOME": str(HOME),
+                               "GREENLIGHT_HOME": str(_home()),
                                "GREENLIGHT_WORKSPACE": os.path.abspath(env_path or path),
                                "GREENLIGHT_LAUNCH": "1"}
     env_map.update(extra_env or {})
@@ -1548,7 +1583,7 @@ def _spawn(s, path, agent, argv, respawn=False, env_path=None, extra_env=None, u
         import pane_log
 
         pipe_cmd = pane_log.pipe_command(
-            str(Path(__file__).resolve().parent.parent), str(HOME), TMUX_SOCKET,
+            str(Path(__file__).resolve().parent.parent), str(_home()), TMUX_SOCKET,
             session=s, cwd=path, agent=agent, python=sys.executable,
         )
         tmux_args.extend([";", "if", "-F", "-t", f"={s}:", "#{pane_pipe}", "", f"pipe-pane -O -t ={s}: " + pane_log.tmux_quote(pipe_cmd)])
@@ -1560,7 +1595,7 @@ def _spawn(s, path, agent, argv, respawn=False, env_path=None, extra_env=None, u
 def _revive_file():
     """{"server": the tmux server's start (s), "agents": {session: {path, cwd, harness[, sid]}}} (revive()), one per socket: a
     scan of another server (a test's, --uitest's) never records over, or revives, this one's."""
-    return HOME / f"revive.{TMUX_SOCKET}.json"
+    return _home() / f"revive.{TMUX_SOCKET}.json"
 
 
 def _server_start():

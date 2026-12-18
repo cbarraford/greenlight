@@ -14,7 +14,17 @@ import diag
 import local_gates
 from _gl import ssh_util, state_io
 
-HOME = Path(os.environ.get("GREENLIGHT_HOME") or Path.home() / ".greenlight")
+from _gl import paths as _paths
+
+
+def _home() -> Path:
+    return globals().get("HOME") or _paths.home()
+
+
+def __getattr__(name: str):
+    if name == "HOME":
+        return _paths.home()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 STATES = {"pause": "paused", "complete": "complete", "archive": "archived", "reopen": "active", "promote": "forge"}
 
 
@@ -29,7 +39,7 @@ def record_file(path):
     admin = admin.resolve()
     st = admin.stat()
     key = hashlib.sha256(os.fsencode(f"{admin}:{st.st_dev}:{st.st_ino}")).hexdigest()
-    return HOME / "local-workspaces" / f"{key}.json"
+    return _home() / "local-workspaces" / f"{key}.json"
 
 
 def update(path, *, require_local=False, initialize=False, **changes):
@@ -92,7 +102,7 @@ def profile_plan(root, name):
 
     info = ade_common.git_info(str(root))
     main = info["repoId"]
-    catalog = state_io.read_json(HOME / "run-profiles.json", {})
+    catalog = state_io.read_json(_home() / "run-profiles.json", {})
     if not isinstance(catalog, dict) or not isinstance(profiles := catalog.get(main, {}), dict):
         raise ValueError("expected profiles grouped by main checkout path")
     if not isinstance(p := profiles.get(name), dict):
@@ -160,7 +170,7 @@ def remote(plan, action, base):
 
 def server_file(root, name):
     key = hashlib.sha256(name.encode()).hexdigest()
-    return HOME / "profile-servers" / record_file(root).stem / f"{key}.json"
+    return _home() / "profile-servers" / record_file(root).stem / f"{key}.json"
 
 
 def stop_profile(root, name, expected):

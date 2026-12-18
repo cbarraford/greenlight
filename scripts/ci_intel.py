@@ -47,9 +47,29 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import diag  # noqa: E402
 
-STATE = Path(os.environ.get("GREENLIGHT_HOME") or Path.home() / ".greenlight")
-LEDGER = STATE / "ci_intel.json"
-LOGS = STATE / "ci_intel" / "logs"
+from _gl import paths as _paths
+
+
+def _state() -> Path:
+    return globals().get("STATE") or _paths.home()
+
+
+def _ledger() -> Path:
+    return globals().get("LEDGER") or (_state() / "ci_intel.json")
+
+
+def _logs() -> Path:
+    return globals().get("LOGS") or (_state() / "ci_intel" / "logs")
+
+
+def __getattr__(name: str):
+    if name == "STATE":
+        return _paths.home()
+    if name == "LEDGER":
+        return _paths.state_path("ci_intel.json")
+    if name == "LOGS":
+        return _paths.state_path("ci_intel", "logs")
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 DEFAULTS = {"window_hours": 6, "min_branches": 2, "max_fetch": 6, "retry_cap": 1, "defer_mins": 20}
 RETRY_SETTLE = 300  # s a job the forge re-ran is left out of gate's decision (a scan still showing it failed is lag): no
                     # second retry for it, and a skip when nothing else failed
@@ -292,7 +312,7 @@ def clear_caches():
 
 def opts():
     global _OPTS_CACHE
-    cfg_path = STATE / "config.json"
+    cfg_path = _state() / "config.json"
     try:
         st = cfg_path.stat()
         key = (str(cfg_path), *diag.stat_key(cfg_path, st))
@@ -322,7 +342,7 @@ def blank():
 
 def load():
     try:
-        d = json.loads(LEDGER.read_text())
+        d = json.loads(_ledger().read_text())
         return blank() | d if isinstance(d, dict) else blank()
     except (OSError, ValueError):
         return blank()
@@ -331,8 +351,9 @@ def load():
 @contextlib.contextmanager
 def locked():
     """The ledger for a read-modify-write: saved atomically on a clean exit."""
-    STATE.mkdir(parents=True, exist_ok=True)
-    with open(STATE / ".ci_intel.lock", "w") as fh:
+    st = _state()
+    st.mkdir(parents=True, exist_ok=True)
+    with open(st / ".ci_intel.lock", "w") as fh:
         fcntl.flock(fh, fcntl.LOCK_EX)
         led = load()
         yield led
@@ -362,12 +383,13 @@ def prune(led, now=None):
 
 def save(led):
     prune(led)
-    STATE.mkdir(parents=True, exist_ok=True)
-    tmp = LEDGER.with_suffix(f".{os.getpid()}.tmp")
+    _state().mkdir(parents=True, exist_ok=True)
+    led = _ledger()
+    tmp = led.with_suffix(f".{os.getpid()}.tmp")
     try:
         tmp.write_text(json.dumps(led, separators=(",", ":")))
         os.chmod(tmp, 0o600)
-        os.replace(tmp, LEDGER)
+        os.replace(tmp, led)
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
@@ -475,11 +497,11 @@ def retry_cmd(forge, project, job):
 
 
 def _log_file(project, jid):
-    return LOGS / (hashlib.sha1(f"{project}|{jid}".encode()).hexdigest()[:16] + ".log")
+    return _logs() / (hashlib.sha1(f"{project}|{jid}".encode()).hexdigest()[:16] + ".log")
 
 
 def _cache_log(project, jid, text, *, prune_old=True):
-    LOGS.mkdir(parents=True, exist_ok=True, mode=0o700)
+    _logs().mkdir(parents=True, exist_ok=True, mode=0o700)
     f = _log_file(project, jid)
     tmp = f.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
     try:
@@ -496,7 +518,7 @@ def _cache_log(project, jid, text, *, prune_old=True):
 
 def _prune_log_cache():
     with contextlib.suppress(OSError):
-        logs = sorted(LOGS.glob("*.log"), key=lambda p: p.stat().st_mtime, reverse=True)
+        logs = sorted(_logs().glob("*.log"), key=lambda p: p.stat().st_mtime, reverse=True)
         for old in logs[MAX_LOGS:]:
             old.unlink(missing_ok=True)
 
@@ -1102,7 +1124,7 @@ def gate(r, card, o=None, now=None):
 
 def _load_decisions_cached():
     global _DECISIONS_CACHE
-    f = STATE / "decisions.jsonl"
+    f = _state() / "decisions.jsonl"
     try:
         st = f.stat()
     except OSError:

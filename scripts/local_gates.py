@@ -62,8 +62,23 @@ sys.path.insert(0, str(HERE))
 import diag  # noqa: E402
 import lifestage  # noqa: E402
 
-STATE = Path(os.environ.get("GREENLIGHT_HOME") or Path.home() / ".greenlight")
-CACHE = STATE / "stages"
+from _gl import paths as _paths
+
+
+def _state() -> Path:
+    return globals().get("STATE") or _paths.home()
+
+
+def _cache() -> Path:
+    return globals().get("CACHE") or (_state() / "stages")
+
+
+def __getattr__(name: str):
+    if name == "STATE":
+        return _paths.home()
+    if name == "CACHE":
+        return _paths.state_path("stages")
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 PHASES = ("push", "verify")
 DEFAULT_TIMEOUT, MAX_TIMEOUT = 120, 1800
 FAIL_TTL, PRUNE_DAYS = 900, 30
@@ -220,7 +235,7 @@ def _cache_file(path, gate):
     """One file per (worktree, gate, command): the record names the tree and base it holds, so the files never pile up."""
     cmd_h = hashlib.sha256(gate["cmd"].encode()).hexdigest()[:16]
     k = "\0".join((os.path.realpath(str(path)), gate["name"], cmd_h, str(gate["timeout"])))
-    return CACHE / f"gate-{hashlib.sha1(k.encode()).hexdigest()[:20]}.json"
+    return _cache() / f"gate-{hashlib.sha1(k.encode()).hexdigest()[:20]}.json"
 
 
 def cached(path, gate, tree, base=None):
@@ -248,7 +263,7 @@ _PRUNE_INTERVAL = 60.0
 
 
 def _prune(*, force=False):
-    key = str(CACHE)
+    key = str(_cache())
     now = time.monotonic()
     with _PRUNE_LOCK:
         if not force and now - _LAST_PRUNE_BY_DIR.get(key, 0.0) < _PRUNE_INTERVAL:
@@ -257,7 +272,7 @@ def _prune(*, force=False):
             _LAST_PRUNE_BY_DIR.clear()
         _LAST_PRUNE_BY_DIR[key] = now
     cutoff = time.time() - PRUNE_DAYS * 86400
-    for f in CACHE.glob("gate-*.json"):
+    for f in _cache().glob("gate-*.json"):
         with contextlib.suppress(OSError):
             if f.stat().st_mtime < cutoff:
                 f.unlink()
@@ -267,7 +282,7 @@ def store(path, gate, tree, rec, base=None):
     if not tree or not _cacheable(rec):
         return
     try:
-        CACHE.mkdir(parents=True, exist_ok=True)
+        _cache().mkdir(parents=True, exist_ok=True)
         _prune()
         f = _cache_file(path, gate)
         tmp = f.with_suffix(f".{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")

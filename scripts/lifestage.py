@@ -64,7 +64,23 @@ if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ade_common  # noqa: E402
 
-STATE = Path(os.environ.get("GREENLIGHT_HOME") or Path.home() / ".greenlight")
+from _gl import paths as _paths
+
+
+def _state() -> Path:
+    return globals().get("STATE") or _paths.home()
+
+
+def _checks() -> Path:
+    return globals().get("CHECKS") or (_state() / "checks")
+
+
+def __getattr__(name: str):
+    if name == "STATE":
+        return _paths.home()
+    if name == "CHECKS":
+        return _paths.state_path("checks")
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 STAGES = (
     ("define", "Define", (("capture", "Capture"), ("scope", "Scope"), ("done-condition", "Done condition"), ("plan", "Plan"))),
     ("build", "Build", (("set-up", "Set up"), ("implement", "Implement"), ("self-test", "Self-test"), ("propose", "Propose"))),
@@ -103,7 +119,6 @@ def sentence(text):
     return text[:1].upper() + text[1:] + ("" if not text or text[-1] in ".?!" else ".")
 
 
-CHECKS = STATE / "checks"
 AMBIGUOUS = 0.70  # P(ambiguous) over this pauses a new workspace before its agent starts
 AMBIGUITY_Q = ("Is this coding task too ambiguous to start without asking first: would two capable engineers likely build "
                "noticeably different things from it, or not know when they are done?")
@@ -124,11 +139,11 @@ def _record_key(where):
 
 def _file(kind, where):
     """A check's record for a workspace: by its worktree path, or by name before its path is known."""
-    return CHECKS / f"{kind}-{_record_key(where)}.json"
+    return _checks() / f"{kind}-{_record_key(where)}.json"
 
 
 def save(kind, where, data):
-    CHECKS.mkdir(parents=True, exist_ok=True)
+    _checks().mkdir(parents=True, exist_ok=True)
     f = _file(kind, where)
     tmp = f.with_suffix(f".{os.getpid()}.{__import__('uuid').uuid4().hex[:8]}.tmp")
     tmp.write_text(json.dumps(data | {"ts": int(time.time())}))
@@ -150,7 +165,7 @@ def _name_keys(r):
 def _read_record(kind, keys):
     for key in keys:
         try:
-            if isinstance(o := json.loads((CHECKS / f"{kind}-{key}.json").read_text()), dict):
+            if isinstance(o := json.loads((_checks() / f"{kind}-{key}.json").read_text()), dict):
                 return o
         except (OSError, ValueError):
             pass
@@ -292,7 +307,7 @@ def review_scope(target, head, rec):
 
 def checks(r):
     """Evidence for the sub-stages the forge can't show: 1.3's preflight verdict (while the goal is the one judged), 2.3's self-test."""
-    if not os.path.isdir(CHECKS):
+    if not os.path.isdir(_checks()):
         return {"done_condition": None, "self_test": None}
     path_keys = _path_keys(r)
     keys = path_keys + _name_keys(r)
@@ -573,7 +588,7 @@ def blocks(max_age=6 * 3600):
     """blocking.py's last roster scan, {"<project>!<iid>": {reason, why}}: the open MRs someone is waiting on me for.
     Empty when there's none, or none younger than max_age."""
     try:
-        c = json.loads((STATE / "blocks.json").read_text())
+        c = json.loads((_state() / "blocks.json").read_text())
     except (OSError, ValueError):
         return {}
     return c.get("blocks") or {} if time.time() - c.get("ts", 0) <= max_age else {}
@@ -626,7 +641,7 @@ def now(life, agent_state, logged_out=False, block=None, asking=None):
 
 
 def rows():
-    f = STATE / "last.json"
+    f = _state() / "last.json"
     try:
         return json.loads(f.read_text()).get("rows", []) if f.exists() else []
     except (OSError, ValueError):

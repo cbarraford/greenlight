@@ -54,37 +54,17 @@ def _patch_loaded_modules(monkeypatch, home: Path) -> None:
             monkeypatch.setattr(gl, "_REF_RESOLVED_CACHE", {})
 
     bindings: dict[str, dict[str, object]] = {
-        "ade_common": {"GOALS": home / "goals.json"},
-        "ade_basement": {"HOME": home, "REPOS": home / "repos.json", "BRIEFS": home / "briefs",
-                         "STARTS": home / "work-starts.json", "RUN_STARTS": home / "run-starts.json"},
-        "adopt": {"DISMISSED": home / "dismissed.json", "STATE_FILE": home / "adopt.json", "LOG": home / "log.jsonl"},
-        "asks": {"STATE": home, "_spent": [float("inf")]},  # no model call from a test that didn't ask for one
-        "auto": {"STATE": home, "FILE": home / "automations.json", "DIR": home / "auto"},
-        "autonomy": {"STATE": home, "MEMORY": home / "MEMORY.md"},
-        "blocking": {"FILE": home / "blocks.json"},
-        "campaigns": {"STATE": home, "FILE": home / "campaigns.json"},
+        "asks": {"_spent": [float("inf")]},  # no model call from a test that didn't ask for one
+        "autonomy": {"MEMORY": home / "MEMORY.md"},
         "chat": {"DIR": str(home / "chat"), "PIDFILE": str(home / "chat" / "pid"), "CODEX_SESSIONS": str(home / "codex")},
-        "cleanup": {"LOG": home / "log.jsonl"},
-        "dash": {"DASH": home / "dash", "MEMORY": home / "memory"},
-        "decide": {"HOME": home},
-        "decisions": {"STATE": home},
+        "dash": {"MEMORY": home / "memory"},
         "diag": {"_leak": False, "MAX": 5 << 20},
-        "dwim": {"STATE": home, "DWIM": home / "dwim"},
-        "fullsend": {"STATE": home, "FILE": home / "fullsend.json"},
-        "last_agent": {"HOME": home, "FILE": home / "last_agent.json"},
-        "lifestage": {"STATE": home, "CHECKS": home / "checks"},
-        "local_gates": {"STATE": home, "CACHE": home / "stages"},
-        "orchestrate": {"LOG": home / "log.jsonl"},
-        "trust": {"HOME": home, "STORE": home / "trusted_playbooks.json"},
-        "stacks": {"STATE": home, "FILE": home / "stacks.json"},
-        "tasks": {"STATE": home},
-        "usage": {"STATE": home},
-        "ws_state": {"STATE": home, "DIR": home / "state", "MEMORY": home / "memory"},
+        "ws_state": {"MEMORY": home / "memory"},
     }
     if cfg is not None:
-        bindings["auto"]["CONFIG"] = cfg
+        bindings["auto"] = {"CONFIG": cfg}
         bindings["harness"] = {"CONFIG": cfg}
-        bindings["usage"]["CONFIG"] = cfg
+        bindings["usage"] = {"CONFIG": cfg}
 
     for mod_name, attrs in bindings.items():
         mod = sys.modules.get(mod_name)
@@ -104,6 +84,9 @@ def gl_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setenv("GREENLIGHT_ME", "octo")
     monkeypatch.delenv("GREENLIGHT_RUN", raising=False)
     _patch_loaded_modules(monkeypatch, home)
+    state_io = sys.modules.get("_gl.state_io")
+    if state_io is not None and hasattr(state_io, "clear_json_cache"):
+        state_io.clear_json_cache()
     return home
 
 

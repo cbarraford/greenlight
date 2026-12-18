@@ -15,8 +15,17 @@ import urllib.parse
 from pathlib import Path
 
 import bins
+from _gl import paths as _paths
 
-GOALS = Path(os.environ.get("GREENLIGHT_HOME") or Path.home() / ".greenlight") / "goals.json"  # {workspace path: goal}
+
+def _goals() -> Path:
+    return globals().get("GOALS") or _paths.state_path("goals.json")
+
+
+def __getattr__(name: str):
+    if name == "GOALS":
+        return _paths.state_path("goals.json")
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 MENU_ITEM_RE = re.compile(r"[❯›●▸]\s*\d\.")  # a picker's highlighted row: Claude ❯, Codex ›, Gemini ●, agy ▸
 ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\r")
 DIM_RE = re.compile(r"\x1b\[2m.*?(?=\x1b\[(?:0|22)?m|$)")  # dim text: Claude's prompt suggestion, not a draft
@@ -1212,7 +1221,7 @@ def _shells_first_seen(turn, now_ms):
     above the input box): a new turn, or another agent, shows other rows and has its own clock, and an unchanged screen
     keeps its first sighting however long nobody looks. ponytail: an entry goes after 30 days, so a screen untouched that
     long reads as working for one more BG_SHELLS_MAX_H."""
-    f, key = GOALS.with_name("bg-shells.json"), hashlib.sha256(turn.encode()).hexdigest()[:16]
+    f, key = _goals().with_name("bg-shells.json"), hashlib.sha256(turn.encode()).hexdigest()[:16]
     try:
         with locked(f):
             try:
@@ -1346,7 +1355,7 @@ def agent_state(lines, agent=""):
 
 def goals():
     try:
-        return json.loads(GOALS.read_text())
+        return json.loads(_goals().read_text())
     except (OSError, ValueError):
         return {}
 
@@ -1361,12 +1370,13 @@ def locked(f):
 
 
 def set_goal(path, goal):
-    with locked(GOALS):
+    gf = _goals()
+    with locked(gf):
         g = goals()
         g.pop(path, None) if not goal else g.update({path: goal})
-        tmp = GOALS.with_name(f".{GOALS.name}.{os.getpid()}.tmp")
+        tmp = gf.with_name(f".{gf.name}.{os.getpid()}.tmp")
         tmp.write_text(json.dumps(g, indent=1))
-        os.replace(tmp, GOALS)
+        os.replace(tmp, gf)
 
 
 def repo_list(worktrees):

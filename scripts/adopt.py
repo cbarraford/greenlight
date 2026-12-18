@@ -44,9 +44,29 @@ import greenlight  # noqa: E402
 ME = greenlight.ME
 CAP = greenlight.CONFIG["adopt"].get("cap", 10)
 ROLES = {"author": "author_username", "reviewer": "reviewer_username"}
-DISMISSED = greenlight.STATE / "dismissed.json"  # {"<project>!<iid>": {"ts", "why"}}: deleted while the MR was open
-STATE_FILE = greenlight.STATE / "adopt.json"  # {"seen": {key: {id, name}}, "created": {key: ts}}
-LOG = greenlight.STATE / "log.jsonl"
+from _gl import paths as _paths
+
+
+def _dismissed() -> Path:
+    return globals().get("DISMISSED") or _paths.state_path("dismissed.json")
+
+
+def _state_file() -> Path:
+    return globals().get("STATE_FILE") or _paths.state_path("adopt.json")
+
+
+def _log_file() -> Path:
+    return globals().get("LOG") or _paths.state_path("log.jsonl")
+
+
+def __getattr__(name: str):
+    if name == "DISMISSED":
+        return _paths.state_path("dismissed.json")
+    if name == "STATE_FILE":
+        return _paths.state_path("adopt.json")
+    if name == "LOG":
+        return _paths.state_path("log.jsonl")
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def git(path, *args, check=True):
@@ -259,7 +279,8 @@ def row_keys(rows):
 
 
 def removed_by_cleanup(name):
-    for line in (LOG.read_text().splitlines() if LOG.exists() else []):
+    log_f = _log_file()
+    for line in (log_f.read_text().splitlines() if log_f.exists() else []):
         try:
             e = json.loads(line)
         except ValueError:
@@ -277,7 +298,7 @@ def plan(rows=None, rows_ts=None, cap=CAP, now=None):
     if rows is None:
         rows, rows_ts = current_rows()
     rows_ts = rows_ts or now
-    st = load(STATE_FILE, {})
+    st = load(_state_file(), {})
     seen_before, created = st.get("seen", {}), st.get("created", {})
     cur = row_keys(rows)
     ids = {r["id"] for r in rows}
@@ -296,7 +317,7 @@ def plan(rows=None, rows_ts=None, cap=CAP, now=None):
     # Tombstones: drop ones whose MR closed; add workspaces that vanished while their MR stayed open.
     # Without the blocking scan, an MR missing from open_keys may be a blocked-only one that's still open: keep
     # its tombstone and its seen entry until a run that can tell.
-    dismissed = {k: v for k, v in load(DISMISSED, {}).items() if k in open_keys or not blocks_ok}
+    dismissed = {k: v for k, v in load(_dismissed(), {}).items() if k in open_keys or not blocks_ok}
     for k, v in seen_before.items():
         if k in open_keys and k not in cur and v["id"] not in ids and k not in dismissed:
             dismissed[k] = {"ts": int(now), "why": "cleanup" if removed_by_cleanup(v["name"]) else "manual"}
@@ -477,10 +498,11 @@ def create(c):
 
 
 def log(entry):
-    LOG.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    log_f = _log_file()
+    log_f.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     with contextlib.suppress(OSError):
-        os.chmod(LOG.parent, 0o700)
-    fd = os.open(LOG, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        os.chmod(log_f.parent, 0o700)
+    fd = os.open(log_f, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
     with os.fdopen(fd, "a") as f:
         f.write(json.dumps({"ts": int(time.time()), **entry}) + "\n")
     diag.event("adopt", did=str(entry.get("did") or "").replace(" ", "_"), ws_h=diag.h(entry.get("ws")), mr_h=diag.h(entry.get("mr")),
@@ -490,13 +512,14 @@ def log(entry):
 def apply(p):
     import fcntl
     now = int(time.time())
-    DISMISSED.parent.mkdir(parents=True, exist_ok=True)
-    with (DISMISSED.parent / "adopt.lock").open("a+") as lk:
+    d_f = _dismissed()
+    d_f.parent.mkdir(parents=True, exist_ok=True)
+    with (d_f.parent / "adopt.lock").open("a+") as lk:
         fcntl.flock(lk.fileno(), fcntl.LOCK_EX)
         cleared = {i["key"] for i in p.get("items") or () if i.get("cleared")}
-        cur_d = {k: v for k, v in load(DISMISSED, {}).items() if k not in cleared}
-        save(DISMISSED, cur_d | p["dismissed"])
-    st = load(STATE_FILE, {})
+        cur_d = {k: v for k, v in load(d_f, {}).items() if k not in cleared}
+        save(d_f, cur_d | p["dismissed"])
+    st = load(_state_file(), {})
     created = {k: t for k, t in st.get("created", {}).items() if k not in p["seen"]}
     for c in p["create"]:
         try:
@@ -511,7 +534,7 @@ def apply(p):
         except Exception as e:
             c.update(created=False, error=str(e)[-300:])
             log({"ws": c["name"], "mr": greenlight.ref(c["forge"], c["iid"]), "did": "adopt failed", "error": c["error"]})
-    save(STATE_FILE, {"seen": p["seen"], "created": created})
+    save(_state_file(), {"seen": p["seen"], "created": created})
     with contextlib.redirect_stdout(sys.stderr):  # ping's "skipped" note mustn't pollute --json
         for key, text in p["pings"]:
             greenlight.ping(text, key)
@@ -521,10 +544,11 @@ def main():
     ap = argparse.ArgumentParser()
     if sys.argv[1:2] == ["dismiss"]:  # adopt.py dismiss <project>!<iid>...: never adopt these (the no-repo ping's "ignore")
         import fcntl
-        DISMISSED.parent.mkdir(parents=True, exist_ok=True)
-        with (DISMISSED.parent / "adopt.lock").open("a+") as lk:
+        d_f = _dismissed()
+        d_f.parent.mkdir(parents=True, exist_ok=True)
+        with (d_f.parent / "adopt.lock").open("a+") as lk:
             fcntl.flock(lk.fileno(), fcntl.LOCK_EX)
-            save(DISMISSED, load(DISMISSED, {}) | {k: {"ts": int(time.time()), "why": "ignored"} for k in sys.argv[2:]})
+            save(d_f, load(d_f, {}) | {k: {"ts": int(time.time()), "why": "ignored"} for k in sys.argv[2:]})
         return
     ap.add_argument("cmd", choices=["scan", "precheck", "apply"])
     ap.add_argument("--json", action="store_true")

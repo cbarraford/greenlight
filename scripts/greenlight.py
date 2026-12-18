@@ -44,7 +44,7 @@ import json
 import contextlib
 import hashlib
 import os
-import random
+import random  # noqa: F401 - re-exported for tests patching greenlight.random
 import re
 import shutil
 import socket
@@ -61,6 +61,7 @@ import bins  # noqa: E402
 import ade  # noqa: E402
 import ade_common  # noqa: E402
 import diag  # noqa: E402
+from _gl import config_store as _config_store, proc as _proc  # noqa: E402
 
 _LAZY_MODS = frozenset({"decide", "autonomy", "decisions", "lifestage", "trust", "stacks", "campaigns"})
 
@@ -94,35 +95,8 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent  # the skill dir: lifecycles/, prompts/, examples/, memory/
 STATE = Path(os.environ.get("GREENLIGHT_HOME") or Path.home() / ".greenlight")
 # Only what differs between users. config.json's keys replace these whole (no deep merge).
-DEFAULT_AGENTS = ("claude", "codex", "agy")
-DEFAULTS = {
-    "me": None,                       # your GitLab/GitHub username; None = ask glab (else gh) once, cached in me.json
-    "review_bot": None,               # a bot the `review_bot` step assigns as assignee + reviewer; None skips the step
-    "agents": list(DEFAULT_AGENTS),  # dispatch order: on a usage limit greenlight moves to the next one (claude|codex|opencode|pi|gemini|agy)
-    "bins": {},                       # CLI paths when they're off the PATH greenlight runs with, e.g. {"wt": "~/tools/wt"}; see bins.py
-                                      # (an agent's harnesses.<h>.bin wins over bins.<h>)
-    "harnesses": {},                  # per agent: {"bypass": true} for full access, {"bin": path}, {"model": id} its default model; see harness.py
-    "model_fallbacks": {},            # per slot (chat/page/suggest/auto/decide/dispatch/bughunt/review) or per harness; see harness.py
-    "llm_harness": "claude",          # runs the dashboard's own LLM calls (design, suggestions)
-    "merge_method": "merge",          # merge | squash | rebase
-    "auto_ready": False,              # automatically mark draft MRs/PRs ready when CI & conflicts are green; False asks you first
-    "auto_merge": False,              # automatically merge approved MRs/PRs; False asks you first (repo `automerge`/`auto_merge` opts in)
-    "auto_stack": False,              # a stacked MR whose parent merged: greenlight retargets it and dispatches its rebase (stacks.py);
-                                      # False asks you first. A lifecycle's `auto_stack` / `auto_stack=false` option wins for its repo
-    "require_human_approval": True,   # without automerge a human signs off: a reviewer where the forge requires approvals, else you ("merge it?");
-                                      # False: a mergeable MR with no other human's approval merges anyway
-    "adopt": {"cap": 10, "roles": ["author", "reviewer"]},  # adopt.py: creates per run, which of your MRs get a workspace
-    "intake": None,                   # intake.py: tagged tracker issues -> workspaces; off unless {"enabled": true, "sources": [...]}
-    "blocking": None,                 # blocking.py roster ({repos, people, teams, lead}); None turns it off
-    "suggest_rules": [],              # extra rules for the dashboard's suggested prompts
-    "name": "greenlight",                  # what the dashboard's LLM prompts call it
-    "scan_fresh_secs": 0,             # also reuse a full scan that finished this recently without queuing behind it (0 = only a queued caller reuses)
-    "mr_cache_ttl": 600,              # seconds an unchanged MR's cached details (discussions, approvals, jobs) are reused; 0 = off
-    "mr_cache_full_every": 6,         # every Nth full scan refetches every MR anyway (approvals/CI that don't bump updated_at)
-    "forge_concurrency": 8,           # max concurrent glab/gh calls across all processes on this host; 0 = unlimited
-    "forges": {},                     # self-hosted forge host map, e.g. {"gitlab.corp.com": "gitlab", "github.corp.com": "github"}
-    "delivery": {},                   # per ping kind: "banner" | "desk" | "board" (overrides autonomy.DELIVERY_DEFAULTS)
-}
+DEFAULT_AGENTS = _config_store.DEFAULT_AGENTS
+DEFAULTS = _config_store.DEFAULTS
 
 
 def config():
@@ -179,41 +153,24 @@ GOAL_MET_RE = re.compile(r"^Goal met:", re.I)  # an agent found a free-form goal
 PLAN_RE = re.compile(r"^Plan:")  # planning-only workspace goal: never driven automatically by greenlight
 # Old /workspaces status lines ("Rebase !42 — dispatched 2026-01-13") aren't goals.
 STATUS_LINE_RE = re.compile(r"dispatched \d{4}-\d\d-\d\d")
-TRANSIENT_RE = re.compile(r"\b50[0234]\b|bad gateway|service unavailable|gateway time-?out|timed? ?out|"
-                          r"connection (?:reset|refused)|unexpected EOF|TLS handshake", re.I)
-# A forge said "slow down": the request wasn't processed, so even a write is safe to send again after a wait.
-# Specific phrases only (plus a parsed 429 status, see is_rate_limited): glab/gh echo the URL, so a bare "429" or
-# "rate.?limit" would match MR !429 or a repo named rate-limiter and resend a write.
-RATE_LIMIT_RE = re.compile(r"too many requests|rate limit (?:exceeded|reached)|exceeded (?:a|the|your) (?:secondary )?rate limit|"
-                           r"secondary rate limit|API rate limit|requested too many times|(?:^|\s):\s*429\b", re.I)
-# A URL up to (not including) the ": " go-gitlab puts before the status: `POST https://…/merge: 429 {message: …}`
-URL_RE = re.compile(r"(?<![a-z0-9+.-])[a-z][a-z0-9+.-]*://\S+?(?=:?(?:\s|$))", re.I)
-# Quoted repo/branch names ('acme/x', "fix-429": no spaces, so contractions and quoted messages stay) and !N / #N refs
-FORGE_NAME_RE = re.compile(r"(?<![A-Za-z])'[^'\s]*'|\"[^\"\s]*\"|[!#]\d+\b")
-# gh offline, and Go's dropped connection on the RAW stderr (`Get "https://…": EOF`, `Post https://…: read tcp …: EOF`):
-# a method and a URL before the EOF, so "could not prompt: EOF" or a config parser's EOF stay local failures
-REPO_PATH_RE = re.compile(r"(?<![\w.-])[\w.-]+(?:/[\w.-]+)+")  # owner/repo (and group/sub/repo) paths
-SCRUB_MAX_CHARS = 16384  # cap forge stderr inspected by scrub()/forge_class() so oversized error bodies stay bounded
-OFFLINE_RE = re.compile(r"error connecting to|check your internet connection|"
-                        r"\b(?:GET|POST|PUT|PATCH|DELETE|HEAD)\s+\"?https?://\S+?\"?:\s.*\bEOF\s*$", re.I | re.M)
-STATUS_CLASS = {401: "auth", 404: "not_found", 429: "rate_limit", 500: "transient", 502: "transient", 503: "transient",
-                504: "transient"}
-RETRY_AFTER_RE = re.compile(r"retry.?after\W{0,3}(\d{1,4})", re.I)  # "Retry-After: 12" when the tool prints headers
-HTTP_STATUS_RE = re.compile(
-    r"\bHTTP(?:/[\d.]+)?\s+([45]\d\d)\b|\bstatus(?:\s+code)?[:\s]+([45]\d\d)\b|"
-    r"\b([45]\d\d)\s+(?:Too Many Requests|Bad Gateway|Service Unavailable|Gateway Time-?out|"
-    r"Unauthori[sz]ed|Forbidden|Not Found|Conflict|Internal Server Error|Method Not Allowed|Gone|Bad Request|"
-    r"Unprocessable Entity|Request Time-?out)\b|"
-    r":\s*([45]\d\d)\s*\{", re.I,  # go-gitlab: `POST <url>: 405 {message: …}`, `glab: 520 {message: …}`
-)
-FORGE_TOOLS = frozenset({"glab", "gh"})
-RATE_LIMIT_TRIES = 6  # tries for a rate-limited forge call, whatever the caller asked for
-RATE_LIMIT_MAX_WAIT = 30.0  # one wait's cap, Retry-After included
-RATE_LIMIT_BUDGET = 120.0  # all rate-limit waits in one process (summed across threads): a precheck under auto.py's 300 s timeout must not sleep it out
+TRANSIENT_RE = _proc.TRANSIENT_RE
+RATE_LIMIT_RE = _proc.RATE_LIMIT_RE
+URL_RE = _proc.URL_RE
+FORGE_NAME_RE = _proc.FORGE_NAME_RE
+REPO_PATH_RE = _proc.REPO_PATH_RE
+SCRUB_MAX_CHARS = _proc.SCRUB_MAX_CHARS
+OFFLINE_RE = _proc.OFFLINE_RE
+STATUS_CLASS = _proc.STATUS_CLASS
+RETRY_AFTER_RE = _proc.RETRY_AFTER_RE
+HTTP_STATUS_RE = _proc.HTTP_STATUS_RE
+FORGE_TOOLS = _proc.FORGE_TOOLS
+RATE_LIMIT_TRIES = _proc.RATE_LIMIT_TRIES
+RATE_LIMIT_MAX_WAIT = _proc.RATE_LIMIT_MAX_WAIT
+RATE_LIMIT_BUDGET = _proc.RATE_LIMIT_BUDGET
 PRECHECK_FLIGHT_WAIT = 150.0  # a precheck queued behind a scan, so its wait plus its own scan usually fit auto.py's 300 s
 #                               kill (forge slots starved by other processes can still add up to ~2 min)
-_backoff = {"spent": 0.0}
-_backoff_lock = threading.Lock()
+_backoff = _proc._backoff
+_backoff_lock = _proc._backoff_lock
 # Order matters in the report: who needs to act, most urgent first.
 OWNERS = ["me", "greenlight", "agent", "working", "ci", "reviewers", "author", "dependency", "local", "parked", "done"]
 
@@ -228,94 +185,47 @@ def run(cmd, timeout=120, tries=1, cwd=None, pass_fds=()):
 def _cmd_error(msg, tool="", msg_class=None, rc=None, err=""):
     """RuntimeError carrying the tool name and stderr class so callers never re-parse argv (keeps type name RuntimeError).
     `_gl_err` is the tool's own stderr (no argv), `_gl_rc` its exit code."""
-    exc = RuntimeError(msg)
-    exc._gl_tool = tool  # type: ignore[attr-defined]
-    exc._gl_class = msg_class  # type: ignore[attr-defined]
-    exc._gl_rc = rc  # type: ignore[attr-defined]
-    exc._gl_err = err  # type: ignore[attr-defined]
-    return exc
+    return _proc.cmd_error(msg, tool=tool, msg_class=msg_class, rc=rc, err=err)
 
 
 def retry_wait(i, err="", rate_limited=False):
     """Seconds before try i+2: exponential with jitter; a rate limit waits longer, honouring Retry-After, capped."""
-    if not rate_limited:
-        return 2 * 2 ** i + random.uniform(0, 0.5)
-    m = RETRY_AFTER_RE.search(err or "")
-    base = float(m[1]) if m else 5.0 * 2 ** i
-    return min(RATE_LIMIT_MAX_WAIT, base + random.uniform(0, min(5.0, base / 2 + 1)))
+    return _proc.retry_wait(i, err=err, rate_limited=rate_limited)
 
 
 def _spend_backoff(secs):
     """Take secs from this process's rate-limit budget; False when it's spent (the call fails instead of sleeping)."""
-    with _backoff_lock:
-        if _backoff["spent"] + secs > RATE_LIMIT_BUDGET:
-            return False
-        _backoff["spent"] += secs
-        return True
+    return _proc.spend_backoff(secs)
 
 
 def scrub(err):
     """stderr without the names a forge CLI echoes (URLs, quoted repos and branches, !N / #N): a repo called
     login-service or MR !429 mustn't decide a failure's class or whether it's retried."""
-    return FORGE_NAME_RE.sub(" ", URL_RE.sub(" ", (err or "")[:SCRUB_MAX_CHARS]))
+    return _proc.scrub(err)
 
 
 def is_rate_limited(err):
     """A forge's own "slow down" (HTTP 429 or its rate-limit wording), judged on scrub(stderr)."""
-    bare = scrub(err)
-    return _http_status(bare) == 429 or bool(RATE_LIMIT_RE.search(bare))
+    return _proc.is_rate_limited(err)
 
 
 def forge_class(err):
     """A failure's class from scrub(stderr): its HTTP status when it prints one, else its wording (diag's classes,
     except that only is_rate_limited() says rate_limit: a repo called rate-limiter mustn't)."""
-    raw = (err or "")[:SCRUB_MAX_CHARS]
-    bare = scrub(raw)
-    code = _http_status(bare)
-    if code in STATUS_CLASS:
-        return STATUS_CLASS[code]
-    if code and code >= 500:  # 501, 505, Cloudflare's 520-524: the forge's front end, not the request
-        return "transient"
-    if code == 408:
-        return "timeout"
-    if code and 400 <= code < 500 and code != 403:  # 400, 405, 410, 422...: the forge answered and said no (403: auth or rate)
-        # an OAuth 400 ({"error":"invalid_grant"}: quoted, so judged with only URLs removed) is the login failing
-        return "auth" if re.search(r"invalid_grant|invalid_token|bad credentials", URL_RE.sub(" ", raw), re.I) \
-            else "rejected"
-    if re.search(r"could not resolve to an? ", bare, re.I):  # gh GraphQL: the repo/PR doesn't exist (not DNS)
-        return "not_found"
-    words = REPO_PATH_RE.sub(" ", bare)  # unquoted names too (acme/token-svc): only the message's own words count
-    if OFFLINE_RE.search(raw) or re.search(r"\bGOAWAY\b|stream error: stream ID", words):  # gh offline; Go's HTTP/2 resets
-        return "network"
-    if is_rate_limited(raw):
-        return "rate_limit"
-    return next((c for c, r in diag.CLASS_RES if c != "rate_limit" and r.search(words)), "other")
+    return _proc.forge_class(err, class_res=diag.CLASS_RES)
 
 
 def _http_status(err):
     """Extract a 4xx/5xx HTTP status integer from tool stderr for diag spans, or None."""
-    m = HTTP_STATUS_RE.search(err or "")
-    return int(next(g for g in m.groups() if g)) if m else None
+    return _proc.http_status(err)
 
 
 def _try_slot(slot_dir, cap):
     """Acquire one of `cap` flock'd slot files without blocking; -> locked fd or None."""
-    start = random.randrange(cap)
-    for off in range(cap):
-        fd = os.open(slot_dir / f"slot-{(start + off) % cap}.lock", os.O_RDWR | os.O_CREAT, 0o600)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            return fd
-        except BlockingIOError:
-            os.close(fd)
-        except BaseException:
-            os.close(fd)
-            raise
-    return None
+    return _proc.try_slot(slot_dir, cap)
 
 
-class SlotBusy(RuntimeError):
-    """forge_slot waited out its timeout: the command never ran."""
+SlotBusy = _proc.SlotBusy
 
 
 @contextlib.contextmanager
@@ -323,109 +233,33 @@ def forge_slot(tool, wait=60.0):
     """Cross-process concurrency cap for glab/gh: at most `forge_concurrency` live forge calls at once across all
     processes. Released before any retry sleep so backoff never occupies a slot."""
     cap = int(CONFIG.get("forge_concurrency", 8) or 0) if tool in FORGE_TOOLS else 0
-    if cap <= 0:
+    with _proc.forge_slot(tool, wait=wait, cap=cap, slot_dir=STATE / "forge_slots", ensure_dir=_ensure_state_dir):
         yield
-        return
-    try:
-        _ensure_state_dir()
-        slot_dir = STATE / "forge_slots"
-        slot_dir.mkdir(parents=True, exist_ok=True)
-    except OSError:
-        yield
-        return
-    t0, fd = time.monotonic(), None
-    while fd is None:
-        try:
-            fd = _try_slot(slot_dir, cap)
-        except OSError:
-            break  # the slot files themselves are broken: run unthrottled rather than not at all
-        if fd is not None:
-            _slots["starved"] = False
-        elif time.monotonic() - t0 > wait:
-            raise SlotBusy(f"{tool}: all {cap} forge slots busy for {wait:.0f}s")  # nothing was sent: safe to retry
-        else:
-            time.sleep(0.05)
-    try:
-        yield
-    finally:
-        if fd is not None:
-            with contextlib.suppress(OSError):
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            with contextlib.suppress(OSError):
-                os.close(fd)
 
 
-SLOT_BUSY_TRIES = 2  # a call that found every forge slot busy this many times fails (class busy): local contention, not a 429
-_slots = {"starved": False}  # while calls in this process starve, later ones try once, briefly (waits mustn't stack per
-#                              project); the first call that gets a slot clears it
+SLOT_BUSY_TRIES = _proc.SLOT_BUSY_TRIES
+_slots = _proc._slots
 
 
 def _run(cmd, timeout, tries, d, cwd=None, pass_fds=()):
-    """One command with retries. `tries` bounds timeouts and transient failures (a write passes 1: never resent once it
-    may have landed). A forge's 429 means nothing was processed, so it gets its own RATE_LIMIT_TRIES and never widens
-    the caller's limit; every forge slot busy (nothing sent either) gets SLOT_BUSY_TRIES, with no extra sleep."""
-    tool = Path(cmd[0]).name
-    fails = limited = busy = 0
-    starved = _slots["starved"]
-    slot_wait = min(float(timeout or 60), 5.0 if starved else 60.0)
-    while True:
-        d["tries"] = fails + limited + busy + 1
-        d.pop("rc", None), d.pop("msg_class", None), d.pop("http_status", None)  # an earlier try's failure isn't this one's
-        try:
-            with forge_slot(tool, wait=slot_wait):
-                p = subprocess.run(bins.argv(cmd), capture_output=True, text=True, encoding="utf-8", errors="replace",
-                                   timeout=timeout, cwd=cwd, pass_fds=tuple(pass_fds or ()))
-        except SlotBusy as e:
-            busy += 1
-            d["slot_busy"] = busy
-            if busy >= (1 if starved else SLOT_BUSY_TRIES):
-                _slots["starved"] = True
-                d["msg_class"] = "busy"
-                raise _cmd_error(f"{' '.join(cmd)}: {e}", tool=tool, msg_class="busy") from None
-            continue  # it already waited slot_wait
-        except subprocess.TimeoutExpired as e:
-            fails += 1
-            if fails >= max(1, tries):
-                e._gl_tool = tool  # type: ignore[attr-defined]
-                raise
-            time.sleep(retry_wait(fails - 1))
-            continue
-        except OSError as e:  # glab/gh not on PATH is "missing", never the forge's "not_found" (a gone repo)
-            gone_cwd = cwd is not None and not os.path.isdir(cwd)  # a deleted cwd isn't a missing CLI (nor its path's words)
-            cls = "other" if gone_cwd else "missing" if tool in FORGE_TOOLS and isinstance(e, FileNotFoundError) \
-                else diag.classify(e)
-            d.update(msg_class=cls)
-            raise _cmd_error(f"{cmd[0]}: {e.strerror or type(e).__name__}", tool=tool, msg_class=cls) from None
-        if p.returncode == 0:
-            return p.stdout
-        err, cls = _failed_try(p, d)
-        failure = _cmd_error(f"{' '.join(cmd)}: {err[:2000]}", tool=tool, msg_class=cls,  # orca's JSON error puts its cause last
-                             rc=p.returncode, err=err[:2000])
-        if tool in FORGE_TOOLS and is_rate_limited(err):
-            limited += 1
-            d["rate_limited_tries"] = limited
-            wait = retry_wait(limited - 1, err, True)
-            if limited >= RATE_LIMIT_TRIES or not _spend_backoff(wait):
-                d["backoff_spent"] = limited < RATE_LIMIT_TRIES or None
-                d["msg_class"] = failure._gl_class = "rate_limit"  # type: ignore[attr-defined]
-                raise failure
-        else:
-            fails += 1
-            if fails >= max(1, tries) or not (TRANSIENT_RE.search(scrub(err)) or
-                                              tool in FORGE_TOOLS and cls in ("transient", "timeout", "network")):
-                raise failure
-            wait = retry_wait(fails - 1)
-        time.sleep(wait)
+    """One command with retries (thin wrapper around `_gl.proc.run_with_retries`)."""
+    return _proc.run_with_retries(
+        cmd,
+        timeout=timeout,
+        tries=tries,
+        d=d,
+        cwd=cwd,
+        pass_fds=pass_fds,
+        resolve_argv=bins.argv,
+        slot_cm=forge_slot,
+        retry_wait_fn=retry_wait,
+        classify_exc=diag.classify,
+    )
 
 
 def _failed_try(p, d):
     """A nonzero exit's stderr and its class (judged without URLs), noted on the span. -> (err, class)"""
-    err = (p.stderr or p.stdout).strip()
-    cls = forge_class(err)  # a repo named login-service or MR !429 isn't auth or a rate limit
-    d.update(rc=p.returncode, msg_class=cls)  # the class of stderr, not the message (it has argv)
-    if (code := _http_status(err)) is not None:
-        d["http_status"] = code
-    return err, cls
+    return _proc._failed_try(p, d)
 
 
 def _ensure_state_dir():

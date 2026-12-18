@@ -32,9 +32,23 @@ from pathlib import Path
 
 import ade_common
 import diag
+from _gl import paths as _paths
 
-HOME = Path(os.environ.get("GREENLIGHT_HOME") or Path.home() / ".greenlight")
-STORE = HOME / "trusted_playbooks.json"
+
+def _home() -> Path:
+    return globals().get("HOME") or _paths.home()
+
+
+def _store() -> Path:
+    return globals().get("STORE") or (_home() / "trusted_playbooks.json")
+
+
+def __getattr__(name: str):
+    if name == "HOME":
+        return _paths.home()
+    if name == "STORE":
+        return _paths.state_path("trusted_playbooks.json")
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 CFG = ".greenlight.json"  # dash.py's repo_cfg: {"name", "look", "host", "hosts", "setup", "teardown"}
 LIFECYCLE = ".greenlight/lifecycle.md"
 PROMPTS = ".greenlight/prompts"
@@ -149,18 +163,19 @@ def digest(files, hooks):
 
 def load():
     try:
-        d = json.loads(STORE.read_text())
+        d = json.loads(_store().read_text())
     except (OSError, ValueError):
         return {}
     return d.get("repos", {}) if isinstance(d, dict) and isinstance(d.get("repos"), dict) else {}
 
 
 def _save(repos):
-    tmp = STORE.with_name(f".{STORE.name}.{os.getpid()}.tmp")
+    store = _store()
+    tmp = store.with_name(f".{store.name}.{os.getpid()}.tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as fh:
         fh.write(json.dumps({"repos": repos}, indent=1, sort_keys=True) + "\n")
-    os.replace(tmp, STORE)
+    os.replace(tmp, store)
 
 
 def state(snap):
@@ -188,7 +203,7 @@ def allow(main, sha=None):
         raise RuntimeError("nothing to trust: no .greenlight/ playbook and no setup/teardown in .greenlight.json")
     if sha and sha != snap["sha"]:
         raise RuntimeError(f"it changed since you reviewed it: now {snap['sha'][:12]}, not {sha[:12]}")
-    with ade_common.locked(STORE):
+    with ade_common.locked(_store()):
         repos = load()
         repos[snap["repo"]] = {"sha": snap["sha"], "at": int(time.time()), "files": sorted(snap["files"]),
                                "hooks": sorted(snap["hooks"])}
@@ -199,7 +214,7 @@ def allow(main, sha=None):
 
 def revoke(main):
     main = str(Path(main).resolve())
-    with ade_common.locked(STORE):
+    with ade_common.locked(_store()):
         repos = load()
         had = repos.pop(main, None) is not None
         _save(repos)

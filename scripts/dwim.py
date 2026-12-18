@@ -43,8 +43,23 @@ except ImportError:  # optional: when unavailable, the grammar decides alone
     decide = None
 import lifestage  # noqa: E402  (stdlib only, cheap)
 
-STATE = Path(os.environ.get("GREENLIGHT_HOME") or Path.home() / ".greenlight")
-DWIM = STATE / "dwim"
+from _gl import paths as _paths
+
+
+def _state() -> Path:
+    return globals().get("STATE") or _paths.home()
+
+
+def _dwim() -> Path:
+    return globals().get("DWIM") or (_state() / "dwim")
+
+
+def __getattr__(name: str):
+    if name == "STATE":
+        return _paths.home()
+    if name == "DWIM":
+        return _paths.state_path("dwim")
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 DEADLINE = 0.6  # seconds decide.batch gets before the grammar answers alone: the whole plan stays under a second
 STAGE_DEADLINE = 0.15  # the stage template pick: "One minute" is already up, so it only helps if it's quick
 SURE = 0.7  # decide's confidence (or prob) that counts as an opinion; below, the grammar decides
@@ -455,7 +470,7 @@ def _note(name, text):
 
 
 def _lock_for(wid):
-    locks = DWIM / "locks"
+    locks = _dwim() / "locks"
     locks.mkdir(parents=True, exist_ok=True)
     return locks / hashlib.sha256(wid.encode()).hexdigest()
 
@@ -491,7 +506,7 @@ def apply(o):
             else uuid.uuid4().hex[:12]) if any(a["verb"] not in LAUNCH for a in acts) else None
     record: dict[str, Any] = {"at": time.time(), "text": said, "edits": []}
     journal_lock = threading.Lock()
-    journal = DWIM / "undo" / f"{undo}.json" if undo else None
+    journal = _dwim() / "undo" / f"{undo}.json" if undo else None
     if journal:
         try:
             journal.parent.mkdir(parents=True, exist_ok=True)
@@ -552,7 +567,7 @@ def apply(o):
                 move = next((m for m in (current or {}).get("moves") or [] if m.get("kind") == LAUNCH[a["verb"]]), None)
                 if not move:
                     return {"ws": a["ws"], "error": "that move is no longer available"}
-                reserve = DWIM / "launch" / f"{_lock_for(w['worktreeId']).name}.json"
+                reserve = _dwim() / "launch" / f"{_lock_for(w['worktreeId']).name}.json"
                 reserve.parent.mkdir(parents=True, exist_ok=True)
                 try:
                     earlier = json.loads(reserve.read_text())
@@ -635,7 +650,7 @@ def undo(uid):
     import greenlight
     if not re.fullmatch(r"[0-9a-f]{12}", uid or ""):
         return {"error": "bad undo id"}
-    f = DWIM / "undo" / f"{uid}.json"
+    f = _dwim() / "undo" / f"{uid}.json"
     if not f.exists():
         return {"error": "nothing to undo"}
     rec = json.loads(f.read_text())
@@ -668,8 +683,9 @@ def undo(uid):
 
 def log(e):
     try:
-        DWIM.mkdir(parents=True, exist_ok=True)
-        with (DWIM / "log.jsonl").open("a") as h:
+        dwim_dir = _dwim()
+        dwim_dir.mkdir(parents=True, exist_ok=True)
+        with (dwim_dir / "log.jsonl").open("a") as h:
             h.write(json.dumps({"ts": int(time.time()), **e}) + "\n")
     except OSError:
         pass

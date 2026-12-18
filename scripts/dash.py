@@ -157,7 +157,17 @@ from _gl.state_io import write_json_atomic as _write_json  # noqa: E402
 import dashboard_thumbs  # noqa: E402
 from _gl.tmux_screen import PathOwners  # noqa: E402
 
-DASH = greenlight.STATE / "dash"
+from _gl import paths as _paths
+
+
+def _dash() -> Path:
+    return globals().get("DASH") or _paths.state_path("dash")
+
+
+def __getattr__(name: str):
+    if name == "DASH":
+        return _paths.state_path("dash")
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 NAME_RE = re.compile(r"^[\w.@+/-]{1,200}$")
 SESSION_RE = re.compile(r"^mc-[\w-]{1,64}$")  # a Basement pane's tmux session (the page names them mc-…)
 TASK_ID_RE = re.compile(r"^t-[0-9a-f]{4,32}\Z")
@@ -900,11 +910,11 @@ class DisplayFrame:
 
     @cached_property
     def has_pages(self):
-        return os.path.isdir(DASH / "pages")
+        return os.path.isdir(_dash() / "pages")
 
     @cached_property
     def has_suggestions(self):
-        return os.path.isdir(DASH / "suggest")
+        return os.path.isdir(_dash() / "suggest")
 
     @cached_property
     def blocks(self):
@@ -2160,8 +2170,9 @@ def safe(name):
 
 def record(pucks):
     """Append a history line per puck whose (state, step, owner) moved since the last tick."""
-    DASH.mkdir(parents=True, exist_ok=True)
-    f = DASH / "state.json"
+    d = _dash()
+    d.mkdir(parents=True, exist_ok=True)
+    f = d / "state.json"
     loaded = _read_cached_json_file(f)
     prev = loaded if isinstance(loaded, dict) else {}
     cur = {}
@@ -2170,7 +2181,7 @@ def record(pucks):
         cur[p["name"]] = sig
         prev_sig = prev.get(p["name"])
         if isinstance(prev_sig, list) and len(prev_sig) == 3 and prev_sig != sig:
-            with open(DASH / f"{safe(p['name'])}.jsonl", "a") as h:
+            with open(d / f"{safe(p['name'])}.jsonl", "a") as h:
                 h.write(json.dumps({"ts": int(time.time()), "from": prev_sig, "to": sig, "action": p["action"][:200]}) + "\n")
     if loaded is None or prev != cur:
         _write_json(f, cur)
@@ -2184,7 +2195,7 @@ def history(name):
         hlines = []
     notes = [{"ts": m[1], "text": m[2]} for line in hlines if (m := HIST_RE.match(line))]
     moves = []
-    jf = DASH / f"{safe(name)}.jsonl"
+    jf = _dash() / f"{safe(name)}.jsonl"
     try:
         jlines = jf.read_text().splitlines() if jf.exists() else []
     except OSError:
@@ -2308,7 +2319,7 @@ def suggest(name, model=None, effort="low", fallbacks=None):
         if not p:
             sp["op"] = "gone"
             return {"name": name, "error": f"no workspace {name}"}
-        cache, s, key = DASH / "suggest" / f"{safe(name)}.json", p["sig"], p.get("suggest_key") or p["sig"]
+        cache, s, key = _dash() / "suggest" / f"{safe(name)}.json", p["sig"], p.get("suggest_key") or p["sig"]
         cached = cached_suggest(name)
         if usable_suggest(cached, p):
             sp["op"] = "hit"
@@ -2419,7 +2430,7 @@ def suggest_facts(p, detail=None):
 
 
 def cached_suggest(name):
-    return _read_cached_json_file(DASH / "suggest" / f"{safe(name)}.json") or {}
+    return _read_cached_json_file(_dash() / "suggest" / f"{safe(name)}.json") or {}
 
 
 def fresh_suggest(sg, p):
@@ -2490,7 +2501,7 @@ def _stale_candidates(name, current, frame):
     yield current
     previous = frame.previous if frame is not None else {}
     if name not in previous:
-        previous[name] = _read_cached_json_file(DASH / "suggest" / "prev" / f"{safe(name)}.json") or {}
+        previous[name] = _read_cached_json_file(_dash() / "suggest" / "prev" / f"{safe(name)}.json") or {}
     yield previous[name]
 
 
@@ -2557,10 +2568,11 @@ def _clear_suggest_cache(name):
     """A dispatch or a reset puts the cached next step out of date: it moves to suggest/prev/, where the cards still show
     it greyed out (suggestion_stale) until the next one is written."""
     if name:
-        f = DASH / "suggest" / f"{safe(name)}.json"
+        d = _dash()
+        f = d / "suggest" / f"{safe(name)}.json"
         with contextlib.suppress(OSError):
-            (DASH / "suggest" / "prev").mkdir(parents=True, exist_ok=True)
-            os.replace(f, DASH / "suggest" / "prev" / f.name)
+            (d / "suggest" / "prev").mkdir(parents=True, exist_ok=True)
+            os.replace(f, d / "suggest" / "prev" / f.name)
         with contextlib.suppress(OSError):
             f.unlink(missing_ok=True)
 
@@ -3102,7 +3114,7 @@ def ask_user(name, model=None, effort="low", fallbacks=None, suggest=False):
         return {"name": name, "question": fallback[-4000:], "questions": qs, "kind": "prompt", "options": []}
     if ask_q or not q:  # a permission prompt names its command, never the narration before it (nor replies made from that)
         return {"name": name, "question": (ask_q or q or fallback)[-4000:], "kind": "prompt", "options": []}
-    cache = DASH / "ask" / f"{safe(name)}.json"
+    cache = _dash() / "ask" / f"{safe(name)}.json"
     key = hashlib.sha1(q.encode()).hexdigest()[:12]
     try:
         c = json.loads(cache.read_text())
@@ -3838,7 +3850,7 @@ def page_sigs(p):
 
 
 def cached_page(name):
-    return _read_cached_json_file(DASH / "pages" / f"{safe(name)}.json") or {}
+    return _read_cached_json_file(_dash() / "pages" / f"{safe(name)}.json") or {}
 
 
 def _cached_parts(cached):
@@ -3886,7 +3898,7 @@ def _page_lock(name, wait=None):
     """Single flight per workspace: the app's background build, an open page's follow-up and a reopen never run the designer
     for one workspace at once. Yields True once held (or when no lock file can be made: design anyway, as before the lock),
     False when another run still held it after `wait` seconds."""
-    path = DASH / "pages" / f"{safe(name)}.lock"
+    path = _dash() / "pages" / f"{safe(name)}.lock"
     end = time.monotonic() + (PAGE_LOCK_WAIT if wait is None else wait)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -3953,7 +3965,7 @@ def _redesign(name, f, at, fresh, sp, designer):
         try:
             with _outlive_cancel():
                 cached = {"v": PAGE_V, "key": key, "parts": parts, "at": at, "designed": int(time.time()), "layout": design(f, **designer)}
-                _write_json(DASH / "pages" / f"{safe(name)}.json", cached)
+                _write_json(_dash() / "pages" / f"{safe(name)}.json", cached)
         except Exception as e:  # designer down / out of tokens: keep the old layout, say why
             sp["result"] = "failed"
             cached = cached | {"error": f"designer failed: {str(e)[:200]}"}

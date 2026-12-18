@@ -23,8 +23,17 @@ import time
 from pathlib import Path
 
 import decisions
+from _gl import paths as _paths
 
-STATE = Path(os.environ.get("GREENLIGHT_HOME") or Path.home() / ".greenlight")
+
+def _state() -> Path:
+    return globals().get("STATE") or _paths.home()
+
+
+def __getattr__(name: str):
+    if name == "STATE":
+        return _paths.home()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 SURE = 0.9            # the model's own confidence before its first answer is done instead of asked
 MODEL_SECS = 90       # one question's model call
 BUDGET_SECS = 240     # ...and all of one process's (a tick over a stuck fleet): later questions use the plain form
@@ -224,7 +233,7 @@ def _ask_model(f, acts, key, raw, sha=None):
     import diag  # noqa: PLC0415
     import fullsend  # noqa: PLC0415
     import harness  # noqa: PLC0415
-    cache = STATE / "asks" / (hashlib.sha256(json.dumps([key, raw, sha, f.get("goal"), f.get("stage"), f.get("verification"),
+    cache = _state() / "asks" / (hashlib.sha256(json.dumps([key, raw, sha, f.get("goal"), f.get("stage"), f.get("verification"),
                                                                      (f.get("agent") or {}).get("state"), [a["id"] for a in acts]]).encode()).hexdigest()[:24] + ".json")
     with contextlib.suppress(OSError, ValueError):
         if time.time() - cache.stat().st_mtime < CACHE_SECS:
@@ -613,7 +622,7 @@ def _ask_again(rec, row, recs):
     with decisions.book() as book:
         next(r for r in book if r["id"] == rec["id"])["did"] = "over"
     greenlight.resolve(rec["key"], "its agent finished")
-    (STATE / "me-pings" / ws_state.safe(row["id"])).unlink(missing_ok=True)
+    (_state() / "me-pings" / ws_state.safe(row["id"])).unlink(missing_ok=True)
     return True
 
 

@@ -52,7 +52,17 @@ from pathlib import Path
 
 import diag
 
-HOME = Path(os.environ.get("GREENLIGHT_HOME") or Path.home() / ".greenlight")
+from _gl import paths as _paths
+
+
+def _home() -> Path:
+    return globals().get("HOME") or _paths.home()
+
+
+def __getattr__(name: str):
+    if name == "HOME":
+        return _paths.home()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 JEV_URL = "https://api.typesafe.ai/v1/systemone"
 HAIKU = "claude-haiku-5-5"
 ANTHROPIC_URL = "https://api.anthropic.com/v1/messages"
@@ -66,7 +76,7 @@ _lock = threading.Lock()
 
 def conf():
     try:
-        c = json.loads((HOME / "config.json").read_text()).get("system_one")
+        c = json.loads((_home() / "config.json").read_text()).get("system_one")
     except (OSError, ValueError, AttributeError):
         c = None
     c = {"provider": c} if isinstance(c, str) else c if isinstance(c, dict) else {}
@@ -93,7 +103,7 @@ def chain(c=None):
 
 def _secret(name):
     try:
-        return (HOME / "secrets" / name).read_text().strip() or None
+        return (_home() / "secrets" / name).read_text().strip() or None
     except OSError:
         return None
 
@@ -103,7 +113,7 @@ def jev_key():
 
 
 def set_key(value):
-    f = HOME / "secrets" / "typesafe"
+    f = _home() / "secrets" / "typesafe"
     f.parent.mkdir(parents=True, exist_ok=True)
     os.chmod(f.parent, 0o700)
     fd = os.open(f.with_suffix(".lock"), os.O_WRONLY | os.O_CREAT, 0o600)
@@ -119,7 +129,7 @@ def set_key(value):
 
 def set_conf(**kw):
     """Changes config.json's system_one keys (None removes one), keeping everything else in the file."""
-    f = HOME / "config.json"
+    f = _home() / "config.json"
     f.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(f.with_suffix(".lock"), os.O_WRONLY | os.O_CREAT, 0o600)
     with os.fdopen(fd, "w") as lock:
@@ -551,7 +561,7 @@ BACKENDS = {"jev": jev, "haiku": haiku}
 # ---- cache ----
 
 def _cache_file():
-    return HOME / "decide-cache.json"
+    return _home() / "decide-cache.json"
 
 
 def _cache_key(provider, c, state, qs):
@@ -612,7 +622,7 @@ AUTH_KEY = "@auth-outage"
 
 
 def _auth_file():
-    return HOME / "decide-auth.json"
+    return _home() / "decide-auth.json"
 
 
 def _login_failed(msg):

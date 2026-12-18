@@ -51,7 +51,18 @@ import diag
 import harness
 import harness_limits
 import subscriptions
-from greenlight import CONFIG, DEFAULT_AGENTS, STATE
+from greenlight import CONFIG, DEFAULT_AGENTS
+from _gl import paths as _paths
+
+
+def _state() -> Path:
+    return globals().get("STATE") or _paths.home()
+
+
+def __getattr__(name: str):
+    if name == "STATE":
+        return _paths.home()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 TTL, RATE_WAIT, KEYCHAIN_WAIT, TIMEOUT, RESET_TIMEOUT = 60, 300, 6 * 3600, 8, 20
 _CODEX_RPC_MAX_BUF = 4 * 1024 * 1024
@@ -762,8 +773,9 @@ def due(e, since, now):
 def _lock():
     """One process refreshes at a time (the 5s stream and the Basement's trees both ask); the others read the cache."""
     import fcntl
-    STATE.mkdir(parents=True, exist_ok=True)
-    with open(STATE / "usage.lock", "w") as f:
+    st = _state()
+    st.mkdir(parents=True, exist_ok=True)
+    with open(st / "usage.lock", "w") as f:
         try:
             fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
@@ -774,7 +786,7 @@ def _lock():
 
 def _load():
     try:
-        with open(STATE / "usage.json") as f:
+        with open(_state() / "usage.json") as f:
             d = json.load(f)
     except (OSError, ValueError):
         return {}
@@ -783,11 +795,12 @@ def _load():
 
 
 def _save(d):
-    tmp = STATE / f"usage.json.{os.getpid()}"
+    st = _state()
+    tmp = st / f"usage.json.{os.getpid()}"
     try:
         with open(tmp, "w") as f:
             json.dump(d, f)
-        os.replace(tmp, STATE / "usage.json")
+        os.replace(tmp, st / "usage.json")
     finally:
         tmp.unlink(missing_ok=True)
 

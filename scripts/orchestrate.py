@@ -79,7 +79,17 @@ import ws_state  # noqa: E402
 HERE = Path(__file__).resolve().parent
 OPTS = {"max_dispatch": 5, "max_forge_actions": 5, "min_confidence": 0.75, "max_concurrent_agents": None, "quota_throttle_pct": None,
         "watchdog_minutes": 90, "watchdog_action": "escalate"} | (greenlight.CONFIG.get("orchestrator") or {})
-LOG = greenlight.STATE / "log.jsonl"
+from _gl import paths as _paths
+
+
+def _log_file() -> Path:
+    return globals().get("LOG") or _paths.state_path("log.jsonl")
+
+
+def __getattr__(name: str):
+    if name == "LOG":
+        return _paths.state_path("log.jsonl")
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 TICK_LOCK_FD = None  # inherited by each mutating child so a killed parent cannot release the tick lock early
 FIX_KIND = {"ci_green": "ci", "no_conflicts": "conflicts", "threads": "threads", "verified": "verify"}  # step → prompts/<kind>.md
 LOCK_BUSY = 75  # EX_TEMPFAIL: `tick --workspace` found another tick holding the lock; microtick.py retries it
@@ -190,10 +200,11 @@ def _dispatch_diag(entry, row):
 
 
 def log(entry, row=None):
-    LOG.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    log_f = _log_file()
+    log_f.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     with contextlib.suppress(OSError):
-        os.chmod(LOG.parent, 0o700)
-    fd = os.open(LOG, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        os.chmod(log_f.parent, 0o700)
+    fd = os.open(log_f, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
     with os.fdopen(fd, "a") as fh:
         fh.write(json.dumps({"ts": int(time.time())} | entry) + "\n")
     raw_step = entry.get("step")

@@ -29,9 +29,23 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import diag  # noqa: E402
+from _gl import paths as _paths  # noqa: E402
 
-STATE = Path(os.environ.get("GREENLIGHT_HOME") or Path.home() / ".greenlight")
-FILE = STATE / "stacks.json"
+
+def _state() -> Path:
+    return globals().get("STATE") or _paths.home()
+
+
+def _file() -> Path:
+    return globals().get("FILE") or (_state() / "stacks.json")
+
+
+def __getattr__(name: str):
+    if name == "STATE":
+        return _paths.home()
+    if name == "FILE":
+        return _paths.state_path("stacks.json")
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 MAX_DEPTH = 32  # walking up merged ancestors stops here, whatever the graph says
 TTL = 30 * 86400  # an edge (or a cascade) nobody has seen for this long is forgotten
 PARENT_FIELDS = ("parent", "parent_branch", "parent_target", "parent_sha")
@@ -43,7 +57,7 @@ def key(forge, project, iid):
 
 def load():
     try:
-        data = json.loads(FILE.read_text())
+        data = json.loads(_file().read_text())
     except (OSError, ValueError):
         return {"edges": {}}
     return data if isinstance(data, dict) and isinstance(data.get("edges"), dict) else {"edges": {}}
@@ -51,17 +65,19 @@ def load():
 
 @contextlib.contextmanager
 def _lock():
-    STATE.mkdir(parents=True, exist_ok=True)
-    with (STATE / "stacks.lock").open("w") as fh:
+    st = _state()
+    st.mkdir(parents=True, exist_ok=True)
+    with (st / "stacks.lock").open("w") as fh:
         fcntl.flock(fh, fcntl.LOCK_EX)
         yield
 
 
 def _write(data):
-    tmp = FILE.with_name(f".{FILE.name}.{os.getpid()}.tmp")
+    f = _file()
+    tmp = f.with_name(f".{f.name}.{os.getpid()}.tmp")
     with tmp.open("w") as fh:
         json.dump(data, fh, indent=1, sort_keys=True)
-    os.replace(tmp, FILE)
+    os.replace(tmp, f)
 
 
 def update(change):

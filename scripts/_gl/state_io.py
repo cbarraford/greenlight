@@ -5,14 +5,21 @@ Stdlib-only leaf module (Tier 0): must not import any sibling `scripts/*.py` mod
 from __future__ import annotations
 
 import contextlib
+import copy
 import fcntl
 import json
 import os
+import secrets
 import shutil
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any
+
+_JSON_CACHE: dict[Path, tuple[tuple[int, int], Any]] = {}
+_JSON_CACHE_LOCK = threading.Lock()
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 
 
 def atomic_write_text(path: str | Path, text: str, *, mode: int | None = None) -> None:
@@ -40,6 +47,128 @@ def atomic_write_text(path: str | Path, text: str, *, mode: int | None = None) -
         if tmp_path is not None:
             with contextlib.suppress(OSError):
                 os.unlink(tmp_path)
+
+
+def write_private_atomic(path: str | Path, text: str, *, mode: int = 0o600) -> None:
+    """Atomically write UTF-8 text with private permissions (`0600` default) using `O_NOFOLLOW`."""
+    dest = Path(path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW
+    try:
+        fd: int | None = None
+        for _ in range(16):
+            candidate = dest.parent / f".{dest.name}.{secrets.token_hex(6)}.tmp"
+            try:
+                fd = os.open(candidate, flags, mode)
+                tmp_path = candidate
+                break
+            except FileExistsError:
+                continue
+        if fd is None or tmp_path is None:
+            raise OSError(f"could not allocate unique temp file for {dest}")
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        with contextlib.suppress(OSError):
+            os.chmod(tmp_path, mode)
+        os.replace(tmp_path, dest)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            with contextlib.suppress(OSError):
+                tmp_path.unlink()
+
+
+def read_jsonl(path: str | Path) -> list[Any]:
+    """Read newline-delimited JSON values from `path`, skipping blank or corrupt lines."""
+    p = Path(path)
+    if not p.is_file():
+        return []
+    out: list[Any] = []
+    try:
+        with open(p, encoding="utf-8") as fh:
+            for line in fh:
+                s = line.strip()
+                if not s:
+                    continue
+                try:
+                    out.append(json.loads(s))
+                except ValueError:
+                    continue
+    except OSError:
+        return []
+    return out
+
+
+def append_jsonl_locked(
+    path: str | Path,
+    record: Any,
+    *,
+    mode: int = 0o600,
+    lock_path: str | Path | None = None,
+) -> None:
+    """Append one JSONL record under an exclusive `fcntl.flock`, refusing symlinks via `O_NOFOLLOW`."""
+    dest = Path(path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    line = json.dumps(record, separators=(",", ":")) + "\n"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | _O_NOFOLLOW
+    if lock_path is not None:
+        with file_lock(lock_path, mode=mode):
+            fd = os.open(dest, flags, mode)
+            with os.fdopen(fd, "a", encoding="utf-8") as fh:
+                fh.write(line)
+            with contextlib.suppress(OSError):
+                os.chmod(dest, mode)
+        return
+    fd = os.open(dest, flags, mode)
+    with os.fdopen(fd, "a", encoding="utf-8") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        try:
+            fh.write(line)
+            fh.flush()
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+    with contextlib.suppress(OSError):
+        os.chmod(dest, mode)
+
+
+def clear_json_cache(path: str | Path | None = None) -> None:
+    """Evict one entry or all entries from `stat_cached_json`'s in-process cache."""
+    with _JSON_CACHE_LOCK:
+        if path is None:
+            _JSON_CACHE.clear()
+        else:
+            _JSON_CACHE.pop(Path(path), None)
+
+
+def stat_cached_json(
+    path: str | Path,
+    default: Any = None,
+    *,
+    copy_result: bool = True,
+) -> Any:
+    """Read JSON from `path` with an `(st_mtime_ns, st_size)` cache; returns `default` on missing/corrupt."""
+    p = Path(path)
+    try:
+        st = p.stat()
+    except OSError:
+        with _JSON_CACHE_LOCK:
+            _JSON_CACHE.pop(p, None)
+        return default
+    sig = (st.st_mtime_ns, st.st_size)
+    with _JSON_CACHE_LOCK:
+        hit = _JSON_CACHE.get(p)
+        if hit is not None and hit[0] == sig:
+            return copy.deepcopy(hit[1]) if copy_result else hit[1]
+    try:
+        val = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        with _JSON_CACHE_LOCK:
+            _JSON_CACHE.pop(p, None)
+        return default
+    with _JSON_CACHE_LOCK:
+        _JSON_CACHE[p] = (sig, val)
+    return copy.deepcopy(val) if copy_result else val
 
 
 def read_json(path: str | Path, default: Any = None) -> Any:

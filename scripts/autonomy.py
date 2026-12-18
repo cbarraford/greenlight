@@ -65,7 +65,17 @@ try:
 except ImportError:
     decide = None
 
-STATE = decisions.STATE
+from _gl import paths as _paths
+
+
+def _state() -> Path:
+    return globals().get("STATE") or _paths.home()
+
+
+def __getattr__(name: str):
+    if name == "STATE":
+        return _paths.home()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 ROOT = Path(__file__).resolve().parent.parent
 MEMORY = ROOT / "memory" / "MEMORY.md"
 KINDS = ("delete-workspace", "keep-draft", "merge-held", "milestone", "agent-stuck", "signoff")
@@ -276,7 +286,7 @@ def _valid_limit(v):
 
 def _config_loop_limit():
     try:
-        cfg = json.loads((STATE / "config.json").read_text())
+        cfg = json.loads((_state() / "config.json").read_text())
     except (OSError, ValueError):
         return None
     aut = cfg.get("autonomy") if isinstance(cfg, dict) else None
@@ -285,7 +295,7 @@ def _config_loop_limit():
 
 def _raw_settings():
     try:
-        s = json.loads((STATE / "autonomy.json").read_text())
+        s = json.loads((_state() / "autonomy.json").read_text())
         return s if isinstance(s, dict) else {}
     except (OSError, ValueError):
         return {}
@@ -381,15 +391,16 @@ def loop_limit(s=None):
 
 
 def save_settings(s):
-    STATE.mkdir(parents=True, exist_ok=True)
-    tmp = STATE / f"autonomy.json.{os.getpid()}.{time.time_ns()}.tmp"
+    st = _state()
+    st.mkdir(parents=True, exist_ok=True)
+    tmp = st / f"autonomy.json.{os.getpid()}.{time.time_ns()}.tmp"
     tmp.write_text(json.dumps(s, indent=1))
-    os.replace(tmp, STATE / "autonomy.json")
+    os.replace(tmp, st / "autonomy.json")
 
 
 def delivery_overrides(cfg=None, *, state=None):
     """Normalized {kind: policy} overrides from config.json's `delivery` map (or `cfg` when given)."""
-    src = state_io.read_json((state or STATE) / "config.json", {}) if cfg is None else cfg
+    src = state_io.read_json((state or _state()) / "config.json", {}) if cfg is None else cfg
     raw_map = src.get("delivery") if isinstance(src, dict) else None
     if not isinstance(raw_map, dict):
         return {}
@@ -430,7 +441,7 @@ def _validate_delivery(updates):
 
 def set_delivery(updates, *, state=None):
     """Update config.json's `delivery` map atomically under config.lock, preserving all other keys."""
-    base = state or STATE
+    base = state or _state()
     cfg_path = base / "config.json"
     normalized = _validate_delivery(updates)
     with state_io.file_lock(cfg_path.with_suffix(".lock"), mode=0o600):
@@ -453,37 +464,40 @@ def set_delivery(updates, *, state=None):
 
 @contextlib.contextmanager
 def settings_lock():
-    STATE.mkdir(parents=True, exist_ok=True)
-    with (STATE / "autonomy-settings.lock").open("w") as lock:
+    st = _state()
+    st.mkdir(parents=True, exist_ok=True)
+    with (st / "autonomy-settings.lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         yield
 
 
 @contextlib.contextmanager
 def promotions_lock():
-    with state_io.file_lock(STATE / "autonomy-promotions.lock"):
+    with state_io.file_lock(_state() / "autonomy-promotions.lock"):
         yield
 
 
 @contextlib.contextmanager
 def audit_lock():
-    STATE.mkdir(parents=True, exist_ok=True)
-    with (STATE / "autonomy.lock").open("w") as lock:
+    st = _state()
+    st.mkdir(parents=True, exist_ok=True)
+    with (st / "autonomy.lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         yield
 
 
 def audit(ev):
-    STATE.mkdir(parents=True, exist_ok=True)
+    st = _state()
+    st.mkdir(parents=True, exist_ok=True)
     ev = {"id": f"{time.time_ns():x}-{os.getpid():x}", "ts": int(time.time())} | ev
     with audit_lock():
-        with (STATE / "autonomy.jsonl").open("a") as fh:
+        with (st / "autonomy.jsonl").open("a") as fh:
             fh.write(json.dumps(ev) + "\n")
     return ev
 
 
 def audit_log():
-    f = STATE / "autonomy.jsonl"
+    f = _state() / "autonomy.jsonl"
     if not f.exists():
         return []
     out = []
@@ -499,9 +513,10 @@ def amend_audit(aid, **changes):
         log = audit_log()
         e = next(x for x in log if x.get("id") == aid)
         e.update(changes)
-        tmp = STATE / "autonomy.jsonl.tmp"
+        st = _state()
+        tmp = st / "autonomy.jsonl.tmp"
         tmp.write_text("".join(json.dumps(x) + "\n" for x in log))
-        os.replace(tmp, STATE / "autonomy.jsonl")
+        os.replace(tmp, st / "autonomy.jsonl")
         return e
 
 
@@ -510,7 +525,7 @@ def record_outcomes(outcomes, marker=None, owe=False):
     decisions.jsonl onto the auto answers in autonomy.jsonl that don't have one yet. Returns how many entries it wrote.
     marker: a file saying a copy is owed. owe: create it first, under the lock, so a concurrent caller's clean-up can't
     drop it; it's removed once the copy has landed (a failure raises and leaves it)."""
-    f = STATE / "autonomy.jsonl"
+    f = _state() / "autonomy.jsonl"
     with audit_lock():
         if marker is not None and owe:
             marker.touch()
@@ -524,7 +539,7 @@ def record_outcomes(outcomes, marker=None, owe=False):
                 e["outcome"], e["outcome_at"] = hit
                 n += 1
         if n:
-            tmp = STATE / "autonomy.jsonl.tmp"
+            tmp = _state() / "autonomy.jsonl.tmp"
             tmp.write_text("".join(json.dumps(x) + "\n" for x in log))
             os.replace(tmp, f)
         if marker is not None:
@@ -1075,7 +1090,7 @@ def bar_kinds():
     import asks  # noqa: PLC0415 - imports only decisions; asks imports this module lazily too
     import greenlight  # noqa: PLC0415 - its ping kinds and lifecycle reader; lazily, as undo does
     steps = set()
-    for d in (ROOT / "lifecycles", STATE / "lifecycles"):
+    for d in (ROOT / "lifecycles", _state() / "lifecycles"):
         for f in sorted(d.glob("*.md")) if d.is_dir() else ():
             with contextlib.suppress(OSError, UnicodeDecodeError, ValueError):
                 steps |= {st["key"] for st in greenlight._parse_lifecycle(f, f.read_text(), "bundled")["stages"]}
@@ -1151,7 +1166,7 @@ def _bar_inputs(m, repo, kinds, answers):
 def _settings_for_edit():
     """autonomy.json as written, every key kept: {} when there's none. ValueError when it can't be read as an object,
     so `autonomy.py set` never replaces a file you're halfway through editing by hand."""
-    f = STATE / "autonomy.json"
+    f = _state() / "autonomy.json"
     if not f.exists():
         return {}
     try:

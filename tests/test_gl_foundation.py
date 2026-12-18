@@ -1,0 +1,369 @@
+"""Unit tests for Tier-0 `scripts/_gl/` foundation modules: paths, state_io, config_store, proc."""
+from __future__ import annotations
+
+import builtins
+import json
+import os
+import stat
+import subprocess
+from pathlib import Path
+from unittest import mock
+
+import pytest
+
+from _gl import config_store, paths, proc, state_io
+
+
+# ---- paths.py ----
+
+
+def test_paths_home_and_state_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    target = tmp_path / "custom-gl"
+    monkeypatch.setenv("GREENLIGHT_HOME", str(target))
+    assert paths.home() == target
+    assert paths.state_path() == target
+    assert paths.state_path("diag", "events.jsonl") == target / "diag" / "events.jsonl"
+
+    ensured = paths.ensure_home()
+    assert ensured == target
+    assert target.is_dir()
+    assert stat.S_IMODE(target.stat().st_mode) == 0o700
+
+    monkeypatch.delenv("GREENLIGHT_HOME", raising=False)
+    assert paths.home() == Path.home() / ".greenlight"
+
+
+def test_dynamic_greenlight_home_across_migrated_modules(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import campaigns
+    import stacks
+    import trust
+
+    h1 = tmp_path / "home1"
+    h2 = tmp_path / "home2"
+    h1.mkdir()
+    h2.mkdir()
+
+    monkeypatch.setenv("GREENLIGHT_HOME", str(h1))
+    assert h1 == stacks.STATE
+    assert h1 / "stacks.json" == stacks.FILE
+    assert h1 / "campaigns.json" == campaigns.FILE
+    assert h1 / "trusted_playbooks.json" == trust.STORE
+
+    monkeypatch.setenv("GREENLIGHT_HOME", str(h2))
+    assert h2 == stacks.STATE
+    assert h2 / "stacks.json" == stacks.FILE
+    assert h2 / "campaigns.json" == campaigns.FILE
+    assert h2 / "trusted_playbooks.json" == trust.STORE
+
+
+# ---- state_io.py extensions ----
+
+
+def test_write_private_atomic_permissions_and_replace(tmp_path: Path) -> None:
+    dest = tmp_path / "sub" / "secret.json"
+    state_io.write_private_atomic(dest, '{"k": 1}\n')
+    assert dest.read_text(encoding="utf-8") == '{"k": 1}\n'
+    assert stat.S_IMODE(dest.stat().st_mode) == 0o600
+
+    state_io.write_private_atomic(dest, '{"k": 2}\n', mode=0o600)
+    assert dest.read_text(encoding="utf-8") == '{"k": 2}\n'
+
+
+def test_read_jsonl_and_append_jsonl_locked(tmp_path: Path) -> None:
+    jl = tmp_path / "events.jsonl"
+    assert state_io.read_jsonl(jl) == []
+
+    state_io.append_jsonl_locked(jl, {"a": 1})
+    state_io.append_jsonl_locked(jl, {"b": 2}, lock_path=tmp_path / "events.lock")
+    assert stat.S_IMODE(jl.stat().st_mode) == 0o600
+    assert state_io.read_jsonl(jl) == [{"a": 1}, {"b": 2}]
+
+    with open(jl, "a", encoding="utf-8") as fh:
+        fh.write("\nnot-json\n{\"c\":3}\n")
+    assert state_io.read_jsonl(jl) == [{"a": 1}, {"b": 2}, {"c": 3}]
+
+
+def test_append_jsonl_locked_refuses_symlink(tmp_path: Path) -> None:
+    if not hasattr(os, "O_NOFOLLOW"):
+        pytest.skip("O_NOFOLLOW unavailable on this platform")
+    real = tmp_path / "real.jsonl"
+    real.write_text("", encoding="utf-8")
+    link = tmp_path / "link.jsonl"
+    link.symlink_to(real)
+    with pytest.raises(OSError):
+        state_io.append_jsonl_locked(link, {"x": 1})
+
+
+def test_stat_cached_json_hits_invalidates_and_isolates(tmp_path: Path) -> None:
+    p = tmp_path / "data.json"
+    state_io.clear_json_cache()
+    assert state_io.stat_cached_json(p, default={"empty": True}) == {"empty": True}
+
+    p.write_text('{"v": 1, "nested": [1]}', encoding="utf-8")
+    first = state_io.stat_cached_json(p)
+    assert first == {"v": 1, "nested": [1]}
+    # Mutating returned copy must not corrupt cached object.
+    first["nested"].append(99)
+    assert state_io.stat_cached_json(p) == {"v": 1, "nested": [1]}
+
+    # Updating file content/size invalidates cache.
+    p.write_text('{"v": 2, "nested": [1, 2]}', encoding="utf-8")
+    assert state_io.stat_cached_json(p) == {"v": 2, "nested": [1, 2]}
+
+    # Corrupt file falls back to default and evicts cache.
+    p.write_text("{corrupt", encoding="utf-8")
+    assert state_io.stat_cached_json(p, default="fallback") == "fallback"
+
+    # Explicit clear works for one path and all paths.
+    p.write_text('{"v": 3}', encoding="utf-8")
+    assert state_io.stat_cached_json(p) == {"v": 3}
+    state_io.clear_json_cache(p)
+    state_io.clear_json_cache()
+
+
+def test_state_io_slots_and_pid_helpers(tmp_path: Path) -> None:
+    assert not state_io.pid_alive(0)
+    assert not state_io.pid_alive(-1)
+    assert state_io.pid_alive(os.getpid())
+
+    slot = tmp_path / "single.lock"
+    with state_io.try_acquire_slot_dir(slot, label="unit") as acquired:
+        assert acquired is True
+        assert state_io.read_slot_pid(slot) == os.getpid()
+        with state_io.try_acquire_slot_dir(slot, label="second") as acquired2:
+            assert acquired2 is False
+    assert not slot.exists()
+
+    # Legacy pid file and dead-PID reclaim
+    dead_slot = tmp_path / "dead.lock"
+    dead_slot.mkdir()
+    (dead_slot / "pid").write_text("99999999", encoding="utf-8")
+    assert state_io.read_slot_pid(dead_slot) == 99999999
+    assert state_io.reclaim_slot_if_dead(dead_slot) is True
+    assert not dead_slot.exists()
+
+    # Orphan empty dir older than orphan_secs is reclaimed
+    orphan = tmp_path / "orphan.lock"
+    orphan.mkdir()
+    assert state_io.reclaim_slot_if_dead(orphan, orphan_secs=-1.0) is True
+    assert not orphan.exists()
+
+
+# ---- config_store.py ----
+
+
+def test_config_store_read_defaults_and_section(gl_home: Path) -> None:
+    cfg = config_store.config()
+    assert cfg["merge_method"] == "merge"
+    assert cfg["forge_concurrency"] == 8
+    assert config_store.get_section("merge_method") == "merge"
+    assert config_store.get_section("nonexistent_section", {"d": 1}) == {"d": 1}
+
+    # Mutating returned dict does not pollute defaults/cache.
+    cfg["agents"].append("mutated")
+    assert "mutated" not in config_store.config()["agents"]
+
+    # Non-dict JSON falls back to defaults.
+    (gl_home / "config.json").write_text("[1, 2, 3]", encoding="utf-8")
+    assert config_store.config()["merge_method"] == "merge"
+
+
+def test_config_store_update_dict_and_callable(gl_home: Path) -> None:
+    merged = config_store.update({"merge_method": "squash", "forge_concurrency": 4})
+    assert merged["merge_method"] == "squash"
+    assert merged["forge_concurrency"] == 4
+    cfg_file = gl_home / "config.json"
+    assert stat.S_IMODE(cfg_file.stat().st_mode) == 0o600
+    assert json.loads(cfg_file.read_text(encoding="utf-8")) == {
+        "merge_method": "squash",
+        "forge_concurrency": 4,
+    }
+
+    # Callable mutating in place (returning None).
+    def _mutate(raw: dict) -> None:
+        raw["auto_merge"] = True
+
+    merged2 = config_store.update(_mutate)
+    assert merged2["auto_merge"] is True
+    assert merged2["merge_method"] == "squash"
+
+    # Callable returning a replacement dict.
+    merged3 = config_store.update(lambda raw: {**raw, "name": "gl-test"})
+    assert merged3["name"] == "gl-test"
+
+    # Validation errors on bad inputs or corrupt disk file.
+    with pytest.raises(TypeError):
+        config_store.update("not-a-dict")  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        config_store.update(lambda _: ["not-a-dict"])  # type: ignore[arg-type, return-value]
+
+    cfg_file.write_text("{broken", encoding="utf-8")
+    with pytest.raises(ValueError, match="invalid"):
+        config_store.update({"name": "x"})
+
+    cfg_file.write_text("[]", encoding="utf-8")
+    with pytest.raises(ValueError, match="JSON object"):
+        config_store.update({"name": "x"})
+
+
+def test_config_store_validate_config() -> None:
+    assert config_store.validate_config({"merge_method": "squash", "forge_concurrency": 4, "auto_merge": True}) == []
+    assert config_store.validate_config({"intake": None, "system_one": "local", "finish_first": {"enabled": True}}) == []
+
+    bad_root = config_store.validate_config(["not", "a", "dict"])
+    assert len(bad_root) == 1 and "JSON object" in bad_root[0]
+
+    warns = config_store.validate_config({
+        "unknown_typo_key": 123,
+        "forge_concurrency": "eight",
+        "mr_cache_full_every": True,  # bool must not pass as int
+        "auto_merge": "yes",
+        123: "non-str",
+    })
+    assert any("unknown_typo_key" in w for w in warns)
+    assert any("forge_concurrency" in w for w in warns)
+    assert any("mr_cache_full_every" in w for w in warns)
+    assert any("auto_merge" in w for w in warns)
+    assert any("non-string" in w for w in warns)
+
+
+def test_diag_doctor_config_schema_check(gl_home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import diag
+
+    (gl_home / "config.json").write_text(json.dumps({"merge_method": "squash"}), encoding="utf-8")
+    res = diag.doctor(quick=True)
+    checks = {c["check"]: c for c in res["checks"]}
+    assert checks["config_schema"]["ok"] is True
+    assert checks["config_schema"]["n"] == 0
+
+    (gl_home / "config.json").write_text(
+        json.dumps({"merge_method": "squash", "bogus_key": 1, "forge_concurrency": "bad"}),
+        encoding="utf-8",
+    )
+    res2 = diag.doctor(quick=True)
+    checks2 = {c["check"]: c for c in res2["checks"]}
+    assert checks2["config_schema"].get("ok") is None
+    assert checks2["config_schema"]["state"] == "warnings"
+    assert checks2["config_schema"]["n"] == 2
+
+    # Standalone diag.py resilience when _gl cannot be imported.
+    real_import = builtins.__import__
+
+    def _block_gl(name, *args, **kwargs):
+        if name == "_gl" or name.startswith("_gl."):
+            raise ImportError("blocked for standalone test")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", _block_gl)
+    res3 = diag.doctor(quick=True)
+    assert "config_schema" not in {c["check"] for c in res3["checks"]}
+
+
+# ---- proc.py ----
+
+
+def test_proc_classification_and_retry_wait() -> None:
+    assert proc.classify_error(TimeoutError("deadline exceeded")) == "timeout"
+    assert proc.classify_error("401 Unauthorized") == "auth"
+    assert proc.classify_error("completely unknown") == "other"
+
+    assert proc.scrub("GET https://gitlab.com/acme/rate-limiter !429 'login-service'") != ""
+    assert proc.http_status("HTTP/2 429 Too Many Requests") == 429
+    assert proc.http_status("no status") is None
+    assert proc.is_rate_limited("HTTP 429 Too Many Requests")
+    assert not proc.is_rate_limited("MR !429 in 'rate-limiter'")
+
+    assert proc.forge_class("HTTP 401 Unauthorized") == "auth"
+    assert proc.forge_class("HTTP 404 Not Found") == "not_found"
+    assert proc.forge_class("HTTP 520 {message: 'cf'}") == "transient"
+    assert proc.forge_class("HTTP 408 Request Timeout") == "timeout"
+    assert proc.forge_class('HTTP 400 {"error":"invalid_grant"}') == "auth"
+    assert proc.forge_class("HTTP 422 Unprocessable Entity") == "rejected"
+    assert proc.forge_class("Could not resolve to a PullRequest") == "not_found"
+    assert proc.forge_class("error connecting to api.github.com") == "network"
+    assert proc.forge_class("API rate limit exceeded") == "rate_limit"
+    assert proc.forge_class("Permission denied") == "permission"
+
+    with mock.patch.object(proc.random, "uniform", return_value=0.0):
+        assert proc.retry_wait(0) == 2.0
+        assert proc.retry_wait(1) == 4.0
+        assert proc.retry_wait(0, "Retry-After: 12", True) == 12.0
+        assert proc.retry_wait(0, "Retry-After: 999", True) == proc.RATE_LIMIT_MAX_WAIT
+
+
+def test_proc_forge_slot_and_busy(gl_home: Path) -> None:
+    # Non-forge tool or cap=0 yields immediately without touching slot files.
+    with proc.forge_slot("git"):
+        pass
+    with proc.forge_slot("glab", cap=0):
+        pass
+
+    slot_dir = gl_home / "forge_slots"
+    slot_dir.mkdir(parents=True, exist_ok=True)
+    fd = proc.try_slot(slot_dir, 1)
+    assert fd is not None
+    try:
+        assert proc.try_slot(slot_dir, 1) is None
+        with pytest.raises(proc.SlotBusy), proc.forge_slot("glab", wait=0.02, cap=1, slot_dir=slot_dir):
+            pass
+    finally:
+        os.close(fd)
+
+
+def test_proc_run_success_retries_and_errors(gl_home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    proc._backoff["spent"] = 0.0
+    proc._slots["starved"] = False
+
+    # Success
+    ok = subprocess.CompletedProcess(["echo", "hi"], 0, "hi\n", "")
+    with mock.patch("subprocess.run", return_value=ok):
+        assert proc.run(["echo", "hi"]) == "hi\n"
+
+    # Transient failure retried and then succeeds
+    bad503 = subprocess.CompletedProcess(["glab", "api", "x"], 1, "", "HTTP 503 Service Unavailable")
+    with mock.patch("subprocess.run", side_effect=[bad503, ok]), mock.patch("time.sleep") as slept:
+        d: dict = {}
+        assert proc.run_with_retries(["glab", "api", "x"], tries=2, d=d) == "hi\n"
+        assert d["tries"] == 2
+        assert slept.called
+
+    # 429 rate-limit retried even when tries=1, fails when budget exhausted
+    bad429 = subprocess.CompletedProcess(["glab", "api", "x"], 1, "", "HTTP 429 Too Many Requests")
+    proc._backoff["spent"] = proc.RATE_LIMIT_BUDGET
+    with mock.patch("subprocess.run", return_value=bad429), mock.patch("time.sleep"):
+        d = {}
+        with pytest.raises(RuntimeError) as exc_info:
+            proc.run_with_retries(["glab", "api", "x"], tries=1, d=d)
+        assert exc_info.value._gl_class == "rate_limit"  # type: ignore[attr-defined]
+        assert d["backoff_spent"] is True
+    proc._backoff["spent"] = 0.0
+
+    # TimeoutExpired retried and re-raised on exhaustion
+    te = subprocess.TimeoutExpired(["git", "status"], 1)
+    with mock.patch("subprocess.run", side_effect=[te, te]), mock.patch("time.sleep"):
+        with pytest.raises(subprocess.TimeoutExpired) as te_info:
+            proc.run_with_retries(["git", "status"], tries=2)
+        assert te_info.value._gl_tool == "git"  # type: ignore[attr-defined]
+
+    # FileNotFoundError on forge CLI -> msg_class == "missing"; gone cwd -> "other"
+    with mock.patch("subprocess.run", side_effect=FileNotFoundError(2, "No such file")):
+        with pytest.raises(RuntimeError) as fnf:
+            proc.run_with_retries(["gh", "pr", "list"])
+        assert fnf.value._gl_class == "missing"  # type: ignore[attr-defined]
+
+        with pytest.raises(RuntimeError) as gone:
+            proc.run_with_retries(["gh", "pr", "list"], cwd=gl_home / "deleted-dir")
+        assert gone.value._gl_class == "other"  # type: ignore[attr-defined]
+
+    # SlotBusy retries up to SLOT_BUSY_TRIES then sets starved and raises busy
+    def _always_busy(*_a, **_kw):
+        raise proc.SlotBusy("busy")
+
+    with mock.patch.object(proc, "forge_slot", side_effect=_always_busy):
+        d = {}
+        with pytest.raises(RuntimeError) as busy_exc:
+            proc.run_with_retries(["glab", "api", "x"], d=d)
+        assert busy_exc.value._gl_class == "busy"  # type: ignore[attr-defined]
+        assert d["slot_busy"] == proc.SLOT_BUSY_TRIES
+        assert proc._slots["starved"] is True
+    proc._slots["starved"] = False

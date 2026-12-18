@@ -26,9 +26,23 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import diag  # noqa: E402
+from _gl import paths as _paths  # noqa: E402
 
-STATE = Path(os.environ.get("GREENLIGHT_HOME") or Path.home() / ".greenlight")
-FILE = STATE / "campaigns.json"
+
+def _state() -> Path:
+    return globals().get("STATE") or _paths.home()
+
+
+def _file() -> Path:
+    return globals().get("FILE") or (_state() / "campaigns.json")
+
+
+def __getattr__(name: str):
+    if name == "STATE":
+        return _paths.home()
+    if name == "FILE":
+        return _paths.state_path("campaigns.json")
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 
 
@@ -38,7 +52,7 @@ def norm(path):
 
 def load():
     try:
-        data = json.loads(FILE.read_text())
+        data = json.loads(_file().read_text())
     except (OSError, ValueError):
         return {"campaigns": []}
     return data if isinstance(data, dict) and isinstance(data.get("campaigns"), list) else {"campaigns": []}
@@ -46,8 +60,9 @@ def load():
 
 @contextlib.contextmanager
 def _lock():
-    STATE.mkdir(parents=True, exist_ok=True)
-    with (STATE / "campaigns.lock").open("w") as fh:
+    st = _state()
+    st.mkdir(parents=True, exist_ok=True)
+    with (st / "campaigns.lock").open("w") as fh:
         fcntl.flock(fh, fcntl.LOCK_EX)
         yield
 
@@ -59,10 +74,11 @@ def update(change):
         before = json.dumps(data, sort_keys=True)
         out = change(data)
         if json.dumps(data, sort_keys=True) != before:
-            tmp = FILE.with_name(f".{FILE.name}.{os.getpid()}.tmp")
+            f = _file()
+            tmp = f.with_name(f".{f.name}.{os.getpid()}.tmp")
             with tmp.open("w") as fh:
                 json.dump(data, fh, indent=1, sort_keys=True)
-            os.replace(tmp, FILE)
+            os.replace(tmp, f)
         return out
 
 
@@ -352,7 +368,7 @@ def status(data, rows, cid=None):
 
 def _last_rows():
     try:
-        return json.loads((STATE / "last.json").read_text()).get("rows") or []
+        return json.loads((_state() / "last.json").read_text()).get("rows") or []
     except (OSError, ValueError, AttributeError):
         return []
 

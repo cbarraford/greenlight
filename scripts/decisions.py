@@ -43,7 +43,17 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import diag  # noqa: E402
 
-STATE = Path(os.environ.get("GREENLIGHT_HOME") or Path.home() / ".greenlight")
+from _gl import paths as _paths
+
+
+def _state() -> Path:
+    return globals().get("STATE") or _paths.home()
+
+
+def __getattr__(name: str):
+    if name == "STATE":
+        return _paths.home()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 FIELDS = ("workspace", "worktree_id", "repo", "forge", "branch", "role", "step", "owner", "mr", "mr_host", "_stale_forge", "goal", "sha", "target_branch")
 # what the app sends for an answer to a ping: Greenlight.swift answer() and reply(to:)
 REPLY = {"inbox": '(Replying to your question: "', "notification": '(Replying to your notification: "'}
@@ -51,7 +61,7 @@ REPLY_RE = re.compile(r'\(Replying to your (?:question|notification): "(.*)"\)\n
 
 
 def file():
-    return STATE / "decisions.jsonl"
+    return _state() / "decisions.jsonl"
 
 
 _LOAD_LOCK = threading.Lock()
@@ -96,10 +106,11 @@ def load():
 
 @contextlib.contextmanager
 def _decisions_lock():
-    STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
+    st = _state()
+    st.mkdir(parents=True, exist_ok=True, mode=0o700)
     with contextlib.suppress(OSError):
-        os.chmod(STATE, 0o700)
-    with open(STATE / "decisions.lock", "w") as lock:
+        os.chmod(st, 0o700)
+    with open(st / "decisions.lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)  # a scan's ping and a chat answer can land together
         yield
 
@@ -130,7 +141,7 @@ def split_options(text):
 
 
 def rows():
-    f = STATE / "last.json"
+    f = _state() / "last.json"
     try:
         return json.loads(f.read_text()).get("rows", []) if f.exists() else []
     except ValueError:
@@ -550,7 +561,7 @@ def _deliver_fleet_review(rec_id, review_act, token):
     try:
         import fleet_review  # noqa: PLC0415
         prop_arg = review_act.get("proposal") if isinstance(review_act.get("proposal"), dict) else str(review_act.get("proposal_id") or "")
-        res = fleet_review.apply_proposal(prop_arg, state=STATE)
+        res = fleet_review.apply_proposal(prop_arg, state=_state())
     except Exception as exc:  # noqa: BLE001 - release claim so user can retry on transient failure
         res = {"ok": False, "error": str(exc)[:200]}
     ok = bool(res.get("ok"))
@@ -867,7 +878,7 @@ def _sync_autonomy_outcomes(owe):
     clear. A failed read or copy raises and leaves the marker for the next run."""
     import autonomy  # noqa: PLC0415 - lazy: autonomy imports decisions at load
     with _decisions_lock():
-        return autonomy.record_outcomes(lambda: _outcomes_of(_read_strict(file())), STATE / _PENDING_COPY, owe)
+        return autonomy.record_outcomes(lambda: _outcomes_of(_read_strict(file())), _state() / _PENDING_COPY, owe)
 
 
 def _carried_out_at(r):
@@ -1180,17 +1191,17 @@ def _ask_index(recs):
 def _load_outcome_context(recs, min_t0, now):
     """Read the local journals once for one batch of +24 h outcome evaluations."""
     # strictly: an unreadable audit would hide an undo, and a decision undone in its window must not be scored
-    autos = [e for e in _read_strict(STATE / "autonomy.jsonl") if e.get("act") in ("auto", "deadline")]
+    autos = [e for e in _read_strict(_state() / "autonomy.jsonl") if e.get("act") in ("auto", "deadline")]
     auto_by_rec = {e["record"]: e for e in autos if not e.get("cancelled") and isinstance(e.get("record"), str)}
     keys = {e["id"]: e.get("key") for e in autos if isinstance(e.get("id"), str)}  # an @undo: re-ask's original key
     last: dict[str, Any] | None = None
     with contextlib.suppress(OSError, ValueError):
-        parsed = json.loads((STATE / "last.json").read_text(errors="replace"))
+        parsed = json.loads((_state() / "last.json").read_text(errors="replace"))
         if isinstance(parsed, dict) and isinstance(parsed.get("rows"), list):  # a scan without rows is no inventory
             last = parsed
     # strictly too: evidence that couldn't be read would be scored as none, for good
-    logs = [e for e in _read_strict(STATE / "log.jsonl") if _in_window(e.get("ts"), min_t0, now)]
-    base = STATE / "diag" / "events.jsonl"
+    logs = [e for e in _read_strict(_state() / "log.jsonl") if _in_window(e.get("ts"), min_t0, now)]
+    base = _state() / "diag" / "events.jsonl"
     ev_files = [base]
     for i in range(1, diag.KEEP + 1):
         rot = Path(f"{base}.{i}")
@@ -1406,7 +1417,7 @@ def record_outcomes(now=None):
             if [r for r in recs if isinstance(r, dict) and r] != snapshot:  # a record changed (answered, carried out, asked again)
                 return []  # since the snapshot: the next tick scores it from what's there then
             if any(v is not None for v in scored.values()):
-                (STATE / _PENDING_COPY).touch()  # before the write (else no write): the copy is owed even if we die right after
+                (_state() / _PENDING_COPY).touch()  # before the write (else no write): the copy is owed even if we die right after
             for r in recs:
                 if isinstance(r, dict) and r.get("outcome") is None and r.get("outcome_at") is None and isinstance(r.get("id"), str) and r["id"] in scored:
                     r["outcome_at"] = int(now_ts)
@@ -1417,7 +1428,7 @@ def record_outcomes(now=None):
                                      "workspace": r.get("workspace") if isinstance(r.get("workspace"), str) else None,
                                      "outcome": r["outcome"], "outcome_at": r["outcome_at"]})
     # the copy is owed until it lands: a failed one (a full disk) is repaired on the next run, even with nothing new scored
-    if recorded or (STATE / _PENDING_COPY).exists():
+    if recorded or (_state() / _PENDING_COPY).exists():
         _sync_autonomy_outcomes(bool(recorded))
     return recorded
 
@@ -1437,7 +1448,7 @@ def calibrate(recs=None, *, verdicts=None):
     Right: you picked the proposed option. Outcome rate: (advanced + merged) / known outcomes.
     verdicts: optional wider record list for resolving undo re-ask records when `recs` is a filtered subset."""
     recs = load() if recs is None else recs
-    reasked = {e["record"]: e.get("reasked_record") for e in _read_strict(STATE / "autonomy.jsonl")  # unreadable: raises
+    reasked = {e["record"]: e.get("reasked_record") for e in _read_strict(_state() / "autonomy.jsonl")  # unreadable: raises
                if e.get("undone") and isinstance(e.get("record"), str) and isinstance(e.get("reasked_record"), str | type(None))}
     recs = [r for r in recs if isinstance(r, dict)]
     lookup = recs if verdicts is None else [r for r in verdicts if isinstance(r, dict)]

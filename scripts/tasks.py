@@ -51,7 +51,17 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import diag  # noqa: E402
 import window_scope  # noqa: E402
 
-STATE = Path(os.environ.get("GREENLIGHT_HOME") or Path.home() / ".greenlight")
+from _gl import paths as _paths
+
+
+def _state() -> Path:
+    return globals().get("STATE") or _paths.home()
+
+
+def __getattr__(name: str):
+    if name == "STATE":
+        return _paths.home()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 SOURCES = ("chat", "voice", "reply", "promise")
 STATUSES = ("open", "waiting", "blocked", "done", "dropped")
 ACTIVE_STATUSES = ("open", "waiting", "blocked")
@@ -89,7 +99,7 @@ _EMPTY_LINK_TOKENS = frozenset({"", "none", "n/a", "-"})
 
 
 def file() -> Path:
-    return STATE / "tasks.json"
+    return _state() / "tasks.json"
 
 
 def parse_iso(value: str) -> tuple[str, int]:
@@ -155,7 +165,7 @@ def _board_mr_refs(board_rows: list[dict[str, Any]] | None = None) -> set[str]:
     """MR/PR refs currently known from last.json (used only to disambiguate bare #N refs)."""
     rows = board_rows
     if rows is None:
-        f = STATE / "last.json"
+        f = _state() / "last.json"
         try:
             loaded = json.loads(f.read_text()) if f.exists() else {}
             rows = loaded.get("rows", []) if isinstance(loaded, dict) else []
@@ -452,10 +462,11 @@ def _write_unlocked(recs: list[dict[str, Any]]) -> None:
 
 @contextlib.contextmanager
 def _book() -> Iterator[list[dict[str, Any]]]:
-    STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
+    st = _state()
+    st.mkdir(parents=True, exist_ok=True, mode=0o700)
     with contextlib.suppress(OSError):
-        os.chmod(STATE, 0o700)
-    with open(STATE / "tasks.lock", "w") as lock:
+        os.chmod(st, 0o700)
+    with open(st / "tasks.lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         recs = _load_strict()
         before = json.dumps(recs, sort_keys=True)
@@ -614,13 +625,13 @@ def _scan_rows() -> list[dict[str, Any]]:
     """Read local scan rows (last.json) and cached peer rows (peers-cache.json) for window-scope resolution."""
     rows: list[dict[str, Any]] = []
     try:
-        loaded = json.loads((STATE / "last.json").read_text())
+        loaded = json.loads((_state() / "last.json").read_text())
         if isinstance(loaded, dict) and isinstance(loaded.get("rows"), list):
             rows.extend(r for r in loaded["rows"] if isinstance(r, dict))
     except (OSError, ValueError):
         pass
     try:
-        peers_raw = json.loads((STATE / "peers-cache.json").read_text())
+        peers_raw = json.loads((_state() / "peers-cache.json").read_text())
         peers_map = peers_raw.get("peers") if isinstance(peers_raw, dict) else None
         if isinstance(peers_map, dict):
             for entry in peers_map.values():

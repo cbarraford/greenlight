@@ -24,10 +24,24 @@ import re
 import time
 from pathlib import Path
 
+from _gl import paths as _paths
 from _gl.tmux_screen import PathOwners
 
-HOME = Path(os.environ.get("GREENLIGHT_HOME") or Path.home() / ".greenlight")
-FILE = HOME / "last_agent.json"
+
+def _home() -> Path:
+    return globals().get("HOME") or _paths.home()
+
+
+def _file() -> Path:
+    return globals().get("FILE") or (_home() / "last_agent.json")
+
+
+def __getattr__(name: str):
+    if name == "HOME":
+        return _paths.home()
+    if name == "FILE":
+        return _paths.state_path("last_agent.json")
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 HARNESSES = ("claude", "codex", "opencode", "gemini", "pi", "agy")  # harness.H's names (tests/test_last_agent.py checks)
 ALIASES = {"antigravity": "agy", "claude-code": "claude", "claude code": "claude", "gemini-cli": "gemini"}  # the ADEs' ids
 # what tmux names a pane running each (Linux: its process group's argv[0]; macOS: the file it runs, so the native Claude is its
@@ -63,7 +77,7 @@ def _record(v):
 def load(strict=False):
     """The records; strict (note, before it rewrites the file): a read error other than a missing file raises, not {}."""
     try:
-        d = json.loads(FILE.read_text())
+        d = json.loads(_file().read_text())
     except FileNotFoundError:
         return {}
     except OSError:
@@ -77,8 +91,9 @@ def load(strict=False):
 
 @contextlib.contextmanager
 def _lock():
-    HOME.mkdir(parents=True, exist_ok=True)
-    with open(HOME / ".last_agent.lock", "a") as f:
+    h = _home()
+    h.mkdir(parents=True, exist_ok=True)
+    with open(h / ".last_agent.lock", "a") as f:
         fcntl.flock(f, fcntl.LOCK_EX)
         try:
             yield
@@ -111,9 +126,10 @@ def note(seen, panes=(), force=False):
         if not new:
             return
         cur = {k: v for k, v in {**cur, **new}.items() if k in new or now - v["used"] < STALE_MS or os.path.isdir(k)}
-        tmp = FILE.with_name(f".{FILE.name}.{os.getpid()}.tmp")
+        f = _file()
+        tmp = f.with_name(f".{f.name}.{os.getpid()}.tmp")
         tmp.write_text(json.dumps(cur, indent=1, sort_keys=True))
-        os.replace(tmp, FILE)
+        os.replace(tmp, f)
 
 
 def owner(cwd, paths):

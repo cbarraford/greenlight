@@ -60,8 +60,23 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import diag  # noqa: E402
 import fullsend  # noqa: E402
 
-STATE = Path(os.environ.get("GREENLIGHT_HOME") or Path.home() / ".greenlight")
-DIR = STATE / "state"
+from _gl import paths as _paths
+
+
+def _state() -> Path:
+    return globals().get("STATE") or _paths.home()
+
+
+def _dir() -> Path:
+    return globals().get("DIR") or (_state() / "state")
+
+
+def __getattr__(name: str):
+    if name == "STATE":
+        return _paths.home()
+    if name == "DIR":
+        return _paths.state_path("state")
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 ROOT = Path(__file__).resolve().parent.parent  # the skill dir
 MEMORY = Path(os.environ.get("GREENLIGHT_MEMORY") or ROOT / "memory")  # the owner's notes (SKILL.md)
 CAPS = {"decisions_made": 15, "noted_decisions": 15, "failed_approaches": 10, "touched_files": 40, "open_risks": 12, "noted_risks": 8,
@@ -163,11 +178,11 @@ def _owner_filename(worktree_id):
 
 
 def path(name):
-    return DIR / _card_filename(name)
+    return _dir() / _card_filename(name)
 
 
 def owner_file(worktree_id):
-    return DIR / _owner_filename(worktree_id)
+    return _dir() / _owner_filename(worktree_id)
 
 
 def _owner(wid):
@@ -176,7 +191,7 @@ def _owner(wid):
 
 
 def _legacy_owners():
-    for card_file in DIR.glob("*.json"):
+    for card_file in _dir().glob("*.json"):
         ent = _read_cached_card_entry(card_file)
         if ent and ent[1]:
             card = json.loads(ent[0])
@@ -186,7 +201,7 @@ def _legacy_owners():
 
 def _migrate_owners():
     with index_write_lock():
-        if (DIR / ".owners-migrated").exists():
+        if (_dir() / ".owners-migrated").exists():
             return
         for wid, name in _legacy_owners():
             with contextlib.suppress(OSError):
@@ -194,7 +209,7 @@ def _migrate_owners():
                 tmp = dest.with_name(f".{dest.name}.{os.getpid()}.tmp")
                 tmp.write_text(json.dumps({"id": wid, "card": name}))
                 os.replace(tmp, dest)
-        (DIR / ".owners-migrated").touch()
+        (_dir() / ".owners-migrated").touch()
 
 
 def owner_keys(ids, migrate=True):
@@ -202,7 +217,7 @@ def owner_keys(ids, migrate=True):
     ids = set(ids)
     owners = {wid: name for wid in ids if (name := _owner(wid)) is not None}
     missing = ids - owners.keys()
-    if missing and not (DIR / ".owners-migrated").exists():
+    if missing and not (_dir() / ".owners-migrated").exists():
         if not migrate:
             owners.update((wid, name) for wid, name in _legacy_owners() if wid in missing)
         else:
@@ -225,7 +240,7 @@ def _state_filenames(count: int) -> set[str] | None:
         return None
     try:
         names = set()
-        with os.scandir(DIR) as entries:
+        with os.scandir(_dir()) as entries:
             for index, entry in enumerate(entries):
                 if index >= 4 * count:
                     return None
@@ -251,7 +266,7 @@ class CardSnapshot:
 
     @cached_property
     def _legacy(self):
-        if (self._files is not None and not self._files) or (DIR / ".owners-migrated").exists():
+        if (self._files is not None and not self._files) or (_dir() / ".owners-migrated").exists():
             return {}
         return dict(_legacy_owners())
 
@@ -343,8 +358,9 @@ def _decode_card(name, ent):
 
 @contextlib.contextmanager
 def lock():
-    DIR.mkdir(parents=True, exist_ok=True)
-    with open(DIR / ".lock", "w") as fh:
+    d = _dir()
+    d.mkdir(parents=True, exist_ok=True)
+    with open(d / ".lock", "w") as fh:
         fcntl.flock(fh, fcntl.LOCK_EX)  # the tick and an agent's `set` can land together
         yield
 
@@ -352,8 +368,9 @@ def lock():
 @contextlib.contextmanager
 def index_write_lock():
     """Serialize JSON/index writes with a rebuild, including its dirty-marker cleanup."""
-    DIR.mkdir(parents=True, exist_ok=True)
-    with open(DIR / ".index-write.lock", "w") as fh:
+    d = _dir()
+    d.mkdir(parents=True, exist_ok=True)
+    with open(d / ".index-write.lock", "w") as fh:
         fcntl.flock(fh, fcntl.LOCK_EX)
         yield
 
@@ -373,10 +390,11 @@ def save(card):
     card["updated"] = int(time.time())
     for k, n in CAPS.items():
         card[k] = list(card.get(k) or [])[:n] if k != "dispatches" else _cap_dispatches(card.get(k) or [], n)
-    DIR.mkdir(parents=True, exist_ok=True)
+    d = _dir()
+    d.mkdir(parents=True, exist_ok=True)
     with index_write_lock():
-        index_missing = not (DIR / "index.sqlite").exists()
-        marker = DIR / ".index-dirty"
+        index_missing = not (d / "index.sqlite").exists()
+        marker = d / ".index-dirty"
         prior_dirty = marker.exists()
         token = uuid.uuid4().hex
         marker.write_text(token)  # a kill after replacing JSON must leave a repair signal
@@ -672,7 +690,7 @@ MR_REF_RE = re.compile(r"^(?:(?P<proj>[\w.-]+(?:/[\w.-]+)+))?(?P<sigil>[#!])(?P<
 def _scan_rows(rows=None):
     if rows is None:
         try:
-            rows = json.loads((STATE / "last.json").read_text()).get("rows") or []
+            rows = json.loads((_state() / "last.json").read_text()).get("rows") or []
         except (OSError, ValueError):
             rows = []
     return keyed([dict(r) for r in rows], migrate=False) if rows else []
@@ -1161,11 +1179,11 @@ def answered(recs, row, since=0, allow_untagged=True):
 def decision_records():
     try:
         import decisions as _decisions  # noqa: PLC0415
-        if _decisions.STATE == STATE:
+        if _state() == _decisions.STATE:
             return _decisions.load()
     except Exception:  # noqa: BLE001
         pass
-    f = STATE / "decisions.jsonl"
+    f = _state() / "decisions.jsonl"
     try:
         lines = f.read_text().splitlines()
     except OSError:
@@ -1284,14 +1302,15 @@ def _verify_scan_current(row):
     if not row.get("_scan_id"):
         return
     try:
-        marker = (STATE / "scan_id").read_text().split()
-        current_inode = str((STATE / "last.json").stat().st_ino)
+        st = _state()
+        marker = (st / "scan_id").read_text().split()
+        current_inode = str((st / "last.json").stat().st_ino)
     except OSError:
         marker, current_inode = [], ""
     if len(marker) == 2 and marker == [row["_scan_id"], current_inode]:
         return
     try:
-        snapshot = json.loads((STATE / "last.json").read_text())
+        snapshot = json.loads((_state() / "last.json").read_text())
     except (OSError, ValueError):
         snapshot = {}
     if snapshot.get("scan_id") != row["_scan_id"]:
@@ -1392,7 +1411,7 @@ def _sync_published_card_key(row, published_key, key):
     if published_key == key or not row.get("_scan_id"):
         return
     try:
-        snapshot = json.loads((STATE / "last.json").read_text())
+        snapshot = json.loads((_state() / "last.json").read_text())
         if snapshot.get("scan_id") != row["_scan_id"]:
             return
         changed = False
@@ -1402,13 +1421,14 @@ def _sync_published_card_key(row, published_key, key):
                 changed = True
         if not changed:
             return
-        tmp = STATE / f"last.card.{uuid.uuid4().hex}.json"
-        scan_id_tmp = STATE / f"scan_id.card.{uuid.uuid4().hex}"
+        st = _state()
+        tmp = st / f"last.card.{uuid.uuid4().hex}.json"
+        scan_id_tmp = st / f"scan_id.card.{uuid.uuid4().hex}"
         try:
             tmp.write_text(json.dumps(snapshot))
-            tmp.replace(STATE / "last.json")
-            scan_id_tmp.write_text(f"{row['_scan_id']} {(STATE / 'last.json').stat().st_ino}")
-            scan_id_tmp.replace(STATE / "scan_id")
+            tmp.replace(st / "last.json")
+            scan_id_tmp.write_text(f"{row['_scan_id']} {(st / 'last.json').stat().st_ino}")
+            scan_id_tmp.replace(st / "scan_id")
         finally:
             tmp.unlink(missing_ok=True)
             scan_id_tmp.unlink(missing_ok=True)
@@ -1639,8 +1659,9 @@ def text_of(c):
 
 @contextlib.contextmanager
 def index(db_path=None):
-    DIR.mkdir(parents=True, exist_ok=True)
-    target = Path(db_path) if db_path is not None else DIR / "index.sqlite"
+    d = _dir()
+    d.mkdir(parents=True, exist_ok=True)
+    target = Path(db_path) if db_path is not None else d / "index.sqlite"
     db = sqlite3.connect(target, timeout=10)
     try:
         db.execute("PRAGMA synchronous=NORMAL")
@@ -1713,11 +1734,12 @@ def sync_memory(db):
 
 
 def reindex():
-    fresh = DIR / f"index.{uuid.uuid4().hex}.sqlite"
-    target = DIR / "index.sqlite"
+    d = _dir()
+    fresh = d / f"index.{uuid.uuid4().hex}.sqlite"
+    target = d / "index.sqlite"
     try:
         with index(fresh) as db:
-            for f in sorted(DIR.glob("*.json")):
+            for f in sorted(d.glob("*.json")):
                 with contextlib.suppress(OSError, ValueError, KeyError):
                     c = blank(f.stem) | json.loads(f.read_text())
                     put(db, "card:" + c["ws"], "card", text_of(c))
@@ -1787,8 +1809,9 @@ def _top_search(db, query, k, kinds, allow):
 def top(query, k=5, kinds=("card", "note"), allow=None):
     """The K most relevant cards and memory notes: [{id, kind, name, score, text}], text one line each."""
     with index_write_lock():
-        marker = DIR / ".index-dirty"
-        if not (DIR / "index.sqlite").exists() and any(DIR.glob("*.json")):
+        d = _dir()
+        marker = d / ".index-dirty"
+        if not (d / "index.sqlite").exists() and any(d.glob("*.json")):
             marker.write_text(uuid.uuid4().hex)  # survive a kill after schema creation but before rebuilding
         hits, cards = [], {}
         rebuild = False
@@ -1796,7 +1819,7 @@ def top(query, k=5, kinds=("card", "note"), allow=None):
         try:
             with index() as db:
                 dirty = marker.read_text() if marker.exists() else None
-                rebuild = dirty is not None or not db.execute("SELECT 1 FROM docs WHERE kind = 'card' LIMIT 1").fetchone() and any(DIR.glob("*.json"))
+                rebuild = dirty is not None or not db.execute("SELECT 1 FROM docs WHERE kind = 'card' LIMIT 1").fetchone() and any(d.glob("*.json"))
                 if not rebuild:
                     hits, cards = _top_search(db, query, k, kinds, allow)
         except sqlite3.DatabaseError:
@@ -2157,7 +2180,7 @@ def retry_context(card, attempts):
 def current_key(name):
     """A manual show/brief by display name follows the current scan, not a replaced worktree's old card."""
     try:
-        rows = json.loads((STATE / "last.json").read_text())["rows"]
+        rows = json.loads((_state() / "last.json").read_text())["rows"]
     except (OSError, ValueError, KeyError):
         return name
     matches = [r for r in keyed([dict(r) for r in rows], migrate=False) if r["name"] == name]
@@ -2268,7 +2291,7 @@ def main():
             print(f"{name}: {moved[0] or '(new)'} → {moved[1]}")
     elif cmd == "reindex":
         with index_write_lock():
-            marker = DIR / ".index-dirty"
+            marker = _dir() / ".index-dirty"
             token = uuid.uuid4().hex
             marker.write_text(token)
             count = reindex()

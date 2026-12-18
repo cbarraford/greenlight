@@ -42,10 +42,30 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import diag  # noqa: E402
 import harness  # noqa: E402
 import update  # noqa: E402
-from greenlight import CONFIG, STATE, ping  # noqa: E402
+from greenlight import CONFIG, ping  # noqa: E402
+from _gl import paths as _paths  # noqa: E402
 
-FILE = STATE / "automations.json"
-DIR = STATE / "auto"
+
+def _state() -> Path:
+    return globals().get("STATE") or _paths.home()
+
+
+def _file() -> Path:
+    return globals().get("FILE") or (_state() / "automations.json")
+
+
+def _dir() -> Path:
+    return globals().get("DIR") or (_state() / "auto")
+
+
+def __getattr__(name: str):
+    if name == "STATE":
+        return _paths.home()
+    if name == "FILE":
+        return _paths.state_path("automations.json")
+    if name == "DIR":
+        return _paths.state_path("auto")
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 OPTS = ("schedule", "prompt", "cwd", "precheck", "provider", "model", "effort", "timeout")
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,60}\Z")
 
@@ -57,7 +77,8 @@ def valid_name(name):
 
 
 def load():
-    return json.loads(FILE.read_text()) if FILE.exists() else {}
+    f = _file()
+    return json.loads(f.read_text()) if f.exists() else {}
 
 
 def _ensure_private_dir(path):
@@ -67,10 +88,11 @@ def _ensure_private_dir(path):
 
 
 def save(autos):
-    _ensure_private_dir(STATE)
-    tmp = FILE.with_suffix(f".{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+    _ensure_private_dir(_state())
+    f = _file()
+    tmp = f.with_suffix(f".{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
     tmp.write_text(json.dumps(autos, indent=2))
-    tmp.replace(FILE)
+    tmp.replace(f)
 
 
 def field(spec, lo, hi):
@@ -112,7 +134,7 @@ def due(cron, t):
 def alive(name):
     if not isinstance(name, str) or not NAME_RE.fullmatch(name):
         return False
-    f = DIR / f"{name}.pid"
+    f = _dir() / f"{name}.pid"
     try:
         pid = int(f.read_text())
         if pid <= 0:
@@ -229,7 +251,7 @@ def kill_process_tree(root, nonce=None):
             os.killpg(root, signal.SIGSTOP)  # freeze the tick before it can start another phase
         except ProcessLookupError:
             pass
-    marker = STATE / f"orchestrator-phase-{root}.pid"
+    marker = _state() / f"orchestrator-phase-{root}.pid"
     try:
         record = json.loads(marker.read_text())
         phase = int(record["phase"])
@@ -314,10 +336,11 @@ def execute(name):
     """One run, start to finish: precheck, agent (the next of config agents on a limit), log, record."""
     valid_name(name)
     a = load()[name]
-    _ensure_private_dir(STATE)
-    _ensure_private_dir(DIR)
-    lock_file = DIR / f"{name}.lock"
-    pid_file = DIR / f"{name}.pid"
+    _ensure_private_dir(_state())
+    d = _dir()
+    _ensure_private_dir(d)
+    lock_file = d / f"{name}.lock"
+    pid_file = d / f"{name}.pid"
     with lock_file.open("a+") as lf:
         try:
             fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -326,7 +349,7 @@ def execute(name):
         pid_file.write_text(str(os.getpid()))
         try:
             start = time.time()
-            logf = DIR / name / f"{time.strftime('%Y%m%d-%H%M%S')}.log"
+            logf = _dir() / name / f"{time.strftime('%Y%m%d-%H%M%S')}.log"
             _ensure_private_dir(logf.parent)
             rec = {"name": name, "ts": int(start), "log": str(logf)}
             fd = os.open(logf, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -356,7 +379,7 @@ def execute(name):
                        repo_h=rec.get("repo_h"),
                        in_tokens=rec.get("in_tokens"), out_tokens=rec.get("out_tokens"), cost_cents=rec.get("cost_cents"), secs=time.time() - start,
                        msg_class=diag.classify(rec.get("summary", "")) if rec["status"] == "failed" else None)
-            with (DIR / "runs.jsonl").open("a") as fh:
+            with (_dir() / "runs.jsonl").open("a") as fh:
                 fh.write(json.dumps(rec) + "\n")
             if rec["status"] == "failed":
                 ping(f"Automation {name} failed: {rec['summary'][-150:]}\nLog: {logf}\nOptions: look into it | ignore", kind="automation-failed")
@@ -368,9 +391,10 @@ def spawn(name):
     valid_name(name)
     if alive(name):
         return print(f"{name}: still running, skipped")
-    _ensure_private_dir(STATE)
-    _ensure_private_dir(DIR)
-    with (DIR / "errors.log").open("a") as err:  # a crash before the run log exists lands here
+    _ensure_private_dir(_state())
+    d = _dir()
+    _ensure_private_dir(d)
+    with (d / "errors.log").open("a") as err:  # a crash before the run log exists lands here
         subprocess.Popen([sys.executable, __file__, "exec", name], start_new_session=True,
                          stdout=subprocess.DEVNULL, stderr=err)
     print(f"{name}: started")
@@ -379,9 +403,10 @@ def spawn(name):
 def tick(now=None):
     t = time.localtime(now)
     try:
-        _ensure_private_dir(STATE)
-        _ensure_private_dir(DIR)
-        (DIR / "last_tick").touch()  # diag.py doctor: a timer that stopped firing shows as a stale file
+        _ensure_private_dir(_state())
+        d = _dir()
+        _ensure_private_dir(d)
+        (d / "last_tick").touch()  # diag.py doctor: a timer that stopped firing shows as a stale file
     except OSError:
         pass  # a heartbeat never stops the tick
     # ponytail: a minute the timer misses (machine down) is skipped, not caught up; add a last-run check if that matters
@@ -405,10 +430,10 @@ def deploy_copy(now=None):
     """config.json "self_update": {"source": <checkout>}: every DEPLOY_EVERY s, `update.py deploy` in the background, so a
     copied skill runs what merged instead of whatever was rsynced last (Full send once ran 9 h on code from before its fixes)."""
     try:
-        conf = json.loads((STATE / "config.json").read_text()).get("self_update")
+        conf = json.loads((_state() / "config.json").read_text()).get("self_update")
         if not (isinstance(conf, dict) and conf.get("source")):
             return False
-        mark, t = STATE / "deploy.mark", time.time() if now is None else now
+        mark, t = _state() / "deploy.mark", time.time() if now is None else now
         if mark.exists() and t - mark.stat().st_mtime < DEPLOY_EVERY:
             return False
         mark.touch()
@@ -519,7 +544,7 @@ def main():
     elif cmd == "exec":
         execute(name)
     elif cmd == "runs":
-        f = DIR / "runs.jsonl"
+        f = _dir() / "runs.jsonl"
         rows = []
         if f.exists():
             for line in f.read_text().splitlines():

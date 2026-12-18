@@ -551,6 +551,19 @@ def _doctor_ade(add):
         pass  # standalone diagnostics in an incomplete install
 
 
+def _doctor_config_schema(add, cfg_raw):
+    """Warn on unknown or mistyped top-level config.json keys without breaking standalone diag.py."""
+    try:
+        from _gl import config_store
+    except ImportError:
+        return
+    warnings = config_store.validate_config(cfg_raw)
+    if warnings:
+        add("config_schema", None, state="warnings", n=len(warnings))
+    else:
+        add("config_schema", True, n=0)
+
+
 def doctor(quick=False):
     """Setup checks an AI can read: each {check, ok, ...}, numbers and enums only.
     quick: no network (skips glab/gh auth), for update.py's smoke test of a new version."""
@@ -579,6 +592,7 @@ def doctor(quick=False):
             if isinstance(parsed, dict):
                 cfg_raw = parsed
                 add("config_json", True)
+                _doctor_config_schema(add, cfg_raw)
             else:
                 add("config_json", False, state="invalid")
         except (OSError, ValueError):

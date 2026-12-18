@@ -33,7 +33,17 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import greenlight  # noqa: E402
 
 ROSTER = greenlight.CONFIG["blocking"] or {}
-FILE = greenlight.STATE / "blocks.json"
+from _gl import paths as _paths
+
+
+def _file() -> Path:
+    return globals().get("FILE") or _paths.state_path("blocks.json")
+
+
+def __getattr__(name: str):
+    if name == "FILE":
+        return _paths.state_path("blocks.json")
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 CACHE = 300  # precheck and apply run back to back each automation tick: one scan serves both
 REPOS = ROSTER.get("repos") or {}
 PEOPLE = set(ROSTER.get("people") or ())
@@ -184,10 +194,11 @@ def blocks(fresh=False):
         print(f"blocking scan failed: {e}", file=sys.stderr)
         return None
     import os, uuid
-    FILE.parent.mkdir(parents=True, exist_ok=True)
-    tmp = FILE.with_suffix(f".{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+    f = _file()
+    f.parent.mkdir(parents=True, exist_ok=True)
+    tmp = f.with_suffix(f".{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
     tmp.write_text(json.dumps({"ts": int(time.time()), "blocks": b}, indent=1))
-    os.replace(tmp, FILE)
+    os.replace(tmp, f)
     return b
 
 
@@ -197,7 +208,7 @@ def cached(max_age=6 * 3600):
     if not REPOS:
         return {}
     try:
-        c = json.loads(FILE.read_text())
+        c = json.loads(_file().read_text())
     except (OSError, ValueError):
         return None
     return c.get("blocks") if time.time() - c.get("ts", 0) <= max_age else None
