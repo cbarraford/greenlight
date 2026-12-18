@@ -230,15 +230,18 @@ def test_close_stale_clears_drift_rereview_keyless_and_respects_scanned_ids_and_
 
 def test_decisions_reopen_record_and_answer_flow(isolated_home: Path) -> None:
     d = isolated_home
-    wid = f"repo::{d / 'ws-reopen'}"
-    key = f"@drift:{wid}"
-    greenlight.pinged({key: 1000})
+    ws_dir = d / "ws-reopen"
+    ws_dir.mkdir()
+    wid = f"repo::{ws_dir}"
+    # Plain workspace-keyed ping cleared by close_stale when owner moves off "me"
+    greenlight.pinged({wid: 1000})
     rid = decisions.asked(
-        "Ship it now?\nOptions: Ship | Wait", "ping", key, [wid], "goal",
+        "Ship it now?\nOptions: Ship | Wait", "ping", wid, [wid], "goal",
         extra={"worktree_id": wid, "valid_while": {"ws_id": wid, "mr_state": "opened"}},
     )
-    greenlight.resolve(key, "MR/PR merged")
-    assert key not in greenlight.pinged()
+    done_row = {"id": wid, "name": "ws-reopen", "path": str(ws_dir), "next": {"owner": "done", "step": "done", "action": "merged"}, "mr": {"state": "merged", "sha": "abc"}}
+    greenlight.close_stale([done_row], scan_started=time.time() + 10)
+    assert wid not in greenlight.pinged()
 
     # Answering while resolved fails as stale
     reply = '(Replying to your question: "Ship it now?")\nShip'
@@ -246,10 +249,16 @@ def test_decisions_reopen_record_and_answer_flow(isolated_home: Path) -> None:
 
     # Reopen restores record, clears valid_while, sets user_reopened, restores pinged
     res = decisions.reopen_record(rid)
-    assert res["ok"] is True and res["id"] == rid and res["key"] == key
-    assert key in greenlight.pinged()
+    assert res["ok"] is True and res["id"] == rid and res["key"] == wid
+    assert wid in greenlight.pinged()
     rec = next(r for r in decisions.load() if r["id"] == rid)
     assert decisions.is_open(rec) and "valid_while" not in rec and rec.get("user_reopened") is True
+
+    # Subsequent scans (owner != "me" OR workspace removed) must NOT immediately re-clear user-reopened ping
+    greenlight.close_stale([done_row], scan_started=time.time() + 20)
+    assert wid in greenlight.pinged()
+    greenlight.close_stale([], scan_started=time.time() + 30)
+    assert wid in greenlight.pinged()
 
     # Idempotent reopen when already open
     assert decisions.reopen_record(rid).get("already_open") is True
@@ -382,7 +391,7 @@ def test_ping_reverify_post_ping_evidence_boundaries_and_orchestrate(isolated_ho
     keyless_id = decisions.asked("Check ws-alpha follow up", "ping", None, [], "deploy-private-step")
 
     rows_v1 = [
-        {"id": "repo::/tmp/ws-alpha", "name": "ws-alpha", "next": {"owner": "done", "step": "done", "action": "merged"}, "mr": {"state": "merged", "sha": "1234abcd"}},
+        {"id": "repo::/tmp/ws-alpha", "name": "ws-alpha", "next": {"owner": "done", "step": "done", "action": "merged"}, "mr": {"state": "merged", "sha": "1234abcd"}, "changed": ["merged"]},
         {"id": "repo::/tmp/test", "name": "test", "next": {"owner": "done", "step": "done", "action": "merged"}, "mr": {"state": "merged", "sha": "9999"}, "changed": ["merged"]},
         {"id": "repo::/tmp/stale", "name": "ws-alpha", "_stale_forge": True, "next": {"owner": "done"}, "mr": {"state": "merged"}, "changed": ["merged"]},
     ]
@@ -391,12 +400,18 @@ def test_ping_reverify_post_ping_evidence_boundaries_and_orchestrate(isolated_ho
         calls.append(state)
         return {"value": True, "prob": 0.95, "provider": "claude"}
 
-    # Tick 1: unchanged rows_v1 baselines without calling judge; "test" does not substring-match "testing"; chat & @undo: skipped
-    assert ping_reverify.reverify_open(rows_v1, judge_fn=judge_ok, now=2000) == 0
+    # Tick 1: scan_started <= ping ts means row["changed"] is pre-ping -> baselines without calling judge;
+    # "test" does not substring-match "testing"; chat & @undo: skipped
+    assert ping_reverify.reverify_open(rows_v1, judge_fn=judge_ok, now=2000, scan_started=1000) == 0
     assert calls == []
     assert key in greenlight.pinged() and undo_key in greenlight.pinged()
     assert decisions.is_open(next(r for r in decisions.load() if r["id"] == sub_id))
     assert decisions.is_open(next(r for r in decisions.load() if r["id"] == chat_id))
+
+    # Dropping ephemeral row["changed"] on a later tick with identical state does NOT alter digest or call judge
+    rows_v1_quiet = [dict(r, changed=None) for r in rows_v1]
+    assert ping_reverify.reverify_open(rows_v1_quiet, judge_fn=judge_ok, now=3500, scan_started=3400) == 0
+    assert calls == []
 
     # Tick 2: workspace actually changes -> transient error or "local" fallback does NOT poison cache
     rows_v2 = [{"id": "repo::/tmp/ws-alpha", "name": "ws-alpha", "next": {"owner": "done", "step": "done", "action": "cleaned"}, "mr": {"state": "merged", "sha": "5678efgh"}}]

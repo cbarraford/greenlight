@@ -1260,37 +1260,48 @@ final class Core: ObservableObject {
     /// Takes back an answer greenlight gave for you (autonomy.py undo): the question comes back to the inbox as a new ping.
     func undoAuto(_ q: Question) { if let aid = q.auto { undoAudit(aid, on: askedOn(q)) } }
 
-    /// Re-opens a question that was auto-cleared (`(resolved: ...)`), putting it back in the inbox and syncing to the host.
+    private var reopeningIDs = Set<UUID>()
+
+    /// Re-opens a question that was auto-cleared (`(resolved: ...)`), waiting for host confirmation before restoring it to the inbox.
     func reopenResolved(_ q: Question) {
         guard let i = questions.firstIndex(where: { $0.id == q.id }),
               let oldAnswer = questions[i].answer,
-              oldAnswer.hasPrefix("(resolved:") else { return }
-        var reopened = questions[i]
-        reopened.answer = nil
-        reopened.deferredToRound = true
-        reopened.bannerReason = nil
-        reopened.bannerShortReason = nil
-        questions[i] = reopened
-        inboxPick = reopened.id
-        guard !selftest || sshOverride != nil else { return }
-        let h = askedOn(reopened)
+              oldAnswer.hasPrefix("(resolved:"),
+              !reopeningIDs.contains(q.id) else { return }
+        let target = questions[i]
+        func applyLocalReopen() {
+            guard let idx = self.questions.firstIndex(where: { $0.id == target.id && $0.answer == oldAnswer }) else { return }
+            var reopened = self.questions[idx]
+            reopened.answer = nil
+            reopened.deferredToRound = true
+            reopened.bannerReason = nil
+            reopened.bannerShortReason = nil
+            self.questions[idx] = reopened
+            self.inboxPick = reopened.id
+        }
+        guard !selftest || sshOverride != nil else { applyLocalReopen(); return }
+        reopeningIDs.insert(target.id)
+        let h = askedOn(target)
         let payload: [String: Any] = [
-            "record": reopened.record as Any? ?? NSNull(),
-            "key": reopened.key as Any? ?? NSNull(),
-            "text": reopened.text,
+            "record": target.record as Any? ?? NSNull(),
+            "key": target.key as Any? ?? NSNull(),
+            "text": target.text,
         ]
-        guard let data = try? JSONSerialization.data(withJSONObject: payload) else { return }
+        guard let data = try? JSONSerialization.data(withJSONObject: payload) else {
+            reopeningIDs.remove(target.id)
+            return
+        }
         var out = ""
         _ = ssh("\(pyCmd(on: h))/decisions.py reopen", on: h, stdin: String(decoding: data, as: UTF8.self), onLine: { out += $0 }, onExit: { [weak self] rc in
             guard let self else { return }
+            self.reopeningIDs.remove(target.id)
             let r = out.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
-            if rc == 0 && (r["ok"] as? Bool) == true { return }
+            if rc == 0 && (r["ok"] as? Bool) == true {
+                applyLocalReopen()
+                return
+            }
             let why = (r["why"] as? String) ?? "exit \(rc)"
             self.log(.chief, self.name, .status, "Couldn't reopen auto-cleared question: \(why)")
-            if let idx = self.questions.firstIndex(where: { $0.id == reopened.id && $0.answer == nil }) {
-                self.questions[idx].answer = oldAnswer
-                if self.inboxPick == reopened.id { self.inboxPick = nil }
-            }
         })
     }
 
@@ -3049,7 +3060,7 @@ final class Core: ObservableObject {
         let isAlways = alwaysInterruptSet.contains(pk) || (qIdx.map { questions[$0].budgetExempt == true } == true)
         let overBudget = budget && !isAlways && bannerBudget >= 0 && bannerBudgetUsed(on: budgetNow, calendar: budgetCal) >= bannerBudget
         if let why = asked ?? bannerSuppression(pk, delivery: policy, away: !bypassAway, workspaces: ws, pingHost: pingHost) {
-            if let id, activeBannerIDs.contains(id) { retractBanners([id]) }
+            if let id, activeBannerIDs.contains(id) || heldBanners.contains(where: { $0.id == id }) { retractBanners([id]) }
             if asked == nil && why == "away" {  // held for the morning (flushAwayHeld), as it would have been posted
                 holdForAway(HeldBanner(questionID: questionID, heldAt: awayClock(), title: title, body: body, subtitle: subtitle, reply: reply, id: bid,
                                        freeform: freeform, pane: pane, pingKind: pk, ts: ts, budget: budget, roundMeta: roundMeta,

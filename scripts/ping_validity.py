@@ -27,7 +27,7 @@ _FAST_HEAD_EXEMPT_PREFIXES = ("@trust:", "@undo:", "@drift:")
 _FAST_HEAD_EXEMPT_SUFFIXES = (":verifier", ":dirty-ahead")
 
 
-def _is_num(v: Any) -> TypeGuard[int | float]:
+def is_num(v: Any) -> TypeGuard[int | float]:
     return isinstance(v, int | float) and not isinstance(v, bool)
 
 
@@ -39,11 +39,11 @@ def ping_kind_token(kind: Any) -> str:
     return s if s in diag.KNOWN_KINDS else "custom"
 
 
-def _effective_ping_ts(rec: dict[str, Any] | None) -> float:
+def effective_ping_ts(rec: dict[str, Any] | None) -> float:
     if not isinstance(rec, dict):
         return 0.0
-    ts = float(rec["ts"]) if _is_num(rec.get("ts")) else 0.0
-    last_ts = float(rec["last_ts"]) if _is_num(rec.get("last_ts")) else 0.0
+    ts = float(rec["ts"]) if is_num(rec.get("ts")) else 0.0
+    last_ts = float(rec["last_ts"]) if is_num(rec.get("last_ts")) else 0.0
     return max(ts, last_ts)
 
 
@@ -95,7 +95,7 @@ def build_for_row(
     return pred
 
 
-def _row_uncertain(row: dict[str, Any] | None) -> bool:
+def row_uncertain(row: dict[str, Any] | None) -> bool:
     if not isinstance(row, dict):
         return False
     nxt = row.get("next") or {}
@@ -121,7 +121,7 @@ def _automation_succeeded_after(name: str, since: float) -> bool:
         if not isinstance(rec, dict) or rec.get("name") != name:
             continue
         ts = rec.get("ts")
-        if not _is_num(ts) or float(ts) <= since:
+        if not is_num(ts) or float(ts) <= since:
             break
         status = rec.get("status")
         if status == "skipped":
@@ -150,7 +150,7 @@ def _evaluate_row_predicate(pred: dict[str, Any], row: dict[str, Any] | None, *,
         if wid and not remote and not os.path.isdir(wid.split("::")[-1]):
             return "workspace removed", "done"
         return "", ""
-    if _row_uncertain(row):
+    if row_uncertain(row):
         return "", ""
     nxt = row.get("next") or {}
     if nxt.get("owner") == "done" and pred.get("owner") != "done":
@@ -187,11 +187,11 @@ def evaluate(
     """
     if not isinstance(pred, dict) or not pred or rec.get("user_reopened"):
         return "", ""
-    ping_ts = _effective_ping_ts(rec)
+    ping_ts = effective_ping_ts(rec)
     if scan_started is not None and ping_ts > 0 and ping_ts >= scan_started:
         return "", ""
     if pred.get("automation"):
-        since = float(pred["failed_ts"]) if _is_num(pred.get("failed_ts")) else ping_ts
+        since = float(pred["failed_ts"]) if is_num(pred.get("failed_ts")) else ping_ts
         if _automation_succeeded_after(str(pred["automation"]), since):
             return f"automation {pred['automation']} succeeded", "auto_ok"
         return "", ""
@@ -225,14 +225,14 @@ def evaluate_prefix_row(
     scanned_ids: Collection[str] | None = None,
 ) -> tuple[str, str]:
     """Fallback staleness check for `@drift:`, `@rereview:`, and `@watchdog:` pings."""
-    if not row or _row_uncertain(row):
+    if not row or row_uncertain(row):
         return "", ""
     if isinstance(rec, dict) and rec.get("user_reopened"):
         return "", ""
     if scanned_ids is not None and str(row.get("id") or "") not in scanned_ids:
         return "", ""
     if scan_started is not None and isinstance(rec, dict):
-        ping_ts = _effective_ping_ts(rec)
+        ping_ts = effective_ping_ts(rec)
         if ping_ts > 0 and ping_ts >= scan_started:
             return "", ""
     nxt = row.get("next") or {}

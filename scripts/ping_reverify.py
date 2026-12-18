@@ -73,17 +73,22 @@ def _mentions_workspace(name: str, q_text: str) -> bool:
     return bool(re.search(rf"(?<![\w/.-]){re.escape(name)}(?![\w/-])", q_text, re.I))
 
 
-def _gather_evidence(rec: dict[str, Any], rows: list[dict[str, Any]], recent_decisions: list[dict[str, Any]]) -> dict[str, Any]:
-    """Collect structured evidence relevant to `rec`, or empty dict if nothing matches."""
-    ping_ts = ping_validity._effective_ping_ts(rec)
+def _gather_evidence(
+    rec: dict[str, Any],
+    rows: list[dict[str, Any]],
+    recent_decisions: list[dict[str, Any]],
+) -> tuple[dict[str, Any], bool]:
+    """Collect stable structured evidence relevant to `rec`, plus whether any matched row reported `changed`."""
+    ping_ts = ping_validity.effective_ping_ts(rec)
     q_text = str(rec.get("question") or "")
     ws_names = {str(rec.get("workspace") or "")} | {
         str(w.get("workspace") or "") for w in (rec.get("workspaces") or []) if isinstance(w, dict)
     }
     ws_names.discard("")
     matched_rows: list[dict[str, Any]] = []
+    has_changed = False
     for r in rows:
-        if ping_validity._row_uncertain(r):
+        if ping_validity.row_uncertain(r):
             continue
         name = str(r.get("name") or "")
         if not name:
@@ -91,6 +96,8 @@ def _gather_evidence(rec: dict[str, Any], rows: list[dict[str, Any]], recent_dec
         if name in ws_names or _mentions_workspace(name, q_text):
             mr = r.get("mr") or {}
             nxt = r.get("next") or {}
+            if r.get("changed"):
+                has_changed = True
             matched_rows.append({
                 "workspace": name,
                 "owner": nxt.get("owner"),
@@ -98,14 +105,13 @@ def _gather_evidence(rec: dict[str, Any], rows: list[dict[str, Any]], recent_dec
                 "action": str(nxt.get("action") or "")[:120],
                 "mr_state": mr.get("state"),
                 "mr_sha": str(mr.get("sha") or "")[:12],
-                "changed": r.get("changed"),
             })
     newer_answers: list[dict[str, Any]] = []
     for d in recent_decisions:
         if d.get("id") == rec.get("id"):
             continue
         ans_ts = d.get("answered") or d.get("closed_ts") or 0
-        if not ping_validity._is_num(ans_ts) or float(ans_ts) <= ping_ts:
+        if not ping_validity.is_num(ans_ts) or float(ans_ts) <= ping_ts:
             continue
         d_ws = str(d.get("workspace") or "")
         if (d_ws and d_ws in ws_names) or (d.get("key") and d.get("key") == rec.get("key")):
@@ -115,14 +121,20 @@ def _gather_evidence(rec: dict[str, Any], rows: list[dict[str, Any]], recent_dec
                 "answer": str(d.get("answer") or d.get("closed") or "")[:120],
             })
     if not matched_rows and not newer_answers:
-        return {}
-    return {"workspaces": matched_rows[:5], "newer_decisions": newer_answers[:5]}
+        return {}, False
+    return {"workspaces": matched_rows[:5], "newer_decisions": newer_answers[:5]}, has_changed
 
 
-def _has_post_ping_change(ev: dict[str, Any]) -> bool:
+def _has_post_ping_change(
+    ev: dict[str, Any],
+    *,
+    has_changed: bool,
+    ping_ts: float,
+    scan_started: float | None,
+) -> bool:
     if ev.get("newer_decisions"):
         return True
-    return any(bool(w.get("changed")) for w in (ev.get("workspaces") or []))
+    return bool(has_changed and scan_started is not None and ping_ts > 0 and ping_ts < scan_started)
 
 
 def _evidence_digest(evidence: dict[str, Any]) -> str:
@@ -136,6 +148,7 @@ def find_candidates(
     *,
     now: float | None = None,
     cache: dict[str, Any] | None = None,
+    scan_started: float | None = None,
 ) -> list[tuple[dict[str, Any], dict[str, Any], str]]:
     """Return up to `MAX_PER_TICK` `(rec, evidence, digest)` tuples ready for re-verification."""
     import decisions  # noqa: PLC0415
@@ -151,15 +164,16 @@ def find_candidates(
         if not rid:
             continue
         prev = seen.get(rid)
-        if isinstance(prev, dict) and ping_validity._is_num(prev.get("ts")) and float(prev["ts"]) > 0:
+        if isinstance(prev, dict) and ping_validity.is_num(prev.get("ts")) and float(prev["ts"]) > 0:
             if t - float(prev["ts"]) < REVERIFY_COOLDOWN:
                 continue
-        ev = _gather_evidence(rec, rows, recs)
+        ev, has_changed = _gather_evidence(rec, rows, recs)
         if not ev:
             continue
         digest = _evidence_digest(ev)
         if not isinstance(prev, dict):
-            if not _has_post_ping_change(ev):
+            ping_ts = ping_validity.effective_ping_ts(rec)
+            if not _has_post_ping_change(ev, has_changed=has_changed, ping_ts=ping_ts, scan_started=scan_started):
                 seen[rid] = {"baseline": digest, "ts": 0}
                 continue
         elif prev.get("digest") == digest or prev.get("baseline") == digest:
@@ -173,7 +187,8 @@ def _judge_obsolete(
     evidence: dict[str, Any],
     *,
     judge_fn: Callable[[dict[str, Any], str], dict[str, Any]] | None = None,
-) -> tuple[bool, str, bool]:
+) -> tuple[bool, bool]:
+    """Return `(obsolete, evaluated)` where `evaluated` is False on judge errors or unconfigured local fallback."""
     if judge_fn is None:
         import decide  # noqa: PLC0415
         judge_fn = decide.bool
@@ -191,24 +206,13 @@ def _judge_obsolete(
         verdict = judge_fn(state, question)
     except Exception as e:  # noqa: BLE001 - fail open on judge errors
         diag.event("ping_reverify", op="judge", err=type(e).__name__)
-        return False, "", False
+        return False, False
     if not isinstance(verdict, dict) or verdict.get("provider") == "local":
-        return False, "", False
+        return False, False
     prob = verdict.get("prob")
-    if verdict.get("value") is True and ping_validity._is_num(prob) and float(prob) >= MIN_CONFIDENCE:
-        return True, _DEFAULT_WHY, True
-    return False, "", True
-
-
-def reverify_ping(
-    rec: dict[str, Any],
-    evidence: dict[str, Any],
-    *,
-    judge_fn: Callable[[dict[str, Any], str], dict[str, Any]] | None = None,
-) -> tuple[bool, str]:
-    """Ask System One whether `rec` is definitively obsolete given `evidence`. Fails open."""
-    obsolete, why, _ = _judge_obsolete(rec, evidence, judge_fn=judge_fn)
-    return obsolete, why
+    if verdict.get("value") is True and ping_validity.is_num(prob) and float(prob) >= MIN_CONFIDENCE:
+        return True, True
+    return False, True
 
 
 def reverify_open(
@@ -216,6 +220,7 @@ def reverify_open(
     *,
     judge_fn: Callable[[dict[str, Any], str], dict[str, Any]] | None = None,
     now: float | None = None,
+    scan_started: float | None = None,
 ) -> int:
     """Re-verify bounded unstructured open pings and clear confirmed-obsolete ones."""
     import decisions  # noqa: PLC0415
@@ -231,7 +236,7 @@ def reverify_open(
     cache = {k: v for k, v in raw_cache.items() if k in open_ids}
     dirty = len(cache) != len(raw_cache)
     before = dict(cache)
-    candidates = find_candidates(recs, rows, now=t, cache=cache)
+    candidates = find_candidates(recs, rows, now=t, cache=cache, scan_started=scan_started)
     if cache != before:
         dirty = True
     closed = 0
@@ -239,7 +244,7 @@ def reverify_open(
         open_pings = greenlight.pinged()
         for rec, ev, digest in candidates:
             rid = str(rec.get("id") or rec.get("key") or "")
-            obsolete, why, evaluated = _judge_obsolete(rec, ev, judge_fn=judge_fn)
+            obsolete, evaluated = _judge_obsolete(rec, ev, judge_fn=judge_fn)
             if evaluated:
                 prev_base = (cache.get(rid) or {}).get("baseline") if isinstance(cache.get(rid), dict) else None
                 entry: dict[str, Any] = {"ts": t, "digest": digest}
@@ -253,14 +258,14 @@ def reverify_open(
             kind = str(rec.get("kind") or "other")
             ws_id = str(rec.get("worktree_id") or rec.get("workspace") or "") or None
             if key and key in open_pings:
-                greenlight.resolve(key, f"auto-cleared: {why}")
+                greenlight.resolve(key, f"auto-cleared: {_DEFAULT_WHY}")
                 diag.event("ping_clear", ping_kind=ping_validity.ping_kind_token(kind), via="llm", reason="obsolete",
                            ws_h=diag.h(ws_id) if ws_id else None)
                 cache.pop(rid, None)
                 dirty = True
                 closed += 1
             elif not key and rec.get("id"):
-                if ping_validity.resolve_keyless_record(str(rec["id"]), f"auto-cleared: {why}", "obsolete", kind, ws_id, via="llm"):
+                if ping_validity.resolve_keyless_record(str(rec["id"]), f"auto-cleared: {_DEFAULT_WHY}", "obsolete", kind, ws_id, via="llm"):
                     cache.pop(rid, None)
                     dirty = True
                     closed += 1

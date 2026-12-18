@@ -4181,7 +4181,13 @@ def close_stale(rows, *, scan_started=None, scanned_ids=None):
     ws_prefixes = ("@stuck:", "@drift:", "@rereview:", "@watchdog:", "@trust:")
     if open_pings:
         undo_ws, stuck_ws, stuck_ids, group_ws, asked, stuck_recs = _load_stale_ping_context(open_pings, ws_prefixes)
+        reopened_keys = {
+            str(r["key"]) for r in _mod("decisions").load()
+            if _mod("decisions").is_open(r) and r.get("user_reopened") and r.get("key")
+        }
         for key in open_pings:
+            if key in reopened_keys:
+                continue
             if key.startswith("@trust:"):
                 _close_stale_trust(key, open_pings, by_key, stuck_ids, stuck_ws, scan_started, scanned_ids)
                 continue

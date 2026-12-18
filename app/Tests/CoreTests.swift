@@ -2042,15 +2042,23 @@ func runSelfClearingNotificationUnitTests(check: (String, Bool) -> Void) {
     check("self-clear: resolve and resolve_record retract delivered banners and mark questions resolved",
           keyedRetracted && keylessRetracted)
 
-    // 2. Superseded ping under suppressed delivery (quiet) still retracts the previously delivered banner
+    // 2. Superseded ping (delivered or away-held alert) under suppressed delivery (quiet) still retracts prior banner
     c.retractedBannerIDs = []
     c.ping(#"{"ts": 1797600020, "text": "ws-sup: v1?\nOptions: a | b", "key": "ws-sup", "ping_kind": "goal"}"#)
     ud.set(true, forKey: "quiet")
     c.ping(#"{"ts": 1797600025, "text": "ws-sup: v2?\nOptions: a | b", "key": "ws-sup", "ping_kind": "goal"}"#)
     let suppressedSupersededRetracted = c.retractedBannerIDs.contains("ws-sup")
     ud.set(false, forKey: "quiet")
-    check("self-clear: suppressed superseding ping retracts prior delivered banner with same ID",
-          suppressedSupersededRetracted)
+    clock = at(4, 0); c.retractedBannerIDs = []; c.lastBanner = nil
+    c.notify(title: "Alert", body: "old alert", subtitle: nil, reply: false, id: "alert-sup", delivery: "banner", pingKind: "goal")
+    ud.set(true, forKey: "quiet")
+    c.notify(title: "Alert", body: "new alert", subtitle: nil, reply: false, id: "alert-sup", delivery: "banner", pingKind: "goal")
+    ud.set(false, forKey: "quiet")
+    clock = at(8, 30)
+    let heldAlertEvicted = c.retractedBannerIDs.contains("alert-sup") && c.flushAwayHeld() == 0
+    clock = at(14, 0)
+    check("self-clear: suppressed superseding notification retracts prior delivered banner and away-held alert",
+          suppressedSupersededRetracted && heldAlertEvicted)
 
     // 3. Chat-question UUID banners retract on Inbox dismiss, Clear all, and Clear chat
     c.questions = []; c.retractedBannerIDs = []
@@ -2120,7 +2128,7 @@ func runSelfClearingNotificationUnitTests(check: (String, Bool) -> Void) {
     check("self-clear: pane retraction isolates sibling panes, tracks away-held banners, and clears round banners",
           pane1Only && pane2Flushed && wsRetracted && roundRetracted)
 
-    // 6. reopenResolved calls decisions.py reopen via SSH and reverts on error
+    // 6. reopenResolved waits for decisions.py reopen SSH confirmation (no premature race) and deduplicates in-flight clicks
     c.questions = []
     var rq1 = Question(text: "ws-reopen: still needed?", options: ["yes", "no"], ping: true, ts: Date(), key: "ws-reopen", kind: "goal")
     rq1.record = "rec-r1"; rq1.answer = "(resolved: merged)"; rq1.bannerReason = "old"; rq1.host = host
@@ -2128,12 +2136,15 @@ func runSelfClearingNotificationUnitTests(check: (String, Bool) -> Void) {
     rq2.record = "rec-r2"; rq2.answer = "(resolved: merged)"; rq2.host = host
     c.questions = [rq1, rq2]
     var seenCmds = [(String, String)]()
+    var pendingComplete: (() -> Void)?
     let priorSSHReopen = sshOverride
     sshOverride = { remote, _, stdin, onLine, onExit in
         seenCmds.append((remote, stdin))
         if stdin.contains("rec-r1") {
-            onLine(#"{"ok":true,"id":"rec-r1","key":"ws-reopen"}"#)
-            onExit(0)
+            pendingComplete = {
+                onLine(#"{"ok":true,"id":"rec-r1","key":"ws-reopen"}"#)
+                onExit(0)
+            }
         } else {
             onLine(#"{"ok":false,"why":"already answered"}"#)
             onExit(0)
@@ -2141,12 +2152,15 @@ func runSelfClearingNotificationUnitTests(check: (String, Bool) -> Void) {
         return Process()
     }
     c.reopenResolved(rq1)
+    c.reopenResolved(rq1)  // second click while in-flight is ignored
+    let heldUntilConfirmed = c.questions.first { $0.id == rq1.id }?.answer == "(resolved: merged)" && seenCmds.count == 1
+    pendingComplete?()
     c.reopenResolved(rq2)
     sshOverride = priorSSHReopen
     let reopened1 = c.questions.first { $0.id == rq1.id }
     let reverted2 = c.questions.first { $0.id == rq2.id }
-    check("self-clear: reopenResolved syncs to decisions.py reopen and reverts when host rejects",
-          seenCmds.count == 2
+    check("self-clear: reopenResolved waits for host confirmation, dedupes in-flight clicks, and keeps resolved on rejection",
+          heldUntilConfirmed && seenCmds.count == 2
           && seenCmds[0].0.contains("decisions.py reopen")
           && seenCmds[0].1.contains("rec-r1")
           && reopened1?.answer == nil && reopened1?.deferredToRound == true && reopened1?.bannerReason == nil

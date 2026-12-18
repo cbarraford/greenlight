@@ -4154,7 +4154,7 @@ def task_judge(state, question):
     return decide.bool(state, question)
 
 
-def phase_tasks(peers, rows, workspace=None):
+def phase_tasks(peers, rows, workspace=None, *, scan_started=None):
     """Chief's task watch (tasks.check): close done tasks with evidence, one ping per stall. A micro-tick looks only at its
     workspace's tasks and never decides a workspace is gone (its scan is one row)."""
     import tasks  # noqa: PLC0415
@@ -4165,7 +4165,7 @@ def phase_tasks(peers, rows, workspace=None):
             if not workspace:
                 try:
                     import ping_reverify  # noqa: PLC0415
-                    ping_reverify.reverify_open(rows, judge_fn=task_judge)
+                    ping_reverify.reverify_open(rows, judge_fn=task_judge, scan_started=scan_started)
                 except Exception as e:  # noqa: BLE001 - re-verification never stops task checks
                     diag.event("phase_tasks", op="reverify", err=type(e).__name__)
         return {"ok": True, "done": done}
@@ -4203,6 +4203,7 @@ def tick(workspace=None, generation=None):
     global _gate_deadline
     _gate_deadline = None  # each tick gets its own TICK_GATE_BUDGET for local gates
     out: dict = {"phases": {}}
+    scan_started = time.time()
     rows, peers = _scan_tick(out, workspace, generation)
     if "error" in out or "skipped" in out:
         return out
@@ -4235,7 +4236,7 @@ def tick(workspace=None, generation=None):
     done = act(peers, cards, acts)
     failures = [d for d in done if d.startswith("FAILED ") or " failed on " in d]
     out["phases"]["act"] = {"ok": not failures, "done": done}
-    out["phases"]["tasks"] = phase_tasks(peers, rows, workspace)  # after the plan acted, before cleanup drops a merged row
+    out["phases"]["tasks"] = phase_tasks(peers, rows, workspace, scan_started=scan_started)  # after the plan acted, before cleanup drops a merged row
     with contextlib.suppress(Exception):
         if stopped := _stop_merged_agents(rows):
             out["phases"]["stop_merged"] = {"ok": True, "stopped": stopped}
