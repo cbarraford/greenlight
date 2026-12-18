@@ -922,9 +922,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     private var lastTermMetricsSig = "", lastProjectsSig = ""
 
     private func isWebVisible(_ w: WKWebView) -> Bool {
-        if uitest || unittest { return true }
-        guard let win = w.window else { return false }
-        return win.isVisible && win.occlusionState.contains(.visible)
+        guard let win = w.window else { return true }
+        return win.isVisible
     }
 
     private func flushDirtyWebs() {

@@ -721,7 +721,7 @@ final class TermBridgePool {
     }
 
     func requestTurn(session: String, on targetHost: String, done: @escaping ([String: Any]) -> Void) -> Bool {
-        guard !stopping, !uitest, !unittest, sshOverride == nil else { return false }
+        guard !stopping else { return false }
         let key = Self.hostKey(targetHost)
         guard let b = bridges[key], b.ready else { return false }
         turnSeq &+= 1
