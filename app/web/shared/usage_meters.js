@@ -238,7 +238,7 @@ const umFind = id => [...document.querySelectorAll(".um")].find(x => x.dataset.i
 const umFocusId = f => f.contains(document.activeElement) && document.activeElement.classList.contains("um") ? document.activeElement.dataset.id : null;
 const umRestoreFocus = (f, id) => { if (id) [...f.querySelectorAll(".um")].find(x => x.dataset.id === id)?.focus({preventScroll: true}) };
 function umSync(){ document.querySelectorAll(".um").forEach(b => b.setAttribute("aria-expanded", String(!!UM.pop && UM.at === b.dataset.id))) }
-function umClose(){ if (!UM.pop) return; UM.pop.remove(); UM.pop = null; UM.at = ""; UM.confirm = null; umPruneFeedback(); umSync() }
+function umClose(){ if (!UM.pop) return; OverlayStack.remove("umpop"); UM.pop.remove(); UM.pop = null; UM.at = ""; UM.confirm = null; umPruneFeedback(); umSync() }
 function umPlace(){
   if (!UM.pop) return;
   const anchor = umFind(UM.at) || document.querySelector(".um");
@@ -260,19 +260,25 @@ function umToggle(anchor){
   }
   umFill(UM.pop); if (!UM.pop) return;
   umPlace(); umSync(); UM.pop.focus({preventScroll: true});
+  // Esc cancels an open reset confirmation first, then closes the popover; terminals and find bars elsewhere keep their own Esc
+  OverlayStack.push({
+    id: "umpop",
+    outside: true,
+    restoreFocus: false,
+    contains: t => !!t?.closest?.("#umpop, .um"),
+    canEsc: () => {
+      const ae = document.activeElement;
+      return !!UM.pop && (UM.pop.contains(ae) || ae?.classList.contains("um") || ae === document.body);
+    },
+    close: why => {
+      if (why === "escape" && UM.confirm && !UM.busy.has(UM.confirm.key)) {
+        const k = UM.confirm.key; UM.confirm = null;
+        umFill(UM.pop); umPlace();
+        UM.pop.querySelector(`.ureset-btn[data-key="${CSS.escape(k)}"]`)?.focus();
+        return;
+      }
+      const at = UM.at; umClose();
+      if (why === "escape") (umFind(at) || document.querySelector(".um"))?.focus();
+    },
+  });
 }
-addEventListener("pointerdown", e => { if (UM.pop && !e.target?.closest?.("#umpop, .um")) umClose() }, true);
-// Esc cancels an open reset confirmation first, then closes the popover; terminals and find bars elsewhere keep their own Esc
-addEventListener("keydown", e => {
-  const ae = document.activeElement;
-  if (e.key !== "Escape" || !UM.pop || !(UM.pop.contains(ae) || ae?.classList.contains("um") || ae === document.body)) return;
-  e.stopPropagation(); e.preventDefault();
-  if (UM.confirm && !UM.busy.has(UM.confirm.key)) {
-    const k = UM.confirm.key; UM.confirm = null;
-    umFill(UM.pop); umPlace();
-    UM.pop.querySelector(`.ureset-btn[data-key="${CSS.escape(k)}"]`)?.focus();
-    return;
-  }
-  const at = UM.at; umClose();
-  (umFind(at) || document.querySelector(".um"))?.focus();
-}, true);

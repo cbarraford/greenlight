@@ -229,3 +229,45 @@ def test_cli_explicit_paths_and_missing_node_in_ci(tmp_path: Path) -> None:
             assert any(f.code == "JS001" for f in findings)
         with mock.patch.dict(js_lint.os.environ, {"CI": ""}, clear=False):
             assert js_lint.lint_repo(repo) == []
+
+
+def test_js207_blocks_inner_html_in_hardened_pages_and_shared_js(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path)
+    (repo / "app" / "web" / "shared").mkdir(parents=True)
+    (repo / "app" / "terminal.html").write_text(
+        '<!doctype html><body><div id="root"></div>\n'
+        '<script>\n'
+        'const el = document.getElementById("root");\n'
+        'el.innerHTML = "<b>bad</b>";\n'
+        'const snap = el.innerHTML;\n'
+        'el.insertAdjacentHTML("beforeend", "<i>bad</i>");\n'
+        'Object.assign(el, {innerHTML: "bad"});\n'
+        'el.innerHTML = "ok"; // lint-ok\n'
+        '// el.innerHTML = "commented";\n'
+        '</script></body>\n',
+        encoding="utf-8",
+    )
+    (repo / "app" / "web" / "shared" / "mod.js").write_text(
+        'function f(el) { el.innerHTML = "x"; }\n',
+        encoding="utf-8",
+    )
+    (repo / "app" / "stage.html").write_text(
+        '<!doctype html><body><div id="root"></div>\n'
+        '<script>\n'
+        'const a = document.getElementById("root"), b = a;\n'
+        'if (a.innerHTML !== b.innerHTML) a.textContent = "ok";\n'
+        'a.innerHTML = "bad";\n'
+        'a.insertAdjacentHTML("beforeend", "bad");\n'
+        '</script></body>\n',
+        encoding="utf-8",
+    )
+    findings = js_lint.lint_repo(repo)
+    assert [(f.path, f.line, f.code) for f in findings] == [
+        ("app/stage.html", 5, "JS207"),
+        ("app/stage.html", 6, "JS207"),
+        ("app/terminal.html", 4, "JS207"),
+        ("app/terminal.html", 5, "JS207"),
+        ("app/terminal.html", 6, "JS207"),
+        ("app/terminal.html", 7, "JS207"),
+        ("app/web/shared/mod.js", 1, "JS207"),
+    ], [f.format() for f in findings]

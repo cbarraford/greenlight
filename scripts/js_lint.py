@@ -16,6 +16,7 @@ Checks:
   JS204  Possible accidental assignment in `if` / `while` condition
   JS205  `console.log(` leftover in production page (warning; error with --strict)
   JS206  Static `getElementById("...")` referencing an ID absent from the HTML file
+  JS207  Disallowed `innerHTML` / `insertAdjacentHTML` in hardened HTML/shared JS (use `h()` / DOM APIs)
 
 Inline suppression: append `// lint-ok` (or `/* lint-ok */`) on the line to suppress
 non-syntax findings on that line.
@@ -630,6 +631,29 @@ def _check_dom_ids(tokens: list[Token], rel: str, html_text: str) -> list[Findin
     return findings
 
 
+def _check_no_inner_html(tokens: list[Token], rel: str) -> list[Finding]:
+    strict_page = rel == "app/terminal.html" or rel.startswith("app/web/shared/")
+    write_only_page = rel == "app/stage.html"
+    if not strict_page and not write_only_page:
+        return []
+    findings: list[Finding] = []
+    n = len(tokens)
+    for i, tok in enumerate(tokens):
+        if tok.kind != "ident" or tok.value not in ("innerHTML", "insertAdjacentHTML"):
+            continue
+        prev = tokens[i - 1] if i > 0 else None
+        nxt = tokens[i + 1] if i + 1 < n else None
+        is_prop = prev is not None and prev.value in (".", "?.")
+        is_key = nxt is not None and nxt.value == ":"
+        if tok.value == "insertAdjacentHTML" and is_prop:
+            findings.append(Finding(rel, tok.line, "JS207", "disallowed `insertAdjacentHTML`; build DOM nodes with `h()`"))
+        elif tok.value == "innerHTML" and (is_prop or is_key):
+            is_write = is_key or (nxt is not None and nxt.kind == "op" and nxt.value in ("=", "+="))
+            if strict_page or is_write:
+                findings.append(Finding(rel, tok.line, "JS207", "disallowed `innerHTML`; build DOM nodes with `h()`"))
+    return findings
+
+
 def _rel_path(path: Path, root: Path) -> str:
     try:
         return str(path.resolve().relative_to(root.resolve()))
@@ -682,6 +706,7 @@ def lint_block(blk: ScriptBlock, root: Path) -> list[Finding]:
     raw_findings.extend(_check_duplicate_keys(tokens, rel))
     if blk.is_html:
         raw_findings.extend(_check_dom_ids(tokens, rel, blk.html_text))
+    raw_findings.extend(_check_no_inner_html(tokens, rel))
     return [f for f in raw_findings if not _is_suppressed(raw_lines, f.line)]
 
 

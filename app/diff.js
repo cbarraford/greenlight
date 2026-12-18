@@ -1,6 +1,6 @@
 /* The Diff workbench, shared by Center's workspace page (dashboard.html) and the Basement's Diff dialog (terminal.html).
-   The source is app/diff.js; scripts/diffjs.py inlines it into both pages' <script id="ds-diff"> blocks (their CSP allows no
-   script file), so edit this file, then run `diffjs.py generate`. It needs dsIcon (the ds-icons block, before it).
+   The source is app/diff.js; scripts/web_build.py inlines it into both pages' <script id="ds-diff"> blocks (their CSP allows no
+   script file), so edit this file, then run `web_build.py generate`. It needs dsIcon (the ds-icons block, before it).
    dash.py tree diff's answer in, a view out: files (a jump list with each file's Viewed box and an "X / Y viewed" badge,
    kept per workspace and HEAD), the patch unified or side by side (the choice is kept), and notes anchored to a line or a
    shift-clicked range, gathered for the page to send to the workspace's agent. Patch text is only ever text. */
