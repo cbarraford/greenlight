@@ -4108,11 +4108,15 @@ def _act_dispatch_or_fork(r, name, a, key, ref, cards, snapshot, peers):
         if rate_limit_handoff:
             _emit_quota_handoff(r, name, r["next"].get("agent"), "stale_skipped")
         return err_out
-    if v:
+    if v and v.get("dial_released"):
+        expected = ws_state.fork_token(cards[key]) if key in cards else None
+        if expected is not None and ws_state.fork_token(ws_state.load(key)) != expected:
+            return [f"left {name}: card changed while judging; retry from current situation"]
+    elif v:
         expected = ws_state.fork_token(cards[key]) if key in cards else None
         # Keep the question on the card until record_dispatch confirms a worker took the retry.
         # Otherwise a late Undo can cancel the launch, then lose its re-ask to close_stale on the next scan.
-        retry = (v.get("ping_key") and v.get("provider") in ("auto", "deadline", "user") and v["choice"] == FORK[0]) or bool(v.get("dial_released"))
+        retry = v.get("ping_key") and v.get("provider") in ("auto", "deadline", "user") and v["choice"] == FORK[0]
         saved = v | {"choice": FORK[-1], "done": True, "why": a["why"]} if retry else v
         if not set_fork(key, a["sig"], saved, expected,
                         f"greenlight: judged ({v['provider']}, {v.get('confidence')}) → {v['choice']}: {a['why']}"):

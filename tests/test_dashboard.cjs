@@ -7858,11 +7858,28 @@ test("full send confidence dial: detents, slider keyboard control, YOLO indicato
   await page.click("#fs-conf-z-bold");
   await page.evaluate(() => mc.fullsendConf({ok: true, min_confidence: 0.9, zone: "cautious", yolo: false, gen: 3}));
   assert.equal(await page.getAttribute("#fs-dial", "data-zone"), "cautious", "peer broadcast failed to unlock superseded window");
-  // Bounded TTL: an external CLI edit arriving after the 15s grace window clears saved pending hold
-  await page.evaluate(() => { ui.fsConfPending.at = Date.now() - 20000 });
-  await page.evaluate(s => mc.update(s), fsSnap({ts: 10, full_send: {model: "claude-opus-5-5", effort: "high", label: "Opus 5.5 · high", min_confidence: 0.65, zone: "balanced", yolo: false}}));
-  assert.equal(await page.getAttribute("#fs-dial", "data-zone"), "balanced");
-  assert.equal(await page.textContent("#fs-conf-badge"), "65%", "external CLI edit did not clear expired pending hold");
+  // Bounded TTL with string rev + heartbeats: external CLI edit arrives within 15s hold, then heartbeat after >15s expires hold and syncs dial in place
+  await page.evaluate(s => mc.update(s), fsSnap({ts: 10, rev: "boot:2", full_send: {model: "claude-opus-5-5", effort: "high", label: "Opus 5.5 · high", min_confidence: 0.65, zone: "balanced", yolo: false}}));
+  assert.equal(await page.getAttribute("#fs-dial", "data-zone"), "cautious", "external edit within 15s still held until grace window expires");
+  await page.evaluate(() => mc.heartbeat({ts: 10.5}));
+  assert.equal(await page.getAttribute("#fs-dial", "data-zone"), "cautious", "heartbeat within 15s must not clear hold");
+  await page.evaluate(() => { ui.fsConfPending.at = Date.now() - 20000; mc.heartbeat({ts: 11}) });
+  assert.equal(await page.getAttribute("#fs-dial", "data-zone"), "balanced", "heartbeat after >15s did not expire pending hold");
+  assert.equal(await page.textContent("#fs-conf-badge"), "65%", "heartbeat TTL expiry did not sync dial DOM on unchanged rev");
+  // Same-gen fallback broadcast followed by error reply keeps confirmed fallback hold; empty rollback clears unacked optimistic hold
+  await page.click("#fs-conf-z-yolo");
+  const seqErr = (await posts(page, "fullsend")).at(-1).seq;
+  await page.evaluate(seq => {
+    mc.fullsendConf({ok: true, min_confidence: 0.5, zone: "bold", yolo: false, gen: 4});
+    mc.fullsendConf({ok: false, error: "ssh failed", seq, gen: 4});
+  }, seqErr);
+  assert.equal(await page.getAttribute("#fs-dial", "data-zone"), "bold");
+  assert.equal(await page.evaluate(() => ui.fsConfPending?.saved === true && ui.fsConfPending?.val === 0.5), true, "same-gen error wiped confirmed fallback hold");
+  await page.click("#fs-conf-z-yolo");
+  await page.evaluate(() => mc.fullsendConf({ok: true, gen: 5}));
+  assert.equal(await page.evaluate(() => ui.fsConfPending), null, "empty rollback locked failed optimistic value");
+  await page.evaluate(s => mc.update(s), fsSnap({ts: 11.5, rev: "boot:3", full_send: {model: "claude-opus-5-5", effort: "high", label: "Opus 5.5 · high", min_confidence: 0.65, zone: "balanced", yolo: false}}));
+  assert.equal(await page.textContent("#fs-conf-badge"), "65%");
 
   // Real pointer drag-and-return on custom 0.65 posts 0 saves and preserves 65%
   const beforeDragN = (await posts(page, "fullsend")).length;
@@ -7888,8 +7905,8 @@ test("full send confidence dial: detents, slider keyboard control, YOLO indicato
   const afterDrag = await posts(page, "fullsend");
   assert.equal(afterDrag.length, beforeDragN + 1, "real pointer drag double-posted save RPC");
   assert.equal(afterDrag.at(-1).value, 0);
-  await page.evaluate(seq => mc.fullsendConf({ok: true, min_confidence: 0, zone: "yolo", yolo: true, seq, gen: 4}), afterDrag.at(-1).seq);
-  await page.evaluate(s => mc.update(s), fsSnap({ts: 11, full_send: {model: "claude-opus-5-5", effort: "high", label: "Opus 5.5 · high", min_confidence: 0, zone: "yolo", yolo: true}}));
+  await page.evaluate(seq => mc.fullsendConf({ok: true, min_confidence: 0, zone: "yolo", yolo: true, seq, gen: 6}), afterDrag.at(-1).seq);
+  await page.evaluate(s => mc.update(s), fsSnap({ts: 12, full_send: {model: "claude-opus-5-5", effort: "high", label: "Opus 5.5 · high", min_confidence: 0, zone: "yolo", yolo: true}}));
 
   // Cancelled drag (pointercancel) reverts without saving; mid-drag DOM rebuild clears ui.fsConfDrag
   const beforeCancelN = (await posts(page, "fullsend")).length;

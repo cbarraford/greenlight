@@ -534,7 +534,7 @@ extension App {
             let parsed = (out.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] })
                 ?? ["ok": false, "error": noAnswer(h, code)]
             let ok = (parsed["ok"] as? Bool) == true && parsed["error"] == nil
-            let res = self.fsConfQueue.finish(gen: item.gen, valStr: item.valStr, ok: ok, parsed: parsed)
+            let res = self.fsConfQueue.finish(gen: item.gen, valStr: item.valStr, ok: ok, parsed: parsed, mirrorLocal: remote)
             let from = self.fsConfWebs[item.originID]
             if res.shouldPatchSnapshots {
                 self.patchFullSendSnapshots(parsed)

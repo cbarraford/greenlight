@@ -3617,23 +3617,38 @@ function fsConfPopToggle(){
 function fsDial(){
   const st = fsConfState();
   const valText = st.yolo ? "YOLO (0%)" : `${st.zone.name} (${st.pct}%)`;
+  let dragTimer = 0;
+  const clearDragTimer = () => { if (dragTimer) { clearTimeout(dragTimer); dragTimer = 0 } };
+  const detachWinDrag = () => {
+    window.removeEventListener("pointerup", onPointerUp);
+    window.removeEventListener("pointercancel", cancelDrag);
+  };
   const onInput = e => {
+    clearDragTimer();
     const idx = Math.max(0, Math.min(FS_ZONES.length - 1, Math.round(Number(e.target.value))));
     ui.fsConfDrag = FS_ZONES[idx].threshold;
     fsConfSync(ui.fsConfDrag);
   };
   const onChange = e => {
+    clearDragTimer(); detachWinDrag();
     const idx = Math.max(0, Math.min(FS_ZONES.length - 1, Math.round(Number(e.target.value))));
     setFsConf(FS_ZONES[idx].threshold);
   };
   const cancelDrag = () => {
+    clearDragTimer(); detachWinDrag();
     if (ui.fsConfDrag == null) return;
     ui.fsConfDrag = null;
     fsConfSync(fsMinConf());
   };
   const onPointerUp = () => {
     // Defer one tick so a native `change` event commits once when changed; a drag-and-return reverts without saving.
-    setTimeout(cancelDrag, 0);
+    clearDragTimer(); detachWinDrag();
+    dragTimer = setTimeout(cancelDrag, 0);
+  };
+  const onPointerDown = () => {
+    clearDragTimer(); detachWinDrag();
+    window.addEventListener("pointerup", onPointerUp);
+    window.addEventListener("pointercancel", cancelDrag);
   };
   return h("div", {id: "fs-dial", class: "fsdial" + (st.yolo ? " yolo" : ""), "data-zone": st.zone.key, role: "region", "aria-label": "Full send confidence threshold"},
     h("span", {class: "fsdial-lbl"}, icon("sliders", 14), "Confidence"),
@@ -3643,7 +3658,7 @@ function fsDial(){
         h("div", {class: "fsdial-ticks", "aria-hidden": "true"}, FS_ZONES.map((_, i) => h("i", {class: i <= st.idx ? "on" : null}))),
         h("input", {type: "range", id: "fs-conf-dial", class: "fsdial-range", min: "0", max: String(FS_ZONES.length - 1), step: "1", value: String(st.idx),
           "aria-label": "Full send confidence dial", "aria-valuetext": valText, oninput: onInput, onchange: onChange,
-          onpointerup: onPointerUp, onpointercancel: cancelDrag, onblur: cancelDrag})),
+          onpointerdown: onPointerDown, onpointerup: onPointerUp, onpointercancel: cancelDrag, onblur: cancelDrag})),
       h("div", {class: "fsdial-zones", role: "group", "aria-label": "Confidence zones"}, FS_ZONES.map((z, i) =>
         h("button", {type: "button", id: "fs-conf-z-" + z.key, "data-zone": z.key, "aria-pressed": String(i === st.idx),
           title: `${z.name} (${z.range}): ${z.detail}`, onclick: () => setFsConf(z.threshold)}, z.name)))),
@@ -8332,8 +8347,12 @@ function reconcilePending(snap, fromHeartbeat = false){
     const ps = snap.pucks.filter(x => x.name === n && fsHold(x) !== undefined), at = ui.fsTwinOf[n]?.at;
     if (!ps.length || (at ? ps.every(x => !!x.full_send === fsHold(x)) : ui.fsing[n] === ps.some(x => x.full_send))) { delete ui.fsing[n]; delete ui.fsTwinOf[n] }
   }
-  if (!fromHeartbeat && ui.fsConfPending?.saved && snap.full_send && typeof snap.full_send.min_confidence === "number"
-      && (Math.abs(snap.full_send.min_confidence - ui.fsConfPending.val) < 1e-4 || Date.now() - (ui.fsConfPending.at || 0) > 15000)) ui.fsConfPending = null;
+  if (ui.fsConfPending?.saved) {
+    const expired = Date.now() - (ui.fsConfPending.at || 0) > 15000;
+    const matched = !fromHeartbeat && snap.full_send && typeof snap.full_send.min_confidence === "number"
+      && Math.abs(snap.full_send.min_confidence - ui.fsConfPending.val) < 1e-4;
+    if (matched || expired) ui.fsConfPending = null;
+  }
   if (ui.rescan && halves(snap).every(x => (x.host || "") in ui.rescan && (x.scanned || -1) !== ui.rescan[x.host || ""])) {  // every host's new scan landed (one not seen at the click waits for rescanned's grace)
     ui.rescan = 0;
     for (const [n, on] of Object.entries(ui.rescanPark || {})) if (ui.parking[n] === on) delete ui.parking[n];  // sent before it and no snapshot shows it: lost
@@ -8360,7 +8379,7 @@ function receiveBoard(snap, sameRows = false, fromHeartbeat = false){
   updateHostClocks(snap);
   const hadSnap = !!ui.snap;
   const prevAct = Object.keys(ui.acting).join(","), prevPark = Object.keys(ui.parking).join(","), prevPick = ui.picked.size, prevFs = Object.keys(ui.fsing).join(",");
-  const prevRescan = ui.rescan, prevRescanErr = ui.rescanErr;
+  const prevRescan = ui.rescan, prevRescanErr = ui.rescanErr, prevFsConf = fsMinConf();
   const prevPagePuck = ui.page ? JSON.stringify(pagePuck() || null) : null;
   ui.raw = snap; ui.frameAt = Date.now();
   // Compact ticks still settle actions, advance clocks and refresh meters.
@@ -8411,6 +8430,7 @@ function receiveBoard(snap, sameRows = false, fromHeartbeat = false){
   }
   if (!stateChanged) {
     if (ui.stage) document.getElementById("pg-" + cssId(ui.stage.name))?.classList.add("steady");
+    if (ui.view === "fullsend" && !ui.page && fsMinConf() !== prevFsConf) fsConfSync(fsMinConf());
     footer(); outHead(); return;
   }
   render(); outHead(); orphanCard();
@@ -8589,9 +8609,11 @@ window.mc = {
     if (!r || typeof r !== "object") return;
     if (r.gen != null && r.gen < ui.fsConfGen) return;  // stale Swift generation
     if (r.seq != null && r.seq < ui.fsConfSeq) return;  // always reject stale out-of-order replies from this window
+    const keepFallback = r.gen != null && r.gen === ui.fsConfGen && !!ui.fsConfPending?.saved;
     if (r.gen != null) ui.fsConfGen = r.gen;
     if (r.ok === false || r.error) {
-      ui.fsConfPending = null; ui.fsConfDrag = null;
+      if (!keepFallback) ui.fsConfPending = null;
+      ui.fsConfDrag = null;
       note("Confidence dial didn't save", String(r.error || "no reason given"), true);
       if (ui.view === "fullsend" && !ui.page) fsConfSync(fsMinConf());
       return;
@@ -8602,8 +8624,11 @@ window.mc = {
     if (ui.snap && typeof ui.snap === "object") ui.snap.full_send = Object.assign({}, ui.snap.full_send, patch);
     if (r.seq == null || r.seq >= ui.fsConfSeq) {
       // Authoritative save or peer broadcast from Swift's serialized queue: supersedes any older unacked local edit and holds until a real snapshot catches up (max 15s).
-      const v = typeof patch.min_confidence === "number" ? patch.min_confidence : ui.fsConfPending?.val ?? fsMinConf();
-      ui.fsConfPending = {val: v, seq: ui.fsConfSeq, saved: true, at: Date.now()};
+      if (typeof patch.min_confidence === "number") {
+        ui.fsConfPending = {val: patch.min_confidence, seq: ui.fsConfSeq, saved: true, at: Date.now()};
+      } else {
+        ui.fsConfPending = null;
+      }
       ui.fsConfDrag = null;
     }
     if (ui.view === "fullsend" && !ui.page) fsConfSync(fsMinConf());

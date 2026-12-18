@@ -302,9 +302,10 @@ def test_lowering_dial_releases_confidence_hold_but_never_human_only(fs_env, tmp
     assert orchestrate.stale_for_full_send(row, pre_handoff, None) is True
     assert orchestrate._released_by_dial(row, pre_handoff, None, gen) is False
 
-    # Launching a dial-released fork that aborts before launch must NOT lock choice=FORK[0] onto disk
+    # Launching a dial-released fork that aborts before launch must NOT mutate disk or record a phantom decision
     fullsend.set_min_confidence("bold")
     card_before = ws_state.load(row["card"])
+    decisions_before = list(card_before.get("decisions_made", []))
     assert card_before["forks"][sig]["choice"] == orchestrate.FORK[-1]
     monkeypatch.setattr(orchestrate, "_preflight_dispatch", lambda *a, **kw: (row, {}, None))
     monkeypatch.setattr(orchestrate, "_check_dispatch_mr_and_peers", lambda *a, **kw: ([], ["deferred: mr check"]))
@@ -313,8 +314,11 @@ def test_lowering_dial_releases_confidence_hold_but_never_human_only(fs_env, tmp
         row["card"], "#42", {row["card"]: card_before}, {}, [],
     )
     assert out_abort == ["deferred: mr check"]
-    assert ws_state.load(row["card"])["forks"][sig]["choice"] == orchestrate.FORK[-1]
-    assert ws_state.load(row["card"])["forks"][sig]["done"] is True
+    card_after_abort = ws_state.load(row["card"])
+    assert card_after_abort["forks"][sig]["choice"] == orchestrate.FORK[-1]
+    assert card_after_abort["forks"][sig]["done"] is True
+    assert "dial_released" not in card_after_abort["forks"][sig]
+    assert card_after_abort.get("decisions_made", []) == decisions_before
 
     # Launching a dial-released fork resolves its open ping_key
     greenlight.pinged({held["ping_key"]: since + 10})
@@ -330,6 +334,7 @@ def test_lowering_dial_releases_confidence_hold_but_never_human_only(fs_env, tmp
     assert resolved and resolved[0][0] == held["ping_key"]
 
     # Safety boundaries: YOLO must NEVER release human_only, rule, local, user-answered, or model-chose-ask holds
+    fullsend.set_min_confidence("yolo")
     for blocked in (
         held | {"human_only": True},
         held | {"provider": "rule"},

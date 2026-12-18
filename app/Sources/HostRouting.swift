@@ -944,12 +944,12 @@ struct FullSendConfQueue {
         let next: FullSendConfSave?
     }
 
-    mutating func finish(gen: Int, valStr: String, ok: Bool, parsed: [String: Any]) -> Completion {
+    mutating func finish(gen: Int, valStr: String, ok: Bool, parsed: [String: Any], mirrorLocal: Bool = true) -> Completion {
         let isLatest = (gen == latestGen)
         var localMirrorVal: String? = nil
         if ok {
             confirmed = parsed
-            localMirrorVal = enqueueLocalMirror(valStr)
+            if mirrorLocal { localMirrorVal = enqueueLocalMirror(valStr) }
         }
         let next = queued
         queued = nil

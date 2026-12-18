@@ -118,6 +118,11 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
     let mNext = fsq.finishLocalMirror(), mDone = fsq.finishLocalMirror()
     check("FullSendConfQueue: local mirror writes serialize without overlapping",
           mQueued == nil && mNext == "0.9000" && mDone == nil && !fsq.localSaving)
+    var fsqLocal = FullSendConfQueue()
+    _ = fsqLocal.enqueue(valStr: "0.7500", seq: 1, originID: "winA")
+    let cLocal = fsqLocal.finish(gen: 1, valStr: "0.7500", ok: true, parsed: ["ok": true, "min_confidence": 0.75], mirrorLocal: false)
+    check("FullSendConfQueue: local-only saves do not mark localSaving dirty",
+          cLocal.shouldPatchSnapshots && cLocal.localMirrorVal == nil && !fsqLocal.localSaving)
     check("an inherited GREENLIGHT_HOME under this Mac's home goes to a host as its own $HOME, not this Mac's; other paths stay",
           shellPath(homeRelative(NSHomeDirectory() + "/.greenlight")) == "\"$HOME\"/'.greenlight'"
           && homeRelative("~/.greenlight") == "~/.greenlight" && homeRelative("/srv/gl") == "/srv/gl")
