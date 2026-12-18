@@ -446,6 +446,18 @@ final class UITestServer {
                 let rssMb = (Double(Diag.rss()) / 1048576.0 * 10.0).rounded() / 10.0
                 let cpuSecs = (Diag.cpu() * 1000.0).rounded() / 1000.0
                 let openFds = (try? FileManager.default.contentsOfDirectory(atPath: "/dev/fd").count) ?? -1
+                let ds = app.glance.desk
+                let deskStatusDict: [String: Any] = [
+                    "state": ds.state.rawValue,
+                    "line": ds.line,
+                    "detail": ds.detail,
+                    "nextRound": ds.nextRound ?? NSNull(),
+                    "working": ds.workingCount,
+                    "roundDecisions": ds.roundDecisions,
+                    "bannerWaiting": ds.bannerWaiting,
+                    "budgetLeft": ds.budgetLeft ?? NSNull(),
+                    "budgetTotal": ds.budgetTotal,
+                ]
                 done([
                     "ok": true,
                     "upstairs": app.upstairs,
@@ -491,6 +503,8 @@ final class UITestServer {
                     "appScopedWaitingCount": app.greenlight.appScopedWaiting.count,
                     "unread": app.greenlight.unread,
                     "menuBarCount": app.menuBarBadgeCount,
+                    "menuBarMark": app.currentMenuBarMarkState.token,
+                    "deskStatus": deskStatusDict,
                     "chatQuestions": app.greenlight.questions.filter { !$0.ping }.map { ["text": $0.text, "answer": $0.answer ?? ""] },
                     // the inbox's questions (key, asking host, auto answer, answer) and its keyboard controls (InboxOverlay~n)
                     "inbox": app.greenlight.questions.filter(\.ping).map { ["key": $0.key ?? "", "host": app.greenlight.askedOn($0),
@@ -810,7 +824,7 @@ final class UITestServer {
                 guard let info = req["info"] as? [String: Any] else { return done(["ok": false, "error": "missing info"]) }
                 app.bannerClicked(info)
                 done(["ok": true])
-            case "deskRound":  // [--times ["04:00"]] [--settled N] [--reset true]: configure scheduled round state for --uitest
+            case "deskRound":  // [--times ["04:00"]] [--settled N] [--budget N] [--resetBudget true] [--reset true]: configure scheduled round state for --uitest
                 if req["reset"] as? Bool == true {
                     app.greenlight.roundTimes = []
                     app.greenlight.deskSettledSinceLastRound = 0
@@ -821,13 +835,21 @@ final class UITestServer {
                     app.greenlight.recordedRoundSlots = []
                     app.greenlight.briefsEnabled = true
                     app.greenlight.speakBriefs = false
+                    app.greenlight.bannerBudget = -1
+                    app.greenlight.resetBannerBudget()
                 } else {
                     if let times = req["times"] as? [String] { app.greenlight.roundTimes = times }
                     if let settled = req["settled"] as? Int { app.greenlight.deskSettledSinceLastRound = settled }
                     if let be = req["briefsEnabled"] as? Bool { app.greenlight.briefsEnabled = be }
+                    if let budget = req["budget"] as? Int { app.greenlight.bannerBudget = budget }
+                    if req["resetBudget"] as? Bool == true { app.greenlight.resetBannerBudget() }
                 }
+                app.syncGlance()
                 app.tick()
                 done(["ok": true, "roundTimes": app.greenlight.roundTimes, "settled": app.greenlight.deskSettledSinceLastRound,
+                      "bannerBudget": app.greenlight.bannerBudget,
+                      "budgetLeft": app.greenlight.bannerBudgetRemaining() ?? NSNull(),
+                      "deskStatus": ["state": app.glance.desk.state.rawValue, "line": app.glance.desk.line, "detail": app.glance.desk.detail],
                       "pendingRound": app.greenlight.pendingRound.map { ["slot": $0.slot, "n": $0.n, "settled": $0.settled] } ?? NSNull(),
                       "lastBanner": app.greenlight.lastBanner ?? NSNull()])
             case "closePalette":
@@ -1272,6 +1294,7 @@ final class UITestServer {
         app.greenlight.restyle { ud.set(stored, forKey: "appearance") }
         NSApp.appearance = appAppearance
         app.palettePanel?.appearance = appAppearance
+        UITestServer.glanceWin?.appearance = appAppearance
         for l in app.l1s.values { l.c.look += 1 }
         if let sw = app.greenlight.voice.loadedStageWeb { sw.appearance = app.greenlight.voice.stageAppearance }
         for l in app.l1s.values {
@@ -1527,7 +1550,9 @@ extension UITestServer {
             if !keepOpen { UITestServer.glanceWin?.orderOut(nil) }  // a tap closes it, as it closes the popover
             app?.glanceDid(a)
         })
+        host.sizingOptions = [.intrinsicContentSize]
         let p = NSPanel(contentRect: NSRect(origin: .zero, size: host.fittingSize), styleMask: [.titled, .nonactivatingPanel], backing: .buffered, defer: false)
+        p.appearance = appAppearance
         p.contentView = host; p.isReleasedWhenClosed = false; p.ignoresMouseEvents = true; p.orderBack(nil)  // as presentWindow's --uitest windows
         UITestServer.glanceWin = p
     }

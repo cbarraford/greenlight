@@ -153,6 +153,50 @@ enum GreenlightMark {
         lock.unlock()
         return img
     }
+
+    /// Menu bar template mark (#650): lit means agents are working; needs-you adds a monochrome diamond only when a banner-level item waits.
+    static func menuBarImage(working: Bool, needs: Bool, size: CGFloat = 16) -> NSImage {
+        let basePart: Part = working ? .lit : .idle
+        guard needs else { return image(basePart, size: size) }
+        let key = "\(basePart.rawValue)+needs@\(size)"
+        lock.lock()
+        if let hit = cache[key] { lock.unlock(); return hit }
+        lock.unlock()
+        let base = image(basePart, size: size)
+        let composed = NSImage(size: NSSize(width: size, height: size), flipped: false) { rect in
+            base.draw(in: rect)
+            let scale = size / 16.0
+            let cx = 13.0 * scale, cy = 13.0 * scale
+            let haloR = 3.5 * scale, dotR = 2.4 * scale
+            func diamond(_ r: CGFloat) -> NSBezierPath {
+                let p = NSBezierPath()
+                p.move(to: NSPoint(x: cx, y: cy + r))
+                p.line(to: NSPoint(x: cx + r, y: cy))
+                p.line(to: NSPoint(x: cx, y: cy - r))
+                p.line(to: NSPoint(x: cx - r, y: cy))
+                p.close()
+                return p
+            }
+            if let cg = NSGraphicsContext.current?.cgContext {
+                cg.saveGState()
+                cg.setBlendMode(.clear)
+                NSColor.black.setFill()
+                diamond(haloR).fill()
+                cg.restoreGState()
+            }
+            NSColor.black.setFill()
+            diamond(dotR).fill()
+            return true
+        }
+        composed.isTemplate = true
+        composed.accessibilityDescription = "Greenlight — needs you"
+        lock.lock()
+        if let existing = cache[key] { lock.unlock(); return existing }
+        if cache.count >= 64 { cache.removeAll(keepingCapacity: true) }
+        cache[key] = composed
+        lock.unlock()
+        return composed
+    }
 }
 
 /// The box an icon gets beside text of `pt` points (brand/DESIGN.md §9): about a quarter more than the type size, as SF Symbols

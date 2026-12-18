@@ -120,6 +120,16 @@ struct Question: Codable, Identifiable {
     /// A ping's answer on its way to its host (#643), saved so a quit before decisions.answer returns doesn't lose the question: the
     /// next launch asks that host (Core.reconcileSending) and reopens it, with its hold, if its decision is still open. Nil once settled.
     var sending: PendingAnswer? = nil
+    /// True when today's daily interrupt budget held this banner for the next Desk round (#644, #650). Optional so old questions.json decodes.
+    var deferredToRound: Bool? = nil
+    /// Why a banner broke the "All clear until …" promise (#650), shown in the notification subtitle, Glance, and Decision Queue. Optional so old questions.json decodes.
+    var bannerReason: String? = nil
+    /// Compact form of `bannerReason` for the one-line Glance / Center top bar status (#650). Optional so old questions.json decodes.
+    var bannerShortReason: String? = nil
+    /// True when this open question is a banner-level item waiting right now (not Desk/Board policy, not held by away hours, not deferred by daily budget).
+    var isBannerWaiting: Bool {
+        answer == nil && deliveryPolicy == "banner" && awayHeldAt == nil && deferredToRound != true
+    }
     /// All workspaces this question names (outbox `ws`, chat `[hexes:]` `rows`, or non-group `key`). Empty => belongs to no project.
     var targetWorkspaces: [String] {
         if let ws, !ws.isEmpty { return ws }
@@ -898,4 +908,242 @@ func md(_ s: String) -> AttributedString {
     if s.utf8.count <= 16_384 { mdCache.setObject(MDAttrBox(out), forKey: key) }
     return out
 }
+
+// MARK: "All clear until …" Desk status, menu bar mark & check-in telemetry (#650)
+
+/// One-line Desk status state shown in the menu bar glance and Center's top bar.
+enum DeskStatusState: String, Equatable {
+    case clear
+    case roundPending = "round"
+    case bannerWaiting = "banner"
+}
+
+/// Summary of when Chief will next need you, driven by the Desk's next round, interrupt budget, and open banners.
+struct DeskStatus: Equatable {
+    let state: DeskStatusState
+    let line: String
+    let detail: String
+    let nextRound: String?
+    let workingCount: Int
+    let roundDecisions: Int
+    let bannerWaiting: Int
+    let budgetLeft: Int?
+    let budgetTotal: Int
+
+    static let empty = DeskStatus(state: .clear, line: "All clear", detail: "", nextRound: nil,
+                                  workingCount: 0, roundDecisions: 0, bannerWaiting: 0, budgetLeft: nil, budgetTotal: -1)
+}
+
+/// Human-readable label for a ping kind token, used when a banner explains why it couldn't wait (#650).
+func pingKindPhrase(_ kind: String) -> String? {
+    let k = kind.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    switch k {
+    case "", "other", "custom": return nil
+    case "ci-outage": return "CI outage"
+    case "forge-outage": return "forge outage"
+    case "automation-failed": return "automation failed"
+    case "auth-outage": return "auth outage"
+    case "agent-stuck": return "agent stuck"
+    case "agent-stalled": return "agent stalled"
+    case "agent-waiting": return "agent waiting"
+    case "agent-finished": return "agent finished"
+    case "audit-blocked": return "audit blocked"
+    case "merge-held": return "merge held"
+    case "task-due": return "task due"
+    case "task-stalled": return "task stalled"
+    case "review-verdict": return "review verdict"
+    case "review-request": return "review request"
+    case "keep-draft": return "draft check"
+    case "check-in": return "check-in"
+    case "watch": return "watch check"
+    case "terminal": return "terminal alert"
+    case "auto-run": return "auto-run alert"
+    default:
+        let words = k.replacingOccurrences(of: "_", with: " ").replacingOccurrences(of: "-", with: " ")
+        return words.isEmpty ? nil : words
+    }
+}
+
+/// Builds the full and short reason why a banner couldn't wait for the next Desk round (#650).
+/// Returns nil for scheduled rounds, briefs, away summaries, reply receipts, or when no Desk promise is active.
+func bannerBreakReason(pingKind: String, subtitle: String?, alwaysInterrupt: Bool, budgetUsed: Int?,
+                       budgetTotal: Int, isPane: Bool, nextRound: String?, hasRounds: Bool) -> (banner: String, short: String)? {
+    if let subtitle, !subtitle.isEmpty { return nil }
+    let excluded: Set<String> = ["round", "morning-brief", "eod-handoff", "away-summary", "expired"]
+    if excluded.contains(pingKind) { return nil }
+    let phrase = pingKindPhrase(pingKind)
+    if alwaysInterrupt {
+        let banner = phrase.map { "Couldn’t wait: \($0) (always interrupts)" } ?? "Couldn’t wait: always interrupts"
+        let short = phrase ?? "always interrupts"
+        return (banner, short)
+    }
+    if let used = budgetUsed, budgetTotal > 0 {
+        let countTag = "\(used)/\(budgetTotal) today"
+        let until = nextRound.map { " for \($0)" } ?? ""
+        let banner = phrase.map { "Couldn’t wait\(until): \($0) (\(countTag))" } ?? "Couldn’t wait\(until) (\(countTag))"
+        let short = phrase ?? "interrupt \(countTag)"
+        return (banner, short)
+    }
+    guard hasRounds, let nextRound else { return nil }
+    if isPane {
+        let label = phrase ?? "terminal alert"
+        return ("Couldn’t wait for \(nextRound): \(label)", label)
+    }
+    if let phrase {
+        return ("Couldn’t wait for \(nextRound): \(phrase)", phrase)
+    }
+    return ("Couldn’t wait for the \(nextRound) round", "urgent banner")
+}
+
+/// Computes the one-line "All clear until …" / "N decisions in the HH:MM round" / banner waiting status (#650).
+func deskStatus(workingCount: Int, bannerWaiting: Int, topBannerShortReason: String?, topBannerReason: String?,
+                roundDecisions: Int, pendingRoundSlot: String?, pendingRoundSettled: Int,
+                nextRound: String?, budgetLeft: Int?, budgetTotal: Int, awayUntil: String?, quiet: Bool) -> DeskStatus {
+    let working = max(0, workingCount)
+    let banners = max(0, bannerWaiting)
+    let pendingDecisions = max(0, roundDecisions)
+    let workingSuffix = working > 0 ? " · \(working) working" : ""
+
+    let budgetDetail: String = {
+        if quiet { return "Quiet is on — banners are silenced, items wait in the queue." }
+        if let away = awayUntil { return "Away hours until \(away) — only always-interrupt alerts can break in." }
+        if budgetTotal == 0 { return "Rounds only — only always-interrupt alerts can break in." }
+        if let left = budgetLeft, budgetTotal > 0 {
+            if left == 0 {
+                return "Daily interrupt budget used (\(budgetTotal)/\(budgetTotal)) — only always-interrupt alerts until \(nextRound ?? "tomorrow")."
+            }
+            return "\(left) of \(budgetTotal) urgent \(left == 1 ? "interrupt" : "interrupts") left today."
+        }
+        return nextRound.map { "Next Desk round at \($0)." } ?? "Scheduled Desk rounds are off."
+    }()
+
+    if banners > 0 {
+        let short = topBannerShortReason?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasShort = short.map { !$0.isEmpty } ?? false
+        let head = banners == 1 ? "Needs you" : "\(banners) banners waiting"
+        let line = hasShort ? "\(head) · \(short!)" : "\(head)\(workingSuffix)"
+        let full = topBannerReason?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let detail = (full.map { !$0.isEmpty } == true ? full! : budgetDetail)
+        return DeskStatus(state: .bannerWaiting, line: line, detail: detail, nextRound: nextRound,
+                          workingCount: working, roundDecisions: pendingDecisions, bannerWaiting: banners,
+                          budgetLeft: budgetLeft, budgetTotal: budgetTotal)
+    }
+
+    if let slot = pendingRoundSlot, !slot.isEmpty {
+        let slotTime = slot.split(separator: " ").last.map(String.init) ?? slot
+        if pendingDecisions > 0 {
+            let line = "\(pendingDecisions) \(pendingDecisions == 1 ? "decision" : "decisions") in the \(slotTime) round"
+            return DeskStatus(state: .roundPending, line: line, detail: budgetDetail, nextRound: slotTime,
+                              workingCount: working, roundDecisions: pendingDecisions, bannerWaiting: 0,
+                              budgetLeft: budgetLeft, budgetTotal: budgetTotal)
+        }
+        if pendingRoundSettled > 0 {
+            let line = "\(slotTime) round · \(pendingRoundSettled) settled without you"
+            return DeskStatus(state: .roundPending, line: line, detail: budgetDetail, nextRound: slotTime,
+                              workingCount: working, roundDecisions: 0, bannerWaiting: 0,
+                              budgetLeft: budgetLeft, budgetTotal: budgetTotal)
+        }
+    }
+
+    if pendingDecisions > 0 {
+        let noun = pendingDecisions == 1 ? "decision" : "decisions"
+        let line: String
+        if let next = nextRound {
+            line = "\(pendingDecisions) \(noun) in the \(next) round"
+        } else if let away = awayUntil {
+            line = "\(pendingDecisions) \(noun) waiting · away until \(away)"
+        } else {
+            line = "\(pendingDecisions) \(noun) on the Desk\(workingSuffix)"
+        }
+        return DeskStatus(state: .roundPending, line: line, detail: budgetDetail, nextRound: nextRound,
+                          workingCount: working, roundDecisions: pendingDecisions, bannerWaiting: 0,
+                          budgetLeft: budgetLeft, budgetTotal: budgetTotal)
+    }
+
+    let until = nextRound ?? awayUntil
+    let line = until.map { "All clear until \($0)\(workingSuffix)" } ?? "All clear\(workingSuffix)"
+    return DeskStatus(state: .clear, line: line, detail: budgetDetail, nextRound: until,
+                      workingCount: working, roundDecisions: 0, bannerWaiting: 0,
+                      budgetLeft: budgetLeft, budgetTotal: budgetTotal)
+}
+
+/// One meaning per menu bar mark state (#650): lit means agents are working; needs-you appears only when a banner-level item waits.
+enum MenuBarMarkState: Equatable {
+    case idle
+    case lit
+    case needs(working: Bool)
+
+    var token: String {
+        switch self {
+        case .idle: return "idle"
+        case .lit: return "lit"
+        case .needs: return "needs"
+        }
+    }
+    var isWorking: Bool {
+        switch self {
+        case .idle: return false
+        case .lit: return true
+        case .needs(let working): return working
+        }
+    }
+    var needsYou: Bool {
+        if case .needs = self { return true }
+        return false
+    }
+}
+
+func menuBarMarkState(agentsWorking: Bool, bannerWaiting: Int) -> MenuBarMarkState {
+    if bannerWaiting > 0 { return .needs(working: agentsWorking) }
+    return agentsWorking ? .lit : .idle
+}
+
+func menuBarTitle(devName: String?, chiefElapsed: String?, bannerWaiting: Int) -> String {
+    let dev = devName.map { " " + ($0.count > 18 ? String($0.prefix(17)) + "…" : $0) } ?? ""
+    if let elapsed = chiefElapsed {
+        return dev + (bannerWaiting > 0 ? " \(elapsed) · \(bannerWaiting)" : " \(elapsed)")
+    }
+    return dev + (bannerWaiting > 0 ? " \(bannerWaiting)" : "")
+}
+
+/// Tracks user check-ins (glance opens and app activations) to measure check-ins per day and short no-action checks (#650).
+struct CheckInSession: Equatable {
+    let via: String
+    let state: String
+    let startedAt: Date
+    var acted: Bool = false
+}
+
+struct CheckInRecord: Equatable {
+    let via: String
+    let state: String
+    let secs: Double
+    let acted: Bool
+}
+
+struct CheckInTracker {
+    private(set) var current: CheckInSession?
+
+    mutating func begin(via: String, state: DeskStatusState, at now: Date = Date()) -> CheckInRecord? {
+        // Opening Glance activates the app immediately after; keep the glance session instead of splitting into a duplicate app session.
+        if via == "app", let cur = current, cur.via == "glance" { return nil }
+        let previous = end(at: now)
+        current = CheckInSession(via: via, state: state.rawValue, startedAt: now)
+        return previous
+    }
+
+    mutating func noteAction() {
+        current?.acted = true
+    }
+
+    mutating func end(via: String? = nil, at now: Date = Date()) -> CheckInRecord? {
+        guard let cur = current else { return nil }
+        if let via, cur.via != via { return nil }
+        current = nil
+        let raw = max(0.0, min(86_400.0, now.timeIntervalSince(cur.startedAt)))
+        let secs = (raw * 10).rounded() / 10
+        return CheckInRecord(via: cur.via, state: cur.state, secs: secs, acted: cur.acted)
+    }
+}
+
 

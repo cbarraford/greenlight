@@ -2375,6 +2375,129 @@ def verify_morning_brief(ui1: uitest.UITestSession) -> None:
             ui1.action("toggleChat")
 
 
+def verify_all_clear_until(ui1: uitest.UITestSession, shot_dir: Path) -> None:
+    """#650: 'All clear until …' in Glance and Center's top bar, menu bar mark semantics, promise-breaker banner reason,
+    and light/dark Glance screenshots across clear, round pending, and banner waiting states."""
+    run = uuid.uuid4().hex[:6]
+    keys = tuple(f"@clear-uitest-{n}-{run}" for n in ("d1", "d2", "ci"))
+
+    def line(ev: dict) -> None:
+        with open(ui1.home / "outbox.jsonl", "a") as f:
+            f.write(json.dumps({"ts": time.time(), **ev}) + "\n")
+
+    def cli(*args: str) -> None:
+        out = subprocess.run([sys.executable, str(ROOT / "scripts" / "greenlight.py"), *args],
+                             env={**os.environ, "GREENLIGHT_HOME": str(ui1.home)}, capture_output=True, text=True, timeout=60)
+        assert out.returncode == 0, out.stderr
+
+    def put(text: str, key: str, kind: str, delivery: str) -> None:
+        box = ui1.home / "outbox.jsonl"
+        before = box.stat().st_size if box.exists() else 0
+        cli("ping", "--key", key, "--kind", kind, f"{text}\nOptions: Proceed | Hold")
+        with open(box, "rb") as f:
+            f.seek(before)
+            new = [json.loads(b) for b in f.read().splitlines() if b.strip()]
+        sent = [e for e in new if e.get("key") == key]
+        assert sent and sent[-1].get("delivery") == delivery and sent[-1].get("ping_kind") == kind, (key, new)
+
+    def wait_deskline(sel: str, check: str) -> None:
+        ui1.wait_for(
+            "dashboard",
+            f"(() => {{ const el = document.querySelector({json.dumps(sel)}); if (!el) return false; "
+            f"const r = el.getBoundingClientRect(); const t = (el.textContent || '').trim(); "
+            f"return r.width > 0 && r.height > 0 && ({check}); }})()",
+            timeout=10,
+        )
+
+    def shoot_glance(tag: str) -> None:
+        for theme in ("light", "dark"):
+            assert ui1.action("setAppearance", to=theme)["ok"]
+            assert ui1.action("glanceControls")["ok"]
+            shot = shot_dir / f"glance-{tag}-{theme}.png"
+            s = ui1.screenshot(shot, window="glance")
+            assert s["ok"], s
+            assert_png(shot)
+
+    try:
+        assert ui1.action("floor", to="center")["ok"]
+        ui1.wait_for("dashboard", "document.querySelectorAll('#main .cell').length >= 2", timeout=15)
+        ui1.action("deskRound", reset=True)
+        ui1.action("awayClock", hour=14, minute=0, clearBanner=True)
+        rs = ui1.action("deskRound", times=["08:30", "12:30", "16:30", "00:30"], budget=2, resetBudget=True)
+        assert rs["ok"], rs
+
+        # 1. Clear state: "All clear until 16:30..." in Glance + Center top bar, menu bar mark is lit/idle (never needs)
+        wait_state(ui1, lambda s: s.get("deskStatus", {}).get("state") == "clear", "clear desk status", timeout=10)
+        st = ui1.state()
+        ds = st["deskStatus"]
+        assert ds["line"].startswith("All clear until 16:30"), ds
+        assert st["menuBarCount"] == 0 and st["menuBarMark"] in ("idle", "lit"), st
+        if ds["working"] > 0:
+            assert st["menuBarMark"] == "lit", st
+        wait_deskline('.bar .deskline[data-state="clear"]', "t.startsWith('All clear until 16:30')")
+        shoot_glance("clear")
+        for theme in ("light", "dark"):
+            assert ui1.action("setAppearance", to=theme)["ok"]
+            cs = shot_dir / f"center-clear-{theme}.png"
+            assert ui1.screenshot(cs, window="dashboard")["ok"]
+            assert_png(cs)
+        assert ui1.action("setAppearance", to="system")["ok"]
+
+        # 2. Round pending state: 2 Desk-policy pings -> "2 decisions in the 16:30 round", no banner, menu bar stays calm
+        ui1.action("lastBanner", clear=True)
+        put("clear-d1: set goal?", keys[0], "goal", "desk")
+        put("clear-d2: review verdict?", keys[1], "review-verdict", "desk")
+        ui1.wait_for("dashboard", "(() => { const all = JSON.stringify(dqItems()); return all.includes('clear-d1') && all.includes('clear-d2'); })()",
+                     timeout=20)
+        wait_state(ui1, lambda s: s.get("deskStatus", {}).get("state") == "round", "round pending desk status", timeout=10)
+        st = ui1.state()
+        assert ui1.action("lastBanner")["info"] is None, "Desk items must not post a banner"
+        assert st["deskStatus"]["line"] == "2 decisions in the 16:30 round", st["deskStatus"]
+        assert st["menuBarCount"] == 0 and st["menuBarMark"] != "needs", st
+        wait_deskline('.bar button.deskline[data-state="round"]', "t === '2 decisions in the 16:30 round'")
+        shoot_glance("round")
+        assert ui1.action("setAppearance", to="system")["ok"]
+
+        # 3. Banner waiting state: always-interrupt CI outage explains why it couldn't wait, lights needs-you mark
+        ui1.action("lastBanner", clear=True)
+        put("clear-ci: CI outage on main?", keys[2], "ci-outage", "banner")
+        wait_state(ui1, lambda _s: (b := ui1.action("lastBanner")["info"]) and b.get("pingKind") == "ci-outage",
+                   "ci-outage banner with promise-breaker subtitle", timeout=20)
+        b = ui1.action("lastBanner")["info"]
+        assert b.get("subtitle") == "Couldn’t wait: CI outage (always interrupts)", b
+        wait_state(ui1, lambda s: s.get("deskStatus", {}).get("state") == "banner" and s.get("menuBarMark") == "needs",
+                   "banner waiting desk status and needs-you menu bar mark", timeout=10)
+        st = ui1.state()
+        assert st["menuBarCount"] == 1 and st["deskStatus"]["line"] == "Needs you · CI outage", st
+        wait_deskline('.bar button.deskline[data-state="banner"]', "t === 'Needs you · CI outage'")
+        # Real user click on Center's top bar banner button opens Decision Queue with the promise-breaker reason visible
+        assert ui1.native_click("dashboard", ".bar button.deskline[data-state=\"banner\"]")["ok"]
+        ui1.wait_for("dashboard", "ui.dq.open && (document.querySelector('#dq [data-banner-reason=\"true\"]')?.textContent || '') === 'Couldn’t wait: CI outage (always interrupts)'",
+                     timeout=10)
+        ui1.eval("dashboard", "dqClose(true)")
+        shoot_glance("banner")
+        for theme in ("light", "dark"):
+            assert ui1.action("setAppearance", to=theme)["ok"]
+            cb = shot_dir / f"center-banner-{theme}.png"
+            assert ui1.screenshot(cb, window="dashboard")["ok"]
+            assert_png(cb)
+        print("ok  #650: All clear until, round pending, and banner waiting verified across Glance, Center top bar, menu bar mark, and light/dark screenshots")
+    finally:
+        ui1.action("setAppearance", to="system")
+        for k in keys:
+            try:
+                cli("resolve", k, "uitest done")
+            except Exception as e:  # noqa: BLE001 - cleanup
+                print(f"warn: all-clear resolve {k}: {e}")
+                with contextlib.suppress(Exception):
+                    line({"resolve": k, "why": "uitest done"})
+        with contextlib.suppress(Exception):
+            ui1.wait_for("dashboard", "(() => { const all = JSON.stringify(dqItems()); return !['clear-d1', 'clear-d2', 'clear-ci'].some(t => all.includes(t)); })()",
+                         timeout=20)
+        ui1.action("deskRound", reset=True)
+        ui1.action("awayClock", reset=True, clearBanner=True)
+
+
 def verify_away_settings(ui: uitest.UITestSession, shot_dir: Path) -> None:
     """Settings › Autonomy › Away hours, by real clicks: its last switch (Agent stuck) joins the always-interrupt list and leaves it.
     The clicks start with the form at its top, the switch below the fold: SettingsSwitch has to scroll it into the clip first."""
@@ -3197,6 +3320,7 @@ def main() -> None:
         verify_queue_mid_ride(ui1)
         verify_away_hours(ui1)
         verify_morning_brief(ui1)
+        verify_all_clear_until(ui1, shot_dir)
         verify_window_floor_bars(ui1)
         verify_trees_and_ride_queues(ui1)
         verify_native_stats(ui1, shot_dir)

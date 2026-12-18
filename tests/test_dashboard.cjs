@@ -7961,6 +7961,274 @@ test("full send confidence dial: explainability popover, Escape/outside-click cl
   assert.equal(await page.locator("#fs-conf-pop").count(), 0);
 });
 
+test("#650 Center top bar: All clear until, round pending, banner waiting with reason, and clicks", async page => {
+  await page.setViewportSize({width: 1280, height: 800});
+  const s = structuredClone(SNAP);
+  const p1 = structuredClone(s.pucks[0]);
+  Object.assign(p1, {name: "work-a", path: "/wt/work-a", state: "working", why: "running tests", agent: {type: "claude", state: "working"}});
+  const p2 = structuredClone(s.pucks[0]);
+  Object.assign(p2, {name: "work-b", path: "/wt/work-b", state: "working", why: "fixing lint", agent: {type: "codex", state: "working"}});
+  s.pucks = [p1, p2];
+  await page.evaluate(snap => mc.update(snap), s);
+
+  // 1. Clear state: non-button status text with working count and budget tooltip
+  await page.evaluate(() => mc.decisions({
+    pings: [], approvals: [], busy: false, claude: true,
+    desk: {nextRound: "16:30", budgetLeft: 3, budgetTotal: 3, awayUntil: null, quiet: false},
+  }));
+  const clearLine = page.locator(".bar .deskline[data-state=clear]");
+  assert.equal(await clearLine.count(), 1, "clear deskline rendered");
+  assert.equal(await clearLine.evaluate(el => el.tagName), "SPAN", "clear state is non-interactive");
+  assert.equal((await clearLine.textContent()).trim(), "All clear until 16:30 · 2 working");
+  assert.match(await clearLine.getAttribute("title"), /3 of 3 urgent interrupts left today/);
+
+  // 2. Round pending state (Desk-policy + budget-deferred pings): neutral button opens Decision Queue
+  const now = Math.floor(Date.now() / 1000);
+  await page.evaluate(ts => mc.decisions({
+    pings: [
+      {id: "p-desk-1", text: "work-a: review verdict?\nOptions: Approve | Hold", options: ["Approve", "Hold"], ts, ws: ["work-a"], ping: true, delivery: "desk", kind: "review-verdict"},
+      {id: "p-bud-2", text: "work-b: watch check?\nOptions: Go | Stop", options: ["Go", "Stop"], ts: ts + 5, ws: ["work-b"], ping: true, delivery: "banner", deferredToRound: true, kind: "watch"},
+    ],
+    approvals: [], busy: false, claude: true,
+    desk: {nextRound: "12:30", budgetLeft: 0, budgetTotal: 3, awayUntil: null, quiet: false},
+  }), now);
+  const roundBtn = page.locator(".bar button.deskline[data-state=round]");
+  assert.equal(await roundBtn.count(), 1, "round deskline button rendered");
+  assert.equal((await roundBtn.textContent()).trim(), "2 decisions in the 12:30 round");
+  assert.match(await roundBtn.getAttribute("title"), /Daily interrupt budget used \(3\/3\)/);
+  await roundBtn.click();
+  assert.equal(await page.locator("#dq").count(), 1, "clicking round status opens Decision Queue");
+  await page.keyboard.press("Escape");
+  assert.equal(await page.locator("#dq").count(), 0);
+
+  // 3. Banner waiting state: highlighted button shows reason, click selects that item in Decision Queue with bannerReason
+  await page.evaluate(ts => mc.decisions({
+    pings: [
+      {id: "p-desk-1", text: "work-a: review verdict?\nOptions: Approve | Hold", options: ["Approve", "Hold"], ts, ws: ["work-a"], ping: true, delivery: "desk", kind: "review-verdict"},
+      {id: "p-ci-1", text: "CI outage on main?\nOptions: Pause | Retry", options: ["Pause", "Retry"], ts: ts + 10, ws: [], ping: true, delivery: "banner", kind: "ci-outage",
+       bannerReason: "Couldn’t wait: CI outage (always interrupts)", bannerShortReason: "CI outage"},
+    ],
+    approvals: [], busy: false, claude: true,
+    desk: {nextRound: "16:30", budgetLeft: 0, budgetTotal: 3, awayUntil: null, quiet: false},
+  }), now);
+  const bannerBtn = page.locator(".bar button.deskline[data-state=banner]");
+  assert.equal(await bannerBtn.count(), 1, "banner deskline button rendered");
+  assert.equal((await bannerBtn.textContent()).trim(), "Needs you · CI outage");
+  assert.equal(await bannerBtn.getAttribute("title"), "Couldn’t wait: CI outage (always interrupts)");
+  const btnHeight = await bannerBtn.evaluate(el => el.getBoundingClientRect().height);
+  assert.ok(btnHeight >= 24, `deskline button hit target must be >= 24px (got ${btnHeight})`);
+  await bannerBtn.click();
+  assert.equal(await page.locator("#dq").count(), 1, "clicking banner status opens Decision Queue");
+  assert.equal(await page.evaluate(() => ui.dq.sel), "q:p-ci-1", "banner item selected in Decision Queue");
+  assert.equal((await page.locator("#dq [data-banner-reason=true]").textContent()).trim(), "Couldn’t wait: CI outage (always interrupts)");
+  await page.keyboard.press("Escape");
+
+  // 3b. Active Desk round (frozen batch): newly arrived urgent banner still surfaces via dqLive(),
+  //     and cleared round with settled > 0 shows settled count while settled == 0 falls back to clear (never stale pr.n).
+  await page.evaluate(ts => {
+    mc.decisions({
+      pings: [{id: "p-desk-1", text: "work-a: review verdict?\nOptions: Approve | Hold", options: ["Approve", "Hold"], ts, ws: ["work-a"], ping: true, delivery: "desk", kind: "review-verdict"}],
+      approvals: [], busy: false, claude: true,
+      round: {slot: "2026-12-17 12:30", settled: 3},
+      desk: {nextRound: "16:30", budgetLeft: 2, budgetTotal: 3, awayUntil: null, quiet: false},
+    });
+    mc.round({slot: "2026-12-17 12:30", settled: 3});
+    mc.decisions({
+      pings: [
+        {id: "p-desk-1", text: "work-a: review verdict?\nOptions: Approve | Hold", options: ["Approve", "Hold"], ts, ws: ["work-a"], ping: true, delivery: "desk", kind: "review-verdict"},
+        {id: "p-mid-ci", text: "Mid-round CI outage?\nOptions: Pause | Retry", options: ["Pause", "Retry"], ts: ts + 20, ws: [], ping: true, delivery: "banner", kind: "ci-outage",
+         bannerReason: "Couldn’t wait: CI outage (always interrupts)", bannerShortReason: "CI outage"},
+      ],
+      approvals: [], busy: false, claude: true,
+      round: {slot: "2026-12-17 12:30", settled: 3},
+      desk: {nextRound: "16:30", budgetLeft: 2, budgetTotal: 3, awayUntil: null, quiet: false},
+    });
+  }, now);
+  assert.equal((await page.locator(".bar button.deskline[data-state=banner]").textContent()).trim(), "Needs you · CI outage",
+    "urgent banner arriving mid-round surfaces in top bar via dqLive()");
+  await page.keyboard.press("Escape");
+  await page.evaluate(() => mc.decisions({
+    pings: [], approvals: [], busy: false, claude: true,
+    round: {slot: "2026-12-17 12:30", settled: 3},
+    desk: {nextRound: "16:30", budgetLeft: 2, budgetTotal: 3, awayUntil: null, quiet: false},
+  }));
+  assert.equal((await page.locator(".bar button.deskline[data-state=round]").textContent()).trim(), "12:30 round · 3 settled without you");
+  await page.evaluate(() => mc.decisions({
+    pings: [], approvals: [], busy: false, claude: true,
+    round: {slot: "2026-12-17 12:30", settled: 0},
+    desk: {nextRound: "16:30", budgetLeft: 2, budgetTotal: 3, awayUntil: null, quiet: false},
+  }));
+  assert.equal((await page.locator(".bar .deskline[data-state=clear]").textContent()).trim(), "All clear until 16:30 · 2 working");
+
+  // 4. Icon .ic class, status color preservation on hover (light & dark), and narrow-width non-shrinking under truncation
+  await page.evaluate(ts => mc.decisions({
+    pings: [
+      {id: "p-auto-fail", text: "Nightly automation failed\nOptions: Retry | Skip", options: ["Retry", "Skip"], ts: ts + 30, ws: [], ping: true, delivery: "banner", kind: "automation-failed",
+       bannerReason: "Couldn’t wait for 16:30: automation failed (1/3 today)", bannerShortReason: "automation failed"},
+    ],
+    approvals: [], busy: false, claude: true,
+    desk: {nextRound: "16:30", budgetLeft: 2, budgetTotal: 3, awayUntil: null, quiet: false},
+  }), now);
+  await page.mouse.move(0, 0);
+  for (const look of ["light", "dark"]) {
+    await page.evaluate(l => { document.documentElement.dataset.appearance = l }, look);
+    const bBtn = page.locator(".bar button.deskline[data-state=banner]");
+    const restColors = await bBtn.evaluate(el => {
+      const svg = el.querySelector("svg");
+      return {hasIc: !!svg && svg.classList.contains("ic"), btn: getComputedStyle(el).color, svg: svg ? getComputedStyle(svg).color : ""};
+    });
+    assert.equal(restColors.hasIc, true, `banner icon has .ic class (${look})`);
+    assert.equal(restColors.svg, restColors.btn, `banner icon matches status fg at rest (${look})`);
+    await bBtn.hover();
+    const hoverColors = await bBtn.evaluate(el => {
+      const svg = el.querySelector("svg.ic");
+      return {btn: getComputedStyle(el).color, svg: svg ? getComputedStyle(svg).color : ""};
+    });
+    assert.notEqual(hoverColors.btn, restColors.btn, `banner label shifts to default fg on hover (${look})`);
+    assert.equal(hoverColors.svg, restColors.svg, `banner icon keeps amber status fg on hover (${look})`);
+    await page.mouse.move(0, 0);
+  }
+  await page.evaluate(() => { delete document.documentElement.dataset.appearance });
+
+  for (const width of [760, 640, 583, 561]) {
+    await page.setViewportSize({width, height: 700});
+    const iconGeom = await page.evaluate(() => {
+      const bar = document.getElementById("bar");
+      const line = bar.querySelector(".deskline[data-state=banner]");
+      const svg = line && line.querySelector("svg.ic");
+      const dlt = line && line.querySelector(".dlt");
+      const seg = bar.querySelector(".seg");
+      const search = bar.querySelector(".qwrap .search");
+      const dqbtn = bar.querySelector(".dqbtn");
+      const r = svg ? svg.getBoundingClientRect() : null;
+      const lr = line ? line.getBoundingClientRect() : null;
+      const sr = seg ? seg.getBoundingClientRect() : null;
+      const qr = search ? search.getBoundingClientRect() : null;
+      const dr = dqbtn ? dqbtn.getBoundingClientRect() : null;
+      return {
+        hasIc: !!svg,
+        w: r ? r.width : 0,
+        h: r ? r.height : 0,
+        lineW: lr ? lr.width : 0,
+        lineRight: lr ? lr.right : 0,
+        segLeft: sr ? sr.left : 0,
+        searchRight: qr ? qr.right : 0,
+        dqbtnLeft: dr ? dr.left : 0,
+        barScroll: bar.scrollWidth,
+        barClient: bar.clientWidth,
+        dltScroll: dlt ? dlt.scrollWidth : 0,
+        dltClient: dlt ? dlt.clientWidth : 0,
+      };
+    });
+    assert.equal(iconGeom.hasIc, true, `banner svg.ic rendered at ${width}px`);
+    assert.ok(iconGeom.w >= 11.9 && iconGeom.h >= 11.9, `banner svg.ic never squashes under truncation at ${width}px: ${JSON.stringify(iconGeom)}`);
+    assert.ok(iconGeom.lineW >= 40, `banner deskline stays visible and clickable at ${width}px: ${JSON.stringify(iconGeom)}`);
+    assert.ok(iconGeom.lineRight <= iconGeom.segLeft + 0.5, `banner deskline never overlaps .seg at ${width}px: ${JSON.stringify(iconGeom)}`);
+    assert.ok(iconGeom.searchRight <= iconGeom.dqbtnLeft + 0.5, `search input never crowds .dqbtn at ${width}px: ${JSON.stringify(iconGeom)}`);
+    assert.ok(iconGeom.barScroll <= iconGeom.barClient + 1, `bar never overflows at ${width}px: ${JSON.stringify(iconGeom)}`);
+    if (width <= 640) assert.ok(iconGeom.dltScroll > iconGeom.dltClient, `label actually truncates at ${width}px: ${JSON.stringify(iconGeom)}`);
+    if (width === 583) {
+      // Real click at 583px (1024px window with 440px docked chat) opens Decision Queue with the banner reason visible
+      await page.locator(".bar button.deskline[data-state=banner]").click();
+      await page.waitForSelector("#dq");
+      assert.equal((await page.locator("#dq [data-banner-reason=true]").textContent()).trim(), "Couldn’t wait for 16:30: automation failed (1/3 today)");
+      await page.keyboard.press("Escape");
+      await page.waitForSelector("#dq", {state: "detached"});
+    }
+  }
+  await page.setViewportSize({width: 640, height: 700});
+
+  // Also verify round and clear state icons keep .ic class, token-distinct colors, and >=12px width at 640px
+  await page.evaluate(ts => mc.decisions({
+    pings: [{id: "p-desk-2", text: "work-a: review verdict?\nOptions: Approve | Hold", options: ["Approve", "Hold"], ts, ws: ["work-a"], ping: true, delivery: "desk", kind: "review-verdict"}],
+    approvals: [], busy: false, claude: true,
+    desk: {nextRound: "12:30", budgetLeft: 3, budgetTotal: 3, awayUntil: null, quiet: false},
+  }), now);
+  const roundGeom = await page.evaluate(() => {
+    const line = document.querySelector(".bar button.deskline[data-state=round]");
+    const svg = line && line.querySelector("svg.ic");
+    const r = svg ? svg.getBoundingClientRect() : null;
+    return {hasIc: !!svg, w: r ? r.width : 0, h: r ? r.height : 0, btnColor: line ? getComputedStyle(line).color : "", svgColor: svg ? getComputedStyle(svg).color : ""};
+  });
+  assert.equal(roundGeom.hasIc, true, "round deskline svg has .ic class");
+  assert.ok(roundGeom.w >= 11.9 && roundGeom.h >= 11.9, `round svg.ic never squashes at 640px: ${JSON.stringify(roundGeom)}`);
+  assert.notEqual(roundGeom.svgColor, roundGeom.btnColor, "round icon uses muted fg distinct from default label");
+
+  await page.evaluate(() => mc.decisions({
+    pings: [], approvals: [], busy: false, claude: true,
+    desk: {nextRound: "16:30", budgetLeft: 3, budgetTotal: 3, awayUntil: null, quiet: false},
+  }));
+  const clearGeom = await page.evaluate(() => {
+    const line = document.querySelector(".bar .deskline[data-state=clear]");
+    const svg = line && line.querySelector("svg.ic");
+    const r = svg ? svg.getBoundingClientRect() : null;
+    return {hasIc: !!svg, w: r ? r.width : 0, h: r ? r.height : 0, lineColor: line ? getComputedStyle(line).color : "", svgColor: svg ? getComputedStyle(svg).color : ""};
+  });
+  assert.equal(clearGeom.hasIc, true, "clear deskline svg has .ic class");
+  assert.ok(clearGeom.w >= 11.9 && clearGeom.h >= 11.9, `clear svg.ic never squashes at 640px: ${JSON.stringify(clearGeom)}`);
+  assert.notEqual(clearGeom.svgColor, clearGeom.lineColor, "clear icon uses faint fg distinct from muted label");
+
+  // 5. Responsive check at 900px, 641px, 600px, 583px, 561px (deskwrap visible, no overlap even with worst-case two-digit badges), and 560px/480px (deskwrap hidden cleanly)
+  const badged = structuredClone(s);
+  badged.pucks = Array.from({length: 12}, (_, i) => ({...puck(`need-${i}`, `Need ${i}`, "waiting"), full_send: true}));
+  await page.evaluate(snap => mc.update(snap), badged);
+  const badges = await page.evaluate(() => ({
+    title: (document.querySelector(".bar .title i.count")?.textContent || "").trim(),
+    fs: (document.querySelector(".bar .seg button[data-view=fullsend] .fsn")?.textContent || "").trim(),
+    tasksTab: !!document.querySelector(".bar .seg button[data-view=tasks]"),
+  }));
+  assert.deepEqual(badges, {title: "12", fs: "12", tasksTab: false}, `worst-case badges must render without a tasks tab: ${JSON.stringify(badges)}`);
+  for (const width of [900, 641, 600, 583, 561, 560, 480]) {
+    await page.setViewportSize({width, height: 700});
+    const geom = await page.evaluate(() => {
+      const bar = document.getElementById("bar");
+      const title = bar.querySelector(".title");
+      const dw = bar.querySelector(".deskwrap");
+      const dl = bar.querySelector(".deskline");
+      const seg = bar.querySelector(".seg");
+      const qwrap = bar.querySelector(".qwrap");
+      const search = bar.querySelector(".qwrap .search");
+      const dqbtn = bar.querySelector(".dqbtn");
+      const dlr = dl ? dl.getBoundingClientRect() : null;
+      const sr = seg ? seg.getBoundingClientRect() : null;
+      const qwr = qwrap ? qwrap.getBoundingClientRect() : null;
+      const qr = search ? search.getBoundingClientRect() : null;
+      const dr = dqbtn ? dqbtn.getBoundingClientRect() : null;
+      return {
+        barScroll: bar.scrollWidth, barClient: bar.clientWidth,
+        titleRect: title.getBoundingClientRect().width,
+        deskHidden: getComputedStyle(dw).display === "none",
+        deskRight: dlr ? dlr.right : 0, deskW: dlr ? dlr.width : 0,
+        segLeft: sr ? sr.left : 0,
+        qwrapRight: qwr ? qwr.right : 0,
+        searchRight: qr ? qr.right : 0,
+        dqbtnLeft: dr ? dr.left : 0,
+      };
+    });
+    assert.ok(geom.barScroll <= geom.barClient + 1, `bar overflow at ${width}px: ${JSON.stringify(geom)}`);
+    assert.ok(geom.titleRect > 40, `title intact at ${width}px`);
+    assert.ok(geom.searchRight <= geom.qwrapRight + 0.5 && geom.searchRight <= geom.dqbtnLeft + 0.5, `search stays inside .qwrap without crowding .dqbtn at ${width}px: ${JSON.stringify(geom)}`);
+    if (width <= 560) assert.equal(geom.deskHidden, true, `deskwrap hides cleanly at ${width}px`);
+    else {
+      assert.equal(geom.deskHidden, false, `deskwrap stays visible at ${width}px`);
+      assert.ok(geom.deskW >= 40 && geom.deskRight <= geom.segLeft + 0.5, `deskline fits without overlapping .seg at ${width}px: ${JSON.stringify(geom)}`);
+    }
+  }
+
+  // 6. Empty .deskwrap (:empty { flex-basis: 0 }) never squeezes .qwrap when desk metadata is absent
+  await page.evaluate(() => mc.decisions({pings: [], approvals: [], busy: false, claude: true, desk: null}));
+  for (const width of [641, 583]) {
+    await page.setViewportSize({width, height: 700});
+    const emptyGeom = await page.evaluate(() => {
+      const dw = document.querySelector(".bar .deskwrap");
+      const qw = document.querySelector(".bar .qwrap");
+      return {children: dw.children.length, qW: qw.getBoundingClientRect().width, dW: dw.getBoundingClientRect().width};
+    });
+    assert.equal(emptyGeom.children, 0, `deskwrap is empty at ${width}px`);
+    assert.ok(emptyGeom.qW >= 140, `empty deskwrap leaves search wide at ${width}px: ${JSON.stringify(emptyGeom)}`);
+  }
+});
+
 (async () => {
   const browser = await launchBrowser();
   let failed = 0;
