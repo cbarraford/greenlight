@@ -2488,30 +2488,24 @@ def _wrap_external_finding(item: dict[str, Any], default_track: str, *, force_un
     return finding
 
 
-def _run_fuzz_backend_subprocess(seed: int) -> list[dict[str, Any]]:
-    """Run `scripts/fuzz_backend.py` in a fresh Python process so `--pull` never mixes stale and updated modules."""
-    fuzz_script = ROOT / "scripts" / "fuzz_backend.py"
-    cp = subprocess.run(
-        [sys.executable, str(fuzz_script), "--seed", str(int(seed)), "--json"],
-        cwd=str(ROOT),
-        capture_output=True,
-        text=True,
-        timeout=180,
-    )
-    if cp.returncode in (0, 1) and cp.stdout.strip():
-        try:
-            raw = json.loads(cp.stdout)
-        except json.JSONDecodeError:
-            raw = None
-        if isinstance(raw, list):
-            return [_wrap_external_finding(item, "backend_fuzz") for item in raw if isinstance(item, dict)]
-    detail = (cp.stderr or cp.stdout or "").strip()[-1500:]
+def _fuzz_subprocess_detail(stderr: Any, stdout: Any) -> str:
+    parts = []
+    for label, chunk in (("stderr", stderr), ("stdout", stdout)):
+        if isinstance(chunk, bytes):
+            chunk = chunk.decode("utf-8", errors="replace")
+        text = (chunk or "").strip() if isinstance(chunk, str) else ""
+        if text:
+            parts.append(f"{label}: {text}")
+    return "\n".join(parts)[-1500:]
+
+
+def _fuzz_harness_error(seed: int, title: str, summary: str, detail: str) -> list[dict[str, Any]]:
     return [_wrap_external_finding({
         "oracle": "harness_error",
         "track": "backend_fuzz",
         "fixture": "backend_fuzz",
-        "title": f"fuzz_backend subprocess failed (exit {cp.returncode})",
-        "summary": f"fuzz_backend.py exited {cp.returncode} without valid JSON findings",
+        "title": title,
+        "summary": summary,
         "details": detail,
         "where": "scripts/fuzz_backend.py:main",
         "files": ["scripts/fuzz_backend.py"],
@@ -2520,9 +2514,54 @@ def _run_fuzz_backend_subprocess(seed: int) -> list[dict[str, Any]]:
     }, "backend_fuzz")]
 
 
+def _run_fuzz_backend_subprocess(seed: int) -> list[dict[str, Any]]:
+    """Run `scripts/fuzz_backend.py` in a fresh Python process so `--pull` never mixes stale and updated modules."""
+    fuzz_script = ROOT / "scripts" / "fuzz_backend.py"
+    try:
+        cp = subprocess.run(
+            [sys.executable, str(fuzz_script), "--seed", str(int(seed)), "--json"],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+    except subprocess.TimeoutExpired as exc:
+        detail = _fuzz_subprocess_detail(exc.stderr, exc.stdout) or str(exc)
+        return _fuzz_harness_error(
+            seed,
+            "fuzz_backend subprocess timed out",
+            f"fuzz_backend.py exceeded {exc.timeout}s timeout",
+            detail,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return _fuzz_harness_error(
+            seed,
+            f"fuzz_backend subprocess error: {type(exc).__name__}",
+            str(exc)[:200],
+            str(exc)[-1500:],
+        )
+    if cp.returncode in (0, 1) and cp.stdout.strip():
+        try:
+            raw = json.loads(cp.stdout)
+        except json.JSONDecodeError:
+            raw = None
+        if isinstance(raw, list):
+            findings = [_wrap_external_finding(item, "backend_fuzz") for item in raw if isinstance(item, dict)]
+            if cp.returncode == 0 or findings:
+                return findings
+    detail = _fuzz_subprocess_detail(cp.stderr, cp.stdout)
+    return _fuzz_harness_error(
+        seed,
+        f"fuzz_backend subprocess failed (exit {cp.returncode})",
+        f"fuzz_backend.py exited {cp.returncode} without valid JSON findings",
+        detail,
+    )
+
+
 def run_backend_fuzz(seed: int = 42) -> list[dict[str, Any]]:
     """Fast deterministic backend fuzzer; delegates to `fuzz_backend` in a fresh subprocess when installed."""
     with diag.span("bughunt", phase="backend_fuzz"):
+        # Test-injection seam only: bughunt.py never imports fuzz_backend in-process.
         if "fuzz_backend" in sys.modules:
             fuzz_mod = sys.modules["fuzz_backend"]
             if fuzz_mod is not None and hasattr(fuzz_mod, "run_all"):
