@@ -2055,7 +2055,7 @@ def _ci_ui() -> int:
     folder = Path(REMOTE_GUI_DIR).expanduser()
     print("Waiting for the native test desktop")
     with acquire_slot(folder, wait_secs=GUI_WAIT_SECS, label=f"ci-{os.getpid()}", first=True):
-        for suffix, timeout in (("", 420), ("_l1", 300), ("_palette", 300)):
+        for suffix, timeout in (("", 420), ("_l1", 300), ("_palette", 300), ("_relaunch", 300)):
             suite = f"tests/test_uitest{suffix}.py"
             print(f"Running {suite}")
             rc, _, _, timed_out = run_in_group([sys.executable, "-u", suite], timeout=timeout, stream=True)
