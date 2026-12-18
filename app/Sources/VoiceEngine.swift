@@ -2,19 +2,13 @@ import AppKit
 import AVFoundation
 import Carbon
 import Combine
-import CoreAudio
-import CryptoKit
-import Network
-import os
-import Security
+import Foundation
 import Speech
-import SwiftUI
-import UniformTypeIdentifiers
-import UserNotifications
 import WebKit
 
-/// Voice mode. One audio engine: the mic, voice-processed so Chief's own voice is cancelled out of it, into on-device speech
-/// recognition; Chief's speech out through a player node whose mix draws its waveform. The mic is on only while `on`.
+/// Voice mode session coordinator. Owns published UI state, stage WebView coordination, multi-window arbitration,
+/// push-to-talk, and session start/stop. Audio engine/tap/playback live in `VoiceAudioPipeline.swift`;
+/// speech recognition, turn buffering, and Live call routing live in `SpeechTurnEngine.swift`.
 final class Voice: NSObject, ObservableObject {
     weak var core: Core?
     @Published var on = false
@@ -69,7 +63,7 @@ final class Voice: NSObject, ObservableObject {
     @Published var speaking = 0 {  // speech buffers queued and not yet played
         didSet {
             guard (oldValue > 0) != (speaking > 0) else { return }
-            lock.lock(); voiceOut = speaking > 0; lock.unlock()
+            audioTap.setVoiceOut(speaking > 0)
             pushVoiceFX(force: true)
         }
     }
@@ -81,8 +75,14 @@ final class Voice: NSObject, ObservableObject {
     var engine = AVAudioEngine()  // replaced by freshEngine() after a start that failed
     let player = AVAudioPlayerNode(), synth = AVSpeechSynthesizer()
     let speechFormat = AVAudioFormat(standardFormatWithSampleRate: 22050, channels: 1)!, micFormat = AVAudioFormat(standardFormatWithSampleRate: 16000, channels: 1)!
-    let rec = SFSpeechRecognizer(locale: Locale(identifier: "en-US")), lock = NSLock()
-    var request: SFSpeechAudioBufferRecognitionRequest?, task: SFSpeechRecognitionTask?, endTurn: DispatchWorkItem?
+    let rec = SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
+    let audioTap = VoiceAudioTapState()
+    var audioPins = VoiceAudioPinState()
+    var request: SFSpeechAudioBufferRecognitionRequest? {
+        get { audioTap.request }
+        set { audioTap.request = newValue }
+    }
+    var task: SFSpeechRecognitionTask?, endTurn: DispatchWorkItem?
     var vp = false  // echo cancellation took; without it Chief can't be interrupted (it would hear itself)
     var pinned = false  // this engine's devices were set from Settings: restarts re-pin them, and stopping replaces it
     var inputTapped = false, mixerTapped = false  // avoid lazily opening inputNode/mainMixerNode in stopAll/freshEngine when never tapped
@@ -93,12 +93,10 @@ final class Voice: NSObject, ObservableObject {
     /// and the turn you were in the middle of is dropped. The engine keeps running so Chief can still speak (and its echo cancellation stays set up),
     /// so macOS still shows the mic in use. Each voice mode starts unmuted.
     @Published private(set) var micMuted = false
-    private var micOff = false  // micMuted for the mic's tap on the audio thread, under `lock`
     /// Settings ▸ Echo cancellation. Off skips macOS's voice processing, which is reported to turn the mic down for every other app
     /// recording it and to keep what voice mode plays out of a screen recording. Then Chief can't be talked over.
     var echoCancel: Bool { ud.object(forKey: "voiceEcho") as? Bool ?? true }
     var echoOn = true  // echoCancel as this voice mode started: a restart (a headset in or out) mustn't change it under a running unit
-    private var voiceOut = false  // speaking > 0 for the mic's tap on the audio thread, under `lock`
     var mutes = 0  // each mute bumps it: a hand-off scheduled before one is dropped
     var said = 0, lastSpoken = "", lastHeard = "", lines = [String](), gen = 0, synthConv: AVAudioConverter?, voiceConv: AVAudioConverter?
     var drawSeq = 0, chiefDrew = false, shown = false
@@ -138,6 +136,12 @@ final class Voice: NSObject, ObservableObject {
         let rank = { (v: AVSpeechSynthesisVoice) in (v.quality.rawValue, v.language == "en-US" ? 1 : 0) }
         return en.first { $0.identifier == ud.string(forKey: "voiceName") } ?? en.max { rank($0) < rank($1) } ?? AVSpeechSynthesisVoice(language: "en-US")
     }()
+
+    /// Voice mode has the floor: Chief saying something (queued lines count before they play) or you mid-sentence; Core.carryOn waits.
+    /// GPT-Live's `heard` waits for a hand-off that may never come (a cough, a transcript trailing it): 10 s quiet, it stops holding.
+    var holdsFloor: Bool {
+        on && (speaking > 0 || !lines.isEmpty || awaiting != nil || !liveBuf.isEmpty || (!heard.isEmpty && (!isLive || Date().timeIntervalSince(lastIn) < 10)))
+    }
 
     final class StageNav: NSObject, WKNavigationDelegate, WKUIDelegate {  // the chat's canvas (#208) uses it too
         enum QueuedOp {
@@ -199,6 +203,7 @@ final class Voice: NSObject, ObservableObject {
         }
         func webView(_ w: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? { nil }
     }
+
     /// Phosphor always wears dark; Default follows its window (nil), so the stage flips with the app.
     var stageAppearance: NSAppearance? { look.id == "phosphor" ? NSAppearance(named: .darkAqua) : nil }
     private var stageNav: StageNav?
@@ -215,6 +220,7 @@ final class Voice: NSObject, ObservableObject {
         nav.loaded = { [weak self] in guard let self else { return }; self.lastStageTheme = ""; if self.stageNav?.flushedQueue != true { self.targets = StageTargets() }; self.targetsSent = nil; self.refsSent = nil; if let c = self.core { self.refs(c.pucks) }; if self.on { self.pushVoiceFX(force: true) } }  // the chips and reactive state again (#208)
         return StageWebViewFactory.make(url: u, nav: nav, appearance: stageAppearance)
     }()
+
     func js(_ f: String, _ args: [Any]) {
         guard JSONSerialization.isValidJSONObject(args) else { return }
         let theme = stageThemeScript(themeVars: delegate.themeVars(), look: look, motionVars: motionVars)
@@ -229,6 +235,7 @@ final class Voice: NSObject, ObservableObject {
             stageNav?.queued.append(.call(theme: theme, fn: f, args: args))  // every call waits for the page, in order: the MR chips' map too (#208)
         }
     }
+
     /// A draw on the stage, and its `stage` event (#208): which draw, who asked for it (chief, dwim, app), the card's kind
     /// and when in the turn it landed. `mark` is the turn as it was asked for, for a draw that lands later. Tokens and numbers only.
     func put(_ f: String, _ args: [Any], by: String, mark: (turn: Int, at: Date?)? = nil, extra: [String: Any] = [:]) {
@@ -243,6 +250,7 @@ final class Voice: NSObject, ObservableObject {
         Diag.event("stage", e.merging(extra) { a, _ in a })
     }
     var turnMark: (turn: Int, at: Date?) { (turnNo, turnAt) }
+
     /// The MR status chips the stage has (#208): the snapshot's refs as tone and label. The first map goes whole; after that
     /// only what changed, so a chip on a card already up updates in place with no redraw and no model call.
     var refsSent: [String: [String: String]]?
@@ -253,6 +261,7 @@ final class Voice: NSObject, ObservableObject {
         let o = stageOptions[i]; stageOptions = []; js("stage.options", [[String]()])
         if let m = c.msgs.last(where: { !$0.options.isEmpty }), m.options.contains(o) { c.choose(m, o) } else { c.send(o) }  // as if you'd said it
     }
+
     /// The workspaces the stage links to (#14): the app's list, and the page's map of it as last sent.
     var targets = StageTargets(), targetsSent: [String: Int]?
     func refs(_ pucks: [[String: Any]]) {
@@ -267,7 +276,9 @@ final class Voice: NSObject, ObservableObject {
         refsSent = now
         board(pucks)
     }
+
     func wait(_ title: String, _ sub: String) { instantUp = false; idleStage = false; boardUp = false; put("stage.wait", [title, sub], by: "app") }  // drawn over any card
+
     /// Voice mode is up: the listening card, or, partway through a turn, that turn held with what it's doing (#208).
     func listening() {
         refsSent = nil; if let c = core { refs(c.pucks) }  // a new page (or a new voice mode) starts from the whole map
@@ -275,6 +286,7 @@ final class Voice: NSObject, ObservableObject {
         else { idleStage = true; boardUp = false; board(core?.pucks ?? [], first: true) }  // what needs you, or Listening when nothing does
         pushVoiceFX(force: true)
     }
+
     /// Throttled voice state and audio energy pushed to stage.html's subtle reactive field (~16 Hz while active, immediate on state change).
     var voiceFxAt = 0.0, voiceFxState = "", voiceFxEnergy = -1.0
     func pushVoiceFX(force: Bool = false, thinking: Bool? = nil) {
@@ -288,6 +300,7 @@ final class Voice: NSObject, ObservableObject {
         if stageNav?.ready == true { stageWeb.callJS("stage.voice", [p.state, p.energy]) }
         else if force { js("stage.voice", [p.state, p.energy]) }
     }
+
     /// The stage is idle (#208): voice mode's start, before any turn draws. Each snapshot redraws the board in place (the same
     /// card: only what changed moves), or goes to Listening when nothing's left, and back to the board when something is.
     var idleStage = false, boardUp = false
@@ -298,6 +311,7 @@ final class Voice: NSObject, ObservableObject {
         else if first { put("stage.wait", listen, by: "app") }
         else if boardUp { boardUp = false; js("stage.idle", listen) }  // behind a card you went back to, if you did
     }
+
     func show(_ spec: [String: Any]) {  // a card the app drew (the workspace you switched to): newer than any drawing on its way
         guard on else { return }
         drawSeq += 1; shown = true; instantUp = true; idleStage = false; boardUp = false; put("stage.spec", [spec], by: "app", mark: (turnNo, nil))  // you picked it: never a turn's answer, so never timed
@@ -306,6 +320,7 @@ final class Voice: NSObject, ObservableObject {
     private var claimObs: NSObjectProtocol?, audioObs: NSObjectProtocol?, resignObs: NSObjectProtocol?, defaultsObs: NSObjectProtocol?, devicesObs: NSObjectProtocol?
     private(set) var pendingRestart: DispatchWorkItem?
     private var pendingWhy: ((Voice) -> Bool)?
+
     /// A restart in 0.3 s if `still` (or a reason already waiting) holds then: a headset changes both defaults and the device list
     /// at once, so they come as one restart, and a later reason never drops an earlier one.
     func restartSoon(_ still: @escaping (Voice) -> Bool) {
@@ -320,6 +335,7 @@ final class Voice: NSObject, ObservableObject {
         pendingRestart = w
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: w)
     }
+
     /// Every chat's voice: the main window's and each second Greenlight Center's (Core.voice).
     static let all = NSHashTable<Voice>.weakObjects()
     /// The voice mode that's on or starting, whichever window's chat it's in (one at a time: start()).
@@ -332,6 +348,7 @@ final class Voice: NSObject, ObservableObject {
     }
     /// A chat's dictation (its mic button) is recording: it has the mic, whichever window it's in.
     static var dictating: Bool { all.allObjects.contains { $0.core.map { $0.recording != nil || $0.startingVoice } ?? false } }
+
     override init() {
         super.init()
         Voice.all.add(self)
@@ -364,6 +381,7 @@ final class Voice: NSObject, ObservableObject {
             self.restartSoon { $0.pinned && $0.picksMoved }
         }
     }
+
     deinit {
         if let defaultsObs { NotificationCenter.default.removeObserver(defaultsObs) }
         if let devicesObs { NotificationCenter.default.removeObserver(devicesObs) }
@@ -372,23 +390,12 @@ final class Voice: NSObject, ObservableObject {
         if let audioObs { NotificationCenter.default.removeObserver(audioObs) }
         if let resignObs { NotificationCenter.default.removeObserver(resignObs) }
     }
-    /// The engine stopped itself (a headset in or out): start it again. If it won't, voice mode stops and says so, and the next start
-    /// gets a new engine.
-    func restart() {
-        hush()
-        do { try startEngine(); listen() }  // listen() is a no-op on GPT-Live, whose socket stays up
-        catch {
-            liveLog.error("voice: audio restart failed: \(String(describing: error), privacy: .public)")
-            core?.msgs.append(Msg(.note, "Voice mode stopped: the audio didn't restart after the devices changed (\(error.localizedDescription)). Start it again to pick it up."))
-            stopAll()
-            staleEngine = true
-        }
-    }
 
     func toggle() { Diag.event("voice", ["on": !(on || starting)]); on || starting ? stopAll() : start() }  // a press while it's still starting cancels it
     @Published var starting = false  // a start (and its retries) under way: the voice button shows it, and a press cancels it
     var startGen = 0  // stopAll() bumps it, which ends a start still under way
     var staleEngine = false  // the next start begins on a new engine: a restart failed, or this one was pinned to Settings' devices
+
     func start() {
         guard !on, !starting else { return }
         for v in Voice.all.allObjects where v !== self && (v.on || v.starting) {  // one voice mode in the app: two would both hear you and answer over each other
@@ -399,762 +406,58 @@ final class Voice: NSObject, ObservableObject {
         core?.refused = []  // refusals from before voice mode were shown in the composer: Chief isn't told them now
         start(attempt: 0, gen: startGen)
     }
+
     /// Waits before each retry of a start that failed: about 3 s in all, then the error is shown.
     static let startRetries = [0.3, 0.8, 1.5]
     func start(attempt: Int, gen g: Int) {
         guard g == startGen else { return }  // cancelled
         guard !on, !Voice.dictating else { starting = false; return }  // dictation has the mic (any window's)
         let api = LiveAPI.of(Speech.shared.kind), live = api != nil  // GPT-Live and Gemini Live hear you themselves: Speech Recognition isn't needed
-        let finishAuth: (Bool, Bool) -> Void = { ok, speechOk in DispatchQueue.main.async {
-            guard g == self.startGen else { return }
-            guard !self.on, !Voice.dictating else { self.starting = false; return }
-            guard ok, speechOk else {
-                self.starting = false
-                self.core?.msgs.append(Msg(.note, "Voice mode needs Microphone and Speech Recognition: System Settings → Privacy & Security → Greenlight."))
-                return
-            }
-            self.isLive = live; self.echoOn = self.echoCancel; if let api { self.live.api = api }
-            LivePreview.shared.stop()  // a voice preview would talk over voice mode
-            if self.staleEngine { self.freshEngine(); self.staleEngine = false }
-            do { try self.startEngine() } catch {
-                // The first start often fails with AVAudio -10875 (kAudioUnitErr_FailedInitialization): the voice-processing unit
-                // didn't initialize. Retrying the same engine fails the same way, because enabling voice processing again does nothing
-                // and the failed unit stays. A second click worked because stopping turned voice processing off. So each retry gets a
-                // new engine with its own voice-processing unit, and one click is enough.
-                liveLog.error("voice: audio start \(attempt + 1, privacy: .public) failed: \(String(describing: error), privacy: .public)")
-                self.freshEngine()
-                if attempt < Self.startRetries.count && (error as NSError).domain != "Voice" {  // not when there's no mic: no retry finds one
-                    return DispatchQueue.main.asyncAfter(deadline: .now() + Self.startRetries[attempt]) { self.start(attempt: attempt + 1, gen: g) }
+        let finishAuth: (Bool, Bool) -> Void = { [weak self] ok, speechOk in
+            DispatchQueue.main.async {
+                guard let self, g == self.startGen else { return }
+                guard !self.on, !Voice.dictating else { self.starting = false; return }
+                guard ok, speechOk else {
+                    self.starting = false
+                    self.core?.msgs.append(Msg(.note, "Voice mode needs Microphone and Speech Recognition: System Settings → Privacy & Security → Greenlight."))
+                    return
                 }
-                self.core?.msgs.append(Msg(.note, "Voice mode couldn't start the audio: \(error.localizedDescription)"))
-                return self.stopAll()
+                self.isLive = live; self.echoOn = self.echoCancel; if let api { self.live.api = api }
+                LivePreview.shared.stop()  // a voice preview would talk over voice mode
+                if self.staleEngine { self.freshEngine(); self.staleEngine = false }
+                do { try self.startEngine() } catch {
+                    // The first start often fails with AVAudio -10875 (kAudioUnitErr_FailedInitialization): the voice-processing unit
+                    // didn't initialize. Retrying the same engine fails the same way, because enabling voice processing again does nothing
+                    // and the failed unit stays. A second click worked because stopping turned voice processing off. So each retry gets a
+                    // new engine with its own voice-processing unit, and one click is enough.
+                    liveLog.error("voice: audio start \(attempt + 1, privacy: .public) failed: \(String(describing: error), privacy: .public)")
+                    self.freshEngine()
+                    if attempt < Self.startRetries.count && (error as NSError).domain != "Voice" {  // not when there's no mic: no retry finds one
+                        return DispatchQueue.main.asyncAfter(deadline: .now() + Self.startRetries[attempt]) { [weak self] in
+                            self?.start(attempt: attempt + 1, gen: g)
+                        }
+                    }
+                    self.core?.msgs.append(Msg(.note, "Voice mode couldn't start the audio: \(error.localizedDescription)"))
+                    return self.stopAll()
+                }
+                if attempt > 0 { liveLog.info("voice: audio started on try \(attempt + 1, privacy: .public)") }
+                self.starting = false
+                self.on = true
+                self.fallback = ""; self.toldFallback = ""
+                if let r = self.core?.run, !r.watch, !r.checkIn { self.startStatus(r) }  // started partway through a turn: it gets lines too
+                self.claimedAt = Date().timeIntervalSince1970
+                DistributedNotificationCenter.default().postNotificationName(voiceClaim, object: Bundle.main.bundleIdentifier ?? ProcessInfo.processInfo.processName,
+                                                                             userInfo: ["at": self.claimedAt, "pid": Int(getpid())], deliverImmediately: true)
+                if live { return self.openLive() }
+                Speech.shared.warm()  // a fresh try at a voice that failed last time
+                if self.ptt { self.setMicMuted(true) }  // push to talk: nothing's heard until you hold to talk
+                self.listen()
+                self.listening()
             }
-            if attempt > 0 { liveLog.info("voice: audio started on try \(attempt + 1, privacy: .public)") }
-            self.starting = false
-            self.on = true
-            self.fallback = ""; self.toldFallback = ""
-            if let r = self.core?.run, !r.watch, !r.checkIn { self.startStatus(r) }  // started partway through a turn: it gets lines too
-            self.claimedAt = Date().timeIntervalSince1970
-            DistributedNotificationCenter.default().postNotificationName(voiceClaim, object: Bundle.main.bundleIdentifier ?? ProcessInfo.processInfo.processName,
-                                                                         userInfo: ["at": self.claimedAt, "pid": Int(getpid())], deliverImmediately: true)
-            if live { return self.openLive() }
-            Speech.shared.warm()  // a fresh try at a voice that failed last time
-            if self.ptt { self.setMicMuted(true) }  // push to talk: nothing's heard until you hold to talk
-            self.listen()
-            self.listening()
-        }}
+        }
         AVCaptureDevice.requestAccess(for: .audio) { ok in
             if live { finishAuth(ok, true) } else { SFSpeechRecognizer.requestAuthorization { st in finishAuth(ok, st == .authorized) } }
         }
-    }
-
-    /// Drops an engine whose start failed, voice processing and all, for a new one. The player moves to the new engine.
-    /// Only while voice mode is off: play() checks `on` on the main thread and bails out first when it's off.
-    func freshEngine() {
-        engine.stop()
-        if inputTapped { engine.inputNode.removeTap(onBus: 0); inputTapped = false }
-        if mixerTapped { engine.mainMixerNode.removeTap(onBus: 0); mixerTapped = false }
-        if vp { try? engine.inputNode.setVoiceProcessingEnabled(false); vp = false }
-        player.stop()
-        if engine.attachedNodes.contains(player) { engine.detach(player) }
-        engine = AVAudioEngine(); pinned = false
-        dropDuplex()  // after the engine's off it
-    }
-
-    /// Voice processing has one unit with a side for each (element 1 the mic, 0 the output), set after it's on (it builds the unit
-    /// from the system's defaults). Without it the engine runs both on one unit and one device: the mic itself when it's also the
-    /// output, else a private aggregate of the two.
-    func pinDevices(_ input: AVAudioInputNode) {
-        _ = AudioDevices.shared  // its listeners post defaultsChanged and listChanged, which keep the engine on the devices it should be on
-        // A pin that doesn't land is logged and left until the next restart: a retry at each device change would loop, our own
-        // aggregate coming and going being one
-        notePins()
-        if vp { input.pin(.input, element: 1); input.pin(.output, element: 0); dropDuplex(); return }  // an aggregate from a start without it
-        guard let mic = AudioPick.input.connected ?? systemAudioDevice(.input), let out = AudioPick.output.connected ?? systemAudioDevice(.output) else { return }
-        let old = duplex, dev = mic == out ? mic : duplexDevice(mic, out)
-        guard var id = dev else { return liveLog.error("voice: couldn't join the mic and the output") }
-        let set = input.withUnit { u in u.map { AudioUnitSetProperty($0, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &id, UInt32(MemoryLayout<AudioDeviceID>.size)) } }
-        guard set == noErr else {  // still on the old device: keep it, and drop the new aggregate
-            if mic != out { AudioHardwareDestroyAggregateDevice(id) }
-            return liveLog.error("voice: couldn't move to the mic and the output")
-        }
-        duplex = mic == out ? nil : id; joined = true
-        micTail = mic == out ? 0 : UInt32(audioChannels(mic, kAudioDevicePropertyScopeInput))  // the aggregate lists the output's inputs first
-        if let old { AudioHardwareDestroyAggregateDevice(old) }
-    }
-    private var duplex: AudioObjectID?  // pinDevices' aggregate, while the engine is on it
-    private var micTail = UInt32(0)  // on the aggregate, the mic's channels: the last of the engine's input
-    private var joined = false  // the unit is on one device pinDevices chose (the aggregate, or the mic that's also the output)
-    private var pinnedUIDs = ["", ""], pinnedPicks: [AudioObjectID?] = [nil, nil]  // the picks at the last pin, and where each was
-    private static func connectedPicks() -> [AudioObjectID?] { [AudioPick.input.connected, AudioPick.output.connected] }
-    func notePins() { pinnedUIDs = [AudioPick.input.uid, AudioPick.output.uid]; pinnedPicks = Self.connectedPicks() }
-    /// A pick plugged in or out since the last pin, each side on its own. A pick changed in Settings isn't a reason to restart (any
-    /// restart takes it), and doesn't hide the other side's.
-    private var picksMoved: Bool {
-        let uids = [AudioPick.input.uid, AudioPick.output.uid], now = Self.connectedPicks()
-        return (0..<2).contains { pinnedUIDs[$0] == uids[$0] && pinnedPicks[$0] != now[$0] }
-    }
-    func dropDuplex() { if let duplex { AudioHardwareDestroyAggregateDevice(duplex) }; duplex = nil; micTail = 0; joined = false }
-
-    func startEngine() throws {
-        engine.stop()
-        let input = engine.inputNode
-        vp = echoOn && (try? input.setVoiceProcessingEnabled(true)) != nil
-        // Settings' mic and speakers, again on every restart (one that went away falls back to the default). With nothing picked now
-        // or since this engine was made, nothing's touched: it runs on the system's defaults as before the picker existed.
-        if !(AudioPick.input.uid + AudioPick.output.uid).isEmpty || pinned { pinDevices(input); pinned = true }
-        let echoes = !vp  // ponytail: gates on headphones too; read the output's transport type if talking over GPT-Live while recording matters
-        if !engine.attachedNodes.contains(player) { engine.attach(player) }
-        try engine.link(player, to: engine.mainMixerNode, format: speechFormat)
-        let inFormat = input.outputFormat(forBus: 0)  // after voice processing, which can change it
-        guard inFormat.sampleRate > 0, inFormat.channelCount > 0 else {  // no input device: installTap would raise, not throw
-            throw NSError(domain: "Voice", code: 1, userInfo: [NSLocalizedDescriptionKey: "No microphone is connected."])
-        }
-        engine.mainMixerNode.removeTap(onBus: 0)
-        // AUVoiceProcessor (vpio) fails with -10875 ("client-side input and output formats do not match") when input and output
-        // devices run at different sample rates (e.g. 48 kHz built-in mic + 44.1 kHz headphones) because mainMixerNode's
-        // implicit connection to outputNode stays at the output device's rate. Match mixer->output to the input rate.
-        if vp, let outFmt = matchedVoiceOutputFormat(inputRate: inFormat.sampleRate, outputFormat: engine.outputNode.inputFormat(forBus: 0)) {
-            try engine.link(engine.mainMixerNode, to: engine.outputNode, format: outFmt)
-        }
-        let conv = AVAudioConverter(from: inFormat, to: micFormat), lconv = isLive ? AVAudioConverter(from: inFormat, to: live.fmt) : nil
-        // the mic's first channel: on pinDevices' aggregate the output device's own inputs (a headset's mic) come first
-        let ch = micTail > 0 && inFormat.channelCount > micTail ? inFormat.channelCount - micTail : 0
-        if inFormat.channelCount > 1 { conv?.channelMap = [NSNumber(value: ch)]; lconv?.channelMap = [NSNumber(value: ch)] }
-        input.removeTap(onBus: 0)
-        final class MeterThrottle: @unchecked Sendable {
-            private let lock = NSLock()
-            private var lastYou: TimeInterval = 0
-            private var lastChief: TimeInterval = 0
-            private var chiefZeroed = true
-            func shouldEmitYou(now: TimeInterval) -> Bool {
-                lock.lock(); defer { lock.unlock() }
-                guard now - lastYou >= 0.04 else { return false }
-                lastYou = now
-                return true
-            }
-            func shouldEmitChief(now: TimeInterval, active: Bool) -> Bool {
-                lock.lock(); defer { lock.unlock() }
-                if !active && chiefZeroed { return false }
-                guard now - lastChief >= 0.04 else { return false }
-                lastChief = now
-                if active { chiefZeroed = false }
-                return true
-            }
-            func markChiefZeroed() {
-                lock.lock(); chiefZeroed = true; lock.unlock()
-            }
-        }
-        let throttle = MeterThrottle()
-        try input.tap(onBus: 0, bufferSize: 1024, format: inFormat) { [weak self] b, _ in
-            guard let self else { return }
-            self.lock.lock(); let r = self.request, off = self.micOff, out = self.voiceOut; self.lock.unlock()
-            // GPT-Live: the mic goes to it, not to Apple's recognizer. Muted, it gets silence instead (zeros, never your audio), so its
-            // turn detection ends the turn you muted in, and that turn's transcript and hand-off land while muted and are dropped.
-            // Without echo cancellation it gets silence while it speaks too, or it would answer its own voice from the speakers
-            // (`speaking` outlasts its audio by 0.8 s, which covers the output's latency and the room).
-            if let lconv { convert(b, lconv, self.live.fmt).map { self.live.mic($0, silent: off || echoes && out) } }
-            guard !off, let conv, let m = convert(b, conv, self.micFormat) else { return }  // muted: nothing for Apple's recognizer or the meter
-            r?.append(m)
-            guard throttle.shouldEmitYou(now: ProcessInfo.processInfo.systemUptime) else { return }  // ~25Hz UI meter cadence (cuts ~46Hz main-thread spam)
-            let l = level(m)
-            DispatchQueue.main.async { self.meter.you = Array(self.meter.you.dropFirst()) + [l]; self.pushVoiceFX() }
-        }
-        inputTapped = true
-        try engine.mainMixerNode.tap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] b, _ in
-            guard let self else { return }
-            self.lock.lock(); let out = self.voiceOut; self.lock.unlock()
-            guard throttle.shouldEmitChief(now: ProcessInfo.processInfo.systemUptime, active: out) else { return }
-            if !out {
-                DispatchQueue.main.async {
-                    var next = Array(self.meter.chief.dropFirst()) + [0]
-                    if next.allSatisfy({ $0 == 0 }) { throttle.markChiefZeroed(); next = [Float](repeating: 0, count: next.count) }
-                    self.meter.chief = next
-                    self.pushVoiceFX()
-                }
-                return
-            }
-            let l = level(b)
-            DispatchQueue.main.async { self.meter.chief = Array(self.meter.chief.dropFirst()) + [self.speaking > 0 ? l : 0]; self.pushVoiceFX() }
-        }
-        mixerTapped = true
-        engine.prepare()
-        try engine.start()
-    }
-
-    /// A fresh recognition request: after each of your turns, after Chief speaks (its echo is in the old one), after an error.
-    func listen() {
-        guard !isLive, !micMuted else { return }  // muted: unmuting listens again
-        task?.cancel()
-        let r = SFSpeechAudioBufferRecognitionRequest()
-        r.shouldReportPartialResults = true
-        if rec?.supportsOnDeviceRecognition == true { r.requiresOnDeviceRecognition = true }
-        lock.lock(); request = r; lock.unlock()
-        heard = ""
-        task = rec?.recognitionTask(with: r) { [weak self] res, err in DispatchQueue.main.async {
-            guard let self, self.on, self.request === r else { return }
-            if let res { self.partial(res.bestTranscription.formattedString) }
-            guard err != nil || res?.isFinal == true else { return }
-            if !self.heard.isEmpty { self.turn() }
-            else { DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { if self.on && self.request === r { self.listen() } } }  // e.g. no speech yet
-        }}
-    }
-
-    func partial(_ t: String) {
-        if speaking > 0 {  // Chief is talking: its echo, or you cutting in
-            guard vp && bargeIn && (isBargeIn(t, lastSpoken) || voiceCommand(t) != nil) else { return }
-            hush()
-        }
-        heard = t
-        endTurn?.cancel()
-        if pttOn && holding { return }  // push to talk: release ends your turn, not a mid-sentence pause
-        let w = DispatchWorkItem { [weak self] in self?.turn() }
-        endTurn = w
-        DispatchQueue.main.asyncAfter(deadline: .now() + pause, execute: w)  // ponytail: silence ends your turn; a turn-taking model if it cuts you off
-    }
-
-    func turn() {
-        endTurn?.cancel()
-        let t = heard.trimmingCharacters(in: .whitespacesAndNewlines)
-        if pttOn && !holding { heard = "" } else { listen() }  // push to talk on release: setMicMuted(true) follows, don't start a doomed recognizer
-        guard !t.isEmpty, let c = core else { return }
-        if let cmd = voiceCommand(t) { return run(cmd) }  // "stop" cuts Chief off; it isn't a newer message
-        c.newerMessage()  // a newer message (Core.carryOn), even one dwim answers itself
-        lastHeard = t
-        caption = ""
-        if c.files.isEmpty && c.refused.isEmpty && c.reading == 0 && dwimCandidate(t) { return c.dwim(t, source: "voice") { note in c.spoken(t, note: note) } }  // files go to Chief
-        c.spoken(t)
-    }
-    /// The instant card (dwim.py stage): a table, timeline, diff or lifecycle drawn from the snapshot while Chief thinks. It only
-    /// replaces the held card or skeleton: anything drawn since it was asked for (Chief's own) wins.
-    func instant(_ heard: String) {
-        guard on, let c = core, !c.pucks.isEmpty else { return }
-        let seq = drawSeq, t0 = Date(), mark = turnMark
-        let body = (try? JSONSerialization.data(withJSONObject: ["text": heard, "focus": c.focusName ?? "", "pucks": dwimPucks(dwimScopedPucks(c.pucks, c.scope()))])).map { String(decoding: $0, as: UTF8.self) } ?? "{}"
-        var out = ""
-        ssh("\(py)/dwim.py stage", stdin: body, onLine: { out += $0 }, onExit: { [weak self] _ in
-            guard let self, self.on, seq == self.drawSeq, mark.turn == self.turnNo, !self.shown, !self.chiefDrew,  // this turn's, nothing drawn yet
-                  let o = try? JSONSerialization.jsonObject(with: Data(out.utf8)) as? [String: Any], o["kind"] is String else { return }
-            self.shown = true; self.instantUp = true; self.put("stage.spec", [o], by: "dwim", mark: mark, extra: ["req_secs": (Date().timeIntervalSince(t0) * 1000).rounded() / 1000])
-            NSLog("dwim: stage %@ in %d ms (dwim.py %@ ms)", o["kind"] as? String ?? "", Int(Date().timeIntervalSince(t0) * 1000), "\(o["ms"] ?? "?")")
-        })
-    }
-
-    func run(_ cmd: VoiceCmd) {
-        switch cmd {
-        case .bye: if core?.run == nil { core?.queue.removeAll { $0.spoken } }; stopAll()  // a turn still waiting on its file doesn't go
-        case .undo: if let t = core?.latestUndoableToast { core?.undoToast(t.id) } else { core?.spoken("undo") }  // nothing of ours to undo: Chief's
-        case .stop, .cancel: core?.cancelPlans()  // a plan may be pending while Chief has a different turn running
-            if voiceStopsPending(cmd, chiefRunning: core?.run != nil, pending: core?.toasts.contains(where: { $0.pending }) == true),
-               let pending = core?.toasts.last(where: { $0.pending }) { return core!.undoToast(pending.id) }
-            hush(); if core?.run == nil { core?.queue.removeAll { $0.spoken } }; core?.stop()  // the answer, or a turn waiting on its file; never what was said during the answer
-            turnsGone()
-        case .captions(let b): captions = b
-        case .reset: hush(); core?.clear()
-        case .back: js("stage.back", [])  // the stage's card history, in the page (#208)
-        case .forward: js("stage.forward", [])
-        }
-    }
-
-    // Core's turn, from start to finish
-
-    func began(_ r: Run) {
-        said = 0; chiefDrew = false; shown = false; instantUp = false; idleStage = false; boardUp = false; muted = false; ending = false; endStream(); stageOptions = []
-        waitWord = waitWords.randomElement()!
-        Voice.turnSeq += 1; turnNo = Voice.turnSeq; turnAt = Date(); turnDraws = 0  // per process: each session's Voice shares the trail's `run`
-        sweepCalls()
-        guard on else { return }
-        startStatus(r)
-        put("stage.hold", [byline(r, now: Date(), lead: true)], by: "app")  // dissolve into the thinking field (or skeleton with motion off)
-        statusUp = true
-        pushVoiceFX(force: true, thinking: true)
-        if r.spoken { instant(r.question) }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
-            guard let self, self.core?.run === r, self.said == 0, self.speaking == 0 else { return }
-            self.say(self.waitWord, filler: true)
-        }
-    }
-    /// What the turn is doing (its newest step, its plan), on the strip under the held card, the skeleton or the instant card,
-    /// until Chief draws or speaks, or a quiet-time line takes the strip over. Only for a turn began() saw. Not a draw for the trail.
-    func status(_ s: String) {
-        guard on, turnAt != nil, !chiefDrew, said == 0, speaking == 0, lines.isEmpty, statusShown.isEmpty, core?.run != nil else { return }
-        statusSeq += 1; quietSince = Date()  // a quiet-time line on its way doesn't land over this newer one, nor is one re-asked: it's fresh
-        statusUp = true; js("stage.status", [s])
-    }
-    /// The status line's clock for a turn: from its start, or from voice mode starting partway through it. One clock at a time.
-    func startStatus(_ r: Run) {
-        clearStatus(); statusShown = []; tickGen += 1
-        statusTick(r, tickGen)
-    }
-    /// Every 2 s of a turn: after `statusQuiet` seconds with nothing said, a fresh line on the stage's strip. Never spoken.
-    func statusTick(_ r: Run, _ g: Int) {
-        guard on, g == tickGen else { return }
-        guard core?.run === r, !r.stopping else { if core?.run == nil || r.stopping { clearStatus() }; return }  // cleared, switched away or stopped: no stale line
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.statusTick(r, g) }
-        if screenStreaming(r) { return clearStatus() }  // its [screen] detail is streaming: the reply
-        // still saying something; the wait word alone doesn't count, so the first line isn't pushed back by it
-        if lines.contains(where: { $0 != waitWord }) || (lines.isEmpty && speaking > 0) { quietSince = Date(); return }
-        guard !statusAsking, Date().timeIntervalSince(quietSince) >= statusQuiet else { return }
-        askStatus(r)
-    }
-    /// A line from Chief's activity (the newest step's title on failure or a repeat), in place on the strip.
-    func askStatus(_ r: Run) {
-        statusAsking = true
-        let shown = statusShown, seq = statusSeq, activity = statusActivity(r)
-        let done = { [weak self] (raw: String?) in
-            guard let self else { return }
-            self.statusAsking = false
-            guard self.on, seq == self.statusSeq, self.core?.run === r, !r.stopping, !screenStreaming(r) else { return }  // it spoke, or the turn ended or stopped, meanwhile
-            self.quietSince = Date()  // the next after another quiet stretch, a line or not
-            guard let line = raw.flatMap({ statusLine($0, shown: shown) }) ?? statusFallback(r, shown: shown) else { return }
-            self.statusShown.append(line); self.statusUp = true
-            self.js("stage.status", [line])
-        }
-        if activity.isEmpty { return done(nil) }
-        statusSpec(r.spoken ? String(r.question.prefix(300)) : "", activity, shown: shown, core: core, done: done)  // what was said, never a typed paste
-    }
-    /// Something was said, or the turn or voice mode ended: the strip goes, and the quiet clock starts again.
-    func clearStatus() {
-        statusSeq += 1; quietSince = Date()
-        guard statusUp else { return }
-        statusUp = false; js("stage.status", [""])
-    }
-    func live(_ r: Run) {
-        guard on else { return }
-        let st = staged(r.live), p = spokenSoFar(st.text)  // the gist only: a [screen] part is shown as it streams, never said
-        if let h = st.stage { stage(h, lead: st.text) } else if let o = st.stageOpen { stageEarly(o, lead: st.text) }
-        let (ss, to) = sentences(p, from: said)
-        said = to
-        if !ss.isEmpty || st.screen != nil { clearStatus() }  // the reply is here, said or (after you cut in) not, or its [screen] detail
-        ss.forEach { say(forEar($0)) }  // per sentence, so `said` stays an offset into text that only grows
-        guard st.stage == nil, st.stageOpen == nil, !chiefDrew || streamed else { return }
-        // the [screen] text as it's written, under the gist; before it (or with none), the gist's whole sentences as the lead.
-        // The instant card (or a card you picked) stays until Chief's own detail comes: the gist alone says no more than it.
-        let md = st.screen.map(streamable) ?? "", lead = st.screen != nil ? st.text : sentences(shownSoFar(st.text), from: 0).said.joined(separator: " ")
-        if !md.isEmpty || (!lead.isEmpty && !instantUp) { stream(lead, md) }
-    }
-    /// A ```stage block still being written (#208): JSON is drawn as soon as it parses as a chart or a card, plain notes stream
-    /// as markdown, and HTML waits for its fence to close (a half page could show anything).
-    func stageEarly(_ o: String, lead: String) {
-        guard !chiefDrew || streamed, o.range(of: #"^[._:-]?[A-Za-z][A-Za-z0-9_-]*$"#, options: .regularExpression) == nil else { return }  // just its label ("json") so far
-        if let j = stageJSON(o) {
-            if let d = try? JSONSerialization.jsonObject(with: Data(j.utf8)) as? [String: Any], isStageChart(d) || stageCard(o) != nil { stage(o, lead: lead) }
-        } else if stageHTML(o) == nil, !streamable(o).isEmpty { stream(lead, streamable(o)) }
-    }
-    /// The [screen] text to the stage as it's written (#208), under the gist as its lead. The first part goes at once and takes
-    /// the stage (the instant card doesn't land on it); later ones are sent at most every `streamEvery` seconds, the newest only.
-    func stream(_ gist: String, _ md: String) {
-        streamNext = ["lead": plain(splitOptions(gist).0), "md": md, "live": true]; streamLast = streamNext
-        let first = !streamed
-        if first { took(); streamed = true }
-        guard !streamDue else { return }
-        streamDue = true
-        let g = streamGen
-        DispatchQueue.main.asyncAfter(deadline: .now() + (first ? 0 : streamEvery)) { [weak self] in
-            guard let self, g == self.streamGen else { return }  // its stream ended meanwhile
-            self.streamDue = false
-            guard self.on, self.streamed, let o = self.streamNext else { return }
-            self.streamNext = nil
-            if first { self.put("stage.text", [o], by: "chief", extra: ["live": true]) } else { self.js("stage.text", [o]) }  // the trail: its first part only
-        }
-    }
-    /// The stream is over (its turn ended, failed or a new one began): a send still on its way doesn't land.
-    func endStream() { streamed = false; streamNext = nil; streamLast = nil; streamDue = false; streamGen += 1 }
-    /// The text block was replaced by a later one (Codex's progress note): a stream ends where it got to, caret gone, and the
-    /// turn's own reply draws the stage again, as if the replaced block had drawn nothing.
-    func textReset() {
-        if streamed, var o = streamLast { o["live"] = false; js("stage.text", [o]) }
-        endStream(); chiefDrew = false  // what the replaced block drew doesn't stop the reply drawing its own
-    }
-    /// The turn's end: say the rest of the gist (the reply before any [screen] line), and show the detail.
-    /// With only detail, a short pointer is said, so voice mode never goes silent.
-    func finished(_ st: Staged, _ gist: String, detail: String? = nil) {
-        defer { chiefDrew = false; instantUp = false; turnAt = nil }  // watch/checkIn turns skip began(); clear so the next turn can draw
-        guard on else { return }
-        defer {  // after whichever card this turn ends on: the reply's options as buttons under it (#208)
-            stageOptions = st.parts.options
-            js("stage.options", [stageOptions])  // [] too: no earlier row can outlive this turn
-            pushVoiceFX(force: true, thinking: false)
-        }
-        clearStatus()
-        if let h = st.stage { stage(h, lead: gist) } else if let o = st.stageOpen { stage(o, lead: gist) }  // a block never closed: drawn as it stands
-        let spoken = gist.isEmpty && detail != nil ? "It's on your screen." : gist, p = spokenSoFar(spoken) + "\n"  // as live() counted `said`
-        sentences(p, from: min(said, p.count)).said.forEach { say(forEar($0)) }
-        said = 0
-        liveReplyDone()
-        if st.end && isLive {  // its goodbye was only just handed over: stop once it has said it (or soon, if it never does)
-            ending = true
-            DispatchQueue.main.asyncAfter(deadline: .now() + 20) { [weak self] in if let self, self.on, self.ending { self.stopAll() } }
-        } else if st.end { ending = true; if speaking == 0 && lines.isEmpty { stopAll() } }
-        let wasStreaming = streamed
-        endStream()
-        guard !chiefDrew || wasStreaming else { return }
-        if let detail { took(); put("stage.text", [["lead": plain(gist), "md": detail]], by: "chief") }  // a stream ends on the whole text, its caret gone
-        else if instantUp { return }  // the instant card (or one you picked) stays: the gist alone says no more
-        else { took(); put("stage.text", [["lead": plain(spoken), "md": ""]], by: "chief") }  // no [screen] part: the gist is the card, no second request
-    }
-    /// Present Chief's morning brief or end-of-day handoff on the voice stage and speak its spoken summary (when voice is on).
-    func presentBrief(title: String, markdown: String, spoken: String) {
-        guard on, !holdsFloor, core?.run == nil else { return }
-        let md = markdown.trimmingCharacters(in: .whitespacesAndNewlines)
-        let sp = spoken.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !md.isEmpty || !sp.isEmpty else { return }
-        defer { chiefDrew = false }  // watch/checkIn turns skip began(); clear so the next turn can draw
-        endStream()
-        took()
-        put("stage.text", [["lead": plain(title), "md": md]], by: "chief")
-        stageOptions = []
-        js("stage.options", [[]])
-        pushVoiceFX(force: true, thinking: false)
-        // Live backends (GPT-Live / Gemini Live) can only speak inside an active user-initiated readCall, never unsolicited.
-        if !isLive, !sp.isEmpty {
-            sentences(sp + "\n", from: 0).said.forEach { say(forEar($0)) }
-        }
-    }
-    /// Chief's own drawing (a ```stage block, the [screen] text or the gist) takes the stage: the instant card, even on its way, doesn't land.
-    func took() { chiefDrew = true; shown = true; instantUp = false; idleStage = false; boardUp = false; drawSeq += 1; clearStatus() }  // Chief's own drawing (a watch turn's too) is the reply: the strip goes, and the board
-    /// The turn was stopped or failed: back to listening, saying why (unless you said stop).
-    func failed(_ text: String) {
-        chiefDrew = false; endStream()
-        defer { turnAt = nil }
-        guard on else { return }
-        clearStatus()
-        said = 0
-        wait("Listening", plain(text))
-        pushVoiceFX(force: true, thinking: false)
-        say(forEar(text))
-        liveReplyDone()
-    }
-    /// Chief's own ```stage block: a chart or a catalog card drawn natively, HTML as is, plain notes as markdown (#208: no second
-    /// request), and JSON that doesn't parse as what can be read of it. It outranks the [screen] text and the instant card.
-    func stage(_ h: String, lead: String = "") {
-        guard !chiefDrew || streamed else { return }  // a block that closes after the [screen] text began still outranks it
-        endStream(); took()
-        let c = stageCall(h, lead: lead); put(c.f, [c.arg], by: c.by)
-    }
-
-    // speech
-
-    /// Voice mode has the floor: Chief saying something (queued lines count before they play) or you mid-sentence; Core.carryOn waits.
-    /// GPT-Live's `heard` waits for a hand-off that may never come (a cough, a transcript trailing it): 10 s quiet, it stops holding.
-    var holdsFloor: Bool {
-        on && (speaking > 0 || !lines.isEmpty || awaiting != nil || !liveBuf.isEmpty || (!heard.isEmpty && (!isLive || Date().timeIntervalSince(lastIn) < 10)))
-    }
-    /// One line to the player: the voice's own audio if there is one, else Apple's.
-    /// A filler line (the wait word) is dropped rather than said in Apple's voice when the chosen voice can't make it: one voice per turn.
-    func say(_ text: String, filler: Bool = false) {
-        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard on, !muted, !t.isEmpty, t.rangeOfCharacter(from: .alphanumerics) != nil else { return }
-        lastSpoken = String((lastSpoken + " " + t).suffix(600))
-        if !filler { clearStatus() }  // the reply (or anything said) takes over from the status line; the wait word doesn't
-        if isLive {  // GPT-Live and Gemini Live acknowledge by themselves (no filler); without a hand-off (a typed message) they can't speak, and Apple's voice doesn't stand in
-            guard !filler, let id = readCall else { return }
-            liveDrop = false
-            if live.api.holdsCalls { queueRead(id, [t]) } else { liveBuf.append(t) }
-            return DispatchQueue.main.async { self.flushLive() }  // the lines of one burst (a finished reply) go as one
-        }
-        lines.append(t)
-        if lines.count == 1 { caption = t }
-        let g = gen
-        guard Speech.shared.kind != "apple" else { return apple(t, g) }
-        Speech.shared.q.async { [weak self] in  // serial: lines play in order
-            guard let self, self.gen == g else { return }
-            let b = Speech.shared.pcm(t)
-            if self.voiceConv?.inputFormat != b?.format { self.voiceConv = b.flatMap { AVAudioConverter(from: $0.format, to: self.speechFormat) } }
-            guard let b, let out = self.voiceConv.flatMap({ convert(b, $0, self.speechFormat, whole: true) }) else {
-                let why = b == nil ? Speech.shared.status : "Couldn't convert the voice's audio"
-                return DispatchQueue.main.async { self.fellBack(why); filler ? self.play(nil, end: true, g) : self.apple(t, g) }
-            }
-            DispatchQueue.main.async { self.fallback = "" }
-            self.play(out, end: false, g); self.play(nil, end: true, g)
-        }
-    }
-    /// The chosen voice couldn't say a line, so Apple's says it: why, under the stage while it speaks, and once per reason in the chat (not every line).
-    func fellBack(_ why: String) {
-        let name = Speech.kinds.first { $0.0 == Speech.shared.kind }?.1 ?? "The chosen voice"
-        fallback = why.isEmpty ? "\(name) failed" : why
-        guard fallback != toldFallback else { return }
-        toldFallback = fallback
-        core?.msgs.append(Msg(.note, "Speaking in Apple's voice instead of \(name): \(fallback). Settings → Chat & voice → Test checks it."))
-    }
-    func apple(_ t: String, _ g: Int) {
-        let u = AVSpeechUtterance(string: t)
-        u.voice = Voice.best
-        var over = false
-        synth.write(u) { [weak self] buf in
-            guard let self, let b = buf as? AVAudioPCMBuffer, !over else { return }
-            if b.frameLength == 0 { over = true; return self.play(nil, end: true, g) }  // the utterance is over (macOS 26 sends this twice: a second end would drop the next line's caption)
-            if self.synthConv?.inputFormat != b.format { self.synthConv = AVAudioConverter(from: b.format, to: self.speechFormat) }
-            self.synthConv.flatMap { convert(b, $0, self.speechFormat) }.map { self.play($0, end: false, g) }
-        }
-    }
-    /// end: a silent frame marks the line's end in the player. Always touches AVAudioEngine/player on the main thread.
-    func play(_ buf: AVAudioPCMBuffer?, end: Bool, _ g: Int) {
-        let work = {
-            guard self.gen == g, self.on, self.engine.attachedNodes.contains(self.player) else { return }
-            var out = buf
-            if end { out = AVAudioPCMBuffer(pcmFormat: self.speechFormat, frameCapacity: 1); out?.frameLength = 1 }
-            guard let out else { return }
-            self.speaking += 1
-            self.player.scheduleBuffer(out, completionCallbackType: .dataPlayedBack) { _ in DispatchQueue.main.async {
-                guard self.gen == g else { return }
-                self.speaking = max(0, self.speaking - 1)
-                if end { if !self.lines.isEmpty { self.lines.removeFirst() }; self.caption = self.lines.first ?? self.caption }
-                if self.speaking == 0 && self.lines.isEmpty && self.on { self.ending ? self.stopAll() : self.listen() }  // Chief's echo is in that request
-            }}
-            if !self.player.isPlaying && self.engine.isRunning { try? self.player.start() }  // play() raises on a stopped engine
-        }
-        if Thread.isMainThread { work() } else { DispatchQueue.main.async(execute: work) }
-    }
-    /// Stop talking (you cut in, or said stop); the turn itself goes on.
-    func hush() {
-        gen += 1; muted = true
-        if isLive { liveDrop = true; dropReads() }
-        synth.stopSpeaking(at: .immediate)
-        player.stop()
-        speaking = 0; lines = []
-    }
-
-    // GPT-Live and Gemini Live
-
-    func openLive() {
-        toldLive = []; newCaption = true; quietFor = 0; forgetCalls(); lastResume = .distantPast
-        let api = live.api
-        if api.kind == "live", let known = cachedOpenAIKey() { return finishOpenLive(known) }
-        let g = startGen
-        wait("Connecting", "Starting a \(api.name) session…")
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let key = api.key()  // may wait on the login shell
-            DispatchQueue.main.async {
-                guard let self, self.on, self.isLive, self.startGen == g else { return }
-                self.finishOpenLive(key)
-            }
-        }
-    }
-    private func finishOpenLive(_ key: String?) {
-        let api = live.api
-        guard let key else { return liveFailed("needs the \(api.keyName) key: Settings → Chat & voice → \(api.keyName) key, or export \(api.env.name) and relaunch") }
-        wait("Connecting", "Starting a \(api.name) session…")
-        live.open(key) { [weak self] e in self?.onLive(e) }
-    }
-    func onLive(_ e: LiveEvent) {
-        guard on, isLive else { return }
-        switch e {
-        case .started: if !liveUp { liveUp = true; listening() }  // a resumed connection is the same conversation
-        case .heard where micMuted: break  // still transcribing what it got before the mute: not your turn any more
-        case .heard(let d): heard = heard.isEmpty ? String(d.drop { $0.isWhitespace }) : heard + d; lastIn = Date()
-        case .said(let d):
-            if let c = awaiting { liveSaid += d; if c.isEmpty || cueHeard(c, liveSaid) { awaiting = nil; flushLive(); moveIfIdle() } }  // its transcript can trail the turn's end
-            guard !liveDrop else { return }
-            if newCaption { caption = ""; newCaption = false }
-            caption = String(liveCaption(caption.isEmpty ? String(d.drop { $0.isWhitespace }) : caption + d).suffix(240))
-        case .audio(let d): liveAudio(d)
-        case .delegated(let id): handOffSoon(id)
-        case .asked(let id, _): asking.insert(id); handOffSoon(id)  // open from now: a move waits for it
-        case .cancelled(let id):  // Google closed it: nothing more goes to it, and what you said for it isn't your next turn's
-            if asking.remove(id) != nil, asking.isEmpty { heard = "" }  // a twin call for the same words still takes them
-            calls.remove(id); reads.removeAll { $0.call == id }
-            if awaiting != nil, awaitCall == id { awaiting = nil; flushLive() }  // it won't say the batch it was waiting to begin
-            moveIfIdle()
-        case .interrupted: if speaking > 0 { player.stop(); liveAudioSeq += 1; speaking = 0; newCaption = true }  // you cut in: what's queued isn't played
-        case .turnDone: liveTurnDone()
-        case .goAway:
-            liveMoving = true; moveIfIdle()
-        case .failed(let code, let m):
-            liveLog.error("\(self.live.api.name, privacy: .public): \(code, privacy: .public) \(m, privacy: .public)")
-            guard liveUp else { return liveFailed("refused the session: \(m)") }  // e.g. a voice it doesn't have
-            if toldLive.insert(code).inserted { core?.msgs.append(Msg(.note, "\(live.api.name): \(m)")) }
-        case .closed(let why):
-            // Gemini Live: told it would end, or dropped (a network blip, a server restart): the same conversation on a new connection,
-            // unless that's what just closed. ponytail: calls die with their connection: what Chief still has to say stays on the stage, unsaid
-            if live.resumable && Date().timeIntervalSince(lastResume) > 60 {  // twice in a minute (a new one that never came up too): not a blip, say why
-                if !calls.isEmpty { core?.msgs.append(Msg(.note, "\(live.api.name) reconnected. Answers to what you asked before show here but aren't read aloud.")) }
-                forgetCalls(); liveTurnDone()  // what it was saying plays out; then you're heard again
-                lastResume = Date()
-                return live.resume()
-            }
-            liveFailed(why == "close_requested" ? "closed the session" : why == "expired" ? "ended the session (it ran out of time)" : why)
-        case .resumable: if calls.isEmpty && asking.isEmpty && awaiting == nil { handleFresh = true; moveIfIdle() }  // not one that came in behind a reading it hasn't begun
-        case .other: break
-        }
-    }
-    /// Its transcript of your turn can trail the hand-off a little (Gemini Live's call can come first: it waits up to 1.2 s for your words).
-    /// A call that came with your words already heard (`took`: heardTakes then) whose words another call took is its twin: it closes
-    /// (waiting on, it would take the start of your next sentence).
-    private func handOffSoon(_ id: String, tries: Int = 1, since: (gen: Int, mutes: Int, muted: Bool, took: Int?)? = nil) {
-        // as it was when the call came: a mute since then makes it the muted turn's
-        let s = since ?? (startGen, mutes, micMuted, heard.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : heardTakes)
-        DispatchQueue.main.asyncAfter(deadline: .now() + handOffDelay) { [weak self] in
-            guard let self, self.startGen == s.gen else { return }
-            if let w = s.took, self.heardTakes != w, self.asking.contains(id) { return self.endCall(id) }
-            if tries < 3, self.heard.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, self.asking.contains(id) {
-                return self.handOffSoon(id, tries: tries + 1, since: s)
-            }
-            self.handOff(id, dropped: s.muted || self.mutes != s.mutes)
-        }
-    }
-    /// The voice handed your turn off: Chief gets it (or voice mode does, for a command), and Chief's answer is read under this hand-off.
-    /// A hand-off while muted, or one that came while muted or before a mute (`dropped`), is the muted turn's: it changes nothing,
-    /// so what you've said since unmuting stays for your next turn's hand-off. Only what you said goes to Chief, never the words
-    /// Gemini Live put in its call (they can echo what it read out). A call that won't get Chief's answer is closed with nothing said;
-    /// one Google closed (or that went with its connection) meanwhile is left alone.
-    func handOff(_ id: String, dropped: Bool = false) {
-        guard on, isLive, let c = core else { return }
-        let holds = live.api.holdsCalls
-        guard !holds || asking.contains(id) else { return }
-        guard !micMuted, !dropped else { return endCall(id) }
-        let t = heard.trimmingCharacters(in: .whitespacesAndNewlines)
-        heard = ""; heardTakes += 1; delegation = id; liveDrop = false
-        guard !t.isEmpty else { return endCall(id) }
-        // Gemini Live: "undo" with nothing of ours to undo is Chief's, read under this call (GPT-Live's run(.undo) asks Chief itself)
-        let cmd = voiceCommand(t)
-        if let cmd, cmd != .undo || c.latestUndoableToast != nil || !holds { endCall(id); return run(cmd) }
-        if c.run != nil, cmd == nil {  // a new request mid-answer: the rest of the old one goes unsaid (spoken() queues the new one), and its call closes ("undo" waits its turn, as GPT-Live's does)
-            muted = true
-            if holds { dropReads() } else { liveBuf = [] }
-            if let old = c.run?.handOff { endCall(old) }
-        } else if holds, cmd == nil, !reads.isEmpty { dropReads() }  // a finished answer's lines still waiting go unsaid too (GPT-Live's go under the new hand-off)
-        if holds { asking.remove(id); calls.insert(id) }
-        lastHeard = t
-        c.spoken(t, call: holds ? id : nil)
-    }
-    /// The hand-off Chief's lines go out under now: GPT-Live's latest; Gemini Live's, the running turn's own call while it's open.
-    var readCall: String? {
-        guard live.api.holdsCalls else { return delegation }
-        return core?.run?.handOff.flatMap { calls.contains($0) ? $0 : nil }
-    }
-    /// Gemini Live: a line (or a reply's end) to read under `id`, after everything before it.
-    private func queueRead(_ id: String, _ lines: [String], over: Bool = false) {
-        if let r = reads.last, r.call == id, !r.over {
-            reads[reads.count - 1].lines += lines
-            reads[reads.count - 1].over = over
-        } else { reads.append((id, lines, over)) }
-    }
-    /// Nothing still waiting is read (as GPT-Live drops its lines mid-answer): Gemini Live's replies that are over close their calls;
-    /// a running one's closes at its end.
-    private func dropReads() {
-        let done = reads.filter(\.over).map(\.call)
-        liveBuf = []; awaiting = nil; reads = []
-        done.forEach { endCall($0) }
-    }
-    /// Gemini Live: closes a call nothing more will answer (it said nothing back). `move`: a connection that's ending may go now.
-    func endCall(_ id: String, move: Bool = true) {
-        guard let done = live.api.done, calls.remove(id) != nil || asking.remove(id) != nil else { return }
-        live.send(done(id))
-        if move { moveIfIdle() }
-    }
-    /// Clear or a project switch: a call still waiting for your words isn't the new conversation's (it closes), nor are the words.
-    /// GPT-Live and Gemini Live only: Apple's speech keeps its half-heard turn, as before.
-    func dropPending() { guard isLive else { return }; asking.forEach { endCall($0, move: false) }; heard = "" }
-    /// Turns went without an answer (Clear, a project switch, "stop"): their calls close now, and a move that waited on them can go.
-    /// A cleared turn's lines still waiting are its last: they close its call.
-    func turnsGone() {
-        reads.indices.forEach { reads[$0].over = true }  // they're all the gone turns' ("stop" dropped them already)
-        sweepCalls(); moveIfIdle()
-    }
-    /// Gemini Live: calls whose turn is gone (cleared from the queue, or its run ended without a reply) are closed: nothing will answer them.
-    func sweepCalls() {
-        guard live.api.holdsCalls, let c = core else { return }
-        let alive = Set(c.queue.compactMap(\.call) + reads.map(\.call) + [c.run?.handOff].compactMap { $0 })
-        calls.subtracting(alive).forEach { endCall($0, move: false) }
-    }
-    /// The connection's gone, or voice mode is: its calls go with it, and so does whatever was waiting to be read or handed off.
-    private func forgetCalls() { calls = []; asking = []; reads = []; liveBuf = []; awaiting = nil; liveMoving = false; heard = ""; handleFresh = true }
-    /// The reply is over: Gemini Live's last lines close its call (or, with none left, an empty response does). Only a turn that
-    /// answers a call: core.run is still the run that's ending.
-    func liveReplyDone() {
-        guard isLive, live.api.holdsCalls, let id = readCall else { return }
-        queueRead(id, [], over: true)
-        DispatchQueue.main.async { [weak self] in self?.flushLive() }  // after say()'s own flush of the reply's last lines
-    }
-    /// Hand over the waiting lines, unless it hasn't begun the last ones (then once it has, or after 8 s). Gemini Live: in order,
-    /// each under its own call; a reply that's over closes its call (with its last lines, or with nothing said); lines for a call
-    /// that's closed meanwhile go nowhere.
-    func flushLive() {
-        guard on, isLive, awaiting == nil else { return }
-        guard live.api.holdsCalls else {
-            guard let d = delegation, !liveBuf.isEmpty else { return }
-            defer { liveBuf = [] }
-            return send(liveBuf.joined(separator: " "), under: d, last: false)
-        }
-        while !reads.isEmpty {
-            let r = reads.removeFirst()
-            guard calls.contains(r.call) else { continue }
-            if r.lines.isEmpty { endCall(r.call); continue }  // only a reply's end is queued with no lines
-            return send(r.lines.joined(separator: " "), under: r.call, last: r.over)
-        }
-    }
-    private func send(_ text: String, under d: String, last: Bool) {
-        awaiting = liveCue(text) ?? (live.api.holdsCalls ? "" : nil); awaitCall = d; liveSaid = ""; liveSeq += 1; handleFresh = false  // Gemini Live: numbers only wait for any of its speech (ponytail: the batch before's trailing transcript counts; GPT-Live's don't wait at all)
-        live.send(live.api.read(d, text, last))
-        if last { calls.remove(d) }
-        let n = liveSeq
-        DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self] in if let self, self.liveSeq == n, self.awaiting != nil { self.awaiting = nil; self.flushLive(); self.moveIfIdle() } }
-    }
-    /// Its audio: GPT-Live's streams all the time, silence between turns; Gemini Live's only while it speaks.
-    /// Play from the first loud piece until 0.8 s of quiet or (Gemini Live) the turn's end has played.
-    func liveAudio(_ d: Data) {
-        quietFor = audible(d) ? 0 : quietFor + Double(d.count) / 48000
-        guard !liveDrop, on, engine.attachedNodes.contains(player) else { if speaking > 0 { speaking = 0; newCaption = true }; return }
-        if speaking == 0 {
-            guard quietFor == 0 else { return }
-            speaking = 1
-            let cushion = AVAudioPCMBuffer(pcmFormat: speechFormat, frameCapacity: 2646)!  // 120 ms of silence: room for network jitter
-            cushion.frameLength = 2646
-            player.scheduleBuffer(cushion)
-        }
-        liveAudioSeq += 1
-        if liveOut == nil { liveOut = AVAudioConverter(from: Speech.shared.fmt, to: speechFormat) }  // both speak 24 kHz 16-bit mono
-        if let b = Speech.shared.buffer(d), let c = liveOut, let out = convert(b, c, speechFormat) { player.scheduleBuffer(out) }
-        if !player.isPlaying && engine.isRunning { try? player.start() }
-        if quietFor > 0.8 && !live.api.holdsCalls { quiet() }  // Gemini Live's pauses are inside its turn: its end is turnComplete
-    }
-    private func quiet() {
-        speaking = 0; newCaption = true
-        if ending && awaiting == nil && liveBuf.isEmpty && reads.isEmpty { return stopAll() }  // it has said the goodbye, not just its own "okay"
-        moveIfIdle()
-    }
-    /// Gemini Live's turn is over: speaking ends 0.5 s after what it sent has played (the room's echo, for the mic's gate without
-    /// echo cancellation, as GPT-Live's 0.8 s of quiet covers it), unless more came meanwhile.
-    func liveTurnDone() {
-        guard speaking > 0, engine.attachedNodes.contains(player) else { return moveIfIdle() }
-        let n = liveAudioSeq, mark = AVAudioPCMBuffer(pcmFormat: speechFormat, frameCapacity: 1)!
-        mark.frameLength = 1
-        player.scheduleBuffer(mark, completionCallbackType: .dataPlayedBack) { [weak self] _ in DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-            guard let self, self.on, self.liveAudioSeq == n, self.speaking > 0 else { return }
-            self.quiet()
-        }}
-    }
-    /// Gemini Live said its connection ends soon: move to a new one (the same conversation, by its handle) between turns, with no
-    /// call open and, once something was read, a handle from after it (a session can't resume while a call is open: it would go back
-    /// to before the call), waiting up to handleWait for one; and not while you're talking (up to inPause after your last words).
-    func moveIfIdle() {
-        guard liveMoving else { return }
-        sweepCalls()
-        guard calls.isEmpty, asking.isEmpty, speaking == 0, awaiting == nil, live.resumable else { return }  // its last lines read first (their turn's end moves it)
-        guard handleFresh else {  // only the handle missing: wait a while for one from after the latest reading, then go with the one it has
-            let g = startGen, n = liveSeq
-            return DispatchQueue.main.asyncAfter(deadline: .now() + handleWait) { [weak self] in
-                guard let self, self.startGen == g, self.liveSeq == n, self.liveMoving, !self.handleFresh, self.calls.isEmpty, self.asking.isEmpty else { return }  // a call since: its close waits anew
-                self.handleFresh = true; self.moveIfIdle()
-            }
-        }
-        // you're talking, or its call for what you said hasn't come: not yet (the rest of your turn would go with the old connection).
-        // ponytail: only its transcript tells, so the half-second before your first words can still go; words with no call wait inPause
-        let talking = lastIn.addingTimeInterval(inPause).timeIntervalSinceNow
-        if !heard.isEmpty, talking > 0 {
-            let g = startGen
-            return DispatchQueue.main.asyncAfter(deadline: .now() + talking) { [weak self] in if let self, self.startGen == g { self.moveIfIdle() } }
-        }
-        liveMoving = false
-        live.resume()
-    }
-    /// The voice can't go on: say why and end voice mode (no other voice takes over, so two never talk at once).
-    func liveFailed(_ why: String) {
-        guard on else { return }
-        let n = live.api.name
-        core?.msgs.append(Msg(.note, "Voice mode stopped: \(n) \(why). Settings → Chat & voice → \(n) voice → ▶ checks it."))
-        stopAll()
     }
 
     func toggleMic() { setMicMuted(!micMuted) }
@@ -1175,12 +478,14 @@ final class Voice: NSObject, ObservableObject {
     /// How long the mic keeps listening after you let go, so the last word's recognition lands before the turn goes.
     static let pttTail = 0.35
     private var pttGen = 0
+
     func pttDown() {
         guard on, pttOn, !holding else { return }
         holding = true; pttGen += 1
         if speaking > 0 { hush() }  // holding to talk cuts Chief off, as talking over it would
         setMicMuted(false)
     }
+
     func pttUp() {
         guard holding else { return }
         holding = false
@@ -1191,6 +496,7 @@ final class Voice: NSObject, ObservableObject {
             self.setMicMuted(true)
         }
     }
+
     /// The stage's quick-type bar (#14): a branch name, an MR number or a pasted stack trace goes to Chief as your next turn,
     /// as if said, without leaving voice mode. Commands ("stop", "go back") work typed too.
     func typed(_ text: String) {
@@ -1202,12 +508,13 @@ final class Voice: NSObject, ObservableObject {
         c.spoken(t)
         Diag.event("voice", ["typed": true])
     }
+
     /// Mutes or unmutes the mic, only while voice mode is on (unmuting always works). Muting cuts the tap off first, then drops the
     /// recognition request and the half-heard turn with it, so nothing said while muted is transcribed or sent.
     func setMicMuted(_ m: Bool) {
         guard m != micMuted, on || !m else { return }
         if m && holding { holding = false; pttGen += 1 }
-        lock.lock(); micOff = m; if m { request = nil }; lock.unlock()
+        audioTap.setMicOff(m, clearRequest: m)
         micMuted = m
         live.mute(m)
         Diag.event("voice", ["mic_muted": m])
@@ -1223,6 +530,7 @@ final class Voice: NSObject, ObservableObject {
     /// Never started (or long since stopped): nothing for stopAll to stop. It touches engine.inputNode, which on a Mac that hasn't
     /// granted the microphone asks for it (or, with nobody to answer, blocks): closing a window that never used voice mustn't.
     var idle: Bool { !on && !starting && !ending && !vp && !engine.isRunning }
+
     func stopAll() {
         startGen += 1; starting = false  // and any start still retrying
         holding = false; pttGen += 1
@@ -1232,7 +540,7 @@ final class Voice: NSObject, ObservableObject {
         live.close(); liveUp = false; delegation = nil; liveOut = nil; forgetCalls()
         endTurn?.cancel()
         task?.cancel(); task = nil
-        lock.lock(); request = nil; micOff = false; lock.unlock()
+        audioTap.reset()
         micMuted = false; live.mute(false)
         engine.stop()
         if inputTapped { engine.inputNode.removeTap(onBus: 0); inputTapped = false }
@@ -1256,141 +564,7 @@ func voiceFXPayload(speaking: Bool, thinking: Bool, micMuted: Bool, youLevel: Do
 
 /// Voice mode's claim on the mic, posted to every Greenlight on this Mac as it starts.
 let voiceClaim = Notification.Name("dev.greenlight.voice.claim")
+
 /// Whether this app's voice mode gives way to another's claim: the later start keeps it (the pid breaks a tie), so one shortcut press
 /// that starts two apps leaves exactly one on.
 func voiceYields(mine: (at: Double, pid: Int), theirs: (at: Double, pid: Int)) -> Bool { theirs.pid != mine.pid && (theirs.at, theirs.pid) > (mine.at, mine.pid) }
-
-
-/// Picking a GPT-Live or Gemini Live voice in Settings (or Test) says livePreviewLine in it (Gemini Live's once previewKick asks it to).
-/// One preview at a time: a new pick, Stop, closing Settings, changing the speaking voice or starting voice mode ends the last one.
-/// None while voice mode is on (that would talk over it) or while the Mac is muted. Its engine is output-only: the mic isn't touched.
-final class LivePreview: ObservableObject {
-    static let shared = LivePreview()
-    enum Phase: Equatable { case idle, loading(String), playing(String), played(String), skipped(String), failed(String, String) }
-    @Published private(set) var phase = Phase.idle
-    private(set) var said = "", gen = 0, opened = 0
-    /// Optional loopback endpoint override for offline `--unittest` preview tests.
-    var testEndpoint: (host: String, port: UInt16, tls: Bool)?
-    var testVolume: Float? { engine?.mainMixerNode.outputVolume }  // nil until an engine's up
-    private var live: LiveVoice?, engine: AVAudioEngine?, node: AVAudioPlayerNode?, conv: AVAudioConverter?, feed: Timer?
-    private(set) var scheduled = 0, played = 0
-    private var track = PreviewTrack(), closed = false, api = LiveAPI.openAI
-    private let out = AVAudioFormat(standardFormatWithSampleRate: 22050, channels: 1)!
-    var busy: Bool { if case .loading = phase { return true }; if case .playing = phase { return true }; return false }
-
-    /// What Settings shows under the voice picker.
-    var hint: String? {
-        switch phase {
-        case .idle: return nil
-        case .loading(let v): return "Getting \(v.capitalized)’s voice…"
-        case .playing(let v): return "Playing \(v.capitalized)…"
-        case .played(let v): return "That was \(v.capitalized). Voice mode uses it from its next start."
-        case .skipped(let why): return why
-        case .failed(let v, let why): return "Couldn’t preview \(v.capitalized): \(why)"
-        }
-    }
-
-    /// key is read only once a quick run through the menu settles (each pick would otherwise open a session).
-    func play(_ voice: String, voiceOn: Bool, muted: Bool = outputMuted(), settle: Double = 0.35, api: LiveAPI = .openAI, key: (() -> String?)? = nil) {
-        stop()
-        Speech.shared.tester?.stop()  // an earlier Test line in another voice
-        if voiceOn { return phase = .skipped("\(LivePreview.voiceOnNote), so no preview (it would talk over it). \(voice.capitalized) takes over next time voice mode starts.") }
-        if muted { return phase = .skipped("This Mac’s sound is muted: unmute it, then press ▶ to hear \(voice.capitalized).") }
-        let g = gen
-        phase = .loading(voice); self.api = api
-        let key = key ?? api.key
-        DispatchQueue.main.asyncAfter(deadline: .now() + settle) { [weak self] in
-            guard let self, self.gen == g else { return }
-            DispatchQueue.global(qos: .userInitiated).async { let k = key(); DispatchQueue.main.async { self.begin(voice, k, g) } }  // the key may wait on your shell: never on main
-        }
-    }
-    func stop() {
-        teardown()  // bumps gen: its timers and callbacks are void
-        phase = .idle
-    }
-    /// Voice mode ended: its "voice mode is on" note no longer applies (a muted one still does).
-    func voiceModeEnded() {
-        if case .skipped(let why) = phase, why.hasPrefix(LivePreview.voiceOnNote) { phase = .idle }
-    }
-    /// A key was saved or removed. A new OpenAI key (or removing the Keychain override when OPENAI_API_KEY is set)
-    /// may fix a failure, so ▶ is worth another try, and a preview still starting on the old key is stopped (its refusal
-    /// would land after the save). Removing a key with no fallback fixes nothing.
-    func keyChanged(_ account: String, to v: String, hasFallback: Bool = false) {
-        guard account == "openai" || account == "gemini", !v.isEmpty || hasFallback else { return }
-        switch phase { case .loading: stop(); case .failed: phase = .idle; default: break }
-    }
-    static let voiceOnNote = "Voice mode is on"
-
-    private func begin(_ voice: String, _ key: String?, _ g: Int) {
-        guard g == gen else { return }
-        guard let k = key, !k.isEmpty else { return fail(voice, "it needs the \(api.keyName) key (Set key… above, or export \(api.env.name) and relaunch), or the Keychain didn’t let Greenlight read it") }
-        let e = AVAudioEngine(), n = AVAudioPlayerNode()
-        if !AudioPick.output.uid.isEmpty { e.outputNode.pin(.output) }  // a new engine: with nothing picked it follows the default
-        e.attach(n)
-        if unittest { e.mainMixerNode.outputVolume = 0 }  // --unittest's loopback tone would beep the speakers on every run; the engine still runs, so playback callbacks are still tested
-        do { try e.link(n, to: e.mainMixerNode, format: out); try e.start(); try n.start() } catch { return fail(voice, "the audio output didn’t start (\(error.localizedDescription))") }
-        engine = e; node = n; track = PreviewTrack(); said = ""; scheduled = 0; played = 0; closed = false; opened += 1
-        let l = LiveVoice()
-        l.api = api
-        if let ep = testEndpoint { l.endpoint = ep }
-        live = l
-        l.open(k, voice: voice, preview: true) { [weak self] ev in self?.on(ev, voice, g) }
-        if let kick = api.previewKick { l.send(kick) }  // Gemini Live: once it has answered the setup
-        let tenth = AVAudioFrameCount(l.fmt.sampleRate / 10), silence = AVAudioPCMBuffer(pcmFormat: l.fmt, frameCapacity: tenth)!  // zeroed: 100 ms of quiet
-        silence.frameLength = tenth
-        let t = Timer(timeInterval: 0.1, repeats: true) { _ in l.mic(silence) }
-        RunLoop.main.add(t, forMode: .common)  // and while the voice menu is open
-        feed = t
-        DispatchQueue.main.asyncAfter(deadline: .now() + 12) { [weak self] in
-            if let self, self.gen == g, !self.track.spoke { self.fail(voice, "\(api.name) didn’t speak within 12 s") }
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 20) { [weak self] in if let self, self.gen == g { self.finish(voice) } }  // a lost playback callback, or audio that stopped without the quiet
-    }
-    private func on(_ e: LiveEvent, _ voice: String, _ g: Int) {
-        guard g == gen else { return }
-        switch e {
-        case .said(let d): said += d
-        case .audio(let d): audio(d, voice, g)
-        case .failed(_, let m): if !track.spoke { fail(voice, "\(api.name): \(m)") }  // e.g. "Voice session access denied." for a voice it lacks
-        case .closed(let why): if !track.spoke { fail(voice, "\(api.name) \(why)") } else { closeSession(voice) }
-        case .turnDone: if track.spoke { closeSession(voice) }  // Gemini Live sends no silence after it: its turn's end is the line's
-        default: break
-        }
-    }
-    private func audio(_ d: Data, _ voice: String, _ g: Int) {
-        guard !closed else { return }
-        let (play, done) = track.take(d)
-        if play, let n = node, let b = Speech.shared.buffer(d) {
-            if conv == nil { conv = AVAudioConverter(from: b.format, to: out) }
-            if let c = conv, let o = convert(b, c, out) {
-                if phase == .loading(voice) { phase = .playing(voice) }
-                scheduled += 1
-                n.scheduleBuffer(o, completionCallbackType: .dataPlayedBack) { [weak self] _ in DispatchQueue.main.async {
-                    guard let self, self.gen == g else { return }
-                    self.played += 1
-                    if self.closed && self.played >= self.scheduled { self.finish(voice) }
-                } }
-            }
-        }
-        if done { closeSession(voice) }
-    }
-    /// The line is over: no more audio from it, and the session goes; what's queued still plays out.
-    private func closeSession(_ voice: String) {
-        guard !closed else { return }
-        closed = true
-        feed?.invalidate(); feed = nil
-        live?.close(); live = nil
-        if played >= scheduled { finish(voice) }
-    }
-    private func finish(_ voice: String) { teardown(); phase = .played(voice) }
-    private func fail(_ voice: String, _ why: String) { liveLog.error("\(self.api.name, privacy: .public) preview: \(why, privacy: .public)"); teardown(); phase = .failed(voice, why) }
-    private func teardown() {
-        gen += 1  // its timers and late callbacks are void, so they can't replace how it ended
-        feed?.invalidate(); feed = nil
-        live?.close(); live = nil
-        node?.stop(); engine?.stop(); node = nil; engine = nil; conv = nil
-        closed = true
-    }
-}
-
-
