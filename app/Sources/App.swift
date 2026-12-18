@@ -35,6 +35,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     let glance = Glance()
     var glancePop: NSPopover?
     var glanceClosedOnIconAt = Date.distantPast
+    var checkIn = CheckInTracker()
+    private var lastDeskSig = ""
     var timer: Timer?
     var uitestServer: UITestServer?
     // MARK: Session persistence state (methods in WindowGeometry.swift)
@@ -1901,7 +1903,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             ? appScopedTasks(rawGlanceTasks, scopes: scopes, pucks: allPucks, trees: currentTrees)
             : nil
         lastGlanceScopes = scopes
-        glance.update(pucks: scoped, usage: usage, tasks: scopedTasks, asked: appScopedAskedWorkspaces)
+        let asked = appScopedAskedWorkspaces
+        glance.update(pucks: scoped, usage: usage, tasks: scopedTasks, asked: asked)
+        let desk = greenlight.currentDeskStatus(workingCount: glance.counts.working)
+        glance.update(asked: asked, desk: desk)
     }
     func invalidateScopedSurfaces() {
         pushedBell = ""; pushedDecisions = ""; pushedDecisionsSig = ""
@@ -3640,15 +3645,25 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         if w === window { hideFloaters() }
         return true
     }
+    func emitCheckIn(_ r: CheckInRecord?) {
+        guard let r, !Core.suppressNotifyDiag else { return }
+        Diag.event("checkin", ["via": r.via, "state": r.state, "secs": r.secs, "acted": r.acted])
+    }
+    func noteCheckInAction() { checkIn.noteAction() }
     func applicationDidBecomeActive(_ n: Notification) {
         adjustTickCadence()
         flushDirtyWebs()
         if !unittest { warmTermMetadata() }
+        syncGlance(refreshPucks: false)
+        emitCheckIn(checkIn.begin(via: "app", state: glance.desk.state))
         if chatShown { greenlight.missed = 0 }
         for l in l1s.values where l.chatShown { l.c.missed = 0 }
         if (windowLoaded && window.isVisible) || l1s.values.contains(where: { $0.w.isVisible }) { greenlight.unread = 0; tick(); raiseOrbs() }
     }
-    func applicationDidResignActive(_ n: Notification) { adjustTickCadence() }
+    func applicationDidResignActive(_ n: Notification) {
+        adjustTickCadence()
+        emitCheckIn(checkIn.end(via: "app"))
+    }
     func applicationWillHide(_ n: Notification) {
         mainCenterOpenBeforeHide = isMainCenterOpen
         mainBasementOpenBeforeHide = isMainBasementOpen
@@ -3667,7 +3682,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     func pushDecisionsIfNeeded() {
         let now = Date()
         let hasExpiredApproval = greenlight.msgs.contains { !$0.approvals.isEmpty && $0.decided == nil && ($0.approvalsAt.map { now.timeIntervalSince($0) >= Core.approvalTTL } ?? false) }
-        let dqSig = "\(greenlight.questionsRev):\(greenlight.pucksRev):\(greenlight.approvalsRev):\(greenlight.run != nil):\(greenlight.clearing != 0):\(greenlight.isClaude):\(greenlight.pendingRound?.slot ?? ""):\(host):\(greenlight.chatHost):\(pushedRepos)"
+        let dSig = greenlight.deskStateSig()
+        let dqSig = "\(greenlight.questionsRev):\(greenlight.pucksRev):\(greenlight.approvalsRev):\(greenlight.run != nil):\(greenlight.clearing != 0):\(greenlight.isClaude):\(dSig):\(host):\(greenlight.chatHost):\(pushedRepos)"
         if pushedDecisions.isEmpty || hasExpiredApproval || pushedDecisionsSig != dqSig {
             pushedDecisionsSig = dqSig
             let d = greenlight.decisions(pingsFrom: nil)
@@ -3676,7 +3692,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         }
         for l in l1s.values {
             let lExpired = l.c.msgs.contains { !$0.approvals.isEmpty && $0.decided == nil && ($0.approvalsAt.map { now.timeIntervalSince($0) >= Core.approvalTTL } ?? false) }
-            let lSig = "\(greenlight.questionsRev):\(greenlight.pucksRev):\(l.c.questionsRev):\(l.c.approvalsRev):\(l.c.run != nil):\(l.c.clearing != 0):\(l.c.isClaude):\(greenlight.pendingRound?.slot ?? ""):\(host):\(l.c.chatHost):\(l.pushedRepos)"
+            let lSig = "\(greenlight.questionsRev):\(greenlight.pucksRev):\(l.c.questionsRev):\(l.c.approvalsRev):\(l.c.run != nil):\(l.c.clearing != 0):\(l.c.isClaude):\(dSig):\(host):\(l.c.chatHost):\(l.pushedRepos)"
             if l.pushedDecisions.isEmpty || lExpired || l.pushedDecisionsSig != lSig {
                 l.pushedDecisionsSig = lSig
                 let d = l.c.decisions(pingsFrom: greenlight)
@@ -3732,7 +3748,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         if Date().timeIntervalSince(metricsAt) > 30 { askBridgeMetrics() }
         syncOrbs()
         let scopes = openWindowScopes().map(\.scope)
-        if lastGlanceScopes != scopes { syncGlance() }
+        let deskSig = "\(greenlight.deskStateSig()):\(greenlight.questionsRev):\(greenlight.pucksRev):\(glance.counts.working)"
+        if lastGlanceScopes != scopes || lastDeskSig != deskSig {
+            lastDeskSig = deskSig
+            syncGlance(refreshPucks: lastGlanceScopes != scopes)
+        }
         let bellSig = "\(greenlight.questionsRev):\(greenlight.pucksRev):\(greenlight.inboxOpen):\(host):\(greenlight.chatHost):\(pushedRepos)"
         if pushedBell.isEmpty || pushedBellSig != bellSig {
             pushedBellSig = bellSig
@@ -3778,17 +3798,19 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         if chatWindowLoaded && chatWindow.title != greenlight.name { chatWindow.title = greenlight.name }
         guard let b = item?.button else { return }
         // Touch the status item only on change: any menubar update keeps a full-screen window's title bar pinned down.
-        let working = greenlight.run != nil
+        let chiefRunning = greenlight.run != nil
+        let markState = currentMenuBarMarkState
         let badgeCount = menuBarBadgeCount
-        let title = (devName.map { " " + ($0.count > 18 ? String($0.prefix(17)) + "…" : $0) } ?? "")  // a copy's item is named: the marks are all alike
-            + (greenlight.run.map { " " + fmt(Date().timeIntervalSince($0.start)) } ?? (badgeCount > 0 ? " \(badgeCount)" : ""))
-        let key = "\(working)"
+        let title = menuBarTitle(devName: devName, chiefElapsed: greenlight.run.map { fmt(Date().timeIntervalSince($0.start)) }, bannerWaiting: badgeCount)
+        let key = "\(markState.isWorking)|\(markState.needsYou)|\(chiefRunning)"
         if key != starKey {
             starKey = key
-            b.image = GreenlightMark.image(working ? .lit : .idle)  // the mark, a template always: the menu bar stays monochrome (§8.4)
-            item?.length = working && devName == nil ? 64 : NSStatusItem.variableLength  // fixed while the timer ticks, or the menubar icons jitter each second (a copy's name doesn't fit 64)
+            b.image = GreenlightMark.menuBarImage(working: markState.isWorking, needs: markState.needsYou)  // monochrome template always (§8.4, #650)
+            item?.length = chiefRunning && devName == nil && badgeCount == 0 ? 64 : NSStatusItem.variableLength  // fixed while the timer ticks alone, or menubar icons jitter each second
         }
         if b.title != title { b.title = title }
+        let tip = devName.map { "Dev copy of the \($0) workspace · \(glance.desk.line)" } ?? glance.desk.line
+        if b.toolTip != tip { b.toolTip = tip }
     }
     var starKey = ""
 
@@ -3851,6 +3873,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         if shouldSuppressGlanceReopen(closedOnIconAt: glanceClosedOnIconAt) { glanceClosedOnIconAt = .distantPast; return }
         guard let b = item?.button else { return }
         syncGlance()
+        emitCheckIn(checkIn.begin(via: "glance", state: glance.desk.state))
         let p = NSPopover()
         p.behavior = .transient  // closes on a click outside and on Esc
         p.animates = greenlight.rideTime > 0  // Animations off: it appears and goes at once
@@ -3876,7 +3899,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         }
     }
     func popoverDidClose(_ n: Notification) {
-        if (n.object as? NSPopover) === glancePop { glancePop = nil }
+        if (n.object as? NSPopover) === glancePop {
+            glancePop = nil
+            emitCheckIn(checkIn.end(via: "glance"))
+        }
     }
 
     /// The workspaces waiting pings name: they count as needing you, as the dashboard lifts their hexes (mc.bell's asked).
@@ -3884,11 +3910,16 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     var askedWorkspaces: Set<String> { Set(greenlight.waiting.filter { $0.kind != "cleanup" }.flatMap { q in (q.ws ?? []).map { askedKey($0, q.host) } }) }
     /// Waiting pings scoped to the union of open windows' selected projects (for Glance counts; #664).
     var appScopedAskedWorkspaces: Set<String> { Set(greenlight.appScopedWaiting.filter { $0.kind != "cleanup" }.flatMap { q in (q.ws ?? []).map { askedKey($0, q.host) } }) }
-    /// Menu bar unread badge: scoped to waiting pings included by at least one open window (#664).
-    var menuBarBadgeCount: Int { min(greenlight.unread, greenlight.appScopedWaiting.count) }
+    /// Menu bar needs-you count: only open banner-level items in app scope (#650, #664).
+    var menuBarBadgeCount: Int { greenlight.appScopedBannerWaiting.count }
+    /// Menu bar mark state (#650): lit means agents (or Chief) are working; needs-you appears only when a banner-level item waits.
+    var currentMenuBarMarkState: MenuBarMarkState {
+        menuBarMarkState(agentsWorking: glance.counts.working > 0 || greenlight.run != nil, bannerWaiting: menuBarBadgeCount)
+    }
 
     /// One tap in the glance: it closes, then this happens (Quiet and inline answers keep it open).
     func glanceDid(_ a: GlanceAction) {
+        noteCheckInAction()
         switch a {
         case .quiet: greenlight.quiet.toggle(); return
         case .answer(let qid, let option):
@@ -3921,6 +3952,15 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                 l.web.callJS("window.mc && mc.glance", ["tasks"])
             } else {
                 show(); web(showing: "hex").callJS("window.mc && mc.glance", ["tasks"])
+            }
+        case .round:
+            greenlight.inboxOpen = false; greenlight.settingsOpen = false
+            show()
+            if let pr = greenlight.pendingRound {
+                let settled = greenlight.roundBannerSettled(slot: pr.slot, settled: pr.settled)
+                web(showing: "hex").callJS("window.mc && mc.round", [["slot": pr.slot, "settled": settled]])
+            } else {
+                web(showing: "hex").callJS("window.mc && mc.queue", [true])
             }
         case .center: goUp()  // as the other ways up: Center rings the tab's workspace; mid-ride it queues
         case .basement: followDown(); basement()

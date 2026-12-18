@@ -89,7 +89,21 @@ button:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-vis
 
 /* top bar */
 .bar{height:var(--bar-h);flex-shrink:0;display:flex;align-items:center;gap:var(--sp-3);padding:0 var(--sp-4);background:var(--bar);border-bottom:1px solid var(--hair);z-index:5}
-.title{display:flex;align-items:center;gap:var(--ds-space-8);min-width:max-content;flex-grow:1}  /* the count never truncates; the search gives way */
+.title{display:flex;align-items:center;gap:var(--ds-space-8);min-width:max-content;flex-shrink:0}  /* the count never truncates; desk status and search give way */
+.deskwrap{flex:1 1 0;min-width:0;display:flex;align-items:center}
+.deskline{display:inline-flex;align-items:center;gap:var(--ds-space-8);max-width:100%;min-width:0;height:var(--ds-control-sm);padding:0 var(--ds-space-8);border:0;border-radius:var(--ds-radius-full);background:none;font:var(--ds-type-label);font-variant-numeric:tabular-nums;color:var(--ds-fg-muted);text-align:left}
+.deskline .ic{flex-shrink:0;color:var(--ds-fg-faint)}
+.deskline .dlt{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.deskline.round{color:var(--ds-fg-default);background:var(--ds-element-rest)}
+.deskline.round .ic{color:var(--ds-fg-muted)}
+.deskline.round:hover{background:var(--ds-element-hover)}
+.deskline.round:active{background:var(--ds-element-active)}
+.deskline.banner{color:var(--ds-status-needs-fg);background:var(--ds-status-needs-bg);font-weight:600}
+.deskline.banner .ic{color:var(--ds-status-needs-fg)}
+.deskline.banner:hover{color:var(--ds-fg-default)}
+.deskline.banner:active{transform:scale(.97)}
+@media (max-width:760px){.deskline .dlsub{display:none}}
+@media (max-width:560px){.deskwrap{display:none} .title{flex-grow:1}}
 .title b{font-size:var(--fs-4);line-height:var(--lh-4);font-weight:600;letter-spacing:var(--ds-type-title-sm-track);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .title .count{min-width:16px;height:16px;padding:0 5px;border-radius:var(--ds-radius-full);font:var(--ds-type-label-sm);line-height:16px;font-variant-numeric:tabular-nums;text-align:center;font-style:normal;
   background:var(--ds-status-needs-solid);color:var(--ds-status-needs-on-solid)}  /* §10.11: the attention count, a badge after the title */
@@ -2777,9 +2791,12 @@ function topBar(fsAll){
   const fsN = fsAll.length, fsW = fsAll.filter(fsNeeds).length;
   const taskAll = chiefTasks(), tOpen = taskAll.filter(isActiveTask).length, tStalled = taskAll.filter(isTaskStalled).length;
   const dqN = dqCount();
+  const workingTotal = (n.working || 0) + fsAll.filter(p => p.state === "working").length;
+  const deskSt = deskStatusModel(workingTotal);
   if (bar._mode !== "board" || !bar._board) {
     bar.replaceChildren();
     const titleEl = h("div", {class:"title"}, h("b", {}, "Spaces"));
+    const deskEl = h("div", {class:"deskwrap"});
     const segBtns = new Map();
     const segEl = h("div", {class:"seg", role:"group", "aria-label":"View"}, VIEWS.map(v => {
       const b = h("button", {"data-view": v, onclick: () => { ui.view = v; localSet("view", v); render() }},
@@ -2792,11 +2809,17 @@ function topBar(fsAll){
       oninput: e => { ui.q = e.target.value; renderMain(); renderPark(true) }, onkeydown: searchKey});
     const qWrap = h("span", {class:"qwrap"}, icon("search"), qInp);
     const tailEl = h("span", {class:"bartail", style:"display:contents"});
-    bar.append(titleEl, segEl, qWrap, tailEl);
+    bar.append(titleEl, deskEl, segEl, qWrap, tailEl);
     bar._mode = "board";
-    bar._board = {titleEl, segEl, segBtns, qWrap, qInp, tailEl, tailSig: "", attSig: "", fsSig: "", taskSig: ""};
+    bar._board = {titleEl, deskEl, segEl, segBtns, qWrap, qInp, tailEl, tailSig: "", attSig: "", fsSig: "", taskSig: "", deskSig: ""};
   }
   const B = bar._board;
+  const deskSig = deskSt ? `${deskSt.state}|${deskSt.line}|${deskSt.detail}|${deskSt.topKey || ""}|${deskSt.round?.slot || ""}` : "";
+  if (B.deskSig !== deskSig) {
+    B.deskSig = deskSig;
+    const node = deskStatusNode(deskSt);
+    if (node) B.deskEl.replaceChildren(node); else B.deskEl.replaceChildren();
+  }
   const attSig = `${att}|${crashedOnly}`;
   if (B.attSig !== attSig) {
     B.attSig = attSig;
@@ -2852,6 +2875,80 @@ function topBar(fsAll){
     B.tailSig = tailSig;
     B.tailEl.replaceChildren(...barTail().filter(Boolean));
   }
+}
+function deskBudgetDetail(d){
+  if (d.quiet) return "Quiet is on — banners are silenced, items wait in the queue.";
+  if (d.awayUntil) return `Away hours until ${d.awayUntil} — only always-interrupt alerts can break in.`;
+  if (d.budgetTotal === 0) return "Rounds only — only always-interrupt alerts can break in.";
+  if (d.budgetLeft != null && d.budgetTotal > 0) {
+    if (d.budgetLeft === 0) return `Daily interrupt budget used (${d.budgetTotal}/${d.budgetTotal}) — only always-interrupt alerts until ${d.nextRound || "tomorrow"}.`;
+    return `${d.budgetLeft} of ${d.budgetTotal} urgent ${d.budgetLeft === 1 ? "interrupt" : "interrupts"} left today.`;
+  }
+  return d.nextRound ? `Next Desk round at ${d.nextRound}.` : "Scheduled Desk rounds are off.";
+}
+function deskStatusModel(workingCount){
+  const d = ui.decisions && ui.decisions.desk;
+  if (!d || typeof d !== "object") return null;
+  const working = Math.max(0, workingCount || 0);
+  const items = dqItems().filter(it => !it.sending);
+  const banners = items.filter(it => it.bannerWaiting);
+  const roundDecisions = items.filter(it => it.tier !== "info" && !it.bannerWaiting).length;
+  const detail = deskBudgetDetail(d);
+  if (banners.length > 0) {
+    const top = banners[0], shortR = top.bannerShortReason || "";
+    const head = banners.length === 1 ? "Needs you" : `${banners.length} banners waiting`;
+    const main = shortR ? `${head} · ${shortR}` : head;
+    const sub = !shortR && working > 0 ? ` · ${working} working` : "";
+    return {state: "banner", main, sub, line: main + sub, detail: top.bannerReason || detail, topKey: top.key};
+  }
+  const pr = ui.decisions.round;
+  if (pr && pr.slot) {
+    const slotTime = String(pr.slot).split(" ").pop() || String(pr.slot);
+    const n = roundDecisions > 0 ? roundDecisions : Math.max(0, num(pr.n));
+    if (n > 0) {
+      const main = `${n} ${n === 1 ? "decision" : "decisions"} in the ${slotTime} round`;
+      return {state: "round", main, sub: "", line: main, detail, round: pr};
+    }
+    const settled = Math.max(0, num(pr.settled));
+    if (settled > 0) {
+      const main = `${slotTime} round · ${settled} settled without you`;
+      return {state: "round", main, sub: "", line: main, detail, round: pr};
+    }
+  }
+  if (roundDecisions > 0) {
+    const noun = roundDecisions === 1 ? "decision" : "decisions";
+    if (d.nextRound) {
+      const main = `${roundDecisions} ${noun} in the ${d.nextRound} round`;
+      return {state: "round", main, sub: "", line: main, detail};
+    }
+    if (d.awayUntil) {
+      const main = `${roundDecisions} ${noun} waiting · away until ${d.awayUntil}`;
+      return {state: "round", main, sub: "", line: main, detail};
+    }
+    const main = `${roundDecisions} ${noun} on the Desk`;
+    const sub = working > 0 ? ` · ${working} working` : "";
+    return {state: "round", main, sub, line: main + sub, detail};
+  }
+  const until = d.nextRound || d.awayUntil;
+  const main = until ? `All clear until ${until}` : "All clear";
+  const sub = working > 0 ? ` · ${working} working` : "";
+  return {state: "clear", main, sub, line: main + sub, detail};
+}
+function deskStatusNode(st){
+  if (!st) return null;
+  const glyph = st.state === "banner" ? "needs-fill" : st.state === "round" ? "waiting" : "done";
+  const text = h("span", {class: "dlt"}, st.main, st.sub ? h("span", {class: "dlsub"}, st.sub) : null);
+  const label = st.detail ? `${st.line}. ${st.detail}` : st.line;
+  if (st.state === "clear") {
+    return h("span", {class: "deskline clear", "data-state": "clear", title: st.detail || st.line, "aria-label": label}, icon(glyph, 12, ""), text);
+  }
+  const onClick = () => {
+    if (st.state === "banner" && st.topKey) { mc.queue(true, st.topKey); return }
+    if (st.round) { dqOpenRound(st.round); return }
+    ui.dq.t = 0; if (!ui.dq.open) post({cmd: "queue"}); dqOpen();
+  };
+  return h("button", {type: "button", class: `deskline ${st.state}`, "data-state": st.state, title: st.detail || st.line, "aria-label": label, onclick: onClick},
+    icon(glyph, 12, ""), text);
 }
 function setPathFilter(r, repos, dirs){
   ui.paths = r; ui.repos = r && arr(repos);
@@ -7982,8 +8079,12 @@ function dqPingItem(q){
   const rawDl = q.deadline && typeof q.deadline === "object" ? q.deadline : null;
   const dl = rawDl && num(rawDl.at) > 0 && rawDl.label && rawDl.choice ? {at: num(rawDl.at), label: String(rawDl.label), choice: String(rawDl.choice)} : null;
   const noteText = sug ? (sug.count ? `Suggested: ${sug.choice} (${sug.agree}/${sug.count} before)` : `Suggested: ${sug.choice}`) : null;
+  const bannerWaiting = (q.delivery || "banner") === "banner" && !q.awayHeld && !q.deferredToRound;
+  const bannerReason = q.bannerReason ? String(q.bannerReason) : null;
+  const bannerShortReason = q.bannerShortReason ? String(q.bannerShortReason) : null;
   return {key: "q:" + q.id, sig: q.id, tier: info ? "info" : "ask", kind: String(q.kind || "").toLowerCase(), wsAll: ws.map(String), asker: q,
     glyph: dl ? "waiting" : info ? "info" : "needs-fill", tone: info ? null : "--orange", deadline: dl,
+    bannerWaiting, bannerReason, bannerShortReason,
     title: dqLine(q.text), text: String(q.text || "").trim().split("\n").slice(1).join("\n").trim(), meta: ws.length ? ws.join(", ") : "Greenlight", ts: num(q.ts), ...dqWs(ws[0], q),
     note: noteText,
     actions: [...opts.map((o, i) => ({label: o, suggested: !!(sug && sug.choice === o), deadline: !!(dl && i === 0), detail: dl && i === 0 ? `Default at ${dl.label} unless you say otherwise` : null, run: () => send(o)})), ...(info ? [{label: "Dismiss", run: () => post({cmd: "answerPing", id: q.id, text: "-", dismiss: true})}] : [])],
@@ -8262,9 +8363,11 @@ function dqRow(it, on, inRound){
   const noteText = it.note || (inRound && draftAct ? `Draft: ${draftAct.label} · Enter to accept` : null);
   const dlLine = it.deadline ? h("p", {class: "dqn dl", "data-dl-at": String(it.deadline.at), "data-dl-label": it.deadline.label, "data-dl-choice": it.deadline.choice},
     dqDeadlineNote(it.deadline)) : null;
+  const brLine = it.bannerReason ? h("p", {class: "dqn", "data-banner-reason": "true"}, it.bannerReason) : null;
   return h("div", attrs, head,
     h("div", {class: "dqb"},
       it.text && it.text !== it.title ? h(it.code ? "pre" : "p", {class: "dqx"}, it.text.length > 1600 ? it.text.slice(0, 1599) + "…" : it.text) : null,
+      brLine,
       dlLine,
       noteText ? h("p", {class: "dqn"}, noteText) : null,
       it.loading ? h("p", {class: "dqn"}, "Finding the answers…") : null,
@@ -8682,7 +8785,7 @@ window.mc = {
     render();
   },
   chat(open, n){ ui.chat = {open, n}; render() },
-  decisions(d){ ui.decisions = d && typeof d === "object" ? {pings: arr(d.pings), approvals: arr(d.approvals), busy: !!d.busy, claude: d.claude !== false, round: d.round && typeof d.round === "object" ? d.round : null} : null; dqReturned(); render() },  // the queue's app-side gates
+  decisions(d){ ui.decisions = d && typeof d === "object" ? {pings: arr(d.pings), approvals: arr(d.approvals), busy: !!d.busy, claude: d.claude !== false, round: d.round && typeof d.round === "object" ? d.round : null, desk: d.desk && typeof d.desk === "object" ? d.desk : null} : null; dqReturned(); render() },  // the queue's app-side gates
   queue(force, selectKey){  // ⌘⇧U from the menu, or a clicked banner selecting its ping
     if (selectKey) {
       ui.dq.t = 0;

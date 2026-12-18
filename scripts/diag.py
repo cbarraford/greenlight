@@ -822,14 +822,57 @@ def _round_summary(rounds):
     }
 
 
+def _checkin_summary(checkins):
+    """Roll up `checkin {via, state, secs, acted}` events into per-day counts and short no-action checks (#650)."""
+    def real(x):
+        return isinstance(x, (int, float)) and not isinstance(x, bool) and (isinstance(x, int) or math.isfinite(x))
+
+    def tally(k):
+        out: dict[str, int] = {}
+        for e in checkins:
+            v = e.get(k)
+            key = v if isinstance(v, str) and token(v) else "other"
+            out[key] = out.get(key, 0) + 1
+        return dict(sorted(out.items(), key=lambda kv: (-kv[1], kv[0])))
+
+    by_day: dict[str, int] = {}
+    secs: list[float] = []
+    no_action = 0
+    short_no_action = 0
+    for e in checkins:
+        if real(ts := e.get("ts")):
+            with contextlib.suppress(OverflowError, OSError, ValueError):
+                day = time.strftime("%Y-%m-%d", time.gmtime(ts))
+                by_day[day] = by_day.get(day, 0) + 1
+        s = e.get("secs")
+        valid_s = real(s) and s >= 0
+        if valid_s:
+            secs.append(float(s))
+        if e.get("acted") is False:
+            no_action += 1
+            if valid_s and s < 60:
+                short_no_action += 1
+    daily = list(by_day.values())
+    return {
+        "n": len(checkins),
+        "per_day": {"days": len(daily), "median": pct(daily, .5), "p90": pct(daily, .9)} if daily else {"days": 0},
+        "no_action": no_action,
+        "short_no_action": short_no_action,
+        "via": tally("via"),
+        "by_state": tally("state"),
+        **({"median_secs": pct(secs, .5), "p90_secs": pct(secs, .9)} if secs else {}),
+    }
+
+
 def attention(events):
-    """The app's `notify`, `ping_open`, and `round` trail: banners shown per UTC day (median, p90), suppressed by reason,
-    shown by ping_kind, first-open latency (median/p90 `age_s`, broken down by `via`), and Desk rounds per day."""
+    """The app's `notify`, `ping_open`, `round`, and `checkin` trail: banners shown per UTC day (median, p90), suppressed
+    by reason, shown by ping_kind, first-open latency (`age_s`, by `via`), Desk rounds per day, and check-ins per day."""
     notifies = [e for e in events if e.get("kind") == "notify"]
     shown = [e for e in notifies if e.get("shown") is True]
     suppressed = [e for e in notifies if e.get("shown") is False]
     opens = [e for e in events if e.get("kind") == "ping_open"]
     rounds = [e for e in events if e.get("kind") == "round"]
+    checkins = [e for e in events if e.get("kind") == "checkin"]
 
     def tally(xs, k, default=None):
         out: dict[str, int] = {}
@@ -863,6 +906,7 @@ def attention(events):
             **({"median_age_s": pct(ages, .5), "p90_age_s": pct(ages, .9)} if ages else {}),
         },
         "rounds": _round_summary(rounds),
+        "check_ins": _checkin_summary(checkins),
     }
 
 

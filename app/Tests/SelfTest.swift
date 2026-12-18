@@ -87,6 +87,7 @@ func unitTest() {
     runAwaySendingReconcileTests(check: check)
     runAwayBudgetTests(check: check)
     runProjectNotificationTests(check: check)
+    runAllClearUntilUnitTests(check: check)
     runAudioDeviceUnitTests(check: check)
     try? FileManager.default.removeItem(at: c.transcriptFile)
     try? FileManager.default.removeItem(at: c.questionsURL)

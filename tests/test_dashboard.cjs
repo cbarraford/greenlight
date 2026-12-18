@@ -8254,6 +8254,79 @@ test("full send confidence dial: explainability popover, Escape/outside-click cl
   assert.equal(await page.locator("#fs-conf-pop").count(), 0);
 });
 
+test("#650 Center top bar: All clear until, round pending, banner waiting with reason, and clicks", async page => {
+  await page.setViewportSize({width: 1280, height: 800});
+  const s = structuredClone(SNAP);
+  const p1 = structuredClone(s.pucks[0]);
+  Object.assign(p1, {name: "work-a", path: "/wt/work-a", state: "working", why: "running tests", agent: {type: "claude", state: "working"}});
+  const p2 = structuredClone(s.pucks[0]);
+  Object.assign(p2, {name: "work-b", path: "/wt/work-b", state: "working", why: "fixing lint", agent: {type: "codex", state: "working"}});
+  s.pucks = [p1, p2];
+  await page.evaluate(snap => mc.update(snap), s);
+
+  // 1. Clear state: non-button status text with working count and budget tooltip
+  await page.evaluate(() => mc.decisions({
+    pings: [], approvals: [], busy: false, claude: true,
+    desk: {nextRound: "16:30", budgetLeft: 3, budgetTotal: 3, awayUntil: null, quiet: false},
+  }));
+  const clearLine = page.locator(".bar .deskline[data-state=clear]");
+  assert.equal(await clearLine.count(), 1, "clear deskline rendered");
+  assert.equal(await clearLine.evaluate(el => el.tagName), "SPAN", "clear state is non-interactive");
+  assert.equal((await clearLine.textContent()).trim(), "All clear until 16:30 · 2 working");
+  assert.match(await clearLine.getAttribute("title"), /3 of 3 urgent interrupts left today/);
+
+  // 2. Round pending state (Desk-policy + budget-deferred pings): neutral button opens Decision Queue
+  const now = Math.floor(Date.now() / 1000);
+  await page.evaluate(ts => mc.decisions({
+    pings: [
+      {id: "p-desk-1", text: "work-a: review verdict?\nOptions: Approve | Hold", options: ["Approve", "Hold"], ts, ws: ["work-a"], ping: true, delivery: "desk", kind: "review-verdict"},
+      {id: "p-bud-2", text: "work-b: watch check?\nOptions: Go | Stop", options: ["Go", "Stop"], ts: ts + 5, ws: ["work-b"], ping: true, delivery: "banner", deferredToRound: true, kind: "watch"},
+    ],
+    approvals: [], busy: false, claude: true,
+    desk: {nextRound: "12:30", budgetLeft: 0, budgetTotal: 3, awayUntil: null, quiet: false},
+  }), now);
+  const roundBtn = page.locator(".bar button.deskline[data-state=round]");
+  assert.equal(await roundBtn.count(), 1, "round deskline button rendered");
+  assert.equal((await roundBtn.textContent()).trim(), "2 decisions in the 12:30 round");
+  assert.match(await roundBtn.getAttribute("title"), /Daily interrupt budget used \(3\/3\)/);
+  await roundBtn.click();
+  assert.equal(await page.locator("#dq").count(), 1, "clicking round status opens Decision Queue");
+  await page.keyboard.press("Escape");
+  assert.equal(await page.locator("#dq").count(), 0);
+
+  // 3. Banner waiting state: highlighted button shows reason, click selects that item in Decision Queue with bannerReason
+  await page.evaluate(ts => mc.decisions({
+    pings: [
+      {id: "p-desk-1", text: "work-a: review verdict?\nOptions: Approve | Hold", options: ["Approve", "Hold"], ts, ws: ["work-a"], ping: true, delivery: "desk", kind: "review-verdict"},
+      {id: "p-ci-1", text: "CI outage on main?\nOptions: Pause | Retry", options: ["Pause", "Retry"], ts: ts + 10, ws: [], ping: true, delivery: "banner", kind: "ci-outage",
+       bannerReason: "Couldn’t wait: CI outage (always interrupts)", bannerShortReason: "CI outage"},
+    ],
+    approvals: [], busy: false, claude: true,
+    desk: {nextRound: "16:30", budgetLeft: 0, budgetTotal: 3, awayUntil: null, quiet: false},
+  }), now);
+  const bannerBtn = page.locator(".bar button.deskline[data-state=banner]");
+  assert.equal(await bannerBtn.count(), 1, "banner deskline button rendered");
+  assert.equal((await bannerBtn.textContent()).trim(), "Needs you · CI outage");
+  assert.equal(await bannerBtn.getAttribute("title"), "Couldn’t wait: CI outage (always interrupts)");
+  await bannerBtn.click();
+  assert.equal(await page.locator("#dq").count(), 1, "clicking banner status opens Decision Queue");
+  assert.equal(await page.evaluate(() => ui.dq.sel), "q:p-ci-1", "banner item selected in Decision Queue");
+  assert.equal((await page.locator("#dq [data-banner-reason=true]").textContent()).trim(), "Couldn’t wait: CI outage (always interrupts)");
+  await page.keyboard.press("Escape");
+
+  // 4. Responsive check at 900px and 480px: top bar never overflows or clips attention count
+  for (const width of [900, 480]) {
+    await page.setViewportSize({width, height: 700});
+    const geom = await page.evaluate(() => {
+      const bar = document.getElementById("bar");
+      const title = bar.querySelector(".title");
+      return {barScroll: bar.scrollWidth, barClient: bar.clientWidth, titleRect: title.getBoundingClientRect().width};
+    });
+    assert.ok(geom.barScroll <= geom.barClient + 1, `bar overflow at ${width}px: ${JSON.stringify(geom)}`);
+    assert.ok(geom.titleRect > 40, `title intact at ${width}px`);
+  }
+});
+
 (async () => {
   const browser = await launchBrowser();
   let failed = 0;
