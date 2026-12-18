@@ -5765,7 +5765,16 @@ def _ping_dedupe_and_send(ev, q, prop, auto_failed, dedupe, text, key, display_w
                 _schedule_deadline_wake(decision_ws, match["deadline"])
             return done
     diag.event("ping", **trail)  # one trail event per ping: delivered here, or an early exit's outcome
-    meta = ((extra_meta or {}) | (publication or {}) | (extra or {}) | ({"repeat": match["repeat"]} if match and match["repeat"] else {})
+    auto_valid_while = None
+    key_s = str(key or "")
+    auto_ok_key = not key_s.startswith("@") or key_s.startswith(("@drift:", "@rereview:", "@watchdog:"))
+    if auto_ok_key and not (isinstance(extra_meta, dict) and extra_meta.get("valid_while")) and len(decision_ws) == 1:
+        with contextlib.suppress(Exception):
+            row = _mod("autonomy").resolve_row(decision_ws, text)
+            if pred := _mod("ping_validity").build_for_row(row):
+                auto_valid_while = {"valid_while": pred}
+    meta = ((auto_valid_while or {}) | (extra_meta or {}) | (publication or {}) | (extra or {})
+            | ({"repeat": match["repeat"]} if match and match["repeat"] else {})
             | ({"deadline": deadline} if deadline else {})) or None
     if q:  # no tier-1 answer for the caller's own options: the question asks.py wrote (or its plain one)
         res = _send_composed(q, key, display_ws, decision_ws, kind, delivery_meta, meta=meta)
@@ -6072,40 +6081,69 @@ def _holds_undo(row, key):
     return bool(aid) and key == f"@undo:{aid}"
 
 
+def _close_stale_with_predicates(rows, open_pings, by_key, ws_prefixes, scan_started):
+    """Evaluate `valid_while` predicates on open keyed and keyless records, plus `@drift:`/`@rereview:`/`@watchdog:`."""
+    pv = _mod("ping_validity")
+    all_open = [r for r in _mod("decisions").load() if _mod("decisions").is_open(r)]
+    by_rec_key = {str(r["key"]): r for r in all_open if r.get("key")}
+    for key in list(open_pings):
+        if key.startswith(("@stuck:", "@trust:", "@undo:")):
+            continue
+        rec = by_rec_key.get(key)
+        if key.startswith(ws_prefixes) and not key.startswith(("@stuck:", "@trust:")):
+            wid = (rec or {}).get("worktree_id") or ((rec or {}).get("valid_while") or {}).get("ws_id")
+            row = by_key.get(wid) if wid else None
+            why, token = pv.evaluate_prefix_row(key, rec, row)
+            if why:
+                resolve(key, why)
+                diag.event("ping_clear", ping_kind=str((rec or {}).get("kind") or "other"), via="predicate", reason=token,
+                           ws_h=diag.h(wid) if wid else None)
+                continue
+        if rec and isinstance(rec.get("valid_while"), dict):
+            why, token = pv.evaluate(rec["valid_while"], rec, by_key=by_key, scan_started=scan_started)
+            if why:
+                resolve(key, why)
+                ws_id = rec["valid_while"].get("ws_id") or rec.get("worktree_id")
+                diag.event("ping_clear", ping_kind=str(rec.get("kind") or "other"), via="predicate", reason=token,
+                           ws_h=diag.h(ws_id) if ws_id else None)
+    pv.reconcile_keyless(rows, scan_started=scan_started)
+
+
 def close_stale(rows, *, scan_started=None, scanned_ids=None):
     """Questions about a workspace close once it's gone or no longer waiting on me (an agent-stuck one: stuck_moot). Called by
     keep()/keep_rows() under ws_state.lock()."""
     open_pings = pinged()
-    if not open_pings:
-        return
-    by_key = {r["name"]: r for r in rows} | {r["id"]: r for r in rows}
+    by_key = {r["name"]: r for r in rows if r.get("name")} | {r["id"]: r for r in rows if r.get("id")}
     ws_prefixes = ("@stuck:", "@drift:", "@rereview:", "@watchdog:", "@trust:")
-    undo_ws, stuck_ws, stuck_ids, group_ws, asked, stuck_recs = _load_stale_ping_context(open_pings, ws_prefixes)
-    for key in open_pings:
-        if key.startswith("@trust:"):
-            _close_stale_trust(key, open_pings, by_key, stuck_ids, stuck_ws, scan_started, scanned_ids)
-            continue
-        if key.startswith(ws_prefixes):
-            names = stuck_ids.get(key) or stuck_ws.get(key, [])
-            if names and not any(name in by_key for name in names):
+    if open_pings:
+        undo_ws, stuck_ws, stuck_ids, group_ws, asked, stuck_recs = _load_stale_ping_context(open_pings, ws_prefixes)
+        for key in open_pings:
+            if key.startswith("@trust:"):
+                _close_stale_trust(key, open_pings, by_key, stuck_ids, stuck_ws, scan_started, scanned_ids)
+                continue
+            if key.startswith(ws_prefixes):
+                names = stuck_ids.get(key) or stuck_ws.get(key, [])
+                if names and not any(name in by_key for name in names):
+                    resolve(key, "workspace removed")
+                elif rec := stuck_recs.get(key):
+                    close_moot_stuck(key, rec, by_key.get(rec.get("worktree_id")))
+                continue
+            if key.startswith("@undo:"):
+                names = undo_ws.get(key, [])
+                if names and not any((r := by_key.get(name)) and (r["next"]["owner"] == "me" or _holds_undo(r, key)) for name in names):
+                    resolve(key, "workspaces no longer waiting on you")
+                continue
+            if key.startswith("@"):  # other grouped questions are closed by hand (`greenlight.py resolve`), or once grouped_moot
+                if grouped_moot(group_ws.get(key, []), asked.get(key, []), rows):
+                    resolve(key, "workspaces finished or removed")
+                continue
+            r = by_key.get(key)
+            if r is None:
                 resolve(key, "workspace removed")
-            elif rec := stuck_recs.get(key):
-                close_moot_stuck(key, rec, by_key.get(rec.get("worktree_id")))
-            continue
-        if key.startswith("@undo:"):
-            names = undo_ws.get(key, [])
-            if names and not any((r := by_key.get(name)) and (r["next"]["owner"] == "me" or _holds_undo(r, key)) for name in names):
-                resolve(key, "workspaces no longer waiting on you")
-            continue
-        if key.startswith("@"):  # other grouped questions are closed by hand (`greenlight.py resolve`), or once grouped_moot
-            if grouped_moot(group_ws.get(key, []), asked.get(key, []), rows):
-                resolve(key, "workspaces finished or removed")
-            continue
-        r = by_key.get(key)
-        if r is None:
-            resolve(key, "workspace removed")
-        elif r["next"]["owner"] != "me":
-            resolve(key, f"now {r['next']['owner']}: {r['next']['action'][:120]}")
+            elif r["next"]["owner"] != "me":
+                resolve(key, f"now {r['next']['owner']}: {r['next']['action'][:120]}")
+    with contextlib.suppress(Exception):
+        _close_stale_with_predicates(rows, pinged(), by_key, ws_prefixes, scan_started)
 
 
 def report(res):

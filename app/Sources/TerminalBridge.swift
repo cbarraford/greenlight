@@ -85,6 +85,7 @@ extension App {
                      from: b["from"] as? String ?? "", web: web, checkFresh: b["checkFresh"] as? Bool == true)  // inheritCd and term_bridge.py check the name
         case "focusWs":
             let ws = b["ws"] as? String ?? ""
+            if !ws.isEmpty { greenlight.retractPaneBanners(ws: ws) }
             if runsScripts(ws), let at = paneTarget(ws) { termBridge.warm(host: at.host, cwd: at.cwd, from: session ?? "") }
         case "in":
             let d = b["d"] as? String ?? ""
@@ -105,11 +106,15 @@ extension App {
             }
             if !termBridge.write(id: id, text: d) { ptys[id]?.write(d) }
             greenlight.active()
-            if typedKeys(d), let cwd = ptyWs[id] { ([greenlight] + l1s.values.map(\.c)).forEach { $0.typed(in: cwd) } }  // answering an agent Chief pointed at
+            if typedKeys(d) {
+                greenlight.retractPaneBanners(wid: wid, pane: tid, ws: ptyWs[id])
+                if let cwd = ptyWs[id] { ([greenlight] + l1s.values.map(\.c)).forEach { $0.typed(in: cwd) } }  // answering an agent Chief pointed at
+            }
         case "size":
             ptySize[id] = (cols, rows)
             if !termBridge.resize(id: id, cols: cols, rows: rows) { ptys[id]?.resize(cols: cols, rows: rows) }
         case "close":  // you closed it: the session goes too, but an agent's own (keep) only detaches, as quitting the app does
+            greenlight.retractPaneBanners(wid: wid, pane: tid, ws: b["ws"] as? String)
             if let web { termFeedBatcher.clear(web: web, tid: tid) }
             let kill = App.closeEnds(b, session: session) { self.heldElsewhere($0, except: { $0 == id }) }
             let wasBridged = termBridge.hasPane(id)

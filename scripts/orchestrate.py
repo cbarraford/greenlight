@@ -4632,6 +4632,10 @@ def phase_tasks(peers, rows, workspace=None):
         with contextlib.redirect_stdout(sys.stderr):  # a ping's "skipped: …" line never lands in tick --json's stdout
             done = tasks.check(peers, full=not workspace, only=rows if workspace else None, ping=greenlight.ping,
                                forge=task_forge_state, judge=task_judge, resolve=greenlight.resolve)
+            if not workspace:
+                with contextlib.suppress(Exception):
+                    import ping_reverify  # noqa: PLC0415
+                    ping_reverify.reverify_open(rows, judge_fn=task_judge)
         return {"ok": True, "done": done}
     except Exception as e:  # noqa: BLE001 - the task watch never stops the tick
         return {"ok": False, "error": str(e)[:200]}

@@ -194,6 +194,12 @@ def allow(main, sha=None):
                                "hooks": sorted(snap["hooks"])}
         _save(repos)
     diag.event("trust", op="allow", state="trusted", repo_h=diag.h(snap["repo"]))
+    with contextlib.suppress(Exception):
+        import greenlight  # noqa: PLC0415
+        prefix = f"@untrusted-playbook:{diag.h(snap['repo'])}:"
+        for k in list(greenlight.pinged()):
+            if k.startswith(prefix):
+                greenlight.resolve(k, "playbook approved")
     return snap
 
 
@@ -217,7 +223,12 @@ def warn(snap, why):
             f"`python3 {shlex.quote(str(Path(__file__).resolve()))} status {shlex.quote(snap['repo'])}`, then `allow` it to turn them on.")
     with contextlib.suppress(Exception), contextlib.redirect_stdout(sys.stderr):  # ping's "skipped" note mustn't pollute JSON stdout
         import greenlight
-        greenlight.ping(text, key=f"@untrusted-playbook:{diag.h(snap['repo'])}:{snap['sha'][:12]}", kind="trust")
+        greenlight.ping(
+            text,
+            key=f"@untrusted-playbook:{diag.h(snap['repo'])}:{snap['sha'][:12]}",
+            kind="trust",
+            meta={"valid_while": {"playbook_repo": snap["repo"], "playbook_sha": snap["sha"]}},
+        )
     print(f"trust: {text}", file=sys.stderr)
 
 

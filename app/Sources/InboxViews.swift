@@ -63,8 +63,10 @@ struct Inbox: View {
                 }
             }
             // the last few answered, and every answer greenlight gave for you in the last day (each with its Undo)
-            let answered = c.questions.filter { $0.answer != nil }, last = Set(answered.suffix(3).map(\.id))
+            let isResolved: (Question) -> Bool = { $0.answer?.hasPrefix("(resolved:") == true }
+            let answered = c.questions.filter { $0.answer != nil && !isResolved($0) }, last = Set(answered.suffix(3).map(\.id))
             let done = answered.filter { last.contains($0.id) || ($0.auto != nil && $0.ts > Date().addingTimeInterval(-86400)) }.reversed()
+            let autoCleared = c.questions.filter { isResolved($0) && $0.ts > Date().addingTimeInterval(-86400) }.suffix(5).reversed()
             if !done.isEmpty {
                 Divider().overlay(line)
                 VStack(alignment: .leading, spacing: DS.Space.s8) {
@@ -83,6 +85,27 @@ struct Inbox: View {
                                 Button("Ask again") { c.undoAuto(q) }.buttonStyle(.plain).foregroundColor(accent)
                                     .help(isDeadline ? "Re-opens the question (available within 24 h)." : "Greenlight will ask again. This does not reverse an action already taken.")
                             }
+                        }.font(sys(size: DS.TypeRole.label.size))
+                    }
+                }.padding(.horizontal, DS.Space.s16).padding(.vertical, DS.Space.s12)
+            }
+            if !autoCleared.isEmpty {
+                Divider().overlay(line)
+                VStack(alignment: .leading, spacing: DS.Space.s8) {
+                    Text("AUTO-CLEARED").font(sys(size: DS.TypeRole.caption.size, weight: .semibold)).foregroundColor(dim)
+                    ForEach(Array(autoCleared)) { q in
+                        let raw = q.answer ?? ""
+                        let why = raw.hasPrefix("(resolved: ") && raw.hasSuffix(")")
+                            ? String(raw.dropFirst(11).dropLast())
+                            : raw
+                        HStack(spacing: DS.Space.s8) {
+                            Image(ds: "done", size: iconSize(DS.TypeRole.caption.size), medium: true)
+                                .foregroundColor(dim).frame(width: 12)
+                            Text(q.title(c.name)).foregroundColor(sub).lineLimit(1).frame(width: 92, alignment: .leading)
+                            Text(why).foregroundColor(dim).lineLimit(1).help(q.text)
+                            Spacer(minLength: DS.Space.s8)
+                            Button("Reopen") { c.reopenResolved(q) }.buttonStyle(.plain).foregroundColor(accent)
+                                .help("Put this question back in your inbox if it still needs you.")
                         }.font(sys(size: DS.TypeRole.label.size))
                     }
                 }.padding(.horizontal, DS.Space.s16).padding(.vertical, DS.Space.s12)
