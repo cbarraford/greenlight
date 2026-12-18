@@ -62,7 +62,7 @@
   --ring:var(--ds-ring);
 }
 /* on a raised surface (cards over the page, sheets, popovers) element fills sit one step up, or they vanish into it */
-#hcard,.sheet,.dqp,.stagepop,#pp form,.toast{--fill:var(--ds-element-hover);--fill-hover:var(--ds-element-active);--fill-active:var(--ds-border-subtle)}
+#hcard,.sheet,.dqp,.stagepop,.fspop,#pp form,.toast{--fill:var(--ds-element-hover);--fill-hover:var(--ds-element-active);--fill-active:var(--ds-border-subtle)}
 *{box-sizing:border-box}
 html,body{height:100%;margin:0}
 body{background:var(--bg);color:var(--text);font:var(--fs-3)/var(--lh-2) var(--font);letter-spacing:var(--ds-type-body-track);font-variant-numeric:tabular-nums;
@@ -561,10 +561,11 @@ main.fsmode{overflow:hidden}
 .fsdial-zones{display:inline-flex;align-items:center;gap:var(--ds-space-2);padding:var(--ds-space-2);border-radius:var(--ds-radius-sm);background:var(--ds-element-rest);flex-shrink:0}
 .fsdial.yolo .fsdial-zones{background:var(--ds-bg-surface)}
 .fsdial-zones button{height:var(--ds-layout-control-height-sm);padding:0 var(--ds-space-8);border:0;border-radius:var(--ds-radius-xs);background:none;font:var(--ds-type-label-sm);color:var(--ds-fg-muted);white-space:nowrap;cursor:default;transition:transform var(--ds-duration-press) var(--ds-easing-out)}
-.fsdial-zones button:hover:not(:disabled){color:var(--ds-fg-default);background:var(--ds-element-hover)}
+.fsdial-zones button:hover:not(:disabled):not([aria-pressed="true"]){color:var(--ds-fg-default);background:var(--ds-element-hover)}
 .fsdial-zones button:active:not(:disabled){transform:scale(.97)}
 .fsdial-zones button[aria-pressed="true"]{background:light-dark(var(--ds-bg-raised),var(--ds-element-active));color:var(--ds-fg-default);box-shadow:var(--ds-elevation-1)}
 .fsdial-zones button[data-zone="yolo"][aria-pressed="true"]{background:var(--ds-status-needs-solid);color:var(--ds-status-needs-on-solid);box-shadow:none}
+.fsdial-zones button:focus-visible,.fsdial-zones button[data-zone][aria-pressed="true"]:focus-visible{outline:none;box-shadow:var(--ds-ring)}
 .fsdial-sum{display:flex;align-items:center;gap:var(--ds-space-8);min-width:0;flex:1 1 auto}
 .fsdial-badge{display:inline-flex;align-items:center;gap:var(--ds-space-4);height:20px;padding:0 var(--ds-space-8);border-radius:var(--ds-radius-full);background:var(--ds-element-rest);color:var(--ds-fg-default);font:var(--ds-type-label-sm);font-variant-numeric:tabular-nums;white-space:nowrap;flex-shrink:0}
 .fsdial.yolo .fsdial-badge{background:var(--ds-status-needs-solid);color:var(--ds-status-needs-on-solid)}
@@ -586,14 +587,14 @@ main.fsmode{overflow:hidden}
 }
 .fspop{position:fixed;z-index:22;width:360px;max-width:calc(100vw - var(--ds-space-32));max-height:calc(100vh - var(--ds-space-64));overflow:auto;display:flex;flex-direction:column;gap:var(--ds-space-12);padding:var(--ds-space-16);border-radius:var(--ds-radius-lg);background:var(--ds-bg-raised);color:var(--ds-fg-default);box-shadow:var(--ds-elevation-2);font:var(--ds-type-body);animation:umin var(--ds-duration-fast) var(--ds-easing-out);outline:none}
 .fspop:focus,.fspop:focus-visible{outline:none;box-shadow:var(--ds-elevation-2)}
-@media (prefers-reduced-motion: reduce){.fspop{animation:none}}
+@media (prefers-reduced-motion: reduce){.fspop{animation:none}.fsdial-range::-webkit-slider-thumb,.fsdial-zones button{transition:none}}
 .fspop-h{display:flex;align-items:center;justify-content:space-between;gap:var(--ds-space-8)}
 .fspop-h h3{margin:0;font:var(--ds-type-title-sm);color:var(--ds-fg-default)}
 .fspop-lead{margin:0;font:var(--ds-type-body-copy);color:var(--ds-fg-muted)}
-.fspop-lead code{font:var(--ds-type-code);padding:0 var(--ds-space-4);border-radius:var(--ds-radius-xs);background:var(--ds-element-rest);color:var(--ds-fg-default)}
+.fspop-lead code{font:var(--ds-type-code);padding:0 var(--ds-space-4);border-radius:var(--ds-radius-xs);background:var(--fill);color:var(--ds-fg-default)}
 .fspop-list{margin:0;padding:0;list-style:none;display:flex;flex-direction:column;gap:var(--ds-space-4)}
-.fspop-list li{display:flex;flex-direction:column;gap:var(--ds-space-2);padding:var(--ds-space-8);border-radius:var(--ds-radius-sm);background:var(--ds-element-rest)}
-.fspop-list li.cur{background:var(--ds-element-active)}
+.fspop-list li{display:flex;flex-direction:column;gap:var(--ds-space-2);padding:var(--ds-space-8);border-radius:var(--ds-radius-sm);background:var(--fill)}
+.fspop-list li.cur{background:var(--fill-hover)}
 .fspop-list li.yolo.cur{background:var(--ds-status-needs-bg)}
 .fspop-zt{display:flex;align-items:center;justify-content:space-between;gap:var(--ds-space-8)}
 .fspop-zt b{display:inline-flex;align-items:center;gap:var(--ds-space-4);font:var(--ds-type-strong);color:var(--ds-fg-default)}
@@ -3514,11 +3515,12 @@ function fsZoneIdx(val){
   return 0;
 }
 function fsConfState(val = fsMinConf()){
-  const idx = fsZoneIdx(val), zone = FS_ZONES[idx], pct = Math.round(val * 100), yolo = idx === 3;
+  const idx = fsZoneIdx(val), zone = FS_ZONES[idx], yolo = idx === 3;
+  const pct = val > 0 && val < 0.005 ? "<1" : String(Math.round(val * 100));
   const custom = Math.abs(val - zone.threshold) > 0.004;
   return {val, idx, zone, pct, yolo, custom, fillPct: (idx / (FS_ZONES.length - 1)) * 100, summary: zone.summary(pct)};
 }
-function fsConfSync(val){  // live drag preview in place without rebuilding the range input
+function fsConfSync(val){  // live drag preview and save settlement in place without rebuilding the range input
   const el = document.getElementById("fs-dial");
   if (!el) return;
   const st = fsConfState(val);
@@ -3536,14 +3538,14 @@ function fsConfSync(val){  // live drag preview in place without rebuilding the 
   if (ui.fsConfPop) fsConfPopRender();
 }
 function setFsConf(val){
-  const clamped = Math.round(Math.max(0, Math.min(1, Number(val))) * 10000) / 10000;
+  const n = Number(val);
+  if (!Number.isFinite(n)) return;
+  const clamped = Math.round(Math.max(0, Math.min(1, n)) * 10000) / 10000;
   const seq = ++ui.fsConfSeq;
   ui.fsConfDrag = null;
-  ui.fsConfPending = {val: clamped, seq};
+  ui.fsConfPending = {val: clamped, seq, saved: false};
   post({cmd: "fullsend", op: "confidence", value: clamped, seq});
   fsConfSync(clamped);
-  const desc = document.getElementById("fs-conf-desc");
-  if (desc) desc.dataset.saving = "1";
 }
 function fsConfPopPosition(pop){
   const btn = document.getElementById("fs-conf-info");
@@ -3570,6 +3572,17 @@ function fsConfPopRender(){
   const existing = document.getElementById("fs-conf-pop");
   if (!ui.fsConfPop || ui.view !== "fullsend" || ui.page) { existing?.remove(); ui.fsConfPop = false; return }
   const st = fsConfState();
+  if (existing) {
+    // Update active highlight and threshold text in place so snapshot refreshes preserve focus and scrollTop.
+    existing.querySelectorAll(".fspop-list li").forEach((li, i) => {
+      const z = FS_ZONES[i];
+      li.classList.toggle("cur", i === st.idx);
+      const sp = li.querySelector(".fspop-zt span");
+      if (sp && z) sp.textContent = i === st.idx && st.custom ? `${st.pct}% (custom)` : z.range;
+    });
+    fsConfPopPosition(existing);
+    return;
+  }
   const pop = h("div", {id: "fs-conf-pop", class: "fspop", role: "dialog", tabindex: "-1", "aria-label": "How the confidence dial works"},
     h("div", {class: "fspop-h"},
       h("h3", {}, "Confidence dial"),
@@ -3587,7 +3600,7 @@ function fsConfPopRender(){
         h("li", {}, "Human gates: sign-offs, held merges, keep-draft goals, and required forge approvals."),
         h("li", {}, "Safety guards: audit blocks, destructive git commands, and skipping failed checks."),
         h("li", {}, "Loop and branch limits: repeated-failure retry caps, unprovable rewritten branches, dirty worktrees, and unreachable models."))));
-  if (existing) existing.replaceWith(pop); else document.body.append(pop);
+  document.body.append(pop);
   fsConfPopPosition(pop);
   const btn = document.getElementById("fs-conf-info");
   if (btn) btn.setAttribute("aria-expanded", "true");
@@ -3610,6 +3623,13 @@ function fsDial(){
     const idx = Math.max(0, Math.min(FS_ZONES.length - 1, Math.round(Number(e.target.value))));
     setFsConf(FS_ZONES[idx].threshold);
   };
+  const endDrag = () => {
+    if (ui.fsConfDrag == null) return;
+    const v = ui.fsConfDrag;
+    ui.fsConfDrag = null;
+    if (Math.abs(v - fsMinConf()) > 1e-4) setFsConf(v);
+    else fsConfSync(fsMinConf());
+  };
   return h("div", {id: "fs-dial", class: "fsdial" + (st.yolo ? " yolo" : ""), "data-zone": st.zone.key, role: "region", "aria-label": "Full send confidence threshold"},
     h("span", {class: "fsdial-lbl"}, icon("sliders", 14), "Confidence"),
     h("div", {class: "fsdial-ctl"},
@@ -3617,7 +3637,8 @@ function fsDial(){
         h("div", {class: "fsdial-rail", "aria-hidden": "true"}, h("span", {class: "fsdial-fill", style: `--fs-pct:${st.fillPct}%`})),
         h("div", {class: "fsdial-ticks", "aria-hidden": "true"}, FS_ZONES.map((_, i) => h("i", {class: i <= st.idx ? "on" : null}))),
         h("input", {type: "range", id: "fs-conf-dial", class: "fsdial-range", min: "0", max: String(FS_ZONES.length - 1), step: "1", value: String(st.idx),
-          "aria-label": "Full send confidence dial", "aria-valuetext": valText, oninput: onInput, onchange: onChange})),
+          "aria-label": "Full send confidence dial", "aria-valuetext": valText, oninput: onInput, onchange: onChange,
+          onpointerup: endDrag, onpointercancel: endDrag, onblur: endDrag})),
       h("div", {class: "fsdial-zones", role: "group", "aria-label": "Confidence zones"}, FS_ZONES.map((z, i) =>
         h("button", {type: "button", id: "fs-conf-z-" + z.key, "data-zone": z.key, "aria-pressed": String(i === st.idx),
           title: `${z.name} (${z.range}): ${z.detail}`, onclick: () => setFsConf(z.threshold)}, z.name)))),
@@ -6578,6 +6599,7 @@ function renderMain(hasFullSend = fsPucks().length > 0){
   if (liveList) main.querySelector(":scope > .fsgap")?.remove();
   else {
     main.firstElementChild?._observer?.disconnect();
+    ui.fsConfDrag = null;  // never leave an uncommitted range drag stuck across a DOM rebuild
     main.replaceChildren();
   }
   main.classList.remove("ov", "fsmode"); main.style.overflowY = ""; ui.dk = {}; SEARCH.top = null;  // each view names its first match
@@ -8247,7 +8269,7 @@ function navMove(d){
   return true;
 }
 const isTyping = t => !!(t && t.closest && t.closest("input,textarea,select,[contenteditable]:not([contenteditable='false'])"));
-const inDialog = () => !!(ui.out || ui.answering || ui.stats || ui.dq.open || document.querySelector(".kdlg,.vzoom,#pp:not([hidden]),#hcard:focus-within"));
+const inDialog = () => !!(ui.out || ui.answering || ui.stats || ui.dq.open || ui.fsConfPop || document.querySelector(".kdlg,.vzoom,#pp:not([hidden]),#hcard:focus-within"));
 function centerKeys(e){  // true: handled
   const k = e.key;
   if (e.metaKey || e.ctrlKey || e.altKey || e.isComposing || isTyping(e.target) || inDialog()) return false;
@@ -8305,7 +8327,7 @@ function reconcilePending(snap){
     const ps = snap.pucks.filter(x => x.name === n && fsHold(x) !== undefined), at = ui.fsTwinOf[n]?.at;
     if (!ps.length || (at ? ps.every(x => !!x.full_send === fsHold(x)) : ui.fsing[n] === ps.some(x => x.full_send))) { delete ui.fsing[n]; delete ui.fsTwinOf[n] }
   }
-  if (ui.fsConfPending && snap.full_send && typeof snap.full_send.min_confidence === "number"
+  if (ui.fsConfPending?.saved && snap.full_send && typeof snap.full_send.min_confidence === "number"
       && Math.abs(snap.full_send.min_confidence - ui.fsConfPending.val) < 1e-4) ui.fsConfPending = null;
   if (ui.rescan && halves(snap).every(x => (x.host || "") in ui.rescan && (x.scanned || -1) !== ui.rescan[x.host || ""])) {  // every host's new scan landed (one not seen at the click waits for rescanned's grace)
     ui.rescan = 0;
@@ -8558,21 +8580,33 @@ window.mc = {
     if (!r.full_send) { delete ui.fsRanges[r.name]; if (ui.fsSel === r.name) ui.fsSel = null }
     relift(); render();
   },
-  fullsendConf(r){  // the app's answer to a Full send confidence dial save
+  fullsendConf(r){  // the app's answer to a Full send confidence dial save (or peer window broadcast without seq)
     if (!r || typeof r !== "object") return;
-    if (r.seq != null && ui.fsConfPending && r.seq < ui.fsConfPending.seq) return;
+    if (r.seq != null && r.seq < ui.fsConfSeq) return;  // always reject stale out-of-order replies from this window
     if (r.ok === false || r.error) {
       ui.fsConfPending = null; ui.fsConfDrag = null;
       note("Confidence dial didn't save", String(r.error || "no reason given"), true);
-      if (ui.view === "fullsend" && !ui.page) renderMain();
+      if (ui.view === "fullsend" && !ui.page) fsConfSync(fsMinConf());
       return;
     }
     const patch = {};
     for (const k of ["model", "effort", "label", "min_confidence", "zone", "yolo"]) if (r[k] !== undefined) patch[k] = r[k];
     if (ui.raw && typeof ui.raw === "object") ui.raw.full_send = Object.assign({}, ui.raw.full_send, patch);
     if (ui.snap && typeof ui.snap === "object") ui.snap.full_send = Object.assign({}, ui.snap.full_send, patch);
-    if (r.seq == null || r.seq >= ui.fsConfSeq) { ui.fsConfPending = null; ui.fsConfDrag = null }
-    if (ui.view === "fullsend" && !ui.page) renderMain();
+    if (r.seq == null) {
+      // Peer broadcast: adopt unless this window has an unacknowledged save in flight.
+      if (!ui.fsConfPending || ui.fsConfPending.saved) {
+        ui.fsConfDrag = null;
+        const v = typeof patch.min_confidence === "number" ? patch.min_confidence : fsMinConf();
+        ui.fsConfPending = {val: v, seq: ui.fsConfSeq, saved: true};
+      }
+    } else if (r.seq >= ui.fsConfSeq) {
+      // Keep held (saved: true) until a stream snapshot agrees so an in-flight pre-save frame cannot snap the dial back.
+      const v = typeof patch.min_confidence === "number" ? patch.min_confidence : ui.fsConfPending?.val ?? fsMinConf();
+      ui.fsConfPending = {val: v, seq: r.seq, saved: true};
+      ui.fsConfDrag = null;
+    }
+    if (ui.view === "fullsend" && !ui.page) fsConfSync(fsMinConf());
   },
   steward(r){
     if (!r || !r.name) return;
@@ -8741,7 +8775,7 @@ document.addEventListener("keydown", e => {
   else if (e.key === "Escape" && ui.view === "fullsend" && ui.fsSel && !ui.page) { const n = ui.fsSel; ui.fsSel = null; ui.fsCardWin = null; renderMain(); fsKeysFor(n)?.focus({preventScroll: true}) }  // its row, or its group's header when a fold or the search hides it
   else if (e.key === "Escape" && ui.drill && ui.view !== "fullsend" && ui.view !== "tasks") drill(null);  // the drill is the Overview's: hidden behind Full send / Chief's list, Esc leaves it be
   else if (e.key === "Escape" && navName(document.activeElement)) { lastRinged = ""; document.activeElement.blur(); scheduleDashSave() }  // j/k's ring goes
-  else if (e.key === "/" && !ui.page && !ui.stats && !/INPUT|TEXTAREA/.test(document.activeElement.tagName)) { const i = document.getElementById("q"); if (i) { e.preventDefault(); i.focus() } }
+  else if (e.key === "/" && !ui.page && !ui.stats && !ui.fsConfPop && !/INPUT|TEXTAREA/.test(document.activeElement.tagName)) { const i = document.getElementById("q"); if (i) { e.preventDefault(); i.focus() } }
 });
 document.addEventListener("pointerdown", e => {
   if (!ui.fsConfPop) return;

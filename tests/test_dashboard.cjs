@@ -7832,10 +7832,48 @@ test("full send confidence dial: detents, slider keyboard control, YOLO indicato
   assert.equal(await page.getAttribute("#fs-dial", "data-zone"), "yolo", "failed save did not revert dial");
   await page.click(".toast button[aria-label='Dismiss']");
 
-  // Hand-edited custom threshold in config.json displays exact percentage
+  // Hand-edited custom threshold in config.json displays exact percentage (and tiny > 0 shows <1%)
   await page.evaluate(s => mc.update(s), fsSnap({ts: 6, full_send: {model: "claude-opus-5-5", effort: "high", label: "Opus 5.5 · high", min_confidence: 0.65, zone: "balanced", yolo: false}}));
   assert.equal(await page.getAttribute("#fs-dial", "data-zone"), "balanced");
   assert.equal(await page.textContent("#fs-conf-badge"), "65%");
+  await page.evaluate(s => mc.update(s), fsSnap({ts: 7, full_send: {model: "claude-opus-5-5", effort: "high", label: "Opus 5.5 · high", min_confidence: 0.001, zone: "bold", yolo: false}}));
+  assert.equal(await page.getAttribute("#fs-dial", "data-zone"), "bold");
+  assert.equal(await page.textContent("#fs-conf-badge"), "<1%");
+
+  // Out-of-order seq replies, in-flight stream frame hold, and peer broadcast (no seq)
+  await page.evaluate(s => mc.update(s), fsSnap({ts: 8, full_send: {model: "claude-opus-5-5", effort: "high", label: "Opus 5.5 · high", min_confidence: 0.75, zone: "balanced", yolo: false}}));
+  await page.click("#fs-conf-z-bold");
+  await page.click("#fs-conf-z-yolo");
+  sent = await posts(page, "fullsend");
+  const [seqBold, seqYolo] = sent.slice(-2).map(m => m.seq);
+  // Newer YOLO reply arrives first, then stale pre-save snapshot arrives, then stale seqBold arrives: dial stays YOLO!
+  await page.evaluate(seq => mc.fullsendConf({ok: true, min_confidence: 0, zone: "yolo", yolo: true, seq}), seqYolo);
+  await page.evaluate(s => mc.update(s), fsSnap({ts: 9, full_send: {model: "claude-opus-5-5", effort: "high", label: "Opus 5.5 · high", min_confidence: 0.75, zone: "balanced", yolo: false}}));
+  assert.equal(await page.getAttribute("#fs-dial", "data-zone"), "yolo", "in-flight pre-save snapshot snapped dial back");
+  await page.evaluate(seq => mc.fullsendConf({ok: true, min_confidence: 0.5, zone: "bold", yolo: false, seq}), seqBold);
+  assert.equal(await page.getAttribute("#fs-dial", "data-zone"), "yolo", "stale out-of-order seq overwrote newer YOLO");
+  // Peer broadcast (no seq) from another window updates cleanly
+  await page.evaluate(() => mc.fullsendConf({ok: true, min_confidence: 0.9, zone: "cautious", yolo: false}));
+  assert.equal(await page.getAttribute("#fs-dial", "data-zone"), "cautious");
+  // Catch-up snapshot clears saved pending hold
+  await page.evaluate(s => mc.update(s), fsSnap({ts: 10, full_send: {model: "claude-opus-5-5", effort: "high", label: "Opus 5.5 · high", min_confidence: 0.9, zone: "cautious", yolo: false}}));
+
+  // Drag-and-return (input without change) and mid-drag snapshot rebuild never leave ui.fsConfDrag stuck
+  await page.evaluate(() => {
+    const r = document.getElementById("fs-conf-dial");
+    r.value = "3"; r.dispatchEvent(new Event("input", {bubbles: true}));
+    r.value = "0"; r.dispatchEvent(new Event("input", {bubbles: true}));
+    r.dispatchEvent(new Event("pointerup", {bubbles: true}));
+  });
+  assert.equal(await page.evaluate(() => ui.fsConfDrag), null, "drag-and-return left ui.fsConfDrag stuck");
+  await page.evaluate(() => {
+    const r = document.getElementById("fs-conf-dial");
+    r.value = "3"; r.dispatchEvent(new Event("input", {bubbles: true}));
+  });
+  assert.equal(await page.getAttribute("#fs-dial", "data-zone"), "yolo");
+  await page.evaluate(s => { s.pucks[2].why = "CI updated mid-drag"; s.pucks[2].sig += ":drag"; mc.update(s) }, fsSnap({ts: 11, full_send: {model: "claude-opus-5-5", effort: "high", label: "Opus 5.5 · high", min_confidence: 0.9, zone: "cautious", yolo: false}}));
+  assert.equal(await page.evaluate(() => ui.fsConfDrag), null, "mid-drag DOM rebuild left ui.fsConfDrag stuck");
+  assert.equal(await page.getAttribute("#fs-dial", "data-zone"), "cautious", "unsaved drag value lied after snapshot rebuild");
 });
 
 test("full send confidence dial: explainability popover, Escape/outside-click close, and 480px layout in light and dark (#743)", async page => {
@@ -7854,12 +7892,32 @@ test("full send confidence dial: explainability popover, Escape/outside-click cl
   assert.match(popText, /Always stops, even in YOLO/);
   assert.match(popText, /Human gates:.*sign-offs.*held merges/i);
 
+  // While popover is open, '?' and '/' do not bleed through to shortcuts sheet or search box
+  await page.keyboard.press("?");
+  assert.equal(await page.locator(".kdlg").count(), 0, "'?' opened shortcuts sheet behind open confidence popover");
+  await page.keyboard.press("/");
+  assert.notEqual(await page.evaluate(() => document.activeElement?.id), "q", "'/' stole focus to search behind open popover");
+
+  // Snapshot refresh updates popover in place without losing focus on close button
+  await page.focus("#fs-conf-pop-close");
+  await page.evaluate(s => mc.update(s), fsSnap({ts: 5, full_send: {model: "claude-opus-5-5", effort: "high", label: "Opus 5.5 · high", min_confidence: 0, zone: "yolo", yolo: true}}));
+  assert.equal(await page.evaluate(() => document.activeElement?.id), "fs-conf-pop-close", "snapshot refresh dropped focus inside popover");
+  assert.equal(await page.locator("#fs-conf-pop li[data-zone=yolo].cur").count(), 1, "popover highlight did not update in place");
+
   // Escape closes popover and restores focus to info button WITHOUT clearing selected row
   await page.keyboard.press("Escape");
   assert.equal(await page.locator("#fs-conf-pop").count(), 0);
   assert.equal(await page.getAttribute("#fs-conf-info", "aria-expanded"), "false");
   assert.equal(await page.evaluate(() => document.activeElement.id), "fs-conf-info");
   assert.equal(await page.evaluate(() => ui.fsSel), "plan-c", "Esc on popover cleared selected workspace");
+
+  // Selected zone button keeps a visible focus-visible ring when keyboard focused (Tab skips buttons on macOS WebKit without Full Keyboard Access)
+  await page.focus("#fs-conf-dial");
+  await page.keyboard.press("ArrowLeft"); await page.keyboard.press("ArrowRight");
+  await page.focus("#fs-conf-z-yolo");
+  const yoloFocus = await page.$eval("#fs-conf-z-yolo", el => ({active: document.activeElement === el, fv: el.matches(":focus-visible"), shadow: getComputedStyle(el).boxShadow}));
+  assert.ok(yoloFocus.active, "YOLO zone button was not focused");
+  if (ENGINE === "chromium" || yoloFocus.fv) assert.notEqual(yoloFocus.shadow, "none", `selected YOLO zone button lost its focus-visible ring: ${JSON.stringify(yoloFocus)}`);
 
   // Outside click closes popover
   await page.click("#fs-conf-info");

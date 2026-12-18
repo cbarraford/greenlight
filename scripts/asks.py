@@ -32,6 +32,9 @@ CACHE_SECS = 24 * 3600
 LATE_SECS = 24 * 3600  # an answer found older than this is not carried out
 TICK_KINDS = ("agent-stuck",)  # kinds whose own answers the tick reads; any other kind's are Chief's to act on, from the chat
 NEVER_AUTO = ("signoff", "merge-held", "goal", "asked", "promotion", "demotion")  # asked: you opened its answer window for it
+# Additional kinds Full send written questions never auto-answer (kept outside NEVER_AUTO so opt-in deadline defaults stay eligible).
+DIAL_GUARD_KINDS = frozenset({"keep-draft"})
+LOCAL_HOLD_STATES = frozenset({"diverged", "dirty", "rebase", "merging"})
 OVERRIDE_RE = re.compile(r"\b(?:anyway|despite|bypass|override|skip|discard|accept|delete)\b", re.I)
 PAST_GATE_RE = re.compile(r"\b(?:anyway|despite|bypass|override|skip|past)\b", re.I)  # with a push: the audit refuses it whoever asks
 RISKY_SAY_RE = re.compile(r"reset --hard|checkout -- |clean -[a-z]*f[a-z]*|--no-verify|\bgh pr merge|glab mr merge", re.I)
@@ -292,8 +295,8 @@ def _bar_entry(e, repo, kind, answer):
 
 
 def _dial_bar():
-    """Default confidence bar for Full send written answers, reflecting the confidence dial.
-    Balanced (0.75, default) keeps SURE (0.9); Cautious (> 0.75) raises it (1.0 -> inf: always ask);
+    """Default confidence bar for Full send acting written answers, reflecting the confidence dial.
+    Balanced (0.75, default) and Cautious (0.90) keep SURE (0.9); values > 0.90 raise it (1.0 -> inf: always ask);
     Bold (< 0.75) lowers it to the dial's threshold; YOLO (0.0) lowers it to 0.0."""
     import fullsend  # noqa: PLC0415
     thresh = fullsend.min_confidence()
@@ -309,10 +312,16 @@ def _dial_bar():
 def bar(row, kind, answer):
     """How sure the writer must be before `answer` (an answer id) is given for you: the first matching autonomy.json `written_bar`
     entry's min for an answer that sends an agent (infinity for a min of 1.0: never), else the Full send confidence dial's bar
-    (SURE at default 0.75). kind: resolved and slugged, as compose makes it."""
+    (SURE at default 0.75). Non-acting answers (caller options like o0) and diverged branches never drop below SURE. kind: resolved and slugged."""
     import autonomy  # noqa: PLC0415
+    import fullsend  # noqa: PLC0415
     if answer not in ACTING:
-        return _dial_bar()
+        return SURE
+    local = ""
+    with contextlib.suppress(Exception):
+        local = fullsend.relation(row)
+    if local in LOCAL_HOLD_STATES:
+        return SURE
     try:
         entries = autonomy.settings().get("written_bar")
     except AttributeError:  # a hand-edited autonomy.json that isn't an object: no bar of its own
@@ -479,8 +488,13 @@ def compose(text, key, ws, kind, ask, auto_ok=False, *, never_auto=False):
     body, first, auto = _text(row, f, q), answers[0] if answers else None, None
     # what the record calls it: from the key or the step when none is given (stage keys like ci_green, slugged as entries' kinds are)
     kind_r = decisions.slug(decisions.kind_of(kind, key, [decisions.situation(row)]))
-    if first and led and not looped and q["confidence"] >= bar(row, kind_r, first["id"]) and kind_r not in NEVER_AUTO and not overrides(first, raw) \
-            and not risky_say(first.get("say")):
+    local = ""
+    with contextlib.suppress(Exception):
+        import fullsend  # noqa: PLC0415
+        local = fullsend.relation(row)
+    local_blocked = local in ("dirty", "rebase", "merging")
+    if (first and led and not looped and not local_blocked and kind_r not in NEVER_AUTO and kind_r not in DIAL_GUARD_KINDS
+            and q["confidence"] >= bar(row, kind_r, first["id"]) and not overrides(first, raw) and not risky_say(first.get("say"))):
         mine = first["id"] in ACTING or first["id"] == "o0" and kind in TICK_KINDS and (auto_ok or not ask)
         if mine and not _acted_before(row, decisions.load()):
             auto = 0

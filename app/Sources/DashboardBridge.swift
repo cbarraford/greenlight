@@ -327,28 +327,13 @@ extension App {
                 return
             }
             let valStr = String(format: "%.4f", num.doubleValue)
-            var out = ""
-            let h = host
-            greenlight.log(.greenlight, "Full send", .action, "confidence \(valStr)")
-            let args = " --min-confidence \(shellQuote(valStr))"
-            if h != "local" { ssh("\(pyCmd(on: "local"))/dash.py fullsend config\(args)", on: "local") }
-            ssh("\(pyCmd(on: h))/dash.py fullsend config\(args)", on: h, onLine: { out += $0 }, onExit: { [weak self] code in
-                var obj = (out.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] })
-                    ?? ["ok": false, "error": noAnswer(h, code)]
-                if let seq { obj["seq"] = seq }
-                guard (obj["ok"] as? Bool) == true, obj["error"] == nil else {
-                    return from.callJS("window.mc && mc.fullsendConf", [obj])
-                }
-                if var snap = self?.serverSnapObj {
-                    var fs = (snap["full_send"] as? [String: Any]) ?? [:]
-                    for k in ["model", "effort", "label", "min_confidence", "zone", "yolo"] where obj[k] != nil { fs[k] = obj[k] }
-                    snap["full_send"] = fs
-                    self?.serverSnapObj = snap
-                }
-                for w in self?.webs ?? [] where self?.readyDash.contains(ObjectIdentifier(w)) == true {
-                    w.callJS("window.mc && mc.fullsendConf", [obj])
-                }
-            })
+            fsConfLatestGen += 1
+            if fsConfSaving {
+                fsConfQueued = (valStr: valStr, seq: seq, from: from)
+            } else {
+                fsConfSaving = true
+                runFullSendConfSave(valStr: valStr, seq: seq, gen: fsConfLatestGen, from: from)
+            }
         }
         if cmd == "fullsend", let op = b["op"] as? String, ["on", "off"].contains(op), let name = b["name"] as? String {
             guard isWsName(name) else { from.callJS("window.mc && mc.fullsend", [["ok": false, "name": name, "error": badNameErr]]); return }
@@ -509,5 +494,58 @@ extension App {
             }
         }
         decisionHandler(.cancel)
+    }
+
+    private func patchFullSendSnapshots(_ obj: [String: Any]) {
+        let keys = Set(["model", "effort", "label", "min_confidence", "zone", "yolo"])
+        let patch = obj.filter { keys.contains($0.key) }
+        guard !patch.isEmpty else { return }
+        func apply(_ snap: inout [String: Any]?) {
+            guard var s = snap else { return }
+            var fs = (s["full_send"] as? [String: Any]) ?? [:]
+            for (k, v) in patch { fs[k] = v }
+            s["full_send"] = fs
+            snap = s
+        }
+        apply(&serverSnapObj)
+        apply(&localSnapObj)
+        apply(&dashSnapObj)
+        serverStreamState.patchFullSend(patch)
+        localStreamState.patchFullSend(patch)
+        dashSnapJSON = nil
+    }
+
+    private func runFullSendConfSave(valStr: String, seq: Int?, gen: Int, from: WKWebView) {
+        let h = host
+        let remote = !isLocalHost(h)
+        var out = ""
+        greenlight.log(.greenlight, "Full send", .action, "confidence \(valStr)")
+        let args = " --min-confidence \(shellQuote(valStr))"
+        ssh("\(pyCmd(on: h))/dash.py fullsend config\(args)", on: h, onLine: { out += $0 }, onExit: { [weak self, weak from] code in
+            guard let self else { return }
+            let next = self.fsConfQueued
+            self.fsConfQueued = nil
+            let parsed = (out.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] })
+                ?? ["ok": false, "error": noAnswer(h, code)]
+            let ok = (parsed["ok"] as? Bool) == true && parsed["error"] == nil
+            if ok && gen == self.fsConfLatestGen {
+                if remote { ssh("\(pyCmd(on: "local"))/dash.py fullsend config\(args)", on: "local") }
+                self.patchFullSendSnapshots(parsed)
+                var originObj = parsed
+                if let seq { originObj["seq"] = seq }
+                for w in self.webs where self.readyDash.contains(ObjectIdentifier(w)) {
+                    w.callJS("window.mc && mc.fullsendConf", [w === from ? originObj : parsed])
+                }
+            } else if !ok && gen == self.fsConfLatestGen, let from {
+                var errObj = parsed
+                if let seq { errObj["seq"] = seq }
+                from.callJS("window.mc && mc.fullsendConf", [errObj])
+            }
+            if let next {
+                self.runFullSendConfSave(valStr: next.valStr, seq: next.seq, gen: self.fsConfLatestGen, from: next.from)
+            } else {
+                self.fsConfSaving = false
+            }
+        })
     }
 }

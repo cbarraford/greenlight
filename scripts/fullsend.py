@@ -7,7 +7,7 @@ you held, a forge or repo that requires a human approval, a call Chief isn't sur
     fullsend.py off <workspace>            give it back: Chief stops driving it; its agent and work stay
     fullsend.py list [--json]              the workspaces in full send
     fullsend.py integrate --full-send-generation G --head SHA   update a repeatedly conflicting branch under forge policy
-    fullsend.py config [--model M] [--effort E]   print (or change) the full-send model, as JSON
+    fullsend.py config [--model M] [--effort E] [--min-confidence V]   print (or change) the full-send model and confidence threshold, as JSON
 
 $GREENLIGHT_HOME/fullsend.json: {"members": {<worktree path>: {"name", "card", "since", "prev_steward"}}}.
 config.json "full_send": {"model": "claude-opus-5-5", "effort": "high"}: the model is any id or `harness:model` spec
@@ -40,13 +40,12 @@ DEFAULTS = {"model": "claude-opus-5-5", "effort": "high"}
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 DEFAULT_MIN_CONFIDENCE = 0.75
 YOLO_THRESHOLD = 0.0
-CONFIDENCE_LEVELS = (
-    ("cautious", 0.90),
-    ("balanced", 0.75),
-    ("bold", 0.50),
-    ("yolo", 0.0),
-)
-CONFIDENCE_ZONES = dict(CONFIDENCE_LEVELS)
+CONFIDENCE_ZONES = {
+    "cautious": 0.90,
+    "balanced": 0.75,
+    "bold": 0.50,
+    "yolo": 0.0,
+}
 
 
 def norm(path):
@@ -840,12 +839,20 @@ def label(c=None):
     return f"{' '.join(out)} · {c['effort']}"
 
 
-def _valid_confidence(val):
+def valid_confidence(val):
     """Return float in [0.0, 1.0] when valid (not bool, finite), else None."""
     if isinstance(val, bool) or not isinstance(val, int | float):
         return None
     f = float(val)
-    return round(f, 4) if math.isfinite(f) and 0.0 <= f <= 1.0 else None
+    if not (math.isfinite(f) and 0.0 <= f <= 1.0):
+        return None
+    r = round(f, 4)
+    return 0.0 if r == 0 else r
+
+
+def _resolve_confidence(threshold=None):
+    val = min_confidence() if threshold is None else valid_confidence(threshold)
+    return DEFAULT_MIN_CONFIDENCE if val is None else val
 
 
 def parse_confidence(raw):
@@ -858,7 +865,7 @@ def parse_confidence(raw):
             raw = float(s)
         except ValueError:
             raise ValueError(f"confidence must be 0.0-1.0 or one of {', '.join(CONFIDENCE_ZONES)}") from None
-    v = _valid_confidence(raw)
+    v = valid_confidence(raw)
     if v is None:
         raise ValueError(f"confidence must be 0.0-1.0 or one of {', '.join(CONFIDENCE_ZONES)}")
     return v
@@ -871,15 +878,13 @@ def min_confidence(default=DEFAULT_MIN_CONFIDENCE):
     except (OSError, ValueError):
         return default
     orch = raw.get("orchestrator") if isinstance(raw, dict) else None
-    val = _valid_confidence(orch.get("min_confidence")) if isinstance(orch, dict) else None
+    val = valid_confidence(orch.get("min_confidence")) if isinstance(orch, dict) else None
     return default if val is None else val
 
 
 def confidence_zone(threshold=None):
     """Map a confidence threshold in [0.0, 1.0] to its named zone: cautious, balanced, bold, or yolo."""
-    val = min_confidence() if threshold is None else _valid_confidence(threshold)
-    if val is None:
-        val = DEFAULT_MIN_CONFIDENCE
+    val = _resolve_confidence(threshold)
     if val <= YOLO_THRESHOLD:
         return "yolo"
     if val <= 0.60:
@@ -891,15 +896,13 @@ def confidence_zone(threshold=None):
 
 def is_yolo(threshold=None):
     """True when the confidence threshold is at its minimum (0.0), eliminating confidence-based pauses."""
-    val = min_confidence() if threshold is None else _valid_confidence(threshold)
+    val = min_confidence() if threshold is None else valid_confidence(threshold)
     return val is not None and val <= YOLO_THRESHOLD
 
 
 def confidence_info(threshold=None):
     """Public confidence snapshot fields for Full send UI and CLI."""
-    val = min_confidence() if threshold is None else _valid_confidence(threshold)
-    if val is None:
-        val = DEFAULT_MIN_CONFIDENCE
+    val = _resolve_confidence(threshold)
     return {"min_confidence": val, "zone": confidence_zone(val), "yolo": is_yolo(val)}
 
 
@@ -968,9 +971,11 @@ def main(argv=None):
             return 1
     if a.cmd == "config":
         try:
+            # Validate all supplied inputs before mutating config.json so invalid combined flags never partially write.
+            parsed_conf = parse_confidence(a.min_confidence) if a.min_confidence is not None else None
             c = set_conf(a.model, a.effort) if a.model or a.effort else conf()
-            ci = set_min_confidence(a.min_confidence) if a.min_confidence is not None else confidence_info()
-        except ValueError as e:
+            ci = set_min_confidence(parsed_conf) if parsed_conf is not None else confidence_info()
+        except (ValueError, OSError) as e:
             print(json.dumps({"ok": False, "error": str(e)}))
             return 1
         print(json.dumps({"ok": True, **c, "label": label(c), **ci}))

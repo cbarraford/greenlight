@@ -755,6 +755,14 @@ struct DashStreamState {
     private var thumbsCache = [String: Any]()
     private var thumbsOrder = [String]()
 
+    mutating func patchFullSend(_ fields: [String: Any]) {
+        guard var snap = lastSnap, !fields.isEmpty else { return }
+        var fs = (snap["full_send"] as? [String: Any]) ?? [:]
+        for (k, v) in fields { fs[k] = v }
+        snap["full_send"] = fs
+        lastSnap = snap
+    }
+
     mutating func reset() {
         lastSeq = nil
         lastRev = nil

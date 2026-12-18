@@ -153,7 +153,7 @@ def _min_confidence():
     live = fullsend.min_confidence(default=None)
     if live is not None:
         return live
-    v = fullsend._valid_confidence(OPTS.get("min_confidence"))
+    v = fullsend.valid_confidence(OPTS.get("min_confidence"))
     return fullsend.DEFAULT_MIN_CONFIDENCE if v is None else v
 
 
@@ -166,17 +166,18 @@ def _triage_rig_min(thresh=None):
     return min(TRIAGE_RIG_MIN, t)
 
 
-def _released_by_dial(cached, answered, generation):
-    """True when lowering the Full send confidence dial clears a cached confidence-only fork hold."""
+def _released_by_dial(r, cached, answered, generation):
+    """True when lowering the Full send confidence dial clears a cached confidence-only fork hold.
+    Excludes pre-handoff verdicts (stale_for_full_send must re-judge those on the Full send model first)."""
     if (not generation or not cached or answered or cached.get("human_only") or cached.get("awaiting_nonagent")
-            or cached.get("choice") != FORK[-1]):
+            or cached.get("choice") != FORK[-1] or stale_for_full_send(r, cached, answered)):
         return False
-    picked, conf = cached.get("picked"), cached.get("confidence")
+    picked, conf = cached.get("picked"), fullsend.valid_confidence(cached.get("confidence"))
     provider = str(cached.get("provider") or "local")
-    if (picked not in (FORK[0], FORK[1]) or isinstance(conf, bool) or not isinstance(conf, int | float)
+    if (picked not in (FORK[0], FORK[1]) or conf is None
             or provider in ("rule", "user", "auto", "deadline") or provider.startswith(("local", "decide error"))):
         return False
-    return float(conf) >= _min_confidence()
+    return conf >= _min_confidence()
 
 
 def decide_choice(state, question, options, context="", model=None):
@@ -2102,6 +2103,7 @@ def parked(r, cards, records):
         return False
     answered = fork_answer(v, records)
     return (not (answered and answered.get("choice") == 0) and not stale_for_full_send(r, v, answered)
+            and not _released_by_dial(r, v, answered, fullsend.generation(r))
             and not publish_unparks(r, card, records))
 
 
@@ -2316,13 +2318,12 @@ def _plan_agent_fork(r, card, nxt, s, why, judge, records, attempts, generation)
         cached = {**cached, "choice": FORK[-1], "provider": "user", "done": True, "why": "the user left it"}
         if judge:
             set_fork(r["card"], s, cached, ws_state.fork_token(card))
-    if _released_by_dial(cached, answered, generation):
-        cached = {**cached, "choice": cached["picked"], "done": False}
-        if judge:
-            set_fork(r["card"], s, cached, ws_state.fork_token(card))
     stale = None
     if stale_for_full_send(r, cached, answered):
         stale, why, cached = cached, cached.get("why") or why, None
+    elif _released_by_dial(r, cached, answered, generation):
+        # Release in memory only; record_dispatch persists done=True on actual launch so a skipped tick never locks in a lowered dial.
+        cached = {**cached, "choice": cached["picked"], "done": False, "dial_released": True}
     if not judge and not cached:
         return {"do": "fork", "sig": s, "why": why}, False, records
     if stale and stale.get("rejudge_at") and time.time() - stale["rejudge_at"] < REJUDGE_EVERY:
@@ -2350,10 +2351,11 @@ def _judge_new_fork(r, card, nxt, s, why, stale, generation):
         return None, {"do": "skip", "why": "Full send handoff changed during judgment"}
     thresh = _min_confidence()
     provider = str(ans.get("provider") or "local")
-    low = ans.get("confidence", 0) < thresh or provider.startswith(("local", "decide error"))
+    conf_v = fullsend.valid_confidence(ans.get("confidence"))
+    low = conf_v is None or conf_v < thresh or provider.startswith(("local", "decide error"))
     cached = {"choice": FORK[-1] if low else ans["choice"], "picked": ans["choice"], "confidence": ans.get("confidence"),
               "provider": ans.get("provider"), "why": why, "ts": int(time.time()), **ci_mark(r)}
-    if generation and not stale and str(ans.get("provider") or "local").startswith(("local", "decide error")):
+    if generation and not stale and provider.startswith(("local", "decide error")):
         stale = cached | {"choice": FORK[-1], "retry_model": True, "human_only": True}
     if stale and (cached := rejudged(stale, cached, ans)) is None:
         fails = stale.get("rejudge_fails", 0) + 1
@@ -3199,7 +3201,7 @@ def fullsend_triage(rows):
         who = [ans.get(str(i)) or {} for i in range(len(gaps))]
         rig_min = _triage_rig_min()
         provable = [g for g, a in zip(gaps, who) if a.get("choice") == "builder"]
-        rig = [g for g, a in zip(gaps, who) if a.get("choice") == "rig" and a.get("confidence", 0) >= rig_min]
+        rig = [g for g, a in zip(gaps, who) if a.get("choice") == "rig" and (c := fullsend.valid_confidence(a.get("confidence"))) is not None and c >= rig_min]
         if not (rec := greenlight.verify_triage(r["project"], mr["iid"], v.get("sha"), provable, rig_only=rig)):
             continue
         mr["verify"] = greenlight.verify_status(r["project"], mr["iid"], mr.get("sha"))
@@ -4005,8 +4007,8 @@ def _record_dispatch_success(r, name, a, key, ref, agent, v, assignment, gate, t
         if record_dispatch(r, a["sig"], agent, v, expected=assignment) is False:
             done.append(f"dispatch recording failed on {name}: accepted launch belongs to an older card assignment")
             return done
-        if v and v.get("rejudged") and (old := v.get("ping_key")) and old in greenlight.pinged():
-            greenlight.resolve(old, "full send: its model judged it again and acted")
+        if v and (v.get("rejudged") or v.get("dial_released")) and (old := v.get("ping_key")) and old in greenlight.pinged():
+            greenlight.resolve(old, "full send: confidence dial lowered and acted" if v.get("dial_released") else "full send: its model judged it again and acted")
         if a.get("publish"):  # once it launched: one question open at a time, never a stale one, never none
             for old in [k for k in greenlight.pinged() if k.startswith(f"@stuck:{r['card']}:publish@")]:
                 greenlight.resolve(old, "a fresh audit took it over")

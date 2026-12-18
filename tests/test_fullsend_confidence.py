@@ -168,6 +168,16 @@ def test_fullsend_cli_config_min_confidence(fs_env, capsys):
     assert "confidence" in err["error"]
     assert fullsend.min_confidence() == 0.5  # unchanged after error
 
+    # Combined flags with invalid confidence must not partially write model/effort
+    assert fullsend.main(["config", "--model", "gpt-6", "--min-confidence", "9.9"]) == 1
+    assert json.loads(capsys.readouterr().out)["ok"] is False
+    assert fullsend.conf()["model"] == "claude-opus-5-5"
+
+    # Negative zero normalizes to positive 0.0 (never "-0.0" in JSON)
+    assert fullsend.main(["config", "--min-confidence", "-0.0"]) == 0
+    assert json.loads(capsys.readouterr().out)["min_confidence"] == 0.0
+    assert "-0.0" not in (fullsend.STATE / "config.json").read_text()
+
 
 def test_dash_cli_fullsend_config_roundtrip(tmp_path):
     import os
@@ -245,33 +255,67 @@ def test_orchestrate_live_fork_threshold_and_yolo_boundaries(fs_env, tmp_path, m
         verdict, skip = orchestrate._judge_new_fork(row, card, row["next"], f"ci_green@abc:{bad_provider}", "same commit", None, gen)
         assert verdict is None and skip is not None and skip["do"] == "skip"
 
+    # YOLO safety boundary 3: None or NaN confidence from a model stays safe and never crashes
+    for bad_conf in (None, float("nan")):
+        v_bad = run_fork({"choice": orchestrate.FORK[0], "confidence": bad_conf, "provider": "claude"}, f"ci_green@abc:{bad_conf}")
+        assert v_bad["choice"] == orchestrate.FORK[-1]
 
-def test_lowering_dial_releases_confidence_hold_but_never_human_only(fs_env, tmp_path):
-    _, fullsend, _, orchestrate, _, _, _, ws_state, _ = fs_env
+
+def test_lowering_dial_releases_confidence_hold_but_never_human_only(fs_env, tmp_path, monkeypatch):
+    _, fullsend, _, orchestrate, _, _, _, ws_state, greenlight = fs_env
     row = _make_row(tmp_path, "ws-rel", full_send_mod=fullsend)
     gen = fullsend.generation(row)
     sig = "ci_green@abc1234"
+    since = fullsend.entry(row)["since"]
 
-    # Cached confidence-only hold at Balanced (0.75)
+    # Cached confidence-only hold made AFTER joining Full send, at Balanced (0.75)
     fullsend.set_min_confidence("balanced")
-    held = {"choice": orchestrate.FORK[-1], "picked": orchestrate.FORK[0], "confidence": 0.62, "provider": "claude", "done": True}
-    assert orchestrate._released_by_dial(held, None, gen) is False
+    held = {"choice": orchestrate.FORK[-1], "picked": orchestrate.FORK[0], "confidence": 0.62, "provider": "claude",
+            "done": True, "ts": since + 10, "ping_key": "@stuck:ws-rel:ci"}
+    assert orchestrate._released_by_dial(row, held, None, gen) is False
 
-    # Lower dial to Bold (0.50): confidence-only hold is released
+    # Lower dial to Bold (0.50): confidence-only hold is released in memory only, parked() agrees
     fullsend.set_min_confidence("bold")
-    assert orchestrate._released_by_dial(held, None, gen) is True
+    assert orchestrate._released_by_dial(row, held, None, gen) is True
 
-    # Verify _resolve_fork applies the release and keeps human_only / user-answered holds stopped
     card = ws_state.load(row["card"])
     card["forks"][sig] = dict(held)
     ws_state.save(card)
+    assert orchestrate.parked(row, {row["card"]: card}, []) is False
+
     act, consumed, _ = orchestrate._plan_agent_fork(row, card, row["next"], sig, "same commit", True, [], 0, gen)
     assert act["verdict"]["choice"] == orchestrate.FORK[0]
     assert act["verdict"]["done"] is False
+    assert act["verdict"]["dial_released"] is True
     assert consumed is True
 
-    # Safety boundaries: YOLO must NEVER release human_only, rule, local, user-answered, or model-chose-ask holds
+    # Disk must NOT be mutated during plan(); raising the dial back up before launch stays paused!
+    assert ws_state.load(row["card"])["forks"][sig]["choice"] == orchestrate.FORK[-1]
+    fullsend.set_min_confidence("cautious")
+    assert orchestrate.parked(row, {}, []) is True
+    act2, consumed2, _ = orchestrate._plan_agent_fork(row, ws_state.load(row["card"]), row["next"], sig, "same commit", True, [], 0, gen)
+    assert act2["verdict"]["choice"] == orchestrate.FORK[-1] and consumed2 is False
+
+    # Pre-handoff verdict (ts < member.since) must go to stale_for_full_send, NOT _released_by_dial
     fullsend.set_min_confidence("yolo")
+    pre_handoff = dict(held, ts=since - 100)
+    assert orchestrate.stale_for_full_send(row, pre_handoff, None) is True
+    assert orchestrate._released_by_dial(row, pre_handoff, None, gen) is False
+
+    # Launching a dial-released fork resolves its open ping_key
+    greenlight.pinged({held["ping_key"]: since + 10})
+    resolved: list[tuple[str, str]] = []
+    monkeypatch.setattr(greenlight, "resolve", lambda k, why: resolved.append((k, why)))
+    monkeypatch.setattr(orchestrate, "record_dispatch", lambda *a, **kw: "a1")
+    monkeypatch.setattr(orchestrate, "launched_model", lambda *a: "claude-opus-5-5")
+    monkeypatch.setattr(orchestrate, "log", lambda *a, **kw: None)
+    orchestrate._record_dispatch_success(
+        row, row["name"], {"sig": sig, "action": "fix CI"}, row["card"], "#42", "claude",
+        act["verdict"], "a1", None, None, [],
+    )
+    assert resolved and resolved[0][0] == held["ping_key"]
+
+    # Safety boundaries: YOLO must NEVER release human_only, rule, local, user-answered, or model-chose-ask holds
     for blocked in (
         held | {"human_only": True},
         held | {"provider": "rule"},
@@ -280,8 +324,8 @@ def test_lowering_dial_releases_confidence_hold_but_never_human_only(fs_env, tmp
         held | {"picked": orchestrate.FORK[-1]},
         held | {"awaiting_nonagent": True},
     ):
-        assert orchestrate._released_by_dial(blocked, None, gen) is False
-    assert orchestrate._released_by_dial(held, {"choice": 1, "answer": "leave it"}, gen) is False
+        assert orchestrate._released_by_dial(row, blocked, None, gen) is False
+    assert orchestrate._released_by_dial(row, held, {"choice": 1, "answer": "leave it"}, gen) is False
 
 
 def test_fullsend_triage_respects_confidence_dial_and_keeps_person_gate(fs_env, tmp_path, monkeypatch):
@@ -348,6 +392,10 @@ def test_asks_bar_and_yolo_safety_boundaries(fs_env, tmp_path, monkeypatch):
     assert asks.bar(row, "agent-stuck", "tell") == 0.5
     fullsend.set_min_confidence("yolo")
     assert asks.bar(row, "agent-stuck", "tell") == 0.0
+    # Non-acting options (o0) always stay at SURE even in YOLO
+    assert asks.bar(row, "agent-stuck", "o0") == asks.SURE
+    # keep-draft remains eligible for opt-in deadline defaults while blocked from YOLO written auto-answers
+    assert autonomy.deadline_eligible("keep-draft") is True
 
     # Explicit autonomy.json written_bar rule still wins over YOLO
     autonomy.set_written_bar(1.0, repo="acme/repo")
@@ -374,10 +422,22 @@ def test_asks_bar_and_yolo_safety_boundaries(fs_env, tmp_path, monkeypatch):
     q_ok = asks.compose("CI failed.\nOptions: retry | leave it", "@stuck:ws-asks", [row["id"]], "agent-stuck", False)
     assert q_ok["auto"] == 0
 
-    # Hard safety boundary 1: merge-held and signoff NEVER auto-answer even in YOLO
-    for gate_kind in ("merge-held", "signoff"):
-        q_gate = asks.compose("Held merge.\nOptions: merge now | keep waiting", f"@{gate_kind}:ws-asks", [row["id"]], gate_kind, False)
+    # Hard safety boundary 1: merge-held, signoff, and keep-draft NEVER auto-answer even in YOLO
+    for gate_kind in ("merge-held", "signoff", "keep-draft"):
+        q_gate = asks.compose("Held gate.\nOptions: proceed | keep waiting", f"@{gate_kind}:ws-asks", [row["id"]], gate_kind, False)
         assert q_gate["auto"] is None
+
+    # Hard safety boundary 1b: unprovable diverged (:publish@), dirty, rebase, and merging worktrees NEVER auto-answer in YOLO
+    for rel_state, k in (
+        ("diverged", fullsend.hold_key(row, "deadbeef", "diverged")),
+        ("dirty", "@stuck:ws-asks"),
+        ("rebase", "@stuck:ws-asks"),
+        ("merging", "@stuck:ws-asks"),
+    ):
+        monkeypatch.setattr(fullsend, "relation", lambda *a, s=rel_state: s)
+        q_loc = asks.compose("Local branch hold.\nOptions: Push it | Leave it", k, [row["id"]], "agent-stuck", True, auto_ok=True)
+        assert q_loc["auto"] is None, f"YOLO auto-answered on {rel_state}"
+    monkeypatch.setattr(fullsend, "relation", lambda *a: "synchronized")
 
     # Hard safety boundary 2: risky_say (git reset --hard / --no-verify) NEVER auto-answers in YOLO
     risky_reply = {
