@@ -2183,6 +2183,24 @@ def _augment_agent_cmd(
     return [*cmd, *extra]
 
 
+def _ensure_bughunt_agy_models(
+    chain: list[tuple[str, str | None, str | None]],
+) -> list[tuple[str, str | None, str | None]]:
+    """Guarantee every agy candidate in bughunt carries a valid model slug (agy exits 3 without one)."""
+    if not hasattr(harness, "default_agy_model"):
+        return chain
+    resolved: list[tuple[str, str | None, str | None]] = []
+    seen_keys: set[tuple[str, str | None]] = set()
+    for h, m, e in chain:
+        if h == "agy" and not m:
+            m = harness.default_agy_model()
+        key = (h, harness.effective_model(h, m))
+        if key not in seen_keys:
+            seen_keys.add(key)
+            resolved.append((h, m, e))
+    return resolved
+
+
 def agent_candidates(
     agents: list[str] | None, mode: str, author: str | None = None, *, record: bool = False,
 ) -> list[tuple[str, str | None, str | None]]:
@@ -2197,6 +2215,8 @@ def agent_candidates(
     # The first entry names the harness alone. Surface its pins to lifecycle callers too.
     if chain and chain[0] == (primary, None, None):
         chain[0] = (primary, *harness.default_model_for(primary, slot))
+    if slot == "bughunt":
+        chain = _ensure_bughunt_agy_models(chain)
     if mode == "review":
         chain = [entry for entry in chain if entry[0] in harness.REVIEW_CONTROLS]
     if slot == "review" and author:
@@ -2271,6 +2291,8 @@ def run_agent_with_fallback(
         last_eng = eng
         started = time.time()
         has_next = idx + 1 < len(candidates)
+        if eng == "agy" and not model and hasattr(harness, "default_agy_model"):
+            model = harness.default_agy_model()
         try:
             argv_kw: dict[str, Any] = {"stream": False, "tools": use_tools}
             if not use_tools:

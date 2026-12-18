@@ -100,6 +100,7 @@ H: dict[str, dict[str, Any]] = {
     "agy": {"safe": ["--mode", "accept-edits"], "bypass": ["--dangerously-skip-permissions"], "system": False},
 }
 HAIKU = "claude-haiku-5-5"  # the cheap default for background calls when Claude runs them
+DEFAULT_AGY_MODEL = "gemini-4-neon-medium"
 EFFORT_SUFFIX = re.compile(r"-(low|medium|high|xhigh|max)$")  # agy bakes effort into its model ids
 ALIASES = {"antigravity": "agy", "claude-code": "claude", "claude code": "claude", "gemini-cli": "gemini"}  # ADE-specific agent identifiers -> greenlight's harness name
 SESSION_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")  # fullmatch: ASCII-only safe session/conversation ID token (matches Swift & JS)
@@ -764,6 +765,35 @@ def _config_fallbacks(slot: str | None = None) -> list[tuple[str, str | None]]:
     return []
 
 
+def _cached_agy_models() -> list[str]:
+    """Read-only lookup of cached agy model slugs from STATE/models-agy.json (never spawns a subprocess)."""
+    from greenlight import STATE  # noqa: PLC0415
+
+    try:
+        with (STATE / "models-agy.json").open() as f:
+            d = json.load(f)
+        rows = _valid_rows(d.get("models") if isinstance(d, dict) else None)
+    except (OSError, ValueError, TypeError):
+        return []
+    return [slug for slug, _ in rows]
+
+
+def default_agy_model() -> str:
+    """Return a valid agy model slug when no model is explicitly configured.
+    Prefers harnesses.agy.model, else the bundled default if present in (or absent from) the cached catalog,
+    else the first gemini-* (or any) model in the cached catalog."""
+    configured = conf("agy").get("model")
+    if isinstance(configured, str) and configured and MODEL_RE.fullmatch(configured):
+        return configured
+    cached = _cached_agy_models()
+    if cached:
+        if DEFAULT_AGY_MODEL in cached:
+            return DEFAULT_AGY_MODEL
+        gemini = next((m for m in cached if m.startswith("gemini-")), None)
+        return gemini or cached[0]
+    return DEFAULT_AGY_MODEL
+
+
 def default_model_for(name: str, slot: str | None = None) -> tuple[str | None, str | None]:
     """Default (model, effort) for harness `name` when falling back automatically."""
     c = conf(name)
@@ -771,6 +801,8 @@ def default_model_for(name: str, slot: str | None = None) -> tuple[str | None, s
     e = c.get("effort")
     if not m and name == "claude" and slot in ("page", "suggest", "naming", "decide", "brief"):
         m = HAIKU
+    elif not m and name == "agy" and slot == "bughunt":
+        m = default_agy_model()
     return (m if isinstance(m, str) and m else None), (e if isinstance(e, str) and e else None)
 
 

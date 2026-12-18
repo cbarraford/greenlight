@@ -2716,3 +2716,81 @@ def test_patch_cleanup_healthy_teardown_drops_branch_without_repo_wide_prune(tmp
     assert seen["wt"].name not in porcelain, porcelain
     assert other_wt.name in porcelain, porcelain  # unrelated missing worktree was NOT pruned
     assert not subprocess.run([*git, "branch", "--list", seen["branch"]], capture_output=True, text=True, check=True).stdout.strip()
+
+
+def test_agy_fallback_passes_valid_model_flag_for_explorer_and_patcher(signed_in_agents, tmp_path):
+    # Nightly bughunt falling back to agy (claude/codex capped) with no harnesses.agy.model configured
+    # must pass a valid --model flag for both explore (llm_diff) and patcher invocations.
+    agy_reply = '```bughunt-json\n{"findings": [], "meta": {"checks_run": 1, "fixtures_tested": ["default"]}}\n```'
+    agy_ok = json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": agy_reply}})
+    seen_cmds: list[list[str]] = []
+
+    def _fake_run(cmd, **_kw):
+        if Path(cmd[0]).name == "agy":
+            seen_cmds.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, agy_ok, "")
+        return subprocess.CompletedProcess(cmd, 1, "", "")
+
+    with mock.patch.dict(bughunt.CONFIG, {
+        "agents": ["claude", "codex", "agy"],
+        "harnesses": {"claude": {"bypass": True}, "codex": {"bypass": True}, "agy": {"bypass": True}},
+        "model_fallbacks": {},
+    }), mock.patch.object(bughunt.harness, "installed", side_effect=lambda name: name in ("claude", "codex", "agy")):
+        bughunt.harness.record_limit("claude", "You've hit your usage limit")
+        bughunt.harness.record_limit("codex", "You've hit your weekly usage limit")
+
+        for mode in ("explore", "patch"):
+            cands = bughunt.agent_candidates(None, mode)
+            assert cands == [("agy", bughunt.harness.DEFAULT_AGY_MODEL, None)], (mode, cands)
+            seen_cmds.clear()
+            with mock.patch.object(bughunt.subprocess, "run", side_effect=_fake_run):
+                out, rc, eng = bughunt.run_agent_with_fallback(f"run {mode}", cwd=tmp_path, mode=mode)
+            assert rc == 0 and eng == "agy" and out == agy_reply, (mode, rc, eng, out)
+            assert len(seen_cmds) == 1 and "--model" in seen_cmds[0], seen_cmds
+            model_val = seen_cmds[0][seen_cmds[0].index("--model") + 1]
+            assert model_val == bughunt.harness.DEFAULT_AGY_MODEL
+            assert bughunt.harness.MODEL_RE.fullmatch(model_val)
+
+        # Bare "agy" in model_fallbacks.bughunt also resolves to a valid model without duplicates
+        bughunt.CONFIG["model_fallbacks"] = {"bughunt": ["agy"]}
+        assert bughunt.agent_candidates(None, "explore") == [("agy", bughunt.harness.DEFAULT_AGY_MODEL, None)]
+
+        # Explicit model_fallbacks.bughunt pin is respected
+        bughunt.CONFIG["model_fallbacks"] = {"bughunt": ["agy:claude-opus-5-5-high"]}
+        seen_cmds.clear()
+        with mock.patch.object(bughunt.subprocess, "run", side_effect=_fake_run):
+            _, rc, eng = bughunt.run_agent_with_fallback("run pinned", cwd=tmp_path, mode="patch")
+        assert rc == 0 and eng == "agy"
+        assert seen_cmds[0][seen_cmds[0].index("--model") + 1] == "claude-opus-5-5-high"
+
+        # Explicit harnesses.agy.model is respected
+        bughunt.CONFIG["model_fallbacks"] = {}
+        bughunt.CONFIG["harnesses"]["agy"]["model"] = "gemini-4-neon-high"
+        seen_cmds.clear()
+        with mock.patch.object(bughunt.subprocess, "run", side_effect=_fake_run):
+            _, rc, eng = bughunt.run_agent_with_fallback("run configured", cwd=tmp_path, agents=["agy"], mode="explore")
+        assert rc == 0 and eng == "agy"
+        assert seen_cmds[0][seen_cmds[0].index("--model") + 1] == "gemini-4-neon-high"
+
+        # End-to-end through run_llm_explorer (Track B llm_diff) when falling back to agy without harnesses.agy.model
+        del bughunt.CONFIG["harnesses"]["agy"]["model"]
+        run_dir = tmp_path / "run"
+        run_dir.mkdir()
+        status_out: dict = {}
+        seen_cmds.clear()
+
+        @contextlib.contextmanager
+        def _fake_explore_wt(_repo):
+            yield tmp_path
+
+        with mock.patch.object(bughunt.sys, "platform", "darwin"), \
+             mock.patch.object(bughunt, "_detached_explore_worktree", side_effect=_fake_explore_wt), \
+             mock.patch.object(bughunt, "_get_recent_diff_stat", return_value=""), \
+             mock.patch.object(bughunt, "_load_track_b_context", return_value=""), \
+             mock.patch.object(bughunt.subprocess, "run", side_effect=_fake_run):
+            findings = bughunt.run_llm_explorer(tmp_path, [], set(), run_dir, status_out=status_out)
+        assert findings == [] and status_out.get("status") == "ok", status_out
+        assert len(seen_cmds) == 1 and "--model" in seen_cmds[0], seen_cmds
+        assert seen_cmds[0][seen_cmds[0].index("--model") + 1] == bughunt.harness.DEFAULT_AGY_MODEL
+        log_text = (run_dir / "llm-explorer.log").read_text()
+        assert "engine=agy rc=0 status=ok" in log_text, log_text

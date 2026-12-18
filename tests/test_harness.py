@@ -1450,3 +1450,44 @@ def test_sign_in_check_of_a_login_at_the_default_codex_directory_ignores_an_inhe
     monkeypatch.setattr(harness.subprocess, "run", lambda cmd, **kw: probes.append(cmd) or harness.subprocess.CompletedProcess(cmd, 1, "", ""))
     assert harness.unavailable("codex", "own") is None and not probes  # ~/.codex's own auth.json, no probe
     assert harness.unavailable("codex") == "auth"  # the inherited login still answers for the implicit one
+
+
+def test_default_agy_model_and_bughunt_slot(harness_env, gl_home, monkeypatch):
+    def _no_spawn(*_a, **_kw):
+        raise AssertionError("default_agy_model must never spawn a subprocess")
+
+    monkeypatch.setattr(harness.subprocess, "run", _no_spawn)
+    # No configured model and no cached catalog -> bundled default for bughunt slot, None for review
+    assert harness.default_agy_model() == harness.DEFAULT_AGY_MODEL
+    assert harness.default_model_for("agy", "bughunt") == (harness.DEFAULT_AGY_MODEL, None)
+    assert harness.default_model_for("agy", "review") == (None, None)
+
+    cache = gl_home / "models-agy.json"
+    # Cached catalog containing the bundled default keeps it
+    cache.write_text(json.dumps({"t": 1, "models": [
+        ["gemini-4-neon-high", "Gemini Neon (High)"],
+        [harness.DEFAULT_AGY_MODEL, "Gemini Neon (Medium)"],
+    ]}))
+    assert harness.default_agy_model() == harness.DEFAULT_AGY_MODEL
+
+    # Cached catalog without the bundled default prefers the first gemini-* slug
+    cache.write_text(json.dumps({"t": 1, "models": [
+        ["claude-opus-5-5-high", "Opus"],
+        ["gemini-5-nova-medium", "Nova"],
+    ]}))
+    assert harness.default_agy_model() == "gemini-5-nova-medium"
+
+    # Cached catalog with only non-gemini models falls back to its first valid entry
+    cache.write_text(json.dumps({"t": 1, "models": [["claude-opus-5-5-high", "Opus"]]}))
+    assert harness.default_agy_model() == "claude-opus-5-5-high"
+
+    # Invalid slugs or corrupt cache fall back safely to the bundled default
+    cache.write_text(json.dumps({"t": 1, "models": [["--inject", "Bad"]]}))
+    assert harness.default_agy_model() == harness.DEFAULT_AGY_MODEL
+    cache.write_text("{corrupt")
+    assert harness.default_agy_model() == harness.DEFAULT_AGY_MODEL
+
+    # Explicit harnesses.agy.model always wins
+    harness_env["agy"] = {"bypass": True, "model": "gemini-4-neon-high", "effort": "high"}
+    assert harness.default_agy_model() == "gemini-4-neon-high"
+    assert harness.default_model_for("agy", "bughunt") == ("gemini-4-neon-high", "high")
