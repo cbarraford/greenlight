@@ -4549,7 +4549,7 @@ const SEARCH_PS = () => [
   {...puck("center-search-fuzzy", "Make the Center search fuzzy", "working")},
   {...puck("login-retry", "Retry the login after a token expires", "working"), mr: {iid: 412, ref: "#412", forge: "github", state: "opened", title: "Retry login on 401", labels: ["auth"], milestone: {title: "v9"}, source_branch: "fix/login-401", target_branch: "main"}},
   {...puck("dock-hover", "Dock hover cards", "waiting"), host: "minibox", agent: {...puck("x", "", "waiting").agent, type: "codex", asking: {text: "Should I use the accent token?"}}},
-  {...puck("old-thing", "Old work on the quarantined jobs", "working"), state: "done",
+  {...puck("old-thing", "Old work on the quarantined jobs", "done"), state: "done",
     activity: [{ts: 1765000000, kind: "event", summary: "Merged after the flaky webkit test passed", detail: "rebased onto main", ok: true}]},  // ws_state's shape, as dash.py sends it
 ];
 const CRASH_PS = () => [{...puck("boom", "", "working"), state: "crashed"}, puck("crash-fix", "Fix the crash on startup", "working"),
@@ -4625,7 +4625,7 @@ const LIST_PS = () => [
   {...puck("tie-a", "Tie", "working"), agent: {...puck("x", "", "working").agent, idle_h: 1}},
   {...puck("tie-b", "Tie", "working"), agent: {...puck("x", "", "working").agent, idle_h: 9}},
   {...puck("kraken-parked", "Parked", "working"), hidden: true},
-  {...puck("old-thing", "Old work", "working"), state: "done"},
+  {...puck("old-thing", "Old work", "done"), state: "done"},
 ];
 test("search: the list puts the best match's group and row first; Enter opens the row on top; the note sees past the chip", async page => {
   await page.evaluate(ps => { mc.update({ts: 2, scanned: 2, pucks: ps}); ui.view = "list"; render() }, LIST_PS());
@@ -4693,8 +4693,8 @@ test("search: Esc clears, then leaves the field, never backs out of a stack; Ent
 
 test("search: the overview says what it found and where the rest are: parked, in Full send; shelf matches lead", async page => {
   const ps = [...SEARCH_PS(), {...puck("parked-login", "Login later", "working"), hidden: true, step: "ci_green"}, {...puck("fs-login", "Login by Chief", "working"), full_send: true},
-    ...Array.from({length: 40}, (_, i) => ({...puck(`done-${String(i).padStart(2, "0")}`, "Done", "working"), state: "done"})),
-    {...puck("zz-done-login", "Login done", "working"), state: "done"}];
+    ...Array.from({length: 40}, (_, i) => ({...puck(`done-${String(i).padStart(2, "0")}`, "Done", "done"), state: "done"})),
+    {...puck("zz-done-login", "Login done", "done"), state: "done"}];
   await page.evaluate(ps => mc.update({ts: 2, scanned: 2, pucks: ps}), ps);
   await page.fill("#q", "login");
   assert.equal(await page.textContent(".whead .qnote span"), "2 matches");
@@ -4747,7 +4747,7 @@ test("search: a workspace changed in place (steward on, a goal saved) is found w
 const FIT_PS = n => [  // n of each kind the note counts: 1 is the least it says, 12 its two-digit labels
   puck("center-search-fuzzy", "Make the Center search fuzzy", "working"),
   {...puck("login-retry", "Retry the login after a token expires", "working"), mr: {iid: 412, ref: "#412", forge: "github", state: "opened", title: "Retry login on 401"}},
-  {...puck("zz-done-login", "Login done", "working"), state: "done"},
+  {...puck("zz-done-login", "Login done", "done"), state: "done"},
   ...Array.from({length: n}, (_, i) => [puck(`ask-login-${i}`, "Login question", "waiting"), {...puck(`parked-login-${i}`, "Login later", "working"), hidden: true},
     {...puck(`fs-login-${i}`, "Login by Chief", i ? "working" : "waiting"), full_send: true}]).flat(),
 ];
@@ -7779,6 +7779,213 @@ test("chief's list: nudge, close, drop, chat actions and narrow 480px layout wit
       last_note: "closed: peer", last_note_ts: ts, closed_at: ts}}), now);
   assert.match(await page.textContent(".clrow[data-task=t-1111aaaa] .cltitle"), /Peer updated title/);
   assert.equal(await page.locator(".toast").count(), 0, "peer broadcast does not pop a toast");
+});
+
+test("overview hex stays visible while agent works on done/merged workspace; idle done stays on shelf", async page => {
+  const mk = (name, state, agentState, extra = {}) => ({
+    ...puck(name, `Goal for ${name}`, agentState),
+    state,
+    step: state === "done" ? "done" : "ci_green",
+    steps: ["mr_open", "ci_green", "merge"],
+    step_index: state === "done" ? 3 : 1,
+    owner: state === "done" ? "done" : "agent",
+    why: state === "done" ? "goal reached" : "agent working",
+    mr: {iid: 761, ref: "#761", forge: "github", state: state === "done" ? "merged" : "opened", title: `PR for ${name}`},
+    ...extra,
+  });
+  const snap = {
+    ts: 10, scanned: 10,
+    pucks: [
+      mk("merged-working", "done", "working", {mr: {iid: 761, ref: "#761", forge: "github", state: "merged", title: "Fix basement toctou"}}),
+      mk("merged-done", "done", "done", {mr: {iid: 760, ref: "#760", forge: "github", state: "merged", title: "Earlier fix"}}),
+      mk("merged-none", "done", "none", {mr: {iid: 759, ref: "#759", forge: "github", state: "merged", title: "Oldest fix"}}),
+      mk("active-work", "working", "working", {mr: {iid: 762, ref: "#762", forge: "github", state: "opened", title: "In flight"}}),
+    ],
+  };
+  await page.evaluate(s => { ui.agentsFolded = false; window.mc.update(s) }, snap);
+
+  // Done+working appears in both Agents strip and honeycomb, NOT on the Done shelf
+  assert.equal(await page.locator(".agents .acard[data-name='merged-working']").count(), 1, "done+working card in Agents strip");
+  assert.equal(await page.locator("#main .fieldwrap .cell[data-name='merged-working']").count(), 1, "done+working hex on honeycomb");
+  assert.equal(await page.locator("#main .shelf .chip:has-text('merged-working')").count(), 0, "done+working not duplicated on Done shelf");
+
+  // Idle done (agent.state === "done" / "none") stays on Done shelf, NOT in honeycomb or Agents strip
+  for (const idle of ["merged-done", "merged-none"]) {
+    assert.equal(await page.locator(`.agents .acard[data-name='${idle}']`).count(), 0, `${idle} absent from Agents strip`);
+    assert.equal(await page.locator(`#main .fieldwrap .cell[data-name='${idle}']`).count(), 0, `${idle} absent from honeycomb`);
+    assert.equal(await page.locator(`#main .shelf .chip:has-text('${idle}')`).count(), 1, `${idle} stays on Done shelf`);
+  }
+
+  // Visual state: done+working hex keeps st-done + ag-working, spinning working glyph, blue abadge, Merged sub-label, full progress
+  const hexInfo = await page.$eval("#main .cell[data-name='merged-working'] .hx", hx => ({
+    cls: [...hx.classList].sort(),
+    glyph: hx.querySelector(".hin svg.hg")?.getAttribute("data-icon"),
+    spin: getComputedStyle(hx.querySelector(".hin svg.hg")).animationName,
+    sub: hx.querySelector(".hin span")?.textContent,
+    abadge: !!hx.querySelector(".abadge"),
+    progDash: hx.querySelector(".prog")?.getAttribute("stroke-dasharray"),
+  }));
+  assert.ok(hexInfo.cls.includes("st-done") && hexInfo.cls.includes("ag-working"), `expected st-done + ag-working, got ${hexInfo.cls}`);
+  assert.equal(hexInfo.glyph, "working", "spinning working glyph on done+working hex");
+  assert.equal(hexInfo.spin, "spin", "working glyph spins on done+working hex");
+  assert.equal(hexInfo.sub, "Merged", "merged sub-label clarifies post-merge state");
+  assert.equal(hexInfo.abadge, true, "top-right working agent dot shown");
+  assert.equal(hexInfo.progDash, "0.86 0.14 ".repeat(3) + "0 3", "full progress ring preserved");
+
+  // Counts stay consistent across Agents strip, board legend, and shelf (2 working on board + 2 done on shelf = 4 total)
+  assert.deepEqual(await page.$$eval(".agents .shead .pill", es => es.map(e => e.textContent)), ["Working 2"]);
+  assert.deepEqual(await page.$$eval(".whead .lg", es => es.map(e => e.textContent)), ["Working2"]);
+  assert.deepEqual(await page.$$eval(".shelf .slab", es => es.map(e => e.textContent)), ["Done2"]);
+
+  // Hover highlight and click stay wired between Agents strip and honeycomb hex
+  await page.hover(".agents .acard[data-name='merged-working']");
+  assert.equal(await page.$eval("#main .cell[data-name='merged-working']", e => e.classList.contains("hl")), true, "hovering agent card highlights done+working hex");
+  await page.mouse.move(1, 1);
+  assert.equal(await page.$eval("#main .cell[data-name='merged-working']", e => e.classList.contains("hl")), false, "leaving agent card clears hex highlight");
+  await page.click("#main .cell[data-name='merged-working']");
+  assert.equal(await page.evaluate(() => ui.page && ui.page.name), "merged-working", "clicking done+working hex opens workspace page");
+  await page.click("#bar .back");
+
+  // Live transition: active-work merges while agent keeps running -> stays on honeycomb with Merged + ag-working;
+  // merged-working finishes agent turn -> moves cleanly to Done shelf with zero duplication
+  const next = structuredClone(snap);
+  next.ts = 11;
+  next.pucks[0].agent.state = "done";
+  next.pucks[0].sig = "merged-working-done";
+  next.pucks[3].state = "done";
+  next.pucks[3].step = "done";
+  next.pucks[3].step_index = 3;
+  next.pucks[3].mr.state = "merged";
+  next.pucks[3].sig = "active-work-merged";
+  await page.evaluate(s => window.mc.update(s), next);
+  assert.equal(await page.locator("#main .fieldwrap .cell[data-name='merged-working']").count(), 0, "finished agent leaves honeycomb");
+  assert.equal(await page.locator("#main .shelf .chip:has-text('merged-working')").count(), 1, "finished agent moves to Done shelf");
+  assert.equal(await page.locator("#main .fieldwrap .cell[data-name='active-work'] .hx.st-done.ag-working").count(), 1, "newly merged working workspace stays on honeycomb as st-done ag-working");
+  assert.equal(await page.$eval("#main .cell[data-name='active-work'] .hin span", e => e.textContent), "Merged");
+  assert.deepEqual(await page.$$eval(".whead .lg", es => es.map(e => e.textContent)), ["Working1"]);
+  assert.deepEqual(await page.$$eval(".shelf .slab", es => es.map(e => e.textContent)), ["Done3"]);
+});
+
+test("quiet workspace stays on honeycomb while agent works, returns to shelf when idle, and stacks cleanly", async page => {
+  const mkQuiet = (name, agentState) => ({
+    ...puck(name, `Review ${name}`, agentState),
+    state: "quiet",
+    step: "approved",
+    steps: ["mr_open", "approved", "merge"],
+    step_index: 1,
+    owner: "reviewers",
+    why: "waiting on reviewers",
+    mr: {iid: 800, ref: "!800", forge: "gitlab", state: "opened", title: `MR ${name}`},
+  });
+  const mkDoneWork = i => ({
+    ...puck(`done-stk-${i}`, `Post-merge cleanup ${i}`, "working"),
+    state: "done",
+    step: "done",
+    steps: ["mr_open", "merge"],
+    step_index: 2,
+    owner: "done",
+    why: "goal reached",
+    mr: {iid: 900 + i, ref: `#${900 + i}`, forge: "github", state: "merged", title: `Merged ${i}`},
+  });
+  const snap = {
+    ts: 20, scanned: 20,
+    pucks: [
+      mkQuiet("quiet-live", "working"),
+      mkQuiet("quiet-idle", "none"),
+      mkDoneWork(1), mkDoneWork(2), mkDoneWork(3),
+    ],
+  };
+  await page.evaluate(s => { ui.agentsFolded = false; window.mc.update(s) }, snap);
+
+  // Quiet+working is on honeycomb + Agents strip, NOT on Waiting on others shelf; quiet+idle stays on shelf
+  assert.equal(await page.locator(".agents .acard[data-name='quiet-live']").count(), 1);
+  assert.equal(await page.locator("#main .fieldwrap .cell[data-name='quiet-live'] .hx.st-quiet.ag-working").count(), 1);
+  assert.equal(await page.locator("#main .shelf .chip:has-text('quiet-live')").count(), 0);
+  assert.equal(await page.locator("#main .shelf .chip:has-text('quiet-idle')").count(), 1);
+
+  // 3+ done+working workspaces stack cleanly with working hub styling, glyph, abadge, and Working sub-label
+  const hub = await page.$eval("#main .fan .hub .hx", hx => ({
+    cls: [...hx.classList].sort(),
+    glyph: hx.querySelector(".hin svg.hg")?.getAttribute("data-icon"),
+    sub: hx.querySelector(".hin span")?.textContent,
+    abadge: !!hx.querySelector(".abadge"),
+  }));
+  assert.ok(hub.cls.includes("st-done") && hub.cls.includes("ag-working"), `stack hub keeps st-done + ag-working, got ${hub.cls}`);
+  assert.equal(hub.glyph, "working");
+  assert.equal(hub.sub, "Working");
+  assert.equal(hub.abadge, true);
+  assert.deepEqual(await page.$$eval(".whead .lg", es => es.map(e => e.textContent)), ["Working4"]);
+  assert.deepEqual(await page.$$eval(".shelf .slab", es => es.map(e => e.textContent)), ["Waiting on others1"]);
+
+  // Quiet workspace returns to shelf once agent finishes
+  const next = structuredClone(snap);
+  next.ts = 21;
+  next.pucks[0].agent.state = "done";
+  next.pucks[0].sig = "quiet-live-idle";
+  await page.evaluate(s => window.mc.update(s), next);
+  assert.equal(await page.locator(".agents .acard[data-name='quiet-live']").count(), 0);
+  assert.equal(await page.locator("#main .fieldwrap .cell[data-name='quiet-live']").count(), 0);
+  assert.equal(await page.locator("#main .shelf .chip:has-text('quiet-live')").count(), 1);
+  assert.deepEqual(await page.$$eval(".whead .lg", es => es.map(e => e.textContent)), ["Working3"]);
+  assert.deepEqual(await page.$$eval(".shelf .slab", es => es.map(e => e.textContent)), ["Waiting on others2"]);
+});
+
+test("done/quiet working hexes render cleanly across desktop and narrow layouts in light and dark themes", async page => {
+  const pucks = [
+    {...puck("done-mr-work", "Post-merge wrapup", "working"), state: "done", step: "done", steps: ["mr_open", "merge"], step_index: 2, owner: "done",
+      mr: {iid: 761, ref: "#761", forge: "github", state: "merged", title: "Fix basement toctou"}},
+    {...puck("done-nomr-work", "Local cleanup", "working"), state: "done", step: "done", owner: "done"},
+    {...puck("quiet-work", "Waiting review", "working"), state: "quiet", step: "approved", owner: "reviewers",
+      mr: {iid: 763, ref: "#763", forge: "github", state: "opened", title: "Review PR"}},
+    {...puck("ref-working", "Normal work", "working"), state: "working", step: "ci_green", owner: "agent",
+      mr: {iid: 764, ref: "#764", forge: "github", state: "opened", title: "Active PR"}},
+    {...puck("done-idle", "Finished", "done"), state: "done", step: "done", owner: "done",
+      mr: {iid: 760, ref: "#760", forge: "github", state: "merged", title: "Old PR"}},
+  ];
+
+  // Desktop light and dark: working fill/stroke matches st-working and every label meets 4.5:1 contrast
+  await page.evaluate(s => { ui.view = "overview"; ui.agentsFolded = false; window.mc.update(s) }, {ts: 30, scanned: 30, pucks});
+  for (const look of ["light", "dark"]) {
+    if (look !== "light") await resizeTo(page, 1300, 900);
+    await page.emulateMedia({colorScheme: look});
+    const res = await page.evaluate(look => {
+      document.documentElement.dataset.appearance = look;
+      render();
+      const cv = document.createElement("canvas").getContext("2d", {willReadFrequently: true});
+      const rgb = c => { cv.clearRect(0, 0, 1, 1); cv.fillStyle = "#000"; cv.fillStyle = c; cv.fillRect(0, 0, 1, 1); return [...cv.getImageData(0, 0, 1, 1).data].slice(0, 3) };
+      const lum = c => { const [r, g, b] = rgb(c).map(v => { v /= 255; return v <= .03928 ? v / 12.92 : ((v + .055) / 1.055) ** 2.4 }); return .2126 * r + .7152 * g + .0722 * b };
+      const ratio = (a, b) => { const [x, y] = [lum(a), lum(b)].sort((m, n) => n - m); return (x + .05) / (y + .05) };
+      const byName = {};
+      for (const cell of document.querySelectorAll("#main .cell[data-name]")) {
+        const hx = cell.querySelector(".hx"), body = getComputedStyle(hx.querySelector(".body")), fill = body.fill;
+        byName[cell.dataset.name] = {
+          fill: rgb(fill).join(","),
+          stroke: rgb(body.stroke).join(","),
+          sub: hx.querySelector(".hin span")?.textContent || "",
+          worst: Math.min(...[...hx.querySelectorAll(".hin b, .hin span, .hin svg")].map(e => ratio(getComputedStyle(e).color, fill))),
+        };
+      }
+      return byName;
+    }, look);
+    for (const n of ["done-mr-work", "done-nomr-work", "quiet-work"]) {
+      assert.ok(res[n], `${look}: ${n} missing from desktop board`);
+      assert.equal(res[n].fill, res["ref-working"].fill, `${look}: ${n} shares working fill token`);
+      assert.equal(res[n].stroke, res["ref-working"].stroke, `${look}: ${n} shares working border token`);
+      assert.ok(res[n].worst >= 4.5, `${look}: ${n} contrast ${res[n].worst.toFixed(2)}:1`);
+    }
+    assert.equal(res["done-nomr-work"].sub, "Done", `${look}: no-MR done+working hex reads Done`);
+    assert.equal(res["done-idle"], undefined, `${look}: idle done stays off desktop board`);
+
+    // Narrow (< 560px) falls back to list via real resize: done+working rows remain visible while idle done stays folded behind Show
+    await resizeTo(page, 480, 900);
+    assert.equal(await page.locator("#main .lrow[data-name='done-mr-work']").count(), 1, `${look} narrow: done+working row visible`);
+    assert.equal(await page.locator("#main .lrow[data-name='done-nomr-work']").count(), 1, `${look} narrow: no-MR done+working row visible`);
+    assert.equal(await page.locator("#main .lrow[data-name='done-idle']").count(), 0, `${look} narrow: idle done row stays folded`);
+    assert.equal(await page.locator("#main .lsec .lmore:has-text('Show')").count(), 1, `${look} narrow: Show button offered for folded idle done`);
+    await page.click("#main .lsec .lmore");
+    assert.equal(await page.locator("#main .lrow[data-name='done-idle']").count(), 1, `${look} narrow: Show reveals idle done row`);
+    await page.click("#main .lsec .lmore");
+  }
 });
 
 (async () => {

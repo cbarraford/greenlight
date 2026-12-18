@@ -435,9 +435,9 @@ button.aline:hover .aexp,button.aline:focus-visible .aexp{opacity:1}
 #bar .mdot{display:inline-block;width:6px;height:6px;border-radius:var(--r-full);margin-right:6px}
 .cell.indock .halo,.hub.indock .halo,.fp.indock .halo{opacity:1;stroke:var(--accent);stroke-width:2} .lrow.indock{border-color:var(--accent)}
 .hx{position:relative;--hfill:var(--hexbody);--hedge:var(--line);--hink:var(--text2);--htrack:transparent;--hprog:var(--text3)}
-.hx.st-needs{--hfill:var(--orange);--hedge:transparent;--hink:var(--on-orange);--htrack:color-mix(in srgb,var(--on-orange) 30%,transparent);--hprog:var(--on-orange)}
+.hx.st-needs,.hx.ag-needs{--hfill:var(--orange);--hedge:transparent;--hink:var(--on-orange);--htrack:color-mix(in srgb,var(--on-orange) 30%,transparent);--hprog:var(--on-orange)}
 .hx.st-crashed{--hfill:var(--red);--hedge:transparent;--hink:var(--on-red);--htrack:color-mix(in srgb,var(--on-red) 30%,transparent);--hprog:var(--on-red)}
-.hx.st-working{--hfill:var(--blue-tint);--hedge:var(--blue-edge);--hink:var(--blue-ink);--htrack:var(--blue-edge);--hprog:var(--blue-ink)}
+.hx.st-working,.hx.ag-working{--hfill:var(--blue-tint);--hedge:var(--blue-edge);--hink:var(--blue-ink);--htrack:var(--blue-edge);--hprog:var(--blue-ink)}
 .hx.st-raised{--hfill:var(--yellow-tint);--hedge:var(--yellow-edge);--hink:var(--yellow-ink);--htrack:var(--yellow-edge);--hprog:var(--yellow-ink)}
 .hx svg{position:absolute;inset:0;overflow:visible}
 .hx .body{fill:var(--hfill);stroke:var(--hedge);stroke-width:1.5;stroke-linejoin:round}
@@ -456,9 +456,9 @@ button.aline:hover .aexp,button.aline:focus-visible .aexp{opacity:1}
 .hin b{font-weight:600;white-space:nowrap;font-variant-numeric:tabular-nums;color:var(--hink)}
 /* no MR yet: a dashed outline. Needs-you and crashed keep their solid fill, so their on-solid ink stays readable (issue 155) */
 .hx.nomr .body{stroke:var(--line);stroke-width:1.5;stroke-dasharray:4 3}
-.hx.nomr:not(.st-needs):not(.st-crashed):not(.st-working) .body{fill:var(--hexbody)} .hx.nomr.st-working .body{stroke:var(--hedge)}
+.hx.nomr:not(.st-needs):not(.ag-needs):not(.st-crashed):not(.st-working):not(.ag-working) .body{fill:var(--hexbody)} .hx.nomr.st-working .body,.hx.nomr.ag-working .body{stroke:var(--hedge)}
 .hin b.hname{font-family:inherit;font-size:var(--fs-3);line-height:var(--lh-2);margin-bottom:0;font-weight:600;white-space:normal;overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;color:var(--hink)}
-.hx:not(.st-needs):not(.st-crashed) .hin b.hname{color:var(--text)}
+.hx:not(.st-needs):not(.ag-needs):not(.st-crashed) .hin b.hname{color:var(--text)}
 .hin span{font-size:var(--fs-1);font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%;color:var(--hink)}
 .abadge{position:absolute;border-radius:var(--r-full);background:var(--blue);box-shadow:0 0 0 2px var(--canvas);display:flex;align-items:center;justify-content:center}
 .abadge::after{content:"";width:36%;height:36%;border-radius:var(--r-full);background:var(--ds-fg-on-solid)}
@@ -1785,6 +1785,10 @@ const STATE = {
   done:    {label:"Done",      color:"--green", size:58, glyph:"done"},
 };
 const ORDER = Object.keys(STATE);
+const SHELF = ["quiet", "done"];
+const agentLive = p => !!(p && p.agent && (p.agent.state === "working" || asking(p)));  // live agent: stays on the board and in the Agents strip, even when quiet/done
+const onShelf = p => SHELF.includes(p.state) && !agentLive(p);
+const boardState = p => SHELF.includes(p.state) && agentLive(p) ? (asking(p) ? "needs" : "working") : p.state;
 const TONE = {ok:"--green", warn:"--orange", bad:"--red", info:"--blue", idle:"--track"};
 const STEP_GOALS = {mr_open:"MR open", ci_green:"CI green", no_conflicts:"No conflicts", verified:"Verified", review_bot:"Review bot", milestone:"Milestone",
   ready:"Out of draft", threads:"Threads", approved:"Approval", merge:"Merge", reviewed:"Reviewed", tried:"Tried out", deploy:"Deployed"};  // the page's step checklist: what each step achieves
@@ -2245,35 +2249,37 @@ const HEXSUB = {review:"Review", verified:"Verify", merge:"Merge", milestone:"Mi
 const mrRef = mr => mr.ref || "!" + mr.iid;  // "!5131" (GitLab MR) or "#23" (GitHub PR)
 const forgeName = mr => mr.forge === "github" ? "GitHub" : "GitLab";
 function hexLabel(p){
+  const bst = boardState(p);
   return {num: p.mr && p.mr.iid ? mrRef(p.mr) : "No MR",
-    sub: p.state === "needs" && p.step !== "review" ? (p.agent && p.agent.state === "waiting" ? (trustAsking(p) ? "Open" : "Answer") : "Needs you") : p.state === "crashed" ? "Crashed" : showFixCI(p) ? "Fix CI" : !(p.mr && p.mr.iid) ? "Goal" : HEXSUB[p.step] || STEP_NAMES[p.step] || p.step || ""};
+    sub: bst === "needs" && p.step !== "review" ? (asking(p) ? (trustAsking(p) ? "Open" : "Answer") : "Needs you") : p.state === "crashed" ? "Crashed" : showFixCI(p) ? "Fix CI" : p.state === "done" ? (p.mr && p.mr.state === "merged" ? "Merged" : "Done") : !(p.mr && p.mr.iid) ? "Goal" : HEXSUB[p.step] || STEP_NAMES[p.step] || p.step || ""};
 }
 const fixCI = p => p.step === "ci_green" && p.mr && p.mr.pipeline === "failed";  // the step is green CI and the last pipeline failed
 /* opts: {num, sub} override the label, stacked draws two cards behind, compact = number only, who = the workspace's name in place of the number */
 function hexEl(p, R, opts = {}){
+  const bst = boardState(p), liveCls = bst !== p.state ? " ag-" + bst : "";
   if (opts.dock) {  // the docks' 44px hexes: state outline and tint only; the number sits on top (.dlab), the mosaic and signals are too small to read
     const o = R * .06;
-    return h("div", {class:"hx dockhx st-" + p.state, style:`width:${2 * R}px;height:${2 * R}px`}, s("svg", {width: 2 * R, height: 2 * R, viewBox: `${-R} ${-R} ${2 * R} ${2 * R}`, "aria-hidden": "true"},
+    return h("div", {class:"hx dockhx st-" + p.state + liveCls, style:`width:${2 * R}px;height:${2 * R}px`}, s("svg", {width: 2 * R, height: 2 * R, viewBox: `${-R} ${-R} ${2 * R} ${2 * R}`, "aria-hidden": "true"},
       ...(opts.stacked ? [2, 1].map(k => s("polygon", {class:"back", points: hpoly(R * .9), transform: `translate(${k * o} ${-k * o})`})) : []),
       s("polygon", {class:"halo", points: hpoly(R * 1.04)}),
       s("polygon", {class:"body", points: hpoly(R * .9)})));
   }
-  const col = c(STATE[p.state].color), {n, i} = stepsOf(p), o = R * .06, cells = R < 40 ? 5 : 8;
+  const col = c(STATE[bst].color), {n, i} = stepsOf(p), o = R * .06, cells = R < 40 ? 5 : 8;
   const lb = Object.assign(hexLabel(p), opts);
   const compact = opts.compact || R < 34, nuc = R * .8 * Math.round(cells * .62) / cells;  // CI, conflicts and threads live in the hover card, not glyphs in the core
   const svg = s("svg", {width: 2 * R, height: 2 * R, viewBox: `${-R} ${-R} ${2 * R} ${2 * R}`, "aria-hidden": "true"},
     opts.stacked ? s("polygon", {class:"back", points: hpoly(R * .97), transform: `translate(${2 * o} ${-2 * o})`}) : null,
     opts.stacked ? s("polygon", {class:"back", points: hpoly(R * .97), transform: `translate(${o} ${-o})`}) : null,
     s("polygon", {class:"halo", points: hpoly(R * 1.05)}),
-    p.state === "needs" || p.state === "crashed" ? s("polygon", {class:"pulse", points: hpoly(R * .97), stroke: col}) : null,
+    bst === "needs" || bst === "crashed" ? s("polygon", {class:"pulse", points: hpoly(R * .97), stroke: col}) : null,
     s("polygon", {class:"body", points: hpoly(R * .97)}),
     i ? s("polygon", {class:"track", points: hpoly(R * .92), "stroke-width": 2}) : null,  // no step done: one edge, no empty ring inside it (§10.9)
     i ? s("polygon", {class:"prog", points: hpoly(R * .92), "stroke-width": 2, pathLength: n, "stroke-dasharray": "0.86 0.14 ".repeat(i) + `0 ${n}`}) : null);
   const b = Math.max(6, Math.round(R * .15)), named = !compact && R >= 50 && lb.num !== "No MR" && !opts.num;  // named: task, MR, step
   const ly = named ? R * 1.02 : R * 1.04;  // under the bell and agent dot's band
-  return h("div", {class:"hx st-" + p.state + (lb.num === "No MR" ? " nomr" : "") + (R < 40 ? " sm" : ""), style:`width:${2 * R}px;height:${2 * R}px;--hc:${col}`}, svg,
+  return h("div", {class:"hx st-" + p.state + liveCls + (lb.num === "No MR" ? " nomr" : "") + (R < 40 ? " sm" : ""), style:`width:${2 * R}px;height:${2 * R}px;--hc:${col}`}, svg,
     h("div", {class:"hin", style:`width:${Math.max(nuc * 1.9, R * 1.5)}px;top:${ly}px`},
-      !compact && R >= 40 && STATE[p.state].glyph ? icon((p.state === "needs" || p.state === "crashed" ? FILLED[STATE[p.state].glyph] : null) || STATE[p.state].glyph, R >= 60 ? 16 : 12, "hg") : null,  // the state's shape, so the hex never leans on colour alone
+      !compact && R >= 40 && STATE[bst].glyph ? icon((bst === "needs" || bst === "crashed" ? FILLED[STATE[bst].glyph] : null) || STATE[bst].glyph, R >= 60 ? 16 : 12, "hg") : null,  // the state's shape, so the hex never leans on colour alone
       named ? h("b", {class:"hname"}, p.name.split("/").pop().replace(/-/g, " ")) : null,  // big enough: which task, then its MR
       opts.who ? h("b", {class:"hname", style:`font-size:var(--fs-1);width:${Math.round(R * 1.6)}px`}, p.name.split("/").pop().replace(/-/g, " ")) :
       lb.num === "No MR" && !opts.num ? h("b", {class:"hname", style: compact || R < 40 ? `font-size:var(--fs-1);display:block;white-space:nowrap;text-overflow:ellipsis;width:${Math.round(R * 1.75)}px;margin:0 auto;text-align:center` : null}, compact || R < 40 ? shortName(p.name, opts.cut) : p.name.split("/").pop().replace(/-/g, " ")) :  // no MR yet: its name says which one
@@ -2356,12 +2362,21 @@ const stackTitle = st => st.dup ? mrRef(st.mr) : STEP_NAMES[st.step] || st.step;
 /* stacks: same (state, step, owner) 3+ times → one hex, fanned into honeycomb rings by stackFan() */
 function stackUp(pucks){
   const by = {}, out = [];
-  for (const p of sameMR(pucks)) if (p.asked || p.members) out.push(p); else (by[[p.state, p.step, p.owner].join("/")] ||= []).push(p);  // greenlight asked, or an MR's own stack: never folded into a step stack
+  for (const p of sameMR(pucks)) {
+    if (p.asked || p.members) out.push(p);
+    else {
+      const bs = boardState(p);
+      (by[[p.state, p.step, p.owner, ...(bs !== p.state ? [bs] : [])].join("/")] ||= []).push(p);  // greenlight asked, or an MR's own stack: never folded into a step stack
+    }
+  }
   for (const [k, g] of Object.entries(by)) {
     if (g.length < 3) out.push(...g);
-    else out.push({name: "stack:" + k, state: g[0].state, step: g[0].step, members: g, agent: {}, mr: null});
+    else {
+      const wait = g.some(asking), work = g.some(m => m.agent && m.agent.state === "working");
+      out.push({name: "stack:" + k, state: g[0].state, step: g[0].step, members: g, agent: wait ? {state: "waiting"} : work ? {state: "working"} : {}, mr: null});
+    }
   }
-  return out.sort((a, b) => ORDER.indexOf(a.state) - ORDER.indexOf(b.state));
+  return out.sort((a, b) => ORDER.indexOf(boardState(a)) - ORDER.indexOf(boardState(b)) || ORDER.indexOf(a.state) - ORDER.indexOf(b.state));
 }
 const DIRS = [[1, 0], [1, -1], [0, -1], [-1, 0], [-1, 1], [0, 1]];
 function ringCells(k){
@@ -2402,14 +2417,14 @@ function stackFan(st, hx, hy, R, WW, HH){
   st.members.forEach((p, i) => {
     const [q, r] = cells[i], x = ext + rs * SQ3 * (q + r / 2) - mr, y = ext + rs * 1.5 * r - mr;
     fan.append(h("div", {class:`fp${matches(p) ? "" : " dim"}${ui.picked.has(p.name) ? " picked" : ""}${inDock(p) ? " indock" : ""}`, "data-name": p.name, "data-dock": dockable(p), "data-host": p._runHost || null, style:`--x:${x}px;--y:${y}px;--hx:${sx + R - mr}px;--hy:${sy + R - mr}px;--d:${i * 10}ms`,
-      "aria-label": `${p.name}, ${STATE[p.state].label}: ${p.action || p.why}`, onclick: () => { if (ui.picked.has(p.name)) unpick(); openPuck(p) }, role:"button", tabindex:"0",
+      "aria-label": `${p.name}, ${STATE[p.state].label}${boardState(p) !== p.state ? `, ${STATE[boardState(p)].label}` : ""}: ${p.action || p.why}`, onclick: () => { if (ui.picked.has(p.name)) unpick(); openPuck(p) }, role:"button", tabindex:"0",
       onmouseenter: () => hl(p.name, true), onmouseleave: () => hl(p.name, false),
       onkeydown: e => e.key === "Enter" && openPuck(p)}, hexEl(p, mr, {compact: true, who: st.dup, cut})));  // an MR's fan: the number is the hub's, so each says which workspace
   });
   fan.append(h("div", {class:`hub${st.members.some(matches) ? "" : " dim"}${st.members.some(m => ui.picked.has(m.name)) ? " picked" : ""}${inDock(st) ? " indock" : ""}`, "data-dock": dockable(st), style:`--hx:${sx}px;--hy:${sy}px;--cx:${ext - R}px;--cy:${ext - R}px;--hs:${Math.min(.55, rs * .85 / R).toFixed(3)}`,
     role:"button", tabindex:"0", "aria-label":`${label}, ${n} workspaces${st.dup ? " on the same MR" : ""}. Hover to fan out, click to open.`,
     onclick: () => drill(st.name), onkeydown: e => e.key === "Enter" && drill(st.name)},
-    hexEl(st, R, {stacked: true, num: label, sub: st.dup ? hexLabel(st).sub : STATE[st.state].label}),
+    hexEl(st, R, {stacked: true, num: label, sub: st.dup ? hexLabel(st).sub : STATE[boardState(st)].label}),
     h("span", {class:"badge"}, `×${n}`)));
   return fan;
 }
@@ -2622,7 +2637,7 @@ const askLabel = p => asking(p) ? (trustAsking(p) ? "Open workspace" : "Answer")
 const agentRank = p => asking(p) ? 0 : p.state === "crashed" && p.agent.state !== "working" ? 1 : 2;  // urgency order: needs you, crashed, working
 function agentsStrip(docked){  // docked: the overview's strip, where idle crashed workspaces show only in the "N crashed" chip; every live agent shows, whatever its workspace's state
   const detached = !docked && ui.only === "agents";
-  const busy = p => p.agent.state === "working" || asking(p), all = detached ? [...shown(), ...fsPucks()] : shown();
+  const busy = agentLive, all = detached ? [...shown(), ...fsPucks()] : shown();
   const cand = all.filter(p => busy(p) || !docked && p.state === "crashed"), live = cand.filter(matches).sort((a, b) => byMatch(a, b) || agentRank(a) - agentRank(b)), hid = live.length < cand.length;  // detached: crashed workspaces show as cards too (docked, idle ones show only in the chip); hid: the search hides some
   if (!docked && searching() && live.length) SEARCH.top = live[0].name;  // the agents' own window: Enter opens its first card
   const crashed = all.filter(p => p.state === "crashed").length;  // crashed workspaces, as the footer, the hexes and the chip's own filter count them
@@ -3123,30 +3138,31 @@ function footer(){
 }
 function cellSig(p, R, who){
   const mr = p.mr;
-  return [p.state, p.step || "", p.step_index ?? "", p.steps ? p.steps.length : 0, p.progress ?? "", mr ? mr.iid || "" : "", mr ? mr.ref || "" : "", mr ? mr.pipeline || "" : "",
+  return [p.state, p.step || "", p.step_index ?? "", p.steps ? p.steps.length : 0, p.progress ?? "", mr ? mr.iid || "" : "", mr ? mr.ref || "" : "", mr ? mr.state || "" : "", mr ? mr.pipeline || "" : "",
     p.asked ? `${p.asked.id}:${p.why || ""}` : "", p.steward ? 1 : 0, p.steward_drift ? 1 : 0, p.agent ? p.agent.state || "" : "",
-    trustAsking(p) ? 1 : 0, p.action || "", p.why || "", R, who ? 1 : 0, p._runHost || ""].join("\u0000");
+    asking(p) ? 1 : 0, trustAsking(p) ? 1 : 0, p.action || "", p.why || "", R, who ? 1 : 0, p._runHost || ""].join("\u0000");
 }
 function renderOverview(main, prevCells){
-  const all = shown(), SHELF = ["quiet", "done"];
+  const all = shown();
   main.classList.add("ov");
   const strip = shows("agents") ? main.appendChild(agentsStrip(true)) : null, cards = strip && strip.querySelector(".acards"), CARDS = 240;  // §10.7: the board sizes as if the cards stood at most this tall
   if (cards && cards.offsetHeight > CARDS) main.style.overflowY = "scroll";  // the page will scroll: reserve a classic scrollbar now, so W0 and the shelf's chips measure the width that remains (spares the second layout at the end)
   const cw = main.clientWidth;
-  const pucks = all.filter(p => !SHELF.includes(p.state)), shelf = all.filter(p => SHELF.includes(p.state));  // nothing to do here: they wait on the shelf
+  const pucks = all.filter(p => !onShelf(p)), shelf = all.filter(onShelf);  // nothing to do here: they wait on the shelf unless their agent is live
   const stacks = stackUp(pucks), W0 = cw - (parseFloat(getComputedStyle(main).paddingRight) || 0);  // the dock's gutter
   const st = stacks.find(p => p.members && p.name === ui.drill);  // inside a stack: only its hexes, breadcrumbs back out
   if (!st) ui.drill = null;
   const items = st ? st.members : stacks;
   if (st) shelf.length = 0;
   const crumbs = st ? [h("button", {class:"crumb", onclick: () => drill(null)}, "Workspaces"), h("span", {class:"sep"}, "›"),
-    h("h2", {}, `${stackTitle(st)} · ${STATE[st.state].label}`), h("span", {}, `${st.members.length} workspaces${st.dup ? " on this MR" : ""}`)] : [h("h2", {class:"sect"}, "Workspaces")];
+    h("h2", {}, `${stackTitle(st)} · ${STATE[boardState(st)].label}`), h("span", {}, `${st.members.length} workspaces${st.dup ? " on this MR" : ""}`)] : [h("h2", {class:"sect"}, "Workspaces")];
   const found = (st ? st.members : all).filter(matches).sort(byMatch), out = st ? all.filter(p => matches(p) && !st.members.includes(p)).length : 0;
   SEARCH.top = searching() && found.length ? found[0].name : null;
   crumbs.push(searchNote(found.length, undefined, [out, `${out} outside this stack`, () => drill(null)]));
-  const on = counts();
+  const on = {};
+  for (const p of pucks) { const k = boardState(p); on[k] = (on[k] || 0) + 1 }
   const head = h("div", {class:"whead"}, ...crumbs, h("span", {class:"sp"}),
-    ...ORDER.filter(k => !SHELF.includes(k) && on[k]).map(k => h("span", {class:"lg"}, stateGlyph(STATE[k]), STATE[k].label, h("b", {}, on[k]))));  // the shelf counts its own
+    ...ORDER.filter(k => on[k]).map(k => h("span", {class:"lg"}, stateGlyph(STATE[k]), STATE[k].label, h("b", {}, on[k]))));  // the shelf counts its own
   main.append(head);
   const rows = SHELF.map(k => [k, shelf.filter(p => p.state === k).sort(byMatch)]).filter(([, ps]) => ps.length);  // a search: its matches lead the row, never behind "+N more"
   const shelfEl = rows.length ? main.appendChild(h("div", {class:"shelf" + (ui.shelfAll ? " all" : "")}, rows.map(([k, ps]) => h("div", {class:"shrow"},
@@ -3201,7 +3217,7 @@ function renderOverview(main, prevCells){
       }
       const el = h("div", {class: cls, "data-name": p.name,
  "data-dock": dockable(p), "data-host": p._runHost || null, style:`left:${x - R}px;top:${y - R}px`,
-        "aria-label": p.asked ? `${p.name}, ${p.why}` : `${p.name}, ${STATE[p.state].label}: ${p.action || p.why}`, onclick: () => { if (ui.picked.has(p.name)) unpick(); openPuck(p) }, role:"button", tabindex:"0",
+        "aria-label": p.asked ? `${p.name}, ${p.why}` : `${p.name}, ${STATE[p.state].label}${boardState(p) !== p.state ? `, ${STATE[boardState(p)].label}` : ""}: ${p.action || p.why}`, onclick: () => { if (ui.picked.has(p.name)) unpick(); openPuck(p) }, role:"button", tabindex:"0",
         onmouseenter: () => hl(p.name, true), onmouseleave: () => hl(p.name, false),
         onkeydown: e => e.key === "Enter" && openPuck(p)}, hexEl(p, R, whoFlag ? {who: true} : {}));  // an MR's hexes too small to name themselves all read its number
       el._cellSig = sig;
@@ -3403,13 +3419,16 @@ function renderList(main, live, all){
   for (const p of ps) { const k = LGROUP[by](p); groups.has(k) || groups.set(k, []); groups.get(k).push(p) }
   for (const [k, rows] of groups) {
     if (!rows.length) continue;
-    const st = by === "state" && STATE[k], fold = st && k === "done" && !ui.listOnly && !ui.showDone && !q;  // a search shows the done ones it finds
+    const st = by === "state" && STATE[k];
     rows.sort((a, b) => (q && byMatch(a, b)) || ORDER.indexOf(a.state) - ORDER.indexOf(b.state) || asking(b) - asking(a) || (b.agent.idle_h || 0) - (a.agent.idle_h || 0));  // a blocked question first, as on the overview
+    const liveDone = st && k === "done" ? rows.filter(agentLive) : [], hasFoldable = st && k === "done" && !ui.listOnly && !q && liveDone.length < rows.length;
+    const fold = hasFoldable && !ui.showDone;  // a search shows the done ones it finds; live-agent done rows stay visible
     next.push(h("h2", {class:"lsec"}, st ? stateGlyph(st) : null,
       st ? st.label : k, h("b", {}, rows.length), h("span", {class:"rule"}),
-      !q && (fold || k === "done" && ui.showDone) ? h("button", {class:"lmore", onclick: () => { ui.showDone = !ui.showDone; renderMain() }}, fold ? "Show" : "Hide") : null));
-    if (!fold) for (const p of rows) {
-      const lead = by === "state" && p === rows[0];  // keep the first item of each status section ready
+      hasFoldable ? h("button", {class:"lmore", onclick: () => { ui.showDone = !ui.showDone; renderMain() }}, fold ? "Show" : "Hide") : null));
+    const visible = fold ? liveDone : rows;
+    for (const p of visible) {
+      const lead = by === "state" && p === visible[0];  // keep the first item of each status section ready
       next.push(prepareListRow(list, p, oldRows, position++ < eager || lead || rendered.has(p.name)));
     }
     if (q && !SEARCH.top) SEARCH.top = rows[0].name;  // Enter's: the first row, as sorted here
