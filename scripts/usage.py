@@ -67,7 +67,7 @@ _HTTP_SERVER_ERR_RE = re.compile(
     r"|500\s+internal\s+server\s+error|502\s+bad\s+gateway|503\s+service\s+unavailable|504\s+gateway\s+timeout)\b"
 )
 _HTTP_RATE_LIMIT_RE = re.compile(
-    rf"\b(?:{_HTTP_PREFIX}{_HTTP_SEP}429|429\s+too\s+many\s+requests|too\s+many\s+requests|rate[-_\s]?limit(?:ed|_error|_exceeded)?)\b"
+    rf"\b(?:{_HTTP_PREFIX}{_HTTP_SEP}429|too\s+many\s+requests|rate[-_\s]?limit(?:ed|_error|_exceeded)?)\b"
 )
 NAMES = {"claude": "Claude", "codex": "Codex", "opencode": "OpenCode", "pi": "Pi", "agy": "Antigravity", "gemini": "Gemini"}
 CLAUDE_URL = "https://api.anthropic.com/api/oauth/usage"
@@ -617,12 +617,14 @@ def _scope_fams(text):
     return {fam for fam in (*OTHERS, "Gemini") if fam.lower() in text.lower()}
 
 
-def _collision_prefix(name, fams):
+def _collision_prefix(name, fams, peers):
     words = name.split()
     if not words:
         return ""
     fam_low = {f.lower() for f in fams}
-    word = next((w for w in words if w.lower() not in fam_low), words[0])
+    shared = set.intersection(*({w.strip(":+-").lower() for w in p.split()} for p in peers)) if len(peers) > 1 else set()
+    skip = fam_low | shared | {""}
+    word = next((w for w in words if w.strip(":+-").lower() not in skip), words[0])
     return f"{word} "
 
 
@@ -632,7 +634,7 @@ def google_summary(d):
     Groups with distinct family scopes use plain span labels (5h, Week); colliding same-family groups prefix their distinguishing word."""
     groups = [g for g in d.get("groups") if isinstance(g, dict)] if isinstance(d.get("groups"), list) else []
     parsed = []
-    fam_counts: dict[frozenset[str], int] = {}
+    fam_names: dict[frozenset[str], list[str]] = {}
     for g in groups:
         name = str(g.get("displayName") or g.get("name") or "")
         desc = g.get("description") or ""
@@ -640,17 +642,18 @@ def google_summary(d):
         fams = frozenset(_scope_fams(scope))
         if got := _summary_wins(g):
             parsed.append((name, scope, fams, got))
-            fam_counts[fams] = fam_counts.get(fams, 0) + 1
+            fam_names.setdefault(fams, []).append(name)
     wins, covered = [], set[str]()
     for name, scope, fams, got in parsed:
-        prefix = _collision_prefix(name, fams) if fam_counts[fams] > 1 else ""
+        peers = fam_names[fams]
+        prefix = _collision_prefix(name, fams, peers) if len(peers) > 1 else ""
         for w in got:
             if prefix:
                 w["label"] = prefix + w["label"]
             if scope:
                 w["scope"] = scope
         wins += got
-        covered |= fams
+        covered |= fams or ALL_GOOGLE_FAMS  # an unscoped group covers every family, matching counts_gemini / _window_applies
     return wins, covered
 
 
@@ -819,7 +822,7 @@ def _retained_summary(old, now, covered=frozenset()):
         if not (isinstance(w, dict) and w.get("scope") and _num(w.get("resets")) and w["resets"] > now):
             continue
         fams = _scope_fams(str(w["scope"]))
-        if covered and (not fams or fams <= covered):
+        if (fams or ALL_GOOGLE_FAMS) <= covered:
             continue
         out.append({**w, "retained": True})
     return out

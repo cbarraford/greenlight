@@ -433,6 +433,26 @@ print(json.dumps({cli_payload!r}))
     assert go_no_q["state"] == "ok" and [(w["label"], w["pct"]) for w in go_no_q["windows"]] == [("5h", 19.5), ("Week", 100.0)]
     assert [(w["label"], w["pct"], w.get("retained", False)) for w in go_no_q["other"]] == [("Week", 100.0, True)]
 
+    # Unscoped all-models summary group: repeated polls must NOT duplicate windows, and a partial Claude+GPT fallback retains it
+    unscoped = {"status": "SUCCESS", "command": {"name": "usage", "data": {"groups": [
+        {"name": "All models", "buckets": [{"window": "weekly", "remaining_fraction": 0, "reset_time": week_end}]},
+    ]}}}
+    us_bin = _write_fake_agy(tmp_path, f"import json; print(json.dumps({unscoped!r}))\n", "fake-agy-unscoped")
+    monkeypatch.setattr(usage.harness, "binary", lambda n: us_bin if n == "agy" else n)
+    monkeypatch.setattr(usage, "_get", _answers({lca: GOOGLE_LCA})[0])
+    u1 = usage.merge(None, usage.fetch("agy"))
+    u2 = usage.merge(u1, usage.fetch("agy"))
+    u3 = usage.merge(u2, usage.fetch("agy"))
+    assert [(w["label"], w["pct"]) for w in u3["windows"]] == [("Week", 100.0)] and u3["other"] == []
+    monkeypatch.setattr(usage.harness, "binary", lambda n: co_bin if n == "agy" else n)
+    monkeypatch.setattr(usage, "_get", _answers({q: AGY_QUOTA, lca: GOOGLE_LCA})[0])
+    u_partial = usage.merge(u3, usage.fetch("agy"))
+    assert [(w["label"], w["pct"], w.get("retained", False)) for w in u_partial["other"]] == [
+        ("Week", 100.0, True),
+        ("5h", 0.0, False),
+        ("Week", 100.0, False),
+    ]
+
     # CLI bad JSON, non-SUCCESS, missing/empty groups, non-UTF-8 bytes, TimeoutExpired, and missing binary all fall back to HTTP
     bad_cases = [
         ("badjson", "print('not json')\n"),
@@ -495,10 +515,10 @@ def test_google_summary_with_several_groups():
     assert usage.google_summary({"groups": None}) == ([], set())
     # a Gemini group of its own sits on the card; the Claude and GPT one stays in `other`
     assert [w["label"] for w in wins if usage.counts_gemini(w)] == ["Day", "Limit"]
-    # Colliding same-family groups pick their distinguishing word (even when starting with "Gemini"); snake_case and 1w/7d/week/day aliases normalize
+    # Colliding same-family groups pick their distinguishing word (even across shared version prefixes); snake_case & aliases normalize
     colliding = {"groups": [
-        {"name": "Gemini Flash", "buckets": [{"window": " 1w ", "remaining_fraction": 0.0}, {"window": "5h", "remaining_fraction": 0.5}]},
-        {"name": "Gemini Pro", "buckets": [{"window": "7d", "remaining_fraction": 0.25}, {"window": "day", "remaining_fraction": 0.75}]},
+        {"name": "Gemini 3 Flash", "buckets": [{"window": " 1w ", "remaining_fraction": 0.0}, {"window": "5h", "remaining_fraction": 0.5}]},
+        {"name": "Gemini 3 Pro", "buckets": [{"window": "7d", "remaining_fraction": 0.25}, {"window": "day", "remaining_fraction": 0.75}]},
         {"name": "Empty Gemini", "buckets": []},
     ]}
     cwins, ccov = usage.google_summary(colliding)
