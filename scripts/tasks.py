@@ -33,7 +33,6 @@ Stdlib only, and never imports greenlight.py.
 """
 import argparse
 import contextlib
-import copy
 import fcntl
 import json
 import math
@@ -388,10 +387,10 @@ def parse_markers(reply: str | None, *, board_rows: list[dict[str, Any]] | None 
     return out
 
 
-_TASKS_CACHE: tuple[str, tuple[int, int, int, int], list[dict[str, Any]]] | None = None
+_TASKS_CACHE: tuple[str, tuple[int, int, int, int], str, list[dict[str, Any]]] | None = None
 
 
-def _load_strict() -> list[dict[str, Any]]:
+def _load_strict(*, copy_data: bool = True) -> list[dict[str, Any]]:
     """Read tasks.json for writing; raises on unreadable or malformed existing files so writes never wipe data."""
     global _TASKS_CACHE
     f = file()
@@ -402,13 +401,20 @@ def _load_strict() -> list[dict[str, Any]]:
         return []
     key = (st.st_ino, st.st_mtime_ns, st.st_size, st.st_ctime_ns)
     if _TASKS_CACHE is not None and _TASKS_CACHE[0] == str(f) and _TASKS_CACHE[1] == key:
-        return copy.deepcopy(_TASKS_CACHE[2])
-    raw = json.loads(f.read_text())
+        if not copy_data:
+            return _TASKS_CACHE[3]
+        raw = json.loads(_TASKS_CACHE[2])
+        return [dict(t) for t in raw["tasks"] if isinstance(t, dict) and isinstance(t.get("id"), str)]
+    text = f.read_text()
+    raw = json.loads(text)
     items = raw.get("tasks") if isinstance(raw, dict) else None
     if not isinstance(items, list):
         raise ValueError(f"corrupt task ledger: {f.name} must contain a JSON object with a 'tasks' list")
     recs = [dict(t) for t in items if isinstance(t, dict) and isinstance(t.get("id"), str)]
-    _TASKS_CACHE = (str(f), key, copy.deepcopy(recs))
+    _TASKS_CACHE = (str(f), key, text, recs)
+    if copy_data:
+        raw2 = json.loads(text)
+        return [dict(t) for t in raw2["tasks"] if isinstance(t, dict) and isinstance(t.get("id"), str)]
     return recs
 
 
@@ -417,10 +423,10 @@ def load_strict() -> list[dict[str, Any]]:
     return _load_strict()
 
 
-def load() -> list[dict[str, Any]]:
+def load(*, copy_data: bool = True) -> list[dict[str, Any]]:
     """Load all tasks from $GREENLIGHT_HOME/tasks.json, oldest first (tolerant of missing or corrupt files)."""
     try:
-        return _load_strict()
+        return _load_strict(copy_data=copy_data)
     except (OSError, ValueError):
         return []
 
@@ -2019,7 +2025,7 @@ def snapshot_item(task: dict[str, Any], now: int | float | None = None) -> dict[
 def snapshot_items(now: int | float | None = None) -> list[dict[str, Any]]:
     """Active tasks (stalled first, then due soon) plus recently done tasks for Center and the Glance."""
     ts_now = int(time.time() if now is None else now)
-    recs = load()
+    recs = load(copy_data=False)
     active = sorted((t for t in recs if t.get("status") in ACTIVE_STATUSES), key=lambda t: _active_sort_key(t, ts_now))
     done_pairs: list[tuple[int, dict[str, Any]]] = []
     for t in recs:
