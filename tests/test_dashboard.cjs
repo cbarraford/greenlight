@@ -1380,6 +1380,16 @@ test("the bar offers Overview, List and Full send; a stored view that's gone (th
       assert.deepEqual(p._errs, [], view);
     } finally { await p.close() }
   }
+  // Legacy tasks payloads, stale mc.glance("tasks") calls, and saved relaunch view="tasks" stay harmless no-ops.
+  await page.evaluate(s => {
+    mc.update({...s, tasks: [{id: "t-legacy01", text: "Legacy task", status: "open", stalled: true}]});
+    mc.glance("tasks");
+    mc.restoreState({view: "tasks"});
+  }, SNAP);
+  assert.deepEqual(await page.$$eval("#bar .seg button[aria-pressed=true]", es => es.map(e => e.textContent)), ["Overview"]);
+  assert.equal(await page.locator("#bar .seg button[data-view=tasks]").count(), 0);
+  assert.equal(await page.locator("#chief-list").count(), 0);
+  assert.deepEqual(page._errs, []);
 });
 /* ---------- Full send ---------- */
 const fsSnap = (over = {}) => {  // plan-a needs you, plan-b works, plan-c is Chief's

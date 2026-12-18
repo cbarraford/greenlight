@@ -269,7 +269,23 @@ def test_dash_snapshot_omits_tasks_payload(gl_home, monkeypatch):
     monkeypatch.setattr(dash, "usage_now", lambda since=0: [])
     monkeypatch.setattr(dash, "host_metrics_now", lambda: None)
     snap = dash.snapshot()
-    assert "tasks" not in snap
+    assert "tasks" not in snap and snap["scanned"] == now and snap["pucks"] == []
+
+    # Missing last.json with scan_error also omits removed tasks payload.
+    (gl_home / "last.json").unlink()
+    monkeypatch.setattr(dash, "scan_error", lambda _scanned, _started=None: {"msg": "scan failed", "ts": now})
+    err_snap = dash.snapshot()
+    assert "tasks" not in err_snap and err_snap["scan_error"]["msg"] == "scan failed"
+
+    # Removed UI-only helpers and CLI subcommand are gone.
+    assert not hasattr(dash, "tasks_now") and not hasattr(dash, "chief_task_op")
+    assert not hasattr(tasks, "snapshot_items") and not hasattr(tasks, "nudge")
+    proc = subprocess.run(
+        [sys.executable, str(Path(__file__).resolve().parent.parent / "scripts" / "dash.py"), "chief-task", "close", "t-deadbeef"],
+        capture_output=True, text=True, check=False,
+        env={**os.environ, "GREENLIGHT_HOME": str(gl_home)},
+    )
+    assert proc.returncode != 0 and not proc.stdout and "dash.py snapshot" in proc.stderr
 
 
 def test_manual_close_and_drop_settle_open_watch_asks_on_check(gl_home, tmp_path):

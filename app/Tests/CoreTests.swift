@@ -4044,22 +4044,56 @@ func runGlanceOfflineUnitTests(check: (String, Bool) -> Void) {
           g.counts.needs == before.needs + 1 && !g.meters.isEmpty && g.prompt == nil && g.promptMore == 0)
 
     let merged = mergeSnapshots(
-        ["ts": 2, "scanned": 2, "pucks": [], "trees": [], "tasks": [["id": "t-1111aaaa", "text": "Legacy"]]],
-        ["ts": 1, "scanned": 1, "pucks": [], "trees": []],
+        ["ts": 2, "scanned": 2,
+         "pucks": [["name": "srv-ws", "path": "/srv/ws"]],
+         "trees": [["name": "srv-tree", "path": "/srv/t"]],
+         "tasks": [["id": "t-1111aaaa", "text": "Primary legacy"]]],
+        ["ts": 1, "scanned": 1,
+         "pucks": [["name": "local-ws", "path": "/local/ws"]],
+         "trees": [["name": "local-tree", "path": "/local/t"]],
+         "tasks": [["id": "t-2222bbbb", "text": "Secondary legacy"]]],
         primaryHost: "srv", secondaryHost: "local"
     )
-    check("mergeSnapshots: omits removed tasks payload (#754)", merged?["tasks"] == nil)
+    let mergedPucks = merged?["pucks"] as? [[String: Any]] ?? []
+    let mergedTrees = merged?["trees"] as? [[String: Any]] ?? []
+    check("mergeSnapshots: omits removed tasks from both hosts while preserving merged pucks, trees, and timestamps (#754)",
+          merged != nil
+          && merged?["tasks"] == nil
+          && merged?["ts"] as? Int == 2 && merged?["scanned"] as? Int == 2
+          && mergedPucks.count == 2
+          && mergedPucks[0]["name"] as? String == "srv-ws" && mergedPucks[0]["_runHost"] as? String == "srv"
+          && mergedPucks[1]["name"] as? String == "local-ws" && mergedPucks[1]["_runHost"] as? String == "local"
+          && mergedTrees.count == 2
+          && mergedTrees[0]["_runHost"] as? String == "srv" && mergedTrees[1]["_runHost"] as? String == "local")
 
     var streamState = DashStreamState()
-    let fullAction = streamState.apply(["kind": "full", "seq": 1, "rev": "s:1", "ts": 100, "scanned": 100, "pucks": [], "trees": [],
+    let fullAction = streamState.apply(["kind": "full", "seq": 1, "rev": "s:1", "ts": 100, "scanned": 100,
+                                        "pucks": [["name": "ws-a"]], "trees": [],
                                         "tasks": [["id": "t-1111aaaa", "text": "Legacy"]]])
     var fullOK = false
-    if case .update(let snap?, _, _, _, _, _) = fullAction { fullOK = snap["tasks"] == nil }
-    let deltaAction = streamState.apply(["kind": "delta", "seq": 2, "base_seq": 1, "rev": "s:2", "ts": 105,
-                                         "tasks": [["id": "t-2222bbbb", "text": "Ignored"]]])
+    if case .update(let snap?, _, let snapChanged, _, _, _) = fullAction {
+        fullOK = snapChanged && snap["tasks"] == nil
+            && snap["scanned"] as? Int == 100
+            && (snap["pucks"] as? [[String: Any]])?.count == 1
+    }
+    let noopDelta = streamState.apply(["kind": "delta", "seq": 2, "base_seq": 1, "rev": "s:1", "ts": 102,
+                                       "tasks": [["id": "t-2222bbbb", "text": "Ignored same-rev"]]])
+    var noopDeltaOK = false
+    if case .update(let snap, _, let snapChanged, _, _, _) = noopDelta {
+        noopDeltaOK = snap == nil && !snapChanged
+    }
+    let deltaAction = streamState.apply(["kind": "delta", "seq": 3, "base_seq": 2, "rev": "s:2", "ts": 105, "scanned": 110,
+                                         "tasks": [["id": "t-3333cccc", "text": "Ignored on board delta"]]])
     var deltaOK = false
-    if case .update(let snap?, _, _, _, _, _) = deltaAction { deltaOK = snap["tasks"] == nil }
-    check("DashStreamState: strips legacy tasks from full frames and ignores tasks on delta (#754)", fullOK && deltaOK)
+    if case .update(let snap?, _, let snapChanged, _, _, _) = deltaAction {
+        deltaOK = snapChanged && snap["tasks"] == nil
+            && snap["rev"] as? String == "s:2"
+            && snap["scanned"] as? Int == 110
+    }
+    check("DashStreamState: strips legacy tasks on full, ignores tasks-only delta without boardChanged, and keeps non-task deltas (#754)",
+          fullOK && noopDeltaOK && deltaOK)
+    check("SettingsView: reframes task-stalled delivery label to Chief's TODO (#754)",
+          SettingsView.deliveryTitle["task-stalled"] == "Chief's TODO stalled")
 }
 
 /// The open glance re-inks when light/dark flips under it: drawn after a flip, it matches a glance opened fresh in that appearance,
