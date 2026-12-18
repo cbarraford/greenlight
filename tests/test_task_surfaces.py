@@ -318,3 +318,52 @@ def test_manual_close_and_drop_settle_open_watch_asks_on_check(gl_home, tmp_path
     assert "asked" not in (tasks.show(t_drop["id"]).get("watch") or {})
     assert tasks.check([], resolve=flaky_resolve, now=now + 29 * 3600) == []
     assert len(resolved) == 2
+
+
+def test_closed_ask_settlement_handles_malformed_asked_unknown_status_and_concurrent_reopen(gl_home):
+    now = 1_800_000_000
+    t_no_ev = tasks.add("Closed without evidence", done_when="manual", now=now)
+    tasks.close(t_no_ev["id"], now=now + 60)
+    t_reopened = tasks.add("Reopened mid-sweep", done_when="manual", now=now)
+    tasks.close(t_reopened["id"], evidence="premature", now=now + 60)
+    t_active = tasks.add("Active task that must still run", done_when="ci_green", workspaces=["ws-live"], now=now)
+
+    # Hand-edit tasks.json: unhashable/duplicate/invalid watch.asked on t_no_ev, valid ask on t_reopened,
+    # and a malformed status record whose ask must NOT be treated as dropped.
+    raw = json.loads(tasks.file().read_text())
+    for r in raw["tasks"]:
+        if r["id"] == t_no_ev["id"]:
+            r["watch"] = {"asked": [f"@task:{t_no_ev['id']}", {"bad": 1}, ["bad"], "", None, 123, f"@task:{t_no_ev['id']}"]}
+        elif r["id"] == t_reopened["id"]:
+            r["watch"] = {"asked": [f"@task:{t_reopened['id']}"]}
+    raw["tasks"].append({
+        "id": "t-badstat1", "ts": now, "status": "Open", "text": "Malformed status",
+        "watch": {"asked": ["@task:t-badstat1"]},
+    })
+    tasks.file().write_text(json.dumps(raw))
+
+    resolved: list[tuple[str, str]] = []
+
+    def racing_resolve(key, why=""):
+        resolved.append((key, why))
+        # Simulate concurrent reopen of t_reopened while t_no_ev is being resolved.
+        if key == f"@task:{t_no_ev['id']}":
+            tasks.reopen(t_reopened["id"], now=now + 120)
+
+    live_rows = [
+        {"id": "9", "name": "ws-live", "path": "/w/ws-live", "project": "acme/repo", "forge": "github",
+         "next": {"step": "merge", "owner": "greenlight"}, "mr": {"ref": "#9", "state": "opened", "pipeline": "success"}},
+    ]
+    lines = tasks.check(live_rows, resolve=racing_resolve, now=now + 180)
+
+    # 1. t_no_ev settled exactly once with "task closed" (deduped) and all malformed/unhashable entries pruned.
+    assert resolved == [(f"@task:{t_no_ev['id']}", "task closed")]
+    assert "asked" not in (tasks.show(t_no_ev["id"]).get("watch") or {})
+    # 2. t_reopened was NOT resolved after concurrent reopen, and its open ask stayed intact.
+    assert tasks.show(t_reopened["id"])["status"] == "open"
+    assert (tasks.show(t_reopened["id"]).get("watch") or {}).get("asked") == [f"@task:{t_reopened['id']}"]
+    # 3. Malformed status ("Open") was never treated as dropped or wiped.
+    bad_rec = next(t for t in tasks.load() if t["id"] == "t-badstat1")
+    assert bad_rec["watch"]["asked"] == ["@task:t-badstat1"]
+    # 4. Active task still closed normally on the same tick.
+    assert tasks.show(t_active["id"])["status"] == "done" and any(t_active["id"] in ln for ln in lines)

@@ -1361,45 +1361,82 @@ def _apply(seen: dict[str, Any], fn: Any) -> dict[str, Any] | None:
         return dict(task)
 
 
-def _clear_asked(task_id: str, settled: set[str]) -> None:
-    """Prune settled ask keys from a non-active task's watch.asked under the ledger lock."""
-    if not settled:
+def _clear_asked(task_id: str, settled: set[str], *, prune_invalid: bool = False) -> None:
+    """Prune settled (and malformed) ask keys from a closed/dropped task's watch.asked under the ledger lock."""
+    if not settled and not prune_invalid:
         return
     with _book() as recs:
         try:
             task = recs[_find_index(recs, task_id)]
         except (KeyError, ValueError):
             return
-        if task.get("status") in ACTIVE_STATUSES:
+        if task.get("status") not in ("done", "dropped"):
             return
         w = task.get("watch")
         if not isinstance(w, dict) or not isinstance(w.get("asked"), list):
             return
-        kept = [k for k in w["asked"] if k not in settled]
+        kept = [k for k in w["asked"] if isinstance(k, str) and k and k not in settled]
         if kept:
             w["asked"] = kept
         else:
             w.pop("asked", None)
 
 
+def _is_closed_ask_live(task_id: str, key: str) -> bool:
+    """Re-read tasks.json right before calling resolve(key, why) to avoid withdrawing a reopened or already-settled ask."""
+    cur = next((t for t in load() if t.get("id") == task_id), None)
+    if cur is None or cur.get("status") not in ("done", "dropped"):
+        return False
+    raw_w = cur.get("watch")
+    asked = raw_w.get("asked") if isinstance(raw_w, dict) else None
+    return isinstance(asked, list) and any(isinstance(k, str) and k == key for k in asked)
+
+
 def _resolve_asked(task: dict[str, Any], why: str, resolve: Any) -> None:
-    """Resolve open watch.asked keys for a non-active task and prune only the ones that settled cleanly."""
+    """Resolve open watch.asked keys for a closed/dropped task and prune settled or malformed entries."""
     if resolve is None:
         return
     raw_w = task.get("watch")
     asked = raw_w.get("asked") if isinstance(raw_w, dict) else None
     if not isinstance(asked, list) or not asked:
         return
+    task_id = str(task.get("id") or "")
     settled: set[str] = set()
+    has_invalid = False
     for key in asked:
         if not isinstance(key, str) or not key:
+            has_invalid = True
+            continue
+        if key in settled or not _is_closed_ask_live(task_id, key):
             continue
         try:
             resolve(key, why)
         except Exception:  # noqa: BLE001 - retry unresolved ask on the next tick
             continue
         settled.add(key)
-    _clear_asked(str(task.get("id") or ""), settled)
+    _clear_asked(task_id, settled, prune_invalid=has_invalid)
+
+
+def _settle_closed_asks(all_recs: list[dict[str, Any]], resolve: Any) -> None:
+    """Settle lingering watch.asked pings on manually closed or dropped tasks; one broken record never stops the tick."""
+    if resolve is None:
+        return
+    for task in all_recs:
+        status = task.get("status")
+        if status not in ("done", "dropped"):
+            continue
+        raw_w = task.get("watch")
+        if not isinstance(raw_w, dict) or not raw_w.get("asked"):
+            continue
+        if status == "done":
+            ev = str(task.get("evidence") or "").strip()
+            why = f"task done: {ev}" if ev else "task closed"
+        else:
+            why = "task dropped"
+        try:
+            _resolve_asked(task, why, resolve)
+        except Exception as exc:  # noqa: BLE001 - one broken closed task never stops the tick
+            diag.event("dash_error", comp="tasks", err=type(exc).__name__, msg_class=diag.classify(str(exc)))
 
 
 def _end(task: dict[str, Any], now: int, evidence: str, resolve: Any) -> str | None:
@@ -1638,18 +1675,7 @@ def check(
     daily) and the stall/gone check. ping(text, key, ws, kind), forge(kind, project, number, forge) -> state,
     judge(state, question) -> {value, prob} and resolve(key, why) come from orchestrate.py (left out: that part is skipped)."""
     all_recs = load()
-    if resolve is not None:
-        for t in all_recs:
-            if t.get("status") in ACTIVE_STATUSES:
-                continue
-            raw_w = t.get("watch")
-            if isinstance(raw_w, dict) and raw_w.get("asked"):
-                if t.get("status") == "done":
-                    ev = str(t.get("evidence") or "").strip()
-                    why = f"task done: {ev}" if ev else "task closed"
-                else:
-                    why = "task dropped"
-                _resolve_asked(t, why, resolve)
+    _settle_closed_asks(all_recs, resolve)
     active = [t for t in all_recs if t.get("status") in ACTIVE_STATUSES]
     if only is not None:
         active = [t for t in active if _about(t, rows, only)]

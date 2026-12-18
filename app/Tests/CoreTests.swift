@@ -3984,13 +3984,13 @@ func runGlanceOfflineUnitTests(check: (String, Bool) -> Void) {
     var streamState = DashStreamState()
     let fullAction = streamState.apply(["kind": "full", "seq": 1, "rev": "s:1", "ts": 100, "scanned": 100, "pucks": [], "trees": [],
                                         "tasks": [["id": "t-1111aaaa", "text": "Legacy"]]])
-    var fullHasTasks = true
-    if case .update(let snap, _, _, _, _, _) = fullAction { fullHasTasks = snap?["tasks"] != nil }
+    var fullOK = false
+    if case .update(let snap?, _, _, _, _, _) = fullAction { fullOK = snap["tasks"] == nil }
     let deltaAction = streamState.apply(["kind": "delta", "seq": 2, "base_seq": 1, "rev": "s:2", "ts": 105,
                                          "tasks": [["id": "t-2222bbbb", "text": "Ignored"]]])
     var deltaOK = false
-    if case .update(let snap, _, _, _, _, _) = deltaAction { deltaOK = snap?["tasks"] == nil }
-    check("DashStreamState: strips legacy tasks from full frames and ignores tasks on delta (#754)", !fullHasTasks && deltaOK)
+    if case .update(let snap?, _, _, _, _, _) = deltaAction { deltaOK = snap["tasks"] == nil }
+    check("DashStreamState: strips legacy tasks from full frames and ignores tasks on delta (#754)", fullOK && deltaOK)
 }
 
 /// The open glance re-inks when light/dark flips under it: drawn after a flip, it matches a glance opened fresh in that appearance,
