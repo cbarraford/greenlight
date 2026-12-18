@@ -384,30 +384,73 @@ print(json.dumps({cli_payload!r}))
     assert len(recovered["windows"]) == 2 and len(recovered["other"]) == 2
     assert all(not w.get("retained") for w in recovered["windows"] + recovered["other"])
 
-    # CLI 429 rate-limit backs off immediately without hitting HTTP fallback
-    rl_bin = _write_fake_agy(tmp_path, "import sys; sys.stderr.write('HTTP 429 rate limit exceeded\\n'); sys.exit(1)\n", "fake-agy-429")
-    monkeypatch.setattr(usage.harness, "binary", lambda n: rl_bin if n == "agy" else n)
-    get, calls = _answers({})
-    monkeypatch.setattr(usage, "_get", get)
-    rl = usage.fetch("agy")
-    assert rl["state"] == "failed" and rl["next"] - rl["tried"] == usage.RATE_WAIT and not calls
+    # CLI rate-limit variants (HTTP 429, rate_limit_exceeded, Too Many Requests) back off immediately without hitting HTTP fallback
+    for idx, msg in enumerate(("HTTP 429 Too Many Requests", "error: rate_limit_exceeded", "429 too many requests", "rate-limited")):
+        rl_bin = _write_fake_agy(tmp_path, f"import sys; sys.stderr.write({msg + chr(10)!r}); sys.exit(1)\n", f"fake-agy-429-{idx}")
+        monkeypatch.setattr(usage.harness, "binary", lambda n, b=rl_bin: b if n == "agy" else n)
+        get, calls = _answers({})
+        monkeypatch.setattr(usage, "_get", get)
+        rl = usage.fetch("agy")
+        assert rl["state"] == "failed" and rl["next"] - rl["tried"] == usage.RATE_WAIT and not calls, msg
 
-    # CLI returns Claude+GPT only (no Gemini group): supplements Gemini pools via retrieveUserQuota
+    # Bare digits like 429 in PIDs/timestamps/line numbers must NOT false-positive as rate_limit: fall back to HTTP
+    fp_bin = _write_fake_agy(tmp_path, "import sys; sys.stderr.write('pid 14290 failed at line 429 after 429ms\\n'); sys.exit(1)\n", "fake-agy-fp")
+    monkeypatch.setattr(usage.harness, "binary", lambda n: fp_bin if n == "agy" else n)
+    monkeypatch.setattr(usage, "_get", _answers({s: AGY_SUMMARY, q: AGY_QUOTA, lca: GOOGLE_LCA})[0])
+    fp = usage.fetch("agy")
+    assert fp["state"] == "ok" and fp["src"] == "api"
+
+    # CLI returns Claude+GPT only (no Gemini group): supplements Gemini pools AND retains prior non-reset Gemini Week cap
     claude_only = {"status": "SUCCESS", "command": {"name": "usage", "data": {"groups": [cli_payload["command"]["data"]["groups"][1]]}}}
     co_bin = _write_fake_agy(tmp_path, f"import json; print(json.dumps({claude_only!r}))\n", "fake-agy-co")
     monkeypatch.setattr(usage.harness, "binary", lambda n: co_bin if n == "agy" else n)
     monkeypatch.setattr(usage, "_get", _answers({q: AGY_QUOTA, lca: GOOGLE_LCA})[0])
-    co = usage.fetch("agy")
-    assert co["state"] == "ok" and co["src"] == "cli"
+    co = usage.merge(spent, usage.fetch("agy"))
+    assert co["state"] == "ok" and co["src"] == "cli" and "_retain_except" not in co
     assert [(w["label"], w["pct"]) for w in co["windows"]] == [("Gemini", 12.5)]
-    assert [(w["label"], w["pct"]) for w in co["other"]] == [("5h", 0.0), ("Week", 100.0)]
+    assert [(w["label"], w["pct"], w.get("retained", False)) for w in co["other"]] == [
+        ("5h", 19.5, True),
+        ("Week", 100.0, True),
+        ("5h", 0.0, False),
+        ("Week", 100.0, False),
+    ]
 
-    # CLI bad JSON / non-SUCCESS / empty groups fall back cleanly to HTTP
-    bad_bin = _write_fake_agy(tmp_path, "print('not json')\n", "fake-agy-bad")
-    monkeypatch.setattr(usage.harness, "binary", lambda n: bad_bin if n == "agy" else n)
+    # CLI returns Gemini only (no Claude+GPT group): supplements Claude pool AND retains prior non-reset Claude+GPT Week cap
+    gem_only = {"status": "SUCCESS", "command": {"name": "usage", "data": {"groups": [cli_payload["command"]["data"]["groups"][0]]}}}
+    go_bin = _write_fake_agy(tmp_path, f"import json; print(json.dumps({gem_only!r}))\n", "fake-agy-go")
+    monkeypatch.setattr(usage.harness, "binary", lambda n: go_bin if n == "agy" else n)
+    monkeypatch.setattr(usage, "_get", _answers({q: AGY_QUOTA, lca: GOOGLE_LCA})[0])
+    go = usage.merge(spent, usage.fetch("agy"))
+    assert go["state"] == "ok" and go["src"] == "cli" and "_retain_except" not in go
+    assert [(w["label"], w["pct"]) for w in go["windows"]] == [("5h", 19.5), ("Week", 100.0)]
+    assert [(w["label"], w["pct"], w.get("retained", False)) for w in go["other"]] == [
+        ("Week", 100.0, True),
+        ("Claude", 0.0, False),
+    ]
+    # Gemini-only CLI still succeeds even if supplementary retrieveUserQuota fails
+    monkeypatch.setattr(usage, "_get", _answers({q: usage.Failed("down", "network"), lca: GOOGLE_LCA})[0])
+    go_no_q = usage.merge(spent, usage.fetch("agy"))
+    assert go_no_q["state"] == "ok" and [(w["label"], w["pct"]) for w in go_no_q["windows"]] == [("5h", 19.5), ("Week", 100.0)]
+    assert [(w["label"], w["pct"], w.get("retained", False)) for w in go_no_q["other"]] == [("Week", 100.0, True)]
+
+    # CLI bad JSON, non-SUCCESS, missing/empty groups, non-UTF-8 bytes, TimeoutExpired, and missing binary all fall back to HTTP
+    bad_cases = [
+        ("badjson", "print('not json')\n"),
+        ("nonsuccess", "import json; print(json.dumps({'status': 'ERROR', 'command': {'data': {'groups': []}}}))\n"),
+        ("emptygroups", "import json; print(json.dumps({'status': 'SUCCESS', 'command': {'data': {'groups': []}}}))\n"),
+        ("badutf8", "import sys; sys.stdout.buffer.write(b'\\xff\\xfe\\n'); sys.exit(1)\n"),
+    ]
     monkeypatch.setattr(usage, "_get", _answers({s: AGY_SUMMARY, q: AGY_QUOTA, lca: GOOGLE_LCA})[0])
-    fb = usage.fetch("agy")
-    assert fb["state"] == "ok" and fb["src"] == "api" and [(w["label"], w["pct"]) for w in fb["windows"]] == [("Gemini", 12.5)]
+    for tag, body in bad_cases:
+        b = _write_fake_agy(tmp_path, body, f"fake-agy-{tag}")
+        monkeypatch.setattr(usage.harness, "binary", lambda n, x=b: x if n == "agy" else n)
+        fb = usage.fetch("agy")
+        assert fb["state"] == "ok" and fb["src"] == "api" and [(w["label"], w["pct"]) for w in fb["windows"]] == [("Gemini", 12.5)], tag
+
+    monkeypatch.setattr(usage.harness, "binary", lambda n: str(tmp_path / "does-not-exist") if n == "agy" else n)
+    assert usage.fetch("agy")["src"] == "api"
+    with mock.patch.object(usage.subprocess, "run", side_effect=usage.subprocess.TimeoutExpired(["agy"], 15)):
+        assert usage.fetch("agy")["src"] == "api"
 
 
 def test_gemini_cli_pools_project_and_api_key(provider_home, monkeypatch):
@@ -452,14 +495,14 @@ def test_google_summary_with_several_groups():
     assert usage.google_summary({"groups": None}) == ([], set())
     # a Gemini group of its own sits on the card; the Claude and GPT one stays in `other`
     assert [w["label"] for w in wins if usage.counts_gemini(w)] == ["Day", "Limit"]
-    # Colliding same-family groups prefix their first word; snake_case and 1w/7d aliases also normalize cleanly
+    # Colliding same-family groups pick their distinguishing word (even when starting with "Gemini"); snake_case and 1w/7d/week/day aliases normalize
     colliding = {"groups": [
-        {"name": "Flash Gemini", "buckets": [{"window": "1w", "remaining_fraction": 0.0}, {"window": "5h", "remaining_fraction": 0.5}]},
-        {"name": "Pro Gemini", "buckets": [{"window": "7d", "remaining_fraction": 0.25}]},
+        {"name": "Gemini Flash", "buckets": [{"window": " 1w ", "remaining_fraction": 0.0}, {"window": "5h", "remaining_fraction": 0.5}]},
+        {"name": "Gemini Pro", "buckets": [{"window": "7d", "remaining_fraction": 0.25}, {"window": "day", "remaining_fraction": 0.75}]},
         {"name": "Empty Gemini", "buckets": []},
     ]}
     cwins, ccov = usage.google_summary(colliding)
-    assert [(w["label"], w["pct"]) for w in cwins] == [("Flash 5h", 50.0), ("Flash Week", 100.0), ("Pro Week", 75.0)]
+    assert [(w["label"], w["pct"]) for w in cwins] == [("Flash 5h", 50.0), ("Flash Week", 100.0), ("Pro Week", 75.0), ("Pro Day", 25.0)]
     assert ccov == {"Gemini"}
 
 
@@ -515,7 +558,7 @@ def test_agy_summary_failing_keeps_the_last_claude_week_for_routing(provider_hom
                          {"modelId": "gemini-3-flash", "remainingFraction": 0.5, "resetTime": "2099-01-03T00:00:00Z"}]}
     monkeypatch.setattr(usage, "_get", _answers({s: summary, q: quota, lca: GOOGLE_LCA})[0])
     good = usage.merge(None, usage.fetch("agy"))
-    assert [(w["label"], w["pct"]) for w in good["other"]] == [("5h", 0.0), ("Week", 100.0)] and "_no_summary" not in good
+    assert [(w["label"], w["pct"]) for w in good["other"]] == [("5h", 0.0), ("Week", 100.0)] and "_retain_except" not in good
     old = {**good, "other": [*good["other"], {"label": "Week", "pct": 100.0, "resets": 1, "scope": "Claude and GPT models"}]}
     quota["buckets"][1]["remainingFraction"] = 0.25
     monkeypatch.setattr(usage, "_get", _answers({s: usage.Failed("rate limited", "rate_limit", usage.RATE_WAIT), q: quota, lca: GOOGLE_LCA})[0])
@@ -523,7 +566,7 @@ def test_agy_summary_failing_keeps_the_last_claude_week_for_routing(provider_hom
     assert new["state"] == "ok" and [w["label"] for w in new["other"]] == ["Claude"]
     e = usage.merge(old, new)
     # the spent week stays (5h has no reset to outlive, the reset one is gone); the Claude pool beside it; the card is fresh
-    assert [(w["label"], w["pct"]) for w in e["other"]] == [("Week", 100.0), ("Claude", 0.0)] and "_no_summary" not in e
+    assert [(w["label"], w["pct"]) for w in e["other"]] == [("Week", 100.0), ("Claude", 0.0)] and "_retain_except" not in e
     assert e["state"] == "ok" and [(w["label"], w["pct"]) for w in e["windows"]] == [("Flash", 75.0)]
     _routing_reads({"agy": e})
     monkeypatch.delenv("GREENLIGHT_USAGE", raising=False)

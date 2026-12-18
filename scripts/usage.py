@@ -66,6 +66,9 @@ _HTTP_SERVER_ERR_RE = re.compile(
     rf"\b(?:{_HTTP_PREFIX}(?:\s+server\s+error)?{_HTTP_SEP}(?:500|502|503|504)"
     r"|500\s+internal\s+server\s+error|502\s+bad\s+gateway|503\s+service\s+unavailable|504\s+gateway\s+timeout)\b"
 )
+_HTTP_RATE_LIMIT_RE = re.compile(
+    rf"\b(?:{_HTTP_PREFIX}{_HTTP_SEP}429|429\s+too\s+many\s+requests|too\s+many\s+requests|rate[-_\s]?limit(?:ed|_error|_exceeded)?)\b"
+)
 NAMES = {"claude": "Claude", "codex": "Codex", "opencode": "OpenCode", "pi": "Pi", "agy": "Antigravity", "gemini": "Gemini"}
 CLAUDE_URL = "https://api.anthropic.com/api/oauth/usage"
 CODEX_URL = "https://chatgpt.com/backend-api/wham/usage"
@@ -545,9 +548,10 @@ def pi():
 AGY_URL = "https://daily-cloudcode-pa.googleapis.com/v1internal:"
 GEMINI_URL = "https://cloudcode-pa.googleapis.com/v1internal:"
 AGY_CLI_TIMEOUT = 15
-GOOGLE_SPANS = {"5h": "5h", "weekly": "Week", "1w": "Week", "7d": "Week", "daily": "Day"}
+GOOGLE_SPANS = {"5h": "5h", "weekly": "Week", "week": "Week", "1w": "Week", "7d": "Week", "daily": "Day", "day": "Day"}
 GOOGLE_META = {"ideType": "IDE_UNSPECIFIED", "platform": "PLATFORM_UNSPECIFIED", "pluginType": "GEMINI"}
 OTHERS = ("Claude", "GPT")  # model families that aren't Gemini
+ALL_GOOGLE_FAMS = frozenset(("Gemini", *OTHERS))
 
 
 def _family(model):
@@ -598,43 +602,51 @@ def _bucket_reset(b):
     return b.get("reset_time") if reset is None else reset
 
 
-def _summary_wins(g, prefix):
+def _summary_wins(g):
     order = list(GOOGLE_SPANS)
     bs = [
-        (str(b.get("window") or "").lower(), rem, _bucket_reset(b))
+        (str(b.get("window") or "").strip().lower(), rem, _bucket_reset(b))
         for b in g.get("buckets") or []
         if isinstance(b, dict) and _num(rem := _bucket_rem(b))
     ]
     bs.sort(key=lambda kb: order.index(kb[0]) if kb[0] in order else len(order))
-    return [w for k, rem, reset in bs if (w := _win(prefix + GOOGLE_SPANS.get(k, "Limit"), (1 - rem) * 100, reset))]
+    return [w for k, rem, reset in bs if (w := _win(GOOGLE_SPANS.get(k, "Limit"), (1 - rem) * 100, reset))]
 
 
 def _scope_fams(text):
     return {fam for fam in (*OTHERS, "Gemini") if fam.lower() in text.lower()}
 
 
+def _collision_prefix(name, fams):
+    words = name.split()
+    if not words:
+        return ""
+    fam_low = {f.lower() for f in fams}
+    word = next((w for w in words if w.lower() not in fam_low), words[0])
+    return f"{word} "
+
+
 def google_summary(d):
     """Quota summary groups (agy usage --json or retrieveUserQuotaSummary) -> (windows, the model families they cover).
     Each window's `scope` is its group's name and description: the models it counts.
-    Groups with distinct family scopes use plain span labels (5h, Week); colliding same-family groups prefix their first word."""
+    Groups with distinct family scopes use plain span labels (5h, Week); colliding same-family groups prefix their distinguishing word."""
     groups = [g for g in d.get("groups") if isinstance(g, dict)] if isinstance(d.get("groups"), list) else []
     parsed = []
     fam_counts: dict[frozenset[str], int] = {}
     for g in groups:
-        raw_name = g.get("displayName") or g.get("name") or ""
-        name = raw_name if isinstance(raw_name, str) else str(raw_name)
+        name = str(g.get("displayName") or g.get("name") or "")
         desc = g.get("description") or ""
         scope = f"{name} {desc}".strip()  # the models it counts, whether the name or the description says so
         fams = frozenset(_scope_fams(scope))
-        if got := _summary_wins(g, ""):
+        if got := _summary_wins(g):
             parsed.append((name, scope, fams, got))
             fam_counts[fams] = fam_counts.get(fams, 0) + 1
     wins, covered = [], set[str]()
     for name, scope, fams, got in parsed:
-        if fam_counts[fams] > 1 and name.strip():
-            prefix = f"{name.split()[0]} "
-            got = [{**w, "label": prefix + w["label"]} for w in got]
+        prefix = _collision_prefix(name, fams) if fam_counts[fams] > 1 else ""
         for w in got:
+            if prefix:
+                w["label"] = prefix + w["label"]
             if scope:
                 w["scope"] = scope
         wins += got
@@ -665,18 +677,26 @@ def _google_try(fn):
 def _agy_cli_usage():
     """Run `agy --no-server usage --json` and return (windows, covered) from its summary groups, or raise Failed."""
     cmd = [harness.binary("agy"), "--no-server", "usage", "--json"]
+    home = Path.home()
     try:
-        p = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=AGY_CLI_TIMEOUT)
+        p = subprocess.run(
+            cmd,
+            cwd=home if home.is_dir() else None,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=AGY_CLI_TIMEOUT,
+        )
     except subprocess.TimeoutExpired as e:
         raise Failed("agy usage timed out", "timeout") from e
     except OSError as e:
         raise Failed("couldn't run agy usage", "cli") from e
     if p.returncode != 0:
         msg = f"{p.stdout}\n{p.stderr}".lower()
-        if "429" in msg or "rate limit" in msg:
+        if _HTTP_RATE_LIMIT_RE.search(msg):
             raise Failed("rate limited: trying again in 5 minutes", "rate_limit", RATE_WAIT)
-        if "sign in" in msg or "authentication" in msg or "login" in msg:
-            raise Failed("signed out or the token expired", "auth")
         raise Failed("agy usage failed", "cli")
     try:
         d = json.loads(p.stdout)
@@ -708,18 +728,16 @@ def agy():
     )
     wins, covered = summary or ([], set())
     has_gemini_summary = any(counts_gemini(w) for w in wins)
-    if not has_gemini_summary:
+    all_covered = covered >= ALL_GOOGLE_FAMS
+    if not all_covered:
         quota, e2 = _google_try(lambda: _get(AGY_URL + "retrieveUserQuota", hdr, {}))
-        if quota is None:  # without Gemini summary windows or per-model pools, fail and keep the last reading
-            raise e1 or e2 or e_cli or Failed("no answer from the usage API")
-        wins = wins + google_pools(quota.get("buckets"), covered)
+        if quota is None and not has_gemini_summary:  # without Gemini summary windows or per-model pools, fail and keep the last reading
+            raise e1 or e2 or Failed("no answer from the usage API")
+        if quota is not None:
+            wins = wins + google_pools(quota.get("buckets"), covered)
     lca, _ = _google_try(lambda: _get(AGY_URL + "loadCodeAssist", hdr, {"metadata": {**GOOGLE_META, "ideType": "ANTIGRAVITY"}}))
-    retain: dict[str, object] = {}
-    if summary is None:
-        retain["_no_summary"] = True
-    elif cli_summary is None and not has_gemini_summary:
-        # CLI failed and v1internal summary omitted Gemini: keep any prior non-reset Gemini summary windows (e.g. Week)
-        retain["_retain_except"] = sorted(covered)
+    # Any family omitted from the summary keeps its last non-reset summary windows via merge() so partial responses never drop caps.
+    retain = {} if all_covered else {"_retain_except": sorted(covered)}
     return {
         "windows": [w for w in wins if counts_gemini(w)],
         "other": [w for w in wins if not counts_gemini(w)],
@@ -801,7 +819,7 @@ def _retained_summary(old, now, covered=frozenset()):
         if not (isinstance(w, dict) and w.get("scope") and _num(w.get("resets")) and w["resets"] > now):
             continue
         fams = _scope_fams(str(w["scope"]))
-        if covered and fams and fams <= covered:
+        if covered and (not fams or fams <= covered):
             continue
         out.append({**w, "retained": True})
     return out
@@ -812,8 +830,7 @@ def merge(old, new):
     An agy refresh without a full summary keeps the last uncovered summary windows that haven't reset, in `other` (routing and display)."""
     fail_note = new.get("_fail")
     retain_except = new.get("_retain_except")
-    no_summary = bool(new.get("_no_summary"))
-    clean = {k: v for k, v in new.items() if k not in ("_fail", "_no_summary", "_retain_except")}
+    clean = {k: v for k, v in new.items() if k not in ("_fail", "_retain_except")}
     if not (isinstance(old, dict) and (old.get("windows") or old.get("other"))):
         return clean
     if clean["state"] == "failed":
@@ -823,9 +840,8 @@ def merge(old, new):
         if fail_note:
             kept.update(state="failed", note=fail_note)
         return kept
-    if no_summary or isinstance(retain_except, list):
-        covered = frozenset(retain_except) if not no_summary and isinstance(retain_except, list) else frozenset()
-        clean["other"] = _retained_summary(old, time.time(), covered) + clean.get("other", [])
+    if isinstance(retain_except, list):
+        clean["other"] = _retained_summary(old, time.time(), frozenset(retain_except)) + clean.get("other", [])
     return clean
 
 

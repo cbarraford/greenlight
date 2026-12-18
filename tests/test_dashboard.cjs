@@ -5293,7 +5293,7 @@ test("Antigravity 5h and weekly pools render cleanly under Gemini and Claude + G
   }];
   await page.evaluate(u => mc.update({...u, ts: Date.now() / 1000}), {...SNAP, usage});
   const [m] = (await meters(page)).filter(x => x.id === "agy");
-  assert.match(m.text, /^60%4d 23h|60%5d 0h/, "footer headline picks the tightest Gemini window (Week over 5h), ignoring Claude + GPT 100%");
+  assert.match(m.text, /^60%(?:4d 23h|5d 0h)$/, "footer headline picks the tightest Gemini window (Week over 5h), ignoring Claude + GPT 100%");
   assert.equal(m.tone, "", "headline stays neutral when only Claude + GPT is at 100%");
   assert.match(m.title, /Gemini 5h: 20% used[\s\S]*Gemini Week: 60% used[\s\S]*Claude \+ GPT 5h: 0% used[\s\S]*Claude \+ GPT Week: 100% used/);
   assert.doesNotMatch(m.title, /Gemini Gemini|Claude \+ GPT Claude/, "tooltips never repeat family names");
