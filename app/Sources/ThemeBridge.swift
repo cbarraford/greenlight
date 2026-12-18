@@ -184,7 +184,7 @@ enum GreenlightMark {
                 diamond(haloR).fill()
                 cg.restoreGState()
             }
-            NSColor.labelColor.setFill()
+            NSColor.black.setFill()
             diamond(dotR).fill()
             return true
         }

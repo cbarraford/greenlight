@@ -5813,4 +5813,80 @@ func runAllClearUntilUnitTests(check: (String, Bool) -> Void) {
         let sz = hostView.fittingSize
         check("#650 GlanceView renders state \(st.state.rawValue) with non-zero size", sz.width == 352 && sz.height > 100)
     }
+
+    // 9. Review fixes: pendingRound uses live decisions (never stale pendingRound.n), Quiet/away/project/reopen/flushAwayHeld deferral,
+    //    auto-answer receipt subtitle, onActive -> CheckInTracker, and Question Codable round-trip
+    c.questions = []; c.pucks = []; c.bannerBudget = 3; c.resetBannerBudget(); ud.set(false, forKey: "quiet")
+    clock = at(14, 0)
+    c.pendingRound = Core.RoundState(slot: "2026-12-17 12:30", n: 4, settled: 3)
+    let settledOnly = c.currentDeskStatus(workingCount: 2, now: clock, calendar: cal)
+    c.pendingRound = Core.RoundState(slot: "2026-12-17 12:30", n: 4, settled: 0)
+    let clearedRound = c.currentDeskStatus(workingCount: 2, now: clock, calendar: cal)
+    c.pendingRound = nil
+    check("#650 pendingRound: never falls back to stale historical n once live decisions clear",
+          settledOnly.state == .roundPending && settledOnly.line == "12:30 round · 3 settled without you"
+          && clearedRound.state == .clear && clearedRound.line == "All clear until 16:30 · 2 working")
+
+    // Quiet mode: defers during away hours and under Rounds-only; keeps always-interrupt with reason outside away
+    ud.set(true, forKey: "quiet")
+    clock = at(4, 0); c.bannerBudget = 3; c.resetBannerBudget(); c.questions = []
+    c.ping(#"{"ts": 1797500000, "text": "q-away: stuck?\nOptions: Yes | No", "key": "q-away", "ping_kind": "agent-stuck", "delivery": "banner"}"#)
+    let quietAwayDeferred = c.waiting.first?.deferredToRound == true && c.appScopedBannerWaiting.isEmpty
+    clock = at(14, 0); c.bannerBudget = 0; c.questions = []
+    c.ping(#"{"ts": 1797516000, "text": "q-ro: watch?\nOptions: Yes | No", "key": "q-ro", "ping_kind": "watch", "delivery": "banner"}"#)
+    c.ping(#"{"ts": 1797516010, "text": "q-ci: CI outage?\nOptions: Pause | Retry", "key": "q-ci", "ping_kind": "ci-outage", "delivery": "banner"}"#)
+    let quietRoDeferred = c.waiting.first(where: { $0.key == "q-ro" })?.deferredToRound == true
+    let quietCiBanner = c.waiting.first(where: { $0.key == "q-ci" }).map { $0.isBannerWaiting && ($0.bannerReason?.contains("CI outage") == true) } == true
+    ud.set(false, forKey: "quiet")
+    check("#650 Quiet mode: defers during away hours and Rounds-only while keeping always-interrupt banner-level",
+          quietAwayDeferred && quietRoDeferred && quietCiBanner)
+
+    // Silent reopen clears stale bannerReason and defers (no new banner posted)
+    c.bannerBudget = 3; c.resetBannerBudget(); c.questions = []; clock = at(14, 0)
+    c.ping(#"{"ts": 1797516100, "text": "q-reopen: CI down?\nOptions: Pause | Retry", "key": "q-reopen", "ping_kind": "ci-outage", "delivery": "banner"}"#)
+    c.ping(#"{"resolve": "q-reopen", "why": "green"}"#)
+    c.ping(#"{"reopen": "q-reopen", "key": "q-reopen", "ping_kind": "ci-outage", "delivery": "banner"}"#)
+    let reopened = c.waiting.first(where: { $0.key == "q-reopen" })
+    check("#650 silent reopen: clears stale bannerReason and marks deferredToRound",
+          reopened?.deferredToRound == true && reopened?.bannerReason == nil && c.appScopedBannerWaiting.isEmpty)
+
+    // Multi-question flushAwayHeld under Rounds-only defers non-exempt woken items
+    let prevGrace = Core.outboxGrace
+    defer { Core.outboxGrace = prevGrace }
+    Core.outboxGrace = 0
+    c.bannerBudget = 0; c.resetBannerBudget(); c.questions = []; c.ping("#start 0")
+    clock = at(4, 0)
+    c.ping(#"{"ts": 1797501000, "text": "aw-1: stuck?\nOptions: ok | no", "key": "aw-1", "ping_kind": "agent-stuck", "delivery": "banner"}"#)
+    c.ping(#"{"ts": 1797501010, "text": "aw-2: watch?\nOptions: ok | no", "key": "aw-2", "ping_kind": "watch", "delivery": "banner"}"#)
+    clock = at(8, 30)
+    let flushedMulti = c.flushAwayHeld()
+    check("#650 multi-item flushAwayHeld under Rounds-only: defers non-exempt woken items to next round",
+          flushedMulti == 2 && c.appScopedBannerWaiting.isEmpty && c.waiting.allSatisfy { $0.deferredToRound == true })
+
+    // Auto-answered and deadline receipts do not get a "Couldn't wait" subtitle
+    c.bannerBudget = 3; c.resetBannerBudget(); c.questions = []; c.lastBanner = nil; clock = at(14, 0)
+    c.ping(#"{"ts": 1797516200, "text": "auto-1: approve?\nOptions: Yes | No", "key": "auto-1", "ping_kind": "agent-stuck", "delivery": "banner", "auto": {"id": "a1", "choice": "Yes"}}"#)
+    let autoSub = c.lastBanner?["subtitle"] as? String ?? ""
+    check("#650 auto-answer receipt: carries receipt subtitle rather than promise-breaker",
+          autoSub == "Answered for you" && c.lastBanner?["bannerReason"] == nil)
+
+    // Core.active() triggers onActive -> CheckInTracker.noteAction()
+    var activeTracked = CheckInTracker()
+    _ = activeTracked.begin(via: "app", state: .clear, at: t0)
+    c.onActive = { activeTracked.noteAction() }
+    c.active()
+    let activeRec = activeTracked.end(via: "app", at: t0.addingTimeInterval(12))
+    check("#650 Core.active() wires onActive so Chat/Inbox/Basement actions mark check-in acted=true",
+          activeRec?.acted == true)
+
+    // Question Codable persistence for new fields + legacy JSON without them
+    var persistQ = Question(text: "persist?", options: ["ok"], ping: true, key: "p1")
+    persistQ.deferredToRound = true; persistQ.bannerReason = "reason"; persistQ.bannerShortReason = "short"
+    let encodedQ = try? JSONEncoder().encode(persistQ)
+    let decodedQ = encodedQ.flatMap { try? JSONDecoder().decode(Question.self, from: $0) }
+    let legacyJSON = #"{"id":"00000000-0000-0000-0000-000000000001","text":"old?","options":["ok"],"ping":true,"ts":1700000000}"#
+    let legacyQ = try? JSONDecoder().decode(Question.self, from: Data(legacyJSON.utf8))
+    check("#650 Question Codable: round-trips new fields and decodes legacy questions.json",
+          decodedQ?.deferredToRound == true && decodedQ?.bannerReason == "reason" && decodedQ?.bannerShortReason == "short"
+          && legacyQ?.deferredToRound == nil && legacyQ?.isBannerWaiting == true)
 }

@@ -1172,7 +1172,7 @@ func bannerBreakReason(pingKind: String, subtitle: String?, alwaysInterrupt: Boo
 
 /// Computes the one-line "All clear until …" / "N decisions in the HH:MM round" / banner waiting status (#650).
 func deskStatus(workingCount: Int, bannerWaiting: Int, topBannerShortReason: String?, topBannerReason: String?,
-                roundDecisions: Int, pendingRoundSlot: String?, pendingRoundN: Int, pendingRoundSettled: Int,
+                roundDecisions: Int, pendingRoundSlot: String?, pendingRoundSettled: Int,
                 nextRound: String?, budgetLeft: Int?, budgetTotal: Int, awayUntil: String?, quiet: Bool) -> DeskStatus {
     let working = max(0, workingCount)
     let banners = max(0, bannerWaiting)
@@ -1206,11 +1206,10 @@ func deskStatus(workingCount: Int, bannerWaiting: Int, topBannerShortReason: Str
 
     if let slot = pendingRoundSlot, !slot.isEmpty {
         let slotTime = slot.split(separator: " ").last.map(String.init) ?? slot
-        let n = pendingDecisions > 0 ? pendingDecisions : max(0, pendingRoundN)
-        if n > 0 {
-            let line = "\(n) \(n == 1 ? "decision" : "decisions") in the \(slotTime) round"
+        if pendingDecisions > 0 {
+            let line = "\(pendingDecisions) \(pendingDecisions == 1 ? "decision" : "decisions") in the \(slotTime) round"
             return DeskStatus(state: .roundPending, line: line, detail: budgetDetail, nextRound: slotTime,
-                              workingCount: working, roundDecisions: n, bannerWaiting: 0,
+                              workingCount: working, roundDecisions: pendingDecisions, bannerWaiting: 0,
                               budgetLeft: budgetLeft, budgetTotal: budgetTotal)
         }
         if pendingRoundSettled > 0 {

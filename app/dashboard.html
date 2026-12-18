@@ -91,7 +91,7 @@ button:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-vis
 .bar{height:var(--bar-h);flex-shrink:0;display:flex;align-items:center;gap:var(--sp-3);padding:0 var(--sp-4);background:var(--bar);border-bottom:1px solid var(--hair);z-index:5}
 .title{display:flex;align-items:center;gap:var(--ds-space-8);min-width:max-content;flex-shrink:0}  /* the count never truncates; desk status and search give way */
 .deskwrap{flex:1 1 0;min-width:0;display:flex;align-items:center}
-.deskline{display:inline-flex;align-items:center;gap:var(--ds-space-8);max-width:100%;min-width:0;height:var(--ds-control-sm);padding:0 var(--ds-space-8);border:0;border-radius:var(--ds-radius-full);background:none;font:var(--ds-type-label);font-variant-numeric:tabular-nums;color:var(--ds-fg-muted);text-align:left}
+.deskline{display:inline-flex;align-items:center;gap:var(--ds-space-8);max-width:100%;min-width:0;height:var(--ds-layout-control-height-sm);padding:0 var(--ds-space-8);border:0;border-radius:var(--ds-radius-full);background:none;font:var(--ds-type-label);font-variant-numeric:tabular-nums;color:var(--ds-fg-muted);text-align:left}
 .deskline .ic{flex-shrink:0;color:var(--ds-fg-faint)}
 .deskline .dlt{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
 .deskline.round{color:var(--ds-fg-default);background:var(--ds-element-rest)}
@@ -2814,7 +2814,7 @@ function topBar(fsAll){
     bar._board = {titleEl, deskEl, segEl, segBtns, qWrap, qInp, tailEl, tailSig: "", attSig: "", fsSig: "", taskSig: "", deskSig: ""};
   }
   const B = bar._board;
-  const deskSig = deskSt ? `${deskSt.state}|${deskSt.line}|${deskSt.detail}|${deskSt.topKey || ""}|${deskSt.round?.slot || ""}` : "";
+  const deskSig = deskSt ? `${deskSt.state}|${deskSt.line}|${deskSt.detail}|${deskSt.topKey || ""}|${deskSt.round?.slot || ""}|${deskSt.round?.settled ?? ""}` : "";
   if (B.deskSig !== deskSig) {
     B.deskSig = deskSig;
     const node = deskStatusNode(deskSt);
@@ -2890,7 +2890,7 @@ function deskStatusModel(workingCount){
   const d = ui.decisions && ui.decisions.desk;
   if (!d || typeof d !== "object") return null;
   const working = Math.max(0, workingCount || 0);
-  const items = dqItems().filter(it => !it.sending);
+  const items = dqLive().filter(it => !it.sending);
   const banners = items.filter(it => it.bannerWaiting);
   const roundDecisions = items.filter(it => it.tier !== "info" && !it.bannerWaiting).length;
   const detail = deskBudgetDetail(d);
@@ -2904,9 +2904,8 @@ function deskStatusModel(workingCount){
   const pr = ui.decisions.round;
   if (pr && pr.slot) {
     const slotTime = String(pr.slot).split(" ").pop() || String(pr.slot);
-    const n = roundDecisions > 0 ? roundDecisions : Math.max(0, num(pr.n));
-    if (n > 0) {
-      const main = `${n} ${n === 1 ? "decision" : "decisions"} in the ${slotTime} round`;
+    if (roundDecisions > 0) {
+      const main = `${roundDecisions} ${roundDecisions === 1 ? "decision" : "decisions"} in the ${slotTime} round`;
       return {state: "round", main, sub: "", line: main, detail, round: pr};
     }
     const settled = Math.max(0, num(pr.settled));

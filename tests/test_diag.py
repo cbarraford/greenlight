@@ -791,7 +791,7 @@ def test_attention_summary_and_privacy(diag_env, monkeypatch):
         {"ts": 1e20, "kind": "notify", "ping_kind": "Fix login for ACME users", "shown": False, "why": "Fix login for ACME users"},
         {"ts": day3 + 250, "kind": "ping_open", "ping_kind": "agent-stuck", "via": "Fix login for ACME", "age_s": -5.0},
         {"ts": 1e20, "kind": "round", "n": -1, "settled": True, "answered": "ACME", "secs": -9.0},
-        {"ts": 10 ** 400, "kind": "checkin", "via": "ACME secret", "state": "ACME state", "secs": -3.0, "acted": "no"},
+        {"ts": 10 ** 400, "kind": "checkin", "via": "ACME secret", "state": "ACME state", "secs": 10 ** 400, "acted": "no"},
         # json.loads keeps a 401-digit int ts; math.isfinite() raises OverflowError on it, so real() must short-circuit ints
         {"ts": 10 ** 400, "kind": "round"},
     ]

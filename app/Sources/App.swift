@@ -165,6 +165,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             self.web(showing: "hex").callJS("window.mc && mc.dock", [name])
         }
         greenlight.reloadFluid = { [weak self] in self?.loadFluid() }
+        greenlight.onActive = { [weak self] in self?.noteCheckInAction() }
         greenlight.onAnswer = { [weak self] q, text, state, why in  // the rows it's about leave "needs you" now, and hear each step
             guard let self else { return }
             let ws = q.targetWorkspaces
@@ -1906,7 +1907,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         let asked = appScopedAskedWorkspaces
         glance.update(pucks: scoped, usage: usage, tasks: scopedTasks, asked: asked)
         let desk = greenlight.currentDeskStatus(workingCount: glance.counts.working)
-        glance.update(asked: asked, desk: desk)
+        if desk != glance.desk { glance.desk = desk }
     }
     func invalidateScopedSurfaces() {
         pushedBell = ""; pushedDecisions = ""; pushedDecisionsSig = ""
@@ -2050,6 +2051,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         c.ownScope = { [weak self, weak l] in guard let self, let l else { return .all }; return self.projectScope(for: l.only) }
         c.treesProvider = { [weak self] in self?.currentTrees ?? [] }
         c.scopeReady = { [weak self] in self?.isScopeReady ?? true }
+        c.onActive = { [weak self] in self?.noteCheckInAction() }
         c.onAnswer = { [weak self, weak l] q, text, state, why in
             guard let self, let l else { return }
             let ws = q.targetWorkspaces
@@ -3748,7 +3750,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         if Date().timeIntervalSince(metricsAt) > 30 { askBridgeMetrics() }
         syncOrbs()
         let scopes = openWindowScopes().map(\.scope)
-        let deskSig = "\(greenlight.deskStateSig()):\(greenlight.questionsRev):\(greenlight.pucksRev):\(glance.counts.working)"
+        let nowForApprovals = Date()
+        let openApprovals = greenlight.hasPendingApproval
+            ? greenlight.msgs.filter { $0.decided == nil && !$0.approvals.isEmpty && ($0.approvalsAt.map { nowForApprovals.timeIntervalSince($0) < Core.approvalTTL } ?? true) }.count
+            : 0
+        let deskSig = "\(greenlight.deskStateSig()):\(greenlight.questionsRev):\(greenlight.pucksRev):\(greenlight.approvalsRev):\(openApprovals):\(glance.counts.working)"
         if lastGlanceScopes != scopes || lastDeskSig != deskSig {
             lastDeskSig = deskSig
             syncGlance(refreshPucks: lastGlanceScopes != scopes)
@@ -3921,7 +3927,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     func glanceDid(_ a: GlanceAction) {
         noteCheckInAction()
         switch a {
-        case .quiet: greenlight.quiet.toggle(); return
+        case .quiet: greenlight.quiet.toggle(); syncGlance(refreshPucks: false); return
         case .answer(let qid, let option):
             if let q = greenlight.waiting.first(where: { $0.id == qid }) {
                 greenlight.recordPingOpen(q, via: "glance")
@@ -4107,6 +4113,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     }
 
     func applicationWillTerminate(_ n: Notification) {
+        emitCheckIn(checkIn.end())
         flushSessionState()  // capture full-screen share & window state before dropShare tears it down
         dropShare()  // a guest's autosaved frame: the floors' own, not the screen's
         Core.quitting = true  // the chats' ssh processes end below; their turns go on and are followed at the next launch

@@ -8308,11 +8308,50 @@ test("#650 Center top bar: All clear until, round pending, banner waiting with r
   assert.equal(await bannerBtn.count(), 1, "banner deskline button rendered");
   assert.equal((await bannerBtn.textContent()).trim(), "Needs you · CI outage");
   assert.equal(await bannerBtn.getAttribute("title"), "Couldn’t wait: CI outage (always interrupts)");
+  const btnHeight = await bannerBtn.evaluate(el => el.getBoundingClientRect().height);
+  assert.ok(btnHeight >= 24, `deskline button hit target must be >= 24px (got ${btnHeight})`);
   await bannerBtn.click();
   assert.equal(await page.locator("#dq").count(), 1, "clicking banner status opens Decision Queue");
   assert.equal(await page.evaluate(() => ui.dq.sel), "q:p-ci-1", "banner item selected in Decision Queue");
   assert.equal((await page.locator("#dq [data-banner-reason=true]").textContent()).trim(), "Couldn’t wait: CI outage (always interrupts)");
   await page.keyboard.press("Escape");
+
+  // 3b. Active Desk round (frozen batch): newly arrived urgent banner still surfaces via dqLive(),
+  //     and cleared round with settled > 0 shows settled count while settled == 0 falls back to clear (never stale pr.n).
+  await page.evaluate(ts => {
+    mc.decisions({
+      pings: [{id: "p-desk-1", text: "work-a: review verdict?\nOptions: Approve | Hold", options: ["Approve", "Hold"], ts, ws: ["work-a"], ping: true, delivery: "desk", kind: "review-verdict"}],
+      approvals: [], busy: false, claude: true,
+      round: {slot: "2026-12-17 12:30", settled: 3},
+      desk: {nextRound: "16:30", budgetLeft: 2, budgetTotal: 3, awayUntil: null, quiet: false},
+    });
+    mc.round({slot: "2026-12-17 12:30", settled: 3});
+    mc.decisions({
+      pings: [
+        {id: "p-desk-1", text: "work-a: review verdict?\nOptions: Approve | Hold", options: ["Approve", "Hold"], ts, ws: ["work-a"], ping: true, delivery: "desk", kind: "review-verdict"},
+        {id: "p-mid-ci", text: "Mid-round CI outage?\nOptions: Pause | Retry", options: ["Pause", "Retry"], ts: ts + 20, ws: [], ping: true, delivery: "banner", kind: "ci-outage",
+         bannerReason: "Couldn’t wait: CI outage (always interrupts)", bannerShortReason: "CI outage"},
+      ],
+      approvals: [], busy: false, claude: true,
+      round: {slot: "2026-12-17 12:30", settled: 3},
+      desk: {nextRound: "16:30", budgetLeft: 2, budgetTotal: 3, awayUntil: null, quiet: false},
+    });
+  }, now);
+  assert.equal((await page.locator(".bar button.deskline[data-state=banner]").textContent()).trim(), "Needs you · CI outage",
+    "urgent banner arriving mid-round surfaces in top bar via dqLive()");
+  await page.keyboard.press("Escape");
+  await page.evaluate(() => mc.decisions({
+    pings: [], approvals: [], busy: false, claude: true,
+    round: {slot: "2026-12-17 12:30", settled: 3},
+    desk: {nextRound: "16:30", budgetLeft: 2, budgetTotal: 3, awayUntil: null, quiet: false},
+  }));
+  assert.equal((await page.locator(".bar button.deskline[data-state=round]").textContent()).trim(), "12:30 round · 3 settled without you");
+  await page.evaluate(() => mc.decisions({
+    pings: [], approvals: [], busy: false, claude: true,
+    round: {slot: "2026-12-17 12:30", settled: 0},
+    desk: {nextRound: "16:30", budgetLeft: 2, budgetTotal: 3, awayUntil: null, quiet: false},
+  }));
+  assert.equal((await page.locator(".bar .deskline[data-state=clear]").textContent()).trim(), "All clear until 16:30 · 2 working");
 
   // 4. Responsive check at 900px and 480px: top bar never overflows or clips attention count
   for (const width of [900, 480]) {

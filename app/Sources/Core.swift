@@ -1205,8 +1205,6 @@ final class Core: ObservableObject {
         let trees = treesProvider()
         return waiting.filter { anyScopeMatchesPing(ws: $0.targetWorkspaces, pingHost: askedOn($0), in: scopes, pucks: pucks, trees: trees) }
     }
-    /// Open banner-level questions scoped to this window (excludes Desk/Board policy, away-held, and budget-deferred items; #650).
-    var scopedBannerWaiting: [Question] { scopedWaiting.filter(\.isBannerWaiting) }
     /// Open banner-level questions included by at least one open window: drives the menu bar needs-you state and Glance (#650).
     var appScopedBannerWaiting: [Question] { appScopedWaiting.filter(\.isBannerWaiting) }
     /// Waiting questions that belong to projects outside this window's selection.
@@ -1250,7 +1248,7 @@ final class Core: ObservableObject {
              "calls": m.approvals.map { ["tool": $0.tool, "what": String($0.what.prefix(4000)), "kind": $0.kind ?? "rule", "always": $0.always ?? []] }]
         }
         var out: [String: Any] = ["pings": pings, "approvals": approvals, "busy": run != nil || clearing != 0, "claude": isClaude]
-        if let pr = pingSource.pendingRound { out["round"] = ["slot": pr.slot, "settled": pr.settled, "n": pr.n] }
+        if let pr = pingSource.pendingRound { out["round"] = ["slot": pr.slot, "settled": pr.settled] }
         out["desk"] = pingSource.deskSummaryDict()
         return out
     }
@@ -1304,6 +1302,7 @@ final class Core: ObservableObject {
     /// Answers only the selected inbox question (chip, reply field, banner reply or chat chip).
     /// `replyTo`: when an L1 window (or a banner routed to one) answers an outbox ping held by `greenlight`, its chat note/turn goes to that window's Chief.
     func answer(_ q: Question, _ text: String, send doSend: Bool = true, replyTo targetCore: Core? = nil) {
+        onActive()
         let same = questions.filter { !$0.ping && $0.answer == nil && $0.text == q.text && sameHost(askedOn($0), askedOn(q)) }
         let number = (same.firstIndex { $0.id == q.id } ?? 0) + 1
         for i in questions.indices where questions[i].id == q.id && questions[i].answer == nil {
@@ -1724,8 +1723,9 @@ final class Core: ObservableObject {
     // ponytail: work outside Greenlight (an editor, a browser) doesn't count; count pushes from the scan if it nags then
     @Published var checkInMins = ud.object(forKey: "checkInMins") as? Int ?? 30 { didSet { ud.set(checkInMins, forKey: "checkInMins") } }
     var onSubSessionActive: () -> Void = { delegate.greenlight.active() }
+    var onActive: () -> Void = {}
     var lastActive = Date(), checkedIn = false
-    func active() { lastActive = Date(); checkedIn = false; if session > 0 { onSubSessionActive() } }  // the check-in is the main chat's
+    func active() { lastActive = Date(); checkedIn = false; onActive(); if session > 0 { onSubSessionActive() } }  // the check-in is the main chat's
     /// Something else already has the chat (a turn, a Clear, queued messages, an approval or its own open question): hold the check-in.
     var checkInHeld: Bool { run != nil || clearing != 0 || !queue.isEmpty || hasPendingApproval || hasOpenChatQuestion }
     func checkIn() {
@@ -2149,6 +2149,7 @@ final class Core: ObservableObject {
             q.decisionID = questionID
             if r.checkIn || r.watch { q.delivery = r.delivery }
             q.kind = turnKind
+            if popoverShown() || r.stopping { q.deferredToRound = true }  // Chat is already open (no banner posted): never light menu bar needs-you (#650)
             questions.append(q); chatQ = q
         }
         if ok && !r.stopping && !parts.shown.isEmpty {  // light up the hexes it's about, until the next reply (cleared now, so a failed call can't leave old ones lit)
@@ -2274,16 +2275,21 @@ final class Core: ObservableObject {
                 (recId != nil && q.record == recId) || (!oldKey.isEmpty && q.key == oldKey) || (newKey != nil && q.key == newKey)
             }
             if let i = questions.lastIndex(where: { mine($0) && ($0.answer?.hasPrefix("(resolved:") == true) && matchesKeyOrRec($0) }) {
-                questions[i].answer = nil
-                questions[i].key = newKey
-                questions[i].ts = ts
-                if let r = recId { questions[i].record = r }
-                if let d = j["delivery"] as? String { questions[i].delivery = normalizeDelivery(d) }  // today's policy for its kind (#636)
-                if let pk = j["ping_kind"] as? String { questions[i].kind = Self.normalizePingKind(pk, key: newKey) }
-                questions[i].deadline = Self.parseDeadline(j["deadline"])
-                if questions[i].ws?.isEmpty ?? true, let w = (j["ws"] as? [String])?.filter({ !$0.isEmpty }), !w.isEmpty {
-                    questions[i].ws = w  // a board ping lives on its cards; never move one that already names its own
+                var q = questions[i]
+                q.answer = nil
+                q.key = newKey
+                q.ts = ts
+                if let r = recId { q.record = r }
+                if let d = j["delivery"] as? String { q.delivery = normalizeDelivery(d) }  // today's policy for its kind (#636)
+                if let pk = j["ping_kind"] as? String { q.kind = Self.normalizePingKind(pk, key: newKey) }
+                q.deadline = Self.parseDeadline(j["deadline"])
+                q.deferredToRound = true  // quiet reopen posts no banner: waits in Decision Queue / next round (#650)
+                q.bannerReason = nil
+                q.bannerShortReason = nil
+                if q.ws?.isEmpty ?? true, let w = (j["ws"] as? [String])?.filter({ !$0.isEmpty }), !w.isEmpty {
+                    q.ws = w  // a board ping lives on its cards; never move one that already names its own
                 }
+                questions[i] = q
             } else if let text = j["question"] as? String, !text.isEmpty,
                       !questions.contains(where: { mine($0) && $0.answer == nil && matchesKeyOrRec($0) }) {
                 let ws = (j["ws"] as? [String])?.filter { !$0.isEmpty }
@@ -2293,6 +2299,7 @@ final class Core: ObservableObject {
                 q.record = recId
                 q.deadline = Self.parseDeadline(j["deadline"])
                 q.host = h
+                q.deferredToRound = true  // quiet reopen posts no banner (#650)
                 questions.append(q)
             }
             return
@@ -2342,7 +2349,7 @@ final class Core: ObservableObject {
             questions.append(q)
             let body = isDeadline ? "Deadline default carried out: \(chose). Undo within 24 h under Answered.\n\(text)"
                 : "Answered for you: \(chose). Ask again under Answered in the bell.\n\(text)"
-            return notify(title: name, body: body, subtitle: nil, reply: false, id: nid,
+            return notify(title: name, body: body, subtitle: isDeadline ? "Deadline default" : "Answered for you", reply: false, id: nid,
                           delivery: q.deliveryPolicy, pingKind: pk, ts: q.ts, workspaces: qWs, pingHost: qHost)
         }
         if let s = j["suggest"] as? [String: Any], let ch = s["choice"] as? String, options.contains(ch) {
@@ -2664,7 +2671,7 @@ final class Core: ObservableObject {
         return String(format: "%04d-%02d-%02d", c.year ?? 0, c.month ?? 0, c.day ?? 0)
     }
 
-    func bannerBudgetUsed(on now: Date = Date(), calendar: Calendar = .current) -> Int {
+    func bannerBudgetUsed(on now: Date = Date(), calendar: Calendar = .autoupdatingCurrent) -> Int {
         let day = Self.localDayKey(now, calendar: calendar)
         guard ud.string(forKey: "bannerBudgetDay") == day else { return 0 }
         return max(0, ud.integer(forKey: "bannerBudgetUsed"))
@@ -2681,7 +2688,7 @@ final class Core: ObservableObject {
     }
 
     /// Remaining daily interrupt budget (`nil` when unlimited, `0` when rounds-only or spent).
-    func bannerBudgetRemaining(on now: Date = Date(), calendar: Calendar = .current) -> Int? {
+    func bannerBudgetRemaining(on now: Date = Date(), calendar: Calendar = .autoupdatingCurrent) -> Int? {
         guard bannerBudget >= 0 else { return nil }
         return max(0, bannerBudget - bannerBudgetUsed(on: now, calendar: calendar))
     }
@@ -2716,40 +2723,42 @@ final class Core: ObservableObject {
         return AwayHours.formatMinutes(cfg.endMinutes)
     }
 
+    private func deskScheduleSnapshot(now: Date? = nil, calendar: Calendar? = nil)
+        -> (scheduleNow: Date, nextRound: String?, budgetLeft: Int?, awayUntil: String?, quiet: Bool) {
+        let scheduleNow = now ?? awayClock(), scheduleCal = calendar ?? awayCalendar
+        let budgetNow = now ?? Date(), budgetCal = calendar ?? .autoupdatingCurrent
+        return (scheduleNow,
+                nextRoundSlot(after: scheduleNow, calendar: scheduleCal),
+                bannerBudgetRemaining(on: budgetNow, calendar: budgetCal),
+                activeAwayUntil(at: scheduleNow, calendar: scheduleCal),
+                ud.bool(forKey: "quiet"))
+    }
+
     /// Desk schedule/budget summary pushed inside `mc.decisions` for Center's top bar (#650).
     func deskSummaryDict(now: Date? = nil, calendar: Calendar? = nil) -> [String: Any] {
-        let scheduleNow = now ?? awayClock(), scheduleCal = calendar ?? awayCalendar
-        let budgetNow = now ?? Date(), budgetCal = calendar ?? .current
-        let next = nextRoundSlot(after: scheduleNow, calendar: scheduleCal)
-        let left = bannerBudgetRemaining(on: budgetNow, calendar: budgetCal)
-        let away = activeAwayUntil(at: scheduleNow, calendar: scheduleCal)
+        let s = deskScheduleSnapshot(now: now, calendar: calendar)
         return [
-            "nextRound": next ?? NSNull(),
-            "budgetLeft": left ?? NSNull(),
+            "nextRound": s.nextRound ?? NSNull(),
+            "budgetLeft": s.budgetLeft ?? NSNull(),
             "budgetTotal": bannerBudget,
-            "awayUntil": away ?? NSNull(),
-            "quiet": ud.bool(forKey: "quiet"),
+            "awayUntil": s.awayUntil ?? NSNull(),
+            "quiet": s.quiet,
         ]
     }
 
     /// Compact change-detection key for `deskSummaryDict` + `pendingRound` so `App.tick()` pushes updates only on change.
     func deskStateSig(now: Date? = nil, calendar: Calendar? = nil) -> String {
-        let scheduleNow = now ?? awayClock(), scheduleCal = calendar ?? awayCalendar
-        let budgetNow = now ?? Date(), budgetCal = calendar ?? .current
-        let next = nextRoundSlot(after: scheduleNow, calendar: scheduleCal) ?? ""
-        let left = bannerBudgetRemaining(on: budgetNow, calendar: budgetCal).map(String.init) ?? "u"
-        let away = activeAwayUntil(at: scheduleNow, calendar: scheduleCal) ?? ""
+        let s = deskScheduleSnapshot(now: now, calendar: calendar)
         let pr = pendingRound.map { "\($0.slot):\($0.n):\($0.settled)" } ?? ""
-        return "\(next)|\(left)|\(bannerBudget)|\(away)|\(ud.bool(forKey: "quiet"))|\(pr)"
+        return "\(s.nextRound ?? "")|\(s.budgetLeft.map(String.init) ?? "u")|\(bannerBudget)|\(s.awayUntil ?? "")|\(s.quiet)|\(pr)"
     }
 
-    /// App-wide (or scoped) "All clear until …" status driven by the Desk's next round, interrupt budget, and open banners (#650).
-    func currentDeskStatus(workingCount: Int, scope: ProjectScope? = nil, now: Date? = nil, calendar: Calendar? = nil) -> DeskStatus {
-        let scheduleNow = now ?? awayClock(), scheduleCal = calendar ?? awayCalendar
-        let budgetNow = now ?? Date(), budgetCal = calendar ?? .current
-        let banners = scope == nil ? appScopedBannerWaiting : scopedBannerWaiting
+    /// App-wide "All clear until …" status driven by the Desk's next round, interrupt budget, and open banners (#650).
+    func currentDeskStatus(workingCount: Int, now: Date? = nil, calendar: Calendar? = nil) -> DeskStatus {
+        let s = deskScheduleSnapshot(now: now, calendar: calendar)
+        let banners = appScopedBannerWaiting
         let topBanner = banners.first
-        let totalDecisions = roundDecisionCount(scope: scope, now: scheduleNow)
+        let totalDecisions = roundDecisionCount(scope: nil, now: s.scheduleNow)
         let actionableBannerCount = banners.filter { !$0.ping || !$0.options.isEmpty }.count
         let roundOnlyDecisions = max(0, totalDecisions - actionableBannerCount)
         return deskStatus(
@@ -2759,13 +2768,12 @@ final class Core: ObservableObject {
             topBannerReason: topBanner?.bannerReason,
             roundDecisions: roundOnlyDecisions,
             pendingRoundSlot: pendingRound?.slot,
-            pendingRoundN: pendingRound?.n ?? 0,
             pendingRoundSettled: pendingRound?.settled ?? 0,
-            nextRound: nextRoundSlot(after: scheduleNow, calendar: scheduleCal),
-            budgetLeft: bannerBudgetRemaining(on: budgetNow, calendar: budgetCal),
+            nextRound: s.nextRound,
+            budgetLeft: s.budgetLeft,
             budgetTotal: bannerBudget,
-            awayUntil: activeAwayUntil(at: scheduleNow, calendar: scheduleCal),
-            quiet: ud.bool(forKey: "quiet")
+            awayUntil: s.awayUntil,
+            quiet: s.quiet
         )
     }
 
@@ -3035,11 +3043,18 @@ final class Core: ObservableObject {
             alerts.append(b); return true
         }
         var visibleDue: [Question] = []
+        var deferredIDs = Set<UUID>()
+        let budgetSpent = bannerBudget >= 0 && bannerBudgetUsed(on: Date(), calendar: .autoupdatingCurrent) >= bannerBudget
+        let isExemptQuestion: (Question) -> Bool = { q in
+            let pk = q.kind ?? Self.normalizePingKind(nil, key: q.key)
+            return q.budgetExempt == true || self.alwaysInterruptSet.contains(pk)
+        }
         for q in due {
             if allowsBanner(workspaces: q.targetWorkspaces, pingHost: askedOn(q)) {
                 visibleDue.append(q)
             } else {
                 let pk = q.kind ?? Self.normalizePingKind(nil, key: q.key)
+                if budgetSpent && !isExemptQuestion(q) { deferredIDs.insert(q.id) }
                 logNotify(pingKind: pk, shown: false, why: "project", reply: session == 0)
             }
         }
@@ -3054,6 +3069,12 @@ final class Core: ObservableObject {
                        workspaces: q.targetWorkspaces, pingHost: askedOn(q))
             }
         } else if visibleDue.count > 1 {
+            // Multi-question morning round-up always banners; non-exempt items under Rounds-only/exhausted budget roll to the round (#650).
+            if budgetSpent {
+                for q in visibleDue where !isExemptQuestion(q) && (q.ping || q.kind == "check-in" || q.kind == "watch") {
+                    deferredIDs.insert(q.id)
+                }
+            }
             let lines = visibleDue.prefix(2).map { $0.text.split(whereSeparator: \.isNewline).first.map { String($0.prefix(90)) } ?? "" }
             let more = visibleDue.count > 2 ? "\n+\(visibleDue.count - 2) more in the Decision Queue." : ""
             let summaryWs = visibleDue.flatMap(\.targetWorkspaces)
@@ -3062,6 +3083,16 @@ final class Core: ObservableObject {
                    reply: false, id: "away-summary:\(session):\(UUID().uuidString)", pingKind: "away-summary", ts: visibleDue.map(\.ts).min() ?? now,
                    openQueue: session == 0, bypassAway: true,
                    workspaces: summaryWs.isEmpty ? nil : summaryWs, pingHost: summaryHosts.count == 1 ? visibleDue.first.map { askedOn($0) } : nil)  // only the main window's: a second window's click goes where its banners always have
+        }
+        if !deferredIDs.isEmpty {
+            var updated = questions, didChange = false
+            for i in updated.indices where deferredIDs.contains(updated[i].id) {
+                if updated[i].deferredToRound != true || updated[i].bannerReason != nil || updated[i].bannerShortReason != nil {
+                    updated[i].deferredToRound = true; updated[i].bannerReason = nil; updated[i].bannerShortReason = nil
+                    didChange = true
+                }
+            }
+            if didChange { questions = updated }
         }
         var visibleAlerts: [HeldBanner] = []
         for b in alerts {
@@ -3075,6 +3106,19 @@ final class Core: ObservableObject {
         return visibleDue.count + min(visibleAlerts.count, 3)
     }
 
+    /// Updates a question's banner/deferral metadata in a single `questions` write (only if changed).
+    private func updateQuestionBanner(at idx: Int?, deferred: Bool?, breakWhy: (banner: String, short: String)?) {
+        guard let idx, questions.indices.contains(idx) else { return }
+        var q = questions[idx]
+        let nextBanner = breakWhy?.banner
+        let nextShort = breakWhy?.short
+        guard q.deferredToRound != deferred || q.bannerReason != nextBanner || q.bannerShortReason != nextShort else { return }
+        q.deferredToRound = deferred
+        q.bannerReason = nextBanner
+        q.bannerShortReason = nextShort
+        questions[idx] = q
+    }
+
     /// Same `id` (a workspace key) replaces that workspace's earlier banner in Notification Center instead of stacking.
     var lastBanner: [String: Any]?  // --uitest only: the last banner's userInfo
     func notify(title: String, body: String, subtitle: String?, reply: Bool = true, id: String? = nil, questionID: UUID? = nil, freeform: Bool = false,
@@ -3083,7 +3127,7 @@ final class Core: ObservableObject {
                 openQueue: Bool = false, openChat: Bool = false, bypassAway: Bool = false, workspaces: [String]? = nil, pingHost: String? = nil) {  // pane: a Basement ping's {wid, pane, ws}, so a click opens that pane, not the inbox
         if Self.suppressNotifyDiag { return }  // a dev copy or --selftest doesn't repeat Greenlight's banners or log them
         let budgetNow = now ?? Date()
-        let budgetCal = calendar ?? .current
+        let budgetCal = calendar ?? .autoupdatingCurrent
         let scheduleNow = now ?? awayClock()
         let scheduleCal = calendar ?? awayCalendar
         let pk = Self.normalizePingKind(pingKind)
@@ -3094,42 +3138,40 @@ final class Core: ObservableObject {
         let ws = workspaces?.filter { !$0.isEmpty }
         let qIdx = questionID.flatMap { qid in questions.firstIndex(where: { $0.id == qid }) }
         let isAlways = alwaysInterruptSet.contains(pk) || (qIdx.map { questions[$0].budgetExempt == true } == true)
+        let overBudget = budget && !isAlways && bannerBudget >= 0 && bannerBudgetUsed(on: budgetNow, calendar: budgetCal) >= bannerBudget
         if let why = asked ?? bannerSuppression(pk, delivery: policy, away: !bypassAway, workspaces: ws, pingHost: pingHost) {
             if asked == nil && why == "away" {  // held for the morning (flushAwayHeld), as it would have been posted
                 holdForAway(HeldBanner(questionID: questionID, heldAt: awayClock(), title: title, body: body, subtitle: subtitle, reply: reply, id: bid,
                                        freeform: freeform, pane: pane, pingKind: pk, ts: ts, budget: budget, roundMeta: roundMeta,
                                        workspaces: ws?.isEmpty == false ? ws : nil, pingHost: pingHost, openChat: openChat))
-            } else if asked == nil && why == "quiet", let idx = qIdx {
-                // Even under Quiet, a Rounds-only or over-budget ping belongs to the next round rather than lighting up needs-you (#650).
-                if budget && !isAlways && bannerBudget >= 0 && bannerBudgetUsed(on: budgetNow, calendar: budgetCal) >= bannerBudget {
-                    questions[idx].deferredToRound = true
-                    questions[idx].bannerReason = nil
-                    questions[idx].bannerShortReason = nil
-                } else if let whyBreak = bannerBreakReason(pingKind: pk, subtitle: subtitle, alwaysInterrupt: isAlways, budgetUsed: nil,
-                                                           budgetTotal: bannerBudget, isPane: pane != nil,
-                                                           nextRound: nextRoundSlot(after: scheduleNow, calendar: scheduleCal),
-                                                           hasRounds: !Self.parseRoundTimes(roundTimes).isEmpty) {
-                    questions[idx].deferredToRound = nil
-                    questions[idx].bannerReason = whyBreak.banner
-                    questions[idx].bannerShortReason = whyBreak.short
+            } else if asked == nil && why == "quiet" {
+                // Under Quiet, still check scope, away hours, and budget so muted items don't falsely light needs-you (#650).
+                let inScope = allowsBanner(workspaces: ws, pingHost: pingHost)
+                let inAway = !bypassAway && awayHoursConfig.shouldHold(pingKind: pk, at: scheduleNow, calendar: scheduleCal)
+                if !inScope || inAway || overBudget {
+                    updateQuestionBanner(at: qIdx, deferred: true, breakWhy: nil)
+                } else {
+                    let whyBreak = bannerBreakReason(pingKind: pk, subtitle: subtitle, alwaysInterrupt: isAlways, budgetUsed: nil,
+                                                     budgetTotal: bannerBudget, isPane: pane != nil,
+                                                     nextRound: nextRoundSlot(after: scheduleNow, calendar: scheduleCal),
+                                                     hasRounds: !Self.parseRoundTimes(roundTimes).isEmpty)
+                    updateQuestionBanner(at: qIdx, deferred: nil, breakWhy: whyBreak)
                 }
+            } else if asked == nil && why == "project" && overBudget {
+                updateQuestionBanner(at: qIdx, deferred: true, breakWhy: nil)
             }
             logNotify(pingKind: pk, shown: false, why: why, reply: canReply)
             return
         }
         heldBanners.removeAll { $0.id == bid }  // a newer banner under this id: a held one is stale
         let didReplace = id.map { activeBannerIDs.contains($0) } == true
-        let budgetApplies = budget && !didReplace && !alwaysInterruptSet.contains(pk) && bannerBudget >= 0  // budget: a decision ping, which waits for the next round
+        let budgetApplies = budget && !didReplace && !isAlways && bannerBudget >= 0  // budget: a decision ping, which waits for the next round
         var spentBudgetCount: Int? = nil
         if budgetApplies {
             let day = Self.localDayKey(budgetNow, calendar: budgetCal)
             let used = bannerBudgetUsed(on: budgetNow, calendar: budgetCal)
             if used >= bannerBudget {
-                if let idx = qIdx {
-                    questions[idx].deferredToRound = true
-                    questions[idx].bannerReason = nil
-                    questions[idx].bannerShortReason = nil
-                }
+                updateQuestionBanner(at: qIdx, deferred: true, breakWhy: nil)
                 logNotify(pingKind: pk, shown: false, why: "budget", reply: canReply)
                 return
             }
@@ -3140,13 +3182,7 @@ final class Core: ObservableObject {
         let breakWhy = bannerBreakReason(pingKind: pk, subtitle: subtitle, alwaysInterrupt: isAlways, budgetUsed: spentBudgetCount,
                                          budgetTotal: bannerBudget, isPane: pane != nil, nextRound: nextR,
                                          hasRounds: !Self.parseRoundTimes(roundTimes).isEmpty)
-        if let idx = qIdx {
-            questions[idx].deferredToRound = nil
-            if let breakWhy {
-                questions[idx].bannerReason = breakWhy.banner
-                questions[idx].bannerShortReason = breakWhy.short
-            }
-        }
+        updateQuestionBanner(at: qIdx, deferred: nil, breakWhy: breakWhy)
         let effectiveSubtitle = subtitle ?? breakWhy?.banner
         if let id { activeBannerIDs.insert(id) }
         var info: [String: Any] = ["text": body, "bannerID": bid, "openID": UUID().uuidString, "pingKind": pk, "pingTs": ts.timeIntervalSince1970]
