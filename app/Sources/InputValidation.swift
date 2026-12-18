@@ -26,10 +26,6 @@ func isValidMoveKind(_ s: String) -> Bool {
     s.range(of: #"\A[a-z_]{1,32}\z"#, options: .regularExpression) != nil
 }
 
-func isValidTaskID(_ s: String) -> Bool {
-    s.range(of: #"\At-[0-9a-f]{4,32}\z"#, options: .regularExpression) != nil
-}
-
 func isValidUsageToken(_ s: String) -> Bool {
     s.range(of: #"\A[A-Za-z0-9][A-Za-z0-9_-]{0,39}\z"#, options: .regularExpression) != nil
 }

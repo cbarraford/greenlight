@@ -1,14 +1,8 @@
-"""Tests for Chief's task ledger surfaces (#646): chat.context_note TASKS block, snapshot items, nudge, and dash.py actions."""
+"""Tests for Chief's internal TODO chat context (TASKS block), stall/malformed resilience, and absence of UI task plumbing (#754)."""
 import json
-import os
-import subprocess
-import sys
-from pathlib import Path
 
 import chat
 import dash
-import dashboard_stream
-import greenlight
 import tasks
 
 
@@ -176,7 +170,7 @@ def test_context_note_respects_scoped_window_and_prompt_mentions_closures(gl_hom
     tasks.file().write_text(saved_raw)
 
 
-def test_future_time_reminder_not_stalled_and_nudge_preserves_schedule(gl_home, monkeypatch):
+def test_future_time_reminder_not_stalled_until_due(gl_home, monkeypatch):
     import ws_state
 
     monkeypatch.setattr(ws_state, "top", lambda *a, **kw: [])
@@ -186,71 +180,16 @@ def test_future_time_reminder_not_stalled_and_nudge_preserves_schedule(gl_home, 
     t_rem = tasks.add("Send Friday release notes", done_when=f"time:{future_iso}", now=now - 48 * 3600)
     expected_nc = tasks.parse_iso(future_iso)[1]
     assert not tasks.is_stalled(t_rem, now=now)
-    snap = tasks.snapshot_items(now=now)
-    assert snap[0]["id"] == t_rem["id"] and snap[0]["stalled"] is False
 
     seen = {"key": "claude:rem", "board": None, "lines": {}, "context": {}}
     note = chat.context_note("hi", seen=seen, now=now)
     assert t_rem["id"] in note and "[STALLED]" not in note
 
-    # Nudging a future reminder preserves its scheduled reminder timestamp instead of clobbering to ts + 3600.
-    nudged, _ = tasks.nudge(t_rem["id"], [], now=now)
-    assert nudged["next_check"] == expected_nc
-
-    # Nudging a future reminder linked to a workspace that moved persists BOTH watch state and movement note.
-    t_rem_ws = tasks.add("Check deploy on Friday", done_when=f"time:{future_iso}", workspaces=["ws-rem"], now=now - 3600)
-    r1 = [{"id": "r1", "name": "ws-rem", "path": "/w/ws-rem", "project": "acme/repo", "forge": "github",
-           "next": {"step": "ci_green", "owner": "agent"}, "mr": {"ref": "#8", "state": "opened", "pipeline": "running"}}]
-    r2 = [{"id": "r1", "name": "ws-rem", "path": "/w/ws-rem", "project": "acme/repo", "forge": "github",
-           "next": {"step": "merge", "owner": "greenlight"}, "mr": {"ref": "#8", "state": "opened", "pipeline": "success"}}]
-    first_nudge, _ = tasks.nudge(t_rem_ws["id"], r1, now=now)
-    assert (first_nudge.get("watch") or {}).get("sig"), "initial watch signature persisted on time: nudge"
-    moved_nudge, moved_line = tasks.nudge(t_rem_ws["id"], r2, now=now + 60)
-    assert "moved:" in moved_line
-    assert any("moved: ws-rem at merge" in h.get("note", "") for h in moved_nudge["history"])
-    assert (moved_nudge.get("watch") or {}).get("sig") != (first_nudge.get("watch") or {}).get("sig")
-
     # Once past the reminder time, it IS stalled.
-    assert tasks.is_stalled(nudged, now=expected_nc + 60)
+    assert tasks.is_stalled(t_rem, now=expected_nc + 60)
 
     # Non-finite stall_after falls back to STALL_AFTER (24h) without crashing.
     assert tasks.is_stalled({**t_rem, "done_when": "manual", "due": None, "stall_after": float("inf")}, now=now) is True
-
-
-def test_nudge_manual_young_task_missing_scan_and_concurrent_close(gl_home, monkeypatch):
-    now = 1_800_000_000
-    rows = [
-        {"id": "1", "name": "ws-m", "path": "/w/ws-m", "project": "acme/repo", "forge": "github",
-         "next": {"step": "done", "owner": "me"}, "mr": {"ref": "#5", "state": "merged"}},
-    ]
-    # 1. Manual task younger than 24h still invokes judge on nudge.
-    t_man = tasks.add("Verify deploy logs", done_when="manual", workspaces=["ws-m"], now=now - 120)
-    judged = []
-
-    def fake_judge(state, question):
-        judged.append((state, question))
-        return {"value": True, "prob": 0.95}
-
-    closed_man, _ = tasks.nudge(t_man["id"], rows, judge=fake_judge, now=now)
-    assert len(judged) == 1 and closed_man["status"] == "done"
-
-    # 2. Nudging via dash.chief_task_op when last.json is absent never falsely closes a workspace_removed task.
-    t_rm = tasks.add("Wait for worktree removal", done_when="workspace_removed", workspaces=["remote-ws"], now=now - 36 * 3600)
-    monkeypatch.setattr(dash, "poke_streams", lambda: None)
-    res_no_scan = dash.chief_task_op("nudge", t_rm["id"])
-    assert res_no_scan["ok"] is True and res_no_scan["task"]["status"] == "open"
-
-    # 3. Concurrent close during a slow forge check is never overwritten with 'checked now' / next_check.
-    t_race = tasks.add("Watch MR merge", done_when="mr_merged", mr="acme/repo#88", now=now - 600)
-
-    def racing_forge(kind, project, number, forge_name):
-        tasks.close(t_race["id"], evidence="closed concurrently", now=now)
-        return "opened"
-
-    after_race, race_summary = tasks.nudge(t_race["id"], [], forge=racing_forge, now=now)
-    assert after_race["status"] == "done" and after_race["next_check"] is None
-    assert "already done" in race_summary
-    assert not any(h.get("note") == "checked now" for h in after_race["history"])
 
 
 def test_context_note_carries_over_closures_truncated_by_cap(gl_home, monkeypatch):
@@ -289,7 +228,7 @@ def test_context_note_carries_over_closures_truncated_by_cap(gl_home, monkeypatc
     assert t_huge["id"] in emitted_huge
 
 
-def test_snapshot_items_and_malformed_records_are_resilient(gl_home):
+def test_format_context_malformed_records_and_internal_todo_boundaries(gl_home, monkeypatch):
     now = 1_800_000_000
     t_open = tasks.add("Open item", workspaces=["ws-a"], now=now - 100)
     t_stalled = tasks.add("Stalled item", workspaces=["ws-b"], now=now - 36 * 3600)
@@ -300,7 +239,7 @@ def test_snapshot_items_and_malformed_records_are_resilient(gl_home):
     t_drop = tasks.add("Dropped", now=now - 100)
     tasks.drop(t_drop["id"], reason="nope", now=now - 50)
 
-    # Hand-edited malformed task in tasks.json must never crash snapshot_items or format_context.
+    # Hand-edited malformed task in tasks.json must never crash format_context.
     raw = json.loads(tasks.file().read_text())
     raw["tasks"].append({
         "id": "t-bad00001", "ts": "not-an-int", "status": "open", "text": "Malformed due",
@@ -309,98 +248,24 @@ def test_snapshot_items_and_malformed_records_are_resilient(gl_home):
     })
     tasks.file().write_text(json.dumps(raw))
 
-    items = tasks.snapshot_items(now=now)
-    ids = [it["id"] for it in items]
-    assert ids[0] == t_stalled["id"]
-    assert items[0]["stalled"] is True
-    assert t_open["id"] in ids
-    assert t_done_recent["id"] in ids
-    assert t_done_old["id"] not in ids
-    assert t_drop["id"] not in ids
-    assert "t-bad00001" in ids
-
     block, _ = tasks.format_context(tasks.load(), now=now)
+    assert t_stalled["id"] in block and t_open["id"] in block
+    assert t_done_recent["id"] in block
+    assert t_done_old["id"] not in block and t_drop["id"] not in block
     assert "t-bad00001" in block
+    assert "internal TODO" in block
+    assert "Chief's internal TODO" in chat.PROMPT
 
+    # UI-only task surface helpers and snapshot payload are removed (#754).
+    for removed in ("snapshot_items", "snapshot_item", "nudge", "RECENT_DONE_SECS"):
+        assert not hasattr(tasks, removed), f"tasks.{removed} should be removed"
+    for removed in ("tasks_now", "chief_task_op"):
+        assert not hasattr(dash, removed), f"dash.{removed} should be removed"
 
-def test_nudge_closes_satisfied_task_or_notes_checked_now(gl_home):
-    now = 1_800_000_000
-    t_ci = tasks.add("Watch CI", done_when="ci_green", workspaces=["ws-ci"], next_check=now + 3600, now=now - 600)
-    t_open = tasks.add("Keep watching", done_when="mr_merged", workspaces=["ws-open"], next_check=now + 3600, now=now - 600)
-
-    rows = [
-        {"id": "1", "name": "ws-ci", "path": "/w/ws-ci", "project": "acme/repo", "forge": "github",
-         "next": {"step": "merge", "owner": "greenlight"}, "mr": {"ref": "#10", "state": "opened", "pipeline": "success"}},
-        {"id": "2", "name": "ws-open", "path": "/w/ws-open", "project": "acme/repo", "forge": "github",
-         "next": {"step": "ci_green", "owner": "agent"}, "mr": {"ref": "#11", "state": "opened", "pipeline": "running"}},
-    ]
-
-    closed_rec, closed_line = tasks.nudge(t_ci["id"], rows, now=now)
-    assert closed_rec["status"] == "done"
-    assert "CI green" in (closed_rec.get("evidence") or "") or "passed" in (closed_rec.get("evidence") or "")
-    assert "closed" in closed_line
-
-    still_rec, still_line = tasks.nudge(t_open["id"], rows, now=now)
-    assert still_rec["status"] == "open"
-    assert still_rec["next_check"] == now + tasks.RECHECK
-    assert any("checked now" in h.get("note", "") or "moved:" in h.get("note", "") for h in still_rec["history"])
-    assert still_line
-
-
-def test_dash_chief_task_op_and_cli_and_stream_delta(gl_home, monkeypatch):
-    now = 1_800_000_000
-    t1 = tasks.add("Close me from Center", workspaces=["ws-1"], now=now - 100)
-    t2 = tasks.add("Drop me from Center", workspaces=["ws-2"], now=now - 100)
-    t3 = tasks.add("Nudge me from Center", done_when="mr_merged", workspaces=["ws-3"], now=now - 36 * 3600)
-
-    resolved: list[tuple[str, str]] = []
-    poked = []
-    monkeypatch.setattr(greenlight, "resolve", lambda key, why="": resolved.append((key, why)))
-    monkeypatch.setattr(dash, "poke_streams", lambda: poked.append(True))
-
-    # Attach an open ask key to t1 to verify close resolves it.
-    raw = json.loads(tasks.file().read_text())
-    for r in raw["tasks"]:
-        if r["id"] == t1["id"]:
-            r["watch"] = {"asked": [tasks.ping_key(r)]}
-    tasks.file().write_text(json.dumps(raw))
-
-    res_close = dash.chief_task_op("close", t1["id"])
-    assert res_close["ok"] is True and res_close["task"]["status"] == "done"
-    assert resolved == [(tasks.ping_key(t1), "task closed from Center")]
-
-    res_drop = dash.chief_task_op("drop", t2["id"])
-    assert res_drop["ok"] is True and res_drop["task"]["status"] == "dropped"
-    assert len(poked) == 2
-
-    # Nudge via CLI with a ping that prints to stdout must still produce valid JSON stdout.
-    (gl_home / "last.json").write_text(json.dumps({"ts": now, "rows": [
-        {"id": "3", "name": "ws-3", "path": "/w/ws-3", "project": "acme/repo", "forge": "github",
-         "next": {"step": "review", "owner": "me"}, "mr": {"ref": "#33", "state": "opened"}},
-    ]}))
-    proc = subprocess.run(
-        [sys.executable, str(Path(__file__).resolve().parent.parent / "scripts" / "dash.py"), "chief-task", "nudge", t3["id"]],
-        capture_output=True, text=True, check=False,
-        env={**os.environ, "GREENLIGHT_HOME": str(gl_home)},
-    )
-    assert proc.returncode == 0, proc.stderr
-    parsed = json.loads(proc.stdout)
-    assert parsed["ok"] is True and parsed["id"] == t3["id"]
-
-    # Missing task error is clean (not double-quoted KeyError repr).
-    proc_missing = subprocess.run(
-        [sys.executable, str(Path(__file__).resolve().parent.parent / "scripts" / "dash.py"), "chief-task", "close", "t-deadbeef"],
-        capture_output=True, text=True, check=False,
-        env={**os.environ, "GREENLIGHT_HOME": str(gl_home)},
-    )
-    parsed_missing = json.loads(proc_missing.stdout)
-    assert parsed_missing["ok"] is False
-    assert parsed_missing["error"].startswith("task not found:")
-
-    # Stream delta frame detects changes in `tasks` and bumps rev.
-    st = dashboard_stream.stream_state()
-    f1 = dashboard_stream.encode_delta_frame({"ts": 1, "pucks": [], "trees": [], "tasks": [], "usage": []}, st)
-    assert f1["kind"] == "full"
-    f2 = dashboard_stream.encode_delta_frame({"ts": 2, "pucks": [], "trees": [], "tasks": tasks.snapshot_items(), "usage": []}, st)
-    assert f2["kind"] == "delta" and f2["rev"] != f1["rev"]
-    assert len(f2["tasks"]) >= 1
+    # Dashboard snapshot omits `tasks` even when active tasks exist.
+    (gl_home / "last.json").write_text(json.dumps({"ts": now, "rows": []}))
+    monkeypatch.setattr(dash, "live_agents", lambda frame=None: {})
+    monkeypatch.setattr(dash, "usage_now", lambda since=0: [])
+    monkeypatch.setattr(dash, "host_metrics_now", lambda: None)
+    snap = dash.snapshot()
+    assert "tasks" not in snap

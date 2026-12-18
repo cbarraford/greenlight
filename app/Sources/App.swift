@@ -734,9 +734,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         syncHostMetrics(snapMetrics, pushToTerm: true)
         // nil means the rows did not change. An empty array still clears every consumer.
         let rows = compact ? nil : (obj["pucks"] as? [[String: Any]] ?? [])
-        let taskRows = compact ? nil : (obj["tasks"] as? [[String: Any]] ?? [])
         updateDashboardWork(rows)
-        syncGlance(pucks: rows, usage: obj["usage"] as? [[String: Any]], tasks: taskRows, refreshPucks: rows != nil)
+        syncGlance(pucks: rows, usage: obj["usage"] as? [[String: Any]], refreshPucks: rows != nil)
         if rows != nil && (greenlight.inboxOpen || glancePop?.isShown == true) { greenlight.objectWillChange.send() }
         for w in webs where readyDash.contains(ObjectIdentifier(w)) {
             w.callJSRawJSON(compact ? "window.mc && mc.heartbeat" : "window.mc && mc.update", js)
@@ -1681,11 +1680,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         if let l = l1Owning(k) { return .l1(l.id) }
         return .mainCenter
     }
-    func syncGlance(pucks rows: [[String: Any]]? = nil, usage: [[String: Any]]?? = nil, tasks: [[String: Any]]? = nil, refreshPucks: Bool = true) {
+    func syncGlance(pucks rows: [[String: Any]]? = nil, usage: [[String: Any]]?? = nil, refreshPucks: Bool = true) {
         let scopes = openWindowScopes().map(\.scope)
         let scoped = (refreshPucks || lastGlanceScopes != scopes) ? appScopedPucks(rows ?? greenlight.pucks, scopes: scopes, trees: currentTrees) : nil
         lastGlanceScopes = scopes
-        glance.update(pucks: scoped, usage: usage, tasks: tasks, asked: appScopedAskedWorkspaces)
+        glance.update(pucks: scoped, usage: usage, asked: appScopedAskedWorkspaces)
     }
     func invalidateScopedSurfaces() {
         pushedBell = ""; pushedDecisions = ""; pushedDecisionsSig = ""
@@ -3405,9 +3404,6 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         case .filter(let k):
             greenlight.inboxOpen = false; greenlight.settingsOpen = false
             show(); web(showing: "hex").callJS("window.mc && mc.glance", [k])
-        case .tasks:
-            greenlight.inboxOpen = false; greenlight.settingsOpen = false
-            show(); web(showing: "hex").callJS("window.mc && mc.glance", ["tasks"])
         case .center: goUp()  // as the other ways up: Center rings the tab's workspace; mid-ride it queues
         case .basement: followDown(); basement()
         case .voice:  // the glance's switch is the main chat's voice (a start there stops another window's: Voice.start)

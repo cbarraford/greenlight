@@ -481,7 +481,7 @@ button.aline:hover .aexp,button.aline:focus-visible .aexp{opacity:1}
 .fan.open .hub{left:var(--cx);top:var(--cy);transform:scale(var(--hs,.55))}
 .badge{position:absolute;left:50%;bottom:14%;transform:translateX(-50%);min-width:16px;height:16px;padding:0 5px;border-radius:var(--ds-radius-full);background:color-mix(in srgb,currentColor 14%,transparent);color:var(--hink);
   font:var(--ds-type-label-sm);line-height:16px;font-variant-numeric:tabular-nums;text-align:center}  /* a count badge in the hex's own ink (§10.5) */
-@media (prefers-reduced-motion: reduce){.fan .fp,.fan .backdrop,.fan .hub,.fieldwrap>.cell,.fan,.btn,.acard,.acard .open,.asid,.aconn,button.aline,button.aline .aexp,button.clhex,.hx .halo{transition:none}
+@media (prefers-reduced-motion: reduce){.fan .fp,.fan .backdrop,.fan .hub,.fieldwrap>.cell,.fan,.btn,.acard,.acard .open,.asid,.aconn,button.aline,button.aline .aexp,.hx .halo{transition:none}
   .hx .pulse,.stagepop,.spin,#hcard,#hcard .gl.working,.rescan.on,#hcard .mg .go i{animation:none}}
 
 /* docks: the chat's context (right) and the park (left) */
@@ -519,7 +519,7 @@ body.parkhot #park .dslot .sock polygon{stroke:var(--text2)}
 .seg button[data-view]{display:inline-flex;align-items:center;gap:var(--sp-1)}
 .seg .fsn,.fsgc{min-width:16px;height:16px;padding:0 5px;border-radius:var(--ds-radius-full);font:var(--ds-type-label-sm);line-height:16px;font-variant-numeric:tabular-nums;text-align:center;background:var(--ds-element-active);color:var(--ds-fg-default)}  /* a count badge (§10.5) */
 .seg .fsn.asks,.fsgc.asks{background:var(--ds-status-needs-solid);color:var(--ds-status-needs-on-solid)}  /* one of Chief's asks you: the attention badge (§10.11) */
-@media (max-width:900px){.seg button[data-view=fullsend] .sl,.seg button[data-view=tasks] .sl{display:none}}  /* narrow: the icon and count say it; the button keeps its name */
+@media (max-width:900px){.seg button[data-view=fullsend] .sl{display:none}}  /* narrow: the bolt and its count say it; the button keeps its name */
 #fsbox{position:fixed;right:calc(var(--dock-w) + var(--orb-w, 0px) + var(--sp-4));bottom:calc(var(--foot-h) + var(--sp-4));z-index:18;display:flex;align-items:center;gap:var(--sp-2);
   max-width:280px;height:var(--ds-layout-control-height-lg);padding:0 var(--sp-3);border:1px solid var(--ds-border-subtle);border-radius:var(--ds-radius-md);background:var(--ds-bg-surface);color:var(--ds-fg-default);text-align:left}  /* flat at rest (§5: content has no elevation) */
 #fsbox[hidden]{display:none} .fsgap{height:calc(2 * var(--sp-6))}
@@ -574,57 +574,6 @@ main.fsmode{overflow:hidden}
 @container (max-width:720px){.fsnow.recovery{display:block;grid-column:2 / -1;grid-row:2;font:var(--ds-type-label)}}
 @container (max-width:480px){.fsrow{grid-template-columns:16px minmax(0,1fr) 72px 128px} .fsage{display:none}}
 .fscols,.fsghn{display:none}  /* narrow: a group's name alone, each row keeps its bar */
-/* Chief's list panel (§10.5 pills/tags, §10.8 flat rows, §10.21 empty state) */
-.clv{display:flex;flex-direction:column;gap:var(--ds-space-16);padding:var(--ds-space-16) var(--ds-space-24) var(--ds-space-24);max-width:960px;container-type:inline-size}
-.clhead{display:flex;flex-wrap:wrap;align-items:baseline;gap:var(--ds-space-8) var(--ds-space-12);min-height:28px}
-.clhead h2{margin:0;font:var(--ds-type-title);letter-spacing:var(--ds-type-title-track);color:var(--ds-fg-default)}
-.clhead .muted{font:var(--ds-type-label);color:var(--ds-fg-muted);font-variant-numeric:tabular-nums}
-.clempty{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:var(--ds-space-8);padding:var(--ds-space-48) var(--ds-space-16);text-align:center}
-.clempty .clic{color:var(--ds-fg-faint)}
-.clempty h3{margin:0;font:var(--ds-type-title-sm);letter-spacing:var(--ds-type-title-sm-track);color:var(--ds-fg-default)}
-.clempty p{margin:0;max-width:44ch;font:var(--ds-type-body-copy);color:var(--ds-fg-muted)}
-.clsec{display:flex;flex-direction:column;gap:var(--ds-space-4)}
-.clsec h3{margin:0;font:var(--ds-type-label);color:var(--ds-fg-muted)}
-.clsh{display:inline-flex;align-items:center;gap:var(--ds-space-4);height:var(--ds-layout-control-height-sm);padding:0 var(--ds-space-8) 0 var(--ds-space-4);border:0;border-radius:var(--ds-radius-sm);background:none;font:inherit;color:inherit;cursor:default}
-button.clsh:hover{background:var(--ds-element-hover);color:var(--ds-fg-default)}
-button.clsh:focus-visible{outline:none;box-shadow:var(--ds-ring)}
-.clrows{display:flex;flex-direction:column;gap:var(--ds-space-2)} .clrows[hidden]{display:none}
-.clrow{display:grid;grid-template-columns:16px minmax(0,1fr) auto;gap:var(--ds-space-8) var(--ds-space-12);align-items:start;padding:var(--ds-space-8);border-radius:var(--ds-radius-sm)}
-.clrow:hover{background:var(--ds-element-rest)}
-.clrow:focus-visible{outline:2px solid var(--ds-accent-ring);outline-offset:-2px;box-shadow:none}
-@media (prefers-contrast: more){.clrow:focus-visible{outline-width:3px;outline-offset:-3px}}
-.clgl{display:flex;align-items:center;justify-content:center;height:16px;margin-top:var(--ds-space-2);color:var(--ds-fg-muted)}
-.clgl.stalled{color:var(--ds-status-needs-solid)}
-.clbody{display:flex;flex-direction:column;gap:var(--ds-space-4);min-width:0}
-.cltop{display:flex;flex-wrap:wrap;align-items:center;gap:var(--ds-space-4) var(--ds-space-8);min-width:0}
-.cltitle{font:var(--ds-type-strong);letter-spacing:var(--ds-type-strong-track);color:var(--ds-fg-default);overflow-wrap:anywhere}
-.clrow.done .cltitle{color:var(--ds-fg-muted)}
-.cltag{display:inline-flex;align-items:center;height:18px;padding:0 var(--ds-space-4);border-radius:var(--ds-radius-xs);background:var(--ds-element-rest);color:var(--ds-fg-muted);font:var(--ds-type-label-sm);font-variant-numeric:tabular-nums;white-space:nowrap}
-.clrow:hover .cltag{background:var(--ds-element-hover)}
-.clmeta{display:flex;flex-wrap:wrap;align-items:center;gap:var(--ds-space-4) var(--ds-space-12);font:var(--ds-type-caption);color:var(--ds-fg-muted);font-variant-numeric:tabular-nums}
-.clhexes{display:inline-flex;flex-wrap:wrap;align-items:center;gap:var(--ds-space-4)}
-.clhex{display:inline-flex;align-items:center;gap:var(--ds-space-4);height:var(--ds-layout-control-height-sm);padding:0 var(--ds-space-8) 0 var(--ds-space-4);border:0;border-radius:var(--ds-radius-xs);background:var(--ds-element-rest);color:var(--ds-fg-default);font:var(--ds-type-label-sm);white-space:nowrap;max-width:200px}
-.clhex span{overflow:hidden;text-overflow:ellipsis}
-button.clhex{transition:transform var(--ds-duration-press) var(--ds-easing-out)}
-button.clhex:hover{background:var(--ds-element-hover)}
-button.clhex:active{background:var(--ds-element-active);transform:scale(.97)}
-button.clhex:focus-visible{outline:none;box-shadow:var(--ds-ring)}
-.clrow:hover .clhex{background:var(--ds-element-hover)}
-.clrow:hover button.clhex:hover{background:var(--ds-element-active)}
-.clhex.gone{color:var(--ds-fg-muted)}
-.clhex svg{flex-shrink:0}
-.clwhen{display:inline-flex;flex-wrap:wrap;align-items:center;gap:var(--ds-space-8)}
-.cldue.overdue{color:var(--ds-status-needs-fg);font-weight:500}
-.clnote{font:var(--ds-type-body-copy);letter-spacing:var(--ds-type-body-copy-track);color:var(--ds-fg-muted);overflow-wrap:anywhere;max-width:var(--ds-layout-measure)}
-.clact{display:flex;align-items:center;gap:var(--ds-space-4);flex-shrink:0}
-.clact .btn.quiet{height:var(--ds-layout-control-height-sm);padding:0 var(--ds-space-8);background:none;color:var(--ds-fg-muted);gap:var(--ds-space-4)}
-.clact .btn.quiet:hover:not(:disabled){background:var(--ds-element-hover);color:var(--ds-fg-default)}
-.clact .btn.quiet:active:not(:disabled){background:var(--ds-element-active)}
-.clact .btn.quiet:disabled{color:var(--ds-fg-faint)}
-@container (max-width:720px){
-  .clrow{grid-template-columns:16px minmax(0,1fr)}
-  .clact{grid-column:2;flex-wrap:wrap;padding-top:var(--ds-space-4)}
-}
 @container (min-width:880px){  /* wide: the stage matrix. Each lifecycle's steps are columns; a row's bar becomes a rail with a dot per step */
   .fsrow,.fsgh{grid-template-columns:16px minmax(128px,220px) minmax(min(calc(var(--fsn) * 32px),340px),calc(var(--fsn) * 56px)) minmax(120px,1fr) 32px 128px}
   .fsgh{display:grid;gap:var(--sp-4);align-items:end;padding:0 var(--sp-2) var(--sp-1);position:sticky;top:0;z-index:1;background:var(--ds-bg-canvas)}
@@ -1817,10 +1766,9 @@ function footFit(f, steps = ["tight", "tighter", "tightest"], force = false){
 const WIN_ID = new URLSearchParams(location.search).get("win") || "main";
 const WIN_SCOPED_KEYS = new Set(["view", "listBy", "agentsFolded", "fsLog", "fsLogH", "fsFold", "gl.diff.compare"]);
 function winKey(k){ return WIN_ID !== "main" && WIN_SCOPED_KEYS.has(k) ? `w:${WIN_ID}:${k}` : k }
-const VIEWS = ["overview", "list", "fullsend", "tasks"];
-const ui = {view: VIEWS.includes(localGet("view")) ? localGet("view") : "overview",  // a view no longer offered (the old CI view) opens on Overview
+const VIEWS = ["overview", "list", "fullsend"];
+const ui = {view: VIEWS.includes(localGet("view")) ? localGet("view") : "overview",  // a view no longer offered (the old CI or tasks view) opens on Overview
   fsing: {}, fsTwinOf: {}, fsSel: null, fsFilter: "all", fsWin: null, fsCardWin: null, fsRanges: {}, fsDrag: null, fsLogOpen: localGet("fsLog") !== "0", fsPb: null, fsFleetTop: null, fsFold: fsFoldGet(), fsH: (n => Number.isFinite(n) && n > 0 ? n : 0)(Number(localGet("fsLogH"))),  // full send: handed to Chief, not yet in a snapshot (as parking); the Full send view's selected row and log filter
-  taskBusy: {}, taskDoneFold: false,
   goaling: null,  // a goal edit on its way (g)
   listBy: localGet("listBy") || "state", listOnly: null, paths: null, showDone: false, showParked: false, parking: {}, acting: {}, agentsFolded: localGet("agentsFolded") === "1", q: "", snap: null, page: null, at: 0, ask: {}, answering: null, fullAsk: {}, picked: new Set(), out: null, stage: null, copiedSid: null, copiedSidTimer: 0};
 const CONN = {tries: 0, last: 0, failed: false, t: 0};  // no snapshot yet: after 15s say so, and offer Retry
@@ -2212,9 +2160,9 @@ const byMatch = (a, b) => searchScore(b) - searchScore(a);  // best first: a sta
 function setSearch(q){ ui.q = q; const i = document.getElementById("q"); if (i) i.value = q; render() }
 function searchNote(n, keep = () => true, aside = null){  // while searching: what this view found, and the matches it can't show (parked, Chief's or the board's,
   if (!searching() || !ui.snap) return null;  // aside: [count, label, show] the view hides itself: outside the stack, past the list's chip). keep: the view's own filter
-  const fsv = ui.view === "fullsend", taskv = ui.view === "tasks", quiet = (label, onclick) => h("button", {type: "button", class: "btn quiet sm", onclick}, label);
-  const parked = fsv || taskv || ui.showParked ? 0 : ui.snap.pucks.filter(p => isParked(p) && inView(p) && !isFS(p) && !(p.name in ui.acting) && keep(p) && matches(p)).length;
-  const other = taskv ? 0 : fsv ? shown().filter(matches).length : fsPucks().filter(matches).length;
+  const fsv = ui.view === "fullsend", quiet = (label, onclick) => h("button", {type: "button", class: "btn quiet sm", onclick}, label);
+  const parked = fsv || ui.showParked ? 0 : ui.snap.pucks.filter(p => isParked(p) && inView(p) && !isFS(p) && !(p.name in ui.acting) && keep(p) && matches(p)).length;
+  const other = fsv ? shown().filter(matches).length : fsPucks().filter(matches).length;
   return h("span", {class: "qnote", role: "status"}, h("span", {}, !n ? "No matches" : n === 1 ? "1 match" : `${n} matches`),
     aside && aside[0] ? quiet(aside[1], aside[2]) : null,
     parked ? quiet(`Show ${parked} parked`, () => { ui.showParked = true; render() }) : null,
@@ -2693,7 +2641,6 @@ function topBar(fsAll){
   const attn = att && `${att} need${att > 1 ? "" : "s"} attention`;
   const crashedOnly = !!(n.crashed && !n.needs);
   const fsN = fsAll.length, fsW = fsAll.filter(fsNeeds).length;
-  const taskAll = chiefTasks(), tOpen = taskAll.filter(isActiveTask).length, tStalled = taskAll.filter(isTaskStalled).length;
   const dqN = dqCount();
   if (bar._mode !== "board" || !bar._board) {
     bar.replaceChildren();
@@ -2701,9 +2648,7 @@ function topBar(fsAll){
     const segBtns = new Map();
     const segEl = h("div", {class:"seg", role:"group", "aria-label":"View"}, VIEWS.map(v => {
       const b = h("button", {"data-view": v, onclick: () => { ui.view = v; localSet("view", v); render() }},
-        v === "fullsend" ? [icon("bolt", 14), h("span", {class:"sl"}, "Full send")]
-        : v === "tasks" ? [icon("bookmark", 14), h("span", {class:"sl"}, "Chief's list")]
-        : h("span", {class:"sl"}, v === "overview" ? "Overview" : "List"));
+        v === "fullsend" ? [icon("bolt", 14), h("span", {class:"sl"}, "Full send")] : h("span", {class:"sl"}, v === "overview" ? "Overview" : "List"));
       segBtns.set(v, b); return b;
     }));
     const qInp = h("input", {class:"search", id:"q", type:"search", placeholder:"Search", "aria-label":"Search workspaces",
@@ -2712,7 +2657,7 @@ function topBar(fsAll){
     const tailEl = h("span", {class:"bartail", style:"display:contents"});
     bar.append(titleEl, segEl, qWrap, tailEl);
     bar._mode = "board";
-    bar._board = {titleEl, segEl, segBtns, qWrap, qInp, tailEl, tailSig: "", attSig: "", fsSig: "", taskSig: ""};
+    bar._board = {titleEl, segEl, segBtns, qWrap, qInp, tailEl, tailSig: "", attSig: "", fsSig: ""};
   }
   const B = bar._board;
   const attSig = `${att}|${crashedOnly}`;
@@ -2725,13 +2670,11 @@ function topBar(fsAll){
       if (oldI) oldI.replaceWith(ni); else B.titleEl.append(ni);
     }
   }
-  const segReady = !!ui.snap;
-  B.segEl.className = "seg" + (segReady ? "" : " wait");
+  B.segEl.className = "seg" + (live ? "" : " wait");
   for (const v of VIEWS) {
     const b = B.segBtns.get(v);
     b.setAttribute("aria-pressed", String(ui.view === v));
-    const canSwitch = !!ui.snap && (v === "tasks" || (v === "overview" && (ui.view !== "overview" || taskAll.length > 0)));
-    b.disabled = !live && !canSwitch;
+    b.disabled = !live;
     if (v === "fullsend") {
       const al = (fsN ? `Full send, ${fsN} driving` : "Full send") + (fsW ? `, ${fsW} need${fsW === 1 ? "s" : ""} you` : "");
       if (b.getAttribute("aria-label") !== al) b.setAttribute("aria-label", al);
@@ -2745,25 +2688,11 @@ function topBar(fsAll){
           if (oldF) oldF.replaceWith(nf); else b.append(nf);
         }
       }
-    } else if (v === "tasks") {
-      const al = (tOpen ? `Chief's list, ${tOpen} open` : "Chief's list") + (tStalled ? `, ${tStalled} stalled` : "");
-      if (b.getAttribute("aria-label") !== al) b.setAttribute("aria-label", al);
-      const taskSig = `${tOpen}|${tStalled}`;
-      if (B.taskSig !== taskSig) {
-        B.taskSig = taskSig;
-        const oldT = b.querySelector(".fsn");
-        if (!tOpen) { if (oldT) oldT.remove() }
-        else {
-          const nt = h("span", {class: "fsn" + (tStalled ? " asks" : ""), title: tStalled ? `${tStalled} stalled` : `${tOpen} open`}, String(tStalled || tOpen));
-          if (oldT) oldT.replaceWith(nt); else b.append(nt);
-        }
-      }
     }
   }
-  const searchLive = live || (ui.view === "tasks" && taskAll.length > 0);
-  B.qWrap.className = "qwrap" + (searchLive ? "" : " wait");
-  B.qInp.readOnly = !searchLive;
-  if (searchLive) B.qInp.removeAttribute("aria-disabled"); else B.qInp.setAttribute("aria-disabled", "true");
+  B.qWrap.className = "qwrap" + (live ? "" : " wait");
+  B.qInp.readOnly = !live;
+  if (live) B.qInp.removeAttribute("aria-disabled"); else B.qInp.setAttribute("aria-disabled", "true");
   if (B.qInp.value !== ui.q) B.qInp.value = ui.q;
   const tailSig = `${dqN}|${ui.dq.open}|${ui.only || ""}|${ui.chat.open}|${ui.chat.n}`;
   if (B.tailSig !== tailSig) {
@@ -4258,200 +4187,6 @@ function renderFullSend(main){
       gs.map(g => fsGroup(g)),
       ps.length ? null : h("p", {class: "fsnone"}, "Nothing matches the search"))),
     fsPanel(all)));
-}
-/* ---------- Chief's list: Chief's private task ledger (open, waiting, stalled, recently done) ---------- */
-const TASK_ACTIVE = new Set(["open", "waiting", "blocked"]);
-const isActiveTask = t => !!t && TASK_ACTIVE.has(t.status);
-const isTaskStalled = t => isActiveTask(t) && (!!t.stalled || t.status === "blocked");
-function chiefTasks(){
-  return arr(ui.snap?.tasks).filter(t => t && typeof t === "object" && typeof t.id === "string" && t.status !== "dropped");
-}
-function taskMatches(t){
-  const q = ui.q.trim().toLowerCase();
-  if (!q) return true;
-  const links = t.links && typeof t.links === "object" ? t.links : {};
-  const hay = [t.text, t.last_note, t.evidence, t.status, t.done_when, links.mr, links.issue, ...arr(links.workspaces)].filter(Boolean).join(" ").toLowerCase();
-  return hay.includes(q);
-}
-function taskDoneWhenLabel(dw){
-  if (!dw || dw === "manual") return "";
-  if (dw === "mr_merged") return "MR merged";
-  if (dw === "ci_green") return "CI green";
-  if (dw === "workspace_removed") return "Workspace removed";
-  if (dw === "issue_closed") return "Issue closed";
-  if (dw === "answer_given") return "Answer given";
-  if (dw.startsWith("step_reached:")) {
-    const step = dw.slice(13);
-    return `Step: ${Object.hasOwn(STEP_NAMES, step) ? STEP_NAMES[step] : step}`;
-  }
-  if (dw.startsWith("time:")) return "Reminder";
-  return dw;
-}
-function taskSpan(secs){
-  const s = Math.abs(secs);
-  if (s < 60) return "<1m";
-  const m = Math.round(s / 60);
-  if (m < 60) return `${m}m`;
-  const hr = Math.floor(m / 60);
-  if (hr < 48) return `${hr}h`;
-  return `${Math.floor(hr / 24)}d`;
-}
-function taskWhenClock(ts){
-  if (!(ts > 0)) return "";
-  const d = new Date(ts * 1000);
-  return d.toDateString() === new Date().toDateString()
-    ? d.toLocaleTimeString([], {hour: "2-digit", minute: "2-digit", hour12: false})
-    : d.toLocaleDateString([], {month: "short", day: "numeric"});
-}
-function taskDueEl(t, now){
-  if (!(t.due_ts > 0)) return null;
-  const diff = t.due_ts - now;
-  const over = diff < 0;
-  const label = Math.abs(diff) < 60 ? "Due now" : over ? `Overdue ${taskSpan(diff)}` : `Due in ${taskSpan(diff)}`;
-  return h("span", {class: "cldue" + (over ? " overdue" : ""), title: t.due || taskWhenClock(t.due_ts)}, label);
-}
-function taskNextCheckEl(t, now){
-  if (!isActiveTask(t)) return null;
-  if (!(t.next_check > 0)) return null;
-  const diff = t.next_check - now;
-  const label = diff <= 60 ? "Next check now" : `Next check in ${taskSpan(diff)}`;
-  return h("span", {class: "clnext", title: `Scheduled check at ${taskWhenClock(t.next_check)}`}, label);
-}
-function taskWsPuck(ws){
-  if (!ui.snap || !ws) return null;
-  const base = ws.split("/").pop();
-  return ui.puckMap?.get(ws) || arr(ui.snap.pucks).find(p => p.path === ws || p.name === base || p.branch === ws) || null;
-}
-function taskHexChip(ws, tid, idx){
-  const p = taskWsPuck(ws);
-  const label = p ? p.name : ws.split("/").pop() || ws;
-  const st = p && STATE[p.state];
-  const col = st ? c(st.color) : "var(--ds-border-default)";
-  const hexSvg = s("svg", {width: 14, height: 14, viewBox: "-8 -8 16 16", "aria-hidden": "true"},
-    s("polygon", {
-      points: hpoly(6.5),
-      fill: p ? col : "none",
-      "fill-opacity": !p ? 0 : (p.state === "quiet" || p.state === "done" ? .08 : .2),
-      stroke: col,
-      "stroke-width": 1.6,
-      "stroke-dasharray": p ? null : "2 1.5",
-    }));
-  if (p) {
-    return h("button", {type: "button", id: `cl-hex-${tid}-${idx}`, class: "clhex", "data-ws": p.name, title: `Open ${p.name} (${st?.label || p.state || ""})`, onclick: () => openPuck(p)},
-      hexSvg, h("span", {}, label));
-  }
-  return h("span", {class: "clhex gone", "data-ws": ws, title: `${ws} (not currently on the board)`}, hexSvg, h("span", {}, label));
-}
-function actChiefTask(t, op){
-  if (ui.taskBusy[t.id]) return;
-  ui.taskBusy[t.id] = op;
-  renderMain();
-  post({cmd: "chiefTask", op, id: t.id, ...(t._runHost ? {host: t._runHost} : {})});
-}
-function openTaskChat(t){
-  const links = t.links && typeof t.links === "object" ? t.links : {};
-  const ws = arr(links.workspaces);
-  const parts = [`Task ${t.id} (${t.stalled ? "stalled" : t.status}): ${t.text}`];
-  if (ws.length) parts.push(`Workspaces: ${ws.join(", ")}.`);
-  if (links.mr) parts.push(`MR: ${links.mr}.`);
-  if (links.issue) parts.push(`Issue: ${links.issue}.`);
-  if (t.status === "done" && t.evidence) parts.push(`Evidence: ${t.evidence}.`);
-  else if (t.last_note && t.last_note !== "created") parts.push(`Last note: ${t.last_note}.`);
-  parts.push("What's the current status and next step?");
-  post({cmd: "askChief", shown: `Let's check on: ${short(t.text, 120)}`, text: parts.join(" ")});
-}
-function taskRowEl(t, now){
-  const active = isActiveTask(t), stalled = isTaskStalled(t), done = t.status === "done";
-  const busy = ui.taskBusy[t.id];
-  const links = t.links && typeof t.links === "object" ? t.links : {};
-  const ws = arr(links.workspaces);
-  const glyphName = stalled ? "needs-fill" : done ? "done" : t.status === "waiting" ? "waiting" : "queued";
-  const dwTag = taskDoneWhenLabel(t.done_when);
-  const rawNote = done ? (t.evidence || t.last_note || "") : (t.last_note || "");
-  const noteText = !done && rawNote === "created" ? "" : rawNote;
-  const noteAgeSecs = !done && noteText && t.last_note_ts > 0 ? Math.max(0, now - t.last_note_ts) : -1;
-  const noteAge = noteAgeSecs < 0 ? "" : noteAgeSecs < 60 ? " · just now" : ` · ${taskSpan(noteAgeSecs)} ago`;
-  const whenBits = done
-    ? [t.closed_at > 0 ? h("span", {class: "clclosed", title: new Date(t.closed_at * 1000).toLocaleString()}, `Done ${taskWhenClock(t.closed_at)}`) : null]
-    : [taskDueEl(t, now), taskNextCheckEl(t, now)];
-  const tid = cssId(t.id);
-  const chatBtn = h("button", {type: "button", id: `cl-act-${tid}-chat`, class: "btn quiet sm", "data-act": "chat", title: "Open chat with Chief about this task",
-    onclick: () => openTaskChat(t)}, icon("chat", 14), "Chat");
-  const actions = active ? [
-    h("button", {type: "button", id: `cl-act-${tid}-nudge`, class: "btn quiet sm", "data-act": "nudge", disabled: !!busy, title: "Check this task now",
-      onclick: () => actChiefTask(t, "nudge")}, icon("refresh", 14), busy === "nudge" ? "Checking…" : "Check now"),
-    h("button", {type: "button", id: `cl-act-${tid}-close`, class: "btn quiet sm", "data-act": "close", disabled: !!busy, title: "Mark this task done",
-      onclick: () => actChiefTask(t, "close")}, icon("check", 14), busy === "close" ? "Closing…" : "Close"),
-    h("button", {type: "button", id: `cl-act-${tid}-drop`, class: "btn quiet sm", "data-act": "drop", disabled: !!busy, title: "Drop this task",
-      onclick: () => actChiefTask(t, "drop")}, icon("trash", 14), busy === "drop" ? "Dropping…" : "Drop"),
-    chatBtn,
-  ] : [chatBtn];
-  return h("article", {
-    id: `cl-row-${tid}`,
-    class: "clrow" + (stalled ? " stalled" : done ? " done" : t.status === "waiting" ? " waiting" : " open"),
-    "data-task": t.id, "data-state": stalled ? "stalled" : t.status, tabindex: "0",
-  },
-    h("span", {class: "clgl" + (stalled ? " stalled" : ""), "aria-label": stalled ? "Stalled" : done ? "Done" : t.status === "waiting" ? "Waiting" : "Open"}, icon(glyphName, 14)),
-    h("div", {class: "clbody"},
-      h("div", {class: "cltop"},
-        h("span", {class: "cltitle"}, t.text),
-        dwTag ? h("span", {class: "cltag"}, dwTag) : null,
-        links.mr ? h("span", {class: "cltag"}, links.mr) : null,
-        links.issue ? h("span", {class: "cltag"}, links.issue) : null),
-      ws.length || whenBits.some(Boolean) ? h("div", {class: "clmeta"},
-        ws.length ? h("span", {class: "clhexes"}, ws.map((w, idx) => taskHexChip(w, tid, idx))) : null,
-        whenBits.some(Boolean) ? h("span", {class: "clwhen"}, ...whenBits.filter(Boolean)) : null) : null,
-      noteText ? h("div", {class: "clnote"}, noteText + noteAge) : null),
-    h("div", {class: "clact"}, ...actions));
-}
-function taskSection(key, title, rows, now, opts = {}){
-  if (!rows.length) return null;
-  const folded = !!opts.foldable && !!ui.taskDoneFold && !searching();
-  const badge = h("span", {class: "fsgc" + (opts.needs ? " asks" : "")}, String(rows.length));
-  const head = opts.foldable
-    ? h("h3", {}, h("button", {type: "button", id: `cl-${key}-toggle`, class: "clsh", "aria-expanded": String(!folded),
-        onclick: () => { ui.taskDoneFold = !ui.taskDoneFold; renderMain() }},
-        icon(folded ? "chevron-right" : "chevron-down", 12), title, badge))
-    : h("h3", {}, h("span", {class: "clsh"}, title, badge));
-  return h("section", {class: "clsec", "data-sec": key},
-    head,
-    h("div", {class: "clrows", hidden: folded || null}, rows.map(t => taskRowEl(t, now))));
-}
-function renderTasks(main){
-  const all = chiefTasks(), matched = all.filter(taskMatches), now = hostNow();
-  const stalled = matched.filter(isTaskStalled);
-  const open = matched.filter(t => t.status === "open" && !isTaskStalled(t));
-  const waiting = matched.filter(t => t.status === "waiting" && !isTaskStalled(t));
-  const done = matched.filter(t => t.status === "done");
-  const allActive = all.filter(isActiveTask), allStalled = allActive.filter(isTaskStalled), allDone = all.filter(t => t.status === "done");
-  const summaryBits = [];
-  if (allActive.length) summaryBits.push(`${allActive.length} open`);
-  if (allStalled.length) summaryBits.push(`${allStalled.length} stalled`);
-  if (allDone.length) summaryBits.push(`${allDone.length} recently done`);
-  const head = h("div", {class: "clhead"},
-    h("h2", {}, "Chief's list"),
-    summaryBits.length ? h("span", {class: "muted"}, summaryBits.join(" · ")) : null,
-    all.length && searching() ? searchNote(matched.length) : null);
-  if (!all.length) {
-    return main.append(h("div", {class: "clv", id: "chief-list", tabindex: "-1"}, head,
-      h("div", {class: "clempty"},
-        icon("bookmark", 20, "clic"),
-        h("h3", {}, "Chief's list is clear"),
-        h("p", {}, "Tasks Chief owns or promises in chat appear here with their linked workspaces, next check, and latest note."))));
-  }
-  if (!matched.length) {
-    return main.append(h("div", {class: "clv", id: "chief-list", tabindex: "-1"}, head,
-      h("div", {class: "clempty"},
-        icon("search", 20, "clic"),
-        h("h3", {}, "No matching tasks"),
-        h("p", {}, "Nothing on Chief's list matches the current search."),
-        h("button", {type: "button", class: "btn", onclick: () => { ui.q = ""; render() }}, "Clear search"))));
-  }
-  main.append(h("div", {class: "clv", id: "chief-list", tabindex: "-1"}, head,
-    taskSection("stalled", "Stalled", stalled, now, {needs: true}),
-    taskSection("open", "Open", open, now),
-    taskSection("waiting", "Waiting", waiting, now),
-    taskSection("done", "Recently done", done, now, {foldable: true})));
 }
 /* ---------- the workspace page: fixed parts, plus the designer's Insights slot (≤3 tiles + 1 wide panel) ---------- */
 const QUIET = /\bunchanged\b|no action|SKIPPED again/i;  // automation runs that found nothing to do
@@ -6348,7 +6083,6 @@ function renderMain(hasFullSend = fsPucks().length > 0){
   const keep = main.scrollTop, acardsEl = main.querySelector(".acards"), keepAgents = acardsEl ? acardsEl.scrollTop : 0, inner = [...main.querySelectorAll(".w-log")].map(e => e.scrollTop);  // a refresh rebuilds them at the top; keepAgents is the detached window's own scroll (the docked strip never scrolls)
   const fe = document.activeElement, fid = document.hasFocus() && fe && main.contains(fe) && fe.id, fsel = fid && [fe.selectionStart, fe.selectionEnd];
   const fsName = fid && fe.closest(".fsrow")?.dataset.fs;  // a Full send row (or its button) whose group a refresh folds away: the keys go to that group's header
-  const clTask = fid && fe.closest(".clrow")?.dataset.task;  // a Chief's list row or action button: keep focus inside the list when disabled or removed
   const fname = !fid && fe && fe.matches && fe.matches(`#main :is(${NAV})`) && fe.dataset.name;  // j/k's ring: the same workspace after a refresh, focused or not (followUp rings it before Center is up)
   const fsv = main.querySelector(".fsv"), fsKeep = fsv && {tw: fsv.querySelector(".fstw")?.scrollTop || 0}, fsPb = fsv?.querySelector(".fspb:not([hidden])");  // Full send: its table and log, as .w-log
   if (fsPb) ui.fsPb = [fsv.dataset.k, fsPb.scrollTop];  // a folded log keeps the place it was folded at
@@ -6361,7 +6095,7 @@ function renderMain(hasFullSend = fsPucks().length > 0){
     }
     visibleDiff = null;
   }
-  const board = ui.snap && !ui.page && shows("hex") && ui.view !== "fullsend" && ui.view !== "tasks" ? shown() : [];
+  const board = ui.snap && !ui.page && shows("hex") && ui.view !== "fullsend" ? shown() : [];
   const liveList = board.length && main.firstElementChild?.classList.contains("list")
     && (ui.view === "list" || main.offsetWidth < 560) ? main.firstElementChild : null;
   if (liveList) main.querySelector(":scope > .fsgap")?.remove();
@@ -6384,7 +6118,6 @@ function renderMain(hasFullSend = fsPucks().length > 0){
   if (ui.page) renderPage(main);
   else if (!shows("hex")) { if (shows("agents")) main.append(agentsStrip()) }  // a view's own window; the hive stays in the main one
   else if (ui.view === "fullsend") renderFullSend(main);  // its own empty state; never the list's narrow fallback
-  else if (ui.view === "tasks") renderTasks(main);  // Chief's task ledger panel; its own empty state too
   else if (!board.length) renderNone(main);  // one empty state for every view
   else if (liveList || ui.view === "list" || main.clientWidth < 560) renderList(main, liveList, board);
   else renderOverview(main, prevCells);
@@ -6406,11 +6139,6 @@ function renderMain(hasFullSend = fsPucks().length > 0){
     let fi = document.getElementById(fid);
     if (!fi && fid === "wp-next") fi = document.getElementById("ci-link") || document.getElementById("wp-goal");
     if (!fi && fsName) fi = fsKeysFor(fsName);
-    if ((!fi || fi.disabled) && clTask) {
-      const tid = cssId(clTask);
-      fi = document.getElementById(`cl-act-${tid}-chat`) || document.getElementById(`cl-row-${tid}`)
-        || main.querySelector("#chief-list .clrow") || document.getElementById("chief-list");
-    }
     if (fi?.disabled && fi.classList.contains("aconn")) fi = fi.parentElement.querySelector(".asid");
     if (fi) { fi.focus({preventScroll: true}); try { fi.setSelectionRange(...fsel) } catch {} }
   });
@@ -8236,35 +7964,9 @@ window.mc = {
     render(); renderDock();
   },
   openPage(name, target){ openPage(name, target) },
-  glance(k){  // the menu bar glance: a count opens the list filtered to it, or Chief's list
-    if (k === "tasks") { ui.page = null; ui.answering = null; ui.out = null; ui.view = "tasks"; localSet("view", "tasks"); render(); return }
+  glance(k){  // the menu bar glance: a count opens the list filtered to it
     if (!LIST_GLANCE[k] && !STATE[k]) return;
     ui.page = null; ui.answering = null; ui.out = null; ui.view = "list"; ui.listOnly = k; render();
-  },
-  chiefTask(r){  // dash.py chief-task close|drop|nudge callback
-    if (!r || typeof r !== "object") return;
-    const wasBusy = !!(r.id && ui.taskBusy[r.id]);
-    if (r.id) delete ui.taskBusy[r.id];
-    if (r.error || r.ok === false) { note("Task action failed", String(r.error || "Couldn't update task"), true); render(); return }
-    if (ui.raw) {
-      const cur = arr(ui.raw.tasks).slice();
-      const idx = cur.findIndex(x => x && x.id === r.id);
-      if (r.op === "drop") {
-        if (idx >= 0) cur.splice(idx, 1);
-      } else if (r.task && typeof r.task === "object") {
-        const prevHost = idx >= 0 ? cur[idx]._runHost : null;
-        const nextTask = {...r.task, ...(r.host || prevHost ? {_runHost: r.host || prevHost} : {})};
-        if (idx >= 0) cur[idx] = nextTask; else cur.unshift(nextTask);
-      }
-      ui.raw.tasks = cur;
-      relift();
-    }
-    if (wasBusy) {
-      const label = r.op === "close" ? "Task closed" : r.op === "drop" ? "Task dropped" : (r.task?.status === "done" ? "Task closed" : "Task checked");
-      const detail = r.op === "nudge" ? (r.summary || r.task?.last_note || "Checked now") : (r.task?.text || r.id || "");
-      note(label, detail);
-    }
-    render();
   },
   goaled(r){ goaled(r) },  // dash.py tree goal's answer to g
   undock(key){ ui.dock = ui.dock.filter(d => d.key !== key); renderDock(); if (ui.snap) renderMain() },  // × on the chat's chip
@@ -8508,14 +8210,14 @@ document.addEventListener("keydown", e => {
   else if (e.key === "Escape" && ui.page && document.activeElement?.closest?.("#main .gldiff, #main .wgoal")) document.activeElement.blur();  // a note or the goal: Esc leaves the field, not the page
   else if (e.key === "Escape" && ui.page) closePage();
   else if (e.key === "Escape" && ui.view === "fullsend" && ui.fsSel && !ui.page) { const n = ui.fsSel; ui.fsSel = null; ui.fsCardWin = null; renderMain(); fsKeysFor(n)?.focus({preventScroll: true}) }  // its row, or its group's header when a fold or the search hides it
-  else if (e.key === "Escape" && ui.drill && ui.view !== "fullsend" && ui.view !== "tasks") drill(null);  // the drill is the Overview's: hidden behind Full send / Chief's list, Esc leaves it be
+  else if (e.key === "Escape" && ui.drill && ui.view !== "fullsend") drill(null);  // the drill is the Overview's: hidden behind Full send, Esc leaves it be
   else if (e.key === "Escape" && navName(document.activeElement)) { lastRinged = ""; document.activeElement.blur(); scheduleDashSave() }  // j/k's ring goes
   else if (e.key === "/" && !ui.page && !ui.stats && !/INPUT|TEXTAREA/.test(document.activeElement.tagName)) { const i = document.getElementById("q"); if (i) { e.preventDefault(); i.focus() } }
 });
 let rt; addEventListener("resize", () => {
   clearTimeout(rt); rt = setTimeout(() => {
     if (document.querySelector("main.fsmode")) fsGripAria();  // Full send reflows in CSS. Replacing a pressed button loses its click.
-    else if (ui.view !== "tasks" || ui.page) renderMain();    // Chief's list reflows in CSS too: never tear down a pressed button on resize.
+    else renderMain();
     footer();
   }, 60);
 });

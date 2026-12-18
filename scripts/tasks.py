@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Chief's private task ledger: what the user hands Chief and what Chief promises.
+"""Chief's internal TODO: what the user hands Chief and what Chief promises.
 
 Stored privately in $GREENLIGHT_HOME/tasks.json (0600, like decisions.jsonl: never in
 diag, bug reports, or commits). Each task is:
@@ -58,8 +58,6 @@ SIMPLE_DONE_WHEN = frozenset({
     "mr_merged", "ci_green", "workspace_removed", "issue_closed", "answer_given", "manual",
 })
 DIAG_OPS = frozenset({"add", "close", "reopen", "drop", "stall", "gone"})
-RECENT_DONE_SECS = 7 * 24 * 3600  # recently done tasks shown in Center's Chief's list
-RECENT_DONE_CAP = 20
 INITIAL_CLOSED_SECS = 24 * 3600   # fresh chat session mentions tasks closed within the last day
 TASKS_CONTEXT_CHARS = 1600        # ~400-token cap on chat.context_note's TASKS block
 
@@ -1388,21 +1386,11 @@ def _remind(task: dict[str, Any], at: tuple[str, int], ping: Any, now: int) -> s
     return f"task {task['id']}: reminded" if _end(task, now, ev, None) else None
 
 
-def _judge(
-    task: dict[str, Any],
-    found: list[dict[str, Any]],
-    missing: list[str],
-    judge: Any,
-    now: int,
-    *,
-    force: bool = False,
-) -> tuple[str | None, bool]:
+def _judge(task: dict[str, Any], found: list[dict[str, Any]], missing: list[str], judge: Any, now: int) -> tuple[str | None, bool]:
     """(evidence, asked) for a `manual` task: one System One yes/no on its linked state, a day after it was made and at most
-    daily after that, only with something to see. force: bypass the daily cooldown (Center's Check now)."""
+    daily after that, only with something to see."""
     w = task.get("watch") or {}
-    if judge is None or not (found or missing):
-        return None, False
-    if not force and now - int(w.get("judged_at") or task.get("ts") or now) < JUDGE_EVERY:
+    if judge is None or not (found or missing) or now - int(w.get("judged_at") or task.get("ts") or now) < JUDGE_EVERY:
         return None, False
     ans = judge(_situation(found, missing), f"Is this task the user handed Chief done? Task: {task['text']}") or {}
     prob = ans.get("prob")
@@ -1546,8 +1534,7 @@ def _save(task: dict[str, Any], w: dict[str, Any], note: str | None, next_check:
 
 
 def _check_due(task: dict[str, Any], found: list[dict[str, Any]], missing: list[str], rows: list[dict[str, Any]],
-               w: dict[str, Any], note: str | None, *, full: bool, hooks: dict[str, Any], now: int,
-               force: bool = False) -> str | None:
+               w: dict[str, Any], note: str | None, *, full: bool, hooks: dict[str, Any], now: int) -> str | None:
     """The full check of a task whose next_check has passed: forge, System One, then a stall or gone ask."""
     if at := done_when_time(str(task.get("done_when") or "")):
         reminded = _remind(task, at, hooks.get("ping"), now)
@@ -1557,7 +1544,7 @@ def _check_due(task: dict[str, Any], found: list[dict[str, Any]], missing: list[
     watched = task | {"watch": w}
     ev = forge_evidence(watched, found, rows, hooks["forge"]) if hooks.get("forge") is not None else None
     if ev is None and task.get("done_when") == "manual":
-        ev, judged = _judge(watched, found, missing, hooks.get("judge"), now, force=force)
+        ev, judged = _judge(watched, found, missing, hooks.get("judge"), now)
         if judged:
             w["judged_at"] = now
     if ev:
@@ -1568,8 +1555,7 @@ def _check_due(task: dict[str, Any], found: list[dict[str, Any]], missing: list[
 
 
 def _check_task(task: dict[str, Any], rows: list[dict[str, Any]], *, full: bool, hooks: dict[str, Any],
-                now: int, decisions_recs: list[dict[str, Any]] | None,
-                force: bool = False) -> str | None:
+                now: int, decisions_recs: list[dict[str, Any]] | None) -> str | None:
     found, missing = linked_rows(task, rows)
     w, note = _progress(task, found, rows, now)
     if ev := row_evidence(task | {"watch": w}, found, missing, full=full, decisions_recs=decisions_recs, rows=rows):
@@ -1577,11 +1563,11 @@ def _check_task(task: dict[str, Any], rows: list[dict[str, Any]], *, full: bool,
     if ev := untimed_merge_evidence(task | {"watch": w}, found, hooks.get("forge")):
         return _end(task | {"watch": w}, now, ev, hooks.get("resolve"))
     nc = task.get("next_check")
-    if not force and isinstance(nc, int | float) and nc > now:  # movement is seen every tick, not only at the hourly check
+    if isinstance(nc, int | float) and nc > now:  # movement is seen every tick, not only at the hourly check
         if w != (task.get("watch") or {}):
             _save(task, w, note, None, now)
         return f"task {task['id']}: {note}" if note else None
-    line = _check_due(task, found, missing, rows, w, note, full=full, hooks=hooks, now=now, force=force)
+    line = _check_due(task, found, missing, rows, w, note, full=full, hooks=hooks, now=now)
     return line or (f"task {task['id']}: {note}" if note else None)
 
 
@@ -1635,7 +1621,7 @@ def check(
     return out
 
 
-# ---- Surfaces (#646): Center's Chief's list, Glance counts, chat.context_note TASKS block, and nudge ----------------
+# ---- Chat context: chat.context_note TASKS block for Chief's internal TODO ----------------
 
 
 def _safe_int(value: Any) -> int | None:
@@ -1739,116 +1725,6 @@ def _active_sort_key(task: dict[str, Any], now: int) -> tuple[Any, ...]:
     )
 
 
-def snapshot_item(task: dict[str, Any], now: int | float | None = None) -> dict[str, Any]:
-    """Compact UI snapshot record for one task (Center's Chief's list and the menu bar Glance)."""
-    ts_now = int(time.time() if now is None else now)
-    links = _links(task)
-    raw_w = task.get("watch")
-    w: dict[str, Any] = raw_w if isinstance(raw_w, dict) else {}
-    note_ts, note_text = last_note(task)
-    ws_list = [str(x).strip() for x in (links.get("workspaces") or ()) if isinstance(x, str) and x.strip()]
-    return {
-        "id": str(task.get("id") or ""),
-        "ts": _safe_int(task.get("ts")),
-        "source": str(task.get("source") or "chat"),
-        "text": str(task.get("text") or ""),
-        "status": str(task.get("status") or "open"),
-        "stalled": is_stalled(task, ts_now),
-        "done_when": str(task.get("done_when") or "manual"),
-        "due": task.get("due") if isinstance(task.get("due"), str) else None,
-        "due_ts": due_epoch(task),
-        "next_check": _safe_int(task.get("next_check")),
-        "closed_at": closed_at(task),
-        "moved_at": _safe_int(w.get("moved_at")) or _safe_int(task.get("ts")),
-        "stalled_at": _safe_int(w.get("stalled_at")),
-        "gone_at": _safe_int(w.get("gone_at")),
-        "evidence": task.get("evidence") if isinstance(task.get("evidence"), str) else None,
-        "links": {
-            "workspaces": ws_list,
-            "mr": links.get("mr") if isinstance(links.get("mr"), str) else None,
-            "issue": links.get("issue") if isinstance(links.get("issue"), str) else None,
-            "chat": links.get("chat") if isinstance(links.get("chat"), str) else None,
-        },
-        "last_note": note_text,
-        "last_note_ts": note_ts,
-    }
-
-
-def snapshot_items(now: int | float | None = None) -> list[dict[str, Any]]:
-    """Active tasks (stalled first, then due soon) plus recently done tasks for Center and the Glance."""
-    ts_now = int(time.time() if now is None else now)
-    recs = load()
-    active = sorted((t for t in recs if t.get("status") in ACTIVE_STATUSES), key=lambda t: _active_sort_key(t, ts_now))
-    done_pairs: list[tuple[int, dict[str, Any]]] = []
-    for t in recs:
-        if t.get("status") != "done":
-            continue
-        ca = closed_at(t)
-        if ca is not None and ts_now - ca <= RECENT_DONE_SECS:
-            done_pairs.append((ca, t))
-    done_pairs.sort(key=lambda pair: pair[0], reverse=True)
-    return [snapshot_item(t, ts_now) for t in (*active, *(t for _, t in done_pairs[:RECENT_DONE_CAP]))]
-
-
-def _record_checked_now(cur: dict[str, Any], ts: int, next_check: int | None) -> dict[str, Any]:
-    """Append 'checked now' inside _book() only if the task wasn't concurrently closed, dropped, or edited."""
-    with _book() as recs:
-        task = recs[_find_index(recs, cur["id"])]
-        if task.get("status") not in ACTIVE_STATUSES:
-            return dict(task)
-        if task.get("history") == cur.get("history") and task.get("status") == cur.get("status"):
-            if next_check is not None and task.get("next_check") == cur.get("next_check"):
-                task["next_check"] = next_check
-            task.setdefault("history", []).append({"ts": ts, "note": "checked now"})
-        return dict(task)
-
-
-def nudge(
-    task_id: str,
-    rows: list[dict[str, Any]] | None,
-    *,
-    ping: Any = None,
-    forge: Any = None,
-    judge: Any = None,
-    resolve: Any = None,
-    now: int | float | None = None,
-) -> tuple[dict[str, Any], str]:
-    """Run an immediate watch check on one active task (from Center's Nudge / Check now button).
-    Pass rows=None when no scan is available so missing scans never clear stalls or mark workspaces gone."""
-    ts = int(time.time() if now is None else now)
-    with _book() as recs:
-        task = recs[_find_index(recs, task_id)]
-        if task.get("status") not in ACTIVE_STATUSES:
-            raise ValueError(f"task {task['id']} is {task.get('status')}, not active")
-        cur = json.loads(json.dumps(task))
-    dw_time: tuple[str, int] | None = None
-    with contextlib.suppress(ValueError):
-        dw_time = done_when_time(str(cur.get("done_when") or ""))
-    hooks = {"ping": ping, "forge": forge, "judge": judge, "resolve": resolve}
-    line: str | None = None
-    if rows is None:
-        if dw_time is not None:
-            line = _remind(cur, dw_time, ping, ts)
-        elif forge is not None and (ev := forge_evidence(cur, [], [], forge)):
-            line = _end(cur, ts, ev, resolve)
-    else:
-        decisions_recs = None
-        if cur.get("done_when") == "answer_given":
-            import decisions  # noqa: PLC0415
-            decisions_recs = decisions.load()
-        line = _check_task(
-            cur, rows, full=True, hooks=hooks, now=ts, decisions_recs=decisions_recs, force=True,
-        )
-    next_nc = dw_time[1] if dw_time is not None and dw_time[1] > ts else (ts + RECHECK)
-    if line:
-        updated = show(cur["id"])
-        return updated, line
-    updated = _record_checked_now(cur, ts, next_nc)
-    st = updated.get("status")
-    summary = f"task {cur['id']}: already {st}" if st not in ACTIVE_STATUSES else f"task {cur['id']}: checked (still {st})"
-    return updated, summary
-
-
 def _ctx_open_line(task: dict[str, Any], now: int) -> str:
     tag = "STALLED" if is_stalled(task, now) else str(task.get("status") or "open")
     title = _clip(str(task.get("text") or ""), 80)
@@ -1931,7 +1807,7 @@ def format_context_with_pending(
     closed_pairs.sort(key=lambda pair: pair[0], reverse=True)
     if not active and not closed_pairs:
         return "", {}, False
-    header = "TASKS (Chief's open tasks and recent closures; mention closures unprompted, e.g. \"Done: <title> <evidence>\"):\n"
+    header = "TASKS (Chief's internal TODO — open items and recent closures; mention closures unprompted, e.g. \"Done: <title> <evidence>\"):\n"
     closed_hdr = "Closed since last turn:\n"
     avail = max(0, cap - len(header) - 1)  # trailing extra newline for block separation
     if avail < 24:
@@ -2023,7 +1899,7 @@ def _format_detail(task: dict[str, Any]) -> str:
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="tasks.py", description="Chief's private task ledger.")
+    p = argparse.ArgumentParser(prog="tasks.py", description="Chief's internal TODO.")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     p_add = sub.add_parser("add", help="Add a task")
