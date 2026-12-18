@@ -2980,10 +2980,19 @@ def phase_cards(rows):
             for name in {t.get("workspace") for t in targets if t.get("workspace")}:
                 by_name.setdefault(name, []).append(rec)
     cards, moved = {}, []
-    for r in keyed(rows):
+    krows = keyed(rows)
+    pre_touch: dict[str, list[str]] = {}
+    touch_paths = [r["path"] for r in krows if isinstance(r.get("path"), str) and r["path"]]
+    if len(touch_paths) > 1:
+        from concurrent.futures import ThreadPoolExecutor  # noqa: PLC0415
+        with ThreadPoolExecutor(max_workers=min(6, len(touch_paths))) as pool:
+            futs = {p: pool.submit(ws_state.touched, p) for p in set(touch_paths)}
+            pre_touch = {p: f.result() for p, f in futs.items()}
+    for r in krows:
         try:
             candidates = by_id.get(r["id"], []) + by_name.get(r["name"], [])
-            c, t = ws_state.observe(r, contract(r), candidates)
+            pt = pre_touch.get(r.get("path", "")) if pre_touch else None
+            c, t = ws_state.observe(r, contract(r), candidates, _precomputed_touch=pt)
             if (m := joining.get(fullsend.norm(r.get("path")))) and not r.get("_stale_forge") and not r.get("_mr_inconclusive"):
                 if fullsend.finish_join(r, m):
                     c = ws_state.load(r["card"])

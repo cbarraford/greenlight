@@ -2597,12 +2597,12 @@ function render(opts = {}){
   tabs.forEach(x => x.r.classList.toggle("multi", paneOf(x).length > 1));
   const sideOpen = !document.body.classList.contains("noside");
   if (sideOpen && opts.side !== false) renderSide();
-  if (sideOpen && opts.foot !== false) foot();
   save(); badgeSync();
   const bar = $("tabs"), prevTabs = new Map();
   for (const c of bar.children) if (c.dataset?.k) prevTabs.set(c.dataset.k, c);
   const addBtn = $("newtab") || Object.assign(iconBtn("", I.plus(16), "New tab  ⌘T", () => newTab(), "New tab"), {id: "newtab"});
   syncChildren(bar, [...setTabs(cur).map((x, i) => buildTab(x, i, prevTabs.get("tab" + x.key))), addBtn]);
+  if (sideOpen && opts.foot !== false) foot();
   if (cur !== lastScrollTab) { lastScrollTab = cur; const on = bar.querySelector(".tab.on"); if (on) on.scrollIntoView({block: "nearest", inline: "nearest"}) }  // the active tab stays in view on switch without yanking mid-hover
 }
 function menu(e, tab, side = false){
@@ -5902,6 +5902,7 @@ function terminalControl(p, code){
     p.reply(`\x1b]11;rgb:${rgb}\x1b\\`);
   }
 }
+const STREAM_DEC = new TextDecoder();
 function writeStream(p, bytes){
   // Write the raw bytes untouched. Split only at link boundaries and queries,
   // where we need the exact cursor or a reply in order with the core's DSR.
@@ -5942,7 +5943,7 @@ function writeStream(p, bytes){
     }
     if ((c.type === "[" && "ctJl".includes(String.fromCharCode(n))) ||
         c.type === "]" && !c.ignore && c.data.length <= 4096) {
-      const code = c.type + new TextDecoder().decode(new Uint8Array(c.data));
+      const code = c.type + STREAM_DEC.decode(new Uint8Array(c.data));
       if (code.startsWith("]8;") || code === "]11;?" || /^\[(?:>?0?c|18t|[23]J|\?1049l)$/.test(code)) {
         writeOutput(p, bytes.subarray(start, i + 1)); start = i + 1;
         terminalControl(p, code);

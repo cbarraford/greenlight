@@ -2714,8 +2714,13 @@ function topBar(fsAll){
         : h("span", {class:"sl"}, v === "overview" ? "Overview" : "List"));
       segBtns.set(v, b); return b;
     }));
+    let qT = 0;
     const qInp = h("input", {class:"search", id:"q", type:"search", placeholder:"Search", "aria-label":"Search workspaces",
-      oninput: e => { ui.q = e.target.value; renderMain(); renderPark(true) }, onkeydown: searchKey});
+      oninput: e => {
+        ui.q = e.target.value;
+        clearTimeout(qT);
+        qT = setTimeout(() => { renderMain(); renderPark(true) }, ui.q ? 50 : 0);
+      }, onkeydown: searchKey});
     const qWrap = h("span", {class:"qwrap"}, icon("search"), qInp);
     const tailEl = h("span", {class:"bartail", style:"display:contents"});
     bar.append(titleEl, segEl, qWrap, tailEl);
@@ -3177,14 +3182,16 @@ function renderOverview(main, prevCells){
     }).filter(Boolean);
     for (const m of measured) {
       let i = m.i;
+      // Estimate "+N more" button width (~72px) from already-measured chip positions to avoid iterative DOM reflows.
+      const estW = 76;
+      while (i > 0 && m.lefts[i - 1] + m.widths[i - 1] + estW > m.rowRight) i--;
       const more = h("button", {class:"chip more", "aria-expanded":"false", onclick: () => { ui.shelfAll = true; render() }}, `+${m.kids.length - i} more`);
       m.row.insertBefore(more, m.kids[i]);
-      if (more.offsetTop > m.y) {
+      if (more.offsetTop > m.y && i > 0) {
         const mw = more.offsetWidth + 6;
         while (i > 0 && m.lefts[i - 1] + m.widths[i - 1] + mw > m.rowRight) i--;
         more.textContent = `+${m.kids.length - i} more`;
         m.row.insertBefore(more, m.kids[i]);
-        while (more.offsetTop > m.y && i-- > 0) { more.textContent = `+${m.kids.length - i} more`; m.row.insertBefore(more, m.kids[i]) }
       }
     }
   }

@@ -1191,7 +1191,16 @@ def _load_outcome_context(recs, min_t0, now):
     # strictly too: evidence that couldn't be read would be scored as none, for good
     logs = [e for e in _read_strict(STATE / "log.jsonl") if _in_window(e.get("ts"), min_t0, now)]
     base = STATE / "diag" / "events.jsonl"
-    events = [e for f in [base, *(Path(f"{base}.{i}") for i in range(1, diag.KEEP + 1))] for e in _read_strict(f)
+    ev_files = [base]
+    for i in range(1, diag.KEEP + 1):
+        rot = Path(f"{base}.{i}")
+        try:
+            if rot.stat().st_mtime < min_t0:
+                continue
+        except OSError:
+            continue
+        ev_files.append(rot)
+    events = [e for f in ev_files for e in _read_strict(f)
               if e.get("kind") == "step_move" and _in_window(e.get("ts"), min_t0, now)]
     return {"autonomy_by_rec": auto_by_rec, "autonomy_keys": keys, "last_ts": _ts_secs(last.get("ts")) if last else None,
             "last_rows": last["rows"] if last else None, "logs": _index(logs, "name", "ws", "path"),

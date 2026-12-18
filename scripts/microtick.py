@@ -514,7 +514,7 @@ def _agent_states() -> dict[str, set[str]] | None:
     """{workspace path: its agents' states} from the ADE (every harness), or None when the ADE can't say."""
     try:
         import greenlight  # noqa: PLC0415
-        ps = greenlight.orca("worktree", "ps", "--limit", "10000")["worktrees"]
+        ps = greenlight.orca("worktree", "ps", "--limit", "10000", "--display")["worktrees"]
         ps = ps.values() if isinstance(ps, dict) else ps
         return {w["path"]: {str(a.get("state")) for a in w.get("agents") or []} for w in ps if w.get("path")}
     except Exception as e:  # noqa: BLE001 - the CI half still runs; the scheduled tick still comes

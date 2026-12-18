@@ -5834,12 +5834,27 @@ def _ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, q=None, 
 FLAP = 24 * 3600
 
 
+_OUTBOX_CACHE: tuple[str, tuple[int, int, int, int], list[dict]] | None = None
+
+
 def outbox_events():
+    global _OUTBOX_CACHE
     f = STATE / "outbox.jsonl"
+    try:
+        st = f.stat()
+    except FileNotFoundError:
+        _OUTBOX_CACHE = None
+        return []
+    key = (st.st_ino, st.st_mtime_ns, st.st_size, st.st_ctime_ns)
+    if _OUTBOX_CACHE is not None and _OUTBOX_CACHE[0] == str(f) and _OUTBOX_CACHE[1] == key:
+        return [dict(e) for e in _OUTBOX_CACHE[2]]
     events = []
-    for line in f.read_text(errors="replace").splitlines() if f.exists() else []:
+    for line in f.read_text(errors="replace").splitlines():
         with contextlib.suppress(ValueError):
-            events.append(json.loads(line))
+            obj = json.loads(line)
+            if isinstance(obj, dict):
+                events.append(obj)
+    _OUTBOX_CACHE = (str(f), key, [dict(e) for e in events])
     return events
 
 

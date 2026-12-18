@@ -1159,6 +1159,12 @@ def answered(recs, row, since=0, allow_untagged=True):
 
 
 def decision_records():
+    try:
+        import decisions as _decisions  # noqa: PLC0415
+        if _decisions.STATE == STATE:
+            return _decisions.load()
+    except Exception:  # noqa: BLE001
+        pass
     f = STATE / "decisions.jsonl"
     try:
         lines = f.read_text().splitlines()
