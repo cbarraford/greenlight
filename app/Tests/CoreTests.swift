@@ -87,6 +87,37 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
     let saveSecond = s1q.finished(), saveLast = s1q.finished()
     check("System One: rapid Settings saves run in selection order, then refresh",
           saveFirst == "provider" && saveEarly == nil && saveSecond == "fallback" && saveLast == nil && s1q.empty && !s1q.busy)
+    // DashStreamState.patchFullSend + FullSendConfQueue (#743)
+    var fsStream = DashStreamState()
+    fsStream.patchFullSend(["min_confidence": 0.0])  // no-op when lastSnap == nil
+    check("DashStreamState.patchFullSend: nil lastSnap stays nil", fsStream.lastSnap == nil)
+    _ = fsStream.apply(["kind": "full", "seq": 1, "rev": "s:1", "ts": 100, "pucks": [], "full_send": ["model": "claude-opus-5-5", "effort": "high", "min_confidence": 0.75]])
+    fsStream.patchFullSend(["min_confidence": 0.0, "zone": "yolo", "yolo": true])
+    let patchedFS = fsStream.lastSnap?["full_send"] as? [String: Any]
+    check("DashStreamState.patchFullSend: merges confidence fields without dropping model/effort",
+          patchedFS?["model"] as? String == "claude-opus-5-5" && patchedFS?["effort"] as? String == "high"
+          && (patchedFS?["min_confidence"] as? Double) == 0.0 && patchedFS?["zone"] as? String == "yolo"
+          && (patchedFS?["yolo"] as? Bool) == true)
+    _ = fsStream.apply(["kind": "heartbeat", "seq": 2, "ts": 105])
+    let afterHbFS = fsStream.lastSnap?["full_send"] as? [String: Any]
+    check("DashStreamState.patchFullSend: patched fields survive subsequent heartbeat",
+          (afterHbFS?["min_confidence"] as? Double) == 0.0 && afterHbFS?["zone"] as? String == "yolo")
+    var fsq = FullSendConfQueue()
+    let fs1 = fsq.enqueue(valStr: "0.5000", seq: 1, originID: "winA")
+    let fs2 = fsq.enqueue(valStr: "0.0000", seq: 1, originID: "winB")
+    check("FullSendConfQueue: rapid multi-window saves serialize and coalesce",
+          fs1?.gen == 1 && fs2 == nil && fsq.saving && fsq.latestGen == 2 && fsq.hadSuperseded)
+    let c1 = fsq.finish(gen: 1, valStr: "0.5000", ok: true, parsed: ["ok": true, "min_confidence": 0.5, "zone": "bold", "yolo": false])
+    check("FullSendConfQueue: superseded success still patches snapshots and mirrors local, then advances to queued item",
+          c1.shouldPatchSnapshots && c1.localMirrorVal == "0.5000" && !c1.broadcastSuccess && c1.next?.gen == 2 && c1.next?.originID == "winB")
+    let c2 = fsq.finish(gen: 2, valStr: "0.0000", ok: false, parsed: ["ok": false, "error": "ssh timeout"])
+    check("FullSendConfQueue: failed queued save notifies error with prior confirmed fallback and unlocks superseded windows",
+          !c2.shouldPatchSnapshots && c2.notifyError && c2.notifySupersededRollback
+          && (c2.fallbackBroadcast?["min_confidence"] as? Double) == 0.5 && c2.next == nil && !fsq.saving)
+    let mQueued = fsq.enqueueLocalMirror("0.9000")
+    let mNext = fsq.finishLocalMirror(), mDone = fsq.finishLocalMirror()
+    check("FullSendConfQueue: local mirror writes serialize without overlapping",
+          mQueued == nil && mNext == "0.9000" && mDone == nil && !fsq.localSaving)
     check("an inherited GREENLIGHT_HOME under this Mac's home goes to a host as its own $HOME, not this Mac's; other paths stay",
           shellPath(homeRelative(NSHomeDirectory() + "/.greenlight")) == "\"$HOME\"/'.greenlight'"
           && homeRelative("~/.greenlight") == "~/.greenlight" && homeRelative("/srv/gl") == "/srv/gl")

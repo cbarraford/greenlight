@@ -327,12 +327,10 @@ extension App {
                 return
             }
             let valStr = String(format: "%.4f", num.doubleValue)
-            fsConfLatestGen += 1
-            if fsConfSaving {
-                fsConfQueued = (valStr: valStr, seq: seq, from: from)
-            } else {
-                fsConfSaving = true
-                runFullSendConfSave(valStr: valStr, seq: seq, gen: fsConfLatestGen, from: from)
+            let originID = String(UInt(bitPattern: ObjectIdentifier(from)))
+            fsConfWebs[originID] = from
+            if let item = fsConfQueue.enqueue(valStr: valStr, seq: seq, originID: originID) {
+                runFullSendConfSave(item)
             }
         }
         if cmd == "fullsend", let op = b["op"] as? String, ["on", "off"].contains(op), let name = b["name"] as? String {
@@ -515,36 +513,66 @@ extension App {
         dashSnapJSON = nil
     }
 
-    private func runFullSendConfSave(valStr: String, seq: Int?, gen: Int, from: WKWebView) {
+    private func runLocalFullSendConfMirror(_ valStr: String) {
+        let args = " --min-confidence \(shellQuote(valStr))"
+        ssh("\(pyCmd(on: "local"))/dash.py fullsend config\(args)", on: "local", onExit: { [weak self] _ in
+            guard let self else { return }
+            if let nextVal = self.fsConfQueue.finishLocalMirror() {
+                self.runLocalFullSendConfMirror(nextVal)
+            }
+        })
+    }
+
+    private func runFullSendConfSave(_ item: FullSendConfSave) {
         let h = host
         let remote = !isLocalHost(h)
         var out = ""
-        greenlight.log(.greenlight, "Full send", .action, "confidence \(valStr)")
-        let args = " --min-confidence \(shellQuote(valStr))"
-        ssh("\(pyCmd(on: h))/dash.py fullsend config\(args)", on: h, onLine: { out += $0 }, onExit: { [weak self, weak from] code in
+        greenlight.log(.greenlight, "Full send", .action, "confidence \(item.valStr)")
+        let args = " --min-confidence \(shellQuote(item.valStr))"
+        ssh("\(pyCmd(on: h))/dash.py fullsend config\(args)", on: h, onLine: { out += $0 }, onExit: { [weak self] code in
             guard let self else { return }
-            let next = self.fsConfQueued
-            self.fsConfQueued = nil
             let parsed = (out.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] })
                 ?? ["ok": false, "error": noAnswer(h, code)]
             let ok = (parsed["ok"] as? Bool) == true && parsed["error"] == nil
-            if ok && gen == self.fsConfLatestGen {
-                if remote { ssh("\(pyCmd(on: "local"))/dash.py fullsend config\(args)", on: "local") }
+            let res = self.fsConfQueue.finish(gen: item.gen, valStr: item.valStr, ok: ok, parsed: parsed)
+            let from = self.fsConfWebs[item.originID]
+            if res.shouldPatchSnapshots {
                 self.patchFullSendSnapshots(parsed)
-                var originObj = parsed
-                if let seq { originObj["seq"] = seq }
-                for w in self.webs where self.readyDash.contains(ObjectIdentifier(w)) {
-                    w.callJS("window.mc && mc.fullsendConf", [w === from ? originObj : parsed])
+                if remote, let mirrorVal = res.localMirrorVal {
+                    self.runLocalFullSendConfMirror(mirrorVal)
                 }
-            } else if !ok && gen == self.fsConfLatestGen, let from {
-                var errObj = parsed
-                if let seq { errObj["seq"] = seq }
-                from.callJS("window.mc && mc.fullsendConf", [errObj])
             }
-            if let next {
-                self.runFullSendConfSave(valStr: next.valStr, seq: next.seq, gen: self.fsConfLatestGen, from: next.from)
+            if res.broadcastSuccess {
+                var peerObj = parsed; peerObj["gen"] = item.gen
+                var originObj = peerObj
+                if let seq = item.seq { originObj["seq"] = seq }
+                for w in self.webs where self.readyDash.contains(ObjectIdentifier(w)) {
+                    w.callJS("window.mc && mc.fullsendConf", [w === from ? originObj : peerObj])
+                }
+            } else if res.notifyError {
+                if let fb = res.fallbackBroadcast {
+                    var syncObj = fb; syncObj["gen"] = item.gen
+                    for w in self.webs where self.readyDash.contains(ObjectIdentifier(w)) {
+                        w.callJS("window.mc && mc.fullsendConf", [syncObj])
+                    }
+                } else if res.notifySupersededRollback {
+                    let cur = (self.dashSnapObj?["full_send"] as? [String: Any])
+                        ?? (self.serverSnapObj?["full_send"] as? [String: Any]) ?? [:]
+                    var syncObj = cur; syncObj["ok"] = true; syncObj["gen"] = item.gen
+                    for w in self.webs where self.readyDash.contains(ObjectIdentifier(w)) && w !== from {
+                        w.callJS("window.mc && mc.fullsendConf", [syncObj])
+                    }
+                }
+                if let from, self.readyDash.contains(ObjectIdentifier(from)) {
+                    var errObj = parsed; errObj["gen"] = item.gen
+                    if let seq = item.seq { errObj["seq"] = seq }
+                    from.callJS("window.mc && mc.fullsendConf", [errObj])
+                }
+            }
+            if let next = res.next {
+                self.runFullSendConfSave(next)
             } else {
-                self.fsConfSaving = false
+                self.fsConfWebs.removeAll()
             }
         })
     }

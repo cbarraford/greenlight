@@ -309,27 +309,26 @@ def _dial_bar():
     return SURE
 
 
-def bar(row, kind, answer):
+def bar(row, kind, answer, *, local=None):
     """How sure the writer must be before `answer` (an answer id) is given for you: the first matching autonomy.json `written_bar`
     entry's min for an answer that sends an agent (infinity for a min of 1.0: never), else the Full send confidence dial's bar
-    (SURE at default 0.75). Non-acting answers (caller options like o0) and diverged branches never drop below SURE. kind: resolved and slugged."""
+    (SURE at default 0.75). Non-acting answers (caller options like o0) and diverged/dirty/rebase/merging worktrees never drop below SURE."""
     import autonomy  # noqa: PLC0415
     import fullsend  # noqa: PLC0415
+    dial = _dial_bar()
     if answer not in ACTING:
-        return SURE
-    local = ""
-    with contextlib.suppress(Exception):
-        local = fullsend.relation(row)
-    if local in LOCAL_HOLD_STATES:
-        return SURE
+        return max(SURE, dial)
     try:
         entries = autonomy.settings().get("written_bar")
     except AttributeError:  # a hand-edited autonomy.json that isn't an object: no bar of its own
-        return _dial_bar()
+        entries = None
     hit = next((e for e in entries if _bar_entry(e, row.get("project"), kind, answer)), None) if isinstance(entries, list) else None
-    if not hit:
-        return _dial_bar()
-    return float(hit["min"]) if hit["min"] < 1 else float("inf")  # 1.0: ask me always, even a writer that says it's certain
+    base = (float(hit["min"]) if hit["min"] < 1 else float("inf")) if hit else dial
+    if local is None:
+        local = ""
+        with contextlib.suppress(Exception):
+            local = fullsend.relation(row)
+    return max(SURE, base) if local in LOCAL_HOLD_STATES else base
 
 
 def _alt_agent(row, card):
@@ -494,7 +493,7 @@ def compose(text, key, ws, kind, ask, auto_ok=False, *, never_auto=False):
         local = fullsend.relation(row)
     local_blocked = local in ("dirty", "rebase", "merging")
     if (first and led and not looped and not local_blocked and kind_r not in NEVER_AUTO and kind_r not in DIAL_GUARD_KINDS
-            and q["confidence"] >= bar(row, kind_r, first["id"]) and not overrides(first, raw) and not risky_say(first.get("say"))):
+            and q["confidence"] >= bar(row, kind_r, first["id"], local=local) and not overrides(first, raw) and not risky_say(first.get("say"))):
         mine = first["id"] in ACTING or first["id"] == "o0" and kind in TICK_KINDS and (auto_ok or not ask)
         if mine and not _acted_before(row, decisions.load()):
             auto = 0

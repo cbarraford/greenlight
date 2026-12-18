@@ -7839,41 +7839,75 @@ test("full send confidence dial: detents, slider keyboard control, YOLO indicato
   await page.evaluate(s => mc.update(s), fsSnap({ts: 7, full_send: {model: "claude-opus-5-5", effort: "high", label: "Opus 5.5 · high", min_confidence: 0.001, zone: "bold", yolo: false}}));
   assert.equal(await page.getAttribute("#fs-dial", "data-zone"), "bold");
   assert.equal(await page.textContent("#fs-conf-badge"), "<1%");
+  assert.match(await page.textContent("#fs-conf-desc"), /Proceeds above 0%/);
 
-  // Out-of-order seq replies, in-flight stream frame hold, and peer broadcast (no seq)
+  // Out-of-order seq replies, heartbeat non-clear, in-flight stream frame hold, multi-window superseding, and TTL expiry
   await page.evaluate(s => mc.update(s), fsSnap({ts: 8, full_send: {model: "claude-opus-5-5", effort: "high", label: "Opus 5.5 · high", min_confidence: 0.75, zone: "balanced", yolo: false}}));
   await page.click("#fs-conf-z-bold");
   await page.click("#fs-conf-z-yolo");
   sent = await posts(page, "fullsend");
   const [seqBold, seqYolo] = sent.slice(-2).map(m => m.seq);
-  // Newer YOLO reply arrives first, then stale pre-save snapshot arrives, then stale seqBold arrives: dial stays YOLO!
-  await page.evaluate(seq => mc.fullsendConf({ok: true, min_confidence: 0, zone: "yolo", yolo: true, seq}), seqYolo);
+  // Newer YOLO reply arrives first, then a heartbeat, then a stale pre-save snapshot, then stale seqBold: dial stays YOLO!
+  await page.evaluate(seq => mc.fullsendConf({ok: true, min_confidence: 0, zone: "yolo", yolo: true, seq, gen: 2}), seqYolo);
+  await page.evaluate(() => mc.heartbeat({ts: 9}));
   await page.evaluate(s => mc.update(s), fsSnap({ts: 9, full_send: {model: "claude-opus-5-5", effort: "high", label: "Opus 5.5 · high", min_confidence: 0.75, zone: "balanced", yolo: false}}));
-  assert.equal(await page.getAttribute("#fs-dial", "data-zone"), "yolo", "in-flight pre-save snapshot snapped dial back");
-  await page.evaluate(seq => mc.fullsendConf({ok: true, min_confidence: 0.5, zone: "bold", yolo: false, seq}), seqBold);
+  assert.equal(await page.getAttribute("#fs-dial", "data-zone"), "yolo", "heartbeat + in-flight pre-save snapshot snapped dial back");
+  await page.evaluate(seq => mc.fullsendConf({ok: true, min_confidence: 0.5, zone: "bold", yolo: false, seq, gen: 1}), seqBold);
   assert.equal(await page.getAttribute("#fs-dial", "data-zone"), "yolo", "stale out-of-order seq overwrote newer YOLO");
-  // Peer broadcast (no seq) from another window updates cleanly
-  await page.evaluate(() => mc.fullsendConf({ok: true, min_confidence: 0.9, zone: "cautious", yolo: false}));
-  assert.equal(await page.getAttribute("#fs-dial", "data-zone"), "cautious");
-  // Catch-up snapshot clears saved pending hold
-  await page.evaluate(s => mc.update(s), fsSnap({ts: 10, full_send: {model: "claude-opus-5-5", effort: "high", label: "Opus 5.5 · high", min_confidence: 0.9, zone: "cautious", yolo: false}}));
+  // Multi-window superseding: local unacked click (saved: false) is cleanly unlocked by authoritative peer broadcast (higher gen, no seq)
+  await page.click("#fs-conf-z-bold");
+  await page.evaluate(() => mc.fullsendConf({ok: true, min_confidence: 0.9, zone: "cautious", yolo: false, gen: 3}));
+  assert.equal(await page.getAttribute("#fs-dial", "data-zone"), "cautious", "peer broadcast failed to unlock superseded window");
+  // Bounded TTL: an external CLI edit arriving after the 15s grace window clears saved pending hold
+  await page.evaluate(() => { ui.fsConfPending.at = Date.now() - 20000 });
+  await page.evaluate(s => mc.update(s), fsSnap({ts: 10, full_send: {model: "claude-opus-5-5", effort: "high", label: "Opus 5.5 · high", min_confidence: 0.65, zone: "balanced", yolo: false}}));
+  assert.equal(await page.getAttribute("#fs-dial", "data-zone"), "balanced");
+  assert.equal(await page.textContent("#fs-conf-badge"), "65%", "external CLI edit did not clear expired pending hold");
 
-  // Drag-and-return (input without change) and mid-drag snapshot rebuild never leave ui.fsConfDrag stuck
-  await page.evaluate(() => {
-    const r = document.getElementById("fs-conf-dial");
-    r.value = "3"; r.dispatchEvent(new Event("input", {bubbles: true}));
-    r.value = "0"; r.dispatchEvent(new Event("input", {bubbles: true}));
-    r.dispatchEvent(new Event("pointerup", {bubbles: true}));
-  });
+  // Real pointer drag-and-return on custom 0.65 posts 0 saves and preserves 65%
+  const beforeDragN = (await posts(page, "fullsend")).length;
+  const rBox = await page.locator("#fs-conf-dial").boundingBox();
+  const yMid = rBox.y + rBox.height / 2;
+  const xBal = rBox.x + rBox.width * (1 / 3), xYolo = rBox.x + rBox.width - 2;
+  await page.mouse.move(xBal, yMid);
+  await page.mouse.down();
+  await page.mouse.move(xYolo, yMid, {steps: 4});
+  await page.mouse.move(xBal, yMid, {steps: 4});
+  await page.mouse.up();
+  await page.waitForTimeout(30);
+  assert.equal((await posts(page, "fullsend")).length, beforeDragN, "drag-and-return on custom 0.65 unexpectedly saved");
+  assert.equal(await page.textContent("#fs-conf-badge"), "65%", "drag-and-return clobbered custom 65%");
   assert.equal(await page.evaluate(() => ui.fsConfDrag), null, "drag-and-return left ui.fsConfDrag stuck");
+
+  // Real pointer drag from Balanced to YOLO commits ONCE (no pointerup+change double-post)
+  await page.mouse.move(xBal, yMid);
+  await page.mouse.down();
+  await page.mouse.move(xYolo, yMid, {steps: 5});
+  await page.mouse.up();
+  await page.waitForTimeout(30);
+  const afterDrag = await posts(page, "fullsend");
+  assert.equal(afterDrag.length, beforeDragN + 1, "real pointer drag double-posted save RPC");
+  assert.equal(afterDrag.at(-1).value, 0);
+  await page.evaluate(seq => mc.fullsendConf({ok: true, min_confidence: 0, zone: "yolo", yolo: true, seq, gen: 4}), afterDrag.at(-1).seq);
+  await page.evaluate(s => mc.update(s), fsSnap({ts: 11, full_send: {model: "claude-opus-5-5", effort: "high", label: "Opus 5.5 · high", min_confidence: 0, zone: "yolo", yolo: true}}));
+
+  // Cancelled drag (pointercancel) reverts without saving; mid-drag DOM rebuild clears ui.fsConfDrag
+  const beforeCancelN = (await posts(page, "fullsend")).length;
   await page.evaluate(() => {
     const r = document.getElementById("fs-conf-dial");
-    r.value = "3"; r.dispatchEvent(new Event("input", {bubbles: true}));
+    r.value = "0"; r.dispatchEvent(new Event("input", {bubbles: true}));
+    r.dispatchEvent(new Event("pointercancel", {bubbles: true}));
   });
+  assert.equal((await posts(page, "fullsend")).length, beforeCancelN, "pointercancel committed cancelled drag");
   assert.equal(await page.getAttribute("#fs-dial", "data-zone"), "yolo");
-  await page.evaluate(s => { s.pucks[2].why = "CI updated mid-drag"; s.pucks[2].sig += ":drag"; mc.update(s) }, fsSnap({ts: 11, full_send: {model: "claude-opus-5-5", effort: "high", label: "Opus 5.5 · high", min_confidence: 0.9, zone: "cautious", yolo: false}}));
+  assert.equal(await page.evaluate(() => ui.fsConfDrag), null);
+  await page.evaluate(() => {
+    const r = document.getElementById("fs-conf-dial");
+    r.value = "0"; r.dispatchEvent(new Event("input", {bubbles: true}));
+  });
+  await page.evaluate(s => { s.pucks[2].why = "CI updated mid-drag"; s.pucks[2].sig += ":drag"; mc.update(s) }, fsSnap({ts: 12, full_send: {model: "claude-opus-5-5", effort: "high", label: "Opus 5.5 · high", min_confidence: 0, zone: "yolo", yolo: true}}));
   assert.equal(await page.evaluate(() => ui.fsConfDrag), null, "mid-drag DOM rebuild left ui.fsConfDrag stuck");
-  assert.equal(await page.getAttribute("#fs-dial", "data-zone"), "cautious", "unsaved drag value lied after snapshot rebuild");
+  assert.equal(await page.getAttribute("#fs-dial", "data-zone"), "yolo");
 });
 
 test("full send confidence dial: explainability popover, Escape/outside-click close, and 480px layout in light and dark (#743)", async page => {

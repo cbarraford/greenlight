@@ -903,3 +903,89 @@ struct DashStreamState {
                        paneEvents: nil)
     }
 }
+
+struct FullSendConfSave: Equatable {
+    let valStr: String
+    let seq: Int?
+    let gen: Int
+    let originID: String
+}
+
+/// Serializes Full send confidence saves on the primary host and optional local mirror, coalescing rapid edits
+/// and retaining the last confirmed remote save so superseded windows never wedge and failed retries never drift.
+struct FullSendConfQueue {
+    private(set) var saving = false
+    private(set) var latestGen = 0
+    private(set) var queued: FullSendConfSave?
+    private(set) var confirmed: [String: Any]?
+    private(set) var hadSuperseded = false
+    private(set) var localSaving = false
+    private(set) var queuedLocalVal: String?
+
+    mutating func enqueue(valStr: String, seq: Int?, originID: String) -> FullSendConfSave? {
+        latestGen += 1
+        let item = FullSendConfSave(valStr: valStr, seq: seq, gen: latestGen, originID: originID)
+        if saving {
+            hadSuperseded = true
+            queued = item
+            return nil
+        }
+        saving = true
+        return item
+    }
+
+    struct Completion {
+        let shouldPatchSnapshots: Bool
+        let localMirrorVal: String?
+        let broadcastSuccess: Bool
+        let notifyError: Bool
+        let notifySupersededRollback: Bool
+        let fallbackBroadcast: [String: Any]?
+        let next: FullSendConfSave?
+    }
+
+    mutating func finish(gen: Int, valStr: String, ok: Bool, parsed: [String: Any]) -> Completion {
+        let isLatest = (gen == latestGen)
+        var localMirrorVal: String? = nil
+        if ok {
+            confirmed = parsed
+            localMirrorVal = enqueueLocalMirror(valStr)
+        }
+        let next = queued
+        queued = nil
+        if next == nil { saving = false }
+        let fallback: [String: Any]? = (!ok && isLatest) ? confirmed : nil
+        let notifySuperseded = (!ok && isLatest && hadSuperseded)
+        if isLatest && next == nil {
+            confirmed = nil
+            hadSuperseded = false
+        }
+        return Completion(
+            shouldPatchSnapshots: ok,
+            localMirrorVal: localMirrorVal,
+            broadcastSuccess: ok && isLatest,
+            notifyError: !ok && isLatest,
+            notifySupersededRollback: notifySuperseded,
+            fallbackBroadcast: fallback,
+            next: next
+        )
+    }
+
+    mutating func enqueueLocalMirror(_ valStr: String) -> String? {
+        if localSaving {
+            queuedLocalVal = valStr
+            return nil
+        }
+        localSaving = true
+        return valStr
+    }
+
+    mutating func finishLocalMirror() -> String? {
+        if let next = queuedLocalVal {
+            queuedLocalVal = nil
+            return next
+        }
+        localSaving = false
+        return nil
+    }
+}

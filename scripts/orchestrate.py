@@ -2314,7 +2314,7 @@ def _plan_agent_fork(r, card, nxt, s, why, judge, records, attempts, generation)
         why = f"greenlight's judged '{cached['choice']}' didn't move it either"
         cached = {"choice": FORK[-1], "picked": None, "confidence": None, "provider": "rule", "why": why, "human_only": bool(generation),
                   "ts": int(time.time()), **ci_mark(r)}
-    if cached and cached.get("rejudged") and not cached.get("done") and answered and answered.get("choice") != 0:
+    if cached and (cached.get("rejudged") or cached.get("dial_released")) and not cached.get("done") and answered and answered.get("choice") != 0:
         cached = {**cached, "choice": FORK[-1], "provider": "user", "done": True, "why": "the user left it"}
         if judge:
             set_fork(r["card"], s, cached, ws_state.fork_token(card))
@@ -4112,7 +4112,7 @@ def _act_dispatch_or_fork(r, name, a, key, ref, cards, snapshot, peers):
         expected = ws_state.fork_token(cards[key]) if key in cards else None
         # Keep the question on the card until record_dispatch confirms a worker took the retry.
         # Otherwise a late Undo can cancel the launch, then lose its re-ask to close_stale on the next scan.
-        retry = v.get("ping_key") and v.get("provider") in ("auto", "deadline", "user") and v["choice"] == FORK[0]
+        retry = (v.get("ping_key") and v.get("provider") in ("auto", "deadline", "user") and v["choice"] == FORK[0]) or bool(v.get("dial_released"))
         saved = v | {"choice": FORK[-1], "done": True, "why": a["why"]} if retry else v
         if not set_fork(key, a["sig"], saved, expected,
                         f"greenlight: judged ({v['provider']}, {v.get('confidence')}) → {v['choice']}: {a['why']}"):

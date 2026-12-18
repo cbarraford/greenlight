@@ -302,6 +302,20 @@ def test_lowering_dial_releases_confidence_hold_but_never_human_only(fs_env, tmp
     assert orchestrate.stale_for_full_send(row, pre_handoff, None) is True
     assert orchestrate._released_by_dial(row, pre_handoff, None, gen) is False
 
+    # Launching a dial-released fork that aborts before launch must NOT lock choice=FORK[0] onto disk
+    fullsend.set_min_confidence("bold")
+    card_before = ws_state.load(row["card"])
+    assert card_before["forks"][sig]["choice"] == orchestrate.FORK[-1]
+    monkeypatch.setattr(orchestrate, "_preflight_dispatch", lambda *a, **kw: (row, {}, None))
+    monkeypatch.setattr(orchestrate, "_check_dispatch_mr_and_peers", lambda *a, **kw: ([], ["deferred: mr check"]))
+    out_abort = orchestrate._act_dispatch_or_fork(
+        row, row["name"], {"do": "fork", "sig": sig, "why": "same commit", "verdict": act["verdict"]},
+        row["card"], "#42", {row["card"]: card_before}, {}, [],
+    )
+    assert out_abort == ["deferred: mr check"]
+    assert ws_state.load(row["card"])["forks"][sig]["choice"] == orchestrate.FORK[-1]
+    assert ws_state.load(row["card"])["forks"][sig]["done"] is True
+
     # Launching a dial-released fork resolves its open ping_key
     greenlight.pinged({held["ping_key"]: since + 10})
     resolved: list[tuple[str, str]] = []
@@ -374,6 +388,12 @@ def test_fullsend_triage_respects_confidence_dial_and_keeps_person_gate(fs_env, 
     orchestrate.fullsend_triage([make_tri_row()])
     assert calls[-1]["rig_only"] == []
 
+    # None or NaN rig confidence never crashes or passes triage even in YOLO
+    for bad_conf in (None, float("nan")):
+        monkeypatch.setattr(decide, "batch", lambda *a, c=bad_conf, **kw: {"0": {"choice": "rig", "confidence": c, "provider": "claude"}})
+        orchestrate.fullsend_triage([make_tri_row()])
+        assert calls[-1]["rig_only"] == []
+
 
 def test_asks_bar_and_yolo_safety_boundaries(fs_env, tmp_path, monkeypatch):
     _, fullsend, _, _, asks, autonomy, _, _, _ = fs_env
@@ -427,16 +447,33 @@ def test_asks_bar_and_yolo_safety_boundaries(fs_env, tmp_path, monkeypatch):
         q_gate = asks.compose("Held gate.\nOptions: proceed | keep waiting", f"@{gate_kind}:ws-asks", [row["id"]], gate_kind, False)
         assert q_gate["auto"] is None
 
-    # Hard safety boundary 1b: unprovable diverged (:publish@), dirty, rebase, and merging worktrees NEVER auto-answer in YOLO
-    for rel_state, k in (
-        ("diverged", fullsend.hold_key(row, "deadbeef", "diverged")),
-        ("dirty", "@stuck:ws-asks"),
-        ("rebase", "@stuck:ws-asks"),
-        ("merging", "@stuck:ws-asks"),
-    ):
+    # Hard safety boundary 1b: diverged keeps >= SURE (0.9) floor and honors stricter bars (1.0 -> inf);
+    # dirty, rebase, and merging NEVER auto-answer in YOLO even at 0.99 confidence
+    monkeypatch.setattr(fullsend, "relation", lambda *a: "diverged")
+    assert asks.bar(row, "agent-stuck", "tell") == asks.SURE
+    q_div_low = asks.compose("Local branch hold.\nOptions: Push it | Leave it", fullsend.hold_key(row, "deadbeef", "diverged"),
+                             [row["id"]], "agent-stuck", True, auto_ok=True)
+    assert q_div_low["auto"] is None  # 0.35 < 0.90 floor even in YOLO
+    # Stricter written_bar (1.0) and min_confidence (1.0) on diverged are NEVER lowered to 0.9
+    autonomy.set_written_bar(1.0, repo="acme/repo")
+    assert asks.bar(row, "agent-stuck", "tell") == float("inf")
+    monkeypatch.setattr(asks, "_ask_model", lambda *a, **kw: {**safe_reply, "confidence": 0.95})
+    q_div_strict = asks.compose("Local branch hold.\nOptions: Push it | Leave it", fullsend.hold_key(row, "deadbeef", "diverged"),
+                                [row["id"]], "agent-stuck", True, auto_ok=True)
+    assert q_div_strict["auto"] is None
+    autonomy.set_written_bar("off", repo="acme/repo")
+    fullsend.set_min_confidence(1.0)
+    assert asks.bar(row, "agent-stuck", "tell") == float("inf")
+    assert asks.bar(row, "agent-stuck", "o0") == float("inf")
+    fullsend.set_min_confidence("yolo")
+
+    monkeypatch.setattr(asks, "_ask_model", lambda *a, **kw: {**safe_reply, "confidence": 0.99})
+    for rel_state in ("dirty", "rebase", "merging"):
         monkeypatch.setattr(fullsend, "relation", lambda *a, s=rel_state: s)
-        q_loc = asks.compose("Local branch hold.\nOptions: Push it | Leave it", k, [row["id"]], "agent-stuck", True, auto_ok=True)
-        assert q_loc["auto"] is None, f"YOLO auto-answered on {rel_state}"
+        q_loc = asks.compose("Local worktree hold.\nOptions: I'll finish it | Leave it", "@stuck:ws-asks",
+                             [row["id"]], "agent-stuck", True, auto_ok=True)
+        assert q_loc["auto"] is None, f"YOLO auto-answered on {rel_state} at 0.99"
+    monkeypatch.setattr(asks, "_ask_model", lambda *a, **kw: safe_reply)
     monkeypatch.setattr(fullsend, "relation", lambda *a: "synchronized")
 
     # Hard safety boundary 2: risky_say (git reset --hard / --no-verify) NEVER auto-answers in YOLO
