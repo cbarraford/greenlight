@@ -4,6 +4,19 @@ import Foundation
 import SwiftUI
 import WebKit
 
+/// Transparent, non-hit-testing tag attached behind a SwiftUI control so `--uitest` can address it by `id:<name>`
+/// without relying on fragile `SettingsForm~N` index math.
+struct UITestTag: NSViewRepresentable {
+    let id: String
+    final class TagView: NSView { override func hitTest(_ point: NSPoint) -> NSView? { nil } }
+    func makeNSView(context: Context) -> NSView {
+        let v = TagView()
+        v.identifier = NSUserInterfaceItemIdentifier(id)
+        return v
+    }
+    func updateNSView(_ v: NSView, context: Context) { v.identifier = NSUserInterfaceItemIdentifier(id) }
+}
+
 /// Background `--uitest` JSON-RPC control server over an owner-only (`0600`) AF_UNIX stream socket.
 /// Enables N parallel AI agents to drive, inspect, and visually screenshot isolated Greenlight instances
 /// without disturbing the user's keyboard, mouse, window focus, or production state.
@@ -621,6 +634,7 @@ final class UITestServer {
                       "bars": barList,
                       "barDraft": [app.greenlight.barDraftRepo, app.greenlight.barDraftKind], "barHelpOpen": app.greenlight.barHelpOpen,
                       "popoverShown": NSApp.windows.contains { $0.isVisible && String(describing: type(of: $0)).contains("Popover") },
+                      "speech": Speech.shared.kind, "speechVoice": LiveAPI.of(Speech.shared.kind)?.voice ?? "",
                       "minX": round1(xs.map(\.minX).min() ?? 0), "maxX": round1(xs.map(\.maxX).max() ?? 0)])
             case "models":  // --text "name\tid" lines: added to the model list as `harness.py models` lists them (call again until `loading` is false:
                 // a list still loading replaces it); --fallbacks [[harness, model, effort]]: the chat model's, as saved; --resetFallbacks true: restore nil
@@ -1451,6 +1465,14 @@ extension UITestServer {
     /// "<Class>~n": the n-th in reading order (top to bottom, then left to right; negative from the end), for a view whose
     /// controls come and go: InboxOverlay~-1 the inbox footer's Clear all, ~-2 the last Answered row's Ask again.
     static func viewFrame(_ win: NSWindow, _ spec: String) -> NSRect? {
+        if spec.hasPrefix("id:") {
+            let id = String(spec.dropFirst(3))
+            guard let v = UITestServer.firstView(in: win, where: { $0.identifier?.rawValue == id }) else { return nil }
+            if let root = win.contentView, let scroll = v.enclosingScrollView {
+                return scrollIntoSettingsClip(scroll, root, v)
+            }
+            return v.convert(v.bounds, to: nil)
+        }
         let byPlace = spec.contains("~"), parts = spec.split(separator: byPlace ? "~" : "#"), name = String(parts.first ?? "")
         if name == "SettingsSwitch" { return settingsSwitch(win, parts.count == 2 ? Int(parts[1]) : nil) }
         let match: NSView?
@@ -1471,6 +1493,19 @@ extension UITestServer {
         return keys.indices.contains(i) ? keys[i].convert(keys[i].bounds, to: nil) : nil
     }
 
+    private static func scrollIntoSettingsClip(_ scroll: NSScrollView, _ root: NSView, _ target: NSView) -> NSRect? {
+        guard let form = scroll.documentView else { return target.convert(target.bounds, to: nil) }
+        let clip = scroll.contentView, seen = clip.convert(clip.bounds, to: nil), at = target.convert(target.bounds, to: nil)
+        if !seen.contains(at) {  // centred in the clip, within the form's height (window points: the form's own run off from them)
+            let y = clip.bounds.minY + (seen.midY - at.midY) * (clip.isFlipped ? 1 : -1)
+            clip.scroll(to: NSPoint(x: clip.bounds.minX, y: min(max(0, y), max(0, form.frame.height - clip.bounds.height))))
+            scroll.reflectScrolledClipView(clip)
+            root.layoutSubtreeIfNeeded()
+        }
+        let f = target.convert(target.bounds, to: nil)
+        return seen.contains(f) ? f : nil
+    }
+
     /// "SettingsSwitch~n": the n-th switch in the Settings form in reading order (negative from the end), scrolled into view
     /// first. Switches aren't key views (SettingsForm~n) unless keyboard navigation is on. No frame when it's still outside the
     /// form's visible clip: a click there would hit nothing. The form's clip view is scrolled here, in the same turn as the click:
@@ -1486,26 +1521,22 @@ extension UITestServer {
         }
         let i = n < 0 ? all.count + n : n
         guard all.indices.contains(i) else { return nil }
-        let clip = scroll.contentView, seen = clip.convert(clip.bounds, to: nil), at = all[i].convert(all[i].bounds, to: nil)
-        if !seen.contains(at) {  // centred in the clip, within the form's height (window points: the form's own run off from them)
-            let y = clip.bounds.minY + (seen.midY - at.midY) * (clip.isFlipped ? 1 : -1)
-            clip.scroll(to: NSPoint(x: clip.bounds.minX, y: min(max(0, y), max(0, form.frame.height - clip.bounds.height))))
-            scroll.reflectScrolledClipView(clip)
-            root.layoutSubtreeIfNeeded()
-        }
-        let f = all[i].convert(all[i].bounds, to: nil)
-        return seen.contains(f) ? f : nil
+        return scrollIntoSettingsClip(scroll, root, all[i])
     }
 
-    /// The first view in a window whose class name contains `name`, breadth first from the frame view.
-    static func firstView(in win: NSWindow, named name: String) -> NSView? {
+    /// The first view in a window matching `match`, breadth first from the frame view.
+    static func firstView(in win: NSWindow, where match: (NSView) -> Bool) -> NSView? {
         var todo = [win.contentView?.superview ?? win.contentView].compactMap { $0 }
         while !todo.isEmpty {
             let v = todo.removeFirst()
-            if String(describing: type(of: v)).contains(name) { return v }
+            if match(v) { return v }
             todo += v.subviews
         }
         return nil
+    }
+    /// The first view in a window whose class name contains `name`, breadth first from the frame view.
+    static func firstView(in win: NSWindow, named name: String) -> NSView? {
+        firstView(in: win, where: { String(describing: type(of: $0)).contains(name) })
     }
 
     /// That view's keyboard-focusable controls (SwiftUI's KeyViewProxy), in the order SwiftUI made them.

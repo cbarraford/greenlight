@@ -219,7 +219,7 @@ extension SettingsView {
             row("Speaking voice", Speech.shared.status.isEmpty ? speakingHint : Speech.shared.status) {
                 Picker("Speaking voice", selection: Binding(get: { Speech.shared.kind }, set: { ud.set($0, forKey: "speech"); preview.stop(); Speech.shared.stop(); Speech.shared.warm(); c.voiceTest = ""; c.objectWillChange.send() })) {
                     ForEach(Speech.kinds, id: \.0) { Text($0.1).tag($0.0) }
-                }.labelsHidden().fixedSize()
+                }.labelsHidden().fixedSize().background(UITestTag(id: "speakingVoicePicker"))
             }
             if Speech.shared.kind == "kokoro" { dependent(off: false) { row("Kokoro voice", "a = American, b = British; f/m = female/male.") {
                 Picker("Kokoro voice", selection: Binding(get: { Speech.shared.kokoroVoice }, set: { ud.set($0, forKey: "kokoroVoice"); c.objectWillChange.send() })) {

@@ -800,27 +800,54 @@ def verify_gemini_settings(ui1: uitest.UITestSession, shot_dir: Path) -> None:
     print(f"ok  Settings › Gemini Live key and voice rows at {SETTINGS_MIN_W}/900pt, light and dark: longest, default and missing voice")
 
 
-def verify_live_settings(ui1: uitest.UITestSession, shot_dir: Path) -> None:
-    """Settings › Chat & voice with OpenAI GPT-Live 1.2: picker label, hint, key and voice rows in light and dark."""
+LIVE_MISSING = "A saved GPT-Live voice OpenAI no longer lists"
+LIVE_ROWS_Y = 1150  # frames Speaking voice, the GPT-Live 1.2 hint, OpenAI key, and GPT-Live voice rows
+
+
+def verify_live_settings(ui: uitest.UITestSession, shot_dir: Path) -> None:
+    """Settings › Chat & voice with OpenAI GPT-Live 1.2: pick via the real Speaking voice menu, check voice fallback, and capture light/dark."""
+    def wait_fit(why: str, predicate) -> dict:
+        deadline = time.monotonic() + 15
+        while True:
+            fit = ui.action("settingsFit")
+            if fit["ok"] and fit["controls"] > 0 and predicate(fit):
+                assert fit["width"] == SETTINGS_MIN_W and not fit["outside"], (why, fit)
+                return fit
+            assert time.monotonic() < deadline, (why, fit)
+            time.sleep(0.1)
+
+    assert ui.action("speechPick", to="apple")["ok"]
+    assert ui.action("openSettings", tab="Chat & voice")["ok"]
+    r = ui.action("resize", window="settings", width=SETTINGS_MIN_W, height=720)
+    assert r["ok"] and r["width"] == SETTINGS_MIN_W, r
+    wait_fit("Chat & voice rendered on Apple", lambda s: s["tab"] == "Chat & voice" and s["speech"] == "apple" and s["formKeys"] >= 7)
+
+    # Real click on the Speaking voice picker (below the fold: id:speakingVoicePicker scrolls into the clip before opening the menu).
+    press(ui, "pick:id:speakingVoicePicker=OpenAI GPT-Live 1.2@settings")
+    wait_fit("picked OpenAI GPT-Live 1.2", lambda s: s["speech"] == "live" and s["speechVoice"] == "marin")
+
+    # Longest voice ("meridian") and a dropped/stale saved liveVoice (falls back to default "marin").
+    for saved, shown in (("meridian", "meridian"), (LIVE_MISSING, "marin"), ("marin", "marin")):
+        r = ui.action("speechPick", to="live", text=saved)
+        assert r["ok"] and r["kind"] == "live" and r["voice"] == shown, (saved, r)
+    wait_fit("restored marin voice", lambda s: s["speech"] == "live" and s["speechVoice"] == "marin")
+
     for theme in ("light", "dark"):
-        assert ui1.action("setAppearance", to=theme)["ok"]
-        r = ui1.action("speechPick", to="live", text="marin")
-        assert r["ok"] and r["kind"] == "live" and r["voice"] == "marin", r
-        assert ui1.action("openSettings", tab="Chat & voice")["ok"]
-        r = ui1.action("resize", window="settings", width=SETTINGS_MIN_W, height=720)
-        assert r["ok"] and r["width"] == SETTINGS_MIN_W, r
-        assert ui1.action("scroll", window="settings", height=1150)["ok"]
+        assert ui.action("setAppearance", to=theme)["ok"]
+        assert ui.action("scroll", window="settings", height=LIVE_ROWS_Y)["ok"]
         time.sleep(0.3)
-        fit = ui1.action("settingsFit")
-        assert fit["ok"] and not fit["outside"], (theme, fit)
+        wait_fit(f"GPT-Live 1.2 {theme}", lambda s: s["speech"] == "live" and s["speechVoice"] == "marin")
         shot = shot_dir / f"settings-live-{theme}.png"
-        r = ui1.screenshot(shot, window="settings")
+        r = ui.screenshot(shot, window="settings")
         assert r["ok"] and r["width"] == SETTINGS_MIN_W, (shot.name, r)
         assert_png(shot)
-    assert ui1.action("speechPick", to="apple")["ok"]
-    assert ui1.action("setAppearance", to="system")["ok"]
-    assert ui1.action("closeSettings")["ok"]
-    print(f"ok  Settings › GPT-Live 1.2 key and voice rows at {SETTINGS_MIN_W}pt, light and dark")
+
+    # Switch back via the real picker.
+    press(ui, "pick:id:speakingVoicePicker=Apple@settings")
+    wait_fit("switched back to Apple", lambda s: s["speech"] == "apple")
+    assert ui.action("setAppearance", to="system")["ok"]
+    assert ui.action("closeSettings")["ok"]
+    print(f"ok  Settings › GPT-Live 1.2 real picker selection, voice fallback, and light/dark screenshots at {SETTINGS_MIN_W}pt")
 
 
 GEMINI_ROWS_Y = 1250  # points down the Chat & voice pane to Voice mode's Speaking voice row (at 900pt it wraps less, so sits higher)
@@ -3235,7 +3262,6 @@ def main() -> None:
         # 4. Viewport resize (small/large) + rescan + Settings open/close
         verify_resize_rescan_and_settings(ui1, shot_dir)
         verify_gemini_settings(ui1, shot_dir)
-        verify_live_settings(ui1, shot_dir)
         # The two Settings passes use separate app instances and can overlap.
         primary_settings = executor.submit(verify_settings_fit, ui1, shot_dir)
 
@@ -3298,6 +3324,7 @@ def main() -> None:
         verify_settings_controls(ui3, shot_dir)
         verify_away_settings(ui3, shot_dir)
         verify_full_send_bar(ui3, shot_dir)
+        verify_live_settings(ui3, shot_dir)
         assert_clean_web(ui3, "ui3")
         dual_host.result()
 
