@@ -19,7 +19,7 @@ extension Voice {
                 guard err != nil || res?.isFinal == true else { return }
                 if !self.heard.isEmpty { self.turn() }
                 else {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
                         guard let self, self.on, self.request === r else { return }
                         self.listen()
                     }  // e.g. no speech yet
@@ -33,6 +33,7 @@ extension Voice {
             guard vp && bargeIn && (isBargeIn(t, lastSpoken) || voiceCommand(t) != nil) else { return }
             hush()
         }
+        if heard.isEmpty && !t.isEmpty { core?.prewarmChatMux() }
         heard = t
         endTurn?.cancel()
         if pttOn && holding { return }  // push to talk: release ends your turn, not a mid-sentence pause
@@ -298,6 +299,8 @@ extension Voice {
         let api = live.api
         guard let key else { return liveFailed("needs the \(api.keyName) key: Settings → Chat & voice → \(api.keyName) key, or export \(api.env.name) and relaunch") }
         wait("Connecting", "Starting a \(api.name) session…")
+        live.audioFormat = speechFormat
+        live.onAudio = { [weak self] n, aud, buf in self?.liveAudioReady(byteCount: n, isAudible: aud, buf: buf) }
         live.open(key) { [weak self] e in self?.onLive(e) }
     }
 
@@ -306,7 +309,9 @@ extension Voice {
         switch e {
         case .started: if !liveUp { liveUp = true; listening() }  // a resumed connection is the same conversation
         case .heard where micMuted: break  // still transcribing what it got before the mute: not your turn any more
-        case .heard(let d): heard = heard.isEmpty ? String(d.drop { $0.isWhitespace }) : heard + d; lastIn = Date()
+        case .heard(let d):
+            if heard.isEmpty && !d.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { core?.prewarmChatMux() }
+            heard = heard.isEmpty ? String(d.drop { $0.isWhitespace }) : heard + d; lastIn = Date()
         case .said(let d):
             if let c = awaiting { liveSaid += d; if c.isEmpty || cueHeard(c, liveSaid) { awaiting = nil; flushLive(); moveIfIdle() } }  // its transcript can trail the turn's end
             guard !liveDrop else { return }

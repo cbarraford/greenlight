@@ -185,7 +185,7 @@ extension Voice {
         if vp, let outFmt = matchedVoiceOutputFormat(inputRate: inFormat.sampleRate, outputFormat: engine.outputNode.inputFormat(forBus: 0)) {
             try engine.link(engine.mainMixerNode, to: engine.outputNode, format: outFmt)
         }
-        let conv = AVAudioConverter(from: inFormat, to: micFormat), lconv = isLive ? AVAudioConverter(from: inFormat, to: live.fmt) : nil
+        let conv = isLive ? nil : AVAudioConverter(from: inFormat, to: micFormat), lconv = isLive ? AVAudioConverter(from: inFormat, to: live.fmt) : nil
         // the mic's first channel: on pinDevices' aggregate the output device's own inputs (a headset's mic) come first
         let ch = audioPins.micTail > 0 && inFormat.channelCount > audioPins.micTail ? inFormat.channelCount - audioPins.micTail : 0
         if inFormat.channelCount > 1 { conv?.channelMap = [NSNumber(value: ch)]; lconv?.channelMap = [NSNumber(value: ch)] }
@@ -194,13 +194,23 @@ extension Voice {
         let tapState = audioTap
         let liveClient = live
         let micFmt = micFormat
-        try input.tap(onBus: 0, bufferSize: 1024, format: inFormat) { [weak self] b, _ in
+        try input.tap(onBus: 0, bufferSize: 512, format: inFormat) { [weak self] b, _ in
             let snap = tapState.snapshotInput()
             // GPT-Live: the mic goes to it, not to Apple's recognizer. Muted, it gets silence instead (zeros, never your audio), so its
             // turn detection ends the turn you muted in, and that turn's transcript and hand-off land while muted and are dropped.
             // Without echo cancellation it gets silence while it speaks too, or it would answer its own voice from the speakers
             // (`speaking` outlasts its audio by 0.8 s, which covers the output's latency and the room).
-            if let lconv { convert(b, lconv, liveClient.fmt).map { liveClient.mic($0, silent: snap.micOff || echoes && snap.voiceOut) } }
+            if let lconv {
+                convert(b, lconv, liveClient.fmt).map { liveClient.mic($0, silent: snap.micOff || echoes && snap.voiceOut) }
+                guard !snap.micOff, throttle.shouldEmitYou(now: ProcessInfo.processInfo.systemUptime) else { return }
+                let l = level(b)
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    self.meter.you = Array(self.meter.you.dropFirst()) + [l]
+                    self.pushVoiceFX()
+                }
+                return
+            }
             guard !snap.micOff, let conv, let m = convert(b, conv, micFmt) else { return }  // muted: nothing for Apple's recognizer or the meter
             snap.request?.append(m)
             guard throttle.shouldEmitYou(now: ProcessInfo.processInfo.systemUptime) else { return }  // ~25Hz UI meter cadence (cuts ~46Hz main-thread spam)
@@ -245,7 +255,12 @@ extension Voice {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard on, !muted, !t.isEmpty, t.rangeOfCharacter(from: .alphanumerics) != nil else { return }
         lastSpoken = String((lastSpoken + " " + t).suffix(600))
-        if !filler { clearStatus() }  // the reply (or anything said) takes over from the status line; the wait word doesn't
+        if !filler {
+            clearStatus()
+            if let r = core?.run, r.firstTtsMs == nil {
+                r.firstTtsMs = Int(((ProcessInfo.processInfo.systemUptime - r.startUptime) * 1000).rounded())
+            }
+        }  // the reply (or anything said) takes over from the status line; the wait word doesn't
         if isLive {  // GPT-Live and Gemini Live acknowledge by themselves (no filler); without a hand-off (a typed message) they can't speak, and Apple's voice doesn't stand in
             guard !filler, let id = readCall else { return }
             liveDrop = false
@@ -258,18 +273,21 @@ extension Voice {
         guard Speech.shared.kind != "apple" else { return apple(t, g) }
         Speech.shared.q.async { [weak self] in  // serial: lines play in order
             guard let self, self.gen == g else { return }
-            let b = Speech.shared.pcm(t)
-            if self.voiceConv?.inputFormat != b?.format { self.voiceConv = b.flatMap { AVAudioConverter(from: $0.format, to: self.speechFormat) } }
-            guard let b, let out = self.voiceConv.flatMap({ convert(b, $0, self.speechFormat, whole: true) }) else {
-                let why = b == nil ? Speech.shared.status : "Couldn't convert the voice's audio"
+            let raw = Speech.shared.data(t)
+            let out: AVAudioPCMBuffer? = raw.flatMap { Speech.shared.floatBuf24k($0, format: self.speechFormat) }
+            guard let out else {
+                let why = raw == nil ? Speech.shared.status : "Couldn't convert the voice's audio"
                 return DispatchQueue.main.async { [weak self] in
                     guard let self else { return }
                     self.fellBack(why)
                     filler ? self.play(nil, end: true, g) : self.apple(t, g)
                 }
             }
-            DispatchQueue.main.async { [weak self] in self?.fallback = "" }
-            self.play(out, end: false, g); self.play(nil, end: true, g)
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.fallback = ""
+                self.play(out, end: true, g)
+            }
         }
     }
 
@@ -294,12 +312,12 @@ extension Voice {
         }
     }
 
-    /// end: a silent frame marks the line's end in the player. Always touches AVAudioEngine/player on the main thread.
+    /// end: marks the line's end in the player (allocates a 1-frame sentinel only when buf is nil). Always touches AVAudioEngine/player on the main thread.
     func play(_ buf: AVAudioPCMBuffer?, end: Bool, _ g: Int) {
         let work = { [weak self] in
             guard let self, self.gen == g, self.on, self.engine.attachedNodes.contains(self.player) else { return }
             var out = buf
-            if end { out = AVAudioPCMBuffer(pcmFormat: self.speechFormat, frameCapacity: 1); out?.frameLength = 1 }
+            if out == nil && end { out = AVAudioPCMBuffer(pcmFormat: self.speechFormat, frameCapacity: 1); out?.frameLength = 1 }
             guard let out else { return }
             self.speaking += 1
             self.player.scheduleBuffer(out, completionCallbackType: .dataPlayedBack) { [weak self] _ in
@@ -327,18 +345,22 @@ extension Voice {
     /// Live backend audio: GPT-Live's streams all the time, silence between turns; Gemini Live's only while it speaks.
     /// Play from the first loud piece until 0.8 s of quiet or (Gemini Live) the turn's end has played.
     func liveAudio(_ d: Data) {
-        quietFor = audible(d) ? 0 : quietFor + Double(d.count) / 48000
+        liveAudioReady(byteCount: d.count, isAudible: audible(d), buf: Speech.shared.floatBuf24k(d, format: speechFormat))
+    }
+
+    /// Pre-decoded Live audio path (audible RMS + 24 kHz Float32 conversion already completed off the main thread on `live.q`).
+    func liveAudioReady(byteCount: Int, isAudible: Bool, buf: AVAudioPCMBuffer?) {
+        quietFor = isAudible ? 0 : quietFor + Double(byteCount) / 48000
         guard !liveDrop, on, engine.attachedNodes.contains(player) else { if speaking > 0 { speaking = 0; newCaption = true }; return }
         if speaking == 0 {
             guard quietFor == 0 else { return }
             speaking = 1
-            let cushion = AVAudioPCMBuffer(pcmFormat: speechFormat, frameCapacity: 2646)!  // 120 ms of silence: room for network jitter
-            cushion.frameLength = 2646
+            let cushion = AVAudioPCMBuffer(pcmFormat: speechFormat, frameCapacity: 960)!  // 40 ms of silence @ 24 kHz: room for network jitter
+            cushion.frameLength = 960
             player.scheduleBuffer(cushion)
         }
         liveAudioSeq += 1
-        if liveOut == nil { liveOut = AVAudioConverter(from: Speech.shared.fmt, to: speechFormat) }  // both speak 24 kHz 16-bit mono
-        if let b = Speech.shared.buffer(d), let c = liveOut, let out = convert(b, c, speechFormat) { player.scheduleBuffer(out) }
+        if let buf { player.scheduleBuffer(buf) }
         if !player.isPlaying && engine.isRunning { try? player.start() }
         if quietFor > 0.8 && !live.api.holdsCalls { quiet() }  // Gemini Live's pauses are inside its turn: its end is turnComplete
     }
@@ -349,17 +371,19 @@ extension Voice {
         moveIfIdle()
     }
 
-    /// Gemini Live's turn is over: speaking ends 0.5 s after what it sent has played (the room's echo, for the mic's gate without
-    /// echo cancellation, as GPT-Live's 0.8 s of quiet covers it), unless more came meanwhile.
+    /// Gemini Live's turn is over: speaking ends immediately when hardware AEC (`vp`) is active, or 0.5 s after what it sent
+    /// has played when echo cancellation is off (to cover room echo for the mic gate), unless more came meanwhile.
     func liveTurnDone() {
         guard speaking > 0, engine.attachedNodes.contains(player) else { return moveIfIdle() }
-        let n = liveAudioSeq, mark = AVAudioPCMBuffer(pcmFormat: speechFormat, frameCapacity: 1)!
+        let n = liveAudioSeq, tail = vp ? 0.0 : 0.5, mark = AVAudioPCMBuffer(pcmFormat: speechFormat, frameCapacity: 1)!
         mark.frameLength = 1
         player.scheduleBuffer(mark, completionCallbackType: .dataPlayedBack) { [weak self] _ in
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+            let finish = {
                 guard let self, self.on, self.liveAudioSeq == n, self.speaking > 0 else { return }
                 self.quiet()
             }
+            if tail == 0 { DispatchQueue.main.async(execute: finish) }
+            else { DispatchQueue.main.asyncAfter(deadline: .now() + tail, execute: finish) }
         }
     }
 }

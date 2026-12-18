@@ -21,8 +21,8 @@ import time
 import urllib.parse
 import uuid
 
-import greenlight
 import subscriptions
+from _gl import paths as _gl_paths
 from window_scope import in_window, window_only
 
 SCRIPTS = os.path.dirname(os.path.realpath(__file__))
@@ -52,7 +52,7 @@ SPLIT_OPS = frozenset({"&&", "||", ";", "|"})
 
 
 def home():
-    return str(greenlight.STATE)
+    return str(_gl_paths.state_path())
 
 
 def _safe_dir(p):

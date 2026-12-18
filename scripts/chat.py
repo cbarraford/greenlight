@@ -21,6 +21,15 @@ from dataclasses import dataclass
 from typing import Any
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from chat_core import fast_entry as _cc_fast  # noqa: E402
+
+if __name__ == "__main__":
+    _fast_rc = _cc_fast.maybe_run_fast(os.path.realpath(__file__), sys.argv[1:])
+    if _fast_rc is not None:
+        sys.exit(_fast_rc)
+
+from _gl import proc as auto  # noqa: E402
+from _gl.state_io import stat_cached_json as _stat_cached_json  # noqa: E402
 import attach  # noqa: E402
 import chief_perms  # noqa: E402
 import decisions  # noqa: E402
@@ -28,12 +37,12 @@ import diag  # noqa: E402
 import harness  # noqa: E402
 import subscriptions  # noqa: E402
 import tasks  # noqa: E402
-import auto  # noqa: E402
 from chat_core import approvals as _cc_approvals  # noqa: E402
 from chat_core import context as _cc_context  # noqa: E402
 from chat_core import runner as _cc_runner  # noqa: E402
 from chat_core import scope as _cc_scope  # noqa: E402
 from chat_core import store as _cc_store  # noqa: E402
+from chat_core import warm_pool as _cc_warm  # noqa: E402
 from chat_core.approvals import APPROVAL_TTL, RUN_OUT_MAX, RUN_TIMEOUT  # noqa: E402
 from chat_core.runner import IMAGE_REJECTION as IMAGE_REJECTION  # noqa: E402
 from chat_core.scope import (  # noqa: E402
@@ -255,11 +264,9 @@ CONTEXT_K = 5     # state cards and memory notes picked for the message (ws_stat
 
 
 def chat_config():
-    try:
-        with open(os.path.join(os.path.expanduser(os.environ.get("GREENLIGHT_HOME") or "~/.greenlight"), "config.json")) as fh:
-            return json.load(fh)
-    except (OSError, ValueError):
-        return {}
+    p = os.path.join(os.path.expanduser(os.environ.get("GREENLIGHT_HOME") or "~/.greenlight"), "config.json")
+    raw = _stat_cached_json(p, default=None, copy_result=False)
+    return raw if isinstance(raw, dict) else {}
 
 
 _BOARD_ROW = re.compile(r"(- (.+?) \((?:\[[#!]\d+\]\(.+?\)|[#!]\d+|no MR), .+?\)): ")
@@ -765,19 +772,35 @@ def adopt_legacy_scope_unlocked():
     Callers set GREENLIGHT_ONLY first: `send` and `compact` both take the window's --only."""
     if not scope_suffix() or not scope_current_unlocked():
         return
+    try:
+        names = os.listdir(DIR)
+    except OSError:
+        return
     old: dict[str, list[str]] = {}
-    for p in glob.glob(os.path.join(DIR, "session*_scope-*")):
-        if m := LEGACY_SCOPE.search(p):
+    suffixes: dict[str, str] = {}
+    deliveries: list[str] = []
+    reasons: list[str] = []
+    for name in names:
+        if "_scope-" not in name:
+            continue
+        p = os.path.join(DIR, name)
+        m = LEGACY_SCOPE.search(p)
+        if not m:
+            continue
+        if name.startswith("session"):
             old.setdefault(p[:m.start()], []).append(p)
+        elif name.startswith("asked_scope-"):
+            suffixes[m.group()] = p
+        elif name.startswith(QUESTION_DELIVERY + "_scope-"):
+            deliveries.append(p)
+        elif name.startswith(QUESTION_STALE_REASON + "_scope-"):
+            reasons.append(p)
     for base, paths in old.items():
         if not os.path.exists(base + WINDOW_SCOPE):
             os.replace(max(paths, key=os.path.getmtime), base + WINDOW_SCOPE)
-    suffixes = {m.group(): p for p in glob.glob(os.path.join(DIR, "asked_scope-*")) if (m := LEGACY_SCOPE.search(p))}
     asked = list(suffixes.values())
     for suffix in suffixes:
         decisions.forget_chat(chat=(CHAT or "main") + suffix)
-    deliveries = [p for p in glob.glob(os.path.join(DIR, QUESTION_DELIVERY + "_scope-*")) if LEGACY_SCOPE.search(p)]
-    reasons = [p for p in glob.glob(os.path.join(DIR, QUESTION_STALE_REASON + "_scope-*")) if LEGACY_SCOPE.search(p)]
     for p in asked + deliveries + reasons:
         os.remove(p)
     if asked or deliveries:  # a marker alone is a question already found stale, or one cut off before it was saved
@@ -1438,6 +1461,17 @@ def _image_events(norm, engine, event, unread, *, check=False):
     return events
 
 
+def _scope_sig() -> tuple[Any, ...]:
+    """Cheap stat signature of scope control files so streaming tokens skip flock when unchanged."""
+    def _st(name: str) -> tuple[int, int, int] | None:
+        try:
+            s = os.stat(os.path.join(DIR, name))
+            return (s.st_ino, s.st_mtime_ns, s.st_size)
+        except OSError:
+            return None
+    return (DIR, SCOPE_DIR, SCOPE_EXPECTED, SCOPE_TURN_TOKEN, _st(RESETTING), _st(ACTIVE_TURN), _st(GENERATION))
+
+
 def _stream_run_stdout(p, engine, norm, check, guard, defer_done, kill_child):
     sid, private = None, set[str]()
     state = {"done": False, "failed_done": None}
@@ -1448,14 +1482,18 @@ def _stream_run_stdout(p, engine, norm, check, guard, defer_done, kill_child):
     norm.plan_t0, norm.plan_keys, norm.running = None, None, []
     hiding, needles = guard or watch_for_attachments()
     unread = set(map(os.path.realpath, norm.images)) if engine == "agy" else set()
+    last_sig: tuple[Any, ...] | None = None
     for line in p.stdout:
         TURN.setdefault("first", time.monotonic())  # the turn's first stream line: first_secs
-        with scope_lock():
-            stale = not scope_current_unlocked()
-        if stale:
-            kill_child()
-            p.wait()
-            return sid, state, "Stopped"
+        sig = _scope_sig()
+        if sig != last_sig:
+            with scope_lock():
+                stale = not scope_current_unlocked()
+            if stale:
+                kill_child()
+                p.wait()
+                return sid, state, "Stopped"
+            last_sig = _scope_sig()
         try:
             d = json.loads(line)
         except ValueError:
@@ -1571,9 +1609,53 @@ def _start_scope_watcher(p, kill_child):
     threading.Thread(target=watch_scope, daemon=True).start()
 
 
+def _cmd_resume_sid(cmd):
+    for flag in ("--resume", "--conversation", "-r"):
+        if flag in cmd:
+            idx = cmd.index(flag)
+            if idx + 1 < len(cmd):
+                return cmd[idx + 1]
+    return None
+
+
+def _run_warm(cmd, engine, text, norm, *, check=False, guard=None, defer_done=False):
+    """Run a turn via the persistent warm stream worker; returns None to fall back to cold Popen."""
+    wp = _cc_warm.start_warm_turn(
+        DIR, os.path.realpath(__file__), engine, cmd, text,
+        sid=_cmd_resume_sid(cmd), env=TURN.get("run_env"),
+    )
+    if wp is None:
+        return None
+    TURN.setdefault("spawned", time.monotonic())
+    stderr_buf: list[str] = []
+
+    def _kill_warm():
+        wp.close()
+        _cc_warm.reset(DIR)
+
+    old_handlers = _install_run_signals(_kill_warm)
+    try:
+        sid, state, early = _stream_run_stdout(wp, engine, norm, check, guard, defer_done, _kill_warm)
+        if early:
+            return sid, early
+        if not state["done"] and not norm.text and not norm.steps:
+            _cc_warm.reset(DIR)
+            return None  # warm child failed before output: fall back cleanly to cold Popen
+        return _finalize_run(wp, sid, state, engine, norm, defer_done, stderr_buf)
+    finally:
+        for sig, prev_h in old_handlers.items():
+            with contextlib.suppress(ValueError, OSError):
+                signal.signal(sig, prev_h)
+        wp.close()
+
+
 def run(cmd, engine, text, norm, check=False, guard=None, defer_done=False):
     """Run one turn, stream events. Returns (sid or None, error or None or "retry").
     check: a done whose reply ignored the user (IGNORED) isn't emitted; the process is killed and "retry" returned."""
+    if not norm.images and engine in _cc_warm.WARM_ENGINES and _cc_warm.enabled():
+        warm_res = _run_warm(cmd, engine, text, norm, check=check, guard=guard, defer_done=defer_done)
+        if warm_res is not None:
+            return warm_res
     p, birth, spawn_err = _spawn_run_proc(cmd, env=TURN.get("run_env"))
     if spawn_err:
         return None, spawn_err
@@ -2122,7 +2204,7 @@ def _save_reply_question_unlocked(question, request_snapshot, reservation, kind,
         return False
     try:
         import dash
-        fresh = dash.board(with_ids=True)
+        fresh = dash.board(with_ids=True, quick=True)
         pool, fresh_pool = _allow_identities(request_snapshot[1]), _allow_identities(fresh[1])
         targets, bound = question_targets(question, pool), head_bound(question)
         for name, identity in targets.items():
@@ -2917,33 +2999,37 @@ def follow(tid, poll=0.1, child=None):
         return 3
     done, pos, last_look = False, 0, False
     with open(turn_paths(tid)[0], "rb") as fh:
-        while True:
-            fh.seek(pos)
-            chunk = fh.read()
-            lines = chunk.split(b"\n")
-            for raw in lines[:-1]:  # the last piece has no newline yet: read again once it's whole
-                pos += len(raw) + 1
-                try:
-                    j = json.loads(raw)
-                except ValueError:
+        waiter = _cc_fast.FileWaiter(fh)
+        try:
+            while True:
+                fh.seek(pos)
+                chunk = fh.read()
+                lines = chunk.split(b"\n")
+                for raw in lines[:-1]:  # the last piece has no newline yet: read again once it's whole
+                    pos += len(raw) + 1
+                    try:
+                        j = json.loads(raw)
+                    except ValueError:
+                        continue
+                    if not isinstance(j, dict):
+                        continue
+                    if j == END:
+                        return 0 if done else _ended()
+                    done = done or j.get("e") == "done"
+                    sys.stdout.write(raw.decode("utf-8", "replace") + "\n")
+                    sys.stdout.flush()
+                if lines[:-1]:
                     continue
-                if not isinstance(j, dict):
-                    continue
-                if j == END:
+                if last_look:
                     return 0 if done else _ended()
-                done = done or j.get("e") == "done"
-                sys.stdout.write(raw.decode("utf-8", "replace") + "\n")
-                sys.stdout.flush()
-            if lines[:-1]:
-                continue
-            if last_look:
-                return 0 if done else _ended()
-            if child is not None:
-                child.poll()
-            if not runner_alive(tid):
-                last_look = True  # one more read: it may have written its last lines as it went
-                continue
-            time.sleep(poll)
+                if child is not None:
+                    child.poll()
+                if not runner_alive(tid):
+                    last_look = True  # one more read: it may have written its last lines as it went
+                    continue
+                waiter.wait(poll)
+        finally:
+            waiter.close()
 
 
 def _ended():
@@ -2993,6 +3079,7 @@ def clear_chat():
             decisions.forget_chat(chat=(CHAT or "main") + suffix)
         decisions.forget_chat(chat=CHAT)
         cancel_running_unlocked()
+        _cc_warm.reset(DIR)
         rotate_generation_unlocked()
         with contextlib.suppress(OSError):
             os.remove(os.path.join(DIR, ACTIVE_TURN))
@@ -3019,6 +3106,7 @@ def stop_chat():
         except (OSError, ValueError):
             pass
         cancel_running_unlocked()
+        _cc_warm.reset(DIR)
 
 
 def apply_only(opt):

@@ -49,8 +49,10 @@ import harness_limits
 import harness_models
 import subscriptions
 import worktree_trust
-from _gl import harnesses_gen
-from greenlight import CONFIG, DEFAULT_AGENTS
+from _gl import config_store as _gl_config_store, harnesses_gen, paths as _gl_paths
+from _gl.state_io import write_private_atomic as _write_private_atomic
+CONFIG = _gl_config_store.shared_config()
+DEFAULT_AGENTS = _gl_config_store.DEFAULT_AGENTS
 from harness_limits import (
     LIMIT_COOLDOWN as LIMIT_COOLDOWN,
     REASON_RES as REASON_RES,
@@ -162,14 +164,44 @@ def binary(name):
     return bins.find(name, override=conf(name).get("bin")) or (alt if bins.is_executable(alt) else name)
 
 
+def _cli_cap_key(b: str, flag: str) -> str | None:
+    resolved = b if os.path.isabs(b) else shutil.which(b)
+    if not resolved:
+        return None
+    try:
+        st = os.stat(resolved)
+    except OSError:
+        return None
+    return f"{os.path.realpath(resolved)}:{st.st_mtime_ns}:{st.st_size}:{flag}"
+
+
+def _read_cli_caps() -> dict[str, bool]:
+    try:
+        raw = json.loads(_gl_paths.state_path("cli-caps.json").read_text(encoding="utf-8"))
+        return raw if isinstance(raw, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
 @functools.lru_cache(maxsize=8)
 def _takes_flag(b, flag):
-    """Whether the CLI at `b` lists `flag` in its --help (older builds reject unknown flags)."""
+    """Whether the CLI at `b` lists `flag` in its --help (cached on disk by binary mtime+size)."""
+    key = _cli_cap_key(b, flag)
+    caps = _read_cli_caps() if key else {}
+    if key and isinstance(caps.get(key), bool):
+        return caps[key]
     try:
         out = subprocess.run([b, "--help"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15, check=False).stdout
     except (OSError, subprocess.SubprocessError):
         return False
-    return flag in out
+    supported = flag in out
+    if key:
+        caps[key] = supported
+        if len(caps) > 64:
+            caps = dict(list(caps.items())[-32:])
+        with contextlib.suppress(OSError):
+            _write_private_atomic(_gl_paths.state_path("cli-caps.json"), json.dumps(caps) + "\n")
+    return supported
 
 
 def system_follows_resume(name):

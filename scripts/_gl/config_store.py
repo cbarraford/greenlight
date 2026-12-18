@@ -146,6 +146,28 @@ def config(
     return merged
 
 
+_SHARED_CONFIG: dict[str, Any] | None = None
+
+
+def shared_config() -> dict[str, Any]:
+    """Return the process-wide shared mutable config dict without importing `greenlight`."""
+    global _SHARED_CONFIG
+    if _SHARED_CONFIG is None:
+        _SHARED_CONFIG = config()
+    return _SHARED_CONFIG
+
+
+def active_config() -> dict[str, Any]:
+    """Return the live CONFIG dict, honoring test monkeypatches on `greenlight.CONFIG` or `harness.CONFIG`."""
+    import sys  # noqa: PLC0415
+
+    for mod_name in ("greenlight", "harness"):
+        mod = sys.modules.get(mod_name)
+        if mod is not None and isinstance(getattr(mod, "CONFIG", None), dict):
+            return mod.CONFIG  # type: ignore[no-any-return]
+    return shared_config()
+
+
 def get_section(
     name: str,
     default: Any = None,

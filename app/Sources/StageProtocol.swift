@@ -59,8 +59,30 @@ func stripTaskMarkers(_ s: String) -> String {
     return out.joined(separator: "\n")
 }
 
+private let stagedCacheLock = NSLock()
+nonisolated(unsafe) private var stagedCacheKey = ""
+nonisolated(unsafe) private var stagedCacheVal: Staged?
+
 /// Every reply splits, voice mode or not: a session that ends voice mode may keep writing the marker, and only the line goes.
 func staged(_ s: String) -> Staged {
+    stagedCacheLock.lock()
+    if let hit = stagedCacheVal, stagedCacheKey == s {
+        stagedCacheLock.unlock()
+        return hit
+    }
+    stagedCacheLock.unlock()
+    let out = _stagedUncached(s)
+    stagedCacheLock.lock()
+    stagedCacheKey = s; stagedCacheVal = out
+    stagedCacheLock.unlock()
+    return out
+}
+
+private func _stagedUncached(_ s: String) -> Staged {
+    if !s.contains("[") && !s.contains("`") {
+        return Staged(text: s.trimmingCharacters(in: .whitespacesAndNewlines), stage: nil, end: false, hexes: nil, reset: false,
+                      console: nil, open: nil, screen: nil, stageOpen: nil)
+    }
     var text = stripTaskMarkers(s), stage: String?, end = false, hexes: [String]?
     if let r = text.range(of: #"\[hexe?s?:([^\]\n]*)(\]|$)"#, options: [.regularExpression, .caseInsensitive]) {  // Chief's own pick; unclosed while it streams
         let inner = text[r].dropFirst().drop { $0 != ":" }.dropFirst().replacingOccurrences(of: "]", with: "")
@@ -125,16 +147,37 @@ func screenMark(_ s: String) -> Range<String.Index>? {
     return nil
 }
 
+private let hashPat = #"(?<![\w#.\-/])(?!\d+e\d+(?![\w\-]))(?=[0-9a-f]*[0-9])(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}(?![\w\-/]|\.\w|\.\.)"#
+private let forEarParenRe = try! NSRegularExpression(pattern: #"[ \t]*\([ \t]*"# + hashPat + #"[ \t]*\)"#)
+private let forEarAfterCommitRe = try! NSRegularExpression(pattern: #"\b((?i:commits?))[ \t]+"# + hashPat)
+private let forEarBeforeCommitRe = try! NSRegularExpression(pattern: hashPat + #"[ \t]+(?=(?i:commits?)\b)"#)
+private let forEarBareHashRe = try! NSRegularExpression(pattern: hashPat)
+private let spokenMarksRe = try! NSRegularExpression(pattern: #"^[ \t]*(?:(?:[^\sA-Za-z0-9`]+|\d+\.)[ \t]+)*"#)
+private let spokenHeadRe = try! NSRegularExpression(pattern: #"^[*_]*blocked[*_]*:[*_]*[ \t]*[*_("'\[]*(?=`(?!``))"#)
+private let spokenTickRe = try! NSRegularExpression(pattern: #"(?<!`)`{1,2}(?!`)[^`]*(?:`{1,2}(?!`)[*_)"'\]]*|$)"#)
+private let optionsLineRe = try! NSRegularExpression(pattern: #"(?im)^[ \t]*options:.*$"#)
+private let plainFenceRe = try! NSRegularExpression(pattern: #"```[\s\S]*?```"#)
+private let plainTransforms: [(NSRegularExpression, String)] = [
+    (try! NSRegularExpression(pattern: #"\[([^\]]*)\]\([^)]*\)"#), "$1"),
+    (try! NSRegularExpression(pattern: #"`([^`]*)`"#), "$1"),
+    (try! NSRegularExpression(pattern: #"https?://\S+"#), ""),
+    (try! NSRegularExpression(pattern: #"(?m)^[ \t]*(#+|>|[-*+]|(?:\d+\.))[ \t]+"#), ""),
+    (try! NSRegularExpression(pattern: #"\*+|~~"#), ""),
+]
+
+private func subAll(_ re: NSRegularExpression, _ s: String, _ tmpl: String) -> String {
+    re.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: tmpl)
+}
+
 /// A spoken sentence made easy to listen to: a commit hash isn't read out character by character (the screen keeps it).
 /// A hash is a whole word of 7 to 40 lowercase hex with a digit and a letter, not a number like 1e10000. In brackets it goes;
 /// after "commit" the word stays; anywhere else it's said as "a commit", so the sentence still reads.
 func forEar(_ s: String) -> String {
-    let hash = #"(?<![\w#.\-/])(?!\d+e\d+(?![\w\-]))(?=[0-9a-f]*[0-9])(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}(?![\w\-/]|\.\w|\.\.)"#
-    return s.replacingOccurrences(of: #"[ \t]*\([ \t]*"# + hash + #"[ \t]*\)"#, with: "", options: .regularExpression)
-        .replacingOccurrences(of: #"\b((?i:commits?))[ \t]+"# + hash, with: "$1", options: .regularExpression)
-        .replacingOccurrences(of: hash + #"[ \t]+(?=(?i:commits?)\b)"#, with: "", options: .regularExpression)
-        .replacingOccurrences(of: hash, with: "a commit", options: .regularExpression)
-        .trimmingCharacters(in: .whitespaces)
+    var t = subAll(forEarParenRe, s, "")
+    t = subAll(forEarAfterCommitRe, t, "$1")
+    t = subAll(forEarBeforeCommitRe, t, "")
+    t = subAll(forEarBareHashRe, t, "a commit")
+    return t.trimmingCharacters(in: .whitespaces)
 }
 
 /// The gist as it streams, without an Options line (its buttons, never said). Removing it whole keeps `said` valid: the line
@@ -145,24 +188,22 @@ func forEar(_ s: String) -> String {
 /// ponytail: a line-start lowercase `blocked:` with a backticked call only; an unquoted, mid-sentence or capitalised call, an
 /// inline span broken across lines, or a backtick inside a ``double`` span, is still spoken. The prompts are the defence, this is the net.
 func spokenSoFar(_ gist: String) -> String {
-    // a line's leading marks (list, quote, heading, emoji: any symbol run, or "1."), kept as they are: plain() may leave one
-    // (a "1.") that is said before the call streams in, so replacing it would move text already said
-    let marks = #"^[ \t]*(?:(?:[^\sA-Za-z0-9`]+|\d+\.)[ \t]+)*"#
-    // then up to the call's first backtick; lowercase as the base prompt writes it, so a status line like
-    // "- Blocked: `fix-auth` needs review" isn't taken for a denied call
-    let head = #"^[*_]*blocked[*_]*:[*_]*[ \t]*[*_("'\[]*(?=`(?!``))"#  // the call may sit in emphasis, brackets or quotes
     let lines = gist.split(separator: "\n", omittingEmptySubsequences: false).map { line -> String in
-        let m = line.range(of: marks, options: .regularExpression)?.upperBound ?? line.startIndex
-        guard let r = line[m...].range(of: head, options: .regularExpression) else { return String(line) }
-        // inline spans of one or two backticks; a ``` run is a fence, left whole for plain()
-        let rest = line[r.upperBound...].replacingOccurrences(of: #"(?<!`)`{1,2}(?!`)[^`]*(?:`{1,2}(?!`)[*_)"'\]]*|$)"#, with: "", options: .regularExpression)
-        return line[..<m] + "That call is blocked and on your screen" + rest
+        let s = String(line)
+        let full = NSRange(s.startIndex..., in: s)
+        let mEnd: String.Index
+        if let m = spokenMarksRe.firstMatch(in: s, range: full), let r = Range(m.range, in: s) { mEnd = r.upperBound }
+        else { mEnd = s.startIndex }
+        let rem = NSRange(mEnd..<s.endIndex, in: s)
+        guard let h = spokenHeadRe.firstMatch(in: s, range: rem), let hr = Range(h.range, in: s) else { return s }
+        let rest = subAll(spokenTickRe, String(s[hr.upperBound...]), "")
+        return s[..<mEnd] + "That call is blocked and on your screen" + rest
     }
     return shownSoFar(lines.joined(separator: "\n"))
 }
 /// The gist as the stage shows it while it streams: spokenSoFar without the blocked-call pointer, so the call stays on screen.
 func shownSoFar(_ gist: String) -> String {
-    plain(gist).replacingOccurrences(of: #"(?im)^[ \t]*options:.*$"#, with: "", options: .regularExpression)
+    subAll(optionsLineRe, plain(gist), "")
 }
 
 /// Markdown off, for speaking: code blocks and bare URLs out, links to their text, emphasis/heading/quote/bullet marks gone.
@@ -176,11 +217,9 @@ func unmood(_ s: String) -> String {
 }
 
 func plain(_ s: String) -> String {
-    var t = s.replacingOccurrences(of: "```[\\s\\S]*?```", with: "", options: .regularExpression)
+    var t = s.contains("```") ? subAll(plainFenceRe, s, "") : s
     if let r = t.range(of: "```") { t = String(t[..<r.lowerBound]) }
-    for (p, w) in [("\\[([^\\]]*)\\]\\([^)]*\\)", "$1"), ("`([^`]*)`", "$1"), ("https?://\\S+", ""), ("(?m)^[ \\t]*(#+|>|[-*+]|\\d+\\.)[ \\t]+", ""), ("\\*+|~~", "")] {
-        t = t.replacingOccurrences(of: p, with: w, options: .regularExpression)
-    }
+    for (re, w) in plainTransforms { t = subAll(re, t, w) }
     return t.filter { ch in  // emoji aren't spoken (Apple's voice reads their names); digits, # and * are "emoji" too, so keep those
         guard let u = ch.unicodeScalars.first, u.properties.isEmoji else { return true }
         return !(u.properties.isEmojiPresentation || ch.unicodeScalars.count > 1)
@@ -279,9 +318,13 @@ let dwimVerbs = try! NSRegularExpression(pattern: #"\b(?:un-?park|park|shelve|sn
     + #"release (?:the )?hold|lift (?:the )?hold|remove (?:the )?hold|clear (?:the )?hold|ok to merge|rebase|put (?:\w+ ){0,4}aside|bring (?:\w+ ){0,4}back|"#
     + #"fix(?:es|ing)? (?:the |its |their )?(?:ci|build|builds|pipelines?|tests?|red|(?:merge )?conflicts?)|fix (?:for )?ci|ci fix(?:es)?|get (?:\w+ ){0,3}green|put .{1,80} on ice|"#
     + #"(?:address|answer|fix|resolve|handle)(?:es)? (?:the |its |their )?(?:review |open )?(?:threads|comments|feedback|review))\b"#, options: [.caseInsensitive])
+private let dwimQuestionLead = try! NSRegularExpression(pattern: #"^(?:why|how|what|when|where|who|should|could|would|is|are|did|does|do you|can you explain)\b"#, options: [.caseInsensitive])
 func dwimCandidate(_ t: String) -> Bool {
     let s = t.trimmingCharacters(in: .whitespacesAndNewlines)
-    return !s.isEmpty && s.count <= 300 && !s.contains("\n") && dwimVerbs.firstMatch(in: s, range: NSRange(s.startIndex..., in: s)) != nil
+    guard !s.isEmpty, s.count <= 300, !s.contains("\n"), !s.hasSuffix("?") else { return false }
+    let full = NSRange(s.startIndex..., in: s)
+    if dwimQuestionLead.firstMatch(in: s, range: full) != nil { return false }
+    return dwimVerbs.firstMatch(in: s, range: full) != nil
 }
 /// The snapshot facts dwim.py reads, trimmed: the stage card and the router want names, goals, MRs, moves and lifecycle, not pages.
 func dwimPucks(_ pucks: [[String: Any]]) -> [[String: Any]] {
@@ -582,7 +625,7 @@ func statusLine(_ raw: String, shown: [String]) -> String? {
 /// The reply's [screen] detail is on its way: the block streaming now has one and no step has started since its text (else it was
 /// commentary before more work, and the quiet that follows still gets lines).
 /// How often a streaming [screen] text is sent to the stage at most (#208): the page isn't called per token.
-let streamEvery = 0.1
+let streamEvery = 0.05
 /// The [screen] text as far as it can be shown while it streams: its Options line (the buttons, never on the stage) and a last
 /// line that may yet become one ("Opt…") held back, as is a fence that may yet open a ```stage block (never on the page as code);
 /// the page holds back half-written markdown itself.

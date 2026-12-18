@@ -123,7 +123,7 @@ def config():
     return {**DEFAULTS, **raw}
 
 
-CONFIG = config()
+CONFIG = _config_store.shared_config()
 BOT = CONFIG["review_bot"]
 NOW_MS = time.time() * 1000
 DEAD_RE, LIMIT_RE = ade_common.DEAD_RE, ade_common.LIMIT_RE  # an agent logged out / out of usage, in any harness's words

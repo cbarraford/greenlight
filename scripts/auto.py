@@ -237,6 +237,10 @@ def process_start(pid):
     try:
         return Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].split()[19]
     except (OSError, IndexError):
+        from _gl import proc as _gl_proc  # noqa: PLC0415
+
+        if birth := _gl_proc.darwin_process_start(pid):
+            return birth
         try:
             return subprocess.run(["ps", "-p", str(pid), "-o", "lstart="], capture_output=True,
                                   text=True, timeout=2, check=True).stdout.strip() or None

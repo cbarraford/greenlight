@@ -203,9 +203,54 @@ func posixLoginShell() -> String {
     return nonPosixShells.contains(base) ? "/bin/zsh" : sh
 }
 
+private let loginEnvLock = NSLock()
+nonisolated(unsafe) private var loginEnvLoaded = false
+nonisolated(unsafe) private var loginEnvValue: [String: String]?
+
+/// Capture the user's login shell environment once so local RPCs can run under fast `/bin/sh -c`
+/// (~13 ms) instead of spawning a full login shell `zsh -lc` (~155 ms) on every Chief turn.
+func cachedLoginEnv() -> [String: String]? {
+    if uitest || selftest { return nil }
+    loginEnvLock.lock()
+    if loginEnvLoaded {
+        let cached = loginEnvValue
+        loginEnvLock.unlock()
+        return cached
+    }
+    loginEnvLock.unlock()
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: posixLoginShell())
+    p.arguments = ["-lc", "/usr/bin/env -0"]
+    let out = Pipe()
+    p.standardOutput = out
+    p.standardError = FileHandle.nullDevice
+    var parsed: [String: String]? = nil
+    if (try? p.run()) != nil {
+        let data = out.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        if p.terminationStatus == 0 && !data.isEmpty {
+            var env = [String: String]()
+            for chunk in data.split(separator: 0) {
+                let s = String(decoding: chunk, as: UTF8.self)
+                if let eq = s.firstIndex(of: "=") {
+                    let k = String(s[..<eq])
+                    if !k.isEmpty { env[k] = String(s[s.index(after: eq)...]) }
+                }
+            }
+            if !env.isEmpty { parsed = env }
+        }
+    }
+    loginEnvLock.lock()
+    if !loginEnvLoaded { loginEnvValue = parsed; loginEnvLoaded = true }
+    let res = loginEnvValue
+    loginEnvLock.unlock()
+    return res
+}
+
 func remoteArgv(_ remote: String, on host: String = host, muxSocket: String? = nil) -> (String, [String]) {
     if host.isEmpty || host == "local" {
         if uitest || selftest { return ("/bin/sh", ["-c", remote]) }
+        if cachedLoginEnv() != nil { return ("/bin/sh", ["-c", localBackendPrefix() + remote]) }
         return (posixLoginShell(), ["-lc", localBackendPrefix() + remote])
     }
     if let muxSocket {

@@ -4,7 +4,7 @@ import os
 import re
 from pathlib import Path
 
-import greenlight
+from _gl import config_store as _gl_config_store
 
 ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,39}\Z")
 DIRECTORY = {"claude": ("config_dir", "CLAUDE_CONFIG_DIR"), "codex": ("home", "CODEX_HOME")}
@@ -16,7 +16,7 @@ class ConfigError(ValueError):
 
 def for_harness(name):
     """Configured subscriptions, or the one implicit legacy login."""
-    harnesses = greenlight.CONFIG.get("harnesses") or {}
+    harnesses = _gl_config_store.active_config().get("harnesses") or {}
     entry = (harnesses.get(name) or {}) if isinstance(harnesses, dict) else None
     if not isinstance(entry, dict):
         raise ConfigError("config.json: harnesses must hold an object for each agent")

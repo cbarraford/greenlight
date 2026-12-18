@@ -41,6 +41,7 @@ os.environ["GREENLIGHT_TEST_LOCK"] = "held"  # a runner a test starts never wait
 def _patch_loaded_modules(monkeypatch, home: Path) -> None:
     """Re-bind module-level state paths for any already-imported Greenlight modules."""
     gl = sys.modules.get("greenlight")
+    cfg_store = sys.modules.get("_gl.config_store")
     cfg = None
     if gl is not None:
         cfg = copy.deepcopy(gl.DEFAULTS)
@@ -52,6 +53,10 @@ def _patch_loaded_modules(monkeypatch, home: Path) -> None:
         monkeypatch.setattr(gl, "UNTRUSTED", {})
         if hasattr(gl, "_REF_RESOLVED_CACHE"):
             monkeypatch.setattr(gl, "_REF_RESOLVED_CACHE", {})
+    elif cfg_store is not None:
+        cfg = copy.deepcopy(cfg_store.DEFAULTS)
+    if cfg is not None and cfg_store is not None:
+        monkeypatch.setattr(cfg_store, "_SHARED_CONFIG", cfg)
 
     bindings: dict[str, dict[str, object]] = {
         "asks": {"_spent": [float("inf")]},  # no model call from a test that didn't ask for one

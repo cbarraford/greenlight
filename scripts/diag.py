@@ -958,6 +958,21 @@ def attention(events):
     }
 
 
+def chief_lat(events):
+    """End-to-end Chief turn latency from the Mac app's `chief_lat` events (ms: turn, first token, first TTS, done)."""
+    rows = [e for e in events if e.get("kind") == "chief_lat"]
+    out: dict[str, Any] = {
+        "n": len(rows),
+        "via": _tally_tokens(rows, "via", default="typed"),
+        "host_kind": _tally_tokens(rows, "host_kind", default="local"),
+    }
+    for k in ("turn_ms", "first_ms", "tts_ms", "done_ms"):
+        vals = [float(e[k]) for e in rows if _is_real(e.get(k)) and e[k] >= 0]
+        if vals:
+            out[k] = {"n": len(vals), "p50": pct(vals, .5), "p95": pct(vals, .95)}
+    return out
+
+
 def ade_name():
     """The workspace backend in use (ade.py), or "invalid" when GREENLIGHT_ADE names none."""
     try:
@@ -987,6 +1002,7 @@ def summary(after, events=None):
         "spans_unversioned_app": spans(list(filter(unversioned_app, events))),
         "usage": usage(events),
         "stage": stage(events),
+        "chief_lat": chief_lat(events),
         "app": app_health(events),
         "attention": attention(events),
         "automations": automations(),

@@ -298,6 +298,7 @@ final class SSHExecutor: RemoteExecutor {
         let (exe, args) = remoteArgv(remote, on: h, muxSocket: rpcSlot?.sockPath)
         p.executableURL = URL(fileURLWithPath: exe)
         p.arguments = args
+        if isLocalHost(h), let env = cachedLoginEnv() { p.environment = env }
         let inPipe = Pipe(), out = Pipe()
         p.standardInput = inPipe
         p.standardOutput = out

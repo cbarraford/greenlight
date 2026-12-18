@@ -1,0 +1,239 @@
+"""Fast-path CLI entry for `chat.py send` and `chat.py follow` before heavy imports.
+
+Spawns `chat.py _run` and streams `turns/<tid>.jsonl` via `kqueue` (macOS/BSD) or `sleep`
+without importing `harness`, `chief_perms`, `decisions`, `tasks`, `attach`, or `chat_norm`.
+"""
+from __future__ import annotations
+
+import contextlib
+import fcntl
+import glob
+import json
+import os
+import re
+import select
+import subprocess
+import sys
+import time
+import uuid
+from typing import Any
+
+from _gl import proc as _gl_proc
+
+TURNS = "turns"
+TURN_ID = re.compile(r"[0-9a-f]{32}")
+TURN_GEN = "GREENLIGHT_TURN_GENERATION"
+TURN_KEEP = 86400
+TURN_GRACE = 5
+GENERATION = "generation"
+END = {"e": "end"}
+QUICK = frozenset({"new", "stop", "bg", "bgstop", "allow", "_run", "_check_merge", "_warm"})
+
+
+def _chat_dir() -> str:
+    return os.path.expanduser(
+        os.environ.get("CHAT_DIR") or os.path.join(os.environ.get("GREENLIGHT_HOME") or "~/.greenlight", "chat")
+    )
+
+
+def _turn_paths(chat_dir: str, tid: str) -> tuple[str, str, str]:
+    base = os.path.join(chat_dir, TURNS, tid)
+    return base + ".jsonl", base + ".json", base + ".in"
+
+
+def _write_private(path: str, content: str) -> None:
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as fh:
+        fh.write(content)
+    os.replace(tmp, path)
+
+
+def _runner_alive(chat_dir: str, tid: str, process_start_fn: Any = None) -> bool:
+    log, meta, _ = _turn_paths(chat_dir, tid)
+    proc_fn = _gl_proc.process_start if process_start_fn is None else process_start_fn
+    try:
+        with open(meta) as fh:
+            rec = json.load(fh)
+        if not rec.get("birth"):
+            os.kill(int(rec["pid"]), 0)
+            return True
+        return bool(proc_fn(int(rec["pid"])) == rec["birth"])
+    except ProcessLookupError:
+        return False
+    except (OSError, ValueError, KeyError, TypeError):
+        with contextlib.suppress(OSError):
+            return time.time() - os.path.getmtime(log) < TURN_GRACE
+        return False
+
+
+def _prune_old_turns(chat_dir: str) -> None:
+    now = time.time()
+    for log in glob.glob(os.path.join(chat_dir, TURNS, "*.jsonl")):
+        tid = os.path.basename(log)[:-6]
+        with contextlib.suppress(OSError):
+            if TURN_ID.fullmatch(tid) and now - os.path.getmtime(log) > TURN_KEEP and not _runner_alive(chat_dir, tid):
+                for f in _turn_paths(chat_dir, tid):
+                    with contextlib.suppress(FileNotFoundError):
+                        os.remove(f)
+
+
+def _read_generation(chat_dir: str) -> str:
+    os.makedirs(chat_dir, mode=0o700, exist_ok=True)
+    with contextlib.suppress(OSError):
+        os.chmod(chat_dir, 0o700)
+    lock_path = os.path.join(chat_dir, "scope.lock")
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        gen_path = os.path.join(chat_dir, GENERATION)
+        try:
+            with open(gen_path) as fh:
+                val = fh.read().strip()
+            if val:
+                return val
+        except OSError:
+            pass
+        val = uuid.uuid4().hex
+        _write_private(gen_path, val)
+        return val
+    finally:
+        with contextlib.suppress(OSError):
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+class FileWaiter:
+    """Wait for writes to an open file using kqueue (macOS/BSD) with sleep fallback."""
+
+    def __init__(self, fh: Any) -> None:
+        self._kq: Any = None
+        kqueue_fn = getattr(select, "kqueue", None)
+        kevent_fn = getattr(select, "kevent", None)
+        vnode = getattr(select, "KQ_FILTER_VNODE", None)
+        if kqueue_fn is not None and kevent_fn is not None and vnode is not None:
+            try:
+                kq = kqueue_fn()
+                fflags = (
+                    getattr(select, "KQ_NOTE_WRITE", 0)
+                    | getattr(select, "KQ_NOTE_EXTEND", 0)
+                    | getattr(select, "KQ_NOTE_DELETE", 0)
+                    | getattr(select, "KQ_NOTE_RENAME", 0)
+                )
+                ev = kevent_fn(
+                    fh.fileno(),
+                    filter=vnode,
+                    flags=getattr(select, "KQ_EV_ADD", 0) | getattr(select, "KQ_EV_CLEAR", 0),
+                    fflags=fflags,
+                )
+                kq.control([ev], 0, 0)
+                self._kq = kq
+            except OSError:
+                self._kq = None
+
+    def wait(self, timeout: float) -> None:
+        if self._kq is not None:
+            try:
+                self._kq.control(None, 4, timeout)
+                return
+            except OSError:
+                pass
+        time.sleep(timeout)
+
+    def close(self) -> None:
+        if self._kq is not None:
+            with contextlib.suppress(OSError):
+                self._kq.close()
+            self._kq = None
+
+
+def follow_stream(chat_dir: str, tid: str, poll: float = 0.1, child: Any = None, alive_fn: Any = None) -> int:
+    """Stream turn events from `turns/<tid>.jsonl` with kernel-wakeup latency."""
+    log, _, _ = _turn_paths(chat_dir, tid)
+    if not TURN_ID.fullmatch(tid or "") or not os.path.exists(log):
+        return 3
+    check_alive = (lambda t: _runner_alive(chat_dir, t)) if alive_fn is None else alive_fn
+    done, pos, last_look = False, 0, False
+    with open(log, "rb") as fh:
+        waiter = FileWaiter(fh)
+        try:
+            while True:
+                fh.seek(pos)
+                chunk = fh.read()
+                lines = chunk.split(b"\n")
+                for raw in lines[:-1]:
+                    pos += len(raw) + 1
+                    try:
+                        j = json.loads(raw)
+                    except ValueError:
+                        continue
+                    if not isinstance(j, dict):
+                        continue
+                    if j == END:
+                        return 0 if done else _emit_ended()
+                    done = done or j.get("e") == "done"
+                    sys.stdout.write(raw.decode("utf-8", "replace") + "\n")
+                    sys.stdout.flush()
+                if lines[:-1]:
+                    continue
+                if last_look:
+                    return 0 if done else _emit_ended()
+                if child is not None:
+                    child.poll()
+                if not check_alive(tid):
+                    last_look = True
+                    continue
+                waiter.wait(poll)
+        finally:
+            waiter.close()
+
+
+def _emit_ended() -> int:
+    print(
+        json.dumps({"e": "done", "ok": False, "text": "This reply stopped before it finished.", "context": 0, "window": None, "ms": None}),
+        flush=True,
+    )
+    return 0
+
+
+def maybe_run_fast(chat_script: str, argv: list[str]) -> int | None:
+    """Handle `_warm`, `send`, `compact`, and `follow` without importing full `chat.py`."""
+    cmd = argv[0] if argv else "send"
+    if cmd == "_warm":
+        from chat_core import warm_pool  # noqa: PLC0415
+
+        return warm_pool.serve_forever(argv[1] if len(argv) > 1 else _chat_dir())
+    if cmd in QUICK:
+        return None
+    chat_dir = _chat_dir()
+    os.makedirs(chat_dir, mode=0o700, exist_ok=True)
+    with contextlib.suppress(OSError):
+        os.chmod(chat_dir, 0o700)
+    if cmd == "follow":
+        return follow_stream(chat_dir, argv[1] if len(argv) > 1 else "")
+    turns_dir = os.path.join(chat_dir, TURNS)
+    os.makedirs(turns_dir, mode=0o700, exist_ok=True)
+    with contextlib.suppress(OSError):
+        os.chmod(turns_dir, 0o700)
+    _prune_old_turns(chat_dir)
+    data = "" if cmd == "compact" else sys.stdin.read()
+    tid = uuid.uuid4().hex
+    log, meta, inp = _turn_paths(chat_dir, tid)
+    with os.fdopen(os.open(inp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as fh:
+        fh.write(data)
+    gen = _read_generation(chat_dir)
+    out = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_APPEND, 0o600)
+    try:
+        p = subprocess.Popen(
+            [sys.executable, chat_script, "_run", tid, *argv],
+            stdin=subprocess.DEVNULL,
+            stdout=out,
+            stderr=subprocess.DEVNULL,
+            cwd=chat_dir,
+            start_new_session=True,
+            env=os.environ | {TURN_GEN: gen},
+        )
+    finally:
+        os.close(out)
+    _write_private(meta, json.dumps({"pid": p.pid, "birth": _gl_proc.process_start(p.pid)}))
+    print(json.dumps({"e": "turn", "id": tid}), flush=True)
+    return follow_stream(chat_dir, tid, child=p)

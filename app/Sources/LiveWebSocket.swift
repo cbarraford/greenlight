@@ -45,10 +45,13 @@ func liveStart(voice: String, instructions: String = liveRule) -> [String: Any] 
 func liveRead(_ delegation: String, _ text: String) -> [String: Any] {
     ["type": "session.instructions.append", "delegation_id": delegation, "content": sayExactly(text)]
 }
+private let sayTagRe = try! NSRegularExpression(pattern: #"<\s*/?\s*say\b[^>]*>"#, options: [.caseInsensitive])
+private let liveCaptionRe = try! NSRegularExpression(pattern: #"\s*\[[^\]]*\]"#)
+
 /// The read-aloud wording around Chief's lines. No say tag of their own, even one a strip would make (</s</say>ay>), so the block ends only where it should.
 func sayExactly(_ text: String) -> String {
     var t = text
-    while let r = t.range(of: #"<\s*/?\s*say\b[^>]*>"#, options: [.regularExpression, .caseInsensitive]) { t.replaceSubrange(r, with: "") }
+    while let m = sayTagRe.firstMatch(in: t, range: NSRange(t.startIndex..., in: t)), let r = Range(m.range, in: t) { t.replaceSubrange(r, with: "") }
     return "Say the following aloud exactly as written, word for word, without an introduction or explanation. "
         + "Punctuation and symbols are for phrasing; never read them out: <say>\(t)</say>"
 }
@@ -62,7 +65,7 @@ func cueHeard(_ cue: String, _ said: String) -> Bool {
     said.lowercased().components(separatedBy: CharacterSet.letters.inverted).filter { !$0.isEmpty }.joined(separator: " ").contains(cue)
 }
 /// Its transcript, as a caption: without the sound notes it adds ("[mouth noise]").
-func liveCaption(_ s: String) -> String { s.replacingOccurrences(of: #"\s*\[[^\]]*\]"#, with: "", options: .regularExpression) }
+func liveCaption(_ s: String) -> String { liveCaptionRe.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: "") }
 /// 16-bit PCM loud enough to be speech, not the silence GPT-Live streams between turns.
 func audible(_ pcm: Data) -> Bool {
     let n = pcm.count / 2
@@ -249,14 +252,22 @@ final class LiveVoice {
     private func isCurrent(_ g: Int) -> Bool { genLock.lock(); defer { genLock.unlock() }; return liveGen == g }
     private var sock: Sock?
     var pending = Data(), on: ((LiveEvent) -> Void)?
+    /// Optional off-main-thread PCM decode target: when set, `audible()` + 24 kHz Float32 conversion run on `live.q` before main dispatch.
+    var audioFormat: AVAudioFormat?
+    var onAudio: ((Int, Bool, AVAudioPCMBuffer?) -> Void)?
     /// Where the socket goes: the API's host over TLS; the selftest's fake server is plain TCP on this Mac.
     var endpoint: (host: String, port: UInt16, tls: Bool)?
     /// The last open's, to resume it (Gemini Live: Google documents connections of about 10 minutes) with the newest handle.
     private var last: (key: String, voice: String, preview: Bool)?, handle: String?
-    var resumable: Bool { q.sync { handle != nil } && last != nil }
+    private var hasHandle = false
+    var resumable: Bool {
+        genLock.lock(); let h = hasHandle; genLock.unlock()
+        return h && last != nil
+    }
 
     func open(_ key: String, voice: String? = nil, preview: Bool = false, _ on: @escaping (LiveEvent) -> Void) {
-        q.sync { handle = nil }
+        genLock.lock(); hasHandle = false; genLock.unlock()
+        q.async { self.handle = nil }
         start(key, voice ?? api.voice, preview, nil, on)
     }
     /// The same session on a new connection, from where the last handle left it (its .started doesn't restart voice mode).
@@ -347,10 +358,36 @@ final class LiveVoice {
             case .text(let p), .binary(let p):
                 let es = s.api.events(p)
                 for e in es {
-                    if case .resumable(let h) = e { handle = h }
+                    if case .resumable(let h) = e {
+                        handle = h
+                        genLock.lock(); hasHandle = true; genLock.unlock()
+                    }
                     if e == .started, !s.started { s.started = true; flush(s) }
                 }
-                if !es.isEmpty { DispatchQueue.main.async { if self.isCurrent(s.gen) { es.forEach { self.on?($0) } } } }
+                if !es.isEmpty {
+                    let fmt = self.audioFormat, audioCb = self.onAudio
+                    if let fmt, let audioCb, es.contains(where: { if case .audio = $0 { return true }; return false }) {
+                        // Decode PCM (audible RMS + Int16->Float32) off the main thread on `live.q`.
+                        enum Dispatched { case event(LiveEvent), audio(Int, Bool, AVAudioPCMBuffer?) }
+                        let batch: [Dispatched] = es.map { e in
+                            if case .audio(let pcm) = e {
+                                return .audio(pcm.count, audible(pcm), Speech.shared.floatBuf24k(pcm, format: fmt))
+                            }
+                            return .event(e)
+                        }
+                        DispatchQueue.main.async {
+                            guard self.isCurrent(s.gen) else { return }
+                            for item in batch {
+                                switch item {
+                                case .event(let e): self.on?(e)
+                                case .audio(let n, let aud, let buf): audioCb(n, aud, buf)
+                                }
+                            }
+                        }
+                    } else {
+                        DispatchQueue.main.async { if self.isCurrent(s.gen) { es.forEach { self.on?($0) } } }
+                    }
+                }
             case .ping(let p): s.c.send(content: wsFrame(0xA, p), completion: .contentProcessed { _ in })
             case .pong: break
             case .close(let c, let why):
@@ -393,7 +430,7 @@ final class LiveVoice {
         q.async {
             guard let k = self.sock, !k.dead, k.open else { self.pending = Data(); return }
             self.pending += self.muted ? Data(count: n) : d
-            guard self.pending.count >= Int(k.api.micRate) / 5 else { return }  // 100 ms of 16-bit samples
+            guard self.pending.count >= Int(k.api.micRate) / 25 else { return }  // 20 ms of 16-bit samples
             let o = k.api.audio(self.pending.base64EncodedString())
             self.pending = Data()
             if let j = try? JSONSerialization.data(withJSONObject: o), let s = String(data: j, encoding: .utf8) { self.write(k, s) }

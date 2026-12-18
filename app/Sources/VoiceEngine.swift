@@ -71,10 +71,10 @@ final class Voice: NSObject, ObservableObject {
     var toldFallback = ""  // the reason the chat was last told, so each is said once
     var claimedAt = 0.0  // when this app's voice mode started, for voiceYields (another Greenlight starting later takes over)
     var bargeIn: Bool { ud.object(forKey: "voiceBargeIn") as? Bool ?? true }
-    var pause: Double { ud.object(forKey: "voicePause") as? Double ?? 1.1 }  // seconds of quiet that end your turn; hardware and rooms differ
+    var pause: Double { ud.object(forKey: "voicePause") as? Double ?? 0.75 }  // seconds of quiet that end your turn; hardware and rooms differ
     var engine = AVAudioEngine()  // replaced by freshEngine() after a start that failed
     let player = AVAudioPlayerNode(), synth = AVSpeechSynthesizer()
-    let speechFormat = AVAudioFormat(standardFormatWithSampleRate: 22050, channels: 1)!, micFormat = AVAudioFormat(standardFormatWithSampleRate: 16000, channels: 1)!
+    let speechFormat = AVAudioFormat(standardFormatWithSampleRate: 24000, channels: 1)!, micFormat = AVAudioFormat(standardFormatWithSampleRate: 16000, channels: 1)!
     let rec = SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
     let audioTap = VoiceAudioTapState()
     var audioPins = VoiceAudioPinState()
@@ -129,7 +129,7 @@ final class Voice: NSObject, ObservableObject {
     var handleFresh = true  // no reading since a handle that came with no call open (one from before a reading goes back to before it)
     var handleWait = 10.0  // how long a move waits for one, then goes with the handle it has (Google's close would use that one too)
     var lastIn = Date.distantPast, inPause = 3.0  // when it last heard you; a move waits this long for what you said to be handed off
-    var handOffDelay = 0.4  // how long handOffSoon waits for trailing input transcription (up to 3 tries)
+    var handOffDelay = 0.10  // how long handOffSoon waits for trailing input transcription (up to 3 tries)
     var lastResume = Date.distantPast  // when a close last sent it to a new connection: another close within a minute ends voice mode
     static let best: AVSpeechSynthesisVoice? = {
         let en = AVSpeechSynthesisVoice.speechVoices().filter { $0.language.hasPrefix("en") }
@@ -476,7 +476,7 @@ final class Voice: NSObject, ObservableObject {
     var pttOn: Bool { ptt && !isLive }
     static var pttKey: Int { (ud.object(forKey: "pttKey") as? Int).flatMap { (0..<128).contains($0) ? $0 : nil } ?? kVK_Space }
     /// How long the mic keeps listening after you let go, so the last word's recognition lands before the turn goes.
-    static let pttTail = 0.35
+    static let pttTail = 0.20
     private var pttGen = 0
 
     func pttDown() {

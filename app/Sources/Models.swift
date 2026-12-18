@@ -714,6 +714,9 @@ final class Run: ObservableObject {
     var refollows = 0  // times followed again since the connection dropped, without a new event since
     var applied = 0, seen = 0  // the turn's events handled so far, and those the current follow has sent: a refollow skips what's applied
     var resumed = false  // picked up at launch, not sent from this one
+    let startUptime = ProcessInfo.processInfo.systemUptime
+    var turnMs: Int?, firstTokenMs: Int?, firstTtsMs: Int?
+    var voiceVia = "typed"
     init(_ q: String, on h: String = host) { question = q; runHost = h; status = "Connecting to \(hostDisplayName(h))" }
 }
 
@@ -887,10 +890,10 @@ nonisolated(unsafe) private let mdCache: NSCache<NSString, MDAttrBox> = {
     return c
 }()
 
-func md(_ s: String) -> AttributedString {
+func md(_ s: String, cache: Bool = true) -> AttributedString {
     if s.isEmpty { return AttributedString() }
     let key = s as NSString
-    if let hit = mdCache.object(forKey: key) { return hit.value }
+    if cache, let hit = mdCache.object(forKey: key) { return hit.value }
     let linked: String
     if s.contains("http://") || s.contains("https://") {
         let range = NSRange(s.startIndex..., in: s)
@@ -899,8 +902,21 @@ func md(_ s: String) -> AttributedString {
         linked = s
     }
     let out = (try? AttributedString(markdown: linked, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(s)
-    if s.utf8.count <= 16_384 { mdCache.setObject(MDAttrBox(out), forKey: key) }
+    if cache && s.utf8.count <= 16_384 { mdCache.setObject(MDAttrBox(out), forKey: key) }
     return out
+}
+
+/// Incremental markdown for streaming Chief replies: freezes completed paragraphs in `mdCache`
+/// and parses only the active trailing paragraph without polluting `mdCache`.
+func mdStreaming(_ s: String) -> AttributedString {
+    if s.isEmpty { return AttributedString() }
+    guard let split = s.range(of: "\n\n", options: .backwards) else {
+        return md(s, cache: false)
+    }
+    var head = md(String(s[..<split.upperBound]), cache: true)
+    let tail = s[split.upperBound...]
+    if !tail.isEmpty { head.append(md(String(tail), cache: false)) }
+    return head
 }
 
 // MARK: "All clear until …" Desk status, menu bar mark & check-in telemetry (#650)

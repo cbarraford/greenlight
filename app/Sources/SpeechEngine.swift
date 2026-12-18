@@ -54,14 +54,37 @@ final class Speech {
         return b
     }
 
+    /// Direct 24 kHz Int16 mono -> Float32 mono conversion (zero AVAudioConverter/resampler latency).
+    func floatBuf24k(_ d: Data, format: AVAudioFormat) -> AVAudioPCMBuffer? {
+        let frames = d.count / 2
+        guard frames > 0, let out = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frames)),
+              let dst = out.floatChannelData?[0] else { return nil }
+        out.frameLength = AVAudioFrameCount(frames)
+        d.withUnsafeBytes { raw in
+            let src = raw.bindMemory(to: Int16.self)
+            let scale: Float = 1.0 / 32768.0
+            for i in 0..<frames { dst[i] = Float(src[i]) * scale }
+        }
+        return out
+    }
+
+    private var cachedElevenKey: String?
+
+    func clearElevenKeyCache() { q.async { self.cachedElevenKey = nil } }
+
     func eleven(_ text: String) -> Data? {
         if let stuck { status = stuck; return nil }
         let fail = { (why: String, hard: Bool) -> Data? in
             NSLog("ElevenLabs: %@", why)
-            self.status = why; if hard { self.stuck = why }
+            self.status = why; if hard { self.stuck = why; self.cachedElevenKey = nil }
             return nil
         }
-        guard let key = keychain("elevenlabs"), !key.isEmpty else {
+        let key: String
+        if let cached = cachedElevenKey, !cached.isEmpty {
+            key = cached
+        } else if let k = keychain("elevenlabs"), !k.isEmpty {
+            cachedElevenKey = k; key = k
+        } else {
             return fail("No ElevenLabs key, or the Keychain didn't let Greenlight read it: Set key… again", true)
         }
         let id = elevenVoice.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? ""

@@ -13,7 +13,7 @@ from typing import Any
 
 import ade_common
 import diag
-import greenlight
+from _gl import config_store as _gl_config_store, paths as _gl_paths
 import subscriptions
 from _gl import harnesses_gen
 from _gl import state_io
@@ -74,7 +74,7 @@ def fallback_reason(text: str | None, *, missing: bool = False) -> str | None:
 
 
 def _limits_path() -> Path:
-    return greenlight.STATE / "provider-limits.json"
+    return _gl_paths.state_path("provider-limits.json")
 
 
 def _limits_lock():
@@ -168,7 +168,7 @@ def _usage_entry(name: str) -> dict[str, Any] | None:
     global _USAGE_CACHE
     if os.environ.get("GREENLIGHT_USAGE") == "off":
         return None
-    path = greenlight.STATE / "usage.json"
+    path = _gl_paths.state_path("usage.json")
     try:
         st = path.stat()
         key = (str(path), *diag.stat_key(path, st))
@@ -234,7 +234,7 @@ def _capped_usage_reset(name: str, model: str | None, now: float) -> tuple[bool,
 
 def effective_model(name: str, model: str | None = None) -> str | None:
     name, _ = subscriptions.split(name)
-    configured = ((greenlight.CONFIG.get("harnesses") or {}).get(name) or {}).get("model")
+    configured = ((_gl_config_store.active_config().get("harnesses") or {}).get(name) or {}).get("model")
     return model or (configured if isinstance(configured, str) else None)
 
 

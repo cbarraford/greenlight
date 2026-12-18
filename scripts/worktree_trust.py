@@ -16,7 +16,7 @@ from typing import Any
 import ade_common
 import bins
 import diag
-import greenlight
+from _gl import paths as _gl_paths
 
 _REVIEW_BRANCH_RE = re.compile(r"^(?:(?:mr|pr)-\d+(?:-.*)?|(?:pull|pr|mr|merge-requests)/\d+(?:/.*)?)$", re.I)
 _REVIEW_GOAL_RE = re.compile(r"^\s*review\s+(?:!|#)\d+\b", re.I)
@@ -26,7 +26,7 @@ _UNTRUSTED_KEY = "greenlightUntrusted"  # branch.<name>.greenlightUntrusted: mar
 
 
 def _own_worktrees_path() -> Path:
-    return greenlight.STATE / "own_worktrees.json"
+    return _gl_paths.state_path("own_worktrees.json")
 
 
 def _canonical_path(path: str) -> str:
@@ -703,7 +703,7 @@ def _untrusted_verdicts(cwd: str) -> list[dict]:
             if isinstance(k, str) and isinstance(goal, str) and _REVIEW_GOAL_RE.match(goal) and _matches_any_path(k, targets):
                 out.append({})
     try:
-        with open(greenlight.STATE / "last.json") as f:
+        with open(_gl_paths.state_path("last.json")) as f:
             raw = json.load(f)
     except (OSError, ValueError):
         return out

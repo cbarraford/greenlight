@@ -18,8 +18,12 @@ def home() -> Path:
 
 
 def state_path(*parts: str | os.PathLike[str]) -> Path:
-    """Return a path inside the active Greenlight state directory."""
-    return home().joinpath(*parts) if parts else home()
+    """Return a path inside the active Greenlight state directory (honors `greenlight.STATE` if already loaded)."""
+    import sys  # noqa: PLC0415
+
+    gl = sys.modules.get("greenlight")
+    base = gl.STATE if gl is not None and isinstance(getattr(gl, "STATE", None), Path) else home()
+    return base.joinpath(*parts) if parts else base
 
 
 def ensure_home(mode: int = 0o700) -> Path:

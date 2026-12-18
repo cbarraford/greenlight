@@ -1754,6 +1754,13 @@ final class Core: ObservableObject {
 
     /// tellDone: a chat turn (all but Compact) takes the buttons pressed since the last one (acted) as chat.py's --done, kept
     /// out of the message so its reply header and the check-in/watch marker still lead it (decisions.heard, turn_kind).
+    /// Pre-warm the SSH ControlMaster pool for Chief's host while the user starts speaking or typing.
+    func prewarmChatMux() {
+        let h = chatHost
+        guard !isLocalHost(h) else { return }
+        sshRpcMux?.warm(h)
+    }
+
     private func start(_ r: Run, _ remote: String, tellDone: Bool = true, stdin: String) {
         run = r
         var remote = remote
@@ -1762,10 +1769,11 @@ final class Core: ObservableObject {
             remote += " --done " + shellQuote(r.told.joined(separator: "\n"))
         }
         r.model = model
+        r.voiceVia = !r.spoken ? "typed" : (voice.isLive ? (voice.live.api.holdsCalls ? "live_gemini" : "live_openai") : "local_voice")
         tps = 0; outTok = 0
         log(.chief, name, .status, r.watch ? "watch: \(r.question)" : r.checkIn ? "check-in: \(r.question)" : "asked: \(r.question)")
         if !r.watch && !r.checkIn { voice.began(r) }
-        proc = executor.stream(remote, on: r.runHost, stdin: stdin, mux: false, onLine: { [weak self] l in self?.event(l, r) }, onFinish: { [weak self] result in
+        proc = executor.stream(remote, on: r.runHost, stdin: stdin, mux: true, onLine: { [weak self] l in self?.event(l, r) }, onFinish: { [weak self] result in
             guard let self, self.run === r, !r.gotDone else { return }
             self.lost(r, result.exitCode)
         })
@@ -1791,7 +1799,7 @@ final class Core: ObservableObject {
     /// and `send` streamed the same lines), so a refollow neither logs nor speaks anything twice.
     private func followTurn(_ r: Run, _ id: String) {
         r.seen = 0
-        proc = executor.stream("\(chief(on: r.runHost)) follow \(shellQuote(id))", on: r.runHost, mux: false, onLine: { [weak self] l in
+        proc = executor.stream("\(chief(on: r.runHost)) follow \(shellQuote(id))", on: r.runHost, mux: true, onLine: { [weak self] l in
             guard Core.turnLine(l) != nil else { return }  // counted as event() counts them
             r.seen += 1
             guard r.seen > r.applied else { return }
@@ -1851,6 +1859,7 @@ final class Core: ObservableObject {
         switch e {
         case "turn":
             guard let id = j["id"] as? String else { break }
+            if r.turnMs == nil { r.turnMs = Int(((ProcessInfo.processInfo.systemUptime - r.startUptime) * 1000).rounded()) }
             r.turnId = id
             savePending(r, id)
         case "fallback":
@@ -1918,14 +1927,31 @@ final class Core: ObservableObject {
         case "think": log(.chief, name, .think, j["delta"] as? String ?? "")
         case "text_reset": r.open = r.open ?? staged(r.live).open; r.live = ""; voice.said = 0; voice.textReset()  // an [open: …] in a block the next one replaces still counts
         case "text":  // a whole message (codex, opencode) shows but isn't spoken yet: it may be a progress note the reply restates;
+            if r.firstTokenMs == nil { r.firstTokenMs = Int(((ProcessInfo.processInfo.systemUptime - r.startUptime) * 1000).rounded()) }
             r.live += j["delta"] as? String ?? ""; r.textAt = Date()  // finished() speaks the reply (from said = 0) at done
             if !r.watch && !r.checkIn && j["whole"] as? Bool != true { voice.live(r) }
         case "usage":
-            if let c = j["context"] as? Int, c > 0, !r.meterStale { context = c }
-            if let t = j["tps"] as? Double { tps = t; if t > 0 { lastTps = t } }
-            if let o = j["out"] as? Int { outTok = o }
+            if let c = j["context"] as? Int, c > 0, !r.meterStale, c != context { context = c }
+            if let t = j["tps"] as? Double {
+                if Int(t) != Int(tps) { tps = t }
+                if t > 0 { lastTps = t }
+            }
+            if let o = j["out"] as? Int, o != outTok { outTok = o }
         case "done":
             r.gotDone = true
+            if !r.resumed && !r.watch && !r.checkIn {
+                var lat: [String: Any] = [
+                    "via": r.voiceVia,
+                    "host_kind": isLocalHost(r.runHost) ? "local" : "remote",
+                    "engine": harnessOf(r.model),
+                    "result": (j["ok"] as? Bool ?? false) ? "ok" : "err",
+                    "done_ms": Int(((ProcessInfo.processInfo.systemUptime - r.startUptime) * 1000).rounded()),
+                ]
+                if let v = r.turnMs { lat["turn_ms"] = v }
+                if let v = r.firstTokenMs { lat["first_ms"] = v }
+                if let v = r.firstTtsMs { lat["tts_ms"] = v }
+                Diag.event("chief_lat", lat)
+            }
             if let c = j["context"] as? Int, c > 0, !r.meterStale { context = c }
             let ok = j["ok"] as? Bool ?? false, w = j["window"] as? Int ?? 0
             if w > 0 || ok, !r.meterStale { window = w }  // a good turn without a window (codex unread, opencode, pi): unknown, not the last harness's

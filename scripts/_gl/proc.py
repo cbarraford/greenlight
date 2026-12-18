@@ -343,3 +343,92 @@ def run(
 ) -> str:
     """Run a command with centralized retry/backoff and cross-process forge concurrency caps."""
     return run_with_retries(cmd, timeout=timeout, tries=tries, cwd=cwd, pass_fds=pass_fds)
+
+
+_PROC_PIDTBSDINFO = 3
+_darwin_lib: Any = None
+_darwin_bsdinfo_cls: Any = None
+
+
+def _init_darwin_proc() -> tuple[Any, Any]:
+    global _darwin_lib, _darwin_bsdinfo_cls
+    if _darwin_lib is not None:
+        return _darwin_lib, _darwin_bsdinfo_cls
+    import ctypes  # noqa: PLC0415
+
+    class _ProcBsdInfo(ctypes.Structure):
+        _fields_ = [
+            ("pbi_flags", ctypes.c_uint32),
+            ("pbi_status", ctypes.c_uint32),
+            ("pbi_xstatus", ctypes.c_uint32),
+            ("pbi_pid", ctypes.c_uint32),
+            ("pbi_ppid", ctypes.c_uint32),
+            ("pbi_uid", ctypes.c_uint32),
+            ("pbi_gid", ctypes.c_uint32),
+            ("pbi_ruid", ctypes.c_uint32),
+            ("pbi_rgid", ctypes.c_uint32),
+            ("pbi_svuid", ctypes.c_uint32),
+            ("pbi_svgid", ctypes.c_uint32),
+            ("rfu_1", ctypes.c_uint32),
+            ("pbi_comm", ctypes.c_char * 16),
+            ("pbi_name", ctypes.c_char * 32),
+            ("pbi_nfiles", ctypes.c_uint32),
+            ("pbi_pgid", ctypes.c_uint32),
+            ("pbi_pjobc", ctypes.c_uint32),
+            ("e_tdev", ctypes.c_uint32),
+            ("e_tpgid", ctypes.c_uint32),
+            ("pbi_nice", ctypes.c_int32),
+            ("pbi_start_tvsec", ctypes.c_uint64),
+            ("pbi_start_tvusec", ctypes.c_uint64),
+        ]
+
+    lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+    lib.proc_pidinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int]
+    lib.proc_pidinfo.restype = ctypes.c_int
+    _darwin_lib, _darwin_bsdinfo_cls = lib, _ProcBsdInfo
+    return lib, _ProcBsdInfo
+
+
+def darwin_process_start(pid: int) -> str | None:
+    """Fast macOS process birth identity via `proc_pidinfo` (~1 us, zero subprocess forks)."""
+    import sys  # noqa: PLC0415
+
+    if sys.platform != "darwin" or pid <= 0:
+        return None
+    try:
+        import ctypes  # noqa: PLC0415
+
+        lib, cls = _init_darwin_proc()
+        info = cls()
+        size = ctypes.sizeof(info)
+        if lib.proc_pidinfo(int(pid), _PROC_PIDTBSDINFO, 0, ctypes.byref(info), size) == size:
+            return f"{info.pbi_start_tvsec}.{info.pbi_start_tvusec:06d}"
+    except (OSError, AttributeError, ValueError, TypeError):
+        pass
+    return None
+
+
+def process_start(pid: int) -> str | None:
+    """Process birth identity for verifying a PID marker despite PID reuse."""
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].split()[19]
+    except (OSError, IndexError):
+        pass
+    if birth := darwin_process_start(pid):
+        return birth
+    try:
+        os.kill(int(pid), 0)
+    except ProcessLookupError:
+        return None
+    except (PermissionError, OSError, ValueError, TypeError):
+        pass
+    try:
+        return subprocess.run(
+            ["ps", "-p", str(pid), "-o", "lstart="],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=True,
+        ).stdout.strip() or None
+    except (OSError, subprocess.SubprocessError):
+        return None
