@@ -2795,3 +2795,48 @@ def test_agy_fallback_passes_valid_model_flag_for_explorer_and_patcher(gl_home, 
         assert seen_cmds[0][seen_cmds[0].index("--model") + 1] == bughunt.harness.DEFAULT_AGY_MODEL
         log_text = (run_dir / "llm-explorer.log").read_text()
         assert "engine=agy rc=0 status=ok" in log_text, log_text
+
+
+def test_run_backend_fuzz_uses_fresh_subprocess_when_not_in_sys_modules():
+    """Nightly --pull updates scripts/ on disk after bughunt.py already imported greenlight/ade_common;
+    run_backend_fuzz must run fuzz_backend.py in a fresh subprocess so stale in-process modules never mix."""
+    saved = sys.modules.pop("fuzz_backend", None)
+    try:
+        finding = {
+            "oracle": "python_exception", "track": "backend_fuzz", "fixture": "tmux_bridge",
+            "title": "TOCTOU crash", "summary": "boom", "details": "tb",
+            "where": "scripts/ade_basement.py:152:tmux", "reproducible": True,
+            "repro_cmd": "python3 scripts/fuzz_backend.py --seed 20261218 --suite tmux_bridge",
+        }
+        seen_cmds = []
+
+        def fake_run(cmd, **kw):
+            seen_cmds.append((cmd, kw))
+            return subprocess.CompletedProcess(cmd, 1, stdout=json.dumps([finding]), stderr="")
+
+        with mock.patch.object(bughunt.subprocess, "run", side_effect=fake_run):
+            hits = bughunt.run_backend_fuzz(seed=20261218)
+        assert len(hits) == 1 and hits[0]["title"] == "TOCTOU crash" and hits[0]["reproducible"] is True
+        assert seen_cmds and seen_cmds[0][0][0] == sys.executable
+        assert seen_cmds[0][0][1].endswith("scripts/fuzz_backend.py")
+        assert "--seed" in seen_cmds[0][0] and "20261218" in seen_cmds[0][0] and "--json" in seen_cmds[0][0]
+        assert "fuzz_backend" not in sys.modules  # stayed out-of-process
+
+        # Clean exit 0 with empty JSON list -> no findings
+        with mock.patch.object(
+            bughunt.subprocess, "run",
+            return_value=subprocess.CompletedProcess([], 0, stdout="[]\n", stderr=""),
+        ):
+            assert bughunt.run_backend_fuzz(seed=7) == []
+
+        # Abnormal exit / non-JSON stdout -> harness_error finding
+        with mock.patch.object(
+            bughunt.subprocess, "run",
+            return_value=subprocess.CompletedProcess([], 2, stdout="not-json", stderr="ImportError: boom"),
+        ):
+            err_hits = bughunt.run_backend_fuzz(seed=9)
+        assert len(err_hits) == 1 and err_hits[0]["oracle"] == "harness_error"
+        assert "ImportError: boom" in err_hits[0]["details"]
+    finally:
+        if saved is not None:
+            sys.modules["fuzz_backend"] = saved

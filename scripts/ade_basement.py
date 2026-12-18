@@ -53,8 +53,17 @@ TMUX_SOCKET = os.environ.get("GREENLIGHT_TMUX_SOCKET") or "greenlight"
 
 
 READS = ("list-panes", "capture-pane", "display-message")
-_NO_SERVER_MSGS = ("no server running", "error connecting", "server exited unexpectedly")  # the last: a read racing its death
-_TARGET_GONE_RE = re.compile(r"can't find (?:pane|session|window)\b|session not found\b", re.I)
+_NO_SERVER_MSGS = (
+    "no server running",
+    "error connecting",
+    "server exited unexpectedly",  # a read racing its death
+    "no current target",           # last session/pane exited mid-read before server shutdown
+    "no sessions",
+)
+_TARGET_GONE_RE = re.compile(
+    r"can't find (?:pane|session|window)\b|session not found\b|no current target\b|no sessions\b",
+    re.I,
+)
 
 
 class TargetGone(RuntimeError):
@@ -111,7 +120,8 @@ def tmux(*args):
         detail = f": {e.strerror}" if e.strerror else ""
         raise RuntimeError(f"tmux at {exe} can't run ({type(e).__name__}){detail}: check bins.tmux in config.json") from None
     if p.returncode:
-        no_server = any(g in p.stderr for g in _NO_SERVER_MSGS)
+        stderr_l = p.stderr.lower()
+        no_server = any(g in stderr_l for g in _NO_SERVER_MSGS)
         if _is_untargeted_read(args) and no_server:
             return ""
         msg = f"tmux {args[0]}: {p.stderr.strip()[:300]}"

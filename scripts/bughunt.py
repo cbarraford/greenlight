@@ -2488,18 +2488,48 @@ def _wrap_external_finding(item: dict[str, Any], default_track: str, *, force_un
     return finding
 
 
-def run_backend_fuzz(seed: int = 42) -> list[dict[str, Any]]:
-    """Fast deterministic backend fuzzer; delegates to `fuzz_backend.run_all` when installed."""
-    with diag.span("bughunt", phase="backend_fuzz"):
-        fuzz_mod: Any = None
+def _run_fuzz_backend_subprocess(seed: int) -> list[dict[str, Any]]:
+    """Run `scripts/fuzz_backend.py` in a fresh Python process so `--pull` never mixes stale and updated modules."""
+    fuzz_script = ROOT / "scripts" / "fuzz_backend.py"
+    cp = subprocess.run(
+        [sys.executable, str(fuzz_script), "--seed", str(int(seed)), "--json"],
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    if cp.returncode in (0, 1) and cp.stdout.strip():
         try:
-            import fuzz_backend as _fb  # type: ignore[import-not-found]
-            fuzz_mod = _fb
-        except ImportError:
-            pass
-        if fuzz_mod is not None and hasattr(fuzz_mod, "run_all"):
-            raw = fuzz_mod.run_all(seed) or []
+            raw = json.loads(cp.stdout)
+        except json.JSONDecodeError:
+            raw = None
+        if isinstance(raw, list):
             return [_wrap_external_finding(item, "backend_fuzz") for item in raw if isinstance(item, dict)]
+    detail = (cp.stderr or cp.stdout or "").strip()[-1500:]
+    return [_wrap_external_finding({
+        "oracle": "harness_error",
+        "track": "backend_fuzz",
+        "fixture": "backend_fuzz",
+        "title": f"fuzz_backend subprocess failed (exit {cp.returncode})",
+        "summary": f"fuzz_backend.py exited {cp.returncode} without valid JSON findings",
+        "details": detail,
+        "where": "scripts/fuzz_backend.py:main",
+        "files": ["scripts/fuzz_backend.py"],
+        "reproducible": False,
+        "repro_cmd": f"python3 scripts/fuzz_backend.py --seed {int(seed)} --json",
+    }, "backend_fuzz")]
+
+
+def run_backend_fuzz(seed: int = 42) -> list[dict[str, Any]]:
+    """Fast deterministic backend fuzzer; delegates to `fuzz_backend` in a fresh subprocess when installed."""
+    with diag.span("bughunt", phase="backend_fuzz"):
+        if "fuzz_backend" in sys.modules:
+            fuzz_mod = sys.modules["fuzz_backend"]
+            if fuzz_mod is not None and hasattr(fuzz_mod, "run_all"):
+                raw = fuzz_mod.run_all(seed) or []
+                return [_wrap_external_finding(item, "backend_fuzz") for item in raw if isinstance(item, dict)]
+        elif (ROOT / "scripts" / "fuzz_backend.py").is_file():
+            return _run_fuzz_backend_subprocess(seed)
 
         rng = random.Random(seed)
         findings: list[dict[str, Any]] = []
