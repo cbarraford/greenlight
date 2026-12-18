@@ -800,6 +800,29 @@ def verify_gemini_settings(ui1: uitest.UITestSession, shot_dir: Path) -> None:
     print(f"ok  Settings › Gemini Live key and voice rows at {SETTINGS_MIN_W}/900pt, light and dark: longest, default and missing voice")
 
 
+def verify_live_settings(ui1: uitest.UITestSession, shot_dir: Path) -> None:
+    """Settings › Chat & voice with OpenAI GPT-Live 1.2: picker label, hint, key and voice rows in light and dark."""
+    for theme in ("light", "dark"):
+        assert ui1.action("setAppearance", to=theme)["ok"]
+        r = ui1.action("speechPick", to="live", text="marin")
+        assert r["ok"] and r["kind"] == "live" and r["voice"] == "marin", r
+        assert ui1.action("openSettings", tab="Chat & voice")["ok"]
+        r = ui1.action("resize", window="settings", width=SETTINGS_MIN_W, height=720)
+        assert r["ok"] and r["width"] == SETTINGS_MIN_W, r
+        assert ui1.action("scroll", window="settings", height=1150)["ok"]
+        time.sleep(0.3)
+        fit = ui1.action("settingsFit")
+        assert fit["ok"] and not fit["outside"], (theme, fit)
+        shot = shot_dir / f"settings-live-{theme}.png"
+        r = ui1.screenshot(shot, window="settings")
+        assert r["ok"] and r["width"] == SETTINGS_MIN_W, (shot.name, r)
+        assert_png(shot)
+    assert ui1.action("speechPick", to="apple")["ok"]
+    assert ui1.action("setAppearance", to="system")["ok"]
+    assert ui1.action("closeSettings")["ok"]
+    print(f"ok  Settings › GPT-Live 1.2 key and voice rows at {SETTINGS_MIN_W}pt, light and dark")
+
+
 GEMINI_ROWS_Y = 1250  # points down the Chat & voice pane to Voice mode's Speaking voice row (at 900pt it wraps less, so sits higher)
 SETTINGS_MIN_W = 820  # app/Sources/App.swift settingsWindow.minSize: Repositories' three columns (#372)
 SETTINGS_PANES = ("General", "Appearance", "Chat & voice", "Keyboard", "Terminal", "Hosts",
@@ -3212,6 +3235,7 @@ def main() -> None:
         # 4. Viewport resize (small/large) + rescan + Settings open/close
         verify_resize_rescan_and_settings(ui1, shot_dir)
         verify_gemini_settings(ui1, shot_dir)
+        verify_live_settings(ui1, shot_dir)
         # The two Settings passes use separate app instances and can overlap.
         primary_settings = executor.submit(verify_settings_fit, ui1, shot_dir)
 

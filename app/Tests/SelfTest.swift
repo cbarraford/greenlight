@@ -154,7 +154,7 @@ func selfTest() {
         RunLoop.main.run(until: m0 + 14.5)
         check("voice: saving a key while a preview's session opens on the old one stops it; neither its 401 nor its 12 s timer shows (\(mid.hint ?? "-"))", asking && mid.phase == .idle)
     }
-    // GREENLIGHT_LIVE_TEST=1 with OPENAI_API_KEY: a real gpt-live-1.1 session (a few cents). Apple's voice asks a question into it, as the mic
+    // GREENLIGHT_LIVE_TEST=1 with OPENAI_API_KEY: a real gpt-live-1.2 session (a few cents). Apple's voice asks a question into it, as the mic
     // would; it must hand the turn off, then read a line exactly under that hand-off, as audible audio, which plays through a player node.
     if ProcessInfo.processInfo.environment["GREENLIGHT_LIVE_TEST"] == "1", let key = ProcessInfo.processInfo.environment["OPENAI_API_KEY"] {
         let l = LiveVoice(), line = "Three merge requests are ready for review, and the CI on greenlight is green."

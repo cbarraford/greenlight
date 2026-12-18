@@ -6,7 +6,7 @@ import os
 
 // MARK: GPT-Live: OpenAI's full-duplex voice model holds voice mode's conversation; Chief does the work
 //
-// gpt-live-1.1 (wss://api.openai.com/v1/live/sessions) isn't a text-to-speech service: it speaks only in a conversation, after it hears
+// gpt-live-1.2 (wss://api.openai.com/v1/live/sessions) isn't a text-to-speech service: it speaks only in a conversation, after it hears
 // you. So in this mode it gets the mic (voice-processed, so its own voice is cancelled out), takes the turns, and hands each request
 // off (a delegation); Greenlight sends your words to Chief and gives Chief's sentences back under that hand-off to be read exactly.
 // Measured 2026-11-20: text with no hand-off is refused ("Missing required parameter: 'delegation_id'"), lines appended while it

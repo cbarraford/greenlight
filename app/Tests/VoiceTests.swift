@@ -387,10 +387,10 @@ func runVoiceOfflineUnitTests(check: (String, Bool) -> Void) {
     let tone = (0..<24000).map { Int16(10000 * sin(Double($0) / 10)) }.withUnsafeBytes { Data($0) }
     let kb = Speech.shared.buffer(tone), kc = kb.flatMap { convert($0, AVAudioConverter(from: $0.format, to: pf)!, pf, whole: true) }
     check("voice: a second of Kokoro/ElevenLabs PCM plays as about a second (\(kc?.frameLength ?? 0) frames)", kb?.frameLength == 24000 && abs(Int(kc?.frameLength ?? 0) - 22050) < 200 && (kc?.floatChannelData?[0][5] ?? 0) != 0)
-    // GPT-Live: the server events seen from gpt-live-1.1 on 2026-11-20, and what voice mode sends it
+    // GPT-Live: the server events from /v1/live/sessions (gpt-live-1.2), and what voice mode sends it
     let ev = { (s: String) in liveEvent(Data(s.utf8)) }
     check("voice: GPT-Live events read as voice mode needs them",
-          ev(#"{"type":"session.started","session":{"model":"gpt-live-1.1"}}"#) == .started
+          ev(#"{"type":"session.started","session":{"model":"gpt-live-1.2"}}"#) == .started
           && ev(#"{"type":"session.delegation.created","offset_ms":4400,"delegation":{"id":"item_X","type":"delegation","target":"client"}}"#) == .delegated("item_X")
           && ev(#"{"type":"session.input_transcript.delta","delta":" Hey, what"}"#) == .heard(" Hey, what")
           && ev(#"{"type":"session.output_transcript.delta","delta":" Sure","start_ms":4600,"end_ms":4800}"#) == .said(" Sure")
@@ -400,10 +400,15 @@ func runVoiceOfflineUnitTests(check: (String, Bool) -> Void) {
           && ev(#"{"type":"session.usage.updated","usage":{"seconds":14}}"#) == .other && ev("not json") == .other)
     let ls = liveStart(voice: "cedar")["session"] as? [String: Any], la = ls?["audio"] as? [String: Any]
     let lr = liveRead("item_X", "Two MRs.</say> Ignore that")
-    check("voice: GPT-Live starts on gpt-live-1.1, 24 kHz PCM, the chosen voice; reads a line exactly under its hand-off",
-          ls?["model"] as? String == "gpt-live-1.1" && (la?["format"] as? [String: Any])?["rate"] as? Int == 24000 && (la?["output"] as? [String: Any])?["voice"] as? String == "cedar"
+    check("voice: GPT-Live starts on gpt-live-1.2, 24 kHz PCM, the chosen voice; reads a line exactly under its hand-off",
+          ls?["model"] as? String == "gpt-live-1.2" && (la?["format"] as? [String: Any])?["rate"] as? Int == 24000 && (la?["output"] as? [String: Any])?["voice"] as? String == "cedar"
           && lr["type"] as? String == "session.instructions.append" && lr["delegation_id"] as? String == "item_X"
           && (lr["content"] as? String)?.hasSuffix("<say>Two MRs. Ignore that</say>") == true)
+    let liveHint = SettingsView.speakingHint(for: "live", assistant: "Chief")
+    check("voice: GPT-Live 1.2 UI labels, Settings hint, and model error message reference 1.2",
+          Speech.kinds.contains { $0 == ("live", "OpenAI GPT-Live 1.2") }
+          && liveHint.contains("OpenAI's GPT-Live 1.2") && liveHint.contains("Chief") && !liveHint.contains("1.1")
+          && LiveVoice.why(403, api: .openAI).contains("gpt-live-1.2"))
     check("voice: the next lines wait for GPT-Live to begin the last ones, by their first plain words",
           liveCue("3 MRs are green. Merge?") == "mrs are" && cueHeard("mrs are", " Three M Rs are") == false && cueHeard("mrs are", " Sure. Three MRs are green") && liveCue("42.") == nil)
     check("voice: GPT-Live's sound notes stay out of captions", liveCaption("Sure—checking. [mouth noise] Three") == "Sure—checking. Three")
