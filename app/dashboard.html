@@ -90,7 +90,8 @@ button:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-vis
 /* top bar */
 .bar{height:var(--bar-h);flex-shrink:0;display:flex;align-items:center;gap:var(--sp-3);padding:0 var(--sp-4);background:var(--bar);border-bottom:1px solid var(--hair);z-index:5}
 .title{display:flex;align-items:center;gap:var(--ds-space-8);min-width:max-content;flex-shrink:0}  /* the count never truncates; desk status and search give way */
-.deskwrap{flex:1 1 0;min-width:0;display:flex;align-items:center}
+.deskwrap{flex:1 1 160px;min-width:0;display:flex;align-items:center}
+.deskwrap:empty{flex-basis:0}
 .deskline{display:inline-flex;align-items:center;gap:var(--ds-space-8);max-width:100%;min-width:0;height:var(--ds-layout-control-height-sm);padding:0 var(--ds-space-8);border:0;border-radius:var(--ds-radius-full);background:none;font:var(--ds-type-label);font-variant-numeric:tabular-nums;color:var(--ds-fg-muted);text-align:left}
 .deskline .ic{flex-shrink:0;color:var(--ds-fg-faint)}
 .deskline .dlt{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
@@ -103,13 +104,13 @@ button:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-vis
 .deskline.banner:hover{color:var(--ds-fg-default)}
 .deskline.banner:active{transform:scale(.97)}
 @media (max-width:760px){.deskline .dlsub{display:none}}
-@media (max-width:620px){.deskwrap{display:none} .title{flex-grow:1}}
+@media (max-width:560px){.deskwrap{display:none} .title{flex-grow:1}}
 .title b{font-size:var(--fs-4);line-height:var(--lh-4);font-weight:600;letter-spacing:var(--ds-type-title-sm-track);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .title .count{min-width:16px;height:16px;padding:0 5px;border-radius:var(--ds-radius-full);font:var(--ds-type-label-sm);line-height:16px;font-variant-numeric:tabular-nums;text-align:center;font-style:normal;
   background:var(--ds-status-needs-solid);color:var(--ds-status-needs-on-solid)}  /* §10.11: the attention count, a badge after the title */
 .title .count.crashed{background:var(--ds-status-crashed-solid);color:var(--ds-status-crashed-on-solid)}
 :root{color-scheme:dark} @media (prefers-color-scheme: light){:root{color-scheme:light}}  /* following the system: light-dark() and the native scrollbars need it said (data-appearance says its own) */
-.seg{display:inline-flex;padding:2px;border-radius:var(--r-1);background:var(--fill)}
+.seg{display:inline-flex;flex-shrink:0;padding:2px;border-radius:var(--r-1);background:var(--fill)}
 .seg button{height:24px;padding:0 var(--sp-3);border:0;border-radius:var(--r-0);background:none;font-size:var(--fs-2);font-weight:500;color:var(--text2)}
 .seg button:hover:not(:disabled){color:var(--text)}
 .seg button:disabled{color:var(--ds-fg-faint);cursor:default}
@@ -118,7 +119,8 @@ button:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-vis
 .search:hover{border-color:var(--line-hover)} .search:focus{border-color:var(--accent)} .search::placeholder{color:var(--faint)}
 .qwrap{position:relative;display:flex;flex:0 4 200px;min-width:110px}.qwrap .search{width:100%;min-width:0}.qwrap .ic{position:absolute;left:var(--sp-2);top:6px;color:var(--faint);pointer-events:none}.qwrap .search{padding-left:28px}
 .seg.wait button,.seg.wait button[aria-pressed=true]{background:none;box-shadow:none;color:var(--faint);cursor:default}
-@media (max-width:640px){.bar{gap:var(--sp-2)} .qwrap{min-width:32px}}
+@media (max-width:760px){.qwrap{min-width:60px}}
+@media (max-width:640px){.bar{gap:var(--sp-2);padding:0 var(--sp-3)} .seg button{padding:0 var(--sp-2)} .qwrap{min-width:40px}}
 .qnote{display:inline-flex;flex-wrap:wrap;align-items:center;gap:var(--sp-1);font-size:var(--fs-2);color:var(--text3);font-variant-numeric:tabular-nums}  /* a heading row too narrow for it: the note takes its own line, then folds its buttons under the count */
 .whead .qnote{margin-block:calc(var(--sp-1) * -1)}  /* §10.2's 24 tall, in the heading's line: a search never moves the board */
 .qwrap.wait .search{background:none;border-color:var(--hair);cursor:default} .qwrap.wait .search::placeholder{color:var(--faint);opacity:1}
@@ -132,7 +134,7 @@ button:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-vis
 .btn.go:hover:not(:disabled),.btn.primary:hover:not(:disabled),.btn.ans:hover:not(:disabled){background:var(--accent-hover)}
 .btn.go:disabled,.btn.primary:disabled,.btn.ans:disabled{background:var(--fill);color:var(--faint)}
 .btn.ghost{background:var(--fill)}
-.btn.ico{width:28px;padding:0;justify-content:center;position:relative;background:none;color:var(--text2)}
+.btn.ico{width:28px;flex-shrink:0;padding:0;justify-content:center;position:relative;background:none;color:var(--text2)}
 .btn.ico:hover:not(:disabled){background:var(--fill);color:var(--text)}
 .btn.ico.on{color:var(--text);background:var(--ds-element-active)}  /* a toggle that is on: a neutral fill, as a macOS toolbar toggle; the accent stays for the one primary */
 .btn.ico .badge{position:absolute;inset:-6px -6px auto auto;transform:none;min-width:16px;height:16px;padding:0 var(--sp-1);border-radius:var(--r-full);background:var(--fill-active);color:var(--text);

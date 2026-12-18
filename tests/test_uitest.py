@@ -2400,6 +2400,15 @@ def verify_all_clear_until(ui1: uitest.UITestSession, shot_dir: Path) -> None:
         sent = [e for e in new if e.get("key") == key]
         assert sent and sent[-1].get("delivery") == delivery and sent[-1].get("ping_kind") == kind, (key, new)
 
+    def wait_deskline(sel: str, check: str) -> None:
+        ui1.wait_for(
+            "dashboard",
+            f"(() => {{ const el = document.querySelector({json.dumps(sel)}); if (!el) return false; "
+            f"const r = el.getBoundingClientRect(); const t = (el.textContent || '').trim(); "
+            f"return r.width > 0 && r.height > 0 && ({check}); }})()",
+            timeout=10,
+        )
+
     def shoot_glance(tag: str) -> None:
         for theme in ("light", "dark"):
             assert ui1.action("setAppearance", to=theme)["ok"]
@@ -2425,8 +2434,7 @@ def verify_all_clear_until(ui1: uitest.UITestSession, shot_dir: Path) -> None:
         assert st["menuBarCount"] == 0 and st["menuBarMark"] in ("idle", "lit"), st
         if ds["working"] > 0:
             assert st["menuBarMark"] == "lit", st
-        ui1.wait_for("dashboard", "(document.querySelector('.bar .deskline[data-state=\"clear\"]')?.textContent || '').startsWith('All clear until 16:30')",
-                     timeout=10)
+        wait_deskline('.bar .deskline[data-state="clear"]', "t.startsWith('All clear until 16:30')")
         shoot_glance("clear")
         for theme in ("light", "dark"):
             assert ui1.action("setAppearance", to=theme)["ok"]
@@ -2446,8 +2454,7 @@ def verify_all_clear_until(ui1: uitest.UITestSession, shot_dir: Path) -> None:
         assert ui1.action("lastBanner")["info"] is None, "Desk items must not post a banner"
         assert st["deskStatus"]["line"] == "2 decisions in the 16:30 round", st["deskStatus"]
         assert st["menuBarCount"] == 0 and st["menuBarMark"] != "needs", st
-        ui1.wait_for("dashboard", "(document.querySelector('.bar button.deskline[data-state=\"round\"]')?.textContent || '').trim() === '2 decisions in the 16:30 round'",
-                     timeout=10)
+        wait_deskline('.bar button.deskline[data-state="round"]', "t === '2 decisions in the 16:30 round'")
         shoot_glance("round")
         assert ui1.action("setAppearance", to="system")["ok"]
 
@@ -2462,8 +2469,7 @@ def verify_all_clear_until(ui1: uitest.UITestSession, shot_dir: Path) -> None:
                    "banner waiting desk status and needs-you menu bar mark", timeout=10)
         st = ui1.state()
         assert st["menuBarCount"] == 1 and st["deskStatus"]["line"] == "Needs you · CI outage", st
-        ui1.wait_for("dashboard", "(document.querySelector('.bar button.deskline[data-state=\"banner\"]')?.textContent || '').trim() === 'Needs you · CI outage'",
-                     timeout=10)
+        wait_deskline('.bar button.deskline[data-state="banner"]', "t === 'Needs you · CI outage'")
         # Real user click on Center's top bar banner button opens Decision Queue with the promise-breaker reason visible
         assert ui1.native_click("dashboard", ".bar button.deskline[data-state=\"banner\"]")["ok"]
         ui1.wait_for("dashboard", "ui.dq.open && (document.querySelector('#dq [data-banner-reason=\"true\"]')?.textContent || '') === 'Couldn’t wait: CI outage (always interrupts)'",

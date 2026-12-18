@@ -8383,25 +8383,53 @@ test("#650 Center top bar: All clear until, round pending, banner waiting with r
   }
   await page.evaluate(() => { delete document.documentElement.dataset.appearance });
 
-  for (const width of [760, 640]) {
+  for (const width of [760, 640, 583, 561]) {
     await page.setViewportSize({width, height: 700});
     const iconGeom = await page.evaluate(() => {
-      const line = document.querySelector(".bar .deskline[data-state=banner]");
+      const bar = document.getElementById("bar");
+      const line = bar.querySelector(".deskline[data-state=banner]");
       const svg = line && line.querySelector("svg.ic");
       const dlt = line && line.querySelector(".dlt");
+      const seg = bar.querySelector(".seg");
+      const search = bar.querySelector(".qwrap .search");
+      const dqbtn = bar.querySelector(".dqbtn");
       const r = svg ? svg.getBoundingClientRect() : null;
+      const lr = line ? line.getBoundingClientRect() : null;
+      const sr = seg ? seg.getBoundingClientRect() : null;
+      const qr = search ? search.getBoundingClientRect() : null;
+      const dr = dqbtn ? dqbtn.getBoundingClientRect() : null;
       return {
         hasIc: !!svg,
         w: r ? r.width : 0,
         h: r ? r.height : 0,
+        lineW: lr ? lr.width : 0,
+        lineRight: lr ? lr.right : 0,
+        segLeft: sr ? sr.left : 0,
+        searchRight: qr ? qr.right : 0,
+        dqbtnLeft: dr ? dr.left : 0,
+        barScroll: bar.scrollWidth,
+        barClient: bar.clientWidth,
         dltScroll: dlt ? dlt.scrollWidth : 0,
         dltClient: dlt ? dlt.clientWidth : 0,
       };
     });
     assert.equal(iconGeom.hasIc, true, `banner svg.ic rendered at ${width}px`);
     assert.ok(iconGeom.w >= 11.9 && iconGeom.h >= 11.9, `banner svg.ic never squashes under truncation at ${width}px: ${JSON.stringify(iconGeom)}`);
-    if (width === 640) assert.ok(iconGeom.dltScroll > iconGeom.dltClient, `label actually truncates at 640px: ${JSON.stringify(iconGeom)}`);
+    assert.ok(iconGeom.lineW >= 40, `banner deskline stays visible and clickable at ${width}px: ${JSON.stringify(iconGeom)}`);
+    assert.ok(iconGeom.lineRight <= iconGeom.segLeft + 0.5, `banner deskline never overlaps .seg at ${width}px: ${JSON.stringify(iconGeom)}`);
+    assert.ok(iconGeom.searchRight <= iconGeom.dqbtnLeft + 0.5, `search input never crowds .dqbtn at ${width}px: ${JSON.stringify(iconGeom)}`);
+    assert.ok(iconGeom.barScroll <= iconGeom.barClient + 1, `bar never overflows at ${width}px: ${JSON.stringify(iconGeom)}`);
+    if (width <= 640) assert.ok(iconGeom.dltScroll > iconGeom.dltClient, `label actually truncates at ${width}px: ${JSON.stringify(iconGeom)}`);
+    if (width === 583) {
+      // Real click at 583px (1024px window with 440px docked chat) opens Decision Queue with the banner reason visible
+      await page.locator(".bar button.deskline[data-state=banner]").click();
+      await page.waitForSelector("#dq");
+      assert.equal((await page.locator("#dq [data-banner-reason=true]").textContent()).trim(), "Couldn’t wait for 16:30: automation failed (1/3 today)");
+      await page.keyboard.press("Escape");
+      await page.waitForSelector("#dq", {state: "detached"});
+    }
   }
+  await page.setViewportSize({width: 640, height: 700});
 
   // Also verify round and clear state icons keep .ic class, token-distinct colors, and >=12px width at 640px
   await page.evaluate(ts => mc.decisions({
@@ -8433,18 +8461,65 @@ test("#650 Center top bar: All clear until, round pending, banner waiting with r
   assert.ok(clearGeom.w >= 11.9 && clearGeom.h >= 11.9, `clear svg.ic never squashes at 640px: ${JSON.stringify(clearGeom)}`);
   assert.notEqual(clearGeom.svgColor, clearGeom.lineColor, "clear icon uses faint fg distinct from muted label");
 
-  // 5. Responsive check at 900px, 600px (deskwrap hidden cleanly), and 480px: top bar never overflows or clips attention count
-  for (const width of [900, 600, 480]) {
+  // 5. Responsive check at 900px, 641px, 600px, 583px, 561px (deskwrap visible, no overlap even with all 3 two-digit badges), and 560px/480px (deskwrap hidden cleanly)
+  const badged = structuredClone(s);
+  badged.pucks = Array.from({length: 12}, (_, i) => ({...puck(`need-${i}`, `Need ${i}`, "waiting"), full_send: true}));
+  badged.tasks = Array.from({length: 12}, (_, i) => ({id: `t-${i}`, title: `Task ${i}`, status: "open", stalled: true}));
+  await page.evaluate(snap => mc.update(snap), badged);
+  const badges = await page.evaluate(() => ({
+    title: (document.querySelector(".bar .title i.count")?.textContent || "").trim(),
+    fs: (document.querySelector(".bar .seg button[data-view=fullsend] .fsn")?.textContent || "").trim(),
+    tasks: (document.querySelector(".bar .seg button[data-view=tasks] .fsn")?.textContent || "").trim(),
+  }));
+  assert.deepEqual(badges, {title: "12", fs: "12", tasks: "12"}, `all 3 worst-case badges must render: ${JSON.stringify(badges)}`);
+  for (const width of [900, 641, 600, 583, 561, 560, 480]) {
     await page.setViewportSize({width, height: 700});
     const geom = await page.evaluate(() => {
       const bar = document.getElementById("bar");
       const title = bar.querySelector(".title");
       const dw = bar.querySelector(".deskwrap");
-      return {barScroll: bar.scrollWidth, barClient: bar.clientWidth, titleRect: title.getBoundingClientRect().width, deskHidden: getComputedStyle(dw).display === "none"};
+      const dl = bar.querySelector(".deskline");
+      const seg = bar.querySelector(".seg");
+      const qwrap = bar.querySelector(".qwrap");
+      const search = bar.querySelector(".qwrap .search");
+      const dqbtn = bar.querySelector(".dqbtn");
+      const dlr = dl ? dl.getBoundingClientRect() : null;
+      const sr = seg ? seg.getBoundingClientRect() : null;
+      const qwr = qwrap ? qwrap.getBoundingClientRect() : null;
+      const qr = search ? search.getBoundingClientRect() : null;
+      const dr = dqbtn ? dqbtn.getBoundingClientRect() : null;
+      return {
+        barScroll: bar.scrollWidth, barClient: bar.clientWidth,
+        titleRect: title.getBoundingClientRect().width,
+        deskHidden: getComputedStyle(dw).display === "none",
+        deskRight: dlr ? dlr.right : 0, deskW: dlr ? dlr.width : 0,
+        segLeft: sr ? sr.left : 0,
+        qwrapRight: qwr ? qwr.right : 0,
+        searchRight: qr ? qr.right : 0,
+        dqbtnLeft: dr ? dr.left : 0,
+      };
     });
     assert.ok(geom.barScroll <= geom.barClient + 1, `bar overflow at ${width}px: ${JSON.stringify(geom)}`);
     assert.ok(geom.titleRect > 40, `title intact at ${width}px`);
-    if (width <= 600) assert.equal(geom.deskHidden, true, `deskwrap hides cleanly at ${width}px`);
+    assert.ok(geom.searchRight <= geom.qwrapRight + 0.5 && geom.searchRight <= geom.dqbtnLeft + 0.5, `search stays inside .qwrap without crowding .dqbtn at ${width}px: ${JSON.stringify(geom)}`);
+    if (width <= 560) assert.equal(geom.deskHidden, true, `deskwrap hides cleanly at ${width}px`);
+    else {
+      assert.equal(geom.deskHidden, false, `deskwrap stays visible at ${width}px`);
+      assert.ok(geom.deskW >= 40 && geom.deskRight <= geom.segLeft + 0.5, `deskline fits without overlapping .seg at ${width}px: ${JSON.stringify(geom)}`);
+    }
+  }
+
+  // 6. Empty .deskwrap (:empty { flex-basis: 0 }) never squeezes .qwrap when desk metadata is absent
+  await page.evaluate(() => mc.decisions({pings: [], approvals: [], busy: false, claude: true, desk: null}));
+  for (const width of [641, 583]) {
+    await page.setViewportSize({width, height: 700});
+    const emptyGeom = await page.evaluate(() => {
+      const dw = document.querySelector(".bar .deskwrap");
+      const qw = document.querySelector(".bar .qwrap");
+      return {children: dw.children.length, qW: qw.getBoundingClientRect().width, dW: dw.getBoundingClientRect().width};
+    });
+    assert.equal(emptyGeom.children, 0, `deskwrap is empty at ${width}px`);
+    assert.ok(emptyGeom.qW >= 140, `empty deskwrap leaves search wide at ${width}px: ${JSON.stringify(emptyGeom)}`);
   }
 });
 
