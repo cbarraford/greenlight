@@ -1260,17 +1260,20 @@ final class Core: ObservableObject {
     /// Takes back an answer greenlight gave for you (autonomy.py undo): the question comes back to the inbox as a new ping.
     func undoAuto(_ q: Question) { if let aid = q.auto { undoAudit(aid, on: askedOn(q)) } }
 
+    private var reopeningIDs: Set<UUID> = []
+
     /// Re-opens a question that was auto-cleared (`(resolved: ...)`), syncing with the host's decisions.jsonl
-    /// so subsequent answers succeed instead of returning `stale`.
+    /// before clearing local state so an immediate answer cannot race with `decisions.py reopen`.
     func reopenResolved(_ q: Question) {
         guard let i = questions.firstIndex(where: { $0.id == q.id }),
               let prevAnswer = questions[i].answer, prevAnswer.hasPrefix("(resolved:") else { return }
-        var reopened = questions[i]
-        reopened.answer = nil
-        reopened.deferredToRound = true
-        questions[i] = reopened
-        inboxPick = reopened.id
-        guard !selftest && !unittest && !uitest else { return }
+        if selftest && sshOverride == nil {
+            questions[i].answer = nil
+            questions[i].deferredToRound = true
+            inboxPick = questions[i].id
+            return
+        }
+        guard reopeningIDs.insert(q.id).inserted else { return }
         let h = hostNorm(askedOn(q))
         let payload: [String: Any] = [
             "text": q.text,
@@ -1278,15 +1281,24 @@ final class Core: ObservableObject {
             "ping": q.ping,
             "decision_id": (q.record ?? q.decisionID) as Any? ?? NSNull(),
         ]
-        guard let data = try? JSONSerialization.data(withJSONObject: payload) else { return }
+        guard let data = try? JSONSerialization.data(withJSONObject: payload) else {
+            reopeningIDs.remove(q.id)
+            return
+        }
         var out = ""
         _ = ssh("\(pyCmd(on: h))/decisions.py reopen", on: h, stdin: String(decoding: data, as: UTF8.self), onLine: { out += $0 }, onExit: { [weak self] rc in
             guard let self else { return }
+            self.reopeningIDs.remove(q.id)
             let r = out.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
-            if rc != 0 || r?["ok"] as? Bool != true {
-                for j in self.questions.indices where self.questions[j].id == q.id && self.questions[j].answer == nil {
-                    self.questions[j].answer = prevAnswer
+            if rc == 0, r?["ok"] as? Bool == true {
+                if let j = self.questions.firstIndex(where: { $0.id == q.id && $0.answer == prevAnswer }) {
+                    self.questions[j].answer = nil
+                    self.questions[j].deferredToRound = true
+                    self.inboxPick = self.questions[j].id
                 }
+            } else {
+                let why = (r?["why"] as? String) ?? "exit \(rc)"
+                self.log(.chief, self.name, .status, "reopen failed: \(why)")
             }
         })
     }

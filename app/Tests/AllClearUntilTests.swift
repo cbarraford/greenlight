@@ -354,13 +354,43 @@ func runAllClearUntilUnitTests(check: (String, Bool) -> Void) {
           && c.retractedBannerIDs.contains("ws-ret-1")
           && c.retractedBannerIDs.contains("question:Keyless check?"))
 
-    // 2) reopenResolved restores a resolved question without touching non-resolved ones
+    // 2) reopenResolved: waits for host decisions.py reopen before clearing local state (no answer race), deduplicates in-flight, and preserves prevAnswer on failure
     if let rk = resolvedKeyed {
+        let savedSsh = sshOverride
+        defer { sshOverride = savedSsh }
+        var reopenCalls = 0
+        var lastCmd = "", lastStdin = ""
+        var pendingExit: ((Int32) -> Void)?
+        var pendingLine: ((String) -> Void)?
+        sshOverride = { cmd, _, stdin, onLine, onExit in
+            reopenCalls += 1; lastCmd = cmd; lastStdin = stdin
+            pendingLine = onLine; pendingExit = onExit
+            return Process()
+        }
+        // Failure path: stays resolved while in-flight, deduplicates second click, keeps prevAnswer on ok:false
+        c.inboxPick = nil
         c.reopenResolved(rk)
+        c.reopenResolved(rk)  // in-flight duplicate ignored
+        let stayedResolvedInFlight = c.questions.first { $0.key == "ws-ret-1" }?.answer == "(resolved: MR/PR merged)"
+        pendingLine?("{\"ok\": false, \"why\": \"not found\"}")
+        pendingExit?(0)
+        let stayedResolvedOnFail = c.questions.first { $0.key == "ws-ret-1" }?.answer == "(resolved: MR/PR merged)" && c.inboxPick == nil
+        // Success path: clears answer and focuses only after host confirms ok:true
+        c.reopenResolved(rk)
+        let payload = lastStdin.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+        let payloadOK = lastCmd.contains("decisions.py reopen")
+            && (payload?["key"] as? String) == "ws-ret-1"
+            && (payload?["ping"] as? Bool) == true
+            && (payload?["text"] as? String)?.contains("Merge PR?") == true
+        pendingLine?("{\"ok\": true}")
+        pendingExit?(0)
+        let afterReopen = c.questions.first { $0.key == "ws-ret-1" }
+        check("#762 reopenResolved syncs host decisions.py reopen before clearing local state",
+              reopenCalls == 2 && stayedResolvedInFlight && stayedResolvedOnFail && payloadOK
+              && afterReopen?.answer == nil && afterReopen?.deferredToRound == true && c.inboxPick == afterReopen?.id)
+    } else {
+        check("#762 reopenResolved syncs host decisions.py reopen before clearing local state", false)
     }
-    let afterReopen = c.questions.first { $0.key == "ws-ret-1" }
-    check("#762 reopenResolved clears resolved answer and sets deferredToRound",
-          afterReopen?.answer == nil && afterReopen?.deferredToRound == true && c.inboxPick == afterReopen?.id)
 
     // 3) Core.answer snapshots away-held banner BEFORE retractBanners removes it, so answerBack restores it for morning flush
     c.questions = []; c.retractedBannerIDs = []; c.awayHoursEnabled = true
@@ -389,10 +419,20 @@ func runAllClearUntilUnitTests(check: (String, Bool) -> Void) {
     check("#762 retractPaneBanners scopes pane-only vs workspace-wide retraction",
           onlyPane1 && thenPane2)
 
-    // 5) Chat banner retraction: explicit retractChatBanners clears openChat/freeform banners
-    c.retractedBannerIDs = []
-    c.notify(title: "Brief", body: "Morning brief", subtitle: nil, reply: false, id: "brief-1", freeform: true, delivery: "banner", pingKind: "other", openChat: true)
-    c.retractChatBanners()
-    check("#762 retractChatBanners retracts tracked chat/freeform banners",
-          c.retractedBannerIDs.contains("brief-1"))
+    // 5) Chat banner retraction via Core.send: answering a question preserves chat/freeform banners; direct chat send retracts them
+    do {
+        let savedSsh = sshOverride
+        defer { sshOverride = savedSsh; c.run = nil; c.queue = [] }
+        sshOverride = { _, _, _, _, onExit in onExit(0); return Process() }
+        c.retractedBannerIDs = []; c.run = nil; c.queue = []
+        c.notify(title: "Brief", body: "Morning brief", subtitle: nil, reply: false, id: "brief-1", freeform: true, delivery: "banner", pingKind: "other", openChat: true)
+        let dummyQ = Question(text: "Ship?\nOptions: Yes | No", options: ["Yes", "No"], ping: true, key: "ws-chat-send")
+        c.send("Yes", answering: Answering(q: dummyQ, text: "Yes", owner: c))
+        let keptWhenAnswering = !c.retractedBannerIDs.contains("brief-1")
+        c.run = nil; c.queue = []
+        c.send("Direct chat message")
+        let retractedOnDirectSend = c.retractedBannerIDs.contains("brief-1")
+        check("#762 Core.send retracts chat banners only for direct sends (answering == nil)",
+              keptWhenAnswering && retractedOnDirectSend)
+    }
 }

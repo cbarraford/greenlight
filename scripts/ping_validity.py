@@ -14,7 +14,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeGuard
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import diag  # noqa: E402
@@ -24,7 +24,7 @@ def _state_dir() -> Path:
     return Path(os.environ.get("GREENLIGHT_HOME") or Path.home() / ".greenlight")
 
 
-def _is_num(v: Any) -> bool:
+def _is_num(v: Any) -> TypeGuard[int | float]:
     return isinstance(v, int | float) and not isinstance(v, bool)
 
 
@@ -38,13 +38,24 @@ def diag_kind(kind: Any) -> str:
     return k if k in diag.KNOWN_KINDS else "custom"
 
 
+def _is_head_exempt(key: str) -> bool:
+    return key.endswith(":verifier") or ":publish@" in key
+
+
+def _skip_rec(rec: dict[str, Any] | None, scan_started: float | None) -> bool:
+    if not isinstance(rec, dict):
+        return False
+    if rec.get("reopened_ts"):
+        return True
+    ping_ts = rec.get("ts")
+    return scan_started is not None and _is_num(ping_ts) and float(ping_ts) >= scan_started
+
+
 def build_for_row(
     row: dict[str, Any] | None,
     *,
     kind: str | None = None,
     key: str | None = None,
-    include_threads: bool | None = None,
-    include_asking: bool | None = None,
 ) -> dict[str, Any]:
     """Capture a scoped `valid_while` snapshot for a workspace row."""
     if not isinstance(row, dict):
@@ -66,28 +77,19 @@ def build_for_row(
         pred["mr_state"] = str(mr["state"]).lower()
     key_s, kind_s = str(key or ""), str(kind or "").lower()
     scoped = bool(key_s or kind_s)
-    want_head = (
-        False if (key_s.endswith(":verifier") or ":publish@" in key_s)
-        else (True if not scoped else (kind_s in _HEAD_SENSITIVE_KINDS or key_s.startswith(("@drift:", "@rereview:"))))
+    want_head = not _is_head_exempt(key_s) and (
+        not scoped or kind_s in _HEAD_SENSITIVE_KINDS or key_s.startswith(("@drift:", "@rereview:"))
     )
     if want_head:
         if mr.get("sha"):
             pred["head_sha"] = str(mr["sha"])
         if row.get("path") and (lhead := local_head_sha(str(row["path"]))):
             pred["local_head_sha"] = lhead
-    want_threads = (
-        bool(include_threads) if include_threads is not None
-        else (True if not scoped else (kind_s == "threads" or nxt.get("step") == "threads"))
-    )
-    if want_threads and mr.get("threads_fingerprint"):
+    if (not scoped or kind_s == "threads" or nxt.get("step") == "threads") and mr.get("threads_fingerprint"):
         pred["threads_fingerprint"] = str(mr["threads_fingerprint"])
         pred["threads_count"] = int(mr.get("threads") or 0)
-    want_asking = (
-        bool(include_asking) if include_asking is not None
-        else (True if not scoped else (kind_s in _ASKING_KINDS or key_s.startswith(("@trust:", "@stuck:"))))
-    )
     asking = (row.get("agent") or {}).get("asking") or {}
-    if want_asking and isinstance(asking, dict) and asking.get("kind"):
+    if (not scoped or kind_s in _ASKING_KINDS or key_s.startswith(("@trust:", "@stuck:"))) and isinstance(asking, dict) and asking.get("kind"):
         pred["asking_kind"] = str(asking["kind"])
     return pred
 
@@ -113,7 +115,10 @@ def _automation_succeeded_after(name: str, since: float) -> bool:
                     continue
                 ts = rec.get("ts")
                 if _is_num(ts) and float(ts) > since:
-                    return rec.get("status") == "ok"
+                    status = rec.get("status")
+                    if status == "skipped":
+                        continue
+                    return status == "ok"
                 break
     except (OSError, ValueError):
         return False
@@ -168,16 +173,15 @@ def evaluate(
     *,
     by_key: dict[str, dict[str, Any]],
     scan_started: float | None = None,
+    scanned_ids: set[str] | None = None,
 ) -> tuple[str, str]:
     """Return `(why, reason_token)` if `pred` is definitively invalidated, else `("", "")`.
 
     Fails open when `scan_started` predates the ping or when row facts are uncertain.
     """
-    if not isinstance(pred, dict) or not pred or rec.get("reopened_ts"):
+    if not isinstance(pred, dict) or not pred or _skip_rec(rec, scan_started):
         return "", ""
     ping_ts = rec.get("ts")
-    if scan_started is not None and isinstance(ping_ts, int | float) and not isinstance(ping_ts, bool) and float(ping_ts) >= scan_started:
-        return "", ""
     if pred.get("automation"):
         since = float(pred.get("failed_ts") or ping_ts or 0)
         if _automation_succeeded_after(str(pred["automation"]), since):
@@ -190,6 +194,10 @@ def evaluate(
         return "", ""
     if pred.get("ws_id") or pred.get("ws_name"):
         row = by_key.get(str(pred.get("ws_id") or "")) or by_key.get(str(pred.get("ws_name") or ""))
+        if scanned_ids is not None:
+            row_id = str((row or {}).get("id") or pred.get("ws_id") or "")
+            if not row_id or row_id not in scanned_ids:
+                return "", ""
         why = _evaluate_row_predicate(pred, row, remote=bool(os.environ.get("ORCA_ENVIRONMENT")))
         if why:
             token = "merged" if "MR/PR" in why else "head_moved" if "head moved" in why else "done"
@@ -205,14 +213,8 @@ def evaluate_prefix_row(
     scan_started: float | None = None,
 ) -> tuple[str, str]:
     """Fallback staleness check for `@drift:`, `@rereview:`, and `@watchdog:` pings."""
-    if not row or _row_uncertain(row):
+    if not row or _row_uncertain(row) or _skip_rec(rec, scan_started):
         return "", ""
-    if isinstance(rec, dict):
-        if rec.get("reopened_ts"):
-            return "", ""
-        ping_ts = rec.get("ts")
-        if scan_started is not None and isinstance(ping_ts, int | float) and not isinstance(ping_ts, bool) and float(ping_ts) >= scan_started:
-            return "", ""
     nxt = row.get("next") or {}
     mr = row.get("mr") or {}
     if nxt.get("owner") == "done":
@@ -277,7 +279,7 @@ def reconcile_keyless(
         wid = str(pred.get("ws_id") or rec.get("worktree_id") or "")
         if scanned_ids is not None and wid and wid not in scanned_ids:
             continue
-        why, token = evaluate(pred, rec, by_key=row_map, scan_started=scan_started)
+        why, token = evaluate(pred, rec, by_key=row_map, scan_started=scan_started, scanned_ids=scanned_ids)
         if why and resolve_keyless_record(str(rec["id"]), why, token, str(rec.get("kind") or "other"), wid or None, via="predicate"):
             closed += 1
     return closed
@@ -298,7 +300,7 @@ def _fast_reason_for_rec(rec: dict[str, Any], *, head: str, working: bool) -> tu
     if rec.get("reopened_ts"):
         return "", ""
     key = str(rec.get("key") or "")
-    if key.endswith(":verifier") or ":publish@" in key:
+    if _is_head_exempt(key):
         return "", ""
     raw_pred = rec.get("valid_while")
     pred: dict[str, Any] = raw_pred if isinstance(raw_pred, dict) else {}
@@ -353,6 +355,7 @@ def reconcile_workspace_fast(
             continue
         key = rec.get("key")
         if key and key in pings:
+            pings.pop(key, None)
             greenlight.resolve(key, why)
             diag.event("ping_clear", ping_kind=diag_kind(rec.get("kind")), via="fast", reason=token, ws_h=diag.h(target_ws))
             closed += 1

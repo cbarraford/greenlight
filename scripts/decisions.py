@@ -836,6 +836,8 @@ def dismiss(text, key=None, ping=True, chat=None, reason="dismissed", decision_i
 def reopen(text="", key=None, ping=True, decision_id=None):
     """Re-open an auto-cleared (`closed` starting with `resolved:`) record so the user can still answer it."""
     question = split_options(text)[0] if text else ""
+    if decision_id is None and not question:
+        return None
     with book() as recs:
         matches = [
             r for r in recs
@@ -843,7 +845,7 @@ def reopen(text="", key=None, ping=True, decision_id=None):
             and isinstance(r.get("closed"), str) and r["closed"].startswith("resolved:")
             and ((decision_id is not None and r.get("id") == decision_id)
                  or (decision_id is None and r.get("via") == ("ping" if ping else "chat")
-                     and (not question or r.get("question") == question)
+                     and r.get("question") == question
                      and (not ping or r.get("key") == key)))
         ]
         target = matches[-1] if matches else None

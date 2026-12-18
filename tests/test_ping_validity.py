@@ -360,3 +360,52 @@ def test_scoped_predicates_skipped_auto_partial_scan_and_reopen(isolated_home: P
     assert ping_validity.evaluate({"ws_id": row_a["id"], "mr_state": "opened"}, reopened, by_key={row_a["id"]: row_b_stale}) == ("", "")
     microtick._reconcile_active_pings({str(ws_a): row_a}, [str(ws_a)], [])
     assert decisions.deliver(msg)["did"] != "stale"
+
+    # decisions.reopen() never wildcard-matches when decision_id is None and text is empty
+    rid_chat = decisions.asked("Unrelated chat?\nOptions: a | b", "chat", None, [], "other")
+    assert rid_chat
+    assert ping_validity.resolve_keyless_record(rid_chat, "stale", "stale", "other", None, via="predicate")
+    assert decisions.reopen("", key=None, ping=True, decision_id=None) is None
+    assert decisions.reopen("   ", key=None, ping=False, decision_id=None) is None
+    assert any(r["id"] == rid_chat and r.get("closed") == "resolved: stale" for r in decisions.load())
+
+    # _automation_succeeded_after skips trailing 'skipped' runs to see an earlier 'ok'
+    runs_path = d / "auto" / "runs.jsonl"
+    runs_path.parent.mkdir(parents=True, exist_ok=True)
+    runs_path.write_text(
+        "\n".join([
+            json.dumps({"name": "nightly", "ts": 1000, "status": "failed"}),
+            json.dumps({"name": "nightly", "ts": 1100, "status": "ok"}),
+            json.dumps({"name": "nightly", "ts": 1200, "status": "skipped"}),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    assert ping_validity._automation_succeeded_after("nightly", 1000) is True
+
+    # ws_name-only predicate respects scanned_ids during partial scans
+    why_partial, _ = ping_validity.evaluate(
+        {"ws_name": "ws-b", "mr_state": "opened"},
+        {"id": "rec-ws-name", "ts": 900},
+        by_key={"ws-b": row_b_stale, wid_b: row_b_stale},
+        scan_started=time.time() + 10,
+        scanned_ids={row_a["id"]},
+    )
+    assert why_partial == ""
+
+    # reconcile_workspace_fast does not double-resolve duplicate records sharing the same key
+    dup_key = f"repo::{ws_a}"
+    greenlight.pinged({dup_key: 900})
+    open_pings = greenlight.pinged()
+    dup_recs = [
+        {"id": "dup1", "key": dup_key, "kind": "agent-stuck", "worktree_id": row_a["id"], "valid_while": {"ws_id": row_a["id"], "asking_kind": "permission"}},
+        {"id": "dup2", "key": dup_key, "kind": "agent-stuck", "worktree_id": row_a["id"], "valid_while": {"ws_id": row_a["id"], "asking_kind": "permission"}},
+    ]
+    assert ping_validity.reconcile_workspace_fast(str(ws_a), working=True, open_recs=dup_recs, open_pings=open_pings) == 1
+
+    # ping_reverify hyphenated workspace boundary does not false-match sibling prefixes/suffixes
+    ev_hyphen = ping_reverify._gather_evidence(
+        {"id": "r-h", "ts": 1000, "question": "Check ws-a-2 and fix-ws-a status"},
+        [{"name": "ws-a", "changed": True, "next": {"owner": "done"}, "mr": {}}],
+        [],
+    )
+    assert ev_hyphen == {}

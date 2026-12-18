@@ -4163,7 +4163,7 @@ def _close_stale_with_predicates(rows, open_pings, by_key, ws_prefixes, scan_sta
             ws_id = rec["valid_while"].get("ws_id") or rec.get("worktree_id")
             if scanned_ids is not None and ws_id and ws_id not in scanned_ids:
                 continue
-            why, token = pv.evaluate(rec["valid_while"], rec, by_key=by_key, scan_started=scan_started)
+            why, token = pv.evaluate(rec["valid_while"], rec, by_key=by_key, scan_started=scan_started, scanned_ids=scanned_ids)
             if why:
                 resolve(key, why)
                 diag.event("ping_clear", ping_kind=pv.diag_kind(rec.get("kind")), via="predicate", reason=token,

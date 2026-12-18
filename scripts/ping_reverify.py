@@ -54,9 +54,13 @@ def _save_cache(data: dict[str, Any]) -> None:
     p = _cache_path()
     p.parent.mkdir(parents=True, exist_ok=True)
     tmp = p.with_name(f".{p.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(data, fh)
-    os.replace(tmp, p)
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(data, fh)
+        os.replace(tmp, p)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def _is_candidate(rec: dict[str, Any]) -> bool:
@@ -121,7 +125,7 @@ def _gather_evidence(rec: dict[str, Any], rows: list[dict[str, Any]], recent_dec
         if not name:
             continue
         mentioned = name in ws_names or (
-            len(name) >= 4 and re.search(rf"(?<!\w){re.escape(name.lower())}(?!\w)", q_text) is not None
+            len(name) >= 4 and re.search(rf"(?<![\w-]){re.escape(name.lower())}(?![\w-])", q_text) is not None
         )
         if not mentioned or not _row_has_post_ping_activity(r, ping_ts, active_ws):
             continue
