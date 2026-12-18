@@ -58,6 +58,9 @@ func noAnswer(_ h: String, _ code: Int32) -> String {
         : "\(hostDisplayName(h)) didn't answer (exit \(code))"
 }
 
+/// Shared concurrent pool backing per-RPC serial `ioQ` queues so `ssh()` does not spin up a new root queue per invocation.
+private let sharedSshIOQueue = DispatchQueue(label: "greenlight.ssh.io.pool", attributes: .concurrent)
+
 /// Dedicated ControlMaster pool for short-lived remote RPCs (`dash.py`, `dwim.py`, `autonomy.py`, etc.),
 /// kept separate from terminal panes' `sshMux` so RPC bursts never starve interactive tabs. Main-thread only.
 nonisolated(unsafe) var sshRpcMux: SshMux?
@@ -76,7 +79,7 @@ func ssh(_ remote: String, on h: String = host, stdin: String = "", mux: Bool = 
     p.standardInput = inPipe
     p.standardOutput = out
     final class Buf { var s = Data(); var sawLine = false }  // only mutated on serial ioQ, then read after finish()
-    let ioQ = DispatchQueue(label: "greenlight.ssh.io")
+    let ioQ = DispatchQueue(label: "greenlight.ssh.io", target: sharedSshIOQueue)
     let buf = Buf(), err = Pipe(), tail = Buf(), t0 = Date()
     // stderr's last 4 KB, in memory only: classified into the diag trail, never written
     p.standardError = err

@@ -855,8 +855,11 @@ def _display_stages(r, cache):
 def _listed_worktrees(call, frame):
     flags = ["--display"] if frame is not None else []
     listing = call("worktree", "ps", "--limit", "10000", *flags)
-    if frame is not None and isinstance(listing.get("panes"), list):
-        frame.listed_panes = listing["panes"]
+    if frame is not None:
+        if isinstance(listing.get("panes"), list):
+            frame.listed_panes = listing["panes"]
+        if isinstance(listing.get("pane_states"), dict):
+            frame.pane_states = listing["pane_states"]
     return listing["worktrees"]
 
 
@@ -883,6 +886,7 @@ class DisplayFrame:
         self.previous: dict[str, dict] = {}
         self.bases: dict | None = None
         self.listed_panes: list[dict] | None = None
+        self.pane_states: dict[str, dict[str, str]] | None = None
 
     @cached_property
     def thumbnails(self):
@@ -1264,13 +1268,50 @@ def _ade_worktrees(name, failed=None, *, frame=None):
         return []
 
 
+_UPSTREAM_SHA_CACHE: dict[str, tuple[tuple, str | None]] = {}
+
+
+def _git_refs_stamp(ws_path: str) -> tuple:
+    """Cheap stat fingerprint of HEAD + packed-refs + refs/remotes so unchanged upstream SHAs skip git rev-parse."""
+    gp = Path(ws_path) / ".git"
+    try:
+        if gp.is_file():
+            line = gp.read_text(errors="replace").strip()
+            if line.startswith("gitdir:"):
+                gd = Path(line.split(":", 1)[1].strip())
+                gp = gd if gd.is_absolute() else (Path(ws_path) / gd)
+        common = gp
+        commondir = gp / "commondir"
+        if commondir.is_file():
+            cd = Path(commondir.read_text(errors="replace").strip())
+            common = cd if cd.is_absolute() else (gp / cd)
+        parts: list = []
+        for p in (gp / "HEAD", common / "packed-refs", common / "refs" / "remotes"):
+            try:
+                st = p.stat()
+                parts.append((st.st_mtime_ns, st.st_size))
+            except OSError:
+                parts.append(None)
+        return tuple(parts)
+    except OSError:
+        return ()
+
+
 def _git_upstream_sha(ws_path: str) -> str | None:
-    """Resolve `@{u}` commit SHA live so `git push`/`fetch` updates are never stale."""
+    """Resolve `@{u}` commit SHA live (stat-cached on git ref files so unchanged trees skip subprocesses)."""
+    stamp = _git_refs_stamp(ws_path)
+    if stamp and (hit := _UPSTREAM_SHA_CACHE.get(ws_path)) is not None and hit[0] == stamp:
+        return hit[1]
     try:
         h = subprocess.run(["git", "-C", ws_path, "rev-parse", "@{u}"], capture_output=True, text=True, timeout=10)
-        return h.stdout.strip() if h.returncode == 0 else None
+        sha = h.stdout.strip() if h.returncode == 0 else None
     except (OSError, subprocess.TimeoutExpired):
         return None
+    if stamp:
+        if len(_UPSTREAM_SHA_CACHE) >= 256:
+            _UPSTREAM_SHA_CACHE.clear()
+        _UPSTREAM_SHA_CACHE[ws_path] = (stamp, sha)
+    return sha
 
 
 def trees(failed=None, listings=None, *, frame=None):
@@ -2849,15 +2890,45 @@ MENU_RE = re.compile(r"^\s*(?:[❯›●▸>]\s*)?(\d)\.\s+(\S.*)$")
 MENU_KEY_RE = re.compile(r"\d")  # what an option click sends: its digit, nothing else
 
 
+def _waiting_term_fast_native(name, wid):
+    """Single-workspace native lookup via last.json + ade_basement.scan_worktrees (avoids two full-fleet scans)."""
+    if not ade.is_native():
+        return None
+    try:
+        rows = (_load_last_json(copy_data=False) or {}).get("rows")
+    except (OSError, ValueError):
+        return None
+    if not isinstance(rows, list):
+        return None
+    row = next((r for r in rows if isinstance(r, dict) and (r.get("id") == wid if wid else r.get("name") == name)), None)
+    path = row.get("path") if isinstance(row, dict) else None
+    if not isinstance(path, str) or not path or not os.path.isdir(path):
+        return None
+    try:
+        bm = importlib.import_module("ade_basement")
+        wts, terms = bm.scan_worktrees(path)
+    except Exception:
+        return None
+    w = next((x for x in wts if x.get("worktreeId") == path or x.get("path") == path), None)
+    if not w:
+        return None
+    return w, greenlight.primary_agent(w.get("agents")), terms
+
+
 def waiting_term(name, done_ok=False, *, wid=None):
     """(worktree, agent, terminal handle, terminal read) for the workspace's waiting agent, or an error string.
     done_ok: an agent that ended its turn at its prompt ("done") counts too: a chat's reply ends that way.
     wid: resolve by unique worktreeId instead of bare displayName (required when callers must not collide across repos)."""
-    live = live_agents()
-    if wid:
-        w, ag = live.get(wid) or (None, None)
+    fast = _waiting_term_fast_native(name, wid)
+    if fast is not None:
+        w, ag, all_terms = fast
     else:
-        w, ag = next(((w, ag) for w, ag in live.values() if w["displayName"] == name), (None, None))
+        live = live_agents()
+        if wid:
+            w, ag = live.get(wid) or (None, None)
+        else:
+            w, ag = next(((w, ag) for w, ag in live.values() if w["displayName"] == name), (None, None))
+        all_terms = None
     if not w:
         return f"no workspace {name}"
     state = (ag or {}).get("state")
@@ -2867,7 +2938,8 @@ def waiting_term(name, done_ok=False, *, wid=None):
     if state != "waiting" and not (done_ok and state == "done"):
         return "its agent isn't waiting on you any more"
     pane = (ag or {}).get("paneKey")
-    terms = [t for t in greenlight.orca("terminal", "list", "--limit", "10000")["terminals"]
+    term_list = all_terms if all_terms is not None else greenlight.orca("terminal", "list", "--limit", "10000")["terminals"]
+    terms = [t for t in term_list
              if t.get("worktreeId") == w["worktreeId"]
              and (f'{t.get("tabId")}:{t.get("leafId")}' == pane if pane else t.get("agentIdentity"))]
     if not terms:
@@ -4700,22 +4772,24 @@ def trees_payload(listings=None, listed_at=None, *, frame=None, board=None, drai
     never takes an older listing over a newer one that landed first."""
     at = time.time() if listed_at is None else listed_at
     failed: list[str] = []
-    shared = {"frame": frame} if frame is not None else {}
-    ts = trees(failed, listings, **shared)
-    tmux_ok = add_resume(ts, [(w["path"], {"state": w["agent"]}) for w in ts], **shared)
+    frame_obj = frame if frame is not None else DisplayFrame()
+    ts = trees(failed, listings, frame=frame_obj)
+    tmux_ok = add_resume(ts, [(w["path"], {"state": w["agent"]}) for w in ts], frame=frame_obj)
     if board is not None and frame is not None:
         ug, hm = board["usage"], board.get("hostMetrics")
-        bp, rh, pe = basement_panes(frame.tmux[0]), repo_hosts(ts), (pane_events() if drain_pane_events else [])
+        bp = frame.pane_states if frame.pane_states is not None else basement_panes(frame.tmux[0])
+        rh, pe = repo_hosts(ts), (pane_events() if drain_pane_events else [])
         sf = {k: board[k] for k in ("ts", "scanned", "scan_error") if k in board}
     else:
         from concurrent.futures import ThreadPoolExecutor  # noqa: PLC0415
         with ThreadPoolExecutor(max_workers=4) as pool:
-            f_bp = pool.submit(basement_panes)
+            f_bp = None if frame_obj.pane_states is not None else pool.submit(basement_panes, frame_obj.listed_panes)
             f_rh = pool.submit(repo_hosts, ts)
             f_ug = pool.submit(usage_now)
             f_hm = pool.submit(host_metrics_now)
             sf, pe = scan_facts(), (pane_events() if drain_pane_events else [])
-            bp, rh = f_bp.result(), f_rh.result()
+            bp = frame_obj.pane_states if f_bp is None else f_bp.result()
+            rh = f_rh.result()
             ug, hm = f_ug.result(), f_hm.result()
     # listOk: the listing is complete (tmux and every ADE answered): a worktree or session it lacks may still be there
     return {"trees": ts, "listOk": tmux_ok and not failed, "listedAt": at, "panes": bp, "repoHosts": rh,

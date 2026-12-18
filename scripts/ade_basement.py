@@ -379,19 +379,18 @@ def _osc_or_screen(osc_st, osc_raw, det_s):
     return "done" if (osc_raw or {}).get("state") == "error" and det_s == "done" else osc_st or det_s
 
 
-def pane_states(listing=None):
-    """Map Basement tmux session -> {state, title, ...} for every agent or OSC 7501 pane on TMUX_SOCKET."""
+def _pane_states_from(listing, recs, run_before, osc_states, now_ms, status_by_handle=None):
+    """Build {session: {state, title, ...}} from a pane listing, reusing precomputed _pane_agent_status results."""
     out: dict[str, dict[str, str]] = {}
-    recs, now_ms = _load_recs(), int(time.time() * 1000)
-    run_before = _load_run_starts()
     rec_paths = _path_map(recs) if recs else None
-    osc_states = osc.load_all_states(HOME)
-    global _KIDS
-    if external.TTL == 0:
-        _KIDS = (0.0, {})
-    for p in panes() if listing is None else listing:
-        owner = _owner_of(p["cwd"], rec_paths) if rec_paths else None
-        detected, det_s, _ask, shells, gone = _pane_agent_status(p, owner, recs, now_ms)
+    pre = status_by_handle or {}
+    for p in listing:
+        h = p["handle"]
+        if h in pre:
+            detected, det_s, _ask, shells, gone = pre[h]
+        else:
+            owner = _owner_of(p["cwd"], rec_paths) if rec_paths else None
+            detected, det_s, _ask, shells, gone = _pane_agent_status(p, owner, recs, now_ms)
         if gone:
             continue
         osc_st, osc_app, osc_raw = _osc_status_for(p.get("session", ""), osc_states, cmd=p.get("cmd", ""), detected_agent=detected)
@@ -418,6 +417,17 @@ def pane_states(listing=None):
         if prev is None or _STATE_PRIO[s] >= _STATE_PRIO[prev["state"]]:
             out[p["session"]] = entry
     return out
+
+
+def pane_states(listing=None):
+    """Map Basement tmux session -> {state, title, ...} for every agent or OSC 7501 pane on TMUX_SOCKET."""
+    recs, now_ms = _load_recs(), int(time.time() * 1000)
+    run_before = _load_run_starts()
+    osc_states = osc.load_all_states(HOME)
+    global _KIDS
+    if external.TTL == 0:
+        _KIDS = (0.0, {})
+    return _pane_states_from(panes() if listing is None else listing, recs, run_before, osc_states, now_ms)
 
 
 def saved():
@@ -919,7 +929,22 @@ def _scan_paths(paths, cwd_infos, target):
     return [p for p in paths if p in (root, path)]
 
 
-def _worktrees(target=None, *, display=False):
+def _attach_live_sessions(out, start, remaining, pm, recs, owned_panes, status_by_handle):
+    """Attach live session IDs/cwds to worktree agent rows from _note_live."""
+    with contextlib.suppress(OSError, subscriptions.ConfigError):  # a config.json mistake: the last record stands until it's fixed
+        for p, _ in owned_panes:
+            if (status_by_handle[p["handle"]][2] or {}).get("kind") == "update":
+                p["updating"] = True
+        live = _note_live(start, remaining, pm, recs) or {}
+        for row in out:
+            for ag in row["agents"]:
+                rec = live.get(ag.get("session"), {})
+                if rec.get("sid") and rec["harness"] == ag["agentType"]:
+                    ag["sessionId"] = rec["sid"]
+                    ag["sessionCwd"] = rec["cwd"]
+
+
+def _worktrees(target=None, *, display=False, with_pane_states=False):
     import importers  # here: importers imports this module
     importers.first_run()  # the first listing on this install brings the other ADEs' repos and goals in (and retries a
     # source that wasn't up, a few times); a no-op after that
@@ -981,19 +1006,12 @@ def _worktrees(target=None, *, display=False):
     _sync_starts(before, working)
     _sync_run_starts(run_before, seen_runs, now_ms)
     remaining = [p for p in ps if p["handle"] not in gone_handles]
-    with contextlib.suppress(OSError, subscriptions.ConfigError):  # a config.json mistake: the last record stands until it's fixed
-        for p, _ in owned_panes:
-            if (status_by_handle[p["handle"]][2] or {}).get("kind") == "update":
-                p["updating"] = True
-        live = _note_live(start, remaining, pm, recs) or {}
-        for row in out:
-            for ag in row["agents"]:
-                rec = live.get(ag.get("session"), {})
-                if rec.get("sid") and rec["harness"] == ag["agentType"]:
-                    ag["sessionId"] = rec["sid"]
-                    ag["sessionCwd"] = rec["cwd"]
+    _attach_live_sessions(out, start, remaining, pm, recs, owned_panes, status_by_handle)
     for row in out:
         _attach_agy_said(row)
+    if with_pane_states:
+        pstates = _pane_states_from(remaining, recs, run_before, osc_states, now_ms, status_by_handle)
+        return out, paths, remaining, pstates
     return out, paths, remaining
 
 
@@ -1026,8 +1044,8 @@ def worktrees():
 
 def display_listing():
     """Dashboard inputs from the same observation. Actions still use the full worktree contract."""
-    rows, _, listing = _worktrees(display=True)
-    return {"worktrees": rows, "panes": listing}
+    rows, _, listing, pstates = _worktrees(display=True, with_pane_states=True)
+    return {"worktrees": rows, "panes": listing, "pane_states": pstates}
 
 
 def scan_worktrees(target):

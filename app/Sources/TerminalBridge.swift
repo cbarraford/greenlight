@@ -139,10 +139,15 @@ extension App {
         case "trees": pushTrees()  // the sidebar's ↻: a fetch (its spinner stops on the list it publishes, which a poke's unchanged frame never does)
         case "rescan": rescan()  // the Basement footer's ↻, as Greenlight Center's
         case "usageReset": runUsageReset(b, from: web, forTerminal: true, fallbackHost: greenlight.chatHost)
-        case "turn":  // a Claude pane's spinner stayed gone: dash.py turn reads its screen (greenlight's agent_state), answered with term.turn
+        case "turn":  // a Claude pane's spinner stayed gone: check screen via persistent term_bridge when ready, else dash.py turn
             guard let session, let ws = b["ws"] as? String, runsScripts(ws), let at = paneTarget(ws) else { return }  // @host shells: no scripts there; @local: this Mac's own
             let rpcKey = "turn:\(id)"
             let token = beginCancelableRPC(rpcKey)
+            if termBridge.requestTurn(session: session, on: at.host, done: { [weak self, weak web] o in
+                self?.finishCancelableRPC(rpcKey, token: token)
+                guard self?.isCurrentRPC(rpcKey, token: token) ?? true else { return }
+                web?.callJS("window.term && term.turn", [o])
+            }) { return }
             var out = ""
             let proc = ssh("\(pyCmd(on: at.host))/dash.py turn \(shellQuote(session))", on: at.host, onLine: { out += $0 }, onExit: { [weak self, weak web] code in
                 self?.finishCancelableRPC(rpcKey, token: token)

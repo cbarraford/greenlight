@@ -387,16 +387,28 @@ def parse_markers(reply: str | None, *, board_rows: list[dict[str, Any]] | None 
     return out
 
 
+_TASKS_CACHE: tuple[str, tuple[int, int, int, int], list[dict[str, Any]]] | None = None
+
+
 def _load_strict() -> list[dict[str, Any]]:
     """Read tasks.json for writing; raises on unreadable or malformed existing files so writes never wipe data."""
+    global _TASKS_CACHE
     f = file()
-    if not f.exists():
+    try:
+        st = f.stat()
+    except FileNotFoundError:
+        _TASKS_CACHE = None
         return []
+    key = (st.st_ino, st.st_mtime_ns, st.st_size, st.st_ctime_ns)
+    if _TASKS_CACHE is not None and _TASKS_CACHE[0] == str(f) and _TASKS_CACHE[1] == key:
+        return [dict(t) for t in _TASKS_CACHE[2]]
     raw = json.loads(f.read_text())
     items = raw.get("tasks") if isinstance(raw, dict) else None
     if not isinstance(items, list):
         raise ValueError(f"corrupt task ledger: {f.name} must contain a JSON object with a 'tasks' list")
-    return [dict(t) for t in items if isinstance(t, dict) and isinstance(t.get("id"), str)]
+    recs = [dict(t) for t in items if isinstance(t, dict) and isinstance(t.get("id"), str)]
+    _TASKS_CACHE = (str(f), key, [dict(t) for t in recs])
+    return recs
 
 
 def load_strict() -> list[dict[str, Any]]:
@@ -413,6 +425,8 @@ def load() -> list[dict[str, Any]]:
 
 
 def _write_unlocked(recs: list[dict[str, Any]]) -> None:
+    global _TASKS_CACHE
+    _TASKS_CACHE = None
     f = file()
     tmp = f.with_name(f".{f.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
