@@ -33,6 +33,7 @@ Stdlib only, and never imports greenlight.py.
 """
 import argparse
 import contextlib
+import copy
 import fcntl
 import json
 import math
@@ -401,13 +402,13 @@ def _load_strict() -> list[dict[str, Any]]:
         return []
     key = (st.st_ino, st.st_mtime_ns, st.st_size, st.st_ctime_ns)
     if _TASKS_CACHE is not None and _TASKS_CACHE[0] == str(f) and _TASKS_CACHE[1] == key:
-        return [dict(t) for t in _TASKS_CACHE[2]]
+        return copy.deepcopy(_TASKS_CACHE[2])
     raw = json.loads(f.read_text())
     items = raw.get("tasks") if isinstance(raw, dict) else None
     if not isinstance(items, list):
         raise ValueError(f"corrupt task ledger: {f.name} must contain a JSON object with a 'tasks' list")
     recs = [dict(t) for t in items if isinstance(t, dict) and isinstance(t.get("id"), str)]
-    _TASKS_CACHE = (str(f), key, [dict(t) for t in recs])
+    _TASKS_CACHE = (str(f), key, copy.deepcopy(recs))
     return recs
 
 

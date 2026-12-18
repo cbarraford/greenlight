@@ -2982,11 +2982,11 @@ def phase_cards(rows):
     cards, moved = {}, []
     krows = keyed(rows)
     pre_touch: dict[str, list[str]] = {}
-    touch_paths = [r["path"] for r in krows if isinstance(r.get("path"), str) and r["path"]]
-    if len(touch_paths) > 1:
+    touch_rows = {r["path"]: r for r in krows if isinstance(r.get("path"), str) and r["path"]}
+    if len(touch_rows) > 1:
         from concurrent.futures import ThreadPoolExecutor  # noqa: PLC0415
-        with ThreadPoolExecutor(max_workers=min(6, len(touch_paths))) as pool:
-            futs = {p: pool.submit(ws_state.touched, p) for p in set(touch_paths)}
+        with ThreadPoolExecutor(max_workers=min(6, len(touch_rows))) as pool:
+            futs = {p: pool.submit(ws_state.touched, row) for p, row in touch_rows.items()}
             pre_touch = {p: f.result() for p, f in futs.items()}
     for r in krows:
         try:

@@ -853,6 +853,7 @@ def _display_stages(r, cache):
 
 
 def _listed_worktrees(call, frame):
+    global _LAST_PANE_STATES
     flags = ["--display"] if frame is not None else []
     listing = call("worktree", "ps", "--limit", "10000", *flags)
     if frame is not None:
@@ -860,6 +861,7 @@ def _listed_worktrees(call, frame):
             frame.listed_panes = listing["panes"]
         if isinstance(listing.get("pane_states"), dict):
             frame.pane_states = listing["pane_states"]
+            _LAST_PANE_STATES = (time.monotonic(), listing["pane_states"])
     return listing["worktrees"]
 
 
@@ -1491,8 +1493,13 @@ def add_resume_login(pucks):
 
 
 
+_LAST_PANE_STATES: tuple[float, dict[str, dict[str, str]]] | None = None
+
+
 def basement_panes(listing=None):
     """Live Basement tmux agent pane states ({session: {state, title}}), regardless of GREENLIGHT_ADE."""
+    if listing is None and _LAST_PANE_STATES is not None and (time.monotonic() - _LAST_PANE_STATES[0]) < 2.0:
+        return dict(_LAST_PANE_STATES[1])
     try:
         return importlib.import_module("ade_basement").pane_states(listing)
     except Exception:
@@ -4772,9 +4779,9 @@ def trees_payload(listings=None, listed_at=None, *, frame=None, board=None, drai
     never takes an older listing over a newer one that landed first."""
     at = time.time() if listed_at is None else listed_at
     failed: list[str] = []
-    frame_obj = frame if frame is not None else DisplayFrame()
-    ts = trees(failed, listings, frame=frame_obj)
-    tmux_ok = add_resume(ts, [(w["path"], {"state": w["agent"]}) for w in ts], frame=frame_obj)
+    shared = {"frame": frame} if frame is not None else {}
+    ts = trees(failed, listings, **shared)
+    tmux_ok = add_resume(ts, [(w["path"], {"state": w["agent"]}) for w in ts], **shared)
     if board is not None and frame is not None:
         ug, hm = board["usage"], board.get("hostMetrics")
         bp = frame.pane_states if frame.pane_states is not None else basement_panes(frame.tmux[0])
@@ -4783,13 +4790,12 @@ def trees_payload(listings=None, listed_at=None, *, frame=None, board=None, drai
     else:
         from concurrent.futures import ThreadPoolExecutor  # noqa: PLC0415
         with ThreadPoolExecutor(max_workers=4) as pool:
-            f_bp = None if frame_obj.pane_states is not None else pool.submit(basement_panes, frame_obj.listed_panes)
+            f_bp = pool.submit(basement_panes)
             f_rh = pool.submit(repo_hosts, ts)
             f_ug = pool.submit(usage_now)
             f_hm = pool.submit(host_metrics_now)
             sf, pe = scan_facts(), (pane_events() if drain_pane_events else [])
-            bp = frame_obj.pane_states if f_bp is None else f_bp.result()
-            rh = f_rh.result()
+            bp, rh = f_bp.result(), f_rh.result()
             ug, hm = f_ug.result(), f_hm.result()
     # listOk: the listing is complete (tmux and every ADE answered): a worktree or session it lacks may still be there
     return {"trees": ts, "listOk": tmux_ok and not failed, "listedAt": at, "panes": bp, "repoHosts": rh,
