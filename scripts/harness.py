@@ -780,10 +780,10 @@ def _cached_agy_models() -> list[str]:
 
 def default_agy_model() -> str:
     """Return a valid agy model slug when no model is explicitly configured.
-    Prefers harnesses.agy.model, else the bundled default if present in (or absent from) the cached catalog,
+    Prefers harnesses.agy.model, else the bundled default if the cached catalog is absent/empty or contains it,
     else the first gemini-* (or any) model in the cached catalog."""
     configured = conf("agy").get("model")
-    if isinstance(configured, str) and configured and MODEL_RE.fullmatch(configured):
+    if isinstance(configured, str) and MODEL_RE.fullmatch(configured):
         return configured
     cached = _cached_agy_models()
     if cached:

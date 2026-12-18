@@ -2718,9 +2718,10 @@ def test_patch_cleanup_healthy_teardown_drops_branch_without_repo_wide_prune(tmp
     assert not subprocess.run([*git, "branch", "--list", seen["branch"]], capture_output=True, text=True, check=True).stdout.strip()
 
 
-def test_agy_fallback_passes_valid_model_flag_for_explorer_and_patcher(signed_in_agents, tmp_path):
+def test_agy_fallback_passes_valid_model_flag_for_explorer_and_patcher(gl_home, signed_in_agents, tmp_path, monkeypatch):
     # Nightly bughunt falling back to agy (claude/codex capped) with no harnesses.agy.model configured
     # must pass a valid --model flag for both explore (llm_diff) and patcher invocations.
+    monkeypatch.setattr(bughunt, "CONFIG", bughunt.harness.CONFIG)
     agy_reply = '```bughunt-json\n{"findings": [], "meta": {"checks_run": 1, "fixtures_tested": ["default"]}}\n```'
     agy_ok = json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": agy_reply}})
     seen_cmds: list[list[str]] = []
