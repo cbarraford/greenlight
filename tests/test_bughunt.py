@@ -2821,8 +2821,8 @@ def test_run_backend_fuzz_uses_fresh_subprocess_when_not_in_sys_modules(tmp_path
         "    sys.stderr.write('unexpected exit 1\\n')\n"
         "    sys.exit(1)\n"
         "if mode == 'bad_json':\n"
-        "    print('partial-stdout-payload')\n"
-        "    sys.stderr.write('ImportError: boom\\n')\n"
+        "    print('x' * 2000 + 'partial-stdout-payload')\n"
+        "    sys.stderr.buffer.write(b'\\xff\\xfeImportError: boom\\n')\n"
         "    sys.exit(2)\n"
         "print(json.dumps([{\n"
         "    'oracle': 'python_exception', 'track': 'backend_fuzz', 'fixture': 'tmux_bridge',\n"
@@ -2872,6 +2872,12 @@ def test_run_backend_fuzz_uses_fresh_subprocess_when_not_in_sys_modules(tmp_path
             assert len(to_hits) == 1 and to_hits[0]["oracle"] == "harness_error"
             assert "timed out" in to_hits[0]["title"]
             assert "partial-err" in to_hits[0]["details"] and "partial-out" in to_hits[0]["details"]
+
+            # Real OSError (missing executable) -> harness_error
+            with mock.patch.object(bughunt.sys, "executable", str(tmp_path / "no-such-python")):
+                os_hits = bughunt.run_backend_fuzz(seed=11)
+            assert len(os_hits) == 1 and os_hits[0]["oracle"] == "harness_error"
+            assert "FileNotFoundError" in os_hits[0]["title"]
     finally:
         if saved_fb is not None:
             sys.modules["fuzz_backend"] = saved_fb

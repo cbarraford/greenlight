@@ -2489,14 +2489,17 @@ def _wrap_external_finding(item: dict[str, Any], default_track: str, *, force_un
 
 
 def _fuzz_subprocess_detail(stderr: Any, stdout: Any) -> str:
-    parts = []
+    streams: list[tuple[str, str]] = []
     for label, chunk in (("stderr", stderr), ("stdout", stdout)):
         if isinstance(chunk, bytes):
             chunk = chunk.decode("utf-8", errors="replace")
         text = (chunk or "").strip() if isinstance(chunk, str) else ""
         if text:
-            parts.append(f"{label}: {text}")
-    return "\n".join(parts)[-1500:]
+            streams.append((label, text))
+    if not streams:
+        return ""
+    budget = 750 if len(streams) > 1 else 1500
+    return "\n".join(f"{label}: {text[-budget:]}" for label, text in streams)
 
 
 def _fuzz_harness_error(seed: int, title: str, summary: str, detail: str) -> list[dict[str, Any]]:
@@ -2523,6 +2526,8 @@ def _run_fuzz_backend_subprocess(seed: int) -> list[dict[str, Any]]:
             cwd=str(ROOT),
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=180,
         )
     except subprocess.TimeoutExpired as exc:
