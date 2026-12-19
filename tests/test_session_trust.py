@@ -1388,15 +1388,19 @@ class SessionTrustTests(unittest.TestCase):
                 self.assertFalse(worktree_trust.is_untrusted_checkout(str(wt)))
                 self.assertTrue(worktree_trust.is_untrusted_checkout(str(fork_wt)))
                 self.assertEqual(worktree_trust.trust_args("codex", str(fork_wt), bypass=True), [])
-                # End-to-end _git_head_fast HEAD decode with raw non-UTF-8 bytes (bypasses APFS filename limit)
+                # End-to-end _git_head_fast HEAD decode (root + subdir fallback) and _worktree_branches with raw non-UTF-8 bytes
                 _, _, wt_git_dir, _ = worktree_trust._git_head_fast(str(fork_wt))
                 head_file = Path(wt_git_dir) / "HEAD"
                 orig_head = head_file.read_bytes()
+                sub_dir = fork_wt / "sub"
+                sub_dir.mkdir(exist_ok=True)
                 try:
                     head_file.write_bytes(b"ref: refs/heads/caf\xe9\n")
                     self.assertTrue(worktree_trust.is_untrusted_checkout(str(fork_wt)))
+                    self.assertTrue(worktree_trust.is_untrusted_checkout(str(sub_dir)))
                     self.assertEqual(worktree_trust.trust_args("codex", str(fork_wt), bypass=True), [])
                     head_file.write_bytes(b"ref: refs/heads/caf\xe8\n")
                     self.assertFalse(worktree_trust.is_untrusted_checkout(str(fork_wt)))
+                    self.assertFalse(worktree_trust.is_untrusted_checkout(str(sub_dir)))
                 finally:
                     head_file.write_bytes(orig_head)

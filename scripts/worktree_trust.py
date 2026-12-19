@@ -467,11 +467,11 @@ def _git_head_fast(path: str) -> tuple[bool, str, str, str]:
                 branch = head.removeprefix("ref: refs/heads/") if head.startswith("ref: refs/heads/") else ""
                 return True, str(common.resolve()), str(git_dir.resolve()), branch
     # Fallback for subdirectories inside a git repo
-    gdir = ade_common.git(path, "rev-parse", "--git-dir")
+    gdir = _git_raw(path, "rev-parse", "--git-dir").removesuffix("\n")
     if not gdir:
         return False, "", "", ""
-    cdir = ade_common.git(path, "rev-parse", "--git-common-dir") or gdir
-    branch = ade_common.git(path, "symbolic-ref", "--short", "-q", "HEAD")
+    cdir = _git_raw(path, "rev-parse", "--git-common-dir").removesuffix("\n") or gdir
+    branch = _git_raw(path, "symbolic-ref", "--short", "-q", "HEAD").removesuffix("\n")
     common_p = Path(cdir) if os.path.isabs(cdir) else (Path(path) / cdir)
     git_p = Path(gdir) if os.path.isabs(gdir) else (Path(path) / gdir)
     return True, str(common_p.resolve()), str(git_p.resolve()), branch
@@ -539,6 +539,22 @@ def _wt_state_key(common_dir: str) -> tuple[Any, ...] | None:
         return None
 
 
+def _git_raw(repo_path: str, *args: str) -> str:
+    """Run git with surrogateescape so non-UTF-8 branch names or paths never raise UnicodeDecodeError."""
+    try:
+        proc = subprocess.run(
+            bins.argv(["git", "-C", repo_path, *args]),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="surrogateescape",
+            timeout=30,
+        )
+        return proc.stdout if proc.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
 def _worktree_branches(repo_path: str, common_dir: str = "") -> dict[str, list[str]]:
     """Map branch name -> checked-out worktree paths in a single git call, cached by HEAD stat keys."""
     skey = _wt_state_key(common_dir) if common_dir else None
@@ -547,7 +563,7 @@ def _worktree_branches(repo_path: str, common_dir: str = "") -> dict[str, list[s
             hit = _WT_BRANCHES_CACHE.get(common_dir)
             if hit is not None and hit[0] == skey:
                 return hit[1]
-    raw = ade_common.git(repo_path, "worktree", "list", "--porcelain")
+    raw = _git_raw(repo_path, "worktree", "list", "--porcelain")
     mapping: dict[str, list[str]] = {}
     path = ""
     for line in raw.splitlines():
