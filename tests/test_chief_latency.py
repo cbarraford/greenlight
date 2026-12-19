@@ -232,15 +232,19 @@ def test_chat_run_warm_scope_cancel_and_concurrent_busy(gl_home, tmp_path, monke
     monkeypatch.setattr(chat, "SCOPE_DIR", None)
     monkeypatch.setattr(chat, "SCOPE_EXPECTED", None)
     monkeypatch.setattr(chat, "SCOPE_TURN_TOKEN", None)
+    ready_file = tmp_path / "t1_started"
     fake = tmp_path / "slow-claude"
     fake.write_text(
         f"#!{sys.executable}\n"
-        "import json, sys, time\n"
+        "import json, pathlib, sys, time\n"
+        f"ready = pathlib.Path({str(ready_file)!r})\n"
         "for line in sys.stdin:\n"
         "    msg = json.loads(line)\n"
         "    text = msg['message']['content']\n"
         "    if text == 'silent':\n"
         "        time.sleep(30)\n"
+        "    if text == 'first':\n"
+        "        ready.write_text('1')\n"
         "    time.sleep(0.4)\n"
         "    print(json.dumps({'type': 'result', 'result': f'ok:{text}', 'is_error': False, 'session_id': 's-busy'}), flush=True)\n"
     )
@@ -253,7 +257,10 @@ def test_chat_run_warm_scope_cancel_and_concurrent_busy(gl_home, tmp_path, monke
         t1_res: list[object] = []
         t1 = threading.Thread(target=lambda: t1_res.append(chat._run_warm(cmd, "claude", "first", Norm())))
         t1.start()
-        time.sleep(0.15)
+        deadline = time.monotonic() + 5.0
+        while not ready_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert ready_file.exists()
         res2 = chat._run_warm(cmd, "claude", "second", Norm())
         assert res2 is None  # clean cold fallback on busy
         t1.join(timeout=5)

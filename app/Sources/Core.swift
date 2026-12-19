@@ -1774,7 +1774,7 @@ final class Core: ObservableObject {
         log(.chief, name, .status, r.watch ? "watch: \(r.question)" : r.checkIn ? "check-in: \(r.question)" : "asked: \(r.question)")
         if !r.watch && !r.checkIn { voice.began(r) }
         proc = executor.stream(remote, on: r.runHost, stdin: stdin, mux: true, onReplace: { [weak self] p in
-            if self?.run === r { self?.proc = p } else { p.terminate() }
+            if self?.run === r { self?.proc = p } else if p.isRunning { p.terminate() }
         }, onLine: { [weak self] l in self?.event(l, r) }, onFinish: { [weak self] result in
             guard let self, self.run === r, !r.gotDone else { return }
             self.lost(r, result.exitCode)
@@ -1802,7 +1802,7 @@ final class Core: ObservableObject {
     private func followTurn(_ r: Run, _ id: String) {
         r.seen = 0
         proc = executor.stream("\(chief(on: r.runHost)) follow \(shellQuote(id))", on: r.runHost, mux: true, onReplace: { [weak self] p in
-            if self?.run === r { self?.proc = p } else { p.terminate() }
+            if self?.run === r { self?.proc = p } else if p.isRunning { p.terminate() }
         }, onLine: { [weak self] l in
             guard Core.turnLine(l) != nil else { return }  // counted as event() counts them
             r.seen += 1
