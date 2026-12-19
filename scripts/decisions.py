@@ -1674,11 +1674,11 @@ def _write_pinged_dict(p, cur):
 
 
 def _restore_pinged_key(key, ts, *, only_if_missing=False):
-    """Re-add `key` to `STATE/pinged.json` atomically while the caller holds `ping.lock`.
+    """Re-add `key` to `pinged.json` atomically while the caller holds `ping.lock`.
 
     Returns the previous value for `key`, or `None` if `key` was absent.
     """
-    p = STATE / "pinged.json"
+    p = _state() / "pinged.json"
     try:
         cur = json.loads(p.read_text(encoding="utf-8"))
         if not isinstance(cur, dict):
@@ -1695,7 +1695,7 @@ def _restore_pinged_key(key, ts, *, only_if_missing=False):
 
 def _rollback_pinged_key(key, prev_val):
     """Best-effort revert of `_restore_pinged_key` if `book()` fails to commit `decisions.jsonl`."""
-    p = STATE / "pinged.json"
+    p = _state() / "pinged.json"
     try:
         cur = json.loads(p.read_text(encoding="utf-8"))
         if not isinstance(cur, dict):
@@ -1721,8 +1721,9 @@ def reopen_record(record_id=None, *, key=None, text=None):
     text_s = str(text or "").strip()
     if not (rid_s or key_s or text_s):
         return {"ok": False, "why": "missing identifier"}
-    STATE.mkdir(parents=True, exist_ok=True)
-    with (STATE / "ping.lock").open("w") as lock:
+    state = _state()
+    state.mkdir(parents=True, exist_ok=True)
+    with (state / "ping.lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         now_ts = int(time.time())
         pinged_rollback = None

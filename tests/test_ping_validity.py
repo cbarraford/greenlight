@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import time
@@ -27,6 +28,24 @@ def isolated_home(gl_home: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setattr(greenlight, "_OUTBOX_CACHE", None, raising=False)
     decisions.clear_cache()
     return gl_home
+
+
+@pytest.fixture()
+def make_home(gl_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Return a factory creating fresh isolated GREENLIGHT_HOME directories within one test."""
+    counter = {"n": 0}
+
+    def _new() -> Path:
+        counter["n"] += 1
+        d = tmp_path / f"sub-home-{counter['n']}"
+        d.mkdir()
+        monkeypatch.setenv("GREENLIGHT_HOME", str(d))
+        monkeypatch.setattr(greenlight, "STATE", d)
+        monkeypatch.setattr(greenlight, "_OUTBOX_CACHE", None, raising=False)
+        decisions.clear_cache()
+        return d
+
+    return _new
 
 
 def _diag_events(d: Path) -> list[dict]:
@@ -378,7 +397,7 @@ def test_reconcile_workspace_fast_safety_and_microtick_integration(isolated_home
     assert ping_validity.local_head_sha(str(d / "does-not-exist")) == ""
 
 
-def test_ping_reverify_post_ping_evidence_boundaries_and_orchestrate(isolated_home: Path) -> None:
+def test_ping_reverify_post_ping_evidence_boundaries_and_orchestrate(isolated_home: Path, make_home) -> None:
     d = isolated_home
     key = "@bughunt"
     undo_key = "@undo:a1"
@@ -452,7 +471,7 @@ def test_ping_reverify_post_ping_evidence_boundaries_and_orchestrate(isolated_ho
         assert len(seen_reverify) == 1
 
     # Positive first-sight branch + same-second fractional guard + cached-prev re-baseline guard
-    d2 = _reset_state()
+    d2 = make_home()
     old_id = decisions.asked("Check ws-beta status", "ping", None, [], "task-due")
     same_sec_id = decisions.asked("Check ws-gamma status", "ping", None, [], "task-due")
     no_scan_id = decisions.asked("Check ws-delta status", "ping", None, [], "task-due")
@@ -491,7 +510,7 @@ def test_ping_reverify_post_ping_evidence_boundaries_and_orchestrate(isolated_ho
     assert not decisions.is_open(next(r for r in decisions.load() if r["id"] == old_id))
 
     # 5. Re-asked ping during active cooldown (prev["ts"] > 0) still re-baselines so post-cooldown unchanged state skips judge
-    d3 = _reset_state()
+    d3 = make_home()
     cool_id = decisions.asked("Check ws-cool status", "ping", None, [], "task-due")
     with decisions.book() as recs_list:
         for r in recs_list:
@@ -512,7 +531,7 @@ def test_ping_reverify_post_ping_evidence_boundaries_and_orchestrate(isolated_ho
     assert cool_calls == []
 
     # 6. Non-reasked record under active cooldown + stale scan (predates_scan=True) preserves cooldown & cache
-    d4 = _reset_state()
+    d4 = make_home()
     stale_id = decisions.asked("Check ws-stale status", "ping", None, [], "task-due")
     with decisions.book() as recs_list:
         for r in recs_list:
@@ -589,8 +608,8 @@ def test_ping_reverify_post_ping_evidence_boundaries_and_orchestrate(isolated_ho
     assert list(d4.glob("ping_reverify.*.tmp")) == before_tmps
 
 
-def test_reopen_invariants_and_cli() -> None:
-    _reset_state()
+def test_reopen_invariants_and_cli(isolated_home: Path, make_home) -> None:
+    _ = isolated_home
     key = "repo::/tmp/ws-collide"
     # 1. Reopen rejected when a newer open ping already owns the same key (by id AND by key+text fallback)
     r1 = decisions.asked("First ping?", "ping", key, [], "goal")
@@ -625,7 +644,7 @@ def test_reopen_invariants_and_cli() -> None:
     assert key in greenlight.pinged()
 
     # 2. _restore_pinged_key failure inside reopen_record leaves decisions.jsonl closed (no split-brain) & cleans up .tmp
-    d2 = _reset_state()
+    d2 = make_home()
     key2 = "repo::/tmp/ws-split"
     rid2 = decisions.asked("Split brain check?", "ping", key2, [], "goal")
     with decisions.book() as recs:
@@ -692,7 +711,7 @@ def test_reopen_invariants_and_cli() -> None:
     assert key2 in json.loads((d2 / "pinged.json").read_text(encoding="utf-8"))
 
     # 3. Real CLI entrypoint: `decisions.py reopen` (record, key fallback, text fallback, missing id, non-dict, bad JSON)
-    d3 = _reset_state()
+    d3 = make_home()
     r_rec = decisions.asked("CLI by record?", "ping", "k::rec", [], "goal")
     r_key = decisions.asked("CLI by key?", "ping", "k::key", [], "goal")
     r_txt = decisions.asked("CLI by text?", "ping", None, [], "goal")
@@ -716,8 +735,8 @@ def test_reopen_invariants_and_cli() -> None:
     assert bad["ok"] is False and "JSONDecodeError" in bad["why"]
 
 
-def test_resolve_keyless_and_match_ping_guards() -> None:
-    _reset_state()
+def test_resolve_keyless_and_match_ping_guards(isolated_home: Path) -> None:
+    _ = isolated_home
     # 1. resolve_keyless_record respects user_reopened, rejects keyed records, and rolls back on outbox error
     k_reopen = decisions.asked("Reopened keyless?", "ping", None, [], "other")
     k_keyed = decisions.asked("Now keyed?", "ping", "repo::/tmp/ws-k", [], "other")
