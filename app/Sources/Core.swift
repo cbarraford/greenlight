@@ -1267,12 +1267,6 @@ final class Core: ObservableObject {
     func reopenResolved(_ q: Question) {
         guard let i = questions.firstIndex(where: { $0.id == q.id }),
               let prevAnswer = questions[i].answer, prevAnswer.hasPrefix("(resolved:") else { return }
-        if selftest && sshOverride == nil {
-            questions[i].answer = nil
-            questions[i].deferredToRound = true
-            inboxPick = questions[i].id
-            return
-        }
         guard reopeningIDs.insert(q.id).inserted else { return }
         let h = hostNorm(askedOn(q))
         let payload: [String: Any] = [

@@ -281,15 +281,22 @@ def verify_chat_and_inbox(ui1: uitest.UITestSession, shot_dir: Path) -> None:
 
     assert ui1.action("openInbox")["ok"]
     # The AUTO-CLEARED disclosure header is a real Button when resolved items are present.
-    auto_cleared_btn = 1 if any(str(q.get("answer", "")).startswith("(resolved:") for q in st.get("inbox", [])) else 0
-    wait_inbox_controls(waiting=2, keys=7 + auto_cleared_btn)
+    auto_cleared = sum(1 for q in st.get("inbox", []) if str(q.get("answer", "")).startswith("(resolved:"))
+    assert auto_cleared > 0, st
+    wait_inbox_controls(waiting=2, keys=8)
     press(ui1, "click:InboxOverlay~1@dashboard")  # a real click on the older card's first choice
     st = wait_state(ui1, lambda s: not s["coreBusy"] and s["waitingCount"] == 1, "older chat question answered", 20)
     assert [q["answer"] for q in st["chatQuestions"][-2:]] == ["yes", ""], st
-    wait_inbox_controls(waiting=1, keys=6 + auto_cleared_btn)
+    wait_inbox_controls(waiting=1, keys=7)
     press(ui1, "click:InboxOverlay~1@dashboard")
     st = wait_state(ui1, lambda s: not s["coreBusy"] and s["waitingCount"] == 0, "newer chat question answered", 20)
     assert [q["answer"] for q in st["chatQuestions"][-2:]] == ["yes", "yes"], st
+    # Exercise expanding and collapsing the AUTO-CLEARED disclosure button via real native clicks.
+    wait_inbox_controls(waiting=0, keys=2)
+    press(ui1, "click:InboxOverlay~1@dashboard")
+    wait_inbox_controls(waiting=0, keys=2 + min(auto_cleared, 5))
+    press(ui1, "click:InboxOverlay~1@dashboard")
+    wait_inbox_controls(waiting=0, keys=2)
     assert ui1.action("closeInbox")["ok"]
     print("ok  two chat questions: native clicks answer each inbox card independently")
 
