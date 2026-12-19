@@ -147,7 +147,8 @@ def _playbook_resolved(repo: str, sha: str) -> str:
 def _evaluate_row_predicate(pred: dict[str, Any], row: dict[str, Any] | None, *, remote: bool) -> tuple[str, str]:
     if row is None:
         wid = str(pred.get("ws_id") or "")
-        if wid and not remote and not os.path.isdir(wid.split("::")[-1]):
+        path = wid.split("::")[-1] if wid else ""
+        if wid and not remote and os.path.isabs(path) and not os.path.isdir(path):
             return "workspace removed", "done"
         return "", ""
     if row_uncertain(row):
@@ -193,7 +194,7 @@ def evaluate(
     Fails open when `scan_started` predates the ping (or its reopen), when the workspace was not part of
     a partial scan (`scanned_ids`), when the user explicitly reopened the ping, or on uncertain row facts.
     """
-    if not isinstance(pred, dict) or not pred or rec.get("user_reopened"):
+    if not isinstance(pred, dict) or not pred or rec.get("user_reopened") or rec.get("reopened_ts"):
         return "", ""
     if scan_predates_ping(rec, scan_started):
         return "", ""
@@ -230,7 +231,7 @@ def evaluate_prefix_row(
     """Fallback staleness check for `@drift:`, `@rereview:`, and `@watchdog:` pings."""
     if not row or row_uncertain(row):
         return "", ""
-    if isinstance(rec, dict) and rec.get("user_reopened"):
+    if isinstance(rec, dict) and (rec.get("user_reopened") or rec.get("reopened_ts")):
         return "", ""
     if scanned_ids is not None and str(row.get("id") or "") not in scanned_ids:
         return "", ""
@@ -265,7 +266,7 @@ def resolve_keyless_record(
     with decisions.book() as recs:
         for r in recs:
             if (r.get("id") == rec_id and r.get("via") == "ping" and decisions.is_open(r)
-                    and not r.get("user_reopened") and not r.get("key")):
+                    and not r.get("user_reopened") and not r.get("reopened_ts") and not r.get("key")):
                 r["closed"] = f"resolved: {why}"
                 r["closed_ts"] = int(time.time())
                 greenlight.outbox({"resolve_record": rec_id, "reason": why})
@@ -319,7 +320,7 @@ def local_head_sha(path: str) -> str:
 
 
 def _fast_reason_for_rec(rec: dict[str, Any], *, head: str, working: bool) -> tuple[str, str]:
-    if rec.get("user_reopened"):
+    if rec.get("user_reopened") or rec.get("reopened_ts"):
         return "", ""
     key = str(rec.get("key") or "")
     raw_pred = rec.get("valid_while")
@@ -351,7 +352,7 @@ def _matching_workspace_recs(recs: list[dict[str, Any]], norm: str) -> list[tupl
             continue
         try:
             resolved = str(Path(rec_path).resolve())
-        except OSError:
+        except (OSError, RuntimeError):
             continue
         if resolved == norm:
             matched.append((rec, wid or norm))
@@ -372,7 +373,7 @@ def reconcile_workspace_fast(
         return 0
     try:
         norm = str(Path(ws_path).resolve())
-    except OSError:
+    except (OSError, RuntimeError):
         return 0
     recs = open_recs if open_recs is not None else [r for r in decisions.load() if decisions.is_open(r)]
     matched = _matching_workspace_recs(recs, norm)
@@ -388,6 +389,7 @@ def reconcile_workspace_fast(
             continue
         key = rec.get("key")
         if key and key in pings:
+            pings.pop(key, None)
             greenlight.resolve(key, why)
             diag.event("ping_clear", ping_kind=ping_kind_token(rec.get("kind")), via="fast", reason=token, ws_h=diag.h(ws_ref))
             closed += 1

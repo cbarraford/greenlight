@@ -857,6 +857,32 @@ def dismiss(text, key=None, ping=True, chat=None, reason="dismissed", decision_i
     return None
 
 
+def reopen(text="", key=None, ping=True, decision_id=None):
+    """Re-open an auto-cleared (`closed` starting with `resolved:`) record so the user can still answer it."""
+    question = split_options(text)[0] if text else ""
+    if decision_id is None and not question:
+        return None
+    with book() as recs:
+        matches = [
+            r for r in recs
+            if r.get("answer") is None
+            and isinstance(r.get("closed"), str) and r["closed"].startswith("resolved:")
+            and ((decision_id is not None and r.get("id") == decision_id)
+                 or (decision_id is None and r.get("via") == ("ping" if ping else "chat")
+                     and r.get("question") == question
+                     and (not ping or r.get("key") == key)))
+        ]
+        target = matches[-1] if matches else None
+        if not target:
+            return None
+        target["closed"] = None
+        target.pop("closed_ts", None)
+        target["reopened_ts"] = int(time.time())
+        target["user_reopened"] = True
+        target.pop("valid_while", None)  # prevent immediate re-clearing on the next scan/poll
+        return dict(target)
+
+
 T1, T2 = 0.95, 0.65  # autonomy.py's tiers: auto-answer at T1+, preselect at T2+
 OUTCOMES = ("advanced", "restuck", "merged", "removed", "reverted", "unknown")
 KNOWN_OUTCOMES = frozenset(OUTCOMES) - {"unknown"}
@@ -1759,6 +1785,7 @@ def reopen_record(record_id=None, *, key=None, text=None):
                 target.pop("closed_ts", None)
                 target.pop("valid_while", None)
                 target["user_reopened"] = True
+                target["reopened_ts"] = now_ts
                 target["last_ts"] = now_ts
                 return {"ok": True, "id": target["id"], "key": tkey}
         except BaseException:
@@ -1789,7 +1816,9 @@ def main():
             d = json.loads(sys.stdin.read() or "{}")
             if not isinstance(d, dict):
                 d = {}
-            print(json.dumps(reopen_record(d.get("record"), key=d.get("key"), text=d.get("text"))))
+            raw_text = d.get("text")
+            q_text = split_options(raw_text)[0] if isinstance(raw_text, str) and raw_text else raw_text
+            print(json.dumps(reopen_record(d.get("record") or d.get("decision_id"), key=d.get("key"), text=q_text)))
         except Exception as e:  # noqa: BLE001 - return structured error to the app
             print(json.dumps({"ok": False, "why": f"{type(e).__name__}: {e}"[:300]}))
         return

@@ -62,7 +62,7 @@ def _save_cache(data: dict[str, Any]) -> None:
 
 
 def _is_candidate(rec: dict[str, Any]) -> bool:
-    if rec.get("via") != "ping" or rec.get("valid_while") or rec.get("user_reopened"):
+    if rec.get("via") != "ping" or rec.get("valid_while") or rec.get("user_reopened") or rec.get("reopened_ts"):
         return False
     key = str(rec.get("key") or "")
     if key.startswith("@") and not key.startswith(_ALLOWED_AT_PREFIXES):

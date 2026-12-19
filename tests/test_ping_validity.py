@@ -334,7 +334,6 @@ def test_reconcile_workspace_fast_safety_and_microtick_integration(isolated_home
     repo = d / "ws-fast"
     old_local = _init_git_repo(repo)
     wid = f"repo::{repo}"
-
     # 1. Remote mr.sha != local HEAD does NOT false-clear pings without local_head_sha
     # 2. :publish@ and @stuck: and via=="chat" are NOT cleared by fast local head or working
     # 3. @watchdog: clears on working=True; normal ping with local_head_sha clears when local HEAD actually moves
@@ -378,6 +377,16 @@ def test_reconcile_workspace_fast_safety_and_microtick_integration(isolated_home
     # Keyless fast clear logs via="fast" and privacy-clamped ping_kind="custom"
     fast_evs = [e for e in _diag_events(d) if e.get("kind") == "ping_clear" and e.get("via") == "fast"]
     assert any(e.get("ping_kind") == "custom" and e.get("reason") == "head_moved" for e in fast_evs)
+
+    # Duplicate open records sharing the same key are resolved at most once
+    dup_key = f"@watchdog:{wid}"
+    greenlight.pinged({dup_key: 1000})
+    open_pings = greenlight.pinged()
+    dup_recs = [
+        {"id": "dup1", "via": "ping", "key": dup_key, "kind": "agent-stalled", "worktree_id": wid, "answer": None, "closed": None},
+        {"id": "dup2", "via": "ping", "key": dup_key, "kind": "agent-stalled", "worktree_id": wid, "answer": None, "closed": None},
+    ]
+    assert ping_validity.reconcile_workspace_fast(str(repo), working=True, open_recs=dup_recs, open_pings=open_pings) == 1
 
     # OSError during Path.resolve() skips the record rather than falling through to clear an unrelated workspace
     other_ws = d / "ws-unrelated"
@@ -426,6 +435,14 @@ def test_ping_reverify_post_ping_evidence_boundaries_and_orchestrate(isolated_ho
     assert key in greenlight.pinged() and undo_key in greenlight.pinged()
     assert decisions.is_open(next(r for r in decisions.load() if r["id"] == sub_id))
     assert decisions.is_open(next(r for r in decisions.load() if r["id"] == chat_id))
+
+    # Hyphenated workspace boundary does not false-match sibling prefixes/suffixes
+    ev_hyphen, _ = ping_reverify._gather_evidence(
+        {"id": "r-h", "ts": 1000, "question": "Check ws-a-2 and fix-ws-a status"},
+        [{"name": "ws-a", "changed": True, "next": {"owner": "done"}, "mr": {}}],
+        [],
+    )
+    assert ev_hyphen == {}
 
     # Dropping ephemeral row["changed"] on a later tick with identical state does NOT alter digest or call judge
     rows_v1_quiet = [dict(r, changed=None) for r in rows_v1]
@@ -710,9 +727,10 @@ def test_reopen_invariants_and_cli(isolated_home: Path, make_home) -> None:
     assert retry_res["ok"] is True and retry_res.get("already_open") is True
     assert key2 in json.loads((d2 / "pinged.json").read_text(encoding="utf-8"))
 
-    # 3. Real CLI entrypoint: `decisions.py reopen` (record, key fallback, text fallback, missing id, non-dict, bad JSON)
+    # 3. Real CLI entrypoint: `decisions.py reopen` (record, decision_id, key fallback, text fallback, missing id, non-dict, bad JSON)
     d3 = make_home()
     r_rec = decisions.asked("CLI by record?", "ping", "k::rec", [], "goal")
+    r_dec = decisions.asked("CLI by decision_id?", "ping", "k::dec", [], "goal")
     r_key = decisions.asked("CLI by key?", "ping", "k::key", [], "goal")
     r_txt = decisions.asked("CLI by text?", "ping", None, [], "goal")
     with decisions.book() as recs:
@@ -727,12 +745,17 @@ def test_reopen_invariants_and_cli(isolated_home: Path, make_home) -> None:
         return json.loads(proc.stdout)
 
     assert run_cli(json.dumps({"record": r_rec}))["ok"] is True
+    assert run_cli(json.dumps({"decision_id": r_dec}))["id"] == r_dec
     assert run_cli(json.dumps({"key": "k::key"}))["id"] == r_key
-    assert run_cli(json.dumps({"text": "CLI by text?"}))["id"] == r_txt
+    assert run_cli(json.dumps({"text": "CLI by text?\nOptions: yes | no"}))["id"] == r_txt
     assert run_cli(json.dumps({}))["ok"] is False
     assert run_cli(json.dumps(["not", "a", "dict"]))["ok"] is False
     bad = run_cli("{not-json")
     assert bad["ok"] is False and "JSONDecodeError" in bad["why"]
+
+    # decisions.reopen() never wildcard-matches when decision_id is None and text is empty
+    assert decisions.reopen("", key=None, ping=True, decision_id=None) is None
+    assert decisions.reopen("   ", key=None, ping=False, decision_id=None) is None
 
 
 def test_resolve_keyless_and_match_ping_guards(isolated_home: Path) -> None:
@@ -808,9 +831,17 @@ def test_resolve_keyless_and_match_ping_guards(isolated_home: Path) -> None:
     assert reopened_acts["valid_while"]["head_sha"] == "sha1111111"
     assert "local_head_sha" not in reopened_acts["valid_while"]
 
-    # 3. Same-second fractional scan_started fails open in evaluate & evaluate_prefix_row
+    # 3. Same-second fractional scan_started, ws_name partial scan, and non-absolute ws_id fail open
     row_done = {"id": "repo::/tmp/ws-frac", "name": "ws-frac", "next": {"owner": "done"}, "mr": {"state": "merged", "sha": "abc"}}
     frac_rec = {"id": "r-frac", "ts": 1000, "last_ts": 1000, "sha": "old"}
     pred_frac = {"ws_id": "repo::/tmp/ws-frac", "owner": "me", "mr_state": "open"}
     assert ping_validity.evaluate(pred_frac, frac_rec, by_key={"repo::/tmp/ws-frac": row_done}, scan_started=1000.9) == ("", "")
     assert ping_validity.evaluate_prefix_row("@drift:1", frac_rec, row_done, scan_started=1000.9) == ("", "")
+    assert ping_validity.evaluate(
+        {"ws_name": "ws-frac", "mr_state": "open"},
+        {"id": "rec-ws-name", "ts": 900},
+        by_key={"ws-frac": row_done, "repo::/tmp/ws-frac": row_done},
+        scan_started=1100,
+        scanned_ids={"repo::/tmp/other"},
+    ) == ("", "")
+    assert ping_validity.evaluate({"ws_id": "repo::relative-not-abs", "mr_state": "open"}, {"ts": 900}, by_key={}, scan_started=1100) == ("", "")

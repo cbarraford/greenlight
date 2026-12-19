@@ -1269,35 +1269,36 @@ final class Core: ObservableObject {
     func reopenResolved(_ q: Question) {
         guard let i = questions.firstIndex(where: { $0.id == q.id }),
               let oldAnswer = questions[i].answer,
-              oldAnswer.hasPrefix("(resolved:"),
-              !reopeningIDs.contains(q.id) else { return }
+              oldAnswer.hasPrefix("(resolved:") else { return }
         let target = questions[i]
-        func applyLocalReopen(on core: Core) {
-            guard let idx = core.questions.firstIndex(where: { $0.id == target.id && $0.answer == oldAnswer }) else { return }
-            var reopened = core.questions[idx]
-            reopened.answer = nil
-            reopened.deferredToRound = true
-            reopened.bannerReason = nil
-            reopened.bannerShortReason = nil
-            core.questions[idx] = reopened
-            core.inboxPick = reopened.id
-        }
-        guard !selftest || sshOverride != nil else { applyLocalReopen(on: self); return }
-        let h = askedOn(target)
+        guard reopeningIDs.insert(target.id).inserted else { return }
+        let h = hostNorm(askedOn(target))
         let payload: [String: Any] = [
             "record": target.record as Any? ?? NSNull(),
+            "decision_id": (target.record ?? target.decisionID) as Any? ?? NSNull(),
             "key": target.key as Any? ?? NSNull(),
             "text": target.text,
+            "ping": target.ping,
         ]
-        guard let data = try? JSONSerialization.data(withJSONObject: payload) else { return }
-        reopeningIDs.insert(target.id)
+        guard let data = try? JSONSerialization.data(withJSONObject: payload) else {
+            reopeningIDs.remove(target.id)
+            return
+        }
         var out = ""
         _ = ssh("\(pyCmd(on: h))/decisions.py reopen", on: h, stdin: String(decoding: data, as: UTF8.self), onLine: { out += $0 }, onExit: { [weak self] rc in
             guard let self else { return }
             self.reopeningIDs.remove(target.id)
             let r = out.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
             if rc == 0 && (r["ok"] as? Bool) == true {
-                applyLocalReopen(on: self)
+                if let idx = self.questions.firstIndex(where: { $0.id == target.id && $0.answer == oldAnswer }) {
+                    var reopened = self.questions[idx]
+                    reopened.answer = nil
+                    reopened.deferredToRound = true
+                    reopened.bannerReason = nil
+                    reopened.bannerShortReason = nil
+                    self.questions[idx] = reopened
+                    self.inboxPick = reopened.id
+                }
                 return
             }
             let why = (r["why"] as? String) ?? "exit \(rc)"
@@ -1552,7 +1553,7 @@ final class Core: ObservableObject {
     func send(_ text: String, shown: String? = nil, files fs: [ChatFile] = [], spoken: Bool = false, on target: String? = nil, call: String? = nil,
               answering: Answering? = nil) {
         active()
-        retractChatBanners()
+        if answering == nil { retractChatBanners() }
         newerMessage()  // a newer message: the user moved on, or told Chief themselves
         let h = target ?? chatHost
         if run != nil || clearingCount(on: h) > 0 { queue.append(Queued(text: text, shown: shown, files: fs, spoken: spoken, on: target, call: call, answering: answering)); return }  // after Clear's `new`: it deletes attachments
