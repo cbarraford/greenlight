@@ -3,7 +3,7 @@ Fix the merge conflicts on {mr} ({url}), {branch} → {target}. Follow this repo
 Repo standing rules:
 {rules}
 
-1. git fetch; make sure {branch} is checked out with a clean tree and its HEAD contains {sha} (`git merge-base --is-ancestor {sha} HEAD`). Commits on top of {sha} are earlier unpushed work: keep them, and carry them through the steps below. Stop and tell me only if the tree isn't clean or HEAD doesn't contain {sha}.
+1. git fetch; make sure {branch} is checked out with a clean tree and its HEAD contains {sha} (`git merge-base --is-ancestor {sha} HEAD`). If the tree is clean and HEAD is strictly behind {sha} (`git merge-base --is-ancestor HEAD {sha}`), fast-forward first (`git merge --ff-only {sha}`) and continue. Commits on top of {sha} are earlier unpushed work: keep them, and carry them through the steps below. Stop and tell me only if the tree isn't clean or HEAD has diverged from {sha}.
 
 2. Rebase onto origin/{target}. Merge instead if this repo's rules say so.
 

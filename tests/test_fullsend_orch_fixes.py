@@ -378,3 +378,55 @@ def test_busy_worktree_refusal_is_rejected_without_fallback_or_orphan_pending(gl
     assert not ws_state.load("w").get("rereview_hold")
     assert not any(d.get("pending") for d in ws_state.load("w")["dispatches"])
     assert pings == []
+
+
+# ---- Fix 7: clean fast-forward in rebase/ci/threads prompts & independent verifier fallback on quota cap
+
+
+def test_prompts_allow_clean_fast_forward():
+    root = Path(__file__).resolve().parents[1] / "prompts"
+    for name in ("conflicts.md", "ci.md", "threads.md"):
+        text = (root / name).read_text()
+        assert "git merge-base --is-ancestor HEAD {sha}" in text
+        assert "git merge --ff-only {sha}" in text
+        assert "HEAD has diverged from {sha}" in text
+
+
+def test_verifier_fallback_picks_independent_model_when_other_harnesses_capped(gl_home, monkeypatch):
+    import harness  # noqa: PLC0415
+
+    r = _row("fs-ver", 7, step="verified", owner="agent", at="3.4",
+             mrx={"pipeline": "success", "failed_jobs": [], "labels": ["reviewed"]})
+    fullsend.set_member(r["path"], r["name"], r["card"], True, wid=r["id"], branch=r["branch"])
+    monkeypatch.setattr(fullsend, "route", lambda: ("agy", "gemini-4-neon-medium", "medium"))
+    monkeypatch.setattr(greenlight, "CONFIG", {**greenlight.CONFIG, "agents": ["claude", "codex", "agy"]})
+    monkeypatch.setattr(harness, "models", lambda: [
+        {"id": "gemini-4-neon-high", "harness": "agy"},
+        {"id": "gemini-4-neon-medium", "harness": "agy"},
+        {"id": "gemini-4-carbon-high", "harness": "agy"},
+    ])
+
+    # When claude/codex are NOT capped, cross-harness order is untouched and agy is not added.
+    monkeypatch.setattr(harness, "split_capped", lambda order, now=None: (list(order), []))
+    order_open = orchestrate.route_order(r, ws_state.blank("fs-ver"))
+    assert order_open == [("claude", None), ("codex", None)]
+
+    # When claude and codex are BOTH quota-capped, route_order appends an independent agy model (not a neon effort variant).
+    future = 2_000_000_000
+
+    def fake_split(order, now=None):
+        ready = [p for p in order if harness.canonical(p[0]) == "agy"]
+        capped = [(p[0], p[1], future) for p in order if harness.canonical(p[0]) != "agy"]
+        return ready, capped
+
+    monkeypatch.setattr(harness, "split_capped", fake_split)
+    order_capped = orchestrate.route_order(r, ws_state.blank("fs-ver"))
+    assert order_capped[-1] == ("agy", "gemini-4-carbon-high")
+    assert fullsend.verifier_candidates(r, [order_capped[-1]]) == [("agy", "gemini-4-carbon-high")]
+    assert orchestrate.launch_hold(r, ws_state.blank("fs-ver")) is None
+
+    # When agy itself is also capped, verifier_fallback returns None and launch_hold defers.
+    monkeypatch.setattr(harness, "split_capped", lambda order, now=None: ([], [(p[0], p[1], future) for p in order]))
+    assert fullsend.verifier_fallback(r, [("claude", None), ("codex", None), ("agy", None)]) is None
+    assert orchestrate.route_order(r, ws_state.blank("fs-ver")) == [("claude", None), ("codex", None)]
+    assert orchestrate.launch_hold(r, ws_state.blank("fs-ver")) is not None

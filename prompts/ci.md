@@ -9,7 +9,7 @@ Failed jobs:
 What greenlight already knows about these failures (signature, infra vs test, verified flakes, outages across branches; "none" when it hasn't classified them):
 {ci_notes}
 
-1. git fetch; make sure {branch} is checked out with a clean tree and its HEAD contains {sha} (`git merge-base --is-ancestor {sha} HEAD`). Commits on top of {sha} are earlier unpushed work: keep them, and carry them through the steps below. Stop and tell me only if the tree isn't clean or HEAD doesn't contain {sha}.
+1. git fetch; make sure {branch} is checked out with a clean tree and its HEAD contains {sha} (`git merge-base --is-ancestor {sha} HEAD`). If the tree is clean and HEAD is strictly behind {sha} (`git merge-base --is-ancestor HEAD {sha}`), fast-forward first (`git merge --ff-only {sha}`) and continue. Commits on top of {sha} are earlier unpushed work: keep them, and carry them through the steps below. Stop and tell me only if the tree isn't clean or HEAD has diverged from {sha}.
 
 2. Read each failed job's log (glab ci trace, or gh run view --log-failed). Find the first real error, not the last line.
 
