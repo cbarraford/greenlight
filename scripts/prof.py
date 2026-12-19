@@ -172,6 +172,108 @@ def _speedscope_doc(
     }
 
 
+_CProfKey = tuple[str, int, str]
+
+
+def _cprofile_top_callers(
+    raw_stats: dict[_CProfKey, Any],
+    key: _CProfKey,
+    path: list[_CProfKey],
+    *,
+    use_self: bool,
+    limit: int = 8,
+) -> tuple[list[tuple[_CProfKey, float]], float]:
+    entry = raw_stats.get(key)
+    callers = entry[4] if entry else {}
+    t_idx = 2 if use_self else 3
+    timed = [
+        (ck, float(cv[t_idx]))
+        for ck, cv in callers.items()
+        if ck not in path and float(cv[t_idx]) > 0
+    ]
+    total_w = sum(w for _, w in timed)
+    if total_w > 0:
+        timed.sort(key=lambda item: -item[1])
+        return timed[:limit], total_w
+    counted = [
+        (ck, float(cv[1]))
+        for ck, cv in callers.items()
+        if ck not in path and float(cv[1]) > 0
+    ]
+    total_c = sum(w for _, w in counted)
+    counted.sort(key=lambda item: -item[1])
+    return counted[:limit], total_c
+
+
+def _speedscope_from_cprofile(
+    name: str,
+    profiler: cProfile.Profile,
+    *,
+    ours_only: bool = False,
+    max_depth: int = 32,
+    max_samples: int = 2000,
+) -> dict[str, Any]:
+    """Build a Speedscope sampled flamegraph from cProfile's caller/callee graph (proportional edge attribution)."""
+    raw_stats: dict[_CProfKey, Any] = pstats.Stats(profiler).stats  # type: ignore[attr-defined]
+    min_weight = max(sum(float(v[2]) for v in raw_stats.values()) * 1e-4, 1e-6)
+    rel_cache: dict[str, tuple[str, bool]] = {}
+    frame_idx: dict[_CProfKey, int] = {}
+    frames: list[dict[str, Any]] = []
+    merged: dict[tuple[int, ...], float] = {}
+
+    def _frame_info(key: _CProfKey) -> tuple[bool, dict[str, Any]]:
+        fn, ln, funcname = key
+        if fn not in rel_cache:
+            rel_cache[fn] = _repo_rel(fn)
+        short, ours = rel_cache[fn]
+        return ours, {"name": funcname, "file": short, "line": ln}
+
+    def _emit(path: list[_CProfKey], weight: float) -> None:
+        if weight <= 0:
+            return
+        stack_keys = [k for k in reversed(path) if not ours_only or _frame_info(k)[0]]
+        if not stack_keys:
+            return
+        idxs: list[int] = []
+        for k in stack_keys:
+            if k not in frame_idx:
+                frame_idx[k] = len(frames)
+                frames.append(_frame_info(k)[1])
+            idxs.append(frame_idx[k])
+        key_t = tuple(idxs)
+        if key_t not in merged and len(merged) >= max_samples:
+            key_t = (idxs[-1],)
+        merged[key_t] = merged.get(key_t, 0.0) + weight
+
+    def _walk(key: _CProfKey, path: list[_CProfKey], weight: float) -> None:
+        if len(merged) >= max_samples or len(path) >= max_depth or weight < min_weight:
+            _emit(path, weight)
+            return
+        cands, total_w = _cprofile_top_callers(
+            raw_stats, key, path, use_self=(len(path) == 1)
+        )
+        if total_w <= 0:
+            _emit(path, weight)
+            return
+        kept_w = 0.0
+        for ck, cw in cands:
+            kept_w += cw
+            _walk(ck, [*path, ck], weight * (cw / total_w))
+        if total_w > kept_w:
+            _emit(path, weight * ((total_w - kept_w) / total_w))
+
+    leaves = sorted(
+        ((k, float(v[2])) for k, v in raw_stats.items() if float(v[2]) > 0),
+        key=lambda item: -item[1],
+    )
+    for k, self_s in leaves:
+        _walk(k, [k], self_s)
+
+    samples = [list(k) for k in merged]
+    weights = [round(v, 6) for v in merged.values()]
+    return _speedscope_doc(name, "seconds", frames, samples, weights, round(sum(weights), 6))
+
+
 def _speedscope_from_rows(
     name: str, rows: list[dict[str, Any]], unit: str = "seconds"
 ) -> dict[str, Any]:
@@ -250,6 +352,9 @@ def _exec_profiled(args: argparse.Namespace) -> int:
             "mem_peak_b": peak_b,
             "functions": _top_functions(rows),
             "allocs": allocs,
+            "speedscope": _speedscope_from_cprofile(
+                f"py:{script_path.name}", profiler, ours_only=args.ours
+            ),
         }
         _write_private_json(out_file, payload)
     return exit_code
@@ -292,12 +397,12 @@ def _cmd_py(args: argparse.Namespace) -> int:
     finally:
         tmp_result.unlink(missing_ok=True)
 
+    speedscope = data.pop("speedscope", None)
+    if not isinstance(speedscope, dict):
+        speedscope = _speedscope_from_rows(f"py:{script.name}", data.get("functions", []))
     _write_private_json(out_path, data)
     speedscope_path = out_path.with_suffix(".speedscope.json")
-    _write_private_json(
-        speedscope_path,
-        _speedscope_from_rows(f"py:{script.name}", data.get("functions", [])),
-    )
+    _write_private_json(speedscope_path, speedscope)
     data["profile_path"] = str(out_path)
     data["speedscope_path"] = str(speedscope_path)
 
@@ -417,9 +522,20 @@ def parse_sample_output(text: str) -> dict[str, Any]:
 
 
 def _clean_sample_symbol(raw: str) -> str:
-    # Strip trailing address/offset clutter like "(in App) + 48 [0x104a...]" -> "fn (in App)"
-    s = re.sub(r"\s*\[0x[0-9a-fA-F]+\]\s*$", "", raw.strip())
-    s = re.sub(r"\s+\+\s+\d+\s*$", "", s)
+    # Strip trailing address/offset clutter, including grouped offsets/addresses like:
+    #   "(in App) + 48 [0x104a...]"
+    #   "(in libsystem_kernel.dylib) + 8,16  [0x19cbcf50c,0x19cbcf514]"
+    #   "(in App) + 8,16,...  [0x19cbcf50c,0x19cbcf514,...]"
+    s = re.sub(
+        r"\s*\[0x[0-9a-fA-F]+(?:\s*,\s*(?:0x[0-9a-fA-F]+|\.\.\.))*\]\s*$",
+        "",
+        raw.strip(),
+    )
+    s = re.sub(
+        r"\s+\+\s+(?:0x[0-9a-fA-F]+|\d+)(?:\s*,\s*(?:0x[0-9a-fA-F]+|\d+|\.\.\.))*\s*$",
+        "",
+        s,
+    )
     return s.strip()
 
 
@@ -472,10 +588,31 @@ def _find_app_pid(name: str) -> int:
     return pids[0]
 
 
+def _pid_process_name(pid: int) -> str:
+    proc = subprocess.run(
+        ["ps", "-p", str(pid), "-o", "comm="],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    if proc.returncode != 0:
+        return ""
+    raw = proc.stdout.strip()
+    return Path(raw).name if raw else ""
+
+
 def _cmd_app(args: argparse.Namespace) -> int:
     if sys.platform != "darwin":
         raise SystemExit("prof.py app: macOS only (requires `sample` / `heap`)")
-    pid = args.pid or _find_app_pid(args.name)
+    if args.pid:
+        pid = args.pid
+        proc_name = args.name or _pid_process_name(pid) or f"pid-{pid}"
+    else:
+        proc_name = args.name or "Greenlight"
+        pid = _find_app_pid(proc_name)
+    safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", proc_name).strip("_") or f"pid-{pid}"
     proc = subprocess.run(
         ["sample", str(pid), str(args.secs), "-mayDie"],
         capture_output=True,
@@ -515,13 +652,13 @@ def _cmd_app(args: argparse.Namespace) -> int:
     out_path = (
         Path(args.out)
         if args.out
-        else profiles_dir() / f"app-{args.name}-{stamp}.prof.json"
+        else profiles_dir() / f"app-{safe_name}-{stamp}.prof.json"
     )
     payload = {
         "kind": "app",
         "ts": round(time.time(), 3),
         "v": diag.version(),
-        "target": f"{args.name} (pid={pid})",
+        "target": f"{proc_name} (pid={pid})",
         "wall_s": float(args.secs),
         "cpu_s": float(parsed["total_samples"]),
         "total_samples": parsed["total_samples"],
@@ -533,7 +670,7 @@ def _cmd_app(args: argparse.Namespace) -> int:
     speedscope_path = out_path.with_suffix(".speedscope.json")
     _write_private_json(
         speedscope_path,
-        _speedscope_from_collapsed(f"app:{args.name}", parsed["collapsed"]),
+        _speedscope_from_collapsed(f"app:{proc_name}", parsed["collapsed"]),
     )
     payload["profile_path"] = str(out_path)
     payload["speedscope_path"] = str(speedscope_path)
@@ -751,9 +888,24 @@ def diff_profiles(
     }
 
 
+def _load_profile(path_str: str) -> dict[str, Any]:
+    path = Path(path_str)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except OSError as exc:
+        raise SystemExit(
+            f"prof.py diff: cannot read {path_str}: {exc.strerror or exc}"
+        ) from None
+    except ValueError as exc:
+        raise SystemExit(f"prof.py diff: invalid JSON in {path_str}: {exc}") from None
+    if not isinstance(data, dict):
+        raise SystemExit(f"prof.py diff: expected JSON object in {path_str}")
+    return data
+
+
 def _cmd_diff(args: argparse.Namespace) -> int:
-    before = json.loads(Path(args.before).read_text(encoding="utf-8"))
-    after = json.loads(Path(args.after).read_text(encoding="utf-8"))
+    before = _load_profile(args.before)
+    after = _load_profile(args.after)
     res = diff_profiles(before, after, by=args.by)
     if args.json:
         print(json.dumps(res, indent=2))
@@ -835,17 +987,14 @@ def build_parser() -> argparse.ArgumentParser:
     py.add_argument("script", help="Script name (in scripts/) or path")
     py.add_argument("script_args", nargs=argparse.REMAINDER, help="Arguments for script")
 
-    ex = sub.add_parser("_exec", help=argparse.SUPPRESS)
-    ex.add_argument("--result-file", required=True)
-    ex.add_argument("--mem", action="store_true")
-    ex.add_argument("--ours", action="store_true")
-    ex.add_argument("script")
-    ex.add_argument("script_args", nargs=argparse.REMAINDER)
-
     app = sub.add_parser("app", help="Sample the running Greenlight macOS app")
     app.add_argument("--secs", type=int, default=10, help="Sample duration in seconds")
     app.add_argument("--pid", type=int, help="Explicit PID to sample")
-    app.add_argument("--name", default="Greenlight", help="Process name (default: Greenlight)")
+    app.add_argument(
+        "--name",
+        default=None,
+        help="Process name (default: Greenlight when --pid is omitted)",
+    )
     app.add_argument("--heap", action="store_true", help="Also capture `heap -s` class counts")
     app.add_argument("--top", type=int, default=20, help="Rows to print")
     app.add_argument("--out", help="Output .prof.json path")
@@ -872,12 +1021,23 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def _parse_exec_args(argv: list[str]) -> argparse.Namespace:
+    ep = argparse.ArgumentParser(prog="prof.py _exec")
+    ep.add_argument("--result-file", required=True)
+    ep.add_argument("--mem", action="store_true")
+    ep.add_argument("--ours", action="store_true")
+    ep.add_argument("script")
+    ep.add_argument("script_args", nargs=argparse.REMAINDER)
+    return ep.parse_args(argv)
+
+
 def main(argv: list[str] | None = None) -> int:
     diag.install("prof")
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] == "_exec":
+        return _exec_profiled(_parse_exec_args(raw_argv[1:]))
     parser = build_parser()
-    args = parser.parse_args(argv)
-    if args.cmd == "_exec":
-        return _exec_profiled(args)
+    args = parser.parse_args(raw_argv)
     if args.cmd == "py":
         return _cmd_py(args)
     if args.cmd == "app":

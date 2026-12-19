@@ -1177,3 +1177,63 @@ class SessionTrustTests(unittest.TestCase):
         after_paths = worktree_trust._worktree_branches(str(self.repo), common_dir).get("wt-cfg-b", [])
         self.assertEqual(len(after_paths), 1)
         self.assertEqual(Path(after_paths[0]).resolve(), moved_b.resolve())
+
+    def test_fast_git_helpers_numeric_bools(self) -> None:
+        import worktree_trust
+
+        # Nonzero numeric git bools (including k/m/g suffixes) must match `git config --type=bool`
+        num_wt = self.tmp / "widgets.num-flag"
+        _git(self.repo, "worktree", "add", "-q", "-b", "num-flag", str(num_wt), "origin/main")
+        for val, want in (("2", True), ("0", False), ("-1", True), ("1k", True), ("0k", False), ("maybe", False)):
+            _git(self.repo, "config", "branch.num-flag.greenlightUntrusted", val)
+            self.assertIs(worktree_trust.is_untrusted_checkout(str(num_wt)), want, f"val={val!r}")
+            if want:
+                self.assertEqual(worktree_trust.trust_args("codex", str(num_wt), bypass=True), [])
+
+    def test_fast_git_helpers_reftable(self) -> None:
+        import worktree_trust
+
+        # Reftable repo: .git/HEAD is `ref: refs/heads/.invalid` and must fall back to git, never fail open
+        rt_repo = self.tmp / "reftable-repo"
+        rt_repo.mkdir()
+        init_res = subprocess.run(
+            ["git", "-C", str(rt_repo), "init", "-q", "-b", "main", "--ref-format=reftable"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if init_res.returncode != 0:
+            self.skipTest("git does not support --ref-format=reftable")
+        (rt_repo / "a.txt").write_text("hi\n", encoding="utf-8")
+        _git(rt_repo, "add", "a.txt")
+        _git(rt_repo, "commit", "-qm", "init")
+        self.assertEqual((rt_repo / ".git" / "HEAD").read_text(encoding="utf-8").strip(), "ref: refs/heads/.invalid")
+        self.assertFalse(worktree_trust.is_untrusted_checkout(str(rt_repo)))
+
+        rt_pr = self.tmp / "rt-pr-12"
+        _git(rt_repo, "worktree", "add", "-q", "-b", "pr-12", str(rt_pr))
+        self.assertTrue(worktree_trust.is_untrusted_checkout(str(rt_pr)))
+        self.assertEqual(worktree_trust.trust_args("codex", str(rt_pr), bypass=True), [])
+
+        rt_det = self.tmp / "rt-detached"
+        _git(rt_repo, "worktree", "add", "-q", "--detach", str(rt_det))
+        self.assertTrue(worktree_trust.is_untrusted_checkout(str(rt_det)))
+
+        rt_fork = self.tmp / "rt-fork"
+        _git(rt_repo, "worktree", "add", "-q", "-b", "fork-feat", str(rt_fork))
+        _git(rt_repo, "config", "branch.fork-feat.pushRemote", "fork")
+        self.assertTrue(worktree_trust.is_untrusted_checkout(str(rt_fork)))
+
+        rt_flag = self.tmp / "rt-flagged"
+        _git(rt_repo, "worktree", "add", "-q", "-b", "flagged-rt", str(rt_flag))
+        _git(rt_repo, "config", "branch.flagged-rt.greenlightUntrusted", "2")
+        self.assertTrue(worktree_trust.is_untrusted_checkout(str(rt_flag)))
+
+        # Switching branches in a reftable worktree must not serve a stale _WT_BRANCHES_CACHE entry
+        _, rt_common, _, _ = worktree_trust._git_head_fast(str(rt_fork))
+        before_rt = worktree_trust._worktree_branches(str(rt_repo), rt_common)
+        self.assertIn("fork-feat", before_rt)
+        _git(rt_fork, "checkout", "-q", "-b", "fork-feat-2")
+        after_rt = worktree_trust._worktree_branches(str(rt_repo), rt_common)
+        self.assertIn("fork-feat-2", after_rt)
+        self.assertNotIn("fork-feat", after_rt)

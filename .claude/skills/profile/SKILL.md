@@ -33,7 +33,7 @@ Run any script under `cProfile` (and optionally `--mem` for `tracemalloc` alloca
 
 ```bash
 # Profile CPU, highlighting Greenlight's own frames (--ours)
-python3 scripts/prof.py py --ours --out /tmp/before.prof.json scripts/dash.py -- status
+python3 scripts/prof.py py --ours --out /tmp/before.prof.json scripts/dash.py -- trees
 
 # Sort by cumulative time to see high-level callers instead of leaf functions
 python3 scripts/prof.py py --sort cum --ours scripts/greenlight.py -- scan

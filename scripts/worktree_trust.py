@@ -367,8 +367,9 @@ def _git_head_fast(path: str) -> tuple[bool, str, str, str]:
                     common = Path(rel) if os.path.isabs(rel) else (git_dir / rel)
         with contextlib.suppress(OSError):
             head = (git_dir / "HEAD").read_text(encoding="utf-8", errors="replace").strip()
-            branch = head.removeprefix("ref: refs/heads/") if head.startswith("ref: refs/heads/") else ""
-            return True, str(common.resolve()), str(git_dir.resolve()), branch
+            if head and head != "ref: refs/heads/.invalid":
+                branch = head.removeprefix("ref: refs/heads/") if head.startswith("ref: refs/heads/") else ""
+                return True, str(common.resolve()), str(git_dir.resolve()), branch
     # Fallback for subdirectories inside a git repo
     gdir = ade_common.git(path, "rev-parse", "--git-dir")
     if not gdir:
@@ -418,6 +419,8 @@ def _wt_state_key(common_dir: str) -> tuple[Any, ...] | None:
     """Stat key covering main HEAD, worktrees dir, and each linked worktree's HEAD and gitdir."""
     try:
         cd = Path(common_dir)
+        if (cd / "reftable").is_dir():
+            return None
         parts: list[Any] = [diag.stat_key(cd / "HEAD", (cd / "HEAD").stat())]
         wt_dir = cd / "worktrees"
         if wt_dir.is_dir():
@@ -464,6 +467,22 @@ def _checked_out_untrusted(repo_path: str, branch: str, common_dir: str = "") ->
     return False
 
 
+def _git_bool(val: str) -> bool:
+    """Match `git config --type=bool` truthiness (true/yes/on or nonzero int with optional k/m/g)."""
+    s = val.strip().lower()
+    if s in ("true", "yes", "on"):
+        return True
+    if s in ("false", "no", "off", ""):
+        return False
+    num = s[:-1] if len(s) > 1 and s[-1] in ("k", "m", "g") else s
+    for base in (0, 10):
+        try:
+            return int(num, base) != 0
+        except ValueError:
+            pass
+    return False
+
+
 def _marked_untrusted(
     repo_path: str,
     branch: str,
@@ -475,7 +494,7 @@ def _marked_untrusted(
     if _REVIEW_BRANCH_RE.match(branch) or _checked_out_untrusted(repo_path, branch, common_dir):
         return True
     bcfg = (cfg if cfg is not None else _branch_config(repo_path, common_dir, git_dir)).get(branch, {})
-    return bcfg.get(_UNTRUSTED_KEY.lower(), "").strip().lower() in ("true", "yes", "on", "1")
+    return _git_bool(bcfg.get(_UNTRUSTED_KEY.lower(), ""))
 
 
 def _untrusted_branch(

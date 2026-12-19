@@ -294,6 +294,201 @@ Total number in stack:
         (pdir / "bad.prof.json").write_text("[1, 2, 3]\n", encoding="utf-8")
         self.assertEqual(prof.main(["list", "--json"]), 0)
 
+    def test_clean_sample_symbol_strips_grouped_offsets_and_addresses(self) -> None:
+        self.assertEqual(
+            prof._clean_sample_symbol("__psynch_cvwait  (in libsystem_kernel.dylib) + 8,16  [0x19cbcf50c,0x19cbcf514]"),
+            "__psynch_cvwait  (in libsystem_kernel.dylib)",
+        )
+        self.assertEqual(
+            prof._clean_sample_symbol("foo  (in App) + 8,16,...  [0x19cbcf50c,0x19cbcf514,...]"),
+            "foo  (in App)",
+        )
+        run_a = """\
+Call graph:
+    100 Thread_1
+    + 100 start  (in dyld) + 10  [0x1000]
+    +   60 __psynch_cvwait  (in libsystem_kernel.dylib) + 8  [0x19cbcf50c]
+    +   40 __psynch_cvwait  (in libsystem_kernel.dylib) + 8,16  [0x19cbcf50c,0x19cbcf514]
+Total number in stack:
+"""
+        run_b = """\
+Call graph:
+    100 Thread_1
+    + 100 start  (in dyld) + 10  [0x1000]
+    +   100 __psynch_cvwait  (in libsystem_kernel.dylib) + 8,16,...  [0x19cbcf50c,0x19cbcf514,...]
+Total number in stack:
+"""
+        pa = prof.parse_sample_output(run_a)
+        pb = prof.parse_sample_output(run_b)
+        diff = prof.diff_profiles(
+            {"kind": "app", "wall_s": 1.0, "cpu_s": 100.0, "functions": pa["functions"]},
+            {"kind": "app", "wall_s": 1.0, "cpu_s": 100.0, "functions": pb["functions"]},
+        )
+        self.assertEqual(diff["rows"], [])
+
+    def test_py_speedscope_has_multi_frame_call_stacks(self) -> None:
+        script = Path(self.td.name) / "stacks.py"
+        script.write_text(
+            "def leaf(n):\n"
+            "    total = 0\n"
+            "    for i in range(n):\n"
+            "        total += i * i\n"
+            "    return total\n"
+            "def middle(n):\n"
+            "    return leaf(n)\n"
+            "def outer(n):\n"
+            "    return middle(n)\n"
+            "if __name__ == '__main__':\n"
+            "    assert outer(50000) > 0\n",
+            encoding="utf-8",
+        )
+        out_file = Path(self.td.name) / "stacks.prof.json"
+        rc = prof.main(["py", "--out", str(out_file), str(script)])
+        self.assertEqual(rc, 0)
+        ss = json.loads(out_file.with_suffix(".speedscope.json").read_text(encoding="utf-8"))
+        frames = ss["shared"]["frames"]
+        samples = ss["profiles"][0]["samples"]
+        self.assertTrue(any(len(s) >= 3 for s in samples), f"expected multi-frame stacks, got {samples}")
+        stack_names = [[frames[i]["name"] for i in s] for s in samples]
+        self.assertTrue(
+            any(
+                "outer" in names and "middle" in names and "leaf" in names
+                and names.index("outer") < names.index("middle") < names.index("leaf")
+                for names in stack_names
+            ),
+            f"expected outer -> middle -> leaf stack, got {stack_names}",
+        )
+
+    def test_diff_errors_and_help_and_app_pid_name(self) -> None:
+        import subprocess
+        from unittest import mock
+
+        env = {**os.environ, "GREENLIGHT_HOME": self.td.name}
+        # 1. --help must not expose _exec or ==SUPPRESS==
+        help_proc = subprocess.run(
+            [sys.executable, str(REPO_ROOT / "scripts/prof.py"), "--help"],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+        self.assertEqual(help_proc.returncode, 0)
+        self.assertNotIn("_exec", help_proc.stdout)
+        self.assertNotIn("==SUPPRESS==", help_proc.stdout)
+
+        # 2. diff on missing, non-JSON, or binary non-UTF-8 file prints one-line error, no traceback
+        missing = Path(self.td.name) / "nope.prof.json"
+        bad_json = Path(self.td.name) / "bad.prof.json"
+        bad_json.write_text("not json{{{", encoding="utf-8")
+        bin_file = Path(self.td.name) / "bin.pstats"
+        bin_file.write_bytes(b"\x80\x81\xff\xfe\x00not-utf8")
+        for pair in (
+            [str(missing), str(bad_json)],
+            [str(bad_json), str(bad_json)],
+            [str(bin_file), str(bad_json)],
+        ):
+            dp = subprocess.run(
+                [sys.executable, str(REPO_ROOT / "scripts/prof.py"), "diff", *pair],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(dp.returncode, 1)
+            self.assertNotIn("Traceback", dp.stderr)
+            self.assertIn("prof.py diff:", dp.stderr)
+
+        # 3. _pid_process_name resolves real PID via ps, and app --pid labels actual process
+        self.assertTrue(prof._pid_process_name(os.getpid()))
+        self.assertEqual(prof._pid_process_name(999999999), "")
+        out_app = Path(self.td.name) / "pid-app.prof.json"
+        fake_sample = subprocess.CompletedProcess(["sample"], 0, SAMPLE_FIXTURE, "")
+        with (
+            mock.patch.object(prof.sys, "platform", "darwin"),
+            mock.patch.object(prof, "_pid_process_name", return_value="python3"),
+            mock.patch.object(prof.subprocess, "run", return_value=fake_sample),
+        ):
+            rc = prof.main(["app", "--pid", "4242", "--secs", "1", "--out", str(out_app)])
+        self.assertEqual(rc, 0)
+        app_data = json.loads(out_app.read_text(encoding="utf-8"))
+        self.assertEqual(app_data["target"], "python3 (pid=4242)")
+        app_ss = json.loads(out_app.with_suffix(".speedscope.json").read_text(encoding="utf-8"))
+        self.assertEqual(app_ss["profiles"][0]["name"], "app:python3")
+
+    def test_speedscope_cprofile_weighting_cap_and_ours_filter(self) -> None:
+        from unittest import mock
+
+        our_file = str(REPO_ROOT / "scripts" / "demo.py")
+        ext_file = "/usr/lib/python/ext.py"
+        leaf = (ext_file, 1, "leaf")
+        caller_a = (our_file, 10, "caller_a")
+        caller_b = (our_file, 20, "caller_b")
+        caller_zero = (our_file, 30, "caller_zero")
+        # caller_a has high cum_s (9.0) but low self_s (0.1) in leaf; caller_b has self_s 0.9;
+        # caller_zero has 0.0s and 1 call (must NOT steal weight from timed callers).
+        fake_stats = {
+            leaf: (3, 3, 1.0, 10.0, {
+                caller_a: (1, 1, 0.1, 9.0),
+                caller_b: (1, 1, 0.9, 1.0),
+                caller_zero: (1, 1, 0.0, 0.0),
+            }),
+            caller_a: (1, 1, 0.0, 9.0, {}),
+            caller_b: (1, 1, 0.0, 1.0, {}),
+            caller_zero: (1, 1, 0.0, 0.0, {}),
+        }
+
+        class _FakeStats:
+            def __init__(self, _prof: object) -> None:
+                self.stats = fake_stats
+
+        with mock.patch.object(prof.pstats, "Stats", _FakeStats):
+            ss = prof._speedscope_from_cprofile("py:demo", mock.MagicMock())
+            ss_ours = prof._speedscope_from_cprofile("py:demo", mock.MagicMock(), ours_only=True)
+
+        frames = ss["shared"]["frames"]
+        by_stack = {
+            tuple(frames[i]["name"] for i in s): w
+            for s, w in zip(ss["profiles"][0]["samples"], ss["profiles"][0]["weights"], strict=True)
+        }
+        self.assertAlmostEqual(by_stack[("caller_b", "leaf")], 0.9, places=4)
+        self.assertAlmostEqual(by_stack[("caller_a", "leaf")], 0.1, places=4)
+        self.assertNotIn(("caller_zero", "leaf"), by_stack)
+
+        # --ours keeps our callers and drops ext_file frames while preserving weight
+        ours_frames = ss_ours["shared"]["frames"]
+        ours_by_stack = {
+            tuple(ours_frames[i]["name"] for i in s): w
+            for s, w in zip(ss_ours["profiles"][0]["samples"], ss_ours["profiles"][0]["weights"], strict=True)
+        }
+        self.assertAlmostEqual(ours_by_stack[("caller_b",)], 0.9, places=4)
+        self.assertAlmostEqual(ours_by_stack[("caller_a",)], 0.1, places=4)
+
+        # >8 callers emit remainder at leaf without inflating top 8, and max_samples preserves total CPU
+        many_callers = {(our_file, i, f"c{i}"): (1, 1, 0.1, 0.1) for i in range(12)}
+        many_stats: dict[tuple[str, int, str], object] = {
+            leaf: (12, 12, 1.2, 1.2, many_callers),
+            **{k: (1, 1, 0.0, 0.1, {}) for k in many_callers},
+        }
+
+        class _ManyStats:
+            def __init__(self, _prof: object) -> None:
+                self.stats = many_stats
+
+        with mock.patch.object(prof.pstats, "Stats", _ManyStats):
+            ss_many = prof._speedscope_from_cprofile("py:many", mock.MagicMock(), max_samples=3)
+            ss_default = prof._speedscope_from_cprofile("py:many", mock.MagicMock())
+        self.assertAlmostEqual(ss_many["profiles"][0]["endValue"], 1.2, places=4)
+        self.assertLessEqual(len(ss_many["profiles"][0]["samples"]), 4)
+        df_frames = ss_default["shared"]["frames"]
+        df_stacks = {
+            tuple(df_frames[i]["name"] for i in s): w
+            for s, w in zip(ss_default["profiles"][0]["samples"], ss_default["profiles"][0]["weights"], strict=True)
+        }
+        self.assertAlmostEqual(df_stacks[("leaf",)], 0.4, places=4)
+        for stack_names, w in df_stacks.items():
+            if len(stack_names) == 2:
+                self.assertAlmostEqual(w, 0.1, places=4)
+
 
 if __name__ == "__main__":
     unittest.main()
