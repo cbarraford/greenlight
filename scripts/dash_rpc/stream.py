@@ -14,7 +14,7 @@ from typing import Any
 from dash_rpc.admin import oops
 from dash_rpc.page_design import record
 from dash_rpc.snapshot import DisplayFrame, _remember_board_agents, live_agents, snapshot
-from dash_rpc.source import DashDataSource, resolve, sync_dash_attr
+from dash_rpc.source import DashDataSource, bind_source, resolve, sync_dash_attr
 from dash_rpc.trees import trees_payload
 from dashboard_stream import (
     basement_digest as _basement_digest,  # noqa: F401
@@ -43,21 +43,22 @@ def _stream_snapshot(s: Any) -> Any:
 
 def _frame(with_trees: bool, *, source: DashDataSource | None = None) -> dict[str, Any]:
     """One stream line; with ``with_trees``, carries Basement's sidebar as ``basement``."""
-    snap_fn = resolve("snapshot", snapshot, source=source)
-    if not with_trees:
-        return _stream_snapshot(snap_fn())
-    at = time.time()
-    frame = DisplayFrame(source=source)
-    live = resolve("live_agents", live_agents, source=source)(frame=frame)
-    _remember_board_agents(live, at)
-    board = _stream_snapshot(snap_fn(live=live, frame=frame))
-    try:
-        listings = {"native": [w for w, _ in live.values()]}
-        tp_fn = resolve("trees_payload", trees_payload, source=source)
-        board["basement"] = tp_fn(listings, at, frame=frame, board=board)
-    except Exception as e:
-        resolve("oops", oops, source=source)(["stream"], e)
-    return board
+    with bind_source(source):
+        snap_fn = resolve("snapshot", snapshot)
+        if not with_trees:
+            return _stream_snapshot(snap_fn())
+        at = time.time()
+        frame = DisplayFrame()
+        live = resolve("live_agents", live_agents)(frame=frame)
+        _remember_board_agents(live, at)
+        board = _stream_snapshot(snap_fn(live=live, frame=frame))
+        try:
+            listings = {"native": [w for w, _ in live.values()]}
+            tp_fn = resolve("trees_payload", trees_payload)
+            board["basement"] = tp_fn(listings, at, frame=frame, board=board)
+        except Exception as e:
+            resolve("oops", oops)(["stream"], e)
+        return board
 
 
 def _poke(*_: Any) -> None:
@@ -265,60 +266,62 @@ def _stream_tick(
     received = list(_RELAY_EVENTS)
     _queue_relay_events(pending, received)
     _RELAY_EVENTS.clear()
-    frame_fn = resolve("_frame", _frame, source=source)
-    oops_fn = resolve("oops", oops, source=source)
-    record_fn = resolve("record", record, source=source)
-    try:
-        s = frame_fn(with_trees)
-        if isinstance(s, dict) and "ts" in s:
-            _relay_frame(s, pending, seen)
-        wire = s
-        if isinstance(s, dict) and "ts" in s:
-            if delta_mode:
-                wire = _encode_delta_frame(s, st, with_trees=with_trees)
-            else:
-                s["rev"] = _next_rev(s, st)[0]
-                wire = s
-        print(json.dumps(wire, separators=(",", ":")), flush=True)
-        for ev in received:
-            diag.event("relay", op="visible", reason=ev["event"], ws_h=diag.h(ev["ws"]), secs=max(0.0, time.time() - ev.get("at", time.time())))
-    except BrokenPipeError:
-        return False
-    except Exception as e:
-        st["sent_full"] = False
-        st["sent_thumbs"].clear()
-        oops_fn(["stream"], e)
+    with bind_source(source):
+        frame_fn = resolve("_frame", _frame)
+        oops_fn = resolve("oops", oops)
+        record_fn = resolve("record", record)
         try:
-            print(json.dumps({"error": str(e)[:300]}, separators=(",", ":")), flush=True)
+            s = frame_fn(with_trees)
+            if isinstance(s, dict) and "ts" in s:
+                _relay_frame(s, pending, seen)
+            wire = s
+            if isinstance(s, dict) and "ts" in s:
+                if delta_mode:
+                    wire = _encode_delta_frame(s, st, with_trees=with_trees)
+                else:
+                    s["rev"] = _next_rev(s, st)[0]
+                    wire = s
+            print(json.dumps(wire, separators=(",", ":")), flush=True)
+            for ev in received:
+                diag.event("relay", op="visible", reason=ev["event"], ws_h=diag.h(ev["ws"]), secs=max(0.0, time.time() - ev.get("at", time.time())))
         except BrokenPipeError:
             return False
-    else:
-        try:
-            record_fn(s["pucks"])
         except Exception as e:
+            st["sent_full"] = False
+            st["sent_thumbs"].clear()
             oops_fn(["stream"], e)
+            try:
+                print(json.dumps({"error": str(e)[:300]}, separators=(",", ":")), flush=True)
+            except BrokenPipeError:
+                return False
+        else:
+            try:
+                record_fn(s["pucks"])
+            except Exception as e:
+                oops_fn(["stream"], e)
     return True
 
 
 def _stream(every: float, with_trees: bool = False, *, source: DashDataSource | None = None) -> None:
     import hook_relay  # noqa: PLC0415
 
-    signal.signal(signal.SIGUSR1, _poke)
-    poke_fd = _take_stdin()
-    _set_poke_fd(poke_fd)
-    delta_mode = os.environ.get("GREENLIGHT_STREAM_DELTA") == "1"
-    st = _stream_state()
-    _set_relay_sock(hook_relay.listen() if with_trees else None)
-    pending: dict[tuple[str, str], dict[str, Any]] = {}
-    seen: dict[str, str] = {}
-    wake_r, wake_w, prev_wake = _setup_wakeup_pipe()
-    nap_fn = resolve("_nap", _nap, source=source)
-    try:
-        while _stream_tick(with_trees, delta_mode, st, pending, seen, source=source):
-            nap_fn(min(every, 0.35) if pending else every)
-    finally:
-        hook_relay.close(resolve("_RELAY_SOCK", _RELAY_SOCK, source=source))
-        _set_relay_sock(None)
-        _set_poke_fd(None)
-        _give_stdin(poke_fd)
-        _teardown_wakeup_pipe(wake_r, wake_w, prev_wake)
+    with bind_source(source):
+        signal.signal(signal.SIGUSR1, _poke)
+        poke_fd = _take_stdin()
+        _set_poke_fd(poke_fd)
+        delta_mode = os.environ.get("GREENLIGHT_STREAM_DELTA") == "1"
+        st = _stream_state()
+        _set_relay_sock(hook_relay.listen() if with_trees else None)
+        pending: dict[tuple[str, str], dict[str, Any]] = {}
+        seen: dict[str, str] = {}
+        wake_r, wake_w, prev_wake = _setup_wakeup_pipe()
+        nap_fn = resolve("_nap", _nap)
+        try:
+            while _stream_tick(with_trees, delta_mode, st, pending, seen):
+                nap_fn(min(every, 0.35) if pending else every)
+        finally:
+            hook_relay.close(resolve("_RELAY_SOCK", _RELAY_SOCK))
+            _set_relay_sock(None)
+            _set_poke_fd(None)
+            _give_stdin(poke_fd)
+            _teardown_wakeup_pipe(wake_r, wake_w, prev_wake)

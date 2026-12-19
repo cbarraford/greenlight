@@ -214,7 +214,7 @@ def facts(name: str, *, source: DashDataSource | None = None) -> dict[str, Any]:
     if p["mr"] and p["mr"].get("iid"):
         vs = greenlight.verify_status(p["project"], p["mr"]["iid"], p["mr"].get("sha"))
         if isinstance(vs, dict):
-            thumbs = _default_verify_thumbs(p.get("path") or "", vs)
+            thumbs = resolve("_verify_thumbs", _default_verify_thumbs, source=source)(p.get("path") or "", vs)
             if thumbs:
                 vs = {**vs, "thumbs": thumbs}
         f["verify"] = vs

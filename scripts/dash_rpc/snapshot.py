@@ -23,6 +23,7 @@ from dash_rpc.source import (
     _clone_last_json,
     _load_last_json,
     _read_cached_json_file,
+    current_source,
     dash_dir,
     resolve,
 )
@@ -501,7 +502,7 @@ class DisplayFrame:
     def __init__(self, *, source: DashDataSource | None = None) -> None:
         import ws_state  # noqa: PLC0415
 
-        self._source = source
+        self._source = source if source is not None else current_source()
         self.cards = ws_state.CardSnapshot()
         self.local_work: dict[str, Any] = {}
         self.checklists: dict[str, Any] = {}
@@ -609,7 +610,8 @@ def snapshot(
             failed = card.get("failed_approaches")
         pucks.append(_dashboard_puck(r, w, frame, hosts, members, card, source=source))
     add_resume_fn = resolve("add_resume", _default_add_resume, source=source)
-    add_resume_fn(pucks, [(r["path"], _default_resume_agent(live[r["id"]][1], live[r["id"]][0])) for r in fleet], frame=frame)
+    resume_agent_fn = resolve("resume_agent", _default_resume_agent, source=source)
+    add_resume_fn(pucks, [(r["path"], resume_agent_fn(live[r["id"]][1], live[r["id"]][0])) for r in fleet], frame=frame)
     resolve("add_sessions", add_sessions, source=source)(pucks, [(r["path"], live[r["id"]][1]) for r in rows])
     pucks.sort(key=lambda p: (STATES.index(p["state"]), p["name"]))
     if only_name is not None:
@@ -772,7 +774,8 @@ def _dashboard_puck(
         "blocking": (block_of(r, blk) or {}).get("reason"),
         "life": live_stage(r, r.get("life") or lifestage.place(r), blk),
     }
-    if (cs := _default_cleanup_skip_for(r["path"], frame.cleanup_skipped)) and (
+    cleanup_skip_fn = resolve("_cleanup_skip_for", _default_cleanup_skip_for, source=source)
+    if (cs := cleanup_skip_fn(r["path"], frame.cleanup_skipped)) and (
         state == "done" or (r.get("mr") or {}).get("state") in ("merged", "closed")
     ):
         puck["cleanup_skip"] = cs
@@ -828,7 +831,7 @@ def _board_snapshot(
         **({"hostMetrics": hm} if hm else {}),
         "full_send": _full_send_conf(),
         **({"max_concurrent_agents": cap} if cap is not None else {}),
-        **({"scan_error": err} if (err := scan_error(snap["ts"], snap.get("started"))) else {}),
+        **({"scan_error": err} if (err := resolve("scan_error", scan_error, source=source)(snap["ts"], snap.get("started"))) else {}),
     }
 
 
@@ -883,5 +886,5 @@ def scan_facts(*, source: DashDataSource | None = None) -> dict[str, Any]:
         scanned, started = int(last.get("ts") or 0), last.get("started")
     except (OSError, ValueError, AttributeError, TypeError):
         scanned, started = 0, None
-    err = scan_error(scanned, started)
+    err = resolve("scan_error", scan_error, source=source)(scanned, started)
     return {"ts": int(time.time()), "scanned": scanned, **({"scan_error": err} if err else {})}

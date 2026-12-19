@@ -43,12 +43,6 @@ def usage_reset(provider: str, sub_id: str = "default", raw_body: str = "") -> d
     )
 
 
-def _default_poke_streams() -> None:
-    from dash_rpc.stream import poke_streams  # noqa: PLC0415
-
-    poke_streams()
-
-
 def repos() -> list[dict[str, Any]]:
     """Orca repos with a GitHub/GitLab remote: where an MR can live."""
     import greenlight  # noqa: PLC0415

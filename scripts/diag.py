@@ -260,11 +260,27 @@ def classify(text):
 
 def where(tb):
     """This codebase's frames in a traceback, innermost last: ["greenlight.py:112:run", ...]. Library frames are dropped."""
+    tests_dir = HERE.parent / "tests"
     out = []
     for f in traceback.extract_tb(tb):
-        p = Path(f.filename)
-        if (p.parent == HERE or p.parent == HERE.parent / "tests") and p.name != "diag.py":
-            out.append(f"{p.name}:{f.lineno}:{f.name.strip('<>')}")
+        if not f.filename or f.filename.startswith("<"):
+            continue
+        try:
+            p = Path(f.filename).resolve()
+        except OSError:
+            continue
+        if p.is_relative_to(HERE):
+            rel = p.relative_to(HERE)
+            if rel == Path("diag.py"):
+                continue
+            label = ".".join(rel.parts)
+        elif p.is_relative_to(tests_dir):
+            label = ".".join(p.relative_to(tests_dir).parts)
+        else:
+            continue
+        entry = f"{label}:{f.lineno}:{f.name.strip('<>')}"[:64]
+        if token(entry):
+            out.append(entry)
     return out[-6:]
 
 

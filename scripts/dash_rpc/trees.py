@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import hashlib
 import importlib
 import json
@@ -25,6 +26,7 @@ from dash_rpc.source import (
     _clone_last_json,
     _read_cached_json_file,
     _scanned_row_for,
+    bind_source,
     resolve,
 )
 from prompt_store import PUSH_RULE, _strip_ctrl, launch_choice, launch_flags, moves, workspace_chain
@@ -38,10 +40,10 @@ FEEDBACK_MAX = 8000
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?")
 
 
-def _default_display_frame() -> Any:
+def _default_display_frame(*, source: DashDataSource | None = None) -> Any:
     from dash_rpc.snapshot import DisplayFrame  # noqa: PLC0415
 
-    return DisplayFrame()
+    return DisplayFrame(source=source)
 
 
 def _default_live_agents() -> dict[str, Any]:
@@ -428,28 +430,29 @@ def trees(
     import harness  # noqa: PLC0415
     from dashboard_rows import hidden_tree  # noqa: PLC0415
 
-    frame = frame or _default_display_frame()
-    scan, blocks = _sidebar_scan(frame)
-    default_agent = harness.canonical((greenlight.CONFIG.get("agents") or ["claude"])[0])
-    choice, _ = launch_choice(resolve("workspace_chain", workspace_chain, source=source)())
-    out, seen = [], set()
-    ws = (listings or {}).get("native")
-    bases = frame.bases if ws is not None else None
-    ws = _native_worktrees(failed, frame=frame) if ws is None else ws
-    if bases is None:
-        bases = greenlight.base_branches(ws)
-    for w in ws:
-        path = w.get("path")
-        if w.get("isArchived") or not path or path in seen or hidden_tree(w, scan.get(path)):
-            continue
-        seen.add(path)
-        ag = greenlight.primary_agent(w.get("agents"))
-        item = _sidebar_tree("native", w, ag, choice, default_agent, source=source)
-        if not item["main"] and not greenlight.on_base(w, bases) and (row := scan.get(path)):
-            _apply_sidebar_scan(item, row, w, ag, frame, blocks, source=source)
-        out.append(item)
-    resolve("mark_external", mark_external, source=source)(out)
-    return sorted(out, key=lambda x: (x["project"].lower(), not x["main"], x["name"].lower()))
+    with bind_source(source):
+        frame = frame or _default_display_frame(source=source)
+        scan, blocks = _sidebar_scan(frame)
+        default_agent = harness.canonical((greenlight.CONFIG.get("agents") or ["claude"])[0])
+        choice, _ = launch_choice(resolve("workspace_chain", workspace_chain, source=source)())
+        out, seen = [], set()
+        ws = (listings or {}).get("native")
+        bases = frame.bases if ws is not None else None
+        ws = _native_worktrees(failed, frame=frame) if ws is None else ws
+        if bases is None:
+            bases = greenlight.base_branches(ws)
+        for w in ws:
+            path = w.get("path")
+            if w.get("isArchived") or not path or path in seen or hidden_tree(w, scan.get(path)):
+                continue
+            seen.add(path)
+            ag = greenlight.primary_agent(w.get("agents"))
+            item = _sidebar_tree("native", w, ag, choice, default_agent, source=source)
+            if not item["main"] and not greenlight.on_base(w, bases) and (row := scan.get(path)):
+                _apply_sidebar_scan(item, row, w, ag, frame, blocks, source=source)
+            out.append(item)
+        resolve("mark_external", mark_external, source=source)(out)
+        return sorted(out, key=lambda x: (x["project"].lower(), not x["main"], x["name"].lower()))
 
 
 def _sidebar_scan(frame: Any) -> tuple[dict[str, Any], Any]:
@@ -590,7 +593,7 @@ def add_resume(
 ) -> bool:
     import last_agent  # noqa: PLC0415
 
-    tm, state, ok = (frame or _default_display_frame()).tmux
+    tm, state, ok = (frame or _default_display_frame(source=source)).tmux
     with contextlib.suppress(OSError):
         last_agent.observe(agents, tm, lambda title: state is not None and state(title) is not None)
     recs, now = last_agent.load(), dict(agents)
@@ -649,7 +652,7 @@ def pane_events() -> list[dict[str, Any]]:
         return []
 
 
-def tree(path: str, every: bool = False, *, source: DashDataSource | None = None) -> Any:
+def tree(path: str, every: bool = False) -> Any:
     import ade  # noqa: PLC0415
 
     call = ade.get("native").call
@@ -1418,26 +1421,29 @@ def trees_payload(
     at = time.time() if listed_at is None else listed_at
     failed: list[str] = []
     shared = {"frame": frame} if frame is not None else {}
-    ts = resolve("trees", trees, source=source)(failed, listings, **shared)
-    tmux_ok = resolve("add_resume", add_resume, source=source)(ts, [(w["path"], {"state": w["agent"]}) for w in ts], **shared)
-    bp_fn = resolve("basement_panes", basement_panes, source=source)
-    pe_fn = resolve("pane_events", pane_events, source=source)
-    if board is not None and frame is not None:
-        ug, hm = board["usage"], board.get("hostMetrics")
-        bp = frame.pane_states if frame.pane_states is not None else bp_fn(frame.tmux[0])
-        rh, pe = repo_hosts(ts, source=source), (pe_fn() if drain_pane_events else [])
-        sf = {k: board[k] for k in ("ts", "scanned", "scan_error") if k in board}
-    else:
-        ug_fn = resolve("usage_now", _default_usage_now, source=source)
-        hm_fn = resolve("host_metrics_now", _default_host_metrics_now, source=source)
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            f_bp = pool.submit(bp_fn)
-            f_rh = pool.submit(repo_hosts, ts)
-            f_ug = pool.submit(ug_fn)
-            f_hm = pool.submit(hm_fn)
-            sf, pe = _default_scan_facts(), (pe_fn() if drain_pane_events else [])
-            bp, rh = f_bp.result(), f_rh.result()
-            ug, hm = f_ug.result(), f_hm.result()
+    with bind_source(source):
+        ts = resolve("trees", trees)(failed, listings, **shared)
+        tmux_ok = resolve("add_resume", add_resume)(ts, [(w["path"], {"state": w["agent"]}) for w in ts], **shared)
+        bp_fn = resolve("basement_panes", basement_panes)
+        pe_fn = resolve("pane_events", pane_events)
+        rh_fn = resolve("repo_hosts", repo_hosts)
+        if board is not None and frame is not None:
+            ug, hm = board["usage"], board.get("hostMetrics")
+            bp = frame.pane_states if frame.pane_states is not None else bp_fn(frame.tmux[0])
+            rh, pe = rh_fn(ts), (pe_fn() if drain_pane_events else [])
+            sf = {k: board[k] for k in ("ts", "scanned", "scan_error") if k in board}
+        else:
+            ug_fn = resolve("usage_now", _default_usage_now)
+            hm_fn = resolve("host_metrics_now", _default_host_metrics_now)
+            sf_fn = resolve("scan_facts", _default_scan_facts)
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                f_bp = pool.submit(contextvars.copy_context().run, bp_fn)
+                f_rh = pool.submit(contextvars.copy_context().run, rh_fn, ts)
+                f_ug = pool.submit(contextvars.copy_context().run, ug_fn)
+                f_hm = pool.submit(contextvars.copy_context().run, hm_fn)
+                sf, pe = sf_fn(), (pe_fn() if drain_pane_events else [])
+                bp, rh = f_bp.result(), f_rh.result()
+                ug, hm = f_ug.result(), f_hm.result()
     return {
         "trees": ts,
         "listOk": tmux_ok and not failed,

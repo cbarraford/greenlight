@@ -2471,7 +2471,11 @@ def _wrap_external_finding(item: dict[str, Any], default_track: str, *, force_un
     where_s = str(item.get("where") or "")
     files = list(item.get("files") or [])
     if not files and ":" in where_s and where_s.split(":", 1)[0].endswith(".py"):
-        files = [f"scripts/{where_s.split(':', 1)[0]}" if "/" not in where_s.split(":", 1)[0] else where_s.split(":", 1)[0]]
+        mod_path = where_s.split(":", 1)[0]
+        if "/" not in mod_path:
+            files = [f"scripts/{mod_path[:-3].replace('.', '/')}.py"]
+        else:
+            files = [mod_path]
     finding = make_finding(
         oracle=oracle,
         track=str(item.get("track") or default_track),

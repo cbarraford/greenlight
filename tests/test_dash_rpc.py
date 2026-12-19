@@ -544,3 +544,147 @@ def test_trees_diff_and_new_coverage(tmp_path, monkeypatch):
     )
     assert trees_mod.tree_hold(str(repo), True, source=hold_src)["hold"] is True
     assert trees_mod.tree_hold(str(repo), False, source=DashDataSource(tree=lambda p: (fake_call, {"comment": "ship it (hold)"}), tree_goal=lambda p, g: {"ok": True}))["hold"] is False
+
+
+def test_trees_payload_honors_source_and_dash_monkeypatch(monkeypatch):
+    """trees_payload propagates explicit DashDataSource (including worker threads) and honors dash monkeypatches."""
+    from dash_rpc import snapshot as snap_mod, trees as trees_mod
+
+    called = {"repo_hosts": 0, "scan_facts": 0, "load_last": 0}
+
+    def fake_rh(ts):
+        called["repo_hosts"] += 1
+        return {"/tmp/repo": "github.com"}
+
+    def fake_sf():
+        called["scan_facts"] += 1
+        return {"ts": 123, "scanned": 120}
+
+    src = DashDataSource(
+        trees=lambda failed, listings=None, **kw: [{"path": "/tmp/w1", "agent": "idle"}],
+        add_resume=lambda ts, ags, **kw: True,
+        basement_panes=lambda *a: {},
+        pane_events=list,
+        usage_now=list,
+        host_metrics_now=lambda: None,
+        repo_hosts=fake_rh,
+        scan_facts=fake_sf,
+    )
+    # 1. board=None branch (ThreadPoolExecutor workers + scan_facts)
+    out = trees_mod.trees_payload(source=src)
+    assert out["repoHosts"] == {"/tmp/repo": "github.com"}
+    assert out["scanned"] == 120
+    assert called["repo_hosts"] == 1 and called["scan_facts"] == 1
+
+    # 2. board+frame branch
+    frame = snap_mod.DisplayFrame(source=src)
+    frame.pane_states = {}
+    out2 = trees_mod.trees_payload(frame=frame, board={"usage": [], "ts": 200, "scanned": 199}, source=src)
+    assert out2["repoHosts"] == {"/tmp/repo": "github.com"}
+    assert out2["scanned"] == 199
+    assert called["repo_hosts"] == 2
+
+    # 3. Worker-thread ContextVar propagation when repo_hosts/scan_facts are NOT overridden directly
+    import threading
+
+    from dash_rpc import source as src_mod
+
+    main_tid = threading.get_ident()
+    worker_seen: dict[str, object] = {}
+
+    def fake_load_last(copy_data=True):
+        called["load_last"] += 1
+        return {"ts": 777, "rows": []}
+
+    def fake_repo_paths(rows=None):
+        worker_seen["tid"] = threading.get_ident()
+        worker_seen["src"] = src_mod.current_source()
+        return {"org/ctx-only": "/tmp/ctx"}
+
+    nested_src = DashDataSource(
+        trees=lambda failed, listings=None, **kw: [],
+        add_resume=lambda ts, ags, **kw: True,
+        basement_panes=lambda *a: {},
+        pane_events=list,
+        usage_now=list,
+        host_metrics_now=lambda: None,
+        _load_last_json=fake_load_last,
+        _repo_main_paths=fake_repo_paths,
+        scan_error=lambda scanned, started=None: None,
+    )
+    out3 = trees_mod.trees_payload(source=nested_src)
+    assert out3["scanned"] == 777 and called["load_last"] >= 1
+    assert "org/ctx-only" in out3["repoHosts"]
+    assert worker_seen["tid"] != main_tid
+    assert worker_seen["src"] is nested_src
+
+    # 4. Legacy monkeypatch.setattr(dash, "repo_hosts" / "scan_facts", ...)
+    monkeypatch.setattr(dash, "repo_hosts", lambda ts: {"legacy": "ok"})
+    monkeypatch.setattr(dash, "scan_facts", lambda: {"ts": 50, "scanned": 42})
+    base_src = DashDataSource(
+        trees=lambda failed, listings=None, **kw: [],
+        add_resume=lambda ts, ags, **kw: True,
+        basement_panes=lambda *a: {},
+        pane_events=list,
+        usage_now=list,
+        host_metrics_now=lambda: None,
+    )
+    out4 = trees_mod.trees_payload(source=base_src)
+    assert out4["repoHosts"] == {"legacy": "ok"} and out4["scanned"] == 42
+
+
+def test_stream_and_trees_propagate_explicit_source(capsys):
+    """_stream/_stream_tick/_frame and trees() propagate explicit DashDataSource without live state fallback."""
+    from dash_rpc import source as src_mod, stream as stream_mod, trees as trees_mod
+
+    # 1. trees() builds DisplayFrame with explicit source
+    load_hits = []
+    trees_src = DashDataSource(
+        _load_last_json=lambda copy_data=True: (load_hits.append(1) or {"ts": 1, "rows": []}),
+        autorun=dict,
+        workspace_chain=lambda: [("claude", None, None)],
+        mark_external=lambda out: None,
+    )
+    assert trees_mod.trees([], {"native": []}, source=trees_src) == []
+    assert load_hits == [1]
+
+    # 2. _stream_tick and _stream propagate explicit source to default _frame
+    snap_hits = []
+    rec_hits = []
+    st = stream_mod._stream_state()
+    stream_src = DashDataSource(
+        snapshot=lambda **kw: (snap_hits.append(1) or {"ts": 10, "pucks": [{"name": "w1"}]}),
+        record=lambda pucks: rec_hits.append(pucks),
+    )
+    assert stream_mod._stream_tick(False, False, st, {}, {}, source=stream_src) is True
+    assert snap_hits == [1] and rec_hits == [[{"name": "w1"}]]
+    emitted = json.loads(capsys.readouterr().out.strip())
+    assert emitted["ts"] == 10 and emitted["pucks"] == [{"name": "w1"}]
+
+    # 3. _stream calls _stream_tick and _nap with bound source and clears dash.__dict__ via sync_dash_attr
+    nap_calls = []
+
+    def stop_nap(_every):
+        nap_calls.append(src_mod.current_source())
+        raise KeyboardInterrupt
+
+    full_stream_src = stream_src.with_overrides(_nap=stop_nap)
+    with pytest.raises(KeyboardInterrupt):
+        stream_mod._stream(1.0, with_trees=False, source=full_stream_src)
+    assert snap_hits == [1, 1] and nap_calls == [full_stream_src]
+    assert "_POKE_FD" not in dash.__dict__ and "_RELAY_SOCK" not in dash.__dict__
+
+    # 4. _frame(with_trees=True) propagates explicit source to live_agents, snapshot, and trees_payload
+    tree_frame_src = DashDataSource(
+        live_agents=lambda **kw: {"wt1": ({"path": "/tmp/w1"}, {"state": "idle"})},
+        snapshot=lambda **kw: {"ts": 20, "pucks": [], "usage": []},
+        trees_payload=lambda listings, at, **kw: {"trees": listings["native"], "listedAt": at},
+    )
+    with_trees_out = stream_mod._frame(True, source=tree_frame_src)
+    assert with_trees_out["basement"]["trees"] == [{"path": "/tmp/w1"}]
+
+    # 5. bind_source merges over an outer use_source instead of hiding its hooks
+    outer = DashDataSource(snapshot=lambda **kw: {"ts": 30, "pucks": []})
+    inner = DashDataSource(oops=lambda *_a: None)
+    with src_mod.use_source(outer):
+        assert stream_mod._frame(False, source=inner)["ts"] == 30
