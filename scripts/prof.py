@@ -55,8 +55,13 @@ def _write_private_json(path: Path, data: Any) -> None:
 
 
 def _repo_rel(filename: str) -> tuple[str, bool]:
+    if not filename or filename == "~" or (filename.startswith("<") and filename.endswith(">")):
+        return filename, False
+    p = Path(filename)
     try:
-        return str(Path(filename).resolve().relative_to(REPO_ROOT)), True
+        if not p.is_absolute() and not p.exists():
+            return filename, False
+        return str(p.resolve().relative_to(REPO_ROOT)), True
     except (OSError, ValueError):
         return filename, False
 
@@ -716,12 +721,17 @@ def _print_app_report(data: dict[str, Any], *, top: int) -> None:
 # ---- Cross-process span trace (events.jsonl + app.jsonl -> Perfetto / Chrome Trace JSON)
 
 _DWELL_KINDS = frozenset({"step_move", "flow", "round", "checkin"})
+_DWELL_SSH_VERBS = frozenset({"shell", "dash.stream"})
 
 
 def _is_dwell_event(event: dict[str, Any]) -> bool:
-    """Return True for lifecycle/human dwell or queue-wait events whose `secs` is not an execution span."""
+    """Return True for lifecycle/human dwell, queue-wait, or persistent-session events whose `secs` is not an execution span."""
     kind = event.get("kind")
-    return kind in _DWELL_KINDS or (kind == "microtick" and event.get("op") == "enqueue")
+    return (
+        kind in _DWELL_KINDS
+        or (kind == "microtick" and event.get("op") == "enqueue")
+        or (kind == "ssh_exit" and event.get("verb") in _DWELL_SSH_VERBS)
+    )
 
 
 def build_trace(
@@ -1056,7 +1066,7 @@ def build_parser() -> argparse.ArgumentParser:
     tr.add_argument(
         "--include-dwell",
         action="store_true",
-        help="Include lifecycle/human dwell and queue-wait events (step_move, flow, round, checkin, microtick enqueue)",
+        help="Include lifecycle/human dwell, queue-wait, and persistent-session events (step_move, flow, round, checkin, microtick enqueue, ssh_exit.shell/dash.stream)",
     )
     tr.add_argument("--out", help="Output .trace.json path")
     tr.add_argument("--json", action="store_true", help="Emit JSON on stdout")

@@ -560,15 +560,21 @@ Total number in stack:
             {"ts": 1001.5, "comp": "app", "run": "r1", "kind": "round", "secs": 2400.0},
             {"ts": 1001.8, "comp": "app", "run": "r1", "kind": "checkin", "secs": 1800.0},
             {"ts": 1002.0, "comp": "microtick", "run": "r1", "kind": "microtick", "op": "enqueue", "secs": 3600.0},
+            {"ts": 1002.2, "comp": "app", "run": "r1", "kind": "ssh_exit", "verb": "shell", "secs": 42000.0, "ok": True},
+            {"ts": 1002.4, "comp": "app", "run": "r1", "kind": "ssh_exit", "verb": "dash.stream", "secs": 38000.0, "ok": True},
+            {"ts": 1002.6, "comp": "app", "run": "r1", "kind": "ssh_exit", "verb": "dash.suggest", "secs": 0.9, "ok": True},
             {"ts": 1003.0, "comp": "microtick", "run": "r1", "kind": "microtick", "op": "run", "secs": 4.2, "ok": True},
             {"ts": 1004.0, "comp": "greenlight", "run": "r1", "kind": "cmd", "tool": "git", "secs": 1.5, "ok": True},
         ]
         tr_default, sum_default = prof.build_trace(events)
-        self.assertEqual(len(tr_default), 2)
-        self.assertEqual([r["span"] for r in sum_default], ["microtick", "cmd.git"])
+        self.assertEqual(len(tr_default), 3)
+        self.assertEqual(
+            [r["span"] for r in sum_default],
+            ["microtick", "cmd.git", "ssh_exit.dash.suggest"],
+        )
 
         tr_all, sum_all = prof.build_trace(events, include_dwell=True)
-        self.assertEqual(len(tr_all), 7)
+        self.assertEqual(len(tr_all), 10)
         self.assertEqual(sum_all[0]["span"], "step_move")
 
         ev_file = diag.path()
@@ -583,8 +589,82 @@ Total number in stack:
         self.assertEqual(
             prof.main(["trace", "--since", "1h", "--include-dwell", "--out", str(out_dwell)]), 0
         )
-        self.assertEqual(len(json.loads(out_default.read_text(encoding="utf-8"))["traceEvents"]), 2)
-        self.assertEqual(len(json.loads(out_dwell.read_text(encoding="utf-8"))["traceEvents"]), 7)
+        self.assertEqual(len(json.loads(out_default.read_text(encoding="utf-8"))["traceEvents"]), 3)
+        self.assertEqual(len(json.loads(out_dwell.read_text(encoding="utf-8"))["traceEvents"]), 10)
+
+    def test_py_ours_and_diff_keys_are_cwd_independent_for_pseudo_filenames(self) -> None:
+        import subprocess
+
+        for pseudo in ("~", "<frozen runpy>", "<string>", "", "nonexistent_pseudo.py"):
+            self.assertEqual(prof._repo_rel(pseudo), (pseudo, False))
+
+        env = {**os.environ, "GREENLIGHT_HOME": self.td.name}
+        diag_script = str(REPO_ROOT / "scripts" / "diag.py")
+        prof_script = str(REPO_ROOT / "scripts" / "prof.py")
+
+        for label, cwd in (
+            ("root", REPO_ROOT),
+            ("scripts", REPO_ROOT / "scripts"),
+            ("outside", Path(self.td.name)),
+        ):
+            out_ours = Path(self.td.name) / f"ours-{label}.prof.json"
+            proc = subprocess.run(
+                [sys.executable, prof_script, "py", "--ours", "--mem", "--out", str(out_ours), diag_script, "--", "summary", "--since", "1h"],
+                cwd=str(cwd),
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            data = json.loads(out_ours.read_text(encoding="utf-8"))
+            self.assertTrue(data["functions"], f"expected repo functions from {label}")
+            for row in data["functions"]:
+                self.assertTrue(row["ours"], row)
+                self.assertNotEqual(row["file"], "~", row)
+                self.assertFalse(row["file"].endswith("/~"), row)
+                self.assertFalse(row["file"].startswith("<"), row)
+                self.assertTrue((REPO_ROOT / row["file"]).exists(), row)
+            self.assertTrue(data["allocs"], f"expected repo allocs from {label}")
+            for alloc in data["allocs"]:
+                self.assertTrue(alloc["ours"], alloc)
+                self.assertFalse(alloc["file"].startswith("<"), alloc)
+                self.assertTrue((REPO_ROOT / alloc["file"]).exists(), alloc)
+            ss = json.loads(out_ours.with_suffix(".speedscope.json").read_text(encoding="utf-8"))
+            for frame in ss["shared"]["frames"]:
+                self.assertNotEqual(frame["file"], "~", frame)
+                self.assertFalse(frame["file"].startswith("<"), frame)
+
+        out_root = Path(self.td.name) / "full-root.prof.json"
+        out_scripts = Path(self.td.name) / "full-scripts.prof.json"
+        for out_path, cwd in ((out_root, REPO_ROOT), (out_scripts, REPO_ROOT / "scripts")):
+            proc = subprocess.run(
+                [sys.executable, prof_script, "py", "--out", str(out_path), diag_script, "--", "summary", "--since", "1h"],
+                cwd=str(cwd),
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            full_data = json.loads(out_path.read_text(encoding="utf-8"))
+            builtin_files = {r["file"] for r in full_data["functions"] if r["name"].startswith("<")}
+            self.assertIn("~", builtin_files)
+            self.assertNotIn("scripts/~", builtin_files)
+
+        diff_proc = subprocess.run(
+            [sys.executable, prof_script, "diff", "--json", str(out_root), str(out_scripts)],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+        self.assertEqual(diff_proc.returncode, 0, diff_proc.stderr)
+        diff_data = json.loads(diff_proc.stdout)
+        self.assertTrue(diff_data["rows"])
+        for row in diff_data["rows"]:
+            self.assertFalse(row["key"].startswith("scripts/~:"), row)
+            self.assertFalse(row["key"].startswith("scripts/<"), row)
 
 
 if __name__ == "__main__":
