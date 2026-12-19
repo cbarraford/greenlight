@@ -8,56 +8,54 @@ and fail open on stale forge data, inconclusive MR lookups, or race windows.
 """
 from __future__ import annotations
 
+import collections
 import json
 import os
 import subprocess
 import sys
 import time
+from collections.abc import Collection
 from pathlib import Path
 from typing import Any, TypeGuard
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import diag  # noqa: E402
 
+THREAD_KINDS = frozenset({"threads", "mr-threads", "review-threads"})
+ASKING_KINDS = frozenset({"trust", "trust-prompt", "agent-waiting", "asking"})
+_FAST_HEAD_EXEMPT_PREFIXES = ("@trust:", "@undo:", "@drift:")
+_FAST_HEAD_EXEMPT_SUFFIXES = (":verifier", ":dirty-ahead")
 
-def _state_dir() -> Path:
-    return Path(os.environ.get("GREENLIGHT_HOME") or Path.home() / ".greenlight")
 
-
-def _is_num(v: Any) -> TypeGuard[int | float]:
+def is_num(v: Any) -> TypeGuard[int | float]:
     return isinstance(v, int | float) and not isinstance(v, bool)
 
 
-_HEAD_SENSITIVE_KINDS = frozenset({"rereview", "drift", "review-request", "ci", "conflicts", "merge"})
-_ASKING_KINDS = frozenset({"agent-asking", "agent-permission", "trust-prompt"})
+def ping_kind_token(kind: Any) -> str:
+    """Return a privacy-safe `ping_kind` token for `diag.event()` (clamping custom kinds to 'custom')."""
+    s = str(kind or "").strip().lower()
+    if not s:
+        return "other"
+    return s if s in diag.KNOWN_KINDS else "custom"
 
 
-def diag_kind(kind: Any) -> str:
-    """Normalize a ping kind against `diag.KNOWN_KINDS` so custom step names never leak to the trail."""
-    k = str(kind or "other")
-    return k if k in diag.KNOWN_KINDS else "custom"
-
-
-def _is_head_exempt(key: str) -> bool:
-    return key.endswith(":verifier") or ":publish@" in key
-
-
-def _skip_rec(rec: dict[str, Any] | None, scan_started: float | None) -> bool:
+def effective_ping_ts(rec: dict[str, Any] | None) -> float:
     if not isinstance(rec, dict):
-        return False
-    if rec.get("reopened_ts"):
-        return True
-    ping_ts = rec.get("ts")
-    return scan_started is not None and _is_num(ping_ts) and float(ping_ts) >= scan_started
+        return 0.0
+    ts = float(rec["ts"]) if is_num(rec.get("ts")) else 0.0
+    last_ts = float(rec["last_ts"]) if is_num(rec.get("last_ts")) else 0.0
+    return max(ts, last_ts)
 
 
 def build_for_row(
     row: dict[str, Any] | None,
     *,
     kind: str | None = None,
-    key: str | None = None,
+    include_threads: bool | None = None,
+    include_asking: bool | None = None,
+    include_local_head: bool = True,
 ) -> dict[str, Any]:
-    """Capture a scoped `valid_while` snapshot for a workspace row."""
+    """Capture a compact, kind-scoped `valid_while` snapshot for a workspace row."""
     if not isinstance(row, dict):
         return {}
     pred: dict[str, Any] = {}
@@ -75,26 +73,29 @@ def build_for_row(
         pred["mr_iid"] = mr["iid"]
     if mr.get("state"):
         pred["mr_state"] = str(mr["state"]).lower()
-    key_s, kind_s = str(key or ""), str(kind or "").lower()
-    scoped = bool(key_s or kind_s)
-    want_head = not _is_head_exempt(key_s) and (
-        not scoped or kind_s in _HEAD_SENSITIVE_KINDS or key_s.startswith(("@drift:", "@rereview:"))
+    if mr.get("sha"):
+        pred["head_sha"] = str(mr["sha"])
+    if include_local_head and row.get("path"):
+        if local_sha := local_head_sha(str(row["path"])):
+            pred["local_head_sha"] = local_sha
+    kind_s = str(kind or "").strip().lower()
+    step_s = str(nxt.get("step") or "").strip().lower()
+    want_threads = (
+        include_threads
+        if include_threads is not None
+        else (kind_s in THREAD_KINDS if kind_s else step_s in THREAD_KINDS)
     )
-    if want_head:
-        if mr.get("sha"):
-            pred["head_sha"] = str(mr["sha"])
-        if row.get("path") and (lhead := local_head_sha(str(row["path"]))):
-            pred["local_head_sha"] = lhead
-    if (not scoped or kind_s == "threads" or nxt.get("step") == "threads") and mr.get("threads_fingerprint"):
+    if want_threads and mr.get("threads_fingerprint"):
         pred["threads_fingerprint"] = str(mr["threads_fingerprint"])
         pred["threads_count"] = int(mr.get("threads") or 0)
+    want_asking = include_asking if include_asking is not None else (kind_s in ASKING_KINDS)
     asking = (row.get("agent") or {}).get("asking") or {}
-    if (not scoped or kind_s in _ASKING_KINDS or key_s.startswith(("@trust:", "@stuck:"))) and isinstance(asking, dict) and asking.get("kind"):
+    if want_asking and isinstance(asking, dict) and asking.get("kind"):
         pred["asking_kind"] = str(asking["kind"])
     return pred
 
 
-def _row_uncertain(row: dict[str, Any] | None) -> bool:
+def row_uncertain(row: dict[str, Any] | None) -> bool:
     if not isinstance(row, dict):
         return False
     nxt = row.get("next") or {}
@@ -102,26 +103,30 @@ def _row_uncertain(row: dict[str, Any] | None) -> bool:
 
 
 def _automation_succeeded_after(name: str, since: float) -> bool:
-    runs = _state_dir() / "auto" / "runs.jsonl"
+    runs = diag.home() / "auto" / "runs.jsonl"
     if not runs.exists():
         return False
     try:
         with open(runs, encoding="utf-8", errors="replace") as fh:
-            for line in reversed(fh.readlines()[-200:]):
-                if not line.strip():
-                    continue
-                rec = json.loads(line)
-                if rec.get("name") != name:
-                    continue
-                ts = rec.get("ts")
-                if _is_num(ts) and float(ts) > since:
-                    status = rec.get("status")
-                    if status == "skipped":
-                        continue
-                    return status == "ok"
-                break
-    except (OSError, ValueError):
+            tail = collections.deque(fh, maxlen=200)
+    except OSError:
         return False
+    for line in reversed(tail):
+        if not line.strip():
+            continue
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(rec, dict) or rec.get("name") != name:
+            continue
+        ts = rec.get("ts")
+        if not is_num(ts) or float(ts) <= since:
+            break
+        status = rec.get("status")
+        if status == "skipped":
+            continue
+        return status == "ok"
     return False
 
 
@@ -133,38 +138,47 @@ def _playbook_resolved(repo: str, sha: str) -> str:
             return "playbook approved"
         if snap and snap.get("sha") and sha and snap["sha"] != sha:
             return "playbook changed"
-    except Exception:  # noqa: BLE001 - fail open on trust lookup errors
+    except Exception as e:  # noqa: BLE001 - fail open on trust lookup errors
+        diag.event("ping_validity", op="playbook", err=type(e).__name__)
         return ""
     return ""
 
 
-def _evaluate_row_predicate(pred: dict[str, Any], row: dict[str, Any] | None, *, remote: bool) -> str:
+def _evaluate_row_predicate(pred: dict[str, Any], row: dict[str, Any] | None, *, remote: bool) -> tuple[str, str]:
     if row is None:
         wid = str(pred.get("ws_id") or "")
         path = wid.split("::")[-1] if wid else ""
         if wid and not remote and os.path.isabs(path) and not os.path.isdir(path):
-            return "workspace removed"
-        return ""
-    if _row_uncertain(row):
-        return ""
+            return "workspace removed", "done"
+        return "", ""
+    if row_uncertain(row):
+        return "", ""
     nxt = row.get("next") or {}
     if nxt.get("owner") == "done" and pred.get("owner") != "done":
-        return "workspace finished"
+        return "workspace finished", "done"
     mr = row.get("mr") or {}
     mr_state = str(mr.get("state") or "").lower()
     if pred.get("mr_state") in ("opened", "open") and mr_state in ("merged", "closed"):
-        return f"MR/PR {mr_state}"
+        return f"MR/PR {mr_state}", "merged"
     if pred.get("head_sha") and mr.get("sha") and str(mr["sha"]) != str(pred["head_sha"]):
-        return f"head moved to {str(mr['sha'])[:12]}"
+        return f"head moved to {str(mr['sha'])[:12]}", "head_moved"
     if (pred.get("threads_fingerprint") and pred.get("threads_count", 0) > 0
             and mr.get("threads_fingerprint") != pred["threads_fingerprint"]
             and not mr.get("todo_threads") and int(mr.get("threads") or 0) == 0):
-        return "review threads resolved"
+        return "review threads resolved", "threads_resolved"
     if pred.get("asking_kind"):
         asking = (row.get("agent") or {}).get("asking") or {}
         if asking.get("kind") != pred["asking_kind"]:
-            return f"{pred['asking_kind']} prompt cleared"
-    return ""
+            return f"{pred['asking_kind']} prompt cleared", "trust_gone"
+    return "", ""
+
+
+def scan_predates_ping(rec: dict[str, Any] | None, scan_started: float | None) -> bool:
+    """Return True when `scan_started` predates (or shares the second of) `rec`'s effective timestamp."""
+    if scan_started is None or not isinstance(rec, dict):
+        return False
+    ping_ts = effective_ping_ts(rec)
+    return ping_ts > 0 and ping_ts >= int(scan_started)
 
 
 def evaluate(
@@ -173,17 +187,20 @@ def evaluate(
     *,
     by_key: dict[str, dict[str, Any]],
     scan_started: float | None = None,
-    scanned_ids: set[str] | None = None,
+    scanned_ids: Collection[str] | None = None,
 ) -> tuple[str, str]:
     """Return `(why, reason_token)` if `pred` is definitively invalidated, else `("", "")`.
 
-    Fails open when `scan_started` predates the ping or when row facts are uncertain.
+    Fails open when `scan_started` predates the ping (or its reopen), when the workspace was not part of
+    a partial scan (`scanned_ids`), when the user explicitly reopened the ping, or on uncertain row facts.
     """
-    if not isinstance(pred, dict) or not pred or _skip_rec(rec, scan_started):
+    if not isinstance(pred, dict) or not pred or rec.get("user_reopened"):
         return "", ""
-    ping_ts = rec.get("ts")
+    if scan_predates_ping(rec, scan_started):
+        return "", ""
+    ping_ts = effective_ping_ts(rec)
     if pred.get("automation"):
-        since = float(pred.get("failed_ts") or ping_ts or 0)
+        since = float(pred["failed_ts"]) if is_num(pred.get("failed_ts")) else ping_ts
         if _automation_succeeded_after(str(pred["automation"]), since):
             return f"automation {pred['automation']} succeeded", "auto_ok"
         return "", ""
@@ -192,16 +209,14 @@ def evaluate(
         if why:
             return why, "trust_gone"
         return "", ""
-    if pred.get("ws_id") or pred.get("ws_name"):
-        row = by_key.get(str(pred.get("ws_id") or "")) or by_key.get(str(pred.get("ws_name") or ""))
-        if scanned_ids is not None:
-            row_id = str((row or {}).get("id") or pred.get("ws_id") or "")
-            if not row_id or row_id not in scanned_ids:
-                return "", ""
-        why = _evaluate_row_predicate(pred, row, remote=bool(os.environ.get("ORCA_ENVIRONMENT")))
-        if why:
-            token = "merged" if "MR/PR" in why else "head_moved" if "head moved" in why else "done"
-            return why, token
+    ws_id = str(pred.get("ws_id") or "")
+    ws_name = str(pred.get("ws_name") or "")
+    if ws_id or ws_name:
+        row = by_key.get(ws_id) if ws_id else by_key.get(ws_name)
+        row_id = ws_id or str((row or {}).get("id") or "")
+        if scanned_ids is not None and (not row_id or row_id not in scanned_ids):
+            return "", ""
+        return _evaluate_row_predicate(pred, row, remote=bool(os.environ.get("ORCA_ENVIRONMENT")))
     return "", ""
 
 
@@ -211,9 +226,16 @@ def evaluate_prefix_row(
     row: dict[str, Any] | None,
     *,
     scan_started: float | None = None,
+    scanned_ids: Collection[str] | None = None,
 ) -> tuple[str, str]:
     """Fallback staleness check for `@drift:`, `@rereview:`, and `@watchdog:` pings."""
-    if not row or _row_uncertain(row) or _skip_rec(rec, scan_started):
+    if not row or row_uncertain(row):
+        return "", ""
+    if isinstance(rec, dict) and rec.get("user_reopened"):
+        return "", ""
+    if scanned_ids is not None and str(row.get("id") or "") not in scanned_ids:
+        return "", ""
+    if scan_predates_ping(rec, scan_started):
         return "", ""
     nxt = row.get("next") or {}
     mr = row.get("mr") or {}
@@ -237,20 +259,21 @@ def resolve_keyless_record(
     *,
     via: str = "predicate",
 ) -> bool:
-    """Close an open keyless decision record and emit its `resolve_record` outbox + `ping_clear` diag event."""
+    """Close an open keyless `via == 'ping'` decision record and emit outbox/diag events."""
     import decisions  # noqa: PLC0415
     import greenlight  # noqa: PLC0415
     closed = False
     with decisions.book() as recs:
         for r in recs:
-            if r.get("id") == rec_id and decisions.is_open(r):
+            if (r.get("id") == rec_id and r.get("via") == "ping" and decisions.is_open(r)
+                    and not r.get("user_reopened") and not r.get("key")):
                 r["closed"] = f"resolved: {why}"
                 r["closed_ts"] = int(time.time())
+                greenlight.outbox({"resolve_record": rec_id, "reason": why})
                 closed = True
                 break
     if closed:
-        greenlight.outbox({"resolve_record": rec_id, "reason": why})
-        diag.event("ping_clear", ping_kind=diag_kind(ping_kind), via=via, reason=reason_token or "stale",
+        diag.event("ping_clear", ping_kind=ping_kind_token(ping_kind), via=via, reason=reason_token or "stale",
                    ws_h=diag.h(ws_id) if ws_id else None)
     return closed
 
@@ -259,28 +282,28 @@ def reconcile_keyless(
     rows: list[dict[str, Any]],
     *,
     scan_started: float | None = None,
-    scanned_ids: set[str] | None = None,
-    open_recs: list[dict[str, Any]] | None = None,
+    scanned_ids: Collection[str] | None = None,
     by_key: dict[str, dict[str, Any]] | None = None,
+    open_recs: list[dict[str, Any]] | None = None,
 ) -> int:
-    """Evaluate `valid_while` predicates on open keyless decision records and close obsolete ones."""
+    """Evaluate `valid_while` predicates on open keyless ping records and close obsolete ones."""
     import decisions  # noqa: PLC0415
-    row_map = by_key if by_key is not None else (
+    lookup = by_key if by_key is not None else (
         {r["name"]: r for r in rows if r.get("name")} | {r["id"]: r for r in rows if r.get("id")}
     )
     recs = open_recs if open_recs is not None else [r for r in decisions.load() if decisions.is_open(r)]
     closed = 0
     for rec in recs:
-        if rec.get("key") or not rec.get("id"):
+        if rec.get("via") != "ping" or not decisions.is_open(rec) or rec.get("key") or not rec.get("id"):
             continue
         pred = rec.get("valid_while")
         if not isinstance(pred, dict) or not pred:
             continue
-        wid = str(pred.get("ws_id") or rec.get("worktree_id") or "")
-        if scanned_ids is not None and wid and wid not in scanned_ids:
-            continue
-        why, token = evaluate(pred, rec, by_key=row_map, scan_started=scan_started, scanned_ids=scanned_ids)
-        if why and resolve_keyless_record(str(rec["id"]), why, token, str(rec.get("kind") or "other"), wid or None, via="predicate"):
+        why, token = evaluate(pred, rec, by_key=lookup, scan_started=scan_started, scanned_ids=scanned_ids)
+        if why and resolve_keyless_record(
+            str(rec["id"]), why, token, str(rec.get("kind") or "other"),
+            str(pred.get("ws_id") or rec.get("worktree_id") or "") or None, via="predicate",
+        ):
             closed += 1
     return closed
 
@@ -297,19 +320,43 @@ def local_head_sha(path: str) -> str:
 
 
 def _fast_reason_for_rec(rec: dict[str, Any], *, head: str, working: bool) -> tuple[str, str]:
-    if rec.get("reopened_ts"):
+    if rec.get("user_reopened"):
         return "", ""
     key = str(rec.get("key") or "")
-    if _is_head_exempt(key):
-        return "", ""
     raw_pred = rec.get("valid_while")
     pred: dict[str, Any] = raw_pred if isinstance(raw_pred, dict) else {}
     old_local = str(pred.get("local_head_sha") or "")
-    if head and old_local and head != old_local:
+    head_exempt = (
+        key.startswith(_FAST_HEAD_EXEMPT_PREFIXES)
+        or key.endswith(_FAST_HEAD_EXEMPT_SUFFIXES)
+        or ":publish@" in key
+    )
+    if not head_exempt and head and old_local and head != old_local:
         return f"local head moved to {head[:12]}", "head_moved"
-    if working and (key.startswith(("@stuck:", "@watchdog:")) or pred.get("asking_kind")):
+    if working and key.startswith("@watchdog:"):
         return "an agent is working on it again", "agent_working"
     return "", ""
+
+
+def _matching_workspace_recs(recs: list[dict[str, Any]], norm: str) -> list[tuple[dict[str, Any], str]]:
+    import decisions  # noqa: PLC0415
+    matched: list[tuple[dict[str, Any], str]] = []
+    for rec in recs:
+        if rec.get("via") != "ping" or not decisions.is_open(rec):
+            continue
+        wid = str(rec.get("worktree_id") or "")
+        raw_pred = rec.get("valid_while")
+        pred = raw_pred if isinstance(raw_pred, dict) else {}
+        rec_path = wid.split("::")[-1] if wid else str(pred.get("ws_id") or "").split("::")[-1]
+        if not rec_path:
+            continue
+        try:
+            resolved = str(Path(rec_path).resolve())
+        except (OSError, RuntimeError):
+            continue
+        if resolved == norm:
+            matched.append((rec, wid or norm))
+    return matched
 
 
 def reconcile_workspace_fast(
@@ -322,44 +369,32 @@ def reconcile_workspace_fast(
     """Fast local invalidation for a single workspace without waiting for a full scan."""
     import decisions  # noqa: PLC0415
     import greenlight  # noqa: PLC0415
-    recs = open_recs if open_recs is not None else [r for r in decisions.load() if decisions.is_open(r)]
-    if not recs or not ws_path:
+    if not ws_path:
         return 0
     try:
         norm = str(Path(ws_path).resolve())
     except (OSError, RuntimeError):
         return 0
-    matched: list[tuple[dict[str, Any], dict[str, Any], str]] = []
-    for rec in recs:
-        wid = str(rec.get("worktree_id") or "")
-        raw_pred = rec.get("valid_while")
-        pred: dict[str, Any] = raw_pred if isinstance(raw_pred, dict) else {}
-        rec_path = wid.split("::")[-1] if wid else str(pred.get("ws_id") or "").split("::")[-1]
-        if not rec_path:
-            continue
-        try:
-            if str(Path(rec_path).resolve()) != norm:
-                continue
-        except (OSError, RuntimeError):
-            continue
-        matched.append((rec, pred, wid or norm))
+    recs = open_recs if open_recs is not None else [r for r in decisions.load() if decisions.is_open(r)]
+    matched = _matching_workspace_recs(recs, norm)
     if not matched:
         return 0
-    need_head = any(bool(pred.get("local_head_sha")) for _, pred, _ in matched)
+    need_head = any(isinstance(p := r.get("valid_while"), dict) and p.get("local_head_sha") for r, _ in matched)
     head = local_head_sha(norm) if need_head else ""
     pings = open_pings if open_pings is not None else greenlight.pinged()
+    resolved_keys: set[str] = set()
     closed = 0
-    for rec, _, target_ws in matched:
+    for rec, ws_ref in matched:
         why, token = _fast_reason_for_rec(rec, head=head, working=working)
         if not why:
             continue
         key = rec.get("key")
-        if key and key in pings:
-            pings.pop(key, None)
+        if key and key in pings and key not in resolved_keys:
             greenlight.resolve(key, why)
-            diag.event("ping_clear", ping_kind=diag_kind(rec.get("kind")), via="fast", reason=token, ws_h=diag.h(target_ws))
+            resolved_keys.add(str(key))
+            diag.event("ping_clear", ping_kind=ping_kind_token(rec.get("kind")), via="fast", reason=token, ws_h=diag.h(ws_ref))
             closed += 1
         elif not key and rec.get("id"):
-            if resolve_keyless_record(str(rec["id"]), why, token, str(rec.get("kind") or "other"), target_ws, via="fast"):
+            if resolve_keyless_record(str(rec["id"]), why, token, str(rec.get("kind") or "other"), ws_ref, via="fast"):
                 closed += 1
     return closed

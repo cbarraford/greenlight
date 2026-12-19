@@ -14,6 +14,30 @@ struct Tip: ViewModifier {
     }
 }
 
+/// Why an auto-cleared question couldn't be reopened, in plain words with the next step (DESIGN.md §10.21).
+struct ReopenFailure: Equatable {
+    static let timedOut = "timed out"  // Core.reopenDeadline passed with no answer
+    let text: String, detail: String
+    /// Trying again could work. False when the host refused: the question was answered or replaced there.
+    let canRetry: Bool
+    /// why: `decisions.py reopen`'s reason, if it gave one; exit: the command's exit code (255: ssh couldn't connect).
+    init(why: String?, exit rc: Int32, host: String) {
+        detail = why ?? "exit \(rc)"
+        switch why {
+        case "not found or already answered":
+            text = "This question was already answered or removed, so there’s nothing to reopen."; canRetry = false
+        case "a newer question for this key is already open":
+            text = "A newer question about this is already open. Answer that one instead."; canRetry = false
+        case Self.timedOut:
+            text = "\(isLocalHost(host) ? "This Mac" : host) took too long to answer. Try again."; canRetry = true
+        case nil where rc == 255 && !isLocalHost(host):
+            text = "Couldn’t reach \(host). Check that it’s online, then try again."; canRetry = true
+        default:
+            text = "Couldn’t reopen this question. Try again."; canRetry = true
+        }
+    }
+}
+
 /// The bell's panel, a triage list: one line per waiting question, the open one (Core.inboxFocus) expanded with its choices,
 /// then the last few answered, and a footer of keys and Clear all.
 struct Inbox: View {
@@ -85,15 +109,29 @@ struct Inbox: View {
                             let why = raw.hasPrefix("(resolved: ") && raw.hasSuffix(")")
                                 ? String(raw.dropFirst(11).dropLast())
                                 : raw
-                            HStack(spacing: DS.Space.s8) {
-                                Image(ds: "done", size: iconSize(DS.TypeRole.caption.size), medium: true)
-                                    .foregroundColor(dim).frame(width: 12)
-                                Text(q.title(c.name)).foregroundColor(sub).lineLimit(1).frame(width: 92, alignment: .leading)
-                                Text(why).foregroundColor(dim).lineLimit(1).help(q.text)
-                                Spacer(minLength: DS.Space.s8)
-                                Button("Reopen") { c.reopenResolved(q) }.buttonStyle(.plain).foregroundColor(accent)
-                                    .help("Put this question back in your inbox if it still needs you.")
-                            }.font(sys(size: DS.TypeRole.label.size))
+                            let failure = c.reopenFailures[q.id], busy = c.reopeningIDs.contains(q.id)
+                            VStack(alignment: .leading, spacing: DS.Space.s4) {
+                                HStack(spacing: DS.Space.s8) {
+                                    Image(ds: "done", size: iconSize(DS.TypeRole.caption.size), medium: true)
+                                        .foregroundColor(dim).frame(width: 12)
+                                    Text(q.title(c.name)).foregroundColor(sub).lineLimit(1).frame(width: 92, alignment: .leading)
+                                    Text(why).foregroundColor(dim).lineLimit(1).help(q.text)
+                                    Spacer(minLength: DS.Space.s8)
+                                    if failure?.canRetry != false {  // the host refused: asking again would only be refused again
+                                        Button(busy ? "Reopening…" : failure != nil ? "Try again" : "Reopen") { c.reopenResolved(q) }
+                                            .buttonStyle(.plain).foregroundColor(busy ? dim : accent)
+                                            .help("Put this question back in your inbox if it still needs you.")
+                                    }
+                                }.font(sys(size: DS.TypeRole.label.size))
+                                if let failure {
+                                    HStack(alignment: .firstTextBaseline, spacing: DS.Space.s8) {
+                                        Image(ds: "crashed", size: 12).foregroundColor(StatusInk.crashedInk).frame(width: 12)
+                                            .accessibilityLabel("Failed")
+                                        Text(failure.text).font(ds(DS.TypeRole.caption)).foregroundColor(StatusInk.crashedInk)
+                                            .fixedSize(horizontal: false, vertical: true).help(failure.detail)
+                                    }
+                                }
+                            }
                         }
                     }
                 }.padding(.horizontal, DS.Space.s16).padding(.vertical, DS.Space.s12)

@@ -397,13 +397,17 @@ func runAllClearUntilUnitTests(check: (String, Bool) -> Void) {
     clock = at(4, 0)
     c.ping(#"{"ts": 1797521000, "text": "Away q?\nOptions: Yes | No", "key": "ws-away-rb", "ping_kind": "agent-stuck", "delivery": "banner"}"#)
     if let awayQ = c.questions.first(where: { $0.key == "ws-away-rb" }) {
+        // its own subtitle: without the snapshot the morning rebuilds a banner from the question, which counts as 1 too but lacks it
+        c.notify(title: "Greenlight", body: "Away q?", subtitle: "OwnSub", reply: true, id: "ws-away-rb",
+                 questionID: awayQ.id, delivery: "banner", pingKind: "agent-stuck", ts: clock)
+        c.retractedBannerIDs = []; c.lastBanner = nil
         c.answer(awayQ, "Yes", send: false)
         let retractedOnAnswer = c.retractedBannerIDs.contains("ws-away-rb")
         c.answerBack(awayQ, "Yes", "failed", "network")
         clock = at(8, 30)
         let flushedAfterRollback = c.flushAwayHeld()
         check("#762 Core.answer preserves held banner for rollback on failure",
-              retractedOnAnswer && flushedAfterRollback == 1)
+              retractedOnAnswer && flushedAfterRollback == 1 && c.lastBanner?["subtitle"] as? String == "OwnSub")
     } else {
         check("#762 Core.answer preserves held banner for rollback on failure", false)
     }
