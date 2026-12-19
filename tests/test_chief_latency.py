@@ -1294,8 +1294,8 @@ def test_warm_pool_key_ignores_volatile_ssh_env(tmp_path, monkeypatch):
     base = ["claude", "-p", "--output-format", "stream-json"]
     env1 = {
         "PATH": "/usr/bin",
-        "SSH_CONNECTION": "10.0.0.1 40001 10.0.0.2 22",
-        "SSH_CLIENT": "10.0.0.1 40001 22",
+        "SSH_CONNECTION": "192.0.2.1 40001 198.51.100.2 22",
+        "SSH_CLIENT": "192.0.2.1 40001 22",
         "SSH_TTY": "/dev/pts/1",
         "SHLVL": "1",
         "_": "/usr/bin/env",
@@ -1304,8 +1304,8 @@ def test_warm_pool_key_ignores_volatile_ssh_env(tmp_path, monkeypatch):
     }
     env2 = {
         "PATH": "/usr/bin",
-        "SSH_CONNECTION": "10.0.0.1 51234 10.0.0.2 22",
-        "SSH_CLIENT": "10.0.0.1 51234 22",
+        "SSH_CONNECTION": "192.0.2.1 51234 198.51.100.2 22",
+        "SSH_CLIENT": "192.0.2.1 51234 22",
         "SSH_TTY": "/dev/pts/9",
         "SHLVL": "2",
         "_": "/usr/bin/python3",
@@ -1333,7 +1333,7 @@ def test_warm_pool_key_ignores_volatile_ssh_env(tmp_path, monkeypatch):
     try:
         p1 = warm_pool.start_warm_turn(
             chat_dir, str(SCRIPTS / "chat.py"), "claude", cmd, "t1",
-            env=base_env | {"SSH_CONNECTION": "10.0.0.1 40001 10.0.0.2 22", "SSH_CLIENT": "10.0.0.1 40001 22"},
+            env=base_env | {"SSH_CONNECTION": "192.0.2.1 40001 198.51.100.2 22", "SSH_CLIENT": "192.0.2.1 40001 22"},
         )
         assert p1 is not None
         r1 = next(x["result"] for x in (json.loads(line) for line in p1.stdout) if x.get("type") == "result")
@@ -1342,7 +1342,7 @@ def test_warm_pool_key_ignores_volatile_ssh_env(tmp_path, monkeypatch):
         p2 = warm_pool.start_warm_turn(
             chat_dir, str(SCRIPTS / "chat.py"), "claude", [*cmd, "--resume", "s-ssh"], "t2",
             sid="s-ssh",
-            env=base_env | {"SSH_CONNECTION": "10.0.0.1 59999 10.0.0.2 22", "SSH_CLIENT": "10.0.0.1 59999 22"},
+            env=base_env | {"SSH_CONNECTION": "192.0.2.1 59999 198.51.100.2 22", "SSH_CLIENT": "192.0.2.1 59999 22"},
         )
         assert p2 is not None
         r2 = next(x["result"] for x in (json.loads(line) for line in p2.stdout) if x.get("type") == "result")
