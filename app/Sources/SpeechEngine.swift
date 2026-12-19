@@ -38,7 +38,6 @@ final class Speech {
     /// instead of each waiting on the same error, until warm() (voice mode starting, a new key, voice or engine).
     var stuck: String?
 
-    func pcm(_ text: String) -> AVAudioPCMBuffer? { data(text).flatMap(buffer) }
     func data(_ text: String) -> Data? {
         switch kind {
         case "kokoro": if ready { return kokoro(text) }; if status.isEmpty { status = "Kokoro is still loading" }; return nil
@@ -61,9 +60,11 @@ final class Speech {
               let dst = out.floatChannelData?[0] else { return nil }
         out.frameLength = AVAudioFrameCount(frames)
         d.withUnsafeBytes { raw in
-            let src = raw.bindMemory(to: Int16.self)
             let scale: Float = 1.0 / 32768.0
-            for i in 0..<frames { dst[i] = Float(src[i]) * scale }
+            for i in 0..<frames {
+                let sample = Int16(littleEndian: raw.loadUnaligned(fromByteOffset: i * 2, as: Int16.self))
+                dst[i] = Float(sample) * scale
+            }
         }
         return out
     }
@@ -188,7 +189,7 @@ final class Speech {
             if self.stuck != nil { self.stuck = nil; self.status = "" }
             let k = self.kind
             if let a = LiveAPI.of(k) { _ = a.key(); return }
-            if k == "eleven" { _ = keychain("elevenlabs"); return }  // any Keychain prompt at launch, not with the first line
+            if k == "eleven" { self.cachedElevenKey = keychain("elevenlabs"); return }  // refresh cache + any Keychain prompt at launch, not with the first line
             guard k == "kokoro", self.proc == nil else { return }
             let uv = ["/opt/homebrew/bin/uv", "/usr/local/bin/uv", NSHomeDirectory() + "/.local/bin/uv"].first { FileManager.default.isExecutableFile(atPath: $0) }
             guard let uv, let script = Bundle.main.path(forResource: "kokoro", ofType: "py") else { self.status = "Kokoro needs uv (brew install uv)"; return }

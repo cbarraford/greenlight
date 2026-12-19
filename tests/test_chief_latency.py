@@ -38,6 +38,189 @@ def test_takes_flag_disk_cache_avoids_repeat_help(gl_home, tmp_path):
     assert len(counter.read_text().splitlines()) == 2
 
 
+def test_takes_flag_does_not_cache_nonzero_failure(gl_home, tmp_path):
+    flag_file = tmp_path / "fail_once"
+    flag_file.write_text("1")
+    fake = tmp_path / "flaky-claude"
+    fake.write_text(
+        f"#!/bin/sh\nif [ -f {flag_file} ]; then rm {flag_file}; exit 1; fi\necho '  --system-prompt-snapshot'\n"
+    )
+    fake.chmod(0o700)
+    harness._takes_flag.cache_clear()
+    assert harness._takes_flag(str(fake), "--system-prompt-snapshot") is False
+    # Transient non-zero failure must NOT be persisted in cli-caps.json; next probe succeeds.
+    harness._takes_flag.cache_clear()
+    assert harness._takes_flag(str(fake), "--system-prompt-snapshot") is True
+
+
+def test_fast_entry_constants_match_chat_and_scope(tmp_path):
+    import chat
+    from chat_core import scope
+
+    assert fast_entry.TURN_GEN == chat.TURN_GEN == "GREENLIGHT_TURN_GEN"
+    assert fast_entry.GENERATION == scope.GENERATION == "conversation.gen"
+    assert fast_entry.TURN_GRACE == chat.TURN_GRACE == 10
+    chat_dir = str(tmp_path / "chat")
+    gen = fast_entry._read_generation(chat_dir)
+    assert gen
+    assert (tmp_path / "chat" / "conversation.gen").read_text().strip() == gen
+    assert (tmp_path / "chat" / "conversation.lock").exists()
+    assert not (tmp_path / "chat" / "generation").exists()
+    assert not (tmp_path / "chat" / "scope.lock").exists()
+
+
+def test_fast_entry_maybe_run_fast_send_and_follow(tmp_path, monkeypatch):
+    chat_dir = tmp_path / "chat"
+    chat_dir.mkdir()
+    monkeypatch.setenv("CHAT_DIR", str(chat_dir))
+    stub = tmp_path / "stub_chat.py"
+    stub.write_text(
+        "import json, os, sys\n"
+        "gen = os.environ.get('GREENLIGHT_TURN_GEN', '')\n"
+        "print(json.dumps({'e': 'done', 'ok': True, 'text': f'gen={gen}', 'context': 0, 'window': None, 'ms': 1}), flush=True)\n"
+        "print(json.dumps({'e': 'end'}), flush=True)\n"
+    )
+    out = subprocess.check_output(
+        [
+            sys.executable, "-c",
+            f"import sys; sys.path.insert(0, {str(SCRIPTS)!r}); "
+            f"from chat_core import fast_entry; "
+            f"sys.exit(fast_entry.maybe_run_fast({str(stub)!r}, ['send']))",
+        ],
+        input="hello",
+        text=True,
+        env=os.environ | {"CHAT_DIR": str(chat_dir)},
+    )
+    events = [json.loads(line) for line in out.splitlines() if line.strip()]
+    turn_ev = next(e for e in events if e.get("e") == "turn")
+    done_ev = next(e for e in events if e.get("e") == "done")
+    expected_gen = (chat_dir / "conversation.gen").read_text().strip()
+    assert done_ev["ok"] is True
+    assert done_ev["text"] == f"gen={expected_gen}"
+    # Follow on the completed turn replays the same done event cleanly.
+    follow_out = subprocess.check_output(
+        [
+            sys.executable, "-c",
+            f"import sys; sys.path.insert(0, {str(SCRIPTS)!r}); "
+            f"from chat_core import fast_entry; "
+            f"sys.exit(fast_entry.maybe_run_fast({str(stub)!r}, ['follow', {turn_ev['id']!r}]))",
+        ],
+        text=True,
+        env=os.environ | {"CHAT_DIR": str(chat_dir)},
+    )
+    assert any(json.loads(line).get("e") == "done" for line in follow_out.splitlines() if line.strip())
+
+
+def test_warm_pool_key_ignores_system_prompt_snapshot():
+    base = ["claude", "-p", "--output-format", "stream-json"]
+    k1 = warm_pool.warm_key("claude", base, {"A": "1"})
+    k2 = warm_pool.warm_key("claude", [*base, "--resume", "s1", "--system-prompt-snapshot", "off"], {"A": "1"})
+    assert k1 == k2
+
+
+def test_warm_pool_fresh_session_env_and_mid_turn_reset(tmp_path, monkeypatch):
+    monkeypatch.setenv("GREENLIGHT_WARM_CHIEF", "1")
+    fake = tmp_path / "fake-claude"
+    fake.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, sys, time\n"
+        "for line in sys.stdin:\n"
+        "    msg = json.loads(line)\n"
+        "    text = msg['message']['content']\n"
+        "    if text == 'block':\n"
+        "        print(json.dumps({'type': 'system', 'subtype': 'init', 'session_id': 's-blk'}), flush=True)\n"
+        "        time.sleep(30)\n"
+        "    val = os.environ.get('TEST_LEAK_VAR', 'unset')\n"
+        "    print(json.dumps({'type': 'system', 'subtype': 'init', 'session_id': 's-1'}), flush=True)\n"
+        "    print(json.dumps({'type': 'result', 'result': f'{os.getpid()}:{val}', 'is_error': False, 'session_id': 's-1'}), flush=True)\n"
+    )
+    fake.chmod(0o700)
+    chat_dir = str(tmp_path / "chat")
+    os.makedirs(chat_dir, exist_ok=True)
+    cmd = [str(fake), "-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages"]
+    base_env = {k: v for k, v in os.environ.items() if k != "TEST_LEAK_VAR"}
+    try:
+        # Turn 1 with TEST_LEAK_VAR=leaked
+        p1 = warm_pool.start_warm_turn(chat_dir, str(SCRIPTS / "chat.py"), "claude", cmd, "t1", env=base_env | {"TEST_LEAK_VAR": "leaked"})
+        assert p1 is not None
+        r1 = next(x["result"] for x in (json.loads(line) for line in p1.stdout) if x.get("type") == "result")
+        p1.close()
+        pid1, val1 = r1.split(":", 1)
+        assert val1 == "leaked"
+
+        # Turn 2 with sid=None (fresh session) and TEST_LEAK_VAR removed -> MUST spawn a fresh child without TEST_LEAK_VAR!
+        p2 = warm_pool.start_warm_turn(chat_dir, str(SCRIPTS / "chat.py"), "claude", cmd, "t2", sid=None, env=base_env)
+        assert p2 is not None
+        r2 = next(x["result"] for x in (json.loads(line) for line in p2.stdout) if x.get("type") == "result")
+        p2.close()
+        pid2, val2 = r2.split(":", 1)
+        assert pid2 != pid1
+        assert val2 == "unset"
+
+        # Turn 3 blocks; calling warm_pool.reset() mid-turn must interrupt it immediately with _warm_eof rc=-15.
+        p3 = warm_pool.start_warm_turn(chat_dir, str(SCRIPTS / "chat.py"), "claude", cmd, "block", sid=None, env=base_env)
+        assert p3 is not None
+        first_line = json.loads(p3.stdout.readline())
+        assert first_line.get("session_id") == "s-blk"
+        t0 = time.monotonic()
+        warm_pool.reset(chat_dir)
+        assert time.monotonic() - t0 < 1.5
+        rest = [json.loads(line) for line in p3.stdout]
+        p3.close()
+        assert any(x.get("_warm_eof") and x.get("rc") == -15 for x in rest)
+    finally:
+        warm_pool.reset(chat_dir)
+
+
+def test_chat_run_warm_mid_turn_crash_reports_error(gl_home, tmp_path, monkeypatch):
+    import chat
+    from chat_norm import Norm
+
+    monkeypatch.setenv("GREENLIGHT_WARM_CHIEF", "1")
+    chat_dir = str(tmp_path / "chat")
+    os.makedirs(chat_dir, exist_ok=True)
+    monkeypatch.setattr(chat, "DIR", chat_dir)
+    monkeypatch.setattr(chat, "SCOPE_DIR", None)
+    monkeypatch.setattr(chat, "SCOPE_EXPECTED", None)
+    monkeypatch.setattr(chat, "SCOPE_TURN_TOKEN", None)
+    fake = tmp_path / "crash-claude"
+    fake.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys\n"
+        "sys.stdin.readline()\n"
+        "print(json.dumps({'type': 'stream_event', 'event': {'type': 'content_block_delta', 'delta': {'type': 'text_delta', 'text': 'partial'}}}), flush=True)\n"
+        "print('fatal boom', file=sys.stderr, flush=True)\n"
+        "sys.exit(2)\n"
+    )
+    fake.chmod(0o700)
+    emitted: list[dict] = []
+    monkeypatch.setattr(chat, "emit", lambda **kw: emitted.append(kw))
+    cmd = [str(fake), "-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages"]
+    try:
+        res = chat._run_warm(cmd, "claude", "hi", Norm())
+        assert res is not None
+        _sid, err = res
+        assert err is not None and "fatal boom" in err
+        assert not any(e.get("e") == "done" and e.get("ok") is True for e in emitted)
+    finally:
+        warm_pool.reset(chat_dir)
+
+
+def test_chat_scope_sig_invalidates_on_control_file_change(tmp_path, monkeypatch):
+    import chat
+
+    chat_dir = str(tmp_path / "chat")
+    os.makedirs(chat_dir, exist_ok=True)
+    monkeypatch.setattr(chat, "DIR", chat_dir)
+    s0 = chat._scope_sig()
+    (tmp_path / "chat" / chat.ACTIVE_TURN).write_text('{"cancelled":false}')
+    s1 = chat._scope_sig()
+    assert s1 != s0
+    (tmp_path / "chat" / chat.ACTIVE_TURN).write_text('{"cancelled":true}')
+    s2 = chat._scope_sig()
+    assert s2 != s1
+
+
 def test_process_start_live_and_missing():
     b1 = gl_proc.process_start(os.getpid())
     b2 = gl_proc.process_start(os.getpid())

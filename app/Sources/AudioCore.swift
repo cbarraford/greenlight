@@ -59,10 +59,11 @@ func wav(_ pcm: Data, rate: UInt32) -> Data {
 }
 
 /// A buffer's loudness, 0…1 (−50 dB…−5 dB), for the waveforms.
-func level(_ b: AVAudioPCMBuffer) -> Float {
+func level(_ b: AVAudioPCMBuffer, channel: Int = 0) -> Float {
     guard let ch = b.floatChannelData, b.frameLength > 0 else { return 0 }
+    let idx = max(0, min(channel, Int(b.format.channelCount) - 1))
     var sum: Float = 0
-    for i in 0..<Int(b.frameLength) { sum += ch[0][i] * ch[0][i] }
+    for i in 0..<Int(b.frameLength) { sum += ch[idx][i] * ch[idx][i] }
     return max(0, min(1, (20 * log10(max(sqrt(sum / Float(b.frameLength)), 1e-6)) + 50) / 45))
 }
 

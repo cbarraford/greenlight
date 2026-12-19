@@ -191,11 +191,11 @@ def _takes_flag(b, flag):
     if key and isinstance(caps.get(key), bool):
         return caps[key]
     try:
-        out = subprocess.run([b, "--help"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15, check=False).stdout
+        res = subprocess.run([b, "--help"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15, check=False)
     except (OSError, subprocess.SubprocessError):
         return False
-    supported = flag in out
-    if key:
+    supported = flag in (res.stdout or "")
+    if key and (res.returncode == 0 or supported):
         caps[key] = supported
         if len(caps) > 64:
             caps = dict(list(caps.items())[-32:])

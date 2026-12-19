@@ -98,7 +98,7 @@ final class Voice: NSObject, ObservableObject {
     var echoCancel: Bool { ud.object(forKey: "voiceEcho") as? Bool ?? true }
     var echoOn = true  // echoCancel as this voice mode started: a restart (a headset in or out) mustn't change it under a running unit
     var mutes = 0  // each mute bumps it: a hand-off scheduled before one is dropped
-    var said = 0, lastSpoken = "", lastHeard = "", lines = [String](), gen = 0, synthConv: AVAudioConverter?, voiceConv: AVAudioConverter?
+    var said = 0, lastSpoken = "", lastHeard = "", lines = [String](), gen = 0, synthConv: AVAudioConverter?
     var drawSeq = 0, chiefDrew = false, shown = false
     /// The instant card (or one you picked) is up this turn: a gist alone doesn't replace it, only Chief's own detail (#208).
     var instantUp = false
@@ -116,7 +116,7 @@ final class Voice: NSObject, ObservableObject {
     var isLive = false, liveUp = false
     var delegation: String?  // the latest hand-off: GPT-Live reads Chief's lines under it (Gemini Live reads under each turn's own call)
     var liveDrop = false  // you said stop: what it was still saying isn't played
-    var quietFor = 0.0, newCaption = true, liveOut: AVAudioConverter?, toldLive = Set<String>()
+    var quietFor = 0.0, newCaption = true, toldLive = Set<String>()
     var liveBuf = [String](), awaiting: String?, liveSaid = "", liveSeq = 0  // liveBuf: GPT-Live's lines not yet handed over; awaiting (both voices): the cue of the last batch it hasn't begun
     var awaitCall: String?  // the call that batch went under
     // Gemini Live: each hand-off is a call that stays open until something answers it.
@@ -537,7 +537,7 @@ final class Voice: NSObject, ObservableObject {
         hush(); clearStatus(); endStream(); instantUp = false  // a send still on its way doesn't land on the next voice mode's stage
         voiceFxState = ""; voiceFxEnergy = -1
         if stageWebLoaded && stageNav?.ready == true { stageWeb.callJS("stage.voice", ["off", 0]) }
-        live.close(); liveUp = false; delegation = nil; liveOut = nil; forgetCalls()
+        live.close(); liveUp = false; delegation = nil; forgetCalls()
         endTurn?.cancel()
         task?.cancel(); task = nil
         audioTap.reset()

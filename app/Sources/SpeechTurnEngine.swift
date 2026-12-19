@@ -299,8 +299,9 @@ extension Voice {
         let api = live.api
         guard let key else { return liveFailed("needs the \(api.keyName) key: Settings → Chat & voice → \(api.keyName) key, or export \(api.env.name) and relaunch") }
         wait("Connecting", "Starting a \(api.name) session…")
-        live.audioFormat = speechFormat
-        live.onAudio = { [weak self] n, aud, buf in self?.liveAudioReady(byteCount: n, isAudible: aud, buf: buf) }
+        live.configureAudio(format: speechFormat) { [weak self] n, aud, buf in
+            self?.liveAudioReady(byteCount: n, isAudible: aud, buf: buf)
+        }
         live.open(key) { [weak self] e in self?.onLive(e) }
     }
 

@@ -1472,7 +1472,23 @@ def _scope_sig() -> tuple[Any, ...]:
     return (DIR, SCOPE_DIR, SCOPE_EXPECTED, SCOPE_TURN_TOKEN, _st(RESETTING), _st(ACTIVE_TURN), _st(GENERATION))
 
 
-def _stream_run_stdout(p, engine, norm, check, guard, defer_done, kill_child):
+def _apply_warm_sentinel(p, d, stderr_buf):
+    """Consume warm-pool EOF/error frames; returns True when the stream should stop."""
+    if d.get("_warm_eof"):
+        rc = d.get("rc")
+        p.returncode = int(rc) if isinstance(rc, int) else 1
+        if stderr_buf is not None and d.get("stderr"):
+            stderr_buf.append(str(d["stderr"]))
+        return True
+    if d.get("_warm_err"):
+        p.returncode = 1
+        if stderr_buf is not None:
+            stderr_buf.append(str(d["_warm_err"]))
+        return True
+    return False
+
+
+def _stream_run_stdout(p, engine, norm, check, guard, defer_done, kill_child, stderr_buf=None):
     sid, private = None, set[str]()
     state = {"done": False, "failed_done": None}
     for sid_, _ in norm.running:  # a rerun is a new process: steps the last one left open ended with it
@@ -1489,17 +1505,20 @@ def _stream_run_stdout(p, engine, norm, check, guard, defer_done, kill_child):
         if sig != last_sig:
             with scope_lock():
                 stale = not scope_current_unlocked()
+                if not stale:
+                    last_sig = _scope_sig()
             if stale:
                 kill_child()
                 p.wait()
                 return sid, state, "Stopped"
-            last_sig = _scope_sig()
         try:
             d = json.loads(line)
         except ValueError:
             continue
         if not isinstance(d, dict):
             continue
+        if _apply_warm_sentinel(p, d, stderr_buf):
+            break
         sid = _extract_sid(d, sid)
         raw = _image_events(norm, engine, d, unread, check=check) if norm.images else getattr(norm, engine)(d)
         _mask_attachment_events(raw, hiding, needles, private)
@@ -1628,21 +1647,35 @@ def _run_warm(cmd, engine, text, norm, *, check=False, guard=None, defer_done=Fa
         return None
     TURN.setdefault("spawned", time.monotonic())
     stderr_buf: list[str] = []
+    done_ev = threading.Event()
 
     def _kill_warm():
         wp.close()
         _cc_warm.reset(DIR)
 
+    def _watch_warm_scope():
+        while not done_ev.is_set():
+            with scope_lock():
+                stale = not scope_current_unlocked()
+            if stale:
+                _kill_warm()
+                return
+            done_ev.wait(0.1)
+
     old_handlers = _install_run_signals(_kill_warm)
+    threading.Thread(target=_watch_warm_scope, daemon=True).start()
     try:
-        sid, state, early = _stream_run_stdout(wp, engine, norm, check, guard, defer_done, _kill_warm)
+        sid, state, early = _stream_run_stdout(wp, engine, norm, check, guard, defer_done, _kill_warm, stderr_buf=stderr_buf)
         if early:
             return sid, early
-        if not state["done"] and not norm.text and not norm.steps:
+        if not state["done"] and not norm.text and not norm.chars and not norm.running and not norm.cmds:
             _cc_warm.reset(DIR)
             return None  # warm child failed before output: fall back cleanly to cold Popen
+        if wp.returncode is None:
+            wp.returncode = 0 if state["done"] else 1
         return _finalize_run(wp, sid, state, engine, norm, defer_done, stderr_buf)
     finally:
+        done_ev.set()
         for sig, prev_h in old_handlers.items():
             with contextlib.suppress(ValueError, OSError):
                 signal.signal(sig, prev_h)
@@ -2204,7 +2237,7 @@ def _save_reply_question_unlocked(question, request_snapshot, reservation, kind,
         return False
     try:
         import dash
-        fresh = dash.board(with_ids=True, quick=True)
+        fresh = dash.board(with_ids=True)
         pool, fresh_pool = _allow_identities(request_snapshot[1]), _allow_identities(fresh[1])
         targets, bound = question_targets(question, pool), head_bound(question)
         for name, identity in targets.items():

@@ -528,8 +528,8 @@ def test_google_summary_with_several_groups():
 
 def _routing_reads(entries):
     """usage.json where harness_limits reads it (greenlight.STATE now: another test file may have moved it after usage imported it)."""
-    import harness_limits
-    (harness_limits.greenlight.STATE / "usage.json").write_text(json.dumps({"p": entries}))
+    from _gl import paths as _gl_paths
+    (_gl_paths.state_path("usage.json")).write_text(json.dumps({"p": entries}))
 
 
 def test_agy_summary_group_scope_routes_and_stays_off_the_page(provider_home, monkeypatch):

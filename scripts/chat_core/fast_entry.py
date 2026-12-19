@@ -22,10 +22,10 @@ from _gl import proc as _gl_proc
 
 TURNS = "turns"
 TURN_ID = re.compile(r"[0-9a-f]{32}")
-TURN_GEN = "GREENLIGHT_TURN_GENERATION"
+TURN_GEN = "GREENLIGHT_TURN_GEN"
 TURN_KEEP = 86400
-TURN_GRACE = 5
-GENERATION = "generation"
+TURN_GRACE = 10
+GENERATION = "conversation.gen"
 END = {"e": "end"}
 QUICK = frozenset({"new", "stop", "bg", "bgstop", "allow", "_run", "_check_merge", "_warm"})
 
@@ -81,7 +81,7 @@ def _read_generation(chat_dir: str) -> str:
     os.makedirs(chat_dir, mode=0o700, exist_ok=True)
     with contextlib.suppress(OSError):
         os.chmod(chat_dir, 0o700)
-    lock_path = os.path.join(chat_dir, "scope.lock")
+    lock_path = os.path.join(chat_dir, "conversation.lock")
     fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
@@ -111,6 +111,7 @@ class FileWaiter:
         kevent_fn = getattr(select, "kevent", None)
         vnode = getattr(select, "KQ_FILTER_VNODE", None)
         if kqueue_fn is not None and kevent_fn is not None and vnode is not None:
+            kq: Any = None
             try:
                 kq = kqueue_fn()
                 fflags = (
@@ -128,6 +129,9 @@ class FileWaiter:
                 kq.control([ev], 0, 0)
                 self._kq = kq
             except OSError:
+                if kq is not None:
+                    with contextlib.suppress(OSError):
+                        kq.close()
                 self._kq = None
 
     def wait(self, timeout: float) -> None:

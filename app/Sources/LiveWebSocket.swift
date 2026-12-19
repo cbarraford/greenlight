@@ -253,8 +253,15 @@ final class LiveVoice {
     private var sock: Sock?
     var pending = Data(), on: ((LiveEvent) -> Void)?
     /// Optional off-main-thread PCM decode target: when set, `audible()` + 24 kHz Float32 conversion run on `live.q` before main dispatch.
-    var audioFormat: AVAudioFormat?
-    var onAudio: ((Int, Bool, AVAudioPCMBuffer?) -> Void)?
+    /// Guarded by `genLock` so main-thread configuration and `live.q` reads never race.
+    private var _audioFormat: AVAudioFormat?
+    private var _onAudio: ((Int, Bool, AVAudioPCMBuffer?) -> Void)?
+    func configureAudio(format: AVAudioFormat?, onAudio: ((Int, Bool, AVAudioPCMBuffer?) -> Void)?) {
+        genLock.lock()
+        _audioFormat = format
+        _onAudio = onAudio
+        genLock.unlock()
+    }
     /// Where the socket goes: the API's host over TLS; the selftest's fake server is plain TCP on this Mac.
     var endpoint: (host: String, port: UInt16, tls: Bool)?
     /// The last open's, to resume it (Gemini Live: Google documents connections of about 10 minutes) with the newest handle.
@@ -266,7 +273,7 @@ final class LiveVoice {
     }
 
     func open(_ key: String, voice: String? = nil, preview: Bool = false, _ on: @escaping (LiveEvent) -> Void) {
-        genLock.lock(); hasHandle = false; genLock.unlock()
+        genLock.lock(); liveGen += 1; hasHandle = false; genLock.unlock()
         q.async { self.handle = nil }
         start(key, voice ?? api.voice, preview, nil, on)
     }
@@ -356,16 +363,21 @@ final class LiveVoice {
         for m in s.reader.feed(d) {
             switch m {
             case .text(let p), .binary(let p):
+                guard isCurrent(s.gen) else { return }
                 let es = s.api.events(p)
                 for e in es {
                     if case .resumable(let h) = e {
                         handle = h
-                        genLock.lock(); hasHandle = true; genLock.unlock()
+                        genLock.lock()
+                        if liveGen == s.gen { hasHandle = true }
+                        genLock.unlock()
                     }
                     if e == .started, !s.started { s.started = true; flush(s) }
                 }
                 if !es.isEmpty {
-                    let fmt = self.audioFormat, audioCb = self.onAudio
+                    genLock.lock()
+                    let fmt = self._audioFormat, audioCb = self._onAudio
+                    genLock.unlock()
                     if let fmt, let audioCb, es.contains(where: { if case .audio = $0 { return true }; return false }) {
                         // Decode PCM (audible RMS + Int16->Float32) off the main thread on `live.q`.
                         enum Dispatched { case event(LiveEvent), audio(Int, Bool, AVAudioPCMBuffer?) }

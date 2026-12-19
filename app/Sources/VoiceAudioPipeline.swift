@@ -203,7 +203,7 @@ extension Voice {
             if let lconv {
                 convert(b, lconv, liveClient.fmt).map { liveClient.mic($0, silent: snap.micOff || echoes && snap.voiceOut) }
                 guard !snap.micOff, throttle.shouldEmitYou(now: ProcessInfo.processInfo.systemUptime) else { return }
-                let l = level(b)
+                let l = level(b, channel: Int(ch))
                 DispatchQueue.main.async { [weak self] in
                     guard let self else { return }
                     self.meter.you = Array(self.meter.you.dropFirst()) + [l]

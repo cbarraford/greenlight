@@ -243,6 +243,12 @@ protocol RemoteExecutor {
     @discardableResult
     func stream(_ remote: String, on h: String, stdin: String, mux: Bool, keepStdin: Bool,
                 onLine: @escaping (String) -> Void, onFinish: @escaping (RPCResult) -> Void) -> Process
+
+    /// Streaming variant that notifies `onReplace` if a fast-failing multiplexed slave falls back to a direct process.
+    @discardableResult
+    func stream(_ remote: String, on h: String, stdin: String, mux: Bool, keepStdin: Bool,
+                onReplace: ((Process) -> Void)?, onLine: @escaping (String) -> Void,
+                onFinish: @escaping (RPCResult) -> Void) -> Process
 }
 
 extension RemoteExecutor {
@@ -264,6 +270,13 @@ extension RemoteExecutor {
                 onLine: @escaping (String) -> Void = { _ in }, onFinish: @escaping (RPCResult) -> Void = { _ in }) -> Process {
         stream(remote, on: h, stdin: stdin, mux: mux, keepStdin: keepStdin, onLine: onLine, onFinish: onFinish)
     }
+
+    @discardableResult
+    func stream(_ remote: String, on h: String = host, stdin: String = "", mux: Bool = true, keepStdin: Bool = false,
+                onReplace: ((Process) -> Void)?,
+                onLine: @escaping (String) -> Void = { _ in }, onFinish: @escaping (RPCResult) -> Void = { _ in }) -> Process {
+        stream(remote, on: h, stdin: stdin, mux: mux, keepStdin: keepStdin, onLine: onLine, onFinish: onFinish)
+    }
 }
 
 /// Default production `RemoteExecutor` backed by `remoteArgv`, `sshRpcMux`, and `PipeReader`.
@@ -271,16 +284,24 @@ final class SSHExecutor: RemoteExecutor {
     @discardableResult
     func run(_ remote: String, on h: String, stdin: String, mux: Bool,
              onFinish: @escaping (RPCResult) -> Void) -> Process {
-        exec(remote, on: h, stdin: stdin, mux: mux, keepStdin: false, captureStdout: true, onLine: { _ in }, onFinish: onFinish)
+        exec(remote, on: h, stdin: stdin, mux: mux, keepStdin: false, captureStdout: true, onReplace: nil, onLine: { _ in }, onFinish: onFinish)
     }
 
     @discardableResult
     func stream(_ remote: String, on h: String, stdin: String, mux: Bool, keepStdin: Bool,
                 onLine: @escaping (String) -> Void, onFinish: @escaping (RPCResult) -> Void) -> Process {
-        exec(remote, on: h, stdin: stdin, mux: mux, keepStdin: keepStdin, captureStdout: false, onLine: onLine, onFinish: onFinish)
+        exec(remote, on: h, stdin: stdin, mux: mux, keepStdin: keepStdin, captureStdout: false, onReplace: nil, onLine: onLine, onFinish: onFinish)
+    }
+
+    @discardableResult
+    func stream(_ remote: String, on h: String, stdin: String, mux: Bool, keepStdin: Bool,
+                onReplace: ((Process) -> Void)?, onLine: @escaping (String) -> Void,
+                onFinish: @escaping (RPCResult) -> Void) -> Process {
+        exec(remote, on: h, stdin: stdin, mux: mux, keepStdin: keepStdin, captureStdout: false, onReplace: onReplace, onLine: onLine, onFinish: onFinish)
     }
 
     private func exec(_ remote: String, on h: String, stdin: String, mux: Bool, keepStdin: Bool, captureStdout: Bool,
+                      onReplace: ((Process) -> Void)?,
                       onLine: @escaping (String) -> Void, onFinish: @escaping (RPCResult) -> Void) -> Process {
         if let over = sshOverride {
             var captured = [String]()
@@ -357,7 +378,8 @@ final class SSHExecutor: RemoteExecutor {
                     if rc == 255 && noOutput && !terminatedBySignal && elapsed < 3.0 {
                         // Multiplexed slave failed fast before producing output (stale/wedged master): mark failed & fall back directly once.
                         sshRpcMux?.fail(rpcSlot)
-                        _ = self.exec(remote, on: h, stdin: stdin, mux: false, keepStdin: keepStdin, captureStdout: captureStdout, onLine: onLine, onFinish: onFinish)
+                        let fallback = self.exec(remote, on: h, stdin: stdin, mux: false, keepStdin: keepStdin, captureStdout: captureStdout, onReplace: nil, onLine: onLine, onFinish: onFinish)
+                        onReplace?(fallback)
                         return
                     }
                 }

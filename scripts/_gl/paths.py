@@ -18,11 +18,20 @@ def home() -> Path:
 
 
 def state_path(*parts: str | os.PathLike[str]) -> Path:
-    """Return a path inside the active Greenlight state directory (honors `greenlight.STATE` if already loaded)."""
+    """Return a path inside the active Greenlight state directory.
+
+    Honors explicit monkeypatches to `greenlight.STATE` (when it diverges from the
+    initial import-time value) while still tracking dynamic `$GREENLIGHT_HOME` changes.
+    """
     import sys  # noqa: PLC0415
 
     gl = sys.modules.get("greenlight")
-    base = gl.STATE if gl is not None and isinstance(getattr(gl, "STATE", None), Path) else home()
+    base = home()
+    if gl is not None:
+        gl_state = getattr(gl, "STATE", None)
+        gl_init = getattr(gl, "_STATE_INIT", None)
+        if isinstance(gl_state, Path) and gl_state != gl_init:
+            base = gl_state
     return base.joinpath(*parts) if parts else base
 
 

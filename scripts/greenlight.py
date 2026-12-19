@@ -103,6 +103,7 @@ def __getattr__(name):
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent  # the skill dir: lifecycles/, prompts/, examples/, memory/
 STATE = Path(os.environ.get("GREENLIGHT_HOME") or Path.home() / ".greenlight")
+_STATE_INIT = STATE
 # Only what differs between users. config.json's keys replace these whole (no deep merge).
 DEFAULT_AGENTS = _config_store.DEFAULT_AGENTS
 DEFAULTS = _config_store.DEFAULTS
@@ -123,7 +124,8 @@ def config():
     return {**DEFAULTS, **raw}
 
 
-CONFIG = _config_store.shared_config()
+CONFIG = config()
+_config_store._SHARED_CONFIG = CONFIG
 BOT = CONFIG["review_bot"]
 NOW_MS = time.time() * 1000
 DEAD_RE, LIMIT_RE = ade_common.DEAD_RE, ade_common.LIMIT_RE  # an agent logged out / out of usage, in any harness's words

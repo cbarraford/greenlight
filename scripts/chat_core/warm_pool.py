@@ -7,12 +7,14 @@ bootstrap and `--resume` session reload (~350-450 ms on Claude, ~1.2-4.2 s on Ag
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import hashlib
 import json
 import os
 import select
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -22,7 +24,21 @@ from typing import Any
 
 IDLE_TIMEOUT = 600.0
 CONNECT_TIMEOUT = 1.5
+MAX_REQ_BYTES = 16 << 20
 WARM_ENGINES = frozenset({"claude", "agy"})
+_KEY_SKIP_FLAGS = frozenset({"--resume", "--conversation", "-r", "--system-prompt-snapshot"})
+
+
+def _private_tmp_sock_dir() -> str:
+    uid = os.getuid()
+    d = os.path.join(tempfile.gettempdir(), f"gl-warm-{uid}")
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    st = os.lstat(d)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != uid:
+        raise PermissionError(f"unsafe warm socket dir: {d}")
+    if stat.S_IMODE(st.st_mode) != 0o700:
+        os.chmod(d, 0o700)
+    return d
 
 
 def sock_path(chat_dir: str) -> str:
@@ -31,7 +47,7 @@ def sock_path(chat_dir: str) -> str:
     if len(direct.encode("utf-8")) <= 98:
         return direct
     digest = hashlib.sha256(os.path.realpath(chat_dir).encode("utf-8")).hexdigest()[:16]
-    return os.path.join(tempfile.gettempdir(), f"gl-warm-{digest}.sock")
+    return os.path.join(_private_tmp_sock_dir(), f"{digest}.sock")
 
 
 def enabled() -> bool:
@@ -81,19 +97,34 @@ def format_warm_cmd(engine: str, cmd: list[str], text: str) -> tuple[list[str], 
 
 
 def warm_key(engine: str, cmd: list[str], env_subset: dict[str, str]) -> str:
-    """Stable key ignoring `--resume`/`--conversation` so turn 2 matches the warm child."""
+    """Stable key ignoring resume/snapshot flags so turn 2 matches the warm child."""
     filtered: list[str] = []
     skip = False
     for tok in cmd:
         if skip:
             skip = False
             continue
-        if tok in ("--resume", "--conversation", "-r"):
+        if tok in _KEY_SKIP_FLAGS:
             skip = True
             continue
         filtered.append(tok)
     blob = json.dumps([engine, filtered, sorted(env_subset.items())], sort_keys=True)
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+def _read_req(conn: socket.socket, limit: int = MAX_REQ_BYTES) -> tuple[dict[str, Any] | None, bool]:
+    """Read one NDJSON request line from `conn`. Returns `(req_or_None, too_large)`."""
+    raw = b""
+    while b"\n" not in raw and len(raw) < limit:
+        chunk = conn.recv(65536)
+        if not chunk:
+            break
+        raw += chunk
+    if b"\n" not in raw and len(raw) >= limit:
+        return None, True
+    line = raw.split(b"\n", 1)[0]
+    req = json.loads(line.decode("utf-8"))
+    return (req if isinstance(req, dict) else None), False
 
 
 class _WarmWorker:
@@ -106,10 +137,11 @@ class _WarmWorker:
         self.engine: str = ""
         self.sid: str | None = None
         self.stderr_tail: list[str] = []
+        self._stderr_thread: threading.Thread | None = None
 
     def kill_child(self) -> None:
-        p = self.proc
-        self.proc, self.key, self.engine, self.sid, self.stderr_tail = None, "", "", None, []
+        p, t = self.proc, self._stderr_thread
+        self.proc, self.key, self.engine, self.sid, self.stderr_tail, self._stderr_thread = None, "", "", None, [], None
         if p is None:
             return
         with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
@@ -119,6 +151,10 @@ class _WarmWorker:
         if p.poll() is None:
             with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
                 os.killpg(p.pid, signal.SIGKILL)
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                p.wait(timeout=0.5)
+        if t is not None:
+            t.join(timeout=0.3)
         for s in (p.stdin, p.stdout, p.stderr):
             with contextlib.suppress(OSError, ValueError):
                 if s:
@@ -145,7 +181,9 @@ class _WarmWorker:
             and self.proc.poll() is None
             and self.key == key
             and self.engine == engine
-            and (not want_sid or want_sid == self.sid)
+            and isinstance(want_sid, str)
+            and bool(want_sid)
+            and want_sid == self.sid
         )
         if reusable:
             return True
@@ -153,10 +191,11 @@ class _WarmWorker:
         cmd = req.get("cmd")
         if not isinstance(cmd, list) or not cmd:
             return False
-        env = dict(os.environ)
         extra_env = req.get("env")
-        if isinstance(extra_env, dict):
-            env.update({str(k): str(v) for k, v in extra_env.items()})
+        if isinstance(extra_env, dict) and extra_env:
+            env = {str(k): str(v) for k, v in extra_env.items()}
+        else:
+            env = dict(os.environ)
         try:
             p = subprocess.Popen(
                 cmd,
@@ -172,11 +211,63 @@ class _WarmWorker:
         except OSError:
             return False
         buf: list[str] = []
-        threading.Thread(target=self._drain_stderr, args=(p, buf), daemon=True).start()
-        self.proc, self.key, self.engine, self.sid, self.stderr_tail = p, key, engine, want_sid, buf
+        t = threading.Thread(target=self._drain_stderr, args=(p, buf), daemon=True)
+        t.start()
+        self.proc, self.key, self.engine, self.sid, self.stderr_tail, self._stderr_thread = (
+            p, key, engine, want_sid if isinstance(want_sid, str) else None, buf, t,
+        )
         return True
 
-    def handle_turn(self, conn: socket.socket, req: dict[str, Any]) -> None:
+    def _handle_control_mid_turn(self, srv: socket.socket) -> bool:
+        """Service a reset/busy control connection while a turn is active; True means abort turn."""
+        try:
+            ctrl, _ = srv.accept()
+        except OSError:
+            return False
+        with ctrl:
+            ctrl.settimeout(0.2)
+            try:
+                req, _ = _read_req(ctrl, limit=65536)
+            except (OSError, ValueError):
+                return False
+            if not req:
+                return False
+            op = req.get("op")
+            if op == "reset":
+                self.kill_child()
+                with contextlib.suppress(OSError):
+                    ctrl.sendall(b'{"ok":true}\n')
+                return True
+            if op == "turn":
+                with contextlib.suppress(OSError):
+                    ctrl.sendall(b'{"_warm_err":"busy"}\n')
+        return False
+
+    def _forward_line(self, conn: socket.socket, line: bytes) -> bool:
+        conn.sendall(line)
+        try:
+            obj = json.loads(line.decode("utf-8", "replace"))
+        except ValueError:
+            return False
+        if isinstance(obj, dict):
+            if new_sid := _extract_sid(self.engine, obj):
+                self.sid = new_sid
+            if _is_turn_done(self.engine, obj):
+                return True
+        return False
+
+    def _finish_eof(self, conn: socket.socket, p: subprocess.Popen[str]) -> None:
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            p.wait(timeout=2.0)
+        if self._stderr_thread is not None:
+            self._stderr_thread.join(timeout=0.5)
+        rc = p.returncode if p.returncode is not None else 1
+        err_text = "".join(self.stderr_tail).strip()
+        self.kill_child()
+        with contextlib.suppress(OSError):
+            conn.sendall((json.dumps({"_warm_eof": True, "rc": rc, "stderr": err_text}) + "\n").encode("utf-8"))
+
+    def handle_turn(self, conn: socket.socket, req: dict[str, Any], srv: socket.socket | None = None) -> None:
         if not self._ensure_child(req):
             conn.sendall(b'{"_warm_err":"spawn_failed"}\n')
             return
@@ -190,31 +281,52 @@ class _WarmWorker:
             self.kill_child()
             conn.sendall(b'{"_warm_err":"stdin_closed"}\n')
             return
+        stdout_fd = p.stdout.fileno()
+        watch: list[Any] = [stdout_fd, conn] + ([srv] if srv is not None else [])
+        pending = b""
         try:
-            for line in p.stdout:
-                conn.sendall(line.encode("utf-8", "replace"))
-                try:
-                    obj = json.loads(line)
-                except ValueError:
+            while True:
+                ready, _, _ = select.select(watch, [], [], 1.0)
+                if srv is not None and srv in ready and self._handle_control_mid_turn(srv):
+                    with contextlib.suppress(OSError):
+                        conn.sendall(b'{"_warm_eof":true,"rc":-15,"stderr":""}\n')
+                    return
+                if conn in ready and not conn.recv(1, socket.MSG_PEEK):
+                    self.kill_child()
+                    return
+                if stdout_fd not in ready:
                     continue
-                if isinstance(obj, dict):
-                    if new_sid := _extract_sid(self.engine, obj):
-                        self.sid = new_sid
-                    if _is_turn_done(self.engine, obj):
+                chunk = os.read(stdout_fd, 65536)
+                if not chunk:
+                    if pending and self._forward_line(conn, pending + b"\n"):
+                        return
+                    self._finish_eof(conn, p)
+                    return
+                pending += chunk
+                while b"\n" in pending:
+                    line, pending = pending.split(b"\n", 1)
+                    if self._forward_line(conn, line + b"\n"):
                         return
         except OSError:
             self.kill_child()
-            return
-        # Child hit EOF before emitting a terminal result event.
-        err_text = "".join(self.stderr_tail).strip()
-        rc = p.poll()
-        self.kill_child()
-        with contextlib.suppress(OSError):
-            conn.sendall((json.dumps({"_warm_eof": True, "rc": rc, "stderr": err_text}) + "\n").encode("utf-8"))
+
+
+def _acquire_daemon_lock(chat_dir: str) -> int | None:
+    os.makedirs(chat_dir, mode=0o700, exist_ok=True)
+    fd = os.open(os.path.join(chat_dir, ".warm.lock"), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return fd
+    except OSError:
+        os.close(fd)
+        return None
 
 
 def serve_forever(chat_dir: str) -> int:
     """Run the warm worker Unix-socket server until idle timeout or SIGTERM."""
+    lock_fd = _acquire_daemon_lock(chat_dir)
+    if lock_fd is None:
+        return 0  # another live warm daemon already owns this chat_dir
     sp = sock_path(chat_dir)
     with contextlib.suppress(OSError):
         os.unlink(sp)
@@ -246,28 +358,28 @@ def serve_forever(chat_dir: str) -> int:
             except OSError:
                 continue
             with conn:
-                _handle_conn(conn, worker)
+                _handle_conn(conn, worker, srv)
     finally:
         worker.kill_child()
         srv.close()
         with contextlib.suppress(OSError):
             os.unlink(sp)
+        with contextlib.suppress(OSError):
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        os.close(lock_fd)
     return 0
 
 
-def _handle_conn(conn: socket.socket, worker: _WarmWorker) -> None:
+def _handle_conn(conn: socket.socket, worker: _WarmWorker, srv: socket.socket | None = None) -> None:
     try:
-        raw = b""
-        while b"\n" not in raw and len(raw) < 4 << 20:
-            chunk = conn.recv(65536)
-            if not chunk:
-                break
-            raw += chunk
-        line = raw.split(b"\n", 1)[0]
-        req = json.loads(line.decode("utf-8"))
+        req, too_large = _read_req(conn)
     except (OSError, ValueError):
         return
-    if not isinstance(req, dict):
+    if too_large:
+        with contextlib.suppress(OSError):
+            conn.sendall(b'{"_warm_err":"request_too_large"}\n')
+        return
+    if not req:
         return
     if req.get("op") == "reset":
         worker.kill_child()
@@ -275,12 +387,16 @@ def _handle_conn(conn: socket.socket, worker: _WarmWorker) -> None:
             conn.sendall(b'{"ok":true}\n')
         return
     if req.get("op") == "turn":
-        worker.handle_turn(conn, req)
+        worker.handle_turn(conn, req, srv)
 
 
 def _connect(chat_dir: str, timeout: float = 0.2) -> socket.socket | None:
-    sp = sock_path(chat_dir)
-    if not os.path.exists(sp):
+    try:
+        sp = sock_path(chat_dir)
+        st = os.lstat(sp)
+    except (OSError, PermissionError):
+        return None
+    if not stat.S_ISSOCK(st.st_mode) or st.st_uid != os.getuid():
         return None
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     s.settimeout(timeout)
@@ -317,7 +433,7 @@ def ensure_worker(chat_dir: str, chat_script: str) -> socket.socket | None:
 
 def reset(chat_dir: str) -> None:
     """Kill any warm child held for `chat_dir` (called on `chat.py stop` and `chat.py new`)."""
-    s = _connect(chat_dir, timeout=0.2)
+    s = _connect(chat_dir, timeout=0.5)
     if s is None:
         return
     with s, contextlib.suppress(OSError):
@@ -334,13 +450,13 @@ class WarmStreamProc:
         self.stdin = None
         self.stderr = None
         self.pid = os.getpid()
-        self.returncode: int | None = 0
+        self.returncode: int | None = None
 
     def poll(self) -> int | None:
         return self.returncode
 
     def wait(self, timeout: float | None = None) -> int:
-        return 0 if self.returncode is None else self.returncode
+        return 1 if self.returncode is None else self.returncode
 
     def close(self) -> None:
         with contextlib.suppress(OSError):
@@ -366,7 +482,7 @@ def start_warm_turn(
     if s is None:
         return None
     wcmd, payload = format_warm_cmd(engine, cmd, text)
-    env_sub = dict(env or {})
+    env_sub = dict(env) if env is not None else dict(os.environ)
     req = {
         "op": "turn",
         "engine": engine,

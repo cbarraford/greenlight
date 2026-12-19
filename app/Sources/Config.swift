@@ -204,47 +204,69 @@ func posixLoginShell() -> String {
 }
 
 private let loginEnvLock = NSLock()
-nonisolated(unsafe) private var loginEnvLoaded = false
+nonisolated(unsafe) private var loginEnvStarted = false
 nonisolated(unsafe) private var loginEnvValue: [String: String]?
+private let loginEnvSentinel = "__GL_ENV_START__"
 
-/// Capture the user's login shell environment once so local RPCs can run under fast `/bin/sh -c`
-/// (~13 ms) instead of spawning a full login shell `zsh -lc` (~155 ms) on every Chief turn.
+/// Parse NUL-delimited `/usr/bin/env -0` output preceded by `loginEnvSentinel`, ignoring any
+/// stdout banners printed by shell startup files before the sentinel.
+func parseLoginEnvOutput(_ data: Data) -> [String: String]? {
+    let chunks = data.split(separator: 0, omittingEmptySubsequences: false)
+    var started = false
+    var env = [String: String]()
+    for chunk in chunks {
+        let s = String(decoding: chunk, as: UTF8.self)
+        if !started {
+            if s.hasSuffix(loginEnvSentinel) { started = true }
+            continue
+        }
+        if let eq = s.firstIndex(of: "=") {
+            let k = String(s[..<eq])
+            if !k.isEmpty { env[k] = String(s[s.index(after: eq)...]) }
+        }
+    }
+    return env.isEmpty ? nil : env
+}
+
+/// Asynchronously warm the user's login shell environment in the background (bounded timeout,
+/// stdin closed) so local RPCs can run under `/bin/sh -c` without ever blocking the main thread.
+func warmLoginEnv() {
+    if uitest || selftest { return }
+    loginEnvLock.lock()
+    if loginEnvStarted { loginEnvLock.unlock(); return }
+    loginEnvStarted = true
+    loginEnvLock.unlock()
+    DispatchQueue.global(qos: .userInitiated).async {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: posixLoginShell())
+        p.arguments = ["-lc", "printf '\(loginEnvSentinel)\\0' && /usr/bin/env -0"]
+        p.standardInput = FileHandle.nullDevice
+        let out = Pipe()
+        p.standardOutput = out
+        p.standardError = FileHandle.nullDevice
+        guard (try? p.run()) != nil else { return }
+        let killItem = DispatchWorkItem { if p.isRunning { p.terminate() } }
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 3.0, execute: killItem)
+        let data = out.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        killItem.cancel()
+        if p.terminationStatus == 0, let env = parseLoginEnvOutput(data) {
+            loginEnvLock.lock()
+            loginEnvValue = env
+            loginEnvLock.unlock()
+        }
+    }
+}
+
+/// Return the cached login shell environment non-blockingly (triggering a background warm on first call).
 func cachedLoginEnv() -> [String: String]? {
     if uitest || selftest { return nil }
     loginEnvLock.lock()
-    if loginEnvLoaded {
-        let cached = loginEnvValue
-        loginEnvLock.unlock()
-        return cached
-    }
+    let cached = loginEnvValue
+    let started = loginEnvStarted
     loginEnvLock.unlock()
-    let p = Process()
-    p.executableURL = URL(fileURLWithPath: posixLoginShell())
-    p.arguments = ["-lc", "/usr/bin/env -0"]
-    let out = Pipe()
-    p.standardOutput = out
-    p.standardError = FileHandle.nullDevice
-    var parsed: [String: String]? = nil
-    if (try? p.run()) != nil {
-        let data = out.fileHandleForReading.readDataToEndOfFile()
-        p.waitUntilExit()
-        if p.terminationStatus == 0 && !data.isEmpty {
-            var env = [String: String]()
-            for chunk in data.split(separator: 0) {
-                let s = String(decoding: chunk, as: UTF8.self)
-                if let eq = s.firstIndex(of: "=") {
-                    let k = String(s[..<eq])
-                    if !k.isEmpty { env[k] = String(s[s.index(after: eq)...]) }
-                }
-            }
-            if !env.isEmpty { parsed = env }
-        }
-    }
-    loginEnvLock.lock()
-    if !loginEnvLoaded { loginEnvValue = parsed; loginEnvLoaded = true }
-    let res = loginEnvValue
-    loginEnvLock.unlock()
-    return res
+    if !started { warmLoginEnv() }
+    return cached
 }
 
 func remoteArgv(_ remote: String, on host: String = host, muxSocket: String? = nil) -> (String, [String]) {
