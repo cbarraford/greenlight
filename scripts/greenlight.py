@@ -4149,10 +4149,7 @@ def _close_stale_with_predicates(rows, open_pings, by_key, scan_started, scanned
     """Evaluate `valid_while` predicates on open keyed and keyless records, plus `@drift:`/`@rereview:`/`@watchdog:`."""
     pv = _mod("ping_validity")
     all_open = [r for r in _mod("decisions").load() if _mod("decisions").is_open(r)]
-    reopened_keys = {
-        str(r["key"]) for r in all_open
-        if (r.get("user_reopened") or r.get("reopened_ts")) and r.get("key")
-    }
+    reopened_keys = {str(r["key"]) for r in all_open if r.get("user_reopened") and r.get("key")}
     by_rec_key = {str(r["key"]): r for r in all_open if r.get("key")}
     for key in list(open_pings):
         if key in reopened_keys or key.startswith(("@stuck:", "@trust:", "@undo:")):
@@ -4189,7 +4186,7 @@ def close_stale(rows, *, scan_started=None, scanned_ids=None):
         undo_ws, stuck_ws, stuck_ids, group_ws, asked, stuck_recs = _load_stale_ping_context(open_pings, ws_prefixes)
         reopened_keys = {
             str(r["key"]) for r in _mod("decisions").load()
-            if _mod("decisions").is_open(r) and (r.get("user_reopened") or r.get("reopened_ts")) and r.get("key")
+            if _mod("decisions").is_open(r) and r.get("user_reopened") and r.get("key")
         }
         for key in open_pings:
             if key in reopened_keys:

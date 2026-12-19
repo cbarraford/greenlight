@@ -378,7 +378,7 @@ def test_reconcile_workspace_fast_safety_and_microtick_integration(isolated_home
     fast_evs = [e for e in _diag_events(d) if e.get("kind") == "ping_clear" and e.get("via") == "fast"]
     assert any(e.get("ping_kind") == "custom" and e.get("reason") == "head_moved" for e in fast_evs)
 
-    # Duplicate open records sharing the same key are resolved at most once
+    # Duplicate open records sharing the same key are resolved at most once without mutating caller's open_pings
     dup_key = f"@watchdog:{wid}"
     greenlight.pinged({dup_key: 1000})
     open_pings = greenlight.pinged()
@@ -387,6 +387,7 @@ def test_reconcile_workspace_fast_safety_and_microtick_integration(isolated_home
         {"id": "dup2", "via": "ping", "key": dup_key, "kind": "agent-stalled", "worktree_id": wid, "answer": None, "closed": None},
     ]
     assert ping_validity.reconcile_workspace_fast(str(repo), working=True, open_recs=dup_recs, open_pings=open_pings) == 1
+    assert dup_key in open_pings
 
     # OSError during Path.resolve() skips the record rather than falling through to clear an unrelated workspace
     other_ws = d / "ws-unrelated"
@@ -753,9 +754,9 @@ def test_reopen_invariants_and_cli(isolated_home: Path, make_home) -> None:
     bad = run_cli("{not-json")
     assert bad["ok"] is False and "JSONDecodeError" in bad["why"]
 
-    # decisions.reopen() never wildcard-matches when decision_id is None and text is empty
-    assert decisions.reopen("", key=None, ping=True, decision_id=None) is None
-    assert decisions.reopen("   ", key=None, ping=False, decision_id=None) is None
+    # reopen_record() never wildcard-matches empty/whitespace inputs
+    assert decisions.reopen_record(None, key="", text="")["ok"] is False
+    assert decisions.reopen_record(None, key="   ", text="   ")["ok"] is False
 
 
 def test_resolve_keyless_and_match_ping_guards(isolated_home: Path) -> None:

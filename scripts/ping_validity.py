@@ -194,7 +194,7 @@ def evaluate(
     Fails open when `scan_started` predates the ping (or its reopen), when the workspace was not part of
     a partial scan (`scanned_ids`), when the user explicitly reopened the ping, or on uncertain row facts.
     """
-    if not isinstance(pred, dict) or not pred or rec.get("user_reopened") or rec.get("reopened_ts"):
+    if not isinstance(pred, dict) or not pred or rec.get("user_reopened"):
         return "", ""
     if scan_predates_ping(rec, scan_started):
         return "", ""
@@ -231,7 +231,7 @@ def evaluate_prefix_row(
     """Fallback staleness check for `@drift:`, `@rereview:`, and `@watchdog:` pings."""
     if not row or row_uncertain(row):
         return "", ""
-    if isinstance(rec, dict) and (rec.get("user_reopened") or rec.get("reopened_ts")):
+    if isinstance(rec, dict) and rec.get("user_reopened"):
         return "", ""
     if scanned_ids is not None and str(row.get("id") or "") not in scanned_ids:
         return "", ""
@@ -266,7 +266,7 @@ def resolve_keyless_record(
     with decisions.book() as recs:
         for r in recs:
             if (r.get("id") == rec_id and r.get("via") == "ping" and decisions.is_open(r)
-                    and not r.get("user_reopened") and not r.get("reopened_ts") and not r.get("key")):
+                    and not r.get("user_reopened") and not r.get("key")):
                 r["closed"] = f"resolved: {why}"
                 r["closed_ts"] = int(time.time())
                 greenlight.outbox({"resolve_record": rec_id, "reason": why})
@@ -320,7 +320,7 @@ def local_head_sha(path: str) -> str:
 
 
 def _fast_reason_for_rec(rec: dict[str, Any], *, head: str, working: bool) -> tuple[str, str]:
-    if rec.get("user_reopened") or rec.get("reopened_ts"):
+    if rec.get("user_reopened"):
         return "", ""
     key = str(rec.get("key") or "")
     raw_pred = rec.get("valid_while")
@@ -382,15 +382,16 @@ def reconcile_workspace_fast(
     need_head = any(isinstance(p := r.get("valid_while"), dict) and p.get("local_head_sha") for r, _ in matched)
     head = local_head_sha(norm) if need_head else ""
     pings = open_pings if open_pings is not None else greenlight.pinged()
+    resolved_keys: set[str] = set()
     closed = 0
     for rec, ws_ref in matched:
         why, token = _fast_reason_for_rec(rec, head=head, working=working)
         if not why:
             continue
         key = rec.get("key")
-        if key and key in pings:
-            pings.pop(key, None)
+        if key and key in pings and key not in resolved_keys:
             greenlight.resolve(key, why)
+            resolved_keys.add(str(key))
             diag.event("ping_clear", ping_kind=ping_kind_token(rec.get("kind")), via="fast", reason=token, ws_h=diag.h(ws_ref))
             closed += 1
         elif not key and rec.get("id"):

@@ -1271,6 +1271,17 @@ final class Core: ObservableObject {
               let oldAnswer = questions[i].answer,
               oldAnswer.hasPrefix("(resolved:") else { return }
         let target = questions[i]
+        func applyLocalReopen(on core: Core) {
+            guard let idx = core.questions.firstIndex(where: { $0.id == target.id && $0.answer == oldAnswer }) else { return }
+            var reopened = core.questions[idx]
+            reopened.answer = nil
+            reopened.deferredToRound = true
+            reopened.bannerReason = nil
+            reopened.bannerShortReason = nil
+            core.questions[idx] = reopened
+            core.inboxPick = reopened.id
+        }
+        guard !selftest || sshOverride != nil else { applyLocalReopen(on: self); return }
         guard reopeningIDs.insert(target.id).inserted else { return }
         let h = hostNorm(askedOn(target))
         let payload: [String: Any] = [
@@ -1290,15 +1301,7 @@ final class Core: ObservableObject {
             self.reopeningIDs.remove(target.id)
             let r = out.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
             if rc == 0 && (r["ok"] as? Bool) == true {
-                if let idx = self.questions.firstIndex(where: { $0.id == target.id && $0.answer == oldAnswer }) {
-                    var reopened = self.questions[idx]
-                    reopened.answer = nil
-                    reopened.deferredToRound = true
-                    reopened.bannerReason = nil
-                    reopened.bannerShortReason = nil
-                    self.questions[idx] = reopened
-                    self.inboxPick = reopened.id
-                }
+                applyLocalReopen(on: self)
                 return
             }
             let why = (r["why"] as? String) ?? "exit \(rc)"
