@@ -57,7 +57,7 @@ GEMINI_FALLBACK_MODELS: list[tuple[str, str]] = [
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[()#][A-Za-z0-9]")
 _GEMINI_TEXT_ROW_RE = re.compile(r"^([A-Za-z0-9][\w.:/-]{0,79})\s+\(([^)]+)\)\s*$")
-_GEMINI_MODELS_HELP_RE = re.compile(r"(?m)^[ \t]{0,4}(?:gemini\s+)?models(?:\s{2,}|\s*$)")
+_GEMINI_MODELS_HELP_RE = re.compile(r"(?m)^[ \t]{0,4}(?:gemini[ \t]+)?models(?:[ \t]{2,}|\t|[ \t]*$)")
 
 _ACTIVE_STATE_DIR: contextvars.ContextVar[Path | None] = contextvars.ContextVar("_ACTIVE_STATE_DIR", default=None)
 
@@ -448,7 +448,7 @@ def parse_gemini_models(text: str) -> list[tuple[str, str]]:
             continue
         if rows := _extract_gemini_json_rows(data):
             return rows
-        pos = max(end, idx + 1)
+        pos = end
     return [
         (m.group(1), m.group(2).strip() or m.group(1))
         for line in cleaned.splitlines()

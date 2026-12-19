@@ -167,7 +167,7 @@ func runRPCUnitTests(check: (String, Bool) -> Void) {
     let preInjectCount = modelsMock.calls.count
     ts.uitestCatalogInjected = true
     ts.availableModels.append(("Injected Long", "injected-long"))
-    let tFuture = t1.addingTimeInterval(TelemetryStore.modelRefreshTTL + 100)
+    let tFuture = (ts.lastModelLoad ?? t1).addingTimeInterval(TelemetryStore.modelRefreshTTL + 100)
     ts.refreshModelsOnAppear(now: tFuture, using: modelsMock)
     ts.loadModels(force: false, now: tFuture, using: modelsMock)
     let uitestProtected = modelsMock.calls.count == preInjectCount

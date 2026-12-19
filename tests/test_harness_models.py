@@ -126,13 +126,13 @@ def test_claude_blocks_non_anthropic_base_url_and_cloud_providers(
     rows2, src2 = harness_models.discover_claude(isolated, harness.MODEL_RE, harness.CLAUDE_MODELS, refresh=True)
     assert src2 == "bundled" and rows2 == harness.CLAUDE_MODELS and not opened
 
-    # Malformed ANTHROPIC_BASE_URL fails closed to bundled fallback instead of raising
+    # Malformed ANTHROPIC_BASE_URL (with cloud vars cleared) hits urlparse ValueError and fails closed
+    monkeypatch.delenv("CLAUDE_CODE_USE_BEDROCK", raising=False)
     monkeypatch.setenv("ANTHROPIC_BASE_URL", "http://[bad")
     rows_bad, src_bad = harness_models.discover_claude(isolated, harness.MODEL_RE, harness.CLAUDE_MODELS, refresh=True)
     assert src_bad == "bundled" and rows_bad == harness.CLAUDE_MODELS and not opened
 
     # Explicit api.anthropic.com base URL is still permitted
-    monkeypatch.delenv("CLAUDE_CODE_USE_BEDROCK", raising=False)
     monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://api.anthropic.com")
     rows3, src3 = harness_models.discover_claude(isolated, harness.MODEL_RE, harness.CLAUDE_MODELS, refresh=True)
     assert src3 == "live" and rows3 == [("claude-opus-6", "Claude Opus 6")] and len(opened) == 1
@@ -225,6 +225,14 @@ def test_claude_oauth_env_credentials_keychain_and_backoff(
     rows_deny2, src_deny2 = harness_models.discover_claude(isolated, harness.MODEL_RE, harness.CLAUDE_MODELS, refresh=True)
     assert src_deny2 == "bundled" and rows_deny2 == harness.CLAUDE_MODELS and len(kc_calls) == 4
 
+    # Far-future (clock-skewed) or non-finite cooldown and non-finite cache timestamps are ignored safely
+    (isolated / "models-claude-keychain-wait.json").write_text(json.dumps({
+        harness_models._keychain_key(kc_calls[0][3]): time.time() + harness_models._KEYCHAIN_WAIT + 3600
+    }))
+    assert not harness_models._keychain_cooled_down(kc_calls[0][3])
+    (isolated / "models-claude.json").write_text('{"t": Infinity, "models": [["claude-opus-6", "Opus 6"]]}')
+    assert harness_models._read_cache(isolated, "claude", harness.MODEL_RE) == ([("claude-opus-6", "Opus 6")], 0.0)
+
 
 def test_codex_rpc_refresh_cache_precedence_and_partial_pagination(
     isolated: Path, monkeypatch: pytest.MonkeyPatch
@@ -308,7 +316,10 @@ def test_gemini_discovers_json_text_wrappers_and_gates_on_help(
         if cmd[-1] == "--help":
             return subprocess.CompletedProcess(cmd, 0, stdout="Commands:\n  gemini models  List available models\n", stderr="")
         return subprocess.CompletedProcess(
-            cmd, 0, stdout=f"[INFO] Loading credentials...\n\x1b[32m{payload}\x1b(B\x1b[0m\nUpdate available\n", stderr=""
+            cmd,
+            0,
+            stdout=f'[INFO] Loading credentials...\n{{"level":"info"}}\n\x1b[32m{payload}\x1b(B\x1b[0m\nUpdate available\n',
+            stderr="",
         )
 
     rows, src = harness_models.discover_gemini(isolated, harness.MODEL_RE, lambda _: "gemini", run_fn=fake_run)
@@ -353,6 +364,19 @@ def test_gemini_discovers_json_text_wrappers_and_gates_on_help(
     )
     assert src_old == "bundled" and rows_old == harness_models.GEMINI_FALLBACK_MODELS
     assert old_calls == [["gemini", "--help"]]
+
+    # Non-zero `--help` exit rejects `models` even if stdout mentions it
+    err_calls: list[list[str]] = []
+
+    def fake_help_err(cmd: list[str], **kw: object) -> subprocess.CompletedProcess[str]:
+        err_calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 1, stdout="  gemini models  List available models\n", stderr="err")
+
+    rows_err, src_err = harness_models.discover_gemini(
+        isolated, harness.MODEL_RE, lambda _: "gemini", refresh=True, run_fn=fake_help_err
+    )
+    assert src_err == "bundled" and rows_err == harness_models.GEMINI_FALLBACK_MODELS
+    assert err_calls == [["gemini", "--help"]]
 
     # harness.models() labels gemini-* models with " · gemini" so they stay distinct from agy in the Google tab
     (isolated / "models-gemini.json").write_text(json.dumps({
