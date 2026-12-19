@@ -318,13 +318,9 @@ let dwimVerbs = try! NSRegularExpression(pattern: #"\b(?:un-?park|park|shelve|sn
     + #"release (?:the )?hold|lift (?:the )?hold|remove (?:the )?hold|clear (?:the )?hold|ok to merge|rebase|put (?:\w+ ){0,4}aside|bring (?:\w+ ){0,4}back|"#
     + #"fix(?:es|ing)? (?:the |its |their )?(?:ci|build|builds|pipelines?|tests?|red|(?:merge )?conflicts?)|fix (?:for )?ci|ci fix(?:es)?|get (?:\w+ ){0,3}green|put .{1,80} on ice|"#
     + #"(?:address|answer|fix|resolve|handle)(?:es)? (?:the |its |their )?(?:review |open )?(?:threads|comments|feedback|review))\b"#, options: [.caseInsensitive])
-private let dwimQuestionLead = try! NSRegularExpression(pattern: #"^(?:why|how|what|when|where|who|should|could|would|is|are|did|does|do you|can you explain)\b"#, options: [.caseInsensitive])
 func dwimCandidate(_ t: String) -> Bool {
     let s = t.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !s.isEmpty, s.count <= 300, !s.contains("\n"), !s.hasSuffix("?") else { return false }
-    let full = NSRange(s.startIndex..., in: s)
-    if dwimQuestionLead.firstMatch(in: s, range: full) != nil { return false }
-    return dwimVerbs.firstMatch(in: s, range: full) != nil
+    return !s.isEmpty && s.count <= 300 && !s.contains("\n") && dwimVerbs.firstMatch(in: s, range: NSRange(s.startIndex..., in: s)) != nil
 }
 /// The snapshot facts dwim.py reads, trimmed: the stage card and the router want names, goals, MRs, moves and lifecycle, not pages.
 func dwimPucks(_ pucks: [[String: Any]]) -> [[String: Any]] {

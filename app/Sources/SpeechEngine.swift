@@ -69,23 +69,14 @@ final class Speech {
         return out
     }
 
-    private var cachedElevenKey: String?
-
-    func clearElevenKeyCache() { q.async { self.cachedElevenKey = nil } }
-
     func eleven(_ text: String) -> Data? {
         if let stuck { status = stuck; return nil }
         let fail = { (why: String, hard: Bool) -> Data? in
             NSLog("ElevenLabs: %@", why)
-            self.status = why; if hard { self.stuck = why; self.cachedElevenKey = nil }
+            self.status = why; if hard { self.stuck = why }
             return nil
         }
-        let key: String
-        if let cached = cachedElevenKey, !cached.isEmpty {
-            key = cached
-        } else if let k = keychain("elevenlabs"), !k.isEmpty {
-            cachedElevenKey = k; key = k
-        } else {
+        guard let key = keychain("elevenlabs"), !key.isEmpty else {
             return fail("No ElevenLabs key, or the Keychain didn't let Greenlight read it: Set key… again", true)
         }
         let id = elevenVoice.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? ""
@@ -189,7 +180,7 @@ final class Speech {
             if self.stuck != nil { self.stuck = nil; self.status = "" }
             let k = self.kind
             if let a = LiveAPI.of(k) { _ = a.key(); return }
-            if k == "eleven" { self.cachedElevenKey = keychain("elevenlabs"); return }  // refresh cache + any Keychain prompt at launch, not with the first line
+            if k == "eleven" { _ = keychain("elevenlabs"); return }  // any Keychain prompt at launch, not with the first line
             guard k == "kokoro", self.proc == nil else { return }
             let uv = ["/opt/homebrew/bin/uv", "/usr/local/bin/uv", NSHomeDirectory() + "/.local/bin/uv"].first { FileManager.default.isExecutableFile(atPath: $0) }
             guard let uv, let script = Bundle.main.path(forResource: "kokoro", ofType: "py") else { self.status = "Kokoro needs uv (brew install uv)"; return }
