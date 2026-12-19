@@ -849,11 +849,16 @@ def route_order(r, card, first=None, exhausted=(), *, pick=_UNREAD_PICK):
         head = [p for p in seq if p[0] == first] if first else []  # verifier whose agent is out of tokens falls to another one;
         rest = [p for p in seq if p not in head]                    # a handoff's agent still leads
         seq = head + sorted(rest, key=lambda p: harness.canonical(p[0]) == builder)  # stable: the others keep their order
+    tired = {harness.canonical(a) for a in exhausted}  # the row's agy is config's antigravity
     if fresh_verify:
+        orig = seq
         seq = fullsend.verifier_candidates(r, seq)
+        active = [p for p in seq if harness.canonical(p[0]) not in tired]
+        if fullsend.is_member(r) and active and not harness.split_capped(active)[0]:
+            if alt := fullsend.verifier_fallback(r, orig):
+                seq = [*seq, alt]
     elif fullsend.is_member(r):  # full send: its model runs the agents, ahead of routing and prompt picks;
         seq = _fullsend_route_seq(r, seq, first)  # never the fresh verifier (no self-grading) or a token handoff
-    tired = {harness.canonical(a) for a in exhausted}  # the row's agy is config's antigravity
     return [p for p in dict.fromkeys(seq) if harness.canonical(p[0]) not in tired]
 
 

@@ -68,8 +68,14 @@ def use_source(source: DashDataSource):
 
 
 def bind_source(source: DashDataSource | None):
-    """Context manager that binds ``source`` when provided, else is a no-op."""
-    return use_source(source) if source is not None else contextlib.nullcontext()
+    """Context manager that binds ``source`` (merging over any active source), else is a no-op."""
+    if source is None:
+        return contextlib.nullcontext()
+    active = _ACTIVE_SOURCE.get()
+    if active is source:
+        return contextlib.nullcontext()
+    effective = active.with_overrides(**source.hooks) if active is not None else source
+    return use_source(effective)
 
 
 def resolve(name: str, fallback: Any = None, *, source: DashDataSource | None = None) -> Any:
@@ -97,7 +103,10 @@ def sync_dash_attr(name: str, value: Any) -> None:
     """Mirror a mutable state attribute onto ``dash.__dict__`` when ``dash`` is loaded."""
     dash_mod = sys.modules.get("dash")
     if dash_mod is not None:
-        dash_mod.__dict__[name] = value
+        if value is None:
+            dash_mod.__dict__.pop(name, None)
+        else:
+            dash_mod.__dict__[name] = value
 
 
 def safe(name: str) -> str:

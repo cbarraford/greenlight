@@ -55,12 +55,15 @@ enum Diag {
             try? fm.moveItem(atPath: path, toPath: "\(path).1")
         }
     }
+    private static let keyPattern = "\\A[a-z][a-z0-9_]{0,31}\\z"
     private static let writer = WriterState()
     static func event(_ kind: String, _ f: [String: Any] = [:]) {
         var e: [String: Any] = ["ts": (Date().timeIntervalSince1970 * 1000).rounded() / 1000, "v": v, "comp": "app", "run": run,
                                 "pid": Int(getpid()), "kind": kind]
         var dropped = 0
         for (k, x) in f {
+            if x is NSNull { continue }
+            guard k.range(of: keyPattern, options: .regularExpression) != nil else { dropped += 1; continue }
             if let s = x as? String {
                 if k.hasSuffix("_h") {
                     if TelemetryGen.isValidHash(s) { e[k] = s } else { dropped += 1 }
@@ -73,7 +76,7 @@ enum Diag {
                 }
             }
             else if let n = x as? NSNumber { if n.doubleValue.isFinite { e[k] = n } else { dropped += 1 } }
-            else if !(x is NSNull) { dropped += 1 }
+            else { dropped += 1 }
         }
         if dropped > 0 { e["dropped"] = dropped }
         if let t = crumb(kind, f) { look.crumb(t, at: uptimeNs(), main: Thread.isMainThread) }

@@ -883,3 +883,46 @@ def test_outbox_carries_privacy_safe_kind(diag_env, monkeypatch):
     greenlight.ping("Trust this folder?\nOptions: yes | no", key="ws-t", kind="trust-prompt", ask=True)
     greenlight.ping("Review requested\nOptions: look | later", key="ws-r", kind="review-request", ask=True)
     assert [e.get("ping_kind") for e in greenlight.outbox_events()[-2:]] == ["trust-prompt", "review-request"]
+
+
+def test_where_includes_split_subpackage_frames_and_survives_clean(tmp_path):
+    """diag.where() must preserve frames inside scripts/<subpkg>/ modules and keep every entry clean()-valid."""
+    from dash_rpc import trees as dash_trees
+    from gl_core import verify_store
+
+    with pytest.raises(LookupError) as exc1:
+        dash_trees.tree(str(tmp_path / "does-not-exist"))
+    w1 = diag.where(exc1.value.__traceback__)
+    assert any(frame.startswith("dash_rpc.trees.py:") for frame in w1), w1
+    cleaned1 = diag.clean({"where": w1})
+    assert cleaned1.get("where") == w1 and "dropped" not in cleaned1, cleaned1
+
+    bad_grade = tmp_path / "bad.json"
+    bad_grade.write_text("{not json")
+    with pytest.raises(ValueError) as exc2:
+        verify_store.load_grade_file(bad_grade)
+    w2 = diag.where(exc2.value.__traceback__)
+    assert any(frame.startswith("gl_core.verify_store.py:") for frame in w2), w2
+    cleaned2 = diag.clean({"where": w2})
+    assert cleaned2.get("where") == w2 and "dropped" not in cleaned2, cleaned2
+
+    # LONG-token frame is omitted individually while a >64-char snake_case frame is truncated and kept
+    def aaaaaaaaaaaaaaaaaaaaaaaaa():
+        raise RuntimeError("long-token-name")
+
+    def very_long_snake_case_helper_name_exceeding_sixty_four_characters_total():
+        aaaaaaaaaaaaaaaaaaaaaaaaa()
+
+    with pytest.raises(RuntimeError) as exc3:
+        very_long_snake_case_helper_name_exceeding_sixty_four_characters_total()
+    w3 = diag.where(exc3.value.__traceback__)
+    assert not any("aaaaaaaaaaaaaaaaaaaaaaaaa" in frame for frame in w3), w3
+    assert any(len(frame) == 64 and ":very_long_snake_case_" in frame for frame in w3), w3
+    cleaned3 = diag.clean({"where": w3})
+    assert cleaned3.get("where") == w3 and "dropped" not in cleaned3, cleaned3
+
+    # Dotted subpackage where labels resolve back to real scripts/<pkg>/<mod>.py paths in bughunt
+    import bughunt
+
+    wrapped = bughunt._wrap_external_finding({"where": "dash_rpc.trees.py:660:tree", "title": "t"}, "diag")
+    assert wrapped["files"] == ["scripts/dash_rpc/trees.py"], wrapped

@@ -854,6 +854,31 @@ def verifier_candidates(row, candidates):
     return filtered
 
 
+MULTI_MODEL_VERIFIER_HARNESSES = frozenset({"agy", "opencode"})
+
+
+def verifier_fallback(row, candidates):
+    """When every other verifier harness is quota-capped, pick an independent model on a multi-model Full send harness."""
+    if not is_member(row):
+        return None
+    import harness  # noqa: PLC0415
+    agent, model_id, _ = route()
+    if agent not in MULTI_MODEL_VERIFIER_HARNESSES and not allow_same_harness_review():
+        return None
+    blocked = _model_identity(agent, model_id)
+    if not blocked or not any(harness.canonical(c[0]) == agent for c in candidates):
+        return None
+    if not harness.split_capped([(agent, None)])[0]:
+        return None
+    for entry in harness.models():
+        if not isinstance(entry, dict) or harness.canonical(entry.get("harness")) != agent:
+            continue
+        mid = str(entry.get("id") or "").strip()
+        if mid and (ident := _model_identity(agent, mid)) and ident != blocked:
+            return (agent, mid)
+    return None
+
+
 def label(c=None):
     """'Opus 5.5 · high' for the dashboard's chip."""
     c = c or conf()

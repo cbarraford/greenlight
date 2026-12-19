@@ -112,7 +112,7 @@ def waiting_term(
         return f"no workspace {name}"
     state = (ag or {}).get("state")
     if ag and state == "working" and ag.get("shells"):
-        row = _default_scan_of(w["worktreeId"])
+        row = resolve("_scan_of", _default_scan_of, source=source)(w["worktreeId"])
         state = live_state(row.get("agent") if isinstance(row.get("agent"), dict) else {}, ag, w)
     if state != "waiting" and not (done_ok and state == "done"):
         return "its agent isn't waiting on you any more"
