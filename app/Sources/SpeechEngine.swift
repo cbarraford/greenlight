@@ -19,7 +19,7 @@ func matchedVoiceOutputFormat(inputRate: Double, outputFormat: AVAudioFormat) ->
 /// pcm() blocks, on q; nil means Apple's voice says that line (not ready yet, no key, a failure).
 final class Speech {
     static let shared = Speech()
-    static let kinds = [("apple", "Apple"), ("kokoro", "Kokoro (on this Mac)"), ("eleven", "ElevenLabs Flash"), ("live", "OpenAI GPT-Live 1.1"), ("gemini", "Google Gemini 4 Live")]
+    static let kinds = [("apple", "Apple"), ("kokoro", "Kokoro (on this Mac)"), ("eleven", "ElevenLabs Flash"), ("live", "OpenAI GPT-Live 1.2"), ("gemini", "Google Gemini 4 Live")]
     init() { Speech.switchToLive(ud) }
     static let kokoroVoices = ["af_heart", "af_bella", "af_nicole", "af_sarah", "af_sky", "am_michael", "am_fenrir", "am_puck", "bf_emma", "bm_george", "bm_fable"]
     let q = DispatchQueue(label: "speech"), fmt = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 24000, channels: 1, interleaved: true)!

@@ -133,11 +133,6 @@ struct PayloadDecoder {
         return value
     }
 
-    func taskID(_ key: String) -> String? {
-        guard let value = raw[key] as? String, isValidTaskID(value) else { return nil }
-        return value
-    }
-
     func transcriptCursor(_ key: String) -> String? {
         guard let value = raw[key] as? String, isValidTranscriptCursor(value) else { return nil }
         return value
@@ -153,6 +148,7 @@ struct PayloadDecoder {
 
 enum DashboardFullSendOp {
     case settings
+    case confidence(rawValue: Any?, seq: Int?)
     case toggle(op: String, name: String, host: String?)
 }
 
@@ -195,7 +191,6 @@ enum DashboardCommand {
     case goal(path: String, text: String)
     case steward(op: String, name: String)
     case fullsend(DashboardFullSendOp)
-    case chiefTask(op: String, id: String, host: String?)
     case suggest(name: String, retry: String)
     case merge(path: String)
     case undraft(path: String)
@@ -352,11 +347,12 @@ enum DashboardCommand {
         case "fullsend":
             guard let op = d.string("op") else { return nil }
             if op == "settings" { return .fullsend(.settings) }
+            if op == "confidence" {
+                let seq = (d.raw["seq"] as? NSNumber).flatMap { CFGetTypeID($0) != CFBooleanGetTypeID() ? $0.intValue : nil }
+                return .fullsend(.confidence(rawValue: d.raw["value"], seq: seq))
+            }
             guard ["on", "off"].contains(op), let name = d.string("name") else { return nil }
             return .fullsend(.toggle(op: op, name: name, host: d.string("host")))
-        case "chiefTask":
-            guard let op = d.string("op"), ["close", "drop", "nudge"].contains(op), let id = d.string("id") else { return nil }
-            return .chiefTask(op: op, id: id, host: d.string("host"))
         case "suggest":
             guard let name = d.string("name") else { return nil }
             return .suggest(name: name, retry: d.string("retry") ?? "")
@@ -668,7 +664,9 @@ struct DashboardJS {
     func goaled(_ payload: [String: Any]) { web.callJS("window.mc && mc.goaled", [payload]) }
     func steward(_ payload: [String: Any]) { web.callJS("window.mc && mc.steward", [payload]) }
     func fullsend(_ payload: [String: Any]) { web.callJS("window.mc && mc.fullsend", [payload]) }
-    func chiefTask(_ payload: [String: Any]) { web.callJS("window.mc && mc.chiefTask", [payload]) }
+    func fullsendConf(_ payload: [String: Any]) { web.callJS("window.mc && mc.fullsendConf", [payload]) }
+    func round(_ payload: [String: Any]) { web.callJS("window.mc && mc.round", [payload]) }
+    func queue(_ open: Bool) { web.callJS("window.mc && mc.queue", [open]) }
     func suggest(_ payload: [String: Any]) { web.callJS("window.mc && mc.suggest", [payload]) }
     func merged(_ payload: ValidatedJSON) { web.callJSRawJSON("window.mc && mc.merged", payload) }
     func tree(_ payload: [String: Any]) { web.callJS("window.mc && mc.tree", [payload]) }

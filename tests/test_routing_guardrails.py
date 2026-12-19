@@ -387,6 +387,25 @@ def test_agy_other_windows_throttle_claude_models_only(gl_home, monkeypatch):
     assert guardrails.throttled("agy", "gemini-4-pro", {"week": 90}) is None  # the Claude week doesn't hold Gemini
     _usage_json(gl_home, monkeypatch, {"agy": {**agy, "other": "junk"}})
     assert guardrails.throttled("agy", "claude-opus-5-5-high", {"week": 90}) is None
+    # New agy Gemini 5h + Week shape: default model=None and Gemini models throttle on Gemini 5h/Week, never Claude+GPT
+    gem_scope = "Gemini Models Models within this group: Gemini 4 Neon, Gemini 4 Carbon"
+    agy_weekly = {
+        "id": "agy", "state": "ok", "at": now,
+        "windows": [{"label": "5h", "pct": 25, "resets": now + 10_000, "scope": gem_scope},
+                    {"label": "Week", "pct": 92, "resets": now + 400_000, "scope": gem_scope}],
+        "other": [{"label": "5h", "pct": 0, "resets": None, "scope": "Claude and GPT models"},
+                  {"label": "Week", "pct": 10, "resets": now + 52_000, "scope": "Claude and GPT models"}],
+    }
+    _usage_json(gl_home, monkeypatch, {"agy": agy_weekly})
+    assert guardrails.throttled("agy", None, {"5h": 80, "week": 90}) == "week"
+    assert guardrails.throttled("agy", "gemini-4-neon-high", {"5h": 80, "week": 90}) == "week"
+    assert guardrails.throttled("agy", "claude-opus-5-5-high", {"5h": 80, "week": 90}) is None
+    # Claude+GPT Week >= 90 does not throttle default agy when Gemini is under threshold
+    agy_weekly["windows"][1]["pct"] = 60
+    agy_weekly["other"][1]["pct"] = 95
+    _usage_json(gl_home, monkeypatch, {"agy": agy_weekly})
+    assert guardrails.throttled("agy", None, {"5h": 80, "week": 90}) is None
+    assert guardrails.throttled("agy", "claude-opus-5-5-high", {"5h": 80, "week": 90}) == "week"
 
 
 def test_dispatch_fails_over_past_throttled_candidate(cfg, monkeypatch):

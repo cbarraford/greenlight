@@ -171,6 +171,7 @@ jobs:
 
       - name: Build, sign and zip the app
         id: app
+        timeout-minutes: 30
         if: steps.g.outputs.repair != 'true'
         env:
           VER: ${{ steps.v.outputs.version }}
@@ -245,6 +246,7 @@ jobs:
 
       - name: Keep the 20 newest main builds
         if: env.CHANNEL == 'main'
+        continue-on-error: true
         run: |
           gh release list --repo "$REPO" --limit 200 --json tagName,createdAt --jq '[.[] | select(.tagName | startswith("main-"))] | sort_by(.createdAt) | reverse | .[20:] | .[].tagName' |
             while read -r tag; do gh release delete "$tag" --repo "$REPO" --yes --cleanup-tag; done

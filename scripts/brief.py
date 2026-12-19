@@ -2,7 +2,7 @@
 """Chief's morning brief (first round) and end-of-day handoff (last day round).
 
 Built from scan rows (`last.json`), `decisions.jsonl`, `autonomy.jsonl`, `log.jsonl`,
-`automations.json`, and Chief's task ledger (`tasks.json`). Uses one cheap model call
+`automations.json`, and Chief's internal TODO (`tasks.json`). Uses one cheap model call
 (`harness.ask(..., slot="brief")`) to write prose, falling back to a crisp template
 when the model is unavailable.
 

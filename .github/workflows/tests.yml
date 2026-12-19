@@ -71,25 +71,19 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
         with:
           node-version: "22"
-      - name: Set up isolated Python test venv
-        timeout-minutes: 5
-        run: |
-          python3 -m venv "$RUNNER_TEMP/venv"
-          # mypy matches check_diff_quality.MYPY_VERSION (scripts/mypy_baseline.json counts depend on it)
-          "$RUNNER_TEMP/venv/bin/pip" install -q pytest "ruff==0.17.6" "mypy==1.20.2" coverage diff-cover
-          cat > "$RUNNER_TEMP/worktrunk.req" <<'EOF'
-          worktrunk==0.83.0 \
-            --hash=sha256:d924ec99ba4beba040ca2517c32f6495064cc1cccb304f07ba251ecd30e2ab8b \
-            --hash=sha256:ac05fbdee75e4bf5cb9d69860536cf8eebaac87930d04154da43e8baa8bff537 \
-            --hash=sha256:5cf571bb85e73e6ecd14bbb791d3566256367760961ae9f1100cde51a4517427 \
-            --hash=sha256:1f96d27d21aae484828d2b7d88de3888b58a3868613eb98b313e05437df6e7c5
-          EOF
-          "$RUNNER_TEMP/venv/bin/pip" install -q --require-hashes -r "$RUNNER_TEMP/worktrunk.req"
-          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+      - uses: ./.github/actions/setup-py-ci
+        with:
+          with-worktrunk: "true"
       - name: ruff lint & security
         run: ruff check scripts/ tests/ app/kokoro.py
       - name: static safety & JS syntax checks
         run: python3 scripts/check_safety.py
+      - name: design tokens, icons, diff.js & web build checks
+        run: |
+          python3 scripts/tokens.py check
+          python3 scripts/icons.py check
+          python3 scripts/diffjs.py check
+          python3 scripts/web_build.py check
       - name: JS static linter (inline HTML scripts & CJS tests)
         run: python3 scripts/js_lint.py
       - name: shellcheck
@@ -117,22 +111,9 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
         with:
           node-version: "22"
-      - name: Ensure playwright-core and browser (${{ matrix.browser }})
-        timeout-minutes: 10
-        env:
-          BROWSER: ${{ matrix.browser }}
-        run: |
-          PW_DIR="$HOME/.cache/gl-pw-1.65.1-$BROWSER"
-          MARKER="$PW_DIR/.ready-1.65.1-$BROWSER"
-          if [ ! -f "$MARKER" ]; then
-            mkdir -p "$PW_DIR"
-            cd "$PW_DIR"
-            [ -f package.json ] || npm init -y >/dev/null 2>&1
-            npm install --no-save --save-exact "playwright-core@1.65.1"
-            npx playwright-core install --with-deps "$BROWSER"
-            touch "$MARKER"
-          fi
-          echo "NODE_PATH=$PW_DIR/node_modules" >> "$GITHUB_ENV"
+      - uses: ./.github/actions/setup-playwright
+        with:
+          browser: ${{ matrix.browser }}
       - name: Run JS UI & security tests (${{ matrix.browser }})
         env:
           BROWSER: ${{ matrix.browser }}
@@ -201,29 +182,49 @@ jobs:
           "$RUNNER_TEMP/Greenlight-ci" --attachtest
 
   macos-native-ui:
-    name: macos-swift (native-ui)
+    name: macos-swift (native-ui-${{ matrix.name }})
     needs: [changes]
     if: >-
       !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.native == 'true'
     runs-on: xcode-27
-    timeout-minutes: 25
-    # Replace only the pending first-attempt main job. Reruns of older commits use their own groups.
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: core
+            suites: tests/test_uitest.py
+          - name: multi
+            suites: tests/test_uitest_l1.py tests/test_uitest_palette.py
+    # Replace only the pending first-attempt main job per shard. Reruns of older commits use their own groups.
     concurrency:
-      group: ${{ github.event_name == 'push' && github.run_attempt == 1 && 'tests-main-native-ui' || format('tests-native-{0}-{1}', github.run_id, github.run_attempt) }}
+      group: ${{ github.event_name == 'push' && github.run_attempt == 1 && format('tests-main-native-ui-{0}', matrix.name) || format('tests-native-{0}-{1}-{2}', github.run_id, github.run_attempt, matrix.name) }}
       cancel-in-progress: false
     steps:
       - *mac-checkout
       - *mac-xcode
       - *mac-tmux
       - *mac-compile
-      - name: Run native --uitest, L1 multi-window and palette suites
+      - name: Run native UI suites (${{ matrix.name }})
+        env:
+          SUITES: ${{ matrix.suites }}
         run: |
           set -euo pipefail
-          for suite in tests/test_uitest.py tests/test_uitest_l1.py tests/test_uitest_palette.py; do
+          for suite in $SUITES; do
             echo "::group::$suite"
             UITEST_BINARY="$RUNNER_TEMP/Greenlight-ci" python3 -u "$suite"
             echo "::endgroup::"
           done
+      - name: Upload failure diagnostics
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: native-ui-diag-${{ matrix.name }}-${{ github.run_id }}-${{ github.run_attempt }}
+          retention-days: 7
+          if-no-files-found: ignore
+          path: |
+            ~/Library/Logs/DiagnosticReports/Greenlight*.ips
+            /tmp/gl-uitest-*/shots
 
   ci-gate:
     needs: [changes, python-and-lint, js-playwright, macos-swift, macos-native-ui]

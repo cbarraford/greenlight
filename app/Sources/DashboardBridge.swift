@@ -370,12 +370,25 @@ extension App {
                     w.dashboardJS.steward(obj)
                 }
             })
-
         case .fullsend(let fsOp):
-            // Full send: hand a workspace to Chief or give it back (dash.py fullsend on|off <name>); "settings" opens its model.
+            // Full send: hand a workspace to Chief or give it back (dash.py fullsend on|off <name>); "settings" opens its model; "confidence" saves orchestrator.min_confidence.
             switch fsOp {
             case .settings:
                 greenlight.settingsTab = "Automation"; appSettings()
+            case .confidence(let rawValue, let seq):
+                guard let num = rawValue as? NSNumber, CFGetTypeID(num) != CFBooleanGetTypeID(),
+                      num.doubleValue.isFinite, num.doubleValue >= 0.0, num.doubleValue <= 1.0 else {
+                    var err: [String: Any] = ["ok": false, "error": "Confidence threshold must be between 0 and 1."]
+                    if let seq { err["seq"] = seq }
+                    from.dashboardJS.fullsendConf(err)
+                    return
+                }
+                let valStr = String(format: "%.4f", num.doubleValue)
+                let originID = String(UInt(bitPattern: ObjectIdentifier(from)))
+                fsConfWebs[originID] = from
+                if let item = fsConfQueue.enqueue(valStr: valStr, seq: seq, originID: originID) {
+                    runFullSendConfSave(item)
+                }
             case .toggle(let op, let name, let rawHost):
                 guard isValidWorkspaceName(name) else {
                     from.dashboardJS.fullsend(["ok": false, "name": name, "error": badNameErr])
@@ -399,35 +412,6 @@ extension App {
                     }
                 })
             }
-
-        case .chiefTask(let op, let id, let rawHost):
-            // Chief's task ledger actions from Center's Chief's list: close, drop, or nudge (check now).
-            guard isValidTaskID(id) else {
-                from.dashboardJS.chiefTask(["ok": false, "op": op, "id": id, "error": "Invalid task id."])
-                return
-            }
-            var out = ""
-            let h = resolveTaskHost(
-                id: id,
-                explicit: rawHost,
-                serverTasks: serverSnapObj?["tasks"] as? [[String: Any]],
-                localTasks: localSnapObj?["tasks"] as? [[String: Any]],
-                primaryHost: host,
-                fallbackHost: winHost
-            )
-            greenlight.log(.greenlight, "Chief's list", .action, "\(op) task \(id)")
-            ssh("\(pyCmd(on: h))/dash.py chief-task \(op) \(shellQuote(id))", on: h, onLine: { out += $0 }, onExit: { [weak self] code in
-                var obj = (out.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] })
-                    ?? ["ok": false, "op": op, "id": id, "error": noAnswer(h, code)]
-                obj["host"] = h
-                guard (obj["ok"] as? Bool) == true, obj["error"] == nil else {
-                    from.dashboardJS.chiefTask(obj)
-                    return
-                }
-                for w in self?.webs ?? [] where self?.readyDash.contains(ObjectIdentifier(w)) == true {
-                    w.dashboardJS.chiefTask(obj)
-                }
-            })
 
         case .suggest(let name, let retry):
             guard isValidWorkspaceName(name) else {
@@ -557,5 +541,88 @@ extension App {
             }
         }
         decisionHandler(.cancel)
+    }
+
+    private func patchFullSendSnapshots(_ obj: [String: Any]) {
+        let keys = Set(["model", "effort", "label", "min_confidence", "zone", "yolo"])
+        let patch = obj.filter { keys.contains($0.key) }
+        guard !patch.isEmpty else { return }
+        func apply(_ snap: inout [String: Any]?) {
+            guard var s = snap else { return }
+            var fs = (s["full_send"] as? [String: Any]) ?? [:]
+            for (k, v) in patch { fs[k] = v }
+            s["full_send"] = fs
+            snap = s
+        }
+        apply(&serverSnapObj)
+        apply(&localSnapObj)
+        apply(&dashSnapObj)
+        serverStreamState.patchFullSend(patch)
+        localStreamState.patchFullSend(patch)
+        dashSnapJSON = nil
+    }
+
+    private func runLocalFullSendConfMirror(_ valStr: String) {
+        let args = " --min-confidence \(shellQuote(valStr))"
+        ssh("\(pyCmd(on: "local"))/dash.py fullsend config\(args)", on: "local", onExit: { [weak self] _ in
+            guard let self else { return }
+            if let nextVal = self.fsConfQueue.finishLocalMirror() {
+                self.runLocalFullSendConfMirror(nextVal)
+            }
+        })
+    }
+
+    private func runFullSendConfSave(_ item: FullSendConfSave) {
+        let h = host
+        let remote = !isLocalHost(h)
+        var out = ""
+        greenlight.log(.greenlight, "Full send", .action, "confidence \(item.valStr)")
+        let args = " --min-confidence \(shellQuote(item.valStr))"
+        ssh("\(pyCmd(on: h))/dash.py fullsend config\(args)", on: h, onLine: { out += $0 }, onExit: { [weak self] code in
+            guard let self else { return }
+            let parsed = (out.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] })
+                ?? ["ok": false, "error": noAnswer(h, code)]
+            let ok = (parsed["ok"] as? Bool) == true && parsed["error"] == nil
+            let res = self.fsConfQueue.finish(gen: item.gen, valStr: item.valStr, ok: ok, parsed: parsed, mirrorLocal: remote)
+            let from = self.fsConfWebs[item.originID]
+            if res.shouldPatchSnapshots {
+                self.patchFullSendSnapshots(parsed)
+                if remote, let mirrorVal = res.localMirrorVal {
+                    self.runLocalFullSendConfMirror(mirrorVal)
+                }
+            }
+            if res.broadcastSuccess {
+                var peerObj = parsed; peerObj["gen"] = item.gen
+                var originObj = peerObj
+                if let seq = item.seq { originObj["seq"] = seq }
+                for w in self.webs where self.readyDash.contains(ObjectIdentifier(w)) {
+                    w.callJS("window.mc && mc.fullsendConf", [w === from ? originObj : peerObj])
+                }
+            } else if res.notifyError {
+                if let fb = res.fallbackBroadcast {
+                    var syncObj = fb; syncObj["gen"] = item.gen
+                    for w in self.webs where self.readyDash.contains(ObjectIdentifier(w)) {
+                        w.callJS("window.mc && mc.fullsendConf", [syncObj])
+                    }
+                } else if res.notifySupersededRollback {
+                    let cur = (self.dashSnapObj?["full_send"] as? [String: Any])
+                        ?? (self.serverSnapObj?["full_send"] as? [String: Any]) ?? [:]
+                    var syncObj = cur; syncObj["ok"] = true; syncObj["gen"] = item.gen
+                    for w in self.webs where self.readyDash.contains(ObjectIdentifier(w)) && w !== from {
+                        w.callJS("window.mc && mc.fullsendConf", [syncObj])
+                    }
+                }
+                if let from, self.readyDash.contains(ObjectIdentifier(from)) {
+                    var errObj = parsed; errObj["gen"] = item.gen
+                    if let seq = item.seq { errObj["seq"] = seq }
+                    from.callJS("window.mc && mc.fullsendConf", [errObj])
+                }
+            }
+            if let next = res.next {
+                self.runFullSendConfSave(next)
+            } else {
+                self.fsConfWebs.removeAll()
+            }
+        })
     }
 }

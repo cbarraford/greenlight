@@ -1153,10 +1153,13 @@ def test_basement_tmux_target_gone_classification():
             with pytest.raises(RuntimeError) as exc_info:
                 ade_basement.tmux("send-keys", "-t", "%99", "hi")
             assert type(exc_info.value) is RuntimeError
-    for stderr in ("no server running on /tmp/tmux", "error connecting to /tmp/tmux"):
+    for stderr in ("no server running on /tmp/tmux", "error connecting to /tmp/tmux",
+                   "no current target", "no sessions", "No Current Target"):
         no_srv = subprocess.CompletedProcess(["tmux"], 1, stdout="", stderr=stderr)
         with mock.patch.object(ade_basement.subprocess, "run", return_value=no_srv):
             assert ade_basement.tmux("list-panes", "-a") == ""
+            assert ade_basement.tmux("display-message", "-p", "#{start_time}") == ""
+            assert ade_basement.panes() == []
             assert ade_basement.screen("%99") is None
             for targeted in (("capture-pane", "-p", "-t", "%99"), ("display-message", "-p", "-t", "=mc-x:", "#{pane_id}"),
                              ("list-panes", "-t", "=mc-x"), ("list-panes", "-t=mc-x")):
@@ -1165,6 +1168,8 @@ def test_basement_tmux_target_gone_classification():
             with pytest.raises(RuntimeError) as exc_info:
                 ade_basement.tmux("send-keys", "-t", "%99", "hi")
             assert type(exc_info.value) is RuntimeError
+    assert ade_basement.is_target_gone(RuntimeError("tmux capture-pane: no current target"))
+    assert ade_basement.is_target_gone(RuntimeError("tmux list-panes: no sessions"))
     bad = subprocess.CompletedProcess(["tmux"], 1, stdout="", stderr="unknown flag -Z")
     with mock.patch.object(ade_basement.subprocess, "run", return_value=bad):
         with pytest.raises(RuntimeError) as exc_info:

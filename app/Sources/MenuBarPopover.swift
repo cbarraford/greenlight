@@ -122,62 +122,16 @@ func glanceQuestionOpen(_ q: Question) -> (title: String, action: GlanceAction) 
     return (needRoom ? "Answer…" : "Open", needRoom ? .inbox : (q.about.map { .open($0) } ?? .inbox))
 }
 
-/// The next due task in Chief's ledger, for the Glance's open-tasks summary.
-struct GlanceTaskDue: Equatable {
-    let title: String
-    let dueTs: TimeInterval
-}
-
-/// Chief's open tasks summary for the Glance: open count, stalled count, and the earliest due task (if any).
-struct GlanceTasks: Equatable {
-    var open = 0
-    var stalled = 0
-    var nextDue: GlanceTaskDue?
-}
-
-func glanceTasks(_ tasks: [[String: Any]]?) -> GlanceTasks {
-    var out = GlanceTasks()
-    let activeStatuses: Set<String> = ["open", "waiting", "blocked"]
-    for t in tasks ?? [] {
-        guard let status = t["status"] as? String, activeStatuses.contains(status) else { continue }
-        out.open += 1
-        if t["stalled"] as? Bool == true || status == "blocked" { out.stalled += 1 }
-        if let num = t["due_ts"] as? NSNumber, CFGetTypeID(num) != CFBooleanGetTypeID() {
-            let due = num.doubleValue
-            let title = (t["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            if due.isFinite, due > 0, !title.isEmpty, out.nextDue == nil || due < out.nextDue!.dueTs {
-                out.nextDue = GlanceTaskDue(title: title, dueTs: due)
-            }
-        }
-    }
-    return out
-}
-
-func glanceDueText(_ due: GlanceTaskDue, now: TimeInterval = Date().timeIntervalSince1970) -> String {
-    let diff = due.dueTs - now
-    guard diff.isFinite else { return "due now" }
-    let span: (Double) -> String = { s in
-        let clamped = min(s, 365.0 * 100.0 * 86400.0)
-        let m = max(1, Int((clamped / 60).rounded()))
-        if m < 60 { return "\(m)m" }
-        let h = m / 60
-        if h < 48 { return "\(h)h" }
-        return "\(h / 24)d"
-    }
-    if abs(diff) < 60 { return "due now" }
-    return diff < 0 ? "overdue \(span(-diff))" : "in \(span(diff))"
-}
-
 /// The glance's live data, refreshed from each snapshot (App.publishDashSnap) and whenever a question changes (App.tick).
 final class Glance: ObservableObject {
     @Published var counts = GlanceCounts()
     @Published var meters: [GlanceMeter] = []
     @Published var prompt: GlancePrompt?
     @Published var promptMore = 0
-    @Published var tasks = GlanceTasks()
+    @Published var desk = DeskStatus.empty
     private var pucks: [[String: Any]] = []
     private var lastAsked = Set<String>()
-    func update(pucks p: [[String: Any]]? = nil, usage: [[String: Any]]?? = nil, tasks t: [[String: Any]]? = nil, asked: Set<String>) {
+    func update(pucks p: [[String: Any]]? = nil, usage: [[String: Any]]?? = nil, asked: Set<String>, desk d: DeskStatus? = nil) {
         if let p {
             pucks = p
             let found = glancePrompt(p)
@@ -190,12 +144,12 @@ final class Glance: ObservableObject {
             if n != counts { counts = n }
         }
         if let usage { let m = glanceMeters(usage); if m != meters { meters = m } }
-        if let t { let gt = glanceTasks(t); if gt != tasks { tasks = gt } }
+        if let d, d != desk { desk = d }
     }
 }
 
 /// A tap in the glance. The App closes the popover first, then acts (except toggles and inline answers).
-enum GlanceAction: Equatable { case filter(String), tasks, center, basement, voice, quiet, inbox, open(String), answer(UUID, String), quit }
+enum GlanceAction: Equatable { case filter(String), round, center, basement, voice, quiet, inbox, open(String), answer(UUID, String), quit }
 
 struct GlanceView: View {
     @ObservedObject var c: Core
@@ -206,11 +160,15 @@ struct GlanceView: View {
     var body: some View {
         let _ = c.look  // re-render when appearance, accent or text size flips while open
         let visibleWaiting = c.appScopedWaiting
+        let topQuestion = visibleWaiting.first(where: \.isBannerWaiting) ?? visibleWaiting.first
         VStack(alignment: .leading, spacing: DS.Space.s16) {  // sections parted by space, not lines (§4)
-            strip
-            if g.tasks.open > 0 { tasksRow.id(c.look) }
-            if let q = visibleWaiting.first { question(q, more: visibleWaiting.count - 1) }
+            VStack(alignment: .leading, spacing: DS.Space.s8) {
+                deskLine
+                strip
+            }
+            if let q = topQuestion { question(q, more: visibleWaiting.count - 1) }
             else if let p = g.prompt { agentPrompt(p, more: g.promptMore) }
+            else if g.desk.state == .roundPending { roundAction }
             if !g.meters.isEmpty { meters.id(c.look) }  // rows and bars keep their ink across a light/dark flip unless rebuilt (their data didn't change)
             triggers
         }
@@ -220,35 +178,94 @@ struct GlanceView: View {
         .accessibilityElement(children: .contain).accessibilityLabel("Greenlight glance")
     }
 
+    // MARK: "All clear until …" Desk status line (#650)
+
+    var deskLine: some View {
+        let d = g.desk
+        let glyph: String = {
+            switch d.state {
+            case .clear: return "done"
+            case .roundPending: return "waiting"
+            case .bannerWaiting: return "needs-fill"
+            }
+        }()
+        let glyphInk: Color = {
+            switch d.state {
+            case .clear: return dim
+            case .roundPending: return sub
+            case .bannerWaiting: return StatusInk.needs
+            }
+        }()
+        let textInk: Color = d.state == .clear ? sub : fg
+        let fill: Color? = {
+            switch d.state {
+            case .clear: return nil
+            case .roundPending: return Color(DS.Palette.elementHover, dark: isDark)
+            case .bannerWaiting: return Color(DS.Palette.statusNeedsBg, dark: isDark)
+            }
+        }()
+        return HStack(spacing: DS.Space.s8) {
+            Image(ds: glyph, size: 12).foregroundColor(glyphInk).accessibilityHidden(true)
+            Text(d.line)
+                .font(ds(DS.TypeRole.label).monospacedDigit())
+                .fontWeight(d.state == .bannerWaiting ? .semibold : .medium)
+                .foregroundColor(textInk)
+                .lineLimit(1).truncationMode(.tail)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, fill != nil ? DS.Space.s8 : 0)
+        .padding(.vertical, fill != nil ? DS.Space.s4 : 0)
+        .background(RoundedRectangle(cornerRadius: DS.Radius.sm).fill(fill ?? .clear))
+        .help(d.detail)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(d.detail.isEmpty ? d.line : "\(d.line). \(d.detail)")
+    }
+
+    var roundAction: some View {
+        HStack(spacing: DS.Space.s8) {
+            GlanceButton(title: "Open round", glyph: "waiting") { act(.round) }
+            Spacer(minLength: 0)
+        }
+    }
+
     // MARK: status strip
 
     var strip: some View {
         let n = g.counts
+        let globalBanners = c.appScopedBannerWaiting.filter { $0.targetWorkspaces.isEmpty }.count
+        let needsCount = n.needs + globalBanners
+        let urgentNeeds = needsCount > 0 && g.desk.state != .roundPending
         return HStack(spacing: DS.Space.s4) {
-            GlanceChip(count: n.needs, label: "Needs you", glyph: n.needs > 0 ? "needs-fill" : "needs", ink: n.needs > 0 ? StatusInk.needs : nil) { act(.filter("you")) }
+            GlanceChip(count: needsCount, label: "Needs you", glyph: urgentNeeds ? "needs-fill" : "needs", ink: urgentNeeds ? StatusInk.needs : nil) {
+                act(n.needs == 0 && globalBanners > 0 ? .inbox : .filter("you"))
+            }
             GlanceChip(count: n.working, label: "Working", glyph: "working", ink: nil, spin: n.working > 0) { act(.filter("working")) }
             GlanceChip(count: n.merge, label: "To merge", glyph: "merge", ink: nil) { act(.filter("merge")) }
             GlanceChip(count: n.blocked, label: "Blocked", glyph: n.blocked > 0 ? "crashed-fill" : "crashed", ink: n.blocked > 0 ? StatusInk.crashed : nil) { act(.filter("crashed")) }
         }
     }
 
-    // MARK: Chief's open tasks
-
-    var tasksRow: some View {
-        GlanceTasksRow(tasks: g.tasks) { act(.tasks) }
-    }
-
     // MARK: the top waiting question
 
     func question(_ q: Question, more: Int) -> some View {
         let (mr, said) = q.label, opts = Array(q.options.prefix(3))
+        let isBanner = q.isBannerWaiting
+        let whyLine: String? = {
+            if isBanner, let r = q.bannerReason, !r.isEmpty { return r }
+            if !isBanner && q.awayHeldAt != nil { return "Held during away hours" }
+            return nil
+        }()
         return VStack(alignment: .leading, spacing: DS.Space.s8) {
             HStack(spacing: DS.Space.s8) {
-                Image(ds: "needs-fill", size: 12).foregroundColor(StatusInk.needs).accessibilityHidden(true)  // the one coloured item: it waits on you
+                Image(ds: isBanner ? "needs-fill" : "waiting", size: 12)
+                    .foregroundColor(isBanner ? StatusInk.needs : sub).accessibilityHidden(true)
                 Text(q.title(c.name)).font(ds(DS.TypeRole.label)).fontWeight(.semibold).foregroundColor(fg).lineLimit(1)
                 if let mr { Text(mr).font(ds(DS.TypeRole.label)).foregroundColor(sub).lineLimit(1) }
                 Spacer(minLength: 0)
                 Text(ago(q.ts)).font(ds(DS.TypeRole.caption).monospacedDigit()).foregroundColor(dim)
+            }
+            if let whyLine {
+                Text(whyLine).font(ds(DS.TypeRole.caption)).foregroundColor(isBanner ? StatusInk.needsInk : sub).lineLimit(1).truncationMode(.tail)
             }
             Text(said).font(chatFace(size: DS.TypeRole.body.size)).foregroundColor(fg).lineLimit(3).fixedSize(horizontal: false, vertical: true)
             ViewThatFits(in: .horizontal) {
@@ -416,50 +433,5 @@ struct GlanceMeterBar: View {
         } else {
             Text("—").font(ds(DS.TypeRole.caption)).foregroundColor(faint).frame(maxWidth: .infinity, alignment: .trailing)
         }
-    }
-}
-
-/// Chief's open tasks count plus the next due task, opening Chief's list in Center on tap.
-struct GlanceTasksRow: View {
-    let tasks: GlanceTasks
-    let action: () -> Void
-    @StateObject private var hover = Flag()
-    var body: some View {
-        let now = Date().timeIntervalSince1970
-        let countText = "\(tasks.open) open \(tasks.open == 1 ? "task" : "tasks")"
-        let stalledText = tasks.stalled > 0 ? " · \(tasks.stalled) stalled" : ""
-        let dueText = tasks.nextDue.map { glanceDueText($0, now: now) } ?? ""
-        let dueLine = tasks.nextDue.map { "\($0.title) (\(dueText))" } ?? ""
-        Button(action: action) {
-            VStack(alignment: .leading, spacing: DS.Space.s2) {
-                HStack(spacing: DS.Space.s8) {
-                    Image(ds: tasks.stalled > 0 ? "needs-fill" : "bookmark", size: 12)
-                        .foregroundColor(tasks.stalled > 0 ? StatusInk.needs : sub)
-                        .accessibilityHidden(true)
-                    Text(countText).font(ds(DS.TypeRole.label).monospacedDigit()).fontWeight(.semibold).foregroundColor(fg)
-                    if tasks.stalled > 0 {
-                        Text("\(tasks.stalled) stalled").font(ds(DS.TypeRole.caption).monospacedDigit()).foregroundColor(StatusInk.needsInk)
-                    }
-                    Spacer(minLength: 0)
-                    Image(ds: "chevron-right", size: 12).foregroundColor(dim).accessibilityHidden(true)
-                }
-                if let due = tasks.nextDue {
-                    let overdue = due.dueTs < now
-                    HStack(spacing: DS.Space.s8) {
-                        Text(due.title).font(ds(DS.TypeRole.caption)).foregroundColor(sub).lineLimit(1)
-                        Spacer(minLength: 0)
-                        Text(dueText).font(ds(DS.TypeRole.caption).monospacedDigit())
-                            .foregroundColor(overdue ? StatusInk.needsInk : dim)
-                    }
-                }
-            }
-            .padding(.horizontal, DS.Space.s8).padding(.vertical, DS.Space.s4)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(RoundedRectangle(cornerRadius: DS.Radius.sm).fill(Color(hover.on ? DS.Palette.elementActive : DS.Palette.elementHover, dark: isDark)))
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain).onHover { hover.on = $0 }
-        .help("Open Chief's list in Greenlight Center")
-        .accessibilityLabel("Chief's list: \(countText)\(stalledText)\(dueLine.isEmpty ? "" : ". Next due: \(dueLine)"). Open in Greenlight Center")
     }
 }

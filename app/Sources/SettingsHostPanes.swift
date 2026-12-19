@@ -94,7 +94,7 @@ extension SettingsView {
                             "milestone": "Set a milestone", "agent-stuck": "Unstick an agent", "signoff": "Sign off a step"]
     static let deliveryTitle = ["review-verdict": "Review verdict", "merge-held": "Merge held", "goal": "Workspace goal",
                                 "audit-blocked": "Audit blocked", "cleanup": "Cleanup", "agent-waiting": "Agent waiting",
-                                "task-stalled": "Stalled task", "watch": "Watch workspaces", "check-in": "Idle check-in"]
+                                "task-stalled": "Chief's TODO stalled", "watch": "Watch workspaces", "check-in": "Idle check-in"]
     func kindStats(_ k: AutonomyReport.Kind) -> String? {
         let past = k.n.map { n in "\(k.right ?? 0) of \(n) guesses matched your answer." }  // none checked yet: no hint, the section says it once
         return k.eligible ? past : "A human gate: Greenlight never answers this for you, nor preselects it."

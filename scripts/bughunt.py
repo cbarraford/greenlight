@@ -2183,6 +2183,24 @@ def _augment_agent_cmd(
     return [*cmd, *extra]
 
 
+def _ensure_bughunt_agy_models(
+    chain: list[tuple[str, str | None, str | None]],
+) -> list[tuple[str, str | None, str | None]]:
+    """Guarantee every agy candidate in bughunt carries a valid model slug (agy exits 3 without one)."""
+    if not hasattr(harness, "default_agy_model"):
+        return chain
+    resolved: list[tuple[str, str | None, str | None]] = []
+    seen_keys: set[tuple[str, str | None]] = set()
+    for h, m, e in chain:
+        if h == "agy" and not m:
+            m = harness.default_agy_model()
+        key = (h, harness.effective_model(h, m))
+        if key not in seen_keys:
+            seen_keys.add(key)
+            resolved.append((h, m, e))
+    return resolved
+
+
 def agent_candidates(
     agents: list[str] | None, mode: str, author: str | None = None, *, record: bool = False,
 ) -> list[tuple[str, str | None, str | None]]:
@@ -2197,6 +2215,8 @@ def agent_candidates(
     # The first entry names the harness alone. Surface its pins to lifecycle callers too.
     if chain and chain[0] == (primary, None, None):
         chain[0] = (primary, *harness.default_model_for(primary, slot))
+    if slot == "bughunt":
+        chain = _ensure_bughunt_agy_models(chain)
     if mode == "review":
         chain = [entry for entry in chain if entry[0] in harness.REVIEW_CONTROLS]
     if slot == "review" and author:
@@ -2271,6 +2291,8 @@ def run_agent_with_fallback(
         last_eng = eng
         started = time.time()
         has_next = idx + 1 < len(candidates)
+        if eng == "agy" and not model and hasattr(harness, "default_agy_model"):
+            model = harness.default_agy_model()
         try:
             argv_kw: dict[str, Any] = {"stream": False, "tools": use_tools}
             if not use_tools:
@@ -2466,18 +2488,92 @@ def _wrap_external_finding(item: dict[str, Any], default_track: str, *, force_un
     return finding
 
 
-def run_backend_fuzz(seed: int = 42) -> list[dict[str, Any]]:
-    """Fast deterministic backend fuzzer; delegates to `fuzz_backend.run_all` when installed."""
-    with diag.span("bughunt", phase="backend_fuzz"):
-        fuzz_mod: Any = None
+def _fuzz_subprocess_detail(stderr: Any, stdout: Any) -> str:
+    streams: list[tuple[str, str]] = []
+    for label, chunk in (("stderr", stderr), ("stdout", stdout)):
+        if isinstance(chunk, bytes):
+            chunk = chunk.decode("utf-8", errors="replace")
+        text = (chunk or "").strip() if isinstance(chunk, str) else ""
+        if text:
+            streams.append((label, text))
+    if not streams:
+        return ""
+    budget = 750 if len(streams) > 1 else 1500
+    return "\n".join(f"{label}: {text[-budget:]}" for label, text in streams)
+
+
+def _fuzz_harness_error(seed: int, title: str, summary: str, detail: str) -> list[dict[str, Any]]:
+    return [_wrap_external_finding({
+        "oracle": "harness_error",
+        "track": "backend_fuzz",
+        "fixture": "backend_fuzz",
+        "title": title,
+        "summary": summary,
+        "details": detail,
+        "where": "scripts/fuzz_backend.py:main",
+        "files": ["scripts/fuzz_backend.py"],
+        "reproducible": False,
+        "repro_cmd": f"python3 scripts/fuzz_backend.py --seed {int(seed)} --json",
+    }, "backend_fuzz")]
+
+
+def _run_fuzz_backend_subprocess(seed: int) -> list[dict[str, Any]]:
+    """Run `scripts/fuzz_backend.py` in a fresh Python process so `--pull` never mixes stale and updated modules."""
+    fuzz_script = ROOT / "scripts" / "fuzz_backend.py"
+    try:
+        cp = subprocess.run(
+            [sys.executable, str(fuzz_script), "--seed", str(int(seed)), "--json"],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=180,
+        )
+    except subprocess.TimeoutExpired as exc:
+        detail = _fuzz_subprocess_detail(exc.stderr, exc.stdout) or str(exc)
+        return _fuzz_harness_error(
+            seed,
+            "fuzz_backend subprocess timed out",
+            f"fuzz_backend.py exceeded {exc.timeout}s timeout",
+            detail,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return _fuzz_harness_error(
+            seed,
+            f"fuzz_backend subprocess error: {type(exc).__name__}",
+            str(exc)[:200],
+            str(exc)[-1500:],
+        )
+    if cp.returncode in (0, 1) and cp.stdout.strip():
         try:
-            import fuzz_backend as _fb  # type: ignore[import-not-found]
-            fuzz_mod = _fb
-        except ImportError:
-            pass
-        if fuzz_mod is not None and hasattr(fuzz_mod, "run_all"):
-            raw = fuzz_mod.run_all(seed) or []
-            return [_wrap_external_finding(item, "backend_fuzz") for item in raw if isinstance(item, dict)]
+            raw = json.loads(cp.stdout)
+        except json.JSONDecodeError:
+            raw = None
+        if isinstance(raw, list):
+            findings = [_wrap_external_finding(item, "backend_fuzz") for item in raw if isinstance(item, dict)]
+            if cp.returncode == 0 or findings:
+                return findings
+    detail = _fuzz_subprocess_detail(cp.stderr, cp.stdout)
+    return _fuzz_harness_error(
+        seed,
+        f"fuzz_backend subprocess failed (exit {cp.returncode})",
+        f"fuzz_backend.py exited {cp.returncode} without valid JSON findings",
+        detail,
+    )
+
+
+def run_backend_fuzz(seed: int = 42) -> list[dict[str, Any]]:
+    """Fast deterministic backend fuzzer; delegates to `fuzz_backend` in a fresh subprocess when installed."""
+    with diag.span("bughunt", phase="backend_fuzz"):
+        # Test-injection seam only: bughunt.py never imports fuzz_backend in-process.
+        if "fuzz_backend" in sys.modules:
+            fuzz_mod = sys.modules["fuzz_backend"]
+            if fuzz_mod is not None and hasattr(fuzz_mod, "run_all"):
+                raw = fuzz_mod.run_all(seed) or []
+                return [_wrap_external_finding(item, "backend_fuzz") for item in raw if isinstance(item, dict)]
+        elif (ROOT / "scripts" / "fuzz_backend.py").is_file():
+            return _run_fuzz_backend_subprocess(seed)
 
         rng = random.Random(seed)
         findings: list[dict[str, Any]] = []

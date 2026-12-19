@@ -89,7 +89,7 @@ func runGeminiUnitTests(check: (String, Bool) -> Void) {
           && geminiClosed(1008, "Permission denied on the service.") != nil && geminiClosed(1007, "Invalid JSON payload") == nil && geminiClosed(1000, "") == nil)
     check("gemini: the Speaking voice picker lists it; its voices are Google's 30 named presets, Puck by default",
           Speech.kinds.contains { $0 == ("gemini", "Google Gemini 4 Live") } && LiveAPI.of("gemini")?.voices.count == 30 && LiveAPI.gemini.voices.contains("Zubenelgenubi")
-          && LiveAPI.of("live")?.model == "gpt-live-1.1" && LiveAPI.of("apple") == nil
+          && LiveAPI.of("live")?.model == "gpt-live-1.2" && LiveAPI.of("apple") == nil
           && { ud.removeObject(forKey: "geminiVoice"); let d = LiveAPI.gemini.voice; ud.set("Kore", forKey: "geminiVoice"); let k = LiveAPI.gemini.voice
                ud.set("marin", forKey: "geminiVoice"); let bad = LiveAPI.gemini.voice; ud.removeObject(forKey: "geminiVoice"); return d == "Puck" && k == "Kore" && bad == "Puck" }())
 

@@ -78,13 +78,13 @@ extension App {
 
         case .painted:
             discardPreopen(wid: wid)  // any unclaimed cold pre-open for this window detaches cleanly once restored layout paints
-
         case .open(let tid, let session, let ws, let cols, let rows, let run, let from, let checkFresh):
             if !run.isEmpty { greenlight.active() }  // as a typed command ("in") counts
             openPane(wid: wid, tid: tid, session: session, ws: ws, cols: cols, rows: rows, run: run,
                      from: from, web: web, checkFresh: checkFresh)  // inheritCd and term_bridge.py check the name
 
         case .focusWs(let ws, let session):
+            if !ws.isEmpty { greenlight.retractPaneBanners(ws: ws) }
             if runsScripts(ws), let at = paneTarget(ws) { termBridge.warm(host: at.host, cwd: at.cwd, from: session ?? "") }
 
         case .in(let tid, let text, let reply):
@@ -106,7 +106,10 @@ extension App {
             }
             if !termBridge.write(id: id, text: text) { ptys[id]?.write(text) }
             greenlight.active()
-            if typedKeys(text), let cwd = ptyWs[id] { ([greenlight] + l1s.values.map(\.c)).forEach { $0.typed(in: cwd) } }  // answering an agent Chief pointed at
+            if typedKeys(text) {
+                greenlight.retractPaneBanners(wid: wid, pane: tid, ws: ptyWs[id])
+                if let cwd = ptyWs[id] { ([greenlight] + l1s.values.map(\.c)).forEach { $0.typed(in: cwd) } }  // answering an agent Chief pointed at
+            }
 
         case .size(let tid, let cols, let rows):
             let id = "\(wid):\(tid)"
@@ -115,6 +118,7 @@ extension App {
 
         case .close(let tid, let session, let ws, let raw):  // you closed it: the session goes too, but an agent's own (keep) only detaches, as quitting the app does
             let id = "\(wid):\(tid)"
+            greenlight.retractPaneBanners(wid: wid, pane: tid, ws: ws)
             if let web { termFeedBatcher.clear(web: web, tid: tid) }
             let kill = App.closeEnds(raw, session: session) { self.heldElsewhere($0, except: { $0 == id }) }
             let wasBridged = termBridge.hasPane(id)

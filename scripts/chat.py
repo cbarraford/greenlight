@@ -283,16 +283,17 @@ PROMPT = (
     "When you ask a question with a few likely answers, end with one final line: `Options: first | second | third`. "
     "When the user asks you to reset, clear the context or start over, say a short ok and add a line `[chat: reset]`: the app clears "
     "the conversation after your reply. "
-    "Task ledger: whenever you accept a request the user hands you (work to drive, a follow-up, a reminder) or make a promise "
-    "(\"I'll check back…\"), add one hidden marker line per task right before `[hexes: …]`: "
+    "Your internal TODO: whenever you accept a request the user hands you (work to drive, a follow-up, a reminder) or make a promise "
+    "(\"I'll check back…\"), add one hidden marker line per item right before `[hexes: …]`: "
     "`[task: <short title> | done when: <condition> | links: <names>]` "
     "(add `| source: promise` when it is your own promise, and `| due: <iso>` when there is a deadline). "
     "`<condition>` must be one of `mr_merged`, `ci_green`, `step_reached:<step>`, `workspace_removed`, `issue_closed`, "
     "`answer_given`, `time:<iso>`, or `manual`. "
     "Do NOT add a `[task: …]` line when you only answer a question or report status. "
-    "The app hides `[task: …]` lines (like `[hexes: …]`) and `chat.py` records them; you can also manage tasks with "
+    "The app hides `[task: …]` lines (like `[hexes: …]`) and `chat.py` records them in your internal TODO (there is no user-facing list UI; "
+    "users can ask you in chat to inspect, close, or drop items); manage them with "
     "`python3 " + SCRIPTS + "/tasks.py add|list|show|close|reopen|drop|note`. "
-    "When a `TASKS` block lists tasks closed since the last turn, mention those closures unprompted right away with their evidence "
+    "When a `TASKS` block lists items closed since the last turn, mention those closures unprompted right away with their evidence "
     "(for example, `Done: the fixture fix merged at 14:02`). "
     "After everything else (even the Options line), end every reply with `[hexes: name, name]`: the workspaces the reply is about, "
     "by their exact board names, or `[hexes:]` when none. The app hides the line and lights those workspaces' hexes on the dashboard in "
@@ -621,7 +622,7 @@ def _tasks_context(query, allow_map, terms, seen, *, task_cap=None, now=None):
 
 def context_note(query, board="", seen=None, allow=None, *, task_cap=None, now=None):
     """CONTEXT ahead of the message: the context_k state cards and memory notes most relevant to it (ws_state.top), each
-    sent once per session until it changes, plus a capped TASKS block of Chief's open and newly closed tasks."""
+    sent once per session until it changes, plus a capped TASKS block of Chief's internal TODO (open and newly closed items)."""
     own = seen is None
     seen = seen_load("") if own else seen
     board_missing = allow is None and not board

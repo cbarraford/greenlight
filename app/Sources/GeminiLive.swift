@@ -110,7 +110,7 @@ struct LiveAPI {
     static func of(_ kind: String) -> LiveAPI? { [openAI, gemini].first { $0.kind == kind } }
 
     static let openAI = LiveAPI(
-        kind: "live", name: "GPT-Live", keyName: "OpenAI", model: "gpt-live-1.1", host: "api.openai.com", path: "/v1/live/sessions",
+        kind: "live", name: "GPT-Live", keyName: "OpenAI", model: "gpt-live-1.2", host: "api.openai.com", path: "/v1/live/sessions",
         keyHeader: "Authorization: Bearer ", micRate: 24000,
         voices: ["marin", "cedar", "quartz", "ripple", "vesper", "willow", "stone", "gleam", "meridian", "bossa", "tempo", "beacon", "delta", "cinder",
                  "nuri", "juni", "flitz", "brise", "sillage", "nira", "harema", "shida", "noeul"], voiceKey: "liveVoice", defaultVoice: "marin",

@@ -185,13 +185,14 @@ extension SettingsView {
     }
 
     /// Settings ▸ Speaking voice's note for the voice picked.
-    var speakingHint: String {
-        switch Speech.shared.kind {
-        case "live": return "OpenAI's GPT-Live 1.1 holds the conversation: it hears you, hands each request to \(c.name) and reads its answer. About $0.05 a minute while voice mode is on; if it fails, voice mode stops and says why (no Apple voice standing in)."
-        case "gemini": return "Google's Gemini 4 Live (preview) holds the conversation: it hears you, hands each request to \(c.name) and reads its answer. It only speaks answers to what you say: replies to typed messages, check-ins and voice mode's own notes stay on screen. Google lists about $0.005 a minute listening and $0.02 speaking, plus each turn re-reads the conversation so far; on Google's free tier what you say may be used to improve its products. If it fails, voice mode stops and says why."
+    static func speakingHint(for kind: String, assistant: String) -> String {
+        switch kind {
+        case "live": return "OpenAI's GPT-Live 1.2 holds the conversation: it hears you, hands each request to \(assistant) and reads its answer. About $0.05 a minute while voice mode is on; if it fails, voice mode stops and says why (no Apple voice standing in)."
+        case "gemini": return "Google's Gemini 4 Live (preview) holds the conversation: it hears you, hands each request to \(assistant) and reads its answer. It only speaks answers to what you say: replies to typed messages, check-ins and voice mode's own notes stay on screen. Google lists about $0.005 a minute listening and $0.02 speaking, plus each turn re-reads the conversation so far; on Google's free tier what you say may be used to improve its products. If it fails, voice mode stops and says why."
         default: return "Kokoro runs on this Mac. ElevenLabs is paid and is sent each line. Either falls back to Apple's voice."
         }
     }
+    var speakingHint: String { Self.speakingHint(for: Speech.shared.kind, assistant: c.name) }
     @ViewBuilder var chat: some View {
         box {
             ruled(ModelSelector(c: c, title: "Chat model", hint: "Changes apply from your next message.", model: $c.model, effort: $c.effort, fallbacks: $c.modelFallbacks, tier: .capable))
@@ -215,7 +216,7 @@ extension SettingsView {
             row("Speaking voice", Speech.shared.status.isEmpty ? speakingHint : Speech.shared.status) {
                 Picker("Speaking voice", selection: Binding(get: { Speech.shared.kind }, set: { ud.set($0, forKey: "speech"); preview.stop(); Speech.shared.stop(); Speech.shared.warm(); c.voiceTest = ""; c.objectWillChange.send() })) {
                     ForEach(Speech.kinds, id: \.0) { Text($0.1).tag($0.0) }
-                }.labelsHidden().fixedSize()
+                }.labelsHidden().fixedSize().background(UITestTag(id: "speakingVoicePicker"))
             }
             if Speech.shared.kind == "kokoro" { dependent(off: false) { row("Kokoro voice", "a = American, b = British; f/m = female/male.") {
                 Picker("Kokoro voice", selection: Binding(get: { Speech.shared.kokoroVoice }, set: { ud.set($0, forKey: "kokoroVoice"); c.objectWillChange.send() })) {

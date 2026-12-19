@@ -24,15 +24,17 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
         with:
           node-version: "22"
-      - timeout-minutes: 5
-        run: |
-          python3 -m venv "$RUNNER_TEMP/venv"
-          "$RUNNER_TEMP/venv/bin/pip" install -q pytest "ruff==0.17.6" "mypy<2" coverage
-          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+      - uses: ./.github/actions/setup-py-ci
       - run: ruff check scripts/ tests/ app/kokoro.py
       - run: python3 scripts/check_safety.py
+      - run: |
+          python3 scripts/tokens.py check
+          python3 scripts/icons.py check
+          python3 scripts/diffjs.py check
+          python3 scripts/web_build.py check
       - run: python3 scripts/js_lint.py
       - run: shellcheck -S warning app/*.sh scripts/*.sh .githooks/pre-commit .githooks/pre-push
+      - run: python3 scripts/mypy_ratchet.py
       - run: python3 scripts/run_py_tests.py --coverage "$RUNNER_TEMP/py-coverage.xml" --json "$RUNNER_TEMP/py-cov.json" --fail-under 85
 
   python-macos:
@@ -48,34 +50,44 @@ jobs:
       GIT_COMMITTER_EMAIL: ci@localhost
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.13"
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
         with:
           node-version: "22"
+      - name: Cache tmux 3.7b
+        id: tmux-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ~/.cache/gl-tmux-3.7b
+          key: xcode-27-tmux-3.7b-v1
       - name: Install shellcheck and tmux 3.7b
         timeout-minutes: 5
         # Match the test Mac. tmux 3.8 changed copy-mode drag behavior covered by test_tmux_scroll.py.
         run: |
           set -euo pipefail
-          HOMEBREW_NO_AUTO_UPDATE=1 brew install shellcheck libevent ncurses pkgconf utf8proc
-          cd "$RUNNER_TEMP"
-          curl --fail --location --retry 3 --silent --show-error \
-            --output tmux-3.7b.tar.gz https://github.com/tmux/tmux/releases/download/3.7b/tmux-3.7b.tar.gz
-          printf '%s  %s\n' 87f2e99e3b685973f2ca002ffd6ed7e51a5744f7009daae5a15670b6d532db96 tmux-3.7b.tar.gz | shasum -a 256 -c
-          tar -xzf tmux-3.7b.tar.gz
-          cd tmux-3.7b
-          tools="$RUNNER_TEMP/nightly-tools"
-          ncurses="$(brew --prefix ncurses)"
-          export PKG_CONFIG_PATH="$ncurses/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
-          ./configure --prefix="$tools" --enable-utf8proc
-          make -j"$(sysctl -n hw.ncpu)"
-          make install
+          HOMEBREW_NO_AUTO_UPDATE=1 brew install shellcheck libevent ncurses utf8proc
+          tools="$HOME/.cache/gl-tmux-3.7b"
+          if [ ! -x "$tools/bin/tmux" ]; then
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install pkgconf
+            cd "$RUNNER_TEMP"
+            curl --fail --location --retry 3 --silent --show-error \
+              --output tmux-3.7b.tar.gz https://github.com/tmux/tmux/releases/download/3.7b/tmux-3.7b.tar.gz
+            printf '%s  %s\n' 87f2e99e3b685973f2ca002ffd6ed7e51a5744f7009daae5a15670b6d532db96 tmux-3.7b.tar.gz | shasum -a 256 -c
+            tar -xzf tmux-3.7b.tar.gz
+            cd tmux-3.7b
+            ncurses="$(brew --prefix ncurses)"
+            export PKG_CONFIG_PATH="$ncurses/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+            ./configure --prefix="$tools" --enable-utf8proc
+            make -j"$(sysctl -n hw.ncpu)"
+            make install
+          fi
           "$tools/bin/tmux" -V
           echo "$tools/bin" >> "$GITHUB_PATH"
-      - timeout-minutes: 5
-        run: |
-          python3 -m venv "$RUNNER_TEMP/venv"
-          "$RUNNER_TEMP/venv/bin/pip" install -q pytest "ruff==0.17.6"  # pinned like Linux; suites shell out to ruff
-          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+      - uses: ./.github/actions/setup-py-ci
+        with:
+          minimal: "true"
       - run: python3 scripts/run_py_tests.py
 
   js-full-coverage:
@@ -90,21 +102,9 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
         with:
           node-version: "22"
-      - timeout-minutes: 10
-        env:
-          BROWSER: ${{ matrix.browser }}
-        run: |
-          PW_DIR="$HOME/.cache/gl-pw-1.65.1-$BROWSER"
-          MARKER="$PW_DIR/.ready-1.65.1-$BROWSER"
-          if [ ! -f "$MARKER" ]; then
-            mkdir -p "$PW_DIR"
-            cd "$PW_DIR"
-            [ -f package.json ] || npm init -y >/dev/null 2>&1
-            npm install --no-save --save-exact "playwright-core@1.65.1"
-            npx playwright-core install --with-deps "$BROWSER"
-            touch "$MARKER"
-          fi
-          echo "NODE_PATH=$PW_DIR/node_modules" >> "$GITHUB_ENV"
+      - uses: ./.github/actions/setup-playwright
+        with:
+          browser: ${{ matrix.browser }}
       - env:
           BROWSER: ${{ matrix.browser }}
         run: |
@@ -122,3 +122,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - run: command -v tmux >/dev/null 2>&1 || { echo "::error::tmux is not on the runner PATH (actions-runner/.path); install it on the host, CI does not"; exit 1; }
       - run: python3 scripts/swift_coverage.py --include-ui --fail-under-logic 80 --json "$RUNNER_TEMP/swift-cov.json"
+      - name: Reap any stray coverage binary
+        if: always()
+        run: pkill -x Greenlight-cov 2>/dev/null || true
+      - name: Upload failure crash reports
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: swift-cov-diag-${{ github.run_id }}-${{ github.run_attempt }}
+          retention-days: 7
+          if-no-files-found: ignore
+          path: ~/Library/Logs/DiagnosticReports/Greenlight*.ips

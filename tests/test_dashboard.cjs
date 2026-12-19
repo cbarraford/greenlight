@@ -1371,15 +1371,25 @@ test("connecting: after 15s with no update it says so, and Retry says hello to t
   assert.equal(await page.evaluate(() => CONN.refocus), false, "the refocus flag outlived its retry");
 });
 
-test("the bar offers Overview, List, Full send and Chief's list; a stored view that's gone (the old CI view) opens on Overview", async page => {
-  assert.deepEqual(await page.$$eval("#bar .seg button", es => es.map(e => e.textContent)), ["Overview", "List", "Full send", "Chief's list"], "none in full send or tasks: no count");
-  for (const [view, on] of [["ci", "Overview"], ["list", "List"], ["fullsend", "Full send"], ["tasks", "Chief's list"]]) {
+test("the bar offers Overview, List and Full send; a stored view that's gone (the old CI or tasks view) opens on Overview", async page => {
+  assert.deepEqual(await page.$$eval("#bar .seg button", es => es.map(e => e.textContent)), ["Overview", "List", "Full send"], "none in full send: no count");
+  for (const [view, on] of [["ci", "Overview"], ["tasks", "Overview"], ["list", "List"], ["fullsend", "Full send"]]) {
     const p = await boot(page.context().browser(), {view});
     try {
       assert.deepEqual(await p.$$eval("#bar .seg button[aria-pressed=true]", es => es.map(e => e.textContent)), [on], view);
       assert.deepEqual(p._errs, [], view);
     } finally { await p.close() }
   }
+  // Legacy tasks payloads, stale mc.glance("tasks") calls, and saved relaunch view="tasks" stay harmless no-ops.
+  await page.evaluate(s => {
+    mc.update({...s, tasks: [{id: "t-legacy01", text: "Legacy task", status: "open", stalled: true}]});
+    mc.glance("tasks");
+    mc.restoreState({view: "tasks"});
+  }, SNAP);
+  assert.deepEqual(await page.$$eval("#bar .seg button[aria-pressed=true]", es => es.map(e => e.textContent)), ["Overview"]);
+  assert.equal(await page.locator("#bar .seg button[data-view=tasks]").count(), 0);
+  assert.equal(await page.locator("#chief-list").count(), 0);
+  assert.deepEqual(page._errs, []);
 });
 /* ---------- Full send ---------- */
 const fsSnap = (over = {}) => {  // plan-a needs you, plan-b works, plan-c is Chief's
@@ -1441,7 +1451,7 @@ const fsDrag = async (page, from) => {  // a pointer drag from an element onto t
 };
 test("full send: the bar reads Overview, List, Full send with its count; picking it sticks, and so does the palette's", async page => {
   await page.evaluate(s => mc.update(s), fsSnap());
-  assert.deepEqual(await page.$$eval("#bar .seg button .sl", es => es.map(e => e.textContent)), ["Overview", "List", "Full send", "Chief's list"]);
+  assert.deepEqual(await page.$$eval("#bar .seg button .sl", es => es.map(e => e.textContent)), ["Overview", "List", "Full send"]);
   assert.equal(await page.textContent("#bar .seg button[data-view=fullsend] .fsn"), "1");
   assert.equal(await page.locator("#bar .seg button[data-view=fullsend] svg[data-icon=bolt]").count(), 1, "the segment has no bolt");
   await page.click("#bar .seg button[data-view=fullsend]");
@@ -4549,7 +4559,7 @@ const SEARCH_PS = () => [
   {...puck("center-search-fuzzy", "Make the Center search fuzzy", "working")},
   {...puck("login-retry", "Retry the login after a token expires", "working"), mr: {iid: 412, ref: "#412", forge: "github", state: "opened", title: "Retry login on 401", labels: ["auth"], milestone: {title: "v9"}, source_branch: "fix/login-401", target_branch: "main"}},
   {...puck("dock-hover", "Dock hover cards", "waiting"), host: "minibox", agent: {...puck("x", "", "waiting").agent, type: "codex", asking: {text: "Should I use the accent token?"}}},
-  {...puck("old-thing", "Old work on the quarantined jobs", "working"), state: "done",
+  {...puck("old-thing", "Old work on the quarantined jobs", "done"), state: "done",
     activity: [{ts: 1765000000, kind: "event", summary: "Merged after the flaky webkit test passed", detail: "rebased onto main", ok: true}]},  // ws_state's shape, as dash.py sends it
 ];
 const CRASH_PS = () => [{...puck("boom", "", "working"), state: "crashed"}, puck("crash-fix", "Fix the crash on startup", "working"),
@@ -4625,7 +4635,7 @@ const LIST_PS = () => [
   {...puck("tie-a", "Tie", "working"), agent: {...puck("x", "", "working").agent, idle_h: 1}},
   {...puck("tie-b", "Tie", "working"), agent: {...puck("x", "", "working").agent, idle_h: 9}},
   {...puck("kraken-parked", "Parked", "working"), hidden: true},
-  {...puck("old-thing", "Old work", "working"), state: "done"},
+  {...puck("old-thing", "Old work", "done"), state: "done"},
 ];
 test("search: the list puts the best match's group and row first; Enter opens the row on top; the note sees past the chip", async page => {
   await page.evaluate(ps => { mc.update({ts: 2, scanned: 2, pucks: ps}); ui.view = "list"; render() }, LIST_PS());
@@ -4693,8 +4703,8 @@ test("search: Esc clears, then leaves the field, never backs out of a stack; Ent
 
 test("search: the overview says what it found and where the rest are: parked, in Full send; shelf matches lead", async page => {
   const ps = [...SEARCH_PS(), {...puck("parked-login", "Login later", "working"), hidden: true, step: "ci_green"}, {...puck("fs-login", "Login by Chief", "working"), full_send: true},
-    ...Array.from({length: 40}, (_, i) => ({...puck(`done-${String(i).padStart(2, "0")}`, "Done", "working"), state: "done"})),
-    {...puck("zz-done-login", "Login done", "working"), state: "done"}];
+    ...Array.from({length: 40}, (_, i) => ({...puck(`done-${String(i).padStart(2, "0")}`, "Done", "done"), state: "done"})),
+    {...puck("zz-done-login", "Login done", "done"), state: "done"}];
   await page.evaluate(ps => mc.update({ts: 2, scanned: 2, pucks: ps}), ps);
   await page.fill("#q", "login");
   assert.equal(await page.textContent(".whead .qnote span"), "2 matches");
@@ -4747,7 +4757,7 @@ test("search: a workspace changed in place (steward on, a goal saved) is found w
 const FIT_PS = n => [  // n of each kind the note counts: 1 is the least it says, 12 its two-digit labels
   puck("center-search-fuzzy", "Make the Center search fuzzy", "working"),
   {...puck("login-retry", "Retry the login after a token expires", "working"), mr: {iid: 412, ref: "#412", forge: "github", state: "opened", title: "Retry login on 401"}},
-  {...puck("zz-done-login", "Login done", "working"), state: "done"},
+  {...puck("zz-done-login", "Login done", "done"), state: "done"},
   ...Array.from({length: n}, (_, i) => [puck(`ask-login-${i}`, "Login question", "waiting"), {...puck(`parked-login-${i}`, "Login later", "working"), hidden: true},
     {...puck(`fs-login-${i}`, "Login by Chief", i ? "working" : "waiting"), full_send: true}]).flat(),
 ];
@@ -5277,6 +5287,33 @@ test("Antigravity's meter reads its own windows: a full Claude + GPT pool stays 
   await page.click("#foot .um[data-id=agy]");
   assert.doesNotMatch(await page.textContent("#umpop"), /No limit windows/);
   await page.keyboard.press("Escape");
+});
+
+test("Antigravity 5h and weekly pools render cleanly under Gemini and Claude + GPT without duplicating labels", async page => {
+  const r5h = NOW_S() + 10800, r1w = NOW_S() + 5 * 86400, r3p = NOW_S() + 86400;
+  const usage = [{
+    id: "agy", name: "Antigravity", state: "ok", plan: "Google AI Ultra", at: NOW_S(),
+    windows: [{label: "5h", pct: 19.5, resets: r5h}, {label: "Week", pct: 59.7, resets: r1w}],
+    pools: [
+      {label: "5h", pct: 19.5, resets: r5h, family: "Gemini"},
+      {label: "Week", pct: 59.7, resets: r1w, family: "Gemini"},
+      {label: "5h", pct: 0, resets: null, family: "Claude + GPT"},
+      {label: "Week", pct: 100, resets: r3p, family: "Claude + GPT"},
+    ],
+  }];
+  await page.evaluate(u => mc.update({...u, ts: Date.now() / 1000}), {...SNAP, usage});
+  const [m] = (await meters(page)).filter(x => x.id === "agy");
+  assert.match(m.text, /^60%(?:4d 23h|5d 0h)$/, "footer headline picks the tightest Gemini window (Week over 5h), ignoring Claude + GPT 100%");
+  assert.equal(m.tone, "", "headline stays neutral when only Claude + GPT is at 100%");
+  assert.match(m.title, /Gemini 5h: 20% used[\s\S]*Gemini Week: 60% used[\s\S]*Claude \+ GPT 5h: 0% used[\s\S]*Claude \+ GPT Week: 100% used/);
+  assert.doesNotMatch(m.title, /Gemini Gemini|Claude \+ GPT Claude/, "tooltips never repeat family names");
+  await page.click("#foot .um[data-id=agy]");
+  assert.deepEqual(await page.locator("#umpop .uwin .ul").allTextContents(), ["5h", "Week", "5h", "Week"]);
+  assert.deepEqual(await page.locator("#umpop .uwin .upct").allTextContents(), ["20%", "60%", "0%", "100%"]);
+  const notes = await page.locator("#umpop .unote").allTextContents();
+  assert.deepEqual(notes.slice(0, 2), ["Gemini", "Claude + GPT"]);
+  await page.keyboard.press("Escape");
+  assert.equal(await page.$("#umpop"), null);
 });
 
 test("usage meters: one per agent at the footer's right end, in config order: normal, near the limit, n/a and failed", async page => {
@@ -7608,299 +7645,6 @@ test("relaunch state: saveState + mc.restoreState restore view, list scroll, sel
   }
 });
 
-/* ---------- Chief's list (#646): empty, open, waiting, stalled, done, actions, hexes, glance & narrow layout ---------- */
-function tasksSnap(taskList){
-  const s = structuredClone(SNAP);
-  s.ts = Math.floor(Date.now() / 1000);
-  s.scanned = s.ts;
-  s.tasks = taskList;
-  return s;
-}
-
-test("chief's list: empty state renders cleanly with no count badge and works with zero workspaces", async page => {
-  await page.evaluate(s => mc.update(s), {...tasksSnap([]), pucks: []});
-  assert.equal(await page.locator("#bar .seg button[data-view=tasks] .fsn").count(), 0);
-  assert.equal(await page.locator("#bar .seg button[data-view=tasks]").isDisabled(), false);
-  assert.equal(await page.locator("#bar .seg button[data-view=overview]").isDisabled(), true);
-  assert.equal(await page.locator("#bar .seg button[data-view=list]").isDisabled(), true);
-  await page.click("#bar .seg button[data-view=tasks]");
-  assert.equal(await page.getAttribute("#bar .seg button[data-view=tasks]", "aria-pressed"), "true");
-  assert.match(await page.textContent("#chief-list .clempty h3"), /Chief's list is clear/);
-  assert.equal(await page.locator("#chief-list .clrow").count(), 0);
-  // Zero-workspace board never traps the user in Chief's list or List: Overview becomes clickable to return.
-  assert.equal(await page.locator("#bar .seg button[data-view=overview]").isDisabled(), false);
-  await page.click("#bar .seg button[data-view=overview]");
-  assert.equal(await page.getAttribute("#bar .seg button[data-view=overview]", "aria-pressed"), "true");
-  await page.evaluate(() => { ui.view = "list"; render() });
-  assert.equal(await page.locator("#bar .seg button[data-view=overview]").isDisabled(), false);
-  await page.click("#bar .seg button[data-view=overview]");
-  assert.equal(await page.getAttribute("#bar .seg button[data-view=overview]", "aria-pressed"), "true");
-});
-
-test("chief's list: renders stalled, open, waiting and done states with hexes, next check, last note and search", async page => {
-  const now = Math.floor(Date.now() / 1000);
-  const sample = [
-    {id: "t-aaaa1111", ts: now - 100000, status: "open", stalled: true, text: "Unstick flaky CI job",
-      done_when: "ci_green", due: "2026-12-16T10:00:00Z", due_ts: now - 7200, next_check: now + 300,
-      links: {workspaces: ["plan-a", "gone-ws"], mr: "#42", issue: null, chat: "main"},
-      last_note: "CI failed on timeout twice", last_note_ts: now - 3600, evidence: null, closed_at: null},
-    {id: "t-bbbb2222", ts: now - 1800, status: "open", stalled: false, text: "Ship release notes",
-      done_when: "mr_merged", due: "2026-12-17T18:00:00Z", due_ts: now + 7200, next_check: now + 1800,
-      links: {workspaces: ["plan-b"], mr: "#99", issue: null, chat: "main"},
-      last_note: "waiting on final review", last_note_ts: now - 600, evidence: null, closed_at: null},
-    {id: "t-cccc3333", ts: now - 3600, status: "waiting", stalled: false, text: "Wait on partner API key",
-      done_when: "manual", due: null, due_ts: null, next_check: now + 3600,
-      links: {workspaces: [], mr: null, issue: "#12", chat: "main"},
-      last_note: "pinged ops team", last_note_ts: now - 900, evidence: null, closed_at: null},
-    {id: "t-dddd4444", ts: now - 7200, status: "done", stalled: false, text: "Fixture fix merged",
-      done_when: "mr_merged", due: null, due_ts: null, next_check: null,
-      links: {workspaces: ["plan-b"], mr: "#77", issue: null, chat: "main"},
-      last_note: "closed: PR #77 merged at 14:02", last_note_ts: now - 300, evidence: "PR #77 merged at 14:02", closed_at: now - 300},
-  ];
-  await page.evaluate(s => mc.update(s), tasksSnap(sample));
-  // Top bar badge shows stalled count with amber attention class.
-  assert.equal(await page.textContent("#bar .seg button[data-view=tasks] .fsn"), "1");
-  assert.equal(await page.locator("#bar .seg button[data-view=tasks] .fsn.asks").count(), 1);
-  await page.click("#bar .seg button[data-view=tasks]");
-
-  // Sections appear in order: stalled, open, waiting, done.
-  assert.deepEqual(await page.$$eval("#chief-list .clsec", es => es.map(e => e.dataset.sec)), ["stalled", "open", "waiting", "done"]);
-  assert.equal(await page.locator(".clrow[data-task=t-aaaa1111]").getAttribute("data-state"), "stalled");
-  assert.equal(await page.locator(".clrow[data-task=t-aaaa1111] .clgl svg").getAttribute("data-icon"), "needs-fill");
-  assert.match(await page.textContent(".clrow[data-task=t-aaaa1111] .clmeta"), /Overdue/);
-  assert.match(await page.textContent(".clrow[data-task=t-aaaa1111] .clmeta"), /Next check in/);
-  assert.match(await page.textContent(".clrow[data-task=t-aaaa1111] .clnote"), /CI failed on timeout twice/);
-  // Linked workspaces render as mini hex SVGs: live workspace is a button, absent workspace is a static chip.
-  assert.equal(await page.locator(".clrow[data-task=t-aaaa1111] button.clhex[data-ws=plan-a] svg polygon").count(), 1);
-  assert.equal(await page.locator(".clrow[data-task=t-aaaa1111] span.clhex.gone[data-ws=gone-ws] svg polygon").count(), 1);
-  // Done row shows evidence and collapses/expands via keyboard Enter while keeping focus on the toggle button.
-  assert.match(await page.textContent(".clrow[data-task=t-dddd4444] .clnote"), /PR #77 merged at 14:02/);
-  await page.focus("#cl-done-toggle");
-  await page.keyboard.press("Enter");
-  assert.equal(await page.locator(".clsec[data-sec=done] .clrows").isVisible(), false);
-  assert.equal(await page.evaluate(() => document.activeElement?.id), "cl-done-toggle", "fold toggle keeps keyboard focus");
-  await page.keyboard.press("Enter");
-  assert.equal(await page.locator(".clsec[data-sec=done] .clrows").isVisible(), true);
-
-  // Search filters Chief's list without showing a dead "Show parked" button, and Clear search recovers.
-  const withParked = tasksSnap(sample);
-  withParked.pucks.push({...puck("parked-partner", "Parked partner", "working"), hidden: true});
-  await page.evaluate(s => mc.update(s), withParked);
-  await page.fill("#q", "partner");
-  assert.equal(await page.locator("#chief-list .clrow").count(), 1);
-  assert.equal(await page.locator(".clrow[data-task=t-cccc3333]").count(), 1);
-  assert.equal(await page.locator("#chief-list .qnote button").count(), 0, "no parked/board workspace buttons on Chief's list");
-  await page.fill("#q", "nonexistent-needle");
-  assert.match(await page.textContent("#chief-list .clempty h3"), /No matching tasks/);
-  await page.click("#chief-list .clempty button");
-  assert.equal(await page.locator("#chief-list .clrow").count(), 4);
-
-  // Blocked task with stalled: false still renders in the Stalled section.
-  await page.evaluate(s => mc.update(s), tasksSnap([{id: "t-eeee5555", ts: now - 60, status: "blocked", stalled: false,
-    text: "Blocked task", done_when: "manual", links: {workspaces: []}, last_note: "created", last_note_ts: now - 60}]));
-  assert.equal(await page.locator(".clsec[data-sec=stalled] .clrow[data-task=t-eeee5555]").count(), 1);
-  assert.equal(await page.locator(".clrow[data-task=t-eeee5555] .clnote").count(), 0, "bare 'created' note stays hidden");
-
-  // Restore populated sample, then clicking a linked workspace hex opens that workspace page.
-  await page.evaluate(s => mc.update(s), tasksSnap(sample));
-  await page.click(".clrow[data-task=t-bbbb2222] button.clhex[data-ws=plan-b]");
-  assert.equal(await page.evaluate(() => ui.page?.name), "plan-b");
-  // mc.glance("tasks") jumps straight back to Chief's list.
-  await page.evaluate(() => mc.glance("tasks"));
-  assert.equal(await page.evaluate(() => ui.page === null && ui.view === "tasks"), true);
-});
-
-test("chief's list: nudge, close, drop, chat actions and narrow 480px layout with long title", async page => {
-  const now = Math.floor(Date.now() / 1000);
-  const longTitle = "Very long task title that spans over one hundred characters to verify buttons never clip at four hundred eighty pixels wide";
-  const sample = [
-    {id: "t-1111aaaa", ts: now - 1200, status: "open", stalled: false, text: longTitle,
-      done_when: "mr_merged", due: null, due_ts: null, next_check: now + 900,
-      links: {workspaces: ["plan-a"], mr: "#50", issue: null, chat: "main"},
-      last_note: "watching CI", last_note_ts: now - 120, evidence: null, closed_at: null},
-    {id: "t-2222bbbb", ts: now - 900, status: "waiting", stalled: false, text: "Drop candidate",
-      done_when: "manual", due: null, due_ts: null, next_check: now + 900,
-      links: {workspaces: [], mr: null, issue: null, chat: "main"},
-      last_note: "created", last_note_ts: now - 900, evidence: null, closed_at: null},
-  ];
-  await page.evaluate(s => mc.update(s), tasksSnap(sample));
-  await page.click("#bar .seg button[data-view=tasks]");
-
-  // Narrow viewport: no button clips outside the 480px viewport.
-  await page.setViewportSize({width: 480, height: 800});
-  const boxes = await page.locator(".clrow[data-task=t-1111aaaa] .clact button").evaluateAll(bs => bs.map(b => {
-    const r = b.getBoundingClientRect();
-    return {act: b.dataset.act, left: r.left, right: r.right, width: r.width};
-  }));
-  assert.equal(boxes.length, 4);
-  for (const bx of boxes) assert.ok(bx.left >= 0 && bx.right <= 480 && bx.width > 0, `clipped at 480px: ${JSON.stringify(bx)}`);
-
-  // Check now (nudge) via keyboard keeps focus inside Chief's list while busy, then updates row.
-  await page.focus(".clrow[data-task=t-1111aaaa] button[data-act=nudge]");
-  await page.keyboard.press("Enter");
-  assert.deepEqual(await posts(page, "chiefTask"), [{cmd: "chiefTask", op: "nudge", id: "t-1111aaaa"}]);
-  assert.equal(await page.locator(".clrow[data-task=t-1111aaaa] button[data-act=nudge]").isDisabled(), true);
-  assert.equal(await page.evaluate(() => !!document.activeElement?.closest("#chief-list")), true, "focus stays inside Chief's list when action button disables");
-  await page.evaluate(ts => mc.chiefTask({ok: true, op: "nudge", id: "t-1111aaaa", summary: "Checked: still open",
-    task: {id: "t-1111aaaa", ts: ts - 1200, status: "open", stalled: false, text: "Checked title",
-      done_when: "mr_merged", next_check: ts + 3600, links: {workspaces: ["plan-a"], mr: "#50"},
-      last_note: "checked now", last_note_ts: ts}}), now);
-  assert.match(await page.textContent(".clrow[data-task=t-1111aaaa] .clnote"), /checked now/);
-
-  // Chat action opens Chief chat about the task.
-  await page.click(".clrow[data-task=t-1111aaaa] button[data-act=chat]");
-  const asks = await posts(page, "askChief");
-  assert.equal(asks.length, 1);
-  assert.match(asks[0].text, /t-1111aaaa/);
-
-  // Close moves task into Recently done.
-  await page.click(".clrow[data-task=t-1111aaaa] button[data-act=close]");
-  assert.deepEqual((await posts(page, "chiefTask")).at(-1), {cmd: "chiefTask", op: "close", id: "t-1111aaaa"});
-  await page.evaluate(ts => mc.chiefTask({ok: true, op: "close", id: "t-1111aaaa",
-    task: {id: "t-1111aaaa", ts: ts - 1200, status: "done", stalled: false, text: "Checked title",
-      done_when: "mr_merged", next_check: null, links: {workspaces: ["plan-a"], mr: "#50"},
-      last_note: "closed: closed from Center", last_note_ts: ts, closed_at: ts}}), now);
-  assert.equal(await page.locator(".clsec[data-sec=done] .clrow[data-task=t-1111aaaa]").count(), 1);
-
-  // Drop removes the task from the list; an error re-enables buttons first.
-  await page.click(".clrow[data-task=t-2222bbbb] button[data-act=drop]");
-  await page.evaluate(() => mc.chiefTask({ok: false, op: "drop", id: "t-2222bbbb", error: "host unreachable"}));
-  assert.equal(await page.locator(".clrow[data-task=t-2222bbbb] button[data-act=drop]").isDisabled(), false);
-  await page.click(".clrow[data-task=t-2222bbbb] button[data-act=drop]");
-  await page.evaluate(() => mc.chiefTask({ok: true, op: "drop", id: "t-2222bbbb"}));
-  assert.equal(await page.locator(".clrow[data-task=t-2222bbbb]").count(), 0);
-
-  // Cross-window broadcast (wasBusy === false) updates Chief's list silently without popping a duplicate toast.
-  if (await page.locator(".toast .btn.x").count()) await page.click(".toast .btn.x");
-  assert.equal(await page.locator(".toast").count(), 0, "toast dismissed before broadcast check");
-  await page.evaluate(ts => mc.chiefTask({ok: true, op: "nudge", id: "t-1111aaaa", summary: "Broadcast update",
-    task: {id: "t-1111aaaa", ts: ts - 1200, status: "done", stalled: false, text: "Peer updated title",
-      done_when: "mr_merged", next_check: null, links: {workspaces: ["plan-a"], mr: "#50"},
-      last_note: "closed: peer", last_note_ts: ts, closed_at: ts}}), now);
-  assert.match(await page.textContent(".clrow[data-task=t-1111aaaa] .cltitle"), /Peer updated title/);
-  assert.equal(await page.locator(".toast").count(), 0, "peer broadcast does not pop a toast");
-});
-
-test("chief's list: mc.paths scopes rows, badge counts, empty state, search, dual-host and workspace hex chips (#737)", async page => {
-  const now = Math.floor(Date.now() / 1000);
-  const s = tasksSnap([]);
-  s.pucks = [
-    {...puck("ws-alpha", "Alpha work", "working"), path: "/wt/alpha/ws-alpha", branch: "ws-beta", repo: "alpha", project: "acme/alpha", _runHost: "devbox"},
-    {...puck("ws-beta", "Beta work", "working"), path: "/wt/beta/ws-beta", repo: "beta", project: "acme/beta", _runHost: "devbox"},
-    {...puck("beta", "Beta checkout", "working"), path: "/wt/beta/beta", repo: "beta", project: "acme/beta", _runHost: "devbox"},
-    {...puck("twin-ws", "Twin on devbox", "working"), path: "/wt/alpha/twin-ws", repo: "alpha", project: "acme/alpha", _runHost: "devbox"},
-    {...puck("twin-ws", "Twin on local", "working"), path: "/wt/beta/twin-ws", repo: "beta", project: "acme/beta", _runHost: "local"},
-    {...puck("shared-idle", "Beta active twin", "working"), path: "/wt/beta/shared-idle", repo: "beta", project: "acme/beta", _runHost: "devbox"},
-    {...puck("live-dir-ws", "Dir live work", "working"), path: "/wt/dirproj/live-dir-ws", repo: "dirrepo", project: "acme/dirproj", _runHost: "devbox"},
-  ];
-  s.trees = [
-    {name: "shared-idle", path: "/wt/alpha/shared-idle", project: "alpha", branch: "feat/shared-idle", _runHost: "devbox"},
-  ];
-  s.tasks = [
-    {id: "t-a-ws", ts: now - 100000, status: "open", stalled: true, text: "Alpha stalled task",
-      done_when: "ci_green", links: {workspaces: ["ws-alpha"], mr: "#1", issue: null, chat: "main"},
-      projects: ["acme/alpha"], paths: ["/wt/alpha/ws-alpha"], _runHost: "devbox", last_note: "CI red", last_note_ts: now - 300},
-    {id: "t-a-gone", ts: now - 7200, status: "done", stalled: false, text: "Alpha cleaned-up task",
-      done_when: "workspace_removed", links: {workspaces: ["gone-alpha"], mr: null, issue: null, chat: "main"},
-      projects: ["acme/alpha"], paths: ["/wt/alpha/gone-alpha"], _runHost: "devbox", evidence: "removed", closed_at: now - 200},
-    {id: "t-a-unlinked", ts: now - 1800, status: "open", stalled: false, text: "Alpha unlinked reminder",
-      done_when: "manual", links: {workspaces: [], mr: null, issue: null, chat: "main_window"},
-      projects: ["acme/alpha"], paths: [], _runHost: "devbox", last_note: "created", last_note_ts: now - 1800},
-    {id: "t-a-slash", ts: now - 1500, status: "open", stalled: false, text: "Alpha slashed branch",
-      done_when: "manual", links: {workspaces: ["feat/beta"], mr: null, issue: null, chat: "main"},
-      projects: ["acme/alpha"], paths: [], _runHost: "devbox", last_note: "created", last_note_ts: now - 1500},
-    {id: "t-a-idle-tree", ts: now - 1400, status: "open", stalled: false, text: "Alpha idle tree task",
-      done_when: "manual", links: {workspaces: ["shared-idle"], mr: null, issue: null, chat: "main"},
-      projects: [], paths: [], _runHost: "devbox", last_note: "created", last_note_ts: now - 1400},
-    {id: "t-a-tree-branch", ts: now - 1350, status: "open", stalled: false, text: "Alpha tree branch task",
-      done_when: "manual", links: {workspaces: ["feat/shared-idle"], mr: null, issue: null, chat: "main"},
-      projects: [], paths: [], _runHost: "devbox", last_note: "created", last_note_ts: now - 1350},
-    {id: "t-b-ws", ts: now - 1200, status: "open", stalled: false, text: "Beta active task",
-      done_when: "mr_merged", links: {workspaces: ["ws-beta"], mr: "#2", issue: null, chat: "main"},
-      projects: ["acme/beta"], paths: ["/wt/beta/ws-beta"], _runHost: "devbox", last_note: "in review", last_note_ts: now - 100},
-    {id: "t-b-mr-url", ts: now - 900, status: "waiting", stalled: false, text: "Beta legacy URL MR task",
-      done_when: "mr_merged", links: {workspaces: [], mr: "https://gitlab.example.com/acme/beta/-/merge_requests/99", issue: null, chat: "main"},
-      _runHost: "devbox", last_note: "waiting", last_note_ts: now - 50},
-    {id: "t-other-org", ts: now - 800, status: "open", stalled: false, text: "Other org alpha namesake",
-      done_when: "mr_merged", links: {workspaces: [], mr: "otherorg/alpha#5", issue: null, chat: "main"},
-      _runHost: "devbox", last_note: "created", last_note_ts: now - 800},
-    {id: "t-twin-local", ts: now - 700, status: "open", stalled: false, text: "Local twin beta task",
-      done_when: "manual", links: {workspaces: ["twin-ws"], mr: null, issue: null, chat: "main"},
-      projects: [], paths: [], _runHost: "local", last_note: "created", last_note_ts: now - 700},
-    {id: "t-devbox-twin-cross", ts: now - 650, status: "open", stalled: false, text: "Devbox cross host twin",
-      done_when: "manual", links: {workspaces: ["twin-ws", "ws-beta"], mr: null, issue: null, chat: "main"},
-      projects: [], paths: [], _runHost: "devbox", last_note: "created", last_note_ts: now - 650},
-    {id: "t-dir-only", ts: now - 620, status: "open", stalled: false, text: "Dir-only cleaned task",
-      done_when: "manual", links: {workspaces: ["old-dir-ws"], mr: null, issue: null, chat: "main"},
-      projects: [], paths: ["/wt/dirproj/old-dir-ws"], _runHost: "devbox", last_note: "created", last_note_ts: now - 620},
-    {id: "t-dir-live", ts: now - 615, status: "open", stalled: false, text: "Dir-only live puck task",
-      done_when: "manual", links: {workspaces: ["live-dir-ws"], mr: null, issue: null, chat: "main"},
-      projects: [], paths: [], _runHost: "devbox", last_note: "created", last_note_ts: now - 615},
-    {id: "t-dir-mr", ts: now - 610, status: "open", stalled: false, text: "Dir-only project MR task",
-      done_when: "mr_merged", links: {workspaces: [], mr: "acme/dirproj#11", issue: null, chat: "main"},
-      projects: ["acme/dirproj"], paths: [], _runHost: "devbox", last_note: "created", last_note_ts: now - 610},
-    {id: "t-cross", ts: now - 600, status: "open", stalled: false, text: "Cross-project coordination",
-      done_when: "manual", links: {workspaces: ["ws-alpha", "ws-beta"], mr: null, issue: null, chat: "main"},
-      projects: [], paths: [], _runHost: "devbox", last_note: "created", last_note_ts: now - 600},
-    {id: "t-global", ts: now - 500, status: "waiting", stalled: false, text: "Global unscoped task",
-      done_when: "manual", links: {workspaces: [], mr: null, issue: null, chat: "main"},
-      projects: [], paths: [], _runHost: "devbox", last_note: "created", last_note_ts: now - 500},
-  ];
-  await page.evaluate(snap => mc.update(snap), s);
-  await page.click("#bar .seg button[data-view=tasks]");
-
-  // All projects: all 16 tasks visible; stalled count is 1 (with asks class).
-  assert.equal(await page.locator("#chief-list .clrow").count(), 16);
-  assert.equal(await page.textContent("#bar .seg button[data-view=tasks] .fsn"), "1");
-  assert.equal(await page.locator("#bar .seg button[data-view=tasks] .fsn.asks").count(), 1);
-
-  // Select alpha: alpha tasks + idle tree + tree branch + cross + devbox twin cross + global (9 total: 8 active, 1 stalled, 1 done).
-  // Note ws-alpha has branch "ws-beta", proving exact out-of-view name "ws-beta" is NOT shadowed by in-view branch match!
-  await page.evaluate(() => mc.paths(["/wt/alpha/ws-alpha", "/wt/alpha/twin-ws", "/wt/alpha/shared-idle"], ["alpha"]));
-  const alphaIds = await page.$$eval("#chief-list .clrow", es => es.map(e => e.dataset.task).sort());
-  assert.deepEqual(alphaIds, ["t-a-gone", "t-a-idle-tree", "t-a-slash", "t-a-tree-branch", "t-a-unlinked", "t-a-ws", "t-cross", "t-devbox-twin-cross", "t-global"]);
-  assert.equal(await page.textContent("#bar .seg button[data-view=tasks] .fsn"), "1");
-  assert.equal(await page.getAttribute("#bar .seg button[data-view=tasks]", "aria-label"), "Chief's list, 8 open, 1 stalled");
-  // Cross-project task's in-view hex chip is a clickable button, while out-of-scope ws-beta is a non-clickable span (never shadowed by ws-alpha's branch).
-  assert.equal(await page.locator(".clrow[data-task=t-cross] button.clhex[data-ws=ws-alpha]").count(), 1);
-  assert.equal(await page.locator(".clrow[data-task=t-cross] button.clhex[data-ws=ws-beta]").count(), 0);
-  assert.equal(await page.locator(".clrow[data-task=t-cross] span.clhex.gone[data-ws=ws-beta]").count(), 1);
-
-  // Select beta: slashed branch feat/beta in alpha must NOT leak into beta; devbox twin-ws chip must NOT bind to local's twin-ws.
-  await page.evaluate(() => mc.paths(["/wt/beta/ws-beta", "/wt/beta/beta", "/wt/beta/twin-ws", "/wt/beta/shared-idle"], ["beta"]));
-  const betaIds = await page.$$eval("#chief-list .clrow", es => es.map(e => e.dataset.task).sort());
-  assert.deepEqual(betaIds, ["t-a-idle-tree", "t-b-mr-url", "t-b-ws", "t-cross", "t-devbox-twin-cross", "t-global", "t-twin-local"]);
-  assert.equal(await page.textContent("#bar .seg button[data-view=tasks] .fsn"), "7");
-  assert.equal(await page.locator("#bar .seg button[data-view=tasks] .fsn.asks").count(), 0);
-  assert.equal(await page.getAttribute("#bar .seg button[data-view=tasks]", "aria-label"), "Chief's list, 7 open");
-  assert.equal(await page.locator(".clrow[data-task=t-devbox-twin-cross] button.clhex[data-ws=twin-ws]").count(), 0, "devbox task never binds chip to local twin-ws");
-  assert.equal(await page.locator(".clrow[data-task=t-devbox-twin-cross] span.clhex.gone[data-ws=twin-ws]").count(), 1);
-
-  // Dir-only project (dirs passed as 3rd argument to mc.paths) includes cleaned, live puck, project MR, and global tasks, with clickable live hex chip.
-  await page.evaluate(() => mc.paths([], [], ["/wt/dirproj"]));
-  const dirIds = await page.$$eval("#chief-list .clrow", es => es.map(e => e.dataset.task).sort());
-  assert.deepEqual(dirIds, ["t-dir-live", "t-dir-mr", "t-dir-only", "t-global"]);
-  assert.equal(await page.locator(".clrow[data-task=t-dir-live] button.clhex[data-ws=live-dir-ws]").count(), 1);
-
-  // Search inside beta never matches hidden alpha tasks.
-  await page.evaluate(() => mc.paths(["/wt/beta/ws-beta", "/wt/beta/twin-ws"], ["beta"]));
-  await page.fill("#q", "Alpha unlinked");
-  assert.match(await page.textContent("#chief-list .clempty h3"), /No matching tasks/);
-  await page.fill("#q", "");
-
-  // Narrow to an empty project with no global tasks -> project-filtered empty state with Show all projects button.
-  const noGlobal = structuredClone(s);
-  noGlobal.tasks = noGlobal.tasks.filter(t => t.id !== "t-global");
-  await page.evaluate(snap => mc.update(snap), noGlobal);
-  await page.evaluate(() => mc.paths([], ["gamma"]));
-  assert.equal(await page.locator("#chief-list .clrow").count(), 0);
-  assert.equal(await page.locator("#bar .seg button[data-view=tasks] .fsn").count(), 0);
-  assert.match(await page.textContent("#chief-list .clempty h3"), /No tasks in this project/);
-  await page.click("#chief-list .clempty button");
-  assert.deepEqual((await posts(page, "project")).at(-1), {cmd: "project", only: null});
-  assert.equal(await page.locator("#chief-list .clrow").count(), 15);
-});
-
 test("hover card disables stage action buttons and suppresses stuck UI when any live pane is active, and refreshes open card on snapshot update", async page => {
   const base = {
     ...puck("agy-live", "Fix agy flicker", "done"),
@@ -7954,6 +7698,832 @@ test("cleanup-skipped merged puck stays on Done shelf and shows page callout", a
   assert.match(box, /827f40b9 follow-up tweak/);
   assert.match(box, /Inspect diff/);
   assert.match(box, /Discard & remove/);
+});
+
+test("full send confidence dial: detents, slider keyboard control, YOLO indicator, persistence and error rollback (#743)", async page => {
+  // Visible even when Full send has zero workspaces
+  await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, {ts: 1, scanned: 1, pucks: [puck("plan-a", "Alpha", "working")]});
+  assert.ok(await page.isVisible("#fs-dial"), "dial should render on empty Full send view too");
+  assert.equal(await page.getAttribute("#fs-dial", "data-zone"), "balanced");
+  assert.equal(await page.textContent("#fs-conf-badge"), "75%");
+  assert.match(await page.textContent("#fs-conf-desc"), /75%/);
+  assert.equal(await page.evaluate(() => document.getElementById("fs-dial").classList.contains("yolo")), false);
+
+  // Switch to a populated Full send snapshot
+  await page.evaluate(s => mc.update(s), fsSnap({full_send: {model: "claude-opus-5-5", effort: "high", label: "Opus 5.5 · high", min_confidence: 0.75, zone: "balanced", yolo: false}}));
+  assert.equal(await page.getAttribute("#fs-conf-z-balanced", "aria-pressed"), "true");
+
+  // Click Bold detent -> posts confidence command, updates live summary and badge
+  await page.click("#fs-conf-z-bold");
+  let sent = await posts(page, "fullsend");
+  assert.equal(sent.length, 1);
+  assert.deepEqual({cmd: sent[0].cmd, op: sent[0].op, value: sent[0].value}, {cmd: "fullsend", op: "confidence", value: 0.5});
+  assert.equal(await page.getAttribute("#fs-dial", "data-zone"), "bold");
+  assert.equal(await page.textContent("#fs-conf-badge"), "50%");
+  assert.match(await page.textContent("#fs-conf-desc"), /50%/);
+  await page.evaluate(seq => mc.fullsendConf({ok: true, min_confidence: 0.5, zone: "bold", yolo: false, seq}), sent[0].seq);
+  assert.equal(await page.getAttribute("#fs-conf-z-bold", "aria-pressed"), "true");
+
+  // Keyboard ArrowRight on range slider turns dial all the way to YOLO mode
+  await page.focus("#fs-conf-dial");
+  await page.keyboard.press("ArrowRight");
+  sent = await posts(page, "fullsend");
+  assert.equal(sent.length, 2);
+  assert.deepEqual({cmd: sent[1].cmd, op: sent[1].op, value: sent[1].value}, {cmd: "fullsend", op: "confidence", value: 0});
+  assert.equal(await page.evaluate(() => document.getElementById("fs-dial").classList.contains("yolo")), true, "YOLO class missing");
+  assert.equal(await page.getAttribute("#fs-dial", "data-zone"), "yolo");
+  assert.match(await page.textContent("#fs-conf-badge"), /YOLO · 0%/);
+  assert.match(await page.textContent("#fs-conf-desc"), /No confidence pauses.*safety guards/i);
+  await page.evaluate(seq => mc.fullsendConf({ok: true, min_confidence: 0, zone: "yolo", yolo: true, seq}), sent[1].seq);
+
+  // Snapshot reload keeps YOLO persisted
+  await page.evaluate(s => mc.update(s), fsSnap({ts: 5, full_send: {model: "claude-opus-5-5", effort: "high", label: "Opus 5.5 · high", min_confidence: 0, zone: "yolo", yolo: true}}));
+  assert.equal(await page.evaluate(() => document.getElementById("fs-dial").classList.contains("yolo")), true);
+  assert.equal(await page.getAttribute("#fs-conf-z-yolo", "aria-pressed"), "true");
+
+  // Save failure shows error toast and rolls dial back to last persisted setting (YOLO)
+  await page.click("#fs-conf-z-cautious");
+  sent = await posts(page, "fullsend");
+  assert.equal(sent.at(-1).value, 0.9);
+  assert.equal(await page.getAttribute("#fs-dial", "data-zone"), "cautious");
+  await page.evaluate(seq => mc.fullsendConf({ok: false, error: "config.json read-only", seq}), sent.at(-1).seq);
+  assert.match(await page.textContent(".toast"), /Confidence dial didn't save.*read-only/);
+  assert.equal(await page.getAttribute("#fs-dial", "data-zone"), "yolo", "failed save did not revert dial");
+  await page.click(".toast button[aria-label='Dismiss']");
+
+  // Hand-edited custom threshold in config.json displays exact percentage (and tiny > 0 shows <1%)
+  await page.evaluate(s => mc.update(s), fsSnap({ts: 6, full_send: {model: "claude-opus-5-5", effort: "high", label: "Opus 5.5 · high", min_confidence: 0.65, zone: "balanced", yolo: false}}));
+  assert.equal(await page.getAttribute("#fs-dial", "data-zone"), "balanced");
+  assert.equal(await page.textContent("#fs-conf-badge"), "65%");
+  await page.evaluate(s => mc.update(s), fsSnap({ts: 7, full_send: {model: "claude-opus-5-5", effort: "high", label: "Opus 5.5 · high", min_confidence: 0.001, zone: "bold", yolo: false}}));
+  assert.equal(await page.getAttribute("#fs-dial", "data-zone"), "bold");
+  assert.equal(await page.textContent("#fs-conf-badge"), "<1%");
+  assert.match(await page.textContent("#fs-conf-desc"), /Proceeds above 0%/);
+
+  // Out-of-order seq replies, heartbeat non-clear, in-flight stream frame hold, multi-window superseding, and TTL expiry
+  await page.evaluate(s => mc.update(s), fsSnap({ts: 8, full_send: {model: "claude-opus-5-5", effort: "high", label: "Opus 5.5 · high", min_confidence: 0.75, zone: "balanced", yolo: false}}));
+  await page.click("#fs-conf-z-bold");
+  await page.click("#fs-conf-z-yolo");
+  sent = await posts(page, "fullsend");
+  const [seqBold, seqYolo] = sent.slice(-2).map(m => m.seq);
+  // Newer YOLO reply arrives first, then a heartbeat, then a stale pre-save snapshot, then stale seqBold: dial stays YOLO!
+  await page.evaluate(seq => mc.fullsendConf({ok: true, min_confidence: 0, zone: "yolo", yolo: true, seq, gen: 2}), seqYolo);
+  await page.evaluate(() => mc.heartbeat({ts: 9}));
+  await page.evaluate(s => mc.update(s), fsSnap({ts: 9, full_send: {model: "claude-opus-5-5", effort: "high", label: "Opus 5.5 · high", min_confidence: 0.75, zone: "balanced", yolo: false}}));
+  assert.equal(await page.getAttribute("#fs-dial", "data-zone"), "yolo", "heartbeat + in-flight pre-save snapshot snapped dial back");
+  await page.evaluate(seq => mc.fullsendConf({ok: true, min_confidence: 0.5, zone: "bold", yolo: false, seq, gen: 1}), seqBold);
+  assert.equal(await page.getAttribute("#fs-dial", "data-zone"), "yolo", "stale out-of-order seq overwrote newer YOLO");
+  // Multi-window superseding: local unacked click (saved: false) is cleanly unlocked by authoritative peer broadcast (higher gen, no seq)
+  await page.click("#fs-conf-z-bold");
+  await page.evaluate(() => mc.fullsendConf({ok: true, min_confidence: 0.9, zone: "cautious", yolo: false, gen: 3}));
+  assert.equal(await page.getAttribute("#fs-dial", "data-zone"), "cautious", "peer broadcast failed to unlock superseded window");
+  // Bounded TTL with string rev + heartbeats: external CLI edit arrives within 15s hold, then heartbeat after >15s expires hold and syncs dial in place
+  await page.evaluate(s => mc.update(s), fsSnap({ts: 10, rev: "boot:2", full_send: {model: "claude-opus-5-5", effort: "high", label: "Opus 5.5 · high", min_confidence: 0.65, zone: "balanced", yolo: false}}));
+  assert.equal(await page.getAttribute("#fs-dial", "data-zone"), "cautious", "external edit within 15s still held until grace window expires");
+  await page.evaluate(() => mc.heartbeat({ts: 10.5}));
+  assert.equal(await page.getAttribute("#fs-dial", "data-zone"), "cautious", "heartbeat within 15s must not clear hold");
+  await page.evaluate(() => { ui.fsConfPending.at = Date.now() - 20000; mc.heartbeat({ts: 11}) });
+  assert.equal(await page.getAttribute("#fs-dial", "data-zone"), "balanced", "heartbeat after >15s did not expire pending hold");
+  assert.equal(await page.textContent("#fs-conf-badge"), "65%", "heartbeat TTL expiry did not sync dial DOM on unchanged rev");
+  // Same-gen fallback broadcast followed by error reply keeps confirmed fallback hold; empty rollback clears unacked optimistic hold
+  await page.click("#fs-conf-z-yolo");
+  const seqErr = (await posts(page, "fullsend")).at(-1).seq;
+  await page.evaluate(seq => {
+    mc.fullsendConf({ok: true, min_confidence: 0.5, zone: "bold", yolo: false, gen: 4});
+    mc.fullsendConf({ok: false, error: "ssh failed", seq, gen: 4});
+  }, seqErr);
+  assert.equal(await page.getAttribute("#fs-dial", "data-zone"), "bold");
+  assert.equal(await page.evaluate(() => ui.fsConfPending?.saved === true && ui.fsConfPending?.val === 0.5), true, "same-gen error wiped confirmed fallback hold");
+  await page.click("#fs-conf-z-yolo");
+  await page.evaluate(() => mc.fullsendConf({ok: true, gen: 5}));
+  assert.equal(await page.evaluate(() => ui.fsConfPending), null, "empty rollback locked failed optimistic value");
+  await page.evaluate(s => mc.update(s), fsSnap({ts: 11.5, rev: "boot:3", full_send: {model: "claude-opus-5-5", effort: "high", label: "Opus 5.5 · high", min_confidence: 0.65, zone: "balanced", yolo: false}}));
+  assert.equal(await page.textContent("#fs-conf-badge"), "65%");
+
+  // Real pointer drag-and-return on custom 0.65 posts 0 saves and preserves 65%
+  const beforeDragN = (await posts(page, "fullsend")).length;
+  const rBox = await page.locator("#fs-conf-dial").boundingBox();
+  const yMid = rBox.y + rBox.height / 2;
+  const xBal = rBox.x + rBox.width * (1 / 3), xYolo = rBox.x + rBox.width - 2;
+  await page.mouse.move(xBal, yMid);
+  await page.mouse.down();
+  await page.mouse.move(xYolo, yMid, {steps: 4});
+  await page.mouse.move(xBal, yMid, {steps: 4});
+  await page.mouse.up();
+  await page.waitForTimeout(30);
+  assert.equal((await posts(page, "fullsend")).length, beforeDragN, "drag-and-return on custom 0.65 unexpectedly saved");
+  assert.equal(await page.textContent("#fs-conf-badge"), "65%", "drag-and-return clobbered custom 65%");
+  assert.equal(await page.evaluate(() => ui.fsConfDrag), null, "drag-and-return left ui.fsConfDrag stuck");
+
+  // Real pointer drag from Balanced to YOLO commits ONCE (no pointerup+change double-post)
+  await page.mouse.move(xBal, yMid);
+  await page.mouse.down();
+  await page.mouse.move(xYolo, yMid, {steps: 5});
+  await page.mouse.up();
+  await page.waitForTimeout(30);
+  const afterDrag = await posts(page, "fullsend");
+  assert.equal(afterDrag.length, beforeDragN + 1, "real pointer drag double-posted save RPC");
+  assert.equal(afterDrag.at(-1).value, 0);
+  await page.evaluate(seq => mc.fullsendConf({ok: true, min_confidence: 0, zone: "yolo", yolo: true, seq, gen: 6}), afterDrag.at(-1).seq);
+  await page.evaluate(s => mc.update(s), fsSnap({ts: 12, full_send: {model: "claude-opus-5-5", effort: "high", label: "Opus 5.5 · high", min_confidence: 0, zone: "yolo", yolo: true}}));
+
+  // Cancelled drag (pointercancel) reverts without saving; mid-drag DOM rebuild clears ui.fsConfDrag
+  const beforeCancelN = (await posts(page, "fullsend")).length;
+  await page.evaluate(() => {
+    const r = document.getElementById("fs-conf-dial");
+    r.value = "0"; r.dispatchEvent(new Event("input", {bubbles: true}));
+    r.dispatchEvent(new Event("pointercancel", {bubbles: true}));
+  });
+  assert.equal((await posts(page, "fullsend")).length, beforeCancelN, "pointercancel committed cancelled drag");
+  assert.equal(await page.getAttribute("#fs-dial", "data-zone"), "yolo");
+  assert.equal(await page.evaluate(() => ui.fsConfDrag), null);
+  await page.evaluate(() => {
+    const r = document.getElementById("fs-conf-dial");
+    r.value = "0"; r.dispatchEvent(new Event("input", {bubbles: true}));
+  });
+  await page.evaluate(s => { s.pucks[2].why = "CI updated mid-drag"; s.pucks[2].sig += ":drag"; mc.update(s) }, fsSnap({ts: 12, full_send: {model: "claude-opus-5-5", effort: "high", label: "Opus 5.5 · high", min_confidence: 0, zone: "yolo", yolo: true}}));
+  assert.equal(await page.evaluate(() => ui.fsConfDrag), null, "mid-drag DOM rebuild left ui.fsConfDrag stuck");
+  assert.equal(await page.getAttribute("#fs-dial", "data-zone"), "yolo");
+});
+
+test("full send confidence dial: explainability popover, Escape/outside-click close, and 480px layout in light and dark (#743)", async page => {
+  await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, fsSnap({full_send: {model: "claude-opus-5-5", effort: "high", label: "Opus 5.5 · high", min_confidence: 0.65, zone: "balanced", yolo: false}}));
+  await page.click(".fsrow[data-fs='plan-c']");
+  assert.equal(await page.evaluate(() => ui.fsSel), "plan-c");
+
+  // Info button opens explainability popover with all 4 zones, custom indicator, and YOLO boundaries
+  await page.click("#fs-conf-info");
+  assert.equal(await page.getAttribute("#fs-conf-info", "aria-expanded"), "true");
+  assert.ok(await page.isVisible("#fs-conf-pop"));
+  const popText = await page.textContent("#fs-conf-pop");
+  assert.match(popText, /orchestrator\.min_confidence/);
+  assert.match(popText, /Cautious.*Balanced.*Bold.*YOLO/s);
+  assert.match(popText, /65% \(custom\)/);
+  assert.match(popText, /Always stops, even in YOLO/);
+  assert.match(popText, /Human gates:.*sign-offs.*held merges/i);
+
+  // While popover is open, '?' and '/' do not bleed through to shortcuts sheet or search box
+  await page.keyboard.press("?");
+  assert.equal(await page.locator(".kdlg").count(), 0, "'?' opened shortcuts sheet behind open confidence popover");
+  await page.keyboard.press("/");
+  assert.notEqual(await page.evaluate(() => document.activeElement?.id), "q", "'/' stole focus to search behind open popover");
+
+  // Snapshot refresh updates popover in place without losing focus on close button
+  await page.focus("#fs-conf-pop-close");
+  await page.evaluate(s => mc.update(s), fsSnap({ts: 5, full_send: {model: "claude-opus-5-5", effort: "high", label: "Opus 5.5 · high", min_confidence: 0, zone: "yolo", yolo: true}}));
+  assert.equal(await page.evaluate(() => document.activeElement?.id), "fs-conf-pop-close", "snapshot refresh dropped focus inside popover");
+  assert.equal(await page.locator("#fs-conf-pop li[data-zone=yolo].cur").count(), 1, "popover highlight did not update in place");
+
+  // Escape closes popover and restores focus to info button WITHOUT clearing selected row
+  await page.keyboard.press("Escape");
+  assert.equal(await page.locator("#fs-conf-pop").count(), 0);
+  assert.equal(await page.getAttribute("#fs-conf-info", "aria-expanded"), "false");
+  assert.equal(await page.evaluate(() => document.activeElement.id), "fs-conf-info");
+  assert.equal(await page.evaluate(() => ui.fsSel), "plan-c", "Esc on popover cleared selected workspace");
+
+  // Selected zone button keeps a visible focus-visible ring when keyboard focused (Tab skips buttons on macOS WebKit without Full Keyboard Access)
+  await page.focus("#fs-conf-dial");
+  await page.keyboard.press("ArrowLeft"); await page.keyboard.press("ArrowRight");
+  await page.focus("#fs-conf-z-yolo");
+  const yoloFocus = await page.$eval("#fs-conf-z-yolo", el => ({active: document.activeElement === el, fv: el.matches(":focus-visible"), shadow: getComputedStyle(el).boxShadow}));
+  assert.ok(yoloFocus.active, "YOLO zone button was not focused");
+  if (ENGINE === "chromium" || yoloFocus.fv) assert.notEqual(yoloFocus.shadow, "none", `selected YOLO zone button lost its focus-visible ring: ${JSON.stringify(yoloFocus)}`);
+
+  // Outside click closes popover
+  await page.click("#fs-conf-info");
+  assert.ok(await page.isVisible("#fs-conf-pop"));
+  await page.click(".fshead h2");
+  assert.equal(await page.locator("#fs-conf-pop").count(), 0);
+
+  // CI 1024x642 split-window dashboard viewport (584x642 -> 508x570 .fsv): dial stays single-row (32px), zero overflow, and #fs-grip drags -60 then -40 reach h0+60 and h0+100
+  const yoloConf = {model: "claude-opus-5-5", effort: "high", label: "Opus 5.5 · high", min_confidence: 0, zone: "yolo", yolo: true};
+  await resizeTo(page, 584, 642);
+  let fsTs = 10;
+  for (const [label, fsConf] of [
+    ["balanced", {model: "claude-opus-5-5", effort: "high", label: "Opus 5.5 · high", min_confidence: 0.75, zone: "balanced", yolo: false}],
+    ["yolo", yoloConf],
+  ]) {
+    await page.evaluate(s => { fsGripReset(); mc.update(s) }, fsSnap({ts: fsTs++, full_send: fsConf}));
+    const d0 = await page.evaluate(() => {
+      const dial = document.getElementById("fs-dial"), log = document.querySelector(".fslog");
+      return {h0: log.offsetHeight, dialH: Math.round(dial.getBoundingClientRect().height), overflow: dial.scrollWidth > dial.clientWidth + 1};
+    });
+    assert.ok(d0.dialH <= 34 && !d0.overflow, `584x642 ${label} dial wrapped or overflowed: ${JSON.stringify(d0)}`);
+    for (const [dy, want] of [[-60, d0.h0 + 60], [-40, d0.h0 + 100]]) {
+      const g = await page.locator("#fs-grip").boundingBox();
+      const gx = g.x + g.width / 2, gy = g.y + g.height / 2;
+      await page.mouse.move(gx, gy); await page.mouse.down(); await page.mouse.move(gx, gy + dy, {steps: 4}); await page.mouse.up();
+      const got = await page.evaluate(() => document.querySelector(".fslog").offsetHeight);
+      assert.ok(Math.abs(got - want) <= 1, `584x642 ${label} drag ${dy}: expected ${want}, got ${got}`);
+    }
+  }
+  await page.evaluate(() => fsGripReset());
+
+  // Zero horizontal overflow or badge/info collision across every container breakpoint (YOLO active, normal + widened glyphs)
+  for (const wideFont of [false, true]) {
+    await page.evaluate(on => {
+      const v = on ? "0.4px" : "";
+      for (const el of document.querySelectorAll("#fs-dial, #fs-dial button")) el.style.letterSpacing = v;
+    }, wideFont);
+    for (const w of [480, 569, 570, 584, 714, 715, 804, 805, 1003, 1004, 1300]) {
+      await resizeTo(page, w, 642);
+      const ov = await page.evaluate(() => {
+        const dial = document.getElementById("fs-dial"), sum = dial.querySelector(".fsdial-sum");
+        const dr = dial.getBoundingClientRect(), br = document.getElementById("fs-conf-badge").getBoundingClientRect(), ir = document.getElementById("fs-conf-info").getBoundingClientRect();
+        const sameRow = Math.abs(br.top - ir.top) < br.height;
+        return {
+          w: innerWidth, sw: dial.scrollWidth, cw: dial.clientWidth,
+          sumSw: sum.scrollWidth, sumCw: sum.clientWidth,
+          inView: dr.left >= 0 && dr.right <= innerWidth + 1,
+          noOverlap: !sameRow || br.right <= ir.left + 0.5,
+        };
+      });
+      assert.ok(ov.sw <= ov.cw + 1 && ov.sumSw <= ov.sumCw + 1 && ov.inView && ov.noOverlap,
+        `YOLO dial collision/overflow at ${w}px (wideFont=${wideFont}): ${JSON.stringify(ov)}`);
+    }
+  }
+  await page.evaluate(() => {
+    for (const el of document.querySelectorAll("#fs-dial, #fs-dial button")) el.style.letterSpacing = "";
+  });
+
+  // Narrow 480px layout in both light and dark modes (YOLO active): zero horizontal overflow and popover stays inside viewport
+  await resizeTo(page, 480, 640);
+  for (const app of ["light", "dark"]) {
+    await page.evaluate(a => document.documentElement.setAttribute("data-appearance", a), app);
+    await page.click("#fs-conf-info");
+    const fit = await page.evaluate(() => {
+      const dial = document.getElementById("fs-dial"), pop = document.getElementById("fs-conf-pop"), btn = document.getElementById("fs-conf-info");
+      const dr = dial.getBoundingClientRect(), pr = pop.getBoundingClientRect(), br = btn.getBoundingClientRect();
+      return {
+        dialScroll: dial.scrollWidth <= dial.clientWidth + 1,
+        dialIn: dr.left >= 0 && dr.right <= innerWidth + 1,
+        popIn: pr.left >= 8 && pr.right <= innerWidth - 8 && pr.top >= br.bottom && pr.bottom <= innerHeight - 8,
+      };
+    });
+    assert.deepEqual(fit, {dialScroll: true, dialIn: true, popIn: true}, `480px ${app} overflow: ${JSON.stringify(fit)}`);
+    await page.keyboard.press("Escape");
+  }
+
+  // Leaving Full send closes the popover cleanly
+  await page.click("#fs-conf-info");
+  assert.ok(await page.isVisible("#fs-conf-pop"));
+  await page.click("#bar .seg button[data-view=overview]");
+  assert.equal(await page.locator("#fs-conf-pop").count(), 0);
+});
+
+test("#650 Center top bar: All clear until, round pending, banner waiting with reason, and clicks", async page => {
+  await page.setViewportSize({width: 1280, height: 800});
+  const s = structuredClone(SNAP);
+  const p1 = structuredClone(s.pucks[0]);
+  Object.assign(p1, {name: "work-a", path: "/wt/work-a", state: "working", why: "running tests", agent: {type: "claude", state: "working"}});
+  const p2 = structuredClone(s.pucks[0]);
+  Object.assign(p2, {name: "work-b", path: "/wt/work-b", state: "working", why: "fixing lint", agent: {type: "codex", state: "working"}});
+  s.pucks = [p1, p2];
+  await page.evaluate(snap => mc.update(snap), s);
+
+  // 1. Clear state: non-button status text with working count and budget tooltip
+  await page.evaluate(() => mc.decisions({
+    pings: [], approvals: [], busy: false, claude: true,
+    desk: {nextRound: "16:30", budgetLeft: 3, budgetTotal: 3, awayUntil: null, quiet: false},
+  }));
+  const clearLine = page.locator(".bar .deskline[data-state=clear]");
+  assert.equal(await clearLine.count(), 1, "clear deskline rendered");
+  assert.equal(await clearLine.evaluate(el => el.tagName), "SPAN", "clear state is non-interactive");
+  assert.equal((await clearLine.textContent()).trim(), "All clear until 16:30 · 2 working");
+  assert.match(await clearLine.getAttribute("title"), /3 of 3 urgent interrupts left today/);
+
+  // 2. Round pending state (Desk-policy + budget-deferred pings): neutral button opens Decision Queue
+  const now = Math.floor(Date.now() / 1000);
+  await page.evaluate(ts => mc.decisions({
+    pings: [
+      {id: "p-desk-1", text: "work-a: review verdict?\nOptions: Approve | Hold", options: ["Approve", "Hold"], ts, ws: ["work-a"], ping: true, delivery: "desk", kind: "review-verdict"},
+      {id: "p-bud-2", text: "work-b: watch check?\nOptions: Go | Stop", options: ["Go", "Stop"], ts: ts + 5, ws: ["work-b"], ping: true, delivery: "banner", deferredToRound: true, kind: "watch"},
+    ],
+    approvals: [], busy: false, claude: true,
+    desk: {nextRound: "12:30", budgetLeft: 0, budgetTotal: 3, awayUntil: null, quiet: false},
+  }), now);
+  const roundBtn = page.locator(".bar button.deskline[data-state=round]");
+  assert.equal(await roundBtn.count(), 1, "round deskline button rendered");
+  assert.equal((await roundBtn.textContent()).trim(), "2 decisions in the 12:30 round");
+  assert.match(await roundBtn.getAttribute("title"), /Daily interrupt budget used \(3\/3\)/);
+  await roundBtn.click();
+  assert.equal(await page.locator("#dq").count(), 1, "clicking round status opens Decision Queue");
+  await page.keyboard.press("Escape");
+  assert.equal(await page.locator("#dq").count(), 0);
+
+  // 3. Banner waiting state: highlighted button shows reason, click selects that item in Decision Queue with bannerReason
+  await page.evaluate(ts => mc.decisions({
+    pings: [
+      {id: "p-desk-1", text: "work-a: review verdict?\nOptions: Approve | Hold", options: ["Approve", "Hold"], ts, ws: ["work-a"], ping: true, delivery: "desk", kind: "review-verdict"},
+      {id: "p-ci-1", text: "CI outage on main?\nOptions: Pause | Retry", options: ["Pause", "Retry"], ts: ts + 10, ws: [], ping: true, delivery: "banner", kind: "ci-outage",
+       bannerReason: "Couldn’t wait: CI outage (always interrupts)", bannerShortReason: "CI outage"},
+    ],
+    approvals: [], busy: false, claude: true,
+    desk: {nextRound: "16:30", budgetLeft: 0, budgetTotal: 3, awayUntil: null, quiet: false},
+  }), now);
+  const bannerBtn = page.locator(".bar button.deskline[data-state=banner]");
+  assert.equal(await bannerBtn.count(), 1, "banner deskline button rendered");
+  assert.equal((await bannerBtn.textContent()).trim(), "Needs you · CI outage");
+  assert.equal(await bannerBtn.getAttribute("title"), "Couldn’t wait: CI outage (always interrupts)");
+  const btnHeight = await bannerBtn.evaluate(el => el.getBoundingClientRect().height);
+  assert.ok(btnHeight >= 24, `deskline button hit target must be >= 24px (got ${btnHeight})`);
+  await bannerBtn.click();
+  assert.equal(await page.locator("#dq").count(), 1, "clicking banner status opens Decision Queue");
+  assert.equal(await page.evaluate(() => ui.dq.sel), "q:p-ci-1", "banner item selected in Decision Queue");
+  assert.equal((await page.locator("#dq [data-banner-reason=true]").textContent()).trim(), "Couldn’t wait: CI outage (always interrupts)");
+  await page.keyboard.press("Escape");
+
+  // 3b. Active Desk round (frozen batch): newly arrived urgent banner still surfaces via dqLive(),
+  //     and cleared round with settled > 0 shows settled count while settled == 0 falls back to clear (never stale pr.n).
+  await page.evaluate(ts => {
+    mc.decisions({
+      pings: [{id: "p-desk-1", text: "work-a: review verdict?\nOptions: Approve | Hold", options: ["Approve", "Hold"], ts, ws: ["work-a"], ping: true, delivery: "desk", kind: "review-verdict"}],
+      approvals: [], busy: false, claude: true,
+      round: {slot: "2026-12-17 12:30", settled: 3},
+      desk: {nextRound: "16:30", budgetLeft: 2, budgetTotal: 3, awayUntil: null, quiet: false},
+    });
+    mc.round({slot: "2026-12-17 12:30", settled: 3});
+    mc.decisions({
+      pings: [
+        {id: "p-desk-1", text: "work-a: review verdict?\nOptions: Approve | Hold", options: ["Approve", "Hold"], ts, ws: ["work-a"], ping: true, delivery: "desk", kind: "review-verdict"},
+        {id: "p-mid-ci", text: "Mid-round CI outage?\nOptions: Pause | Retry", options: ["Pause", "Retry"], ts: ts + 20, ws: [], ping: true, delivery: "banner", kind: "ci-outage",
+         bannerReason: "Couldn’t wait: CI outage (always interrupts)", bannerShortReason: "CI outage"},
+      ],
+      approvals: [], busy: false, claude: true,
+      round: {slot: "2026-12-17 12:30", settled: 3},
+      desk: {nextRound: "16:30", budgetLeft: 2, budgetTotal: 3, awayUntil: null, quiet: false},
+    });
+  }, now);
+  assert.equal((await page.locator(".bar button.deskline[data-state=banner]").textContent()).trim(), "Needs you · CI outage",
+    "urgent banner arriving mid-round surfaces in top bar via dqLive()");
+  await page.keyboard.press("Escape");
+  await page.evaluate(() => mc.decisions({
+    pings: [], approvals: [], busy: false, claude: true,
+    round: {slot: "2026-12-17 12:30", settled: 3},
+    desk: {nextRound: "16:30", budgetLeft: 2, budgetTotal: 3, awayUntil: null, quiet: false},
+  }));
+  assert.equal((await page.locator(".bar button.deskline[data-state=round]").textContent()).trim(), "12:30 round · 3 settled without you");
+  await page.evaluate(() => mc.decisions({
+    pings: [], approvals: [], busy: false, claude: true,
+    round: {slot: "2026-12-17 12:30", settled: 0},
+    desk: {nextRound: "16:30", budgetLeft: 2, budgetTotal: 3, awayUntil: null, quiet: false},
+  }));
+  assert.equal((await page.locator(".bar .deskline[data-state=clear]").textContent()).trim(), "All clear until 16:30 · 2 working");
+
+  // 4. Icon .ic class, status color preservation on hover (light & dark), and narrow-width non-shrinking under truncation
+  await page.evaluate(ts => mc.decisions({
+    pings: [
+      {id: "p-auto-fail", text: "Nightly automation failed\nOptions: Retry | Skip", options: ["Retry", "Skip"], ts: ts + 30, ws: [], ping: true, delivery: "banner", kind: "automation-failed",
+       bannerReason: "Couldn’t wait for 16:30: automation failed (1/3 today)", bannerShortReason: "automation failed"},
+    ],
+    approvals: [], busy: false, claude: true,
+    desk: {nextRound: "16:30", budgetLeft: 2, budgetTotal: 3, awayUntil: null, quiet: false},
+  }), now);
+  await page.mouse.move(0, 0);
+  for (const look of ["light", "dark"]) {
+    await page.evaluate(l => { document.documentElement.dataset.appearance = l }, look);
+    const bBtn = page.locator(".bar button.deskline[data-state=banner]");
+    const restColors = await bBtn.evaluate(el => {
+      const svg = el.querySelector("svg");
+      return {hasIc: !!svg && svg.classList.contains("ic"), btn: getComputedStyle(el).color, svg: svg ? getComputedStyle(svg).color : ""};
+    });
+    assert.equal(restColors.hasIc, true, `banner icon has .ic class (${look})`);
+    assert.equal(restColors.svg, restColors.btn, `banner icon matches status fg at rest (${look})`);
+    await bBtn.hover();
+    const hoverColors = await bBtn.evaluate(el => {
+      const svg = el.querySelector("svg.ic");
+      return {btn: getComputedStyle(el).color, svg: svg ? getComputedStyle(svg).color : ""};
+    });
+    assert.notEqual(hoverColors.btn, restColors.btn, `banner label shifts to default fg on hover (${look})`);
+    assert.equal(hoverColors.svg, restColors.svg, `banner icon keeps amber status fg on hover (${look})`);
+    await page.mouse.move(0, 0);
+  }
+  await page.evaluate(() => { delete document.documentElement.dataset.appearance });
+
+  for (const width of [760, 640, 583, 561]) {
+    await page.setViewportSize({width, height: 700});
+    const iconGeom = await page.evaluate(() => {
+      const bar = document.getElementById("bar");
+      const line = bar.querySelector(".deskline[data-state=banner]");
+      const svg = line && line.querySelector("svg.ic");
+      const dlt = line && line.querySelector(".dlt");
+      const seg = bar.querySelector(".seg");
+      const search = bar.querySelector(".qwrap .search");
+      const dqbtn = bar.querySelector(".dqbtn");
+      const r = svg ? svg.getBoundingClientRect() : null;
+      const lr = line ? line.getBoundingClientRect() : null;
+      const sr = seg ? seg.getBoundingClientRect() : null;
+      const qr = search ? search.getBoundingClientRect() : null;
+      const dr = dqbtn ? dqbtn.getBoundingClientRect() : null;
+      return {
+        hasIc: !!svg,
+        w: r ? r.width : 0,
+        h: r ? r.height : 0,
+        lineW: lr ? lr.width : 0,
+        lineRight: lr ? lr.right : 0,
+        segLeft: sr ? sr.left : 0,
+        searchRight: qr ? qr.right : 0,
+        dqbtnLeft: dr ? dr.left : 0,
+        barScroll: bar.scrollWidth,
+        barClient: bar.clientWidth,
+        dltScroll: dlt ? dlt.scrollWidth : 0,
+        dltClient: dlt ? dlt.clientWidth : 0,
+      };
+    });
+    assert.equal(iconGeom.hasIc, true, `banner svg.ic rendered at ${width}px`);
+    assert.ok(iconGeom.w >= 11.9 && iconGeom.h >= 11.9, `banner svg.ic never squashes under truncation at ${width}px: ${JSON.stringify(iconGeom)}`);
+    assert.ok(iconGeom.lineW >= 40, `banner deskline stays visible and clickable at ${width}px: ${JSON.stringify(iconGeom)}`);
+    assert.ok(iconGeom.lineRight <= iconGeom.segLeft + 0.5, `banner deskline never overlaps .seg at ${width}px: ${JSON.stringify(iconGeom)}`);
+    assert.ok(iconGeom.searchRight <= iconGeom.dqbtnLeft + 0.5, `search input never crowds .dqbtn at ${width}px: ${JSON.stringify(iconGeom)}`);
+    assert.ok(iconGeom.barScroll <= iconGeom.barClient + 1, `bar never overflows at ${width}px: ${JSON.stringify(iconGeom)}`);
+    if (width <= 640) assert.ok(iconGeom.dltScroll > iconGeom.dltClient, `label actually truncates at ${width}px: ${JSON.stringify(iconGeom)}`);
+    if (width === 583) {
+      // Real click at 583px (1024px window with 440px docked chat) opens Decision Queue with the banner reason visible
+      await page.locator(".bar button.deskline[data-state=banner]").click();
+      await page.waitForSelector("#dq");
+      assert.equal((await page.locator("#dq [data-banner-reason=true]").textContent()).trim(), "Couldn’t wait for 16:30: automation failed (1/3 today)");
+      await page.keyboard.press("Escape");
+      await page.waitForSelector("#dq", {state: "detached"});
+    }
+  }
+  await page.setViewportSize({width: 640, height: 700});
+
+  // Also verify round and clear state icons keep .ic class, token-distinct colors, and >=12px width at 640px
+  await page.evaluate(ts => mc.decisions({
+    pings: [{id: "p-desk-2", text: "work-a: review verdict?\nOptions: Approve | Hold", options: ["Approve", "Hold"], ts, ws: ["work-a"], ping: true, delivery: "desk", kind: "review-verdict"}],
+    approvals: [], busy: false, claude: true,
+    desk: {nextRound: "12:30", budgetLeft: 3, budgetTotal: 3, awayUntil: null, quiet: false},
+  }), now);
+  const roundGeom = await page.evaluate(() => {
+    const line = document.querySelector(".bar button.deskline[data-state=round]");
+    const svg = line && line.querySelector("svg.ic");
+    const r = svg ? svg.getBoundingClientRect() : null;
+    return {hasIc: !!svg, w: r ? r.width : 0, h: r ? r.height : 0, btnColor: line ? getComputedStyle(line).color : "", svgColor: svg ? getComputedStyle(svg).color : ""};
+  });
+  assert.equal(roundGeom.hasIc, true, "round deskline svg has .ic class");
+  assert.ok(roundGeom.w >= 11.9 && roundGeom.h >= 11.9, `round svg.ic never squashes at 640px: ${JSON.stringify(roundGeom)}`);
+  assert.notEqual(roundGeom.svgColor, roundGeom.btnColor, "round icon uses muted fg distinct from default label");
+
+  await page.evaluate(() => mc.decisions({
+    pings: [], approvals: [], busy: false, claude: true,
+    desk: {nextRound: "16:30", budgetLeft: 3, budgetTotal: 3, awayUntil: null, quiet: false},
+  }));
+  const clearGeom = await page.evaluate(() => {
+    const line = document.querySelector(".bar .deskline[data-state=clear]");
+    const svg = line && line.querySelector("svg.ic");
+    const r = svg ? svg.getBoundingClientRect() : null;
+    return {hasIc: !!svg, w: r ? r.width : 0, h: r ? r.height : 0, lineColor: line ? getComputedStyle(line).color : "", svgColor: svg ? getComputedStyle(svg).color : ""};
+  });
+  assert.equal(clearGeom.hasIc, true, "clear deskline svg has .ic class");
+  assert.ok(clearGeom.w >= 11.9 && clearGeom.h >= 11.9, `clear svg.ic never squashes at 640px: ${JSON.stringify(clearGeom)}`);
+  assert.notEqual(clearGeom.svgColor, clearGeom.lineColor, "clear icon uses faint fg distinct from muted label");
+
+  // 5. Responsive check at 900px, 641px, 600px, 583px, 561px (deskwrap visible, no overlap even with worst-case two-digit badges), and 560px/480px (deskwrap hidden cleanly)
+  const badged = structuredClone(s);
+  badged.pucks = Array.from({length: 12}, (_, i) => ({...puck(`need-${i}`, `Need ${i}`, "waiting"), full_send: true}));
+  await page.evaluate(snap => mc.update(snap), badged);
+  const badges = await page.evaluate(() => ({
+    title: (document.querySelector(".bar .title i.count")?.textContent || "").trim(),
+    fs: (document.querySelector(".bar .seg button[data-view=fullsend] .fsn")?.textContent || "").trim(),
+    tasksTab: !!document.querySelector(".bar .seg button[data-view=tasks]"),
+  }));
+  assert.deepEqual(badges, {title: "12", fs: "12", tasksTab: false}, `worst-case badges must render without a tasks tab: ${JSON.stringify(badges)}`);
+  for (const width of [900, 641, 600, 583, 561, 560, 480]) {
+    await page.setViewportSize({width, height: 700});
+    const geom = await page.evaluate(() => {
+      const bar = document.getElementById("bar");
+      const title = bar.querySelector(".title");
+      const dw = bar.querySelector(".deskwrap");
+      const dl = bar.querySelector(".deskline");
+      const seg = bar.querySelector(".seg");
+      const qwrap = bar.querySelector(".qwrap");
+      const search = bar.querySelector(".qwrap .search");
+      const dqbtn = bar.querySelector(".dqbtn");
+      const dlr = dl ? dl.getBoundingClientRect() : null;
+      const sr = seg ? seg.getBoundingClientRect() : null;
+      const qwr = qwrap ? qwrap.getBoundingClientRect() : null;
+      const qr = search ? search.getBoundingClientRect() : null;
+      const dr = dqbtn ? dqbtn.getBoundingClientRect() : null;
+      return {
+        barScroll: bar.scrollWidth, barClient: bar.clientWidth,
+        titleRect: title.getBoundingClientRect().width,
+        deskHidden: getComputedStyle(dw).display === "none",
+        deskRight: dlr ? dlr.right : 0, deskW: dlr ? dlr.width : 0,
+        segLeft: sr ? sr.left : 0,
+        qwrapRight: qwr ? qwr.right : 0,
+        searchRight: qr ? qr.right : 0,
+        dqbtnLeft: dr ? dr.left : 0,
+      };
+    });
+    assert.ok(geom.barScroll <= geom.barClient + 1, `bar overflow at ${width}px: ${JSON.stringify(geom)}`);
+    assert.ok(geom.titleRect > 40, `title intact at ${width}px`);
+    assert.ok(geom.searchRight <= geom.qwrapRight + 0.5 && geom.searchRight <= geom.dqbtnLeft + 0.5, `search stays inside .qwrap without crowding .dqbtn at ${width}px: ${JSON.stringify(geom)}`);
+    if (width <= 560) assert.equal(geom.deskHidden, true, `deskwrap hides cleanly at ${width}px`);
+    else {
+      assert.equal(geom.deskHidden, false, `deskwrap stays visible at ${width}px`);
+      assert.ok(geom.deskW >= 40 && geom.deskRight <= geom.segLeft + 0.5, `deskline fits without overlapping .seg at ${width}px: ${JSON.stringify(geom)}`);
+    }
+  }
+
+  // 6. Empty .deskwrap (:empty { flex-basis: 0 }) never squeezes .qwrap when desk metadata is absent
+  await page.evaluate(() => mc.decisions({pings: [], approvals: [], busy: false, claude: true, desk: null}));
+  for (const width of [641, 583]) {
+    await page.setViewportSize({width, height: 700});
+    const emptyGeom = await page.evaluate(() => {
+      const dw = document.querySelector(".bar .deskwrap");
+      const qw = document.querySelector(".bar .qwrap");
+      return {children: dw.children.length, qW: qw.getBoundingClientRect().width, dW: dw.getBoundingClientRect().width};
+    });
+    assert.equal(emptyGeom.children, 0, `deskwrap is empty at ${width}px`);
+    assert.ok(emptyGeom.qW >= 140, `empty deskwrap leaves search wide at ${width}px: ${JSON.stringify(emptyGeom)}`);
+  }
+});
+
+test("overview hex stays visible while agent works on done/merged workspace; idle done stays on shelf", async page => {
+  const mk = (name, state, agentState, extra = {}) => ({
+    ...puck(name, `Goal for ${name}`, agentState),
+    state,
+    step: state === "done" ? "done" : "ci_green",
+    steps: ["mr_open", "ci_green", "merge"],
+    step_index: state === "done" ? 3 : 1,
+    owner: state === "done" ? "done" : "agent",
+    why: state === "done" ? "goal reached" : "agent working",
+    ...extra,
+  });
+  const snap = {
+    ts: 10, scanned: 10,
+    pucks: [
+      mk("merged-working", "done", "working", {mr: {iid: 761, ref: "#761", forge: "github", state: "merged", title: "Fix basement toctou"}}),
+      mk("merged-done", "done", "done", {mr: {iid: 760, ref: "#760", forge: "github", state: "merged", title: "Earlier fix"}}),
+      mk("merged-none", "done", "none", {mr: {iid: 759, ref: "#759", forge: "github", state: "merged", title: "Oldest fix"}}),
+      mk("active-work", "working", "working", {mr: {iid: 762, ref: "#762", forge: "github", state: "opened", title: "In flight"}}),
+    ],
+  };
+  await page.evaluate(s => { ui.agentsFolded = false; window.mc.update(s) }, snap);
+
+  // Done+working appears in both Agents strip and honeycomb, NOT on the Done shelf
+  assert.equal(await page.locator(".agents .acard[data-name='merged-working']").count(), 1, "done+working card in Agents strip");
+  assert.equal(await page.locator("#main .fieldwrap .cell[data-name='merged-working']").count(), 1, "done+working hex on honeycomb");
+  assert.equal(await page.locator("#main .shelf .chip:has-text('merged-working')").count(), 0, "done+working not duplicated on Done shelf");
+
+  // Idle done (agent.state === "done" / "none") stays on Done shelf, NOT in honeycomb or Agents strip
+  for (const idle of ["merged-done", "merged-none"]) {
+    assert.equal(await page.locator(`.agents .acard[data-name='${idle}']`).count(), 0, `${idle} absent from Agents strip`);
+    assert.equal(await page.locator(`#main .fieldwrap .cell[data-name='${idle}']`).count(), 0, `${idle} absent from honeycomb`);
+    assert.equal(await page.locator(`#main .shelf .chip:has-text('${idle}')`).count(), 1, `${idle} stays on Done shelf`);
+  }
+
+  // Visual state: done+working hex renders st-working styling, spinning working glyph, blue abadge, Merged sub-label, full progress
+  const hexInfo = await page.$eval("#main .cell[data-name='merged-working'] .hx", hx => ({
+    cls: [...hx.classList].sort(),
+    glyph: hx.querySelector(".hin svg.hg")?.getAttribute("data-icon"),
+    spin: getComputedStyle(hx.querySelector(".hin svg.hg")).animationName,
+    sub: hx.querySelector(".hin span")?.textContent,
+    abadge: !!hx.querySelector(".abadge"),
+    progDash: hx.querySelector(".prog")?.getAttribute("stroke-dasharray"),
+  }));
+  assert.ok(hexInfo.cls.includes("st-working"), `expected st-working, got ${hexInfo.cls}`);
+  assert.equal(hexInfo.glyph, "working", "spinning working glyph on done+working hex");
+  assert.equal(hexInfo.spin, "spin", "working glyph spins on done+working hex");
+  assert.equal(hexInfo.sub, "Merged", "merged sub-label clarifies post-merge state");
+  assert.equal(hexInfo.abadge, true, "top-right working agent dot shown");
+  assert.equal(hexInfo.progDash, "0.86 0.14 ".repeat(3) + "0 3", "full progress ring preserved");
+
+  // Counts stay consistent across Agents strip, board legend, and shelf (2 working on board + 2 done on shelf = 4 total)
+  assert.deepEqual(await page.$$eval(".agents .shead .pill", es => es.map(e => e.textContent)), ["Working 2"]);
+  assert.deepEqual(await page.$$eval(".whead .lg", es => es.map(e => e.textContent)), ["Working2"]);
+  assert.deepEqual(await page.$$eval(".shelf .slab", es => es.map(e => e.textContent)), ["Done2"]);
+
+  // Hover highlight and click stay wired between Agents strip and honeycomb hex
+  await page.hover(".agents .acard[data-name='merged-working']");
+  assert.equal(await page.$eval("#main .cell[data-name='merged-working']", e => e.classList.contains("hl")), true, "hovering agent card highlights done+working hex");
+  await page.mouse.move(1, 1);
+  assert.equal(await page.$eval("#main .cell[data-name='merged-working']", e => e.classList.contains("hl")), false, "leaving agent card clears hex highlight");
+  await page.click("#main .cell[data-name='merged-working']");
+  assert.equal(await page.evaluate(() => ui.page && ui.page.name), "merged-working", "clicking done+working hex opens workspace page");
+  await page.click("#bar .back");
+
+  // Live transition: active-work merges while agent keeps running -> stays on honeycomb with Merged + st-working;
+  // merged-working finishes agent turn -> moves cleanly to Done shelf with zero duplication
+  const next = structuredClone(snap);
+  next.ts = 11;
+  next.pucks[0].agent.state = "done";
+  next.pucks[0].sig = "merged-working-done";
+  next.pucks[3].state = "done";
+  next.pucks[3].step = "done";
+  next.pucks[3].step_index = 3;
+  next.pucks[3].mr.state = "merged";
+  next.pucks[3].sig = "active-work-merged";
+  await page.evaluate(s => window.mc.update(s), next);
+  assert.equal(await page.locator("#main .fieldwrap .cell[data-name='merged-working']").count(), 0, "finished agent leaves honeycomb");
+  assert.equal(await page.locator("#main .shelf .chip:has-text('merged-working')").count(), 1, "finished agent moves to Done shelf");
+  assert.equal(await page.locator("#main .fieldwrap .cell[data-name='active-work'] .hx.st-working").count(), 1, "newly merged working workspace stays on honeycomb as st-working");
+  assert.equal(await page.$eval("#main .cell[data-name='active-work'] .hin span", e => e.textContent), "Merged");
+  assert.deepEqual(await page.$$eval(".whead .lg", es => es.map(e => e.textContent)), ["Working1"]);
+  assert.deepEqual(await page.$$eval(".shelf .slab", es => es.map(e => e.textContent)), ["Done3"]);
+});
+
+test("quiet workspace stays on honeycomb while agent works, returns to shelf when idle, and stacks/drills cleanly", async page => {
+  const mkQuiet = (name, agentState) => ({
+    ...puck(name, `Review ${name}`, agentState),
+    state: "quiet",
+    step: "approved",
+    steps: ["mr_open", "approved", "merge"],
+    step_index: 1,
+    owner: "reviewers",
+    why: "waiting on reviewers",
+    mr: {iid: 800, ref: "!800", forge: "gitlab", state: "opened", title: `MR ${name}`},
+  });
+  const mkDoneWork = i => ({
+    ...puck(`done-stk-${i}`, `Post-merge cleanup ${i}`, "working"),
+    state: "done",
+    step: "done",
+    steps: ["mr_open", "merge"],
+    step_index: 2,
+    owner: "done",
+    why: "goal reached",
+    mr: {iid: 900 + i, ref: `#${900 + i}`, forge: "github", state: "merged", title: `Merged ${i}`},
+  });
+  const snap = {
+    ts: 20, scanned: 20,
+    pucks: [
+      mkQuiet("quiet-live", "working"),
+      mkQuiet("quiet-idle", "none"),
+      mkDoneWork(1), mkDoneWork(2), mkDoneWork(3),
+    ],
+  };
+  await page.evaluate(s => { ui.agentsFolded = false; window.mc.update(s) }, snap);
+
+  // Quiet+working is on honeycomb + Agents strip, NOT on Waiting on others shelf; quiet+idle stays on shelf
+  assert.equal(await page.locator(".agents .acard[data-name='quiet-live']").count(), 1);
+  assert.equal(await page.locator("#main .fieldwrap .cell[data-name='quiet-live'] .hx.st-working").count(), 1);
+  assert.equal(await page.locator("#main .shelf .chip:has-text('quiet-live')").count(), 0);
+  assert.equal(await page.locator("#main .shelf .chip:has-text('quiet-idle')").count(), 1);
+
+  // 3+ done+working workspaces stack cleanly with working hub styling, glyph, abadge, and Working sub-label
+  const hub = await page.$eval("#main .fan .hub .hx", hx => ({
+    cls: [...hx.classList].sort(),
+    glyph: hx.querySelector(".hin svg.hg")?.getAttribute("data-icon"),
+    sub: hx.querySelector(".hin span")?.textContent,
+    abadge: !!hx.querySelector(".abadge"),
+  }));
+  assert.ok(hub.cls.includes("st-working"), `stack hub renders st-working, got ${hub.cls}`);
+  assert.equal(hub.glyph, "working");
+  assert.equal(hub.sub, "Working");
+  assert.equal(hub.abadge, true);
+  assert.deepEqual(await page.$$eval(".whead .lg", es => es.map(e => e.textContent)), ["Working4"]);
+  assert.deepEqual(await page.$$eval(".shelf .slab", es => es.map(e => e.textContent)), ["Waiting on others1"]);
+
+  // Drilling into the done+working stack shows "Done · Working" breadcrumb and all 3 members
+  await page.click("#main .fan .hub");
+  assert.match(await page.textContent("#main .whead"), /Done · Working.*3 workspaces/);
+  assert.equal(await page.locator("#main .fieldwrap .cell").count(), 3);
+  await page.click("#main .whead .crumb");
+
+  // Quiet workspace returns to shelf once agent finishes
+  const next = structuredClone(snap);
+  next.ts = 21;
+  next.pucks[0].agent.state = "done";
+  next.pucks[0].sig = "quiet-live-idle";
+  await page.evaluate(s => window.mc.update(s), next);
+  assert.equal(await page.locator(".agents .acard[data-name='quiet-live']").count(), 0);
+  assert.equal(await page.locator("#main .fieldwrap .cell[data-name='quiet-live']").count(), 0);
+  assert.equal(await page.locator("#main .shelf .chip:has-text('quiet-live')").count(), 1);
+  assert.deepEqual(await page.$$eval(".whead .lg", es => es.map(e => e.textContent)), ["Working3"]);
+  assert.deepEqual(await page.$$eval(".shelf .slab", es => es.map(e => e.textContent)), ["Waiting on others2"]);
+});
+
+test("done/quiet asking (chatOn), sameMR ranking, and parked hex transitions stay accurate", async page => {
+  const sharedA = {iid: 810, ref: "#810", forge: "github", state: "merged", title: "Shared MR A"};
+  const sharedB = {iid: 811, ref: "#811", forge: "github", state: "merged", title: "Shared MR B"};
+  const snap = {
+    ts: 25, scanned: 25,
+    pucks: [
+      // Done workspace with active chat reply (agent.state === "done" + chatOn -> boardState === "needs")
+      {...puck("done-chat", "Chat on merged PR", "done"), state: "done", step: "done", steps: ["mr_open", "merge"], step_index: 2, owner: "done",
+        mr: {iid: 809, ref: "#809", forge: "github", state: "merged", title: "Merged chat PR"}},
+      // Duplicate MR A: idle queued vs done+working -> done+working must lead the MR hub
+      {...puck("dup-queued", "Queued copy", "done"), state: "queued", step: "ci_green", owner: "agent", mr: sharedA},
+      {...puck("dup-done-work", "Working copy", "working"), state: "done", step: "done", owner: "done", mr: sharedA},
+      // Duplicate MR B: working vs done+chatOn -> done+chatOn must lead and keep st-needs across "mr:..." synthetic name
+      {...puck("dup-work", "Working sibling", "working"), state: "working", step: "ci_green", owner: "agent", mr: sharedB},
+      {...puck("dup-done-chat", "Chat sibling", "done"), state: "done", step: "done", owner: "done", mr: sharedB},
+      // Parked done workspace with live working agent (parkSig must invalidate when agent stops)
+      {...puck("parked-done", "Parked merged", "working"), state: "done", step: "done", owner: "done", hidden: true,
+        mr: {iid: 812, ref: "#812", forge: "github", state: "merged", title: "Parked PR"}},
+    ],
+  };
+  await page.evaluate(s => {
+    const now = Date.now();
+    ui.ask["done-chat"] = {chat: {thread: [{role: "user", text: "Check logs?"}], at: now}};
+    ui.ask["dup-done-chat"] = {chat: {thread: [{role: "user", text: "Any left?"}], at: now}};
+    ui.agentsFolded = false;
+    window.mc.update(s);
+  }, snap);
+
+  // done-chat stays off the shelf and renders as Needs you (st-needs, pulse, needs-fill, Answer)
+  const chatHex = await page.$eval("#main .cell[data-name='done-chat'] .hx", hx => ({
+    cls: [...hx.classList],
+    glyph: hx.querySelector(".hin svg.hg")?.getAttribute("data-icon"),
+    sub: hx.querySelector(".hin span")?.textContent,
+    pulse: !!hx.querySelector(".pulse"),
+  }));
+  assert.ok(chatHex.cls.includes("st-needs"), `done+chatOn gets st-needs, got ${chatHex.cls}`);
+  assert.equal(chatHex.glyph, "needs-fill");
+  assert.equal(chatHex.sub, "Answer");
+  assert.equal(chatHex.pulse, true);
+  assert.equal(await page.locator("#main .shelf .chip:has-text('done-chat')").count(), 0);
+  assert.deepEqual(await page.$$eval(".whead .lg", es => es.map(e => e.textContent)), ["Needs you2", "Working2", "Queued1"]);
+
+  // MR stack A (queued vs done+working): done+working leads with st-working, spinning ring, abadge, Merged sub-label
+  const hubs = await page.$$eval("#main .fan .hub", es => es.map(hub => {
+    const hx = hub.querySelector(".hx");
+    return {
+      dock: hub.dataset.dock,
+      cls: [...hx.classList],
+      glyph: hx.querySelector(".hin svg.hg")?.getAttribute("data-icon"),
+      sub: hx.querySelector(".hin span")?.textContent,
+      abadge: !!hx.querySelector(".abadge"),
+    };
+  }));
+  const hubA = hubs.find(h => h.dock.includes("#810"));
+  const hubB = hubs.find(h => h.dock.includes("#811"));
+  assert.ok(hubA && hubA.cls.includes("st-working") && hubA.glyph === "working" && hubA.abadge && hubA.sub === "Merged", `MR A hub wrong: ${JSON.stringify(hubA)}`);
+  assert.ok(hubB && hubB.cls.includes("st-needs") && hubB.glyph === "needs-fill" && hubB.sub === "Answer", `MR B hub wrong: ${JSON.stringify(hubB)}`);
+
+  // Parked done+working hex starts blue (st-working), then updates to st-done when agent finishes (parkSig invalidates)
+  assert.equal(await page.locator("#park .dslot[data-name='parked-done'] .hx.dockhx.st-working").count(), 1, "parked done+working renders st-working");
+  const next = structuredClone(snap);
+  next.ts = 26;
+  next.pucks[5].agent.state = "done";
+  next.pucks[5].sig = "parked-done-idle";
+  await page.evaluate(s => {
+    delete ui.ask["done-chat"];  // chat ended -> done-chat returns to Done shelf
+    window.mc.update(s);
+  }, next);
+  assert.equal(await page.locator("#park .dslot[data-name='parked-done'] .hx.dockhx.st-done").count(), 1, "parked hex updates to st-done when agent stops");
+  assert.equal(await page.locator("#main .fieldwrap .cell[data-name='done-chat']").count(), 0, "done-chat leaves board once chat ends");
+  assert.equal(await page.locator("#main .shelf .chip:has-text('done-chat')").count(), 1, "done-chat returns to Done shelf once chat ends");
+});
+
+test("done/quiet working hexes render cleanly across desktop and narrow layouts in light and dark themes", async page => {
+  const pucks = [
+    {...puck("done-mr-work", "Post-merge wrapup", "working"), state: "done", step: "done", steps: ["mr_open", "merge"], step_index: 2, owner: "done",
+      mr: {iid: 761, ref: "#761", forge: "github", state: "merged", title: "Fix basement toctou"}},
+    {...puck("done-nomr-work", "Local cleanup", "working"), state: "done", step: "done", owner: "done"},
+    {...puck("quiet-work", "Waiting review", "working"), state: "quiet", step: "approved", owner: "reviewers",
+      mr: {iid: 763, ref: "#763", forge: "github", state: "opened", title: "Review PR"}},
+    {...puck("ref-working", "Normal work", "working"), state: "working", step: "ci_green", owner: "agent",
+      mr: {iid: 764, ref: "#764", forge: "github", state: "opened", title: "Active PR"}},
+    {...puck("done-idle", "Finished", "done"), state: "done", step: "done", owner: "done",
+      mr: {iid: 760, ref: "#760", forge: "github", state: "merged", title: "Old PR"}},
+  ];
+
+  // Desktop light and dark: working fill/stroke matches st-working and every label meets 4.5:1 contrast
+  await page.evaluate(s => { ui.view = "overview"; ui.agentsFolded = false; window.mc.update(s) }, {ts: 30, scanned: 30, pucks});
+  for (const look of ["light", "dark"]) {
+    await page.emulateMedia({colorScheme: look});
+    const res = await page.evaluate(look => {
+      document.documentElement.dataset.appearance = look;
+      render();
+      const cv = document.createElement("canvas").getContext("2d", {willReadFrequently: true});
+      const rgb = c => { cv.clearRect(0, 0, 1, 1); cv.fillStyle = "#000"; cv.fillStyle = c; cv.fillRect(0, 0, 1, 1); return [...cv.getImageData(0, 0, 1, 1).data].slice(0, 3) };
+      const lum = c => { const [r, g, b] = rgb(c).map(v => { v /= 255; return v <= .03928 ? v / 12.92 : ((v + .055) / 1.055) ** 2.4 }); return .2126 * r + .7152 * g + .0722 * b };
+      const ratio = (a, b) => { const [x, y] = [lum(a), lum(b)].sort((m, n) => n - m); return (x + .05) / (y + .05) };
+      const byName = {};
+      for (const cell of document.querySelectorAll("#main .cell[data-name]")) {
+        const hx = cell.querySelector(".hx"), body = getComputedStyle(hx.querySelector(".body")), fill = body.fill;
+        byName[cell.dataset.name] = {
+          fill: rgb(fill).join(","),
+          stroke: rgb(body.stroke).join(","),
+          sub: hx.querySelector(".hin span")?.textContent || "",
+          worst: Math.min(...[...hx.querySelectorAll(".hin b, .hin span, .hin svg")].map(e => ratio(getComputedStyle(e).color, fill))),
+        };
+      }
+      return byName;
+    }, look);
+    for (const n of ["done-mr-work", "done-nomr-work", "quiet-work"]) {
+      assert.ok(res[n], `${look}: ${n} missing from desktop board`);
+      assert.equal(res[n].fill, res["ref-working"].fill, `${look}: ${n} shares working fill token`);
+      assert.equal(res[n].stroke, res["ref-working"].stroke, `${look}: ${n} shares working border token`);
+      assert.ok(res[n].worst >= 4.5, `${look}: ${n} contrast ${res[n].worst.toFixed(2)}:1`);
+    }
+    assert.equal(res["done-nomr-work"].sub, "Done", `${look}: no-MR done+working hex reads Done`);
+    assert.equal(res["done-idle"], undefined, `${look}: idle done stays off desktop board`);
+  }
+
+  // Narrow (< 560px) falls back to list via real resize: done+working rows remain visible while idle done stays folded behind Show
+  await resizeTo(page, 480, 900);
+  for (const look of ["light", "dark"]) {
+    await page.emulateMedia({colorScheme: look});
+    await page.evaluate(look => { document.documentElement.dataset.appearance = look; render() }, look);
+    assert.equal(await page.locator("#main .lrow[data-name='done-mr-work']").count(), 1, `${look} narrow: done+working row visible`);
+    assert.equal(await page.locator("#main .lrow[data-name='done-nomr-work']").count(), 1, `${look} narrow: no-MR done+working row visible`);
+    assert.equal(await page.locator("#main .lrow[data-name='done-idle']").count(), 0, `${look} narrow: idle done row stays folded`);
+    assert.equal(await page.locator("#main .lsec .lmore:has-text('Show')").count(), 1, `${look} narrow: Show button offered for folded idle done`);
+  }
+  await page.click("#main .lsec .lmore");
+  assert.equal(await page.locator("#main .lrow[data-name='done-idle']").count(), 1, "narrow: Show reveals idle done row");
 });
 
 (async () => {

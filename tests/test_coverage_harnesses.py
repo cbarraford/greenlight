@@ -160,6 +160,9 @@ def test_swift_coverage_parser_stub_and_cli(tmp_path, monkeypatch):
     stub_env = swift_coverage._setup_stub_home(tmp_path)
     assert (tmp_path / "bin" / "claude").is_file()
     assert stub_env["GREENLIGHT_HOME"] == str(tmp_path / "home")
+    assert stub_env["GREENLIGHT_ME"] == "ci"
+    assert stub_env["GREENLIGHT_USAGE"] == "off"
+    assert "test_uitest_relaunch.py" in run_py_tests.UI_SUITES
     runs = swift_coverage._build_runs(tmp_path / "binary", tmp_path, stub_env, False, True)
     assert len(runs) == 4
     _, ui_cmd, env = runs[-1]
@@ -176,7 +179,10 @@ def test_swift_coverage_parser_stub_and_cli(tmp_path, monkeypatch):
     out_json = tmp_path / "sw.json"
     out_lcov = tmp_path / "sw.info"
 
+    seen_cmds: list[list[str]] = []
+
     def fake_run(cmd, **kw):
+        seen_cmds.append([str(x) for x in cmd])
         s = " ".join(str(x) for x in cmd)
         if "-summary-only" in s:
             return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(sample), stderr="")
@@ -187,9 +193,12 @@ def test_swift_coverage_parser_stub_and_cli(tmp_path, monkeypatch):
     with (
         mock.patch.object(swift_coverage, "_find_tool", side_effect=lambda name: ["xcrun", name]),
         mock.patch.object(swift_coverage, "_arch_prefix", return_value=[]),
+        mock.patch.object(swift_coverage.shutil, "which", return_value="/usr/bin/tmux"),
         mock.patch.object(swift_coverage.subprocess, "run", side_effect=fake_run),
     ):
         assert swift_coverage.main(["--include-ui", "--json", str(out_json), "--lcov", str(out_lcov), "--fail-under", "50", "--fail-under-logic", "75"]) == 0
+        assert any(any(arg.startswith("-j") for arg in c) for c in seen_cmds if "swiftc" in c)
+        assert any(c[:2] == ["tmux", "-L"] and c[-1] == "kill-server" for c in seen_cmds)
         assert json.loads(out_json.read_text())["core_logic_pct"] == 80.0
         assert out_lcov.is_file()
         assert swift_coverage.main(["--skip-attach", "--fail-under", "90", "--fail-under-logic", "90"]) == 1

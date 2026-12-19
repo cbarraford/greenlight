@@ -17,28 +17,37 @@ func selectUnitTestSuites(_ suites: [(name: String, run: () -> Void)], filter: S
     return (suites, true)
 }
 
-/// Runs all deterministic offline unit checks (called by both `--unittest` and `--selftest`).
-func runOfflineUnitTests(check: (String, Bool) -> Void) {
-    runCoreOfflineUnitTests(check: check)
-    runGlanceOfflineUnitTests(check: check)
-    runVoiceOfflineUnitTests(check: check)
-    runPaletteOfflineUnitTests(check: check)
-    runPerfOfflineUnitTests(check: check)
-    runSessionUnitTests(check: check)
-    runRescanCleanupUnitTests(check: check)
-    runRPCUnitTests(check: check)
-    check("InputValidation rejects trailing newline in paths and names",
-          isValidPosixPath("/tmp/ws-1") && !isValidPosixPath("/tmp/ws-1\n") && !isValidPosixPath("/tmp/../etc")
-          && isValidWorkspaceName("ws.1/a") && !isValidWorkspaceName("ws.1\n")
-          && isValidRepoName("my-repo.1") && !isValidRepoName(".hidden") && !isValidRepoName("my-repo\n")
-          && isValidSessionName("mc-abc_1") && !isValidSessionName("mc-abc\n")
-          && isValidTranscriptCursor("ws.1:42") && !isValidTranscriptCursor("ws.1:42\n")
-          && isValidMoveKind("fix_ci") && !isValidMoveKind("fix_ci\n"))
-    check("parseCSSColor parses rgb() and color(srgb ...)",
-          parseCSSColor("rgb(255, 0, 128)") != nil
-          && parseCSSColor("color(srgb 0.2 0.4 0.6)") != nil
-          && parseCSSColor("rgba(0, 0, 0, 0.5)") == nil
-          && parseCSSColor("not-a-color") == nil)
+/// Shared list of deterministic offline unit test suites (used by both `--unittest` and `--selftest`).
+private func offlineUnitTestSuites(check: @escaping (String, Bool) -> Void) -> [(name: String, run: () -> Void)] {
+    [
+        ("core-offline", { runCoreOfflineUnitTests(check: check) }),
+        ("glance-offline", { runGlanceOfflineUnitTests(check: check) }),
+        ("voice-offline", { runVoiceOfflineUnitTests(check: check) }),
+        ("palette", { runPaletteOfflineUnitTests(check: check) }),
+        ("perf", { runPerfOfflineUnitTests(check: check) }),
+        ("session", { runSessionUnitTests(check: check) }),
+        ("rescan-cleanup", { runRescanCleanupUnitTests(check: check) }),
+        ("rpc", { runRPCUnitTests(check: check) }),
+        ("input-validation", {
+            check("InputValidation rejects trailing newline in paths and names",
+                  isValidPosixPath("/tmp/ws-1") && !isValidPosixPath("/tmp/ws-1\n") && !isValidPosixPath("/tmp/../etc")
+                  && isValidWorkspaceName("ws.1/a") && !isValidWorkspaceName("ws.1\n")
+                  && isValidRepoName("my-repo.1") && !isValidRepoName(".hidden") && !isValidRepoName("my-repo\n")
+                  && isValidSessionName("mc-abc_1") && !isValidSessionName("mc-abc\n")
+                  && isValidTranscriptCursor("ws.1:42") && !isValidTranscriptCursor("ws.1:42\n")
+                  && isValidMoveKind("fix_ci") && !isValidMoveKind("fix_ci\n"))
+            check("parseCSSColor parses rgb() and color(srgb ...)",
+                  parseCSSColor("rgb(255, 0, 128)") != nil
+                  && parseCSSColor("color(srgb 0.2 0.4 0.6)") != nil
+                  && parseCSSColor("rgba(0, 0, 0, 0.5)") == nil
+                  && parseCSSColor("not-a-color") == nil)
+        }),
+    ]
+}
+
+/// Runs all deterministic offline unit checks (called by `--selftest`).
+func runOfflineUnitTests(check: @escaping (String, Bool) -> Void) {
+    for suite in offlineUnitTestSuites(check: check) { suite.run() }
 }
 
 /// `Greenlight --unittest [--filter <substr>]`: fast, deterministic Swift unit test suite for local & CI.
@@ -94,29 +103,7 @@ func unitTest() {
         sharedCoreInstance = created
         return created
     }
-    let suites: [(name: String, run: () -> Void)] = [
-        ("core-offline", { runCoreOfflineUnitTests(check: check) }),
-        ("glance-offline", { runGlanceOfflineUnitTests(check: check) }),
-        ("voice-offline", { runVoiceOfflineUnitTests(check: check) }),
-        ("palette", { runPaletteOfflineUnitTests(check: check) }),
-        ("perf", { runPerfOfflineUnitTests(check: check) }),
-        ("session", { runSessionUnitTests(check: check) }),
-        ("rescan-cleanup", { runRescanCleanupUnitTests(check: check) }),
-        ("rpc", { runRPCUnitTests(check: check) }),
-        ("input-validation", {
-            check("InputValidation rejects trailing newline in paths and names",
-                  isValidPosixPath("/tmp/ws-1") && !isValidPosixPath("/tmp/ws-1\n") && !isValidPosixPath("/tmp/../etc")
-                  && isValidWorkspaceName("ws.1/a") && !isValidWorkspaceName("ws.1\n")
-                  && isValidRepoName("my-repo.1") && !isValidRepoName(".hidden") && !isValidRepoName("my-repo\n")
-                  && isValidSessionName("mc-abc_1") && !isValidSessionName("mc-abc\n")
-                  && isValidTranscriptCursor("ws.1:42") && !isValidTranscriptCursor("ws.1:42\n")
-                  && isValidMoveKind("fix_ci") && !isValidMoveKind("fix_ci\n"))
-            check("parseCSSColor parses rgb() and color(srgb ...)",
-                  parseCSSColor("rgb(255, 0, 128)") != nil
-                  && parseCSSColor("color(srgb 0.2 0.4 0.6)") != nil
-                  && parseCSSColor("rgba(0, 0, 0, 0.5)") == nil
-                  && parseCSSColor("not-a-color") == nil)
-        }),
+    let suites: [(name: String, run: () -> Void)] = offlineUnitTestSuites(check: check) + [
         ("unittest-env", {
             check("--unittest keeps transcripts in a per-process dir, not the real Application Support",
                   support.path.hasSuffix("greenlight-unittest-\(ProcessInfo.processInfo.processIdentifier)"))
@@ -130,6 +117,7 @@ func unitTest() {
         ("away-reconcile", { runAwaySendingReconcileTests(check: check) }),
         ("away-budget", { runAwayBudgetTests(check: check) }),
         ("project-notifications", { runProjectNotificationTests(check: check) }),
+        ("all-clear-until", { runAllClearUntilUnitTests(check: check) }),
         ("audio-device", { runAudioDeviceUnitTests(check: check) }),
         ("core", { runCoreUnitTests(check: check) }),
         ("desktop-answer", { runDesktopAnswerTests(check: check) }),
@@ -205,7 +193,7 @@ func selfTest() {
         RunLoop.main.run(until: m0 + 14.5)
         check("voice: saving a key while a preview's session opens on the old one stops it; neither its 401 nor its 12 s timer shows (\(mid.hint ?? "-"))", asking && mid.phase == .idle)
     }
-    // GREENLIGHT_LIVE_TEST=1 with OPENAI_API_KEY: a real gpt-live-1.1 session (a few cents). Apple's voice asks a question into it, as the mic
+    // GREENLIGHT_LIVE_TEST=1 with OPENAI_API_KEY: a real gpt-live-1.2 session (a few cents). Apple's voice asks a question into it, as the mic
     // would; it must hand the turn off, then read a line exactly under that hand-off, as audible audio, which plays through a player node.
     if ProcessInfo.processInfo.environment["GREENLIGHT_LIVE_TEST"] == "1", let key = ProcessInfo.processInfo.environment["OPENAI_API_KEY"] {
         let l = LiveVoice(), line = "Three merge requests are ready for review, and the CI on greenlight is green."

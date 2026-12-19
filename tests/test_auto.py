@@ -62,7 +62,10 @@ def test_execute_precheck_failure_is_failed_not_skipped(gl_home, monkeypatch):
     runs = [json.loads(line) for line in (auto.DIR / "runs.jsonl").read_text().splitlines()]
     assert [(r["status"], r["summary"]) for r in runs] == [
         ("failed", "scan failed (GitLab login expired): invalid_grant"), ("failed", "precheck exited 3")]
-    assert len(pings) == 2 and "invalid_grant" in pings[0][0] and pings[0][1] == {"kind": "automation-failed"}
+    assert (len(pings) == 2 and "invalid_grant" in pings[0][0]
+            and pings[0][1].get("kind") == "automation-failed"
+            and pings[0][1].get("key") == "@auto-fail:x"
+            and pings[0][1].get("meta", {}).get("valid_while", {}).get("automation") == "x")
 
 
 def test_automation_uses_same_harness_fallback_after_model_quota(signed_in_agents, gl_home, monkeypatch):

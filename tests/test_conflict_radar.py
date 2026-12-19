@@ -3,7 +3,6 @@ state card, the dispatch brief, the board line, and the orchestrator's merge/dis
 import json
 import os
 import subprocess
-from pathlib import Path
 from unittest import mock
 
 import pytest
@@ -295,25 +294,18 @@ def merge_row(name, iid, at="5.1"):
     return row(name, "/nonexistent", iid, step="merge", owner="greenlight", at=at, nxt={"cmd": ["gh", "pr", "merge", str(iid), "--squash"]})
 
 
-def test_progress_landing_and_deferrals():
+def test_progress_landing_and_no_hunk_deferrals():
     lead = merge_row("lead", 1)
     low = row("low", "/nonexistent", 2, at="2.1", overlaps=[overlap("lead")])
     lead["overlaps"] = [overlap("low")]
     assert cr.landing(lead) == "merging" and cr.landing(low) == "" and cr.progress(lead) > cr.progress(low)
     assert cr.landing(row("v", "/n", 3, step="verified")) == "verifying"
-    d = cr.deferrals([lead, low])
-    assert set(d) == {"id-low"} and "hunk conflict with sibling lead (#1) while it is merging" in d["id-low"]
-    assert cr.deferrals([lead, low], {"conflict_radar": {"defer": False}}) == {}
+    assert cr.deferrals([lead, low]) == {}  # hunk overlaps never defer siblings
     low_file = {**low, "overlaps": [overlap("lead", cr.FILE)]}
-    assert cr.deferrals([lead, low_file]) == {}  # a disjoint file overlap is advisory only
-    idle_sib = {**lead, "next": {"step": "ci_green", "owner": "agent", "action": "x"}, "life": {"at": "2.1"}}
-    assert cr.deferrals([idle_sib, low]) == {}  # the sibling isn't landing: nothing to protect
-    # two verifying siblings with a hunk conflict: only the one behind waits; a tie defers the later name
+    assert cr.deferrals([lead, low_file]) == {}
     va = row("va", "/n", 4, step="verified", at="4.2", overlaps=[overlap("vb")])
     vb = row("vb", "/n", 5, step="verified", at="4.1", overlaps=[overlap("va")])
-    assert set(cr.deferrals([va, vb])) == {"id-vb"}
-    vb["life"] = {"at": "4.2"}
-    assert set(cr.deferrals([va, vb])) == {"id-vb"}
+    assert cr.progress(va) > cr.progress(vb) and cr.deferrals([va, vb]) == {}
 
 
 def test_order_acts_puts_the_further_along_sibling_first():
@@ -332,7 +324,7 @@ def test_order_acts_puts_the_further_along_sibling_first():
     assert [x["ws"] for x in cr.order_acts(acts, [a, b, c])] == ["c-alone", "a-behind", "x", "b-ahead"]  # a tie: by name
 
 
-def test_orchestrator_plan_defers_and_orders(gl_home):
+def test_orchestrator_plan_orders_without_hunk_deferrals(gl_home):
     import greenlight
     import orchestrate
     lead = merge_row("lead", 1)
@@ -342,69 +334,56 @@ def test_orchestrator_plan_defers_and_orders(gl_home):
     with mock.patch.object(greenlight, "CONFIG", {**greenlight.CONFIG, "agents": ["claude"]}):
         acts = orchestrate.plan_tick([low, other, lead], {}, judge=False)
         by = {a["ws"]: a for a in acts}
-        assert by["low"]["do"] == "skip" and by["low"]["why"].startswith("deferred: hunk conflict with sibling lead")
-        assert by["other"]["do"] == "dispatch" and by["lead"]["do"] == "cmd"
-        # act()'s one-row re-plan (an unused dispatch slot) still holds it: the deferral is on the row
-        assert orchestrate.plan([low], {}, judge=False)[-1]["do"] == "skip"
-        low["overlaps"] = []
-        assert orchestrate.plan_tick([low, other, lead], {}, judge=False)[0]["do"] == "dispatch"  # the radar cleared: it goes
+        assert by["low"]["do"] == "dispatch" and by["other"]["do"] == "dispatch" and by["lead"]["do"] == "cmd"
+        assert [a["ws"] for a in acts] == ["lead", "other", "low"]  # further-along sibling ordered first
         # both merging: the further-along merges first, whatever the scan's order
         behind, ahead = merge_row("behind", 4, at="5.0"), merge_row("ahead", 5, at="5.2")
         behind["overlaps"], ahead["overlaps"] = [overlap("ahead")], [overlap("behind")]
         assert [a["ws"] for a in orchestrate.plan([behind, ahead], {}, judge=False) if a["do"] == "cmd"] == ["behind", "ahead"]
         assert [a["ws"] for a in orchestrate.plan_tick([behind, ahead], {}, judge=False) if a["do"] == "cmd"] == ["ahead", "behind"]
-        # a micro-tick plans only its target row: the landing sibling it defers to is in peers, not in rows
-        low["overlaps"] = [overlap("lead")]
-        acts = orchestrate.plan_tick([low], {}, judge=False, peers=[low, other, lead])
-        assert [(a["ws"], a["do"]) for a in acts] == [("low", "skip")] and acts[0]["why"].startswith("deferred: hunk conflict")
-        assert orchestrate.plan_tick([low], {}, judge=False)[0]["do"] == "dispatch"  # without peers the sibling is unseen
 
 
-def test_a_sibling_parked_on_the_user_holds_no_one(gl_home):
-    """A sibling owed a verifier (step verified, no agent) that asked the user and got no answer isn't verifying: its
-    hunk-conflict sibling isn't deferred behind it. Answered 'dispatch again', its verifier is on the way: the deferral holds."""
+def test_a_parked_stack_base_holds_no_child(gl_home):
+    """A stack base parked on an unanswered user fork releases its child; answered 'dispatch again', the wait holds."""
+    import fullsend
     import greenlight
     import orchestrate
-    ver = row("ver", "/nonexistent", 1, step="verified", at="4.1", overlaps=[overlap("low")])
-    low = row("low", "/nonexistent", 2, at="2.1", overlaps=[overlap("ver")])
+    base = row("base", "/nonexistent", 1, step="verified", at="4.1")
+    child = row("child", "/nonexistent", 2, at="2.1", mrx={"target_branch": "base"})
     with mock.patch.object(greenlight, "CONFIG", {**greenlight.CONFIG, "agents": ["claude"]}):
-        assert orchestrate.plan_tick([ver, low], {}, judge=False)[-1]["why"].startswith("deferred: hunk conflict with sibling ver")
-        c = ws_state.load("ver")
-        c["forks"][orchestrate.sig(ver)] = {"choice": "ask the user", "provider": "rule", "ts": 100, "done": True, "ping_key": "@stuck:ver:q"}
+        assert orchestrate.plan_tick([base, child], {}, judge=False)[-1]["why"].startswith("deferred: stacked on base")
+        c = ws_state.load("base")
+        c["forks"][orchestrate.sig(base)] = {"choice": "ask the user", "provider": "rule", "ts": 100, "done": True, "ping_key": "@stuck:base:q"}
         ws_state.save(c)
-        acts = {a["ws"]: a for a in orchestrate.plan_tick([ver, low], {}, judge=False)}
-        assert acts["low"]["do"] == "dispatch" and acts["ver"]["do"] == "fork"
-        with mock.patch.object(ws_state, "decision_records", lambda: [{"key": "@stuck:ver:q", "answered": 200, "choice": 0}]):
-            acts = {a["ws"]: a for a in orchestrate.plan_tick([ver, low], {}, judge=False)}
-        assert acts["low"]["why"].startswith("deferred: hunk conflict with sibling ver")
-        # a model's question from before ver joined full send: its model judges it this tick, so low still waits
-        import fullsend
-        c["forks"][orchestrate.sig(ver)] |= {"provider": "haiku"}
+        acts = {a["ws"]: a for a in orchestrate.plan_tick([base, child], {}, judge=False)}
+        assert acts["child"]["do"] == "dispatch" and acts["base"]["do"] == "fork"
+        with mock.patch.object(ws_state, "decision_records", lambda: [{"key": "@stuck:base:q", "answered": 200, "choice": 0}]):
+            acts = {a["ws"]: a for a in orchestrate.plan_tick([base, child], {}, judge=False)}
+        assert acts["child"]["why"].startswith("deferred: stacked on base")
+        c["forks"][orchestrate.sig(base)] |= {"provider": "haiku"}
         ws_state.save(c)
-        fullsend.set_member(ver["path"], "ver", "ver", True, wid="id-ver", branch="ver")
-        assert {a["ws"]: a for a in orchestrate.plan_tick([ver, low], {}, judge=False)}["low"]["why"].startswith("deferred: hunk")
-        c["forks"][orchestrate.sig(ver)] |= {"rejudge_fails": 1}  # one model blip: it may still dispatch, low still waits
+        fullsend.set_member(base["path"], "base", "base", True, wid="id-base", branch="base")
+        assert {a["ws"]: a for a in orchestrate.plan_tick([base, child], {}, judge=False)}["child"]["why"].startswith("deferred: stacked on")
+        c["forks"][orchestrate.sig(base)] |= {"rejudge_fails": orchestrate.REJUDGE_TRIES, "rejudged": True}
         ws_state.save(c)
-        assert {a["ws"]: a for a in orchestrate.plan_tick([ver, low], {}, judge=False)}["low"]["why"].startswith("deferred: hunk")
-        c["forks"][orchestrate.sig(ver)] |= {"rejudge_fails": orchestrate.REJUDGE_TRIES, "rejudged": True}  # given back to the user
-        ws_state.save(c)
-        assert {a["ws"]: a for a in orchestrate.plan_tick([ver, low], {}, judge=False)}["low"]["do"] == "dispatch"
+        assert {a["ws"]: a for a in orchestrate.plan_tick([base, child], {}, judge=False)}["child"]["do"] == "dispatch"
+
 
 def test_one_read_of_the_answers_per_plan(gl_home):
-    """parked() and plan() see the same answers: a reply landing mid-plan can't both release low and launch ver's verifier."""
+    """parked() and plan() see the same answers: a reply landing mid-plan can't both release child and launch base."""
     import greenlight
     import orchestrate
-    ver = row("ver", "/nonexistent", 1, step="verified", at="4.1", overlaps=[overlap("low")])
-    low = row("low", "/nonexistent", 2, at="2.1", overlaps=[overlap("ver")])
-    c = ws_state.load("ver")
-    c["forks"][orchestrate.sig(ver)] = {"choice": "ask the user", "provider": "rule", "ts": 100, "done": True, "ping_key": "@stuck:ver:q"}
+    base = row("base", "/nonexistent", 1, step="verified", at="4.1")
+    child = row("child", "/nonexistent", 2, at="2.1", mrx={"target_branch": "base"})
+    c = ws_state.load("base")
+    c["forks"][orchestrate.sig(base)] = {"choice": "ask the user", "provider": "rule", "ts": 100, "done": True, "ping_key": "@stuck:base:q"}
     ws_state.save(c)
-    later = [{"key": "@stuck:ver:q", "answered": 200, "choice": 0}]
+    later = [{"key": "@stuck:base:q", "answered": 200, "choice": 0}]
     reads = iter([[]])  # unanswered at the first read, "dispatch again" by any later one
     with mock.patch.object(greenlight, "CONFIG", {**greenlight.CONFIG, "agents": ["claude"]}), \
             mock.patch.object(ws_state, "decision_records", lambda: next(reads, later)):
-        acts = {a["ws"]: a for a in orchestrate.plan_tick([ver, low], {}, judge=False)}
-    assert acts["low"]["do"] == "dispatch" and acts["ver"]["verdict"]["choice"] == "ask the user"
+        acts = {a["ws"]: a for a in orchestrate.plan_tick([base, child], {}, judge=False)}
+    assert acts["child"]["do"] == "dispatch" and acts["base"]["verdict"]["choice"] == "ask the user"
 
 def test_parse_hunks_binary_and_malformed_recovery(repo):
     diff = "\n".join([
@@ -456,7 +435,7 @@ def test_landing_ignores_held_waiting_and_escalated_siblings(gl_home):
     checked = row("lead", "/nonexistent", 1, step="merge", owner="greenlight", at="5.1",
                   nxt={"cmd": ["python3", "audit.py", "checked-merge", "github", "o/r", "1", "main", "sha", "oid", "gh", "pr", "merge"]},
                   overlaps=[overlap("low")])
-    assert cr.landing(checked) == "merging" and set(cr.deferrals([checked, low])) == {"id-low"}
+    assert cr.landing(checked) == "merging" and cr.deferrals([checked, low]) == {}
     held_intent = {**checked, "_intents": {"is_held": True}}
     assert cr.landing(held_intent) == "" and cr.deferrals([held_intent, low]) == {}
     # verified escalated to human or back to builder (phase=fix) is NOT actively verifying; working IS
@@ -554,110 +533,12 @@ def test_a_stack_and_a_hunk_conflict_never_hold_each_other():
     assert cr.deferrals([a, b]) == {}  # a cycle holds neither
 
 
-def test_parked_and_deferred_verifiers_do_not_chain_across_ticks(gl_home):
-    import orchestrate
-    first = row("first", "/nonexistent", 1, step="verified", at="4.1", overlaps=[overlap("middle")])
-    middle = row("middle", "/nonexistent", 2, step="verified", at="4.1", overlaps=[overlap("first"), overlap("last")])
-    last = row("last", "/nonexistent", 3, at="2.1", overlaps=[overlap("middle")])
-    fleet = [last, middle, first] + [row(f"other{i}", "/nonexistent", i, owner="me") for i in range(4, 13)]
-    card = ws_state.load("first")
-    cards = {"first": card}
-    orchestrate.plan_tick(fleet, cards, judge=False)
-    assert middle["_deferred"] and not last["_deferred"]
-    card["rereview_hold"] = {"sha": "abc", "target": "main", "ping_key": "review"}
-    orchestrate.plan_tick(fleet, cards, judge=False)
-    assert not middle["_deferred"] and last["_deferred"]
-    with mock.patch.object(ws_state, "decision_records", return_value=[{"key": "review", "answered": 200, "choice": 0}]):
-        orchestrate.plan_tick(fleet, cards, judge=False)
-    assert middle["_deferred"] and not last["_deferred"]
 
 
 def _join(*rows):
     import fullsend
     for r in rows:
         fullsend.set_member(r["path"], r["name"], r["card"], True, wid=r["id"], branch=r["branch"])
-
-
-def test_target_updates_and_fresh_competitors_cannot_keep_the_same_pr_waiting(repo, gl_home, monkeypatch):
-    """A busy merge queue rolls the target forward during each attempt. Restart the planner after every tick."""
-    import orchestrate
-    contender, rival, alone, base = (repo(k) for k in ("contender", "rival", "alone", "base"))
-    edit(contender, 10, 12)
-    edit(rival, 11, 13)
-    edit(alone, 30, 31)
-    a = row("contender", contender, 1, step="no_conflicts", mrx={"conflicts": True})
-    b = merge_row("rival", 2) | {"path": str(rival)}
-    c = row("alone", alone, 3, step="verified")
-    for r in (a, b, c):
-        r["mr"]["sha"] = git(r["path"], "rev-parse", "HEAD").strip()
-    _join(a, b, c)
-    now = start = 1_800_000_000
-    monkeypatch.setattr(orchestrate.time, "time", lambda: now)
-    cr.annotate([a, b, c])
-    assert a["overlaps"][0]["severity"] == cr.HUNK
-    assert c["overlaps"][0]["severity"] == cr.FILE
-    orchestrate.plan_tick([a, b, c], {}, judge=False)
-    orchestrate.plan_tick([c], {}, peers=[a, b, c])
-    assert not ws_state.load("contender").get("hunk_priority")
-    assert not ws_state.load("rival").get("hunk_priority")
-
-    for elapsed in (0, 300, 700, 1200):
-        now = start + elapsed
-        edit(base, 50, 51)
-        git(base, "push", "-q", "origin", "HEAD:main")
-        git(contender, "rebase", "origin/main")
-        previous = a["mr"]["sha"]
-        a["mr"]["sha"] = git(contender, "rev-parse", "HEAD").strip()
-        assert previous != a["mr"]["sha"]
-        cr.annotate([a, c, b])
-        acts = {act["ws"]: act for act in orchestrate.plan_tick([a, c, b], {})}
-        assert acts["contender"]["why"].startswith("deferred: hunk conflict")
-        assert acts["alone"]["do"] == "dispatch" and acts["rival"]["do"] == "cmd"
-        checking = a | {"_mr_inconclusive": elapsed == 300, "next": a["next"] | {"owner": "ci"},
-                        "mr": a["mr"] | {"conflicts": None}}
-        orchestrate.plan_tick([checking], {}, peers=[b, checking])
-        assert ws_state.load("contender")["hunk_priority"]["since"] == start
-    now = start + cr.TURN
-    acts = {act["ws"]: act for act in orchestrate.plan_tick([b, a, c], {})}
-    assert acts["rival"]["do"] == "skip" and acts["contender"]["do"] == "dispatch"
-    assert acts["alone"]["do"] == "dispatch"
-    # A new scan after a real conflict. The protected turn survives the rebase and a fresh merge-ready rival.
-    now += 60
-    source = base / "a.py"
-    source.write_text(source.read_text().replace("return 5", "return 5  # upstream", 1))
-    git(base, "commit", "-qam", "target edits the contested line")
-    git(base, "push", "-q", "origin", "HEAD:main")
-    git(contender, "fetch", "-q", "origin", "main")
-    got = subprocess.run(["git", "-C", str(contender), "rebase", "origin/main"], capture_output=True)
-    assert got.returncode and git(contender, "diff", "--name-only", "--diff-filter=U").strip()
-    combined = source.read_text().splitlines(True)
-    for i in range(9, 12):
-        combined[i] = combined[i].rstrip() + "  # edited\n"
-    (contender / "a.py").write_text("".join(combined))
-    git(contender, "add", "-u")
-    git(contender, "-c", "core.editor=true", "rebase", "--continue")
-    a = row("contender", contender, 1, step="no_conflicts", mrx={"sha": git(contender, "rev-parse", "HEAD").strip()})
-    other = repo("replacement")
-    edit(other, 11, 13)
-    b = merge_row("replacement", 4) | {"path": str(other)}
-    b["mr"]["sha"] = git(other, "rev-parse", "HEAD").strip()
-    _join(b)
-    cr.annotate([a, b, c])
-    assert orchestrate.plan_tick([b], {}, peers=[b, c, a])[0]["do"] == "skip"
-    assert ws_state.load("contender")["hunk_priority"]["since"] == start + cr.TURN
-    for step, owner in (("no_conflicts", "ci"), ("ci_green", "ci"), ("verified", "agent"), ("ready", "greenlight"), ("merge", "ci")):
-        now += 60
-        a["next"].update(step=step, owner=owner)
-        if step == "merge":
-            a["next"]["cmd"] = ["gh", "pr", "merge", "1"]
-        a["mr"]["pipeline"] = "running" if owner == "ci" else "success"
-        # A targeted tick and the final merge guard have to agree with the whole-fleet plan.
-        assert orchestrate.plan_tick([b], {}, peers=[b, c, a])[0]["do"] == "skip"
-        assert orchestrate._guard_merge_prechecks(b, b["mr"]["sha"], [b, c, a], merging=True, readying=False).startswith("deferred")
-    a["next"] = merge_row("contender", 1)["next"]
-    assert [x["ws"] for x in orchestrate.plan_tick([b, a], {}) if x["do"] == "cmd"] == ["contender"]
-    a["mr"]["state"] = "merged"
-    assert orchestrate.plan_tick([b], {}, peers=[a, b])[0]["do"] == "cmd"
 
 
 def test_only_accepted_conflict_workers_count_across_revisions_and_restarts(gl_home, repo, monkeypatch):
@@ -711,98 +592,6 @@ def test_only_accepted_conflict_workers_count_across_revisions_and_restarts(gl_h
     assert history()["attempts"] == 0
 
 
-def test_full_send_priority_uses_pr_age_attempts_and_releases_blocked_rows(gl_home):
-    import fullsend
-    import greenlight
-    import orchestrate
-    a = row("z", "/z", 651, step="verified", overlaps=[overlap("a")])
-    b = row("a", "/a", 676, step="verified", overlaps=[overlap("z")])
-    _join(a, b)
-    a["mr"]["created_at"] = "2026-12-14T00:00:00Z"
-    b["mr"]["created_at"] = "2026-12-15T00:00:00Z"
-    assert "createdAt" in greenlight.GH_PR_QUERY
-    assert greenlight.mr_summary(a, a["mr"] | {"author": {"username": "octo"}})["created_at"] == a["mr"]["created_at"]
-    assert set(orchestrate._deferrals([b, a], {})[0]) == {"id-a"}
-    a["mr"]["created_at"] = "unknown"
-    assert set(orchestrate._deferrals([b, a], {})[0]) == {"id-z"}
-    card = ws_state.load("z")
-    card["conflict_recovery"] = fullsend.conflict_history(a, card) | {"attempts": 3}
-    ws_state.save(card)
-    other = {"conflict_recovery": fullsend.conflict_history(b, {}) | {"attempts": 2, "repeats": 1}}
-    assert set(orchestrate._deferrals([a, b], {"a": other})[0]) == {"id-z"}
-    orchestrate.plan_tick([a, b], {})
-    assert b["_deferred"] and not a["_deferred"]
-    assert ws_state.load("z")["hunk_priority"]
-    for owner in ("me", "parked", "dependency", "reviewers"):
-        a["next"]["owner"] = owner
-        assert not orchestrate._deferrals([a, b], {})[0].get("id-a")
-    a["next"]["owner"] = "agent"
-    for flag in ("_card_error", "_stale_forge", "_mr_inconclusive", "_watchdog"):
-        assert not orchestrate._deferrals([a | {flag: True}, b], {})[0].get("id-a")
-    for state in ("human", "approval", "audit"):
-        hold = {"state": state, "step": "verified", "sha": "abc"}
-        assert not orchestrate._deferrals([a, b], {"z": card | {"full_send_wait": hold}})[0].get("id-a")
-    a["mr"]["verify"] = {"phase": "fix"}
-    assert not orchestrate._deferrals([a, b], {})[0].get("id-a")
-    del a["mr"]["verify"]
-    fullsend.set_member(a["path"], "z", "z", False)
-    assert orchestrate.plan_tick([b], {}, peers=[a, b])[0]["do"] == "dispatch"
-
-
-def test_overdue_work_gets_the_only_slot_even_before_required_approvals(gl_home, monkeypatch):
-    import orchestrate
-    monkeypatch.setitem(orchestrate.OPTS, "max_dispatch", 1)
-    now = 1_800_000_000
-    monkeypatch.setattr(orchestrate.time, "time", lambda: now)
-    a = row("a", "/a", 651, step="no_conflicts", mrx={"approvals_required": 1, "approvals": 0}, overlaps=[overlap("b")])
-    b = row("b", "/b", 652, step="verified", overlaps=[overlap("a")])
-    c = row("alone", "/c", 653)
-    _join(a, b)
-    orchestrate.plan_tick([b, a], {})
-    assert a["_deferred"]
-    now += cr.TURN
-    assert orchestrate.plan_tick([c, a], {}, judge=False, peers=[a, b, c])[0]["ws"] == "a"
-    acts = {x["ws"]: x for x in orchestrate.plan_tick([c, a, b], {})}
-    assert acts["a"]["do"] == "dispatch" and "dispatch cap" in acts["alone"]["why"]
-    assert acts["b"]["do"] == "skip"
-
-
-def test_active_verifier_still_holds_its_other_neighbor_after_withdrawal(gl_home):
-    import fullsend
-    import orchestrate
-    a = merge_row("a", 1) | {"overlaps": [overlap("b")]}
-    b = row("b", "/b", 2, owner="working", step="verified", overlaps=[overlap("a"), overlap("c")])
-    c = row("c", "/c", 3, overlaps=[overlap("b")])
-    _join(a, b, c)
-    orchestrate.plan_tick([a, b, c], {})
-    assert b["_deferred"] and c["_deferred"]
-    fullsend.set_member(b["path"], "b", "b", False)
-    orchestrate.plan_tick([a, b, c], {})
-    assert c["_deferred"] and not ws_state.load("b").get("hunk_priority")
-    b["next"]["owner"] = "me"
-    assert not orchestrate._deferrals([a, b, c], {})[0].get(c["id"])
-
-
-def test_handoff_does_not_resurrect_a_superseded_turn(gl_home, monkeypatch):
-    import fullsend
-    import orchestrate
-    now = 1_800_000_000
-    monkeypatch.setattr(orchestrate.time, "time", lambda: now)
-    a = merge_row("a", 1) | {"overlaps": [overlap("b")]}
-    b = row("b", "/b", 2, step="verified", overlaps=[overlap("a")])
-    _join(a, b)
-    orchestrate.plan_tick([a, b], {})
-    now += 0.25  # a second targeted tick in the same wall-clock second
-    held = a | {"campaign": {"hold": True}}
-    assert orchestrate.plan_tick([b], {}, peers=[held, b])[0]["do"] == "dispatch"
-    now += 60
-    assert orchestrate.plan_tick([a.copy()], {}, peers=[a, b])[0]["do"] == "skip"
-    turn = ws_state.load("b")["hunk_priority"]
-    assert not turn["waiting"] and fullsend.generation(b)
-    stale = b | {"_fs_generation": "earlier"}
-    orchestrate.plan_tick([stale], {}, peers=[a, stale])
-    assert ws_state.load("b")["hunk_priority"] == turn
-
 
 def test_stack_wait_stops_a_merge_even_with_a_higher_priority_neighbor(gl_home):
     import orchestrate
@@ -816,70 +605,6 @@ def test_stack_wait_stops_a_merge_even_with_a_higher_priority_neighbor(gl_home):
     assert acts["ahead"]["do"] == "cmd"
 
 
-def test_three_merges_rotate_even_past_the_display_cap(repo, gl_home, monkeypatch):
-    import orchestrate
-    monkeypatch.setattr(cr, "MAX_OVERLAPS", 1)
-    rows = []
-    for iid, name in enumerate(("a", "b", "z"), 1):
-        tree = repo(name)
-        edit(tree, 10, 12)
-        rows.append(merge_row(name, iid) | {"path": str(tree)})
-        rows[-1]["mr"]["sha"] = git(tree, "rev-parse", "HEAD").strip()
-    _join(*rows)
-    cr.annotate(rows)
-    assert rows[0]["overlaps"][1]["files"] == []
-    rows[2]["mr"]["approvals"] = 1
-    now = 1_800_000_000
-    monkeypatch.setattr(orchestrate.time, "time", lambda: now)
-    for winner in ("z", "a", "b", "z"):
-        acts = orchestrate.plan_tick(rows, {})
-        assert [a["ws"] for a in acts if a["do"] == "cmd"] == [winner]
-        assert sum(a["do"] == "skip" for a in acts) == 2
-        rows.reverse()
-        now += cr.TURN
-
-
-def test_new_goal_target_or_handoff_and_exhausted_quota_release_priority(gl_home, monkeypatch):
-    import fullsend
-    import greenlight
-    import orchestrate
-    monkeypatch.setitem(greenlight.CONFIG, "agents", ["codex"])
-    a = row("a", "/a", 651, step="verified", overlaps=[overlap("b")])
-    b = row("b", "/b", 676, step="verified", overlaps=[overlap("a")])
-    _join(a, b)
-    orchestrate.plan_tick([a, b], {})
-    stale = ws_state.load("a") | {"goal_source": "earlier assignment"}
-    cr.record_priority(a, stale, True, stale["hunk_priority"]["since"])
-    assert not ws_state.load("a")["hunk_priority"]["waiting"]
-    b["next"] = merge_row("b", 676)["next"]
-    assert "id-b" in orchestrate._deferrals([a, b], {})[0]
-    for changed in (a | {"goal": "Replace the previous goal"}, a | {"mr": a["mr"] | {"target_branch": "another"}}):
-        assert "id-b" not in orchestrate._deferrals([changed, b], {})[0]
-    orchestrate.harness.record_limit("codex")
-    assert "id-b" not in orchestrate._deferrals([a, b], {})[0]
-    orchestrate.harness.clear_limit("codex")
-    assert "id-b" in orchestrate._deferrals([a, b], {})[0]
-    busy = row("busy", "/busy", 677, owner="working", agent={"state": "working"})
-    monkeypatch.setitem(orchestrate.OPTS, "max_concurrent_agents", 1)
-    assert "id-b" not in orchestrate._deferrals([a, b, busy], {})[0]
-    assert "id-b" in orchestrate._deferrals([a, b], {})[0]
-    fullsend.set_member(a["path"], "a", "a", False)
-    _join(a)
-    assert "id-b" not in orchestrate._deferrals([a, b], {})[0]
-
-
-def test_hunk_deferrals_never_complete_a_stack_cycle(gl_home):
-    a = row("x", "/x", 1, mrx={"target_branch": "y"})
-    b = row("y", "/y", 2, mrx={"target_branch": "z"})
-    c = row("z", "/z", 3, mrx={"target_branch": "x"})
-    assert cr.deferrals([a, b, c]) == {}
-    c["mr"]["target_branch"] = "main"
-    a["next"]["step"] = "verified"
-    a["overlaps"] = [overlap("z")]
-    c["overlaps"] = [overlap("x")]
-    assert set(cr.deferrals([c, b, a])) == {"id-x", "id-y"}
-
-
 def test_a_parked_base_releases_even_a_child_with_no_shared_hunks(gl_home):
     import orchestrate
     a = row("a", "/a", 651, step="verified")
@@ -890,265 +615,72 @@ def test_a_parked_base_releases_even_a_child_with_no_shared_hunks(gl_home):
     assert orchestrate._deferrals([{}, b, a], {"a": card})[0] == {}
 
 
-def test_eligible_fixes_cannot_be_held_forever_by_a_series_of_fresh_merges(gl_home, monkeypatch):
+def test_hunk_conflicts_never_defer_siblings_or_write_turn_state(gl_home):
+    """Overlapping siblings (merging, verifying, working, or idle Full Send) all proceed without deferring or ping-pong."""
+    import greenlight
     import orchestrate
-    a = row("a", "/a", 651, step="verified", overlaps=[overlap("b")], mrx={"verify": {"phase": "fix"}})
-    b = merge_row("b", 652) | {"overlaps": [overlap("a")]}
-    _join(a, b)
-    now = 1_800_000_000
-    monkeypatch.setattr(orchestrate.time, "time", lambda: now)
-    orchestrate.plan_tick([a, b], {})
-    assert a["_deferred"]
-    now += cr.TURN
-    assert orchestrate.plan_tick([a], {}, peers=[a, b])[0]["do"] == "dispatch"
-    assert not ws_state.load("a").get("hunk_priority")  # a fix alone cannot lead the queue
-
-
-def test_overlapping_turns_started_at_different_times_cannot_starve_the_middle(gl_home, monkeypatch):
-    import orchestrate
-    a = merge_row("a", 650) | {"overlaps": [overlap("b")]}
-    b = row("b", "/b", 651, step="no_conflicts", overlaps=[overlap("a")])
-    c = merge_row("c", 652) | {"overlaps": [overlap("b")]}
-    _join(a, b, c)
-    now = 1_800_000_000
-    monkeypatch.setattr(orchestrate.time, "time", lambda: now)
-    orchestrate.plan_tick([a, b], {})
-    b["overlaps"].append(overlap("c"))
-    for _ in range(2):
-        now += cr.TURN // 2
-        acts = orchestrate.plan_tick([a, b, c], {})
-        assert {act["ws"] for act in acts if act["do"] == "cmd"} == {"a", "c"}
-    now += cr.TURN // 2
-    acts = orchestrate.plan_tick([c, b, a], {})
-    assert [act["ws"] for act in acts if act["do"] != "skip"] == ["b"]
-
-
-@pytest.mark.parametrize("rejected", [False, True])
-def test_full_plan_excludes_merges_and_rebases_during_fix_and_live_verification(repo, gl_home, monkeypatch, rejected):
-    import orchestrate
-    now = 1_800_000_000
-    monkeypatch.setattr(orchestrate.time, "time", lambda: now)
-    a = row("a", repo("a"), 1, step="verified", mrx={"verify": {"phase": "fix"}})
-    b = merge_row("b", 2) | {"path": str(repo("b"))}
-    c = row("c", repo("c"), 3, step="verified")
-    rows = [b, c, a]
-    for r, line in zip(rows, (11, 40, 10), strict=True):
-        edit(Path(r["path"]), line, line + 2)
-        r["mr"]["sha"] = git(r["path"], "rev-parse", "HEAD").strip()
-    _join(*rows)
-    cr.annotate(rows)
-
-    def plan():
-        return {x["ws"]: x["do"] for x in orchestrate.plan_tick(rows, {})}
-
-    def guard():
-        return orchestrate._guard_merge_prechecks(b, b["mr"]["sha"], rows, merging=True, readying=False)
-
-    assert plan() == {"a": "skip", "b": "cmd", "c": "dispatch"}
-    now += cr.TURN + 1
-    assert plan() == {"a": "dispatch", "b": "skip", "c": "dispatch"}
-    assert guard().startswith("deferred")
-    now += 60
-    sig = orchestrate.sig(a)
-    assignment = orchestrate.record_dispatch(a, sig)
-    now += 61
-    assert plan()["b"] == "skip" and guard().startswith("deferred")
-    if rejected:
-        orchestrate.clear_pending(a, sig, "stale")
-        assert guard().startswith("deferred")
-        orchestrate.clear_pending(a, sig, assignment)
-        assert guard() is None and plan()["b"] == "cmd"
-        return
-    assert orchestrate.record_dispatch(a, sig, "codex", expected=assignment)
-    assert plan()["b"] == "skip" and guard().startswith("deferred")
-    a["next"]["owner"] = "working"
-    a["agent"]["state"] = "working"
-    now += cr.TURN + 1
-    assert plan()["b"] == "skip"
-    del a["mr"]["verify"]
-    assert plan() == {"b": "skip", "c": "dispatch"}
-    assert guard().startswith("deferred")
-    merge = b["next"]
-    b["next"] = row("b", b["path"], 2, step="no_conflicts")["next"]
-    assert plan() == {"b": "skip", "c": "dispatch"}
-    b["next"] = merge
-    a["next"]["owner"] = "me"
-    a["agent"]["state"] = "done"
-    assert plan()["b"] == "cmd" and guard() is None
-
-
-def test_running_verifier_excludes_new_work_without_renewing_an_expired_turn(gl_home, monkeypatch):
-    import orchestrate
-    now = 1_800_000_000
-    monkeypatch.setattr(orchestrate.time, "time", lambda: now)
-    a = row("a", "/a", 1, step="verified", overlaps=[overlap("b")])
-    b = row("b", "/b", 2, step="no_conflicts", overlaps=[overlap("a")])
-    _join(a, b)
-    assert [x["ws"] for x in orchestrate.plan_tick([b, a], {}) if x["do"] == "dispatch"] == ["a"]
-    assert not ws_state.load("a")["hunk_priority"]["waiting"]
-    a["next"]["owner"] = "working"
-    now += cr.TURN + 1
-    assert orchestrate.plan_tick([b, a], {})[0]["do"] == "skip"
-    assert a["id"] not in orchestrate._deferrals([a, b], {})[0]
-    b["next"] = merge_row("b", 2)["next"]
-    assert orchestrate.plan_tick([a, b], {})[0]["do"] == "skip"
-    assert orchestrate._guard_merge_prechecks(b, "abc", [a, b], merging=True, readying=False).startswith("deferred")
-    a["next"] = merge_row("a", 1)["next"]
-    assert [x["ws"] for x in orchestrate.plan_tick([a, b], {}) if x["do"] == "cmd"] == ["b"]
-
-
-@pytest.mark.parametrize("replacement", [{"ts": 9_999_999_999}, {"key": "another-generation"}])
-def test_rejected_dispatch_cannot_clear_a_replacement_reservation(gl_home, replacement):
-    import fullsend
-    import orchestrate
-    a = row("a", "/a", 1, step="verified", mrx={"verify": {"phase": "fix"}})
-    _join(a)
-    sig = orchestrate.sig(a)
-    assignment = orchestrate.record_dispatch(a, sig)
-    card = ws_state.load("a")
-    launch = {"sig": sig, "key": cr.assignment(a, fullsend.generation(a)), "ts": card["dispatches"][0]["ts"]}
-    card["hunk_launch"] = launch | replacement
-    ws_state.save(card)
-    orchestrate.clear_pending(a, sig, assignment)
-    saved = ws_state.load("a")
-    assert not saved["dispatches"] and saved["hunk_launch"] == launch | replacement
-
-
-@pytest.mark.parametrize("step", ["verified", "no_conflicts", "ci_green"])
-@pytest.mark.parametrize("outcome", ["pending", "accepted", "rejected"])
-def test_chain_launch_survives_the_other_workers_exit(repo, gl_home, monkeypatch, step, outcome):
-    import guardrails
-    import orchestrate
-    now = 1_800_000_000
-    monkeypatch.setattr(orchestrate.time, "time", lambda: now)
-    monkeypatch.setitem(orchestrate.OPTS, "max_dispatch", 1)
-    a = row("a", repo("a"), 1, step="verified", owner="working", agent={"state": "working"})
-    b = merge_row("b", 2) | {"path": str(repo("b"))}
-    c = row("c", repo("c"), 3, step=step, mrx={"conflicts": step == "no_conflicts"})
-    rows = [a, b, c]
-    edit(Path(b["path"]), 40, 42)
-    for r, line in zip(rows, (10, 11, 39), strict=True):
-        edit(Path(r["path"]), line, line + 2)
-        r["mr"]["sha"] = git(r["path"], "rev-parse", "HEAD").strip()
-    _join(*rows)
-    cr.annotate(rows)
-    assert [x["ws"] for x in orchestrate.plan_tick(rows, {}) if x["do"] != "skip"] == ["c"]
-    sig = orchestrate.sig(c)
-    token = orchestrate.record_dispatch(c, sig)
-    assert token
-    if outcome == "accepted":
-        assert orchestrate.record_dispatch(c, sig, "codex", expected=token)
-    elif outcome == "rejected":
-        orchestrate.clear_pending(c, sig, token)
-    a["next"]["owner"], a["agent"]["state"] = "me", "done"
-
-    def check(allowed):
-        guard = orchestrate._guard_merge_prechecks(b, b["mr"]["sha"], rows, merging=True, readying=False)
-        assert (guard is None) == allowed
-        assert (orchestrate.plan_tick([b], {}, peers=rows)[0]["do"] == "cmd") == allowed
-        assert [x["ws"] for x in orchestrate.plan_tick(rows, {}) if x["do"] == "cmd"] == (["b"] if allowed else [])
-
-    now += guardrails.SETTLE - 1
-    check(outcome == "rejected")
-    if outcome == "accepted":
-        assert not ws_state.load("c").get("hunk_priority")
-        now += 1
-        check(True)
-
-
-@pytest.mark.parametrize("side", ["a", "c"])
-def test_overdue_middle_gets_next_turn_when_workers_finish_apart(gl_home, monkeypatch, side):
-    import orchestrate
-    now = 1_800_000_000
-    monkeypatch.setattr(orchestrate.time, "time", lambda: now)
-    monkeypatch.setitem(orchestrate.OPTS, "max_dispatch", 4)
-    a = row("a", "/a", 1, step="verified", owner="working", overlaps=[overlap("b")])
-    b = merge_row("b", 2) | {"overlaps": [overlap("a"), overlap("c")]}
-    c = row("c", "/c", 3, step="no_conflicts", overlaps=[overlap("b")])
-    d = row("d", "/d", 4, step="verified")
-    rows = [c, b, a, d]
-    _join(*rows)
-
-    def active():
-        return {x["ws"]: x["do"] for x in orchestrate.plan_tick(rows, {}) if x["do"] != "skip"}
-
-    assert active() == {"c": "dispatch", "d": "dispatch"}
-    c["next"]["owner"] = "working"
-    now += cr.TURN
-    assert active() == {"d": "dispatch"}
-    first, last = (a, c) if side == "a" else (c, a)
-    first["next"]["owner"] = "agent"
-    for tip in ("1", "2"):
-        now += 180
-        first["mr"]["target_oid"] = tip * 40
-        assert active() == {"d": "dispatch"}
-        assert orchestrate.plan_tick([first], {}, peers=rows)[0]["do"] == "skip"
-    last["next"]["owner"] = "me"
-    assert active() == {"b": "cmd", "d": "dispatch"}
-
-
-@pytest.mark.parametrize("state", ["human", "approval", "audit"])
-def test_cached_wait_does_not_hide_a_resumed_verifier(gl_home, state):
-    import orchestrate
-    a = row("a", "/a", 1, step="verified", owner="working", agent={"state": "working"}, overlaps=[overlap("b")])
-    b = merge_row("b", 2) | {"overlaps": [overlap("a")]}
-    _join(a, b)
-    card = ws_state.load("a")
-    card["full_send_wait"] = {"state": state, "sha": a["mr"]["sha"], "step": "verified"}
-    ws_state.save(card)
-    assert orchestrate._guard_merge_prechecks(b, "abc", [a, b], merging=True, readying=False).startswith("deferred")
-    assert orchestrate.plan_tick([b], {}, peers=[a, b])[0]["do"] == "skip"
-    assert orchestrate.plan_tick([b, a], {})[0]["do"] == "skip"
-    a["agent"]["state"], a["next"]["owner"] = "waiting", "me"
-    assert orchestrate.plan_tick([b], {}, peers=[a, b])[0]["do"] == "cmd"
-
-
-@pytest.mark.parametrize("retry", [None, "dispatch again", "hand it to the next agent"])
-def test_overdue_waiter_blocks_restarts_while_neighbor_launch_settles(gl_home, monkeypatch, retry):
-    import guardrails
-    import orchestrate
-    now = 1_800_000_000
-    monkeypatch.setattr(orchestrate.time, "time", lambda: now)
-    a = row("a", "/a", 1, step="verified", owner="working", overlaps=[overlap("b"), overlap("d")])
-    b = merge_row("b", 2) | {"overlaps": [overlap("a"), overlap("c")]}
-    c = row("c", "/c", 3, step="no_conflicts", overlaps=[overlap("b")])
-    d = row("d", "/d", 4, step="no_conflicts", overlaps=[overlap("a")])
+    a = row("fix-764", "/a", 764, step="verified", owner="agent", at="4.1",
+            overlaps=[overlap("feat-768"), overlap("ref-763")])
+    b = row("feat-768", "/b", 768, step="verified", owner="agent", at="4.1",
+            overlaps=[overlap("fix-764"), overlap("ref-763")])
+    c = row("ref-763", "/c", 763, step="no_conflicts", owner="agent", at="3.1",
+            overlaps=[overlap("fix-764"), overlap("feat-768")])
+    d = merge_row("merge-765", 765, at="5.1") | {"overlaps": [overlap("fix-764")]}
     _join(a, b, c, d)
-    orchestrate.plan_tick([a, b], {})
-    now += cr.TURN - 10
-    sig = orchestrate.sig(c)
-    if retry:
-        card = ws_state.load("c")
-        card["forks"][sig] = {"choice": retry, "provider": "rule", "done": False}
-        ws_state.save(card)
-    acts = {x["ws"]: x for x in orchestrate.plan_tick([a, b, c], {})}
-    assert acts["c"]["do"] == ("fork" if retry else "dispatch")
-    assert ws_state.load("c")["hunk_launch"]["sig"] == sig
-    token = orchestrate.record_dispatch(c, sig)
-    assert orchestrate.record_dispatch(c, sig, "codex", verdict=acts["c"].get("verdict"), expected=token)
-    now += 15
-    a["next"]["owner"] = "agent"
-    rows = [d, c, b, a]
-    assert orchestrate._guard_merge_prechecks(b, "abc", rows, merging=True, readying=False).startswith("deferred")
-    # C is still starting, B is overdue, A cannot restart. D overlaps only A and stays eligible.
-    assert [x["ws"] for x in orchestrate.plan_tick(rows, {}) if x["do"] != "skip"] == ["d"]
-    now += guardrails.SETTLE
-    assert orchestrate.plan_tick([b], {}, peers=rows)[0]["do"] == "cmd"
+    with mock.patch.object(greenlight, "CONFIG", {**greenlight.CONFIG, "agents": ["claude"]}):
+        acts = orchestrate.plan_tick([c, b, a, d], {}, judge=True)
+    by = {x["ws"]: x for x in acts}
+    assert by["merge-765"]["do"] == "cmd"
+    assert by["fix-764"]["do"] == "dispatch"
+    assert by["feat-768"]["do"] == "dispatch"
+    assert by["ref-763"]["do"] == "dispatch"
+    for name in ("fix-764", "feat-768", "ref-763", "merge-765"):
+        card = ws_state.load(name)
+        assert "hunk_priority" not in card and "hunk_launch" not in card
+    # Merge guard also never defers for hunk overlaps alone.
+    with mock.patch.object(orchestrate.fullsend, "relation", return_value="synchronized"):
+        assert orchestrate._guard_merge_prechecks(d, "abc", [a, b, c, d], merging=True, readying=False) is None
 
 
-def test_chain_launch_in_a_reclaimed_slot_protects_pending_worker(gl_home, monkeypatch):
+def test_stacked_cycles_mixed_owners_descendants_and_same_work_key():
+    """Circular stack dependencies (including mixed owners and nodes behind a cycle) and same-MR worktrees never defer."""
+    # 3-node cycle
+    x = row("x", "/x", 1, mrx={"target_branch": "y"})
+    y = row("y", "/y", 2, mrx={"target_branch": "z"})
+    z = row("z", "/z", 3, mrx={"target_branch": "x"})
+    assert cr.deferrals([x, y, z]) == {}
+    # Breaking the cycle restores normal stack deferrals (even with hunk overlaps)
+    z["mr"]["target_branch"] = "main"
+    x["next"]["step"] = "verified"
+    x["overlaps"] = [overlap("z")]
+    z["overlaps"] = [overlap("x")]
+    assert set(cr.deferrals([z, y, x])) == {"id-x", "id-y"}
+
+    # Mixed-owner cycle: A (owner=me) <-> B (owner=agent) plus C -> A and D -> B must defer none of them
+    a = row("a", "/a", 10, owner="me", mrx={"target_branch": "b"})
+    b = row("b", "/b", 11, owner="agent", mrx={"target_branch": "a"})
+    c = row("c", "/c", 12, owner="agent", mrx={"target_branch": "a"})
+    d = row("d", "/d", 13, owner="agent", mrx={"target_branch": "b"})
+    assert cr.deferrals([a, b, c, d]) == {}
+
+    # Two worktrees for the same MR / branch never defer each other
+    w1 = row("dup-1", "/w1", 20, owner="agent", branch="feat", mrx={"target_branch": "feat"})
+    w2 = row("dup-2", "/w2", 20, owner="agent", branch="feat", mrx={"target_branch": "feat"})
+    assert cr.deferrals([w1, w2]) == {}
+
+    # defer: False disables stack deferrals too
+    base = row("base", "/base", 30, owner="agent")
+    child = row("child", "/child", 31, owner="agent", mrx={"target_branch": "base"})
+    assert set(cr.deferrals([base, child])) == {"id-child"}
+    assert cr.deferrals([base, child], {"conflict_radar": {"defer": False}}) == {}
+
+
+def test_microtick_defers_stacked_child_from_peers(gl_home):
+    import greenlight
     import orchestrate
-    monkeypatch.setitem(orchestrate.OPTS, "max_dispatch", 1)
-    a = row("a", "/a", 1, step="verified", owner="working", overlaps=[overlap("b")])
-    b = merge_row("b", 2) | {"overlaps": [overlap("a"), overlap("c")]}
-    c = row("c", "/c", 3, step="verified", overlaps=[overlap("b")])
-    d = row("d", "/d", 4, step="verified")
-    _join(a, b, c, d)
-    acts = {x["ws"]: x for x in orchestrate.plan_tick([d, a, b, c], {})}
-    assert acts["c"]["why"].startswith("dispatch cap")
-    assert not ws_state.load("c").get("hunk_launch")
-    # act() replans the capped row when D fails to start.
-    launch = orchestrate.plan([c], {})[-1]
-    assert launch["do"] == "dispatch" and orchestrate.record_dispatch(c, launch["sig"])
-    a["next"]["owner"] = "me"
-    assert orchestrate.plan_tick([b], {}, peers=[a, b, c])[0]["do"] == "skip"
+    base = row("base", "/base", 40, owner="agent")
+    child = row("child", "/child", 41, owner="agent", mrx={"target_branch": "base"})
+    with mock.patch.object(greenlight, "CONFIG", {**greenlight.CONFIG, "agents": ["claude"]}):
+        acts = orchestrate.plan_tick([child], {}, judge=False, peers=[base, child])
+        assert [(a["ws"], a["do"]) for a in acts] == [("child", "skip")] and acts[0]["why"].startswith("deferred: stacked on base")
+        assert orchestrate.plan_tick([child], {}, judge=False)[0]["do"] == "dispatch"

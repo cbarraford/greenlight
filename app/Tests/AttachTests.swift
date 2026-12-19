@@ -237,10 +237,10 @@ func attachOnly() {
     setenv("GREENLIGHT_ME", "octo", 0)
     let run = String(format: "%08x", UInt32.random(in: .min ... .max))
     setenv("GREENLIGHT_RUN", run, 1)
-    let keep = ["model", "effort", "verboseActivity", "sent"].map { ($0, ud.object(forKey: $0)) }
+    let keep = ["model", "effort", "modelFallbacks", "verboseActivity", "sent"].map { ($0, ud.object(forKey: $0)) }
     let c = Core()
     Thread.detachNewThread {
-        DispatchQueue.main.sync { c.clear(); c.model = "claude-haiku-5-5"; c.effort = "low" }
+        DispatchQueue.main.sync { c.clear(); c.model = "claude-haiku-5-5"; c.effort = "low"; c.modelFallbacks = nil }
         wait("initial clear", 30) { c.clearing == 0 }
         attachTest(c, check: check, wait: wait)
         DispatchQueue.main.sync { c.clear() }

@@ -584,6 +584,19 @@ def forget_ci(path: str | None) -> None:
             _write(".poll", prev)
 
 
+def _reconcile_active_pings(rows: dict[str, dict[str, Any]], busy: list[str], prev_busy: list[str]) -> None:
+    """Fast local invalidation when an agent resumes working or local HEAD advances on a workspace with open pings."""
+    try:
+        import ping_validity  # noqa: PLC0415
+        busy_set, prev_set = set(busy), set(prev_busy)
+        targets = set(p for p in busy_set - prev_set if p in rows)
+        targets |= {p for p, r in rows.items() if (r.get("next") or {}).get("owner") == "me"}
+        for p in sorted(targets):
+            ping_validity.reconcile_workspace_fast(p, working=(p in busy_set), reason="poll")
+    except Exception:  # noqa: BLE001 - fast reconciliation never stops microtick polling
+        return
+
+
 def poll(states: dict[str, set[str]] | None = None, settled=None, now: float | None = None) -> list[tuple[str, str]]:
     """Queue a micro-tick for each scanned workspace whose agent stopped working (and stayed stopped config "settle" s,
     default 120), or whose `ci`-owned pipeline finished. [(path, reason)] queued. auto.py runs it every minute, so the next
@@ -597,11 +610,13 @@ def poll(states: dict[str, set[str]] | None = None, settled=None, now: float | N
         rows, prev = {r["path"]: r for r in scanned_rows()}, _read(".poll")
         if now - float(prev.get("ts") or 0) > POLL_FORGET:  # an old "busy" would fire for agents that stopped long ago
             prev = {"ci": prev.get("ci")}
+        prev_busy = list(prev.get("busy") or [])
         states = _agent_states() if states is None else states
         out, busy, idle = ([], prev.get("busy") or [], prev.get("idle") or {}) if states is None else \
             _agent_edges(rows, states, prev, now, _num(cfg, "settle"))
         ci, fired = _ci_edges(rows, prev, settled or ci_settled)
         _write(".poll", {"busy": busy, "idle": idle, "ci": fired, "ts": now if states is not None else prev.get("ts")})
+    _reconcile_active_pings(rows, busy, prev_busy)
     for p, reason in out + ci:
         enqueue(p, reason, immediate=True)  # blocking: the poll state already moved on, so a lost enqueue is a lost edge
     return out + ci

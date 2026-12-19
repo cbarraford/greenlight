@@ -62,7 +62,7 @@
   --ring:var(--ds-ring);
 }
 /* on a raised surface (cards over the page, sheets, popovers) element fills sit one step up, or they vanish into it */
-#hcard,.sheet,.dqp,.stagepop,#pp form,.toast{--fill:var(--ds-element-hover);--fill-hover:var(--ds-element-active);--fill-active:var(--ds-border-subtle)}
+#hcard,.sheet,.dqp,.stagepop,.fspop,#pp form,.toast{--fill:var(--ds-element-hover);--fill-hover:var(--ds-element-active);--fill-active:var(--ds-border-subtle)}
 *{box-sizing:border-box}
 html,body{height:100%;margin:0}
 body{background:var(--bg);color:var(--text);font:var(--fs-3)/var(--lh-2) var(--font);letter-spacing:var(--ds-type-body-track);font-variant-numeric:tabular-nums;
@@ -89,13 +89,28 @@ button:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-vis
 
 /* top bar */
 .bar{height:var(--bar-h);flex-shrink:0;display:flex;align-items:center;gap:var(--sp-3);padding:0 var(--sp-4);background:var(--bar);border-bottom:1px solid var(--hair);z-index:5}
-.title{display:flex;align-items:center;gap:var(--ds-space-8);min-width:max-content;flex-grow:1}  /* the count never truncates; the search gives way */
+.title{display:flex;align-items:center;gap:var(--ds-space-8);min-width:max-content;flex-shrink:0}  /* the count never truncates; desk status and search give way */
+.deskwrap{flex:1 1 160px;min-width:0;display:flex;align-items:center}
+.deskwrap:empty{flex-basis:0}
+.deskline{display:inline-flex;align-items:center;gap:var(--ds-space-8);max-width:100%;min-width:0;height:var(--ds-layout-control-height-sm);padding:0 var(--ds-space-8);border:0;border-radius:var(--ds-radius-full);background:none;font:var(--ds-type-label);font-variant-numeric:tabular-nums;color:var(--ds-fg-muted);text-align:left}
+.deskline .ic{flex-shrink:0;color:var(--ds-fg-faint)}
+.deskline .dlt{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.deskline.round{color:var(--ds-fg-default);background:var(--ds-element-rest)}
+.deskline.round .ic{color:var(--ds-fg-muted)}
+.deskline.round:hover{background:var(--ds-element-hover)}
+.deskline.round:active{background:var(--ds-element-active)}
+.deskline.banner{color:var(--ds-status-needs-fg);background:var(--ds-status-needs-bg);font-weight:600}
+.deskline.banner .ic{color:var(--ds-status-needs-fg)}
+.deskline.banner:hover{color:var(--ds-fg-default)}
+.deskline.banner:active{transform:scale(.97)}
+@media (max-width:760px){.deskline .dlsub{display:none}}
+@media (max-width:560px){.deskwrap{display:none} .title{flex-grow:1}}
 .title b{font-size:var(--fs-4);line-height:var(--lh-4);font-weight:600;letter-spacing:var(--ds-type-title-sm-track);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .title .count{min-width:16px;height:16px;padding:0 5px;border-radius:var(--ds-radius-full);font:var(--ds-type-label-sm);line-height:16px;font-variant-numeric:tabular-nums;text-align:center;font-style:normal;
   background:var(--ds-status-needs-solid);color:var(--ds-status-needs-on-solid)}  /* §10.11: the attention count, a badge after the title */
 .title .count.crashed{background:var(--ds-status-crashed-solid);color:var(--ds-status-crashed-on-solid)}
 :root{color-scheme:dark} @media (prefers-color-scheme: light){:root{color-scheme:light}}  /* following the system: light-dark() and the native scrollbars need it said (data-appearance says its own) */
-.seg{display:inline-flex;padding:2px;border-radius:var(--r-1);background:var(--fill)}
+.seg{display:inline-flex;flex-shrink:0;padding:2px;border-radius:var(--r-1);background:var(--fill)}
 .seg button{height:24px;padding:0 var(--sp-3);border:0;border-radius:var(--r-0);background:none;font-size:var(--fs-2);font-weight:500;color:var(--text2)}
 .seg button:hover:not(:disabled){color:var(--text)}
 .seg button:disabled{color:var(--ds-fg-faint);cursor:default}
@@ -104,7 +119,8 @@ button:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-vis
 .search:hover{border-color:var(--line-hover)} .search:focus{border-color:var(--accent)} .search::placeholder{color:var(--faint)}
 .qwrap{position:relative;display:flex;flex:0 4 200px;min-width:110px}.qwrap .search{width:100%;min-width:0}.qwrap .ic{position:absolute;left:var(--sp-2);top:6px;color:var(--faint);pointer-events:none}.qwrap .search{padding-left:28px}
 .seg.wait button,.seg.wait button[aria-pressed=true]{background:none;box-shadow:none;color:var(--faint);cursor:default}
-@media (max-width:640px){.bar{gap:var(--sp-2)} .qwrap{min-width:32px}}
+@media (max-width:760px){.qwrap{min-width:60px}}
+@media (max-width:640px){.bar{gap:var(--sp-2);padding:0 var(--sp-3)} .seg button{padding:0 var(--sp-2)} .qwrap{min-width:40px}}
 .qnote{display:inline-flex;flex-wrap:wrap;align-items:center;gap:var(--sp-1);font-size:var(--fs-2);color:var(--text3);font-variant-numeric:tabular-nums}  /* a heading row too narrow for it: the note takes its own line, then folds its buttons under the count */
 .whead .qnote{margin-block:calc(var(--sp-1) * -1)}  /* §10.2's 24 tall, in the heading's line: a search never moves the board */
 .qwrap.wait .search{background:none;border-color:var(--hair);cursor:default} .qwrap.wait .search::placeholder{color:var(--faint);opacity:1}
@@ -118,7 +134,7 @@ button:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-vis
 .btn.go:hover:not(:disabled),.btn.primary:hover:not(:disabled),.btn.ans:hover:not(:disabled){background:var(--accent-hover)}
 .btn.go:disabled,.btn.primary:disabled,.btn.ans:disabled{background:var(--fill);color:var(--faint)}
 .btn.ghost{background:var(--fill)}
-.btn.ico{width:28px;padding:0;justify-content:center;position:relative;background:none;color:var(--text2)}
+.btn.ico{width:28px;flex-shrink:0;padding:0;justify-content:center;position:relative;background:none;color:var(--text2)}
 .btn.ico:hover:not(:disabled){background:var(--fill);color:var(--text)}
 .btn.ico.on{color:var(--text);background:var(--ds-element-active)}  /* a toggle that is on: a neutral fill, as a macOS toolbar toggle; the accent stays for the one primary */
 .btn.ico .badge{position:absolute;inset:-6px -6px auto auto;transform:none;min-width:16px;height:16px;padding:0 var(--sp-1);border-radius:var(--r-full);background:var(--fill-active);color:var(--text);
@@ -481,7 +497,7 @@ button.aline:hover .aexp,button.aline:focus-visible .aexp{opacity:1}
 .fan.open .hub{left:var(--cx);top:var(--cy);transform:scale(var(--hs,.55))}
 .badge{position:absolute;left:50%;bottom:14%;transform:translateX(-50%);min-width:16px;height:16px;padding:0 5px;border-radius:var(--ds-radius-full);background:color-mix(in srgb,currentColor 14%,transparent);color:var(--hink);
   font:var(--ds-type-label-sm);line-height:16px;font-variant-numeric:tabular-nums;text-align:center}  /* a count badge in the hex's own ink (§10.5) */
-@media (prefers-reduced-motion: reduce){.fan .fp,.fan .backdrop,.fan .hub,.fieldwrap>.cell,.fan,.btn,.acard,.acard .open,.asid,.aconn,button.aline,button.aline .aexp,button.clhex,.hx .halo{transition:none}
+@media (prefers-reduced-motion: reduce){.fan .fp,.fan .backdrop,.fan .hub,.fieldwrap>.cell,.fan,.btn,.acard,.acard .open,.asid,.aconn,button.aline,button.aline .aexp,.hx .halo{transition:none}
   .hx .pulse,.stagepop,.spin,#hcard,#hcard .gl.working,.rescan.on,#hcard .mg .go i{animation:none}}
 
 /* docks: the chat's context (right) and the park (left) */
@@ -519,7 +535,7 @@ body.parkhot #park .dslot .sock polygon{stroke:var(--text2)}
 .seg button[data-view]{display:inline-flex;align-items:center;gap:var(--sp-1)}
 .seg .fsn,.fsgc{min-width:16px;height:16px;padding:0 5px;border-radius:var(--ds-radius-full);font:var(--ds-type-label-sm);line-height:16px;font-variant-numeric:tabular-nums;text-align:center;background:var(--ds-element-active);color:var(--ds-fg-default)}  /* a count badge (§10.5) */
 .seg .fsn.asks,.fsgc.asks{background:var(--ds-status-needs-solid);color:var(--ds-status-needs-on-solid)}  /* one of Chief's asks you: the attention badge (§10.11) */
-@media (max-width:900px){.seg button[data-view=fullsend] .sl,.seg button[data-view=tasks] .sl{display:none}}  /* narrow: the icon and count say it; the button keeps its name */
+@media (max-width:900px){.seg button[data-view=fullsend] .sl{display:none}}  /* narrow: the bolt and its count say it; the button keeps its name */
 #fsbox{position:fixed;right:calc(var(--dock-w) + var(--orb-w, 0px) + var(--sp-4));bottom:calc(var(--foot-h) + var(--sp-4));z-index:18;display:flex;align-items:center;gap:var(--sp-2);
   max-width:280px;height:var(--ds-layout-control-height-lg);padding:0 var(--sp-3);border:1px solid var(--ds-border-subtle);border-radius:var(--ds-radius-md);background:var(--ds-bg-surface);color:var(--ds-fg-default);text-align:left}  /* flat at rest (§5: content has no elevation) */
 #fsbox[hidden]{display:none} .fsgap{height:calc(2 * var(--sp-6))}
@@ -533,11 +549,85 @@ body.fsdrag #fsbox .fsbi{color:var(--ds-accent-fg)}
 body.fshot #fsbox{border-style:solid}
 main.fsmode{overflow:hidden}
 .fsv{display:flex;flex-direction:column;height:100%;min-height:0}  /* the rows on top, Chief's moves in a panel along the bottom */
-.fsmain{flex:1 0 auto;min-width:0;display:flex;flex-direction:column;gap:var(--sp-4);padding:var(--sp-4) var(--sp-5) var(--sp-5)}
-.fshead{flex:none;display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-2) var(--sp-3);min-height:28px}  /* narrow: the model chip goes under (still at the right end), then the search note */
+.fsmain{flex:1 0 auto;min-width:0;display:flex;flex-direction:column;gap:var(--sp-2);padding:var(--sp-2) var(--sp-5)}
+.fshead{flex:none;display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-2) var(--sp-3);min-height:var(--ds-layout-control-height-sm)}  /* narrow: the model chip goes under (still at the right end), then the search note */
 .fshead h2{margin:0;font:var(--ds-type-title);color:var(--ds-fg-default)}
 .fshead .muted{font:var(--ds-type-label);color:var(--ds-fg-muted);font-variant-numeric:tabular-nums}
 .fshead .fschip{margin-left:auto}
+.fsdial{flex:none;display:flex;align-items:center;gap:var(--ds-space-12);min-height:var(--ds-layout-control-height-lg);padding:0 var(--ds-space-12);border:1px solid var(--ds-border-subtle);border-radius:var(--ds-radius-md);background:var(--ds-bg-surface);color:var(--ds-fg-default)}
+.fsdial.yolo{background:var(--ds-status-needs-bg);border-color:var(--ds-status-needs-border)}
+.fsdial-lbl{display:inline-flex;align-items:center;gap:var(--ds-space-4);font:var(--ds-type-label);color:var(--ds-fg-muted);white-space:nowrap;flex-shrink:0}
+.fsdial.yolo .fsdial-lbl{color:var(--ds-status-needs-fg)}
+.fsdial-ctl{display:inline-flex;align-items:center;gap:var(--ds-space-8);flex-shrink:0}
+.fsdial-track{position:relative;display:inline-flex;align-items:center;width:108px;height:var(--ds-layout-control-height-sm);flex-shrink:0}
+.fsdial-rail{position:absolute;left:0;right:0;top:50%;height:4px;margin-top:-2px;border-radius:var(--ds-radius-full);background:var(--ds-element-active);pointer-events:none;overflow:hidden}
+.fsdial-fill{display:block;height:100%;width:var(--fs-pct,33.3%);border-radius:inherit;background:var(--ds-fg-muted)}
+.fsdial.yolo .fsdial-fill{background:var(--ds-status-needs-solid)}
+.fsdial-ticks{position:absolute;left:7px;right:7px;top:50%;display:flex;justify-content:space-between;transform:translateY(-50%);pointer-events:none}
+.fsdial-ticks i{width:4px;height:4px;border-radius:var(--ds-radius-full);background:var(--ds-border-hover)}
+.fsdial-ticks i.on{background:var(--ds-fg-default)}
+.fsdial.yolo .fsdial-ticks i.on{background:var(--ds-status-needs-fg)}
+.fsdial-range{position:relative;z-index:1;width:100%;height:var(--ds-layout-control-height-sm);margin:0;-webkit-appearance:none;appearance:none;background:transparent;cursor:default}
+.fsdial-range:focus-visible{outline:none;box-shadow:var(--ds-ring);border-radius:var(--ds-radius-sm)}
+.fsdial-range::-webkit-slider-runnable-track{height:4px;background:transparent;border:0}
+.fsdial-range::-webkit-slider-thumb{-webkit-appearance:none;appearance:none;width:14px;height:14px;margin-top:-5px;border-radius:var(--ds-radius-full);background:var(--ds-bg-raised);border:2px solid var(--ds-fg-default);box-shadow:var(--ds-elevation-1);transition:transform var(--ds-duration-press) var(--ds-easing-out)}
+.fsdial-range:hover::-webkit-slider-thumb{background:var(--ds-element-hover)}
+.fsdial-range:active::-webkit-slider-thumb{transform:scale(.97)}
+.fsdial.yolo .fsdial-range::-webkit-slider-thumb{background:var(--ds-status-needs-solid);border-color:var(--ds-status-needs-on-solid)}
+.fsdial-zones{display:inline-flex;align-items:center;gap:var(--ds-space-2);padding:var(--ds-space-2);border-radius:var(--ds-radius-sm);background:var(--ds-element-rest);flex-shrink:0}
+.fsdial.yolo .fsdial-zones{background:var(--ds-bg-surface)}
+.fsdial-zones button{height:var(--ds-layout-control-height-sm);padding:0 var(--ds-space-8);border:0;border-radius:var(--ds-radius-xs);background:none;font:var(--ds-type-label-sm);color:var(--ds-fg-muted);white-space:nowrap;cursor:default;transition:transform var(--ds-duration-press) var(--ds-easing-out)}
+.fsdial-zones button:hover:not(:disabled):not([aria-pressed="true"]){color:var(--ds-fg-default);background:var(--ds-element-hover)}
+.fsdial-zones button:active:not(:disabled){transform:scale(.97)}
+.fsdial-zones button[aria-pressed="true"]{background:light-dark(var(--ds-bg-raised),var(--ds-element-active));color:var(--ds-fg-default);box-shadow:var(--ds-elevation-1)}
+.fsdial-zones button[data-zone="yolo"][aria-pressed="true"]{background:var(--ds-status-needs-solid);color:var(--ds-status-needs-on-solid);box-shadow:none}
+.fsdial-zones button:focus-visible,.fsdial-zones button[data-zone][aria-pressed="true"]:focus-visible{outline:none;box-shadow:var(--ds-ring)}
+.fsdial-sum{display:flex;align-items:center;gap:var(--ds-space-8);min-width:0;flex:1 1 auto}
+.fsdial-badge{display:inline-flex;align-items:center;gap:var(--ds-space-4);height:20px;padding:0 var(--ds-space-8);border-radius:var(--ds-radius-full);background:var(--ds-element-rest);color:var(--ds-fg-default);font:var(--ds-type-label-sm);font-variant-numeric:tabular-nums;white-space:nowrap;flex-shrink:0}
+.fsdial.yolo .fsdial-badge{background:var(--ds-status-needs-solid);color:var(--ds-status-needs-on-solid)}
+.fsdial-desc{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font:var(--ds-type-caption);color:var(--ds-fg-muted)}
+.fsdial.yolo .fsdial-desc{color:var(--ds-status-needs-fg)}
+.btn.ico.fsdial-info{flex-shrink:0;width:var(--ds-layout-control-height-sm);height:var(--ds-layout-control-height-sm);padding:0;margin-left:auto}
+@container (max-width:879px){
+  .fsdial{gap:var(--ds-space-8)}
+  .fsdial-track{width:76px}
+}
+@container (max-width:680px){
+  .fsdial-desc{display:none}
+}
+@container (max-width:590px){
+  .fsdial{gap:var(--ds-space-4);padding:0 var(--ds-space-8)}
+  .fsdial-track{display:none}
+  .fsdial-zones button{padding:0 var(--ds-space-4)}
+}
+@container (max-width:445px){
+  .fsdial{flex-wrap:wrap;gap:var(--ds-space-4) var(--ds-space-8);padding:var(--ds-space-8) var(--ds-space-12);min-height:0}
+  .fsdial-lbl{order:0}
+  .btn.ico.fsdial-info{order:1}
+  .fsdial-ctl{order:2;flex-basis:100%;max-width:100%;flex-shrink:1}
+  .fsdial-sum{flex-basis:100%;order:3}
+  .fsdial-desc{display:block;white-space:normal}
+  .fsdial-zones{flex-wrap:wrap;max-width:100%;flex-shrink:1}
+}
+.fspop{position:fixed;z-index:22;width:360px;max-width:calc(100vw - var(--ds-space-32));max-height:calc(100vh - var(--ds-space-64));overflow:auto;display:flex;flex-direction:column;gap:var(--ds-space-12);padding:var(--ds-space-16);border-radius:var(--ds-radius-lg);background:var(--ds-bg-raised);color:var(--ds-fg-default);box-shadow:var(--ds-elevation-2);font:var(--ds-type-body);animation:umin var(--ds-duration-fast) var(--ds-easing-out);outline:none}
+.fspop:focus,.fspop:focus-visible{outline:none;box-shadow:var(--ds-elevation-2)}
+@media (prefers-reduced-motion: reduce){.fspop{animation:none}.fsdial-range::-webkit-slider-thumb,.fsdial-zones button{transition:none}}
+.fspop-h{display:flex;align-items:center;justify-content:space-between;gap:var(--ds-space-8)}
+.fspop-h h3{margin:0;font:var(--ds-type-title-sm);color:var(--ds-fg-default)}
+.fspop-lead{margin:0;font:var(--ds-type-body-copy);color:var(--ds-fg-muted)}
+.fspop-lead code{font:var(--ds-type-code);padding:0 var(--ds-space-4);border-radius:var(--ds-radius-xs);background:var(--fill);color:var(--ds-fg-default)}
+.fspop-list{margin:0;padding:0;list-style:none;display:flex;flex-direction:column;gap:var(--ds-space-4)}
+.fspop-list li{display:flex;flex-direction:column;gap:var(--ds-space-2);padding:var(--ds-space-8);border-radius:var(--ds-radius-sm);background:var(--fill)}
+.fspop-list li.cur{background:var(--fill-hover)}
+.fspop-list li.yolo.cur{background:var(--ds-status-needs-bg)}
+.fspop-zt{display:flex;align-items:center;justify-content:space-between;gap:var(--ds-space-8)}
+.fspop-zt b{display:inline-flex;align-items:center;gap:var(--ds-space-4);font:var(--ds-type-strong);color:var(--ds-fg-default)}
+.fspop-list li.yolo.cur .fspop-zt b{color:var(--ds-status-needs-fg)}
+.fspop-zt span{font:var(--ds-type-label-sm);color:var(--ds-fg-muted);font-variant-numeric:tabular-nums}
+.fspop-list li p{margin:0;font:var(--ds-type-caption);color:var(--ds-fg-muted)}
+.fspop-guard{display:flex;flex-direction:column;gap:var(--ds-space-4);padding-top:var(--ds-space-8);border-top:1px solid var(--ds-border-subtle)}
+.fspop-guard h4{margin:0;display:inline-flex;align-items:center;gap:var(--ds-space-4);font:var(--ds-type-label);color:var(--ds-fg-default)}
+.fspop-guard ul{margin:0;padding-left:var(--ds-space-16);display:flex;flex-direction:column;gap:var(--ds-space-2);font:var(--ds-type-caption);color:var(--ds-fg-muted)}
 .fstw{flex:1 0 94px;min-height:0;overflow:auto;display:flex;flex-direction:column;gap:var(--sp-4)}  /* 94: what FS_TOP leaves the rows under a one-line heading, a group's tallest head (34, wide, with its columns) and its tallest row (58, a step off its lifecycle) with the gap between. A heading that wraps never takes them under it: from there the log gives up the lines */
 .fssec{display:flex;flex-direction:column;gap:2px}
 .fssec h3{margin:0;font:var(--ds-type-label);color:var(--ds-fg-muted)}  /* no margin: counted in .fstw's 94 */
@@ -574,57 +664,6 @@ main.fsmode{overflow:hidden}
 @container (max-width:720px){.fsnow.recovery{display:block;grid-column:2 / -1;grid-row:2;font:var(--ds-type-label)}}
 @container (max-width:480px){.fsrow{grid-template-columns:16px minmax(0,1fr) 72px 128px} .fsage{display:none}}
 .fscols,.fsghn{display:none}  /* narrow: a group's name alone, each row keeps its bar */
-/* Chief's list panel (§10.5 pills/tags, §10.8 flat rows, §10.21 empty state) */
-.clv{display:flex;flex-direction:column;gap:var(--ds-space-16);padding:var(--ds-space-16) var(--ds-space-24) var(--ds-space-24);max-width:960px;container-type:inline-size}
-.clhead{display:flex;flex-wrap:wrap;align-items:baseline;gap:var(--ds-space-8) var(--ds-space-12);min-height:28px}
-.clhead h2{margin:0;font:var(--ds-type-title);letter-spacing:var(--ds-type-title-track);color:var(--ds-fg-default)}
-.clhead .muted{font:var(--ds-type-label);color:var(--ds-fg-muted);font-variant-numeric:tabular-nums}
-.clempty{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:var(--ds-space-8);padding:var(--ds-space-48) var(--ds-space-16);text-align:center}
-.clempty .clic{color:var(--ds-fg-faint)}
-.clempty h3{margin:0;font:var(--ds-type-title-sm);letter-spacing:var(--ds-type-title-sm-track);color:var(--ds-fg-default)}
-.clempty p{margin:0;max-width:44ch;font:var(--ds-type-body-copy);color:var(--ds-fg-muted)}
-.clsec{display:flex;flex-direction:column;gap:var(--ds-space-4)}
-.clsec h3{margin:0;font:var(--ds-type-label);color:var(--ds-fg-muted)}
-.clsh{display:inline-flex;align-items:center;gap:var(--ds-space-4);height:var(--ds-layout-control-height-sm);padding:0 var(--ds-space-8) 0 var(--ds-space-4);border:0;border-radius:var(--ds-radius-sm);background:none;font:inherit;color:inherit;cursor:default}
-button.clsh:hover{background:var(--ds-element-hover);color:var(--ds-fg-default)}
-button.clsh:focus-visible{outline:none;box-shadow:var(--ds-ring)}
-.clrows{display:flex;flex-direction:column;gap:var(--ds-space-2)} .clrows[hidden]{display:none}
-.clrow{display:grid;grid-template-columns:16px minmax(0,1fr) auto;gap:var(--ds-space-8) var(--ds-space-12);align-items:start;padding:var(--ds-space-8);border-radius:var(--ds-radius-sm)}
-.clrow:hover{background:var(--ds-element-rest)}
-.clrow:focus-visible{outline:2px solid var(--ds-accent-ring);outline-offset:-2px;box-shadow:none}
-@media (prefers-contrast: more){.clrow:focus-visible{outline-width:3px;outline-offset:-3px}}
-.clgl{display:flex;align-items:center;justify-content:center;height:16px;margin-top:var(--ds-space-2);color:var(--ds-fg-muted)}
-.clgl.stalled{color:var(--ds-status-needs-solid)}
-.clbody{display:flex;flex-direction:column;gap:var(--ds-space-4);min-width:0}
-.cltop{display:flex;flex-wrap:wrap;align-items:center;gap:var(--ds-space-4) var(--ds-space-8);min-width:0}
-.cltitle{font:var(--ds-type-strong);letter-spacing:var(--ds-type-strong-track);color:var(--ds-fg-default);overflow-wrap:anywhere}
-.clrow.done .cltitle{color:var(--ds-fg-muted)}
-.cltag{display:inline-flex;align-items:center;height:18px;padding:0 var(--ds-space-4);border-radius:var(--ds-radius-xs);background:var(--ds-element-rest);color:var(--ds-fg-muted);font:var(--ds-type-label-sm);font-variant-numeric:tabular-nums;white-space:nowrap}
-.clrow:hover .cltag{background:var(--ds-element-hover)}
-.clmeta{display:flex;flex-wrap:wrap;align-items:center;gap:var(--ds-space-4) var(--ds-space-12);font:var(--ds-type-caption);color:var(--ds-fg-muted);font-variant-numeric:tabular-nums}
-.clhexes{display:inline-flex;flex-wrap:wrap;align-items:center;gap:var(--ds-space-4)}
-.clhex{display:inline-flex;align-items:center;gap:var(--ds-space-4);height:var(--ds-layout-control-height-sm);padding:0 var(--ds-space-8) 0 var(--ds-space-4);border:0;border-radius:var(--ds-radius-xs);background:var(--ds-element-rest);color:var(--ds-fg-default);font:var(--ds-type-label-sm);white-space:nowrap;max-width:200px}
-.clhex span{overflow:hidden;text-overflow:ellipsis}
-button.clhex{transition:transform var(--ds-duration-press) var(--ds-easing-out)}
-button.clhex:hover{background:var(--ds-element-hover)}
-button.clhex:active{background:var(--ds-element-active);transform:scale(.97)}
-button.clhex:focus-visible{outline:none;box-shadow:var(--ds-ring)}
-.clrow:hover .clhex{background:var(--ds-element-hover)}
-.clrow:hover button.clhex:hover{background:var(--ds-element-active)}
-.clhex.gone{color:var(--ds-fg-muted)}
-.clhex svg{flex-shrink:0}
-.clwhen{display:inline-flex;flex-wrap:wrap;align-items:center;gap:var(--ds-space-8)}
-.cldue.overdue{color:var(--ds-status-needs-fg);font-weight:500}
-.clnote{font:var(--ds-type-body-copy);letter-spacing:var(--ds-type-body-copy-track);color:var(--ds-fg-muted);overflow-wrap:anywhere;max-width:var(--ds-layout-measure)}
-.clact{display:flex;align-items:center;gap:var(--ds-space-4);flex-shrink:0}
-.clact .btn.quiet{height:var(--ds-layout-control-height-sm);padding:0 var(--ds-space-8);background:none;color:var(--ds-fg-muted);gap:var(--ds-space-4)}
-.clact .btn.quiet:hover:not(:disabled){background:var(--ds-element-hover);color:var(--ds-fg-default)}
-.clact .btn.quiet:active:not(:disabled){background:var(--ds-element-active)}
-.clact .btn.quiet:disabled{color:var(--ds-fg-faint)}
-@container (max-width:720px){
-  .clrow{grid-template-columns:16px minmax(0,1fr)}
-  .clact{grid-column:2;flex-wrap:wrap;padding-top:var(--ds-space-4)}
-}
 @container (min-width:880px){  /* wide: the stage matrix. Each lifecycle's steps are columns; a row's bar becomes a rail with a dot per step */
   .fsrow,.fsgh{grid-template-columns:16px minmax(128px,220px) minmax(min(calc(var(--fsn) * 32px),340px),calc(var(--fsn) * 56px)) minmax(120px,1fr) 32px 128px}
   .fsgh{display:grid;gap:var(--sp-4);align-items:end;padding:0 var(--sp-2) var(--sp-1);position:sticky;top:0;z-index:1;background:var(--ds-bg-canvas)}
@@ -660,7 +699,7 @@ button.clhex:focus-visible{outline:none;box-shadow:var(--ds-ring)}
 .fsempty h2{margin:0;font:var(--ds-type-title-sm);color:var(--ds-fg-default)}
 .fsempty p{margin:0;max-width:44ch;font:var(--ds-type-body-copy);color:var(--ds-fg-muted)}
 .fsempty .btn{margin-top:var(--sp-2)}
-.fslog{position:relative;flex-shrink:1;height:clamp(120px,var(--fs-h,clamp(200px,50%,560px)),max(120px,calc(100% - 178px)));min-height:120px;display:flex;flex-direction:column;background:var(--ds-bg-surface);border-top:1px solid var(--ds-border-subtle)}  /* --fs-h: the height dragged to; the clamp keeps 120 of log and 178 of rows above, however the window shrinks (FS_MIN, FS_TOP) */
+.fslog{position:relative;flex-shrink:1;height:clamp(120px,var(--fs-h,clamp(200px,50%,560px)),max(120px,calc(100% - 182px)));min-height:120px;display:flex;flex-direction:column;background:var(--ds-bg-surface);border-top:1px solid var(--ds-border-subtle)}  /* --fs-h: the height dragged to; the clamp keeps 120 of log and 182 of header, dial and rows above, however the window shrinks (FS_MIN, FS_TOP) */
 .fslog:has(> .fspb[hidden]){height:auto;min-height:0} .fslog:has(> .fspb[hidden]) > .fsgrip{display:none}  /* folded: its header bar alone */
 .fsgrip{position:absolute;left:0;right:0;top:-3px;height:6px;z-index:1;cursor:row-resize} .fsgrip:focus-visible{outline:none;box-shadow:var(--ds-ring)}  /* a divider's 6px hit area over the top border, no line of its own */
 body.fsrsz,body.fsrsz *{cursor:row-resize;-webkit-user-select:none;user-select:none}  /* mid-drag, whatever the pointer crosses */
@@ -1795,6 +1834,10 @@ const STATE = {
   done:    {label:"Done",      color:"--green", size:58, glyph:"done"},
 };
 const ORDER = Object.keys(STATE);
+const SHELF = ["quiet", "done"];
+const agentLive = p => !!(p && p.agent && (p.agent.state === "working" || asking(p)));  // live agent: stays on the board and in the Agents strip, even when quiet/done
+const onShelf = p => SHELF.includes(p.state) && !agentLive(p);
+const boardState = p => SHELF.includes(p.state) && agentLive(p) ? (asking(p) ? "needs" : "working") : p.state;
 const TONE = {ok:"--green", warn:"--orange", bad:"--red", info:"--blue", idle:"--track"};
 const STEP_GOALS = {mr_open:"MR open", ci_green:"CI green", no_conflicts:"No conflicts", verified:"Verified", review_bot:"Review bot", milestone:"Milestone",
   ready:"Out of draft", threads:"Threads", approved:"Approval", merge:"Merge", reviewed:"Reviewed", tried:"Tried out", deploy:"Deployed"};  // the page's step checklist: what each step achieves
@@ -1827,10 +1870,9 @@ function footFit(f, steps = ["tight", "tighter", "tightest"], force = false){
 const WIN_ID = new URLSearchParams(location.search).get("win") || "main";
 const WIN_SCOPED_KEYS = new Set(["view", "listBy", "agentsFolded", "fsLog", "fsLogH", "fsFold", "gl.diff.compare"]);
 function winKey(k){ return WIN_ID !== "main" && WIN_SCOPED_KEYS.has(k) ? `w:${WIN_ID}:${k}` : k }
-const VIEWS = ["overview", "list", "fullsend", "tasks"];
-const ui = {view: VIEWS.includes(localGet("view")) ? localGet("view") : "overview",  // a view no longer offered (the old CI view) opens on Overview
-  fsing: {}, fsTwinOf: {}, fsSel: null, fsFilter: "all", fsWin: null, fsCardWin: null, fsRanges: {}, fsDrag: null, fsLogOpen: localGet("fsLog") !== "0", fsPb: null, fsFleetTop: null, fsFold: fsFoldGet(), fsH: (n => Number.isFinite(n) && n > 0 ? n : 0)(Number(localGet("fsLogH"))),  // full send: handed to Chief, not yet in a snapshot (as parking); the Full send view's selected row and log filter
-  taskBusy: {}, taskDoneFold: false,
+const VIEWS = ["overview", "list", "fullsend"];
+const ui = {view: VIEWS.includes(localGet("view")) ? localGet("view") : "overview",  // a view no longer offered (the old CI or tasks view) opens on Overview
+  fsing: {}, fsTwinOf: {}, fsSel: null, fsFilter: "all", fsWin: null, fsCardWin: null, fsRanges: {}, fsDrag: null, fsLogOpen: localGet("fsLog") !== "0", fsPb: null, fsFleetTop: null, fsFold: fsFoldGet(), fsH: (n => Number.isFinite(n) && n > 0 ? n : 0)(Number(localGet("fsLogH"))), fsConfPending: null, fsConfSeq: 0, fsConfGen: 0, fsConfPop: false, fsConfDrag: null,  // full send: handed to Chief, not yet in a snapshot (as parking); the Full send view's selected row, log filter and confidence dial
   goaling: null,  // a goal edit on its way (g)
   listBy: localGet("listBy") || "state", listOnly: null, paths: null, showDone: false, showParked: false, parking: {}, acting: {}, agentsFolded: localGet("agentsFolded") === "1", q: "", snap: null, page: null, at: 0, ask: {}, answering: null, fullAsk: {}, picked: new Set(), out: null, stage: null, copiedSid: null, copiedSidTimer: 0};
 const CONN = {tries: 0, last: 0, failed: false, t: 0};  // no snapshot yet: after 15s say so, and offer Retry
@@ -2386,9 +2428,9 @@ const byMatch = (a, b) => searchScore(b) - searchScore(a);  // best first: a sta
 function setSearch(q){ ui.q = q; const i = document.getElementById("q"); if (i) i.value = q; render() }
 function searchNote(n, keep = () => true, aside = null){  // while searching: what this view found, and the matches it can't show (parked, Chief's or the board's,
   if (!searching() || !ui.snap) return null;  // aside: [count, label, show] the view hides itself: outside the stack, past the list's chip). keep: the view's own filter
-  const fsv = ui.view === "fullsend", taskv = ui.view === "tasks", quiet = (label, onclick) => h("button", {type: "button", class: "btn quiet sm", onclick}, label);
-  const parked = fsv || taskv || ui.showParked ? 0 : ui.snap.pucks.filter(p => isParked(p) && inView(p) && !isFS(p) && !(p.name in ui.acting) && keep(p) && matches(p)).length;
-  const other = taskv ? 0 : fsv ? shown().filter(matches).length : fsPucks().filter(matches).length;
+  const fsv = ui.view === "fullsend", quiet = (label, onclick) => h("button", {type: "button", class: "btn quiet sm", onclick}, label);
+  const parked = fsv || ui.showParked ? 0 : ui.snap.pucks.filter(p => isParked(p) && inView(p) && !isFS(p) && !(p.name in ui.acting) && keep(p) && matches(p)).length;
+  const other = fsv ? shown().filter(matches).length : fsPucks().filter(matches).length;
   return h("span", {class: "qnote", role: "status"}, h("span", {}, !n ? "No matches" : n === 1 ? "1 match" : `${n} matches`),
     aside && aside[0] ? quiet(aside[1], aside[2]) : null,
     parked ? quiet(`Show ${parked} parked`, () => { ui.showParked = true; render() }) : null,
@@ -2419,35 +2461,37 @@ const HEXSUB = {review:"Review", verified:"Verify", merge:"Merge", milestone:"Mi
 const mrRef = mr => mr.ref || "!" + mr.iid;  // "!5131" (GitLab MR) or "#23" (GitHub PR)
 const forgeName = mr => mr.forge === "github" ? "GitHub" : "GitLab";
 function hexLabel(p){
+  const bst = boardState(p);
   return {num: p.mr && p.mr.iid ? mrRef(p.mr) : "No MR",
-    sub: p.state === "needs" && p.step !== "review" ? (p.agent && p.agent.state === "waiting" ? (trustAsking(p) ? "Open" : "Answer") : "Needs you") : p.state === "crashed" ? "Crashed" : showFixCI(p) ? "Fix CI" : !(p.mr && p.mr.iid) ? "Goal" : HEXSUB[p.step] || STEP_NAMES[p.step] || p.step || ""};
+    sub: bst === "needs" && p.step !== "review" ? (asking(p) ? (trustAsking(p) ? "Open" : "Answer") : "Needs you") : p.state === "crashed" ? "Crashed" : showFixCI(p) ? "Fix CI" : p.state === "done" ? (p.mr && p.mr.state === "merged" ? "Merged" : "Done") : !(p.mr && p.mr.iid) ? "Goal" : HEXSUB[p.step] || STEP_NAMES[p.step] || p.step || ""};
 }
 const fixCI = p => p.step === "ci_green" && p.mr && p.mr.pipeline === "failed";  // the step is green CI and the last pipeline failed
 /* opts: {num, sub} override the label, stacked draws two cards behind, compact = number only, who = the workspace's name in place of the number */
 function hexEl(p, R, opts = {}){
+  const bst = boardState(p);
   if (opts.dock) {  // the docks' 44px hexes: state outline and tint only; the number sits on top (.dlab), the mosaic and signals are too small to read
     const o = R * .06;
-    return h("div", {class:"hx dockhx st-" + p.state, style:`width:${2 * R}px;height:${2 * R}px`}, s("svg", {width: 2 * R, height: 2 * R, viewBox: `${-R} ${-R} ${2 * R} ${2 * R}`, "aria-hidden": "true"},
+    return h("div", {class:"hx dockhx st-" + bst, style:`width:${2 * R}px;height:${2 * R}px`}, s("svg", {width: 2 * R, height: 2 * R, viewBox: `${-R} ${-R} ${2 * R} ${2 * R}`, "aria-hidden": "true"},
       ...(opts.stacked ? [2, 1].map(k => s("polygon", {class:"back", points: hpoly(R * .9), transform: `translate(${k * o} ${-k * o})`})) : []),
       s("polygon", {class:"halo", points: hpoly(R * 1.04)}),
       s("polygon", {class:"body", points: hpoly(R * .9)})));
   }
-  const col = c(STATE[p.state].color), {n, i} = stepsOf(p), o = R * .06, cells = R < 40 ? 5 : 8;
+  const col = c(STATE[bst].color), {n, i} = stepsOf(p), o = R * .06, cells = R < 40 ? 5 : 8;
   const lb = Object.assign(hexLabel(p), opts);
   const compact = opts.compact || R < 34, nuc = R * .8 * Math.round(cells * .62) / cells;  // CI, conflicts and threads live in the hover card, not glyphs in the core
   const svg = s("svg", {width: 2 * R, height: 2 * R, viewBox: `${-R} ${-R} ${2 * R} ${2 * R}`, "aria-hidden": "true"},
     opts.stacked ? s("polygon", {class:"back", points: hpoly(R * .97), transform: `translate(${2 * o} ${-2 * o})`}) : null,
     opts.stacked ? s("polygon", {class:"back", points: hpoly(R * .97), transform: `translate(${o} ${-o})`}) : null,
     s("polygon", {class:"halo", points: hpoly(R * 1.05)}),
-    p.state === "needs" || p.state === "crashed" ? s("polygon", {class:"pulse", points: hpoly(R * .97), stroke: col}) : null,
+    bst === "needs" || bst === "crashed" ? s("polygon", {class:"pulse", points: hpoly(R * .97), stroke: col}) : null,
     s("polygon", {class:"body", points: hpoly(R * .97)}),
     i ? s("polygon", {class:"track", points: hpoly(R * .92), "stroke-width": 2}) : null,  // no step done: one edge, no empty ring inside it (§10.9)
     i ? s("polygon", {class:"prog", points: hpoly(R * .92), "stroke-width": 2, pathLength: n, "stroke-dasharray": "0.86 0.14 ".repeat(i) + `0 ${n}`}) : null);
   const b = Math.max(6, Math.round(R * .15)), named = !compact && R >= 50 && lb.num !== "No MR" && !opts.num;  // named: task, MR, step
   const ly = named ? R * 1.02 : R * 1.04;  // under the bell and agent dot's band
-  return h("div", {class:"hx st-" + p.state + (lb.num === "No MR" ? " nomr" : "") + (R < 40 ? " sm" : ""), style:`width:${2 * R}px;height:${2 * R}px;--hc:${col}`}, svg,
+  return h("div", {class:"hx st-" + bst + (lb.num === "No MR" ? " nomr" : "") + (R < 40 ? " sm" : ""), style:`width:${2 * R}px;height:${2 * R}px;--hc:${col}`}, svg,
     h("div", {class:"hin", style:`width:${Math.max(nuc * 1.9, R * 1.5)}px;top:${ly}px`},
-      !compact && R >= 40 && STATE[p.state].glyph ? icon((p.state === "needs" || p.state === "crashed" ? FILLED[STATE[p.state].glyph] : null) || STATE[p.state].glyph, R >= 60 ? 16 : 12, "hg") : null,  // the state's shape, so the hex never leans on colour alone
+      !compact && R >= 40 && STATE[bst].glyph ? icon((bst === "needs" || bst === "crashed" ? FILLED[STATE[bst].glyph] : null) || STATE[bst].glyph, R >= 60 ? 16 : 12, "hg") : null,  // the state's shape, so the hex never leans on colour alone
       named ? h("b", {class:"hname"}, p.name.split("/").pop().replace(/-/g, " ")) : null,  // big enough: which task, then its MR
       opts.who ? h("b", {class:"hname", style:`font-size:var(--fs-1);width:${Math.round(R * 1.6)}px`}, p.name.split("/").pop().replace(/-/g, " ")) :
       lb.num === "No MR" && !opts.num ? h("b", {class:"hname", style: compact || R < 40 ? `font-size:var(--fs-1);display:block;white-space:nowrap;text-overflow:ellipsis;width:${Math.round(R * 1.75)}px;margin:0 auto;text-align:center` : null}, compact || R < 40 ? shortName(p.name, opts.cut) : p.name.split("/").pop().replace(/-/g, " ")) :  // no MR yet: its name says which one
@@ -2522,20 +2566,24 @@ function sameMR(pucks){
   return out.map(g => !Array.isArray(g) ? g : g.length < 2 ? g[0] : mrGroup(g));
 }
 function mrGroup(g){
-  const m = [...g].sort((a, b) => ORDER.indexOf(a.state) - ORDER.indexOf(b.state) || !!b.asked - !!a.asked);  // most urgent first; asked (lifted to "needs") wins a tie
-  return {...m[0], name: "mr:" + mrKey(m[0]), members: m, dup: true};  // the lead's state, progress, agent and bell
+  const m = [...g].sort((a, b) => ORDER.indexOf(boardState(a)) - ORDER.indexOf(boardState(b)) || ORDER.indexOf(a.state) - ORDER.indexOf(b.state) || !!b.asked - !!a.asked);  // most urgent first; live agents outrank idle shelf states, asked wins a tie
+  const lead = m[0], agent = asking(lead) ? {...lead.agent, state: "waiting"} : lead.agent;  // preserve asking() across the synthetic "mr:..." name (chatOn keys on p.name)
+  return {...lead, name: "mr:" + mrKey(lead), agent, members: m, dup: true};  // the lead's state, progress, agent and bell
 }
 const stackTitle = st => st.dup ? mrRef(st.mr) : STEP_NAMES[st.step] || st.step;  // an MR's stack goes by its number, the rest by their step
 
 /* stacks: same (state, step, owner) 3+ times → one hex, fanned into honeycomb rings by stackFan() */
 function stackUp(pucks){
   const by = {}, out = [];
-  for (const p of sameMR(pucks)) if (p.asked || p.members) out.push(p); else (by[[p.state, p.step, p.owner].join("/")] ||= []).push(p);  // greenlight asked, or an MR's own stack: never folded into a step stack
+  for (const p of sameMR(pucks)) if (p.asked || p.members) out.push(p); else (by[[p.state, p.step, p.owner, boardState(p)].join("/")] ||= []).push(p);  // greenlight asked, or an MR's own stack: never folded into a step stack
   for (const [k, g] of Object.entries(by)) {
     if (g.length < 3) out.push(...g);
-    else out.push({name: "stack:" + k, state: g[0].state, step: g[0].step, members: g, agent: {}, mr: null});
+    else {
+      const bs = boardState(g[0]), work = g.some(m => m.agent && m.agent.state === "working");
+      out.push({name: "stack:" + k, state: g[0].state, step: g[0].step, members: g, agent: bs === "needs" && SHELF.includes(g[0].state) ? {state: "waiting"} : work ? {state: "working"} : {}, mr: null});
+    }
   }
-  return out.sort((a, b) => ORDER.indexOf(a.state) - ORDER.indexOf(b.state));
+  return out.sort((a, b) => ORDER.indexOf(boardState(a)) - ORDER.indexOf(boardState(b)) || ORDER.indexOf(a.state) - ORDER.indexOf(b.state));
 }
 const DIRS = [[1, 0], [1, -1], [0, -1], [-1, 0], [-1, 1], [0, 1]];
 function ringCells(k){
@@ -2576,14 +2624,14 @@ function stackFan(st, hx, hy, R, WW, HH){
   st.members.forEach((p, i) => {
     const [q, r] = cells[i], x = ext + rs * SQ3 * (q + r / 2) - mr, y = ext + rs * 1.5 * r - mr;
     fan.append(h("div", {class:`fp${matches(p) ? "" : " dim"}${ui.picked.has(p.name) ? " picked" : ""}${inDock(p) ? " indock" : ""}`, "data-name": p.name, "data-dock": dockable(p), "data-host": p._runHost || null, style:`--x:${x}px;--y:${y}px;--hx:${sx + R - mr}px;--hy:${sy + R - mr}px;--d:${i * 10}ms`,
-      "aria-label": `${p.name}, ${STATE[p.state].label}: ${p.action || p.why}`, onclick: () => { if (ui.picked.has(p.name)) unpick(); openPuck(p) }, role:"button", tabindex:"0",
+      "aria-label": `${p.name}, ${STATE[p.state].label}${boardState(p) !== p.state ? `, ${STATE[boardState(p)].label}` : ""}: ${p.action || p.why}`, onclick: () => { if (ui.picked.has(p.name)) unpick(); openPuck(p) }, role:"button", tabindex:"0",
       onmouseenter: () => hl(p.name, true), onmouseleave: () => hl(p.name, false),
       onkeydown: e => e.key === "Enter" && openPuck(p)}, hexEl(p, mr, {compact: true, who: st.dup, cut})));  // an MR's fan: the number is the hub's, so each says which workspace
   });
   fan.append(h("div", {class:`hub${st.members.some(matches) ? "" : " dim"}${st.members.some(m => ui.picked.has(m.name)) ? " picked" : ""}${inDock(st) ? " indock" : ""}`, "data-dock": dockable(st), style:`--hx:${sx}px;--hy:${sy}px;--cx:${ext - R}px;--cy:${ext - R}px;--hs:${Math.min(.55, rs * .85 / R).toFixed(3)}`,
     role:"button", tabindex:"0", "aria-label":`${label}, ${n} workspaces${st.dup ? " on the same MR" : ""}. Hover to fan out, click to open.`,
     onclick: () => drill(st.name), onkeydown: e => e.key === "Enter" && drill(st.name)},
-    hexEl(st, R, {stacked: true, num: label, sub: st.dup ? hexLabel(st).sub : STATE[st.state].label}),
+    hexEl(st, R, {stacked: true, num: label, sub: st.dup ? hexLabel(st).sub : STATE[boardState(st)].label}),
     h("span", {class:"badge"}, `×${n}`)));
   return fan;
 }
@@ -2796,11 +2844,11 @@ const askLabel = p => asking(p) ? (trustAsking(p) ? "Open workspace" : "Answer")
 const agentRank = p => asking(p) ? 0 : p.state === "crashed" && p.agent.state !== "working" ? 1 : 2;  // urgency order: needs you, crashed, working
 function agentsStrip(docked){  // docked: the overview's strip, where idle crashed workspaces show only in the "N crashed" chip; every live agent shows, whatever its workspace's state
   const detached = !docked && ui.only === "agents";
-  const busy = p => p.agent.state === "working" || asking(p), all = detached ? [...shown(), ...fsPucks()] : shown();
-  const cand = all.filter(p => busy(p) || !docked && p.state === "crashed"), live = cand.filter(matches).sort((a, b) => byMatch(a, b) || agentRank(a) - agentRank(b)), hid = live.length < cand.length;  // detached: crashed workspaces show as cards too (docked, idle ones show only in the chip); hid: the search hides some
+  const all = detached ? [...shown(), ...fsPucks()] : shown();
+  const cand = all.filter(p => agentLive(p) || !docked && p.state === "crashed"), live = cand.filter(matches).sort((a, b) => byMatch(a, b) || agentRank(a) - agentRank(b)), hid = live.length < cand.length;  // detached: crashed workspaces show as cards too (docked, idle ones show only in the chip); hid: the search hides some
   if (!docked && searching() && live.length) SEARCH.top = live[0].name;  // the agents' own window: Enter opens its first card
   const crashed = all.filter(p => p.state === "crashed").length;  // crashed workspaces, as the footer, the hexes and the chip's own filter count them
-  const idle = all.filter(p => p.agent.type && !busy(p) && p.state !== "crashed").length;  // as the hover card: an idle agent on a crashed workspace reads "crashed"
+  const idle = all.filter(p => p.agent.type && !agentLive(p) && p.state !== "crashed").length;  // as the hover card: an idle agent on a crashed workspace reads "crashed"
   const working = live.filter(p => p.agent.state === "working").length;  // the pills count the cards below them
   const waiting = live.filter(asking).length;
   const pills = [working ? statusPill("blue", `Working ${working}`) : null, waiting ? statusPill("orange", `${waiting} need${waiting === 1 ? "s" : ""} you`, {title:"Agents waiting on your answer"}) : null];  // agents only: waiting-on-others and done sit on the shelf
@@ -2867,28 +2915,34 @@ function topBar(fsAll){
   const attn = att && `${att} need${att > 1 ? "" : "s"} attention`;
   const crashedOnly = !!(n.crashed && !n.needs);
   const fsN = fsAll.length, fsW = fsAll.filter(fsNeeds).length;
-  const taskAll = chiefTasks(), tOpen = taskAll.filter(isActiveTask).length, tStalled = taskAll.filter(isTaskStalled).length;
   const dqN = dqCount();
+  const workingTotal = (n.working || 0) + fsAll.filter(p => p.state === "working").length;
+  const deskSt = deskStatusModel(workingTotal);
   if (bar._mode !== "board" || !bar._board) {
     bar.replaceChildren();
     const titleEl = h("div", {class:"title"}, h("b", {}, "Spaces"));
+    const deskEl = h("div", {class:"deskwrap"});
     const segBtns = new Map();
     const segEl = h("div", {class:"seg", role:"group", "aria-label":"View"}, VIEWS.map(v => {
       const b = h("button", {"data-view": v, onclick: () => { ui.view = v; localSet("view", v); render() }},
-        v === "fullsend" ? [icon("bolt", 14), h("span", {class:"sl"}, "Full send")]
-        : v === "tasks" ? [icon("bookmark", 14), h("span", {class:"sl"}, "Chief's list")]
-        : h("span", {class:"sl"}, v === "overview" ? "Overview" : "List"));
+        v === "fullsend" ? [icon("bolt", 14), h("span", {class:"sl"}, "Full send")] : h("span", {class:"sl"}, v === "overview" ? "Overview" : "List"));
       segBtns.set(v, b); return b;
     }));
     const qInp = h("input", {class:"search", id:"q", type:"search", placeholder:"Search", "aria-label":"Search workspaces",
       oninput: e => { ui.q = e.target.value; renderMain(); renderPark(true) }, onkeydown: searchKey});
     const qWrap = h("span", {class:"qwrap"}, icon("search"), qInp);
     const tailEl = h("span", {class:"bartail", style:"display:contents"});
-    bar.append(titleEl, segEl, qWrap, tailEl);
+    bar.append(titleEl, deskEl, segEl, qWrap, tailEl);
     bar._mode = "board";
-    bar._board = {titleEl, segEl, segBtns, qWrap, qInp, tailEl, tailSig: "", attSig: "", fsSig: "", taskSig: ""};
+    bar._board = {titleEl, deskEl, segEl, segBtns, qWrap, qInp, tailEl, tailSig: "", attSig: "", fsSig: "", deskSig: ""};
   }
   const B = bar._board;
+  const deskSig = deskSt ? `${deskSt.state}|${deskSt.line}|${deskSt.detail}|${deskSt.topKey || ""}|${deskSt.round?.slot || ""}|${deskSt.round?.settled ?? ""}` : "";
+  if (B.deskSig !== deskSig) {
+    B.deskSig = deskSig;
+    const node = deskStatusNode(deskSt);
+    if (node) B.deskEl.replaceChildren(node); else B.deskEl.replaceChildren();
+  }
   const attSig = `${att}|${crashedOnly}`;
   if (B.attSig !== attSig) {
     B.attSig = attSig;
@@ -2899,13 +2953,11 @@ function topBar(fsAll){
       if (oldI) oldI.replaceWith(ni); else B.titleEl.append(ni);
     }
   }
-  const segReady = !!ui.snap;
-  B.segEl.className = "seg" + (segReady ? "" : " wait");
+  B.segEl.className = "seg" + (live ? "" : " wait");
   for (const v of VIEWS) {
     const b = B.segBtns.get(v);
     b.setAttribute("aria-pressed", String(ui.view === v));
-    const canSwitch = !!ui.snap && (v === "tasks" || (v === "overview" && (ui.view !== "overview" || taskAll.length > 0)));
-    b.disabled = !live && !canSwitch;
+    b.disabled = !live;
     if (v === "fullsend") {
       const al = (fsN ? `Full send, ${fsN} driving` : "Full send") + (fsW ? `, ${fsW} need${fsW === 1 ? "s" : ""} you` : "");
       if (b.getAttribute("aria-label") !== al) b.setAttribute("aria-label", al);
@@ -2919,31 +2971,90 @@ function topBar(fsAll){
           if (oldF) oldF.replaceWith(nf); else b.append(nf);
         }
       }
-    } else if (v === "tasks") {
-      const al = (tOpen ? `Chief's list, ${tOpen} open` : "Chief's list") + (tStalled ? `, ${tStalled} stalled` : "");
-      if (b.getAttribute("aria-label") !== al) b.setAttribute("aria-label", al);
-      const taskSig = `${tOpen}|${tStalled}`;
-      if (B.taskSig !== taskSig) {
-        B.taskSig = taskSig;
-        const oldT = b.querySelector(".fsn");
-        if (!tOpen) { if (oldT) oldT.remove() }
-        else {
-          const nt = h("span", {class: "fsn" + (tStalled ? " asks" : ""), title: tStalled ? `${tStalled} stalled` : `${tOpen} open`}, String(tStalled || tOpen));
-          if (oldT) oldT.replaceWith(nt); else b.append(nt);
-        }
-      }
     }
   }
-  const searchLive = live || (ui.view === "tasks" && taskAll.length > 0);
-  B.qWrap.className = "qwrap" + (searchLive ? "" : " wait");
-  B.qInp.readOnly = !searchLive;
-  if (searchLive) B.qInp.removeAttribute("aria-disabled"); else B.qInp.setAttribute("aria-disabled", "true");
+  B.qWrap.className = "qwrap" + (live ? "" : " wait");
+  B.qInp.readOnly = !live;
+  if (live) B.qInp.removeAttribute("aria-disabled"); else B.qInp.setAttribute("aria-disabled", "true");
   if (B.qInp.value !== ui.q) B.qInp.value = ui.q;
   const tailSig = `${dqN}|${ui.dq.open}|${ui.only || ""}|${ui.chat.open}|${ui.chat.n}`;
   if (B.tailSig !== tailSig) {
     B.tailSig = tailSig;
     B.tailEl.replaceChildren(...barTail().filter(Boolean));
   }
+}
+function deskBudgetDetail(d){
+  if (d.quiet) return "Quiet is on — banners are silenced, items wait in the queue.";
+  if (d.awayUntil) return `Away hours until ${d.awayUntil} — only always-interrupt alerts can break in.`;
+  if (d.budgetTotal === 0) return "Rounds only — only always-interrupt alerts can break in.";
+  if (d.budgetLeft != null && d.budgetTotal > 0) {
+    if (d.budgetLeft === 0) return `Daily interrupt budget used (${d.budgetTotal}/${d.budgetTotal}) — only always-interrupt alerts until ${d.nextRound || "tomorrow"}.`;
+    return `${d.budgetLeft} of ${d.budgetTotal} urgent ${d.budgetLeft === 1 ? "interrupt" : "interrupts"} left today.`;
+  }
+  return d.nextRound ? `Next Desk round at ${d.nextRound}.` : "Scheduled Desk rounds are off.";
+}
+function deskStatusModel(workingCount){
+  const d = ui.decisions && ui.decisions.desk;
+  if (!d || typeof d !== "object") return null;
+  const working = Math.max(0, workingCount || 0);
+  const items = dqLive().filter(it => !it.sending);
+  const banners = items.filter(it => it.bannerWaiting);
+  const roundDecisions = items.filter(it => it.tier !== "info" && !it.bannerWaiting).length;
+  const detail = deskBudgetDetail(d);
+  if (banners.length > 0) {
+    const top = banners[0], shortR = top.bannerShortReason || "";
+    const head = banners.length === 1 ? "Needs you" : `${banners.length} banners waiting`;
+    const main = shortR ? `${head} · ${shortR}` : head;
+    const sub = !shortR && working > 0 ? ` · ${working} working` : "";
+    return {state: "banner", main, sub, line: main + sub, detail: top.bannerReason || detail, topKey: top.key};
+  }
+  const pr = ui.decisions.round;
+  if (pr && pr.slot) {
+    const slotTime = String(pr.slot).split(" ").pop() || String(pr.slot);
+    if (roundDecisions > 0) {
+      const main = `${roundDecisions} ${roundDecisions === 1 ? "decision" : "decisions"} in the ${slotTime} round`;
+      return {state: "round", main, sub: "", line: main, detail, round: pr};
+    }
+    const settled = Math.max(0, num(pr.settled));
+    if (settled > 0) {
+      const main = `${slotTime} round · ${settled} settled without you`;
+      return {state: "round", main, sub: "", line: main, detail, round: pr};
+    }
+  }
+  if (roundDecisions > 0) {
+    const noun = roundDecisions === 1 ? "decision" : "decisions";
+    if (d.nextRound) {
+      const main = `${roundDecisions} ${noun} in the ${d.nextRound} round`;
+      return {state: "round", main, sub: "", line: main, detail};
+    }
+    if (d.awayUntil) {
+      const main = `${roundDecisions} ${noun} waiting · away until ${d.awayUntil}`;
+      return {state: "round", main, sub: "", line: main, detail};
+    }
+    const main = `${roundDecisions} ${noun} on the Desk`;
+    const sub = working > 0 ? ` · ${working} working` : "";
+    return {state: "round", main, sub, line: main + sub, detail};
+  }
+  const until = d.nextRound || d.awayUntil;
+  const main = until ? `All clear until ${until}` : "All clear";
+  const sub = working > 0 ? ` · ${working} working` : "";
+  return {state: "clear", main, sub, line: main + sub, detail};
+}
+function deskStatusNode(st){
+  if (!st) return null;
+  const glyph = st.state === "banner" ? "needs-fill" : st.state === "round" ? "waiting" : "done";
+  const text = h("span", {class: "dlt"}, st.main, st.sub ? h("span", {class: "dlsub"}, st.sub) : null);
+  const label = st.detail ? `${st.line}. ${st.detail}` : st.line;
+  if (st.state === "clear") {
+    return h("span", {class: "deskline clear", "data-state": "clear", title: st.detail || st.line, "aria-label": label}, icon(glyph, 12), text);
+  }
+  const onClick = () => {
+    if (st.state === "banner" && st.topKey) { mc.queue(true, st.topKey); return }
+    if (st.round) { dqOpenRound(st.round); return }
+    ui.dq.t = 0; if (!ui.dq.open) post({cmd: "queue"}); dqOpen();
+  };
+  return h("button", {type: "button", class: `deskline ${st.state}`, "data-state": st.state, title: st.detail || st.line, "aria-label": label, onclick: onClick},
+    icon(glyph, 12), text);
 }
 function setPathFilter(r, repos, dirs){
   ui.paths = r; ui.repos = r && arr(repos);
@@ -3304,30 +3415,31 @@ function footer(){
 }
 function cellSig(p, R, who){
   const mr = p.mr;
-  return [p.state, p.step || "", p.step_index ?? "", p.steps ? p.steps.length : 0, p.progress ?? "", mr ? mr.iid || "" : "", mr ? mr.ref || "" : "", mr ? mr.pipeline || "" : "",
+  return [p.state, p.step || "", p.step_index ?? "", p.steps ? p.steps.length : 0, p.progress ?? "", mr ? mr.iid || "" : "", mr ? mr.ref || "" : "", mr ? mr.state || "" : "", mr ? mr.pipeline || "" : "",
     p.asked ? `${p.asked.id}:${p.why || ""}` : "", p.steward ? 1 : 0, p.steward_drift ? 1 : 0, p.agent ? p.agent.state || "" : "",
-    trustAsking(p) ? 1 : 0, p.action || "", p.why || "", R, who ? 1 : 0, p._runHost || ""].join("\u0000");
+    asking(p) ? 1 : 0, trustAsking(p) ? 1 : 0, p.action || "", p.why || "", R, who ? 1 : 0, p._runHost || ""].join("\u0000");
 }
 function renderOverview(main, prevCells){
-  const all = shown(), SHELF = ["quiet", "done"];
+  const all = shown();
   main.classList.add("ov");
   const strip = shows("agents") ? main.appendChild(agentsStrip(true)) : null, cards = strip && strip.querySelector(".acards"), CARDS = 240;  // §10.7: the board sizes as if the cards stood at most this tall
   if (cards && cards.offsetHeight > CARDS) main.style.overflowY = "scroll";  // the page will scroll: reserve a classic scrollbar now, so W0 and the shelf's chips measure the width that remains (spares the second layout at the end)
   const cw = main.clientWidth;
-  const pucks = all.filter(p => !SHELF.includes(p.state)), shelf = all.filter(p => SHELF.includes(p.state));  // nothing to do here: they wait on the shelf
+  const pucks = all.filter(p => !onShelf(p)), shelf = all.filter(onShelf);  // nothing to do here: they wait on the shelf unless their agent is live
   const stacks = stackUp(pucks), W0 = cw - (parseFloat(getComputedStyle(main).paddingRight) || 0);  // the dock's gutter
   const st = stacks.find(p => p.members && p.name === ui.drill);  // inside a stack: only its hexes, breadcrumbs back out
   if (!st) ui.drill = null;
   const items = st ? st.members : stacks;
   if (st) shelf.length = 0;
   const crumbs = st ? [h("button", {class:"crumb", onclick: () => drill(null)}, "Workspaces"), h("span", {class:"sep"}, "›"),
-    h("h2", {}, `${stackTitle(st)} · ${STATE[st.state].label}`), h("span", {}, `${st.members.length} workspaces${st.dup ? " on this MR" : ""}`)] : [h("h2", {class:"sect"}, "Workspaces")];
+    h("h2", {}, `${stackTitle(st)} · ${STATE[boardState(st)].label}`), h("span", {}, `${st.members.length} workspaces${st.dup ? " on this MR" : ""}`)] : [h("h2", {class:"sect"}, "Workspaces")];
   const found = (st ? st.members : all).filter(matches).sort(byMatch), out = st ? all.filter(p => matches(p) && !st.members.includes(p)).length : 0;
   SEARCH.top = searching() && found.length ? found[0].name : null;
   crumbs.push(searchNote(found.length, undefined, [out, `${out} outside this stack`, () => drill(null)]));
-  const on = counts();
+  const on = {};
+  for (const p of pucks) { const k = boardState(p); on[k] = (on[k] || 0) + 1 }
   const head = h("div", {class:"whead"}, ...crumbs, h("span", {class:"sp"}),
-    ...ORDER.filter(k => !SHELF.includes(k) && on[k]).map(k => h("span", {class:"lg"}, stateGlyph(STATE[k]), STATE[k].label, h("b", {}, on[k]))));  // the shelf counts its own
+    ...ORDER.filter(k => on[k]).map(k => h("span", {class:"lg"}, stateGlyph(STATE[k]), STATE[k].label, h("b", {}, on[k]))));  // the shelf counts its own
   main.append(head);
   const rows = SHELF.map(k => [k, shelf.filter(p => p.state === k).sort(byMatch)]).filter(([, ps]) => ps.length);  // a search: its matches lead the row, never behind "+N more"
   const shelfEl = rows.length ? main.appendChild(h("div", {class:"shelf" + (ui.shelfAll ? " all" : "")}, rows.map(([k, ps]) => h("div", {class:"shrow"},
@@ -3384,7 +3496,7 @@ function renderOverview(main, prevCells){
       }
       const el = h("div", {class: cls, "data-name": p.name,
  "data-dock": dockable(p), "data-host": p._runHost || null, style:`left:${x - R}px;top:${y - R}px`,
-        "aria-label": p.asked ? `${p.name}, ${p.why}` : `${p.name}, ${STATE[p.state].label}: ${p.action || p.why}`, onclick: () => { if (ui.picked.has(p.name)) unpick(); openPuck(p) }, role:"button", tabindex:"0",
+        "aria-label": p.asked ? `${p.name}, ${p.why}` : `${p.name}, ${STATE[p.state].label}${boardState(p) !== p.state ? `, ${STATE[boardState(p)].label}` : ""}: ${p.action || p.why}`, onclick: () => { if (ui.picked.has(p.name)) unpick(); openPuck(p) }, role:"button", tabindex:"0",
         onmouseenter: () => hl(p.name, true), onmouseleave: () => hl(p.name, false),
         onkeydown: e => e.key === "Enter" && openPuck(p)}, hexEl(p, R, whoFlag ? {who: true} : {}));  // an MR's hexes too small to name themselves all read its number
       el._cellSig = sig;
@@ -3586,13 +3698,16 @@ function renderList(main, live, all){
   for (const p of ps) { const k = LGROUP[by](p); groups.has(k) || groups.set(k, []); groups.get(k).push(p) }
   for (const [k, rows] of groups) {
     if (!rows.length) continue;
-    const st = by === "state" && STATE[k], fold = st && k === "done" && !ui.listOnly && !ui.showDone && !q;  // a search shows the done ones it finds
+    const st = by === "state" && STATE[k];
     rows.sort((a, b) => (q && byMatch(a, b)) || ORDER.indexOf(a.state) - ORDER.indexOf(b.state) || asking(b) - asking(a) || (b.agent.idle_h || 0) - (a.agent.idle_h || 0));  // a blocked question first, as on the overview
+    const liveDone = st && k === "done" ? rows.filter(agentLive) : [], hasFoldable = st && k === "done" && !ui.listOnly && !q && liveDone.length < rows.length;
+    const fold = hasFoldable && !ui.showDone;  // a search shows the done ones it finds; live-agent done rows stay visible
     next.push(h("h2", {class:"lsec"}, st ? stateGlyph(st) : null,
       st ? st.label : k, h("b", {}, rows.length), h("span", {class:"rule"}),
-      !q && (fold || k === "done" && ui.showDone) ? h("button", {class:"lmore", onclick: () => { ui.showDone = !ui.showDone; renderMain() }}, fold ? "Show" : "Hide") : null));
-    if (!fold) for (const p of rows) {
-      const lead = by === "state" && p === rows[0];  // keep the first item of each status section ready
+      hasFoldable ? h("button", {class:"lmore", onclick: () => { ui.showDone = !ui.showDone; renderMain() }}, fold ? "Show" : "Hide") : null));
+    const visible = fold ? liveDone : rows;
+    for (const p of visible) {
+      const lead = by === "state" && p === visible[0];  // keep the first item of each status section ready
       next.push(prepareListRow(list, p, oldRows, position++ < eager || lead || rendered.has(p.name)));
     }
     if (q && !SEARCH.top) SEARCH.top = rows[0].name;  // Enter's: the first row, as sorted here
@@ -3602,8 +3717,187 @@ function renderList(main, live, all){
   if (!live) main.append(list);
 }
 /* ---------- Full send: workspaces handed to Chief, who drives each to merge on a strong model and stops only to ask ---------- */
-const FS_DEFAULT = {harness: "claude", model: "claude-opus-5-5", effort: "high", label: "Opus 5.5 · high"};  // an older backend sends none
+const FS_DEFAULT = {harness: "claude", model: "claude-opus-5-5", effort: "high", label: "Opus 5.5 · high", min_confidence: 0.75, zone: "balanced", yolo: false};  // an older backend sends none
 const fsConf = () => Object.assign({}, FS_DEFAULT, ui.snap && ui.snap.full_send && typeof ui.snap.full_send === "object" ? ui.snap.full_send : {});
+const FS_ZONES = [
+  {key: "cautious", name: "Cautious", threshold: 0.90, range: "≥ 90%",
+    summary: pct => `Proceeds at ≥ ${pct}% confidence; asks on most judgment calls.`,
+    detail: "Only proceeds when Chief is nearly certain. Asks you on almost every ambiguous fork or Full send escalation."},
+  {key: "balanced", name: "Balanced", threshold: 0.75, range: "≥ 75%",
+    summary: pct => `Proceeds at ≥ ${pct}% on clear calls; asks when uncertain.`,
+    detail: "Default. Proceeds on clear forks and asks you when options are ambiguous or uncertain."},
+  {key: "bold", name: "Bold", threshold: 0.50, range: "≥ 50%",
+    summary: pct => pct === "<1" ? "Proceeds above 0% on Chief's preferred path; pauses only when split." : `Proceeds at ≥ ${pct}% on Chief's preferred path; pauses only when split.`,
+    detail: "Proceeds whenever Chief has a preferred path on forks and Full send questions. Pauses only when split or stuck."},
+  {key: "yolo", name: "YOLO", threshold: 0.0, range: "0%",
+    summary: () => "No confidence pauses. Acts on Chief's best pick; safety guards still stop it.",
+    detail: "Eliminates confidence-based pauses so Full send drives forward on Chief's best pick. Hard safety boundaries still apply."},
+];
+function fsMinConf(){
+  if (ui.fsConfDrag != null) return ui.fsConfDrag;
+  if (ui.fsConfPending != null) return ui.fsConfPending.val;
+  const raw = fsConf().min_confidence;
+  const v = typeof raw === "number" && Number.isFinite(raw) && raw >= 0 && raw <= 1 ? raw : FS_DEFAULT.min_confidence;
+  return Math.round(v * 10000) / 10000;
+}
+function fsZoneIdx(val){
+  if (val <= 0) return 3;
+  if (val <= 0.60) return 2;
+  if (val <= 0.85) return 1;
+  return 0;
+}
+function fsConfState(val = fsMinConf()){
+  const idx = fsZoneIdx(val), zone = FS_ZONES[idx], yolo = idx === 3;
+  const pct = val > 0 && val < 0.005 ? "<1" : String(Math.round(val * 100));
+  const custom = Math.abs(val - zone.threshold) > 0.004;
+  return {val, idx, zone, pct, yolo, custom, fillPct: (idx / (FS_ZONES.length - 1)) * 100, summary: zone.summary(pct)};
+}
+function fsConfSync(val){  // live drag preview and save settlement in place without rebuilding the range input
+  const el = document.getElementById("fs-dial");
+  if (!el) return;
+  const st = fsConfState(val);
+  el.classList.toggle("yolo", st.yolo);
+  el.dataset.zone = st.zone.key;
+  const fill = el.querySelector(".fsdial-fill"); if (fill) fill.style.setProperty("--fs-pct", `${st.fillPct}%`);
+  el.querySelectorAll(".fsdial-ticks i").forEach((t, i) => t.classList.toggle("on", i <= st.idx));
+  el.querySelectorAll(".fsdial-zones button").forEach((b, i) => b.setAttribute("aria-pressed", String(i === st.idx)));
+  const rng = document.getElementById("fs-conf-dial");
+  if (rng) { rng.value = String(st.idx); rng.setAttribute("aria-valuetext", st.yolo ? "YOLO (0%)" : `${st.zone.name} (${st.pct}%)`) }
+  const badge = document.getElementById("fs-conf-badge");
+  if (badge) badge.replaceChildren(...(st.yolo ? [icon("bolt", 12), "YOLO · 0%"] : [`${st.pct}%`]));
+  const desc = document.getElementById("fs-conf-desc");
+  if (desc) { desc.textContent = st.summary; desc.title = st.summary }
+  if (ui.fsConfPop) fsConfPopRender();
+}
+function setFsConf(val){
+  const n = Number(val);
+  if (!Number.isFinite(n)) return;
+  const clamped = Math.round(Math.max(0, Math.min(1, n)) * 10000) / 10000;
+  const seq = ++ui.fsConfSeq;
+  ui.fsConfDrag = null;
+  ui.fsConfPending = {val: clamped, seq, saved: false, at: Date.now()};
+  post({cmd: "fullsend", op: "confidence", value: clamped, seq});
+  fsConfSync(clamped);
+}
+function fsConfPopPosition(pop){
+  const btn = document.getElementById("fs-conf-info");
+  if (!btn || !pop) return;
+  const r = btn.getBoundingClientRect(), pw = Math.min(360, innerWidth - 32);
+  const availBelow = innerHeight - r.bottom - 24, availAbove = r.top - 24;
+  const placeBelow = availBelow >= 160 || availBelow >= availAbove;
+  const maxH = Math.max(120, Math.floor(placeBelow ? availBelow : availAbove));
+  pop.style.maxHeight = `${maxH}px`;
+  const ph = Math.min(pop.offsetHeight || maxH, maxH);
+  const left = Math.max(16, Math.min(r.right - pw, innerWidth - pw - 16));
+  const top = placeBelow ? r.bottom + 8 : Math.max(16, r.top - ph - 8);
+  pop.style.left = `${Math.round(left)}px`;
+  pop.style.top = `${Math.round(top)}px`;
+}
+function fsConfPopClose(refocus = false){
+  if (!ui.fsConfPop && !document.getElementById("fs-conf-pop")) return;
+  ui.fsConfPop = false;
+  document.getElementById("fs-conf-pop")?.remove();
+  const btn = document.getElementById("fs-conf-info");
+  if (btn) { btn.setAttribute("aria-expanded", "false"); if (refocus) btn.focus({preventScroll: true}) }
+}
+function fsConfPopRender(){
+  const existing = document.getElementById("fs-conf-pop");
+  if (!ui.fsConfPop || ui.view !== "fullsend" || ui.page) { existing?.remove(); ui.fsConfPop = false; return }
+  const st = fsConfState();
+  if (existing) {
+    // Update active highlight and threshold text in place so snapshot refreshes preserve focus and scrollTop.
+    existing.querySelectorAll(".fspop-list li").forEach((li, i) => {
+      const z = FS_ZONES[i];
+      li.classList.toggle("cur", i === st.idx);
+      const sp = li.querySelector(".fspop-zt span");
+      if (sp && z) sp.textContent = i === st.idx && st.custom ? `${st.pct}% (custom)` : z.range;
+    });
+    fsConfPopPosition(existing);
+    return;
+  }
+  const pop = h("div", {id: "fs-conf-pop", class: "fspop", role: "dialog", tabindex: "-1", "aria-label": "How the confidence dial works"},
+    h("div", {class: "fspop-h"},
+      h("h3", {}, "Confidence dial"),
+      h("button", {type: "button", id: "fs-conf-pop-close", class: "btn ico sm", "aria-label": "Close confidence info", onclick: () => fsConfPopClose(true)}, icon("close", 14))),
+    h("p", {class: "fspop-lead"}, "Sets ", h("code", {}, "orchestrator.min_confidence"), " in ", h("code", {}, "config.json"),
+      ". Higher values ask you more often; lower values let Chief proceed on forks and Full send questions on its own."),
+    h("ul", {class: "fspop-list"}, FS_ZONES.map((z, i) => h("li", {class: (z.key === "yolo" ? "yolo" : "") + (i === st.idx ? " cur" : ""), "data-zone": z.key},
+      h("div", {class: "fspop-zt"},
+        h("b", {}, z.key === "yolo" ? icon("bolt", 12) : null, z.name),
+        h("span", {}, i === st.idx && st.custom ? `${st.pct}% (custom)` : z.range)),
+      h("p", {}, z.detail)))),
+    h("div", {class: "fspop-guard"},
+      h("h4", {}, icon("lock", 12), "Always stops, even in YOLO"),
+      h("ul", {},
+        h("li", {}, "Human gates: sign-offs, held merges, keep-draft goals, and required forge approvals."),
+        h("li", {}, "Safety guards: audit blocks, destructive git commands, and skipping failed checks."),
+        h("li", {}, "Loop and branch limits: repeated-failure retry caps, unprovable rewritten branches below 90%, dirty worktrees, and unreachable models."))));
+  document.body.append(pop);
+  fsConfPopPosition(pop);
+  const btn = document.getElementById("fs-conf-info");
+  if (btn) btn.setAttribute("aria-expanded", "true");
+}
+function fsConfPopToggle(){
+  if (ui.fsConfPop) { fsConfPopClose(true); return }
+  ui.fsConfPop = true;
+  fsConfPopRender();
+  document.getElementById("fs-conf-pop")?.focus({preventScroll: true});
+}
+function fsDial(){
+  const st = fsConfState();
+  const valText = st.yolo ? "YOLO (0%)" : `${st.zone.name} (${st.pct}%)`;
+  let dragTimer = 0;
+  const clearDragTimer = () => { if (dragTimer) { clearTimeout(dragTimer); dragTimer = 0 } };
+  const detachWinDrag = () => {
+    window.removeEventListener("pointerup", onPointerUp);
+    window.removeEventListener("pointercancel", cancelDrag);
+  };
+  const onInput = e => {
+    clearDragTimer();
+    const idx = Math.max(0, Math.min(FS_ZONES.length - 1, Math.round(Number(e.target.value))));
+    ui.fsConfDrag = FS_ZONES[idx].threshold;
+    fsConfSync(ui.fsConfDrag);
+  };
+  const onChange = e => {
+    clearDragTimer(); detachWinDrag();
+    const idx = Math.max(0, Math.min(FS_ZONES.length - 1, Math.round(Number(e.target.value))));
+    setFsConf(FS_ZONES[idx].threshold);
+  };
+  const cancelDrag = () => {
+    clearDragTimer(); detachWinDrag();
+    if (ui.fsConfDrag == null) return;
+    ui.fsConfDrag = null;
+    fsConfSync(fsMinConf());
+  };
+  const onPointerUp = () => {
+    // Defer one tick so a native `change` event commits once when changed; a drag-and-return reverts without saving.
+    clearDragTimer(); detachWinDrag();
+    dragTimer = setTimeout(cancelDrag, 0);
+  };
+  const onPointerDown = () => {
+    clearDragTimer(); detachWinDrag();
+    window.addEventListener("pointerup", onPointerUp);
+    window.addEventListener("pointercancel", cancelDrag);
+  };
+  return h("div", {id: "fs-dial", class: "fsdial" + (st.yolo ? " yolo" : ""), "data-zone": st.zone.key, role: "region", "aria-label": "Full send confidence threshold"},
+    h("span", {class: "fsdial-lbl"}, icon("sliders", 14), "Confidence"),
+    h("div", {class: "fsdial-ctl"},
+      h("div", {class: "fsdial-track"},
+        h("div", {class: "fsdial-rail", "aria-hidden": "true"}, h("span", {class: "fsdial-fill", style: `--fs-pct:${st.fillPct}%`})),
+        h("div", {class: "fsdial-ticks", "aria-hidden": "true"}, FS_ZONES.map((_, i) => h("i", {class: i <= st.idx ? "on" : null}))),
+        h("input", {type: "range", id: "fs-conf-dial", class: "fsdial-range", min: "0", max: String(FS_ZONES.length - 1), step: "1", value: String(st.idx),
+          "aria-label": "Full send confidence dial", "aria-valuetext": valText, oninput: onInput, onchange: onChange,
+          onpointerdown: onPointerDown, onpointerup: onPointerUp, onpointercancel: cancelDrag, onblur: cancelDrag})),
+      h("div", {class: "fsdial-zones", role: "group", "aria-label": "Confidence zones"}, FS_ZONES.map((z, i) =>
+        h("button", {type: "button", id: "fs-conf-z-" + z.key, "data-zone": z.key, "aria-pressed": String(i === st.idx),
+          title: `${z.name} (${z.range}): ${z.detail}`, onclick: () => setFsConf(z.threshold)}, z.name)))),
+    h("div", {class: "fsdial-sum"},
+      h("span", {id: "fs-conf-badge", class: "fsdial-badge"}, ...(st.yolo ? [icon("bolt", 12), "YOLO · 0%"] : [`${st.pct}%`])),
+      h("span", {id: "fs-conf-desc", class: "fsdial-desc", title: st.summary}, st.summary)),
+    h("button", {type: "button", id: "fs-conf-info", class: "btn ico sm fsdial-info", "aria-label": "How the confidence dial works",
+      "aria-expanded": String(ui.fsConfPop), "aria-controls": "fs-conf-pop", "aria-haspopup": "dialog",
+      title: "How the confidence dial and YOLO mode work", onclick: fsConfPopToggle}, icon("info", 14)));
+}
 const repoOf = p => String(p.repo || p.project || "").split("/").pop();
 const fsWhere = p => [p.mr && p.mr.iid ? mrRef(p.mr) : null, repoOf(p)].filter(Boolean).join(" · ");
 const toView = v => { ui.page = null; ui.view = v; localSet("view", v); render() };
@@ -3835,7 +4129,7 @@ function fsLogToggle(e){  // in place, not a re-render: the button keeps the key
   b.setAttribute("aria-expanded", String(open)); b.title = fsTip(b.querySelector("span").textContent, open); b.querySelector(".ic").replaceWith(icon(open ? "chevron-down" : "chevron-up", 16));
   if (open && ui.fsPb && ui.fsPb[0] === k) pb.scrollTop = ui.fsPb[1];
 }
-const FS_MIN = 120, FS_TOP = 178;  // px: the log's least height, and the rows' least above it: .fsmain's 84 (padding 16, heading 28, gap 16, padding 24) over .fstw's 94 (.fslog's clamp says the same)
+const FS_MIN = 120, FS_TOP = 182;  // px: the log's least height, and the rows' least above it: .fsmain's 88 (padding 8+8, heading 24, gap 8, dial 32, gap 8) over .fstw's 94 (.fslog's clamp says the same)
 function fsSetH(px){  // the log's height, bounded by the view now; in ui and localStorage, so a refresh mid-drag or a reload keeps it
   const v = document.querySelector(".fsv"), l = v?.querySelector(".fslog"); if (!l) return;
   ui.fsH = Math.round(Math.max(FS_MIN, Math.min(px, v.clientHeight - FS_TOP)));
@@ -4418,12 +4712,15 @@ function renderFullSend(main){
     h("span", {class: "muted"}, all.length ? `${all.length} driving` + (merged ? ` · ${merged} merged today` : "") : "None driving"), all.length ? searchNote(ps.length) : null,
     h("button", {type: "button", id: "fs-model", class: "btn quiet sm fschip", title: "The model Chief drives full send with. Change it in Settings", onclick: () => post({cmd: "fullsend", op: "settings"})},
       icon("spark", 14), h("span", {}, String(conf.label || FS_DEFAULT.label))));
+  const dial = fsDial();
   if (!all.length) {
     ui.fsFleetTop = null; ui.fsCardWin = null;
-    return main.append(h("div", {class: "fsv"}, h("div", {class: "fsmain"}, head,
+    main.append(h("div", {class: "fsv"}, h("div", {class: "fsmain"}, head, dial,
       h("div", {class: "fsempty"}, icon("bolt", 20, "ehx"), h("h2", {}, "Nothing in full send"),
         h("p", {}, "Drag a workspace onto Full send, or turn it on from its page. Chief drives it to merge and asks you only when it has to."),
         h("button", {type: "button", class: "btn", onclick: () => toView("overview")}, "Go to Overview")))));
+    if (ui.fsConfPop) fsConfPopRender();
+    return;
   }
   const order = ps.slice().sort((a, b) => byMatch(a, b) || fsRank(a) - fsRank(b)), gs = fsStages(order);  // a stable sort: the best match first, then the snapshot's order within a rank, so asks lead crashes
   if (searching()) {  // a search: the best match's group first, and first in it (equal scores keep the groups' order); Enter's is the first row a folded group doesn't hide
@@ -4431,344 +4728,18 @@ function renderFullSend(main){
     SEARCH.top = gs.find(g => !ui.fsFold.has(g.key))?.rows[0].name || null;
   }
   main.append(h("div", {class: "fsv", "data-k": ui.fsSel ? `${ui.fsSel}\n${ui.fsFilter}` : "fleet"},
-    h("div", {class: "fsmain"}, head, h("div", {class: "fstw"},
+    h("div", {class: "fsmain"}, head, dial, h("div", {class: "fstw"},
       gs.map(g => fsGroup(g)),
       ps.length ? null : h("p", {class: "fsnone"}, "Nothing matches the search"))),
     fsPanel(all)));
+  if (ui.fsConfPop) fsConfPopRender();
 }
-/* ---------- Chief's list: Chief's private task ledger (open, waiting, stalled, recently done) ---------- */
-const TASK_ACTIVE = new Set(["open", "waiting", "blocked"]);
-const isActiveTask = t => !!t && TASK_ACTIVE.has(t.status);
-const isTaskStalled = t => isActiveTask(t) && (!!t.stalled || t.status === "blocked");
-const taskHostMatches = (t, row) => !t?._runHost || !row?._runHost || t._runHost === row._runHost;
 function normWsPath(p){
   const s = String(p || "").trim();
   return s ? (s.replace(/\/+$/, "") || "/") : "";
 }
-function taskRefProject(ref){
-  const s = String(ref || "").trim();
-  if (!s) return "";
-  if (s.includes("://")) {
-    try {
-      const m = new URL(s).pathname.match(/^\/(.+?)\/(merge_requests|pulls?|issues)\/\d+(?:\.[A-Za-z]+)?(?:\/.*)?$/);
-      if (m) {
-        const p = (m[2] === "merge_requests" || m[2] === "issues" ? m[1].replace(/\/-$/, "") : m[1]).replace(/^\/+|\/+$/g, "");
-        return p === "-" ? "" : p;
-      }
-    } catch {}
-    return "";
-  }
-  const m = s.match(/^(.+?)[#!]\d+$/);
-  return m ? m[1].trim() : "";
-}
-function taskProjectsOf(t){
-  const links = t.links && typeof t.links === "object" ? t.links : {};
-  const raw = [...arr(t.projects), taskRefProject(links.mr), taskRefProject(links.issue)];
-  const seen = new Set(), out = [];
-  for (const item of raw) {
-    if (typeof item !== "string") continue;
-    const s = item.trim(), k = s.toLowerCase();
-    if (s && !seen.has(k)) { seen.add(k); out.push(s) }
-  }
-  return out;
-}
-function taskPathsOf(t){
-  const links = t.links && typeof t.links === "object" ? t.links : {};
-  const raw = [...arr(t.paths), ...arr(links.workspaces).filter(w => typeof w === "string" && w.trim().startsWith("/"))];
-  const seen = new Set(), out = [];
-  for (const item of raw) {
-    if (typeof item !== "string") continue;
-    const np = normWsPath(item);
-    if (np && !seen.has(np)) { seen.add(np); out.push(np) }
-  }
-  return out;
-}
 function pathInDirs(np, dirs){
   return !!(np && dirs?.some(d => np === d || np.startsWith(d === "/" ? "/" : d + "/")));
-}
-function viewProjectScope(){
-  const full = new Set(), tails = new Set(), repos = new Set(), bare = new Set();
-  for (const p of arr(ui.snap?.pucks)) {
-    if (!inView(p)) continue;
-    if (p.project) {
-      const pl = String(p.project).trim().toLowerCase();
-      if (pl) { full.add(pl); if (pl.includes("/")) tails.add(pl.split("/").pop()) }
-    }
-    if (p.repo) repos.add(String(p.repo).trim().toLowerCase());
-  }
-  for (const r of ui.repoSet || []) {
-    const rl = String(r || "").trim().toLowerCase();
-    if (rl) repos.add(rl);
-  }
-  for (const rl of repos) if (!tails.has(rl)) bare.add(rl);
-  const pathNorm = ui.pathSet ? new Set([...ui.pathSet].map(normWsPath)) : null;
-  return {full, tails, bare, pathNorm, dirs: arr(ui.dirs)};
-}
-function taskProjectMatches(proj, vs){
-  const pl = String(proj || "").trim().toLowerCase();
-  if (!pl) return false;
-  if (pl.includes("/")) return vs.full.has(pl) || vs.bare.has(pl.split("/").pop());
-  return vs.full.has(pl) || vs.bare.has(pl) || vs.tails.has(pl);
-}
-function treeInView(tr, s){
-  if (!ui.paths) return true;
-  const np = tr && tr.path ? normWsPath(tr.path) : "";
-  return !!(np && s.pathNorm && s.pathNorm.has(np)) || pathInDirs(np, s.dirs) || !!(ui.repoSet && tr?.project && ui.repoSet.has(tr.project));
-}
-function matchingWsRows(rows, ws, t){
-  const key = String(ws || "").trim();
-  if (!key) return [];
-  const norm = normWsPath(key);
-  const pool = arr(rows).filter(r => r && taskHostMatches(t, r));
-  for (const fn of [
-    r => r.path && normWsPath(r.path) === norm,
-    r => r.name === key,
-    r => r.branch === key,
-  ]) {
-    const hits = pool.filter(fn);
-    if (hits.length) return hits;
-  }
-  if (key.includes("/")) return [];
-  return pool.filter(r => r.path && normWsPath(r.path).split("/").pop() === norm);
-}
-function taskInView(t, vs = null){
-  if (!ui.paths) return true;
-  const s = vs || viewProjectScope();
-  const pucks = arr(ui.snap?.pucks), trees = arr(ui.snap?.trees);
-  const links = t.links && typeof t.links === "object" ? t.links : {};
-  let hasSignal = false;
-  for (const np of taskPathsOf(t)) {
-    hasSignal = true;
-    if ((s.pathNorm && s.pathNorm.has(np)) || pathInDirs(np, s.dirs)) return true;
-    const hitPuck = pucks.find(p => p.path && normWsPath(p.path) === np && taskHostMatches(t, p));
-    if (hitPuck && inView(hitPuck)) return true;
-    const hitTree = trees.find(tr => tr && tr.path && normWsPath(tr.path) === np && taskHostMatches(t, tr));
-    if (hitTree && treeInView(hitTree, s)) return true;
-  }
-  for (const rawWs of arr(links.workspaces)) {
-    const ws = String(rawWs || "").trim();
-    if (!ws || ws.startsWith("/")) continue;
-    const mPucks = matchingWsRows(pucks, ws, t);
-    if (mPucks.length) {
-      hasSignal = true;
-      if (mPucks.some(inView)) return true;
-    }
-    const mTrees = matchingWsRows(trees, ws, t);
-    if (mTrees.length) {
-      hasSignal = true;
-      if (mTrees.some(tr => treeInView(tr, s))) return true;
-    }
-  }
-  const projs = taskProjectsOf(t);
-  if (projs.length) {
-    hasSignal = true;
-    if (projs.some(p => taskProjectMatches(p, s))) return true;
-  }
-  return !hasSignal;
-}
-function rawChiefTasks(){
-  return arr(ui.snap?.tasks).filter(t => t && typeof t === "object" && typeof t.id === "string" && t.status !== "dropped");
-}
-function chiefTasks(){
-  const raw = rawChiefTasks();
-  if (!ui.paths) return raw;
-  const vs = viewProjectScope();
-  return raw.filter(t => taskInView(t, vs));
-}
-function taskMatches(t){
-  const q = ui.q.trim().toLowerCase();
-  if (!q) return true;
-  const links = t.links && typeof t.links === "object" ? t.links : {};
-  const hay = [t.text, t.last_note, t.evidence, t.status, t.done_when, links.mr, links.issue, ...arr(links.workspaces)].filter(Boolean).join(" ").toLowerCase();
-  return hay.includes(q);
-}
-function taskDoneWhenLabel(dw){
-  if (!dw || dw === "manual") return "";
-  if (dw === "mr_merged") return "MR merged";
-  if (dw === "ci_green") return "CI green";
-  if (dw === "workspace_removed") return "Workspace removed";
-  if (dw === "issue_closed") return "Issue closed";
-  if (dw === "answer_given") return "Answer given";
-  if (dw.startsWith("step_reached:")) {
-    const step = dw.slice(13);
-    return `Step: ${Object.hasOwn(STEP_NAMES, step) ? STEP_NAMES[step] : step}`;
-  }
-  if (dw.startsWith("time:")) return "Reminder";
-  return dw;
-}
-function taskSpan(secs){
-  const s = Math.abs(secs);
-  if (s < 60) return "<1m";
-  const m = Math.round(s / 60);
-  if (m < 60) return `${m}m`;
-  const hr = Math.floor(m / 60);
-  if (hr < 48) return `${hr}h`;
-  return `${Math.floor(hr / 24)}d`;
-}
-function taskWhenClock(ts){
-  if (!(ts > 0)) return "";
-  const d = new Date(ts * 1000);
-  return d.toDateString() === new Date().toDateString()
-    ? d.toLocaleTimeString([], {hour: "2-digit", minute: "2-digit", hour12: false})
-    : d.toLocaleDateString([], {month: "short", day: "numeric"});
-}
-function taskDueEl(t, now){
-  if (!(t.due_ts > 0)) return null;
-  const diff = t.due_ts - now;
-  const over = diff < 0;
-  const label = Math.abs(diff) < 60 ? "Due now" : over ? `Overdue ${taskSpan(diff)}` : `Due in ${taskSpan(diff)}`;
-  return h("span", {class: "cldue" + (over ? " overdue" : ""), title: t.due || taskWhenClock(t.due_ts)}, label);
-}
-function taskNextCheckEl(t, now){
-  if (!isActiveTask(t)) return null;
-  if (!(t.next_check > 0)) return null;
-  const diff = t.next_check - now;
-  const label = diff <= 60 ? "Next check now" : `Next check in ${taskSpan(diff)}`;
-  return h("span", {class: "clnext", title: `Scheduled check at ${taskWhenClock(t.next_check)}`}, label);
-}
-function taskWsHits(ws, t = null){
-  return ui.snap && ws ? matchingWsRows(ui.snap.pucks, ws, t) : [];
-}
-function taskWsPuck(ws, t = null){
-  return taskWsHits(ws, t).find(p => !ui.paths || inView(p)) || null;
-}
-function taskHexChip(ws, tid, idx, t = null){
-  const rawWs = String(ws || "").trim();
-  const hits = taskWsHits(rawWs, t);
-  const p = hits.find(x => !ui.paths || inView(x)) || null;
-  const label = p ? p.name : rawWs.split("/").pop() || rawWs;
-  const st = p && STATE[p.state];
-  const col = st ? c(st.color) : "var(--ds-border-default)";
-  const hexSvg = s("svg", {width: 14, height: 14, viewBox: "-8 -8 16 16", "aria-hidden": "true"},
-    s("polygon", {
-      points: hpoly(6.5),
-      fill: p ? col : "none",
-      "fill-opacity": !p ? 0 : (p.state === "quiet" || p.state === "done" ? .08 : .2),
-      stroke: col,
-      "stroke-width": 1.6,
-      "stroke-dasharray": p ? null : "2 1.5",
-    }));
-  if (p) {
-    return h("button", {type: "button", id: `cl-hex-${tid}-${idx}`, class: "clhex", "data-ws": p.name, title: `Open ${p.name} (${st?.label || p.state || ""})`, onclick: () => openPuck(p)},
-      hexSvg, h("span", {}, label));
-  }
-  const hiddenOut = !!ui.paths && hits.length > 0;
-  return h("span", {class: "clhex gone", "data-ws": rawWs, title: hiddenOut ? `${rawWs} (outside this window's projects)` : `${rawWs} (not currently on the board)`}, hexSvg, h("span", {}, label));
-}
-function actChiefTask(t, op){
-  if (ui.taskBusy[t.id]) return;
-  ui.taskBusy[t.id] = op;
-  renderMain();
-  post({cmd: "chiefTask", op, id: t.id, ...(t._runHost ? {host: t._runHost} : {})});
-}
-function openTaskChat(t){
-  const links = t.links && typeof t.links === "object" ? t.links : {};
-  const ws = arr(links.workspaces);
-  const parts = [`Task ${t.id} (${t.stalled ? "stalled" : t.status}): ${t.text}`];
-  if (ws.length) parts.push(`Workspaces: ${ws.join(", ")}.`);
-  if (links.mr) parts.push(`MR: ${links.mr}.`);
-  if (links.issue) parts.push(`Issue: ${links.issue}.`);
-  if (t.status === "done" && t.evidence) parts.push(`Evidence: ${t.evidence}.`);
-  else if (t.last_note && t.last_note !== "created") parts.push(`Last note: ${t.last_note}.`);
-  parts.push("What's the current status and next step?");
-  post({cmd: "askChief", shown: `Let's check on: ${short(t.text, 120)}`, text: parts.join(" ")});
-}
-function taskRowEl(t, now){
-  const active = isActiveTask(t), stalled = isTaskStalled(t), done = t.status === "done";
-  const busy = ui.taskBusy[t.id];
-  const links = t.links && typeof t.links === "object" ? t.links : {};
-  const ws = arr(links.workspaces);
-  const glyphName = stalled ? "needs-fill" : done ? "done" : t.status === "waiting" ? "waiting" : "queued";
-  const dwTag = taskDoneWhenLabel(t.done_when);
-  const rawNote = done ? (t.evidence || t.last_note || "") : (t.last_note || "");
-  const noteText = !done && rawNote === "created" ? "" : rawNote;
-  const noteAgeSecs = !done && noteText && t.last_note_ts > 0 ? Math.max(0, now - t.last_note_ts) : -1;
-  const noteAge = noteAgeSecs < 0 ? "" : noteAgeSecs < 60 ? " · just now" : ` · ${taskSpan(noteAgeSecs)} ago`;
-  const whenBits = done
-    ? [t.closed_at > 0 ? h("span", {class: "clclosed", title: new Date(t.closed_at * 1000).toLocaleString()}, `Done ${taskWhenClock(t.closed_at)}`) : null]
-    : [taskDueEl(t, now), taskNextCheckEl(t, now)];
-  const tid = cssId(t.id);
-  const chatBtn = h("button", {type: "button", id: `cl-act-${tid}-chat`, class: "btn quiet sm", "data-act": "chat", title: "Open chat with Chief about this task",
-    onclick: () => openTaskChat(t)}, icon("chat", 14), "Chat");
-  const actions = active ? [
-    h("button", {type: "button", id: `cl-act-${tid}-nudge`, class: "btn quiet sm", "data-act": "nudge", disabled: !!busy, title: "Check this task now",
-      onclick: () => actChiefTask(t, "nudge")}, icon("refresh", 14), busy === "nudge" ? "Checking…" : "Check now"),
-    h("button", {type: "button", id: `cl-act-${tid}-close`, class: "btn quiet sm", "data-act": "close", disabled: !!busy, title: "Mark this task done",
-      onclick: () => actChiefTask(t, "close")}, icon("check", 14), busy === "close" ? "Closing…" : "Close"),
-    h("button", {type: "button", id: `cl-act-${tid}-drop`, class: "btn quiet sm", "data-act": "drop", disabled: !!busy, title: "Drop this task",
-      onclick: () => actChiefTask(t, "drop")}, icon("trash", 14), busy === "drop" ? "Dropping…" : "Drop"),
-    chatBtn,
-  ] : [chatBtn];
-  return h("article", {
-    id: `cl-row-${tid}`,
-    class: "clrow" + (stalled ? " stalled" : done ? " done" : t.status === "waiting" ? " waiting" : " open"),
-    "data-task": t.id, "data-state": stalled ? "stalled" : t.status, tabindex: "0",
-  },
-    h("span", {class: "clgl" + (stalled ? " stalled" : ""), "aria-label": stalled ? "Stalled" : done ? "Done" : t.status === "waiting" ? "Waiting" : "Open"}, icon(glyphName, 14)),
-    h("div", {class: "clbody"},
-      h("div", {class: "cltop"},
-        h("span", {class: "cltitle"}, t.text),
-        dwTag ? h("span", {class: "cltag"}, dwTag) : null,
-        links.mr ? h("span", {class: "cltag"}, links.mr) : null,
-        links.issue ? h("span", {class: "cltag"}, links.issue) : null),
-      ws.length || whenBits.some(Boolean) ? h("div", {class: "clmeta"},
-        ws.length ? h("span", {class: "clhexes"}, ws.map((w, idx) => taskHexChip(w, tid, idx, t))) : null,
-        whenBits.some(Boolean) ? h("span", {class: "clwhen"}, ...whenBits.filter(Boolean)) : null) : null,
-      noteText ? h("div", {class: "clnote"}, noteText + noteAge) : null),
-    h("div", {class: "clact"}, ...actions));
-}
-function taskSection(key, title, rows, now, opts = {}){
-  if (!rows.length) return null;
-  const folded = !!opts.foldable && !!ui.taskDoneFold && !searching();
-  const badge = h("span", {class: "fsgc" + (opts.needs ? " asks" : "")}, String(rows.length));
-  const head = opts.foldable
-    ? h("h3", {}, h("button", {type: "button", id: `cl-${key}-toggle`, class: "clsh", "aria-expanded": String(!folded),
-        onclick: () => { ui.taskDoneFold = !ui.taskDoneFold; renderMain() }},
-        icon(folded ? "chevron-right" : "chevron-down", 12), title, badge))
-    : h("h3", {}, h("span", {class: "clsh"}, title, badge));
-  return h("section", {class: "clsec", "data-sec": key},
-    head,
-    h("div", {class: "clrows", hidden: folded || null}, rows.map(t => taskRowEl(t, now))));
-}
-function renderTasks(main){
-  const all = chiefTasks(), matched = all.filter(taskMatches), now = hostNow();
-  const stalled = matched.filter(isTaskStalled);
-  const open = matched.filter(t => t.status === "open" && !isTaskStalled(t));
-  const waiting = matched.filter(t => t.status === "waiting" && !isTaskStalled(t));
-  const done = matched.filter(t => t.status === "done");
-  const allActive = all.filter(isActiveTask), allStalled = allActive.filter(isTaskStalled), allDone = all.filter(t => t.status === "done");
-  const summaryBits = [];
-  if (allActive.length) summaryBits.push(`${allActive.length} open`);
-  if (allStalled.length) summaryBits.push(`${allStalled.length} stalled`);
-  if (allDone.length) summaryBits.push(`${allDone.length} recently done`);
-  const head = h("div", {class: "clhead"},
-    h("h2", {}, "Chief's list"),
-    summaryBits.length ? h("span", {class: "muted"}, summaryBits.join(" · ")) : null,
-    all.length && searching() ? searchNote(matched.length) : null);
-  if (!all.length) {
-    const hiddenByProject = !!ui.paths && rawChiefTasks().length > 0;
-    return main.append(h("div", {class: "clv", id: "chief-list", tabindex: "-1"}, head,
-      h("div", {class: "clempty"},
-        icon("bookmark", 20, "clic"),
-        h("h3", {}, hiddenByProject ? "No tasks in this project" : "Chief's list is clear"),
-        h("p", {}, hiddenByProject
-          ? "Tasks belonging to other projects are hidden by the project selector."
-          : "Tasks Chief owns or promises in chat appear here with their linked workspaces, next check, and latest note."),
-        hiddenByProject ? h("button", {type: "button", class: "btn", onclick: () => { setPathFilter(null, null); post({cmd: "project", only: null}); render() }}, "Show all projects") : null)));
-  }
-  if (!matched.length) {
-    return main.append(h("div", {class: "clv", id: "chief-list", tabindex: "-1"}, head,
-      h("div", {class: "clempty"},
-        icon("search", 20, "clic"),
-        h("h3", {}, "No matching tasks"),
-        h("p", {}, "Nothing on Chief's list matches the current search."),
-        h("button", {type: "button", class: "btn", onclick: () => { ui.q = ""; render() }}, "Clear search"))));
-  }
-  main.append(h("div", {class: "clv", id: "chief-list", tabindex: "-1"}, head,
-    taskSection("stalled", "Stalled", stalled, now, {needs: true}),
-    taskSection("open", "Open", open, now),
-    taskSection("waiting", "Waiting", waiting, now),
-    taskSection("done", "Recently done", done, now, {foldable: true})));
 }
 /* ---------- the workspace page: fixed parts, plus the designer's Insights slot (≤3 tiles + 1 wide panel) ---------- */
 const QUIET = /\bunchanged\b|no action|SKIPPED again/i;  // automation runs that found nothing to do
@@ -5269,7 +5240,7 @@ function pageTree(o){
 function grow(t){ t.style.height = ""; if (t.scrollHeight > t.clientHeight) t.style.height = t.scrollHeight + 2 + "px" }  // a textarea grows with its text, up to its CSS max-height
 function chatLive(st){ return !!(st && st.chat && (st.chat.thread.length || st.chat.tried) && Date.now() - st.chat.at < CHAT_KEEP) }  // a message went in (or was tried: its picker may be gone), within CHAT_KEEP of your last word or a reply that ended its turn
 function chatOn(p){ return chatLive(ui.ask[p.name]) && ["working", "done"].includes(p.agent.state) }  // a chat goes on past "waiting": the agent replies, or ends its turn with its reply
-function asking(p){ return p.agent.state === "waiting" || (p.agent.state === "done" && chatOn(p)) }  // waits on you: a question, or a chat's reply
+function asking(p){ return !!(p && p.agent && (p.agent.state === "waiting" || (p.agent.state === "done" && chatOn(p)))) }  // waits on you: a question, or a chat's reply
 function agentAsk(p){ const k = p.agent.asking; return String((k && k.text) || p.agent.last || "").trim() }  // what it asks: the prompt read off its screen (or its transcript), else its last words
 const askKey = a => JSON.stringify([a.state, a.since, a.last, a.asking?.kind, a.asking?.text, a.asking?.cmd, a.menu_h]);
 const trustSheet = p => { const st = ui.ask[p.name]; return trustAsking(p) || !!(st && st.key === askKey(p.agent) && st.resp && st.resp.kind === "trust") };  // known from the puck, or from the ask reply to this same wait
@@ -6682,7 +6653,6 @@ function renderMain(hasFullSend = fsPucks().length > 0){
   const keep = main.scrollTop, acardsEl = main.querySelector(".acards"), keepAgents = acardsEl ? acardsEl.scrollTop : 0, inner = [...main.querySelectorAll(".w-log")].map(e => e.scrollTop);  // a refresh rebuilds them at the top; keepAgents is the detached window's own scroll (the docked strip never scrolls)
   const fe = document.activeElement, fid = document.hasFocus() && fe && main.contains(fe) && fe.id, fsel = fid && [fe.selectionStart, fe.selectionEnd];
   const fsName = fid && fe.closest(".fsrow")?.dataset.fs;  // a Full send row (or its button) whose group a refresh folds away: the keys go to that group's header
-  const clTask = fid && fe.closest(".clrow")?.dataset.task;  // a Chief's list row or action button: keep focus inside the list when disabled or removed
   const fname = !fid && fe && fe.matches && fe.matches(`#main :is(${NAV})`) && fe.dataset.name;  // j/k's ring: the same workspace after a refresh, focused or not (followUp rings it before Center is up)
   const fsv = main.querySelector(".fsv"), fsKeep = fsv && {tw: fsv.querySelector(".fstw")?.scrollTop || 0}, fsPb = fsv?.querySelector(".fspb:not([hidden])");  // Full send: its table and log, as .w-log
   if (fsPb) ui.fsPb = [fsv.dataset.k, fsPb.scrollTop];  // a folded log keeps the place it was folded at
@@ -6695,12 +6665,13 @@ function renderMain(hasFullSend = fsPucks().length > 0){
     }
     visibleDiff = null;
   }
-  const board = ui.snap && !ui.page && shows("hex") && ui.view !== "fullsend" && ui.view !== "tasks" ? shown() : [];
+  const board = ui.snap && !ui.page && shows("hex") && ui.view !== "fullsend" ? shown() : [];
   const liveList = board.length && main.firstElementChild?.classList.contains("list")
     && (ui.view === "list" || main.offsetWidth < 560) ? main.firstElementChild : null;
   if (liveList) main.querySelector(":scope > .fsgap")?.remove();
   else {
     main.firstElementChild?._observer?.disconnect();
+    ui.fsConfDrag = null;  // never leave an uncommitted range drag stuck across a DOM rebuild
     main.replaceChildren();
   }
   main.classList.remove("ov", "fsmode"); main.style.overflowY = ""; ui.dk = {}; SEARCH.top = null;  // each view names its first match
@@ -6718,11 +6689,11 @@ function renderMain(hasFullSend = fsPucks().length > 0){
   if (ui.page) renderPage(main);
   else if (!shows("hex")) { if (shows("agents")) main.append(agentsStrip()) }  // a view's own window; the hive stays in the main one
   else if (ui.view === "fullsend") renderFullSend(main);  // its own empty state; never the list's narrow fallback
-  else if (ui.view === "tasks") renderTasks(main);  // Chief's task ledger panel; its own empty state too
   else if (!board.length) renderNone(main);  // one empty state for every view
   else if (liveList || ui.view === "list" || main.clientWidth < 560) renderList(main, liveList, board);
   else renderOverview(main, prevCells);
   if (ui.fsDrag && (ui.view !== "fullsend" || ui.page || !ui.fsLogOpen || ui.fsSel !== ui.fsDrag.ws || !document.getElementById("fs-strip"))) ui.fsDrag.cancel();
+  if (ui.fsConfPop && (ui.view !== "fullsend" || ui.page)) fsConfPopClose();
   if (hasFullSend && !ui.page && shows("hex") && ui.view !== "fullsend" && main.scrollHeight > main.clientHeight) main.append(h("div", {class: "fsgap", "aria-hidden": "true"}));  // scrolled to the end, nothing stays under the Full send box
   main.scrollTop = keep;
   const newAcards = main.querySelector(".acards");
@@ -6740,11 +6711,6 @@ function renderMain(hasFullSend = fsPucks().length > 0){
     let fi = document.getElementById(fid);
     if (!fi && fid === "wp-next") fi = document.getElementById("ci-link") || document.getElementById("wp-goal");
     if (!fi && fsName) fi = fsKeysFor(fsName);
-    if ((!fi || fi.disabled) && clTask) {
-      const tid = cssId(clTask);
-      fi = document.getElementById(`cl-act-${tid}-chat`) || document.getElementById(`cl-row-${tid}`)
-        || main.querySelector("#chief-list .clrow") || document.getElementById("chief-list");
-    }
     if (fi?.disabled && fi.classList.contains("aconn")) fi = fi.parentElement.querySelector(".asid");
     if (fi) { fi.focus({preventScroll: true}); try { fi.setSelectionRange(...fsel) } catch {} }
   });
@@ -7589,7 +7555,7 @@ function renderDock(fromRender){
   d.hidden = !on;
   if (!fromRender && flip && ui.snap) renderMain();  // the field lays out in the width that's left
   if (!on) { d._dockSig = ""; return d.replaceChildren() }
-  const dockSig = `${dr ? (dr.out ? "o" : "i") : ""}|${ui.dock.map(k => { const it = k.item; return `${k.key}:${it.state}:${it.mr?.iid || ""}:${it.mr?.ref || ""}:${it.members?.length || 0}` }).join(",")}`;
+  const dockSig = `${dr ? (dr.out ? "o" : "i") : ""}|${ui.dock.map(k => { const it = k.item; return `${k.key}:${it.state}:${boardState(it)}:${it.mr?.iid || ""}:${it.mr?.ref || ""}:${it.members?.length || 0}` }).join(",")}`;
   if (d._dockSig === dockSig) return;
   d._dockSig = dockSig;
   const n = dr ? ui.dock.length + 1 : Math.max(1, ui.dock.length);  // one socket mid-drag: where it lands
@@ -7624,7 +7590,7 @@ function renderPark(fromRender){
   d.hidden = !(ps.length || dr);
   if (!fromRender && flip && ui.snap) renderMain();  // the field lays out in the width that's left
   if (d.hidden) { d._parkSig = ""; return d.replaceChildren() }
-  const parkSig = `${dr ? (dr.unpark || dr.auto ? "u" : "i") : ""}|${more}|${all.length}|${ps.map(p => `${p.name}:${p.state}:${p.mr?.iid || ""}:${p.mr?.ref || ""}:${p.auto_parked ? 1 : 0}:${p.action || ""}:${matches(p) ? 1 : 0}`).join(",")}`;  // a search dims the ones it misses
+  const parkSig = `${dr ? (dr.unpark || dr.auto ? "u" : "i") : ""}|${more}|${all.length}|${ps.map(p => `${p.name}:${p.state}:${boardState(p)}:${p.mr?.iid || ""}:${p.mr?.ref || ""}:${p.auto_parked ? 1 : 0}:${p.action || ""}:${matches(p) ? 1 : 0}`).join(",")}`;  // a search dims the ones it misses
   if (d._parkSig === parkSig) return;
   d._parkSig = parkSig;
   d.replaceChildren(h("div", {class: "dhint"}, dr ? [h("span", {class: "idle"}, "Park"), h("span", {class: "hot"}, "Release to park")] : "Parked"),
@@ -7885,8 +7851,12 @@ function dqPingItem(q){
   const rawDl = q.deadline && typeof q.deadline === "object" ? q.deadline : null;
   const dl = rawDl && num(rawDl.at) > 0 && rawDl.label && rawDl.choice ? {at: num(rawDl.at), label: String(rawDl.label), choice: String(rawDl.choice)} : null;
   const noteText = sug ? (sug.count ? `Suggested: ${sug.choice} (${sug.agree}/${sug.count} before)` : `Suggested: ${sug.choice}`) : null;
+  const bannerWaiting = (q.delivery || "banner") === "banner" && !q.awayHeld && !q.deferredToRound;
+  const bannerReason = q.bannerReason ? String(q.bannerReason) : null;
+  const bannerShortReason = q.bannerShortReason ? String(q.bannerShortReason) : null;
   return {key: "q:" + q.id, sig: q.id, tier: info ? "info" : "ask", kind: String(q.kind || "").toLowerCase(), wsAll: ws.map(String), asker: q,
     glyph: dl ? "waiting" : info ? "info" : "needs-fill", tone: info ? null : "--orange", deadline: dl,
+    bannerWaiting, bannerReason, bannerShortReason,
     title: dqLine(q.text), text: String(q.text || "").trim().split("\n").slice(1).join("\n").trim(), meta: ws.length ? ws.join(", ") : "Greenlight", ts: num(q.ts), ...dqWs(ws[0], q),
     note: noteText,
     actions: [...opts.map((o, i) => ({label: o, suggested: !!(sug && sug.choice === o), deadline: !!(dl && i === 0), detail: dl && i === 0 ? `Default at ${dl.label} unless you say otherwise` : null, run: () => send(o)})), ...(info ? [{label: "Dismiss", run: () => post({cmd: "answerPing", id: q.id, text: "-", dismiss: true})}] : [])],
@@ -8165,9 +8135,11 @@ function dqRow(it, on, inRound){
   const noteText = it.note || (inRound && draftAct ? `Draft: ${draftAct.label} · Enter to accept` : null);
   const dlLine = it.deadline ? h("p", {class: "dqn dl", "data-dl-at": String(it.deadline.at), "data-dl-label": it.deadline.label, "data-dl-choice": it.deadline.choice},
     dqDeadlineNote(it.deadline)) : null;
+  const brLine = it.bannerReason ? h("p", {class: "dqn", "data-banner-reason": "true"}, it.bannerReason) : null;
   return h("div", attrs, head,
     h("div", {class: "dqb"},
       it.text && it.text !== it.title ? h(it.code ? "pre" : "p", {class: "dqx"}, it.text.length > 1600 ? it.text.slice(0, 1599) + "…" : it.text) : null,
+      brLine,
       dlLine,
       noteText ? h("p", {class: "dqn"}, noteText) : null,
       it.loading ? h("p", {class: "dqn"}, "Finding the answers…") : null,
@@ -8385,7 +8357,7 @@ function navMove(d){
   return true;
 }
 const isTyping = t => !!(t && t.closest && t.closest("input,textarea,select,[contenteditable]:not([contenteditable='false'])"));
-const inDialog = () => !!(ui.out || ui.answering || ui.stats || ui.dq.open || document.querySelector(".kdlg,.vzoom,#pp:not([hidden]),#hcard:focus-within"));
+const inDialog = () => !!(ui.out || ui.answering || ui.stats || ui.dq.open || ui.fsConfPop || document.querySelector(".kdlg,.vzoom,#pp:not([hidden]),#hcard:focus-within"));
 function centerKeys(e){  // true: handled
   const k = e.key;
   if (e.metaKey || e.ctrlKey || e.altKey || e.isComposing || isTyping(e.target) || inDialog()) return false;
@@ -8429,7 +8401,7 @@ function updateHostClocks(snap){
     ui.hostSkew = {}; ui.hostTs = {};
   }
 }
-function reconcilePending(snap){
+function reconcilePending(snap, fromHeartbeat = false){
   for (const p of snap.pucks) {  // next steps written ahead (dash.py suggest's cache) for the puck's current state
     const sg = ui.sug[p.name], k = skey(p), old = !p.suggestion && p.suggestion_stale;
     if (p.suggestion && (!sg || sg.sig !== k || !sg.prompt || sg.stale)) { ui.sug[p.name] = {name: p.name, sig: k, ...p.suggestion}; relabelCard(p.name) }
@@ -8442,6 +8414,12 @@ function reconcilePending(snap){
   for (const n in ui.fsing) {  // full send too; a workspace gone takes its flag. By name, one in full send settles an on and none an off; per host, each twin its own
     const ps = snap.pucks.filter(x => x.name === n && fsHold(x) !== undefined), at = ui.fsTwinOf[n]?.at;
     if (!ps.length || (at ? ps.every(x => !!x.full_send === fsHold(x)) : ui.fsing[n] === ps.some(x => x.full_send))) { delete ui.fsing[n]; delete ui.fsTwinOf[n] }
+  }
+  if (ui.fsConfPending?.saved) {
+    const expired = Date.now() - (ui.fsConfPending.at || 0) > 15000;
+    const matched = !fromHeartbeat && snap.full_send && typeof snap.full_send.min_confidence === "number"
+      && Math.abs(snap.full_send.min_confidence - ui.fsConfPending.val) < 1e-4;
+    if (matched || expired) ui.fsConfPending = null;
   }
   if (ui.rescan && halves(snap).every(x => (x.host || "") in ui.rescan && (x.scanned || -1) !== ui.rescan[x.host || ""])) {  // every host's new scan landed (one not seen at the click waits for rescanned's grace)
     ui.rescan = 0;
@@ -8462,14 +8440,14 @@ function boardSignature(snap){
     : halvesRev ? "halves:" + snap.halves.map(x => `${x.host || ""}:${x.rev}`).join(",")
     : JSON.stringify({...snap, ts: 0, usage: null, halves: null, rev: 0});  // halves: a ts per frame, read by the footer only
 }
-function receiveBoard(snap, sameRows = false){
+function receiveBoard(snap, sameRows = false, fromHeartbeat = false){
   if (!snap || snap.error) return;
   beforeEdit.clear();
   clearTimeout(CONN.t); clearTimeout(CONN.t5); CONN.failed = CONN.refocus = false;
   updateHostClocks(snap);
   const hadSnap = !!ui.snap;
   const prevAct = Object.keys(ui.acting).join(","), prevPark = Object.keys(ui.parking).join(","), prevPick = ui.picked.size, prevFs = Object.keys(ui.fsing).join(",");
-  const prevRescan = ui.rescan, prevRescanErr = ui.rescanErr;
+  const prevRescan = ui.rescan, prevRescanErr = ui.rescanErr, prevFsConf = fsMinConf();
   const prevPagePuck = ui.page ? JSON.stringify(pagePuck() || null) : null;
   ui.raw = snap; ui.frameAt = Date.now();
   // Compact ticks still settle actions, advance clocks and refresh meters.
@@ -8491,7 +8469,7 @@ function receiveBoard(snap, sameRows = false){
     if (!arr(ui.snap?.pucks).some(x => x.name === name && nextTarget(x) === target) || ui.acting[name]) ui.autorun.delete(name);
   }
   refreshActionCard();
-  reconcilePending(snap);
+  reconcilePending(snap, fromHeartbeat);
   const nextSig = boardSignature(snap);
   const stateChanged = !hadSnap || nextSig !== ui.lastSnapSig
     || Object.keys(ui.acting).join(",") !== prevAct || Object.keys(ui.parking).join(",") !== prevPark || Object.keys(ui.fsing).join(",") !== prevFs
@@ -8520,6 +8498,7 @@ function receiveBoard(snap, sameRows = false){
   }
   if (!stateChanged) {
     if (ui.stage) document.getElementById("pg-" + cssId(ui.stage.name))?.classList.add("steady");
+    if (ui.view === "fullsend" && !ui.page && fsMinConf() !== prevFsConf) fsConfSync(fsMinConf());
     footer(); outHead(); return;
   }
   render(); outHead(); orphanCard();
@@ -8564,7 +8543,7 @@ window.mc = {
     render();
   },
   chat(open, n){ ui.chat = {open, n}; render() },
-  decisions(d){ ui.decisions = d && typeof d === "object" ? {pings: arr(d.pings), approvals: arr(d.approvals), busy: !!d.busy, claude: d.claude !== false, round: d.round && typeof d.round === "object" ? d.round : null} : null; dqReturned(); render() },  // the queue's app-side gates
+  decisions(d){ ui.decisions = d && typeof d === "object" ? {pings: arr(d.pings), approvals: arr(d.approvals), busy: !!d.busy, claude: d.claude !== false, round: d.round && typeof d.round === "object" ? d.round : null, desk: d.desk && typeof d.desk === "object" ? d.desk : null} : null; dqReturned(); render() },  // the queue's app-side gates
   queue(force, selectKey){  // ⌘⇧U from the menu, or a clicked banner selecting its ping
     if (selectKey) {
       ui.dq.t = 0;
@@ -8586,35 +8565,9 @@ window.mc = {
     render(); renderDock();
   },
   openPage(name, target){ openPage(name, target) },
-  glance(k){  // the menu bar glance: a count opens the list filtered to it, or Chief's list
-    if (k === "tasks") { ui.page = null; ui.answering = null; ui.out = null; ui.view = "tasks"; localSet("view", "tasks"); render(); return }
+  glance(k){  // the menu bar glance: a count opens the list filtered to it
     if (!LIST_GLANCE[k] && !STATE[k]) return;
     ui.page = null; ui.answering = null; ui.out = null; ui.view = "list"; ui.listOnly = k; render();
-  },
-  chiefTask(r){  // dash.py chief-task close|drop|nudge callback
-    if (!r || typeof r !== "object") return;
-    const wasBusy = !!(r.id && ui.taskBusy[r.id]);
-    if (r.id) delete ui.taskBusy[r.id];
-    if (r.error || r.ok === false) { note("Task action failed", String(r.error || "Couldn't update task"), true); render(); return }
-    if (ui.raw) {
-      const cur = arr(ui.raw.tasks).slice();
-      const idx = cur.findIndex(x => x && x.id === r.id);
-      if (r.op === "drop") {
-        if (idx >= 0) cur.splice(idx, 1);
-      } else if (r.task && typeof r.task === "object") {
-        const prevHost = idx >= 0 ? cur[idx]._runHost : null;
-        const nextTask = {...r.task, ...(r.host || prevHost ? {_runHost: r.host || prevHost} : {})};
-        if (idx >= 0) cur[idx] = nextTask; else cur.unshift(nextTask);
-      }
-      ui.raw.tasks = cur;
-      relift();
-    }
-    if (wasBusy) {
-      const label = r.op === "close" ? "Task closed" : r.op === "drop" ? "Task dropped" : (r.task?.status === "done" ? "Task closed" : "Task checked");
-      const detail = r.op === "nudge" ? (r.summary || r.task?.last_note || "Checked now") : (r.task?.text || r.id || "");
-      note(label, detail);
-    }
-    render();
   },
   goaled(r){ goaled(r) },  // dash.py tree goal's answer to g
   undock(key){ ui.dock = ui.dock.filter(d => d.key !== key); renderDock(); if (ui.snap) renderMain() },  // × on the chat's chip
@@ -8694,6 +8647,34 @@ window.mc = {
     if (!r.full_send) { delete ui.fsRanges[r.name]; if (ui.fsSel === r.name) ui.fsSel = null }
     relift(); render();
   },
+  fullsendConf(r){  // the app's answer to a Full send confidence dial save (or authoritative peer broadcast without seq)
+    if (!r || typeof r !== "object") return;
+    if (r.gen != null && r.gen < ui.fsConfGen) return;  // stale Swift generation
+    if (r.seq != null && r.seq < ui.fsConfSeq) return;  // always reject stale out-of-order replies from this window
+    const keepFallback = r.gen != null && r.gen === ui.fsConfGen && !!ui.fsConfPending?.saved;
+    if (r.gen != null) ui.fsConfGen = r.gen;
+    if (r.ok === false || r.error) {
+      if (!keepFallback) ui.fsConfPending = null;
+      ui.fsConfDrag = null;
+      note("Confidence dial didn't save", String(r.error || "no reason given"), true);
+      if (ui.view === "fullsend" && !ui.page) fsConfSync(fsMinConf());
+      return;
+    }
+    const patch = {};
+    for (const k of ["model", "effort", "label", "min_confidence", "zone", "yolo"]) if (r[k] !== undefined) patch[k] = r[k];
+    if (ui.raw && typeof ui.raw === "object") ui.raw.full_send = Object.assign({}, ui.raw.full_send, patch);
+    if (ui.snap && typeof ui.snap === "object") ui.snap.full_send = Object.assign({}, ui.snap.full_send, patch);
+    if (r.seq == null || r.seq >= ui.fsConfSeq) {
+      // Authoritative save or peer broadcast from Swift's serialized queue: supersedes any older unacked local edit and holds until a real snapshot catches up (max 15s).
+      if (typeof patch.min_confidence === "number") {
+        ui.fsConfPending = {val: patch.min_confidence, seq: ui.fsConfSeq, saved: true, at: Date.now()};
+      } else {
+        ui.fsConfPending = null;
+      }
+      ui.fsConfDrag = null;
+    }
+    if (ui.view === "fullsend" && !ui.page) fsConfSync(fsMinConf());
+  },
   steward(r){
     if (!r || !r.name) return;
     if (r.error) { delete ui.dq.done["d:" + r.name]; dqUnanswer("d:" + r.name); note("Steward update failed", r.error, true); render(); return }
@@ -8740,7 +8721,7 @@ window.mc = {
     }
     const sameRows = !beforeEdit.size;
     if (!sameRows) snap.pucks = snap.pucks.map(p => beforeEdit.get(p) || p);
-    receiveBoard(snap, sameRows);
+    receiveBoard(snap, sameRows, true);
   },
   usageResetResult(r){
     if (r && Array.isArray(r.usage)) {
@@ -8857,15 +8838,22 @@ document.addEventListener("keydown", e => {
   else if (e.key === "Escape" && ui.answering) closeAnswer();
   else if (e.key === "Escape" && ui.page && document.activeElement?.closest?.("#main .gldiff, #main .wgoal")) document.activeElement.blur();  // a note or the goal: Esc leaves the field, not the page
   else if (e.key === "Escape" && ui.page) closePage();
+  else if (e.key === "Escape" && ui.fsConfPop) fsConfPopClose(true);
   else if (e.key === "Escape" && ui.view === "fullsend" && ui.fsSel && !ui.page) { const n = ui.fsSel; ui.fsSel = null; ui.fsCardWin = null; renderMain(); fsKeysFor(n)?.focus({preventScroll: true}) }  // its row, or its group's header when a fold or the search hides it
-  else if (e.key === "Escape" && ui.drill && ui.view !== "fullsend" && ui.view !== "tasks") drill(null);  // the drill is the Overview's: hidden behind Full send / Chief's list, Esc leaves it be
+  else if (e.key === "Escape" && ui.drill && ui.view !== "fullsend") drill(null);  // the drill is the Overview's: hidden behind Full send, Esc leaves it be
   else if (e.key === "Escape" && navName(document.activeElement)) { lastRinged = ""; document.activeElement.blur(); scheduleDashSave() }  // j/k's ring goes
-  else if (e.key === "/" && !ui.page && !ui.stats && !/INPUT|TEXTAREA/.test(document.activeElement.tagName)) { const i = document.getElementById("q"); if (i) { e.preventDefault(); i.focus() } }
+  else if (e.key === "/" && !ui.page && !ui.stats && !ui.fsConfPop && !/INPUT|TEXTAREA/.test(document.activeElement.tagName)) { const i = document.getElementById("q"); if (i) { e.preventDefault(); i.focus() } }
+});
+document.addEventListener("pointerdown", e => {
+  if (!ui.fsConfPop) return;
+  const pop = document.getElementById("fs-conf-pop"), btn = document.getElementById("fs-conf-info");
+  if (pop?.contains(e.target) || btn?.contains(e.target)) return;
+  fsConfPopClose(false);
 });
 let rt; addEventListener("resize", () => {
   clearTimeout(rt); rt = setTimeout(() => {
-    if (document.querySelector("main.fsmode")) fsGripAria();  // Full send reflows in CSS. Replacing a pressed button loses its click.
-    else if (ui.view !== "tasks" || ui.page) renderMain();    // Chief's list reflows in CSS too: never tear down a pressed button on resize.
+    if (document.querySelector("main.fsmode")) { fsGripAria(); if (ui.fsConfPop) fsConfPopPosition(document.getElementById("fs-conf-pop")) }  // Full send reflows in CSS. Replacing a pressed button loses its click.
+    else renderMain();
     footer();
   }, 60);
 });

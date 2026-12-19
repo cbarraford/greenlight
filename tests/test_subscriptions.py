@@ -567,4 +567,4 @@ def test_bughunt_records_the_fallback_past_its_own_capped_login(two_other_logins
     monkeypatch.setattr(harness, "unavailable", lambda name, *a, **kw: "auth" if name == "codex" else None)
     fell.clear()
     assert [e[0] for e in bughunt.agent_candidates(["claude", "codex", "agy"], "bughunt", record=True)] == ["agy"]
-    assert fell == [("claude", "agy", None, "cooldown")], "one event, from the first choice"
+    assert fell == [("claude", "agy", harness.DEFAULT_AGY_MODEL, "cooldown")], "one event, from the first choice"

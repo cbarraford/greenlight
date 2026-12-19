@@ -42,8 +42,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import diag  # noqa: E402
 import harness  # noqa: E402
 import update  # noqa: E402
-from greenlight import CONFIG, ping  # noqa: E402
 from _gl import paths as _paths  # noqa: E402
+from greenlight import CONFIG, ping, pinged, resolve  # noqa: E402
 
 
 def _state() -> Path:
@@ -381,8 +381,16 @@ def execute(name):
                        msg_class=diag.classify(rec.get("summary", "")) if rec["status"] == "failed" else None)
             with (_dir() / "runs.jsonl").open("a") as fh:
                 fh.write(json.dumps(rec) + "\n")
+            fail_key = f"@auto-fail:{name}"
             if rec["status"] == "failed":
-                ping(f"Automation {name} failed: {rec['summary'][-150:]}\nLog: {logf}\nOptions: look into it | ignore", kind="automation-failed")
+                ping(
+                    f"Automation {name} failed: {rec['summary'][-150:]}\nLog: {logf}\nOptions: look into it | ignore",
+                    key=fail_key,
+                    kind="automation-failed",
+                    meta={"valid_while": {"automation": name, "failed_ts": rec.get("ts") or int(time.time())}},
+                )
+            elif fail_key in pinged():
+                resolve(fail_key, f"automation {name} succeeded")
         finally:
             pid_file.unlink(missing_ok=True)
 

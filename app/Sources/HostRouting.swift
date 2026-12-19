@@ -187,35 +187,7 @@ func mergeSnapshots(_ primary: [String: Any]?, _ secondary: [String: Any]?, prim
     var out = mergedDashboardMetadata(primary, secondary, primaryHost: primaryHost, secondaryHost: secondaryHost)
     out["pucks"] = pucks
     out["trees"] = trees
-    let taggedTasks = tag(primary?["tasks"] as? [[String: Any]] ?? [], primaryHost)
-        + tag(secondary?["tasks"] as? [[String: Any]] ?? [], secondaryHost)
-    var seenTasks = Set<String>(), mergedTasks = [[String: Any]]()
-    for t in taggedTasks {
-        let id = (t["id"] as? String) ?? UUID().uuidString
-        if seenTasks.insert(id).inserted { mergedTasks.append(t) }
-    }
-    out["tasks"] = mergedTasks
     return out
-}
-
-/// Resolves which host owns a Chief task for `dash.py chief-task`: explicit valid host first, else whichever host's
-/// current snapshot lists that task id (so single-snapshot mode never routes a server task to a Mac-scoped window's
-/// `winHost` or vice versa), else the active snapshot's host or fallback.
-func resolveTaskHost(
-    id: String,
-    explicit: String?,
-    serverTasks: [[String: Any]]?,
-    localTasks: [[String: Any]]?,
-    primaryHost: String,
-    fallbackHost: String
-) -> String {
-    if let explicit, explicit == primaryHost || explicit == "local" { return explicit }
-    let hasTask: ([[String: Any]]?) -> Bool = { list in list?.contains { ($0["id"] as? String) == id } == true }
-    if hasTask(serverTasks) { return primaryHost }
-    if hasTask(localTasks) { return "local" }
-    if serverTasks != nil && localTasks == nil { return primaryHost }
-    if localTasks != nil && serverTasks == nil { return "local" }
-    return fallbackHost
 }
 
 // Heartbeats share the full merge's clock and meter rules without tagging or deduplicating rows.
@@ -761,6 +733,14 @@ struct DashStreamState {
     private var thumbsCache = [String: Any]()
     private var thumbsOrder = [String]()
 
+    mutating func patchFullSend(_ fields: [String: Any]) {
+        guard var snap = lastSnap, !fields.isEmpty else { return }
+        var fs = (snap["full_send"] as? [String: Any]) ?? [:]
+        for (k, v) in fields { fs[k] = v }
+        snap["full_send"] = fs
+        lastSnap = snap
+    }
+
     mutating func reset() {
         lastSeq = nil
         lastRev = nil
@@ -852,7 +832,7 @@ struct DashStreamState {
             snap["pucks"] = pucks
             boardChanged = true
         }
-        for key in ["trees", "tasks", "scanned", "scan_started", "scan_error", "full_send", "max_concurrent_agents"] {
+        for key in ["trees", "scanned", "scan_started", "scan_error", "full_send", "max_concurrent_agents"] {
             guard let value = frame[key] else { continue }
             if !(value is NSNull) || snap[key] != nil { boardChanged = true }
             snap[key] = value is NSNull ? nil : value
@@ -885,6 +865,7 @@ struct DashStreamState {
         // A full snapshot starts a new sequence, including legacy frames without a kind.
         var frame = rawFrame
         let basement = frame.removeValue(forKey: "basement") as? [String: Any]
+        frame.removeValue(forKey: "tasks")
         if frame["error"] != nil {
             if let basement { lastBasement = basement }
             return .error(frame, basement: basement)
@@ -899,5 +880,91 @@ struct DashStreamState {
         return .update(snap: frame, basement: basement, snapChanged: true,
                        basementChanged: basement != nil, basementFresh: basement != nil && frame["basement_error"] as? Bool != true,
                        paneEvents: nil)
+    }
+}
+
+struct FullSendConfSave: Equatable {
+    let valStr: String
+    let seq: Int?
+    let gen: Int
+    let originID: String
+}
+
+/// Serializes Full send confidence saves on the primary host and optional local mirror, coalescing rapid edits
+/// and retaining the last confirmed remote save so superseded windows never wedge and failed retries never drift.
+struct FullSendConfQueue {
+    private(set) var saving = false
+    private(set) var latestGen = 0
+    private(set) var queued: FullSendConfSave?
+    private(set) var confirmed: [String: Any]?
+    private(set) var hadSuperseded = false
+    private(set) var localSaving = false
+    private(set) var queuedLocalVal: String?
+
+    mutating func enqueue(valStr: String, seq: Int?, originID: String) -> FullSendConfSave? {
+        latestGen += 1
+        let item = FullSendConfSave(valStr: valStr, seq: seq, gen: latestGen, originID: originID)
+        if saving {
+            hadSuperseded = true
+            queued = item
+            return nil
+        }
+        saving = true
+        return item
+    }
+
+    struct Completion {
+        let shouldPatchSnapshots: Bool
+        let localMirrorVal: String?
+        let broadcastSuccess: Bool
+        let notifyError: Bool
+        let notifySupersededRollback: Bool
+        let fallbackBroadcast: [String: Any]?
+        let next: FullSendConfSave?
+    }
+
+    mutating func finish(gen: Int, valStr: String, ok: Bool, parsed: [String: Any], mirrorLocal: Bool = true) -> Completion {
+        let isLatest = (gen == latestGen)
+        var localMirrorVal: String? = nil
+        if ok {
+            confirmed = parsed
+            if mirrorLocal { localMirrorVal = enqueueLocalMirror(valStr) }
+        }
+        let next = queued
+        queued = nil
+        if next == nil { saving = false }
+        let fallback: [String: Any]? = (!ok && isLatest) ? confirmed : nil
+        let notifySuperseded = (!ok && isLatest && hadSuperseded)
+        if isLatest && next == nil {
+            confirmed = nil
+            hadSuperseded = false
+        }
+        return Completion(
+            shouldPatchSnapshots: ok,
+            localMirrorVal: localMirrorVal,
+            broadcastSuccess: ok && isLatest,
+            notifyError: !ok && isLatest,
+            notifySupersededRollback: notifySuperseded,
+            fallbackBroadcast: fallback,
+            next: next
+        )
+    }
+
+    mutating func enqueueLocalMirror(_ valStr: String) -> String? {
+        if localSaving {
+            queuedLocalVal = valStr
+            return nil
+        }
+        localSaving = true
+        return valStr
+    }
+
+    mutating func finishLocalMirror() -> String? {
+        if let next = queuedLocalVal {
+            queuedLocalVal = nil
+            return next
+        }
+        localSaving = false
+        return nil
     }
 }

@@ -40,7 +40,7 @@
                                                     --chat: talk its question over ("Chat about this"), also once it replied ("done")
     dash.py park <ws> on|off                        add or drop "(parked)" on that workspace's goal (the left dock)
     dash.py fullsend on|off <ws>                    hand a workspace to Chief (full send) or give it back (scripts/fullsend.py)
-    dash.py fullsend config [--model M] [--effort E]  the full-send model, as JSON (Settings › Automation)
+    dash.py fullsend config [--model M] [--effort E] [--min-confidence V]  the full-send model and confidence threshold, as JSON
     dash.py task repos -                            one JSON line: Orca's repos with a GitHub/GitLab remote (Settings)
 
 Pucks join ~/.greenlight/last.json (lifecycle, MR, next step from greenlight.py scan, refreshed by every greenlight run; the interval is in Greenlight Settings → Dashboard)
@@ -141,7 +141,6 @@ import subscriptions  # noqa: E402
 import hook_relay  # noqa: E402
 import lifestage  # noqa: E402
 import placement  # noqa: E402
-import tasks  # noqa: E402
 import trust  # noqa: E402
 import usage  # noqa: E402
 import ws_state  # noqa: E402
@@ -170,7 +169,6 @@ def __getattr__(name: str):
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 NAME_RE = re.compile(r"^[\w.@+/-]{1,200}$")
 SESSION_RE = re.compile(r"^mc-[\w-]{1,64}$")  # a Basement pane's tmux session (the page names them mc-…)
-TASK_ID_RE = re.compile(r"^t-[0-9a-f]{4,32}\Z")
 HIST_RE = re.compile(r"^- (\d{4}-\d\d-\d\d \d\d:\d\d) (.*)")
 
 _CACHE_LOCK = threading.Lock()
@@ -948,7 +946,7 @@ def snapshot(full=False, live=None, *, only_name=None, frame=None):  # full: the
     except FileNotFoundError:
         if err := scan_error(0):
             hm = host_metrics_now()
-            return {"ts": int(time.time()), "scanned": 0, "scan_started": None, "pucks": [], "trees": [], "tasks": tasks_now(), "usage": usage_now(),
+            return {"ts": int(time.time()), "scanned": 0, "scan_started": None, "pucks": [], "trees": [], "usage": usage_now(),
                     **({"hostMetrics": hm} if hm else {}), "scan_error": err}
         raise
     live = live_agents(frame=frame) if live is None else live
@@ -1123,7 +1121,6 @@ def _board_snapshot(snap, live, pucks, ms):
     ug = usage_now(since=snap.get("started") or snap.get("ts") or 0)
     cap = _max_concurrent_agents()
     return {"ts": int(time.time()), "scanned": snap["ts"], "scan_started": snap.get("started"), "pucks": pucks, "trees": trees,
-            "tasks": tasks_now(),
             "usage": ug,
             **({"hostMetrics": hm} if hm else {}),
             "full_send": _full_send_conf(),
@@ -1175,61 +1172,6 @@ def usage_reset(provider, sub_id="default", raw_body=""):
         credit_id=opts.get("credit_id") if isinstance(opts.get("credit_id"), str) else None,
         idempotency_key=opts.get("idempotency_key") if isinstance(opts.get("idempotency_key"), str) else None,
     )
-
-
-def tasks_now():
-    """Chief's task ledger items for Center's Chief's list and the menu bar Glance; a failure never costs the snapshot."""
-    try:
-        return tasks.snapshot_items()
-    except Exception as e:
-        oops(["tasks"], e)
-        return []
-
-
-def _resolve_task_asks(task_rec, why):
-    asked = (task_rec.get("watch") or {}).get("asked") if isinstance(task_rec, dict) else None
-    for key in asked or ():
-        with contextlib.suppress(Exception):
-            greenlight.resolve(key, why)
-
-
-def chief_task_op(op, task_id):
-    """Act on one task in Chief's ledger from Center: close, drop, or nudge (check now)."""
-    if op not in ("close", "drop", "nudge"):
-        raise ValueError(f"unknown task op: {op}")
-    if not TASK_ID_RE.match(task_id or ""):
-        raise ValueError(f"invalid task id: {task_id}")
-    summary = None
-    try:
-        if op == "close":
-            rec = tasks.close(task_id, note="closed from Center")
-            _resolve_task_asks(rec, "task closed from Center")
-        elif op == "drop":
-            rec = tasks.drop(task_id, reason="dropped from Center")
-            _resolve_task_asks(rec, "task dropped from Center")
-        else:
-            try:
-                loaded = _load_last_json(copy_data=False)
-                raw_rows = loaded.get("rows") if isinstance(loaded, dict) else None
-                rows = raw_rows if isinstance(raw_rows, list) else None
-            except (FileNotFoundError, OSError, ValueError):
-                rows = None
-            import orchestrate  # noqa: PLC0415
-            with contextlib.redirect_stdout(sys.stderr):
-                rec, summary = tasks.nudge(
-                    task_id, rows,
-                    ping=greenlight.ping,
-                    forge=orchestrate.task_forge_state,
-                    judge=orchestrate.task_judge,
-                    resolve=greenlight.resolve,
-                )
-    except KeyError as exc:
-        raise ValueError(exc.args[0] if exc.args else str(exc)) from exc
-    poke_streams()
-    out = {"ok": True, "op": op, "id": rec["id"], "task": tasks.snapshot_item(rec)}
-    if summary is not None:
-        out["summary"] = summary
-    return out
 
 
 def host_metrics_now():
@@ -4687,7 +4629,7 @@ def steward_op(op, arg):
 
 def _full_send_conf():
     c = fullsend.conf()
-    return {**c, "label": fullsend.label(c)}
+    return {**c, "label": fullsend.label(c), **fullsend.confidence_info()}
 
 
 def _max_concurrent_agents():
@@ -5234,13 +5176,12 @@ def _cli_misc(a):
         _cli_json(a, lambda: steward_op(a[1], a[2]), {"op": a[1], "name": a[2]}, cap=300)
     elif a[:1] == ["fullsend"] and len(a) == 3 and a[1] in ("on", "off") and (NAME_RE.match(a[2]) or ws_state.MR_REF_RE.match(a[2])):
         _cli_json(a, lambda: fullsend_op(a[1], a[2]), {"op": a[1], "name": a[2]}, cap=300, err_extra={"ok": False})
-    elif a[:1] == ["chief-task"] and len(a) == 3 and a[1] in ("close", "drop", "nudge") and TASK_ID_RE.match(a[2]):
-        _cli_json(a, lambda: chief_task_op(a[1], a[2]), {"op": a[1], "id": a[2]}, cap=300, err_extra={"ok": False})
     elif a[:2] == ["fullsend", "config"]:
         try:
             fullsend.main(a[1:])
         except SystemExit:
-            print(json.dumps({"ok": False, "error": "usage: dash.py fullsend config [--model M] [--effort E]", **fullsend.conf()}))
+            print(json.dumps({"ok": False, "error": "usage: dash.py fullsend config [--model M] [--effort E] [--min-confidence V]",
+                              **fullsend.conf(), **fullsend.confidence_info()}))
     elif a[:1] == ["usage-reset"] and len(a) == 3 and NAME_RE.match(a[1]) and (a[2] == "default" or subscriptions.ID_RE.fullmatch(a[2])):
         _cli_json(a, lambda: usage_reset(a[1], a[2], sys.stdin.read(4096)),
                   {"provider": a[1], "subscription": a[2]}, cap=300,
