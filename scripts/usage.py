@@ -35,6 +35,7 @@ import re
 import select
 import subprocess
 import sys
+import threading
 import time
 import unicodedata
 import uuid
@@ -122,21 +123,24 @@ def _json(p):
     return d if isinstance(d, dict) else None
 
 
+_OPENER_LOCK = threading.RLock()
 _NO_REDIRECT_CLS: Any = None
 
 
 def _no_redirect_cls() -> Any:
     global _NO_REDIRECT_CLS
     if _NO_REDIRECT_CLS is None:
-        import urllib.request  # noqa: PLC0415
+        with _OPENER_LOCK:
+            if _NO_REDIRECT_CLS is None:
+                import urllib.request  # noqa: PLC0415
 
-        class _NoRedirect(urllib.request.HTTPRedirectHandler):
-            """Never forward OAuth Bearer tokens across HTTP 3xx redirects."""
+                class _NoRedirect(urllib.request.HTTPRedirectHandler):
+                    """Never forward OAuth Bearer tokens across HTTP 3xx redirects."""
 
-            def redirect_request(self, req, fp, code, msg, headers, newurl):
-                return None
+                    def redirect_request(self, req, fp, code, msg, headers, newurl):
+                        return None
 
-        _NO_REDIRECT_CLS = _NoRedirect
+                _NO_REDIRECT_CLS = _NoRedirect
     return _NO_REDIRECT_CLS
 
 
@@ -148,9 +152,11 @@ class _LazyOpener:
 
     def _build(self) -> Any:
         if self._real is None:
-            import urllib.request  # noqa: PLC0415
+            with _OPENER_LOCK:
+                if self._real is None:
+                    import urllib.request  # noqa: PLC0415
 
-            self._real = urllib.request.build_opener(_no_redirect_cls()())
+                    self._real = urllib.request.build_opener(_no_redirect_cls()())
         return self._real
 
     def open(self, *args: Any, **kwargs: Any) -> Any:
@@ -158,6 +164,9 @@ class _LazyOpener:
 
     def error(self, *args: Any, **kwargs: Any) -> Any:
         return self._build().error(*args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._build(), name)
 
 
 _OPENER = _LazyOpener()

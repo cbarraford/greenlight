@@ -1136,3 +1136,44 @@ class SessionTrustTests(unittest.TestCase):
         with mock.patch.object(greenlight, "orca", return_value={"worktrees": [live_wt]}):
             sent = orchestrate.phase_me([me_row], {"mr-42": card})
         self.assertEqual(sent, [])
+
+    def test_fast_git_helpers_edge_cases_and_cache_invalidation(self) -> None:
+        import worktree_trust
+
+        # 1. Empty .git file must not raise IndexError
+        empty_dot = self.tmp / "empty-dot-git"
+        empty_dot.mkdir()
+        (empty_dot / ".git").write_text("", encoding="utf-8")
+        self.assertFalse(worktree_trust.is_untrusted_checkout(str(empty_dot)))
+
+        # 2. Bare valueless boolean `greenlightUntrusted` in git config must mark branch untrusted,
+        #    and modifying .git/config must invalidate _BRANCH_CFG_CACHE
+        bare_wt = self.tmp / "widgets.bare-flag"
+        _git(self.repo, "worktree", "add", "-q", "-b", "bare-flag", str(bare_wt), "origin/main")
+        self.assertFalse(worktree_trust.is_untrusted_checkout(str(bare_wt)))
+        cfg_path = self.repo / ".git" / "config"
+        orig_cfg = cfg_path.read_text(encoding="utf-8")
+        cfg_path.write_text(orig_cfg + '\n[branch "bare-flag"]\n\tgreenlightUntrusted\n', encoding="utf-8")
+        self.assertTrue(worktree_trust.is_untrusted_checkout(str(bare_wt)))
+
+        # 3. extensions.worktreeConfig: config.worktree overrides are isolated per worktree & invalidate cache
+        wt_a = self.tmp / "widgets.wt-cfg-a"
+        wt_b = self.tmp / "widgets.wt-cfg-b"
+        _git(self.repo, "worktree", "add", "-q", "-b", "wt-cfg-a", str(wt_a), "origin/main")
+        _git(self.repo, "worktree", "add", "-q", "-b", "wt-cfg-b", str(wt_b), "origin/main")
+        _git(self.repo, "config", "extensions.worktreeConfig", "true")
+        self.assertFalse(worktree_trust.is_untrusted_checkout(str(wt_a)))
+        self.assertFalse(worktree_trust.is_untrusted_checkout(str(wt_b)))
+        _git(wt_a, "config", "--worktree", "branch.wt-cfg-a.greenlightUntrusted", "true")
+        self.assertTrue(worktree_trust.is_untrusted_checkout(str(wt_a)))
+        self.assertFalse(worktree_trust.is_untrusted_checkout(str(wt_b)))
+
+        # 4. git worktree move updates worktrees/<name>/gitdir and invalidates _WT_BRANCHES_CACHE
+        _, common_dir, _, _ = worktree_trust._git_head_fast(str(wt_b))
+        before_paths = worktree_trust._worktree_branches(str(self.repo), common_dir).get("wt-cfg-b", [])
+        self.assertEqual(len(before_paths), 1)
+        moved_b = self.tmp / "widgets.wt-cfg-b-moved"
+        _git(self.repo, "worktree", "move", str(wt_b), str(moved_b))
+        after_paths = worktree_trust._worktree_branches(str(self.repo), common_dir).get("wt-cfg-b", [])
+        self.assertEqual(len(after_paths), 1)
+        self.assertEqual(Path(after_paths[0]).resolve(), moved_b.resolve())

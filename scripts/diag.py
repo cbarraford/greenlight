@@ -391,7 +391,7 @@ def since(s):
     return time.time() - int(m[1]) * {"s": 1, "m": 60, "h": 3600, "d": 86400}[m[2]]
 
 
-_TS_RE = re.compile(r'"ts":\s*([0-9]+(?:\.[0-9]+)?)')
+_TS_RE = re.compile(r'"ts"\s*:\s*(-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)(?=[,\s}])')
 
 
 def read(after=0, *, include_flow=False):

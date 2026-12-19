@@ -883,3 +883,42 @@ def test_outbox_carries_privacy_safe_kind(diag_env, monkeypatch):
     greenlight.ping("Trust this folder?\nOptions: yes | no", key="ws-t", kind="trust-prompt", ask=True)
     greenlight.ping("Review requested\nOptions: look | later", key="ws-r", kind="review-request", ask=True)
     assert [e.get("ping_kind") for e in greenlight.outbox_events()[-2:]] == ["trust-prompt", "review-request"]
+
+
+def test_read_fast_filter_mtime_skip_scientific_ts_and_include_flow(diag_env):
+    now = diag.time.time()
+    after = now - 60
+    base = diag.path()
+    base.parent.mkdir(parents=True, exist_ok=True)
+
+    # Rotated archive with an old mtime is skipped when fast_filter + mtime_filter are active
+    rot = Path(f"{base}.1")
+    rot.write_text(json.dumps({"ts": now + 10, "kind": "probe", "name": "rotated_old_mtime"}) + "\n")
+    old_mtime = after - 300
+    os.utime(rot, (old_mtime, old_mtime))
+
+    # Current log: old event (fast-filtered), recent event, scientific-notation ts, and old flow event
+    sci_ts = float(f"{now:.1e}")
+    if sci_ts < after:
+        sci_ts = now + 1e6
+    sci_line = f'{{"ts": {sci_ts:.6e}, "kind": "probe", "name": "sci_ts"}}'
+    base.write_text(
+        "\n".join(
+            [
+                json.dumps({"ts": after - 500, "kind": "probe", "name": "too_old"}),
+                json.dumps({"ts": after - 500, "kind": "flow", "name": "old_flow"}),
+                json.dumps({"ts": now, "kind": "probe", "name": "fresh"}),
+                sci_line,
+            ]
+        )
+        + "\n"
+    )
+
+    got = diag.read(after=after)
+    names = [e.get("name") for e in got]
+    assert "fresh" in names and "sci_ts" in names, names
+    assert "too_old" not in names and "rotated_old_mtime" not in names and "old_flow" not in names, names
+
+    got_flow = diag.read(after=after, include_flow=True)
+    flow_names = [e.get("name") for e in got_flow]
+    assert "old_flow" in flow_names and "rotated_old_mtime" in flow_names and "fresh" in flow_names, flow_names

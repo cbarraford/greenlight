@@ -336,21 +336,22 @@ def is_own_worktree(path: str) -> bool:
 
 
 _GIT_CACHE_LOCK = threading.Lock()
-_BRANCH_CFG_CACHE: dict[str, tuple[tuple[Any, ...], dict[str, dict[str, str]]]] = {}
+_BRANCH_CFG_CACHE: dict[tuple[str, str], tuple[tuple[Any, ...], dict[str, dict[str, str]]]] = {}
 _WT_BRANCHES_CACHE: dict[str, tuple[tuple[Any, ...], dict[str, list[str]]]] = {}
 
 
-def _git_head_fast(path: str) -> tuple[bool, str, str]:
-    """Return (is_git, common_dir, branch) without spawning git when `path` is a worktree root."""
+def _git_head_fast(path: str) -> tuple[bool, str, str, str]:
+    """Return (is_git, common_dir, git_dir, branch) without spawning git when `path` is a worktree root."""
     if not os.path.isdir(path):
-        return False, "", ""
+        return False, "", "", ""
     dot_git = Path(path) / ".git"
     git_dir: Path | None = None
     if dot_git.is_dir():
         git_dir = dot_git
     elif dot_git.is_file():
         with contextlib.suppress(OSError):
-            first = dot_git.read_text(encoding="utf-8", errors="replace").splitlines()[0].strip()
+            lines = dot_git.read_text(encoding="utf-8", errors="replace").splitlines()
+            first = lines[0].strip() if lines else ""
             if first.startswith("gitdir:"):
                 raw = first.removeprefix("gitdir:").strip()
                 cand = Path(raw) if os.path.isabs(raw) else (Path(path) / raw)
@@ -367,48 +368,54 @@ def _git_head_fast(path: str) -> tuple[bool, str, str]:
         with contextlib.suppress(OSError):
             head = (git_dir / "HEAD").read_text(encoding="utf-8", errors="replace").strip()
             branch = head.removeprefix("ref: refs/heads/") if head.startswith("ref: refs/heads/") else ""
-            return True, str(common.resolve()), branch
+            return True, str(common.resolve()), str(git_dir.resolve()), branch
     # Fallback for subdirectories inside a git repo
     gdir = ade_common.git(path, "rev-parse", "--git-dir")
     if not gdir:
-        return False, "", ""
+        return False, "", "", ""
     cdir = ade_common.git(path, "rev-parse", "--git-common-dir") or gdir
     branch = ade_common.git(path, "symbolic-ref", "--short", "-q", "HEAD")
     common_p = Path(cdir) if os.path.isabs(cdir) else (Path(path) / cdir)
-    return True, str(common_p.resolve()), branch
+    git_p = Path(gdir) if os.path.isabs(gdir) else (Path(path) / gdir)
+    return True, str(common_p.resolve()), str(git_p.resolve()), branch
 
 
-def _branch_config(repo_path: str, common_dir: str = "") -> dict[str, dict[str, str]]:
+def _branch_config(repo_path: str, common_dir: str = "", git_dir: str = "") -> dict[str, dict[str, str]]:
     """Read all `branch.*` git config entries in a single git call, cached by config stat_key."""
     cache_key: tuple[Any, ...] | None = None
+    slot = (common_dir, git_dir or common_dir)
     if common_dir:
         cfg_file = Path(common_dir) / "config"
         with contextlib.suppress(OSError):
-            cache_key = diag.stat_key(cfg_file, cfg_file.stat())
+            wt_cfg = Path(git_dir) / "config.worktree" if git_dir else None
+            wt_key = diag.stat_key(wt_cfg, wt_cfg.stat()) if wt_cfg is not None and wt_cfg.is_file() else None
+            cache_key = (diag.stat_key(cfg_file, cfg_file.stat()), wt_key)
         if cache_key is not None:
             with _GIT_CACHE_LOCK:
-                hit = _BRANCH_CFG_CACHE.get(common_dir)
+                hit = _BRANCH_CFG_CACHE.get(slot)
                 if hit is not None and hit[0] == cache_key:
                     return hit[1]
     out: dict[str, dict[str, str]] = {}
-    raw = ade_common.git(repo_path, "config", "--get-regexp", r"^branch\.")
-    for line in raw.splitlines():
-        parts = line.split(None, 1)
-        if len(parts) != 2 or not parts[0].startswith("branch."):
+    raw = ade_common.git(repo_path, "config", "--null", "--get-regexp", r"^branch\.")
+    for entry in raw.split("\0"):
+        if not entry:
             continue
-        rest = parts[0].removeprefix("branch.")
+        key, sep, val = entry.partition("\n")
+        if not key.startswith("branch."):
+            continue
+        rest = key.removeprefix("branch.")
         if "." not in rest:
             continue
         bname, field = rest.rsplit(".", 1)
-        out.setdefault(bname, {})[field.lower()] = parts[1]
+        out.setdefault(bname, {})[field.lower()] = val if sep else "true"
     if common_dir and cache_key is not None:
         with _GIT_CACHE_LOCK:
-            _BRANCH_CFG_CACHE[common_dir] = (cache_key, out)
+            _BRANCH_CFG_CACHE[slot] = (cache_key, out)
     return out
 
 
 def _wt_state_key(common_dir: str) -> tuple[Any, ...] | None:
-    """Stat key covering main HEAD, worktrees dir, and each linked worktree's HEAD."""
+    """Stat key covering main HEAD, worktrees dir, and each linked worktree's HEAD and gitdir."""
     try:
         cd = Path(common_dir)
         parts: list[Any] = [diag.stat_key(cd / "HEAD", (cd / "HEAD").stat())]
@@ -416,9 +423,10 @@ def _wt_state_key(common_dir: str) -> tuple[Any, ...] | None:
         if wt_dir.is_dir():
             parts.append(wt_dir.stat().st_mtime_ns)
             for child in sorted(wt_dir.iterdir()):
-                hf = child / "HEAD"
-                if hf.is_file():
-                    parts.append((child.name, diag.stat_key(hf, hf.stat())))
+                for fname in ("HEAD", "gitdir"):
+                    f = child / fname
+                    if f.is_file():
+                        parts.append((child.name, fname, diag.stat_key(f, f.stat())))
         return tuple(parts)
     except OSError:
         return None
@@ -432,15 +440,16 @@ def _worktree_branches(repo_path: str, common_dir: str = "") -> dict[str, list[s
             hit = _WT_BRANCHES_CACHE.get(common_dir)
             if hit is not None and hit[0] == skey:
                 return hit[1]
+    raw = ade_common.git(repo_path, "worktree", "list", "--porcelain")
     mapping: dict[str, list[str]] = {}
     path = ""
-    for line in ade_common.git(repo_path, "worktree", "list", "--porcelain").splitlines():
+    for line in raw.splitlines():
         if line.startswith("worktree "):
             path = line.removeprefix("worktree ")
         elif line.startswith("branch refs/heads/") and path:
             bname = line.removeprefix("branch refs/heads/")
             mapping.setdefault(bname, []).append(path)
-    if common_dir and skey is not None:
+    if common_dir and skey is not None and raw:
         with _GIT_CACHE_LOCK:
             _WT_BRANCHES_CACHE[common_dir] = (skey, mapping)
     return mapping
@@ -460,11 +469,12 @@ def _marked_untrusted(
     branch: str,
     cfg: dict[str, dict[str, str]] | None = None,
     common_dir: str = "",
+    git_dir: str = "",
 ) -> bool:
     """`branch`'s own verdict: a review-style name, the untrusted flag, or an untrusted checkout of it."""
     if _REVIEW_BRANCH_RE.match(branch) or _checked_out_untrusted(repo_path, branch, common_dir):
         return True
-    bcfg = (cfg if cfg is not None else _branch_config(repo_path, common_dir)).get(branch, {})
+    bcfg = (cfg if cfg is not None else _branch_config(repo_path, common_dir, git_dir)).get(branch, {})
     return bcfg.get(_UNTRUSTED_KEY.lower(), "").strip().lower() in ("true", "yes", "on", "1")
 
 
@@ -475,14 +485,17 @@ def _untrusted_branch(
     *,
     cfg: dict[str, dict[str, str]] | None = None,
     common_dir: str = "",
+    git_dir: str = "",
 ) -> bool:
     """True when `branch` is a review branch, flagged, checked out in an untrusted worktree, its git tracking config
     points outside origin/refs/heads, or it tracks a local branch (`git branch --track`) that is itself untrusted."""
+    if not branch:
+        return True
     if not common_dir:
-        _, common_dir, _ = _git_head_fast(repo_path)
+        _, common_dir, git_dir, _ = _git_head_fast(repo_path)
     if cfg is None:
-        cfg = _branch_config(repo_path, common_dir)
-    if not branch or _marked_untrusted(repo_path, branch, cfg, common_dir):
+        cfg = _branch_config(repo_path, common_dir, git_dir)
+    if _marked_untrusted(repo_path, branch, cfg, common_dir, git_dir):
         return True
     bcfg = cfg.get(branch, {})
     remote = bcfg.get("remote", "")
@@ -498,8 +511,8 @@ def _untrusted_branch(
         return True
     up, seen = merge_ref.removeprefix("refs/heads/"), _seen | {branch}
     if remote == "origin":  # origin/<up>: only its local twin's own verdict, never where that copy tracks
-        return up != branch and _marked_untrusted(repo_path, up, cfg, common_dir)
-    return up not in seen and _untrusted_branch(repo_path, up, seen, cfg=cfg, common_dir=common_dir)
+        return up != branch and _marked_untrusted(repo_path, up, cfg, common_dir, git_dir)
+    return up not in seen and _untrusted_branch(repo_path, up, seen, cfg=cfg, common_dir=common_dir, git_dir=git_dir)
 
 
 def _is_foreign_base(main: str, base: str | None) -> bool:
@@ -524,10 +537,10 @@ def _is_foreign_base(main: str, base: str | None) -> bool:
 
 def _untrusted_git_worktree(path: str) -> bool:
     """True when the live git checkout at `path` is detached, a review branch, or tracks a non-origin/PR ref."""
-    is_git, common_dir, branch = _git_head_fast(path)
+    is_git, common_dir, git_dir, branch = _git_head_fast(path)
     if not is_git:
         return False
-    return _untrusted_branch(path, branch, common_dir=common_dir)
+    return _untrusted_branch(path, branch, common_dir=common_dir, git_dir=git_dir)
 
 
 def _matches_any_path(candidate: str, targets: list[str]) -> bool:

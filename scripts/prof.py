@@ -16,6 +16,7 @@ import argparse
 import contextlib
 import cProfile
 import json
+import math
 import os
 import pstats
 import re
@@ -48,26 +49,31 @@ def _write_private_json(path: Path, data: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     raw = (json.dumps(data, indent=2) + "\n").encode("utf-8")
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        os.write(fd, raw)
-    finally:
-        os.close(fd)
+    with os.fdopen(fd, "wb") as fh:
+        os.fchmod(fd, 0o600)
+        fh.write(raw)
 
 
-def _short_file(filename: str) -> str:
+def _repo_rel(filename: str) -> tuple[str, bool]:
     try:
-        rel = Path(filename).resolve().relative_to(REPO_ROOT)
-        return str(rel)
+        return str(Path(filename).resolve().relative_to(REPO_ROOT)), True
     except (OSError, ValueError):
-        return filename
+        return filename, False
 
 
-def _is_repo_file(filename: str) -> bool:
-    try:
-        Path(filename).resolve().relative_to(REPO_ROOT)
-        return True
-    except (OSError, ValueError):
-        return False
+def _top_functions(rows: list[dict[str, Any]], limit: int = 200) -> list[dict[str, Any]]:
+    """Retain the deduplicated union of top `limit` by self_s and top `limit` by cum_s."""
+    by_self = sorted(rows, key=lambda r: (-float(r["self_s"]), -float(r["cum_s"])))
+    by_cum = sorted(rows, key=lambda r: (-float(r["cum_s"]), -float(r["self_s"])))
+    seen: set[int] = set()
+    kept: list[dict[str, Any]] = []
+    for r in (*by_self[:limit], *by_cum[:limit]):
+        rid = id(r)
+        if rid not in seen:
+            seen.add(rid)
+            kept.append(r)
+    kept.sort(key=lambda r: (-float(r["self_s"]), -float(r["cum_s"])))
+    return kept
 
 
 def _resolve_script(target: str) -> Path:
@@ -97,19 +103,20 @@ def _extract_cprofile(
     for (filename, lineno, funcname), (cc, nc, tt, ct, _callers) in stats.stats.items():  # type: ignore[attr-defined]
         total_cpu += tt
         total_calls += nc
-        if ours_only and not _is_repo_file(filename):
+        short, ours = _repo_rel(filename)
+        if ours_only and not ours:
             continue
         rows.append(
             {
-                "func": f"{_short_file(filename)}:{lineno}:{funcname}",
-                "file": _short_file(filename),
+                "func": f"{short}:{lineno}:{funcname}",
+                "file": short,
                 "line": lineno,
                 "name": funcname,
                 "calls": nc,
                 "prim_calls": cc,
                 "self_s": round(tt, 6),
                 "cum_s": round(ct, 6),
-                "ours": _is_repo_file(filename),
+                "ours": ours,
             }
         )
     rows.sort(key=lambda r: (-r["self_s"], -r["cum_s"]))
@@ -122,21 +129,47 @@ def _extract_allocs(
     out: list[dict[str, Any]] = []
     for stat in snapshot.statistics("lineno"):
         frame = stat.traceback[0]
-        if ours_only and not _is_repo_file(frame.filename):
+        short, ours = _repo_rel(frame.filename)
+        if ours_only and not ours:
             continue
         out.append(
             {
-                "site": f"{_short_file(frame.filename)}:{frame.lineno}",
-                "file": _short_file(frame.filename),
+                "site": f"{short}:{frame.lineno}",
+                "file": short,
                 "line": frame.lineno,
                 "bytes": stat.size,
                 "count": stat.count,
-                "ours": _is_repo_file(frame.filename),
+                "ours": ours,
             }
         )
         if len(out) >= limit:
             break
     return out
+
+
+def _speedscope_doc(
+    name: str,
+    unit: str,
+    frames: list[dict[str, Any]],
+    samples: list[list[int]],
+    weights: list[Any],
+    end_value: Any,
+) -> dict[str, Any]:
+    return {
+        "$schema": "https://www.speedscope.app/file-format-schema.json",
+        "shared": {"frames": frames},
+        "profiles": [
+            {
+                "type": "sampled",
+                "name": name,
+                "unit": unit,
+                "startValue": 0,
+                "endValue": end_value,
+                "samples": samples,
+                "weights": weights,
+            }
+        ],
+    }
 
 
 def _speedscope_from_rows(
@@ -160,21 +193,7 @@ def _speedscope_from_rows(
         )
         samples.append([idx])
         weights.append(round(w, 6))
-    return {
-        "$schema": "https://www.speedscope.app/file-format-schema.json",
-        "shared": {"frames": frames},
-        "profiles": [
-            {
-                "type": "sampled",
-                "name": name,
-                "unit": unit,
-                "startValue": 0,
-                "endValue": round(sum(weights), 6),
-                "samples": samples,
-                "weights": weights,
-            }
-        ],
-    }
+    return _speedscope_doc(name, unit, frames, samples, weights, round(sum(weights), 6))
 
 
 def _exec_profiled(args: argparse.Namespace) -> int:
@@ -197,7 +216,16 @@ def _exec_profiled(args: argparse.Namespace) -> int:
         runpy.run_path(str(script_path), run_name="__main__")
     except SystemExit as exc:
         code = exc.code
-        exit_code = code if isinstance(code, int) else (0 if code is None else 1)
+        if isinstance(code, int):
+            exit_code = code
+        elif code is None:
+            exit_code = 0
+        else:
+            print(code, file=sys.stderr)
+            exit_code = 1
+    except BaseException:
+        exit_code = 1
+        raise
     finally:
         profiler.disable()
         wall_s = round(time.monotonic() - t0, 6)
@@ -208,23 +236,22 @@ def _exec_profiled(args: argparse.Namespace) -> int:
             snap = tracemalloc.take_snapshot()
             tracemalloc.stop()
             allocs = _extract_allocs(snap, ours_only=args.ours)
-
-    rows, cpu_s, total_calls = _extract_cprofile(profiler, ours_only=args.ours)
-    payload = {
-        "kind": "py",
-        "ts": round(time.time(), 3),
-        "v": diag.version(),
-        "target": _short_file(str(script_path)),
-        "exit_code": exit_code,
-        "wall_s": wall_s,
-        "cpu_s": cpu_s,
-        "total_calls": total_calls,
-        "mem_current_b": current_b,
-        "mem_peak_b": peak_b,
-        "functions": rows[:200],
-        "allocs": allocs,
-    }
-    _write_private_json(out_file, payload)
+        rows, cpu_s, total_calls = _extract_cprofile(profiler, ours_only=args.ours)
+        payload = {
+            "kind": "py",
+            "ts": round(time.time(), 3),
+            "v": diag.version(),
+            "target": _repo_rel(str(script_path))[0],
+            "exit_code": exit_code,
+            "wall_s": wall_s,
+            "cpu_s": cpu_s,
+            "total_calls": total_calls,
+            "mem_current_b": current_b,
+            "mem_peak_b": peak_b,
+            "functions": _top_functions(rows),
+            "allocs": allocs,
+        }
+        _write_private_json(out_file, payload)
     return exit_code
 
 
@@ -252,7 +279,11 @@ def _cmd_py(args: argparse.Namespace) -> int:
     cmd.extend(["--", str(script), *args.script_args])
 
     try:
-        proc = subprocess.run(cmd, check=False)
+        proc = subprocess.run(
+            cmd,
+            check=False,
+            stdout=sys.stderr if args.json else None,
+        )
         if not tmp_result.exists() or tmp_result.stat().st_size == 0:
             raise SystemExit(
                 f"prof.py: target exited ({proc.returncode}) without writing profile"
@@ -361,7 +392,8 @@ def parse_sample_output(text: str) -> dict[str, Any]:
             cum_counts[sym] = cum_counts.get(sym, 0) + count
         path_syms = [s for _, s in stack if not s.startswith("Thread_")]
         if path_syms:
-            collapsed[";".join(path_syms)] = count
+            key = ";".join(path_syms)
+            collapsed[key] = collapsed.get(key, 0) + count
 
     leaf_stacks, self_counts = _collapse_sample_leaves(collapsed)
     all_syms = set(self_counts) | set(cum_counts)
@@ -377,10 +409,9 @@ def parse_sample_output(text: str) -> dict[str, Any]:
         }
         for s in all_syms
     ]
-    functions.sort(key=lambda r: (-float(r["self_s"]), -float(r["cum_s"])))
     return {
         "total_samples": total_samples or sum(self_counts.values()),
-        "functions": functions[:200],
+        "functions": _top_functions(functions),
         "collapsed": leaf_stacks,
     }
 
@@ -408,21 +439,7 @@ def _speedscope_from_collapsed(name: str, collapsed: dict[str, int]) -> dict[str
             idxs.append(frame_idx[sym])
         samples.append(idxs)
         weights.append(weight)
-    return {
-        "$schema": "https://www.speedscope.app/file-format-schema.json",
-        "shared": {"frames": frames},
-        "profiles": [
-            {
-                "type": "sampled",
-                "name": name,
-                "unit": "none",
-                "startValue": 0,
-                "endValue": sum(weights),
-                "samples": samples,
-                "weights": weights,
-            }
-        ],
-    }
+    return _speedscope_doc(name, "none", frames, samples, weights, sum(weights))
 
 
 def parse_heap_output(text: str, limit: int = 25) -> list[dict[str, Any]]:
@@ -463,6 +480,8 @@ def _cmd_app(args: argparse.Namespace) -> int:
         ["sample", str(pid), str(args.secs), "-mayDie"],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=False,
     )
     if proc.returncode != 0:
@@ -482,7 +501,12 @@ def _cmd_app(args: argparse.Namespace) -> int:
     heap_rows: list[dict[str, Any]] = []
     if args.heap:
         hp = subprocess.run(
-            ["heap", "-s", str(pid)], capture_output=True, text=True, check=False
+            ["heap", "-s", str(pid)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
         )
         if hp.returncode == 0:
             heap_rows = parse_heap_output(hp.stdout)
@@ -564,6 +588,9 @@ def build_trace(
             not isinstance(secs, int | float)
             or isinstance(secs, bool)
             or not isinstance(ts, int | float)
+            or isinstance(ts, bool)
+            or not math.isfinite(secs)
+            or not math.isfinite(ts)
         ):
             continue
         label = str(e.get("kind", "span")) + "".join(
@@ -664,29 +691,27 @@ def _diff_func_key(entry: dict[str, Any]) -> str:
     return str(entry.get("func", "unknown"))
 
 
+def _sum_entries(
+    items: list[dict[str, Any]], key_fn: Any, field: str
+) -> dict[str, float]:
+    totals: dict[str, float] = {}
+    for item in items:
+        k = key_fn(item)
+        totals[k] = totals.get(k, 0.0) + float(item.get(field, 0.0))
+    return totals
+
+
 def diff_profiles(
     before: dict[str, Any], after: dict[str, Any], *, by: str = "self"
 ) -> dict[str, Any]:
     if by == "alloc":
-        b_map: dict[str, float] = {}
-        for a in before.get("allocs", []):
-            k = str(a["site"])
-            b_map[k] = b_map.get(k, 0.0) + float(a.get("bytes", 0))
-        a_map: dict[str, float] = {}
-        for a in after.get("allocs", []):
-            k = str(a["site"])
-            a_map[k] = a_map.get(k, 0.0) + float(a.get("bytes", 0))
+        b_map = _sum_entries(before.get("allocs", []), lambda a: str(a["site"]), "bytes")
+        a_map = _sum_entries(after.get("allocs", []), lambda a: str(a["site"]), "bytes")
         unit = "bytes"
     else:
         field = "cum_s" if by == "cum" else "self_s"
-        b_map = {}
-        for f in before.get("functions", []):
-            k = _diff_func_key(f)
-            b_map[k] = b_map.get(k, 0.0) + float(f.get(field, 0.0))
-        a_map = {}
-        for f in after.get("functions", []):
-            k = _diff_func_key(f)
-            a_map[k] = a_map.get(k, 0.0) + float(f.get(field, 0.0))
+        b_map = _sum_entries(before.get("functions", []), _diff_func_key, field)
+        a_map = _sum_entries(after.get("functions", []), _diff_func_key, field)
         unit = "samples" if before.get("kind") == "app" else "s"
 
     rows: list[dict[str, Any]] = []
@@ -748,23 +773,26 @@ def _cmd_diff(args: argparse.Namespace) -> int:
 
 def _cmd_list(args: argparse.Namespace) -> int:
     pdir = profiles_dir()
-    files = sorted(
-        pdir.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True
-    )
+    found: list[tuple[float, int, Path]] = []
+    for p in pdir.glob("*.json"):
+        with contextlib.suppress(OSError):
+            st = p.stat()
+            found.append((st.st_mtime, st.st_size, p))
+    found.sort(key=lambda item: item[0], reverse=True)
     items: list[dict[str, Any]] = []
-    for f in files[: args.limit]:
-        st = f.stat()
+    for _mtime, size, f in found[: args.limit]:
         meta: dict[str, Any] = {
             "path": str(f),
             "name": f.name,
-            "size_kb": round(st.st_size / 1024, 1),
+            "size_kb": round(size / 1024, 1),
         }
         if f.name.endswith(".prof.json"):
             with contextlib.suppress(OSError, ValueError):
                 d = json.loads(f.read_text(encoding="utf-8"))
-                meta["kind"] = d.get("kind")
-                meta["target"] = d.get("target")
-                meta["wall_s"] = d.get("wall_s")
+                if isinstance(d, dict):
+                    meta["kind"] = d.get("kind")
+                    meta["target"] = d.get("target")
+                    meta["wall_s"] = d.get("wall_s")
         items.append(meta)
     if args.json:
         print(json.dumps(items, indent=2))

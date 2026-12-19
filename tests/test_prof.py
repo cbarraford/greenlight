@@ -186,6 +186,105 @@ class TestProf(unittest.TestCase):
         p2.write_text(json.dumps(after), encoding="utf-8")
         self.assertEqual(prof.main(["diff", str(p1), str(p2), "--by", "cum"]), 0)
 
+    def test_parse_sample_output_accumulates_across_threads(self) -> None:
+        multi = """\
+Call graph:
+    60 Thread_1001   DispatchQueue_1
+    + 60 start  (in dyld) + 10  [0x1000]
+    +   60 worker  (in Greenlight) + 20  [0x2000]
+    +   ! 40 leaf  (in Greenlight) + 4  [0x3000]
+    40 Thread_1002   DispatchQueue_2
+    + 40 start  (in dyld) + 10  [0x1000]
+    +   40 worker  (in Greenlight) + 20  [0x2000]
+    +   ! 30 leaf  (in Greenlight) + 8  [0x3004]
+Total number in stack:
+"""
+        parsed = prof.parse_sample_output(multi)
+        self.assertEqual(parsed["total_samples"], 100)
+        by_name = {f["func"]: f for f in parsed["functions"]}
+        self.assertEqual(by_name["leaf  (in Greenlight)"]["self_s"], 70.0)
+        self.assertEqual(by_name["worker  (in Greenlight)"]["self_s"], 30.0)
+        self.assertEqual(by_name["worker  (in Greenlight)"]["cum_s"], 100.0)
+
+    def test_top_functions_preserves_high_cum_callers(self) -> None:
+        rows = [
+            {"func": f"f{i}", "self_s": 0.01 * (i + 1), "cum_s": 0.01 * (i + 1)}
+            for i in range(250)
+        ]
+        rows.append({"func": "orchestrator", "self_s": 0.0, "cum_s": 50.0})
+        kept = prof._top_functions(rows, limit=200)
+        self.assertTrue(any(r["func"] == "orchestrator" for r in kept))
+
+    def test_write_private_json_tightens_existing_permissions(self) -> None:
+        p = Path(self.td.name) / "loose.prof.json"
+        p.write_text("{}", encoding="utf-8")
+        os.chmod(p, 0o644)
+        prof._write_private_json(p, {"ok": True})
+        self.assertEqual(stat.S_IMODE(p.stat().st_mode), 0o600)
+        self.assertEqual(json.loads(p.read_text(encoding="utf-8")), {"ok": True})
+
+    def test_py_json_isolates_child_stdout_and_preserves_profile_on_error(self) -> None:
+        import subprocess
+
+        noisy = Path(self.td.name) / "noisy.py"
+        noisy.write_text("print('noisy stdout line')\n", encoding="utf-8")
+        out_noisy = Path(self.td.name) / "noisy.prof.json"
+        env = {**os.environ, "GREENLIGHT_HOME": self.td.name}
+        proc = subprocess.run(
+            [sys.executable, str(REPO_ROOT / "scripts/prof.py"), "py", "--json", "--out", str(out_noisy), str(noisy)],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        parsed = json.loads(proc.stdout)
+        self.assertEqual(parsed["kind"], "py")
+        self.assertIn("noisy stdout line", proc.stderr)
+
+        msg_exit = Path(self.td.name) / "msg_exit.py"
+        msg_exit.write_text("import sys\nsys.exit('custom boom')\n", encoding="utf-8")
+        out_msg = Path(self.td.name) / "msg.prof.json"
+        proc2 = subprocess.run(
+            [sys.executable, str(REPO_ROOT / "scripts/prof.py"), "py", "--out", str(out_msg), str(msg_exit)],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+        self.assertEqual(proc2.returncode, 1)
+        self.assertIn("custom boom", proc2.stderr)
+        self.assertTrue(out_msg.exists())
+
+        boom = Path(self.td.name) / "boom.py"
+        boom.write_text("raise RuntimeError('kaboom')\n", encoding="utf-8")
+        out_boom = Path(self.td.name) / "boom.prof.json"
+        proc3 = subprocess.run(
+            [sys.executable, str(REPO_ROOT / "scripts/prof.py"), "py", "--out", str(out_boom), str(boom)],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+        self.assertEqual(proc3.returncode, 1)
+        self.assertTrue(out_boom.exists())
+        self.assertEqual(json.loads(out_boom.read_text(encoding="utf-8"))["exit_code"], 1)
+
+    def test_build_trace_rejects_bool_ts_and_nonfinite_and_list_handles_corrupt(self) -> None:
+        events = [
+            {"ts": True, "secs": 0.5, "kind": "cmd"},
+            {"ts": 1000.0, "secs": float("nan"), "kind": "cmd"},
+            {"ts": float("inf"), "secs": 0.5, "kind": "cmd"},
+            {"ts": 1000.0, "secs": 0.25, "kind": "cmd", "tool": "git"},
+        ]
+        tr, _ = prof.build_trace(events)
+        self.assertEqual(len(tr), 1)
+
+        pdir = prof.profiles_dir()
+        (pdir / "broken.json").symlink_to(pdir / "does-not-exist.json")
+        (pdir / "bad.prof.json").write_text("[1, 2, 3]\n", encoding="utf-8")
+        self.assertEqual(prof.main(["list", "--json"]), 0)
+
 
 if __name__ == "__main__":
     unittest.main()
