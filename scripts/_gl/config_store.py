@@ -158,7 +158,7 @@ def shared_config() -> dict[str, Any]:
 
 
 def active_config() -> dict[str, Any]:
-    """Return the live CONFIG dict, honoring test monkeypatches on `greenlight.CONFIG` or `harness.CONFIG`."""
+    """Return the active CONFIG dict, honoring runtime overrides on `greenlight.CONFIG` or `harness.CONFIG`."""
     import sys  # noqa: PLC0415
 
     for mod_name in ("greenlight", "harness"):

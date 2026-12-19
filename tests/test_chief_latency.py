@@ -312,6 +312,9 @@ def test_file_waiter_wakes_promptly_on_append(tmp_path):
     with open(log, "rb") as fh:
         waiter = fast_entry.FileWaiter(fh)
         try:
+            if sys.platform == "darwin":
+                assert waiter._kq is not None
+
             def writer():
                 time.sleep(0.02)
                 with open(log, "ab") as w:
@@ -321,12 +324,17 @@ def test_file_waiter_wakes_promptly_on_append(tmp_path):
             t = threading.Thread(target=writer)
             t.start()
             t0 = time.monotonic()
-            waiter.wait(1.0)
+            timeout = 1.0 if waiter._kq is not None else 0.05
+            waiter.wait(timeout)
             elapsed = time.monotonic() - t0
             t.join()
-            # With kqueue on macOS this wakes in ~20-30ms instead of waiting out the 1.0s timeout.
-            if sys.platform == "darwin":
+            if waiter._kq is not None:
+                # kqueue wakes promptly on append instead of waiting out the 1.0s timeout.
                 assert elapsed < 0.3
+            else:
+                # Sleep fallback sleeps for the requested poll interval.
+                assert elapsed >= 0.04
+            assert fh.readline() == b'{"e":"text","delta":"hi"}\n'
         finally:
             waiter.close()
 
@@ -496,9 +504,11 @@ def test_warm_worker_lifecycle_errors_and_control(tmp_path):
             assert json.loads(cli.recv(1024).decode()) == {"ok": True}
 
         cli, srv_conn = socket.socketpair()
-        with cli, srv_conn:
+        with cli:
             cli.sendall(b"not-json\n")
-            warm_pool._handle_conn(srv_conn, worker)
+            with srv_conn:
+                warm_pool._handle_conn(srv_conn, worker)
+            assert cli.recv(1024) == b""
 
         # Mid-turn control socket: busy turn + reset abort
         ctrl_dir = tmp_path / "ctrl"
@@ -549,6 +559,7 @@ def test_warm_pool_serve_forever_and_lock(tmp_path, monkeypatch):
     chat_dir = str(tmp_path / "serve")
     os.makedirs(chat_dir, exist_ok=True)
     monkeypatch.setattr(warm_pool, "IDLE_TIMEOUT", 0.5)
+    # signal.signal only works on the main thread.
     monkeypatch.setattr(warm_pool.signal, "signal", lambda *a, **k: None)
 
     t = threading.Thread(target=warm_pool.serve_forever, args=(chat_dir,))

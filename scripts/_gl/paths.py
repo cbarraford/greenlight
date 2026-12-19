@@ -20,7 +20,7 @@ def home() -> Path:
 def state_path(*parts: str | os.PathLike[str]) -> Path:
     """Return a path inside the active Greenlight state directory.
 
-    Honors explicit monkeypatches to `greenlight.STATE` (when it diverges from the
+    Honors runtime overrides to `greenlight.STATE` (when it diverges from the
     initial import-time value) while still tracking dynamic `$GREENLIGHT_HOME` changes.
     """
     import sys  # noqa: PLC0415

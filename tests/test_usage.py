@@ -527,7 +527,7 @@ def test_google_summary_with_several_groups():
 
 
 def _routing_reads(entries):
-    """usage.json where harness_limits reads it (greenlight.STATE now: another test file may have moved it after usage imported it)."""
+    """usage.json where harness_limits reads it (_gl.paths.state_path, which honors greenlight.STATE monkeypatches)."""
     from _gl import paths as _gl_paths
     (_gl_paths.state_path("usage.json")).write_text(json.dumps({"p": entries}))
 
