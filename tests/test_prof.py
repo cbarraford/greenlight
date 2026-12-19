@@ -376,16 +376,39 @@ Total number in stack:
         self.assertNotIn("_exec", help_proc.stdout)
         self.assertNotIn("==SUPPRESS==", help_proc.stdout)
 
-        # 2. diff on missing, non-JSON, or binary non-UTF-8 file prints one-line error, no traceback
+        # 2. diff on missing, non-JSON, binary, or malformed schema prints one-line error, no traceback
         missing = Path(self.td.name) / "nope.prof.json"
         bad_json = Path(self.td.name) / "bad.prof.json"
         bad_json.write_text("not json{{{", encoding="utf-8")
         bin_file = Path(self.td.name) / "bin.pstats"
         bin_file.write_bytes(b"\x80\x81\xff\xfe\x00not-utf8")
+        valid_prof = Path(self.td.name) / "valid.prof.json"
+        valid_prof.write_text(json.dumps({"functions": [], "allocs": []}), encoding="utf-8")
+        non_list_funcs = Path(self.td.name) / "non-list-funcs.prof.json"
+        non_list_funcs.write_text(json.dumps({"functions": "not-a-list"}), encoding="utf-8")
+        non_obj_funcs = Path(self.td.name) / "non-obj-funcs.prof.json"
+        non_obj_funcs.write_text(json.dumps({"functions": ["bad"]}), encoding="utf-8")
+        non_list_allocs = Path(self.td.name) / "non-list-allocs.prof.json"
+        non_list_allocs.write_text(json.dumps({"allocs": {"bad": 1}}), encoding="utf-8")
+        bad_wall = Path(self.td.name) / "bad-wall.prof.json"
+        bad_wall.write_text(json.dumps({"wall_s": "fast", "functions": []}), encoding="utf-8")
+        huge_wall = Path(self.td.name) / "huge-wall.prof.json"
+        huge_wall.write_text('{"wall_s": ' + ("9" * 400) + ', "functions": []}', encoding="utf-8")
+        bad_self = Path(self.td.name) / "bad-self.prof.json"
+        bad_self.write_text(json.dumps({"functions": [{"func": "f", "self_s": "fast"}]}), encoding="utf-8")
+        bad_bytes = Path(self.td.name) / "bad-bytes.prof.json"
+        bad_bytes.write_text(json.dumps({"allocs": [{"site": "x", "bytes": None}]}), encoding="utf-8")
         for pair in (
             [str(missing), str(bad_json)],
             [str(bad_json), str(bad_json)],
             [str(bin_file), str(bad_json)],
+            [str(non_list_funcs), str(valid_prof)],
+            [str(valid_prof), str(non_obj_funcs)],
+            [str(non_list_allocs), str(valid_prof), "--by", "alloc"],
+            [str(bad_wall), str(valid_prof)],
+            [str(huge_wall), str(valid_prof)],
+            [str(bad_self), str(valid_prof)],
+            [str(bad_bytes), str(valid_prof), "--by", "alloc"],
         ):
             dp = subprocess.run(
                 [sys.executable, str(REPO_ROOT / "scripts/prof.py"), "diff", *pair],
@@ -394,9 +417,9 @@ Total number in stack:
                 env=env,
                 check=False,
             )
-            self.assertEqual(dp.returncode, 1)
-            self.assertNotIn("Traceback", dp.stderr)
-            self.assertIn("prof.py diff:", dp.stderr)
+            self.assertEqual(dp.returncode, 1, pair)
+            self.assertNotIn("Traceback", dp.stderr, pair)
+            self.assertIn("prof.py diff:", dp.stderr, pair)
 
         # 3. _pid_process_name resolves real PID via ps, and app --pid labels actual process
         self.assertTrue(prof._pid_process_name(os.getpid()))

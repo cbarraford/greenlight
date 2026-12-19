@@ -81,8 +81,10 @@ if [ -z "$tc" ]; then
   tc=/Library/Developer/CommandLineTools; SDKROOT=$(./sdk.sh); export SDKROOT
 fi
 # Production builds compile ONLY Sources/*.swift without -DGREENLIGHT_TESTS so Tests/*.swift never ships in Greenlight.app.
-# -g emits debug symbols with zero runtime cost so `sample`, `xctrace`, and `scripts/prof.py app` get full Swift frames.
-DEVELOPER_DIR="$tc" swiftc -g "$([ -n "$dev" ] && echo -Onone || echo -O)" Sources/*.swift -o "$bin"
+# Dev builds (GREENLIGHT_DEV) add -g (and get-task-allow below) so `sample`, `xctrace`, and `scripts/prof.py app` get full Swift frames without shipping local paths or larger binaries in release builds.
+swift_args=(-O)
+[ -n "$dev" ] && swift_args=(-g -Onone)
+DEVELOPER_DIR="$tc" swiftc "${swift_args[@]}" Sources/*.swift -o "$bin"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$app/Contents/Helpers"
 mv "$bin" "$app/Contents/MacOS/$name"
 if [ -f Tools/gl-sim.swift ]; then

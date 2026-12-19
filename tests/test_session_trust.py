@@ -1366,3 +1366,37 @@ class SessionTrustTests(unittest.TestCase):
                 home_cfg.write_text(good_global + '[branch "cfg-cache"]\n\tpushRemote = fork\n', encoding="utf-8")
                 self.assertTrue(worktree_trust.is_untrusted_checkout(str(wt)))
                 self.assertEqual(worktree_trust.trust_args("codex", str(wt), bypass=True), [])
+
+        with self.subTest("non-utf8-branch-description-and-keys"):
+            fork_wt = self.tmp / "widgets.latin1-fork"
+            _git(self.repo, "worktree", "add", "-q", "-b", "latin1-fork", str(fork_wt), "origin/main")
+            _git(self.repo, "config", "branch.latin1-fork.pushRemote", "fork")
+            with open(repo_cfg, "ab") as fh:
+                fh.write(
+                    b'\n[branch "other"]\n\tdescription = caf\xe9 menu\n'
+                    b'[branch "caf\xe9"]\n\tpushRemote = fork\n'
+                    b'[branch "caf\xe8"]\n\tpushRemote = origin\n'
+                )
+            with mock.patch.dict(os.environ, base_env):
+                cfg = worktree_trust._branch_config(str(self.repo))
+                assert cfg is not None
+                self.assertIn("other", cfg)
+                self.assertEqual(cfg["caf\udce9"]["pushremote"], "fork")
+                self.assertEqual(cfg["caf\udce8"]["pushremote"], "origin")
+                self.assertTrue(worktree_trust._untrusted_branch(str(self.repo), "caf\udce9", cfg=cfg))
+                self.assertFalse(worktree_trust._untrusted_branch(str(self.repo), "caf\udce8", cfg=cfg))
+                self.assertFalse(worktree_trust.is_untrusted_checkout(str(wt)))
+                self.assertTrue(worktree_trust.is_untrusted_checkout(str(fork_wt)))
+                self.assertEqual(worktree_trust.trust_args("codex", str(fork_wt), bypass=True), [])
+                # End-to-end _git_head_fast HEAD decode with raw non-UTF-8 bytes (bypasses APFS filename limit)
+                _, _, wt_git_dir, _ = worktree_trust._git_head_fast(str(fork_wt))
+                head_file = Path(wt_git_dir) / "HEAD"
+                orig_head = head_file.read_bytes()
+                try:
+                    head_file.write_bytes(b"ref: refs/heads/caf\xe9\n")
+                    self.assertTrue(worktree_trust.is_untrusted_checkout(str(fork_wt)))
+                    self.assertEqual(worktree_trust.trust_args("codex", str(fork_wt), bypass=True), [])
+                    head_file.write_bytes(b"ref: refs/heads/caf\xe8\n")
+                    self.assertFalse(worktree_trust.is_untrusted_checkout(str(fork_wt)))
+                finally:
+                    head_file.write_bytes(orig_head)

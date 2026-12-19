@@ -27,7 +27,7 @@ import tempfile
 import time
 import tracemalloc
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeGuard
 
 import diag
 
@@ -741,14 +741,7 @@ def build_trace(
             continue
         secs = e.get("secs")
         ts = e.get("ts")
-        if (
-            not isinstance(secs, int | float)
-            or isinstance(secs, bool)
-            or not isinstance(ts, int | float)
-            or isinstance(ts, bool)
-            or not math.isfinite(secs)
-            or not math.isfinite(ts)
-        ):
+        if not _is_finite_number(secs) or not _is_finite_number(ts):
             continue
         label = str(e.get("kind", "span")) + "".join(
             f".{e[k]}" for k in ("tool", "name", "gate", "verb") if k in e
@@ -850,6 +843,15 @@ def _diff_func_key(entry: dict[str, Any]) -> str:
     return str(entry.get("func", "unknown"))
 
 
+def _is_finite_number(val: Any) -> TypeGuard[int | float]:
+    if isinstance(val, bool) or not isinstance(val, int | float):
+        return False
+    try:
+        return math.isfinite(float(val))
+    except OverflowError:
+        return False
+
+
 def _sum_entries(
     items: list[dict[str, Any]], key_fn: Any, field: str
 ) -> dict[str, float]:
@@ -864,8 +866,12 @@ def diff_profiles(
     before: dict[str, Any], after: dict[str, Any], *, by: str = "self"
 ) -> dict[str, Any]:
     if by == "alloc":
-        b_map = _sum_entries(before.get("allocs", []), lambda a: str(a["site"]), "bytes")
-        a_map = _sum_entries(after.get("allocs", []), lambda a: str(a["site"]), "bytes")
+        b_map = _sum_entries(
+            before.get("allocs", []), lambda a: str(a.get("site", "unknown")), "bytes"
+        )
+        a_map = _sum_entries(
+            after.get("allocs", []), lambda a: str(a.get("site", "unknown")), "bytes"
+        )
         unit = "bytes"
     else:
         field = "cum_s" if by == "cum" else "self_s"
@@ -891,19 +897,19 @@ def diff_profiles(
             }
         )
     rows.sort(key=lambda r: -abs(r["delta"]))
+    wall_before = float(before.get("wall_s", 0.0))
+    wall_after = float(after.get("wall_s", 0.0))
+    cpu_before = float(before.get("cpu_s", 0.0))
+    cpu_after = float(after.get("cpu_s", 0.0))
     return {
         "by": by,
         "unit": unit,
-        "wall_before": before.get("wall_s", 0.0),
-        "wall_after": after.get("wall_s", 0.0),
-        "wall_delta": round(
-            float(after.get("wall_s", 0.0)) - float(before.get("wall_s", 0.0)), 6
-        ),
-        "cpu_before": before.get("cpu_s", 0.0),
-        "cpu_after": after.get("cpu_s", 0.0),
-        "cpu_delta": round(
-            float(after.get("cpu_s", 0.0)) - float(before.get("cpu_s", 0.0)), 6
-        ),
+        "wall_before": wall_before,
+        "wall_after": wall_after,
+        "wall_delta": round(wall_after - wall_before, 6),
+        "cpu_before": cpu_before,
+        "cpu_after": cpu_after,
+        "cpu_delta": round(cpu_after - cpu_before, 6),
         "mem_peak_delta_b": int(after.get("mem_peak_b", 0))
         - int(before.get("mem_peak_b", 0)),
         "rows": rows,
@@ -922,6 +928,27 @@ def _load_profile(path_str: str) -> dict[str, Any]:
         raise SystemExit(f"prof.py diff: invalid JSON in {path_str}: {exc}") from None
     if not isinstance(data, dict):
         raise SystemExit(f"prof.py diff: expected JSON object in {path_str}")
+    for list_field, num_keys in (
+        ("functions", ("self_s", "cum_s")),
+        ("allocs", ("bytes",)),
+    ):
+        if list_field in data:
+            val = data[list_field]
+            if not isinstance(val, list) or any(not isinstance(x, dict) for x in val):
+                raise SystemExit(
+                    f"prof.py diff: '{list_field}' must be a list of objects in {path_str}"
+                )
+            for item in val:
+                for nk in num_keys:
+                    if nk in item and not _is_finite_number(item[nk]):
+                        raise SystemExit(
+                            f"prof.py diff: '{list_field}[].{nk}' must be a finite number in {path_str}"
+                        )
+    for num_field in ("wall_s", "cpu_s", "mem_peak_b"):
+        if num_field in data and not _is_finite_number(data[num_field]):
+            raise SystemExit(
+                f"prof.py diff: '{num_field}' must be a finite number in {path_str}"
+            )
     return data
 
 

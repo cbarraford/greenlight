@@ -52,7 +52,7 @@ Inspect the output:
 
 ### macOS Swift app (`app/Sources/*.swift`)
 
-`app/build.sh` compiles with `-g` (and adds `com.apple.security.get-task-allow` on `GREENLIGHT_DEV` builds), so `sample` and Instruments resolve full Swift symbols. On signed production builds without `get-task-allow`, run `sample` with `sudo` or use `xcrun xctrace`:
+`app/build.sh` compiles `GREENLIGHT_DEV` builds with `-g` and `com.apple.security.get-task-allow`, so `sample` and Instruments resolve full Swift symbols without shipping local source paths in release builds. On signed production builds without `get-task-allow`, run `sample` with `sudo` or use `xcrun xctrace`:
 
 ```bash
 # Sample CPU stacks of the running Greenlight app for 10 seconds

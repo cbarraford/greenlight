@@ -90,16 +90,31 @@ def test_build_sh_cleans_up_dsym_bundle(tmp_path):
     for tool in ("mktemp", "xcode-select", "xcrun", "swiftc", "codesign"):
         (fake_bin / tool).chmod(0o755)
 
-    env = {
-        **os.environ,
+    base_env = {
+        **{k: v for k, v in os.environ.items() if k != "GREENLIGHT_DEV"},
         "HOME": str(fake_home),
         "TMPDIR": str(tmp_path),
         "GREENLIGHT_SIGN": "adhoc",
         "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
     }
-    r = subprocess.run(["bash", str(ROOT / "app/build.sh")], capture_output=True, text=True, env=env)
-    assert r.returncode == 99, r.stdout + r.stderr
-    assert "-g" in flags_log.read_text().splitlines()[0].split()
+    # Release build: omits -g so local source paths (N_SO) do not ship in release binaries.
+    r_rel = subprocess.run(["bash", str(ROOT / "app/build.sh")], capture_output=True, text=True, env=base_env)
+    assert r_rel.returncode == 99, r_rel.stdout + r_rel.stderr
+    rel_flags = flags_log.read_text().splitlines()[0].split()
+    assert "-O" in rel_flags and "-g" not in rel_flags
+
+    # Dev build: passes -g -Onone and removes the sidecar $bin.dSYM bundle on exit.
+    flags_log.write_text("")
+    dsym_log.write_text("")
+    r_dev = subprocess.run(
+        ["bash", str(ROOT / "app/build.sh")],
+        capture_output=True,
+        text=True,
+        env={**base_env, "GREENLIGHT_DEV": str(ROOT)},
+    )
+    assert r_dev.returncode == 99, r_dev.stdout + r_dev.stderr
+    dev_flags = flags_log.read_text().splitlines()[0].split()
+    assert "-g" in dev_flags and "-Onone" in dev_flags
     dsym_paths = [Path(p) for p in dsym_log.read_text().splitlines() if p]
     assert dsym_paths, "stub swiftc did not create any .dSYM bundle"
     for p in dsym_paths:

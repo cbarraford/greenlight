@@ -356,7 +356,14 @@ def _git_var_paths(var: str, env_sig: tuple[str | None, ...]) -> tuple[Path, ...
     if cached is not None:
         return cached
     try:
-        p = subprocess.run([git_bin, "var", var], capture_output=True, text=True, timeout=10)
+        p = subprocess.run(
+            [git_bin, "var", var],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="surrogateescape",
+            timeout=10,
+        )
     except (OSError, subprocess.SubprocessError):
         return None
     if p.returncode != 0:
@@ -455,7 +462,7 @@ def _git_head_fast(path: str) -> tuple[bool, str, str, str]:
                 if rel:
                     common = Path(rel) if os.path.isabs(rel) else (git_dir / rel)
         with contextlib.suppress(OSError):
-            head = (git_dir / "HEAD").read_text(encoding="utf-8", errors="replace").strip()
+            head = (git_dir / "HEAD").read_text(encoding="utf-8", errors="surrogateescape").strip()
             if head and head != "ref: refs/heads/.invalid":
                 branch = head.removeprefix("ref: refs/heads/") if head.startswith("ref: refs/heads/") else ""
                 return True, str(common.resolve()), str(git_dir.resolve()), branch
@@ -486,6 +493,8 @@ def _branch_config(repo_path: str, common_dir: str = "", git_dir: str = "") -> d
             bins.argv(["git", "-C", repo_path, "config", "--null", "--get-regexp", r"^branch\."]),
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="surrogateescape",
             timeout=30,
         )
     except (OSError, subprocess.SubprocessError):
