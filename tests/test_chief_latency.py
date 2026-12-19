@@ -1021,18 +1021,21 @@ def test_warm_chat_writes_pid_and_supports_bg_and_bgstop(tmp_path):
 
 
 def test_warm_worker_stdout_dirty_and_bg_tasks_force_respawn(tmp_path):
-    """Directly exercise `_stdout_dirty()` and `_bg_tasks` in `_WarmWorker._ensure_child`."""
+    """Directly exercise `_stdout_dirty()`, `_drain_bg_turn()`, and `_bg_tasks` in `_WarmWorker`."""
     import socket
 
+    bg_marker = tmp_path / "bg_open_marker"
     fake = tmp_path / "fake-claude-dirty"
     fake.write_text(
         f"#!{sys.executable}\n"
-        "import json, os, sys, threading, time\n"
+        "import json, os, subprocess, sys, threading, time\n"
+        "bg_proc = None\n"
         "for line in sys.stdin:\n"
         "    msg = json.loads(line)\n"
         "    text = msg['message']['content']\n"
         "    print(json.dumps({'type': 'system', 'subtype': 'init', 'session_id': 's-d'}), flush=True)\n"
         "    if text == 'bg_open':\n"
+        f"        bg_proc = subprocess.Popen([sys.executable, '-c', 'import sys, time; time.sleep(0.2); open(sys.argv[1], \"w\").write(\"done\")', {str(bg_marker)!r}])\n"
         "        print(json.dumps({'type': 'system', 'subtype': 'task_started', 'task_id': 't-open', 'is_backgrounded': True}), flush=True)\n"
         "        print(json.dumps({'type': 'result', 'result': f'bg:{os.getpid()}', 'is_error': False, 'session_id': 's-d'}), flush=True)\n"
         "    elif text == 'emit_late':\n"
@@ -1040,6 +1043,10 @@ def test_warm_worker_stdout_dirty_and_bg_tasks_force_respawn(tmp_path):
         "        threading.Timer(0.05, lambda: print(json.dumps({'type': 'result', 'result': 'LATE'}), flush=True)).start()\n"
         "    else:\n"
         "        print(json.dumps({'type': 'result', 'result': f'{text}:{os.getpid()}', 'is_error': False, 'session_id': 's-d'}), flush=True)\n"
+        "if bg_proc is not None:\n"
+        "    bg_proc.wait(timeout=5)\n"
+        "    print(json.dumps({'type': 'system', 'subtype': 'task_notification', 'task_id': 't-open', 'status': 'completed'}), flush=True)\n"
+        "    print(json.dumps({'type': 'result', 'result': 'POST_BG_LEAK', 'is_error': False, 'session_id': 's-d'}), flush=True)\n"
     )
     fake.chmod(0o700)
     chat_dir = str(tmp_path / "chat")
@@ -1048,7 +1055,7 @@ def test_warm_worker_stdout_dirty_and_bg_tasks_force_respawn(tmp_path):
     key = warm_pool.warm_key("claude", wcmd, {})
     worker = warm_pool._WarmWorker(chat_dir)
 
-    def run_turn(text: str, sid: str | None) -> str:
+    def run_turn(text: str, sid: str | None) -> list[dict]:
         _, payload = warm_pool.format_warm_cmd("claude", [str(fake), "-p", "--output-format", "stream-json"], text)
         s_srv, s_cli = socket.socketpair()
         req = {"op": "turn", "engine": "claude", "key": key, "sid": sid, "cmd": wcmd, "env": {}, "cwd": chat_dir, "payload": payload}
@@ -1061,29 +1068,225 @@ def test_warm_worker_stdout_dirty_and_bg_tasks_force_respawn(tmp_path):
         finally:
             s_srv.close()
             s_cli.close()
-        lines = [json.loads(x) for x in data.decode("utf-8").splitlines() if x.strip()]
-        return next(x["result"] for x in lines if x.get("type") == "result")
+        return [json.loads(x) for x in data.decode("utf-8").splitlines() if x.strip()]
+
+    def turn_result(text: str, sid: str | None) -> str:
+        lines = run_turn(text, sid)
+        results = [x["result"] for x in lines if x.get("type") == "result"]
+        assert len(results) == 1, f"expected 1 result line, got {results}"
+        return results[0]
 
     try:
         # 1) Unread bytes sitting on proc.stdout right before _ensure_child trigger _stdout_dirty() -> respawn.
-        r1 = run_turn("emit_late", None)
+        r1 = turn_result("emit_late", None)
         pid1 = r1.split(":")[1]
         time.sleep(0.2)
         assert worker._stdout_dirty() is True
-        r2 = run_turn("clean", "s-d")
+        r2 = turn_result("clean", "s-d")
         pid2 = r2.split(":")[1]
         assert r2.startswith("clean:") and pid2 != pid1
 
-        # 2) Unfinished task_started in _bg_tasks forces respawn even with quiet stdout.
-        r3 = run_turn("bg_open", "s-d")
-        assert r3.split(":")[1] == pid2
-        assert "t-open" in worker._bg_tasks
-        assert worker._stdout_dirty() is False
-        r4 = run_turn("after_bg", "s-d")
+        # 2) Active task_started drains the child to exit so the bg job finishes without leaking output.
+        r3 = turn_result("bg_open", "s-d")
+        assert r3 == f"bg:{pid2}"
+        assert bg_marker.read_text() == "done"
+        assert worker.proc is None and not worker._bg_tasks
+
+        # 3) Next turn spawns a fresh child cleanly aligned.
+        r4 = turn_result("after_bg", "s-d")
         pid4 = r4.split(":")[1]
         assert r4.startswith("after_bg:") and pid4 != pid2
+
+        # 4) Defense-in-depth: residual _bg_tasks forces respawn in _ensure_child even with quiet stdout.
+        worker._bg_tasks.add("t-stale")
+        assert worker._stdout_dirty() is False
+        r5 = turn_result("after_stale", "s-d")
+        pid5 = r5.split(":")[1]
+        assert r5.startswith("after_stale:") and pid5 != pid4
     finally:
         worker.kill_child()
+
+
+def test_warm_chat_drains_auto_backgrounded_task_to_completion(tmp_path):
+    """Warm turns with an active background task must let it finish (like cold) without shifting later replies."""
+    marker = tmp_path / "bg-marker"
+    out_file = tmp_path / "bg-out.txt"
+    fake = tmp_path / "fake-claude-autobg"
+    fake.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, subprocess, sys\n"
+        "if '--help' in sys.argv:\n"
+        "    print('  --input-format <fmt>  --output-format <fmt>  --system-prompt-snapshot <on|off>')\n"
+        "    sys.exit(0)\n"
+        "bg_proc = None\n"
+        "sid = 's-autobg'\n"
+        "for line in sys.stdin:\n"
+        "    msg = json.loads(line)\n"
+        "    raw = msg['message']['content']\n"
+        "    print(json.dumps({'type': 'system', 'subtype': 'init', 'session_id': sid}), flush=True)\n"
+        "    if 'RUN_BG' in raw:\n"
+        "        code = 'import sys, time; time.sleep(0.35); open(sys.argv[1], \"w\").write(\"done\"); open(sys.argv[2], \"w\").write(\"RESULT-CODE 7319\")'\n"
+        f"        bg_proc = subprocess.Popen([sys.executable, '-c', code, {str(marker)!r}, {str(out_file)!r}])\n"
+        "        print(json.dumps({'type': 'system', 'subtype': 'background_tasks_changed', 'tasks': [{'task_id': 'bgt1'}]}), flush=True)\n"
+        "        print(json.dumps({'type': 'system', 'subtype': 'task_started', 'task_id': 'bgt1', 'is_backgrounded': True}), flush=True)\n"
+        "        print(json.dumps({'type': 'result', 'result': f'RUNNING:{os.getpid()}', 'is_error': False, 'session_id': sid}), flush=True)\n"
+        "    elif 'CHECK_OUT' in raw:\n"
+        f"        val = open({str(out_file)!r}).read().strip() if os.path.exists({str(out_file)!r}) else 'MISSING'\n"
+        "        print(json.dumps({'type': 'result', 'result': f'{val}:{os.getpid()}', 'is_error': False, 'session_id': sid}), flush=True)\n"
+        "    else:\n"
+        "        tag = raw.strip().splitlines()[-1].split()[-1].strip()\n"
+        "        print(json.dumps({'type': 'result', 'result': f'{tag}:{os.getpid()}', 'is_error': False, 'session_id': sid}), flush=True)\n"
+        "if bg_proc is not None:\n"
+        "    bg_proc.wait(timeout=10)\n"
+        "    print(json.dumps({'type': 'system', 'subtype': 'task_notification', 'task_id': 'bgt1', 'status': 'completed'}), flush=True)\n"
+        "    print(json.dumps({'type': 'result', 'result': 'LATE_BG_TURN', 'is_error': False, 'session_id': sid}), flush=True)\n"
+    )
+    fake.chmod(0o700)
+    chat_dir, env = _warm_chat_env(tmp_path, fake)
+    try:
+        ev1 = _run_chat_cli(env, "send", "--model", "haiku", "--no-fallback", stdin_text="ALPHA")
+        done1 = next(e for e in ev1 if e.get("e") == "done")
+        assert done1["ok"] and done1["text"].startswith("ALPHA:")
+        pid1 = done1["text"].split(":")[1]
+
+        ev2 = _run_chat_cli(env, "send", "--model", "haiku", "--no-fallback", stdin_text="RUN_BG")
+        dones2 = [e for e in ev2 if e.get("e") == "done"]
+        assert len(dones2) == 1 and dones2[0]["ok"] and dones2[0]["text"] == f"RUNNING:{pid1}"
+        assert marker.exists() and marker.read_text().strip() == "done"
+        assert out_file.exists() and out_file.read_text().strip() == "RESULT-CODE 7319"
+
+        ev3 = _run_chat_cli(env, "send", "--model", "haiku", "--no-fallback", stdin_text="CHECK_OUT")
+        done3 = next(e for e in ev3 if e.get("e") == "done")
+        assert done3["ok"] and done3["text"].startswith("RESULT-CODE 7319:")
+        pid3 = done3["text"].split(":")[1]
+        assert pid3 != pid1
+
+        ev4 = _run_chat_cli(env, "send", "--model", "haiku", "--no-fallback", stdin_text="DELTA")
+        done4 = next(e for e in ev4 if e.get("e") == "done")
+        assert done4["ok"] and done4["text"] == f"DELTA:{pid3}"
+    finally:
+        warm_pool.reset(str(chat_dir))
+
+
+def test_warm_chat_reset_aborts_draining_bg_task(tmp_path):
+    """`warm_pool.reset` during post-result draining kills the child and bg job promptly."""
+    bg_pid_file = tmp_path / "drain_bg.pid"
+    draining_file = tmp_path / "draining"
+    fake = tmp_path / "fake-claude-drain-abort"
+    fake.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, subprocess, sys\n"
+        "if '--help' in sys.argv:\n"
+        "    print('  --input-format <fmt>  --output-format <fmt>  --system-prompt-snapshot <on|off>')\n"
+        "    sys.exit(0)\n"
+        "bg_proc = None\n"
+        "for line in sys.stdin:\n"
+        "    json.loads(line)\n"
+        "    print(json.dumps({'type': 'system', 'subtype': 'init', 'session_id': 's-abort'}), flush=True)\n"
+        "    bg_proc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], stdout=subprocess.DEVNULL)\n"
+        f"    open({str(bg_pid_file)!r}, 'w').write(str(bg_proc.pid))\n"
+        "    print(json.dumps({'type': 'system', 'subtype': 'task_started', 'task_id': 't-long', 'is_backgrounded': True}), flush=True)\n"
+        "    print(json.dumps({'type': 'result', 'result': 'STARTED_LONG', 'is_error': False, 'session_id': 's-abort'}), flush=True)\n"
+        f"open({str(draining_file)!r}, 'w').write('1')\n"
+        "if bg_proc is not None:\n"
+        "    bg_proc.wait(timeout=60)\n"
+    )
+    fake.chmod(0o700)
+    chat_dir, env = _warm_chat_env(tmp_path, fake)
+    p: subprocess.Popen[str] | None = None
+    bg_pid: int | None = None
+    try:
+        p = subprocess.Popen(
+            [sys.executable, str(SCRIPTS / "chat.py"), "send", "--model", "haiku", "--no-fallback"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+        )
+        assert p.stdin is not None and p.stdout is not None
+        p.stdin.write("START")
+        p.stdin.close()
+        p.stdin = None
+        # Wait until _drain_bg_turn closed stdin and fake-claude entered post-result drain.
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline and not (draining_file.exists() and bg_pid_file.exists()):
+            time.sleep(0.05)
+        assert draining_file.exists() and bg_pid_file.exists()
+        bg_pid = int(bg_pid_file.read_text().strip())
+
+        t0 = time.monotonic()
+        warm_pool.reset(str(chat_dir))
+        out, err = p.communicate(timeout=5)
+        assert time.monotonic() - t0 < 4.0
+        assert p.returncode == 0, f"stderr={err}"
+        events = [json.loads(line) for line in out.splitlines() if line.strip()]
+        assert any(e.get("e") == "done" and e.get("ok") and e.get("text") == "STARTED_LONG" for e in events)
+
+        # Poll briefly for grandchild exit (ignoring unreaped zombies).
+        gone = False
+        kill_deadline = time.monotonic() + 3.0
+        while time.monotonic() < kill_deadline:
+            ps = subprocess.run(["ps", "-p", str(bg_pid), "-o", "stat="], capture_output=True, text=True, timeout=5)
+            st = ps.stdout.strip()
+            if not st or st.startswith("Z"):
+                gone = True
+                break
+            time.sleep(0.05)
+        assert gone, f"bg_pid {bg_pid} still alive after reset"
+    finally:
+        if p is not None and p.poll() is None:
+            p.kill()
+            p.wait(timeout=3)
+        if bg_pid is not None:
+            with contextlib.suppress(OSError):
+                os.kill(bg_pid, signal.SIGKILL)
+        warm_pool.reset(str(chat_dir))
+
+
+def test_warm_worker_client_disconnect_aborts_draining_bg_task(tmp_path):
+    """Closing the client socket during `_drain_bg_turn` kills the draining child promptly."""
+    import socket
+
+    draining_file = tmp_path / "disc_draining"
+    fake = tmp_path / "fake-claude-disc"
+    fake.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys, time\n"
+        "for line in sys.stdin:\n"
+        "    json.loads(line)\n"
+        "    print(json.dumps({'type': 'system', 'subtype': 'init', 'session_id': 's-disc'}), flush=True)\n"
+        "    print(json.dumps({'type': 'system', 'subtype': 'task_started', 'task_id': 't-disc', 'is_backgrounded': True}), flush=True)\n"
+        "    print(json.dumps({'type': 'result', 'result': 'DISC_OK', 'is_error': False, 'session_id': 's-disc'}), flush=True)\n"
+        f"open({str(draining_file)!r}, 'w').write('1')\n"
+        "time.sleep(30)\n"
+    )
+    fake.chmod(0o700)
+    chat_dir = str(tmp_path / "chat")
+    os.makedirs(chat_dir, exist_ok=True)
+    wcmd, payload = warm_pool.format_warm_cmd("claude", [str(fake), "-p", "--output-format", "stream-json"], "go")
+    worker = warm_pool._WarmWorker(chat_dir)
+    s_srv, s_cli = socket.socketpair()
+    req = {"op": "turn", "engine": "claude", "key": warm_pool.warm_key("claude", wcmd, {}), "sid": None, "cmd": wcmd, "env": {}, "cwd": chat_dir, "payload": payload}
+    t = threading.Thread(target=worker.handle_turn, args=(s_srv, req))
+    t.start()
+    try:
+        s_cli.settimeout(5.0)
+        buf = b""
+        while b'"result"' not in buf:
+            chunk = s_cli.recv(4096)
+            assert chunk, "warm worker closed before emitting result"
+            buf += chunk
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not draining_file.exists():
+            time.sleep(0.02)
+        assert draining_file.exists()
+        t0 = time.monotonic()
+        s_cli.close()
+        t.join(timeout=5.0)
+        assert not t.is_alive() and time.monotonic() - t0 < 3.0
+        assert worker.proc is None
+    finally:
+        s_cli.close()
+        s_srv.close()
+        worker.kill_child()
+        t.join(timeout=3.0)
 
 
 def test_warm_pool_key_ignores_volatile_ssh_env(tmp_path, monkeypatch):

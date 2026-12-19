@@ -341,6 +341,46 @@ class _WarmWorker:
         with contextlib.suppress(OSError):
             conn.sendall((json.dumps({"_warm_eof": True, "rc": rc, "stderr": err_text}) + "\n").encode("utf-8"))
 
+    def _drain_bg_turn(
+        self,
+        conn: socket.socket,
+        p: subprocess.Popen[str],
+        srv: socket.socket | None,
+        wake_fd: int | None,
+    ) -> None:
+        """Close stdin and drain stdout until a child with active background tasks exits cleanly.
+
+        Keeps background commands alive (matching cold mode) without forwarding post-result
+        output to the client or leaving unread bytes for a later turn.
+        """
+        assert p.stdout is not None
+        self._pending = b""
+        if p.stdin is not None:
+            with contextlib.suppress(OSError, ValueError):
+                p.stdin.close()
+        stdout_fd = p.stdout.fileno()
+        watch: list[Any] = [x for x in (stdout_fd, conn, srv, wake_fd) if x is not None]
+        try:
+            while True:
+                ready, _, _ = select.select(watch, [], [], 1.0)
+                if (wake_fd is not None and wake_fd in ready) or (
+                    srv is not None and srv in ready and self._handle_control_mid_turn(srv)
+                ):
+                    return
+                if conn in ready and not conn.recv(4096):
+                    return
+                if stdout_fd not in ready:
+                    if p.poll() is not None:
+                        return
+                    continue
+                chunk = os.read(stdout_fd, 65536)
+                if not chunk:
+                    with contextlib.suppress(OSError, subprocess.SubprocessError):
+                        p.wait(timeout=2.0)
+                    return
+        finally:
+            self.kill_child()
+
     def _stream_turn(
         self,
         conn: socket.socket,
@@ -371,6 +411,8 @@ class _WarmWorker:
                     tail = self._pending
                     self._pending = b""
                     if self._forward_line(conn, tail + b"\n"):
+                        if self._bg_tasks:
+                            self.kill_child()
                         return
                 self._finish_eof(conn, p)
                 return
@@ -378,6 +420,8 @@ class _WarmWorker:
             while b"\n" in self._pending:
                 line, self._pending = self._pending.split(b"\n", 1)
                 if self._forward_line(conn, line + b"\n"):
+                    if self._bg_tasks:
+                        self._drain_bg_turn(conn, p, srv, wake_fd)
                     return
 
     def handle_turn(
