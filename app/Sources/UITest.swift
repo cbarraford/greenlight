@@ -520,7 +520,8 @@ final class UITestServer {
                     "chatQuestions": app.greenlight.questions.filter { !$0.ping }.map { ["text": $0.text, "answer": $0.answer ?? ""] },
                     // the inbox's questions (key, asking host, auto answer, answer) and its keyboard controls (InboxOverlay~n)
                     "inbox": app.greenlight.questions.filter(\.ping).map { ["key": $0.key ?? "", "host": app.greenlight.askedOn($0),
-                                                                        "auto": $0.auto ?? "", "answer": $0.answer ?? ""] },
+                                                                        "auto": $0.auto ?? "", "answer": $0.answer ?? "",
+                                                                        "reopenFailure": app.greenlight.reopenFailures[$0.id]?.text ?? ""] },
                     "inboxShown": !app.inboxHost.isHidden,
                     "inboxKeys": app.inboxHost.subviews.filter { String(describing: type(of: $0)) == "KeyViewProxy" }.count,
                     "feedCount": app.greenlight.feed.lines.count,

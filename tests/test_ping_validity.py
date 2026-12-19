@@ -846,3 +846,21 @@ def test_resolve_keyless_and_match_ping_guards(isolated_home: Path) -> None:
         scanned_ids={"repo::/tmp/other"},
     ) == ("", "")
     assert ping_validity.evaluate({"ws_id": "repo::relative-not-abs", "mr_state": "open"}, {"ts": 900}, by_key={}, scan_started=1100) == ("", "")
+
+
+def test_reopen_refusals_match_the_apps_wording(isolated_home: Path) -> None:
+    """ReopenFailure (InboxViews.swift) matches these reasons exactly: reworded here only, a refusal would offer "Try again"."""
+    base = {"via": "ping", "key": "ws-why", "options": [], "answer": None, "ts": 1000, "last_ts": 1000}
+    with decisions.book() as recs:
+        recs.append({**base, "id": "r-old", "question": "Old?", "closed": "resolved: merged"})
+        recs.append({**base, "id": "r-new", "question": "New?", "closed": None})
+    newer = decisions.reopen_record("r-old")
+    gone = decisions.reopen_record("r-missing")
+    with decisions.book() as recs:
+        next(r for r in recs if r["id"] == "r-old")["closed"] = "dismissed"
+    dismissed = decisions.reopen_record("r-old")
+    assert [r["ok"] for r in (newer, gone, dismissed)] == [False, False, False]
+    assert newer["why"] != gone["why"] == dismissed["why"]
+    swift = (ROOT / "app/Sources/InboxViews.swift").read_text(encoding="utf-8")
+    for why in (newer["why"], gone["why"]):
+        assert f'case "{why}":' in swift, why

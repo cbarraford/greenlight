@@ -540,12 +540,19 @@ final class Core: ObservableObject {
             questionsRev &+= 1
             questionCache = nil
             saveQuestions()
+            if !reopenFailures.isEmpty {  // a question that is open again, or gone, has nothing left to explain
+                let resolved = Set(questions.filter { $0.answer?.hasPrefix("(resolved:") == true }.map(\.id))
+                let kept = reopenFailures.filter { resolved.contains($0.key) }
+                if kept.count != reopenFailures.count { reopenFailures = kept }
+            }
         }
     }
     @Published var inboxOpen = false {
         didSet {
-            if !inboxOpen { inboxConfirm = false; inboxShowAll = false; inboxShowAutoCleared = false }
-            else if !oldValue, let q = inboxFocus { recordPingOpen(q, via: "inbox") }
+            if !inboxOpen {
+                inboxConfirm = false; inboxShowAll = false; inboxShowAutoCleared = false
+                if oldValue { reopenFailures = [:] }  // not on every `= false`: one that failed after the close hasn't been seen
+            } else if !oldValue, let q = inboxFocus { recordPingOpen(q, via: "inbox") }
         }
     }
     @Published var inboxShowAll = false  // when true, the main Inbox temporarily reveals waiting questions from other projects (#664)
@@ -1263,7 +1270,12 @@ final class Core: ObservableObject {
     /// Takes back an answer greenlight gave for you (autonomy.py undo): the question comes back to the inbox as a new ping.
     func undoAuto(_ q: Question) { if let aid = q.auto { undoAudit(aid, on: askedOn(q)) } }
 
-    private var reopeningIDs = Set<UUID>()
+    @Published private(set) var reopeningIDs = Set<UUID>()
+    /// Why the last Reopen of an auto-cleared question failed, shown under its row until a retry or the inbox closes
+    /// (one that fails after the inbox closed is there once AUTO-CLEARED is expanded again).
+    @Published private(set) var reopenFailures: [UUID: ReopenFailure] = [:]
+    /// How long a Reopen waits for its host: ssh's keepalives succeed while the host's script is stuck, so nothing else ends it.
+    static var reopenDeadline: TimeInterval = 20
 
     /// Re-opens a question that was auto-cleared (`(resolved: ...)`), waiting for host confirmation before restoring it to the inbox.
     func reopenResolved(_ q: Question) {
@@ -1283,6 +1295,7 @@ final class Core: ObservableObject {
         }
         guard !selftest || sshOverride != nil else { applyLocalReopen(on: self); return }
         guard reopeningIDs.insert(target.id).inserted else { return }
+        reopenFailures[target.id] = nil
         let h = hostNorm(askedOn(target))
         let payload: [String: Any] = [
             "record": target.record as Any? ?? NSNull(),
@@ -1293,20 +1306,35 @@ final class Core: ObservableObject {
         ]
         guard let data = try? JSONSerialization.data(withJSONObject: payload) else {
             reopeningIDs.remove(target.id)
+            reopenFailures[target.id] = ReopenFailure(why: nil, exit: 0, host: h)
             return
         }
-        var out = ""
-        _ = ssh("\(pyCmd(on: h))/decisions.py reopen", on: h, stdin: String(decoding: data, as: UTF8.self), onLine: { out += $0 }, onExit: { [weak self] rc in
-            guard let self else { return }
+        var out = "", settled = false
+        func fail(_ failure: ReopenFailure, on core: Core) {
+            guard core.questions.contains(where: { $0.id == target.id && $0.answer == oldAnswer }) else { return }
+            core.reopenFailures[target.id] = failure  // in the row itself: the activity log is off unless Verbose is on
+            core.log(.chief, core.name, .status, "Couldn't reopen auto-cleared question: \(failure.detail)")
+        }
+        let proc = ssh("\(pyCmd(on: h))/decisions.py reopen", on: h, stdin: String(decoding: data, as: UTF8.self), onLine: { out += $0 }, onExit: { [weak self] rc in
+            guard let self, !settled else { return }
+            settled = true
             self.reopeningIDs.remove(target.id)
             let r = out.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
             if rc == 0 && (r["ok"] as? Bool) == true {
                 applyLocalReopen(on: self)
                 return
             }
-            let why = (r["why"] as? String) ?? "exit \(rc)"
-            self.log(.chief, self.name, .status, "Couldn't reopen auto-cleared question: \(why)")
+            fail(ReopenFailure(why: r["why"] as? String, exit: rc, host: h), on: self)
         })
+        guard !settled else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + Core.reopenDeadline) { [weak self] in
+            guard !settled else { return }
+            settled = true  // a late exit is ignored; if the host did reopen it, the retry says so (already_open)
+            if proc.isRunning { proc.terminate() }  // a Process that never launched throws on terminate()
+            guard let self else { return }
+            self.reopeningIDs.remove(target.id)
+            fail(ReopenFailure(why: ReopenFailure.timedOut, exit: 0, host: h), on: self)
+        }
     }
 
     /// autonomy.py's anti-slop gate for a question nobody asked for (the idle check-in, the watch): may it interrupt now?

@@ -2213,11 +2213,17 @@ func runSelfClearingNotificationUnitTests(check: (String, Bool) -> Void) {
     win.orderBack(nil)
     defer { win.orderOut(nil) }
     hostView.layoutSubtreeIfNeeded()
+    let valueSel = NSSelectorFromString("accessibilityValue")
     func textIn(_ node: AnyObject) -> String {
         var parts = [String]()
         if let l = node.accessibilityLabel?(), !l.isEmpty { parts.append(l) }
         if let t = node.accessibilityTitle?(), !t.isEmpty { parts.append(t) }
-        if let st = node as? NSAccessibilityStaticText, let v = st.accessibilityValue(), !v.isEmpty { parts.append(v) }
+        if let st = node as? NSAccessibilityStaticText, let v = st.accessibilityValue(), !v.isEmpty {
+            parts.append(v)
+        } else if let obj = node as? NSObject, obj.responds(to: valueSel),  // SwiftUI's text nodes don't all cast
+                  let v = obj.perform(valueSel)?.takeUnretainedValue() as? String, !v.isEmpty {
+            parts.append(v)
+        }
         for child in (node.accessibilityChildren?() as? [AnyObject]) ?? [] { parts.append(textIn(child)) }
         return parts.joined(separator: " ")
     }
@@ -2237,4 +2243,81 @@ func runSelfClearingNotificationUnitTests(check: (String, Bool) -> Void) {
     spin(until: { c.questions.first(where: { $0.id == uiQ.id })?.answer == nil })
     check("self-clear: Inbox AUTO-CLEARED button expands and real Reopen button press restores question",
           pressedToggle && pressedReopen && c.questions.first(where: { $0.id == uiQ.id })?.answer == nil)
+
+    // 8. With Verbose off, a failed Reopen says why in its row: offline host (retry offered), a refusal (no button), a stuck host (deadline)
+    let priorVerbose = c.verbose
+    c.verbose = false
+    defer { c.verbose = priorVerbose }
+    var offQ = Question(text: "ws-off: review?", options: ["ok", "no"], ping: true, ts: Date(), key: "ws-off", kind: "goal")
+    offQ.record = "rec-off"; offQ.answer = "(resolved: head moved)"; offQ.host = "mini"
+    c.questions = [offQ]
+    c.inboxShowAutoCleared = true
+    var finish: ((Int32) -> Void)?
+    var reply: ((String) -> Void)?
+    sshOverride = { _, _, _, onLine, onExit in reply = onLine; finish = onExit; return Process() }
+    func press(_ label: String) -> Bool {
+        spin(until: { findButton(hostView, containing: label) != nil })
+        return findButton(hostView, containing: label)?.accessibilityPerformPress?() == true
+    }
+    func shows(_ s: String) -> Bool {
+        spin(until: { textIn(hostView).contains(s) })
+        return textIn(hostView).contains(s)
+    }
+    func cleared() -> Bool { c.questions.first(where: { $0.id == offQ.id })?.answer == "(resolved: head moved)" }
+    let feedBefore = c.feed.lines.count
+    let pressedOffline = shows("ws-off") && press("Reopen")  // wait for this row: the last test's Reopen is drawn until SwiftUI updates
+    let showsBusy = shows("Reopening…")
+    finish?(255)
+    let offlineShown = shows("Couldn’t reach mini. Check that it’s online, then try again.") && cleared()
+    check("self-clear: an offline host's failed Reopen shows its reason in the row with Verbose off",
+          pressedOffline && showsBusy && offlineShown && c.feed.lines.count == feedBefore)
+    let pressedRetry = press("Try again")
+    let clearedOnRetry = c.reopenFailures.isEmpty
+    reply?(#"{"ok":false,"why":"not found or already answered"}"#); finish?(0)
+    let refusalShown = shows("already answered or removed") && cleared()
+    // the accessibility tree can drop the button a moment after the text appears
+    let noButton = spin(until: { findButton(hostView, containing: "Try again") == nil && findButton(hostView, containing: "Reopen") == nil })
+    let refusedOK = pressedRetry && clearedOnRetry && refusalShown && noButton
+    if !refusedOK { print("refused: pressed \(pressedRetry), cleared \(clearedOnRetry), shown \(refusalShown), no button \(noButton); \(textIn(hostView))") }
+    check("self-clear: a refused Reopen shows its reason in the row and offers no retry", refusedOK)
+    // Opened again by its host and auto-cleared once more: the old refusal must not hide the new row's Reopen
+    c.questions[0].answer = nil
+    c.questions[0].answer = "(resolved: head moved)"
+    check("self-clear: a question auto-cleared again doesn't keep its old Reopen error",
+          c.reopenFailures.isEmpty && press("Reopen"))
+    c.questions[0].answer = nil  // its host opened it while that request was still out
+    finish?(255)
+    let droppedLate = c.reopenFailures.isEmpty && c.reopeningIDs.isEmpty
+    c.questions[0].answer = "(resolved: head moved)"
+    check("self-clear: a Reopen that fails after its question opened again leaves no error behind",
+          droppedLate && press("Reopen") && c.reopeningIDs.contains(offQ.id))
+    c.inboxOpen = true
+    c.inboxOpen = false  // closed while the host is still asked
+    finish?(255)
+    c.inboxOpen = false  // as opening Chat or Settings does
+    let lateKept = c.reopenFailures[offQ.id]?.canRetry == true
+    c.inboxOpen = true
+    c.inboxOpen = false  // closing the inbox forgets the error, so Reopen is offered again
+    let forgotten = c.reopenFailures.isEmpty
+    check("self-clear: a Reopen that fails after the inbox closed keeps its reason until the inbox is opened and closed",
+          lateKept && forgotten)
+    c.inboxShowAutoCleared = true
+    let priorDeadline = Core.reopenDeadline
+    Core.reopenDeadline = 0.2
+    defer { Core.reopenDeadline = priorDeadline }
+    let pressedStuck = press("Reopen")  // the host never answers
+    let stuckShown = shows("mini took too long to answer. Try again.") && cleared() && c.reopeningIDs.isEmpty
+    Core.reopenDeadline = 60
+    reply?(#"{"ok":true}"#); finish?(0)  // its late answer is ignored
+    check("self-clear: a Reopen the host never answers times out with a reason and a retry",
+          forgotten && pressedStuck && stuckShown && cleared())
+    let pressedAgain = press("Try again")
+    reply?(#"{"ok":true}"#); finish?(0)
+    check("self-clear: a successful Reopen clears the row's error",
+          pressedAgain && c.reopenFailures.isEmpty && c.questions.first(where: { $0.id == offQ.id })?.answer == nil)
+    let newer = ReopenFailure(why: "a newer question for this key is already open", exit: 0, host: "mini")
+    let crash = ReopenFailure(why: "OSError: disk full", exit: 0, host: "mini"), local = ReopenFailure(why: nil, exit: 255, host: "local")
+    check("self-clear: Reopen failures read as plain words, with the raw reason kept as detail",
+          !newer.canRetry && newer.text.contains("Answer that one") && crash.canRetry && !crash.text.contains("OSError")
+          && crash.detail == "OSError: disk full" && local.canRetry && !local.text.contains("reach") && local.detail == "exit 255")
 }
