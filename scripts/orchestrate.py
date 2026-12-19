@@ -3478,7 +3478,7 @@ def _wake_after_microtick(workspace, merged_now, rows, peers, acts, cards):
 
 
 def _wake_deferred_siblings(r, peers, *, only_waiting=False, cards=None):
-    """Wake hunk-overlapping or stacked siblings when a blocking sibling merges or finishes its turn."""
+    """Wake hunk-overlapping or stacked siblings when a sibling merges or a stack base yields."""
     rid = r.get("id")
     if not rid or not peers:
         return []

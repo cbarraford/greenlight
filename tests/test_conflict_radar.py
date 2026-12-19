@@ -656,11 +656,12 @@ def test_stacked_cycles_mixed_owners_descendants_and_same_work_key():
     z["overlaps"] = [overlap("x")]
     assert set(cr.deferrals([z, y, x])) == {"id-x", "id-y"}
 
-    # Mixed-owner cycle: A (owner=me) <-> B (owner=agent) plus C stacked on A must defer none of them
+    # Mixed-owner cycle: A (owner=me) <-> B (owner=agent) plus C -> A and D -> B must defer none of them
     a = row("a", "/a", 10, owner="me", mrx={"target_branch": "b"})
     b = row("b", "/b", 11, owner="agent", mrx={"target_branch": "a"})
     c = row("c", "/c", 12, owner="agent", mrx={"target_branch": "a"})
-    assert cr.deferrals([a, b, c]) == {}
+    d = row("d", "/d", 13, owner="agent", mrx={"target_branch": "b"})
+    assert cr.deferrals([a, b, c, d]) == {}
 
     # Two worktrees for the same MR / branch never defer each other
     w1 = row("dup-1", "/w1", 20, owner="agent", branch="feat", mrx={"target_branch": "feat"})
@@ -672,3 +673,14 @@ def test_stacked_cycles_mixed_owners_descendants_and_same_work_key():
     child = row("child", "/child", 31, owner="agent", mrx={"target_branch": "base"})
     assert set(cr.deferrals([base, child])) == {"id-child"}
     assert cr.deferrals([base, child], {"conflict_radar": {"defer": False}}) == {}
+
+
+def test_microtick_defers_stacked_child_from_peers(gl_home):
+    import greenlight
+    import orchestrate
+    base = row("base", "/base", 40, owner="agent")
+    child = row("child", "/child", 41, owner="agent", mrx={"target_branch": "base"})
+    with mock.patch.object(greenlight, "CONFIG", {**greenlight.CONFIG, "agents": ["claude"]}):
+        acts = orchestrate.plan_tick([child], {}, judge=False, peers=[base, child])
+        assert [(a["ws"], a["do"]) for a in acts] == [("child", "skip")] and acts[0]["why"].startswith("deferred: stacked on base")
+        assert orchestrate.plan_tick([child], {}, judge=False)[0]["do"] == "dispatch"
