@@ -312,6 +312,7 @@ def _exec_profiled(args: argparse.Namespace) -> int:
     if mem_on:
         tracemalloc.start(10)
     t0 = time.monotonic()
+    cpu0 = time.process_time()
     exit_code = 0
     profiler.enable()
     try:
@@ -331,6 +332,7 @@ def _exec_profiled(args: argparse.Namespace) -> int:
     finally:
         profiler.disable()
         wall_s = round(time.monotonic() - t0, 6)
+        cpu_s = round(time.process_time() - cpu0, 6)
         current_b, peak_b = (0, 0)
         allocs: list[dict[str, Any]] = []
         if mem_on:
@@ -338,7 +340,7 @@ def _exec_profiled(args: argparse.Namespace) -> int:
             snap = tracemalloc.take_snapshot()
             tracemalloc.stop()
             allocs = _extract_allocs(snap, ours_only=args.ours)
-        rows, cpu_s, total_calls = _extract_cprofile(profiler, ours_only=args.ours)
+        rows, profiled_s, total_calls = _extract_cprofile(profiler, ours_only=args.ours)
         payload = {
             "kind": "py",
             "ts": round(time.time(), 3),
@@ -347,6 +349,7 @@ def _exec_profiled(args: argparse.Namespace) -> int:
             "exit_code": exit_code,
             "wall_s": wall_s,
             "cpu_s": cpu_s,
+            "profiled_s": profiled_s,
             "total_calls": total_calls,
             "mem_current_b": current_b,
             "mem_peak_b": peak_b,
@@ -425,8 +428,9 @@ def _print_py_report(data: dict[str, Any], *, top: int, sort_by: str) -> None:
     funcs = list(data.get("functions", []))
     key = "cum_s" if sort_by == "cum" else "self_s"
     funcs.sort(key=lambda r: (-r.get(key, 0.0), -r.get("self_s", 0.0)))
-    denom = max(cpu, 1e-9)
-    print(f"\nTop {min(top, len(funcs))} functions (by {sort_by}):")
+    # Older profiles have no profiled_s; their cpu_s holds the cProfile total.
+    denom = max(float(data.get("profiled_s") or cpu), 1e-9)
+    print(f"\nTop {min(top, len(funcs))} functions (by {sort_by}, cProfile wall time):")
     print(f"{'self_s':>8} {'self%':>6} {'cum_s':>8} {'calls':>9}  function")
     for r in funcs[:top]:
         pct = (r["self_s"] / denom) * 100.0
@@ -711,9 +715,20 @@ def _print_app_report(data: dict[str, Any], *, top: int) -> None:
 
 # ---- Cross-process span trace (events.jsonl + app.jsonl -> Perfetto / Chrome Trace JSON)
 
+_DWELL_KINDS = frozenset({"step_move", "flow", "round", "checkin"})
+
+
+def _is_dwell_event(event: dict[str, Any]) -> bool:
+    """Return True for lifecycle/human dwell or queue-wait events whose `secs` is not an execution span."""
+    kind = event.get("kind")
+    return kind in _DWELL_KINDS or (kind == "microtick" and event.get("op") == "enqueue")
+
 
 def build_trace(
-    events: list[dict[str, Any]], *, run_id: str | None = None
+    events: list[dict[str, Any]],
+    *,
+    run_id: str | None = None,
+    include_dwell: bool = False,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Convert diag span events into Chrome Trace events and a hotspot summary table."""
     trace_events: list[dict[str, Any]] = []
@@ -721,6 +736,8 @@ def build_trace(
 
     for e in events:
         if run_id and e.get("run") != run_id:
+            continue
+        if not include_dwell and _is_dwell_event(e):
             continue
         secs = e.get("secs")
         ts = e.get("ts")
@@ -784,7 +801,9 @@ def build_trace(
 def _cmd_trace(args: argparse.Namespace) -> int:
     after = diag.since(args.since) if args.since else 0
     events = diag.read(after=after)
-    trace_events, summary = build_trace(events, run_id=args.run)
+    trace_events, summary = build_trace(
+        events, run_id=args.run, include_dwell=args.include_dwell
+    )
     stamp = time.strftime("%Y%m%d-%H%M%S")
     suffix = f"-{args.run}" if args.run else ""
     out_path = (
@@ -1007,6 +1026,11 @@ def build_parser() -> argparse.ArgumentParser:
     tr.add_argument("--since", default="1h", help="Lookback window (e.g. 30m, 2h, 7d)")
     tr.add_argument("--run", help="Filter to a single diag run ID")
     tr.add_argument("--top", type=int, default=20, help="Hotspot rows to print")
+    tr.add_argument(
+        "--include-dwell",
+        action="store_true",
+        help="Include lifecycle/human dwell and queue-wait events (step_move, flow, round, checkin, microtick enqueue)",
+    )
     tr.add_argument("--out", help="Output .trace.json path")
     tr.add_argument("--json", action="store_true", help="Emit JSON on stdout")
 

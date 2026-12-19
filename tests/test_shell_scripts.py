@@ -47,6 +47,66 @@ def test_build_sh_rejects_invalid_app_names():
         assert "build.sh: error:" in r.stderr
 
 
+def test_build_sh_cleans_up_dsym_bundle(tmp_path):
+    """swiftc -g creates $bin.dSYM alongside $bin; the EXIT trap must remove it on exit."""
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    fake_dev = tmp_path / "Developer"
+    plugin = fake_dev / "Platforms/MacOSX.platform/Developer/usr/lib/swift/host/plugins/libSwiftUIMacros.dylib"
+    plugin.parent.mkdir(parents=True)
+    plugin.write_text("")
+
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    flags_log = tmp_path / "swiftc_flags.txt"
+    dsym_log = tmp_path / "dsym_paths.txt"
+
+    real_mktemp = shutil.which("mktemp") or "/usr/bin/mktemp"
+    (fake_bin / "mktemp").write_text(
+        "#!/usr/bin/env bash\n"
+        "if [ \"$#\" -eq 2 ] && [ \"$1\" = '-t' ]; then\n"
+        f"  exec '{real_mktemp}' \"${{TMPDIR:-/tmp}}/$2.XXXXXX\"\n"
+        "fi\n"
+        f"exec '{real_mktemp}' \"$@\"\n"
+    )
+    (fake_bin / "xcode-select").write_text(f"#!/usr/bin/env bash\necho '{fake_dev}'\n")
+    (fake_bin / "xcrun").write_text("#!/usr/bin/env bash\necho '/fake/MacOSX.sdk'\n")
+    (fake_bin / "swiftc").write_text(
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        f"printf '%s\\n' \"$*\" >> '{flags_log}'\n"
+        "out=''\n"
+        "while [ $# -gt 0 ]; do\n"
+        "  if [ \"$1\" = '-o' ]; then out=\"$2\"; shift 2; else shift; fi\n"
+        "done\n"
+        "mkdir -p \"$(dirname \"$out\")\"\n"
+        "printf 'stub-bin' > \"$out\"\n"
+        "mkdir -p \"$out.dSYM/Contents/Resources/DWARF\"\n"
+        "printf 'stub-dsym' > \"$out.dSYM/Contents/Info.plist\"\n"
+        f"printf '%s.dSYM\\n' \"$out\" >> '{dsym_log}'\n"
+    )
+    # Stop cleanly at signing (after mv "$bin" "$app/Contents/MacOS/$name") so lsregister is not invoked on Linux.
+    (fake_bin / "codesign").write_text("#!/usr/bin/env bash\nexit 99\n")
+    for tool in ("mktemp", "xcode-select", "xcrun", "swiftc", "codesign"):
+        (fake_bin / tool).chmod(0o755)
+
+    env = {
+        **os.environ,
+        "HOME": str(fake_home),
+        "TMPDIR": str(tmp_path),
+        "GREENLIGHT_SIGN": "adhoc",
+        "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
+    }
+    r = subprocess.run(["bash", str(ROOT / "app/build.sh")], capture_output=True, text=True, env=env)
+    assert r.returncode == 99, r.stdout + r.stderr
+    assert "-g" in flags_log.read_text().splitlines()[0].split()
+    dsym_paths = [Path(p) for p in dsym_log.read_text().splitlines() if p]
+    assert dsym_paths, "stub swiftc did not create any .dSYM bundle"
+    for p in dsym_paths:
+        assert not p.exists(), f"leaked dSYM bundle: {p}"
+    assert not list(tmp_path.glob("greenlight-build*"))
+
+
 def test_pre_commit_hook_blocks_bad_staged_python(tmp_path):
     # Create an isolated git repo with check_safety.py and check_diff_quality.py linked in
     repo = tmp_path / "repo"

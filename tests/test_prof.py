@@ -519,6 +519,50 @@ Total number in stack:
         names = [f["func"] for f in parsed["functions"]]
         self.assertEqual(names, ["???  (in Greenlight)"])
 
+    def test_py_reports_process_cpu_time_separately_from_wall_sleep(self) -> None:
+        script = Path(self.td.name) / "sleeper.py"
+        script.write_text("import time\ntime.sleep(0.25)\n", encoding="utf-8")
+        out_file = Path(self.td.name) / "sleep.prof.json"
+        rc = prof.main(["py", "--out", str(out_file), str(script)])
+        self.assertEqual(rc, 0)
+        data = json.loads(out_file.read_text(encoding="utf-8"))
+        self.assertGreaterEqual(data["wall_s"], 0.2)
+        self.assertGreaterEqual(data["profiled_s"], 0.2)
+        self.assertLess(data["cpu_s"], 0.15)
+
+    def test_trace_excludes_dwell_events_by_default_and_includes_with_flag(self) -> None:
+        events = [
+            {"ts": 1000.0, "comp": "ws_state", "run": "r1", "kind": "step_move", "secs": 50000.0},
+            {"ts": 1001.0, "comp": "ws_state", "run": "r1", "kind": "flow", "secs": 12000.0},
+            {"ts": 1001.5, "comp": "app", "run": "r1", "kind": "round", "secs": 2400.0},
+            {"ts": 1001.8, "comp": "app", "run": "r1", "kind": "checkin", "secs": 1800.0},
+            {"ts": 1002.0, "comp": "microtick", "run": "r1", "kind": "microtick", "op": "enqueue", "secs": 3600.0},
+            {"ts": 1003.0, "comp": "microtick", "run": "r1", "kind": "microtick", "op": "run", "secs": 4.2, "ok": True},
+            {"ts": 1004.0, "comp": "greenlight", "run": "r1", "kind": "cmd", "tool": "git", "secs": 1.5, "ok": True},
+        ]
+        tr_default, sum_default = prof.build_trace(events)
+        self.assertEqual(len(tr_default), 2)
+        self.assertEqual([r["span"] for r in sum_default], ["microtick", "cmd.git"])
+
+        tr_all, sum_all = prof.build_trace(events, include_dwell=True)
+        self.assertEqual(len(tr_all), 7)
+        self.assertEqual(sum_all[0]["span"], "step_move")
+
+        ev_file = diag.path()
+        ev_file.parent.mkdir(parents=True, exist_ok=True)
+        ev_file.write_text(
+            "\n".join(json.dumps({**e, "ts": 9999999999.0 + i}) for i, e in enumerate(events)) + "\n",
+            encoding="utf-8",
+        )
+        out_default = prof.profiles_dir() / "no-dwell.trace.json"
+        out_dwell = prof.profiles_dir() / "with-dwell.trace.json"
+        self.assertEqual(prof.main(["trace", "--since", "1h", "--out", str(out_default)]), 0)
+        self.assertEqual(
+            prof.main(["trace", "--since", "1h", "--include-dwell", "--out", str(out_dwell)]), 0
+        )
+        self.assertEqual(len(json.loads(out_default.read_text(encoding="utf-8"))["traceEvents"]), 2)
+        self.assertEqual(len(json.loads(out_dwell.read_text(encoding="utf-8"))["traceEvents"]), 7)
+
 
 if __name__ == "__main__":
     unittest.main()

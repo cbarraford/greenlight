@@ -23,7 +23,7 @@ find ~ -maxdepth 1 -name '.greenlight-stage.??????' -mmin +60 -exec rm -rf {} + 
 mkdir -p ~/Applications; stage=$(mktemp -d ~/.greenlight-stage.$$.XXXXXX) app=$stage/$name.app
 bin=$(mktemp -t greenlight-build)
 t=""
-trap 'rm -rf "$bin" "$stage" ${t:+"$t"}' EXIT
+trap 'rm -rf "$bin" "$bin.dSYM" "$stage" ${t:+"$t"}' EXIT
 # The signer first: a cert that can't sign fails the build in a second, not after the compile.
 # Ad-hoc signing changes the app's identity every build, so macOS asks for the mic and speech again. Without an Apple
 # Development cert (below), a self-signed "Greenlight Dev" one keeps those, though not the Keychain keys. It lives in its own
