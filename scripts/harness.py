@@ -563,10 +563,15 @@ def _catalog(h, *, refresh: bool = False):
 
 
 def _safe_catalog(h, *, refresh: bool = False):
-    try:
-        return _catalog(h, refresh=refresh)
-    except Exception:
-        return [], "unavailable"
+    with diag.span("models", harness=h, refresh=refresh) as sp:
+        try:
+            rows, source = _catalog(h, refresh=refresh)
+        except Exception as exc:
+            sp.update(**diag.failure(exc), source="unavailable")
+            return [], "unavailable"
+        sp["source"] = source.replace(" ", "_")
+        sp["rows"] = len(rows)
+        return rows, source
 
 
 _MODEL_HARNESSES = (

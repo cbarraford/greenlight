@@ -29,6 +29,7 @@ def isolated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         "CLAUDE_CODE_USE_BEDROCK",
         "CLAUDE_CODE_USE_VERTEX",
         "CLAUDE_CODE_USE_FOUNDRY",
+        "GREENLIGHT_USAGE",
         "OPENAI_API_KEY",
     ):
         monkeypatch.delenv(var, raising=False)
@@ -441,9 +442,101 @@ def test_parallel_models_preserves_order_and_isolates_provider_crash(
     assert by_id["codex"]["source"] == "unavailable"
 
 
+def test_claude_respects_greenlight_usage_off(isolated: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import harness
+    import harness_models
+
+    monkeypatch.setenv("GREENLIGHT_USAGE", "off")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-should-not-be-sent")
+    claude_dir = isolated / "claude"
+    claude_dir.mkdir()
+    future_ms = int((time.time() + 3600) * 1000)
+    (claude_dir / ".credentials.json").write_text(json.dumps({
+        "claudeAiOauth": {"accessToken": "oauth-should-not-be-used", "expiresAt": future_ms}
+    }))
+    opened: list[object] = []
+    sec_calls: list[object] = []
+    monkeypatch.setattr(harness_models._OPENER, "open", lambda *a, **kw: opened.append(a))
+    monkeypatch.setattr(harness_models.subprocess, "run", lambda *a, **kw: sec_calls.append(a))
+
+    rows, src = harness_models.discover_claude(isolated, harness.MODEL_RE, harness.CLAUDE_MODELS, refresh=True)
+    assert src == "bundled" and rows == harness.CLAUDE_MODELS
+    assert not opened and not sec_calls
+
+
+def test_codex_rpc_page_cap_returns_empty_and_preserves_stale_cache(
+    isolated: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import harness
+    import harness_models
+    import usage
+
+    stale_rows = [("gpt-5.4", "GPT-5.4")]
+    harness_models._write_cache(isolated, "codex", stale_rows)
+
+    page = 0
+
+    def endless_rpc(env: dict[str, str], method: str, params: dict[str, object], timeout: int = 10) -> tuple[str, object]:
+        nonlocal page
+        page += 1
+        return "ok", {
+            "data": [{"model": f"gpt-5.{page}", "displayName": f"GPT-5.{page}"}],
+            "nextCursor": f"cursor-{page}",
+        }
+
+    monkeypatch.setattr(usage, "_codex_env", lambda _: {})
+    monkeypatch.setattr(usage, "_codex_rpc", endless_rpc)
+
+    rows, src = harness_models.discover_codex(
+        isolated, harness.MODEL_RE, list, lambda: isolated / "codex" / "models_cache.json", refresh=True
+    )
+    assert page == harness_models._CODEX_MAX_PAGES
+    assert src == "stale cache" and rows == stale_rows
+
+
+def test_safe_catalog_records_diag_span_on_success_and_error(
+    isolated: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import diag
+    import harness
+
+    def fake_catalog(h: str, *, refresh: bool = False) -> tuple[list[tuple[str, str]], str]:
+        if h == "codex":
+            raise RuntimeError("rpc timeout")
+        return [("claude-opus-6", "Claude Opus 6")], "stale cache"
+
+    monkeypatch.setattr(harness, "_catalog", fake_catalog)
+    rows_ok, src_ok = harness._safe_catalog("claude", refresh=True)
+    rows_err, src_err = harness._safe_catalog("codex", refresh=False)
+    assert src_ok == "stale cache" and len(rows_ok) == 1
+    assert src_err == "unavailable" and rows_err == []
+
+    events = [e for e in diag.read() if e.get("kind") == "models"]
+    by_h = {e["harness"]: e for e in events}
+    assert by_h["claude"]["ok"] is True
+    assert by_h["claude"]["source"] == "stale_cache"
+    assert by_h["claude"]["rows"] == 1
+    assert by_h["claude"]["refresh"] is True
+    assert "dropped" not in by_h["claude"]
+    assert by_h["codex"]["ok"] is False
+    assert by_h["codex"]["err"] == "RuntimeError"
+    assert by_h["codex"]["source"] == "unavailable"
+    assert "dropped" not in by_h["codex"]
+
+
 def test_harness_cli_models_refresh_flag(isolated: Path) -> None:
+    import harness
+
+    # Point every harness binary at a nonexistent absolute path and isolate HOME so
+    # bins.ensure_path() / bins._lookup() can never execute real CLIs on a developer Mac.
+    missing = isolated / "missing-bins"
+    (isolated / "config.json").write_text(json.dumps({
+        "harnesses": {name: {"bin": str(missing / name)} for name in harness.H}
+    }))
     env = os.environ | {
+        "HOME": str(isolated),
         "GREENLIGHT_HOME": str(isolated),
+        "GREENLIGHT_USAGE": "off",
         "CODEX_HOME": str(isolated / "codex"),
         "CLAUDE_CONFIG_DIR": str(isolated / "claude"),
         "PATH": "",
@@ -457,4 +550,4 @@ def test_harness_cli_models_refresh_flag(isolated: Path) -> None:
         check=False,
     )
     assert proc.returncode == 0, proc.stderr
-    assert isinstance(json.loads(proc.stdout), list)
+    assert json.loads(proc.stdout) == []

@@ -299,9 +299,9 @@ The Basement can launch and detect all three and show alerts. View transcripts i
 
 | CLI | Model source | Chief images | Recovery after tmux loss |
 |---|---|---|---|
-| Claude Code (`claude`) | Bundled list | Sent with the message | Uses the recorded interactive session ID or tries the latest conversation in that directory |
-| Antigravity (`agy`) | `agy models`, cached for a day | Must open each image with its file tool, or the reply fails | Can reopen the latest conversation |
-| Codex (`codex`) | Local model cache and configured pin | Passed directly with `--image` | Can reopen the latest conversation |
+| Claude Code (`claude`) | Anthropic `/v1/models` (cached 1h), fallback to bundled list | Sent with the message | Uses the recorded interactive session ID or tries the latest conversation in that directory |
+| Antigravity (`agy`) | `agy models` (cached 1h) | Must open each image with its file tool, or the reply fails | Can reopen the latest conversation |
+| Codex (`codex`) | Local model cache or `codex app-server` `model/list` (cached 1h) | Passed directly with `--image` | Can reopen the latest conversation |
 
 When several sessions share a directory, check the conversation before continuing work. If a
 question has no reply card, answer in the terminal. For image tasks, choose a model that can
@@ -331,7 +331,7 @@ local and SSH verification.
 - opencode, pi and Gemini CLI: dispatch, automations, the menubar chat, limit fallback, and Basement tmux launch/detection under native mode (`ade_basement.py` detects `claude`, `codex`, `agy`, `gemini`, `opencode`, and `pi`). The plain **Gemini CLI** entry runs that CLI's default model; `gemini-*` model IDs run through `agy`.
 - All six: Greenlight reads an agent's terminal (its last ~60 lines, `ade_common.agent_state`) as one of working, waiting for you, finished, stuck in a loop, rate limited, logged out or an unsent draft. Claude, Codex, agy and Gemini drafts are recognised (`ade_common.draft`); opencode and pi drafts read as empty.
 
-In Settings, the model selector shows where the selected catalog came from. Claude and Gemini CLI use bundled choices. Codex reads its local cache. Antigravity, OpenCode and Pi query their CLIs and cache the result for a day. A stale catalog stays selectable if refresh fails. Each harness also has a default that respects its configured model. Search appears for groups with more than 20 choices.
+In Settings, the model selector shows where the selected catalog came from, refreshes live when opened (debounced to 5 s, with a manual Refresh button), and caches plain `harness.py models` lookups for an hour. Claude queries Anthropic's `/v1/models` using `ANTHROPIC_API_KEY` or read-only Claude Code OAuth credentials (`.credentials.json` or macOS Keychain), falling back to a stale cache and bundled choices. Codex reads its local cache when fresh on non-refresh lookups or queries `codex app-server` (`model/list`). Antigravity, OpenCode and Pi query their CLIs, and Gemini CLI queries `gemini models` when supported (otherwise falling back to bundled choices). A stale catalog stays selectable if refresh fails. Each harness also has a default that respects its configured model. Search appears for groups with more than 20 choices.
 
 The footer shows signed-in accounts in fallback order, followed by other installed accounts. Open a meter to see family limits and retained readings. A dash means the reading is unavailable or has reset. In All output, hover the token count for each transcript’s input and output. Input includes cache reads. Partial totals exclude missing readings, and an estimated cost appears only for complete usage with known Claude pricing.
 

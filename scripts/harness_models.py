@@ -174,7 +174,9 @@ def _extract_oauth_token(data: Any) -> str | None:
 
 
 def _claude_api_blocked() -> bool:
-    """True when env routes Claude through a cloud provider or non-Anthropic gateway."""
+    """True when offline tests disable usage/API calls or env routes Claude through a cloud/custom gateway."""
+    if os.environ.get("GREENLIGHT_USAGE", "").strip().lower() == "off":
+        return True
     if any(os.environ.get(v, "").strip().lower() not in _FALSY_ENV for v in _CLAUDE_CLOUD_VARS):
         return True
     base = os.environ.get("ANTHROPIC_BASE_URL", "").strip()
@@ -365,7 +367,7 @@ def _fetch_codex_rpc() -> list[tuple[str, str]]:
             return []
         seen_cursors.add(next_cursor)
         cursor = next_cursor
-    return rows
+    return []
 
 
 def discover_codex(
