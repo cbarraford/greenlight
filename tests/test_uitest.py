@@ -280,11 +280,13 @@ def verify_chat_and_inbox(ui1: uitest.UITestSession, shot_dir: Path) -> None:
                    f"inbox with {waiting} questions and {keys} controls")
 
     assert ui1.action("openInbox")["ok"]
-    wait_inbox_controls(waiting=2, keys=7)
+    # The AUTO-CLEARED disclosure header is a real Button when resolved items are present.
+    auto_cleared_btn = 1 if any(str(q.get("answer", "")).startswith("(resolved:") for q in st.get("inbox", [])) else 0
+    wait_inbox_controls(waiting=2, keys=7 + auto_cleared_btn)
     press(ui1, "click:InboxOverlay~1@dashboard")  # a real click on the older card's first choice
     st = wait_state(ui1, lambda s: not s["coreBusy"] and s["waitingCount"] == 1, "older chat question answered", 20)
     assert [q["answer"] for q in st["chatQuestions"][-2:]] == ["yes", ""], st
-    wait_inbox_controls(waiting=1, keys=6)
+    wait_inbox_controls(waiting=1, keys=6 + auto_cleared_btn)
     press(ui1, "click:InboxOverlay~1@dashboard")
     st = wait_state(ui1, lambda s: not s["coreBusy"] and s["waitingCount"] == 0, "newer chat question answered", 20)
     assert [q["answer"] for q in st["chatQuestions"][-2:]] == ["yes", "yes"], st
