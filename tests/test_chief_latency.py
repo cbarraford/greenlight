@@ -1,6 +1,7 @@
 """Tests for Chief responsiveness optimizations (disk CLI cap cache, fast process_start, kqueue FileWaiter, import hygiene)."""
 import json
 import os
+import signal
 import subprocess
 import sys
 import threading
@@ -559,25 +560,35 @@ def test_warm_pool_serve_forever_and_lock(tmp_path, monkeypatch):
     chat_dir = str(tmp_path / "serve")
     os.makedirs(chat_dir, exist_ok=True)
     monkeypatch.setattr(warm_pool, "IDLE_TIMEOUT", 0.5)
-    # signal.signal only works on the main thread.
-    monkeypatch.setattr(warm_pool.signal, "signal", lambda *a, **k: None)
+    prev_sigterm = signal.getsignal(signal.SIGTERM)
+    errors: list[Exception] = []
 
-    t = threading.Thread(target=warm_pool.serve_forever, args=(chat_dir,))
+    def _client():
+        try:
+            try:
+                probe = None
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline:
+                    probe = warm_pool._connect(chat_dir, timeout=0.05)
+                    if probe is not None:
+                        break
+                    time.sleep(0.01)
+                assert probe is not None
+                probe.close()
+                assert warm_pool._acquire_daemon_lock(chat_dir) is None  # held by serve_forever
+            finally:
+                warm_pool.reset(chat_dir)
+        except Exception as exc:
+            errors.append(exc)
+
+    t = threading.Thread(target=_client)
     t.start()
     try:
-        probe = None
-        deadline = time.monotonic() + 2.0
-        while time.monotonic() < deadline:
-            probe = warm_pool._connect(chat_dir, timeout=0.05)
-            if probe is not None:
-                break
-            time.sleep(0.01)
-        assert probe is not None
-        probe.close()
-        assert warm_pool._acquire_daemon_lock(chat_dir) is None  # held by serve_forever
-        warm_pool.reset(chat_dir)
+        assert warm_pool.serve_forever(chat_dir) == 0
     finally:
+        signal.signal(signal.SIGTERM, prev_sigterm)
         t.join(timeout=3.0)
+    assert not errors, f"client thread failed: {errors[0]!r}"
     assert not t.is_alive()
     assert not os.path.exists(warm_pool.sock_path(chat_dir))
     assert warm_pool.start_warm_turn(chat_dir, str(SCRIPTS / "chat.py"), "codex", ["codex"], "hi") is None
@@ -687,7 +698,6 @@ def test_warm_pool_real_chat_send_reuses_child_and_updates_request(tmp_path):
         "GREENLIGHT_HOME": str(home),
         "CHAT_DIR": str(chat_dir),
         "GREENLIGHT_WARM_CHIEF": "1",
-        "GREENLIGHT_USAGE": "off",
     })
 
     def send(msg: str) -> str:
@@ -784,3 +794,24 @@ def test_greenlight_create_refused_reads_request_file(tmp_path, monkeypatch):
     monkeypatch.delenv("GREENLIGHT_REQUEST", raising=False)
     req_file.unlink()
     assert greenlight.create_refused(["worktree", "create"]) == greenlight.READ_ONLY_REFUSAL
+
+
+def test_harness_limits_lazy_greenlight_compat(tmp_path):
+    """`harness_limits` avoids eager `greenlight` import but still exposes `.greenlight` lazily."""
+    home = tmp_path / "hl-home"
+    home.mkdir()
+    env = {**os.environ, "GREENLIGHT_HOME": str(home)}
+    code = (
+        f"import sys\nsys.path.insert(0, {str(SCRIPTS)!r})\n"
+        "import harness_limits\n"
+        "assert 'greenlight' not in sys.modules\n"
+        "gl = harness_limits.greenlight\n"
+        "assert gl is sys.modules['greenlight']\n"
+        "try:\n"
+        "    _ = harness_limits.nonexistent_attr_xyz\n"
+        "    raise AssertionError('expected AttributeError')\n"
+        "except AttributeError:\n"
+        "    pass\n"
+    )
+    r = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=15)
+    assert r.returncode == 0, f"stderr={r.stderr}"

@@ -9,7 +9,7 @@ import threading
 import time
 from collections.abc import Collection, Sequence
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import ade_common
 import diag
@@ -586,3 +586,12 @@ def emit_fallback(from_h: str, to_h: str, to_model: str | None, reason: str) -> 
         return
     _FALLBACK_SEEN[key] = now
     diag.event("model_fallback", harness=from_h, to=to_h, model=model_tok, reason=reason)
+
+
+if not TYPE_CHECKING:
+    def __getattr__(name: str) -> Any:
+        """Lazily expose `greenlight` for callers that reference `harness_limits.greenlight`."""
+        if name == "greenlight":
+            import greenlight  # noqa: PLC0415
+            return greenlight
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
