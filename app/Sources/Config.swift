@@ -231,7 +231,6 @@ func parseLoginEnvOutput(_ data: Data) -> [String: String]? {
 /// Asynchronously warm the user's login shell environment in the background (bounded timeout,
 /// stdin closed) so local RPCs can run under `/bin/sh -c` without ever blocking the main thread.
 func warmLoginEnv() {
-    if uitest || selftest { return }
     loginEnvLock.lock()
     if loginEnvStarted { loginEnvLock.unlock(); return }
     loginEnvStarted = true
@@ -250,7 +249,10 @@ func warmLoginEnv() {
         let data = out.fileHandleForReading.readDataToEndOfFile()
         p.waitUntilExit()
         killItem.cancel()
-        if p.terminationStatus == 0, let env = parseLoginEnvOutput(data) {
+        if p.terminationStatus == 0, var env = parseLoginEnvOutput(data) {
+            for (k, v) in ProcessInfo.processInfo.environment where k.hasPrefix("GREENLIGHT_") {
+                env[k] = v
+            }
             loginEnvLock.lock()
             loginEnvValue = env
             loginEnvLock.unlock()
@@ -260,7 +262,6 @@ func warmLoginEnv() {
 
 /// Return the cached login shell environment non-blockingly (triggering a background warm on first call).
 func cachedLoginEnv() -> [String: String]? {
-    if uitest || selftest { return nil }
     loginEnvLock.lock()
     let cached = loginEnvValue
     let started = loginEnvStarted

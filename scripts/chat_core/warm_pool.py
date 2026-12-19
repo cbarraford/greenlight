@@ -51,12 +51,7 @@ def sock_path(chat_dir: str) -> str:
 
 
 def enabled() -> bool:
-    flag = os.environ.get("GREENLIGHT_WARM_CHIEF")
-    if flag == "0":
-        return False
-    if flag == "1":
-        return True
-    return not os.environ.get("PYTEST_CURRENT_TEST")
+    return os.environ.get("GREENLIGHT_WARM_CHIEF") != "0"
 
 
 def _extract_sid(engine: str, obj: dict[str, Any]) -> str | None:
