@@ -162,11 +162,11 @@ def test_merging_pr_not_deferred_behind_earlier_stage_working_sibling():
         d = cr.deferrals([wip, merge_pr])
         assert "id-ready-merge" not in d, f"merge PR should not defer behind {step}/working"
 
-    # Still defers behind an actively verifying sibling.
+    # Hunk overlaps are advisory/ordering-only and never defer a ready-to-merge PR.
     ver = _row("verifying", 3, step="verified", owner="working", at="4.1", overlaps=[_hunk_overlap("ready-merge")])
     merge_pr["overlaps"] = [_hunk_overlap("verifying")]
     d = cr.deferrals([ver, merge_pr])
-    assert "id-ready-merge" in d
+    assert "id-ready-merge" not in d
 
 
 def test_wake_deferred_siblings_on_merge_and_finished_turn(gl_home, tmp_path, monkeypatch):

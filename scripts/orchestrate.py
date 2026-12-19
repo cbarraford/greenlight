@@ -24,7 +24,7 @@ Each phase is the same step SKILL.md describes, done the same way:
   backfill   an MR row with no goal gets "Merge !N: <title>" / "Review !N: <title>" (+ --gitlab-mr when Orca has no link),
              carrying "keep draft" / "hold" from the old comment
   radar      overlapping sibling workspaces (conflict_radar.py, on the scan's rows): the further-along acts first, a
-             dispatch waits while a sibling it has a hunk conflict with is merging or verifying, and every brief warns
+             stacked child waits while an agent still changes its base, and every brief warns about overlaps
   dispatch   an `agent` row with no agent on it gets one, launched with a templated brief: the repo's own prompt for the
              step (prompts/ci|conflicts|threads.md, as the dashboard's buttons), else a /goal brief (goal, lifecycle file,
              next action, MR, the lifecycle's Rules verbatim), and always the workspace's state card. The agent is
@@ -2127,47 +2127,19 @@ def parked(r, cards, records):
 
 
 def plan_tick(rows, cards, judge=True, peers=None):
-    """Order overlapping work before the dispatch cap. Keep deferrals on the rows for act()'s one-row re-plan.
-    A micro-tick considers the whole fleet but only consumes a turn for the row it can actually advance."""
+    """Order overlapping work before the dispatch cap. Keep stack deferrals on the rows for act()'s one-row re-plan."""
     pool = rows if peers is None else list({r["id"]: r for r in [*peers, *rows]}.values())
     deferred, recs = _deferrals(pool, cards)
     for r in rows:
         r["_deferred"] = deferred.get(r.get("id"), "")
-        if r["next"]["owner"] == "working" and (r.get("_hunk") or {}).get("behind"):
-            # Defer a new turn, without blocking the current worker's own push guard.
-            r["_deferred"] = "deferred: current worker still active outside its turn"
     ordered = conflict_radar.order_rows(rows)
     _TICK_RECORDS.append(recs)
     try:
         acts = plan(ordered, cards, judge)
         _describe_plan(rows, acts)
-        if judge and conflict_radar.options(greenlight.CONFIG)["defer"]:
-            _remember_turns(rows, cards, acts)
         return conflict_radar.order_acts(acts, rows)
     finally:
         _TICK_RECORDS.pop()
-
-
-def _remember_turns(rows, cards, acts):
-    dispatched = {a["id"] for a in acts if a["do"] == "dispatch" or (
-        a["do"] == "fork" and (v := a.get("verdict")) and v.get("choice") in FORK[:-1] and not v.get("done"))}
-    capped = {a["id"] for a in acts if str(a.get("why")).startswith("dispatch cap")}
-    now, members = time.time(), fullsend.members()
-    for r in rows:
-        if "overlaps" not in r or r.get("_mr_inconclusive") or not r.get("card"):
-            continue
-        gen = fullsend.generation(r, snapshot=members)
-        turn = r.get("_hunk")
-        if r.get("_fs_generation", gen) != gen or turn and turn["key"] != conflict_radar.assignment(r, gen):
-            continue
-        card = cards.get(r["card"]) or ws_state.load(r["card"])
-        if turn or card.get("hunk_priority") or card.get("hunk_launch"):
-            # Fixes and work behind a waiting sibling get only the launch settling window.
-            launch = (turn or {}).get("launch") if not r["_deferred"] else None
-            if turn and not launch and r["id"] in dispatched and (turn.get("behind") or not conflict_radar.landing(r)):
-                launch = {"key": turn["key"], "sig": sig(r), "ts": now}
-            deferred = r["next"]["owner"] != "working" and bool(r["_deferred"] or r["id"] in capped)
-            conflict_radar.record_priority(r, card, deferred, now, launch)
 
 
 def _priority_blocked(r, card, generation, records, at_capacity):
@@ -2185,7 +2157,7 @@ def _priority_blocked(r, card, generation, records, at_capacity):
     cached_wait = wait.get("state") in ("human", "approval") or audit_wait or why.startswith("Decision required")
     if nxt["owner"] != "working" and cached_wait and (wait.get("sha"), wait.get("step")) == (mr.get("sha"), nxt["step"]):
         return True
-    if (not generation and card.get("hunk_priority") and nxt["owner"] != "working" or r.get("_fs_generation", generation) != generation
+    if (r.get("_fs_generation", generation) != generation
             or r.get("_stale_forge") or r.get("_mr_inconclusive") or r.get("_card_error") or r.get("_watchdog")
             or card.get("steward_drift") or (r.get("campaign") or {}).get("hold") or mr.get("state") in ("merged", "closed")):
         return True
@@ -2204,35 +2176,23 @@ def _priority_blocked(r, card, generation, records, at_capacity):
 
 
 def _deferrals(pool, cards):
-    """The plan, the merge guard and the leased push gate use the same ordering. Only a live plan writes turns."""
+    """The plan and merge guard share the same stack deferrals; a blocked stack base releases its children."""
     held_ids = set()
     recs = None
-    now, members = time.time(), fullsend.members()
+    members = fullsend.members()
     at_capacity = not OPTS["max_dispatch"] or OPTS.get("max_concurrent_agents") is not None and not dispatch_cap(pool, cards)[0]
     edges = list(conflict_radar.stacked(pool))
     bases = {base["id"] for _, base in edges}
     for r in pool:
-        r.pop("_hunk", None)
         r.pop("_defer_merge", None)
-        if not r.get("card") or not r.get("id"):
+        if not r.get("card") or not r.get("id") or r["id"] not in bases:
             continue
         gen = fullsend.generation(r, snapshot=members)
-        overlaps = conflict_radar.counts(r.get("overlaps"))["hunk"]
-        if not overlaps and r["id"] not in bases:
-            continue
         card = cards.get(r["card"]) or ws_state.load(r["card"])
         if recs is None:  # a reply landing mid-plan counts for every row next tick
             recs = ws_state.decision_records()
         if _priority_blocked(r, card, gen, recs, at_capacity):
             held_ids.add(r["id"])
-        elif overlaps and gen and (r.get("mr") or {}).get("role") == "author":
-            r["_hunk"] = conflict_radar.priority(r, card, gen, now)
-            launch = card.get("hunk_launch") or {}
-            if (launch.get("key") == r["_hunk"]["key"] and r["next"]["owner"] == "agent"
-                    and 0 <= now - launch["ts"] < guardrails.SETTLE and launch["sig"] == sig(r)):
-                r["_hunk"]["launch"] = launch
-            elif not conflict_radar.landing(r) and (r["next"]["owner"] != "agent" or r["_hunk"]["running"]):
-                del r["_hunk"]
     deferred = conflict_radar.deferrals(pool, greenlight.CONFIG, held_ids=held_ids, stack_edges=edges)
     return deferred, recs
 
@@ -2601,11 +2561,6 @@ def record_dispatch(r, s, agent=None, verdict=None, expected=None, role=None):
             mr = r.get("mr") or {}
             generation = fullsend.generation(r) if not s.startswith("rereview@") else ""
             started = int(time.time())
-            if (launch := c.get("hunk_launch")) and launch["sig"] == s and launch["key"] == conflict_radar.assignment(r, generation):
-                launch["ts"] = started
-            elif generation and (turn := r.get("_hunk")) and turn.get("behind") and turn["key"] == conflict_radar.assignment(r, generation):
-                # A failed launch can free a slot for a previously capped sibling during act().
-                c["hunk_launch"] = {"key": turn["key"], "sig": s, "ts": started}
             c["dispatches"] = [{"ts": started, "agent": "launch pending", "step": r["next"]["step"], "sig": s,
                                 "source": "orchestrate", "sha": mr.get("sha") or "", "mr_iid": mr.get("iid"),
                                 "assignment": assignment, "pending": True, "role": role or dispatch_role(r),
@@ -2639,10 +2594,6 @@ def clear_pending(r, s, assignment=None):
                     (assignment is None or d.get("assignment") == assignment)]
         for d in rejected:
             c["dispatches"].remove(d)
-            launch = c.get("hunk_launch") or {}
-            if (launch.get("sig") == s and launch.get("ts") == d.get("ts")
-                    and launch.get("key") == conflict_radar.assignment(r, d.get("generation"))):
-                del c["hunk_launch"]
         ws_state.save(c)
 
 
@@ -3544,7 +3495,7 @@ def _wake_deferred_siblings(r, peers, *, only_waiting=False, cards=None):
             continue
         if only_waiting:
             card = (cards or {}).get(p.get("card")) or (ws_state.load(p["card"]) if p.get("card") else {})
-            if (card.get("full_send_wait") or {}).get("state") != "sibling" and not (card.get("hunk_priority") or {}).get("waiting"):
+            if (card.get("full_send_wait") or {}).get("state") != "sibling":
                 continue
         if fullsend.is_member(p):
             fullsend.wake(p)

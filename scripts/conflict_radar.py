@@ -14,8 +14,8 @@ For each sibling pair, the files both change (minus config.json "conflict_radar.
     file_overlap    the edits are disjoint: advisory, the second to merge may still need a rebase
 
 greenlight.py's scan puts the result on each row as `overlaps`; ws_state.observe keeps it on the card; orchestrate.py
-warns dispatched agents (brief_warning), orders launches and merges, and gives overlapping Full send PRs bounded
-turns to get through verification and merge. A turn follows the PR across commits and changes to the target tip.
+warns dispatched agents (brief_warning), orders launches and merges, and defers stacked children while an agent still
+changes their base. Hunk overlaps are advisory and ordering-only; they never defer sibling workspaces.
 
 config.json "conflict_radar": {"enabled": true, "ignore": [...globs], "buffer": 3, "defer": true}
 Never writes to a working tree or an index. Stdlib only; never imports greenlight.py (the CLI does, for its config).
@@ -27,7 +27,6 @@ import re
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -42,7 +41,6 @@ HUNK, FILE = "hunk_conflict", "file_overlap"
 INACTIVE_OWNERS = {"parked", "done"}
 INACTIVE_STEPS = {"parked", "plan", "done", "error"}
 VERIFYING_OWNERS = {"agent", "working"}
-TURN = 30 * 60  # one scheduled tick at the default cadence
 MAX_OVERLAPS, MAX_FILES, MAX_RANGES = 8, 10, 6
 HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@ ?(.*)$")
 
@@ -365,104 +363,31 @@ def assignment(row, generation):
                                        mr.get("target_branch"), row.get("goal")]))
 
 
-def priority(row, card, generation, now):
-    """A Full send turn is local to one assignment. Keep the clock running when either tip changes."""
-    mr = row.get("mr") or {}
-    key = assignment(row, generation)
-    old = card.get("hunk_priority") or {}
-    if old.get("key") != key:
-        old = {}
-    since = old.get("since", now)
-    elapsed = now - since if isinstance(since, int | float) and 0 <= since <= now else 0
-    wait = elapsed if old.get("waiting") else 0
-    running = bool(old and not old.get("waiting") and elapsed < TURN)
-    conflicts = card.get("conflict_recovery") or {}
-    if conflicts.get("key") != key:
-        conflicts = {}
-    try:
-        created: tuple[float, ...] = (-datetime.fromisoformat(mr["created_at"]).timestamp(),)
-    except (KeyError, TypeError, ValueError, OverflowError, OSError):
-        created = ()
-    return {"key": key, "running": running, "wait": wait, "since": now - elapsed,
-            "rank": (running, since if running else wait if wait >= TURN else 0),
-            "ties": (conflicts.get("repeats", 0), conflicts.get("attempts", 0), wait, created)}
-
-
-def record_priority(row, card, deferred, now, launch=None):
-    """Record only a change of turn, under the same lock as other card updates."""
-    turn = row.get("_hunk")
-    old = card.get("hunk_priority")
-    new = None
-    if turn and (deferred or landing(row) and not launch and not turn.get("behind")):
-        since = turn["since"] if (turn["wait"] and deferred or turn["running"] and not deferred) else now
-        new = {"key": turn["key"], "waiting": deferred, "since": since}
-    prior = card.get("hunk_launch")
-    if old == new and prior == launch:
-        return
-    with ws_state.lock():
-        current = ws_state.load(row["card"])
-        if (current.get("id") not in (None, row["id"]) or current.get("hunk_priority") != old
-                or current.get("hunk_launch") != prior
-                or ws_state.situation_token(current) != ws_state.situation_token(card)):
-            return
-        if launch:
-            current["hunk_launch"] = card["hunk_launch"] = launch
-        else:
-            current.pop("hunk_launch", None)
-            card.pop("hunk_launch", None)
-        if new:
-            current["hunk_priority"] = card["hunk_priority"] = new
-        else:
-            current.pop("hunk_priority", None)
-            card.pop("hunk_priority", None)
-        ws_state.save(current)
-
-
 def landing(row):
-    """An actionable attempt to land the change. Full send also protects its rebase, CI and final checks."""
+    """An actionable attempt to land the change: merging or actively verifying."""
     nxt, mr = row.get("next") or {}, row.get("mr") or {}
     owner, step = nxt.get("owner"), nxt.get("step")
     if owner == "greenlight" and merging_cmd(nxt.get("cmd")) and not (row.get("_intents") or {}).get("is_held"):
         return "merging"
     if step == "verified" and owner in VERIFYING_OWNERS and (mr.get("verify") or {}).get("phase") != "fix":
         return "verifying"
-    if row.get("_hunk"):
-        if step == "ready" and owner == "greenlight":
-            return "marking ready"
-        if (step == "no_conflicts" or step == "merge" and mr.get("rebase")) and owner in VERIFYING_OWNERS:
-            return "resolving conflicts"
-        if step == "merge" and owner == "ci" and merging_cmd(nxt.get("cmd")):
-            return "awaiting the merge audit"
-        if step == "no_conflicts" and owner == "ci":
-            return "checking for conflicts"
-        if owner == "ci" and step in ("ci_green", "verified", "merge") and mr.get("pipeline") not in ("failed", "canceled"):
-            return "waiting on CI"
     return ""
 
 
 def progress(row):
-    """Protect the current turn, then serve overdue PRs oldest wait first. Break readiness ties by work and age."""
+    """Further-along siblings go first when ordering overlapping merges and dispatches."""
     mr = row.get("mr") or {}
-    turn = row.get("_hunk") or {}
-    rank = {"merging": 4, "awaiting the merge audit": 3, "marking ready": 3, "verifying": 2,
-            "waiting on CI": 1, "resolving conflicts": 1, "checking for conflicts": 1}.get(landing(row), 0)
-    return (bool(turn.get("launch")), turn.get("rank", (False, 0)), rank, _at(row), bool(mr.get("mergeable")), int(mr.get("approvals") or 0),
-            not mr.get("conflicts"), mr.get("pipeline") == "success", turn.get("ties", (0, 0, 0, ())))
+    rank = {"merging": 2, "verifying": 1}.get(landing(row), 0)
+    return (rank, _at(row), bool(mr.get("mergeable")), int(mr.get("approvals") or 0),
+            not mr.get("conflicts"), mr.get("pipeline") == "success")
 
 
 def _tie(row):
     return (row.get("name") or "", row.get("id") or "")
 
 
-def _busy_defers(sib, row):
-    """A ready-to-merge PR is not deferred behind an earlier-stage working sibling that isn't merging or verifying."""
-    if landing(row) != "merging":
-        return True
-    return bool(landing(sib)) or (sib.get("next") or {}).get("step") == "verified"
-
-
 def deferrals(rows, config=None, held_ids=None, *, stack_edges=None):
-    """Resolve stacks first, then let an overdue sibling drain the workers on its hunks."""
+    """Defer stacked children while an agent still changes their base. Hunk overlaps never defer siblings."""
     if not options(config)["defer"]:
         return {}
     held = set(held_ids or ())
@@ -476,38 +401,6 @@ def deferrals(rows, config=None, held_ids=None, *, stack_edges=None):
         r["_defer_merge"] = True
         out.setdefault(r["id"], f"deferred: stacked on {base.get('name')}{f' ({ref})' if ref else ''}, which an agent is still "
                                 f"changing; rebasing or re-verifying now would only be redone after it")
-    # A turn can expire while its worker is still running. Reserve those lines before
-    # ranking new work, without granting the worker another turn when it finishes.
-    busy = {r["id"]: r for r in rows if r.get("id") and r["id"] not in held and (r.get("next") or {}).get("owner") == "working"}
-    contenders: dict[str, dict] = dict(busy)
-    overdue = set()
-    for r in sorted(sorted(rows, key=_tie), key=progress, reverse=True):
-        if not r.get("id"):
-            continue
-        if r["id"] in busy:
-            if r.get("_hunk") and not r["_hunk"]["running"]:
-                r["_hunk"]["behind"] = True
-            continue
-        neighbors = {o.get("id") for o in r.get("overlaps") or [] if isinstance(o, dict) and o.get("severity") == HUNK}
-        ahead = [s for k, s in contenders.items() if k in neighbors and repo_key(s) == repo_key(r)
-                 and (_busy_defers(s, r) if k in busy else not _stacked_on(s, r))]
-        if ahead and r.get("_hunk"):
-            # A–B–C: C can work while B waits for A, but renewing C's turn could starve B forever.
-            r["_hunk"]["behind"] = True
-
-        if r["id"] not in out and (sib := next((s for s in ahead if s["id"] not in out or s["id"] in busy or s["id"] in overdue), None)):
-            # Once B has waited a turn for A, stop C from restarting before A finishes.
-            # Only a direct wait on running work qualifies, so this cannot cascade to D.
-            active = sib["id"] in busy or (sib.get("_hunk") or {}).get("launch")
-            if active and (r.get("_hunk") or {}).get("wait", 0) >= TURN:
-                overdue.add(r["id"])
-            ref = (sib.get("mr") or {}).get("ref")
-            r["_defer_merge"] = bool(sib.get("_hunk") or r.get("_hunk") or sib["id"] in busy)
-            reason = "waiting for active work to finish" if sib["id"] in overdue else landing(sib) or "working"
-            out[r["id"]] = (f"deferred: hunk conflict with sibling {sib.get('name')}{f' ({ref})' if ref else ''} while it is "
-                            f"{reason}. Resume after its turn to avoid another rebase.")
-        if r["id"] not in held and (landing(r) or r.get("_hunk") and r["next"]["owner"] == "agent"):
-            contenders[r["id"]] = r
     return out
 
 
@@ -518,21 +411,29 @@ def _stacked_on(child, base):
 
 def stacked(rows):
     """(row, base row) for each open MR whose target branch is another open MR's branch (a stack: #319 on #318 on
-    #317) while an agent still works the base: the base goes first, so its child isn't rebased and verified twice."""
+    #317) while an agent still works the base: the base goes first, so its child isn't rebased and verified twice.
+    Cycle detection runs over the full open-MR target graph so cycles (and nodes behind a cycle) are never deferred
+    even when one member is owned by the user or CI."""
     open_mr = lambda r: (r.get("mr") or {}) and (r.get("mr") or {}).get("state") not in ("merged", "closed")  # noqa: E731
     by_branch = {(repo_key(r), r.get("branch")): r for r in rows if r.get("branch") and repo_key(r) and open_mr(r)}
-    parents = {}
+    all_parents: dict[str, str | None] = {}
     by_id = {r["id"]: r for r in rows if r.get("id")}
     for r in by_id.values():
-        base = by_branch.get((repo_key(r), (r.get("mr") or {}).get("target_branch"))) if open_mr(r) and r.get("id") else None
-        if base and base is not r and base.get("id") and (base.get("next") or {}).get("owner") in VERIFYING_OWNERS:
-            parents[r["id"]] = base["id"]
-    for child in stacks.order(parents)[0]:  # malformed cycles have no safe wait order
-        yield by_id[child], by_id[parents[child]]
+        if not open_mr(r):
+            continue
+        base = by_branch.get((repo_key(r), (r.get("mr") or {}).get("target_branch")))
+        if base and base is not r and base.get("id") and work_key(base) != work_key(r):
+            all_parents[r["id"]] = base["id"]
+        else:
+            all_parents[r["id"]] = None
+    for child in stacks.order(all_parents)[0]:  # malformed cycles (and nodes behind them) have no safe wait order
+        parent_id = all_parents.get(child)
+        if parent_id and (by_id[parent_id].get("next") or {}).get("owner") in VERIFYING_OWNERS:
+            yield by_id[child], by_id[parent_id]
 
 
 def order_rows(rows):
-    """Order siblings among their own positions. A starved winner must also get a real dispatch slot."""
+    """Order overlapping siblings among their own positions so further-along work gets dispatch slots first."""
     slots = [i for i, r in enumerate(rows) if r.get("overlaps")]
     if not slots:
         return rows
@@ -541,7 +442,7 @@ def order_rows(rows):
     out = list(rows)
     for i, r in zip(slots, ordered, strict=True):
         out[i] = r
-    return sorted(out, key=lambda r: not r.get("_deferred") and (r.get("_hunk") or {}).get("wait", 0) >= TURN, reverse=True)
+    return out
 
 
 def order_acts(acts, rows):
