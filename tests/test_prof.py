@@ -489,6 +489,36 @@ Total number in stack:
             if len(stack_names) == 2:
                 self.assertAlmostEqual(w, 0.1, places=4)
 
+    def test_clean_sample_symbol_strips_load_address(self) -> None:
+        self.assertEqual(
+            prof._clean_sample_symbol(
+                "???  (in Greenlight)  load address 0x104a00000 + 0x1234  [0x104a01234]"
+            ),
+            "???  (in Greenlight)",
+        )
+        self.assertEqual(
+            prof._clean_sample_symbol(
+                "???  (in libfoo.dylib)  load address 0x19cb00000 + 0x10,0x20  [0x19cb00010,0x19cb00020]"
+            ),
+            "???  (in libfoo.dylib)",
+        )
+        self.assertEqual(
+            prof._clean_sample_symbol(
+                "???  (in Greenlight)  load address 0x104a00000  [0x104a00000]"
+            ),
+            "???  (in Greenlight)",
+        )
+        sample_txt = """\
+Call graph:
+    20 Thread_1001   DispatchQueue_1
+    + 20 ???  (in Greenlight)  load address 0x104a00000 + 0x1234  [0x104a01234]
+    +   10 ???  (in Greenlight)  load address 0x104a00000 + 0x5678  [0x104a05678]
+Total number in stack:
+"""
+        parsed = prof.parse_sample_output(sample_txt)
+        names = [f["func"] for f in parsed["functions"]]
+        self.assertEqual(names, ["???  (in Greenlight)"])
+
 
 if __name__ == "__main__":
     unittest.main()

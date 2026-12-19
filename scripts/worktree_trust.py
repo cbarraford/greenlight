@@ -5,13 +5,16 @@ import json
 import os
 import re
 import secrets
+import shutil
 import stat
+import subprocess
 import threading
 import time
 from pathlib import Path
 from typing import Any
 
 import ade_common
+import bins
 import diag
 import greenlight
 
@@ -338,6 +341,92 @@ def is_own_worktree(path: str) -> bool:
 _GIT_CACHE_LOCK = threading.Lock()
 _BRANCH_CFG_CACHE: dict[tuple[str, str], tuple[tuple[Any, ...], dict[str, dict[str, str]]]] = {}
 _WT_BRANCHES_CACHE: dict[str, tuple[tuple[Any, ...], dict[str, list[str]]]] = {}
+_GIT_VAR_CACHE: dict[tuple[str, str, tuple[str | None, ...]], tuple[Path, ...]] = {}
+_INCLUDE_SECTION_RE = re.compile(r"(?i)\[\s*include(?:if)?\b")
+_CFG_UNSAFE_ENV = ("GIT_CONFIG", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "GIT_DIR", "GIT_COMMON_DIR")
+
+
+def _git_var_paths(var: str, env_sig: tuple[str | None, ...]) -> tuple[Path, ...] | None:
+    """Resolve git config file path(s) via `git var`. Never caches failures; returns None if uncacheable."""
+    raw_bin = bins.argv(["git"])[0]
+    git_bin = raw_bin if os.path.isabs(raw_bin) else (shutil.which(raw_bin) or raw_bin)
+    ckey = (git_bin, var, env_sig)
+    with _GIT_CACHE_LOCK:
+        cached = _GIT_VAR_CACHE.get(ckey)
+    if cached is not None:
+        return cached
+    try:
+        p = subprocess.run([git_bin, "var", var], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if p.returncode != 0:
+        return None
+    lines = [ln.strip() for ln in p.stdout.splitlines() if ln.strip()]
+    if not lines or any(not os.path.isabs(ln) for ln in lines):
+        return None
+    res = tuple(Path(ln) for ln in dict.fromkeys(lines))
+    with _GIT_CACHE_LOCK:
+        _GIT_VAR_CACHE[ckey] = res
+    return res
+
+
+def _config_files(common_dir: str, git_dir: str) -> list[Path] | None:
+    """Every config file git reads for this repo, or None when env/discovery makes caching unsafe."""
+    if any(os.environ.get(k) for k in _CFG_UNSAFE_ENV):
+        return None
+    files: list[Path] = []
+    if not _git_bool(os.environ.get("GIT_CONFIG_NOSYSTEM", "")) and os.environ.get("GIT_CONFIG_SYSTEM") != "":
+        sys_paths = _git_var_paths(
+            "GIT_CONFIG_SYSTEM",
+            (os.environ.get("GIT_CONFIG_SYSTEM"), os.environ.get("GIT_CONFIG_NOSYSTEM")),
+        )
+        if sys_paths is None:
+            return None
+        files.extend(sys_paths)
+    if os.environ.get("GIT_CONFIG_GLOBAL") != "":
+        glob_paths = _git_var_paths(
+            "GIT_CONFIG_GLOBAL",
+            (os.environ.get("GIT_CONFIG_GLOBAL"), os.environ.get("HOME"), os.environ.get("XDG_CONFIG_HOME")),
+        )
+        if glob_paths is None:
+            return None
+        files.extend(glob_paths)
+    files.append(Path(common_dir) / "config")
+    if git_dir:
+        files.append(Path(git_dir) / "config.worktree")
+    return files
+
+
+def _config_file_state(path: Path) -> tuple[bool, tuple[Any, ...] | None]:
+    """Return (cacheable, stat_key) for one git config file; uncacheable if it uses [include]/[includeIf]."""
+    try:
+        st = path.stat()
+    except FileNotFoundError:
+        return True, None
+    except OSError:
+        return False, None
+    if not stat.S_ISREG(st.st_mode) or st.st_size > 262_144:
+        return False, None
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False, None
+    if _INCLUDE_SECTION_RE.search(text):
+        return False, None
+    return True, diag.stat_key(path, st)
+
+
+def _branch_config_key(common_dir: str, git_dir: str) -> tuple[Any, ...] | None:
+    files = _config_files(common_dir, git_dir)
+    if files is None:
+        return None
+    parts: list[Any] = []
+    for p in files:
+        ok, skey = _config_file_state(p)
+        if not ok:
+            return None
+        parts.append((str(p), skey))
+    return tuple(parts)
 
 
 def _git_head_fast(path: str) -> tuple[bool, str, str, str]:
@@ -381,24 +470,30 @@ def _git_head_fast(path: str) -> tuple[bool, str, str, str]:
     return True, str(common_p.resolve()), str(git_p.resolve()), branch
 
 
-def _branch_config(repo_path: str, common_dir: str = "", git_dir: str = "") -> dict[str, dict[str, str]]:
-    """Read all `branch.*` git config entries in a single git call, cached by config stat_key."""
+def _branch_config(repo_path: str, common_dir: str = "", git_dir: str = "") -> dict[str, dict[str, str]] | None:
+    """Read all `branch.*` git config entries in a single git call; returns None on git failure (never cached)."""
     cache_key: tuple[Any, ...] | None = None
     slot = (common_dir, git_dir or common_dir)
     if common_dir:
-        cfg_file = Path(common_dir) / "config"
-        with contextlib.suppress(OSError):
-            wt_cfg = Path(git_dir) / "config.worktree" if git_dir else None
-            wt_key = diag.stat_key(wt_cfg, wt_cfg.stat()) if wt_cfg is not None and wt_cfg.is_file() else None
-            cache_key = (diag.stat_key(cfg_file, cfg_file.stat()), wt_key)
+        cache_key = _branch_config_key(common_dir, git_dir)
         if cache_key is not None:
             with _GIT_CACHE_LOCK:
                 hit = _BRANCH_CFG_CACHE.get(slot)
                 if hit is not None and hit[0] == cache_key:
                     return hit[1]
+    try:
+        proc = subprocess.run(
+            bins.argv(["git", "-C", repo_path, "config", "--null", "--get-regexp", r"^branch\."]),
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode not in (0, 1):
+        return None
     out: dict[str, dict[str, str]] = {}
-    raw = ade_common.git(repo_path, "config", "--null", "--get-regexp", r"^branch\.")
-    for entry in raw.split("\0"):
+    for entry in proc.stdout.split("\0"):
         if not entry:
             continue
         key, sep, val = entry.partition("\n")
@@ -493,7 +588,10 @@ def _marked_untrusted(
     """`branch`'s own verdict: a review-style name, the untrusted flag, or an untrusted checkout of it."""
     if _REVIEW_BRANCH_RE.match(branch) or _checked_out_untrusted(repo_path, branch, common_dir):
         return True
-    bcfg = (cfg if cfg is not None else _branch_config(repo_path, common_dir, git_dir)).get(branch, {})
+    resolved = cfg if cfg is not None else _branch_config(repo_path, common_dir, git_dir)
+    if resolved is None:
+        return True
+    bcfg = resolved.get(branch, {})
     return _git_bool(bcfg.get(_UNTRUSTED_KEY.lower(), ""))
 
 
@@ -514,6 +612,8 @@ def _untrusted_branch(
         _, common_dir, git_dir, _ = _git_head_fast(repo_path)
     if cfg is None:
         cfg = _branch_config(repo_path, common_dir, git_dir)
+    if cfg is None:
+        return True
     if _marked_untrusted(repo_path, branch, cfg, common_dir, git_dir):
         return True
     bcfg = cfg.get(branch, {})

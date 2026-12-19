@@ -522,10 +522,12 @@ def parse_sample_output(text: str) -> dict[str, Any]:
 
 
 def _clean_sample_symbol(raw: str) -> str:
-    # Strip trailing address/offset clutter, including grouped offsets/addresses like:
+    # Strip trailing address/offset clutter, including grouped offsets/addresses and
+    # unresolved `load address 0x...` trailers:
     #   "(in App) + 48 [0x104a...]"
     #   "(in libsystem_kernel.dylib) + 8,16  [0x19cbcf50c,0x19cbcf514]"
     #   "(in App) + 8,16,...  [0x19cbcf50c,0x19cbcf514,...]"
+    #   "???  (in Greenlight)  load address 0x104a00000 + 0x1234  [0x104a01234]"
     s = re.sub(
         r"\s*\[0x[0-9a-fA-F]+(?:\s*,\s*(?:0x[0-9a-fA-F]+|\.\.\.))*\]\s*$",
         "",
@@ -536,6 +538,7 @@ def _clean_sample_symbol(raw: str) -> str:
         "",
         s,
     )
+    s = re.sub(r"\s+load address\s+0x[0-9a-fA-F]+\s*$", "", s)
     return s.strip()
 
 

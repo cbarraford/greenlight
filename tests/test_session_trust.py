@@ -7,6 +7,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 import unittest
 from pathlib import Path
@@ -1237,3 +1238,131 @@ class SessionTrustTests(unittest.TestCase):
         after_rt = worktree_trust._worktree_branches(str(rt_repo), rt_common)
         self.assertIn("fork-feat-2", after_rt)
         self.assertNotIn("fork-feat", after_rt)
+
+    def test_branch_config_cache_includes_global_system_and_errors(self) -> None:
+        import worktree_trust
+
+        def _settle(*paths: Path) -> None:
+            old = time.time() - 10.0
+            for p in paths:
+                if p.exists():
+                    os.utime(p, (old, old))
+
+        gcfg = self.tmp / "global.gitconfig"
+        scfg = self.tmp / "system.gitconfig"
+        good_global = "[user]\n\tname = t\n"
+        gcfg.write_text(good_global, encoding="utf-8")
+        scfg.write_text("", encoding="utf-8")
+        wt = self.tmp / "widgets.cfg-cache"
+        _git(self.repo, "worktree", "add", "-q", "-b", "cfg-cache", str(wt), "origin/main")
+        repo_cfg = self.repo / ".git" / "config"
+        base_repo_cfg = repo_cfg.read_text(encoding="utf-8")
+
+        base_env = {"GIT_CONFIG_GLOBAL": str(gcfg), "GIT_CONFIG_SYSTEM": str(scfg), "GIT_CONFIG_NOSYSTEM": "0"}
+        with mock.patch.dict(os.environ, base_env):
+            with self.subTest("included-file-plain-bom-and-inline"):
+                inc = self.tmp / "inc.gitconfig"
+                for header in (
+                    f"[include]\n\tpath = {inc}\n",
+                    f"\ufeff[include]\n\tpath = {inc}\n",
+                    f"[user] [include] path = {inc}\n",
+                ):
+                    inc.write_text("", encoding="utf-8")
+                    repo_cfg.write_text(header + base_repo_cfg, encoding="utf-8")
+                    _settle(repo_cfg, gcfg, scfg, inc)
+                    self.assertFalse(worktree_trust.is_untrusted_checkout(str(wt)), header)
+                    inc.write_text('[branch "cfg-cache"]\n\tpushRemote = fork\n', encoding="utf-8")
+                    self.assertTrue(worktree_trust.is_untrusted_checkout(str(wt)), header)
+                    self.assertEqual(worktree_trust.trust_args("codex", str(wt), bypass=True), [], header)
+                repo_cfg.write_text(base_repo_cfg, encoding="utf-8")
+
+            with self.subTest("global-and-system-config-mutations"):
+                _settle(repo_cfg, gcfg, scfg)
+                self.assertFalse(worktree_trust.is_untrusted_checkout(str(wt)))
+                gcfg.write_text(good_global + '[branch "cfg-cache"]\n\tpushRemote = fork\n', encoding="utf-8")
+                self.assertTrue(worktree_trust.is_untrusted_checkout(str(wt)))
+                self.assertEqual(worktree_trust.trust_args("codex", str(wt), bypass=True), [])
+                gcfg.write_text(good_global, encoding="utf-8")
+                _settle(repo_cfg, gcfg, scfg)
+                self.assertFalse(worktree_trust.is_untrusted_checkout(str(wt)))
+                # Empty system config mutated after warming cache
+                scfg.write_text('[branch "cfg-cache"]\n\tpushRemote = fork\n', encoding="utf-8")
+                self.assertTrue(worktree_trust.is_untrusted_checkout(str(wt)))
+                self.assertEqual(worktree_trust.trust_args("codex", str(wt), bypass=True), [])
+                scfg.write_text("", encoding="utf-8")
+
+            with self.subTest("malformed-global-fails-closed-and-recovers"):
+                _git(self.repo, "config", "branch.cfg-cache.greenlightUntrusted", "true")
+                _settle(repo_cfg, gcfg, scfg)
+                gcfg.write_text(good_global + "[broken\n", encoding="utf-8")
+                _settle(repo_cfg, gcfg, scfg)
+                self.assertTrue(worktree_trust.is_untrusted_checkout(str(wt)))
+                self.assertEqual(worktree_trust.trust_args("codex", str(wt), bypass=True), [])
+                gcfg.write_text(good_global, encoding="utf-8")
+                self.assertTrue(worktree_trust.is_untrusted_checkout(str(wt)))
+                self.assertEqual(worktree_trust.trust_args("codex", str(wt), bypass=True), [])
+                # Unflagged branch also recovers to trusted after repair
+                _git(self.repo, "config", "--unset", "branch.cfg-cache.greenlightUntrusted")
+                _settle(repo_cfg, gcfg, scfg)
+                gcfg.write_text(good_global + "[broken\n", encoding="utf-8")
+                self.assertTrue(worktree_trust.is_untrusted_checkout(str(wt)))
+                gcfg.write_text(good_global, encoding="utf-8")
+                self.assertFalse(worktree_trust.is_untrusted_checkout(str(wt)))
+
+            with self.subTest("timeout-fails-closed-and-not-cached"):
+                _settle(repo_cfg, gcfg, scfg)
+                real_run = subprocess.run
+
+                def _timeout_cfg(cmd: list[str], *a: object, **kw: object) -> object:
+                    if "config" in cmd:
+                        raise subprocess.TimeoutExpired(cmd, 30)
+                    return real_run(cmd, *a, **kw)
+
+                with mock.patch.object(worktree_trust.subprocess, "run", side_effect=_timeout_cfg):
+                    self.assertTrue(worktree_trust.is_untrusted_checkout(str(wt)))
+                    self.assertEqual(worktree_trust.trust_args("codex", str(wt), bypass=True), [])
+                self.assertFalse(worktree_trust.is_untrusted_checkout(str(wt)))
+
+            with self.subTest("git-var-failure-not-cached"):
+                _settle(repo_cfg, gcfg, scfg)
+                worktree_trust._GIT_VAR_CACHE.clear()
+                real_run = subprocess.run
+
+                def _fail_var(cmd: list[str], *a: object, **kw: object) -> object:
+                    if "var" in cmd:
+                        raise subprocess.TimeoutExpired(cmd, 10)
+                    return real_run(cmd, *a, **kw)
+
+                with mock.patch.object(worktree_trust.subprocess, "run", side_effect=_fail_var):
+                    self.assertFalse(worktree_trust.is_untrusted_checkout(str(wt)))
+                self.assertEqual(worktree_trust._GIT_VAR_CACHE, {})
+                self.assertFalse(worktree_trust.is_untrusted_checkout(str(wt)))
+                self.assertTrue(worktree_trust._GIT_VAR_CACHE)
+
+            with self.subTest("git-config-count-env-override"):
+                _settle(repo_cfg, gcfg, scfg)
+                self.assertFalse(worktree_trust.is_untrusted_checkout(str(wt)))
+                with mock.patch.dict(
+                    os.environ,
+                    {
+                        "GIT_CONFIG_COUNT": "1",
+                        "GIT_CONFIG_KEY_0": "branch.cfg-cache.pushRemote",
+                        "GIT_CONFIG_VALUE_0": "fork",
+                    },
+                ):
+                    self.assertTrue(worktree_trust.is_untrusted_checkout(str(wt)))
+                    self.assertEqual(worktree_trust.trust_args("codex", str(wt), bypass=True), [])
+
+        with self.subTest("default-home-gitconfig-without-git-config-global"):
+            fake_home = self.tmp / "fake-home"
+            fake_home.mkdir()
+            home_cfg = fake_home / ".gitconfig"
+            home_cfg.write_text(good_global, encoding="utf-8")
+            env_no_global = {k: v for k, v in os.environ.items() if k not in ("GIT_CONFIG_GLOBAL", "XDG_CONFIG_HOME")}
+            env_no_global.update({"HOME": str(fake_home), "GIT_CONFIG_SYSTEM": str(scfg), "GIT_CONFIG_NOSYSTEM": "0"})
+            with mock.patch.dict(os.environ, env_no_global, clear=True):
+                _settle(repo_cfg, home_cfg, scfg)
+                self.assertFalse(worktree_trust.is_untrusted_checkout(str(wt)))
+                home_cfg.write_text(good_global + '[branch "cfg-cache"]\n\tpushRemote = fork\n', encoding="utf-8")
+                self.assertTrue(worktree_trust.is_untrusted_checkout(str(wt)))
+                self.assertEqual(worktree_trust.trust_args("codex", str(wt), bypass=True), [])
