@@ -28,6 +28,7 @@ from stat import S_ISCHR
 import bins
 
 AGENTS = ("claude", "codex", "agy", "gemini", "opencode", "pi")
+_AGENTS_SET = frozenset(AGENTS)
 ALIASES = {"claude-code": "claude"}  # not "antigravity": that's the editor, open for days in a folder; its CLI is agy
 TTL = 5.0
 FAIL_BACKOFF = 5.0  # after a failed scan, don't retry for this long (orchestrate sets TTL 0 but keeps this)
@@ -37,22 +38,55 @@ _LOCK = threading.Lock()  # one scan at a time: cleanup's worker threads share i
 
 PACKAGES = {"claude": ("/@anthropic-ai/claude-code/", "/@anthropic-ai/claude-agent-sdk/"),  # the SDK: T3 Code's Claude
             "codex": ("/@openai/codex/",), "gemini": ("/@google/gemini-cli/",)}
+_PKG_PAIRS = tuple((p, k) for k, pkgs in PACKAGES.items() for p in pkgs)
 # servers that never edit a folder: `claude mcp serve` too (`claude mcp add` is a one-shot config command). Not
 # `codex app-server`: T3 and the VS Code extension run one per session in the worktree (an editor's idle one is held
 # until the 6 h hold hands it to the user)
 SERVERS = {"mcp-server", "mcp"}  # not `serve`: an ADE may run `opencode serve` per worktree, and it runs the sessions there
 APP_RE = re.compile(r"\.app/Contents/(?:MacOS|Frameworks)/")  # an app's own executable or helpers (an agent CLI it ships in Resources counts)
 LAUNCHERS = ("node", "bun", "deno", "python", "python3", "env")
+_LAUNCHERS_SET = frozenset(LAUNCHERS)
 LAUNCHER_ARGS = {"run", "-r", "--require", "--import", "--loader"}  # `bun run x.js`, `node --require hook.js x.js`: not the script
+
+
+def _pkg_kind(arg: str) -> str | None:
+    if "/@" not in arg:
+        return None
+    for substr, kind in _PKG_PAIRS:
+        if substr in arg:
+            return kind
+    return None
+
+
+def _is_non_editing_server(rest: list[str]) -> bool:
+    words = [w for w in rest[:4] if not w.startswith("-")]
+    if (words and words[0] in SERVERS) or words[:2] == ["mcp", "serve"]:
+        return True
+    if words[:1] != ["app-server"]:
+        return False
+    listen = "stdio://"
+    for j, w in enumerate(rest):
+        if w.startswith("--listen"):
+            listen = rest[j + 1] if w == "--listen" and j + 1 < len(rest) else w.partition("=")[2]
+            break
+    return "daemon" in words or not listen.startswith("stdio")
 
 
 def agent_of(argv):
     """The agent an argv runs (its program, or the script a node/python/bun runs), else None. A desktop app named
     like one (Claude.app, Codex.app, Antigravity and its helpers) isn't: the CLI agents it starts are counted."""
-    if not argv or any(a.startswith("--type=") for a in argv):
+    if not argv:
         return None
-    if APP_RE.search(argv[0]):  # an app; but one running an agent's package as node (ELECTRON_RUN_AS_NODE) runs that agent
-        return next((k for a in argv[1:3] for k, pkgs in PACKAGES.items() if any(p in a for p in pkgs)), None)
+    for a in argv:
+        if a.startswith("--type="):
+            return None
+    a0 = argv[0]
+    if ".app/Contents/" in a0 and APP_RE.search(a0):  # an app; but one running an agent's package as node (ELECTRON_RUN_AS_NODE) runs that agent
+        for a in argv[1:3]:
+            kind = _pkg_kind(a)
+            if kind:
+                return kind
+        return None
     skip = False
     for i, a in enumerate(argv[:8]):
         if skip:
@@ -63,20 +97,12 @@ def agent_of(argv):
             continue
         if a.startswith("-") or ("=" in a and not a.startswith("/")):
             continue  # a flag, or env's VAR=value
-        b = os.path.basename(a).lower().removesuffix(".js").removesuffix(".mjs")
+        b = a.rsplit("/", 1)[-1].lower().removesuffix(".js").removesuffix(".mjs")
         b = ALIASES.get(b, b)
-        kind = b if b in AGENTS else next((k for k, pkgs in PACKAGES.items() if any(p in a for p in pkgs)), None)
+        kind = b if b in _AGENTS_SET else _pkg_kind(a)
         if kind:
-            rest = argv[i + 1:]
-            words = [w for w in rest[:4] if not w.startswith("-")]
-            if words[:1] and words[0] in SERVERS or words[:2] == ["mcp", "serve"]:
-                return None  # a server that never edits a folder
-            listen = next((rest[j + 1] if w == "--listen" and j + 1 < len(rest) else w.partition("=")[2]
-                           for j, w in enumerate(rest) if w.startswith("--listen")), "stdio://")
-            if words[:1] == ["app-server"] and ("daemon" in words or not listen.startswith("stdio")):
-                return None  # codex's machine-wide app-server daemon, not a session's (those talk over stdio)
-            return kind
-        if b not in LAUNCHERS:
+            return None if _is_non_editing_server(argv[i + 1:]) else kind
+        if b not in _LAUNCHERS_SET:
             return None  # some other program, or a launcher's script that isn't an agent's ("vim codex.md" isn't one): an argument naming an agent ("vim codex.md") isn't one
     return None
 
