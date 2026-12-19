@@ -527,6 +527,16 @@ def test_ping_reverify_post_ping_evidence_boundaries_and_orchestrate(isolated_ho
     assert ping_reverify.reverify_open(row_stale, judge_fn=lambda s, q: stale_calls.append(s) or {"value": True, "prob": 0.95, "provider": "claude"}, now=1200, scan_started=995) == 0
     assert stale_calls == []
     assert json.loads((d4 / "ping_reverify.json").read_text(encoding="utf-8"))[stale_id] == orig_cache[stale_id]
+    # Post-cooldown stale scan also preserves the evaluated cache entry (does not overwrite with ts=0)
+    assert ping_reverify.reverify_open(row_stale, judge_fn=lambda s, q: stale_calls.append(s) or {"value": True, "prob": 0.95, "provider": "claude"}, now=2500, scan_started=995) == 0
+    assert stale_calls == []
+    assert json.loads((d4 / "ping_reverify.json").read_text(encoding="utf-8"))[stale_id] == orig_cache[stale_id]
+    # Modern post-ping baseline (ts=0 with ping_ts/asked set) is also preserved on a stale scan
+    modern_base = {stale_id: {"ts": 0, "baseline": "d_modern", "ping_ts": 1000, "asked": 1}}
+    (d4 / "ping_reverify.json").write_text(json.dumps(modern_base), encoding="utf-8")
+    assert ping_reverify.reverify_open(row_stale, judge_fn=lambda s, q: stale_calls.append(s) or {"value": True, "prob": 0.95, "provider": "claude"}, now=2505, scan_started=995) == 0
+    assert stale_calls == []
+    assert json.loads((d4 / "ping_reverify.json").read_text(encoding="utf-8"))[stale_id] == modern_base[stale_id]
 
     # 7. Baseline-only entry (ts=0) + re-ask re-baselines without judge; post-reask has_changed=True drops stale baseline
     base_id = decisions.asked("Check ws-reask status", "ping", None, [], "task-due")
@@ -569,14 +579,14 @@ def test_ping_reverify_post_ping_evidence_boundaries_and_orchestrate(isolated_ho
     assert "baseline" not in after_eval and after_eval["asked"] == 3
 
     # 8. _save_cache cleans up orphaned .tmp file when os.replace fails
-    before_tmps = list(d3.glob("ping_reverify.*.tmp"))
+    before_tmps = list(d4.glob("ping_reverify.*.tmp"))
     with mock.patch("os.replace", side_effect=OSError("disk full")):
         try:
             ping_reverify._save_cache({"k": {"ts": 1}})
             raise AssertionError("expected OSError")
         except OSError:
             pass
-    assert list(d3.glob("ping_reverify.*.tmp")) == before_tmps
+    assert list(d4.glob("ping_reverify.*.tmp")) == before_tmps
 
 
 def test_reopen_invariants_and_cli() -> None:
@@ -659,8 +669,20 @@ def test_reopen_invariants_and_cli() -> None:
             raise AssertionError("expected OSError")
         except OSError:
             pass
+    assert replace_calls["n"] == 3
     assert not decisions.is_open(next(r for r in decisions.load() if r["id"] == rid2))
     assert json.loads((d2 / "pinged.json").read_text(encoding="utf-8")) == {"other::/ws": 999}
+    # Rollback also restores an existing timestamp if key2 was already present in pinged.json
+    (d2 / "pinged.json").write_text(json.dumps({"other::/ws": 999, key2: 777}), encoding="utf-8")
+    with mock.patch("os.replace", side_effect=fail_on_decisions_replace):
+        try:
+            decisions.reopen_record(rid2)
+            raise AssertionError("expected OSError")
+        except OSError:
+            pass
+    assert replace_calls["n"] == 6
+    assert json.loads((d2 / "pinged.json").read_text(encoding="utf-8")) == {"other::/ws": 999, key2: 777}
+    (d2 / "pinged.json").write_text(json.dumps({"other::/ws": 999}), encoding="utf-8")
 
     # Retry on already-open keyed record repairs missing pinged.json entry
     assert decisions.reopen_record(rid2)["ok"] is True

@@ -206,7 +206,12 @@ def find_candidates(
         digest = _evidence_digest(ev)
         ping_ts = ping_validity.effective_ping_ts(rec)
         if ping_validity.scan_predates_ping(rec, scan_started) and not ev.get("newer_decisions"):
-            if not isinstance(prev, dict) or reasked or prev_ts == 0:
+            legacy_base = (
+                isinstance(prev, dict)
+                and prev_ts == 0
+                and not (ping_validity.is_num(prev.get("ping_ts")) or ping_validity.is_num(prev.get("asked")))
+            )
+            if not isinstance(prev, dict) or reasked or legacy_base:
                 seen[rid] = _baseline_entry(rec, digest)
             continue
         if not isinstance(prev, dict) or reasked:

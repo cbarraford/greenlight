@@ -1676,7 +1676,7 @@ def _write_pinged_dict(p, cur):
 def _restore_pinged_key(key, ts, *, only_if_missing=False):
     """Re-add `key` to `STATE/pinged.json` atomically while the caller holds `ping.lock`.
 
-    Returns `(changed, prev_val)` where `prev_val` is the previous value or `None` if `key` was absent.
+    Returns the previous value for `key`, or `None` if `key` was absent.
     """
     p = STATE / "pinged.json"
     try:
@@ -1686,11 +1686,11 @@ def _restore_pinged_key(key, ts, *, only_if_missing=False):
     except (FileNotFoundError, ValueError):
         cur = {}
     if only_if_missing and key in cur:
-        return False, cur[key]
+        return cur[key]
     prev_val = cur.get(key)
     cur[key] = ts
     _write_pinged_dict(p, cur)
-    return True, prev_val
+    return prev_val
 
 
 def _rollback_pinged_key(key, prev_val):
@@ -1753,9 +1753,7 @@ def reopen_record(record_id=None, *, key=None, text=None):
                 ):
                     return {"ok": False, "why": "a newer question for this key is already open"}
                 if tkey:
-                    changed, prev_val = _restore_pinged_key(str(tkey), now_ts)
-                    if changed:
-                        pinged_rollback = (str(tkey), prev_val)
+                    pinged_rollback = (str(tkey), _restore_pinged_key(str(tkey), now_ts))
                 target["closed"] = None
                 target.pop("closed_ts", None)
                 target.pop("valid_while", None)
