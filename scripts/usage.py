@@ -28,6 +28,7 @@ Google's API answers only the client a token belongs to, by User-Agent: each req
 """
 import contextlib
 import hashlib
+import http.client
 import json
 import math
 import os
@@ -35,15 +36,16 @@ import re
 import select
 import subprocess
 import sys
-import threading
 import time
 import unicodedata
+import urllib.error
+import urllib.request
 import uuid
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, TypeGuard
+from typing import TypeGuard
 
 import diag
 import harness
@@ -60,8 +62,6 @@ def _state() -> Path:
 def __getattr__(name: str):
     if name == "STATE":
         return _paths.home()
-    if name == "_NoRedirect":
-        return _no_redirect_cls()
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 TTL, RATE_WAIT, KEYCHAIN_WAIT, TIMEOUT, RESET_TIMEOUT = 60, 300, 6 * 3600, 8, 20
@@ -123,61 +123,18 @@ def _json(p):
     return d if isinstance(d, dict) else None
 
 
-_OPENER_LOCK = threading.RLock()
-_NO_REDIRECT_CLS: Any = None
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Never forward OAuth Bearer tokens across HTTP 3xx redirects."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
 
 
-def _no_redirect_cls() -> Any:
-    global _NO_REDIRECT_CLS
-    if _NO_REDIRECT_CLS is None:
-        with _OPENER_LOCK:
-            if _NO_REDIRECT_CLS is None:
-                import urllib.request  # noqa: PLC0415
-
-                class _NoRedirect(urllib.request.HTTPRedirectHandler):
-                    """Never forward OAuth Bearer tokens across HTTP 3xx redirects."""
-
-                    def redirect_request(self, req, fp, code, msg, headers, newurl):
-                        return None
-
-                _NO_REDIRECT_CLS = _NoRedirect
-    return _NO_REDIRECT_CLS
-
-
-class _LazyOpener:
-    """Defer importing urllib.request / http.client / ssl until an actual HTTP fetch runs."""
-
-    def __init__(self) -> None:
-        self._real: Any = None
-
-    def _build(self) -> Any:
-        if self._real is None:
-            with _OPENER_LOCK:
-                if self._real is None:
-                    import urllib.request  # noqa: PLC0415
-
-                    self._real = urllib.request.build_opener(_no_redirect_cls()())
-        return self._real
-
-    def open(self, *args: Any, **kwargs: Any) -> Any:
-        return self._build().open(*args, **kwargs)
-
-    def error(self, *args: Any, **kwargs: Any) -> Any:
-        return self._build().error(*args, **kwargs)
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._build(), name)
-
-
-_OPENER = _LazyOpener()
+_OPENER = urllib.request.build_opener(_NoRedirect())
 
 
 def _get(url, headers, body=None):
     """GET url, or POST body as JSON when it's given (Google's v1internal methods): its JSON object, or Failed."""
-    import http.client  # noqa: PLC0415
-    import urllib.error  # noqa: PLC0415
-    import urllib.request  # noqa: PLC0415
-
     data = None if body is None else json.dumps(body).encode()
     hdrs = {"Accept": "application/json", "User-Agent": "greenlight-usage", **({"Content-Type": "application/json"} if data else {}), **headers}
     req = urllib.request.Request(url, data=data, headers=hdrs)  # noqa: S310 - fixed https URLs
