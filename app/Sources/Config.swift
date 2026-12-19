@@ -203,88 +203,15 @@ func posixLoginShell() -> String {
     return nonPosixShells.contains(base) ? "/bin/zsh" : sh
 }
 
-private let loginEnvLock = NSLock()
-nonisolated(unsafe) private var loginEnvStarted = false
-nonisolated(unsafe) private var loginEnvValue: [String: String]?
-private let loginEnvSentinel = "__GL_ENV_START__"
-
-/// Parse NUL-delimited `/usr/bin/env -0` output preceded by `loginEnvSentinel`, ignoring any
-/// stdout banners printed by shell startup files before the sentinel.
-func parseLoginEnvOutput(_ data: Data) -> [String: String]? {
-    let chunks = data.split(separator: 0, omittingEmptySubsequences: false)
-    var started = false
-    var env = [String: String]()
-    for chunk in chunks {
-        let s = String(decoding: chunk, as: UTF8.self)
-        if !started {
-            if s.hasSuffix(loginEnvSentinel) { started = true }
-            continue
-        }
-        if let eq = s.firstIndex(of: "=") {
-            let k = String(s[..<eq])
-            if !k.isEmpty { env[k] = String(s[s.index(after: eq)...]) }
-        }
-    }
-    return env.isEmpty ? nil : env
-}
-
-/// Asynchronously warm the user's login shell environment in the background (bounded timeout,
-/// stdin closed) so local RPCs can run under `/bin/sh -c` without ever blocking the main thread.
-func warmLoginEnv() {
-    loginEnvLock.lock()
-    if loginEnvStarted { loginEnvLock.unlock(); return }
-    loginEnvStarted = true
-    loginEnvLock.unlock()
-    DispatchQueue.global(qos: .userInitiated).async {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: posixLoginShell())
-        p.arguments = ["-lc", "printf '\(loginEnvSentinel)\\0' && /usr/bin/env -0"]
-        p.standardInput = FileHandle.nullDevice
-        let out = Pipe()
-        p.standardOutput = out
-        p.standardError = FileHandle.nullDevice
-        guard (try? p.run()) != nil else { return }
-        let killItem = DispatchWorkItem { if p.isRunning { p.terminate() } }
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 3.0, execute: killItem)
-        let data = out.fileHandleForReading.readDataToEndOfFile()
-        p.waitUntilExit()
-        killItem.cancel()
-        if p.terminationStatus == 0, var env = parseLoginEnvOutput(data) {
-            for (k, v) in ProcessInfo.processInfo.environment where k.hasPrefix("GREENLIGHT_") {
-                env[k] = v
-            }
-            loginEnvLock.lock()
-            loginEnvValue = env
-            loginEnvLock.unlock()
-        }
-    }
-}
-
-/// Return the cached login shell environment non-blockingly (triggering a background warm on first call).
-func cachedLoginEnv() -> [String: String]? {
-    loginEnvLock.lock()
-    let cached = loginEnvValue
-    let started = loginEnvStarted
-    loginEnvLock.unlock()
-    if !started { warmLoginEnv() }
-    return cached
-}
-
-func remoteLaunch(_ remote: String, on host: String = host, muxSocket: String? = nil) -> (exe: String, args: [String], env: [String: String]?) {
+func remoteArgv(_ remote: String, on host: String = host, muxSocket: String? = nil) -> (String, [String]) {
     if host.isEmpty || host == "local" {
-        if uitest || selftest { return ("/bin/sh", ["-c", remote], nil) }
-        if let env = cachedLoginEnv() { return ("/bin/sh", ["-c", localBackendPrefix() + remote], env) }
-        return (posixLoginShell(), ["-lc", localBackendPrefix() + remote], nil)
+        if uitest || selftest { return ("/bin/sh", ["-c", remote]) }
+        return (posixLoginShell(), ["-lc", localBackendPrefix() + remote])
     }
     if let muxSocket {
-        return (sshBin, SshMux.rpcArgs(host: host, sockPath: muxSocket, devArgs: devSsh(host), remoteCmd: remote), nil)
+        return (sshBin, SshMux.rpcArgs(host: host, sockPath: muxSocket, devArgs: devSsh(host), remoteCmd: remote))
     }
-    return (sshBin, ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=30"] + devSsh(host) + ["--", host, remote], nil)
-}
-
-func remoteArgv(_ remote: String, on host: String = host, muxSocket: String? = nil) -> (String, [String]) {
-    let launch = remoteLaunch(remote, on: host, muxSocket: muxSocket)
-    return (launch.exe, launch.args)
+    return (sshBin, ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=30"] + devSsh(host) + ["--", host, remote])
 }
 
 private let sshHostsLock = NSLock()

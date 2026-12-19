@@ -483,11 +483,6 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
     check("config: remoteArgv routes local vs ssh host",
           remoteArgv("echo 1", on: "local").0.hasPrefix("/") && remoteArgv("echo 1", on: "devbox").0 == "/usr/bin/ssh"
           && remoteArgv("echo 1", on: "devbox").1.contains("devbox"))
-    check("config: remoteLaunch preserves test env under selftest",
-          {
-              let l = remoteLaunch("echo 1", on: "local")
-              return l.exe == "/bin/sh" && l.args == ["-c", "echo 1"] && l.env == nil
-          }())
     check("config: Theme blends, dark detection, state colors, fonts, models and effortName",
           themes[0].dark && !themes.first(where: { $0.name == "GitHub Light" })!.dark
           && named("missingKey", "Nord").name == "Nord" && harnessOf("claude-opus-5-5") == "claude"
@@ -1139,7 +1134,7 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
           && droppedFileName(".env", tag: "t") == "t-file.env" && droppedFileName("", tag: "t") == "t-file"
           && droppedFileName(String(repeating: "x", count: 200), tag: "t") == "t-" + String(repeating: "x", count: 80)
           && droppedFileName("a").count == 10)
-    // Chief responsiveness: floatBuf24k (including unaligned slices), mdStreaming, parseLoginEnvOutput
+    // Chief responsiveness: floatBuf24k (including unaligned slices), mdStreaming
     do {
         let fmt24 = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 24000, channels: 1, interleaved: false)!
         var raw = Data([0xAA])  // 1-byte prefix so the slice starts on an odd (unaligned) address
@@ -1164,14 +1159,6 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
               && String(mdSingle.characters) == "Hello world"
               && String(mdMulti.characters) == "Para one\n\nPara two"
               && String(mdTrailing.characters) == "Para one\n\n")
-        let envBlob = Data("noisy banner line\n__GL_ENV_START__\0PATH=/usr/local/bin:/usr/bin\0EMPTY=\0FOO=a=b\0".utf8)
-        let parsedEnv = parseLoginEnvOutput(envBlob)
-        let missingSentinel = parseLoginEnvOutput(Data("PATH=/usr/bin\0".utf8))
-        check("chief latency: parseLoginEnvOutput strips shell banners before sentinel and parses NUL env",
-              parsedEnv?["PATH"] == "/usr/local/bin:/usr/bin"
-              && parsedEnv?["EMPTY"] == ""
-              && parsedEnv?["FOO"] == "a=b"
-              && missingSentinel == nil)
     }
 }
 
