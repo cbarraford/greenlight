@@ -440,7 +440,8 @@ final class Core: ObservableObject {
     var modelSources: [String: String] { get { telemetry.modelSources } set { telemetry.modelSources = newValue } }
     var availableModels: [(String, String)] { get { telemetry.availableModels } set { telemetry.availableModels = newValue } }
     var modelDiscovery: ModelDiscovery { get { telemetry.modelDiscovery } set { telemetry.modelDiscovery = newValue } }
-    func loadModels() { telemetry.loadModels(using: executor) }
+    func loadModels(force: Bool = false) { telemetry.loadModels(force: force, using: executor) }
+    func refreshModelsOnAppear() { telemetry.refreshModelsOnAppear(using: executor) }
     var modelName: String { telemetry.modelName(for: model) }
     @Published var context = 0 { didSet { ud.set(context, forKey: meterKeys.context) } }  // init reads this chat's
     @Published var window = 0 { didSet { ud.set(window, forKey: meterKeys.window) } }  // 0: unknown, the meter shows tokens only

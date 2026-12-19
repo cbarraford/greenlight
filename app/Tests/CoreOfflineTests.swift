@@ -676,6 +676,10 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
               && ids(.openai) == ["gpt-6.2-sol", "gpt-6.1-sol", "gpt-6.2-astra", "gpt-6-luna", "gpt-oss-120b", "codex"]
               && ids(.google) == ["gemini-4-neon", "gemini-4-argon", "gemini-3.8-flash", "agy"]
               && modelCostRank("agy:claude-opus-5-5") == modelCostRank("claude-opus-5-5")
+              && modelCostRank("claude-fable-6") < modelCostRank("claude-opus-6")
+              && modelCostRank("claude-opus-6") < modelCostRank("claude-sonnet-6")
+              && modelCostRank("claude-sonnet-6") < modelCostRank("claude-haiku-6")
+              && modelCostRank("claude-opus-6") < modelCostRank("claude-opus-5-5")
               && modelCostRank("claude-mystery-9") > modelCostRank("claude-haiku-5-5"))
 
         // Favorites: a model and its effort, toggled by the star, saved to ud, labelled with the effort.

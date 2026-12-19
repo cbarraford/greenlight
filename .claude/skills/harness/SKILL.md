@@ -28,15 +28,18 @@ Install it and read its `--help` (and its docs for the stream format). Write the
 | Interactive launch with a first prompt | `-- PROMPT`, `--prompt`, `-i` |
 | Folder-trust and approval prompt text in its TUI | "Do you trust this folder?", "Allow execution of …?" |
 | Process names it runs as | `codex` or `node`; `opencode`, `node` or `bun` |
+| How it lists available models | CLI subcommand (`agy models`, `gemini models -o json`, `opencode models`, `pi --list-models`), JSON-RPC (`codex app-server` `model/list`), or provider API (`api.anthropic.com/v1/models`) |
 | Where its session transcripts and usage/plan quota live | `~/.codex/sessions`, an auth file, a usage endpoint |
 
 ### 2. Wire it in
 
-1. `scripts/harness.py`: add it to `H` (`safe`, `bypass`, `system`), then add an explicit branch everywhere a function
+1. `scripts/harness.py` & `scripts/harness_models.py`: add it to `contracts/harnesses.json` (then run `python3 scripts/contracts.py generate`
+   to regenerate `scripts/_gl/harnesses_gen.py` and `app/Sources/HarnessesGen.swift`), and add an explicit branch everywhere a function
    switches on the name. **Several fall through to another harness's flags** rather than failing: `argv` (the final `else`
    is pi's), `resume_cmd` (falls to `--resume ID`), `model_args` (falls to `--model`), `interactive`'s first-prompt flag
-   (falls to `-- PROMPT`). Also: `argv`'s toolless `perms` dict, `CONTINUE`, `models()` (add it to the static list, or a
-   dynamic lister like `_agy_models`), `answer()` if its toolless stdout isn't the plain reply, `_TOOLLESS_ISOLATE_CWD` if
+   (falls to `-- PROMPT`). Also: `argv`'s toolless `perms` dict, `CONTINUE`, dynamic model discovery in `scripts/harness_models.py`
+   and `_catalog`/`_MODEL_HARNESSES` in `scripts/harness.py` (always wire live discovery — never a static-only list when the CLI or
+   provider API can list models), `answer()` if its toolless stdout isn't the plain reply, `_TOOLLESS_ISOLATE_CWD` if
    it reads repo config from its cwd, `ALIASES` if an ADE calls it something else, and the module docstring.
 2. Run the drift test and fix each site it names:
    ```bash
@@ -100,20 +103,44 @@ A new mark goes in `brand/icons/marks/`, then `python3 scripts/icons.py generate
 signed in, signed out, an expired token and a bad answer. Then run `usage.py --force` against a real sign-in and look at the
 footer: in light and dark, at 0%, near the limit (80%, amber), at the limit (100%, red), n/a and refresh failed.
 
-## Add or change a model
+## Dynamic model discovery (no code change for new models)
 
-Models route by id, not by a table: `harness.harness_of` (Python) and `harnessOf` (Swift, `ModelCatalog.swift`) must agree.
+Every provider discovers its available models dynamically via `scripts/harness_models.py` (invoked in parallel by
+`harness.py models [--refresh]`), cached per harness in `$GREENLIGHT_HOME/models-<harness>.json` for `MODEL_CACHE_TTL`
+(1 hour). Opening `ModelSelector` triggers a debounced live refresh (`TelemetryStore.refreshModelsOnAppear` →
+`harness.py models --refresh`), `TelemetryStore.loadModels` also refreshes after 1 hour, and `ModelSelector` exposes a
+manual Refresh button.
 
-- **Same family as an existing prefix** (`claude-*`, `gpt-*`/`codex-*`/`o<N>`, `gemini-*`/`gpt-oss-*` → agy): nothing to route.
-  Claude models are static: add to `CLAUDE_MODELS` (`scripts/harness.py`), the app's built-in fallback `models`
-  (`ModelCatalog.swift`, shown until `harness.py models` answers), `claudeInputPrice` (Swift cost rank) and `PRICES`
-  (`scripts/log_view.py`, prefix-matched, longest first). Codex and agy list theirs dynamically (`codex` cache, `agy models`).
-- **A new family or prefix**: extend `harness_of` and `harnessOf` together, plus `ModelManufacturer.of` (Swift) and
-  `harness_limits._model_family` if its quota is pooled per family. Ids any harness can take as `<harness>:<model>` need no code.
-- **Display**: `modelIcon` and `modelCostRank` key off name tokens (`opus`, `flash`, `argon`, …): add the new tier word.
-- **Effort**: `modelSupportsEffort` (Swift) and `EFFORT_SUFFIX` (Python) when an id bakes its effort in.
-- **A new default**: `HAIKU` in `harness.py`/`decide.py` and the `savedModel(... fallback:)` values in `Core.swift`.
-- Update the expectations in `app/Tests/CoreTests.swift` (catalog grouping and ordering) and `tests/test_harness.py`.
+| Harness | Live discovery source | Fallback chain |
+|---|---|---|
+| `claude` | `GET https://api.anthropic.com/v1/models?limit=100` using `ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, `~/.claude/.credentials.json`, or macOS Keychain (read-only, never refreshes tokens) | Fresh cache → live API → stale cache → bundled `CLAUDE_MODELS` |
+| `codex` | `~/.codex/models_cache.json` when fresh, else `codex app-server --listen stdio://` JSON-RPC `model/list` (also on `--refresh`) | Fresh cache → live RPC → stale cache → `unavailable` |
+| `agy` | `agy models` (tab-separated `slug\tlabel`, ANSI-stripped) | Fresh cache → live CLI → stale cache → `unavailable` |
+| `gemini` | `gemini models -o json` (with text fallback, ANSI-stripped) | Fresh cache → live CLI → stale cache → bundled `GEMINI_FALLBACK_MODELS` |
+| `opencode` | `opencode models` (`--refresh` when refreshing, ANSI-stripped) | Fresh cache → live CLI → stale cache → `unavailable` |
+| `pi` | `pi --list-models` (ANSI-stripped) | Fresh cache → live CLI → stale cache → `unavailable` |
+
+**Zero-code-change contract for new models:**
+- **Routing:** Models route by prefix, not by a static table: `harness.harness_of` (Python) and `harnessOf` (Swift,
+  `ModelCatalog.swift`) must agree. Any new `claude-*`, `gpt-*`, `codex-*`, `o<N>`, `gemini-*`, `gpt-oss-*`, or
+  `<harness>:<model>` ID routes automatically.
+- **Ranking & display:** `modelCostRank` falls back to family-level pricing for unknown `claude-*` versions (`fable`,
+  `opus`, `sonnet`, `haiku`) and codename tiers for other providers, preserving newest-first API/CLI order within equal
+  ranks. `modelIcon` falls back to the harness's brand mark for unknown codenames. `splitBakedEffort` collapses
+  `agy` baked-effort variants (`-low`, `-medium`, `-high`, `-xhigh`, `-max`) automatically.
+- **New harness rule:** When adding a harness, always wire a dynamic lister in `scripts/harness_models.py` with
+  per-harness disk caching (`models-<harness>.json`), `--refresh` support, and a stale-cache/bundled fallback.
+
+**When a code change *is* still needed:**
+- **A brand-new family or routing prefix:** extend `routing_prefixes` in `contracts/harnesses.json` (and regenerate),
+  `harnessOf` + `ModelManufacturer.of` in `ModelCatalog.swift`, and `harness_limits._model_family` if its quota is
+  pooled per family. IDs scoped as `<harness>:<model>` need no code.
+- **A new baked-effort suffix:** extend `effort_suffixes` in `contracts/harnesses.json` and `modelSupportsEffort` in
+  `ModelCatalog.swift`.
+- **A new default or cost table entry:** `default_fast_model` in `contracts/harnesses.json` (`HAIKU`), `savedModel(... fallback:)`
+  in `Core.swift`, `bundled_models` / `claude_models` (offline cold-start fallback only), and `PRICES` in `scripts/log_view.py`
+  (prefix-matched, longest first, for spend reporting).
+- Update expectations in `app/Tests/CoreOfflineTests.swift` (catalog grouping and ordering) and `tests/test_harness.py`.
 
 ## Verify
 

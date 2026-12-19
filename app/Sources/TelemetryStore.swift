@@ -64,14 +64,30 @@ final class TelemetryStore: ObservableObject {
 
     // MARK: Model discovery
 
+    static let modelRefreshTTL: TimeInterval = 3600
+    static let modelAppearDebounce: TimeInterval = 5
+    var lastModelLoad: Date?
     var modelSources = [String: String]()
     @Published var availableModels: [(String, String)] = models
     @Published var modelDiscovery = ModelDiscovery.idle
 
-    func loadModels(using executor: RemoteExecutor = defaultExecutor) {
-        guard modelDiscovery == .idle || modelDiscovery == .failed else { return }
+    /// Refreshes models when a `ModelSelector` opens, debouncing sibling selectors mounted on the same pane
+    /// while preserving `--uitest` injected catalogs.
+    func refreshModelsOnAppear(now: Date = Date(), using executor: RemoteExecutor = defaultExecutor) {
+        if uitest && modelDiscovery == .loaded && lastModelLoad == nil { return }
+        if let last = lastModelLoad, now.timeIntervalSince(last) < Self.modelAppearDebounce { return }
+        loadModels(force: true, now: now, using: executor)
+    }
+
+    func loadModels(force: Bool = false, now: Date = Date(), using executor: RemoteExecutor = defaultExecutor) {
+        guard modelDiscovery != .loading else { return }
+        if !force && modelDiscovery == .loaded {
+            guard let last = lastModelLoad, now.timeIntervalSince(last) >= Self.modelRefreshTTL else { return }
+        }
+        let hadLoaded = lastModelLoad != nil
         modelDiscovery = .loading
-        executor.run("\(py)/harness.py models") { [weak self] result in
+        let cmd = force ? "\(py)/harness.py models --refresh" : "\(py)/harness.py models"
+        executor.run(cmd) { [weak self] result in
             let parsed: [(String, String)]
             let sources: [String: String]
             if result.succeeded, let rows = result.jsonArray() {
@@ -88,10 +104,13 @@ final class TelemetryStore: ObservableObject {
             }
             DispatchQueue.main.async {
                 guard let self else { return }
-                self.modelDiscovery = parsed.isEmpty ? .failed : .loaded
                 if !parsed.isEmpty {
+                    self.lastModelLoad = Date()
+                    self.modelDiscovery = .loaded
                     self.modelSources = sources
                     self.availableModels = parsed
+                } else {
+                    self.modelDiscovery = hadLoaded ? .loaded : .failed
                 }
             }
         }

@@ -15,6 +15,7 @@ struct ModelSelector: View {
     @ObservedObject var settings: AppSettings
     @ObservedObject var telemetry: TelemetryStore
     let onLoadModels: () -> Void
+    let onRefreshModels: () -> Void
     let title: String
     var hint: String? = nil
     let model: Binding<String>
@@ -36,7 +37,8 @@ struct ModelSelector: View {
     ) {
         self._settings = ObservedObject(wrappedValue: c.settings)
         self._telemetry = ObservedObject(wrappedValue: c.telemetry)
-        self.onLoadModels = { c.loadModels() }
+        self.onLoadModels = { c.refreshModelsOnAppear() }
+        self.onRefreshModels = { c.loadModels(force: true) }
         self.title = title
         self.hint = hint
         self.model = model
@@ -86,6 +88,17 @@ struct ModelSelector: View {
                         if let caption = telemetry.modelDiscovery.caption(source: telemetry.modelSources[model.wrappedValue]) {
                             Text(caption).font(ds(DS.TypeRole.caption)).foregroundColor(dim)
                         }
+                        Spacer(minLength: 0)
+                        Button(action: onRefreshModels) {
+                            Image(ds: "refresh", size: iconSize(DS.TypeRole.caption.size))
+                                .foregroundColor(telemetry.modelDiscovery == .loading ? faint : dim)
+                                .frame(width: DS.Layout.controlHeightSm, height: DS.Layout.controlHeightSm)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(telemetry.modelDiscovery == .loading)
+                        .help("Refresh available models")
+                        .accessibilityLabel("Refresh available models")
                     }
                     let searchable = group.choices.count > 20
                     let matches = group.matching(searchable ? ui.query : "")

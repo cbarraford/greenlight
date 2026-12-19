@@ -286,7 +286,7 @@ func modelIcon(for baseID: String, harness: String) -> String {
     if tokens.contains("opus") || tokens.contains("neon") || tokens.contains("sol") || tokens.contains("ultra") { return "sparkles" }
     if tokens.contains("fable") || tokens.contains("daybreak") { return "wand" }
     if tokens.contains("sonnet") || tokens.contains("carbon") || tokens.contains("argon") || tokens.contains("hydrogen")
-        || tokens.contains("astra") || tokens.contains("terra") { return "spark" }
+        || tokens.contains("helium") || tokens.contains("astra") || tokens.contains("terra") { return "spark" }
     switch harness {
     case "claude": return "claude"
     case "codex": return "openai"
@@ -302,18 +302,23 @@ let claudeInputPrice: [String: Double] = [
 ]
 
 /// Where a model sorts inside its provider in `ModelSelector`: lower first, so the most capable (most expensive) leads.
-/// Claude models go by list price; other providers publish none here, so their codenames give a tier; a harness's
-/// own default (`codex`, `agy`, `opencode`…) goes last. Equal ranks keep `harness.py models`' order (newest first).
+/// Claude models go by list price (with family-level fallbacks so newly released versions sort in their tier automatically);
+/// other providers publish none here, so their codenames give a tier; a harness's own default (`codex`, `agy`, `opencode`…)
+/// goes last. Equal ranks keep `harness.py models`' order (newest first).
 func modelCostRank(_ id: String) -> Double {
     if knownHarnesses.contains(id) { return 1_000 }
     let low = (routeModel(id).id ?? id).lowercased()
-    if low.hasPrefix("claude-"), let price = claudeInputPrice[String(low.dropFirst(7))] { return -price }
-    if low.contains("gpt-oss") { return 40 }
     let tokens = Set(low.split { !$0.isLetter && !$0.isNumber }.map(String.init))
+    if low.hasPrefix("claude-") {
+        if let price = claudeInputPrice[String(low.dropFirst(7))] { return -price }
+        let claudeFamily: [(Double, String)] = [(-10, "fable"), (-5, "opus"), (-3, "sonnet"), (-1, "haiku")]
+        if let hit = claudeFamily.first(where: { tokens.contains($0.1) }) { return hit.0 }
+    }
+    if low.contains("gpt-oss") { return 40 }
     let tiers: [(Double, Set<String>)] = [
         (10, ["fable", "opus", "sol", "neon", "daybreak", "ultra", "orchestrator", "pro"]),
         (30, ["haiku", "luna", "flash", "mini", "nano", "lite"]),
-        (20, ["sonnet", "astra", "terra", "carbon", "argon", "hydrogen"]),
+        (20, ["sonnet", "astra", "terra", "carbon", "argon", "hydrogen", "helium"]),
     ]
     return tiers.first { !$0.1.isDisjoint(with: tokens) }?.0 ?? 25
 }

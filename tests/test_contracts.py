@@ -447,7 +447,7 @@ _HARNESS_LIST_SITES = [  # (file, regex whose group 1 holds the list, names it m
     ("scripts/harness.py", r"TEXT_CONTROLS: [^=]+ = \{(.*?)\n\}", ()),  # argv's toolless permissions
     ("scripts/dash_rpc/turn.py", r"agent_label = \{(.*?)\}", ()),
     ("scripts/ade_basement.py", r"osc_app in \((.*?)\)", ()),
-    ("scripts/harness.py", r"for h, n in \((.*?)\):\n\s+if installed", ()),  # models(): every installed harness
+    ("scripts/harness.py", r"_MODEL_HARNESSES = \((.*?)\n\)", ()),  # models(): every installed harness
     ("scripts/chat.py", r'"Agents:.*?\((.*?)\) each run', ()),
     ("scripts/auto.py", r"--provider ([\w|]+)", ()),
     ("SKILL.md", r"--provider ([\w|]+)", ()),

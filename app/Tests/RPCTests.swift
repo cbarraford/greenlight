@@ -99,6 +99,28 @@ func runRPCUnitTests(check: (String, Bool) -> Void) {
     try? FileManager.default.removeItem(at: testCore.transcriptFile)
     try? FileManager.default.removeItem(at: testCore.questionsURL)
 
+    // 5b. TelemetryStore refreshes live on ModelSelector launch and debounces sibling selectors
+    let modelsMock = MockExecutor { remote, _, _ in
+        if remote.contains("harness.py models") {
+            return RPCResult(stdout: #"[{"id":"claude-opus-6","name":"Opus 6","harness":"claude","source":"live"}]"#, exitCode: 0)
+        }
+        return RPCResult(exitCode: 0)
+    }
+    let ts = TelemetryStore()
+    let t0 = Date(timeIntervalSince1970: 2_000_000_000)
+    ts.refreshModelsOnAppear(now: t0, using: modelsMock)
+    RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+    let firstLoaded = ts.modelDiscovery == .loaded && ts.availableModels.map(\.1) == ["claude-opus-6"]
+        && modelsMock.calls.count == 1 && modelsMock.calls[0].remote.contains("harness.py models --refresh")
+    ts.lastModelLoad = t0
+    ts.refreshModelsOnAppear(now: t0.addingTimeInterval(2), using: modelsMock)  // within debounce: skipped
+    let debounced = modelsMock.calls.count == 1
+    ts.refreshModelsOnAppear(now: t0.addingTimeInterval(TelemetryStore.modelAppearDebounce + 1), using: modelsMock)
+    RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+    let refreshedAgain = modelsMock.calls.count == 2 && modelsMock.calls[1].remote.contains("harness.py models --refresh")
+    check("rpc: TelemetryStore refreshes models on selector launch and debounces sibling mounts",
+          firstLoaded && debounced && refreshedAgain)
+
     // 6. SelfTest --filter suite-skipping selection logic
     var ran = [String]()
     let sampleSuites: [(name: String, run: () -> Void)] = [

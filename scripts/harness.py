@@ -38,6 +38,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Collection, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -45,6 +46,7 @@ import attach
 import bins
 import diag
 import harness_limits
+import harness_models
 import subscriptions
 import worktree_trust
 from _gl import harnesses_gen
@@ -545,88 +547,63 @@ def _id(h, slug):
 
 
 def _cli_rows(h, text):
-    for line in text.splitlines():
-        if h == "agy":
-            slug, sep, label = line.partition("\t")
-            if sep:
-                yield slug.strip(), label.strip() or slug.strip()
-        elif h == "opencode":
-            if "/" in line:
-                yield line.strip(), line.strip()
-        else:  # pi --list-models: provider, model, context, ...
-            cols = line.split()
-            if len(cols) >= 3 and cols[0].lower() != "provider" and cols[2][:1].isdigit():
-                slug = "/".join(cols[:2])
-                yield slug, slug
+    return iter(harness_models.cli_rows(h, text))
 
 
 def _valid_rows(rows):
-    if not isinstance(rows, list):
-        return []
-    return [(r[0], r[1]) for r in rows if isinstance(r, (tuple, list)) and len(r) == 2
-            and isinstance(r[0], str) and MODEL_RE.fullmatch(r[0]) and isinstance(r[1], str) and r[1].strip()]
+    return harness_models.valid_rows(rows, MODEL_RE)
 
 
-def _cli_models(h):
-    """Keep the last usable catalog if discovery fails after the daily refresh."""
+def _cli_models(h, *, refresh: bool = False):
+    """Keep the last usable catalog if discovery fails after the cache expires."""
     from greenlight import STATE
-    cache = STATE / f"models-{h}.json"
-    previous = []
-    try:
-        with cache.open() as f:
-            d = json.load(f)
-        previous = _valid_rows(d["models"])
-        if previous and 0 <= time.time() - d["t"] < 86400:
-            return previous, "cached"
-    except (OSError, ValueError, KeyError, TypeError):
-        pass
-    try:
-        cmd = [binary(h), "--list-models" if h == "pi" else "models"]
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=15, cwd=Path.home())
-        rows = _valid_rows(list(_cli_rows(h, result.stdout))) if result.returncode == 0 else []
-    except (OSError, UnicodeError, subprocess.SubprocessError):
-        rows = []
-    if not rows:
-        return previous, "stale cache" if previous else "unavailable"
-    from _gl import state_io  # noqa: PLC0415
-    with contextlib.suppress(OSError):
-        state_io.write_json_atomic(cache, {"t": time.time(), "models": rows})
-    return rows, "live"
+    return harness_models.discover_cli(h, STATE, MODEL_RE, binary, refresh=refresh, run_fn=subprocess.run)
 
 
-def _catalog(h):
+def _catalog(h, *, refresh: bool = False):
+    from greenlight import STATE
     if h == "claude":
-        return CLAUDE_MODELS, "bundled"
+        return harness_models.discover_claude(STATE, MODEL_RE, CLAUDE_MODELS, refresh=refresh)
     if h == "gemini":
-        return [("auto", "Auto"), ("pro", "Pro"), ("flash", "Flash")], "bundled"
-    if h != "codex":
-        return _cli_models(h)
-    rows = _valid_rows([(m["slug"], m.get("display_name") or m["slug"]) for m in _codex_cache()
-                        if m.get("visibility", "list") == "list"])
-    try:
-        age = time.time() - _codex_path().stat().st_mtime
-    except OSError:
-        age = float("inf")
-    return rows, ("cached" if 0 <= age < 86400 else "stale cache") if rows else "unavailable"
+        return harness_models.discover_gemini(STATE, MODEL_RE, binary, refresh=refresh, run_fn=subprocess.run)
+    if h == "codex":
+        return harness_models.discover_codex(STATE, MODEL_RE, _codex_cache, _codex_path, refresh=refresh)
+    return _cli_models(h, refresh=refresh)
 
 
-def models():
+_MODEL_HARNESSES = (
+    ("claude", "Claude"),
+    ("codex", "Codex"),
+    ("agy", "Antigravity"),
+    ("opencode", "OpenCode"),
+    ("pi", "Pi"),
+    ("gemini", "Gemini CLI"),
+)
+
+
+def models(*, refresh: bool = False):
     """Routable choices and a default per installed harness. Source describes the catalog on the default row."""
+    active = [(h, n) for h, n in _MODEL_HARNESSES if installed(h)]
+    if len(active) > 1:
+        with ThreadPoolExecutor(max_workers=len(active)) as pool:
+            catalogs = dict(zip([h for h, _ in active], pool.map(lambda item: _catalog(item[0], refresh=refresh), active), strict=True))
+    else:
+        catalogs = {h: _catalog(h, refresh=refresh) for h, _ in active}
     out = []
-    for h, n in (("claude", "Claude"), ("codex", "Codex"), ("agy", "Antigravity"),
-                 ("opencode", "OpenCode"), ("pi", "Pi"), ("gemini", "Gemini CLI")):
-        if installed(h):
-            rows, source = _catalog(h)
-            choices = dict(rows)
-            pinned = conf(h).get("model")
-            if isinstance(pinned, str) and MODEL_RE.fullmatch(pinned) and pinned not in choices:
-                if h != "codex" or not any(m["slug"] == pinned for m in _codex_cache()):
-                    out.append({"id": _id(h, pinned), "name": pinned, "harness": h, "source": "configured"})
-            for slug, label in choices.items():
-                if h == "agy" and not slug.startswith("gemini-"):
-                    label += " · agy"
-                out.append({"id": _id(h, slug), "name": label, "harness": h, "source": source})
-            out.append({"id": h, "name": f"{n} default", "harness": h, "source": source})
+    for h, n in active:
+        rows, source = catalogs[h]
+        choices = dict(rows)
+        pinned = conf(h).get("model")
+        if isinstance(pinned, str) and MODEL_RE.fullmatch(pinned) and pinned not in choices:
+            if h != "codex" or not any(m["slug"] == pinned for m in _codex_cache()):
+                out.append({"id": _id(h, pinned), "name": pinned, "harness": h, "source": "configured"})
+        for slug, label in choices.items():
+            if h == "agy" and not slug.startswith("gemini-"):
+                label += " · agy"
+            elif h == "gemini" and slug.startswith("gemini-"):
+                label += " · gemini"
+            out.append({"id": _id(h, slug), "name": label, "harness": h, "source": source})
+        out.append({"id": h, "name": f"{n} default", "harness": h, "source": source})
     return out
 
 
@@ -1081,6 +1058,8 @@ if __name__ == "__main__":
     diag.install("harness")
     if sys.argv[1:] == ["models"]:
         print(json.dumps(models()))
+    elif sys.argv[1:] == ["models", "--refresh"]:
+        print(json.dumps(models(refresh=True)))
     elif sys.argv[1:2] == ["route"] and len(sys.argv) == 3:
         print(json.dumps(route(sys.argv[2])))
     elif sys.argv[1:] == ["limits"]:

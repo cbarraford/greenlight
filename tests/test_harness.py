@@ -253,6 +253,7 @@ def test_models_lists_every_installed_harness(harness_env, gl_home, monkeypatch)
     (gl_home / "codex" / "models_cache.json").write_text(json.dumps({"models": [
         {"slug": "gpt-6-luna", "display_name": "GPT-6-Luna"}, {"slug": "secret", "visibility": "hide"}, {"slug": "astra-9"}]}))
     monkeypatch.setattr(harness, "installed", lambda n: n in ("claude", "codex", "agy"))
+    monkeypatch.setattr(harness.harness_models, "_fetch_claude_api", list)
     agy_out = "Fetching available models...\ngemini-4-neon-low\tGemini 4 Neon (Low)\nclaude-opus-5-5-high\tClaude Opus 5.5 (High)\n"
     calls = []
     def run(cmd, **kw):
@@ -269,7 +270,7 @@ def test_models_lists_every_installed_harness(harness_env, gl_home, monkeypatch)
     assert ms["agy"] == {"id": "agy", "name": "Antigravity default", "harness": "agy"}
     assert "opencode" not in ms and all(harness.route(i)[0] == m["harness"] for i, m in ms.items())
     harness.models()
-    assert len(calls) == 1  # agy's list is cached for a day
+    assert len(calls) == 1  # agy's list is cached for MODEL_CACHE_TTL
 
 
 def _codex_events(text, *items):
@@ -1355,7 +1356,9 @@ def test_restricted_fallback_distinguishes_missing_from_non_executable(gl_home, 
 def test_catalog_sources_and_stale_discovery(gl_home, monkeypatch):
     monkeypatch.setenv("CODEX_HOME", str(gl_home))
     monkeypatch.setattr(harness, "CONFIG", {"harnesses": {}})
-    for name, output in (("agy", "bad"), ("opencode", "vendor/model"), ("pi", "provider model context\nvendor lite 128K")):
+    monkeypatch.setattr(harness.harness_models, "_fetch_claude_api", list)
+    monkeypatch.setattr(harness.harness_models, "_fetch_codex_rpc", list)
+    for name, output in (("agy", "bad"), ("gemini", "bad"), ("opencode", "vendor/model"), ("pi", "provider model context\nvendor lite 128K")):
         exe = gl_home / name
         exe.write_text(f"#!/bin/sh\necho '{output}'\n")
         exe.chmod(0o700)
