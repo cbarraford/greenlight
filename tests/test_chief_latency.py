@@ -221,6 +221,65 @@ def test_chat_scope_sig_invalidates_on_control_file_change(tmp_path, monkeypatch
     assert s2 != s1
 
 
+def test_chat_run_warm_scope_cancel_and_concurrent_busy(gl_home, tmp_path, monkeypatch):
+    import chat
+    from chat_norm import Norm
+
+    monkeypatch.setenv("GREENLIGHT_WARM_CHIEF", "1")
+    chat_dir = str(tmp_path / "chat")
+    os.makedirs(chat_dir, exist_ok=True)
+    monkeypatch.setattr(chat, "DIR", chat_dir)
+    monkeypatch.setattr(chat, "SCOPE_DIR", None)
+    monkeypatch.setattr(chat, "SCOPE_EXPECTED", None)
+    monkeypatch.setattr(chat, "SCOPE_TURN_TOKEN", None)
+    fake = tmp_path / "slow-claude"
+    fake.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys, time\n"
+        "for line in sys.stdin:\n"
+        "    msg = json.loads(line)\n"
+        "    text = msg['message']['content']\n"
+        "    if text == 'silent':\n"
+        "        time.sleep(30)\n"
+        "    time.sleep(0.4)\n"
+        "    print(json.dumps({'type': 'result', 'result': f'ok:{text}', 'is_error': False, 'session_id': 's-busy'}), flush=True)\n"
+    )
+    fake.chmod(0o700)
+    emitted: list[dict] = []
+    monkeypatch.setattr(chat, "emit", lambda **kw: emitted.append(kw))
+    cmd = [str(fake), "-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages"]
+    try:
+        # 1) Concurrent second turn gets "busy" and falls back (returns None) WITHOUT killing Turn 1!
+        t1_res: list[object] = []
+        t1 = threading.Thread(target=lambda: t1_res.append(chat._run_warm(cmd, "claude", "first", Norm())))
+        t1.start()
+        time.sleep(0.15)
+        res2 = chat._run_warm(cmd, "claude", "second", Norm())
+        assert res2 is None  # clean cold fallback on busy
+        t1.join(timeout=5)
+        assert t1_res and t1_res[0] == (None, None)  # Turn 1 still finished cleanly!
+
+        # 2) Scope cancellation while warm child is silently blocked does not deadlock and returns "Stopped" (not None).
+        (tmp_path / "chat" / chat.ACTIVE_TURN).write_text(json.dumps({"token": "tok1", "cancelled": False}))
+        monkeypatch.setattr(chat, "SCOPE_DIR", chat_dir)
+        monkeypatch.setattr(chat, "SCOPE_TURN_TOKEN", "tok1")
+
+        def cancel_soon():
+            time.sleep(0.15)
+            (tmp_path / "chat" / chat.ACTIVE_TURN).write_text(json.dumps({"token": "tok1", "cancelled": True}))
+
+        tc = threading.Thread(target=cancel_soon)
+        tc.start()
+        t0 = time.monotonic()
+        res_cancel = chat._run_warm(cmd, "claude", "silent", Norm())
+        elapsed = time.monotonic() - t0
+        tc.join()
+        assert elapsed < 2.0
+        assert res_cancel is not None and res_cancel[1] == "Stopped"
+    finally:
+        warm_pool.reset(chat_dir)
+
+
 def test_process_start_live_and_missing():
     b1 = gl_proc.process_start(os.getpid())
     b2 = gl_proc.process_start(os.getpid())

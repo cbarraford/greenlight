@@ -227,8 +227,12 @@ class _WarmWorker:
         with ctrl:
             ctrl.settimeout(0.2)
             try:
-                req, _ = _read_req(ctrl, limit=65536)
+                req, too_large = _read_req(ctrl, limit=65536)
             except (OSError, ValueError):
+                return False
+            if too_large:
+                with contextlib.suppress(OSError):
+                    ctrl.sendall(b'{"_warm_err":"busy"}\n')
                 return False
             if not req:
                 return False
@@ -327,18 +331,8 @@ def serve_forever(chat_dir: str) -> int:
     lock_fd = _acquire_daemon_lock(chat_dir)
     if lock_fd is None:
         return 0  # another live warm daemon already owns this chat_dir
-    sp = sock_path(chat_dir)
-    with contextlib.suppress(OSError):
-        os.unlink(sp)
-    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    old_umask = os.umask(0o177)
-    try:
-        srv.bind(sp)
-        with contextlib.suppress(OSError):
-            os.chmod(sp, 0o600)
-        srv.listen(4)
-    finally:
-        os.umask(old_umask)
+    sp: str | None = None
+    srv: socket.socket | None = None
     worker = _WarmWorker(chat_dir)
     stop = False
 
@@ -349,6 +343,18 @@ def serve_forever(chat_dir: str) -> int:
     signal.signal(signal.SIGTERM, _on_term)
     signal.signal(signal.SIGHUP, signal.SIG_IGN)
     try:
+        sp = sock_path(chat_dir)
+        with contextlib.suppress(OSError):
+            os.unlink(sp)
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        old_umask = os.umask(0o177)
+        try:
+            srv.bind(sp)
+            with contextlib.suppress(OSError):
+                os.chmod(sp, 0o600)
+            srv.listen(4)
+        finally:
+            os.umask(old_umask)
         while not stop:
             ready, _, _ = select.select([srv], [], [], IDLE_TIMEOUT)
             if not ready:
@@ -361,9 +367,11 @@ def serve_forever(chat_dir: str) -> int:
                 _handle_conn(conn, worker, srv)
     finally:
         worker.kill_child()
-        srv.close()
-        with contextlib.suppress(OSError):
-            os.unlink(sp)
+        if srv is not None:
+            srv.close()
+        if sp is not None:
+            with contextlib.suppress(OSError):
+                os.unlink(sp)
         with contextlib.suppress(OSError):
             fcntl.flock(lock_fd, fcntl.LOCK_UN)
         os.close(lock_fd)
@@ -458,8 +466,13 @@ class WarmStreamProc:
     def wait(self, timeout: float | None = None) -> int:
         return 1 if self.returncode is None else self.returncode
 
-    def close(self) -> None:
+    def abort(self) -> None:
+        """Unblock a thread/signal-interrupted reader on `stdout` without touching BufferedReader.close()."""
         with contextlib.suppress(OSError):
+            self._conn.shutdown(socket.SHUT_RDWR)
+
+    def close(self) -> None:
+        with contextlib.suppress(OSError, RuntimeError):
             self.stdout.close()
         with contextlib.suppress(OSError):
             self._conn.close()

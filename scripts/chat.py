@@ -1650,8 +1650,8 @@ def _run_warm(cmd, engine, text, norm, *, check=False, guard=None, defer_done=Fa
     done_ev = threading.Event()
 
     def _kill_warm():
-        wp.close()
         _cc_warm.reset(DIR)
+        wp.abort()
 
     def _watch_warm_scope():
         while not done_ev.is_set():
@@ -1669,7 +1669,12 @@ def _run_warm(cmd, engine, text, norm, *, check=False, guard=None, defer_done=Fa
         if early:
             return sid, early
         if not state["done"] and not norm.text and not norm.chars and not norm.running and not norm.cmds:
-            _cc_warm.reset(DIR)
+            with scope_lock():
+                stale = not scope_current_unlocked()
+            if stale or wp.returncode in (-15, 143):
+                return sid, "Stopped"
+            if not (stderr_buf and stderr_buf[-1] in ("busy", "request_too_large")):
+                _cc_warm.reset(DIR)
             return None  # warm child failed before output: fall back cleanly to cold Popen
         if wp.returncode is None:
             wp.returncode = 0 if state["done"] else 1

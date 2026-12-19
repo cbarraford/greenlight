@@ -240,11 +240,7 @@ protocol RemoteExecutor {
              onFinish: @escaping (RPCResult) -> Void) -> Process
 
     /// Streams stdout lines on the main thread and delivers the final `RPCResult` (stderrTail, exitCode, isUsageError) on exit.
-    @discardableResult
-    func stream(_ remote: String, on h: String, stdin: String, mux: Bool, keepStdin: Bool,
-                onLine: @escaping (String) -> Void, onFinish: @escaping (RPCResult) -> Void) -> Process
-
-    /// Streaming variant that notifies `onReplace` if a fast-failing multiplexed slave falls back to a direct process.
+    /// `onReplace` fires if a fast-failing multiplexed slave falls back to a direct process.
     @discardableResult
     func stream(_ remote: String, on h: String, stdin: String, mux: Bool, keepStdin: Bool,
                 onReplace: ((Process) -> Void)?, onLine: @escaping (String) -> Void,
@@ -267,15 +263,9 @@ extension RemoteExecutor {
 
     @discardableResult
     func stream(_ remote: String, on h: String = host, stdin: String = "", mux: Bool = true, keepStdin: Bool = false,
+                onReplace: ((Process) -> Void)? = nil,
                 onLine: @escaping (String) -> Void = { _ in }, onFinish: @escaping (RPCResult) -> Void = { _ in }) -> Process {
-        stream(remote, on: h, stdin: stdin, mux: mux, keepStdin: keepStdin, onLine: onLine, onFinish: onFinish)
-    }
-
-    @discardableResult
-    func stream(_ remote: String, on h: String = host, stdin: String = "", mux: Bool = true, keepStdin: Bool = false,
-                onReplace: ((Process) -> Void)?,
-                onLine: @escaping (String) -> Void = { _ in }, onFinish: @escaping (RPCResult) -> Void = { _ in }) -> Process {
-        stream(remote, on: h, stdin: stdin, mux: mux, keepStdin: keepStdin, onLine: onLine, onFinish: onFinish)
+        stream(remote, on: h, stdin: stdin, mux: mux, keepStdin: keepStdin, onReplace: onReplace, onLine: onLine, onFinish: onFinish)
     }
 }
 
@@ -285,12 +275,6 @@ final class SSHExecutor: RemoteExecutor {
     func run(_ remote: String, on h: String, stdin: String, mux: Bool,
              onFinish: @escaping (RPCResult) -> Void) -> Process {
         exec(remote, on: h, stdin: stdin, mux: mux, keepStdin: false, captureStdout: true, onReplace: nil, onLine: { _ in }, onFinish: onFinish)
-    }
-
-    @discardableResult
-    func stream(_ remote: String, on h: String, stdin: String, mux: Bool, keepStdin: Bool,
-                onLine: @escaping (String) -> Void, onFinish: @escaping (RPCResult) -> Void) -> Process {
-        exec(remote, on: h, stdin: stdin, mux: mux, keepStdin: keepStdin, captureStdout: false, onReplace: nil, onLine: onLine, onFinish: onFinish)
     }
 
     @discardableResult
@@ -443,7 +427,8 @@ final class MockExecutor: RemoteExecutor {
 
     @discardableResult
     func stream(_ remote: String, on h: String, stdin: String, mux: Bool, keepStdin: Bool,
-                onLine: @escaping (String) -> Void, onFinish: @escaping (RPCResult) -> Void) -> Process {
+                onReplace: ((Process) -> Void)?, onLine: @escaping (String) -> Void,
+                onFinish: @escaping (RPCResult) -> Void) -> Process {
         calls.append(Call(remote: remote, host: h, stdin: stdin, mux: mux, isStream: true))
         if let sh = streamHandler {
             sh(remote, h, stdin, onLine, onFinish)
