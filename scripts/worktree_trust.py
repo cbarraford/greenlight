@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 import ade_common
+import diag
 import greenlight
 
 _REVIEW_BRANCH_RE = re.compile(r"^(?:(?:mr|pr)-\d+(?:-.*)?|(?:pull|pr|mr|merge-requests)/\d+(?:/.*)?)$", re.I)
@@ -334,45 +335,171 @@ def is_own_worktree(path: str) -> bool:
     return _match_ledger_state(path, "own")
 
 
-def _checked_out_untrusted(repo_path: str, branch: str) -> bool:
-    """True when `branch` is checked out in a worktree its ledger, goal or scan verdict marks untrusted (no branch flag
-    needed), so a child cut from that branch doesn't get the session trust its checkout is denied."""
+_GIT_CACHE_LOCK = threading.Lock()
+_BRANCH_CFG_CACHE: dict[str, tuple[tuple[Any, ...], dict[str, dict[str, str]]]] = {}
+_WT_BRANCHES_CACHE: dict[str, tuple[tuple[Any, ...], dict[str, list[str]]]] = {}
+
+
+def _git_head_fast(path: str) -> tuple[bool, str, str]:
+    """Return (is_git, common_dir, branch) without spawning git when `path` is a worktree root."""
+    if not os.path.isdir(path):
+        return False, "", ""
+    dot_git = Path(path) / ".git"
+    git_dir: Path | None = None
+    if dot_git.is_dir():
+        git_dir = dot_git
+    elif dot_git.is_file():
+        with contextlib.suppress(OSError):
+            first = dot_git.read_text(encoding="utf-8", errors="replace").splitlines()[0].strip()
+            if first.startswith("gitdir:"):
+                raw = first.removeprefix("gitdir:").strip()
+                cand = Path(raw) if os.path.isabs(raw) else (Path(path) / raw)
+                if cand.is_dir():
+                    git_dir = cand
+    if git_dir is not None:
+        common = git_dir
+        cd_file = git_dir / "commondir"
+        if cd_file.is_file():
+            with contextlib.suppress(OSError):
+                rel = cd_file.read_text(encoding="utf-8", errors="replace").strip()
+                if rel:
+                    common = Path(rel) if os.path.isabs(rel) else (git_dir / rel)
+        with contextlib.suppress(OSError):
+            head = (git_dir / "HEAD").read_text(encoding="utf-8", errors="replace").strip()
+            branch = head.removeprefix("ref: refs/heads/") if head.startswith("ref: refs/heads/") else ""
+            return True, str(common.resolve()), branch
+    # Fallback for subdirectories inside a git repo
+    gdir = ade_common.git(path, "rev-parse", "--git-dir")
+    if not gdir:
+        return False, "", ""
+    cdir = ade_common.git(path, "rev-parse", "--git-common-dir") or gdir
+    branch = ade_common.git(path, "symbolic-ref", "--short", "-q", "HEAD")
+    common_p = Path(cdir) if os.path.isabs(cdir) else (Path(path) / cdir)
+    return True, str(common_p.resolve()), branch
+
+
+def _branch_config(repo_path: str, common_dir: str = "") -> dict[str, dict[str, str]]:
+    """Read all `branch.*` git config entries in a single git call, cached by config stat_key."""
+    cache_key: tuple[Any, ...] | None = None
+    if common_dir:
+        cfg_file = Path(common_dir) / "config"
+        with contextlib.suppress(OSError):
+            cache_key = diag.stat_key(cfg_file, cfg_file.stat())
+        if cache_key is not None:
+            with _GIT_CACHE_LOCK:
+                hit = _BRANCH_CFG_CACHE.get(common_dir)
+                if hit is not None and hit[0] == cache_key:
+                    return hit[1]
+    out: dict[str, dict[str, str]] = {}
+    raw = ade_common.git(repo_path, "config", "--get-regexp", r"^branch\.")
+    for line in raw.splitlines():
+        parts = line.split(None, 1)
+        if len(parts) != 2 or not parts[0].startswith("branch."):
+            continue
+        rest = parts[0].removeprefix("branch.")
+        if "." not in rest:
+            continue
+        bname, field = rest.rsplit(".", 1)
+        out.setdefault(bname, {})[field.lower()] = parts[1]
+    if common_dir and cache_key is not None:
+        with _GIT_CACHE_LOCK:
+            _BRANCH_CFG_CACHE[common_dir] = (cache_key, out)
+    return out
+
+
+def _wt_state_key(common_dir: str) -> tuple[Any, ...] | None:
+    """Stat key covering main HEAD, worktrees dir, and each linked worktree's HEAD."""
+    try:
+        cd = Path(common_dir)
+        parts: list[Any] = [diag.stat_key(cd / "HEAD", (cd / "HEAD").stat())]
+        wt_dir = cd / "worktrees"
+        if wt_dir.is_dir():
+            parts.append(wt_dir.stat().st_mtime_ns)
+            for child in sorted(wt_dir.iterdir()):
+                hf = child / "HEAD"
+                if hf.is_file():
+                    parts.append((child.name, diag.stat_key(hf, hf.stat())))
+        return tuple(parts)
+    except OSError:
+        return None
+
+
+def _worktree_branches(repo_path: str, common_dir: str = "") -> dict[str, list[str]]:
+    """Map branch name -> checked-out worktree paths in a single git call, cached by HEAD stat keys."""
+    skey = _wt_state_key(common_dir) if common_dir else None
+    if common_dir and skey is not None:
+        with _GIT_CACHE_LOCK:
+            hit = _WT_BRANCHES_CACHE.get(common_dir)
+            if hit is not None and hit[0] == skey:
+                return hit[1]
+    mapping: dict[str, list[str]] = {}
     path = ""
     for line in ade_common.git(repo_path, "worktree", "list", "--porcelain").splitlines():
         if line.startswith("worktree "):
             path = line.removeprefix("worktree ")
-        elif line == f"branch refs/heads/{branch}" and path and (
-                _match_ledger_state(path, "untrusted") or _untrusted_scan_or_goal(path)):
+        elif line.startswith("branch refs/heads/") and path:
+            bname = line.removeprefix("branch refs/heads/")
+            mapping.setdefault(bname, []).append(path)
+    if common_dir and skey is not None:
+        with _GIT_CACHE_LOCK:
+            _WT_BRANCHES_CACHE[common_dir] = (skey, mapping)
+    return mapping
+
+
+def _checked_out_untrusted(repo_path: str, branch: str, common_dir: str = "") -> bool:
+    """True when `branch` is checked out in a worktree its ledger, goal or scan verdict marks untrusted (no branch flag
+    needed), so a child cut from that branch doesn't get the session trust its checkout is denied."""
+    for path in _worktree_branches(repo_path, common_dir).get(branch, ()):
+        if _match_ledger_state(path, "untrusted") or _untrusted_scan_or_goal(path):
             return True
     return False
 
 
-def _marked_untrusted(repo_path: str, branch: str) -> bool:
+def _marked_untrusted(
+    repo_path: str,
+    branch: str,
+    cfg: dict[str, dict[str, str]] | None = None,
+    common_dir: str = "",
+) -> bool:
     """`branch`'s own verdict: a review-style name, the untrusted flag, or an untrusted checkout of it."""
-    return bool(_REVIEW_BRANCH_RE.match(branch)) or _checked_out_untrusted(repo_path, branch) or ade_common.git(
-        repo_path, "config", "--type=bool", "--get", f"branch.{branch}.{_UNTRUSTED_KEY}") == "true"
+    if _REVIEW_BRANCH_RE.match(branch) or _checked_out_untrusted(repo_path, branch, common_dir):
+        return True
+    bcfg = (cfg if cfg is not None else _branch_config(repo_path, common_dir)).get(branch, {})
+    return bcfg.get(_UNTRUSTED_KEY.lower(), "").strip().lower() in ("true", "yes", "on", "1")
 
 
-def _untrusted_branch(repo_path: str, branch: str, _seen: frozenset[str] = frozenset()) -> bool:
+def _untrusted_branch(
+    repo_path: str,
+    branch: str,
+    _seen: frozenset[str] = frozenset(),
+    *,
+    cfg: dict[str, dict[str, str]] | None = None,
+    common_dir: str = "",
+) -> bool:
     """True when `branch` is a review branch, flagged, checked out in an untrusted worktree, its git tracking config
     points outside origin/refs/heads, or it tracks a local branch (`git branch --track`) that is itself untrusted."""
-    if not branch or _marked_untrusted(repo_path, branch):
+    if not common_dir:
+        _, common_dir, _ = _git_head_fast(repo_path)
+    if cfg is None:
+        cfg = _branch_config(repo_path, common_dir)
+    if not branch or _marked_untrusted(repo_path, branch, cfg, common_dir):
         return True
-    remote = ade_common.git(repo_path, "config", "--get", f"branch.{branch}.remote")
+    bcfg = cfg.get(branch, {})
+    remote = bcfg.get("remote", "")
     if remote and remote not in ("origin", "."):
         return True
-    push_remote = ade_common.git(repo_path, "config", "--get", f"branch.{branch}.pushRemote")
+    push_remote = bcfg.get("pushremote", "")
     if push_remote and push_remote not in ("origin", "."):
         return True
-    merge_ref = ade_common.git(repo_path, "config", "--get", f"branch.{branch}.merge")
+    merge_ref = bcfg.get("merge", "")
     if not merge_ref:
         return False
     if not merge_ref.startswith("refs/heads/"):
         return True
     up, seen = merge_ref.removeprefix("refs/heads/"), _seen | {branch}
     if remote == "origin":  # origin/<up>: only its local twin's own verdict, never where that copy tracks
-        return up != branch and _marked_untrusted(repo_path, up)
-    return up not in seen and _untrusted_branch(repo_path, up, seen)  # `git branch --track <local>`: that branch's verdict
+        return up != branch and _marked_untrusted(repo_path, up, cfg, common_dir)
+    return up not in seen and _untrusted_branch(repo_path, up, seen, cfg=cfg, common_dir=common_dir)
 
 
 def _is_foreign_base(main: str, base: str | None) -> bool:
@@ -397,10 +524,10 @@ def _is_foreign_base(main: str, base: str | None) -> bool:
 
 def _untrusted_git_worktree(path: str) -> bool:
     """True when the live git checkout at `path` is detached, a review branch, or tracks a non-origin/PR ref."""
-    if not os.path.isdir(path) or not ade_common.git(path, "rev-parse", "--git-dir"):
+    is_git, common_dir, branch = _git_head_fast(path)
+    if not is_git:
         return False
-    branch = ade_common.git(path, "symbolic-ref", "--short", "-q", "HEAD")
-    return _untrusted_branch(path, branch)
+    return _untrusted_branch(path, branch, common_dir=common_dir)
 
 
 def _matches_any_path(candidate: str, targets: list[str]) -> bool:
