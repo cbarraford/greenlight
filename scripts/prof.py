@@ -217,7 +217,7 @@ def _exec_profiled(args: argparse.Namespace) -> int:
     except SystemExit as exc:
         code = exc.code
         if isinstance(code, int):
-            exit_code = code
+            exit_code = int(code)
         elif code is None:
             exit_code = 0
         else:

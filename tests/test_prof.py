@@ -270,6 +270,15 @@ Total number in stack:
         self.assertTrue(out_boom.exists())
         self.assertEqual(json.loads(out_boom.read_text(encoding="utf-8"))["exit_code"], 1)
 
+        bool_exit = Path(self.td.name) / "bool_exit.py"
+        bool_exit.write_text("import sys\nsys.exit(True)\n", encoding="utf-8")
+        out_bool = Path(self.td.name) / "bool.prof.json"
+        rc_bool = prof.main(["py", "--out", str(out_bool), str(bool_exit)])
+        self.assertEqual(rc_bool, 1)
+        bool_payload = json.loads(out_bool.read_text(encoding="utf-8"))
+        self.assertIs(type(bool_payload["exit_code"]), int)
+        self.assertEqual(bool_payload["exit_code"], 1)
+
     def test_build_trace_rejects_bool_ts_and_nonfinite_and_list_handles_corrupt(self) -> None:
         events = [
             {"ts": True, "secs": 0.5, "kind": "cmd"},
