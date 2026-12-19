@@ -57,7 +57,9 @@ GEMINI_FALLBACK_MODELS: list[tuple[str, str]] = [
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[()#][A-Za-z0-9]")
 _GEMINI_TEXT_ROW_RE = re.compile(r"^([A-Za-z0-9][\w.:/-]{0,79})\s+\(([^)]+)\)\s*$")
-_GEMINI_MODELS_HELP_RE = re.compile(r"(?m)^[ \t]{0,4}(?:gemini[ \t]+)?models(?:[ \t]{2,}|\t|[ \t]*$)")
+_GEMINI_MODELS_HELP_RE = re.compile(
+    r"(?m)^[ \t]{0,4}(?:gemini[ \t]+)?models(?:[ \t]+(?:\[[^\]\s]+\]|<[^>\s]+>))?(?:[ \t]{2,}|\t|[ \t]*$)"
+)
 
 _ACTIVE_STATE_DIR: contextvars.ContextVar[Path | None] = contextvars.ContextVar("_ACTIVE_STATE_DIR", default=None)
 
@@ -563,6 +565,8 @@ def discover_cli(
                     timeout=_CLI_TIMEOUT,
                     cwd=Path.home(),
                 )
+            except subprocess.TimeoutExpired:
+                continue
             except (OSError, UnicodeError, subprocess.SubprocessError):
                 return []
             if result.returncode == 0:

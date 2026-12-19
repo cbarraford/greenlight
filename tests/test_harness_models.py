@@ -315,7 +315,17 @@ def test_gemini_discovers_json_text_wrappers_and_gates_on_help(
         assert kw.get("stdin") == subprocess.DEVNULL
         calls.append(cmd)
         if cmd[-1] == "--help":
-            return subprocess.CompletedProcess(cmd, 0, stdout="Commands:\n  gemini models  List available models\n", stderr="")
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=(
+                    "Commands:\n"
+                    "  gemini extensions <command>  Manage Gemini CLI extensions.\n"
+                    "  gemini models [command]      Manage or list Gemini models.\n"
+                    "  gemini [query..]             Launch Gemini CLI  [default]\n"
+                ),
+                stderr="",
+            )
         return subprocess.CompletedProcess(
             cmd,
             0,
@@ -328,14 +338,14 @@ def test_gemini_discovers_json_text_wrappers_and_gates_on_help(
     assert rows == [("auto", "Auto"), ("gemini-4.5-pro", "gemini-4.5-pro"), ("gemini-4.5-flash", "Gemini 4.5 Flash")]
     assert calls == [["gemini", "--help"], ["gemini", "models", "-o", "json"]]
 
-    # Text fallback when `-o json` exits non-zero
+    # Text fallback when `-o json` exits non-zero (also accepts `<command>` arg form in --help)
     text_calls: list[list[str]] = []
     text_out = "Available Gemini Models:\n\nauto (Auto)\n  Description: x\n\ngemini-5-pro (Gemini 5 Pro)\n"
 
     def fake_text_run(cmd: list[str], **kw: object) -> subprocess.CompletedProcess[str]:
         text_calls.append(cmd)
         if cmd[-1] == "--help":
-            return subprocess.CompletedProcess(cmd, 0, stdout="Commands:\n  models  List models\n", stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout="Commands:\n  models <command>  List models\n", stderr="")
         if "-o" in cmd:
             return subprocess.CompletedProcess(cmd, 2, stdout="", stderr="unknown option -o")
         return subprocess.CompletedProcess(cmd, 0, stdout=text_out, stderr="")
@@ -407,17 +417,46 @@ def test_opencode_refresh_falls_back_when_flag_unsupported(isolated: Path) -> No
     assert src == "live" and rows == [("vendor/new-model", "vendor/new-model")]
     assert seen == [["opencode", "models", "--refresh"], ["opencode", "models"]]
 
-    # Timeout/OSError stops immediately without doubling the timeout hang
-    seen_timeout: list[list[str]] = []
+    # Timeout on `--refresh` falls back to plain `opencode models` even with no prior cache
+    (isolated / "models-opencode.json").unlink()
+    seen_refresh_timeout: list[list[str]] = []
 
-    def fake_timeout(cmd: list[str], **kw: object) -> subprocess.CompletedProcess[str]:
-        seen_timeout.append(cmd)
+    def fake_refresh_timeout(cmd: list[str], **kw: object) -> subprocess.CompletedProcess[str]:
+        seen_refresh_timeout.append(cmd)
+        if "--refresh" in cmd:
+            raise subprocess.TimeoutExpired(cmd, 15)
+        return subprocess.CompletedProcess(cmd, 0, stdout="vendor/cached-local\n", stderr="")
+
+    rows_rt, src_rt = harness_models.discover_cli(
+        "opencode", isolated, harness.MODEL_RE, lambda _: "opencode", refresh=True, run_fn=fake_refresh_timeout
+    )
+    assert src_rt == "live" and rows_rt == [("vendor/cached-local", "vendor/cached-local")]
+    assert seen_refresh_timeout == [["opencode", "models", "--refresh"], ["opencode", "models"]]
+
+    # If both `--refresh` and plain `opencode models` time out, fall back to stale cache
+    seen_both_timeout: list[list[str]] = []
+
+    def fake_both_timeout(cmd: list[str], **kw: object) -> subprocess.CompletedProcess[str]:
+        seen_both_timeout.append(cmd)
         raise subprocess.TimeoutExpired(cmd, 15)
 
-    rows_t, src_t = harness_models.discover_cli(
-        "opencode", isolated, harness.MODEL_RE, lambda _: "opencode", refresh=True, run_fn=fake_timeout
+    rows_bt, src_bt = harness_models.discover_cli(
+        "opencode", isolated, harness.MODEL_RE, lambda _: "opencode", refresh=True, run_fn=fake_both_timeout
     )
-    assert src_t == "stale cache" and rows_t == rows and seen_timeout == [["opencode", "models", "--refresh"]]
+    assert src_bt == "stale cache" and rows_bt == rows_rt
+    assert seen_both_timeout == [["opencode", "models", "--refresh"], ["opencode", "models"]]
+
+    # OSError (e.g. missing binary) stops immediately without retrying plain `opencode models`
+    seen_oserr: list[list[str]] = []
+
+    def fake_oserr(cmd: list[str], **kw: object) -> subprocess.CompletedProcess[str]:
+        seen_oserr.append(cmd)
+        raise FileNotFoundError("opencode")
+
+    rows_oe, src_oe = harness_models.discover_cli(
+        "opencode", isolated, harness.MODEL_RE, lambda _: "opencode", refresh=True, run_fn=fake_oserr
+    )
+    assert src_oe == "stale cache" and rows_oe == rows_rt and seen_oserr == [["opencode", "models", "--refresh"]]
 
 
 def test_parallel_models_preserves_order_and_isolates_provider_crash(
