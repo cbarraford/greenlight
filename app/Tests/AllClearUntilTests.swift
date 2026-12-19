@@ -1,0 +1,340 @@
+import AppKit
+import Foundation
+import SwiftUI
+
+func runAllClearUntilUnitTests(check: (String, Bool) -> Void) {
+    let savedQuiet = ud.bool(forKey: "quiet")
+    let savedRounds = ud.object(forKey: "roundTimes")
+    let savedBudget = ud.object(forKey: "bannerBudget")
+    let savedInterrupt = ud.object(forKey: "alwaysInterrupt")
+    let savedAwayEn = ud.object(forKey: AwayHours.enabledKey)
+    let savedAwayStart = ud.object(forKey: AwayHours.startKey)
+    let savedAwayEnd = ud.object(forKey: AwayHours.endKey)
+    defer {
+        ud.set(savedQuiet, forKey: "quiet")
+        if let v = savedRounds { ud.set(v, forKey: "roundTimes") } else { ud.removeObject(forKey: "roundTimes") }
+        if let v = savedBudget { ud.set(v, forKey: "bannerBudget") } else { ud.removeObject(forKey: "bannerBudget") }
+        if let v = savedInterrupt { ud.set(v, forKey: "alwaysInterrupt") } else { ud.removeObject(forKey: "alwaysInterrupt") }
+        if let v = savedAwayEn { ud.set(v, forKey: AwayHours.enabledKey) } else { ud.removeObject(forKey: AwayHours.enabledKey) }
+        if let v = savedAwayStart { ud.set(v, forKey: AwayHours.startKey) } else { ud.removeObject(forKey: AwayHours.startKey) }
+        if let v = savedAwayEnd { ud.set(v, forKey: AwayHours.endKey) } else { ud.removeObject(forKey: AwayHours.endKey) }
+    }
+
+    var cal = Calendar.current
+    cal.timeZone = TimeZone.current
+    let today = cal.dateComponents([.year, .month, .day], from: Date())
+    func at(_ h: Int, _ m: Int = 0) -> Date {
+        cal.date(from: DateComponents(year: today.year, month: today.month, day: today.day, hour: h, minute: m, second: 0))!
+    }
+
+    let c = Core(session: 0)
+    defer {
+        c.resetBannerBudget()
+        c.pendingRound = nil
+        try? FileManager.default.removeItem(at: c.transcriptFile)
+        try? FileManager.default.removeItem(at: c.questionsURL)
+    }
+    ud.set(false, forKey: "quiet")
+    c.awayCalendar = cal
+    c.awayHoursEnabled = true
+    c.awayStartMinutes = 3 * 60
+    c.awayEndMinutes = 8 * 60
+    c.roundTimes = ["08:30", "12:30", "16:30", "00:30"]
+    c.bannerBudget = 3
+    c.alwaysInterrupt = Core.defaultAlwaysInterrupt
+    c.resetBannerBudget()
+    c.questions = []
+    c.pucks = []
+    c.pendingRound = nil
+
+    // 1. nextRoundSlot: mid-day, exact-slot rollover, overnight rollover, away-held slot clamping, empty schedule
+    check("#650 nextRoundSlot: mid-day, exact slot, overnight, away clamp, and empty",
+          c.nextRoundSlot(after: at(14, 0), calendar: cal) == "16:30"
+          && c.nextRoundSlot(after: at(12, 30), calendar: cal) == "16:30"
+          && c.nextRoundSlot(after: at(17, 0), calendar: cal) == "00:30"
+          && c.nextRoundSlot(after: at(4, 0), calendar: cal) == "08:30")
+    c.roundTimes = ["04:30", "12:30"]
+    check("#650 nextRoundSlot: a round falling inside away hours resolves to away wake time",
+          c.nextRoundSlot(after: at(4, 0), calendar: cal) == "08:00")
+    c.roundTimes = []
+    check("#650 nextRoundSlot: empty schedule returns nil", c.nextRoundSlot(after: at(14, 0), calendar: cal) == nil)
+    c.roundTimes = ["08:30", "12:30", "16:30", "00:30"]
+
+    // 2. Clear state: "All clear until 16:30 · 31 working" and rounds-off / away-hours variants
+    var clock = at(14, 0)
+    c.awayClock = { clock }
+    let clearSt = c.currentDeskStatus(workingCount: 31, now: clock, calendar: cal)
+    check("#650 clear state: exact copy with working count and budget detail",
+          clearSt.state == .clear
+          && clearSt.line == "All clear until 16:30 · 31 working"
+          && clearSt.detail.contains("3 of 3"))
+    let clearIdle = c.currentDeskStatus(workingCount: 0, now: clock, calendar: cal)
+    check("#650 clear state: omits working suffix when 0 working",
+          clearIdle.state == .clear && clearIdle.line == "All clear until 16:30")
+
+    // 3. Round pending state from Desk-only pings: "2 decisions in the 12:30 round", zero banner waiting
+    clock = at(11, 0)
+    c.ping(#"{"ts": 1797505000, "text": "ws-d1: review verdict?\nOptions: Approve | Hold", "key": "d1", "ping_kind": "review-verdict", "delivery": "desk"}"#)
+    c.ping(#"{"ts": 1797505010, "text": "ws-d2: merge ready?\nOptions: Merge | Wait", "key": "d2", "ping_kind": "merge-held", "delivery": "desk"}"#)
+    let roundSt = c.currentDeskStatus(workingCount: 4, now: clock, calendar: cal)
+    check("#650 round pending: Desk items produce '2 decisions in the 12:30 round' with zero bannerWaiting",
+          roundSt.state == .roundPending
+          && roundSt.line == "2 decisions in the 12:30 round"
+          && roundSt.bannerWaiting == 0
+          && c.appScopedBannerWaiting.isEmpty)
+
+    // 4. Banner waiting + promise-breaker reasons (budget interrupt vs always-interrupt vs budget-deferred 4th)
+    c.questions = []; c.resetBannerBudget(); c.bannerBudget = 2; c.lastBanner = nil
+    clock = at(14, 15)
+    c.ping(#"{"ts": 1797516900, "text": "ws-b1: stuck on test?\nOptions: Retry | Skip", "key": "b1", "ping_kind": "agent-stuck", "delivery": "banner"}"#)
+    let b1Sub = c.lastBanner?["subtitle"] as? String ?? ""
+    let b1St = c.currentDeskStatus(workingCount: 5, now: clock, calendar: cal)
+    check("#650 banner waiting: within-budget banner explains why it couldn't wait and shows in DeskStatus",
+          b1Sub.contains("16:30") && b1Sub.contains("agent stuck") && b1Sub.contains("1/2 today")
+          && b1St.state == .bannerWaiting
+          && b1St.line == "Needs you · agent stuck"
+          && b1St.detail.contains("1/2 today")
+          && c.appScopedBannerWaiting.count == 1)
+
+    // Spend 2nd slot, then 3rd is deferred to next round (NOT bannerWaiting!)
+    c.lastBanner = nil
+    c.ping(#"{"ts": 1797516910, "text": "ws-b2: watch check?\nOptions: Go | Stop", "key": "b2", "ping_kind": "watch", "delivery": "banner"}"#)
+    c.questions = []  // answer both so only the 3rd (over-budget) remains
+    c.lastBanner = nil
+    c.ping(#"{"ts": 1797516920, "text": "ws-b3: third check?\nOptions: Yes | No", "key": "b3", "ping_kind": "watch", "delivery": "banner"}"#)
+    let b3St = c.currentDeskStatus(workingCount: 5, now: clock, calendar: cal)
+    check("#650 budget exhaustion: 3rd banner is deferred to 16:30 round and does not trigger bannerWaiting",
+          c.lastBanner == nil
+          && c.waiting.count == 1 && c.waiting[0].deferredToRound == true && !c.waiting[0].isBannerWaiting
+          && c.appScopedBannerWaiting.isEmpty
+          && b3St.state == .roundPending
+          && b3St.line == "1 decision in the 16:30 round"
+          && b3St.detail.contains("2/2"))
+
+    // Always-interrupt breaks through exhausted budget and states why
+    c.lastBanner = nil
+    c.ping(#"{"ts": 1797516930, "text": "CI outage on main?\nOptions: Pause | Retry", "key": "ci1", "ping_kind": "ci-outage", "delivery": "banner"}"#)
+    let ciSub = c.lastBanner?["subtitle"] as? String ?? ""
+    let ciSt = c.currentDeskStatus(workingCount: 5, now: clock, calendar: cal)
+    check("#650 always-interrupt: breaks through exhausted budget with explicit reason",
+          ciSub == "Couldn’t wait: CI outage (always interrupts)"
+          && ciSt.state == .bannerWaiting
+          && ciSt.line == "Needs you · CI outage"
+          && ciSt.detail == "Couldn’t wait: CI outage (always interrupts)"
+          && c.appScopedBannerWaiting.count == 1)
+
+    // Scheduled round banner does NOT get a "Couldn't wait" subtitle
+    c.lastBanner = nil
+    c.notify(title: "Greenlight", body: "Round: 2 decisions, 1 settled without you", subtitle: nil, reply: false,
+             id: "round:2026-12-17 16:30", pingKind: "round", roundMeta: ["slot": "2026-12-17 16:30", "settled": 1],
+             now: at(16, 30), calendar: cal)
+    check("#650 round banner: scheduled round carries no promise-breaker subtitle",
+          c.lastBanner?["subtitle"] == nil && c.lastBanner?["bannerReason"] == nil)
+
+    // 5. Menu bar mark semantics: lit == working, needs == bannerWaiting > 0 only
+    check("#650 menu bar mark: one meaning per state (idle, lit, needs)",
+          menuBarMarkState(agentsWorking: false, bannerWaiting: 0) == .idle
+          && menuBarMarkState(agentsWorking: true, bannerWaiting: 0) == .lit
+          && menuBarMarkState(agentsWorking: false, bannerWaiting: 1) == .needs(working: false)
+          && menuBarMarkState(agentsWorking: true, bannerWaiting: 2) == .needs(working: true)
+          && menuBarTitle(devName: nil, chiefElapsed: nil, bannerWaiting: 0) == ""
+          && menuBarTitle(devName: nil, chiefElapsed: nil, bannerWaiting: 2) == " 2"
+          && menuBarTitle(devName: nil, chiefElapsed: "0:12", bannerWaiting: 0) == " 0:12"
+          && menuBarTitle(devName: nil, chiefElapsed: "0:12", bannerWaiting: 2) == " 0:12 · 2")
+    let needsImg = GreenlightMark.menuBarImage(working: true, needs: true)
+    check("#650 menu bar image: template monochrome mark composes cleanly for needs state",
+          needsImg.isTemplate && needsImg.size == NSSize(width: 16, height: 16))
+
+    // 6. CheckInTracker: glance no-action, glance acted, app activation deduped under glance, duration rounding
+    var tracker = CheckInTracker()
+    let t0 = at(14, 0)
+    _ = tracker.begin(via: "glance", state: .clear, at: t0)
+    let dupApp = tracker.begin(via: "app", state: .clear, at: t0.addingTimeInterval(0.1))
+    let gClose = tracker.end(via: "glance", at: t0.addingTimeInterval(8.46))
+    _ = tracker.begin(via: "app", state: .bannerWaiting, at: t0.addingTimeInterval(60))
+    tracker.noteAction()
+    let appClose = tracker.end(via: "app", at: t0.addingTimeInterval(95.2))
+    check("#650 CheckInTracker: dedupes glance-triggered activation and tracks acted vs no-action duration",
+          dupApp == nil
+          && gClose == CheckInRecord(via: "glance", state: "clear", secs: 8.5, acted: false)
+          && appClose == CheckInRecord(via: "app", state: "banner", secs: 35.2, acted: true))
+
+    // 7. decisions() includes desk metadata + per-ping bannerReason / deferredToRound
+    let dec = c.decisions(pingsFrom: nil, scope: .all)
+    let deskDict = dec["desk"] as? [String: Any]
+    let pingsArr = dec["pings"] as? [[String: Any]] ?? []
+    check("#650 decisions payload: exports desk schedule/budget and per-ping bannerReason/deferredToRound",
+          (deskDict?["nextRound"] as? String) == "16:30"
+          && (deskDict?["budgetTotal"] as? Int) == 2
+          && (deskDict?["budgetLeft"] as? Int) == 0
+          && pingsArr.contains { ($0["deferredToRound"] as? Bool) == true }
+          && pingsArr.contains { ($0["bannerReason"] as? String) == "Couldn’t wait: CI outage (always interrupts)" })
+
+    // 8. GlanceView renders cleanly in all three states without crashing
+    let g = Glance()
+    for st in [clearSt, roundSt, ciSt] {
+        g.update(pucks: [], asked: [], desk: st)
+        let hostView = NSHostingView(rootView: GlanceView(c: c, v: c.voice, g: g) { _ in })
+        let sz = hostView.fittingSize
+        check("#650 GlanceView renders state \(st.state.rawValue) with non-zero size", sz.width == 352 && sz.height > 100)
+    }
+
+    // 9. Review fixes: pendingRound uses live decisions (never stale pendingRound.n), Quiet/away/project/reopen/flushAwayHeld deferral,
+    //    auto-answer receipt subtitle, onActive -> CheckInTracker, and Question Codable round-trip
+    c.questions = []; c.pucks = []; c.bannerBudget = 3; c.resetBannerBudget(); ud.set(false, forKey: "quiet")
+    clock = at(14, 0)
+    c.pendingRound = Core.RoundState(slot: "2026-12-17 12:30", n: 4, settled: 3)
+    let settledOnly = c.currentDeskStatus(workingCount: 2, now: clock, calendar: cal)
+    c.pendingRound = Core.RoundState(slot: "2026-12-17 12:30", n: 4, settled: 0)
+    let clearedRound = c.currentDeskStatus(workingCount: 2, now: clock, calendar: cal)
+    c.pendingRound = nil
+    check("#650 pendingRound: never falls back to stale historical n once live decisions clear",
+          settledOnly.state == .roundPending && settledOnly.line == "12:30 round · 3 settled without you"
+          && clearedRound.state == .clear && clearedRound.line == "All clear until 16:30 · 2 working")
+
+    // Quiet mode: defers during away hours and under Rounds-only; keeps always-interrupt with reason outside away
+    ud.set(true, forKey: "quiet")
+    clock = at(4, 0); c.bannerBudget = 3; c.resetBannerBudget(); c.questions = []
+    c.ping(#"{"ts": 1797500000, "text": "q-away: stuck?\nOptions: Yes | No", "key": "q-away", "ping_kind": "agent-stuck", "delivery": "banner"}"#)
+    let quietAwayDeferred = c.waiting.first?.deferredToRound == true && c.appScopedBannerWaiting.isEmpty
+    clock = at(14, 0); c.bannerBudget = 0; c.questions = []
+    c.ping(#"{"ts": 1797516000, "text": "q-ro: watch?\nOptions: Yes | No", "key": "q-ro", "ping_kind": "watch", "delivery": "banner"}"#)
+    c.ping(#"{"ts": 1797516010, "text": "q-ci: CI outage?\nOptions: Pause | Retry", "key": "q-ci", "ping_kind": "ci-outage", "delivery": "banner"}"#)
+    let quietRoDeferred = c.waiting.first(where: { $0.key == "q-ro" })?.deferredToRound == true
+    let quietCiBanner = c.waiting.first(where: { $0.key == "q-ci" }).map { $0.isBannerWaiting && ($0.bannerReason?.contains("CI outage") == true) } == true
+    ud.set(false, forKey: "quiet")
+    check("#650 Quiet mode: defers during away hours and Rounds-only while keeping always-interrupt banner-level",
+          quietAwayDeferred && quietRoDeferred && quietCiBanner)
+
+    // Silent reopen clears stale bannerReason and defers (no new banner posted)
+    c.bannerBudget = 3; c.resetBannerBudget(); c.questions = []; clock = at(14, 0)
+    c.ping(#"{"ts": 1797516100, "text": "q-reopen: CI down?\nOptions: Pause | Retry", "key": "q-reopen", "ping_kind": "ci-outage", "delivery": "banner"}"#)
+    c.ping(#"{"resolve": "q-reopen", "why": "green"}"#)
+    c.ping(#"{"reopen": "q-reopen", "key": "q-reopen", "ping_kind": "ci-outage", "delivery": "banner"}"#)
+    let reopened = c.waiting.first(where: { $0.key == "q-reopen" })
+    check("#650 silent reopen: clears stale bannerReason and marks deferredToRound",
+          reopened?.deferredToRound == true && reopened?.bannerReason == nil && c.appScopedBannerWaiting.isEmpty)
+
+    // Multi-question flushAwayHeld under Rounds-only defers non-exempt woken items
+    let prevGrace = Core.outboxGrace
+    defer { Core.outboxGrace = prevGrace }
+    Core.outboxGrace = 0
+    c.bannerBudget = 0; c.resetBannerBudget(); c.questions = []; c.ping("#start 0")
+    clock = at(4, 0)
+    c.ping(#"{"ts": 1797501000, "text": "aw-1: stuck?\nOptions: ok | no", "key": "aw-1", "ping_kind": "agent-stuck", "delivery": "banner"}"#)
+    c.ping(#"{"ts": 1797501010, "text": "aw-2: watch?\nOptions: ok | no", "key": "aw-2", "ping_kind": "watch", "delivery": "banner"}"#)
+    clock = at(8, 30)
+    let flushedMulti = c.flushAwayHeld()
+    check("#650 multi-item flushAwayHeld under Rounds-only: defers non-exempt woken items to next round",
+          flushedMulti == 2 && c.appScopedBannerWaiting.isEmpty && c.waiting.allSatisfy { $0.deferredToRound == true })
+
+    // Auto-answered and deadline receipts do not get a "Couldn't wait" subtitle
+    c.bannerBudget = 3; c.resetBannerBudget(); c.questions = []; c.lastBanner = nil; clock = at(14, 0)
+    c.ping(#"{"ts": 1797516200, "text": "auto-1: approve?\nOptions: Yes | No", "key": "auto-1", "ping_kind": "agent-stuck", "delivery": "banner", "auto": {"id": "a1", "choice": "Yes"}}"#)
+    let autoSub = c.lastBanner?["subtitle"] as? String ?? ""
+    check("#650 auto-answer receipt: carries receipt subtitle rather than promise-breaker",
+          autoSub == "Answered for you" && c.lastBanner?["bannerReason"] == nil)
+
+    // Core.active() triggers onActive -> CheckInTracker.noteAction()
+    var activeTracked = CheckInTracker()
+    _ = activeTracked.begin(via: "app", state: .clear, at: t0)
+    c.onActive = { activeTracked.noteAction() }
+    c.active()
+    let activeRec = activeTracked.end(via: "app", at: t0.addingTimeInterval(12))
+    check("#650 Core.active() wires onActive so Chat/Inbox/Basement actions mark check-in acted=true",
+          activeRec?.acted == true)
+
+    // Question Codable persistence for new fields + legacy JSON without them
+    var persistQ = Question(text: "persist?", options: ["ok"], ping: true, key: "p1")
+    persistQ.deferredToRound = true; persistQ.bannerReason = "reason"; persistQ.bannerShortReason = "short"
+    let encodedQ = try? JSONEncoder().encode(persistQ)
+    let decodedQ = encodedQ.flatMap { try? JSONDecoder().decode(Question.self, from: $0) }
+    let legacyJSON = #"{"id":"00000000-0000-0000-0000-000000000001","text":"old?","options":["ok"],"ping":true,"ts":1700000000}"#
+    let legacyQ = try? JSONDecoder().decode(Question.self, from: Data(legacyJSON.utf8))
+    check("#650 Question Codable: round-trips new fields and decodes legacy questions.json",
+          decodedQ?.deferredToRound == true && decodedQ?.bannerReason == "reason" && decodedQ?.bannerShortReason == "short"
+          && legacyQ?.deferredToRound == nil && legacyQ?.isBannerWaiting == true)
+
+    // 10. Round-2 fixes: unified project/quiet out-of-scope deferral, flushAwayHeld !allowsBanner budget filter,
+    //     Core.finish popoverShown/stopping deferral, and pendingApprovalCount
+    let prevScopes = c.visibleScopes
+    let prevPopoverShown = c.popoverShown
+    defer {
+        c.visibleScopes = prevScopes
+        c.popoverShown = prevPopoverShown
+        c.pucks = []
+        ud.set(false, forKey: "quiet")
+    }
+    let authSc = ProjectScope(paths: ["/wt/auth/fix-auth"], repos: ["auth"], dirs: ["/wt/auth"])
+    let billSc = ProjectScope(paths: ["/wt/bill/fix-bill"], repos: ["bill"], dirs: ["/wt/bill"])
+    c.pucks = [
+        ["name": "fix-auth", "path": "/wt/auth/fix-auth", "repo": "auth", "_runHost": c.chatHost],
+        ["name": "fix-bill", "path": "/wt/bill/fix-bill", "repo": "bill", "_runHost": c.chatHost],
+    ]
+    var activeScopes = [authSc]
+    c.visibleScopes = { activeScopes }
+
+    // why == "project": defers during away hours even when budget remains; defers over-budget; preserves always-interrupt with reason
+    c.questions = []; c.bannerBudget = 3; c.resetBannerBudget(); c.awayHoursEnabled = true; ud.set(false, forKey: "quiet")
+    clock = at(4, 0)
+    c.ping(#"{"ts": 1797502000, "text": "bill-away: stuck?\nOptions: ok | no", "key": "bill-away", "ws": ["fix-bill"], "ping_kind": "agent-stuck", "delivery": "banner"}"#)
+    let projAwayDeferred = c.waiting.first { $0.key == "bill-away" }?.deferredToRound == true
+
+    clock = at(14, 0); c.bannerBudget = 0; c.questions = []
+    c.ping(#"{"ts": 1797517000, "text": "bill-ro: stuck?\nOptions: ok | no", "key": "bill-ro", "ws": ["fix-bill"], "ping_kind": "agent-stuck", "delivery": "banner"}"#)
+    c.ping(#"{"ts": 1797517010, "text": "bill-ci: CI down?\nOptions: Pause | Retry", "key": "bill-ci", "ws": ["fix-bill"], "ping_kind": "ci-outage", "delivery": "banner"}"#)
+    let projRoDeferred = c.waiting.first { $0.key == "bill-ro" }?.deferredToRound == true
+    let projCiHiddenWhileOut = c.appScopedBannerWaiting.isEmpty
+    activeScopes = [authSc, billSc]
+    let projCiVisibleInScope = c.appScopedBannerWaiting.contains { $0.key == "bill-ci" && $0.bannerReason == "Couldn’t wait: CI outage (always interrupts)" }
+    activeScopes = [authSc]
+
+    // why == "quiet" out-of-scope behaves identically to why == "project" (preserves always-interrupt for when project opens)
+    ud.set(true, forKey: "quiet"); c.questions = []
+    c.ping(#"{"ts": 1797517100, "text": "qbill-ci: CI down?\nOptions: Pause | Retry", "key": "qbill-ci", "ws": ["fix-bill"], "ping_kind": "ci-outage", "delivery": "banner"}"#)
+    let quietOutHidden = c.appScopedBannerWaiting.isEmpty
+    activeScopes = [authSc, billSc]
+    let quietOutCiPreserved = c.appScopedBannerWaiting.contains { $0.key == "qbill-ci" && $0.bannerReason == "Couldn’t wait: CI outage (always interrupts)" }
+    ud.set(false, forKey: "quiet")
+    check("#650 project & quiet out-of-scope: defer away/over-budget while preserving always-interrupt with reason when project opens",
+          projAwayDeferred && projRoDeferred && projCiHiddenWhileOut && projCiVisibleInScope && quietOutHidden && quietOutCiPreserved)
+
+    // flushAwayHeld !allowsBanner under spent budget: defers budgeted ping, does NOT wrongly defer non-budgeted chat reply
+    c.questions = []; c.bannerBudget = 0; c.resetBannerBudget(); activeScopes = [authSc, billSc]
+    clock = at(4, 0)
+    c.ping(#"{"ts": 1797503000, "text": "bill-aw-ping: stuck?\nOptions: ok | no", "key": "bill-aw-ping", "ws": ["fix-bill"], "ping_kind": "agent-stuck", "delivery": "banner"}"#)
+    var chatHeld = Question(text: "bill chat reply?", options: ["ok"], ping: false, key: "bill-aw-chat")
+    chatHeld.kind = "chat"; chatHeld.rows = ["fix-bill"]; chatHeld.host = c.chatHost; chatHeld.awayHeldAt = clock
+    c.questions.append(chatHeld)
+    activeScopes = [authSc]  // close billing window before morning flush
+    clock = at(8, 30)
+    let flushedOut = c.flushAwayHeld()
+    let outPingDeferred = c.waiting.first { $0.key == "bill-aw-ping" }?.deferredToRound == true
+    let outChatNotDeferred = c.waiting.first { $0.key == "bill-aw-chat" }?.deferredToRound == nil
+    check("#650 flushAwayHeld !allowsBanner: defers budgeted ping under spent budget without deferring non-budgeted chat reply",
+          flushedOut == 0 && outPingDeferred && outChatNotDeferred)
+
+    // Core.finish() marks chat question deferredToRound when popoverShown() or r.stopping
+    c.visibleScopes = { [.all] }; c.questions = []; c.bannerBudget = 3; c.resetBannerBudget(); c.lastBanner = nil
+    clock = at(14, 0)
+    c.popoverShown = { true }
+    c.finish(Run("chat-open"), ok: true, text: "Choose one?\nOptions: Alpha | Beta")
+    let openPopQ = c.waiting.last
+    let openPopDeferred = openPopQ?.deferredToRound == true && c.appScopedBannerWaiting.isEmpty && c.lastBanner == nil
+    c.popoverShown = { false }
+    let stoppingRun = Run("chat-stop"); stoppingRun.stopping = true
+    c.finish(stoppingRun, ok: true, text: "Stopped?\nOptions: Retry | Drop")
+    let stopQ = c.waiting.last
+    let stopDeferred = stopQ?.deferredToRound == true && c.appScopedBannerWaiting.isEmpty && c.lastBanner == nil
+    check("#650 Core.finish(): defers chat questions when popoverShown or r.stopping without posting banner or lighting needs-you",
+          openPopDeferred && stopDeferred)
+
+    // pendingApprovalCount counts live approvals and skips decided / expired approvals
+    c.msgs = []
+    let liveApp = Msg(.greenlight, "live"); liveApp.approvals = [Approval(id: "a1", tool: "Bash", what: "echo ok")]; liveApp.approvalsAt = Date()
+    let expApp = Msg(.greenlight, "exp"); expApp.approvals = [Approval(id: "a2", tool: "Bash", what: "echo old")]; expApp.approvalsAt = Date().addingTimeInterval(-Core.approvalTTL - 10)
+    let decApp = Msg(.greenlight, "dec"); decApp.approvals = [Approval(id: "a3", tool: "Bash", what: "echo done")]; decApp.approvalsAt = Date(); decApp.decided = "approved"
+    c.msgs = [liveApp, expApp, decApp]
+    check("#650 pendingApprovalCount: counts only live undecided approvals within TTL",
+          c.pendingApprovalCount() == 1 && c.hasPendingApproval)
+}

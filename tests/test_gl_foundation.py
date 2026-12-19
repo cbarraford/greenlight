@@ -94,6 +94,43 @@ def test_append_jsonl_locked_refuses_symlink(tmp_path: Path) -> None:
         state_io.append_jsonl_locked(link, {"x": 1})
 
 
+def test_append_jsonl_locked_retries_after_concurrent_rotation(tmp_path: Path) -> None:
+    import fcntl
+    import threading
+    import time
+
+    jl = tmp_path / "rotate.jsonl"
+    jl.write_text('{"before":1}\n', encoding="utf-8")
+    started = threading.Event()
+    errors: list[BaseException] = []
+
+    def _writer() -> None:
+        started.set()
+        try:
+            state_io.append_jsonl_locked(jl, {"after": 2})
+        except BaseException as exc:
+            errors.append(exc)
+
+    with open(jl, "a", encoding="utf-8") as old_fh:
+        fcntl.flock(old_fh, fcntl.LOCK_EX)
+        t = threading.Thread(target=_writer)
+        t.start()
+        assert started.wait(timeout=2.0)
+        # Wait briefly so the writer opens old_fh's inode and blocks on flock, then atomically replace jl.
+        time.sleep(0.05)
+        fresh = tmp_path / "fresh.jsonl"
+        fresh.write_text('{"rotated":true}\n', encoding="utf-8")
+        os.replace(fresh, jl)
+        fcntl.flock(old_fh, fcntl.LOCK_UN)
+    t.join(timeout=5.0)
+    assert not t.is_alive() and not errors
+    assert state_io.read_jsonl(jl) == [{"rotated": True}, {"after": 2}]
+
+    # Persistent rotation/mismatch raises OSError after bounded retries instead of looping forever.
+    with mock.patch("os.lstat", side_effect=FileNotFoundError("vanished")), pytest.raises(OSError, match="rotated repeatedly"):
+        state_io.append_jsonl_locked(jl, {"never": 3})
+
+
 def test_stat_cached_json_hits_invalidates_and_isolates(tmp_path: Path) -> None:
     p = tmp_path / "data.json"
     state_io.clear_json_cache()
@@ -110,8 +147,19 @@ def test_stat_cached_json_hits_invalidates_and_isolates(tmp_path: Path) -> None:
     p.write_text('{"v": 2, "nested": [1, 2]}', encoding="utf-8")
     assert state_io.stat_cached_json(p) == {"v": 2, "nested": [1, 2]}
 
+    # Same-size atomic replacement with identical mtime_ns must still invalidate via st_ino.
+    p.write_text('{"v": 1}', encoding="utf-8")
+    orig_st = p.stat()
+    assert state_io.stat_cached_json(p) == {"v": 1}
+    tmp_swap = tmp_path / "swap.json"
+    tmp_swap.write_text('{"v": 9}', encoding="utf-8")
+    os.utime(tmp_swap, ns=(orig_st.st_atime_ns, orig_st.st_mtime_ns))
+    os.replace(tmp_swap, p)
+    assert p.stat().st_mtime_ns == orig_st.st_mtime_ns and p.stat().st_size == orig_st.st_size
+    assert state_io.stat_cached_json(p) == {"v": 9}
+
     # Corrupt file falls back to default and evicts cache.
-    p.write_text("{corrupt", encoding="utf-8")
+    p.write_text("{corrupt-json", encoding="utf-8")
     assert state_io.stat_cached_json(p, default="fallback") == "fallback"
 
     # Explicit clear works for one path and all paths.

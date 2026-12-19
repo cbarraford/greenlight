@@ -105,21 +105,21 @@ for bad_name in ("../pwn", "/tmp/pwn", "a/b", "-flag"):
         raise AssertionError(f"auto.valid_name accepted {bad_name!r}")
 
 # 2. Swift ↔ HTML bridge contract: every cmd emitted by dashboard.html / terminal.html
-#    must be handled by Swift's userContentController (mc) / termMessage (term).
-swift = swift_text()
+#    must be decoded by Swift's DashboardCommand / TerminalCommand bridge contract.
+bridge_swift = (ROOT / "app" / "Sources" / "BridgeContract.swift").read_text()
 
-mc_handled = set(re.findall(r'cmd\s*==\s*"([^"]+)"', swift))
-for m in re.finditer(r'\[([^\]]+)\]\.contains\(cmd\)', swift):
-    mc_handled.update(re.findall(r'"([^"]+)"', m.group(1)))
+mc_match = re.search(r"enum DashboardCommand\b.*?static func decode\([^)]*\)\s*->\s*DashboardCommand\?\s*\{(.*?)^\s*\}\n\}", bridge_swift, re.S | re.M)
+assert mc_match, "could not locate DashboardCommand.decode in BridgeContract.swift"
+mc_handled = set(re.findall(r'case\s+"([^"]+)"\s*:', mc_match.group(1)))
 
 dash_html = (ROOT / "app" / "dashboard.html").read_text()
 dash_cmds = set(re.findall(r'post\(\s*\{\s*cmd\s*:\s*"([^"]+)"', dash_html))
 missing_mc = dash_cmds - mc_handled
 assert not missing_mc, f"dashboard.html posts commands not handled in Swift mc bridge: {sorted(missing_mc)}"
 
-term_match = re.search(r"func termMessage\(.*?\n    \}\n", swift, re.S)
-assert term_match, "could not locate termMessage in Swift sources"
-term_handled = set(re.findall(r'case\s+"([^"]+)"\s*:', term_match.group(0)))
+term_match = re.search(r"enum TerminalCommand\b.*?static func decode\([^)]*\)\s*->\s*TerminalCommand\?\s*\{(.*?)^\s*\}\n\}", bridge_swift, re.S | re.M)
+assert term_match, "could not locate TerminalCommand.decode in BridgeContract.swift"
+term_handled = set(re.findall(r'case\s+"([^"]+)"\s*:', term_match.group(1)))
 
 term_html = (ROOT / "app" / "terminal.html").read_text()
 term_cmds = set(re.findall(r'post\(\s*\{\s*cmd\s*:\s*"([^"]+)"', term_html))

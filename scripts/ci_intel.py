@@ -384,12 +384,12 @@ def prune(led, now=None):
 def save(led):
     prune(led)
     _state().mkdir(parents=True, exist_ok=True)
-    led = _ledger()
-    tmp = led.with_suffix(f".{os.getpid()}.tmp")
+    path = _ledger()
+    tmp = path.with_suffix(f".{os.getpid()}.tmp")
     try:
         tmp.write_text(json.dumps(led, separators=(",", ":")))
         os.chmod(tmp, 0o600)
-        os.replace(tmp, led)
+        os.replace(tmp, path)
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise

@@ -17,7 +17,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-_JSON_CACHE: dict[Path, tuple[tuple[int, int], Any]] = {}
+_JSON_CACHE: dict[Path, tuple[tuple[int, int, int, int], Any]] = {}
 _JSON_CACHE_LOCK = threading.Lock()
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 
@@ -41,7 +41,7 @@ def atomic_write_text(path: str | Path, text: str, *, mode: int | None = None) -
         if mode is not None:
             with contextlib.suppress(OSError):
                 os.chmod(tmp_path, mode)
-        os.replace(tmp_path, dest)
+        os.replace(str(tmp_path), str(dest))
         tmp_path = None
     finally:
         if tmp_path is not None:
@@ -71,7 +71,7 @@ def write_private_atomic(path: str | Path, text: str, *, mode: int = 0o600) -> N
             fh.write(text)
         with contextlib.suppress(OSError):
             os.chmod(tmp_path, mode)
-        os.replace(tmp_path, dest)
+        os.replace(str(tmp_path), str(dest))
         tmp_path = None
     finally:
         if tmp_path is not None:
@@ -120,16 +120,26 @@ def append_jsonl_locked(
             with contextlib.suppress(OSError):
                 os.chmod(dest, mode)
         return
-    fd = os.open(dest, flags, mode)
-    with os.fdopen(fd, "a", encoding="utf-8") as fh:
-        fcntl.flock(fh, fcntl.LOCK_EX)
-        try:
-            fh.write(line)
-            fh.flush()
-        finally:
-            fcntl.flock(fh, fcntl.LOCK_UN)
-    with contextlib.suppress(OSError):
-        os.chmod(dest, mode)
+    for _ in range(32):
+        fd = os.open(dest, flags, mode)
+        with os.fdopen(fd, "a", encoding="utf-8") as fh:
+            fcntl.flock(fh, fcntl.LOCK_EX)
+            try:
+                try:
+                    fst, dst = os.fstat(fh.fileno()), os.lstat(dest)
+                    same_inode = (fst.st_dev, fst.st_ino) == (dst.st_dev, dst.st_ino)
+                except OSError:
+                    same_inode = False
+                if not same_inode:
+                    continue
+                fh.write(line)
+                fh.flush()
+            finally:
+                fcntl.flock(fh, fcntl.LOCK_UN)
+        with contextlib.suppress(OSError):
+            os.chmod(dest, mode)
+        return
+    raise OSError(f"append_jsonl_locked: target rotated repeatedly: {dest}")
 
 
 def clear_json_cache(path: str | Path | None = None) -> None:
@@ -147,7 +157,7 @@ def stat_cached_json(
     *,
     copy_result: bool = True,
 ) -> Any:
-    """Read JSON from `path` with an `(st_mtime_ns, st_size)` cache; returns `default` on missing/corrupt."""
+    """Read JSON from `path` with an `(st_dev, st_ino, st_mtime_ns, st_size)` cache; returns `default` on missing/corrupt."""
     p = Path(path)
     try:
         st = p.stat()
@@ -155,13 +165,16 @@ def stat_cached_json(
         with _JSON_CACHE_LOCK:
             _JSON_CACHE.pop(p, None)
         return default
-    sig = (st.st_mtime_ns, st.st_size)
+    sig = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
     with _JSON_CACHE_LOCK:
         hit = _JSON_CACHE.get(p)
         if hit is not None and hit[0] == sig:
             return copy.deepcopy(hit[1]) if copy_result else hit[1]
     try:
-        val = json.loads(p.read_text(encoding="utf-8"))
+        with open(p, encoding="utf-8") as fh:
+            fst = os.fstat(fh.fileno())
+            sig = (fst.st_dev, fst.st_ino, fst.st_mtime_ns, fst.st_size)
+            val = json.loads(fh.read())
     except (OSError, ValueError):
         with _JSON_CACHE_LOCK:
             _JSON_CACHE.pop(p, None)

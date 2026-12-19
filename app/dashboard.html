@@ -1955,8 +1955,8 @@ const OverlayStack = (() => {
     if (wired) return;
     wired = true;
     addEventListener("pointerdown", e => {
-      for (let i = stack.length - 1; i >= 0; i--) {
-        const entry = stack[i];
+      for (const entry of [...stack].reverse()) {
+        if (!stack.includes(entry)) continue;
         if (!entry.outside) continue;
         if (entry.contains && entry.contains(e.target)) continue;
         entry.close("outside", e);
@@ -1964,8 +1964,8 @@ const OverlayStack = (() => {
     }, true);
     addEventListener("keydown", e => {
       if (e.key !== "Escape" || e.defaultPrevented) return;
-      for (let i = stack.length - 1; i >= 0; i--) {
-        const entry = stack[i];
+      for (const entry of [...stack].reverse()) {
+        if (!stack.includes(entry)) continue;
         if (entry.canEsc && !entry.canEsc(e)) continue;
         e.preventDefault();
         e.stopPropagation();

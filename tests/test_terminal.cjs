@@ -1712,7 +1712,7 @@ test("Center's parked, steward and asked states reach the sidebar", async page =
   assert.equal(await page.$eval(".s-ws .ws[data-k='w/w/question'] .badge", e => e.textContent), "Needs you");
   assert.deepEqual(await page.$$eval("#sfoot .fst", es => es.map(e => [e.title, e.firstChild.nextSibling.textContent])),
     [["Needs you", "2"], ["Waiting on others", "1"]], "footer agrees with asked, live waiting, and parked rows");
-  const ch = (w) => page.evaluate(w => chips(w.mr, w), w), mr = {state: "opened", ref: "!1"};
+  const ch = (w) => page.evaluate(w => chips(w.mr, w).map(n => n.outerHTML).join(""), w), mr = {state: "opened", ref: "!1"};
   assert.match(await ch({mr, steward: true}), /Steward watching to merge/);
   assert.match(await ch({mr, steward: true, steward_drift: true}), /Steward paused/);
   assert.doesNotMatch(await ch({mr}), /Steward/);
@@ -4943,7 +4943,7 @@ test("mergeDone updates only the .mg.st element when multiple .mg landing button
   await page.waitForSelector("#card:not([hidden])");
   // Inject a non-in-flight .mg element ahead of the real .mg, then trigger merge (making the real one .mg.st)
   await page.evaluate(() => {
-    const first = el("div", "mg", "<button class='go'>Other landing action</button>");
+    const first = el("div", "mg", el("button", "go", "Other landing action"));
     $("card").querySelector(".mg").before(first);
   });
   await page.locator("#card .mg").nth(1).locator(".go").click();
@@ -5954,6 +5954,70 @@ test("Working section dwells before mounting and ignores stale syncPanes after t
   await feed("\x1b]0;⠋ Real turn\x07");
   await page.waitForFunction(i => panes.get(i)?.st === "work" && panes.get(i)?.workShow === true, id);
   assert.equal(await page.locator("#tree .s-work .ws", {hasText: "fix-login"}).count(), 1, "sustained working mounts Working section after WORK_DWELL");
+});
+
+test("host sidebar row updates bell indicator via _rowSig and OverlayStack handles cascading close", async page => {
+  // 1. Capture initial host shell workspace & pane, then switch to a workspace tab so the host tab is in the background.
+  const {hostWs, hostId} = await page.evaluate(() => ({hostWs: curWs, hostId: cur.focus.id}));
+  await page.locator(".ws", {hasText: "fix-login"}).first().click();
+  await page.waitForFunction(() => curWs === "/w/fix-login");
+  const hostRow = page.locator("#tree .s-host .hc .ws").first();
+  assert.equal(await hostRow.locator("[data-icon=bell]").count(), 0, "no bell badge initially on host row");
+  // Ring bell on the background host pane (nothing else changes): host row _rowSig must include bell so patchNode redraws it.
+  await page.evaluate(i => { panes.get(i).bell = true; render() }, hostId);
+  assert.equal(await hostRow.locator("[data-icon=bell]").count(), 1, "bell badge appears when only bell changes on host row");
+  // Clear bell while staying on workspace (only bell changes): patchNode must remove the bell badge.
+  await page.evaluate(i => { panes.get(i).bell = false; render() }, hostId);
+  assert.equal(await hostRow.locator("[data-icon=bell]").count(), 0, "bell badge clears when only bell changes on host row");
+  // Ring again, then click host row to focus it -> bell clears via real user click.
+  await page.evaluate(i => { panes.get(i).bell = true; render() }, hostId);
+  assert.equal(await hostRow.locator("[data-icon=bell]").count(), 1);
+  await hostRow.click();
+  await page.waitForFunction(w => curWs === w, hostWs);
+  await page.locator(".ws", {hasText: "fix-login"}).first().click();
+  await page.waitForFunction(() => curWs === "/w/fix-login");
+  assert.equal(await hostRow.locator("[data-icon=bell]").count(), 0, "bell badge stays cleared after focusing host tab");
+
+  // 2. OverlayStack cascading close via real user pointer click and Escape key press never throws.
+  await page.evaluate(() => {
+    window._ovEvents = [];
+    OverlayStack.push({
+      id: "test-base",
+      outside: true,
+      contains: () => false,
+      close(why) { window._ovEvents.push("base:" + why); OverlayStack.pop("test-base"); },
+    });
+    OverlayStack.push({
+      id: "test-child",
+      outside: true,
+      contains: () => false,
+      close(why) {
+        window._ovEvents.push("child:" + why);
+        OverlayStack.pop("test-child");
+        OverlayStack.pop("test-base");
+      },
+    });
+  });
+  await page.mouse.click(400, 300);
+  assert.deepEqual(await page.evaluate(() => ({events: window._ovEvents, size: OverlayStack.size})), {events: ["child:outside"], size: 0});
+
+  await page.evaluate(() => {
+    window._ovEscEvents = [];
+    OverlayStack.push({
+      id: "test-esc-base",
+      outside: false,
+      close(why) { window._ovEscEvents.push("base:" + why); OverlayStack.pop("test-esc-base"); },
+    });
+    OverlayStack.push({
+      id: "test-esc-child",
+      outside: false,
+      canEsc() { OverlayStack.pop("test-esc-base"); return false; },
+      close(why) { window._ovEscEvents.push("child:" + why); OverlayStack.pop("test-esc-child"); },
+    });
+  });
+  await page.keyboard.press("Escape");
+  assert.deepEqual(await page.evaluate(() => ({events: window._ovEscEvents, size: OverlayStack.size})), {events: [], size: 1});
+  await page.evaluate(() => { OverlayStack.pop("test-esc-child"); delete window._ovEvents; delete window._ovEscEvents; });
 });
 
 (async () => {

@@ -51,6 +51,7 @@ from harnesses.screen_parse import (
     ANSWERED_RE as ANSWERED_RE,
     ASK_RE as ASK_RE,
     BOX_RE as BOX_RE,
+    BOX_UNI_RE as _BOX_UNI_RE,  # noqa: F401 - re-exported for safety_prompts.py
     BUSY_RE as BUSY_RE,
     BUSY_TAIL_RE as BUSY_TAIL_RE,
     CLOSE_RE as CLOSE_RE,

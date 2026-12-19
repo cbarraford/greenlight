@@ -78,11 +78,11 @@ jobs:
         run: ruff check scripts/ tests/ app/kokoro.py
       - name: static safety & JS syntax checks
         run: python3 scripts/check_safety.py
-      - name: design tokens, icons, diff.js & web build checks
+      - name: design tokens, icons, contracts & web build checks
         run: |
           python3 scripts/tokens.py check
           python3 scripts/icons.py check
-          python3 scripts/diffjs.py check
+          python3 scripts/contracts.py check
           python3 scripts/web_build.py check
       - name: JS static linter (inline HTML scripts & CJS tests)
         run: python3 scripts/js_lint.py
@@ -91,7 +91,7 @@ jobs:
       - name: diff quality ratchet (PRs)
         if: github.event_name == 'pull_request'
         run: python3 scripts/check_diff_quality.py --base "origin/$GITHUB_BASE_REF"
-      - name: mypy ratchet (all of scripts/; per-file counts in scripts/mypy_baseline.json may only fall)
+      - name: mypy (strict zero-error check on all of scripts/)
         run: python3 scripts/mypy_ratchet.py
       - name: Python test suites (scripts + pytest + coverage >= 85%, per-file >= 80%)
         run: python3 scripts/run_py_tests.py --coverage "$RUNNER_TEMP/coverage.xml" --fail-under 85 --min-file 80

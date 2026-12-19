@@ -1237,8 +1237,8 @@ const OverlayStack = (() => {
     if (wired) return;
     wired = true;
     addEventListener("pointerdown", e => {
-      for (let i = stack.length - 1; i >= 0; i--) {
-        const entry = stack[i];
+      for (const entry of [...stack].reverse()) {
+        if (!stack.includes(entry)) continue;
         if (!entry.outside) continue;
         if (entry.contains && entry.contains(e.target)) continue;
         entry.close("outside", e);
@@ -1246,8 +1246,8 @@ const OverlayStack = (() => {
     }, true);
     addEventListener("keydown", e => {
       if (e.key !== "Escape" || e.defaultPrevented) return;
-      for (let i = stack.length - 1; i >= 0; i--) {
-        const entry = stack[i];
+      for (const entry of [...stack].reverse()) {
+        if (!stack.includes(entry)) continue;
         if (entry.canEsc && !entry.canEsc(e)) continue;
         e.preventDefault();
         e.stopPropagation();
@@ -1349,8 +1349,8 @@ function buildProjectPicker({list, only, here = true, onEdit}){
 // Shared PointerEvent + setPointerCapture drag helper (Basement).
 // Centralizes move/up/cancel/blur/Escape/scroll cleanup so callers never leak global mouse listeners.
 function startDrag(ev, opts){
-  const {target, capture = false, cursor, dragClass, scrollEl, onMove, onEnd, onEsc, onScroll} = opts || {};
-  const capEl = target || (ev?.currentTarget instanceof Element ? ev.currentTarget : null);
+  const {target = null, capture = false, cursor, dragClass, scrollEl, onMove, onEnd, onEsc, onScroll} = opts || {};
+  const capEl = target instanceof Element ? target : null;
   const pid = typeof ev?.pointerId === "number" ? ev.pointerId : null;
   let done = false;
   if (capEl && pid != null) { try { capEl.setPointerCapture(pid) } catch {} }
@@ -4342,7 +4342,8 @@ function renderSide(){
       const lost = wsTabsFast(h).flatMap(paneOf).filter(p => p.dead);  // ssh lost it (exit 255): say so on the host's row, with Retry
       if (lost.length) { const c = el("div", "lost", g16(G.bad), el("span", "", `Can't reach ${wsName(h)}`)), b = Object.assign(el("button", "", "Retry"), {type: "button"});
         b.onclick = e => { e.stopPropagation(); wsTabs(h).flatMap(paneOf).filter(p => p.dead).forEach(p => reconnect(p, true)); render() }; c.append(b); rows[at].append(c) }
-      rows[at]._rowSig = JSON.stringify(["host", h, h === curWs, wsName(h), n, lvl, badgeLbl, lost.length]);
+      const hostBell = wsTabsFast(h).some(x => x !== cur && paneOf(x).some(p => p.bell));
+      rows[at]._rowSig = JSON.stringify(["host", h, h === curWs, wsName(h), n, lvl, badgeLbl, lost.length, hostBell]);
       const card = el("div", "hc"); card.dataset.k = "hc:" + h; card.dataset.box = "1"; card.append(...rows.splice(at)); rows.push(card);
     }
     if (idle.children.length) rows.push(idle);

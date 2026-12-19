@@ -1,8 +1,8 @@
 // Shared PointerEvent + setPointerCapture drag helper (Basement).
 // Centralizes move/up/cancel/blur/Escape/scroll cleanup so callers never leak global mouse listeners.
 function startDrag(ev, opts){
-  const {target, capture = false, cursor, dragClass, scrollEl, onMove, onEnd, onEsc, onScroll} = opts || {};
-  const capEl = target || (ev?.currentTarget instanceof Element ? ev.currentTarget : null);
+  const {target = null, capture = false, cursor, dragClass, scrollEl, onMove, onEnd, onEsc, onScroll} = opts || {};
+  const capEl = target instanceof Element ? target : null;
   const pid = typeof ev?.pointerId === "number" ? ev.pointerId : null;
   let done = false;
   if (capEl && pid != null) { try { capEl.setPointerCapture(pid) } catch {} }
