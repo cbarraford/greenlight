@@ -270,16 +270,21 @@ func cachedLoginEnv() -> [String: String]? {
     return cached
 }
 
-func remoteArgv(_ remote: String, on host: String = host, muxSocket: String? = nil) -> (String, [String]) {
+func remoteLaunch(_ remote: String, on host: String = host, muxSocket: String? = nil) -> (exe: String, args: [String], env: [String: String]?) {
     if host.isEmpty || host == "local" {
-        if uitest || selftest { return ("/bin/sh", ["-c", remote]) }
-        if cachedLoginEnv() != nil { return ("/bin/sh", ["-c", localBackendPrefix() + remote]) }
-        return (posixLoginShell(), ["-lc", localBackendPrefix() + remote])
+        if uitest || selftest { return ("/bin/sh", ["-c", remote], nil) }
+        if let env = cachedLoginEnv() { return ("/bin/sh", ["-c", localBackendPrefix() + remote], env) }
+        return (posixLoginShell(), ["-lc", localBackendPrefix() + remote], nil)
     }
     if let muxSocket {
-        return (sshBin, SshMux.rpcArgs(host: host, sockPath: muxSocket, devArgs: devSsh(host), remoteCmd: remote))
+        return (sshBin, SshMux.rpcArgs(host: host, sockPath: muxSocket, devArgs: devSsh(host), remoteCmd: remote), nil)
     }
-    return (sshBin, ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=30"] + devSsh(host) + ["--", host, remote])
+    return (sshBin, ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=30"] + devSsh(host) + ["--", host, remote], nil)
+}
+
+func remoteArgv(_ remote: String, on host: String = host, muxSocket: String? = nil) -> (String, [String]) {
+    let launch = remoteLaunch(remote, on: host, muxSocket: muxSocket)
+    return (launch.exe, launch.args)
 }
 
 private let sshHostsLock = NSLock()

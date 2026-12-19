@@ -484,6 +484,11 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
     check("config: remoteArgv routes local vs ssh host",
           remoteArgv("echo 1", on: "local").0.hasPrefix("/") && remoteArgv("echo 1", on: "devbox").0 == "/usr/bin/ssh"
           && remoteArgv("echo 1", on: "devbox").1.contains("devbox"))
+    check("config: remoteLaunch preserves test env under selftest",
+          {
+              let l = remoteLaunch("echo 1", on: "local")
+              return l.exe == "/bin/sh" && l.args == ["-c", "echo 1"] && l.env == nil
+          }())
     check("config: Theme blends, dark detection, state colors, fonts, models and effortName",
           themes[0].dark && !themes.first(where: { $0.name == "GitHub Light" })!.dark
           && named("missingKey", "Nord").name == "Nord" && harnessOf("claude-opus-5-5") == "claude"

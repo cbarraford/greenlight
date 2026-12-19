@@ -378,3 +378,265 @@ def test_diag_chief_lat_summary():
     assert res["via"] == {"live_gemini": 2, "live_openai": 1}
     assert res["first_ms"]["p50"] == 210.0
     assert res["tts_ms"]["p50"] == 255.0
+
+
+def test_warm_pool_helpers_and_framing(tmp_path, monkeypatch):
+    import socket
+
+    assert warm_pool.sock_path("/tmp/gl-short").endswith("warm.sock")
+    long_dir = tmp_path / ("x" * 110)
+    long_dir.mkdir(parents=True)
+    sp = warm_pool.sock_path(str(long_dir))
+    assert len(sp.encode("utf-8")) <= 98 and sp.endswith(".sock")
+
+    monkeypatch.setenv("GREENLIGHT_WARM_CHIEF", "0")
+    assert not warm_pool.enabled()
+    monkeypatch.setenv("GREENLIGHT_WARM_CHIEF", "1")
+    assert warm_pool.enabled()
+
+    assert warm_pool._extract_sid("claude", {"session_id": "s1"}) == "s1"
+    assert warm_pool._extract_sid("claude", {"session_id": ""}) is None
+    assert warm_pool._extract_sid("agy", {"conversation_id": "c1"}) == "c1"
+    assert warm_pool._extract_sid("agy", {"session_id": "c2"}) == "c2"
+    assert warm_pool._extract_sid("other", {"session_id": "x"}) is None
+
+    assert warm_pool._is_turn_done("claude", {"type": "result"})
+    assert not warm_pool._is_turn_done("claude", {"type": "assistant"})
+    assert warm_pool._is_turn_done("agy", {"event": "result"})
+    assert not warm_pool._is_turn_done("other", {"type": "result"})
+
+    cmd, payload = warm_pool.format_warm_cmd("claude", ["claude", "--output-format", "stream-json"], "hello")
+    assert "--input-format" in cmd and json.loads(payload)["message"]["content"] == "hello"
+    pre = '{"type":"user","message":{"role":"user","content":"hi"}}'
+    _, payload2 = warm_pool.format_warm_cmd("claude", cmd, pre)
+    assert payload2 == pre + "\n"
+    _, payload3 = warm_pool.format_warm_cmd("agy", ["agy"], "ping")
+    assert payload3 == "ping\n"
+
+    k1 = warm_pool.warm_key("claude", ["claude", "--resume", "a"], {"A": "1"})
+    k2 = warm_pool.warm_key("claude", ["claude", "--resume", "b"], {"A": "1"})
+    assert k1 == k2
+
+    a, b = socket.socketpair()
+    with a, b:
+        a.sendall(b'{"op":"reset"}\n')
+        assert warm_pool._read_req(b) == ({"op": "reset"}, False)
+    a, b = socket.socketpair()
+    with a, b:
+        a.sendall(b"[1,2]\n")
+        assert warm_pool._read_req(b) == (None, False)
+    a, b = socket.socketpair()
+    with a, b:
+        a.sendall(b"x" * 64)
+        assert warm_pool._read_req(b, limit=32) == (None, True)
+
+
+def test_warm_worker_lifecycle_errors_and_control(tmp_path):
+    import socket
+
+    chat_dir = str(tmp_path / "chat")
+    os.makedirs(chat_dir, exist_ok=True)
+    worker = warm_pool._WarmWorker(chat_dir)
+
+    # 1) Spawn failure
+    c1, s1 = socket.socketpair()
+    with c1, s1:
+        worker.handle_turn(s1, {"engine": "claude", "key": "k", "cmd": ["/nonexistent/bin/nope"], "payload": "hi\n"})
+        assert json.loads(c1.recv(4096).decode()) == {"_warm_err": "spawn_failed"}
+
+    # 2) Happy path + reuse + _WarmWorker._handle_conn + WarmStreamProc facade
+    fake = tmp_path / "echo-claude"
+    fake.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, sys, time\n"
+        "for line in sys.stdin:\n"
+        "    if 'die' in line:\n"
+        "        sys.stderr.write('boom-err\\n'); sys.stderr.flush(); sys.exit(7)\n"
+        "    if 'slow' in line:\n"
+        "        print(json.dumps({'type': 'system', 'subtype': 'init', 'session_id': 's1'}), flush=True)\n"
+        "        time.sleep(5)\n"
+        "    print(json.dumps({'type': 'result', 'result': str(os.getpid()), 'session_id': 's1'}), flush=True)\n"
+    )
+    fake.chmod(0o700)
+
+    def _run_pair(req):
+        cli, srv_conn = socket.socketpair()
+
+        def _serve():
+            with srv_conn:
+                warm_pool._handle_conn(srv_conn, worker)
+
+        t = threading.Thread(target=_serve)
+        t.start()
+        cli.sendall((json.dumps(req) + "\n").encode())
+        wp = warm_pool.WarmStreamProc(cli)
+        assert wp.poll() is None and wp.wait() == 1
+        lines = [json.loads(x) for x in wp.stdout]
+        wp.returncode = 0
+        assert wp.poll() == 0 and wp.wait() == 0
+        wp.abort()
+        wp.close()
+        t.join(timeout=5)
+        return lines
+
+    try:
+        l1 = _run_pair({"op": "turn", "engine": "claude", "key": "k1", "cmd": [str(fake)], "payload": "one\n"})
+        l2 = _run_pair({"op": "turn", "engine": "claude", "key": "k1", "sid": "s1", "cmd": [str(fake)], "payload": "two\n"})
+        assert l1[0]["result"] == l2[0]["result"]  # reused same child
+
+        # Early EOF with stderr
+        l3 = _run_pair({"op": "turn", "engine": "claude", "key": "k1", "sid": "s1", "cmd": [str(fake)], "payload": "die\n"})
+        assert l3[-1]["_warm_eof"] is True and l3[-1]["rc"] == 7 and "boom-err" in l3[-1]["stderr"]
+
+        # _handle_conn reset and invalid JSON
+        cli, srv_conn = socket.socketpair()
+        with cli, srv_conn:
+            cli.sendall(b'{"op":"reset"}\n')
+            warm_pool._handle_conn(srv_conn, worker)
+            assert json.loads(cli.recv(1024).decode()) == {"ok": True}
+
+        cli, srv_conn = socket.socketpair()
+        with cli, srv_conn:
+            cli.sendall(b"not-json\n")
+            warm_pool._handle_conn(srv_conn, worker)
+
+        # Mid-turn control socket: busy turn + reset abort
+        ctrl_dir = tmp_path / "ctrl"
+        ctrl_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        sp = warm_pool.sock_path(str(ctrl_dir))
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(sp)
+        srv.listen(4)
+        t: threading.Thread | None = None
+        try:
+            cli, srv_conn = socket.socketpair()
+
+            def _serve_ctrl():
+                with srv_conn:
+                    worker.handle_turn(
+                        srv_conn, {"engine": "claude", "key": "k2", "cmd": [str(fake)], "payload": "slow\n"}, srv
+                    )
+
+            t = threading.Thread(target=_serve_ctrl)
+            t.start()
+            with cli:
+                first_line = cli.recv(4096)
+                assert b"init" in first_line
+                # Concurrent turn on control socket gets busy
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as c_busy:
+                    c_busy.connect(sp)
+                    c_busy.sendall(b'{"op":"turn"}\n')
+                    assert json.loads(c_busy.recv(1024).decode()) == {"_warm_err": "busy"}
+                # Reset on control socket aborts the slow turn
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as c_rst:
+                    c_rst.connect(sp)
+                    c_rst.sendall(b'{"op":"reset"}\n')
+                    assert json.loads(c_rst.recv(1024).decode()) == {"ok": True}
+                tail = cli.recv(4096)
+                assert json.loads(tail.decode())["rc"] == -15
+        finally:
+            if t is not None:
+                worker.kill_child()
+                t.join(timeout=5)
+            srv.close()
+            if os.path.exists(sp):
+                os.unlink(sp)
+    finally:
+        worker.kill_child()
+
+
+def test_warm_pool_serve_forever_and_lock(tmp_path, monkeypatch):
+    chat_dir = str(tmp_path / "serve")
+    os.makedirs(chat_dir, exist_ok=True)
+    monkeypatch.setattr(warm_pool, "IDLE_TIMEOUT", 0.5)
+    monkeypatch.setattr(warm_pool.signal, "signal", lambda *a, **k: None)
+
+    t = threading.Thread(target=warm_pool.serve_forever, args=(chat_dir,))
+    t.start()
+    try:
+        probe = None
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            probe = warm_pool._connect(chat_dir, timeout=0.05)
+            if probe is not None:
+                break
+            time.sleep(0.01)
+        assert probe is not None
+        probe.close()
+        assert warm_pool._acquire_daemon_lock(chat_dir) is None  # held by serve_forever
+        warm_pool.reset(chat_dir)
+    finally:
+        t.join(timeout=3.0)
+    assert not t.is_alive()
+    assert not os.path.exists(warm_pool.sock_path(chat_dir))
+    assert warm_pool.start_warm_turn(chat_dir, str(SCRIPTS / "chat.py"), "codex", ["codex"], "hi") is None
+
+
+def test_fast_entry_helpers_and_stream_edges(tmp_path, monkeypatch, capsys):
+    chat_dir = str(tmp_path / "fe")
+    turns = tmp_path / "fe" / fast_entry.TURNS
+    turns.mkdir(parents=True)
+
+    # _runner_alive: live pid without birth, dead pid, bad meta fallback
+    tid_live = "a" * 32
+    log, meta, _ = fast_entry._turn_paths(chat_dir, tid_live)
+    Path(log).write_text("")
+    fast_entry._write_private(meta, json.dumps({"pid": os.getpid()}))
+    assert fast_entry._runner_alive(chat_dir, tid_live)
+
+    tid_dead = "b" * 32
+    log_d, meta_d, _ = fast_entry._turn_paths(chat_dir, tid_dead)
+    Path(log_d).write_text("")
+    fast_entry._write_private(meta_d, json.dumps({"pid": 999_999_999}))
+    assert not fast_entry._runner_alive(chat_dir, tid_dead)
+
+    tid_bad = "c" * 32
+    log_b, meta_b, _ = fast_entry._turn_paths(chat_dir, tid_bad)
+    Path(log_b).write_text("")
+    fast_entry._write_private(meta_b, "{not-json")
+    assert fast_entry._runner_alive(chat_dir, tid_bad)  # fresh log within TURN_GRACE
+    old = time.time() - fast_entry.TURN_KEEP - 100
+    os.utime(log_b, (old, old))
+    assert not fast_entry._runner_alive(chat_dir, tid_bad)
+
+    # _prune_old_turns removes old dead turn, keeps fresh live turn
+    fast_entry._prune_old_turns(chat_dir)
+    assert not os.path.exists(log_b)
+    assert os.path.exists(log)
+
+    # FileWaiter fallback when kqueue is unavailable or fails
+    with open(log, "rb") as fh:
+        monkeypatch.setattr(fast_entry.select, "kqueue", None, raising=False)
+        w = fast_entry.FileWaiter(fh)
+        assert w._kq is None
+        w.wait(0.005)
+        w.close()
+
+    # follow_stream: invalid tid / missing file -> 3
+    assert fast_entry.follow_stream(chat_dir, "bad-id") == 3
+    assert fast_entry.follow_stream(chat_dir, "f" * 32) == 3
+
+    # follow_stream: skips bad JSON / non-dict, emits ended when END arrives before done
+    tid_end = "d" * 32
+    log_e, _, _ = fast_entry._turn_paths(chat_dir, tid_end)
+    with open(log_e, "w") as fh:
+        fh.write("not-json\n[1,2]\n" + json.dumps(fast_entry.END) + "\n")
+    assert fast_entry.follow_stream(chat_dir, tid_end, poll=0.01, alive_fn=lambda _t: False) == 0
+    out = capsys.readouterr().out
+    assert "This reply stopped before it finished." in out
+
+    # follow_stream: runner dies before END triggers last_look and _emit_ended
+    tid_die = "e" * 32
+    log_die, _, _ = fast_entry._turn_paths(chat_dir, tid_die)
+    with open(log_die, "w") as fh:
+        fh.write(json.dumps({"e": "text", "delta": "partial"}) + "\n")
+    assert fast_entry.follow_stream(chat_dir, tid_die, poll=0.01, alive_fn=lambda _t: False) == 0
+    out2 = capsys.readouterr().out
+    assert "partial" in out2 and "This reply stopped before it finished." in out2
+
+    # maybe_run_fast: QUICK -> None, follow -> follow_stream, _warm -> serve_forever
+    assert fast_entry.maybe_run_fast(str(SCRIPTS / "chat.py"), ["new"]) is None
+    monkeypatch.setenv("CHAT_DIR", chat_dir)
+    assert fast_entry.maybe_run_fast(str(SCRIPTS / "chat.py"), ["follow", "bad"]) == 3
+    monkeypatch.setattr(warm_pool, "serve_forever", lambda d: 42)
+    assert fast_entry.maybe_run_fast(str(SCRIPTS / "chat.py"), ["_warm", chat_dir]) == 42

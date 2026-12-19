@@ -167,12 +167,18 @@ jobs:
           cat > "$RUNNER_TEMP/gl-ci-bin/claude" <<'PY'
           #!/usr/bin/env python3
           import json, sys, time
-          prompt = sys.stdin.read()
-          if "Say one word." in prompt:
-              time.sleep(2.0)
           reply = "Codeword is FENNEL-4821, square.png is red, got it."
-          print(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": reply}]}}), flush=True)
-          print(json.dumps({"type": "result", "is_error": False, "result": reply, "duration_ms": 10}), flush=True)
+          def emit(prompt):
+              if "Say one word." in prompt:
+                  time.sleep(2.0)
+              print(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": reply}]}}), flush=True)
+              print(json.dumps({"type": "result", "is_error": False, "result": reply, "duration_ms": 10}), flush=True)
+          if "--input-format" in sys.argv:
+              for line in sys.stdin:
+                  if line.strip():
+                      emit(line)
+          else:
+              emit(sys.stdin.read())
           PY
           chmod +x "$RUNNER_TEMP/gl-ci-bin/claude"
           printf '{}\n' > "$GREENLIGHT_HOME/imported.json"

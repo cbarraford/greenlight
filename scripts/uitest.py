@@ -221,23 +221,31 @@ def _install_stub_harnesses(bindir: Path):
     claude_stub = bindir / "claude"
     claude_stub.write_text(
         "#!/bin/sh\n"
+        "emit_stream() {\n"
+        "  BODY=\"$1\"; D=''\n"
+        "  case \"$BODY\" in\n"  # a prompt asking for a table gets one (the chat canvas, #208)
+        "    *uitest-chat-question-one*) R='First run?\\nOptions: yes | no' ;;\n"
+        "    *uitest-chat-question-two*) R='Second run?\\nOptions: yes | no' ;;\n"
+        "    *uitest-table*) R='Stub Chief reply with a table.\\n\\n| MR | CI |\\n|---|---|\\n| !12 | passed |\\n| !13 | failed |' ;;\n"
+        "    *'no longer waiting on them'*) R='Stub Chief: it moved on. Nothing else is blocked.' ;;\n"  # Core.carryOn's turn
+        "    *'they approved what your last turn was denied'*) i=0; while [ ! -e \"${0%/*}/approved\" ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done; R='Stub Chief: ran it.' ;;\n"  # Approve & run's turn: runs until the test touches bin/approved (30 s cap)
+        "    *uitest-console-deny*) R='Type 1 in its terminal, then approve the check.\\n[console: mc-uitest-wait]'\n"  # pointed, with a call to approve
+        "      D=',\"permission_denials\":[{\"tool_name\":\"Bash\",\"tool_use_id\":\"uitest-deny\",\"tool_input\":{\"command\":\"echo uitest-approved\"}}]' ;;\n"
+        "    *uitest-console*) R='Type 1 in its terminal.\\n[console: mc-uitest-wait]' ;;\n"  # Chief points at a waiting agent
+        "    *uitest-l1-console*) R='Over to it.\\n[console: mc-uitest-dq]' ;;\n"  # a second Center's Chief points at the queue test's agent
+        "    *) R='Stub Chief reply (uitest offline).' ;;\n"
+        "  esac\n"
+        "  printf '{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"%s\"}]}}\\n' \"$R\"\n"
+        "  printf '{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"%s\",\"session_id\":\"uitest-stub-sid\"%s}\\n' \"$R\" \"$D\"\n"
+        "}\n"
         "case \" $* \" in\n"
+        "  *' --input-format '*)\n"
+        "    while IFS= read -r LINE || [ -n \"$LINE\" ]; do\n"
+        "      [ -n \"$LINE\" ] && emit_stream \"$LINE\"\n"
+        "    done\n"
+        "    ;;\n"
         "  *' stream-json '*)\n"
-        "    BODY=$(cat 2>/dev/null || true); D=''\n"
-        "    case \"$BODY\" in\n"  # a prompt asking for a table gets one (the chat canvas, #208)
-        "      *uitest-chat-question-one*) R='First run?\\nOptions: yes | no' ;;\n"
-        "      *uitest-chat-question-two*) R='Second run?\\nOptions: yes | no' ;;\n"
-        "      *uitest-table*) R='Stub Chief reply with a table.\\n\\n| MR | CI |\\n|---|---|\\n| !12 | passed |\\n| !13 | failed |' ;;\n"
-        "      *'no longer waiting on them'*) R='Stub Chief: it moved on. Nothing else is blocked.' ;;\n"  # Core.carryOn's turn
-        "      *'they approved what your last turn was denied'*) i=0; while [ ! -e \"${0%/*}/approved\" ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done; R='Stub Chief: ran it.' ;;\n"  # Approve & run's turn: runs until the test touches bin/approved (30 s cap)
-        "      *uitest-console-deny*) R='Type 1 in its terminal, then approve the check.\\n[console: mc-uitest-wait]'\n"  # pointed, with a call to approve
-        "        D=',\"permission_denials\":[{\"tool_name\":\"Bash\",\"tool_use_id\":\"uitest-deny\",\"tool_input\":{\"command\":\"echo uitest-approved\"}}]' ;;\n"
-        "      *uitest-console*) R='Type 1 in its terminal.\\n[console: mc-uitest-wait]' ;;\n"  # Chief points at a waiting agent
-        "      *uitest-l1-console*) R='Over to it.\\n[console: mc-uitest-dq]' ;;\n"  # a second Center's Chief points at the queue test's agent
-        "      *) R='Stub Chief reply (uitest offline).' ;;\n"
-        "    esac\n"
-        "    printf '{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"%s\"}]}}\\n' \"$R\"\n"
-        "    printf '{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"%s\",\"session_id\":\"uitest-stub-sid\"%s}\\n' \"$R\" \"$D\"\n"
+        "    emit_stream \"$(cat 2>/dev/null || true)\"\n"
         "    ;;\n"
         "  *)\n"
         "    BODY=$(cat 2>/dev/null || true)\n"
@@ -598,12 +606,6 @@ from pathlib import Path
 
 TOGGLE = Path(__TOGGLE__)
 args = sys.argv[1:]
-body = ""
-if not sys.stdin.isatty():
-    try:
-        body = sys.stdin.read()
-    except OSError:
-        body = ""
 
 
 def _mode() -> str:
@@ -616,12 +618,12 @@ def _mode() -> str:
         return "ok"
 
 
-mode = _mode()
-is_quota = mode in ("quota", "rate_limit", "both_quota") or "uitest-quota" in body or "uitest-rate-limit" in body
-if "stream-json" in args:
+def _emit_stream(body: str) -> None:
+    mode = _mode()
+    is_quota = mode in ("quota", "rate_limit", "both_quota") or "uitest-quota" in body or "uitest-rate-limit" in body
     if is_quota:
         msg = "You've hit your 5-hour usage limit (429 Too Many Requests). Try again later."
-        print(json.dumps({"type": "result", "subtype": "error", "is_error": True, "result": msg, "session_id": "uitest-rich-sid"}))
+        print(json.dumps({"type": "result", "subtype": "error", "is_error": True, "result": msg, "session_id": "uitest-rich-sid"}), flush=True)
         sys.stderr.write(f"Error: {msg}\\n")
         sys.exit(1)
     approved = any("Bash(git status --short)" in a for a in args)
@@ -631,27 +633,46 @@ if "stream-json" in args:
             {"tool_name": "Bash", "tool_input": {"command": "git status --short"}},
             {"tool_name": "WebFetch", "tool_input": {"url": "https://example.com/status"}},
         ]
-        print(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": reply}]}}))
+        print(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": reply}]}}), flush=True)
         print(json.dumps({
             "type": "result", "subtype": "success", "is_error": False, "result": reply,
             "session_id": "uitest-rich-sid", "duration_ms": 42,
             "usage": {"input_tokens": 120, "output_tokens": 32}, "total_cost_usd": 0.001,
             "permission_denials": denials,
-        }))
-        sys.exit(0)
+        }), flush=True)
+        return
     if approved:
         reply = "Approved command ran cleanly (uitest rich-forge)."
     elif "uitest-table" in body:
         reply = "Stub Chief reply with a table.\\n\\n| MR | CI |\\n|---|---|\\n| !201 | running |\\n| !202 | failed |"
     else:
         reply = "Stub Chief reply (uitest rich-forge offline)."
-    print(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": reply}]}}))
+    print(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": reply}]}}), flush=True)
     print(json.dumps({
         "type": "result", "subtype": "success", "is_error": False, "result": reply,
         "session_id": "uitest-rich-sid", "duration_ms": 35,
         "usage": {"input_tokens": 110, "output_tokens": 24}, "total_cost_usd": 0.001,
         "permission_denials": [],
-    }))
+    }), flush=True)
+
+
+if "--input-format" in args and "stream-json" in args:
+    for _line in sys.stdin:
+        if _line.strip():
+            _emit_stream(_line)
+    sys.exit(0)
+
+body = ""
+if not sys.stdin.isatty():
+    try:
+        body = sys.stdin.read()
+    except OSError:
+        body = ""
+
+mode = _mode()
+is_quota = mode in ("quota", "rate_limit", "both_quota") or "uitest-quota" in body or "uitest-rate-limit" in body
+if "stream-json" in args:
+    _emit_stream(body)
     sys.exit(0)
 
 if is_quota:

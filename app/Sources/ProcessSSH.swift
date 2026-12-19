@@ -300,10 +300,10 @@ final class SSHExecutor: RemoteExecutor {
         let verb = Diag.verb(remote), op = "rpc:" + verb  // op: the handler token while its onLine/onExit run on main (a hang's op)
         let rpcSlot: SshMux.Slot? = (mux && Thread.isMainThread && !isLocalHost(h)) ? sshRpcMux?.acquire(host: h) : nil
         let p = Process()
-        let (exe, args) = remoteArgv(remote, on: h, muxSocket: rpcSlot?.sockPath)
-        p.executableURL = URL(fileURLWithPath: exe)
-        p.arguments = args
-        if isLocalHost(h), let env = cachedLoginEnv() { p.environment = env }
+        let launch = remoteLaunch(remote, on: h, muxSocket: rpcSlot?.sockPath)
+        p.executableURL = URL(fileURLWithPath: launch.exe)
+        p.arguments = launch.args
+        if let env = launch.env { p.environment = env }
         let inPipe = Pipe(), out = Pipe()
         p.standardInput = inPipe
         p.standardOutput = out

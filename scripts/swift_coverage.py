@@ -89,12 +89,18 @@ def _setup_stub_home(base: Path) -> dict[str, str]:
     stub.write_text(
         "#!/usr/bin/env python3\n"
         "import json, sys, time\n"
-        "prompt = sys.stdin.read()\n"
-        "if 'Say one word.' in prompt:\n"
-        "    time.sleep(2.0)\n"
         "reply = 'Codeword is FENNEL-4821, square.png is red, got it.'\n"
-        "print(json.dumps({'type': 'assistant', 'message': {'content': [{'type': 'text', 'text': reply}]}}), flush=True)\n"
-        "print(json.dumps({'type': 'result', 'is_error': False, 'result': reply, 'duration_ms': 10}), flush=True)\n",
+        "def emit(prompt):\n"
+        "    if 'Say one word.' in prompt:\n"
+        "        time.sleep(2.0)\n"
+        "    print(json.dumps({'type': 'assistant', 'message': {'content': [{'type': 'text', 'text': reply}]}}), flush=True)\n"
+        "    print(json.dumps({'type': 'result', 'is_error': False, 'result': reply, 'duration_ms': 10}), flush=True)\n"
+        "if '--input-format' in sys.argv:\n"
+        "    for line in sys.stdin:\n"
+        "        if line.strip():\n"
+        "            emit(line)\n"
+        "else:\n"
+        "    emit(sys.stdin.read())\n",
         encoding="utf-8",
     )
     stub.chmod(0o755)
