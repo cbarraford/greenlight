@@ -317,6 +317,28 @@ def _dedupable(r, cut, *, mute_dismissed=True):
     return (r.get("closed_ts") or r.get("ts") or 0) > cut
 
 
+def _update_matched_valid_while(latest, valid_while, *, still_open, reopened):
+    """Refresh or attach `valid_while` on a matched ping without unmasking stale composed `acts`."""
+    if reopened:
+        if not isinstance(valid_while, dict) or not valid_while:
+            latest.pop("valid_while", None)  # never keep stale pre-reopen predicates
+            return
+        if latest.get("acts"):
+            refreshed = {k: v for k, v in valid_while.items() if k not in ("head_sha", "local_head_sha")}
+            if latest.get("sha"):
+                refreshed["head_sha"] = latest["sha"]
+            if refreshed:
+                latest["valid_while"] = refreshed
+            else:
+                latest.pop("valid_while", None)
+            return
+        latest["valid_while"] = dict(valid_while)
+        return
+    if (still_open and isinstance(valid_while, dict) and valid_while
+            and not latest.get("valid_while") and not latest.get("acts") and not latest.get("user_reopened")):
+        latest["valid_while"] = dict(valid_while)
+
+
 def match_ping(text, key=None, ws=(), kind=None, window=24 * 3600, now=None, *, mute_dismissed=True, deadline=None, valid_while=None):
     """Match a ping against prior records by situation fingerprint.
 
@@ -354,10 +376,7 @@ def match_ping(text, key=None, ws=(), kind=None, window=24 * 3600, now=None, *, 
                     latest.pop("deadline", None)
                 if key:
                     latest["key"] = key
-            if (still_open or reopened) and isinstance(valid_while, dict) and valid_while:
-                latest["valid_while"] = dict(valid_while)
-            elif reopened and isinstance(latest.get("valid_while"), dict):
-                latest.pop("valid_while", None)  # never keep stale pre-reopen predicates
+            _update_matched_valid_while(latest, valid_while, still_open=still_open, reopened=reopened)
             if (still_open or reopened) and cand.get("sha") and not latest.get("acts"):
                 latest["sha"] = cand["sha"]
             return {"deduped": True, "id": latest["id"], "asked": latest["asked"],
@@ -1642,21 +1661,27 @@ def hook(payload):
     return out
 
 
-def _restore_pinged_key(key, ts):
+def _restore_pinged_key(key, ts, *, only_if_missing=False):
     """Re-add `key` to `STATE/pinged.json` atomically while the caller holds `ping.lock`."""
     p = STATE / "pinged.json"
     try:
-        cur = json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
+        cur = json.loads(p.read_text(encoding="utf-8"))
         if not isinstance(cur, dict):
             cur = {}
-    except (OSError, ValueError):
+    except (FileNotFoundError, ValueError):
         cur = {}
+    if only_if_missing and key in cur:
+        return
     cur[key] = ts
     tmp = p.with_suffix(f".{os.getpid()}.{secrets.token_hex(4)}.tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        json.dump(cur, fh)
-    os.replace(tmp, p)
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(cur, fh)
+        os.replace(tmp, p)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def reopen_record(record_id=None, *, key=None, text=None):
@@ -1674,32 +1699,36 @@ def reopen_record(record_id=None, *, key=None, text=None):
     STATE.mkdir(parents=True, exist_ok=True)
     with (STATE / "ping.lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        restored_key = None
         now_ts = int(time.time())
-        result = {"ok": False, "why": "not found or already answered"}
         with book() as recs:
             matches = [
                 r for r in recs if r.get("via") == "ping" and (
                     (rid_s and r.get("id") == rid_s)
-                    or (not rid_s and key_s and r.get("key") == key_s)
+                    or (not rid_s and key_s and r.get("key") == key_s
+                        and (not text_s or r.get("question") == text_s))
                     or (not rid_s and not key_s and text_s and r.get("question") == text_s)
                 )
             ]
             target = matches[-1] if matches else None
-            if target is not None:
-                if is_open(target):
-                    result = {"ok": True, "id": target["id"], "key": target.get("key"), "already_open": True}
-                elif target.get("answer") is None and str(target.get("closed") or "").startswith("resolved:"):
-                    target["closed"] = None
-                    target.pop("closed_ts", None)
-                    target.pop("valid_while", None)
-                    target["user_reopened"] = True
-                    target["last_ts"] = now_ts
-                    restored_key = target.get("key")
-                    result = {"ok": True, "id": target["id"], "key": restored_key}
-        if restored_key:
-            _restore_pinged_key(str(restored_key), now_ts)
-        return result
+            if target is None:
+                return {"ok": False, "why": "not found or already answered"}
+            if is_open(target):
+                if target.get("key"):
+                    _restore_pinged_key(str(target["key"]), now_ts, only_if_missing=True)
+                return {"ok": True, "id": target["id"], "key": target.get("key"), "already_open": True}
+            if target.get("answer") is not None or not str(target.get("closed") or "").startswith("resolved:"):
+                return {"ok": False, "why": "not found or already answered"}
+            tkey = target.get("key")
+            if tkey and any(o is not target and is_open(o) and _owns_key(o, tkey) for o in recs):
+                return {"ok": False, "why": "a newer question for this key is already open"}
+            if tkey:
+                _restore_pinged_key(str(tkey), now_ts)
+            target["closed"] = None
+            target.pop("closed_ts", None)
+            target.pop("valid_while", None)
+            target["user_reopened"] = True
+            target["last_ts"] = now_ts
+            return {"ok": True, "id": target["id"], "key": tkey}
 
 
 def main():

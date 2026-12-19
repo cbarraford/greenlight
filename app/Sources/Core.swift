@@ -1202,7 +1202,10 @@ final class Core: ObservableObject {
             questions[i].answer = nil
             if questions[i].awayHeldAt == nil { questions[i].awayHeldAt = q.awayHeldAt }
         }
-        if let b = held?.banner, q.awayHeldAt != nil, !heldBanners.contains(where: { $0.questionID == q.id }) { heldBanners.append(b) }  // its own banner, not a rebuild
+        if let b = held?.banner, q.awayHeldAt != nil, !heldBanners.contains(where: { $0.questionID == q.id }) {
+            heldBanners.append(b)  // its own banner, not a rebuild
+            trackBannerID(b.id, questionID: b.questionID, freeform: b.freeform, openChat: b.openChat, pane: b.pane)
+        }
         onAnswer(q, text, state, why)
     }
     private func dismissal(_ q: Question, _ reason: String = "dismissed", ordinal: Bool = false) -> [String: Any] {
@@ -3057,7 +3060,14 @@ final class Core: ObservableObject {
         let isAlways = alwaysInterruptSet.contains(pk) || (qIdx.map { questions[$0].budgetExempt == true } == true)
         let overBudget = budget && !isAlways && bannerBudget >= 0 && bannerBudgetUsed(on: budgetNow, calendar: budgetCal) >= bannerBudget
         if let why = asked ?? bannerSuppression(pk, delivery: policy, away: !bypassAway, workspaces: ws, pingHost: pingHost) {
-            if let id, activeBannerIDs.contains(id) || heldBanners.contains(where: { $0.id == id }) { retractBanners([id]) }
+            if let id {
+                let reholding = asked == nil && why == "away"
+                if activeBannerIDs.contains(id) || (!reholding && heldBanners.contains(where: { $0.id == id })) {
+                    retractBanners([id])
+                } else if reholding, heldBanners.contains(where: { $0.id == id }) {
+                    untrackBannerIDs([id])
+                }
+            }
             if asked == nil && why == "away" {  // held for the morning (flushAwayHeld), as it would have been posted
                 holdForAway(HeldBanner(questionID: questionID, heldAt: awayClock(), title: title, body: body, subtitle: subtitle, reply: reply, id: bid,
                                        freeform: freeform, pane: pane, pingKind: pk, ts: ts, budget: budget, roundMeta: roundMeta,

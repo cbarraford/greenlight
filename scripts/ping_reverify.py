@@ -51,10 +51,14 @@ def _save_cache(data: dict[str, Any]) -> None:
     p = _cache_path()
     p.parent.mkdir(parents=True, exist_ok=True)
     tmp = p.with_suffix(f".{os.getpid()}.{secrets.token_hex(4)}.tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        json.dump(data, fh)
-    os.replace(tmp, p)
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh)
+        os.replace(tmp, p)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def _is_candidate(rec: dict[str, Any]) -> bool:
@@ -96,17 +100,18 @@ def _gather_evidence(
         if name in ws_names or _mentions_workspace(name, q_text):
             mr = r.get("mr") or {}
             nxt = r.get("next") or {}
-            if len(matched_rows) < 5:
-                if r.get("changed"):
-                    has_changed = True
-                matched_rows.append({
-                    "workspace": name,
-                    "owner": nxt.get("owner"),
-                    "step": nxt.get("step"),
-                    "action": str(nxt.get("action") or "")[:120],
-                    "mr_state": mr.get("state"),
-                    "mr_sha": str(mr.get("sha") or "")[:12],
-                })
+            if r.get("changed"):
+                has_changed = True
+            matched_rows.append({
+                "workspace": name,
+                "owner": nxt.get("owner"),
+                "step": nxt.get("step"),
+                "action": str(nxt.get("action") or "")[:120],
+                "mr_state": mr.get("state"),
+                "mr_sha": str(mr.get("sha") or "")[:12],
+            })
+            if len(matched_rows) >= 5:
+                break
     newer_answers: list[dict[str, Any]] = []
     for d in recent_decisions:
         if d.get("id") == rec.get("id"):
@@ -123,7 +128,7 @@ def _gather_evidence(
             })
     if not matched_rows and not newer_answers:
         return {}, False
-    return {"workspaces": matched_rows[:5], "newer_decisions": newer_answers[:5]}, has_changed
+    return {"workspaces": matched_rows, "newer_decisions": newer_answers[:5]}, has_changed
 
 
 def _has_post_ping_change(
@@ -165,18 +170,20 @@ def find_candidates(
         if not rid:
             continue
         prev = seen.get(rid)
-        if isinstance(prev, dict) and ping_validity.is_num(prev.get("ts")) and float(prev["ts"]) > 0:
-            if t - float(prev["ts"]) < REVERIFY_COOLDOWN:
-                continue
+        ping_ts = ping_validity.effective_ping_ts(rec)
+        prev_ts = float(prev["ts"]) if isinstance(prev, dict) and ping_validity.is_num(prev.get("ts")) else 0.0
+        reasked = prev_ts > 0 and ping_ts > prev_ts
+        predates_scan = ping_validity.scan_predates_ping(rec, scan_started)
+        if prev_ts > 0 and not reasked and not predates_scan and t - prev_ts < REVERIFY_COOLDOWN:
+            continue
         ev, has_changed = _gather_evidence(rec, rows, recs)
         if not ev:
             continue
         digest = _evidence_digest(ev)
-        ping_ts = ping_validity.effective_ping_ts(rec)
-        if scan_started is not None and ping_ts > 0 and ping_ts >= int(scan_started) and not ev.get("newer_decisions"):
+        if predates_scan and not ev.get("newer_decisions"):
             seen[rid] = {"baseline": digest, "ts": 0}
             continue
-        if not isinstance(prev, dict):
+        if not isinstance(prev, dict) or reasked:
             if not _has_post_ping_change(ev, has_changed=has_changed, ping_ts=ping_ts, scan_started=scan_started):
                 seen[rid] = {"baseline": digest, "ts": 0}
                 continue
@@ -250,7 +257,10 @@ def reverify_open(
             rid = str(rec.get("id") or rec.get("key") or "")
             obsolete, evaluated = _judge_obsolete(rec, ev, judge_fn=judge_fn)
             if evaluated:
-                prev_base = (cache.get(rid) or {}).get("baseline") if isinstance(cache.get(rid), dict) else None
+                prev_entry = cache.get(rid) if isinstance(cache.get(rid), dict) else None
+                prev_ts = float(prev_entry["ts"]) if prev_entry and ping_validity.is_num(prev_entry.get("ts")) else 0.0
+                reasked = prev_ts > 0 and ping_validity.effective_ping_ts(rec) > prev_ts
+                prev_base = prev_entry.get("baseline") if prev_entry and not reasked else None
                 entry: dict[str, Any] = {"ts": t, "digest": digest}
                 if prev_base:
                     entry["baseline"] = prev_base

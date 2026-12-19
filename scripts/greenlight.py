@@ -4149,9 +4149,10 @@ def _close_stale_with_predicates(rows, open_pings, by_key, scan_started, scanned
     """Evaluate `valid_while` predicates on open keyed and keyless records, plus `@drift:`/`@rereview:`/`@watchdog:`."""
     pv = _mod("ping_validity")
     all_open = [r for r in _mod("decisions").load() if _mod("decisions").is_open(r)]
+    reopened_keys = {str(r["key"]) for r in all_open if r.get("user_reopened") and r.get("key")}
     by_rec_key = {str(r["key"]): r for r in all_open if r.get("key")}
     for key in list(open_pings):
-        if key.startswith(("@stuck:", "@trust:", "@undo:")):
+        if key in reopened_keys or key.startswith(("@stuck:", "@trust:", "@undo:")):
             continue
         rec = by_rec_key.get(key)
         if key.startswith(("@drift:", "@rereview:", "@watchdog:")):

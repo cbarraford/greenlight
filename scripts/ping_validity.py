@@ -172,6 +172,14 @@ def _evaluate_row_predicate(pred: dict[str, Any], row: dict[str, Any] | None, *,
     return "", ""
 
 
+def scan_predates_ping(rec: dict[str, Any] | None, scan_started: float | None) -> bool:
+    """Return True when `scan_started` predates (or shares the second of) `rec`'s effective timestamp."""
+    if scan_started is None or not isinstance(rec, dict):
+        return False
+    ping_ts = effective_ping_ts(rec)
+    return ping_ts > 0 and ping_ts >= int(scan_started)
+
+
 def evaluate(
     pred: dict[str, Any] | None,
     rec: dict[str, Any],
@@ -187,9 +195,9 @@ def evaluate(
     """
     if not isinstance(pred, dict) or not pred or rec.get("user_reopened"):
         return "", ""
-    ping_ts = effective_ping_ts(rec)
-    if scan_started is not None and ping_ts > 0 and ping_ts >= scan_started:
+    if scan_predates_ping(rec, scan_started):
         return "", ""
+    ping_ts = effective_ping_ts(rec)
     if pred.get("automation"):
         since = float(pred["failed_ts"]) if is_num(pred.get("failed_ts")) else ping_ts
         if _automation_succeeded_after(str(pred["automation"]), since):
@@ -203,15 +211,10 @@ def evaluate(
     ws_id = str(pred.get("ws_id") or "")
     ws_name = str(pred.get("ws_name") or "")
     if ws_id or ws_name:
-        if scanned_ids is not None:
-            if ws_id:
-                if ws_id not in scanned_ids:
-                    return "", ""
-            else:
-                cand_row = by_key.get(ws_name)
-                if not cand_row or str(cand_row.get("id") or "") not in scanned_ids:
-                    return "", ""
         row = by_key.get(ws_id) if ws_id else by_key.get(ws_name)
+        row_id = ws_id or str((row or {}).get("id") or "")
+        if scanned_ids is not None and (not row_id or row_id not in scanned_ids):
+            return "", ""
         return _evaluate_row_predicate(pred, row, remote=bool(os.environ.get("ORCA_ENVIRONMENT")))
     return "", ""
 
@@ -231,10 +234,8 @@ def evaluate_prefix_row(
         return "", ""
     if scanned_ids is not None and str(row.get("id") or "") not in scanned_ids:
         return "", ""
-    if scan_started is not None and isinstance(rec, dict):
-        ping_ts = effective_ping_ts(rec)
-        if ping_ts > 0 and ping_ts >= scan_started:
-            return "", ""
+    if scan_predates_ping(rec, scan_started):
+        return "", ""
     nxt = row.get("next") or {}
     mr = row.get("mr") or {}
     if nxt.get("owner") == "done":
@@ -263,13 +264,14 @@ def resolve_keyless_record(
     closed = False
     with decisions.book() as recs:
         for r in recs:
-            if r.get("id") == rec_id and r.get("via") == "ping" and decisions.is_open(r):
+            if (r.get("id") == rec_id and r.get("via") == "ping" and decisions.is_open(r)
+                    and not r.get("user_reopened") and not r.get("key")):
                 r["closed"] = f"resolved: {why}"
                 r["closed_ts"] = int(time.time())
+                greenlight.outbox({"resolve_record": rec_id, "reason": why})
                 closed = True
                 break
     if closed:
-        greenlight.outbox({"resolve_record": rec_id, "reason": why})
         diag.event("ping_clear", ping_kind=ping_kind_token(ping_kind), via=via, reason=reason_token or "stale",
                    ws_h=diag.h(ws_id) if ws_id else None)
     return closed

@@ -2088,7 +2088,7 @@ func runSelfClearingNotificationUnitTests(check: (String, Bool) -> Void) {
     check("self-clear: chat UUID banners retract on Inbox dismiss, Clear all, and Clear chat",
           chatDismissRetracted && clearInboxRetracted && clearChatRetracted)
 
-    // 4. Away-held answer -> answerBack preserves original HeldBanner metadata (not wiped before capture)
+    // 4. Away-held answer -> answerBack preserves original HeldBanner metadata and re-tracks banner IDs
     c.questions = []; c.retractedBannerIDs = []; c.lastBanner = nil
     clock = at(4, 0)
     var heldQ = Question(text: "ws-held: keep?", options: ["yes", "no"], ping: true, ts: clock, key: "ws-held", kind: "agent-stuck")
@@ -2096,17 +2096,32 @@ func runSelfClearingNotificationUnitTests(check: (String, Bool) -> Void) {
     c.questions.append(heldQ)
     c.notify(title: "Greenlight", body: "ws-held: keep?", subtitle: "CustomSub", reply: true, id: "ws-held",
              questionID: heldQ.id, delivery: "banner", pingKind: "agent-stuck", ts: clock)
+    var heldMetaOK = false
     if let liveHeld = c.questions.first(where: { $0.id == heldQ.id }) {
         c.answer(liveHeld, "yes", send: false)
         let retractedOnAnswer = c.retractedBannerIDs.contains("ws-held")
         c.answerBack(liveHeld, "yes", "failed", "exit 255")
         clock = at(8, 30)
         let flushed = c.flushAwayHeld()
-        check("self-clear: answer->answerBack preserves original away HeldBanner subtitle and replays it",
-              retractedOnAnswer && flushed == 1 && c.lastBanner?["subtitle"] as? String == "CustomSub")
-    } else {
-        check("self-clear: answer->answerBack preserves original away HeldBanner subtitle and replays it", false)
+        heldMetaOK = retractedOnAnswer && flushed == 1 && c.lastBanner?["subtitle"] as? String == "CustomSub"
     }
+    // Also verify freeform chat banner re-tracking on answerBack -> retractChatBanners()
+    c.questions = []; c.retractedBannerIDs = []; clock = at(4, 0)
+    var heldChatQ = Question(text: "Chat held?", options: ["ok"], ping: false, ts: clock, kind: "chat")
+    heldChatQ.host = host
+    c.questions.append(heldChatQ)
+    c.notify(title: "Chat", body: "Chat held?", subtitle: nil, questionID: heldChatQ.id, freeform: true, delivery: "banner", pingKind: "chat", ts: clock)
+    var chatRetracked = false
+    if let liveChat = c.questions.first(where: { $0.id == heldChatQ.id }) {
+        c.answer(liveChat, "ok", send: false)
+        c.retractedBannerIDs = []
+        c.answerBack(liveChat, "ok", "failed", "exit 255")
+        c.retractChatBanners()
+        chatRetracked = !c.retractedBannerIDs.isEmpty
+    }
+    c.questions = []
+    check("self-clear: answer->answerBack preserves original away HeldBanner subtitle and re-tracks chat banners",
+          heldMetaOK && chatRetracked)
 
     // 5. Away-held pane banners track cleanly, isolate sibling panes, and round banners retract on recordRound
     c.retractedBannerIDs = []; c.lastBanner = nil

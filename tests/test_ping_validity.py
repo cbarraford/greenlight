@@ -489,3 +489,200 @@ def test_ping_reverify_post_ping_evidence_boundaries_and_orchestrate(isolated_ho
     assert ping_reverify.reverify_open(row_beta, judge_fn=lambda s, q: seen_calls.append(s) or {"value": True, "prob": 0.95, "provider": "claude"}, now=2010, scan_started=2000) == 1
     assert len(seen_calls) == 1
     assert not decisions.is_open(next(r for r in decisions.load() if r["id"] == old_id))
+
+    # 5. Re-asked ping during active cooldown (prev["ts"] > 0) still re-baselines so post-cooldown unchanged state skips judge
+    d3 = _reset_state()
+    cool_id = decisions.asked("Check ws-cool status", "ping", None, [], "task-due")
+    with decisions.book() as recs_list:
+        for r in recs_list:
+            if r["id"] == cool_id:
+                r["ts"] = 1000
+                r["last_ts"] = 1505  # re-asked mid-tick (scan_started=1500) while previous eval at t=1000 is in cooldown
+    (d3 / "ping_reverify.json").write_text(
+        json.dumps({cool_id: {"ts": 1000, "digest": "olddigest123", "baseline": "base00000000"}}),
+        encoding="utf-8",
+    )
+    row_cool = [{"id": "repo::/tmp/ws-cool", "name": "ws-cool", "next": {"owner": "me"}, "mr": {"state": "open", "sha": "c2"}}]
+    cool_calls: list[dict] = []
+    # Tick during cooldown re-baselines to current digest instead of short-circuiting on old cooldown
+    assert ping_reverify.reverify_open(row_cool, judge_fn=lambda s, q: cool_calls.append(s) or {"value": True, "prob": 0.95, "provider": "claude"}, now=1505, scan_started=1500) == 0
+    assert cool_calls == []
+    # Tick after cooldown expires with unchanged state still skips judge
+    assert ping_reverify.reverify_open(row_cool, judge_fn=lambda s, q: cool_calls.append(s) or {"value": True, "prob": 0.95, "provider": "claude"}, now=2600, scan_started=2590) == 0
+    assert cool_calls == []
+
+    # 6. _save_cache cleans up orphaned .tmp file when os.replace fails
+    before_tmps = list(d3.glob("ping_reverify.*.tmp"))
+    with mock.patch("os.replace", side_effect=OSError("disk full")):
+        try:
+            ping_reverify._save_cache({"k": {"ts": 1}})
+            raise AssertionError("expected OSError")
+        except OSError:
+            pass
+    assert list(d3.glob("ping_reverify.*.tmp")) == before_tmps
+
+
+def test_reopen_invariants_and_cli() -> None:
+    _reset_state()
+    key = "repo::/tmp/ws-collide"
+    # 1. Reopen rejected when a newer open ping already owns the same key (by id AND by key+text fallback)
+    r1 = decisions.asked("First ping?", "ping", key, [], "goal")
+    with decisions.book() as recs:
+        for r in recs:
+            if r["id"] == r1:
+                r["closed"] = "resolved: head moved"
+                r["closed_ts"] = 1000
+    r2 = decisions.asked("Second ping?", "ping", key, [], "goal")
+    decisions._restore_pinged_key(key, 1001)
+    res_by_id = decisions.reopen_record(r1)
+    assert res_by_id["ok"] is False and "already open" in res_by_id["why"]
+    # Without record id, key + text of closed r1 must NOT falsely match open r2 as already_open
+    res_by_key_text = decisions.reopen_record(None, key=key, text="First ping?")
+    assert res_by_key_text["ok"] is False and "already open" in res_by_key_text["why"]
+    recs_by_id = {r["id"]: r for r in decisions.load()}
+    assert not decisions.is_open(recs_by_id[r1])
+    assert decisions.is_open(recs_by_id[r2])
+
+    # Defense-in-depth: _close_stale_with_predicates skips keys with any open user_reopened record
+    with decisions.book() as recs:
+        for r in recs:
+            if r["id"] == r1:
+                r["closed"] = None
+                r["user_reopened"] = True
+            elif r["id"] == r2:
+                r["valid_while"] = {"ws_id": key, "head_sha": "oldsha"}
+                r["ts"] = 900
+                r["last_ts"] = 900
+    row_moved = [{"id": key, "name": "ws-collide", "next": {"owner": "me"}, "mr": {"state": "open", "sha": "newsha"}}]
+    greenlight._close_stale_with_predicates(row_moved, {key: 1001}, {key: row_moved[0], "ws-collide": row_moved[0]}, scan_started=1050)
+    assert key in greenlight.pinged()
+
+    # 2. _restore_pinged_key failure inside reopen_record leaves decisions.jsonl closed (no split-brain) & cleans up .tmp
+    d2 = _reset_state()
+    key2 = "repo::/tmp/ws-split"
+    rid2 = decisions.asked("Split brain check?", "ping", key2, [], "goal")
+    with decisions.book() as recs:
+        for r in recs:
+            if r["id"] == rid2:
+                r["closed"] = "resolved: stale"
+                r["closed_ts"] = 1000
+    with mock.patch("os.replace", side_effect=OSError("enospc")):
+        try:
+            decisions.reopen_record(rid2)
+            raise AssertionError("expected OSError")
+        except OSError:
+            pass
+    assert not decisions.is_open(next(r for r in decisions.load() if r["id"] == rid2))
+    assert not list(d2.glob("pinged.*.tmp"))
+
+    # Non-FileNotFoundError read OSError propagates instead of wiping other open keys in pinged.json
+    (d2 / "pinged.json").write_text(json.dumps({"other::/ws": 999}), encoding="utf-8")
+    with mock.patch("pathlib.Path.read_text", side_effect=PermissionError("denied")):
+        try:
+            decisions._restore_pinged_key(key2, 1002)
+            raise AssertionError("expected PermissionError")
+        except PermissionError:
+            pass
+    assert json.loads((d2 / "pinged.json").read_text(encoding="utf-8")) == {"other::/ws": 999}
+
+    # Retry on already-open keyed record repairs missing pinged.json entry
+    assert decisions.reopen_record(rid2)["ok"] is True
+    (d2 / "pinged.json").write_text(json.dumps({"other::/ws": 999}), encoding="utf-8")
+    retry_res = decisions.reopen_record(rid2)
+    assert retry_res["ok"] is True and retry_res.get("already_open") is True
+    assert key2 in json.loads((d2 / "pinged.json").read_text(encoding="utf-8"))
+
+    # 3. Real CLI entrypoint: `decisions.py reopen` (record, key fallback, text fallback, missing id, non-dict, bad JSON)
+    d3 = _reset_state()
+    r_rec = decisions.asked("CLI by record?", "ping", "k::rec", [], "goal")
+    r_key = decisions.asked("CLI by key?", "ping", "k::key", [], "goal")
+    r_txt = decisions.asked("CLI by text?", "ping", None, [], "goal")
+    with decisions.book() as recs:
+        for r in recs:
+            r["closed"] = "resolved: merged"
+            r["closed_ts"] = 1000
+    env = os.environ | {"GREENLIGHT_HOME": str(d3)}
+    script = str(ROOT / "scripts" / "decisions.py")
+
+    def run_cli(payload: str) -> dict:
+        proc = subprocess.run([sys.executable, script, "reopen"], input=payload, capture_output=True, text=True, env=env, check=True)
+        return json.loads(proc.stdout)
+
+    assert run_cli(json.dumps({"record": r_rec}))["ok"] is True
+    assert run_cli(json.dumps({"key": "k::key"}))["id"] == r_key
+    assert run_cli(json.dumps({"text": "CLI by text?"}))["id"] == r_txt
+    assert run_cli(json.dumps({}))["ok"] is False
+    assert run_cli(json.dumps(["not", "a", "dict"]))["ok"] is False
+    bad = run_cli("{not-json")
+    assert bad["ok"] is False and "JSONDecodeError" in bad["why"]
+
+
+def test_resolve_keyless_and_match_ping_guards() -> None:
+    _reset_state()
+    # 1. resolve_keyless_record respects user_reopened, rejects keyed records, and rolls back on outbox error
+    k_reopen = decisions.asked("Reopened keyless?", "ping", None, [], "other")
+    k_keyed = decisions.asked("Now keyed?", "ping", "repo::/tmp/ws-k", [], "other")
+    k_fail = decisions.asked("Outbox fail?", "ping", None, [], "other")
+    with decisions.book() as recs:
+        for r in recs:
+            if r["id"] == k_reopen:
+                r["user_reopened"] = True
+    assert ping_validity.resolve_keyless_record(k_reopen, "moot", "stale", "other", None) is False
+    assert ping_validity.resolve_keyless_record(k_keyed, "moot", "stale", "other", None) is False
+    with mock.patch.object(greenlight, "outbox", side_effect=OSError("outbox failed")):
+        try:
+            ping_validity.resolve_keyless_record(k_fail, "moot", "stale", "other", None)
+            raise AssertionError("expected OSError")
+        except OSError:
+            pass
+    recs_by_id = {r["id"]: r for r in decisions.load()}
+    assert decisions.is_open(recs_by_id[k_reopen])
+    assert decisions.is_open(recs_by_id[k_keyed])
+    assert decisions.is_open(recs_by_id[k_fail])
+
+    # 2. match_ping preserves valid_while on still_open composed (`acts`) and user_reopened records
+    acts_id = decisions.asked("Ship composed?", "ping", "repo::/tmp/ws-acts", [], "goal")
+    reopen_id = decisions.asked("User reopened ping?", "ping", "repo::/tmp/ws-reopen", [], "goal")
+    with decisions.book() as recs:
+        for r in recs:
+            if r["id"] == acts_id:
+                r["acts"] = [{"label": "Ship", "cmd": "ship"}]
+                r["sha"] = "sha1111111"
+                r["valid_while"] = {"ws_id": "repo::/tmp/ws-acts", "head_sha": "sha1111111", "local_head_sha": "sha1111111"}
+            elif r["id"] == reopen_id:
+                r["user_reopened"] = True
+                r.pop("valid_while", None)
+    decisions.match_ping(
+        "Ship composed?", "repo::/tmp/ws-acts", [], "goal",
+        valid_while={"ws_id": "repo::/tmp/ws-acts", "head_sha": "sha2222222", "local_head_sha": "sha2222222"},
+    )
+    decisions.match_ping(
+        "User reopened ping?", "repo::/tmp/ws-reopen", [], "goal",
+        valid_while={"ws_id": "repo::/tmp/ws-reopen", "head_sha": "sha2222222"},
+    )
+    recs_by_id = {r["id"]: r for r in decisions.load()}
+    assert recs_by_id[acts_id]["valid_while"]["head_sha"] == "sha1111111"
+    assert recs_by_id[acts_id]["valid_while"]["local_head_sha"] == "sha1111111"
+    assert "valid_while" not in recs_by_id[reopen_id]
+
+    # Reopened composed (`acts`) record keeps head_sha bound to frozen sha and drops newer local_head_sha
+    with decisions.book() as recs:
+        for r in recs:
+            if r["id"] == acts_id:
+                r["closed"] = "resolved: stale"
+                r["closed_ts"] = int(time.time())
+    m_reopen = decisions.match_ping(
+        "Ship composed?", "repo::/tmp/ws-acts", [], "goal",
+        valid_while={"ws_id": "repo::/tmp/ws-acts", "head_sha": "sha2222222", "local_head_sha": "sha2222222"},
+    )
+    assert m_reopen["reopened"] is True
+    reopened_acts = next(r for r in decisions.load() if r["id"] == acts_id)
+    assert reopened_acts["valid_while"]["head_sha"] == "sha1111111"
+    assert "local_head_sha" not in reopened_acts["valid_while"]
+
+    # 3. Same-second fractional scan_started fails open in evaluate & evaluate_prefix_row
+    row_done = {"id": "repo::/tmp/ws-frac", "name": "ws-frac", "next": {"owner": "done"}, "mr": {"state": "merged", "sha": "abc"}}
+    frac_rec = {"id": "r-frac", "ts": 1000, "last_ts": 1000, "sha": "old"}
+    pred_frac = {"ws_id": "repo::/tmp/ws-frac", "owner": "me", "mr_state": "open"}
+    assert ping_validity.evaluate(pred_frac, frac_rec, by_key={"repo::/tmp/ws-frac": row_done}, scan_started=1000.9) == ("", "")
+    assert ping_validity.evaluate_prefix_row("@drift:1", frac_rec, row_done, scan_started=1000.9) == ("", "")
