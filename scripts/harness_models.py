@@ -10,13 +10,16 @@ provider releases appear in ModelSelector without a code change. Passing
   codex     ~/.codex/models_cache.json when fresh, else `codex app-server` JSON-RPC `model/list`
             (also used on refresh=True); fallback: stale cache -> unavailable
   agy       `agy models` (tab-separated slug/label); fallback: stale cache -> unavailable
-  gemini    `gemini models -o json` (with text fallback); fallback: stale cache -> GEMINI_FALLBACK_MODELS
+  gemini    `gemini models -o json` (with text fallback, gated on `--help`); fallback: stale cache -> GEMINI_FALLBACK_MODELS
   opencode  `opencode models` (`--refresh` when refresh=True); fallback: stale cache -> unavailable
   pi        `pi --list-models`; fallback: stale cache -> unavailable
 """
 from __future__ import annotations
 
 import contextlib
+import contextvars
+import functools
+import hashlib
 import http.client
 import json
 import os
@@ -25,6 +28,7 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Callable
 from pathlib import Path
@@ -39,6 +43,10 @@ _ANTHROPIC_OAUTH_BETA = "oauth-2025-04-20"
 _HTTP_TIMEOUT = 8
 _CLI_TIMEOUT = 15
 _CODEX_MAX_PAGES = 5
+_KEYCHAIN_WAIT = 6 * 3600  # match usage.KEYCHAIN_WAIT so denied/locked macOS Keychain never nags
+
+_CLAUDE_CLOUD_VARS = ("CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY")
+_FALSY_ENV = frozenset({"", "0", "false", "no", "off"})
 
 GEMINI_FALLBACK_MODELS: list[tuple[str, str]] = [
     ("auto", "Auto"),
@@ -46,8 +54,11 @@ GEMINI_FALLBACK_MODELS: list[tuple[str, str]] = [
     ("flash", "Flash"),
 ]
 
-_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[()#][A-Za-z0-9]")
 _GEMINI_TEXT_ROW_RE = re.compile(r"^([A-Za-z0-9][\w.:/-]{0,79})\s+\(([^)]+)\)\s*$")
+_GEMINI_MODELS_HELP_RE = re.compile(r"(?m)^\s*(?:gemini\s+)?models\b")
+
+_ACTIVE_STATE_DIR: contextvars.ContextVar[Path | None] = contextvars.ContextVar("_ACTIVE_STATE_DIR", default=None)
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -58,6 +69,11 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 _OPENER = urllib.request.build_opener(_NoRedirect())
+
+
+def clear_caches() -> None:
+    """Clear in-process CLI capability caches (for tests)."""
+    _cached_gemini_has_models.cache_clear()
 
 
 def strip_ansi(text: str) -> str:
@@ -86,17 +102,22 @@ def valid_rows(rows: Any, model_re: re.Pattern[str]) -> list[tuple[str, str]]:
     return out
 
 
+def _read_json_dict(path: Path) -> dict[str, Any]:
+    try:
+        with path.open(encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except (OSError, UnicodeError, ValueError):
+        return {}
+
+
 def _read_cache(state_dir: Path, h: str, model_re: re.Pattern[str]) -> tuple[list[tuple[str, str]], float]:
     """Return `(rows, timestamp)` from `models-<h>.json`, or `([], 0.0)`."""
-    cache = state_dir / f"models-{h}.json"
-    try:
-        with cache.open() as f:
-            d = json.load(f)
-        rows = valid_rows(d.get("models"), model_re) if isinstance(d, dict) else []
-        ts = float(d.get("t", 0.0)) if isinstance(d, dict) and isinstance(d.get("t"), int | float) else 0.0
-        return rows, ts
-    except (OSError, ValueError, TypeError):
-        return [], 0.0
+    d = _read_json_dict(state_dir / f"models-{h}.json")
+    rows = valid_rows(d.get("models"), model_re)
+    raw_t = d.get("t")
+    ts = float(raw_t) if isinstance(raw_t, int | float) and not isinstance(raw_t, bool) else 0.0
+    return rows, ts
 
 
 def _write_cache(state_dir: Path, h: str, rows: list[tuple[str, str]]) -> None:
@@ -110,6 +131,30 @@ def _is_fresh(ts: float, now: float | None = None) -> bool:
     return 0 <= t - ts < MODEL_CACHE_TTL
 
 
+def _discover_cached(
+    state_dir: Path,
+    h: str,
+    model_re: re.Pattern[str],
+    fetch: Callable[[], list[tuple[str, str]]],
+    *,
+    refresh: bool = False,
+    fallback: list[tuple[str, str]] | None = None,
+) -> tuple[list[tuple[str, str]], str]:
+    """Shared cache -> live -> stale cache -> fallback state machine for provider model discovery."""
+    previous, ts = _read_cache(state_dir, h, model_re)
+    if not refresh and previous and _is_fresh(ts):
+        return previous, "cached"
+    live = valid_rows(fetch(), model_re)
+    if live:
+        _write_cache(state_dir, h, live)
+        return live, "live"
+    if previous:
+        return previous, "stale cache"
+    if fallback is not None:
+        return list(fallback), "bundled"
+    return [], "unavailable"
+
+
 def _oauth_expired(expires_at: Any) -> bool:
     if not isinstance(expires_at, int | float) or isinstance(expires_at, bool):
         return False
@@ -117,19 +162,61 @@ def _oauth_expired(expires_at: Any) -> bool:
     return secs > 0 and secs < time.time()
 
 
+def _extract_oauth_token(data: Any) -> str | None:
+    oauth = data.get("claudeAiOauth") if isinstance(data, dict) else None
+    if not isinstance(oauth, dict) or not isinstance(oauth.get("accessToken"), str):
+        return None
+    tok = oauth["accessToken"].strip()
+    if tok and not _oauth_expired(oauth.get("expiresAt")):
+        return tok
+    return None
+
+
+def _claude_api_blocked() -> bool:
+    """True when env routes Claude through a cloud provider or non-Anthropic gateway."""
+    if any(os.environ.get(v, "").strip().lower() not in _FALSY_ENV for v in _CLAUDE_CLOUD_VARS):
+        return True
+    base = os.environ.get("ANTHROPIC_BASE_URL", "").strip()
+    if base:
+        host = (urllib.parse.urlparse(base).hostname or "").lower()
+        if host != "api.anthropic.com":
+            return True
+    return False
+
+
+def _keychain_wait_file() -> Path:
+    state_dir = _ACTIVE_STATE_DIR.get() or Path(os.environ.get("GREENLIGHT_HOME") or Path.home() / ".greenlight")
+    return state_dir / "models-claude-keychain-wait.json"
+
+
+def _keychain_key(service: str) -> str:
+    return hashlib.sha256(service.encode("utf-8")).hexdigest()[:16]
+
+
+def _keychain_cooled_down(service: str) -> bool:
+    data = _read_json_dict(_keychain_wait_file())
+    until = data.get(_keychain_key(service))
+    return isinstance(until, int | float) and not isinstance(until, bool) and until > time.time()
+
+
+def _record_keychain_cooldown(service: str) -> None:
+    path = _keychain_wait_file()
+    data = _read_json_dict(path)
+    now = time.time()
+    kept = {k: v for k, v in data.items() if isinstance(v, int | float) and not isinstance(v, bool) and v > now}
+    kept[_keychain_key(service)] = now + _KEYCHAIN_WAIT
+    with contextlib.suppress(OSError):
+        state_io.write_json_atomic(path, kept)
+
+
 def _claude_headers() -> dict[str, str] | None:
     """Resolve read-only Anthropic API or Claude Code OAuth headers without refreshing tokens."""
+    if _claude_api_blocked():
+        return None
     api_key = os.environ.get("ANTHROPIC_API_KEY", "").strip()
     if api_key:
         return {"x-api-key": api_key, "anthropic-version": _ANTHROPIC_VERSION}
-    env_oauth = os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "").strip()
-    if env_oauth:
-        return {
-            "Authorization": f"Bearer {env_oauth}",
-            "anthropic-beta": _ANTHROPIC_OAUTH_BETA,
-            "anthropic-version": _ANTHROPIC_VERSION,
-        }
-    token = _claude_oauth_token()
+    token = os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "").strip() or _claude_oauth_token()
     if not token:
         return None
     return {
@@ -142,43 +229,35 @@ def _claude_headers() -> dict[str, str] | None:
 def _claude_oauth_token() -> str | None:
     """Read Claude Code's OAuth access token from .credentials.json or macOS Keychain."""
     root = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
-    oauth = _read_json_dict(root / ".credentials.json").get("claudeAiOauth")
-    if isinstance(oauth, dict) and isinstance(oauth.get("accessToken"), str) and oauth["accessToken"].strip():
-        if not _oauth_expired(oauth.get("expiresAt")):
-            return oauth["accessToken"].strip()
-    if sys.platform != "darwin":
+    if tok := _extract_oauth_token(_read_json_dict(root / ".credentials.json")):
+        return tok
+    if sys.platform != "darwin" or os.environ.get("ANTHROPIC_AUTH_TOKEN", "").strip():
         return None
     import usage  # noqa: PLC0415
 
     service = usage.claude_service(root)
+    if _keychain_cooled_down(service):
+        return None
     try:
         p = subprocess.run(
             ["security", "find-generic-password", "-s", service, "-w"],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
+            encoding="utf-8",
             timeout=5,
         )
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, UnicodeError, subprocess.SubprocessError):
+        _record_keychain_cooldown(service)
         return None
-    if p.returncode != 0:
+    if p.returncode == 44:  # errSecItemNotFound: no Keychain item
+        return None
+    if p.returncode != 0:  # Deny (128), locked (36), auth failed (51): back off 6h so macOS doesn't nag
+        _record_keychain_cooldown(service)
         return None
     with contextlib.suppress(ValueError):
-        data = json.loads(p.stdout)
-        kc_oauth = data.get("claudeAiOauth") if isinstance(data, dict) else None
-        if isinstance(kc_oauth, dict) and isinstance(kc_oauth.get("accessToken"), str):
-            tok = kc_oauth["accessToken"].strip()
-            if tok and not _oauth_expired(kc_oauth.get("expiresAt")):
-                return tok
+        return _extract_oauth_token(json.loads(p.stdout))
     return None
-
-
-def _read_json_dict(path: Path) -> dict[str, Any]:
-    try:
-        with path.open() as f:
-            d = json.load(f)
-        return d if isinstance(d, dict) else {}
-    except (OSError, ValueError):
-        return {}
 
 
 def _fetch_claude_api() -> list[tuple[str, str]]:
@@ -217,46 +296,60 @@ def discover_claude(
     refresh: bool = False,
 ) -> tuple[list[tuple[str, str]], str]:
     """Discover Claude models live via Anthropic's /v1/models, falling back to cache then bundled."""
-    previous, ts = _read_cache(state_dir, "claude", model_re)
-    if not refresh and previous and _is_fresh(ts):
-        return previous, "cached"
-    live = valid_rows(_fetch_claude_api(), model_re)
-    if live:
-        _write_cache(state_dir, "claude", live)
-        return live, "live"
-    if previous:
-        return previous, "stale cache"
-    return list(bundled), "bundled"
+    def _fetch() -> list[tuple[str, str]]:
+        tok = _ACTIVE_STATE_DIR.set(state_dir)
+        try:
+            return _fetch_claude_api()
+        finally:
+            _ACTIVE_STATE_DIR.reset(tok)
+
+    return _discover_cached(state_dir, "claude", model_re, _fetch, refresh=refresh, fallback=bundled)
+
+
+def _first_nonblank_str(item: dict[str, Any], *keys: str) -> str:
+    for key in keys:
+        val = item.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
 
 
 def _fetch_codex_rpc() -> list[tuple[str, str]]:
-    """Query `codex app-server` `model/list` JSON-RPC for the latest visible models."""
+    """Query `codex app-server` `model/list` JSON-RPC for the latest visible models.
+
+    Returns `[]` on any mid-pagination error or cursor loop so callers preserve a complete stale cache
+    instead of overwriting it with truncated partial pages.
+    """
     import usage  # noqa: PLC0415
 
     env = usage._codex_env(None)
     rows: list[tuple[str, str]] = []
     cursor: str | None = None
+    seen_cursors: set[str] = set()
     for _ in range(_CODEX_MAX_PAGES):
         params: dict[str, Any] = {"includeHidden": False}
         if cursor:
             params["cursor"] = cursor
         kind, res = usage._codex_rpc(env, "model/list", params, timeout=10)
         if kind != "ok" or not isinstance(res, dict):
-            return rows
+            return []
         items = res.get("data")
         if not isinstance(items, list):
-            return rows
+            return []
         for item in items:
             if not isinstance(item, dict) or item.get("hidden") is True:
                 continue
-            slug = item.get("model") if isinstance(item.get("model"), str) else item.get("id")
-            if not isinstance(slug, str) or not slug.strip():
+            slug = _first_nonblank_str(item, "model", "id")
+            if not slug:
                 continue
-            label = item.get("displayName") or item.get("display_name") or slug
-            rows.append((slug.strip(), str(label).strip() or slug.strip()))
+            label = _first_nonblank_str(item, "displayName", "display_name") or slug
+            rows.append((slug, label))
         next_cursor = res.get("nextCursor")
         if not isinstance(next_cursor, str) or not next_cursor:
-            break
+            return rows
+        if next_cursor in seen_cursors:
+            return []
+        seen_cursors.add(next_cursor)
         cursor = next_cursor
     return rows
 
@@ -269,32 +362,49 @@ def discover_codex(
     *,
     refresh: bool = False,
 ) -> tuple[list[tuple[str, str]], str]:
-    """Discover Codex models from ~/.codex/models_cache.json when fresh, else `codex app-server`."""
+    """Discover Codex models from ~/.codex/models_cache.json or cached RPC when fresh, else `codex app-server`."""
     raw_cache = codex_cache_fn()
     cache_rows = valid_rows(
-        [(m["slug"], m.get("display_name") or m["slug"]) for m in raw_cache if m.get("visibility", "list") == "list"],
+        [(m["slug"], _first_nonblank_str(m, "display_name") or m["slug"])
+         for m in raw_cache if m.get("visibility", "list") == "list"],
         model_re,
     )
     try:
         cache_mtime = codex_path_fn().stat().st_mtime
     except OSError:
         cache_mtime = 0.0
-    if not refresh and raw_cache and _is_fresh(cache_mtime):
-        return cache_rows, "cached" if cache_rows else "unavailable"
-
     previous, ts = _read_cache(state_dir, "codex", model_re)
-    if not refresh and previous and _is_fresh(ts):
-        return previous, "cached"
+
+    if not refresh:
+        fresh: list[tuple[float, list[tuple[str, str]]]] = []
+        if cache_rows and _is_fresh(cache_mtime):
+            fresh.append((cache_mtime, cache_rows))
+        if previous and _is_fresh(ts):
+            fresh.append((ts, previous))
+        if fresh:
+            return max(fresh, key=lambda item: item[0])[1], "cached"
+        if raw_cache and not cache_rows and _is_fresh(cache_mtime):
+            return [], "unavailable"
 
     live = valid_rows(_fetch_codex_rpc(), model_re)
     if live:
         _write_cache(state_dir, "codex", live)
         return live, "live"
-    if cache_rows:
-        return cache_rows, "stale cache"
-    if previous:
-        return previous, "stale cache"
+    stale = [(t, rows) for t, rows in ((cache_mtime, cache_rows), (ts, previous)) if rows]
+    if stale:
+        return max(stale, key=lambda item: item[0])[1], "stale cache"
     return [], "unavailable"
+
+
+def _parse_gemini_json(cleaned: str) -> Any:
+    with contextlib.suppress(ValueError):
+        return json.loads(cleaned)
+    for idx, ch in enumerate(cleaned):
+        if ch in "[{":
+            with contextlib.suppress(ValueError):
+                return json.loads(cleaned[idx:])
+            break
+    return None
 
 
 def parse_gemini_models(text: str) -> list[tuple[str, str]]:
@@ -302,25 +412,49 @@ def parse_gemini_models(text: str) -> list[tuple[str, str]]:
     cleaned = strip_ansi(text).strip()
     if not cleaned:
         return []
-    with contextlib.suppress(ValueError):
-        data = json.loads(cleaned)
-        if isinstance(data, list):
-            out: list[tuple[str, str]] = []
-            for item in data:
-                if not isinstance(item, dict):
-                    continue
-                slug = item.get("id") or item.get("modelId")
-                if not isinstance(slug, str) or not slug.strip():
-                    continue
-                label = item.get("displayName") or item.get("name") or slug
-                out.append((slug.strip(), str(label).strip() or slug.strip()))
-            if out:
-                return out
+    data = _parse_gemini_json(cleaned)
+    if isinstance(data, dict):
+        data = data.get("models") if isinstance(data.get("models"), list) else data.get("data")
+    if isinstance(data, list):
+        out: list[tuple[str, str]] = []
+        for item in data:
+            if not isinstance(item, dict):
+                continue
+            slug = _first_nonblank_str(item, "id", "modelId")
+            if not slug:
+                continue
+            label = _first_nonblank_str(item, "displayName", "name") or slug
+            out.append((slug, label))
+        if out:
+            return out
     out = []
     for line in cleaned.splitlines():
         if m := _GEMINI_TEXT_ROW_RE.match(line.strip()):
             out.append((m.group(1), m.group(2).strip() or m.group(1)))
     return out
+
+
+def _probe_gemini_has_models(
+    binary_path: str,
+    run_fn: Callable[..., subprocess.CompletedProcess[str]],
+) -> bool:
+    try:
+        result = run_fn(
+            [binary_path, "--help"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=_CLI_TIMEOUT,
+            cwd=Path.home(),
+        )
+    except (OSError, UnicodeError, subprocess.SubprocessError):
+        return False
+    return bool(_GEMINI_MODELS_HELP_RE.search(strip_ansi(result.stdout or "")))
+
+
+@functools.lru_cache(maxsize=8)
+def _cached_gemini_has_models(binary_path: str) -> bool:
+    return _probe_gemini_has_models(binary_path, subprocess.run)
 
 
 def discover_gemini(
@@ -331,29 +465,31 @@ def discover_gemini(
     refresh: bool = False,
     run_fn: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
 ) -> tuple[list[tuple[str, str]], str]:
-    """Discover Gemini CLI models via `gemini models -o json`, falling back to cache then bundled."""
-    previous, ts = _read_cache(state_dir, "gemini", model_re)
-    if not refresh and previous and _is_fresh(ts):
-        return previous, "cached"
-    rows: list[tuple[str, str]] = []
-    try:
-        result = run_fn(
-            [binary_fn("gemini"), "models", "-o", "json"],
-            capture_output=True,
-            text=True,
-            timeout=_CLI_TIMEOUT,
-            cwd=Path.home(),
-        )
-        if result.returncode == 0:
-            rows = valid_rows(parse_gemini_models(result.stdout), model_re)
-    except (OSError, UnicodeError, subprocess.SubprocessError):
-        rows = []
-    if rows:
-        _write_cache(state_dir, "gemini", rows)
-        return rows, "live"
-    if previous:
-        return previous, "stale cache"
-    return list(GEMINI_FALLBACK_MODELS), "bundled"
+    """Discover Gemini CLI models via `gemini models -o json` when `--help` advertises `models`."""
+    def _fetch() -> list[tuple[str, str]]:
+        b = binary_fn("gemini")
+        has_subcmd = _cached_gemini_has_models(b) if run_fn is subprocess.run else _probe_gemini_has_models(b, run_fn)
+        if not has_subcmd:
+            return []
+        for cmd in ([b, "models", "-o", "json"], [b, "models"]):
+            try:
+                result = run_fn(
+                    cmd,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=_CLI_TIMEOUT,
+                    cwd=Path.home(),
+                )
+            except (OSError, UnicodeError, subprocess.SubprocessError):
+                return []
+            if result.returncode == 0:
+                rows = valid_rows(parse_gemini_models(result.stdout), model_re)
+                if rows:
+                    return rows
+        return []
+
+    return _discover_cached(state_dir, "gemini", model_re, _fetch, refresh=refresh, fallback=GEMINI_FALLBACK_MODELS)
 
 
 def cli_rows(h: str, text: str) -> list[tuple[str, str]]:
@@ -386,26 +522,29 @@ def discover_cli(
     run_fn: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
 ) -> tuple[list[tuple[str, str]], str]:
     """Discover models via a harness's own CLI subcommand (`agy`, `opencode`, `pi`)."""
-    previous, ts = _read_cache(state_dir, h, model_re)
-    if not refresh and previous and _is_fresh(ts):
-        return previous, "cached"
-    b = binary_fn(h)
-    cmds = (
-        [[b, "models", "--refresh"], [b, "models"]]
-        if h == "opencode" and refresh
-        else [[b, "--list-models" if h == "pi" else "models"]]
-    )
-    rows: list[tuple[str, str]] = []
-    for cmd in cmds:
-        try:
-            result = run_fn(cmd, capture_output=True, text=True, timeout=_CLI_TIMEOUT, cwd=Path.home())
+    def _fetch() -> list[tuple[str, str]]:
+        b = binary_fn(h)
+        cmds = (
+            [[b, "models", "--refresh"], [b, "models"]]
+            if h == "opencode" and refresh
+            else [[b, "--list-models" if h == "pi" else "models"]]
+        )
+        for cmd in cmds:
+            try:
+                result = run_fn(
+                    cmd,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=_CLI_TIMEOUT,
+                    cwd=Path.home(),
+                )
+            except (OSError, UnicodeError, subprocess.SubprocessError):
+                return []
             if result.returncode == 0:
                 rows = valid_rows(cli_rows(h, result.stdout), model_re)
                 if rows:
-                    break
-        except (OSError, UnicodeError, subprocess.SubprocessError):
-            rows = []
-    if not rows:
-        return previous, "stale cache" if previous else "unavailable"
-    _write_cache(state_dir, h, rows)
-    return rows, "live"
+                    return rows
+        return []
+
+    return _discover_cached(state_dir, h, model_re, _fetch, refresh=refresh)

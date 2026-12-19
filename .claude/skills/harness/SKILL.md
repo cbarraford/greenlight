@@ -135,8 +135,8 @@ manual Refresh button.
 - **A brand-new family or routing prefix:** extend `routing_prefixes` in `contracts/harnesses.json` (and regenerate),
   `harnessOf` + `ModelManufacturer.of` in `ModelCatalog.swift`, and `harness_limits._model_family` if its quota is
   pooled per family. IDs scoped as `<harness>:<model>` need no code.
-- **A new baked-effort suffix:** extend `effort_suffixes` in `contracts/harnesses.json` and `modelSupportsEffort` in
-  `ModelCatalog.swift`.
+- **A new baked-effort suffix:** extend `effort_suffixes` and `ui_efforts` in `contracts/harnesses.json` (and regenerate)
+  plus `stripEffortLabel` in `ModelCatalog.swift`.
 - **A new default or cost table entry:** `default_fast_model` in `contracts/harnesses.json` (`HAIKU`), `savedModel(... fallback:)`
   in `Core.swift`, `bundled_models` / `claude_models` (offline cold-start fallback only), and `PRICES` in `scripts/log_view.py`
   (prefix-matched, longest first, for spend reporting).

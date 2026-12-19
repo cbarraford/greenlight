@@ -409,6 +409,7 @@ def clear_caches() -> None:
         _CODEX_CACHE_STATE = (None, [])
     import harness_limits  # noqa: PLC0415
     harness_limits.clear_caches()
+    harness_models.clear_caches()
 
 
 def _codex_path():
@@ -546,18 +547,8 @@ def _id(h, slug):
     return slug if route(slug) == (h, slug) else f"{h}:{slug}"
 
 
-def _cli_rows(h, text):
-    return iter(harness_models.cli_rows(h, text))
-
-
 def _valid_rows(rows):
     return harness_models.valid_rows(rows, MODEL_RE)
-
-
-def _cli_models(h, *, refresh: bool = False):
-    """Keep the last usable catalog if discovery fails after the cache expires."""
-    from greenlight import STATE
-    return harness_models.discover_cli(h, STATE, MODEL_RE, binary, refresh=refresh, run_fn=subprocess.run)
 
 
 def _catalog(h, *, refresh: bool = False):
@@ -568,7 +559,14 @@ def _catalog(h, *, refresh: bool = False):
         return harness_models.discover_gemini(STATE, MODEL_RE, binary, refresh=refresh, run_fn=subprocess.run)
     if h == "codex":
         return harness_models.discover_codex(STATE, MODEL_RE, _codex_cache, _codex_path, refresh=refresh)
-    return _cli_models(h, refresh=refresh)
+    return harness_models.discover_cli(h, STATE, MODEL_RE, binary, refresh=refresh, run_fn=subprocess.run)
+
+
+def _safe_catalog(h, *, refresh: bool = False):
+    try:
+        return _catalog(h, refresh=refresh)
+    except Exception:
+        return [], "unavailable"
 
 
 _MODEL_HARNESSES = (
@@ -586,9 +584,9 @@ def models(*, refresh: bool = False):
     active = [(h, n) for h, n in _MODEL_HARNESSES if installed(h)]
     if len(active) > 1:
         with ThreadPoolExecutor(max_workers=len(active)) as pool:
-            catalogs = dict(zip([h for h, _ in active], pool.map(lambda item: _catalog(item[0], refresh=refresh), active), strict=True))
+            catalogs = dict(zip([h for h, _ in active], pool.map(lambda item: _safe_catalog(item[0], refresh=refresh), active), strict=True))
     else:
-        catalogs = {h: _catalog(h, refresh=refresh) for h, _ in active}
+        catalogs = {h: _safe_catalog(h, refresh=refresh) for h, _ in active}
     out = []
     for h, n in active:
         rows, source = catalogs[h]

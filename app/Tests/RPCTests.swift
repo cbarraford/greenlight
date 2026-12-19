@@ -99,10 +99,17 @@ func runRPCUnitTests(check: (String, Bool) -> Void) {
     try? FileManager.default.removeItem(at: testCore.transcriptFile)
     try? FileManager.default.removeItem(at: testCore.questionsURL)
 
-    // 5b. TelemetryStore refreshes live on ModelSelector launch and debounces sibling selectors
+    // 5b. TelemetryStore refreshes live on ModelSelector launch, debounces sibling selectors,
+    //     respects TTL, preserves state on failure, falls back on older hosts, and isolates --uitest catalogs
+    var modelsExit: Int32 = 0
+    var rejectRefreshFlag = false
+    var modelsPayload = #"[{"id":"claude-opus-6","name":"Opus 6","harness":"claude","source":"live"}]"#
     let modelsMock = MockExecutor { remote, _, _ in
+        if remote.contains("harness.py models --refresh") && rejectRefreshFlag {
+            return RPCResult(stdout: "", stderrTail: "usage", exitCode: 2)
+        }
         if remote.contains("harness.py models") {
-            return RPCResult(stdout: #"[{"id":"claude-opus-6","name":"Opus 6","harness":"claude","source":"live"}]"#, exitCode: 0)
+            return RPCResult(stdout: modelsExit == 0 ? modelsPayload : "", exitCode: modelsExit)
         }
         return RPCResult(exitCode: 0)
     }
@@ -111,15 +118,75 @@ func runRPCUnitTests(check: (String, Bool) -> Void) {
     ts.refreshModelsOnAppear(now: t0, using: modelsMock)
     RunLoop.main.run(until: Date().addingTimeInterval(0.05))
     let firstLoaded = ts.modelDiscovery == .loaded && ts.availableModels.map(\.1) == ["claude-opus-6"]
+        && ts.lastModelLoad == t0
         && modelsMock.calls.count == 1 && modelsMock.calls[0].remote.contains("harness.py models --refresh")
-    ts.lastModelLoad = t0
     ts.refreshModelsOnAppear(now: t0.addingTimeInterval(2), using: modelsMock)  // within debounce: skipped
     let debounced = modelsMock.calls.count == 1
+    // Backward clock skew (now < lastModelLoad) must not stall refresh
+    ts.refreshModelsOnAppear(now: t0.addingTimeInterval(-10), using: modelsMock)
+    RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+    let clockSkewRecovered = modelsMock.calls.count == 2
+    // Reset to t0 and test past-debounce refresh
     ts.refreshModelsOnAppear(now: t0.addingTimeInterval(TelemetryStore.modelAppearDebounce + 1), using: modelsMock)
     RunLoop.main.run(until: Date().addingTimeInterval(0.05))
-    let refreshedAgain = modelsMock.calls.count == 2 && modelsMock.calls[1].remote.contains("harness.py models --refresh")
-    check("rpc: TelemetryStore refreshes models on selector launch and debounces sibling mounts",
-          firstLoaded && debounced && refreshedAgain)
+    let t1 = t0.addingTimeInterval(TelemetryStore.modelAppearDebounce + 1)
+    let refreshedAgain = modelsMock.calls.count == 3 && modelsMock.calls[2].remote.contains("harness.py models --refresh")
+    // Non-force loadModels skips before modelRefreshTTL and reloads (without --refresh) at/after TTL
+    ts.loadModels(force: false, now: t1.addingTimeInterval(TelemetryStore.modelRefreshTTL - 10), using: modelsMock)
+    let ttlSkipped = modelsMock.calls.count == 3
+    ts.loadModels(force: false, now: t1.addingTimeInterval(TelemetryStore.modelRefreshTTL + 1), using: modelsMock)
+    RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+    let ttlReloaded = modelsMock.calls.count == 4
+        && modelsMock.calls[3].remote.contains("harness.py models")
+        && !modelsMock.calls[3].remote.contains("--refresh")
+    // Failure after prior load preserves .loaded, availableModels, and modelSources
+    modelsExit = 1
+    ts.loadModels(force: true, now: t1.addingTimeInterval(TelemetryStore.modelRefreshTTL + 20), using: modelsMock)
+    RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+    let keptOnError = ts.modelDiscovery == .loaded && ts.availableModels.map(\.1) == ["claude-opus-6"]
+        && ts.modelSources["claude-opus-6"] == "live"
+    // Initial failure (never loaded) transitions to .failed
+    let tsFail = TelemetryStore()
+    tsFail.loadModels(force: true, now: t0, using: modelsMock)
+    RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+    let initialFailed = tsFail.modelDiscovery == .failed
+    // Older remote host exiting 2 on `--refresh` falls back cleanly to plain `harness.py models`
+    modelsExit = 0
+    rejectRefreshFlag = true
+    modelsPayload = #"[{"id":"claude-opus-5","name":"Opus 5","harness":"claude","source":"cached"}]"#
+    let tsOld = TelemetryStore()
+    tsOld.refreshModelsOnAppear(now: t0, using: modelsMock)
+    RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+    let olderHostFallback = tsOld.modelDiscovery == .loaded && tsOld.availableModels.map(\.1) == ["claude-opus-5"]
+        && modelsMock.calls.suffix(2).map(\.remote).allSatisfy { $0.contains("harness.py models") }
+        && modelsMock.calls[modelsMock.calls.count - 2].remote.contains("--refresh")
+        && !modelsMock.calls[modelsMock.calls.count - 1].remote.contains("--refresh")
+    rejectRefreshFlag = false
+    // --uitest injected catalog stays protected even when lastModelLoad is already non-nil and past debounce
+    let preInjectCount = modelsMock.calls.count
+    ts.uitestCatalogInjected = true
+    ts.availableModels.append(("Injected Long", "injected-long"))
+    ts.refreshModelsOnAppear(now: t1.addingTimeInterval(TelemetryStore.modelRefreshTTL + 100), using: modelsMock)
+    let uitestProtected = modelsMock.calls.count == preInjectCount
+        && ts.availableModels.contains { $0.1 == "injected-long" }
+    // In-flight `.loading` guard: force during non-force queues one follow-up refresh; duplicate force is deduplicated
+    let tsRace = TelemetryStore()
+    let preRaceCount = modelsMock.calls.count
+    tsRace.loadModels(force: false, now: t0, using: modelsMock)
+    tsRace.refreshModelsOnAppear(now: t0, using: modelsMock)  // queued because non-force load is in flight
+    RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+    let raceQueued = modelsMock.calls.count == preRaceCount + 2
+        && !modelsMock.calls[preRaceCount].remote.contains("--refresh")
+        && modelsMock.calls[preRaceCount + 1].remote.contains("--refresh")
+    let tsDedup = TelemetryStore()
+    let preDedupCount = modelsMock.calls.count
+    tsDedup.refreshModelsOnAppear(now: t0, using: modelsMock)
+    tsDedup.refreshModelsOnAppear(now: t0, using: modelsMock)  // already force-loading: ignored
+    RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+    let forceDeduped = modelsMock.calls.count == preDedupCount + 1
+    check("rpc: TelemetryStore refreshes on launch, debounces, honors TTL, keeps state on failure, falls back on old hosts, guards in-flight, and protects uitest",
+          firstLoaded && debounced && clockSkewRecovered && refreshedAgain && ttlSkipped && ttlReloaded
+          && keptOnError && initialFailed && olderHostFallback && uitestProtected && raceQueued && forceDeduped)
 
     // 6. SelfTest --filter suite-skipping selection logic
     var ran = [String]()

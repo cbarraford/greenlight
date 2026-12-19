@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 import time
+import urllib.request
 from pathlib import Path
 
 import pytest
@@ -20,7 +21,16 @@ def isolated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setenv("GREENLIGHT_HOME", str(tmp_path))
     monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex"))
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude"))
-    for var in ("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "OPENAI_API_KEY"):
+    for var in (
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "ANTHROPIC_BASE_URL",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "CLAUDE_CODE_USE_BEDROCK",
+        "CLAUDE_CODE_USE_VERTEX",
+        "CLAUDE_CODE_USE_FOUNDRY",
+        "OPENAI_API_KEY",
+    ):
         monkeypatch.delenv(var, raising=False)
     import greenlight
     import harness
@@ -43,6 +53,14 @@ class _FakeHTTPResp:
 
     def __exit__(self, *args: object) -> None:
         return None
+
+
+def test_no_redirect_refuses_3xx() -> None:
+    import harness_models
+
+    handler = harness_models._NoRedirect()
+    req = urllib.request.Request("https://api.anthropic.com/v1/models", headers={"x-api-key": "secret"})
+    assert handler.redirect_request(req, None, 302, "Found", {}, "https://evil.example/v1/models") is None
 
 
 def test_claude_discovers_live_models_via_api_and_caches(isolated: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -82,16 +100,45 @@ def test_claude_discovers_live_models_via_api_and_caches(isolated: Path, monkeyp
     assert src4 == "stale cache" and rows4 == rows
 
 
-def test_claude_oauth_credentials_and_bundled_fallback(isolated: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_claude_blocks_non_anthropic_base_url_and_cloud_providers(
+    isolated: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     import harness
     import harness_models
 
-    claude_dir = isolated / "claude"
-    claude_dir.mkdir()
-    future_ms = int((time.time() + 3600) * 1000)
-    (claude_dir / ".credentials.json").write_text(json.dumps({
-        "claudeAiOauth": {"accessToken": "oauth-live-tok", "expiresAt": future_ms}
-    }))
+    opened: list[object] = []
+
+    def fake_open(req: object, timeout: float = 0) -> _FakeHTTPResp:
+        opened.append(req)
+        return _FakeHTTPResp({"data": [{"id": "claude-opus-6", "display_name": "Claude Opus 6"}]})
+
+    monkeypatch.setattr(harness_models._OPENER, "open", fake_open)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-gateway-secret")
+
+    # Corporate gateway / LiteLLM base URL must never leak ANTHROPIC_API_KEY to api.anthropic.com
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://gateway.internal.example/anthropic")
+    rows, src = harness_models.discover_claude(isolated, harness.MODEL_RE, harness.CLAUDE_MODELS, refresh=True)
+    assert src == "bundled" and rows == harness.CLAUDE_MODELS and not opened
+
+    # Cloud provider auth (Bedrock / Vertex / Foundry) skips api.anthropic.com too
+    monkeypatch.delenv("ANTHROPIC_BASE_URL")
+    monkeypatch.setenv("CLAUDE_CODE_USE_BEDROCK", "1")
+    rows2, src2 = harness_models.discover_claude(isolated, harness.MODEL_RE, harness.CLAUDE_MODELS, refresh=True)
+    assert src2 == "bundled" and rows2 == harness.CLAUDE_MODELS and not opened
+
+    # Explicit api.anthropic.com base URL is still permitted
+    monkeypatch.delenv("CLAUDE_CODE_USE_BEDROCK")
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://api.anthropic.com")
+    rows3, src3 = harness_models.discover_claude(isolated, harness.MODEL_RE, harness.CLAUDE_MODELS, refresh=True)
+    assert src3 == "live" and rows3 == [("claude-opus-6", "Claude Opus 6")] and len(opened) == 1
+
+
+def test_claude_oauth_env_credentials_keychain_and_backoff(
+    isolated: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import harness
+    import harness_models
+
     seen_headers: list[dict[str, str]] = []
 
     def fake_open(req: object, timeout: float = 0) -> _FakeHTTPResp:
@@ -99,22 +146,73 @@ def test_claude_oauth_credentials_and_bundled_fallback(isolated: Path, monkeypat
         return _FakeHTTPResp({"data": [{"id": "claude-fable-6", "display_name": "Claude Fable 6"}]})
 
     monkeypatch.setattr(harness_models._OPENER, "open", fake_open)
-    rows, src = harness_models.discover_claude(isolated, harness.MODEL_RE, harness.CLAUDE_MODELS)
-    assert src == "live" and rows == [("claude-fable-6", "Claude Fable 6")]
-    assert seen_headers[0].get("Authorization") == "Bearer oauth-live-tok"
-    assert seen_headers[0].get("Anthropic-beta") == "oauth-2025-04-20"
 
-    # Expired token + no cache -> falls back to bundled CLAUDE_MODELS
+    # 1. CLAUDE_CODE_OAUTH_TOKEN env var sends OAuth Bearer headers
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "env-oauth-tok")
+    rows, src = harness_models.discover_claude(isolated, harness.MODEL_RE, harness.CLAUDE_MODELS, refresh=True)
+    assert src == "live" and rows == [("claude-fable-6", "Claude Fable 6")]
+    assert seen_headers[-1].get("Authorization") == "Bearer env-oauth-tok"
+    assert seen_headers[-1].get("Anthropic-beta") == "oauth-2025-04-20"
+    monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN")
+    (isolated / "models-claude.json").unlink()
+
+    # 2. .credentials.json OAuth token
+    claude_dir = isolated / "claude"
+    claude_dir.mkdir()
+    future_ms = int((time.time() + 3600) * 1000)
+    (claude_dir / ".credentials.json").write_text(json.dumps({
+        "claudeAiOauth": {"accessToken": "oauth-live-tok", "expiresAt": future_ms}
+    }))
+    rows2, src2 = harness_models.discover_claude(isolated, harness.MODEL_RE, harness.CLAUDE_MODELS)
+    assert src2 == "live" and rows2 == [("claude-fable-6", "Claude Fable 6")]
+    assert seen_headers[-1].get("Authorization") == "Bearer oauth-live-tok"
+
+    # 3. Expired .credentials.json + darwin Keychain fallback (valid token, expired token, then Deny backoff)
     (isolated / "models-claude.json").unlink()
     (claude_dir / ".credentials.json").write_text(json.dumps({
         "claudeAiOauth": {"accessToken": "expired-tok", "expiresAt": 1000}
     }))
-    monkeypatch.setattr(harness_models.sys, "platform", "linux")  # skip macOS Keychain in test
-    rows_fb, src_fb = harness_models.discover_claude(isolated, harness.MODEL_RE, harness.CLAUDE_MODELS)
-    assert src_fb == "bundled" and rows_fb == harness.CLAUDE_MODELS
+    monkeypatch.setattr(harness_models.sys, "platform", "darwin")
+    kc_calls: list[list[str]] = []
+    kc_responses = [
+        subprocess.CompletedProcess(
+            ["security"], 0,
+            stdout=json.dumps({"claudeAiOauth": {"accessToken": "kc-live-tok", "expiresAt": future_ms}}),
+            stderr="",
+        ),
+        subprocess.CompletedProcess(
+            ["security"], 0,
+            stdout=json.dumps({"claudeAiOauth": {"accessToken": "kc-expired", "expiresAt": 1000}}),
+            stderr="",
+        ),
+        subprocess.CompletedProcess(["security"], 128, stdout="", stderr="User interaction is not allowed"),
+    ]
+
+    def fake_security(cmd: list[str], **kw: object) -> subprocess.CompletedProcess[str]:
+        assert kw.get("stdin") == subprocess.DEVNULL
+        kc_calls.append(cmd)
+        return kc_responses[len(kc_calls) - 1]
+
+    monkeypatch.setattr(harness_models.subprocess, "run", fake_security)
+    rows_kc, src_kc = harness_models.discover_claude(isolated, harness.MODEL_RE, harness.CLAUDE_MODELS, refresh=True)
+    assert src_kc == "live" and rows_kc == [("claude-fable-6", "Claude Fable 6")]
+    assert seen_headers[-1].get("Authorization") == "Bearer kc-live-tok"
+
+    # Expired Keychain token falls back to bundled when no cache exists
+    (isolated / "models-claude.json").unlink()
+    rows_exp, src_exp = harness_models.discover_claude(isolated, harness.MODEL_RE, harness.CLAUDE_MODELS, refresh=True)
+    assert src_exp == "bundled" and rows_exp == harness.CLAUDE_MODELS
+
+    # rc=128 Deny records 6h cooldown so subsequent calls don't re-invoke `security`
+    rows_deny1, src_deny1 = harness_models.discover_claude(isolated, harness.MODEL_RE, harness.CLAUDE_MODELS, refresh=True)
+    assert src_deny1 == "bundled" and rows_deny1 == harness.CLAUDE_MODELS and len(kc_calls) == 3
+    rows_deny2, src_deny2 = harness_models.discover_claude(isolated, harness.MODEL_RE, harness.CLAUDE_MODELS, refresh=True)
+    assert src_deny2 == "bundled" and rows_deny2 == harness.CLAUDE_MODELS and len(kc_calls) == 3
 
 
-def test_codex_refreshes_via_rpc_when_cache_stale_or_refresh(isolated: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_codex_rpc_refresh_cache_precedence_and_partial_pagination(
+    isolated: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     import harness
     import harness_models
     import usage
@@ -123,56 +221,120 @@ def test_codex_refreshes_via_rpc_when_cache_stale_or_refresh(isolated: Path, mon
     codex_dir.mkdir()
     cache = codex_dir / "models_cache.json"
     cache.write_text(json.dumps({"models": [{"slug": "gpt-6-old", "display_name": "GPT-6 Old"}]}))
-    os.utime(cache, (1, 1))  # stale
+    # Fresh models_cache.json (30s ago) must still be bypassed on refresh=True
+    cache_t = time.time() - 30
+    os.utime(cache, (cache_t, cache_t))
 
-    pages = [
+    pages: list[tuple[str, object]] = [
         ("ok", {"data": [{"model": "gpt-7-nova", "displayName": "GPT-7 Nova", "hidden": False},
                          {"model": "gpt-secret", "displayName": "Secret", "hidden": True}], "nextCursor": "p2"}),
-        ("ok", {"data": [{"id": "gpt-7-mini", "displayName": "GPT-7 Mini"}], "nextCursor": None}),
+        ("ok", {"data": [{"model": "", "id": "gpt-7-mini", "displayName": "GPT-7 Mini"}], "nextCursor": None}),
     ]
     rpc_calls: list[dict[str, object]] = []
 
     def fake_rpc(env: object, method: str, params: dict[str, object] | None = None, timeout: int = 10) -> tuple[str, object]:
         assert method == "model/list"
         rpc_calls.append(dict(params or {}))
-        return pages[len(rpc_calls) - 1]
+        return pages.pop(0)
 
     monkeypatch.setattr(usage, "_codex_rpc", fake_rpc)
-    rows, src = harness_models.discover_codex(isolated, harness.MODEL_RE, harness._codex_cache, harness._codex_path)
+    rows, src = harness_models.discover_codex(
+        isolated, harness.MODEL_RE, harness._codex_cache, harness._codex_path, refresh=True
+    )
     assert src == "live"
     assert rows == [("gpt-7-nova", "GPT-7 Nova"), ("gpt-7-mini", "GPT-7 Mini")]
     assert len(rpc_calls) == 2 and rpc_calls[1].get("cursor") == "p2"
 
-    # Cached result returned on next call without RPC
+    # Non-refresh call prefers newer models-codex.json over older (still-fresh) models_cache.json
     rows2, src2 = harness_models.discover_codex(isolated, harness.MODEL_RE, harness._codex_cache, harness._codex_path)
     assert src2 == "cached" and rows2 == rows and len(rpc_calls) == 2
 
+    # Mid-pagination failure must NOT overwrite models-codex.json with truncated page-1 rows,
+    # and stale fallback must prefer newer models-codex.json over older models_cache.json
+    pages.extend([
+        ("ok", {"data": [{"model": "gpt-8-partial", "displayName": "Partial Only"}], "nextCursor": "p2"}),
+        ("error", "timeout"),
+    ])
+    rows3, src3 = harness_models.discover_codex(
+        isolated, harness.MODEL_RE, harness._codex_cache, harness._codex_path, refresh=True
+    )
+    assert src3 == "stale cache" and rows3 == rows
 
-def test_gemini_discovers_json_and_text_models(isolated: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Repeated nextCursor loop aborts cleanly instead of overwriting disk cache
+    pages.extend([
+        ("ok", {"data": [{"model": "gpt-8-loop", "displayName": "Loop"}], "nextCursor": "same"}),
+        ("ok", {"data": [{"model": "gpt-8-loop2", "displayName": "Loop2"}], "nextCursor": "same"}),
+    ])
+    rows4, src4 = harness_models.discover_codex(
+        isolated, harness.MODEL_RE, harness._codex_cache, harness._codex_path, refresh=True
+    )
+    assert src4 == "stale cache" and rows4 == rows
+
+
+def test_gemini_discovers_json_text_wrappers_and_gates_on_help(
+    isolated: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     import harness
     import harness_models
 
-    payload = json.dumps([
-        {"id": "auto", "displayName": "Auto"},
-        {"id": "gemini-4.5-pro", "displayName": "gemini-4.5-pro"},
-        {"modelId": "gemini-4.5-flash", "name": "Gemini 4.5 Flash"},
-    ])
+    payload = json.dumps({
+        "models": [
+            {"id": "auto", "displayName": "Auto"},
+            {"id": "gemini-4.5-pro", "displayName": "gemini-4.5-pro"},
+            {"modelId": "gemini-4.5-flash", "name": "Gemini 4.5 Flash"},
+        ]
+    })
     calls: list[list[str]] = []
 
     def fake_run(cmd: list[str], **kw: object) -> subprocess.CompletedProcess[str]:
+        assert kw.get("stdin") == subprocess.DEVNULL
         calls.append(cmd)
-        return subprocess.CompletedProcess(cmd, 0, stdout=f"\x1b[32m{payload}\x1b[0m", stderr="")
+        if cmd[-1] == "--help":
+            return subprocess.CompletedProcess(cmd, 0, stdout="Commands:\n  gemini models  List available models\n", stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout=f"Notice: loading...\n\x1b[32m{payload}\x1b(B\x1b[0m", stderr="")
 
     rows, src = harness_models.discover_gemini(isolated, harness.MODEL_RE, lambda _: "gemini", run_fn=fake_run)
     assert src == "live"
     assert rows == [("auto", "Auto"), ("gemini-4.5-pro", "gemini-4.5-pro"), ("gemini-4.5-flash", "Gemini 4.5 Flash")]
-    assert calls == [["gemini", "models", "-o", "json"]]
+    assert calls == [["gemini", "--help"], ["gemini", "models", "-o", "json"]]
 
-    # Text fallback parser works too
+    # Text fallback when `-o json` exits non-zero
+    text_calls: list[list[str]] = []
     text_out = "Available Gemini Models:\n\nauto (Auto)\n  Description: x\n\ngemini-5-pro (Gemini 5 Pro)\n"
-    assert harness_models.parse_gemini_models(text_out) == [("auto", "Auto"), ("gemini-5-pro", "Gemini 5 Pro")]
+
+    def fake_text_run(cmd: list[str], **kw: object) -> subprocess.CompletedProcess[str]:
+        text_calls.append(cmd)
+        if cmd[-1] == "--help":
+            return subprocess.CompletedProcess(cmd, 0, stdout="Commands:\n  models  List models\n", stderr="")
+        if "-o" in cmd:
+            return subprocess.CompletedProcess(cmd, 2, stdout="", stderr="unknown option -o")
+        return subprocess.CompletedProcess(cmd, 0, stdout=text_out, stderr="")
+
+    rows_txt, src_txt = harness_models.discover_gemini(
+        isolated, harness.MODEL_RE, lambda _: "gemini", refresh=True, run_fn=fake_text_run
+    )
+    assert src_txt == "live" and rows_txt == [("auto", "Auto"), ("gemini-5-pro", "Gemini 5 Pro")]
+    assert text_calls == [["gemini", "--help"], ["gemini", "models", "-o", "json"], ["gemini", "models"]]
+
+    # Older gemini CLI without `models` subcommand must NOT run `gemini models` (avoiding a headless LLM turn)
+    (isolated / "models-gemini.json").unlink()
+    old_calls: list[list[str]] = []
+
+    def fake_old_gemini(cmd: list[str], **kw: object) -> subprocess.CompletedProcess[str]:
+        old_calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout="Usage: gemini [query..]\nOptions:\n  -m, --model\n", stderr="")
+
+    rows_old, src_old = harness_models.discover_gemini(
+        isolated, harness.MODEL_RE, lambda _: "gemini", refresh=True, run_fn=fake_old_gemini
+    )
+    assert src_old == "bundled" and rows_old == harness_models.GEMINI_FALLBACK_MODELS
+    assert old_calls == [["gemini", "--help"]]
 
     # harness.models() labels gemini-* models with " · gemini" so they stay distinct from agy in the Google tab
+    (isolated / "models-gemini.json").write_text(json.dumps({
+        "t": time.time(),
+        "models": [["auto", "Auto"], ["gemini-4.5-pro", "gemini-4.5-pro"]],
+    }))
     monkeypatch.setattr(harness, "installed", lambda h: h == "gemini")
     ms = {m["id"]: m for m in harness.models()}
     assert ms["gemini:gemini-4.5-pro"]["name"] == "gemini-4.5-pro · gemini"
@@ -186,26 +348,65 @@ def test_opencode_refresh_falls_back_when_flag_unsupported(isolated: Path) -> No
     seen: list[list[str]] = []
 
     def fake_run(cmd: list[str], **kw: object) -> subprocess.CompletedProcess[str]:
+        assert kw.get("stdin") == subprocess.DEVNULL
         seen.append(cmd)
         if "--refresh" in cmd:
             return subprocess.CompletedProcess(cmd, 2, stdout="", stderr="unknown flag")
-        return subprocess.CompletedProcess(cmd, 0, stdout="\x1b[1mvendor/new-model\x1b[0m\n", stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout="\x1b[1mvendor/new-model\x1b(B\x1b[0m\n", stderr="")
 
     rows, src = harness_models.discover_cli("opencode", isolated, harness.MODEL_RE, lambda _: "opencode", refresh=True, run_fn=fake_run)
     assert src == "live" and rows == [("vendor/new-model", "vendor/new-model")]
     assert seen == [["opencode", "models", "--refresh"], ["opencode", "models"]]
 
+    # Timeout/OSError stops immediately without doubling the timeout hang
+    seen_timeout: list[list[str]] = []
 
-def test_parallel_models_preserves_canonical_order(isolated: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def fake_timeout(cmd: list[str], **kw: object) -> subprocess.CompletedProcess[str]:
+        seen_timeout.append(cmd)
+        raise subprocess.TimeoutExpired(cmd, 15)
+
+    rows_t, src_t = harness_models.discover_cli(
+        "opencode", isolated, harness.MODEL_RE, lambda _: "opencode", refresh=True, run_fn=fake_timeout
+    )
+    assert src_t == "stale cache" and rows_t == rows and seen_timeout == [["opencode", "models", "--refresh"]]
+
+
+def test_parallel_models_preserves_order_and_isolates_provider_crash(
+    isolated: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     import harness
 
     monkeypatch.setattr(harness, "installed", lambda h: h in ("claude", "codex", "gemini"))
-    monkeypatch.setattr(
-        harness,
-        "_catalog",
-        lambda h, *, refresh=False: ([(f"{h}-m1", f"{h} M1")], "live" if refresh else "cached"),
-    )
+
+    def fake_catalog(h: str, *, refresh: bool = False) -> tuple[list[tuple[str, str]], str]:
+        if h == "codex":
+            raise RuntimeError("boom")
+        return [(f"{h}-m1", f"{h} M1")], "live" if refresh else "cached"
+
+    monkeypatch.setattr(harness, "_catalog", fake_catalog)
     out = harness.models(refresh=True)
     harnesses_order = [m["harness"] for m in out if m["id"] in harness.H]
     assert harnesses_order == ["claude", "codex", "gemini"]
-    assert all(m["source"] == "live" for m in out)
+    by_id = {m["id"]: m for m in out}
+    assert by_id["claude"]["source"] == "live"
+    assert by_id["gemini"]["source"] == "live"
+    assert by_id["codex"]["source"] == "unavailable"
+
+
+def test_harness_cli_models_refresh_flag(isolated: Path) -> None:
+    env = os.environ | {
+        "GREENLIGHT_HOME": str(isolated),
+        "CODEX_HOME": str(isolated / "codex"),
+        "CLAUDE_CONFIG_DIR": str(isolated / "claude"),
+        "PATH": "",
+    }
+    proc = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "harness.py"), "models", "--refresh"],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=15,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert isinstance(json.loads(proc.stdout), list)

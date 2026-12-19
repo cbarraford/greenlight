@@ -260,6 +260,9 @@ def _install_stub_harnesses(bindir: Path):
     codex_stub = bindir / "codex"
     codex_stub.write_text(
         "#!/bin/sh\n"
+        "case \"$1\" in\n"
+        "  app-server) exit 1 ;;\n"
+        "esac\n"
         "cat >/dev/null 2>&1 || true\n"
         "printf '%s\\n' '{\"type\":\"thread.started\",\"thread_id\":\"uitest-codex-sid\"}'\n"
         "printf '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"Stub Codex reply (uitest offline).\"}}\\n'\n"

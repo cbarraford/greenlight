@@ -667,7 +667,10 @@ final class UITestServer {
                         if !c.availableModels.contains(where: { $0.1 == p[1] }) { c.availableModels.append((p[0], p[1])) }
                     }
                 }
-                if added && c.modelDiscovery != .loading { c.modelDiscovery = .loaded }  // --uitest only: keep later onAppear loadModels() from overwriting injected items
+                if added {
+                    c.telemetry.uitestCatalogInjected = true
+                    if c.modelDiscovery != .loading { c.modelDiscovery = .loaded }  // --uitest only: keep later onAppear loadModels() from overwriting injected items
+                }
                 done(["ok": true, "loading": c.modelDiscovery == .loading, "loaded": c.modelDiscovery == .loaded, "models": c.availableModels.count])
             case "closeSettings":
                 app.greenlight.settingsOpen = false
