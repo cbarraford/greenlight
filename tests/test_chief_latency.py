@@ -640,3 +640,136 @@ def test_fast_entry_helpers_and_stream_edges(tmp_path, monkeypatch, capsys):
     assert fast_entry.maybe_run_fast(str(SCRIPTS / "chat.py"), ["follow", "bad"]) == 3
     monkeypatch.setattr(warm_pool, "serve_forever", lambda d: 42)
     assert fast_entry.maybe_run_fast(str(SCRIPTS / "chat.py"), ["_warm", chat_dir]) == 42
+
+
+def test_warm_pool_real_chat_send_reuses_child_and_updates_request(tmp_path):
+    """Real `chat.py send` turns reuse one warm claude child while updating per-turn create_refused."""
+    home = tmp_path / "home"
+    chat_dir = tmp_path / "chat"
+    home.mkdir()
+    chat_dir.mkdir()
+    fake = tmp_path / "fake-claude"
+    fake.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, sys\n"
+        "if '--help' in sys.argv:\n"
+        "    print('--system-prompt-snapshot --input-format --output-format')\n"
+        "    sys.exit(0)\n"
+        f"sys.path.insert(0, {str(SCRIPTS)!r})\n"
+        "import greenlight\n"
+        "for line in sys.stdin:\n"
+        "    json.loads(line)\n"
+        "    refused = bool(greenlight.create_refused(['worktree', 'create']))\n"
+        "    has_req = 'GREENLIGHT_REQUEST' in os.environ\n"
+        "    has_run = 'GREENLIGHT_RUN' in os.environ\n"
+        "    reply = f'{os.getpid()}|refused={refused}|req={has_req}|run={has_run}'\n"
+        "    print(json.dumps({'type': 'system', 'subtype': 'init', 'session_id': 's-real'}), flush=True)\n"
+        "    print(json.dumps({'type': 'result', 'result': reply, 'is_error': False, 'session_id': 's-real'}), flush=True)\n"
+    )
+    fake.chmod(0o700)
+    (home / "config.json").write_text(json.dumps({
+        "agents": ["claude"],
+        "harnesses": {"claude": {"bin": str(fake), "bypass": True}},
+    }))
+    base_env = {k: v for k, v in os.environ.items() if k not in ("GREENLIGHT_RUN", "GREENLIGHT_REQUEST", "GREENLIGHT_REQUEST_FILE")}
+    base_env.update({
+        "GREENLIGHT_HOME": str(home),
+        "CHAT_DIR": str(chat_dir),
+        "GREENLIGHT_WARM_CHIEF": "1",
+        "GREENLIGHT_USAGE": "off",
+    })
+
+    def send(msg: str) -> str:
+        r = subprocess.run(
+            [sys.executable, str(SCRIPTS / "chat.py"), "send", "--model", "claude", "--no-fallback"],
+            input=msg, text=True, capture_output=True, env=base_env, timeout=20,
+        )
+        assert r.returncode == 0, f"stderr={r.stderr}\nstdout={r.stdout}"
+        done = [json.loads(ln) for ln in r.stdout.splitlines() if ln.strip().startswith("{")]
+        return next(e["text"] for e in done if e.get("e") == "done")
+
+    try:
+        t1 = send("How much did GPT-Live cost in the last 24h?")
+        t2 = send("Fix the flaky test in foo.py")
+        t3 = send("What is the status of PR 42?")
+        p1, rest1 = t1.split("|", 1)
+        p2, rest2 = t2.split("|", 1)
+        p3, rest3 = t3.split("|", 1)
+        assert p1 == p2 == p3, f"expected reused child PID across real turns, got {p1}, {p2}, {p3}"
+        assert rest1 == "refused=True|req=False|run=False"
+        assert rest2 == "refused=False|req=False|run=False"
+        assert rest3 == "refused=True|req=False|run=False"
+        assert os.path.exists(warm_pool.request_path(str(chat_dir)))
+    finally:
+        warm_pool.reset(str(chat_dir))
+    assert not os.path.exists(warm_pool.request_path(str(chat_dir)))
+
+
+def test_warm_pool_daemon_exits_immediately_on_sigterm(tmp_path):
+    """`chat.py _warm` exits promptly on SIGTERM instead of waiting 600 s in select()."""
+    chat_dir = str(tmp_path / "sigterm-chat")
+    os.makedirs(chat_dir, exist_ok=True)
+    proc = subprocess.Popen(
+        [sys.executable, str(SCRIPTS / "chat.py"), "_warm", chat_dir],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    try:
+        deadline = time.monotonic() + 3.0
+        probe = None
+        while time.monotonic() < deadline:
+            probe = warm_pool._connect(chat_dir, timeout=0.05)
+            if probe is not None:
+                break
+            time.sleep(0.02)
+        assert probe is not None, "warm daemon did not start listening"
+        probe.close()
+        proc.terminate()
+        assert proc.wait(timeout=2.0) == 0
+        assert not os.path.exists(warm_pool.sock_path(chat_dir))
+        lock_fd = warm_pool._acquire_daemon_lock(chat_dir)
+        assert lock_fd is not None
+        os.close(lock_fd)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=2.0)
+
+
+def test_harness_and_greenlight_share_config_when_harness_imported_first(tmp_path):
+    """Importing `harness` before `greenlight` keeps `harness.CONFIG is greenlight.CONFIG`."""
+    home = tmp_path / "cfg-home"
+    home.mkdir()
+    env = {**os.environ, "GREENLIGHT_HOME": str(home)}
+    code = (
+        f"import sys; sys.path.insert(0, {str(SCRIPTS)!r}); "
+        "import harness, greenlight; "
+        "assert harness.CONFIG is greenlight.CONFIG; "
+        "greenlight.CONFIG['routing'] = {'probe': True}; "
+        "assert harness.CONFIG['routing'] == {'probe': True}"
+    )
+    r = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=15)
+    assert r.returncode == 0, f"stderr={r.stderr}"
+
+
+def test_greenlight_create_refused_reads_request_file(tmp_path, monkeypatch):
+    """`greenlight.create_refused` falls back to `GREENLIGHT_REQUEST_FILE` when `GREENLIGHT_REQUEST` is unset."""
+    import greenlight
+
+    req_file = tmp_path / ".warm_request"
+    req_file.write_text("How much did GPT-Live cost?", encoding="utf-8")
+    monkeypatch.delenv("GREENLIGHT_REQUEST", raising=False)
+    monkeypatch.setenv("GREENLIGHT_REQUEST_FILE", str(req_file))
+    assert greenlight.create_refused(["worktree", "create"]) == greenlight.READ_ONLY_REFUSAL
+
+    req_file.write_text("Fix the flaky test", encoding="utf-8")
+    assert greenlight.create_refused(["worktree", "create"]) is None
+
+    # Explicit GREENLIGHT_REQUEST in env takes precedence over GREENLIGHT_REQUEST_FILE.
+    req_file.write_text("How much did GPT-Live cost?", encoding="utf-8")
+    monkeypatch.setenv("GREENLIGHT_REQUEST", "")
+    assert greenlight.create_refused(["worktree", "create"]) is None
+
+    # Missing request file when GREENLIGHT_REQUEST_FILE is set fails closed.
+    monkeypatch.delenv("GREENLIGHT_REQUEST", raising=False)
+    req_file.unlink()
+    assert greenlight.create_refused(["worktree", "create"]) == greenlight.READ_ONLY_REFUSAL
