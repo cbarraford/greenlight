@@ -117,6 +117,7 @@ def test_evaluate_prefix_row_and_playbook_and_fast_paths(isolated_home: Path) ->
 
     # evaluate_prefix_row: done, head moved, uncertain, scan_started guard
     row_done = {"id": "r::1", "name": "w1", "next": {"owner": "done"}, "mr": {"state": "opened", "sha": "bbb"}}
+    assert ping_validity.evaluate_prefix_row("@watchdog:r::1", {}, row_done) == ("workspace finished", "done")
     assert ping_validity.evaluate_prefix_row("@watchdog:r::1", {"ts": 900}, row_done, scan_started=1000) == ("workspace finished", "done")
     assert ping_validity.evaluate_prefix_row("@watchdog:r::1", {"ts": 1005}, row_done, scan_started=1000) == ("", "")
     row_moved = {"id": "r::1", "name": "w1", "next": {"owner": "me"}, "mr": {"state": "opened", "sha": "bbbb22223333"}}
@@ -124,20 +125,25 @@ def test_evaluate_prefix_row_and_playbook_and_fast_paths(isolated_home: Path) ->
     assert "head moved" in why and token == "head_moved"
     assert ping_validity.evaluate_prefix_row("@drift:r::1", {}, dict(row_done, _stale_forge=True)) == ("", "")
 
-    # reconcile_workspace_fast: working=True clears @watchdog and asking_kind, NOT normal decision or keyless pings
+    # reconcile_workspace_fast: working=True clears @watchdog, @trust (with asking_kind), and asking_kind keyless pings,
+    # NOT normal decision pings or arbitrary keyless pings
     ws = d / "ws-work"
     ws.mkdir()
     wid = f"repo::{ws}"
-    greenlight.pinged({f"@watchdog:{wid}": 100, wid: 100})
+    greenlight.pinged({f"@watchdog:{wid}": 100, f"@trust:{wid}": 100, wid: 100})
     decisions.asked("stalled", "ping", f"@watchdog:{wid}", [wid], "agent-stalled", extra={"worktree_id": wid})
+    decisions.asked("trust?", "ping", f"@trust:{wid}", [wid], "trust-prompt",
+                    extra={"worktree_id": wid, "valid_while": {"ws_id": wid, "asking_kind": "trust"}})
     decisions.asked("merge it?", "ping", wid, [wid], "merge", extra={"worktree_id": wid})
     keyless_id = decisions.asked("freeform", "ping", None, [wid], "other", extra={"worktree_id": wid})
     asking_id = decisions.asked("allow?", "ping", None, [wid], "agent-asking",
                                 extra={"worktree_id": wid, "valid_while": {"ws_id": wid, "asking_kind": "permission"}})
-    assert keyless_id and asking_id
+    assert keyless_id
+    assert asking_id
     cleared = ping_validity.reconcile_workspace_fast(str(ws), working=True)
-    assert cleared == 2
+    assert cleared == 3
     assert f"@watchdog:{wid}" not in greenlight.pinged()
+    assert f"@trust:{wid}" not in greenlight.pinged()
     assert wid in greenlight.pinged()  # normal decision ping must NOT be cleared by working=True
     open_ids = {r["id"] for r in decisions.load() if decisions.is_open(r)}
     assert keyless_id in open_ids  # arbitrary keyless ping must NOT be cleared by working=True
