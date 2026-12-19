@@ -27,7 +27,18 @@ CONNECT_TIMEOUT = 1.5
 MAX_REQ_BYTES = 16 << 20
 WARM_ENGINES = frozenset({"claude", "agy"})
 _KEY_SKIP_FLAGS = frozenset({"--resume", "--conversation", "-r", "--system-prompt-snapshot"})
-_KEY_SKIP_ENV = frozenset({"GREENLIGHT_REQUEST", "GREENLIGHT_RUN", "GREENLIGHT_REQUEST_FILE"})
+_CHILD_STRIP_ENV = frozenset({"GREENLIGHT_REQUEST", "GREENLIGHT_RUN", "GREENLIGHT_REQUEST_FILE"})
+# Intentionally omits SSH_AUTH_SOCK: a new forwarded agent socket path must respawn the child
+# so tools inside Chief do not inherit a dead socket.
+_KEY_SKIP_ENV = _CHILD_STRIP_ENV | frozenset({
+    "SSH_CONNECTION",
+    "SSH_CLIENT",
+    "SSH_TTY",
+    "SHLVL",
+    "_",
+    "XDG_SESSION_ID",
+    "MOTD_SHOWN",
+})
 
 
 def request_path(chat_dir: str) -> str:
@@ -140,6 +151,8 @@ class _WarmWorker:
         self.sid: str | None = None
         self.stderr_tail: list[str] = []
         self._stderr_thread: threading.Thread | None = None
+        self._pending: bytes = b""
+        self._bg_tasks: set[str] = set()
 
     def _write_request(self, text: str) -> None:
         path = request_path(self.chat_dir)
@@ -158,6 +171,8 @@ class _WarmWorker:
     def kill_child(self) -> None:
         p, t = self.proc, self._stderr_thread
         self.proc, self.key, self.engine, self.sid, self.stderr_tail, self._stderr_thread = None, "", "", None, [], None
+        self._pending = b""
+        self._bg_tasks.clear()
         if p is not None:
             with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
                 os.killpg(p.pid, signal.SIGTERM)
@@ -188,6 +203,28 @@ class _WarmWorker:
         except (OSError, ValueError):
             pass
 
+    def stdout_fd(self) -> int | None:
+        p = self.proc
+        if p is None or p.stdout is None:
+            return None
+        try:
+            return p.stdout.fileno()
+        except (ValueError, OSError):
+            return None
+
+    def _stdout_dirty(self) -> bool:
+        """True when unread or buffered bytes sit on the child's stdout between turns."""
+        if self._pending:
+            return True
+        fd = self.stdout_fd()
+        if fd is None:
+            return False
+        try:
+            ready, _, _ = select.select([fd], [], [], 0)
+        except (OSError, ValueError):
+            return True
+        return bool(ready)
+
     def _ensure_child(self, req: dict[str, Any]) -> bool:
         engine = str(req.get("engine") or "")
         key = str(req.get("key") or "")
@@ -200,6 +237,8 @@ class _WarmWorker:
             and isinstance(want_sid, str)
             and bool(want_sid)
             and want_sid == self.sid
+            and not self._bg_tasks
+            and not self._stdout_dirty()
         )
         if reusable:
             return True
@@ -209,9 +248,9 @@ class _WarmWorker:
             return False
         extra_env = req.get("env")
         if isinstance(extra_env, dict) and extra_env:
-            env = {str(k): str(v) for k, v in extra_env.items() if str(k) not in _KEY_SKIP_ENV}
+            env = {str(k): str(v) for k, v in extra_env.items() if str(k) not in _CHILD_STRIP_ENV}
         else:
-            env = {k: v for k, v in os.environ.items() if k not in _KEY_SKIP_ENV}
+            env = {k: v for k, v in os.environ.items() if k not in _CHILD_STRIP_ENV}
         env["GREENLIGHT_REQUEST_FILE"] = request_path(self.chat_dir)
         try:
             p = subprocess.Popen(
@@ -264,6 +303,19 @@ class _WarmWorker:
                     ctrl.sendall(b'{"_warm_err":"busy"}\n')
         return False
 
+    def _track_bg_tasks(self, obj: dict[str, Any]) -> None:
+        if self.engine != "claude" or obj.get("type") != "system":
+            return
+        sub = obj.get("subtype")
+        if sub == "task_started" and obj.get("task_id"):
+            self._bg_tasks.add(str(obj["task_id"]))
+        elif sub == "task_notification" and obj.get("task_id"):
+            self._bg_tasks.discard(str(obj["task_id"]))
+        elif sub == "background_tasks_changed" and isinstance(obj.get("tasks"), list):
+            self._bg_tasks = {
+                str(x["task_id"]) for x in obj["tasks"] if isinstance(x, dict) and x.get("task_id")
+            }
+
     def _forward_line(self, conn: socket.socket, line: bytes) -> bool:
         conn.sendall(line)
         try:
@@ -271,6 +323,7 @@ class _WarmWorker:
         except ValueError:
             return False
         if isinstance(obj, dict):
+            self._track_bg_tasks(obj)
             if new_sid := _extract_sid(self.engine, obj):
                 self.sid = new_sid
             if _is_turn_done(self.engine, obj):
@@ -298,7 +351,6 @@ class _WarmWorker:
         assert p.stdout is not None
         stdout_fd = p.stdout.fileno()
         watch: list[Any] = [x for x in (stdout_fd, conn, srv, wake_fd) if x is not None]
-        pending = b""
         while True:
             ready, _, _ = select.select(watch, [], [], 1.0)
             if (wake_fd is not None and wake_fd in ready) or (
@@ -315,13 +367,16 @@ class _WarmWorker:
                 continue
             chunk = os.read(stdout_fd, 65536)
             if not chunk:
-                if pending and self._forward_line(conn, pending + b"\n"):
-                    return
+                if self._pending:
+                    tail = self._pending
+                    self._pending = b""
+                    if self._forward_line(conn, tail + b"\n"):
+                        return
                 self._finish_eof(conn, p)
                 return
-            pending += chunk
-            while b"\n" in pending:
-                line, pending = pending.split(b"\n", 1)
+            self._pending += chunk
+            while b"\n" in self._pending:
+                line, self._pending = self._pending.split(b"\n", 1)
                 if self._forward_line(conn, line + b"\n"):
                     return
 
@@ -340,6 +395,8 @@ class _WarmWorker:
         payload = str(req.get("payload") or "")
         try:
             self._write_request(str(req.get("request") or ""))
+            if req.get("emit_pid"):
+                conn.sendall((json.dumps({"_warm_pid": p.pid}) + "\n").encode("utf-8"))
             p.stdin.write(payload)
             p.stdin.flush()
         except OSError:
@@ -362,6 +419,34 @@ def _acquire_daemon_lock(chat_dir: str) -> int | None:
     except OSError:
         os.close(fd)
         return None
+
+
+def _serve_loop(srv: socket.socket, wake_r: int, worker: _WarmWorker) -> None:
+    last_active = time.monotonic()
+    while True:
+        if worker._pending or worker._bg_tasks:
+            worker.kill_child()
+        remaining = max(0.0, IDLE_TIMEOUT - (time.monotonic() - last_active))
+        watch: list[Any] = [srv, wake_r]
+        child_fd = worker.stdout_fd()
+        if child_fd is not None:
+            watch.append(child_fd)
+        ready, _, _ = select.select(watch, [], [], remaining)
+        if not ready or wake_r in ready:
+            break
+        if child_fd is not None and child_fd in ready:
+            # Child exited or emitted unsolicited output between turns (e.g. a background
+            # task completing); drop it so late turns can never shift future replies.
+            worker.kill_child()
+        if srv not in ready:
+            continue
+        try:
+            conn, _ = srv.accept()
+        except OSError:
+            continue
+        with conn:
+            _handle_conn(conn, worker, srv, wake_fd=wake_r)
+        last_active = time.monotonic()
 
 
 def serve_forever(chat_dir: str) -> int:
@@ -394,16 +479,7 @@ def serve_forever(chat_dir: str) -> int:
             srv.listen(4)
         finally:
             os.umask(old_umask)
-        while True:
-            ready, _, _ = select.select([srv, wake_r], [], [], IDLE_TIMEOUT)
-            if not ready or wake_r in ready:
-                break
-            try:
-                conn, _ = srv.accept()
-            except OSError:
-                continue
-            with conn:
-                _handle_conn(conn, worker, srv, wake_fd=wake_r)
+        _serve_loop(srv, wake_r, worker)
     finally:
         worker.kill_child()
         if srv is not None:
@@ -534,6 +610,7 @@ def start_warm_turn(
     *,
     sid: str | None = None,
     env: dict[str, str] | None = None,
+    emit_pid: bool = False,
 ) -> WarmStreamProc | None:
     """Submit a turn to the warm worker; returns None to fall back to cold Popen."""
     if engine not in WARM_ENGINES or not enabled():
@@ -544,7 +621,7 @@ def start_warm_turn(
     wcmd, payload = format_warm_cmd(engine, cmd, text)
     env_sub = dict(env) if env is not None else dict(os.environ)
     request_text = env_sub.get("GREENLIGHT_REQUEST", "")
-    child_env = {k: v for k, v in env_sub.items() if k not in _KEY_SKIP_ENV}
+    child_env = {k: v for k, v in env_sub.items() if k not in _CHILD_STRIP_ENV}
     req = {
         "op": "turn",
         "engine": engine,
@@ -555,6 +632,7 @@ def start_warm_turn(
         "cwd": chat_dir,
         "payload": payload,
         "request": request_text,
+        "emit_pid": emit_pid,
     }
     try:
         s.settimeout(None)

@@ -1488,7 +1488,7 @@ def _apply_warm_sentinel(p, d, stderr_buf):
     return False
 
 
-def _stream_run_stdout(p, engine, norm, check, guard, defer_done, kill_child, stderr_buf=None):
+def _stream_run_stdout(p, engine, norm, check, guard, defer_done, kill_child, stderr_buf=None, on_pid=None):
     sid, private = None, set[str]()
     state = {"done": False, "failed_done": None}
     for sid_, _ in norm.running:  # a rerun is a new process: steps the last one left open ended with it
@@ -1500,7 +1500,6 @@ def _stream_run_stdout(p, engine, norm, check, guard, defer_done, kill_child, st
     unread = set(map(os.path.realpath, norm.images)) if engine == "agy" else set()
     last_sig: tuple[Any, ...] | None = None
     for line in p.stdout:
-        TURN.setdefault("first", time.monotonic())  # the turn's first stream line: first_secs
         sig = _scope_sig()
         if sig != last_sig:
             with scope_lock():
@@ -1517,8 +1516,14 @@ def _stream_run_stdout(p, engine, norm, check, guard, defer_done, kill_child, st
             continue
         if not isinstance(d, dict):
             continue
+        wpid = d.get("_warm_pid")
+        if isinstance(wpid, int) and not isinstance(wpid, bool) and wpid > 0:
+            if on_pid is not None:
+                on_pid(wpid)
+            continue
         if _apply_warm_sentinel(p, d, stderr_buf):
             break
+        TURN.setdefault("first", time.monotonic())  # the turn's first stream line: first_secs
         sid = _extract_sid(d, sid)
         raw = _image_events(norm, engine, d, unread, check=check) if norm.images else getattr(norm, engine)(d)
         _mask_attachment_events(raw, hiding, needles, private)
@@ -1637,17 +1642,36 @@ def _cmd_resume_sid(cmd):
     return None
 
 
+def _register_warm_pid(pid):
+    """Register the warm child's PID in PIDFILE under scope_lock so `chat.py bg` and `bgstop` work."""
+    birth = auto.process_start(pid)
+    if not birth:
+        return None
+    with scope_lock():
+        if not scope_current_unlocked():
+            return None
+        _write_private(PIDFILE, json.dumps({"pid": pid, "birth": birth}))
+    return birth
+
+
 def _run_warm(cmd, engine, text, norm, *, check=False, guard=None, defer_done=False):
     """Run a turn via the persistent warm stream worker; returns None to fall back to cold Popen."""
     wp = _cc_warm.start_warm_turn(
         DIR, os.path.realpath(__file__), engine, cmd, text,
-        sid=_cmd_resume_sid(cmd), env=TURN.get("run_env"),
+        sid=_cmd_resume_sid(cmd), env=TURN.get("run_env"), emit_pid=True,
     )
     if wp is None:
         return None
     TURN.setdefault("spawned", time.monotonic())
     stderr_buf: list[str] = []
     done_ev = threading.Event()
+    registered: list[tuple[int, str]] = []
+
+    def _on_warm_pid(pid: int) -> None:
+        wp.pid = pid
+        birth = _register_warm_pid(pid)
+        if birth:
+            registered.append((pid, birth))
 
     def _kill_warm():
         _cc_warm.reset(DIR)
@@ -1665,7 +1689,10 @@ def _run_warm(cmd, engine, text, norm, *, check=False, guard=None, defer_done=Fa
     old_handlers = _install_run_signals(_kill_warm)
     threading.Thread(target=_watch_warm_scope, daemon=True).start()
     try:
-        sid, state, early = _stream_run_stdout(wp, engine, norm, check, guard, defer_done, _kill_warm, stderr_buf=stderr_buf)
+        sid, state, early = _stream_run_stdout(
+            wp, engine, norm, check, guard, defer_done, _kill_warm,
+            stderr_buf=stderr_buf, on_pid=_on_warm_pid,
+        )
         if early:
             return sid, early
         if not state["done"] and not norm.text and not norm.chars and not norm.running and not norm.cmds:
@@ -1684,6 +1711,8 @@ def _run_warm(cmd, engine, text, norm, *, check=False, guard=None, defer_done=Fa
         for sig, prev_h in old_handlers.items():
             with contextlib.suppress(ValueError, OSError):
                 signal.signal(sig, prev_h)
+        for pid, birth in registered:
+            cleanup_run(pid, birth)
         wp.close()
 
 
