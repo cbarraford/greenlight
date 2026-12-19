@@ -126,8 +126,13 @@ def test_claude_blocks_non_anthropic_base_url_and_cloud_providers(
     rows2, src2 = harness_models.discover_claude(isolated, harness.MODEL_RE, harness.CLAUDE_MODELS, refresh=True)
     assert src2 == "bundled" and rows2 == harness.CLAUDE_MODELS and not opened
 
+    # Malformed ANTHROPIC_BASE_URL fails closed to bundled fallback instead of raising
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "http://[bad")
+    rows_bad, src_bad = harness_models.discover_claude(isolated, harness.MODEL_RE, harness.CLAUDE_MODELS, refresh=True)
+    assert src_bad == "bundled" and rows_bad == harness.CLAUDE_MODELS and not opened
+
     # Explicit api.anthropic.com base URL is still permitted
-    monkeypatch.delenv("CLAUDE_CODE_USE_BEDROCK")
+    monkeypatch.delenv("CLAUDE_CODE_USE_BEDROCK", raising=False)
     monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://api.anthropic.com")
     rows3, src3 = harness_models.discover_claude(isolated, harness.MODEL_RE, harness.CLAUDE_MODELS, refresh=True)
     assert src3 == "live" and rows3 == [("claude-opus-6", "Claude Opus 6")] and len(opened) == 1
@@ -167,8 +172,14 @@ def test_claude_oauth_env_credentials_keychain_and_backoff(
     assert src2 == "live" and rows2 == [("claude-fable-6", "Claude Fable 6")]
     assert seen_headers[-1].get("Authorization") == "Bearer oauth-live-tok"
 
-    # 3. Expired .credentials.json + darwin Keychain fallback (valid token, expired token, then Deny backoff)
+    # ANTHROPIC_AUTH_TOKEN skips consumer .credentials.json and Keychain consistently
     (isolated / "models-claude.json").unlink()
+    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "enterprise-bearer-tok")
+    rows_ent, src_ent = harness_models.discover_claude(isolated, harness.MODEL_RE, harness.CLAUDE_MODELS, refresh=True)
+    assert src_ent == "bundled" and rows_ent == harness.CLAUDE_MODELS
+    monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN")
+
+    # 3. Expired .credentials.json + darwin Keychain fallback (valid, expired, rc=44 no-cooldown, rc=128 cooldown)
     (claude_dir / ".credentials.json").write_text(json.dumps({
         "claudeAiOauth": {"accessToken": "expired-tok", "expiresAt": 1000}
     }))
@@ -185,6 +196,7 @@ def test_claude_oauth_env_credentials_keychain_and_backoff(
             stdout=json.dumps({"claudeAiOauth": {"accessToken": "kc-expired", "expiresAt": 1000}}),
             stderr="",
         ),
+        subprocess.CompletedProcess(["security"], 44, stdout="", stderr="SecKeychainSearchCopyNext: item not found"),
         subprocess.CompletedProcess(["security"], 128, stdout="", stderr="User interaction is not allowed"),
     ]
 
@@ -203,11 +215,15 @@ def test_claude_oauth_env_credentials_keychain_and_backoff(
     rows_exp, src_exp = harness_models.discover_claude(isolated, harness.MODEL_RE, harness.CLAUDE_MODELS, refresh=True)
     assert src_exp == "bundled" and rows_exp == harness.CLAUDE_MODELS
 
+    # rc=44 (not found) does NOT record cooldown, so the next call still probes `security`
+    rows_44, src_44 = harness_models.discover_claude(isolated, harness.MODEL_RE, harness.CLAUDE_MODELS, refresh=True)
+    assert src_44 == "bundled" and rows_44 == harness.CLAUDE_MODELS and len(kc_calls) == 3
+
     # rc=128 Deny records 6h cooldown so subsequent calls don't re-invoke `security`
     rows_deny1, src_deny1 = harness_models.discover_claude(isolated, harness.MODEL_RE, harness.CLAUDE_MODELS, refresh=True)
-    assert src_deny1 == "bundled" and rows_deny1 == harness.CLAUDE_MODELS and len(kc_calls) == 3
+    assert src_deny1 == "bundled" and rows_deny1 == harness.CLAUDE_MODELS and len(kc_calls) == 4
     rows_deny2, src_deny2 = harness_models.discover_claude(isolated, harness.MODEL_RE, harness.CLAUDE_MODELS, refresh=True)
-    assert src_deny2 == "bundled" and rows_deny2 == harness.CLAUDE_MODELS and len(kc_calls) == 3
+    assert src_deny2 == "bundled" and rows_deny2 == harness.CLAUDE_MODELS and len(kc_calls) == 4
 
 
 def test_codex_rpc_refresh_cache_precedence_and_partial_pagination(
@@ -291,7 +307,9 @@ def test_gemini_discovers_json_text_wrappers_and_gates_on_help(
         calls.append(cmd)
         if cmd[-1] == "--help":
             return subprocess.CompletedProcess(cmd, 0, stdout="Commands:\n  gemini models  List available models\n", stderr="")
-        return subprocess.CompletedProcess(cmd, 0, stdout=f"Notice: loading...\n\x1b[32m{payload}\x1b(B\x1b[0m", stderr="")
+        return subprocess.CompletedProcess(
+            cmd, 0, stdout=f"[INFO] Loading credentials...\n\x1b[32m{payload}\x1b(B\x1b[0m\nUpdate available\n", stderr=""
+        )
 
     rows, src = harness_models.discover_gemini(isolated, harness.MODEL_RE, lambda _: "gemini", run_fn=fake_run)
     assert src == "live"
@@ -316,13 +334,19 @@ def test_gemini_discovers_json_text_wrappers_and_gates_on_help(
     assert src_txt == "live" and rows_txt == [("auto", "Auto"), ("gemini-5-pro", "Gemini 5 Pro")]
     assert text_calls == [["gemini", "--help"], ["gemini", "models", "-o", "json"], ["gemini", "models"]]
 
-    # Older gemini CLI without `models` subcommand must NOT run `gemini models` (avoiding a headless LLM turn)
+    # Older gemini CLI without `models` subcommand (even with wrapped option prose starting with `models`)
+    # must NOT run `gemini models` (avoiding a headless LLM turn)
     (isolated / "models-gemini.json").unlink()
     old_calls: list[list[str]] = []
 
     def fake_old_gemini(cmd: list[str], **kw: object) -> subprocess.CompletedProcess[str]:
         old_calls.append(cmd)
-        return subprocess.CompletedProcess(cmd, 0, stdout="Usage: gemini [query..]\nOptions:\n  -m, --model\n", stderr="")
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout="Usage: gemini [query..]\nOptions:\n  -m, --model  Select model.\n               models include pro and flash.\n",
+            stderr="",
+        )
 
     rows_old, src_old = harness_models.discover_gemini(
         isolated, harness.MODEL_RE, lambda _: "gemini", refresh=True, run_fn=fake_old_gemini

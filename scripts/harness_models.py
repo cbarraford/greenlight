@@ -22,6 +22,7 @@ import functools
 import hashlib
 import http.client
 import json
+import math
 import os
 import re
 import subprocess
@@ -56,7 +57,7 @@ GEMINI_FALLBACK_MODELS: list[tuple[str, str]] = [
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[()#][A-Za-z0-9]")
 _GEMINI_TEXT_ROW_RE = re.compile(r"^([A-Za-z0-9][\w.:/-]{0,79})\s+\(([^)]+)\)\s*$")
-_GEMINI_MODELS_HELP_RE = re.compile(r"(?m)^\s*(?:gemini\s+)?models\b")
+_GEMINI_MODELS_HELP_RE = re.compile(r"(?m)^[ \t]{0,4}(?:gemini\s+)?models(?:\s{2,}|\s*$)")
 
 _ACTIVE_STATE_DIR: contextvars.ContextVar[Path | None] = contextvars.ContextVar("_ACTIVE_STATE_DIR", default=None)
 
@@ -116,7 +117,7 @@ def _read_cache(state_dir: Path, h: str, model_re: re.Pattern[str]) -> tuple[lis
     d = _read_json_dict(state_dir / f"models-{h}.json")
     rows = valid_rows(d.get("models"), model_re)
     raw_t = d.get("t")
-    ts = float(raw_t) if isinstance(raw_t, int | float) and not isinstance(raw_t, bool) else 0.0
+    ts = float(raw_t) if isinstance(raw_t, int | float) and not isinstance(raw_t, bool) and math.isfinite(raw_t) else 0.0
     return rows, ts
 
 
@@ -178,7 +179,10 @@ def _claude_api_blocked() -> bool:
         return True
     base = os.environ.get("ANTHROPIC_BASE_URL", "").strip()
     if base:
-        host = (urllib.parse.urlparse(base).hostname or "").lower()
+        try:
+            host = (urllib.parse.urlparse(base).hostname or "").lower()
+        except ValueError:
+            return True
         if host != "api.anthropic.com":
             return True
     return False
@@ -193,17 +197,25 @@ def _keychain_key(service: str) -> str:
     return hashlib.sha256(service.encode("utf-8")).hexdigest()[:16]
 
 
+def _valid_cooldown_until(until: Any, now: float) -> bool:
+    return (
+        isinstance(until, int | float)
+        and not isinstance(until, bool)
+        and math.isfinite(until)
+        and 0 < until - now <= _KEYCHAIN_WAIT
+    )
+
+
 def _keychain_cooled_down(service: str) -> bool:
     data = _read_json_dict(_keychain_wait_file())
-    until = data.get(_keychain_key(service))
-    return isinstance(until, int | float) and not isinstance(until, bool) and until > time.time()
+    return _valid_cooldown_until(data.get(_keychain_key(service)), time.time())
 
 
 def _record_keychain_cooldown(service: str) -> None:
     path = _keychain_wait_file()
     data = _read_json_dict(path)
     now = time.time()
-    kept = {k: v for k, v in data.items() if isinstance(v, int | float) and not isinstance(v, bool) and v > now}
+    kept = {k: v for k, v in data.items() if _valid_cooldown_until(v, now)}
     kept[_keychain_key(service)] = now + _KEYCHAIN_WAIT
     with contextlib.suppress(OSError):
         state_io.write_json_atomic(path, kept)
@@ -228,10 +240,12 @@ def _claude_headers() -> dict[str, str] | None:
 
 def _claude_oauth_token() -> str | None:
     """Read Claude Code's OAuth access token from .credentials.json or macOS Keychain."""
+    if os.environ.get("ANTHROPIC_AUTH_TOKEN", "").strip():
+        return None
     root = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
     if tok := _extract_oauth_token(_read_json_dict(root / ".credentials.json")):
         return tok
-    if sys.platform != "darwin" or os.environ.get("ANTHROPIC_AUTH_TOKEN", "").strip():
+    if sys.platform != "darwin":
         return None
     import usage  # noqa: PLC0415
 
@@ -396,15 +410,21 @@ def discover_codex(
     return [], "unavailable"
 
 
-def _parse_gemini_json(cleaned: str) -> Any:
-    with contextlib.suppress(ValueError):
-        return json.loads(cleaned)
-    for idx, ch in enumerate(cleaned):
-        if ch in "[{":
-            with contextlib.suppress(ValueError):
-                return json.loads(cleaned[idx:])
-            break
-    return None
+def _extract_gemini_json_rows(data: Any) -> list[tuple[str, str]]:
+    if isinstance(data, dict):
+        data = data.get("models") if isinstance(data.get("models"), list) else data.get("data")
+    if not isinstance(data, list):
+        return []
+    out: list[tuple[str, str]] = []
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        slug = _first_nonblank_str(item, "id", "modelId")
+        if not slug:
+            continue
+        label = _first_nonblank_str(item, "displayName", "name") or slug
+        out.append((slug, label))
+    return out
 
 
 def parse_gemini_models(text: str) -> list[tuple[str, str]]:
@@ -412,26 +432,28 @@ def parse_gemini_models(text: str) -> list[tuple[str, str]]:
     cleaned = strip_ansi(text).strip()
     if not cleaned:
         return []
-    data = _parse_gemini_json(cleaned)
-    if isinstance(data, dict):
-        data = data.get("models") if isinstance(data.get("models"), list) else data.get("data")
-    if isinstance(data, list):
-        out: list[tuple[str, str]] = []
-        for item in data:
-            if not isinstance(item, dict):
-                continue
-            slug = _first_nonblank_str(item, "id", "modelId")
-            if not slug:
-                continue
-            label = _first_nonblank_str(item, "displayName", "name") or slug
-            out.append((slug, label))
-        if out:
-            return out
-    out = []
-    for line in cleaned.splitlines():
-        if m := _GEMINI_TEXT_ROW_RE.match(line.strip()):
-            out.append((m.group(1), m.group(2).strip() or m.group(1)))
-    return out
+    decoder = json.JSONDecoder()
+    pos = 0
+    while pos < len(cleaned):
+        next_arr = cleaned.find("[", pos)
+        next_obj = cleaned.find("{", pos)
+        starts = [i for i in (next_arr, next_obj) if i != -1]
+        if not starts:
+            break
+        idx = min(starts)
+        try:
+            data, end = decoder.raw_decode(cleaned, idx)
+        except ValueError:
+            pos = idx + 1
+            continue
+        if rows := _extract_gemini_json_rows(data):
+            return rows
+        pos = max(end, idx + 1)
+    return [
+        (m.group(1), m.group(2).strip() or m.group(1))
+        for line in cleaned.splitlines()
+        if (m := _GEMINI_TEXT_ROW_RE.match(line.strip()))
+    ]
 
 
 def _probe_gemini_has_models(
@@ -449,7 +471,7 @@ def _probe_gemini_has_models(
         )
     except (OSError, UnicodeError, subprocess.SubprocessError):
         return False
-    return bool(_GEMINI_MODELS_HELP_RE.search(strip_ansi(result.stdout or "")))
+    return result.returncode == 0 and bool(_GEMINI_MODELS_HELP_RE.search(strip_ansi(result.stdout or "")))
 
 
 @functools.lru_cache(maxsize=8)

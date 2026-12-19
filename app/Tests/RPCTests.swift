@@ -122,19 +122,20 @@ func runRPCUnitTests(check: (String, Bool) -> Void) {
         && modelsMock.calls.count == 1 && modelsMock.calls[0].remote.contains("harness.py models --refresh")
     ts.refreshModelsOnAppear(now: t0.addingTimeInterval(2), using: modelsMock)  // within debounce: skipped
     let debounced = modelsMock.calls.count == 1
-    // Backward clock skew (now < lastModelLoad) must not stall refresh
-    ts.refreshModelsOnAppear(now: t0.addingTimeInterval(-10), using: modelsMock)
-    RunLoop.main.run(until: Date().addingTimeInterval(0.05))
-    let clockSkewRecovered = modelsMock.calls.count == 2
-    // Reset to t0 and test past-debounce refresh
-    ts.refreshModelsOnAppear(now: t0.addingTimeInterval(TelemetryStore.modelAppearDebounce + 1), using: modelsMock)
-    RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+    // Past debounce window refreshes again (exact boundary from t0)
     let t1 = t0.addingTimeInterval(TelemetryStore.modelAppearDebounce + 1)
-    let refreshedAgain = modelsMock.calls.count == 3 && modelsMock.calls[2].remote.contains("harness.py models --refresh")
+    ts.refreshModelsOnAppear(now: t1, using: modelsMock)
+    RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+    let refreshedAgain = modelsMock.calls.count == 2 && modelsMock.calls[1].remote.contains("harness.py models --refresh")
+    // Backward clock skew (now < lastModelLoad) must not stall refresh
+    let tSkew = t1.addingTimeInterval(-10)
+    ts.refreshModelsOnAppear(now: tSkew, using: modelsMock)
+    RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+    let clockSkewRecovered = modelsMock.calls.count == 3
     // Non-force loadModels skips before modelRefreshTTL and reloads (without --refresh) at/after TTL
-    ts.loadModels(force: false, now: t1.addingTimeInterval(TelemetryStore.modelRefreshTTL - 10), using: modelsMock)
+    ts.loadModels(force: false, now: tSkew.addingTimeInterval(TelemetryStore.modelRefreshTTL - 10), using: modelsMock)
     let ttlSkipped = modelsMock.calls.count == 3
-    ts.loadModels(force: false, now: t1.addingTimeInterval(TelemetryStore.modelRefreshTTL + 1), using: modelsMock)
+    ts.loadModels(force: false, now: tSkew.addingTimeInterval(TelemetryStore.modelRefreshTTL + 1), using: modelsMock)
     RunLoop.main.run(until: Date().addingTimeInterval(0.05))
     let ttlReloaded = modelsMock.calls.count == 4
         && modelsMock.calls[3].remote.contains("harness.py models")
@@ -162,11 +163,13 @@ func runRPCUnitTests(check: (String, Bool) -> Void) {
         && modelsMock.calls[modelsMock.calls.count - 2].remote.contains("--refresh")
         && !modelsMock.calls[modelsMock.calls.count - 1].remote.contains("--refresh")
     rejectRefreshFlag = false
-    // --uitest injected catalog stays protected even when lastModelLoad is already non-nil and past debounce
+    // --uitest injected catalog stays protected even when lastModelLoad is already non-nil and past debounce/TTL
     let preInjectCount = modelsMock.calls.count
     ts.uitestCatalogInjected = true
     ts.availableModels.append(("Injected Long", "injected-long"))
-    ts.refreshModelsOnAppear(now: t1.addingTimeInterval(TelemetryStore.modelRefreshTTL + 100), using: modelsMock)
+    let tFuture = t1.addingTimeInterval(TelemetryStore.modelRefreshTTL + 100)
+    ts.refreshModelsOnAppear(now: tFuture, using: modelsMock)
+    ts.loadModels(force: false, now: tFuture, using: modelsMock)
     let uitestProtected = modelsMock.calls.count == preInjectCount
         && ts.availableModels.contains { $0.1 == "injected-long" }
     // In-flight `.loading` guard: force during non-force queues one follow-up refresh; duplicate force is deduplicated
