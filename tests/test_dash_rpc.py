@@ -585,9 +585,21 @@ def test_trees_payload_honors_source_and_dash_monkeypatch(monkeypatch):
     assert called["repo_hosts"] == 2
 
     # 3. Worker-thread ContextVar propagation when repo_hosts/scan_facts are NOT overridden directly
+    import threading
+
+    from dash_rpc import source as src_mod
+
+    main_tid = threading.get_ident()
+    worker_seen: dict[str, object] = {}
+
     def fake_load_last(copy_data=True):
         called["load_last"] += 1
         return {"ts": 777, "rows": []}
+
+    def fake_repo_paths(rows=None):
+        worker_seen["tid"] = threading.get_ident()
+        worker_seen["src"] = src_mod.current_source()
+        return {"org/ctx-only": "/tmp/ctx"}
 
     nested_src = DashDataSource(
         trees=lambda failed, listings=None, **kw: [],
@@ -597,10 +609,14 @@ def test_trees_payload_honors_source_and_dash_monkeypatch(monkeypatch):
         usage_now=list,
         host_metrics_now=lambda: None,
         _load_last_json=fake_load_last,
+        _repo_main_paths=fake_repo_paths,
         scan_error=lambda scanned, started=None: None,
     )
     out3 = trees_mod.trees_payload(source=nested_src)
     assert out3["scanned"] == 777 and called["load_last"] >= 1
+    assert "org/ctx-only" in out3["repoHosts"]
+    assert worker_seen["tid"] != main_tid
+    assert worker_seen["src"] is nested_src
 
     # 4. Legacy monkeypatch.setattr(dash, "repo_hosts" / "scan_facts", ...)
     monkeypatch.setattr(dash, "repo_hosts", lambda ts: {"legacy": "ok"})
@@ -657,3 +673,18 @@ def test_stream_and_trees_propagate_explicit_source(capsys):
         stream_mod._stream(1.0, with_trees=False, source=full_stream_src)
     assert snap_hits == [1, 1] and nap_calls == [full_stream_src]
     assert "_POKE_FD" not in dash.__dict__ and "_RELAY_SOCK" not in dash.__dict__
+
+    # 4. _frame(with_trees=True) propagates explicit source to live_agents, snapshot, and trees_payload
+    tree_frame_src = DashDataSource(
+        live_agents=lambda **kw: {"wt1": ({"path": "/tmp/w1"}, {"state": "idle"})},
+        snapshot=lambda **kw: {"ts": 20, "pucks": [], "usage": []},
+        trees_payload=lambda listings, at, **kw: {"trees": listings["native"], "listedAt": at},
+    )
+    with_trees_out = stream_mod._frame(True, source=tree_frame_src)
+    assert with_trees_out["basement"]["trees"] == [{"path": "/tmp/w1"}]
+
+    # 5. bind_source merges over an outer use_source instead of hiding its hooks
+    outer = DashDataSource(snapshot=lambda **kw: {"ts": 30, "pucks": []})
+    inner = DashDataSource(oops=lambda *_a: None)
+    with src_mod.use_source(outer):
+        assert stream_mod._frame(False, source=inner)["ts"] == 30

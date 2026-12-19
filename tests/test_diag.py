@@ -905,3 +905,24 @@ def test_where_includes_split_subpackage_frames_and_survives_clean(tmp_path):
     assert any(frame.startswith("gl_core.verify_store.py:") for frame in w2), w2
     cleaned2 = diag.clean({"where": w2})
     assert cleaned2.get("where") == w2 and "dropped" not in cleaned2, cleaned2
+
+    # LONG-token frame is omitted individually while a >64-char snake_case frame is truncated and kept
+    def aaaaaaaaaaaaaaaaaaaaaaaaa():
+        raise RuntimeError("long-token-name")
+
+    def very_long_snake_case_helper_name_exceeding_sixty_four_characters_total():
+        aaaaaaaaaaaaaaaaaaaaaaaaa()
+
+    with pytest.raises(RuntimeError) as exc3:
+        very_long_snake_case_helper_name_exceeding_sixty_four_characters_total()
+    w3 = diag.where(exc3.value.__traceback__)
+    assert not any("aaaaaaaaaaaaaaaaaaaaaaaaa" in frame for frame in w3), w3
+    assert any(len(frame) == 64 and ":very_long_snake_case_" in frame for frame in w3), w3
+    cleaned3 = diag.clean({"where": w3})
+    assert cleaned3.get("where") == w3 and "dropped" not in cleaned3, cleaned3
+
+    # Dotted subpackage where labels resolve back to real scripts/<pkg>/<mod>.py paths in bughunt
+    import bughunt
+
+    wrapped = bughunt._wrap_external_finding({"where": "dash_rpc.trees.py:660:tree", "title": "t"}, "diag")
+    assert wrapped["files"] == ["scripts/dash_rpc/trees.py"], wrapped

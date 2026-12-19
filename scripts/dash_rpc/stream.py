@@ -14,7 +14,7 @@ from typing import Any
 from dash_rpc.admin import oops
 from dash_rpc.page_design import record
 from dash_rpc.snapshot import DisplayFrame, _remember_board_agents, live_agents, snapshot
-from dash_rpc.source import DashDataSource, bind_source, current_source, resolve, sync_dash_attr
+from dash_rpc.source import DashDataSource, bind_source, resolve, sync_dash_attr
 from dash_rpc.trees import trees_payload
 from dashboard_stream import (
     basement_digest as _basement_digest,  # noqa: F401
@@ -44,20 +44,20 @@ def _stream_snapshot(s: Any) -> Any:
 def _frame(with_trees: bool, *, source: DashDataSource | None = None) -> dict[str, Any]:
     """One stream line; with ``with_trees``, carries Basement's sidebar as ``basement``."""
     with bind_source(source):
-        snap_fn = resolve("snapshot", snapshot, source=source)
+        snap_fn = resolve("snapshot", snapshot)
         if not with_trees:
             return _stream_snapshot(snap_fn())
         at = time.time()
-        frame = DisplayFrame(source=source or current_source())
-        live = resolve("live_agents", live_agents, source=source)(frame=frame)
+        frame = DisplayFrame()
+        live = resolve("live_agents", live_agents)(frame=frame)
         _remember_board_agents(live, at)
         board = _stream_snapshot(snap_fn(live=live, frame=frame))
         try:
             listings = {"native": [w for w, _ in live.values()]}
-            tp_fn = resolve("trees_payload", trees_payload, source=source)
+            tp_fn = resolve("trees_payload", trees_payload)
             board["basement"] = tp_fn(listings, at, frame=frame, board=board)
         except Exception as e:
-            resolve("oops", oops, source=source)(["stream"], e)
+            resolve("oops", oops)(["stream"], e)
         return board
 
 
@@ -267,9 +267,9 @@ def _stream_tick(
     _queue_relay_events(pending, received)
     _RELAY_EVENTS.clear()
     with bind_source(source):
-        frame_fn = resolve("_frame", _frame, source=source)
-        oops_fn = resolve("oops", oops, source=source)
-        record_fn = resolve("record", record, source=source)
+        frame_fn = resolve("_frame", _frame)
+        oops_fn = resolve("oops", oops)
+        record_fn = resolve("record", record)
         try:
             s = frame_fn(with_trees)
             if isinstance(s, dict) and "ts" in s:
@@ -315,12 +315,12 @@ def _stream(every: float, with_trees: bool = False, *, source: DashDataSource | 
         pending: dict[tuple[str, str], dict[str, Any]] = {}
         seen: dict[str, str] = {}
         wake_r, wake_w, prev_wake = _setup_wakeup_pipe()
-        nap_fn = resolve("_nap", _nap, source=source)
+        nap_fn = resolve("_nap", _nap)
         try:
-            while _stream_tick(with_trees, delta_mode, st, pending, seen, source=source):
+            while _stream_tick(with_trees, delta_mode, st, pending, seen):
                 nap_fn(min(every, 0.35) if pending else every)
         finally:
-            hook_relay.close(resolve("_RELAY_SOCK", _RELAY_SOCK, source=source))
+            hook_relay.close(resolve("_RELAY_SOCK", _RELAY_SOCK))
             _set_relay_sock(None)
             _set_poke_fd(None)
             _give_stdin(poke_fd)

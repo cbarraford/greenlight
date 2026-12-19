@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import hashlib
 import importlib
 import json
@@ -26,7 +27,6 @@ from dash_rpc.source import (
     _read_cached_json_file,
     _scanned_row_for,
     bind_source,
-    current_source,
     resolve,
 )
 from prompt_store import PUSH_RULE, _strip_ctrl, launch_choice, launch_flags, moves, workspace_chain
@@ -1422,31 +1422,25 @@ def trees_payload(
     failed: list[str] = []
     shared = {"frame": frame} if frame is not None else {}
     with bind_source(source):
-        ts = resolve("trees", trees, source=source)(failed, listings, **shared)
-        tmux_ok = resolve("add_resume", add_resume, source=source)(ts, [(w["path"], {"state": w["agent"]}) for w in ts], **shared)
-        bp_fn = resolve("basement_panes", basement_panes, source=source)
-        pe_fn = resolve("pane_events", pane_events, source=source)
-        rh_fn = resolve("repo_hosts", repo_hosts, source=source)
+        ts = resolve("trees", trees)(failed, listings, **shared)
+        tmux_ok = resolve("add_resume", add_resume)(ts, [(w["path"], {"state": w["agent"]}) for w in ts], **shared)
+        bp_fn = resolve("basement_panes", basement_panes)
+        pe_fn = resolve("pane_events", pane_events)
+        rh_fn = resolve("repo_hosts", repo_hosts)
         if board is not None and frame is not None:
             ug, hm = board["usage"], board.get("hostMetrics")
             bp = frame.pane_states if frame.pane_states is not None else bp_fn(frame.tmux[0])
             rh, pe = rh_fn(ts), (pe_fn() if drain_pane_events else [])
             sf = {k: board[k] for k in ("ts", "scanned", "scan_error") if k in board}
         else:
-            ug_fn = resolve("usage_now", _default_usage_now, source=source)
-            hm_fn = resolve("host_metrics_now", _default_host_metrics_now, source=source)
-            sf_fn = resolve("scan_facts", _default_scan_facts, source=source)
-            active = current_source()
-
-            def _run_in_ctx(fn: Any, *args: Any) -> Any:
-                with bind_source(active):
-                    return fn(*args)
-
+            ug_fn = resolve("usage_now", _default_usage_now)
+            hm_fn = resolve("host_metrics_now", _default_host_metrics_now)
+            sf_fn = resolve("scan_facts", _default_scan_facts)
             with ThreadPoolExecutor(max_workers=4) as pool:
-                f_bp = pool.submit(_run_in_ctx, bp_fn)
-                f_rh = pool.submit(_run_in_ctx, rh_fn, ts)
-                f_ug = pool.submit(_run_in_ctx, ug_fn)
-                f_hm = pool.submit(_run_in_ctx, hm_fn)
+                f_bp = pool.submit(contextvars.copy_context().run, bp_fn)
+                f_rh = pool.submit(contextvars.copy_context().run, rh_fn, ts)
+                f_ug = pool.submit(contextvars.copy_context().run, ug_fn)
+                f_hm = pool.submit(contextvars.copy_context().run, hm_fn)
                 sf, pe = sf_fn(), (pe_fn() if drain_pane_events else [])
                 bp, rh = f_bp.result(), f_rh.result()
                 ug, hm = f_ug.result(), f_hm.result()
