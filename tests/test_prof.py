@@ -1,0 +1,190 @@
+"""Tests for scripts/prof.py (pprof-style Python, macOS app, trace, and diff profiler)."""
+from __future__ import annotations
+
+import json
+import os
+import stat
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+_TMP_HOME = tempfile.mkdtemp(prefix="gl-test-prof-")
+os.environ["GREENLIGHT_HOME"] = _TMP_HOME
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT / "scripts"))
+
+import diag  # noqa: E402
+import prof  # noqa: E402
+
+SAMPLE_FIXTURE = """\
+Sampling process 12345 for 2 seconds with 1 millisecond of run time between samples
+Analysis of sampling Greenlight (pid 12345) every 1 millisecond
+Call graph:
+    100 Thread_1001   DispatchQueue_1: com.apple.main-thread  (serial)
+    + 100 start  (in dyld) + 2360  [0x190001000]
+    +   80 Greenlight.App.render()  (in Greenlight) + 44  [0x100002000]
+    +   ! 50 Greenlight.Core.parseJSON()  (in Greenlight) + 12  [0x100003000]
+    +   ! 20 Greenlight.Views.layout()  (in Greenlight) + 8  [0x100004000]
+    +   20 mach_msg2_trap  (in libsystem_kernel.dylib) + 8  [0x190005000]
+Total number in stack (recursive counted multiple, when >=5):
+"""
+
+HEAP_FIXTURE = """\
+Process 12345: 4 zones
+    COUNT      BYTES       AVG   CLASS_NAME                                        TYPE    BINARY
+    =====      =====       ===   ==========                                        ====    ======
+      420     672000    1600.0   Greenlight.RowState                               Swift   Greenlight
+       15      12000     800.0   non-object                                        C       libsystem
+"""
+
+
+class TestProf(unittest.TestCase):
+    def setUp(self) -> None:
+        self.td = tempfile.TemporaryDirectory(prefix="gl-prof-case-")
+        self.old_home = os.environ.get("GREENLIGHT_HOME")
+        os.environ["GREENLIGHT_HOME"] = self.td.name
+        self.old_app_path = diag.app_path
+        diag.app_path = lambda: Path(self.td.name) / "app.jsonl"
+        diag._comp = None
+
+    def tearDown(self) -> None:
+        diag.app_path = self.old_app_path
+        if self.old_home is None:
+            os.environ.pop("GREENLIGHT_HOME", None)
+        else:
+            os.environ["GREENLIGHT_HOME"] = self.old_home
+        self.td.cleanup()
+
+    def test_py_subcommand_profiles_script_and_writes_speedscope(self) -> None:
+        script = Path(self.td.name) / "work.py"
+        script.write_text(
+            "def busy(n):\n"
+            "    return sum(i * i for i in range(n))\n"
+            "if __name__ == '__main__':\n"
+            "    data = [busy(400) for _ in range(15)]\n"
+            "    assert len(data) == 15\n",
+            encoding="utf-8",
+        )
+        out_file = Path(self.td.name) / "out.prof.json"
+        rc = prof.main(["py", "--out", str(out_file), "--sort", "cum", str(script)])
+        self.assertEqual(rc, 0)
+        self.assertTrue(out_file.exists())
+        mode = stat.S_IMODE(out_file.stat().st_mode)
+        self.assertEqual(mode, 0o600)
+
+        data = json.loads(out_file.read_text(encoding="utf-8"))
+        self.assertEqual(data["kind"], "py")
+        self.assertEqual(data["exit_code"], 0)
+        self.assertGreater(data["total_calls"], 0)
+        self.assertGreater(data["mem_peak_b"], 0)
+        self.assertTrue(any("busy" in f["func"] for f in data["functions"]))
+
+        ss_path = out_file.with_suffix(".speedscope.json")
+        self.assertTrue(ss_path.exists())
+        ss = json.loads(ss_path.read_text(encoding="utf-8"))
+        self.assertEqual(ss["profiles"][0]["type"], "sampled")
+
+    def test_py_no_mem_and_exit_code_propagation(self) -> None:
+        script = Path(self.td.name) / "fail.py"
+        script.write_text("import sys\nsys.exit(7)\n", encoding="utf-8")
+        out_file = Path(self.td.name) / "fail.prof.json"
+        rc = prof.main(["py", "--no-mem", "--out", str(out_file), str(script)])
+        self.assertEqual(rc, 7)
+        data = json.loads(out_file.read_text(encoding="utf-8"))
+        self.assertEqual(data["exit_code"], 7)
+        self.assertEqual(data["mem_peak_b"], 0)
+        self.assertEqual(data["allocs"], [])
+
+    def test_parse_sample_output_and_speedscope(self) -> None:
+        parsed = prof.parse_sample_output(SAMPLE_FIXTURE)
+        self.assertEqual(parsed["total_samples"], 100)
+        by_name = {f["func"]: f for f in parsed["functions"]}
+        self.assertEqual(by_name["Greenlight.Core.parseJSON()  (in Greenlight)"]["self_s"], 50.0)
+        self.assertEqual(by_name["Greenlight.Views.layout()  (in Greenlight)"]["self_s"], 20.0)
+        # render() had 80 total, 50+20 in children -> 10 self samples
+        self.assertEqual(by_name["Greenlight.App.render()  (in Greenlight)"]["self_s"], 10.0)
+        self.assertEqual(by_name["Greenlight.App.render()  (in Greenlight)"]["cum_s"], 80.0)
+
+        ss = prof._speedscope_from_collapsed("app:Greenlight", parsed["collapsed"])
+        self.assertEqual(ss["profiles"][0]["endValue"], 100)
+        self.assertGreater(len(ss["shared"]["frames"]), 0)
+
+    def test_parse_heap_output(self) -> None:
+        rows = prof.parse_heap_output(HEAP_FIXTURE)
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0]["count"], 420)
+        self.assertEqual(rows[0]["bytes"], 672000)
+        self.assertIn("Greenlight.RowState", rows[0]["site"])
+
+    def test_trace_exports_perfetto_events_and_hotspots(self) -> None:
+        events = [
+            {"ts": 1000.5, "comp": "greenlight", "run": "r1", "kind": "cmd", "tool": "git", "secs": 0.4, "ok": True},
+            {"ts": 1002.0, "comp": "greenlight", "run": "r1", "kind": "cmd", "tool": "gh", "secs": 1.2, "ok": False, "err": "Timeout"},
+            {"ts": 1003.0, "comp": "app", "run": "r2", "kind": "ssh_exit", "verb": "dash.status", "secs": 0.8, "ok": True},
+            {"ts": 1003.1, "comp": "greenlight", "run": "r1", "kind": "ping"},  # no secs -> ignored
+        ]
+        tr_all, summary = prof.build_trace(events)
+        self.assertEqual(len(tr_all), 3)
+        self.assertEqual(tr_all[0]["ph"], "X")
+        self.assertEqual(summary[0]["span"], "cmd.gh")
+        self.assertEqual(summary[0]["fail_pct"], 100.0)
+
+        tr_r1, _ = prof.build_trace(events, run_id="r1")
+        self.assertEqual(len(tr_r1), 2)
+
+    def test_trace_cli_and_list(self) -> None:
+        ev_file = diag.path()
+        ev_file.parent.mkdir(parents=True, exist_ok=True)
+        ev_file.write_text(
+            json.dumps({"ts": 9999999999.0, "comp": "dash", "run": "abc12345", "kind": "cmd", "tool": "git", "secs": 0.25, "ok": True}) + "\n",
+            encoding="utf-8",
+        )
+        out_trace = prof.profiles_dir() / "sample.trace.json"
+        rc = prof.main(["trace", "--since", "1h", "--out", str(out_trace)])
+        self.assertEqual(rc, 0)
+        tr = json.loads(out_trace.read_text(encoding="utf-8"))
+        self.assertEqual(len(tr["traceEvents"]), 1)
+        self.assertEqual(prof.main(["list"]), 0)
+
+    def test_diff_profiles(self) -> None:
+        before = {
+            "kind": "py",
+            "wall_s": 2.0,
+            "cpu_s": 1.5,
+            "mem_peak_b": 1000,
+            "functions": [
+                {"func": "a.py:1:hot", "self_s": 1.0, "cum_s": 1.2},
+                {"func": "a.py:2:steady", "self_s": 0.5, "cum_s": 0.5},
+            ],
+            "allocs": [{"site": "a.py:10", "bytes": 5000}],
+        }
+        after = {
+            "kind": "py",
+            "wall_s": 1.2,
+            "cpu_s": 0.8,
+            "mem_peak_b": 600,
+            "functions": [
+                {"func": "a.py:1:hot", "self_s": 0.3, "cum_s": 0.4},
+                {"func": "a.py:2:steady", "self_s": 0.5, "cum_s": 0.5},
+            ],
+            "allocs": [{"site": "a.py:10", "bytes": 1000}],
+        }
+        d_self = prof.diff_profiles(before, after, by="self")
+        self.assertAlmostEqual(d_self["wall_delta"], -0.8)
+        self.assertEqual(d_self["rows"][0]["key"], "a.py:1:hot")
+        self.assertAlmostEqual(d_self["rows"][0]["delta"], -0.7)
+
+        d_alloc = prof.diff_profiles(before, after, by="alloc")
+        self.assertEqual(d_alloc["rows"][0]["delta"], -4000.0)
+
+        p1 = Path(self.td.name) / "b.prof.json"
+        p2 = Path(self.td.name) / "a.prof.json"
+        p1.write_text(json.dumps(before), encoding="utf-8")
+        p2.write_text(json.dumps(after), encoding="utf-8")
+        self.assertEqual(prof.main(["diff", str(p1), str(p2), "--by", "cum"]), 0)
+
+
+if __name__ == "__main__":
+    unittest.main()
