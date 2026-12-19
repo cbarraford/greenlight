@@ -68,7 +68,7 @@ class TestProf(unittest.TestCase):
             encoding="utf-8",
         )
         out_file = Path(self.td.name) / "out.prof.json"
-        rc = prof.main(["py", "--out", str(out_file), "--sort", "cum", str(script)])
+        rc = prof.main(["py", "--mem", "--out", str(out_file), "--sort", "cum", str(script)])
         self.assertEqual(rc, 0)
         self.assertTrue(out_file.exists())
         mode = stat.S_IMODE(out_file.stat().st_mode)
@@ -86,11 +86,11 @@ class TestProf(unittest.TestCase):
         ss = json.loads(ss_path.read_text(encoding="utf-8"))
         self.assertEqual(ss["profiles"][0]["type"], "sampled")
 
-    def test_py_no_mem_and_exit_code_propagation(self) -> None:
+    def test_py_default_cpu_only_and_exit_code_propagation(self) -> None:
         script = Path(self.td.name) / "fail.py"
         script.write_text("import sys\nsys.exit(7)\n", encoding="utf-8")
         out_file = Path(self.td.name) / "fail.prof.json"
-        rc = prof.main(["py", "--no-mem", "--out", str(out_file), str(script)])
+        rc = prof.main(["py", "--out", str(out_file), str(script)])
         self.assertEqual(rc, 7)
         data = json.loads(out_file.read_text(encoding="utf-8"))
         self.assertEqual(data["exit_code"], 7)
@@ -155,8 +155,8 @@ class TestProf(unittest.TestCase):
             "cpu_s": 1.5,
             "mem_peak_b": 1000,
             "functions": [
-                {"func": "a.py:1:hot", "self_s": 1.0, "cum_s": 1.2},
-                {"func": "a.py:2:steady", "self_s": 0.5, "cum_s": 0.5},
+                {"func": "a.py:1:hot", "file": "a.py", "name": "hot", "self_s": 1.0, "cum_s": 1.2},
+                {"func": "a.py:2:steady", "file": "a.py", "name": "steady", "self_s": 0.5, "cum_s": 0.5},
             ],
             "allocs": [{"site": "a.py:10", "bytes": 5000}],
         }
@@ -166,14 +166,15 @@ class TestProf(unittest.TestCase):
             "cpu_s": 0.8,
             "mem_peak_b": 600,
             "functions": [
-                {"func": "a.py:1:hot", "self_s": 0.3, "cum_s": 0.4},
-                {"func": "a.py:2:steady", "self_s": 0.5, "cum_s": 0.5},
+                # Shifted line number (1 -> 15) should still match `a.py:hot`
+                {"func": "a.py:15:hot", "file": "a.py", "name": "hot", "self_s": 0.3, "cum_s": 0.4},
+                {"func": "a.py:16:steady", "file": "a.py", "name": "steady", "self_s": 0.5, "cum_s": 0.5},
             ],
             "allocs": [{"site": "a.py:10", "bytes": 1000}],
         }
         d_self = prof.diff_profiles(before, after, by="self")
         self.assertAlmostEqual(d_self["wall_delta"], -0.8)
-        self.assertEqual(d_self["rows"][0]["key"], "a.py:1:hot")
+        self.assertEqual(d_self["rows"][0]["key"], "a.py:hot")
         self.assertAlmostEqual(d_self["rows"][0]["delta"], -0.7)
 
         d_alloc = prof.diff_profiles(before, after, by="alloc")

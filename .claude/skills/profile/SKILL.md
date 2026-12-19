@@ -29,17 +29,17 @@ Look at the `total_s`, `share`, `p95_s`, and `max_s` columns:
 
 ### Python scripts (`scripts/*.py`)
 
-Run any script under `cProfile` + `tracemalloc` and save a baseline profile:
+Run any script under `cProfile` (and optionally `--mem` for `tracemalloc` allocation profiling — keep `--mem` off when measuring CPU so allocation hooks don't distort timings):
 
 ```bash
-# Profile a script, highlighting Greenlight's own frames (--ours)
+# Profile CPU, highlighting Greenlight's own frames (--ours)
 python3 scripts/prof.py py --ours --out /tmp/before.prof.json scripts/dash.py -- status
 
 # Sort by cumulative time to see high-level callers instead of leaf functions
 python3 scripts/prof.py py --sort cum --ours scripts/greenlight.py -- scan
 
-# Disable tracemalloc when measuring tight CPU loops (lower overhead)
-python3 scripts/prof.py py --no-mem --ours scripts/audit.py -- review --path . --target main
+# Profile heap allocation hot spots with tracemalloc (--mem)
+python3 scripts/prof.py py --mem --ours scripts/audit.py -- review --path . --target main
 ```
 
 Inspect the output:
@@ -52,7 +52,7 @@ Inspect the output:
 
 ### macOS Swift app (`app/Sources/*.swift`)
 
-`app/build.sh` compiles with `-g`, so `sample` and Instruments resolve full Swift symbols:
+`app/build.sh` compiles with `-g` (and adds `com.apple.security.get-task-allow` on `GREENLIGHT_DEV` builds), so `sample` and Instruments resolve full Swift symbols. On signed production builds without `get-task-allow`, run `sample` with `sudo` or use `xcrun xctrace`:
 
 ```bash
 # Sample CPU stacks of the running Greenlight app for 10 seconds

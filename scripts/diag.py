@@ -391,13 +391,23 @@ def since(s):
     return time.time() - int(m[1]) * {"s": 1, "m": 60, "h": 3600, "d": 86400}[m[2]]
 
 
+_TS_RE = re.compile(r'"ts":\s*([0-9]+(?:\.[0-9]+)?)')
+
+
 def read(after=0, *, include_flow=False):
     """Every event, backend and (when it's on this machine) app, oldest first."""
     out = []
+    fast_filter = after > 0 and not include_flow
     for base in (path(), app_path()):
         for f in [Path(f"{base}.{i}") for i in range(KEEP, 0, -1)] + [base]:
             with contextlib.suppress(OSError):
+                if fast_filter and f.stat().st_mtime < after - 60:
+                    continue
                 for line in f.read_text(errors="replace").splitlines():
+                    if fast_filter:
+                        m = _TS_RE.search(line)
+                        if m is not None and float(m[1]) < after:
+                            continue
                     with contextlib.suppress(ValueError):
                         e = json.loads(line)
                         if (isinstance(e, dict) and isinstance(e.get("ts", 0), int | float)

@@ -187,7 +187,7 @@ def _exec_profiled(args: argparse.Namespace) -> int:
         sys.path.insert(0, script_dir)
 
     profiler = cProfile.Profile()
-    mem_on = not args.no_mem
+    mem_on = bool(args.mem)
     if mem_on:
         tracemalloc.start(10)
     t0 = time.monotonic()
@@ -245,8 +245,8 @@ def _cmd_py(args: argparse.Namespace) -> int:
         "--result-file",
         str(tmp_result),
     ]
-    if args.no_mem:
-        cmd.append("--no-mem")
+    if args.mem:
+        cmd.append("--mem")
     if args.ours:
         cmd.append("--ours")
     cmd.extend(["--", str(script), *args.script_args])
@@ -470,6 +470,15 @@ def _cmd_app(args: argparse.Namespace) -> int:
             f"prof.py app: `sample` failed (rc={proc.returncode}): {proc.stderr.strip()}"
         )
     parsed = parse_sample_output(proc.stdout)
+    sample_warning = ""
+    combined_out = proc.stdout + "\n" + proc.stderr
+    if parsed["total_samples"] == 0 and "failed to get thread state" in combined_out:
+        sample_warning = (
+            "macOS blocked thread-state sampling (Hardened Runtime / missing "
+            "com.apple.security.get-task-allow). Run with `sudo`, use "
+            "`xcrun xctrace record --template 'Time Profiler' --attach ...`, "
+            "or profile a GREENLIGHT_DEV build."
+        )
     heap_rows: list[dict[str, Any]] = []
     if args.heap:
         hp = subprocess.run(
@@ -492,6 +501,7 @@ def _cmd_app(args: argparse.Namespace) -> int:
         "wall_s": float(args.secs),
         "cpu_s": float(parsed["total_samples"]),
         "total_samples": parsed["total_samples"],
+        "warning": sample_warning,
         "functions": parsed["functions"],
         "allocs": heap_rows,
     }
@@ -517,6 +527,8 @@ def _print_app_report(data: dict[str, Any], *, top: int) -> None:
         f"Target: {data.get('target')}  duration={data.get('wall_s')}s  "
         f"samples={int(data.get('total_samples', 0))}"
     )
+    if data.get("warning"):
+        print(f"Note: {data['warning']}")
     funcs = data.get("functions", [])
     print(f"\nTop {min(top, len(funcs))} sampled frames (by self samples):")
     print(f"{'self':>7} {'self%':>6} {'cum':>7}  symbol")
@@ -644,17 +656,37 @@ def _cmd_trace(args: argparse.Namespace) -> int:
 # ---- Profile diff (pprof -diff_base equivalent)
 
 
+def _diff_func_key(entry: dict[str, Any]) -> str:
+    file_name = entry.get("file") or ""
+    fn_name = entry.get("name") or ""
+    if file_name and fn_name:
+        return f"{file_name}:{fn_name}"
+    return str(entry.get("func", "unknown"))
+
+
 def diff_profiles(
     before: dict[str, Any], after: dict[str, Any], *, by: str = "self"
 ) -> dict[str, Any]:
     if by == "alloc":
-        b_map = {a["site"]: float(a.get("bytes", 0)) for a in before.get("allocs", [])}
-        a_map = {a["site"]: float(a.get("bytes", 0)) for a in after.get("allocs", [])}
+        b_map: dict[str, float] = {}
+        for a in before.get("allocs", []):
+            k = str(a["site"])
+            b_map[k] = b_map.get(k, 0.0) + float(a.get("bytes", 0))
+        a_map: dict[str, float] = {}
+        for a in after.get("allocs", []):
+            k = str(a["site"])
+            a_map[k] = a_map.get(k, 0.0) + float(a.get("bytes", 0))
         unit = "bytes"
     else:
         field = "cum_s" if by == "cum" else "self_s"
-        b_map = {f["func"]: float(f.get(field, 0.0)) for f in before.get("functions", [])}
-        a_map = {f["func"]: float(f.get(field, 0.0)) for f in after.get("functions", [])}
+        b_map = {}
+        for f in before.get("functions", []):
+            k = _diff_func_key(f)
+            b_map[k] = b_map.get(k, 0.0) + float(f.get(field, 0.0))
+        a_map = {}
+        for f in after.get("functions", []):
+            k = _diff_func_key(f)
+            a_map[k] = a_map.get(k, 0.0) + float(f.get(field, 0.0))
         unit = "samples" if before.get("kind") == "app" else "s"
 
     rows: list[dict[str, Any]] = []
@@ -766,7 +798,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--ours", action="store_true", help="Only include frames inside this repo"
     )
     py.add_argument(
-        "--no-mem", action="store_true", help="Disable tracemalloc (lower overhead)"
+        "--mem",
+        action="store_true",
+        help="Also enable tracemalloc allocation profiling (adds CPU overhead)",
     )
     py.add_argument("--out", help="Output .prof.json path")
     py.add_argument("--json", action="store_true", help="Emit JSON on stdout")
@@ -775,7 +809,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     ex = sub.add_parser("_exec", help=argparse.SUPPRESS)
     ex.add_argument("--result-file", required=True)
-    ex.add_argument("--no-mem", action="store_true")
+    ex.add_argument("--mem", action="store_true")
     ex.add_argument("--ours", action="store_true")
     ex.add_argument("script")
     ex.add_argument("script_args", nargs=argparse.REMAINDER)
