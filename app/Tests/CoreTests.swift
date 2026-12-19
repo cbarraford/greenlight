@@ -2140,8 +2140,21 @@ func runSelfClearingNotificationUnitTests(check: (String, Bool) -> Void) {
              delivery: "banner", pingKind: "round")
     c.recordRound(slot: "09:00", n: 2, settled: 2, answered: 2, secs: 5)
     let roundRetracted = c.retractedBannerIDs.contains("round:09:00")
-    check("self-clear: pane retraction isolates sibling panes, tracks away-held banners, and clears round banners",
-          pane1Only && pane2Flushed && wsRetracted && roundRetracted)
+    // Re-holding an away-held banner with the same id clears old pane tracking without spurious NC retraction
+    c.retractedBannerIDs = []; c.lastBanner = nil; clock = at(4, 0)
+    c.notify(title: "Pane rehold", body: "v1", subtitle: nil, reply: false, id: "pane-rehold",
+             pane: ["wid": 1, "pane": 1, "ws": "ws-a"], delivery: "banner", pingKind: "agent-waiting")
+    c.notify(title: "Pane rehold", body: "v2", subtitle: nil, reply: false, id: "pane-rehold",
+             pane: ["wid": 1, "pane": 2, "ws": "ws-b"], delivery: "banner", pingKind: "agent-waiting")
+    let noSpuriousRetract = c.retractedBannerIDs.isEmpty
+    c.retractPaneBanners(wid: 1, pane: 1)
+    let oldPaneUntracked = c.retractedBannerIDs.isEmpty
+    c.retractPaneBanners(wid: 1, pane: 2)
+    let newPaneRetracted = c.retractedBannerIDs.contains("pane-rehold")
+    clock = at(8, 30)
+    let reholdFlushedZero = c.flushAwayHeld() == 0
+    check("self-clear: pane retraction isolates sibling panes, tracks away-held banners, re-holds cleanly, and clears round banners",
+          pane1Only && pane2Flushed && wsRetracted && roundRetracted && noSpuriousRetract && oldPaneUntracked && newPaneRetracted && reholdFlushedZero)
 
     // 6. reopenResolved waits for decisions.py reopen SSH confirmation (no premature race) and deduplicates in-flight clicks
     c.questions = []

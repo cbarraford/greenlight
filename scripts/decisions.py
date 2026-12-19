@@ -335,7 +335,7 @@ def _update_matched_valid_while(latest, valid_while, *, still_open, reopened):
         latest["valid_while"] = dict(valid_while)
         return
     if (still_open and isinstance(valid_while, dict) and valid_while
-            and not latest.get("valid_while") and not latest.get("acts") and not latest.get("user_reopened")):
+            and not latest.get("acts") and not latest.get("user_reopened")):
         latest["valid_while"] = dict(valid_while)
 
 
@@ -1661,18 +1661,7 @@ def hook(payload):
     return out
 
 
-def _restore_pinged_key(key, ts, *, only_if_missing=False):
-    """Re-add `key` to `STATE/pinged.json` atomically while the caller holds `ping.lock`."""
-    p = STATE / "pinged.json"
-    try:
-        cur = json.loads(p.read_text(encoding="utf-8"))
-        if not isinstance(cur, dict):
-            cur = {}
-    except (FileNotFoundError, ValueError):
-        cur = {}
-    if only_if_missing and key in cur:
-        return
-    cur[key] = ts
+def _write_pinged_dict(p, cur):
     tmp = p.with_suffix(f".{os.getpid()}.{secrets.token_hex(4)}.tmp")
     try:
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -1682,6 +1671,42 @@ def _restore_pinged_key(key, ts, *, only_if_missing=False):
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
+
+
+def _restore_pinged_key(key, ts, *, only_if_missing=False):
+    """Re-add `key` to `STATE/pinged.json` atomically while the caller holds `ping.lock`.
+
+    Returns `(changed, prev_val)` where `prev_val` is the previous value or `None` if `key` was absent.
+    """
+    p = STATE / "pinged.json"
+    try:
+        cur = json.loads(p.read_text(encoding="utf-8"))
+        if not isinstance(cur, dict):
+            cur = {}
+    except (FileNotFoundError, ValueError):
+        cur = {}
+    if only_if_missing and key in cur:
+        return False, cur[key]
+    prev_val = cur.get(key)
+    cur[key] = ts
+    _write_pinged_dict(p, cur)
+    return True, prev_val
+
+
+def _rollback_pinged_key(key, prev_val):
+    """Best-effort revert of `_restore_pinged_key` if `book()` fails to commit `decisions.jsonl`."""
+    p = STATE / "pinged.json"
+    try:
+        cur = json.loads(p.read_text(encoding="utf-8"))
+        if not isinstance(cur, dict):
+            return
+        if prev_val is None:
+            cur.pop(key, None)
+        else:
+            cur[key] = prev_val
+        _write_pinged_dict(p, cur)
+    except (OSError, ValueError):
+        pass
 
 
 def reopen_record(record_id=None, *, key=None, text=None):
@@ -1700,35 +1725,47 @@ def reopen_record(record_id=None, *, key=None, text=None):
     with (STATE / "ping.lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         now_ts = int(time.time())
-        with book() as recs:
-            matches = [
-                r for r in recs if r.get("via") == "ping" and (
-                    (rid_s and r.get("id") == rid_s)
-                    or (not rid_s and key_s and r.get("key") == key_s
-                        and (not text_s or r.get("question") == text_s))
-                    or (not rid_s and not key_s and text_s and r.get("question") == text_s)
-                )
-            ]
-            target = matches[-1] if matches else None
-            if target is None:
-                return {"ok": False, "why": "not found or already answered"}
-            if is_open(target):
-                if target.get("key"):
-                    _restore_pinged_key(str(target["key"]), now_ts, only_if_missing=True)
-                return {"ok": True, "id": target["id"], "key": target.get("key"), "already_open": True}
-            if target.get("answer") is not None or not str(target.get("closed") or "").startswith("resolved:"):
-                return {"ok": False, "why": "not found or already answered"}
-            tkey = target.get("key")
-            if tkey and any(o is not target and is_open(o) and _owns_key(o, tkey) for o in recs):
-                return {"ok": False, "why": "a newer question for this key is already open"}
-            if tkey:
-                _restore_pinged_key(str(tkey), now_ts)
-            target["closed"] = None
-            target.pop("closed_ts", None)
-            target.pop("valid_while", None)
-            target["user_reopened"] = True
-            target["last_ts"] = now_ts
-            return {"ok": True, "id": target["id"], "key": tkey}
+        pinged_rollback = None
+        try:
+            with book() as recs:
+                matches = [
+                    r for r in recs if r.get("via") == "ping" and (
+                        (rid_s and r.get("id") == rid_s)
+                        or (not rid_s and key_s and r.get("key") == key_s
+                            and (not text_s or r.get("question") == text_s))
+                        or (not rid_s and not key_s and text_s and r.get("question") == text_s)
+                    )
+                ]
+                target = matches[-1] if matches else None
+                if target is None:
+                    return {"ok": False, "why": "not found or already answered"}
+                if is_open(target):
+                    if target.get("key"):
+                        _restore_pinged_key(str(target["key"]), now_ts, only_if_missing=True)
+                    return {"ok": True, "id": target["id"], "key": target.get("key"), "already_open": True}
+                if target.get("answer") is not None or not str(target.get("closed") or "").startswith("resolved:"):
+                    return {"ok": False, "why": "not found or already answered"}
+                tkey = target.get("key")
+                if tkey and any(
+                    o is not target and "key" in o and "answer" in o and "closed" in o
+                    and is_open(o) and _owns_key(o, tkey)
+                    for o in recs
+                ):
+                    return {"ok": False, "why": "a newer question for this key is already open"}
+                if tkey:
+                    changed, prev_val = _restore_pinged_key(str(tkey), now_ts)
+                    if changed:
+                        pinged_rollback = (str(tkey), prev_val)
+                target["closed"] = None
+                target.pop("closed_ts", None)
+                target.pop("valid_while", None)
+                target["user_reopened"] = True
+                target["last_ts"] = now_ts
+                return {"ok": True, "id": target["id"], "key": tkey}
+        except BaseException:
+            if pinged_rollback is not None:
+                _rollback_pinged_key(*pinged_rollback)
+            raise
 
 
 def main():

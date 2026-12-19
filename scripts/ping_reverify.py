@@ -148,6 +148,33 @@ def _evidence_digest(evidence: dict[str, Any]) -> str:
     return hashlib.sha1(raw).hexdigest()[:12]  # noqa: S324 - cache key, not security
 
 
+def _asked_count(rec: dict[str, Any]) -> int:
+    return int(rec["asked"]) if ping_validity.is_num(rec.get("asked")) else 1
+
+
+def _cache_reasked(rec: dict[str, Any], prev: Any) -> tuple[float, bool]:
+    """Return `(prev_ts, reasked)` for a cached reverify entry."""
+    if not isinstance(prev, dict):
+        return 0.0, False
+    prev_ts = float(prev["ts"]) if ping_validity.is_num(prev.get("ts")) else 0.0
+    ping_ts = ping_validity.effective_ping_ts(rec)
+    asked = _asked_count(rec)
+    if ping_validity.is_num(prev.get("ping_ts")) or ping_validity.is_num(prev.get("asked")):
+        prev_ping_ts = float(prev["ping_ts"]) if ping_validity.is_num(prev.get("ping_ts")) else 0.0
+        prev_asked = int(prev["asked"]) if ping_validity.is_num(prev.get("asked")) else 1
+        return prev_ts, (ping_ts > prev_ping_ts) or (asked > prev_asked)
+    return prev_ts, prev_ts > 0 and ping_ts > prev_ts
+
+
+def _baseline_entry(rec: dict[str, Any], digest: str) -> dict[str, Any]:
+    return {
+        "baseline": digest,
+        "ts": 0,
+        "ping_ts": ping_validity.effective_ping_ts(rec),
+        "asked": _asked_count(rec),
+    }
+
+
 def find_candidates(
     recs: list[dict[str, Any]],
     rows: list[dict[str, Any]],
@@ -170,22 +197,21 @@ def find_candidates(
         if not rid:
             continue
         prev = seen.get(rid)
-        ping_ts = ping_validity.effective_ping_ts(rec)
-        prev_ts = float(prev["ts"]) if isinstance(prev, dict) and ping_validity.is_num(prev.get("ts")) else 0.0
-        reasked = prev_ts > 0 and ping_ts > prev_ts
-        predates_scan = ping_validity.scan_predates_ping(rec, scan_started)
-        if prev_ts > 0 and not reasked and not predates_scan and t - prev_ts < REVERIFY_COOLDOWN:
+        prev_ts, reasked = _cache_reasked(rec, prev)
+        if prev_ts > 0 and not reasked and t - prev_ts < REVERIFY_COOLDOWN:
             continue
         ev, has_changed = _gather_evidence(rec, rows, recs)
         if not ev:
             continue
         digest = _evidence_digest(ev)
-        if predates_scan and not ev.get("newer_decisions"):
-            seen[rid] = {"baseline": digest, "ts": 0}
+        ping_ts = ping_validity.effective_ping_ts(rec)
+        if ping_validity.scan_predates_ping(rec, scan_started) and not ev.get("newer_decisions"):
+            if not isinstance(prev, dict) or reasked or prev_ts == 0:
+                seen[rid] = _baseline_entry(rec, digest)
             continue
         if not isinstance(prev, dict) or reasked:
             if not _has_post_ping_change(ev, has_changed=has_changed, ping_ts=ping_ts, scan_started=scan_started):
-                seen[rid] = {"baseline": digest, "ts": 0}
+                seen[rid] = _baseline_entry(rec, digest)
                 continue
         elif prev.get("digest") == digest or prev.get("baseline") == digest:
             continue
@@ -258,10 +284,14 @@ def reverify_open(
             obsolete, evaluated = _judge_obsolete(rec, ev, judge_fn=judge_fn)
             if evaluated:
                 prev_entry = cache.get(rid) if isinstance(cache.get(rid), dict) else None
-                prev_ts = float(prev_entry["ts"]) if prev_entry and ping_validity.is_num(prev_entry.get("ts")) else 0.0
-                reasked = prev_ts > 0 and ping_validity.effective_ping_ts(rec) > prev_ts
+                _, reasked = _cache_reasked(rec, prev_entry)
                 prev_base = prev_entry.get("baseline") if prev_entry and not reasked else None
-                entry: dict[str, Any] = {"ts": t, "digest": digest}
+                entry: dict[str, Any] = {
+                    "ts": t,
+                    "digest": digest,
+                    "ping_ts": ping_validity.effective_ping_ts(rec),
+                    "asked": _asked_count(rec),
+                }
                 if prev_base:
                     entry["baseline"] = prev_base
                 cache[rid] = entry

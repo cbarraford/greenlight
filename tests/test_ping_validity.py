@@ -511,7 +511,64 @@ def test_ping_reverify_post_ping_evidence_boundaries_and_orchestrate(isolated_ho
     assert ping_reverify.reverify_open(row_cool, judge_fn=lambda s, q: cool_calls.append(s) or {"value": True, "prob": 0.95, "provider": "claude"}, now=2600, scan_started=2590) == 0
     assert cool_calls == []
 
-    # 6. _save_cache cleans up orphaned .tmp file when os.replace fails
+    # 6. Non-reasked record under active cooldown + stale scan (predates_scan=True) preserves cooldown & cache
+    d4 = _reset_state()
+    stale_id = decisions.asked("Check ws-stale status", "ping", None, [], "task-due")
+    with decisions.book() as recs_list:
+        for r in recs_list:
+            if r["id"] == stale_id:
+                r["ts"] = 1000
+                r["last_ts"] = 1000
+                r["asked"] = 1
+    orig_cache = {stale_id: {"ts": 1100.0, "digest": "d_eval", "baseline": "d_base", "ping_ts": 1000, "asked": 1}}
+    (d4 / "ping_reverify.json").write_text(json.dumps(orig_cache), encoding="utf-8")
+    row_stale = [{"id": "repo::/tmp/ws-stale", "name": "ws-stale", "next": {"owner": "done"}, "mr": {"state": "merged", "sha": "s1"}}]
+    stale_calls: list[dict] = []
+    assert ping_reverify.reverify_open(row_stale, judge_fn=lambda s, q: stale_calls.append(s) or {"value": True, "prob": 0.95, "provider": "claude"}, now=1200, scan_started=995) == 0
+    assert stale_calls == []
+    assert json.loads((d4 / "ping_reverify.json").read_text(encoding="utf-8"))[stale_id] == orig_cache[stale_id]
+
+    # 7. Baseline-only entry (ts=0) + re-ask re-baselines without judge; post-reask has_changed=True drops stale baseline
+    base_id = decisions.asked("Check ws-reask status", "ping", None, [], "task-due")
+    with decisions.book() as recs_list:
+        for r in recs_list:
+            if r["id"] == base_id:
+                r["ts"] = 1000
+                r["last_ts"] = 1300
+                r["asked"] = 2
+    (d4 / "ping_reverify.json").write_text(
+        json.dumps({base_id: {"ts": 0, "baseline": "old_base", "ping_ts": 1000, "asked": 1}}),
+        encoding="utf-8",
+    )
+    row_reask_quiet = [{"id": "repo::/tmp/ws-reask", "name": "ws-reask", "next": {"owner": "me"}, "mr": {"state": "open", "sha": "r2"}}]
+    reask_calls: list[dict] = []
+    # predates_scan=False, has_changed=False -> re-baselines without calling judge
+    assert ping_reverify.reverify_open(row_reask_quiet, judge_fn=lambda s, q: reask_calls.append(s) or {"value": True, "prob": 0.95, "provider": "claude"}, now=1320, scan_started=1310) == 0
+    assert reask_calls == []
+    saved_reask = json.loads((d4 / "ping_reverify.json").read_text(encoding="utf-8"))[base_id]
+    assert saved_reask["ping_ts"] == 1300 and saved_reask["asked"] == 2 and saved_reask["ts"] == 0
+
+    # Same-second re-ask (asked incremented while last_ts == int(prev_ts)) + post-reask change runs judge & drops stale baseline
+    (d4 / "ping_reverify.json").write_text(
+        json.dumps({base_id: {"ts": 1300.4, "digest": "prev_eval", "baseline": "stale_base", "ping_ts": 1300, "asked": 2}}),
+        encoding="utf-8",
+    )
+    with decisions.book() as recs_list:
+        for r in recs_list:
+            if r["id"] == base_id:
+                r["asked"] = 3
+    row_reask_changed = [{"id": "repo::/tmp/ws-reask", "name": "ws-reask", "next": {"owner": "me"}, "mr": {"state": "open", "sha": "r3"}, "changed": ["sha"]}]
+    assert ping_reverify.reverify_open(
+        row_reask_changed,
+        judge_fn=lambda s, q: reask_calls.append(s) or {"value": False, "prob": 0.4, "provider": "claude"},
+        now=1325,
+        scan_started=1315,
+    ) == 0
+    assert len(reask_calls) == 1
+    after_eval = json.loads((d4 / "ping_reverify.json").read_text(encoding="utf-8"))[base_id]
+    assert "baseline" not in after_eval and after_eval["asked"] == 3
+
+    # 8. _save_cache cleans up orphaned .tmp file when os.replace fails
     before_tmps = list(d3.glob("ping_reverify.*.tmp"))
     with mock.patch("os.replace", side_effect=OSError("disk full")):
         try:
@@ -585,6 +642,26 @@ def test_reopen_invariants_and_cli() -> None:
             pass
     assert json.loads((d2 / "pinged.json").read_text(encoding="utf-8")) == {"other::/ws": 999}
 
+    # If pinged.json commit succeeds but book() fails committing decisions.jsonl, pinged.json is rolled back
+    real_replace = os.replace
+    replace_calls = {"n": 0}
+
+    def fail_on_decisions_replace(src, dst):
+        replace_calls["n"] += 1
+        if str(dst).endswith("decisions.jsonl"):
+            raise OSError("enospc on decisions.jsonl")
+        return real_replace(src, dst)
+
+    (d2 / "pinged.json").write_text(json.dumps({"other::/ws": 999}), encoding="utf-8")
+    with mock.patch("os.replace", side_effect=fail_on_decisions_replace):
+        try:
+            decisions.reopen_record(rid2)
+            raise AssertionError("expected OSError")
+        except OSError:
+            pass
+    assert not decisions.is_open(next(r for r in decisions.load() if r["id"] == rid2))
+    assert json.loads((d2 / "pinged.json").read_text(encoding="utf-8")) == {"other::/ws": 999}
+
     # Retry on already-open keyed record repairs missing pinged.json entry
     assert decisions.reopen_record(rid2)["ok"] is True
     (d2 / "pinged.json").write_text(json.dumps({"other::/ws": 999}), encoding="utf-8")
@@ -640,18 +717,26 @@ def test_resolve_keyless_and_match_ping_guards() -> None:
     assert decisions.is_open(recs_by_id[k_keyed])
     assert decisions.is_open(recs_by_id[k_fail])
 
-    # 2. match_ping preserves valid_while on still_open composed (`acts`) and user_reopened records
+    # 2. match_ping refreshes valid_while on still_open ordinary pings, while protecting acts & user_reopened
+    plain_id = decisions.asked("Ship plain?", "ping", "repo::/tmp/ws-plain", [], "goal")
     acts_id = decisions.asked("Ship composed?", "ping", "repo::/tmp/ws-acts", [], "goal")
     reopen_id = decisions.asked("User reopened ping?", "ping", "repo::/tmp/ws-reopen", [], "goal")
     with decisions.book() as recs:
         for r in recs:
-            if r["id"] == acts_id:
+            if r["id"] == plain_id:
+                r["sha"] = "sha1111111"
+                r["valid_while"] = {"ws_id": "repo::/tmp/ws-plain", "head_sha": "sha1111111", "local_head_sha": "sha1111111"}
+            elif r["id"] == acts_id:
                 r["acts"] = [{"label": "Ship", "cmd": "ship"}]
                 r["sha"] = "sha1111111"
                 r["valid_while"] = {"ws_id": "repo::/tmp/ws-acts", "head_sha": "sha1111111", "local_head_sha": "sha1111111"}
             elif r["id"] == reopen_id:
                 r["user_reopened"] = True
                 r.pop("valid_while", None)
+    decisions.match_ping(
+        "Ship plain?", "repo::/tmp/ws-plain", [], "goal",
+        valid_while={"ws_id": "repo::/tmp/ws-plain", "head_sha": "sha2222222", "local_head_sha": "sha2222222"},
+    )
     decisions.match_ping(
         "Ship composed?", "repo::/tmp/ws-acts", [], "goal",
         valid_while={"ws_id": "repo::/tmp/ws-acts", "head_sha": "sha2222222", "local_head_sha": "sha2222222"},
@@ -661,6 +746,8 @@ def test_resolve_keyless_and_match_ping_guards() -> None:
         valid_while={"ws_id": "repo::/tmp/ws-reopen", "head_sha": "sha2222222"},
     )
     recs_by_id = {r["id"]: r for r in decisions.load()}
+    assert recs_by_id[plain_id]["valid_while"]["head_sha"] == "sha2222222"
+    assert recs_by_id[plain_id]["valid_while"]["local_head_sha"] == "sha2222222"
     assert recs_by_id[acts_id]["valid_while"]["head_sha"] == "sha1111111"
     assert recs_by_id[acts_id]["valid_while"]["local_head_sha"] == "sha1111111"
     assert "valid_while" not in recs_by_id[reopen_id]

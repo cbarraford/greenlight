@@ -3060,15 +3060,16 @@ final class Core: ObservableObject {
         let isAlways = alwaysInterruptSet.contains(pk) || (qIdx.map { questions[$0].budgetExempt == true } == true)
         let overBudget = budget && !isAlways && bannerBudget >= 0 && bannerBudgetUsed(on: budgetNow, calendar: budgetCal) >= bannerBudget
         if let why = asked ?? bannerSuppression(pk, delivery: policy, away: !bypassAway, workspaces: ws, pingHost: pingHost) {
+            let reholding = asked == nil && why == "away"
             if let id {
-                let reholding = asked == nil && why == "away"
-                if activeBannerIDs.contains(id) || (!reholding && heldBanners.contains(where: { $0.id == id })) {
+                let isHeld = heldBanners.contains(where: { $0.id == id })
+                if activeBannerIDs.contains(id) || (!reholding && isHeld) {
                     retractBanners([id])
-                } else if reholding, heldBanners.contains(where: { $0.id == id }) {
+                } else if reholding && isHeld {
                     untrackBannerIDs([id])
                 }
             }
-            if asked == nil && why == "away" {  // held for the morning (flushAwayHeld), as it would have been posted
+            if reholding {  // held for the morning (flushAwayHeld), as it would have been posted
                 holdForAway(HeldBanner(questionID: questionID, heldAt: awayClock(), title: title, body: body, subtitle: subtitle, reply: reply, id: bid,
                                        freeform: freeform, pane: pane, pingKind: pk, ts: ts, budget: budget, roundMeta: roundMeta,
                                        workspaces: ws?.isEmpty == false ? ws : nil, pingHost: pingHost, openChat: openChat))
