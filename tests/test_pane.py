@@ -262,13 +262,3 @@ def test_vanished_pane_mid_read():
                     raise AssertionError("expected non-missing tmux error to propagate")
                 except RuntimeError as exc:
                     assert "unknown flag" in str(exc)
-
-
-if __name__ == "__main__":
-    test_events_enqueue_and_drain()
-    test_list_panes_and_osc7501()
-    test_split_send_capture_and_wait()
-    test_status_and_skill_cli()
-    test_wait_for_rc_completion_and_timeout()
-    test_vanished_pane_mid_read()
-    print("ok  test_pane.py")

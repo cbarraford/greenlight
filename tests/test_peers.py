@@ -238,7 +238,7 @@ def test_not_found_errors_name_the_host(net, gl_home, monkeypatch):
         ade_basement.remove("/srv/w/far-fix")
     with pytest.raises(RuntimeError, match=r"worktree not found: no native workspace at /srv/w/far-fix: it lives on buildbox"):
         ade_basement.launch("/srv/w/far-fix", "claude", "hi")
-    monkeypatch.setattr(dash, "ades", list)
+    monkeypatch.setattr(dash.ade.get("native"), "call", lambda *a: {"worktrees": []})
     with pytest.raises(LookupError, match="no workspace at /srv/w/far-fix: it lives on buildbox"):
         dash.tree("/srv/w/far-fix")
     monkeypatch.setattr(dash, "live_agents", dict)

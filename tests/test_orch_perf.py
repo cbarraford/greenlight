@@ -231,7 +231,6 @@ def test_ade_basement_show_terminals_repos_avoid_full_fleet_scan(gl_home, tmp_pa
 
     # cleanup.busy_terminals() through the native backend sees the same terminal, without a fleet worktrees() scan
     import cleanup
-    monkeypatch.setattr(ade, "is_native", lambda: True)
     busy, shells = cleanup.busy_terminals()
     assert any(os.path.realpath(x) == os.path.realpath(str(wt)) for x in busy)
     assert shells == set()
@@ -786,7 +785,6 @@ def test_host_metrics_conflict_radar_lifestage_local_gates_harness_dwim(gl_home,
 
 
 def test_review_regressions_nested_worktree_trust_prompts_and_batch_mock(gl_home, tmp_path, monkeypatch):
-    import ade
     import ade_basement
     import cleanup
     import greenlight
@@ -798,7 +796,6 @@ def test_review_regressions_nested_worktree_trust_prompts_and_batch_mock(gl_home
     nested = parent / "nested-wt"
     _git(parent, "worktree", "add", "-q", "-b", "feat/nested", str(nested))
     now_s = int(time.time())
-    monkeypatch.setattr(ade, "is_native", lambda: True)
     monkeypatch.setattr(ade_basement, "saved", lambda: [str(parent)])
     monkeypatch.setattr(ade_basement, "panes", lambda: [
         {"handle": "%9", "session": "mc-99999999", "cwd": str(nested), "at": now_s, "cmd": "zsh", "pid": 900, "title": "zsh"},

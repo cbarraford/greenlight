@@ -1,0 +1,289 @@
+"""Brief and prompt construction for orchestrator dispatches and summary formatting.
+
+Stdlib-only: never imports top-level `scripts/*.py` modules directly. Runtime
+dependencies are passed in via parameters or a facade object.
+"""
+from __future__ import annotations
+
+import re
+import shlex
+from pathlib import Path
+from typing import Any
+
+from .context import FIX_KIND
+
+BRIEF = """/goal {goal}
+
+Workspace {name} ({project}). Follow the lifecycle in {lifecycle} end to end: carry the goal through every agent step in it{custom_hint}.
+Next step: {step}: {action}
+MR: {url}{extra}
+
+Rules for this task:
+{rules}{repo_rules}"""
+
+FULL_SEND_RULE = (
+    "- Full send is on: Greenlight's model answers routine questions and dispatches the next lifecycle step. "
+    "Don't ask about a step the lifecycle already defines (starting a verifier, running the next review round "
+    "within the lifecycle's limits, pushing a commit the gates pass, adding the step's label when its condition "
+    "holds): finish the step and end your turn. Ask only for a product, scope or goal decision, or what the "
+    "lifecycle says to ask me;"
+)
+
+LOST_STEP_QUESTION = (
+    " Full send is on: if it only asks whether or how to run a step the lifecycle already defines (starting a "
+    "verifier, the next review round within the lifecycle's limits, a push the gates pass, the step's label), "
+    "don't ask it again: do only your own brief's part and end your turn; Greenlight dispatches the next step. "
+    "Still ask it when the lifecycle says to ask me (a review round past its limit) or it's a product, scope "
+    "or goal decision."
+)
+
+NO_PUSH_LINES: tuple[tuple[str, str], ...] = (
+    (
+        "Don't push, post, resolve or retry anything until I say so.",
+        "The note above says what you may push, post or resolve; nothing else until I say so.",
+    ),
+    (
+        "When I say so: run",
+        "Skip any step below the note above rules out (it wins over this paragraph): run",
+    ),
+)
+
+
+def brief_rules(doc: dict[str, Any], full_send: bool = False) -> str:
+    """Build default brief rules from the repo's actual lifecycle stages."""
+    keys = {s["key"] for s in doc.get("stages") or []}
+    lines: list[str] = []
+    if not keys or "threads" in keys:
+        lines += [
+            "- verify each review claim with a refuting subagent before acting on it;",
+            "- fix it with a test, or reply inline with evidence, then batch all replies and resolutions in one "
+            "`audit.py gate post <file> --kind reply --execute` call (always leave a comment);",
+        ]
+    if not keys or "ci_green" in keys:
+        lines.append(
+            "- iterate with targeted tests, then run final lint/codegen/test suites concurrently before pushing to get CI green;"
+        )
+    if not keys or "ready" in keys:
+        lines.append("- keep drafts as drafts;")
+    lines += [
+        "- if only I can answer something and you can't go on without it, ask me with the AskUserQuestion tool "
+        "(agy: ask_question; 2-4 options, your recommendation first) and act on my answer; only an agent with "
+        "neither tool asks in plain text, ending its last message on the question; don't guess;",
+        *([FULL_SEND_RULE] if full_send else []),
+        "- review your own full `git diff` locally for regressions, dropped guards, or edge cases before running "
+        "`audit.py gate push --execute`;",
+        "- stay ephemeral: once your verified batch is pushed and replies are posted, stop and exit cleanly — "
+        "never sit in `sleep`/`watch`/`poll` loops waiting for CI or review bots (Greenlight dispatches a fresh "
+        "worker when new events arrive).",
+    ]
+    return "\n".join(lines)
+
+
+def lifecycle_ref(doc: dict[str, Any]) -> str:
+    """The lifecycle file a brief names, noting any base-followed sections."""
+    ref = str(doc.get("file") or "(no MR: free-form goal)")
+    if parts := doc.get("follows_base"):
+        names = [{"stages": "steps", "local_checks": "local checks"}.get(k, k) for k in parts]
+        joined = ", ".join(names[:-1]) + " and " + names[-1] if len(names) > 1 else names[0]
+        ref += f" (take its {joined} from {doc['base']['file']} instead: my copy follows that base there)"
+    return ref
+
+
+def custom_hint(doc: dict[str, Any], *, builtin_steps: Any) -> str:
+    """List custom agent-owned lifecycle stages for the brief header."""
+    custom = [
+        s["key"]
+        for s in doc.get("stages") or []
+        if s["key"] not in builtin_steps and s.get("done") != "signoff" and (s.get("owner") or "agent") == "agent"
+    ]
+    if not custom:
+        return ""
+    return ", including " + ", ".join(f"`{k}`" for k in custom)
+
+
+def pin_push(text: str, generation: str) -> str:
+    """Pin `gate push --execute` calls in a brief to a specific full-send generation."""
+    if not generation:
+        return text
+    return text.replace(
+        "gate push --execute",
+        "gate push --execute --full-send-generation " + shlex.quote(generation),
+    )
+
+
+def repeat_conflict_prompt(
+    text: str,
+    *,
+    generation: str,
+    target: str,
+    sha: str,
+    fullsend_script: Path,
+) -> str:
+    """Rewrite a conflict-fix prompt for recurring conflicts using `fullsend.py integrate`."""
+    command = (
+        f"python3 {shlex.quote(str(fullsend_script))} integrate "
+        f"--full-send-generation {shlex.quote(generation)} --head {shlex.quote(sha)}"
+    )
+    text = text.replace("OK to git push --force-with-lease", "Use the audited push gate")
+    text = text.replace(
+        f"Rebase onto origin/{target}. Merge instead if this repo's rules say so.",
+        f"Run `{command}`.",
+    )
+    text = text.replace("gate push --execute --force-with-lease", "gate push --execute")
+    return (
+        text
+        + f"\nConflicts recurred. For the integration step use only `{command}` once after fetching. "
+        "It merges the target when allowed, otherwise uses the managed rebase or stops. Respect stricter repository rules. "
+        "On a merge conflict preserve both histories, resolve and commit the merge normally. Push it without force flags. "
+        "Only for a managed rebase use fullsend.py rebase --continue, then add --force-with-lease --recorded-rebase "
+        "to the push gate. Stop on a policy, audit or lease failure. Never discard local work or skip commits."
+    )
+
+
+def tryout_prebake_context(r: dict[str, Any]) -> str:
+    """Pre-baked deterministic tryout evidence attached to a fresh verifier's brief."""
+    pre = r.get("_tryout_prebake")
+    if not isinstance(pre, dict):
+        return ""
+    sha = str(pre.get("sha") or (r.get("mr") or {}).get("sha") or "")[:12]
+    lines = [f"Pre-baked try-out evidence (already executed for {sha or 'HEAD'}):"]
+    if pre.get("bundle_path"):
+        lines.append(f"- Bundle: {pre['bundle_path']}")
+    lines.append(f"- Tier: {pre.get('tier') or 'auto'}, runner: {pre.get('runner') or 'local'}")
+    gates = [g for g in (pre.get("gates") or ()) if isinstance(g, dict)]
+    if gates:
+        tags = []
+        for g in gates:
+            how = "reused CI" if g.get("reused_ci") else ("cached" if g.get("cached") else f"{g.get('secs', 0)}s")
+            tags.append(f"{g.get('name')} ({'pass' if g.get('ok') else 'FAIL'}, {how})")
+        lines.append(f"- Hard gates: {', '.join(tags)}")
+    shots = [str(s) for s in (pre.get("screenshots") or ()) if s]
+    if shots:
+        lines.append(f"- Screenshots: {', '.join(shots[:10])}")
+    unp = [str(u) for u in (pre.get("unproven") or ()) if u]
+    if unp:
+        lines.append(f"- Unproven gaps: {'; '.join(unp[:6])}")
+    bp = pre.get("bundle_path") or "<bundle.json>"
+    lines.append(
+        "Skip re-running hard gates that already passed above; jump straight to driving the real user surface, "
+        f"inspecting screenshots/edges, and recording the graded verdict with `--grade-file {bp}`."
+    )
+    return "\n".join(lines)
+
+
+def verify_fix_extra(verify: dict[str, Any], *, push_rule: str = "") -> str:
+    """Format verification defects, grade details, and builder fix instructions."""
+    if verify.get("phase") != "fix":
+        return ""
+    extra = ""
+    raw_g = verify.get("grade")
+    g = raw_g if isinstance(raw_g, dict) else {}
+    if isinstance(g.get("average"), int | float):
+        extra += f"\nVerification grade: {g['average']:.2f}/5 ({g.get('reason') or 'below bar'})"
+    for fg in (g.get("failed_gates") or [])[:10]:
+        extra += f"\nFailed hard gate: {fg}"
+    for bf in (g.get("below_floor") or [])[:5]:
+        if isinstance(bf, dict) and bf.get("dim"):
+            note = ((verify.get("scores") or {}).get(bf["dim"]) or {}).get("note") or ""
+            extra += f"\nRubric dimension below floor: {bf['dim']}={bf.get('score')}/5" + (f" ({note})" if note else "")
+    extra += "".join(f"\nVerification defect: {d}" for d in (verify.get("defects") or [])[:10])
+    extra += "".join(f"\nCould not prove: {u}" for u in (verify.get("unproven") or [])[:10])
+    if verify.get("evidence"):
+        extra += f"\nVerification evidence: {verify['evidence']}"
+    if verify.get("push"):
+        extra += (
+            f"\nPush those commits as they are; change no code.{push_rule} The gate refuses untracked files: "
+            "move scratch files out of the worktree; if one looks like part of the change, leave it, stop and "
+            "report it. Then stop: a fresh verifier checks the new head. Don't record a verdict yourself."
+        )
+    else:
+        extra += "\nPush a fix as a new commit; a fresh verifier checks it. Don't record a verdict yourself."
+    return extra
+
+
+def publish_brief(
+    r: dict[str, Any],
+    *,
+    head_sha: str,
+    generation: str,
+    audit_script: Path,
+    lost_question: str = "",
+) -> str:
+    """Build the focused full-send publish brief for an unchanged local commit."""
+    flags = " --force-with-lease --recorded-rebase" if r.get("_publish_rebase") else ""
+    flags += " --full-send-generation " + shlex.quote(generation)
+    return (
+        f"/goal Full send authorizes publishing only {head_sha} without asking for push approval. "
+        f"Confirm a clean checkout, unchanged PR head {r['mr']['sha']} and no hold. Never amend or rebase. "
+        "Run all repository checks and required independent reviews. Verify findings and fix confirmed "
+        "in-scope defects with regression tests. After any repair, repeat checks and reviews, commit normally "
+        "and stop for a fresh audited push turn on the new head. Stop on other changes or unresolved failures. "
+        "For the unchanged clean head, refresh the workspace scan. "
+        f"Use only `python3 {shlex.quote(str(audit_script))} gate push --execute{flags}`. "
+        "Report any refusal and stop. Do not merge." + lost_question
+    )
+
+
+def apply_fullsend_push_note(text: str, *, fullsend_script: Path) -> str:
+    """Append full-send push authorization and rewrite force-with-lease flags."""
+    text += (
+        "\nFull send authorizes audited pushes to this PR without asking for push approval. "
+        f"If rebasing, use the installed `python3 {shlex.quote(str(fullsend_script))} rebase` "
+        "and the same command with --continue after resolving each conflict. Never skip commits. "
+        "Use --force-with-lease --recorded-rebase together only after a rebase recorded by Greenlight or Git. "
+        "For a normal push omit both. Stop if the audit or lease check fails."
+    )
+    return re.sub(r"gate push --execute --force-with-lease(?! --recorded-rebase)", r"\g<0> --recorded-rebase", text)
+
+
+def format_show(out: dict[str, Any], *, state_dir: Path, owners: list[str]) -> str:
+    """Format the human-readable CLI summary of a tick/plan output dict."""
+    owner_items = sorted(
+        (out.get("owners") or {}).items(),
+        key=lambda kv: owners.index(kv[0]) if kv[0] in owners else 99,
+    )
+    lines = [
+        f"report: file://{state_dir / 'report.html'}",
+        "owners: " + ", ".join(f"{k} {v}" for k, v in owner_items),
+    ]
+    if out.get("error"):
+        lines.append(f"ERROR: {out['error']}")
+    if out.get("skipped"):
+        lines.append(f"skipped: {out['skipped']}")
+    ph = out.get("phases", {})
+    lines.extend(
+        f"{k} failed: {ph[k]['out'][-200:]}"
+        for k in ("adopt", "intake", "scan", "intake_sync", "cleanup")
+        if k in ph and not ph[k]["ok"]
+    )
+    created = [ln for ln in (ph.get("adopt", {}).get("out") or "").splitlines() if ln.startswith("- ✓")]
+    lines += [f"adopted {ln[4:]}" for ln in created]
+    lines += [f"intake created {ln[4:]}" for ln in (ph.get("intake", {}).get("out") or "").splitlines() if ln.startswith("- ✓")]
+    lines += ph.get("fs_bases", {}).get("joined", [])
+    lines += ph.get("watchdog", {}).get("done", [])
+    lines += ph.get("act", {}).get("done", [])
+    lines += ph.get("tasks", {}).get("done", [])
+    lines += [f"deleted {ln[4:]}" for ln in (ph.get("cleanup", {}).get("out") or "").splitlines() if ln.startswith("- ✓")]
+    moved = ph.get("cards", {}).get("moved", [])
+    new = [m for m in moved if ": (new) → " in m]
+    lines += [f"moved {m}" for m in moved if m not in new][:20] + [f"{len(new)} new state card(s)"] * bool(new)
+    return "\n".join(lines)
+
+
+__all__ = [
+    "BRIEF",
+    "FIX_KIND",
+    "FULL_SEND_RULE",
+    "LOST_STEP_QUESTION",
+    "NO_PUSH_LINES",
+    "apply_fullsend_push_note",
+    "brief_rules",
+    "custom_hint",
+    "format_show",
+    "lifecycle_ref",
+    "pin_push",
+    "publish_brief",
+    "repeat_conflict_prompt",
+    "tryout_prebake_context",
+    "verify_fix_extra",
+]

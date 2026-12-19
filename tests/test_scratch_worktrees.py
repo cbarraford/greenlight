@@ -119,7 +119,7 @@ with mock.patch.object(dash, "host_metrics_now", return_value=None), mock.patch.
     snap = dash.snapshot(live=live)
 names = {p["name"] for p in snap["pucks"]} | {t["name"] for t in snap["trees"]}
 assert {"wt-4748", "wt-5000", "wt-5001", "feat-x", "repo"} <= names and not names & {"wt-4265", "land-L1"}, names
-with mock.patch.object(dash.ade.get("native"), "call", return_value={"worktrees": LIVE}), mock.patch.object(dash, "ADES", None), \
+with mock.patch.object(dash.ade.get("native"), "call", return_value={"worktrees": LIVE}), \
         mock.patch.object(dash, "mark_external"):
     basement = {t["name"] for t in dash.trees([])}
 assert {"wt-4748", "wt-5000", "wt-5001", "feat-x", "repo"} <= basement and not basement & {"wt-4265", "land-L1"}, basement

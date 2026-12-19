@@ -42,8 +42,8 @@ extension App {
         if DashboardCommand.activeCommands.contains(rawCmd) { greenlight.active() }
         guard let command = DashboardCommand.decode(b) else { return }
 
-        let l = l1(from)  // a second Greenlight Center window: its own projects and chat
-        let chief = l?.c ?? greenlight  // this window's Chief hears what its buttons did (Core.acted)
+        let target = center(for: from)  // primary Center (or its detached views) or secondary L1 window
+        let chief = target.core  // this window's Chief hears what its buttons did (Core.acted)
         let winHost = chief.chatHost
         let badNameErr = "Unsupported characters in workspace name."
         let resolvePageHost: (String?) -> String? = { raw in
@@ -52,7 +52,7 @@ extension App {
 
         switch command {
         case .ready:
-            if let l { l.sync.reset(); l.c.attached = [] }
+            if !target.isPrimary { target.sync.reset(); target.core.attached = [] }
             painted(from)
             from.dashboardJS.mode(modeJSON(for: from))
             if let st = dashStateFor(web: from) {
@@ -84,21 +84,21 @@ extension App {
 
         case .unpick(let gone):  // a click on a lit hex clears them in every window (on its chat's)
             if let gone {  // a refresh dropped these: every window already let go of them, so just forget them, or a reload lights them again
-                if let l { l.picked.removeAll(where: gone.contains) } else { picked.removeAll(where: gone.contains) }
-            } else if let l {
-                l.c.light([], false)
+                target.removePicked(gone)
+            } else if !target.isPrimary {
+                target.core.light([], false)
             } else {
                 pick([])
             }
 
         case .project(let only):  // L1's Open projects (or Clear filters: null)
-            setPick(only, in: l)  // this window's alone (nil: the main one's, never its Basement's)
+            setPick(only, in: target)  // this window's alone (never its Basement's)
 
         case .window(let only):  // L1's Open projects, New window: another Greenlight Center, with its own Chief
             newL1(only, from: from.window)
 
         case .pickNew:
-            l1Pick(here: false, in: l, on: from)  // ⌘⇧N on L1 (a detached view: there)
+            l1Pick(here: false, in: target, on: from)  // ⌘⇧N on L1 (a detached view: there)
 
         case .editProjects:
             greenlight.settingsTab = "Projects"; appSettings()  // L1's Edit projects…: Settings › Projects
@@ -111,7 +111,7 @@ extension App {
             // A workspace's Basement button: down to B1, on that worktree.
             var resume = resumeOf(rawResume)
             resume["_runHost"] = snapHostByPath[path]  // native snapshot route, never the cached startup fallback
-            toWorkspace(path, resume: resume, from: l?.w ?? (from === fluid ? window : nil))
+            toWorkspace(path, resume: resume, from: !target.isPrimary ? target.window : (from === fluid ? window : nil))
 
         case .connectSession(let path, let rawResume):
             // Agents view Connect button: a new Terminal window in the workspace with the session-resume command typed and submitted.
@@ -121,7 +121,7 @@ extension App {
                 if let bin = r["bin"] { clean["bin"] = bin }
                 if let home = r["home"] { clean["home"] = home }
                 clean["_runHost"] = snapHostByPath[path]
-                openSessionWindow(path: path, resume: clean, only: l.map(\.only) ?? mainOnly, from: from.window)
+                openSessionWindow(path: path, resume: clean, only: target.only, from: from.window)
             }
 
         case .settings:
@@ -132,7 +132,7 @@ extension App {
 
         case .inbox:
             greenlight.settingsOpen = false
-            if l != nil { show(); greenlight.inboxOpen = true } else { greenlight.inboxOpen.toggle() }  // one inbox, the main window's
+            if !target.isPrimary { show(); greenlight.inboxOpen = true } else { greenlight.inboxOpen.toggle() }  // one inbox, the main window's
 
         case .pingOpen(let qid, let rawVia):
             let via = rawVia.flatMap { Core.pingOpenViaTokens.contains($0) ? $0 : nil } ?? "queue"
@@ -144,12 +144,12 @@ extension App {
 
         case .answerPing(let id, let text, let dismiss):
             // An answer from a lifted workspace's page or Decision Queue: answers that window's chat question or greenlight's outbox ping.
-            if let l, let q = l.c.openQuestions.first(where: { $0.id.uuidString == id }) {
-                l.c.recordPingOpen(q, via: "board")
-                dismiss ? l.c.answer(q, "(dismissed)", send: false) : l.c.answer(q, text)
+            if !target.isPrimary, let q = target.core.openQuestions.first(where: { $0.id.uuidString == id }) {
+                target.core.recordPingOpen(q, via: "board")
+                dismiss ? target.core.answer(q, "(dismissed)", send: false) : target.core.answer(q, text)
             } else if let q = greenlight.openQuestions.first(where: { $0.id.uuidString == id }) {
                 greenlight.recordPingOpen(q, via: "board")
-                dismiss ? greenlight.answer(q, "(dismissed)", send: false) : greenlight.answer(q, text, replyTo: l?.c)
+                dismiss ? greenlight.answer(q, "(dismissed)", send: false) : greenlight.answer(q, text, replyTo: target.isPrimary ? nil : target.core)
             } else {  // closed or answered elsewhere first: the queue hears it now, not after its give-up timer (not counted as answered)
                 let stale: [String: Any] = ["id": id, "ws": [String](), "state": "stale", "why": "already closed"]
                 webs.forEach { $0.dashboardJS.answerState(stale) }
@@ -157,7 +157,7 @@ extension App {
             invalidateScopedSurfaces(); tick()  // re-push even when it was already answered elsewhere, so the page drops its "Sending…"
 
         case .toggleChat:
-            toggleChat(in: l)  // the window's own chat
+            toggleChat(in: target)  // the window's own chat
 
         case .queue:
             lastQueue = Date(); greenlight.inboxOpen = false  // the page opened its own queue on ⌘⇧U or the bell: close the native inbox and dedupe the menu key
@@ -221,14 +221,13 @@ extension App {
                 from.dashboardJS.transcript(err)
                 return
             }
-            var out = ""
             let h = workspaceHost(name: name, fallback: winHost)
             let slotKey = "\(ObjectIdentifier(from).hashValue):transcript:\(before.isEmpty ? "new" : "older:\(name):\(before)")"
             let token = beginCancelableRPC(slotKey)
-            let proc = ssh("\(pyCmd(on: h))/dash.py transcript \(shellQuote(name))\(before.isEmpty ? "" : " --before \(shellQuote(before))")", on: h, onLine: { out += $0 }, onExit: { [weak self, weak from] code in
+            let proc = defaultExecutor.run("\(pyCmd(on: h))/dash.py transcript \(shellQuote(name))\(before.isEmpty ? "" : " --before \(shellQuote(before))")", on: h, onFinish: { [weak self, weak from] result in
                 guard let self, self.isCurrentRPC(slotKey, token: token) else { return }
                 self.finishCancelableRPC(slotKey, token: token)
-                let js = safeJSONPayload(out, fallback: ["name": name, "before": before.isEmpty ? NSNull() : before, "error": noAnswer(h, code)])
+                let js = safeJSONPayload(result.stdout, fallback: ["name": name, "before": before.isEmpty ? NSNull() : before, "error": noAnswer(host: h, result: result)])
                 from?.dashboardJS.transcript(js)
             })
             trackCancelableRPC(slotKey, token: token, proc: proc)
@@ -239,10 +238,9 @@ extension App {
                 from.dashboardJS.logextras(["name": name, "error": badNameErr])
                 return
             }
-            var out = ""
             let h = workspaceHost(name: name, fallback: winHost)
-            ssh("\(pyCmd(on: h))/dash.py logextras \(shellQuote(name)) --req \(req)", on: h, stdin: text, onLine: { out += $0 }, onExit: { code in
-                let js = safeJSONPayload(out, fallback: ["name": name, "req": req, "error": noAnswer(h, code)])
+            defaultExecutor.run("\(pyCmd(on: h))/dash.py logextras \(shellQuote(name)) --req \(req)", on: h, stdin: text, onFinish: { result in
+                let js = safeJSONPayload(result.stdout, fallback: ["name": name, "req": req, "error": noAnswer(host: h, result: result)])
                 from.dashboardJS.logextras(js)
             })
 
@@ -252,22 +250,20 @@ extension App {
                 from.dashboardJS.logshared(["name": name, "error": badNameErr])
                 return
             }
-            var out = ""
             let h = workspaceHost(name: name, fallback: winHost)
-            ssh("\(pyCmd(on: h))/dash.py logshare \(shellQuote(name)) --req \(req)", on: h, stdin: text, onLine: { out += $0 }, onExit: { code in
-                let js = safeJSONPayload(out, fallback: ["name": name, "req": req, "error": noAnswer(h, code)])
+            defaultExecutor.run("\(pyCmd(on: h))/dash.py logshare \(shellQuote(name)) --req \(req)", on: h, stdin: text, onFinish: { result in
+                let js = safeJSONPayload(result.stdout, fallback: ["name": name, "req": req, "error": noAnswer(host: h, result: result)])
                 from.dashboardJS.logshared(js)
             })
 
         case .stats(let window):
             // The Stats sheet: diag.py bench over 7 or 30 days on the window's host, repo names resolved there (dash.py stats).
-            var out = ""
             let slotKey = "\(ObjectIdentifier(from).hashValue):stats"
             let token = beginCancelableRPC(slotKey)
-            let proc = ssh("\(pyCmd(on: winHost))/dash.py stats --since \(window)", on: winHost, onLine: { out += $0 }, onExit: { [weak self, weak from] code in
+            let proc = defaultExecutor.run("\(pyCmd(on: winHost))/dash.py stats --since \(window)", on: winHost, onFinish: { [weak self, weak from] result in
                 guard let self, self.isCurrentRPC(slotKey, token: token) else { return }
                 self.finishCancelableRPC(slotKey, token: token)
-                let js = safeJSONPayload(out, fallback: ["window": window, "error": noAnswer(winHost, code)])
+                let js = safeJSONPayload(result.stdout, fallback: ["window": window, "error": noAnswer(host: winHost, result: result)])
                 from?.dashboardJS.stats(js)
             })
             trackCancelableRPC(slotKey, token: token, proc: proc)
@@ -299,11 +295,11 @@ extension App {
             let h = workspaceHost(name: name, fallback: winHost), pyH = pyCmd(on: h)
             let designFbs = fallbackCLIArgs(greenlight.activeDesignFallbacks, explicit: greenlight.designFallbacks != nil)
             let remote = "\(pyH)/dash.py ask \(shellQuote(name))\(suggest ? " --suggest" : "")\(write ? " --write" : "") --model \(shellQuote(greenlight.designModel)) --effort \(shellQuote(greenlight.designEffort))\(designFbs)"
-            var out = ""
-            ssh(remote, on: h, stdin: text, onLine: { out += $0 }, onExit: { code in
-                let fb: [String: Any] = ["name": name, "error": noAnswer(h, code)]
+            defaultExecutor.run(remote, on: h, stdin: text, onFinish: { result in
+                let out = result.stdout
+                let fb: [String: Any] = ["name": name, "error": noAnswer(host: h, result: result)]
                 if write {
-                    var r = (out.hasPrefix("{") ? (try? JSONSerialization.jsonObject(with: Data(out.utf8))) as? [String: Any] : nil) ?? fb
+                    var r = (out.hasPrefix("{") ? result.jsonObject() : nil) ?? fb
                     r["seq"] = seq
                     from.dashboardJS.fsWrote(r)
                     return
@@ -318,12 +314,11 @@ extension App {
             }
             let h = workspaceHost(name: name, fallback: winHost), pyH = pyCmd(on: h)
             let remote = "\(pyH)/dash.py answer \(shellQuote(name))\(chat ? " --chat" : "")\(pick ? " --pick" : "")\(batch ? " --batch" : "")"
-            var out = ""
             greenlight.log(.greenlight, name, .action, "\(chat ? "chatting with" : "answering") its agent: \(batch ? "\(text.count) characters of answers" : text)")
-            ssh(remote, on: h, stdin: text, onLine: { out += $0 }, onExit: { code in
-                chief.acted(name, "answer its agent", code, out)
-                let fb: [String: Any] = ["name": name, "error": noAnswer(h, code)]
-                from.dashboardJS.answered(safeJSONPayload(out, fallback: fb))
+            defaultExecutor.run(remote, on: h, stdin: text, onFinish: { result in
+                chief.acted(name, "answer its agent", result.exitCode, result.stdout)
+                let fb: [String: Any] = ["name": name, "error": noAnswer(host: h, result: result)]
+                from.dashboardJS.answered(safeJSONPayload(result.stdout, fallback: fb))
             })
 
         case .park(let name, let on):
@@ -331,23 +326,21 @@ extension App {
                 from.dashboardJS.parked(["name": name, "error": badNameErr])
                 return
             }
-            var out = ""
             let h = workspaceHost(name: name, fallback: winHost)
             greenlight.log(.greenlight, name, .action, on ? "parking" : "unparking")
-            ssh("\(pyCmd(on: h))/dash.py park \(shellQuote(name)) \(on ? "on" : "off")", on: h, onLine: { out += $0 }, onExit: { code in
-                chief.acted(name, on ? "park" : "unpark", code, out)
-                let js = safeJSONPayload(out, fallback: ["name": name, "error": noAnswer(h, code)])
+            defaultExecutor.run("\(pyCmd(on: h))/dash.py park \(shellQuote(name)) \(on ? "on" : "off")", on: h, onFinish: { result in
+                chief.acted(name, on ? "park" : "unpark", result.exitCode, result.stdout)
+                let js = safeJSONPayload(result.stdout, fallback: ["name": name, "error": noAnswer(host: h, result: result)])
                 from.dashboardJS.parked(js)
             })
 
         case .goal(let path, let goal):
             // g on Center's focused workspace: its goal, through dash.py tree goal (as the Basement sidebar's Edit goal), answered with mc.goaled
-            var out = ""
             let h = workspaceHost(path: path, fallback: winHost), who = chief.wsName(path: path)
             chief.log(.greenlight, who, .action, "setting the goal")
-            ssh("\(pyCmd(on: h))/dash.py tree goal \(shellQuote(path))", on: h, stdin: goal, onLine: { out += $0 }, onExit: { [weak self] code in
-                chief.acted(who, actedVerb["goal"] ?? "set the goal", code, out)
-                var o = (try? JSONSerialization.jsonObject(with: Data(out.utf8))) as? [String: Any] ?? ["error": noAnswer(h, code)]
+            defaultExecutor.run("\(pyCmd(on: h))/dash.py tree goal \(shellQuote(path))", on: h, stdin: goal, onFinish: { [weak self] result in
+                chief.acted(who, actedVerb["goal"] ?? "set the goal", result.exitCode, result.stdout)
+                var o = result.jsonObject() ?? ["error": noAnswer(host: h, result: result)]
                 o["path"] = path
                 from.dashboardJS.goaled(o)
                 self?.wantTrees(.action, only: treesSide(of: h))
@@ -359,13 +352,11 @@ extension App {
                 from.dashboardJS.steward(["name": name, "error": badNameErr])
                 return
             }
-            var out = ""
             let h = workspaceHost(name: name, fallback: winHost)
             greenlight.log(.greenlight, name, .action, "steward \(op)")
-            ssh("\(pyCmd(on: h))/dash.py steward \(op) \(shellQuote(name))", on: h, onLine: { out += $0 }, onExit: { [weak self] code in
-                chief.acted(name, "steward \(op)", code, out)
-                let obj = (out.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] })
-                    ?? ["op": op, "name": name, "error": noAnswer(h, code)]
+            defaultExecutor.run("\(pyCmd(on: h))/dash.py steward \(op) \(shellQuote(name))", on: h, onFinish: { [weak self] result in
+                chief.acted(name, "steward \(op)", result.exitCode, result.stdout)
+                let obj = result.jsonObject() ?? ["op": op, "name": name, "error": noAnswer(host: h, result: result)]
                 for w in self?.webs ?? [] where self?.readyDash.contains(ObjectIdentifier(w)) == true {
                     w.dashboardJS.steward(obj)
                 }
@@ -394,14 +385,12 @@ extension App {
                     from.dashboardJS.fullsend(["ok": false, "name": name, "error": badNameErr])
                     return
                 }
-                var out = ""
                 // a twin's own host when the page names one (both hosts have the workspace), else where the name lives
                 let h = resolvePageHost(rawHost) ?? workspaceHost(name: name, fallback: winHost)
                 greenlight.log(.greenlight, name, .action, "full send \(op)")
-                ssh("\(pyCmd(on: h))/dash.py fullsend \(op) \(shellQuote(name))", on: h, onLine: { out += $0 }, onExit: { [weak self] code in
-                    chief.acted(name, "full send \(op)", code, out)
-                    var obj = (out.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] })
-                        ?? ["ok": false, "op": op, "name": name, "error": noAnswer(h, code)]
+                defaultExecutor.run("\(pyCmd(on: h))/dash.py fullsend \(op) \(shellQuote(name))", on: h, onFinish: { [weak self] result in
+                    chief.acted(name, "full send \(op)", result.exitCode, result.stdout)
+                    var obj = result.jsonObject() ?? ["ok": false, "op": op, "name": name, "error": noAnswer(host: h, result: result)]
                     obj["host"] = h  // which twin changed
                     guard (obj["ok"] as? Bool) == true, obj["error"] == nil else {
                         from.dashboardJS.fullsend(obj)
@@ -428,34 +417,31 @@ extension App {
             case .signoff: op = "signoff"
             default: op = "merge"
             }
-            var out = ""
             let who = greenlight.wsName(path: path)
             let h = workspaceHost(path: path, fallback: winHost)
             greenlight.log(.greenlight, who, .action, ["merge": "merging", "ready": "marking ready", "signoff": "signing off"][op] ?? op)
-            ssh("\(pyCmd(on: h))/dash.py tree \(op) \(shellQuote(path))", on: h, onLine: { out += $0 }, onExit: { code in
-                chief.acted(who, actedVerb[op] ?? op, code, out)
-                let js = safeJSONPayload(out, fallback: ["op": op, "path": path, "error": noAnswer(h, code)])
+            defaultExecutor.run("\(pyCmd(on: h))/dash.py tree \(op) \(shellQuote(path))", on: h, onFinish: { result in
+                chief.acted(who, actedVerb[op] ?? op, result.exitCode, result.stdout)
+                let js = safeJSONPayload(result.stdout, fallback: ["op": op, "path": path, "error": noAnswer(host: h, result: result)])
                 from.dashboardJS.merged(js)
             })
 
         case .tree(let op, let path, let text, let force, let req, let rawHost, let comparisonRaw):
             // The workspace page's Diff, Edit goal, Hold and Delete: dash.py tree diff|goal|hold|info|rm|feedback <path>, answered with mc.tree
-            var out = ""
             let who = greenlight.wsName(path: path), h = resolvePageHost(rawHost) ?? workspaceHost(path: path, fallback: winHost)
             let comparison = op == "feedback" ? " " + shellQuote(comparisonRaw) : ""
             let isReadOnly = op == "info" || op == "diff"
             if !isReadOnly { greenlight.log(.greenlight, who, .action, actedVerb[op] ?? op) }
             let slotKey = isReadOnly ? "\(ObjectIdentifier(from).hashValue):tree:\(op):\(path)" : nil
             let token = slotKey.map { beginCancelableRPC($0) }
-            let proc = ssh("\(pyCmd(on: h))/dash.py tree \(op) \(shellQuote(path))\(comparison)\(force ? " --force" : "")", on: h, stdin: text,
-                onLine: { out += $0 }, onExit: { [weak self, weak from] code in
+            let proc = defaultExecutor.run("\(pyCmd(on: h))/dash.py tree \(op) \(shellQuote(path))\(comparison)\(force ? " --force" : "")", on: h, stdin: text,
+                onFinish: { [weak self, weak from] result in
                 if let slotKey, let token {
                     guard let self, self.isCurrentRPC(slotKey, token: token) else { return }
                     self.finishCancelableRPC(slotKey, token: token)
                 }
-                if !isReadOnly { chief.acted(who, actedVerb[op] ?? op, code, out); self?.wantTrees(.action, only: treesSide(of: h)) }
-                var obj = (out.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] })
-                    ?? ["op": op, "path": path, "error": noAnswer(h, code)]
+                if !isReadOnly { chief.acted(who, actedVerb[op] ?? op, result.exitCode, result.stdout); self?.wantTrees(.action, only: treesSide(of: h)) }
+                var obj = result.jsonObject() ?? ["op": op, "path": path, "error": noAnswer(host: h, result: result)]
                 if let req { obj["req"] = req }
                 from?.dashboardJS.tree(obj)
             })
@@ -474,7 +460,7 @@ extension App {
             greenlight.settingsTab = "Repositories"; greenlight.settingsRepo = repo + kind; appSettings()
 
         case .askChief(let text, let shown):
-            if l == nil { setChat(hidden: false) }
+            if target.isPrimary { setChat(hidden: false) }
             chief.send(text, shown: shown)
 
         case .resetAttempts(let path):
@@ -489,13 +475,12 @@ extension App {
                 return
             }
             let kindArg = kind.map { " --kind \($0)" } ?? ""
-            var out = ""
             let h = workspaceHost(name: name, fallback: winHost)
             let flags = saved ? " --saved" : ""
             greenlight.log(.greenlight, name, .action, saved ? "starting a saved fix" : "starting an agent: \(prompt)")
-            ssh("\(pyCmd(on: h))/dash.py run \(shellQuote(name))\(kindArg)\(flags)", on: h, stdin: saved ? "" : prompt, onLine: { out += $0 }, onExit: { code in
-                chief.acted(name, "start an agent", code, out)
-                let js = safeJSONPayload(out, fallback: ["name": name, "error": noAnswer(h, code)])
+            defaultExecutor.run("\(pyCmd(on: h))/dash.py run \(shellQuote(name))\(kindArg)\(flags)", on: h, stdin: saved ? "" : prompt, onFinish: { result in
+                chief.acted(name, "start an agent", result.exitCode, result.stdout)
+                let js = safeJSONPayload(result.stdout, fallback: ["name": name, "error": noAnswer(host: h, result: result)])
                 from.dashboardJS.ran(js)
             })
         }
@@ -516,7 +501,7 @@ extension App {
         if w === standbyTermWeb { discardStandbyTermWeb() }
     }
 
-    func webView(_ w: WKWebView, didFail _: WKWebView, withError _: Error) {
+    func webView(_ w: WKWebView, didFail _: WKNavigation!, withError _: Error) {
         if w === standbyTermWeb { discardStandbyTermWeb() }
     }
 
@@ -557,8 +542,8 @@ extension App {
         apply(&serverSnapObj)
         apply(&localSnapObj)
         apply(&dashSnapObj)
-        serverStreamState.patchFullSend(patch)
-        localStreamState.patchFullSend(patch)
+        dashStream.serverStreamState.patchFullSend(patch)
+        dashStream.localStreamState.patchFullSend(patch)
         dashSnapJSON = nil
     }
 
@@ -575,13 +560,11 @@ extension App {
     private func runFullSendConfSave(_ item: FullSendConfSave) {
         let h = host
         let remote = !isLocalHost(h)
-        var out = ""
         greenlight.log(.greenlight, "Full send", .action, "confidence \(item.valStr)")
         let args = " --min-confidence \(shellQuote(item.valStr))"
-        ssh("\(pyCmd(on: h))/dash.py fullsend config\(args)", on: h, onLine: { out += $0 }, onExit: { [weak self] code in
+        defaultExecutor.run("\(pyCmd(on: h))/dash.py fullsend config\(args)", on: h, onFinish: { [weak self] result in
             guard let self else { return }
-            let parsed = (out.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] })
-                ?? ["ok": false, "error": noAnswer(h, code)]
+            let parsed = result.jsonObject() ?? ["ok": false, "error": noAnswer(host: h, result: result)]
             let ok = (parsed["ok"] as? Bool) == true && parsed["error"] == nil
             let res = self.fsConfQueue.finish(gen: item.gen, valStr: item.valStr, ok: ok, parsed: parsed, mirrorLocal: remote)
             let from = self.fsConfWebs[item.originID]

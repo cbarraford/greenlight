@@ -925,6 +925,37 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
           && Diag.verb("python3 /x/scripts/dash.py trees") == "dash.trees"
           && Diag.verb("python3 /x/scripts/chat.py send info") == "chat.send")
     do {
+        Diag.event("privacy_check", [
+            "cmd": "palette",
+            "secret_key": "leaked",
+            "reason": "aaaaaaaaaaaaaaaaaaaaaaaaa",  // 25 alnum chars: LONG token rejected
+            "op": "ok\n",  // trailing newline must fail \A...\z token validation
+            "ws_h": "0123456789",
+            "bad_h": "not-a-hash",
+            "nl_h": "0123456789\n",  // trailing newline must fail \A...\z hash validation
+            "step": "mr_open",
+            "count": 3,
+        ])
+        Diag.q.sync {}
+        let raw = (try? String(contentsOf: Diag.url, encoding: .utf8)) ?? ""
+        let last = raw.split(separator: "\n").compactMap {
+            try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any]
+        }.last { $0["kind"] as? String == "privacy_check" }
+        check("diag: event enforces TelemetryGen KEYS allowlist, 25-char LONG rejection, _h hash format, and newline rejection",
+              TelemetryGen.isValidToken("palette") && !TelemetryGen.isValidToken("palette\n")
+              && TelemetryGen.isValidHash("0123456789") && !TelemetryGen.isValidHash("0123456789\n")
+              && last?["cmd"] as? String == "palette"
+              && last?["secret_key"] == nil
+              && last?["reason"] == nil
+              && last?["op"] == nil
+              && last?["ws_h"] as? String == "0123456789"
+              && last?["bad_h"] == nil
+              && last?["nl_h"] == nil
+              && last?["step"] as? String == "mr_open"
+              && (last?["count"] as? Int) == 3
+              && (last?["dropped"] as? Int) == 5)
+    }
+    do {
         let slept = Diag.hangTiming(awakeNs: 3_040_000_000, wallNs: 1_803_000_000_000)
         let awake = Diag.hangTiming(awakeNs: 2_500_000_000, wallNs: 2_900_000_000)
         let skew = Diag.hangTiming(awakeNs: 2_500_000_000, wallNs: 2_400_000_000)  // clocks read a hair apart

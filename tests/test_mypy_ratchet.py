@@ -1,7 +1,6 @@
-"""Tests for scripts/mypy_ratchet.py: the whole-tree mypy error-count ratchet."""
+"""Tests for scripts/mypy_ratchet.py: whole-tree strict zero-error mypy check."""
 import contextlib
 import io
-import json
 import sys
 import tempfile
 from pathlib import Path
@@ -15,6 +14,7 @@ import check_diff_quality
 import mypy_ratchet
 
 BAD = 'def f() -> int:\n    return "x"\n\n\ndef g() -> str:\n    return 1\n'  # two errors
+GOOD = "def f() -> int:\n    return 1\n"
 
 
 def run(root, *args):
@@ -24,46 +24,35 @@ def run(root, *args):
     return rc, out.getvalue(), err.getvalue()
 
 
-def test_compare_rise_fails_and_fall_passes():
-    rows = {"scripts/a.py": ["scripts/a.py:1: error: x  [misc]", "scripts/a.py:2: error: y  [misc]"],
-            "scripts/new.py": ["scripts/new.py:3: error: z  [misc]"]}
-    errs, fell = mypy_ratchet.compare(rows, {"scripts/a.py": 1, "scripts/b.py": 4})
-    assert errs[0].startswith("scripts/a.py: 2 mypy errors (baseline 1); fix the new ones")
-    assert "  scripts/a.py:2: error: y  [misc]" in errs
-    assert any(e.startswith("scripts/new.py: 1 mypy errors (baseline 0)") for e in errs)
-    assert fell == ["scripts/b.py 4→0"]
-    assert mypy_ratchet.compare(rows, {"scripts/a.py": 2, "scripts/new.py": 1}) == ([], [])
+def test_parse_groups_errors_by_file():
+    out = (
+        "scripts/a.py:1:5: error: x  [misc]\n"
+        "scripts/a.py:2: error: y  [misc]\n"
+        "scripts/b.py:3: error: z  [misc]\n"
+        "Found 3 errors in 2 files\n"
+    )
+    rows = mypy_ratchet.parse(out)
+    assert list(rows) == ["scripts/a.py", "scripts/b.py"]
+    assert len(rows["scripts/a.py"]) == 2
+    assert len(rows["scripts/b.py"]) == 1
 
 
 @pytest.mark.skipif(check_diff_quality._mypy_cmd(ROOT, ["scripts"]) is None, reason="mypy unavailable")
-def test_real_mypy_rise_fails_fall_passes_and_update_only_lowers():
+def test_real_mypy_zero_error_mode():
     with tempfile.TemporaryDirectory() as d:
         root = Path(d)
         (root / "scripts").mkdir()
         (root / "scripts" / "a.py").write_text(BAD)
-        base = root / mypy_ratchet.BASELINE
 
-        rc, _, err = run(root)
-        assert rc == 1 and "is missing" in err
-
-        base.write_text(json.dumps({"scripts/a.py": 1}))
         rc, _, err = run(root)
         assert rc == 1
-        assert "scripts/a.py: 2 mypy errors (baseline 1)" in err
+        assert "scripts/a.py: 2 mypy error(s):" in err
         assert 'Incompatible return value type (got "str", expected "int")' in err
 
-        base.write_text(json.dumps({"scripts/a.py": 3}))
-        rc, out, _ = run(root)
-        assert rc == 0
-        assert "scripts/a.py 3→2" in out and "--update" in out
-
-        (root / "scripts" / "a.py").write_text(BAD + "\n\ndef h() -> int:\n    return None\n")  # three now
-        base.write_text(json.dumps({"scripts/a.py": 2, "scripts/gone.py": 5}))
-        rc, out, _ = run(root, "--update")
-        assert rc == 0 and "1 file(s) still above the baseline" in out
-        assert json.loads(base.read_text()) == {"scripts/a.py": 2}  # never raised; a file at 0 drops out
-        assert run(root, "--update", "--allow-raise")[0] == 0
-        assert json.loads(base.read_text()) == {"scripts/a.py": 3}
+        (root / "scripts" / "a.py").write_text(GOOD)
+        rc, out, err = run(root)
+        assert rc == 0 and err == ""
+        assert "0 errors in scripts/" in out
 
 
 def test_mypy_crash_fails_closed(monkeypatch):

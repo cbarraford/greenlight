@@ -496,7 +496,7 @@ can't run, nothing is exported. `diag.py bundle` writes the same data to a file 
 | `scripts/ios_bridge.py` | Linux ↔ Mac SSH bridge for `ios.py` and `macos_app.py`: syncs a Linux worktree to your Mac, runs Xcode/Simulator/macOS commands there, and pulls back screenshots and evidence |
 | `app/` | the macOS menubar app (Swift + `dashboard.html`, `terminal.html`) |
 | `app/Sources/HostRouting.swift`, `app/Sources/DashboardWork.swift` | per-host stream state, background page and suggestion queues |
-| `app/diff.js` | the Diff workbench both pages share; `scripts/diffjs.py generate` inlines it into them after an edit (`check` runs in `make lint`) |
+| `app/diff.js` | the Diff workbench both pages share; `scripts/web_build.py generate` inlines it (and `app/web/shared/*.js`) into them after an edit (`check` runs in `make lint`) |
 | `lifecycles/`, `prompts/` | bundled defaults (including `lifecycles/ios.md`, `lifecycles/macos.md` and `lifecycles/web.md`); yours in `~/.greenlight/` override them |
 | `examples/` | a sample lifecycle |
 | `brand/` | names, colors, icons |

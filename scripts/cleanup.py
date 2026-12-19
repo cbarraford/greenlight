@@ -51,7 +51,6 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import ade  # noqa: E402
 import ade_common  # noqa: E402
 import bins  # noqa: E402
 import blocking  # noqa: E402
@@ -479,9 +478,8 @@ def _stale_pre_merge_prompt(wt, merged_ms):
 
 
 def _waiting_prompt(wt):
-    # the native engine proves a prompt (`asking`, from the screen): its bare "waiting" may be a question at the end of a
-    # reply. Another ADE's "waiting" is its own prompt signal: kept.
-    return any(a.get("state") == "waiting" and (a.get("asking") or not ade.is_native()) for a in wt.get("agents") or [])
+    # the native engine proves a prompt (`asking`, from the screen): a bare "waiting" may be a question at the end of a reply.
+    return any(a.get("state") == "waiting" and a.get("asking") for a in wt.get("agents") or [])
 
 
 DRAFT_NOTE = "; its agent's unsent text goes with it"  # a merged candidate's reason, when a draft goes with the pane
@@ -685,8 +683,6 @@ def outside_agent(path, fresh=False, paths=None, quiet=None, found=None):
     ACTIVE_MINUTES, as for our own terminals): one whose terminal printed nothing for that long sits idle at its
     prompt and doesn't count, or a finished workspace would stay for as long as its session is left open.
     found: a scan the caller already ran (external.agents), read instead of scanning again."""
-    if not ade.is_native():
-        return None
     try:  # against every worktree: whether one of our agents is in its own pane's worktree depends on the nested ones
         every, p = [*(ALL_PATHS if paths is None else paths), path], external.real(path).rstrip("/")
         owned = external.by_worktree(every, external.agents(fresh=fresh, strict=True) if found is None else found)

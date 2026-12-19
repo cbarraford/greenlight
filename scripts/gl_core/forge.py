@@ -1,0 +1,586 @@
+"""GitLab & GitHub forge API normalization, MR detail caching, and approval rules.
+
+Stdlib-only: runtime hooks (`run`, `CONFIG`, `STATE`, `PROJECT_HOST`,
+`repo_main`, `ade_common`, `_me`, `lifecycle_doc`, `lifecycle_opts`, etc.) are
+injected via `gl` so `scripts/greenlight.py` monkeypatches intercept all calls.
+"""
+from __future__ import annotations
+
+import contextlib
+import fcntl
+import json
+import os
+import re
+import threading
+import time
+import urllib.parse
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any
+
+from .lifecycle import opt_val
+
+MR_CACHE = "mr_cache.json"
+GITHUB_CACHE_TTL = 120
+LIVE_PIPELINE: frozenset[str] = frozenset({"created", "waiting_for_resource", "preparing", "pending", "running", "scheduled"})
+LIVE_MERGE_STATUS: frozenset[str] = frozenset({"checking", "unchecked", "ci_still_running", "approvals_syncing", "preparing"})
+
+GH_PR_QUERY = """query($owner: String!, $name: String!, $n: Int!) {
+  viewer { login }
+  repository(owner: $owner, name: $name) {
+    defaultBranchRef { name }
+    pullRequest(number: $n) {
+      number url title body state isDraft createdAt updatedAt mergedAt author { login avatarUrl }
+      headRefName headRefOid isCrossRepository baseRefName baseRef { target { oid } branchProtectionRule { requiredApprovingReviewCount } } mergeable mergeStateStatus reviewDecision
+      labels(first: 30) { nodes { name } }
+      milestone { title }
+      assignees(first: 20) { nodes { login avatarUrl } }
+      reviewRequests(first: 20) { nodes { requestedReviewer { ... on User { login } ... on Team { name } } } }
+      latestOpinionatedReviews(first: 30) { nodes { state author { login } } }
+      myReviews: reviews(last: 30) { nodes { author { login } commit { oid } } }
+      reviewThreads(first: 100) { nodes { isResolved
+        first: comments(first: 1) { nodes { author { login } body path line } } last: comments(last: 1) { nodes { author { login } } } } }
+      commits(last: 1) { nodes { commit { statusCheckRollup { state contexts(first: 100) { nodes { __typename
+        ... on CheckRun { name status conclusion detailsUrl checkSuite { workflowRun { workflow { name } } } }
+        ... on StatusContext { context state targetUrl } } } } } } }
+    }
+  }
+}"""
+GH_STATE: dict[str, str] = {"OPEN": "opened", "MERGED": "merged", "CLOSED": "closed"}
+GH_ROLLUP: dict[str, str] = {"SUCCESS": "success", "PENDING": "running", "EXPECTED": "running", "FAILURE": "failed", "ERROR": "failed"}
+
+APPROVAL_RULES_TTL = 3600
+APPROVAL_RULES_MISS_TTL = 300
+_APPROVAL_RULES_LOCK = threading.Lock()
+
+
+def forge_host(project: Any, *, gl: Any) -> str:
+    """Custom hostname for a self-hosted project, or empty string for github.com / gitlab.com."""
+    key = str(project or "").strip()
+    if not key:
+        return ""
+    if key in gl.PROJECT_HOST:
+        return str(gl.PROJECT_HOST[key])
+    if not gl.CONFIG.get("forges"):
+        return ""
+    main_path = gl.repo_main(key)
+    if main_path:
+        url = gl.ade_common._primary_remote_url(main_path)
+        host, _ = gl.ade_common.parse_remote_url(url)
+        h = gl.ade_common.SSH_HOST_ALIASES.get((host or "").strip().lower(), (host or "").strip().lower())
+        if h and h not in ("github.com", "gitlab.com") and gl.forge_for_host(h):
+            gl.PROJECT_HOST[key] = h
+            return str(h)
+    gl.PROJECT_HOST[key] = ""
+    return ""
+
+
+def forge_repo(project: str, *, gl: Any) -> str:
+    """Host-qualified repo spec for `gh`/`glab -R` when self-hosted, else bare `owner/repo`."""
+    h = gl.forge_host(project)
+    return f"{h}/{project}" if h else project
+
+
+def gh_host_flags(project: str, *, gl: Any) -> list[str]:
+    h = gl.forge_host(project)
+    return ["--hostname", h] if h else []
+
+
+def host_for_gl_path(path: str, *, gl: Any) -> str:
+    if path.startswith("projects/"):
+        parts = path.split("/", 2)
+        if len(parts) >= 2:
+            return str(gl.forge_host(urllib.parse.unquote(parts[1].split("?", 1)[0])))
+    return ""
+
+
+def gl_api(path: str, host: str = "", *, gl: Any) -> Any:
+    h = host or host_for_gl_path(path, gl=gl)
+    cmd = ["glab", "api"]
+    if h and h != "gitlab.com":
+        cmd += ["--hostname", h]
+    cmd.append(path)
+    return json.loads(gl.run(cmd, timeout=45, tries=3))
+
+
+def gl_all(path: str, host: str = "", *, gl: Any) -> list[Any]:
+    out: list[Any] = []
+    page = 1
+    while True:
+        url = f"{path}{'&' if '?' in path else '?'}per_page=100&page={page}"
+        batch = gl.gl(url, host=host) if host else gl.gl(url)
+        out += batch
+        if len(batch) < 100:
+            return out
+        page += 1
+
+
+def pid(project: str) -> str:
+    return urllib.parse.quote(project, safe="")
+
+
+def forge_for_host(host: Any, *, config: dict[str, Any], aliases: dict[str, str]) -> str | None:
+    """Map a git remote hostname to `'github' | 'gitlab' | None`."""
+    h = aliases.get((host or "").strip().lower(), (host or "").strip().lower())
+    if h == "github.com":
+        return "github"
+    if h == "gitlab.com":
+        return "gitlab"
+    custom = config.get("forges")
+    if isinstance(custom, dict):
+        for k, v in custom.items():
+            if isinstance(k, str) and k.strip().lower() == h and v in ("github", "gitlab"):
+                return str(v)
+    return None
+
+
+def forge_project(project_id: Any, *, gl: Any) -> tuple[str, str] | None:
+    """Orca projectId -> `(forge, 'owner/repo')`, or None."""
+    kind, _, rest = (project_id or "").partition(":")
+    if kind == "github" and rest:
+        gl.PROJECT_HOST[rest] = ""
+        return "github", rest
+    host, _, path = rest.partition("/")
+    if kind == "git" and path and (forge := gl.forge_for_host(host)):
+        h = gl.ade_common.SSH_HOST_ALIASES.get(host.strip().lower(), host.strip().lower())
+        gl.PROJECT_HOST[path] = "" if h in ("github.com", "gitlab.com") else h
+        return str(forge), path
+    return None
+
+
+def ref(forge: Any, n: Any) -> str:
+    return f"#{n}" if forge == "github" else f"!{n}"
+
+
+def release_milestone(project: str, forge: str = "gitlab", *, gl: Any) -> dict[str, Any] | None:
+    """The active milestone named `<prefix>x.y.z` due latest, or None when ambiguous."""
+    prefix = re.escape(opt_val(gl.lifecycle_opts(project), "milestone") or "Release-")
+    if forge == "github":
+        ms = [
+            {**m, "due_date": (m.get("due_on") or "")[:10]}
+            for m in gl.gh("api", *gh_host_flags(project, gl=gl), f"repos/{project}/milestones?state=open&per_page=100")
+        ]
+    else:
+        ms = gl.gl_all(f"projects/{gl.pid(project)}/milestones?state=active")
+    ms = [m for m in ms if re.fullmatch(prefix + r"\d+\.\d+\.\d+", m["title"]) and m.get("due_date")]
+    ms.sort(key=lambda m: m["due_date"], reverse=True)
+    if not ms or (len(ms) > 1 and ms[0]["due_date"] == ms[1]["due_date"]):
+        return None
+    return ms[0]
+
+
+def gl_mr_subfetches(project: str, base: str, mr: dict[str, Any], *, gl: Any) -> tuple[dict[str, Any], bool, bool]:
+    """Fetch independent GitLab MR details (discussions, approvals, jobs, blocks) in parallel."""
+    pl = mr.get("head_pipeline") or {}
+    need_failed = pl.get("status") == "failed" and bool(pl.get("id"))
+    need_checks = bool(pl.get("id") and any(s["done"].startswith("check=") for s in gl.lifecycle_doc(project)["stages"]))
+    need_blocks = mr.get("detailed_merge_status") == "merge_request_blocked"
+    tasks: dict[str, tuple[Any, str]] = {
+        "discussions": (gl.gl_all, f"{base}/discussions"),
+        "approvals": (gl.gl, f"{base}/approvals"),
+    }
+    if need_checks:
+        tasks["jobs"] = (gl.gl_all, f"projects/{gl.pid(project)}/pipelines/{pl['id']}/jobs")
+    elif need_failed:
+        tasks["failed_jobs"] = (gl.gl_all, f"projects/{gl.pid(project)}/pipelines/{pl['id']}/jobs?scope[]=failed")
+    if need_blocks:
+        tasks["blocks"] = (gl.gl, f"{base}/blocks")
+    if len(tasks) > 1:
+        with ThreadPoolExecutor(max_workers=len(tasks)) as ex:
+            futs = {k: ex.submit(fn, arg) for k, (fn, arg) in tasks.items()}
+            res = {k: f.result() for k, f in futs.items()}
+    else:
+        res = {k: fn(arg) for k, (fn, arg) in tasks.items()}
+    return res, need_failed, need_checks
+
+
+def _apply_gl_subfetches(mr: dict[str, Any], res: dict[str, Any], need_failed: bool, need_checks: bool, me: str) -> None:
+    mr["_discussions"] = res["discussions"]
+    ap = res["approvals"]
+    mr["_approved_by"] = [a["user"]["username"] for a in ap.get("approved_by", [])]
+    mr["_approvals_required"] = ap.get("approvals_required") or 0
+    mr["_approvals_left"] = ap.get("approvals_left") or 0
+    mr["_can_approve"] = ap.get("user_can_approve", True)
+    mine = [n for d in mr["_discussions"] for n in d["notes"] if n["author"]["username"] == me and (n.get("position") or {}).get("head_sha")]
+    pos = max(mine, key=lambda n: n["created_at"])["position"] if mine else {}
+    mr["_reviewed_sha"], mr["_reviewed_base"] = pos.get("head_sha"), pos.get("base_sha")
+    if "jobs" in res:
+        all_jobs = res["jobs"]
+        if need_failed:
+            mr["_failed_jobs"] = [
+                {"name": j["name"], "stage": j["stage"], "url": j["web_url"], "id": j.get("id")}
+                for j in all_jobs if j.get("status") == "failed" and not j.get("allow_failure")
+            ]
+        if need_checks:
+            mr["_checks"] = [{"name": j["name"], "stage": j.get("stage") or "", "status": j["status"]} for j in all_jobs]
+    elif "failed_jobs" in res:
+        mr["_failed_jobs"] = [
+            {"name": j["name"], "stage": j["stage"], "url": j["web_url"], "id": j.get("id")}
+            for j in res["failed_jobs"] if not j.get("allow_failure")
+        ]
+    if "blocks" in res:
+        mr["_blocked_by"] = [
+            b["blocking_merge_request"]["iid"] for b in res["blocks"]
+            if b["blocking_merge_request"]["state"] == "opened"
+        ]
+
+
+def mr_details(project: str, iid: Any, forge: str = "gitlab", *, gl: Any) -> dict[str, Any]:
+    if forge == "github":
+        return gl.gh_pr(project, iid)
+    base = f"projects/{gl.pid(project)}/merge_requests/{iid}"
+    mr = gl.gl(base)
+    if mr["state"] == "opened":
+        res, need_failed, need_checks = gl_mr_subfetches(project, base, mr, gl=gl)
+        _apply_gl_subfetches(mr, res, need_failed, need_checks, gl._me())
+    return mr
+
+
+def mr_fingerprint(listed: Any) -> list[Any] | None:
+    """Listing fingerprint for one MR/PR; a change in any field triggers a detail refetch."""
+    if not isinstance(listed, dict):
+        return None
+    if listed.get("updatedAt"):
+        return [
+            "github", listed["updatedAt"], listed.get("headRefOid"), bool(listed.get("isDraft")),
+            listed.get("baseRefName"), listed.get("reviewDecision"),
+        ]
+    if not listed.get("updated_at"):
+        return None
+    ms = listed.get("milestone")
+    return [
+        "gitlab", listed["updated_at"], listed.get("sha"), listed.get("detailed_merge_status"),
+        bool(listed.get("has_conflicts")), bool(listed.get("draft")),
+        listed.get("blocking_discussions_resolved"), listed.get("target_branch"), listed.get("title"),
+        ms.get("title") if isinstance(ms, dict) else None,
+        sorted(str(x) for x in listed.get("labels") or []),
+        sorted(str(u.get("username") or "") for u in listed.get("assignees") or [] if isinstance(u, dict)),
+        sorted(str(u.get("username") or "") for u in listed.get("reviewers") or [] if isinstance(u, dict)),
+    ]
+
+
+def mr_reusable(mr: Any, forge: str | None = None) -> bool:
+    """True when a cached MR has no live pipeline or merge check still in flight."""
+    pl = (mr or {}).get("head_pipeline") or {}
+    if forge == "github" and pl.get("status") == "failed":
+        return False
+    return (
+        (mr or {}).get("state") == "opened"
+        and pl.get("status") not in LIVE_PIPELINE
+        and (mr or {}).get("detailed_merge_status") not in LIVE_MERGE_STATUS
+    )
+
+
+class MrCache:
+    """Per-MR forge details cache keyed by `(forge, project, iid)` and listing fingerprint."""
+
+    def __init__(
+        self,
+        *,
+        state: Path,
+        config: dict[str, Any],
+        full_scan: bool = True,
+        ttl: float | None = None,
+        every: int | None = None,
+        force_refresh: bool = False,
+    ) -> None:
+        self.state = state
+        self.ttl = float(config.get("mr_cache_ttl", 600) if ttl is None else ttl)
+        every_n = int(config.get("mr_cache_full_every", 6) if every is None else every)
+        self.full_scan = bool(full_scan)
+        self.lock = threading.Lock()
+        self.hits = self.misses = 0
+        self.file = state / MR_CACHE
+        try:
+            data = json.loads(self.file.read_text())
+        except (OSError, ValueError):
+            data = {}
+        data = data if isinstance(data, dict) else {}
+        mrs = data.get("mrs")
+        self.entries: dict[str, Any] = mrs if isinstance(mrs, dict) else {}
+        self.scans = int(data.get("scans") or 0) + (1 if full_scan else 0)
+        self.refresh = bool(force_refresh) or self.ttl <= 0 or bool(full_scan and every_n > 0 and self.scans % every_n == 0)
+        self.seen: set[str] = set()
+        self.written: dict[str, Any] = {}
+        self.deleted: set[str] = set()
+
+    @staticmethod
+    def key(forge: Any, project: Any, iid: Any) -> str:
+        return f"{forge}:{project}#{iid}"
+
+    def get(self, forge: str, project: str, iid: Any, fp: Any) -> dict[str, Any] | None:
+        k = self.key(forge, project, iid)
+        with self.lock:
+            self.seen.add(k)
+            e = self.entries.get(k)
+            limit = min(self.ttl, GITHUB_CACHE_TTL) if forge == "github" else self.ttl
+            if self.refresh or not fp or not isinstance(e, dict) or e.get("fp") != fp or time.time() - float(e.get("at") or 0) > limit:
+                self.misses += 1
+                return None
+            self.hits += 1
+            return json.loads(json.dumps(e["mr"]))
+
+    def put(self, forge: str, project: str, iid: Any, fp: Any, mr: dict[str, Any]) -> None:
+        k = self.key(forge, project, iid)
+        with self.lock:
+            self.seen.add(k)
+            if fp and mr_reusable(mr, forge):
+                entry = {"fp": fp, "at": time.time(), "mr": json.loads(json.dumps(mr))}
+                self.entries[k] = entry
+                self.written[k] = entry
+                self.deleted.discard(k)
+            else:
+                self.entries.pop(k, None)
+                self.written.pop(k, None)
+                self.deleted.add(k)
+
+    def _merge_disk(self, snap_written: dict[str, Any], snap_deleted: set[str], scans: int) -> dict[str, Any]:
+        try:
+            disk = json.loads(self.file.read_text())
+        except (OSError, ValueError):
+            disk = {}
+        disk = disk if isinstance(disk, dict) else {}
+        disk_mrs = disk.get("mrs")
+        merged = dict(disk_mrs) if isinstance(disk_mrs, dict) else {}
+        for k in snap_deleted:
+            merged.pop(k, None)
+        merged.update(snap_written)
+        disk_scans = int(disk.get("scans") or 0)
+        return {"scans": max(disk_scans, scans) if self.full_scan else disk_scans, "mrs": merged}
+
+    def save(self, prune: bool = True, spare: Any = ()) -> None:
+        with self.lock:
+            snap_entries = dict(self.entries)
+            snap_seen = set(self.seen)
+            snap_written = dict(self.written)
+            snap_deleted = set(self.deleted)
+            scans = self.scans
+        with contextlib.suppress(OSError):
+            self.state.mkdir(parents=True, exist_ok=True)
+            with (self.state / "mr_cache.lock").open("a+") as lf:
+                fcntl.flock(lf, fcntl.LOCK_EX)
+                if prune:
+                    kept = tuple(self.key(f, p, "") for f, p in spare)
+                    keep = {k: e for k, e in snap_entries.items() if k in snap_seen or k.startswith(kept)}
+                    out: dict[str, Any] = {"scans": scans, "mrs": keep}
+                else:
+                    out = self._merge_disk(snap_written, snap_deleted, scans)
+                tmp = self.file.with_suffix(f".{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd, "w") as fh:
+                    fh.write(json.dumps(out))
+                os.replace(tmp, self.file)
+
+
+def cached_mr_details(project: str, iid: Any, forge: str, listed: Any, cache: Any, *, mr_details_fn: Any) -> dict[str, Any]:
+    fp = mr_fingerprint(listed) if cache is not None else None
+    if fp and (hit := cache.get(forge, project, iid, fp)) is not None:
+        return hit
+    mr = mr_details_fn(project, iid, forge)
+    if cache is not None and fp:
+        cache.put(forge, project, iid, fp, mr)
+    return mr
+
+
+def gh_api(*args: Any, gl: Any) -> Any:
+    return json.loads(gl.run(["gh", *args], timeout=45, tries=3))
+
+
+def gh_open_prs(project: str, *, gl: Any) -> Any:
+    return gl.gh(
+        "pr", "list", "-R", gl.forge_repo(project), "--state", "open", "--limit", "500",
+        "--json", "number,headRefName,baseRefName,closingIssuesReferences,updatedAt,headRefOid,isDraft,reviewDecision",
+    )
+
+
+def mr_state(forge: Any, project: str, iid: Any, *, gl: Any) -> dict[str, Any] | None:
+    """`{state, target, sha}` of one MR/PR by number, or None when the forge cannot say."""
+    try:
+        if forge == "github":
+            p = gl.gh("pr", "view", str(iid), "-R", gl.forge_repo(project), "--json", "state,baseRefName,headRefOid")
+            return {"state": GH_STATE.get(p.get("state"), str(p.get("state")).lower()), "target": p.get("baseRefName"), "sha": p.get("headRefOid")}
+        m = gl.gl(f"projects/{gl.pid(project)}/merge_requests/{iid}")
+        return {"state": m.get("state"), "target": m.get("target_branch"), "sha": m.get("sha")}
+    except (RuntimeError, ValueError, TypeError, AttributeError):
+        return None
+
+
+def branch_exists(forge: Any, project: str, branch: str, *, gl: Any) -> bool | None:
+    """Whether `branch` still exists on the forge; None when lookup errors."""
+    try:
+        if forge == "github":
+            gl.run(["gh", "api", *gh_host_flags(project, gl=gl), f"repos/{project}/branches/{urllib.parse.quote(branch, safe='')}", "--silent"], timeout=45)
+        else:
+            gl.gl(f"projects/{gl.pid(project)}/repository/branches/{urllib.parse.quote(branch, safe='')}")
+        return True
+    except RuntimeError as e:
+        return False if getattr(e, "_gl_class", None) == "not_found" or re.search(r"\b404\b|not found", str(e), re.I) else None
+
+
+def gh_check_status(c: dict[str, Any]) -> str:
+    """Normalize a GitHub CheckRun / StatusContext into GitLab job status."""
+    if c["__typename"] == "StatusContext":
+        return {"SUCCESS": "success", "PENDING": "pending", "EXPECTED": "pending"}.get(c["state"], "failed")
+    if c["status"] != "COMPLETED":
+        return "running" if c["status"] == "IN_PROGRESS" else "pending"
+    return {"SUCCESS": "success", "NEUTRAL": "success", "SKIPPED": "skipped"}.get(c["conclusion"], "failed")
+
+
+def linked_number(v: Any) -> Any:
+    return v.get("number") if isinstance(v, dict) else v
+
+
+def load_approval_rules(f: Path) -> dict[str, Any]:
+    try:
+        return json.loads(f.read_text()) if f.exists() else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_approval_rules(f: Path, key: str, entry: dict[str, Any], *, state_dir_fn: Any) -> None:
+    with _APPROVAL_RULES_LOCK:
+        cache = load_approval_rules(f) | {key: entry}
+        with contextlib.suppress(OSError):
+            state_dir_fn()
+            tmp = f.with_name(f"{f.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+            tmp.write_text(json.dumps(cache))
+            os.replace(tmp, f)
+
+
+def gh_branch_rules(project: str, branch: str, *, gl: Any) -> list[Any] | None:
+    with contextlib.suppress(Exception):
+        pages = gl.gh(
+            "api", *gh_host_flags(project, gl=gl), "--paginate", "--slurp",
+            f"repos/{project}/rules/branches/{urllib.parse.quote(branch, safe='')}?per_page=100",
+        )
+        if isinstance(pages, list) and all(isinstance(pg, list) for pg in pages):
+            return [r for pg in pages for r in pg]
+    return None
+
+
+def gh_required_approvals(project: str, branch: str, *, gl: Any) -> int | None:
+    """Approving reviews GitHub's rulesets require on `branch`, cached in `approval_rules.json`."""
+    f, key = gl.STATE / "approval_rules.json", f"{project}@{branch}"
+    hit = load_approval_rules(f).get(key) or {}
+    age = time.time() - (hit.get("at") or 0)
+    if isinstance(hit.get("n"), int) and age < APPROVAL_RULES_TTL:
+        return hit["n"]
+    if "n" in hit and hit["n"] is None and age < APPROVAL_RULES_MISS_TTL:
+        return None
+    rules = gl.gh_branch_rules(project, branch)
+    n = None if not isinstance(rules, list) else max(
+        [(r.get("parameters") or {}).get("required_approving_review_count") or 0
+         for r in rules if isinstance(r, dict) and r.get("type") == "pull_request"] or [0]
+    )
+    save_approval_rules(f, key, {"n": n, "at": int(time.time())}, state_dir_fn=gl._ensure_state_dir)
+    return n
+
+
+def approvals_needed(mr: dict[str, Any]) -> bool:
+    """Whether the forge needs any approval on this MR/PR before merging."""
+    return bool(
+        mr.get("_approvals_required")
+        or mr.get("_approvals_left")
+        or mr.get("detailed_merge_status") in ("not_approved", "requested_changes")
+    )
+
+
+def gh_conflicts(pr: dict[str, Any]) -> bool | None:
+    """GitHub can report DIRTY while mergeable is still UNKNOWN."""
+    if pr.get("mergeStateStatus") == "DIRTY":
+        return True
+    return {"CONFLICTING": True, "MERGEABLE": False}.get(str(pr.get("mergeable") or ""))
+
+
+def _gh_detailed_status(p: dict[str, Any], conflicts: bool | None, pipeline: str | None) -> tuple[str | None, bool | None]:
+    mss, decision = p["mergeStateStatus"], p["reviewDecision"]
+    if p["state"] != "OPEN":
+        return None, bool(conflicts)
+    if conflicts is None:
+        return "checking", conflicts
+    if p["isDraft"]:
+        return "draft_status", conflicts
+    if conflicts:
+        return "conflict", conflicts
+    if mss == "BEHIND":
+        return "need_rebase", conflicts
+    if decision in ("CHANGES_REQUESTED", "REVIEW_REQUIRED"):
+        return ("requested_changes" if decision == "CHANGES_REQUESTED" else "not_approved"), conflicts
+    if pipeline == "running":
+        return "ci_still_running", conflicts
+    if mss in ("CLEAN", "HAS_HOOKS", "UNSTABLE"):
+        return "mergeable", conflicts
+    if mss == "BLOCKED":
+        return ("ci_must_pass" if pipeline == "failed" else "blocked_status"), conflicts
+    return "checking", conflicts
+
+
+def gh_pr(project: str, number: Any, *, gl: Any) -> dict[str, Any]:
+    """Fetch a GitHub PR via GraphQL and normalize it into the GitLab MR shape."""
+    owner, name = project.split("/", 1)
+    d = json.loads(
+        gl.run(
+            ["gh", "api", *gh_host_flags(project, gl=gl), "graphql", "-F", f"owner={owner}", "-F", f"name={name}",
+             "-F", f"n={number}", "-f", f"query={GH_PR_QUERY}"],
+            timeout=45, tries=3,
+        )
+    )["data"]
+    me, repo, p = d["viewer"]["login"], d["repository"], d["repository"]["pullRequest"]
+    gl_me = gl._me()
+
+    def user(u: Any) -> dict[str, Any]:
+        login = (u or {}).get("login")
+        return {"username": gl_me if login == me else login or "ghost", "login": login or "ghost", "avatar_url": (u or {}).get("avatarUrl")}
+
+    roll = ((p["commits"]["nodes"] or [{}])[0].get("commit") or {}).get("statusCheckRollup")
+    pipeline = roll and GH_ROLLUP.get(roll["state"], "failed")
+    threads = [
+        {"notes": [
+            {"resolvable": True, "resolved": t["isResolved"], "author": user(f.get("author")), "body": f.get("body") or "",
+             "position": {"new_path": f.get("path"), "new_line": f.get("line")}},
+            {"author": user((t["last"]["nodes"] or [{}])[0].get("author"))},
+        ]}
+        for t in p["reviewThreads"]["nodes"]
+        for f in [(t["first"]["nodes"] or [{}])[0]]
+    ]
+    reviews = [(r["state"], user(r["author"])["username"]) for r in p["latestOpinionatedReviews"]["nodes"]]
+    requested = [r["requestedReviewer"].get("login") or r["requestedReviewer"].get("name") for r in p["reviewRequests"]["nodes"] if r.get("requestedReviewer")]
+    status, conflicts = _gh_detailed_status(p, gh_conflicts(p), pipeline)
+    contexts = (roll or {}).get("contexts", {}).get("nodes", [])
+    checks = [
+        {"name": c.get("name") or c.get("context"), "status": gh_check_status(c), "url": c.get("detailsUrl") or c.get("targetUrl"),
+         "stage": ((((c.get("checkSuite") or {}).get("workflowRun") or {}).get("workflow") or {}).get("name") or "checks")}
+        for c in contexts
+    ]
+    statuses = {c.get("status") for c in contexts}
+    decision = p["reviewDecision"]
+    return {
+        "iid": p["number"], "web_url": p["url"], "title": p["title"], "description": p.get("body"), "state": GH_STATE[p["state"]], "draft": p["isDraft"],
+        "author": user(p["author"]), "has_conflicts": conflicts,
+        "assignees": [user(a) for a in p["assignees"]["nodes"]],
+        "reviewers": [{"username": n} for n in dict.fromkeys(requested + [u for _, u in reviews])],
+        "milestone": p["milestone"], "labels": [lb["name"] for lb in p["labels"]["nodes"]],
+        "head_pipeline": pipeline and {"status": pipeline, "web_url": p["url"] + "/checks"},
+        "detailed_merge_status": status, "blocking_discussions_resolved": all(t["isResolved"] for t in p["reviewThreads"]["nodes"]),
+        "source_branch": p["headRefName"], "target_branch": p["baseRefName"], "sha": p["headRefOid"], "updated_at": p["updatedAt"],
+        "created_at": p.get("createdAt"), "merged_at": p.get("mergedAt"), "fork": bool(p.get("isCrossRepository")),
+        "target_oid": ((p.get("baseRef") or {}).get("target") or {}).get("oid"),
+        "_discussions": threads, "_approved_by": [u for s, u in reviews if s == "APPROVED"],
+        "_approvals_required": max(
+            (((p.get("baseRef") or {}).get("branchProtectionRule") or {}).get("requiredApprovingReviewCount") or 0),
+            (gl.gh_required_approvals(project, p["baseRefName"]) or 0) if p["state"] == "OPEN" else 0,
+            int(decision == "REVIEW_REQUIRED"),
+        ),
+        "_approvals_left": int(decision == "REVIEW_REQUIRED"),
+        "_can_approve": p["author"] is None or p["author"]["login"] != me,
+        "_reviewed_sha": next(
+            (r["commit"]["oid"] for r in reversed((p.get("myReviews") or {}).get("nodes") or [])
+             if (r.get("author") or {}).get("login") == me and r.get("commit")),
+            None,
+        ),
+        "_default_branch": (repo["defaultBranchRef"] or {}).get("name"),
+        "_checks": checks, "_failed_jobs": [c for c in checks if c["status"] == "failed"],
+        "_ci_phase": "ci_running" if "IN_PROGRESS" in statuses else "ci_queued" if "QUEUED" in statuses else None,
+        "_forge": "github",
+    }

@@ -2,15 +2,12 @@
 from __future__ import annotations
 
 import json
-import os
 import subprocess
 import sys
-import tempfile
 import time
 from pathlib import Path
 
-_TMP = tempfile.TemporaryDirectory(prefix="gl-test-ping-validity-")
-os.environ["GREENLIGHT_HOME"] = _TMP.name
+import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -22,19 +19,14 @@ import ping_validity  # noqa: E402
 import trust  # noqa: E402
 
 
-def _reset_state() -> Path:
-    d = Path(tempfile.mkdtemp(dir=_TMP.name))
-    os.environ["GREENLIGHT_HOME"] = str(d)
-    greenlight.STATE = d
-    greenlight.CONFIG = d / "config.json"
-    decisions.FILE = d / "decisions.jsonl"
-    trust.STORE = d / "trusted.json"
-    greenlight._OUTBOX_CACHE = None
-    return d
+@pytest.fixture()
+def isolated_home(gl_home: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    monkeypatch.setattr(greenlight, "_OUTBOX_CACHE", None, raising=False)
+    return gl_home
 
 
-def test_build_and_evaluate_row_predicates() -> None:
-    d = _reset_state()
+def test_build_and_evaluate_row_predicates(isolated_home: Path) -> None:
+    d = isolated_home
     ws_dir = d / "ws-a"
     ws_dir.mkdir()
     row = {
@@ -103,8 +95,8 @@ def test_build_and_evaluate_row_predicates() -> None:
     assert ping_validity.build_for_row(None) == {}
 
 
-def test_evaluate_prefix_row_and_playbook_and_fast_paths() -> None:
-    d = _reset_state()
+def test_evaluate_prefix_row_and_playbook_and_fast_paths(isolated_home: Path) -> None:
+    d = isolated_home
     repo = d / "pb-repo"
     repo.mkdir()
     (repo / ".greenlight.json").write_text(json.dumps({"setup": "echo 1"}), encoding="utf-8")
@@ -145,8 +137,8 @@ def test_evaluate_prefix_row_and_playbook_and_fast_paths() -> None:
     assert ping_validity.local_head_sha(str(d / "does-not-exist")) == ""
 
 
-def test_evaluate_automation_and_trust_allow_resolves() -> None:
-    d = _reset_state()
+def test_evaluate_automation_and_trust_allow_resolves(isolated_home: Path) -> None:
+    d = isolated_home
     auto_dir = d / "auto"
     auto_dir.mkdir()
     (auto_dir / "runs.jsonl").write_text(
@@ -176,8 +168,8 @@ def test_evaluate_automation_and_trust_allow_resolves() -> None:
     assert any(e.get("resolve") == key for e in ev)
 
 
-def test_close_stale_clears_drift_rereview_and_keyless() -> None:
-    d = _reset_state()
+def test_close_stale_clears_drift_rereview_and_keyless(isolated_home: Path) -> None:
+    d = isolated_home
     ws_dir = d / "ws-drift"
     ws_dir.mkdir()
     wid = f"repo::{ws_dir}"
@@ -210,8 +202,8 @@ def test_close_stale_clears_drift_rereview_and_keyless() -> None:
     assert any(e.get("resolve_record") == keyless_id for e in outbox)
 
 
-def test_reconcile_workspace_fast_on_local_head_and_working() -> None:
-    d = _reset_state()
+def test_reconcile_workspace_fast_on_local_head_and_working(isolated_home: Path) -> None:
+    d = isolated_home
     repo = d / "ws-fast"
     repo.mkdir()
     subprocess.run(["git", "init", "-q", str(repo)], check=True)
@@ -243,8 +235,8 @@ def test_reconcile_workspace_fast_on_local_head_and_working() -> None:
     assert key not in greenlight.pinged()
 
 
-def test_ping_reverify_confidence_gating_and_cooldown() -> None:
-    d = _reset_state()
+def test_ping_reverify_confidence_gating_and_cooldown(isolated_home: Path) -> None:
+    d = isolated_home
     key = "@bughunt"
     greenlight.pinged({key: 1000})
     decisions.asked("Check ws-alpha draft PR", "ping", key, [], "bughunt-summary")

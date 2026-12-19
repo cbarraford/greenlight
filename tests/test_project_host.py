@@ -156,13 +156,10 @@ def test_dash_trees_cli_says_whether_the_listing_is_complete(tmp_path, monkeypat
     monkeypatch.setattr(dash.greenlight, "STATE", tmp_path)
     monkeypatch.setattr(dash, "basement_panes", dict)
     monkeypatch.setattr(dash, "add_resume", lambda ts, agents: True)
-    def broken(name):
-        def call(*a):
-            raise RuntimeError("orca: app restarting")
-        return call
-    for ades, ok in ((["orca"], False), ([], True)):
-        monkeypatch.setattr(dash, "ades", lambda ades=ades: ades)
-        monkeypatch.setattr(dash, "ade_call", broken)
+    def broken(*a):
+        raise RuntimeError("native: listing failed")
+    for call_fn, ok in ((broken, False), (lambda *a: {"worktrees": []}, True)):
+        monkeypatch.setattr(dash.ade.get("native"), "call", call_fn)
         monkeypatch.setattr(sys, "argv", ["dash.py", "trees"])
         dash.main()
         assert json.loads(capsys.readouterr().out)["listOk"] is ok
@@ -262,8 +259,7 @@ def test_org_repo_lifecycle_aligns_short_alias_and_native_host_flag(tmp_path, mo
         {"worktreeId": "r::b", "displayName": "remote-ws", "path": "/w/b", "repo": "api", "branch": "refs/heads/b",
          "isMainWorktree": False, "isArchived": False, "hostId": "ssh:srv", "agents": []},
     ]
-    monkeypatch.setattr(dash, "ADES", ("orca",))
-    monkeypatch.setattr(dash.greenlight, "orca_cli", lambda *a, **kw: {"worktrees": fake_wts})
+    monkeypatch.setattr(dash.ade.get("native"), "call", lambda *a, **kw: {"worktrees": fake_wts})
     rows = {t["name"]: t for t in dash.trees()}
     assert rows["local-ws"].get("nativeHost", True) is True
     assert rows["remote-ws"]["nativeHost"] is False

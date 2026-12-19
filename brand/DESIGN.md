@@ -944,7 +944,7 @@ A UI change is done only when every step below passes. Agents run it themselves 
    - in the three HTML files, outside the generated `ds-tokens` block: literal colours (hex, `rgb()`, `hsl()`, `oklch()`), `font-size`/`font` in px, `border-radius` and `box-shadow`/`drop-shadow`;
    - in Swift, outside `Config.swift` and the generated `Tokens.swift`: quoted hex strings, `Color(white:)`-style constructors, `.system(size:)` and literal `cornerRadius`.
 
-   No count may rise above `scripts/drift_baseline.json`. When counts fall, `check_safety.py --update-drift` lowers the baseline. The redesign PRs bring it to zero.
+   Zero drift is enforced directly by `check_safety.py` in `make lint`.
 3. **Icons.** `icons.py check`: every `brand/icons/ui/*.svg` has a viewBox of 16 or 20, stroke 1.5 or 1.75, round caps and joins, `currentColor` only, and no transforms. Every name used in code exists. Every file is used somewhere.
 4. **Existing gates.** `make lint`, `make test-py`, `make test-js`, `make typecheck`, `make check-diff` and `make test-ui`, plus `scripts/audit.py review` before the PR.
 5. **Screenshot matrix** (`scripts/uitest.py`, saved as PR artifacts):

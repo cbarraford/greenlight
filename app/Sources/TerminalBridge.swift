@@ -2,8 +2,6 @@ import AppKit
 import Foundation
 import WebKit
 
-private let terminalNotifyKinds: Set<String> = ["agent-finished", "agent-waiting", "auto-merge", "auto-run-done", "auto-run-stuck", "terminal", "auto-run"]
-
 // Only status may supersede another preview read. Navigation must leave mutations alone.
 func cancelableTreeRead(_ op: String, previewAction: String?) -> Bool {
     op == "info" || op == "diff" || (op == "preview" && previewAction == "status")
@@ -108,7 +106,7 @@ extension App {
             greenlight.active()
             if typedKeys(text) {
                 greenlight.retractPaneBanners(wid: wid, pane: tid, ws: ptyWs[id])
-                if let cwd = ptyWs[id] { ([greenlight] + l1s.values.map(\.c)).forEach { $0.typed(in: cwd) } }  // answering an agent Chief pointed at
+                if let cwd = ptyWs[id] { allCenters.forEach { $0.core.typed(in: cwd) } }  // answering an agent Chief pointed at
             }
 
         case .size(let tid, let cols, let rows):
@@ -202,20 +200,20 @@ extension App {
             let isReadOnly = cancelableTreeRead(op, previewAction: preview?["action"] as? String)
             let rpcKey = "term-tree:\(wid):\(op):\(path)"
             let token = isReadOnly ? beginCancelableRPC(rpcKey) : 0
-            var out = ""
             let h = workspaceHost(path: path, fallback: greenlight.chatHost)
-            let proc = ssh("\(pyCmd(on: h))/dash.py tree \(op) \(shellQuote(path))\(force ? " --force" : "")", on: h, stdin: text,
-                onLine: { out += $0 }, onExit: { [weak self, weak web] code in
+            let proc = defaultExecutor.run("\(pyCmd(on: h))/dash.py tree \(op) \(shellQuote(path))\(force ? " --force" : "")", on: h, stdin: text,
+                onFinish: { [weak self, weak web] result in
                 if isReadOnly {
                     self?.finishCancelableRPC(rpcKey, token: token)
                     guard self?.isCurrentRPC(rpcKey, token: token) ?? true else { return }
                 }
-                var fallback: [String: Any] = ["op": op, "path": path, "error": noAnswer(h, code)]
+                let out = result.stdout
+                var fallback: [String: Any] = ["op": op, "path": path, "error": noAnswer(host: h, result: result)]
                 if let request = preview?["request"] as? Int { fallback["request"] = request }
                 let js = safeJSONPayload(out, fallback: fallback)
                 web?.terminalJS.tree(js)
                 if !isReadOnly && op != "preview" { self?.wantTrees(.action, only: treesSide(of: h)) }
-                if let what = actedVerb[op], let c = self?.greenlight { c.acted(op == "new" ? c.made(out) ?? c.wsName(path: path) : c.wsName(path: path), what, code, out) }
+                if let what = actedVerb[op], let c = self?.greenlight { c.acted(op == "new" ? c.made(out) ?? c.wsName(path: path) : c.wsName(path: path), what, result.exitCode, out) }
             })
             if isReadOnly { trackCancelableRPC(rpcKey, token: token, proc: proc) }
 
@@ -268,7 +266,7 @@ extension App {
 
         case .notify(let title, let body, let wsRaw, let paneId, let session, let rawKind):  // auto-run's jobs, and an agent that finished or wants you (the page sends one per change, any window)
             let pane: [String: Any]? = paneId.map { ["wid": wid, "windowNumber": web?.window?.windowNumber ?? -1, "pane": $0, "session": session, "ws": wsRaw] }
-            let pingKind = terminalNotifyKinds.contains(rawKind) ? rawKind : (pane != nil ? "terminal" : "auto-run")
+            let pingKind = TelemetryGen.terminalNotifyKinds.contains(rawKind) ? rawKind : (pane != nil ? "terminal" : "auto-run")
             let wsHost = wsRaw.isEmpty ? nil : (paneTarget(wsRaw)?.host ?? workspaceHost(path: wsRaw, fallback: greenlight.chatHost))
             greenlight.notify(title: title, body: body, subtitle: nil, reply: false, pane: pane, pingKind: pingKind,
                               workspaces: wsRaw.isEmpty ? nil : [wsRaw], pingHost: wsHost)

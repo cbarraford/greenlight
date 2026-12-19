@@ -1,5 +1,4 @@
-"""Tests for scripts/tokens.py (design tokens from brand/DESIGN.md) and check_safety's drift ratchet."""
-import json
+"""Tests for scripts/tokens.py (design tokens from brand/DESIGN.md) and check_safety's zero-drift check."""
 import re
 import shutil
 from pathlib import Path
@@ -325,45 +324,25 @@ def test_drift_counts(tmp_path):
     assert "app/Sources/ThemeBridge.swift" not in counts
 
 
-def test_drift_ratchet(tmp_path):
+def test_drift_zero_tolerance(tmp_path):
     root = _drift_repo(tmp_path)
     errs = check_safety.check_drift(root)
-    assert len(errs) == 1 and "drift_baseline.json is missing" in errs[0] and check_safety.drift_fell(root) == []
-    check_safety.update_drift(root)  # bootstrap: no baseline yet
-    assert check_safety.check_drift(root) == []
-    swift = root / "app/Sources/View.swift"
-    swift.write_text(swift.read_text() + '\nlet b = hex("00FF00")')
-    errs = check_safety.check_drift(root)
-    assert len(errs) == 1 and "View.swift: 2 literal colour values (baseline 1)" in errs[0]
-    swift.write_text("let nothing = 0")
-    assert check_safety.check_drift(root) == []
-    assert "app/Sources/View.swift colour" in check_safety.drift_fell(root)
-
-
-def test_update_drift_only_lowers(tmp_path):
-    root = _drift_repo(tmp_path)
-    check_safety.update_drift(root)
-    page, swift = root / "app/page.html", root / "app/Sources/View.swift"
-    page.write_text(page.read_text().replace("color:#fff;", ""))  # one colour fewer here
-    swift.write_text(swift.read_text() + '\nlet b = hex("00FF00")')  # one more there
-    (root / "app/Sources/New.swift").write_text('let c = hex("ABCDEF")')
-    base = json.loads(check_safety.update_drift(root).read_text())
-    assert base["app/page.html"]["colour"] == 2 and base["app/Sources/View.swift"]["colour"] == 1
-    assert base["app/Sources/New.swift"]["colour"] == 0
-    assert len(check_safety.check_drift(root)) == 2
-    check_safety.update_drift(root, allow_raise=True)
+    assert any("page.html: 3 literal colour values" in e for e in errs), errs
+    assert any("View.swift: 1 literal colour values" in e for e in errs), errs
+    (root / "app/page.html").write_text("<!doctype html><div>clean</div>")
+    (root / "app/Sources/View.swift").write_text("let nothing = 0")
+    (root / "app/Sources/Config.swift").write_text("let clean = 1")
     assert check_safety.check_drift(root) == []
 
 
 def test_second_token_block_is_counted(tmp_path):
     root = _drift_repo(tmp_path)
-    check_safety.update_drift(root)
     page = root / "app/page.html"
     page.write_text(page.read_text() + f"{tokens.OPEN}a{{color:#ff0000}}{tokens.CLOSE}")
     assert any("page.html: 4 literal colour" in e for e in check_safety.check_drift(root))
 
 
-def test_repo_drift_baseline_holds():
+def test_repo_has_zero_drift():
     assert check_safety.check_drift(ROOT) == []
-    base = json.loads((ROOT / check_safety.DRIFT_BASELINE).read_text())
-    assert set(base) == set(check_safety.drift_counts(ROOT))
+    counts = check_safety.drift_counts(ROOT)
+    assert counts and all(n == 0 for kinds in counts.values() for n in kinds.values())

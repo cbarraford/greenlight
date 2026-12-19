@@ -1,0 +1,315 @@
+{
+  "diag_keys": [
+    "kind",
+    "comp",
+    "v",
+    "run",
+    "tool",
+    "sub",
+    "sub_h",
+    "err",
+    "msg_class",
+    "op",
+    "name",
+    "gate",
+    "verdict",
+    "provider",
+    "harness",
+    "model",
+    "status",
+    "engine",
+    "did",
+    "reason",
+    "cmd",
+    "page",
+    "to",
+    "forge",
+    "ade",
+    "step",
+    "owner",
+    "state",
+    "on",
+    "verb",
+    "host_kind",
+    "macos",
+    "phase",
+    "ping_kind",
+    "role",
+    "check",
+    "outcome",
+    "draw",
+    "by",
+    "card",
+    "source",
+    "tier",
+    "runner",
+    "guard",
+    "result",
+    "why",
+    "via",
+    "last",
+    "last2",
+    "last3",
+    "turn_kind",
+    "changed",
+    "delivery",
+    "version"
+  ],
+  "token_re": "[A-Za-z0-9_.:+-]{1,64}",
+  "long_re": "[A-Za-z0-9]{25,}",
+  "hash_re": "[0-9a-f]{10}",
+  "error_classes": [
+    {
+      "class": "rate_limit",
+      "pattern": "rate.?limit|\\b429\\b|too many requests|usage limit|limit reached|out of (?:extra )?usage"
+    },
+    {
+      "class": "auth",
+      "pattern": "\\b401\\b|\\b403\\b|unauthori[sz]ed|forbidden|authenticat|not logged in|log ?in|credential|token|publickey|host key verification|invalid_grant|\\boauth"
+    },
+    {
+      "class": "permission",
+      "pattern": "permission denied|PermissionError|EACCES|operation not permitted|read-only file system"
+    },
+    {
+      "class": "timeout",
+      "pattern": "timed? ?out|timeout|deadline"
+    },
+    {
+      "class": "network",
+      "pattern": "could not resolve|name or service not known|no such host|no route to host|connection (?:reset|refused|closed)|closed by remote|network|unreachable|TLS|SSL|unexpected EOF|broken pipe"
+    },
+    {
+      "class": "transient",
+      "pattern": "\\b50[0234]\\b|bad gateway|service unavailable"
+    },
+    {
+      "class": "not_found",
+      "pattern": "\\b404\\b|not found|no such file|does not exist|unknown command"
+    },
+    {
+      "class": "conflict",
+      "pattern": "\\b409\\b|conflict|non-fast-forward|rejected|already exists|\\b422\\b"
+    },
+    {
+      "class": "parse",
+      "pattern": "json|decode|parse|expecting value|invalid literal"
+    }
+  ],
+  "script_verbs": [
+    "dash",
+    "chat",
+    "greenlight",
+    "auto",
+    "autonomy",
+    "decide",
+    "decisions",
+    "dwim",
+    "diag",
+    "orchestrate",
+    "adopt",
+    "cleanup",
+    "lifestage",
+    "blocking",
+    "audit"
+  ],
+  "steps": [
+    "mr_open",
+    "ci_green",
+    "no_conflicts",
+    "verified",
+    "review_bot",
+    "milestone",
+    "ready",
+    "threads",
+    "approved",
+    "merge",
+    "plan",
+    "parked",
+    "automation",
+    "goal",
+    "freeform",
+    "review",
+    "done",
+    "error",
+    "custom",
+    "ci",
+    "conflicts",
+    "draft"
+  ],
+  "flow_states": [
+    "conflicts",
+    "publish",
+    "approval",
+    "audit",
+    "sibling",
+    "ci",
+    "ci_queued",
+    "ci_running",
+    "verify",
+    "human",
+    "working",
+    "parked",
+    "done",
+    "other"
+  ],
+  "delivery_modes": [
+    "banner",
+    "desk",
+    "board"
+  ],
+  "delivery_default": "banner",
+  "notify_why_tokens": [
+    "shown",
+    "quiet",
+    "policy_desk",
+    "policy_board",
+    "replaced",
+    "away",
+    "budget",
+    "project"
+  ],
+  "ping_open_via_tokens": [
+    "banner",
+    "glance",
+    "queue",
+    "inbox",
+    "board"
+  ],
+  "ping_kinds": {
+    "review-verdict": {
+      "default_delivery": "desk"
+    },
+    "merge-held": {
+      "default_delivery": "desk"
+    },
+    "goal": {
+      "default_delivery": "desk"
+    },
+    "audit-blocked": {
+      "default_delivery": "desk"
+    },
+    "delete-workspace": {
+      "default_delivery": "desk",
+      "label": "deleting finished workspaces"
+    },
+    "cleanup": {
+      "default_delivery": "desk"
+    },
+    "agent-waiting": {
+      "default_delivery": "desk",
+      "terminal_notify": true
+    },
+    "task-stalled": {
+      "default_delivery": "desk"
+    },
+    "fleet-review": {
+      "default_delivery": "desk"
+    },
+    "promotion": {
+      "default_delivery": "desk"
+    },
+    "demotion": {
+      "default_delivery": "desk"
+    },
+    "ci-outage": {
+      "interruptible": true
+    },
+    "forge-outage": {
+      "interruptible": true
+    },
+    "automation-failed": {
+      "interruptible": true,
+      "away_interrupt_default": true
+    },
+    "keep-draft": {
+      "label": "keeping drafts as drafts"
+    },
+    "milestone": {
+      "label": "setting milestones"
+    },
+    "agent-stuck": {
+      "label": "re-dispatching stuck agents"
+    },
+    "agent-stalled": {},
+    "asked": {},
+    "auth-outage": {},
+    "bughunt-summary": {},
+    "check-in": {},
+    "eod-handoff": {},
+    "morning-brief": {},
+    "proactive": {},
+    "rereview": {},
+    "review-request": {},
+    "signoff": {},
+    "task-due": {},
+    "trust": {},
+    "trust-prompt": {},
+    "watch": {},
+    "custom": {},
+    "other": {},
+    "agent-finished": {
+      "terminal_notify": true,
+      "known": false
+    },
+    "auto-merge": {
+      "terminal_notify": true,
+      "known": false
+    },
+    "auto-run-done": {
+      "terminal_notify": true,
+      "known": false
+    },
+    "auto-run-stuck": {
+      "terminal_notify": true,
+      "known": false
+    },
+    "terminal": {
+      "terminal_notify": true,
+      "known": false
+    },
+    "auto-run": {
+      "terminal_notify": true,
+      "known": false
+    }
+  },
+  "tree_ops": {
+    "sidebarOps": [
+      "info",
+      "rm",
+      "goal",
+      "cfg",
+      "merge",
+      "ready",
+      "signoff",
+      "new",
+      "diff",
+      "attempt",
+      "reset-attempts",
+      "preview",
+      "feedback",
+      "hold"
+    ],
+    "pageTreeOps": [
+      "info",
+      "rm",
+      "goal",
+      "diff",
+      "feedback",
+      "hold"
+    ],
+    "actedVerb": {
+      "merge": "merge",
+      "ready": "mark ready",
+      "signoff": "sign off",
+      "rm": "delete the workspace",
+      "new": "new workspace",
+      "goal": "set the goal",
+      "cfg": "save the repo's .greenlight.json",
+      "attempt": "record a stage attempt",
+      "reset-attempts": "reset stage attempts",
+      "feedback": "send review notes to its agent",
+      "hold": "set the merge hold"
+    }
+  }
+}

@@ -10,13 +10,11 @@ Run locally (`make lint`) and in CI to prevent AI-introduced regressions:
   6. No inline event handlers inside app/*.html (except avatar fallback).
   7. Valid JS syntax across inline `<script>` blocks in app/*.html, `tests/*.cjs` / `tests/*.js` and `scripts/*.cjs`.
   8. No dynamic JS execution (`eval`, `new Function`, `document.write`) or `debugger` in app/*.html.
-  9. Design-token drift ratchet: literal colours, font sizes, radii and shadows in app/*.html (outside the
-     generated `ds-tokens` block) and in Swift (outside ThemeBridge.swift and Tokens.swift) may only go down from
-     scripts/drift_baseline.json. Lower the baseline with `check_safety.py --update-drift` once they fall.
+  9. Design-token zero-drift check: no literal colours, font sizes, radii or shadows in app/*.html (outside the
+     generated `ds-tokens` block and `drift-ok` exemptions) or in Swift (outside ThemeBridge.swift and Tokens.swift).
  10. No `@State` / `@Observable` in Swift: SwiftUI macros the Command Line Tools swiftc can't expand (use @StateObject).
 """
 import ast
-import json
 import os
 import re
 import shutil
@@ -96,6 +94,9 @@ def _has_swift_interp(call_text):
     return bool(re.search(r"\\#*\(", call_text))
 
 
+_SAFE_ZERO_ARG_EVAL_RE = re.compile(r'^\(\s*"[A-Za-z_$][\w$.]*\(\s*\)"\s*\)$')
+
+
 def check_swift_eval_js(root=ROOT):
     errs = []
     root = Path(root)
@@ -109,9 +110,13 @@ def check_swift_eval_js(root=ROOT):
             call_text, end_idx = _extract_swift_call_arg(text, m.end() - 1)
             line_end = text.find("\n", end_idx)
             tail = text[end_idx : len(text) if line_end == -1 else line_end]
-            if _has_swift_interp(call_text) and "// safety-ok" not in (call_text + tail):
-                lineno = text[: m.start()].count("\n") + 1
+            if "// safety-ok" in (call_text + tail):
+                continue
+            lineno = text[: m.start()].count("\n") + 1
+            if _has_swift_interp(call_text):
                 errs.append(f"{path.relative_to(root)}:{lineno}: raw interpolation in evaluateJavaScript (use callJS/callJSRawJSON)")
+            elif not _SAFE_ZERO_ARG_EVAL_RE.fullmatch(call_text):
+                errs.append(f"{path.relative_to(root)}:{lineno}: raw evaluateJavaScript(...) call (use callJS/callJSRawJSON or mark // safety-ok)")
     return errs
 
 
@@ -193,7 +198,7 @@ def check_stage_web_isolated(root=ROOT):
 def check_python_shell_true(root=ROOT):
     errs = []
     root = Path(root)
-    py_files = sorted((root / "scripts").glob("*.py")) if (root / "scripts").is_dir() else []
+    py_files = sorted((root / "scripts").rglob("*.py")) if (root / "scripts").is_dir() else []
     kokoro = root / "app" / "kokoro.py"
     if kokoro.is_file():
         py_files.append(kokoro)
@@ -296,7 +301,6 @@ def check_js_unsafe_patterns(root=ROOT):
     return errs
 
 
-DRIFT_BASELINE = "scripts/drift_baseline.json"
 DRIFT_HTML = {
     "colour": r"#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{3})(?![\w-])|\b(?:rgba?|hsla?|oklch)\(",
     "font_size": r"font-size:\s*[\d.]+px|\bfont:\s*(?:\d{3}\s+)?[\d.]+px",
@@ -335,41 +339,15 @@ def drift_counts(root=ROOT):
     return out
 
 
-def load_drift_baseline(root=ROOT):
-    path = Path(root) / DRIFT_BASELINE
-    return json.loads(path.read_text()) if path.is_file() else None
-
-
 def check_drift(root=ROOT):
-    """Fail when any file uses more literal design values than its baseline, or the baseline is missing."""
-    base = load_drift_baseline(root)
-    if base is None:
-        return [f"{DRIFT_BASELINE} is missing: restore it from git (`--update-drift --allow-raise` only to bootstrap)"]
+    """Fail when any file uses literal design values that bypass the design tokens."""
     errs = []
     for rel, counts in drift_counts(root).items():
         for kind, n in counts.items():
-            allowed = base.get(rel, {}).get(kind, 0)
-            if n > allowed:
-                errs.append(f"{rel}: {n} literal {kind} values (baseline {allowed}); use a --ds-* / DS token "
+            if n > 0:
+                errs.append(f"{rel}: {n} literal {kind} values; use a --ds-* / DS token "
                             "from brand/DESIGN.md instead")
     return errs
-
-
-def drift_fell(root=ROOT):
-    """Files and kinds now below their baseline, so the baseline can be lowered."""
-    base = load_drift_baseline(root) or {}
-    return [f"{rel} {kind}" for rel, counts in drift_counts(root).items() for kind, n in counts.items()
-            if n < base.get(rel, {}).get(kind, 0)]
-
-
-def update_drift(root=ROOT, allow_raise=False):
-    """Lower the baseline to today's counts. A count only rises (or a new file gets one) with `allow_raise`."""
-    path, counts, base = Path(root) / DRIFT_BASELINE, drift_counts(root), load_drift_baseline(root)
-    if base is not None and not allow_raise:
-        counts = {rel: {k: min(n, base.get(rel, {}).get(k, 0)) for k, n in kinds.items()}
-                  for rel, kinds in counts.items()}
-    path.write_text(json.dumps(counts, indent=1, sort_keys=True) + "\n")
-    return path
 
 
 def check_gl_layering(root=ROOT):
@@ -414,18 +392,12 @@ def run_all(root=ROOT):
 
 
 def main():
-    if "--update-drift" in sys.argv[1:]:
-        print(f"ok  wrote {update_drift(ROOT, '--allow-raise' in sys.argv[1:]).relative_to(ROOT)}")
-        return
     errs = run_all(ROOT)
     if errs:
         for e in errs:
             print(f"SAFETY FAIL: {e}", file=sys.stderr)
         sys.exit(1)
     print(f"ok  safety checks passed ({len(swift_files())} Swift file(s), 3 HTML pages, JS syntax, scripts/, drift)")
-    fell = drift_fell(ROOT)
-    if fell:
-        print(f"note: token drift fell ({', '.join(fell)}); lower the baseline with `check_safety.py --update-drift`")
 
 
 if __name__ == "__main__":

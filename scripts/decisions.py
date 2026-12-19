@@ -28,6 +28,7 @@ import contextlib
 import datetime
 import fcntl
 import hashlib
+import importlib
 import json
 import math
 import os
@@ -46,18 +47,70 @@ import diag  # noqa: E402
 from _gl import paths as _paths
 
 
+_last_dynamic_state: Path | None = None
+
+
 def _state() -> Path:
-    return globals().get("STATE") or _paths.home()
+    override = globals().get("STATE")
+    if override is not None:
+        if override is _last_dynamic_state:
+            globals().pop("STATE", None)
+            return _paths.home()
+        return override
+    return _paths.home()
 
 
 def __getattr__(name: str):
+    global _last_dynamic_state
     if name == "STATE":
-        return _paths.home()
+        p = _paths.home()
+        _last_dynamic_state = p
+        return p
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 FIELDS = ("workspace", "worktree_id", "repo", "forge", "branch", "role", "step", "owner", "mr", "mr_host", "_stale_forge", "goal", "sha", "target_branch")
 # what the app sends for an answer to a ping: Greenlight.swift answer() and reply(to:)
 REPLY = {"inbox": '(Replying to your question: "', "notification": '(Replying to your notification: "'}
 REPLY_RE = re.compile(r'\(Replying to your (?:question|notification): "(.*)"\)\n(.*)', re.S)
+
+# Tier-1 decision action helpers & dependency-inversion hooks (breaks static cycle with asks/autonomy/fullsend).
+LATE_SECS = 24 * 3600
+TICK_OWN = ("tell", "fix", "verify", "accept", "fresh", "park")
+TICK_KINDS = ("agent-stuck",)
+_HOOKS: dict[str, Any] = {}
+
+
+def register_hooks(**hooks: Any) -> dict[str, Any]:
+    """Register or clear (None) runtime callbacks for Tier-2+ modules (asks, autonomy, fullsend)."""
+    prev = {k: _HOOKS.get(k) for k in hooks}
+    for k, fn in hooks.items():
+        if fn is None:
+            _HOOKS.pop(k, None)
+        else:
+            _HOOKS[k] = fn
+    return prev
+
+
+def _hook(name: str, mod_name: str, attr_name: str) -> Any:
+    """Resolve an inverted callback, falling back to lazy module lookup when unregistered."""
+    if name in _HOOKS:
+        return _HOOKS[name]
+    mod = importlib.import_module(mod_name)
+    return getattr(mod, attr_name)
+
+
+def chosen(rec: dict[str, Any]) -> dict[str, Any] | None:
+    """The act an answered record picked, or None (typed words, or a question with none)."""
+    i = rec.get("picked")
+    acts = rec.get("acts") or []
+    return acts[i] if isinstance(i, int) and not isinstance(i, bool) and 0 <= i < len(acts) else None
+
+
+def by_tick(rec: dict[str, Any]) -> bool:
+    """Whether the tick carries this answer out, so Chief must not."""
+    act = chosen(rec)
+    if act and str(rec.get("key") or "").startswith("@undo:") and act["id"] not in (*TICK_OWN, "leave"):
+        return False
+    return bool(act and (act["id"] in (*TICK_OWN, "leave") or (act["id"].startswith("o") and rec.get("kind") in TICK_KINDS)))
 
 
 def file():
@@ -321,8 +374,8 @@ def record(text, via, key=None, ws=(), kind=None, also="", infer_ws=True):
     # one workspace: its situation. Several: what they share (the repo, the step), and each one's own under "workspaces"
     rec |= {f: (v.pop() if len(v := {s[f] for s in sits}) == 1 else None) for f in FIELDS}
     if ":publish@" in (key or "") and rec.get("worktree_id"):
-        import fullsend  # noqa: PLC0415
-        rec["fs_generation"] = fullsend.generation({"id": rec["worktree_id"], "branch": rec.get("branch")})
+        gen_fn = _hook("fullsend_generation", "fullsend", "generation")
+        rec["fs_generation"] = gen_fn({"id": rec["worktree_id"], "branch": rec.get("branch")})
     if len(sits) > 1:
         rec["workspaces"] = sits
     return rec | {"answer": None, "answered": None, "answer_via": None, "choice": None, "closed": None}
@@ -380,9 +433,8 @@ def _pending_loop(r, rec, *, held=None):
     """A queued Park or fresh launch owns an unchanged diagnostic until the tick claims it."""
     if not (r.get("loop_snapshot") and r.get("answered") and not r.get("did") and not r.get("closed")):
         return False
-    import asks  # noqa: PLC0415
-    return (time.time() - r["answered"] <= asks.LATE_SECS and _same_ping(r, rec, held=held)
-            and (asks.chosen(r) or {}).get("id") in ("park", "fresh"))
+    return (time.time() - r["answered"] <= LATE_SECS and _same_ping(r, rec, held=held)
+            and (chosen(r) or {}).get("id") in ("park", "fresh"))
 
 
 def asked(text, via="ping", key=None, ws=(), kind=None, chat=None, proposal=None, infer_ws=True, extra=None):
@@ -516,13 +568,15 @@ def _stale_diagnostic(rec):
     """Chief has no run_answers tick to validate the diagnostic before an answer resets the budget."""
     if not rec.get("loop_breaker"):
         return None
-    import asks  # noqa: PLC0415
+    check_fn = _hook("still_current", "asks", "_still_current")
     try:
-        asks._still_current({"id": rec.get("worktree_id"), "branch": rec.get("branch"), "goal": rec.get("goal"),
-                             "next": {"step": rec.get("step")}, "mr": {"sha": rec.get("sha")},
-                             "_loop_snapshot": rec.get("loop_snapshot", {})})
-    except asks.StaleAnswer as exc:
-        return str(exc)
+        check_fn({"id": rec.get("worktree_id"), "branch": rec.get("branch"), "goal": rec.get("goal"),
+                  "next": {"step": rec.get("step")}, "mr": {"sha": rec.get("sha")},
+                  "_loop_snapshot": rec.get("loop_snapshot", {})})
+    except Exception as exc:
+        if type(exc).__name__ == "StaleAnswer":
+            return str(exc)
+        raise
     return None
 
 
@@ -603,15 +657,16 @@ def _apply_promotion_reply(r, answer, via):
     c = choice(r.get("options") or (), answer)
     if c is None:
         return None
-    import autonomy  # noqa: PLC0415
     if r["answer"] is not None and r.get("did") == "done":
-        said = autonomy.promotion_said(rk, r[rk], c)
+        said = _hook("promotion_said", "autonomy", "promotion_said")(rk, r[rk], c)
         if said is None:
             return None
-        return said, autonomy.promotion_never_kind(rk, r[rk], c)
+        return said, _hook("promotion_never_kind", "autonomy", "promotion_never_kind")(rk, r[rk], c)
     if r.get("did"):
         return None
-    said, never_kind = autonomy.apply_promotion_choice(r[rk], c, rec_kind=rk, record_id=r.get("id"))
+    said, never_kind = _hook("apply_promotion_choice", "autonomy", "apply_promotion_choice")(
+        r[rk], c, rec_kind=rk, record_id=r.get("id")
+    )
     if said is None:
         return None
     if r["answer"] is None:
@@ -624,8 +679,7 @@ def _finish_promotion(promo_done):
     """Post-lock cleanup after a promotion/demotion option pick: close sibling open promotions if 'never' was picked."""
     rid, said, never_kind = promo_done
     if never_kind:
-        import autonomy  # noqa: PLC0415
-        autonomy.close_open_promotions(never_kind, exclude_id=rid)
+        _hook("close_open_promotions", "autonomy", "close_open_promotions")(never_kind, exclude_id=rid)
     return rid, said
 
 
@@ -634,7 +688,6 @@ def deliver(message):
     {"did": "tick", "said", "agent"}: the tick carries it out, due now (agent: an agent gets work from it); {"did": "chief"}: Chief
     acts on it, so the app sends it to the chat as well (recorded already unless it isn't a ping's); {"did": "stale", "why"}: not
     recorded, that question no longer stands. Its head and goal are checked again when the tick carries it out (asks.run_answers)."""
-    import asks  # noqa: PLC0415
     import microtick  # noqa: PLC0415
     message = reply_of(message)
     via, prefix = next(((v, p) for v, p in REPLY.items() if message.startswith(p)), (None, None))
@@ -661,12 +714,12 @@ def deliver(message):
             if (promo := _apply_promotion_reply(r, answer, via)) is not None:
                 promo_done = (r["id"], promo[0], promo[1])
             else:
-                tick = asks.by_tick(_pick(dict(r), answer)) and microtick.orchestrator_enabled()
+                tick = by_tick(_pick(dict(r), answer)) and microtick.orchestrator_enabled()
                 if r["answer"] is None and not tick and (why := _stale_diagnostic(r)):
                     return {"did": "stale", "why": why}
                 if r["answer"] is None:  # else a retry of what's recorded: it stands, and runs once (run_answers claims it)
                     settle(r, answer, via, now=tick)
-                act = asks.chosen(r)
+                act = chosen(r)
     if claimed_review is not None:
         return _deliver_fleet_review(*claimed_review)
     if promo_done is not None:
@@ -677,13 +730,12 @@ def deliver(message):
     with contextlib.suppress(Exception):
         import auto  # noqa: PLC0415
         auto.drain_microticks()  # the tick that carries it out starts now, not at the next minute's timer
-    return {"did": "tick", "id": r["id"], "said": _said(act), "agent": act["id"] in ("tell", "fix", "verify", "fresh")}
+    return {"did": "tick", "id": r["id"], "said": _said(act), "agent": (act or {}).get("id") in ("tell", "fix", "verify", "fresh")}
 
 
 def tick_answer(message):
     """A reply that picks an answer the orchestrator's tick carries out: recorded here, and what it does returned for the chat to
     say, so no Chief turn acts on it as well. None: a reply for Chief (typed words, a kind the tick doesn't read, no orchestrator)."""
-    import asks  # noqa: PLC0415
     import microtick  # noqa: PLC0415
     message = reply_of(message)
     via, prefix = next(((v, p) for v, p in REPLY.items() if message.startswith(p)), (None, None))
@@ -697,10 +749,10 @@ def tick_answer(message):
         if (promo := _apply_promotion_reply(hit[0], hit[1], via)) is not None:
             promo_done = (hit[0]["id"], promo[0], promo[1])
         else:
-            if not microtick.orchestrator_enabled() or not asks.by_tick(_pick(dict(hit[0]), hit[1])):
+            if not microtick.orchestrator_enabled() or not by_tick(_pick(dict(hit[0]), hit[1])):
                 return None
             settle(hit[0], hit[1], via)
-            act = asks.chosen(hit[0])
+            act = chosen(hit[0])
     if promo_done is not None:
         return _finish_promotion(promo_done)[1]
     return _said(act)
@@ -876,9 +928,9 @@ def _sync_autonomy_outcomes(owe):
     the read and the clear: an older scorer can't clear a marker a newer one set before its write) and then autonomy's lock
     (the order autonomy.act takes them): re-assert the pending marker (owe), read decisions.jsonl afresh and strictly, copy,
     clear. A failed read or copy raises and leaves the marker for the next run."""
-    import autonomy  # noqa: PLC0415 - lazy: autonomy imports decisions at load
+    record_fn = _hook("record_autonomy_outcomes", "autonomy", "record_outcomes")
     with _decisions_lock():
-        return autonomy.record_outcomes(lambda: _outcomes_of(_read_strict(file())), _state() / _PENDING_COPY, owe)
+        return record_fn(lambda: _outcomes_of(_read_strict(file())), _state() / _PENDING_COPY, owe)
 
 
 def _carried_out_at(r):

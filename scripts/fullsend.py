@@ -32,6 +32,7 @@ import uuid
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import decisions  # noqa: E402
 import diag  # noqa: E402
 
 from _gl import paths as _paths
@@ -471,7 +472,6 @@ def push_approval(row, sha):
     an answer that sends an agent to finish the branch and push it, for that commit and what it adds on top. Your newest answer
     decides: a question still open takes nothing back, since the push you approved may be running behind it."""
     import asks  # noqa: PLC0415
-    import decisions  # noqa: PLC0415
     import local_gates  # noqa: PLC0415
     m, mr = entry(row), row.get("mr") or {}
     if not m or not sha or not mr.get("sha"):
@@ -497,7 +497,6 @@ def push_approval(row, sha):
 
 def publication_undo(row, sha, status):
     """A withdrawal blocks in-flight pushes until answered, even when the checkout temporarily changes."""
-    import decisions  # noqa: PLC0415
     key = hold_key(row, sha, status)
     rec = next((d for d in reversed(decisions.load()) if str(d.get("key") or "").startswith(key)), None)
     if rec and rec.get("undo_of") and rec.get("answer") is None and publication_current(row, rec):
@@ -511,7 +510,6 @@ def left_local(row, sha, status):
     target moves (a new commit, PR head or state asks afresh). Only your reply counts: a model answering for you never
     stops the work for good."""
     import asks  # noqa: PLC0415
-    import decisions  # noqa: PLC0415
     m, prefix = entry(row), hold_key(row, sha, status)
     if not m or not sha:
         return False
@@ -1021,6 +1019,8 @@ def main(argv=None):
     print(json.dumps(out))
     return 0 if out.get("ok") else 1
 
+
+decisions.register_hooks(fullsend_generation=lambda *a, **kw: generation(*a, **kw))
 
 if __name__ == "__main__":
     diag.install("fullsend")

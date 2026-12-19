@@ -44,10 +44,10 @@ lint: ## ruff bug/security lint, static safety checks, design tokens, JS static 
 # The Swift typecheck (below, or on tryout.host off a Mac) runs after the whole-tree mypy ratchet, here on any host
 typecheck: typecheck-py
 
-typecheck-py: ## mypy on all of scripts/, per-file error counts may only fall (scripts/mypy_baseline.json)
+typecheck-py: ## strict zero-error mypy check on all of scripts/
 	$(PY) scripts/mypy_ratchet.py
 
-check-diff: ## diff-scoped quality ratchet (stricter lint, mypy, function size, Swift evalJS)
+check-diff: ## diff-scoped quality ratchet (stricter lint, mypy, function size, shellcheck)
 	$(PY) scripts/check_diff_quality.py
 
 coverage: coverage-py ## Python tests with combined coverage.xml (>= 85% total / >= 80% per file)

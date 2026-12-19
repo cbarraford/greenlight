@@ -111,14 +111,6 @@ def settle():
     return n
 
 
-def is_orca():
-    return name() == "orca"
-
-
-def is_native():
-    return name() == "native"
-
-
 def get(n=None):
     """The backend module for n (default: the one in use); KeyError for a name that isn't one."""
     c = canonical(n) if n else name()

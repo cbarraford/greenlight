@@ -14,8 +14,6 @@ def test_frame_shares_display_data_and_refreshes_it(gl_home, monkeypatch):
     live = seed(dash, 30, False)
     monkeypatch.setattr(dash, "autorun", lambda: {f"repo-{i}": {"ci": 0} for i in range(10)})
     monkeypatch.setattr(dash, "live_agents", lambda *, frame: live if frame else None)
-    monkeypatch.setattr(dash, "ades", lambda: ["native"])
-    monkeypatch.setattr(dash.ade, "is_native", lambda: True)
     monkeypatch.setattr(dash, "mark_external", lambda rows: None)
     monkeypatch.setattr(dash, "host_metrics_now", lambda: None)
     with patch.object(dash.fullsend, "load", wraps=dash.fullsend.load) as loads, \
@@ -79,8 +77,6 @@ def test_detail_matches_board_and_preserves_nested_session_ownership(gl_home, mo
 def _paired_frame(monkeypatch, live):
     """Use the same isolated, native listing for Center and Basement."""
     monkeypatch.setattr(dash, "live_agents", lambda *, frame: live if frame else None)
-    monkeypatch.setattr(dash, "ades", lambda: ["native"])
-    monkeypatch.setattr(dash.ade, "is_native", lambda: True)
     monkeypatch.setattr(dash, "mark_external", lambda rows: None)
     monkeypatch.setattr(dash, "host_metrics_now", lambda: None)
     monkeypatch.setattr(dash, "usage_now", lambda since=0: [])

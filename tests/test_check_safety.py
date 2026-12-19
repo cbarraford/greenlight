@@ -36,7 +36,6 @@ def make_clean_repo(tmp: Path):
             '<script>const ok = 1 + 2;</script>\n'
         )
     (tmp / "tests" / "test_ok.cjs").write_text("const x = 42;\n")
-    (tmp / "scripts" / "drift_baseline.json").write_text("{}\n")
 
 
 def init_git(repo: Path):
@@ -64,8 +63,19 @@ with tempfile.TemporaryDirectory() as td:
     )
     eval_errs = check_safety.check_swift_eval_js(root)
     assert len(eval_errs) == 8, eval_errs
+    # Also catches raw non-interpolated concatenation, variable arguments, and multi-statement JS while allowing safe zero-arg calls
     (root / "app" / "Sources" / "App.swift").write_text(
         'web.evaluateJavaScript("mc.open(\\"\\(name)\\")") // safety-ok\n'
+        'web.evaluateJavaScript("term.focus()")\n'
+        'web.evaluateJavaScript("mc.run(" + untrusted + ")")\n'
+        'web.evaluateJavaScript(expr)\n'
+        'web.evaluateJavaScript("alert(1); term.focus()")\n'
+    )
+    raw_errs = check_safety.check_swift_eval_js(root)
+    assert [e.split(":")[1] for e in raw_errs] == ["3", "4", "5"], raw_errs
+    (root / "app" / "Sources" / "App.swift").write_text(
+        'web.evaluateJavaScript("mc.open(\\"\\(name)\\")") // safety-ok\n'
+        'web.evaluateJavaScript("term.focus()")\n'
     )
     assert check_safety.check_swift_eval_js(root) == []
 
@@ -124,12 +134,15 @@ with tempfile.TemporaryDirectory() as td:
     )
     assert len(check_safety.check_stage_web_isolated(root)) == 1
 
-    # 5. Catches unapproved shell=True in scripts/ AND app/kokoro.py
+    # 5. Catches unapproved shell=True in scripts/, scripts subpackages, AND app/kokoro.py
     (root / "scripts" / "bad.py").write_text('subprocess.run("ls", shell=True)\n')
+    (root / "scripts" / "_gl").mkdir()
+    (root / "scripts" / "_gl" / "bad_sub.py").write_text('os.system("ls")\n')
     (root / "app" / "kokoro.py").write_text('subprocess.run("echo", shell=True)\n')
     sh_errs = check_safety.check_python_shell_true(root)
-    assert len(sh_errs) == 2, sh_errs
+    assert len(sh_errs) == 3, sh_errs
     (root / "scripts" / "bad.py").write_text('subprocess.run("ls", shell=True)  # noqa: S602\n')
+    (root / "scripts" / "_gl" / "bad_sub.py").unlink()
     (root / "app" / "kokoro.py").unlink()
     assert check_safety.check_python_shell_true(root) == []
 
@@ -181,13 +194,21 @@ with tempfile.TemporaryDirectory() as td:
     f_both.unlink()
     assert run_py_tests.main(["--tests-dir", str(d)]) == 0
 
+    # UI suite prefix matching excludes test_uitest_relaunch.py but keeps test_uitest_unit.py
+    assert run_py_tests.is_ui_suite("test_uitest.py")
+    assert run_py_tests.is_ui_suite("test_uitest_l1.py")
+    assert run_py_tests.is_ui_suite("test_uitest_palette.py")
+    assert run_py_tests.is_ui_suite("test_uitest_relaunch.py")
+    assert not run_py_tests.is_ui_suite("test_uitest_unit.py")
+    assert not run_py_tests.is_ui_suite("test_other.py")
+
     # Empty and SyntaxError test files fail cleanly without crashing collection
     (d / "test_empty.py").write_text('"""doc only"""\ndef helper():\n    return 1\n')
     assert run_py_tests.classify_test_file(d / "test_empty.py") == "empty"
     (d / "test_syntax.py").write_text("def broken(:\n")
     assert run_py_tests.main(["--tests-dir", str(d)]) == 1
 
-# 9. check_diff_quality: Swift evalJS strictness, hunk-safe parsing, staged blobs, base-ref fail-closed, legacy sigs
+# 9. check_diff_quality: hunk-safe parsing, staged blobs, base-ref fail-closed, legacy sigs
 sample_diff = """diff --git a/app/Sources/App.swift b/app/Sources/App.swift
 --- a/app/Sources/App.swift
 +++ b/app/Sources/App.swift
@@ -200,9 +221,6 @@ sample_diff = """diff --git a/app/Sources/App.swift b/app/Sources/App.swift
 """
 added = check_diff_quality.parse_added_lines(sample_diff)
 assert list(added["app/Sources/App.swift"]) == [11, 12, 13, 14, 15], added
-swift_errs = check_diff_quality.check_new_swift_eval_js(added)
-assert len(swift_errs) == 3, swift_errs
-assert all(f":{ln}:" in "".join(swift_errs) for ln in (11, 14, 15)), swift_errs
 
 # Adding literal `++ /dev/null` inside a hunk must not corrupt parse_added_lines
 tricky_diff = """diff --git a/scripts/m.py b/scripts/m.py

@@ -1,0 +1,220 @@
+"""Shared data-source seam and lightweight stat-cached I/O for ``dash_rpc``."""
+
+from __future__ import annotations
+
+import contextlib
+import contextvars
+import json
+import re
+import sys
+import threading
+from pathlib import Path
+from typing import Any
+
+NAME_RE = re.compile(r"^[\w.@+/-]{1,200}\Z")
+SESSION_RE = re.compile(r"^mc-[\w-]{1,64}\Z")  # a Basement pane's tmux session (the page names them mc-…)
+TASK_ID_RE = re.compile(r"^t-[0-9a-f]{4,32}\Z")
+HIST_RE = re.compile(r"^- (\d{4}-\d\d-\d\d \d\d:\d\d) (.*)")
+
+_CACHE_LOCK = threading.Lock()
+_LAST_JSON_CACHE: dict[str, tuple[tuple[int, ...], dict[str, Any]]] = {}
+_JSON_FILE_CACHE: dict[str, tuple[tuple[int, ...], str]] = {}
+_CACHE_MAX = 256
+
+
+class DashDataSource:
+    """Injectable hook table for ``dash_rpc`` domain functions.
+
+    Any non-``None`` keyword argument overrides default resolution for that hook
+    name (for example ``live_agents``, ``waiting_term``, ``board``, ``DASH``).
+    """
+
+    def __init__(self, **hooks: Any) -> None:
+        self.hooks: dict[str, Any] = {k: v for k, v in hooks.items() if v is not None}
+
+    def get(self, name: str, default: Any = None) -> Any:
+        return self.hooks.get(name, default)
+
+    def with_overrides(self, **hooks: Any) -> DashDataSource:
+        merged = {**self.hooks, **{k: v for k, v in hooks.items() if v is not None}}
+        return DashDataSource(**merged)
+
+
+_ACTIVE_SOURCE: contextvars.ContextVar[DashDataSource | None] = contextvars.ContextVar(
+    "dash_rpc_active_source",
+    default=None,
+)
+_DEFAULT_SOURCE = DashDataSource()
+
+
+def default_source() -> DashDataSource:
+    """Return the empty default ``DashDataSource`` (resolves live implementations)."""
+    return _DEFAULT_SOURCE
+
+
+def current_source() -> DashDataSource | None:
+    """Return the context-local ``DashDataSource`` if one is active."""
+    return _ACTIVE_SOURCE.get()
+
+
+@contextlib.contextmanager
+def use_source(source: DashDataSource):
+    """Temporarily bind ``source`` as the active ``DashDataSource`` in this context."""
+    tok = _ACTIVE_SOURCE.set(source)
+    try:
+        yield source
+    finally:
+        _ACTIVE_SOURCE.reset(tok)
+
+
+def bind_source(source: DashDataSource | None):
+    """Context manager that binds ``source`` when provided, else is a no-op."""
+    return use_source(source) if source is not None else contextlib.nullcontext()
+
+
+def resolve(name: str, fallback: Any = None, *, source: DashDataSource | None = None) -> Any:
+    """Resolve a hook or attribute by name.
+
+    Precedence:
+      1. Explicit ``source`` passed to the caller.
+      2. Context-local source bound via ``use_source(...)``.
+      3. An attribute explicitly set on ``sys.modules['dash'].__dict__``
+         (preserves legacy ``monkeypatch.setattr(dash, ...)`` tests).
+      4. ``fallback``.
+    """
+    if source is not None and name in source.hooks:
+        return source.hooks[name]
+    active = _ACTIVE_SOURCE.get()
+    if active is not None and name in active.hooks:
+        return active.hooks[name]
+    dash_mod = sys.modules.get("dash")
+    if dash_mod is not None and name in dash_mod.__dict__:
+        return dash_mod.__dict__[name]
+    return fallback
+
+
+def sync_dash_attr(name: str, value: Any) -> None:
+    """Mirror a mutable state attribute onto ``dash.__dict__`` when ``dash`` is loaded."""
+    dash_mod = sys.modules.get("dash")
+    if dash_mod is not None:
+        dash_mod.__dict__[name] = value
+
+
+def safe(name: str) -> str:
+    return re.sub(r"[^\w.@+-]", "_", name)
+
+
+def dash_dir(*, source: DashDataSource | None = None) -> Path:
+    from _gl.paths import state_path  # noqa: PLC0415
+
+    override = resolve("DASH", None, source=source)
+    return Path(override) if override else state_path("dash")
+
+
+def clear_caches() -> None:
+    """Clear in-process stat-keyed caches (used by tests and explicit resets)."""
+    import dashboard_thumbs  # noqa: PLC0415
+
+    with _CACHE_LOCK:
+        _LAST_JSON_CACHE.clear()
+        _JSON_FILE_CACHE.clear()
+    dashboard_thumbs.clear_cache()
+
+
+def _stat_key(p: Path) -> tuple[int, ...] | None:
+    import diag  # noqa: PLC0415
+
+    try:
+        return diag.stat_key(p, p.stat())
+    except OSError:
+        return None
+
+
+def _clone_last_json(data: dict[str, Any]) -> dict[str, Any]:
+    """Fast shallow clone of last.json and its mutable row/agent/next dicts."""
+    if not isinstance(data, dict):
+        return data
+    raw_rows = data.get("rows")
+    if not isinstance(raw_rows, list):
+        return dict(data)
+    rows = [
+        {
+            **r,
+            **({"agent": dict(r["agent"])} if isinstance(r.get("agent"), dict) else {}),
+            **({"next": dict(r["next"])} if isinstance(r.get("next"), dict) else {}),
+        }
+        if isinstance(r, dict)
+        else r
+        for r in raw_rows
+    ]
+    return {**data, "rows": rows}
+
+
+def _load_last_json(*, copy_data: bool = True) -> dict[str, Any]:
+    """Stat-cached reader for ``$GREENLIGHT_HOME/last.json``."""
+    import diag  # noqa: PLC0415
+    import greenlight  # noqa: PLC0415
+
+    p = greenlight.STATE / "last.json"
+    st = p.stat()  # raises FileNotFoundError when absent, matching callers
+    skey = diag.stat_key(p, st)
+    pk = str(p)
+    with _CACHE_LOCK:
+        hit = _LAST_JSON_CACHE.get(pk)
+        if hit and hit[0] == skey:
+            return _clone_last_json(hit[1]) if copy_data else hit[1]
+    data = json.loads(p.read_text())
+    if isinstance(data, dict):
+        with _CACHE_LOCK:
+            if len(_LAST_JSON_CACHE) >= 8:
+                _LAST_JSON_CACHE.clear()
+            _LAST_JSON_CACHE[pk] = (skey, data)
+    return _clone_last_json(data) if copy_data else data
+
+
+def _read_cached_json_file(
+    p: Path,
+    *,
+    max_bytes: int | None = None,
+    no_symlink: bool = False,
+) -> dict[str, Any] | None:
+    if no_symlink and p.is_symlink():
+        return None
+    skey = _stat_key(p)
+    if skey is None or (max_bytes is not None and skey[2] > max_bytes):
+        return None
+    pk = str(p)
+    with _CACHE_LOCK:
+        hit = _JSON_FILE_CACHE.get(pk)
+        if hit and hit[0] == skey:
+            return json.loads(hit[1])
+    try:
+        text = p.read_text()
+        raw = json.loads(text)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+    with _CACHE_LOCK:
+        if len(_JSON_FILE_CACHE) >= _CACHE_MAX:
+            _JSON_FILE_CACHE.clear()
+        _JSON_FILE_CACHE[pk] = (skey, text)
+    return raw
+
+
+def _scanned_row_for(*, worktree_id: str | None = None, path: str | None = None) -> dict[str, Any]:
+    """Look up a keyed row from last.json by worktree id or path (empty dict if unavailable)."""
+    import greenlight  # noqa: PLC0415
+    import ws_state  # noqa: PLC0415
+
+    try:
+        rows = json.loads((greenlight.STATE / "last.json").read_text()).get("rows") or []
+    except (OSError, ValueError):
+        return {}
+    valid = [r for r in rows if isinstance(r, dict) and r.get("id") and r.get("name")]
+    keyed = ws_state.keyed(valid, migrate=False) if valid else []
+    if worktree_id:
+        return next((r for r in keyed if r.get("id") == worktree_id), {})
+    if path:
+        return next((r for r in keyed if r.get("path") == path), {})
+    return {}

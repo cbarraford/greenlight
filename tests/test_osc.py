@@ -254,12 +254,3 @@ def test_ade_basement_uses_osc7501_sidecar():
             with (mock.patch.object(ade_basement, "HOME", home),
                   mock.patch.object(ade_basement, "tmux", return_value="• Should I push?\n\n› \n")):
                 assert ade_basement.pane_states(err_pane)["mc-err"]["state"] == want, status
-
-
-if __name__ == "__main__":
-    test_osc7501_parse_and_format()
-    test_osc7577_resume_and_security()
-    test_osc133_osc8_and_chunk_carry()
-    test_session_state_sidecar_and_pane_log_integration()
-    test_ade_basement_uses_osc7501_sidecar()
-    print("ok  test_osc.py")

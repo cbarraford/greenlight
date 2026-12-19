@@ -7,7 +7,7 @@
     placement.py recreate <name> [--execute]               a misplaced workspace again on this machine: the same
                                                            goal, branch and first agent. Prints the plan; --execute runs it
 
-Chief creates workspaces through `greenlight.py ade worktree create`, which pins them here (greenlight.place_here).
+Chief creates workspaces through `greenlight.py ade worktree create` on this machine.
 An Orca workspace's agent runs in its Orca runtime's terminals, not in `tmux -L greenlight` (that's the Basement's):
 on an Orca host, `orca worktree ps` (or this script) is the check, not `tmux ls`. A recreated workspace leaves the
 old one where it is: delete it once the new one has picked up the work.
@@ -18,33 +18,16 @@ import json
 import os
 import subprocess
 import sys
-import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import ade  # noqa: E402
 import diag  # noqa: E402
 import greenlight  # noqa: E402
 
-_MACHINES: dict = {"at": 0.0, "map": {}}
-MACHINES_TTL = 300  # dash.py's stream asks every few seconds; hosts change when you pair one
-
 
 def machines(fresh=False):
-    """{hostId: machine name} for the ADE in use. Only Orca has hosts; every other ADE runs where greenlight does.
-    An Orca that can't say keeps `local` as this machine, or as ORCA_ENVIRONMENT's name when that picks another runtime."""
-    if not ade.is_orca():
-        return {"local": greenlight.here()}
-    if not fresh and _MACHINES["map"] and time.time() - _MACHINES["at"] < MACHINES_TTL:
-        return _MACHINES["map"]
-    try:
-        hosts = greenlight.orca("host", "list", timeout=20).get("hosts") or []
-    except Exception:  # noqa: BLE001 - an older Orca with no `host list`, or one that isn't up
-        hosts = []
-    out = {h["id"]: h.get("machineName") or h.get("name") or h["id"] for h in hosts if isinstance(h, dict) and h.get("id")}
-    out["local"] = out.get("local") or os.environ.get("ORCA_ENVIRONMENT") or greenlight.here()
-    _MACHINES.update(at=time.time(), map=out)
-    return out
+    """{hostId: machine name}: the native backend runs on this machine."""
+    return {"local": greenlight.here()}
 
 
 def expected(ms):
@@ -90,10 +73,8 @@ def rows(worktrees, ms, expect, every=False):
 
 
 def setups():
-    """Orca's project setups by repoId: which project each checkout is, so a recreate picks the same repo."""
-    if not ade.is_orca():
-        return {}
-    return {x.get("repoId"): x for x in greenlight.project_setups() or []}
+    """Native workspaces carry no Orca project setups."""
+    return {}
 
 
 def local_repo(worktrees, ms, w, expect, sts):

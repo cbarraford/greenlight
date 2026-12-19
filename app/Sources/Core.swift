@@ -2209,16 +2209,15 @@ final class Core: ObservableObject {
         return Deadline(at: at, label: label, choice: choice)
     }
 
-    static let notifyWhyTokens: Set<String> = ["shown", "quiet", "policy_desk", "policy_board", "replaced", "away", "budget", "project"]
-    static let pingOpenViaTokens: Set<String> = ["banner", "glance", "queue", "inbox", "board"]
+    static let notifyWhyTokens: Set<String> = TelemetryGen.notifyWhyTokens
+    static let pingOpenViaTokens: Set<String> = TelemetryGen.pingOpenViaTokens
     static var suppressNotifyDiag: Bool { (devDir != nil || (selftest && !unittest)) && !uitest }
 
     /// A ping kind token safe for Diag (lowercase enum-like token, never free text, long IDs or workspace names).
     static func normalizePingKind(_ raw: String?, key: String? = nil) -> String {
-        let isLong: (String) -> Bool = { $0.range(of: #"[a-z0-9]{25,}"#, options: .regularExpression) != nil }
         if let s = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
            s.range(of: #"^[a-z0-9][a-z0-9_.:+-]{0,47}$"#, options: .regularExpression) != nil,
-           !isLong(s) {
+           !TelemetryGen.isLong(s) {
             return s
         }
         if let k = key, k.hasPrefix("@") {
@@ -2227,7 +2226,7 @@ final class Core: ObservableObject {
                 .replacingOccurrences(of: #"[^a-z0-9]+"#, with: "-", options: .regularExpression)
                 .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
                 .replacingOccurrences(of: #"(-[\d.]+[a-z]?)+$"#, with: "", options: .regularExpression)
-            if !slug.isEmpty, slug.count <= 48, !isLong(slug) { return slug }
+            if !slug.isEmpty, slug.count <= 48, !TelemetryGen.isLong(slug) { return slug }
         }
         return "other"
     }

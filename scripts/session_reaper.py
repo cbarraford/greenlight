@@ -40,7 +40,6 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import ade  # noqa: E402
 from _gl import tmux_screen as _tmux_screen
 import ade_basement  # noqa: E402
 import ade_common  # noqa: E402
@@ -1525,9 +1524,7 @@ def apply(
 
 
 def count_if_enabled(config: dict[str, Any] | None = None) -> int:
-    """Count closeable sessions when on the native backend and orchestrator.reap_sessions isn't off, else 0."""
-    if not ade.is_native():
-        return 0
+    """Count closeable sessions when orchestrator.reap_sessions isn't off, else 0."""
     conf = opts(config)
     if not conf.get("enabled"):
         return 0
@@ -1535,9 +1532,7 @@ def count_if_enabled(config: dict[str, Any] | None = None) -> int:
 
 
 def apply_if_enabled(config: dict[str, Any] | None = None) -> list[dict[str, Any]]:
-    """Run apply() only on the native backend, unless config.json turns orchestrator.reap_sessions off."""
-    if not ade.is_native():
-        return []
+    """Run apply() unless config.json turns orchestrator.reap_sessions off."""
     conf = opts(config)
     if not conf.get("enabled"):
         return []

@@ -45,7 +45,6 @@ config.json "orchestrator": {"max_dispatch": 5, "min_confidence": 0.75}, plus gu
 cap on live agents), quota_throttle_pct (background headroom per harness) and watchdog_minutes / watchdog_action (stalled
 agents); config.json "routing" picks the agent and model per step and repo (guardrails.py's docstring has the shapes).
 """
-import fcntl
 import contextlib
 import hashlib
 import uuid
@@ -75,15 +74,48 @@ import safety_prompts  # noqa: E402
 import subscriptions  # noqa: E402
 import update  # noqa: E402
 import ws_state  # noqa: E402
+from orch import briefs as _orch_briefs  # noqa: E402
+from orch import context as _orch_ctx  # noqa: E402
+from orch import executor as _orch_exec  # noqa: E402
+from orch import guards as _orch_guards  # noqa: E402
+from orch import phases as _orch_phases  # noqa: E402
+from orch import planner as _orch_planner  # noqa: E402
+from orch.context import (  # noqa: E402
+    AGENT_TOKENS,
+    AUTH_FIX as AUTH_FIX,
+    BUSY_LAUNCH_RE as _BUSY_LAUNCH_RE,
+    FIX_KIND,
+    FORK,
+    GATE_BUDGET,
+    LOCAL_HOLDS,
+    LOCK_BUSY,
+    MAX_AUTO_ATTEMPTS,
+    MAX_SAME_STEP,
+    MERGE,
+    REJUDGE_EVERY,
+    REJUDGE_TRIES,
+    STARTED_KIND_RE as STARTED_KIND_RE,
+    STARTED_RE as STARTED_RE,
+    STEP_WENT,
+    TICK_GATE_BUDGET,
+    TickContext,
+)
+from orch.briefs import (  # noqa: E402
+    BRIEF,
+    FULL_SEND_RULE as FULL_SEND_RULE,
+    LOST_STEP_QUESTION,
+    NO_PUSH_LINES,
+)
 
 HERE = Path(__file__).resolve().parent
-OPTS = {"max_dispatch": 5, "max_forge_actions": 5, "min_confidence": 0.75, "max_concurrent_agents": None, "quota_throttle_pct": None,
-        "watchdog_minutes": 90, "watchdog_action": "escalate"} | (greenlight.CONFIG.get("orchestrator") or {})
+OPTS = dict(_orch_ctx.DEFAULT_OPTS) | (greenlight.CONFIG.get("orchestrator") or {})
 from _gl import paths as _paths
+
+_CTX = TickContext.from_opts(OPTS)
 
 
 def _log_file() -> Path:
-    return globals().get("LOG") or _paths.state_path("log.jsonl")
+    return globals().get("LOG") or _CTX.log_path or _paths.state_path("log.jsonl")
 
 
 def __getattr__(name: str):
@@ -91,71 +123,19 @@ def __getattr__(name: str):
         return _paths.state_path("log.jsonl")
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 TICK_LOCK_FD = None  # inherited by each mutating child so a killed parent cannot release the tick lock early
-FIX_KIND = {"ci_green": "ci", "no_conflicts": "conflicts", "threads": "threads", "verified": "verify"}  # step → prompts/<kind>.md
-LOCK_BUSY = 75  # EX_TEMPFAIL: `tick --workspace` found another tick holding the lock; microtick.py retries it
-GATE_BUDGET = 360  # seconds one workspace's local gates may take in a tick; a gate that doesn't fit is skipped and the step runs
-TICK_GATE_BUDGET = 600  # seconds all of a tick's local gates may take (microtick kills a tick at 900, auto.py at 1800)
 _gate_deadline = None  # this tick's: set by the first local_gate_failure
-MAX_SAME_STEP = 3  # the third dispatch for one step is a fork, whatever the commit (a `verified` one that moved its loop on doesn't count)
-MAX_AUTO_ATTEMPTS = 2  # Full send: one initial attempt and one changed approach on unchanged evidence
-FORK = ["dispatch again", "hand it to the next agent", "ask the user"]
-BRIEF = """/goal {goal}
-
-Workspace {name} ({project}). Follow the lifecycle in {lifecycle} end to end: carry the goal through every agent step in it{custom_hint}.
-Next step: {step}: {action}
-MR: {url}{extra}
-
-Rules for this task:
-{rules}{repo_rules}"""
-
-
-FULL_SEND_RULE = ("- Full send is on: Greenlight's model answers routine questions and dispatches the next lifecycle step. Don't ask about a step "
-                  "the lifecycle already defines (starting a verifier, running the next review round within the lifecycle's limits, "
-                  "pushing a commit the gates pass, adding the step's label when its condition holds): finish the step and end your turn. "
-                  "Ask only for a product, scope or goal decision, or what the lifecycle says to ask me;")
-
-LOST_STEP_QUESTION = (" Full send is on: if it only asks whether or how to run a step the lifecycle already defines (starting a verifier, the next "
-                      "review round within the lifecycle's limits, a push the gates pass, the step's label), don't ask it again: do only "
-                      "your own brief's part and end your turn; Greenlight dispatches the next step. Still ask it when the lifecycle says "
-                      "to ask me (a review round past its limit) or it's a product, scope or goal decision.")
 
 
 def _brief_rules(doc, full_send=False):
-    """Build default brief rules from the repo's actual lifecycle stages instead of assuming every repo has the same cycle.
-    full_send: a Full send member's brief also says not to ask about steps Greenlight runs itself (issue 667)."""
-    keys = {s["key"] for s in doc.get("stages") or []}
-    lines = []
-    if not keys or "threads" in keys:
-        lines += ["- verify each review claim with a refuting subagent before acting on it;",
-                  "- fix it with a test, or reply inline with evidence, then batch all replies and resolutions in one `audit.py gate post <file> --kind reply --execute` call (always leave a comment);"]
-    if not keys or "ci_green" in keys:
-        lines.append("- iterate with targeted tests, then run final lint/codegen/test suites concurrently before pushing to get CI green;")
-    if not keys or "ready" in keys:
-        lines.append("- keep drafts as drafts;")
-    lines += ["- if only I can answer something and you can't go on without it, ask me with the AskUserQuestion tool (agy: ask_question; 2-4 options, your recommendation first) and act on my answer; only an agent with neither tool asks in plain text, ending its last message on the question; don't guess;",
-              *([FULL_SEND_RULE] if full_send else []),
-              "- review your own full `git diff` locally for regressions, dropped guards, or edge cases before running `audit.py gate push --execute`;",
-              "- stay ephemeral: once your verified batch is pushed and replies are posted, stop and exit cleanly — never sit in `sleep`/`watch`/`poll` loops waiting for CI or review bots (Greenlight dispatches a fresh worker when new events arrive)."]
-    return "\n".join(lines)
+    return _orch_briefs.brief_rules(doc, full_send=full_send)
 
 
 def _lifecycle_ref(doc):
-    """The lifecycle file a brief names. The parts of your copy that follow its base (greenlight._follow_base) are older text
-    in your file, so the brief points at the base for those."""
-    ref = doc.get("file") or "(no MR: free-form goal)"
-    if parts := doc.get("follows_base"):
-        names = [{"stages": "steps", "local_checks": "local checks"}.get(k, k) for k in parts]
-        names = ", ".join(names[:-1]) + " and " + names[-1] if len(names) > 1 else names[0]
-        ref += f" (take its {names} from {doc['base']['file']} instead: my copy follows that base there)"
-    return ref
+    return _orch_briefs.lifecycle_ref(doc)
 
 
 def _custom_hint(doc):
-    custom = [s["key"] for s in doc.get("stages") or []
-              if s["key"] not in greenlight.BUILTIN and s.get("done") != "signoff" and (s.get("owner") or "agent") == "agent"]
-    if not custom:
-        return ""
-    return ", including " + ", ".join(f"`{k}`" for k in custom)
+    return _orch_briefs.custom_hint(doc, builtin_steps=greenlight.BUILTIN)
 
 
 def _min_confidence():
@@ -215,9 +195,6 @@ def decide_choice(state, question, options, context="", model=None):
 KNOWN_STEPS = frozenset(greenlight.BUILTIN) | {"plan", "parked", "done", "automation", "goal", "freeform", "review", "error"}
 
 
-AGENT_TOKENS = frozenset({"claude", "codex", "opencode", "pi", "gemini", "agy"})
-
-
 def _dispatch_diag(entry, row):
     """A dispatch's attribution for diag.py bench: the agent it went to (from `did`), and the row's repo and worktree, hashed."""
     words = str(entry.get("did") or "").split(" ")
@@ -232,13 +209,7 @@ def _dispatch_diag(entry, row):
 
 
 def log(entry, row=None):
-    log_f = _log_file()
-    log_f.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with contextlib.suppress(OSError):
-        os.chmod(log_f.parent, 0o700)
-    fd = os.open(log_f, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-    with os.fdopen(fd, "a") as fh:
-        fh.write(json.dumps({"ts": int(time.time())} | entry) + "\n")
+    _orch_ctx.append_log_jsonl(_log_file(), entry)
     raw_step = entry.get("step")
     if raw_step is None or raw_step in KNOWN_STEPS:
         step_tok, step_h = raw_step, None
@@ -253,35 +224,8 @@ def ref_of(r):
     return mr.get("ref") or (greenlight.ref(r.get("forge") or mr.get("forge"), mr["iid"]) if mr.get("iid") else "")
 
 
-_MERGE_VAL_FLAGS = frozenset({
-    "-R", "--repo", "--match-head-commit", "--sha", "-t", "--subject", "-b", "--body",
-    "-F", "--body-file", "--author-email", "-m", "--message", "--squash-message",
-})
-
-
 def _merge_ref(ref, cmd):
-    """Ensure a logged merge command carries an MR/PR ref even when the scan row omitted mr.ref."""
-    if ref:
-        return ref
-    args = [str(x) for x in (cmd or ())]
-    if len(args) >= 6 and args[2] == "checked-merge" and args[3] in ("github", "gitlab"):
-        num = args[5].lstrip("#!")
-        if num.isdigit():
-            return greenlight.ref(args[3], num)
-    if len(args) >= 4 and args[:3] in (["gh", "pr", "merge"], ["glab", "mr", "merge"]):
-        sigil = "#" if args[0] == "gh" else "!"
-        i = 3
-        while i < len(args):
-            tok = args[i]
-            if tok in _MERGE_VAL_FLAGS:
-                i += 2
-                continue
-            if tok.startswith("-"):
-                i += 1
-                continue
-            num = tok.lstrip("#!")
-            return (sigil + num) if num.isdigit() else ref
-    return ref
+    return _orch_ctx.merge_ref_from_cmd(ref, cmd, format_ref=greenlight.ref)
 
 
 def contract(r):
@@ -334,89 +278,34 @@ def branch_has_open_mr(r):
 
 
 def _terminals_for(r):
-    """Fetch terminals for workspace r, avoiding fleet-wide repo discovery on the native backend."""
-    if greenlight.ade.is_native() and r.get("path"):
+    """Fetch terminals for workspace r on the native backend."""
+    if r.get("path"):
         import ade_basement
         return ade_basement.terminals(worktree=r["path"])
     return greenlight.orca("terminal", "list", "--limit", "10000")["terminals"]
 
 
 def _active_agents(live):
-    return [a for a in live.get("agents") or [] if a.get("state") in ("working", "waiting")]
+    return _orch_guards.active_agents(live)
 
 
 def _same_push_reply(scanned, agent, seen):
-    """Only the same idle Codex turn may yield to its publish worker."""
-    return (agent.get("state") in ("waiting", "done") and agent.get("agentType") == "codex"
-            and agent.get("createdAt") and agent["createdAt"] == scanned.get("created")
-            and not agent.get("asking") and not agent.get("external")
-            and seen.get("state") == "waiting_for_user" and seen.get("idle_prompt")
-            and not seen.get("ask") and seen.get("reply") == scanned["said"])
+    return _orch_guards.same_push_reply(scanned, agent, seen)
 
 
 def active_agent_blocks(live, r, rate_limit_handoff=False):
-    active = _active_agents(live)
-    scanned = r.get("agent") or {}
-    if not rate_limit_handoff and scanned.get("state") != "done":
-        return bool(active)
-    publishing = r.get("_publish_reply") and not rate_limit_handoff
-    if publishing:  # the shortcut hint can make native inventory call the waiting pane done
-        matches = [a for a in live.get("agents") or [] if a.get("paneKey") == scanned.get("pane_key")]
-        if len(matches) != 1:
-            return True  # a fresh scan can reconsider a closed or replaced pane
-        if matches[0] not in active:
-            active.append(matches[0])
-    if not active:
-        return False
-    try:
-        terminals = _terminals_for(r)
-    except Exception:
-        return True
-    for a in active:
-        pane = a.get("paneKey")
-        if not pane or a.get("shells"):  # its background shells run on: an idle-looking screen can't clear it
-            return True
-        probe = r | {"agent": {"state": a["state"], "type": a.get("agentType") or a.get("type"), "pane_key": pane}}
-        try:
-            seen = greenlight.screen(probe, {r["id"]: terminals})
-        except Exception:
-            return True
-        if not seen or seen.get("prob", 0) < greenlight.SURE:
-            return True
-        if publishing and pane == scanned.get("pane_key"):
-            if not _same_push_reply(scanned, a, seen):
-                return True
-            continue
-        expected = "rate_limited" if rate_limit_handoff and pane == scanned.get("pane_key") else "finished"
-        if seen.get("state") == expected and (expected == "rate_limited" or seen.get("idle_prompt")):
-            continue
-        if pane != scanned.get("pane_key") and seen.get("state") == "rate_limited":
-            continue  # an older exhausted pane is not another live worker
-        return True
-    return False
+    return _orch_guards.active_agent_blocks(
+        live, r, rate_limit_handoff=rate_limit_handoff,
+        terminals_fn=_terminals_for, screen_fn=greenlight.screen, sure_threshold=greenlight.SURE,
+    )
 
 
 def merge_agent_blocks(live, r, *, allow_verified_ready=False):
-    active = _active_agents(live)
-    if not active:
-        return False
-    if any(a.get("state") == "waiting" for a in active):
-        return True  # a stale user prompt is never sufficient evidence to merge
-    if any(a.get("shells") for a in active):
-        return True  # its background shells run on (ade_basement's process check): an idle-looking screen can't clear it
-    pane = (r.get("agent") or {}).get("pane_key")
-    if not pane or any(a.get("paneKey") != pane for a in active):
-        return True
-    try:
-        terminals = _terminals_for(r)
-        seen = greenlight.screen(r, {r["id"]: terminals})
-    except Exception:
-        return True
-    if not seen:
-        return True
-    if allow_verified_ready and greenlight._pass_verdict_in_session(r):
-        return bool(seen.get("prob", 0) >= greenlight.SURE and seen.get("state") in ("waiting_for_user", "unsent_draft"))
-    return not (seen.get("prob", 0) >= greenlight.SURE and seen.get("state") == "finished" and seen.get("idle_prompt"))
+    return _orch_guards.merge_agent_blocks(
+        live, r, allow_verified_ready=allow_verified_ready,
+        terminals_fn=_terminals_for, screen_fn=greenlight.screen,
+        pass_verdict_fn=greenlight._pass_verdict_in_session, sure_threshold=greenlight.SURE,
+    )
 
 
 def sig(r):
@@ -497,10 +386,7 @@ def fork(r, card):
 
 
 def _pin_push(r, text):
-    generation = r.get("_fs_generation") or fullsend.generation(r)
-    if not generation:
-        return text
-    return text.replace("gate push --execute", "gate push --execute --full-send-generation " + shlex.quote(generation))
+    return _orch_briefs.pin_push(text, r.get("_fs_generation") or fullsend.generation(r))
 
 
 def _repair_brief(r, card, handoff):
@@ -545,16 +431,10 @@ def _lost_question(r, any_state=False):
 def brief(r, card, handoff=""):
     """The templated dispatch prompt."""
     if head := r.get("_publish_rebase") or r.get("_publish_head"):
-        flags = " --force-with-lease --recorded-rebase" if r.get("_publish_rebase") else ""
-        flags += " --full-send-generation " + shlex.quote(fullsend.generation(r))
-        return (f"/goal Full send authorizes publishing only {head} without asking for push approval. "
-                f"Confirm a clean checkout, unchanged PR head {r['mr']['sha']} and no hold. Never amend or rebase. "
-                "Run all repository checks and required independent reviews. Verify findings and fix confirmed "
-                "in-scope defects with regression tests. After any repair, repeat checks and reviews, commit normally "
-                "and stop for a fresh audited push turn on the new head. Stop on other changes or unresolved failures. "
-                "For the unchanged clean head, refresh the workspace scan. "
-                f"Use only `python3 {shlex.quote(str(greenlight.HERE / 'audit.py'))} gate push --execute{flags}`. "
-                "Report any refusal and stop. Do not merge." + _lost_question(r))
+        return _orch_briefs.publish_brief(
+            r, head_sha=head, generation=fullsend.generation(r),
+            audit_script=greenlight.HERE / "audit.py", lost_question=_lost_question(r),
+        )
     if r.get("_repair"):
         return _repair_brief(r, card, handoff)
     nxt, mr = r["next"], r.get("mr") or {}
@@ -576,27 +456,12 @@ def brief(r, card, handoff=""):
             extra += _review_round(r, mr)
         if nxt.get("cascade") == "rebase":
             extra += "\nStack cascade rebase: push the rebased branch with `audit.py gate push --execute --force-with-lease` after running tests."
-        if (v := mr.get("verify") or {}).get("phase") == "fix":  # the verified step's defects, back to the builder: fix and push, don't record a verdict
-            raw_g = v.get("grade")
-            g = raw_g if isinstance(raw_g, dict) else {}
-            if isinstance(g.get("average"), (int, float)):
-                extra += f"\nVerification grade: {g['average']:.2f}/5 ({g.get('reason') or 'below bar'})"
-            for fg in (g.get("failed_gates") or [])[:10]:
-                extra += f"\nFailed hard gate: {fg}"
-            for bf in (g.get("below_floor") or [])[:5]:
-                if isinstance(bf, dict) and bf.get("dim"):
-                    note = ((v.get("scores") or {}).get(bf["dim"]) or {}).get("note") or ""
-                    extra += f"\nRubric dimension below floor: {bf['dim']}={bf.get('score')}/5" + (f" ({note})" if note else "")
-            extra += "".join(f"\nVerification defect: {d}" for d in (v.get("defects") or [])[:10])
-            extra += "".join(f"\nCould not prove: {u}" for u in (v.get("unproven") or [])[:10])
-            extra += f"\nVerification evidence: {v['evidence']}" if v.get("evidence") else ""
+        if (v := mr.get("verify") or {}).get("phase") == "fix":
+            push_rule = ""
             if v.get("push"):
                 import prompt_store  # noqa: PLC0415
-                extra += (f"\nPush those commits as they are; change no code.{prompt_store.PUSH_RULE} The gate refuses untracked files: "
-                          "move scratch files out of the worktree; if one looks like part of the change, leave it, stop and report it. "
-                          "Then stop: a fresh verifier checks the new head. Don't record a verdict yourself.")
-            else:
-                extra += "\nPush a fix as a new commit; a fresh verifier checks it. Don't record a verdict yourself."
+                push_rule = prompt_store.PUSH_RULE
+            extra += _orch_briefs.verify_fix_extra(v, push_rule=push_rule)
         body = BRIEF.format(goal=r.get("goal") or mr.get("title") or nxt["action"], name=r["name"], project=r.get("project"),
                             lifecycle=_lifecycle_ref(doc), custom_hint=_custom_hint(doc),
                             step=nxt["step"], action=nxt["action"], url=mr.get("web_url") or "(none yet)",
@@ -633,31 +498,17 @@ def _review_round(r, mr):
             f"pushed, and that base, never one taken again now: `{cmd} <base>`.")
 
 
-NO_PUSH_LINES = (("Don't push, post, resolve or retry anything until I say so.",
-                  "The note above says what you may push, post or resolve; nothing else until I say so."),
-                 ("When I say so: run", "Skip any step below the note above rules out (it wins over this paragraph): run"))
-
-
 def _repeat_conflict_prompt(r, text):
-    generation = r.get("_fs_generation") or fullsend.generation(r)
-    target = r["mr"]["target_branch"]
-    command = (f"python3 {shlex.quote(str(greenlight.HERE / 'fullsend.py'))} integrate "
-               f"--full-send-generation {shlex.quote(generation)} --head {shlex.quote(r['mr']['sha'])}")
-    text = text.replace("OK to git push --force-with-lease", "Use the audited push gate")
-    text = text.replace(f"Rebase onto origin/{target}. Merge instead if this repo's rules say so.", f"Run `{command}`.")
-    text = text.replace("gate push --execute --force-with-lease", "gate push --execute")
-    return (text + f"\nConflicts recurred. For the integration step use only `{command}` once after fetching. "
-            "It merges the target when allowed, otherwise uses the managed rebase or stops. Respect stricter repository rules. "
-            "On a merge conflict preserve both histories, resolve and commit the merge normally. Push it without force flags. "
-            "Only for a managed rebase use fullsend.py rebase --continue, then add --force-with-lease --recorded-rebase "
-            "to the push gate. Stop on a policy, audit or lease failure. Never discard local work or skip commits.")
+    return _orch_briefs.repeat_conflict_prompt(
+        text,
+        generation=r.get("_fs_generation") or fullsend.generation(r),
+        target=r["mr"]["target_branch"],
+        sha=r["mr"]["sha"],
+        fullsend_script=greenlight.HERE / "fullsend.py",
+    )
 
 
 def _fix_prompt(r, m):
-    """A fix move's prompt for an unattended dispatch: the Auto-run gate the user picked for it (even "Stop before push"),
-    else Auto-run's push gate, unless the goal says hold. The bundled prompt's own "don't push until I say so" lines
-    defer to a push gate: left in, they kept fixes local, and the verifier after them found the PR head behind.
-    A saved prompt gets the same Full send gate as the bundled one. Never edit the saved file."""
     if m["kind"] not in ("ci", "conflicts", "threads"):
         return m.get("auto") or m["prompt"]
     if held(r) or (r.get("mr") or {}).get("role") != "author" or r.get("_stale_forge"):
@@ -677,44 +528,12 @@ def _fix_prompt(r, m):
     if member and not r.get("next", {}).get("cascade"):
         if m["kind"] == "conflicts" and r.get("card") and fullsend.conflict_history(r, ws_state.load(r["card"]))["attempts"]:
             return _pin_push(r, _repeat_conflict_prompt(r, text))
-        text += ("\nFull send authorizes audited pushes to this PR without asking for push approval. "
-                 f"If rebasing, use the installed `python3 {shlex.quote(str(greenlight.HERE / 'fullsend.py'))} rebase` "
-                 "and the same command with --continue after resolving each conflict. Never skip commits. "
-                 "Use --force-with-lease --recorded-rebase together only after a rebase recorded by Greenlight or Git. "
-                 "For a normal push omit both. Stop if the audit or lease check fails.")
-        text = re.sub(r"gate push --execute --force-with-lease(?! --recorded-rebase)", r"\g<0> --recorded-rebase", text)
+        text = _orch_briefs.apply_fullsend_push_note(text, fullsend_script=greenlight.HERE / "fullsend.py")
     return _pin_push(r, text) if member else text
 
 
 def _tryout_prebake_context(r):
-    """Pre-baked deterministic tryout evidence attached to a fresh verifier's brief."""
-    pre = r.get("_tryout_prebake")
-    if not isinstance(pre, dict):
-        return ""
-    sha = str(pre.get("sha") or (r.get("mr") or {}).get("sha") or "")[:12]
-    lines = [f"Pre-baked try-out evidence (already executed for {sha or 'HEAD'}):"]
-    if pre.get("bundle_path"):
-        lines.append(f"- Bundle: {pre['bundle_path']}")
-    lines.append(f"- Tier: {pre.get('tier') or 'auto'}, runner: {pre.get('runner') or 'local'}")
-    gates = [g for g in (pre.get("gates") or ()) if isinstance(g, dict)]
-    if gates:
-        tags = []
-        for g in gates:
-            how = "reused CI" if g.get("reused_ci") else ("cached" if g.get("cached") else f"{g.get('secs', 0)}s")
-            tags.append(f"{g.get('name')} ({'pass' if g.get('ok') else 'FAIL'}, {how})")
-        lines.append(f"- Hard gates: {', '.join(tags)}")
-    shots = [str(s) for s in (pre.get("screenshots") or ()) if s]
-    if shots:
-        lines.append(f"- Screenshots: {', '.join(shots[:10])}")
-    unp = [str(u) for u in (pre.get("unproven") or ()) if u]
-    if unp:
-        lines.append(f"- Unproven gaps: {'; '.join(unp[:6])}")
-    bp = pre.get("bundle_path") or "<bundle.json>"
-    lines.append(
-        f"Skip re-running hard gates that already passed above; jump straight to driving the real user surface, "
-        f"inspecting screenshots/edges, and recording the graded verdict with `--grade-file {bp}`."
-    )
-    return "\n".join(lines)
+    return _orch_briefs.tryout_prebake_context(r)
 
 
 def _intake_context(r):
@@ -798,28 +617,16 @@ def dirty_ahead(r, name, n):
 
 
 def builder_next(r):
-    """A fresh verifier's next, for the builder's turn it turned into: without the agent the scan picked to verify (an
-    agent other than the builder's), so the builder's work doesn't go to the verifier's pick."""
-    return {k: v for k, v in (r.get("next") or {}).items() if k != "agent"}
+    return _orch_planner.builder_next(r)
 
 
 def as_push_turn(r, n):
-    """The row as the builder's turn to push its n committed commits: no verifier runs on a stale PR head."""
-    mr = r.get("mr") or {}
-    v = {"phase": "fix", "push": n}
-    nxt = {**builder_next(r), "action": f"Push {n} local commit{'s' * (n != 1)} via the gate (no verifier ran): "
-                                              f"the PR head {(mr.get('sha') or '')[:12]} doesn't have {'them' if n != 1 else 'it'}"}
-    return {**r, "mr": {**mr, "verify": v}, "next": nxt}
+    return _orch_planner.as_push_turn(r, n)
 
 
 def as_builder_fix(r, res):
-    """The row as the builder's turn: a failed local gate is a verification defect, found at zero model cost."""
     import local_gates  # noqa: PLC0415
-    mr = r.get("mr") or {}
-    v = {"phase": "fix", "defects": [local_gates.failure_text(res)],
-         "evidence": "deterministic local gate before the fresh verifier; no verifier ran"}
-    nxt = {**builder_next(r), "action": f"Fix the failing local gate `{res['failed']['name']}` (no verifier ran)"}
-    return {**r, "mr": {**mr, "verify": v}, "next": nxt}
+    return _orch_planner.as_builder_fix(r, res, failure_text=local_gates.failure_text(res))
 
 
 def _repo_supports_tryout(path, gates):
@@ -829,20 +636,7 @@ def _repo_supports_tryout(path, gates):
 
 
 def as_tryout_builder_fix(r, bundle):
-    """Convert a failed deterministic tryout pre-bake into a builder-fix turn at zero verifier LLM cost."""
-    mr = r.get("mr") or {}
-    failed = [g for g in (bundle.get("gates") or ())
-              if isinstance(g, dict) and not g.get("ok") and not g.get("budget_clipped") and not g.get("timed_out") and g.get("rc") != 124]
-    names = [str(g.get("name") or "gate") for g in failed] or ["tryout"]
-    defects = [f"hard gate `{g.get('name')}` failed: {g.get('detail') or 'failed'}" for g in failed] or list(bundle.get("defects") or ())
-    v = {
-        "phase": "fix",
-        "defects": defects[:10],
-        "grade": {"failed_gates": names, "reason": f"hard gate failed: {', '.join(names[:4])}"},
-        "evidence": str(bundle.get("bundle_path") or "deterministic tryout pre-bake before the fresh verifier; no verifier ran"),
-    }
-    nxt = {**builder_next(r), "action": f"Fix failing tryout gate `{names[0]}` (no verifier ran)"}
-    return {**r, "mr": {**mr, "verify": v}, "next": nxt}, names
+    return _orch_planner.as_tryout_builder_fix(r, bundle)
 
 
 def prebake_tryout(r):
@@ -929,54 +723,31 @@ def prompt_pick(r):
 
 
 def fresh_verifier(r):
-    """A fresh verifier's turn: the `verified` step, not the builder fixing a verdict."""
-    return (r.get("next") or {}).get("step") == "verified" and ((r.get("mr") or {}).get("verify") or {}).get("phase") != "fix"
+    return _orch_planner.fresh_verifier(r)
 
 
 def as_fresh_verifier(r):
-    """The row as a fresh verifier's turn, as a Verify you ask for runs: on the `verified` step, over a failed verdict too."""
-    mr = r.get("mr") or {}
-    return {**r, "next": {**(r.get("next") or {}), "step": "verified"}, "mr": {**mr, "verify": {**(mr.get("verify") or {}), "phase": "verify"}}}
+    return _orch_planner.as_fresh_verifier(r)
 
 
 def dispatch_role(r):
-    """A dispatch's role on the card: "verify" (a fresh verifier), "push" (pushing the builder's commits, as_push_turn: no
-    build of its own) or "build"; last_builder counts only "build"."""
-    return "verify" if fresh_verifier(r) else "push" if ((r.get("mr") or {}).get("verify") or {}).get("push") else "build"
-
-
-STARTED_RE = re.compile(r"Started .+ \((\S+) via \S+\)(?: · \S+)?$")  # ws_state.record_attempt's activity line
-STARTED_KIND_RE = re.compile(r"Started (\S+) \(")  # its kind (or step)
+    return _orch_planner.dispatch_role(r)
 
 
 def _verifier_entry(e):
-    """A fresh verifier's dispatch or launch: its stamped role, else (an entry from before roles) one at the `verified` step
-    that isn't a builder fixing a verdict (sig verified-fix@…)."""
-    if e.get("role"):
-        return e["role"] == "verify"
-    launched = m[1] if (m := STARTED_KIND_RE.match(str(e.get("summary") or ""))) else e.get("kind")  # a launch's kind
-    if launched == "verify" or launched in ws_state.BUILD_KINDS:  # launched before roles, at any step: a Verify, or a fix
-        return launched == "verify"                                # that pushes code (a build)
-    return e.get("step") == "verified" and not str(e.get("sig") or "").startswith("verified-fix")
+    return _orch_planner.verifier_entry(e, build_kinds=ws_state.BUILD_KINDS)
 
 
 def _build_entry(e):
-    """A dispatch or launch that built the MR: role "build", else (no role) one that isn't a fresh verifier's."""
-    return e["role"] == "build" if e.get("role") else not _verifier_entry(e)
+    return _orch_planner.build_entry(e, build_kinds=ws_state.BUILD_KINDS)
 
 
 def as_listed(agent, agents):
-    """agent spelled as `agents` spells it: a config alias (antigravity) and its harness name (agy) are one agent, whichever
-    the card or the config uses. Else its harness name."""
-    if agent in agents:
-        return agent
-    c = harness.canonical(agent)
-    return next((a for a in agents if harness.canonical(a) == c), c)
+    return _orch_planner.as_listed(agent, agents, canonical_fn=harness.canonical)
 
 
-TRAILER_VENDORS = {"openai": ("codex",), "chatgpt": ("codex",), "gpt": ("codex",), "gemini": ("gemini", "agy")}  # a trailer's
-# first word that isn't a harness name (claude, codex, agy) or its alias (antigravity)
-_COMMIT_TRAILERS: dict[tuple[str, str], tuple[int, list[str]]] = {}  # (path, head sha): its newest own commit's (time, names)
+TRAILER_VENDORS = _orch_ctx.TRAILER_VENDORS
+_COMMIT_TRAILERS: dict[tuple[str, str], tuple[int, list[str]]] = {}
 
 
 def _head_commit(r):
@@ -999,60 +770,31 @@ def _head_commit(r):
 
 
 def commit_builder(r, agents):
-    """(agent, commit time) for the agent the PR head's newest own commit names as its co-author (Co-Authored-By: Claude …),
-    as `agents` spells it, a configured agent first (a Gemini trailer is config's agy, not the gemini harness); else
-    (None, 0). The code's own evidence of who built it, which a launch that pushed nothing or a push from a session the
-    card never recorded can't hide."""
-    ts, names = _head_commit(r) or (0, [])
-    configured = {harness.canonical(a) for a in greenlight.CONFIG.get("agents") or []}
-    for name in names:
-        word = (re.match(r"[A-Za-z]+", name) or [""])[0].lower()
-        listed = [as_listed(h, agents) for h in TRAILER_VENDORS.get(harness.canonical(word), (harness.canonical(word),))]
-        listed = sorted((a for a in listed if a in agents), key=lambda a: harness.canonical(a) not in configured)
-        if listed:
-            return listed[0], ts
-    return None, 0
+    return _orch_planner.commit_builder_from_trailers(
+        _head_commit(r), agents,
+        configured_agents=greenlight.CONFIG.get("agents") or [],
+        canonical_fn=harness.canonical,
+    )
 
 
 def _newest_build(entries, agents, launches=False):
-    """The newest entry (a list runs newest first) that built the MR, or a launch by an unnamed agent, which stops the
-    search (who built it isn't known): (entry, agent), agent "agent" for such a stop; (None, None) for none."""
-    for e in entries:
-        m = STARTED_RE.match(str(e.get("summary") or "")) if launches and e.get("kind") == "attempt" else None
-        agent = e.get("agent") or (m[1] if m else None)  # an older launch line names its agent only in its summary
-        agent = as_listed(agent, agents)  # one recorded by its config alias, or the config by it (antigravity: agy)
-        if agent == "agent" and (not launches or m):
-            return e, agent
-        if (not launches or m or e.get("kind") in ("dispatch", "rereview")) and agent in agents and _build_entry(e):
-            return e, agent
-    return None, None
+    return _orch_planner.newest_build(
+        entries, agents, launches=launches,
+        canonical_fn=harness.canonical, build_kinds=ws_state.BUILD_KINDS,
+    )
 
 
 def last_builder(r, card, agents):
-    """The agent that last built this MR: the newest dispatch or activity line (each lists newest first; a step change
-    clears the dispatches, not the activity, where a fix run beside Verify leaves its only line) that wasn't a fresh
-    verifier's or a push: a builder fixing a verdict or a failed gate, a dashboard launch, a re-review fix. Else the
-    row's own agent (also when a launch by an unnamed agent is newest); None when unknown. A head commit made after that
-    build names its own builder in a Co-Authored-By trailer (commit_builder): it wins, so a newest launch that pushed
-    nothing, or code pushed from a session the card never recorded, doesn't hide who built it; a build still running
-    (or recorded over a stale scan) has no newer commit and keeps it."""
-    d, da = _newest_build(card.get("dispatches") or [], agents)
-    e, ea = _newest_build(card.get("activity") or [], agents, launches=True)
-    newest, hit = (e, ea) if e and (not d or int(e.get("ts") or 0) > int(d.get("ts") or 0)) else (d, da)
-    committer, committed = commit_builder(r, agents)
-    if committer and committed > int((newest or {}).get("ts") or 0):
-        return committer
-    if hit and hit != "agent":
-        return hit
-    own = as_listed((r.get("agent") or {}).get("type"), agents)  # also after a launch by an unnamed agent, as before
-    return own if own in agents else None
+    return _orch_planner.last_builder(
+        r, card, agents,
+        canonical_fn=harness.canonical, commit_builder_fn=commit_builder, build_kinds=ws_state.BUILD_KINDS,
+    )
 
 
 def builder_last(r, card, agents):
-    """agents in order, with the last builder moved to the end on a fresh verifier's turn: it never grades its own work
-    while another agent can, and only when none is left. Any other step, or an unknown builder: as given."""
-    b = harness.canonical(last_builder(r, card, agents)) if fresh_verifier(r) else None
-    return sorted(agents, key=lambda a: b is not None and harness.canonical(a) == b)  # stable; antigravity is agy
+    return _orch_planner.builder_last(
+        r, card, agents, canonical_fn=harness.canonical, last_builder_fn=last_builder,
+    )
 
 
 def verifier_order(r, card, agents):
@@ -1078,26 +820,13 @@ _UNREAD_PICK = object()
 
 
 def _rate_limit_handoff(r):
-    """The scan's out-of-tokens handoff target (next.agent), or None when this row isn't a token handoff."""
-    nxt = r.get("next") or {}
-    return nxt.get("agent") if nxt.get("agent") and "out of tokens" in (nxt.get("action") or "") else None
+    return _orch_planner.rate_limit_handoff(r)
 
 
 def _fullsend_route_seq(r, seq, first):
-    """Apply Full send's model preference on non-verifier steps: explicit `first` (FORK[1]) wins as-is;
-    an out-of-tokens handoff keeps its named agent first (upgrading it to Full send's model when they share
-    a harness, else keeping Full send's model next as fallback); otherwise Full send's model leads."""
-    if first:
-        return seq
-    fs_pair = fullsend.route()[:2]
-    handoff = _rate_limit_handoff(r)
-    if not handoff:
-        return [fs_pair, *seq]
-    handoff_c, fs_c = harness.canonical(handoff), harness.canonical(fs_pair[0])
-    if handoff_c == fs_c:
-        return [fs_pair, *(fs_pair if harness.canonical(p[0]) == fs_c and p[1] is None else p for p in seq)]
-    head = [p for p in seq if harness.canonical(p[0]) == handoff_c]
-    return [*head, fs_pair, *(p for p in seq if p not in head)]
+    return _orch_planner.fullsend_route_seq(
+        r, seq, first, fs_pair=fullsend.route()[:2], canonical_fn=harness.canonical,
+    )
 
 
 def route_order(r, card, first=None, exhausted=(), *, pick=_UNREAD_PICK):
@@ -1159,21 +888,8 @@ def _dispatch_failure(r, name, reason):
     return [f"{status} {name}: {reason}"]
 
 
-_BUSY_LAUNCH_RE = re.compile(r"already working|no second agent beside it", re.I)
-
-
 def _launch_rejected(err):
-    """Positive evidence of a refused launch. A timeout, EOF or transport error may have started an agent."""
-    if err.startswith(("rejected: could not prepare the brief (", "rejected: could not recheck workspace before quota fallback:")):
-        return True  # these timeouts happened before calling the launch adapter
-    failure = err.removeprefix("orca agent launch: ")
-    if _BUSY_LAUNCH_RE.search(failure):
-        return True  # pre-spawn busy-worktree refusal; path may contain "timeout" or "eof"
-    if re.search(r"timed? ?out|timeout|\bEOF\b|connection (?:reset|lost)", failure, re.I):
-        return False
-    return bool(harness.fallback_reason(failure) or re.search(
-        r"rejected|invalid agent|unknown agent|not configured|unsupported agent|no such agent|worktree not found|permission denied",
-        failure, re.I))
+    return _orch_exec.launch_rejected(err, fallback_reason_fn=harness.fallback_reason)
 
 
 def _peer_left(peer_card, peer, s, pushes):
@@ -1253,41 +969,34 @@ def _fallback_rejection(r, peers, assignment, exhausted):
 
 def _dispatch_candidates(r, card, first, exhausted, pick):
     order = subscriptions.expand_order(route_order(r, card, first, exhausted, pick=pick))
-    if not order:
-        return [], "rejected: all configured agents are exhausted"
-    order, capped = harness.split_capped(order)
-    step = r["next"].get("step")
-    guardrails.emit_quota([(a, m, "cap") for a, m, _ in capped], step)
-    if not order:
-        return [], "rejected: " + out_of_quota(capped)
-    eligible, skips = harness.eligible([(a, m, None) for a, m in order], quota_checked=True, local=greenlight.is_local(r))
-    if not eligible:
-        return [], "rejected: no eligible agents: " + ", ".join(skips)
-    order = [(a, m) for a, m, _ in eligible]
-    order, held_back = guardrails.split_throttled(order, OPTS.get("quota_throttle_pct"), step)
-    if not order:
-        return [], "rejected: quota throttle: " + ", ".join(f"{subscriptions.label(a)} over its {w} threshold" for a, _, w in held_back)
-    return order, ""
+    return _orch_exec.dispatch_candidates(
+        r, order,
+        is_local=greenlight.is_local(r),
+        quota_throttle_pct=OPTS.get("quota_throttle_pct"),
+        split_capped_fn=harness.split_capped,
+        emit_quota_fn=guardrails.emit_quota,
+        eligible_fn=harness.eligible,
+        split_throttled_fn=guardrails.split_throttled,
+        label_fn=_label,
+        sub_label_fn=subscriptions.label,
+        until_text_fn=harness.until_text,
+    )
 
 
 def _handoff_after_failure(r, order, index, assignment, failure, full_send):
-    keyed, model = order[index]
-    agent, sub = subscriptions.split(keyed)
-    why = harness.fallback_reason(failure)
-    if why == "rate_limit":
-        harness.record_limit(subscriptions.key(harness.canonical(agent), sub), failure, model=model)
-        order[index + 1:], _ = harness.split_capped(order[index + 1:])
-    if index + 1 >= len(order) or (why not in ("rate_limit", "auth") and not full_send):
-        # Only a fixed reason may reach the workspace card or tick output.
-        reason = {"rate_limit": "usage limit reached", "auth": "rejected: login expired"}
-        return None, reason.get(why or "", "rejected: agent launch refused")
-    following = order[index + 1]
-    harness.emit_fallback(agent, subscriptions.split(following[0])[0], following[1], why or "unavailable")
-    note = "hit an auth error" if why == "auth" else "hit its usage limit" if why else "failed to launch"
-    card = ws_state.update(r["card"], if_situation=assignment,
-                           decision=f"greenlight: {subscriptions.label(keyed)} {note}; handed to {_label(following)}")
-    why_text = "failed authentication" if why == "auth" else note
-    return card, f"You take over from {subscriptions.label(keyed)}, which {why_text} before starting. The card below is what's known."
+    return _orch_exec.handoff_after_failure(
+        r, order, index, assignment, failure, full_send,
+        split_sub_fn=subscriptions.split,
+        sub_key_fn=subscriptions.key,
+        sub_label_fn=subscriptions.label,
+        canonical_fn=harness.canonical,
+        fallback_reason_fn=harness.fallback_reason,
+        record_limit_fn=harness.record_limit,
+        split_capped_fn=harness.split_capped,
+        emit_fallback_fn=harness.emit_fallback,
+        ws_update_fn=ws_state.update,
+        label_fn=_label,
+    )
 
 
 def _full_send_for_launch(r, candidate):
@@ -1417,28 +1126,13 @@ def store_backfill(r, goal):
 
 
 def _drift_confirmed_in_inbox(drift, records):
-    pk = (drift or {}).get("ping_key")
-    if not pk:
-        return False
-    ans = next((d for d in reversed(records) if d.get("key") == pk and (d.get("answered") or 0) >= drift.get("ts", 0)), None)
-    return bool(ans and ans.get("choice") == 0)
+    return _orch_guards.drift_confirmed_in_inbox(drift, records)
 
 
 def _steward_drift_action(card, sha, target, drift):
-    if ws_state.is_stale_confirmed(card, sha, target):
-        return {"do": "skip", "why": "waiting for scan to catch up after drift confirmation"}
-    if card.get("steward"):
-        if card.get("steward_target") and target and target != card["steward_target"]:
-            if drift and drift.get("kind") == "target_changed" and drift.get("target") == target:
-                return {"do": "skip", "why": "paused on unconfirmed target_changed"}
-            return {"do": "drift", "kind": "target_changed", "old_value": card["steward_target"],
-                    "new_value": target, "sha": sha, "target": target}
-        if card.get("steward_head") and sha and sha != card["steward_head"] and not card.get("steward_expecting_from_sha"):
-            if drift and drift.get("kind") == "head_changed" and drift.get("sha") == sha:
-                return {"do": "skip", "why": "paused on unconfirmed head_changed"}
-            return {"do": "drift", "kind": "head_changed", "old_value": card["steward_head"],
-                    "new_value": sha, "sha": sha, "target": target}
-    return {"do": "skip", "why": f"paused on unconfirmed {drift.get('kind', 'drift')}"} if drift else None
+    return _orch_guards.steward_drift_action(
+        card, sha, target, drift, is_stale_confirmed=ws_state.is_stale_confirmed(card, sha, target),
+    )
 
 
 def target_unconfirmed(r):
@@ -1455,26 +1149,14 @@ def target_unconfirmed(r):
 
 
 def _interrupted_rereview_guard(r, card, sha, target, records):
-    """Hold re-review while an interrupted-launch @stuck fork awaits the user's answer."""
-    if not any(d.get("sig") == f"rereview@{sha}" and d.get("agent") == "launch interrupted" for d in card.get("dispatches") or []):
-        return None
-    s = sig(r)
-    fork_v = (card.get("forks") or {}).get(s) or {}
-    if not (fork_v.get("done") and fork_v.get("choice") == FORK[-1]):
-        return None
     recs = ws_state.decision_records() if records is None else records
-    ans = fork_answer(fork_v, recs)
-    if not ans or ans.get("answer_via") in ("auto", "deadline"):
-        return {"do": "skip", "why": "interrupted re-review launch needs the user's answer"}
-    if ans.get("choice") != 0:
-        return {"do": "skip", "why": "the user left the interrupted re-review launch parked"}
-    return {"do": "rereview", "sha": sha, "target": target, "clear_interrupted": s}
+    return _orch_guards.interrupted_rereview_guard(
+        r, card, sha, target, recs, sig_val=sig(r), fork_answer_fn=fork_answer,
+    )
 
 
 def _review_paused(r):
-    nxt = r.get("next") or {}
-    return (nxt.get("owner") in ("parked", "dependency", "me", "working", "done", "author") or
-            nxt.get("step") in ("parked", "plan") or r.get("_watchdog"))
+    return _orch_guards.review_paused(r)
 
 
 def _review_question_delivered(hold):
@@ -1900,13 +1582,7 @@ def _act_rereview(r, name, a, peers=()):
 
 
 def dispatch_cap(rows, cards):
-    """(launches this tick may make, the skip reason once they're made): max_dispatch, lowered to the free slots under
-    max_concurrent_agents when that's set (live agents across the fleet, launches still settling included)."""
-    tick = OPTS["max_dispatch"]
-    free, live = guardrails.room(rows, cards, OPTS.get("max_concurrent_agents"))
-    if free is not None and free < tick:
-        return free, f"dispatch cap: {live} live agent(s), max_concurrent_agents {OPTS['max_concurrent_agents']}"
-    return tick, f"dispatch cap ({tick}) reached this tick"
+    return _orch_planner.dispatch_cap(rows, cards, opts=OPTS, room_fn=guardrails.room)
 
 
 def exhausted_of(r):
@@ -1928,20 +1604,16 @@ def exhausted_of(r):
 
 
 def out_of_quota(capped):
-    """The wait line for candidates a known limit holds: 'out of quota: agy until 12-12 15:04, …'."""
-    return "out of quota: " + ", ".join(f"{_label((a, m))} {harness.until_text(u)}" for a, m, u in capped)
+    return _orch_guards.out_of_quota_text(capped, label_fn=_label, until_text_fn=harness.until_text)
 
 
 def quota_hold(r, card, exhausted=(), order=None):
-    """Why every candidate for this launch is out of quota until a known reset (it waits, asking no one), else None."""
     order = subscriptions.expand_order(route_order(r, card, exhausted=exhausted)) if order is None else order
-    ready, capped = harness.split_capped(order)
-    if not order or ready:
-        return None
-    guardrails.emit_quota([(a, m, "cap") for a, m, _ in capped], r["next"].get("step"), did="defer")
-    if resets := [until for _, _, until in capped if until and until > time.time()]:
-        fullsend.wake(r, min(resets) + 1)
-    return out_of_quota(capped) + ": waits for the first reset"
+    return _orch_guards.quota_hold(
+        r, order,
+        split_capped_fn=harness.split_capped, emit_quota_fn=guardrails.emit_quota,
+        wake_fn=fullsend.wake, label_fn=_label, until_text_fn=harness.until_text,
+    )
 
 
 def launch_hold(r, card, exhausted=()):
@@ -1952,15 +1624,12 @@ def launch_hold(r, card, exhausted=()):
 
 
 def throttle_hold(r, card, exhausted=(), order=None):
-    """Why every candidate for this launch is over its quota_throttle_pct headroom (it waits), else None."""
     cfg = OPTS.get("quota_throttle_pct")
     order = (subscriptions.expand_order(route_order(r, card, exhausted=exhausted)) if order is None else order) if cfg else []
-    ready, held_back = guardrails.split_throttled(order, cfg, r["next"].get("step"), did=None)
-    if not order or ready:
-        return None
-    guardrails.emit_quota(held_back, r["next"].get("step"), did="defer")
-    return "quota throttle: " + ", ".join(f"{_label((a, m))} over its {w} threshold" for a, m, w in held_back) + \
-        ": background dispatch waits, leaving the headroom to you"
+    return _orch_guards.throttle_hold(
+        r, order, quota_throttle_pct=cfg,
+        split_throttled_fn=guardrails.split_throttled, emit_quota_fn=guardrails.emit_quota, label_fn=_label,
+    )
 
 
 _TICK_RECORDS: list = []  # plan_tick's one read of the user's answers (parked()), for the plan() under it
@@ -2081,7 +1750,6 @@ def stale_for_full_send(r, cached, answered):
     return bool(m) and (cached.get("retry_model") or (cached.get("ts") or 0) < (m.get("since") or 0))
 
 
-REJUDGE_TRIES, REJUDGE_EVERY = 6, 600  # a full-send model that's down: tried every 10 min, then (~1 h) the question stays yours
 
 
 def rejudged(stale, v, ans):
@@ -2209,20 +1877,7 @@ def _deferrals(pool, cards):
 
 
 def _plan_pending_interrupted(r, card, pending):
-    """Handle an in-flight/interrupted launch record: wait during grace period, else emit interrupted fork."""
-    if time.time() - pending.get("ts", 0) < 120:
-        return {"do": "skip", "why": "launch may still be starting; waiting for the next scan", "recheck_at": pending["ts"] + 120}
-    why = "a previous launch was interrupted before its result was recorded"
-    s = sig(r)
-    prior_question = card.get("forks", {}).get(s) or {}
-    if prior_question.get("choice") != FORK[-1] or prior_question.get("done"):
-        prior_question = {}  # an earlier answer to retry does not authorize a second launch of unknown outcome
-    verdict = {
-        "choice": FORK[-1], "provider": "rule", "confidence": None, "human_only": True,
-        "ts": prior_question.get("ts") or int(time.time()), "why": why,
-        **({"ping_key": prior_question["ping_key"]} if prior_question.get("ping_key") else {}),
-    }
-    return {"do": "fork", "sig": s, "why": why, "pending_sig": pending["sig"], "verdict": verdict}
+    return _orch_planner.plan_pending_interrupted(card, pending, sig_val=sig(r))
 
 
 def _before_nonagent(r, card, nxt, records):
@@ -2634,7 +2289,6 @@ def set_fork(name, s, v, expected=None, decision=None):
         return True
 
 
-MERGE = (["pr", "merge"], ["mr", "merge"])
 
 
 def live_worktree(r, snapshot=None):
@@ -2673,12 +2327,11 @@ def live_worktree(r, snapshot=None):
 
 
 def branch_changed(r, live):
-    return "branch" in live and (live.get("branch") or "").removeprefix("refs/heads/") != r.get("branch")
+    return _orch_guards.branch_changed(r, live)
 
 
 def link_changed(r, live):
-    field = "linkedPR" if r.get("forge") == "github" else "linkedGitLabMR"
-    return greenlight.linked_number(live.get(field)) != r.get("linked_mr")
+    return _orch_guards.link_changed(r, live, linked_number_fn=greenlight.linked_number)
 
 
 def _campaign_hold_reason(r, peers):
@@ -2714,17 +2367,12 @@ def _guard_steward_merge(r, sha):
 
 
 def _check_matching_peers(matching, by_id, *, merging, readying, goal_msg, check_holds=False, allow_ready_id=None):
-    for peer in matching:
-        fresh = by_id.get(peer["id"])
-        if _workspace_changed(peer, fresh):
-            return goal_msg
-        if merge_agent_blocks(fresh, peer, allow_verified_ready=bool(allow_ready_id and peer["id"] == allow_ready_id)):
-            return "an agent started on a linked workspace"
-        if check_holds and merging and held(peer, fresh.get("comment") or ""):
-            return "a linked workspace says hold now"
-        if check_holds and readying and stay_draft(peer, fresh.get("comment") or ""):
-            return "a linked workspace says keep draft"
-    return None
+    return _orch_guards.check_matching_peers(
+        matching, by_id, merging=merging, readying=readying, goal_msg=goal_msg,
+        check_holds=check_holds, allow_ready_id=allow_ready_id,
+        workspace_changed_fn=_workspace_changed, merge_agent_blocks_fn=merge_agent_blocks,
+        held_fn=held, stay_draft_fn=stay_draft,
+    )
 
 
 def _resolve_peer_repo_project(r, w, repo_id, projects_by_repo, *, fetch_missing, missing_err):
@@ -3389,7 +3037,6 @@ def join_bases(rows):
     return joined
 
 
-STEP_WENT = ("ran ", "re-reviewed ", "confirmed drift ")  # act_one's word for a mechanical step that went through
 # act_one's "left <ws>: …" when the plan went stale: something changed or opened since the scan (or during guard_merge's
 # final check). Not "gone" (nothing to re-plan), not "left full send" (the user's again), not "an agent started" (the
 # poll queues its workspace when it stops).
@@ -3405,37 +3052,16 @@ STARTED_AS = _skill_version()  # the code this process imported
 
 
 def take_tick_lock(lk, workspace):
-    """orchestrate.lock for a tick. A micro-tick (`workspace`) never waits: the queue retries it, and while a scheduled tick
-    is waiting (microtick.WANT) it steps aside. A scheduled tick waits up to microtick.lock_wait() (a micro-tick's p95 is
-    ~30 s) for a running one, with WANT set so the queue starts no other, instead of skipping adopt, cleanup and the full
-    scan for a whole schedule."""
     import microtick  # noqa: PLC0415
-    if workspace and microtick.scheduled_waiting():
-        return False
-    try:
-        fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        return True
-    except BlockingIOError:
-        if workspace:
-            return False
-    want = microtick.home() / microtick.WANT
-    deadline = time.time() + microtick.lock_wait()
-    try:
-        while time.time() < deadline:
-            want.touch()
-            time.sleep(0.5)
-            with contextlib.suppress(BlockingIOError):
-                fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                if _skill_version() == STARTED_AS:
-                    return True
-                fcntl.flock(lk, fcntl.LOCK_UN)  # update.py deployed over this code while it waited: the next tick runs it
-                diag.event("guard", guard="concurrency", did="tick_skip", status="deployed")
-                return False
-        diag.event("guard", guard="concurrency", did="tick_skip")  # the micro-tick outlasted the wait: next schedule
-        return False
-    finally:
-        with contextlib.suppress(OSError):
-            want.unlink()
+    return _orch_phases.take_tick_lock(
+        lk, workspace,
+        scheduled_waiting_fn=microtick.scheduled_waiting,
+        want_path=microtick.home() / microtick.WANT,
+        lock_wait=microtick.lock_wait(),
+        skill_version_fn=_skill_version,
+        started_as=STARTED_AS,
+        diag_event_fn=diag.event,
+    )
 
 
 def chain_after(r, do, result, peers=()):
@@ -3897,8 +3523,6 @@ def _publish_instead(r, cards, live_snapshot):
     return True
 
 
-LOCAL_HOLDS = {"diverged": "Push the local branch? It and the PR have diverged", "ahead": "Push the commits made here? The PR doesn't have them yet", "dirty": "Commit or undo the uncommitted changes in its worktree",
-               "rebase": "Finish or abort the rebase left halfway", "merging": "Inspect and finish the merge in progress"}
 
 
 def _ask_local_hold(r, a):
@@ -4234,34 +3858,9 @@ def _publication_wait(r, a):
 
 
 def _wait_state(r, a):
-    nxt, mr = r["next"], r.get("mr") or {}
-    if nxt["owner"] in ("parked", "done"):
-        return nxt["owner"], ""
-    if wait := _publication_wait(r, a):
-        return wait
-    if r.get("_deferred") and a.get("why") == r["_deferred"]:
-        return "sibling", "Waiting on sibling · " + r["_deferred"].removeprefix("deferred: ")
-    if a.get("ask_review") or (str(a.get("why")).startswith("diff re-review")
-                               and a.get("why") != "diff re-review waits for the workspace to resume"):
-        return "audit", "Audit blocked · " + (a.get("why") or "Review the findings")
-    if a.get("do") == "rereview" and nxt["owner"] != "ci":
-        return "audit", "Checking published changes · Awaiting the audit"
-    if a.get("do") == "ci_hold":
-        return "ci", "CI outage · " + a["why"]
-    if (r.get("agent") or {}).get("state") == "working":
-        return "working", ""
-    if (a.get("state") == "human" or nxt["owner"] in ("me", "reviewers") or _agent_waits(r) or a.get("do") == "drift"
-            or (a.get("verdict") or {}).get("choice") == FORK[-1]):
-        return "human", "Decision required · " + (a.get("why") or nxt["action"])
-    if r.get("_mr_inconclusive") or r.get("_stale_forge") or r.get("_card_error"):
-        return "other", a.get("why", "")
-    if nxt["owner"] == "ci":
-        return ("ci", "Waiting on CI · " + nxt["action"]) if nxt["step"] == "ci_green" else ("other", nxt["action"])
-    if nxt["step"] == "no_conflicts" and mr.get("conflicts"):
-        return "conflicts", "Merge conflicts · Resolve against the target branch"
-    if nxt["step"] == "verified":
-        return "verify", "Waiting for verification · " + nxt["action"]
-    return "other", ""
+    return _orch_planner.wait_state(
+        r, a, publication_wait=_publication_wait(r, a), agent_waits=_agent_waits(r),
+    )
 
 
 def _describe_plan(rows, acts):
@@ -4466,58 +4065,27 @@ def _act_ci_hold(r, name, a, peers=()):
 
 
 def same_path(a, b):
-    """Two workspace paths name the same directory (symlinks, trailing slashes and `~` folded)."""
-    if not a or not b:
-        return False
-    norm = lambda p: os.path.realpath(os.path.expanduser(str(p)))  # noqa: E731
-    return norm(a) == norm(b)
+    return _orch_ctx.same_path(a, b)
 
 
 def scan_args(workspace=None):
-    """greenlight.py's report argv; a micro-tick passes --workspace only when greenlight.py can scan just one."""
-    return ("report", "--workspace", str(workspace)) if workspace and getattr(greenlight, "SCAN_WORKSPACE", False) else ("report",)
+    return _orch_ctx.scan_args(workspace, scan_workspace_supported=bool(getattr(greenlight, "SCAN_WORKSPACE", False)))
 
 
 def target_rows(rows, workspace):
-    """The scanned rows a micro-tick acts on: only `workspace`'s (every row for a full tick)."""
-    return rows if not workspace else [r for r in rows if same_path(r.get("path"), workspace)]
+    return _orch_ctx.target_rows(rows, workspace)
 
 
 def cleanup_ran_lately(secs=300):
-    """A cleanup.py apply started in the last secs (it opens cleanup.lock first). ponytail: one fleet-wide apply per 5 min
-    from micro-ticks, so an agent busy in a finished workspace can't run one every cooldown."""
-    try:
-        return time.time() - (greenlight.STATE / "cleanup.lock").stat().st_mtime < secs
-    except OSError:
-        return False
-
-
-AUTH_FIX = {"jev": "check the TypeSafe key (`decide.py key`)",
-            "haiku": "log Claude in again there (run `claude`, then `/login`) or set ANTHROPIC_API_KEY"}
+    return _orch_phases.cleanup_ran_lately(greenlight.STATE, secs=secs)
 
 
 def phase_auth(now=None):
-    """System One's model failing its login on this host (decide.auth_outage): one ping per run, keyed by its start, so the
-    ping path's 24 h flap guard never swallows a new one. Every other open key resolves: its run answered, went quiet for
-    AUTH_GAP_SECS (System One switched off, say) or gave way to a new run. "pinged", "resolved" or None."""
     import decide  # noqa: PLC0415 - lazy, as decide_choice
-    import socket  # noqa: PLC0415
-    run = decide.auth_outage(now)
-    cur = run and f"{decide.AUTH_KEY}:{int(run['since'])}"
-    open_keys = [k for k in greenlight.pinged() if k.startswith(decide.AUTH_KEY + ":")]
-    gone = [k for k in open_keys if k != cur]
-    for k in gone:
-        greenlight.resolve(k, "System One answers again, or has had no login failure for 2 h")
-    if not run or cur in open_keys:
-        return "resolved" if gone else None
-    mins = int((run["last"] - run["since"]) // 60)
-    fix = AUTH_FIX.get(run.get("provider"), "fix its login there")
-    sent = greenlight.ping(f"System One's model ({run.get('provider')}) on {socket.gethostname()} has failed its login for {mins} min: "
-                    f"greenlight's judgment calls fall back to local rules (they ask you instead of deciding). To fix it, {fix}; "
-                    f"`decide.py test` there shows which provider fails. This clears itself once a call answers again "
-                    f"(`decide.py test` counts), or after 2 h with no failure.\n"
-                    f"Options: Done | Leave it", key=cur, kind="auth-outage")
-    return "pinged" if sent and not (isinstance(sent, dict) and sent.get("deduped")) else None
+    return _orch_phases.phase_auth(
+        now, auth_outage_fn=decide.auth_outage, auth_key=decide.AUTH_KEY,
+        pinged_fn=greenlight.pinged, resolve_fn=greenlight.resolve, ping_fn=greenlight.ping,
+    )
 
 
 def _scan_tick(out, workspace, generation):
@@ -4604,44 +4172,16 @@ def phase_tasks(peers, rows, workspace=None):
 
 
 def _stop_merged_agents(rows, *, force_attached=False):
-    """Interrupt Greenlight-launched agents started before their PR merged so they don't make orphaned post-merge commits."""
-    import ade  # noqa: PLC0415
+    """Interrupt Greenlight-launched native agents started before their PR merged."""
     import ade_basement  # noqa: PLC0415
     import cleanup  # noqa: PLC0415
     import session_reaper  # noqa: PLC0415
-
-    if not ade.is_native():
-        return []
-    stopped = []
-    for r in rows:
-        if not greenlight.is_local(r):
-            continue
-        mr = r.get("mr") or {}
-        merged_now = bool(r.get("_merged_now"))
-        if mr.get("state") != "merged" and not merged_now:
-            continue
-        ag = r.get("agent") or {}
-        pane_key = ag.get("pane_key") or ""
-        handle = pane_key.removeprefix("basement:") if pane_key.startswith("basement:") else ag.get("terminal")
-        created = ag.get("created")
-        merged_ms = cleanup._ms(mr.get("merged_at"))
-        if ag.get("state") not in ("working", "waiting") or not handle:
-            continue
-        if not merged_now and (not created or not merged_ms or created >= merged_ms):
-            continue
-        try:
-            info = ade_basement.tmux("display-message", "-p", "-t", handle, "#{session_name}\t#{session_attached}").strip()
-            sess, attached = (info.split("\t", 1) + [""])[:2]
-            if not session_reaper.LAUNCHED_SESSION_RE.fullmatch(sess) or (attached != "0" and not force_attached):
-                continue
-            ade_basement.tmux("send-keys", "-t", handle, "Escape")
-            if ag.get("state") == "working" and ag.get("type") == "agy":
-                ade_basement.tmux("send-keys", "-t", handle, "C-c")
-            log({"ws": r.get("name"), "mr": mr.get("ref"), "did": "interrupted pre-merge agent", "session": sess})
-            stopped.append(r.get("name") or sess)
-        except Exception:  # noqa: BLE001 - best-effort interrupt never fails a tick
-            continue
-    return stopped
+    return _orch_exec.stop_merged_agents(
+        rows, force_attached=force_attached,
+        is_local_fn=greenlight.is_local, ms_fn=cleanup._ms,
+        tmux_fn=ade_basement.tmux, launched_session_re=session_reaper.LAUNCHED_SESSION_RE,
+        log_fn=log,
+    )
 
 
 def _phase_promotions():
@@ -4719,15 +4259,12 @@ def tick(workspace=None, generation=None):
             out["phases"]["promotions"] = {"ok": True, "done": _phase_promotions()}
         except Exception as e:  # noqa: BLE001 - promotion cases never stop the tick
             out["phases"]["promotions"] = {"ok": False, "error": str(e)[:200]}
-    if adopt_failed or card_failures or failures or code or not out["phases"]["me"]["ok"]:
-        out["error"] = "; ".join((["adopt failed"] if adopt_failed else []) +
-                                  ([f"card refresh failed for {len(card_failures)} workspace(s)"] if card_failures else []) +
-                                  failures[:3] + (["cleanup failed"] if code else []) +
-                                  (["me notification failed"] if not out["phases"]["me"]["ok"] else []))
-    owners: dict = {}
-    for r in rows:
-        owners[r["next"]["owner"]] = owners.get(r["next"]["owner"], 0) + 1
-    out["owners"] = owners
+    if err := _orch_phases.summarize_tick_error(
+        adopt_failed=adopt_failed, card_failures=card_failures, failures=failures,
+        cleanup_code=code, me_ok=bool(out["phases"]["me"]["ok"]),
+    ):
+        out["error"] = err
+    out["owners"] = _orch_phases.count_owners(rows)
     for k, ph in out["phases"].items():
         diag.event("phase", phase=k, ok=ph["ok"], n=len(ph.get("done") or ()) or None)
     return out
@@ -4745,38 +4282,11 @@ def tick_and_auth(workspace=None, generation=None):
 
 
 def show(out):
-    lines = [f"report: file://{greenlight.STATE / 'report.html'}",
-             "owners: " + ", ".join(f"{k} {v}" for k, v in sorted((out.get("owners") or {}).items(), key=lambda kv: greenlight.OWNERS.index(kv[0]) if kv[0] in greenlight.OWNERS else 99))]
-    if out.get("error"):
-        lines.append(f"ERROR: {out['error']}")
-    if out.get("skipped"):
-        lines.append(f"skipped: {out['skipped']}")
-    ph = out.get("phases", {})
-    for k in ("adopt", "intake", "scan", "intake_sync", "cleanup"):
-        if k in ph and not ph[k]["ok"]:
-            lines.append(f"{k} failed: {ph[k]['out'][-200:]}")
-    created = [l for l in (ph.get("adopt", {}).get("out") or "").splitlines() if l.startswith("- ✓")]
-    lines += [f"adopted {l[4:]}" for l in created]
-    lines += [f"intake created {l[4:]}" for l in (ph.get("intake", {}).get("out") or "").splitlines() if l.startswith("- ✓")]
-    lines += ph.get("fs_bases", {}).get("joined", [])
-    lines += ph.get("watchdog", {}).get("done", [])
-    lines += ph.get("act", {}).get("done", [])
-    lines += ph.get("tasks", {}).get("done", [])
-    lines += [f"deleted {l[4:]}" for l in (ph.get("cleanup", {}).get("out") or "").splitlines() if l.startswith("- ✓")]
-    moved = ph.get("cards", {}).get("moved", [])
-    new = [m for m in moved if ": (new) → " in m]
-    lines += [f"moved {m}" for m in moved if m not in new][:20] + [f"{len(new)} new state card(s)"] * bool(new)
-    print("\n".join(lines))
+    print(_orch_briefs.format_show(out, state_dir=greenlight.STATE, owners=greenlight.OWNERS))
 
 
 def flag_value(argv, name):
-    """`--name V` or `--name=V` from argv, else None."""
-    for i, a in enumerate(argv):
-        if a == name:
-            return argv[i + 1] if i + 1 < len(argv) and not argv[i + 1].startswith("--") else ""
-        if a.startswith(name + "="):
-            return a.split("=", 1)[1]
-    return None
+    return _orch_ctx.flag_value(argv, name)
 
 
 def main():

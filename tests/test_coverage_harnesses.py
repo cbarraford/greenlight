@@ -162,7 +162,7 @@ def test_swift_coverage_parser_stub_and_cli(tmp_path, monkeypatch):
     assert stub_env["GREENLIGHT_HOME"] == str(tmp_path / "home")
     assert stub_env["GREENLIGHT_ME"] == "ci"
     assert stub_env["GREENLIGHT_USAGE"] == "off"
-    assert "test_uitest_relaunch.py" in run_py_tests.UI_SUITES
+    assert run_py_tests.is_ui_suite("test_uitest_relaunch.py")
     runs = swift_coverage._build_runs(tmp_path / "binary", tmp_path, stub_env, False, True)
     assert len(runs) == 4
     _, ui_cmd, env = runs[-1]

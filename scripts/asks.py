@@ -38,8 +38,8 @@ SURE = 0.9            # the model's own confidence before its first answer is do
 MODEL_SECS = 90       # one question's model call
 BUDGET_SECS = 240     # ...and all of one process's (a tick over a stuck fleet): later questions use the plain form
 CACHE_SECS = 24 * 3600
-LATE_SECS = 24 * 3600  # an answer found older than this is not carried out
-TICK_KINDS = ("agent-stuck",)  # kinds whose own answers the tick reads; any other kind's are Chief's to act on, from the chat
+LATE_SECS = decisions.LATE_SECS  # an answer found older than this is not carried out
+TICK_KINDS = decisions.TICK_KINDS  # kinds whose own answers the tick reads; any other kind's are Chief's to act on, from the chat
 NEVER_AUTO = ("signoff", "merge-held", "goal", "asked", "promotion", "demotion")  # asked: you opened its answer window for it
 # Additional kinds Full send written questions never auto-answer (kept outside NEVER_AUTO so opt-in deadline defaults stay eligible).
 DIAL_GUARD_KINDS = frozenset({"keep-draft"})
@@ -54,7 +54,7 @@ CLAUSE_RE = re.compile(r"\n|[.!?;:,—–(]+(?:\s|$)|[—–(]|\s(?:and|then|but
 PRONOUN_RE = re.compile(r"\b(?:it|that|them|this)\b", re.I)  # cross-clause reference can lift a ban in another clause
 ACTING = ("tell", "fix", "verify")  # answers that send an agent; a written_bar may lower the bar for these alone
 BAR_KEYS = frozenset(("repo", "kinds", "answers", "min"))  # a written_bar entry's keys
-OWN = (*ACTING, "accept", "fresh", "park")  # run_answers carries these out
+OWN = decisions.TICK_OWN  # run_answers carries these out
 AGAIN_SECS = 180  # an answer's agent that isn't working this long after it was sent has finished
 LEAVE = {"id": "leave", "label": "Leave it", "does": "Nothing happens until you or an agent changes something."}
 LOOP_FAILED_N = 5
@@ -558,19 +558,8 @@ def _not_written(sent, row, events):
 
 # ---- carrying an answer out
 
-def chosen(rec):
-    """The act an answered record picked, or None (typed words, or a question with none)."""
-    i = rec.get("picked")
-    acts = rec.get("acts") or []
-    return acts[i] if isinstance(i, int) and 0 <= i < len(acts) else None
-
-
-def by_tick(rec):
-    """Whether the tick carries this answer out, so Chief must not."""
-    act = chosen(rec)
-    if act and str(rec.get("key") or "").startswith("@undo:") and act["id"] not in (*OWN, "leave"):
-        return False  # the caller's readers look under the original key, never the undo's: Chief takes this one
-    return bool(act and (act["id"] in (*OWN, "leave") or (act["id"].startswith("o") and rec.get("kind") in TICK_KINDS)))
+chosen = decisions.chosen
+by_tick = decisions.by_tick
 
 
 class StaleAnswer(Exception):
@@ -1021,3 +1010,6 @@ def run_answers(rows, now=None, *, full=True):
             if msg := _do_plain_deadline(rec, by, rec["answer"], now_ts, full=full):
                 done.append(msg)
     return done
+
+
+decisions.register_hooks(still_current=lambda row: _still_current(row))

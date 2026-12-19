@@ -19,14 +19,16 @@ func runRPCUnitTests(check: (String, Bool) -> Void) {
     check("rpc: RPCResult detects dash.py usage error only on exit 1 with usage listing",
           usageRes.isUsageError && !nonUsageRes.isUsageError && !rc2UsageRes.isUsageError)
 
-    // 2. Pure noAnswer(host:result:) and compatibility wrapper
+    // 2. Pure noAnswer(host:result:) (every caller uses RPCResult directly; no lossy exit-code wrapper)
     let oldHostMsg = noAnswer(host: "devbox", result: usageRes)
     let errHostMsg = noAnswer(host: "devbox", result: RPCResult(exitCode: 255))
-    let compatMsg = noAnswer("devbox", 255)
-    check("rpc: pure noAnswer(host:result:) formats out-of-date host and exit codes without global state",
+    var deliveredUsageMsg = ""
+    let runMock = MockExecutor { _, _, _ in usageRes }
+    runMock.run("dash.py tree info /w/a", on: "devbox") { deliveredUsageMsg = noAnswer(host: "devbox", result: $0) }
+    check("rpc: pure noAnswer(host:result:) formats out-of-date host and exit codes through RemoteExecutor.run",
           oldHostMsg.contains("devbox's Greenlight scripts are older than this app")
-          && errHostMsg == "devbox didn't answer (exit 255)"
-          && compatMsg == errHostMsg)
+          && deliveredUsageMsg == oldHostMsg
+          && errHostMsg == "devbox didn't answer (exit 255)")
 
     // 3. DashCommand builder
     let taskCmd = DashCommand.task("lifecycle-get", "acme/web's").command(on: "devbox")

@@ -464,13 +464,8 @@ def test_dashboard_and_lifestage_name_the_prompt():
     assert "asking" not in agent
     dash.live_asking(agent, {"state": "waiting", "asking": ask})
     assert agent["asking"] == ask
-    with mock.patch.object(dash.ade, "is_native", return_value=True):
-        dash.live_asking(agent, {"state": "waiting"})  # native bare waiting clears stale prompt
-        assert "asking" not in agent
-    agent["asking"] = ask
-    with mock.patch.object(dash.ade, "is_native", return_value=False):
-        dash.live_asking(agent, {"state": "waiting"})  # non-native preserves scan prompt
-        assert agent["asking"] == ask
+    dash.live_asking(agent, {"state": "waiting"})  # native bare waiting clears stale prompt
+    assert "asking" not in agent
     dash.live_asking(agent, {})
     assert "asking" not in agent
 
@@ -483,8 +478,7 @@ def test_cleanup_keeps_a_workspace_whose_agent_waits_on_a_prompt():
           "agents": [{"state": "waiting", "agentType": "codex", "asking": ade_common.prompt_ask(CODEX_RUN)}]}
     git = lambda path, *a, check=True: "t" if a[0] in ("rev-parse", "config") else ""
     with (mock.patch.object(cleanup, "git", side_effect=git), mock.patch.object(cleanup.os.path, "isdir", return_value=True),
-          mock.patch.object(cleanup, "post_merge_left", return_value=None), mock.patch.object(cleanup, "outside_agent", return_value=None),
-          mock.patch.object(cleanup.ade, "is_native", return_value=True)):
+          mock.patch.object(cleanup, "post_merge_left", return_value=None), mock.patch.object(cleanup, "outside_agent", return_value=None)):
         verdict, reason = cleanup.evaluate(wt, rp, set())
         assert verdict == "skip" and "prompt" in reason, reason
         assert cleanup.evaluate({**wt, "agents": [{"state": "done", "agentType": "codex"}]}, rp, set())[0] == "candidate"
@@ -493,10 +487,6 @@ def test_cleanup_keeps_a_workspace_whose_agent_waits_on_a_prompt():
         assert cleanup.evaluate({**wt, "agents": [{"state": "waiting", "agentType": "codex"}]}, rp, set())[0] == "candidate"
         # multi-agent list where a later agent holds the prompt
         assert cleanup.evaluate({**wt, "agents": [{"state": "done", "agentType": "claude"}, wt["agents"][0]]}, rp, set())[0] == "skip"
-        with mock.patch.object(cleanup.ade, "is_native", return_value=False):  # another ADE's own prompt signal: kept
-            v2, r2 = cleanup.evaluate({**wt, "agents": [{"state": "waiting", "agentType": "codex"}]}, rp, set())
-            assert v2 == "skip" and "prompt" in r2, (v2, r2)
-            assert cleanup.evaluate({**wt, "agents": [{"state": "done", "agentType": "codex"}]}, rp, set())[0] == "candidate"
     # twin entries for one path: the prompted agent on either one counts (including missing/None agents)
     twins = cleanup.dedupe([{**wt, "id": "a", "agents": None}, {**wt, "id": "b"}])
     assert len(twins) == 1 and twins[0]["agents"][0]["asking"]["cmd"] == "make lint"
@@ -657,8 +647,7 @@ def test_basement_worktrees_and_dash_end_to_end(gl_home):
         assert snap2["pucks"][0]["agent"]["state"] == "none" and "asking" not in snap2["pucks"][0]["agent"]
     # dash.trees() applies live_asking and refreshes full life
     (gl_home / "last.json").write_text(json.dumps({"ts": 1, "rows": [row]}))
-    with (mock.patch.object(dash, "ades", return_value=["native"]),
-          mock.patch.object(dash, "ade_call", return_value=lambda *a: {"worktrees": [live_wt]}),
+    with (mock.patch.object(dash.ade.get("native"), "call", return_value={"worktrees": [live_wt]}),
           mock.patch.object(dash.blocking, "cached", return_value={})):
         tr = dash.trees()
         assert "make lint" in tr[0]["why"] and "`make lint`" in tr[0]["life"]["do"], tr[0]
@@ -1402,8 +1391,7 @@ def test_trust_prompt_surfaces_across_state_board_waiting_action_basement_and_li
           mock.patch.object(dash.blocking, "cached", return_value={})):
         bj = dash.board_json()
         assert "trust prompt" in bj["rows"][0]["detail"] and agy_ask["text"] in bj["rows"][0]["detail"], bj
-    with (mock.patch.object(dash, "ades", return_value=["native"]),
-          mock.patch.object(dash, "ade_call", return_value=lambda *a: {"worktrees": [live_wt]}),
+    with (mock.patch.object(dash.ade.get("native"), "call", return_value={"worktrees": [live_wt]}),
           mock.patch.object(dash.blocking, "cached", return_value={})):
         tr = dash.trees()
         assert "trust prompt" in tr[0]["why"] and agy_ask["text"] in tr[0]["why"], tr[0]

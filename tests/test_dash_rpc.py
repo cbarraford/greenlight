@@ -1,0 +1,546 @@
+"""Unit tests for scripts/dash_rpc/ lazy dispatch, DashDataSource seam, and domain modules."""
+
+from __future__ import annotations
+
+import ast
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from unittest import mock
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+SCRIPTS = ROOT / "scripts"
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
+
+# Isolate GREENLIGHT_HOME before importing dash / dash_rpc
+_ORIG_HOME = os.environ.get("GREENLIGHT_HOME")
+os.environ.setdefault("GREENLIGHT_HOME", tempfile.mkdtemp(prefix="gl-dash-rpc-test-"))
+
+import dash  # noqa: E402
+import dash_rpc  # noqa: E402
+from dash_rpc import DashDataSource, current_source, default_source, resolve, use_source  # noqa: E402
+
+
+def test_dash_rpc_package_hygiene_no_sys_path_mutation():
+    """Every scripts/dash_rpc/*.py file must be a clean package module and never mutate sys.path."""
+    pkg = SCRIPTS / "dash_rpc"
+    assert (pkg / "__init__.py").is_file()
+    py_files = sorted(pkg.glob("*.py"))
+    assert len(py_files) >= 9
+    for f in py_files:
+        src = f.read_text()
+        tree = ast.parse(src, filename=str(f))
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Attribute)
+                and node.attr == "path"
+                and isinstance(node.value, ast.Name)
+                and node.value.id == "sys"
+            ):
+                raise AssertionError(f"{f.name}:{node.lineno} must not reference or mutate sys.path")
+            if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+                length = (node.end_lineno or node.lineno) - node.lineno + 1
+                assert length <= 100, f"{f.name}:{node.name} is {length} lines (> 100)"
+
+
+def test_dash_import_is_lazy():
+    """Importing `dash` in a fresh interpreter does not eagerly load heavy domain modules or greenlight."""
+    code = (
+        "import json, sys; sys.path.insert(0, 'scripts'); import dash; "
+        "loaded = sorted(m for m in sys.modules if m.startswith('dash_rpc.') or m == 'greenlight'); "
+        "print(json.dumps(loaded))"
+    )
+    proc = subprocess.run([sys.executable, "-c", code], cwd=ROOT, capture_output=True, text=True, check=True)
+    loaded = json.loads(proc.stdout.strip())
+    assert loaded == ["dash_rpc.source"], f"unexpected eager imports: {loaded}"
+
+
+def test_cli_turn_fast_path_stays_lazy(tmp_path):
+    """Running `dash.py turn mc-test` via subprocess never imports greenlight or unrelated dash_rpc modules."""
+    code = (
+        "import json, sys; sys.path.insert(0, 'scripts'); "
+        "import dash_rpc.turn as t; "
+        "from dash_rpc.source import DashDataSource; "
+        "src = DashDataSource(tmux=lambda *a: ''); "
+        "res = t.turn('mc-lazy', source=src); "
+        "loaded = sorted(m for m in sys.modules if m.startswith('dash_rpc.')); "
+        "print(json.dumps({'res': res, 'loaded': loaded}))"
+    )
+    env = {**os.environ, "GREENLIGHT_HOME": str(tmp_path)}
+    proc = subprocess.run([sys.executable, "-c", code], cwd=ROOT, env=env, capture_output=True, text=True, check=True)
+    out = json.loads(proc.stdout.strip())
+    assert out["res"] == {"state": "gone", "prob": 1.0}
+    assert set(out["loaded"]) == {"dash_rpc.source", "dash_rpc.turn"}
+
+
+def test_dash_data_source_precedence_and_helpers(tmp_path, monkeypatch):
+    """DashDataSource precedence: explicit source > use_source > dash.__dict__ > fallback."""
+    assert isinstance(default_source(), DashDataSource)
+    assert current_source() is None
+
+    base = DashDataSource(alpha=1, beta=None)
+    assert base.get("alpha") == 1
+    assert base.get("beta", "missing") == "missing"
+    merged = base.with_overrides(beta=2, alpha=10)
+    assert merged.get("alpha") == 10 and merged.get("beta") == 2
+
+    monkeypatch.setattr(dash, "_test_hook_xyz", "from_dash", raising=False)
+    assert resolve("_test_hook_xyz", "fallback") == "from_dash"
+    with use_source(DashDataSource(_test_hook_xyz="from_ctx")):
+        assert current_source() is not None
+        assert resolve("_test_hook_xyz", "fallback") == "from_ctx"
+        assert resolve("_test_hook_xyz", "fallback", source=DashDataSource(_test_hook_xyz="from_explicit")) == "from_explicit"
+    assert current_source() is None
+    assert resolve("_nonexistent_hook_xyz", "fallback") == "fallback"
+
+    # dash_dir respects DashDataSource DASH override
+    d = dash_rpc.source.dash_dir(source=DashDataSource(DASH=tmp_path / "custom-dash"))
+    assert d == tmp_path / "custom-dash"
+    assert dash_rpc.source.safe("a/b c@1") == "a_b_c@1"
+
+
+def test_source_cache_helpers(gl_home):
+    """Stat-cached JSON readers and cache clearing in dash_rpc.source."""
+    tmp_path = gl_home
+    dash_rpc.source.clear_caches()
+
+    # _read_cached_json_file: missing, invalid, non-dict, symlink, max_bytes, valid
+    assert dash_rpc.source._read_cached_json_file(tmp_path / "missing.json") is None
+    bad = tmp_path / "bad.json"
+    bad.write_text("{broken")
+    assert dash_rpc.source._read_cached_json_file(bad) is None
+    arr = tmp_path / "arr.json"
+    arr.write_text("[1, 2]")
+    assert dash_rpc.source._read_cached_json_file(arr) is None
+    good = tmp_path / "good.json"
+    good.write_text('{"k": 1}')
+    assert dash_rpc.source._read_cached_json_file(good, max_bytes=2) is None
+    assert dash_rpc.source._read_cached_json_file(good) == {"k": 1}
+    assert dash_rpc.source._read_cached_json_file(good) == {"k": 1}  # cache hit
+    link = tmp_path / "link.json"
+    link.symlink_to(good)
+    assert dash_rpc.source._read_cached_json_file(link, no_symlink=True) is None
+
+    # _load_last_json + _clone_last_json + _scanned_row_for
+    last = tmp_path / "last.json"
+    last.write_text(json.dumps({"ts": 100, "rows": [{"id": "w1", "name": "ws1", "path": "/tmp/ws1", "agent": {"state": "done"}, "next": {"step": "ci"}}]}))
+    c1 = dash_rpc.source._load_last_json()
+    c1["rows"][0]["agent"]["state"] = "mutated"
+    c2 = dash_rpc.source._load_last_json()
+    assert c2["rows"][0]["agent"]["state"] == "done"
+    assert dash_rpc.source._scanned_row_for(worktree_id="w1")["name"] == "ws1"
+    assert dash_rpc.source._scanned_row_for(path="/tmp/ws1")["id"] == "w1"
+    assert dash_rpc.source._scanned_row_for() == {}
+
+
+def test_turn_module_with_source(capsys):
+    """dash_rpc.turn.turn and fast_cli_turn work cleanly with DashDataSource."""
+    from dash_rpc import turn as turn_mod
+
+    def fake_tmux(*args):
+        if args[0] == "capture-pane":
+            return "All tests pass.\n❯ "
+        return "codex\tcodex"
+
+    src = DashDataSource(
+        tmux=fake_tmux,
+        agent_state=lambda lines, label: {"provider": "local", "state": "done", "prob": 0.95},
+    )
+    out = turn_mod.turn("mc-abc", source=src)
+    assert out == {"state": "done", "prob": 0.95}
+
+    assert turn_mod.fast_cli_turn(["not-turn"]) is False
+    assert turn_mod.fast_cli_turn(["turn", "mc-abc"], source=DashDataSource(turn=lambda s: {"state": "working", "prob": 0.9})) is True
+    printed = json.loads(capsys.readouterr().out.strip())
+    assert printed == {"session": "mc-abc", "state": "working", "prob": 0.9}
+
+
+def test_transcripts_module_with_source(tmp_path):
+    """dash_rpc.transcripts parses Claude/Codex/Agy logs and respects DashDataSource."""
+    from dash_rpc import transcripts
+
+    cf = tmp_path / "sess1.jsonl"
+    cf.write_text(
+        json.dumps({"type": "user", "timestamp": "2026-01-01T00:00:00Z", "message": {"content": "Fix bug"}}) + "\n"
+        + json.dumps({"type": "assistant", "timestamp": "2026-01-01T00:00:05Z", "message": {"content": [
+            {"type": "text", "text": "Fixed it."},
+            {"type": "tool_use", "name": "Bash", "input": {"command": "pytest"}},
+        ]}}) + "\n"
+    )
+    c_entries = transcripts._claude_entries(cf)
+    assert c_entries[0] == ("user", "Fix bug")
+    assert c_entries[1] == ("assistant", "Fixed it.")
+    assert c_entries[2][0] == "tool"
+
+    af = tmp_path / "agy.jsonl"
+    af.write_text(
+        json.dumps({"type": "USER_INPUT", "content": "Check diff"}) + "\n"
+        + json.dumps({"type": "PLANNER_RESPONSE", "content": "Done.", "tool_calls": [{"name": "run_command", "args": {"CommandLine": "ls"}}]}) + "\n"
+    )
+    a_entries = transcripts._agy_entries(af)
+    assert a_entries[0] == ("user", "Check diff")
+    assert a_entries[1] == ("assistant", "Done.")
+    assert a_entries[2] == ("tool", "run_command ls")
+
+    src = DashDataSource(
+        live_agents=lambda: {"w1": ({"worktreeId": "w1", "displayName": "ws1", "path": str(tmp_path)}, {})},
+        transcript_files=lambda p: [(cf, "claude")],
+        tree_diff=lambda p, m: {"files": [["a.py", "1", "0"]], "mode": m},
+    )
+    assert transcripts.last_said(str(tmp_path), source=src) == "Fixed it."
+    tr = transcripts.transcript("ws1", source=src)
+    assert tr["source"] == "transcript"
+    assert any(e["text"] == "Fixed it." for e in tr["entries"])
+    assert transcripts.transcript("missing", source=src)["error"] == "no workspace missing"
+    ex = transcripts.log_extras("ws1", source=src)
+    assert ex["files"]["mode"] == "branch"
+
+
+def test_admin_module_with_source(tmp_path, monkeypatch):
+    """dash_rpc.admin handlers work with DashDataSource injection."""
+    from dash_rpc import admin
+
+    monkeypatch.setenv("GREENLIGHT_HOME", str(tmp_path))
+    assert admin._lifecycle_key("org/repo") == "org__repo"
+    assert admin._lifecycle_key("../bad") is None
+    assert admin._parse_remove_request("org/repo", '{"path":"org/repo"}') == ("org__repo", "org/repo", "")
+    assert isinstance(admin._parse_remove_request("org/repo", "{bad"), str)
+
+    src = DashDataSource(repos=lambda: [{"id": "/r", "name": "repo", "host": "github", "path": "org/repo"}])
+    with mock.patch("ade_basement.saved", return_value=[]):
+        res = admin.task("repos", "-", "", source=src)
+    assert res["repos"] == [{"name": "repo", "host": "github", "path": "org/repo", "checkout": "/r"}]
+
+    with mock.patch("usage.reset_subscription", return_value={"ok": True}) as rst:
+        assert admin.usage_reset("claude", "default", '{"credit_id":"c1"}') == {"ok": True}
+        rst.assert_called_once_with("claude", sub_id="default", credit_id="c1", idempotency_key=None)
+
+
+def test_page_design_module_with_source(tmp_path):
+    """dash_rpc.page_design validates layouts, caches suggestions/pages, and respects DashDataSource."""
+    from dash_rpc import page_design
+
+    assert page_design.split_advice("Advice: Check CI.\nRun pytest.") == ("Check CI.", "Run pytest.")
+    assert page_design.split_label("Fix lint\nRun ruff check.") == ("Fix lint", "Run ruff check.")
+    assert page_design.split_label("Single line prompt") == ("", "Single line prompt")
+
+    v = page_design.validate({
+        "puck": {"widget": "stat", "props": {"value": "3", "label": "jobs"}},
+        "tiles": [{"widget": "bar", "title": "CI", "props": {"done": 2, "total": 3}}, {"widget": "bogus", "props": {}}],
+        "wide": {"widget": "files", "title": "Diff", "props": {"files": []}},
+    })
+    assert v["puck"]["widget"] == "stat"
+    assert len(v["tiles"]) == 1
+    assert v["wide"]["widget"] == "files"
+
+    puck = {
+        "name": "ws1", "path": str(tmp_path), "project": "org/repo", "state": "quiet",
+        "step": "ci", "owner": "me", "agent": {"state": "done", "last": "ok"}, "mr": None,
+        "sig": "abc123", "suggest_key": "k1", "advice": "Do X", "action": "Wait",
+    }
+    src = DashDataSource(
+        DASH=tmp_path / "dash",
+        snapshot=lambda **kw: {"pucks": [puck]},
+        history=lambda n: [],
+        git_facts=lambda p: {},
+        design=lambda f, **kw: v,
+        ask=lambda *a, **kw: "Fix CI\nRun pytest now.",
+    )
+    page_design.record([puck], source=src)
+    pg = page_design.page("ws1", source=src)
+    assert pg["layout"] == v
+    pg2 = page_design.page("ws1", quick=True, source=src)
+    assert "stale" not in pg2
+
+    sg = page_design.suggest("ws1", source=src)
+    assert sg["label"] == "Fix CI" and sg["prompt"] == "Run pytest now."
+    sg_hit = page_design.suggest("ws1", source=src)
+    assert sg_hit["prompt"] == "Run pytest now."
+
+
+def test_pane_ask_and_run_ops_with_source(tmp_path):
+    """dash_rpc.pane_ask and dash_rpc.run_ops honor DashDataSource without monkeypatching dash."""
+    from dash_rpc import pane_ask, run_ops
+
+    assert pane_ask.menu(["1. Approve", "2. Deny"]) == [("1", "Approve"), ("2", "Deny")]
+    assert pane_ask.clean_batch([{"header": "Q1", "question": "Pick?", "keys": ["1"], "labels": ["Yes"], "text": ""}]) is not None
+    assert pane_ask.clean_batch([]) is None
+    assert "Q1: Yes." in pane_ask.batch_text([{"header": "Q1", "question": "Pick?", "labels": ["Yes"], "text": ""}])
+
+    src = DashDataSource(waiting_term=lambda name, done_ok=False: "its agent isn't waiting on you any more")
+    assert pane_ask.ask_user("ws1", source=src)["error"] == "its agent isn't waiting on you any more"
+    assert pane_ask.answer("ws1", "yes", source=src)["error"] == "its agent isn't waiting on you any more"
+    assert pane_ask.answer_batch("ws1", [{"header": "Q", "labels": ["A"]}], source=src)["error"] == "its agent isn't waiting on you any more"
+
+    empty_src = DashDataSource(live_agents=dict, _scanned_row_for=lambda **kw: {})
+    assert "no workspace" in run_ops.park("missing", True, source=empty_src)["error"]
+    assert "no workspace" in run_ops.run("missing", "do it", data_source=empty_src)["error"]
+    assert "no workspace" in run_ops.run_fresh("missing", "do it", "wid1", "claude", source=empty_src)["error"]
+    assert run_ops.tree_attempt("/tmp/nope", source=empty_src)["ok"] is False
+
+
+def test_trees_snapshot_stream_with_source(tmp_path, monkeypatch):
+    """dash_rpc.trees, snapshot, and stream work with DashDataSource injection."""
+    from dash_rpc import snapshot as snap_mod, stream as stream_mod, trees as trees_mod
+
+    monkeypatch.setenv("GREENLIGHT_HOME", str(tmp_path))
+    assert trees_mod.listeners("p123\ncnode\nn*:3000\n") == {123: ("node", {3000})}
+    assert trees_mod.under([(2, 1), (3, 2), (4, 9)], [1]) == {1, 2, 3}
+
+    # review_feedback stale diff check
+    stale_src = DashDataSource(tree_diff=lambda p, m: {"comparison": "head:other"})
+    assert trees_mod.review_feedback("/tmp/ws", "note", "head:old", source=stale_src)["stale"] is True
+
+    # snapshot & stream helpers
+    item = snap_mod.gl_item({"iid": 1, "source_branch": "feat", "draft": True, "references": {"full": "g/r!1"}, "title": "T", "web_url": "u"}, "mine")
+    assert item["ref"] == "g/r!1" and "draft" in item["status"]
+    gh = snap_mod.gh_item({"number": 2, "isDraft": False, "repository": {"nameWithOwner": "o/r"}, "title": "P", "url": "u"}, "mine")
+    assert gh["ref"] == "o/r#2"
+    assert "o/r#2" in snap_mod.forge_line(gh, {"o/r#2": "ws2"}, time.time())
+
+    stripped = stream_mod._stream_snapshot({"pucks": [{"name": "a", "overlaps": [1], "overlap_counts": {"file": 1}}]})
+    assert "overlaps" not in stripped["pucks"][0]
+
+    pending: dict = {}
+    stream_mod._queue_relay_events(pending, [{"session": "s1", "event": "stop", "ws": "/w"}])
+    assert ("s1", "stop") in pending
+
+
+def test_dash_main_lazy_cli_dispatch(capsys, monkeypatch):
+    """dash.main(argv) lazily dispatches CLI commands and respects monkeypatched handlers."""
+    monkeypatch.setattr(dash, "snapshot", lambda: {"ts": 1, "pucks": []})
+    dash.main(["snapshot"])
+    assert json.loads(capsys.readouterr().out) == {"ts": 1, "pucks": []}
+
+    monkeypatch.setattr(dash, "trees_payload", lambda: {"trees": [], "listOk": True})
+    dash.main(["trees"])
+    assert json.loads(capsys.readouterr().out)["listOk"] is True
+
+    monkeypatch.setattr(dash, "board_json", lambda: {"host": "local", "rows": [], "done": 0})
+    dash.main(["board", "--all", "--json"])
+    assert json.loads(capsys.readouterr().out)["host"] == "local"
+
+    monkeypatch.setattr(dash, "stats", lambda w: {"window": w, "ok": True})
+    dash.main(["stats", "--since", "30d"])
+    assert json.loads(capsys.readouterr().out) == {"window": "30d", "ok": True}
+
+    monkeypatch.setattr(dash, "turn", lambda s: {"state": "done", "prob": 1.0})
+    dash.main(["turn", "mc-123"])
+    assert json.loads(capsys.readouterr().out) == {"session": "mc-123", "state": "done", "prob": 1.0}
+
+    monkeypatch.setattr(dash, "park", lambda n, on: {"ok": True, "goal": "g (parked)"})
+    dash.main(["park", "ws1", "on"])
+    assert json.loads(capsys.readouterr().out)["ok"] is True
+
+    monkeypatch.setattr(dash, "page", lambda n, fresh, quick, **kw: {"layout": None})
+    dash.main(["page", "ws1", "--quick"])
+    assert json.loads(capsys.readouterr().out) == {"name": "ws1", "layout": None}
+
+    monkeypatch.setattr(dash, "transcript", lambda n, b: {"entries": [], "more": None})
+    dash.main(["transcript", "ws1"])
+    assert json.loads(capsys.readouterr().out)["entries"] == []
+
+    monkeypatch.setattr(sys, "stdin", io.StringIO("do stuff"))
+    monkeypatch.setattr(dash, "run", lambda n, p, **kw: {"ok": True, "agent": "claude"})
+    dash.main(["run", "ws1"])
+    assert json.loads(capsys.readouterr().out) == {"name": "ws1", "ok": True, "agent": "claude"}
+
+    monkeypatch.setattr(dash, "suggest", lambda n, **kw: {"label": "Fix", "prompt": "Do it"})
+    dash.main(["suggest", "ws1", "--model", "claude-sonnet", "--effort", "low"])
+    assert json.loads(capsys.readouterr().out)["label"] == "Fix"
+
+    monkeypatch.setattr(dash, "board", lambda only=None, **kw: "BOARD")
+    dash.main(["board"])
+    assert capsys.readouterr().out.strip() == "BOARD"
+
+    monkeypatch.setattr(dash, "forge", lambda *a, **kw: "FORGE")
+    dash.main(["forge", "--all"])
+    assert capsys.readouterr().out.strip() == "FORGE"
+    dash.main(["forge", "org/repo"])
+    assert capsys.readouterr().out.strip() == "FORGE"
+
+    monkeypatch.setattr(dash, "ask_user", lambda n, **kw: {"name": n, "kind": "prompt", "question": "Q?", "options": []})
+    dash.main(["ask", "ws1"])
+    assert json.loads(capsys.readouterr().out)["question"] == "Q?"
+
+    monkeypatch.setattr(sys, "stdin", io.StringIO("yes"))
+    monkeypatch.setattr(dash, "answer", lambda n, t, **kw: {"ok": True, "via": "text"})
+    dash.main(["answer", "ws1"])
+    assert json.loads(capsys.readouterr().out)["ok"] is True
+
+    monkeypatch.setattr(dash, "log_extras", lambda n: {"usage": {}, "files": {}})
+    dash.main(["logextras", "ws1"])
+    assert "usage" in json.loads(capsys.readouterr().out)
+
+    monkeypatch.setattr(sys, "stdin", io.StringIO("hello secret"))
+    monkeypatch.setattr(dash, "_ws_path", lambda n: "/tmp/ws1")
+    with mock.patch("log_view.redact", return_value=("hello [redacted]", 1)):
+        dash.main(["logshare", "ws1", "--req", "7"])
+    out = json.loads(capsys.readouterr().out)
+    assert out["req"] == 7 and out["removed"] == 1
+
+    monkeypatch.setattr(dash, "steward_op", lambda op, arg: {"ok": True, "steward": True})
+    dash.main(["steward", "on", "ws1"])
+    assert json.loads(capsys.readouterr().out)["steward"] is True
+
+    monkeypatch.setattr(dash, "fullsend_op", lambda op, arg: {"ok": True, "full_send": True})
+    dash.main(["fullsend", "on", "ws1"])
+    assert json.loads(capsys.readouterr().out)["full_send"] is True
+
+    monkeypatch.setattr(sys, "stdin", io.StringIO("{}"))
+    monkeypatch.setattr(dash, "usage_reset", lambda p, s, b: {"ok": True})
+    dash.main(["usage-reset", "claude", "default"])
+    assert json.loads(capsys.readouterr().out)["ok"] is True
+
+    monkeypatch.setattr(dash, "task", lambda op, arg, s: {"ok": True})
+    monkeypatch.setattr(sys, "stdin", io.StringIO(""))
+    dash.main(["task", "repos", "-"])
+    assert json.loads(capsys.readouterr().out)["ok"] is True
+
+    monkeypatch.setattr(dash, "tree_info", lambda p: {"dirty": 0})
+    monkeypatch.setattr(dash, "tree_session", lambda p: {})
+    dash.main(["tree", "info", "/tmp/ws1"])
+    assert json.loads(capsys.readouterr().out)["dirty"] == 0
+
+    monkeypatch.setattr(sys, "stdin", io.StringIO("on"))
+    monkeypatch.setattr(dash, "tree_hold", lambda p, on: {"ok": True, "hold": on})
+    dash.main(["tree", "hold", "/tmp/ws1"])
+    assert json.loads(capsys.readouterr().out)["hold"] is True
+
+    monkeypatch.setattr(sys, "stdin", io.StringIO("{}"))
+    monkeypatch.setattr(dash, "tree_cfg", lambda p, body: {"ok": True, "cfg": body})
+    dash.main(["tree", "cfg", "/tmp/ws1"])
+    assert json.loads(capsys.readouterr().out)["cfg"] == "{}"
+
+    with pytest.raises(SystemExit):
+        dash.main(["chief-task", "close", "t-abcd"])
+    with pytest.raises(SystemExit):
+        dash.main(["unknown-subcommand"])
+
+
+def test_admin_stats_and_repos_coverage(gl_home):
+    """Cover admin.repos, preflight/paused, _repo_main_paths, _repo_names, and stats."""
+    import greenlight
+    from dash_rpc import admin
+
+    tmp_path = gl_home
+    (tmp_path / "last.json").write_text(json.dumps({"rows": [{"project": "org/repo"}]}))
+    (tmp_path / "repos.json").write_text(json.dumps([]))
+    (tmp_path / "automations.json").write_text(json.dumps({}))
+    names = admin._repo_names()
+    assert "org/repo" in names.values()
+
+    fake_bench = {
+        "spend": {"rows": [{"repo_h": next(iter(names))}]},
+        "steps": [{"repo_h": next(iter(names))}],
+        "dwell": {"by_repo": [{"repo_h": next(iter(names))}]},
+        "hotspots": [{"repo_h": None}],
+    }
+    with mock.patch("bench.compute", return_value=fake_bench):
+        st = admin.stats("7d")
+    assert st["window"] == "7d" and st["spend"]["rows"][0]["repo"] == "org/repo"
+
+    assert admin.paused({"questions": ["Q?"], "p_ambiguous": 0.9, "clarity": "low", "provider": "p", "why": "w"})["paused"] is True
+    with mock.patch("lifestage.preflight", return_value={"pause": False}) as pf:
+        assert admin.preflight("goal", "", {"force": True}) == {"pause": False}
+        pf.assert_called_once_with("goal", "", None, True)
+
+    fake_repos = {"repos": [{"id": "/r1", "displayName": "repo", "path": "/r1", "gitRemoteIdentity": {"canonicalKey": "github.com/org/repo"}}]}
+    with mock.patch.object(greenlight, "orca", return_value=fake_repos):
+        assert admin.repos() == [{"id": "/r1", "name": "repo", "host": "github", "path": "org/repo"}]
+        paths = admin._repo_main_paths()
+        assert paths["org/repo"] == "/r1" and paths["repo"] == "/r1"
+
+
+def test_run_ops_fresh_and_attempts_coverage(gl_home):
+    """Cover run_ops.run_fresh, _record_fresh_launch, tree_attempt, tree_reset_attempts, _run_trust_result."""
+    import greenlight
+    from dash_rpc import run_ops
+
+    tmp_path = gl_home
+    w = {"worktreeId": "w1", "displayName": "ws1", "path": str(tmp_path), "branch": "feat", "comment": "goal"}
+    row = {"id": "w1", "name": "ws1", "card": "ws1", "path": str(tmp_path), "project": "org/repo",
+           "next": {"step": "ci", "action": "Fix CI"}, "mr": {"iid": 7, "ref": "!7", "sha": "abc123", "state": "opened"}}
+    src = DashDataSource(
+        DASH=tmp_path / "dash",
+        live_agents=lambda: {"w1": (w, {"state": "done"})},
+        _scanned_row_for=lambda **kw: row,
+        _active_pane_error=lambda *a, **kw: "",
+        _launch_with_login=lambda launch, *a, **kw: ("codex", {"ok": True}, "default"),
+    )
+    with mock.patch.object(greenlight, "history_file", return_value=tmp_path / "hist.md"), \
+            mock.patch.object(greenlight, "is_local", return_value=True):
+        out = run_ops.run_fresh("ws1", "Fix it", "w1", "claude", source=src)
+    assert out == {"ok": True, "agent": "codex"}
+
+    att = run_ops.tree_attempt(str(tmp_path), json.dumps({"agent": "codex", "source": "basement"}), source=src)
+    assert att["ok"] is True
+    assert run_ops.tree_reset_attempts(str(tmp_path), source=src) == {"ok": True}
+
+    with mock.patch.object(greenlight, "pinged", return_value=set()), \
+            mock.patch("ade_basement.surface_trust_prompt") as surf:
+        tr = run_ops._run_trust_result(w, "ws1", "claude", {"waiting": "trust", "asking": {"kind": "trust"}, "terminal": {"session": "mc-1"}})
+    assert tr["waiting"] == "trust" and tr["ok"] is False
+    surf.assert_called_once()
+
+
+def test_trees_diff_and_new_coverage(tmp_path, monkeypatch):
+    """Cover trees.tree_diff, _untracked_diff, _git_refs_stamp, tree_new, tree_hold."""
+    import greenlight
+    from dash_rpc import trees as trees_mod
+
+    monkeypatch.setenv("GREENLIGHT_HOME", str(tmp_path))
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.email", "t@t.com"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "T"], cwd=repo, check=True)
+    (repo / "a.txt").write_text("hello\n")
+    subprocess.run(["git", "add", "a.txt"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
+    (repo / "new.txt").write_text("line1\nline2\n")
+    (repo / "bin.dat").write_bytes(b"\x00\x01\x02")
+    (repo / "empty.txt").write_text("")
+    (repo / "link.txt").symlink_to("a.txt")
+
+    d = trees_mod.tree_diff(str(repo), "head")
+    assert d["mode"] == "head" and "new.txt" in [f[0] for f in d["files"]]
+    assert trees_mod._git_refs_stamp(str(repo)) != ()
+
+    # tree_new validation + paused preflight + happy path
+    assert "error" in trees_mod.tree_new(str(repo), {"name": "../bad"})
+    paused_src = DashDataSource(preflight=lambda g, c, o: {"pause": True, "questions": ["Which?"]})
+    assert trees_mod.tree_new(str(repo), {"name": "feat", "goal": "do x", "agent": True}, source=paused_src)["paused"] is True
+
+    calls = []
+    def fake_call(*args):
+        calls.append(args)
+        if args[:2] == ("worktree", "create"):
+            return {"worktree": {"path": str(tmp_path / "wt-feat"), "worktreeId": "w-new"}}
+        return {"worktrees": []}
+
+    new_src = DashDataSource(
+        tree=lambda p, every=False: (fake_call, {"repoId": str(repo), "path": str(repo)}, [{"repoId": str(repo), "path": str(repo)}]) if every else (fake_call, {"repoId": str(repo), "path": str(repo)}),
+        main_of=lambda p: str(repo),
+        repo_cfg=lambda p: {},
+        preflight=lambda g, c, o: {"pause": False, "brief": "", "record": {}},
+        _launch_with_login=lambda launch, *a, **kw: ("claude", {"terminal": {"session": "mc-new"}}, "default"),
+    )
+    with mock.patch("lifestage.save"), mock.patch.object(greenlight, "is_local", return_value=True):
+        res = trees_mod.tree_new(str(repo), {"name": "feat", "goal": "ship it", "agent": True}, source=new_src)
+    assert res["ok"] is True and res["session"] == "mc-new"
+
+    hold_src = DashDataSource(
+        tree=lambda p: (fake_call, {"comment": "ship it"}),
+        tree_goal=lambda p, g: {"ok": True},
+    )
+    assert trees_mod.tree_hold(str(repo), True, source=hold_src)["hold"] is True
+    assert trees_mod.tree_hold(str(repo), False, source=DashDataSource(tree=lambda p: (fake_call, {"comment": "ship it (hold)"}), tree_goal=lambda p, g: {"ok": True}))["hold"] is False

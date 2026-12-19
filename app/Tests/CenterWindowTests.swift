@@ -1,0 +1,135 @@
+import AppKit
+import Foundation
+import WebKit
+
+/// Deterministic offline unit tests for unified `CenterWindowController` (primary `id == 0` vs secondary `L1` windows),
+/// sync state isolation, UserDefaults persistence, and `App.centers` lookup helpers.
+func runCenterWindowUnitTests(check: (String, Bool) -> Void) {
+    let suite = "dev.greenlight.unittest.center.\(ProcessInfo.processInfo.processIdentifier)"
+    let defaults = UserDefaults(suiteName: suite)!
+    defaults.removePersistentDomain(forName: suite)
+    defer { defaults.removePersistentDomain(forName: suite) }
+
+    // 1. Primary (id == 0) vs Secondary (id > 0) identity, session keys, and chatHidden persistence keys.
+    do {
+        let primary = CenterWindowController(id: 0, core: Core(session: -9100), defaults: defaults)
+        let secondary = CenterWindowController(id: 3, core: Core(session: -9103), only: ["pauth", "pmetrics"], defaults: defaults)
+        check("CenterWindowController: primary id == 0 vs secondary id > 0 metadata & keys",
+              primary.isPrimary && !secondary.isPrimary
+              && primary.sessionKey == "main" && secondary.sessionKey == "l1:3"
+              && primary.chatSessionKey == "chat" && secondary.chatSessionKey == "l1:3:chat"
+              && CenterWindowController.chatHiddenKey(0) == "chatPaneHidden"
+              && CenterWindowController.chatHiddenKey(3) == "chatPaneHidden-3")
+        check("CenterWindowController: lazy window & web stay unloaded until accessed",
+              !primary.windowLoaded && primary.loadedWindow == nil
+              && !primary.webLoaded && primary.loadedWeb == nil
+              && !primary.chatWindowLoaded && !primary.chatShown)
+    }
+
+    // 2. Project filter (`only`) isolation: primary backs onto `centerOnly` in defaults, secondary stays independent.
+    do {
+        defaults.removeObject(forKey: "centerOnly")
+        let primary = CenterWindowController(id: 0, core: Core(session: -9101), defaults: defaults)
+        let secondary = CenterWindowController(id: 2, core: Core(session: -9102), only: ["pmetrics"], defaults: defaults)
+        let initiallyAll = primary.only == nil && secondary.only == ["pmetrics"]
+        primary.only = ["pauth"]
+        let primaryPersisted = primary.only == ["pauth"]
+            && (defaults.array(forKey: "centerOnly") as? [String]) == ["pauth"]
+            && secondary.only == ["pmetrics"]
+        secondary.only = ["pbilling"]
+        let secondaryIndependent = secondary.only == ["pbilling"]
+            && primary.only == ["pauth"]
+            && (defaults.array(forKey: "centerOnly") as? [String]) == ["pauth"]
+        primary.only = []  // empty array normalizes to nil (All projects) and writes [] to defaults
+        let normalizedAll = primary.only == nil && (defaults.array(forKey: "centerOnly") as? [String]) == []
+        secondary.only = []
+        let secondaryAll = secondary.only == nil
+        check("CenterWindowController: primary `only` persists in centerOnly while secondary stays independent",
+              initiallyAll && primaryPersisted && secondaryIndependent && normalizedAll && secondaryAll)
+    }
+
+    // 3. chatHidden persistence, paneShown, and minSize calculations.
+    do {
+        defaults.set(false, forKey: CenterWindowController.chatHiddenKey(0))
+        defaults.set(true, forKey: CenterWindowController.chatHiddenKey(4))
+        let primary = CenterWindowController(id: 0, core: Core(session: -9104), defaults: defaults)
+        let secondary = CenterWindowController(id: 4, core: Core(session: -9105), defaults: defaults)
+        primary.core.chatOut = false
+        secondary.core.chatOut = false
+        let initialOk = !primary.chatHidden && primary.paneShown && primary.minSize.width == App.paneMinWidth
+            && secondary.chatHidden && !secondary.paneShown && secondary.minSize.width == 480
+        primary.chatHidden = true
+        secondary.chatHidden = false
+        let toggledOk = defaults.bool(forKey: "chatPaneHidden") == true
+            && defaults.bool(forKey: "chatPaneHidden-4") == false
+            && !primary.paneShown && primary.minSize.width == 480
+            && secondary.paneShown && secondary.minSize.width == App.paneMinWidth
+        check("CenterWindowController: chatHidden persists per-id and drives paneShown & minSize",
+              initialOk && toggledOk)
+    }
+
+    // 4. Picked hex deduplication/removal and DashboardSyncState isolation.
+    do {
+        let primary = CenterWindowController(id: 0, core: Core(session: -9106), defaults: defaults)
+        let secondary = CenterWindowController(id: 5, core: Core(session: -9107), defaults: defaults)
+        primary.setPicked(["ws-a", "ws-b", "ws-a"], open: true)
+        secondary.setPicked(["ws-c"], open: false)
+        primary.removePicked(["ws-a"])
+        primary.sync.decisions = "d0"; primary.sync.decisionsSig = "s0"; primary.sync.repos = "r0"
+        secondary.sync.decisions = "d5"; secondary.sync.decisionsSig = "s5"; secondary.sync.repos = "r5"
+        secondary.sync.invalidateDecisions()
+        let syncIsolated = primary.sync.decisions == "d0" && primary.sync.decisionsSig == "s0"
+            && secondary.sync.decisions.isEmpty && secondary.sync.decisionsSig.isEmpty
+            && secondary.sync.repos == "r5"
+        secondary.sync.reset()
+        let resetIsolated = secondary.sync.repos.isEmpty && primary.sync.repos == "r0"
+        check("CenterWindowController: picked hexes and DashboardSyncState are isolated per window",
+              primary.picked == ["ws-b"] && primary.pickOpen && secondary.picked == ["ws-c"] && !secondary.pickOpen
+              && syncIsolated && resetIsolated)
+    }
+
+    // 5. App.centers registry, ordering, lookup, and forwarding accessors without forcing lazy primary window creation.
+    do {
+        let app = App()
+        let primaryRegistered = app.centers[0] === app.primaryCenter
+            && app.allCenters.map(\.id) == [0]
+            && app.secondaryCenters.isEmpty
+            && app.greenlight === app.primaryCenter.core
+            && app.l1Floor === app.primaryCenter.floor
+            && !app.windowLoaded
+        let w2 = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 800, height: 600), styleMask: [.titled], backing: .buffered, defer: false)
+        let w5 = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 800, height: 600), styleMask: [.titled], backing: .buffered, defer: false)
+        let chatWin5 = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 600), styleMask: [.titled], backing: .buffered, defer: false)
+        let web2 = WKWebView(frame: .zero)
+        let web5 = WKWebView(frame: .zero)
+        let c2 = CenterWindowController(id: 2, core: Core(session: -9108), only: ["pauth"], defaults: defaults, window: w2, web: web2)
+        let c5 = CenterWindowController(id: 5, core: Core(session: -9109), only: nil, defaults: defaults, window: w5, web: web5)
+        c5.chatWindow = chatWin5
+        c5.tid = 11
+        app.centers[5] = c5
+        app.centers[2] = c2
+
+        let ordered = app.allCenters.map(\.id) == [0, 2, 5] && app.secondaryCenters.map(\.id) == [2, 5]
+        let lookups = app.center(for: web2) === c2
+            && app.l1(web2) === c2
+            && app.center(for: nil) === app.primaryCenter
+            && app.l1(nil) == nil
+            && app.center(of: w2) === c2
+            && app.l1(of: w5) === c5
+            && app.centerL1(w5) === c5
+            && app.centerL1(chatWin5) === c5
+            && app.centerContext(for: chatWin5)?.center === c5
+            && app.centerContext(for: chatWin5)?.window === w5
+            && app.basementOwner(11) === c5
+            && app.basementOwner(99) == nil
+            && !app.windowLoaded  // lookups must not trigger lazy primary window creation
+
+        app.dashSync.bell = "b1"
+        let syncForward = app.primaryCenter.sync.bell == "b1" && app.pushedBell == "b1"
+        app.invalidateScopedSurfaces()
+        let invalidated = app.primaryCenter.sync.bell.isEmpty && app.primaryCenter.sync.decisions.isEmpty
+
+        check("App.centers: unified registry ordering, lookup, and forwarding accessors",
+              primaryRegistered && ordered && lookups && syncForward && invalidated)
+    }
+}

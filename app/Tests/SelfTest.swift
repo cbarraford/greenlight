@@ -28,6 +28,7 @@ private func offlineUnitTestSuites(check: @escaping (String, Bool) -> Void) -> [
         ("session", { runSessionUnitTests(check: check) }),
         ("rescan-cleanup", { runRescanCleanupUnitTests(check: check) }),
         ("rpc", { runRPCUnitTests(check: check) }),
+        ("center-window", { runCenterWindowUnitTests(check: check) }),
         ("input-validation", {
             check("InputValidation rejects trailing newline in paths and names",
                   isValidPosixPath("/tmp/ws-1") && !isValidPosixPath("/tmp/ws-1\n") && !isValidPosixPath("/tmp/../etc")

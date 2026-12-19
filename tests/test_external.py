@@ -219,10 +219,6 @@ def test_cleanup_never_deletes_under_an_external_agent(monkeypatch, tmp_path):
     assert cleanup.outside_agent(str(wt)) == "codex"
     monkeypatch.setattr(cleanup, "ALL_PATHS", [])
     assert cleanup.outside_agent(str(wt)) is None  # (what asking about wt alone would have said)
-    monkeypatch.setenv("GREENLIGHT_ADE", "orca")
-    with pytest.raises(RuntimeError, match="live ADE backends are retired"):
-        cleanup.outside_agent(str(wt))
-    monkeypatch.setenv("GREENLIGHT_ADE", "native")
     assert cleanup.evaluate(w, repo, set()) == ("candidate", "MR !4 merged")
 
 
@@ -307,9 +303,6 @@ def test_dash_marks_rows_any_ade_listed(monkeypatch):
     assert failed[0]["agent"] == "working"  # a failed scan: every row busy, so the page starts nothing beside an agent
     monkeypatch.undo()
     monkeypatch.setattr(external, "agents", lambda fresh=False, strict=False: [{"pid": 3, "agent": "claude", "cwd": "/srv/w/orca-made/src"}])
-    monkeypatch.setenv("GREENLIGHT_ADE", "orca")
-    dash.mark_external(rows)
-    assert not any("external" in r for r in rows)  # Orca in use: Orca's own rows say what runs
     monkeypatch.setenv("GREENLIGHT_ADE", "native")
     dash.mark_external(rows)
     assert rows[0]["external"] and rows[0]["agent"] == "working" and "external" not in rows[1] and rows[1]["agent"] == "done"

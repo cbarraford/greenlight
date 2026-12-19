@@ -142,11 +142,7 @@ struct PendingAnswer: Codable, Equatable {
     var heldAt: Date?  // the awayHeldAt the answer cleared, restored when it reopens
 }
 func normalizeDelivery(_ raw: String?) -> String {
-    switch raw {
-    case "desk": return "desk"
-    case "board": return "board"
-    default: return "banner"
-    }
+    TelemetryGen.normalizeDelivery(raw)
 }
 
 /// App-only away hours (#643): hold banners during a local time window (default 03:00–08:00),
@@ -164,9 +160,9 @@ struct AwayHours: Equatable {
     /// Crashed automation only. #643 asked for CI or forge outages "on a release branch" too, but there is no release-branch notion
     /// (a ci-outage groups many workspaces, a forge-outage often names none), so matching the kind alone would wake you for any branch.
     /// Both stay one switch away in Settings.
-    static let defaultInterruptKinds = ["automation-failed"]
+    static let defaultInterruptKinds = TelemetryGen.awayDefaultInterruptKinds
     /// The list this PR's first builds defaulted to: saved untouched (any order), it reads as the current default.
-    static let legacyDefaultInterruptKinds: Set<String> = ["ci-outage", "forge-outage", "automation-failed"]
+    static let legacyDefaultInterruptKinds: Set<String> = Set(TelemetryGen.defaultAlwaysInterrupt)
     static let interruptChoices: [(kind: String, title: String, hint: String)] = [
         ("ci-outage", "CI outage", "Shared CI infrastructure failure or broken base branch"),
         ("forge-outage", "Forge outage", "GitHub or GitLab is unreachable or auth failed"),
@@ -415,13 +411,11 @@ func actedLine(_ who: String, _ what: String, _ why: String?, _ o: [String: Any]
 }
 
 /// The sidebar menu's dash.py tree ops (App's "tree" message): all but info, diff and preview change board state, so actedVerb names them.
-let sidebarOps = ["info", "rm", "goal", "cfg", "merge", "ready", "signoff", "new", "diff", "attempt", "reset-attempts", "preview", "feedback", "hold"]
+let sidebarOps = TelemetryGen.sidebarOps
 /// The Center workspace page's dash.py tree ops (the dashboard's "tree" message, answered with mc.tree): its Diff, goal, Hold and Delete.
-let pageTreeOps = ["info", "rm", "goal", "diff", "feedback", "hold"]
+let pageTreeOps = TelemetryGen.pageTreeOps
 /// The buttons Chief hears about (Core.acted), by dash.py's op: the dashboard's and the sidebar's say the same.
-let actedVerb = ["merge": "merge", "ready": "mark ready", "signoff": "sign off", "rm": "delete the workspace", "new": "new workspace", "goal": "set the goal",
-                 "cfg": "save the repo's .greenlight.json", "attempt": "record a stage attempt", "reset-attempts": "reset stage attempts",
-                 "feedback": "send review notes to its agent", "hold": "set the merge hold"]
+let actedVerb = TelemetryGen.actedVerb
 
 /// The watch's news split by the window you're in (focusScope's JSON, the same rule as dash.py's board): `ask` is about its
 /// worktrees or repos, `hold` is another project's and waits until you're in a window that shows it. nil scope: every project's.

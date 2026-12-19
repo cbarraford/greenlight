@@ -57,7 +57,6 @@ def test_waiting_term_fast_native_path(tmp_path: Path, monkeypatch: pytest.Monke
     ws_dir.mkdir()
     monkeypatch.setattr(dash.greenlight, "STATE", tmp_path)
     (tmp_path / "last.json").write_text(json.dumps({"rows": [{"id": "wt-1", "name": "ws-a", "path": str(ws_dir)}]}))
-    monkeypatch.setattr(dash.ade, "is_native", lambda: True)
 
     fake_wt = {"worktreeId": str(ws_dir), "path": str(ws_dir), "displayName": "ws-a", "agents": [{"state": "waiting", "paneKey": "t:1"}]}
     fake_terms = [{"worktreeId": str(ws_dir), "tabId": "t", "leafId": "1", "handle": "h1", "lastOutputAt": 10}]

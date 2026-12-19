@@ -70,9 +70,10 @@ def from_backend(name):
             goals.setdefault(os.path.realpath(top), goal)  # keyed as the native engine keys it: the worktree's root
     if name == "orca":  # Orca knows repos with no worktree open, too: only those its project setups put on this machine
         import greenlight  # here: greenlight imports ade, which this module imports
-        setups = greenlight.project_setups(tries=1)
+        orca = ade.get("orca")
+        setups = orca.project_setups(tries=1)
         local = {s["path"] for s in setups or [] if greenlight.is_local(s) and isinstance(s.get("path"), str)}
-        repos += [r["path"] for r in ade.get("orca").repos().get("repos") or []
+        repos += [r["path"] for r in orca.repos().get("repos") or []
                   if isinstance(r, dict) and r.get("path") in local and os.path.isdir(r["path"])]
     return repos, goals
 
@@ -187,8 +188,7 @@ def first_run():
     so someone moving from Orca, T3, cmux or herdr keeps their repos and goals. A source that couldn't be read is
     tried again later (`pending`), a few times. Never raises; the marker (imported.json) makes it once."""
     try:
-        if not ade.is_native():
-            return None
+        ade.name()
     except RuntimeError:
         return None
     marker = ade_basement.HOME / FIRST_RUN

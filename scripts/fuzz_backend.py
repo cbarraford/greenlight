@@ -310,30 +310,25 @@ def _fuzz_ws_keyed_and_dash_trees(home: Path, seed: int) -> list[dict[str, Any]]
                     repro_cmd=_repro(seed, "parsers"),
                 )
             )
-    orig_ades = dash.ades
-    dash.ades = list
-    try:
-        for raw in CORRUPT_JSON_PAYLOADS:
-            (home / "last.json").write_text(raw, encoding="utf-8")
-            try:
-                dash.trees()
-            except Exception as exc:
-                where = _tb_where(exc, "scripts/dash.py:trees")
-                findings.append(
-                    make_finding(
-                        oracle="python_exception",
-                        fixture="parsers",
-                        title=f"dash.trees crashed on corrupt last.json ({type(exc).__name__})",
-                        summary=f"dash.trees() raised {type(exc).__name__} for last.json={raw!r}: {exc}",
-                        details=f"where={where}\npayload={raw!r}",
-                        where=where,
-                        reproducible=True,
-                        repro_cmd=_repro(seed, "parsers"),
-                    )
+    for raw in CORRUPT_JSON_PAYLOADS:
+        (home / "last.json").write_text(raw, encoding="utf-8")
+        try:
+            dash.trees(listings={"native": []})
+        except Exception as exc:
+            where = _tb_where(exc, "scripts/dash.py:trees")
+            findings.append(
+                make_finding(
+                    oracle="python_exception",
+                    fixture="parsers",
+                    title=f"dash.trees crashed on corrupt last.json ({type(exc).__name__})",
+                    summary=f"dash.trees() raised {type(exc).__name__} for last.json={raw!r}: {exc}",
+                    details=f"where={where}\npayload={raw!r}",
+                    where=where,
+                    reproducible=True,
+                    repro_cmd=_repro(seed, "parsers"),
                 )
-                break
-    finally:
-        dash.ades = orig_ades
+            )
+            break
     return findings
 
 

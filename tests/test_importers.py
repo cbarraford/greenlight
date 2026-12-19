@@ -25,8 +25,9 @@ def home(tmp_path, monkeypatch):
     return tmp_path
 
 
-def fake_backend(rows, repos=()):
-    return types.SimpleNamespace(worktrees=lambda: rows, repos=lambda: {"repos": [{"path": r} for r in repos]})
+def fake_backend(rows, repos=(), setups=None):
+    return types.SimpleNamespace(worktrees=lambda: rows, repos=lambda: {"repos": [{"path": r} for r in repos]},
+                                 project_setups=lambda tries=2: setups)
 
 
 def test_folder_scan(home):
@@ -67,7 +68,7 @@ def test_folder_scan(home):
 
 
 def test_from_backend_reads_repos_and_goals(home, monkeypatch):
-    import greenlight
+    import ade_orca
     r = git_init(home / "r")
     sub = r / "src"
     sub.mkdir()
@@ -77,16 +78,29 @@ def test_from_backend_reads_repos_and_goals(home, monkeypatch):
             {"path": str(home), "comment": "in a folder that isn't a checkout"},               # cmux in ~: no workspace shows it
             {"path": str(r), "comment": "  ", "isArchived": True}]
     other, remote = git_init(home / "no-worktrees"), git_init(home / "remote-here")
-    monkeypatch.setattr(importers.ade, "get", lambda n: fake_backend(rows, [str(other), str(remote), "/srv/gone"]))
-    monkeypatch.setattr(greenlight, "project_setups", lambda tries=2: [{"path": str(other), "hostId": "local"},
-                                                                        {"path": str(remote), "hostId": "laptop"}, {"hostId": "local"}])
+    backend = fake_backend(rows, [str(other), str(remote), "/srv/gone"])
+    backend.project_setups = lambda tries=2: [{"path": str(other), "hostId": "local"},
+                                              {"path": str(remote), "hostId": "laptop"}, {"hostId": "local"}]
+    monkeypatch.setattr(importers.ade, "get", lambda n: backend)
     repos, goals = importers.from_backend("orca")
     top = os.path.realpath(r)
     assert repos == [top, top, str(other)]  # a remote repo whose path happens to exist here is not this machine's
     assert goals == {top: "Merge !4: ship it"}  # keyed by the worktree's root, as the native engine reads it
-    monkeypatch.setattr(greenlight, "project_setups", lambda tries=2: None)  # Orca can't say: no repos beyond its worktrees
+    backend.project_setups = lambda tries=2: None  # Orca can't say: no repos beyond its worktrees
     assert importers.from_backend("orca")[0] == [top, top]
     assert str(other) not in importers.from_backend("cmux")[0]  # only Orca lists repos with no worktree
+    # ade_orca.project_setups retries a transient blip once and returns None on persistent failure
+    import greenlight
+    tries_seen = []
+    def flaky(*a, **k):
+        tries_seen.append(a)
+        if len(tries_seen) == 1:
+            raise RuntimeError("timeout")
+        return {"setups": [{"path": str(other), "hostId": "local"}, "junk"]}
+    monkeypatch.setattr(greenlight, "orca_cli", flaky)
+    assert ade_orca.project_setups() == [{"path": str(other), "hostId": "local"}] and len(tries_seen) == 2
+    monkeypatch.setattr(greenlight, "orca_cli", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("down")))
+    assert ade_orca.project_setups() is None
 
 
 def test_plan_is_non_destructive_and_apply_writes_only_new(home, monkeypatch):
@@ -168,13 +182,16 @@ def test_run_cli_and_dash_ops(home, monkeypatch):
 
 
 def test_first_run_imports_once_on_native(home, monkeypatch):
-    import greenlight
-    monkeypatch.setattr(greenlight, "project_setups", lambda tries=2: None)  # never this machine's real Orca
     monkeypatch.setattr(ade_basement, "HOME", home / "home")
     r = git_init(home / "r")
     monkeypatch.setattr(importers, "detect", lambda: {"orca": True, "t3": False, "cmux": False, "herdr": False, "folder": True})
     calls = []
-    monkeypatch.setattr(importers.ade, "get", lambda n: calls.append(n) or fake_backend([{"path": str(r), "repoId": str(r), "comment": "Main goal"}]))
+    def fake_get(n):
+        calls.append(n)
+        b = fake_backend([{"path": str(r), "repoId": str(r), "comment": "Main goal"}])
+        b.project_setups = lambda tries=2: None  # never this machine's real Orca
+        return b
+    monkeypatch.setattr(importers.ade, "get", fake_get)
     monkeypatch.setenv("GREENLIGHT_ADE", "native")
     assert importers.first_run() == {"repos": 1, "goals": 1, "sources": {"orca": {"repos": 1, "goals": 1}}, "pending": [], "attempts": 1}
     assert calls == ["orca", "orca"] and ade_basement.saved() == [str(r.resolve())] and ade_common.goals() == {str(r): "Main goal"}

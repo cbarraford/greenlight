@@ -526,8 +526,6 @@ def test_edge_cases_wrapped_cmd_osc_inbox_pings_idle_ages_and_toctou(gl_home, tm
     assert cleanup.reap_candidates_count() == 0
     monkeypatch.setitem(greenlight.CONFIG, "orchestrator", {"reap_sessions": True})
     assert cleanup.reap_candidates_count() == 1
-    monkeypatch.setattr(sr.ade, "is_native", lambda: False)
-    assert sr.apply_if_enabled() == [] and cleanup.reap_candidates_count() == 0
 
 
 def test_review_hardening_guards(gl_home, tmp_path, monkeypatch):

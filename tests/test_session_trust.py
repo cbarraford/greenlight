@@ -1136,7 +1136,3 @@ class SessionTrustTests(unittest.TestCase):
         with mock.patch.object(greenlight, "orca", return_value={"worktrees": [live_wt]}):
             sent = orchestrate.phase_me([me_row], {"mr-42": card})
         self.assertEqual(sent, [])
-
-
-if __name__ == "__main__":
-    unittest.main()

@@ -12,7 +12,6 @@ import pytest
 os.environ.setdefault("GREENLIGHT_HOME", tempfile.mkdtemp(prefix="gl-merged-wedge-"))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
-import ade  # noqa: E402
 import ade_basement  # noqa: E402
 import agent_hook  # noqa: E402
 import asks  # noqa: E402
@@ -73,7 +72,6 @@ def test_fullsend_integrate_rejects_closed_refs(monkeypatch):
 
 def test_stop_merged_agents_handles_merged_now_and_force_attached(monkeypatch):
     sent = []
-    monkeypatch.setattr(ade, "is_native", lambda: True)
     monkeypatch.setattr(greenlight, "is_local", lambda _r: True)
     monkeypatch.setattr(orchestrate, "log", lambda _e: None)
 

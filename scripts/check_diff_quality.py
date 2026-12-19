@@ -6,9 +6,7 @@ requiring a massive legacy rewrite:
   1. Stricter Ruff rules (`UP,SIM,PERF,PIE,T10,C901,PLR0912`) on changed Python lines.
   2. Diff-scoped `mypy` type checks on changed lines in `scripts/` and `app/kokoro.py`.
   3. Function length cap (`--max-func-lines`, default 100) on newly added Python functions in `scripts/`.
-  4. No new raw `evaluateJavaScript(` calls in `app/Sources/*.swift` (prefer `callJS(_:_:)`,
-     or annotate intentionally raw expressions with `// safety-ok`).
-  5. `shellcheck -S warning` on modified `.sh` and `.githooks/*` scripts.
+  4. `shellcheck -S warning` on modified `.sh` and `.githooks/*` scripts.
 """
 import argparse
 import ast
@@ -24,7 +22,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 STRICT_RUFF_SELECT = "UP,SIM,PERF,PIE,T10,C901,PLR0912"
 STRICT_RUFF_IGNORE = "SIM108,SIM102"  # allow concise ternaries / readable nested ifs
-MYPY_VERSION = "1.20.2"  # CI installs the same (.github/workflows/tests.yml); mypy_baseline.json counts depend on it
+MYPY_VERSION = "1.20.2"  # CI installs the same (.github/workflows/tests.yml)
 
 
 def _resolve_base_ref(root, base=None):
@@ -190,26 +188,6 @@ def check_new_func_lengths(root, added, max_lines=100, repo_root=None, base_ref=
     return errs
 
 
-def check_new_swift_eval_js(added):
-    errs = []
-    call_re = re.compile(r"evaluateJavaScript\(")
-    safe_zero_arg = re.compile(r'^evaluateJavaScript\(\s*"[A-Za-z_$][\w$.]*\(\s*\)"\s*\)')
-    for rel, lines_map in sorted(added.items()):
-        if not rel.startswith("app/Sources/") or not rel.endswith(".swift") or rel == "app/Sources/Config.swift":
-            continue
-        for lineno, text in sorted(lines_map.items()):
-            stripped = text.lstrip()
-            if stripped.startswith("//") or "// safety-ok" in text:
-                continue
-            for m in call_re.finditer(text):
-                if not safe_zero_arg.match(text[m.start():]):
-                    errs.append(
-                        f"{rel}:{lineno}: new raw evaluateJavaScript(...) call (use `callJS(_:_:)` or mark `// safety-ok`)"
-                    )
-                    break
-    return errs
-
-
 def _mypy_cmd(root, py_files):
     cfg = Path(root) / "pyproject.toml"
     flags = (["--config-file", str(cfg)] if cfg.is_file() else
@@ -298,7 +276,6 @@ def main(argv=None):
             errs.extend(check_mypy_on_added(check_root, added))
         errs.extend(check_new_func_lengths(check_root, added, max_lines=args.max_func_lines,
                                            repo_root=repo_root, base_ref=base_ref))
-        errs.extend(check_new_swift_eval_js(added))
         errs.extend(check_changed_shell(check_root, added))
     finally:
         if tmp_ctx:

@@ -12,20 +12,14 @@ py_cmd="python3"
 command -v uv >/dev/null 2>&1 && py_cmd="uv run --no-project python"
 
 py_files=()
-sh_files=()
 while IFS= read -r f; do
   case "$f" in
     *.py) [ -f "$f" ] && py_files+=("$f") ;;
-    *.sh|.githooks/*) [ -f "$f" ] && sh_files+=("$f") ;;
   esac
 done <<< "$staged"
 
 if [ "${#py_files[@]}" -gt 0 ] && command -v ruff >/dev/null 2>&1; then
   ruff check "${py_files[@]}"
-fi
-
-if [ "${#sh_files[@]}" -gt 0 ] && command -v shellcheck >/dev/null 2>&1; then
-  shellcheck -S warning "${sh_files[@]}"
 fi
 
 $py_cmd scripts/check_safety.py

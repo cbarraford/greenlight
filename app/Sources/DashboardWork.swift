@@ -76,8 +76,8 @@ extension App {
         if let rows { greenlight.watched(rows) } else { greenlight.watchTurn() }
         if rows != nil || greenlight.fedFrom == nil { greenlight.fed(greenlight.pucks) }
         else { greenlight.carryOn() }
-        for l in l1s.values {
-            let c = l.c
+        for l in secondaryCenters {
+            let c = l.core
             // A new window or a change to verbose activity needs a fresh baseline even on a heartbeat.
             let baseline = rows != nil || c.fedFrom == nil
             if baseline {
@@ -113,14 +113,12 @@ extension App {
     /// dash.py suggest for one workspace; every page gets the answer (mc.suggest), so an open hover card relabels at once.
     func suggest(_ name: String, retry: String = "") {
         guard dashboardWork.suggesting.begin(name, retry: retry) else { return }
-        var out = ""
         let h = workspaceHost(name: name)
         let fbs = fallbackCLIArgs(greenlight.activeNextFallbacks, explicit: greenlight.nextFallbacks != nil)
-        ssh("\(pyCmd(on: h))/dash.py suggest \(shellQuote(name)) --model \(shellQuote(greenlight.nextModel)) --effort \(shellQuote(greenlight.nextEffort))\(fbs)", on: h, onLine: { out += $0 }, onExit: { [weak self] code in
+        defaultExecutor.run("\(pyCmd(on: h))/dash.py suggest \(shellQuote(name)) --model \(shellQuote(greenlight.nextModel)) --effort \(shellQuote(greenlight.nextEffort))\(fbs)", on: h, onFinish: { [weak self] rpc in
             guard let self else { return }
             let flight = self.dashboardWork.suggesting.finish(name)
-            let result = (try? JSONSerialization.jsonObject(with: Data(out.utf8)) as? [String: Any])
-                ?? ["name": name, "error": noAnswer(h, code)]
+            let result = rpc.jsonObject() ?? ["name": name, "error": noAnswer(host: h, result: rpc)]
             self.broadcastJS("window.mc && mc.suggest", [result, flight.ticket, flight.displaced])
             self.termWebs.forEach { $0.callJS("window.term && term.suggest", [result]) }  // the sidebar card's button
         })

@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from . import config_store, paths
+from .telemetry_gen import ERROR_CLASSES
 
 TRANSIENT_RE = re.compile(
     r"\b50[0234]\b|bad gateway|service unavailable|gateway time-?out|timed? ?out|"
@@ -61,19 +62,7 @@ RATE_LIMIT_MAX_WAIT = 30.0
 RATE_LIMIT_BUDGET = 120.0
 SLOT_BUSY_TRIES = 2
 
-_CLASSES: tuple[tuple[str, str], ...] = (
-    ("rate_limit", r"rate.?limit|\b429\b|too many requests|usage limit|limit reached|out of (?:extra )?usage"),
-    ("auth", r"\b401\b|\b403\b|unauthori[sz]ed|forbidden|authenticat|not logged in|log ?in|credential|token|publickey|invalid_grant|\boauth"),
-    ("permission", r"permission denied|PermissionError|EACCES|operation not permitted|read-only file system"),
-    ("timeout", r"timed? ?out|timeout|deadline"),
-    ("network", r"could not resolve|name or service not known|no such host|connection (?:reset|refused|closed)|network|unreachable|"
-                r"TLS|SSL|unexpected EOF|broken pipe"),
-    ("transient", r"\b50[0234]\b|bad gateway|service unavailable"),
-    ("not_found", r"\b404\b|not found|no such file|does not exist|unknown command"),
-    ("conflict", r"\b409\b|conflict|non-fast-forward|rejected|already exists|\b422\b"),
-    ("parse", r"json|decode|parse|expecting value|invalid literal"),
-)
-CLASS_RES: list[tuple[str, re.Pattern[str]]] = [(c, re.compile(p, re.I)) for c, p in _CLASSES]
+CLASS_RES: list[tuple[str, re.Pattern[str]]] = [(c, re.compile(p, re.I)) for c, p in ERROR_CLASSES]
 
 _backoff: dict[str, float] = {"spent": 0.0}
 _backoff_lock = threading.Lock()

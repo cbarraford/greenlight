@@ -1,5 +1,5 @@
 # Pinned Python CI tooling shared by tests.yml and nightly.yml.
-# mypy matches scripts/check_diff_quality.py MYPY_VERSION (scripts/mypy_baseline.json counts depend on it).
+# mypy matches scripts/check_diff_quality.py MYPY_VERSION.
 pytest==9.2.0
 ruff==0.17.6
 mypy==1.20.2

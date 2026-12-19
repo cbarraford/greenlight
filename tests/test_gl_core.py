@@ -1,0 +1,805 @@
+"""Direct unit tests and architectural invariants for `scripts/gl_core/`."""
+from __future__ import annotations
+
+import ast
+import datetime as dt
+import json
+import sys
+import threading
+import time
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+SCRIPTS = ROOT / "scripts"
+GL_CORE_DIR = SCRIPTS / "gl_core"
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
+
+from gl_core import evaluator, forge, lifecycle, report, verify_store  # noqa: E402
+
+
+# ---- Architectural invariants ------------------------------------------------
+
+
+def test_gl_core_is_stdlib_only_and_never_mutates_sys_path() -> None:
+    stdlib = sys.stdlib_module_names
+    top_scripts = {p.stem for p in SCRIPTS.glob("*.py") if p.stem != "__init__"}
+    files = sorted(GL_CORE_DIR.glob("*.py"))
+    assert {p.name for p in files} >= {"__init__.py", "lifecycle.py", "verify_store.py", "evaluator.py", "report.py", "forge.py"}
+
+    for path in files:
+        src = path.read_text(encoding="utf-8")
+        tree = ast.parse(src, filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Attribute) and node.attr == "path" and isinstance(node.value, ast.Name) and node.value.id == "sys":
+                pytest.fail(f"{path.name}:{node.lineno} must not access or mutate sys.path")
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    root = alias.name.split(".", 1)[0]
+                    assert root in stdlib or root == "gl_core", f"{path.name}:{node.lineno}: non-stdlib import {alias.name}"
+                    assert root not in top_scripts, f"{path.name}:{node.lineno}: upward import {alias.name}"
+            elif isinstance(node, ast.ImportFrom):
+                if node.level == 1:
+                    continue
+                assert node.level == 0, f"{path.name}:{node.lineno}: relative import escapes gl_core"
+                if node.module:
+                    root = node.module.split(".", 1)[0]
+                    assert root in stdlib or root == "gl_core", f"{path.name}:{node.lineno}: non-stdlib import {node.module}"
+                    assert root not in top_scripts, f"{path.name}:{node.lineno}: upward import {node.module}"
+
+
+def test_evaluator_has_zero_subprocess_io() -> None:
+    src = (GL_CORE_DIR / "evaluator.py").read_text(encoding="utf-8")
+    tree = ast.parse(src, filename="evaluator.py")
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                assert alias.name.split(".", 1)[0] != "subprocess"
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            assert node.module.split(".", 1)[0] != "subprocess"
+        elif isinstance(node, ast.Name):
+            assert node.id != "subprocess"
+
+
+# ---- gl_core.lifecycle -------------------------------------------------------
+
+
+def _fake_lifecycle_gl(tmp_path: Path, *, trusted: tuple[dict[str, Any] | None, bool] = (None, False)) -> Any:
+    root = tmp_path / "root"
+    state = tmp_path / "state"
+    (root / "lifecycles").mkdir(parents=True, exist_ok=True)
+    (state / "lifecycles").mkdir(parents=True, exist_ok=True)
+    (root / "lifecycles" / "default.md").write_text(
+        "# default lifecycle\n\nOptions: `solo` `milestone=Rel-`\n\n"
+        "1. `mr_open` — Open MR\n2. `ci_green` — CI green\n3. `merge` — Merge\n\n"
+        "## Rules\n\nBe careful.\n",
+        encoding="utf-8",
+    )
+    trust_store = state / "trust.json"
+    trust_store.write_text("{}", encoding="utf-8")
+    warned: list[Any] = []
+    trust_mod = SimpleNamespace(
+        LIFECYCLE=".greenlight/lifecycle.md",
+        PROMPTS=".greenlight/prompts",
+        STORE=trust_store,
+        trusted=lambda _m: trusted,
+        warn=lambda snap, kind: warned.append((snap, kind)),
+    )
+    gl = SimpleNamespace(
+        ROOT=root,
+        STATE=state,
+        UNTRUSTED={},
+        REPO_IDS={},
+        REPO_MAIN_TTL=300,
+        _CACHE_LOCK=threading.Lock(),
+        _LIFECYCLE_CACHE={},
+        warned=warned,
+        _mod=lambda _name: trust_mod,
+        repo_main=lambda _p: None,
+        ade_common=SimpleNamespace(git=lambda *_a: "git@github.com:Org/Repo.git"),
+        _file_stat_key=lambda p: lifecycle.file_stat_key(p, stat_key_fn=lambda _p, st: (st.st_mtime_ns, st.st_size, st.st_ino)),
+        _prompts_stat_key=lambda m: lifecycle.prompts_stat_key(m, stat_key_fn=lambda _p, st: (st.st_mtime_ns, st.st_size, st.st_ino)),
+    )
+    gl._own_lifecycle = lambda p: lifecycle.own_lifecycle(p, state=gl.STATE)
+    gl._repo_lifecycle = lambda p: lifecycle.repo_lifecycle(p, gl=gl)
+    gl._base_source = lambda p, repo=True: lifecycle.base_source(p, repo=repo, gl=gl)
+    gl._kind_base = lambda p, src: lifecycle.kind_base(p, src, gl=gl)
+    gl.lifecycle_source = lambda p: lifecycle.lifecycle_source(p, gl=gl)
+    gl._base_id = lambda p, k, f=None: lifecycle.base_id(p, k, f, gl=gl)
+    gl._follow_base = lambda p, d, st: lifecycle.follow_base(p, d, st, gl=gl)
+    gl._lifecycle_cache_key = lambda p: lifecycle.lifecycle_cache_key(p, gl=gl)
+    gl.lifecycle_doc = lambda p: lifecycle.lifecycle_doc(p, gl=gl)
+    return gl
+
+
+def test_lifecycle_parse_format_options_and_validation(tmp_path: Path) -> None:
+    assert lifecycle.lifecycle_names("acme/app") == ["acme__app.md", "app.md"]
+    assert lifecycle.lifecycle_names("/tmp/myrepo") == ["myrepo.md"]
+    assert lifecycle.lifecycle_names("") == []
+
+    md = (
+        "# acme lifecycle\n\nIntro line.\n\n"
+        "Options: `solo` `merge_method=squash`\n\n"
+        "1. `precheck` — Run local check Done: `signoff` Run: `make check` Owner: `me` Phase: `build`\n"
+        "2. `mr_open` — Open MR\n"
+        "3. `qa` — QA check Done: `label=qa-ok` Owner: `reviewers` Phase: `verify`\n"
+        "4. `ci_job` — Custom CI Done: `check=unit` Phase: `verify`\n"
+        "5. `merge` — Merge\n"
+        "6. `deploy` — Deploy Done: `signoff`\n\n"
+        "## Rules\n\nRule A\n\n## Rules\n\nRule B\n\n## Checklist\n\n- item\n\n## Local Checks\n\n- make lint\n"
+    )
+    doc = lifecycle.parse_lifecycle(tmp_path / "acme.md", md, "yours", root=tmp_path)
+    assert doc["intro"] == "Intro line."
+    assert doc["options"] == {"solo": "", "merge_method": "squash"}
+    assert doc["rules"] == "Rule A\n\nRule B"
+    assert doc["checklist"] == "- item"
+    assert doc["local_checks"] == "- make lint"
+    assert [s["key"] for s in doc["stages"]] == ["precheck", "mr_open", "qa", "ci_job", "merge", "deploy"]
+    assert lifecycle.split_merge([s["key"] for s in doc["stages"]]) == (
+        ["precheck", "mr_open", "qa", "ci_job", "merge"],
+        ["deploy"],
+    )
+
+    rendered = lifecycle.lifecycle_md("acme", doc)
+    reparsed = lifecycle.parse_lifecycle(tmp_path / "acme.md", rendered, "yours", root=tmp_path)
+    assert reparsed["stages"] == doc["stages"]
+    assert reparsed["options"] == doc["options"]
+
+    # Validation errors
+    assert not lifecycle.writes("acme", {"stages": []})
+    assert not lifecycle.writes("acme", {"stages": [{"key": "merge"}, {"key": "ci_green"}]})
+    assert not lifecycle.writes("acme", {"stages": [{"key": "merge"}, {"key": "post", "done": "check=x"}]})
+    assert not lifecycle.writes("acme", {"stages": [{"key": "early", "done": "label=x"}, {"key": "mr_open"}]})
+    with pytest.raises(ValueError):
+        lifecycle.format_stage(1, {"key": "custom", "done": "bad"})
+    with pytest.raises(ValueError):
+        lifecycle.format_stage(1, {"key": "custom", "done": "signoff", "run": "echo `hi`"})
+    with pytest.raises(ValueError):
+        lifecycle.format_stage(1, {"key": "custom", "done": "signoff", "owner": "nobody"})
+    with pytest.raises(ValueError):
+        lifecycle.format_stage(1, {"key": "custom", "done": "signoff", "phase": "bogus"})
+    with pytest.raises(ValueError):
+        lifecycle.format_options({"bad-key": "1"})
+    with pytest.raises(ValueError):
+        lifecycle.format_options({"ok": "bad`val"})
+
+
+def test_lifecycle_options_helpers_and_urls() -> None:
+    assert lifecycle.opt_val({"a": "1"}, "a") == "1"
+    assert lifecycle.opt_val({"a"}, "a", "d") == "d"
+    assert lifecycle.repo_bot({"review_bot": "none"}, default_bot="bot") is None
+    assert lifecycle.repo_bot({"review_bot": "coderabbit"}, default_bot="bot") == "coderabbit"
+    assert lifecycle.repo_bot({}, default_bot="bot") == "bot"
+    assert lifecycle.repo_merge_method({"merge_method": "rebase"}, default_method="squash") == "rebase"
+    assert lifecycle.repo_merge_method({"merge_method": "bogus"}, default_method="squash") == "squash"
+    assert lifecycle.repo_auto_stack({"auto_stack": "false"}, config={"auto_stack": True}) is False
+    assert lifecycle.repo_auto_stack({}, config={"auto_stack": True}) is True
+    assert lifecycle.repo_auto_opt({"automerge": ""}, "auto_merge", config={}) is True
+    assert lifecycle.repo_auto_opt({"auto_merge": "off", "automerge": ""}, "auto_merge", config={}) is False
+    assert lifecycle.repo_auto_opt({}, "auto_merge", config={"auto_merge": True}) is True
+    assert lifecycle.repo_human_approval({"human_approval": "false"}, require_human_approval=True) is False
+    assert lifecycle.repo_human_approval({"no_human_approval": ""}, require_human_approval=True) is False
+    assert lifecycle.repo_human_approval({}, require_human_approval=True) is True
+
+    assert lifecycle.scp_url("git@github.com:Org/Repo.git") == "ssh://git@github.com/~/Org/Repo.git"
+    assert lifecycle.scp_url("host:/abs/path") == "ssh://host/abs/path"
+    assert lifecycle.scp_url("https://github.com/a/b") is None
+    assert lifecycle.forge_key("git@ssh.github.com:Org/Repo.git") == "github.com/org/repo"
+    assert lifecycle.forge_key("ssh://alice@mybox:2222/~/proj.git") == "alice@mybox:2222/proj"
+    assert lifecycle.forge_key("ssh://~bad@mybox/~/proj") == ""
+    assert lifecycle.forge_key("/local/path") == ""
+
+
+def test_lifecycle_doc_stamping_following_and_trust(tmp_path: Path) -> None:
+    gl = _fake_lifecycle_gl(tmp_path)
+    doc = lifecycle.lifecycle_doc("acme/app", gl=gl)
+    assert doc["source"] == "default"
+    assert doc["tracks_src"] == "default"
+    # Second call hits cache and clones
+    doc2 = lifecycle.lifecycle_doc("acme/app", gl=gl)
+    assert doc2 == doc and doc2 is not doc
+
+    # Stamp a user copy over default, then mutate default so follow_base triggers
+    stamped = lifecycle.stamped_lifecycle_md("acme/app", doc, gl=gl)
+    assert lifecycle.stamp(stamped)["src"] == "default"
+    own_path = gl.STATE / "lifecycles" / "acme__app.md"
+    own_path.write_text(stamped, encoding="utf-8")
+    (gl.ROOT / "lifecycles" / "default.md").write_text(
+        "# default lifecycle\n\nOptions: `solo` `milestone=Rel-`\n\n"
+        "1. `mr_open` — Open MR\n2. `ci_green` — CI green\n3. `merge` — Merge\n\n"
+        "## Rules\n\nUpdated rule.\n",
+        encoding="utf-8",
+    )
+    followed_doc = lifecycle.lifecycle_doc("acme/app", gl=gl)
+    assert "rules" in followed_doc.get("follows_base", [])
+    assert followed_doc["rules"] == "Updated rule."
+    assert lifecycle.clone_lifecycle_doc(followed_doc)["saved"]["rules"] == "Be careful."
+
+    # Unsent preserves followed base text
+    resaved = lifecycle.stamped_lifecycle_md("acme/app", {**followed_doc, "intro": "My intro"}, unsent=("rules",), gl=gl)
+    assert "Be careful." in resaved
+
+    # Repo trust & untrusted handling + prompts
+    repo_dir = tmp_path / "repo"
+    (repo_dir / ".greenlight" / "prompts").mkdir(parents=True)
+    (repo_dir / ".greenlight" / "prompts" / "verify.md").write_text("Check it", encoding="utf-8")
+    snap = {"repo": str(repo_dir), "files": {".greenlight/lifecycle.md": "1. `merge` — M\n", ".greenlight/prompts/verify.md": "Check it"}}
+    gl_untrusted = _fake_lifecycle_gl(tmp_path / "u", trusted=(snap, False))
+    gl_untrusted.repo_main = lambda _p: str(repo_dir)
+    assert lifecycle.repo_lifecycle("acme/app", gl=gl_untrusted) is None
+    assert lifecycle.is_repo_untrusted(str(repo_dir), gl_untrusted.UNTRUSTED) is True
+    assert lifecycle.repo_prompt_entry("acme/app", "verify", gl=gl_untrusted) is None
+    lifecycle.warn_untrusted(gl=gl_untrusted)
+    assert len(gl_untrusted.warned) == 1
+    assert not gl_untrusted.UNTRUSTED
+
+    gl_trusted = _fake_lifecycle_gl(tmp_path / "t", trusted=(snap, True))
+    gl_trusted.repo_main = lambda _p: str(repo_dir)
+    assert lifecycle.repo_lifecycle("acme/app", gl=gl_trusted) is not None
+    assert lifecycle.repo_prompt_entry("acme/app", "verify", gl=gl_trusted) == "Check it"
+    assert lifecycle.base_id("acme/app", "repo", gl=gl_trusted) is not None
+    assert lifecycle.keeps_stamp("acme/app", {"src": "repo", "id": "abc"}, "repo", None, gl=gl_trusted) is True
+    assert lifecycle.keeps_stamp("acme/app", {"src": "default"}, "default", "x", gl=gl_trusted) is False
+
+
+def test_lifecycle_needs_mac_and_host_resolution(tmp_path: Path) -> None:
+    d_plain = tmp_path / "plain"
+    d_plain.mkdir()
+    assert lifecycle.needs_mac_reason(d_plain) is None
+
+    d_xcode = tmp_path / "xcode"
+    (d_xcode / "App.xcodeproj").mkdir(parents=True)
+    assert lifecycle.scan_mac_tree(d_xcode) == "Xcode project"
+
+    d_ui = tmp_path / "ui"
+    (d_ui / "AppUITests").mkdir(parents=True)
+    assert lifecycle.scan_mac_tree(d_ui) == "GUI tests"
+
+    d_plan = tmp_path / "plan"
+    d_plan.mkdir()
+    (d_plan / "App.xctestplan").write_text("{}", encoding="utf-8")
+    assert lifecycle.scan_mac_tree(d_plan) == "Xcode test plan"
+
+    d_cfg = tmp_path / "cfg"
+    d_cfg.mkdir()
+    (d_cfg / ".greenlight.json").write_text('{"ios": {"scheme": "App"}}', encoding="utf-8")
+    assert lifecycle.scan_mac_sources(d_cfg) == "iOS app"
+    (d_cfg / ".greenlight.json").write_text('{"macos": {"scheme": "App"}}', encoding="utf-8")
+    assert lifecycle.scan_mac_sources(d_cfg) == "macOS app"
+
+    d_pkg = tmp_path / "pkg"
+    d_pkg.mkdir()
+    (d_pkg / "Package.swift").write_text("platforms: [.macOS(.v14)]", encoding="utf-8")
+    assert lifecycle.scan_mac_sources(d_pkg) == "Apple Swift package"
+
+    d_build = tmp_path / "build"
+    d_build.mkdir()
+    (d_build / "Makefile").write_text("all:\n\txcodebuild test\n", encoding="utf-8")
+    assert lifecycle.scan_mac_sources(d_build) == "macOS app build"
+
+    d_swift = tmp_path / "swift"
+    (d_swift / "Sources").mkdir(parents=True)
+    (d_swift / "Sources" / "Main.swift").write_text("import SwiftUI\n", encoding="utf-8")
+    cache: dict[str, tuple[float, str | None]] = {}
+    assert lifecycle.needs_mac_reason(d_swift, cache=cache) == "macOS/iOS app"
+    assert lifecycle.needs_mac_reason(d_swift, cache=cache) == "macOS/iOS app"
+
+    assert lifecycle.repo_host_mode({"host": "auto"}) == "auto"
+    assert lifecycle.repo_host_mode({"host": "bogus"}) == "server"
+    res = lifecycle.resolve_repo_host("auto", d_swift)
+    assert res == {"mode": "auto", "target": "mac", "needs_mac": True, "reason": "macOS/iOS app"}
+
+
+# ---- gl_core.verify_store ----------------------------------------------------
+
+
+def _fake_verify_grade(verdict: str = "pass", clean_verdict: str = "pass") -> Any:
+    def evaluate_grade(**kw: Any) -> dict[str, Any]:
+        unp = kw.get("unproven") or ()
+        v = clean_verdict if not unp else verdict
+        return {
+            "verdict": v,
+            "average": 4.5,
+            "min_score": 4.0,
+            "reason": f"computed {v}",
+            "scores": kw.get("scores") or {},
+            "gates": kw.get("gates") or [],
+        }
+
+    return SimpleNamespace(
+        MAKE_TARGETS={"lint", "test-py"},
+        evaluate_grade=evaluate_grade,
+        blocking_defects=lambda defs: [d for d in defs if not str(d).startswith("minor:")],
+        render_dossier_html=lambda p, iid, rec, out, max_rounds=3: str(out),
+        scenario_outcomes=lambda pins, _sc, _at: ["missing"] if "need" in pins else [],
+        producer_profile=lambda req, _tier: bool(req),
+        tier_gates=lambda tier: ["test-py"] if tier == "python" else [],
+        stricter_tier=lambda a, b: a or b or "",
+        repo_make_targets=lambda _root: {"lint", "test-py"},
+        classify_diff=lambda _files: {"tier": "python", "required_gates": ["test-py"]},
+    )
+
+
+def test_verify_store_lifecycle_and_cli(tmp_path: Path, capsys: Any) -> None:
+    state = tmp_path / "state"
+    state.mkdir()
+
+    def load_vs() -> dict[str, Any]:
+        f = state / "verify.json"
+        return json.loads(f.read_text()) if f.exists() else {}
+
+    assert verify_store.verify_phase("pass", False, 0) == "pass"
+    assert verify_store.verify_phase("pass", True, 0) == "verify"
+    assert verify_store.verify_phase("fail", False, 1) == "fix"
+    assert verify_store.verify_phase("fail", True, 1) == "verify"
+    assert verify_store.verify_phase("fail", False, 3) == "escalated"
+    assert verify_store.verify_phase("uncertain", False, 1) == "escalated"
+    assert verify_store.verify_phase("uncertain", True, 1) == "verify"
+    assert verify_store.verify_phase("uncertain", False, 1, {"fs_triage": {"provable": ["a"]}}) == "fix"
+    assert verify_store.verify_phase("other", False, 0) == "verify"
+
+    assert verify_store.note_line("  bug  ") == "bug"
+    assert verify_store.note_line({"severity": "minor", "description": "typo", "file": "a.py", "line": 3}) == "minor: typo (a.py) — line: 3"
+    assert verify_store.note_line({"severity": "major", "extra": 1}) == 'major: {"extra": 1}'
+
+    vg = _fake_verify_grade(verdict="uncertain", clean_verdict="pass")
+    assert verify_store.waivable([], ["no macOS VM"], config={"verify": {"waivers": ["macOS VM"]}}, verify_grade_mod=vg) == ["no macOS VM"]
+    assert verify_store.waivable(["major: x"], ["no macOS VM"], config={"verify": {"waivers": ["macOS VM"]}}, verify_grade_mod=vg) == []
+    assert verify_store.waivable([], ["gap"], config={"verify": {"waivers": ["[invalid"]}}, verify_grade_mod=vg) == []
+
+    # Build a waived pass receipt
+    rec = verify_store.build_verify_rec(
+        "auto", {}, "aaaa111", "", "", [], ["no macOS VM"], ["shot.png"],
+        {"correctness": 5}, [{"name": "lint", "ok": True}], "python", "local",
+        [{"name": "s1"}], {"ms": 10}, [{"a": 1}], "claude",
+        config={"verify": {"waivers": ["macOS VM"]}}, verify_grade_mod=vg,
+        waivable_fn=lambda d, u: verify_store.waivable(d, u, config={"verify": {"waivers": ["macOS VM"]}}, verify_grade_mod=vg),
+        revision_verified=False,
+    )
+    assert rec["verdict"] == "pass"
+    assert rec["waived"] == ["no macOS VM"]
+    assert rec["screenshots"] == ["shot.png"]
+    assert rec["revision_verified"] is False
+
+    # Diag emission
+    events: list[tuple[str, dict[str, Any]]] = []
+    diag_mod = SimpleNamespace(h=lambda s: f"h_{s}", event=lambda k, **kw: events.append((k, kw)))
+    verify_store.emit_verify_diag("acme/app", 1, rec, diag_mod=diag_mod)
+    assert events and events[0][0] == "verify" and events[0][1]["score"] == 4.5
+
+    # Write an uncertain receipt, triage it to pass, answer, status, drop
+    (state / "last.json").write_text(json.dumps({"rows": [{"project": "acme/app", "mr": {"iid": 1}, "path": str(tmp_path)}]}))
+    assert verify_store.workspace_path_for_mr("acme/app", 1, state=state) == str(tmp_path)
+    assert verify_store.workspace_path_for_mr("acme/app", 1, "/explicit", state=state) == "/explicit"
+
+    lifestage_mod = SimpleNamespace(scenarios_for=lambda _w: {"items": ["need"]})
+    assert verify_store.verification_pins("acme/app", 1, str(tmp_path), state=state, lifestage_mod=lifestage_mod) == ["need", "need"]
+
+    mt_mod = SimpleNamespace(config=lambda: {"verify": True}, enqueue=lambda *a, **kw: {"ok": True}, orchestrator_busy=lambda: True)
+    assert verify_store.trigger_verify_microtick("acme/app", 1, spawn=False, state=state, microtick_mod=mt_mod, diag_mod=diag_mod, microtick_script=tmp_path / "mt.py") is True
+
+    gl = SimpleNamespace(
+        STATE=state,
+        _ensure_state_dir=lambda: state.mkdir(parents=True, exist_ok=True),
+        verifications=load_vs,
+        _verification_pins=lambda *_a: [],
+        _build_verify_rec=lambda *a, **kw: verify_store.build_verify_rec(*a, config={}, verify_grade_mod=vg, waivable_fn=lambda _d, _u: [], **kw),
+        verify_html=lambda p, iid, r: verify_store.verify_html(p, iid, r, state=state, verify_grade_mod=vg),
+        _emit_verify_diag=lambda p, iid, r: verify_store.emit_verify_diag(p, iid, r, diag_mod=diag_mod),
+        _trigger_verify_microtick=lambda *a, **kw: True,
+        _load_grade_files=lambda paths: verify_store.load_grade_files(paths, verify_grade_mod=vg),
+        _verify_tier_and_gates=lambda a, gf: verify_store.verify_tier_and_gates(a, gf, diff_plan_fn=lambda *_a: {}, verify_grade_mod=vg),
+    )
+    gl.verify_record = lambda *a, **kw: verify_store.verify_record(*a, gl=gl, **kw)
+
+    stored = verify_store.verify_record("acme/app", 1, "auto", gl=gl, sha="abcdef1", unproven=["no rig"])
+    assert stored is not None and stored["verdict"] == "uncertain"
+    assert verify_store.fs_acceptable(stored) is True
+
+    triaged = verify_store.verify_triage("acme/app", 1, "abcdef1", [], rig_only=["no rig"], state=state, verifications_fn=load_vs)
+    assert triaged is not None and triaged["verdict"] == "pass"
+
+    st = verify_store.verify_status("acme/app", 1, "abcdef1", workspace={"path": "x"}, verifications_fn=load_vs, lifestage_mod=lifestage_mod, verify_grade_mod=vg)
+    assert st is not None and st["phase"] == "verify" and st["pins_changed"] is True
+
+    # Fail + answer
+    verify_store.verify_record("acme/app", 2, "fail", gl=gl, sha="1234567", defects=["broken"])
+    assert verify_store.verify_answer("acme/app", 2, "1234567", "fix", "me", state=state, verifications_fn=load_vs) is True
+    assert verify_store.verify_answer("acme/app", 2, "1234567", "accept", "me", state=state, verifications_fn=load_vs) is True
+    verify_store.verify_drop("acme/app#2", state=state, verifications_fn=load_vs)
+    assert "acme/app#2" not in load_vs()
+
+    # Grade file loading + CLI
+    gf1 = tmp_path / "g1.json"
+    gf2 = tmp_path / "g2.json"
+    gf1.write_text(json.dumps({"tier": "python", "sha": "abcdef1", "gates": [{"name": "lint", "ok": True}], "scores": {"a": 5}}))
+    gf2.write_text(json.dumps({"tier": "python", "sha": "abcdef1", "defects": ["minor: x"], "revision_verified": False}))
+    merged = verify_store.load_grade_files([str(gf1), str(gf2)], verify_grade_mod=vg)
+    assert merged["revision_verified"] is False and len(merged["shas"]) == 2
+
+    verify_store.verify_cli(["acme/app", "3", "auto", "--sha", "abcdef1", "--grade-file", str(gf1)], gl=gl)
+    assert '"verdict": "pass"' in capsys.readouterr().out
+
+
+# ---- gl_core.evaluator -------------------------------------------------------
+
+
+def _fake_eval_gl(**overrides: Any) -> Any:
+    decide_mod = SimpleNamespace(configured=lambda: "local", batch=lambda _t, _q: {})
+    trust_mod = SimpleNamespace(LIFECYCLE=".greenlight/lifecycle.md", trusted=lambda _m: (None, False))
+    base = SimpleNamespace(
+        HERE=SCRIPTS,
+        _me=lambda: "alice",
+        mr_state=lambda _f, _p, _n: {"state": "opened"},
+        _ref_resolved=lambda _f, _p, _s, _n: False,
+        _mod=lambda name: decide_mod if name == "decide" else trust_mod,
+        when=evaluator.when,
+        lifecycle=lambda _p: ("default.md", ["mr_open", "ci_green", "no_conflicts", "verified", "review_bot", "milestone", "ready", "threads", "approved", "merge"]),
+        lifecycle_doc=lambda _p: {"stages": [{"key": "merge", "done": "", "req": ""}]},
+        lifecycle_opts=lambda _p: {},
+        signoffs=dict,
+        verify_status=lambda _p, _i, _s, _w=None: {"phase": "pass", "verdict": "pass"},
+        _carry_verify=lambda _p, _m, _w: None,
+        unresolved=evaluator.unresolved,
+        awaiting_me=lambda d: evaluator.awaiting_me(d, me="alice"),
+        forge_repo=lambda p: p,
+        repo_bot=lambda _p: "bot",
+        repo_auto_ready=lambda _o: True,
+        repo_auto_merge=lambda _o: False,
+        repo_merge_method=lambda _p, _o=None: "squash",
+        repo_human_approval=lambda _o: False,
+        approvals_needed=lambda _m: False,
+        _repo_default_branch=lambda _p: "main",
+        repo_main=lambda _p: None,
+        ref=forge.ref,
+        stack_step=lambda _w, _m: None,
+        _full_send_is_member=lambda _w: False,
+        _audit_merge_verdict=lambda _w, _m: {"ok": True, "target_oid": "deadbeef"},
+        _audit_summary=lambda _v: "audit failed",
+    )
+    for k, v in overrides.items():
+        setattr(base, k, v)
+    base.intents = overrides.get("intents", lambda ws, mr=None: evaluator.intents(ws, mr, gl=base))
+    base._full_send_may_merge = overrides.get("_full_send_may_merge", lambda ws, mr, proj, checks: evaluator.full_send_may_merge(ws, mr, proj, checks, gl=base))
+    base.check = overrides.get("check", lambda step, mr, ws, ms: evaluator.check(step, mr, ws, ms, gl=base))
+    return base
+
+
+def test_evaluator_date_parsing_and_goal_clauses() -> None:
+    ref = dt.date(2026, 6, 10)  # Wednesday
+    assert evaluator.when("revisit 2026-07-01", ref) == "2026-07-01"
+    assert evaluator.when("tomorrow", ref) == "2026-06-11"
+    assert evaluator.when("in two weeks", ref) == "2026-06-24"
+    assert evaluator.when("in 1 month", ref) == "2026-07-10"
+    assert evaluator.when("next week", ref) == "2026-06-15"
+    assert evaluator.when("until friday", ref) == "2026-06-12"
+    assert evaluator.when("after 2026-06-15", ref) == "2026-06-16"
+    assert evaluator.when("next monday after June 15", ref) == "2026-06-22"
+    assert evaluator.when("15th jul 2026", ref) == "2026-07-15"
+    assert evaluator.when("no date here", ref) is None
+
+    assert evaluator.paused_on_mr("pause until !12 merges") == 12
+    assert evaluator.without_pause("Pause until !12 merges and ship it", 12) == "ship it"
+    assert evaluator.without_pause("Pause until !12 merges and QA signs off", 12) == "Pause until QA signs off"
+    assert evaluator.work_resumes_on("pause until 2099-01-05") == "2099-01-05"
+    assert evaluator.work_resumes_on("revisit 2099-01-05") == "2099-01-05"
+    assert evaluator.work_resumes_on("hold merge until 2099-01-05") is None
+    assert evaluator.work_resumes_on("pause until QA approves; revisit 2099-01-05") is None
+    assert evaluator.work_resumes_on("revisit 2099-01-05 for a status check") is None
+
+
+def test_evaluator_intents_and_threads() -> None:
+    mr = {"title": "Fix hold bug", "state": "opened", "_discussions": [
+        {"notes": [
+            {"resolvable": True, "resolved": False, "author": {"username": "bob", "login": "bob"}, "body": "fix this\nline2",
+             "position": {"new_path": "a.py", "new_line": 10}},
+        ]}
+    ]}
+    ds = evaluator.unresolved(mr)
+    assert len(ds) == 1
+    assert evaluator.awaiting_me(ds[0], me="alice") is True
+    assert evaluator.thread_line(ds[0]) == 'bob, a.py:10: "fix this"'
+    assert evaluator.publish_stop({"goal": "Merge !1: Fix hold bug (hold)"}, mr) is True
+
+    # Model-assisted intents with confirmation and resolved pause/builds_on
+    decide_mod = SimpleNamespace(
+        configured=lambda: "claude",
+        batch=lambda _t, q: {k: {"provider": "claude", "prob": 0.95} for k in q},
+    )
+    gl = _fake_eval_gl(
+        _mod=lambda n: decide_mod if n == "decide" else SimpleNamespace(LIFECYCLE="", trusted=lambda _m: (None, False)),
+        mr_state=lambda _f, _p, _n: {"state": "merged"},
+        _ref_resolved=lambda _f, _p, _s, _n: True,
+    )
+    ws: dict[str, Any] = {"project": "acme/app", "forge": "gitlab", "goal": "Pause until !9 merges. Builds on #2: wait for #2 to merge. Revisit 2099-05-01"}
+    got = evaluator.intents(ws, {"state": "opened", "title": ""}, gl=gl)
+    assert got["revisit_date"] == "2099-05-01"
+    assert got["is_parked"] is False
+
+
+def test_evaluator_checks_and_evaluate() -> None:
+    ws = {"project": "acme/app", "forge": "gitlab", "branch": "feat", "goal": "Ship feature", "path": "/tmp/ws"}
+    mr: dict[str, Any] = {
+        "iid": 7, "state": "opened", "draft": False, "has_conflicts": False, "sha": "abc1234",
+        "author": {"username": "alice"}, "assignees": [{"username": "bot"}], "reviewers": [{"username": "bot"}],
+        "milestone": {"title": "Release-1.0.0"}, "head_pipeline": {"status": "success", "web_url": "https://ci/1"},
+        "detailed_merge_status": "mergeable", "target_branch": "main", "_default_branch": "main",
+        "_discussions": [], "_approved_by": ["bob"], "labels": [],
+    }
+    gl = _fake_eval_gl()
+    res = evaluator.evaluate(ws, mr, {"title": "Release-1.0.0"}, gl=gl)
+    assert res["step"] == "merge" and res["owner"] == "me"
+
+    # Pipeline, conflicts, metadata, threads, blocked_merge, audited_merge
+    assert evaluator.check_pipeline({"head_pipeline": {"status": "running", "web_url": "u"}})[0] == "ci"  # type: ignore[index]
+    assert evaluator.check_pipeline({"head_pipeline": {"status": "failed", "web_url": "u"}})[0] == "agent"  # type: ignore[index]
+    assert evaluator.blocked_merge({"detailed_merge_status": "need_rebase"}, {"auto_rebase": ""})[0] == "agent"
+    assert evaluator.blocked_merge({"detailed_merge_status": "need_rebase"}, {})[0] == "me"
+    assert evaluator.blocked_merge({"detailed_merge_status": "ci_must_pass"}, {})[0] == "ci"
+    assert evaluator.blocked_merge({"detailed_merge_status": "merge_request_blocked", "_blocked_by": [4]}, {})[0] == "dependency"
+    assert evaluator.blocked_merge({"detailed_merge_status": "blocked_status"}, {})[0] == "me"
+    assert evaluator.audited_merge(ws, mr, ["glab", "mr", "merge"], gl=gl)[0] == "greenlight"
+    assert evaluator.audited_merge(ws, mr, ["glab", "mr", "merge"], gl=_fake_eval_gl(_audit_merge_verdict=lambda *_: {"pending": True}))[0] == "ci"
+    assert evaluator.audited_merge(ws, mr, ["glab", "mr", "merge"], gl=_fake_eval_gl(_audit_merge_verdict=lambda *_: {"closed": True}))[0] == "done"
+    assert evaluator.audited_merge(ws, mr, ["glab", "mr", "merge"], gl=_fake_eval_gl(_audit_merge_verdict=lambda *_: {"ok": False}))[0] == "me"
+
+    # Custom stages (label, check, signoff)
+    gl_custom = _fake_eval_gl(lifecycle_doc=lambda _p: {"stages": [
+        {"key": "qa", "req": "QA", "done": "label=qa", "phase": "verify"},
+        {"key": "ci_c", "req": "CI", "done": "check=unit"},
+        {"key": "sign", "req": "Sign", "done": "signoff"},
+    ]})
+    assert evaluator.check_custom("qa", mr, ws, gl=gl_custom)[0] == "agent"  # type: ignore[index]
+    assert evaluator.check_custom("ci_c", {**mr, "_checks": [{"name": "unit", "status": "running"}]}, ws, gl=gl_custom)[0] == "ci"  # type: ignore[index]
+    assert evaluator.check_custom("sign", mr, ws, gl=gl_custom)[0] == "me"  # type: ignore[index]
+
+    # Verify check branches
+    for status, expected_owner in [
+        (None, "agent"),
+        ({"phase": "pass", "verdict": "pass"}, None),
+        ({"phase": "verify", "verdict": "pass", "pins_changed": True}, "agent"),
+        ({"phase": "escalated", "verdict": "uncertain", "summary": "hmm"}, "me"),
+        ({"phase": "escalated", "verdict": "fail", "round": 3, "summary": "bad"}, "me"),
+        ({"phase": "fix", "verdict": "uncertain", "unproven": ["x"]}, "agent"),
+        ({"phase": "fix", "verdict": "fail", "round": 1, "summary": "bad"}, "agent"),
+        ({"phase": "verify", "verdict": "fail", "round": 1}, "agent"),
+    ]:
+        gl_v = _fake_eval_gl(verify_status=lambda *_a, _s=status: _s)
+        got = evaluator.check_verify("acme/app", mr, ws, gl=gl_v)
+        assert (got[0] if got else None) == expected_owner
+
+    # Goal step, parked step, review step
+    assert evaluator.evaluate({"project": "acme/app", "branch": "f", "goal": "Plan: design"}, None, None, gl=gl)["step"] == "plan"
+    assert evaluator.evaluate({"project": "acme/app", "branch": "f", "goal": ""}, None, None, gl=gl)["step"] == "goal"
+    assert evaluator.evaluate({"project": "acme/app", "branch": "auto-1", "goal": ""}, None, None, gl=gl)["step"] == "automation"
+    assert evaluator.evaluate({"project": "acme/app", "branch": "f", "goal": "(automation) run"}, None, None, gl=gl)["owner"] == "working"
+    assert evaluator.evaluate({"project": "acme/app", "branch": "f", "goal": "x", "branch_gone": True}, None, None, gl=gl)["step"] == "done"
+    assert evaluator.evaluate({"project": "acme/app", "branch": "f", "goal": "Goal met: already done"}, None, None, gl=gl)["step"] == "done"
+    assert evaluator.evaluate({"project": "acme/app", "branch": "f", "goal": "Build feature"}, None, None, gl=gl)["step"] == "freeform"
+    assert evaluator.evaluate({"project": "acme/app", "branch": "f", "goal": "(parked) later"}, None, None, gl=gl)["step"] == "parked"
+    assert evaluator.evaluate({"project": "acme/app", "branch": "f", "goal": "revisit 2099-01-01"}, None, None, gl=gl)["step"] == "parked"
+    assert evaluator.evaluate({"project": "acme/app", "branch": "f", "goal": "pause until !5 merges"}, None, None, gl=gl)["step"] == "parked"
+
+    other_mr = {**mr, "author": {"username": "bob"}, "_approved_by": []}
+    assert evaluator.evaluate(ws, other_mr, None, gl=gl)["step"] == "review"
+    assert evaluator.evaluate(ws, {**other_mr, "_approved_by": ["alice"]}, None, gl=gl)["step"] == "done"
+    assert evaluator.evaluate(ws, {**other_mr, "_can_approve": False}, None, gl=gl)["owner"] == "reviewers"
+    disc_mine = [{"notes": [{"resolvable": True, "resolved": False, "author": {"username": "alice"}}, {"author": {"username": "bob"}}]}]
+    assert evaluator.evaluate(ws, {**other_mr, "_discussions": disc_mine}, None, gl=gl)["owner"] == "me"
+    disc_wait = [{"notes": [{"resolvable": True, "resolved": False, "author": {"username": "alice"}}]}]
+    assert evaluator.evaluate(ws, {**other_mr, "_discussions": disc_wait}, None, gl=gl)["owner"] == "author"
+    assert evaluator.evaluate(ws, {**mr, "state": "merged"}, None, gl=gl)["step"] == "done"
+
+    # Metadata checks (review_bot, milestone, ready), threads, merge_approval, check_merge, full_send_may_merge
+    assert evaluator.check_metadata("review_bot", {**mr, "assignees": [], "reviewers": []}, ws, None, gl=gl)[0] == "greenlight"  # type: ignore[index]
+    assert evaluator.check_metadata("milestone", {**mr, "milestone": None}, ws, None, gl=gl)[0] == "me"  # type: ignore[index]
+    assert evaluator.check_metadata("milestone", {**mr, "milestone": None}, ws, {"title": "Release-1.0.0"}, gl=gl)[0] == "greenlight"  # type: ignore[index]
+    assert evaluator.check_metadata("ready", {**mr, "draft": True}, ws, None, gl=gl)[0] == "greenlight"  # type: ignore[index]
+    ws_fresh = {k: v for k, v in ws.items() if k != "_intents"}
+    assert evaluator.check_metadata("ready", {**mr, "draft": True}, {**ws_fresh, "goal": "keep draft"}, None, gl=gl)[0] == "me"  # type: ignore[index]
+    assert evaluator.check_metadata("ready", {**mr, "draft": True}, ws_fresh, None, gl=_fake_eval_gl(repo_auto_ready=lambda _o: False))[0] == "me"  # type: ignore[index]
+    assert evaluator.check_threads({**mr, "_discussions": disc_mine}, gl=gl)[0] == "agent"  # type: ignore[index]
+    assert evaluator.check_threads({**mr, "_discussions": disc_wait}, gl=gl)[0] == "reviewers"  # type: ignore[index]
+
+    assert evaluator.check_merge(mr, {**ws_fresh, "_campaign": {"hold": "upstream"}}, gl=gl)[0] == "dependency"
+    assert evaluator.check_merge({**mr, "target_branch": "side", "_base_mr": 4}, ws_fresh, gl=gl)[0] == "dependency"
+    assert evaluator.check_merge({**mr, "target_branch": "side"}, ws_fresh, gl=gl)[0] == "me"
+    assert evaluator.check_merge(mr, {**ws_fresh, "goal": "hold"}, gl=gl)[0] == "me"
+    gl_ha = _fake_eval_gl(repo_human_approval=lambda _o: True, repo_auto_merge=lambda _o: True, lifecycle_doc=lambda _p: {"stages": [{"key": "verified"}, {"key": "merge"}]})
+    assert evaluator.merge_approval(ws, {**mr, "_approved_by": []}, {"automerge": ""}, ["glab"], gl=gl_ha)[0] == "greenlight"
+    assert evaluator.merge_approval(ws, {**mr, "_approved_by": []}, {"solo": ""}, ["glab"], gl=gl_ha)[0] == "me"
+    assert evaluator.merge_approval(ws, {**mr, "_approved_by": []}, {"human_approval": "true"}, ["glab"], gl=gl_ha)[0] == "reviewers"
+    assert evaluator.full_send_may_merge(ws, mr, "acme/app", ["verified"], gl=_fake_eval_gl(_full_send_is_member=lambda _w: True)) is True
+    assert evaluator.full_send_may_merge(ws, mr, "acme/app", [], gl=gl) is False
+    assert evaluator.check("no_conflicts", {**mr, "_forge": "github", "has_conflicts": None}, ws, None, gl=gl)[0] == "ci"  # type: ignore[index]
+    assert evaluator.check("approved", {**mr, "detailed_merge_status": "not_approved"}, ws, None, gl=gl)[0] == "reviewers"  # type: ignore[index]
+
+
+# ---- gl_core.report ----------------------------------------------------------
+
+
+def test_report_html_text_and_history(tmp_path: Path) -> None:
+    res = {
+        "ts": 1700000000,
+        "skipped": 2,
+        "gone": ["old-ws"],
+        "rows": [
+            {
+                "name": "ws-1", "project": "acme/app", "branch": "feat", "goal": "Fix <bug>",
+                "changed": "became mergeable", "overlaps": ["ws-2"],
+                "mr": {
+                    "iid": 42, "ref": "!42", "web_url": "https://gitlab.com/acme/app/-/merge_requests/42", "role": "author",
+                    "verify": {"verdict": "pass", "stale": True, "grade": {"average": 4.25}, "evidence": "/tmp/ev.html"},
+                },
+                "next": {"owner": "me", "step": "merge", "action": "merge it?"},
+                "agent": {"state": "idle", "idle_h": 1.5},
+            },
+            {
+                "name": "ws-hidden", "project": "acme/app", "branch": "p", "goal": "",
+                "mr": None, "next": {"owner": "parked", "step": "parked", "action": "parked", "hidden": True},
+                "agent": {"state": "none", "idle_h": None},
+            },
+        ],
+    }
+    html_out = report.render_report(res, overlap_short_fn=lambda o: ", ".join(o) if o else "")
+    assert "Content-Security-Policy" in html_out
+    assert "ws-1" in html_out and "ws-hidden" not in html_out
+    assert "Fix &lt;bug&gt;" in html_out
+    assert "verify: stale (4.25/5)" in html_out
+    assert "file:///tmp/ev.html" in html_out
+    assert "overlap: ws-2" in html_out
+    assert "old-ws" in html_out
+
+    txt = report.format_text_summary(res)
+    assert txt == "ws-1 [me/merge]: merge it?"
+
+    hf = report.append_note(tmp_path, "acme/ws-1", "deployed")
+    assert hf == tmp_path / "history" / "acme__ws-1.md"
+    assert "deployed" in hf.read_text(encoding="utf-8")
+
+
+# ---- gl_core.forge -----------------------------------------------------------
+
+
+def test_forge_helpers_mr_cache_and_gh_pr(tmp_path: Path) -> None:
+    state = tmp_path / "state"
+    state.mkdir()
+
+    assert forge.pid("acme/sub/app") == "acme%2Fsub%2Fapp"
+    assert forge.ref("github", 5) == "#5"
+    assert forge.ref("gitlab", 5) == "!5"
+    assert forge.linked_number({"number": 9}) == 9
+    assert forge.linked_number(9) == 9
+    assert forge.forge_for_host("github.com", config={}, aliases={}) == "github"
+    assert forge.forge_for_host("gitlab.com", config={}, aliases={}) == "gitlab"
+    assert forge.forge_for_host("git.corp.local", config={"forges": {"git.corp.local": "gitlab"}}, aliases={}) == "gitlab"
+    assert forge.forge_for_host("unknown.example", config={}, aliases={}) is None
+
+    assert forge.gh_check_status({"__typename": "StatusContext", "state": "SUCCESS"}) == "success"
+    assert forge.gh_check_status({"__typename": "CheckRun", "status": "IN_PROGRESS"}) == "running"
+    assert forge.gh_check_status({"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "SKIPPED"}) == "skipped"
+    assert forge.gh_conflicts({"mergeStateStatus": "DIRTY", "mergeable": "UNKNOWN"}) is True
+    assert forge.gh_conflicts({"mergeable": "MERGEABLE"}) is False
+    assert forge.approvals_needed({"_approvals_required": 1}) is True
+    assert forge.approvals_needed({}) is False
+
+    # MrCache hit, miss, prune, merge
+    fp = forge.mr_fingerprint({"updated_at": "2026-01-01", "sha": "abc", "detailed_merge_status": "mergeable"})
+    assert fp is not None
+    mr_open = {"state": "opened", "head_pipeline": {"status": "success"}, "detailed_merge_status": "mergeable"}
+    assert forge.mr_reusable(mr_open, "gitlab") is True
+    assert forge.mr_reusable({"state": "opened", "head_pipeline": {"status": "failed"}}, "github") is False
+
+    cache = forge.MrCache(state=state, config={}, full_scan=True, ttl=600, every=6)
+    cache.put("gitlab", "acme/app", 1, fp, mr_open)
+    assert cache.get("gitlab", "acme/app", 1, fp) == mr_open
+    cache.save(prune=True)
+    cache2 = forge.MrCache(state=state, config={}, full_scan=False, ttl=600, every=6)
+    assert cache2.get("gitlab", "acme/app", 1, fp) == mr_open
+    cache2.save(prune=False)
+
+    # Mocked forge gl provider for gh_pr, mr_details, release_milestone, mr_state, branch_exists
+    graphql_resp = {
+        "data": {
+            "viewer": {"login": "alice"},
+            "repository": {
+                "defaultBranchRef": {"name": "main"},
+                "pullRequest": {
+                    "number": 11, "url": "https://github.com/acme/app/pull/11", "title": "PR 11", "body": "desc",
+                    "state": "OPEN", "isDraft": False, "createdAt": "2026-01-01", "updatedAt": "2026-01-02", "mergedAt": None,
+                    "author": {"login": "alice", "avatarUrl": None},
+                    "headRefName": "feat", "headRefOid": "sha11", "isCrossRepository": False,
+                    "baseRefName": "main", "baseRef": {"target": {"oid": "base1"}, "branchProtectionRule": {"requiredApprovingReviewCount": 1}},
+                    "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN", "reviewDecision": "APPROVED",
+                    "labels": {"nodes": [{"name": "ok"}]}, "milestone": {"title": "Release-1.0.0"},
+                    "assignees": {"nodes": [{"login": "alice", "avatarUrl": None}]},
+                    "reviewRequests": {"nodes": [{"requestedReviewer": {"login": "bob"}}]},
+                    "latestOpinionatedReviews": {"nodes": [{"state": "APPROVED", "author": {"login": "bob"}}]},
+                    "myReviews": {"nodes": []},
+                    "reviewThreads": {"nodes": []},
+                    "commits": {"nodes": [{"commit": {"statusCheckRollup": {"state": "SUCCESS", "contexts": {"nodes": []}}}}]},
+                },
+            },
+        }
+    }
+    gl_fake = SimpleNamespace(
+        STATE=state,
+        CONFIG={"forges": {"git.corp.local": "gitlab"}},
+        PROJECT_HOST={},
+        ade_common=SimpleNamespace(_primary_remote_url=lambda _p: "https://git.corp.local/acme/app.git", parse_remote_url=lambda _u: ("git.corp.local", "acme/app"), SSH_HOST_ALIASES={}),
+        repo_main=lambda _p: "/tmp/main",
+        _ensure_state_dir=lambda: state.mkdir(parents=True, exist_ok=True),
+        _me=lambda: "alice",
+        pid=forge.pid,
+        lifecycle_opts=lambda _p: {},
+        lifecycle_doc=lambda _p: {"stages": [{"key": "ci", "done": "check=unit"}]},
+        gh_branch_rules=lambda _p, _b: [{"type": "pull_request", "parameters": {"required_approving_review_count": 2}}],
+        run=lambda cmd, **_kw: json.dumps(graphql_resp if "graphql" in cmd else []),
+    )
+    gl_fake.forge_for_host = lambda h: forge.forge_for_host(h, config=gl_fake.CONFIG, aliases={})
+    gl_fake.forge_host = lambda p: forge.forge_host(p, gl=gl_fake)
+    gl_fake.forge_repo = lambda p: forge.forge_repo(p, gl=gl_fake)
+    gl_fake.gh = lambda *a: forge.gh_api(*a, gl=gl_fake)
+    gl_fake.gh_required_approvals = lambda p, b: forge.gh_required_approvals(p, b, gl=gl_fake)
+    gl_fake.gh_pr = lambda p, n: forge.gh_pr(p, n, gl=gl_fake)
+
+    assert forge.forge_project("github:acme/app", gl=gl_fake) == ("github", "acme/app")
+    assert forge.forge_project("git:git.corp.local/acme/app", gl=gl_fake) == ("gitlab", "acme/app")
+    assert forge.forge_repo("acme/app", gl=gl_fake) == "git.corp.local/acme/app"
+    assert forge.gh_required_approvals("acme/app", "main", gl=gl_fake) == 2
+    assert forge.gh_required_approvals("acme/app", "main", gl=gl_fake) == 2  # cache hit
+    pr = forge.gh_pr("acme/app", 11, gl=gl_fake)
+    assert pr["detailed_merge_status"] == "mergeable" and pr["_approvals_required"] == 2
+
+    # GitLab mr_details + release_milestone + branch_exists
+    gl_fake.gl = lambda path, host="": (
+        {"state": "opened", "head_pipeline": {"status": "failed", "id": 9}, "detailed_merge_status": "merge_request_blocked"}
+        if path.endswith("/merge_requests/3")
+        else {"approved_by": [{"user": {"username": "bob"}}], "approvals_required": 1, "approvals_left": 0}
+        if path.endswith("/approvals")
+        else [{"blocking_merge_request": {"iid": 2, "state": "opened"}}]
+        if path.endswith("/blocks")
+        else {}
+    )
+    gl_fake.gl_all = lambda path, host="": (
+        [{"title": "Release-1.2.0", "due_date": "2026-06-01"}, {"title": "Release-1.3.0", "due_date": "2026-07-01"}]
+        if "milestones" in path
+        else [{"name": "unit", "stage": "test", "status": "failed", "web_url": "u", "allow_failure": False}]
+        if "jobs" in path
+        else []
+    )
+    assert forge.release_milestone("acme/app", "gitlab", gl=gl_fake)["title"] == "Release-1.3.0"  # type: ignore[index]
+    det = forge.mr_details("acme/app", 3, "gitlab", gl=gl_fake)
+    assert det["_blocked_by"] == [2] and det["_failed_jobs"][0]["name"] == "unit"
+    assert forge.branch_exists("gitlab", "acme/app", "feat", gl=gl_fake) is True
+    assert forge.mr_state("gitlab", "acme/app", 3, gl=gl_fake)["state"] == "opened"  # type: ignore[index]
+
+    # Exercise remaining forge helpers: gl_api, gl_all, gh_open_prs, cached_mr_details, gh_branch_rules, _gh_detailed_status
+    gl_fake.PROJECT_HOST.clear()
+    assert forge.forge_host("acme/app", gl=gl_fake) == "git.corp.local"
+    assert forge.host_for_gl_path("projects/acme%2Fapp/merge_requests/1", gl=gl_fake) == "git.corp.local"
+    assert forge.gl_api("projects/acme%2Fapp/merge_requests/1", gl=gl_fake) == []
+    gl_fake.gl = lambda _url, host="": [{"id": 1}]
+    assert forge.gl_all("projects/1/mrs", gl=gl_fake) == [{"id": 1}]
+    assert forge.gh_open_prs("acme/app", gl=gl_fake) == []
+    assert forge.gh_branch_rules("acme/app", "main", gl=gl_fake) == []
+    assert forge.cached_mr_details("acme/app", 1, "gitlab", {"updated_at": "2026-01-01", "sha": "x"}, cache, mr_details_fn=lambda *_: mr_open) == mr_open
+    for pr_in, expected_st in [
+        ({"state": "MERGED", "mergeStateStatus": "CLEAN", "reviewDecision": None, "isDraft": False}, None),
+        ({"state": "OPEN", "mergeStateStatus": "CLEAN", "reviewDecision": None, "isDraft": True}, "draft_status"),
+        ({"state": "OPEN", "mergeStateStatus": "BEHIND", "reviewDecision": None, "isDraft": False}, "need_rebase"),
+        ({"state": "OPEN", "mergeStateStatus": "BLOCKED", "reviewDecision": "CHANGES_REQUESTED", "isDraft": False}, "requested_changes"),
+        ({"state": "OPEN", "mergeStateStatus": "BLOCKED", "reviewDecision": "REVIEW_REQUIRED", "isDraft": False}, "not_approved"),
+        ({"state": "OPEN", "mergeStateStatus": "BLOCKED", "reviewDecision": None, "isDraft": False}, "blocked_status"),
+        ({"state": "OPEN", "mergeStateStatus": "UNKNOWN", "reviewDecision": None, "isDraft": False}, "checking"),
+    ]:
+        assert forge._gh_detailed_status(pr_in, False, "success")[0] == expected_st
+    assert forge._gh_detailed_status({"state": "OPEN", "mergeStateStatus": "CLEAN", "reviewDecision": None, "isDraft": False}, None, "success")[0] == "checking"
+    assert forge._gh_detailed_status({"state": "OPEN", "mergeStateStatus": "CLEAN", "reviewDecision": None, "isDraft": False}, True, "success")[0] == "conflict"
+    assert forge._gh_detailed_status({"state": "OPEN", "mergeStateStatus": "CLEAN", "reviewDecision": None, "isDraft": False}, False, "running")[0] == "ci_still_running"
+    assert forge._gh_detailed_status({"state": "OPEN", "mergeStateStatus": "BLOCKED", "reviewDecision": None, "isDraft": False}, False, "failed")[0] == "ci_must_pass"
+    assert time.time() > 0

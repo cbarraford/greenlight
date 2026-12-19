@@ -141,7 +141,7 @@ def measure(dash, args):
         return json.dumps(dash._encode_delta_frame(frame, state, with_trees=True))
 
     with ExitStack() as stack:
-        stack.enter_context(patch.multiple(dash, ades=lambda: ["native"], host_metrics_now=lambda: None,
+        stack.enter_context(patch.multiple(dash, host_metrics_now=lambda: None,
                                            mark_external=lambda rows: None))
         if args.native:
             import ade_basement

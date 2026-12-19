@@ -84,7 +84,6 @@ def test_launch_refuses_second_working_agent(tmp_path, capsys):
     }
     with (
         mock.patch.object(greenlight, "create_refused", return_value=None),
-        mock.patch("ade.is_native", return_value=True),
         mock.patch.object(ade_basement, "worktrees", return_value=[{"path": str(wt)}]),
         mock.patch.object(ade_basement, "panes", return_value=[working_pane]),
         mock.patch.object(ade_basement, "screen", return_value=["  ⣽ Running command..."]),
@@ -111,7 +110,6 @@ def test_launch_refuses_during_startup_grace_window(tmp_path, capsys):
     }
     with (
         mock.patch.object(greenlight, "create_refused", return_value=None),
-        mock.patch("ade.is_native", return_value=True),
         mock.patch.object(ade_basement, "worktrees", return_value=[{"path": str(wt)}]),
         mock.patch.object(ade_basement, "panes", return_value=[fresh_pane]),
         mock.patch.object(ade_basement, "screen", return_value=[]),
@@ -272,7 +270,6 @@ def test_stop_merged_agents_handles_agy_working_and_waiting():
         mock.patch.object(greenlight, "is_local", return_value=True),
         mock.patch.object(ade_basement, "tmux", side_effect=fake_tmux),
         mock.patch.object(orchestrate, "log"),
-        mock.patch("ade.is_native", return_value=True),
     ):
         stopped = orchestrate._stop_merged_agents(rows)
     assert stopped == ["ws-working-agy", "ws-waiting"]

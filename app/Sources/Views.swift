@@ -680,7 +680,7 @@ struct ChatView: View, Looked {
             }
             }
             rule
-            ChatFooterBar(c: c)
+            ChatFooterBar(c: c, telemetry: c.telemetry)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(lk.dark ? chrome : bg)  // dark: the reading surface is the window's darkest plane, so bubbles and the composer sit on it
@@ -1003,6 +1003,7 @@ struct ChatView: View, Looked {
 /// Used by both typed chat and the live voice view so the two can't drift.
 struct ChatFooterBar: View, Looked {
     @ObservedObject var c: Core
+    @ObservedObject var telemetry: TelemetryStore
     @Environment(\.colorSchemeContrast) private var contrast
     static let clearTip = "Clear the context and start a new conversation"
     static func performClear(_ c: Core) {

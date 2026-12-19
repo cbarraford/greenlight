@@ -18,18 +18,95 @@ def _read(rel: str) -> str:
     return (ROOT / rel).read_text(encoding="utf-8")
 
 
+def _skip_js_non_code(text: str, i: int) -> int | None:
+    """If a JS comment or string/template literal starts at `i`, return the index right after it."""
+    n = len(text)
+    if text.startswith("//", i):
+        nl = text.find("\n", i)
+        return n if nl == -1 else nl + 1
+    if text.startswith("/*", i):
+        end = text.find("*/", i + 2)
+        return n if end == -1 else end + 2
+    ch = text[i]
+    if ch in ('"', "'"):
+        i += 1
+        while i < n and text[i] != ch:
+            i += 2 if text[i] == "\\" else 1
+        return min(n, i + 1)
+    if ch == "`":
+        i += 1
+        tdepth = 0
+        while i < n:
+            if text[i] == "\\":
+                i += 2
+            elif text[i] == "`" and tdepth == 0:
+                return i + 1
+            elif text.startswith("${", i):
+                tdepth += 1
+                i += 2
+            elif tdepth > 0 and text[i] == "{":
+                tdepth += 1
+                i += 1
+            elif tdepth > 0 and text[i] == "}":
+                tdepth -= 1
+                i += 1
+            else:
+                i += 1
+        return n
+    return None
+
+
 def _exported_js_methods(html_path: Path, namespace: str) -> set[str]:
-    """Extract method names attached to `window.<namespace> = { ... }` in an HTML page."""
+    """Extract only top-level property names attached to `window.<namespace> = { ... }` in an HTML page."""
     text = html_path.read_text(encoding="utf-8")
-    m = re.search(rf"window\.{namespace}\s*=\s*\{{(.*?)\n\}};", text, re.S)
-    if not m:
-        m = re.search(rf"window\.{namespace}\s*=\s*\{{(.*?)\}};", text, re.S)
+    m = re.search(rf"\bwindow\.{re.escape(namespace)}\s*=\s*\{{", text)
     assert m, f"Could not find window.{namespace} export object in {html_path.name}"
-    body = m.group(1)
-    # Match object keys (`foo:`, `foo(`, or shorthand property `foo,` / `foo\n`)
-    methods = set(re.findall(r"(?:^|[,{\s])([A-Za-z_$][\w$]*)\s*(?::|\(|,|$)", body, re.M))
+    i, n = m.end(), len(text)
+    depth, expect_key = 1, True
+    methods: set[str] = set()
+    ident_re = re.compile(r"[A-Za-z_$][\w$]*")
+    while i < n and depth > 0:
+        ch = text[i]
+        if ch.isspace():
+            i += 1
+            continue
+        skipped = _skip_js_non_code(text, i)
+        if skipped is not None:
+            i = skipped
+            continue
+        if ch in "{([":
+            depth += 1
+            i += 1
+            continue
+        if ch in "})]":
+            depth -= 1
+            i += 1
+            continue
+        if depth == 1:
+            if ch == ",":
+                expect_key = True
+                i += 1
+                continue
+            if expect_key:
+                km = ident_re.match(text, i)
+                if km:
+                    name = km.group(0)
+                    i = km.end()
+                    j = i
+                    while j < n and text[j].isspace():
+                        j += 1
+                    if name in ("get", "set", "async") and j < n:
+                        km2 = ident_re.match(text, j)
+                        if km2:
+                            name = km2.group(0)
+                            i = km2.end()
+                    methods.add(name)
+                    expect_key = False
+                    continue
+        i += 1
+    assert depth == 0, f"Unbalanced braces in window.{namespace} of {html_path.name}"
     # Also catch `window.<ns>.<name> =` direct assignments
-    methods.update(re.findall(rf"\b(?:window\.)?{namespace}\.([A-Za-z_$][\w$]*)\s*=", text))
+    methods.update(re.findall(rf"\b(?:window\.)?{re.escape(namespace)}\.([A-Za-z_$][\w$]*)\s*=", text))
     return methods
 
 
@@ -66,6 +143,9 @@ def test_swift_to_js_bridge_exports_exist():
     assert {"logextras", "logshared", "asked", "answered"} <= _swift_bridge_calls(swift, "mc")
     assert {"bootstrap", "isRestored", "ws", "showPane"} <= _swift_bridge_calls(swift, "term")
     assert {"wait", "hold", "chart", "html"} <= _swift_bridge_calls(swift, "stage")
+    # Parser extracts only real top-level exports, never nested JS keywords or prose inside method bodies
+    for ns, exported in bridges.items():
+        assert not (exported & {"if", "return", "const", "let", "for", "while", "true", "false"}), (ns, exported)
 
 
 def _posted_js_commands(html_path: Path) -> set[str]:
@@ -275,12 +355,21 @@ def test_model_selector_swift_contracts():
 
 
 def test_approval_ttl_parity_between_chat_py_and_core_swift():
-    chat_src = _read("scripts/chat.py")
+    import chat
+    from chat_core import approvals
+
+    approvals_src = _read("scripts/chat_core/approvals.py")
     core_src = _read("app/Sources/Core.swift")
-    m_py = re.search(r"^APPROVAL_TTL\s*=\s*(\d+)", chat_src, re.M)
+    m_py = re.search(r"^APPROVAL_TTL\s*=\s*(\d+)", approvals_src, re.M)
     m_sw = re.search(r"static let approvalTTL:\s*TimeInterval\s*=\s*(\d+)", core_src)
     assert m_py and m_sw
     assert int(m_py.group(1)) == int(m_sw.group(1))
+    assert chat.APPROVAL_TTL == approvals.APPROVAL_TTL == int(m_sw.group(1))
+
+
+def test_wk_navigation_delegate_did_fail_signature():
+    bridge = _read("app/Sources/DashboardBridge.swift")
+    assert re.search(r"func webView\([^)]*,\s*didFail\s+[^:]+:\s*WKNavigation!,\s*withError", bridge)
 
 
 def test_session_id_and_resume_contracts_across_python_swift_and_js():
@@ -344,7 +433,7 @@ def test_ws_state_activity_cap_used_consistently():
 
     assert isinstance(ws_state.CAPS.get("activity"), int) and ws_state.CAPS["activity"] >= 40
     assert ws_state.CAPS["activity"] >= 500
-    dash_src = _read("scripts/dash.py")
+    dash_src = _read("scripts/dash_rpc/snapshot.py") + _read("scripts/dash_rpc/admin.py")
     assert 'ws_state.CAPS["activity"]' in dash_src
     html = _read("app/dashboard.html")
     m = re.search(r"const FS_KEPT\s*=\s*(\d+);", html)
@@ -356,7 +445,7 @@ def test_ws_state_activity_cap_used_consistently():
 # (bughunt's review-safe set, session_reaper.TRANSCRIPTS, llmInvocation's three, ...) are not here.
 _HARNESS_LIST_SITES = [  # (file, regex whose group 1 holds the list, names it may leave out)
     ("scripts/harness.py", r"TEXT_CONTROLS: [^=]+ = \{(.*?)\n\}", ()),  # argv's toolless permissions
-    ("scripts/dash.py", r"agent_label = \{(.*?)\}", ()),
+    ("scripts/dash_rpc/turn.py", r"agent_label = \{(.*?)\}", ()),
     ("scripts/ade_basement.py", r"osc_app in \((.*?)\)", ()),
     ("scripts/harness.py", r"for h, n in \((.*?)\):\n\s+if installed", ()),  # models(): every installed harness
     ("scripts/chat.py", r'"Agents:.*?\((.*?)\) each run', ()),

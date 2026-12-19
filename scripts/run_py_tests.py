@@ -40,12 +40,9 @@ os.environ.setdefault("GREENLIGHT_USAGE", "off")  # usage.py: tests never call t
 ROOT = Path(__file__).resolve().parent.parent
 
 
-UI_SUITES = (
-    "test_uitest.py",
-    "test_uitest_l1.py",
-    "test_uitest_palette.py",
-    "test_uitest_relaunch.py",
-)  # they build and launch the app (macOS); make test-ui and CI's macOS job run them
+def is_ui_suite(name: str) -> bool:
+    """True for app-launching macOS UI test suites (`test_uitest*.py` except unit tests)."""
+    return name.startswith("test_uitest") and name != "test_uitest_unit.py"
 
 def _is_main_guard(node):
     return isinstance(node, ast.If) and "__main__" in ast.unparse(node.test)
@@ -526,7 +523,7 @@ def _collect_suites(tests_dir, include_ui):
     pytests: list[Path] = []
     bad: list[tuple[Path, str]] = []
     for path in sorted(Path(tests_dir).glob("test_*.py")):
-        if path.name in UI_SUITES and not include_ui:
+        if is_ui_suite(path.name) and not include_ui:
             continue
         try:
             kind = classify_test_file(path)

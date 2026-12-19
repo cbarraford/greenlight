@@ -18,7 +18,7 @@ final class AppSettings: ObservableObject {
 
     static let defaultRoundTimes = ["08:30", "12:30", "16:30", "00:30"]
     static let defaultBannerBudget = 3
-    static let defaultAlwaysInterrupt = ["ci-outage", "forge-outage", "automation-failed"]
+    static let defaultAlwaysInterrupt = TelemetryGen.defaultAlwaysInterrupt
 
     /// Typed UserDefaults keys for model/effort/fallback slots (avoids stringly-typed duplication across the 4 selectors).
     enum ModelPrefKey {

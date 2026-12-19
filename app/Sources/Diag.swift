@@ -61,7 +61,17 @@ enum Diag {
                                 "pid": Int(getpid()), "kind": kind]
         var dropped = 0
         for (k, x) in f {
-            if let s = x as? String { if s.range(of: #"^[A-Za-z0-9_.:+-]{1,64}$"#, options: .regularExpression) != nil { e[k] = s } else { dropped += 1 } }
+            if let s = x as? String {
+                if k.hasSuffix("_h") {
+                    if TelemetryGen.isValidHash(s) { e[k] = s } else { dropped += 1 }
+                } else if k == "step" {
+                    if TelemetryGen.steps.contains(s) { e[k] = s } else { dropped += 1 }
+                } else if TelemetryGen.diagKeys.contains(k) && TelemetryGen.isValidToken(s) {
+                    e[k] = s
+                } else {
+                    dropped += 1
+                }
+            }
             else if let n = x as? NSNumber { if n.doubleValue.isFinite { e[k] = n } else { dropped += 1 } }
             else if !(x is NSNull) { dropped += 1 }
         }
@@ -79,26 +89,26 @@ enum Diag {
             if n > 0 { writer.size += n }
         }
     }
-    /// stderr's class (diag.py's names where they match), never its text.
+    /// stderr's class (diag.py's names via contracts/telemetry.json), never its text.
     static func classify(_ s: String) -> String {
-        for (re, c) in [("Traceback", "traceback"),  // first: a script's own crash (PermissionError: …Permission denied) isn't ssh's auth
-                        ("Permission denied|publickey|Host key verification", "auth"), ("timed out|Timeout", "timeout"),
-                        ("Could not resolve|Connection refused|No route to host|Network is unreachable|Connection reset|closed by remote", "network"),
-                        ("command not found|No such file", "not_found"), ("rate limit|429", "rate_limit")]
+        if s.isEmpty { return "none" }
+        // First: a script's own crash (PermissionError: …Permission denied) isn't ssh's auth
+        if s.range(of: "Traceback", options: [.regularExpression, .caseInsensitive]) != nil { return "traceback" }
+        for (c, re) in TelemetryGen.errorClasses
         where s.range(of: re, options: [.regularExpression, .caseInsensitive]) != nil { return c }
-        return s.isEmpty ? "none" : "other"
+        return "other"
     }
     /// "dash.task" for "…/scripts/dash.py task …": allowlisted Greenlight scripts only, never dropped user filenames.
-    /// `dash.py tree <op> …` is "dash.tree.<op>" for the ops the app sends (Models' sidebarOps/pageTreeOps), so the tree tail
+    /// `dash.py tree <op> …` is "dash.tree.<op>" for the ops the app sends (TelemetryGen.treeOps), so the tree tail
     /// can be told apart; any other word after `tree` stays out.
     static func verb(_ remote: String) -> String {
-        guard let r = remote.range(of: #"scripts/(dash|chat|greenlight|auto|autonomy|decide|decisions|dwim|diag|orchestrate|adopt|cleanup|lifestage|blocking|audit)\.py( [a-z][\w-]{0,20})?"#, options: .regularExpression) else { return "shell" }
+        guard let r = remote.range(of: TelemetryGen.scriptVerbPattern, options: .regularExpression) else { return "shell" }
         let v = remote[r].dropFirst(8).replacingOccurrences(of: ".py", with: "").replacingOccurrences(of: " ", with: ".")
         guard v == "dash.tree", let o = remote[r.upperBound...].range(of: #"^ [a-z][a-z-]{0,20}(?=\s|$)"#, options: .regularExpression),
               treeOps.contains(String(remote[o].dropFirst())) else { return v }
         return v + "." + remote[o].dropFirst()
     }
-    static let treeOps = Set(sidebarOps + pageTreeOps)
+    static let treeOps = TelemetryGen.treeOps
     /// A launch marker a clean quit removes: still there at the next launch means the app crashed or was killed.
     static let marker = uitest
         ? ((greenlightHome as NSString).expandingTildeInPath + "/diag/running-\(ProcessInfo.processInfo.processIdentifier)")

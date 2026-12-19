@@ -16,7 +16,7 @@ Every command streams JSON lines (events, see Norm) for the Greenlight app:
                                      # itself first (--always: and keeps its Always-allow rules), a rule one rides on --allowedTools
   chat.py allow [list] | allow rm <rule>      # the Always-allow rules every window's Chief runs with (chief_perms)
 """
-import contextlib, fcntl, glob, hashlib, io, json, math, os, re, shlex, signal, subprocess, sys, threading, time, uuid
+import contextlib, glob, hashlib, io, json, os, re, shlex, signal, subprocess, sys, threading, time, uuid
 from dataclasses import dataclass
 from typing import Any
 
@@ -29,31 +29,37 @@ import harness  # noqa: E402
 import subscriptions  # noqa: E402
 import tasks  # noqa: E402
 import auto  # noqa: E402
+from chat_core import approvals as _cc_approvals  # noqa: E402
+from chat_core import context as _cc_context  # noqa: E402
+from chat_core import runner as _cc_runner  # noqa: E402
+from chat_core import scope as _cc_scope  # noqa: E402
+from chat_core import store as _cc_store  # noqa: E402
+from chat_core.approvals import APPROVAL_TTL, RUN_OUT_MAX, RUN_TIMEOUT  # noqa: E402
+from chat_core.runner import IMAGE_REJECTION as IMAGE_REJECTION  # noqa: E402
+from chat_core.scope import (  # noqa: E402
+    ACTIVE_TURN,
+    APPROVALS,
+    GENERATION as GENERATION,
+    LEGACY_SCOPE,
+    QUESTION_DELIVERY,
+    QUESTION_STALE_REASON,
+    RESETTING,
+    SEEN,
+    WINDOW_SCOPE,
+    ChatRuntime as ChatRuntime,
+    ChatScope as ChatScope,
+)
 
 DIR = os.path.expanduser(os.environ.get("CHAT_DIR") or os.path.join(os.environ.get("GREENLIGHT_HOME") or "~/.greenlight", "chat"))  # CHAT_DIR: tests use a scratch session
 CHAT = os.path.basename(DIR.rstrip("/")) if os.environ.get("CHAT_DIR") else None  # a second L1 window's Chief (CHAT_DIR=chat-<n>): its questions are its own in the decision record
 
 
-WINDOW_SCOPE = "_window"
-LEGACY_SCOPE = re.compile(r"_scope-[0-9a-f]{12}")  # before #168: a hash of the scope; Clear still sweeps those files
-
-
 def scope_suffix():
-    """A scoped window's session, pending question and decision identity: one per window (CHAT_DIR), kept apart from the
-    every-project conversation (no GREENLIGHT_ONLY) but never keyed on the scope's contents. The window's paths and repos
-    both follow its worktrees, so a hash of them started a new conversation whenever a workspace was created or removed
-    (#168). The scope still filters the BOARD (dash.board) and keys seen.json's scope."""
-    return WINDOW_SCOPE if os.environ.get("GREENLIGHT_ONLY") else ""
+    return _cc_scope.scope_suffix()
 
 
 def asked_path():
     return os.path.join(DIR, "asked" + scope_suffix())
-
-
-APPROVALS = "approvals"  # + scope_suffix() + .json: the calls the last turn was denied, by id, for `send --approve`
-APPROVAL_TTL = 3600  # an approval the user doesn't give within the hour is gone: ask again
-RUN_TIMEOUT = 120  # an approved command Greenlight runs for Chief (send --approve)
-RUN_OUT_MAX = 20000  # chars of its output that ride into Chief's turn: the head and the tail
 
 
 def approvals_path():
@@ -61,138 +67,51 @@ def approvals_path():
 
 
 def _valid_record(rec):
-    """A stored approval: exec (the exact command Greenlight runs, and the Always-allow rules it offered) or rule."""
-    if not isinstance(rec, dict):
-        return False
-    if rec.get("kind") == "exec":
-        cmd, always = rec.get("command"), rec.get("always", [])
-        return (isinstance(cmd, str) and bool(cmd.strip()) and len(cmd) <= chief_perms.EXEC_MAX
-                and not chief_perms.CTRL_BIDI_RE.search(cmd.replace("\n", "").replace("\t", ""))
-                and isinstance(always, list) and all(isinstance(r, str) and r.startswith("Bash(") and chief_perms.valid_rule(r) for r in always))
-    return rec.get("kind", "rule") == "rule" and chief_perms.valid_rule(rec.get("rule"))
+    return _cc_approvals.valid_record(
+        rec,
+        exec_max=chief_perms.EXEC_MAX,
+        ctrl_bidi_re=chief_perms.CTRL_BIDI_RE,
+        valid_rule_fn=chief_perms.valid_rule,
+    )
 
 
 def _ensure_chat_dir():
-    os.makedirs(DIR, mode=0o700, exist_ok=True)
-    with contextlib.suppress(OSError):
-        os.chmod(DIR, 0o700)
+    _cc_scope.ensure_chat_dir(DIR)
 
 
 def _write_private(path, text):
-    """Atomically write sensitive local chat state with mode 0600."""
-    _ensure_chat_dir()
-    tmp = f"{path}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        with os.fdopen(os.open(tmp, flags, 0o600), "w") as fh:
-            fh.write(text)
-        with contextlib.suppress(OSError):
-            os.chmod(tmp, 0o600)
-        os.replace(tmp, path)
-    finally:
-        with contextlib.suppress(OSError):
-            os.remove(tmp)
+    """Atomically write sensitive local chat state with mode 0600 via `_gl.state_io.write_private_atomic`."""
+    _cc_store.write_private(DIR, path, text)
 
 
 def _format_merged_what(prefix, details, limit=600):
-    """Render one or more unique call details under a shared prefix, marking omitted calls when capped."""
-    if not prefix:
-        return details[0]
-    head = f"{prefix} ("
-    shown: list[str] = []
-    for i, d in enumerate(details):
-        rest = len(details) - i
-        cand = head + "; ".join([*shown, d]) + ")"
-        if len(cand) <= limit:
-            shown.append(d)
-            continue
-        suffix = f"; … (+{rest} more))" if shown else f"… (+{rest} more))"
-        if not shown:
-            room = max(0, limit - len(head) - len(f"… (+{rest} more))"))
-            return head + d[:room] + f"… (+{rest} more))"
-        return head + "; ".join(shown) + suffix
-    return head + "; ".join(shown) + ")"
+    return _cc_approvals.format_merged_what(prefix, details, limit=limit)
 
 
 def _write_approvals(store):
-    tmp = f"{approvals_path()}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        with os.fdopen(os.open(tmp, flags, 0o600), "w") as fh:
-            json.dump(store, fh)
-        os.replace(tmp, approvals_path())
-    except BaseException:
-        with contextlib.suppress(OSError):
-            os.remove(tmp)
-        raise
+    _cc_store.write_json_private(DIR, approvals_path(), store)
 
 
 def _approval_entry(tool, item, now, by_key, store, items):
-    """Add one denial_item to the store and the event's items, merging repeats (an exec by command, a rule by rule)."""
-    kind = item["kind"]
-    key = f"{kind}:{tool}:{item['what']}" if kind == "blocked" else f"{kind}:{item.get('command') or item.get('rule')}"
-    if key in by_key:
-        if kind == "rule":
-            it, pfx, details, seen = by_key[key]
-            if item["what"] not in seen:
-                seen.add(item["what"])
-                details.append(item["what"])
-                it["what"] = _format_merged_what(pfx, details)
-        return
-    aid = uuid.uuid4().hex[:12]
-    out = {"id": aid, "tool": tool or "tool", "kind": kind, "what": item["what"]}
-    if kind == "exec":
-        store[aid] = {"kind": "exec", "command": item["command"], "always": item["always"], "at": now}
-        out["always"] = item["always"]
-    elif kind == "rule":
-        store[aid] = {"kind": "rule", "rule": item["rule"], "at": now}
-        out["what"] = _format_merged_what(item["prefix"], [item["what"]])
-    by_key[key] = (out, item.get("prefix", ""), [item["what"]], {item["what"]})
-    items.append(out)
+    _cc_approvals.approval_entry(tool, item, now, by_key, store, items)
 
 
 def _approval_scope():
-    """Window membership, independent of serialization and ordering."""
-    scope = chief_perms.window_only()
-    if scope is None:
-        return ""
-    return hashlib.sha256(json.dumps([sorted(scope["paths"]), sorted(scope["repos"])]).encode()).hexdigest()
+    return _cc_approvals.approval_scope(chief_perms.window_only())
 
 
 def save_denials_unlocked(denials, engine="claude", subscription="default"):
-    """Persist permission_denials (caller holds scope_lock) and return `approval` items; [] if write fails.
-    Every denied call gets an item: exec (Run once: Greenlight runs it), rule, or blocked (shown, never approvable)."""
-    store: dict[str, dict] = {}
-    items: list[dict] = []
-    by_key: dict[str, tuple] = {}
-    now = time.time()
-    good = [d for d in denials if isinstance(d, dict)] if isinstance(denials, list) else []
-    dirs = chief_perms.profile()["permissions"]["additionalDirectories"] if good else []
-    for d in good:
-        tool = str(d.get("tool_name") or "")
-        item = chief_perms.denial_item(tool, d.get("tool_input"), dirs)
-        if engine != "claude":
-            if item["kind"] == "exec":
-                item["always"] = []
-                tool = f"{engine} command (once only, no persistent grant)"
-            else:
-                item["kind"] = "blocked"
-                tool = f"{engine} {tool} (grant unsupported)"
-        _approval_entry(tool, item, now, by_key, store, items)
-    scope = _approval_scope() if store else ""
-    for rec in store.values():
-        rec.update(engine=engine, scope=scope, subscription=subscription)
-    try:
-        _write_approvals(store)
-    except OSError:
-        with contextlib.suppress(OSError):
-            os.remove(approvals_path())
-        return []
-    if items:
-        kinds = [i["kind"] for i in items]
-        diag.event("chat_approval", n=len(items), exec=kinds.count("exec"), rule=kinds.count("rule"),
-                   blocked=kinds.count("blocked"), always=sum(1 for i in items if i.get("always")))
-    return items
+    return _cc_approvals.save_denials_unlocked(
+        denials,
+        engine=engine,
+        subscription=subscription,
+        approvals_file=approvals_path(),
+        write_approvals_fn=_write_approvals,
+        profile_dirs_fn=lambda: chief_perms.profile()["permissions"]["additionalDirectories"],
+        denial_item_fn=chief_perms.denial_item,
+        scope_fn=_approval_scope,
+        diag_event_fn=diag.event,
+    )
 
 
 def save_denials(denials, engine="claude"):
@@ -201,45 +120,20 @@ def save_denials(denials, engine="claude"):
 
 
 def _load_approvals():
-    try:
-        fd = os.open(approvals_path(), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-        with os.fdopen(fd, "r") as fh:
-            store = json.load(fh)
-    except (OSError, ValueError):
-        return None
-    return store if isinstance(store, dict) else None
+    return _cc_approvals.load_approvals(approvals_path())
 
 
 def take_approvals_unlocked(ids, rules_ok=True, engine="claude"):
-    """Validate and consume all requested approval ids atomically (caller holds scope_lock): their records, or [] when
-    any is missing, expired or (rules_ok False: the turn isn't Claude's) a rule. Nothing is consumed on []."""
-    req = list(dict.fromkeys(aid.strip() for aid in ids if isinstance(aid, str) and aid.strip()))
-    store = _load_approvals() if req else None
-    if store is None:
-        return []
-    now, recs, scope = time.time(), [], _approval_scope()
-    for aid in req:
-        rec = store.get(aid)
-        if not _valid_record(rec) or (rec.get("kind", "rule") == "rule" and not rules_ok):
-            return []
-        try:
-            at = float(rec.get("at") or 0)
-        except (TypeError, ValueError):
-            return []
-        if not math.isfinite(at) or now - at >= APPROVAL_TTL or at > now + 300:
-            return []
-        if rec.get("engine", "claude") != engine or rec.get("scope", "") != scope:
-            return []
-        if engine != "claude" and rec.get("always"):
-            return []
-        recs.append(dict(rec, kind=rec.get("kind", "rule")))
-    for aid in req:
-        store.pop(aid, None)
-    try:
-        _write_approvals(store)
-    except OSError:
-        return []
-    return recs
+    return _cc_approvals.take_approvals_unlocked(
+        ids,
+        rules_ok=rules_ok,
+        engine=engine,
+        load_fn=_load_approvals,
+        write_fn=_write_approvals,
+        valid_record_fn=_valid_record,
+        scope_fn=_approval_scope,
+        ttl=APPROVAL_TTL,
+    )
 
 
 def take_approvals(ids, rules_ok=True):
@@ -436,17 +330,8 @@ def focus(board, query, hits=(), *, allow=None):
     return "\n".join(shown + tail)
 
 
-SEEN = "seen.json"  # what the session in use has been sent: {"key": "<engine>:<sid>", "board", "lines", "context"}
-
-
 def seen_load(key):
-    """The seen record for this session; another session's (an engine switch, a new or lost session) counts as nothing seen."""
-    try:
-        with open(os.path.join(DIR, SEEN)) as fh:
-            s = json.load(fh)
-    except (OSError, ValueError):
-        s = {}
-    return s if isinstance(s, dict) and s.get("key") == key and isinstance(s.get("lines"), dict) else {"key": key, "board": None, "lines": {}, "context": {}}
+    return _cc_store.seen_load(DIR, key)
 
 
 def seen_save(s):
@@ -461,8 +346,7 @@ def seen_save(s):
 def seen_forget(force=False):
     with scope_lock():
         if force or scope_current_unlocked():
-            with contextlib.suppress(OSError):
-                os.remove(os.path.join(DIR, SEEN))
+            _cc_store.seen_forget(DIR)
 
 
 def window_allow(board):
@@ -655,112 +539,35 @@ def context_note(query, board="", seen=None, allow=None, *, task_cap=None, now=N
 
 
 def _format_scan_time(scanned):
-    """Format the last full scan's unix timestamp in local time (HH:MM today, YYYY-MM-DD HH:MM on another day), or ''."""
-    if not isinstance(scanned, (int, float)) or isinstance(scanned, bool) or scanned <= 0:
-        return ""
-    try:
-        when = time.localtime(scanned)
-    except (OSError, OverflowError, ValueError):
-        return ""
-    fmt = "%H:%M" if when[:3] == time.localtime()[:3] else "%Y-%m-%d %H:%M"
-    return time.strftime(fmt, when)
+    return _cc_context.format_scan_time(scanned)
 
 
 def _board_header(seen, digest, scanned, scope, is_initial, observed=None):
-    """Header for BOARD (initial full board or delta lines), stamped with the last full scan's finish time."""
-    scan_when = _format_scan_time(scanned)
-    when = f", {scan_when}" if scan_when else ""
-    sample = f"; local worktrees sampled at {time.strftime('%H:%M:%S', time.localtime(observed))}" if observed is not None else ""
-    if is_initial:
-        return f"BOARD (greenlight's latest scan{when}{sample}{scope}):"
-    same_scan = scanned == seen.get("scanned")
-    if seen.get("board") == digest and (same_scan or not scan_when):
-        return f"BOARD (more lines from the same scan, for this message{sample}):"
-    if not same_scan and scan_when:
-        kind = "more lines" if seen.get("board") == digest else "updates"
-        return f"BOARD ({kind} from latest scan{when}{sample}):"
-    return f"BOARD (updated lines; last full scan{when}{sample}):" if scan_when else f"BOARD (updated lines{sample}):"
+    return _cc_context.board_header(seen, digest, scanned, scope, is_initial, observed=observed)
 
 
 def _head_notice(allow, seen):
-    """Report up to ten changed heads. Keep the rest pending for the next message."""
-    previous = seen.get("heads") or {}
-    heads = {name: identity[3] for name, identity in (allow or {}).items()
-             if isinstance(identity, tuple) and len(identity) > 3 and identity[3]}
-    changed = [name for name, sha in heads.items() if previous.get(name) not in (None, sha)]
-    seen["heads"] = heads | {name: previous[name] for name in changed[10:]}
-    if not changed:
-        return ""
-    return ("BOARD head update: " + ", ".join(changed[:10])
-            + ". Earlier head-specific approvals and card facts may be stale; verify this commit again.\n\n")
+    return _cc_context.head_notice(allow, seen)
 
 
 def _board_prefix(line):
-    match = _BOARD_ROW.match(line)
-    return match[1] if match else line
+    return _cc_context.board_prefix(line)
 
 
 def _by_workspace(lines):
-    """Match updates by the identity before the first status delimiter. Names alone can collide."""
-    grouped: dict[str, list[str]] = {}
-    for line in lines:
-        grouped.setdefault(_board_prefix(line), []).append(line)
-    return grouped
+    return _cc_context.by_workspace(lines)
 
 
 def _reconcile_board_lines(previous, current, focused, shown):
-    """Explain changed and removed rows the session saw, even when they are outside the new focus."""
     import ws_state
-
-    missing = [line for line in previous if line not in current]
-    if not missing:
-        return ""
-    old, new = _by_workspace(missing), _by_workspace(current)
-    changed = [(lines[0], new[key][0]) for key, lines in old.items()
-               if len(lines) == len(new.get(key, [])) == 1][:20]
-    note = ""
-    for before, after in changed:
-        del previous[before]
-        if after not in shown:
-            note += f"BOARD update: {after}\n\n"
-        previous[after] = ws_state.digest(after)
-    removed = [line for line in missing if _board_prefix(line) not in new]
-    if len(removed) > 20:
-        previous.clear()
-        return note + f"BOARD reset (current workspaces in this window):\n{focused or '(no workspaces)'}\n\n"
-    if removed:
-        note += "BOARD update (no longer on this board): " + ", ".join(removed) + "\n\n"
-        for line in removed:
-            del previous[line]
-    return note
+    return _cc_context.reconcile_board_lines(previous, current, focused, shown, digest_fn=ws_state.digest)
 
 
 def _board_changes(full, focused, allow, scope, seen):
     import ws_state
-
-    lines = full.splitlines()
-    finished = next((int(m[1]) for line in lines if (m := re.fullmatch(r"\((\d+) more finished\)", line))), 0)
-    digest = ws_state.digest(full)
-    scanned = getattr(allow, "scanned", None)
-    initial = seen["board"] is None
-    previous = seen["lines"]
-    shown = [line for line in focused.splitlines() if board_name(line)]
-    body = focused if initial else "\n".join(line for line in shown if previous.get(line) != ws_state.digest(line))
-    note = _head_notice(allow, seen)
-    if body:
-        observed = getattr(allow, "observed", None)
-        note += f"{_board_header(seen, digest, scanned, scope, initial, observed)}\n{body}\n\n"
-        seen["scanned"] = scanned
-    if not initial and seen.get("finished", 0) != finished:
-        note += f"BOARD update: {finished} more finished\n\n"
-    if previous or not initial:
-        current = {line for line in lines if _BOARD_ROW.match(line)}
-        note += _reconcile_board_lines(previous, current, focused, shown)
-        if focused and not current and not initial and seen["board"] != digest:
-            note += f"BOARD update: {focused}\n\n"
-    previous.update((line, ws_state.digest(line)) for line in shown)
-    seen.update(board=digest, finished=finished)
-    return note
+    return _cc_context.board_changes(
+        full, focused, allow, scope, seen, digest_fn=ws_state.digest, board_name_fn=board_name,
+    )
 
 
 def board_note(query="", key="", seen=None, snapshot=None):
@@ -896,15 +703,10 @@ CARRY_ON = "not typed by the user: after your [console"  # the app's carry-on tu
 
 
 def turn_diag_kind(text, compact=False, approve_ids=()):
-    """chat_turn's turn_kind token, from what started the turn: typed by the user, an approval they gave (send --approve),
-    the app's idle check-in, watch or carry-on, or a Compact. Never the text itself."""
-    if compact:
-        return "compact"
-    if approve_ids:
-        return "approval"
-    head = (text or "").lstrip()[:200]  # decisions.turn_kind's match; _turn_owned calls that itself, once, for the reply's kind
-    asks = next((k for marker, k in decisions.TURNS.items() if marker in head), None)
-    return asks or ("carry-on" if CARRY_ON in (text or "") else "typed")
+    return _cc_context.turn_diag_kind(
+        text, compact=compact, approve_ids=approve_ids,
+        turn_markers=decisions.TURNS, carry_on_marker=CARRY_ON,
+    )
 
 
 def _since(key, end=None):
@@ -930,31 +732,16 @@ def emit(**e):
 
 
 def tokens(norm):
-    """A turn's diag fields from its Norm: in/out tokens, and cost in cents (clean() keeps 3 decimals, so USD would lose it)."""
-    if norm is None:
-        return {}
-    num = lambda x: x if isinstance(x, (int, float)) and not isinstance(x, bool) else 0  # noqa: E731
-    out = num(norm.tout) or num(norm.out) + num(norm.msg_out)
-    return {"in_tokens": num(norm.tin) or None, "out_tokens": out or None, "cost_cents": num(norm.cost) * 100 or None}
-
+    return _cc_context.tokens_from_norm(norm)
 
 
 def session_path(engine, subscription=None):
-    base = "session" if engine == "claude" else f"session_{engine}"
-    if sub := TURN.get("subscription") if subscription is None else ("" if subscription == "default" else subscription):
-        # Keep legacy files, owner markers and window suffixes distinct even on case-insensitive disks.
-        base = f"session_{engine}.{sub.encode().hex()}"
-    return os.path.join(DIR, base + scope_suffix())
+    return ChatScope(DIR).session_path(engine, subscription, active_sub=TURN.get("subscription"))
 
 
 def session_owner(engine):
-    """Subscription that last completed a turn for this provider and window."""
-    try:
-        with open(os.path.join(DIR, f"session_owner_{engine}" + scope_suffix())) as fh:
-            sub = fh.read().strip()
-    except FileNotFoundError:
-        return None
-    return sub if sub in {entry["id"] for entry in subscriptions.for_harness(engine)} else None
+    valid_ids = {entry["id"] for entry in subscriptions.for_harness(engine)}
+    return _cc_store.session_owner(DIR, engine, scope_suffix(), valid_ids=valid_ids)
 
 
 def adopt_legacy_login_session_unlocked():
@@ -1001,83 +788,42 @@ SCOPE_EXPECTED = None
 SCOPE_SNAPSHOT = None
 SCOPE_DIR = None
 SCOPE_TURN_TOKEN = None
-GENERATION = "conversation.gen"
-ACTIVE_TURN = "turn.active"
-RESETTING = "conversation.reset"
-QUESTION_DELIVERY = "question.delivery"
-QUESTION_STALE_REASON = "question.stale_reason"
 
 
 def generation_unlocked():
-    path = os.path.join(DIR, GENERATION)
-    try:
-        with open(path) as fh:
-            return fh.read()
-    except OSError:
-        value = hashlib.sha1(os.urandom(32)).hexdigest()
-        _write_private(path, value)
-        return value
+    return _cc_scope.generation_unlocked(DIR, write_private_fn=_write_private)
 
 
 def rotate_generation_unlocked():
-    value = hashlib.sha1(os.urandom(32)).hexdigest()
-    _write_private(os.path.join(DIR, GENERATION), value)
-    return value
+    return _cc_scope.rotate_generation_unlocked(DIR, write_private_fn=_write_private)
 
 
 def cancel_running_unlocked():
-    rec = pid_record()
-    if pid_matches(rec, group=True):
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(rec["pid"], signal.SIGTERM)
-    with contextlib.suppress(OSError):
-        os.remove(PIDFILE)
-    with contextlib.suppress(OSError):
-        os.remove(BGFILE)
+    _cc_scope.cancel_running_unlocked(PIDFILE, BGFILE, process_start_fn=auto.process_start)
 
 
 def pid_record():
-    try:
-        with open(PIDFILE) as fh:
-            raw = json.load(fh)
-        if isinstance(raw, int):  # old marker: readable for cleanup, never trusted for signaling
-            return {"pid": raw, "birth": None}
-        return {"pid": int(raw["pid"]), "birth": raw["birth"]}
-    except (OSError, ValueError, KeyError, TypeError):
-        return None
+    return _cc_scope.pid_record(PIDFILE)
 
 
 def pid_matches(rec, group=False):
-    if not rec or not rec.get("birth") or auto.process_start(rec["pid"]) != rec["birth"]:
-        return False
-    try:
-        return not group or os.getpgid(rec["pid"]) == rec["pid"]
-    except ProcessLookupError:
-        return False
+    return _cc_scope.pid_matches(rec, process_start_fn=auto.process_start, group=group)
 
 
 @contextlib.contextmanager
 def scope_lock():
-    _ensure_chat_dir()
-    with open(os.path.join(DIR, "conversation.lock"), "w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with _cc_scope.scope_lock(DIR):
         yield
 
 
 def scope_current_unlocked():
-    if os.path.exists(os.path.join(DIR, RESETTING)):
-        return False
-    if SCOPE_TURN_TOKEN and SCOPE_DIR == DIR:
-        try:
-            with open(os.path.join(DIR, ACTIVE_TURN)) as af:
-                active = json.load(af)
-            if active.get("id") != SCOPE_TURN_TOKEN or active.get("cancelled"):
-                return False
-        except (OSError, ValueError):
-            return False
-    if SCOPE_EXPECTED is None or SCOPE_DIR != DIR:
-        return True
-    return generation_unlocked() == SCOPE_EXPECTED[0]
+    return _cc_scope.scope_current_unlocked(
+        DIR,
+        scope_dir=SCOPE_DIR,
+        scope_turn_token=SCOPE_TURN_TOKEN,
+        scope_expected=SCOPE_EXPECTED,
+        generation_fn=generation_unlocked,
+    )
 
 
 def check_session_scope(engine, snapshot=None, board=True):
@@ -1601,14 +1347,10 @@ def _spawn_run_proc(cmd, env=None):
 
 
 def _mask_attachment_events(raw, hiding, needles, private):
-    for e in raw:  # before track(): the status it repeats a step's title in is the hidden one
-        if hiding and e["e"] == "step" and attach.mentions(DIR, e):
-            private.add(e["id"])
-        elif hiding and e["e"] == "step_done" and e.get("id") in private:
-            e["out"] = attach.HIDDEN
-            e.pop("full", None)
-        if hiding and e["e"] in ("step", "step_done", "plan"):
-            attach.hide(DIR, e, needles)
+    _cc_runner.mask_attachment_events(
+        raw, hiding, needles, private,
+        chat_dir=DIR, mentions_fn=attach.mentions, hide_fn=attach.hide, hidden_text=attach.HIDDEN,
+    )
 
 
 def _write_bg_shells(shells, hiding, needles):
@@ -1641,64 +1383,23 @@ def _emit_run_events(evs, engine, sid, norm, defer_done, hiding, needles, state)
 
 
 def _extract_sid(d, prev_sid):
-    raw_init, raw_res = d.get("init"), d.get("result")
-    init: dict = raw_init if isinstance(raw_init, dict) else {}
-    result: dict = raw_res if isinstance(raw_res, dict) else {}
-    return (d.get("conversation_id") or init.get("conversation_id") or result.get("conversation_id")
-            or d.get("session_id") or d.get("thread_id") or d.get("sessionID")
-            or (d.get("id") if d.get("type") == "session" else None) or prev_sid)
-
-
-IMAGE_REJECTION = re.compile(
-    r"(?:\b(?:(?:does not|doesn['’]t) support|(?:cannot|can['’]t|could not|unable to) process|unsupported|invalid|corrupt(?:ed)?|failed to decode"
-    r"|not (?:represent )?a valid) (?:base64 |input )?images?\b(?! (?:models?|generation|tags?|names?|sizes?)\b)"
-    r"|\bimages?(?: inputs?| data| format)?(?: is| are)? (?:invalid|unsupported|not supported|not valid|corrupt(?:ed)?|could not be processed)\b)", re.I,
-)
+    return _cc_runner.extract_sid(d, prev_sid)
 
 
 def _image_delta(norm, delta):
-    """Keep a possible split rejection token out of live text. The final result still uses the original."""
-    text = norm.image_partial + delta
-    norm.image_refused |= norm.image_marker in text
-    text = text.replace(norm.image_marker, attach.IMAGE_ERROR)
-    norm.image_partial = ""
-    start = text.rfind("[")
-    if start >= 0 and norm.image_marker.startswith(text[start:]):
-        norm.image_partial = text[start:]
-        return text[:start]
-    return text
+    return _cc_runner.image_delta(norm, delta, image_error=attach.IMAGE_ERROR)
 
 
 def _said(error):
-    """An error's words: some CLIs send an object."""
-    said = [error[k] for k in ("message", "detail") if error.get(k)] if isinstance(error, dict) else []
-    return "\n".join(map(_reason_text, said)) or _reason_text(error)
+    return _cc_runner.said_text(error)
 
 
 def _reason_text(error):
-    """Everything an error says, its codes too, to look for a reason in. An object's is one line: a code on its own would cut off the reset named before it."""
-    if isinstance(error, dict | list):
-        return " ".join("; ".join(filter(None, map(_reason_text, error.values() if isinstance(error, dict) else error))).splitlines())
-    return str(error or "")
+    return _cc_runner.reason_text(error)
 
 
 def _clean_error_event(norm, engine, event):
-    """An error event on an image turn, in plain words. One shown as a status is cut short, so its paths come out here, while they're whole."""
-    if engine == "codex" and event.get("type") == "turn.failed":
-        norm.error = _reason_text(event.get("error"))  # its code can name a limit the message doesn't
-        return {**event, "error": _said(event.get("error"))}
-    if event.get("event" if engine == "agy" else "type") != "error":
-        return event
-    error = event.get("message") or (event.get("error") if engine == "agy" else "")
-    said = _said(error)
-    if engine == "agy":  # only a status: its result says why a turn failed
-        return {**event, "message": attach.without_paths(DIR, said, norm.stored) or "agy error"}
-    if said.startswith("Reconnecting"):  # what's left must still say so: any other codex error ends the turn
-        said = attach.without_paths(DIR, said, norm.stored)
-        said = said if said.startswith("Reconnecting") else "Reconnecting"
-    else:
-        norm.error = _reason_text(error)
-    return {**event, "message": said}
+    return _cc_runner.clean_error_event(norm, engine, event, chat_dir=DIR, without_paths_fn=attach.without_paths)
 
 
 def _image_events(norm, engine, event, unread, *, check=False):
@@ -1920,11 +1621,7 @@ def watch_for_attachments():
 
 
 def agent_title(a):
-    """An Orca agent's one-line task: its title, else its prompt without the paste wrapper or a /goal prefix."""
-    t = a.get("taskTitle") or a.get("displayName") or a.get("prompt") or ""
-    t = re.sub(r"</?pasted_content[^>]*>", "", t).strip()
-    t = re.sub(r"^/goal\s+", "", t)
-    return short(t.split("\n")[0], 300) or "Agent"  # the app truncates to fit its width
+    return _cc_runner.agent_title(a, short_fn=short)
 
 
 def background():
@@ -2049,8 +1746,7 @@ def _reserve_approvals_unlocked(approve_ids, model, allow):
 
 
 def _any_rule_approval(ids):
-    store = _load_approvals() or {}
-    return any(isinstance(store.get(i), dict) and store[i].get("kind", "rule") == "rule" for i in ids)
+    return _cc_approvals.any_rule_approval(ids, _load_approvals())
 
 
 def _chief_settings(engine="claude"):
@@ -2061,10 +1757,7 @@ def _chief_settings(engine="claude"):
 
 
 def _cap_output(out):
-    if len(out) <= RUN_OUT_MAX:
-        return out
-    head, tail = RUN_OUT_MAX * 2 // 5, RUN_OUT_MAX * 3 // 5
-    return out[:head] + f"\n… ({len(out) - head - tail} chars cut) …\n" + out[-tail:]
+    return _cc_approvals.cap_output(out, limit=RUN_OUT_MAX)
 
 
 def run_approved(cmd):

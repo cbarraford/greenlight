@@ -1108,7 +1108,6 @@ def test_question_over_background_shells_keeps_its_answer_through_the_dashboard(
         mock.patch.object(decide, "choice", return_value=waiting),  # the model's reading of the question at the idle prompt
         mock.patch.object(dash.blocking, "cached", return_value={}),
         mock.patch.object(dash.placement, "machines", return_value={}),
-        mock.patch.object(dash, "ADES", ()),  # the native listing (tests/test_dash.py sets others)
     ):
         ag = ade_basement.call("worktree", "ps")["worktrees"][0]["agents"][0]
         assert (ag["state"], ag.get("shells")) == ("working", True)

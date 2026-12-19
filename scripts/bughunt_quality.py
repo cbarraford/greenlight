@@ -944,17 +944,16 @@ def collect_app_tryout_evidence(
 # 5. Stale Draft PR Auto-Reaper
 # ---------------------------------------------------------------------------
 
-def _reaper_excluded_tests() -> frozenset[str]:
+def _is_reaper_excluded_test(name: str) -> bool:
     try:
         import run_py_tests
-        return frozenset(run_py_tests.UI_SUITES)
+        return run_py_tests.is_ui_suite(name)
     except Exception:  # noqa: BLE001 - fallback when run_py_tests is unavailable
-        return _REAPER_EXCLUDED_TESTS
+        return (name.startswith("test_uitest") and name != "test_uitest_unit.py") or name in _REAPER_EXCLUDED_TESTS
 
 
 def _extract_pr_test_files(pr: dict[str, Any]) -> tuple[list[str], list[str]]:
     """Return (checkout_files, runnable_files) under `tests/`: checkout helpers too, run only `test_*.{py,cjs}` minus UI suites."""
-    excluded = _reaper_excluded_tests()
     checkout: list[str] = []
     runnable: list[str] = []
     for item in pr.get("files") or []:
@@ -964,7 +963,7 @@ def _extract_pr_test_files(pr: dict[str, Any]) -> tuple[list[str], list[str]]:
             continue
         checkout.append(rel)
         name = Path(rel).name
-        if name.startswith("test_") and name not in excluded:
+        if name.startswith("test_") and not _is_reaper_excluded_test(name):
             runnable.append(rel)
     return sorted(set(checkout)), sorted(set(runnable))
 

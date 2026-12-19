@@ -329,7 +329,7 @@ def test_setup_timeout_is_bounded(repo, native, monkeypatch):
 
 
 def test_dash_page_turns_native_hooks_off():
-    assert dash.page_hooks(dash.ade_call("native")) == ["--hooks", "off"]
+    assert dash.page_hooks(dash.ade.get("native").call) == ["--hooks", "off"]
     assert dash.page_hooks(lambda *a: {}) == []
 
 

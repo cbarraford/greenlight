@@ -48,12 +48,12 @@ def test_settle_new_and_existing_installs(home):
 
 
 def test_name_resolution(home, monkeypatch):
-    assert ade.name() == ade.DEFAULT == "native" and ade.is_native() and not ade.is_orca()  # a new install: native (#195)
+    assert ade.name() == ade.DEFAULT == "native"  # a new install: native (#195)
     (home / "config.json").write_text(json.dumps({"ade": "Orca"}))
-    assert ade.name() == "native" and not ade.is_orca()
+    assert ade.name() == "native"
     assert json.loads((home / "config.json").read_text())["ade"] == "native"
     (home / "config.json").write_text(json.dumps({"ade": "Native"}))
-    assert ade.name() == "native" and ade.is_native()
+    assert ade.name() == "native"
     (home / "config.json").write_text(json.dumps({"ade": "basement"}))  # the old name
     assert ade.name() == "native"
     (home / "config.json").write_text(json.dumps({"ade": "nope"}))  # an unknown config value: the default
@@ -385,27 +385,6 @@ def test_cli_ade_native_finds_wt_off_a_bare_path(home, repo):
     assert made.returncode == 0, made.stderr
 
 
-def test_dash_backend_order(home, monkeypatch):
-    import dash
-    assert dash.ades() == ("native",)
-    with pytest.raises(RuntimeError, match="import source"):
-        dash.ade_call("orca")
-    monkeypatch.setenv("GREENLIGHT_ADE", "basement")
-    assert dash.ades() == ("native",)
-    monkeypatch.setenv("GREENLIGHT_ADE", "orca")
-    assert dash.ades() == ("native",)
-    monkeypatch.setenv("GREENLIGHT_ADE", "cmux")
-    assert dash.ades() == ("native",)
-    monkeypatch.setenv("GREENLIGHT_ADE", "bogus")
-    assert dash.ades() == ("native",)
-    monkeypatch.setattr(dash, "ADES", ("orca",))
-    assert dash.ades() == ("orca",)
-    assert dash.ade_call("orca") is greenlight.orca_cli  # tree_new knows an Orca create by it (placement as the user's pick)
-    assert dash.ade_call("native") == ade_basement.call
-    with pytest.raises(RuntimeError, match="import source"):
-        dash.ade_call("cmux")
-
-
 def test_native_without_tmux(home, monkeypatch):
     def missing(*a, **k):
         raise FileNotFoundError("tmux")
@@ -415,47 +394,24 @@ def test_native_without_tmux(home, monkeypatch):
         ade_basement.tmux("new-session", "-d")  # starting an agent says why it can't
 
 
-def test_dash_under_native_writes_goals_and_creates_natively(home, repo, monkeypatch):
+def test_dash_writes_goals_and_creates_natively(home, repo, monkeypatch):
     import dash
-    monkeypatch.setattr(dash.greenlight, "project_setups", lambda tries=1: None)  # never this machine's real Orca
     monkeypatch.setenv("GREENLIGHT_ADE", "native")
-    monkeypatch.setattr(ade_basement.ade_common, "GOALS", home / "goals.json")
-    orca_calls = []
-    monkeypatch.setattr(dash, "tree", lambda p, every=False: ((lambda *a: orca_calls.append(a) or {}), {"worktreeId": "o1", "repoId": "opaque"}, [{}])
-                        if every else ((lambda *a: orca_calls.append(a) or {}), {"worktreeId": "o1"}))
-    dash.tree_goal(str(repo), "  Ship   it ")
-    assert orca_calls[-1][-1] == "Ship it" and ade_basement.ade_common.goals()[str(repo)] == "Ship it"  # Orca's row, and the native scan's file
     native = []
-    monkeypatch.setattr(dash, "ade_call", lambda n: (lambda *a: native.append(a) or {"worktree": {"path": "/srv/new", "id": "/srv/new"}}) if n == "native" else None)
-    monkeypatch.setattr(dash, "main_of", lambda p: str(repo))
+    def fake_call(*a):
+        native.append(a)
+        if a[:2] == ("worktree", "ps"):
+            return {"worktrees": [{"worktreeId": str(repo), "repoId": str(repo), "path": str(repo), "isMainWorktree": True}]}
+        if a[:2] == ("worktree", "create"):
+            return {"worktree": {"path": "/srv/new", "id": "/srv/new"}}
+        return {}
+    monkeypatch.setattr(ade_basement, "call", fake_call)
     monkeypatch.setattr(dash, "repo_cfg", lambda p: None)
-    n = len(orca_calls)
-    dash.tree_new(str(repo), {"name": "feat-n", "goal": "G"})
-    assert native and native[0][:4] == ("worktree", "create", "--repo", f"id:{repo}") and len(orca_calls) == n  # Greenlight's own
-    remote = {"worktreeId": "o2", "repoId": "opaque", "hostId": "laptop"}  # a row Orca lists for another host
-    orca = lambda *a: orca_calls.append(a) or ({"worktree": {"path": "/srv/remote/x-feat-r", "id": "o3"}} if a[1] == "create" else {})  # noqa: E731
-    monkeypatch.setattr(dash, "tree", lambda p, every=False: (orca, remote, [remote]) if every else (orca, remote))
-    monkeypatch.setattr(dash.greenlight, "orca_cli", lambda *a, **k: {})
-    native.clear()
-    dash.tree_goal("/srv/remote/x", "Remote goal")
-    assert "/srv/remote/x" not in ade_basement.ade_common.goals()  # not this machine's: no local goal
-    dash.tree_new("/srv/remote/x", {"name": "feat-r"})
-    assert not native and orca_calls[-1][:2] == ("worktree", "create")  # made by Orca on that host, as before
-    here_too = [remote, {"worktreeId": "o4", "hostId": "local", "repo": remote.get("repo")}]  # the same path on another host (listed first) and here
-    monkeypatch.setattr(dash, "tree", lambda p, every=False: (orca, remote, here_too) if every else (orca, remote))
-    dash.tree_goal(str(repo), "Both")
-    assert ade_basement.ade_common.goals()[str(repo)] == "Both"  # this machine has it too: the native scan's file
-    native.clear()
-    dash.tree_new(str(repo), {"name": "feat-b"})
-    assert native and native[0][:4] == ("worktree", "create", "--repo", f"id:{repo}")  # its same-project twin here: native
-    monkeypatch.setattr(dash.greenlight, "project_setups", lambda tries=1: [{"repoId": "opaque", "projectId": "p1"}, {"repoId": "other", "projectId": "p2"}])
-    unrelated = [remote, {"worktreeId": "o5", "hostId": "local", "repoId": "other"}]  # a different project at that path here
-    monkeypatch.setattr(dash, "tree", lambda p, every=False: (orca, remote, unrelated) if every else (orca, remote))
-    native.clear()
-    dash.tree_new(str(repo), {"name": "feat-u"})
-    assert not native  # never in an unrelated local repo: Orca makes it on the host the user picked
-    dash.tree_goal(str(repo), "Remote only")
-    assert ade_basement.ade_common.goals()[str(repo)] == "Both"  # nor its goal onto the unrelated local workspace
+    dash.tree_goal(str(repo), "  Ship   it ")
+    assert native[-1] == ("worktree", "set", "--worktree", f"id:{repo}", "--comment", "Ship it")
+    out = dash.tree_new(str(repo), {"name": "feat-n", "goal": "G"})
+    assert out == {"ok": True, "path": "/srv/new", "repo": str(repo)}
+    assert native[-1] == ("worktree", "create", "--repo", f"id:{repo}", "--name", "feat-n", "--comment", "G", "--hooks", "off")
 
 
 def test_native_refuses_beside_an_outside_agent(home, tmp_path, monkeypatch):

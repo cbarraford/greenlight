@@ -3,7 +3,6 @@
 These helpers run on private row copies. They never dispatch actions or write
 cards. The CLI owns the lifetime of each refresh and gathers its file inputs.
 """
-import ade
 import ade_common
 import greenlight
 import lifestage
@@ -51,7 +50,7 @@ def live_asking(row_agent, ag):
     """The prompt the live agent is stopped on (ade_basement's `asking`) onto the row's agent; an answered one goes."""
     if ag and ag.get("state") == "waiting" and isinstance(ag.get("asking"), dict):
         row_agent["asking"] = ag["asking"]
-    elif not ag or ag.get("state") != "waiting" or ade.is_native():
+    else:
         row_agent.pop("asking", None)
 
 

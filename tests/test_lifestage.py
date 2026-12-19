@@ -391,7 +391,7 @@ def test_tree_new_preflight_gates(signed_in_agents, lifestage_env):
         return {"terminal": {"handle": "%9", "session": "mc-pf"}}
 
     with (
-        mock.patch.object(dash, "tree", return_value=(tree_call, {"repoId": "r"}, [{"repoId": "r"}])),
+        mock.patch.object(dash, "tree", return_value=(tree_call, {"repoId": "r"})),
         mock.patch.object(dash, "repo_cfg", return_value={}),
         mock.patch.object(ade_basement, "launch", side_effect=fake_launch),
         mock.patch.dict(sys.modules, {"decide": FakeDecide(0.9, clarity=0.2)}),
@@ -430,7 +430,7 @@ def test_tree_new_starts_default_harness_in_basement_preserving_goal_newlines(gl
         launches.append((path, agent, prompt))
         return {"terminal": {"handle": "%4", "session": "mc-new"}}
 
-    monkeypatch.setattr(dash, "tree", lambda path, every=False: (fake_create, {"repoId": "/w/repo", "hostId": "local"}, [{"repoId": "/w/repo", "hostId": "local"}]))
+    monkeypatch.setattr(dash, "tree", lambda path, every=False: (fake_create, {"repoId": "/w/repo", "hostId": "local"}))
     monkeypatch.setattr(dash, "repo_cfg", lambda path: {})
     monkeypatch.setattr(dash, "main_of", lambda path: None)
     monkeypatch.setattr(dash, "preflight", lambda *args: None)
@@ -455,7 +455,7 @@ def test_tree_new_warns_on_basement_launch_failure_and_remote_missing_id(gl_home
             return {"worktree": {"path": "/w/new"}}
         return {"worktrees": []}
 
-    monkeypatch.setattr(dash, "tree", lambda path, every=False: (local_call, {"repoId": "r"}, [{"repoId": "r"}]))
+    monkeypatch.setattr(dash, "tree", lambda path, every=False: (local_call, {"repoId": "r"}))
     monkeypatch.setattr(dash, "repo_cfg", lambda path: {})
     monkeypatch.setattr(dash, "main_of", lambda path: None)
     monkeypatch.setattr(dash, "preflight", lambda *args: None)
@@ -464,7 +464,7 @@ def test_tree_new_warns_on_basement_launch_failure_and_remote_missing_id(gl_home
     assert out["ok"] and "didn't start" in out["warn"] and "session" not in out
 
     # Remote Orca worktree falls back to ADE launch and warns when worktree ID is missing
-    monkeypatch.setattr(dash, "tree", lambda path, every=False: (local_call, {"repoId": "r", "hostId": "ssh:t1"}, [{"repoId": "r", "hostId": "ssh:t1"}]))
+    monkeypatch.setattr(dash, "tree", lambda path, every=False: (local_call, {"repoId": "r", "hostId": "ssh:t1"}))
     out = dash.tree_new("/w/repo", {"name": "login", "goal": "Fix login", "agent": True})
     assert out["ok"] and "no agent started" in out["warn"]
 

@@ -59,7 +59,3 @@ def test_find_leaks_scans_tree_and_ignores_excluded_dirs(tmp_path):
     hits = find_leaks(tmp_path, ["zebracorn"])
     assert hits == ["app.py:2: zebracorn"]
     assert find_leaks(tmp_path, []) == []
-
-
-if __name__ == "__main__":
-    test_no_private_strings_in_repo()

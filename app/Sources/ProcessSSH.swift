@@ -90,11 +90,6 @@ func noAnswer(host h: String, result: RPCResult) -> String {
         : "\(hostDisplayName(h)) didn't answer (exit \(result.exitCode))"
 }
 
-/// Compatibility wrapper for callers not yet migrated to `RPCResult`.
-func noAnswer(_ h: String, _ code: Int32) -> String {
-    noAnswer(host: h, result: RPCResult(exitCode: code))
-}
-
 /// Typed builder for `dash.py` subcommands, centralizing `pyCmd(on:)`, `shellQuote(_:)`, and `shellPath(_:)`.
 struct DashCommand: Equatable, Sendable {
     let subcommand: String

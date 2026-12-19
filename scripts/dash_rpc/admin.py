@@ -1,0 +1,566 @@
+"""Settings, repo lifecycle, steward, fullsend, usage-reset, and stats RPCs."""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import re
+import time
+from pathlib import Path
+from typing import Any
+
+from dash_rpc.source import DashDataSource, resolve
+
+MEMORY = Path(__file__).resolve().parents[2] / "memory"
+STATS_WINDOWS = {"7d": 7, "30d": 30}
+
+
+def oops(a: list[str], e: BaseException) -> None:
+    """A dash op's caught failure, for diag: the op, the exception type and class, never the message."""
+    import diag  # noqa: PLC0415
+
+    diag.event("dash_error", op=a[0], sub=a[1] if a[0] in ("task", "tree", "steward") else None, **diag.failure(e))
+
+
+def usage_reset(provider: str, sub_id: str = "default", raw_body: str = "") -> dict[str, Any]:
+    """Execute a provider-supported on-demand usage reset for one confirmed subscription (issue 701)."""
+    import usage  # noqa: PLC0415
+
+    opts: dict[str, Any] = {}
+    if raw_body and raw_body.strip():
+        try:
+            parsed = json.loads(raw_body)
+            if isinstance(parsed, dict):
+                opts = parsed
+        except ValueError:
+            pass
+    return usage.reset_subscription(
+        provider,
+        sub_id=sub_id,
+        credit_id=opts.get("credit_id") if isinstance(opts.get("credit_id"), str) else None,
+        idempotency_key=opts.get("idempotency_key") if isinstance(opts.get("idempotency_key"), str) else None,
+    )
+
+
+def _default_poke_streams() -> None:
+    from dash_rpc.stream import poke_streams  # noqa: PLC0415
+
+    poke_streams()
+
+
+def repos() -> list[dict[str, Any]]:
+    """Orca repos with a GitHub/GitLab remote: where an MR can live."""
+    import greenlight  # noqa: PLC0415
+
+    out = []
+    for r in greenlight.orca("repo", "list")["repos"]:
+        key = (r.get("gitRemoteIdentity") or {}).get("canonicalKey") or ""
+        host, _, path = key.partition("/")
+        if host in ("gitlab.com", "github.com") and path:
+            out.append({"id": r["id"], "name": r["displayName"], "host": host.split(".")[0], "path": path})
+    return out
+
+
+def preflight(goal: str, context: Any, o: dict[str, Any]) -> dict[str, Any]:
+    """``lifestage.preflight`` on a New workspace payload: its ``answers`` and ``force``."""
+    import lifestage  # noqa: PLC0415
+
+    answers = o.get("answers") if isinstance(o.get("answers"), dict) else None
+    return lifestage.preflight(goal, context, answers, o.get("force") is True)
+
+
+def paused(gate: dict[str, Any]) -> dict[str, Any]:
+    """The reply for a goal preflight wants to ask about first."""
+    return {"paused": True, **{k: gate.get(k) for k in ("questions", "p_ambiguous", "clarity", "provider", "why")}}
+
+
+def _ade_name() -> str:
+    import ade  # noqa: PLC0415
+
+    try:
+        return ade.name()
+    except RuntimeError:
+        return "orca"
+
+
+def task(op: str, arg: str, stdin: str, *, source: DashDataSource | None = None) -> dict[str, Any]:
+    if op == "repos":
+        import ade_basement  # noqa: PLC0415
+
+        repos_fn = resolve("repos", repos, source=source)
+        rows = [
+            {k: r[k] for k in ("name", "host", "path")}
+            | ({"checkout": r["id"]} if str(r.get("id") or "").startswith("/") else {})
+            for r in repos_fn()
+        ]
+        return {"repos": rows, "registered": ade_basement.saved(), "ade": _ade_name()}
+    return settings(op, arg, stdin, source=source)
+
+
+def _lifecycle_key(arg: str) -> str | None:
+    """Validate a lifecycle repo or org/repo arg and return its safe filename stem, or None."""
+    if not arg or len(arg) > 100 or not re.fullmatch(r"[\w.-]+(?:/[\w.-]+)*", arg):
+        return None
+    parts = arg.split("/")
+    if any(p.startswith(".") for p in parts):
+        return None
+    return "__".join(parts)
+
+
+def _repo_main_paths(tree_rows: list[dict[str, Any]] | None = None) -> dict[str, str]:
+    """``{repo_name: main_checkout_path}`` from live worktree rows (or Orca repo list when omitted)."""
+    import greenlight  # noqa: PLC0415
+
+    paths: dict[str, str] = {}
+    if tree_rows is not None:
+        for w in tree_rows:
+            if w.get("main") and (repo := w.get("project")) and (p := w.get("path")):
+                paths.setdefault(repo, p)
+                paths.setdefault(repo.rsplit("/", 1)[-1], p)
+        return paths
+    try:
+        for r in greenlight.orca("repo", "list").get("repos") or []:
+            p = r.get("path") or ""
+            if not p:
+                continue
+            if name := r.get("displayName"):
+                paths.setdefault(name, p)
+            key = (r.get("gitRemoteIdentity") or {}).get("canonicalKey") or ""
+            _, _, slug = key.partition("/")
+            if slug:
+                paths.setdefault(slug, p)
+                paths.setdefault(slug.rsplit("/", 1)[-1], p)
+    except Exception:
+        pass
+    return paths
+
+
+def _find_repo_path(repo: str, *, source: DashDataSource | None = None) -> str | None:
+    paths = resolve("_repo_main_paths", _repo_main_paths, source=source)()
+    return paths.get(repo) or paths.get(str(repo or "").rsplit("/", 1)[-1])
+
+
+def _bundled_lifecycle_opts(project: str) -> dict[str, str]:
+    import greenlight  # noqa: PLC0415
+
+    parts = [p for p in str(project or "").strip("/").split("/") if p]
+    names = ([f"{'__'.join(parts)}.md"] if len(parts) > 1 else []) + ([f"{parts[-1]}.md"] if parts else [])
+    f = next((greenlight.ROOT / "lifecycles" / n for n in names if (greenlight.ROOT / "lifecycles" / n).exists()), None)
+    if not f:
+        return {}
+    m = re.search(r"^Options:(.*)$", f.read_text().partition("\n## Rules")[0], re.M)
+    return dict(re.findall(r"`(\w+)=?([^`]*)`", m[1])) if m else {}
+
+
+def repo_hosts(tree_rows: list[dict[str, Any]] | None = None, *, source: DashDataSource | None = None) -> dict[str, Any]:
+    """``{repo: resolve_repo_host(...)}`` for every known repo and saved lifecycle."""
+    import greenlight  # noqa: PLC0415
+
+    paths = resolve("_repo_main_paths", _repo_main_paths, source=source)(tree_rows)
+    names = set(paths)
+    for d in (greenlight.STATE / "lifecycles", greenlight.ROOT / "lifecycles"):
+        if not d.is_dir():
+            continue
+        for f in sorted(d.glob("*.md")):
+            if f.name == "default.md" or (d == greenlight.ROOT / "lifecycles" and f.name in ("ios.md", "macos.md", "web.md")):
+                continue
+            names.add(f.stem.replace("__", "/"))
+    out = {
+        n: greenlight.resolve_repo_host(n, path=paths.get(n) or paths.get(n.rsplit("/", 1)[-1]))
+        for n in sorted(names)
+        if n
+    }
+    for n, info in sorted(out.items()):
+        if "/" in n and info["mode"] != "server":
+            base = n.rsplit("/", 1)[-1]
+            if base in out and out[base]["mode"] == "server":
+                out[base] = info
+    return out
+
+
+def _set_repo_host(arg: str, mode: str, *, source: DashDataSource | None = None) -> dict[str, Any]:
+    import greenlight  # noqa: PLC0415
+    from prompt_store import _atomic_write  # noqa: PLC0415
+
+    stem = _lifecycle_key(arg)
+    if not stem:
+        return {"error": "bad repo"}
+    if mode not in greenlight.HOST_MODES:
+        return {"error": f"bad host {mode!r}: expected server, mac, or auto"}
+    doc = greenlight.lifecycle_doc(arg)
+    opts = dict(doc.get("options") or {})
+    bundled_has_host = "host" in _bundled_lifecycle_opts(arg)
+    if mode == "server" and not bundled_has_host:
+        opts.pop("host", None)
+    else:
+        opts["host"] = mode
+    md = greenlight.stamped_lifecycle_md(arg, {"options": opts}, unsent=[k for k in greenlight.BASE_PARTS if k != "options"])
+    f = greenlight.STATE / "lifecycles" / f"{stem}.md"
+    _atomic_write(f, md)
+    updated = greenlight.lifecycle_doc(arg)
+    return {
+        "repo": arg,
+        **greenlight.resolve_repo_host(arg, path=_find_repo_path(arg, source=source), opts=updated["options"]),
+        "options": updated["options"],
+        "source": updated["source"],
+    }
+
+
+def import_op(verb: str, stdin: str) -> dict[str, Any]:
+    """``detect | preview | apply``, for the app's Settings → Import."""
+    import importers  # noqa: PLC0415
+
+    if verb == "detect":
+        return {"sources": importers.detect(), "native": True, "repos": len(importers.ade_basement.saved())}
+    if verb not in ("preview", "apply"):
+        return {"error": f"no op import-{verb}"}
+    try:
+        o = json.loads(stdin or "{}")
+    except ValueError:
+        return {"error": "bad request"}
+    if not isinstance(o, dict):
+        return {"error": "bad request"}
+    picked, paths = o.get("from") or [], o.get("paths") or []
+    if not isinstance(picked, list) or not isinstance(paths, list) or any(s not in importers.SOURCES for s in picked):
+        return {"error": "bad source"}
+    if any(not isinstance(p, str) or not (p.startswith(("/", "~/")) or p == "~") or ".." in p.split("/") for p in paths):
+        return {"error": "a folder is a full path (/… or ~/…)"}
+    if not picked:
+        return {"error": "pick a source"}
+    try:
+        argv = [verb, *(x for s in picked for x in ("--from", s)), *(x for p in paths for x in ("--path", p))]
+        return importers.run(argv)
+    except (SystemExit, RuntimeError) as e:
+        return {"error": str(e)}
+
+
+def _purge_repo_config(arg: str, stem: str, forge_path: str | None, *, source: DashDataSource | None = None) -> list[str]:
+    """Remove Greenlight's saved per-repo config (lifecycle, prompts, autorun) for ``arg``."""
+    import greenlight  # noqa: PLC0415
+    from prompt_store import KINDS, _agents_file, _atomic_write, autorun  # noqa: PLC0415
+
+    removed: list[str] = []
+    same_short = bool(forge_path and forge_path.rsplit("/", 1)[-1] == arg.rsplit("/", 1)[-1])
+    forge_stem = _lifecycle_key(forge_path) if same_short and forge_path else None
+    for s in {s for s in (stem, forge_stem) if s}:
+        lf = greenlight.STATE / "lifecycles" / f"{s}.md"
+        if lf.exists():
+            lf.unlink(missing_ok=True)
+            if "lifecycle" not in removed:
+                removed.append("lifecycle")
+    short = arg.rsplit("/", 1)[-1]
+    if re.fullmatch(r"[\w.-]{1,100}", short) and not short.startswith("."):
+        pdir = greenlight.STATE / "prompts" / short
+        if pdir.is_dir():
+            for kind in KINDS:
+                pf = pdir / f"{kind}.md"
+                if pf.exists():
+                    pf.unlink(missing_ok=True)
+                    if "prompts" not in removed:
+                        removed.append("prompts")
+            if (af := _agents_file(short)).exists():
+                af.unlink(missing_ok=True)
+                if "prompts" not in removed:
+                    removed.append("prompts")
+            with contextlib.suppress(OSError):
+                pdir.rmdir()
+    a = resolve("autorun", autorun, source=source)()
+    drop_keys = {arg} | ({forge_path} if same_short and forge_path else set())
+    if any(k in a for k in drop_keys):
+        for k in drop_keys:
+            a.pop(k, None)
+        _atomic_write(greenlight.STATE / "autorun.json", json.dumps(a, indent=1))
+        removed.append("autorun")
+    return sorted(removed)
+
+
+def _repo_still_in_ade(arg: str, forge_path: str | None, checkouts: list[str]) -> bool:
+    """True when the active ADE backend still lists the repo after unregistering."""
+    import greenlight  # noqa: PLC0415
+
+    try:
+        rows = greenlight.orca("repo", "list").get("repos") or []
+    except Exception:
+        return False
+    short = arg.rsplit("/", 1)[-1]
+    want_paths = set(checkouts)
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        rpath = str(r.get("path") or r.get("id") or "")
+        if want_paths and rpath in want_paths:
+            return True
+        key = (r.get("gitRemoteIdentity") or {}).get("canonicalKey") or ""
+        _, _, fp = key.partition("/")
+        if forge_path and fp == forge_path:
+            return True
+        if not want_paths and not forge_path and r.get("displayName") == short:
+            return True
+    return False
+
+
+def _parse_remove_request(arg: str, stdin: str) -> str | tuple[str, str, str]:
+    """Validate repo-remove inputs; return ``(stem, forge_path, checkout)`` or an error string."""
+    stem = _lifecycle_key(arg)
+    if not stem:
+        return "bad repo"
+    try:
+        o = json.loads(stdin or "{}")
+    except ValueError:
+        return "bad request"
+    if not isinstance(o, dict):
+        return "bad request"
+    forge_path = str(o.get("path") or "").strip()
+    if forge_path and not _lifecycle_key(forge_path):
+        return "bad repo path"
+    checkout = str(o.get("checkout") or "").strip()
+    if checkout and (not checkout.startswith(("/", "~/")) or ".." in checkout.split("/")):
+        return "bad checkout path"
+    return stem, forge_path, checkout
+
+
+def _remove_repo(arg: str, stdin: str, *, source: DashDataSource | None = None) -> dict[str, Any]:
+    """Unregister a repo from Greenlight (repos.json) and clear its saved lifecycle, prompts, and autorun config."""
+    import ade_basement  # noqa: PLC0415
+    import diag  # noqa: PLC0415
+
+    parsed = _parse_remove_request(arg, stdin)
+    if isinstance(parsed, str):
+        return {"error": parsed}
+    stem, forge_path, checkout = parsed
+    try:
+        match = (
+            ade_basement.resolve_saved(checkout)
+            if checkout
+            else ade_basement.resolve_saved(arg, forge_path=forge_path or None)
+        )
+    except RuntimeError as e:
+        return {"error": str(e)}
+    if not forge_path and match:
+        forge_path = ade_basement._forge_path(match)
+    unregistered = []
+    if match:
+        ade_basement.forget(match)
+        unregistered.append(match)
+    removed_config = _purge_repo_config(arg, stem, forge_path or None, source=source)
+    cur_ade = _ade_name()
+    checkouts = unregistered or ([checkout] if checkout else [])
+    still_in_ade = _repo_still_in_ade(arg, forge_path or None, checkouts)
+    note = ""
+    if still_in_ade:
+        note = (
+            "Removed from Greenlight. Close any open Basement terminal in it for it to disappear from the sidebar."
+            if cur_ade == "native"
+            else f"Removed Greenlight's settings for {arg}. It is still registered in {cur_ade.title()} — "
+            "hide or remove it there to stop listing its workspaces."
+        )
+    diag.event(
+        "repo",
+        op="remove",
+        ade=cur_ade,
+        repo_h=diag.h(arg),
+        unregistered=len(unregistered),
+        still_in_ade=still_in_ade,
+    )
+    return {
+        "ok": True,
+        "repo": arg,
+        "unregistered": unregistered,
+        "removed_config": removed_config,
+        "still_in_ade": still_in_ade,
+        "ade": cur_ade,
+        **({"note": note} if note else {}),
+    }
+
+
+def settings(op: str, arg: str, stdin: str, *, source: DashDataSource | None = None) -> dict[str, Any]:
+    """The app's Settings: a repo's lifecycle, host preference, standing instructions, and memory notes."""
+    import dash_settings  # noqa: PLC0415
+
+    memory_dir = resolve("MEMORY", MEMORY, source=source)
+    return dash_settings.settings(
+        op,
+        arg,
+        stdin,
+        repo_hosts_fn=lambda rows=None: repo_hosts(rows, source=source),
+        remove_repo_fn=lambda a, s: _remove_repo(a, s, source=source),
+        import_op_fn=import_op,
+        lifecycle_key_fn=_lifecycle_key,
+        set_repo_host_fn=lambda a, m: _set_repo_host(a, m, source=source),
+        find_repo_path_fn=lambda r: _find_repo_path(r, source=source),
+        memory_dir=memory_dir,
+    )
+
+
+def steward_op(op: str, arg: str) -> dict[str, Any]:
+    """Toggle steward mode, confirm head/target drift, or read per-MR activity on a workspace card."""
+    import greenlight  # noqa: PLC0415
+    import ws_state  # noqa: PLC0415
+
+    key, row = ws_state.resolve_card_key(arg)
+    ping_key = None
+    if op in ("on", "off"):
+        c, ping_key = ws_state.set_steward(key, op == "on", row=row)
+    elif op == "confirm":
+        c, ping_key = ws_state.confirm_drift(key)
+    elif op == "log":
+        c = ws_state.load(key)
+    else:
+        return {"error": f"unknown steward op: {op}"}
+    if ping_key or op == "off":
+        with contextlib.suppress(Exception):
+            open_pings = greenlight.pinged()
+            to_close = ([ping_key] if ping_key and ping_key in open_pings else []) + (
+                [k for k in open_pings if k.startswith(f"@rereview:{key}:")] if op == "off" else []
+            )
+            for pk in dict.fromkeys(to_close):
+                greenlight.resolve(pk, f"steward {op}")
+    return {
+        "ok": True,
+        "name": (row or {}).get("name") or arg,
+        "card": key,
+        "steward": bool(c.get("steward")),
+        "steward_drift": c.get("steward_drift"),
+        "activity": ws_state.activity_of(c, limit=40),
+    }
+
+
+def _full_send_conf() -> dict[str, Any]:
+    import fullsend  # noqa: PLC0415
+
+    c = fullsend.conf()
+    return {**c, "label": fullsend.label(c), **fullsend.confidence_info()}
+
+
+def _max_concurrent_agents() -> int | None:
+    """Configured fleet-wide live-agent cap (config.json orchestrator.max_concurrent_agents), or None."""
+    import greenlight  # noqa: PLC0415
+
+    try:
+        raw = json.loads((greenlight.STATE / "config.json").read_text())
+    except (OSError, ValueError):
+        return None
+    orch = raw.get("orchestrator") if isinstance(raw, dict) else None
+    cap = orch.get("max_concurrent_agents") if isinstance(orch, dict) else None
+    return cap if isinstance(cap, int) and not isinstance(cap, bool) and cap >= 0 else None
+
+
+def _full_send_fields(r: dict[str, Any], members: Any = None, card: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Show the clock only for the handoff and PR it measured."""
+    import fullsend  # noqa: PLC0415
+
+    m = fullsend.member(r.get("path"), r.get("card"), r.get("id"), fullsend._branch(r), snapshot=members)
+    fields: dict[str, Any] = {"full_send": bool(m), "full_send_since": (m or {}).get("since")}
+    flow = (card or {}).get("flow") or {}
+    if m and flow.get("generation") == fullsend.generation(r, snapshot=members) and flow.get("iid") == (r.get("mr") or {}).get("iid"):
+        fields["full_send_flow"] = {
+            k: flow[k]
+            for k in (
+                "start", "at", "state", "seconds", "windows", "rounds", "attempts", "repeats",
+                "published", "unpublished_secs", "unpublished_since",
+            )
+            if k in flow
+        }
+    return fields
+
+
+def fullsend_op(op: str, arg: str, *, source: DashDataSource | None = None) -> dict[str, Any]:
+    """Hand a workspace to Chief (on) or give it back (off)."""
+    import fullsend  # noqa: PLC0415
+    import ws_state  # noqa: PLC0415
+
+    key, row = ws_state.resolve_card_key(arg)
+    with fullsend._lock("fullsend-toggle.lock"):
+        return _toggle_fullsend(op, arg, key, row or {}, source=source)
+
+
+def _toggle_fullsend(op: str, arg: str, key: str, row: dict[str, Any], *, source: DashDataSource | None = None) -> dict[str, Any]:
+    import fullsend  # noqa: PLC0415
+    import ws_state  # noqa: PLC0415
+
+    name, path = row.get("name") or arg, row.get("path") or ""
+    if op == "on" and not path:
+        return {"ok": False, "error": f"{arg}: no such workspace in the last scan"}
+    if op == "on":
+        mr_state = str((row.get("mr") or {}).get("state") or "").strip().lower()
+        nxt = row.get("next") or {}
+        if mr_state in ("merged", "closed") or nxt.get("step") == "done" or nxt.get("owner") == "done":
+            why = f"MR is already {mr_state}" if mr_state in ("merged", "closed") else "workspace is already done"
+            return {"ok": False, "error": f"{name}: {why}"}
+        entry, _ = fullsend.set_member(
+            path, name, key, True, wid=row.get("id") or "", branch=fullsend._branch(row), joining=True,
+        )
+        if fullsend.finish_join(row, entry):
+            conf = fullsend.conf()
+            ws_state.record_activity(
+                key,
+                "Handed to Chief (full send)",
+                kind="full_send",
+                step=(row.get("next") or {}).get("step") or "",
+                detail=f"driving it to merge with {fullsend.label(conf)}",
+                model=conf["model"],
+            )
+            fullsend.wake(row, joined=True)
+    elif op == "off":
+        entry, changed = fullsend.set_member(path, name, key, False)
+        if changed:
+            if entry and not entry.get("prev_steward"):
+                resolve("steward_op", steward_op, source=source)("off", key)
+            ws_state.record_activity(key, "Returned to the board", kind="full_send", step=(row.get("next") or {}).get("step") or "")
+    else:
+        return {"error": f"unknown fullsend op: {op}"}
+    c = ws_state.load(key)
+    m = fullsend.member(path, key, row.get("id"), fullsend._branch(row))
+    return {
+        "ok": True,
+        "name": name,
+        "card": key,
+        "full_send": bool(m),
+        "full_send_since": (m or {}).get("since"),
+        "steward": bool(c.get("steward")),
+        "activity": ws_state.activity_of(c, limit=ws_state.CAPS["activity"]),
+    }
+
+
+def _repo_names() -> dict[str, str]:
+    """``{repo_h: "owner/repo"}`` for the repos this machine knows."""
+    import diag  # noqa: PLC0415
+    import greenlight  # noqa: PLC0415
+
+    projects: set[str] = set()
+    with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
+        projects |= {
+            r["project"]
+            for r in json.loads((greenlight.STATE / "last.json").read_text())["rows"]
+            if isinstance(r, dict) and isinstance(r.get("project"), str) and r["project"]
+        }
+    with contextlib.suppress(OSError, ValueError, TypeError):
+        raw = json.loads((greenlight.STATE / "repos.json").read_text())
+        for path in raw if isinstance(raw, list) else ():
+            if isinstance(path, str) and path and (p := diag.repo_of(os.path.expanduser(path))):
+                projects.add(p)
+    with contextlib.suppress(OSError, ValueError, AttributeError):
+        for a in json.loads((greenlight.STATE / "automations.json").read_text()).values():
+            if isinstance(a, dict) and a.get("cwd") and (p := diag.repo_of(os.path.expanduser(a["cwd"]))):
+                projects.add(p)
+    with contextlib.suppress(OSError):
+        import decisions  # noqa: PLC0415
+
+        projects |= {r["repo"] for r in decisions.load() if isinstance(r.get("repo"), str) and r["repo"]}
+    return {diag.h(p): p for p in projects}
+
+
+def stats(window: str) -> dict[str, Any]:
+    """The Stats sheet's payload: ``diag.py bench`` over the last 7 or 30 days, with repo names."""
+    import bench  # noqa: PLC0415
+    import diag  # noqa: PLC0415
+
+    days = STATS_WINDOWS[window]
+    with diag.span("stats", op=window):
+        out = bench.compute(time.time() - days * 86400)
+    names = _repo_names()
+    for rows in (out["spend"]["rows"], out["steps"], out["dwell"]["by_repo"], out["hotspots"]):
+        for r in rows:
+            r["repo"] = names.get(r.get("repo_h")) if r.get("repo_h") else None
+    return {"window": window, **out}

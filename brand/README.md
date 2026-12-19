@@ -74,7 +74,7 @@ There is one set, in `icons/ui/`: a 16 grid, a 1.5 stroke, round joins, `current
 | `brand/icons/{ui,marks}/*.svg` | `scripts/icons.py generate` | a `<script id="ds-icons">` block (`dsIcon`) and `app/Sources/Icons.swift` (`Image(ds:)`) |
 | `brand/icon/` | `scripts/build_icons.sh` (on a Mac) | `brand/icons/Greenlight*.icns` |
 
-`make lint` runs `tokens.py check` and `icons.py check`. It also runs `check_safety.py`, whose drift baseline (`scripts/drift_baseline.json`) counts literal colours, sizes, radii and shadows, and may only go down.
+`make lint` runs `tokens.py check` and `icons.py check`. It also runs `check_safety.py`, which enforces zero design-token drift (no stray literal colours, sizes, radii or shadows outside the generated token blocks).
 
 ## Voice
 

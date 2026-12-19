@@ -58,6 +58,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import decisions  # noqa: E402
 import diag  # noqa: E402
 from _gl import state_io  # noqa: E402
+import _gl.telemetry_gen as telemetry_gen  # noqa: E402
 
 decide: Any
 try:
@@ -84,21 +85,9 @@ DEADLINE_EXTRA_KINDS = ("review-verdict", "agent-waiting", "task-stalled")
 DEFAULT_ROUND_TIMES = ("08:30", "12:30", "16:30", "00:30")
 DEADLINE_UNDO_SECS = 24 * 3600
 PROACTIVE = ("check-in", "watch")  # questions greenlight raises on its own, gated by gate()
-DELIVERY_MODES = ("banner", "desk", "board")
-DELIVERY_DEFAULT = "banner"
-DELIVERY_DEFAULTS: dict[str, str] = {
-    "review-verdict": "desk",
-    "merge-held": "desk",
-    "goal": "desk",
-    "audit-blocked": "desk",
-    "delete-workspace": "desk",
-    "cleanup": "desk",
-    "agent-waiting": "desk",
-    "task-stalled": "desk",  # Chief's task watch (tasks.check): a stalled task waits at the desk, not as a banner
-    "fleet-review": "desk",  # Weekly fleet review (fleet_review.py): one Desk item with up to 3 one-tap proposals
-    "promotion": "desk",     # Chief's weekly promotion case (#648): waits on the desk for approval
-    "demotion": "desk",      # Chief's demotion notice (#648): appears in the next desk round
-}
+DELIVERY_MODES = telemetry_gen.DELIVERY_MODES
+DELIVERY_DEFAULT = telemetry_gen.DELIVERY_DEFAULT
+DELIVERY_DEFAULTS: dict[str, str] = dict(telemetry_gen.DELIVERY_DEFAULTS)
 DELIVERY_KINDS = tuple(dict.fromkeys((*DELIVERY_DEFAULTS, *KINDS, *PROACTIVE)))
 T1, T2 = decisions.T1, decisions.T2
 MODEL_WEIGHT = 4      # the model's pick counts as this many past answers
@@ -110,12 +99,7 @@ PROMOTE_BAR = T1      # agreement and outcome rate bar for promotion cases and d
 DEMOTE_WINDOW = 10    # last 10 known-outcome decisions checked for demotion
 PROMOTE_RISKS = ("low", "medium")
 _RISK_RANK = {"low": 0, "medium": 1}
-KIND_LABELS = {
-    "delete-workspace": "deleting finished workspaces",
-    "keep-draft": "keeping drafts as drafts",
-    "milestone": "setting milestones",
-    "agent-stuck": "re-dispatching stuck agents",
-}
+KIND_LABELS = dict(telemetry_gen.KIND_LABELS)
 HALF_LIFE = 14 * 86400  # the gate forgets a dismissal (and an answer) by half every two weeks
 STALE = 24 * 3600     # a proactive question left unanswered this long was ignored
 LOOP_WINDOW = 24 * 3600  # window for counting repeated stucks on the same workspace + step
@@ -2026,6 +2010,14 @@ def main():
         for d in r["delivery"]:
             print(f"  {d['kind']:18} {d['policy']}")
 
+
+decisions.register_hooks(
+    promotion_said=lambda *a, **kw: promotion_said(*a, **kw),
+    promotion_never_kind=lambda *a, **kw: promotion_never_kind(*a, **kw),
+    apply_promotion_choice=lambda *a, **kw: apply_promotion_choice(*a, **kw),
+    close_open_promotions=lambda *a, **kw: close_open_promotions(*a, **kw),
+    record_autonomy_outcomes=lambda *a, **kw: record_outcomes(*a, **kw),
+)
 
 if __name__ == "__main__":
     main()

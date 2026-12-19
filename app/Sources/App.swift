@@ -17,7 +17,7 @@ import WebKit
 /// Not "sshOverride is set": a --uitest hook's override (treesHold) hands every other command to the real ssh.
 var rescanCleanupStubbed = false
 
-final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewDelegate, UNUserNotificationCenterDelegate, WKScriptMessageHandler, WKNavigationDelegate, NSMenuItemValidation, NSPopoverDelegate {
+final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewDelegate, UNUserNotificationCenterDelegate, WKScriptMessageHandler, WKNavigationDelegate, NSMenuItemValidation {
     /// A window with chat docked: 480pt of dashboard, a 320pt chat pane and the thin divider between them.
     static let paneMinWidth: CGFloat = 480 + 320 + 1
 
@@ -30,17 +30,145 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         w.setFrame(f, display: display)
     }
 
-    var item: NSStatusItem?
-    let greenlight = Core()
-    let glance = Glance()
-    var glancePop: NSPopover?
-    var glanceClosedOnIconAt = Date.distantPast
+    typealias L1 = CenterWindowController
+
+    /// Unified Center windows keyed by id (`0` is primary; `> 0` are secondary L1 windows).
+    let primaryCenter: CenterWindowController
+    var centers: [Int: CenterWindowController]
+    let menuBar = MenuBarCoordinator()
+    let dashStream = DashboardStreamCoordinator()
     var checkIn = CheckInTracker()
-    private var lastDeskSig = ""
+    var fsConfQueue = FullSendConfQueue()
+    var fsConfWebs = [String: WKWebView]()
+
+    override init() {
+        let primary = CenterWindowController(id: 0, core: Core())
+        self.primaryCenter = primary
+        self.centers = [0: primary]
+        super.init()
+        primary.configureFactories(
+            makeWindow: { [unowned self] in self.makePrimaryWindow() },
+            makeWeb: { [unowned self] in self.makeWeb() }
+        )
+        menuBar.app = self
+        dashStream.app = self
+    }
+
+    // MARK: Primary Center & Coordinator Forwarding Accessors
+    var greenlight: Core { primaryCenter.core }
+    var window: NSWindow { primaryCenter.window }
+    var windowLoaded: Bool { primaryCenter.windowLoaded }
+    var fluid: WKWebView { primaryCenter.web }
+    var chat: NSHostingView<ChatView> { primaryCenter.chat }
+    var split: Split { primaryCenter.split }
+    var chatSlot: NSView { primaryCenter.chatSlot }
+    var chatWindow: NSWindow { ensureChatWindow(for: primaryCenter) }
+    var chatWindowLoaded: Bool { primaryCenter.chatWindowLoaded }
+    var chatHidden: Bool {
+        get { primaryCenter.chatHidden }
+        set { primaryCenter.chatHidden = newValue }
+    }
+    var chatShown: Bool { primaryCenter.chatShown }
+    var l1Floor: FloorState { primaryCenter.floor }
+    var mainOnly: [String]? { primaryCenter.only }
+    var dashSync: DashboardSyncState {
+        get { primaryCenter.sync }
+        set { primaryCenter.sync = newValue }
+    }
+    var item: NSStatusItem? {
+        get { menuBar.item }
+        set { menuBar.item = newValue }
+    }
+    var glance: Glance { menuBar.glance }
+    var glancePop: NSPopover? {
+        get { menuBar.glancePop }
+        set { menuBar.glancePop = newValue }
+    }
+    var rescanning: Bool {
+        get { dashStream.rescanning }
+        set { dashStream.rescanning = newValue }
+    }
+    var dashSnapObj: [String: Any]? {
+        get { dashStream.dashSnapObj }
+        set { dashStream.dashSnapObj = newValue }
+    }
+    var serverSnapObj: [String: Any]? {
+        get { dashStream.serverSnapObj }
+        set { dashStream.serverSnapObj = newValue }
+    }
+    var localSnapObj: [String: Any]? {
+        get { dashStream.localSnapObj }
+        set { dashStream.localSnapObj = newValue }
+    }
+    var dashSnapJSON: ValidatedJSON? {
+        get { dashStream.dashSnapJSON }
+        set { dashStream.dashSnapJSON = newValue }
+    }
+    var dashProc: Process? {
+        get { dashStream.dashProc }
+        set { dashStream.dashProc = newValue }
+    }
+    var localDashProc: Process? {
+        get { dashStream.localDashProc }
+        set { dashStream.localDashProc = newValue }
+    }
+    var treesProc: Process? {
+        get { dashStream.treesProc }
+        set { dashStream.treesProc = newValue }
+    }
+    var localTreesProc: Process? {
+        get { dashStream.localTreesProc }
+        set { dashStream.localTreesProc = newValue }
+    }
+    var treesAgain: Bool {
+        get { dashStream.treesAgain }
+        set { dashStream.treesAgain = newValue }
+    }
+    var serverTreesObj: [String: Any]? {
+        get { dashStream.serverTreesObj }
+        set { dashStream.serverTreesObj = newValue }
+    }
+    var localTreesObj: [String: Any]? {
+        get { dashStream.localTreesObj }
+        set { dashStream.localTreesObj = newValue }
+    }
+    var lastTreesObj: [String: Any]? {
+        get { dashStream.lastTreesObj }
+        set { dashStream.lastTreesObj = newValue }
+    }
+    var serverPokedAt: Date {
+        get { dashStream.serverPokedAt }
+        set { dashStream.serverPokedAt = newValue }
+    }
+    var streamTreesAt: Date {
+        get { dashStream.streamTreesAt }
+        set { dashStream.streamTreesAt = newValue }
+    }
+    var treesAt: Date {
+        get { dashStream.treesAt }
+        set { dashStream.treesAt = newValue }
+    }
+    var serverTreesFetched: Bool {
+        get { dashStream.serverTreesFetched }
+        set { dashStream.serverTreesFetched = newValue }
+    }
+    var initialServerTreesDone: Bool {
+        get { dashStream.initialServerTreesDone }
+        set { dashStream.initialServerTreesDone = newValue }
+    }
+    var initialLocalTreesDone: Bool {
+        get { dashStream.initialLocalTreesDone }
+        set { dashStream.initialLocalTreesDone = newValue }
+    }
+    var metricsAsks: Int {
+        get { dashStream.metricsAsks }
+        set { dashStream.metricsAsks = newValue }
+    }
+    var treesFreshAt: Date { dashStream.treesFreshAt }
+
     var timer: Timer?
     var uitestServer: UITestServer?
     // MARK: Session persistence state (methods in WindowGeometry.swift)
-    var windowLoaded = false
     var settingsWindowLoaded = false
     var restoringSession = false
     var lastRestoredSession: SessionSnap?
@@ -141,16 +269,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         }
         Diag.launched(host: host)
         if !uitest && !selftest { offerImport() }  // a self-test must never use up the real one-time offer
-        if !uitest {
-            let s = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-            s.button?.imagePosition = .imageLeading
-            s.button?.font = .monospacedDigitSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)
-            s.button?.target = self
-            s.button?.action = #selector(click)
-            s.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
-            if let devName { s.button?.toolTip = "Dev copy of the \(devName) workspace" }
-            item = s
-        }
+        menuBar.install()
         greenlight.popoverShown = { [weak self] in NSApp.isActive && self?.chatShown == true }
         greenlight.popChat = { [weak self] in self?.popChat(out: $0) }
         greenlight.openPage = { [weak self] name in  // as the page's own openPage message
@@ -188,7 +307,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                 && { let ch = e.charactersIgnoringModifiers?.lowercased(); return ch == "v" || (Int(e.keyCode) == kVK_ANSI_V && ch?.first?.isASCII != true) }()  // the layout's V; a non-Latin layout's on the V key
             if let self, self.capture == nil, paste, let w = e.window, let c = self.stageUnder(w) { return c.pasteFiles() ? nil : e }  // voice mode's stage: ⌘V of files or an image attaches them
             guard let self, self.capture == nil, let tv = e.window?.firstResponder as? NSTextView,
-                  let c = tv.isDescendant(of: self.chat) ? self.greenlight : self.l1s.values.first(where: { tv.isDescendant(of: $0.chat) })?.c else { return e }
+                  let c = self.allCenters.first(where: { tv.isDescendant(of: $0.chat) })?.core else { return e }
             if paste, !c.editingName && !c.inboxOpen && !c.settingsOpen && c.replyingTo == nil, c.pasteFiles() { return nil }  // in the composer only  // ⌘V of files or an image attaches them
             if c.voice.on { return e }  // the stage's quick-type bar (#14): no composer history or vim keys there
             if c.historyKey(e, tv) {  // ↑↓ / ⌃R history and readline keys, ahead of vim (whose ⌃R would be redo)
@@ -211,7 +330,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         }
         pttMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp]) { [weak self] e in  // push to talk's hold key on the stage (#14)
             guard let self, Int(e.keyCode) == Voice.pttKey else { return e }
-            let held = ([self.greenlight] + self.l1s.values.map(\.c)).filter { $0.voice.holding }
+            let held = self.allCenters.map(\.core).filter { $0.voice.holding }
             if e.type == .keyUp, !held.isEmpty { held.forEach { $0.voice.pttUp() }; return nil }  // let go wherever the keys went meanwhile
             guard self.capture == nil, e.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
                   let w = e.window, let c = self.stageUnder(w), c.voice.pttOn else { return e }  // stageUnder: never while a text field has the keys
@@ -291,7 +410,6 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         }
     }
 
-    lazy var chat: NSHostingView<ChatView> = { let h = NSHostingView(rootView: ChatView(c: greenlight)); h.sizingOptions = []; return h }()  // the pane sets the width, SwiftUI fits it
     lazy var settingsHost: NSHostingView<SettingsWindowView> = { let h = NSHostingView(rootView: SettingsWindowView(c: greenlight)); h.sizingOptions = []; return h }()
     /// Settings: its own window, over whichever floor you're on; closing it leaves you there
     lazy var settingsWindow: NSWindow = {
@@ -317,7 +435,6 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     }()
     lazy var inboxHost: NSHostingView<InboxOverlay> = { let h = NSHostingView(rootView: InboxOverlay(c: greenlight)); h.sizingOptions = []; return h }()
     var settingsSub: AnyCancellable?, inboxSub: AnyCancellable?
-    lazy var fluid: WKWebView = makeWeb()
     /// Web views whose page has drawn once (the dashboard's "ready", the terminal's "painted": its restored layout is up). §10.1: a
     /// window shows only after its web view first renders, so it never flashes white or black: until then it's ordered in at alpha 0,
     /// and comes up when the page says so (or after 2 s).
@@ -389,7 +506,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     var detached = ud.stringArray(forKey: "detached")?.filter { viewTitles[$0] != nil } ?? [] { didSet { ud.set(detached, forKey: "detached") } }
     var viewWindows = [String: NSWindow]()
     var mainWebs: [WKWebView] { [fluid] + viewWindows.values.compactMap { $0.contentView as? WKWebView } }  // the main window's pick, chat and lit hexes
-    var webs: [WKWebView] { mainWebs + l1s.values.map(\.web) }
+    var webs: [WKWebView] { mainWebs + secondaryCenters.map(\.web) }
     func broadcastJS(_ fn: String, _ args: [Any] = []) { webs.forEach { $0.callJS(fn, args) } }
     func broadcastRawJSON(_ fn: String, _ payload: ValidatedJSON) { webs.forEach { $0.callJSRawJSON(fn, payload) } }
 
@@ -444,10 +561,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     /// (the window), never a text field or another pane (a terminal's ⌘V is its own), nor a pane that's hidden. Its sheets (Settings, the inbox) aren't the stage.
     func stageUnder(_ w: NSWindow) -> Core? {
         let r = w.firstResponder
-        return ([(chat as NSView, greenlight)] + l1s.values.map { ($0.chat as NSView, $0.c) }).first { v, c in
-            c.voice.on && !c.settingsOpen && !c.inboxOpen && v.window === w && !v.isHiddenOrHasHiddenAncestor && !v.visibleRect.isEmpty
+        return allCenters.first { c in
+            let v = c.chat as NSView
+            return c.core.voice.on && !c.core.settingsOpen && !c.core.inboxOpen && v.window === w && !v.isHiddenOrHasHiddenAncestor && !v.visibleRect.isEmpty
                 && (r === w || ((r as? NSView).map { $0.isDescendant(of: v) && !($0 is NSTextView) } ?? false))
-        }?.1
+        }?.core
     }
     /// Closing a view's window hands the view back to the main window.
     func attach(_ v: String) {
@@ -469,20 +587,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         if let v = viewWindows.first(where: { $0.value.contentView === web })?.key { return #"{"only":"\#(v)"}"# }
         return #"{"away":[\#(viewWindows.keys.map { "\"\($0)\"" }.joined(separator: ","))]}"#
     }
-    var picked: [String] = []  // one Chief, one set of lit hexes: every window shows the same, a window that (re)loads gets them too
-    var pickOpen = false  // and whether the lone lit hex's card opens (System One was sure, or the reply named it)
-    func pick(_ names: [String], open: Bool = false) {
-        picked = names.reduce(into: []) { if !$0.contains($1) { $0.append($1) } }
-        pickOpen = open
-        webs.forEach(pushPicks)
-    }
     /// One Chief for every window: it's told which one you were last in (a terminal's tab, the dashboard's open workspace), so
     /// "this one" or "merge it" means that workspace. The chat window itself doesn't count.
     func noteFocus(_ w: NSWindow) {
-        guard !(chatWindowLoaded && w === chatWindow), !l1s.values.contains(where: { $0.chatWin === w }), let web = w.contentView as? WKWebView ?? webs.first(where: { $0.window === w }) else { return }
+        guard !allCenters.contains(where: { $0.chatWindow === w }), let web = w.contentView as? WKWebView ?? webs.first(where: { $0.window === w }) else { return }
         let id = termWins.first { $0.value === w }?.key
         // a second Greenlight Center window tells only its own Chief; a terminal (every project) tells them all
-        let cores = l1s.values.first { $0.w === w }.map { [$0.c] } ?? (id != nil ? [greenlight] + l1s.values.map(\.c) : [greenlight])
+        let cores = l1(of: w).map { [$0.core] } ?? (id != nil ? allCenters.map(\.core) : [greenlight])
         web.evaluateJavaScript(id != nil ? "JSON.stringify(window.term && term.focusInfo && term.focusInfo())" : "JSON.stringify(window.mc && mc.focus && mc.focus())") { [weak self] r, _ in  // safety-ok: constant expressions only
             guard let self else { return }
             let o = ((r as? String).flatMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) } as? [String: Any]) ?? [:]
@@ -497,64 +608,12 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             if let k = key.1, let p = self.greenlight.pucks.first(where: { $0[key.0] as? String == k }) { self.greenlight.voice.show(workspaceSpec(p)) }
         }
     }
-    func pushPicks(_ web: WKWebView) {
-        web.dashboardJS.pick(l1(web)?.picked ?? picked, open: l1(web)?.pickOpen ?? pickOpen)
-    }
     func pushMode() { webs.forEach { $0.dashboardJS.mode(modeJSON(for: $0)) } }
-    lazy var window: NSWindow = {
-        let w = CenterWindow(contentRect: NSRect(x: 0, y: 0, width: 1280, height: 800), styleMask: [.titled, .closable, .miniaturizable, .resizable],
-                             backing: .buffered, defer: false)
-        w.title = greenlight.name
-        w.backgroundColor = dsDynamic(DS.Palette.bgCanvas)  // §10.1: the canvas, never black
-        w.titleVisibility = .hidden  // the floor bar says Center; the title stays for the Window menu and Mission Control
-        w.isReleasedWhenClosed = false  // the close button hides it; the menubar icon, Dock or ⌃⌥M bring it back
-        w.minSize = centerMinSize
-        w.animationBehavior = greenlight.rideTime > 0 ? .default : .none
-        l1Floor.at = "greenlight"; syncL1()
-        let go: (String) -> Void = { [unowned self] f in  // down from Greenlight: the Basement or the Pipe
-            floorDown(f, from: fluid); down(from: window) }  // fluid: the Basement follows it even when it's hidden (upstairs false)
-        floorGo[ObjectIdentifier(w)] = (l1Floor, go)
-        floorBar(w, Floors(s: l1Floor, look: greenlight.chromeLook, pick: { [unowned self] in l1Pick() }, go: go))
-        let root = NSView()  // the dashboard and its overlays, left of the chat
-        for v in [fluid, inboxHost] as [NSView] {
-            v.translatesAutoresizingMaskIntoConstraints = false
-            root.addSubview(v)
-            NSLayoutConstraint.activate([v.leadingAnchor.constraint(equalTo: root.leadingAnchor), v.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-                                         v.topAnchor.constraint(equalTo: root.topAnchor), v.bottomAnchor.constraint(equalTo: root.bottomAnchor)])
-        }
-        inboxHost.isHidden = true
-        inboxSub = greenlight.$inboxOpen.receive(on: RunLoop.main).sink { [weak self] open in
-            guard let self, self.inboxHost.isHidden == open else { return }
-            self.inboxHost.isHidden = !open
-            if open && !self.restoringSession { self.window.makeFirstResponder(self.inboxHost) }
-        }
-        split.isVertical = true
-        split.dividerStyle = .thin
-        split.delegate = self
-        split.addArrangedSubview(root)
-        split.addArrangedSubview(chatSlot)
-        split.setHoldingPriority(.defaultLow, forSubviewAt: 0)  // a window resize goes to the dashboard
-        split.setHoldingPriority(.defaultLow + 1, forSubviewAt: 1)
-        for (v, w, pr) in [(root, 480, NSLayoutConstraint.Priority.defaultHigh + 1), (chatSlot, 320, .defaultHigh)] as [(NSView, CGFloat, NSLayoutConstraint.Priority)] {
-            let k = v.widthAnchor.constraint(greaterThanOrEqualToConstant: w); k.priority = pr; k.isActive = true  // a window too narrow for both: the chat gives
-        }
-        w.contentView = split
-        split.layoutSubtreeIfNeeded()
-        split.setPosition(split.bounds.width - 440, ofDividerAt: 0)
-        if !uitest { split.autosaveName = "chatSplit" }  // restores a dragged divider over the default; AppKit keeps it where --uitest's ud can't remove it
-        loadFluid()
-        if !uitest {  // AppKit keeps frames in the binary's own domain (never --uitest's ud), and --uitest sets window's frame on launch
-            if w.setFrameUsingName("main") { onScreen(w) } else { w.center() }
-            w.setFrameAutosaveName("main")
-        }
-        if let saved = lastRestoredSession?.windows.first(where: { $0.id == "main" }) {
-            let f = restoredWindowFrame(saved.frame.nsRect, minSize: w.minSize, screens: NSScreen.screens.map(\.visibleFrame))
-            w.setFrame(f, display: false)
-            preZoomFrames[ObjectIdentifier(w)] = f
-        }
-        windowLoaded = true
-        return w
-    }()
+
+    /// Reads an AppKit-autosaved window frame from standard defaults (AppKit always stores frames there, even under `--uitest`).
+    func savedAppKitFrame(_ name: String) -> NSRect? {
+        savedFrame(UserDefaults.standard.string(forKey: "NSWindow Frame \(name)"))
+    }
 
     /// A dev copy: reload a page when dev.py lays down a new one (the Swift takes a rebuild, and dev.py relaunches us after it).
     var pageTimes = [String: Date](), pageTimer: Timer?
@@ -572,7 +631,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             let now = times(), moved = Set(now.filter { self.pageTimes[$0.key] != $0.value }.keys)
             self.pageTimes = now
             if moved.contains("dashboard.html") { self.webs.forEach { $0.reloadFromOrigin() } }
-            if moved.contains("stage.html") { ([self.greenlight] + self.l1s.values.map(\.c)).filter { $0.voice.on }.forEach { $0.voice.stageWeb.reloadFromOrigin() } }
+            if moved.contains("stage.html") { self.allCenters.map(\.core).filter { $0.voice.on }.forEach { $0.voice.stageWeb.reloadFromOrigin() } }
             if !moved.subtracting(["dashboard.html", "stage.html"]).isEmpty {
                 self.termWebs.forEach { $0.reloadFromOrigin() }
                 if self.standbyTermWeb != nil { self.discardStandbyTermWeb(); self.scheduleStandbyTermWeb(after: 0.4) }
@@ -599,19 +658,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         }
     }
 
-    // MARK: dashboard data (dash.py where greenlight runs, plus the local Mac)
+    // MARK: workspace & repo host routing
 
-    var rescanning = false
-    var serverFrameAt = Date.distantPast, localFrameAt = Date.distantPast  // each stream's last good frame (or its start)
-    var dashSnapObj: [String: Any]?  // newest validated snapshot (merged across server + local Mac)
-    var serverSnapObj: [String: Any]?, localSnapObj: [String: Any]?
     var repoHosts = [String: RepoHostInfo]()  // per-repo host preference & resolved target ("server" | "mac")
     var snapHostByName = [String: String](), snapHostByPath = [String: String]()
     var treeHostByName = [String: String](), treeHostByPath = [String: String]()
     var cachedWsHostByPath: [String: String] = (ud.dictionary(forKey: "wsHostByPathCache") as? [String: String]) ?? [:]
     var wsHostByName = [String: String](), wsHostByPath = [String: String]()  // rebuilt from merged trees + snapshots
-    var localScanned = false
-    var initialServerTreesDone = false, initialLocalTreesDone = isLocalHost(host)
 
     private func rebuildWorkspaceHostIndex() {
         let fresh = snapHostByPath.merging(treeHostByPath) { _, t in t }  // native trees win over snapshots
@@ -658,7 +711,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         ensureLocalDashIfNeeded()
     }
 
-    private func effectiveProjList() -> [[String: Any]] {
+    func effectiveProjList() -> [[String: Any]] {
         projList.isEmpty ? buildProjectList(saved: savedProjects, trees: [], dark: isDark, fallback: true) : projList
     }
 
@@ -668,25 +721,18 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
 
     private func syncHostForActiveWindows(clearOnChange: Bool) {
         let list = effectiveProjList(), saved = savedProjects
-        let mainTarget = resolveProjectHost(only: l1Only ?? mainOnly, projList: list, savedProjects: saved, repoHosts: repoHosts)
-        if clearOnChange && mainTarget != greenlight.chatHost {
-            let label = projectChip(only: mainOnly, projList: list, projectsLoaded: true).text
-            greenlight.switchProject(to: mainTarget, label: label)
-        } else if !clearOnChange && canSyncSilently(greenlight) {
-            greenlight.syncChatHost(mainTarget)
-        }
-        for l in l1s.values {
-            let target = resolveProjectHost(only: live(l.only) ?? l.only, projList: list, savedProjects: saved, repoHosts: repoHosts)
-            if clearOnChange && target != l.c.chatHost {
-                let label = projectChip(only: l.only, projList: list, projectsLoaded: true).text
-                l.c.switchProject(to: target, label: label)
-            } else if !clearOnChange && canSyncSilently(l.c) {
-                l.c.syncChatHost(target)
+        for c in allCenters {
+            let target = resolveProjectHost(only: live(c.only) ?? c.only, projList: list, savedProjects: saved, repoHosts: repoHosts)
+            if clearOnChange && target != c.core.chatHost {
+                let label = projectChip(only: c.only, projList: list, projectsLoaded: true).text
+                c.core.switchProject(to: target, label: label)
+            } else if !clearOnChange && canSyncSilently(c.core) {
+                c.core.syncChatHost(target)
             }
         }
     }
 
-    private func indexSnapshotHosts(_ obj: [String: Any], fallbackHost: String) {
+    func indexSnapshotHosts(_ obj: [String: Any], fallbackHost: String) {
         var byName = [String: String](), byPath = [String: String]()
         for p in obj["pucks"] as? [[String: Any]] ?? [] where p["nativeHost"] as? Bool != false {
             let h = (p["_runHost"] as? String) ?? fallbackHost
@@ -712,386 +758,34 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                                     reconciled: greenlight.sendsReconciled)
     }
 
-    private func publishDashSnap(heartbeat: Bool = false) {
-        Diag.enter("publishDashSnap"); defer { Diag.leave() }
-        let dual = !isLocalHost(host) && localSnapObj != nil
-        let obj: [String: Any], js: ValidatedJSON
-        let compact = heartbeat && dashSnapObj != nil
-        if compact, var current = dashSnapObj {
-            let source = dual
-                ? mergedDashboardMetadata(serverSnapObj, localSnapObj, primaryHost: host, secondaryHost: "local")
-                : serverSnapObj ?? localSnapObj ?? [:]
-            var patch = [String: Any]()
-            for key in ["ts", "usage", "hostMetrics", "halves"] {
-                current[key] = source[key]
-                patch[key] = source[key]
-            }
-            guard let encoded = encodeJSONLiteral(patch) else { return }
-            obj = current
-            js = encoded
-            dashSnapJSON = nil  // a newly ready window must replay the updated full object
-        } else {
-            let full = dual
-                ? mergeSnapshots(serverSnapObj, localSnapObj, primaryHost: host, secondaryHost: "local")
-                : serverSnapObj ?? localSnapObj
-            guard let full, let encoded = encodeJSONLiteral(full) else { return }
-            obj = full
-            js = encoded
-            indexSnapshotHosts(obj, fallbackHost: host)
-            dashSnapJSON = js
-        }
-        dashSnapObj = obj
-        greenlight.updateUsageCaps(obj["usage"] as? [[String: Any]])
-        let snapMetrics = hostMetricsOf(serverSnapObj, !isLocalHost(host) ? localSnapObj : nil, primaryHost: host, secondaryHost: "local")
-        syncHostMetrics(snapMetrics, pushToTerm: true)
-        // nil means the rows did not change. An empty array still clears every consumer.
-        let rows = compact ? nil : (obj["pucks"] as? [[String: Any]] ?? [])
-        updateDashboardWork(rows)
-        syncGlance(pucks: rows, usage: obj["usage"] as? [[String: Any]], refreshPucks: rows != nil)
-        if rows != nil && (greenlight.inboxOpen || glancePop?.isShown == true) { greenlight.objectWillChange.send() }
-        for w in webs where readyDash.contains(ObjectIdentifier(w)) {
-            let id = ObjectIdentifier(w)
-            if !compact || isWebVisible(w) {
-                dirtyDashWebs.remove(id)
-                if compact { w.dashboardJS.heartbeat(js) } else { w.dashboardJS.update(js) }
-            } else {
-                dirtyDashWebs.insert(id)
-            }
-        }
+    // MARK: Dashboard & Trees Streaming Forwarding (implemented in DashboardStreamCoordinator.swift)
+
+    @discardableResult
+    func applyUsageUpdate(_ freshUsage: [[String: Any]], from sourceHost: String, forTerminal: Bool = false) -> [[String: Any]] {
+        dashStream.applyUsageUpdate(freshUsage, from: sourceHost, forTerminal: forTerminal)
     }
-
-    /// Applies freshly fetched usage from `sourceHost` to both Center and Basement caches and republishes immediately.
-    /// Returns the merged usage list now live for the requesting surface (Basement when `forTerminal`, else Center).
-    @discardableResult func applyUsageUpdate(_ freshUsage: [[String: Any]], from sourceHost: String, forTerminal: Bool = false) -> [[String: Any]] {
-        let onSecondary = isLocalHost(sourceHost) && !isLocalHost(host)
-        var updatedSnap = false, updatedTrees = false
-        if onSecondary {
-            if var snap = localSnapObj { snap["usage"] = freshUsage; localSnapObj = snap; updatedSnap = true }
-            if var trees = localTreesObj { trees["usage"] = freshUsage; localTreesObj = trees; updatedTrees = true }
-        } else {
-            if var snap = serverSnapObj { snap["usage"] = freshUsage; serverSnapObj = snap; updatedSnap = true }
-            if var trees = serverTreesObj { trees["usage"] = freshUsage; serverTreesObj = trees; updatedTrees = true }
-        }
-        if serverSnapObj != nil || localSnapObj != nil {
-            publishDashSnap(heartbeat: true)
-        } else {
-            greenlight.updateUsageCaps(freshUsage)
-            glance.update(usage: freshUsage, asked: askedWorkspaces)
-        }
-        if serverTreesObj != nil || localTreesObj != nil {
-            publishTrees()
-        }
-        let dashUsage = updatedSnap ? (dashSnapObj?["usage"] as? [[String: Any]]) : nil
-        let treesUsage = updatedTrees ? (lastTreesObj?["usage"] as? [[String: Any]]) : nil
-        return (forTerminal ? (treesUsage ?? dashUsage) : (dashUsage ?? treesUsage)) ?? freshUsage
-    }
-
-    private var usageResetGate = UsageResetGate()
-
-    /// Executes a confirmed on-demand subscription usage reset via `dash.py usage-reset` on the owning host (issue 701).
     func runUsageReset(_ b: [String: Any], from web: WKWebView?, forTerminal: Bool, fallbackHost: String) {
-        let sendResult: (WKWebView?, [String: Any]) -> Void = { target, payload in
-            if forTerminal { target?.terminalJS.usageResetResult(payload) } else { target?.dashboardJS.usageResetResult(payload) }
-        }
-        let provider = (b["provider"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let sub = (b["subscription"] as? String ?? "default").trimmingCharacters(in: .whitespacesAndNewlines)
-        guard isValidUsageToken(provider), sub == "default" || isValidUsageToken(sub) else {
-            sendResult(web, ["ok": false, "status": "failed", "uncertain": false,
-                             "provider": provider, "subscription": sub,
-                             "message": "Invalid provider or subscription identifier."])
-            return
-        }
-        var reqBody = [String: Any]()
-        if let cid = b["creditId"] as? String, isValidResetToken(cid) { reqBody["credit_id"] = cid }
-        if let idem = b["idempotencyKey"] as? String, isValidResetToken(idem) { reqBody["idempotency_key"] = idem }
-        let bodyJSON: String = {
-            guard !reqBody.isEmpty, let data = try? JSONSerialization.data(withJSONObject: reqBody),
-                  let str = String(data: data, encoding: .utf8) else { return "{}" }
-            return str
-        }()
-        let explicitHost = b["host"] as? String
-        let serverUsage = (serverSnapObj?["usage"] as? [[String: Any]]) ?? (serverTreesObj?["usage"] as? [[String: Any]])
-        let localUsage = (localSnapObj?["usage"] as? [[String: Any]]) ?? (localTreesObj?["usage"] as? [[String: Any]])
-        let h = resolveUsageHost(
-            provider: provider, explicit: explicitHost,
-            serverUsage: serverUsage, localUsage: localUsage,
-            primaryHost: host, fallbackHost: fallbackHost
-        )
-        guard let gateKey = usageResetGate.begin(host: h, provider: provider, subscription: sub) else {
-            sendResult(web, ["ok": false, "status": "failed", "uncertain": false,
-                             "provider": provider, "subscription": sub,
-                             "message": "A usage reset is already in progress for this subscription."])
-            return
-        }
-        greenlight.active()
-        var out = ""
-        ssh("\(pyCmd(on: h))/dash.py usage-reset \(shellQuote(provider)) \(shellQuote(sub))", on: h, stdin: bodyJSON,
-            onLine: { out += $0 }, onExit: { [weak self, weak web] code in
-            self?.usageResetGate.end(gateKey)
-            let parsed = out.hasPrefix("{") ? out.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } : nil
-            if var obj = parsed, JSONSerialization.isValidJSONObject(obj) {
-                if let fresh = obj["usage"] as? [[String: Any]], let self {
-                    obj["usage"] = self.applyUsageUpdate(fresh, from: h, forTerminal: forTerminal)
-                }
-                sendResult(web, obj)
-            } else {
-                let hostLabel = hostDisplayName(h)
-                let fallback: [String: Any] = [
-                    "ok": false, "status": "uncertain", "uncertain": true,
-                    "provider": provider, "subscription": sub,
-                    "message": "Reset outcome is uncertain: couldn't reach \(hostLabel) to confirm whether the reset completed (exit \(code)). Check your usage before trying again.",
-                ]
-                sendResult(web, fallback)
-            }
-        })
+        dashStream.runUsageReset(b, from: web, forTerminal: forTerminal, fallbackHost: fallbackHost)
     }
-
-    /// A fresh greenlight scan, at launch and from the footer's ↻; the stream picks up the new last.json.
-    func rescan() {
-        guard !rescanning else { return }
-        rescanning = true
-        greenlight.log(.greenlight, "Greenlight", .action, "rescanning every workspace")
-        restartSilentStreams()
-        let h = host
-        ssh("\(py)/greenlight.py scan >/dev/null", onExit: { [weak self] code in
-            self?.greenlight.acted("Greenlight", "rescan", code, "", tell: false)  // the board, not a workspace: nothing for Chief
-            DispatchQueue.main.async {
-                self?.rescanning = false; self?.webs.forEach { $0.dashboardJS.rescanned(code) }
-                self?.termWebs.forEach { $0.terminalJS.rescanned(code) }; self?.wantTrees(.action, only: .server)  // the Basement's footer: its ↻ stops, the new scan time follows
-                if code == 0 { self?.cleanupOnRescan(on: h) }
-            }
-        })
-        // the Mac's scan isn't waited on: the page waits for its scan time to move (or 15 s past the server's), its failure shows as its scan_error
-        if macSide {
-            localScanned = true
-            scanThenCleanUpLocal()
-        }
-    }
-
-    /// The Mac's own refresh, not waited on: its scan, then (if it worked) its cleanup.
-    private func scanThenCleanUpLocal() {
-        ssh("\(pyCmd(on: "local"))/greenlight.py scan >/dev/null", on: "local", onExit: { [weak self] code in
-            if code == 0 { DispatchQueue.main.async { self?.cleanupOnRescan(on: "local") } }
-        })
-    }
-
-    /// A refresh deletes finished workspaces too: cleanup.py apply --rescan (all of its checks; skipped during a tick), after its own scan
-    /// so the two never race, not waited on, so the spinner doesn't wait and a cleanup error can't fail the refresh. The board drops a
-    /// deleted workspace from the live list by itself; the Basement's trees are pushed again once it's done.
-    /// Never from a test run or a dev copy (scripts/dev.py: the real state): they would delete the machine's real workspaces.
-    private func cleanupOnRescan(on h: String) {
-        guard rescanCleanupStubbed || (!uitest && !selftest && devDir == nil) else { return }
-        ssh("\(pyCmd(on: h))/cleanup.py apply --rescan >/dev/null 2>&1", on: h, onExit: { [weak self] _ in
-            DispatchQueue.main.async { self?.wantTrees(.action, only: treesSide(of: h)) }
-        })
-    }
-
-    /// Refresh restarts a stream that sent no snapshot for 30 s (a hung ssh, a dash.py that only errs; a healthy one sends every ~8 s): its onExit starts it again.
-    private func restartSilentStreams() {
-        let quiet: (Date) -> Bool = { Date().timeIntervalSince($0) > 30 }
-        if quiet(serverFrameAt), let p = dashProc, p.isRunning { p.terminate() }
-        if quiet(localFrameAt), let p = localDashProc, p.isRunning { p.terminate() }
-    }
-
-    var dashProc: Process?, localDashProc: Process?
-    var dashSnapJSON: ValidatedJSON?
-    var serverStreamState = DashStreamState(), localStreamState = DashStreamState()
-    var fsConfQueue = FullSendConfQueue()
-    var fsConfWebs = [String: WKWebView]()
-    private var lastServerResyncAt = Date.distantPast, lastLocalResyncAt = Date.distantPast
-
-    private var waitingForFirstFrame = false
-
-    /// The first --trees frame already lists the workspaces. Give it a head start
-    /// over the first tick and visit, with a bounded fallback for each missing host.
-    private func startDashboardStreams() {
-        waitingForFirstFrame = true
-        paneReplay.start()
-        streamDash()
-        if macSide { streamLocalDash() }
-        DispatchQueue.main.asyncAfter(deadline: .now() + TreesPolicy.firstFrameWait) { [weak self] in
-            guard let self else { return }
-            self.waitingForFirstFrame = false
-            self.fetchMissingInitialTrees()
-        }
-    }
-
-    private func fetchMissingInitialTrees(only: TreesSide? = nil) {
-        let server = only != .mac && !initialServerTreesDone && treesProc == nil
-        let local = only != .server && macSide && !initialLocalTreesDone && localTreesProc == nil
-        if server || local { pushTrees(server: server, local: local) }
-    }
-
-    private struct UncheckedBox<T>: @unchecked Sendable { let value: T }
-    private let streamParseQ = DispatchQueue(label: "greenlight.stream.parse", qos: .userInitiated)
-    private var dirtyDashWebs = Set<ObjectIdentifier>(), dirtyTermWebs = Set<ObjectIdentifier>()
-    private var lastTreesJSON: ValidatedJSON?
-    private var lastTermMetricsSig = "", lastProjectsSig = ""
-    private var serverStreamGen: UInt64 = 0, localStreamGen: UInt64 = 0
-
-    private func isWebVisible(_ w: WKWebView) -> Bool {
-        guard let win = w.window else { return true }
-        return win.isVisible
-    }
-
-    private func flushDirtyWebs() {
-        if !dirtyDashWebs.isEmpty {
-            let liveDash = Set(webs.map(ObjectIdentifier.init))
-            dirtyDashWebs.formIntersection(liveDash)
-            if !dirtyDashWebs.isEmpty, let payload: ValidatedJSON = dashSnapJSON ?? dashSnapObj.flatMap({ encodeJSONLiteral($0) }) {
-                if dashSnapJSON == nil { dashSnapJSON = payload }
-                for w in webs {
-                    let id = ObjectIdentifier(w)
-                    if dirtyDashWebs.contains(id), readyDash.contains(id), isWebVisible(w) {
-                        dirtyDashWebs.remove(id)
-                        w.dashboardJS.update(payload)
-                    }
-                }
-            }
-        }
-        if !dirtyTermWebs.isEmpty {
-            let liveTerm = Set(termWebs.map(ObjectIdentifier.init))
-            dirtyTermWebs.formIntersection(liveTerm)
-            if !dirtyTermWebs.isEmpty, let payload: ValidatedJSON = lastTreesJSON ?? lastTreesObj.flatMap({ encodeJSONLiteral($0) }) {
-                if lastTreesJSON == nil { lastTreesJSON = payload }
-                for w in termWebs {
-                    let id = ObjectIdentifier(w)
-                    if dirtyTermWebs.contains(id), isWebVisible(w) {
-                        dirtyTermWebs.remove(id)
-                        w.terminalJS.workspaces(payload)
-                    }
-                }
-            }
-        }
-    }
-
-    func streamDash() {
-        serverFrameAt = Date()
-        serverStreamState.reset()
-        serverStreamGen &+= 1
-        let gen = serverStreamGen
-        dashProc = ssh("\(pyCmd(on: host, env: "GREENLIGHT_STREAM_DELTA=1"))/dash.py stream 5 --trees", mux: false, keepStdin: true,
-                       onLine: { [weak self] l in self?.enqueueDashFrame(l, server: true, gen: gen) },
-                       onExit: { [weak self] _ in
-            self?.closeStdin(self?.dashProc)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 10) { self?.streamDash() }
-        })
-    }
-    /// A stream's poke pipe (keepStdin), closed once it ends rather than whenever its Process is released.
-    private func closeStdin(_ p: Process?) { try? (p?.standardInput as? Pipe)?.fileHandleForWriting.close() }
-
-    func ensureLocalDashIfNeeded() {
-        guard macSide, localDashProc == nil else { return }
-        if !localScanned {
-            localScanned = true
-            scanThenCleanUpLocal()
-        }
-        streamLocalDash()
-    }
-
-    func streamLocalDash() {
-        guard macSide else { return }
-        localFrameAt = Date()
-        localStreamState.reset()
-        localStreamGen &+= 1
-        let gen = localStreamGen
-        localDashProc = ssh("\(pyCmd(on: "local", env: "GREENLIGHT_STREAM_DELTA=1"))/dash.py stream 5 --trees", on: "local", mux: false, keepStdin: true,
-                            onLine: { [weak self] l in self?.enqueueDashFrame(l, server: false, gen: gen) }, onExit: { [weak self] _ in
-            self?.closeStdin(self?.localDashProc)
-            self?.localDashProc = nil
-            DispatchQueue.main.asyncAfter(deadline: .now() + 10) { self?.ensureLocalDashIfNeeded() }
-        })
-    }
-
-    private func enqueueDashFrame(_ l: String, server: Bool, gen: UInt64) {
-        guard l.hasPrefix("{") else { return }
-        streamParseQ.async { [weak self] in
-            guard let d = l.data(using: .utf8),
-                  let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { return }
-            let box = UncheckedBox(value: obj)
-            DispatchQueue.main.async {
-                guard let self, gen == (server ? self.serverStreamGen : self.localStreamGen) else { return }
-                self.dashFrameParsed(box.value, server: server)
-            }
-        }
-    }
-
-    /// One `dash.py stream --trees` line (full snapshot, compact `heartbeat`, or partial `delta`), from server or local Mac.
-    func dashFrame(_ l: String, server: Bool) {
-        guard l.hasPrefix("{"), let d = l.data(using: .utf8), let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { return }
-        dashFrameParsed(obj, server: server)
-    }
-
-    private func dashFrameParsed(_ obj: [String: Any], server: Bool) {
-        Diag.enter("dashFrame"); defer { Diag.leave() }
-        let action = server ? serverStreamState.apply(obj) : localStreamState.apply(obj)
-        switch action {
-        case let .error(errObj, basement):
-            if let b = basement { takeTrees(b, server: server) }
-            else if waitingForFirstFrame { fetchMissingInitialTrees(only: server ? .server : .mac) }
-            if server && serverSnapObj == nil && localSnapObj == nil {
-                for w in webs where readyDash.contains(ObjectIdentifier(w)) { w.dashboardJS.update(errObj) }
-            }
-        case let .heartbeat(_, _, paneEvents, fresh):
-            noteFrame(server: server, listingFresh: fresh, listedAt: obj["listedAt"])
-            acceptSnapshot(nil, server: server)
-            deliverPaneEvents(paneEvents, server: server)
-        case .resyncNeeded:
-            // Sequence gap or missing thumbs cache: gracefully force a full resync without tight restart loops.
-            let now = Date()
-            if server {
-                guard now.timeIntervalSince(lastServerResyncAt) > 5 else { return }
-                lastServerResyncAt = now
-                serverStreamState.reset()
-                serverStreamGen &+= 1
-                if let p = dashProc, p.isRunning { p.terminate() } else { pushTrees(server: true, local: false) }
-            } else {
-                guard now.timeIntervalSince(lastLocalResyncAt) > 5 else { return }
-                lastLocalResyncAt = now
-                localStreamState.reset()
-                localStreamGen &+= 1
-                if let p = localDashProc, p.isRunning { p.terminate() } else { pushTrees(server: false, local: true) }
-            }
-        case let .update(snap, basement, _, basementChanged, fresh, paneEvents):
-            noteFrame(server: server, listingFresh: fresh && !basementChanged, listedAt: obj["listedAt"])
-            if basementChanged, let basement {
-                takeTrees(basement, server: server)
-                if server { serverTreesFetched = false } else { localTreesFetched = false }
-            } else {
-                if waitingForFirstFrame && !fresh { fetchMissingInitialTrees(only: server ? .server : .mac) }
-                deliverPaneEvents(paneEvents, server: server)
-            }
-            acceptSnapshot(snap, server: server)
-        }
-    }
-
-    private func noteFrame(server: Bool, listingFresh: Bool, listedAt: Any?) {
-        let now = Date()
-        if server { serverFrameAt = now } else { localFrameAt = now }
-        guard listingFresh else { return }
-        if server { streamTreesAt = now } else { localStreamTreesAt = now }
-        retakeStreamTrees(server: server, listedAt: listedAt)
-    }
-
-    private func acceptSnapshot(_ board: [String: Any]?, server: Bool) {
-        // Heartbeats and sidebar-only deltas already applied their metadata to the host's snapshot.
-        guard let snap = board ?? (server ? serverStreamState.lastSnap : localStreamState.lastSnap) else { return }
-        if server { serverSnapObj = snap } else { localSnapObj = snap }
-        publishDashSnap(heartbeat: board == nil)
-    }
-
-    /// An event can arrive even if listing the worktrees failed. Deliver it without advancing the listing clock.
-    private func deliverPaneEvents(_ events: [[String: Any]]?, server: Bool) {
-        guard let events, !events.isEmpty else { return }
-        var payload = (server ? serverTreesObj : localTreesObj) ?? [:]
-        payload["pane_events"] = events
-        takeTrees(payload, server: server, refreshClock: false)
+    func rescan() { dashStream.rescan() }
+    func startDashboardStreams() { dashStream.startDashboardStreams() }
+    func flushDirtyWebs() { dashStream.flushDirtyWebs() }
+    func streamDash() { dashStream.streamDash() }
+    func ensureLocalDashIfNeeded() { dashStream.ensureLocalDashIfNeeded() }
+    func streamLocalDash() { dashStream.streamLocalDash() }
+    func dashFrame(_ l: String, server: Bool) { dashStream.dashFrame(l, server: server) }
+    func takeTrees(_ b: [String: Any], server: Bool, refreshClock: Bool = true) { dashStream.takeTrees(b, server: server, refreshClock: refreshClock) }
+    func wantTrees(_ ask: TreesAsk, only: TreesSide? = nil) { dashStream.wantTrees(ask, only: only) }
+    func pokeStream(_ side: TreesSide) -> Bool { dashStream.pokeStream(side) }
+    func askBridgeMetrics() { dashStream.askBridgeMetrics() }
+    @discardableResult
+    func pushTrees(server: Bool = true, local: Bool = true) -> (server: Bool, mac: Bool) {
+        dashStream.pushTrees(server: server, local: local)
     }
 
     var dashboardWork = DashboardWork()
 
     var pushedDark = false, pushedMotion = 0.6
-    var dashSync = DashboardSyncState()
     var termSync = TerminalSyncState()
     var pushedBell: String {
         get { dashSync.bell }
@@ -1142,31 +836,24 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         _ = menu("Help", [("Report a Bug…", "appReportBug", "")], target: self)
         NSApp.mainMenu = bar
     }
-    /// The Greenlight Center window `k` is: the main one (nil L1; a view it gave its own window, or its popped-out chat, too) or another;
-    /// nil for any other window.
-    func l1Of(_ k: NSWindow?) -> (l: L1?, w: NSWindow)? {
-        guard let k else { return nil }
-        if k === window || k === chat.window || viewWindows.values.contains(k) { return (nil, k) }  // the main chat, popped out, is its too
-        return centerL1(k).map { ($0, $0.w) }  // an L1's popped-out chat: that L1's
-    }
     @objc func appNewWindow() { newWindow(in: NSApp.keyWindow) }
     /// ⌘N makes another of the window you're in: in Greenlight Center, another Greenlight Center with its projects; else a terminal window.
     func newWindow(in k: NSWindow?) {
-        if let c = l1Of(k) { newL1(c.l.map(\.only) ?? mainOnly, from: c.w); return }  // an L1 on All projects (nil) stays All
+        if let ctx = centerContext(for: k) { newL1(ctx.center.only, from: ctx.window); return }  // an L1 on All projects (nil) stays All
         let tid = termWins.first { $0.value === k }?.key
         newTermWindow(tid.map(termOnly) ?? (upstairs ? mainOnly : termOnly(0)), from: tid == nil ? nil : k)  // the projects of the terminal you're in, else the floor that's up
     }
-    @objc func appNewL1() { newL1(l1Of(NSApp.keyWindow)?.l.map(\.only) ?? mainOnly, from: NSApp.keyWindow) }  // the projects of the one you're in
+    @objc func appNewL1() { newL1(centerContext(for: NSApp.keyWindow)?.center.only ?? mainOnly, from: NSApp.keyWindow) }  // the projects of the one you're in
     /// ⌘⇧N: Open projects, on New window, in the window you're in. Its pages answer the key themselves; this is for the chat pane, a
     /// title bar or the Window menu. Anywhere else: Greenlight Center's.
     @objc func appOpenProjects() { openProjects(in: NSApp.keyWindow) }
     /// Greenlight Center up and key, for a dialog in it: show() leaves a popped-out chat in front (placeChat), so the main window comes after.
     func frontMain() { show(); if !window.isKeyWindow { presentWindow(window, activate: false) } }  // --uitest: ordered back, as ever
     func openProjects(in k: NSWindow?) {
-        if let c = l1Of(k) {
-            if let l = c.l, !l.w.isKeyWindow { presentWindow(l.w, activate: false) }  // from its popped-out chat: up comes its window, as the main one's
-            else if c.l == nil, c.w !== window, !viewWindows.values.contains(c.w) { frontMain() }  // the popped-out chat: its dialog is the main window's, so up it comes
-            l1Pick(here: false, in: c.l, on: c.w.contentView as? WKWebView); return
+        if let ctx = centerContext(for: k) {
+            if !ctx.center.isPrimary, !ctx.center.window.isKeyWindow { presentWindow(ctx.center.window, activate: false) }  // from its popped-out chat: up comes its window, as the main one's
+            else if ctx.center.isPrimary, ctx.window !== window, !viewWindows.values.contains(ctx.window) { frontMain() }  // the popped-out chat: its dialog is the main window's, so up it comes
+            l1Pick(here: false, in: ctx.center, on: ctx.window.contentView as? WKWebView); return
         }
         if let k, termWins.values.contains(k) { (k.contentView as? WKWebView)?.terminalJS.newWindowIfFree(); return }  // not over its dialog, palette or a rename
         frontMain(); l1Pick(here: false)  // Settings, the inbox…: Greenlight Center's, in front
@@ -1188,7 +875,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             self.greenlight.settingsTab = "Import"; self.appSettings()
         }
     }
-    @objc func appReload() { loadFluid(l1s.values.first { $0.w.isKeyWindow }?.web) }
+    @objc func appReload() { loadFluid(secondaryCenters.first { $0.window.isKeyWindow }?.web) }
 
     /// Help › Report a Bug…: a title and description, then the full issue diag.py would file (its trail, re-checked for
     /// leaks on greenlight's host), then Save… or File on GitHub. Nothing leaves this Mac before that last click.
@@ -1526,7 +1213,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         paletteRun(web, ["openWs", payload])
     }
     /// The second Greenlight Center window the palette opened over, if it did: a jump down from it comes back up to it.
-    private var paletteL1: NSWindow? { centerL1(paletteReturnWindow)?.w }  // over its popped-out chat too
+    private var paletteL1: NSWindow? { centerL1(paletteReturnWindow)?.window }  // over its popped-out chat too
     /// The Greenlight Center the palette opened over (the main one or a second), if it did: a way down leaves that one.
     private var paletteCenter: NSWindow? { paletteReturnWindow === window ? window : paletteL1 }
     private func paletteTargetTermWeb() -> WKWebView? {
@@ -1651,15 +1338,15 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     func live(in k: NSWindow?) {
         let v = liveVoice
         if v.on || v.starting { return v.toggle() }
-        let l = centerL1(k)
-        if let l { setChat(l, hidden: false) } else { setChat(hidden: false) }
+        let target = centerL1(k) ?? primaryCenter
+        setChat(target, hidden: false)
         NSApp.activate(ignoringOtherApps: true)
-        (l?.c.voice ?? greenlight.voice).toggle()
+        target.core.voice.toggle()
     }
     @objc func appMuteMic() {  // ⇧⌘M: voice mode's mic, muted or not. Shows the chat, whose mic knob and status say which
         let v = liveVoice
         guard v.on else { return }
-        if let l = l1s.values.first(where: { $0.c.voice === v }) { if !l.chatShown { setChat(l, hidden: false) } } else if !chatShown { setChat(hidden: false) }
+        if let c = allCenters.first(where: { $0.core.voice === v }), !c.chatShown { setChat(c, hidden: false) }
         v.toggleMic()
     }
     /// The appearance choices: (stored value, menu and picker title).
@@ -1685,24 +1372,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     /// The window a menu key acts in: the key one (--uitest's menuItem: the one it names), or the one the palette opened over while
     /// the palette has the keys.
     var keyCenterWindow: NSWindow? { (uitestKeyWindow ?? NSApp.keyWindow).flatMap { $0 === palettePanel ? paletteReturnWindow : $0 } }
-    /// The second Greenlight Center window `k` is, or whose chat `k` is (popped out); nil for any other window.
-    func centerL1(_ k: NSWindow?) -> L1? { k.flatMap { k in l1s.values.first { $0.w === k || $0.chatWin === k } } }
-    /// l: an L1's chat; nil: the main one's. active: the app's in front (a click on a page's toggle is in it), else a shown chat stays.
-    func toggleChat(in l: L1?, active: Bool = true) {  // the menu and the page can both catch one ⌘⇧C: count it once
-        if Date().timeIntervalSince(lastToggle) < 0.3 { return }
-        lastToggle = Date()
-        let hide = (l?.chatShown ?? chatShown) && active
-        if let l { setChat(l, hidden: hide) } else { setChat(hidden: hide) }
-        if !hide { NSApp.activate(ignoringOtherApps: true) }
-    }
 
-    // MARK: the chat: the main window's right pane, or its own window (⧉ in its header; closing that window docks it back)
+    // MARK: the chat: right pane or popped-out window (unified management in CenterWindowController.swift)
 
-    var chatHidden = ud.bool(forKey: "chatPaneHidden") { didSet { ud.set(chatHidden, forKey: "chatPaneHidden") } }  // new key: the pane starts open
-    let split = Split()
     /// ponytail: NSSplitView leaves its old divider drawn over the web view after a move; draw none, the pane draws its own edge.
     class Split: NSSplitView { override var dividerColor: NSColor { .clear } }
-    lazy var chatSlot: NSView = { let v = App.chatPane(); v.isHidden = chatHidden || greenlight.chatOut; return v }()
     /// A Greenlight Center window's chat pane (the main one's and each L1's): the chat goes in under its 1px left edge.
     static func chatPane() -> NSView {
         let v = NSView(), edge = NSBox()
@@ -1720,44 +1394,6 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         NSLayoutConstraint.activate([chat.leadingAnchor.constraint(equalTo: home.leadingAnchor), chat.trailingAnchor.constraint(equalTo: home.trailingAnchor),
                                      chat.topAnchor.constraint(equalTo: home.topAnchor), chat.bottomAnchor.constraint(equalTo: home.bottomAnchor)])
     }
-    var chatShown: Bool { greenlight.chatOut ? chatWindowLoaded && chatWindow.isVisible : window.isVisible && !chatSlot.isHidden }
-
-    func setChat(hidden: Bool) {
-        if !greenlight.prompting { greenlight.hint = "" }  // a hovered control going away sends no hover-exit
-        chatHidden = hidden
-        if !hidden { greenlight.inboxOpen = false }  // asking for the chat closes the inbox
-        placeChat()
-    }
-    func popChat(out: Bool) {
-        if !greenlight.prompting { greenlight.hint = "" }  // the pop knob moves out from under the cursor: no hover-exit comes
-        greenlight.chatOut = out
-        if !out && chatWindowLoaded { chatWindow.orderOut(nil) }
-        chatHidden = false
-        placeChat()
-        if !out { window.makeKeyAndOrderFront(nil) }  // back on the right wall: show it there
-    }
-
-    /// Puts the chat view where it belongs: the pane, or its window; hidden if `chatHidden`.
-    func placeChat(present: Bool = true) {
-        let home = greenlight.chatOut ? chatWindow.contentView! : chatSlot
-        if chat.superview !== home { App.dock(chat, in: home) }
-        let pane = !greenlight.chatOut && !chatHidden
-        window.minSize = centerMinSize; termWins[0]?.minSize = centerMinSize  // one size for every floor: the Basement's can't go below Center's
-        if pane { App.widen(window, to: App.paneMinWidth, display: window.isVisible); termWins[0].map { App.widen($0, to: App.paneMinWidth, display: $0.isVisible) } }
-        if chatSlot.isHidden == pane {
-            chatSlot.isHidden = !pane
-            split.adjustSubviews(); split.layoutSubtreeIfNeeded()
-            if termOrb.isVisible { placeOrb(termOrb) }
-        }
-        if pane && chatSlot.frame.width < 320 { App.defaultDivider(split) }  // a restored collapse comes back a sliver
-        if greenlight.chatOut && !chatHidden { if present { chatWindow.makeKeyAndOrderFront(nil) } } else if greenlight.chatOut { chatWindow.orderOut(nil) }
-        if !chatHidden { greenlight.missed = 0 }
-        tick()  // the dashboard's chat toggle
-        scheduleSessionSave()
-    }
-
-    var chatWindowLoaded = false
-    lazy var chatWindow: NSWindow = { let w = makeChatWindow(greenlight.name, frame: "chat"); chatWindowLoaded = true; return w }()
     /// A chat's own window (its pop-out knob): the main chat's, or an L1's; closing it docks the chat back.
     func makeChatWindow(_ title: String, frame name: String) -> NSWindow {
         let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 440, height: 680), styleMask: [.titled, .closable, .miniaturizable, .resizable],
@@ -1780,41 +1416,25 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
 
     // MARK: L1's projects: the Open projects dialog B1/B2 have (in the dashboard page), built at launch from projects.json + dash.py trees
 
-    let l1Floor = FloorState()
     var projList = [[String: Any]]()  // id ("" No Man's Land), name, color, repos, paths (its worktrees), busy
     var projectsLoaded = false  // true once dash.py trees (or a terminal page with trees) has listed the projects
-    var lastTreesObj: [String: Any]?  // newest valid dash.py trees payload, replayed to terminal pages and recomputed on project/theme changes
+    private var lastProjectsSig = ""
     var paneReplay = PaneReplay()  // the current refresh's pane states, every host's, for a page that loads (each publish carries only its own)
     var readyDash = Set<ObjectIdentifier>(), waitingDash = Set<ObjectIdentifier>()  // dashboard webviews that have received mc.paths vs ones waiting on projectsLoaded
-    /// The main Greenlight Center's own pick, apart from its Basement's (termOnly0); nil: all projects. Saved as an array ([]: all) so
-    /// launch can tell a key never written (seeded once from termOnly0) from All.
-    var mainOnly: [String]? { livePick(ud.array(forKey: "centerOnly") as? [String], known: nil) }
-    /// A Greenlight Center window's pick (l: an L1; nil: the main one), changed: that window and its Chief, never another window.
-    func setPick(_ only: [String]?, in l: L1? = nil) {
-        let old = livePick(l.map(\.only) ?? mainOnly, known: nil), only = livePick(only, known: nil)  // none ticked is all: never stored empty
-        if let l { l.only = only; saveL1s() } else { ud.set(only ?? [], forKey: "centerOnly") }
-        syncL1(); syncDashPaths()
-        invalidateScopedSurfaces()
-        guard only != old else { return }
-        let list = effectiveProjList()
-        let target = resolveProjectHost(only: live(only) ?? only, projList: list, savedProjects: savedProjects, repoHosts: repoHosts)
-        (l?.c ?? greenlight).switchProject(to: target, label: projectChip(only: only, projList: list, projectsLoaded: true).text)
-        ensureLocalDashIfNeeded()
-    }
-    private enum PickTarget { case center(L1?), terminal(Int) }
+    private enum PickTarget { case center(CenterWindowController), terminal(Int) }
     /// Which window's project pick `k` acts on: a terminal window's, an L1's or the main Center's (its views, its docked chat).
     /// A popped-out main chat or a window with no pick of its own (Settings, one closed under the palette) follows the main floor that's up.
     private func pickTarget(_ k: NSWindow?) -> PickTarget {
         // Popped out, the chat serves both floors: ⌘J picks for the one that's up (⌘N from it still copies Center's). Docked, it's the Center's
-        let k = greenlight.chatOut && chatWindowLoaded && k === chatWindow ? nil : k
-        if let c = l1Of(k) { return .center(c.l) }
+        let k = greenlight.chatOut && chatWindowLoaded && k === primaryCenter.chatWindow ? nil : k
+        if let ctx = centerContext(for: k) { return .center(ctx.center) }
         if let wid = termWins.first(where: { $0.value === k })?.key ?? (upstairs ? nil : 0) { return .terminal(wid) }
-        return .center(nil)
+        return .center(primaryCenter)
     }
     /// A pick made for window `k` (the palette's), routed via `pickTarget(_:)`.
     func setPick(_ only: [String]?, window k: NSWindow?) {
         switch pickTarget(k) {
-        case let .center(l): setPick(only, in: l)
+        case let .center(c): setPick(only, in: c)
         case let .terminal(wid):
             setTermOnly(wid, only)
             (termWins[wid]?.contentView as? WKWebView)?.terminalJS.only(livePick(only, known: nil))
@@ -1823,7 +1443,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     /// The project pick of window `k`, routed identically to `setPick(_:window:)`.
     func windowPick(_ k: NSWindow?) -> [String]? {
         switch pickTarget(k) {
-        case let .center(l): return l.map(\.only) ?? mainOnly
+        case let .center(c): return c.only
         case let .terminal(wid): return termOnly(wid)
         }
     }
@@ -1854,8 +1474,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     }
     /// True when any currently open window (or fallback main Center) is narrowed to a subset of projects.
     var hasNarrowedOpenWindow: Bool {
-        if mainOnly != nil { return true }
-        if l1s.values.contains(where: { $0.only != nil || ($0.down && $0.tid.flatMap(termOnly) != nil) }) { return true }
+        if allCenters.contains(where: { $0.only != nil || (!$0.isPrimary && $0.down && $0.tid.flatMap(termOnly) != nil) }) { return true }
         return termWins.keys.contains { !closingTermWins.contains($0) && termOnly($0) != nil }
     }
     /// True once project lists and board/tree facts are loaded for every active host (or no window is narrowed / wait timed out), preventing cold-start away-hours leaks (#664).
@@ -1874,7 +1493,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         if mainCenterOpen {
             out.append(OpenWindowScope(target: .mainCenter, scope: projectScope(for: mainOnly)))
         }
-        for l in l1s.values.sorted(by: { $0.id < $1.id }) {
+        for l in secondaryCenters {
             let centerScope = projectScope(for: l.only)
             if l.down, let tid = l.tid, termWins[tid] != nil, !closingTermWins.contains(tid) {
                 let termScope = projectScope(for: termOnly(tid))
@@ -1906,56 +1525,17 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         return .mainCenter
     }
     func syncGlance(pucks rows: [[String: Any]]? = nil, usage: [[String: Any]]?? = nil, refreshPucks: Bool = true) {
-        let scopes = openWindowScopes().map(\.scope)
-        let scopesChanged = lastGlanceScopes != scopes
-        let scoped = (refreshPucks || scopesChanged) ? appScopedPucks(rows ?? greenlight.pucks, scopes: scopes, trees: currentTrees) : nil
-        lastGlanceScopes = scopes
-        let asked = appScopedAskedWorkspaces
-        glance.update(pucks: scoped, usage: usage, asked: asked)
-        let desk = greenlight.currentDeskStatus(workingCount: glance.counts.working)
-        if desk != glance.desk { glance.desk = desk }
+        menuBar.syncGlance(pucks: rows, usage: usage, refreshPucks: refreshPucks)
     }
     func invalidateScopedSurfaces() {
-        dashSync.invalidateScoped()
-        for l in l1s.values { l.sync.invalidateDecisions() }
+        primaryCenter.sync.invalidateScoped()
+        for l in secondaryCenters { l.sync.invalidateDecisions() }
         syncGlance()
         if greenlight.inboxOpen || glancePop?.isShown == true { greenlight.objectWillChange.send() }
     }
     var l1Paths: [String]? { sel(l1Only, "paths") }
     var l1Repos: [String]? { sel(l1Only, "repos") }  // the dashboard matches them against its own fresh trees: l1Paths is only as new as the last trees
     var l1Dirs: [String]? { sel(l1Only, "dirs") }
-    func canShowDash(for web: WKWebView) -> Bool { canShowDashboard(only: l1(web).map(\.only) ?? mainOnly, projectsLoaded: projectsLoaded) }
-    func pushPaths(to web: WKWebView) {
-        let o = l1(web).map { live($0.only) } ?? l1Only
-        web.dashboardJS.paths(paths: sel(o, "paths"), repos: sel(o, "repos"), dirs: sel(o, "dirs"))
-    }
-    func syncDashPaths() {
-        let json = { (v: [String]?) in v.flatMap { try? JSONSerialization.data(withJSONObject: $0) }.flatMap { String(data: $0, encoding: .utf8) } ?? "null" }
-        let mainKey = "\(json(l1Paths)), \(json(l1Repos)), \(json(l1Dirs))", mainChanged = dashSync.repos != mainKey
-        if mainChanged { dashSync.repos = mainKey }
-        for web in mainWebs {
-            let id = ObjectIdentifier(web)
-            if waitingDash.contains(id), canShowDash(for: web) {
-                waitingDash.remove(id); readyDash.insert(id)
-                pushPaths(to: web)
-                if let snap = dashSnapObj { web.dashboardJS.update(snap) }
-            } else if mainChanged, readyDash.contains(id) {
-                pushPaths(to: web)
-            }
-        }
-        for l in l1s.values {
-            let id = ObjectIdentifier(l.web), o = live(l.only)
-            let key = "\(json(sel(o, "paths"))), \(json(sel(o, "repos"))), \(json(sel(o, "dirs")))", changed = l.sync.repos != key
-            if changed { l.sync.repos = key }
-            if waitingDash.contains(id), canShowDash(for: l.web) {
-                waitingDash.remove(id); readyDash.insert(id)
-                pushPaths(to: l.web)
-                if let snap = dashSnapObj { l.web.dashboardJS.update(snap) }
-            } else if changed, readyDash.contains(id) {
-                pushPaths(to: l.web)
-            }
-        }
-    }
     func refreshProjects() {
         let trees = (lastTreesObj?["trees"] as? [[String: Any]]) ?? []
         if let rawHosts = lastTreesObj?["repoHosts"] {
@@ -1996,291 +1576,6 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             return scope(o)
         }
         return windowScope(paths: l1Paths, repos: l1Repos, shown: window.isVisible || termWins[0]?.isVisible == true || viewWindows.values.contains(where: \.isVisible))
-    }
-    func l1Title(_ project: String) -> String { project.isEmpty ? greenlight.name : "\(greenlight.name) · \(project)" }
-    func syncL1() {
-        for (f, raw) in [(l1Floor, mainOnly)] + l1s.values.map({ ($0.floor, $0.only) }) {
-            let chip = projectChip(only: raw, projList: projList, projectsLoaded: projectsLoaded)
-            if f.project != chip.text { f.project = chip.text }
-            if f.colors != chip.colors { f.colors = chip.colors }
-        }
-    }
-    /// Open projects, for L1 window `l` (nil: the main one), shown in `web` when that's one of the main one's detached views: the window you're in.
-    func l1Pick(here: Bool = true, in l: L1? = nil, on web: WKWebView? = nil) {
-        let shownList = projectsLoaded ? projList : buildProjectList(saved: savedProjects, trees: [], dark: isDark, fallback: true)
-        let o = l == nil ? l1Only : live(l!.only)
-        let view = l == nil ? web.flatMap { w in viewWindows.values.contains { $0.contentView === w } ? w : nil } : nil
-        if l == nil, view == nil, !window.isVisible { frontMain() }  // the main window, closed: up again, or its dialog opens unseen
-        (l?.web ?? view ?? fluid).dashboardJS.pickProjects(shownList, only: o, here: here)
-    }
-
-    // MARK: more Greenlight Center windows (L1's Open projects → New window): each with its own projects and its own Chief (Core(session:)),
-    // remembered in l1Windows. Its close button ends that conversation, as a terminal New window's kills its shells. The main one is `window`.
-
-    final class L1 {
-        let id: Int, w: NSWindow, web: WKWebView, c: Core, chat: NSHostingView<ChatView>, split = Split(), floor = FloorState(), slot = App.chatPane()
-        var only: [String]?, picked = [String](), pickOpen = false, sync = DashboardSyncState()
-        var chatWin: NSWindow?  // its chat's own window, once popped out
-        /// Its chat pane hidden (the page's chat toggle, ⌘⇧C), as the main window's chatHidden.
-        var chatHidden: Bool { didSet { ud.set(chatHidden, forKey: App.L1.hiddenKey(id)) } }
-        static func hiddenKey(_ id: Int) -> String { "chatPaneHidden-\(id)" }
-        var tid: Int?  // its own Basement's terminal window id (issue 450), once a trip down has made it
-        var down = false  // its Basement is the floor that's up (l1Down / l1Up), for ⌘⇧T in its popped-out chat: in full screen both are on screen
-        init(_ id: Int, _ w: NSWindow, _ web: WKWebView, _ c: Core, _ only: [String]?) {
-            self.id = id; self.w = w; self.web = web; self.c = c; self.only = only
-            chatHidden = ud.bool(forKey: App.L1.hiddenKey(id))
-            chat = NSHostingView(rootView: ChatView(c: c)); chat.sizingOptions = []
-        }
-        var chatShown: Bool { c.chatOut ? chatWin?.isVisible == true : w.isVisible && !slot.isHidden }
-    }
-    var l1s = [Int: L1]()
-    func l1(_ web: WKWebView?) -> L1? { l1s.values.first { $0.web === web } }
-    func l1(of w: NSWindow?) -> L1? { w.flatMap { w in l1s.values.first { $0.w === w } } }  // the second Center window `w` is, if it is one
-    func saveL1s() { ud.set(l1s.values.sorted { $0.id < $1.id }.map { l in l.only.map { ["id": l.id, "only": $0] as [String: Any] } ?? ["id": l.id] }, forKey: "l1Windows") }
-    /// Its Chief's scope: its projects, the whole time it's open (it's a window: it closes rather than hides).
-    func scope(_ only: [String]?) -> String? { let o = live(only); return windowScope(paths: sel(o, "paths"), repos: sel(o, "repos"), shown: true) }
-
-    @discardableResult
-    func makeL1(_ id: Int, only: [String]?, from: NSWindow? = nil, present: Bool = true) -> L1 {
-        let w = CenterWindow(contentRect: NSRect(x: 0, y: 0, width: 1280, height: 800), styleMask: [.titled, .closable, .miniaturizable, .resizable],
-                             backing: .buffered, defer: false)
-        w.backgroundColor = dsDynamic(DS.Palette.bgCanvas); w.titleVisibility = .hidden; w.isReleasedWhenClosed = false
-        w.minSize = NSSize(width: App.paneMinWidth, height: 520); w.delegate = self
-        let c = Core(session: id), l = L1(id, w, makeWeb(), c, only)
-        c.serverConnected = greenlight.serverConnected
-        c.syncChatHost(resolveProjectHost(only: live(only) ?? only, projList: effectiveProjList(), savedProjects: savedProjects, repoHosts: repoHosts))
-        ensureLocalDashIfNeeded()
-        c.$hint.receive(on: RunLoop.main).sink { [weak self, weak c] t in if let self, let c { self.hint(t, from: c) } }.store(in: &c.subs)  // its hover hints, by the cursor too
-        c.scope = { [weak self, weak l] in l.flatMap { self?.scope($0.only) } }
-        c.visibleScopes = { [weak self] in self?.openWindowScopes().map(\.scope) ?? [.all] }
-        c.ownScope = { [weak self, weak l] in guard let self, let l else { return .all }; return self.projectScope(for: l.only) }
-        c.treesProvider = { [weak self] in self?.currentTrees ?? [] }
-        c.scopeReady = { [weak self] in self?.isScopeReady ?? true }
-        c.onActive = { [weak self] in self?.noteCheckInAction() }
-        c.onAnswer = { [weak self, weak l] q, text, state, why in
-            guard let self, let l else { return }
-            let ws = q.targetWorkspaces
-            if state == "failed" || state == "stale" { self.pushDecisionsIfNeeded() }
-            let payload: [String: Any] = ["id": q.id.uuidString, "ws": ws, "q": q.text, "text": text, "options": q.options, "state": state,
-                                          "why": why as Any? ?? NSNull()].merging(l.c.hostFields(q)) { $1 }
-            l.web.dashboardJS.answerState(payload)
-        }
-        c.popoverShown = { [weak l] in NSApp.isActive && l?.chatShown == true }  // as the main chat's: on screen while you're in the app is seen
-        c.popChat = { [weak self, weak l] out in if let l { self?.popChat(l, out: out) } }
-        c.light = { [weak self, weak l] names, open in
-            guard let self, let l else { return }
-            l.picked = names.reduce(into: []) { if !$0.contains($1) { $0.append($1) } }
-            l.pickOpen = open
-            self.pushPicks(l.web)
-        }
-        c.openPage = { [weak l] name in
-            guard name.range(of: #"^[\w.@+/-]{1,200}$"#, options: .regularExpression) != nil else { return }
-            l?.web.dashboardJS.openPage(name)
-        }
-        let downHere: (String) -> Void = { [weak self, weak w] p in self?.toWorkspace(p, from: w) }  // up comes back to this window, as its floor bar
-        c.openBasement = downHere; c.openConsole = downHere  // its voice stage's board links (the canvas draws no board), and its Chief's [console: …]
-        c.dockWorkspace = { [weak l] name in
-            guard name.range(of: #"^[\w.@+/-]{1,200}$"#, options: .regularExpression) != nil else { return }
-            l?.web.dashboardJS.dock(name)
-        }
-        c.unattach = { [weak l] key in
-            l?.web.dashboardJS.undock(key)
-        }
-        l.floor.at = "greenlight"
-        let go: (String) -> Void = { [unowned self] f in  // down to its own Basement or Pipe (issue 450); ponytail: a cut, the ride is the main window's
-            if let l = l1s[id] { l1Down(l, to: f) } }
-        floorGo[ObjectIdentifier(w)] = (l.floor, go)
-        floorBar(w, Floors(s: l.floor, look: greenlight.chromeLook, pick: { [weak self, weak l] in if let l { self?.l1Pick(in: l) } }, go: go))
-        l1s[id] = l; syncL1(); invalidateScopedSurfaces()
-        let sp = l.split
-        sp.isVertical = true; sp.dividerStyle = .thin; sp.delegate = self
-        l.slot.isHidden = l.chatHidden || c.chatOut
-        sp.addArrangedSubview(l.web); sp.addArrangedSubview(l.slot)
-        sp.setHoldingPriority(.defaultLow, forSubviewAt: 0); sp.setHoldingPriority(.defaultLow + 1, forSubviewAt: 1)
-        for (v, wd, pr) in [(l.web, 480, NSLayoutConstraint.Priority.defaultHigh + 1), (l.slot, 320, .defaultHigh)] as [(NSView, CGFloat, NSLayoutConstraint.Priority)] {
-            let k = v.widthAnchor.constraint(greaterThanOrEqualToConstant: wd); k.priority = pr; k.isActive = true
-        }
-        w.contentView = sp
-        let saved = savedFrame(UserDefaults.standard.string(forKey: "NSWindow Frame \(l1FrameName(id))"))  // AppKit's, never --uitest's ud
-        if saved == nil {
-            if let src = from ?? (window.isVisible ? window : nil) {  // cascaded off the one you asked from, on its screen
-                w.setFrame(cascadeFrame(src.frame, min: w.minSize, in: (src.screen ?? NSScreen.main)?.visibleFrame), display: false)
-            } else { w.center() }
-        }
-        w.setFrameAutosaveName(l1FrameName(id))  // applies AppKit's copy, rescaled onto the focused screen: put it back as saved
-        if let f = saved { w.setFrame(f, display: false); onScreen(w) }
-        App.widen(w, to: w.minSize.width, display: false)
-        sp.layoutSubtreeIfNeeded()
-        App.defaultDivider(sp)
-        if !uitest { sp.autosaveName = l1FrameName(id, "chatSplit") }  // AppKit keeps it where --uitest's ud can't remove it
-        placeChat(l, present: present)
-        loadFluid(l.web)
-        return l
-    }
-    /// An L1's chat, as the main window's (placeChat): in its pane or its own window, and hidden while `hidden`.
-    func placeChat(_ l: L1, present: Bool = true) {
-        let out = l.c.chatOut, home = out ? l1ChatWindow(l).contentView! : l.slot
-        if l.chat.superview !== home { App.dock(l.chat, in: home) }
-        let pane = !out && !l.chatHidden
-        l.w.minSize = App.centerMinSize(pane: pane)
-        if pane { App.widen(l.w, to: App.paneMinWidth, display: l.w.isVisible) }
-        if l.slot.isHidden == pane {
-            l.slot.isHidden = !pane
-            l.split.adjustSubviews(); l.split.layoutSubtreeIfNeeded()
-        }
-        if pane && l.slot.frame.width < 320 { App.defaultDivider(l.split) }  // a restored collapse comes back a sliver
-        if out && !l.chatHidden { if present { l1ChatWindow(l).makeKeyAndOrderFront(nil) } } else if out { l.chatWin?.orderOut(nil) }
-        if !l.chatHidden { l.c.missed = 0 }
-        tick()  // its page's chat toggle
-        scheduleSessionSave()
-    }
-    func l1ChatWindow(_ l: L1) -> NSWindow {
-        if let w = l.chatWin { return w }
-        let w = makeChatWindow(l1Title(l.floor.project), frame: l1FrameName(l.id, "chat")); l.chatWin = w
-        return w
-    }
-    func setChat(_ l: L1, hidden: Bool) {
-        if !l.c.prompting { l.c.hint = "" }  // a hovered control going away sends no hover-exit
-        l.chatHidden = hidden
-        placeChat(l)
-    }
-    func popChat(_ l: L1, out: Bool) {
-        if !l.c.prompting { l.c.hint = "" }  // the pop knob moves out from under the cursor
-        l.c.chatOut = out
-        if !out { l.chatWin?.orderOut(nil) }
-        l.chatHidden = false
-        placeChat(l)
-        if !out { l.w.makeKeyAndOrderFront(nil) }  // back on its window's right wall
-    }
-    /// Where AppKit keeps an L1 window's frame (and its chat divider): the app's standard defaults, which every --uitest run of one binary shares
-    /// while their ids all start at 1, so a run's are its own there.
-    func l1FrameName(_ id: Int, _ kind: String = "main") -> String { uitest ? "\(kind)-\(uitestSuiteName ?? "")-\(id)" : "\(kind)-\(id)" }
-    /// A saved frame on a monitor that's gone: back on the main screen (multi-monitor setups unplug).
-    func onScreen(_ w: NSWindow) {
-        let f = fitOnScreen(w.frame, screens: NSScreen.screens.map(\.visibleFrame))
-        if f != w.frame { w.setFrame(f, display: false) }
-    }
-    func newL1(_ only: [String]?, from: NSWindow?) {
-        // never a closed window's id: its chat-<n> cleanup is one ssh that may not have landed (host asleep) or may land late
-        let id = max(ud.integer(forKey: "l1Next"), (l1s.keys.max() ?? 0) + 1)
-        ud.set(id + 1, forKey: "l1Next")
-        let l = makeL1(id, only: only, from: from)
-        saveL1s()
-        revealOnPaint(l.w, l.web)
-        presentWindow(l.w)
-        scheduleSessionSave()
-    }
-    func reopenL1s() {
-        guard !selftest else { return }  // not your windows and their chat-<n>
-        let saved = ud.array(forKey: "l1Windows") as? [[String: Any]] ?? []
-        for d in saved { if let id = d["id"] as? Int, id > 0 { let l = makeL1(id, only: livePick(d["only"] as? [String], known: nil)); revealOnPaint(l.w, l.web); l.w.orderFront(nil) } }
-    }
-    /// The close button: its conversation goes, with its transcript and its open questions in the decision record (chat.py new).
-    func closeL1(_ l: L1) {
-        l.c.closed = true
-        l.c.abandonPendingAnswers(reason: "window closed before sending")
-        l.c.queue = []; l.c.proc?.terminate(); l.c.run = nil  // its turn's late result writes nothing (onExit checks run)
-        if !l.c.voice.idle { l.c.voice.stopAll() }
-        l.c.recorder?.stop(); l.c.recorder = nil; l.c.recording = nil
-        l.c.cancelPlans()
-        for work in l.c.launchWorks.values { work.cancel() }
-        l.c.launchWorks.removeAll(); l.c.toastListeners.removeAll()
-        let h = l.c.chatHost, p = hostPaths(for: h)
-        ssh("\(l.c.chief(on: h)) stop; \(l.c.chief(on: h)) new; cd \(shellPath(p.home)) && rm -rf chat-\(l.id)", on: h)
-        if h != host {
-            ssh("\(l.c.chief(on: host)) stop; \(l.c.chief(on: host)) new; cd \(shellPath(greenlightHome)) && rm -rf chat-\(l.id)", on: host)
-        }
-        [l.c.transcriptFile, l.c.questionsURL].forEach { try? FileManager.default.removeItem(at: $0) }
-        l.c.cancelPendingDraftAndScrollSaves()
-        [l.c.meterKeys.context, l.c.meterKeys.window, l.c.pendingKey, l.c.lostKey, l.c.draftKey, l.c.scrollKey].forEach { ud.removeObject(forKey: $0) }  // no stale defaults (ids aren't reused)
-        let wid = ObjectIdentifier(l.web); readyDash.remove(wid); waitingDash.remove(wid); paintedWebs.remove(wid)  // a freed view's id comes back
-        l.web.configuration.userContentController.removeScriptMessageHandler(forName: "mc")  // it retains self
-        if hintCore === l.c { hintCore = nil; showTab("") }  // closed mid-hover: its hover-exit won't come
-        dropShare(l.w); floorGo[ObjectIdentifier(l.w)] = nil
-        preZoomFrames[ObjectIdentifier(l.w)] = nil; preFullScreen[ObjectIdentifier(l.w)] = nil
-        l.c.subs.removeAll(); l1s[l.id] = nil; saveL1s()
-        l.w.setFrameAutosaveName(""); NSWindow.removeFrame(usingName: l1FrameName(l.id))
-        l.split.autosaveName = nil; ud.removeObject(forKey: "NSSplitView Subview Frames \(l1FrameName(l.id, "chatSplit"))")
-        if let cw = l.chatWin { preZoomFrames[ObjectIdentifier(cw)] = nil; preFullScreen[ObjectIdentifier(cw)] = nil; cw.delegate = nil; cw.orderOut(nil); cw.setFrameAutosaveName(""); l.chatWin = nil }
-        NSWindow.removeFrame(usingName: l1FrameName(l.id, "chat"))
-        [App.L1.hiddenKey(l.id), Core.chatOutKey(l.id)].forEach { ud.removeObject(forKey: $0) }
-        removeDashState(key: "l1:\(l.id)")
-        closeL1Basement(l)
-        invalidateScopedSurfaces()
-        scheduleSessionSave()
-    }
-
-    // MARK: a second Center's own Basement (issue 450): its floors are its own, the main window's are never touched
-
-    /// Its Basement: a terminal window that opens on its projects, then keeps a pick of its own (as the main window's does), remembered
-    /// in termWindows under its id so a relaunch reattaches its tabs. Made on its first trip down; `f` the floor it opens on (nil: Settings').
-    func l1Basement(_ l: L1, floor f: String?, ws: (path: String, resume: [String: String])? = nil) -> (w: NSWindow, tid: Int) {
-        if let t = l.tid, let w = termWins[t] { return (w, t) }
-        let saved = ud.array(forKey: "termWindows") as? [[String: Any]] ?? []
-        let tid: Int
-        if let t = saved.first(where: { $0["l1"] as? Int == l.id })?["id"] as? Int { tid = t } else {
-            tid = nextTermId(saved)
-            var d = termEntry(tid, l.only); d["l1"] = l.id
-            ud.set(saved + [d], forKey: "termWindows")
-        }
-        l.tid = tid
-        pendingFloor[tid] = f ?? (greenlight.termOpens == "basement" ? "basement" : "pipe")  // before the page loads: its sidebar's there from the first frame
-        if let ws { pendingTermLaunch[tid] = ws }
-        let w = makeTermWindow(tid, only: termOnly(tid))
-        w.minSize = l.w.minSize  // one size for both floors, as the main window's
-        return (w, tid)
-    }
-    /// The second Center whose Basement or popped-out chat window `k` is, or `k` itself: its floors are the ones ⌘⇧T / ⌘⇧G switch.
-    func l1Owning(_ k: NSWindow?) -> L1? { basementOwner(termWins.first { $0.value === k }?.key) ?? centerL1(k) }
-    /// The second Center whose Basement terminal window `wid` is, if it is one.
-    func basementOwner(_ wid: Int?) -> L1? { wid.flatMap { t in l1s.values.first { $0.tid == t } } }
-    /// Down from a second Center to its own Basement, which takes its frame while it steps aside: on floor `f` (nil: as it was), on `ws`
-    /// (a Basement button's workspace and its agent's session) or else, with `follow`, on the tab of the workspace the Center's keys act
-    /// on (as followDown: never a new tab). A page still loading gets the floor and the workspace in its ready handler.
-    func l1Down(_ l: L1, to f: String? = "basement", ws: (path: String, resume: [String: String])? = nil, follow: Bool = true) {
-        let existed = l.tid.flatMap { termWins[$0] } != nil
-        let claimsBefore = standbyTermClaims
-        let (w, tid) = l1Basement(l, floor: f, ws: ws), web = w.contentView as? WKWebView
-        let bootedNow = !existed && standbyTermClaims != claimsBefore
-        l.down = true
-        if !bootedNow {
-            if let f { pendingFloor[tid] = f }
-            if let ws { pendingTermLaunch[tid] = ws }
-            // 2: restored. Before that (its script runs before its ready) the floor stays pending, or ready would open the default over it
-            web?.terminalJS.openAndCheckRestored(floor: f ?? NSNull(), collapsed: !w.isVisible, path: ws?.path ?? NSNull(), resume: ws?.resume ?? [:]) { [weak self] r, _ in
-                guard let n = r as? Int, n > 0, let self else { return }
-                if n == 2 { pendingFloor[tid] = nil }
-                if ws != nil { pendingTermLaunch[tid] = nil }  // the page has it
-            }
-        }
-        if follow, ws == nil { followDown(l.web, into: web) }
-        if l.w.isVisible { hand(w, from: l.w); stepAside(l.w) }  // already down (its Chief's [console:]): the Basement keeps its own frame
-        if Date().timeIntervalSince(treesFreshAt) > 5 { pushTrees() }  // the sidebar as Center has it, as basement()
-        if let web { revealOnPaint(w, web) }
-        presentWindow(w)
-        if !uitest { web?.terminalJS.focus() }
-        scheduleSessionSave()
-    }
-    /// Up from a second Center's Basement to that Center, which takes its frame and rings the workspace of the tab you were on (followUp).
-    func l1Up(_ l: L1) {
-        l.down = false
-        guard let t = l.tid, let w = termWins[t], w.isVisible else { presentWindow(l.w); scheduleSessionSave(); return }  // already up
-        followUp(w.contentView as? WKWebView, into: l.web)
-        hand(l.w, from: w); stepAside(w)
-        presentWindow(l.w)
-        scheduleSessionSave()
-    }
-    /// Its Basement goes with it, its shells too (as a New window's close button), forgotten at once (a quit before its page answers
-    /// leaves nothing to reopen). One a relaunch never made (no trip down since): its saved layout's sessions end as its page's would.
-    func closeL1Basement(_ l: L1) {
-        let saved = ud.array(forKey: "termWindows") as? [[String: Any]] ?? []
-        ud.set(saved.filter { $0["l1"] as? Int != l.id }, forKey: "termWindows")
-        if let t = l.tid, termWins[t] != nil { return closeTermWindow(t) }
-        for d in saved where d["l1"] as? Int == l.id {
-            guard let t = d["id"] as? Int else { continue }
-            App.layoutPanes(try? Data(contentsOf: termState(t))).forEach { endSession($0, wid: t) }
-            try? FileManager.default.removeItem(at: termState(t))
-        }
     }
     /// A saved layout's panes (terminals-<id>.json: tabs [{ws, tree}], a tree's leaves {s, keep?}) as a live page's closeAll lists them:
     /// [{session, ws, keep}].
@@ -3321,8 +2616,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             self?.warmTermMetadata()
             self?.warmLocalTmux()
             self?.greenlight.outboxWoke()  // held pings wait for the tails to catch up on what was resolved during the sleep
-            self?.greenlight.flushAwayHeld()
-            self?.l1s.values.forEach { $0.c.flushAwayHeld() }
+            self?.allCenters.forEach { $0.core.flushAwayHeld() }
         }
         let mon = NWPathMonitor()
         mon.pathUpdateHandler = { [weak self] path in
@@ -3345,7 +2639,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         wakeWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: work)
     }
-    var termLoaded = false, treesAgain = false, treesProc: Process?, localTreesProc: Process?, serverTreesObj: [String: Any]?, localTreesObj: [String: Any]?, treesAt = Date.distantPast, localTreesAt = Date.distantPast, localTreesAgain = false, streamTreesAt = Date.distantPast, localStreamTreesAt = Date.distantPast, serverTreesFetched = false, localTreesFetched = false, serverPokedAt = Date.distantPast, localPokedAt = Date.distantPast, treesSkips = [0, 0], metricsAt = Date.distantPast, metricsAsks = 0, termBadges: [Int: Int] = [:], tunnels: [String: Process] = [:], bridgeHostMetrics: [String: [String: Any]] = [:]
+    var termLoaded = false, termBadges: [Int: Int] = [:], tunnels: [String: Process] = [:]
     /// Open in editor's app: Zed, Cursor or VS Code, whichever is installed first (cached off MainActor in `termMetadata` with 60s TTL).
     func editorApp() -> (bid: String, url: URL, name: String)? {
         termMetadata.cachedEditorApp().map { ($0.bid, $0.url, $0.name) }
@@ -3355,223 +2649,6 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     }
     func toastTerm(_ web: WKWebView?, _ text: String) {
         web?.terminalJS.toast(text)
-    }
-    private func syncHostMetrics(_ raw: Any?, pushToTerm: Bool = false) {
-        if termBridge.onMetrics == nil {
-            termBridge.onMetrics = { [weak self] h, m in
-                guard let self, JSONSerialization.isValidJSONObject(m) else { return }
-                self.bridgeHostMetrics[h] = m
-                let patch: [String: Any] = [h: m]
-                self.greenlight.updateHostMetrics(patch, defaultHost: host)
-                for l in self.l1s.values { l.c.updateHostMetrics(patch, defaultHost: host) }
-                if let js = encodeJSONLiteral(patch) {
-                    for w in self.termWebs {
-                        if self.isWebVisible(w) { w.terminalJS.setHostMetrics(js) }
-                        else { self.dirtyTermWebs.insert(ObjectIdentifier(w)) }
-                    }
-                }
-            }
-        }
-        var merged = bridgeHostMetrics
-        if let map = raw as? [String: [String: Any]] {
-            for (k, v) in map { merged[k] = v }
-        } else if let d = raw as? [String: Any] {
-            for (k, v) in extractHostMetrics(["hostMetrics": d], host: host) { merged[k] = v }
-        }
-        guard !merged.isEmpty else { return }
-        greenlight.updateHostMetrics(merged, defaultHost: host)
-        for l in l1s.values { l.c.updateHostMetrics(merged, defaultHost: host) }
-        if pushToTerm {
-            let stripped = merged.mapValues { dict -> [String: Any] in
-                var copy = dict; copy.removeValue(forKey: "ts"); return copy
-            }
-            let sig = Core.jsonKey(stripped)
-            guard sig != lastTermMetricsSig else { return }
-            lastTermMetricsSig = sig
-            if lastTreesObj != nil { lastTreesObj?["hostMetrics"] = merged; lastTreesJSON = nil }
-            if let js = encodeJSONLiteral(merged) {
-                for w in termWebs {
-                    if isWebVisible(w) { w.terminalJS.setHostMetrics(js) }
-                    else { dirtyTermWebs.insert(ObjectIdentifier(w)) }
-                }
-            }
-        }
-    }
-
-    /// A frame said the stream's listing is unchanged since it last sent one: if a one-off fetch has replaced or staled the
-    /// sidebar since, put the stream's listing back (newerTrees still keeps a fetch listed after this frame).
-    private func retakeStreamTrees(server: Bool, listedAt: Any?) {
-        let last = server ? serverStreamState.lastBasement : localStreamState.lastBasement
-        guard let b = streamTreesToRetake(last, fetched: server ? serverTreesFetched : localTreesFetched, fresh: true, listedAt: listedAt) else { return }
-        takeTrees(b, server: server)
-        // done once the stream's listing is the one shown; a fetch listed after this frame keeps it pending for the next one
-        let now = server ? serverTreesObj : localTreesObj
-        if (now?["listedAt"] as? NSNumber) == (b["listedAt"] as? NSNumber) { if server { serverTreesFetched = false } else { localTreesFetched = false } }
-    }
-    /// One feed: a stream frame's `basement` (dash.py stream --trees) is the sidebar, built from the same listing as Center's pucks,
-    /// every 5 s. A fresh one keeps the tick's `dash.py trees` away; that fetch stays for a tree op, ↻, and a stream that's down
-    /// or an older host's that sends none.
-    /// Each host's frames stamp their own time (never treesAt, the fetch's start: a hung fetch is still cut off at 60 s).
-    func takeTrees(_ b: [String: Any], server: Bool, refreshClock: Bool = true) {
-        if server {
-            serverTreesObj = newerTrees(b, over: serverTreesObj)
-            initialServerTreesDone = true
-            if refreshClock { streamTreesAt = Date() }
-            paneReplay.start()
-        } else {
-            localTreesObj = newerTrees(b, over: localTreesObj)
-            initialLocalTreesDone = true
-            if refreshClock { localStreamTreesAt = Date() }
-        }
-        publishTrees()
-    }
-    /// When the sidebar was last fresh: a trees fetch, or the frames of every host it lists (a Mac whose stream keeps failing
-    /// brings the tick's fetch back, however fresh the server's frames are).
-    var treesFreshAt: Date {
-        treesFresh(fetch: treesAt, server: streamTreesAt, local: localStreamTreesAt, needsLocal: macSide, localFetch: localTreesAt)
-    }
-    /// One host's side of the sidebar, for treesCall.
-    func treesHost(_ side: TreesSide) -> TreesHost {
-        let server = side == .server
-        let up = (server ? dashProc : localDashProc)?.isRunning == true
-        let fetching = (server ? treesProc : localTreesProc) != nil
-        let loaded = server ? initialServerTreesDone : initialLocalTreesDone
-        return TreesHost(up: up, frameAt: server ? streamTreesAt : localStreamTreesAt,
-                         fetchAt: server ? treesAt : localTreesAt, pokedAt: server ? serverPokedAt : localPokedAt,
-                         listed: server ? serverTreesObj != nil : initialLocalTreesDone, shown: lastTreesObj != nil,
-                         firstRequestPending: !loaded && (fetching || (waitingForFirstFrame && up)))
-    }
-    /// The sidebar's trees for `ask`, each host on its own (`only`: the one an op ran on), as treesCall decides: a live stream is
-    /// left alone, or poked for its next frame now; a host whose stream is down, stale or unanswered, or that never listed, is fetched.
-    func wantTrees(_ ask: TreesAsk, only: TreesSide? = nil) {
-        let now = Date()
-        var calls = [(TreesSide, TreesCall)]()
-        for side in [TreesSide.server] + (macSide ? [.mac] : []) where only == nil || only == side {
-            var call = treesCall(ask, treesHost(side), now: now)
-            if call == .poke {
-                if !pokeStream(side) { call = .fetch("down") }  // a stand-in or a closed pipe: no frame is coming
-                else if side == .server { serverPokedAt = now } else { localPokedAt = now }
-            }
-            calls.append((side, call))
-        }
-        let wants = { (s: TreesSide) in calls.contains { $0.0 == s && $0.1.did == "fetch" } }
-        let went = wants(.server) || wants(.mac) ? pushTrees(server: wants(.server), local: wants(.mac)) : (server: false, mac: false)
-        for (side, call) in calls {
-            // a fetch asked while one's in flight and already queued starts nothing: a skip, not a fetch, in the field's count
-            let busy = call.did == "fetch" && !(side == .server ? went.server : went.mac)
-            noteTrees(ask, side, busy ? .skip("busy") : call)
-        }
-    }
-    /// A stream's next frame now: a line on its stdin ends dash.py's nap (`_nap`). False when it can't be poked (not running, a
-    /// stand-in without our pipe, a pipe that's gone or full: an older dash.py that never reads it); the caller fetches.
-    func pokeStream(_ side: TreesSide) -> Bool {
-        guard let p = side == .server ? dashProc : localDashProc, p.isRunning,
-              let fd = (p.standardInput as? Pipe)?.fileHandleForWriting.fileDescriptor, fd >= 0 else { return false }
-        let fl = fcntl(fd, F_GETFL)
-        if fl >= 0 && fl & O_NONBLOCK == 0 { _ = fcntl(fd, F_SETFL, fl | O_NONBLOCK) }  // never block the main thread on a full pipe
-        var nl: UInt8 = 10
-        return Darwin.write(fd, &nl, 1) == 1  // SIGPIPE is ignored: a dead ssh's EPIPE is a -1
-    }
-    /// The field's count of the drop (diag `trees`, tokens and numbers only): every fetch, poke and visit or action skip, with the
-    /// tick's skips since the last one (`skips`; the tick runs every 1–5 s, so those aren't an event each).
-    private func noteTrees(_ ask: TreesAsk, _ side: TreesSide, _ call: TreesCall) {
-        let i = side == .server ? 0 : 1
-        if case .tick = ask, case .skip = call { treesSkips[i] += 1; return }
-        Diag.event("trees", ["op": ask.token, "on": side == .server ? "server" : "mac", "did": call.did, "reason": call.why, "skips": treesSkips[i]])
-        treesSkips[i] = 0
-    }
-    /// The terminals' bridges on other hosts report their metrics only when asked: every trees fetch, and every 30 s on the tick
-    /// (a live stream keeps the fetches away). The server's and the Mac's ride in the trees.
-    func askBridgeMetrics() {
-        metricsAt = Date(); metricsAsks += 1
-        termBridge.requestMetricsForReady(excluding: Set([TermBridgePool.hostKey(host), "local"]))
-    }
-    private func publishTrees() {
-        Diag.enter("publishTrees"); defer { Diag.leave() }
-        let obj = treesToPublish(server: &serverTreesObj, local: &localTreesObj, merge: !isLocalHost(host), primaryHost: host,
-                                 serverPending: !initialServerTreesDone,
-                                 localPending: !initialLocalTreesDone && macSide)  // a Mac fetch that failed or never runs: the server's word
-        if var obj {
-            var hm = bridgeHostMetrics
-            if let fromTrees = obj["hostMetrics"] as? [String: [String: Any]] {
-                for (k, v) in fromTrees { hm[k] = v }
-            }
-            if !hm.isEmpty { obj["hostMetrics"] = hm }
-            if let js = encodeJSONLiteral(obj) {
-                lastTreesObj = obj; lastTreesJSON = js
-                paneReplay.add(obj["panes"])
-                paneReplay.hold(obj["pane_events"], open: Set(termWins.keys))  // a window not loaded yet to take its splits: it gets them when it does
-                syncHostMetrics(hm)
-                refreshProjects()
-                for w in termWebs {
-                    dirtyTermWebs.remove(ObjectIdentifier(w))
-                    w.terminalJS.workspaces(js)
-                }
-            } else if !projectsLoaded {
-                refreshProjects()
-            }
-        } else if !projectsLoaded {
-            refreshProjects()  // fallback to projects.json so filtered L1 windows never hang on a failed trees fetch
-        }
-    }
-
-    /// Every installed ADE's worktrees (dash.py trees), where greenlight lives (server) and on this Mac when a remote server is
-    /// configured (local), each host's on its own: one in flight takes another when it's done (a refresh is never lost).
-    /// Returns, per host, whether a fetch started or was newly queued (one already queued is the same fetch).
-    @discardableResult func pushTrees(server: Bool = true, local: Bool = true) -> (server: Bool, mac: Bool) {
-        let mac = local && macSide
-        let queued = (server: server && treesProc != nil && !treesAgain, mac: mac && localTreesProc != nil && !localTreesAgain)
-        if server && treesProc != nil { treesAgain = true }
-        if mac && localTreesProc != nil { localTreesAgain = true }
-        let goServer = server && treesProc == nil, goMac = mac && localTreesProc == nil
-        guard goServer || goMac else { return queued }
-        let started = Date(); paneReplay.start()
-        askBridgeMetrics()
-        if goServer { fetchServerTrees(started) }
-        if goMac { fetchLocalTrees(started) }
-        return (goServer || queued.server, goMac || queued.mac)
-    }
-    private func fetchServerTrees(_ started: Date) {
-        treesAt = started
-        var out = ""
-        treesProc = ssh("\(py)/dash.py trees", onLine: { out += $0 }, onExit: { [weak self] _ in
-            guard let self else { return }
-            let raw = out
-            self.streamParseQ.async { [weak self] in
-                let parsed = UncheckedBox(value: parsedTrees(raw))
-                DispatchQueue.main.async {
-                    guard let self else { return }
-                    self.treesProc = nil
-                    self.initialServerTreesDone = true
-                    self.serverTreesObj = afterFetch(self.serverTreesObj, got: parsed.value, frameNewer: self.streamTreesAt > started)
-                    self.serverTreesFetched = true
-                    self.publishTrees()
-                    if self.treesAgain { self.treesAgain = false; self.pushTrees(server: true, local: false) }
-                }
-            }
-        })
-    }
-    private func fetchLocalTrees(_ started: Date) {
-        localTreesAt = started
-        var localOut = ""
-        localTreesProc = ssh("\(pyCmd(on: "local"))/dash.py trees", on: "local", onLine: { localOut += $0 }, onExit: { [weak self] _ in
-            guard let self else { return }
-            let raw = localOut
-            self.streamParseQ.async { [weak self] in
-                let parsed = UncheckedBox(value: parsedTrees(raw))
-                DispatchQueue.main.async {
-                    guard let self else { return }
-                    self.localTreesProc = nil
-                    self.initialLocalTreesDone = true
-                    defer { if self.localTreesAgain { self.localTreesAgain = false; self.pushTrees(server: false, local: true) } }
-                    let got = parsed.value
-                    guard got != nil || self.serverTreesObj != nil else { return }  // no trees from either host: nothing to publish
-                    self.localTreesObj = afterFetch(self.localTreesObj, got: got, frameNewer: self.localStreamTreesAt > started)  // as the server's
-                    self.localTreesFetched = true
-                    self.publishTrees()  // a failed one: the server's payload again, its own listOk now (localPending over)
-                }
-            }
-        })
     }
 
     /// The orbs ride with the dashboard: shown while it's up (unless Settings → Appearance turns them off), at normal
@@ -3637,8 +2714,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     func hideFloaters() { termOrb.parent?.removeChildWindow(termOrb); termOrb.orderOut(nil) }
 
     func windowShouldClose(_ w: NSWindow) -> Bool {
-        if chatWindowLoaded && w === chatWindow { popChat(out: false); return false }
-        if let l = l1s.values.first(where: { $0.chatWin === w }) { popChat(l, out: false); return false }  // an L1's chat, back on its window's wall
+        if let c = allCenters.first(where: { $0.chatWindow === w }) { popChat(c, out: false); return false }
         if NSApp.currentEvent?.type != .keyDown, closeShare(w) { return false }  // the didExit that follows hides the host; the guest's gone already
         if let wid = termWins.first(where: { $0.value === w })?.key {  // ⌘W closes the tab; the close button hides the orb's window (shells kept), closes a New window one (shells killed)
             if NSApp.currentEvent?.type == .keyDown { (w.contentView as? WKWebView)?.terminalJS.closeTab() }
@@ -3648,8 +2724,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             return false
         }
         if let v = viewWindows.first(where: { $0.value === w })?.key { attach(v); return false }
-        if let l = l1s.values.first(where: { $0.w === w }) { closeL1(l) }
-        if w === window { hideFloaters() }
+        if let l = l1(of: w) { closeL1(l) }
+        if primaryCenter.windowLoaded && w === primaryCenter.loadedWindow { hideFloaters() }
         return true
     }
     func emitCheckIn(_ r: CheckInRecord?) {
@@ -3663,9 +2739,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         if !unittest { warmTermMetadata() }
         syncGlance(refreshPucks: false)
         emitCheckIn(checkIn.begin(via: "app", state: glance.desk.state))
-        if chatShown { greenlight.missed = 0 }
-        for l in l1s.values where l.chatShown { l.c.missed = 0 }
-        if (windowLoaded && window.isVisible) || l1s.values.contains(where: { $0.w.isVisible }) { greenlight.unread = 0; tick(); raiseOrbs() }
+        for c in allCenters where c.chatShown { c.core.missed = 0 }
+        if allCenters.contains(where: { $0.windowLoaded && $0.window.isVisible }) { greenlight.unread = 0; tick(); raiseOrbs() }
     }
     func applicationDidResignActive(_ n: Notification) {
         adjustTickCadence()
@@ -3682,27 +2757,21 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
 
     private var tickInterval: TimeInterval = 0
     private var lastThemeVarsKey = "", lastThemeVarsVal = ""
-    private var lastGlanceScopes = [ProjectScope]()
 
     func pushDecisionsIfNeeded() {
         let now = Date()
-        let hasExpiredApproval = greenlight.msgs.contains { !$0.approvals.isEmpty && $0.decided == nil && ($0.approvalsAt.map { now.timeIntervalSince($0) >= Core.approvalTTL } ?? false) }
         let dSig = greenlight.deskStateSig()
-        let dqSig = "\(greenlight.questionsRev):\(greenlight.pucksRev):\(greenlight.approvalsRev):\(greenlight.run != nil):\(greenlight.clearing != 0):\(greenlight.isClaude):\(dSig):\(host):\(greenlight.chatHost):\(dashSync.repos)"
-        if dashSync.decisions.isEmpty || hasExpiredApproval || dashSync.decisionsSig != dqSig {
-            dashSync.decisionsSig = dqSig
-            let d = greenlight.decisions(pingsFrom: nil)
-            let dq = Core.jsonKey(d)
-            if dashSync.decisions != dq { dashSync.decisions = dq; mainWebs.forEach { $0.dashboardJS.decisions(d) } }
-        }
-        for l in l1s.values {
-            let lExpired = l.c.msgs.contains { !$0.approvals.isEmpty && $0.decided == nil && ($0.approvalsAt.map { now.timeIntervalSince($0) >= Core.approvalTTL } ?? false) }
-            let lSig = "\(greenlight.questionsRev):\(greenlight.pucksRev):\(l.c.questionsRev):\(l.c.approvalsRev):\(l.c.run != nil):\(l.c.clearing != 0):\(l.c.isClaude):\(dSig):\(host):\(l.c.chatHost):\(l.sync.repos)"
-            if l.sync.decisions.isEmpty || lExpired || l.sync.decisionsSig != lSig {
-                l.sync.decisionsSig = lSig
-                let d = l.c.decisions(pingsFrom: greenlight)
+        for c in allCenters {
+            let expired = c.core.msgs.contains { !$0.approvals.isEmpty && $0.decided == nil && ($0.approvalsAt.map { now.timeIntervalSince($0) >= Core.approvalTTL } ?? false) }
+            let sig = "\(greenlight.questionsRev):\(greenlight.pucksRev):\(c.core.questionsRev):\(c.core.approvalsRev):\(c.core.run != nil):\(c.core.clearing != 0):\(c.core.isClaude):\(dSig):\(host):\(c.core.chatHost):\(c.sync.repos)"
+            if c.sync.decisions.isEmpty || expired || c.sync.decisionsSig != sig {
+                c.sync.decisionsSig = sig
+                let d = c.core.decisions(pingsFrom: c.isPrimary ? nil : greenlight)
                 let dq = Core.jsonKey(d)
-                if l.sync.decisions != dq { l.sync.decisions = dq; l.web.dashboardJS.decisions(d) }
+                if c.sync.decisions != dq {
+                    c.sync.decisions = dq
+                    centerWebs(for: c).forEach { $0.dashboardJS.decisions(d) }
+                }
             }
         }
     }
@@ -3718,7 +2787,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
 
     func adjustTickCadence() {
         let fast = uitest || NSApp?.isActive == true || treesProc != nil || localTreesProc != nil
-            || greenlight.run != nil || l1s.values.contains(where: { $0.c.run != nil })
+            || allCenters.contains(where: { $0.core.run != nil })
             || tab.isVisible || greenlight.prompting || !(hintCore ?? greenlight).hint.isEmpty
         scheduleTickTimer(interval: fast ? 1 : 5)
     }
@@ -3730,35 +2799,25 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         flushDirtyWebs()
         if hintStale { (hintCore ?? greenlight).hint = "" }  // a window hidden or moved mid-hover: drop the hint
         if greenlight.prompting, tab.isVisible != NSApp.isActive { NSApp.isActive ? tab.orderFront(nil) : tab.orderOut(nil) }  // the prompt waits with the recorder
-        if case let t = l1Title(l1Floor.project), window.title != t { window.title = t }  // the Window menu tells the Greenlight Centers apart
         if NSApp.appearance?.name != appAppearance?.name { NSApp.appearance = appAppearance; palettePanel?.appearance = appAppearance }  // Settings › Appearance: System, Light or Dark, every window
-        if let p = glancePop, p.isShown, p.appearance?.name != appAppearance?.name { p.appearance = appAppearance }
+        menuBar.updateAppearance(appAppearance)
         if pushedDark != isDark { pushedDark = isDark; greenlight.look += 1 }  // the appearance flipped, so every view re-renders
         if termSync.themeName != theme.name { termSync.themeName = theme.name  // the terminals' chrome follows the mode; their screens stay as they are
             let m = termMode; termWebs.forEach { $0.terminalJS.mode(mode: m["mode"]!, lightBg: m["lightBg"]!, lightFg: m["lightFg"]!) }
             if projectsLoaded { refreshProjects() } }
-        if greenlight.run != nil { greenlight.now = Date() }
         greenlight.checkIn()
         greenlight.deskReady = deskInputsReady
         greenlight.checkRound(now: greenlight.awayClock(), calendar: greenlight.awayCalendar)
         greenlight.checkBrief(now: greenlight.awayClock(), calendar: greenlight.awayCalendar)
         greenlight.watchTurn()  // one held back by a running turn or the 5-minute gap
-        greenlight.flushAwayHeld()
-        if let p = treesProc, Date().timeIntervalSince(treesAt) > 60 { p.terminate() }  // hung (a dead link, a sleep): its exit marks the list stale, the next tick asks again
-        if let p = localTreesProc, Date().timeIntervalSince(localTreesAt) > 60 { p.terminate() }  // the Mac's, as the server's
+        dashStream.terminateHungTreeFetches()
         // keep workspaces and Basement pane states fresh while hidden (auto-run and background-tab alerts): a live stream does; a host
         // whose stream is down or stale is fetched every 30 s (a terminal window up) or 60 s; one that never listed, every 10 s
         // while the sidebar shows nothing
         wantTrees(.tick(every: !termLoaded ? .infinity : termWins.values.contains(where: \.isVisible) ? 30 : devDir == nil ? 60 : .infinity))
-        if Date().timeIntervalSince(metricsAt) > 30 { askBridgeMetrics() }
+        if Date().timeIntervalSince(dashStream.metricsAt) > 30 { askBridgeMetrics() }
         syncOrbs()
-        let scopes = openWindowScopes().map(\.scope)
-        let openApprovals = greenlight.pendingApprovalCount()
-        let deskSig = "\(greenlight.deskStateSig()):\(greenlight.questionsRev):\(greenlight.pucksRev):\(greenlight.approvalsRev):\(openApprovals):\(glance.counts.working)"
-        if lastGlanceScopes != scopes || lastDeskSig != deskSig {
-            lastDeskSig = deskSig
-            syncGlance(refreshPucks: lastGlanceScopes != scopes)
-        }
+        menuBar.syncGlanceIfScopesChanged()
         let bellSig = "\(greenlight.questionsRev):\(greenlight.pucksRev):\(greenlight.inboxOpen):\(host):\(greenlight.chatHost):\(dashSync.repos)"
         if dashSync.bell.isEmpty || dashSync.bellSig != bellSig {
             dashSync.bellSig = bellSig
@@ -3775,22 +2834,29 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         let orb = greenlight.orbsHidden ? "0px" : "72px"  // the shelf keeps the orb's 56pt and some air clear at its right end
         if dashSync.orb != orb { dashSync.orb = orb; fluid.dashboardJS.setOrbWidth(orb) }
         if !waitingDash.isEmpty || dashSync.repos.isEmpty { syncDashPaths() }
-        for l in l1s.values {  // the other Greenlight Center windows: their own projects, their own chat pane
-            if case let chat = "\(!l.chatHidden),\(l.c.missed)", l.sync.chat != chat { l.sync.chat = chat; l.web.dashboardJS.chat(open: !l.chatHidden, missed: l.c.missed) }  // its chat toggle
-            if case let t = l1Title(l.floor.project), l.w.title != t { l.w.title = t; l.chatWin?.title = t }  // the Window menu tells them apart
-            if l.c.run != nil { l.c.now = Date() }
-            l.c.flushAwayHeld()
-            l.c.serverConnected = greenlight.serverConnected
-            let wantConnected = isLocalHost(l.c.chatHost) ? true : greenlight.serverConnected
-            if l.c.run == nil, l.c.connected != wantConnected { l.c.connected = wantConnected }
+        for c in allCenters {
+            if case let chat = "\(!c.chatHidden),\(c.core.missed)", c.sync.chat != chat {
+                c.sync.chat = chat
+                centerWebs(for: c).forEach { $0.dashboardJS.chat(open: !c.chatHidden, missed: c.core.missed) }
+            }
+            if c.isPrimary || c.windowLoaded {
+                let t = l1Title(c.floor.project)
+                if c.window.title != t { c.window.title = t }
+                if !c.isPrimary, let cw = c.chatWindow, cw.title != t { cw.title = t }
+            }
+            if c.core.run != nil { c.core.now = Date() }
+            c.core.flushAwayHeld()
+            if !c.isPrimary {
+                c.core.serverConnected = greenlight.serverConnected
+                let wantConnected = isLocalHost(c.core.chatHost) ? true : greenlight.serverConnected
+                if c.core.run == nil, c.core.connected != wantConnected { c.core.connected = wantConnected }
+            }
         }
         if termSync.localName != greenlight.localShown { termSync.localName = greenlight.localShown
             termWebs.forEach { $0.terminalJS.localName(termSync.localName) } }
         if termSync.sidebarSlide != greenlight.sidebarSlide { termSync.sidebarSlide = greenlight.sidebarSlide; termWebs.forEach { $0.terminalJS.slide(greenlight.sidebarSlide) } }
         if pushedMotion != greenlight.rideTime { pushedMotion = greenlight.rideTime
             (Array(termWins.values) + [window]).forEach { $0.animationBehavior = greenlight.rideTime > 0 ? .default : .none } }  // Animations off: no zoom in or out as a level comes or goes
-        let chat = "\(!chatHidden),\(greenlight.missed)"
-        if dashSync.chat != chat { dashSync.chat = chat; mainWebs.forEach { $0.dashboardJS.chat(open: !chatHidden, missed: greenlight.missed) } }
         let colors = themeVars()
         if dashSync.mono != codeFont + colors {  // the dashboard's logs: Settings' code font, Nerd Font icons full-size like the terminal's
             dashSync.mono = codeFont + colors
@@ -3799,26 +2865,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             webs.forEach { $0.evaluateJavaScript("(s => { s.setProperty('--mono', \(js)[0]); \(colors) })(document.documentElement.style)") }  // safety-ok: JSONSerialization stack + ThemeBridge themeVars
             termWebs.forEach(termTheme)  // the Basement's too, open or not (its terminals' font, its chrome's accent)
             if !unittest { warmTermMetadata() }
-            ([greenlight] + l1s.values.map(\.c)).forEach { $0.canvas.retheme() }  // the chat canvases wear the theme too (#208)
+            allCenters.forEach { $0.core.canvas.retheme() }  // the chat canvases wear the theme too (#208)
         }
-        if chatWindowLoaded && chatWindow.title != greenlight.name { chatWindow.title = greenlight.name }
-        guard let b = item?.button else { return }
-        // Touch the status item only on change: any menubar update keeps a full-screen window's title bar pinned down.
-        let chiefRunning = greenlight.run != nil
-        let markState = currentMenuBarMarkState
-        let badgeCount = menuBarBadgeCount
-        let title = menuBarTitle(devName: devName, chiefElapsed: greenlight.run.map { fmt(Date().timeIntervalSince($0.start)) }, bannerWaiting: badgeCount)
-        let key = "\(markState.isWorking)|\(markState.needsYou)|\(chiefRunning)"
-        if key != starKey {
-            starKey = key
-            b.image = GreenlightMark.menuBarImage(working: markState.isWorking, needs: markState.needsYou)  // monochrome template always (§8.4, #650)
-            item?.length = chiefRunning && devName == nil && badgeCount == 0 ? 64 : NSStatusItem.variableLength  // fixed while the timer ticks alone, or menubar icons jitter each second
-        }
-        if b.title != title { b.title = title }
-        let tip = devName.map { "Dev copy of the \($0) workspace · \(glance.desk.line)" } ?? glance.desk.line
-        if b.toolTip != tip { b.toolTip = tip }
+        if let cw = primaryCenter.chatWindow, cw.title != greenlight.name { cw.title = greenlight.name }
+        menuBar.updateStatusItem(chiefRunning: greenlight.run != nil, runStart: greenlight.run?.start, markState: currentMenuBarMarkState, badgeCount: menuBarBadgeCount)
     }
-    var starKey = ""
 
     /// What a page needs to wear the app's choices (§2.3, §2.5): its data-accent, which the pages' token sets pick the accent up
     /// from, and --mc-* only for a choice that isn't the default: a terminal theme of your own (its surfaces and text) or an accent
@@ -3841,75 +2892,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         return res
     }
 
-    /// The menu bar icon: the glance, the window or the compact menu, as Settings › General › Menu bar click says (menuClickTarget).
-    @objc func click() {
-        let e = NSApp.currentEvent, right = e?.type == .rightMouseUp || e?.modifierFlags.contains(.control) == true
-        switch menuClickTarget(right: right, pref: greenlight.menuClick) {
-        case .glance: toggleGlance()
-        case .window: closeGlance(); toggle()
-        case .menu: closeGlance(); compactMenu()
-        }
-    }
+    // MARK: Menu Bar & Glance Forwarding (implemented in MenuBarCoordinator.swift)
 
-    /// The right-click menu: Voice's engine and shortcut, and Quit.
-    func compactMenu() {
-        let menu = NSMenu()
-        let voice = NSMenu()
-        for (i, (id, title)) in engines.enumerated() {
-            let e = voice.addItem(withTitle: title, action: #selector(pickEngine(_:)), keyEquivalent: "")
-            e.target = self
-            e.tag = i
-            e.state = greenlight.engine == id ? .on : .off
-        }
-        voice.addItem(.separator())
-        voice.addItem(withTitle: "Shortcut: \(greenlight.shortcut)  —  Change…", action: #selector(setShortcut), keyEquivalent: "").target = self
-        voice.addItem(withTitle: "Choose Whisper model…", action: #selector(pickModel), keyEquivalent: "").target = self
-        voice.addItem(withTitle: "Set OpenAI key…", action: #selector(setKey), keyEquivalent: "").target = self
-        menu.addItem(withTitle: "Voice", action: nil, keyEquivalent: "").submenu = voice
-        menu.addItem(.separator())
-        menu.addItem(withTitle: "Quit Greenlight", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
-        item?.menu = menu
-        item?.button?.performClick(nil)
-        item?.menu = nil
-    }
-
-    /// The glance (MenuBarPopover.swift): a transient popover under the icon; a click outside, Esc or the icon again closes it.
-    func toggleGlance() {
-        if let p = glancePop, p.isShown { p.performClose(nil); return }
-        if shouldSuppressGlanceReopen(closedOnIconAt: glanceClosedOnIconAt) { glanceClosedOnIconAt = .distantPast; return }
-        guard let b = item?.button else { return }
-        syncGlance()
-        emitCheckIn(checkIn.begin(via: "glance", state: glance.desk.state))
-        let p = NSPopover()
-        p.behavior = .transient  // closes on a click outside and on Esc
-        p.animates = greenlight.rideTime > 0  // Animations off: it appears and goes at once
-        p.appearance = appAppearance
-        p.delegate = self
-        let host = NSHostingController(rootView: GlanceView(c: greenlight, v: greenlight.voice, g: glance) { [weak self] a in self?.glanceDid(a) })
-        host.sizingOptions = [.preferredContentSize]
-        p.contentViewController = host
-        glancePop = p
-        NSApp.activate(ignoringOtherApps: true)  // the popover takes the keys (Esc, ⌘Q) only while Greenlight is active
-        p.show(relativeTo: b.bounds, of: b, preferredEdge: .minY)
-        p.contentViewController?.view.window?.makeKey()
-    }
-    func closeGlance() {
-        glanceClosedOnIconAt = .distantPast
-        if let p = glancePop, p.isShown { p.performClose(nil) }
-    }
-    func popoverWillClose(_ n: Notification) {
-        guard (n.object as? NSPopover) === glancePop else { return }
-        if let e = NSApp.currentEvent, (e.type == .leftMouseDown || e.type == .rightMouseDown),
-           let b = item?.button, e.window === b.window {
-            glanceClosedOnIconAt = Date()
-        }
-    }
-    func popoverDidClose(_ n: Notification) {
-        if (n.object as? NSPopover) === glancePop {
-            glancePop = nil
-            emitCheckIn(checkIn.end(via: "glance"))
-        }
-    }
+    func toggleGlance() { menuBar.toggleGlance() }
+    func closeGlance() { menuBar.closeGlance() }
+    func glanceDid(_ a: GlanceAction) { menuBar.glanceDid(a) }
 
     /// The workspaces waiting pings name: they count as needing you, as the dashboard lifts their hexes (mc.bell's asked).
     /// Cleanup pings don't lift finished workspaces out of Done into active Workspaces; those carry their own `cleanup_skip` badge.
@@ -3921,66 +2908,6 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     /// Menu bar mark state (#650): lit means agents (or Chief) are working; needs-you appears only when a banner-level item waits.
     var currentMenuBarMarkState: MenuBarMarkState {
         menuBarMarkState(agentsWorking: glance.counts.working > 0 || greenlight.run != nil, bannerWaiting: menuBarBadgeCount)
-    }
-
-    /// One tap in the glance: it closes, then this happens (Quiet and inline answers keep it open).
-    func glanceDid(_ a: GlanceAction) {
-        noteCheckInAction()
-        switch a {
-        case .quiet: greenlight.quiet.toggle(); syncGlance(refreshPucks: false); return
-        case .answer(let qid, let option):
-            if let q = greenlight.waiting.first(where: { $0.id == qid }) {
-                greenlight.recordPingOpen(q, via: "glance")
-                let targetCore: Core? = {
-                    guard q.ping else { return nil }
-                    if case let .l1(id) = selectBannerTarget(ws: q.targetWorkspaces, pingHost: greenlight.askedOn(q), openWindows: openWindowScopes(),
-                                                             keyTarget: keyBannerTarget(), pucks: greenlight.pucks, trees: currentTrees) {
-                        return l1s[id]?.c
-                    }
-                    return nil
-                }()
-                greenlight.answer(q, option, replyTo: targetCore)
-            }
-            syncGlance(); return
-        default: break
-        }
-        closeGlance()
-        switch a {
-        case .filter(let k):
-            greenlight.inboxOpen = false; greenlight.settingsOpen = false
-            show(); web(showing: "hex").dashboardJS.glance(k)
-        case .round:
-            greenlight.inboxOpen = false; greenlight.settingsOpen = false
-            show()
-            if let pr = greenlight.pendingRound {
-                let settled = greenlight.roundBannerSettled(slot: pr.slot, settled: pr.settled)
-                web(showing: "hex").dashboardJS.round(["slot": pr.slot, "settled": settled])
-            } else {
-                web(showing: "hex").dashboardJS.queue(true)
-            }
-        case .center: goUp()  // as the other ways up: Center rings the tab's workspace; mid-ride it queues
-        case .basement: followDown(); basement()
-        case .voice:  // the glance's switch is the main chat's voice (a start there stops another window's: Voice.start)
-            let v = greenlight.voice
-            if !v.on && !v.starting { setChat(hidden: false); NSApp.activate(ignoringOtherApps: true) }
-            v.toggle()
-        case .inbox:
-            greenlight.settingsOpen = false
-            let ownIDs = Set(greenlight.scopedWaiting.map(\.id))
-            if greenlight.appScopedWaiting.contains(where: { !ownIDs.contains($0.id) }) { greenlight.inboxShowAll = true }
-            greenlight.inboxOpen = true
-            show()
-        case .open(let name):
-            if case let .l1(id) = selectBannerTarget(ws: [name], pingHost: nil, openWindows: openWindowScopes(), keyTarget: keyBannerTarget(), pucks: greenlight.pucks, trees: currentTrees),
-               let l = l1s[id] {
-                if l.down { l1Up(l) } else { presentWindow(l.w) }
-                l.c.openPage(name)
-            } else {
-                greenlight.openPage(name)
-            }
-        case .quit: NSApp.terminate(nil)
-        case .quiet, .answer: break
-        }
     }
 
     @objc func pickEngine(_ m: NSMenuItem) { greenlight.engine = engines[m.tag].0 }
@@ -4115,21 +3042,18 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         sshMux.stopAll()
         sshRpcMux?.stopAll(); sshRpcMux = nil
         flushTermStates()
-        greenlight.flushPersistence()
-        l1s.values.forEach { $0.c.flushPersistence() }
+        allCenters.forEach { $0.core.flushPersistence() }
         historyProcs.values.forEach { $0.terminate() }; historyProcs.removeAll()
         wakeWork?.cancel(); wakeWork = nil
         netMonitor?.cancel(); netMonitor = nil
         if let o = wakeObs { NSWorkspace.shared.notificationCenter.removeObserver(o); wakeObs = nil }
-        dashProc?.terminate(); dashProc = nil
-        localDashProc?.terminate(); localDashProc = nil
+        dashStream.stopAll()
         greenlight.outboxProc?.terminate(); greenlight.outboxProc = nil
         greenlight.localOutboxProc?.terminate(); greenlight.localOutboxProc = nil
-        greenlight.proc?.terminate(); greenlight.proc = nil
-        treesProc?.terminate(); treesProc = nil
-        localTreesProc?.terminate(); localTreesProc = nil
-        if !greenlight.voice.idle { greenlight.voice.stopAll() }
-        l1s.values.forEach { $0.c.proc?.terminate(); if !$0.c.voice.idle { $0.c.voice.stopAll() } }
+        allCenters.forEach { c in
+            c.core.proc?.terminate(); c.core.proc = nil
+            if !c.core.voice.idle { c.core.voice.stopAll() }
+        }
         Speech.shared.stop()
         uitestServer?.stop()
         if let suite = uitestSuiteName, uitestSuiteKept == nil { dropDomain(suite) }  // a kept one is the test's to remove
@@ -4227,7 +3151,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                 // Only outbox pings (!freeform) route inline banner replies to a matching L1 Chief; freeform replies belong to Main Chief's own conversation.
                 let targetCore: Core? = {
                     guard !freeform, case let .l1(id) = self.bannerTarget(for: info, qid: qid) else { return nil }
-                    return self.l1s[id]?.c
+                    return self.centers[id]?.core
                 }()
                 self.greenlight.reply(to: info["text"] as? String ?? "", t.userText, questionID: qid,
                                       freeform: freeform, replyTo: targetCore)
@@ -4238,7 +3162,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
 
     /// Resolves which open Center window should handle a banner click or inline reply (#664).
     func bannerTarget(for info: [AnyHashable: Any], qid: UUID? = nil) -> OpenWindowScope.Target? {
-        if let sid = (info["session"] as? NSNumber)?.intValue, sid > 0, l1s[sid] != nil { return .l1(sid) }
+        if let sid = (info["session"] as? NSNumber)?.intValue, sid > 0, centers[sid] != nil { return .l1(sid) }
         let q = qid.flatMap { id in greenlight.questions.first { $0.id == id } }
         let ws = (info["ws"] as? [String]).flatMap { $0.isEmpty ? nil : $0 } ?? q?.targetWorkspaces
         let pingHost = (info["pingHost"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? q.map { greenlight.askedOn($0) }
@@ -4259,12 +3183,12 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             let picked = selectRoundTarget(openWindows: openWindowScopes(), keyTarget: keyBannerTarget()) { w in
                 switch w.target {
                 case .mainCenter: return greenlight.roundDecisionCount(pingsFrom: nil, scope: w.scope)
-                case .l1(let id): return l1s[id]?.c.roundDecisionCount(pingsFrom: greenlight, scope: w.scope) ?? 0
+                case .l1(let id): return centers[id]?.core.roundDecisionCount(pingsFrom: greenlight, scope: w.scope) ?? 0
                 case .terminal: return 0
                 }
             }
-            let roundTarget: L1? = {
-                if case let .l1(id) = picked { return l1s[id] }
+            let roundTarget: CenterWindowController? = {
+                if case let .l1(id) = picked { return centers[id] }
                 return nil
             }()
             openRound(settled: settled, slot: slot, in: roundTarget)
@@ -4276,9 +3200,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             return
         }
         let target = bannerTarget(for: info, qid: qid)
-        if case let .l1(id) = target, let l = l1s[id] {
+        if case let .l1(id) = target, let l = centers[id], !l.isPrimary {
             if info["session"] as? Int == id && info["openQueue"] as? Bool != true && qid == nil {
-                if l.down { l1Up(l) } else { presentWindow(l.w) }
+                if l.down { l1Up(l) } else { presentWindow(l.window) }
                 if l.chatHidden { setChat(l, hidden: false) }
                 return
             }

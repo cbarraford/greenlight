@@ -1,5 +1,6 @@
 """Functional tests for shell scripts: scripts/vm_test.sh, app/build.sh, and .githooks/pre-commit."""
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -62,7 +63,7 @@ def test_pre_commit_hook_blocks_bad_staged_python(tmp_path):
     git("init")
     (repo / "scripts").mkdir()
     (repo / "scripts" / "check_safety.py").write_text("print('ok')\n")
-    (repo / "scripts" / "check_diff_quality.py").write_text("print('ok')\n")
+    shutil.copy2(ROOT / "scripts" / "check_diff_quality.py", repo / "scripts" / "check_diff_quality.py")
     (repo / "good.py").write_text("x = 1\n")
     git("add", ".")
     git("commit", "-m", "init")

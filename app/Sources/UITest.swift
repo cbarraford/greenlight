@@ -246,11 +246,11 @@ final class UITestServer {
         default:
             if target.hasPrefix("l1:") {
                 let parts = target.split(separator: ":", omittingEmptySubsequences: false)
-                if parts.count == 2, let id = Int(parts[1]) { return app.l1s[id]?.web }
-                if parts.count == 3, let id = Int(parts[1]), let win = app.l1s[id] {
-                    if parts[2] == "stage" { return win.c.voice.stageWeb }
+                if parts.count == 2, let id = Int(parts[1]), id > 0 { return app.centers[id]?.web }
+                if parts.count == 3, let id = Int(parts[1]), id > 0, let win = app.centers[id] {
+                    if parts[2] == "stage" { return win.core.voice.stageWeb }
                     if parts[2] == "basement" { return win.tid.flatMap { app.termWins[$0]?.contentView as? WKWebView } }
-                    if parts[2] == "canvas" { return win.c.canvas.web }
+                    if parts[2] == "canvas" { return win.core.canvas.web }
                 }
                 return nil
             }
@@ -270,21 +270,21 @@ final class UITestServer {
         case "glance": return UITestServer.glanceWin  // the glance in its stand-in panel, once the "glance" step opened it
         case "popover": return NSApp.windows.first { $0.isVisible && String(describing: type(of: $0)).contains("Popover") }  // a SwiftUI .popover's own window, while it's up
         default:
-            if target.hasPrefix("l1:"), target.hasSuffix(":chat"), let id = Int(target.dropFirst(3).dropLast(5)) { return app.l1s[id]?.chatWin }  // an L1's popped-out chat
-            return l1(target, app: app)?.w ?? l1Basement(target, app: app) ?? view(target, app: app) ?? termWin(target, app: app) ?? (target.contains(":") ? nil : app.upstairs ? app.window : app.termWindow)
+            if target.hasPrefix("l1:"), target.hasSuffix(":chat"), let id = Int(target.dropFirst(3).dropLast(5)), id > 0 { return app.centers[id]?.chatWindow }  // an L1's popped-out chat
+            return l1(target, app: app)?.window ?? l1Basement(target, app: app) ?? view(target, app: app) ?? termWin(target, app: app) ?? (target.contains(":") ? nil : app.upstairs ? app.window : app.termWindow)
         }
     }
 
     /// "l1:<id>": another Greenlight Center window (File › New Greenlight Center Window, or Open projects › New window).
-    private func l1(_ target: String, app: App) -> App.L1? {
-        guard target.hasPrefix("l1:"), let id = Int(target.dropFirst(3)) else { return nil }
-        return app.l1s[id]
+    private func l1(_ target: String, app: App) -> CenterWindowController? {
+        guard target.hasPrefix("l1:"), let id = Int(target.dropFirst(3)), id > 0 else { return nil }
+        return app.centers[id]
     }
 
     /// "l1:<id>:basement": that window's own Basement (issue 450), once a trip down has made it.
     private func l1Basement(_ target: String, app: App) -> NSWindow? {
         let parts = target.split(separator: ":", omittingEmptySubsequences: false)
-        guard parts.count == 3, parts[0] == "l1", parts[2] == "basement", let id = Int(parts[1]), let t = app.l1s[id]?.tid else { return nil }
+        guard parts.count == 3, parts[0] == "l1", parts[2] == "basement", let id = Int(parts[1]), id > 0, let t = app.centers[id]?.tid else { return nil }
         return app.termWins[t]
     }
 
@@ -308,11 +308,10 @@ final class UITestServer {
             ("stage", app.greenlight.voice.loadedStageWeb),
             ("canvas", app.greenlight.canvas.loadedWeb),
         ]
-        for id in app.l1s.keys.sorted() {
-            guard let l = app.l1s[id] else { continue }
-            targets.append(("l1:\(id)", l.web))
-            if let sw = l.c.voice.loadedStageWeb { targets.append(("l1:\(id):stage", sw)) }
-            if let cw = l.c.canvas.loadedWeb { targets.append(("l1:\(id):canvas", cw)) }
+        for l in app.secondaryCenters {
+            targets.append(("l1:\(l.id)", l.web))
+            if let sw = l.core.voice.loadedStageWeb { targets.append(("l1:\(l.id):stage", sw)) }
+            if let cw = l.core.canvas.loadedWeb { targets.append(("l1:\(l.id):canvas", cw)) }
         }
         for name in app.viewWindows.keys.sorted() {
             targets.append(("view:\(name)", app.viewWindows[name]?.contentView as? WKWebView))
@@ -356,7 +355,7 @@ final class UITestServer {
     static func name(_ w: NSWindow, _ app: App) -> String {
         if w === app.window { return "dashboard" }
         if w === app.termWindow { return "terminal" }
-        if let l = app.l1s.values.first(where: { $0.w === w }) { return "l1:\(l.id)" }
+        if let l = app.l1(of: w) { return "l1:\(l.id)" }
         if let t = app.termWins.first(where: { $0.value === w })?.key { return app.basementOwner(t).map { "l1:\($0.id):basement" } ?? "terminal:\(t)" }
         return "other"
     }
@@ -364,13 +363,13 @@ final class UITestServer {
     static func l1State(_ app: App) -> [String: Any] {
         func frame(_ w: NSWindow) -> [Int] { [Int(w.frame.minX), Int(w.frame.minY), Int(w.frame.width), Int(w.frame.height)] }
         let screens = NSScreen.screens.map { s in [Int(s.visibleFrame.minX), Int(s.visibleFrame.minY), Int(s.visibleFrame.width), Int(s.visibleFrame.height)] }
-        let others: [[String: Any]] = app.l1s.values.sorted { $0.id < $1.id }.map { l in
-            ["id": l.id, "only": l.only ?? NSNull(), "chip": l.floor.project, "title": l.w.title, "visible": l.w.isVisible, "frame": frame(l.w),
-             "miniaturized": l.w.isMiniaturized, "zoomed": l.w.isZoomed, "fullScreen": l.w.styleMask.contains(.fullScreen),
-             "draft": l.c.input,
-             "scope": app.scope(l.only) ?? NSNull(), "chatHost": l.c.chatHost, "keys": UITestServer.responder(l.w, l.web),
+        let others: [[String: Any]] = app.secondaryCenters.map { l in
+            ["id": l.id, "only": l.only ?? NSNull(), "chip": l.floor.project, "title": l.window.title, "visible": l.window.isVisible, "frame": frame(l.window),
+             "miniaturized": l.window.isMiniaturized, "zoomed": l.window.isZoomed, "fullScreen": l.window.styleMask.contains(.fullScreen),
+             "draft": l.core.input,
+             "scope": app.scope(l.only) ?? NSNull(), "chatHost": l.core.chatHost, "keys": UITestServer.responder(l.window, l.web),
              "basement": l.tid ?? NSNull(), "basementVisible": l.tid.flatMap { app.termWins[$0]?.isVisible } ?? false,
-             "chat": chatState(l.c, l.chat, slot: l.slot, hidden: l.chatHidden, shown: l.chatShown, win: l.chatWin)]
+             "chat": chatState(l.core, l.chat, slot: l.chatSlot, hidden: l.chatHidden, shown: l.chatShown, win: l.chatWindow)]
         }
         return ["main": ["only": app.mainOnly ?? NSNull(), "chip": app.l1Floor.project, "title": app.window.title, "visible": app.window.isVisible,
                          "frame": frame(app.window), "draft": app.greenlight.input, "chatHost": app.greenlight.chatHost, "scope": app.pickScope ?? NSNull(),
@@ -477,9 +476,9 @@ final class UITestServer {
                     "wantFloor": app.wantFloor ?? "", "pendingFloor": app.pendingFloor.keys.sorted(),  // an L1 Basement's floor its page hasn't had yet
                     "trees": ["asks": self.trees.asks, "ends": self.trees.ends, "inFlight": app.treesProc != nil, "again": app.treesAgain,
                               "macAsks": self.trees.macAsks, "macInFlight": app.localTreesProc != nil,
-                              "age": Date().timeIntervalSince(app.treesAt), "freshAge": Date().timeIntervalSince(app.treesFreshAt),
-                              "streamAge": Date().timeIntervalSince(app.streamTreesAt),
-                              "localStreamAge": Date().timeIntervalSince(app.localStreamTreesAt),
+                              "age": Date().timeIntervalSince(app.dashStream.treesAt), "freshAge": Date().timeIntervalSince(app.treesFreshAt),
+                              "streamAge": Date().timeIntervalSince(app.dashStream.streamTreesAt),
+                              "localStreamAge": Date().timeIntervalSince(app.dashStream.localStreamTreesAt),
                               "listOk": app.lastTreesObj?["listOk"] as? Bool ?? false, "mark": app.lastTreesObj?["uitestMark"] as? String ?? "",
                               "metricsAsks": app.metricsAsks, "rescanning": app.rescanning, "macSide": macSide, "macStreaming": app.localDashProc?.isRunning ?? false,
                               "hosts": Array(Set((app.lastTreesObj?["trees"] as? [[String: Any]] ?? []).compactMap { $0["_runHost"] as? String })).sorted()] as [String: Any],
@@ -719,9 +718,9 @@ final class UITestServer {
             case "ageTrees":  // --secs N: the last fetch started, both streams' last frames landed and the bridges were last asked for
                 // metrics N s ago (the 5 s refresh going down, the 60 s hung-fetch kill, the 30 s metrics ask)
                 let at = Date(timeIntervalSinceNow: -(req["secs"] as? Double ?? 0))
-                app.treesAt = at; app.localTreesAt = at; app.metricsAt = at
-                if req["stream"] as? String == "mac" { app.localStreamTreesAt = at }  // --stream mac: the Mac's frame only, the server's stays
-                else if req["stream"] as? Bool ?? true { app.streamTreesAt = at; app.localStreamTreesAt = at }  // --stream false: the frames' stay
+                app.dashStream.treesAt = at; app.dashStream.localTreesAt = at; app.dashStream.metricsAt = at
+                if req["stream"] as? String == "mac" { app.dashStream.localStreamTreesAt = at }  // --stream mac: the Mac's frame only, the server's stays
+                else if req["stream"] as? Bool ?? true { app.dashStream.streamTreesAt = at; app.dashStream.localStreamTreesAt = at }  // --stream false: the frames' stay
                 done(["ok": true])
             case "frame":  // --server true|false [--mark M]: a stream line through the real handler (dashFrame), its `basement` the
                 // last published trees (marked M, listOk) and no snapshot (an error line: Center's pucks stay)
@@ -761,11 +760,11 @@ final class UITestServer {
                 guard let text = req["text"] as? String, !text.isEmpty else {
                     return done(["ok": false, "error": "missing text"])
                 }
-                (l1(req["window"] as? String ?? "", app: app)?.c ?? app.greenlight).send(text)
+                (l1(req["window"] as? String ?? "", app: app)?.core ?? app.greenlight).send(text)
                 done(["ok": true])
             case "voiceDemo":  // --to stage|transcript|off [--text "your words\nChief's"] [--window l1:<id>] [--board true]: voice mode's
                 // screen without the mic, for screenshots; --board: the idle board (what needs you, its rows' links), as voice mode's start draws it
-                let v = (l1(req["window"] as? String ?? "", app: app)?.c ?? app.greenlight).voice, to = req["to"] as? String ?? "stage"
+                let v = (l1(req["window"] as? String ?? "", app: app)?.core ?? app.greenlight).voice, to = req["to"] as? String ?? "stage"
                 v.on = to != "off"; v.transcript = to == "transcript"
                 if v.on && req["board"] as? Bool == true { v.listening() }
                 if let t = req["text"] as? String { let p = t.components(separatedBy: "\n"); v.heard = p[0]; v.caption = p.count > 1 ? p[1] : "" }
@@ -818,15 +817,13 @@ final class UITestServer {
                 if req["clearBanner"] as? Bool == true { app.greenlight.lastBanner = nil }
                 Core.outboxGrace = req["reset"] as? Bool == true ? Core.defaultOutboxGrace : 0  // pinned: what the tail read is caught up (a reconnect's wait is unit-tested)
                 if req["reset"] as? Bool == true {
-                    app.greenlight.awayClock = Core.defaultAwayClock
-                    app.l1s.values.forEach { $0.c.awayClock = Core.defaultAwayClock }
+                    app.allCenters.forEach { $0.core.awayClock = Core.defaultAwayClock }
                 } else if let h = req["hour"] as? Int, (0...23).contains(h) {
                     let m = max(0, min(59, req["minute"] as? Int ?? 0))
                     var comps = Calendar.current.dateComponents([.year, .month, .day], from: Date())
                     comps.hour = h; comps.minute = m; comps.second = 0
                     let pinned = Calendar.current.date(from: comps) ?? Date()
-                    app.greenlight.awayClock = { pinned }
-                    app.l1s.values.forEach { $0.c.awayClock = { pinned } }
+                    app.allCenters.forEach { $0.core.awayClock = { pinned } }
                 }
                 let flushed = app.greenlight.flushAwayHeld()
                 app.tick()
@@ -882,7 +879,7 @@ final class UITestServer {
                 applyAppearance(req, app: app, done: done)
             case "previewChatHover":  // capture the hover look while the test Mac keeps background windows inactive
                 let target = req["window"] as? String ?? "dashboard"
-                guard let c = target == "dashboard" ? app.greenlight : l1(target, app: app)?.c else {
+                guard let c = target == "dashboard" ? app.greenlight : l1(target, app: app)?.core else {
                     return done(["ok": false, "error": "no chat: \(target)"])
                 }
                 let tip = req["on"] as? Bool == true ? ChatFooterBar.clearTip : ""
@@ -931,11 +928,11 @@ final class UITestServer {
             case "newL1":  // File › New Greenlight Center Window from the main one: --only a,b (omit: its projects)
                 let only = req["only"] as? [String]
                 app.newL1(req["only"] == nil ? app.mainOnly : only, from: app.window)
-                done(["ok": true, "id": app.l1s.keys.max() ?? 0, "l1": UITestServer.l1State(app)])
+                done(["ok": true, "id": app.secondaryCenters.map(\.id).max() ?? 0, "l1": UITestServer.l1State(app)])
             case "newWindow":  // File › New Window (⌘N) with --window (dashboard, terminal, l1:<id>) as the key window
-                let before = Set(app.l1s.keys), terms = app.termWins.count
+                let before = Set(app.secondaryCenters.map(\.id)), terms = app.termWins.count
                 app.newWindow(in: window(for: req["window"] as? String ?? "dashboard", app: app))
-                done(["ok": true, "newL1": Array(Set(app.l1s.keys).subtracting(before)), "newTerminals": app.termWins.count - terms, "l1": UITestServer.l1State(app)])
+                done(["ok": true, "newL1": Array(Set(app.secondaryCenters.map(\.id)).subtracting(before)), "newTerminals": app.termWins.count - terms, "l1": UITestServer.l1State(app)])
             case "paletteProject":  // ⌘J over --window, then its project item --id (omit: All projects), as Return on it picks it
                 app.openPalette(actionsMode: false, from: window(for: req["window"] as? String ?? "dashboard", app: app))
                 let key = "proj:\(req["id"] as? String ?? "__all__")"
@@ -979,8 +976,7 @@ final class UITestServer {
             case "flushSession":  // flush pending session/draft/terminal persistence (before SIGKILL crash simulation in tests)
                 app.flushSessionState()
                 app.flushTermStates()
-                app.greenlight.flushPersistence()
-                app.l1s.values.forEach { $0.c.flushPersistence() }
+                app.allCenters.forEach { $0.core.flushPersistence() }
                 done(["ok": true])
             case "close":  // --window l1:<id>, view:<name>, dashboard or terminal (the main ones hide): its close button
                 let t = req["window"] as? String ?? ""
@@ -1309,10 +1305,9 @@ final class UITestServer {
         NSApp.appearance = appAppearance
         app.palettePanel?.appearance = appAppearance
         UITestServer.glanceWin?.appearance = appAppearance
-        for l in app.l1s.values { l.c.look += 1 }
-        if let sw = app.greenlight.voice.loadedStageWeb { sw.appearance = app.greenlight.voice.stageAppearance }
-        for l in app.l1s.values {
-            if let sw = l.c.voice.loadedStageWeb { sw.appearance = l.c.voice.stageAppearance }
+        for l in app.secondaryCenters { l.core.look += 1 }
+        for c in app.allCenters {
+            if let sw = c.core.voice.loadedStageWeb { sw.appearance = c.core.voice.stageAppearance }
         }
         app.tick()
         let webs: [(String, WKWebView)] = activeWebViews(app: app).compactMap { key, web in web.map { (key, $0) } }

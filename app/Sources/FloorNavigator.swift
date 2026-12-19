@@ -184,7 +184,7 @@ extension App {
         guard let sh = fsShare, sh.guest === w else { return false }
         hideFloaters()
         if (sh.host === window || sh.host === termWindow) && sh.host.styleMask.contains(.fullScreen) { fsClosing = true; sh.host.toggleFullScreen(nil) }
-        else { leaveShare(); stepAside(w); if let l = l1Owning(w) { l.down = w === l.w } }  // a second Center's floor that's left on screen
+        else { leaveShare(); stepAside(w); if let l = l1Owning(w) { l.down = w === l.window } }  // a second Center's floor that's left on screen
         scheduleSessionSave()
         return true
     }
@@ -211,32 +211,30 @@ extension App {
         DispatchQueue.main.async { self.window.makeFirstResponder(self.fluid) }  // pull focus out of the native chat composer so j/k/1-9/Esc hit the queue
         fluid.callJS("window.mc && mc.queue", [away])
     }
-    /// Opens the Decision Queue in Desk Round mode (from a round banner click), in `l` when provided or the main Center otherwise.
-    func openRound(settled: Int = 0, slot: String = "", in l: L1? = nil) {
-        lastQueue = Date(); greenlight.inboxOpen = false
-        if let l {
-            if l.down { l1Up(l) } else { presentWindow(l.w) }
-            DispatchQueue.main.async { l.w.makeFirstResponder(l.web) }
-            l.web.callJS("window.mc && mc.round", [["settled": max(0, settled), "slot": slot]])
-            return
+    /// Brings `target` Center window to front (riding up for primary, stepping up from Basement for secondary) and focuses its web view.
+    private func focusCenterWeb(_ target: CenterWindowController) {
+        if target.isPrimary {
+            if !headedUp { ride(up: true) } else if !riding { show() }
+        } else if target.down {
+            l1Up(target)
+        } else {
+            presentWindow(target.window)
         }
-        if !headedUp { ride(up: true) } else if !riding { show() }
-        DispatchQueue.main.async { self.window.makeFirstResponder(self.fluid) }
-        fluid.callJS("window.mc && mc.round", [["settled": max(0, settled), "slot": slot]])
+        DispatchQueue.main.async { target.window.makeFirstResponder(target.web) }
     }
-    /// Opens the Decision Queue directly (never toggles shut), e.g. from a banner click or away-hours summary, in `l` or main Center.
-    func openDecisionQueue(in l: L1? = nil, selectKey: String? = nil) {
+    /// Opens the Decision Queue in Desk Round mode (from a round banner click), in `center` when provided or the main Center otherwise.
+    func openRound(settled: Int = 0, slot: String = "", in center: CenterWindowController? = nil) {
+        lastQueue = Date(); greenlight.inboxOpen = false
+        let target = center ?? primaryCenter
+        focusCenterWeb(target)
+        target.web.callJS("window.mc && mc.round", [["settled": max(0, settled), "slot": slot]])
+    }
+    /// Opens the Decision Queue directly (never toggles shut), e.g. from a banner click or away-hours summary, in `center` or main Center.
+    func openDecisionQueue(in center: CenterWindowController? = nil, selectKey: String? = nil) {
         greenlight.inboxOpen = false
-        let args: [Any] = selectKey.map { [true, $0] } ?? [true]
-        if let l {
-            if l.down { l1Up(l) } else { presentWindow(l.w) }
-            DispatchQueue.main.async { l.w.makeFirstResponder(l.web) }
-            l.web.callJS("window.mc && mc.queue", args)
-            return
-        }
-        if !headedUp { ride(up: true) } else if !riding { show() }
-        DispatchQueue.main.async { self.window.makeFirstResponder(self.fluid) }
-        fluid.callJS("window.mc && mc.queue", args)
+        let target = center ?? primaryCenter
+        focusCenterWeb(target)
+        target.web.callJS("window.mc && mc.queue", selectKey.map { [true, $0] } ?? [true])
     }
     @objc func appGoUp() { goUp(in: keyCenterWindow) }
     /// ⌘⇧G in window `k`: a second Center's Basement or popped-out chat goes up to that Center; in that Center, it stays up (issue
@@ -323,7 +321,7 @@ extension App {
         guard let v = w.contentView, v.bounds.width > 0, let rep = v.bitmapImageRepForCachingDisplay(in: v.bounds) else { return done(nil) }
         v.cacheDisplay(in: v.bounds, to: rep)
         let base = NSImage(size: v.bounds.size); base.addRepresentation(rep)
-        let webs = ([fluid] + termWebs + l1s.values.map(\.web) + ([greenlight] + l1s.values.map(\.c)).filter(\.canvas.has).map(\.canvas.web))  // the chats' canvases too (#208)
+        let webs = (allCenters.compactMap(\.loadedWeb) + termWebs + allCenters.map(\.core).filter(\.canvas.has).map(\.canvas.web))  // the chats' canvases too (#208)
             .filter { $0.window === w && !$0.isHiddenOrHasHiddenAncestor }
         var parts = [(NSImage, NSRect)](), left = webs.count
         func finish() {

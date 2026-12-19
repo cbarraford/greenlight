@@ -48,7 +48,6 @@ def test_stream_frame_drops_overlaps_and_leaves_the_snapshot_alone(gl_home):
 
 def test_stream_frame_with_trees_drops_overlaps_too(gl_home):
     with mock.patch.object(dash, "live_agents", return_value={}), mock.patch.object(dash, "snapshot", return_value=_snap()), \
-            mock.patch.object(dash.ade, "is_native", return_value=False), \
             mock.patch.object(dash, "trees_payload", return_value={"trees": []}):
         out = dash._frame(True)
     assert out["basement"] == {"trees": []} and all("overlaps" not in p for p in out["pucks"])

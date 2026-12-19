@@ -321,17 +321,16 @@ extension App {
     /// Single source of truth enumerating all instantiated tracked windows for capture, lookup, and restore.
     func trackedWindows() -> [(id: String, w: NSWindow, split: NSSplitView?, paneShown: Bool)] {
         var out = [(id: String, w: NSWindow, split: NSSplitView?, paneShown: Bool)]()
-        if windowLoaded {
-            out.append(("main", window, split, !greenlight.chatOut && !chatHidden && !chatSlot.isHidden))
+        if let mainWin = primaryCenter.loadedWindow {
+            out.append((primaryCenter.sessionKey, mainWin, primaryCenter.split, primaryCenter.paneShown && !primaryCenter.chatSlot.isHidden))
         }
         if let tw0 = termWins[0] { out.append(("term:0", tw0, nil, false)) }
-        if chatWindowLoaded { out.append(("chat", chatWindow, nil, false)) }
+        if let mainChat = primaryCenter.chatWindow { out.append((primaryCenter.chatSessionKey, mainChat, nil, false)) }
         if settingsWindowLoaded { out.append(("settings", settingsWindow, nil, false)) }
-        for id in l1s.keys.sorted() {
-            guard let l = l1s[id] else { continue }
-            out.append(("l1:\(id)", l.w, l.split, !l.c.chatOut && !l.chatHidden && !l.slot.isHidden))
-            if let cw = l.chatWin { out.append(("l1:\(id):chat", cw, nil, false)) }
-            if let tid = l.tid, let bw = termWins[tid] { out.append(("l1:\(id):basement", bw, nil, false)) }
+        for l in secondaryCenters {
+            out.append((l.sessionKey, l.window, l.split, l.paneShown && !l.chatSlot.isHidden))
+            if let cw = l.chatWindow { out.append((l.chatSessionKey, cw, nil, false)) }
+            if let tid = l.tid, let bw = termWins[tid] { out.append(("l1:\(l.id):basement", bw, nil, false)) }
         }
         for wid in termWins.keys.sorted() where wid != 0 && basementOwner(wid) == nil {
             if let w = termWins[wid] { out.append(("term:\(wid)", w, nil, false)) }
@@ -350,9 +349,8 @@ extension App {
 
     /// Canonical dashboard state key for a Center or detached view `WKWebView`, or `nil` for unknown/closing views.
     func dashStateKey(for web: WKWebView) -> String? {
-        if let l = l1(web) { return "l1:\(l.id)" }
+        if let c = allCenters.first(where: { $0.owns(web: web) }) { return c.sessionKey }
         if let v = viewWindows.first(where: { $0.value.contentView === web })?.key { return "view:\(v)" }
-        if web === fluid { return "main" }
         return nil
     }
 
@@ -418,13 +416,12 @@ extension App {
             snaps.append(captureWindowSnap(id: entry.id, w: entry.w, split: entry.split, paneShown: entry.paneShown))
         }
         var l1Floors = [String: String]()
-        for id in l1s.keys.sorted() {
-            guard let l = l1s[id] else { continue }
+        for l in secondaryCenters {
             if let tid = l.tid, termWins[tid] != nil, l.down {
                 let tf = floors[tid]?.at == "basement" ? "basement" : (pendingFloor[tid] ?? "pipe")
-                l1Floors["\(id)"] = validTermFloor(tf)
+                l1Floors["\(l.id)"] = validTermFloor(tf)
             } else {
-                l1Floors["\(id)"] = "greenlight"
+                l1Floors["\(l.id)"] = "greenlight"
             }
         }
         var termFloors = [String: String]()
@@ -687,7 +684,7 @@ extension App {
                 if byId[baseId]?.miniaturized != true, let web = bw.contentView as? WKWebView { revealOnPaint(bw, web) }
             } else {
                 l.down = false
-                if byId["l1:\(id)"]?.miniaturized != true { revealOnPaint(l.w, l.web) }
+                if byId["l1:\(id)"]?.miniaturized != true { revealOnPaint(l.window, l.web) }
             }
         }
 

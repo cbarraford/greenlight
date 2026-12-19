@@ -617,25 +617,18 @@ assert dash.split_label("Fix failing lint job\nFix the gofmt error in x.go and p
 assert dash.split_label("Summarize the open review threads now please\nDo it.") == ("Summarize the open review", "Do it.")
 assert dash.split_label("Just one line of prompt.") == ("", "Just one line of prompt.")
 
-# the terminal's sidebar: every ADE merged; a missing one is skipped, a shared path goes to the first ADE
-import types, sys as _sys
-def _boom(*a): raise FileNotFoundError("orca")
-_wt = lambda ade, **k: {"worktrees": [{"path": "/r/a", "displayName": "a", "repo": "r", "branch": "refs/heads/x", "agents": [{"state": "working", "updatedAt": 2}, {"state": "done", "updatedAt": 1}]},
-                                      {"path": "/r/b", "displayName": "b", "repo": "r", "isArchived": True},
-                                      {"path": f"/{ade}", "repo": "", "isMainWorktree": True}]}
-_orca, dash.greenlight.orca_cli = dash.greenlight.orca_cli, _boom
-for _a in ("cmux", "herdr", "t3"):
-    _sys.modules[f"ade_{_a}"] = types.SimpleNamespace(call=lambda *a, _a=_a: _wt(_a))
+# the terminal's sidebar: native worktrees with scan overlay
+_wt = {"worktrees": [{"path": "/r/a", "displayName": "a", "repo": "r", "branch": "refs/heads/x", "agents": [{"state": "working", "updatedAt": 2}, {"state": "done", "updatedAt": 1}]},
+                     {"path": "/r/b", "displayName": "b", "repo": "r", "isArchived": True},
+                     {"path": "/native", "repo": "", "isMainWorktree": True}]}
 _last = (dash.greenlight.STATE / "last.json").read_text()
 (dash.greenlight.STATE / "last.json").write_text(json.dumps({"ts": 1, "rows": [{"path": "/r/a", "name": "r-a", "project": "r",
     "agent": {"state": "waiting"}, "next": {"step": "ci_green", "owner": "agent", "action": ""}, "life": {"stage_name": "Review", "sub_name": "Respond"},
     "mr": {"ref": "!7", "state": "opened", "pipeline": "failed", "pipeline_url": "https://ci/7", "threads": 2, "rebase": True, "author": "x", "by": {"name": "x", "avatar": "u"}}}]}))
-dash.ADES = ("orca", "cmux", "herdr", "t3")  # every ADE listed (as ades() does on Orca; pinned so a native default can't change it)
-_t = dash.trees()
-dash.ADES = None
+with mock.patch.object(dash.ade.get("native"), "call", return_value=_wt):
+    _t = dash.trees()
 (dash.greenlight.STATE / "last.json").write_text(_last)
-dash.greenlight.orca_cli = _orca
-assert [(t["ade"], t["path"]) for t in _t] == [("cmux", "/cmux"), ("herdr", "/herdr"), ("t3", "/t3"), ("cmux", "/r/a")], _t
+assert [(t["ade"], t["path"]) for t in _t] == [("native", "/native"), ("native", "/r/a")], _t
 assert all(t["flags"] == dash.harness.interactive("claude", None, cwd=t["path"])[1:] for t in _t), _t  # the Basement's own agent buttons launch with these
 for _x in _t:
     _x.pop("flags")
@@ -646,7 +639,7 @@ assert _mr["ref"] == "!7" and _mr["threads"] == 2 and _mr["rebase"] and "author"
 # the card's next step is cached under Center's key (dash.suggest_key, the same inputs as the puck's)
 assert len(_t[-1].pop("suggest_key")) == 12 and "suggestion_stale" not in _t[-1]
 # the live agent (working) wins over the scan's (waiting): not "needs you"
-assert _t[-1] == {"ade": "cmux", "project": "r", "name": "a", "path": "/r/a", "branch": "x", "main": False, "agent": "working",
+assert _t[-1] == {"ade": "native", "project": "r", "name": "a", "path": "/r/a", "branch": "x", "main": False, "agent": "working",
                   "goal": "", "pinned": False, "active": None, "since": None, "created": None,
                   "puck": "r-a", "state": "working", "why": "agent working",
                   "steps": [], "step_index": None, "step": "ci_green", "owner": "agent", "advice": "", "life": {"stage_name": "Review", "sub_name": "Respond"}}, _t[-1]
@@ -663,30 +656,29 @@ def _ade(*a):
     _calls.append(a)
     return {"worktrees": [{"path": str(_repo), "worktreeId": "m", "isMainWorktree": True}, {"path": str(_wt_path), "worktreeId": "w1", "isPinned": _pin[0]}]}
 _pin = [False]
-_sys.modules["ade_cmux"] = types.SimpleNamespace(call=_ade)
-dash.ADES = ("orca", "cmux")  # the fake ADE these workspaces are in (pinned, as above)
-_i = dash.tree_info(str(_wt_path))
-assert _i["dirty"] == 1 and _i["unpushed"] == 1 and _i["untracked"] == 1 and _i["files"] == [["??", "new.txt"]] and _i["commits"][0].endswith(" init"), _i  # the init commit: no remote
-assert isinstance(dash.created(str(_wt_path)), int) and dash.created("/nope") is None
-_r = dash.tree_rm(str(_wt_path))
-assert _r["risks"] == ["1 uncommitted file", "1 commit no remote has (the local branch keeps them)"], _r
-assert not [c for c in _calls if c[1] == "rm"]
-assert dash.tree_rm(str(_repo), force=True) == {"error": "the repo's main checkout is never removed"}
-assert dash.tree_rm(str(_wt_path), force=True) == {"ok": True}
-assert _calls[-1] == ("worktree", "rm", "--worktree", "id:w1", "--force"), _calls[-1]
-_pin[0] = True; (_wt_path / "new.txt").unlink(); _g("update-ref", "refs/remotes/origin/feat", "HEAD")
-assert dash.tree_rm(str(_wt_path))["risks"] == ["it's pinned"]
-assert dash.tree_goal(str(_wt_path), "  ship   it \n") == {"ok": True} and _calls[-1][-2:] == ("--comment", "ship it")
-# Save to repo: the main checkout's .greenlight.json, read back by trees(); a worktree or a non-object is refused
-assert dash.tree_cfg(str(_repo), '{"name": "Greenlight", "look": {"strip": "#222"}}') == {"ok": True, "cfg": {"name": "Greenlight", "look": {"strip": "#222"}}}
-assert dash.repo_cfg(str(_repo)) == {"name": "Greenlight", "look": {"strip": "#222"}} and dash.repo_cfg(str(_wt_path)) is None
-assert "error" in dash.tree_cfg(str(_wt_path), "{}") and "error" in dash.tree_cfg(str(_repo), "[1]")
-# the card's Diff counts (staged and unstaged, no origin/HEAD here: against HEAD), and Delete's teardown: a failure or a changed file warns
-(_wt_path / "a.txt").write_text("1\n2\n"); _g("add", "a.txt", cwd=_wt_path)
-assert (lambda i: (i["added"], i["removed"]))(dash.tree_info(str(_wt_path))) == (2, 0)
-dash.tree_cfg(str(_repo), '{"teardown": "exit 3"}')
-assert dash.tree_rm(str(_wt_path), True, "exit 3")["warn"].startswith("Teardown failed (exit 3")
-assert dash.tree_rm(str(_wt_path), True, "true")["warn"] == "Teardown skipped: the repo's .greenlight.json changed"
+with mock.patch.object(dash.ade.get("native"), "call", side_effect=_ade):
+    _i = dash.tree_info(str(_wt_path))
+    assert _i["dirty"] == 1 and _i["unpushed"] == 1 and _i["untracked"] == 1 and _i["files"] == [["??", "new.txt"]] and _i["commits"][0].endswith(" init"), _i  # the init commit: no remote
+    assert isinstance(dash.created(str(_wt_path)), int) and dash.created("/nope") is None
+    _r = dash.tree_rm(str(_wt_path))
+    assert _r["risks"] == ["1 uncommitted file", "1 commit no remote has (the local branch keeps them)"], _r
+    assert not [c for c in _calls if c[1] == "rm"]
+    assert dash.tree_rm(str(_repo), force=True) == {"error": "the repo's main checkout is never removed"}
+    assert dash.tree_rm(str(_wt_path), force=True) == {"ok": True}
+    assert _calls[-1] == ("worktree", "rm", "--worktree", "id:w1", "--force", "--hooks", "off"), _calls[-1]
+    _pin[0] = True; (_wt_path / "new.txt").unlink(); _g("update-ref", "refs/remotes/origin/feat", "HEAD")
+    assert dash.tree_rm(str(_wt_path))["risks"] == ["it's pinned"]
+    assert dash.tree_goal(str(_wt_path), "  ship   it \n") == {"ok": True} and _calls[-1][-2:] == ("--comment", "ship it")
+    # Save to repo: the main checkout's .greenlight.json, read back by trees(); a worktree or a non-object is refused
+    assert dash.tree_cfg(str(_repo), '{"name": "Greenlight", "look": {"strip": "#222"}}') == {"ok": True, "cfg": {"name": "Greenlight", "look": {"strip": "#222"}}}
+    assert dash.repo_cfg(str(_repo)) == {"name": "Greenlight", "look": {"strip": "#222"}} and dash.repo_cfg(str(_wt_path)) is None
+    assert "error" in dash.tree_cfg(str(_wt_path), "{}") and "error" in dash.tree_cfg(str(_repo), "[1]")
+    # the card's Diff counts (staged and unstaged, no origin/HEAD here: against HEAD), and Delete's teardown: a failure or a changed file warns
+    (_wt_path / "a.txt").write_text("1\n2\n"); _g("add", "a.txt", cwd=_wt_path)
+    assert (lambda i: (i["added"], i["removed"]))(dash.tree_info(str(_wt_path))) == (2, 0)
+    dash.tree_cfg(str(_repo), '{"teardown": "exit 3"}')
+    assert dash.tree_rm(str(_wt_path), True, "exit 3")["warn"].startswith("Teardown failed (exit 3")
+    assert dash.tree_rm(str(_wt_path), True, "true")["warn"] == "Teardown skipped: the repo's .greenlight.json changed"
 print("ok")
 
 # --- Settings: a repo's lifecycle (bundled → yours → reset), instructions, memory notes kept in the MEMORY.md index
@@ -1126,8 +1118,7 @@ _lj.write_text(json.dumps({"ts": 1, "rows": [_b("q", "agent"), _b("voice-echo", 
 with mock.patch.object(dash, "live_agents", return_value=_live("q") | {"main": (_main, {}), "voice-echo": (_copy, {})}):
     assert [l.split(" ")[1] for l in dash.board().splitlines()] == ["q"], dash.board()
 # trees() also omits stale scan metadata for on_base copies
-with mock.patch.object(dash, "ades", return_value=("native",)), \
-        mock.patch.object(dash, "ade_call", return_value=lambda *a: {"worktrees": [_w("q", repoId="/w/main"), _main, _copy]}):
+with mock.patch.object(dash.ade.get("native"), "call", return_value={"worktrees": [_w("q", repoId="/w/main"), _main, _copy]}):
     by_name = {t["name"]: t for t in dash.trees()}
     assert "puck" in by_name["q"] and "puck" not in by_name["voice-echo"] and "puck" not in by_name["g"]
 _lj.write_text(json.dumps({"ts": 1, "rows": [_b("q", "agent"), _b("m", "me"), _b("d", "done", "done")]}))
@@ -1328,12 +1319,12 @@ class _OneFrame(Exception):
 _last_keep = (dash.greenlight.STATE / "last.json").read_text()
 (dash.greenlight.STATE / "last.json").write_text(json.dumps({"ts": 1, "rows": []}))
 _out5, _t5 = _io.StringIO(), time.time()
-with mock.patch.object(dash.ade.get("native"), "call", side_effect=_fake_ade), mock.patch.object(dash, "ADES", None), \
+with mock.patch.object(dash.ade.get("native"), "call", side_effect=_fake_ade), \
      mock.patch.object(sys, "argv", ["dash.py", "stream", "5", "--trees"]), mock.patch.object(dash, "_nap", side_effect=_OneFrame), \
      mock.patch.object(sys, "stdout", _out5), _cl.suppress(_OneFrame):
     dash.main()
 _n_ps = len(_ps)
-with mock.patch.object(dash.ade.get("native"), "call", side_effect=_fake_ade), mock.patch.object(dash, "ADES", None):
+with mock.patch.object(dash.ade.get("native"), "call", side_effect=_fake_ade):
     _alone = dash.trees([])  # what `dash.py trees` lists from the same worktrees
 (dash.greenlight.STATE / "last.json").write_text(_last_keep)
 _f = json.loads(_out5.getvalue().splitlines()[0])
@@ -1353,7 +1344,7 @@ with mock.patch.object(dash, "live_agents", return_value={}), mock.patch.object(
      mock.patch.object(dash, "trees_payload", side_effect=RuntimeError("tmux gone")), mock.patch.object(dash, "oops") as _oops4:
     assert dash._frame(True) == {"pucks": []} and _oops4.call_count == 1  # Center's frame still goes out
 print("one feed ok")
-with mock.patch.object(dash, "ades", return_value=("native",)), mock.patch.object(dash, "mark_external"):
+with mock.patch.object(dash, "mark_external"):
     _rows = dash.trees([], {"native": [{**_wt, "branch": "refs/heads/one", "agents": [], "comment": "later (parked)"},
                                        {**_wt, "path": "/w/two", "displayName": "two", "branch": "refs/heads/two", "agents": [], "comment": "ship it"}]})
 assert [r.get("parked") for r in _rows] == [True, None], _rows  # the sidebar's Parked: Center's `hidden`
@@ -1365,14 +1356,14 @@ try:
     (dash.greenlight.STATE / "last.json").write_text(json.dumps({"rows": [{"path": "/w/one", "name": "one", "card": "trees-steward"}]}))
     for _steward, _drift in ((True, None), (True, {"kind": "head_changed"}), (False, None)):
         dash.ws_state.save({**dash.ws_state.blank("trees-steward"), "steward": _steward, "steward_drift": _drift})
-        with mock.patch.object(dash, "ades", return_value=("native",)), mock.patch.object(dash, "mark_external"):
+        with mock.patch.object(dash, "mark_external"):
             _rows = dash.trees([], {"native": [{**_wt, "branch": "refs/heads/one", "agents": []}]})
         assert _rows[0].get("steward", False) is _steward, _rows
         assert _rows[0].get("steward_drift", False) is bool(_drift), _rows
     for _mr_state in ("opened", "merged", "closed"):
         (dash.greenlight.STATE / "last.json").write_text(json.dumps({"rows": [{"path": "/w/one", "name": "one", "mr": {"state": _mr_state},
             "next": {"step": "done", "owner": "done", "action": ""}}]}))
-        with mock.patch.object(dash, "ades", return_value=("native",)), mock.patch.object(dash, "mark_external"):
+        with mock.patch.object(dash, "mark_external"):
             _rows = dash.trees([], {"native": [{**_wt, "branch": "refs/heads/one", "agents": [], "comment": "later (parked)"}]})
         assert _rows[0].get("parked", False) is (_mr_state == "opened"), _rows
         assert _rows[0]["state"] == "done", _rows
@@ -1462,8 +1453,7 @@ _corrupt_ws = {
         {"worktreeId": "wt-num", "displayName": "num-row", "path": "/w/num", "repo": "w", "branch": "n", "agents": []},
     ]
 }
-with mock.patch.object(dash, "ADES", ("orca",)), \
-     mock.patch.object(dash.greenlight, "orca_cli", return_value=_corrupt_ws), \
+with mock.patch.object(dash.ade.get("native"), "call", return_value=_corrupt_ws), \
      mock.patch.object(dash.blocking, "cached", return_value={}):
     _corrupt_trees = {t["name"]: t for t in dash.trees()}
     assert set(_corrupt_trees) == {"bare-row", "null-msg", "no-project", "num-row"}
@@ -2159,8 +2149,7 @@ with mock.patch.object(dash, "live_agents", return_value={"rs-1": (_rs_wt, _rs_w
     _rs_snap = dash.snapshot()
 _rs_ag = _rs_snap["pucks"][0]["agent"]
 assert _rs_ag["since"] == 1_700_000_090_000 and _rs_ag["run_since"] == 1_700_000_000_000, _rs_ag
-with mock.patch.object(dash, "ades", return_value=["native"]), \
-     mock.patch.object(dash, "ade_call", return_value=lambda *a: {"worktrees": [_rs_wt]}), \
+with mock.patch.object(dash.ade.get("native"), "call", return_value={"worktrees": [_rs_wt]}), \
      mock.patch.object(dash.blocking, "cached", return_value={}):
     _rs_trees = dash.trees()
 assert _rs_trees[0]["since"] == 1_700_000_000_000, _rs_trees[0]
@@ -2247,3 +2236,9 @@ import subprocess as _sp
 _us = _sp.run([sys.executable, dash.__file__, "no-such-command"], capture_output=True, text=True, env=os.environ, timeout=60)
 assert _us.returncode == 1 and not _us.stdout and "\n    dash.py " in _us.stderr.encode()[-4096:].decode(errors="ignore"), _us
 print("dash usage exit ok")
+
+# NAME_RE and SESSION_RE use \Z (not $) so trailing newlines are rejected (matching TASK_ID_RE and InputValidation.swift)
+assert dash.NAME_RE.match("fix-auth") and not dash.NAME_RE.match("fix-auth\n")
+assert dash.SESSION_RE.match("mc-1234abcd") and not dash.SESSION_RE.match("mc-1234abcd\n")
+assert dash.TASK_ID_RE.match("t-1234abcd") and not dash.TASK_ID_RE.match("t-1234abcd\n")
+print("dash regex newline rejection ok")

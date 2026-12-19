@@ -1,0 +1,213 @@
+import AppKit
+import Foundation
+import SwiftUI
+
+/// Owns the macOS status-bar item (`NSStatusItem`), the transient Glance popover (`MenuBarPopover.swift`),
+/// right-click compact menu, and periodic menubar badge/icon updates.
+final class MenuBarCoordinator: NSObject, NSPopoverDelegate {
+    weak var app: App?
+    var item: NSStatusItem?
+    let glance = Glance()
+    var glancePop: NSPopover?
+    var glanceClosedOnIconAt = Date.distantPast
+    var starKey = ""
+    var lastGlanceScopes = [ProjectScope]()
+    var lastDeskSig = ""
+
+    /// Installs the menu bar status item (skipped under `--uitest`).
+    func install() {
+        guard !uitest else { return }
+        let s = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        s.button?.imagePosition = .imageLeading
+        s.button?.font = .monospacedDigitSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)
+        s.button?.target = self
+        s.button?.action = #selector(click)
+        s.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        if let devName { s.button?.toolTip = "Dev copy of the \(devName) workspace" }
+        item = s
+    }
+
+    /// Syncs the Glance popover appearance when the app appearance changes.
+    func updateAppearance(_ appearance: NSAppearance?) {
+        if let p = glancePop, p.isShown, p.appearance?.name != appearance?.name {
+            p.appearance = appearance
+        }
+    }
+
+    /// Updates the menu bar icon, length, and title only on change (any update pins a full-screen window's title bar).
+    func updateStatusItem(chiefRunning: Bool, runStart: Date?, markState: MenuBarMarkState, badgeCount: Int) {
+        guard let b = item?.button else { return }
+        let title = menuBarTitle(devName: devName, chiefElapsed: runStart.map { fmt(Date().timeIntervalSince($0)) }, bannerWaiting: badgeCount)
+        let key = "\(markState.isWorking)|\(markState.needsYou)|\(chiefRunning)"
+        if key != starKey {
+            starKey = key
+            b.image = GreenlightMark.menuBarImage(working: markState.isWorking, needs: markState.needsYou)  // monochrome template always (§8.4, #650)
+            item?.length = chiefRunning && devName == nil && badgeCount == 0 ? 64 : NSStatusItem.variableLength  // fixed while the timer ticks alone, or menubar icons jitter each second
+        }
+        if b.title != title { b.title = title }
+        let tip = devName.map { "Dev copy of the \($0) workspace · \(glance.desk.line)" } ?? glance.desk.line
+        if b.toolTip != tip { b.toolTip = tip }
+    }
+
+    /// Refreshes the Glance model from the latest pucks, usage, and open-window project scopes.
+    func syncGlance(pucks rows: [[String: Any]]? = nil, usage: [[String: Any]]?? = nil, refreshPucks: Bool = true) {
+        guard let app else { return }
+        let scopes = app.openWindowScopes().map(\.scope)
+        let scopesChanged = lastGlanceScopes != scopes
+        let scoped = (refreshPucks || scopesChanged) ? appScopedPucks(rows ?? app.greenlight.pucks, scopes: scopes, trees: app.currentTrees) : nil
+        lastGlanceScopes = scopes
+        let asked = app.appScopedAskedWorkspaces
+        glance.update(pucks: scoped, usage: usage, asked: asked)
+        let desk = app.greenlight.currentDeskStatus(workingCount: glance.counts.working)
+        if desk != glance.desk { glance.desk = desk }
+    }
+
+    /// Re-syncs Glance if the set of open-window project scopes or desk status changed since the last sync.
+    func syncGlanceIfScopesChanged() {
+        guard let app else { return }
+        let scopes = app.openWindowScopes().map(\.scope)
+        let openApprovals = app.greenlight.pendingApprovalCount()
+        let deskSig = "\(app.greenlight.deskStateSig()):\(app.greenlight.questionsRev):\(app.greenlight.pucksRev):\(app.greenlight.approvalsRev):\(openApprovals):\(glance.counts.working)"
+        if lastGlanceScopes != scopes || lastDeskSig != deskSig {
+            lastDeskSig = deskSig
+            syncGlance(refreshPucks: lastGlanceScopes != scopes)
+        }
+    }
+
+    /// The menu bar icon: the glance, the window or the compact menu, as Settings › General › Menu bar click says (menuClickTarget).
+    @objc func click() {
+        guard let app else { return }
+        let e = NSApp.currentEvent, right = e?.type == .rightMouseUp || e?.modifierFlags.contains(.control) == true
+        switch menuClickTarget(right: right, pref: app.greenlight.menuClick) {
+        case .glance: toggleGlance()
+        case .window: closeGlance(); app.toggle()
+        case .menu: closeGlance(); compactMenu()
+        }
+    }
+
+    /// The right-click menu: Voice's engine and shortcut, and Quit.
+    func compactMenu() {
+        guard let app else { return }
+        let menu = NSMenu()
+        let voice = NSMenu()
+        for (i, (id, title)) in engines.enumerated() {
+            let e = voice.addItem(withTitle: title, action: #selector(App.pickEngine(_:)), keyEquivalent: "")
+            e.target = app
+            e.tag = i
+            e.state = app.greenlight.engine == id ? .on : .off
+        }
+        voice.addItem(.separator())
+        voice.addItem(withTitle: "Shortcut: \(app.greenlight.shortcut)  —  Change…", action: #selector(App.setShortcut), keyEquivalent: "").target = app
+        voice.addItem(withTitle: "Choose Whisper model…", action: #selector(App.pickModel), keyEquivalent: "").target = app
+        voice.addItem(withTitle: "Set OpenAI key…", action: #selector(App.setKey), keyEquivalent: "").target = app
+        menu.addItem(withTitle: "Voice", action: nil, keyEquivalent: "").submenu = voice
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "Quit Greenlight", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        item?.menu = menu
+        item?.button?.performClick(nil)
+        item?.menu = nil
+    }
+
+    /// The glance (MenuBarPopover.swift): a transient popover under the icon; a click outside, Esc or the icon again closes it.
+    func toggleGlance() {
+        guard let app else { return }
+        if let p = glancePop, p.isShown { p.performClose(nil); return }
+        if shouldSuppressGlanceReopen(closedOnIconAt: glanceClosedOnIconAt) { glanceClosedOnIconAt = .distantPast; return }
+        guard let b = item?.button else { return }
+        syncGlance()
+        app.emitCheckIn(app.checkIn.begin(via: "glance", state: glance.desk.state))
+        let p = NSPopover()
+        p.behavior = .transient  // closes on a click outside and on Esc
+        p.animates = app.greenlight.rideTime > 0  // Animations off: it appears and goes at once
+        p.appearance = appAppearance
+        p.delegate = self
+        let host = NSHostingController(rootView: GlanceView(c: app.greenlight, v: app.greenlight.voice, g: glance) { [weak self] a in self?.glanceDid(a) })
+        host.sizingOptions = [.preferredContentSize]
+        p.contentViewController = host
+        glancePop = p
+        NSApp.activate(ignoringOtherApps: true)  // the popover takes the keys (Esc, ⌘Q) only while Greenlight is active
+        p.show(relativeTo: b.bounds, of: b, preferredEdge: .minY)
+        p.contentViewController?.view.window?.makeKey()
+    }
+
+    func closeGlance() {
+        glanceClosedOnIconAt = .distantPast
+        if let p = glancePop, p.isShown { p.performClose(nil) }
+    }
+
+    func popoverWillClose(_ n: Notification) {
+        guard (n.object as? NSPopover) === glancePop else { return }
+        if let e = NSApp.currentEvent, (e.type == .leftMouseDown || e.type == .rightMouseDown),
+           let b = item?.button, e.window === b.window {
+            glanceClosedOnIconAt = Date()
+        }
+    }
+
+    func popoverDidClose(_ n: Notification) {
+        if (n.object as? NSPopover) === glancePop {
+            glancePop = nil
+            app?.emitCheckIn(app?.checkIn.end(via: "glance"))
+        }
+    }
+
+    /// One tap in the glance: it closes, then this happens (Quiet and inline answers keep it open).
+    func glanceDid(_ a: GlanceAction) {
+        guard let app else { return }
+        app.noteCheckInAction()
+        switch a {
+        case .quiet: app.greenlight.quiet.toggle(); syncGlance(refreshPucks: false); return
+        case .answer(let qid, let option):
+            if let q = app.greenlight.waiting.first(where: { $0.id == qid }) {
+                app.greenlight.recordPingOpen(q, via: "glance")
+                let targetCore: Core? = {
+                    guard q.ping else { return nil }
+                    if case let .l1(id) = selectBannerTarget(ws: q.targetWorkspaces, pingHost: app.greenlight.askedOn(q), openWindows: app.openWindowScopes(),
+                                                             keyTarget: app.keyBannerTarget(), pucks: app.greenlight.pucks, trees: app.currentTrees) {
+                        return app.centers[id]?.core
+                    }
+                    return nil
+                }()
+                app.greenlight.answer(q, option, replyTo: targetCore)
+            }
+            syncGlance(); return
+        default: break
+        }
+        closeGlance()
+        switch a {
+        case .filter(let k):
+            app.greenlight.inboxOpen = false; app.greenlight.settingsOpen = false
+            app.show(); app.web(showing: "hex").dashboardJS.glance(k)
+        case .round:
+            app.greenlight.inboxOpen = false; app.greenlight.settingsOpen = false
+            app.show()
+            if let pr = app.greenlight.pendingRound {
+                let settled = app.greenlight.roundBannerSettled(slot: pr.slot, settled: pr.settled)
+                app.web(showing: "hex").dashboardJS.round(["slot": pr.slot, "settled": settled])
+            } else {
+                app.web(showing: "hex").dashboardJS.queue(true)
+            }
+        case .center: app.goUp()  // as the other ways up: Center rings the tab's workspace; mid-ride it queues
+        case .basement: app.followDown(); app.basement()
+        case .voice:  // the glance's switch is the main chat's voice (a start there stops another window's: Voice.start)
+            let v = app.greenlight.voice
+            if !v.on && !v.starting { app.setChat(hidden: false); NSApp.activate(ignoringOtherApps: true) }
+            v.toggle()
+        case .inbox:
+            app.greenlight.settingsOpen = false
+            let ownIDs = Set(app.greenlight.scopedWaiting.map(\.id))
+            if app.greenlight.appScopedWaiting.contains(where: { !ownIDs.contains($0.id) }) { app.greenlight.inboxShowAll = true }
+            app.greenlight.inboxOpen = true
+            app.show()
+        case .open(let name):
+            if case let .l1(id) = selectBannerTarget(ws: [name], pingHost: nil, openWindows: app.openWindowScopes(), keyTarget: app.keyBannerTarget(), pucks: app.greenlight.pucks, trees: app.currentTrees),
+               let l = app.centers[id], !l.isPrimary {
+                if l.down { app.l1Up(l) } else { app.presentWindow(l.window) }
+                l.core.openPage(name)
+            } else {
+                app.greenlight.openPage(name)
+            }
+        case .quit: NSApp.terminate(nil)
+        case .quiet, .answer: break
+        }
+    }
+}

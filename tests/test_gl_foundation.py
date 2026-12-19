@@ -375,6 +375,17 @@ def test_proc_run_success_retries_and_errors(gl_home: Path, monkeypatch: pytest.
         assert d["tries"] == 2
         assert slept.called
 
+    # Telemetry-contract error classes (no route to host, closed by remote, host key verification)
+    assert proc.forge_class("connect: no route to host") == "network"
+    assert proc.forge_class("closed by remote host") == "network"
+    assert proc.forge_class("Host key verification failed.") == "auth"
+    no_route = subprocess.CompletedProcess(["gh", "pr", "list"], 1, "", "connect: no route to host")
+    with mock.patch("subprocess.run", side_effect=[no_route, ok]), mock.patch("time.sleep") as slept_net:
+        d = {}
+        assert proc.run_with_retries(["gh", "pr", "list"], tries=2, d=d) == "hi\n"
+        assert d["tries"] == 2
+        assert slept_net.called
+
     # 429 rate-limit retried even when tries=1, fails when budget exhausted
     bad429 = subprocess.CompletedProcess(["glab", "api", "x"], 1, "", "HTTP 429 Too Many Requests")
     proc._backoff["spent"] = proc.RATE_LIMIT_BUDGET

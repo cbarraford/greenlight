@@ -1,0 +1,1452 @@
+"""Worktree listing, sidebar state, merge/ready/signoff, diff, preview, and feedback RPCs."""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import importlib
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any
+
+from agent_sessions import add_sessions, agent_sessions, created, harness_bin
+from dash_rpc.admin import paused, preflight, repo_hosts
+from dash_rpc.page_design import suggestion_fields
+from dash_rpc.source import (
+    DashDataSource,
+    _clone_last_json,
+    _read_cached_json_file,
+    _scanned_row_for,
+    resolve,
+)
+from prompt_store import PUSH_RULE, _strip_ctrl, launch_choice, launch_flags, moves, workspace_chain
+
+_UPSTREAM_SHA_CACHE: dict[str, tuple[str, tuple[Any, ...], str]] = {}
+_LAST_PANE_STATES: tuple[float, dict[str, dict[str, str]]] | None = None
+CFG = ".greenlight.json"
+BRANCH_RE = re.compile(r"\w[\w./-]{0,99}")
+DIFF_CAP = 300_000
+FEEDBACK_MAX = 8000
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?")
+
+
+def _default_display_frame() -> Any:
+    from dash_rpc.snapshot import DisplayFrame  # noqa: PLC0415
+
+    return DisplayFrame()
+
+
+def _default_live_agents() -> dict[str, Any]:
+    from dash_rpc.snapshot import live_agents  # noqa: PLC0415
+
+    return live_agents()
+
+
+def _default_listed_worktrees(call: Any, frame: Any = None) -> list[dict[str, Any]]:
+    from dash_rpc.snapshot import _listed_worktrees  # noqa: PLC0415
+
+    return _listed_worktrees(call, frame)
+
+
+def _default_seed_display_mains(rows: Any, checklists: Any, remotes: Any) -> None:
+    from dash_rpc.snapshot import _seed_display_mains  # noqa: PLC0415
+
+    _seed_display_mains(rows, checklists, remotes)
+
+
+def _default_display_stages(row: Any, checklists: Any) -> Any:
+    from dash_rpc.snapshot import _display_stages  # noqa: PLC0415
+
+    return _display_stages(row, checklists)
+
+
+def _default_usage_now() -> Any:
+    from dash_rpc.snapshot import usage_now  # noqa: PLC0415
+
+    return usage_now()
+
+
+def _default_host_metrics_now() -> Any:
+    from dash_rpc.snapshot import host_metrics_now  # noqa: PLC0415
+
+    return host_metrics_now()
+
+
+def _default_scan_facts() -> dict[str, Any]:
+    from dash_rpc.snapshot import scan_facts  # noqa: PLC0415
+
+    return scan_facts()
+
+
+def _default_run(*args: Any, **kwargs: Any) -> dict[str, Any]:
+    from dash_rpc.run_ops import run  # noqa: PLC0415
+
+    return run(*args, **kwargs)
+
+
+def _live_goal_guard(path: str, r: dict[str, Any], push: bool = False) -> str | None:
+    """Re-read the live goal before an automatic merge or push. Return an error if held, parked or changed."""
+    import ade_common  # noqa: PLC0415
+    import greenlight  # noqa: PLC0415
+
+    live_goals = ade_common.goals()
+    live_goal = (live_goals.get(path) or "").strip() if isinstance(live_goals, dict) else ""
+    scanned_comment = ((r.get("comment") if "comment" in r else r.get("goal")) or "").strip()
+    if live_goal:
+        ws = {**r, "goal": live_goal, "comment": live_goal}
+        stop = greenlight.publish_stop(ws, r.get("mr") or {}) if push else any(
+            rx.search(live_goal) for rx in (greenlight.HOLD_RE, greenlight.PARKED_RE, greenlight.AUTOMATION_RE)
+        )
+        if stop:
+            return "workspace goal is held or parked"
+        ws.pop("_intents", None)
+        live_intents = greenlight.intents(ws, r.get("mr") or {})
+        if live_intents.get("is_held") or live_intents.get("is_parked"):
+            return "workspace goal is held or parked"
+    if live_goal != scanned_comment and (live_goal or (not r.get("_goal_backfill") and scanned_comment and ade_common.GOALS.exists())):
+        return "workspace goal changed since scan"
+    return None
+
+
+def _unpushed_ahead_of_mr(path: str, sha: str | None) -> bool:
+    """True when ``path`` has local commits not in ``sha`` or any remote ref."""
+    if not path or not sha or not os.path.isdir(path):
+        return False
+    try:
+        p = subprocess.run(
+            ["git", "-C", path, "rev-list", "-1", "HEAD", "--not", sha, "--not", "--remotes"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        return p.returncode == 0 and bool(p.stdout.strip())
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def _read_cleanup_skipped() -> dict[str, Any]:
+    """Read cleanup.py's persisted skipped-workspace reasons, or {} when absent/unreadable."""
+    import greenlight  # noqa: PLC0415
+
+    try:
+        raw = json.loads((greenlight.STATE / "cleanup_skipped.json").read_text())
+    except (OSError, ValueError):
+        return {}
+    return raw if isinstance(raw, dict) else {}
+
+
+def _cleanup_skip_for(path: str | None, skipped: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Sanitized ``cleanup_skip`` payload for one workspace path, or None."""
+    if not path or not skipped:
+        return None
+    entry = skipped.get(os.path.normpath(path))
+    if not isinstance(entry, dict) or not isinstance(entry.get("reason"), str) or not entry["reason"]:
+        return None
+    out: dict[str, Any] = {"code": str(entry.get("code") or "other"), "reason": entry["reason"]}
+    if isinstance(entry.get("commits"), list):
+        commits = [str(c) for c in entry["commits"] if isinstance(c, str) and c][:10]
+        if commits:
+            out["commits"] = commits
+    if isinstance(entry.get("dirty"), int) and entry["dirty"] > 0:
+        out["dirty"] = entry["dirty"]
+    if isinstance(entry.get("ts"), int):
+        out["ts"] = entry["ts"]
+    return out
+
+
+def _validate_auto_merge(
+    path: str,
+    r: dict[str, Any],
+    original_rows: list[dict[str, Any]],
+    *,
+    source: DashDataSource | None = None,
+) -> str | None:
+    import campaigns  # noqa: PLC0415
+
+    goal_guard = resolve("_live_goal_guard", _live_goal_guard, source=source)
+    if goal_err := goal_guard(path, r):
+        return goal_err
+    if camp_hold := campaigns.active_hold(path, original_rows):
+        return f"campaign hold: {camp_hold['hold']}"
+    if (r.get("agent") or {}).get("state") == "working":
+        return "an agent is actively working in this workspace; wait for it to finish before merging"
+    unpushed_fn = resolve("_unpushed_ahead_of_mr", _unpushed_ahead_of_mr, source=source)
+    if unpushed_fn(path, r["mr"].get("sha")):
+        return "workspace has unpushed local commits ahead of the MR head; push or discard them before merging"
+    return None
+
+
+def _build_merge_cmd(path: str, r: dict[str, Any], automatic: bool) -> tuple[list[str] | None, str | None]:
+    import audit  # noqa: PLC0415
+
+    cmd = r["next"]["cmd"]
+    manual = cmd[9:] if cmd[2:3] == ["checked-merge"] else cmd
+    if automatic:
+        mr = r["mr"]
+        if not all((r.get("project"), r.get("forge"), mr.get("iid"), mr.get("target_branch"))):
+            return None, "automatic merge needs a scoped PR"
+        v = audit.cached(path, mr["sha"], audit.ident(r, mr))
+        if (
+            not audit.fresh(v)
+            or not v.get("ok")
+            or not v.get("target_oid")
+            or not audit.same_target(v, r["project"], mr["iid"], r["forge"], mr["sha"], mr["target_branch"])
+        ):
+            return None, "the semantic merge audit is no longer current"
+        return [
+            sys.executable,
+            str(audit.HERE / "audit.py"),
+            "checked-merge",
+            r["forge"],
+            r["project"],
+            str(mr["iid"]),
+            mr["target_branch"],
+            mr["sha"],
+            v["target_oid"],
+            *manual,
+        ], None
+    pin = "--match-head-commit" if manual[0] == "gh" else "--sha"
+    return (manual if manual[-2:] == [pin, r["mr"]["sha"]] else manual + [pin, r["mr"]["sha"]]), None
+
+
+def _record_merged_snapshot(r: dict[str, Any], mr_identity: tuple[Any, ...]) -> None:
+    import greenlight  # noqa: PLC0415
+    import lifestage  # noqa: PLC0415
+    import ws_state  # noqa: PLC0415
+
+    post = greenlight.post_merge(r["project"])
+    r["mr"]["state"], r["next"] = (
+        "merged",
+        {"step": post[0], "owner": "me", "action": f"merged from Greenlight; next: {post[0].replace('_', ' ')}"}
+        if post
+        else {"step": "done", "owner": "done", "action": "merged from Greenlight"},
+    )
+    r["life"] = lifestage.place(r)
+    with ws_state.lock():
+        snap = json.loads((greenlight.STATE / "last.json").read_text())
+        current_clock = greenlight.scan_clock_id()
+        if snap.get("scan_clock_id") != current_clock:
+            snap["dashboard_base_started_ns"] = 0
+        else:
+            snap.setdefault("dashboard_base_started_ns", snap.get("scan_started_ns", 0))
+        patch = {
+            "request": True,
+            "forge": mr_identity[1],
+            "project": mr_identity[2],
+            "iid": mr_identity[3],
+            "sha": mr_identity[4],
+            "row": {"next": r["next"]},
+        }
+        snap["dashboard_merges"] = (snap.get("dashboard_merges") or []) + [patch]
+        patched = [pt["row"] for pt in snap.get("row_patches") or [] if isinstance(pt, dict) and isinstance(pt.get("row"), dict)]
+        for peer in snap["rows"] + patched:
+            pmr = peer.get("mr") or {}
+            if (peer.get("forge"), peer.get("project"), pmr.get("iid")) != mr_identity[1:4] or pmr.get("state") == "merged":
+                continue
+            peer["mr"] = pmr | {"state": "merged"}
+            peer["next"] = r["next"].copy()
+            peer["life"] = lifestage.place(peer)
+        if snap.get("scan_id"):
+            snap["scan_id"] = uuid.uuid4().hex
+            snap["scan_started_ns"] = time.monotonic_ns()
+            snap["scan_clock_id"] = current_clock
+            for row in snap["rows"]:
+                row["_scan_id"] = snap["scan_id"]
+        tmp = greenlight.STATE / f"last.dashboard.{uuid.uuid4().hex}.json"
+        marker = greenlight.STATE / f"scan_id.dashboard.{uuid.uuid4().hex}"
+        try:
+            tmp.write_text(json.dumps(snap))
+            tmp.replace(greenlight.STATE / "last.json")
+            if snap.get("scan_id"):
+                marker.write_text(f"{snap['scan_id']} {(greenlight.STATE / 'last.json').stat().st_ino}")
+                marker.replace(greenlight.STATE / "scan_id")
+        finally:
+            tmp.unlink(missing_ok=True)
+            marker.unlink(missing_ok=True)
+
+
+def tree_merge(path: str, automatic: bool = False, *, source: DashDataSource | None = None) -> dict[str, Any]:
+    """The card's Merge: greenlight's own merge cmd for this workspace's MR, pinned to the head greenlight saw."""
+    import audit  # noqa: PLC0415
+    import campaigns  # noqa: PLC0415
+    import greenlight  # noqa: PLC0415
+
+    original = json.loads((greenlight.STATE / "last.json").read_text())
+    rows = {r["path"]: r for r in original["rows"]}
+    r = rows.get(path) or {}
+    moves_fn = resolve("moves", moves, source=source)
+    m = next((x for x in moves_fn(r) if x["kind"] == "merge"), None) if r else None
+    if not m or not r["mr"].get("sha") or automatic and not m.get("auto"):
+        return {"error": "greenlight doesn't say this can merge now"}
+    if automatic and (err := _validate_auto_merge(path, r, original["rows"], source=source)):
+        return {"error": err}
+    mr_identity = (r.get("id"), r.get("forge"), r.get("project"), r["mr"].get("iid"), r["mr"].get("sha"))
+    if drift_err := audit.check_merge_drift(
+        r.get("forge"), r.get("project"), r["mr"].get("iid"), r["mr"].get("target_branch") or "", r["mr"].get("sha") or ""
+    ):
+        return {"error": drift_err}
+    guarded, cmd_err = _build_merge_cmd(path, r, automatic)
+    if cmd_err or guarded is None:
+        return {"error": cmd_err or "merge command unavailable"}
+    greenlight.run(guarded, timeout=90)
+    with contextlib.suppress(Exception):
+        import orchestrate  # noqa: PLC0415
+
+        orchestrate._stop_merged_agents([r | {"_merged_now": True}], force_attached=True)
+    with contextlib.suppress(Exception):
+        campaigns.record_merged_path(path)
+    _record_merged_snapshot(r, mr_identity)
+    return {"ok": True, "ref": r["mr"].get("ref"), "sha": mr_identity[4], "target": r["mr"].get("target_branch"), "how": m["how"]}
+
+
+def tree_ready(path: str, *, source: DashDataSource | None = None) -> dict[str, Any]:
+    """The card's Mark ready: greenlight's own ready cmd for this workspace's draft."""
+    import greenlight  # noqa: PLC0415
+
+    r = {x["path"]: x for x in json.loads((greenlight.STATE / "last.json").read_text())["rows"]}.get(path) or {}
+    moves_fn = resolve("moves", moves, source=source)
+    if not r or not any(x["kind"] == "ready" for x in moves_fn(r)):
+        return {"op": "ready", "path": path, "error": "greenlight doesn't say this is waiting to come out of draft"}
+    greenlight.run(r["next"]["cmd"], timeout=90)
+    return {"op": "ready", "path": path, "ok": True, "ref": r["mr"].get("ref"), "sha": r["mr"].get("sha")}
+
+
+def tree_signoff(path: str, *, source: DashDataSource | None = None) -> dict[str, Any]:
+    """The card's Sign-off / Deploy button: runs the step's ``Run:`` command, then signs off."""
+    import greenlight  # noqa: PLC0415
+
+    r = {x["path"]: x for x in json.loads((greenlight.STATE / "last.json").read_text())["rows"]}.get(path) or {}
+    moves_fn = resolve("moves", moves, source=source)
+    m = next((x for x in moves_fn(r) if x["kind"] == "signoff"), None) if r else None
+    base = {
+        "op": "signoff",
+        "path": path,
+        "ref": (r.get("mr") or {}).get("ref") or r.get("name"),
+        "sha": (r.get("mr") or {}).get("sha"),
+        "step": m and m["step"],
+    }
+    if not m:
+        return {**base, "error": "greenlight doesn't say a sign-off step waits on you"}
+    if m["run"]:
+        if not os.path.isdir(path):
+            return {**base, "error": "worktree folder does not exist"}
+        try:
+            p = subprocess.run(["bash", "-lc", m["run"]], cwd=path, capture_output=True, text=True, timeout=600)
+        except subprocess.TimeoutExpired:
+            return {**base, "error": f"`{m['run']}` ran past 10 minutes"}
+        if p.returncode:
+            return {**base, "error": f"`{m['run']}` exited {p.returncode}: " + (p.stderr or p.stdout).strip()[-600:]}
+    greenlight.run(r["next"]["cmd"], timeout=30)
+    return {**base, "ok": True, "ran": m["run"]}
+
+
+def _native_worktrees(failed: list[str] | None = None, *, frame: Any = None) -> list[dict[str, Any]]:
+    """The native backend's worktree listing, [] when it raises ("native" appended to ``failed``)."""
+    import ade  # noqa: PLC0415
+
+    try:
+        return _default_listed_worktrees(ade.get("native").call, frame)
+    except Exception:
+        if failed is not None:
+            failed.append("native")
+        return []
+
+
+def _git_refs_stamp(ws_path: str, symref: str = "") -> tuple[Any, ...]:
+    gp = Path(ws_path) / ".git"
+    try:
+        if gp.is_file():
+            line = gp.read_text(errors="replace").strip()
+            if line.startswith("gitdir:"):
+                gd = Path(line.split(":", 1)[1].strip())
+                gp = gd if gd.is_absolute() else (Path(ws_path) / gd)
+        common = gp
+        commondir = gp / "commondir"
+        if commondir.is_file():
+            cd = Path(commondir.read_text(errors="replace").strip())
+            common = cd if cd.is_absolute() else (gp / cd)
+        targets = [gp / "HEAD", common / "config", common / "packed-refs"]
+        if symref:
+            targets.append(common / symref)
+        parts: list[Any] = []
+        for p in targets:
+            try:
+                st = p.stat()
+                parts.append((st.st_mtime_ns, st.st_size))
+            except OSError:
+                parts.append(None)
+        return tuple(parts)
+    except OSError:
+        return ()
+
+
+def _git_upstream_sha(ws_path: str) -> str | None:
+    if (hit := _UPSTREAM_SHA_CACHE.get(ws_path)) is not None:
+        symref, prev_stamp, prev_sha = hit
+        if prev_stamp and _git_refs_stamp(ws_path, symref) == prev_stamp:
+            return prev_sha
+    try:
+        h = subprocess.run(
+            ["git", "-C", ws_path, "rev-parse", "@{u}", "--symbolic-full-name", "@{u}"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        lines = h.stdout.strip().splitlines() if h.returncode == 0 else []
+        sha = lines[0].strip() if lines else None
+        symref = lines[1].strip() if len(lines) > 1 and lines[1].strip().startswith("refs/") else ""
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if sha and symref:
+        stamp = _git_refs_stamp(ws_path, symref)
+        if stamp:
+            if len(_UPSTREAM_SHA_CACHE) >= 256:
+                _UPSTREAM_SHA_CACHE.clear()
+            _UPSTREAM_SHA_CACHE[ws_path] = (symref, stamp, sha)
+    else:
+        _UPSTREAM_SHA_CACHE.pop(ws_path, None)
+    return sha
+
+
+def trees(
+    failed: list[str] | None = None,
+    listings: dict[str, Any] | None = None,
+    *,
+    frame: Any = None,
+    source: DashDataSource | None = None,
+) -> list[dict[str, Any]]:
+    """Native worktrees for the sidebar. When listing raises, "native" is appended to ``failed``."""
+    import greenlight  # noqa: PLC0415
+    import harness  # noqa: PLC0415
+    from dashboard_rows import hidden_tree  # noqa: PLC0415
+
+    frame = frame or _default_display_frame()
+    scan, blocks = _sidebar_scan(frame)
+    default_agent = harness.canonical((greenlight.CONFIG.get("agents") or ["claude"])[0])
+    choice, _ = launch_choice(resolve("workspace_chain", workspace_chain, source=source)())
+    out, seen = [], set()
+    ws = (listings or {}).get("native")
+    bases = frame.bases if ws is not None else None
+    ws = _native_worktrees(failed, frame=frame) if ws is None else ws
+    if bases is None:
+        bases = greenlight.base_branches(ws)
+    for w in ws:
+        path = w.get("path")
+        if w.get("isArchived") or not path or path in seen or hidden_tree(w, scan.get(path)):
+            continue
+        seen.add(path)
+        ag = greenlight.primary_agent(w.get("agents"))
+        item = _sidebar_tree("native", w, ag, choice, default_agent, source=source)
+        if not item["main"] and not greenlight.on_base(w, bases) and (row := scan.get(path)):
+            _apply_sidebar_scan(item, row, w, ag, frame, blocks, source=source)
+        out.append(item)
+    resolve("mark_external", mark_external, source=source)(out)
+    return sorted(out, key=lambda x: (x["project"].lower(), not x["main"], x["name"].lower()))
+
+
+def _sidebar_scan(frame: Any) -> tuple[dict[str, Any], Any]:
+    try:
+        raw_rows = _clone_last_json(frame.scan).get("rows")
+        valid_rows = [
+            r for r in (raw_rows if isinstance(raw_rows, list) else []) if isinstance(r, dict) and isinstance(r.get("path"), str) and r["path"]
+        ]
+        keyed_rows = frame.cards.keyed(valid_rows) if all("id" in r and "name" in r for r in valid_rows) else valid_rows
+        scan = {r["path"]: r for r in keyed_rows}
+        _default_seed_display_mains(keyed_rows, frame.checklists, frame.remotes)
+        return scan, frame.blocks
+    except (OSError, ValueError, KeyError, AttributeError):
+        return {}, None
+
+
+def _sidebar_tree(
+    name: str,
+    w: dict[str, Any],
+    ag: dict[str, Any],
+    choice: tuple[Any, Any, Any],
+    default_agent: str | None,
+    *,
+    source: DashDataSource | None = None,
+) -> dict[str, Any]:
+    import greenlight  # noqa: PLC0415
+    import harness  # noqa: PLC0415
+
+    launch_agent, model, effort = choice
+    flags = harness.interactive_flags(launch_agent, w["path"], model, effort)
+    created_fn = resolve("created", created, source=source)
+    item: dict[str, Any] = {
+        "ade": name,
+        "project": w.get("repo") or "",
+        "name": w.get("displayName") or Path(w["path"]).name,
+        "path": w["path"],
+        "branch": (w.get("branch") or "").removeprefix("refs/heads/"),
+        "main": bool(w.get("isMainWorktree")),
+        "agent": ag.get("state") or "none",
+        **({"external": True} if any(a.get("external") for a in w.get("agents") or []) else {}),
+        "goal": w.get("comment") or "",
+        "pinned": bool(w.get("isPinned")),
+        "active": w.get("lastOutputAt"),
+        **({"parked": True} if greenlight.PARKED_RE.search(w.get("comment") or "") else {}),
+        "since": ag.get("runStartedAt") or ag.get("stateStartedAt"),
+        "created": None if w.get("isMainWorktree") else created_fn(w["path"]),
+        **({"nativeHost": False} if w.get("hostId") not in (None, "", "local") else {}),
+        **({"launch_agent": launch_agent} if launch_agent != default_agent else {}),
+        "flags": flags,
+    }
+    if item["main"] and (c := resolve("repo_cfg", repo_cfg, source=source)(w["path"])):
+        item["cfg"] = c
+    return item
+
+
+def _apply_sidebar_scan(
+    item: dict[str, Any],
+    r: dict[str, Any],
+    w: dict[str, Any],
+    ag: dict[str, Any],
+    frame: Any,
+    blk: Any,
+    *,
+    source: DashDataSource | None = None,
+) -> None:
+    import ws_state  # noqa: PLC0415
+    from dashboard_rows import _normalize_row, advice, held_row, live_asking, live_stage, live_state, progress, scanned_reply, state_of  # noqa: PLC0415
+
+    _normalize_row(r)
+    item["puck"] = r.get("name") or item["name"]
+    reply = scanned_reply(r["agent"])
+    r["agent"] = {**r["agent"], "state": live_state(r["agent"], {**(ag or {}), "state": item["agent"]}, w)}
+    item["agent"] = r["agent"]["state"]
+    live_asking(r["agent"], ag)
+    rk = held_row(r, reply, ag)
+    card = frame.card(r, r.get("name") or item["name"])
+    att = ws_state.stage_attempts(card, rk, check_local=True, local_cache=frame.local_work, live_agents=w.get("agents"))
+    if att:
+        item["attempts"] = att
+    item.update({k: True for k in ("steward", "steward_drift") if card.get(k)})
+    item["state"], item["why"] = state_of(r, blk)
+    progress_fn = resolve("progress", progress, source=source)
+    _, item["steps"], item["step_index"] = progress_fn(r, _default_display_stages(r, frame.checklists))
+    item["step"], item["owner"], item["advice"] = r["next"]["step"], r["next"]["owner"], advice(rk, attempts=att)
+    item.update({k: v for k, v in suggestion_fields(item["puck"], rk, att, item["advice"], blk, frame=frame, source=source).items() if k != "suggestion"})
+    if r.get("life"):
+        life = r["life"]
+        item["life"] = live_stage(r, life, blk) if "pile" in life and "by" in life else life
+    moves_fn = resolve("moves", moves, source=source)
+    if mv := moves_fn(r, blk, card=card, attempts=att, autorun_config=frame.auto):
+        item["moves"] = mv
+        if any("auto" in m for m in mv):
+            item["pushed"] = _git_upstream_sha(w["path"])
+    if mr := r.get("mr"):
+        if mr.get("state") in ("merged", "closed"):
+            item.pop("parked", None)
+        item["mr"] = {
+            k: mr.get(k)
+            for k in (
+                "ref", "web_url", "title", "state", "draft", "pipeline", "conflicts",
+                "rebase", "threads", "mergeable", "by", "assignees", "pipeline_url",
+                "target_branch", "labels", "milestone", "description", "sha", "verify",
+            )
+        }
+    if (cs := _cleanup_skip_for(item["path"], frame.cleanup_skipped)) and (
+        item["state"] == "done" or (r.get("mr") or {}).get("state") in ("merged", "closed")
+    ):
+        item["cleanup_skip"] = cs
+
+
+def mark_external(rows: list[dict[str, Any]]) -> None:
+    import external  # noqa: PLC0415
+
+    if all(r.get("ade") == "native" for r in rows):
+        return
+    ext = external.by_worktree_safe([r["path"] for r in rows])
+    for r in rows:
+        if r.get("ade") == "native":
+            continue
+        if ext.get(r["path"].rstrip("/")):
+            r["external"] = True
+            if r.get("agent") not in ("working", "waiting"):
+                r["agent"] = "working"
+
+
+def resume_agent(ag: dict[str, Any] | None, w: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    out = {"state": ag.get("state")} if ag and ag.get("external") else ag
+    ext = any(a.get("external") for a in [ag or {}, *((w or {}).get("agents") or [])])
+    return {**(out or {}), "external": True} if ext else out
+
+
+def add_resume(
+    pucks: list[dict[str, Any]],
+    agents: list[tuple[str, Any]],
+    *,
+    frame: Any = None,
+    source: DashDataSource | None = None,
+) -> bool:
+    import last_agent  # noqa: PLC0415
+
+    tm, state, ok = (frame or _default_display_frame()).tmux
+    with contextlib.suppress(OSError):
+        last_agent.observe(agents, tm, lambda title: state is not None and state(title) is not None)
+    recs, now = last_agent.load(), dict(agents)
+    sessions_fn = resolve("agent_sessions", agent_sessions, source=source)
+    created_fn = resolve("created", created, source=source)
+    running = sessions_fn(tm, [path for path, _ in agents])
+    for p in pucks:
+        p["agentSessions"] = running.get(p["path"], [])
+        rec = recs.get(p["path"])
+        ag = now.get(p["path"]) or {}
+        p["resume"] = last_agent.resume(
+            rec,
+            tm,
+            busy=ag.get("state") in ("working", "waiting") or bool(ag.get("external")),
+            created=created_fn(p["path"]) if rec else None,
+            binary=rec and harness_bin(rec["harness"]),
+        )
+        if ag.get("external"):
+            p["outside"] = True
+        else:
+            p.pop("outside", None)
+    add_resume_login(pucks, source=source)
+    return ok
+
+
+def add_resume_login(pucks: list[dict[str, Any]], *, source: DashDataSource | None = None) -> None:
+    import subscriptions  # noqa: PLC0415
+
+    gone = [
+        p
+        for p in pucks
+        if (r := p.get("resume")) and not r.get("session") and r["harness"] in subscriptions.DIRECTORY and len(subscriptions.directories(r["harness"])) > 1
+    ]
+    asks = [{"path": p["path"], "agent": {"type": p["resume"]["harness"]}} for p in gone]
+    resolve("add_sessions", add_sessions, source=source)(asks, [(a["path"], None) for a in asks])
+    for p, a in zip(gone, asks, strict=True):
+        if home := a["agent"].get("session_home"):
+            p["resume"]["home"] = home
+
+
+def basement_panes(listing: Any = None) -> dict[str, dict[str, str]]:
+    if listing is None and _LAST_PANE_STATES is not None and (time.monotonic() - _LAST_PANE_STATES[0]) < 2.0:
+        return dict(_LAST_PANE_STATES[1])
+    try:
+        return importlib.import_module("ade_basement").pane_states(listing)
+    except Exception:
+        return {}
+
+
+def pane_events() -> list[dict[str, Any]]:
+    import greenlight  # noqa: PLC0415
+
+    try:
+        return importlib.import_module("pane").drain_events(greenlight.STATE)
+    except Exception:
+        return []
+
+
+def tree(path: str, every: bool = False, *, source: DashDataSource | None = None) -> Any:
+    import ade  # noqa: PLC0415
+
+    call = ade.get("native").call
+    try:
+        ws = call("worktree", "ps", "--limit", "10000")["worktrees"]
+    except Exception:
+        ws = []
+    rows = [w for w in ws if w.get("path") == path and not w.get("isArchived")]
+    if rows:
+        return (call, rows[0], rows) if every else (call, rows[0])
+    import peers  # noqa: PLC0415
+
+    raise LookupError(f"no workspace at {path}{peers.hint(path)}")
+
+
+def _tree_info_shortstat(git_fn: Any) -> str:
+    base = git_fn("merge-base", "HEAD", "origin/HEAD").stdout.strip() or "HEAD"
+    return git_fn("diff", "--shortstat", base).stdout
+
+
+def tree_info(path: str, *, source: DashDataSource | None = None) -> dict[str, Any]:
+    git = lambda *a: subprocess.run(["git", "-C", path, *a], capture_output=True, text=True, timeout=20)
+    st = git("status", "--porcelain", "--untracked-files=normal")
+    out_fn = resolve("outside_agent", outside_agent, source=source)
+    if st.returncode:
+        return {"error": (st.stderr.strip() or "not a git checkout")[:200], "outside": out_fn(path)}
+
+    def _safe_ports() -> list[tuple[int, str]]:
+        try:
+            return ports(path)
+        except (OSError, subprocess.SubprocessError, ValueError):
+            return []
+
+    cfg_fn = resolve("repo_cfg", repo_cfg, source=source)
+    main_fn = resolve("main_of", main_of, source=source)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        f_last = pool.submit(lambda: git("log", "-1", "--format=%ct").stdout.strip())
+        f_ahead = pool.submit(lambda: git("log", "--format=%h %s", "HEAD", "--not", "--remotes").stdout.splitlines())
+        f_sh = pool.submit(_tree_info_shortstat, git)
+        f_ports = pool.submit(_safe_ports)
+        f_out = pool.submit(out_fn, path)
+        f_cmd = pool.submit(lambda: (cfg_fn(main_fn(path)) or {}).get("teardown"))
+        last, ahead, sh, lp, out_ag, cmd = f_last.result(), f_ahead.result(), f_sh.result(), f_ports.result(), f_out.result(), f_cmd.result()
+    lines = st.stdout.splitlines()
+    n = lambda w: int(m[1]) if (m := re.search(rf"(\d+) {w}", sh)) else 0
+    return {
+        "dirty": len(lines),
+        "unpushed": len(ahead),
+        "commit": int(last) * 1000 if last.isdigit() else None,
+        "ports": [p for p, _ in lp],
+        "procs": {str(p): c for p, c in lp},
+        "untracked": sum(line[:2] == "??" for line in lines),
+        "files": [[line[:2].strip(), line[3:]] for line in lines[:20]],
+        "commits": ahead[:10],
+        "teardown": cmd if isinstance(cmd, str) else "",
+        "outside": out_ag,
+        "added": n("insertion"),
+        "removed": n("deletion"),
+    }
+
+
+def tree_session(path: str, *, source: DashDataSource | None = None) -> dict[str, Any]:
+    import last_agent  # noqa: PLC0415
+
+    rec, born = last_agent.load().get(path) or {}, resolve("created", created, source=source)(path)
+    ag: dict[str, Any] = {"type": None if born and rec.get("used") and rec["used"] < born else rec.get("harness")}
+    try:
+        resolve("add_sessions", add_sessions, source=source)([{"path": path, "agent": ag}], [(path, None)])
+    except Exception:  # noqa: BLE001
+        return {}
+    return (
+        {
+            "session": {
+                "id": ag["session_id"],
+                "harness": ag.get("session_harness") or "",
+                "bin": ag.get("session_bin") or "",
+                **({"home": ag["session_home"]} if ag.get("session_home") else {}),
+            }
+        }
+        if ag.get("session_id")
+        else {}
+    )
+
+
+def outside_agent(path: str) -> str | None:
+    import cleanup  # noqa: PLC0415
+    import external  # noqa: PLC0415
+
+    p = external.real(path).rstrip("/")
+    try:
+        found = external.agents(fresh=True, strict=True)
+        near = [
+            a
+            for a in found
+            if any(x and (x == p or x.startswith(p + "/")) for x in (external.real(a["cwd"]), a.get("pane") and external.real(a["pane"])))
+        ]
+    except external.Unknown:
+        return "an agent (the process check failed, so it can't be ruled out)"
+    if not near:
+        return None
+    try:
+        paths = [w["path"] for w in importlib.import_module("ade_basement").worktrees()]
+    except Exception:  # noqa: BLE001
+        return "an agent (the worktree list failed, so it can't be ruled out)"
+    return cleanup.outside_agent(path, paths=paths, found=found)
+
+
+def tree_rm(path: str, force: bool = False, teardown: str = "", *, source: DashDataSource | None = None) -> dict[str, Any]:
+    call, w = resolve("tree", tree, source=source)(path)
+    if w.get("isMainWorktree"):
+        return {"error": "the repo's main checkout is never removed"}
+    info = resolve("tree_info", tree_info, source=source)(path)
+    out_fn = resolve("outside_agent", outside_agent, source=source)
+    ext = info["outside"] if "outside" in info else out_fn(path)
+    risks = [
+        *(["it's pinned"] if w.get("isPinned") else []),
+        *([info["error"]] if "error" in info else []),
+        *([f"{info['dirty']} uncommitted file{'s' * (info['dirty'] != 1)}"] if info.get("dirty") else []),
+        *([f"{info['unpushed']} commit{'s' * (info['unpushed'] != 1)} no remote has (the local branch keeps them)"] if info.get("unpushed") else []),
+        *([f"{ext} runs in it outside Greenlight"] if ext else []),
+    ]
+    if risks and not force:
+        return {"risks": risks}
+    warn = None
+    if teardown:
+        cfg_fn = resolve("repo_cfg", repo_cfg, source=source)
+        main_fn = resolve("main_of", main_of, source=source)
+        if teardown != (cfg_fn(main_fn(path)) or {}).get("teardown"):
+            warn = "Teardown skipped: the repo's .greenlight.json changed"
+        elif err := hook(teardown, path):
+            warn = f"Teardown failed ({err}); deleted anyway"
+    call("worktree", "rm", "--worktree", f"id:{w.get('worktreeId') or w['id']}", *(["--force"] if force else []), *page_hooks(call))
+    with contextlib.suppress(Exception):
+        import cleanup  # noqa: PLC0415
+
+        cleanup.drop_skipped(path)
+    return {"ok": True, **({"warn": warn} if warn else {})}
+
+
+def page_hooks(call: Any) -> list[str]:
+    import ade  # noqa: PLC0415
+
+    return ["--hooks", "off"] if call is ade.get("native").call else []
+
+
+def tree_goal(path: str, goal: str, *, source: DashDataSource | None = None) -> dict[str, Any]:
+    call, w = resolve("tree", tree, source=source)(path)
+    goal = " ".join(goal.split())[:500]
+    call("worktree", "set", "--worktree", f"id:{w.get('worktreeId') or w['id']}", "--comment", goal)
+    return {"ok": True}
+
+
+def _verify_thumbs_with_hash(ws_path: str, verify_rec: Any = None, limit: int = 4) -> tuple[list[dict[str, str]], str]:
+    import dashboard_thumbs  # noqa: PLC0415
+    import greenlight  # noqa: PLC0415
+
+    return dashboard_thumbs.Thumbnails(greenlight.STATE / "verify").read(ws_path, verify_rec, limit)
+
+
+def _verify_thumbs(ws_path: str, verify_rec: Any = None, limit: int = 4) -> list[dict[str, str]]:
+    return _verify_thumbs_with_hash(ws_path, verify_rec=verify_rec, limit=limit)[0]
+
+
+def _preview_error(out: dict[str, Any]) -> str:
+    if out.get("error"):
+        return str(out["error"])
+    errs = out.get("errors") or []
+    if errs and isinstance(errs[0], dict):
+        e0 = errs[0]
+        loc = f"{e0['file']}:{e0['line']}: " if e0.get("file") else ""
+        return f"{loc}{e0.get('message', 'build failed')}"[:300]
+    return f"action failed ({out.get('error_count', 0)} errors)"
+
+
+def _resolve_preview_target(path: str, req: dict[str, Any]) -> tuple[str, dict[str, Any], dict[str, Any], dict[str, Any]]:
+    import ios  # noqa: PLC0415
+    import macos_app  # noqa: PLC0415
+    import web_env  # noqa: PLC0415
+
+    action = str(req.get("action") or "status").strip().lower()
+    ios_info = ios.inspect_project(path)
+    mac_info = macos_app.inspect_project(path)
+    want_plat = str(req.get("platform") or "").strip().lower()
+    if want_plat not in ("ios", "macos"):
+        want_plat = "ios" if ios_info.get("is_ios") else "macos" if mac_info.get("is_macos") else "none"
+    res: dict[str, Any] = {
+        "ok": True,
+        "action": action,
+        "platform": want_plat,
+        "is_ios": bool(ios_info.get("is_ios")),
+        "is_macos": bool(mac_info.get("is_macos")),
+        "scheme": (ios_info if want_plat == "ios" else mac_info).get("scheme") or Path(path).name,
+        "device": ios_info.get("device") if want_plat == "ios" else "macOS Desktop",
+        "sim_udid": ios_info.get("sim_udid") or "",
+        "bundle_id": (ios_info if want_plat == "ios" else mac_info).get("bundle_id") or "",
+        "isolated_bundle_id": mac_info.get("isolated_bundle_id") or "",
+        "request": req.get("request"),
+    }
+    if want_plat == "none" and web_env.is_web_project(path):
+        want_plat = "web"
+        res.update(platform="web", scheme=Path(path).name, device="Chromium", isolated_bundle_id="")
+    return want_plat, ios_info, mac_info, res
+
+
+def _run_native_preview(
+    path: str,
+    action: str,
+    want_plat: str,
+    req: dict[str, Any],
+    ios_info: dict[str, Any],
+    mac_info: dict[str, Any],
+    res: dict[str, Any],
+) -> dict[str, Any]:
+    import ios  # noqa: PLC0415
+    import macos_app  # noqa: PLC0415
+
+    out: dict[str, Any] | None = None
+    if action == "run":
+        out = ios.run_app(path) if want_plat == "ios" else macos_app.run_app(path)
+        res.update({k: out[k] for k in ("ok", "error", "crashes", "sim_udid", "bundle_id") if k in out})
+    elif action == "stop":
+        out = ios.sim_action("shutdown", path) if want_plat == "ios" else macos_app.stop_app(path)
+        res.update({k: out[k] for k in ("ok", "error") if k in out})
+    elif action == "appearance" and want_plat == "ios":
+        mode = str(req.get("mode") or "dark").lower()
+        out = ios.ui_action("appearance", path, {"mode": mode})
+        if out.get("ok"):
+            ios.snap_matrix(path, variants=[mode], name="preview")
+        res.update({k: out[k] for k in ("ok", "error", "appearance") if k in out})
+    if out and out.get("ok") is False and not res.get("error"):
+        res["error"] = _preview_error(out)
+    res["shots"] = _verify_thumbs(path)
+    crash_bid = mac_info.get("isolated_bundle_id") or "" if want_plat == "macos" else ios_info.get("bundle_id") or ""
+    res.setdefault("crashes", ios.find_crashes(path, bundle_id=crash_bid, since_mins=60).get("crashes", [])[:5])
+    return res
+
+
+def tree_preview(path: str, payload_text: str = "") -> dict[str, Any]:
+    """Basement preview controls and reattachable verification runs."""
+    import preview_runs  # noqa: PLC0415
+    import web_env  # noqa: PLC0415
+
+    try:
+        req = json.loads(payload_text) if payload_text.strip() else {}
+    except ValueError:
+        req = {}
+    if not isinstance(req, dict):
+        req = {}
+    want_plat, ios_info, mac_info, res = _resolve_preview_target(path, req)
+    action = res["action"]
+    target = f"{res['scheme']} · {res['device']}" if want_plat != "web" else "Chromium"
+    if (action == "snap" and want_plat not in ("ios", "macos")) or (action == "verify" and want_plat != "web"):
+        return {**res, "ok": False, "error": "Preview target changed"}
+    if want_plat == "web":
+        if action == "open":
+            service = web_env.start(path, claim=True)
+            if service.get("ok"):
+                res["port"] = service["ports"]["web"]
+            else:
+                res.update(ok=False, error=service.get("error") or str(service.get("health")))
+        elif action == "stop":
+            res.update(web_env.stop(path))
+    res.update(preview_runs.request(path, action, want_plat, target, str(req.get("id", ""))))
+    if action == "result":
+        res["shots"] = _verify_thumbs("", res, limit=12)
+    if want_plat == "web":
+        return res
+    if want_plat == "none" or action in ("snap", "log", "result", "cancel") or res["run"] and action == "status":
+        if not res["run"]:
+            res["shots"] = _verify_thumbs(path)
+        return res
+    return _run_native_preview(path, action, want_plat, req, ios_info, mac_info, res)
+
+
+def repo_cfg(path: str | None) -> dict[str, Any] | None:
+    if not path:
+        return None
+    return _read_cached_json_file(Path(path) / CFG, max_bytes=8192, no_symlink=True)
+
+
+def tree_cfg(path: str, text: str, *, source: DashDataSource | None = None) -> dict[str, Any]:
+    _, w = resolve("tree", tree, source=source)(path)
+    if not w.get("isMainWorktree"):
+        return {"error": "only a repo's main checkout holds .greenlight.json"}
+    try:
+        o = json.loads(text)
+    except ValueError:
+        o = None
+    if not isinstance(o, dict):
+        return {"error": "not a JSON object"}
+    f = Path(path) / CFG
+    if f.is_symlink():
+        return {"error": "refusing to overwrite symlink .greenlight.json"}
+    encoded = json.dumps(o, indent=2) + "\n"
+    if len(encoded.encode()) > 8192:
+        return {"error": ".greenlight.json must be 8 KB or less"}
+    f.write_text(encoded)
+    return {"ok": True, "cfg": o}
+
+
+def main_of(path: str) -> str | None:
+    import ade_common  # noqa: PLC0415
+
+    return ade_common.git_info(path)["repoId"] or None
+
+
+def hook(cmd: str, path: str) -> str | None:
+    import trust  # noqa: PLC0415
+
+    return trust.run_hook(cmd, path)
+
+
+def _launch_available(
+    launch: Any,
+    agent: str,
+    pick: Any = None,
+    fallback_order: Any = None,
+    defer_agent: Any = None,
+    verifier: Any = None,
+    local: bool = True,
+    *,
+    source: DashDataSource | None = None,
+) -> tuple[Any, Any]:
+    return resolve("_launch_with_login", _launch_with_login, source=source)(
+        launch, agent, pick, fallback_order, defer_agent, verifier, local
+    )[:2]
+
+
+def _launch_chain(
+    agent: str,
+    pick: Any,
+    fallback_order: Any,
+    defer_agent: Any,
+    verifier: Any,
+    *,
+    source: DashDataSource | None = None,
+) -> list[Any]:
+    import fullsend  # noqa: PLC0415
+    import harness  # noqa: PLC0415
+
+    chain = resolve("workspace_chain", workspace_chain, source=source)(pick or (harness.canonical(agent), None, None))
+    if fallback_order:
+        ranks = {name: i for i, name in enumerate(fallback_order)}
+        ordered = sorted(
+            chain[1:] if pick else chain,
+            key=lambda item: (item[0] == defer_agent, ranks.get(item[0], len(ranks))),
+        )
+        chain = [chain[0], *ordered] if pick else ordered
+    if verifier is not None:
+        chain = fullsend.verifier_candidates(verifier, chain)
+    return chain
+
+
+def _launch_with_login(
+    launch: Any,
+    agent: str,
+    pick: Any = None,
+    fallback_order: Any = None,
+    defer_agent: Any = None,
+    verifier: Any = None,
+    local: bool = True,
+    *,
+    source: DashDataSource | None = None,
+) -> tuple[str | None, Any, str | None]:
+    import harness  # noqa: PLC0415
+    import subscriptions  # noqa: PLC0415
+
+    chain = _launch_chain(agent, pick, fallback_order, defer_agent, verifier, source=source)
+    if verifier is not None and not chain:
+        return None, {"error": "Choose a verifier model different from the Full send model."}, None
+    ready, skips = harness.subscription_eligible(chain, record=True, local=local)
+    error = "No eligible workspace models: " + ", ".join(skips)
+    for i, (keyed, model, effort) in enumerate(ready):
+        engine, sub = subscriptions.split(keyed)
+        try:
+            result = launch(engine, model, effort, retry=i > 0, **({"subscription": sub} if sub != "default" else {}))
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as e:
+            error = str(e)[:300]
+            failure = str(e).removeprefix("orca agent launch: ")
+            why = harness.fallback_reason(failure, missing=isinstance(e, FileNotFoundError))
+            if why == "rate_limit":
+                harness.record_limit(keyed, failure, model=model)
+                ready[i + 1 :], _ = harness.order_by_availability(ready[i + 1 :])
+            if not why or i + 1 == len(ready):
+                break
+            next_keyed, next_model, _ = ready[i + 1]
+            next_engine = subscriptions.split(next_keyed)[0]
+            harness.emit_fallback(engine, next_engine, next_model, why)
+        else:
+            return engine, result, sub
+    return None, {"error": error}, None
+
+
+def _tree_new_launch(
+    call: Any,
+    w: dict[str, Any],
+    new: str,
+    wid: str | None,
+    goal: str,
+    gate: dict[str, Any] | None,
+    *,
+    source: DashDataSource | None = None,
+) -> dict[str, Any]:
+    import greenlight  # noqa: PLC0415
+    import lifestage  # noqa: PLC0415
+
+    agent = (greenlight.CONFIG.get("agents") or ["claude"])[0]
+    prompt = (
+        goal
+        + (gate or {}).get("brief", "")
+        + PUSH_RULE
+        + f"\n\nIf you implement code, run its tests with `python3 {Path(lifestage.__file__).resolve()} selftest -- <the test command>` "
+        "in this worktree before opening a draft PR, so the self-test is on record."
+    ) if goal else ""
+    if greenlight.is_local(w):
+        def launch(engine: str, model: Any, effort: Any, **kw: Any) -> Any:
+            return importlib.import_module("ade_basement").launch(
+                new,
+                engine,
+                prompt,
+                **{k: v for k, v in (("model", model), ("effort", effort), ("subscription", kw.get("subscription"))) if v},
+            )
+
+        return _launch_available(launch, agent, source=source)[1]
+    if not wid:
+        found: dict[str, Any] = next(
+            (x for x in call("worktree", "ps", "--limit", "10000")["worktrees"] if x.get("path") == new and x.get("repoId") == w["repoId"]),
+            {},
+        )
+        wid = found.get("worktreeId") or found.get("id")
+    if not wid:
+        return {"warn": "The workspace was made, but its ID couldn't be found; no agent started"}
+
+    def launch_remote(engine: str, model: Any, effort: Any, **kw: Any) -> Any:
+        return call(
+            "agent",
+            "launch",
+            "--agent",
+            engine,
+            "--worktree",
+            f"id:{wid}",
+            *(["--prompt", prompt] if goal else []),
+            *launch_flags((engine, model, effort)),
+            *(["--subscription", kw["subscription"]] if kw.get("subscription") else []),
+        )
+
+    return _launch_available(launch_remote, agent, local=False, source=source)[1]
+
+
+def _finish_tree_new_agent(
+    call: Any,
+    w: dict[str, Any],
+    new: str,
+    wid: str | None,
+    goal: str,
+    gate: dict[str, Any] | None,
+    out: dict[str, Any],
+    *,
+    source: DashDataSource | None = None,
+) -> dict[str, Any]:
+    import lifestage  # noqa: PLC0415
+
+    r = _tree_new_launch(call, w, new, wid, goal, gate, source=source)
+    if r.get("warn"):
+        out["warn"] = r["warn"]
+    elif r.get("waiting") == "trust":
+        out["warn"] = r.get("status") or "sent, waiting on a trust prompt"
+        out["waiting"] = "trust"
+    elif r.get("error"):
+        out["warn"] = f"The workspace was made, but its agent didn't start: {str(r['error'])[:200]}"
+    if gate:
+        lifestage.save("preflight", new, gate["record"])
+    if s := (r.get("terminal") or {}).get("session"):
+        out["session"] = s
+    return out
+
+
+def tree_new(path: str, o: dict[str, Any], *, source: DashDataSource | None = None) -> dict[str, Any]:
+    """The sidebar's New workspace: branch ``name`` off ``base``, optional setup hook, then launch default agent."""
+    name, base = str(o.get("name") or "").strip(), str(o.get("base") or "").strip()
+    if not BRANCH_RE.fullmatch(name) or ".." in name or base and (not BRANCH_RE.fullmatch(base) or ".." in base):
+        return {"error": "a branch name is letters, digits, and . _ - /"}
+    goal = str(o.get("goal") or "").strip()[:500]
+    gate = resolve("preflight", preflight, source=source)(goal, "", o) if o.get("agent") and goal else None
+    if gate and gate["pause"]:
+        return paused(gate)
+    call, w = resolve("tree", tree, source=source)(path)
+    args = [
+        "worktree", "create", "--repo", f"id:{w['repoId']}", "--name", name,
+        *(["--base-branch", base] if base else []),
+        *(["--comment", goal] if goal else []),
+        *page_hooks(call),
+    ]
+    res = call(*args)
+    made = res.get("worktree") or {}
+    if not made.get("path"):
+        made = next(
+            (
+                x
+                for x in call("worktree", "ps", "--limit", "10000")["worktrees"]
+                if x.get("repoId") == w["repoId"]
+                and ((b := (x.get("branch") or "").removeprefix("refs/heads/")) == name or b.endswith("/" + name))
+            ),
+            {},
+        )
+    new, wid = made.get("path"), made.get("worktreeId") or made.get("id")
+    if not new:
+        return {"error": "the worktree was made but its folder didn't come back; refresh the sidebar"}
+    cmd = (resolve("repo_cfg", repo_cfg, source=source)(resolve("main_of", main_of, source=source)(path)) or {}).get("setup")
+    if isinstance(cmd, str) and o.get("setup") and o["setup"] == cmd and (err := hook(cmd, new)):
+        return {"ok": True, "path": new, "repo": path, "warn": f"Setup failed ({err}); no agent started"}
+    out: dict[str, Any] = {"ok": True, "path": new, "repo": path}
+    if o.get("agent"):
+        return _finish_tree_new_agent(call, w, new, wid, goal, gate, out, source=source)
+    return out
+
+
+def _untracked_patch(rel: str, mode: str, raw: bytes) -> tuple[int, str]:
+    lines = raw.split(b"\n")
+    if raw.endswith(b"\n"):
+        lines.pop()
+    n = len(lines)
+    body = "".join(f"+{ln.decode('utf-8', errors='replace')}\n" for ln in lines)
+    no_nl = "\\ No newline at end of file\n" if not raw.endswith(b"\n") else ""
+    rng = "1" if n == 1 else f"1,{n}"
+    return n, f"diff --git a/{rel} b/{rel}\nnew file mode {mode}\n--- /dev/null\n+++ b/{rel}\n@@ -0,0 +{rng} @@\n{body}{no_nl}"
+
+
+def _untracked_diff(root: Path, rel: str, want_patch: bool) -> tuple[str, str, str]:
+    fp = root / rel
+    try:
+        st = fp.lstat()
+        if stat.S_ISLNK(st.st_mode):
+            n, patch = _untracked_patch(rel, "120000", os.fsencode(os.readlink(fp)))
+            return str(n), "0", patch if want_patch else ""
+        size = st.st_size
+    except OSError:
+        return "0", "0", ""
+    if size == 0:
+        return "0", "0", ""
+    mode = "100755" if st.st_mode & 0o111 else "100644"
+    binary = f"diff --git a/{rel} b/{rel}\nnew file mode {mode}\nBinary files /dev/null and b/{rel} differ\n" if want_patch else ""
+    if size > DIFF_CAP:
+        try:
+            with fp.open("rb") as fh:
+                head = fh.read(8192)
+                if b"\x00" in head:
+                    return "-", "-", binary
+                lines = head.count(b"\n")
+                last = head[-1:]
+                while chunk := fh.read(65536):
+                    lines += chunk.count(b"\n")
+                    last = chunk[-1:]
+            if last != b"\n":
+                lines += 1
+        except OSError:
+            return "0", "0", ""
+        return str(lines), "0", f"diff --git a/{rel} b/{rel}\nnew file\n(file exceeds diff size limit)\n" if want_patch else ""
+    try:
+        raw = fp.read_bytes()
+    except OSError:
+        return "0", "0", ""
+    if b"\x00" in raw[:8192]:
+        return "-", "-", binary
+    n, patch = _untracked_patch(rel, mode, raw)
+    return str(n), "0", patch if want_patch else ""
+
+
+def tree_diff(path: str, mode: str) -> dict[str, Any]:
+    git = lambda *a: subprocess.run(["git", "-C", path, *a], capture_output=True, text=True, timeout=30)
+    base, label = "HEAD", "HEAD"
+    if mode == "branch":
+        for r in ("origin/HEAD", "origin/main", "origin/master", "origin/develop"):
+            if b := git("merge-base", "HEAD", r).stdout.strip():
+                base, label = b, git("rev-parse", "--abbrev-ref", r).stdout.strip().removeprefix("origin/") or r
+                break
+        else:
+            return {"error": "no origin/HEAD, main, master or develop to compare with"}
+    num = git("diff", "--numstat", base)
+    if num.returncode:
+        return {"error": (num.stderr.strip() or "not a git checkout")[:200]}
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        f_patch = pool.submit(lambda: git("diff", "--no-color", "--no-ext-diff", base).stdout)
+        f_ns = pool.submit(lambda: git("diff", "--name-status", base).stdout)
+        f_ls = pool.submit(lambda: git("ls-files", "-z", "--others", "--exclude-standard").stdout)
+        f_head = pool.submit(lambda: git("rev-parse", "HEAD").stdout.strip()[:40])
+        patch_parts = [f_patch.result()]
+        ns_out, ls_out, head = f_ns.result(), f_ls.result(), f_head.result()
+    patch_len = len(patch_parts[0])
+    files = [[f, a, d] for a, d, f in (line.split("\t", 2) for line in num.stdout.splitlines())]
+    kind = {x[-1]: x[0][0] for x in (line.split("\t") for line in ns_out.splitlines()) if len(x) > 1}
+    root = Path(path)
+    for f in [x for x in ls_out.split("\0") if x][:100]:
+        a, d, chunk = _untracked_diff(root, f, patch_len <= DIFF_CAP)
+        files.append([f, a, d])
+        kind[f] = "U"
+        if chunk:
+            patch_parts.append(chunk)
+            patch_len += len(chunk)
+    patch = "".join(patch_parts)
+    renamed = lambda f: re.sub(r"\{[^{}]* => ([^{}]*)\}", r"\1", f).split(" => ")[-1].replace("//", "/")  # noqa: E731
+    identity = json.dumps([mode, base, label, head, files, ns_out, patch]).encode()
+    comparison = mode + ":" + hashlib.sha256(identity).hexdigest()
+    return {
+        "comparison": comparison,
+        "mode": mode,
+        "base": label,
+        "head": head,
+        "files": files,
+        "status": [kind.get(f) or kind.get(renamed(f), "M") for f, _, _ in files],
+        "patch": patch[:DIFF_CAP],
+        "cut": len(patch) > DIFF_CAP,
+    }
+
+
+def _agent_term(w: dict[str, Any], ag: dict[str, Any] | None) -> str | None:
+    import greenlight  # noqa: PLC0415
+
+    pane = (ag or {}).get("paneKey")
+    terms = [
+        t
+        for t in greenlight.orca("terminal", "list", "--limit", "10000")["terminals"]
+        if t.get("worktreeId") == w["worktreeId"]
+        and (f'{t.get("tabId")}:{t.get("leafId")}' == pane if pane else t.get("agentIdentity"))
+    ]
+    return max(terms, key=lambda t: t.get("lastOutputAt") or 0)["handle"] if terms else None
+
+
+def _notes_build(w: dict[str, Any], ag: dict[str, Any]) -> None:
+    import greenlight  # noqa: PLC0415
+    import ws_state  # noqa: PLC0415
+
+    with contextlib.suppress(Exception):
+        row = resolve("_scanned_row_for", _scanned_row_for)(worktree_id=w["worktreeId"])
+        agent = greenlight.canonical_agent(ag.get("agentType"))
+        if row and agent and (row.get("next") or {}).get("step") == "verified":
+            ws_state.record_activity(
+                row.get("card") or row["name"],
+                ws_state.started_line("notes", agent, "notes"),
+                kind="attempt",
+                step="verified",
+                sha=(row.get("mr") or {}).get("sha") or "",
+                agent=agent,
+                role="build",
+            )
+
+
+def review_feedback(path: str, text: str, comparison: str, *, source: DashDataSource | None = None) -> dict[str, Any]:
+    mode = comparison.partition(":")[0]
+    diff_fn = resolve("tree_diff", tree_diff, source=source)
+    if mode not in ("head", "branch") or diff_fn(path, mode).get("comparison") != comparison:
+        return {"error": "The diff changed. Review the current lines before sending", "stale": True}
+    if len(text) > FEEDBACK_MAX:
+        return {"error": "Send fewer than 8,000 characters at a time"}
+    return feedback(path, text, source=source)
+
+
+def feedback(path: str, text: str, *, source: DashDataSource | None = None) -> dict[str, Any]:
+    import greenlight  # noqa: PLC0415
+
+    lines = [" ".join(str(_strip_ctrl(ANSI_RE.sub("", x))).split()) for x in str(text or "").splitlines()]
+    lines = [x for x in lines if x]
+    if not lines:
+        return {"error": "no notes to send"}
+    n = sum(x.startswith("- ") for x in lines) or 1
+    live_fn = resolve("live_agents", _default_live_agents, source=source)
+    w, ag = next(((w, ag) for w, ag in live_fn().values() if w.get("path") == path and not w.get("isArchived")), (None, None))
+    if not w:
+        return {"error": f"no workspace at {path}"}
+    ag = ag or {}
+    state = ag.get("state")
+    if state == "waiting":
+        return {"error": "its agent is waiting on an answer; answer it first, then send the notes"}
+    h = _agent_term(w, ag) if state in ("working", "done") and not ag.get("external") else None
+    if h:
+        rd = greenlight.orca("terminal", "read", "--terminal", h, "--limit", "60")["terminal"]
+        if (rd.get("draft") or "").strip():
+            return {"error": "there's unsent text in that agent's input box; send the notes from its workspace"}
+        greenlight.orca("terminal", "send", "--terminal", h, "--text", " ".join(lines)[:FEEDBACK_MAX], "--enter")
+        _notes_build(w, ag)
+        hf = greenlight.history_file(w["displayName"])
+        hf.parent.mkdir(parents=True, exist_ok=True)
+        with hf.open("a") as f:
+            f.write(f"- {time.strftime('%Y-%m-%d %H:%M')} you sent its agent {n} review note{'s' * (n != 1)} from the Diff\n")
+        return {"ok": True, "via": "pane", "queued": state == "working", "notes": n}
+    run_fn = resolve("run", _default_run, source=source)
+    r = run_fn(w["displayName"], "\n".join(lines)[:FEEDBACK_MAX], worktree_id=w["worktreeId"], kind="review", source="notes")
+    return {**r, "via": "launch", "notes": n} if r.get("ok") else r
+
+
+def tree_hold(path: str, on: bool, *, source: DashDataSource | None = None) -> dict[str, Any]:
+    import greenlight  # noqa: PLC0415
+
+    _, w = resolve("tree", tree, source=source)(path)
+    goal = " ".join((w.get("comment") or "").split())
+    if on and not greenlight.HOLD_RE.search(goal):
+        goal = f"{goal[:493].rstrip()} (hold)".strip()
+    elif not on:
+        goal = " ".join(re.sub(r"\(\s*\)", "", greenlight.HOLD_RE.sub("", goal)).split())
+    goal = goal[:500]
+    return {**resolve("tree_goal", tree_goal, source=source)(path, goal), "goal": goal, "hold": bool(greenlight.HOLD_RE.search(goal))}
+
+
+def listeners(lsof: str) -> dict[int, tuple[str, set[int]]]:
+    out: dict[int, tuple[str, set[int]]] = {}
+    pid, cmd = None, ""
+    for line in lsof.splitlines():
+        if line[:1] == "p":
+            pid, cmd = int(line[1:]), ""
+        elif line[:1] == "c":
+            cmd = line[1:]
+        elif line[:1] == "n" and pid and (port := line.rpartition(":")[2]).isdigit():
+            out.setdefault(pid, (cmd, set()))[1].add(int(port))
+    return out
+
+
+def under(pairs: list[tuple[int, int]], roots: list[int]) -> set[int]:
+    kids: dict[int, list[int]] = {}
+    seen, todo = set(), list(roots)
+    for p, pp in pairs:
+        kids.setdefault(pp, []).append(p)
+    while todo:
+        p = todo.pop()
+        if p not in seen:
+            seen.add(p)
+            todo += kids.get(p, [])
+    return seen
+
+
+def ports(path: str) -> list[tuple[int, str]]:
+    import bins  # noqa: PLC0415
+
+    run_cmd = lambda *a: subprocess.run(a, capture_output=True, text=True, timeout=10).stdout
+    sock = os.environ.get("GREENLIGHT_TMUX_SOCKET") or "greenlight"
+    tmux = bins.find("tmux") or "tmux"
+    roots = [
+        int(pid)
+        for pid, _, cwd in (
+            line.partition(" ")
+            for line in run_cmd(tmux, "-L", sock, "list-panes", "-a", "-F", "#{pane_pid} #{pane_current_path}").splitlines()
+        )
+        if pid.isdigit() and (cwd == path or cwd.startswith(path + "/"))
+    ]
+    if not roots:
+        return []
+    pids = under(
+        [(int(a), int(b)) for line in run_cmd("ps", "-A", "-o", "pid=,ppid=").splitlines() if len(line.split()) == 2 for a, b in [line.split()]],
+        roots,
+    )
+    return sorted({(p, c[:40]) for pid, (c, ps) in listeners(run_cmd("lsof", "-nP", "-iTCP", "-sTCP:LISTEN", "-Fpcn")).items() if pid in pids for p in ps})
+
+
+def trees_payload(
+    listings: dict[str, Any] | None = None,
+    listed_at: float | None = None,
+    *,
+    frame: Any = None,
+    board: dict[str, Any] | None = None,
+    drain_pane_events: bool = True,
+    source: DashDataSource | None = None,
+) -> dict[str, Any]:
+    """The Basement's sidebar: every worktree with its live agent and greenlight's state, tmux panes, usage."""
+    import greenlight  # noqa: PLC0415
+    import harness  # noqa: PLC0415
+
+    at = time.time() if listed_at is None else listed_at
+    failed: list[str] = []
+    shared = {"frame": frame} if frame is not None else {}
+    ts = resolve("trees", trees, source=source)(failed, listings, **shared)
+    tmux_ok = resolve("add_resume", add_resume, source=source)(ts, [(w["path"], {"state": w["agent"]}) for w in ts], **shared)
+    bp_fn = resolve("basement_panes", basement_panes, source=source)
+    pe_fn = resolve("pane_events", pane_events, source=source)
+    if board is not None and frame is not None:
+        ug, hm = board["usage"], board.get("hostMetrics")
+        bp = frame.pane_states if frame.pane_states is not None else bp_fn(frame.tmux[0])
+        rh, pe = repo_hosts(ts, source=source), (pe_fn() if drain_pane_events else [])
+        sf = {k: board[k] for k in ("ts", "scanned", "scan_error") if k in board}
+    else:
+        ug_fn = resolve("usage_now", _default_usage_now, source=source)
+        hm_fn = resolve("host_metrics_now", _default_host_metrics_now, source=source)
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            f_bp = pool.submit(bp_fn)
+            f_rh = pool.submit(repo_hosts, ts)
+            f_ug = pool.submit(ug_fn)
+            f_hm = pool.submit(hm_fn)
+            sf, pe = _default_scan_facts(), (pe_fn() if drain_pane_events else [])
+            bp, rh = f_bp.result(), f_rh.result()
+            ug, hm = f_ug.result(), f_hm.result()
+    return {
+        "trees": ts,
+        "listOk": tmux_ok and not failed,
+        "listedAt": at,
+        "panes": bp,
+        "repoHosts": rh,
+        "agents": harness.uncapped_first(greenlight.CONFIG.get("agents") or greenlight.DEFAULT_AGENTS),
+        "usage": ug,
+        **({"hostMetrics": hm} if hm else {}),
+        **({"pane_events": pe} if pe else {}),
+        **sf,
+    }
