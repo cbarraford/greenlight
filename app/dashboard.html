@@ -435,9 +435,9 @@ button.aline:hover .aexp,button.aline:focus-visible .aexp{opacity:1}
 #bar .mdot{display:inline-block;width:6px;height:6px;border-radius:var(--r-full);margin-right:6px}
 .cell.indock .halo,.hub.indock .halo,.fp.indock .halo{opacity:1;stroke:var(--accent);stroke-width:2} .lrow.indock{border-color:var(--accent)}
 .hx{position:relative;--hfill:var(--hexbody);--hedge:var(--line);--hink:var(--text2);--htrack:transparent;--hprog:var(--text3)}
-.hx.st-needs,.hx.ag-needs{--hfill:var(--orange);--hedge:transparent;--hink:var(--on-orange);--htrack:color-mix(in srgb,var(--on-orange) 30%,transparent);--hprog:var(--on-orange)}
+.hx.st-needs{--hfill:var(--orange);--hedge:transparent;--hink:var(--on-orange);--htrack:color-mix(in srgb,var(--on-orange) 30%,transparent);--hprog:var(--on-orange)}
 .hx.st-crashed{--hfill:var(--red);--hedge:transparent;--hink:var(--on-red);--htrack:color-mix(in srgb,var(--on-red) 30%,transparent);--hprog:var(--on-red)}
-.hx.st-working,.hx.ag-working{--hfill:var(--blue-tint);--hedge:var(--blue-edge);--hink:var(--blue-ink);--htrack:var(--blue-edge);--hprog:var(--blue-ink)}
+.hx.st-working{--hfill:var(--blue-tint);--hedge:var(--blue-edge);--hink:var(--blue-ink);--htrack:var(--blue-edge);--hprog:var(--blue-ink)}
 .hx.st-raised{--hfill:var(--yellow-tint);--hedge:var(--yellow-edge);--hink:var(--yellow-ink);--htrack:var(--yellow-edge);--hprog:var(--yellow-ink)}
 .hx svg{position:absolute;inset:0;overflow:visible}
 .hx .body{fill:var(--hfill);stroke:var(--hedge);stroke-width:1.5;stroke-linejoin:round}
@@ -456,9 +456,9 @@ button.aline:hover .aexp,button.aline:focus-visible .aexp{opacity:1}
 .hin b{font-weight:600;white-space:nowrap;font-variant-numeric:tabular-nums;color:var(--hink)}
 /* no MR yet: a dashed outline. Needs-you and crashed keep their solid fill, so their on-solid ink stays readable (issue 155) */
 .hx.nomr .body{stroke:var(--line);stroke-width:1.5;stroke-dasharray:4 3}
-.hx.nomr:not(.st-needs):not(.ag-needs):not(.st-crashed):not(.st-working):not(.ag-working) .body{fill:var(--hexbody)} .hx.nomr.st-working .body,.hx.nomr.ag-working .body{stroke:var(--hedge)}
+.hx.nomr:not(.st-needs):not(.st-crashed):not(.st-working) .body{fill:var(--hexbody)} .hx.nomr.st-working .body{stroke:var(--hedge)}
 .hin b.hname{font-family:inherit;font-size:var(--fs-3);line-height:var(--lh-2);margin-bottom:0;font-weight:600;white-space:normal;overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;color:var(--hink)}
-.hx:not(.st-needs):not(.ag-needs):not(.st-crashed) .hin b.hname{color:var(--text)}
+.hx:not(.st-needs):not(.st-crashed) .hin b.hname{color:var(--text)}
 .hin span{font-size:var(--fs-1);font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%;color:var(--hink)}
 .abadge{position:absolute;border-radius:var(--r-full);background:var(--blue);box-shadow:0 0 0 2px var(--canvas);display:flex;align-items:center;justify-content:center}
 .abadge::after{content:"";width:36%;height:36%;border-radius:var(--r-full);background:var(--ds-fg-on-solid)}
@@ -2256,10 +2256,10 @@ function hexLabel(p){
 const fixCI = p => p.step === "ci_green" && p.mr && p.mr.pipeline === "failed";  // the step is green CI and the last pipeline failed
 /* opts: {num, sub} override the label, stacked draws two cards behind, compact = number only, who = the workspace's name in place of the number */
 function hexEl(p, R, opts = {}){
-  const bst = boardState(p), liveCls = bst !== p.state ? " ag-" + bst : "";
+  const bst = boardState(p);
   if (opts.dock) {  // the docks' 44px hexes: state outline and tint only; the number sits on top (.dlab), the mosaic and signals are too small to read
     const o = R * .06;
-    return h("div", {class:"hx dockhx st-" + p.state + liveCls, style:`width:${2 * R}px;height:${2 * R}px`}, s("svg", {width: 2 * R, height: 2 * R, viewBox: `${-R} ${-R} ${2 * R} ${2 * R}`, "aria-hidden": "true"},
+    return h("div", {class:"hx dockhx st-" + bst, style:`width:${2 * R}px;height:${2 * R}px`}, s("svg", {width: 2 * R, height: 2 * R, viewBox: `${-R} ${-R} ${2 * R} ${2 * R}`, "aria-hidden": "true"},
       ...(opts.stacked ? [2, 1].map(k => s("polygon", {class:"back", points: hpoly(R * .9), transform: `translate(${k * o} ${-k * o})`})) : []),
       s("polygon", {class:"halo", points: hpoly(R * 1.04)}),
       s("polygon", {class:"body", points: hpoly(R * .9)})));
@@ -2277,7 +2277,7 @@ function hexEl(p, R, opts = {}){
     i ? s("polygon", {class:"prog", points: hpoly(R * .92), "stroke-width": 2, pathLength: n, "stroke-dasharray": "0.86 0.14 ".repeat(i) + `0 ${n}`}) : null);
   const b = Math.max(6, Math.round(R * .15)), named = !compact && R >= 50 && lb.num !== "No MR" && !opts.num;  // named: task, MR, step
   const ly = named ? R * 1.02 : R * 1.04;  // under the bell and agent dot's band
-  return h("div", {class:"hx st-" + p.state + liveCls + (lb.num === "No MR" ? " nomr" : "") + (R < 40 ? " sm" : ""), style:`width:${2 * R}px;height:${2 * R}px;--hc:${col}`}, svg,
+  return h("div", {class:"hx st-" + bst + (lb.num === "No MR" ? " nomr" : "") + (R < 40 ? " sm" : ""), style:`width:${2 * R}px;height:${2 * R}px;--hc:${col}`}, svg,
     h("div", {class:"hin", style:`width:${Math.max(nuc * 1.9, R * 1.5)}px;top:${ly}px`},
       !compact && R >= 40 && STATE[bst].glyph ? icon((bst === "needs" || bst === "crashed" ? FILLED[STATE[bst].glyph] : null) || STATE[bst].glyph, R >= 60 ? 16 : 12, "hg") : null,  // the state's shape, so the hex never leans on colour alone
       named ? h("b", {class:"hname"}, p.name.split("/").pop().replace(/-/g, " ")) : null,  // big enough: which task, then its MR
@@ -2354,26 +2354,21 @@ function sameMR(pucks){
   return out.map(g => !Array.isArray(g) ? g : g.length < 2 ? g[0] : mrGroup(g));
 }
 function mrGroup(g){
-  const m = [...g].sort((a, b) => ORDER.indexOf(a.state) - ORDER.indexOf(b.state) || !!b.asked - !!a.asked);  // most urgent first; asked (lifted to "needs") wins a tie
-  return {...m[0], name: "mr:" + mrKey(m[0]), members: m, dup: true};  // the lead's state, progress, agent and bell
+  const m = [...g].sort((a, b) => ORDER.indexOf(boardState(a)) - ORDER.indexOf(boardState(b)) || ORDER.indexOf(a.state) - ORDER.indexOf(b.state) || !!b.asked - !!a.asked);  // most urgent first; live agents outrank idle shelf states, asked wins a tie
+  const lead = m[0], agent = asking(lead) ? {...lead.agent, state: "waiting"} : lead.agent;  // preserve asking() across the synthetic "mr:..." name (chatOn keys on p.name)
+  return {...lead, name: "mr:" + mrKey(lead), agent, members: m, dup: true};  // the lead's state, progress, agent and bell
 }
 const stackTitle = st => st.dup ? mrRef(st.mr) : STEP_NAMES[st.step] || st.step;  // an MR's stack goes by its number, the rest by their step
 
 /* stacks: same (state, step, owner) 3+ times → one hex, fanned into honeycomb rings by stackFan() */
 function stackUp(pucks){
   const by = {}, out = [];
-  for (const p of sameMR(pucks)) {
-    if (p.asked || p.members) out.push(p);
-    else {
-      const bs = boardState(p);
-      (by[[p.state, p.step, p.owner, ...(bs !== p.state ? [bs] : [])].join("/")] ||= []).push(p);  // greenlight asked, or an MR's own stack: never folded into a step stack
-    }
-  }
+  for (const p of sameMR(pucks)) if (p.asked || p.members) out.push(p); else (by[[p.state, p.step, p.owner, boardState(p)].join("/")] ||= []).push(p);  // greenlight asked, or an MR's own stack: never folded into a step stack
   for (const [k, g] of Object.entries(by)) {
     if (g.length < 3) out.push(...g);
     else {
-      const wait = g.some(asking), work = g.some(m => m.agent && m.agent.state === "working");
-      out.push({name: "stack:" + k, state: g[0].state, step: g[0].step, members: g, agent: wait ? {state: "waiting"} : work ? {state: "working"} : {}, mr: null});
+      const bs = boardState(g[0]), work = g.some(m => m.agent && m.agent.state === "working");
+      out.push({name: "stack:" + k, state: g[0].state, step: g[0].step, members: g, agent: bs === "needs" && SHELF.includes(g[0].state) ? {state: "waiting"} : work ? {state: "working"} : {}, mr: null});
     }
   }
   return out.sort((a, b) => ORDER.indexOf(boardState(a)) - ORDER.indexOf(boardState(b)) || ORDER.indexOf(a.state) - ORDER.indexOf(b.state));
@@ -2637,11 +2632,11 @@ const askLabel = p => asking(p) ? (trustAsking(p) ? "Open workspace" : "Answer")
 const agentRank = p => asking(p) ? 0 : p.state === "crashed" && p.agent.state !== "working" ? 1 : 2;  // urgency order: needs you, crashed, working
 function agentsStrip(docked){  // docked: the overview's strip, where idle crashed workspaces show only in the "N crashed" chip; every live agent shows, whatever its workspace's state
   const detached = !docked && ui.only === "agents";
-  const busy = agentLive, all = detached ? [...shown(), ...fsPucks()] : shown();
-  const cand = all.filter(p => busy(p) || !docked && p.state === "crashed"), live = cand.filter(matches).sort((a, b) => byMatch(a, b) || agentRank(a) - agentRank(b)), hid = live.length < cand.length;  // detached: crashed workspaces show as cards too (docked, idle ones show only in the chip); hid: the search hides some
+  const all = detached ? [...shown(), ...fsPucks()] : shown();
+  const cand = all.filter(p => agentLive(p) || !docked && p.state === "crashed"), live = cand.filter(matches).sort((a, b) => byMatch(a, b) || agentRank(a) - agentRank(b)), hid = live.length < cand.length;  // detached: crashed workspaces show as cards too (docked, idle ones show only in the chip); hid: the search hides some
   if (!docked && searching() && live.length) SEARCH.top = live[0].name;  // the agents' own window: Enter opens its first card
   const crashed = all.filter(p => p.state === "crashed").length;  // crashed workspaces, as the footer, the hexes and the chip's own filter count them
-  const idle = all.filter(p => p.agent.type && !busy(p) && p.state !== "crashed").length;  // as the hover card: an idle agent on a crashed workspace reads "crashed"
+  const idle = all.filter(p => p.agent.type && !agentLive(p) && p.state !== "crashed").length;  // as the hover card: an idle agent on a crashed workspace reads "crashed"
   const working = live.filter(p => p.agent.state === "working").length;  // the pills count the cards below them
   const waiting = live.filter(asking).length;
   const pills = [working ? statusPill("blue", `Working ${working}`) : null, waiting ? statusPill("orange", `${waiting} need${waiting === 1 ? "s" : ""} you`, {title:"Agents waiting on your answer"}) : null];  // agents only: waiting-on-others and done sit on the shelf
@@ -4954,7 +4949,7 @@ function pageTree(o){
 function grow(t){ t.style.height = ""; if (t.scrollHeight > t.clientHeight) t.style.height = t.scrollHeight + 2 + "px" }  // a textarea grows with its text, up to its CSS max-height
 function chatLive(st){ return !!(st && st.chat && (st.chat.thread.length || st.chat.tried) && Date.now() - st.chat.at < CHAT_KEEP) }  // a message went in (or was tried: its picker may be gone), within CHAT_KEEP of your last word or a reply that ended its turn
 function chatOn(p){ return chatLive(ui.ask[p.name]) && ["working", "done"].includes(p.agent.state) }  // a chat goes on past "waiting": the agent replies, or ends its turn with its reply
-function asking(p){ return p.agent.state === "waiting" || (p.agent.state === "done" && chatOn(p)) }  // waits on you: a question, or a chat's reply
+function asking(p){ return !!(p && p.agent && (p.agent.state === "waiting" || (p.agent.state === "done" && chatOn(p)))) }  // waits on you: a question, or a chat's reply
 function agentAsk(p){ const k = p.agent.asking; return String((k && k.text) || p.agent.last || "").trim() }  // what it asks: the prompt read off its screen (or its transcript), else its last words
 const askKey = a => JSON.stringify([a.state, a.since, a.last, a.asking?.kind, a.asking?.text, a.asking?.cmd, a.menu_h]);
 const trustSheet = p => { const st = ui.ask[p.name]; return trustAsking(p) || !!(st && st.key === askKey(p.agent) && st.resp && st.resp.kind === "trust") };  // known from the puck, or from the ask reply to this same wait
@@ -7244,7 +7239,7 @@ function renderDock(fromRender){
   d.hidden = !on;
   if (!fromRender && flip && ui.snap) renderMain();  // the field lays out in the width that's left
   if (!on) { d._dockSig = ""; return d.replaceChildren() }
-  const dockSig = `${dr ? (dr.out ? "o" : "i") : ""}|${ui.dock.map(k => { const it = k.item; return `${k.key}:${it.state}:${it.mr?.iid || ""}:${it.mr?.ref || ""}:${it.members?.length || 0}` }).join(",")}`;
+  const dockSig = `${dr ? (dr.out ? "o" : "i") : ""}|${ui.dock.map(k => { const it = k.item; return `${k.key}:${it.state}:${boardState(it)}:${it.mr?.iid || ""}:${it.mr?.ref || ""}:${it.members?.length || 0}` }).join(",")}`;
   if (d._dockSig === dockSig) return;
   d._dockSig = dockSig;
   const n = dr ? ui.dock.length + 1 : Math.max(1, ui.dock.length);  // one socket mid-drag: where it lands
@@ -7279,7 +7274,7 @@ function renderPark(fromRender){
   d.hidden = !(ps.length || dr);
   if (!fromRender && flip && ui.snap) renderMain();  // the field lays out in the width that's left
   if (d.hidden) { d._parkSig = ""; return d.replaceChildren() }
-  const parkSig = `${dr ? (dr.unpark || dr.auto ? "u" : "i") : ""}|${more}|${all.length}|${ps.map(p => `${p.name}:${p.state}:${p.mr?.iid || ""}:${p.mr?.ref || ""}:${p.auto_parked ? 1 : 0}:${p.action || ""}:${matches(p) ? 1 : 0}`).join(",")}`;  // a search dims the ones it misses
+  const parkSig = `${dr ? (dr.unpark || dr.auto ? "u" : "i") : ""}|${more}|${all.length}|${ps.map(p => `${p.name}:${p.state}:${boardState(p)}:${p.mr?.iid || ""}:${p.mr?.ref || ""}:${p.auto_parked ? 1 : 0}:${p.action || ""}:${matches(p) ? 1 : 0}`).join(",")}`;  // a search dims the ones it misses
   if (d._parkSig === parkSig) return;
   d._parkSig = parkSig;
   d.replaceChildren(h("div", {class: "dhint"}, dr ? [h("span", {class: "idle"}, "Park"), h("span", {class: "hot"}, "Release to park")] : "Parked"),

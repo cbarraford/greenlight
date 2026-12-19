@@ -7790,7 +7790,6 @@ test("overview hex stays visible while agent works on done/merged workspace; idl
     step_index: state === "done" ? 3 : 1,
     owner: state === "done" ? "done" : "agent",
     why: state === "done" ? "goal reached" : "agent working",
-    mr: {iid: 761, ref: "#761", forge: "github", state: state === "done" ? "merged" : "opened", title: `PR for ${name}`},
     ...extra,
   });
   const snap = {
@@ -7816,7 +7815,7 @@ test("overview hex stays visible while agent works on done/merged workspace; idl
     assert.equal(await page.locator(`#main .shelf .chip:has-text('${idle}')`).count(), 1, `${idle} stays on Done shelf`);
   }
 
-  // Visual state: done+working hex keeps st-done + ag-working, spinning working glyph, blue abadge, Merged sub-label, full progress
+  // Visual state: done+working hex renders st-working styling, spinning working glyph, blue abadge, Merged sub-label, full progress
   const hexInfo = await page.$eval("#main .cell[data-name='merged-working'] .hx", hx => ({
     cls: [...hx.classList].sort(),
     glyph: hx.querySelector(".hin svg.hg")?.getAttribute("data-icon"),
@@ -7825,7 +7824,7 @@ test("overview hex stays visible while agent works on done/merged workspace; idl
     abadge: !!hx.querySelector(".abadge"),
     progDash: hx.querySelector(".prog")?.getAttribute("stroke-dasharray"),
   }));
-  assert.ok(hexInfo.cls.includes("st-done") && hexInfo.cls.includes("ag-working"), `expected st-done + ag-working, got ${hexInfo.cls}`);
+  assert.ok(hexInfo.cls.includes("st-working"), `expected st-working, got ${hexInfo.cls}`);
   assert.equal(hexInfo.glyph, "working", "spinning working glyph on done+working hex");
   assert.equal(hexInfo.spin, "spin", "working glyph spins on done+working hex");
   assert.equal(hexInfo.sub, "Merged", "merged sub-label clarifies post-merge state");
@@ -7846,7 +7845,7 @@ test("overview hex stays visible while agent works on done/merged workspace; idl
   assert.equal(await page.evaluate(() => ui.page && ui.page.name), "merged-working", "clicking done+working hex opens workspace page");
   await page.click("#bar .back");
 
-  // Live transition: active-work merges while agent keeps running -> stays on honeycomb with Merged + ag-working;
+  // Live transition: active-work merges while agent keeps running -> stays on honeycomb with Merged + st-working;
   // merged-working finishes agent turn -> moves cleanly to Done shelf with zero duplication
   const next = structuredClone(snap);
   next.ts = 11;
@@ -7860,13 +7859,13 @@ test("overview hex stays visible while agent works on done/merged workspace; idl
   await page.evaluate(s => window.mc.update(s), next);
   assert.equal(await page.locator("#main .fieldwrap .cell[data-name='merged-working']").count(), 0, "finished agent leaves honeycomb");
   assert.equal(await page.locator("#main .shelf .chip:has-text('merged-working')").count(), 1, "finished agent moves to Done shelf");
-  assert.equal(await page.locator("#main .fieldwrap .cell[data-name='active-work'] .hx.st-done.ag-working").count(), 1, "newly merged working workspace stays on honeycomb as st-done ag-working");
+  assert.equal(await page.locator("#main .fieldwrap .cell[data-name='active-work'] .hx.st-working").count(), 1, "newly merged working workspace stays on honeycomb as st-working");
   assert.equal(await page.$eval("#main .cell[data-name='active-work'] .hin span", e => e.textContent), "Merged");
   assert.deepEqual(await page.$$eval(".whead .lg", es => es.map(e => e.textContent)), ["Working1"]);
   assert.deepEqual(await page.$$eval(".shelf .slab", es => es.map(e => e.textContent)), ["Done3"]);
 });
 
-test("quiet workspace stays on honeycomb while agent works, returns to shelf when idle, and stacks cleanly", async page => {
+test("quiet workspace stays on honeycomb while agent works, returns to shelf when idle, and stacks/drills cleanly", async page => {
   const mkQuiet = (name, agentState) => ({
     ...puck(name, `Review ${name}`, agentState),
     state: "quiet",
@@ -7899,7 +7898,7 @@ test("quiet workspace stays on honeycomb while agent works, returns to shelf whe
 
   // Quiet+working is on honeycomb + Agents strip, NOT on Waiting on others shelf; quiet+idle stays on shelf
   assert.equal(await page.locator(".agents .acard[data-name='quiet-live']").count(), 1);
-  assert.equal(await page.locator("#main .fieldwrap .cell[data-name='quiet-live'] .hx.st-quiet.ag-working").count(), 1);
+  assert.equal(await page.locator("#main .fieldwrap .cell[data-name='quiet-live'] .hx.st-working").count(), 1);
   assert.equal(await page.locator("#main .shelf .chip:has-text('quiet-live')").count(), 0);
   assert.equal(await page.locator("#main .shelf .chip:has-text('quiet-idle')").count(), 1);
 
@@ -7910,12 +7909,18 @@ test("quiet workspace stays on honeycomb while agent works, returns to shelf whe
     sub: hx.querySelector(".hin span")?.textContent,
     abadge: !!hx.querySelector(".abadge"),
   }));
-  assert.ok(hub.cls.includes("st-done") && hub.cls.includes("ag-working"), `stack hub keeps st-done + ag-working, got ${hub.cls}`);
+  assert.ok(hub.cls.includes("st-working"), `stack hub renders st-working, got ${hub.cls}`);
   assert.equal(hub.glyph, "working");
   assert.equal(hub.sub, "Working");
   assert.equal(hub.abadge, true);
   assert.deepEqual(await page.$$eval(".whead .lg", es => es.map(e => e.textContent)), ["Working4"]);
   assert.deepEqual(await page.$$eval(".shelf .slab", es => es.map(e => e.textContent)), ["Waiting on others1"]);
+
+  // Drilling into the done+working stack shows "Done · Working" breadcrumb and all 3 members
+  await page.click("#main .fan .hub");
+  assert.match(await page.textContent("#main .whead"), /Done · Working.*3 workspaces/);
+  assert.equal(await page.locator("#main .fieldwrap .cell").count(), 3);
+  await page.click("#main .whead .crumb");
 
   // Quiet workspace returns to shelf once agent finishes
   const next = structuredClone(snap);
@@ -7928,6 +7933,79 @@ test("quiet workspace stays on honeycomb while agent works, returns to shelf whe
   assert.equal(await page.locator("#main .shelf .chip:has-text('quiet-live')").count(), 1);
   assert.deepEqual(await page.$$eval(".whead .lg", es => es.map(e => e.textContent)), ["Working3"]);
   assert.deepEqual(await page.$$eval(".shelf .slab", es => es.map(e => e.textContent)), ["Waiting on others2"]);
+});
+
+test("done/quiet asking (chatOn), sameMR ranking, and parked hex transitions stay accurate", async page => {
+  const sharedA = {iid: 810, ref: "#810", forge: "github", state: "merged", title: "Shared MR A"};
+  const sharedB = {iid: 811, ref: "#811", forge: "github", state: "merged", title: "Shared MR B"};
+  const snap = {
+    ts: 25, scanned: 25,
+    pucks: [
+      // Done workspace with active chat reply (agent.state === "done" + chatOn -> boardState === "needs")
+      {...puck("done-chat", "Chat on merged PR", "done"), state: "done", step: "done", steps: ["mr_open", "merge"], step_index: 2, owner: "done",
+        mr: {iid: 809, ref: "#809", forge: "github", state: "merged", title: "Merged chat PR"}},
+      // Duplicate MR A: idle queued vs done+working -> done+working must lead the MR hub
+      {...puck("dup-queued", "Queued copy", "done"), state: "queued", step: "ci_green", owner: "agent", mr: sharedA},
+      {...puck("dup-done-work", "Working copy", "working"), state: "done", step: "done", owner: "done", mr: sharedA},
+      // Duplicate MR B: working vs done+chatOn -> done+chatOn must lead and keep st-needs across "mr:..." synthetic name
+      {...puck("dup-work", "Working sibling", "working"), state: "working", step: "ci_green", owner: "agent", mr: sharedB},
+      {...puck("dup-done-chat", "Chat sibling", "done"), state: "done", step: "done", owner: "done", mr: sharedB},
+      // Parked done workspace with live working agent (parkSig must invalidate when agent stops)
+      {...puck("parked-done", "Parked merged", "working"), state: "done", step: "done", owner: "done", hidden: true,
+        mr: {iid: 812, ref: "#812", forge: "github", state: "merged", title: "Parked PR"}},
+    ],
+  };
+  await page.evaluate(s => {
+    const now = Date.now();
+    ui.ask["done-chat"] = {chat: {thread: [{role: "user", text: "Check logs?"}], at: now}};
+    ui.ask["dup-done-chat"] = {chat: {thread: [{role: "user", text: "Any left?"}], at: now}};
+    ui.agentsFolded = false;
+    window.mc.update(s);
+  }, snap);
+
+  // done-chat stays off the shelf and renders as Needs you (st-needs, pulse, needs-fill, Answer)
+  const chatHex = await page.$eval("#main .cell[data-name='done-chat'] .hx", hx => ({
+    cls: [...hx.classList],
+    glyph: hx.querySelector(".hin svg.hg")?.getAttribute("data-icon"),
+    sub: hx.querySelector(".hin span")?.textContent,
+    pulse: !!hx.querySelector(".pulse"),
+  }));
+  assert.ok(chatHex.cls.includes("st-needs"), `done+chatOn gets st-needs, got ${chatHex.cls}`);
+  assert.equal(chatHex.glyph, "needs-fill");
+  assert.equal(chatHex.sub, "Answer");
+  assert.equal(chatHex.pulse, true);
+  assert.equal(await page.locator("#main .shelf .chip:has-text('done-chat')").count(), 0);
+  assert.deepEqual(await page.$$eval(".whead .lg", es => es.map(e => e.textContent)), ["Needs you2", "Working2", "Queued1"]);
+
+  // MR stack A (queued vs done+working): done+working leads with st-working, spinning ring, abadge, Merged sub-label
+  const hubs = await page.$$eval("#main .fan .hub", es => es.map(hub => {
+    const hx = hub.querySelector(".hx");
+    return {
+      dock: hub.dataset.dock,
+      cls: [...hx.classList],
+      glyph: hx.querySelector(".hin svg.hg")?.getAttribute("data-icon"),
+      sub: hx.querySelector(".hin span")?.textContent,
+      abadge: !!hx.querySelector(".abadge"),
+    };
+  }));
+  const hubA = hubs.find(h => h.dock.includes("#810"));
+  const hubB = hubs.find(h => h.dock.includes("#811"));
+  assert.ok(hubA && hubA.cls.includes("st-working") && hubA.glyph === "working" && hubA.abadge && hubA.sub === "Merged", `MR A hub wrong: ${JSON.stringify(hubA)}`);
+  assert.ok(hubB && hubB.cls.includes("st-needs") && hubB.glyph === "needs-fill" && hubB.sub === "Answer", `MR B hub wrong: ${JSON.stringify(hubB)}`);
+
+  // Parked done+working hex starts blue (st-working), then updates to st-done when agent finishes (parkSig invalidates)
+  assert.equal(await page.locator("#park .dslot[data-name='parked-done'] .hx.dockhx.st-working").count(), 1, "parked done+working renders st-working");
+  const next = structuredClone(snap);
+  next.ts = 26;
+  next.pucks[5].agent.state = "done";
+  next.pucks[5].sig = "parked-done-idle";
+  await page.evaluate(s => {
+    delete ui.ask["done-chat"];  // chat ended -> done-chat returns to Done shelf
+    window.mc.update(s);
+  }, next);
+  assert.equal(await page.locator("#park .dslot[data-name='parked-done'] .hx.dockhx.st-done").count(), 1, "parked hex updates to st-done when agent stops");
+  assert.equal(await page.locator("#main .fieldwrap .cell[data-name='done-chat']").count(), 0, "done-chat leaves board once chat ends");
+  assert.equal(await page.locator("#main .shelf .chip:has-text('done-chat')").count(), 1, "done-chat returns to Done shelf once chat ends");
 });
 
 test("done/quiet working hexes render cleanly across desktop and narrow layouts in light and dark themes", async page => {
@@ -7946,7 +8024,6 @@ test("done/quiet working hexes render cleanly across desktop and narrow layouts 
   // Desktop light and dark: working fill/stroke matches st-working and every label meets 4.5:1 contrast
   await page.evaluate(s => { ui.view = "overview"; ui.agentsFolded = false; window.mc.update(s) }, {ts: 30, scanned: 30, pucks});
   for (const look of ["light", "dark"]) {
-    if (look !== "light") await resizeTo(page, 1300, 900);
     await page.emulateMedia({colorScheme: look});
     const res = await page.evaluate(look => {
       document.documentElement.dataset.appearance = look;
@@ -7975,17 +8052,20 @@ test("done/quiet working hexes render cleanly across desktop and narrow layouts 
     }
     assert.equal(res["done-nomr-work"].sub, "Done", `${look}: no-MR done+working hex reads Done`);
     assert.equal(res["done-idle"], undefined, `${look}: idle done stays off desktop board`);
+  }
 
-    // Narrow (< 560px) falls back to list via real resize: done+working rows remain visible while idle done stays folded behind Show
-    await resizeTo(page, 480, 900);
+  // Narrow (< 560px) falls back to list via real resize: done+working rows remain visible while idle done stays folded behind Show
+  await resizeTo(page, 480, 900);
+  for (const look of ["light", "dark"]) {
+    await page.emulateMedia({colorScheme: look});
+    await page.evaluate(look => { document.documentElement.dataset.appearance = look; render() }, look);
     assert.equal(await page.locator("#main .lrow[data-name='done-mr-work']").count(), 1, `${look} narrow: done+working row visible`);
     assert.equal(await page.locator("#main .lrow[data-name='done-nomr-work']").count(), 1, `${look} narrow: no-MR done+working row visible`);
     assert.equal(await page.locator("#main .lrow[data-name='done-idle']").count(), 0, `${look} narrow: idle done row stays folded`);
     assert.equal(await page.locator("#main .lsec .lmore:has-text('Show')").count(), 1, `${look} narrow: Show button offered for folded idle done`);
-    await page.click("#main .lsec .lmore");
-    assert.equal(await page.locator("#main .lrow[data-name='done-idle']").count(), 1, `${look} narrow: Show reveals idle done row`);
-    await page.click("#main .lsec .lmore");
   }
+  await page.click("#main .lsec .lmore");
+  assert.equal(await page.locator("#main .lrow[data-name='done-idle']").count(), 1, "narrow: Show reveals idle done row");
 });
 
 (async () => {
