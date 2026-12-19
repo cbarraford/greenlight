@@ -398,10 +398,11 @@ def read(after=0, *, include_flow=False):
     """Every event, backend and (when it's on this machine) app, oldest first."""
     out = []
     fast_filter = after > 0 and not include_flow
+    mtime_filter = fast_filter and after <= time.time() + 60
     for base in (path(), app_path()):
         for f in [Path(f"{base}.{i}") for i in range(KEEP, 0, -1)] + [base]:
             with contextlib.suppress(OSError):
-                if fast_filter and f.stat().st_mtime < after - 60:
+                if mtime_filter and f != base and f.stat().st_mtime < after - 60:
                     continue
                 for line in f.read_text(errors="replace").splitlines():
                     if fast_filter:
