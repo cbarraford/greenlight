@@ -190,9 +190,7 @@ extension App {
     /// along with `k` (or the Center's window for a secondary popped-out chat). `nil` for non-Center windows.
     func centerContext(for k: NSWindow?) -> (center: CenterWindowController, window: NSWindow)? {
         guard let k else { return nil }
-        if (primaryCenter.windowLoaded && primaryCenter.loadedWindow === k)
-            || k === primaryCenter.chat.window
-            || viewWindows.values.contains(k) {
+        if primaryCenter.matches(window: k) || viewWindows.values.contains(k) {
             return (primaryCenter, k)
         }
         return centerL1(k).map { ($0, $0.window) }

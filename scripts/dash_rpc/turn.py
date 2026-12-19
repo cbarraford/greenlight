@@ -4,12 +4,9 @@ from __future__ import annotations
 
 import contextlib
 import json
-import re
 from typing import Any
 
-from dash_rpc.source import DashDataSource, resolve
-
-_TURN_SESSION_RE = re.compile(r"mc-[\w-]{1,64}")
+from dash_rpc.source import SESSION_RE, DashDataSource, resolve
 
 
 def turn(session: str, *, source: DashDataSource | None = None) -> dict[str, Any]:
@@ -56,7 +53,7 @@ def turn(session: str, *, source: DashDataSource | None = None) -> dict[str, Any
 
 def fast_cli_turn(argv: list[str], *, source: DashDataSource | None = None) -> bool:
     """Fast-path ``dash.py turn <mc-session>`` before importing heavy modules."""
-    if len(argv) != 2 or argv[0] != "turn" or not _TURN_SESSION_RE.fullmatch(argv[1]):
+    if len(argv) != 2 or argv[0] != "turn" or not SESSION_RE.fullmatch(argv[1]):
         return False
     import diag  # noqa: PLC0415
 

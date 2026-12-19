@@ -97,7 +97,10 @@ def sync_dash_attr(name: str, value: Any) -> None:
     """Mirror a mutable state attribute onto ``dash.__dict__`` when ``dash`` is loaded."""
     dash_mod = sys.modules.get("dash")
     if dash_mod is not None:
-        dash_mod.__dict__[name] = value
+        if value is None:
+            dash_mod.__dict__.pop(name, None)
+        else:
+            dash_mod.__dict__[name] = value
 
 
 def safe(name: str) -> str:
