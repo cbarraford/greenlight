@@ -120,12 +120,10 @@ def tmux_bin():
 
 
 def _tmux_env():
-    """Child env for tmux without GREENLIGHT_RUN, so spawned agents don't inherit the caller's diag run id."""
-    if "GREENLIGHT_RUN" not in os.environ:
-        return None
-    env = dict(os.environ)
-    env.pop("GREENLIGHT_RUN", None)
-    return env
+    """Child env for tmux without the caller's own run (tmux_server.RUN_ENV): a server it starts gives its env to every pane."""
+    import tmux_server
+
+    return tmux_server.clean_env()
 
 
 def tmux(*args):

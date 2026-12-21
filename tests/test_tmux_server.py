@@ -15,12 +15,14 @@ import pytest
 import tmux_server as ts
 
 REAL_HOLDERS = ts.holders
+REAL_SCRUB = ts.scrub
 
 
 @pytest.fixture(autouse=True)
 def _no_real_holders(monkeypatch):
     """The faked tests name the real socket: never let a live server on this machine (or its lsof) decide them."""
     monkeypatch.setattr(ts, "holders", lambda socket: [])
+    monkeypatch.setattr(ts, "scrub", lambda tmux, socket: None)
 
 
 def test_wanted_only_the_real_socket_on_the_mac_outside_tests(monkeypatch):
@@ -296,3 +298,66 @@ def test_a_server_a_launch_starts_gets_the_raised_open_file_limit(tmp_path):
         assert out.read_text().strip() == str(want)
     finally:
         subprocess.run([tmux, "-L", sock, "kill-server"], capture_output=True, timeout=10)
+
+
+LEAK = {"CLAUDECODE": "1", "CLAUDE_CODE_ENTRYPOINT": "sdk-cli", "CLAUDE_CODE_CHILD_SESSION": "1", "CODEX_THREAD_ID": "t",
+        "AI_AGENT": "claude-code", "GREENLIGHT_REQUEST": "nobody is watching; don't ask", "GREENLIGHT_RUN": "r1", "GIT_EDITOR": "true"}
+USERS = {"CLAUDE_CONFIG_DIR": "/srv/claude", "CLAUDE_CODE_USE_BEDROCK": "1", "CODEX_HOME": "/srv/codex", "GREENLIGHT_HOME": "/srv/gl"}
+
+
+def _globals(tmux, sock):
+    out = subprocess.run([tmux, "-L", sock, "show-environment", "-g"], capture_output=True, text=True, timeout=10, check=True).stdout
+    return dict(ln.split("=", 1) for ln in out.splitlines() if "=" in ln)
+
+
+def test_clean_env_drops_a_runs_variables_and_keeps_the_users():
+    base = {**LEAK, **USERS, "PATH": "/usr/bin"}
+    assert ts.clean_env(base) == {**USERS, "PATH": "/usr/bin"}
+    assert base["CLAUDECODE"] == "1"  # a copy
+    assert ts.clean_env({"GIT_EDITOR": "vim"}) == {"GIT_EDITOR": "vim"}
+
+
+@pytest.mark.parametrize("how", ["ade_basement", "term_bridge"])
+def test_a_server_started_inside_a_headless_agent_gives_panes_none_of_it(how, tmp_path):
+    """2026-12-21: an automation's `claude -p` started the server, so every Claude opened in it hid /design as if headless."""
+    tmux = shutil.which("tmux")
+    if not tmux:
+        pytest.skip("needs tmux")
+    sock = f"gl-leak-{how}-{os.getpid()}"
+    code = {"ade_basement": "import ade_basement; ade_basement.tmux('new-session', '-d', '-s', 'a')",
+            "term_bridge": "import subprocess, sys, term_bridge; subprocess.run([sys.argv[1], '-L', sys.argv[2], '-f', '/dev/null', "
+                           "'new-session', '-d', '-s', 'a'], env=term_bridge.build_env(), check=True)"}[how]
+    env = {**os.environ, **USERS, **LEAK, "GREENLIGHT_TMUX_SOCKET": sock, "GREENLIGHT_HOME": str(tmp_path),
+           "PYTHONPATH": os.path.dirname(ts.__file__)}
+    try:
+        subprocess.run([ts.sys.executable, "-c", code, tmux, sock], env=env, check=True, timeout=30, capture_output=True)
+        got = _globals(tmux, sock)
+        assert not set(LEAK) & set(got)
+        assert got["CLAUDE_CONFIG_DIR"] == "/srv/claude" and got["CLAUDE_CODE_USE_BEDROCK"] == "1"
+    finally:
+        subprocess.run([tmux, "-L", sock, "kill-server"], capture_output=True, timeout=10)
+
+
+def test_ensure_scrubs_a_live_server_that_already_leaks(scratch_server, monkeypatch):
+    tmux, sock, pid, _path = scratch_server
+    for k, v in {**LEAK, **USERS}.items():
+        subprocess.run([tmux, "-L", sock, "set-environment", "-g", k, v], check=True, timeout=10)
+    leaked = len(ts.run_vars(_globals(tmux, sock)))  # LEAK, and what this test run itself runs under
+    events = []
+    monkeypatch.setattr(ts, "scrub", REAL_SCRUB)
+    monkeypatch.setattr(ts.diag, "event", lambda kind, **kw: events.append((kind, kw)))
+    assert ts.ensure(sock, tmux) is False
+    got = _globals(tmux, sock)
+    assert not set(LEAK) & set(got) and USERS.items() <= got.items()
+    assert ts.server_pid(tmux, sock) == pid  # the same server, its sessions untouched
+    assert events == [("tmux_server", {"did": "scrub", "n": leaked})]
+    ts.ensure(sock, tmux)
+    assert len(events) == 1  # nothing left: no write, no event
+
+
+def test_scrub_never_fails_a_launch(monkeypatch):
+    def boom(*a, **k):
+        raise subprocess.TimeoutExpired("tmux", 5)
+
+    monkeypatch.setattr(ts, "_run", boom)
+    REAL_SCRUB("/bin/tmux", "gl-none")

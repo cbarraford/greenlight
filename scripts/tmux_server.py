@@ -32,6 +32,31 @@ ENV_KEYS = ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "SHELL", "GREENLIGHT_HOME")  #
 NOFILE = 8192  # open files: about 2 per session (a pty, a socket); launchd's default 256 ran out at ~110 sessions on 2026-12-07
 
 
+# What describes one agent or one Greenlight run, never the user's shell. A tmux server keeps the environment it was started with
+# and gives it to every pane: one started from a headless `claude -p` had each later Claude think it was headless too (no
+# /design, no artifacts) until 2026-12-21. Exact names: CLAUDE_CONFIG_DIR, CLAUDE_CODE_USE_BEDROCK and the like are the user's.
+RUN_ENV = frozenset({
+    "AI_AGENT", "CLAUDE_CODE_CHILD_NOTES_DIR", "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_EXECPATH",
+    "CLAUDE_CODE_MESSAGING_SOCKET", "CLAUDE_CODE_MESSAGING_TOKEN", "CLAUDE_CODE_PERSONS_COREDUMP_FILTER",
+    "CLAUDE_CODE_SESSION_ATTENDED", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS", "CLAUDE_EFFORT",
+    "CLAUDE_PID", "GREENLIGHT_REQUEST", "GREENLIGHT_REQUEST_FILE", "GREENLIGHT_RUN",
+    *(var for var, _ in diag.HARNESS_ENV)})
+
+
+def run_vars(env):
+    """The names in env that belong to one run. GIT_EDITOR only as the `true` Claude sets for its tools: in a pane it makes
+    a plain `git commit` abort; any other value is the user's editor."""
+    return sorted(k for k, v in env.items() if k in RUN_ENV or (k == "GIT_EDITOR" and v == "true"))
+
+
+def clean_env(base=None):
+    """A copy of base (os.environ) for a tmux client, which may start the server: without any run's own variables."""
+    env = dict(os.environ if base is None else base)
+    for var in run_vars(env):
+        del env[var]
+    return env
+
+
 def _run(*argv, timeout=10):
     return subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
 
@@ -46,6 +71,17 @@ def server_pid(tmux, socket):
         return int(p.stdout.strip()) if p.returncode == 0 and p.stdout.strip().isdigit() else None
     except (OSError, subprocess.TimeoutExpired):
         return None
+
+
+def scrub(tmux, socket):
+    """Remove a run's variables from a live server's global environment, for one started before clean_env (or by hand). Only
+    new panes change; what runs keeps its own. Best effort: a launch never fails on it."""
+    with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+        out = _run(tmux, "-L", socket, "show-environment", "-g", timeout=ANSWER_SECS).stdout
+        names = run_vars(dict(ln.split("=", 1) for ln in out.splitlines() if "=" in ln))
+        argv = [a for var in names for a in (";", "set-environment", "-g", "-u", var)][1:]
+        if argv and _run(tmux, "-L", socket, *argv, timeout=ANSWER_SECS).returncode == 0:
+            diag.event("tmux_server", did="scrub", n=len(names))
 
 
 def wanted(socket):
@@ -119,12 +155,16 @@ def holders(socket):
 
 def ensure(socket=None, tmux=None, env=None):
     """Start the server from launchd when none is running. -> True when this call started it. Never replaces a live
-    server, and on any failure leaves things as they were: the caller's own `start-server` then starts one as before.
+    server (it only scrubs its environment), and on any failure leaves things as they were: the caller's own `start-server`
+    then starts one as before.
     Raises Deaf when a server holds the socket but doesn't answer: the caller must then start nothing on it."""
     socket = socket or os.environ.get("GREENLIGHT_TMUX_SOCKET") or SOCKET
     tmux = tmux or shutil.which("tmux")
     raise_nofile()
-    if not tmux or server_pid(tmux, socket):
+    if not tmux:
+        return False
+    if server_pid(tmux, socket):
+        scrub(tmux, socket)
         return False
     if shutil.which(tmux) and (pids := holders(socket)):  # slow path only: an answering server never pays for lsof
         time.sleep(1)  # one another client is starting binds the path a moment before it answers: not deaf
