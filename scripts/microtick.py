@@ -590,16 +590,19 @@ def _reconcile_active_pings(rows: dict[str, dict[str, Any]], busy: list[str], pr
         import decisions  # noqa: PLC0415
         import greenlight  # noqa: PLC0415
         import ping_validity  # noqa: PLC0415
-        open_recs = [r for r in decisions.load() if decisions.is_open(r)]
+        open_recs = [r for r in decisions.load() if decisions.is_open(r) and r.get("via") == "ping"]
         if not open_recs:
             return
         open_pings = greenlight.pinged()
-        busy_set, prev_set = set(busy), set(prev_busy)
-        targets = {p for p in busy_set - prev_set if p in rows}
+        newly_busy = set(busy) - set(prev_busy)
+        targets = {p for p in newly_busy if p in rows}
         targets |= {p for p, r in rows.items() if (r.get("next") or {}).get("owner") == "me"}
         for p in sorted(targets):
-            ping_validity.reconcile_workspace_fast(p, working=(p in busy_set), open_recs=open_recs, open_pings=open_pings)
-    except Exception:  # noqa: BLE001 - fast reconciliation never stops microtick polling
+            ping_validity.reconcile_workspace_fast(
+                p, working=(p in newly_busy), open_recs=open_recs, open_pings=open_pings,
+            )
+    except Exception as e:  # noqa: BLE001 - fast reconciliation never stops microtick polling
+        diag.event("microtick", op="reconcile_pings", err=type(e).__name__)
         return
 
 

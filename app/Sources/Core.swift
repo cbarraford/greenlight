@@ -541,12 +541,19 @@ final class Core: ObservableObject {
             questionsRev &+= 1
             questionCache = nil
             saveQuestions()
+            if !reopenFailures.isEmpty {  // a question that is open again, or gone, has nothing left to explain
+                let resolved = Set(questions.filter { $0.answer?.hasPrefix("(resolved:") == true }.map(\.id))
+                let kept = reopenFailures.filter { resolved.contains($0.key) }
+                if kept.count != reopenFailures.count { reopenFailures = kept }
+            }
         }
     }
     @Published var inboxOpen = false {
         didSet {
-            if !inboxOpen { inboxConfirm = false; inboxShowAll = false; inboxShowAutoCleared = false }
-            else if !oldValue, let q = inboxFocus { recordPingOpen(q, via: "inbox") }
+            if !inboxOpen {
+                inboxConfirm = false; inboxShowAll = false; inboxShowAutoCleared = false
+                if oldValue { reopenFailures = [:] }  // not on every `= false`: one that failed after the close hasn't been seen
+            } else if !oldValue, let q = inboxFocus { recordPingOpen(q, via: "inbox") }
         }
     }
     @Published var inboxShowAll = false  // when true, the main Inbox temporarily reveals waiting questions from other projects (#664)
@@ -1130,12 +1137,12 @@ final class Core: ObservableObject {
             questions[i].answer = text
             questions[i].awayHeldAt = nil
         }
-        let heldForRollback = heldBanners.first { $0.questionID == q.id }
-        retractBanners([bannerKey(for: q)])
+        let savedHeld = heldBanners.first { $0.questionID == q.id }
+        retractBanners(bannerIDs(for: q))
         if replyingTo == q.id { replyingTo = nil; replyText = "" }
         if q.answer == nil && (doSend || text != "(dismissed)") {  // a ✕ never sends, so never comes back
             answerSeq += 1
-            answersSending[q.id] = (heldForRollback, nil, answerSeq)
+            answersSending[q.id] = (savedHeld, nil, answerSeq)
             if answersSending.count > 20,  // a lost turn's or a queued one Clear kept: the oldest goes, never this one
                let oldest = answersSending.filter({ $0.key != q.id }).min(by: { $0.value.at < $1.value.at })?.key {
                 answersSending.removeValue(forKey: oldest)  // its saved mark stays: unconfirmed, a relaunch reconciles it if this run never hears back
@@ -1203,7 +1210,10 @@ final class Core: ObservableObject {
             questions[i].answer = nil
             if questions[i].awayHeldAt == nil { questions[i].awayHeldAt = q.awayHeldAt }
         }
-        if let b = held?.banner, q.awayHeldAt != nil, !heldBanners.contains(where: { $0.questionID == q.id }) { heldBanners.append(b) }  // its own banner, not a rebuild
+        if let b = held?.banner, q.awayHeldAt != nil, !heldBanners.contains(where: { $0.questionID == q.id }) {
+            heldBanners.append(b)  // its own banner, not a rebuild
+            trackBannerID(b.id, questionID: b.questionID, freeform: b.freeform, openChat: b.openChat, pane: b.pane)
+        }
         onAnswer(q, text, state, why)
     }
     private func dismissal(_ q: Question, _ reason: String = "dismissed", ordinal: Bool = false) -> [String: Any] {
@@ -1215,7 +1225,7 @@ final class Core: ObservableObject {
     /// The inbox's Clear all: dismisses every waiting question currently shown in the inbox without sending (never silently clearing hidden other-project questions).
     func clearInbox() {
         let w = inboxWaiting, ids = Set(w.map(\.id))
-        retractBanners(w.map { bannerKey(for: $0) })
+        retractBanners(w.flatMap { bannerIDs(for: $0) })
         questions = questions.map { var q = $0; if ids.contains(q.id) { q.answer = "(dismissed)"; q.awayHeldAt = nil }; return q }  // one write, not one per question
         replyingTo = nil; replyText = ""; inboxConfirm = false; inboxPick = nil
         if !selftest { dismissOn(w, "cleared") }
@@ -1261,41 +1271,71 @@ final class Core: ObservableObject {
     /// Takes back an answer greenlight gave for you (autonomy.py undo): the question comes back to the inbox as a new ping.
     func undoAuto(_ q: Question) { if let aid = q.auto { undoAudit(aid, on: askedOn(q)) } }
 
-    private var reopeningIDs: Set<UUID> = []
+    @Published private(set) var reopeningIDs = Set<UUID>()
+    /// Why the last Reopen of an auto-cleared question failed, shown under its row until a retry or the inbox closes
+    /// (one that fails after the inbox closed is there once AUTO-CLEARED is expanded again).
+    @Published private(set) var reopenFailures: [UUID: ReopenFailure] = [:]
+    /// How long a Reopen waits for its host: ssh's keepalives succeed while the host's script is stuck, so nothing else ends it.
+    static var reopenDeadline: TimeInterval = 20
 
-    /// Re-opens a question that was auto-cleared (`(resolved: ...)`), syncing with the host's decisions.jsonl
-    /// before clearing local state so an immediate answer cannot race with `decisions.py reopen`.
+    /// Re-opens a question that was auto-cleared (`(resolved: ...)`), waiting for host confirmation before restoring it to the inbox.
     func reopenResolved(_ q: Question) {
         guard let i = questions.firstIndex(where: { $0.id == q.id }),
-              let prevAnswer = questions[i].answer, prevAnswer.hasPrefix("(resolved:") else { return }
-        guard reopeningIDs.insert(q.id).inserted else { return }
-        let h = hostNorm(askedOn(q))
+              let oldAnswer = questions[i].answer,
+              oldAnswer.hasPrefix("(resolved:") else { return }
+        let target = questions[i]
+        func applyLocalReopen(on core: Core) {
+            guard let idx = core.questions.firstIndex(where: { $0.id == target.id && $0.answer == oldAnswer }) else { return }
+            var reopened = core.questions[idx]
+            reopened.answer = nil
+            reopened.deferredToRound = true
+            reopened.bannerReason = nil
+            reopened.bannerShortReason = nil
+            core.questions[idx] = reopened
+            core.inboxPick = reopened.id
+        }
+        guard !selftest || sshOverride != nil else { applyLocalReopen(on: self); return }
+        guard reopeningIDs.insert(target.id).inserted else { return }
+        reopenFailures[target.id] = nil
+        let h = hostNorm(askedOn(target))
         let payload: [String: Any] = [
-            "text": q.text,
-            "key": q.key as Any? ?? NSNull(),
-            "ping": q.ping,
-            "decision_id": (q.record ?? q.decisionID) as Any? ?? NSNull(),
+            "record": target.record as Any? ?? NSNull(),
+            "decision_id": (target.record ?? target.decisionID) as Any? ?? NSNull(),
+            "key": target.key as Any? ?? NSNull(),
+            "text": target.text,
+            "ping": target.ping,
         ]
         guard let data = try? JSONSerialization.data(withJSONObject: payload) else {
-            reopeningIDs.remove(q.id)
+            reopeningIDs.remove(target.id)
+            reopenFailures[target.id] = ReopenFailure(why: nil, exit: 0, host: h)
             return
         }
-        var out = ""
-        _ = ssh("\(pyCmd(on: h))/decisions.py reopen", on: h, stdin: String(decoding: data, as: UTF8.self), onLine: { out += $0 }, onExit: { [weak self] rc in
-            guard let self else { return }
-            self.reopeningIDs.remove(q.id)
-            let r = out.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
-            if rc == 0, r?["ok"] as? Bool == true {
-                if let j = self.questions.firstIndex(where: { $0.id == q.id && $0.answer == prevAnswer }) {
-                    self.questions[j].answer = nil
-                    self.questions[j].deferredToRound = true
-                    self.inboxPick = self.questions[j].id
-                }
-            } else {
-                let why = (r?["why"] as? String) ?? "exit \(rc)"
-                self.log(.chief, self.name, .status, "reopen failed: \(why)")
+        var out = "", settled = false
+        func fail(_ failure: ReopenFailure, on core: Core) {
+            guard core.questions.contains(where: { $0.id == target.id && $0.answer == oldAnswer }) else { return }
+            core.reopenFailures[target.id] = failure  // in the row itself: the activity log is off unless Verbose is on
+            core.log(.chief, core.name, .status, "Couldn't reopen auto-cleared question: \(failure.detail)")
+        }
+        let proc = ssh("\(pyCmd(on: h))/decisions.py reopen", on: h, stdin: String(decoding: data, as: UTF8.self), onLine: { out += $0 }, onExit: { [weak self] rc in
+            guard let self, !settled else { return }
+            settled = true
+            self.reopeningIDs.remove(target.id)
+            let r = out.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
+            if rc == 0 && (r["ok"] as? Bool) == true {
+                applyLocalReopen(on: self)
+                return
             }
+            fail(ReopenFailure(why: r["why"] as? String, exit: rc, host: h), on: self)
         })
+        guard !settled else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + Core.reopenDeadline) { [weak self] in
+            guard !settled else { return }
+            settled = true  // a late exit is ignored; if the host did reopen it, the retry says so (already_open)
+            if proc.isRunning { proc.terminate() }  // a Process that never launched throws on terminate()
+            guard let self else { return }
+            self.reopeningIDs.remove(target.id)
+            fail(ReopenFailure(why: ReopenFailure.timedOut, exit: 0, host: h), on: self)
+        }
     }
 
     /// autonomy.py's anti-slop gate for a question nobody asked for (the idle check-in, the watch): may it interrupt now?
@@ -1703,6 +1743,7 @@ final class Core: ObservableObject {
         picks += 1; light([], false)  // nor lit anything
         if voice.on { voice.wait("Listening", note); if !keepQueue { voice.dropPending() }; voice.turnsGone() }
         questions.removeAll { !$0.ping && $0.answer == nil }  // their conversation is gone
+        retractChatBanners()
         heldBanners.removeAll { $0.freeform }  // its turns' held banners too: a reply would reach the new conversation
         let chats = Set(questions.filter { !$0.ping }.map(\.id))  // an answer to its question still queued: a failure leaves it closed, unheld
         answersSending = Dictionary(uniqueKeysWithValues: answersSending.map { id, a in
@@ -2293,21 +2334,50 @@ final class Core: ObservableObject {
     private var paneBannerIDs = [String: Set<String>]()
     private var chatBannerIDs = Set<String>()
     private var roundBannerIDs = Set<String>()
+    private var questionBannerIDs = [UUID: Set<String>]()
     var retractedBannerIDs = [String]()  // --uitest / --unittest inspection of retracted Notification Center banners
 
-    /// Retracts delivered and pending macOS Notification Center banners and clears local tracking state.
-    func retractBanners(_ ids: [String]) {
-        let idSet = Set(ids.filter { !$0.isEmpty })
-        guard !idSet.isEmpty else { return }
-        let unique = Array(idSet)
+    private func trackBannerID(_ bid: String, questionID: UUID?, freeform: Bool, openChat: Bool, pane: [String: Any]?) {
+        if let questionID { questionBannerIDs[questionID, default: []].insert(bid) }
+        if freeform || openChat || bid.hasPrefix("brief:") { chatBannerIDs.insert(bid) }
+        if bid.hasPrefix("round:") { roundBannerIDs.insert(bid) }
+        if let pane {
+            if let wid = pane["wid"] as? Int, let p = pane["pane"] as? Int {
+                paneBannerIDs["pane:\(wid):\(p)", default: []].insert(bid)
+            }
+            if let pws = pane["ws"] as? String, !pws.isEmpty {
+                paneBannerIDs["ws:\(pws)", default: []].insert(bid)
+            }
+        }
+    }
+
+    private func untrackBannerIDs(_ idSet: Set<String>) {
         activeBannerIDs.subtract(idSet)
         chatBannerIDs.subtract(idSet)
         roundBannerIDs.subtract(idSet)
-        heldBanners.removeAll { idSet.contains($0.id) }
         for k in Array(paneBannerIDs.keys) {
             paneBannerIDs[k]?.subtract(idSet)
             if paneBannerIDs[k]?.isEmpty == true { paneBannerIDs.removeValue(forKey: k) }
         }
+        for qid in Array(questionBannerIDs.keys) {
+            questionBannerIDs[qid]?.subtract(idSet)
+            if questionBannerIDs[qid]?.isEmpty == true { questionBannerIDs.removeValue(forKey: qid) }
+        }
+    }
+
+    private func bannerIDs(for q: Question) -> [String] {
+        var ids = [bannerKey(for: q)]
+        if let extra = questionBannerIDs[q.id] { ids.append(contentsOf: extra) }
+        return ids
+    }
+
+    /// Retracts delivered and pending macOS Notification Center banners and clears local tracking state.
+    func retractBanners(_ ids: [String]) {
+        let unique = Array(Set(ids.filter { !$0.isEmpty }))
+        guard !unique.isEmpty else { return }
+        let idSet = Set(unique)
+        untrackBannerIDs(idSet)
+        heldBanners.removeAll { idSet.contains($0.id) }
         if uitest || unittest { retractedBannerIDs.append(contentsOf: unique) }
         guard !selftest && !uitest && !unittest else { return }
         let un = UNUserNotificationCenter.current()
@@ -2363,7 +2433,7 @@ final class Core: ObservableObject {
     }
 
     func recordPingOpen(info: [AnyHashable: Any], via: String = "banner", now: Date = Date()) {
-        if let bid = info["bannerID"] as? String { activeBannerIDs.remove(bid) }
+        if let bid = info["bannerID"] as? String { untrackBannerIDs([bid]) }
         guard Self.pingOpenViaTokens.contains(via) else { return }
         if let qidStr = info["questionID"] as? String, let qid = UUID(uuidString: qidStr),
            let q = questions.first(where: { $0.id == qid }) {
@@ -3053,10 +3123,20 @@ final class Core: ObservableObject {
         let isAlways = alwaysInterruptSet.contains(pk) || (qIdx.map { questions[$0].budgetExempt == true } == true)
         let overBudget = budget && !isAlways && bannerBudget >= 0 && bannerBudgetUsed(on: budgetNow, calendar: budgetCal) >= bannerBudget
         if let why = asked ?? bannerSuppression(pk, delivery: policy, away: !bypassAway, workspaces: ws, pingHost: pingHost) {
-            if asked == nil && why == "away" {  // held for the morning (flushAwayHeld), as it would have been posted
+            let reholding = asked == nil && why == "away"
+            if let id {
+                let isHeld = heldBanners.contains(where: { $0.id == id })
+                if activeBannerIDs.contains(id) || (!reholding && isHeld) {
+                    retractBanners([id])
+                } else if reholding && isHeld {
+                    untrackBannerIDs([id])
+                }
+            }
+            if reholding {  // held for the morning (flushAwayHeld), as it would have been posted
                 holdForAway(HeldBanner(questionID: questionID, heldAt: awayClock(), title: title, body: body, subtitle: subtitle, reply: reply, id: bid,
                                        freeform: freeform, pane: pane, pingKind: pk, ts: ts, budget: budget, roundMeta: roundMeta,
                                        workspaces: ws?.isEmpty == false ? ws : nil, pingHost: pingHost, openChat: openChat))
+                trackBannerID(bid, questionID: questionID, freeform: freeform, openChat: openChat, pane: pane)
             } else if asked == nil && (why == "quiet" || why == "project") {
                 // Quiet and Project suppress the macOS banner without changing whether the item belongs to a round:
                 // defer when away hours or an exhausted budget would also hold it; otherwise keep its break reason
@@ -3097,16 +3177,7 @@ final class Core: ObservableObject {
         updateQuestionBanner(at: qIdx, deferred: nil, breakWhy: breakWhy)
         let effectiveSubtitle = subtitle ?? breakWhy?.banner
         if let id { activeBannerIDs.insert(id) }
-        if freeform || openChat || bid.hasPrefix("brief:") { chatBannerIDs.insert(bid) }
-        if bid.hasPrefix("round:") { roundBannerIDs.insert(bid) }
-        if let pane {
-            if let wid = pane["wid"] as? Int, let p = pane["pane"] as? Int {
-                paneBannerIDs["pane:\(wid):\(p)", default: []].insert(bid)
-            }
-            if let pws = pane["ws"] as? String, !pws.isEmpty {
-                paneBannerIDs["ws:\(pws)", default: []].insert(bid)
-            }
-        }
+        trackBannerID(bid, questionID: questionID, freeform: freeform, openChat: openChat, pane: pane)
         var info: [String: Any] = ["text": body, "bannerID": bid, "openID": UUID().uuidString, "pingKind": pk, "pingTs": ts.timeIntervalSince1970]
         if let effectiveSubtitle { info["subtitle"] = effectiveSubtitle }
         if let r = breakWhy?.banner { info["bannerReason"] = r }
@@ -3122,7 +3193,7 @@ final class Core: ObservableObject {
         if session > 0 { info["session"] = session }
         if uitest || unittest { lastBanner = info }  // the banner it would post: uitest clicks it through App.bannerClicked; unittest inspects it
         logNotify(pingKind: pk, shown: true, why: didReplace ? "replaced" : "shown", reply: canReply)
-        if selftest || uitest { return }  // fake pings / --uitest / --unittest shouldn't pop banners on the real Mac
+        if selftest || uitest || unittest { return }  // fake pings / --uitest / --unittest shouldn't pop banners on the real Mac
         let c = UNMutableNotificationContent()
         c.title = title
         if let effectiveSubtitle { c.subtitle = effectiveSubtitle }

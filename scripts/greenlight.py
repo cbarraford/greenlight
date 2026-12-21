@@ -3539,13 +3539,13 @@ def delivery_policy(kind, cfg=None):
     return _mod("autonomy").delivery_policy(kind, cfg=cfg, state=STATE)
 
 
-def _dedupe_ping(text, key, display_ws, decision_ws, kind, decisions_mod, delivery_meta, trail, *, mute_dismissed=True, deadline=None):
+def _dedupe_ping(text, key, display_ws, decision_ws, kind, decisions_mod, delivery_meta, trail, *, mute_dismissed=True, deadline=None, valid_while=None):
     """Dedupe pings by situation fingerprint (kind, worktree, step, normalised options). trail: the ping's diag fields, logged
     once here with outcome="deduped" in place of the delivered event (#654).
     Returns (deduped_result, match_info). When deduped_result is not None, no new record or banner is sent."""
     try:
         match = decisions_mod.match_ping(text, key=key, ws=decision_ws, kind=kind, window=FLAP,
-                                         mute_dismissed=mute_dismissed, deadline=deadline)
+                                         mute_dismissed=mute_dismissed, deadline=deadline, valid_while=valid_while)
     except OSError:
         return None, None
     if not match["deduped"]:
@@ -3830,23 +3830,29 @@ def _schedule_deadline_wake(decision_ws, deadline):
 def _ping_dedupe_and_send(ev, q, prop, auto_failed, dedupe, text, key, display_ws, decision_ws, kind, ask,
                           decisions_mod, delivery_meta, trail, publication=None, extra=None, deadline=None, extra_meta=None, infer_ws=True):
     """Dedupe by situation fingerprint when allowed, then deliver the composed or plain question."""
+    auto_valid_while = None
+    key_s = str(key or "")
+    auto_ok_key = not key_s.startswith("@") or key_s.startswith(("@drift:", "@rereview:", "@watchdog:"))
+    eff_kind = delivery_meta.get("kind") or kind
+    if auto_ok_key and not (isinstance(extra_meta, dict) and extra_meta.get("valid_while")) and len(decision_ws) == 1:
+        try:
+            row = _mod("autonomy").resolve_row(decision_ws, text)
+            if pred := _mod("ping_validity").build_for_row(row, kind=eff_kind):
+                auto_valid_while = {"valid_while": pred}
+        except Exception as e:  # noqa: BLE001 - predicate capture never blocks a ping
+            diag.event("ping_validity", op="build", err=type(e).__name__)
+    eff_valid_while = (extra_meta.get("valid_while") if isinstance(extra_meta, dict) else None) or (
+        auto_valid_while["valid_while"] if auto_valid_while else None
+    )
     match = None
     if dedupe and not auto_failed and not (key or "").startswith("@undo:"):
         done, match = _dedupe_ping(text, key, display_ws, decision_ws, kind, decisions_mod, delivery_meta, trail,
-                                   mute_dismissed=dedupe != "open", deadline=deadline)
+                                   mute_dismissed=dedupe != "open", deadline=deadline, valid_while=eff_valid_while)
         if done is not None:
             if done.get("open") and match and match.get("deadline"):
                 _schedule_deadline_wake(decision_ws, match["deadline"])
             return done
     diag.event("ping", **trail)  # one trail event per ping: delivered here, or an early exit's outcome
-    auto_valid_while = None
-    key_s = str(key or "")
-    auto_ok_key = not key_s.startswith("@") or key_s.startswith(("@drift:", "@rereview:", "@watchdog:"))
-    if auto_ok_key and not (isinstance(extra_meta, dict) and extra_meta.get("valid_while")) and len(decision_ws) == 1:
-        with contextlib.suppress(Exception):
-            row = _mod("autonomy").resolve_row(decision_ws, text)
-            if pred := _mod("ping_validity").build_for_row(row, kind=kind, key=key_s):
-                auto_valid_while = {"valid_while": pred}
     meta = ((auto_valid_while or {}) | (extra_meta or {}) | (publication or {}) | (extra or {})
             | ({"repeat": match["repeat"]} if match and match["repeat"] else {})
             | ({"deadline": deadline} if deadline else {})) or None
@@ -4155,36 +4161,35 @@ def _holds_undo(row, key):
     return bool(aid) and key == f"@undo:{aid}"
 
 
-def _close_stale_with_predicates(rows, open_pings, by_key, ws_prefixes, scan_started, scanned_ids=None):
+def _close_stale_with_predicates(rows, open_pings, by_key, scan_started, scanned_ids=None):
     """Evaluate `valid_while` predicates on open keyed and keyless records, plus `@drift:`/`@rereview:`/`@watchdog:`."""
     pv = _mod("ping_validity")
     all_open = [r for r in _mod("decisions").load() if _mod("decisions").is_open(r)]
+    reopened_keys = {str(r["key"]) for r in all_open if r.get("user_reopened") and r.get("key")}
     by_rec_key = {str(r["key"]): r for r in all_open if r.get("key")}
     for key in list(open_pings):
-        if key.startswith(("@stuck:", "@trust:", "@undo:")):
+        if key in reopened_keys or key.startswith(("@stuck:", "@trust:", "@undo:")):
             continue
         rec = by_rec_key.get(key)
-        if key.startswith(ws_prefixes):
+        if key.startswith(("@drift:", "@rereview:", "@watchdog:")):
             wid = (rec or {}).get("worktree_id") or ((rec or {}).get("valid_while") or {}).get("ws_id")
             if scanned_ids is not None and wid and wid not in scanned_ids:
                 continue
             row = by_key.get(wid) if wid else None
-            why, token = pv.evaluate_prefix_row(key, rec, row, scan_started=scan_started)
+            why, token = pv.evaluate_prefix_row(key, rec, row, scan_started=scan_started, scanned_ids=scanned_ids)
             if why:
                 resolve(key, why)
-                diag.event("ping_clear", ping_kind=pv.diag_kind((rec or {}).get("kind")), via="predicate", reason=token,
+                diag.event("ping_clear", ping_kind=pv.ping_kind_token((rec or {}).get("kind")), via="predicate", reason=token,
                            ws_h=diag.h(wid) if wid else None)
                 continue
         if rec and isinstance(rec.get("valid_while"), dict):
-            ws_id = rec["valid_while"].get("ws_id") or rec.get("worktree_id")
-            if scanned_ids is not None and ws_id and ws_id not in scanned_ids:
-                continue
             why, token = pv.evaluate(rec["valid_while"], rec, by_key=by_key, scan_started=scan_started, scanned_ids=scanned_ids)
             if why:
                 resolve(key, why)
-                diag.event("ping_clear", ping_kind=pv.diag_kind(rec.get("kind")), via="predicate", reason=token,
+                ws_id = rec["valid_while"].get("ws_id") or rec.get("worktree_id")
+                diag.event("ping_clear", ping_kind=pv.ping_kind_token(rec.get("kind")), via="predicate", reason=token,
                            ws_h=diag.h(ws_id) if ws_id else None)
-    pv.reconcile_keyless(rows, scan_started=scan_started, scanned_ids=scanned_ids, open_recs=all_open, by_key=by_key)
+    pv.reconcile_keyless(rows, scan_started=scan_started, scanned_ids=scanned_ids, by_key=by_key, open_recs=all_open)
 
 
 def close_stale(rows, *, scan_started=None, scanned_ids=None):
@@ -4195,7 +4200,13 @@ def close_stale(rows, *, scan_started=None, scanned_ids=None):
     ws_prefixes = ("@stuck:", "@drift:", "@rereview:", "@watchdog:", "@trust:")
     if open_pings:
         undo_ws, stuck_ws, stuck_ids, group_ws, asked, stuck_recs = _load_stale_ping_context(open_pings, ws_prefixes)
+        reopened_keys = {
+            str(r["key"]) for r in _mod("decisions").load()
+            if _mod("decisions").is_open(r) and r.get("user_reopened") and r.get("key")
+        }
         for key in open_pings:
+            if key in reopened_keys:
+                continue
             if key.startswith("@trust:"):
                 _close_stale_trust(key, open_pings, by_key, stuck_ids, stuck_ws, scan_started, scanned_ids)
                 continue
@@ -4220,8 +4231,10 @@ def close_stale(rows, *, scan_started=None, scanned_ids=None):
                 resolve(key, "workspace removed")
             elif r["next"]["owner"] != "me":
                 resolve(key, f"now {r['next']['owner']}: {r['next']['action'][:120]}")
-    with contextlib.suppress(Exception):
-        _close_stale_with_predicates(rows, pinged(), by_key, ws_prefixes, scan_started, scanned_ids=scanned_ids)
+    try:
+        _close_stale_with_predicates(rows, pinged(), by_key, scan_started, scanned_ids=scanned_ids)
+    except Exception as e:  # noqa: BLE001 - predicate clearing never fails a scan
+        diag.event("close_stale", op="predicates", err=type(e).__name__)
 
 
 def report(res):

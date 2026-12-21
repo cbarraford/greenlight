@@ -65,7 +65,47 @@ def test_execute_precheck_failure_is_failed_not_skipped(gl_home, monkeypatch):
     assert (len(pings) == 2 and "invalid_grant" in pings[0][0]
             and pings[0][1].get("kind") == "automation-failed"
             and pings[0][1].get("key") == "@auto-fail:x"
+            and pings[0][1].get("dedupe") is False
             and pings[0][1].get("meta", {}).get("valid_while", {}).get("automation") == "x")
+
+
+def test_execute_auto_fail_skipped_keeps_open_and_ok_resolves(gl_home, monkeypatch):
+    pings, resolved = [], []
+    open_keys = set()
+
+    def fake_ping(text, **kw):
+        pings.append((text, kw))
+        if kw.get("key"):
+            open_keys.add(kw["key"])
+
+    def fake_resolve(key, why):
+        resolved.append((key, why))
+        open_keys.discard(key)
+
+    monkeypatch.setattr(auto, "ping", fake_ping)
+    monkeypatch.setattr(auto, "resolve", fake_resolve)
+    monkeypatch.setattr(auto, "pinged", lambda: {k: 1 for k in open_keys})
+    monkeypatch.setattr(auto, "_run_candidates", lambda a, log: {"status": "ok", "engine": "claude", "summary": "done"})
+
+    # 1. Fail -> pings with @auto-fail:x and dedupe=False
+    auto.save({"x": {"schedule": "* * * * *", "prompt": "hi", "precheck": "exit 2"}})
+    auto.execute("x")
+    assert "@auto-fail:x" in open_keys and len(pings) == 1 and pings[0][1].get("dedupe") is False
+
+    # 2. Skipped (precheck exit 1) -> does NOT resolve failure ping
+    auto.save({"x": {"schedule": "* * * * *", "prompt": "hi", "precheck": "exit 1"}})
+    auto.execute("x")
+    assert "@auto-fail:x" in open_keys and resolved == []
+
+    # 3. Succeeds (ok) -> resolves @auto-fail:x
+    auto.save({"x": {"schedule": "* * * * *", "prompt": "hi"}})
+    auto.execute("x")
+    assert "@auto-fail:x" not in open_keys and resolved == [("@auto-fail:x", "automation x succeeded")]
+
+    # 4. Repeat failure after recovery -> sends fresh alert with dedupe=False
+    auto.save({"x": {"schedule": "* * * * *", "prompt": "hi", "precheck": "exit 3"}})
+    auto.execute("x")
+    assert "@auto-fail:x" in open_keys and len(pings) == 2 and pings[1][1].get("dedupe") is False
 
 
 def test_automation_uses_same_harness_fallback_after_model_quota(signed_in_agents, gl_home, monkeypatch):

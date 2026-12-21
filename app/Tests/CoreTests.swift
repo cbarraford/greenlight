@@ -2001,3 +2001,323 @@ func runDesktopAnswerTests(check: (String, Bool) -> Void) {
     } catch { check("desktop helper CLI setup", false) }
 }
 
+func runSelfClearingNotificationUnitTests(check: (String, Bool) -> Void) {
+    let c = Core(session: -9041)
+    defer {
+        try? FileManager.default.removeItem(at: c.transcriptFile)
+        try? FileManager.default.removeItem(at: c.questionsURL)
+    }
+    var cal = Calendar(identifier: .gregorian)
+    cal.timeZone = TimeZone(secondsFromGMT: 0)!
+    func at(_ hour: Int, _ minute: Int = 0) -> Date {
+        cal.date(from: DateComponents(year: 2026, month: 12, day: 18, hour: hour, minute: minute))!
+    }
+    var clock = at(14, 0)
+    c.awayCalendar = cal
+    c.awayClock = { clock }
+    c.awayHoursEnabled = true
+    c.bannerBudget = 10
+    c.resetBannerBudget()
+    let prevQuiet = ud.bool(forKey: "quiet")
+    let prevGrace = Core.outboxGrace
+    Core.outboxGrace = 0
+    defer {
+        ud.set(prevQuiet, forKey: "quiet")
+        Core.outboxGrace = prevGrace
+    }
+    ud.set(false, forKey: "quiet")
+    c.ping("#start 0")
+
+    // 1. Keyed resolve & keyless resolve_record retract their banners
+    c.retractedBannerIDs = []
+    c.ping(#"{"ts": 1797600000, "text": "ws-ret: ship it?\nOptions: ship | hold", "key": "ws-ret", "ping_kind": "goal"}"#)
+    c.ping(#"{"resolve": "ws-ret", "why": "merged"}"#)
+    let keyedRetracted = c.retractedBannerIDs.contains("ws-ret")
+        && c.questions.first(where: { $0.key == "ws-ret" })?.answer == "(resolved: merged)"
+    c.retractedBannerIDs = []
+    c.ping(#"{"ts": 1797600010, "record": "rec-k1", "text": "freeform alert?\nOptions: ok | no", "ping_kind": "other"}"#)
+    c.ping(#"{"resolve_record": "rec-k1", "reason": "head moved"}"#)
+    let keylessRetracted = c.retractedBannerIDs.contains("question:freeform alert?")
+        && c.questions.first(where: { $0.record == "rec-k1" })?.answer == "(resolved: head moved)"
+    check("self-clear: resolve and resolve_record retract delivered banners and mark questions resolved",
+          keyedRetracted && keylessRetracted)
+
+    // 2. Superseded ping (delivered or away-held alert) under suppressed delivery (quiet) still retracts prior banner
+    c.retractedBannerIDs = []
+    c.ping(#"{"ts": 1797600020, "text": "ws-sup: v1?\nOptions: a | b", "key": "ws-sup", "ping_kind": "goal"}"#)
+    ud.set(true, forKey: "quiet")
+    c.ping(#"{"ts": 1797600025, "text": "ws-sup: v2?\nOptions: a | b", "key": "ws-sup", "ping_kind": "goal"}"#)
+    let suppressedSupersededRetracted = c.retractedBannerIDs.contains("ws-sup")
+    ud.set(false, forKey: "quiet")
+    clock = at(4, 0); c.retractedBannerIDs = []; c.lastBanner = nil
+    c.notify(title: "Alert", body: "old alert", subtitle: nil, reply: false, id: "alert-sup", delivery: "banner", pingKind: "goal")
+    ud.set(true, forKey: "quiet")
+    c.notify(title: "Alert", body: "new alert", subtitle: nil, reply: false, id: "alert-sup", delivery: "banner", pingKind: "goal")
+    ud.set(false, forKey: "quiet")
+    clock = at(8, 30)
+    let heldAlertEvicted = c.retractedBannerIDs.contains("alert-sup") && c.flushAwayHeld() == 0
+    clock = at(14, 0)
+    check("self-clear: suppressed superseding notification retracts prior delivered banner and away-held alert",
+          suppressedSupersededRetracted && heldAlertEvicted)
+
+    // 3. Chat-question UUID banners retract on Inbox dismiss, Clear all, and Clear chat
+    c.questions = []; c.retractedBannerIDs = []
+    var chatQ1 = Question(text: "Pick one?", options: ["x", "y"], ping: false, kind: "chat"); chatQ1.host = host
+    c.questions.append(chatQ1)
+    c.notify(title: "Done: q1", body: "Pick one?", subtitle: nil, questionID: chatQ1.id, freeform: true, pingKind: "chat")
+    let bid1 = c.lastBanner?["bannerID"] as? String ?? ""
+    c.answer(chatQ1, "(dismissed)", send: false)
+    let chatDismissRetracted = !bid1.isEmpty && c.retractedBannerIDs.contains(bid1)
+
+    c.retractedBannerIDs = []
+    var chatQ2 = Question(text: "Pick two?", options: ["x", "y"], ping: false, kind: "chat"); chatQ2.host = host
+    c.questions.append(chatQ2)
+    c.notify(title: "Done: q2", body: "Pick two?", subtitle: nil, questionID: chatQ2.id, freeform: true, pingKind: "chat")
+    let bid2 = c.lastBanner?["bannerID"] as? String ?? ""
+    c.clearInbox()
+    let clearInboxRetracted = !bid2.isEmpty && c.retractedBannerIDs.contains(bid2)
+
+    c.retractedBannerIDs = []
+    c.notify(title: "Morning brief", body: "Summary", subtitle: nil, reply: false, id: "brief:morning",
+             delivery: "banner", pingKind: "morning-brief", openChat: true)
+    let priorSSHClear = sshOverride
+    sshOverride = { _, _, _, _, onExit in onExit(0); return Process() }
+    c.clear(keepQueue: true)
+    sshOverride = priorSSHClear
+    let clearChatRetracted = c.retractedBannerIDs.contains("brief:morning")
+    check("self-clear: chat UUID banners retract on Inbox dismiss, Clear all, and Clear chat",
+          chatDismissRetracted && clearInboxRetracted && clearChatRetracted)
+
+    // 4. Away-held answer -> answerBack preserves original HeldBanner metadata and re-tracks banner IDs
+    c.questions = []; c.retractedBannerIDs = []; c.lastBanner = nil
+    clock = at(4, 0)
+    var heldQ = Question(text: "ws-held: keep?", options: ["yes", "no"], ping: true, ts: clock, key: "ws-held", kind: "agent-stuck")
+    heldQ.host = host
+    c.questions.append(heldQ)
+    c.notify(title: "Greenlight", body: "ws-held: keep?", subtitle: "CustomSub", reply: true, id: "ws-held",
+             questionID: heldQ.id, delivery: "banner", pingKind: "agent-stuck", ts: clock)
+    var heldMetaOK = false
+    if let liveHeld = c.questions.first(where: { $0.id == heldQ.id }) {
+        c.answer(liveHeld, "yes", send: false)
+        let retractedOnAnswer = c.retractedBannerIDs.contains("ws-held")
+        c.answerBack(liveHeld, "yes", "failed", "exit 255")
+        clock = at(8, 30)
+        let flushed = c.flushAwayHeld()
+        heldMetaOK = retractedOnAnswer && flushed == 1 && c.lastBanner?["subtitle"] as? String == "CustomSub"
+    }
+    // Also verify freeform chat banner re-tracking on answerBack -> retractChatBanners()
+    c.questions = []; c.retractedBannerIDs = []; clock = at(4, 0)
+    var heldChatQ = Question(text: "Chat held?", options: ["ok"], ping: false, ts: clock, kind: "chat")
+    heldChatQ.host = host
+    c.questions.append(heldChatQ)
+    c.notify(title: "Chat", body: "Chat held?", subtitle: nil, questionID: heldChatQ.id, freeform: true, delivery: "banner", pingKind: "chat", ts: clock)
+    var chatRetracked = false
+    if let liveChat = c.questions.first(where: { $0.id == heldChatQ.id }) {
+        c.answer(liveChat, "ok", send: false)
+        c.retractedBannerIDs = []
+        c.answerBack(liveChat, "ok", "failed", "exit 255")
+        c.retractChatBanners()
+        chatRetracked = !c.retractedBannerIDs.isEmpty
+    }
+    c.questions = []
+    check("self-clear: answer->answerBack preserves original away HeldBanner subtitle and re-tracks chat banners",
+          heldMetaOK && chatRetracked)
+
+    // 5. Away-held pane banners track cleanly, isolate sibling panes, and round banners retract on recordRound
+    c.retractedBannerIDs = []; c.lastBanner = nil
+    clock = at(4, 0)
+    c.notify(title: "Pane 1", body: "waiting 1", subtitle: nil, reply: false, id: "pane-b1",
+             pane: ["wid": 1, "pane": 1, "ws": "ws-shared"], delivery: "banner", pingKind: "agent-waiting")
+    c.notify(title: "Pane 2", body: "waiting 2", subtitle: nil, reply: false, id: "pane-b2",
+             pane: ["wid": 1, "pane": 2, "ws": "ws-shared"], delivery: "banner", pingKind: "agent-waiting")
+    c.retractPaneBanners(wid: 1, pane: 1)
+    let pane1Only = c.retractedBannerIDs.contains("pane-b1") && !c.retractedBannerIDs.contains("pane-b2")
+    clock = at(8, 30)
+    let pane2Flushed = c.flushAwayHeld() == 1 && c.lastBanner?["bannerID"] as? String == "pane-b2"
+    c.retractPaneBanners(ws: "ws-shared")
+    let wsRetracted = c.retractedBannerIDs.contains("pane-b2")
+    c.notify(title: "Round", body: "2 waiting", subtitle: nil, reply: false, id: "round:09:00",
+             delivery: "banner", pingKind: "round")
+    c.recordRound(slot: "09:00", n: 2, settled: 2, answered: 2, secs: 5)
+    let roundRetracted = c.retractedBannerIDs.contains("round:09:00")
+    // Re-holding an away-held banner with the same id clears old pane tracking without spurious NC retraction
+    c.retractedBannerIDs = []; c.lastBanner = nil; clock = at(4, 0)
+    c.notify(title: "Pane rehold", body: "v1", subtitle: nil, reply: false, id: "pane-rehold",
+             pane: ["wid": 1, "pane": 1, "ws": "ws-a"], delivery: "banner", pingKind: "agent-waiting")
+    c.notify(title: "Pane rehold", body: "v2", subtitle: nil, reply: false, id: "pane-rehold",
+             pane: ["wid": 1, "pane": 2, "ws": "ws-b"], delivery: "banner", pingKind: "agent-waiting")
+    let noSpuriousRetract = c.retractedBannerIDs.isEmpty
+    c.retractPaneBanners(wid: 1, pane: 1)
+    let oldPaneUntracked = c.retractedBannerIDs.isEmpty
+    c.retractPaneBanners(wid: 1, pane: 2)
+    let newPaneRetracted = c.retractedBannerIDs.contains("pane-rehold")
+    clock = at(8, 30)
+    let reholdFlushedZero = c.flushAwayHeld() == 0
+    check("self-clear: pane retraction isolates sibling panes, tracks away-held banners, re-holds cleanly, and clears round banners",
+          pane1Only && pane2Flushed && wsRetracted && roundRetracted && noSpuriousRetract && oldPaneUntracked && newPaneRetracted && reholdFlushedZero)
+
+    // 6. reopenResolved waits for decisions.py reopen SSH confirmation (no premature race) and deduplicates in-flight clicks
+    c.questions = []
+    var rq1 = Question(text: "ws-reopen: still needed?", options: ["yes", "no"], ping: true, ts: Date(), key: "ws-reopen", kind: "goal")
+    rq1.record = "rec-r1"; rq1.answer = "(resolved: merged)"; rq1.bannerReason = "old"; rq1.host = host
+    var rq2 = Question(text: "ws-fail-reopen: gone?", options: ["yes", "no"], ping: true, ts: Date(), key: "ws-fail-reopen", kind: "goal")
+    rq2.record = "rec-r2"; rq2.answer = "(resolved: merged)"; rq2.host = host
+    c.questions = [rq1, rq2]
+    var seenCmds = [(String, String)]()
+    var pendingComplete: (() -> Void)?
+    let priorSSHReopen = sshOverride
+    sshOverride = { remote, _, stdin, onLine, onExit in
+        seenCmds.append((remote, stdin))
+        if stdin.contains("rec-r1") {
+            pendingComplete = {
+                onLine(#"{"ok":true,"id":"rec-r1","key":"ws-reopen"}"#)
+                onExit(0)
+            }
+        } else {
+            onLine(#"{"ok":false,"why":"already answered"}"#)
+            onExit(0)
+        }
+        return Process()
+    }
+    c.reopenResolved(rq1)
+    c.reopenResolved(rq1)  // second click while in-flight is ignored
+    let heldUntilConfirmed = c.questions.first { $0.id == rq1.id }?.answer == "(resolved: merged)" && seenCmds.count == 1
+    pendingComplete?()
+    c.reopenResolved(rq2)
+    sshOverride = priorSSHReopen
+    let reopened1 = c.questions.first { $0.id == rq1.id }
+    let reverted2 = c.questions.first { $0.id == rq2.id }
+    check("self-clear: reopenResolved waits for host confirmation, dedupes in-flight clicks, and keeps resolved on rejection",
+          heldUntilConfirmed && seenCmds.count == 2
+          && seenCmds[0].0.contains("decisions.py reopen")
+          && seenCmds[0].1.contains("rec-r1")
+          && reopened1?.answer == nil && reopened1?.deferredToRound == true && reopened1?.bannerReason == nil
+          && reverted2?.answer == "(resolved: merged)")
+
+    // 7. Real SwiftUI Inbox view: AUTO-CLEARED header is a real AX Button, expands and clicks Reopen
+    NSApp.finishLaunching()
+    let axApp = AXUIElementCreateApplication(getpid())
+    let enhanced = "AXEnhancedUserInterface" as CFString
+    AXUIElementSetAttributeValue(axApp, enhanced, kCFBooleanTrue)
+    defer { AXUIElementSetAttributeValue(axApp, enhanced, kCFBooleanFalse) }
+    c.inboxShowAutoCleared = false
+    var uiQ = Question(text: "ws-ui-auto: review?", options: ["ok", "no"], ping: true, ts: Date(), key: "ws-ui-auto", kind: "goal")
+    uiQ.record = "rec-ui1"; uiQ.answer = "(resolved: head moved)"; uiQ.host = host
+    c.questions = [uiQ]
+    let priorSSHUI = sshOverride
+    sshOverride = { _, _, _, onLine, onExit in onLine(#"{"ok":true}"#); onExit(0); return Process() }
+    defer { sshOverride = priorSSHUI }
+    let hostView = NSHostingView(rootView: Inbox(c: c).frame(width: 420, height: 340))
+    let win = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 420, height: 340), styleMask: [.titled], backing: .buffered, defer: false)
+    win.contentView = hostView
+    win.orderBack(nil)
+    defer { win.orderOut(nil) }
+    hostView.layoutSubtreeIfNeeded()
+    let valueSel = NSSelectorFromString("accessibilityValue")
+    func textIn(_ node: AnyObject) -> String {
+        var parts = [String]()
+        if let l = node.accessibilityLabel?(), !l.isEmpty { parts.append(l) }
+        if let t = node.accessibilityTitle?(), !t.isEmpty { parts.append(t) }
+        if let st = node as? NSAccessibilityStaticText, let v = st.accessibilityValue(), !v.isEmpty {
+            parts.append(v)
+        } else if let obj = node as? NSObject, obj.responds(to: valueSel),  // SwiftUI's text nodes don't all cast
+                  let v = obj.perform(valueSel)?.takeUnretainedValue() as? String, !v.isEmpty {
+            parts.append(v)
+        }
+        for child in (node.accessibilityChildren?() as? [AnyObject]) ?? [] { parts.append(textIn(child)) }
+        return parts.joined(separator: " ")
+    }
+    func findButton(_ root: AnyObject, containing needle: String) -> AnyObject? {
+        if root.accessibilityRole?() == .button && textIn(root).contains(needle) { return root }
+        for child in (root.accessibilityChildren?() as? [AnyObject]) ?? [] {
+            if let hit = findButton(child, containing: needle) { return hit }
+        }
+        return nil
+    }
+    spin(until: { findButton(hostView, containing: "AUTO-CLEARED") != nil })
+    let toggleBtn = findButton(hostView, containing: "AUTO-CLEARED")
+    let pressedToggle = toggleBtn?.accessibilityPerformPress?() == true
+    spin(until: { c.inboxShowAutoCleared && findButton(hostView, containing: "Reopen") != nil })
+    let reopenBtn = findButton(hostView, containing: "Reopen")
+    let pressedReopen = reopenBtn?.accessibilityPerformPress?() == true
+    spin(until: { c.questions.first(where: { $0.id == uiQ.id })?.answer == nil })
+    check("self-clear: Inbox AUTO-CLEARED button expands and real Reopen button press restores question",
+          pressedToggle && pressedReopen && c.questions.first(where: { $0.id == uiQ.id })?.answer == nil)
+
+    // 8. With Verbose off, a failed Reopen says why in its row: offline host (retry offered), a refusal (no button), a stuck host (deadline)
+    let priorVerbose = c.verbose
+    c.verbose = false
+    defer { c.verbose = priorVerbose }
+    var offQ = Question(text: "ws-off: review?", options: ["ok", "no"], ping: true, ts: Date(), key: "ws-off", kind: "goal")
+    offQ.record = "rec-off"; offQ.answer = "(resolved: head moved)"; offQ.host = "mini"
+    c.questions = [offQ]
+    c.inboxShowAutoCleared = true
+    var finish: ((Int32) -> Void)?
+    var reply: ((String) -> Void)?
+    sshOverride = { _, _, _, onLine, onExit in reply = onLine; finish = onExit; return Process() }
+    func press(_ label: String) -> Bool {
+        spin(until: { findButton(hostView, containing: label) != nil })
+        return findButton(hostView, containing: label)?.accessibilityPerformPress?() == true
+    }
+    func shows(_ s: String) -> Bool {
+        spin(until: { textIn(hostView).contains(s) })
+        return textIn(hostView).contains(s)
+    }
+    func cleared() -> Bool { c.questions.first(where: { $0.id == offQ.id })?.answer == "(resolved: head moved)" }
+    let feedBefore = c.feed.lines.count
+    let pressedOffline = shows("ws-off") && press("Reopen")  // wait for this row: the last test's Reopen is drawn until SwiftUI updates
+    let showsBusy = shows("Reopening…")
+    finish?(255)
+    let offlineShown = shows("Couldn’t reach mini. Check that it’s online, then try again.") && cleared()
+    check("self-clear: an offline host's failed Reopen shows its reason in the row with Verbose off",
+          pressedOffline && showsBusy && offlineShown && c.feed.lines.count == feedBefore)
+    let pressedRetry = press("Try again")
+    let clearedOnRetry = c.reopenFailures.isEmpty
+    reply?(#"{"ok":false,"why":"not found or already answered"}"#); finish?(0)
+    let refusalShown = shows("already answered or removed") && cleared()
+    // the accessibility tree can drop the button a moment after the text appears
+    let noButton = spin(until: { findButton(hostView, containing: "Try again") == nil && findButton(hostView, containing: "Reopen") == nil })
+    let refusedOK = pressedRetry && clearedOnRetry && refusalShown && noButton
+    if !refusedOK { print("refused: pressed \(pressedRetry), cleared \(clearedOnRetry), shown \(refusalShown), no button \(noButton); \(textIn(hostView))") }
+    check("self-clear: a refused Reopen shows its reason in the row and offers no retry", refusedOK)
+    // Opened again by its host and auto-cleared once more: the old refusal must not hide the new row's Reopen
+    c.questions[0].answer = nil
+    c.questions[0].answer = "(resolved: head moved)"
+    check("self-clear: a question auto-cleared again doesn't keep its old Reopen error",
+          c.reopenFailures.isEmpty && press("Reopen"))
+    c.questions[0].answer = nil  // its host opened it while that request was still out
+    finish?(255)
+    let droppedLate = c.reopenFailures.isEmpty && c.reopeningIDs.isEmpty
+    c.questions[0].answer = "(resolved: head moved)"
+    check("self-clear: a Reopen that fails after its question opened again leaves no error behind",
+          droppedLate && press("Reopen") && c.reopeningIDs.contains(offQ.id))
+    c.inboxOpen = true
+    c.inboxOpen = false  // closed while the host is still asked
+    finish?(255)
+    c.inboxOpen = false  // as opening Chat or Settings does
+    let lateKept = c.reopenFailures[offQ.id]?.canRetry == true
+    c.inboxOpen = true
+    c.inboxOpen = false  // closing the inbox forgets the error, so Reopen is offered again
+    let forgotten = c.reopenFailures.isEmpty
+    check("self-clear: a Reopen that fails after the inbox closed keeps its reason until the inbox is opened and closed",
+          lateKept && forgotten)
+    c.inboxShowAutoCleared = true
+    let priorDeadline = Core.reopenDeadline
+    Core.reopenDeadline = 0.2
+    defer { Core.reopenDeadline = priorDeadline }
+    let pressedStuck = press("Reopen")  // the host never answers
+    let stuckShown = shows("mini took too long to answer. Try again.") && cleared() && c.reopeningIDs.isEmpty
+    Core.reopenDeadline = 60
+    reply?(#"{"ok":true}"#); finish?(0)  // its late answer is ignored
+    check("self-clear: a Reopen the host never answers times out with a reason and a retry",
+          forgotten && pressedStuck && stuckShown && cleared())
+    let pressedAgain = press("Try again")
+    reply?(#"{"ok":true}"#); finish?(0)
+    check("self-clear: a successful Reopen clears the row's error",
+          pressedAgain && c.reopenFailures.isEmpty && c.questions.first(where: { $0.id == offQ.id })?.answer == nil)
+    let newer = ReopenFailure(why: "a newer question for this key is already open", exit: 0, host: "mini")
+    let crash = ReopenFailure(why: "OSError: disk full", exit: 0, host: "mini"), local = ReopenFailure(why: nil, exit: 255, host: "local")
+    check("self-clear: Reopen failures read as plain words, with the raw reason kept as detail",
+          !newer.canRetry && newer.text.contains("Answer that one") && crash.canRetry && !crash.text.contains("OSError")
+          && crash.detail == "OSError: disk full" && local.canRetry && !local.text.contains("reach") && local.detail == "exit 255")
+}

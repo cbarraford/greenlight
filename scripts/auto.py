@@ -391,6 +391,7 @@ def execute(name):
                     f"Automation {name} failed: {rec['summary'][-150:]}\nLog: {logf}\nOptions: look into it | ignore",
                     key=fail_key,
                     kind="automation-failed",
+                    dedupe=False,
                     meta={"valid_while": {"automation": name, "failed_ts": rec.get("ts") or int(time.time())}},
                 )
             elif rec["status"] == "ok" and fail_key in pinged():
