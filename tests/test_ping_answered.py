@@ -165,7 +165,7 @@ def test_answering_a_sibling_with_the_same_question_leaves_this_one_open(rig):
     rig.row["agent"]["sid"] = rig.ag["sessionId"] = "a"
     rig.save()
     rig.w["agents"].append(sibling)
-    _write(rig.claude, rig.ws, asked, name="a.jsonl")
+    a = _write(rig.claude, rig.ws, asked, name="a.jsonl")
     b = _write(rig.claude, rig.ws, asked, yes, _claude("assistant", "Running it."), name="b.jsonl")
     os.utime(b, (time.time() + 60,) * 2)
     rig.ask()
@@ -178,6 +178,8 @@ def test_answering_a_sibling_with_the_same_question_leaves_this_one_open(rig):
     del rig.row["agent"]["sid"]  # a scan that couldn't tell whose session it read
     rig.save()
     assert rig.sweep()
+    a.unlink()
+    assert rig.sweep()  # nor when only the sibling's is left to read
     rig.row["agent"]["sid"] = "a"
     rig.save()
     assert not rig.reasons() and not rig.resolves()
