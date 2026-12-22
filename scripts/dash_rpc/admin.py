@@ -157,10 +157,11 @@ def _config_checkout(repo: str) -> str:
         hits = [p for n, p in rows if n == want]
     if not hits:
         raise ValueError(f"{repo}: no checkout of it on this host, {no}")
-    if "/" not in want and "__" in want and not any("/" in repo_config.remote_of(p)[1] for p in hits):
-        raise ValueError(f"{repo}: org__repo is how another repository's override is named, and its remote names no org/repo, {no}")
     if len(names := sorted({repo_config.checkout_identity(p) for p in hits})) > 1:
         raise ValueError(f"{repo} means {len(names)} repositories on this host, {no}: {', '.join(names)}")
+    host, proj = repo_config.remote_of(hits[0])
+    if not (host and "/" in proj) and ("/" in proj or "__" in want):  # its override would be the file org/repo's own has
+        raise ValueError(f"{repo}: its remote names no org/repo on a forge, and its override could be another repository's, {no}")
     return hits[0]
 
 

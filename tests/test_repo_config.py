@@ -1024,9 +1024,21 @@ def test_a_bare_name_is_the_folder_the_app_lists_and_never_an_override_files_nam
     named.mkdir(parents=True)
     git(named, "init", "-q", "-b", "main")
     write(home, "repos.json", [str(mine), str(named)])
-    _refuses_everything(call, saved, "other__widgets", "github.com/other/widgets", "another repository's override")
+    _refuses_everything(call, saved, "other__widgets", "github.com/other/widgets", "another repository's")
     git(named, "remote", "add", "origin", "git" + "@forge.example:solo.git")  # a remote that names no org/repo
-    _refuses_everything(call, saved, "other__widgets", "github.com/other/widgets", "another repository's override")
+    _refuses_everything(call, saved, "other__widgets", "github.com/other/widgets", "another repository's")
+
+
+@pytest.mark.parametrize("folder", ["localcopy", "local__copy"])
+@pytest.mark.parametrize("url", ["acme/widgets.git", "/acme/widgets.git", "file:///acme/widgets.git"])
+def test_a_local_path_remote_never_shares_a_forge_repositorys_override(cli, folder, url):
+    register, call, saved, home = cli
+    hosted, local = register(a="https://github.com/acme/widgets.git", b=url)
+    local = local.rename(home / "b" / folder)
+    write(home, "repos.json", [str(hosted), str(local)])
+    write(home, "repos/acme__widgets.json", {"setup": "make", "name": "Mine"})
+    _refuses_everything(call, saved, folder, "github.com/acme/widgets", "another repository's")
+    assert call("set", "acme/widgets", key="name", value="Still mine")["identity"] == "github.com/acme/widgets"
 
 
 def test_auto_run_shown_for_a_full_name_is_that_checkouts_own(cli):
