@@ -415,6 +415,11 @@ def read_repo(root: str | Path | None) -> dict[str, Any] | None:
     return out
 
 
+def save_file(root: str | Path) -> str:
+    """The repo file Save to repo writes: .greenlight/config.json when the checkout has one, else the legacy file."""
+    return FILE if os.path.lexists(Path(root) / FILE) else LEGACY
+
+
 def global_config() -> dict[str, Any]:
     """Your raw ~/.greenlight/config.json: only the keys you set (no defaults merged in)."""
     raw = state_io.stat_cached_json(paths.state_path("config.json"), default=None)

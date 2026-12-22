@@ -1592,9 +1592,8 @@ test("a repo's .greenlight.json: its project, and a window of it wears its look,
   await page.click("#shead [aria-label='Customize look']"); await page.click("#dlg button:has-text('Save to widgets')");
   const w = (await posts(page, "tree")).pop();
   assert.equal(w.op, "cfg"); assert.equal(w.path, "/w/widgets");
-  assert.deepEqual(JSON.parse(w.text), {look: {dark: {strip: "#112233", accent: "#ff0000"}, light: {strip: "#f5f3ee"}}}, "explicit look patch only; never echoes unrelated or private cfg keys back");
-  const saved = {...cfg, ...JSON.parse(w.text)}; await page.evaluate(o => term.tree(o), {op: "cfg", path: "/w/widgets", ok: true, cfg: saved, file: ".greenlight/config.json"});
-  assert.match(await page.textContent("#toast"), /\.greenlight\/config\.json/, "toast names the file written");
+  assert.deepEqual(JSON.parse(w.text), {...cfg, look: {dark: {strip: "#112233", accent: "#ff0000"}, light: {strip: "#f5f3ee"}}}, "a pair; the old flat look is its dark half");
+  const saved = JSON.parse(w.text); await page.evaluate(o => term.tree(o), {op: "cfg", path: "/w/widgets", ok: true, cfg: saved});
   assert.deepEqual((await lastSave(page)).skin, {}, "the file has it now");
   assert.equal(await page.evaluate(() => document.documentElement.style.getPropertyValue("--accent")), "#ff0000");
   assert.deepEqual(page._errs, []); await page.close();
@@ -1626,26 +1625,52 @@ test("Save to repo, on disk: only the palette you changed is written, in Dark an
     execFileSync("git", ["init", "-q", "-b", "main", repo]); execFileSync("git", ["-C", repo, "remote", "add", "origin", "https://github.com/acme/widgets.git"]);
     execFileSync("git", ["-C", repo, "-c", "user.name=test", "-c", "user.email=test@localhost", "commit", "-q", "--allow-empty", "-m", "init"]);
     fs.writeFileSync(path.join(home, "repos.json"), JSON.stringify([repo])); fs.writeFileSync(path.join(home, "imported.json"), "{}"); reset();
-    const PRE = await page.evaluate(() => PRESETS[0].colors);
+    const PRES = await page.evaluate(() => ({dark: PRESETS[0].colors, light: PRESETS[0].light}));
+    const override = v => dash(["task", "repo-config-set", "widgets"], JSON.stringify(v ? {key: "look", value: v} : {key: "look", reset: true}));
+    const saveBtn = "#dlg button:has-text('Save to widgets')", STRIP = "#dlg input[aria-label='sidebar and tab strip background']", TEXT = "#dlg input[aria-label='chrome text']";
     for (const [mode, other, mine, theirs] of [["dark", "light", "#223344", "#abcdef"], ["light", "dark", "#eeddcc", "#0a0b0c"]]) {
-      // your private strip in the palette you aren't looking at
-      reset(); dash(["task", "repo-config-set", "widgets"], JSON.stringify({key: "look", value: {[other]: {strip: theirs}}}));
+      // your private strip in the palette you aren't looking at; the one you are looking at has a private text color
+      reset(); override({[other]: {strip: theirs}, [mode]: {fg: "#777777"}});
       let p = await open(mode); assert.equal(await strip(p), LOOK[mode].strip);
-      await save(p); assert.deepEqual(disk(), LOOK, `${mode}: saved before any edit, the file's look is as it was`); await p.close();
+      assert.ok(await p.isDisabled(saveBtn), `${mode}: nothing to save before an edit`); assert.match(await p.getAttribute(saveBtn, "title"), /change a color first/);
+      await p.click("#dlg button:has-text('Default')"); assert.ok(await p.isDisabled(saveBtn), `${mode}: the app's colors never wipe the repo's`); await p.click("#dlg button:has-text('Local Lights')");
       // one color by hand
-      p = await open(mode); await p.fill("#dlg input[aria-label='sidebar and tab strip background']", mine); assert.equal(await strip(p), mine, "live, and worn");
-      await save(p); assert.deepEqual(disk(), {...LOOK, [mode]: {...LOOK[mode], strip: mine}}, `${mode}: a color by hand changes that color only`);
-      assert.equal(await strip(p), mine, "still worn, from the file now"); await p.close();
+      await p.fill(STRIP, mine); assert.equal(await strip(p), mine, "live, and worn");
+      const tip = await save(p); assert.ok(tip.includes(`your ${mode} colors`), tip);
+      assert.deepEqual(disk(), {...LOOK, [mode]: {...LOOK[mode], strip: mine}}, `${mode}: a color by hand changes that color only`);
+      assert.equal(await strip(p), mine, "still worn, from the file now"); assert.ok(await p.isDisabled(saveBtn), "saved: nothing left to write"); await p.close();
       // a premade look
+      const PRE = PRES[mode];
       reset(); p = await open(mode); await p.locator("#dlg .dz button").first().click(); assert.equal(await strip(p), PRE.strip, `${mode}: a premade look is worn at once`);
-      const tip = await save(p); assert.ok(tip.includes(`window's ${mode} colors`), tip);
-      assert.deepEqual(disk(), {...LOOK, [mode]: {...LOOK[mode], ...PRE}}, `${mode}: a premade look leaves the ${other} palette and your private strip alone`); await p.close();
-      // Default: the palette you see goes back to the app's colors, the other one stays
-      reset(); p = await open(mode); await p.click("#dlg button:has-text('Default')"); await save(p);
-      assert.deepEqual(disk(), {[other]: LOOK[other]}, `${mode}: Default clears only what you're looking at`);
+      await save(p); assert.deepEqual(disk(), {...LOOK, [mode]: {...LOOK[mode], ...PRE}}, `${mode}: a premade look leaves the ${other} palette and your private strip alone`); await p.close();
+      // an edit in each appearance: the second one doesn't drop the rest of its palette, and your override may change in between
+      reset(); p = await open(mode); await p.fill(STRIP, mine); await p.keyboard.press("Escape");
+      await p.emulateMedia({colorScheme: other}); await p.waitForFunction(m => light === (m === "light"), other);
+      assert.equal(await strip(p), theirs, "the palette you haven't edited is still the repo's, your override over it");
+      await p.click("#shead [aria-label='Customize look']"); await p.fill(TEXT, "#808080"); override(null);
+      await p.evaluate(t => term.workspaces(t), dash(["trees"])); await save(p);
+      assert.deepEqual(disk(), {[mode]: {...LOOK[mode], strip: mine}, [other]: {...LOOK[other], fg: "#808080"}}, `${mode} then ${other}: the two colors you set, nothing dropped, nothing private`);
       assert.deepEqual(p._errs, []); await p.close();
     }
+    // a repo with a Light look only still offers it, in Dark too
+    fs.writeFileSync(file, JSON.stringify({name: "Widgets", look: {light: LOOK.light}}));
+    const p = await open("dark"); assert.equal(await p.isDisabled("#dlg button:has-text('Local Lights')"), false); await p.close();
+    // the legacy file, when the repo has no other
+    fs.rmSync(file); const old = path.join(repo, ".greenlight.json"); fs.writeFileSync(old, JSON.stringify({name: "Widgets", look: {strip: "#112233"}}));
+    const l = await open("light"); await l.fill(STRIP, "#eeddcc"); assert.ok((await l.getAttribute(saveBtn, "title")).includes(old + ";"));
+    const m = (await l.click(saveBtn), (await posts(l, "tree")).pop()); dash(["tree", "cfg", m.path], m.text);
+    assert.deepEqual(JSON.parse(fs.readFileSync(old, "utf8")).look, {dark: {strip: "#112233"}, light: {strip: "#eeddcc"}}); await l.close();
   } finally { fs.rmSync(tmp, {recursive: true, force: true}) }
+});
+
+test("premade looks read in both appearances: text contrast on their own strip and on the dialogs", async page => {
+  const bad = await page.evaluate(() => {
+    const lum = c => { const [r, g, b] = [1, 3, 5].map(i => parseInt(c.slice(i, i + 2), 16) / 255).map(v => v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4); return 0.2126 * r + 0.7152 * g + 0.0722 * b };
+    const cr = (a, b) => { const [x, y] = [lum(a), lum(b)].sort((p, q) => q - p); return (x + 0.05) / (y + 0.05) };
+    return PRESETS.flatMap(o => [["dark", o.colors, "#303030"], ["light", o.light, "#ffffff"]].flatMap(([m, c, sheet]) =>
+      [["fg on strip", cr(c.fg, c.strip), 7], ["dim on strip", cr(c.dim, c.strip), 4.5], ["fg on a dialog", cr(c.fg, sheet), 7]].filter(([, got, min]) => got < min).map(([what, got]) => `${o.name} ${m}: ${what} ${got.toFixed(1)}`)));
+  });
+  assert.deepEqual(bad, []);
 });
 
 test("look in Light: a restyle, /design and Undo work on the light half; a dark edit made earlier is kept", async page => {
@@ -1664,7 +1689,10 @@ test("look in Light: a restyle, /design and Undo work on the light half; a dark 
   assert.deepEqual(await last(), {lights: "own", skin: {...forest, strip: "#101214"}, skinLight: {strip: "#e8ebee"}});
   // a saved layout brings the pair back, Undo's steps too
   const st = await lastSave(page), again = await boot(page.context().browser(), st); await again.emulateMedia({colorScheme: "light"}); await again.waitForFunction(() => light);
-  await again.evaluate(() => { setLook("default"); undoLook() }); assert.deepEqual(await again.evaluate(() => skinLight), {strip: "#e8ebee"});
+  assert.equal(await again.evaluate(() => document.documentElement.style.getPropertyValue("--strip")), "#e8ebee");
+  await again.evaluate(() => term.looked('{"dark": {"strip": "#101010"}}')); assert.match(await again.textContent("#toast"), /Couldn't restyle/, "a dark-only answer isn't put in the light half");
+  await again.click("#shead [aria-label='Customize look']"); await again.click("#dlg button:has-text('Undo')");
+  assert.deepEqual(await again.evaluate(() => ({lights, skin, skinLight, lookBase})), {lights: "own", skin: forest, skinLight: {}, lookBase: "default"}, "one step back: before the design");
   assert.deepEqual(page._errs, []); await again.close();
 });
 

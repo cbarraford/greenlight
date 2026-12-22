@@ -1178,22 +1178,23 @@ const SKIN = {strip: "sidebar and tab strip background", fg: "chrome text", dim:
 const skinOk = o => Object.fromEntries(Object.entries(o && typeof o === "object" ? o : {}).filter(([k, v]) => k in SKIN && typeof v === "string" && v.length <= 80 && CSS.supports("color", v)));
 // a look is a pair, {dark, light}: the Basement wears the dark half; the light one is kept for Greenlight Center. A flat look (older files) is the dark half
 const half = (o, k) => o && typeof o === "object" && (o.dark || o.light) ? o[k] : k === "dark" ? o : {};
-// premade looks (the dark half; the status colors stay the app's)
+// premade looks, a pair each (strip, fg, dim, hair, accent; dark, then light); the status colors stay the app's
 /* drift-ok:start premade terminal look presets */
-const PRESETS = [["Midnight", "#141a26", "#dfe6f2", "#8b97ab", "#262e3d", "#3b78e7"], ["Nord", "#232833", "#d8dee9", "#8a93a6", "#343a47", "#5e81ac"],
-  ["Forest", "#151d18", "#dbe7dc", "#8aa08f", "#26332a", "#3f9a5f"], ["Ember", "#1f1714", "#f0e2d8", "#a8928a", "#33261f", "#e0662a"],
-  ["Plum", "#1c1522", "#ebdff2", "#9d8dab", "#2f2538", "#8a5cf0"], ["Rosé", "#201619", "#f2dfe3", "#a98d94", "#352529", "#d9507a"],
-  ["Lagoon", "#12201f", "#d6ece9", "#86a8a4", "#213432", "#1f9488"], ["Graphite", "#18181a", "#e8e8ea", "#9a9aa0", "#2a2a2e", "#6b7a99"]]
-  .map(([name, strip, fg, dim, hair, accent]) => ({name, colors: {strip, fg, dim, hair, accent, focus: accent}}));
+const PRESETS = [["Midnight", ["#141a26", "#dfe6f2", "#8b97ab", "#262e3d", "#3b78e7"], ["#edf1f8", "#1a2333", "#55617a", "#d3dbe8", "#2f66cf"]], ["Nord", ["#232833", "#d8dee9", "#8a93a6", "#343a47", "#5e81ac"], ["#eceff4", "#2e3440", "#566073", "#d5dbe5", "#476a96"]],
+  ["Forest", ["#151d18", "#dbe7dc", "#8aa08f", "#26332a", "#3f9a5f"], ["#edf3ee", "#1b2a20", "#4f6355", "#d3ded5", "#2b7545"]], ["Ember", ["#1f1714", "#f0e2d8", "#a8928a", "#33261f", "#e0662a"], ["#f8f0ea", "#33211a", "#75594e", "#e6d8ce", "#b54713"]],
+  ["Plum", ["#1c1522", "#ebdff2", "#9d8dab", "#2f2538", "#8a5cf0"], ["#f4eff8", "#2a1d35", "#6a5879", "#e0d6e9", "#7443d6"]], ["Rosé", ["#201619", "#f2dfe3", "#a98d94", "#352529", "#d9507a"], ["#f9eff1", "#371f26", "#7a5862", "#ead8dc", "#b8385b"]],
+  ["Lagoon", ["#12201f", "#d6ece9", "#86a8a4", "#213432", "#1f9488"], ["#eaf4f3", "#15302d", "#4b6663", "#cee0de", "#14746b"]], ["Graphite", ["#18181a", "#e8e8ea", "#9a9aa0", "#2a2a2e", "#6b7a99"], ["#f1f1f3", "#232326", "#616167", "#dadadd", "#56637f"]]]
+  .map(([name, ...pair]) => { const [colors, light] = pair.map(([strip, fg, dim, hair, accent]) => ({strip, fg, dim, hair, accent, focus: accent})); return {name, colors, light} });
+const presetOf = o => light ? o.light : o.colors;
 /* drift-ok:end */
-let skin = {}, skinLight = {}, skinHist = [], preview = null, acctCfg = {};  // preview: a /design option you're looking at, not yet chosen; acctCfg: this window's project's .greenlight.json
-// what the window wears: "local" (local-lights: the look its repo checked in), "default" (the app's colors) or "own" (skin: yours, kept when you switch away);
+let skin = {}, skinLight = {}, lookBase = "default", skinHist = [], preview = null, acctCfg = {};  // preview: a /design option you're looking at, not yet chosen; acctCfg: this window's project's .greenlight.json
+// what the window wears: "local" (local-lights: the look its repo checked in), "default" (the app's colors) or "own": only the colors you set (skin the dark half,
+// skinLight the light one, kept when you switch away) over what you wore when you began, `lookBase`: "local" or "default";
 // null: not asked yet, so the app's colors, and a repo that checks in a look asks, top right, whether to adopt it
 let lights = null;
-const localLights = () => skinOk(half(acctCfg.look, "dark"));
+const repoLook = m => skinOk(half(acctCfg.look, m)), localLights = () => { const [a, b] = light ? ["light", "dark"] : ["dark", "light"], c = repoLook(a); return anyKey(c) ? c : repoLook(b) };  // localLights: the half to show first
 const anyKey = o => Object.keys(o).length > 0, lookSide = () => light ? "light" : "dark";  // lookSide: the half this window wears now
-const wornIn = m => lights === "own" ? (m === "light" ? skinLight : skin) : lights === "local" ? skinOk(half(acctCfg.look, m)) : {};
-const worn = () => wornIn(lookSide());
+const worn = (m = lookSide()) => ({...((lights === "own" ? lookBase : lights) === "local" ? repoLook(m) : {}), ...(lights === "own" ? (m === "light" ? skinLight : skin) : {})});
 paint();
 // the screen's theme for ghostty-web. A selection is the screen's colours swapped: tmux's drag (App.tmuxOpts' mode-style reverse) and
 // Ghostty's own with no selection-background/-foreground set, so every selection in a pane is one look, light or dark (issue 457).
@@ -3484,6 +3485,7 @@ async function treeDone(o){
   if (o.op === "cfg") {  // Save to repo: the file is the look now, so yours goes (Undo brings it back)
     if (o.error) return ask({icon: "warn", title: "Couldn't save to the repo", text: o.error, cancel: false});
     const w = wsInfo(o.path); if (w) w.cfg = o.cfg; merge(); setLook("local", {}, {}); toast(`Saved to ${o.path.split("/").pop()}/${o.file || ".greenlight.json"}: commit it to share`, true);
+    lookRedraw();
   } else if (o.op === "info") {
     infoPending.delete(o.path);
     facts.set(o.path, {...o, at: Date.now()});
@@ -4897,15 +4899,14 @@ function offer(){
   const row = el("div", "btns"); row.append(yes, no);
   a.replaceChildren(el("span", "", `Wear the colors ${acct()?.home?.project.split("/").pop() || "this repo"} checked in? Its Local Lights.`), dots, row); a.hidden = false;
 }
-function setLook(l, next = skin, light = skinLight){ skinHist = [...skinHist, {lights, skin, skinLight}].slice(-30); lights = l; skin = next; skinLight = light; paint(); save() }
-// an edit, {dark, light}: each half it sets goes over what that half wears now. The other half keeps only what you made earlier in this look
-// (else it's empty, never a copy of the repo's or your private one), so Save to repo can tell it was never touched
+function setLook(l, next = skin, light = skinLight, u = lookBase){ skinHist = [...skinHist, {lights, skin, skinLight, lookBase}].slice(-30); lights = l; skin = next; skinLight = light; lookBase = u; paint(); save() }
+// an edit, {dark, light}: the colors you set in either half, over the ones you already set in this look
 function editLook(edit){
-  const own = m => anyKey(edit[m] || {}) ? {...wornIn(m), ...edit[m]} : lights === "own" ? wornIn(m) : {};
-  setLook("own", own("dark"), own("light"));
+  const own = lights === "own";
+  setLook("own", {...(own ? skin : {}), ...edit.dark}, {...(own ? skinLight : {}), ...edit.light}, own ? lookBase : lights === "local" ? "local" : "default");
 }
 function undoLook(){ if (!skinHist.length) return;
-  ({lights, skin, skinLight} = skinHist[skinHist.length - 1]); skinHist = skinHist.slice(0, -1); paint(); save() }
+  ({lights, skin, skinLight, lookBase} = skinHist[skinHist.length - 1]); skinHist = skinHist.slice(0, -1); paint(); save() }
 // Colors for this window: wear the app's or the repo's; a premade look; your words; or every color by hand. Each choice is worn at once and
 // the dialog stays (Undo walks back); the preview on the left is this window's own variables, so it's always what you're wearing
 function lookDialog(text = ""){
@@ -4916,7 +4917,7 @@ function lookDialog(text = ""){
    ["local", "Local Lights", !local, local ? `The look ${repo || "this repo"} checked in` : "This window's repo checks in no look"]].forEach(([l, t, off, tip]) => {
     const b = Object.assign(el("button"), {type: "button", textContent: t, disabled: off, title: tip}); b.setAttribute("aria-pressed", l === (lights || "default"));
     b.onclick = again(() => l !== lights && setLook(l)); seg.append(b) });
-  const on = PRESETS.find(o => Object.entries(o.colors).every(([k, v]) => w[k] === v));
+  const on = PRESETS.find(o => Object.entries(presetOf(o)).every(([k, v]) => w[k] === v));
   const pv = h("div", {class: "pv"},
     h("div", {class: "pvh"}, h("h4", null, "Preview"), h("span", null, on?.name || {local: "Local Lights", own: "Your own"}[lights] || "Default")),
     h("div", {class: "mini", role: "img", "aria-label": "Preview of this window's colors"},
@@ -4932,7 +4933,7 @@ function lookDialog(text = ""){
   // premade looks: a click wears it, and the dialog stays to try another
   const pre = el("div", "dz sm");
   PRESETS.forEach(o => {
-    const c = o.colors, b = h("button", {type: "button"},
+    const c = presetOf(o), b = h("button", {type: "button"},
       h("span", {class: "th"}, h("i", {style: `background:${c.hair}`}), h("i", {style: `border-top:2px solid ${c.accent}`})),
       h("span", {class: "nm"}, h("i", {style: `background:${c.accent}`}), h("b", null, o.name)));
     b.style.background = c.strip; b.style.color = c.fg; b.setAttribute("aria-pressed", o === on);
@@ -4946,12 +4947,18 @@ function lookDialog(text = ""){
     probe.style.color = `var(--${k})`; cx.clearRect(0, 0, 1, 1); cx.fillStyle = getComputedStyle(probe).color; cx.fillRect(0, 0, 1, 1);
     return "#" + [...cx.getImageData(0, 0, 1, 1).data.slice(0, 3)].map(n => n.toString(16).padStart(2, "0")).join("");
   };
-  const undoLabel = () => { undo.replaceChildren(ico("undo", 13), `Undo${skinHist.length ? ` (${skinHist.length})` : ""}`); undo.disabled = !skinHist.length };
+  const right = [], saveBtn = home && Object.assign(el("button"), {type: "button", textContent: `Save to ${repo}`});
+  if (saveBtn) { saveBtn.onclick = again(() => saveToRepo(acct())); right.push(saveBtn) }
+  const saveState = () => { if (!saveBtn) return;
+    const p = savePatch(acct()), halves = Object.keys(p.look_edits || {}); saveBtn.disabled = !anyKey(p);
+    saveBtn.title = saveBtn.disabled ? "Nothing new to save: change a color first"
+      : `Write ${halves.length ? `your ${halves.join(" and ")} colors` : "the project's name"} to ${home.path}/${home.cfg_file || ".greenlight.json"}; commit it to share` };
+  const redrawn = () => { undo.replaceChildren(ico("undo", 13), `Undo${skinHist.length ? ` (${skinHist.length})` : ""}`); undo.disabled = !skinHist.length; saveState() };
   document.body.append(probe);
   Object.entries(SKIN).forEach(([k, d]) => {
     const row = el("label"), inp = Object.assign(el("input"), {type: "color", value: hex(k)}), code = el("code", "", hex(k));
     inp.setAttribute("aria-label", d); inp.oninput = () => { preview = {...worn(), [k]: inp.value}; code.textContent = inp.value; paint() };
-    inp.onchange = () => { preview = null; editLook({[lookSide()]: {[k]: inp.value}}); undoLabel() };
+    inp.onchange = () => { preview = null; editLook({[lookSide()]: {[k]: inp.value}}); redrawn() };
     row.append(inp, el("span", "", d[0].toUpperCase() + d.slice(1)), code); ev.append(row);
   });
   probe.remove();
@@ -4961,10 +4968,7 @@ function lookDialog(text = ""){
   side.append(sec(el("h4", "", "Premade"), pre), sec(Object.assign(el("label", "h", "Or describe it"), {htmlFor: "look-ask"}), ask,
     h("p", null, "Start with ", h("code", null, "/design"), " to get a few options to pick from."), err), every);
   const body = el("div", "ccb"); body.append(pv, side);
-  undoLabel(); undo.onclick = again(undoLook);
-  const right = [];
-  if (home) { const halves = Object.keys(lookPatch(home)), b = Object.assign(el("button"), {type: "button", textContent: `Save to ${repo}`,
-    title: `Write ${halves.length ? `this window's ${halves.join(" and ")} colors` : "this look"} to ${home.path}/${home.cfg_file || ".greenlight.json"}; commit it to share`}); b.onclick = again(() => saveToRepo(acct())); right.push(b) }
+  redrawn(); undo.onclick = again(undoLook);
   dlgForm("Colors for this window", body, "", () => {
     const text = box.value.trim(); if (!text) { err.textContent = "Say how it should look."; return false }
     if (restyling) { err.textContent = "Still restyling the last one."; return false }
@@ -4972,19 +4976,18 @@ function lookDialog(text = ""){
   }, () => { preview = null; paint() }, {cls: "big cc", sub: "Sidebar, tabs and menus. Terminals keep their own colors.", head: [seg], left: [undo], right, done: true});
   box.focus();
 }
-// the halves of the repo's look Save to repo changes, as a merge patch (null: a color the repo sets and yours doesn't). Yours: each half you made.
-// Default, picked: the half you're looking at goes back to the app's. Local Lights (or not asked yet): none, the file has it already
-function lookPatch(home){
-  const halves = lights === "own" ? ["dark", "light"].filter(m => anyKey(wornIn(m))) : lights === "default" ? [lookSide()] : [];
-  return Object.fromEntries(halves.map(m => { const mine = wornIn(m), gone = Object.keys(skinOk(half(home.cfg?.look, m))).filter(k => !(k in mine));
-    return [m, {...mine, ...Object.fromEntries(gone.map(k => [k, null]))}] }).filter(([, c]) => anyKey(c)));
+// what Save to repo has to write: only the colors you set (never one you just wear: it may be your private override's), and the project's name if the file lacks it
+function savePatch(a){
+  const cfg = a.home.cfg, edits = lights === "own" ? Object.fromEntries([["dark", skin], ["light", skinLight]].filter(([, c]) => anyKey(c))) : {};
+  return {...(anyKey(edits) ? {look_edits: edits} : {}), ...(!cfg?.name || a.name !== cfg.name ? {name: a.name} : {})};
 }
-// Save to repo: send only this look (and project name when not already matching cfg.name) so stale private overrides or unrelated keys are never written to the repo
 function saveToRepo(a){
-  const look = lookPatch(a.home), patch = anyKey(look) ? {look} : {};
-  if (!a.home.cfg?.name || a.name !== a.home.cfg.name) patch.name = a.name;
-  post({cmd: "tree", op: "cfg", path: a.home.path, text: JSON.stringify(patch, null, 2)});
+  const p = savePatch(a), cfg = a.home.cfg, ed = p.look_edits || {};
+  // a host from before cfg_file writes the text as the whole file, so it gets the whole file
+  const text = a.home.cfg_file ? p : {...cfg, name: a.name, look: {dark: {...skinOk(half(cfg?.look, "dark")), ...ed.dark}, light: {...skinOk(half(cfg?.look, "light")), ...ed.light}}};
+  post({cmd: "tree", op: "cfg", path: a.home.path, text: JSON.stringify(text, null, 2)});
 }
+function lookRedraw(){ const a = !$("dlg").hidden && $("dlg").querySelector("#look-ask"); if (a) lookDialog(a.value) }  // the Colors dialog, if open, shows what changed under it
 function restyle(text){
   const css = getComputedStyle(document.documentElement), now = Object.entries(SKIN).map(([k, d]) => `${k} (${d}): ${css.getPropertyValue("--" + k).trim()}`).join("\n");
   const design = /^\/design\b/i.test(text), ask = text.replace(/^\/design\b\s*/i, "") || "surprise me";
@@ -5004,7 +5007,7 @@ function restyle(text){
 // /design's answer: each option a card in its own colors; choosing one previews it on the whole window, Use this keeps it
 function pickDesign(opts, title = "Pick a design"){
   let sel = 0; const body = el("div", "dz");
-  const pick = i => { sel = i; preview = opts[i].look[lookSide()]; paint(); body.querySelectorAll("button").forEach((b, j) => b.setAttribute("aria-pressed", i === j)) };
+  const pick = i => { sel = i; preview = {...worn(), ...opts[i].look[lookSide()]}; paint(); body.querySelectorAll("button").forEach((b, j) => b.setAttribute("aria-pressed", i === j)) };
   opts.forEach((o, i) => {
     const c = {...worn(), ...o.look[lookSide()]}, b = Object.assign(el("button"), {type: "button"}), dots = el("span", "dots");
     b.append(el("b", "", o.name), dots); b.style.background = c.strip || ""; b.style.color = c.fg || ""; b.style.boxShadow = `inset 0 0 0 1px ${c.hair || "transparent"}`;
@@ -5030,7 +5033,7 @@ const ser = n => n.classList.contains("pane")
   ? {s: n._p.session, ...(n._p.keep ? {keep: true} : {}), ...(n._p.st === "work" ? {st: "work"} : {}), ...(n._p.title && isAgent(n._p) ? {title: normSavedTitle(n._p.title)} : {}), ...(n._p.resume ? {resume: n._p.resume} : {}), ...(agentOf(n._p) ? {agent: agentOf(n._p)} : {})}
   : {col: n.classList.contains("col"), flex: [n.children[0].style.flex, n.children[2].style.flex], kids: [ser(n.children[0]), ser(n.children[2])]};
 let saveT, lastSaved = "";
-const snapObj = () => ({cur: tabs.indexOf(cur), side: sideW, shut: [...shut].filter(k => !k.startsWith("win:") || tabs.some(t => "win:" + t.set === k)), noAskDel, uses, hostOrder, lights, skin, skinLight, skinHist, acct: acctCfg,
+const snapObj = () => ({cur: tabs.indexOf(cur), side: sideW, shut: [...shut].filter(k => !k.startsWith("win:") || tabs.some(t => "win:" + t.set === k)), noAskDel, uses, hostOrder, lights, skin, skinLight, lookBase, skinHist, acct: acctCfg,
   tabs: tabs.map(x => ({ws: x.ws, set: x.set, name: x.name, manual: x.manual, sig: x.sig, auto: x.auto, job: x.job, listed: listed(x) || undefined,
     ...(x.focus ? {focus: x.focus.session} : {}), ...(x.r.classList.contains("zoom") ? {zoom: true} : {}), tree: ser(x.r.firstElementChild)})), autoDone});  // shut: a closed window's fold goes with it
 const snap = () => JSON.stringify(snapObj());
@@ -5078,10 +5081,11 @@ function restore(st){
       $("side").style.width = sideW + "px" }
     (st?.shut || []).forEach(x => shut.add(x)); noAskDel = !!st?.noAskDel; uses = st?.uses || {}; hostOrder = Array.isArray(st?.hostOrder) ? st.hostOrder.filter(h => typeof h === "string") : []; autoDone = st?.autoDone || [];
     if (!treesIn && ONLY?.length === 1 && st?.acct && typeof st.acct === "object") acctCfg = st.acct;  // its look and host before the trees come
-    skin = skinOk(st?.skin); skinLight = skinOk(st?.skinLight);
-    const was = o => ({lights: Object.keys(o).length ? "own" : null, skin: {...localLights(), ...o}});  // ponytail: older layouts kept only your edits over the repo's look
+    const baseOk = u => u === "local" ? u : "default";  // a layout from before `lookBase` kept the whole look, with nothing beneath it
+    skin = skinOk(st?.skin); skinLight = skinOk(st?.skinLight); lookBase = baseOk(st?.lookBase);
+    const was = o => ({lights: Object.keys(o).length ? "own" : null, skin: {...repoLook("dark"), ...o}});  // ponytail: older layouts kept only your edits over the repo's look
     lights = ["local", "default", "own"].includes(st?.lights) ? st.lights : Object.keys(skin).length ? (skin = was(skin).skin, "own") : null;
-    skinHist = (st?.skinHist || []).map(h => h?.skin ? {lights: h.lights, skin: skinOk(h.skin), skinLight: skinOk(h.skinLight)} : {...was(skinOk(h)), skinLight: {}}).slice(-30); paint(); offer();
+    skinHist = (st?.skinHist || []).map(h => h?.skin ? {lights: h.lights, skin: skinOk(h.skin), skinLight: skinOk(h.skinLight), lookBase: baseOk(h.lookBase)} : {...was(skinOk(h)), skinLight: {}, lookBase: "default"}).slice(-30); paint(); offer();
     const savedTabs = Array.isArray(st?.tabs) ? st.tabs : [];
     for (let i = 0; i < savedTabs.length; i++) {
       const t = savedTabs[i];
@@ -5820,13 +5824,13 @@ $("fq").onkeydown = e => {
 $("fhist").onclick = findHistory;
 $("fprev").onclick = () => findGo(-1); $("fnext").onclick = () => findGo(1); $("fx").onclick = () => find(false);
 
-// a model's answer as a pair of halves; one that came with a single set means the window you're looking at
-function pairOf(o){ const d = skinOk(half(o, "dark")), l = skinOk(half(o, "light")); return light && !anyKey(l) ? {dark: {}, light: d} : {dark: d, light: l} }
+// a model's answer as a pair of halves; a single unlabeled set means the window you're looking at
+function pairOf(o){ return o?.dark || o?.light ? {dark: skinOk(o.dark), light: skinOk(o.light)} : {dark: {}, light: {}, [lookSide()]: skinOk(o)} }
 function looked(out){  // the model's answer to a restyle: a JSON object of colors, maybe wrapped in prose or a fence
   restyling = false; let o = null; const s = String(out), a = s.indexOf("["), b = s.indexOf("{");
   try { o = a >= 0 && (b < 0 || a < b) ? JSON.parse(s.slice(a, s.lastIndexOf("]") + 1)) : JSON.parse(s.slice(b, s.lastIndexOf("}") + 1)) } catch { }
   if (Array.isArray(o)) {  // /design: options to pick from
-    const opts = o.slice(0, 6).map(d => ({name: String(d?.name || "Untitled").slice(0, 40), look: pairOf({dark: d?.dark || d?.colors, light: d?.light})})).filter(d => anyKey(d.look[lookSide()]));
+    const opts = o.slice(0, 6).map(d => ({name: String(d?.name || "Untitled").slice(0, 40), look: pairOf(d?.dark || d?.light ? d : d?.colors)})).filter(d => anyKey(d.look[lookSide()]));
     if (!opts.length) return toast("Couldn't design. No usable colors came back. Try again.");
     $("toast").hidden = true; return pickDesign(opts);
   }
@@ -6462,7 +6466,7 @@ window.term = {
   tunnel: (key, st) => { tun.set(key, st); const c = $("card"), pr = !c.hidden && c.querySelector(".ports"); if (pr && facts.get(cardWs)) portsFill(pr, cardWs, facts.get(cardWs)) },
   toast: t => toast(String(t)),
   dwimToast: (t, undo, id) => toast(String(t), undo ? {act: [String(undo), () => post({cmd: "dwimUndo", id})]} : undefined),  // a board command from ⌘J  // not the promise: a dialog it opens waits on you, not on the caller
-  looked: out => { looked(out); const a = !$("dlg").hidden && $("dlg").querySelector("#look-ask"); if (a) lookDialog(a.value) },  // the Colors dialog, if open, shows it
+  looked: out => { looked(out); lookRedraw() },
   projects: o => { projects = Array.isArray(o) ? o.filter(p => p && typeof p.id === "string" && p.id && Array.isArray(p.repos) && Array.isArray(p.dirs)) : [];
     merge(); setTitle(); render(); if (!$("pal").hidden) palRender() },
   // the window is closing for good: every pane's tmux session, for the app to end; nothing is saved after
