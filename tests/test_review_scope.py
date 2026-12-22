@@ -143,14 +143,19 @@ assert orchestrate._review_round(r, r["mr"] | {"sha": ""}) == "" == orchestrate.
 import greenlight
 (greenlight.STATE / "lifecycles").mkdir(parents=True, exist_ok=True)
 (greenlight.STATE / "lifecycles" / "greenlight.md").write_text((greenlight.ROOT / ".greenlight" / "lifecycle.md").read_text())
-RULE = ("If the second re-review still confirms a blocking finding, start a third only when it confirmed fewer blocking findings "
-        "than the first re-review or only distinct new localized findings (not repeating or oscillating on an earlier finding); "
-        "otherwise ask the user. Never start a fourth: if the third still confirms one, ask the user.")
+RULE = ("Three re-reviews is the limit, and it's final: never ask the user for another one. While a re-review confirms a blocking "
+        "finding, fix it, push and re-review, up to the third.")
+PUSH = "Never ask whether to push a tested fix."
+LAST = ("Fix any blocking finding the third confirms too (with a test when it's logic), run the local gates, push through the push gate "
+        "without asking, list it in the PR as fixed after the last review, add the label and move on")
+ASK = ("Ask the user, once it's pushed and before adding the label, only when the third confirmed a security hole, lost or corrupted "
+       "data, or a blocking finding an earlier round had already fixed, and ask about that finding.")
 gl = r | {"project": "cbarraford/greenlight"}
 owner, action, _ = greenlight._check_custom("reviewed", gl["mr"] | {"labels": []}, gl)
-assert owner == "agent" and RULE in action and "each round's confirmed blocking count" in action, action
+assert owner == "agent" and RULE in action and PUSH in action and "each round's confirmed blocking count" in action, action
 gb = orchestrate.brief(gl | {"next": {"step": "reviewed", "owner": owner, "action": action}}, ws_state.blank("rv"))
-assert gb.count("Never start a fourth") == 1 and RULE in gb and "Review scope" in gb, gb
+assert all(gb.count(s) == 1 for s in (RULE, PUSH, LAST, ASK)), gb  # the last round's fix, push and label, and its one question
+assert gb.count("Three re-reviews is the limit") == 1 and RULE in gb and "otherwise ask the user" not in gb and "Review scope" in gb, gb
 assert greenlight._check_custom("reviewed", gl["mr"] | {"labels": ["reviewed"]}, gl) is None  # labelled: the step is done
 
 # main edits the same line, and the author merges it in elsewhere, resolving the conflict to text in neither parent; this
