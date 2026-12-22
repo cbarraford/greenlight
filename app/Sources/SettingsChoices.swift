@@ -11,6 +11,7 @@ struct SettingsChoice: View {
     var theme: DSTheme?  // a Theme choice (§2.6): the window in that theme's colours and UI font, with your accent and Advanced colours
     let choose: () -> Void
     @FocusState private var focused: Bool
+    @StateObject private var hover = Flag()  // not @State: see Config.swift
 
     var body: some View {
         let role = selected ? DS.TypeRole.strong : DS.TypeRole.body
@@ -24,7 +25,7 @@ struct SettingsChoice: View {
                 }
                 .frame(height: 104)
                 .clipShape(RoundedRectangle(cornerRadius: DS.Radius.md))
-                .overlay(RoundedRectangle(cornerRadius: DS.Radius.md).strokeBorder(focused ? edge : line))
+                .overlay(RoundedRectangle(cornerRadius: DS.Radius.md).strokeBorder(hover.on || focused ? edge : line))
                 .overlay {
                     if selected {
                         RoundedRectangle(cornerRadius: DS.Radius.lg)
@@ -48,7 +49,7 @@ struct SettingsChoice: View {
                 }
             }
             .frame(maxWidth: .infinity).contentShape(Rectangle())
-        }.buttonStyle(.plain).focused($focused)
+        }.buttonStyle(.plain).focused($focused).onHover { hover.on = $0 }
             .accessibilityLabel(theme == nil ? title : "\(title) theme")
             .accessibilityHint(subtitle ?? "").accessibilityAddTraits(selected ? .isSelected : [])
     }
@@ -56,7 +57,7 @@ struct SettingsChoice: View {
     private func miniature(_ dark: Bool) -> some View {
         let p = theme.map(themedPalette) ?? DS.palette
         return SettingsMiniature(floor: floor, dark: dark, colors: theme.map { themeAccent($0, surface: p.bgSurface) } ?? accentSet,
-                                 p: p, title: theme.map { ("Greenlight", mono: $0.mono) })
+                                 p: p, titleDesign: theme.map { $0.mono ? .monospaced : .default })
             .padding(.horizontal, DS.Space.s16).padding(.top, DS.Space.s16)
             .background(Color(p.elementHover, dark: dark))
     }
@@ -68,8 +69,8 @@ private struct SettingsMiniature: View {
     let floor: String
     let dark: Bool
     let colors: AccentSet
-    var p = DS.palette  // the colours it's drawn in: the theme you're on, or the one a theme choice offers
-    var title: (String, mono: Bool)?  // a theme choice sets the window's title in that theme's UI font, the one thing bars can't show
+    let p: DSPalette  // the colours it's drawn in: the theme you're on, or the one a theme choice offers
+    let titleDesign: Font.Design?  // a theme choice sets the window's title in that theme's UI font, the one thing bars can't show
 
     private func ink(_ token: DSColor) -> Color { Color(token, dark: dark) }
 
@@ -81,9 +82,9 @@ private struct SettingsMiniature: View {
             }
             .padding(.horizontal, DS.Space.s4).frame(height: DS.Space.s16)
             .overlay {
-                if let title {
+                if let titleDesign {
                     // the bar is a fixed 16pt, so the title stays caption-sized whatever Settings › Text size says
-                    Text(title.0).font(sys(size: DS.TypeRole.caption.size * 13 / fontSize, weight: .medium, design: title.mono ? .monospaced : .default))
+                    Text("Greenlight").font(sys(size: DS.TypeRole.caption.size * 13 / fontSize, weight: .medium, design: titleDesign))
                         .foregroundColor(ink(p.fgDefault)).lineLimit(1)  // the one piece of primary text, so your Text colour shows
                 } else {
                     Capsule().fill(ink(p.borderSubtle)).frame(width: DS.Space.s32, height: 3)

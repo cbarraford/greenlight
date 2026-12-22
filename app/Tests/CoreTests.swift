@@ -1818,6 +1818,52 @@ func runRescanCleanupUnitTests(check: (String, Bool) -> Void) {
     check("rescan: a test run never issues cleanup.py, even with an ssh override set (\(cmds.count) command(s))", scanExit != nil && cleanups() == 0)
 }
 
+/// A theme choice as drawn (§2.6): that theme with your Advanced colours, its title in your Text colour and the theme's UI
+/// font. Nothing here calls applyTheme(), so a tile reading DS.palette shows none of them.
+func runThemeChoiceRenderTests(check: (String, Bool) -> Void) {
+    let keep = customColors
+    defer { customColors = keep }
+    let night = DSPalette.themes[1]
+    /// The 104pt tile's pixels as sRGB triples, without the name under it (that is set in the theme's font too).
+    func shot(_ t: DSTheme, dark: Bool) -> [[CGFloat]] {
+        let view = NSHostingView(rootView: SettingsChoice(title: t.name, selected: false, floor: "greenlight", dark: dark, theme: t) {})
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 200, height: 180), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = view
+        window.orderBack(nil)
+        defer { window.orderOut(nil) }
+        view.layoutSubtreeIfNeeded()
+        spin(until: { false }, secs: 0.3)
+        guard let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return [] }
+        view.cacheDisplay(in: view.bounds, to: rep)
+        let scale = CGFloat(rep.pixelsHigh) / view.bounds.height, top = (view.bounds.height - view.fittingSize.height) / 2
+        return (Int(top * scale)..<Int((top + 104) * scale)).flatMap { y in (0..<rep.pixelsWide).map { x in
+            let c = rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB)
+            return [c?.redComponent ?? 0, c?.greenComponent ?? 0, c?.blueComponent ?? 0]
+        } }
+    }
+    func differ(_ a: [[CGFloat]], _ b: [[CGFloat]]) -> Int {
+        a.isEmpty || a.count != b.count ? -1 : zip(a, b).filter { p, q in zip(p, q).contains { abs($0 - $1) > 0.15 } }.count
+    }
+    func magenta(_ px: [[CGFloat]]) -> Int { px.filter { $0[0] > 0.8 && $0[1] < 0.3 && $0[2] > 0.8 }.count }
+
+    customColors = ["dark": ["canvas": "FF00FF"]]
+    let canvas = shot(night, dark: true), canvasLight = shot(night, dark: false)
+    check("theme choice render: your dark background fills the dark tile (\(magenta(canvas)) px), not the light one (\(magenta(canvasLight)))",
+          magenta(canvas) > 500 && !canvasLight.isEmpty && magenta(canvasLight) == 0)
+
+    customColors = [:]
+    let plain = shot(night, dark: true)
+    customColors = ["dark": ["fg": "FF00FF"]]
+    let title = magenta(shot(night, dark: true))
+    check("theme choice render: the window's title wears your Text colour (\(title) px)", title > 5 && magenta(plain) == 0)
+
+    customColors = [:]
+    let mono = DSTheme(id: night.id, name: night.name, palette: night.palette, contrast: night.contrast, graphite: night.graphite, mono: true)
+    let again = differ(plain, shot(night, dark: true)), font = differ(plain, shot(mono, dark: true))
+    check("theme choice render: a mono theme sets the title in its own font (\(font) px differ, \(again) between two alike)", again == 0 && font > 5)
+}
+
 /// A pointer click still works when an accessibility modifier replaces the Button with an inert element.
 func runSettingsChoiceAccessibilityTest(check: (String, Bool) -> Void) {
     NSApp.finishLaunching()  // --unittest bypasses app.run(). AppKit needs its accessibility server for the last check.

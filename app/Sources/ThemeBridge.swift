@@ -109,14 +109,15 @@ var isDark: Bool { appearanceMode == "auto" ? NSApp.effectiveAppearance.bestMatc
 var theme: Theme { isDark ? darkTheme : lightTheme }
 /// The accent's id ("signal", "teal", "graphite"); a stored pre-redesign swatch migrates once.
 var accentName = ud.string(forKey: "accentName").flatMap { n in accents.contains { $0.id == n } ? n : nil } ?? migratedAccent(ud.string(forKey: "accent"))
-/// The chosen preset accent before any Advanced accent override.
-var baseAccentSet: AccentSet { accents.first { $0.id == accentName } ?? accents[0] }
+/// The chosen preset accent in a theme, before any Advanced accent override.
+func baseAccent(_ t: DSTheme) -> AccentSet { let all = themeAccents(t); return all.first { $0.id == accentName } ?? all[0] }
+var baseAccentSet: AccentSet { baseAccent(themeSet) }
 /// The active accent set, with any per-appearance Advanced "accent" override applied across every token.
 var accentSet: AccentSet { themeAccent(themeSet, surface: DS.Palette.bgSurface) }
 /// The accent as a theme would wear it (Settings' theme previews draw the two you're not on): the chosen preset in that theme,
 /// then the Advanced "accent" override, its tint mixed over that theme's cards.
 func themeAccent(_ t: DSTheme, surface surf: DSColor) -> AccentSet {
-    let all = themeAccents(t), base = all.first { $0.id == accentName } ?? all[0]
+    let base = baseAccent(t)
     let l = customRGB("accent", dark: false), d = customRGB("accent", dark: true)
     guard l != nil || d != nil else { return base }
     let ink = t.palette.fgDefault.light
