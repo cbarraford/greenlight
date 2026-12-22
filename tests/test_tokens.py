@@ -377,3 +377,35 @@ def test_every_theme_passes_the_contrast_checks(spec):
     assert tokens.check_pairs(spec) == [] and tokens.check_scales(spec) == []
     worse = dict(spec, themes={"grey": {"neutral_chroma": 0}, "mud": {"neutral_hue": 60, "neutral_chroma": 0.2, "dark_lift": 0.3}})
     assert any(e.startswith("[mud") for e in tokens.check_pairs(worse) + tokens.check_scales(worse))
+
+
+def test_ci_status_is_teal_in_every_theme(spec):
+    # CI running with no agent on it (DESIGN.md section 2.4) wears the Teal accent's scale: the one declared overlap
+    assert spec["semantic"]["status"]["ci"]["hue"] == "teal" and "teal" in tokens.ACCENT_HUES
+    for th in tokens.themes(spec):
+        c, teal = tokens.resolve(spec, theme=th), tokens.palette(spec, th)["teal"]
+        for m in tokens.MODES:
+            assert (c["status.ci.bg"][m], c["status.ci.fg"][m]) == (teal[m][2], teal[m][10])
+            assert tokens.wcag(c["status.ci.fg"][m], c["status.ci.bg"][m]) >= 4.5
+            assert c["status.ci.bg"][m] != c["status.working.bg"][m]
+    assert "--ds-status-ci-fg:var(--ds-teal-11);" in tokens.css_block(spec, "app/dashboard.html")
+    assert "statusCiFg: DSColor(" in tokens.swift_source(spec)
+
+
+def test_check_pairs_reads_status_words_on_their_tint_and_solids_on_the_ground(spec):
+    spec["semantic"]["status"]["ci"]["bg"] = "teal.9"
+    assert any("status.ci.fg on status.ci.bg" in e for e in tokens.check_pairs(spec))
+    spec["semantic"]["status"]["ci"].update(bg="teal.3", solid="teal.4")
+    errs = tokens.check_pairs(spec)
+    assert any("status.ci.solid on bg.canvas (dark)" in e and "needs 3:1" in e for e in errs)
+    assert not any("status.ci.fg on status.ci.bg" in e for e in errs)
+
+
+def test_accent_guard_still_measures_ci_against_other_accents(spec):
+    spec["semantic"]["status"]["ci"]["hue"] = "signal"  # a status on a primitive scale is measured like any other
+    assert any("accent signal" in e for e in tokens.check_accents(spec))
+
+
+def test_only_ci_may_sit_on_the_teal_accent(spec):
+    spec["semantic"]["status"]["working"]["hue"] = "teal"
+    assert any("accent teal" in e for e in tokens.check_accents(spec))

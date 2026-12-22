@@ -38,6 +38,7 @@ Greenlight is not a neon cockpit, a glassy showcase, a marketing page, or a rain
 | needs you | `ds-status-needs-*` (amber) | diamond with ! (`needs`) | solid |
 | your move | `ds-status-your-move-*` (yellow) | arrow in a circle (`your-move`) | tinted |
 | working | `ds-status-working-*` (blue) | open ring (`working`) | tinted |
+| CI running, no agent on it | `ds-status-ci-*` (teal) | hourglass (`waiting`), still | tinted |
 | crashed / failed | `ds-status-crashed-*` (red) | octagon with × (`crashed`) | solid |
 | queued | `ds-status-queued-*` (neutral) | dotted circle (`queued`) | none |
 | waiting on others | `ds-status-waiting-*` (neutral) | hourglass (`waiting`) | none |

@@ -33,7 +33,7 @@ STEP_JOB = {1: "app background", 2: "subtle background", 3: "element background 
             9: "solid fill", 10: "solid fill on hover", 11: "low-contrast text", 12: "high-contrast text"}
 SCALE_ROLE = {"neutral": "the true-grey scale that carries the interface", "signal": "the brand go-green (the default accent)",
               "amber": "the needs-you status hue", "yellow": "the your-move status hue", "blue": "the working status hue",
-              "red": "the crashed/failed status hue", "clay": "the Claude agent mark's hue", "teal": "the Teal accent option"}
+              "red": "the crashed/failed status hue", "clay": "the Claude agent mark's hue", "teal": "the Teal accent option and the CI status hue"}
 SEM = {
     "bg.canvas": "The window and page ground. Text on it: ds-fg-default, ds-fg-muted.",
     "bg.chrome": "Bars and sidebars. Never lighter than ds-bg-canvas in dark.",
@@ -62,7 +62,8 @@ SEM = {
     "diff.remove.bg": "A removed line's background in a diff.", "diff.remove.fg": "A removed line's text and its - sign.",
 }
 STATUS = {"needs": ("needs you", "diamond with !", True), "your_move": ("your move", "arrow in a circle", False),
-          "working": ("an agent is working", "open ring", False), "crashed": ("crashed or failed", "octagon with x", True),
+          "working": ("an agent is working", "open ring", False),
+          "ci": ("CI is running and no agent is on it", "hourglass, never spinning", False), "crashed": ("crashed or failed", "octagon with x", True),
           "queued": ("queued", "dotted circle", False), "waiting": ("waiting on others", "hourglass", False),
           "done": ("done or merged", "check in a circle", False)}
 PART = {"bg": "tinted background", "border": "border on the tinted background", "solid": "solid fill (dots, hex fills, badges)",
