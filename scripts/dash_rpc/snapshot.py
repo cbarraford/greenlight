@@ -379,6 +379,10 @@ def board_json(*, source: DashDataSource | None = None) -> dict[str, Any]:
     incomplete = scanned is None and bool(members)
     mr_required_steps = (set(BUILTIN) - {"mr_open"}) | {"error", "review"}
     seen_members: set[int] = set()
+    wakes: set[str] = set()
+    if any(r["next"]["step"] == "parked" for r in rows):
+        with contextlib.suppress(Exception):  # unknown: the other hosts don't wait for this one
+            wakes = parking.wakes()
     for r in rows:
         raw_mr = r.get("mr")
         bad_mr = raw_mr is not None and not isinstance(raw_mr, dict)
@@ -415,7 +419,7 @@ def board_json(*, source: DashDataSource | None = None) -> dict[str, Any]:
             "detail": why if (r.get("agent") or {}).get("state") == "waiting" else (nxt.get("action") or why),
             "full_send": (entry.get("since") or 1) if entry else "",  # when it was handed to Chief here; "": it isn't
         }
-        if nxt["step"] == "parked" and parking.wakes(safe_r, blk):
+        if r.get("id") in wakes:
             item["wakes"] = True
         raw_proj = r.get("project")
         if isinstance(raw_proj, str) and _valid_project(raw_proj) and isinstance(proj, str) and raw_proj.casefold() != proj.casefold():

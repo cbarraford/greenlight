@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 import pytest  # noqa: E402
 
+import ade_common  # noqa: E402
 import dash  # noqa: E402
 import dwim  # noqa: E402
 import greenlight  # noqa: E402
@@ -240,6 +241,36 @@ def test_a_board_says_which_parked_rows_its_host_brings_back(ws, monkeypatch):
     assert wakes() == [False]
 
 
+@pytest.mark.parametrize("why", ["paused", "another host's"])
+def test_a_board_never_promises_to_bring_back_a_row_its_tick_leaves_alone(ws, monkeypatch, why):
+    if why == "paused":  # parked by greenlight: no "(parked)" to take out of its goal
+        ws.goal = "Ship it. Pause until #5 merges"
+    ws.asks()
+    row = ws.scan()
+    row["next"]["step"] = "parked"
+    if why != "paused":
+        row["hostId"] = "ssh:box"
+    (greenlight.STATE / "last.json").write_text(json.dumps({"ts": 1, "rows": [row]}))
+    assert [(r["step"], bool(r.get("wakes"))) for r in dash.board_json()["rows"]] == [("parked", False)]
+    assert parking.run([row], {}, [row], time.time_ns()) == []
+
+
+def test_a_board_reads_a_reply_that_ends_in_a_question_as_the_floor_does(ws):
+    said = "Done. Shall I merge?"
+    ws.agent = {"state": "done", "agentType": "claude", "lastAssistantMessage": said, "said": said}
+
+    def scan():
+        row = ws.scan()
+        row["agent"].update(state="waiting", asking={"kind": "reply", "text": said, "said_h": ade_common.said_hash(said)})
+        row["next"].update(owner="me", action=f"agent is waiting on you: {said}")
+        (greenlight.STATE / "last.json").write_text(json.dumps({"ts": 1, "rows": [row]}))
+        return row, [bool(r.get("wakes")) for r in dash.board_json()["rows"]]
+    assert scan()[1] == [True] and ws.on_floor()
+    dash.park("ws", True)  # parked with it: the tick leaves it, so the board mustn't say otherwise
+    row, wakes = scan()
+    assert parking.run([row], {}, [row], time.time_ns()) == [] and wakes == [False] and not ws.on_floor()
+
+
 def test_a_failed_change_never_undoes_a_park_made_meanwhile(ws):
     ws.asks()
     ws.scan()
@@ -292,6 +323,29 @@ def test_an_answer_before_the_park_is_scanned_still_unparks(ws, monkeypatch, how
         assert parking.run([old], {}, [old], 1) == [] and ws.on_floor()
     ws.tick()
     assert ws.goal == "Ship it"
+
+
+@pytest.mark.parametrize("how", ["another question", "another prompt"])
+def test_answering_greenlights_next_question_unparks_it(ws, monkeypatch, how):
+    """Its key is the workspace in both, but it's not what you parked it with."""
+    def question(i):
+        return {"id": i, "key": "w1", "worktree_id": "w1", "question": "Go on?", "options": ["yes"], "answer": None, "closed": None, "via": "ping"}
+    asked = [question("d1")]
+    monkeypatch.setattr(greenlight.decisions, "load", lambda: asked)
+    if how == "another prompt":
+        ws.asks()
+    ws.scan()
+    dash.park("ws", True)
+    assert not ws.on_floor()
+    asked[:] = [question("d2")]
+    if how == "another prompt":
+        ws.asks("And this?")
+        ws.scan()
+    assert ws.on_floor()
+    greenlight.decisions.settle(asked[0], "yes", "ping")
+    ws.agent = {}
+    assert ws.on_floor(), "answered, and back in the rail"
+    assert ws.tick() == ["ws"] and ws.goal == "Ship it"
 
 
 def test_an_answer_whose_unpark_fails_is_still_owed_it(ws, monkeypatch):

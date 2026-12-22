@@ -53,12 +53,13 @@ def says_parked(goal: Any) -> bool:
     return bool(PARKED_RE.search(goal or ""))
 
 
-def open_questions() -> dict[str, dict[str, bool]]:
-    """{worktree id: {decision id: whether it's greenlight's own question about that row's step}} for every question you haven't answered."""
+def open_questions(also: dict[str, Any] | None = None) -> dict[str, dict[str, bool]]:
+    """{worktree id: {decision id: whether it's greenlight's own question about that row's step}} for every question you haven't answered.
+    also: one that counts as open still (you're answering it now)."""
     import decisions  # noqa: PLC0415
     out: dict[str, dict[str, bool]] = {}
-    for r in decisions.load():
-        if decisions.is_open(r):
+    for r in [*decisions.load(), *([also] if also else [])]:
+        if r is also or decisions.is_open(r):
             for wid in _names(r):
                 out.setdefault(wid, {})[str(r.get("id") or r.get("key"))] = r.get("key") == wid
     return out
@@ -93,28 +94,42 @@ def new_need(now: Needs, rec: dict[str, Any] | None) -> bool:
     return bool((rec or {}).get("back")) or not set(facts) <= set((rec or {}).get("held") or [])
 
 
-def wakes(r: dict[str, Any], blocks: Any) -> bool:
-    """Whether this host's next tick brings this parked row back: its board says so, for the other hosts with a copy (_unpark)."""
-    import microtick  # noqa: PLC0415
-    import ws_state  # noqa: PLC0415
-    now = needs(r, blocks, ws_state.load(r.get("card") or r["name"]), open_questions())
-    return new_need(now, records().get(r["id"])) and microtick.orchestrator_enabled()
+def by_hand(r: dict[str, Any], w: dict[str, Any]) -> bool:
+    """A row whose "(parked)" (in w's goal) is this host's to take out: not greenlight's own park, nor another host's row."""
+    import dashboard_rows  # noqa: PLC0415
+    return not r.get("hostId") and dashboard_rows.parked_by_hand(w, r)
 
 
-def _now(wid: str) -> Needs:
-    """What it needs you for this moment: the last scan's row with its live agent, as the snapshot draws it."""
+def current(only: str | None = None, also: dict[str, Any] | None = None) -> dict[str, tuple[bool, Needs]]:
+    """{worktree id: (parked by hand, what it needs you for)} this moment: the last scan's rows with their live agents, as the snapshot
+    draws them. Everything outside the tick that asks (a park, an answer, the board) asks here, so they all agree with the floor."""
     import blocking  # noqa: PLC0415
     import dashboard_rows  # noqa: PLC0415
     import ws_state  # noqa: PLC0415
     dash: Any = importlib.import_module("dash")
     last, live = state_io.read_json(paths.home() / "last.json", {}), dash.live_agents()
+    blocks, asked, out = blocking.cached(), open_questions(also), {}
     for r in dashboard_rows.live_rows(last.get("rows", []) if isinstance(last, dict) else [], live):
-        if r["id"] == wid:
+        if only in (None, r["id"]):
+            w, ag = live[r["id"]]
             dashboard_rows._normalize_row(r)
-            w, ag = live[wid]
             dashboard_rows.update_agent(r, w, ag, time.time() * 1000, False)
-            return needs(r, blocking.cached(), ws_state.load(r.get("card") or r["name"]), open_questions())
-    return {}
+            out[r["id"]] = by_hand(r, w), needs(r, blocks, ws_state.load(r.get("card") or r["name"]), asked)
+    return out
+
+
+def back(only: str | None = None, also: dict[str, Any] | None = None, kind: str = "") -> set[str]:
+    """The worktree ids of the workspaces parked by hand that are on the floor now, as they need you for something new.
+    kind: only those with a need of that kind."""
+    recs = records()
+    return {wid for wid, (parked, now) in current(only, also).items()
+            if parked and new_need(now, recs.get(wid)) and (not kind or kind in now.values())}
+
+
+def wakes() -> set[str]:
+    """Those this host's next tick brings back for good: its board says so, for the other hosts with a copy (_unpark)."""
+    import microtick  # noqa: PLC0415
+    return back() if microtick.orchestrator_enabled() else set()
 
 
 @contextlib.contextmanager
@@ -124,7 +139,7 @@ def changing(wid: str, before: Any, after: Any, again: bool = False) -> Iterator
     was, park = records().get(wid), says_parked(after) and (again or not says_parked(before))
     if park:
         try:
-            held = sorted(_now(wid))
+            held = sorted(current(wid).get(wid, (False, {}))[1])
         except Exception:  # noqa: BLE001 - you can park one whose needs can't be read: it comes back if it has any
             held = []
         mine: dict[str, Any] = {"held": held, "at": time.time_ns()}
@@ -152,7 +167,6 @@ def _unpark(r: dict[str, Any], was: dict[str, Any] | None, boards: dict[str, Any
 def run(rows: list[dict[str, Any]], cards: dict[str, Any], known: list[dict[str, Any]], since: int) -> list[str]:
     """The tick's: unpark each row that needs you for something new; -> their names. known: every row of the last full scan. since: ns,
     from before the rows were read: they say nothing about a park made after it."""
-    import dashboard_rows  # noqa: PLC0415
     import lifestage  # noqa: PLC0415
     import microtick  # noqa: PLC0415
     import peers  # noqa: PLC0415
@@ -160,7 +174,7 @@ def run(rows: list[dict[str, Any]], cards: dict[str, Any], known: list[dict[str,
     boards: dict[str, Any] | None = None
     for r in rows:
         wid, was = r["id"], recs.get(r["id"])
-        if r.get("hostId") or not dashboard_rows.parked_by_hand(r, r):
+        if not by_hand(r, r):
             if was:
                 _set(wid, None, was)
             continue
@@ -190,15 +204,13 @@ def _owe(wid: str, was: dict[str, Any] | None) -> dict[str, Any]:
 
 
 def asking(name: str) -> tuple[dict[str, Any], dict[str, Any] | None] | None:
-    """(the last scan's row, its record) of a parked workspace whose agent waits on you now with something you didn't park it with. Your answer
-    unparks it: the tick that would have can come after the agent has moved on."""
+    """(the last scan's row, its record) of a parked workspace whose agent waits on you now with something you didn't park it with.
+    Your answer unparks it: the tick that would have can come after the agent has moved on."""
     last = state_io.read_json(paths.home() / "last.json", {})
     for r in last.get("rows", []) if isinstance(last, dict) else []:
         if r.get("name") == name:
-            dash: Any = importlib.import_module("dash")
-            live, was = dash.live_agents().get(str(r["id"])), records().get(str(r["id"]))
-            waits = live and says_parked(live[0].get("comment")) and (live[1] or {}).get("state") == "waiting"
-            return (r, was) if waits and new_need(_now(str(r["id"])), was) else None
+            was = records().get(str(r["id"]))
+            return (r, was) if back(r["id"], kind="waiting") else None
     return None
 
 
@@ -211,10 +223,9 @@ def answered(back: tuple[dict[str, Any], dict[str, Any] | None] | None) -> None:
 
 
 def question_answered(rec: dict[str, Any], rows: list[dict[str, Any]]) -> None:
-    """You answered greenlight's question about these workspaces: a parked one it had brought back stays back. The tick writes the goal."""
-    import ws_state  # noqa: PLC0415
-    d, recs, scanned = ws_state.digest(f"asked:{rec.get('id') or rec.get('key')}"), records(), {r.get("id"): r.get("comment") for r in rows}
+    """You answer greenlight's question about these workspaces: a parked one that's back on the floor stays there. The tick writes
+    the goal. rows: the last scan's, a cheap first look."""
+    recs, scanned = records(), {r.get("id"): r.get("comment") for r in rows}
     for wid in _names(rec):  # a record: parked, though the last scan may be from before
-        was, held = recs.get(wid), (recs.get(wid) or {}).get("held") or []
-        if (was or says_parked(scanned.get(wid))) and d not in held and not (held and rec.get("key") == wid):  # as new_need: said again
-            _owe(wid, was)
+        if (wid in recs or says_parked(scanned.get(wid))) and back(wid, rec):
+            _owe(wid, recs.get(wid))
