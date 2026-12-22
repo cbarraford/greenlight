@@ -3493,24 +3493,26 @@ const thenDrop = (anim, el) => anim.finished.catch(() => {}).then(() => el.remov
 const fadeIn = (el, opts) => play(el, [{opacity: 0, offset: 0}], 150, {easing: "ease", ...opts});  // to its own opacity: a dimmed cell stays dim
 const HEX_ON = '.fieldwrap > .cell[data-name],.fieldwrap > .fan';  // what stands on the board: hexes, and stacks (which only move)
 const oneShots = el => el.getAnimations({subtree: true}).filter(a => !(a instanceof CSSAnimation || a instanceof CSSTransition));
-function hexShot(el, run, still, at){  // play a one-shot; `at`: the refresh that rebuilt this cell caught it that far along, so go on from there
-  const now = performance.now(), shot = el._shot = {run, still, at: at ?? now};
-  setTimeout(() => { if (el._shot === shot) el._shot = null }, 360 + shot.at - now);  // it holds the cell it replaced
+function hexShot(el, run, still, at = 0){  // play a one-shot; `at`: how far along the refresh that rebuilt this cell caught it, so go on from there
   run(el);
-  if (at != null) oneShots(el).forEach(a => { a.currentTime = now - at });
+  const shot = el._shot = {run, still, plays: oneShots(el)};
+  if (at) shot.plays.forEach(a => { a.currentTime = at });
+  Promise.allSettled(shot.plays.map(a => a.finished)).then(() => { if (el._shot === shot) el._shot = null });  // it holds the cell it replaced
 }
+const shotAt = shot => Math.min(360, ...shot.plays.filter(a => a.playState !== "finished").map(a => a.currentTime || 0));  // by its own clock, which a press stops; the least, as the old face may still play the turn before
 const onMove = el => ["running", "paused"].includes(el._mv?.playState);  // paused: under a press
-// A press holds the board still until its release: a hex that slides away, turns edge-on or is passed over in between would lose the click.
+// A press holds the hexes still until its release: one that slides away, turns edge-on or is passed over in between would lose the click.
+const hold = {by: new Set(), plays: []};
 addEventListener("pointerdown", e => {
-  const wrap = e.button === 0 && e.target.closest?.(".fieldwrap"), held = wrap ? oneShots(wrap).filter(a => a.playState === "running") : [];
-  if (!held.length) return;
-  held.forEach(a => a.pause());
-  const ends = ["pointerup", "pointercancel", "blur"], go = ev => {
-    if (ev.type === "blur" ? ev.target !== window : ev.pointerId !== e.pointerId) return;  // the press takes the focus off whatever had it: a blur too
-    ends.forEach(t => removeEventListener(t, go, true));
-    setTimeout(() => held.forEach(a => { if (a.playState === "paused") a.play() }), 0);  // after the click, sent in the release's own task
-  };
-  ends.forEach(t => addEventListener(t, go, true));
+  const wrap = e.button === 0 && e.target.closest?.(".fieldwrap");
+  if (!wrap) return;
+  hold.by.add(e.pointerId);
+  for (const a of oneShots(wrap)) if (a.playState === "running") { const at = a.currentTime; a.pause(); a.currentTime = at; hold.plays.push(a) }  // set back: a pause alone waits a frame
+}, true);
+for (const t of ["pointerup", "pointercancel", "blur"]) addEventListener(t, e => {
+  if (t !== "blur") hold.by.delete(e.pointerId);
+  else if (e.target === window) hold.by.clear();  // not an element's: the press itself takes the focus from one
+  setTimeout(() => { if (!hold.by.size) hold.plays.splice(0).forEach(a => { if (a.playState === "paused") a.play() }) }, 0);  // after the click, sent in the release's own task
 }, true);
 const fieldAt = main => {  // the honeycomb's corner in the view: the agent strip above it comes and goes
   const m = main.getBoundingClientRect(), w = main.querySelector(".fieldwrap")?.getBoundingClientRect() || m;
@@ -3550,7 +3552,7 @@ function hexAfter(main, was){
     if (hx?.querySelector(":scope > .step")) o.step = null;  // still at it: no light to put out
     if (el !== o.el && o.st !== el._st) { hexShot(el, e => hexTurn(e, o, still), still); if (el._st === "needs") lead ||= el }
     else if (shot && shot.still !== still) { oneShots(o.el).forEach(a => a.finish()); o.el._shot = null }  // reduced motion went on or off meanwhile: it is over
-    else if (el !== o.el && shot) hexShot(el, shot.run, still, shot.at);
+    else if (el !== o.el && shot) hexShot(el, shot.run, still, shotAt(shot));
     if (o.step && el !== o.el && o.st === el._st) stepOut(o, hx, el._R);
     el._z = o.going && el._st === "needs" ? o.el._z : 0;
     if (el === o.el && Math.hypot(o.x0 - el._x, o.y0 - el._y) < 1) continue;

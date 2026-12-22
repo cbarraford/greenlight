@@ -7513,8 +7513,8 @@ test("board motion: a refresh that redraws a hex picks its trace or flip up wher
   const redraw = (first, then) => page.evaluate(async ([s1, s2]) => {  // both updates in one call: the second must land inside the first one's motion
     const cell = () => document.querySelector(".cell[data-name='m-b']");
     window.mc.update(s1);
-    const was = cell(), t0 = performance.now();
-    while (performance.now() - t0 < 60) await new Promise(r => setTimeout(r, 5));
+    const was = cell(), on = was.getAnimations({subtree: true}).filter(a => !(a instanceof CSSAnimation || a instanceof CSSTransition || a === was._mv));
+    while (Math.max(...on.map(a => a.currentTime)) < 60) await new Promise(r => setTimeout(r, 5));
     window.mc.update(s2);
     const el = cell(), shots = el.getAnimations({subtree: true}).filter(a => !(a instanceof CSSAnimation || a instanceof CSSTransition || a === el._mv));  // its move is its own: that starts again from where the hex is
     return {rebuilt: el !== was, extra: !!el.querySelector(".trace,.hxold"), at: Math.min(...shots.map(a => a.currentTime))};
@@ -7527,6 +7527,14 @@ test("board motion: a refresh that redraws a hex picks its trace or flip up wher
   assert.deepEqual(await settled(page), CLEAN);
   const ask = idleHex("m-b", "needs");
   goesOn(await redraw([a, ask], [a, {...ask, why: "another reason"}]), "flip");
+  assert.deepEqual(await settled(page), CLEAN);
+  const twice = await page.evaluate(([s1, s2, s3]) => {  // a flood near its end, then a flip, then a redraw, at once
+    const cell = () => document.querySelector(".cell[data-name='m-b']");
+    window.mc.update(s1); oneShots(cell()).forEach(a => { a.currentTime = 200 });
+    window.mc.update(s2); window.mc.update(s3);
+    return cell().querySelector(":scope > .hxold > .hx")?.getAnimations()[0]?.currentTime;
+  }, [work, ask, {...ask, why: "one more reason"}].map(p => ({...SNAP, pucks: [a, p]})));
+  assert.ok(twice < 100, `the flip skipped ahead by the flood before it: ${twice}`);
   assert.deepEqual(await settled(page), CLEAN);
   await page.waitForFunction(() => ![...document.querySelectorAll("#main .cell")].some(e => e._shot), null, {timeout: 5000});  // played: it lets go of the hex it replaced
   await boardTo(page, [a, b]); await settled(page);
@@ -7689,49 +7697,73 @@ test("board motion: an open card follows its hex, a flipping hex takes clicks, a
   await page.waitForFunction(() => ui.page?.name === "m-0", null, {timeout: 3000});
 });
 
+// The motion from `ms` on, slowed so the pointer gets there in time on any machine; where the hex stands then, and how far it has to go.
+const slowly = (page, pucks, ms, name) => page.evaluate(([s, ms, name]) => {
+  window.mc.update(s);
+  window.shots = document.querySelector("#main .fieldwrap").getAnimations({subtree: true}).filter(a => !(a instanceof CSSAnimation || a instanceof CSSTransition));
+  shots.forEach(a => { a.playbackRate = .01; a.currentTime = ms });
+  const el = document.querySelector(`#main .cell[data-name='${name}']`), f = el.parentElement.getBoundingClientRect(), r = el.getBoundingClientRect();
+  return {x: r.left + r.width / 2, y: r.top + r.height / 2, R: el._R, go: Math.hypot(r.left - f.left - el._x, r.top - f.top - el._y)};
+}, [{...SNAP, pucks}, ms, name]);
+const stillRuns = page => page.evaluate(() => shots.filter(a => a.playState === "running").length);
+const asks = p => ({...p, state: "needs", agent: {...p.agent, state: "waiting"}});
+
 test("board motion: a press holds the moving board still, so its hex gets the click", async page => {
   const set = Array.from({length: 7}, (_, i) => idleHex("m-" + i, "queued", {step: "s" + i}));
-  const needs = p => ({...p, state: "needs", agent: {...p.agent, state: "waiting"}});
-  // the motion from `ms` on, slowed so the pointer gets there in time on any machine; where the hex stands then, and how far it has to go
-  const slow = (pucks, ms, name) => page.evaluate(([s, ms, name]) => {
-    window.mc.update(s);
-    window.shots = document.querySelector("#main .fieldwrap").getAnimations({subtree: true}).filter(a => !(a instanceof CSSAnimation || a instanceof CSSTransition));
-    shots.forEach(a => { a.playbackRate = .01; a.currentTime = ms });
-    const el = document.querySelector(`#main .cell[data-name='${name}']`), f = el.parentElement.getBoundingClientRect(), r = el.getBoundingClientRect();
-    return {x: r.left + r.width / 2, y: r.top + r.height / 2, R: el._R, go: Math.hypot(r.left - f.left - el._x, r.top - f.top - el._y)};
-  }, [{...SNAP, pucks}, ms, name]);
-  const running = () => page.evaluate(() => shots.filter(a => a.playState === "running").length);
-  const pass = ms => page.evaluate(ms => shots.forEach(a => { if (a.playState === "running") a.currentTime = ms }), ms);  // time goes by for whatever still runs
+  await page.evaluate(() => addEventListener("pointerdown", () => { window.late = shots.some(a => a.pending) }, true));
   const opened = async name => { await page.waitForFunction(n => ui.page?.name === n, name, {timeout: 3000}); await page.keyboard.press("Escape"); await page.waitForFunction(() => !ui.page) };
-
   await boardTo(page, set); await settled(page);
-  const slide = await slow(set.map((p, i) => i === 6 ? needs(p) : p), 0, "m-6");
+  const slide = await slowly(page, set.map((p, i) => i === 6 ? asks(p) : p), 0, "m-6");
   assert.ok(slide.go > 1.5 * slide.R, `the fixture must slide the hex off the pointer: ${JSON.stringify(slide)}`);
   await page.mouse.move(slide.x, slide.y); await page.mouse.down();
-  assert.equal(await running(), 0, "the board moved on under the press");
-  await pass(1000); await page.mouse.up();
+  assert.equal(await stillRuns(page), 0, "the board moved on under the press");
+  assert.equal(await page.evaluate(() => late), false, "the board stopped a frame late");
+  await page.mouse.up();
   await opened("m-6");
 
   await boardTo(page, [set[0]]); await settled(page);
-  const flip = await slow([needs(set[0])], 40, "m-0");
+  const flip = await slowly(page, [asks(set[0])], 40, "m-0");
   await page.mouse.move(flip.x + flip.R * .5, flip.y); await page.mouse.down();
-  await pass(131); await page.mouse.up();  // it would be edge-on now
+  await page.evaluate(() => shots.forEach(a => { if (a.playState === "running") a.currentTime = 131 }));  // what still ran would be edge-on now
+  await page.mouse.up();
   await opened("m-0");
+});
 
+test("board motion: the board goes on after any end of a press, and a long press doesn't use up a motion", async page => {
+  const set = Array.from({length: 7}, (_, i) => idleHex("m-" + i, "queued", {step: "s" + i}));
   await boardTo(page, set); await settled(page);
-  await slow(set.map((p, i) => i === 6 ? needs(p) : p), 0, "m-6");
-  const gap = await page.evaluate(() => {  // a press beside the hexes holds it as well: it may turn into nothing, but the board must go on after it
+  await slowly(page, set.map((p, i) => i === 6 ? asks(p) : p), 0, "m-6");
+  const gap = await page.evaluate(() => {  // beside the hexes: a press that opens nothing
     const r = document.querySelector("#main .fieldwrap").getBoundingClientRect();
     for (let y = r.top + 2; y < r.bottom; y += 4) for (let x = r.left + 2; x < r.right; x += 4) if (document.elementFromPoint(x, y)?.matches(".fieldwrap")) return [x, y];
   });
+  const other = type => page.evaluate(type => {  // a second pointer, or the window
+    if (type === "blur") dispatchEvent(new Event(type));
+    else document.querySelector(type === "pointerdown" ? "#main .fieldwrap" : "body").dispatchEvent(new PointerEvent(type, {pointerId: 7, button: 0, bubbles: true}));
+  }, type);
+  const holds = async what => { await page.waitForTimeout(30); assert.equal(await stillRuns(page), 0, what) };
+  const goesOn = () => page.waitForFunction(() => shots.some(a => a.playState === "running"), null, {timeout: 3000});
   await page.evaluate(() => { document.querySelector("#main .cell[data-name='m-0']").focus(); window.blurs = 0; addEventListener("blur", () => blurs++, {capture: true, once: true}) });
   await page.mouse.move(...gap); await page.mouse.down();
   assert.equal(await page.evaluate(() => blurs), 1, "the fixture must have the press take the focus from a hex");
-  await page.evaluate(() => dispatchEvent(new PointerEvent("pointerup", {pointerId: 99}))); await page.waitForTimeout(30);
-  assert.equal(await running(), 0, "another pointer's release let the board go");
-  await page.mouse.up();
-  await page.waitForFunction(() => shots.some(a => a.playState === "running"), null, {timeout: 3000});
+  await holds("the focus leaving a hex let the board go");
+  await other("pointerup"); await holds("another pointer's release let the board go");
+  await other("pointerdown"); await page.mouse.up(); await holds("one pointer's release let the board go under the other");
+  await other("pointerup"); await goesOn();
+  for (const end of ["pointercancel", "blur"]) { await other("pointerdown"); await holds(`${end}: the board moved on under the press`); await other(end); await goesOn(); await other("pointerup") }
+
   await page.evaluate(() => shots.forEach(a => { a.playbackRate = 1 }));
+  assert.deepEqual(await settled(page), CLEAN);
+  await boardTo(page, [set[0]]); await settled(page);
+  await slowly(page, [asks(set[0])], 40, "m-0");
+  await other("pointerdown"); await page.waitForTimeout(400); await other("pointerup"); await goesOn();
+  const flip = await page.evaluate(s => {
+    const was = document.querySelector(".cell[data-name='m-0']");
+    window.mc.update(s);
+    const el = document.querySelector(".cell[data-name='m-0']");
+    return {rebuilt: el !== was, at: el.querySelector(":scope > .hxold > .hx")?.getAnimations()[0]?.currentTime};
+  }, {...SNAP, pucks: [{...asks(set[0]), why: "another reason"}]});
+  assert.ok(flip.rebuilt && flip.at >= 40 && flip.at < 60, `redrawn after it, the hex lost the rest of its flip: ${JSON.stringify(flip)}`);
   assert.deepEqual(await settled(page), CLEAN);
 });
 
