@@ -304,7 +304,9 @@ extension App {
                     from.dashboardJS.fsWrote(r)
                     return
                 }
-                from.dashboardJS.asked(safeJSONPayload(out, fallback: fb))
+                var r = result.jsonObject() ?? fb
+                r["host"] = h  // whose question: by the time it comes the page may show another copy's
+                from.dashboardJS.asked(r)
             })
 
         case .answer(let name, let text, let chat, let pick, let batch, let rawHost):

@@ -1,4 +1,5 @@
 """parking.py: a parked workspace that needs you comes back to the floor and stays there; one you parked with its need stays parked."""
+import contextlib
 import io
 import json
 import os
@@ -209,14 +210,70 @@ def test_a_copy_another_host_works_on_keeps_this_one_parked(ws, monkeypatch, the
     assert ws.on_floor(), "it needs you either way"
 
 
-@pytest.mark.parametrize("host,waits,unparks", [("aaa", False, False), ("zzz", False, True), ("aaa", True, True)])
-def test_of_two_parked_copies_one_host_brings_its_own_back(ws, monkeypatch, host, waits, unparks):
+@pytest.mark.parametrize("host,need,theirs,unparks", [
+    ("aaa", "block", "none", False),  # the PR's: both hosts see it, and the first by name brings its copy back
+    ("zzz", "block", "none", True),
+    ("aaa", "waiting", "none", True),  # this copy's own: the other host has nothing to bring its copy back for
+    ("aaa", "waiting", "waiting", False),
+    ("zzz", "waiting", "waiting", True),
+    ("aaa", "question", "none", True),
+    ("aaa", "back", "waiting", True)])
+def test_of_two_parked_copies_one_host_brings_its_own_back(ws, monkeypatch, host, need, theirs, unparks):
     monkeypatch.setattr(peers, "here", lambda: "mmm")
-    monkeypatch.setattr(peers, "boards", lambda refresh=False: {"box": {"host": host, "rows": [{"name": "ws", "project": "acme/app", "ref": "#7", "step": "parked"}]}})
-    monkeypatch.setattr("lifestage.blocks", lambda: {} if waits else {"acme/app!7": {"reason": "discussion", "why": "3 threads are waiting on you"}})
-    if waits:  # its own agent's question: no other host can bring that back
+    monkeypatch.setattr(peers, "boards", lambda refresh=False: {"box": {"host": host, "rows": [
+        {"name": "ws", "project": "acme/app", "ref": "#7", "step": "parked", "agent": theirs}]}})
+    monkeypatch.setattr("lifestage.blocks", lambda: {"acme/app!7": {"reason": "discussion", "why": "3 threads are waiting on you"}} if need == "block" else {})
+    if need == "waiting":
         ws.asks()
+    elif need == "question":
+        monkeypatch.setattr("decisions.load", lambda: [{"id": "d1", "key": "@budget:1", "worktree_id": "w1", "answer": None, "closed": None}])
+    elif need == "back":
+        parking._set("w1", {"back": True})
     assert ws.tick() == (["ws"] if unparks else [])
+
+
+def test_a_failed_change_never_undoes_a_park_made_meanwhile(ws):
+    ws.asks()
+    ws.scan()
+    for at, after in enumerate(("Ship it (parked)", "Ship it"), 5):
+        with contextlib.suppress(RuntimeError), parking.changing("w1", ws.goal, after, again=True):
+            parking._set("w1", {"held": ["theirs"], "at": at})
+            if says := parking.says_parked(after):
+                raise RuntimeError(says)
+        assert parking.records() == {"w1": {"held": ["theirs"], "at": at}}, after
+
+
+def test_answering_the_question_you_parked_it_with_doesnt_unpark(ws, monkeypatch):
+    monkeypatch.setattr(dash, "answer", lambda name, text, chat=False, pick=False: {"ok": True})
+    monkeypatch.setattr("sys.stdin", io.StringIO("the first"))
+    ws.asks()
+    ws.scan()
+    dash.park("ws", True)
+    monkeypatch.setattr("decisions.load", lambda: [{"id": "d1", "key": "w1", "worktree_id": "w1", "answer": None, "closed": None}])  # greenlight asks about it too
+    dash.main(["answer", "ws"])
+    assert ws.goal == "Ship it (parked)"
+
+
+@pytest.mark.parametrize("how", ["agent", "question"])
+def test_an_answer_before_the_park_is_scanned_still_unparks(ws, monkeypatch, how):
+    ws.goal = "Ship it"
+    ws.scan()
+    dash.park("ws", True)
+    if how == "agent":
+        monkeypatch.setattr(dash, "answer", lambda name, text, chat=False, pick=False: {"ok": True})
+        monkeypatch.setattr("sys.stdin", io.StringIO("the first"))
+        ws.asks()
+        assert ws.on_floor()
+        dash.main(["answer", "ws"])
+        ws.agent = {}
+    else:
+        rec = {"id": "d1", "key": "@budget:1", "worktree_id": "w1", "question": "Go on?", "options": ["yes"], "answer": None, "closed": None, "via": "ping"}
+        monkeypatch.setattr(greenlight.decisions, "load", lambda: [rec])
+        assert ws.on_floor()
+        greenlight.decisions.settle(rec, "yes", "ping")
+    assert ws.on_floor(), "answered, and back in the rail"
+    ws.tick()
+    assert ws.goal == "Ship it"
 
 
 def test_an_answer_whose_unpark_fails_is_still_owed_it(ws, monkeypatch):

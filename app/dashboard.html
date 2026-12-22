@@ -2320,6 +2320,10 @@ function fsHold(p){  // the full send this puck is held at until a snapshot agre
   if (fsTwin(p) !== t.k) return undefined;
   return !t.at || !p._runHost ? ui.fsing[p.name] : Object.hasOwn(t.at, p._runHost) ? t.at[p._runHost] : undefined;  // own keys only: a host may be called "constructor"
 }
+function fsLetGo(name, h){  // drop one host's hold; the workspace's with no host named (a bad name never left the app), or the last one
+  const at = ui.fsTwinOf[name]?.at;
+  if (at && h && Object.keys(at).some(x => x !== h)) delete at[h]; else { delete ui.fsing[name]; delete ui.fsTwinOf[name] }
+}
 function isFS(p){ const v = fsHold(p); return v === undefined ? !!p.full_send : v }  // fsing: handed over (or back) here, not yet in a snapshot
 const wsKeys = keep => new Set(arr(ui.snap?.pucks).filter(keep).map(fsTwin));  // the workspaces with such a copy. A workspace is in view, or in full send, as a whole: its copies' paths differ, and a filter on one's must not show it in two places
 const fsKeys = () => wsKeys(isFS);
@@ -5302,7 +5306,7 @@ function askState(p){
   if (st && st.chat && !["waiting", "working", "done"].includes(a.state)) st.chat = null;  // it crashed or went away: the chat is over
   if (trustAsking(p)) return {key, loading: false, resp: {kind: "trust", question: String((a.asking && a.asking.text) || a.last || ""), options: []}};
   const reply = a.state === "done" && chatOn(p) && (st.sent ? st.typed == null || since(a.since) > since(st.typed) : !!st.failed);  // its reply ends its turn: a "done" newer than your message (or its turn after one failed over a picker); never a turn you didn't start
-  if ((a.state === "waiting" || reply) && (!st || (st.key !== key && !st.loading && !st.sending) || (st.errAt && !st.loading && !st.sending && Date.now() - st.errAt > ASK_RETRY))) {  // a failed ask tries again: the terminal may just have been busy  // an ask in flight finishes first: its reply, if stale, refetches  // never mid-send: the reply keeps its place in the chat
+  if ((a.state === "waiting" || reply) && (!st || (st.host !== p._runHost && !st.sending) || (st.key !== key && !st.loading && !st.sending) || (st.errAt && !st.loading && !st.sending && Date.now() - st.errAt > ASK_RETRY))) {  // a failed ask tries again: the terminal may just have been busy  // an ask in flight finishes first: its reply, if stale, refetches  // never mid-send: the reply keeps its place in the chat
     const chat = !chatLive(st) ? null : reply ? {...st.chat, at: Date.now()} : st.chat;  // a reply in time carries the chat on, with its own CHAT_KEEP to read and answer it
     ui.ask[p.name] = {key, host: p._runHost, loading: true, resp: null, draft: st && st.host === p._runHost ? st.draft : "", chat};  // another copy asks: what you typed was for the first
     post({cmd: "ask", name: p.name, ...onHost(p)});  // a reply too: the stream cuts the agent's message to 400 characters
@@ -8699,7 +8703,10 @@ window.mc = {
     if (r.waiting === "trust" && ui.acting[r.name]) ui.acting[r.name].fail = `${r.name}: waiting on a trust prompt`;
     acted(r.name, r.ok ? null : r.status || r.error || "it didn't start") },
   parked(r){  // the goal is set; the next snapshot carries it. A failure puts the hex back
-    if (!r.error) return;
+    if (!r.error) {  // parked while its hand-over to Full send was held here: a park takes it out, so no snapshot would settle that hold
+      if (ui.fsing[r.name] && /\(parked\)/i.test(r.goal || "")) { fsLetGo(r.name, r.host); render() }
+      return;
+    }
     for (const k in ui.parking) { const [, name, at] = k.split("\n"); if (name === r.name && (!r.host || !at || at === r.host)) delete ui.parking[k] }  // no host: a refusal before it had one
     render();
   },
@@ -8712,8 +8719,7 @@ window.mc = {
       const at = t?.at, h = r.host;
       const otherOp = !!(at && h && r.op && Object.hasOwn(at, h)) && at[h] !== (r.op === "on");  // that host's hold is the other op's (sent or answered since): it stands
       if (!otherOp) {
-        if (at && h && Object.keys(at).some(x => x !== h)) delete at[h];
-        else { delete ui.fsing[r.name]; delete ui.fsTwinOf[r.name] }  // no host named (a bad name never left the app), or the last one
+        fsLetGo(r.name, h);
       }
       note("Full send didn't change", `${r.name}: ${String(r.error || "no reason given")}`, true); return;
     }
@@ -8838,7 +8844,7 @@ window.mc = {
     render();
   },
   asked(r){
-    const st = ui.ask[r.name]; if (!st) return;
+    const st = ui.ask[r.name]; if (!st || r.host && st.host && r.host !== st.host) return;  // another copy's question: its row moved on to this one's
     if (st.suggesting && !st.loading && !r.suggest && (r.error || r.kind === "prompt")) {  // the second ask: the reply suggestions, after the message already showed (a failed one keeps it)
       st.suggesting = false;
       if (!r.error && st.resp && st.resp.kind === "prompt" && !arr(st.resp.options).length) st.resp = {...st.resp, options: arr(r.options)};

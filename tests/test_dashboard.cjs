@@ -4464,6 +4464,31 @@ test("copies on two hosts: a workspace in Full send is only there, whichever cop
   assert.deepEqual((await posts(page, "answer")).map(m => [m.text, m.host]), [["for the server's", "devbox"]]);
   await page.evaluate(() => { ui.acting = {}; ui.answering = null; render() });
   await view("overview");
+  // the same while the first copy's question is still being fetched: a reply typed then, and the fetch that comes late, are each their own copy's
+  await page.evaluate(() => { ui.ask = {} });
+  await put(true, false, {}, asks);
+  await view("fullsend");
+  await row().locator("button:has-text('Answer')").click();
+  await page.evaluate(() => { window.__posts = [] });
+  await put(true, false, {...asks, agent: {...asks.agent, last: "Ship it?", asking: {text: "Ship it?"}}}, asks);
+  await page.evaluate(() => mc.asked({name: "plan-c", host: "local", kind: "text", question: "Which one?", options: []}));
+  assert.match(await page.textContent(".sheet"), /Ship it\?/);
+  assert.doesNotMatch(await page.textContent(".sheet"), /Which one\?/, "the first copy's question came late and replaced the second's");
+  await page.evaluate(() => mc.asked({name: "plan-c", host: "devbox", kind: "text", question: "Ship it?", options: []}));
+  await page.fill(".sheet #areply", "ship");
+  await page.click(".sheet button:has-text('Send')");
+  assert.deepEqual((await posts(page, "answer")).map(m => [m.text, m.host]), [["ship", "devbox"]]);
+  await page.evaluate(() => { ui.acting = {}; ui.answering = null; ui.ask = {}; render() });
+  // handed to Full send and parked before a snapshot says so: the park ends the hand-over's hold, and it's in the rail
+  await put(false, false, {}, PARKED);
+  await view("overview");
+  await page.click(".cell[data-name='plan-c']", {modifiers: ["Meta"]});
+  await page.evaluate(() => { openPage("plan-c") });
+  await page.click("#wp-park");
+  await page.evaluate(() => { closePage(); mc.parked({ok: true, name: "plan-c", host: "devbox", goal: "Ship it (parked)"}) });
+  assert.deepEqual(await page.evaluate(() => ui.fsing), {}, "no snapshot will ever settle the hand-over");
+  assert.deepEqual(await spots(page), {rail: ["devbox"], floor: []});
+  await page.evaluate(() => { ui.parking = {} });
   // another repo's workspace of the same name stays on the floor
   const s = twins(true, false); s.pucks.push({...s.pucks.find(p => p.name === "plan-c"), full_send: false, project: "acme/other", path: "/w/other/plan-c"});
   await page.evaluate(s => { ui.fsing = {}; ui.fsTwinOf = {}; mc.update(s) }, s);

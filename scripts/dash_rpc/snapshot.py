@@ -845,10 +845,10 @@ def _parked(r: dict[str, Any], w: dict[str, Any], frame: DisplayFrame, card: dic
     import parking  # noqa: PLC0415
 
     if parked_by_hand(w, r):
-        return not parking.new_need(parking.needs(r, frame.blocks, card, frame.questions), frame.parks.get(r["id"])), False
+        return not parking.new_needs(parking.needs(r, frame.blocks, card, frame.questions), frame.parks.get(r["id"])), False
     if (r.get("local") or {}).get("state") == "archived":
         return False, True
-    return False, auto_parked(r, card) and not any(parking.needs(r, frame.blocks, card, frame.questions))
+    return False, auto_parked(r, card) and not parking.needs(r, frame.blocks, card, frame.questions)
 
 
 def _dashboard_puck(

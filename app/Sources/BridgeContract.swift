@@ -656,7 +656,6 @@ struct DashboardJS {
         web.callJS("window.mc && mc.saved", [payload])
     }
     func asked(_ payload: [String: Any]) { web.callJS("window.mc && mc.asked", [payload]) }
-    func asked(_ payload: ValidatedJSON) { web.callJSRawJSON("window.mc && mc.asked", payload) }
     func answered(_ payload: [String: Any]) { web.callJS("window.mc && mc.answered", [payload]) }
     func answered(_ payload: ValidatedJSON) { web.callJSRawJSON("window.mc && mc.answered", payload) }
     func fsWrote(_ payload: [String: Any]) { web.callJS("window.mc && mc.fsWrote", [payload]) }

@@ -281,13 +281,13 @@ def _same_pr(row, url, project, ref):
     return bool(a_projs and b_projs and (a_projs & b_projs) and a_ref and a_ref == b_ref)
 
 
-def has_live_copy(row, boards_map, first=False):
-    """True when a peer's last board has this workspace (its PR, or its name in the same project) and not parked there. first: or parked
-    there too, on a host before this one by name: of two parked copies one host's comes back."""
+def has_live_copy(row, boards_map, also=lambda r: False):
+    """True when a peer's last board has this workspace (its PR, or its name in the same project) and not parked there. also: which rows
+    parked there count too, on a host before this one by name: when a need brings two parked copies back, it's one host's."""
     mr, project = row.get("mr") or {}, str(row.get("project") or "")
     ref = str(mr.get("ref") or "")
     return any(
-        (r.get("step") != "parked" or first and _short(str(got.get("host") or p)) < here()) and (_same_pr(r, mr.get("web_url") or "", project, ref)
+        (r.get("step") != "parked" or also(r) and _short(str(got.get("host") or p)) < here()) and (_same_pr(r, mr.get("web_url") or "", project, ref)
                                        or bool(project) and (r.get("name"), r.get("project")) == (row.get("name"), project))
         for p, got in boards_map.items() for r in got.get("rows") or ())
 
