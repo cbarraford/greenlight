@@ -4975,8 +4975,10 @@ function renderPage(main){
     ml.pipeline = live?.pipeline;
     ml.pipeline_url = live?.pipeline_url;
     ml.jobs = live?.jobs;
-  }
-  const face = ml.pipeline && ui.page.ciSeen === ciSeen(p) ? {...p, mr: {...p.mr, pipeline: ml.pipeline}} : p;  // this open's facts are fresher than the snapshot they were asked from; a remembered reply isn't
+  } else if (ui.page.ciSeen !== ciSeen(p) && ml.pipeline !== p.mr?.pipeline) ml.pipeline = ml.pipeline_url = ml.jobs = undefined;
+  // This open's facts are fresher than the snapshot they were asked from. Once the snapshot moves on, or for a remembered reply, CI facts
+  // that disagree with it are old: the hero, the lifecycle, the summary and the Pipeline row all go by the snapshot.
+  const face = ml.pipeline && p.mr ? {...p, mr: {...p.mr, pipeline: ml.pipeline}} : p;
   const st = p.asked ? p.was : p.state, wait = asking(p), box = wait || chatOn(p), mr = p.mr || {};  // box: a chat shows while the agent replies
   const t = mrTitle(p), m = t.match(/^(\w+(?:\([^)]*\))?!?):\s+(.+)$/);
   const pill = wait ? ["Needs you", "wait"] : st === "crashed" ? ["Crashed", "red"] : st === "done" ? ["Done", "green"]

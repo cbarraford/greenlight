@@ -8659,12 +8659,17 @@ test("CI on the workspace page: a remembered reply never turns a finished pipeli
   const snap = (ts, pipeline) => ({...SNAP, ts, pucks: [ciPuck("open", {sig: "s" + ts, mr: {iid: 9, ref: "#9", title: "T", state: "opened", sha: "a", pipeline, approvals_required: 0}})]});
   const reply = extra => page.evaluate(x => mc.page({name: "open", req: window.__posts.filter(m => m.cmd === "page").at(-1).req, ...x}), extra);
   const teal = () => page.locator(".hero .hx.st-ci").count();
+  const story = () => page.evaluate(() => { const fact = [...document.querySelectorAll(".wp aside.r *")].find(e => !e.children.length && e.textContent === "Pipeline").nextElementSibling, step = [...document.querySelectorAll(".rail li")].find(e => /CI green/.test(e.textContent));
+    return {fact: fact.textContent.trim(), factIcon: fact.querySelector("svg")?.dataset.icon, step: step.textContent.replace("CI green", "").trim(), stepIcon: step.querySelector("svg")?.dataset.icon} });
+  const RUNNING = {fact: "running", factIcon: "waiting", step: "running", stepIcon: "waiting"}, DONE = {fact: "passed", factIcon: "done", step: "success", stepIcon: undefined};
   const open = s => page.evaluate(s => { mc.update(s); openPage("open") }, s);
   await open(snap(2, "running"));
   await reply({facts: {history: [], mr_live: {pipeline: "running"}}});
   assert.equal(await teal(), 1);
+  assert.deepEqual(await story(), RUNNING);
   await page.evaluate(s => mc.update(s), snap(3, "success"));
   assert.equal(await teal(), 0, "the snapshot moved on: the reply before it doesn't count");
+  assert.deepEqual(await story(), DONE);
   await page.evaluate(() => closePage());
   await open(snap(4, "success"));
   assert.equal(await teal(), 0, "reopened on what it remembers");
@@ -8675,6 +8680,13 @@ test("CI on the workspace page: a remembered reply never turns a finished pipeli
   await page.evaluate(s => mc.update(s), snap(6, "success"));  // it finishes while the page still waits for its facts
   await reply({facts: {history: [], mr_live: {pipeline: "running"}}});
   assert.equal(await teal(), 0, "a reply asked for before it finished doesn't count either");
+  assert.deepEqual(await story(), DONE, "nor anywhere else on the page");
+  await page.evaluate(() => closePage());
+  await open(snap(7, "success"));
+  await page.evaluate(s => mc.update(s), snap(8, "running"));  // the other way: a new run starts while it waits
+  await reply({facts: {history: [], mr_live: {pipeline: "success", pipeline_url: "https://e.example/1", jobs: [{name: "lint", status: "success"}, {name: "unit", status: "success"}]}}});
+  assert.equal(await teal(), 1);
+  assert.deepEqual(await story(), RUNNING, "the hero, the lifecycle and the Pipeline row tell one story");
 });
 
 test("CI hex: its words read at 4.5:1 and its outline and track aren't the working blue, in every theme and appearance", async page => {
