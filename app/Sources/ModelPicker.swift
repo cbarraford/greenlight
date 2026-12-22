@@ -190,19 +190,12 @@ struct ModelPicker: View {
             .padding(.horizontal, DS.Space.s8).padding(.top, DS.Space.s16).padding(.bottom, DS.Space.s4)
     }
 
-    /// What clicking the row takes: the favorite as starred, else the model on its best route, at the setting's effort.
-    private func pick(_ row: ModelRow, _ favorite: ModelFavorite?, _ r: ModelPickerRequest) -> ModelFallback {
-        if let favorite { return ModelChain.entry(favorite.model, favorite.effort) }
-        let to = row.routes[0].resolve(desiredEffort: r.effort.wrappedValue)
-        return ModelChain.entry(to.modelId, to.effort)
-    }
-
     private func modelRow(_ row: ModelRow, favorite: ModelFavorite?, _ r: ModelPickerRequest, _ chain: ModelChain) -> some View {
-        let at = chain.index(of: row.id), pick = pick(row, favorite, r)
+        let at = chain.index(of: row.id), pick = chain.pick(row, favorite, effort: r.effort.wrappedValue)
         let used = at == 0 && (favorite == nil || chain.entries[0] == pick)  // a favorite is its model at its own effort
         let id = (favorite.map { "\($0.model)@\($0.effort)" } ?? "") + row.id
-        let route = modelRouteName(at.map { chain.entries[$0].model } ?? pick.model)
-        let detail = favorite.map { [$0.effort.isEmpty ? "" : effortName($0.effort), route].filter { !$0.isEmpty }.joined(separator: ", ") } ?? route
+        let offered = telemetry.modelDiscovery.lists(pick.model, in: telemetry.availableModels)
+        let detail = modelRowDetail(pick, favorite: favorite != nil, offered: offered)
         let fill = used ? DS.Palette.elementActive : DS.Palette.elementHover
         return HStack(spacing: DS.Space.s4) {
             Button { use(pick, exact: favorite != nil, r) } label: {
@@ -210,12 +203,12 @@ struct ModelPicker: View {
                     Image(ds: row.maker.icon, size: iconSize(DS.TypeRole.body.size)).foregroundColor(fg).accessibilityHidden(true)
                     Text(row.name).font(ds(DS.TypeRole.body)).foregroundColor(fg).lineLimit(1).truncationMode(.middle).layoutPriority(1)
                     Spacer(minLength: DS.Space.s8)
-                    Text(detail).font(ds(DS.TypeRole.caption)).foregroundColor(dim).lineLimit(1)
+                    Text(detail).font(ds(DS.TypeRole.caption)).foregroundColor(dim).lineLimit(1).layoutPriority(offered ? 0 : 2)  // a long name gives way to the note
                 }.frame(minHeight: DS.Layout.controlHeightLg).contentShape(Rectangle())
             }
             .buttonStyle(.plain).background(UITestTag(id: "\(favorite == nil ? "use" : "favorite"):\(row.id)")).help(pick.model)
             .accessibilityLabel("Use \(row.name), \(detail)").accessibilityAddTraits(used ? .isSelected : [])
-            star(row, favorite, pick)
+            star(row, ModelFavorite(model: pick.model, effort: pick.effort)).background(UITestTag(id: "\(favorite == nil ? "star" : "unstar"):\(row.id)"))
             place(row, at, used, pick, r)
         }
         .padding(.leading, DS.Space.s8).padding(.trailing, DS.Space.s4)
@@ -228,11 +221,11 @@ struct ModelPicker: View {
         ui.editing = modelRouteKey(r.model.wrappedValue)
     }
 
-    private func star(_ row: ModelRow, _ favorite: ModelFavorite?, _ pick: ModelFallback) -> some View {
-        let saved = favorite.map { [$0] } ?? settings.modelFavorites.filter { row.route(for: $0.model) != nil }
-        return iconButton(saved.isEmpty ? "star" : "star-fill", saved.isEmpty ? "Add \(row.name) to favorites" : "Remove \(row.name) from favorites") {
-            if saved.isEmpty { settings.modelFavorites.append(ModelFavorite(model: pick.model, effort: pick.effort)) }
-            else { settings.modelFavorites.removeAll { saved.contains($0) } }
+    /// Stars exactly what the row takes: the same model at another effort, or on another route, is its own favorite.
+    private func star(_ row: ModelRow, _ f: ModelFavorite) -> some View {
+        let on = settings.modelFavorites.contains(f), what = f.effort.isEmpty ? row.name : "\(row.name) at \(effortName(f.effort))"
+        return iconButton(on ? "star-fill" : "star", on ? "Remove \(what) from favorites" : "Add \(what) to favorites") {
+            settings.modelFavorites = togglingFavorite(f, in: settings.modelFavorites)
         }
     }
 

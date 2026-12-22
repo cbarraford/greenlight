@@ -1126,9 +1126,30 @@ def verify_settings_fit(ui1: uitest.UITestSession, shot_dir: Path) -> None:
 def verify_picker_clicks(ui1: uitest.UITestSession) -> None:
     """Real clicks, through the settings' own bindings: the row's button opens the window, a plus adds, a row and a favorite are used."""
     def clicked(what: str, window: str = "modelPicker") -> dict:
-        press(ui1, f"click:id:{what}@{window}")
+        deadline = time.time() + 5  # the window's list draws a moment after it opens
+        while (r := ui1.action("press", steps=[f"click:id:{what}@{window}"])).get("errors") == [f"no control: id:{what}"] and time.time() < deadline:
+            time.sleep(0.2)
+        assert r["ok"], r
         time.sleep(0.3)
         return ui1.action("modelPicker")
+
+    # Stars: a model in the chain is starred as the chain has it, and each effort is its own favorite
+    assert ui1.action("models", fallbacks=[["claude", "claude-sonnet-5-5", "low"]])["ok"]
+    r = ui1.action("modelPicker", path="chat")
+    model, effort = r["chain"][0]
+    other = [model, "low" if effort != "low" else "high"]
+    # In the maker's own list the rows stay put (the Favorites section moves them)
+    assert model == "claude-opus-5-5" and ui1.action("modelPicker", favorites=[other], to="anthropic")["ok"], r
+    time.sleep(0.5)
+    r = clicked("star:claude-sonnet-5.5")
+    assert r["favorites"] == [other, ["claude-sonnet-5-5", "low"]], r
+    r = clicked("star:claude-opus-5.5")
+    assert r["favorites"] == [other, ["claude-sonnet-5-5", "low"], [model, effort]], r
+    r = clicked("star:claude-opus-5.5")
+    assert r["favorites"] == [other, ["claude-sonnet-5-5", "low"]], r
+    assert ui1.action("modelPicker", to="favorites")["ok"]
+    r = clicked("unstar:claude-sonnet-5.5")
+    assert r["favorites"] == [other] and len(r["chain"]) == 2, r
 
     assert ui1.action("modelPicker", reset=True, favorites=[["claude-opus-5-5", "high"]])["ok"]
     assert ui1.action("models", fallbacks=[])["ok"]
@@ -1141,18 +1162,48 @@ def verify_picker_clicks(ui1: uitest.UITestSession) -> None:
     assert [m for m, _ in r["chain"]] == ["claude-haiku-5-5", "claude-opus-5-5", "claude-sonnet-5-5"], r
     r = clicked("favorite:claude-opus-5.5")
     assert r["chain"][0] == ["claude-opus-5-5", "high"] and len(r["chain"]) == 3 and not r["automatic"], r
-    print("ok  Model picker by hand: the Settings button opens it; plus, row and favorite clicks save, two failovers from one provider")
+    print("ok  Model picker by hand: the Settings button opens it; star, plus, row and favorite clicks save, two failovers from one provider")
+
+
+def verify_prompt_picker(ui1: uitest.UITestSession) -> None:
+    """A repository prompt's picker closes when Settings goes to the same prompt in another repository: its clicks would go there."""
+    assert ui1.home
+    files = {ui1.home / "prompts" / r / "agents.json": m for r, m in (("widgets", "claude-opus-5-5"), ("gadgets", "claude-sonnet-5-5"))}
+    try:
+        for f, m in files.items():
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text(json.dumps({"review": {"model": m, "effort": "high"}}))
+        assert ui1.action("openSettings", path="widgets/review")["ok"]
+        deadline, y = time.time() + 20, 0  # the row is under the prompt, there once `prompt-get` answers
+        while not (r := ui1.action("modelPicker"))["open"] and time.time() < deadline:
+            assert ui1.action("scroll", window="settings", height=y)["ok"]
+            time.sleep(0.4)
+            ui1.action("press", steps=["click:id:model:Review model@settings"])
+            time.sleep(0.3)
+            y = (y + 150) % 900
+        assert r["title"] == "Review model" and r["chain"] == [["claude-opus-5-5", "high"]], r
+        assert ui1.action("openSettings", path="gadgets/review")["ok"]
+        deadline = time.time() + 10
+        while (r := ui1.action("modelPicker"))["open"] and time.time() < deadline:
+            time.sleep(0.2)
+        assert not r["open"] and not r["visible"], ("the picker closes with its repository", r)
+    finally:
+        for f in files:
+            f.unlink(missing_ok=True)
+    print("ok  Model picker: a repository prompt's closes when Settings goes to another repository")
 
 
 def verify_model_picker(ui1: uitest.UITestSession, shot_dir: Path) -> None:
     """The picker's own window: it opens on a setting, keeps two failovers from one provider, shows every state in light and dark,
     and closes with Settings."""
     verify_picker_clicks(ui1)
+    verify_prompt_picker(ui1)
+    assert ui1.action("openSettings", tab="Chat & voice")["ok"]
     chain = [["claude", "claude-sonnet-5-5", "medium"], ["claude", "claude-haiku-5-5", "low"], ["codex", "gpt-6.2-sol", "high"]]
     states = {
         "chain": {"path": "chat"}, "automatic": {"path": "chat"}, "favorites": {"path": "chat", "to": "favorites"}, "more": {"path": "chat", "to": "anthropic", "more": True},
         "search": {"path": "chat", "text": "opus"}, "nomatch": {"path": "chat", "text": "zzz"}, "nofavorites": {"path": "chat", "to": "favorites", "favorites": []},
-        "one": {"path": "fullsend"}, "limited": {"path": "pages"}, "none": {"path": "chat"}, "missing": {"path": "chat"},
+        "one": {"path": "fullsend"}, "limited": {"path": "pages"}, "none": {"path": "chat"}, "missing": {"path": "chat", "favorites": [[GONE_MODEL, ""], ["claude-opus-5-5", "high"]]},
     }
     for slug, how in states.items():
         saved = {"resetFallbacks": True} if slug == "automatic" else {"fallbacks": {"none": [], "missing": [["opencode", GONE_MODEL], *chain[:1]]}.get(slug, chain)}

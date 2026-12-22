@@ -487,7 +487,7 @@ enum ModelTier: Sendable {
     case fast
 }
 
-/// One per-provider (per-harness) fallback model + effort entry, used when the primary hits a 5-hour or weekly cap.
+/// One failover: a model and its effort, used when the one before it hits a 5-hour or weekly cap.
 struct ModelFallback: Codable, Equatable, Hashable, Sendable, Identifiable {
     var id: String { modelRouteKey(model) }
     let harness: String
@@ -798,6 +798,12 @@ struct ModelRow: Identifiable, Equatable, Sendable {
     }
 }
 
+/// The end of a picker row: what runs `pick`, or that nothing does now. A favorite starts with its effort.
+func modelRowDetail(_ pick: ModelFallback, favorite: Bool, offered: Bool) -> String {
+    let effort = favorite && !pick.effort.isEmpty ? effortName(pick.effort) + ", " : ""
+    return effort + (offered ? modelRouteName(pick.model) : effort.isEmpty ? "Not offered now" : "not offered now")
+}
+
 /// Who makes `model`, whichever harness runs it.
 func modelMaker(_ model: String) -> ModelManufacturer {
     let key = modelKey(model)
@@ -826,8 +832,11 @@ func buildModelRows(from raw: [(String, String)], using: [String], where keep: (
         at[key] = rows.count
         rows.append(ModelRow(id: key, name: cleanModelName(choice.id), maker: modelMaker(choice.id), routes: [choice]))
     }
-    for i in rows.indices {  // the maker's own CLI first; the sort keeps the list's order within one harness
+    let offered = Set(raw.map { modelRouteKey($0.1) })
+    for i in rows.indices {  // routes on offer first, then the maker's own CLI; the sort keeps the list's order within one harness
         rows[i].routes = rows[i].routes.enumerated().sorted { a, b in
+            let live = offered.contains(modelRouteKey(a.element.id))
+            if live != offered.contains(modelRouteKey(b.element.id)) { return live }
             let x = harnessFallbackOrder.firstIndex(of: a.element.harness) ?? .max, y = harnessFallbackOrder.firstIndex(of: b.element.harness) ?? .max
             return x == y ? a.offset < b.offset : x < y
         }.map(\.element)
@@ -846,13 +855,17 @@ func buildModelRows(from raw: [(String, String)], using: [String], where keep: (
                 || (newest[f.family] == f.version && (maker == .other || own.isEmpty || own.contains { $0.id == r.id }))
         }
         // Families in the list's order, the newest of each first
-        let families = mine.map { modelFamily($0.id).family }
-        return mine.enumerated().sorted { a, b in
-            let x = modelFamily(a.element.id), y = modelFamily(b.element.id)
-            if x.family != y.family { return families.firstIndex(of: x.family)! < families.firstIndex(of: y.family)! }
-            let order = x.version.compare(y.version, options: .numeric)
-            return order == .orderedSame ? a.offset < b.offset : order == .orderedDescending
-        }.map(\.element)
+        var first = [String: Int]()
+        let keyed = mine.enumerated().map { i, r -> (row: ModelRow, family: Int, version: String, at: Int) in
+            let f = modelFamily(r.id), family = first[f.family] ?? i
+            first[f.family] = family
+            return (r, family, f.version, i)
+        }
+        return keyed.sorted { a, b in
+            if a.family != b.family { return a.family < b.family }
+            let order = a.version.compare(b.version, options: .numeric)
+            return order == .orderedSame ? a.at < b.at : order == .orderedDescending
+        }.map(\.row)
     }
 }
 
@@ -875,10 +888,19 @@ struct ModelChain: Equatable, Sendable {
     var failovers: [ModelFallback]? { automatic ? nil : Array(entries.dropFirst()) }
     func index(of key: String) -> Int? { entries.firstIndex { modelKey($0.model) == key } }
 
+    /// What a picker row takes: the favorite as starred, else the model as the chain has it, else its best route at `effort`.
+    func pick(_ row: ModelRow, _ favorite: ModelFavorite?, effort: String) -> ModelFallback {
+        if let favorite { return Self.entry(favorite.model, favorite.effort) }
+        if let i = index(of: row.id) { return entries[i] }
+        let to = row.routes[0].resolve(desiredEffort: effort)
+        return Self.entry(to.modelId, to.effort)
+    }
+
     /// Makes `pick` the model: moved up if it's a failover already, else in place of the current one.
     /// `exact` (a favorite): with `pick`'s own effort and route, not the ones it has in the chain.
     mutating func use(_ pick: ModelFallback, exact: Bool = false) {
-        guard let i = index(of: modelKey(pick.model)) else { entries[0] = pick; return }
+        // Its own route first: a chain saved before the picker can have the model on two routes
+        guard let i = entries.firstIndex(where: { $0.id == pick.id }) ?? index(of: modelKey(pick.model)) else { entries[0] = pick; return }
         let old = entries.remove(at: i)
         entries.insert(exact ? pick : old, at: 0)
     }

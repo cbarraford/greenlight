@@ -764,7 +764,8 @@ extension SettingsView {
                 })) { Text("Choose").tag(true); Text("Default").tag(false) }.pickerStyle(.segmented).labelsHidden().fixedSize()
             }
             if !rs.promptModel.isEmpty {
-                ruled(ModelSelector(c: c, title: "\(kindName) model", hint: "Any harness: Claude Code, Codex, Antigravity, OpenCode, Pi or Gemini CLI.", model: $rs.promptModel, effort: $rs.promptEffort, tier: .capable))
+                ruled(ModelSelector(c: c, title: "\(kindName) model", hint: "Any harness: Claude Code, Codex, Antigravity, OpenCode, Pi or Gemini CLI. Save prompt keeps your choice.", model: $rs.promptModel, effort: $rs.promptEffort, tier: .capable)
+                    .id(rs.repo))  // the same prompt in another repository is another setting: its picker closes
             }
         }
         saveRow("Save prompt", rs.saveReview)

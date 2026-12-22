@@ -34,8 +34,9 @@ func checkModelPicker(_ raw: [(String, String)], check: (String, Bool) -> Void) 
                                      effort: Binding(get: { effort }, set: { effort = $0; writes += 1 }),
                                      fallbacks: Binding(get: { saved }, set: { saved = $0; writes += 1 }))
     func edit(_ change: (inout ModelChain) -> Void) { var c = request.chain(in: raw); change(&c); request.save(c) }
+    ModelPickerState.shared.open(request); ModelPickerState.shared.close()
     edit { _ in }
-    check("picker: opening and closing writes nothing, and automatic stays automatic", writes == 0 && saved == nil && request.chain(in: raw).automatic)
+    check("picker: opening and closing, or an edit that changes nothing, writes nothing, and automatic stays automatic", writes == 0 && saved == nil && request.chain(in: raw).automatic)
     edit { $0.use(ModelChain.entry("claude-sonnet-5-5", "high")) }
     check("picker: another model leaves the failovers automatic", model == "claude-sonnet-5-5" && saved == nil)
     edit { $0.use(ModelChain.entry("claude-opus-5-5", "high")); $0.add(ModelChain.entry("claude-sonnet-5-5", "medium")); $0.add(ModelChain.entry("claude-haiku-5-5", "low")) }
@@ -55,8 +56,31 @@ func checkModelPicker(_ raw: [(String, String)], check: (String, Bool) -> Void) 
     check("picker: a model from another provider replaces the current one and leaves the failovers as shown", model == "gpt-6.2-sol" && saved?.map(\.model) == ["claude-opus-5-5"])
     edit { $0.add(ModelChain.entry("agy:claude-opus-5-5-high", "high")); $0.replace(1, with: ModelChain.entry("gpt-6.2-sol", "low")) }
     check("picker: a model is in the chain once", saved?.map(\.model) == ["claude-opus-5-5"])
+    edit { $0.replace(1, with: ModelChain.entry("agy:claude-opus-5-5-high", "high")) }
+    check("picker: a failover's effort and route change in place", saved == [ModelChain.entry("agy:claude-opus-5-5-high", "high")] && model == "gpt-6.2-sol")
+    edit { $0.replace(0, with: ModelChain.entry("gpt-6.2-sol", "low")) }
+    check("picker: the model's effort changes in place", model == "gpt-6.2-sol" && effort == "low" && saved?.map(\.model) == ["agy:claude-opus-5-5-high"])
     edit { $0.remove(at: 1); $0.remove(at: 0) }
     check("picker: no failovers is saved as none, and the last model stays", saved == [] && model == "gpt-6.2-sol")
     edit { $0.useAutomatic() }
     check("picker: automatic clears the saved list", saved == nil)
+
+    // What a row takes, and a chain from before the picker: one model on two routes
+    let two = ModelChain(model: "claude-opus-5-5", effort: "high", failovers: [ModelChain.entry("agy:claude-opus-5-5-high", "high")])
+    var swapped = two
+    swapped.use(ModelChain.entry("agy:claude-opus-5-5-high", "high"), exact: true)
+    check("picker: a favorite moves up the entry on its own route, and keeps the one on the other",
+          swapped.entries.map(\.model) == ["agy:claude-opus-5-5-high", "claude-opus-5-5"])
+    let agy = ModelChain(model: "gpt-6.2-sol", effort: "max", failovers: [ModelChain.entry("agy:claude-opus-5-5-low", "low")])
+    let older = rows.first { $0.name == "Claude Opus 4.8" }, star = ModelFavorite(model: "claude-opus-5-5", effort: "medium")
+    check("picker: a row takes the chain's own route and effort, a favorite its own, any other the best route at the setting's effort",
+          opus.map { agy.pick($0, nil, effort: "max") } == ModelChain.entry("agy:claude-opus-5-5-low", "low")
+          && opus.map { agy.pick($0, star, effort: "max") } == ModelChain.entry("claude-opus-5-5", "medium")
+          && older.map { agy.pick($0, nil, effort: "max") } == ModelChain.entry("claude-opus-4-8", "max"))
+    let foreign = buildModelRows(from: [("x", "opencode:opencode/claude-opus-5-5")], using: ["claude-opus-5-5"]).first { $0.name == "Claude Opus 5.5" }
+    check("picker: a route no tool offers comes after one on offer, whoever makes it", foreign?.routes.map(\.harness) == ["opencode", "claude"])
+    let gone = ModelChain.entry("claude-opus-5-5", "high")
+    check("picker: a row's end is its route, a favorite's effort first, or that no tool offers it",
+          modelRowDetail(gone, favorite: false, offered: true) == "Claude Code" && modelRowDetail(gone, favorite: true, offered: true) == "High, Claude Code"
+          && modelRowDetail(gone, favorite: false, offered: false) == "Not offered now" && modelRowDetail(gone, favorite: true, offered: false) == "High, not offered now")
 }
