@@ -84,7 +84,7 @@ private struct SettingsMiniature: View {
                 if let title {
                     // the bar is a fixed 16pt, so the title stays caption-sized whatever Settings › Text size says
                     Text(title.0).font(sys(size: DS.TypeRole.caption.size * 13 / fontSize, weight: .medium, design: title.mono ? .monospaced : .default))
-                        .foregroundColor(ink(p.fgMuted)).lineLimit(1)
+                        .foregroundColor(ink(p.fgDefault)).lineLimit(1)  // the one piece of primary text, so your Text colour shows
                 } else {
                     Capsule().fill(ink(p.borderSubtle)).frame(width: DS.Space.s32, height: 3)
                 }
