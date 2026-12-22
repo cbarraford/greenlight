@@ -138,7 +138,10 @@ def test_a_pr_another_host_drives_is_left_to_it(gl_home: Path, tmp_path: Path, m
     assert orchestrate.ours([row]) == [row]
     state[0] = ("far", "drives")
     dash.fullsend_op("off", "ws-7")
-    assert orchestrate.ours([row]) == [row]  # not in full send here: as before
+    assert orchestrate.ours([row]) == []  # not in full send here either: the other host still drives it
+    assert audit._cmd_gate_push(str(wt), None, True, False) == 4
+    for state[0] in (("far", "unreachable"), None):  # nobody says they drive it: this copy goes on
+        assert orchestrate.ours([row]) == [row]
 
 
 def test_a_tick_never_acts_on_a_pr_another_host_drives(gl_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

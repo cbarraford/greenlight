@@ -4218,9 +4218,11 @@ def _phase_promotions():
 
 
 def ours(rows):
-    """The rows this host acts on: a Full send PR another host drives waits, with no launch, push or question about it here."""
+    """The rows this host acts on: a PR another host drives in Full send waits, with no launch, push or question about it
+    here, whether or not this host's copy is in Full send too."""
     import peers  # noqa: PLC0415
-    boards_map = peers.boards(refresh=True) if peers.peers() and any(fullsend.entry(r) and (r.get("mr") or {}) for r in rows) else None
+    open_pr = any(r.get("mr") and r["mr"].get("state") not in ("merged", "closed") for r in rows)
+    boards_map = peers.boards(refresh=True) if open_pr and peers.peers() else None
     kept, held_back = [], 0
     for r in rows:
         why = fullsend.peer_hold(r, boards_map=boards_map)
@@ -4228,7 +4230,7 @@ def ours(rows):
             kept.append(r)
             continue
         held_back += 1
-        if r.get("card"):
+        if r.get("card") and fullsend.entry(r):  # only a Full send card shows the note, and clears it
             _record_wait(r, {"state": "sibling", "status": f"Waiting on another host · {why}"})
     if held_back:
         diag.event("guard", guard="concurrency", did="peer_hold", n=held_back)
