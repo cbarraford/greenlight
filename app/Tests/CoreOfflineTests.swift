@@ -1038,6 +1038,17 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
           && Diag.classify("") == "none" && Diag.classify("weird") == "other"
           && Diag.verb("python3 /x/scripts/dash.py task repos") == "dash.task"
           && Diag.verb("echo hi") == "shell" && Diag.cpu() >= 0 && Diag.rss() > 0)
+    func parkOf(_ b: [String: Any]) -> [String] {
+        guard case .park(let name, let on, let h)? = DashboardCommand.decode(b) else { return [] }
+        return [name, on ? "on" : "off", h ?? "nil"]
+    }
+    if case .answer(_, _, _, _, _, let h)? = DashboardCommand.decode(["cmd": "answer", "name": "ws", "text": "yes", "host": "local"]),
+       case .ask(_, _, _, _, _, let k)? = DashboardCommand.decode(["cmd": "ask", "name": "ws"]) {
+        check("bridge: an answer carries the copy's host, and a question asked of a one-host snapshot none", h == "local" && k == nil)
+    } else { check("bridge: an answer and a question decode", false) }
+    check("bridge: a park carries the copy's host, and none from a one-host snapshot",
+          parkOf(["cmd": "park", "name": "ws", "on": true, "host": "local"]) == ["ws", "on", "local"]
+          && parkOf(["cmd": "park", "name": "ws", "on": false]) == ["ws", "off", "nil"] && parkOf(["cmd": "park", "name": "ws"]) == [])
     check("diag: verb names dash.py tree's op, only the ops the app sends, never a path",
           Diag.verb("python3 /x/scripts/dash.py tree info '/w/a b'") == "dash.tree.info"
           && Diag.verb("python3 /x/scripts/dash.py tree rm '/w/a' --force") == "dash.tree.rm"

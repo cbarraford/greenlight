@@ -492,6 +492,7 @@ def apply(o):
     """Run a direct plan's actions in parallel. Goal edits record what they replaced, for undo."""
     import dash
     import greenlight
+    import parking
     t0 = time.monotonic()
     acts = [a for a in o.get("actions") or [] if isinstance(a, dict) and a.get("verb") in VERBS and isinstance(a.get("ws"), str)]
     if not acts:
@@ -597,6 +598,7 @@ def apply(o):
             if a["verb"] in ("unpark", "release") and (not isinstance(a.get("expected_goal"), str) or before != a["expected_goal"]):
                 return {"ws": a["ws"], "error": "goal changed since planning"}
             after = _goal_after(a["verb"], before)
+            parking.goal_set(w["worktreeId"], before, after, again=a["verb"] == "park")
             if after == before:
                 return {"ws": a["ws"], "unchanged": True}
             edit = {"ws": a["ws"], "id": w["worktreeId"], "before": before, "after": after}
@@ -648,6 +650,7 @@ def undo(uid):
     """Put each goal back, unless someone edited it since (then it's left, and said)."""
     import dash
     import greenlight
+    import parking
     if not re.fullmatch(r"[0-9a-f]{12}", uid or ""):
         return {"error": "bad undo id"}
     f = _dwim() / "undo" / f"{uid}.json"
@@ -667,6 +670,7 @@ def undo(uid):
                 unresolved.append(e)
                 continue
             greenlight.orca("worktree", "set", "--worktree", f"id:{e['id']}", "--comment", e["before"])
+            parking.goal_set(e["id"], e["after"], e["before"])
             back.append(e["ws"])
             try:
                 _note(e["ws"], f"undid: “{rec.get('text', '')}”")

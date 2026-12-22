@@ -660,6 +660,18 @@ class DisplayFrame:
         return blocking.cached()
 
     @cached_property
+    def questions(self) -> dict[str, str]:
+        import parking  # noqa: PLC0415
+
+        return parking.open_questions()
+
+    @cached_property
+    def park_holds(self) -> dict[str, str]:
+        import parking  # noqa: PLC0415
+
+        return parking.holds()
+
+    @cached_property
     def cleanup_skipped(self) -> dict[str, Any]:
         return _default_read_cleanup_skipped()
 
@@ -828,6 +840,17 @@ def _full_send_status(row: dict[str, Any], card: dict[str, Any], agent: dict[str
     return ""
 
 
+def _parked(r: dict[str, Any], w: dict[str, Any], frame: DisplayFrame, card: dict[str, Any]) -> tuple[bool, bool]:
+    """(parked by hand, parked by greenlight). One that needs you is on the floor, unless you parked it with that need (parking.py)."""
+    import parking  # noqa: PLC0415
+
+    if parked_by_hand(w, r):
+        return r["id"] in frame.park_holds or not parking.need(r, frame.blocks, card, frame.questions), False
+    if (r.get("local") or {}).get("state") == "archived":
+        return False, True
+    return False, auto_parked(r, card) and not parking.need(r, frame.blocks, card, frame.questions)
+
+
 def _dashboard_puck(
     r: dict[str, Any],
     w: dict[str, Any],
@@ -857,8 +880,7 @@ def _dashboard_puck(
         if s["key"] not in greenlight.BUILTIN
     }
     page_data = resolve("cached_page", cached_page, source=source)(r["name"]) if frame.has_pages else {}
-    by_hand = parked_by_hand(w, r)
-    auto = not by_hand and ((r.get("local") or {}).get("state") == "archived" or auto_parked(r, card))
+    by_hand, auto = _parked(r, w, frame, card)
     puck: dict[str, Any] = {
         "name": r["name"],
         "path": r["path"],

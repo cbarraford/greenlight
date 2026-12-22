@@ -15,6 +15,7 @@ Each phase is the same step SKILL.md describes, done the same way:
              `intake.py sync` (the ticket hears its MR opened / merged, once each) after it
   scan       `greenlight.py report` (last.json + report.html; it closes stale pings)
   cards      ws_state.observe() on every row: the handoff card, updated at each transition
+  unpark     parking.run(): a "(parked)" workspace that needs you loses that mark, back on the floor and in the next scan's work
   ci         ci_intel.phase(): classify red ci_green rows' failed jobs (bounded log fetches), record verified flakes;
              in the plan, ci_intel.gate() holds rows behind one grouped `@ci-outage:` ping or retries an infra failure /
              verified flake once per (sha, job) instead of dispatching an agent (never on a verified or audit stage)
@@ -70,6 +71,7 @@ import greenlight  # noqa: E402
 import fullsend  # noqa: E402
 import guardrails  # noqa: E402
 import harness  # noqa: E402
+import parking  # noqa: E402
 import safety_prompts  # noqa: E402
 import subscriptions  # noqa: E402
 import update  # noqa: E402
@@ -4268,8 +4270,12 @@ def tick(workspace=None, generation=None):
         out["phases"]["safety"] = {"ok": True, "done": safety_prompts.run(mine)}
     except Exception as e:  # noqa: BLE001 - a failed refusal leaves the prompt the user's, never stops the tick
         out["phases"]["safety"] = {"ok": False, "error": str(e)[:200]}
+    try:  # before `me`: one that needs you comes back with its real step, which its next scan asks about
+        out["phases"]["unpark"] = {"ok": True, "done": parking.run(rows, cards, peers)}
+    except Exception as e:  # noqa: BLE001 - a goal that can't be read or written never stops the tick
+        out["phases"]["unpark"] = {"ok": False, "error": str(e)[:200]}
     try:
-        out["phases"]["me"] = {"ok": True, "pinged": phase_me(mine, cards)}
+        out["phases"]["me"] = {"ok": True, "pinged": phase_me([r for r in mine if not r.get("_unparked")], cards)}
     except Exception as e:
         out["phases"]["me"] = {"ok": False, "error": str(e)[:200]}
     out["phases"]["ci"] = phase_ci(mine, cards, full=whole, peers=ci_peers)

@@ -38,10 +38,12 @@ def park(
     worktree_id: str | None = None,
     *,
     expected: dict[str, Any] | None = None,
+    why: str = "from the dashboard dock",
     source: DashDataSource | None = None,
 ) -> dict[str, Any]:
     import fullsend  # noqa: PLC0415
     import greenlight  # noqa: PLC0415
+    import parking  # noqa: PLC0415
     import ws_state  # noqa: PLC0415
 
     live_fn = resolve("live_agents", _default_live_agents, source=source)
@@ -63,14 +65,18 @@ def park(
             asks._still_current(expected)
             if (w.get("comment") or "").strip() != (expected.get("goal") or "").strip():
                 raise asks.StaleAnswer("its live goal changed since you were asked")
+        if on:  # first: a snapshot between the two would show it back on the floor
+            parking.goal_set(w["worktreeId"], w.get("comment"), goal, again=True)
         greenlight.orca("worktree", "set", "--worktree", f"id:{w['worktreeId']}", "--comment", goal)
+        if not on:
+            parking.goal_set(w["worktreeId"], w.get("comment"), goal)
     if on and w.get("path"):
         if cur := fullsend.member(w["path"], wid=w.get("worktreeId")):
             fullsend.remove_if_same(w["path"], cur)
     hf = greenlight.history_file(name)
     hf.parent.mkdir(parents=True, exist_ok=True)
     with hf.open("a") as h:
-        h.write(f"- {time.strftime('%Y-%m-%d %H:%M')} {'parked' if on else 'unparked'} from the dashboard dock\n")
+        h.write(f"- {time.strftime('%Y-%m-%d %H:%M')} {'parked' if on else 'unparked'} {why}\n")
     return {"ok": True, "goal": goal}
 
 

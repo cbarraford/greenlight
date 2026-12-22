@@ -2293,7 +2293,7 @@ function relift(){
   ui.snap = {...ui.raw, pucks: ui.raw.pucks.map(p => lift(p, questions))};
   const rm = new Map(), sm = new Map(), tm = new Map();
   for (const p of ui.raw.pucks) if (!rm.has(p.name)) rm.set(p.name, p);
-  for (const p of ui.snap.pucks) if (!sm.has(p.name)) sm.set(p.name, p);
+  for (const p of ui.snap.pucks) { const q = sm.get(p.name); if (!q || fsTwin(p) === fsTwin(q) && fsStand(p) > fsStand(q)) sm.set(p.name, p) }  // a name is its workspace's best copy: the one its row shows
   for (const w of arr(ui.raw.trees)) if (w && w.path && !tm.has(w.path)) tm.set(w.path, w.project || "");
   ui.rawPuckMap = rm; ui.puckMap = sm; ui.treeRepoByPath = tm;
 }
@@ -2307,7 +2307,8 @@ const viewPaths = () => ui.paths && [...new Set([...ui.paths, ...arr(ui.snap?.pu
   ...arr(ui.snap?.trees).filter(w => inRepos({repo: w.project})).map(w => w.path)])];
 const inView = p => !ui.paths || (ui.pathSet && ui.pathSet.has(p.path)) || (p.path && pathInDirs(normWsPath(p.path), ui.dirs)) || inRepos(p) || (ui.repoSet && ui.treeRepoByPath && ui.repoSet.has(ui.treeRepoByPath.get(p.path)));
 function shown(){  // the workspaces in the picked project (all of them when none is picked), minus "(parked)" ones unless shown
-  return ui.snap.pucks.filter(p => inView(p) && (ui.showParked || !isParked(p)) && !(p.name in ui.acting) && !isFS(p));  // acting: a card action is on it; full send: Chief has it, in its own view
+  const fs = fsKeys();
+  return ui.snap.pucks.filter(p => inView(p) && (ui.showParked || !isParked(p)) && !(p.name in ui.acting) && !fs.has(fsTwin(p)));  // acting: a card action is on it; full send: Chief has it, in its own view
 }
 const MINE = ["needs", "raised", "crashed"];  // the board's "needs attention": the title's count, the list's rows
 const fsNeeds = p => asking(p) || MINE.includes(p.state);  // a full-send workspace that waits on you: its agent asks, or Chief does (a ping lifts it to needs)
@@ -2320,23 +2321,38 @@ function fsHold(p){  // the full send this puck is held at until a snapshot agre
   return !t.at || !p._runHost ? ui.fsing[p.name] : Object.hasOwn(t.at, p._runHost) ? t.at[p._runHost] : undefined;  // own keys only: a host may be called "constructor"
 }
 function isFS(p){ const v = fsHold(p); return v === undefined ? !!p.full_send : v }  // fsing: handed over (or back) here, not yet in a snapshot
-/* how well a twin in full send stands for its row: one that needs you, then one working (not parked); a tie keeps the first (a merged
-   snapshot orders greenlight's host first). Only twins in full send compete: a twin outside it is still on the board, with its own log */
-const fsStand = p => (fsNeeds(p) ? 2 : 0) + (isParked(p) ? 0 : 1);
-function fsPucks(){  // Chief's workspaces, each once: a workspace on both hosts is one row, its best twin in full send (fsStand)
-  const rows = new Map();
+const fsKeys = () => new Set(arr(ui.snap?.pucks).filter(p => inView(p) && isFS(p)).map(fsTwin));  // the workspaces in full send: with one copy in it, the whole workspace is, on no other view
+/* how well a copy stands for its workspace's row: a live one that needs you (in full send or not: the row is the only place that shows
+   it), then one in full send, then one working (not parked); a tie keeps the first (a merged snapshot orders greenlight's host first) */
+const fsStand = p => (fsNeeds(p) && (isFS(p) || !isParked(p)) ? 4 : 0) + (isFS(p) ? 2 : 0) + (isParked(p) ? 0 : 1);
+function fsPucks(){  // Chief's workspaces, each once: a workspace on both hosts is one row, its best copy (fsStand)
+  const rows = new Map(), fs = fsKeys();
   for (const p of ui.snap ? ui.snap.pucks : []) {
-    if (!inView(p) || !isFS(p) || p.name in ui.acting) continue;
+    if (!inView(p) || !fs.has(fsTwin(p)) || p.name in ui.acting) continue;
     const k = fsTwin(p), q = rows.get(k);
     if (!q || fsStand(p) > fsStand(q)) rows.set(k, p);  // a Map keeps the first twin's place
   }
   return [...rows.values()];
 }
-const fsOn = p => isFS(fsWorker(p));  // the page's toggle: its hand-over's twin (a parked page's working twin) is Chief's
+const fsOn = p => isFS(p) || arr(ui.snap?.pucks).some(q => fsTwin(q) === fsTwin(p) && isFS(q));  // its workspace is Chief's, whichever copy is
 function fsWorker(row){  // the twin a hand-over goes to: the copy working on the PR. The one clicked unless it's parked and a twin isn't
   return row && isParked(row) && arr(ui.snap?.pucks).find(p => fsTwin(p) === fsTwin(row) && !isParked(p)) || row;
 }
-function isParked(p){ return p.name in ui.parking ? ui.parking[p.name] : !!p.hidden }  // parking: sent from the dock, not yet in a snapshot
+const onHost = p => p?._runHost ? {host: p._runHost} : {};  // for a command that must reach this copy, not another host's of the same name
+const parkKey = p => `${fsTwin(p)}\n${p._runHost || ""}`;  // each host's copy is parked on its own
+function isParked(p){ const k = parkKey(p); return k in ui.parking ? ui.parking[k] : !!p.hidden }  // parking: sent from the dock, not yet in a snapshot
+/* the parked workspaces, each once. Its copies on every host are judged together: with one on the floor (or Chief's), the workspace
+   isn't parked, whatever its other copies' goals say. A copy parked by hand stands for it over one greenlight parked: it can be dragged out */
+function parkedRows(){
+  const rows = new Map(), out = new Set();
+  for (const p of arr(ui.snap?.pucks)) {
+    if (!inView(p)) continue;
+    const k = fsTwin(p), q = rows.get(k);
+    if (isFS(p) || !isParked(p)) out.add(k);
+    else if (!q || q.auto_parked && !p.auto_parked) rows.set(k, p);
+  }
+  return [...rows].filter(([k]) => !out.has(k)).map(([, p]) => p);
+}
 /* ---------- the bar's search: fuzzy, over everything the snapshot says about a workspace ----------
    Every word of the query must land in some field, in any order. A word scores by how it lands: a whole word, a word's start, inside
    a word, a typo (1 edit from 4 letters, 2 from 7; only in the short fields, never in logs) or a name's initials, times its field's weight.
@@ -2458,7 +2474,7 @@ function setSearch(q){ ui.q = q; const i = document.getElementById("q"); if (i) 
 function searchNote(n, keep = () => true, aside = null){  // while searching: what this view found, and the matches it can't show (parked, Chief's or the board's,
   if (!searching() || !ui.snap) return null;  // aside: [count, label, show] the view hides itself: outside the stack, past the list's chip). keep: the view's own filter
   const fsv = ui.view === "fullsend", quiet = (label, onclick) => h("button", {type: "button", class: "btn quiet sm", onclick}, label);
-  const parked = fsv || ui.showParked ? 0 : ui.snap.pucks.filter(p => isParked(p) && inView(p) && !isFS(p) && !(p.name in ui.acting) && keep(p) && matches(p)).length;
+  const parked = fsv || ui.showParked ? 0 : parkedRows().filter(p => !(p.name in ui.acting) && keep(p) && matches(p)).length;
   const other = fsv ? shown().filter(matches).length : fsPucks().filter(matches).length;
   return h("span", {class: "qnote", role: "status"}, h("span", {}, !n ? "No matches" : n === 1 ? "1 match" : `${n} matches`),
     aside && aside[0] ? quiet(aside[1], aside[2]) : null,
@@ -3429,8 +3445,8 @@ function footer(){
         `Scan failed: ${se.msg || "unknown error"}`, se.fix ? h("span", {class: "scanfix"}, ` · ${se.fix}`) : null));
     }
   }
-  const np = ui.snap ? ui.snap.pucks.filter(p => isParked(p) && inView(p) && !isFS(p)).length : 0;  // parked and in full send: Chief's, not the parked filter's
-  if (np && !ui.page) kids.push(h("button", {class: "rescan", "aria-pressed": String(ui.showParked), title: "Workspaces whose goal says (parked)",
+  const np = parkedRows().length;  // the rail's count
+  if ((np || ui.showParked && ui.snap?.pucks.some(p => isParked(p) && inView(p) && !fsOn(p))) && !ui.page) kids.push(h("button", {class: "rescan", "aria-pressed": String(ui.showParked), title: "Workspaces whose goal says (parked)",
     onclick: () => { ui.showParked = !ui.showParked; render() }}, `${ui.showParked ? "Hide" : "Show"} parked (${np})`));
   if (!ui.page) kids.push(h("button", {class: "rescan", id: "stats-btn", "aria-haspopup": "dialog", "aria-expanded": String(!!ui.stats),
     title: "Spend, the harness scorecard and where workspaces wait", onclick: () => statsOpen(!ui.stats)}, "Stats"));
@@ -5070,7 +5086,7 @@ function pageBar(p){
         fsOn(p) ? "Return to the board: you drive it again" : (mr.state === "merged" || mr.state === "closed" ? `MR is already ${mr.state}` : p.step === "done" ? "Workspace is already done" : "Full send: hand it to Chief to drive to merge"),
         () => fullSend([p.name], !fsOn(p), [p]), (mr.state === "merged" || mr.state === "closed" || p.step === "done") && !fsOn(p)),
       p.auto_parked ? tog("wp-park", true, "pause", "Parked automatically", `${p.action || "It waits"}. It comes back on its own.`, null, true)
-        : tog("wp-park", parked, "pause", parked ? "Parked" : "Park", parked ? "Unpark: greenlight works on it again" : "Park: greenlight leaves it alone, and it's hidden", () => park([p.name], !parked)),
+        : tog("wp-park", parked, "pause", parked ? "Parked" : "Park", parked ? "Unpark: greenlight works on it again" : "Park: greenlight leaves it alone, and it's hidden", () => park([p], !parked)),
       tog("wp-hold", held, "lock", held ? "Held" : "Hold", held ? "Release the hold: greenlight may merge it" : "Hold: greenlight never merges it",
         () => { if (badTreePath(p.path)) return note("Couldn't change the hold", "Greenlight can't act on a workspace at this path (spaces or unusual characters).", true);
           pg.holding = true; post({cmd: "tree", op: "hold", path: p.path, text: held ? "off" : "on"}); render() }, pg.holding),
@@ -5288,7 +5304,7 @@ function askState(p){
   if ((a.state === "waiting" || reply) && (!st || (st.key !== key && !st.loading && !st.sending) || (st.errAt && !st.loading && !st.sending && Date.now() - st.errAt > ASK_RETRY))) {  // a failed ask tries again: the terminal may just have been busy  // an ask in flight finishes first: its reply, if stale, refetches  // never mid-send: the reply keeps its place in the chat
     const chat = !chatLive(st) ? null : reply ? {...st.chat, at: Date.now()} : st.chat;  // a reply in time carries the chat on, with its own CHAT_KEEP to read and answer it
     ui.ask[p.name] = {key, loading: true, resp: null, draft: st ? st.draft : "", chat};
-    post({cmd: "ask", name: p.name});  // a reply too: the stream cuts the agent's message to 400 characters
+    post({cmd: "ask", name: p.name, ...onHost(p)});  // a reply too: the stream cuts the agent's message to 400 characters
   }
   return ui.ask[p.name] || {};
 }
@@ -5307,7 +5323,7 @@ function sendAnswer(name, text, said, batch, shown, pick){  // said: in a chat, 
   if (said && st.chat) st.chat.tried = true;  // even if it fails, the picker may be gone: the chat stays to try again
   const p = ui.answering === name && !ui.page && puckOf(name);  // the answer sheet (from a hex's card, a row or an agent card): its hex or row leaves with it
   if (p && !said) act(p, "The answer didn't send");  // a chat keeps the sheet and its hex: the reply comes back here
-  post({cmd: "answer", name, text: batch ? JSON.stringify({answers: batch}) : text, ...(said && {chat: true}), ...(batch && {batch: true}), ...(pick && {pick: true})});  // pick: the host refuses it once the menu is gone
+  post({cmd: "answer", name, ...onHost(actionPuck(name)), text: batch ? JSON.stringify({answers: batch}) : text, ...(said && {chat: true}), ...(batch && {batch: true}), ...(pick && {pick: true})});  // pick: the host refuses it once the menu is gone
   if (p && !said) moveOn(name, batch ? nAns(batch.length) : `“${short(shown || text, 60)}”`);
   render();
   return true;
@@ -5422,7 +5438,7 @@ function answerKeys(e){
   const st = ui.ask[p.name] || {}, qs = !st.loading && asking(p) && !trustSheet(p) && !pingAsks(p) ? batchQs(st) : null, b = qs && bState(st);  // never a stale picker under a trust prompt
   if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { if (qs) { e.preventDefault(); bSend(p, st, qs) } return }
   if (isTyping(e.target) || e.metaKey || e.ctrlKey) return;
-  if (e.key === "Enter" && e.target.tagName !== "BUTTON" && trustSheet(p)) { e.preventDefault(); closeAnswer(); return p.full_send ? toBasement(p.name) : openPuck(p) }  // its one action: answered in the workspace, never sent from here
+  if (e.key === "Enter" && e.target.tagName !== "BUTTON" && trustSheet(p)) { e.preventDefault(); closeAnswer(); return fsOn(p) ? toBasement(p.name) : openPuck(p) }  // its one action: answered in the workspace, never sent from here
   if (qs && (e.key === "ArrowRight" || e.key === "ArrowLeft")) { e.preventDefault(); b.step = Math.max(0, Math.min(qs.length, b.step + (e.key === "ArrowRight" ? 1 : -1))); return bNext() }
   if (e.key === "j" || e.key === "J") { const nx = nextWaiting(p.name); if (nx && !e.repeat) { e.preventDefault(); fsForget(p.name); ui.answering = nx.name; ui.afull = false; ui.answerAt = Date.now(); render(); document.getElementById("ahead")?.focus() } return }
   if (!/^[1-9]$/.test(e.key) || e.repeat || justSwapped()) return;  // a held key or a double tap never answers the agent that just came up
@@ -5466,8 +5482,8 @@ function answerBox(p, onPage){
       h("small", {style:"flex-grow:1"}, `${ag.name} is waiting on a trust prompt`, mins != null ? h("span", {class:"el"}, ` · ${mins < 1 ? "just now" : ago(mins / 60) + " ago"}`) : null)),
     h("p", {class:"aq", id:"aq"}, q || "Trust prompt"),
     h("div", {class:"ast"}, "Confirm or decline this trust prompt in the workspace terminal."),
-    !(ui.page && ui.page.name === p.name) ? h("div", {class:"srow"}, h("button", {type:"button", id:"atrust", class: onPage ? "btn" : "btn primary", onclick: () => { closeAnswer(); if (p.full_send) toBasement(p.name); else openPuck(p) }},
-      p.full_send ? "Jump to answer it" : "Open workspace")) : null,  // Full send never leaves its view for a page: the terminal is where a trust prompt is answered  // the sheet and Full send's log (its row holds the view's primary), never its own page
+    !(ui.page && ui.page.name === p.name) ? h("div", {class:"srow"}, h("button", {type:"button", id:"atrust", class: onPage ? "btn" : "btn primary", onclick: () => { closeAnswer(); if (fsOn(p)) toBasement(p.name); else openPuck(p) }},
+      fsOn(p) ? "Jump to answer it" : "Open workspace")) : null,  // Full send never leaves its view for a page: the terminal is where a trust prompt is answered  // the sheet and Full send's log (its row holds the view's primary), never its own page
     onPage && sessionInfo(p) ? h("div", {class:"afoot"}, sessionControls(p, "wp")) : null);
   const qs = !st.loading && batchQs(st); if (qs) return batchBox(p, st, qs, onPage);
   const opts = arr(rs.options), menu = rs.kind === "menu", talking = !!st.chat, fresh = talking && !st.chat.thread.length, canChat = menu && !!rs.chat && !talking;
@@ -5548,7 +5564,7 @@ function pingBox(q, name){
 function openAnswer(name){ fsForget(name); ui.answering = name; ui.answerNote = null; render(); const i = document.querySelector(".abox .aopts button") ? document.getElementById("ahead") : document.getElementById("areply") || document.getElementById("atrust"); if (i) i.focus() }  // options: read the question first, nothing sends by accident
 /* a Full send workspace that needs you with no question open (answered, dismissed, or held back as a repeat): dash.py ask has
    Greenlight write one (asks.write_for); it comes like any other, and the sheet shows it in place of this */
-const fsWrites = p => { const a = ui.ask[p.name]; return !!p.full_send && fsNeeds(p) && !asking(p) && !(a && (a.sending || chatLive(a))) };  // never over a reply being sent or a chat
+const fsWrites = p => { const a = ui.ask[p.name]; return fsOn(p) && fsNeeds(p) && !asking(p) && !(a && (a.sending || chatLive(a))) };  // never over a reply being sent or a chat
 /* each wait has a deadline (issue 605): a reply that never comes (an older backend, a dropped ssh), or a question written that never
    shows on this puck, falls back to the terminal like an error does. A question that comes later still replaces it */
 const FS_WRITING_MS = 120e3, FS_WRITTEN_MS = 45e3;
@@ -5564,7 +5580,7 @@ function fsForget(name, always){  // Answer again asks again; a question that ca
 function fsNeedsBox(p){
   const st = ui.fsWrite[p.name] ||= {}, sig = [p.state, p.step, p.why, p.action].join("\n");
   if (st.wrote !== sig && !st.loading) Object.assign(st, {wrote: sig, loading: true, resp: null, err: null, late: false, seq: ++fsSeq}),
-    post({cmd: "ask", name: p.name, write: true, seq: st.seq}), fsWriteBy(p.name, st, FS_WRITING_MS);
+    post({cmd: "ask", name: p.name, write: true, seq: st.seq, ...onHost(p)}), fsWriteBy(p.name, st, FS_WRITING_MS);
   const what = p.full_send_status || p.action || p.why || "", done = st.resp && !st.loading;
   return h("div", {class:"abox"},
     h("div", {class:"shd"}, statusPill("orange", "Needs you"), h("small", {style:"flex-grow:1"}, "No question is open, so greenlight is writing one")),
@@ -5576,7 +5592,7 @@ function fsNeedsBox(p){
 }
 // a Full send workspace's question from greenlight says it all, its agent's own included; not one about several workspaces while its agent
 // asks, nor on the board, where a ping can be about something else. A trust prompt is only ever the terminal's
-const pingAsks = p => !!p.asked && !trustSheet(p) && (!asking(p) || !!p.full_send && arr(p.asked.ws).length < 2);
+const pingAsks = p => !!p.asked && !trustSheet(p) && (!asking(p) || fsOn(p) && arr(p.asked.ws).length < 2);
 function answerSheet(){
   const p = ui.answering && puckOf(ui.answering);
   if (!p || ui.page) { ui.answering = null; return null }
@@ -6650,7 +6666,7 @@ window.addEventListener("pagehide", () => { if (ui.out) saveOutLooked(ui.out); f
 function renderNone(main){  // no workspaces at all: Chief starts one; all hidden by the project or parked filter: clear them
   const none = !ui.snap.pucks.length, busy = !none && ui.snap.pucks.some(p => p.name in ui.acting && inView(p));
   main.classList.add("ov");
-  const fs = !none && !busy && ui.snap.pucks.every(isFS) && fsPucks().length;  // every workspace is Chief's (none mid-action, none filtered out): say where they went
+  const fs = !none && !busy && ui.snap.pucks.every(fsOn) && fsPucks().length;  // every workspace is Chief's (none mid-action, none filtered out): say where they went
   if (fs) return main.append(h("div", {class:"empty"}, icon("bolt", 20, "ehx"),
     h("h2", {class:"eh"}, "Everything is in full send"), h("p", {class:"ep"}, `Chief is driving ${fs} workspace${fs === 1 ? "" : "s"} to merge. Return one to the board from the Full send view.`),
     h("button", {class:"btn", onclick: () => { ui.view = "fullsend"; localSet("view", "fullsend"); render() }}, "Go to Full send")));
@@ -6965,7 +6981,7 @@ function syncToast(){
 }
 function kickSuggest(name){
   const st = name && ui.ask[name];
-  if (st && st.wantSug && !st.suggesting) { st.wantSug = false; st.suggesting = true; post({cmd: "ask", name, suggest: true}) }
+  if (st && st.wantSug && !st.suggesting) { st.wantSug = false; st.suggesting = true; post({cmd: "ask", name, suggest: true, ...onHost(actionPuck(name))}) }
 }
 function render(){
   if (!ui.answering) ui.answerNote = null;  // the sheet went (its workspace, a page, a menu command): its line goes with it
@@ -7629,14 +7645,18 @@ function renderDock(fromRender){
     }),
     dr ? "" : h("div", {class: "dcount"}, ui.dock.length ? `${ui.dock.length} in chat` : "Drag here to add to chat"));
 }
-function park(names, on){
-  for (const n of names) { ui.parking[n] = on; post({cmd: "park", name: n, on}) }
+function park(ps, on){  // a park takes every host's copy off the floor; an unpark brings back the one copy, so two hosts never both work on it
+  const keys = new Set(ps.map(fsTwin)), copies = on ? ui.snap.pucks.filter(p => keys.has(fsTwin(p)) && !isFS(p) && (!isParked(p) || p.auto_parked)) : ps;
+  for (const p of new Map(copies.map(p => [parkKey(p), p])).values()) {
+    ui.parking[parkKey(p)] = on;
+    post({cmd: "park", name: p.name, on, ...onHost(p)});
+  }
   render();
 }
 function renderPark(fromRender){
   let d = document.getElementById("park");
   if (!d) { d = h("aside", {id: "park", "aria-label": "Parked workspaces"}); document.body.append(h("div", {class: "pedge"}), d) }
-  const R = PARK_R, step = 2 * R + 24, dr = ui.drag, all = ui.snap ? ui.snap.pucks.filter(p => isParked(p) && inView(p) && !isFS(p)) : [];
+  const R = PARK_R, step = 2 * R + 24, dr = ui.drag, all = ui.showParked ? [] : parkedRows();  // shown parked, they're on the floor
   const fit = Math.max(2, Math.floor((innerHeight - 180) / step)), more = all.length >= fit ? all.length - (fit - 2) : 0;  // the last two slots: "+N" and the drop socket
   const ps = more ? all.slice(0, fit - 2) : all, socks = dr ? 1 : 0;  // one socket mid-drag: where it lands
   const gut = dr ? document.body.classList.contains("haspark") : !!ps.length, flip = gut !== document.body.classList.contains("haspark");
@@ -7644,11 +7664,11 @@ function renderPark(fromRender){
   d.hidden = !(ps.length || dr);
   if (!fromRender && flip && ui.snap) renderMain();  // the field lays out in the width that's left
   if (d.hidden) { d._parkSig = ""; return d.replaceChildren() }
-  const parkSig = `${dr ? (dr.unpark || dr.auto ? "u" : "i") : ""}|${more}|${all.length}|${ps.map(p => `${p.name}:${p.state}:${boardState(p)}:${p.mr?.iid || ""}:${p.mr?.ref || ""}:${p.auto_parked ? 1 : 0}:${p.action || ""}:${matches(p) ? 1 : 0}`).join(",")}`;  // a search dims the ones it misses
+  const parkSig = `${dr ? (dr.unpark || dr.auto ? "u" : "i") : ""}|${more}|${all.length}|${ps.map(p => `${parkKey(p)}:${p.state}:${boardState(p)}:${p.mr?.iid || ""}:${p.mr?.ref || ""}:${p.auto_parked ? 1 : 0}:${p.action || ""}:${matches(p) ? 1 : 0}`).join(",")}`;  // a search dims the ones it misses
   if (d._parkSig === parkSig) return;
   d._parkSig = parkSig;
   d.replaceChildren(h("div", {class: "dhint"}, dr ? [h("span", {class: "idle"}, "Park"), h("span", {class: "hot"}, "Release to park")] : "Parked"),
-    ...ps.map(p => h("button", {type: "button", class: "dslot full" + (matches(p) ? "" : " dim"), ...(p.auto_parked ? {"data-auto": p.name} : {"data-unpark": p.name}), "data-name": p.name,  // auto-parked: it comes back when its wait ends; a drag only takes it to chat
+    ...ps.map(p => h("button", {type: "button", class: "dslot full" + (matches(p) ? "" : " dim"), ...(p.auto_parked ? {"data-auto": p.name} : {"data-unpark": p.name}), "data-name": p.name, "data-host": p._runHost || null,  // auto-parked: it comes back when its wait ends; a drag only takes it to chat
       "aria-label": `${p.name}, parked${p.auto_parked ? " automatically" : ""}${faceOf(p) === "ci" ? `, ${STATE.ci.label}` : ""}`,
       title: p.auto_parked ? `${p.name}\nParked automatically: ${p.action || "it waits"}. Click to open, drag to chat.` : `${p.name}\nParked. Click to open, drag out to unpark.`,
       onclick: () => openPuck(p)},
@@ -7663,7 +7683,7 @@ function renderPark(fromRender){
 document.addEventListener("pointerdown", e => {
   if (e.button !== 0) return;
   const el = e.target.closest("[data-dock],[data-undock],[data-unpark],[data-auto]");
-  const unpark = el && el.dataset.unpark, auto = el && el.dataset.auto, pk = (unpark || auto) && ui.snap.pucks.find(p => p.name === (unpark || auto));
+  const unpark = el && el.dataset.unpark, auto = el && el.dataset.auto, pk = (unpark || auto) && ui.snap.pucks.find(p => p.name === (unpark || auto) && (p._runHost || "") === (el.dataset.host || ""));
   const out = el && el.dataset.undock, it = pk || el && (out ? (ui.dock.find(d => d.key === out) || {}).item : dkAt(el));
   if (!it) return;
   const x0 = e.clientX, y0 = e.clientY;
@@ -7712,8 +7732,8 @@ document.addEventListener("pointerdown", e => {
     ui.drag = null; d.ghost.remove(); document.body.classList.remove("dragging", "dockhot", "parkhot", "fsdrag", "fshot");
     addEventListener("click", eat, true); setTimeout(() => removeEventListener("click", eat, true), 0);
     if (d.fshot) { renderDock(); renderPark(); return fsSent(d.it) }  // to Chief: one per workspace, a stack's each
-    if (d.phot && !d.unpark && !d.auto) park((d.it.members || [d.it]).map(p => p.name), true);
-    else if (!d.phot && !d.hot && d.unpark) park([d.unpark], false);  // onto the context dock: it joins the chat, still parked
+    if (d.phot && !d.unpark && !d.auto) park(d.it.members || [d.it], true);
+    else if (!d.phot && !d.hot && d.unpark) park([d.it], false);  // onto the context dock: it joins the chat, still parked
     if (d.hot && !d.out && !ui.dock.some(x => x.key === d.it.name)) ui.dock.push({key: d.it.name, item: d.it});
     else if (!d.hot && d.out) ui.dock = ui.dock.filter(x => x.key !== d.out);
     dockSync(); renderPark();  // the drag's sockets go
@@ -8464,7 +8484,7 @@ function reconcilePending(snap, fromHeartbeat = false){
       relabelCard(p.name);
     }
   }
-  for (const p of snap.pucks) if (ui.parking[p.name] === !!p.hidden) delete ui.parking[p.name];  // the snapshot caught up
+  for (const p of snap.pucks) if (ui.parking[parkKey(p)] === !!p.hidden) delete ui.parking[parkKey(p)];  // the snapshot caught up
   for (const n in ui.fsing) {  // full send too; a workspace gone takes its flag. By name, one in full send settles an on and none an off; per host, each twin its own
     const ps = snap.pucks.filter(x => x.name === n && fsHold(x) !== undefined), at = ui.fsTwinOf[n]?.at;
     if (!ps.length || (at ? ps.every(x => !!x.full_send === fsHold(x)) : ui.fsing[n] === ps.some(x => x.full_send))) { delete ui.fsing[n]; delete ui.fsTwinOf[n] }
@@ -8674,7 +8694,9 @@ window.mc = {
     if (r.waiting === "trust" && ui.acting[r.name]) ui.acting[r.name].fail = `${r.name}: waiting on a trust prompt`;
     acted(r.name, r.ok ? null : r.status || r.error || "it didn't start") },
   parked(r){  // the goal is set; the next snapshot carries it. A failure puts the hex back
-    if (r.error) { delete ui.parking[r.name]; render() }
+    if (!r.error) return;
+    for (const k in ui.parking) { const [, name, at] = k.split("\n"); if (name === r.name && (!r.host || !at || at === r.host)) delete ui.parking[k] }  // no host: a refusal before it had one
+    render();
   },
   fullsend(r){  // the app's answer to a fullsend on/off: the puck's new state and log, or an error that puts it back
     if (!r || typeof r !== "object") return;

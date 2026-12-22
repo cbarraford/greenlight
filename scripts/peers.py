@@ -281,6 +281,16 @@ def _same_pr(row, url, project, ref):
     return bool(a_projs and b_projs and (a_projs & b_projs) and a_ref and a_ref == b_ref)
 
 
+def has_live_copy(row, boards_map):
+    """True when a peer's last board has this workspace (its PR, or its name in the same project) and not parked there."""
+    mr, project = row.get("mr") or {}, str(row.get("project") or "")
+    ref = str(mr.get("ref") or "")
+    return any(
+        r.get("step") != "parked" and (_same_pr(r, mr.get("web_url") or "", project, ref)
+                                       or bool(project) and (r.get("name"), r.get("project")) == (row.get("name"), project))
+        for got in boards_map.values() for r in got.get("rows") or ())
+
+
 def _valid_driver_row(row):
     """True when a cached or fetched peer board row has valid full_send shape and a name if active."""
     if not isinstance(row, dict) or "full_send" not in row:
