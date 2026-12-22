@@ -138,7 +138,8 @@ def _find_repo_path(repo: str, *, source: DashDataSource | None = None) -> str |
 def _config_checkout(repo: str) -> str | None:
     """The main checkout Settings › Repositories › Config acts on for repo, None when no checkout has that bare name.
     Overrides can hold commands (setup, teardown), so this never guesses as _find_repo_path does: org/repo must be the
-    checkout's own full project, and either form must mean one repository. Else ValueError, saying why."""
+    checkout's own full project, a bare name is the one the app lists it by (else its remote's), and either must mean
+    one repository. Else ValueError, saying why."""
     import greenlight  # noqa: PLC0415
     from _gl import repo_config  # noqa: PLC0415
 
@@ -146,18 +147,19 @@ def _config_checkout(repo: str) -> str | None:
     try:
         rows = [(r.get("displayName"), r["path"]) for r in greenlight.orca("repo", "list").get("repos") or [] if r.get("path")]
     except Exception as e:
-        raise ValueError(f"{repo}: could not list this host's repositories. No changes made.") from e
+        raise ValueError(f"{repo}: could not list this host's repositories, so its config can't be shown or changed") from e
+    remotes = [(p, *repo_config.remote_of(p)) for _, p in rows]
     if "/" in want:
-        hits = [p for _, p in rows if repo_config.same_project(p, want)]
-        if not hits:
-            raise ValueError(f"{repo}: no checkout of it on this host. No changes made.")
+        hits = [p for p, host, proj in remotes if host and proj == want] or [
+            p for p, host, proj in remotes if host in repo_config.CASELESS_HOSTS and proj.lower() == want.lower()]
     else:
-        hits = [p for n, p in rows if n == want] or [p for _, p in rows if repo_config.project_of(p).rsplit("/", 1)[-1] == want]
-    known = {ident: p for p in reversed(hits) if all(ident := repo_config.forge_identity(p))}
-    if len(known) > 1:
-        names = ", ".join(sorted("/".join(i) for i in known))
-        raise ValueError(f"{repo} means {len(known)} repositories on this host ({names}). No changes made.")
-    return next(iter(known.values()), hits[0] if hits else None)
+        hits = [p for n, p in rows if n == want] or [p for p, _, proj in remotes if proj.rsplit("/", 1)[-1] == want]
+    if not hits and ("/" in want or "__" in want):  # org__repo is how another repo's override file is named
+        raise ValueError(f"{repo}: no checkout of it on this host, so its config can't be shown or changed")
+    if len(names := sorted({repo_config.checkout_identity(p) for p in hits})) > 1:
+        raise ValueError(f"{repo} means {len(names)} repositories on this host, so its config can't be shown or changed: "
+                         + ", ".join(names))
+    return hits[0] if hits else None
 
 
 def _bundled_lifecycle_opts(project: str) -> dict[str, str]:

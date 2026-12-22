@@ -35,7 +35,7 @@ CAP = 16 * 1024  # bytes, each file
 MAX_DEPTH = 16  # max JSON nesting depth (guards against RecursionError DoS in small files)
 OVERRIDES = "repos"  # $GREENLIGHT_HOME/repos/<stem>.json
 HOST_DIR = "by-host"  # $GREENLIGHT_HOME/repos/by-host/<host>__<org>__<repo>.json (disjoint namespace from flat stems)
-CASELESS_HOSTS = ("github.com", "gitlab.com")  # org/repo is the same project in any case there
+CASELESS_HOSTS = ("github.com", "gitlab.com", "ssh.github.com", "altssh.gitlab.com")  # org/repo is the same project in any case there
 DEFAULT_DOC = ".greenlight/lifecycle.md"
 
 THEMES: tuple[str, ...] = ("forest", "night", "phosphor")
@@ -464,16 +464,13 @@ def remote_of(main: str | Path | None) -> tuple[str, str]:
     return _remote_host_path(url) if url else ("", "")
 
 
-def forge_identity(main: str | Path | None) -> tuple[str, str]:
-    """remote_of, with the project lowercased on the forges whose paths ignore case, to compare checkouts by."""
+def checkout_identity(main: str | Path) -> str:
+    """host[:port]/org/repo from main's remote, else main's own path: two checkouts with different ones may be two repos."""
     host, project = remote_of(main)
-    return host, project.lower() if host in CASELESS_HOSTS else project
-
-
-def same_project(main: str | Path, project: str) -> bool:
-    """Whether main's remote is project (its full org/repo, never the last part alone)."""
-    host, mine = forge_identity(main)
-    return bool(host and mine) and mine == (project.lower() if host in CASELESS_HOSTS else project)
+    if not host or not project:
+        return os.path.realpath(main)
+    port = re.match(r"\w+://[^/]*?(:\d+)/", _remote_url(main))
+    return f"{host}{port[1] if port else ''}/{project}"
 
 
 def mirror_identity(main: str | Path | None) -> str:
@@ -924,7 +921,8 @@ def _own_value_for(key: str, ctx: dict[str, Any]) -> tuple[bool, Any]:
 
 def _layers_for(key: str, ctx: dict[str, Any]) -> list[tuple[str, bool, Any]]:
     """[(source, present, value)] lowest first for one key."""
-    out: list[tuple[str, bool, Any]] = [("built-in", key in BUILTIN, BUILTIN.get(key))]
+    out: list[tuple[str, bool, Any]] = _layers_for("ios", ctx) if key == "macos" else []  # beneath it, as in macos_app.py
+    out.append(("built-in", key in BUILTIN, BUILTIN.get(key)))
     held = key.split(".", 1)[0] in TRUST_GATED and not ctx["trusted"]
     has, val = _path_get(ctx["repo"], key)
     replaced = ctx["opts_whole"] and key in _LC_KEYS and key.split(".", 1)[1] in _OPT  # your own Options are yours whole
@@ -941,8 +939,6 @@ def _layers_for(key: str, ctx: dict[str, Any]) -> list[tuple[str, bool, Any]]:
 
 def _row(key: str, ctx: dict[str, Any]) -> dict[str, Any] | None:
     layers = _layers_for(key, ctx)
-    if key == "macos":  # every `ios` layer applies beneath it, as macos_app.py reads them (section's also)
-        layers = _layers_for("ios", ctx) + layers
     on = [(src, v) for src, has, v in layers if has]
     has_repo, repo_val = _path_get(ctx["repo"], key)
     has_own, own_val = _own_value_for(key, ctx)

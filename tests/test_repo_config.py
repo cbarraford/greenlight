@@ -929,7 +929,7 @@ def cli(tmp_path, monkeypatch):
         return json.loads(p.stdout)
 
     def saved():
-        return {str(f.relative_to(home / "repos")): f.read_text() for f in (home / "repos").rglob("*.json")}
+        return {str(f.relative_to(home / "repos")): f.read_bytes() for f in (home / "repos").rglob("*") if f.is_file() and f.name != ".lock"}
 
     return register, call, saved, home
 
@@ -969,25 +969,52 @@ def test_a_qualified_name_never_reaches_a_namesakes_overrides(cli):
 
 def test_a_name_two_repositories_share_is_refused_until_its_said_in_full(cli):
     register, call, saved, _home = cli
-    register(a="https://github.com/acme/widgets.git", b="git" + "@github.com:other/widgets.git", c="https://github.com/Acme/widgets", d="")
+    register(a="https://github.com/acme/widgets.git", b="git" + "@github.com:other/widgets.git")
     assert call("set", "acme/widgets", **HOOK)["identity"] == "github.com/acme/widgets"
     call("set", "other/widgets", key="name", value="Theirs")
     _refuses_everything(call, saved, "widgets", "github.com/acme/widgets", "github.com/acme/widgets, github.com/other/widgets")
     assert set(saved()) == {"by-host/github.com__acme__widgets.json", "other__widgets.json"}
 
 
-def test_the_same_path_on_two_forges_is_refused(cli):
+@pytest.mark.parametrize("arg,one,two", [
+    ("acme/widgets", "https://github.com/acme/widgets.git", "https://gitlab.com/acme/widgets.git"),  # two forges
+    ("acme/widgets", "https://forge.example:8443/acme/widgets", "https://forge.example:9443/acme/widgets"),  # two ports
+    ("widgets", "", "https://github.com/other/widgets.git"),  # one nobody can identify, first or last
+    ("widgets", "https://github.com/other/widgets.git", ""),
+    ("widgets", "", ""),
+])
+def test_two_checkouts_that_may_be_two_repositories_are_refused(cli, arg, one, two):
     register, call, saved, home = cli
-    register(a="https://github.com/acme/widgets.git", b="https://gitlab.com/acme/widgets.git")
-    write(home, "repos/by-host/github.com__acme__widgets.json", {"setup": "make", "name": "Mine"})
-    _refuses_everything(call, saved, "acme/widgets", "github.com/acme/widgets", "means 2 repositories")
+    register(a=one, b=two)
+    for stem in ("widgets", "acme__widgets", "other__widgets", "by-host/github.com__other__widgets", "by-host/forge.example__acme__widgets"):
+        write(home, f"repos/{stem}.json", {"setup": "make", "name": "Mine"})
+    _refuses_everything(call, saved, arg, "github.com/other/widgets", "means 2 repositories")
 
 
-def test_two_clones_of_one_repository_and_one_with_no_remote_are_not_ambiguous(cli):
+def test_two_clones_of_one_repository_are_not_ambiguous(cli):
     register, call, saved, _home = cli
-    register(plain="", a="https://github.com/acme/widgets.git", b="git" + "@github.com:Acme/Widgets.git")
+    register(a="https://github.com/acme/widgets.git", b="git" + "@github.com:acme/widgets.git")
     out = call("set", "widgets", **HOOK)
     assert out["identity"] == "github.com/acme/widgets" and set(saved()) == {"by-host/github.com__acme__widgets.json"}
+
+
+@pytest.mark.parametrize("order", [("acme", "Acme"), ("Acme", "acme")])
+def test_an_exact_spelling_picks_its_own_clone_in_any_order(cli, order):
+    register, call, saved, _home = cli
+    register(**{o: f"https://github.com/{o}/widgets" for o in order})
+    for o in order:
+        assert call("set", f"{o}/widgets", key="name", value=o)["identity"] == f"github.com/{o}/widgets"
+    assert {k: json.loads(v)["name"] for k, v in saved().items()} == {"acme__widgets.json": "acme", "Acme__widgets.json": "Acme"}
+
+
+def test_a_bare_name_is_the_folder_the_app_lists_and_never_an_override_files_name(cli):
+    register, call, saved, home = cli
+    (first,) = register(a="https://github.com/other/widgets.git")
+    mine = first.rename(home / "a" / "fork")  # listed as fork, its remote still other/widgets
+    write(home, "repos.json", [str(mine)])
+    assert call("get", "fork")["identity"] == call("get", "widgets")["identity"] == "github.com/other/widgets"
+    call("set", "fork", key="name", value="Theirs")
+    _refuses_everything(call, saved, "other__widgets", "github.com/other/widgets", "no checkout of it")
 
 
 def test_no_repository_list_changes_nothing(monkeypatch, gl_home):
