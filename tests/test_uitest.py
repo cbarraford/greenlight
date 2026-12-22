@@ -864,6 +864,9 @@ SETTINGS_MIN_W = 820  # app/Sources/App.swift settingsWindow.minSize: Repositori
 SETTINGS_PANES = ("General", "Appearance", "Chat & voice", "Keyboard", "Terminal", "Hosts",
                   "Automation", "Autonomy", "Projects", "Repositories", "Instructions", "Import", "Memory")
 LONG_MODEL = ("OpenRouter Anthropic Claude Sonnet 5.5 Thinking Extended Beta", "opencode:openrouter/anthropic/claude-sonnet-5-5-thinking-extended-beta")
+PICKER_MODELS = (("Claude Opus 5.5 (High) · agy", "agy:claude-opus-5-5-high"), ("Claude Opus 5.5 (Low) · agy", "agy:claude-opus-5-5-low"),
+                 ("opencode/claude-opus-5-5", "opencode:opencode/claude-opus-5-5"), ("Claude Opus 4.8", "claude-opus-4-8"),
+                 ("cloudflare-ai-gateway/deepseek/deepseek-v4-pro", "opencode:cloudflare-ai-gateway/deepseek/deepseek-v4-pro"))
 GONE_MODEL = "opencode:gone/a-saved-model-opencode-no-longer-lists-under-a-long-id"
 LONG_PROJECT = "WORKFLOW AUTOMATION PLATFORM INFRASTRUCTURE MONITORING SUITE"
 SAVED_NARROW_SETTINGS = ["-NSWindow Frame settings", "100 100 620 600 0 0 1024 768"]  # the frame autosave, as the old 620 minimum let it be
@@ -876,7 +879,6 @@ CUSTOM_STAGES = """# widgets lifecycle
 4. `demo` — You watched a demo. Done: `signoff` Run: `python3 scripts/demo.py --record --open-when-done` Owner: `reviewers` Phase: `verify`
 5. `merge` — Mergeable.
 """  # Repositories' detail with your own stages: their fields are the pane's widest rows
-FALLBACKS_Y = 300  # points down the Chat & voice pane to the chat model's Fallbacks rows at the minimum width
 
 
 def settings_fit(ui: uitest.UITestSession, left: float, what: str) -> dict:
@@ -1089,13 +1091,13 @@ def verify_settings_controls(ui: uitest.UITestSession, shot_dir: Path) -> None:
 
 def verify_settings_fit(ui1: uitest.UITestSession, shot_dir: Path) -> None:
     """Issue 372: at Settings' minimum width every pane fits inside the window (light and dark, and every Repositories sub-view),
-    and a ~60-character model name in the chat model's Fallbacks (in the list, picked, saved but no longer listed) never pushes it
-    past the edge, light and dark."""
+    and a ~60-character failover in the chat model's row (in the list, picked, saved but no longer listed) never pushes it
+    past the edge, light and dark. Then the model picker's window."""
     left = settings_panes_fit(ui1, "the Mac's scroll bars")
     verify_repo_subviews(ui1, left, shot_dir, "the Mac's scroll bars")
     assert not ui1.action("models", fallbacks=[["opencode"]])["ok"]  # malformed short fallback entry fails cleanly
     for _ in range(40):  # the list `harness.py models` gives replaces one added while it loads
-        r = ui1.action("models", text="\t".join(LONG_MODEL))
+        r = ui1.action("models", text="\n".join("\t".join(m) for m in (LONG_MODEL, *PICKER_MODELS)))
         if not r["loading"]:
             break
         time.sleep(0.25)
@@ -1106,18 +1108,76 @@ def verify_settings_fit(ui1: uitest.UITestSession, shot_dir: Path) -> None:
             assert ui1.action("models", fallbacks=fallbacks)["ok"]
             for theme in ("light", "dark"):
                 assert ui1.action("setAppearance", to=theme)["ok"]
-                assert ui1.action("scroll", window="settings", height=FALLBACKS_Y)["ok"]
                 time.sleep(0.3)
                 settings_fit(ui1, left, f"fallbacks {slug} {theme}")
                 shot = shot_dir / f"settings-fallbacks-{SETTINGS_MIN_W}-{theme}-{slug}.png"
                 assert ui1.screenshot(shot, window="settings")["width"] == SETTINGS_MIN_W, shot.name
                 assert_png(shot)
+        verify_model_picker(ui1, shot_dir)
     finally:
         with contextlib.suppress(Exception):
+            ui1.action("modelPicker", reset=True, favorites=[])
             ui1.action("models", resetFallbacks=True)
     assert ui1.action("setAppearance", to="system")["ok"]
     assert ui1.action("closeSettings")["ok"]
-    print(f"ok  Settings fits at its {SETTINGS_MIN_W}pt minimum: every pane, Repositories sub-views, and long fallback models, light and dark")
+    print(f"ok  Settings fits at its {SETTINGS_MIN_W}pt minimum: every pane, Repositories sub-views, and long failovers, light and dark")
+
+
+def verify_picker_clicks(ui1: uitest.UITestSession) -> None:
+    """Real clicks, through the settings' own bindings: the row's button opens the window, a plus adds, a row and a favorite are used."""
+    def clicked(what: str, window: str = "modelPicker") -> dict:
+        press(ui1, f"click:id:{what}@{window}")
+        time.sleep(0.3)
+        return ui1.action("modelPicker")
+
+    assert ui1.action("modelPicker", reset=True, favorites=[["claude-opus-5-5", "high"]])["ok"]
+    assert ui1.action("models", fallbacks=[])["ok"]
+    r = clicked("model:Chat model", "settings")
+    assert r["open"] and r["visible"] and r["title"] == "Chat model" and len(r["chain"]) == 1, r
+    for key in ("sonnet", "haiku"):
+        r = clicked(f"add:claude-{key}-5.5")
+    assert [m for m, _ in r["chain"]] == ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"], r
+    r = clicked("use:claude-haiku-5.5")
+    assert [m for m, _ in r["chain"]] == ["claude-haiku-5-5", "claude-opus-5-5", "claude-sonnet-5-5"], r
+    r = clicked("favorite:claude-opus-5.5")
+    assert r["chain"][0] == ["claude-opus-5-5", "high"] and len(r["chain"]) == 3 and not r["automatic"], r
+    print("ok  Model picker by hand: the Settings button opens it; plus, row and favorite clicks save, two failovers from one provider")
+
+
+def verify_model_picker(ui1: uitest.UITestSession, shot_dir: Path) -> None:
+    """The picker's own window: it opens on a setting, keeps two failovers from one provider, shows every state in light and dark,
+    and closes with Settings."""
+    verify_picker_clicks(ui1)
+    chain = [["claude", "claude-sonnet-5-5", "medium"], ["claude", "claude-haiku-5-5", "low"], ["codex", "gpt-6.2-sol", "high"]]
+    states = {
+        "chain": {"path": "chat"}, "automatic": {"path": "chat"}, "favorites": {"path": "chat", "to": "favorites"}, "more": {"path": "chat", "to": "anthropic", "more": True},
+        "search": {"path": "chat", "text": "opus"}, "nomatch": {"path": "chat", "text": "zzz"}, "nofavorites": {"path": "chat", "to": "favorites", "favorites": []},
+        "one": {"path": "fullsend"}, "limited": {"path": "pages"}, "none": {"path": "chat"}, "missing": {"path": "chat"},
+    }
+    for slug, how in states.items():
+        saved = {"resetFallbacks": True} if slug == "automatic" else {"fallbacks": {"none": [], "missing": [["opencode", GONE_MODEL], *chain[:1]]}.get(slug, chain)}
+        assert ui1.action("models", **saved)["ok"]
+        favorites = [["claude-opus-5-5", "high"], ["gpt-6.2-sol", "high"], ["claude-haiku-5-5", "low"]]
+        r = ui1.action("modelPicker", **{"favorites": favorites, **how})
+        assert r["open"] and r["visible"] and r["title"], r
+        assert r["automatic"] == (slug in ("automatic", "limited")), (slug, r)
+        assert (GONE_MODEL in r["missing"]) == (slug == "missing") and "claude-sonnet-5-5" not in r["missing"], (slug, r)
+        if slug == "chain":
+            assert [m for m, _ in r["chain"]][1:] == [m for _, m, _ in chain], r
+        for theme in ("light", "dark"):
+            assert ui1.action("setAppearance", to=theme)["ok"]
+            time.sleep(0.3)
+            shot = shot_dir / f"model-picker-{slug}-{theme}.png"
+            assert ui1.screenshot(shot, window="modelPicker")["width"] == 880, shot.name
+            assert_png(shot)
+    assert ui1.action("closeSettings")["ok"]
+    for _ in range(20):
+        r = ui1.action("modelPicker")
+        if not r["visible"]:
+            break
+        time.sleep(0.25)
+    assert not r["visible"] and not r["open"], ("the picker closes with Settings", r)
+    print("ok  Model picker: its own window, two failovers from one provider, every state in light and dark, closed with Settings")
 
 
 FRAME = ("x", "y", "width", "height")

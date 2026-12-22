@@ -264,6 +264,7 @@ final class UITestServer {
         case "dashboard", "mc", "center": return app.window
         case "terminal", "term", "basement", "pipe": return app.termWindow
         case "settings": return app.settingsWindow
+        case "modelPicker": return app.modelPickerWindow
         case "chat": return app.chatWindow  // the chat popped out into its own window (popChat)
         case "orb": return app.termOrb  // the floating orb's own panel
         case "palette": return app.palettePanel  // the native Command Palette's panel, while it's up
@@ -673,6 +674,26 @@ final class UITestServer {
                     if c.modelDiscovery != .loading { c.modelDiscovery = .loaded }  // --uitest only: keep later onAppear loadModels() from overwriting injected items
                 }
                 done(["ok": true, "loading": c.modelDiscovery == .loading, "loaded": c.modelDiscovery == .loaded, "models": c.availableModels.count])
+            case "modelPicker":  // --path chat|pages|fullsend: opens it on that setting; --to all|favorites|<maker>, --text <query>, --favorites [[model, effort]],
+                // --more true: all of each maker's models; --reset true: closes it. Always: what it shows
+                let c = app.greenlight, ui = ModelPickerState.shared
+                func on<T>(_ key: ReferenceWritableKeyPath<Core, T>) -> Binding<T> { Binding(get: { c[keyPath: key] }, set: { c[keyPath: key] = $0 }) }
+                switch req["path"] as? String {
+                case "chat": app.openModelPicker(ModelPickerRequest(title: "Chat model", model: on(\.model), effort: on(\.effort), fallbacks: on(\.modelFallbacks)))
+                case "pages": app.openModelPicker(ModelPickerRequest(title: "Workspace pages", model: on(\.designModel), effort: on(\.designEffort), fallbacks: on(\.designFallbacks), allowedHarnesses: writerHarnesses, tier: .fast))
+                case "fullsend": app.openModelPicker(ModelPickerRequest(title: "Full send model", model: on(\.fsModel), effort: on(\.fsEffort)))
+                default: break
+                }
+                if let f = req["favorites"] as? [[String]] { c.settings.modelFavorites = f.filter { $0.count == 2 }.map { ModelFavorite(model: $0[0], effort: $0[1]) } }
+                if let to = req["to"] as? String { ui.filter = to == "all" ? .all : to == "favorites" ? .favorites : ModelManufacturer(rawValue: to).map { .maker($0) } ?? .all }
+                if let q = req["text"] as? String { ui.query = q }
+                if let more = req["more"] as? Bool { ui.expanded = more ? Set(ModelManufacturer.allCases) : [] }
+                if req["reset"] as? Bool == true { ui.close() }
+                let chain = ui.request?.chain(in: c.availableModels)
+                done(["ok": true, "open": ui.request != nil, "visible": app.modelPickerWindow.isVisible, "title": app.modelPickerWindow.title,
+                      "chain": (chain?.entries ?? []).map { [$0.model, $0.effort] }, "automatic": chain?.automatic ?? false,
+                      "missing": (chain?.entries ?? []).map(\.model).filter { !c.modelDiscovery.lists($0, in: c.availableModels) },
+                      "favorites": c.settings.modelFavorites.map { [$0.model, $0.effort] }])
             case "closeSettings":
                 app.greenlight.settingsOpen = false
                 app.settingsWindow.orderOut(nil)

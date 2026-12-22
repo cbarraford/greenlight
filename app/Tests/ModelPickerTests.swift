@@ -1,0 +1,62 @@
+import SwiftUI
+
+/// The model picker's pure half: clean names, rows, and the ordered chain a setting saves.
+func checkModelPicker(_ raw: [(String, String)], check: (String, Bool) -> Void) {
+    let names = [
+        "claude-opus-5-5": "Claude Opus 5.5", "claude-opus-4-5-20251101": "Claude Opus 4.5", "agy:claude-opus-5-5-high": "Claude Opus 5.5",
+        "opencode:opencode/claude-opus-5-5": "Claude Opus 5.5", "opencode:gitlab/duo-chat-opus-4-8": "Claude Opus 4.8",
+        "gpt-6.3-astra": "GPT 6.3 Astra", "gpt-6-luna": "GPT 6 Luna", "gpt-oss-120b-medium": "GPT OSS 120B",
+        "gemini-4-neon-high": "Gemini 4 Neon", "gemini-4-neon": "Gemini 4 Neon", "gemini-3.8-flash-medium": "Gemini 3.8 Flash",
+        "opencode:cloudflare-ai-gateway/deepseek/deepseek-v4-pro": "DeepSeek V4 Pro", "opencode:opencode/qwen3.8-max": "Qwen 3.8 Max",
+        "opencode:cloudflare-ai-gateway/minimax/m4": "MiniMax M4", "opencode:opencode-go/glm-5.1": "GLM 5.1", "codex": "Codex default",
+    ]
+    for (id, want) in names.sorted(by: { $0.key < $1.key }) { check("picker name: \(id) is \(want) (got \(cleanModelName(id)))", cleanModelName(id) == want) }
+
+    let list = raw + [("Opus 4.8", "claude-opus-4-8"), ("Claude Opus 5.5 (High) · agy", "agy:claude-opus-5-5-high"), ("Claude Opus 5.5 (Low) · agy", "agy:claude-opus-5-5-low"),
+                      ("opencode/claude-opus-5-5", "opencode:opencode/claude-opus-5-5"), ("x", "opencode:openai/text-embedding-3-large")]
+    let rows = buildModelRows(from: list, using: ["claude-opus-5-5"])
+    let opus = rows.first { $0.name == "Claude Opus 5.5" }
+    let opuses = rows.map(\.name).filter { $0.hasPrefix("Claude Opus") }
+    check("picker rows: the newest of a family comes first", opuses.first == "Claude Opus 5.5" && opuses.contains("Claude Opus 4.8"))
+    check("picker rows: one per model, its routes in order, older and foreign-only ones behind Show more, unless they're used",
+          rows.filter { $0.name == "Claude Opus 5.5" }.count == 1 && opus?.routes.map(\.harness) == ["claude", "agy", "opencode"]
+          && opus?.routes[1].supportedEfforts == ["low", "high"] && opus?.featured == true
+          && rows.first { $0.id == "claude-opus-4.8" }?.featured == false && rows.first { $0.id.hasPrefix("text-embedding") }?.featured == false
+          && buildModelRows(from: list, using: ["claude-opus-4-8"]).first { $0.id == "claude-opus-4.8" }?.featured == true
+          && buildModelRows(from: list, using: ["claude-gone-9-1"]).contains { $0.name == "Claude Gone 9.1" })
+    check("picker search: every word, in the maker, the name or a route",
+          opus?.matches("anthropic opus") == true && opus?.matches("antigravity 5.5") == true && opus?.matches("opus sonnet") == false && opus?.matches("  ") == true)
+
+    // Two failovers from one provider: what the old one-per-provider limit dropped
+    var model = "claude-opus-5-5", effort = "high", saved: [ModelFallback]?, writes = 0
+    let request = ModelPickerRequest(title: "t", model: Binding(get: { model }, set: { old in writes += 1; let was = model; model = old
+                                         saved = updatingFallbacksAfterPrimaryChange(oldPrimary: was, oldEffort: effort, newPrimary: old, saved: saved) }),
+                                     effort: Binding(get: { effort }, set: { effort = $0; writes += 1 }),
+                                     fallbacks: Binding(get: { saved }, set: { saved = $0; writes += 1 }))
+    func edit(_ change: (inout ModelChain) -> Void) { var c = request.chain(in: raw); change(&c); request.save(c) }
+    edit { _ in }
+    check("picker: opening and closing writes nothing, and automatic stays automatic", writes == 0 && saved == nil && request.chain(in: raw).automatic)
+    edit { $0.use(ModelChain.entry("claude-sonnet-5-5", "high")) }
+    check("picker: another model leaves the failovers automatic", model == "claude-sonnet-5-5" && saved == nil)
+    edit { $0.use(ModelChain.entry("claude-opus-5-5", "high")); $0.add(ModelChain.entry("claude-sonnet-5-5", "medium")); $0.add(ModelChain.entry("claude-haiku-5-5", "low")) }
+    let args = fallbackCLIArgs(request.failovers(in: raw), explicit: true)
+    check("picker: several failovers from one provider are kept, in order",
+          saved?.map(\.model) == ["claude-sonnet-5-5", "claude-haiku-5-5"] && args == " --fallback 'claude-sonnet-5-5@medium' --fallback 'claude-haiku-5-5@low'")
+    edit { $0.use(ModelChain.entry("claude-haiku-5-5", "low")) }
+    check("picker: using a failover moves it to the front", model == "claude-haiku-5-5" && effort == "low" && saved?.map(\.model) == ["claude-opus-5-5", "claude-sonnet-5-5"])
+    var favorite = ModelChain(model: "claude-opus-5-5", effort: "medium", failovers: [ModelChain.entry("claude-haiku-5-5", "low")])
+    favorite.use(ModelChain.entry("claude-opus-5-5", "high"), exact: true)
+    check("picker: a favorite brings its own effort, also for a model already in the chain", favorite.entries.map(\.effort) == ["high", "low"])
+    check("picker: a model is missing only once the list has loaded",
+          !ModelDiscovery.loaded.lists("opencode:gone/x", in: raw) && ModelDiscovery.failed.lists("opencode:gone/x", in: raw) && ModelDiscovery.loaded.lists("claude-opus-5-5", in: raw))
+    edit { $0.remove(at: 0); $0.move(0, by: 1); $0.move(0, by: -1) }
+    check("picker: removing the model promotes the next; moving swaps; the ends hold", model == "claude-sonnet-5-5" && saved?.map(\.model) == ["claude-opus-5-5"])
+    edit { $0.use(ModelChain.entry("gpt-6.2-sol", "high")) }
+    check("picker: a model from another provider replaces the current one and leaves the failovers as shown", model == "gpt-6.2-sol" && saved?.map(\.model) == ["claude-opus-5-5"])
+    edit { $0.add(ModelChain.entry("agy:claude-opus-5-5-high", "high")); $0.replace(1, with: ModelChain.entry("gpt-6.2-sol", "low")) }
+    check("picker: a model is in the chain once", saved?.map(\.model) == ["claude-opus-5-5"])
+    edit { $0.remove(at: 1); $0.remove(at: 0) }
+    check("picker: no failovers is saved as none, and the last model stays", saved == [] && model == "gpt-6.2-sol")
+    edit { $0.useAutomatic() }
+    check("picker: automatic clears the saved list", saved == nil)
+}

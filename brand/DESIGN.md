@@ -874,6 +874,11 @@ The board is Greenlight's signature view: one hex per workspace, sized by urgenc
   - A list pane (Projects, Repositories, Memory) with nothing to list is its heading and one §10.21 empty state that carries the create button: no empty list column, and no zero count in the sidebar. With rows but nothing picked, the empty state sits in the detail column. The "+ New" footer is `fg.muted`, not the accent.
   - A shortcut list is one column: the label left, the keycaps (§10.5) on the right edge.
   - Banners use the §10.21 recipe.
+- **Model settings:** a row's control is one 28 button with the maker's mark, the model's name, its effort in `fg.muted` and a chevron. The failovers are a `caption` under it. It opens the model picker, a window of its own (880 × 608) titled with the setting:
+  - Three columns: makers and Favorites (160, selection as in the sidebar), the models on `bg.surface` (32 rows: mark, name, route in `caption`, star, then a check, a failover's number or a plus), and the setting's chain (304), where each entry opens to its effort and what it runs through.
+  - A model has one row whichever tools run it, and one name pattern: brand, version, variant ("GPT 6.3 Astra"). Effort and route are never part of the name.
+  - A model the list no longer has keeps its place, marked "No tool offers this model now." A tool's own default is named after the tool ("Codex default").
+  - Every click applies at once. Done, Escape and closing Settings only close it.
 - Apply preferences immediately. Keep explicit save actions with the editors that need them. ⌘W closes Settings.
 - In Appearance, start with System, Light and Dark. Follow with the three `AccentDot` swatches and the current macOS contrast setting. Keep Reset appearance in the header.
 - Group text size, chat look and the optional live chat preview together. Show the current fonts, terminal theme and dashboard source on disclosure rows. Expand each in place.
