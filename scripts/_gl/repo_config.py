@@ -469,7 +469,7 @@ def checkout_identity(main: str | Path) -> str:
     host, project = remote_of(main)
     if not host or not project:
         return os.path.realpath(main)
-    port = re.match(r"\w+://[^/]*?(:\d+)/", _remote_url(main))
+    port = re.match(r"[^:/]+://[^/]*?(:\d+)/", _remote_url(main))
     return f"{host}{port[1] if port else ''}/{project}"
 
 

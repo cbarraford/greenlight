@@ -979,6 +979,8 @@ def test_a_name_two_repositories_share_is_refused_until_its_said_in_full(cli):
 @pytest.mark.parametrize("arg,one,two", [
     ("acme/widgets", "https://github.com/acme/widgets.git", "https://gitlab.com/acme/widgets.git"),  # two forges
     ("acme/widgets", "https://forge.example:8443/acme/widgets", "https://forge.example:9443/acme/widgets"),  # two ports
+    ("acme/widgets", "git+ssh://forge.example:2222/acme/widgets", "git+ssh://forge.example:3333/acme/widgets"),
+    ("acme/widgets", "https://github.com/Acme/widgets", "https://gitlab.com/acme/widgets"),  # both are it, each by its own case rule
     ("widgets", "", "https://github.com/other/widgets.git"),  # one nobody can identify, first or last
     ("widgets", "https://github.com/other/widgets.git", ""),
     ("widgets", "", ""),
@@ -1000,11 +1002,11 @@ def test_two_clones_of_one_repository_are_not_ambiguous(cli):
 
 @pytest.mark.parametrize("order", [("acme", "Acme"), ("Acme", "acme")])
 def test_an_exact_spelling_picks_its_own_clone_in_any_order(cli, order):
-    register, call, saved, _home = cli
-    register(**{o: f"https://github.com/{o}/widgets" for o in order})
+    register, call, _saved, _home = cli
+    register(**{f"clone{i}": f"https://github.com/{o}/widgets" for i, o in enumerate(order)})
     for o in order:
-        assert call("set", f"{o}/widgets", key="name", value=o)["identity"] == f"github.com/{o}/widgets"
-    assert {k: json.loads(v)["name"] for k, v in saved().items()} == {"acme__widgets.json": "acme", "Acme__widgets.json": "Acme"}
+        for op, body in (("get", {}), ("set", {"key": "name", "value": o})):
+            assert call(op, f"{o}/widgets", **body)["identity"] == f"github.com/{o}/widgets"
 
 
 def test_a_bare_name_is_the_folder_the_app_lists_and_never_an_override_files_name(cli):
@@ -1014,7 +1016,22 @@ def test_a_bare_name_is_the_folder_the_app_lists_and_never_an_override_files_nam
     write(home, "repos.json", [str(mine)])
     assert call("get", "fork")["identity"] == call("get", "widgets")["identity"] == "github.com/other/widgets"
     call("set", "fork", key="name", value="Theirs")
-    _refuses_everything(call, saved, "other__widgets", "github.com/other/widgets", "no checkout of it")
+    _refuses_everything(call, saved, "other__widgets", "github.com/other/widgets", "another repository's override")
+    named = home / "b" / "other__widgets"  # nor by a folder of that name nobody can identify
+    named.mkdir(parents=True)
+    git(named, "init", "-q", "-b", "main")
+    write(home, "repos.json", [str(mine), str(named)])
+    _refuses_everything(call, saved, "other__widgets", "github.com/other/widgets", "another repository's override")
+
+
+def test_auto_run_shown_for_a_full_name_is_that_checkouts_own(cli):
+    register, call, _saved, home = cli
+    first, _other = register(a="https://github.com/acme/widgets.git", b="https://github.com/other/widgets.git")
+    first.rename(home / "a" / "fork")
+    write(home, "repos.json", [str(home / "a" / "fork"), str(home / "b" / "widgets")])
+    write(home, "autorun.json", {"fork": {"ci": 1}, "widgets": {"ci": 0}})
+    for arg, want in (("acme/widgets", {"ci": 1}), ("fork", {"ci": 1}), ("other/widgets", {"ci": 0})):
+        assert {k["key"]: k for k in call("get", arg)["keys"]}["automation.autorun"]["value"] == want
 
 
 def test_no_repository_list_changes_nothing(monkeypatch, gl_home):

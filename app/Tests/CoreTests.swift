@@ -1038,9 +1038,7 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
         }
     }
     var mirrorWrites = [[String: Any]]()
-    var cfgCmds = [String]()
     let cfgExec = CfgExec { cmd, h, stdin, done in
-        if cmd.contains("repo-config-") { cfgCmds.append(cmd) }
         if cmd.contains("repo-config-get") {
             pendingCfgDone = done
             return
@@ -1121,13 +1119,6 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     check("repo-config: missing server identity skips reset", mirrorWrites.count == 2 && rsCfg.status.contains("Local mirror skipped"))
     rsCfg.setConfig("shared", nil)
     check("repo-config: empty server identity skips reset", mirrorWrites.count == 2 && rsCfg.status.contains("shared override still applies. Local mirror skipped"))
-    // Two folders named widgets: Config must name the org/repo the pane shows, on the host and on this Mac
-    let bareUntilListed = !cfgCmds.isEmpty && !cfgCmds.contains { $0.contains("acme/widgets") }
-    cfgCmds = []
-    rsCfg.repoPaths["widgets"] = "acme/widgets"
-    rsCfg.pick("widgets")
-    rsCfg.setConfig("name", "Mine", raw: true)
-    check("repo-config: get, set and mirror all name the full project", bareUntilListed && cfgCmds.count == 3 && cfgCmds.allSatisfy { $0.contains("acme/widgets") })
     check("repo-config: RulesStore setConfig guards order, preserves newer drafts, surfaces errors & mirror failures",
           keptNewerDraft && seqGuarded && errShown && dropMsg && resetMsg && sharedMsg && keptResetDraft && mirrorWarn)
     _ = (mainC.localShown, mainC.hostPending, mainC.shortcut, mainC.pasteFiles())

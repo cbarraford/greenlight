@@ -150,11 +150,15 @@ def _config_checkout(repo: str) -> str | None:
         raise ValueError(f"{repo}: could not list this host's repositories, so its config can't be shown or changed") from e
     remotes = [(p, *repo_config.remote_of(p)) for _, p in rows]
     if "/" in want:
-        hits = [p for p, host, proj in remotes if host and proj == want] or [
-            p for p, host, proj in remotes if host in repo_config.CASELESS_HOSTS and proj.lower() == want.lower()]
+        exact = {host for _, host, proj in remotes if host and proj == want}  # these forges have it spelled so: no other case
+        hits = [p for p, host, proj in remotes if (proj == want if host in exact else
+                host in repo_config.CASELESS_HOSTS and proj.lower() == want.lower())]
     else:
         hits = [p for n, p in rows if n == want] or [p for p, _, proj in remotes if proj.rsplit("/", 1)[-1] == want]
-    if not hits and ("/" in want or "__" in want):  # org__repo is how another repo's override file is named
+    if "/" not in want and "__" in want and not any(repo_config.remote_of(p)[0] for p in hits):
+        raise ValueError(f"{repo}: org__repo is how another repository's override is named, so without a remote its config "
+                         "can't be shown or changed")
+    if not hits and "/" in want:
         raise ValueError(f"{repo}: no checkout of it on this host, so its config can't be shown or changed")
     if len(names := sorted({repo_config.checkout_identity(p) for p in hits})) > 1:
         raise ValueError(f"{repo} means {len(names)} repositories on this host, so its config can't be shown or changed: "

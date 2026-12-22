@@ -304,13 +304,11 @@ final class RulesStore: ObservableObject {
         call("autorun-get", r) { [weak self] j in if self?.repo == r { self?.gotAuto(j) } }
         cfgKeys = []; cfgWarnings = []; cfgFiles = []; cfgDraft = [:]
         let cfgSeq = nextCfgSeq(for: r)
-        call("repo-config-get", configName(r)) { [weak self] j in
+        call("repo-config-get", r) { [weak self] j in
             guard let self, self.repo == r, self.cfgSeqByRepo[r] == cfgSeq else { return }
             self.gotConfig(j)
         }
     }
-    /// The repo as Config asks for it: the org/repo shown under its name, so a namesake folder on the host is never the one edited.
-    private func configName(_ r: String) -> String { repoPaths[r] ?? r }
     func gotConfig(_ j: [String: Any]) {
         cfgKeys = ((j["keys"] as? [[String: Any]]) ?? []).map(RepoConfigKey.init).filter { !$0.key.isEmpty }
         cfgWarnings = (j["warnings"] as? [String] ?? []) + (j["set_warnings"] as? [String] ?? [])
@@ -329,8 +327,7 @@ final class RulesStore: ObservableObject {
         } else { body["reset"] = true }
         guard let d = try? JSONSerialization.data(withJSONObject: body, options: [.sortedKeys]), let s = String(data: d, encoding: .utf8) else { return }
         status = ""
-        let name = configName(r)
-        call("repo-config-set", name, s) { [weak self] j in
+        call("repo-config-set", r, s) { [weak self] j in
             guard let self else { return }
             let okMsg: String
             if text != nil {
@@ -358,7 +355,7 @@ final class RulesStore: ObservableObject {
                 var mirror = body
                 mirror["identity"] = identity
                 guard let data = try? JSONSerialization.data(withJSONObject: mirror, options: [.sortedKeys]) else { return }
-                self.executor.run(DashCommand.task("repo-config-mirror", name), on: "local", stdin: String(decoding: data, as: UTF8.self)) { [weak self] res in
+                self.executor.run(DashCommand.task("repo-config-mirror", r), on: "local", stdin: String(decoding: data, as: UTF8.self)) { [weak self] res in
                     guard let self, self.repo == r, self.cfgSeqByRepo[r] == seq else { return }
                     let err = !res.succeeded ? (res.stderrTail.isEmpty ? "exit \(res.exitCode)" : res.stderrTail) : (res.jsonObject()?["error"] as? String)
                     if let err, !err.isEmpty { self.status = "\(okMsg) Local mirror failed: \(err)" }
