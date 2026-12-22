@@ -438,7 +438,7 @@ def test_real_tmux_server_death(home, monkeypatch, tmp_path):
             before_ms = int(time.time() * 1000)
             ws = ab.worktrees()  # the first scan under the new server brings it back and immediately reports it working
             assert ab.last_agent.load()[str(w)]["used"] >= before_ms
-            assert [(a["agentType"], a["state"], a["session"]) for a in ws[0]["agents"]] == [("claude", "working", s)]
+            assert [(a["agentType"], a["state"], a["session"]) for a in ws[0]["agents"]] == [("claude", "working", s)], ab.panes()
             _wait_cmd(s, "sleep")
             assert [p["session"] for p in ab.panes()] == [s]
             ab.worktrees()

@@ -670,6 +670,10 @@ def test_real_tmux_end_to_end_reap_and_protections(gl_home, tmp_path, monkeypatc
         _tmux("new-session", "-d", "-s", "mc-dead0003", "-c", str(gone_dir), sys.executable, str(listener_script))
         # 5) Orphan session with a reparented background job (`sleep 60 &` in same session/tty) -> must be KEPT
         _tmux("new-session", "-d", "-s", "mc-dead0004", "-c", str(gone_dir), "sh", "-c", "sleep 60 & exec sh")
+        # new-session returns before the pane has moved into its folder: delete it too soon and the pane lands in $HOME
+        end = time.time() + 10
+        while time.time() < end and any(p["cwd"] != str(gone_dir) for p in sr.list_panes()):
+            time.sleep(0.05)
         gone_dir.rmdir()
         time.sleep(0.3)
 
