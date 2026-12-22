@@ -242,7 +242,7 @@ struct ModelPicker: View {
                 .frame(width: DS.Layout.controlHeightSm, height: DS.Layout.controlHeightSm).accessibilityHidden(true)
                 .background(UITestTag(id: "used:\(row.id)"))
         } else if let at, at > 0 {
-            Button { ui.edit { $0.remove(at: at) } } label: { number(at + 1).frame(width: DS.Layout.controlHeightSm, height: DS.Layout.controlHeightSm) }
+            Button { ui.edit { $0.remove(at: at) } } label: { number(at + 1).background(UITestTag(id: "number:\(at + 1):\(row.id)")).frame(width: DS.Layout.controlHeightSm, height: DS.Layout.controlHeightSm) }
                 .buttonStyle(.plain).help("Remove from failovers").accessibilityLabel("Remove \(row.name), failover \(at)")
                 .background(UITestTag(id: "drop:\(row.id)"))
         } else if at == nil, r.fallbacks != nil {
@@ -323,17 +323,17 @@ struct ModelPicker: View {
                 }
             }
             if !offered(e.model) {
-                let instead = [choice, row?.routes.first].compactMap { $0?.resolve(desiredEffort: effort).modelId }.first(where: offered)
+                let instead = [choice?.resolve(desiredEffort: effort).modelId, row?.onOffer(effort: effort, offered)?.model].compactMap { $0 }.first(where: offered)
                 Label { Text(modelGoneNote(e.model, instead: instead)) } icon: { Image(ds: "alert", size: iconSize(DS.TypeRole.caption.size)) }
                     .font(ds(DS.TypeRole.caption)).foregroundColor(dim)
             }
-            if open { details(i, e, effort, choice, row, chain) }
+            if open { details(i, effort, choice, row, chain) }
         }
         .padding(DS.Space.s8).background(UITestTag(id: "entry:\(i + 1):\(e.model)"))
         .background(shape.fill(open ? card : .clear)).overlay(shape.strokeBorder(open ? line : .clear))
     }
 
-    @ViewBuilder private func details(_ i: Int, _ e: ModelFallback, _ effort: String, _ choice: ModelChoice?, _ row: ModelRow?, _ chain: ModelChain) -> some View {
+    @ViewBuilder private func details(_ i: Int, _ effort: String, _ choice: ModelChoice?, _ row: ModelRow?, _ chain: ModelChain) -> some View {
         if let choice, choice.hasOtherEffort(than: effort) {
             title("Effort")
             Picker("Effort", selection: Binding(get: { effort }, set: { set(i, choice, $0) })) {

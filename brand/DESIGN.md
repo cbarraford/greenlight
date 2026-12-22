@@ -877,7 +877,7 @@ The board is Greenlight's signature view: one hex per workspace, sized by urgenc
 - **Model settings:** a row's control is one 28 button with the maker's mark, the model's name, its effort in `fg.muted` and a chevron. The failovers are a `caption` under it. It opens the model picker, a window of its own (880 × 608) titled with the setting:
   - Three columns: makers and Favorites (160, selection as in the sidebar), the models on `bg.surface` (32 rows: mark, name, route in `caption`, star, then a check, a failover's number or a plus), and the setting's chain (304), where each entry opens to its effort and what it runs through.
   - A model has one row whichever tools run it, and one name pattern: brand, version, variant ("GPT 6.3 Astra"). Effort and route are never part of the name.
-  - A star is one model at one effort on one route. A model in the chain is starred as the chain has it.
+  - A star is one model at one effort on one route. A model in the chain is starred as the chain has it, or on the route its row takes when that one is gone.
   - A model the list no longer has keeps its place, marked "No tool offers this model now." In the list "Not offered now" replaces its route, and a long name truncates before it. When only its route is gone, the mark names the tool that dropped it and the one that has it, and the model's row takes that one. A tool's own default is named after the tool ("Codex default").
   - Every click applies at once. Done, Escape and closing Settings only close it. A repository prompt's model is part of its form: Save prompt keeps it, and its row says so.
 - Apply preferences immediately. Keep explicit save actions with the editors that need them. ⌘W closes Settings.

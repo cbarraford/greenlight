@@ -107,7 +107,12 @@ func checkModelPicker(_ raw: [(String, String)], check: (String, Bool) -> Void) 
     check("picker: with a model saved on two routes, a row takes the one on offer", sonnet.map { again.pick($0, nil, offered: on) } == ModelChain.entry("claude-sonnet-5-5", "low"))
     check("picker: the note on a model that can't run says which tool dropped it, and which has it",
           modelGoneNote(lost, instead: nil) == "No tool offers this model now." && modelGoneNote(lost, instead: "claude-sonnet-5-5") == "OpenCode via Gone doesn't offer this model now. Claude Code does."
-          && modelGoneNote("agy:claude-opus-5-5-high", instead: "agy:claude-opus-5-5-low") == "Antigravity doesn't offer this effort now.")
+          && modelGoneNote("agy:claude-opus-5-5-high", instead: "agy:claude-opus-5-5-low") == "Antigravity doesn't offer this effort now."
+          && modelGoneNote("claude-haiku-4-5", instead: "claude-haiku-4-5-20251001") == "Claude Code lists this model under another id now.")
+    // Antigravity lists the model with no effort in its id: the saved high is gone, and OpenCode has it
+    let plain = [("x", "agy:claude-opus-5-5"), ("y", "opencode:opencode/claude-opus-5-5")], was = ModelChain(model: "agy:claude-opus-5-5-high", effort: "high", failovers: [])
+    check("picker: a row passes over a listed route with no id on offer",
+          buildModelRows(from: plain, using: [was.entries[0].model]).first.map { was.pick($0, nil) { ModelDiscovery.loaded.lists($0, in: plain) }.model } == "opencode:opencode/claude-opus-5-5")
     // Antigravity lists low now; a favorite still has high
     let low = [("Claude Opus 5.5 (Low) · agy", "agy:claude-opus-5-5-low")], high = "agy:claude-opus-5-5-high"
     let half = buildModelRows(from: low, using: [high]).first { $0.name == "Claude Opus 5.5" }, listed = ModelDiscovery.loaded

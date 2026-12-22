@@ -1126,11 +1126,11 @@ def verify_settings_fit(ui1: uitest.UITestSession, shot_dir: Path) -> None:
 def picker_draws(ui1: uitest.UITestSession, *chain: str) -> dict:
     """The window shows `chain` in order, and each of its models' rows a check or a number in place of the plus: what's drawn, not what's saved."""
     keys = [re.sub(r"(?<=-)(\d)-(\d)$", r"\1.\2", m.split("/")[-1]) for m in chain]
-    want = {f"entry:{i}:{m}" for i, m in enumerate(chain, 1)} | {f"{'used' if i == 0 else 'drop'}:{k}" for i, k in enumerate(keys)}
+    want = {f"entry:{i}:{m}" for i, m in enumerate(chain, 1)} | {f"number:{i}:{k}" if i > 1 else f"used:{k}" for i, k in enumerate(keys, 1)}
     deadline = time.time() + 5
     while True:
         r = ui1.action("modelPicker")
-        drawn = {t for t in r["drawn"] if t.startswith(("entry:", "used:", "drop:"))}
+        drawn = {t for t in r["drawn"] if t.startswith(("entry:", "used:", "number:"))}
         if drawn == want and not any(f"add:{k}" in r["drawn"] for k in keys):
             return r
         assert time.time() < deadline, ("the picker draws another chain than", sorted(want), sorted(drawn), r["chain"])

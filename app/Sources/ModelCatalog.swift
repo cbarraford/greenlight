@@ -800,6 +800,10 @@ struct ModelRow: Identifiable, Equatable, Sendable {
     var featured = true
 
     func route(for model: String) -> ModelChoice? { routes.first { $0.matches(modelId: model) } }
+    /// The best route that's `offered` as it would be saved: one can be listed, but not at any effort its ids name.
+    func onOffer(effort: String, _ offered: (String) -> Bool) -> ModelFallback? {
+        routes.lazy.map { $0.resolve(desiredEffort: effort) }.first { offered($0.modelId) }.map { ModelChain.entry($0.modelId, $0.effort) }
+    }
 
     /// Every word of `query` is in the maker, the name or a route.
     func matches(_ query: String) -> Bool {
@@ -818,7 +822,9 @@ func modelRowDetail(_ pick: ModelFallback, favorite: Bool, offered: Bool) -> Str
 func modelGoneNote(_ model: String, instead: String?) -> String {
     guard let instead else { return "No tool offers this model now." }
     let route = modelRouteName(model)
-    return modelRouteKey(instead) == modelRouteKey(model) ? "\(route) doesn't offer this effort now." : "\(route) doesn't offer this model now. \(modelRouteName(instead)) does."
+    if modelRouteKey(instead) == modelRouteKey(model) { return "\(route) doesn't offer this effort now." }
+    let other = modelRouteName(instead)
+    return other == route ? "\(route) lists this model under another id now." : "\(route) doesn't offer this model now. \(other) does."
 }
 
 /// Who makes `model`, whichever harness runs it.
@@ -916,9 +922,10 @@ struct ModelChain: Equatable, Sendable {
         if let favorite { return Self.entry(favorite.model, favorite.effort) }
         let saved = entries.filter { modelKey($0.model) == row.id }
         if let live = saved.first(where: { offered($0.model) }) { return live }
-        let own = saved.first?.effort ?? "", to = row.routes[0].resolve(desiredEffort: own.isEmpty ? effort : own)
-        let best = Self.entry(to.modelId, to.effort)
-        return offered(best.model) ? best : saved.first ?? best
+        let want = saved.first.flatMap { $0.effort.isEmpty ? nil : $0.effort } ?? effort
+        if let best = row.onOffer(effort: want, offered) ?? saved.first { return best }
+        let to = row.routes[0].resolve(desiredEffort: want)
+        return Self.entry(to.modelId, to.effort)
     }
 
     /// Makes `pick` the model, at its own effort and route: moved up if the chain has the model already, else in place of the current one.
