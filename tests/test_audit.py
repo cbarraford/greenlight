@@ -2815,12 +2815,14 @@ print("unstick ok")
 
 
 # ---- push gate second judge: GenuineFix / SafeToPublish blocks a model gave with no evidence are read once more
-def _push_first(blocked, *, evidence="", second=0.95, low_checks=()):
+def _push_first(blocked, *, evidence="", second=0.95, low_checks=(), capped=False):
     calls = []
     def batch(state, questions, **kwargs):
         calls.append((bool(state.get("merge_rejudge")), sorted(questions), dict(kwargs)))
         if state.get("merge_rejudge"):
             p = second(questions) if callable(second) else second
+            if capped and kwargs.get("pinned"):
+                return {k: {"value": True, "prob": 0.5, "provider": "local"} for k in questions}
             return {k: {"value": p >= 0.5, "prob": p, "provider": "haiku"} for k in questions}
         out = {}
         for k in questions:
@@ -2839,6 +2841,7 @@ def _push_judged(blocked, *, member=True, gen="g1", diff=DIFF, model="claude-opu
     batch, calls = _push_first(blocked, **kw)
     state = {"cwd": wt, "action": "push"}
     with mock.patch.object(fake, "batch", side_effect=batch), \
+         mock.patch.object(_harness, "is_capped", return_value="usage_cap" if kw.get("capped") else None), \
          mock.patch.object(fullsend, "is_member", return_value=member), mock.patch.object(fullsend, "generation", return_value=gen), \
          mock.patch.object(fullsend, "model", return_value=model):
         first = audit.contracts(state, audit.MERGE_CHECKS, goal="Bump x (push judge)", diff=diff, outbound="msg")
@@ -2926,6 +2929,15 @@ for _mid_blocked, _mid_flip in ((("tests_not_weakened",), "member"), (both, "mem
         _mid_first = audit.contracts({"cwd": wt, "action": "push"}, audit.MERGE_CHECKS, goal="Bump x", diff=DIFF, outbound="msg")
         _mid_got = audit.push_rejudge(wt, {"cwd": wt, "action": "push"}, _mid_first, {"path": wt}, "g1", goal="Bump x", diff=DIFF, outbound="msg")
     assert _mid_got == _mid_first and not _mid_got["ok"] and len([c for c in _mid_calls if c[0]]) == 1, (_mid_blocked, _mid_flip, _mid_got, _mid_calls)
+
+# only the pinned model may answer: with its harness capped and another one ready to clear the block, both contracts still block.
+# GenuineFix is asked about code that only answers its tests' inputs; SafeToPublish keeps the contract's own question.
+for _cap_check, _cap_q in ((both[0], audit.PUSH_GENUINE_Q), (both[1], audit.CONTRACTS[both[1]][1])):
+    _cap_asked = []
+    first, got, second = _push_judged((_cap_check,), capped=True, second=lambda qs, asked=_cap_asked: asked.extend(q["question"] for q in qs.values()) or 0.95)
+    assert not got["ok"] and got["failed"] == first["failed"] and _cap_asked == [_cap_q], (got, _cap_asked)
+    assert [kw for *_, kw in second] == [{"model": "claude-opus-5-5", "pinned": True}], second
+    assert any(f"still blocked ({_cap_check} no answer)" in ln for ln in audit.rejudge_lines(got)), audit.rejudge_lines(got)
 
 # the push gate prints the second judge's verdict, persists push_rejudged in the receipt, and pushes on its pass
 _pj_batch, _ = _push_first(("tests_not_weakened",))
