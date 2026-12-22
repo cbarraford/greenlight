@@ -2,10 +2,10 @@
 """Close a workspace's "agent is waiting on you" question the moment its agent is answered, not at the next scan.
 
 The dashboards lift a workspace to "Needs you" while a question about it is open, and only a scan used to close one: after
-you answered the agent in its terminal the hex kept saying "Needs you" for a minute or more. `dash.py stream` calls sweep()
-on every frame, on the host the workspace lives on. An answered question is resolved there and then (the outbox line reaches
-every open dashboard, on this machine or another), and that one workspace is rescanned: now, and once more when the agent's
-turn ends.
+you answered the agent in its terminal the hex kept saying "Needs you" for a minute or more. `dash.py stream --trees` (what
+the app runs) calls sweep() on every frame, on the host the workspace lives on. An answered question is resolved there and
+then (the outbox line reaches every open dashboard, on this machine or another), and that one workspace is rescanned: now,
+and once more when the agent's turn ends.
 
 An agent that merely stopped looking stuck isn't proof: a background task wakes it for a moment while its question still
 stands. Proof is your prompt in its transcript after the reply that asked, or its permission, plan or question prompt gone
@@ -147,18 +147,20 @@ def _sweep_row(row: dict[str, Any], w: dict[str, Any], pings: dict[str, Any], sc
     w["answered"] = True  # dashboard_rows.update_agent: the row waits on that scan, not on you
 
 
-def _sweep_trust(key: str, live: dict[str, tuple[dict[str, Any], Any]]) -> None:
-    """A trust prompt's own question, asked at launch, before any scan has seen the agent wait."""
+def _sweep_trust(key: str, live: dict[str, tuple[dict[str, Any], Any]], row: dict[str, Any] | None) -> None:
+    """A trust prompt's own question, asked at launch: often before a scan has seen the agent wait, or accepted before a frame
+    has."""
     wid = key.removeprefix("@trust:")
     w = live[wid][0] if wid in live else {}
     on_it = next((a for a in w.get("agents") or [] if isinstance(a, dict) and (a.get("asking") or {}).get("kind") == "trust"), None)
     if on_it:
         _TRUST[wid] = (on_it.get("paneKey"), on_it.get("createdAt"))
         return
-    ag = _agent(w, _TRUST.get(wid))
+    ask = _ask((row or {}).get("agent") or {})
+    ag = _agent(w, _TRUST.get(wid) or (ask[:2] if ask[2] == "trust" else None))
     if ag and _prompt_gone(ag) and (rec := _open(key)):
         _resolve(key, rec)
-        del _TRUST[wid]
+        _TRUST.pop(wid, None)
         _rescan(w.get("path") or wid, "answer")
 
 
@@ -174,13 +176,15 @@ def sweep(frame: Any, live: dict[str, tuple[dict[str, Any], Any]]) -> None:
     """One stream frame's look at every workspace whose agent waits on you. Never fails the frame."""
     try:
         import greenlight  # noqa: PLC0415
-        pings, rows, scan = greenlight.pinged(), frame.scan.get("rows") or [], frame.scan.get("ts")
+        pings, rows, ts = greenlight.pinged(), frame.scan.get("rows") or [], frame.scan.get("ts")
+        alone = {p.get("id"): p.get("started_ns") for p in frame.scan.get("row_patches") or []}  # a one-workspace scan keeps ts
     except Exception as e:  # noqa: BLE001 - no scan yet, or an unreadable one: snapshot() says so
         diag.event("ping_answered", op="load", **diag.failure(e))
         return
     for r in rows:
         if r.get("id") in live and r.get("path"):
-            _try(_sweep_row, r, live[r["id"]][0], pings, scan)
+            _try(_sweep_row, r, live[r["id"]][0], pings, (ts, alone.get(r["id"])))
+    by_id = {r.get("id"): r for r in rows}
     for key in pings:
         if key.startswith("@trust:"):
-            _try(_sweep_trust, key, live)
+            _try(_sweep_trust, key, live, by_id.get(key.removeprefix("@trust:")))

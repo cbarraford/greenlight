@@ -70,8 +70,8 @@ def rig(gl_home, tmp_path, monkeypatch):
         greenlight.ping(text, str(ws), [str(ws)], kind)
         assert str(ws) in greenlight.pinged()
 
-    def save(ts=1):
-        r.scan = {"ts": ts, "rows": json.loads(json.dumps([row]))}
+    def save(ts=1, alone=None):
+        r.scan = {"ts": ts, "rows": json.loads(json.dumps([row])), "row_patches": [{"id": str(ws), "started_ns": alone}] if alone else []}
         (gl_home / "last.json").write_text(json.dumps(r.scan))
 
     def sweep():
@@ -221,6 +221,16 @@ def test_a_trust_prompt_asked_and_accepted_between_two_scans_closes(rig, monkeyp
     assert f"@trust:{rig.ws}" not in greenlight.pinged() and rig.reasons() == {"answer": 1}
 
 
+def test_a_trust_prompt_only_the_scan_saw_closes(rig, monkeypatch):
+    rig.row["agent"]["asking"] = {"agent": "claude", "kind": "trust", "text": "Do you trust this folder?", "cmd": ""}
+    rig.save()
+    greenlight.ping("ws-a: its agent is on a trust prompt", f"@trust:{rig.ws}", [str(rig.ws)], "trust")
+    rig.ag.update(state="done")
+    monkeypatch.setattr(ade_basement, "prompt_gone", lambda handle, kind: True)
+    rig.sweep()  # accepted before this dashboard opened
+    assert f"@trust:{rig.ws}" not in greenlight.pinged()
+
+
 def test_the_row_leaves_you_even_when_the_scan_could_not_name_the_prompt(rig):
     del rig.row["agent"]["asking"]  # waiting by the screen's reading alone, so nothing on the row changes when it's answered
     rig.save()
@@ -238,8 +248,7 @@ def test_the_row_leaves_you_even_when_the_scan_could_not_name_the_prompt(rig):
     assert row["next"]["owner"] == "me"  # without the proof it's still yours
 
 
-@pytest.mark.parametrize("with_trees", [True, False])
-def test_the_stream_frame_that_moves_the_row_has_already_closed_the_question(rig, monkeypatch, with_trees):
+def test_the_stream_frame_that_moves_the_row_has_already_closed_the_question(rig, monkeypatch):
     """What any dashboard reads, on this machine or over ssh: the outbox line is written before the frame goes out."""
     rig.ask()
     rig.transcript(_claude("assistant", ASK), _claude("user", "yes"))
@@ -252,7 +261,7 @@ def test_the_stream_frame_that_moves_the_row_has_already_closed_the_question(rig
     monkeypatch.setattr(dash, "live_agents", lambda frame=None: {str(rig.ws): (rig.w, rig.ag)})
     monkeypatch.setattr(dash, "snapshot", snapshot)
     monkeypatch.setattr(dash, "trees_payload", lambda *a, **k: {})
-    assert dash._frame(with_trees)["ts"] == 1
+    assert dash._frame(True)["ts"] == 1
     assert seen == {"answered": True, "resolved": 1}
 
 
@@ -289,6 +298,12 @@ def test_a_question_asked_between_the_check_and_the_close_stays_open(rig):
     assert str(rig.ws) in greenlight.pinged() and len(rig.resolves()) == 1
     greenlight.resolve(str(rig.ws), "its agent was answered", only=decisions.load()[-1])
     assert str(rig.ws) not in greenlight.pinged()
+    rig.ask()
+    read = decisions.load()[-1]
+    greenlight.resolve(str(rig.ws), "its agent was answered", only=read)
+    assert decisions.reopen_record(read["id"])["ok"]  # you put it back within the same second
+    greenlight.resolve(str(rig.ws), "its agent was answered", only=read)
+    assert str(rig.ws) in greenlight.pinged()
 
 
 def test_the_same_prompt_again_is_a_new_question(rig, monkeypatch):
@@ -296,7 +311,7 @@ def test_the_same_prompt_again_is_a_new_question(rig, monkeypatch):
     rig.save()
     monkeypatch.setattr(ade_basement, "prompt_gone", lambda handle, kind: True)
     for ts in (1, 2, 3):  # each time a scan reads it, the tick asks and you pick Yes, with or without a frame in between
-        rig.save(ts)
+        rig.save(1, alone=ts)  # a one-workspace scan, which keeps the full scan's ts
         rig.ask()
         if ts == 2:
             rig.ag.update(state="waiting")

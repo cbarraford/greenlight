@@ -46,13 +46,13 @@ def _frame(with_trees: bool, *, source: DashDataSource | None = None) -> dict[st
     """One stream line; with ``with_trees``, carries Basement's sidebar as ``basement``."""
     with bind_source(source):
         snap_fn = resolve("snapshot", snapshot)
+        if not with_trees:
+            return _stream_snapshot(snap_fn())
         at = time.time()
         frame = DisplayFrame()
         live = resolve("live_agents", live_agents)(frame=frame)
-        ping_answered.sweep(frame, live)
-        if not with_trees:
-            return _stream_snapshot(snap_fn(live=live, frame=frame))
         _remember_board_agents(live, at)
+        ping_answered.sweep(frame, live)
         board = _stream_snapshot(snap_fn(live=live, frame=frame))
         try:
             listings = {"native": [w for w, _ in live.values()]}
