@@ -879,6 +879,7 @@ CUSTOM_STAGES = """# widgets lifecycle
 4. `demo` — You watched a demo. Done: `signoff` Run: `python3 scripts/demo.py --record --open-when-done` Owner: `reviewers` Phase: `verify`
 5. `merge` — Mergeable.
 """  # Repositories' detail with your own stages: their fields are the pane's widest rows
+FALLBACKS_Y = 0  # points down the Chat & voice pane to the chat model's row and its failovers: the pane's first
 
 
 def settings_fit(ui: uitest.UITestSession, left: float, what: str) -> dict:
@@ -1108,6 +1109,7 @@ def verify_settings_fit(ui1: uitest.UITestSession, shot_dir: Path) -> None:
             assert ui1.action("models", fallbacks=fallbacks)["ok"]
             for theme in ("light", "dark"):
                 assert ui1.action("setAppearance", to=theme)["ok"]
+                assert ui1.action("scroll", window="settings", height=FALLBACKS_Y)["ok"]
                 time.sleep(0.3)
                 settings_fit(ui1, left, f"fallbacks {slug} {theme}")
                 shot = shot_dir / f"settings-fallbacks-{SETTINGS_MIN_W}-{theme}-{slug}.png"
