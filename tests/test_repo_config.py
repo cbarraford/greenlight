@@ -6,6 +6,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -895,3 +896,125 @@ def test_two_checkouts_nobody_can_identify_never_mirror(repo, git_repo, url):
         req = json.dumps({**body, "identity": reply["identity"]})
         assert "error" in _settings("repo-config-mirror", "widgets", req, local)
         assert {p: p.read_bytes() for p in files.rglob("*.json")} == before
+
+
+# ---- the real dash.py lookup: an override only ever lands in the repository you named
+
+@pytest.fixture
+def cli(tmp_path, monkeypatch):
+    """dash.py task repo-config-<op> as the app runs it, in a home with the given checkouts registered ({folder: remote})."""
+    home = tmp_path / "home"
+    home.mkdir()
+    for k, v in {"GREENLIGHT_HOME": home, "GREENLIGHT_ADE": "native", "GREENLIGHT_USAGE": "off",
+                 "GREENLIGHT_TMUX_SOCKET": "gl-test-repo-config"}.items():
+        monkeypatch.setenv(k, str(v))
+    write(home, "imported.json", {})
+    dash_py = Path(__file__).resolve().parent.parent / "scripts" / "dash.py"
+
+    def register(**remotes):
+        roots = []
+        for folder, url in remotes.items():
+            root = home / folder / "widgets"
+            root.mkdir(parents=True)
+            git(root, "init", "-q", "-b", "main")
+            if url:
+                git(root, "remote", "add", "origin", url)
+            roots.append(root)
+        write(home, "repos.json", [str(r) for r in roots])
+        return roots
+
+    def call(op, arg, **body):
+        p = subprocess.run([sys.executable, str(dash_py), "task", f"repo-config-{op}", arg], input=json.dumps(body),
+                           capture_output=True, text=True, check=True)
+        return json.loads(p.stdout)
+
+    def saved():
+        return {str(f.relative_to(home / "repos")): f.read_text() for f in (home / "repos").rglob("*.json")}
+
+    return register, call, saved, home
+
+
+HOOK = {"key": "setup", "value": "printf ran > marker.txt"}
+
+
+def _refuses_everything(call, saved, arg, identity, why):
+    before = saved()
+    assert before
+    for op, body in (("get", {}), ("set", HOOK), ("set", {"key": "setup", "reset": True}), ("set", {"key": "name", "value": "Hers"}),
+                     ("set", {"key": "name", "reset": True}), ("mirror", {**HOOK, "identity": identity}),
+                     ("mirror", {"key": "setup", "reset": True, "identity": identity})):
+        out = call(op, arg, **body)
+        assert why in out.get("error", "") and "keys" not in out and "identity" not in out, (op, body, out)
+        assert saved() == before, (op, body)
+
+
+def test_a_qualified_name_never_reaches_a_namesakes_overrides(cli):
+    register, call, saved, home = cli
+    (other,) = register(other="https://github.com/other/widgets.git")
+    assert call("set", "other/widgets", **HOOK)["identity"] == "github.com/other/widgets"
+    call("set", "other/widgets", key="name", value="Theirs")
+    write(home, "repos/widgets.json", {"name": "Shared by folder name"})
+    _refuses_everything(call, saved, "acme/widgets", "github.com/other/widgets", "no checkout of it")
+    _refuses_everything(call, saved, "github.com/other/widgets", "github.com/other/widgets", "no checkout of it")
+    assert not (other / "marker.txt").exists()
+    # its own name still works, bare or in full, in the case the forge ignores, and lands in the same files
+    files = set(saved())
+    for arg in ("widgets", "Other/Widgets"):
+        assert "error" not in call("set", arg, **{**HOOK, "value": f"echo {arg}"})
+        assert "error" not in call("set", arg, key="name", value=arg)
+        assert set(saved()) == files
+    assert "error" not in call("mirror", "other/widgets", key="setup", reset=True, identity="github.com/other/widgets")
+    assert "by-host/github.com__other__widgets.json" not in saved()
+
+
+def test_a_name_two_repositories_share_is_refused_until_its_said_in_full(cli):
+    register, call, saved, _home = cli
+    register(a="https://github.com/acme/widgets.git", b="git" + "@github.com:other/widgets.git", c="https://github.com/Acme/widgets", d="")
+    assert call("set", "acme/widgets", **HOOK)["identity"] == "github.com/acme/widgets"
+    call("set", "other/widgets", key="name", value="Theirs")
+    _refuses_everything(call, saved, "widgets", "github.com/acme/widgets", "github.com/acme/widgets, github.com/other/widgets")
+    assert set(saved()) == {"by-host/github.com__acme__widgets.json", "other__widgets.json"}
+
+
+def test_the_same_path_on_two_forges_is_refused(cli):
+    register, call, saved, home = cli
+    register(a="https://github.com/acme/widgets.git", b="https://gitlab.com/acme/widgets.git")
+    write(home, "repos/by-host/github.com__acme__widgets.json", {"setup": "make", "name": "Mine"})
+    _refuses_everything(call, saved, "acme/widgets", "github.com/acme/widgets", "means 2 repositories")
+
+
+def test_two_clones_of_one_repository_and_one_with_no_remote_are_not_ambiguous(cli):
+    register, call, saved, _home = cli
+    register(plain="", a="https://github.com/acme/widgets.git", b="git" + "@github.com:Acme/Widgets.git")
+    out = call("set", "widgets", **HOOK)
+    assert out["identity"] == "github.com/acme/widgets" and set(saved()) == {"by-host/github.com__acme__widgets.json"}
+
+
+def test_no_repository_list_changes_nothing(monkeypatch, gl_home):
+    def down(*_a, **_k):
+        raise RuntimeError("orca is not running")
+
+    monkeypatch.setattr(greenlight, "orca", down)
+    for arg in ("widgets", "acme/widgets"):
+        assert "could not list" in dash.settings("repo-config-set", arg, json.dumps(HOOK))["error"]
+    assert not list(repo_config.override_dir().rglob("*.json"))
+
+
+def test_macos_row_shows_the_ios_settings_it_inherits(repo, monkeypatch):
+    monkeypatch.delenv("GREENLIGHT_MACOS_HOST", raising=False)
+    monkeypatch.delenv("GREENLIGHT_IOS_HOST", raising=False)
+
+    def row():
+        got = {k["key"]: k for k in _settings("repo-config-get", "widgets", "", repo)["keys"]}["macos"]
+        assert (got["value"] or {}) == macos_app.load_macos_config(repo)
+        return got
+
+    assert row()["source"] == "unset"
+    write(greenlight.STATE, "config.json", {"ios": {"scheme": "UserScheme"}})
+    got = row()
+    assert got["value"] == {"scheme": "UserScheme"} and got["source"] == "global" and "yours" not in got and "repo" not in got
+    write(repo, repo_config.FILE, {"ios": {"mac_host": "repo-mac"}, "macos": {"scheme": "Desk"}})
+    got = row()
+    assert got["value"] == {"scheme": "Desk", "mac_host": "repo-mac"} and got["repo"] == {"scheme": "Desk"}
+    own({"ios": {"mac_host": "my-mac"}})
+    assert "yours" not in row()  # nothing of macos's own to reset

@@ -163,8 +163,11 @@ def _handle_repo_config(op: str, arg: str, stdin: str, *, lifecycle_key_fn, find
 
     if not lifecycle_key_fn(arg):
         return {"error": "bad repo"}
-    main = find_repo_path_fn(arg)
-    proj = repo_config.canonical_project(main, arg)
+    try:
+        main = find_repo_path_fn(arg)
+    except ValueError as e:
+        return {"error": str(e)[:300]}
+    proj = repo_config.canonical_project(main, None if "/" in arg else arg) or arg  # the checkout's own spelling of org/repo
     warn: list[str] = []
     identity = repo_config.mirror_identity(main)
     if op in ("repo-config-set", "repo-config-mirror"):

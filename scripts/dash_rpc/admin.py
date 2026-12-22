@@ -135,6 +135,31 @@ def _find_repo_path(repo: str, *, source: DashDataSource | None = None) -> str |
     return paths.get(repo) or paths.get(str(repo or "").rsplit("/", 1)[-1])
 
 
+def _config_checkout(repo: str) -> str | None:
+    """The main checkout Settings › Repositories › Config acts on for repo, None when no checkout has that bare name.
+    Overrides can hold commands (setup, teardown), so this never guesses as _find_repo_path does: org/repo must be the
+    checkout's own full project, and either form must mean one repository. Else ValueError, saying why."""
+    import greenlight  # noqa: PLC0415
+    from _gl import repo_config  # noqa: PLC0415
+
+    want = repo.strip("/")
+    try:
+        rows = [(r.get("displayName"), r["path"]) for r in greenlight.orca("repo", "list").get("repos") or [] if r.get("path")]
+    except Exception as e:
+        raise ValueError(f"{repo}: could not list this host's repositories. No changes made.") from e
+    if "/" in want:
+        hits = [p for _, p in rows if repo_config.same_project(p, want)]
+        if not hits:
+            raise ValueError(f"{repo}: no checkout of it on this host. No changes made.")
+    else:
+        hits = [p for n, p in rows if n == want] or [p for _, p in rows if repo_config.project_of(p).rsplit("/", 1)[-1] == want]
+    known = {ident: p for p in reversed(hits) if all(ident := repo_config.forge_identity(p))}
+    if len(known) > 1:
+        names = ", ".join(sorted("/".join(i) for i in known))
+        raise ValueError(f"{repo} means {len(known)} repositories on this host ({names}). No changes made.")
+    return next(iter(known.values()), hits[0] if hits else None)
+
+
 def _bundled_lifecycle_opts(project: str) -> dict[str, str]:
     import greenlight  # noqa: PLC0415
 
@@ -442,7 +467,7 @@ def settings(op: str, arg: str, stdin: str, *, source: DashDataSource | None = N
         import_op_fn=import_op,
         lifecycle_key_fn=_lifecycle_key,
         set_repo_host_fn=lambda a, m: _set_repo_host(a, m, source=source),
-        find_repo_path_fn=lambda r: _find_repo_path(r, source=source),
+        find_repo_path_fn=_config_checkout if op.startswith("repo-config-") else lambda r: _find_repo_path(r, source=source),
         memory_dir=memory_dir,
     )
 
