@@ -1211,7 +1211,7 @@ def verify_picker_clicks(ui1: uitest.UITestSession) -> None:
     assert clicked("model:Chat model", "settings")["visible"]
     assert ui1.action("close", window="modelPicker")["ok"]  # its title bar's close button
     r = ui1.action("modelPicker")
-    assert not r["visible"] and not r["open"] and not r["chain"], r
+    assert not r["visible"] and not r["open"], r
     assert clicked("model:Chat model", "settings")["visible"]
     assert ui1.action("press", steps=["find@modelPicker"])["ok"]
     time.sleep(0.3)

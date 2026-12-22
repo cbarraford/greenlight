@@ -697,7 +697,7 @@ final class UITestServer {
                     if v is UITestTag.TagView, let id = v.identifier?.rawValue { drawn.append(id) }
                     return false
                 }
-                done(["ok": true, "open": ui.request != nil, "visible": app.modelPickerWindow.isVisible, "title": app.modelPickerWindow.title,
+                done(["ok": true, "open": ui.request != nil || ui.chain != nil, "visible": app.modelPickerWindow.isVisible, "title": app.modelPickerWindow.title,
                       "chain": (chain?.entries ?? []).map { [$0.model, $0.effort] }, "automatic": chain?.automatic ?? false,
                       "missing": (chain?.entries ?? []).map(\.model).filter { !c.modelDiscovery.lists($0, in: c.availableModels) },
                       "favorites": c.settings.modelFavorites.map { [$0.model, $0.effort] }, "drawn": drawn, "query": ui.query])
@@ -1521,7 +1521,7 @@ extension UITestServer {
     /// view (SwiftUI's KeyViewProxy, in the order SwiftUI made them): Floors#0–2 Center, Basement, Pipe; GlanceView#4–5 Center, Basement.
     /// "<Class>~n": the n-th in reading order (top to bottom, then left to right; negative from the end), for a view whose
     /// controls come and go: InboxOverlay~-1 the inbox footer's Clear all, ~-2 the last Answered row's Ask again.
-    /// "segment:n": the n-th segment of the window's first segmented control, its segments being of one width.
+    /// "segment:n": the n-th of equal parts of the window's first segmented control. Wide labels move the segments: check what it chose.
     static func viewFrame(_ win: NSWindow, _ spec: String) -> NSRect? {
         if spec.hasPrefix("segment:") {
             guard let n = Int(spec.dropFirst(8)), let v = UITestServer.firstView(in: win, where: { $0 is NSSegmentedControl }) as? NSSegmentedControl,
