@@ -710,6 +710,7 @@ The board is Greenlight's signature view: one hex per workspace, sized by urgenc
   - **Changes state (Flood, 280ms):** the new fill grows from the centre over the old one. Becoming needs-you flips the hex over instead (300ms).
   - **Working:** the segment of the step being worked on fades in and out every 1.4s. When the agent stops, it fades out from where it was. A stack shows it only when its members share one MR, as only then does it have a lifecycle.
   - A refresh that redraws a hex mid-motion picks the motion up where it was.
+  - A press holds the board still until its release, so the hex under the pointer gets the click.
   - A stack moves with the ripple. Its changes of state, and hexes joining or leaving it, are instant.
   - More than 3 hexes arriving, or more than 3 leaving, just fade (150ms). The first load, a change of view and a window resize are instant.
   - Reduced motion: arriving, leaving and changing state are a 150ms fade, moves are instant, and the working segment rests at half strength.

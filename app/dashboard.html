@@ -3499,6 +3499,19 @@ function hexShot(el, run, still, at){  // play a one-shot; `at`: the refresh tha
   run(el);
   if (at != null) oneShots(el).forEach(a => { a.currentTime = now - at });
 }
+const onMove = el => ["running", "paused"].includes(el._mv?.playState);  // paused: under a press
+// A press holds the board still until its release: a hex that slides away, turns edge-on or is passed over in between would lose the click.
+addEventListener("pointerdown", e => {
+  const wrap = e.button === 0 && e.target.closest?.(".fieldwrap"), held = wrap ? oneShots(wrap).filter(a => a.playState === "running") : [];
+  if (!held.length) return;
+  held.forEach(a => a.pause());
+  const ends = ["pointerup", "pointercancel", "blur"], go = ev => {
+    if (ev.type === "blur" ? ev.target !== window : ev.pointerId !== e.pointerId) return;  // the press takes the focus off whatever had it: a blur too
+    ends.forEach(t => removeEventListener(t, go, true));
+    setTimeout(() => held.forEach(a => { if (a.playState === "paused") a.play() }), 0);  // after the click, sent in the release's own task
+  };
+  ends.forEach(t => addEventListener(t, go, true));
+}, true);
 const fieldAt = main => {  // the honeycomb's corner in the view: the agent strip above it comes and goes
   const m = main.getBoundingClientRect(), w = main.querySelector(".fieldwrap")?.getBoundingClientRect() || m;
   return {x: w.left - m.left, y: w.top - m.top};
@@ -3515,7 +3528,7 @@ function hexBefore(main){  // read the board just before a render clears it; nul
   if (!ov || document.hidden || ov.size !== mainSize(main)) return null;
   const cells = new Map(), at = fieldAt(main);
   for (const el of main.querySelectorAll(HEX_ON)) {
-    const t = el._mv && el._mv.playState === "running" ? new DOMMatrix(getComputedStyle(el).transform) : null;  // mid-move: go on from where it is
+    const t = onMove(el) ? new DOMMatrix(getComputedStyle(el).transform) : null;  // mid-move: go on from where it is
     const step = el.querySelector(":scope > .hx > .step");
     const x0 = at.x + el._x, y0 = at.y + el._y;  // in the view, not the field: the field itself can move
     cells.set(el._key, {el, going: !!t, x0, y0, x: x0 + (t ? t.e : 0), y: y0 + (t ? t.f : 0), R: el._R * (t ? t.a : 1), st: el._st, step, glow: step ? getComputedStyle(step).opacity : 0});
@@ -3546,7 +3559,7 @@ function hexAfter(main, was){
   }
   if (lead) lead._z = 1 + Math.max(3, ...[...was.cells.values()].map(o => o.going && o.el._z || 0));  // over one promoted a moment ago, too
   if (!still) hexRipple(moved, lead, lead || fresh[0] || (left[0] && {_x: left[0][1].x, _y: left[0][1].y}));  // reduced motion: they are already in place
-  if (all.some(el => el._mv?.playState === "running")) play(all[0].parentElement, {overflow: ["visible", "visible"]}, 350);  // the shelf or the agent strip may have just taken the room a hex is still leaving
+  if (all.some(onMove)) play(all[0].parentElement, {overflow: ["visible", "visible"]}, 350);  // the shelf or the agent strip may have just taken the room a hex is still leaving
   fresh.forEach(el => hexShot(el, e => hexTrace(e, still || fresh.length > HEX_FEW), still));
 }
 function stepOut(o, hx, R){  // the agent stopped: the step's light goes out from where it was
@@ -7675,7 +7688,7 @@ document.addEventListener("mouseover", e => {
 });
 function restRect(el){  // where a hex stands once its move is over (§10.9)
   const r = el.getBoundingClientRect(), on = el.closest(".fan") || el;
-  if (on._mv?.playState !== "running") return r;
+  if (!onMove(on)) return r;
   const f = on.parentElement.getBoundingClientRect(), t = new DOMMatrix(getComputedStyle(on).transform), x = f.left + on._x, y = f.top + on._y;
   return new DOMRect(x + (r.left - x - t.e) / t.a, y + (r.top - y - t.f) / t.a, r.width / t.a, r.height / t.a);
 }
