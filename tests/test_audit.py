@@ -2827,7 +2827,7 @@ def _push_first(blocked, *, evidence="", second=0.95, low_checks=()):
             base = audit._base_check(k)
             if base in low_checks:
                 out[k] = {"value": True, "prob": 0.9, "provider": "local"}
-            elif base in blocked:
+            elif base in blocked or k in blocked:
                 out[k] = {"value": False, "prob": 0.1, "provider": "haiku", "evidence": evidence}
             else:
                 out[k] = {"value": True, "prob": 0.95, "provider": "haiku"}
@@ -2888,6 +2888,18 @@ assert "Skip/only added:" in first["failed"][0]["evidence"] and got == first and
 assert audit._merge_rejudge_candidate({"ok": False, "failed": [{"check": "no_secrets_or_pii", "provider": "haiku",
                                                                 "evidence": "Test files: 0 assertion lines removed, 2 added."}],
                                        "checks": {}}) is None
+
+# a diff of several parts that only adds tests: only the blocked parts are read again, and every one must pass
+_n = audit.MAXC // 30  # two of these files don't fit in one part
+_parts_diff = DIFF + "".join(f"diff --git a/tests/test_{n}.py b/tests/test_{n}.py\n--- /dev/null\n+++ b/tests/test_{n}.py\n@@ -0,0 +1,{_n} @@\n"
+                             + "+    assert x == 2\n" * _n for n in ("one", "two"))
+_later = ("tests_not_weakened@2", "no_secrets_or_pii@2")
+first, got, second = _push_judged(_later, diff=_parts_diff)
+assert [f["check"] for f in first["failed"]] == list(_later), first["failed"]
+assert got["ok"] and set(got["push_rejudged"]) == set(both) and [qs for _, qs, _ in second] == [[k] for k in _later], (got["failed"], second)
+first, got, second = _push_judged(("tests_not_weakened",), diff=_parts_diff, second=lambda qs: 0.95 if "tests_not_weakened@2" in qs else 0.1)
+assert not got["ok"] and got["failed"] == first["failed"] and len(first["failed"]) == 2 and len(second) == 2, (got, second)
+assert {k: v["p_broken"] for k, v in got["push_rejudge"]["tests_not_weakened"]["second"].items()} == {"tests_not_weakened": 0.9, "tests_not_weakened@2": 0.05}, got
 
 # a fallback-provider failure directly in failed is never re-judged
 _fb_res = {"ok": False, "failed": [{"check": "tests_not_weakened", "contract": "GenuineFix", "p_broken": 0.9, "provider": "local"}], "checks": {}}
