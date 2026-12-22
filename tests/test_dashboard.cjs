@@ -8699,14 +8699,25 @@ test("CI on the workspace page: a remembered reply never turns a finished pipeli
   assert.deepEqual([await teal(), (await story()).stepIcon, await page.locator('.wp a[href="https://e.example/2"]').count() > 0], [0, "close", true], "a failure newer than the snapshot counts");
   await late(11, "success");
   assert.deepEqual([await teal(), (await story()).factIcon], [0, "done"], "and so does a pass");
-  for (const [at, verdict, icon] of [[21, "failed", "close"], [31, "success", undefined]]) {  // closed and opened again before the next scan
-    const reopen = async () => { await page.evaluate(() => { closePage(); openPage("open") }); await reply({error: "offline"}); return [await teal(), (await story()).stepIcon] };
+  for (const [at, verdict, fact] of [[21, "failed", "failed"], [31, "success", "1 of 1"]]) {  // closed and opened again before the next scan
+    const reopen = async () => { await page.evaluate(() => { closePage(); openPage("open") }); await reply({error: "offline"}); return [await teal(), (await story()).fact.includes(fact)] };
     await late(at, verdict);
-    assert.deepEqual(await reopen(), [0, icon], verdict + " is remembered while the snapshot is the one it came after");
+    assert.deepEqual(await reopen(), [0, true], verdict + " is remembered while the snapshot is the one it came after");
     await page.evaluate(([a, b]) => { closePage(); mc.update(a); mc.update(b) }, [snap(at + 2, "pending"), snap(at + 3, "running")]);
     await page.evaluate(() => openPage("open"));
     assert.deepEqual([await teal(), await story()], [1, RUNNING], "CI ran again since: " + verdict + " is old");
   }
+  const pass = puck => reply({facts: {history: [], ...(puck && {puck}), mr_live: {pipeline: "success", pipeline_url: "https://e.example/1"}}});
+  await page.evaluate(() => closePage());
+  await open(snap(41, "running"));
+  await page.evaluate(ss => ss.forEach(s => mc.update(s)), [snap(42, "success"), snap(43, "running")]);  // one run ends and the next starts while the page waits
+  await pass(own("running"));
+  assert.deepEqual([await teal(), await story()], [1, RUNNING], "the pass was the run before's");
+  await page.evaluate(() => { closePage(); openPage("open") });
+  assert.equal(await teal(), 1, "and isn't remembered as this one's");
+  const other = own("success"); other.mr = {...other.mr, iid: 10, ref: "#10"};
+  await pass(other);
+  assert.equal(await teal(), 1, "another MR's pass isn't this one's");
   const rerun = snap(16, "running"), old = own("running");
   rerun.pucks[0].mr.pipeline_url = "https://e.example/3"; old.mr.pipeline_url = "https://e.example/2";
   await page.evaluate(() => closePage());

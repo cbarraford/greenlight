@@ -4976,9 +4976,8 @@ function renderPage(main){
     ml.pipeline = live?.pipeline;
     ml.pipeline_url = live?.pipeline_url;
     ml.jobs = live?.jobs;
-  } else if (!r?.ciSeen?.includes(ciSeen(p)) && ml.pipeline !== p.mr?.pipeline) ml.pipeline = ml.pipeline_url = ml.jobs = undefined;
-  // The forge is read after the snapshot a reply was asked from, and after the backend's own (facts.puck): on either, the reply is the newer.
-  // Past both, a CI status that isn't the snapshot's is old, and the whole page goes by the snapshot. A remembered reply is held to the same.
+  } else if (!ciFresh(r?.ci, p) && ml.pipeline !== p.mr?.pipeline) ml.pipeline = ml.pipeline_url = ml.jobs = undefined;
+  // A reply that isn't the newer goes by the snapshot where CI differs: the hero, the lifecycle, the summary and the Pipeline row together.
   const face = ml.pipeline && p.mr ? {...p, mr: {...p.mr, pipeline: ml.pipeline}} : p;
   const st = p.asked ? p.was : p.state, wait = asking(p), box = wait || chatOn(p), mr = p.mr || {};  // box: a chat shows while the agent replies
   const t = mrTitle(p), m = t.match(/^(\w+(?:\([^)]*\))?!?):\s+(.+)$/);
@@ -7033,7 +7032,7 @@ function requestPage(fresh, quick = !fresh){  // quick: the facts without waitin
   ui.page.req = req;
   if (fresh) ui.page.resp = ui.page.prev = null;
   const p = pagePuck(), host = (p && reviewHost(p)) || ui.page.host;  // a twin not in the snapshot yet: the host it was opened for
-  ui.page.ciTarget = ciTarget(p); ui.page.ciAsked = ciSeen(p);
+  ui.page.ciTarget = ciTarget(p); ui.page.ci = {now: ciSeen(p), of: [ciSeen(p)], left: []};
   post({cmd: "page", name: ui.page.name, fresh, quick, req, ...(host && {host})});
   render();
 }
@@ -7304,11 +7303,11 @@ const liveCIFor = p => p ? liveCI.get(reviewKey(p)) : undefined;
 function ciHead(p){
   return p?.mr && JSON.stringify([p._runHost, p.path, p.project, p.mr.iid, p.mr.sha || skey(p), p.mr.target_branch]);
 }
-const ciSeen = p => p?.mr ? JSON.stringify([ciHead(p), p.mr.pipeline, p.mr.pipeline_url]) : null;  // the head and pipeline a snapshot has (a rerun on one head has its own link), to tell whether the page's facts came after it
-function ciMoved(resp, p){  // the snapshot is at p now: a reply isn't newer than the ones before it, even if CI goes back to that state later (its page may be closed)
-  const seen = resp?.ciSeen, i = seen ? seen.lastIndexOf(ciSeen(p)) : 0;
-  if (seen) seen.splice(0, i < 0 ? seen.length : i);
-}
+// Is a page reply newer than the snapshot? The forge is read after the snapshot the page asked from, and after the backend's own (facts.puck), so
+// it is on either of those (of), until a snapshot has left that state (left): CI may come back to it in a later run. Kept from the ask on, with the reply.
+const ciSeen = p => p?.mr ? JSON.stringify([ciHead(p), p.mr.pipeline, p.mr.pipeline_url]) : null;  // a rerun on one head has its own link on GitLab
+const ciFresh = (ci, p) => !!ci && ci.of.includes(ciSeen(p)) && !ci.left.includes(ciSeen(p));
+function ciMoved(ci, p){ const id = ciSeen(p); if (ci && ci.now !== id) { ci.left.push(ci.now); ci.now = id } }
 function ciTarget(p){
   return p?.mr?.pipeline === "failed" ? JSON.stringify([ciHead(p), p.mr.pipeline_url]) : null;
 }
@@ -8523,7 +8522,8 @@ function receiveBoard(snap, sameRows = false, fromHeartbeat = false){
     || Object.keys(ui.acting).join(",") !== prevAct || Object.keys(ui.parking).join(",") !== prevPark || Object.keys(ui.fsing).join(",") !== prevFs
     || ui.picked.size !== prevPick || ui.rescan !== prevRescan || ui.rescanErr !== prevRescanErr;
   ui.lastSnapSig = nextSig;
-  for (const p of ui.snap.pucks) ciMoved(PAGE_MEMO.get(reviewKey(p)), p);
+  for (const p of ui.snap.pucks) ciMoved(PAGE_MEMO.get(reviewKey(p))?.ci, p);
+  if (ui.page) ciMoved(ui.page.ci, pagePuck());  // its reply still out
   if (ui.page) {
     const pp = pagePuck(), raw = pagePuck(true), sg = sigOf(raw), fk = factsOf(raw);
     // it moved: refresh facts + layout (only the facts moved, the MR, state, owner or agent's turn: the quick ask is a hit,
@@ -8868,10 +8868,10 @@ window.mc = {
       render(); return;
     }
     ui.page.resp = resp;
-    if (!resp.error && resp.facts?.mr_live) {
-      const p = pagePuck(), own = resp.facts.puck;
-      resp.ciSeen = [ui.page.ciAsked, ciSeen(own && {...own, _runHost: own._runHost ?? p?._runHost})];  // oldest first
-      ciMoved(resp, p);
+    if (!resp.error && resp.facts?.mr_live && ui.page.ci) {
+      const p = pagePuck(), own = resp.facts.puck && {...resp.facts.puck, _runHost: resp.facts.puck._runHost ?? p?._runHost};
+      if (own) ui.page.ci.of = own.mr?.iid === p?.mr?.iid ? [...ui.page.ci.of, ciSeen(own)] : [ciSeen(own)];  // another MR's verdict says nothing about this one
+      resp.ci = ui.page.ci;
     }
     rememberCI(pagePuck() || puckOf(resp.name), ui.page.ciTarget, resp.facts);
     if (!resp.error && resp.facts) pageMemo(resp);
