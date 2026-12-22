@@ -640,7 +640,7 @@ final class UITestServer {
                 if let bars = app.greenlight.autonomy?.writtenBar { barList = bars.map { ["id": $0.id, "min": $0.min] as [String: Any] } }
                 done(["ok": true, "width": Int(w), "controls": xs.count, "fields": vs.filter { $0 is NSTextField }.count,
                       "tab": app.greenlight.settingsTab, "launch": app.greenlight.termOpens, "appearance": appearanceMode,
-                      "accent": accentName, "theme": themeName, "custom": customColors, "size": Int(fontSize),
+                      "accent": accentName, "theme": themeName, "custom": customColors, "contrastWarning": customContrastWarningText() ?? "", "size": Int(fontSize),
                       "paneKeys": panes.first.map { UITestServer.keyViews($0.contentView).count } ?? 0,
                       "formKeys": panes.dropFirst().last.map { UITestServer.keyViews($0.contentView).count } ?? 0,
                       "formHeight": Int(panes.dropFirst().last?.documentView?.frame.height ?? 0),
@@ -1519,7 +1519,11 @@ extension UITestServer {
             keys.sort { abs(row($0) - row($1)) > 2 ? row($0) < row($1) : $0.frame.minX < $1.frame.minX }
         }
         let i = n < 0 ? keys.count + n : n
-        return keys.indices.contains(i) ? keys[i].convert(keys[i].bounds, to: nil) : nil
+        guard keys.indices.contains(i) else { return nil }
+        if (name == "SettingsForm" || name == "SettingsSidebar"), let root = win.contentView, let scroll = keys[i].enclosingScrollView {
+            return scrollIntoSettingsClip(scroll, root, keys[i])
+        }
+        return keys[i].convert(keys[i].bounds, to: nil)
     }
 
     private static func scrollIntoSettingsClip(_ scroll: NSScrollView, _ root: NSView, _ target: NSView) -> NSRect? {

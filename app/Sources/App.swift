@@ -469,7 +469,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         v.navigationDelegate = self
         // The canvas, not white or black, while the page repaints during a divider drag or resize (§10.1).
         v.setValue(false, forKey: "drawsBackground")
-        v.underPageBackgroundColor = dsDynamic(DS.Palette.bgCanvas)
+        v.underPageBackgroundColor = dsDynamic { DS.Palette.bgCanvas }
         return v
     }
 
@@ -540,7 +540,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: v == "agents" ? 960 : 1000, height: 640),
                          styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         w.title = title
-        w.backgroundColor = dsDynamic(DS.Palette.bgCanvas)  // §10.1: the canvas, never black
+        w.backgroundColor = dsDynamic { DS.Palette.bgCanvas }  // §10.1: the canvas, never black
         w.isReleasedWhenClosed = false
         w.minSize = NSSize(width: 320, height: 160)
         w.delegate = self
@@ -1381,7 +1381,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     /// A Greenlight Center window's chat pane (the main one's and each L1's): the chat goes in under its 1px left edge.
     static func chatPane() -> NSView {
         let v = NSView(), edge = NSBox()
-        edge.boxType = .custom; edge.titlePosition = .noTitle; edge.borderWidth = 0; edge.fillColor = dsDynamic(DS.Palette.borderSubtle); edge.translatesAutoresizingMaskIntoConstraints = false  // §10.1: one hairline, border.subtle, following the appearance
+        edge.boxType = .custom; edge.titlePosition = .noTitle; edge.borderWidth = 0; edge.identifier = NSUserInterfaceItemIdentifier("chatPaneEdge"); edge.fillColor = dsDynamic { DS.Palette.borderSubtle }; edge.translatesAutoresizingMaskIntoConstraints = false  // §10.1: one hairline, border.subtle, following the appearance
         v.addSubview(edge, positioned: .above, relativeTo: nil)
         NSLayoutConstraint.activate([edge.leadingAnchor.constraint(equalTo: v.leadingAnchor), edge.widthAnchor.constraint(equalToConstant: 1),
                                      edge.topAnchor.constraint(equalTo: v.topAnchor), edge.bottomAnchor.constraint(equalTo: v.bottomAnchor)])
@@ -1401,7 +1401,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                          backing: .buffered, defer: false)
         w.title = title
         w.titlebarAppearsTransparent = true
-        w.backgroundColor = dsDynamic(DS.Palette.bgSurface)  // the chat pane's own surface
+        w.backgroundColor = dsDynamic { DS.Palette.bgSurface }  // the chat pane's own surface
         w.isReleasedWhenClosed = false
         w.minSize = NSSize(width: 340, height: 360)
         w.contentView = NSView()
@@ -1818,7 +1818,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         w.title = "Terminal"
         w.titleVisibility = .hidden
         w.titlebarAppearsTransparent = true
-        w.backgroundColor = dsDynamic(DS.Palette.bgCanvas)  // the page's band takes over once it loads
+        w.backgroundColor = dsDynamic { DS.Palette.bgCanvas }  // the page's band takes over once it loads
         w.isReleasedWhenClosed = false
         w.minSize = id == 0 ? centerMinSize : NSSize(width: 300, height: 160)  // the orb's window shares Center's frame (issue 177), so its minimum too
         w.animationBehavior = greenlight.rideTime > 0 ? .default : .none
@@ -2866,6 +2866,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             let js = String(data: (try? JSONSerialization.data(withJSONObject: [stack])) ?? Data(), encoding: .utf8) ?? "[]"
             webs.forEach { $0.evaluateJavaScript("(s => { s.setProperty('--mono', \(js)[0]); \(colors) })(document.documentElement.style)") }  // safety-ok: JSONSerialization stack + ThemeBridge themeVars
             termWebs.forEach(termTheme)  // the Basement's too, open or not (its terminals' font, its chrome's accent)
+            refreshNativeChrome()
             if !unittest { warmTermMetadata() }
             allCenters.forEach { $0.core.canvas.retheme() }  // the chat canvases wear the theme too (#208)
         }
@@ -2873,25 +2874,52 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         menuBar.updateStatusItem(chiefRunning: greenlight.run != nil, runStart: greenlight.run?.start, markState: currentMenuBarMarkState, badgeCount: menuBarBadgeCount)
     }
 
-    /// What a page needs to wear the app's choices (§2.3, §2.5): its data-accent, which the pages' token sets pick the accent up
-    /// from, and --mc-* only for a choice that isn't the default: a terminal theme of your own (its surfaces and text) or an accent
-    /// other than Signal (for the pages not yet on the tokens). The defaults send none, so every page looks as designed.
+    /// Repaints open AppKit window backgrounds, under-page fills and split hairlines after a live theme or custom-colour change.
+    func refreshNativeChrome() {
+        let canvas = dsDynamic { DS.Palette.bgCanvas }, surf = dsDynamic { DS.Palette.bgSurface }, hair = dsDynamic { DS.Palette.borderSubtle }
+        func recolorEdges(_ v: NSView) {
+            if let b = v as? NSBox, b.identifier?.rawValue == "chatPaneEdge" { b.fillColor = hair }
+            v.subviews.forEach(recolorEdges)
+        }
+        for c in allCenters {
+            if c.windowLoaded {
+                c.window.backgroundColor = canvas
+                if let root = c.window.contentView { recolorEdges(root) }
+            }
+            c.chatWindow?.backgroundColor = surf
+        }
+        viewWindows.values.forEach { $0.backgroundColor = canvas }
+        webs.forEach { $0.underPageBackgroundColor = canvas }
+    }
+
+    /// What a page needs to wear the app's choices (§2.3, §2.5, §2.6): its data-accent, data-theme, Advanced --ds-* overrides,
+    /// and --mc-* only where neither a non-default theme nor an Advanced colour already sets that role.
     func themeVars() -> String {
         let custom = customColorCSS(dark: isDark)
         let key = "\(theme.name)|\(isDark)|\(accentSet.id)|\(themeName)|\(custom.sorted { $0.key < $1.key })"
         if key == lastThemeVarsKey { return lastThemeVarsVal }
-        func css(_ c: NSColor) -> String {
-            let c = c.usingColorSpace(.sRGB) ?? c
-            return String(format: "#%02X%02X%02X", Int(c.redComponent * 255 + 0.5), Int(c.greenComponent * 255 + 0.5), Int(c.blueComponent * 255 + 0.5))
+        func css(_ c: NSColor) -> String? {
+            guard let c = c.usingColorSpace(.sRGB) else { return nil }
+            let ch = { (x: CGFloat) in min(255, max(0, Int((x * 255).rounded()))) }
+            return String(format: "#%02X%02X%02X", ch(c.redComponent), ch(c.greenComponent), ch(c.blueComponent))
         }
-        let own = theme.name != (theme.dark ? "Greenlight" : "GitHub Light"), a = accentSet, tinted = a.id != "signal"
-        let vars: [(String, String?)] = [("bg", theme.bg), ("surface", theme.blend(0.05)), ("raised", theme.blend(0.1)),
-                                         ("text", theme.fg), ("text2", theme.blend(0.82)), ("dim", theme.blend(0.6))].map { ($0.0, own ? css($0.1) : nil) }
-            + [("accent", tinted ? "#" + dsHex(a.solid, dark: isDark) : nil), ("on-accent", tinted ? "#" + dsHex(a.onSolid, dark: isDark) : nil)]
+        let own = theme.name != (theme.dark ? "Greenlight" : "GitHub Light"), a = accentSet
+        let modeCustom = customColors[isDark ? "dark" : "light"] ?? [:]
+        let surfaceOwn = own && themeName == DSPalette.themes[0].id
+        let tinted = a.id != "signal" && custom["--ds-accent-solid"] == nil
+        let vars: [(String, String?)] = [
+            ("bg", surfaceOwn && modeCustom["canvas"] == nil ? css(theme.bg) : nil),
+            ("surface", surfaceOwn && modeCustom["surface"] == nil ? css(theme.blend(0.05)) : nil),
+            ("raised", surfaceOwn && modeCustom["surface"] == nil ? css(theme.blend(0.1)) : nil),
+            ("text", surfaceOwn && modeCustom["fg"] == nil ? css(theme.fg) : nil),
+            ("text2", surfaceOwn && modeCustom["muted"] == nil ? css(theme.blend(0.82)) : nil),
+            ("dim", surfaceOwn && modeCustom["muted"] == nil ? css(theme.blend(0.6)) : nil),
+            ("accent", tinted ? "#" + dsHex(a.solid, dark: isDark) : nil),
+            ("on-accent", tinted ? "#" + dsHex(a.onSolid, dark: isDark) : nil),
+        ]
         let res = "document.documentElement.dataset.accent = '\(a.id)'; "  // one of three fixed ids
             + "document.documentElement.dataset.theme = '\(themeSet.id)'; "  // one of the spec's theme ids (§2.6)
             + customColorVarNames.map { n in custom[n].map { "s.setProperty('\(n)', '\($0)');" } ?? "s.removeProperty('\(n)');" }.joined(separator: " ") + " "  // hex or color-mix of a hex: cleanCustomColors
-
             + vars.map { k, v in v.map { "s.setProperty('--mc-\(k)', '\($0)');" } ?? "s.removeProperty('--mc-\(k)');" }.joined(separator: " ")
         lastThemeVarsKey = key
         lastThemeVarsVal = res

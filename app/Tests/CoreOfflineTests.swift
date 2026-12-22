@@ -522,6 +522,101 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
           && parseAgyStreamResult("{\"event\":\"result\",\"result\":{\"status\":\"ERROR\",\"response\":\"no\"}}") == ""
           && effortName("xhigh") == "Extra high" && effortName("low") == "Low"
           && !fontChoices.isEmpty && !models.isEmpty && !accents.isEmpty)
+    do {  // Settings › Appearance › Theme and Advanced colours (DESIGN.md §2.6)
+        let prevTheme = themeName, prevAccent = accentName, prevCustom = customColors, prevDark = darkTheme, prevLight = lightTheme
+        defer {
+            themeName = prevTheme; accentName = prevAccent; customColors = prevCustom; darkTheme = prevDark; lightTheme = prevLight
+            applyTheme()
+        }
+        let cleaned = cleanCustomColors([
+            "light": ["canvas": "#f0f4fa", "accent": "001133", "fg": "+12345", "muted": "12#3456", "chrome": "##112233", "bad": "112233"],
+            "dark": ["needs": "ff8800", "surface": "102030", "working": "zzzzzz"],
+            "other": ["canvas": "112233"],
+        ])
+        check("theme: cleanCustomColors keeps strict 6-digit hex (optional single leading #) and drops malformed or unknown keys",
+              cleaned == ["light": ["canvas": "F0F4FA", "accent": "001133"], "dark": ["needs": "FF8800", "surface": "102030"]])
+
+        func resolveDark(_ c: NSColor) -> NSColor {
+            var out = c
+            NSAppearance(named: .darkAqua)?.performAsCurrentDrawingAppearance { out = c.usingColorSpace(.sRGB) ?? c }
+            return out
+        }
+        themeName = "night"; accentName = "graphite"; customColors = [:]; applyTheme()
+        let nightTheme = DSPalette.themes.first { $0.id == "night" }!
+        let dynCanvas = dsDynamic { DS.Palette.bgCanvas }
+        let nightCanvas = resolveDark(dynCanvas)
+        check("theme: applyTheme updates DS.Palette, DS.AccentGraphite and dynamic AppKit NSColor for Night shift",
+              DS.Palette.bgCanvas.dark == nightTheme.palette.bgCanvas.dark
+              && DS.AccentGraphite.solid.dark == nightTheme.graphite.solid.dark
+              && DS.AccentGraphite.solid.dark != DSPalette.themes[0].graphite.solid.dark
+              && nightCanvas == nightTheme.palette.bgCanvas.ns(dark: true))
+
+        themeName = "phosphor"; applyTheme()
+        let phosphorTheme = DSPalette.themes.first { $0.id == "phosphor" }!
+        let phosphorCanvas = resolveDark(dynCanvas)
+        check("theme: dsDynamic tracks live theme switch and Phosphor enables mono UI flag",
+              themeSet.mono && phosphorCanvas == phosphorTheme.palette.bgCanvas.ns(dark: true) && phosphorCanvas != nightCanvas)
+
+        themeName = "forest"; accentName = "teal"
+        customColors = [
+            "dark": ["surface": "102030", "needs": "FF8800", "working": "2266EE", "accent": "FFFFFF"],
+            "light": ["accent": "001133"],
+        ]
+        applyTheme()
+        let darkCSS = customColorCSS(dark: true), lightCSS = customColorCSS(dark: false)
+        let forestInk = String(format: "#%06X", DSPalette.themes[0].palette.fgDefault.light)
+        check("theme: customColorCSS emits status solid+fg+mix tints and contrasting accent on-solid per appearance",
+              darkCSS["--ds-status-needs-solid"] == "#FF8800" && darkCSS["--ds-status-needs-fg"] == "#FF8800"
+              && darkCSS["--ds-status-needs-bg"] == "color-mix(in srgb, #FF8800 16%, var(--ds-bg-surface))"
+              && darkCSS["--ds-status-needs-border"] == "color-mix(in srgb, #FF8800 45%, var(--ds-bg-surface))"
+              && darkCSS["--ds-status-working-solid"] == "#2266EE" && darkCSS["--ds-status-working-fg"] == "#2266EE"
+              && darkCSS["--ds-accent-on-solid"] == forestInk && darkCSS["--ds-accent-subtle"]?.hasPrefix("color-mix(") == true
+              && lightCSS["--ds-accent-on-solid"] == "#FFFFFF" && lightCSS["--ds-status-needs-solid"] == nil)
+
+        check("theme: applyTheme updates native status tints/fg/solid and accentSet (with contrasting onSolid) while keeping baseAccentSet",
+              DS.Palette.bgSurface.dark == 0x102030 && DS.Palette.bgSurface.light == DSPalette.themes[0].palette.bgSurface.light
+              && DS.Palette.statusNeedsSolid.dark == 0xFF8800 && DS.Palette.statusNeedsFg.dark == 0xFF8800
+              && DS.Palette.statusNeedsBg.dark == mixRGB(0xFF8800, 0x102030, 0.16)
+              && DS.Palette.statusNeedsBorder.dark == mixRGB(0xFF8800, 0x102030, 0.45)
+              && DS.Palette.statusWorkingSolid.dark == 0x2266EE && DS.Palette.statusWorkingFg.dark == 0x2266EE
+              && accentSet.solid.dark == 0xFFFFFF && accentSet.onSolid.dark == DSPalette.themes[0].palette.fgDefault.light
+              && accentSet.solid.light == 0x001133 && accentSet.onSolid.light == 0xFFFFFF
+              && baseAccentSet.solid.dark == DS.AccentTeal.solid.dark
+              && themeKeyColor("accent", dark: true) == DS.AccentTeal.solid.ns(dark: true))
+
+        check("theme: contrastRatio is WCAG 2 and safe on grayscale NSColor.black",
+              abs(contrastRatio(hex("FFFFFF"), hex("000000")) - 21.0) < 0.01
+              && abs(contrastRatio(.white, .black) - 21.0) < 0.01
+              && customContrastWarningText() == nil)
+
+        customColors = ["dark": ["fg": "111111", "canvas": "121212"]]
+        applyTheme()
+        let warnDark = customContrastWarningText()
+        customColors["light"] = ["muted": "EEEEEE", "surface": "FFFFFF"]
+        applyTheme()
+        let warnBoth = customContrastWarningText()
+        customColors = [:]; applyTheme()
+        check("theme: customContrastWarningText flags low contrast in dark, both, and clears when overrides are removed",
+              warnDark?.contains("dark") == true && warnDark?.contains("light") == false
+              && warnBoth?.contains("light and dark") == true
+              && customContrastWarningText() == nil
+              && DS.Palette.bgSurface.dark == DSPalette.themes[0].palette.bgSurface.dark)
+
+        let appInst = App()
+        accentName = "teal"; themeName = "forest"
+        darkTheme = themes.first { $0.name == "Dracula" } ?? themes[0]
+        lightTheme = themes.first { $0.name == "One Light" } ?? themes[0]
+        customColors = ["dark": ["accent": "FFFFFF", "canvas": "102030"], "light": ["accent": "FFFFFF", "canvas": "F0F4FA"]]
+        applyTheme()
+        let varsCustom = appInst.themeVars()
+        customColors = [:]; themeName = "night"; applyTheme()
+        let varsNight = appInst.themeVars()
+        check("theme: themeVars suppresses --mc-accent for custom accent and --mc-bg for non-default themes or custom canvas",
+              varsCustom.contains("s.removeProperty('--mc-accent')") && varsCustom.contains("s.removeProperty('--mc-bg')")
+              && varsCustom.contains("s.setProperty('--ds-accent-solid', '#FFFFFF')")
+              && varsNight.contains("s.removeProperty('--mc-bg')") && varsNight.contains("dataset.theme = 'night'")
+              && varsNight.contains("s.setProperty('--mc-accent',"))
+    }
     check("toolless: a plain quota or sign-in line at exit 0 is no tool step; a host run's stdout and stderr split at its mark",
           !toollessExitTookTool("codex", "HTTP 429 Too Many Requests") && toollessTookTool("codex", "HTTP 429 Too Many Requests")
           && !toollessExitTookTool("codex", "warning: config file ignored\nNot logged in \u{00B7} Please run /login")

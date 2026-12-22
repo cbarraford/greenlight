@@ -35,7 +35,7 @@ The rules are in DESIGN.md §8.
 
 ## Colour
 
-Colour comes from generated OKLCH scales (DESIGN.md §2). Each scale has 12 steps, and each step has one job. A theme comes from four inputs: theme (Forest, Night shift or Phosphor; DESIGN.md §2.6), accent and contrast. Advanced colours can replace ten key colours per appearance.
+Colour comes from generated OKLCH scales (DESIGN.md §2). Each scale has 12 steps, and each step has one job. A theme comes from three inputs: theme (Forest, Night shift or Phosphor; DESIGN.md §2.6), accent and contrast. Advanced colours can replace ten key colours per appearance.
 
 - **Signal green**, the brand accent: `#00823A` light, `#05893E` dark. It marks the one primary action per view, links, focus and selection, and covers under 3% of any screen.
 - **Accents:** Signal (the default), Teal or Graphite. A guard keeps any accent away from the status hues and from violet.

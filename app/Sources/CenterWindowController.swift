@@ -208,7 +208,7 @@ extension App {
                              styleMask: [.titled, .closable, .miniaturizable, .resizable],
                              backing: .buffered, defer: false)
         w.title = greenlight.name
-        w.backgroundColor = dsDynamic(DS.Palette.bgCanvas)  // §10.1: the canvas, never black
+        w.backgroundColor = dsDynamic { DS.Palette.bgCanvas }  // §10.1: the canvas, never black
         w.titleVisibility = .hidden  // the floor bar says Center; the title stays for the Window menu and Mission Control
         w.isReleasedWhenClosed = false  // the close button hides it; the menubar icon, Dock or ⌃⌥M bring it back
         w.minSize = centerMinSize
@@ -423,7 +423,7 @@ extension App {
         let w = CenterWindow(contentRect: NSRect(x: 0, y: 0, width: 1280, height: 800),
                              styleMask: [.titled, .closable, .miniaturizable, .resizable],
                              backing: .buffered, defer: false)
-        w.backgroundColor = dsDynamic(DS.Palette.bgCanvas); w.titleVisibility = .hidden; w.isReleasedWhenClosed = false
+        w.backgroundColor = dsDynamic { DS.Palette.bgCanvas }; w.titleVisibility = .hidden; w.isReleasedWhenClosed = false
         w.minSize = NSSize(width: App.paneMinWidth, height: 520); w.delegate = self
         let c = Core(session: id)
         let l = CenterWindowController(id: id, core: c, only: only, window: w, web: makeWeb())

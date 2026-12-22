@@ -175,19 +175,12 @@ extension SettingsView {
         if let warn = customContrastWarning { row("", warn) { EmptyView() } }
         row("") {
             Button("Use the theme's colours") { c.restyle { customColors = [:] } }.disabled(customColors.isEmpty)
+                .background(UITestTag(id: "resetCustomColors"))
         }
     }
 
     /// Text that falls under 4.5:1 on the background or the cards with your colours, in either appearance.
-    private var customContrastWarning: String? {
-        guard !customColors.isEmpty else { return nil }
-        let low = [false, true].filter { d in
-            let txt = [themeKeyColor("fg", dark: d), themeKeyColor("muted", dark: d)].enumerated().map { i, t in customColors[d ? "dark" : "light"]?[i == 0 ? "fg" : "muted"].map { hex($0) } ?? t }
-            let bgs = ["canvas", "surface"].map { k in customColors[d ? "dark" : "light"]?[k].map { hex($0) } ?? themeKeyColor(k, dark: d) }
-            return txt.contains { t in bgs.contains { contrastRatio(t, $0) < 4.5 } }
-        }
-        return low.isEmpty ? nil : "Text is hard to read in \(low.map { $0 ? "dark" : "light" }.joined(separator: " and ")): under 4.5:1 on the background or cards."
-    }
+    private var customContrastWarning: String? { customContrastWarningText() }
 
     private var customDashboard: Bool { c.customPage || !c.fluidURL.isEmpty }
 

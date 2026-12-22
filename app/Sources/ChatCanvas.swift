@@ -153,7 +153,7 @@ final class CanvasPopout: NSObject, NSWindowDelegate {
         let w = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 560, height: 460), styleMask: [.titled, .closable, .resizable, .miniaturizable, .utilityWindow],
                         backing: .buffered, defer: false)
         w.title = "Canvas"; w.isFloatingPanel = true; w.hidesOnDeactivate = false; w.isReleasedWhenClosed = false
-        w.backgroundColor = dsDynamic(DS.Palette.bgSurface); w.minSize = NSSize(width: 320, height: 200)
+        w.backgroundColor = dsDynamic { DS.Palette.bgSurface }; w.minSize = NSSize(width: 320, height: 200)
         w.contentView = v; w.delegate = self
         if !w.setFrameUsingName("canvas-popout") { w.center() }
         w.setFrameAutosaveName("canvas-popout")
@@ -161,6 +161,7 @@ final class CanvasPopout: NSObject, NSWindowDelegate {
         return w
     }
     func retheme(core c: Core) {
+        window?.backgroundColor = dsDynamic { DS.Palette.bgSurface }
         guard nav?.ready == true, let web else { return }
         applyStageTheme(to: web, voice: c.voice, themeVars: delegate.themeVars(), surface: "canvas")
     }

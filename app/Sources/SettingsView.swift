@@ -57,22 +57,14 @@ struct CustomColorWell: View {
     var body: some View {
         let mode = dark ? "dark" : "light", own = customColors[mode]?[key]
         ColorPicker(name, selection: Binding(get: { Color(nsColor: own.map { hex($0) } ?? themeKeyColor(key, dark: dark)) }, set: { v in
-            let n = NSColor(v).usingColorSpace(.sRGB) ?? .black
-            let h = String(format: "%02X%02X%02X", Int(n.redComponent * 255 + 0.5), Int(n.greenComponent * 255 + 0.5), Int(n.blueComponent * 255 + 0.5))
+            guard let n = NSColor(v).usingColorSpace(.sRGB) else { return }
+            let ch = { (x: CGFloat) in min(255, max(0, Int((x * 255).rounded()))) }
+            let h = String(format: "%02X%02X%02X", ch(n.redComponent), ch(n.greenComponent), ch(n.blueComponent))
             c.restyle { customColors[mode, default: [:]][key] = h }
         }), supportsOpacity: false).labelsHidden().accessibilityLabel("\(name), \(dark ? "dark" : "light")")
             .overlay(alignment: .topTrailing) { if own != nil { Circle().fill(fg).frame(width: 5, height: 5).offset(x: 3, y: -3).accessibilityHidden(true) } }
             .help(own == nil ? "The theme's own colour" : "Your colour: #\(own ?? "")")
     }
-}
-
-/// A key colour's value in the theme itself, before any custom colour (what the well shows until you pick one).
-func themeKeyColor(_ key: String, dark: Bool) -> NSColor {
-    let p = themeSet.palette
-    let v: DSColor = ["canvas": p.bgCanvas, "chrome": p.bgChrome, "surface": p.bgSurface, "fg": p.fgDefault, "muted": p.fgMuted,
-                      "accent": accentSet.solid, "needs": p.statusNeedsSolid, "your_move": p.statusYourMoveFg,
-                      "working": p.statusWorkingFg, "crashed": p.statusCrashedSolid][key] ?? p.fgDefault
-    return v.ns(dark: dark)
 }
 
 /// One Settings ▸ Thinking visual choice (§10.20, as AccentDot): its live preview (stage.html#preview=<id>, the stage's own code),

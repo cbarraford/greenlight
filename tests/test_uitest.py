@@ -1021,9 +1021,14 @@ def verify_settings_controls(ui: uitest.UITestSession, shot_dir: Path) -> None:
     capture("appearance-dark")
     click_form(6)  # Advanced colours: a light and a dark well per key colour
     wait_for_settings("Advanced colours open", lambda s: s["formHeight"] >= picked["formHeight"] + 300)  # colour wells aren't key views
+    # Low-contrast custom colours trigger the 4.5:1 warning; "Use the theme's colours" clears them via a real click.
+    assert ui.action("restyle", colors=json.dumps({"dark": {"fg": "111111", "canvas": "121212"}}))["ok"]
+    wait_for_settings("contrast warning shown", lambda s: "dark" in s.get("contrastWarning", "") and s["custom"])
     capture("appearance-advanced")
+    press(ui, "click:id:resetCustomColors@settings")  # "Use the theme's colours" inside Advanced colours
+    wait_for_settings("Use the theme's colours clears overrides", lambda s: not s["custom"] and not s.get("contrastWarning"))
     click_form(6)  # and closed again
-    wait_for_settings("Advanced colours closed", lambda s: s["formHeight"] == picked["formHeight"])
+    wait_for_settings("Advanced colours closed", lambda s: s["formHeight"] == picked["formHeight"] and s["formKeys"] == picked["formKeys"])
     click_form(-3)  # Fonts, immediately before Terminal theme and Dashboard
     expanded = wait_for_settings("both font menus open", lambda s: s["formKeys"] >= picked["formKeys"] + 2)
     click_form(10)  # Show preview
@@ -1031,6 +1036,8 @@ def verify_settings_controls(ui: uitest.UITestSession, shot_dir: Path) -> None:
     assert ui.action("scroll", window="settings", height=260)["ok"]
     capture("appearance-preview")
     assert ui.action("textSize", to=17)["ok"]
+    assert ui.action("restyle", colors=json.dumps({"dark": {"canvas": "102030"}}))["ok"]
+    wait_for_settings("custom colour populated before reset", lambda s: s["custom"] == {"dark": {"canvas": "102030"}})
     press(ui, "click:SettingsWindowView~0@settings")  # Reset appearance stays pinned while scrolling
     wait_for_settings("reset appearance", lambda s: s["accent"] == "signal" and s["appearance"] == "auto" and s["size"] == 13
                       and s["theme"] == "forest" and not s["custom"])

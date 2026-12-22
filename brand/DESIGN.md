@@ -291,7 +291,7 @@ Calm, exact, fast and confident. Tinted neutrals carry the interface, so the win
 ## 2. Colour
 
 ### 2.1 The model
-Each theme is generated from four inputs: theme (its neutral hue, chroma and depth, §2.6), accent and contrast. Every surface, text, border and state colour derives from them, following Linear's three-input approach in OKLCH. There are seven 12-step scales (front-matter `primitives`), and every step has one job:
+Each theme is generated from three inputs: theme (its neutral hue, chroma and depth, §2.6), accent and contrast. Every surface, text, border and state colour derives from them, following Linear's three-input approach in OKLCH. There are seven 12-step scales (front-matter `primitives`), and every step has one job:
 
 | Steps | Job |
 |---|---|

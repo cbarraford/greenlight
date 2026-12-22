@@ -220,9 +220,10 @@ def test_apply_block_inserts_then_replaces():
 
 def test_swift_source(spec):
     src = tokens.swift_source(spec)
-    for needle in ("struct DSColor: Sendable", "static var bgCanvas: DSColor { DS.palette.bgCanvas }", 'DSTheme(id: "forest", name: "Forest",',
-                       "bgCanvas: DSColor(light: 0x", "enum AccentTeal",
-                   "enum AccentGraphite", "static let body = DSType(size: 13, line: 16, weight: 400",
+    for needle in ("struct DSColor: Sendable", "struct DSAccent: Sendable", "static var bgCanvas: DSColor { DS.palette.bgCanvas }",
+                   'DSTheme(id: "forest", name: "Forest",', "bgCanvas: DSColor(light: 0x", "enum AccentTeal",
+                   "enum AccentGraphite", "static var solid: DSColor { DS.graphite.solid }",
+                   "static let body = DSType(size: 13, line: 16, weight: 400",
                    "static let s12: CGFloat = 12", "static let fast: Double = 0.15",
                    "static let out: (Double, Double, Double, Double) = (0.23, 1.0, 0.32, 1.0)",
                    "static let hitTargetMin: CGFloat = 24"):
@@ -364,7 +365,9 @@ def test_theme_rules_pair_with_forced_appearance(spec):
     night = tokens.palette(spec, "night")["neutral"]
     for mode in ("light", "dark"):
         assert f':root[data-theme="night"][data-appearance="{mode}"]{{--ds-neutral-1:{night[mode][0]};' in block
-    assert ':root[data-theme="phosphor"]{--ds-type-family-ui:' in block  # Phosphor sets the UI in mono
+        assert f"--ds-status-needs-on-solid:{night['light'][11]};" in block
+    assert ':root[data-theme="phosphor"]{--ds-type-family-ui:var(--ds-type-family-mono);' in block  # Phosphor sets the UI in mono once
+    assert block.count("--ds-type-family-ui:var(--ds-type-family-mono);") == 1
     assert ':root[data-theme="forest"]' not in block  # the default is plain :root
     # the theme rules follow the appearance rules (same specificity: later wins), and the accents follow them
     assert block.index(':root[data-appearance="light"]') < block.index(':root[data-theme="night"]') < block.index(':root[data-accent="teal"]')

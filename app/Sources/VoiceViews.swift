@@ -158,16 +158,9 @@ extension Look {
 }
 func hx(_ h: String, _ o: Double = 1) -> Color { Color(nsColor: hex(h)).opacity(o) }
 /// WCAG contrast ratio of two hex colors (1…21): the captions keep your words at 4.5 or more on the look's stage.
-func contrast(_ a: String, _ b: String) -> Double {
-    func lum(_ h: String) -> Double {
-        let c = hex(h), ch = [c.redComponent, c.greenComponent, c.blueComponent].map { v -> Double in let v = Double(v); return v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4) }
-        return 0.2126 * ch[0] + 0.7152 * ch[1] + 0.0722 * ch[2]
-    }
-    let x = lum(a), y = lum(b)
-    return (max(x, y) + 0.05) / (min(x, y) + 0.05)
-}
-/// A hex color's hue in degrees and its saturation (0…1).
-func hueSat(_ h: String) -> (hue: Double, sat: Double) { let c = hex(h); return (Double(c.hueComponent) * 360, Double(c.saturationComponent)) }
+func contrast(_ a: String, _ b: String) -> Double { contrastRatio(hex(a), hex(b)) }
+/// A hex color's hue in degrees and its RGB chroma (0…1, so near-black tinted neutrals don't look saturated).
+func hueSat(_ h: String) -> (hue: Double, sat: Double) { let c = hex(h); return (Double(c.hueComponent) * 360, Double(c.saturationComponent * c.brightnessComponent)) }
 /// The chat look's id ("default" or "phosphor"); Voice.look sets it.
 var chatLookId = ud.string(forKey: "stageStyle") == "phosphor" ? "phosphor" : "default"
 /// The chat window (standard and live) wears the same look. Chat views adopt Looked: its members shadow the app-wide color

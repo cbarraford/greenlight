@@ -350,9 +350,9 @@ def _decls(pairs):
     return "".join(f"{k}:{v};" for k, v in pairs)
 
 
-def mode_decls(spec, mode, theme=None):
+def mode_decls(spec, mode):
     """Every token whose value depends on the appearance: primitives, semantic colours, elevation."""
-    pal = palette(spec, theme)
+    pal = palette(spec)
     prim = [(f"--ds-{n}-{i + 1}", hx) for n, modes in pal.items() for i, hx in enumerate(modes[mode])]
     acc = [(f"--ds-accent-{i + 1}", f"var(--ds-signal-{i + 1})") for i in range(12)]
     sem = []
@@ -420,21 +420,21 @@ def accent_rules():
             f':root[data-accent="graphite"]{{{graphite}--ds-accent-on-solid:var(--ds-neutral-1);}}']
 
 
-MONO_UI = 'ui-monospace,"SF Mono",Menlo,monospace'
-
-
 def theme_rules(spec):
-    """Settings › Appearance › Theme over the default: <html data-theme="…">. A theme swaps the neutral scale (and the
-    increased-contrast tokens mixed from it) and may set the UI font. They come after the appearance rules, and pair
-    with data-appearance so a forced Light or Dark still gets the theme's own half."""
+    """Settings › Appearance › Theme over the default: <html data-theme="…">. A theme swaps the neutral scale (plus
+    tokens resolved to `ink` and the increased-contrast tokens mixed from it) and may set the UI font. They come after
+    the appearance rules, and pair with data-appearance so a forced Light or Dark still gets the theme's own half."""
+    refs = colour_refs(spec)
+    ink_paths = [p for p, r in refs.items() if "ink" in r.values()]
     rules = []
     for th, t in list(themes(spec).items())[1:]:
         pal, sel = palette(spec, th), f':root[data-theme="{th}"]'
         hc = increased(spec, resolve(spec, theme=th), th)
-        font = f"--ds-type-family-ui:{MONO_UI};" if t.get("font") == "mono" else ""
-        neu = {m: font + _decls((f"--ds-neutral-{i + 1}", hx) for i, hx in enumerate(pal["neutral"][m])) for m in MODES}
+        font = "--ds-type-family-ui:var(--ds-type-family-mono);" if t.get("font") == "mono" else ""
+        ink_d = _decls((css_name(p), pal["neutral"]["light"][11]) for p in ink_paths)
+        neu = {m: _decls((f"--ds-neutral-{i + 1}", hx) for i, hx in enumerate(pal["neutral"][m])) + ink_d for m in MODES}
         hcd = {m: _decls((css_name(p), v[m]) for p, v in hc.items()) for m in MODES}
-        rules += [f"{sel}{{{neu['dark']}}}", f"@media (prefers-color-scheme: light){{{sel}{{{neu['light']}}}}}",
+        rules += [f"{sel}{{{font}{neu['dark']}}}", f"@media (prefers-color-scheme: light){{{sel}{{{neu['light']}}}}}",
                   f"@media (prefers-contrast: more){{{sel}{{{hcd['dark']}}}}}",
                   f"@media (prefers-contrast: more) and (prefers-color-scheme: light){{{sel}{{{hcd['light']}}}}}"]
         for m in ("dark", "light"):
@@ -485,24 +485,30 @@ def _pair(p):
 
 
 def theme_structs(spec):
-    """DSPalette and DSContrast (every semantic colour, and the increased-contrast set) with one value per theme."""
+    """DSPalette, DSContrast and DSAccent (every semantic colour, increased-contrast and Graphite) per theme."""
     base = resolve(spec)
     hc = increased(spec, base)
+    acc_keys = [camel(p[7:]) for p in base if p.startswith("accent.")]
     lines = ["/// Every semantic colour (brand/DESIGN.md section 2) in one theme.", "struct DSPalette: Sendable {"]
     lines += [f"    var {camel(p)}: DSColor" for p in base] + ["}", "",
               "/// The tokens Increase Contrast replaces, in one theme.", "struct DSContrast: Sendable {"]
     lines += [f"    var {camel(p)}: DSColor" for p in hc] + ["}", "",
+              "/// The six semantic tokens of an accent scale (section 2.3).", "struct DSAccent: Sendable {"]
+    lines += [f"    var {k}: DSColor" for k in acc_keys] + ["}", "",
               "/// A theme (section 2.6): its id, the name Settings shows, its colours, and whether the UI is set in mono.",
               "struct DSTheme: Sendable {", "    let id, name: String", "    let palette: DSPalette",
-              "    let contrast: DSContrast", "    let mono: Bool", "}", "", "extension DSPalette {",
-              "    static let themes: [DSTheme] = ["]
+              "    let contrast: DSContrast", "    let graphite: DSAccent", "    let mono: Bool", "}", "",
+              "extension DSPalette {", "    static let themes: [DSTheme] = ["]
     for th, t in themes(spec).items():
         b = resolve(spec, theme=th)
         h = increased(spec, b, th)
+        g = resolve(spec, "graphite", theme=th)
         pal = ", ".join(f"{camel(p)}: {_pair(v)}" for p, v in b.items())
         con = ", ".join(f"{camel(p)}: {_pair(v)}" for p, v in h.items())
+        gra = ", ".join(f"{camel(p[7:])}: {_pair(v)}" for p, v in g.items() if p.startswith("accent."))
         lines += [f'        DSTheme(id: "{th}", name: "{t.get("name", th.title())}",',
                   f"                palette: DSPalette({pal}),", f"                contrast: DSContrast({con}),",
+                  f"                graphite: DSAccent({gra}),",
                   f"                mono: {'true' if t.get('font') == 'mono' else 'false'}),"]
     return lines + ["    ]", "}", ""]
 
@@ -522,16 +528,18 @@ def swift_source(spec):
              *theme_structs(spec), "enum DS {"]
     lines += ["    /// The selected theme's colours (ThemeBridge sets them from Settings › Appearance › Theme and its custom colours)."]
     lines += ["    nonisolated(unsafe) static var palette = DSPalette.themes[0].palette",
-              "    nonisolated(unsafe) static var contrast = DSPalette.themes[0].contrast", "    enum Palette {"]
+              "    nonisolated(unsafe) static var contrast = DSPalette.themes[0].contrast",
+              "    nonisolated(unsafe) static var graphite = DSPalette.themes[0].graphite", "    enum Palette {"]
     lines += [f"        static var {camel(p)}: DSColor {{ DS.palette.{camel(p)} }}" for p in base]
     lines += ["    }", "    /// Applied when Increase Contrast is on.", "    enum IncreasedContrast {"]
     lines += [f"        static var {camel(p)}: DSColor {{ DS.contrast.{camel(p)} }}" for p in hc]
     lines += ["    }"]
-    for name in ("teal", "graphite"):
-        acc = resolve(spec, name)
-        lines += [f"    enum Accent{name.title()} {{"]
-        lines += [f"        static let {camel(p[7:])} = {_pair(v)}" for p, v in acc.items() if p.startswith("accent.")]
-        lines += ["    }"]
+    teal = resolve(spec, "teal")
+    lines += ["    enum AccentTeal {"]
+    lines += [f"        static let {camel(p[7:])} = {_pair(v)}" for p, v in teal.items() if p.startswith("accent.")]
+    lines += ["    }", "    enum AccentGraphite {"]
+    lines += [f"        static var {camel(p[7:])}: DSColor {{ DS.graphite.{camel(p[7:])} }}" for p in base if p.startswith("accent.")]
+    lines += ["    }"]
     lines += ["    enum TypeRole {"]
     for role, r in spec["type"]["roles"].items():
         track = float(str(r.get("track", 0)))
