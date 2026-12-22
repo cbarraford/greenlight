@@ -8659,8 +8659,8 @@ test("CI on the workspace page: a remembered reply never turns a finished pipeli
   const snap = (ts, pipeline) => ({...SNAP, ts, pucks: [ciPuck("open", {sig: "s" + ts, mr: {iid: 9, ref: "#9", title: "T", state: "opened", sha: "a", pipeline, approvals_required: 0}})]});
   const reply = extra => page.evaluate(x => mc.page({name: "open", req: window.__posts.filter(m => m.cmd === "page").at(-1).req, ...x}), extra);
   const teal = () => page.locator(".hero .hx.st-ci").count();
-  const story = () => page.evaluate(() => { const fact = [...document.querySelectorAll(".wp aside.r *")].find(e => !e.children.length && e.textContent === "Pipeline").nextElementSibling, step = [...document.querySelectorAll(".rail li")].find(e => /CI green/.test(e.textContent));
-    return {fact: fact.textContent.trim(), factIcon: fact.querySelector("svg")?.dataset.icon, step: step.textContent.replace("CI green", "").trim(), stepIcon: step.querySelector("svg")?.dataset.icon} });
+  const story = () => page.evaluate(() => { const fact = [...document.querySelectorAll(".wp aside.r *")].find(e => !e.children.length && e.textContent === "Pipeline").nextElementSibling, step = document.querySelectorAll(".rail li")[2];
+    return {fact: fact.textContent.trim(), factIcon: fact.querySelector("svg")?.dataset.icon, step: step.querySelector(".n").textContent, stepIcon: step.querySelector("svg")?.dataset.icon} });
   const RUNNING = {fact: "running", factIcon: "waiting", step: "running", stepIcon: "waiting"}, DONE = {fact: "passed", factIcon: "done", step: "success", stepIcon: undefined};
   const open = s => page.evaluate(s => { mc.update(s); openPage("open") }, s);
   await open(snap(2, "running"));
@@ -8687,6 +8687,22 @@ test("CI on the workspace page: a remembered reply never turns a finished pipeli
   await reply({facts: {history: [], mr_live: {pipeline: "success", pipeline_url: "https://e.example/1", jobs: [{name: "lint", status: "success"}, {name: "unit", status: "success"}]}}});
   assert.equal(await teal(), 1);
   assert.deepEqual(await story(), RUNNING, "the hero, the lifecycle and the Pipeline row tell one story");
+  assert.equal(await page.locator('.wp a[href="https://e.example/1"]').count(), 0, "and don't link to the run before");
+  const own = pipeline => snap(0, pipeline).pucks[0];  // the backend's own snapshot, inside its reply
+  const late = async (ts, pipeline) => {  // the snapshot goes pending → running while the page waits; the reply was built on running
+    await page.evaluate(() => closePage());
+    await open(snap(ts, "pending"));
+    await page.evaluate(s => mc.update(s), snap(ts + 1, "running"));
+    await reply({facts: {history: [], puck: own("running"), mr_live: {pipeline, pipeline_url: "https://e.example/2", jobs: [{name: "unit", status: pipeline}]}}});
+  };
+  await late(9, "failed");
+  assert.deepEqual([await teal(), (await story()).stepIcon, await page.locator('.wp a[href="https://e.example/2"]').count() > 0], [0, "close", true], "a failure newer than the snapshot counts");
+  await late(11, "success");
+  assert.deepEqual([await teal(), (await story()).factIcon], [0, "done"], "and so does a pass");
+  await late(13, "running");
+  assert.equal(await teal(), 1);
+  await reply({facts: {history: [], puck: own("running"), mr_live: {pipeline: "running", jobs: [{name: "lint", status: "success"}, {name: "unit", status: "success"}]}}});
+  assert.deepEqual([await teal(), await story()], [1, {...RUNNING, fact: "running · 2 of 2", step: "2 of 2"}], "the jobs so far passed, the pipeline still runs");
 });
 
 test("CI hex: its words read at 4.5:1 and its outline and track aren't the working blue, in every theme and appearance", async page => {

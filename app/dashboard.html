@@ -4860,15 +4860,16 @@ function ciSay(ml, mr){  // [text, tone, icon]
   const jobs = arr(ml.jobs), ok = jobs.filter(j => j.status === "success").length, run = jobs.filter(j => ["running", "pending"].includes(j.status)).length, bad = jobs.filter(j => j.status === "failed").length;
   if (!jobs.length) { const pl = ml.pipeline || mr.pipeline, r = CI_LIVE.includes(pl);
     return [pl || "no pipeline", pl === "failed" ? "bad" : pl === "success" ? "ok" : r ? "run" : null, pl === "failed" ? "crashed" : pl === "success" ? "done" : "working"] }
-  return [`${ok} of ${jobs.length}${bad ? ` · ${bad} failed` : run ? ` · ${run} running` : ""}`, bad ? "bad" : run ? "run" : "ok", bad ? "crashed" : run ? "working" : "done"];
+  const on = run || CI_LIVE.includes(ml.pipeline);  // every job listed so far passed, but the pipeline has more to come
+  return [`${ok} of ${jobs.length}${bad ? ` · ${bad} failed` : run ? ` · ${run} running` : ""}`, bad ? "bad" : on ? "run" : "ok", bad ? "crashed" : on ? "working" : "done"];
 }
 const ciShort = (ml, mr) => { const [t, tn] = ciSay(ml, mr), m = /· (\d+ \w+)$/.exec(t); return [m ? m[1] : t, tn] };  // the rail has room for "1 running", not "25 of 26 · 1 running"
 const andJoin = a => a.length > 1 ? a.slice(0, -1).join(", ") + " and " + a[a.length - 1] : a[0] || "";
 function factsLine(p, ml){  // the facts panel in one sentence
   const mr = p.mr || {}; if (!mr.iid) return "";
-  const by = arr(ml.approved_by), [ci, tn] = ciSay(ml, mr), jobs = arr(ml.jobs).length;
+  const by = arr(ml.approved_by), [ci] = ciSay(ml, mr), jobs = arr(ml.jobs).length;
   const conflicts = conflictState(ml, mr);
-  const rest = [jobs ? ci + (tn === "ok" ? " jobs passed" : "") : "CI " + ci, conflicts === null ? "checking conflicts" : conflicts ? "has conflicts" : "no conflicts",
+  const rest = [jobs ? ci + (/ of \d+$/.test(ci) ? " jobs passed" : "") : "CI " + ci, conflicts === null ? "checking conflicts" : conflicts ? "has conflicts" : "no conflicts",
     ml.milestone ? `milestone ${ml.milestone} set` : "no milestone"].join(", ");
   return (by.length ? `Approved by ${andJoin(by)}. ` : "") + rest[0].toUpperCase() + rest.slice(1) + ".";
 }
@@ -4975,9 +4976,9 @@ function renderPage(main){
     ml.pipeline = live?.pipeline;
     ml.pipeline_url = live?.pipeline_url;
     ml.jobs = live?.jobs;
-  } else if (ui.page.ciSeen !== ciSeen(p) && ml.pipeline !== p.mr?.pipeline) ml.pipeline = ml.pipeline_url = ml.jobs = undefined;
-  // This open's facts are fresher than the snapshot they were asked from. Once the snapshot moves on, or for a remembered reply, CI facts
-  // that disagree with it are old: the hero, the lifecycle, the summary and the Pipeline row all go by the snapshot.
+  } else if (!ui.page.ciSeen?.includes(ciSeen(p)) && ml.pipeline !== p.mr?.pipeline) ml.pipeline = ml.pipeline_url = ml.jobs = undefined;
+  // The forge is read after the snapshot a reply was asked from, and after the backend's own (facts.puck): on either, the reply is the newer.
+  // Past both, or for a remembered reply, a CI status that isn't the snapshot's is old, and the whole page goes by the snapshot.
   const face = ml.pipeline && p.mr ? {...p, mr: {...p.mr, pipeline: ml.pipeline}} : p;
   const st = p.asked ? p.was : p.state, wait = asking(p), box = wait || chatOn(p), mr = p.mr || {};  // box: a chat shows while the agent replies
   const t = mrTitle(p), m = t.match(/^(\w+(?:\([^)]*\))?!?):\s+(.+)$/);
@@ -7303,7 +7304,7 @@ const liveCIFor = p => p ? liveCI.get(reviewKey(p)) : undefined;
 function ciHead(p){
   return p?.mr && JSON.stringify([p._runHost, p.path, p.project, p.mr.iid, p.mr.sha || skey(p), p.mr.target_branch]);
 }
-const ciSeen = p => p?.mr ? JSON.stringify([ciHead(p), p.mr.pipeline]) : null;  // the head and pipeline the snapshot had when the page asked for its facts
+const ciSeen = p => p?.mr ? JSON.stringify([ciHead(p), p.mr.pipeline]) : null;  // the head and pipeline a snapshot has, to tell whether the page's facts came after it
 function ciTarget(p){
   return p?.mr?.pipeline === "failed" ? JSON.stringify([ciHead(p), p.mr.pipeline_url]) : null;
 }
@@ -8862,7 +8863,7 @@ window.mc = {
       render(); return;
     }
     ui.page.resp = resp;
-    if (!resp.error && resp.facts?.mr_live) ui.page.ciSeen = ui.page.ciAsked;
+    if (!resp.error && resp.facts?.mr_live) ui.page.ciSeen = [ui.page.ciAsked, ciSeen(resp.facts.puck && {...resp.facts.puck, _runHost: resp.facts.puck._runHost ?? pagePuck()?._runHost})];
     rememberCI(pagePuck() || puckOf(resp.name), ui.page.ciTarget, resp.facts);
     if (!resp.error && resp.facts) pageMemo(resp);
     if (resp.stale && !resp.error) { requestPage(false, false); return }  // the facts are in; now the designer, behind the cached layout
