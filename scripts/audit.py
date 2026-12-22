@@ -933,24 +933,19 @@ def scope_rejudge(state, row, res, goal, diff, handoff, *, sha="", target="", ta
     return out
 
 
-def rejudge_lines(res):
-    """What the gate prints about a second scope judgment."""
-    rec = res.get("scope_rejudged") or res.get("scope_rejudge")
-    if not rec:
-        return []
+def _rejudge_line(label, rec):
     second = ", ".join(f"{k} p={v['p_broken']:.2f}" if v.get("p_broken") is not None else f"{k} no answer" for k, v in rec["second"].items())
-    label = "scope verdict reused from" if rec.get("reused") else "scope re-judged by"
-    return [f"{label} the Full send model ({rec['model']}): {'passed' if rec['passed'] else 'still blocked'}"
-            + (f" ({second})" if second else f" ({rec.get('error') or 'no answer'})")]
+    return (f"{label} the Full send model ({rec.get('model') or 'none'}): {'passed' if rec['passed'] else 'still blocked'}"
+            + (f" ({second})" if second else f" ({rec.get('error') or 'no answer'})"))
 
 
-def push_rejudge_lines(res):
-    """What the gate prints about push_rejudge's second judgments, one line per blocked contract."""
+def rejudge_lines(res):
+    """What the gate prints about scope and push second judgments."""
     out = []
-    for rec in (res.get("rejudged") or res.get("rejudge") or {}).values():
-        second = ", ".join(f"{k} p={v['p_broken']:.2f}" if v.get("p_broken") is not None else f"{k} no answer" for k, v in rec["second"].items())
-        out.append(f"{rec['contract']} re-judged by the Full send model ({rec.get('model') or 'none'}): "
-                   f"{'passed' if rec['passed'] else 'still blocked'} ({second or rec.get('error') or 'no answer'})")
+    if rec := (res.get("scope_rejudged") or res.get("scope_rejudge")):
+        out.append(_rejudge_line("scope verdict reused from" if rec.get("reused") else "scope re-judged by", rec))
+    out.extend(_rejudge_line(f"{rec['contract']} re-judged by", rec)
+               for rec in (res.get("push_rejudged") or res.get("push_rejudge") or {}).values())
     return out
 
 
@@ -2036,7 +2031,7 @@ def _merge_rejudge_ask(state, qs, model):
     return out
 
 
-def _merge_rejudge(path, state, res, *, goal="", diff="", outbound="", guard="merge_audit"):
+def _merge_rejudge(path, state, res, *, goal="", diff="", outbound="", guard="merge_audit", model=None):
     """Re-judge a merge audit once when it failed only on a model-judged contract with no deterministic hit or evidence."""
     base = _merge_rejudge_candidate(res)
     if not base:
@@ -2046,13 +2041,13 @@ def _merge_rejudge(path, state, res, *, goal="", diff="", outbound="", guard="me
     import guardrails  # noqa: PLC0415
 
     first = [{k: f.get(k) for k in ("check", "p_broken", "provider", "evidence")} for f in res["failed"]]
-    model = None
     second: dict = {}
     passed = False
     err = None
     try:
-        row = row_for(path) or {"path": path}
-        model = fullsend.model() if fullsend.is_member(row) else None
+        if model is None:
+            row = row_for(path) or {"path": path}
+            model = fullsend.model() if fullsend.is_member(row) else None
         threshold = cfg()["threshold"]
         all_qs, _ = _contract_questions((base,), goal=goal, diff=diff, outbound=outbound)
         failed_keys = [f["check"] for f in res["failed"]]
@@ -2100,16 +2095,23 @@ def push_rejudge(path, state, res, row, handoff, *, goal="", diff="", outbound="
     by: dict = {}
     for f in failed:
         by.setdefault(_base_check(f.get("check")), []).append(f)
-    if not set(by) <= set(PUSH_REJUDGE):
+    if not set(by) <= set(PUSH_REJUDGE) or not all(_merge_rejudge_candidate({**res, "failed": fs}) for fs in by.values()):
         return res
-    records = {}
+    records: dict = {}
     for base, fs in by.items():
-        got = _merge_rejudge(path, state, {**res, "failed": fs}, goal=goal, diff=diff, outbound=outbound, guard="push")
+        if not fullsend.is_member(row) or fullsend.generation(row) != handoff:
+            return {**res, "push_rejudge": records} if records else res
+        model = fullsend.model()
+        if not model:
+            return {**res, "push_rejudge": records} if records else res
+        got = _merge_rejudge(path, state, {**res, "failed": fs, "unverified": False},
+                             goal=goal, diff=diff, outbound=outbound, guard="push", model=model)
         if got.get("rejudged"):
             records[base] = got["rejudged"]
         if not got.get("ok"):
-            return {**res, "rejudge": records} if records else res
-    out = {**res, "ok": True, "failed": [], "rejudged": records}
+            remaining = [f for b, b_fs in by.items() if not (records.get(b) or {}).get("passed") for f in b_fs]
+            return {**res, "failed": remaining, "push_rejudge": records} if records else res
+    out = {**{k: v for k, v in res.items() if k != "inconclusive"}, "ok": True, "failed": [], "push_rejudged": records}
     if out.get("unverified") and cfg().get("require_model"):  # as contracts(): a pass with a guessed contract still holds
         out["ok"], out["error"] = False, _no_model_error()
     return out
@@ -2631,7 +2633,7 @@ def _keep_push_backup(path, branch, old):
 
 
 def _execute_push_gate(path, row, mr, scoped, refs, destination, tracking_before, target, target_oid, sha, source_branch, force,
-                       rejudged=None):
+                       rejudged=None, push_rejudged=None):
     if origin_push_url(path, row["project"], row["forge"]) != destination:
         print("AUDIT ERROR origin push destination changed during the audit: don't push")
         return 4
@@ -2649,7 +2651,8 @@ def _execute_push_gate(path, row, mr, scoped, refs, destination, tracking_before
              {"new_sha": sha, "project": row["project"], "forge": row["forge"], "iid": mr.get("iid"),
               "target": target, "target_oid": target_oid, "source": source_branch,
               "goal_digest": hashlib.sha256(goal_of(row).encode()).hexdigest(),
-              **({"scope_rejudged": rejudged} if rejudged else {})}, action="push")
+              **({"scope_rejudged": rejudged} if rejudged else {}),
+              **({"push_rejudged": push_rejudged} if push_rejudged else {})}, action="push")
     return code
 
 
@@ -2763,7 +2766,7 @@ def _cmd_gate_push(path, requested_target, execute, force, recorded=False, expec
         return 4
     if gates["untrusted"]:
         print("local gates not run: the lifecycle lives in the worktree under test (run the installed skill's audit.py)")
-    print("\n".join([*local_gates.report(gates), *rejudge_lines(res), *push_rejudge_lines(res),
+    print("\n".join([*local_gates.report(gates), *rejudge_lines(res),
                      "\n".join(lines(res)) or "audit passed: push"]))
     if not res["ok"]:
         return 3
@@ -2789,7 +2792,7 @@ def _cmd_gate_push(path, requested_target, execute, force, recorded=False, expec
             print("AUDIT ERROR cannot preserve the previous PR head")
             return 4
         return _execute_push_gate(path, row, mr, scoped, refs, destination, tracking_before, target, target_oid, sha, source_branch, force,
-                                  res.get("scope_rejudged"))
+                                  res.get("scope_rejudged"), res.get("push_rejudged"))
     return 0
 
 
