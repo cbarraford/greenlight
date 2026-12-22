@@ -236,17 +236,48 @@ def lch(s):
     return L, C, H
 
 
-def scales(spec):
-    """{scale: {mode: [(L, C, H) × 12]}}: the primitives plus the derived accents."""
+LIGHT_TINT = 0.45
+
+
+def themes(spec):
+    """{id: theme}: Settings › Appearance › Theme. The first is the default; a spec without `themes` has one, "grey"."""
+    return spec.get("themes") or {"grey": {"name": "Grey", "neutral_hue": 0, "neutral_chroma": 0}}
+
+
+def default_theme(spec):
+    return next(iter(themes(spec)))
+
+
+def tinted(steps, theme, mode):
+    """The neutral scale re-tinted for a theme: its hue and chroma (lowered to fit sRGB), and in dark its
+    dark_lift on steps 1–8, the surfaces, so a theme can sit deeper than the macOS window grey. Pale steps show a tint
+    far more than dark ones, so light steps 1–8 take LIGHT_TINT of the chroma."""
+    H, C = float(theme.get("neutral_hue", 0)), float(theme.get("neutral_chroma", 0))
+    lift = float(theme.get("dark_lift", 0)) if mode == "dark" else 0.0
+    out = []
+    for i, (L, _, _) in enumerate(steps):
+        L = max(0.0, min(1.0, L + (lift if i < 8 else 0)))
+        c = C * (LIGHT_TINT if mode == "light" and i < 8 else 1.0)
+        out.append((L, gamut_map(L, c, H) if c else 0.0, H))
+    return out
+
+
+def scales(spec, theme=None):
+    """{scale: {mode: [(L, C, H) × 12]}}: the primitives plus the derived accents, with the neutral scale tinted
+    for `theme` (None: the default theme; False: the spec's primitives untouched, for the gamut and note checks)."""
     out = {name: {m: [lch(s) for s in modes[m]] for m in MODES} for name, modes in spec["primitives"].items()}
+    if theme is not False:
+        t = themes(spec)[theme or default_theme(spec)]
+        out["neutral"] = {m: tinted(out["neutral"][m], t, m) for m in MODES}
     for name, hue in ACCENT_HUES.items():
         out[name] = {m: [(L, gamut_map(L, C, hue), float(hue)) for L, C, _ in out["signal"][m]] for m in MODES}
     return out
 
 
-def palette(spec):
+def palette(spec, theme=None):
     """{scale: {mode: [#hex × 12]}}."""
-    return {n: {m: [oklch_hex(c) for c in steps] for m, steps in modes.items()} for n, modes in scales(spec).items()}
+    return {n: {m: [oklch_hex(c) for c in steps] for m, steps in modes.items()}
+            for n, modes in scales(spec, theme).items()}
 
 
 def ref(value, mode, pal, accent="signal"):
@@ -285,18 +316,18 @@ def colour_refs(spec):
     return out
 
 
-def resolve(spec, accent="signal"):
-    """{token path: {mode: #hex}} for every semantic colour, with `accent` as the accent."""
-    pal = palette(spec)
+def resolve(spec, accent="signal", theme=None):
+    """{token path: {mode: #hex}} for every semantic colour, with `accent` as the accent, in `theme`."""
+    pal = palette(spec, theme)
     refs = colour_refs(spec)
     out = {p: {m: ref(r[m], m, pal, accent) for m in MODES} for p, r in refs.items()}
     out["accent.on_solid"] = {m: (pal["neutral"][m][0] if accent == "graphite" else "#FFFFFF") for m in MODES}
     return out
 
 
-def increased(spec, base):
+def increased(spec, base, theme=None):
     """The prefers-contrast: more overrides, as {token path: {mode: #hex}}."""
-    pal, out = palette(spec), {}
+    pal, out = palette(spec, theme), {}
     for path, value in spec["semantic"].get("increased_contrast", {}).items():
         m = re.match(r"(\S+) mixed (\d+)% over (\S+)", str(value))
         if m:
@@ -319,9 +350,9 @@ def _decls(pairs):
     return "".join(f"{k}:{v};" for k, v in pairs)
 
 
-def mode_decls(spec, mode):
+def mode_decls(spec, mode, theme=None):
     """Every token whose value depends on the appearance: primitives, semantic colours, elevation."""
-    pal = palette(spec)
+    pal = palette(spec, theme)
     prim = [(f"--ds-{n}-{i + 1}", hx) for n, modes in pal.items() for i, hx in enumerate(modes[mode])]
     acc = [(f"--ds-accent-{i + 1}", f"var(--ds-signal-{i + 1})") for i in range(12)]
     sem = []
@@ -389,6 +420,29 @@ def accent_rules():
             f':root[data-accent="graphite"]{{{graphite}--ds-accent-on-solid:var(--ds-neutral-1);}}']
 
 
+MONO_UI = 'ui-monospace,"SF Mono",Menlo,monospace'
+
+
+def theme_rules(spec):
+    """Settings › Appearance › Theme over the default: <html data-theme="…">. A theme swaps the neutral scale (and the
+    increased-contrast tokens mixed from it) and may set the UI font. They come after the appearance rules, and pair
+    with data-appearance so a forced Light or Dark still gets the theme's own half."""
+    rules = []
+    for th, t in list(themes(spec).items())[1:]:
+        pal, sel = palette(spec, th), f':root[data-theme="{th}"]'
+        hc = increased(spec, resolve(spec, theme=th), th)
+        font = f"--ds-type-family-ui:{MONO_UI};" if t.get("font") == "mono" else ""
+        neu = {m: font + _decls((f"--ds-neutral-{i + 1}", hx) for i, hx in enumerate(pal["neutral"][m])) for m in MODES}
+        hcd = {m: _decls((css_name(p), v[m]) for p, v in hc.items()) for m in MODES}
+        rules += [f"{sel}{{{neu['dark']}}}", f"@media (prefers-color-scheme: light){{{sel}{{{neu['light']}}}}}",
+                  f"@media (prefers-contrast: more){{{sel}{{{hcd['dark']}}}}}",
+                  f"@media (prefers-contrast: more) and (prefers-color-scheme: light){{{sel}{{{hcd['light']}}}}}"]
+        for m in ("dark", "light"):
+            rules += [f'{sel}[data-appearance="{m}"]{{{neu[m]}}}',
+                      f'@media (prefers-contrast: more){{{sel}[data-appearance="{m}"]{{{hcd[m]}}}}}']
+    return rules
+
+
 def css_block(spec, page):
     """The whole `<style id="ds-tokens">` element for one page."""
     base = resolve(spec)
@@ -402,7 +456,7 @@ def css_block(spec, page):
              f"@media (prefers-color-scheme: light){{:root{{{_decls(mode_decls(spec, 'light'))}}}}}",
              f"@media (prefers-contrast: more){{:root{{{hc_decls('dark')}{ring_hc}}}}}",
              f"@media (prefers-contrast: more) and (prefers-color-scheme: light){{:root{{{hc_decls('light')}}}}}",
-             *appearance_rules(spec, hc_decls, ring_hc), *accent_rules()]
+             *appearance_rules(spec, hc_decls, ring_hc), *theme_rules(spec), *accent_rules()]
     body = "\n".join(r for r in rules if r)
     return f"{OPEN}/* {NOTE} */\n{body}\n{CLOSE}"
 
@@ -430,6 +484,29 @@ def _pair(p):
     return f"DSColor(light: 0x{p['light'][1:]}, dark: 0x{p['dark'][1:]})"
 
 
+def theme_structs(spec):
+    """DSPalette and DSContrast (every semantic colour, and the increased-contrast set) with one value per theme."""
+    base = resolve(spec)
+    hc = increased(spec, base)
+    lines = ["/// Every semantic colour (brand/DESIGN.md section 2) in one theme.", "struct DSPalette: Sendable {"]
+    lines += [f"    var {camel(p)}: DSColor" for p in base] + ["}", "",
+              "/// The tokens Increase Contrast replaces, in one theme.", "struct DSContrast: Sendable {"]
+    lines += [f"    var {camel(p)}: DSColor" for p in hc] + ["}", "",
+              "/// A theme (section 2.6): its id, the name Settings shows, its colours, and whether the UI is set in mono.",
+              "struct DSTheme: Sendable {", "    let id, name: String", "    let palette: DSPalette",
+              "    let contrast: DSContrast", "    let mono: Bool", "}", "", "extension DSPalette {",
+              "    static let themes: [DSTheme] = ["]
+    for th, t in themes(spec).items():
+        b = resolve(spec, theme=th)
+        h = increased(spec, b, th)
+        pal = ", ".join(f"{camel(p)}: {_pair(v)}" for p, v in b.items())
+        con = ", ".join(f"{camel(p)}: {_pair(v)}" for p, v in h.items())
+        lines += [f'        DSTheme(id: "{th}", name: "{t.get("name", th.title())}",',
+                  f"                palette: DSPalette({pal}),", f"                contrast: DSContrast({con}),",
+                  f"                mono: {'true' if t.get('font') == 'mono' else 'false'}),"]
+    return lines + ["    ]", "}", ""]
+
+
 def swift_source(spec):
     """app/Sources/Tokens.swift."""
     base, hc = resolve(spec), increased(spec, resolve(spec))
@@ -442,10 +519,13 @@ def swift_source(spec):
              "blue: CGFloat(v & 255) / 255, alpha: 1)", "    }", "}", "",
              "/// A type role: point size, line height, weight and tracking (CSS only; SF tracks itself).",
              "struct DSType: Sendable {", "    let size: CGFloat, line: CGFloat, weight: Int, track: CGFloat", "}", "",
-             "enum DS {", "    enum Palette {"]
-    lines += [f"        static let {camel(p)} = {_pair(v)}" for p, v in base.items()]
+             *theme_structs(spec), "enum DS {"]
+    lines += ["    /// The selected theme's colours (ThemeBridge sets them from Settings › Appearance › Theme and its custom colours)."]
+    lines += ["    nonisolated(unsafe) static var palette = DSPalette.themes[0].palette",
+              "    nonisolated(unsafe) static var contrast = DSPalette.themes[0].contrast", "    enum Palette {"]
+    lines += [f"        static var {camel(p)}: DSColor {{ DS.palette.{camel(p)} }}" for p in base]
     lines += ["    }", "    /// Applied when Increase Contrast is on.", "    enum IncreasedContrast {"]
-    lines += [f"        static let {camel(p)} = {_pair(v)}" for p, v in hc.items()]
+    lines += [f"        static var {camel(p)}: DSColor {{ DS.contrast.{camel(p)} }}" for p in hc]
     lines += ["    }"]
     for name in ("teal", "graphite"):
         acc = resolve(spec, name)
@@ -494,7 +574,7 @@ def check_gamut(spec):
 
 def check_hex_notes(text, spec):
     """The `# light sRGB: …` notes under each scale in the spec must match what the generator computes."""
-    errs, pal, scale = [], palette(spec), None
+    errs, pal, scale = [], palette(spec, False), None
     for line in front_matter(text).splitlines():
         m = re.match(r"  ([a-z_]+):", line)
         if m:
@@ -508,20 +588,25 @@ def check_hex_notes(text, spec):
 def check_scales(spec):
     """Step 11 ≥ APCA Lc 60 and step 12 ≥ Lc 90 on step 2, on every scale in both modes."""
     errs = []
-    for name, modes in palette(spec).items():
-        for mode, hx in modes.items():
-            for step, floor in ((11, 60), (12, 90)):
-                lc = abs(apca(hx[step - 1], hx[1]))
-                if lc < floor:
-                    errs.append(f"{name}.{mode}: step {step} on step 2 is APCA Lc {lc:.1f}, needs {floor}")
+    for th in themes(spec):
+        for name, modes in palette(spec, th).items():
+            for mode, hx in modes.items():
+                for step, floor in ((11, 60), (12, 90)):
+                    lc = abs(apca(hx[step - 1], hx[1]))
+                    if lc < floor:
+                        errs.append(f"[{th}] {name}.{mode}: step {step} on step 2 is APCA Lc {lc:.1f}, needs {floor}")
     return errs
 
 
 def check_pairs(spec):
     """Text tokens against the surfaces they sit on, at WCAG AA (4.5:1)."""
+    return [e for th in themes(spec) for e in _check_pairs(spec, th)]
+
+
+def _check_pairs(spec, theme):
     errs = []
     for accent in ("signal", *ACCENT_HUES, "graphite"):
-        c = resolve(spec, accent)
+        c = resolve(spec, accent, theme)
         pairs = [("accent.on_solid", "accent.solid"), ("accent.fg", "bg.surface"), ("accent.fg", "bg.canvas")]
         if accent == "signal":
             pairs += [(fg, bg) for fg in ("fg.default", "fg.muted") for bg in c if bg.startswith("bg.")]
@@ -533,7 +618,7 @@ def check_pairs(spec):
             for mode in MODES:
                 ratio = wcag(c[fg][mode], c[bg][mode])
                 if ratio < 4.5:
-                    errs.append(f"[{accent}] {fg} on {bg} ({mode}) is {ratio:.2f}:1, needs 4.5:1")
+                    errs.append(f"[{theme}/{accent}] {fg} on {bg} ({mode}) is {ratio:.2f}:1, needs 4.5:1")
     return errs
 
 

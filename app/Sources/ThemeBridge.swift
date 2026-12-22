@@ -104,6 +104,65 @@ var theme: Theme { isDark ? darkTheme : lightTheme }
 /// The accent's id ("signal", "teal", "graphite"); a stored pre-redesign swatch migrates once.
 var accentName = ud.string(forKey: "accentName").flatMap { n in accents.contains { $0.id == n } ? n : nil } ?? migratedAccent(ud.string(forKey: "accent"))
 var accentSet: AccentSet { accents.first { $0.id == accentName } ?? accents[0] }
+/// Settings › Appearance › Theme (brand/DESIGN.md §2.6): Forest (the default), Night shift or Phosphor.
+var themeName = ud.string(forKey: "themeName").flatMap { n in DSPalette.themes.contains { $0.id == n } ? n : nil } ?? DSPalette.themes[0].id
+var themeSet: DSTheme { DSPalette.themes.first { $0.id == themeName } ?? DSPalette.themes[0] }
+/// Settings › Appearance › Advanced: key colours over the theme, per appearance ("light"/"dark" → key → "RRGGBB").
+var customColors: [String: [String: String]] = cleanCustomColors(ud.dictionary(forKey: "themeColors"))
+/// The key colours the Advanced view offers, in its order: (key, label). Everything else in the theme follows them.
+let customColorKeys: [(id: String, name: String)] = [
+    ("canvas", "Background"), ("chrome", "Bars and sidebar"), ("surface", "Cards and panels"), ("fg", "Text"), ("muted", "Secondary text"),
+    ("accent", "Accent"), ("needs", "Needs you"), ("your_move", "Your move"), ("working", "Working"), ("crashed", "Crashed"),
+]
+/// Only known keys and six-digit hex survive, so a bad stored value can't reach a page.
+func cleanCustomColors(_ raw: [String: Any]?) -> [String: [String: String]] {
+    let keys = Set(customColorKeys.map(\.id))
+    var out: [String: [String: String]] = [:]
+    for mode in ["light", "dark"] {
+        guard let m = raw?[mode] as? [String: Any] else { continue }
+        let kept = m.compactMapValues { v -> String? in
+            guard let h = (v as? String)?.uppercased().replacingOccurrences(of: "#", with: ""), h.count == 6, UInt32(h, radix: 16) != nil else { return nil }
+            return h
+        }.filter { keys.contains($0.key) }
+        if !kept.isEmpty { out[mode] = kept }
+    }
+    return out
+}
+/// The page variables each key colour sets: the token itself, and for a status its tint and edge, mixed over the surface.
+private let customColorVars: [String: [String]] = [
+    "canvas": ["--ds-bg-canvas"], "chrome": ["--ds-bg-chrome"], "surface": ["--ds-bg-surface", "--ds-bg-raised"], "fg": ["--ds-fg-default"],
+    "muted": ["--ds-fg-muted"], "accent": ["--ds-accent-solid", "--ds-accent-hover", "--ds-accent-ring", "--ds-accent-fg"],
+    "needs": ["--ds-status-needs-solid"], "your_move": ["--ds-status-your-move-fg"], "working": ["--ds-status-working-fg"], "crashed": ["--ds-status-crashed-solid"],
+]
+private let statusTints: [String: String] = ["needs": "needs", "your_move": "your-move", "working": "working", "crashed": "crashed"]
+/// Every variable the custom colours can set, so a page drops the ones no longer chosen.
+let customColorVarNames: [String] = (customColorVars.values.flatMap { $0 } + statusTints.values.flatMap { ["--ds-status-\($0)-bg", "--ds-status-\($0)-border"] }).sorted()
+/// The custom colours as page variables for one appearance: name → CSS value (hex, or a color-mix of a hex over the surface).
+func customColorCSS(dark: Bool) -> [String: String] {
+    var out: [String: String] = [:]
+    for (k, h) in customColors[dark ? "dark" : "light"] ?? [:] {
+        for v in customColorVars[k] ?? [] { out[v] = "#" + h }
+        if let s = statusTints[k] {
+            out["--ds-status-\(s)-bg"] = "color-mix(in srgb, #\(h) 16%, var(--ds-bg-surface))"
+            out["--ds-status-\(s)-border"] = "color-mix(in srgb, #\(h) 45%, var(--ds-bg-surface))"
+        }
+    }
+    return out
+}
+/// Puts the chosen theme and its custom colours into DS.Palette for the native views. Call after changing either.
+func applyTheme() {
+    var p = themeSet.palette
+    func set(_ path: WritableKeyPath<DSPalette, DSColor>, _ key: String) {
+        let l = customColors["light"]?[key].flatMap { UInt32($0, radix: 16) }, d = customColors["dark"]?[key].flatMap { UInt32($0, radix: 16) }
+        guard l != nil || d != nil else { return }
+        p[keyPath: path] = DSColor(light: l ?? p[keyPath: path].light, dark: d ?? p[keyPath: path].dark)
+    }
+    for (path, key) in [(\DSPalette.bgCanvas, "canvas"), (\.bgChrome, "chrome"), (\.bgSurface, "surface"), (\.bgRaised, "surface"), (\.fgDefault, "fg"),
+                        (\.fgMuted, "muted"), (\.statusNeedsSolid, "needs"), (\.statusYourMoveFg, "your_move"), (\.statusWorkingFg, "working"),
+                        (\.statusCrashedSolid, "crashed")] { set(path, key) }
+    DS.palette = p
+    DS.contrast = themeSet.contrast
+}
 var chatFont = ud.string(forKey: "chatFont") ?? "System"
 var codeFont = ud.string(forKey: "codeFont") ?? "SF Mono"
 /// Settings › Text size's range: the slider's, and the widest the window bar's floors are sized for (Floors.width).
@@ -111,7 +170,10 @@ let textSizes: ClosedRange<Double> = 11...17
 var fontSize = min(textSizes.upperBound, max(textSizes.lowerBound, ud.object(forKey: "fontSize") as? Double ?? 13))
 
 // The app's native colours: the semantic tokens (§2) in the current appearance.
-var accent: Color { Color(accentSet.solid, dark: isDark) }
+var accent: Color {
+    if let h = customColors[isDark ? "dark" : "light"]?["accent"], let v = UInt32(h, radix: 16) { return Color(DSColor(light: v, dark: v), dark: isDark) }
+    return Color(accentSet.solid, dark: isDark)
+}
 var bg: Color { Color(DS.Palette.bgCanvas, dark: isDark) }
 var fg: Color { Color(DS.Palette.fgDefault, dark: isDark) }
 var card: Color { Color(DS.Palette.bgSurface, dark: isDark) }
@@ -214,7 +276,10 @@ extension DSType {
     var fontWeight: Font.Weight { weight >= 700 ? .bold : weight >= 600 ? .semibold : weight >= 500 ? .medium : .regular }
 }
 /// A type role (brand/DESIGN.md §3) as a font at Settings › Text size; `mono` sets it in the code font, `face` in the chat font.
-func ds(_ t: DSType, mono: Bool = false, face: String = "System") -> Font { sys(size: t.size, weight: t.fontWeight, design: mono ? .monospaced : .default, face: face) }
+/// A type role's font. Phosphor (§2.6) sets the system-font UI in mono; a named face is left alone.
+func ds(_ t: DSType, mono: Bool = false, face: String = "System") -> Font {
+    sys(size: t.size, weight: t.fontWeight, design: mono || (face == "System" && themeSet.mono) ? .monospaced : .default, face: face)
+}
 extension Color {
     /// A colour token in the given appearance.
     init(_ c: DSColor, dark: Bool) { self.init(nsColor: c.ns(dark: dark)) }
@@ -227,3 +292,14 @@ func dsDynamic(_ c: DSColor) -> NSColor {
 func dsHex(_ c: DSColor, dark: Bool) -> String { String(format: "%06X", dark ? c.dark : c.light) }
 /// The chosen chat font: for the conversation's own text (messages, the composer, questions), not the chrome around it.
 func chatFace(size: CGFloat, weight: Font.Weight = .regular) -> Font { sys(size: size, weight: weight, face: chatFont) }
+
+/// WCAG 2 contrast ratio of two opaque colours (1…21).
+func contrastRatio(_ a: NSColor, _ b: NSColor) -> Double {
+    func lum(_ c: NSColor) -> Double {
+        let c = c.usingColorSpace(.sRGB) ?? c
+        func ch(_ v: CGFloat) -> Double { let v = Double(v); return v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4) }
+        return 0.2126 * ch(c.redComponent) + 0.7152 * ch(c.greenComponent) + 0.0722 * ch(c.blueComponent)
+    }
+    let (x, y) = (lum(a), lum(b))
+    return (max(x, y) + 0.05) / (min(x, y) + 0.05)
+}

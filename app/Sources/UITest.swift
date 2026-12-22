@@ -640,7 +640,7 @@ final class UITestServer {
                 if let bars = app.greenlight.autonomy?.writtenBar { barList = bars.map { ["id": $0.id, "min": $0.min] as [String: Any] } }
                 done(["ok": true, "width": Int(w), "controls": xs.count, "fields": vs.filter { $0 is NSTextField }.count,
                       "tab": app.greenlight.settingsTab, "launch": app.greenlight.termOpens, "appearance": appearanceMode,
-                      "accent": accentName, "size": Int(fontSize),
+                      "accent": accentName, "theme": themeName, "custom": customColors, "size": Int(fontSize),
                       "paneKeys": panes.first.map { UITestServer.keyViews($0.contentView).count } ?? 0,
                       "formKeys": panes.dropFirst().last.map { UITestServer.keyViews($0.contentView).count } ?? 0,
                       "formHeight": Int(panes.dropFirst().last?.documentView?.frame.height ?? 0),
@@ -898,12 +898,14 @@ final class UITestServer {
                       v.isFinite else { return done(["ok": false, "error": "textSize needs --to 11…17"]) }
                 app.greenlight.restyle { fontSize = min(textSizes.upperBound, max(textSizes.lowerBound, v.rounded())) }
                 done(["ok": true, "size": fontSize])
-            case "restyle":  // [--accent <id>] [--codeFont <name>]: Settings › Accent's swatch and Code font's pick, as their own setters (Core.restyle)
+            case "restyle":  // [--accent <id>] [--theme <id>] [--colors <json>] [--codeFont <name>]: Settings › Appearance's setters (Core.restyle)
                 app.greenlight.restyle {
                     if let a = req["accent"] as? String, accents.contains(where: { $0.id == a }) { accentName = a }
+                    if let t = req["theme"] as? String, DSPalette.themes.contains(where: { $0.id == t }) { themeName = t }
+                    if let j = req["colors"] as? String, let d = try? JSONSerialization.jsonObject(with: Data(j.utf8)) as? [String: Any] { customColors = cleanCustomColors(d) }
                     if let f = req["codeFont"] as? String, !f.isEmpty { codeFont = f }
                 }
-                done(["ok": true, "accent": accentSet.id, "codeFont": codeFont])
+                done(["ok": true, "accent": accentSet.id, "theme": themeName, "custom": customColors, "codeFont": codeFont])
             case "openWorkspace":
                 guard let path = req["path"] as? String else { return done(["ok": false, "error": "missing path"]) }
                 app.toWorkspace(path)

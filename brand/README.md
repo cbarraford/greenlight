@@ -4,7 +4,7 @@ What Greenlight looks and sounds like, in brief. The source of truth is [`DESIGN
 
 ## Character
 
-**Quiet precision.** Calm, exact, fast. The greys carry the interface, and colour appears only where something asks for you. The references are Linear, Raycast and Things. See DESIGN.md §1.
+**Quiet precision.** Calm, exact, fast. Tinted neutrals carry the interface, and strong colour appears only where something asks for you. The references are Linear, Raycast and Things. See DESIGN.md §1.
 
 ## Name and places
 
@@ -35,7 +35,7 @@ The rules are in DESIGN.md §8.
 
 ## Colour
 
-Colour comes from generated OKLCH scales (DESIGN.md §2). Each scale has 12 steps, and each step has one job. A theme comes from four inputs: neutral hue, neutral chroma, accent and contrast.
+Colour comes from generated OKLCH scales (DESIGN.md §2). Each scale has 12 steps, and each step has one job. A theme comes from four inputs: theme (Forest, Night shift or Phosphor; DESIGN.md §2.6), accent and contrast. Advanced colours can replace ten key colours per appearance.
 
 - **Signal green**, the brand accent: `#00823A` light, `#05893E` dark. It marks the one primary action per view, links, focus and selection, and covers under 3% of any screen.
 - **Accents:** Signal (the default), Teal or Graphite. A guard keeps any accent away from the status hues and from violet.

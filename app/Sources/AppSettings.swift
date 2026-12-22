@@ -205,6 +205,9 @@ final class AppSettings: ObservableObject {
         ud.set(darkTheme.name, forKey: "darkTheme")
         ud.set(lightTheme.name, forKey: "lightTheme")
         ud.set(accentName, forKey: "accentName")
+        ud.set(themeName, forKey: "themeName")
+        if customColors.isEmpty { ud.removeObject(forKey: "themeColors") } else { ud.set(customColors, forKey: "themeColors") }
+        applyTheme()
         ud.set(chatFont, forKey: "chatFont")
         ud.set(codeFont, forKey: "codeFont")
         ud.set(fontSize, forKey: "fontSize")

@@ -709,6 +709,8 @@ struct TerminalJS {
     func pickProjects(_ open: Bool) { web.callJS("window.pickProjects", [open]) }
     func closeAll(done: @escaping (Any?, Error?) -> Void) { web.callJS("window.term && term.closeAll", [], done: done) }
     func accent(_ id: String) { web.callJS("window.term && term.accent", [id]) }
+    /// Settings › Appearance › Theme and its Advanced colours (variable → CSS value) for the current appearance.
+    func theme(_ id: String, _ vars: [String: String]) { web.callJS("window.term && term.theme", [id, vars]) }
     func font(_ font: Any) { web.callJS("window.term && term.font", [font]) }
     func openWorkspace(path: String, resume: [String: String], collapsed: Bool, done: @escaping (Any?, Error?) -> Void) {
         web.callJS("window.term && ((p, r, c) => (term.opens('basement', c), term.ws(p, r), 1))", [path, resume, collapsed], done: done)

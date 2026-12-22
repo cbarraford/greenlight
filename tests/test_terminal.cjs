@@ -2257,6 +2257,22 @@ test("Settings' accent and code font reach an open Basement: chrome accent, ever
   assert.match(await page.evaluate(() => FONT), /^JetBrains Mono$/, "a name that would break the stack is refused");
 });
 
+test("Settings' theme and Advanced colours reach an open Basement: data-theme, then only token names with a hex or a hex mix", async page => {
+  const root = () => page.evaluate(() => ({t: document.documentElement.dataset.theme, s: document.documentElement.getAttribute("style") || ""}));
+  await page.evaluate(() => term.theme("night", {"--ds-bg-canvas": "#102030", "--ds-status-needs-bg": "color-mix(in srgb, #FF9F2E 16%, var(--ds-bg-surface))",
+    "--ds-fg-default": "red; background:url(x)", "--mc-bg": "#000000", "--ds-fg-muted": "#12345"}));
+  let r = await root();
+  assert.equal(r.t, "night");
+  assert.match(r.s, /--ds-bg-canvas: #102030/); assert.match(r.s, /--ds-status-needs-bg: color-mix/);
+  assert.doesNotMatch(r.s, /--ds-fg-default|--mc-bg|--ds-fg-muted|url/, "a value or name outside the two shapes is refused");
+  assert.ok(["#F6F9FF", "#151E30"].includes(await page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue("--ds-neutral-2").trim().toUpperCase())), "the theme's own neutrals");
+  await page.evaluate(() => term.theme("phosphor", {}));
+  r = await root();
+  assert.equal(r.t, "phosphor"); assert.doesNotMatch(r.s, /--ds-bg-canvas/, "a colour no longer chosen is dropped");
+  await page.evaluate(() => term.theme("x'];alert(1)//", {}));
+  assert.equal((await root()).t, "phosphor", "not a theme id");
+});
+
 test("a ping's notification names its pane; term.showPane brings that pane back (only if it's still that workspace's)", async page => {
   await page.click("#tree .ws:has-text('fix-login')"); await page.waitForFunction(() => cur?.ws === "/w/fix-login");
   const pid = await page.evaluate(() => cur.focus.id);

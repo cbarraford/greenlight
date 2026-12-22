@@ -16,71 +16,167 @@ struct DSType: Sendable {
     let size: CGFloat, line: CGFloat, weight: Int, track: CGFloat
 }
 
+/// Every semantic colour (brand/DESIGN.md section 2) in one theme.
+struct DSPalette: Sendable {
+    var bgCanvas: DSColor
+    var bgChrome: DSColor
+    var bgSurface: DSColor
+    var bgRaised: DSColor
+    var bgSunken: DSColor
+    var elementRest: DSColor
+    var elementHover: DSColor
+    var elementActive: DSColor
+    var borderSubtle: DSColor
+    var borderDefault: DSColor
+    var borderHover: DSColor
+    var fgDefault: DSColor
+    var fgMuted: DSColor
+    var fgFaint: DSColor
+    var fgOnSolid: DSColor
+    var accentSolid: DSColor
+    var accentHover: DSColor
+    var accentFg: DSColor
+    var accentSubtle: DSColor
+    var accentRing: DSColor
+    var statusNeedsBg: DSColor
+    var statusNeedsBorder: DSColor
+    var statusNeedsSolid: DSColor
+    var statusNeedsFg: DSColor
+    var statusNeedsOnSolid: DSColor
+    var statusYourMoveBg: DSColor
+    var statusYourMoveBorder: DSColor
+    var statusYourMoveSolid: DSColor
+    var statusYourMoveFg: DSColor
+    var statusYourMoveOnSolid: DSColor
+    var statusWorkingBg: DSColor
+    var statusWorkingBorder: DSColor
+    var statusWorkingSolid: DSColor
+    var statusWorkingFg: DSColor
+    var statusWorkingOnSolid: DSColor
+    var statusCrashedBg: DSColor
+    var statusCrashedBorder: DSColor
+    var statusCrashedSolid: DSColor
+    var statusCrashedFg: DSColor
+    var statusCrashedOnSolid: DSColor
+    var statusQueuedBg: DSColor
+    var statusQueuedBorder: DSColor
+    var statusQueuedSolid: DSColor
+    var statusQueuedFg: DSColor
+    var statusWaitingBg: DSColor
+    var statusWaitingBorder: DSColor
+    var statusWaitingSolid: DSColor
+    var statusWaitingFg: DSColor
+    var statusDoneBg: DSColor
+    var statusDoneBorder: DSColor
+    var statusDoneSolid: DSColor
+    var statusDoneFg: DSColor
+    var diffAddBg: DSColor
+    var diffAddFg: DSColor
+    var diffRemoveBg: DSColor
+    var diffRemoveFg: DSColor
+    var accentOnSolid: DSColor
+}
+
+/// The tokens Increase Contrast replaces, in one theme.
+struct DSContrast: Sendable {
+    var fgMuted: DSColor
+    var borderSubtle: DSColor
+    var borderDefault: DSColor
+}
+
+/// A theme (section 2.6): its id, the name Settings shows, its colours, and whether the UI is set in mono.
+struct DSTheme: Sendable {
+    let id, name: String
+    let palette: DSPalette
+    let contrast: DSContrast
+    let mono: Bool
+}
+
+extension DSPalette {
+    static let themes: [DSTheme] = [
+        DSTheme(id: "forest", name: "Forest",
+                palette: DSPalette(bgCanvas: DSColor(light: 0xF5FBF6, dark: 0x121B14), bgChrome: DSColor(light: 0xF5FBF6, dark: 0x121B14), bgSurface: DSColor(light: 0xFFFFFF, dark: 0x1C251E), bgRaised: DSColor(light: 0xFFFFFF, dark: 0x242D26), bgSunken: DSColor(light: 0xEFF4F0, dark: 0x121B14), elementRest: DSColor(light: 0xEFF4F0, dark: 0x242D26), elementHover: DSColor(light: 0xE7ECE8, dark: 0x2B342D), elementActive: DSColor(light: 0xDFE4E0, dark: 0x333C35), borderSubtle: DSColor(light: 0xD7DCD8, dark: 0x3C453E), borderDefault: DSColor(light: 0xCBD0CC, dark: 0x47514A), borderHover: DSColor(light: 0xB7BCB8, dark: 0x5D6860), fgDefault: DSColor(light: 0x18211A, dark: 0xE6F2E9), fgMuted: DSColor(light: 0x5C665E, dark: 0xB6C1B8), fgFaint: DSColor(light: 0x848F87, dark: 0x737E75), fgOnSolid: DSColor(light: 0xFFFFFF, dark: 0xFFFFFF), accentSolid: DSColor(light: 0x00823A, dark: 0x05893E), accentHover: DSColor(light: 0x007433, dark: 0x289A4E), accentFg: DSColor(light: 0x177739, dark: 0x8BD19A), accentSubtle: DSColor(light: 0xE2FAE6, dark: 0x1F3724), accentRing: DSColor(light: 0x00823A, dark: 0x05893E), statusNeedsBg: DSColor(light: 0xFEEFE3, dark: 0x432A13), statusNeedsBorder: DSColor(light: 0xFFD0A9, dark: 0x673E14), statusNeedsSolid: DSColor(light: 0xFC9417, dark: 0xFF9D36), statusNeedsFg: DSColor(light: 0x905203, dark: 0xF5AC6A), statusNeedsOnSolid: DSColor(light: 0x18211A, dark: 0x18211A), statusYourMoveBg: DSColor(light: 0xFBF3D4, dark: 0x38300F), statusYourMoveBorder: DSColor(light: 0xEDDA94, dark: 0x554815), statusYourMoveSolid: DSColor(light: 0xFAD53B, dark: 0xFAD53B), statusYourMoveFg: DSColor(light: 0x766202, dark: 0xD5BD62), statusYourMoveOnSolid: DSColor(light: 0x18211A, dark: 0x18211A), statusWorkingBg: DSColor(light: 0xEAF4FF, dark: 0x1B324B), statusWorkingBorder: DSColor(light: 0xC1DEFF, dark: 0x154A7F), statusWorkingSolid: DSColor(light: 0x0172CD, dark: 0x0275D2), statusWorkingFg: DSColor(light: 0x0164B4, dark: 0x8CC2FE), statusWorkingOnSolid: DSColor(light: 0xFFFFFF, dark: 0xFFFFFF), statusCrashedBg: DSColor(light: 0xFFEEEC, dark: 0x4A2321), statusCrashedBorder: DSColor(light: 0xFFCCC7, dark: 0x7C2927), statusCrashedSolid: DSColor(light: 0xD42F34, dark: 0xD42F34), statusCrashedFg: DSColor(light: 0xB02A2D, dark: 0xFFA098), statusCrashedOnSolid: DSColor(light: 0xFFFFFF, dark: 0xFFFFFF), statusQueuedBg: DSColor(light: 0xEFF4F0, dark: 0x242D26), statusQueuedBorder: DSColor(light: 0xD7DCD8, dark: 0x3C453E), statusQueuedSolid: DSColor(light: 0x848F87, dark: 0x737E75), statusQueuedFg: DSColor(light: 0x5C665E, dark: 0xB6C1B8), statusWaitingBg: DSColor(light: 0xEFF4F0, dark: 0x242D26), statusWaitingBorder: DSColor(light: 0xD7DCD8, dark: 0x3C453E), statusWaitingSolid: DSColor(light: 0x848F87, dark: 0x737E75), statusWaitingFg: DSColor(light: 0x5C665E, dark: 0xB6C1B8), statusDoneBg: DSColor(light: 0xEFF4F0, dark: 0x242D26), statusDoneBorder: DSColor(light: 0xD7DCD8, dark: 0x3C453E), statusDoneSolid: DSColor(light: 0x848F87, dark: 0x737E75), statusDoneFg: DSColor(light: 0x5C665E, dark: 0xB6C1B8), diffAddBg: DSColor(light: 0xE2FAE6, dark: 0x1F3724), diffAddFg: DSColor(light: 0x177739, dark: 0x8BD19A), diffRemoveBg: DSColor(light: 0xFFEEEC, dark: 0x4A2321), diffRemoveFg: DSColor(light: 0xB02A2D, dark: 0xFFA098), accentOnSolid: DSColor(light: 0xFFFFFF, dark: 0xFFFFFF)),
+                contrast: DSContrast(fgMuted: DSColor(light: 0x3B433D, dark: 0xBDC9C0), borderSubtle: DSColor(light: 0xB7BCB8, dark: 0x5D6860), borderDefault: DSColor(light: 0x848F87, dark: 0x737E75)),
+                mono: false),
+        DSTheme(id: "night", name: "Night shift",
+                palette: DSPalette(bgCanvas: DSColor(light: 0xF6F9FF, dark: 0x0C1525), bgChrome: DSColor(light: 0xF6F9FF, dark: 0x0C1525), bgSurface: DSColor(light: 0xFFFFFF, dark: 0x151E30), bgRaised: DSColor(light: 0xFFFFFF, dark: 0x1D2638), bgSunken: DSColor(light: 0xEDF3FE, dark: 0x0C1525), elementRest: DSColor(light: 0xEDF3FE, dark: 0x1D2638), elementHover: DSColor(light: 0xE5EBF6, dark: 0x242E40), elementActive: DSColor(light: 0xDDE3EE, dark: 0x2B3648), borderSubtle: DSColor(light: 0xD5DBE5, dark: 0x343F52), borderDefault: DSColor(light: 0xC9CFD9, dark: 0x404B5E), borderHover: DSColor(light: 0xB5BBC5, dark: 0x556175), fgDefault: DSColor(light: 0x151E2F, dark: 0xE6EFFF), fgMuted: DSColor(light: 0x586478, dark: 0xB1BED6), fgFaint: DSColor(light: 0x808DA3, dark: 0x6F7B90), fgOnSolid: DSColor(light: 0xFFFFFF, dark: 0xFFFFFF), accentSolid: DSColor(light: 0x00823A, dark: 0x05893E), accentHover: DSColor(light: 0x007433, dark: 0x289A4E), accentFg: DSColor(light: 0x177739, dark: 0x8BD19A), accentSubtle: DSColor(light: 0xE2FAE6, dark: 0x1F3724), accentRing: DSColor(light: 0x00823A, dark: 0x05893E), statusNeedsBg: DSColor(light: 0xFEEFE3, dark: 0x432A13), statusNeedsBorder: DSColor(light: 0xFFD0A9, dark: 0x673E14), statusNeedsSolid: DSColor(light: 0xFC9417, dark: 0xFF9D36), statusNeedsFg: DSColor(light: 0x905203, dark: 0xF5AC6A), statusNeedsOnSolid: DSColor(light: 0x151E2F, dark: 0x151E2F), statusYourMoveBg: DSColor(light: 0xFBF3D4, dark: 0x38300F), statusYourMoveBorder: DSColor(light: 0xEDDA94, dark: 0x554815), statusYourMoveSolid: DSColor(light: 0xFAD53B, dark: 0xFAD53B), statusYourMoveFg: DSColor(light: 0x766202, dark: 0xD5BD62), statusYourMoveOnSolid: DSColor(light: 0x151E2F, dark: 0x151E2F), statusWorkingBg: DSColor(light: 0xEAF4FF, dark: 0x1B324B), statusWorkingBorder: DSColor(light: 0xC1DEFF, dark: 0x154A7F), statusWorkingSolid: DSColor(light: 0x0172CD, dark: 0x0275D2), statusWorkingFg: DSColor(light: 0x0164B4, dark: 0x8CC2FE), statusWorkingOnSolid: DSColor(light: 0xFFFFFF, dark: 0xFFFFFF), statusCrashedBg: DSColor(light: 0xFFEEEC, dark: 0x4A2321), statusCrashedBorder: DSColor(light: 0xFFCCC7, dark: 0x7C2927), statusCrashedSolid: DSColor(light: 0xD42F34, dark: 0xD42F34), statusCrashedFg: DSColor(light: 0xB02A2D, dark: 0xFFA098), statusCrashedOnSolid: DSColor(light: 0xFFFFFF, dark: 0xFFFFFF), statusQueuedBg: DSColor(light: 0xEDF3FE, dark: 0x1D2638), statusQueuedBorder: DSColor(light: 0xD5DBE5, dark: 0x343F52), statusQueuedSolid: DSColor(light: 0x808DA3, dark: 0x6F7B90), statusQueuedFg: DSColor(light: 0x586478, dark: 0xB1BED6), statusWaitingBg: DSColor(light: 0xEDF3FE, dark: 0x1D2638), statusWaitingBorder: DSColor(light: 0xD5DBE5, dark: 0x343F52), statusWaitingSolid: DSColor(light: 0x808DA3, dark: 0x6F7B90), statusWaitingFg: DSColor(light: 0x586478, dark: 0xB1BED6), statusDoneBg: DSColor(light: 0xEDF3FE, dark: 0x1D2638), statusDoneBorder: DSColor(light: 0xD5DBE5, dark: 0x343F52), statusDoneSolid: DSColor(light: 0x808DA3, dark: 0x6F7B90), statusDoneFg: DSColor(light: 0x586478, dark: 0xB1BED6), diffAddBg: DSColor(light: 0xE2FAE6, dark: 0x1F3724), diffAddFg: DSColor(light: 0x177739, dark: 0x8BD19A), diffRemoveBg: DSColor(light: 0xFFEEEC, dark: 0x4A2321), diffRemoveFg: DSColor(light: 0xB02A2D, dark: 0xFFA098), accentOnSolid: DSColor(light: 0xFFFFFF, dark: 0xFFFFFF)),
+                contrast: DSContrast(fgMuted: DSColor(light: 0x384150, dark: 0xBCC5D6), borderSubtle: DSColor(light: 0xB5BBC5, dark: 0x556175), borderDefault: DSColor(light: 0x808DA3, dark: 0x6F7B90)),
+                mono: false),
+        DSTheme(id: "phosphor", name: "Phosphor",
+                palette: DSPalette(bgCanvas: DSColor(light: 0xF4FBF5, dark: 0x061007), bgChrome: DSColor(light: 0xF4FBF5, dark: 0x061007), bgSurface: DSColor(light: 0xFFFFFF, dark: 0x0E1A10), bgRaised: DSColor(light: 0xFFFFFF, dark: 0x162217), bgSunken: DSColor(light: 0xEDF5EE, dark: 0x061007), elementRest: DSColor(light: 0xEDF5EE, dark: 0x162217), elementHover: DSColor(light: 0xE6EDE6, dark: 0x1D291E), elementActive: DSColor(light: 0xDEE5DE, dark: 0x243025), borderSubtle: DSColor(light: 0xD5DDD6, dark: 0x2C392E), borderDefault: DSColor(light: 0xC9D1CA, dark: 0x384539), borderHover: DSColor(light: 0xB6BDB6, dark: 0x4D5B4F), fgDefault: DSColor(light: 0x162217, dark: 0xE3F4E5), fgMuted: DSColor(light: 0x5A685B, dark: 0xB3C3B4), fgFaint: DSColor(light: 0x829183, dark: 0x707F72), fgOnSolid: DSColor(light: 0xFFFFFF, dark: 0xFFFFFF), accentSolid: DSColor(light: 0x00823A, dark: 0x05893E), accentHover: DSColor(light: 0x007433, dark: 0x289A4E), accentFg: DSColor(light: 0x177739, dark: 0x8BD19A), accentSubtle: DSColor(light: 0xE2FAE6, dark: 0x1F3724), accentRing: DSColor(light: 0x00823A, dark: 0x05893E), statusNeedsBg: DSColor(light: 0xFEEFE3, dark: 0x432A13), statusNeedsBorder: DSColor(light: 0xFFD0A9, dark: 0x673E14), statusNeedsSolid: DSColor(light: 0xFC9417, dark: 0xFF9D36), statusNeedsFg: DSColor(light: 0x905203, dark: 0xF5AC6A), statusNeedsOnSolid: DSColor(light: 0x162217, dark: 0x162217), statusYourMoveBg: DSColor(light: 0xFBF3D4, dark: 0x38300F), statusYourMoveBorder: DSColor(light: 0xEDDA94, dark: 0x554815), statusYourMoveSolid: DSColor(light: 0xFAD53B, dark: 0xFAD53B), statusYourMoveFg: DSColor(light: 0x766202, dark: 0xD5BD62), statusYourMoveOnSolid: DSColor(light: 0x162217, dark: 0x162217), statusWorkingBg: DSColor(light: 0xEAF4FF, dark: 0x1B324B), statusWorkingBorder: DSColor(light: 0xC1DEFF, dark: 0x154A7F), statusWorkingSolid: DSColor(light: 0x0172CD, dark: 0x0275D2), statusWorkingFg: DSColor(light: 0x0164B4, dark: 0x8CC2FE), statusWorkingOnSolid: DSColor(light: 0xFFFFFF, dark: 0xFFFFFF), statusCrashedBg: DSColor(light: 0xFFEEEC, dark: 0x4A2321), statusCrashedBorder: DSColor(light: 0xFFCCC7, dark: 0x7C2927), statusCrashedSolid: DSColor(light: 0xD42F34, dark: 0xD42F34), statusCrashedFg: DSColor(light: 0xB02A2D, dark: 0xFFA098), statusCrashedOnSolid: DSColor(light: 0xFFFFFF, dark: 0xFFFFFF), statusQueuedBg: DSColor(light: 0xEDF5EE, dark: 0x162217), statusQueuedBorder: DSColor(light: 0xD5DDD6, dark: 0x2C392E), statusQueuedSolid: DSColor(light: 0x829183, dark: 0x707F72), statusQueuedFg: DSColor(light: 0x5A685B, dark: 0xB3C3B4), statusWaitingBg: DSColor(light: 0xEDF5EE, dark: 0x162217), statusWaitingBorder: DSColor(light: 0xD5DDD6, dark: 0x2C392E), statusWaitingSolid: DSColor(light: 0x829183, dark: 0x707F72), statusWaitingFg: DSColor(light: 0x5A685B, dark: 0xB3C3B4), statusDoneBg: DSColor(light: 0xEDF5EE, dark: 0x162217), statusDoneBorder: DSColor(light: 0xD5DDD6, dark: 0x2C392E), statusDoneSolid: DSColor(light: 0x829183, dark: 0x707F72), statusDoneFg: DSColor(light: 0x5A685B, dark: 0xB3C3B4), diffAddBg: DSColor(light: 0xE2FAE6, dark: 0x1F3724), diffAddFg: DSColor(light: 0x177739, dark: 0x8BD19A), diffRemoveBg: DSColor(light: 0xFFEEEC, dark: 0x4A2321), diffRemoveFg: DSColor(light: 0xB02A2D, dark: 0xFFA098), accentOnSolid: DSColor(light: 0xFFFFFF, dark: 0xFFFFFF)),
+                contrast: DSContrast(fgMuted: DSColor(light: 0x39443A, dark: 0xB8C8BA), borderSubtle: DSColor(light: 0xB6BDB6, dark: 0x4D5B4F), borderDefault: DSColor(light: 0x829183, dark: 0x707F72)),
+                mono: true),
+    ]
+}
+
 enum DS {
+    /// The selected theme's colours (ThemeBridge sets them from Settings › Appearance › Theme and its custom colours).
+    nonisolated(unsafe) static var palette = DSPalette.themes[0].palette
+    nonisolated(unsafe) static var contrast = DSPalette.themes[0].contrast
     enum Palette {
-        static let bgCanvas = DSColor(light: 0xF9F9F9, dark: 0x1E1E1E)
-        static let bgChrome = DSColor(light: 0xF9F9F9, dark: 0x1E1E1E)
-        static let bgSurface = DSColor(light: 0xFFFFFF, dark: 0x282828)
-        static let bgRaised = DSColor(light: 0xFFFFFF, dark: 0x303030)
-        static let bgSunken = DSColor(light: 0xF2F2F2, dark: 0x1E1E1E)
-        static let elementRest = DSColor(light: 0xF2F2F2, dark: 0x303030)
-        static let elementHover = DSColor(light: 0xEAEAEA, dark: 0x383838)
-        static let elementActive = DSColor(light: 0xE2E2E2, dark: 0x404040)
-        static let borderSubtle = DSColor(light: 0xDADADA, dark: 0x494949)
-        static let borderDefault = DSColor(light: 0xCECECE, dark: 0x555555)
-        static let borderHover = DSColor(light: 0xBABABA, dark: 0x6C6C6C)
-        static let fgDefault = DSColor(light: 0x1E1E1E, dark: 0xEEEEEE)
-        static let fgMuted = DSColor(light: 0x636363, dark: 0xBEBEBE)
-        static let fgFaint = DSColor(light: 0x8C8C8C, dark: 0x7A7A7A)
-        static let fgOnSolid = DSColor(light: 0xFFFFFF, dark: 0xFFFFFF)
-        static let accentSolid = DSColor(light: 0x00823A, dark: 0x05893E)
-        static let accentHover = DSColor(light: 0x007433, dark: 0x289A4E)
-        static let accentFg = DSColor(light: 0x177739, dark: 0x8BD19A)
-        static let accentSubtle = DSColor(light: 0xE2FAE6, dark: 0x1F3724)
-        static let accentRing = DSColor(light: 0x00823A, dark: 0x05893E)
-        static let statusNeedsBg = DSColor(light: 0xFEEFE3, dark: 0x432A13)
-        static let statusNeedsBorder = DSColor(light: 0xFFD0A9, dark: 0x673E14)
-        static let statusNeedsSolid = DSColor(light: 0xFC9417, dark: 0xFF9D36)
-        static let statusNeedsFg = DSColor(light: 0x905203, dark: 0xF5AC6A)
-        static let statusNeedsOnSolid = DSColor(light: 0x1E1E1E, dark: 0x1E1E1E)
-        static let statusYourMoveBg = DSColor(light: 0xFBF3D4, dark: 0x38300F)
-        static let statusYourMoveBorder = DSColor(light: 0xEDDA94, dark: 0x554815)
-        static let statusYourMoveSolid = DSColor(light: 0xFAD53B, dark: 0xFAD53B)
-        static let statusYourMoveFg = DSColor(light: 0x766202, dark: 0xD5BD62)
-        static let statusYourMoveOnSolid = DSColor(light: 0x1E1E1E, dark: 0x1E1E1E)
-        static let statusWorkingBg = DSColor(light: 0xEAF4FF, dark: 0x1B324B)
-        static let statusWorkingBorder = DSColor(light: 0xC1DEFF, dark: 0x154A7F)
-        static let statusWorkingSolid = DSColor(light: 0x0172CD, dark: 0x0275D2)
-        static let statusWorkingFg = DSColor(light: 0x0164B4, dark: 0x8CC2FE)
-        static let statusWorkingOnSolid = DSColor(light: 0xFFFFFF, dark: 0xFFFFFF)
-        static let statusCrashedBg = DSColor(light: 0xFFEEEC, dark: 0x4A2321)
-        static let statusCrashedBorder = DSColor(light: 0xFFCCC7, dark: 0x7C2927)
-        static let statusCrashedSolid = DSColor(light: 0xD42F34, dark: 0xD42F34)
-        static let statusCrashedFg = DSColor(light: 0xB02A2D, dark: 0xFFA098)
-        static let statusCrashedOnSolid = DSColor(light: 0xFFFFFF, dark: 0xFFFFFF)
-        static let statusQueuedBg = DSColor(light: 0xF2F2F2, dark: 0x303030)
-        static let statusQueuedBorder = DSColor(light: 0xDADADA, dark: 0x494949)
-        static let statusQueuedSolid = DSColor(light: 0x8C8C8C, dark: 0x7A7A7A)
-        static let statusQueuedFg = DSColor(light: 0x636363, dark: 0xBEBEBE)
-        static let statusWaitingBg = DSColor(light: 0xF2F2F2, dark: 0x303030)
-        static let statusWaitingBorder = DSColor(light: 0xDADADA, dark: 0x494949)
-        static let statusWaitingSolid = DSColor(light: 0x8C8C8C, dark: 0x7A7A7A)
-        static let statusWaitingFg = DSColor(light: 0x636363, dark: 0xBEBEBE)
-        static let statusDoneBg = DSColor(light: 0xF2F2F2, dark: 0x303030)
-        static let statusDoneBorder = DSColor(light: 0xDADADA, dark: 0x494949)
-        static let statusDoneSolid = DSColor(light: 0x8C8C8C, dark: 0x7A7A7A)
-        static let statusDoneFg = DSColor(light: 0x636363, dark: 0xBEBEBE)
-        static let diffAddBg = DSColor(light: 0xE2FAE6, dark: 0x1F3724)
-        static let diffAddFg = DSColor(light: 0x177739, dark: 0x8BD19A)
-        static let diffRemoveBg = DSColor(light: 0xFFEEEC, dark: 0x4A2321)
-        static let diffRemoveFg = DSColor(light: 0xB02A2D, dark: 0xFFA098)
-        static let accentOnSolid = DSColor(light: 0xFFFFFF, dark: 0xFFFFFF)
+        static var bgCanvas: DSColor { DS.palette.bgCanvas }
+        static var bgChrome: DSColor { DS.palette.bgChrome }
+        static var bgSurface: DSColor { DS.palette.bgSurface }
+        static var bgRaised: DSColor { DS.palette.bgRaised }
+        static var bgSunken: DSColor { DS.palette.bgSunken }
+        static var elementRest: DSColor { DS.palette.elementRest }
+        static var elementHover: DSColor { DS.palette.elementHover }
+        static var elementActive: DSColor { DS.palette.elementActive }
+        static var borderSubtle: DSColor { DS.palette.borderSubtle }
+        static var borderDefault: DSColor { DS.palette.borderDefault }
+        static var borderHover: DSColor { DS.palette.borderHover }
+        static var fgDefault: DSColor { DS.palette.fgDefault }
+        static var fgMuted: DSColor { DS.palette.fgMuted }
+        static var fgFaint: DSColor { DS.palette.fgFaint }
+        static var fgOnSolid: DSColor { DS.palette.fgOnSolid }
+        static var accentSolid: DSColor { DS.palette.accentSolid }
+        static var accentHover: DSColor { DS.palette.accentHover }
+        static var accentFg: DSColor { DS.palette.accentFg }
+        static var accentSubtle: DSColor { DS.palette.accentSubtle }
+        static var accentRing: DSColor { DS.palette.accentRing }
+        static var statusNeedsBg: DSColor { DS.palette.statusNeedsBg }
+        static var statusNeedsBorder: DSColor { DS.palette.statusNeedsBorder }
+        static var statusNeedsSolid: DSColor { DS.palette.statusNeedsSolid }
+        static var statusNeedsFg: DSColor { DS.palette.statusNeedsFg }
+        static var statusNeedsOnSolid: DSColor { DS.palette.statusNeedsOnSolid }
+        static var statusYourMoveBg: DSColor { DS.palette.statusYourMoveBg }
+        static var statusYourMoveBorder: DSColor { DS.palette.statusYourMoveBorder }
+        static var statusYourMoveSolid: DSColor { DS.palette.statusYourMoveSolid }
+        static var statusYourMoveFg: DSColor { DS.palette.statusYourMoveFg }
+        static var statusYourMoveOnSolid: DSColor { DS.palette.statusYourMoveOnSolid }
+        static var statusWorkingBg: DSColor { DS.palette.statusWorkingBg }
+        static var statusWorkingBorder: DSColor { DS.palette.statusWorkingBorder }
+        static var statusWorkingSolid: DSColor { DS.palette.statusWorkingSolid }
+        static var statusWorkingFg: DSColor { DS.palette.statusWorkingFg }
+        static var statusWorkingOnSolid: DSColor { DS.palette.statusWorkingOnSolid }
+        static var statusCrashedBg: DSColor { DS.palette.statusCrashedBg }
+        static var statusCrashedBorder: DSColor { DS.palette.statusCrashedBorder }
+        static var statusCrashedSolid: DSColor { DS.palette.statusCrashedSolid }
+        static var statusCrashedFg: DSColor { DS.palette.statusCrashedFg }
+        static var statusCrashedOnSolid: DSColor { DS.palette.statusCrashedOnSolid }
+        static var statusQueuedBg: DSColor { DS.palette.statusQueuedBg }
+        static var statusQueuedBorder: DSColor { DS.palette.statusQueuedBorder }
+        static var statusQueuedSolid: DSColor { DS.palette.statusQueuedSolid }
+        static var statusQueuedFg: DSColor { DS.palette.statusQueuedFg }
+        static var statusWaitingBg: DSColor { DS.palette.statusWaitingBg }
+        static var statusWaitingBorder: DSColor { DS.palette.statusWaitingBorder }
+        static var statusWaitingSolid: DSColor { DS.palette.statusWaitingSolid }
+        static var statusWaitingFg: DSColor { DS.palette.statusWaitingFg }
+        static var statusDoneBg: DSColor { DS.palette.statusDoneBg }
+        static var statusDoneBorder: DSColor { DS.palette.statusDoneBorder }
+        static var statusDoneSolid: DSColor { DS.palette.statusDoneSolid }
+        static var statusDoneFg: DSColor { DS.palette.statusDoneFg }
+        static var diffAddBg: DSColor { DS.palette.diffAddBg }
+        static var diffAddFg: DSColor { DS.palette.diffAddFg }
+        static var diffRemoveBg: DSColor { DS.palette.diffRemoveBg }
+        static var diffRemoveFg: DSColor { DS.palette.diffRemoveFg }
+        static var accentOnSolid: DSColor { DS.palette.accentOnSolid }
     }
     /// Applied when Increase Contrast is on.
     enum IncreasedContrast {
-        static let fgMuted = DSColor(light: 0x404040, dark: 0xC6C6C6)
-        static let borderSubtle = DSColor(light: 0xBABABA, dark: 0x6C6C6C)
-        static let borderDefault = DSColor(light: 0x8C8C8C, dark: 0x7A7A7A)
+        static var fgMuted: DSColor { DS.contrast.fgMuted }
+        static var borderSubtle: DSColor { DS.contrast.borderSubtle }
+        static var borderDefault: DSColor { DS.contrast.borderDefault }
     }
     enum AccentTeal {
         static let solid = DSColor(light: 0x037C77, dark: 0x00837E)
@@ -91,12 +187,12 @@ enum DS {
         static let onSolid = DSColor(light: 0xFFFFFF, dark: 0xFFFFFF)
     }
     enum AccentGraphite {
-        static let solid = DSColor(light: 0x1E1E1E, dark: 0xEEEEEE)
-        static let hover = DSColor(light: 0x636363, dark: 0xBEBEBE)
-        static let fg = DSColor(light: 0x1E1E1E, dark: 0xEEEEEE)
-        static let subtle = DSColor(light: 0xF2F2F2, dark: 0x303030)
-        static let ring = DSColor(light: 0x1E1E1E, dark: 0xEEEEEE)
-        static let onSolid = DSColor(light: 0xFFFFFF, dark: 0x1E1E1E)
+        static let solid = DSColor(light: 0x18211A, dark: 0xE6F2E9)
+        static let hover = DSColor(light: 0x5C665E, dark: 0xB6C1B8)
+        static let fg = DSColor(light: 0x18211A, dark: 0xE6F2E9)
+        static let subtle = DSColor(light: 0xEFF4F0, dark: 0x242D26)
+        static let ring = DSColor(light: 0x18211A, dark: 0xE6F2E9)
+        static let onSolid = DSColor(light: 0xFFFFFF, dark: 0x121B14)
     }
     enum TypeRole {
         static let caption = DSType(size: 11, line: 14, weight: 400, track: 0.006)

@@ -24,6 +24,8 @@ extension App {
             "editor": editorApp()?.name ?? "",
             "hosts": sshHosts(),
             "accent": accentSet.id,
+            "theme": themeSet.id,
+            "themeVars": customColorCSS(dark: isDark),
             "font": look["font"] ?? codeFont,
             "asked": askedWorkspaces.sorted(),
             "slide": greenlight.sidebarSlide,

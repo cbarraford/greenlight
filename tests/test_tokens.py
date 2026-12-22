@@ -181,7 +181,7 @@ def test_every_var_in_the_block_is_defined(spec):
     defined = set(re.findall(r"(--[\w-]+):", block))
     assert set(re.findall(r"var\((--[\w-]+)\)", block)) <= defined
     ink = tokens.palette(spec)["neutral"]["light"][11]
-    appearances = block.count("--ds-neutral-1:")  # one per appearance block: light, dark, and the forced Light/Dark ones
+    appearances = block.count("--ds-bg-canvas:")  # one per appearance block: light, dark, and the forced Light/Dark ones
     assert appearances >= 2
     assert block.count(f"--ds-status-needs-on-solid:{ink};") == appearances  # ink is the same in every appearance
     assert "--ds-status-working-on-solid:#FFFFFF;" in block
@@ -220,7 +220,8 @@ def test_apply_block_inserts_then_replaces():
 
 def test_swift_source(spec):
     src = tokens.swift_source(spec)
-    for needle in ("struct DSColor: Sendable", "static let bgCanvas = DSColor(light: 0x", "enum AccentTeal",
+    for needle in ("struct DSColor: Sendable", "static var bgCanvas: DSColor { DS.palette.bgCanvas }", 'DSTheme(id: "forest", name: "Forest",',
+                       "bgCanvas: DSColor(light: 0x", "enum AccentTeal",
                    "enum AccentGraphite", "static let body = DSType(size: 13, line: 16, weight: 400",
                    "static let s12: CGFloat = 12", "static let fast: Double = 0.15",
                    "static let out: (Double, Double, Double, Double) = (0.23, 1.0, 0.32, 1.0)",
@@ -346,3 +347,30 @@ def test_repo_has_zero_drift():
     assert check_safety.check_drift(ROOT) == []
     counts = check_safety.drift_counts(ROOT)
     assert counts and all(n == 0 for kinds in counts.values() for n in kinds.values())
+
+
+def test_themes_tint_the_neutral_scale(spec):
+    # Settings › Appearance › Theme (DESIGN.md §2.6): the first theme is the default, each re-tints only the neutrals
+    ids = list(tokens.themes(spec))
+    assert ids[0] == tokens.default_theme(spec) == "forest" and {"night", "phosphor"} <= set(ids)
+    raw, forest, night = (tokens.palette(spec, t) for t in (False, "forest", "night"))
+    assert forest["neutral"] != raw["neutral"] != night["neutral"]
+    assert forest["signal"] == raw["signal"] == night["signal"]  # accents and status hues are shared
+    assert tokens.palette(spec)["neutral"] == forest["neutral"]  # no theme: the default
+
+
+def test_theme_rules_pair_with_forced_appearance(spec):
+    block = tokens.css_block(spec, "app/dashboard.html")
+    night = tokens.palette(spec, "night")["neutral"]
+    for mode in ("light", "dark"):
+        assert f':root[data-theme="night"][data-appearance="{mode}"]{{--ds-neutral-1:{night[mode][0]};' in block
+    assert ':root[data-theme="phosphor"]{--ds-type-family-ui:' in block  # Phosphor sets the UI in mono
+    assert ':root[data-theme="forest"]' not in block  # the default is plain :root
+    # the theme rules follow the appearance rules (same specificity: later wins), and the accents follow them
+    assert block.index(':root[data-appearance="light"]') < block.index(':root[data-theme="night"]') < block.index(':root[data-accent="teal"]')
+
+
+def test_every_theme_passes_the_contrast_checks(spec):
+    assert tokens.check_pairs(spec) == [] and tokens.check_scales(spec) == []
+    worse = dict(spec, themes={"grey": {"neutral_chroma": 0}, "mud": {"neutral_hue": 60, "neutral_chroma": 0.2, "dark_lift": 0.3}})
+    assert any(e.startswith("[mud") for e in tokens.check_pairs(worse) + tokens.check_scales(worse))

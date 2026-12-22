@@ -123,7 +123,19 @@ def settings_look(ui, target, ghostty_home):
         cfg.unlink()
     assert ui.action("restyle", accent="signal", codeFont="SF Mono")["ok"]
     look("signal", "SF Mono")
-    print("ok  Settings' accent and code font reach the main and an extra Basement window live; Ghostty's font-family wins in the terminal")
+    # Settings › Appearance › Theme and its Advanced colours (DESIGN.md §2.6): Center and every Basement window, live
+    colors = {"dark": {"canvas": "102030"}, "light": {"canvas": "F0F4FA"}, "nope": {"canvas": "zz"}}
+    assert ui.action("restyle", theme="night", colors=json.dumps(colors))["custom"] == {"dark": {"canvas": "102030"}, "light": {"canvas": "F0F4FA"}}
+    worn = """(() => document.documentElement.dataset.theme === "night"
+      && /--ds-bg-canvas: #(102030|F0F4FA)/i.test(document.documentElement.getAttribute("style") || ""))()"""
+    for t in (*pages, "dashboard"):
+        ui.wait_for(t, worn, timeout=10)
+    assert ui.action("restyle", theme="forest", colors="{}")["ok"]
+    for t in (*pages, "dashboard"):
+        ui.wait_for(t, """document.documentElement.dataset.theme === "forest"
+          && !(document.documentElement.getAttribute("style") || "").includes("--ds-bg-canvas")""", timeout=10)
+    print("ok  Settings' accent, code font, theme and custom colours reach the main and an extra Basement window and Center live; "
+          "Ghostty's font-family wins in the terminal")
 
 
 def drag_and_double_click(ui, target):

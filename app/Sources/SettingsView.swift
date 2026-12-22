@@ -21,6 +21,60 @@ struct AccentDot: View {
     }
 }
 
+/// One Settings › Appearance › Theme choice (§2.6): a small window drawn in the theme's own colours for the current appearance
+/// (its bar, canvas, a card and the accent), its name under it, and a ring when it's the one you're on.
+struct ThemeTile: View {
+    @ObservedObject var c: Core
+    let t: DSTheme
+    @FocusState private var focused: Bool
+    var body: some View {
+        let on = t.id == themeName, hover = c.hint == t.name, p = t.palette, k = { (v: DSColor) in Color(v, dark: isDark) }
+        Button { c.restyle { themeName = t.id } } label: {
+            VStack(spacing: DS.Space.s4) {
+                VStack(spacing: 0) {
+                    k(p.bgChrome).frame(height: 10)
+                    HStack(alignment: .top, spacing: DS.Space.s4) {
+                        RoundedRectangle(cornerRadius: DS.Radius.xs).fill(k(p.bgSurface)).frame(width: 30, height: 22)
+                            .overlay(alignment: .topLeading) { k(p.fgDefault).frame(width: 18, height: 2).padding(DS.Space.s4) }
+                        VStack(alignment: .leading, spacing: DS.Space.s4) {
+                            k(p.fgMuted).frame(width: 22, height: 2)
+                            Capsule().fill(k(p.accentSolid)).frame(width: 18, height: 6)
+                        }
+                    }.padding(DS.Space.s4).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading).background(k(p.bgCanvas))
+                }.frame(width: 80, height: 52).clipShape(RoundedRectangle(cornerRadius: DS.Radius.sm))
+                    .overlay(RoundedRectangle(cornerRadius: DS.Radius.sm).stroke(on ? Color(accentSet.ring, dark: isDark) : hover || focused ? edge : line, lineWidth: on ? 2 : 1))
+                Text(t.name).font(t.mono ? ds(DS.TypeRole.caption, mono: true) : ds(DS.TypeRole.caption)).foregroundColor(on ? fg : dim).lineLimit(1).fixedSize()
+            }.contentShape(Rectangle())
+        }.buttonStyle(.plain).focused($focused)
+            .modifier(Tip(c: c, text: t.name)).accessibilityLabel("\(t.name) theme").accessibilityAddTraits(on ? .isSelected : [])
+    }
+}
+
+/// One Settings › Appearance › Advanced colour: a picker for one key colour in one appearance, over the theme's own value.
+struct CustomColorWell: View {
+    @ObservedObject var c: Core
+    let key: String, name: String, dark: Bool
+    var body: some View {
+        let mode = dark ? "dark" : "light", own = customColors[mode]?[key]
+        ColorPicker(name, selection: Binding(get: { Color(nsColor: own.map { hex($0) } ?? themeKeyColor(key, dark: dark)) }, set: { v in
+            let n = NSColor(v).usingColorSpace(.sRGB) ?? .black
+            let h = String(format: "%02X%02X%02X", Int(n.redComponent * 255 + 0.5), Int(n.greenComponent * 255 + 0.5), Int(n.blueComponent * 255 + 0.5))
+            c.restyle { customColors[mode, default: [:]][key] = h }
+        }), supportsOpacity: false).labelsHidden().accessibilityLabel("\(name), \(dark ? "dark" : "light")")
+            .overlay(alignment: .topTrailing) { if own != nil { Circle().fill(fg).frame(width: 5, height: 5).offset(x: 3, y: -3).accessibilityHidden(true) } }
+            .help(own == nil ? "The theme's own colour" : "Your colour: #\(own ?? "")")
+    }
+}
+
+/// A key colour's value in the theme itself, before any custom colour (what the well shows until you pick one).
+func themeKeyColor(_ key: String, dark: Bool) -> NSColor {
+    let p = themeSet.palette
+    let v: DSColor = ["canvas": p.bgCanvas, "chrome": p.bgChrome, "surface": p.bgSurface, "fg": p.fgDefault, "muted": p.fgMuted,
+                      "accent": accentSet.solid, "needs": p.statusNeedsSolid, "your_move": p.statusYourMoveFg,
+                      "working": p.statusWorkingFg, "crashed": p.statusCrashedSolid][key] ?? p.fgDefault
+    return v.ns(dark: dark)
+}
+
 /// One Settings ▸ Thinking visual choice (§10.20, as AccentDot): its live preview (stage.html#preview=<id>, the stage's own code),
 /// its name under it, a ring when it's the one you're on.
 struct VisualTile: View {

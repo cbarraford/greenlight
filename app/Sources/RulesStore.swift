@@ -65,7 +65,7 @@ final class RulesStore: ObservableObject {
     // Settings' own UI state: the sidebar's search, the open project and repo tab, the add forms' drafts
     @Published var q = ""
     @Published var showChatPreview = false
-    enum AppearanceDetail { case fonts, themes, dashboard }
+    enum AppearanceDetail { case fonts, themes, dashboard, colors }
     @Published var appearanceDetail: AppearanceDetail?
     @Published var proj = ""
     @Published var rtab = "stages"

@@ -201,6 +201,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     }
 
     func applicationDidFinishLaunching(_ n: Notification) {
+        applyTheme()  // Settings › Appearance › Theme into DS.Palette before any view draws
         seedCenterPick(ud)
         NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: nil, queue: .main) { [weak self] in
             if let w = $0.object as? NSWindow, w === self?.window { _ = self?.closeShare(w) }  // Center has no delegate: its close button, as a guest
@@ -1969,6 +1970,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     /// Settings' accent and code font, into a terminal page as it loads and whenever they change (the font: Ghostty's wins, as at load).
     func termTheme(_ web: WKWebView) {
         web.terminalJS.accent(accentSet.id)
+        web.terminalJS.theme(themeSet.id, customColorCSS(dark: isDark))
         web.terminalJS.font(termLook()["font"] ?? codeFont)
     }
     func termLook() -> [String: String] {
@@ -2875,7 +2877,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     /// from, and --mc-* only for a choice that isn't the default: a terminal theme of your own (its surfaces and text) or an accent
     /// other than Signal (for the pages not yet on the tokens). The defaults send none, so every page looks as designed.
     func themeVars() -> String {
-        let key = "\(theme.name)|\(isDark)|\(accentSet.id)"
+        let custom = customColorCSS(dark: isDark)
+        let key = "\(theme.name)|\(isDark)|\(accentSet.id)|\(themeName)|\(custom.sorted { $0.key < $1.key })"
         if key == lastThemeVarsKey { return lastThemeVarsVal }
         func css(_ c: NSColor) -> String {
             let c = c.usingColorSpace(.sRGB) ?? c
@@ -2886,6 +2889,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                                          ("text", theme.fg), ("text2", theme.blend(0.82)), ("dim", theme.blend(0.6))].map { ($0.0, own ? css($0.1) : nil) }
             + [("accent", tinted ? "#" + dsHex(a.solid, dark: isDark) : nil), ("on-accent", tinted ? "#" + dsHex(a.onSolid, dark: isDark) : nil)]
         let res = "document.documentElement.dataset.accent = '\(a.id)'; "  // one of three fixed ids
+            + "document.documentElement.dataset.theme = '\(themeSet.id)'; "  // one of the spec's theme ids (§2.6)
+            + customColorVarNames.map { n in custom[n].map { "s.setProperty('\(n)', '\($0)');" } ?? "s.removeProperty('\(n)');" }.joined(separator: " ") + " "  // hex or color-mix of a hex: cleanCustomColors
+
             + vars.map { k, v in v.map { "s.setProperty('--mc-\(k)', '\($0)');" } ?? "s.removeProperty('--mc-\(k)');" }.joined(separator: " ")
         lastThemeVarsKey = key
         lastThemeVarsVal = res

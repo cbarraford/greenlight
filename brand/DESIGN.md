@@ -5,13 +5,20 @@
 # The generator (tokens.py, PR 1) emits dashboard/terminal/stage CSS and Swift's Theme from this file.
 version: 1
 theme:
-  # A theme is these inputs and nothing else. Everything below the primitives is derived from them.
+  # The user's choices. Everything below the primitives is derived from them and from `themes`.
   inputs:
-    neutral_hue: 0        # unused while the chroma is 0
-    neutral_chroma: 0     # true grey, like the system's own windows. 0 to 0.02; above about 0.02 the greys turn muddy.
+    theme: forest         # forest | night | phosphor (section 2.6), from `themes` below
     accent: signal        # signal | teal | graphite (section 2.3)
     contrast: standard    # standard | increased (it follows the macOS Increase Contrast setting)
   appearance: system      # system | light | dark. The system is the default and the others are an opt-in override.
+
+themes:
+  # Settings › Appearance › Theme (section 2.6). The first is the default. A theme re-tints the neutral scale: its hue and
+  # chroma (lowered where sRGB can't hold it), and dark_lift moves the dark surfaces (steps 1–8) in lightness so a theme
+  # can sit deeper than the window grey. font: mono sets the UI in the mono family. Status hues and the accent are shared.
+  forest:   { name: "Forest", neutral_hue: 152, neutral_chroma: 0.018, dark_lift: -0.025 }
+  night:    { name: "Night shift", neutral_hue: 262, neutral_chroma: 0.036, dark_lift: -0.04 }
+  phosphor: { name: "Phosphor", neutral_hue: 148, neutral_chroma: 0.026, dark_lift: -0.075, font: mono }
 
 primitives:
   # Steps 1–12. Measured Radix lightness curves, a chroma peak at steps 9–10, and text chroma below the fill.
@@ -264,7 +271,7 @@ An agent manager. It watches every coding-agent workspace and its merge request,
 **The main job of the UI:** in under a second, show what needs you. Everything else is there on demand.
 
 ### Character: quiet precision
-Calm, exact, fast and confident. The greys carry the interface. Colour shows up only when something is asking for you. It should feel like a precision instrument that sits at rest: exact type, tight corners, no ornament, nothing moving without a reason.
+Calm, exact, fast and confident. Tinted neutrals carry the interface, so the window has a temperature of its own. Strong colour shows up only when something is asking for you. It should feel like a precision instrument that sits at rest: exact type, tight corners, no ornament, nothing moving without a reason.
 
 **References** (named on purpose; agents aim here):
 1. **Linear (2026 refresh):** chrome that recedes, a dimmed sidebar, structure you feel rather than see, three-input themes.
@@ -284,7 +291,7 @@ Calm, exact, fast and confident. The greys carry the interface. Colour shows up 
 ## 2. Colour
 
 ### 2.1 The model
-Each theme is generated from four inputs: neutral hue, neutral chroma, accent and contrast. Every surface, text, border and state colour derives from them, following Linear's three-input approach in OKLCH. There are seven 12-step scales (front-matter `primitives`), and every step has one job:
+Each theme is generated from four inputs: theme (its neutral hue, chroma and depth, §2.6), accent and contrast. Every surface, text, border and state colour derives from them, following Linear's three-input approach in OKLCH. There are seven 12-step scales (front-matter `primitives`), and every step has one job:
 
 | Steps | Job |
 |---|---|
@@ -305,7 +312,7 @@ Only use semantic tokens in UI code: `bg.*`, `element.*`, `border.*`, `fg.*`, `a
   - chrome is never lighter than the canvas;
   - there's no pure black and no pure white text.
 - **Light mode:** the canvas is neutral.2 and cards are neutral.1 (white, the system's content background), so cards lift by being paler, not by a shadow.
-- **The greys are true greys** (chroma 0), as in every system window. The brand is the accent and the light, not a tint in the chrome.
+- **The neutrals are tinted** by the theme (§2.6): green in Forest and Phosphor, blue in Night shift. Pale steps take less than half the chroma of the dark ones, so a light window reads as a tint, not a colour.
 - **Switching appearance is instant.** Disable transitions for one frame (Paco's trick), then re-enable. Never cross-fade the whole UI.
 - **Increase Contrast** (`contrast: increased`): muted text becomes near-default, borders go up one step, and the focus ring is 3px. Test it under Reduce Transparency too.
 
@@ -348,6 +355,19 @@ Only use semantic tokens in UI code: `bg.*`, `element.*`, `border.*`, `fg.*`, `a
 - **Settings › Appearance › Match terminal** (off by default) derives the chrome's neutral hue and chroma from the terminal background: take its OKLCH hue, and chroma clamped to 0.02. The accent comes from the theme only if it passes the §2.3 guard; otherwise Signal.
 - **Local Lights:** the `look` key in `.greenlight.json` now gives the same inputs, `{neutral_hue, neutral_chroma, accent, contrast}`. The 12 legacy skin keys map onto them, and invalid input falls back to the default. `/design` and the Colours dialog offer theme inputs, not free CSS.
 - **Floor colours** go away (L1 sage `#2E6F43`, B1 amber `#FFB340`, B2 copper `#A8661C`).
+
+### 2.6 Themes and your colours
+Settings › Appearance › Theme picks one of the front matter's `themes`; each comes in light and dark and follows the Appearance choice.
+
+| Theme | Neutrals | Dark depth | UI font |
+|---|---|---|---|
+| **Forest** (the default) | hue 152, chroma 0.018 | dark_lift −0.025 | system |
+| **Night shift** | hue 262, chroma 0.036 | dark_lift −0.04 | system |
+| **Phosphor** | hue 148, chroma 0.026 | dark_lift −0.075 | mono |
+
+- **A theme changes only the neutral scale** (and the increased-contrast tokens mixed from it) and, for Phosphor, the UI font. The accent (§2.3) and the status hues (§2.4) are shared, so a status reads the same in every theme. Every theme passes the same `tokens.py check` gates: WCAG pairs for each accent and APCA on each scale.
+- **The pages** wear it through `<html data-theme="…">` (no attribute is Forest); `tokens.py` writes a rule per theme and per forced appearance. **Swift** reads `DS.Palette`, which follows `DSPalette.themes` through `applyTheme()`.
+- **Advanced colours:** ten key colours per appearance (background, bars and sidebar, cards, text, secondary text, accent, and the four asking statuses) replace the theme's own; a status colour also sets its tint and edge, mixed over the surface. Settings warns under 4.5:1 for text on the background or cards, and "Use the theme's colours" clears them. They are stored as `themeColors` and sent to the pages as `--ds-*` overrides; only six-digit hex is kept.
 
 ## 3. Typography
 
