@@ -482,6 +482,8 @@ def _toggle_fullsend(op: str, arg: str, key: str, row: dict[str, Any], *, source
         if mr_state in ("merged", "closed") or nxt.get("step") == "done" or nxt.get("owner") == "done":
             why = f"MR is already {mr_state}" if mr_state in ("merged", "closed") else "workspace is already done"
             return {"ok": False, "error": f"{name}: {why}"}
+        if not fullsend.is_member(row) and (why := fullsend.peer_hold(row, joining=True, refresh=True)):
+            return {"ok": False, "error": f"{name}: {why}"}
         entry, _ = fullsend.set_member(
             path, name, key, True, wid=row.get("id") or "", branch=fullsend._branch(row), joining=True,
         )

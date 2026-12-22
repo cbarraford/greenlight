@@ -6,7 +6,6 @@ import calendar
 import contextlib
 import importlib
 import json
-import math
 import os
 import re
 import time
@@ -223,13 +222,26 @@ def _recent_board_agents(scan_mtime: float) -> tuple[dict[str, tuple[dict[str, A
     return live, at
 
 
-def _board_rows(
+def _valid_scan_ts(raw: Any) -> int | None:
+    if isinstance(raw, bool) or not isinstance(raw, int | float) or not (0 < raw < 10**18):
+        return None
+    return int(raw)
+
+
+def _scan_floor(snap: dict[str, Any], scanned: int | None) -> int | None:
+    if "started" not in snap:
+        return scanned
+    started = _valid_scan_ts(snap.get("started"))
+    return min(started, scanned) if started is not None and scanned is not None else None
+
+
+def _read_board_rows(
     unscanned_ok: bool = False,
     *,
     quick: bool = False,
     source: DashDataSource | None = None,
-) -> tuple[list[dict[str, Any]], Any, int | None, float | None]:
-    """Join the saved scan with worktrees, the blocking cache and the two sources' timestamps."""
+) -> tuple[list[dict[str, Any]], Any, int | None, float | None, int | None]:
+    """Join the saved scan with worktrees, the blocking cache, scan timestamps, and observation start floor."""
     import blocking  # noqa: PLC0415
     import diag  # noqa: PLC0415
     import greenlight  # noqa: PLC0415
@@ -244,8 +256,8 @@ def _board_rows(
             raise
         snap = {"rows": []}
     rows, blk = snap["rows"], blocking.cached()
-    raw_ts = snap.get("ts")
-    scanned = int(raw_ts) if isinstance(raw_ts, int | float) and not isinstance(raw_ts, bool) and math.isfinite(raw_ts) and raw_ts > 0 else None
+    scanned = _valid_scan_ts(snap.get("ts"))
+    scan_floor = _scan_floor(snap, scanned)
     live_fn = resolve("live_agents", live_agents, source=source)
     with diag.span("board_worktrees") as timing:
         live, observed = _recent_board_agents(scan_mtime) if quick else (None, None)
@@ -259,8 +271,11 @@ def _board_rows(
             if quick and live is not None:
                 _remember_board_agents(live, at)
     if live is not None:
+        scanned_ids = {r.get("id") for r in rows if isinstance(r, dict) and r.get("id")}
         rows = live_rows(rows, live)
         for r in rows:
+            if r.get("id") not in scanned_ids:
+                r["_live_only"] = True
             w, ag = live[r["id"]]
             if ag:
                 r["agent"] = {**r["agent"], "state": live_state(r["agent"], ag, w)}
@@ -271,39 +286,145 @@ def _board_rows(
         import ws_state  # noqa: PLC0415
 
         rows = ws_state.keyed(rows, migrate=False)
+    return rows, blk, scanned, observed, scan_floor
+
+
+def _board_rows(
+    unscanned_ok: bool = False,
+    *,
+    quick: bool = False,
+    source: DashDataSource | None = None,
+) -> tuple[list[dict[str, Any]], Any, int | None, float | None]:
+    """Join the saved scan with worktrees, the blocking cache and the two sources' timestamps."""
+    rows, blk, scanned, observed, _ = _read_board_rows(unscanned_ok=unscanned_ok, quick=quick, source=source)
     return rows, blk, scanned, observed
 
 
-def board_json(*, source: DashDataSource | None = None) -> dict[str, Any]:
-    """``dash.py board --all --json``: this host's unfinished workspaces as rows."""
-    import greenlight  # noqa: PLC0415
+def _valid_project(v: Any) -> bool:
+    return isinstance(v, str) and bool(re.fullmatch(r"[\w.][\w.-]*(?:/[\w.-]+)+", v)) and ".." not in v
 
-    rows, blk, _, _ = _board_rows(unscanned_ok=True, source=source)
+
+def _valid_ref(v: Any) -> bool:
+    return isinstance(v, str) and bool(re.fullmatch(r"[#!][0-9]+", v))
+
+
+def _url_parts(v: Any) -> tuple[str, str, str] | None:
+    from urllib.parse import urlsplit  # noqa: PLC0415
+
+    if not isinstance(v, str) or not v or any(ch.isspace() for ch in v):
+        return None
+    try:
+        u = urlsplit(v)
+        _ = u.port
+    except ValueError:
+        return None
+    if u.scheme not in ("http", "https") or not u.hostname or u.netloc.endswith(":") or u.query or u.fragment:
+        return None
+    m = re.fullmatch(r"/([^/]+(?:/[^/]+)+?)/(?:(?:-/)?(merge_requests)|(pull))/([0-9]+)", u.path)
+    if not m:
+        return None
+    return m.group(1), ("!" if m.group(2) else "#"), m.group(4)
+
+
+def _path_gone(p: str) -> bool:
+    try:
+        os.stat(p)
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except OSError:
+        return False
+    return False
+
+
+def _board_mr_check(
+    r: dict[str, Any], mr: dict[str, Any], progress_fn: Any, mr_required_steps: set[str],
+) -> tuple[Any, Any, list[str], int | None, bool]:
+    """Validate a board row's MR identity and return (project, ref, steps, idx, mr_inconclusive)."""
+    url_p = _url_parts(mr.get("web_url"))
+    bad_url = mr.get("web_url") is not None and url_p is None
+    url_conflict = url_p is not None and (mr.get("ref") is not None and mr.get("ref") != f"{url_p[1]}{url_p[2]}")
+    ref_num = url_p[2] if url_p else (mr["ref"][1:] if _valid_ref(mr.get("ref")) else None)
+    ref_prefix = url_p[1] if url_p else (mr["ref"][0] if _valid_ref(mr.get("ref")) else None)
+    forge = r.get("forge") or mr.get("forge")
+    forge_prefix = {"github": "#", "gitlab": "!"}.get(forge) if isinstance(forge, str) else None
+    forge_conflict = bool(forge_prefix and ref_prefix and ref_prefix != forge_prefix)
+    iid = mr.get("iid")
+    iid_conflict = iid is not None and (isinstance(iid, bool) or not isinstance(iid, int) or str(iid) != ref_num)
+    mr_ident = not bad_url and not url_conflict and not iid_conflict and not forge_conflict and (
+        url_p is not None or (_valid_project(r.get("project")) and _valid_ref(mr.get("ref")))
+    )
+    proj = url_p[0] if url_p else r.get("project")
+    _, steps, i = progress_fn(r if "project" in r else {**r, "project": proj or ""})
+    step = (r.get("next") or {}).get("step")
+    mr_needed = step != "done" and (
+        step in mr_required_steps or ("mr_open" in steps and i is not None and i > steps.index("mr_open"))
+    )
+    stale = bool(r.get("_stale_forge")) or bool(r.get("_stale_lasting")) or bool(r.get("_mr_inconclusive"))
+    inconclusive = (not mr_ident or stale) if mr else (mr_needed or stale)
+    ref = mr.get("ref") or (f"{url_p[1]}{url_p[2]}" if url_p else None)
+    return proj, ref, steps, i, inconclusive
+
+
+def board_json(*, source: DashDataSource | None = None) -> dict[str, Any]:
+    """``dash.py board --all --json``: this host's unfinished workspaces as rows, and the peers it can ask in turn."""
+    import fullsend  # noqa: PLC0415
+    import greenlight  # noqa: PLC0415
+    import peers  # noqa: PLC0415
+    from gl_core.lifecycle import BUILTIN  # noqa: PLC0415
+
+    rows, blk, scanned, _, scan_floor = _read_board_rows(unscanned_ok=True, source=source)
     progress_fn = resolve("progress", progress, source=source)
-    out, done = [], 0
+    out, done, members = [], 0, fullsend.members(strict=True)
+    incomplete = scanned is None and bool(members)
+    mr_required_steps = (set(BUILTIN) - {"mr_open"}) | {"error", "review"}
+    seen_members: set[int] = set()
     for r in rows:
-        st, why = state_of(r, blk)
+        raw_mr = r.get("mr")
+        bad_mr = raw_mr is not None and not isinstance(raw_mr, dict)
+        mr = raw_mr if isinstance(raw_mr, dict) else {}
+        safe_r = {**r, "mr": mr} if bad_mr else r
+        entry = fullsend.member(r.get("path"), r.get("card"), r.get("id"), fullsend._branch(safe_r), snapshot=members)
+        proj, ref, steps, i, mr_inconclusive = _board_mr_check(safe_r, mr, progress_fn, mr_required_steps)
+        if bad_mr:
+            mr_inconclusive = True
+        if entry is not None:
+            enrolled = peers._epoch(entry.get("since"))
+            if scan_floor is None or enrolled is None or scan_floor <= enrolled:
+                mr_inconclusive = True
+        if entry is not None and not r.get("_live_only") and not mr_inconclusive:
+            seen_members.add(id(entry))
+        st, why = state_of(safe_r, blk)
         if st == "done":
             done += 1
             continue
-        _, steps, i = progress_fn(r)
-        mr, nxt = r.get("mr") or {}, r["next"]
-        out.append({
+        nxt = r["next"]
+        item: dict[str, Any] = {
             "name": r["name"],
             "id": r.get("id"),
             "path": r.get("path"),
             "repo": r.get("repo") or r.get("repo_id"),
             "branch": r.get("branch"),
-            "project": r.get("project"),
-            "ref": mr.get("ref"),
+            "project": proj,
+            "ref": ref,
             "url": mr.get("web_url"),
             "step": f"step {i + 1}/{len(steps)} {nxt['step']}" if steps and i is not None else nxt["step"],
             "owner": nxt["owner"],
             "state": st,
             "agent": (r.get("agent") or {}).get("state"),
             "detail": why if (r.get("agent") or {}).get("state") == "waiting" else (nxt.get("action") or why),
-        })
-    return {"host": greenlight.here(), "rows": out, "done": done}
+            "full_send": (entry.get("since") or 1) if entry else "",  # when it was handed to Chief here; "": it isn't
+        }
+        raw_proj = r.get("project")
+        if isinstance(raw_proj, str) and _valid_project(raw_proj) and isinstance(proj, str) and raw_proj.casefold() != proj.casefold():
+            item["source_project"] = raw_proj
+        out.append(item)
+    if any(not v.get("joining") and id(v) not in seen_members and (not v.get("local", True) or not _path_gone(p))
+           for p, v in members.items()):
+        incomplete = True
+    return {
+        "host": greenlight.here(), "peers": peers.peers(), "peer_hosts": peers.peer_hosts(), "rows": out, "done": done,
+        "full_send_incomplete": incomplete,
+    }
 
 
 def gl_item(m: dict[str, Any], role: str) -> dict[str, Any]:

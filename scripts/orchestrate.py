@@ -1380,7 +1380,8 @@ def _ask_review_retry(r, name, hold, reason):
 
 
 def _rereview_fail_closed(r, name, sha, target, summary, reason):
-    """Record a fail-closed diff re-review error/stall and ping the user without advancing steward_reviewed_sha."""
+    """Record a fail-closed diff re-review error/stall without advancing steward_reviewed_sha, and ping the user. In Full send
+    an audit that couldn't run is retried by itself first (hold["quiet"]): only its second failure in a row is a question."""
     key, ref = r["card"], ref_of(r)
     ping_key = f"@rereview:{key}:{sha[:12]}"
     hold = {"sha": sha, "target": target, "ping_key": ping_key, "ts": int(time.time()), "summary": summary[:500]}
@@ -1395,6 +1396,7 @@ def _rereview_fail_closed(r, name, sha, target, summary, reason):
             return [f"left {name}: diff re-review assignment changed"]
         previous = c.get("rereview_hold") or {}
         same_hold = (previous.get("sha"), previous.get("target")) == (sha, target) and bool(previous.get("ping_key"))
+        quiet = reason == "Diff re-review error" and bool(hold["retry_at"]) and not same_hold and not r.get("_retry_review")
         if same_hold and not r.get("_retry_review"):
             hold["ping_key"] = previous["ping_key"]
             hold["ts"] = previous["ts"]  # an answer during the automatic retry still applies
@@ -1406,10 +1408,14 @@ def _rereview_fail_closed(r, name, sha, target, summary, reason):
             prior = fork_record(hold, ws_state.decision_records())
             if prior and greenlight._is_num(prior.get("answered")):
                 hold["consumed"] = prior.get("id") or prior["answered"]
-        c.update(steward_head=sha, steward_pending_rereview_sha=sha, rereview_hold=hold | {"delivering": True})
+        c.update(steward_head=sha, steward_pending_rereview_sha=sha, rereview_hold=hold | {"quiet" if quiet else "delivering": True})
         ws_state.append_activity(c, f"{reason} at {sha[:8]} (fail-closed)", kind="rereview",
                                  step=r["next"].get("step", ""), sha=sha, target=target, detail=summary, ok=False)
         ws_state.save(c)
+    if quiet:
+        fullsend.wake(r, hold["retry_at"])
+        log({"ws": name, "mr": ref, "did": "rereview retrying", "ok": False})
+        return [f"left {name}: {reason.lower()} (fail-closed), retrying by itself before asking: {hold['summary']}"]
     if r.get("_retry_review") or not _review_question_delivered(hold):
         sent = _ask_review_retry(r, name, hold, reason)
         if not sent or (isinstance(sent, dict) and sent.get("deduped") and not sent.get("open")):
@@ -1580,7 +1586,8 @@ def _act_rereview(r, name, a, peers=()):
         return [f"re-reviewed {name} at {sha[:8]}: ok"]
     summary = audit.summary(verdict) if not verdict.get("unverified") else "audit unverified (local fallback)"
     if verdict.get("inconclusive"):
-        return _rereview_fail_closed(r, name, sha, target, summary, "Scope audit inconclusive")
+        reason = "Diff re-review error" if fullsend.is_member(r) and audit._retryable_rejudge(verdict) else "Scope audit inconclusive"
+        return _rereview_fail_closed(r, name, sha, target, summary, reason)
     if verdict.get("failed"):
         return _rereview_dispatch_fix(r, name, sha, target, summary, peers)
     return _rereview_fail_closed(r, name, sha, target, summary, "Diff re-review error")
@@ -2521,8 +2528,11 @@ def guard_merge(r, cmd, snapshot=None, peers=()):
     merging = checked_merge or cmd[1:3] in MERGE
     readying = "ready" in cmd or "--ready" in cmd
     sha = (r.get("mr") or {}).get("sha")
+    fs_gen = fullsend.generation(r)
     if err := _guard_merge_prechecks(r, sha, peers, merging=merging, readying=readying):
         return None, err
+    if (merging or readying) and (peer_err := fullsend.peer_hold(r, refresh=True)):
+        return None, peer_err
     live, err = _guard_live_and_forge(r, snapshot, merging=merging, readying=readying)
     if err:
         return None, err
@@ -2551,6 +2561,8 @@ def guard_merge(r, cmd, snapshot=None, peers=()):
         )
         if err:
             return None, err
+    if fs_gen and fullsend.generation(r) != fs_gen:
+        return None, "left full send since the scan: the merge is the user's again"
     return cmd + ((["--match-head-commit", sha] if cmd[0] == "gh" else ["--sha", sha]) if merging and not checked_merge else []), None
 
 
@@ -3966,7 +3978,7 @@ def phase_ci(rows, cards, full=True, peers=()):
     with contextlib.suppress(Exception):
         if not full:
             for peer in ci_intel.recovered_rows(peers, res.get("recovered")):
-                if peer not in rows:
+                if peer not in rows and not fullsend.peer_hold(peer):
                     fullsend.wake(peer)
         for k in [k for k in (greenlight.pinged() if full else ()) if k.startswith(ci_intel.OUTAGE_PREFIX) and k not in res["outages"]]:
             greenlight.resolve(k, "CI outage cleared: no workspace is held behind it")
@@ -4159,13 +4171,13 @@ def task_judge(state, question):
     return decide.bool(state, question)
 
 
-def phase_tasks(peers, rows, workspace=None, *, scan_started=None):
+def phase_tasks(peers, rows, workspace=None, *, skip=None, scan_started=None):
     """Chief's task watch (tasks.check): close done tasks with evidence, one ping per stall. A micro-tick looks only at its
     workspace's tasks and never decides a workspace is gone (its scan is one row)."""
     import tasks  # noqa: PLC0415
     try:
         with contextlib.redirect_stdout(sys.stderr):  # a ping's "skipped: …" line never lands in tick --json's stdout
-            done = tasks.check(peers, full=not workspace, only=rows if workspace else None, ping=greenlight.ping,
+            done = tasks.check(peers, full=not workspace, only=rows if workspace else None, skip=skip, ping=greenlight.ping,
                                forge=task_forge_state, judge=task_judge, resolve=greenlight.resolve)
             if not workspace:
                 try:
@@ -4203,6 +4215,24 @@ def _phase_promotions():
     )
 
 
+def ours(rows):
+    """The rows this host acts on: a Full send PR another host drives waits, with no launch, push or question about it here."""
+    import peers  # noqa: PLC0415
+    boards_map = peers.boards(refresh=True) if peers.peers() and any(fullsend.entry(r) and (r.get("mr") or {}) for r in rows) else None
+    kept, held_back = [], 0
+    for r in rows:
+        why = fullsend.peer_hold(r, boards_map=boards_map)
+        if not why:
+            kept.append(r)
+            continue
+        held_back += 1
+        if r.get("card"):
+            _record_wait(r, {"state": "sibling", "status": f"Waiting on another host · {why}"})
+    if held_back:
+        diag.event("guard", guard="concurrency", did="peer_hold", n=held_back)
+    return kept
+
+
 def tick(workspace=None, generation=None):
     """One orchestrator run. A micro-tick only acts on its workspace and runs cleanup if it finished."""
     global _gate_deadline
@@ -4216,32 +4246,38 @@ def tick(workspace=None, generation=None):
     cards, moved = phase_cards(rows)
     card_failures = [r for r in rows if r.get("_card_error")]
     out["phases"]["cards"] = {"ok": not card_failures, "moved": moved}
+    mine = ours(rows)
+    mine_ids = {r["id"] for r in mine}
+    held = [r for r in rows if r["id"] not in mine_ids]
+    held_ids = {r["id"] for r in held}
+    whole = not workspace
+    ci_peers = [p for p in peers if p.get("id") not in held_ids] if held_ids else peers
     try:  # first: an answer moves its workspace off the user before anything asks about it again
-        out["phases"]["answers"] = {"ok": True, "done": asks.run_answers(rows, full=not workspace)}
+        out["phases"]["answers"] = {"ok": True, "done": asks.run_answers(mine, full=whole)}
     except Exception as e:  # noqa: BLE001 - one answer that can't be carried out never stops the tick
         out["phases"]["answers"] = {"ok": False, "error": str(e)[:200]}
     try:  # before `me` and the plan: a stalled agent's workspace is the user's this tick
-        out["phases"]["watchdog"] = {"ok": True, "done": guardrails.watchdog(rows, cards, OPTS, full=not workspace)}
+        out["phases"]["watchdog"] = {"ok": True, "done": guardrails.watchdog(mine, cards, OPTS, full=whole, skip=held_ids)}
     except Exception as e:  # noqa: BLE001 - a watchdog failure never stops the tick
         out["phases"]["watchdog"] = {"ok": False, "error": str(e)[:200]}
     try:
-        out["phases"]["fs_triage"] = {"ok": True, "triaged": fullsend_triage(rows)}
+        out["phases"]["fs_triage"] = {"ok": True, "triaged": fullsend_triage(mine)}
     except Exception as e:  # noqa: BLE001 - a triage failure leaves the verdict the user's, never stops the tick
         out["phases"]["fs_triage"] = {"ok": False, "error": str(e)[:200]}
     try:  # before `me`: a full-send agent stopped on a Claude Code safety prompt is refused, not asked about
-        out["phases"]["safety"] = {"ok": True, "done": safety_prompts.run(rows)}
+        out["phases"]["safety"] = {"ok": True, "done": safety_prompts.run(mine)}
     except Exception as e:  # noqa: BLE001 - a failed refusal leaves the prompt the user's, never stops the tick
         out["phases"]["safety"] = {"ok": False, "error": str(e)[:200]}
     try:
-        out["phases"]["me"] = {"ok": True, "pinged": phase_me(rows, cards)}
+        out["phases"]["me"] = {"ok": True, "pinged": phase_me(mine, cards)}
     except Exception as e:
         out["phases"]["me"] = {"ok": False, "error": str(e)[:200]}
-    out["phases"]["ci"] = phase_ci(rows, cards, full=not workspace, peers=peers)
-    acts = plan_tick(rows, cards, peers=peers)
+    out["phases"]["ci"] = phase_ci(mine, cards, full=whole, peers=ci_peers)
+    acts = plan_tick(mine, cards, peers=peers)
     done = act(peers, cards, acts)
     failures = [d for d in done if d.startswith("FAILED ") or " failed on " in d]
     out["phases"]["act"] = {"ok": not failures, "done": done}
-    out["phases"]["tasks"] = phase_tasks(peers, rows, workspace, scan_started=scan_started)  # after the plan acted, before cleanup drops a merged row
+    out["phases"]["tasks"] = phase_tasks(peers, rows, workspace, skip=held, scan_started=scan_started)  # after the plan acted, before cleanup drops a merged row
     with contextlib.suppress(Exception):
         if stopped := _stop_merged_agents(rows):
             out["phases"]["stop_merged"] = {"ok": True, "stopped": stopped}

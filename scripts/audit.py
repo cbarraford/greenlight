@@ -667,9 +667,9 @@ def _safe_issue_body(body, *, persisted=False, limit=ISSUE_CHARS):
     return redact_diff_pii(redact_secrets(cleaned, joined=persisted or cleaned != masked))[:limit]
 
 
-def linked_issue(row, *, link=None):
+def linked_issue(row, *, link=None, strict=False, use_cache=False):
     """The body of the issue a workspace is for: its intake link's, else the forge issue its goal names (`issue #N`, `for #N`),
-    redacted."""
+    redacted. With strict=True, a forge fetch error raises instead of returning ""."""
     import intake  # noqa: PLC0415
     if not row or not row.get("project"):
         return ""
@@ -680,7 +680,7 @@ def linked_issue(row, *, link=None):
     m = re.search(r"\b(?:issue|for) #(\d+)\b", row.get("goal") or "", re.I)
     if not m or row.get("forge") not in ("github", "gitlab") or not _issue_project_ok(row["project"]):
         return ""
-    return _fetch_issue(row["forge"], row["project"], m[1])
+    return _fetch_issue(row["forge"], row["project"], m[1], strict=strict, use_cache=use_cache)
 
 
 def _only_scope(res):
@@ -746,12 +746,12 @@ def _scope_constraints(row, target_oid, gates):
     return context, policy
 
 
-def _scope_context(row, target_oid, gates):
+def _scope_context(row, target_oid, gates, *, strict_issue=False):
     import intake  # noqa: PLC0415
     link = (intake.link_for(row) if row.get("id") or row.get("branch") else None) or {}
     ticket = [link.get(k) for k in ("kind", "repo", "id", "body")]
     limits, policy = _scope_constraints(row, target_oid, gates) if target_oid else ("", [])
-    return limits, policy, ticket, linked_issue(row, link=link)
+    return limits, policy, ticket, linked_issue(row, link=link, strict=strict_issue)
 
 
 def _rejudge_questions(row, res, goal, diff, constraints="", *, issue=None):
@@ -876,7 +876,7 @@ def _scope_receipt(state, qs, model, current, first, threshold):
         return record
 
 
-def scope_rejudge(state, row, res, goal, diff, handoff, *, sha="", target="", target_oid="", gates=None):
+def scope_rejudge(state, row, res, goal, diff, handoff, *, sha="", target="", target_oid="", gates=None, strict_issue=False):
     """Reassess a scope-only push block once per exact assignment, evidence, policy and pinned model.
     Only the scope verdict is reusable. Every other contract and the live push checks run on every attempt."""
     import fullsend  # noqa: PLC0415
@@ -888,17 +888,18 @@ def scope_rejudge(state, row, res, goal, diff, handoff, *, sha="", target="", ta
         if evidence:
             live = row_for(state["cwd"])
             if (not live or unread_row(live) or live.get("forge") != forge or fullsend.rebase_identity(live) != assignment
-                    or _scope_context(live, target_oid, gates or {}) != context):
+                    or _scope_context(live, target_oid, gates or {}, strict_issue=strict_issue) != context):
                 return False
         return (fullsend.is_member(row) and fullsend.generation(row) == handoff and fullsend.model() == model
                 and cfg() == config and (pin is None or _decide()._pin(model) == pin))
     if assignment["generation"] != handoff or not fullsend.is_member(row):
         return res
     first = [{k: f.get(k) for k in ("check", "p_broken", "provider", "evidence")} for f in res["failed"]]
-    record = {"model": model, "first": first, "second": {}}
+    record, issue_hash = {"model": model, "first": first, "second": {}}, None
     try:
-        context = _scope_context(row, target_oid, gates or {})
+        context = _scope_context(row, target_oid, gates or {}, strict_issue=strict_issue)
         limits, policy, ticket, issue = context
+        issue_hash = hashlib.sha256(issue.encode()).hexdigest()[:16]
         qs = _rejudge_questions(row, res, goal, diff, limits, issue=issue)
         # The model also has a one-day prompt cache. Bind that even for legacy workspaces without a stable id.
         durable = bool(row.get("id") and sha and target_oid)
@@ -915,6 +916,8 @@ def scope_rejudge(state, row, res, goal, diff, handoff, *, sha="", target="", ta
             raise RuntimeError("assignment changed during the re-judge")
     except Exception as e:  # noqa: BLE001  a second judge that can't run leaves the first one's block
         record = {**record, "passed": False, "error": type(e).__name__}
+    if issue_hash is not None:
+        record = {**record, "issue_hash": issue_hash}
     passed = record["passed"]
     import diag  # noqa: PLC0415
     import guardrails  # noqa: PLC0415
@@ -1217,17 +1220,44 @@ def _issue_project_ok(project):
     return bool(re.fullmatch(r"[\w.][\w.-]*(?:/[\w.-]+)+", project)) and ".." not in project
 
 
-def _fetch_issue(forge, project, iid):
-    """The forge issue's body, redacted; "" for a pull request or an issue that can't be read."""
+_FORGE_ERRORS = (OSError, RuntimeError, ValueError, subprocess.SubprocessError)
+
+
+def _fetch_issue(forge, project, iid, *, strict=False, use_cache=False):
+    """The forge issue's body, redacted; "" for a pull request or an issue that can't be read (or raises when strict=True).
+    With use_cache=True, reuses a fresh cached body for RETRY seconds so repeated scans avoid redundant forge calls."""
     import greenlight  # noqa: PLC0415
+    from _gl import state_io  # noqa: PLC0415
+    digest = hashlib.sha256(f"{forge}/{project}/{iid}".encode()).hexdigest()
+    cache_file = state_dir() / f"issue-{digest}.json"
+    if use_cache:
+        saved = state_io.read_json(cache_file, {})
+        saved_ts = _finite_ts(saved.get("ts")) if isinstance(saved, dict) else None
+        if isinstance(saved, dict) and isinstance(saved.get("body"), str) and saved_ts is not None and 0 <= time.time() - saved_ts < RETRY:
+            return saved["body"]
     cmd = (["gh", "api", f"repos/{project}/issues/{iid}"] if forge == "github" else
            ["glab", "api", f"projects/{quote(project, safe='')}/issues/{iid}"])
     try:
         issue = json.loads(greenlight.run(cmd, timeout=15))
-        body = "" if "pull_request" in issue else issue.get("body" if forge == "github" else "description") or ""
-    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+        if not isinstance(issue, dict):
+            raise ValueError("malformed forge issue response")
+        if "pull_request" in issue:
+            if forge != "github" or not isinstance(issue["pull_request"], dict):
+                raise ValueError("malformed forge issue response")
+            body = ""
+        else:
+            body_key = "body" if forge == "github" else "description"
+            if body_key not in issue or (issue[body_key] is not None and not isinstance(issue[body_key], str)):
+                raise ValueError("malformed forge issue response")
+            body = issue[body_key] or ""
+    except _FORGE_ERRORS:
+        if strict:
+            raise
         return ""
-    return _safe_issue_body(body)
+    safe = _safe_issue_body(body)
+    with contextlib.suppress(OSError):
+        state_io.write_json_atomic(cache_file, {"ts": time.time(), "body": safe}, mode=0o600)
+    return safe
 
 
 def goal_of(row, mr=None):
@@ -1725,6 +1755,63 @@ def check_merge_drift(forge, project, iid, target, sha):
     return None
 
 
+def _maybe_local_fullsend(rows, members):
+    """True when this host may hold a Full send entry for the MR (no card row while members exist, or a stale row matching one)."""
+    if not members:
+        return False
+    if not rows:
+        return True
+    import fullsend  # noqa: PLC0415
+    ids = {v.get("id") for v in members.values() if v.get("id")}
+    cards = {v.get("card") for v in members.values() if v.get("card")}
+    return any(fullsend.norm(r.get("path")) in members or r.get("id") in ids or r.get("card") in cards for _, r in rows)
+
+
+def _checked_merge_peer_hold(forge, project, iid):
+    """Re-check peer ownership fresh before an unattended forge merge runs."""
+    import fullsend  # noqa: PLC0415
+    import peers  # noqa: PLC0415
+    import ws_state  # noqa: PLC0415
+    if not peers.peers():
+        return None
+    ref = f"{'#' if forge == 'github' else '!'}{iid}"
+    try:
+        rows = ws_state.cards_for_mr(forge, project, iid)
+        members = fullsend.members(strict=True)
+    except Exception as e:  # noqa: BLE001
+        return f"couldn't read workspace state to check peer ownership: {type(e).__name__}"
+    checked_member = False
+    member_gens = []
+    for _, row in rows:
+        cand = {**row, "forge": row.get("forge") or forge, "project": row.get("project") or project,
+                "mr": {**(row.get("mr") or {}), "iid": iid, "state": "opened"}}
+        try:
+            if not fullsend.entry(cand, snapshot=members):
+                continue
+            checked_member = True
+            member_gens.append((cand, fullsend.generation(cand, snapshot=members)))
+            if why := fullsend.peer_hold(cand, refresh=True, snapshot=members):
+                return why
+        except Exception as e:  # noqa: BLE001
+            return f"couldn't check peer ownership: {type(e).__name__}"
+    if checked_member:
+        try:
+            fresh_members = fullsend.members(strict=True)
+        except Exception as e:  # noqa: BLE001
+            return f"couldn't re-read fullsend membership after peer check: {type(e).__name__}"
+        if any(fullsend.generation(cand, snapshot=fresh_members) != gen for cand, gen in member_gens):
+            return "left full send during peer check"
+        return None
+    url = next((str((r.get("mr") or {}).get("web_url") or "") for _, r in rows if (r.get("mr") or {}).get("web_url")), "")
+    try:
+        peer, state = peers.driver(url, None, refresh=True, project=project, ref=ref) or ("", "")
+    except Exception as e:  # noqa: BLE001
+        return f"couldn't check peer ownership: {type(e).__name__}"
+    if state == "drives" or (state and _maybe_local_fullsend(rows, members)):
+        return fullsend.peer_hold_reason(peer, state)
+    return None
+
+
 def checked_merge(forge, project, iid, target, sha, target_oid, cmd):
     """Run the forge merge only while its head, target and target commit still match the audited pair and card baseline."""
     import greenlight  # noqa: PLC0415
@@ -1735,6 +1822,9 @@ def checked_merge(forge, project, iid, target, sha, target_oid, cmd):
     tail = cmd[len(valid):] if cmd else []
     if not cmd or cmd[:len(valid)] != valid or not (len(tail) == 1 and tail[0] in methods or forge == "gitlab" and not tail):
         print("AUDIT ERROR invalid merge command")
+        return 4
+    if peer_err := _checked_merge_peer_hold(forge, project, iid):
+        print(f"AUDIT ERROR {peer_err}")
         return 4
     refs = forge_refs(project, iid, forge)
     if getattr(refs, "closed", False) or refs != (sha, target, target_oid):
@@ -1783,11 +1873,48 @@ def forge_diff(project, iid, forge, sha=None):
 # ---- the merge audit (cached per head, so a scan or the dashboard asks once)
 
 
+def _fs_scope_evidence(row, mdl):
+    """Hash of the local Full send scope-rejudge inputs: resolved model pin, repo policy/checks, and linked ticket."""
+    import greenlight  # noqa: PLC0415
+    import intake  # noqa: PLC0415
+    try:
+        pin_fn = getattr(_decide(), "_pin", None)
+        pin = pin_fn(mdl) or "" if callable(pin_fn) else ""
+    except Exception:  # noqa: BLE001
+        pin = "!err"
+    try:
+        link = (intake.link_for(row) if row.get("id") or row.get("branch") else None) or {}
+        ticket = [link.get(k) for k in ("kind", "repo", "id", "body")]
+    except Exception:  # noqa: BLE001
+        ticket = ["!err"]
+    try:
+        doc = greenlight.lifecycle_doc(row.get("project")) if row.get("project") else {}
+        policy = [doc.get("rules"), doc.get("local_checks")]
+    except Exception:  # noqa: BLE001
+        policy = ["!err"]
+    return hashlib.sha256(json.dumps([pin, policy, ticket], sort_keys=True, default=str).encode()).hexdigest()[:16]
+
+
+def _fs_scope_key(row, *, model=None):
+    """Full send membership, generation, model and local scope evidence that authorize a merge-audit scope re-judge, or ""."""
+    if not isinstance(row, dict):
+        return ""
+    import fullsend  # noqa: PLC0415
+    gen = fullsend.generation(row)
+    if not (gen and fullsend.is_member(row)):
+        return ""
+    mdl = fullsend.model() if model is None else model
+    return f"{gen}|{mdl}|{_fs_scope_evidence(row, mdl)}"
+
+
 def ident(ws, mr):
     """What else a verdict is about besides the head: the target branch and the workspace's goal. A retarget or a goal edit
     with no new commit is a new audit."""
     settings = hashlib.sha1(json.dumps(cfg(), sort_keys=True, default=str).encode()).hexdigest()[:12]
-    settings += hashlib.sha256(("scope-v2" + _requirements(ws, fetch=False)).encode()).hexdigest()[:16]
+    ws_mr = {**ws, "mr": mr} if isinstance(ws, dict) and mr and not ws.get("mr") else ws
+    fs = _fs_scope_key(ws_mr)
+    mr_id = f"|{(ws or {}).get('forge') or ''}|{(ws or {}).get('project') or ''}|{(mr or {}).get('iid') or ''}" if fs else ""
+    settings += hashlib.sha256(("scope-v2" + _requirements(ws, fetch=False) + (f"|fs:{fs}{mr_id}" if fs else "")).encode()).hexdigest()[:16]
     return f"{(mr or {}).get('target_branch') or ''}|{' '.join(((ws or {}).get('goal') or '').split())}|{settings}"
 
 
@@ -1809,6 +1936,9 @@ def save(path, sha, res, tag="", action="merge"):
     rec = {**res, "path": path, "sha": sha, "action": action, "ts": int(time.time())}
     tmp.write_text(json.dumps(rec))
     tmp.replace(f)
+    if action == "merge" and res.get("ok"):
+        with contextlib.suppress(OSError):
+            f.with_suffix(".quiet").unlink(missing_ok=True)
     return rec
 
 
@@ -1818,12 +1948,35 @@ MERGE_CHECKS = ("diff_matches_goal", "tests_not_weakened", "no_secrets_or_pii")
 RETRY = 600  # an error, or a pass no model looked at, is asked again after this many seconds
 
 
+def _retryable_rejudge(c):
+    """A failed second-judge attempt caused by a transient error or unanswered model should expire after RETRY."""
+    for field in ("scope_rejudge", "rejudged"):
+        rec = c.get(field)
+        if not isinstance(rec, dict) or rec.get("passed"):
+            continue
+        if rec.get("error"):
+            return True
+        second = rec.get("second")
+        if isinstance(second, dict) and any(isinstance(v, dict) and v.get("provider") == "none" for v in second.values()):
+            return True
+    return False
+
+
 def fresh(c):
-    return bool(c) and not ((c.get("error") or c.get("unverified")) and time.time() - c.get("ts", 0) > RETRY)
+    if not c:
+        return False
+    if c.get("error") or c.get("unverified") or _retryable_rejudge(c):
+        ts = _finite_ts(c.get("ts"))
+        return ts is not None and 0 <= time.time() - ts <= RETRY
+    return True
 
 
 def _refresh_audit_target(path, sha, target, refs, project, iid, forge):
-    if not os.path.isdir(path) or git(path, "cat-file", "-e", f"{sha}^{{commit}}") is None:
+    def have():
+        return git(path, "cat-file", "-e", f"{sha}^{{commit}}") is not None
+    # another checkout pushed it: fetched by its id alone, so no tracking ref moves under the push gate's checks
+    if not os.path.isdir(path) or not have() and (git(path, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "origin", sha,
+                                                      timeout=180) is None or not have()):
         raise RuntimeError("the MR's exact source commit is unavailable locally")
     if (git(path, "rev-parse", f"origin/{target}") or "").strip() != refs[2]:
         if git(path, "fetch", "--quiet", "origin", f"+refs/heads/{target}:refs/remotes/origin/{target}", timeout=180) is None:
@@ -1921,9 +2074,80 @@ def _merge_rejudge(path, state, res, *, goal="", diff="", outbound=""):
     return out
 
 
-def _reuse_merge_cache(c, scoped, project, iid, forge, sha, target):
+def _fs_merge_state(row, project, iid, forge, *, model=None):
+    """Full send scope state for a merge audit: "" outside Full send, "mismatch|<fs>|<mr>" when the row is unread or doesn't
+    match the MR yet, or "<gen>|<model>|<evidence>|<forge>|<project>|<iid>" when eligible for scope_rejudge."""
+    fs = _fs_scope_key(row, model=model)
+    if not fs:
+        return ""
+    mr_key = f"{forge or ''}|{project or ''}|{iid or ''}"
+    mr = (row or {}).get("mr") or {}
+    if unread_row(row) or (row.get("project"), str(mr.get("iid") or ""), row.get("forge")) != (project, str(iid or ""), forge):
+        return f"mismatch|{fs}|{mr_key}"
+    return f"{fs}|{mr_key}"
+
+
+def _merge_scope_rejudge(path, state, res, goal, diff, target, target_oid, *, project=None, iid=None, forge=None):
+    """A scope block the first judge couldn't tie to the diff would stop Full send for the user: the push gate's second judge
+    reads its objections first. scope_rejudge itself leaves any other failed contract, and any workspace not in Full send, blocked."""
+    if not _only_scope(res):
+        return res
+    import fullsend  # noqa: PLC0415
+    row = row_for(path)
+    mdl_before = fullsend.model()
+    fs_state = _fs_merge_state(row, project, iid, forge, model=mdl_before)
+    if not fs_state or fs_state.startswith("mismatch|"):
+        return {**res, "fs_scope": fs_state}
+    handoff = fullsend.generation(row)
+    out = scope_rejudge(state, row, res, goal, diff, handoff, sha=state["sha"], target=target, target_oid=target_oid,
+                        strict_issue=True)
+    rec = out.get("scope_rejudged") or out.get("scope_rejudge")
+    if isinstance(rec, dict):
+        rec_mdl = rec.get("model") or ""
+        saved = fs_state if rec_mdl == mdl_before else _fs_merge_state(row, project, iid, forge, model=rec_mdl)
+        merged = {**out, "fs_scope": saved}
+        if isinstance(rec.get("issue_hash"), str):
+            merged["fs_issue"] = rec["issue_hash"]
+        return merged
+    return {**out, "fs_scope": fs_state}
+
+
+def _fs_cache_valid(c, path, project, iid, forge, row=None, *, scoped=False, use_issue_cache=False):
+    """Backstop for callers reusing a fixed cache tag (ident() already keys on Full send state): Full send scope verdicts
+    expire if membership, generation, pinned model or scope evidence changed, and pre-enrollment blocks re-run once eligible."""
+    rejudged = "scope_rejudged" in c or "scope_rejudge" in c
+    pending_rejudge = scoped and not rejudged and bool(c.get("inconclusive")) and "rejudged" not in c and _only_scope(c)
+    if not (rejudged or pending_rejudge):
+        return True
+    if not scoped:
+        return False
+    try:
+        live = row if row is not None else (row_for(path) if path else None)
+        fs_now = _fs_merge_state(live, project, iid, forge)
+    except (OSError, ValueError):
+        return not rejudged
+    if rejudged:
+        if not (bool(fs_now) and not fs_now.startswith("mismatch|") and c.get("fs_scope") == fs_now):
+            return False
+        if "fs_issue" in c:
+            try:
+                body = linked_issue(live, strict=True, use_cache=use_issue_cache)
+                if c["fs_issue"] != hashlib.sha256(body.encode()).hexdigest()[:16]:
+                    return False
+            except _FORGE_ERRORS:
+                if c.get("ok"):
+                    return False
+                ts = _finite_ts(c.get("ts"))
+                return ts is not None and 0 <= (time.time() - ts) < RETRY
+            except Exception:  # noqa: BLE001 - fail closed on unexpected revalidation errors
+                return False
+        return True
+    return not fs_now or c.get("fs_scope") == fs_now
+
+
+def _reuse_merge_cache(c, scoped, project, iid, forge, sha, target, *, path="", row=None, use_issue_cache=False):
     """Return (verdict_or_None, refs_or_None) for a fresh cached merge audit, short-circuiting if closed on the forge."""
-    if not fresh(c):
+    if not fresh(c) or not _fs_cache_valid(c, path, project, iid, forge, row, scoped=scoped, use_issue_cache=use_issue_cache):
         return None, None
     if not scoped or (not c.get("target_oid") and not c.get("ok")):
         return c, None
@@ -1940,7 +2164,7 @@ def merge_audit(path, *, sha, target=None, goal="", project=None, iid=None, forg
     commits checked against the forge, with binary content exposed by --text. An audit that can't read the diff or reach decide
     is saved as {error} (blocking); that and a pass no model looked at are asked again after RETRY."""
     scoped = bool(project and iid and forge and target)
-    hit, refs = (None, None) if refresh else _reuse_merge_cache(cached(path, sha, tag), scoped, project, iid, forge, sha, target)
+    hit, refs = (None, None) if refresh else _reuse_merge_cache(cached(path, sha, tag), scoped, project, iid, forge, sha, target, path=path)
     if hit is not None:
         return hit
     try:
@@ -1977,11 +2201,67 @@ def merge_audit(path, *, sha, target=None, goal="", project=None, iid=None, forg
         state = {"cwd": path, "action": "merge", "sha": sha, **({"retry": time.time_ns()} if refresh else {})}
         res = contracts(state, MERGE_CHECKS, goal=merge_goal, diff=diff, outbound=outbound, scope_review=False)
         res = _merge_rejudge(path, state, res, goal=merge_goal, diff=diff, outbound=outbound)
+        if refs and res.get("inconclusive") and "rejudged" not in res:
+            res = _merge_scope_rejudge(path, state, res, merge_goal, diff, target, refs[2],
+                                       project=project, iid=iid, forge=forge)
         if refs:
             res["target_oid"] = refs[2]
     except Exception as e:  # noqa: BLE001  any failure is a block with its reason, never a pass
         res = {"ok": False, "failed": [], "error": f"{type(e).__name__}: {e}"}
+        if isinstance(refs, tuple) and len(refs) == 3 and refs[2] and not getattr(refs, "closed", False):
+            res["target_oid"] = refs[2]
     return save(path, sha, res, tag)
+
+
+def _finite_ts(v):
+    if not isinstance(v, (int, float)) or isinstance(v, bool):
+        return None
+    try:
+        f = float(v)
+    except OverflowError:
+        return None
+    return f if math.isfinite(f) else None
+
+
+def _quiet_merge_retry(row, mr, res, tag=None):
+    """True while a Full send transient merge-audit failure is inside its one quiet retry window (suppresses early escalation)."""
+    if not (res.get("error") or _retryable_rejudge(res)):
+        return False
+    from _gl import state_io  # noqa: PLC0415
+    import fullsend  # noqa: PLC0415
+    import ws_state  # noqa: PLC0415
+    m = fullsend.entry(row)
+    if not m:
+        return False
+    now = time.time()
+    sha, target = str((mr or {}).get("sha") or ""), str((mr or {}).get("target_branch") or "")
+    target_oid = str(res.get("target_oid") or (mr or {}).get("target_oid") or "")
+    card_key = row.get("card") or m.get("card") or row.get("name")
+    if card_key:
+        hold = (ws_state.load(card_key) or {}).get("rereview_hold")
+        if isinstance(hold, dict) and (hold.get("sha"), hold.get("target")) == (sha, target):
+            hold_retry = _finite_ts(hold.get("retry_at"))
+            return bool(hold.get("quiet")) and hold_retry is not None and now < hold_retry <= now + RETRY + 60
+    path = row.get("path") or ""
+    if not (path and sha):
+        return False
+    marker = state_dir() / f"{key(path, sha, tag if tag is not None else ident(row, mr))}.quiet"
+    try:
+        saved = json.loads(marker.read_text()) if marker.exists() else None
+    except (OSError, ValueError):
+        saved = None
+    saved_retry = _finite_ts(saved.get("retry_at")) if isinstance(saved, dict) else None
+    saved_oid = str(saved.get("target_oid") or "") if isinstance(saved, dict) else ""
+    if saved_retry is not None and saved_retry <= now + RETRY + 60 and not (saved_oid and target_oid and saved_oid != target_oid):
+        return now < saved_retry
+    base_ts = _finite_ts(res.get("ts"))
+    retry_at = (base_ts if base_ts is not None and base_ts <= now else now) + RETRY + 1
+    try:
+        state_io.write_json_atomic(marker, {"retry_at": retry_at, "target_oid": target_oid}, mode=0o600)
+        fullsend.wake(row, retry_at)
+    except OSError:
+        return False
+    return True
 
 
 def merge_verdict(ws, mr):
@@ -1991,17 +2271,32 @@ def merge_verdict(ws, mr):
         return {"ok": False, "failed": [], "closed": True}
     path, sha, tag = ws.get("path") or "", mr.get("sha") or "", ident(ws, mr)
     scoped = bool(ws.get("project") and mr.get("iid") and ws.get("forge") and mr.get("target_branch"))
-    hit, _ = _reuse_merge_cache(cached(path, sha, tag), scoped, ws.get("project"), mr.get("iid"), ws.get("forge"), sha, mr.get("target_branch"))
+    row = {**ws, "mr": mr}
+    hit, _ = _reuse_merge_cache(cached(path, sha, tag), scoped, ws.get("project"), mr.get("iid"), ws.get("forge"), sha, mr.get("target_branch"), path=path, row=row, use_issue_cache=True)
     if hit is not None:
         if not hit.get("ok") and not hit.get("closed"):
             try:
-                escalate({**ws, "mr": mr}, hit)
+                import fullsend  # noqa: PLC0415
+                why = fullsend.peer_hold(row, refresh=True)
+            except Exception as e:  # noqa: BLE001 - fail closed if peer ownership cannot be checked
+                why = f"couldn't check peer ownership: {type(e).__name__}"
+            if why:
+                return {**hit, "peer_hold": why}
+            quiet = False
+            try:
+                quiet = _quiet_merge_retry(row, mr, hit, tag=tag)
+                if not quiet:
+                    escalate(row, hit, tag=tag)
             except Exception:  # a notification failure must not break the scan; the next scan retries
                 pass
+            if quiet:
+                return {**hit, "pending": True}
         return hit
     kick(path, sha, tag=tag, escalate=True, spec={"target": mr.get("target_branch"), "goal": goal_of(ws, mr), "project": ws.get("project"),
                                    "iid": mr.get("iid"), "forge": ws.get("forge"), "name": ws.get("name"),
-                                   "ref": mr.get("ref"), "web_url": mr.get("web_url"), "state": mr.get("state")})
+                                   "id": ws.get("id"), "branch": ws.get("branch"), "card": ws.get("card"),
+                                   "ref": mr.get("ref"), "web_url": mr.get("web_url"), "state": mr.get("state"),
+                                   "source_branch": mr.get("source_branch")})
     return {"ok": False, "failed": [], "pending": True}
 
 
@@ -2382,6 +2677,9 @@ def _cmd_gate_push(path, requested_target, execute, force, recorded=False, expec
     if expected is not None and (not handoff or expected != handoff):
         print("AUDIT ERROR Full send handoff expired before the audit")
         return 4
+    if execute and handoff and (why := fullsend.peer_hold(row, refresh=True)):
+        print(f"AUDIT ERROR {why}: don't push")
+        return 4
     mr = row.get("mr") or {}
     try:
         sha, scoped, refs = _preflight_push_gate(path, row, mr)
@@ -2428,7 +2726,16 @@ def _cmd_gate_push(path, requested_target, execute, force, recorded=False, expec
         return 3
     check_handoff = recorded or (execute and handoff and (scoped or force))
     if check_handoff and (not scoped or (recorded and not force) or not gates.get("ok") or gates["untrusted"]
-                          or res.get("unverified") or not _recorded_push_allowed(row, sha, target_oid, force=force)):
+                          or res.get("unverified")):
+        print("AUDIT ERROR missing or changed Full send push evidence")
+        return 4
+    if execute and handoff and (why := fullsend.peer_hold(row, refresh=True)):
+        print(f"AUDIT ERROR {why}: don't push")
+        return 4
+    if execute and handoff != fullsend.generation(row):
+        print("AUDIT ERROR Full send handoff changed during the audit")
+        return 4
+    if check_handoff and not _recorded_push_allowed(row, sha, target_oid, force=force):
         print("AUDIT ERROR missing or changed Full send push evidence")
         return 4
     if execute and handoff != fullsend.generation(row):
@@ -2540,9 +2847,11 @@ def _cmd_merge(target_arg, req, esc):
     if req:  # from greenlight.py's scan: everything it knew, before last.json has the row
         sp = json.loads(Path(req).read_text())
         Path(req).unlink(missing_ok=True)
-        row = {"path": sp["path"], "name": sp.get("name"), "project": sp.get("project"), "forge": sp.get("forge"), "goal": sp.get("goal"),
+        row = {"path": sp["path"], "name": sp.get("name"), "id": sp.get("id"), "branch": sp.get("branch"),
+               "card": sp.get("card"), "project": sp.get("project"), "forge": sp.get("forge"), "goal": sp.get("goal"),
                "mr": {"sha": sp["sha"], "target_branch": sp.get("target"), "iid": sp.get("iid"),
-                      "ref": sp.get("ref"), "web_url": sp.get("web_url"), "state": sp.get("state")}}
+                      "ref": sp.get("ref"), "web_url": sp.get("web_url"), "state": sp.get("state"),
+                      "source_branch": sp.get("source_branch")}}
         goal, tag = sp.get("goal") or "", sp.get("tag") or ""
     else:
         row = row_for(target_arg)
@@ -2564,8 +2873,10 @@ def _cmd_merge(target_arg, req, esc):
     if res.get("closed"):
         print(json.dumps(res))
         return 0
-    if esc and not res["ok"]:
-        escalate(row, res, tag=tag)
+    if esc and not res["ok"] and not str(res.get("fs_scope") or "").startswith("mismatch|"):
+        import fullsend  # noqa: PLC0415
+        if not fullsend.peer_hold(row, refresh=True) and not _quiet_merge_retry(row, mr, res, tag=tag):
+            escalate(row, res, tag=tag)
     if res["ok"] and mr.get("iid"):  # the scan saw "auditing": merge now, not at the next tick
         import greenlight  # noqa: PLC0415
         greenlight._trigger_verify_microtick(row.get("project"), mr["iid"], workspace=row["path"], reason="mr")

@@ -460,7 +460,32 @@ def diagnostic_ask(row=None, card=None, raw="", *, loop=None, ws=()):
     return {"text": body + f"\nOptions: {' | '.join(shown)}", "options": shown, "shown": shown, "acts": answers,
             # run_fresh reads the current action at launch. Pipeline links can change between retries.
             "loop_snapshot": loop | {"attempts": _attempts(card, row), "failed": _failure_digest(card), "avoid_agent": prev},
+            "asked_why": {"reason": "loop", "bar": None, "tree": ""},
             "raw": raw, "auto": None, "written": False, "loop": loop, "defer": not any_ready}
+
+
+def _not_auto(row, first, raw, *, written, led, looped, local, kind, sure, need, mine, never_auto=False):
+    """Why Greenlight doesn't give the leading answer itself: the first rule that stops it, as a token, or "" when none does.
+    The decision record keeps it (asked_why), so a question you got can be explained without replaying the rules."""
+    if not first or not written:
+        return "unwritten"
+    if not led:
+        return "first_pick_filtered"
+    if looped:
+        return "loop"
+    if local in ("dirty", "rebase", "merging"):
+        return "local_tree"
+    if kind in NEVER_AUTO or kind in DIAL_GUARD_KINDS:
+        return "kind"
+    if not (sure >= need):
+        return "below_bar"
+    if overrides(first, raw) or risky_say(first.get("say")):
+        return "risky"
+    if not mine:
+        return "yours"
+    if never_auto:
+        return "never_auto"
+    return "acted_before" if _acted_before(row, decisions.load()) else ""
 
 
 def compose(text, key, ws, kind, ask, auto_ok=False, *, never_auto=False):
@@ -502,15 +527,16 @@ def compose(text, key, ws, kind, ask, auto_ok=False, *, never_auto=False):
     with contextlib.suppress(Exception):
         import fullsend  # noqa: PLC0415
         local = fullsend.relation(row)
-    local_blocked = local in ("dirty", "rebase", "merging")
-    if (first and led and not looped and not local_blocked and kind_r not in NEVER_AUTO and kind_r not in DIAL_GUARD_KINDS
-            and q["confidence"] >= bar(row, kind_r, first["id"], local=local) and not overrides(first, raw) and not risky_say(first.get("say"))):
-        mine = first["id"] in ACTING or first["id"] == "o0" and kind in TICK_KINDS and (auto_ok or not ask)
-        if mine and not _acted_before(row, decisions.load()):
-            auto = 0
+    need = bar(row, kind_r, first["id"], local=local) if first else None
+    mine = first is not None and (first["id"] in ACTING or first["id"] == "o0" and kind in TICK_KINDS and (auto_ok or not ask))
+    why = _not_auto(row, first, raw, written=bool(written), led=led, looped=bool(looped), local=local, kind=kind_r, sure=q["confidence"],
+                    need=need, mine=mine, never_auto=never_auto)
+    if not why:
+        auto = 0
     shown = [a["label"] for a in answers]
     return {"text": body + (f"\nOptions: {' | '.join(shown)}" if shown else ""), "options": native, "shown": shown, "acts": answers, "raw": text, "auto": auto,
             "written": bool(written), "confidence": conf, "sure": conf if led else None, "kind": kind_r,
+            "asked_why": {"reason": why, "bar": need if need is not None and need <= 1 else None, "tree": local},
             "repo": row.get("project"), "workspace": row.get("name"), "worktree_id": row.get("id")}
 
 

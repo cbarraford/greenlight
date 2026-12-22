@@ -1916,6 +1916,7 @@ def check(
     *,
     full: bool = True,
     only: list[dict[str, Any]] | None = None,
+    skip: list[dict[str, Any]] | None = None,
     ping: Any = None,
     forge: Any = None,
     judge: Any = None,
@@ -1925,7 +1926,8 @@ def check(
     """Watch every active task against the scan rows; one line per thing done. No active task: no reads past tasks.json.
 
     rows: the whole scan (last.json's rows). full: a full tick (a micro-tick never decides a workspace is gone).
-    only: a micro-tick's own rows: only tasks about them are looked at. Every looked-at task's done_when and movement are
+    only: a micro-tick's own rows: only tasks about them are looked at. skip: rows held back (e.g. peer-driven PRs):
+    tasks about them are skipped so this host never pings about them. Every looked-at task's done_when and movement are
     tested on the rows each tick (free); a task whose next_check passed also gets forge lookups, System One (`manual`,
     daily) and the stall/gone check. ping(text, key, ws, kind), forge(kind, project, number, forge) -> state,
     judge(state, question) -> {value, prob} and resolve(key, why) come from orchestrate.py (left out: that part is skipped)."""
@@ -1934,6 +1936,8 @@ def check(
     active = [t for t in all_recs if t.get("status") in ACTIVE_STATUSES]
     if only is not None:
         active = [t for t in active if _about(t, rows, only)]
+    if skip:
+        active = [t for t in active if not _about(t, rows, skip)]
     if not active:
         return []
     ts = int(time.time() if now is None else now)

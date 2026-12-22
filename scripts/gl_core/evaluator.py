@@ -511,9 +511,13 @@ def blocked_merge(mr: dict[str, Any], opts: Any) -> tuple[str, str, Any]:
 
 def audited_merge(ws: dict[str, Any], mr: dict[str, Any], merge: list[str], *, full_send: bool = False, gl: Any) -> tuple[str, str, Any]:
     """Pin both reviewed head and audited base for any unattended merge route."""
+    if why := gl._mod("fullsend").peer_hold({**ws, "mr": mr}):
+        return "dependency", f"waiting on another host: {why}", None
     proj, iid, base = ws["project"], mr["iid"], mr.get("target_branch")
     github = ws.get("forge") == "github"
     v = gl._audit_merge_verdict(ws, mr)
+    if why := v.get("peer_hold"):
+        return "dependency", f"waiting on another host: {why}", None
     if v.get("closed"):
         return "done", "already merged or closed", None
     pin = (

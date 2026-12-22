@@ -446,11 +446,13 @@ def test_asks_bar_and_yolo_safety_boundaries(fs_env, tmp_path, monkeypatch):
     # Safe tell auto-answers in YOLO mode even at 0.35 confidence
     q_ok = asks.compose("CI failed.\nOptions: retry | leave it", "@stuck:ws-asks", [row["id"]], "agent-stuck", False)
     assert q_ok["auto"] == 0
+    assert q_ok["asked_why"]["reason"] == ""
 
     # Hard safety boundary 1: merge-held, signoff, and keep-draft NEVER auto-answer even in YOLO
     for gate_kind in ("merge-held", "signoff", "keep-draft"):
         q_gate = asks.compose("Held gate.\nOptions: proceed | keep waiting", f"@{gate_kind}:ws-asks", [row["id"]], gate_kind, False)
         assert q_gate["auto"] is None
+        assert q_gate["asked_why"]["reason"] == "kind"
 
     # Hard safety boundary 1b: diverged keeps >= SURE (0.9) floor and honors stricter bars (1.0 -> inf);
     # dirty, rebase, and merging NEVER auto-answer in YOLO even at 0.99 confidence
@@ -459,6 +461,7 @@ def test_asks_bar_and_yolo_safety_boundaries(fs_env, tmp_path, monkeypatch):
     q_div_low = asks.compose("Local branch hold.\nOptions: Push it | Leave it", fullsend.hold_key(row, "deadbeef", "diverged"),
                              [row["id"]], "agent-stuck", True, auto_ok=True)
     assert q_div_low["auto"] is None  # 0.35 < 0.90 floor even in YOLO
+    assert q_div_low["asked_why"] == {"reason": "below_bar", "bar": asks.SURE, "tree": "diverged"}
     # Stricter written_bar (1.0) and min_confidence (1.0) on diverged are NEVER lowered to 0.9
     autonomy.set_written_bar(1.0, repo="acme/repo")
     assert asks.bar(row, "agent-stuck", "tell") == float("inf")
@@ -466,6 +469,7 @@ def test_asks_bar_and_yolo_safety_boundaries(fs_env, tmp_path, monkeypatch):
     q_div_strict = asks.compose("Local branch hold.\nOptions: Push it | Leave it", fullsend.hold_key(row, "deadbeef", "diverged"),
                                 [row["id"]], "agent-stuck", True, auto_ok=True)
     assert q_div_strict["auto"] is None
+    assert q_div_strict["asked_why"]["bar"] is None  # never: not a number JSON can hold
     autonomy.set_written_bar("off", repo="acme/repo")
     fullsend.set_min_confidence(1.0)
     assert asks.bar(row, "agent-stuck", "tell") == float("inf")
@@ -509,3 +513,98 @@ def test_asks_bar_and_yolo_safety_boundaries(fs_env, tmp_path, monkeypatch):
     monkeypatch.setattr(asks, "_ask_model", lambda *a, **kw: None)
     q_plain = asks.compose("CI failed.\nOptions: retry | leave it", "@stuck:ws-asks", [row["id"]], "agent-stuck", False)
     assert q_plain["auto"] is None
+    assert q_plain["asked_why"]["reason"] == "unwritten"
+
+
+def test_asked_why_persisted_through_ping_and_send_composed(gl_home, tmp_path, monkeypatch):
+    """Real-path persistence of asked_why through greenlight.ping, _send_composed, reuse, loop, never_auto and late holds."""
+    import asks
+    import autonomy
+    import decisions
+    import fullsend
+    import greenlight
+
+    wt = tmp_path / "wt-why"
+    wt.mkdir()
+    row = {
+        "id": "ws-why", "name": "ws-why", "card": "ws-why", "path": str(wt),
+        "project": "acme/repo", "branch": "feat", "next": {"step": "ci_green", "owner": "me"},
+    }
+    fullsend.set_member(str(wt), "ws-why", "ws-why", True, wid="ws-why", branch="feat")
+    fullsend.set_min_confidence("yolo")
+    monkeypatch.setattr(autonomy, "resolve_row", lambda *a, **kw: row)
+    monkeypatch.setattr(asks, "facts", lambda *a, **kw: {"goal": "Ship", "stage": "ci_green"})
+    monkeypatch.setattr(fullsend, "relation", lambda *a: "synchronized")
+    monkeypatch.setattr(greenlight, "outbox", lambda *a, **kw: None)
+
+    safe_reply = {
+        "question": "Re-run the flaky test suite?",
+        "answers": [
+            {"id": "tell", "label": "Re-run tests", "does": "Runs pytest.", "say": "Run pytest."},
+            dict(asks.LEAVE),
+        ],
+        "first_kept": True,
+        "confidence": 0.95,
+    }
+    monkeypatch.setattr(asks, "_ask_model", lambda *a, **kw: safe_reply)
+
+    # 1. never_auto=True persists reason="never_auto" on an otherwise auto-answerable question
+    res_na = greenlight.ping("CI failed.\nOptions: retry | leave it", "@stuck:ws-why:na", ["ws-why"],
+                             kind="agent-stuck", ask=True, never_auto=True, dedupe=False)
+    rec_na = next(r for r in decisions.load() if r["id"] == res_na["asked"])
+    assert rec_na["asked_why"]["reason"] == "never_auto"
+
+    # 2. never_auto=True does NOT clobber a more specific reason (e.g. below_bar)
+    monkeypatch.setattr(asks, "_ask_model", lambda *a, **kw: {**safe_reply, "confidence": 0.1})
+    fullsend.set_min_confidence(0.9)
+    res_bar = greenlight.ping("CI failed.\nOptions: retry | leave it", "@stuck:ws-why:bar", ["ws-why"],
+                              kind="agent-stuck", ask=True, never_auto=True, dedupe=False)
+    rec_bar = next(r for r in decisions.load() if r["id"] == res_bar["asked"])
+    assert rec_bar["asked_why"]["reason"] == "below_bar"
+
+    # 3. Reused question persists reason="reuse"
+    res_reuse = greenlight.ping("CI failed again.", "@stuck:ws-why:reuse", ["ws-why"],
+                                kind="agent-stuck", ask=True, reuse=rec_bar, dedupe=False)
+    rec_reuse = next(r for r in decisions.load() if r["id"] == res_reuse["asked"])
+    assert rec_reuse["asked_why"]["reason"] == "reuse"
+
+    # 4. _drop_looped_auto sets reason="loop" when dropping auto
+    monkeypatch.setattr(autonomy, "loop_state", lambda *a, **kw: {"step": "ci_green", "tries": 3})
+    dropped = greenlight._drop_looped_auto({"auto": 0, "asked_why": {"reason": "", "bar": 0.9, "tree": ""}},
+                                           "agent-stuck", ["ws-why"], "CI failed", autonomy)
+    assert dropped["auto"] is None and dropped["asked_why"]["reason"] == "loop"
+
+    # 5. Late scan_moved and outcome_held in _send_composed update the persisted record's asked_why.reason
+    q_auto = {
+        "text": "Re-run?\nOptions: Re-run tests | Leave it", "raw": "CI failed",
+        "options": ["retry", "leave it"], "shown": ["Re-run tests", "Leave it"],
+        "acts": safe_reply["answers"], "auto": 0, "confidence": 0.95, "sure": 0.95,
+        "kind": "agent-stuck", "repo": "other/repo", "workspace": "ws-why", "worktree_id": "ws-why",
+        "asked_why": {"reason": "", "bar": 0.9, "tree": "synchronized"},
+    }
+    res_moved = greenlight._send_composed(q_auto, "@stuck:ws-why:moved", ["ws-why"], ["ws-why"], "agent-stuck", {})
+    rec_moved = next(r for r in decisions.load() if r["id"] == res_moved["asked"])
+    assert rec_moved["asked_why"]["reason"] == "scan_moved"
+
+    q_held = {**q_auto, "repo": "acme/repo"}
+    monkeypatch.setattr(greenlight, "_composed_matches", lambda *a, **kw: True)
+    monkeypatch.setattr(greenlight, "_outcome_held", lambda *a, **kw: True)
+    res_held = greenlight._send_composed(q_held, "@stuck:ws-why:held", ["ws-why"], ["ws-why"], "agent-stuck", {})
+    rec_held = next(r for r in decisions.load() if r["id"] == res_held["asked"])
+    assert rec_held["asked_why"]["reason"] == "outcome_held"
+
+    # 6. compose exception falls back to caller's question and records compose_error
+    def boom(*a, **kw):
+        raise RuntimeError("compose boom")
+    monkeypatch.setattr(asks, "compose", boom)
+    res_err = greenlight.ping("CI failed.\nOptions: retry | leave it", "@stuck:ws-why:err", ["ws-why"],
+                              kind="agent-stuck", ask=True, dedupe=False)
+    rec_err = next(r for r in decisions.load() if r["id"] == res_err["asked"])
+    assert rec_err["asked_why"]["reason"] == "compose_error"
+
+    # 7. NaN confidence cannot pass _not_auto threshold
+    assert asks._not_auto(
+        row, safe_reply["answers"][0], "CI failed",
+        written=True, led=True, looped=False, local="synchronized",
+        kind="agent-stuck", sure=float("nan"), need=0.5, mine=True,
+    ) == "below_bar"

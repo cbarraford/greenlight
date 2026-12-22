@@ -113,6 +113,98 @@ def test_malformed_members_file_is_no_member(gl_home: Path) -> None:
     assert fullsend.member(card="nope") is None and dash._full_send_fields({"path": "/y", "card": "y"})["full_send"] is False
 
 
+def test_a_pr_another_host_drives_is_left_to_it(gl_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Refused when it's handed over here, waiting (no plan, no question) when the other host took it later, refused at the push gate."""
+    import audit
+    import peers
+    wt = tmp_path / "wt-7"
+    wt.mkdir()
+    row = _row(str(wt))
+    (gl_home / "last.json").write_text(json.dumps({"ts": int(time.time()), "rows": [row]}))
+    ws_state.observe(row)
+    state = [("far", "drives")]
+    monkeypatch.setattr(peers, "driver", lambda url, since=None, refresh=False, **_kw: state[0])
+    refused = dash.fullsend_op("on", "ws-7")
+    assert refused["ok"] is False and "far already drives this PR" in refused["error"] and not fullsend.members()
+    state[0] = ("far", "unreachable")  # it can't be asked: handed over, and each tick asks before it acts
+    assert dash.fullsend_op("on", "ws-7")["full_send"]
+    for state[0], why in ((("far", "unreachable"), "Can't reach far"), (("far", "drives"), "far already drives this PR")):
+        assert orchestrate.ours([row]) == []
+        assert why in ws_state.load(row["card"])["full_send_wait"]["why"] and not decisions.load()
+    monkeypatch.setattr(audit, "refresh_stale_scan", lambda *a: row)
+    monkeypatch.setattr(audit, "_preflight_push_gate", lambda *a: pytest.fail("the gate went on"))
+    assert audit._cmd_gate_push(str(wt), None, True, False) == 4
+    state[0] = None
+    assert orchestrate.ours([row]) == [row]
+    state[0] = ("far", "drives")
+    dash.fullsend_op("off", "ws-7")
+    assert orchestrate.ours([row]) == [row]  # not in full send here: as before
+
+
+def test_a_tick_never_acts_on_a_pr_another_host_drives(gl_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The whole tick: an answer already given here launches nothing and nothing is asked, until the PR is this host's again."""
+    import asks
+    import peers
+    wt = tmp_path / "wt-7"
+    wt.mkdir()
+    row = _row(str(wt))
+    row["mr"]["web_url"] = "https://github.com/octo/greenlight/pull/7"
+    row["next"]["owner"] = "me"
+    (gl_home / "last.json").write_text(json.dumps({"ts": int(time.time()), "rows": [row]}))
+    fullsend.set_member(row["path"], row["name"], row["card"], True, wid=row["id"], branch="b7")
+    acts = [{"id": "fix", "label": "Send it back", "does": "", "say": "Fix it"}, {"id": "leave", "label": "Leave it", "does": "", "say": ""}]
+    decisions.asked("ws-7: what next?", "ping", "@stuck:ws-7:x", [row["id"]], "agent-stuck",
+                    extra={"options": [], "shown": [a["label"] for a in acts], "acts": acts})
+    with decisions.book() as recs:
+        decisions.settle(recs[-1], "Send it back", "inbox", enqueue=False)
+    import tasks
+    old_ts = int(time.time()) - 3600 * 48
+    t = tasks.add("Watch PR #7", links=[row["mr"]["web_url"]], done_when="mr_merged", next_check=old_ts, now=old_ts)
+    assert t["id"]
+    ran, pinged, here = [], [], [("far", "drives")]
+    monkeypatch.setattr(peers, "driver", lambda url, since=None, refresh=False, **_kw: here[0])
+    monkeypatch.setattr(asks, "_do", lambda r, act, by, snapshot=None: ran.append(act["id"]))
+    monkeypatch.setattr(greenlight, "ping", lambda *a, **kw: pinged.append(a[0]))
+    monkeypatch.setattr(greenlight, "orca", lambda *a, **kw: {"worktrees": [{"worktreeId": row["id"], "comment": row["comment"], "branch": "b7", "agents": []}]})
+    monkeypatch.setattr(orchestrate, "script", lambda *a, **kw: (0, ""))
+    monkeypatch.setattr(orchestrate, "phase_auth", list)
+    monkeypatch.setattr(orchestrate, "dispatch", lambda *a, **kw: pytest.fail("launched an agent"))
+    out = orchestrate.tick()
+    assert not ran and not pinged and "error" not in out, out
+    assert "far already drives this PR" in ws_state.load(row["card"])["full_send_wait"]["why"]
+    here[0] = None
+    monkeypatch.setattr(orchestrate, "plan_tick", lambda *a, **kw: [])
+    orchestrate.tick()
+    assert ran == ["fix"]  # the control: the same answer runs once the PR is this host's
+    assert pinged  # the stalled task also fires once the PR is this host's
+
+
+def test_audited_merge_waits_when_peer_drives_pr(gl_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """During scan, audited_merge does not kick a merge audit or escalate when another host drives the Full send PR."""
+    import peers
+    from gl_core import evaluator
+    wt = tmp_path / "wt-7"
+    wt.mkdir()
+    row = _row(str(wt))
+    row["mr"]["web_url"] = "https://github.com/octo/greenlight/pull/7"
+    fullsend.set_member(row["path"], row["name"], row["card"], True, wid=row["id"], branch="b7")
+    monkeypatch.setattr(peers, "driver", lambda url, since=None, refresh=False, **_kw: ("far", "drives"))
+    monkeypatch.setattr(greenlight, "_audit_merge_verdict", lambda *a, **kw: pytest.fail("must not run merge audit"))
+    owner, why, cmd = evaluator.audited_merge(row, row["mr"], ["gh", "pr", "merge"], full_send=True, gl=greenlight)
+    assert owner == "dependency" and "far already drives this PR" in why and cmd is None
+
+
+def test_board_json_says_which_rows_are_in_full_send(gl_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(dash, "live_agents", lambda: (_ for _ in ()).throw(OSError("no live listing")))  # the saved scan alone
+    wt = tmp_path / "wt-7"
+    wt.mkdir()
+    row = _row(str(wt))
+    (gl_home / "last.json").write_text(json.dumps({"ts": int(time.time()), "rows": [row]}))
+    assert [r["full_send"] for r in dash.board_json()["rows"]] == [""]
+    fullsend.set_member(row["path"], row["name"], row["card"], True, wid=row["id"], branch=fullsend._branch(row))
+    assert [r["full_send"] for r in dash.board_json()["rows"]] == [fullsend.entry(row)["since"]]
+
+
 def test_dash_op_on_off_restores_steward_and_logs(gl_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     wt = tmp_path / "wt-7"
     wt.mkdir()
@@ -4961,6 +5053,7 @@ def test_reviewed_push_keeps_backup_and_lease(rewrite_review_case, monkeypatch, 
         assert git("status", "--short") == "AA feature"
         (Path(r["path"]) / "feature").write_text("two and one\n")
         git("add", "feature")
+        monkeypatch.setenv("GIT_EDITOR", "true")  # GIT_EDITOR overrides -c core.editor=true in non-interactive shells
         git("-c", "core.editor=true", "rebase", "--continue")
         assert git("show", "HEAD:flake") == "fix"
     else:
@@ -5068,6 +5161,277 @@ def test_rewrite_review_ambiguous_verdict_asks_owner(rewrite_review_case, raw, e
     question, = _asks()
     assert expected in question["question"] and decisions.is_open(question)
     assert not fullsend.rebase_matches(r, git("rev-parse", "HEAD"), git("rev-parse", "origin/main"))
+
+
+def _big_squash(r, git, files, old_merge=False):
+    """The old PR adds `files`, the rewrite squashes them onto a target that moved. Returns (head, target)."""
+    root = Path(r["path"])
+    git("reset", "--hard", r["mr"]["sha"])
+    for name, text in files.items():
+        (root / name).write_text(text)
+    git("add", "-A")
+    git("commit", "-m", "Big files")
+    if old_merge:
+        git("merge", "--no-edit", "origin/main")
+    old = git("rev-parse", "HEAD")
+    r["mr"]["sha"] = old
+    git("update-ref", "refs/remotes/origin/b7", old)
+    git("reset", "--hard", "origin/main")
+    git("merge", "--squash", old)
+    git("commit", "-m", "All of it")
+    return git("rev-parse", "HEAD"), git("rev-parse", "origin/main")
+
+
+def _evidence(prompt):
+    return json.loads(prompt.splitlines()[-1])
+
+
+def _asks_compact(monkeypatch, replies):
+    """Record every reviewer question, and answer them in turn from `replies` (the last one repeats)."""
+    import harness
+    calls = []
+
+    def ask(prompt, **kwargs):
+        calls.append(prompt)
+        kwargs["timing"]["harness"] = "claude"
+        return json.dumps(replies[min(len(calls), len(replies)) - 1])
+    monkeypatch.setattr(harness, "ask", ask)
+    return calls
+
+
+YES, NO = {"approve": True, "findings": ""}, {"approve": False, "findings": "Dropped work"}
+
+
+@pytest.mark.parametrize("old_merge", [False, True], ids=["linear", "merge-in-old-range"])
+def test_rewrite_review_falls_back_to_what_the_rewrite_changed(rewrite_review_case, monkeypatch, old_merge):
+    """A rewrite too big to send whole is judged on its difference from Git's own merge: nothing here, then one dropped line."""
+    import rewrite_review
+    r, git, _, _, _ = rewrite_review_case
+    head, target = _big_squash(r, git, {"big": "line\n" * 30000}, old_merge)
+    calls = _asks_compact(monkeypatch, [YES])
+    assert rewrite_review.review(r, head, target) is True and len(calls) == 1
+    seen = _evidence(calls[0])
+    assert "exactly that merge" in seen["changes"] and seen["part"] == "1 of 1" and "Fix a CI flake" in seen["old commits"]
+    assert fullsend.rebase_matches(r, head, target)
+    git("rm", "-q", "flake")
+    git("commit", "--amend", "--no-edit")
+    calls = _asks_compact(monkeypatch, [NO])
+    dropped = git("rev-parse", "HEAD")
+    assert rewrite_review.review(r, dropped, target) == "Dropped work" and "\n-fix" in _evidence(calls[0])["changes"]
+    assert not fullsend.rebase_matches(r, dropped, target)
+
+
+def test_rewrite_review_parts_must_all_be_approved(rewrite_review_case, monkeypatch):
+    import rewrite_review
+    r, git, _, _, _ = rewrite_review_case
+    files = {f"big{i}": f"line {i}\n" * 7000 for i in range(3)}
+    _, target = _big_squash(r, git, files)
+    git("rm", "-q", *files)
+    git("commit", "--amend", "--no-edit")
+    head = git("rev-parse", "HEAD")
+    calls = _asks_compact(monkeypatch, [YES, NO])
+    assert rewrite_review.review(r, head, target) == "Dropped work" and len(calls) == 2
+    assert not fullsend.rebase_matches(r, head, target)
+    calls = _asks_compact(monkeypatch, [YES])
+    assert rewrite_review.review(r, head, target) is True
+    parts = [_evidence(c) for c in calls]
+    assert [p["part"] for p in parts] == [f"{i} of {len(parts)}" for i in range(1, len(parts) + 1)] and len(parts) > 1
+    assert all(len(c.splitlines()[-1].encode()) <= rewrite_review.LIMIT for c in calls)
+    assert all(sum(f"a/{name} " in p["changes"] for p in parts) == 1 for name in files)
+    # Multi-part review approved by two different non-builder harnesses is refused with no receipt
+    import harness
+    binding = rewrite_review._binding(r, head, target)
+    assert binding is not None
+    rewrite_review._file(binding).unlink()
+    assert not fullsend.rebase_matches(r, head, target)
+    harnesses = iter(["claude", "agy", "claude", "claude"])
+    monkeypatch.setattr(harness, "ask", lambda p, **kw: (kw["timing"].__setitem__("harness", next(harnesses)), json.dumps(YES))[1])
+    events = []
+    monkeypatch.setattr(rewrite_review.diag, "event", lambda *a, **kw: events.append(kw))
+    assert rewrite_review.review(r, head, target) is None
+    assert events and events[-1]["reason"] == "no_reviewer" and not fullsend.rebase_matches(r, head, target)
+    # Explicit findings from a second eligible non-builder harness are preserved rather than discarded
+    replies = iter([("claude", YES), ("agy", NO)])
+    monkeypatch.setattr(harness, "ask", lambda p, **kw: (lambda h, rep: (kw["timing"].__setitem__("harness", h), json.dumps(rep))[1])(*next(replies)))
+    assert rewrite_review.review(r, head, target) == "Dropped work"
+    assert not fullsend.rebase_matches(r, head, target)
+
+
+def test_rewrite_review_rejects_custom_merge_driver(rewrite_review_case, monkeypatch):
+    """A .gitattributes merge=ours driver could silently drop conflicting old PR changes in merge-tree."""
+    import rewrite_review
+    r, git, _, _, _ = rewrite_review_case
+    # Put merge=ours in target's .gitattributes and create a conflict on flake
+    git("checkout", "-q", "-B", "tip", "origin/main")
+    (Path(r["path"]) / ".gitattributes").write_text("flake merge=ours\n")
+    (Path(r["path"]) / "flake").write_text("target\n")
+    git("add", ".gitattributes", "flake")
+    git("commit", "-m", "Add merge=ours driver")
+    git("update-ref", "refs/remotes/origin/main", "HEAD")
+    target = git("rev-parse", "HEAD")
+    git("checkout", "-q", "-B", "b7", r["mr"]["sha"])
+    (Path(r["path"]) / "big").write_text("line\n" * 30000)
+    git("add", "big")
+    git("commit", "-m", "Big")
+    old = r["mr"]["sha"] = git("rev-parse", "HEAD")
+    git("update-ref", "refs/remotes/origin/b7", old)
+    git("reset", "--hard", target)
+    git("checkout", old, "--", "big")
+    git("commit", "-m", "Dropped flake under merge=ours")
+    head = git("rev-parse", "HEAD")
+    events = []
+    monkeypatch.setattr(rewrite_review.diag, "event", lambda *a, **kw: events.append(kw))
+    assert rewrite_review.review(r, head, target) is None
+    assert events and events[-1]["reason"] == "merge_driver" and not fullsend.rebase_matches(r, head, target)
+
+
+def test_rewrite_review_shows_both_sides_of_a_conflict(rewrite_review_case, monkeypatch):
+    import rewrite_review
+    r, git, _, _, _ = rewrite_review_case
+    (Path(r["path"]) / "feature").write_text("theirs\n")  # the target now has its own `feature`: both sides added one
+    git("checkout", "-q", "-B", "tip", "origin/main")
+    (Path(r["path"]) / "feature").write_text("target version\n")
+    git("add", "feature")
+    git("commit", "-m", "Target's feature")
+    git("update-ref", "refs/remotes/origin/main", "HEAD")
+    target = git("rev-parse", "HEAD")
+    git("checkout", "-q", "-B", "b7", r["mr"]["sha"])
+    (Path(r["path"]) / "big").write_text("line\n" * 30000)
+    git("add", "big")
+    git("commit", "-m", "Big")
+    old = r["mr"]["sha"] = git("rev-parse", "HEAD")
+    git("update-ref", "refs/remotes/origin/b7", old)
+    git("reset", "--hard", target)
+    git("checkout", old, "--", "big", "flake")
+    git("commit", "-m", "Kept the target's feature")
+    calls = _asks_compact(monkeypatch, [NO])
+    assert rewrite_review.review(r, git("rev-parse", "HEAD"), target) == "Dropped work"
+    seen = _evidence(calls[0])
+    assert "CONFLICT" in seen["merge notes"] and "-one" in seen["changes"] and "-<<<<<<<" in seen["changes"]
+
+
+_TEST_CRED = "pass" + 'word = "' + "A" * 16 + '"'  # dummy placeholder for audit.secrets() coverage
+
+
+@pytest.mark.parametrize("case,reason", [("binary", "binary"), ("huge", "too_big"), ("secret", "unsafe_text"), ("merge", "merge_commit")])
+def test_rewrite_review_says_why_it_gave_up(rewrite_review_case, monkeypatch, case, reason):
+    import rewrite_review
+    r, git, _, _, _ = rewrite_review_case
+    text = {"binary": "line\n" * 30000, "huge": "line\n" * 30000, "merge": "line\n" * 30000,
+            "secret": "line\n" * 30000 + _TEST_CRED + "\n"}[case]
+    head, target = _big_squash(r, git, {"big": text})
+    if case == "merge":
+        git("checkout", "-q", "-b", "side", target)
+        git("commit", "--allow-empty", "-m", "Side")
+        git("checkout", "-q", "b7")
+        git("merge", "--no-ff", "--no-edit", "side")
+    elif case == "binary":
+        (Path(r["path"]) / "blob").write_bytes(b"\0\1\2")
+        git("add", "blob")
+        git("commit", "--amend", "--no-edit")
+    else:
+        git("rm", "-q", "big")
+        git("commit", "--amend", "--no-edit")
+        if case == "secret":
+            (Path(r["path"]) / "note").write_text(text.splitlines()[-1] + "\n")
+            git("add", "note")
+            git("commit", "--amend", "--no-edit")
+            (Path(r["path"]) / "big").write_text("line\n" * 30000)
+            git("add", "big")
+            git("commit", "--amend", "--no-edit")
+    calls, events = _asks_compact(monkeypatch, [YES]), []
+    monkeypatch.setattr(rewrite_review.diag, "event", lambda kind, **kw: events.append(kw))
+    assert rewrite_review.review(r, git("rev-parse", "HEAD"), target) is None and not calls
+    assert [e["reason"] for e in events if e.get("guard") == "rewrite"] == [reason]
+
+
+def test_rewrite_review_rejects_merge_default_driver_and_old_range_secret(rewrite_review_case, monkeypatch):
+    """Custom merge config/head attributes are rejected, and secrets never fall back to compact review."""
+    import rewrite_review
+    r, git, _, _, _ = rewrite_review_case
+    orig_old = r["mr"]["sha"]
+    head, target = _big_squash(r, git, {"big": "line\n" * 30000})
+    for cfg_key, cfg_val in (("merge.default", "ours"), ("merge.text.driver", "true")):
+        git("config", cfg_key, cfg_val)
+        calls, events = _asks_compact(monkeypatch, [YES]), []
+        monkeypatch.setattr(rewrite_review.diag, "event", lambda kind, **kw: events.append(kw))
+        assert rewrite_review.review(r, head, target) is None and not calls
+        assert [e["reason"] for e in events if e.get("guard") == "rewrite"] == ["merge_driver"]
+        git("config", "--unset", cfg_key)
+
+    # Head-only .gitattributes merge=ours is rejected as merge_driver
+    (Path(r["path"]) / ".gitattributes").write_text("big merge=ours\n")
+    git("add", ".gitattributes")
+    git("commit", "--amend", "--no-edit")
+    head_h = git("rev-parse", "HEAD")
+    calls, events = _asks_compact(monkeypatch, [YES]), []
+    monkeypatch.setattr(rewrite_review.diag, "event", lambda kind, **kw: events.append(kw))
+    assert rewrite_review.review(r, head_h, target) is None and not calls
+    assert [e["reason"] for e in events if e.get("guard") == "rewrite"] == ["merge_driver"]
+
+    # Placeholder matching audit.secrets() preserved across the rewrite (absent from compact tree diff) must be rejected as unsafe_text without compact fallback
+    git("reset", "--hard", target)
+    (Path(r["path"]) / "cfg").write_text(_TEST_CRED + "\n")
+    git("add", "cfg")
+    git("commit", "-m", "Add cfg")
+    old = r["mr"]["sha"] = git("rev-parse", "HEAD")
+    git("update-ref", "refs/remotes/origin/b7", old)
+    git("reset", "--hard", target)
+    (Path(r["path"]) / "cfg").write_text(_TEST_CRED + "\n")
+    git("add", "cfg")
+    git("commit", "-m", "Squashed cfg")
+    calls, events = _asks_compact(monkeypatch, [YES]), []
+    monkeypatch.setattr(rewrite_review.diag, "event", lambda kind, **kw: events.append(kw))
+    assert rewrite_review.review(r, git("rev-parse", "HEAD"), target) is None and not calls
+    assert [e["reason"] for e in events if e.get("guard") == "rewrite"] == ["unsafe_text"]
+
+    # Same case with a merge commit in the old range must also be rejected as unsafe_text (never bypassed via old_merge)
+    r["mr"]["sha"] = orig_old
+    head_m, target_m = _big_squash(r, git, {"big": "line\n" * 30000, "cfg": _TEST_CRED + "\n"}, old_merge=True)
+    calls, events = _asks_compact(monkeypatch, [YES]), []
+    monkeypatch.setattr(rewrite_review.diag, "event", lambda kind, **kw: events.append(kw))
+    assert rewrite_review.review(r, head_m, target_m) is None and not calls
+    assert [e["reason"] for e in events if e.get("guard") == "rewrite"] == ["unsafe_text"]
+
+    # Intermediate commit adding then removing a flagged value in target..head under old_merge is still rejected as unsafe_text
+    r["mr"]["sha"] = orig_old
+    _, target_im = _big_squash(r, git, {"big": "line\n" * 30000}, old_merge=True)
+    (Path(r["path"]) / "transient").write_text(_TEST_CRED + "\n")
+    git("add", "transient")
+    git("commit", "-m", "Add transient cfg")
+    git("rm", "-q", "transient")
+    git("commit", "-m", "Remove transient cfg")
+    head_im = git("rev-parse", "HEAD")
+    calls, events = _asks_compact(monkeypatch, [YES]), []
+    monkeypatch.setattr(rewrite_review.diag, "event", lambda kind, **kw: events.append(kw))
+    assert rewrite_review.review(r, head_im, target_im) is None and not calls
+    assert [e["reason"] for e in events if e.get("guard") == "rewrite"] == ["unsafe_text"]
+
+    # Intermediate commit adding then removing a binary file in range-diff (no old merge) is rejected as binary
+    r["mr"]["sha"] = orig_old
+    git("reset", "--hard", orig_old)
+    git("update-ref", "refs/remotes/origin/b7", orig_old)
+    base_b = git("merge-base", orig_old, "origin/main")
+    git("update-ref", "refs/remotes/origin/main", base_b)
+    (Path(r["path"]) / "transient.bin").write_bytes(b"\0\1\2\3")
+    git("add", "transient.bin")
+    git("commit", "-m", "Add transient binary")
+    git("rm", "-q", "transient.bin")
+    git("commit", "-m", "Remove transient binary")
+    head_bin = git("rev-parse", "HEAD")
+    calls, events = _asks_compact(monkeypatch, [YES]), []
+    monkeypatch.setattr(rewrite_review.diag, "event", lambda kind, **kw: events.append(kw))
+    assert rewrite_review.review(r, head_bin, base_b) is None and not calls
+    assert [e["reason"] for e in events if e.get("guard") == "rewrite"] == ["binary"]
+
+    # Failed rev-list returns unreadable and never falls back to _compact()
+    real_git = rewrite_review.audit.git
+    monkeypatch.setattr(rewrite_review.audit, "git", lambda p, *a: None if a[:2] == ("rev-list", "--merges") else real_git(p, *a))
+    monkeypatch.setattr(rewrite_review, "_compact", lambda *a: (_ for _ in ()).throw(AssertionError("compact must not run")))
+    events = []
+    monkeypatch.setattr(rewrite_review.diag, "event", lambda kind, **kw: events.append(kw))
+    assert rewrite_review.review(r, head_bin, base_b) is None
+    assert [e["reason"] for e in events if e.get("guard") == "rewrite"] == ["unreadable"]
 
 
 def test_rewrite_review_exposes_ignored_gitlink(rewrite_review_case):
@@ -5311,3 +5675,339 @@ def test_prune_drops_hand_parked_member_and_park_on_leaves_fullsend(gl_home, tmp
     assert res["ok"] is True and "(parked)" in res["goal"]
     assert fullsend.member(str(wt)) is None
     assert not ws_state.load("ws-parked").get("steward")
+
+
+def test_rewrite_review_blocks_quoted_secrets_and_range_diff_binary_and_exposes_intermediate_commits(rewrite_review_case, monkeypatch):
+    """Quoted secrets cannot bypass screening via JSON escaping, range-diff binaries are caught, and compact review exposes intermediate commits."""
+    import rewrite_review
+    r, git, _, _, _ = rewrite_review_case
+    quoted_cred = "pass" + 'word = "' + "A" * 16 + '"\n'
+    # 1. Full prompt rejects quoted credential (previously missed after JSON-escaping quotes)
+    (Path(r["path"]) / "cfg.py").write_text(quoted_cred)
+    git("add", "cfg.py")
+    git("commit", "-qm", "Add quoted cred")
+    head, target = git("rev-parse", "HEAD"), git("rev-parse", "origin/main")
+    calls, events = _asks_compact(monkeypatch, [YES]), []
+    monkeypatch.setattr(rewrite_review.diag, "event", lambda kind, **kw: events.append(kw))
+    assert rewrite_review.review(r, head, target) is None and not calls
+    assert [e["reason"] for e in events if e.get("guard") == "rewrite"] == ["unsafe_text"]
+
+    # 2a. Compact prompt on a multi-commit rebase exposes add-then-remove intermediate commits to the reviewer
+    orig_sha = r["mr"]["sha"]
+    git("reset", "--hard", orig_sha)
+    (Path(r["path"]) / "big").write_text("line\n" * 30000)
+    git("add", "big")
+    git("commit", "-qm", "Large unchanged commit")
+    old_big = r["mr"]["sha"] = git("rev-parse", "HEAD")
+    git("update-ref", "refs/remotes/origin/b7", old_big)
+    git("checkout", "-q", "-B", "tip", "origin/main")
+    (Path(r["path"]) / "other").write_text("target change\n")
+    git("add", "other")
+    git("commit", "-qm", "Advance target")
+    git("update-ref", "refs/remotes/origin/main", "HEAD")
+    target = git("rev-parse", "HEAD")
+    git("checkout", "-q", "-B", "b7", old_big)
+    git("rebase", "-q", target)
+    (Path(r["path"]) / "sneak.py").write_text("def hidden():\n    return 42\n    \n")
+    git("add", "sneak.py")
+    git("commit", "-qm", "Add hidden intermediate code")
+    git("rm", "-q", "sneak.py")
+    git("commit", "-qm", "Remove hidden intermediate code")
+    smuggled_head = git("rev-parse", "HEAD")
+    calls = _asks_compact(monkeypatch, [NO])
+    assert rewrite_review.review(r, smuggled_head, target) == "Dropped work" and len(calls) == 1
+    seen = _evidence(calls[0])
+    assert "def hidden():" in seen["intermediate commits"] and "def hidden():" not in seen["changes"]
+    assert "\n+    \n" in seen["intermediate commits"] + "\n"
+    assert "Author:" not in seen["intermediate commits"] and not rewrite_review.matches(r, smuggled_head, target)
+
+    # 2a-ii. Multi-part compact review keeps intermediate commits separate from "changes" and repeats commit header per part
+    git("checkout", "-q", "-B", "b7", smuggled_head)
+    (Path(r["path"]) / "inter_a.txt").write_text("".join(f"alpha {i:05d}\n" for i in range(4200)))
+    (Path(r["path"]) / "inter_b.txt").write_text("".join(f"beta  {i:05d}\n" for i in range(4200)))
+    git("add", "inter_a.txt", "inter_b.txt")
+    git("commit", "-qm", "Large multi-file intermediate commit")
+    git("rm", "-q", "inter_a.txt", "inter_b.txt")
+    git("commit", "-qm", "Drop large multi-file intermediate commit")
+    multipart_head = git("rev-parse", "HEAD")
+    calls = _asks_compact(monkeypatch, [YES, YES, YES, YES])
+    assert rewrite_review.review(r, multipart_head, target) is True and len(calls) >= 2
+    ev_parts = [_evidence(c) for c in calls]
+    inter_parts = [p for p in ev_parts if "intermediate commits" in p]
+    assert len(inter_parts) >= 2
+    for p in ev_parts:
+        assert "alpha 00001" not in p["changes"] and "beta  00001" not in p["changes"]
+    assert any("Large multi-file intermediate commit" in p["intermediate commits"] and "inter_a.txt" in p["intermediate commits"]
+               for p in inter_parts)
+    assert any("Large multi-file intermediate commit" in p["intermediate commits"] and "inter_b.txt" in p["intermediate commits"]
+               for p in inter_parts)
+    for p in inter_parts:
+        first_line = p["intermediate commits"].splitlines()[0]
+        assert not first_line.startswith("diff --git ")
+
+    # 2b. Compact prompt on an oversized squashed commit + extra intermediate commits fails closed as too_big
+    r["mr"]["sha"] = orig_sha
+    git("reset", "--hard", orig_sha)
+    head, target = _big_squash(r, git, {"big": "line\n" * 30000})
+    assert r["mr"]["sha"] != orig_sha and head != target
+    (Path(r["path"]) / "sneak.py").write_text("def hidden():\n    return 42\n")
+    git("add", "sneak.py")
+    git("commit", "-qm", "Add hidden intermediate code")
+    git("rm", "-q", "sneak.py")
+    git("commit", "-qm", "Remove hidden intermediate code")
+    events.clear()
+    calls = _asks_compact(monkeypatch, [YES])
+    assert rewrite_review.review(r, git("rev-parse", "HEAD"), target) is None and not calls
+    assert [e["reason"] for e in events if e.get("guard") == "rewrite"] == ["too_big"]
+
+    # 3. Compact path also rejects quoted credential when called directly
+    (Path(r["path"]) / "cfg.py").write_text(quoted_cred)
+    git("add", "cfg.py")
+    git("commit", "-qm", "Quoted cred in compact")
+    compact_cred_head = git("rev-parse", "HEAD")
+    binding = rewrite_review._binding(r, compact_cred_head, target)
+    assert binding is not None and rewrite_review._compact(r["path"], binding) == ([], "unsafe_text")
+
+    # 4. range-diff binary regex catches 4-space + [ +-]? prefixed Binary files lines
+    git("checkout", "-q", "-B", "b7", target)
+    (Path(r["path"]) / "note.txt").write_text("line\n" * 10)
+    (Path(r["path"]) / "bin.dat").write_bytes(b"\0\1\2\3")
+    git("add", "note.txt", "bin.dat")
+    git("commit", "-qm", "Add note and binary")
+    git("rm", "-q", "bin.dat")
+    git("commit", "-qm", "Drop binary")
+    old_bin = r["mr"]["sha"] = git("rev-parse", "HEAD")
+    git("update-ref", "refs/remotes/origin/b7", old_bin)
+    git("reset", "--hard", target)
+    (Path(r["path"]) / "note.txt").write_text("line\n" * 10)
+    git("add", "note.txt")
+    git("commit", "-qm", "Add note and binary")
+    clean_head = git("rev-parse", "HEAD")
+    events.clear()
+    calls = _asks_compact(monkeypatch, [YES])
+    assert rewrite_review.review(r, clean_head, target) is None and not calls
+    assert [e["reason"] for e in events if e.get("guard") == "rewrite"] == ["binary"]
+
+
+def test_rewrite_review_compact_rejects_modify_delete_conflict(rewrite_review_case, monkeypatch):
+    """Compact review rejects modify/delete conflicts where git merge-tree leaves the modified file without conflict markers."""
+    import rewrite_review
+    r, git, _, _, _ = rewrite_review_case
+    base = git("rev-parse", "origin/main")
+    git("checkout", "-q", "-B", "tip", base)
+    (Path(r["path"]) / "shared.txt").write_text("original\n")
+    git("add", "shared.txt")
+    git("commit", "-qm", "Add shared file")
+    shared_base = git("rev-parse", "HEAD")
+    # Target deletes shared.txt
+    git("rm", "-q", "shared.txt")
+    git("commit", "-qm", "Delete shared file on target")
+    git("update-ref", "refs/remotes/origin/main", "HEAD")
+    target = git("rev-parse", "HEAD")
+    # Old PR modifies shared.txt and carries an oversized file so full evidence falls back to compact
+    git("checkout", "-q", "-B", "b7", shared_base)
+    (Path(r["path"]) / "shared.txt").write_text("modified on branch\n")
+    (Path(r["path"]) / "big").write_text("line\n" * 30000)
+    git("add", "shared.txt", "big")
+    git("commit", "-qm", "Modify shared and add big")
+    old = r["mr"]["sha"] = git("rev-parse", "HEAD")
+    git("update-ref", "refs/remotes/origin/b7", old)
+    # Rewritten branch keeps shared.txt (discarding target's deletion)
+    git("checkout", "-q", "-B", "b7", target)
+    (Path(r["path"]) / "shared.txt").write_text("modified on branch\n")
+    (Path(r["path"]) / "big").write_text("line\n" * 30000)
+    git("add", "shared.txt", "big")
+    git("commit", "-qm", "Squashed rewrite keeping deleted file")
+    head = git("rev-parse", "HEAD")
+    events: list[dict] = []
+    calls = _asks_compact(monkeypatch, [YES])
+    monkeypatch.setenv("LC_ALL", "de_DE.UTF-8")
+    monkeypatch.setattr(rewrite_review.diag, "event", lambda kind, **kw: events.append(kw))
+    assert rewrite_review.review(r, head, target) is None and not calls
+    assert [e["reason"] for e in events if e.get("guard") == "rewrite"] == ["unmarked_conflict"]
+
+
+def test_peer_held_row_keeps_full_tick_cleanup_for_owned_rows(gl_home, tmp_path, monkeypatch):
+    """A single peer-held row keeps its own pending answer and watchdog state while full-tick cleanup still runs for owned/global state."""
+    import ci_intel
+    import peers
+    wt_held, wt_mine = tmp_path / "wt-held", tmp_path / "wt-mine"
+    wt_held.mkdir()
+    wt_mine.mkdir()
+    held_row = {**_row(str(wt_held), "c-held"), "id": "w-held", "card": "c-held", "branch": "b-held",
+                "mr": {"iid": 7, "web_url": "https://github.com/o/g/pull/7", "state": "opened", "source_branch": "b-held"}}
+    mine_row = {**_row(str(wt_mine), "c-mine"), "id": "w-mine", "card": "c-mine", "branch": "b-mine",
+                "mr": {"iid": 8, "web_url": "https://github.com/o/g/pull/8", "state": "opened", "source_branch": "b-mine"}}
+    fullsend.set_member(held_row["path"], held_row["name"], held_row["card"], True, wid=held_row["id"], branch="b-held")
+    fullsend.set_member(mine_row["path"], mine_row["name"], mine_row["card"], True, wid=mine_row["id"], branch="b-mine")
+    monkeypatch.setattr(peers, "driver", lambda url, since=None, refresh=False, **_kw: ("far", "drives") if "/7" in (url or "") else None)
+    monkeypatch.setattr(orchestrate, "_scan_tick",
+                        lambda out, ws, gen: ([r for r in (held_row, mine_row) if not ws or r["id"] == ws], [held_row, mine_row]))
+    monkeypatch.setattr(orchestrate, "phase_cards", lambda rows: ({}, []))
+    monkeypatch.setattr(orchestrate, "fullsend_triage", lambda rows: [])
+    monkeypatch.setattr(orchestrate, "phase_me", lambda rows, cards: [])
+    monkeypatch.setattr(orchestrate, "plan_tick", lambda rows, cards, peers=(): [])
+    monkeypatch.setattr(orchestrate, "act", lambda peers, cards, acts: [])
+    monkeypatch.setattr(orchestrate, "phase_tasks", lambda *a, **kw: {"ok": True})
+    monkeypatch.setattr(orchestrate, "_stop_merged_agents", lambda rows: [])
+    monkeypatch.setattr(orchestrate, "_wake_after_microtick", lambda *a, **kw: None)
+    monkeypatch.setattr(orchestrate, "cleanup_ran_lately", lambda: True)
+    monkeypatch.setattr(orchestrate.safety_prompts, "run", lambda rows: [])
+    # Real asks.run_answers: a pending answer for the held row stays untouched while a workspace-less deadline fires
+    (gl_home / "autonomy.json").write_text(json.dumps({"deadline": ["agent-stuck"]}))
+    held_rid = decisions.asked("c-held: stuck\nOptions: Retry | Leave it", "ping", "@stuck:c-held:1", ["w-held"], "agent-stuck",
+                               extra={"worktree_id": "w-held", "acts": [{"id": "dispatch", "label": "Retry"}], "shown": ["Retry", "Leave it"]})
+    with decisions.book() as book:
+        next(d for d in book if d["id"] == held_rid).update(answer="Retry", answered=int(time.time()), answer_via="inbox", choice=0)
+    global_rid = decisions.asked("Global check?\nOptions: Leave it", "ping", "@global:1", [], "agent-stuck",
+                                 extra={"options": ["Leave it"], "deadline": {"at": int(time.time()) - 10, "choice": 0, "label": "Leave it"}})
+    # Seed watchdog state for both the peer-held row (must be kept) and a removed workspace (must be cleaned up)
+    (gl_home / "watchdog.json").write_text(json.dumps({
+        "w-held": {"since": 1, "changed": 1, "fp": "x", "pinged": "@watchdog:c-held"},
+        "w-gone": {"since": 1, "changed": 1, "fp": "y", "pinged": "@watchdog:c-gone"},
+    }))
+    resolved: list[str] = []
+    monkeypatch.setattr(greenlight, "pinged", lambda: {f"{ci_intel.OUTAGE_PREFIX}o/g"})
+    monkeypatch.setattr(greenlight, "resolve", lambda k, why: resolved.append(k))
+    monkeypatch.setattr(ci_intel, "phase", lambda rows, cards: {"outages": [], "recovered": []})
+    orchestrate.tick()
+    with decisions.book() as book:
+        by_id = {d["id"]: d for d in book}
+    assert not by_id[held_rid].get("did")  # peer-held pending answer was neither executed nor dropped
+    assert by_id[global_rid].get("answer_via") == "deadline"  # global workspace-less deadline still fired
+    watch_after = json.loads((gl_home / "watchdog.json").read_text())
+    assert "w-held" in watch_after and "w-gone" not in watch_after
+    assert "@watchdog:c-gone" in resolved and "@watchdog:c-held" not in resolved
+    assert f"{ci_intel.OUTAGE_PREFIX}o/g" in resolved
+    # Micro-tick CI recovery must not wake a peer-held sibling row
+    woken: list[str] = []
+    monkeypatch.setattr(fullsend, "wake", lambda r, *a, **kw: woken.append(r["id"]))
+    monkeypatch.setattr(ci_intel, "phase", lambda rows, cards: {"outages": [], "recovered": ["o/g"]})
+    monkeypatch.setattr(ci_intel, "recovered_rows", lambda peers_arg, rec: [p for p in peers_arg if rec])
+    orchestrate.tick(workspace=mine_row["id"])
+    assert "w-held" not in woken
+
+
+def test_rereview_transient_scope_rejudge_retries_quietly(gl_home, tmp_path, monkeypatch):
+    """A transient second-judge failure on an inconclusive scope audit retries quietly once instead of pinging immediately."""
+    import audit
+    wt = tmp_path / "wt-rejudge"
+    wt.mkdir()
+    r = {**_row(str(wt), "c-rejudge"), "id": "w-rejudge", "card": "c-rejudge", "branch": "b-rejudge",
+         "project": "o/g", "forge": "github", "goal": "Keep scope tight",
+         "mr": {"iid": 9, "sha": "a" * 40, "target_branch": "main", "source_branch": "b-rejudge",
+                "web_url": "https://github.com/o/g/pull/9", "state": "opened"},
+         "next": {"step": "merge", "owner": "you", "action": "Merge"}}
+    fullsend.set_member(r["path"], r["name"], r["card"], True, wid=r["id"], branch="b-rejudge")
+    card = ws_state.load(r["card"])
+    card.update(steward=True, steward_head="0" * 40, steward_reviewed_sha="0" * 40, steward_pending_rereview_sha="a" * 40)
+    ws_state.save(card)
+    verdict = {"ok": False, "inconclusive": True, "failed": [],
+               "scope_rejudge": {"passed": False, "error": "TimeoutError", "second": {}}}
+    monkeypatch.setattr(orchestrate, "local_gate_failure", lambda *a, **kw: None)
+    monkeypatch.setattr(audit, "merge_audit", lambda *a, **kw: verdict)
+    pings: list[str] = []
+    wakes: list[float] = []
+    monkeypatch.setattr(greenlight, "ping", lambda *a, **kw: pings.append(a[0]) or {"asked": "d1"})
+    monkeypatch.setattr(fullsend, "wake", lambda _r, at=None, *a, **kw: wakes.append(at))
+    out = orchestrate._act_rereview(r, r["name"], {"sha": "a" * 40, "target": "main"})
+    assert not pings and wakes and "retrying by itself" in out[0]
+    hold = ws_state.load(r["card"])["rereview_hold"]
+    assert hold.get("quiet") is True and hold.get("retry_at", 0) > time.time()
+    # Once retry_at passes, _review_plan schedules a retry rather than holding indefinitely
+    card = ws_state.load(r["card"])
+    card["rereview_hold"]["retry_at"] = time.time() - 1
+    ws_state.save(card)
+    plan = orchestrate._review_plan(r, ws_state.load(r["card"]), "a" * 40, "main", [])
+    assert plan and plan["do"] == "rereview"
+    # Outside Full send, a transient inconclusive rejudge asks immediately and awaits an answer without retry_at=0 looping
+    fullsend.set_member(r["path"], r["name"], r["card"], False, wid=r["id"], branch="b-rejudge")
+    card = ws_state.load(r["card"])
+    card.pop("rereview_hold", None)
+    ws_state.save(card)
+    pings.clear()
+    wakes.clear()
+    out_plain = orchestrate._act_rereview(r, r["name"], {"sha": "a" * 40, "target": "main"})
+    assert pings and not wakes and "scope audit inconclusive" in out_plain[0]
+    hold_plain = ws_state.load(r["card"])["rereview_hold"]
+    assert "retry_at" not in hold_plain
+    plan_plain = orchestrate._review_plan(r, ws_state.load(r["card"]), "a" * 40, "main", [])
+    assert plan_plain and plan_plain["do"] == "skip"
+    # Outside Full send, a plain "Diff re-review error" asks immediately without entering quiet retry or waking Full send
+    monkeypatch.setattr(audit, "merge_audit", lambda *a, **kw: {"ok": False, "failed": [], "error": "TimeoutError"})
+    card = ws_state.load(r["card"])
+    card.pop("rereview_hold", None)
+    ws_state.save(card)
+    pings.clear()
+    wakes.clear()
+    out_err = orchestrate._act_rereview(r, r["name"], {"sha": "a" * 40, "target": "main"})
+    assert pings and not wakes and "diff re-review error" in out_err[0]
+    hold_err = ws_state.load(r["card"])["rereview_hold"]
+    assert not hold_err.get("quiet") and hold_err.get("retry_at") == 0
+
+
+def test_guard_merge_rechecks_peer_ownership_fresh(gl_home, tmp_path, monkeypatch):
+    """guard_merge refuses an unattended merge or mark-ready when a fresh peer check shows another host drives the PR."""
+    wt = tmp_path / "wt-gm"
+    wt.mkdir()
+    r = {**_row(str(wt), "c-gm"), "id": "w-gm", "card": "c-gm", "branch": "b-gm",
+         "project": "o/g", "forge": "github", "goal": "Merge #9",
+         "mr": {"iid": 9, "sha": "a" * 40, "target_branch": "main", "source_branch": "b-gm",
+                "web_url": "https://github.com/o/g/pull/9", "state": "opened"}}
+    fullsend.set_member(r["path"], r["name"], r["card"], True, wid=r["id"], branch="b-gm")
+    monkeypatch.setattr(orchestrate, "_guard_merge_prechecks", lambda *a, **kw: None)
+    monkeypatch.setattr(orchestrate, "_guard_live_and_forge", lambda *a, **kw: ({"repoId": "repo1"}, None))
+    monkeypatch.setattr(orchestrate, "_guard_initial_linked_peers", lambda *a, **kw: ([], None, None))
+    monkeypatch.setattr(orchestrate, "_guard_post_forge_state", lambda *a, **kw: None)
+    monkeypatch.setattr(greenlight, "orca", lambda *a, **kw: {"worktrees": []})
+    monkeypatch.setattr(orchestrate, "_check_matching_peers", lambda *a, **kw: None)
+    monkeypatch.setattr(orchestrate, "_check_newly_linked_rows", lambda *a, **kw: (None, None))
+    seen_refresh: list[bool] = []
+    def _peer_hold(_row, *, refresh=False, **kw):
+        seen_refresh.append(refresh)
+        return "far already drives this PR"
+    monkeypatch.setattr(fullsend, "peer_hold", _peer_hold)
+    cmd, err = orchestrate.guard_merge(r, ["gh", "pr", "merge", "9", "-R", "o/g", "--squash"])
+    assert cmd is None and "far already drives this PR" in err and seen_refresh == [True]
+    # Revoking Full send membership during the blocking peer_hold refresh also refuses the merge
+    def _revoke_during_peer(_row, *, refresh=False, **kw):
+        fullsend.set_member(r["path"], r["name"], r["card"], False)
+        return ""
+    monkeypatch.setattr(fullsend, "peer_hold", _revoke_during_peer)
+    cmd2, err2 = orchestrate.guard_merge(r, ["gh", "pr", "merge", "9", "-R", "o/g", "--squash"])
+    assert cmd2 is None and "left full send" in err2
+    # Placing a hold during peer_hold is caught because _guard_live_and_forge runs after peer_hold
+    fullsend.set_member(r["path"], r["name"], r["card"], True, wid=r["id"], branch="b-gm")
+    order: list[str] = []
+    def _peer_ok(_row, *, refresh=False, **kw):
+        order.append("peer")
+        return ""
+    def _live_hold(*a, **kw):
+        order.append("live")
+        return None, "the goal says hold now"
+    monkeypatch.setattr(fullsend, "peer_hold", _peer_ok)
+    monkeypatch.setattr(orchestrate, "_guard_live_and_forge", _live_hold)
+    cmd3, err3 = orchestrate.guard_merge(r, ["gh", "pr", "merge", "9", "-R", "o/g", "--squash"])
+    assert cmd3 is None and "hold" in err3 and order == ["peer", "live"]
+    # Revoking Full send membership during _guard_live_and_forge (which succeeds) is caught by the final generation check
+    def _revoke_during_live(*a, **kw):
+        fullsend.set_member(r["path"], r["name"], r["card"], False)
+        return {"repoId": "repo1"}, None
+    monkeypatch.setattr(orchestrate, "_guard_live_and_forge", _revoke_during_live)
+    cmd4, err4 = orchestrate.guard_merge(r, ["gh", "pr", "merge", "9", "-R", "o/g", "--squash"])
+    assert cmd4 is None and "left full send" in err4
+
+
+def test_ping_records_asked_why_when_compose_returns_none(gl_home, tmp_path, monkeypatch):
+    """When asks.compose deliberately returns None on a Full send workspace, ping still records asked_why on the decision."""
+    import asks
+    wt = tmp_path / "wt-uncomp"
+    wt.mkdir()
+    r = {**_row(str(wt), "c-uncomp"), "id": "w-uncomp", "card": "c-uncomp", "branch": "b-uncomp"}
+    fullsend.set_member(r["path"], r["name"], r["card"], True, wid=r["id"], branch="b-uncomp")
+    monkeypatch.setattr(asks, "compose", lambda *a, **kw: None)
+    res = greenlight.ping("c-uncomp: stuck\nOptions: Retry | Stop", key=r["card"], ws=[r["id"]], kind="agent-stuck")
+    assert res and res.get("asked")
+    with decisions.book() as book:
+        rec = next(d for d in book if d.get("id") == res["asked"])
+    assert rec.get("asked_why") == {"reason": "uncomposed", "bar": None, "tree": ""}

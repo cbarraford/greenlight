@@ -125,6 +125,18 @@ def poke_cleanup():
     return poked
 
 
+def _full_send_field(value):
+    """Normalized full_send board value: '' for explicit non-membership, non-empty str otherwise; raises on null/bool/container."""
+    if value == "":
+        return ""
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
+        raise ValueError("malformed full_send")
+    out = " ".join(str(value).split())
+    if not out:
+        raise ValueError("malformed full_send")
+    return out
+
+
 def _rows(data):
     """A peer's `dash.py board --all --json` rows, only the fields the board uses, as one-line strings."""
     keys = ("name", "id", "path", "repo", "branch", "project", "ref", "url", "step", "owner", "detail", "agent")
@@ -132,11 +144,26 @@ def _rows(data):
     if not isinstance(rows, list):
         raise ValueError("no rows")
     one_line = lambda v: " ".join(str(v or "").split())  # noqa: E731 - a peer's text can't add lines to Chief's board
-    return [{k: one_line(r.get(k)) for k in keys} for r in rows if isinstance(r, dict) and one_line(r.get("name"))]
+    out = []
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        name = one_line(r.get("name"))
+        if not name:
+            if "full_send" in r and _full_send_field(r["full_send"]):
+                raise ValueError("missing name on full_send row")
+            continue
+        row = {k: one_line(r.get(k)) for k in keys}
+        if r.get("source_project"):
+            row["source_project"] = one_line(r.get("source_project"))
+        if "full_send" in r:
+            row["full_send"] = _full_send_field(r["full_send"])
+        out.append(row)
+    return out
 
 
 def fetch(peer):
-    """{"at", "rows"} for one peer, or {"at", "err"}: unreachable (ssh failed), timeout, or old (its greenlight has no
+    """{"at", "rows", "peers"} for one peer, or {"at", "err"}: unreachable (ssh failed), timeout, or old (its greenlight has no
     `board --json` yet, or answered something else)."""
     at = time.time()
     try:
@@ -149,7 +176,34 @@ def fetch(peer):
     if p.returncode == 255:
         return {"at": at, "err": "unreachable"}
     try:
-        return {"at": at, "rows": _rows(json.loads(p.stdout))}
+        data = json.loads(p.stdout)
+        if not isinstance(data, dict):
+            return {"at": at, "err": "old"}
+        has_peers = "peers" in data
+        listed = data.get("peers")
+        has_peer_hosts = "peer_hosts" in data
+        peer_hosts = data.get("peer_hosts")
+        host = _short(str(data.get("host") or ""))
+        raw_rows = data.get("rows")
+        has_inc = "full_send_incomplete" in data
+        raw_inc = data["full_send_incomplete"] if has_inc else None
+        parsed = _rows(data)
+        entry = {
+            "at": at, "host": host, "rows": parsed,
+            "peers": [str(x) for x in listed] if isinstance(listed, list) else [],
+            "peer_hosts": [str(x) for x in peer_hosts] if isinstance(peer_hosts, list) else [],
+        }
+        if isinstance(raw_inc, bool):
+            entry["incomplete"] = raw_inc
+        elif has_inc:
+            entry["malformed"] = True
+        if (has_peers and not isinstance(listed, list)) or (has_peer_hosts and not isinstance(peer_hosts, list)):
+            entry["malformed"] = True
+        if isinstance(raw_rows, list) and any(not isinstance(r, dict) for r in raw_rows):
+            entry["malformed"] = True
+        if not parsed and not isinstance(raw_inc, bool):
+            entry["malformed"] = True
+        return entry
     except (ValueError, TypeError):
         return {"at": at, "err": "old"}
 
@@ -169,6 +223,108 @@ def boards(refresh=False):
         with contextlib.suppress(OSError):  # unwritable: the listing still answers this call
             _write_cache({"peers": {p: cache[p] for p in cache if p in ps}})
     return {p: cache[p] for p in ps if isinstance(cache.get(p), dict)}
+
+
+def peer_hosts():
+    """Short hostnames of configured peers learned from cached board fetches (resolves SSH aliases != hostnames)."""
+    ps = set(peers())
+    cache = read_cache()["peers"]
+    return sorted({h for p, g in cache.items() if p in ps and isinstance(g, dict) and (h := _short(str(g.get("host") or "")))})
+
+
+def _epoch(value):
+    """Non-negative integer timestamp (bounded length so huge strings cannot crash int()), or None."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if 0 <= value < 10**18 else None
+    if isinstance(value, str) and value.isascii() and value.isdigit() and len(value) <= 18:
+        return int(value)
+    return None
+
+
+def _pr_ident(url, project, ref, extra_project=""):
+    """Normalized (url, projects, ref) for cross-host PR matching across URL-only and project+ref rows."""
+    from urllib.parse import urlsplit  # noqa: PLC0415
+    u_raw = str(url or "").strip()
+    norm_url = u_proj = u_ref = ""
+    if u_raw and not any(ch.isspace() for ch in u_raw):
+        try:
+            u = urlsplit(u_raw)
+            port = u.port
+        except ValueError:
+            u, port = None, None
+        if u and u.scheme in ("http", "https") and u.hostname and not u.netloc.endswith(":") and not u.query and not u.fragment:
+            m = re.fullmatch(r"/([^/]+(?:/[^/]+)+?)/(?:(?:-/)?(merge_requests)|(pull))/([0-9]+)/?", u.path)
+            if m:
+                scheme = u.scheme.casefold()
+                default_port = 443 if scheme == "https" else 80
+                host = f"{u.hostname.casefold()}:{port}" if port and port != default_port else u.hostname.casefold()
+                kind = "merge_requests" if m.group(2) else "pull"
+                u_proj, u_ref = m.group(1).casefold(), ("!" if m.group(2) else "#") + m.group(4)
+                norm_url = f"{scheme}://{host}/{u_proj}/{kind}/{m.group(4)}"
+    projs = {p for p in (u_proj, str(project or "").strip().casefold(), str(extra_project or "").strip().casefold()) if p}
+    norm_ref = u_ref or str(ref or "").strip()
+    return norm_url, projs, norm_ref
+
+
+def valid_pr_url(url):
+    """True when `url` parses as a canonical GitHub/GitLab PR/MR URL."""
+    return bool(_pr_ident(url, "", "")[0])
+
+
+def _same_pr(row, url, project, ref):
+    a_url, a_projs, a_ref = _pr_ident(row.get("url"), row.get("project"), row.get("ref"), row.get("source_project"))
+    b_url, b_projs, b_ref = _pr_ident(url, project, ref)
+    if a_url and b_url:
+        return a_url == b_url
+    return bool(a_projs and b_projs and (a_projs & b_projs) and a_ref and a_ref == b_ref)
+
+
+def _valid_driver_row(row):
+    """True when a cached or fetched peer board row has valid full_send shape and a name if active."""
+    if not isinstance(row, dict) or "full_send" not in row:
+        return False
+    try:
+        fs = _full_send_field(row["full_send"])
+    except ValueError:
+        return False
+    return not fs or bool(" ".join(str(row.get("name") or "").split()))
+
+
+def driver(url, since=None, *, refresh=False, project="", ref="", boards_map=None):
+    """Which peer keeps this host off a Full send PR: (peer, "drives"), (peer, "unreachable") or (peer, "old") when one can't say,
+    or None when the PR is this host's. since: when this host took it (None: it's only about to).
+    A peer that can't see this host never knows to yield, so this one does. Between two that list each other the earlier handoff wins."""
+    unknown = None
+    # A listing is up to PEERS_TTL old, so a handoff within it can overlap one tick; the push gate asks afresh.
+    ours_at = _epoch(since)
+    ident = bool(url or (project and ref))
+    all_boards = boards(refresh) if boards_map is None else boards_map
+    for p, got in all_boards.items() if ident else ():
+        rows = got.get("rows")
+        listed = got.get("peers")
+        peer_hosts = got.get("peer_hosts")
+        inc = got.get("incomplete")
+        if (got.get("malformed") or not isinstance(rows, list)
+                or (listed is not None and not isinstance(listed, list))
+                or (peer_hosts is not None and not isinstance(peer_hosts, list))
+                or (inc is not None and not isinstance(inc, bool))
+                or (not rows and not isinstance(inc, bool))
+                or any(not _valid_driver_row(r) for r in rows)):
+            unknown = unknown or (p, "old" if rows is not None or got.get("err") == "old" else "unreachable")
+            continue
+        theirs_all = [r["full_send"] for r in rows if r["full_send"] != "" and _same_pr(r, url, project, ref)]
+        if theirs_all:
+            seen = set(map(_short, [*(listed or []), *(peer_hosts or [])]))
+            sees_us = here() in seen
+            peer_host = _short(str(got.get("host") or p))
+            if (ours_at is None or not sees_us
+                    or any((their_at := _epoch(t)) is None or (their_at, peer_host) <= (ours_at, here()) for t in theirs_all)):
+                return p, "drives"
+        if inc:
+            unknown = unknown or (p, "incomplete")
+    return unknown
 
 
 def refresh_later():

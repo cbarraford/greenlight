@@ -68,14 +68,23 @@ def norm(path):
     return os.path.normpath(os.path.expanduser(str(path))) if path else ""
 
 
-def load():
+def load(*, strict=False):
     try:
         data = json.loads(_file().read_text())
+    except FileNotFoundError:
+        return {"members": {}}
     except (OSError, ValueError):
+        if strict:
+            raise
         return {"members": {}}
     if not (isinstance(data, dict) and isinstance(data.get("members"), dict)):
+        if strict:
+            raise ValueError("malformed fullsend.json")
         return {"members": {}}
-    data["members"] = {k: v for k, v in data["members"].items() if isinstance(v, dict)}  # a hand-broken entry is no member
+    kept = {k: v for k, v in data["members"].items() if isinstance(v, dict) and v}  # a hand-broken entry is no member
+    if strict and len(kept) != len(data["members"]):
+        raise ValueError("malformed fullsend.json")
+    data["members"] = kept
     return data
 
 
@@ -95,8 +104,8 @@ def _write(path, data, indent=1):
     os.replace(tmp.name, path)
 
 
-def members():
-    return load()["members"]
+def members(*, strict=False):
+    return load(strict=strict)["members"]
 
 
 def _same(v, wid, branch):
@@ -118,14 +127,49 @@ def member(path=None, card=None, wid=None, branch=None, *, snapshot=None, includ
     return hit if hit and (include_joining or not hit.get("joining")) and _same(hit, wid, branch) else None
 
 
-def entry(row):
+def entry(row, *, snapshot=None):
     """A scan row's (or puck's) member entry, or None when it isn't in full send."""
-    return member(row.get("path"), row.get("card"), row.get("id"), _branch(row))
+    return member(row.get("path"), row.get("card"), row.get("id"), _branch(row), snapshot=snapshot)
 
 
 def is_member(row):
     """A scan row (or puck) is in full send."""
     return entry(row) is not None
+
+
+def peer_hold_reason(peer, state):
+    """Human-readable reason for a peers.driver() hold state."""
+    if state == "drives":
+        return f"{peer} already drives this PR"
+    if state == "old":
+        return f"{peer} runs an older greenlight that can't say whether it drives this PR"
+    if state == "incomplete":
+        return f"{peer} has an incomplete workspace scan and can't confirm whether it drives this PR"
+    return f"Can't reach {peer} to check that it isn't driving this PR" if state else ""
+
+
+def peer_hold(row, *, joining=False, refresh=False, snapshot=None, boards_map=None):
+    """Why this host leaves a Full send PR alone: another host drives it, or one can't be asked. "" when it's this host's.
+    joining: it isn't a member yet, and a peer that can't be asked doesn't refuse it (each tick asks again before acting)."""
+    import peers  # noqa: PLC0415
+    m, mr = entry(row, snapshot=snapshot), row.get("mr") or {}
+    if not (m or joining) or not mr or mr.get("state") in ("merged", "closed"):
+        return ""
+    url = str(mr.get("web_url") or "").strip()
+    bad_url = bool(url) and not peers.valid_pr_url(url)
+    project = str(row.get("project") or mr.get("project") or "")
+    prefix = {"github": "#", "gitlab": "!"}.get(str(row.get("forge") or mr.get("forge") or ""))
+    ref = str(mr.get("ref") or (f"{prefix}{mr['iid']}" if prefix and mr.get("iid") else ""))
+    has_peers = bool(boards_map) if boards_map is not None else bool(peers.peers())
+    if (not url or bad_url) and not (project and ref):
+        return "" if joining or not has_peers else "Can't identify this PR to check whether a peer drives it"
+    peer, state = peers.driver("" if bad_url else url, None if joining else (m or {}).get("since") or 1,
+                               refresh=refresh, project=project, ref=ref, boards_map=boards_map) or ("", "")
+    if state:
+        return "" if joining and state != "drives" else peer_hold_reason(peer, state)
+    if bad_url and not joining and has_peers:
+        return "Can't identify this PR to check whether a peer drives it"
+    return ""
 
 
 def generation(row, *, snapshot=None):

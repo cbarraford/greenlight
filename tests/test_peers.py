@@ -286,3 +286,517 @@ def test_poke_cleanup_spawns_rescan_on_peers(gl_home, monkeypatch):
     assert len(launched) == 2
     assert launched[0][0][-2] == "buildbox" and "cleanup.py apply --rescan" in launched[0][0][-1]
     assert launched[0][1].get("start_new_session") is True
+
+
+URL = ROWS[0]["url"]
+
+
+def _far(tmp_path, rows, sees=()):
+    (tmp_path / "board.json").write_text(json.dumps({"rows": rows, "peers": list(sees)}))
+    return peers.driver
+
+
+def test_driver_yields_to_the_host_that_drives_the_pr(net, gl_home, tmp_path):
+    (gl_home / "config.json").write_text(json.dumps({"peers": ["buildbox"]}))
+    theirs = [{**ROWS[0], "full_send": 200}, {**ROWS[1], "full_send": ""}]
+    driver = _far(tmp_path, theirs)
+    assert driver(URL, 100, refresh=True) == ("buildbox", "drives")  # it can't see this host, so it never yields: this one does
+    assert driver(URL + "0", 100) is None and driver(None, 100) is None and driver("", 100) is None
+    _far(tmp_path, theirs, sees=["devbox.lan"])
+    assert driver(URL, 100, refresh=True) is None  # they see each other: the earlier handoff keeps it
+    assert driver(URL, 300) == ("buildbox", "drives")
+    assert driver(URL) == ("buildbox", "drives")  # this host is only about to take it
+    assert driver(URL, 200) == ("buildbox", "drives")  # a tie goes by name, the same way on both hosts
+    _far(tmp_path, [{**r, "full_send": ""} for r in ROWS])
+    assert driver(URL, 100, refresh=True) is None
+    # Multiple Full send rows for the same URL on one peer: the earliest `since` wins even if listed second
+    _far(tmp_path, [{**ROWS[0], "full_send": 300}, {**ROWS[0], "name": "far-dup", "full_send": 50}], sees=["devbox.lan"])
+    assert driver(URL, 100, refresh=True) == ("buildbox", "drives")
+    # Non-ASCII Unicode digit fails closed instead of crashing int()
+    _far(tmp_path, [{**ROWS[0], "full_send": "\u00b2"}], sees=["devbox.lan"])
+    assert driver(URL, 100, refresh=True) == ("buildbox", "drives")
+
+
+def test_peer_hold_missing_since_matches_board_fallback(net, gl_home, tmp_path):
+    import fullsend
+    (gl_home / "config.json").write_text(json.dumps({"peers": ["buildbox"]}))
+    wt = tmp_path / "wt-7"
+    wt.mkdir()
+    row = {"id": "w1", "name": "ws-7", "card": "ws-7", "path": str(wt), "branch": "b7", "mr": {"web_url": URL}}
+    fullsend.set_member(row["path"], row["name"], row["card"], True, wid=row["id"], branch="b7")
+    # Corrupt local `since` to 0: peer_hold must fall back to 1 (matching board_json), so buildbox < devbox wins the tie
+    data = json.loads((gl_home / "fullsend.json").read_text())
+    next(iter(data["members"].values()))["since"] = 0
+    (gl_home / "fullsend.json").write_text(json.dumps(data))
+    _far(tmp_path, [{**ROWS[0], "full_send": 1}], sees=["devbox.lan"])
+    assert "buildbox already drives this PR" in fullsend.peer_hold(row, refresh=True)
+
+
+def test_driver_waits_on_a_peer_that_cannot_say(net, gl_home, tmp_path):
+    for down, why in (("down", "unreachable"), ("old", "old")):
+        (gl_home / "config.json").write_text(json.dumps({"peers": [down]}))
+        assert peers.driver(URL, 100, refresh=True) == (down, why)
+    (gl_home / "config.json").write_text(json.dumps({"peers": ["buildbox"]}))
+    assert _far(tmp_path, ROWS)(URL, 100, refresh=True) == ("buildbox", "old")  # a greenlight from before the field
+    (gl_home / "config.json").write_text(json.dumps({"peers": ["down", "buildbox"]}))
+    assert _far(tmp_path, [{**ROWS[0], "full_send": 5}])(URL, 100, refresh=True) == ("buildbox", "drives")
+    (gl_home / "config.json").write_text("{}")
+    assert peers.driver(URL, 100) is None  # no peers: nothing to ask
+
+
+def test_driver_handles_reciprocal_ssh_aliases_and_malformed_timestamps(net, gl_home, tmp_path):
+    """Reciprocal SSH aliases != hostnames resolve via peer_hosts/host, and malformed timestamps fail closed."""
+    import dash
+    (gl_home / "config.json").write_text(json.dumps({"peers": ["buildbox"]}))
+    theirs = [{**ROWS[0], "full_send": 200}]
+    # Peer's real hostname is "alpha-host", and it lists us under alias "laptop" while publishing our hostname in peer_hosts
+    (tmp_path / "board.json").write_text(json.dumps({
+        "host": "alpha-host", "peers": ["laptop"], "peer_hosts": ["devbox"], "rows": theirs,
+    }))
+    assert peers.driver(URL, 100, refresh=True) is None  # devbox took it earlier and sees_us resolved via peer_hosts
+    assert peers.driver(URL, 200) == ("buildbox", "drives")  # tie broken deterministically by real host: alpha-host < devbox
+    assert peers.peer_hosts() == ["alpha-host"]
+    assert dash.board_json()["peer_hosts"] == ["alpha-host"]
+    # Tie goes the other way when peer's real hostname sorts after ours
+    (tmp_path / "board.json").write_text(json.dumps({
+        "host": "zeta-host", "peers": ["laptop"], "peer_hosts": ["devbox"], "rows": theirs,
+    }))
+    assert peers.driver(URL, 200, refresh=True) is None  # devbox < zeta-host
+    # Identical short hostname + equal timestamp fails closed instead of letting both hosts drive
+    (tmp_path / "board.json").write_text(json.dumps({
+        "host": "devbox", "peers": ["devbox"], "rows": theirs,
+    }))
+    assert peers.driver(URL, 200, refresh=True) == ("buildbox", "drives")
+    # Malformed local since ("unknown") or oversized remote digit string (>4300 digits) fails closed without ValueError
+    assert peers.driver(URL, "unknown") == ("buildbox", "drives")
+    (tmp_path / "board.json").write_text(json.dumps({
+        "host": "zeta-host", "peers": ["devbox"], "rows": [{**ROWS[0], "full_send": "9" * 5000}],
+    }))
+    assert peers.driver(URL, 100, refresh=True) == ("buildbox", "drives")
+
+
+def test_driver_fails_closed_on_malformed_peer_rows(net, gl_home, tmp_path):
+    """Malformed cached or fetched rows wait safely as 'old' instead of crashing or hiding ownership."""
+    (gl_home / "config.json").write_text(json.dumps({"peers": ["buildbox"]}))
+    cache = peers._cache_path()
+    now = time.time()
+    for bad_rows in ([None], "not-a-list", [{"name": "ok", "full_send": ""}, None]):
+        cache.write_text(json.dumps({"peers": {"buildbox": {"at": now, "rows": bad_rows}}}))
+        before = len(net())
+        assert peers.driver(URL, 100, refresh=False) == ("buildbox", "old")
+        assert len(net()) == before
+    # Fetched board with a full_send row missing name or malformed rows/shapes is rejected as 'old' instead of hiding ownership
+    for bad_board in ({"rows": [{"url": URL, "full_send": 50}]}, {"rows": [None]}, {"rows": "not-a-list"}, {}):
+        (tmp_path / "board.json").write_text(json.dumps(bad_board))
+        assert peers.driver(URL, 100, refresh=True) == ("buildbox", "old")
+    # Falsy / non-string / non-int full_send values fail closed as 'old' instead of being coerced to "" (non-membership)
+    for bad_fs in (None, False, True, [], {}, "   "):
+        (tmp_path / "board.json").write_text(json.dumps({"rows": [{**ROWS[0], "full_send": bad_fs}]}))
+        assert peers.driver(URL, 100, refresh=True) == ("buildbox", "old")
+        cache.write_text(json.dumps({"peers": {"buildbox": {"at": now, "rows": [{**ROWS[0], "full_send": bad_fs}]}}}))
+        before = len(net())
+        assert peers.driver(URL, 100, refresh=False) == ("buildbox", "old")
+        assert len(net()) == before
+    # Nameless row with falsy malformed full_send or epoch 0 (fetched or cached) also fails closed as 'old'
+    for bad_nameless in (None, False, 0, 50):
+        (tmp_path / "board.json").write_text(json.dumps({"rows": [{"url": URL, "full_send": bad_nameless}]}))
+        assert peers.driver(URL, 100, refresh=True) == ("buildbox", "old")
+        cache.write_text(json.dumps({"peers": {"buildbox": {"at": now, "rows": [{"full_send": bad_nameless}]}}}))
+        before = len(net())
+        assert peers.driver(URL, 100, refresh=False) == ("buildbox", "old")
+        assert len(net()) == before
+    # Epoch 0 on a named row is preserved as active membership rather than coerced to ""
+    (tmp_path / "board.json").write_text(json.dumps({"host": "buildbox", "peers": ["devbox"], "rows": [{**ROWS[0], "full_send": 0}]}))
+    assert peers.driver(URL, 100, refresh=True) == ("buildbox", "drives")
+    cache.write_text(json.dumps({"peers": {"buildbox": {"at": now, "host": "buildbox", "peers": ["devbox"],
+                                                        "rows": [{**ROWS[0], "full_send": 0}]}}}))
+    before = len(net())
+    assert peers.driver(URL, 100, refresh=False) == ("buildbox", "drives")
+    assert len(net()) == before
+
+
+def test_board_json_fails_closed_on_malformed_fullsend_file(gl_home, tmp_path):
+    """A malformed fullsend.json (or non-dict/empty member entry) raises from board_json() instead of advertising non-Full-send."""
+    import dash
+    for bad in (
+        "{not-valid-json",
+        "[]",
+        json.dumps({"members": {"/worktree": None}}),
+        json.dumps({"members": {"/worktree": 1}}),
+        json.dumps({"members": {"/worktree": {}}}),
+    ):
+        (gl_home / "fullsend.json").write_text(bad)
+        with pytest.raises(ValueError):
+            dash.board_json()
+    (gl_home / "fullsend.json").unlink()
+    assert isinstance(dash.board_json()["rows"], list)
+
+
+def test_board_json_fails_closed_when_unscanned_with_active_fullsend(gl_home, tmp_path, monkeypatch):
+    """Missing, invalid, or incomplete last.json while fullsend.json has active members marks full_send_incomplete without crashing."""
+    import dash
+    import fullsend
+    import greenlight
+    monkeypatch.setattr(greenlight, "orca", mock.Mock(side_effect=RuntimeError("no ADE")))
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    (gl_home / "fullsend.json").write_text(json.dumps({"members": {str(wt): {"card": "ws-1", "since": 100}}}))
+    assert not (gl_home / "last.json").exists()
+    assert dash.board_json().get("full_send_incomplete") is True
+    # A valid but incomplete last.json missing an existing active fullsend worktree still marks full_send_incomplete
+    (gl_home / "last.json").write_text(json.dumps({"ts": time.time(), "rows": []}))
+    assert dash.board_json().get("full_send_incomplete") is True
+    # Even when ADE returns a live worktree (synthetic row without scanned MR), board_json() still marks full_send_incomplete
+    monkeypatch.setattr(greenlight, "orca", lambda *a, **kw: {"worktrees": [{
+        "worktreeId": "w-live", "displayName": "ws-1", "path": str(wt), "branch": "feat-1",
+        "repo": "o/g", "comment": "Merge #7", "agents": [],
+    }]})
+    assert dash.board_json().get("full_send_incomplete") is True
+    monkeypatch.setattr(greenlight, "orca", mock.Mock(side_effect=RuntimeError("no ADE")))
+    # Once the local worktree directory is gone (awaiting prune), board_json() no longer marks incomplete
+    wt.rmdir()
+    gone_board = dash.board_json()
+    assert gone_board["rows"] == [] and not gone_board.get("full_send_incomplete")
+    # A parent component replaced by a regular file (NotADirectoryError) also confirms the worktree is gone
+    blocker = tmp_path / "not-a-dir"
+    blocker.write_text("file")
+    (gl_home / "fullsend.json").write_text(json.dumps({"members": {str(blocker / "wt"): {"card": "ws-nad", "since": 100}}}))
+    nad_board = dash.board_json()
+    assert nad_board["rows"] == [] and not nad_board.get("full_send_incomplete")
+    # A remote (local=False) active fullsend member omitted from last.json still marks full_send_incomplete
+    (gl_home / "fullsend.json").write_text(json.dumps({"members": {
+        "/remote/only/wt": {"card": "ws-remote", "since": 100, "local": False},
+    }}))
+    assert dash.board_json().get("full_send_incomplete") is True
+    # A transitional joining member omitted from last.json does not mark incomplete
+    (gl_home / "fullsend.json").write_text(json.dumps({"members": {
+        "/remote/only/wt": {"card": "ws-remote", "since": 100, "local": False, "joining": True},
+    }}))
+    join_board = dash.board_json()
+    assert join_board["rows"] == [] and not join_board.get("full_send_incomplete")
+    # An unreadable/inaccessible local worktree (PermissionError on os.stat) still marks full_send_incomplete
+    (gl_home / "fullsend.json").write_text(json.dumps({"members": {str(wt): {"card": "ws-1", "since": 100}}}))
+    real_stat = os.stat
+    def _deny_wt(path, *a, **kw):
+        if str(path) == str(wt):
+            raise PermissionError("denied")
+        return real_stat(path, *a, **kw)
+    with mock.patch("dash_rpc.snapshot.os.stat", side_effect=_deny_wt):
+        assert dash.board_json().get("full_send_incomplete") is True
+    # A scan row at the same path on another branch (even with a newer ts) marks incomplete until pruned
+    wt.mkdir()
+    now = time.time()
+    (gl_home / "fullsend.json").write_text(json.dumps({"members": {
+        str(wt): {"card": "ws-1", "since": int(now), "branch": "new-b"},
+    }}))
+    stale_row = {"id": "w-1", "name": "ws-1", "card": "ws-1", "path": str(wt), "branch": "old-b",
+                 "project": "o/g", "agent": {"state": "idle"}, "mr": {}, "next": {"step": "mr_open", "owner": "agent"}}
+    for ts in (now - 60, now + 10):
+        (gl_home / "last.json").write_text(json.dumps({"ts": ts, "rows": [stale_row]}))
+        assert dash.board_json().get("full_send_incomplete") is True
+    # Inconclusive MR rows mark full_send_incomplete while keeping healthy unrelated rows visible
+    base_member_row = {**stale_row, "branch": "new-b", "mr": None, "next": {"step": "mr_open", "owner": "agent"}}
+    healthy_other = {"id": "w-other", "name": "ws-other", "card": "ws-other", "path": str(tmp_path / "other"),
+                     "branch": "other-b", "project": "o/other", "agent": {"state": "idle"},
+                     "mr": {"web_url": "https://github.com/o/other/pull/9", "ref": "#9"},
+                     "next": {"step": "ci_green", "owner": "ci"}}
+    for bad_row in (
+        {**base_member_row, "_stale_forge": "timeout"},
+        {**base_member_row, "_stale_lasting": True},
+        {**base_member_row, "next": {"step": "error", "owner": "me", "action": "greenlight couldn't evaluate"}},
+        {**base_member_row, "mr": {}, "next": {"step": "ci_green", "owner": "ci"}},
+        {**base_member_row, "mr": {}, "next": {"step": "verified", "owner": "agent"}},
+        {**base_member_row, "mr": {}, "next": {"step": "approved", "owner": "reviewers"}},
+        {**base_member_row, "mr": {"iid": 7}, "next": {"step": "ci_green", "owner": "ci"}},
+        {**base_member_row, "mr": {"web_url": "   "}, "next": {"step": "ci_green", "owner": "ci"}},
+        {**base_member_row, "mr": {"web_url": f" {URL} "}, "next": {"step": "ci_green", "owner": "ci"}},
+        {**base_member_row, "mr": {"web_url": "invalid", "ref": "#7"}, "next": {"step": "ci_green", "owner": "ci"}},
+        {**base_member_row, "mr": {"web_url": "https:///", "ref": "#7"}, "next": {"step": "ci_green", "owner": "ci"}},
+        {**base_member_row, "mr": {"web_url": "https://:443/o/g/pull/7", "ref": "#7"}, "next": {"step": "ci_green", "owner": "ci"}},
+        {**base_member_row, "mr": {"web_url": "https://github.com:/o/g/pull/7", "ref": "#7"}, "next": {"step": "ci_green", "owner": "ci"}},
+        {**base_member_row, "mr": {"web_url": "https://github.com/o/g", "ref": "#7"}, "next": {"step": "ci_green", "owner": "ci"}},
+        {**base_member_row, "mr": {"web_url": f"{URL}/files", "ref": "#7"}, "next": {"step": "ci_green", "owner": "ci"}},
+        {**base_member_row, "mr": {"web_url": "https://github.com/o/g/pull/8", "ref": "#7"}, "next": {"step": "ci_green", "owner": "ci"}},
+        {**base_member_row, "mr": {"iid": 7, "web_url": "https://github.com/o/g/pull/8", "ref": "#8"}, "next": {"step": "ci_green", "owner": "ci"}},
+        {**base_member_row, "mr": [], "next": {"step": "mr_open", "owner": "agent"}},
+        {**base_member_row, "mr": ["bad"], "next": {"step": "mr_open", "owner": "agent"}},
+        {**base_member_row, "mr": {"web_url": "https://bad host/o/g/pull/7", "ref": "#7"}, "next": {"step": "ci_green", "owner": "ci"}},
+        {**base_member_row, "mr": {"web_url": 123, "ref": "#7"}, "next": {"step": "ci_green", "owner": "ci"}},
+        {**base_member_row, "mr": {"ref": "garbage"}, "next": {"step": "ci_green", "owner": "ci"}},
+        {**base_member_row, "mr": {"ref": "#7 "}, "next": {"step": "ci_green", "owner": "ci"}},
+        {**base_member_row, "mr": {"ref": "#²"}, "next": {"step": "ci_green", "owner": "ci"}},
+        {**base_member_row, "forge": "github", "mr": {"ref": "!7"}, "next": {"step": "ci_green", "owner": "ci"}},
+        {**base_member_row, "project": "/", "mr": {"ref": "#7"}, "next": {"step": "ci_green", "owner": "ci"}},
+    ):
+        (gl_home / "last.json").write_text(json.dumps({"ts": now + 15, "rows": [bad_row, healthy_other]}))
+        inc_board = dash.board_json()
+        assert inc_board.get("full_send_incomplete") is True
+        assert any(r["name"] == "ws-other" for r in inc_board["rows"])
+    # _stale_forge / _stale_lasting / _mr_inconclusive with a populated MR marks the board incomplete
+    # while still emitting the row so definite matches (#7) still report drives and replacement PRs (#8) fail closed
+    for stale_flag in ("_stale_forge", "_stale_lasting", "_mr_inconclusive"):
+        stale_with_mr = {**base_member_row, stale_flag: "timeout" if stale_flag == "_stale_forge" else True,
+                         "mr": {"web_url": URL, "ref": "#7"}, "next": {"step": "ci_green", "owner": "ci"}}
+        (gl_home / "last.json").write_text(json.dumps({"ts": now + 15.2, "rows": [stale_with_mr]}))
+        stale_board = dash.board_json()
+        assert stale_board.get("full_send_incomplete") is True and stale_board["rows"][0]["url"] == URL
+    # Oversized timestamps (10**400, 10**18, 10**18 + 1) never crash board_json() or slip past float rounding
+    for bad_ts in (10**400, 10**18, 10**18 + 1):
+        for bad_snap in ({"ts": bad_ts, "rows": [base_member_row]}, {"ts": now + 15.2, "started": bad_ts, "rows": [base_member_row]}):
+            (gl_home / "last.json").write_text(json.dumps(bad_snap))
+            bad_ts_board = dash.board_json()
+            assert bad_ts_board.get("full_send_incomplete") is True
+    from dash_rpc import snapshot as _snap
+    assert _snap._valid_scan_ts(10**18 - 1) == 10**18 - 1 and _snap._valid_scan_ts(10**18) is None and _snap._valid_scan_ts(10**18 + 1) is None
+    # A renamed/transferred repo preserves both canonical URL project and local source_project on the wire
+    renamed_row = {**base_member_row, "project": "old-org/old-repo",
+                   "mr": {"web_url": "https://github.com/new-org/new-repo/pull/7", "ref": "#7"},
+                   "next": {"step": "ci_green", "owner": "ci"}}
+    (gl_home / "last.json").write_text(json.dumps({"ts": now + 15.3, "rows": [renamed_row]}))
+    renamed_board = dash.board_json()
+    assert not renamed_board.get("full_send_incomplete")
+    assert renamed_board["rows"][0]["project"] == "new-org/new-repo"
+    assert renamed_board["rows"][0]["source_project"] == "old-org/old-repo"
+    # A valid project+ref fallback MR row (without web_url) succeeds and advertises ownership
+    ref_only_row = {**base_member_row, "mr": {"ref": "#7"}, "next": {"step": "ci_green", "owner": "ci"}}
+    (gl_home / "last.json").write_text(json.dumps({"ts": now + 15.5, "rows": [ref_only_row]}))
+    ref_board = dash.board_json()
+    assert not ref_board.get("full_send_incomplete")
+    assert len(ref_board["rows"]) == 1 and ref_board["rows"][0]["ref"] == "#7" and ref_board["rows"][0]["full_send"] == int(now)
+    # Real configured lifecycle: custom stage after mr_open (qa_gate) with mr=None marks incomplete; pre-mr_open succeeds
+    (gl_home / "lifecycles").mkdir(exist_ok=True)
+    (gl_home / "lifecycles" / "g.md").write_text(
+        "1. `spec_signoff` — pre-MR signoff. Done: `signoff`\n"
+        "2. `mr_open` — PR exists.\n"
+        "3. `qa_gate` — post-MR QA. Done: `label=qa`\n"
+        "4. `merge` — merge.\n"
+    )
+    post_mr_row = {**base_member_row, "forge": "github", "mr": None, "next": {"step": "qa_gate", "owner": "agent"}}
+    (gl_home / "last.json").write_text(json.dumps({"ts": now + 16, "rows": [post_mr_row]}))
+    assert dash.board_json().get("full_send_incomplete") is True
+    pre_mr_row = {**base_member_row, "forge": "github", "mr": None, "next": {"step": "spec_signoff", "owner": "me"}}
+    (gl_home / "last.json").write_text(json.dumps({"ts": now + 17, "rows": [pre_mr_row]}))
+    pre_board = dash.board_json()
+    assert not pre_board.get("full_send_incomplete") and pre_board["rows"][0]["full_send"] == int(now)
+    # A valid URL-only MR row (even with project key absent and forge set) populates project/ref so peers match it
+    url_only_row = {k: v for k, v in base_member_row.items() if k != "project"} | {
+        "forge": "github", "mr": {"web_url": URL}, "next": {"step": "ci_green", "owner": "ci"},
+    }
+    (gl_home / "last.json").write_text(json.dumps({"ts": now + 18, "rows": [url_only_row]}))
+    url_board = dash.board_json()
+    assert not url_board.get("full_send_incomplete")
+    assert len(url_board["rows"]) == 1 and url_board["rows"][0]["url"] == URL and url_board["rows"][0]["full_send"] == int(now)
+    assert url_board["rows"][0]["project"] == "o/g" and url_board["rows"][0]["ref"] == "#7"
+    assert peers._same_pr(url_board["rows"][0], "", "o/g", "#7")
+    mr_named_repo = {**base_member_row, "project": "o/merge_requests",
+                     "mr": {"web_url": "https://github.com/o/merge_requests/pull/7", "ref": "#7"},
+                     "next": {"step": "ci_green", "owner": "ci"}}
+    (gl_home / "last.json").write_text(json.dumps({"ts": now + 19, "rows": [mr_named_repo]}))
+    assert not dash.board_json().get("full_send_incomplete")
+    # A nested GitLab MR URL without project/ref derives project and !N and matches peers._same_pr
+    gl_url = "https://gitlab.com/grp/sub/repo/-/merge_requests/7"
+    gl_row = {k: v for k, v in base_member_row.items() if k != "project"} | {
+        "forge": "gitlab", "mr": {"web_url": gl_url}, "next": {"step": "ci_green", "owner": "ci"},
+    }
+    (gl_home / "last.json").write_text(json.dumps({"ts": now + 19.5, "rows": [gl_row]}))
+    gl_board = dash.board_json()
+    assert gl_board["rows"][0]["project"] == "grp/sub/repo" and gl_board["rows"][0]["ref"] == "!7"
+    assert peers._same_pr(gl_board["rows"][0], "", "grp/sub/repo", "!7")
+    # A completed ("done") active fullsend member with a real lifecycle and no MR is accounted for, increments done, and is excluded
+    done_row = {**stale_row, "forge": "github", "branch": "new-b", "mr": None, "next": {"step": "done", "owner": "done"}}
+    (gl_home / "last.json").write_text(json.dumps({"ts": now + 20, "rows": [done_row]}))
+    board = dash.board_json()
+    assert board["rows"] == [] and board["done"] == 1 and not board.get("full_send_incomplete")
+    # peers.driver() reports "drives" for known PRs and "incomplete" (not "old") for other PRs when full_send_incomplete is set
+    (gl_home / "config.json").write_text(json.dumps({"peers": ["buildbox"]}))
+    (gl_home / "peers-cache.json").write_text(json.dumps({"peers": {"buildbox": {
+        "at": now, "host": "buildbox", "peers": ["devbox.lan"], "peer_hosts": [], "incomplete": True,
+        "rows": [{**ROWS[0], "full_send": 50}],
+    }}}))
+    assert peers.driver(URL, 100, refresh=False) == ("buildbox", "drives")
+    assert peers.driver("https://github.com/o/other/pull/99", 100, refresh=False) == ("buildbox", "incomplete")
+    assert "incomplete workspace scan" in fullsend.peer_hold_reason("buildbox", "incomplete")
+
+
+def test_driver_fails_closed_on_malformed_peer_lists(net, gl_home, tmp_path):
+    """Corrupt non-list peers/peer_hosts in peers-cache.json fail closed instead of raising TypeError."""
+    (gl_home / "config.json").write_text(json.dumps({"peers": ["buildbox"]}))
+    cache = gl_home / "peers-cache.json"
+    now = time.time()
+    for bad_field in ({"peer_hosts": 42}, {"peers": "devbox"}):
+        cache.write_text(json.dumps({"peers": {"buildbox": {
+            "at": now, "host": "buildbox", "rows": [{**ROWS[0], "full_send": 50}], **bad_field,
+        }}}))
+        assert peers.driver(URL, 100, refresh=False) == ("buildbox", "old")
+
+
+def test_peer_hold_identifies_open_pr_without_web_url(net, gl_home, tmp_path):
+    """An open PR missing web_url still checks peers by (project, ref) and fails closed when unidentifiable."""
+    import fullsend
+    (gl_home / "config.json").write_text(json.dumps({"peers": ["buildbox"]}))
+    wt = tmp_path / "wt-nourl"
+    wt.mkdir()
+    row = {"id": "w-nu", "name": "ws-nu", "card": "ws-nu", "path": str(wt), "branch": "b-nu",
+           "forge": "github", "project": "o/g", "mr": {"iid": 7, "state": "opened"}}
+    fullsend.set_member(row["path"], row["name"], row["card"], True, wid=row["id"], branch="b-nu")
+    _far(tmp_path, [{**ROWS[0], "url": "", "full_send": 50}], sees=["devbox.lan"])
+    assert "buildbox already drives this PR" in fullsend.peer_hold(row, refresh=True)
+    # Missing or unknown forge with no web_url/ref fails closed instead of synthesizing a wrong-forge ref
+    missing_forge = {**row, "forge": ""}
+    assert "Can't identify this PR" in fullsend.peer_hold(missing_forge, refresh=True)
+    # Open PR with neither web_url nor (project, ref) fails closed when peers are configured
+    unidentifiable = {**row, "project": "", "mr": {"state": "opened"}}
+    assert "Can't identify this PR" in fullsend.peer_hold(unidentifiable, refresh=True)
+    assert fullsend.peer_hold(unidentifiable, joining=True, refresh=True) == ""
+    # Malformed local web_url still matches peer driving via (project, ref) and fails closed when unmatched
+    malformed_match = {**row, "mr": {"iid": 7, "state": "opened", "web_url": "invalid"}}
+    assert "buildbox already drives this PR" in fullsend.peer_hold(malformed_match, refresh=True)
+    assert "buildbox already drives this PR" in fullsend.peer_hold(malformed_match, joining=True, refresh=True)
+    malformed_other = {**row, "mr": {"iid": 99, "state": "opened", "web_url": "invalid"}}
+    assert "Can't identify this PR" in fullsend.peer_hold(malformed_other, refresh=True)
+    # Unkeyed rows (no card) are still peer-held by orchestrate.ours()
+    import orchestrate
+    unkeyed = {k: v for k, v in row.items() if k != "card"}
+    assert orchestrate.ours([unkeyed]) == []
+
+
+def test_same_pr_normalizes_case_trailing_slash_and_mixed_representations(net, gl_home, tmp_path):
+    """_same_pr and peers.driver match PRs across case differences, trailing slashes, default ports, renames, and mixed rows."""
+    assert peers._same_pr({"project": "O/G", "ref": "#7"}, "", "o/g", "#7")
+    assert peers._same_pr({"url": "https://GitHub.com/O/G/pull/7/"}, "https://github.com/o/g/pull/7", "", "")
+    assert peers._same_pr({"url": "https://github.com:443/o/g/pull/7"}, "https://github.com/o/g/pull/7", "", "")
+    assert peers._same_pr({"url": "https://github.com/O/G/pull/7"}, "", "o/g", "#7")
+    assert peers._same_pr({"project": "O/G", "ref": "#7"}, "https://github.com/o/g/pull/7", "", "")
+    # Renamed repo: both directions match across canonical URL project, wire source_project, and project+ref-only peer rows
+    assert peers._same_pr({"project": "new-org/new-repo", "ref": "#7"},
+                          "https://github.com/new-org/new-repo/pull/7", "old-org/old-repo", "#7")
+    assert peers._same_pr({"project": "old-org/old-repo", "ref": "#7"},
+                          "https://github.com/new-org/new-repo/pull/7", "old-org/old-repo", "#7")
+    assert peers._same_pr({"url": "https://github.com/new-org/new-repo/pull/7", "project": "new-org/new-repo",
+                           "source_project": "old-org/old-repo", "ref": "#7"}, "", "old-org/old-repo", "#7")
+    # Distinct valid canonical PR URLs never collide even when one repo is a fork of the other
+    assert not peers._same_pr({"url": "https://github.com/upstream/repo/pull/7", "project": "upstream/repo",
+                               "source_project": "fork/repo", "ref": "#7"},
+                              "https://github.com/fork/repo/pull/7", "fork/repo", "#7")
+    assert not peers._same_pr({"url": "https://github.com/upstream/a/pull/7", "project": "upstream/a",
+                               "source_project": "fork/repo", "ref": "#7"},
+                              "https://github.com/upstream/b/pull/7", "fork/repo", "#7")
+    assert peers._same_pr({"url": "https://gitlab.com/Grp/Sub/Repo/-/merge_requests/7"}, "", "grp/sub/repo", "!7")
+    assert not peers._same_pr({"url": "https://github.com/o/g/pull/7"}, "https://ghe.example.com/o/g/pull/7", "", "")
+    (gl_home / "config.json").write_text(json.dumps({"peers": ["buildbox"]}))
+    _far(tmp_path, [{**ROWS[0], "url": "", "project": "O/G", "ref": "#7", "full_send": 50}], sees=["devbox.lan"])
+    assert peers.driver(URL, 100, refresh=True) == ("buildbox", "drives")
+    # Wire round-trip for repo transfer: peer advertises new URL + source_project, local host with old project yields
+    _far(tmp_path, [{**ROWS[0], "url": "https://github.com/new-org/new-repo/pull/7", "project": "new-org/new-repo",
+                     "source_project": "old-org/old-repo", "ref": "#7", "full_send": 50}], sees=["devbox.lan"])
+    assert peers.driver("", 100, refresh=True, project="old-org/old-repo", ref="#7") == ("buildbox", "drives")
+
+
+def test_fetch_full_send_incomplete_wire_protocol(net, gl_home, tmp_path):
+    """peers.fetch() translates full_send_incomplete (true, false, null, non-bool) end-to-end through driver(refresh=True)."""
+    import fullsend
+    (gl_home / "config.json").write_text(json.dumps({"peers": ["buildbox"]}))
+    board_file = tmp_path / "board.json"
+    # full_send_incomplete: true -> definite match still reports drives; unlisted OR newer-visible PR holds as incomplete
+    board_file.write_text(json.dumps({
+        "host": "buildbox", "peers": ["devbox.lan"], "peer_hosts": [], "done": 0, "full_send_incomplete": True,
+        "rows": [{**ROWS[0], "full_send": 200}],
+    }))
+    assert peers.driver(URL, 300, refresh=True) == ("buildbox", "drives")
+    assert peers.driver(URL, 100, refresh=True) == ("buildbox", "incomplete")
+    assert peers.driver("https://github.com/o/other/pull/99", 100, refresh=True) == ("buildbox", "incomplete")
+    assert "incomplete workspace scan" in fullsend.peer_hold_reason("buildbox", "incomplete")
+    # full_send_incomplete: false -> normal complete board
+    board_file.write_text(json.dumps({
+        "host": "buildbox", "peers": ["devbox.lan"], "peer_hosts": [], "done": 0, "full_send_incomplete": False,
+        "rows": [{**ROWS[0], "full_send": 200}],
+    }))
+    assert peers.driver(URL, 100, refresh=True) is None
+    assert peers.driver("https://github.com/o/other/pull/99", 100, refresh=True) is None
+    # Explicit JSON null or non-boolean full_send_incomplete fails closed as malformed ("old")
+    for bad_inc in (None, "yes", 1):
+        board_file.write_text(json.dumps({
+            "host": "buildbox", "peers": ["devbox.lan"], "peer_hosts": [], "done": 0, "full_send_incomplete": bad_inc,
+            "rows": [],
+        }))
+        assert peers.driver(URL, 100, refresh=True) == ("buildbox", "old")
+
+
+def test_ours_refreshes_peer_ownership_before_acting(net, gl_home, tmp_path):
+    """orchestrate.ours() refreshes peer boards and passes the fresh snapshot even if cache writing fails."""
+    import fullsend
+    import orchestrate
+    (gl_home / "config.json").write_text(json.dumps({"peers": ["buildbox"]}))
+    wt = tmp_path / "wt-refresh"
+    wt.mkdir()
+    row = {"id": "w-ref", "name": "ws-ref", "card": "ws-ref", "path": str(wt), "branch": "b-ref",
+           "forge": "github", "project": "o/g", "mr": {"iid": 7, "web_url": URL, "state": "opened"},
+           "next": {"step": "ci_green", "owner": "ci"}}
+    fullsend.set_member(row["path"], row["name"], row["card"], True, wid=row["id"], branch="b-ref")
+    # Seed a fresh-TTL cache showing buildbox does not drive PR #7 yet
+    _far(tmp_path, [], sees=["devbox.lan"])
+    peers.boards(refresh=True)
+    # Buildbox now takes ownership; even when writing peers-cache.json fails, ours() uses the fresh snapshot and holds
+    _far(tmp_path, [{**ROWS[0], "full_send": 50}], sees=["devbox.lan"])
+    with mock.patch.object(peers, "_write_cache", side_effect=OSError("read-only")):
+        assert orchestrate.ours([row]) == []
+
+
+def test_empty_legacy_board_fails_closed_as_old(net, gl_home, tmp_path, monkeypatch):
+    """An empty legacy board lacking full_send_incomplete fails closed as 'old', while an explicit false allows ownership."""
+    import dash
+    import greenlight
+    monkeypatch.setattr(greenlight, "orca", mock.Mock(side_effect=RuntimeError("no ADE")))
+    (gl_home / "config.json").write_text(json.dumps({"peers": ["buildbox"]}))
+    board_file = tmp_path / "board.json"
+    # Legacy empty board (missing full_send_incomplete) must fail closed on both fetch and cache paths
+    for legacy in ({"host": "buildbox", "rows": [], "done": 0}, {"rows": []}, {"rows": [], "peers": ["devbox.lan"]}):
+        board_file.write_text(json.dumps(legacy))
+        assert peers.driver(URL, 100, refresh=True) == ("buildbox", "old")
+    cache = peers._cache_path()
+    cache.write_text(json.dumps({"peers": {"buildbox": {"at": time.time(), "host": "buildbox", "peers": ["devbox.lan"], "rows": []}}}))
+    assert peers.driver(URL, 100, refresh=False) == ("buildbox", "old")
+    # Malformed peers / peer_hosts types on fetch fail closed as 'old'
+    for bad_meta in ({"peers": "devbox.lan"}, {"peer_hosts": 123}):
+        board_file.write_text(json.dumps({
+            "host": "buildbox", "peers": ["devbox.lan"], "peer_hosts": [], "done": 0, "full_send_incomplete": False,
+            "rows": [{**ROWS[0], "full_send": ""}], **bad_meta,
+        }))
+        assert peers.driver(URL, 100, refresh=True) == ("buildbox", "old")
+    # Modern empty board with explicit full_send_incomplete: false grants ownership, matching board_json()
+    local_empty = dash.board_json()
+    assert local_empty["rows"] == [] and local_empty["full_send_incomplete"] is False
+    board_file.write_text(json.dumps({
+        "host": "buildbox", "peers": ["devbox.lan"], "peer_hosts": [], "done": 0, "full_send_incomplete": False, "rows": [],
+    }))
+    assert peers.driver(URL, 100, refresh=True) is None
+
+
+def test_board_json_marks_incomplete_when_scan_predates_fullsend_enrollment(gl_home, tmp_path, monkeypatch):
+    """A saved scan older than a Full send member's enrollment cannot prove no PR exists yet."""
+    import dash
+    import greenlight
+    monkeypatch.setattr(greenlight, "orca", mock.Mock(side_effect=RuntimeError("no ADE")))
+    wt = tmp_path / "wt-pre"
+    wt.mkdir()
+    now = int(time.time())
+    (gl_home / "fullsend.json").write_text(json.dumps({"members": {
+        str(wt): {"name": "ws-pre", "card": "ws-pre", "branch": "b-pre", "since": now},
+    }}))
+    pre_row = {"id": "w-pre", "name": "ws-pre", "card": "ws-pre", "path": str(wt), "branch": "b-pre",
+               "project": "o/g", "forge": "github", "mr": None, "agent": {"state": "idle"},
+               "next": {"step": "mr_open", "owner": "agent", "action": "open PR"}}
+    # Scan predates enrollment: mr_open (and even done) without an MR must mark full_send_incomplete
+    for step_next in ({"step": "mr_open", "owner": "agent", "action": "open PR"}, {"step": "done", "owner": "done"}):
+        (gl_home / "last.json").write_text(json.dumps({"ts": now - 60, "rows": [{**pre_row, "next": step_next}]}))
+        assert dash.board_json()["full_send_incomplete"] is True
+    # A scan that started before or during enrollment's second (started <= since < ts) must mark full_send_incomplete,
+    # even when the pre-enrollment scan already had an older MR on the same branch
+    mr_row = {**pre_row, "mr": {"iid": 7, "web_url": URL, "ref": "#7"}, "next": {"step": "ci_green", "owner": "ci"}}
+    for row_case, started_ts in ((pre_row, now - 10), (pre_row, now), (mr_row, now - 10), (mr_row, now)):
+        (gl_home / "last.json").write_text(json.dumps({"started": started_ts, "ts": now + 10, "rows": [row_case]}))
+        assert dash.board_json()["full_send_incomplete"] is True
+    # Once rescanned starting strictly after enrollment's second, a legitimate pre-PR mr_open row is complete
+    (gl_home / "last.json").write_text(json.dumps({"started": now + 1, "ts": now + 10, "rows": [pre_row]}))
+    fresh_board = dash.board_json()
+    assert fresh_board["full_send_incomplete"] is False and len(fresh_board["rows"]) == 1

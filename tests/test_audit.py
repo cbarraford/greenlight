@@ -1414,6 +1414,625 @@ v_sc_fail, sc, guards = _run_merge_rejudge("rj-scope-fail", _scope_fail_twice)
 assert not v_sc_fail["ok"] and not v_sc_fail["rejudged"]["passed"], v_sc_fail
 assert not any(st.get("independent_scope_review") for st, _, _ in sc), sc
 assert sum(1 for st, _, _ in sc if st.get("merge_rejudge")) == 1 and guards[0]["result"] == "block", (sc, guards)
+
+# 10. Scope blocks the first judge gave reasons for (a reason it couldn't tie to the diff is inconclusive): the push gate's second judge
+# reads them, for a Full send workspace only, and never past another failed contract.
+def _scope_audit(tag, *, member=True, second=0.94, also=(), row_iid=677, audit_iid=677, gen="g1", model="claude-opus-5-5", goal=None):
+    seen, target_oid = [], g("rev-parse", "main")
+    row = {"id": "w1", "path": wt, "goal": goal or f"Bump x ({tag})", "branch": "feat", "project": "octo/x", "forge": "github",
+           "mr": {"iid": row_iid, "sha": sha, "target_branch": "main"}}
+    def batch(state, questions, **kwargs):
+        seen.append((dict(state), questions, kwargs))
+        if state.get("scope_rejudge"):
+            return {k: {"value": second >= 0.5, "prob": second, "provider": "haiku"} for k in questions}
+        return {k: ({"value": False, "prob": 0.2, "provider": "haiku", "evidence": "`elsewhere.py`: an unrelated cache"} if k == "diff_matches_goal"
+                    else {"value": False, "prob": 0.1, "provider": "haiku"} if k in also
+                    else {"value": True, "prob": 0.95, "provider": "haiku"}) for k in questions}
+    with mock.patch.object(fake, "batch", side_effect=batch), mock.patch.object(audit, "row_for", return_value=row), \
+         mock.patch.object(audit, "forge_refs", return_value=(sha, "main", target_oid)), \
+         mock.patch.object(fake, "_pin", return_value="pin", create=True), mock.patch("intake.link_for", return_value=None), \
+         mock.patch.object(fullsend, "is_member", return_value=member), mock.patch.object(fullsend, "generation", return_value=gen if member else ""), \
+         mock.patch.object(fullsend, "model", return_value=model):
+        verdict = audit.merge_audit(wt, sha=sha, target="main", goal=goal or f"Bump x ({tag})", project="octo/x", iid=audit_iid, forge="github", tag=tag)  # its own goal: the second verdict is reused for an identical case
+    return verdict, [(q, kw) for st, q, kw in seen if st.get("scope_rejudge")]
+
+
+got, second = _scope_audit("sc-pass")
+assert got["ok"] and not got.get("inconclusive") and got["scope_rejudged"]["passed"], got
+(asked_q, asked_kw), = second
+assert asked_kw == {"model": "claude-opus-5-5", "pinned": True} and "an unrelated cache" in asked_q["diff_matches_goal"]["context"], asked_q
+got, second = _scope_audit("sc-block", second=0.1)
+assert not got["ok"] and got["inconclusive"] and not got["scope_rejudge"]["passed"] and len(second) == 1, got
+got, second = _scope_audit("sc-secret", also=("no_secrets_or_pii",))
+assert not got["ok"] and not second and {f["contract"] for f in got["failed"]} == {"NoScopeCreep", "SafeToPublish"}, got
+got, second = _scope_audit("sc-tests", also=("tests_not_weakened",))
+assert not got["ok"] and not second and {f["contract"] for f in got["failed"]} == {"NoScopeCreep", "GenuineFix"}, got
+got, second = _scope_audit("sc-outsider", member=False)
+assert not got["ok"] and got["inconclusive"] and not second, got
+got, second = _scope_audit("sc-wrong-mr", row_iid=999)
+assert not got["ok"] and got["inconclusive"] and not second, got
+# Repeating an audit whose scan row didn't match the MR hits the cache instead of re-auditing in a loop.
+with mock.patch.object(fake, "batch", side_effect=AssertionError("wrong-mr block should hit cache")), \
+     mock.patch.object(fake, "_pin", return_value="pin", create=True), \
+     mock.patch.object(audit, "row_for", return_value={"id": "w1", "path": wt, "branch": "feat", "project": "octo/x", "forge": "github", "mr": {"iid": 999}}), \
+     mock.patch.object(audit, "forge_refs", return_value=(sha, "main", g("rev-parse", "main"))), \
+     mock.patch.object(fullsend, "is_member", return_value=True), mock.patch.object(fullsend, "generation", return_value="g1"), \
+     mock.patch.object(fullsend, "model", return_value="claude-opus-5-5"):
+    got_wrong_hit = audit.merge_audit(wt, sha=sha, target="main", goal="Bump x (sc-wrong-mr)", project="octo/x", iid=677, forge="github", tag="sc-wrong-mr")
+assert not got_wrong_hit["ok"] and got_wrong_hit["inconclusive"], got_wrong_hit
+# Once the scan row catches up to the matching MR, the mismatched cache entry invalidates and scope_rejudge runs once.
+got_caught_up, second_caught_up = _scope_audit("sc-wrong-mr", row_iid=677)
+assert got_caught_up["ok"] and got_caught_up["scope_rejudged"]["passed"] and len(second_caught_up) == 1, got_caught_up
+
+# Cache isolation for Full send scope re-judge: membership, generation and model changes invalidate both ident() and cached verdicts.
+got, second = _scope_audit("sc-cache", member=True, gen="g1", model="claude-opus-5-5")
+assert got["ok"] and got["scope_rejudged"]["passed"] and len(second) == 1, got
+got_hit, second_hit = _scope_audit("sc-cache", member=True, gen="g1", model="claude-opus-5-5")
+assert got_hit["ok"] and not second_hit, (got_hit, second_hit)  # unchanged Full send state hits cache
+got_off, second_off = _scope_audit("sc-cache", member=False)
+assert not got_off["ok"] and got_off["inconclusive"] and not second_off, got_off  # leaving Full send never reuses scope_rejudged pass
+got_enrolled, second_enrolled = _scope_audit("sc-cache", member=True, gen="g2", model="claude-opus-5-5")
+assert got_enrolled["ok"] and got_enrolled["scope_rejudged"]["passed"] and len(second_enrolled) == 1, got_enrolled  # pre-enrollment block re-runs on enroll
+got_model, second_model = _scope_audit("sc-cache", member=True, gen="g2", model="claude-opus-6-0", second=0.1)
+assert not got_model["ok"] and not got_model["scope_rejudge"]["passed"] and len(second_model) == 1, got_model  # model change invalidates cached pass
+got_gen, second_gen = _scope_audit("sc-cache", member=True, gen="g3", model="claude-opus-6-0", second=0.94)
+assert got_gen["ok"] and got_gen["scope_rejudged"]["passed"] and len(second_gen) == 1, got_gen  # generation change invalidates cached block
+# Replacement MR on the same head/target/generation/model never inherits the previous MR's scope_rejudged approval.
+got_other_mr, second_other_mr = _scope_audit("sc-cache", member=True, gen="g3", model="claude-opus-6-0", row_iid=678, audit_iid=678, second=0.1)
+assert not got_other_mr["ok"] and not got_other_mr["scope_rejudge"]["passed"] and len(second_other_mr) == 1, got_other_mr
+# Mixed scope + non-scope failure is ineligible for scope_rejudge and must stay cached in Full send (no repeated audit loop).
+with mock.patch.object(fake, "batch", side_effect=AssertionError("mixed failure should hit cache")), \
+     mock.patch.object(audit, "forge_refs", return_value=(sha, "main", g("rev-parse", "main"))), \
+     mock.patch.object(fullsend, "is_member", return_value=True), mock.patch.object(fullsend, "generation", return_value="g1"), \
+     mock.patch.object(fullsend, "model", return_value="claude-opus-5-5"):
+    got_mixed = audit.merge_audit(wt, sha=sha, target="main", goal="Bump x (sc-secret)", project="octo/x", iid=677, forge="github", tag="sc-secret")
+assert not got_mixed["ok"] and {f["contract"] for f in got_mixed["failed"]} == {"NoScopeCreep", "SafeToPublish"}, got_mixed
+# Unscoped inconclusive scope block never runs _merge_scope_rejudge, so it stays cached in Full send instead of re-auditing.
+_unscoped_block = {"ok": False, "inconclusive": True, "failed": [{"check": "diff_matches_goal", "contract": "NoScopeCreep", "p_broken": 0.9}]}
+audit.save(wt, sha, _unscoped_block, "sc-unscoped")
+with mock.patch.object(fake, "batch", side_effect=AssertionError("unscoped block should hit cache")), \
+     mock.patch.object(fullsend, "is_member", return_value=True), mock.patch.object(fullsend, "generation", return_value="g1"), \
+     mock.patch.object(fullsend, "model", return_value="claude-opus-5-5"):
+    got_unscoped = audit.merge_audit(wt, sha=sha, target="main", goal="Bump x (sc-unscoped)", tag="sc-unscoped")
+assert not got_unscoped["ok"] and got_unscoped["inconclusive"], got_unscoped
+
+_id_row = {"id": "w1", "path": wt, "goal": "Bump x", "branch": "feat", "project": "octo/x", "forge": "github"}
+_id_mr = {"iid": 677, "sha": sha, "target_branch": "main"}
+with mock.patch.object(fullsend, "is_member", return_value=False), mock.patch.object(fullsend, "generation", return_value=""):
+    id_off = audit.ident(_id_row, _id_mr)
+with mock.patch.object(fullsend, "is_member", return_value=True), mock.patch.object(fullsend, "generation", return_value="g1"), \
+     mock.patch.object(fullsend, "model", return_value="claude-opus-5-5"):
+    id_g1 = audit.ident(_id_row, _id_mr)
+with mock.patch.object(fullsend, "is_member", return_value=True), mock.patch.object(fullsend, "generation", return_value="g2"), \
+     mock.patch.object(fullsend, "model", return_value="claude-opus-5-5"):
+    id_g2 = audit.ident(_id_row, _id_mr)
+with mock.patch.object(fullsend, "is_member", return_value=True), mock.patch.object(fullsend, "generation", return_value="g1"), \
+     mock.patch.object(fullsend, "model", return_value="claude-opus-6-0"):
+    id_m2 = audit.ident(_id_row, _id_mr)
+assert len({id_off, id_g1, id_g2, id_m2}) == 4, (id_off, id_g1, id_g2, id_m2)
+
+# ident(ws, mr) merges mr when ws omits it so _fs_scope_key sees mr["source_branch"]
+_seen_rows = []
+with mock.patch.object(audit, "_fs_scope_key", side_effect=lambda r: (_seen_rows.append(r), "")[1]):
+    audit.ident(_id_row, {**_id_mr, "source_branch": "mr-branch"})
+assert _seen_rows and _seen_rows[-1].get("mr", {}).get("source_branch") == "mr-branch", _seen_rows
+
+# Transient scope_rejudge error / unanswered model expires after RETRY instead of poisoning merge cache forever
+def _err_scope_batch(state, questions, model=None, pinned=False):
+    if model is not None:
+        raise ValueError("Full send model unavailable")
+    return {k: {"value": False, "prob": 0.1, "provider": "jev", "evidence": "unrelated"}
+            if k == "diff_matches_goal" else {"value": True, "prob": 0.95, "provider": "jev"} for k in questions}
+
+with mock.patch.object(fake, "batch", side_effect=_err_scope_batch), \
+     mock.patch.object(fake, "_pin", side_effect=ValueError("Full send model unavailable"), create=True), \
+     mock.patch("intake.link_for", return_value=None), \
+     mock.patch.object(audit, "row_for", return_value={"id": "w1", "path": wt, "branch": "feat", "project": "octo/x", "forge": "github", "mr": {"iid": 677}}), \
+     mock.patch.object(audit, "forge_refs", return_value=(sha, "main", g("rev-parse", "main"))), \
+     mock.patch.object(fullsend, "is_member", return_value=True), mock.patch.object(fullsend, "generation", return_value="g1"), \
+     mock.patch.object(fullsend, "model", return_value="claude-opus-5-5"):
+    got_err = audit.merge_audit(wt, sha=sha, target="main", goal="Bump x (sc-err)", project="octo/x", iid=677, forge="github", tag="sc-err")
+assert not got_err["ok"] and got_err["scope_rejudge"].get("error") == "ValueError" and audit.fresh(got_err), got_err
+assert not audit.fresh({**got_err, "ts": int(time.time()) - audit.RETRY - 5})
+assert not audit.fresh({"ok": False, "ts": int(time.time()) - audit.RETRY - 5,
+                        "scope_rejudge": {"passed": False, "second": {"q0": {"p_broken": None, "provider": "none"}}}})
+# Non-Full-send merge rejudge transient failures also expire after RETRY, while passing rejudges stay fresh
+assert audit.fresh({"ok": False, "ts": int(time.time()), "rejudged": {"passed": False, "error": "RuntimeError"}})
+assert not audit.fresh({"ok": False, "ts": int(time.time()) - audit.RETRY - 5,
+                        "rejudged": {"passed": False, "error": "RuntimeError"}})
+assert not audit.fresh({"ok": False, "ts": int(time.time()) - audit.RETRY - 5,
+                        "rejudged": {"passed": False, "second": {"q0": {"p_broken": None, "provider": "none"}}}})
+assert audit.fresh({"ok": True, "ts": int(time.time()) - audit.RETRY - 5,
+                    "rejudged": {"passed": True, "second": {"q0": {"p_broken": 0.1, "provider": "jev"}}}})
+
+# _cmd_merge does not escalate a mismatch| fs_scope block while last.json is catching up
+with mock.patch.object(audit, "row_for", return_value={**_scoped_ws, "mr": {**_scoped_mr, "sha": sha}}), \
+     mock.patch.object(audit, "merge_audit", return_value={"ok": False, "inconclusive": True, "failed": [], "fs_scope": "mismatch|g1|m|github|octo/x|677"}), \
+     mock.patch.object(audit, "escalate") as esc_mismatch:
+    code_mm, _ = cli("merge", wt, "--escalate")
+assert code_mm == 3 and not esc_mismatch.called
+
+# _cmd_merge does not escalate if another peer took ownership while the background audit was running
+with mock.patch.object(audit, "row_for", return_value={**_scoped_ws, "mr": {**_scoped_mr, "sha": sha}}), \
+     mock.patch.object(audit, "merge_audit", return_value={"ok": False, "failed": [{"contract": "NoScopeCreep"}]}), \
+     mock.patch.object(fullsend, "peer_hold", return_value="far already drives this PR") as merge_peer_hold, \
+     mock.patch.object(audit, "escalate") as esc_peer:
+    code_mp, _ = cli("merge", wt, "--escalate")
+assert code_mp == 3 and not esc_peer.called and merge_peer_hold.call_args.kwargs.get("refresh") is True
+
+# _cmd_gate_push re-checks peer ownership right before executing the push (after local gates & semantic audit)
+_peer_states = iter(["", "far already drives this PR"])
+_push_row = {"id": "w1", "name": "ws", "card": "ws", "path": wt, "branch": "feat", "project": "octo/x", "forge": "github",
+             "goal": "Bump x", "mr": {"iid": 677, "sha": sha, "target_branch": "main", "source_branch": "feat"}}
+with mock.patch.object(audit, "refresh_stale_scan", return_value=_push_row), \
+     mock.patch.object(fullsend, "generation", return_value="g1"), \
+     mock.patch.object(fullsend, "peer_hold", side_effect=lambda *a, **kw: next(_peer_states)), \
+     mock.patch.object(audit, "_preflight_push_gate", return_value=(sha, True, (sha, "main", g("rev-parse", "main")))), \
+     mock.patch.object(audit, "_check_push_execute_refs", return_value=("origin", sha, "main", g("rev-parse", "main"))), \
+     mock.patch.object(audit, "_verify_post_audit_push_refs"), \
+     mock.patch.object(audit, "_recorded_push_allowed", return_value=True), \
+     mock.patch.object(audit, "contracts", return_value={"ok": True, "failed": []}), \
+     mock.patch.object(audit, "scope_rejudge", side_effect=lambda st, r, res, *a, **kw: res), \
+     mock.patch.object(audit, "push_objection"), \
+     mock.patch.object(audit, "_execute_push_gate", side_effect=AssertionError("must not push after peer took ownership")):
+    import local_gates as _lg
+    with mock.patch.object(_lg, "run", return_value={"ok": True, "complete": True, "untrusted": False, "checks": []}):
+        assert audit._cmd_gate_push(wt, None, True, False) == 4
+# Handoff revocation during the post-audit peer refresh is still caught before push execution
+_live_gen = ["g1"]
+_peer_n = [0]
+def _revoke_on_second_peer(*a, **kw):
+    _peer_n[0] += 1
+    if _peer_n[0] == 2:
+        _live_gen[0] = ""
+    return ""
+with mock.patch.object(audit, "refresh_stale_scan", return_value=_push_row), \
+     mock.patch.object(fullsend, "generation", side_effect=lambda *a, **kw: _live_gen[0]), \
+     mock.patch.object(fullsend, "peer_hold", side_effect=_revoke_on_second_peer), \
+     mock.patch.object(audit, "_preflight_push_gate", return_value=(sha, True, (sha, "main", g("rev-parse", "main")))), \
+     mock.patch.object(audit, "_check_push_execute_refs", return_value=("origin", sha, "main", g("rev-parse", "main"))), \
+     mock.patch.object(audit, "_verify_post_audit_push_refs"), \
+     mock.patch.object(audit, "_recorded_push_allowed", return_value=True), \
+     mock.patch.object(audit, "contracts", return_value={"ok": True, "failed": []}), \
+     mock.patch.object(audit, "scope_rejudge", side_effect=lambda st, r, res, *a, **kw: res), \
+     mock.patch.object(audit, "push_objection"), \
+     mock.patch.object(audit, "_execute_push_gate", side_effect=AssertionError("must not push after handoff revoked")), \
+     mock.patch.object(_lg, "run", return_value={"ok": True, "complete": True, "untrusted": False, "checks": []}):
+    assert audit._cmd_gate_push(wt, None, True, False) == 4 and _peer_n[0] == 2
+
+# Cached scope_rejudged merge approval invalidates when resolved model pin, lifecycle rules, or linked ticket changes
+_pin_val = ["codex-v1"]
+_doc_rules = ["Keep scripts stdlib-only."]
+_ticket_body = ["Fix full send scope."]
+_rejudge_n = [0]
+def _rejudge_count_batch(state, questions, model=None, pinned=False):
+    if model is not None:
+        _rejudge_n[0] += 1
+        return {k: {"value": True, "prob": 0.95, "provider": "haiku"} for k in questions}
+    return {k: {"value": False, "prob": 0.1, "provider": "jev", "evidence": "unrelated"}
+            if k == "diff_matches_goal" else {"value": True, "prob": 0.95, "provider": "jev"} for k in questions}
+
+_ev_row = {"id": "w-ev", "name": "ws-ev", "card": "ws-ev", "path": wt, "branch": "feat",
+           "project": "octo/x", "forge": "github", "mr": {"iid": 677}}
+with mock.patch.object(fake, "batch", side_effect=_rejudge_count_batch), \
+     mock.patch.object(fake, "_pin", side_effect=lambda _m: _pin_val[0], create=True), \
+     mock.patch("intake.link_for", side_effect=lambda _r: {"kind": "issue", "repo": "octo/x", "id": "1", "body": _ticket_body[0]}), \
+     mock.patch("greenlight.lifecycle_doc", side_effect=lambda _p: {"source": "repo", "file": "/outside/lc.md", "rules": _doc_rules[0], "local_checks": []}), \
+     mock.patch.object(audit, "row_for", return_value=_ev_row), \
+     mock.patch.object(audit, "forge_refs", return_value=(sha, "main", g("rev-parse", "main"))), \
+     mock.patch.object(fullsend, "is_member", return_value=True), mock.patch.object(fullsend, "generation", return_value="g-ev"), \
+     mock.patch.object(fullsend, "model", return_value="codex"):
+    v1 = audit.merge_audit(wt, sha=sha, target="main", goal="Bump x (ev)", project="octo/x", iid=677, forge="github", tag="ev-fixed")
+    assert v1["ok"] and _rejudge_n[0] == 1
+    # Unchanged inputs reuse the cache
+    v2 = audit.merge_audit(wt, sha=sha, target="main", goal="Bump x (ev)", project="octo/x", iid=677, forge="github", tag="ev-fixed")
+    assert v2["ok"] and _rejudge_n[0] == 1
+    # Changing the resolved model pin behind bare "codex" invalidates the outer merge cache
+    _pin_val[0] = "codex-v2"
+    v3 = audit.merge_audit(wt, sha=sha, target="main", goal="Bump x (ev)", project="octo/x", iid=677, forge="github", tag="ev-fixed")
+    assert v3["ok"] and _rejudge_n[0] == 2
+    # Changing repo lifecycle rules invalidates the outer merge cache
+    _doc_rules[0] = "Keep scripts stdlib-only. No new helpers."
+    v4 = audit.merge_audit(wt, sha=sha, target="main", goal="Bump x (ev)", project="octo/x", iid=677, forge="github", tag="ev-fixed")
+    assert v4["ok"] and _rejudge_n[0] == 3
+    # Changing linked ticket body invalidates the outer merge cache
+    _ticket_body[0] = "Updated scope requirement."
+    v5 = audit.merge_audit(wt, sha=sha, target="main", goal="Bump x (ev)", project="octo/x", iid=677, forge="github", tag="ev-fixed")
+    assert v5["ok"] and _rejudge_n[0] == 4
+# Changing a forge-fetched issue body (when intake link has no body) also invalidates cached scope_rejudged approvals
+_fetched_issue = ["Original forge issue body"]
+_ev_row_forge = {**_ev_row, "goal": "Bump x for #12"}
+with mock.patch.object(fake, "batch", side_effect=_rejudge_count_batch), \
+     mock.patch.object(fake, "_pin", side_effect=lambda _m: _pin_val[0], create=True), \
+     mock.patch("intake.link_for", return_value=None), \
+     mock.patch.object(audit, "_fetch_issue", side_effect=lambda *a, **kw: _fetched_issue[0]), \
+     mock.patch("greenlight.lifecycle_doc", side_effect=lambda _p: {"source": "repo", "file": "/outside/lc.md", "rules": _doc_rules[0], "local_checks": []}), \
+     mock.patch.object(audit, "row_for", return_value=_ev_row_forge), \
+     mock.patch.object(audit, "forge_refs", return_value=(sha, "main", g("rev-parse", "main"))), \
+     mock.patch.object(fullsend, "is_member", return_value=True), mock.patch.object(fullsend, "generation", return_value="g-ev"), \
+     mock.patch.object(fullsend, "model", return_value="codex"):
+    vf1 = audit.merge_audit(wt, sha=sha, target="main", goal="Bump x for #12", project="octo/x", iid=677, forge="github", tag="ev-forge")
+    assert vf1["ok"] and _rejudge_n[0] == 5
+    vf2 = audit.merge_audit(wt, sha=sha, target="main", goal="Bump x for #12", project="octo/x", iid=677, forge="github", tag="ev-forge")
+    assert vf2["ok"] and _rejudge_n[0] == 5
+    _fetched_issue[0] = "Narrowed forge issue scope"
+    vf3 = audit.merge_audit(wt, sha=sha, target="main", goal="Bump x for #12", project="octo/x", iid=677, forge="github", tag="ev-forge")
+    assert vf3["ok"] and _rejudge_n[0] == 6
+    # A forge error during cache validation fails closed on cached approvals (never reuses stale ok=True),
+    # while still keeping cached blocks (ok=False) within RETRY
+    with mock.patch.object(audit, "_fetch_issue", side_effect=RuntimeError("429 rate limited")):
+        assert not audit._fs_cache_valid(vf3, wt, "octo/x", 677, "github", _ev_row_forge, scoped=True)
+        cached_block = {**vf3, "ok": False, "failed": [{"name": "scope", "why": "blocked"}]}
+        assert audit._fs_cache_valid(cached_block, wt, "octo/x", 677, "github", _ev_row_forge, scoped=True)
+        vf4 = audit.merge_audit(wt, sha=sha, target="main", goal="Bump x for #12", project="octo/x", iid=677, forge="github", tag="ev-forge")
+        assert not vf4["ok"] and _rejudge_n[0] == 6
+    with mock.patch.object(audit, "_fetch_issue", side_effect=ValueError("malformed forge issue response")):
+        assert not audit._fs_cache_valid(vf3, wt, "octo/x", 677, "github", _ev_row_forge, scoped=True)
+# merge_verdict (scan path) reuses cached forge issue body within RETRY (no forge subprocess),
+# and treats malformed ts as a cache miss so an edited forge issue invalidates the cached approval
+_scan_mr = {**_scoped_mr, "iid": 677, "sha": sha, "target_branch": "main"}
+_scan_ws = {**_ev_row_forge, "mr": _scan_mr}
+with mock.patch.object(fake, "_pin", side_effect=lambda _m: _pin_val[0], create=True), \
+     mock.patch("intake.link_for", return_value=None), \
+     mock.patch("greenlight.lifecycle_doc", side_effect=lambda _p: {"source": "repo", "file": "/outside/lc.md", "rules": _doc_rules[0], "local_checks": []}), \
+     mock.patch.object(audit, "forge_refs", return_value=(sha, "main", g("rev-parse", "main"))), \
+     mock.patch.object(fullsend, "is_member", return_value=True), mock.patch.object(fullsend, "generation", return_value="g-ev"), \
+     mock.patch.object(fullsend, "model", return_value="codex"):
+    audit.save(wt, sha, vf3, audit.ident(_scan_ws, _scan_mr))
+    _issue_digest = audit.hashlib.sha256(b"github/octo/x/12").hexdigest()
+    _issue_cache = audit.state_dir() / f"issue-{_issue_digest}.json"
+    _issue_cache.write_text(json.dumps({"ts": time.time(), "body": "Narrowed forge issue scope"}))
+    with mock.patch("greenlight.run", side_effect=AssertionError("fresh issue cache must avoid forge call")):
+        mv = audit.merge_verdict(_scan_ws, _scan_mr)
+        assert mv["ok"]
+    _issue_cache.write_text(json.dumps({"ts": None, "body": "Malformed ts entry"}))
+    with mock.patch("greenlight.run", return_value=json.dumps({"body": "Further narrowed forge issue"})), \
+         mock.patch.object(audit, "kick") as mv_kick:
+        mv2 = audit.merge_verdict(_scan_ws, _scan_mr)
+        assert mv2.get("pending") and mv_kick.called
+    # Repeated forge errors past the transient grace window fail closed instead of authorizing merge indefinitely
+    _issue_cache.unlink(missing_ok=True)
+    _scan_cache = audit.state_dir() / f"{audit.key(wt, sha, audit.ident(_scan_ws, _scan_mr))}.json"
+    _scan_rec = json.loads(_scan_cache.read_text())
+    _scan_rec["ts"] = int(time.time()) - audit.RETRY - 5
+    _scan_cache.write_text(json.dumps(_scan_rec))
+    with mock.patch("greenlight.run", side_effect=RuntimeError("forge 403")), \
+         mock.patch.object(audit, "kick") as mv_kick_err:
+        mv_err = audit.merge_verdict(_scan_ws, _scan_mr)
+        assert mv_err.get("pending") and not mv_err.get("ok") and mv_kick_err.called
+# Unavailable expected linked issue during merge scope_rejudge fails as retryable instead of approving with empty evidence
+_flaky_seq = [RuntimeError("forge 503"), "Recovered narrowed issue body"]
+def _flaky_fetch(*_a, strict=False, **_kw):
+    nxt = _flaky_seq.pop(0) if _flaky_seq else "Recovered narrowed issue body"
+    if isinstance(nxt, Exception):
+        if strict:
+            raise nxt
+        return ""
+    return nxt
+with mock.patch.object(fake, "batch", side_effect=_rejudge_count_batch), \
+     mock.patch.object(fake, "_pin", side_effect=lambda _m: _pin_val[0], create=True), \
+     mock.patch("intake.link_for", return_value=None), \
+     mock.patch.object(audit, "_fetch_issue", side_effect=_flaky_fetch), \
+     mock.patch("greenlight.lifecycle_doc", side_effect=lambda _p: {"source": "repo", "file": "/outside/lc.md", "rules": _doc_rules[0], "local_checks": []}), \
+     mock.patch.object(audit, "row_for", return_value=_ev_row_forge), \
+     mock.patch.object(audit, "forge_refs", return_value=(sha, "main", g("rev-parse", "main"))), \
+     mock.patch.object(fullsend, "is_member", return_value=True), mock.patch.object(fullsend, "generation", return_value="g-ev"), \
+     mock.patch.object(fullsend, "model", return_value="codex"):
+    v_flaky1 = audit.merge_audit(wt, sha=sha, target="main", goal="Bump x for #12", project="octo/x", iid=677, forge="github", tag="ev-flaky")
+    assert not v_flaky1["ok"] and _rejudge_n[0] == 6
+    assert v_flaky1.get("scope_rejudge", {}).get("error") == "RuntimeError" and audit._retryable_rejudge(v_flaky1)
+    assert "fs_issue" not in v_flaky1
+    # Once the forge recovers and returns the real issue body, a refresh approves with the real issue hash
+    v_flaky2 = audit.merge_audit(wt, sha=sha, target="main", goal="Bump x for #12", project="octo/x", iid=677, forge="github", tag="ev-flaky", refresh=True)
+    assert v_flaky2["ok"] and _rejudge_n[0] == 7
+    assert v_flaky2["fs_issue"] == audit.hashlib.sha256(b"Recovered narrowed issue body").hexdigest()[:16]
+
+# _fetch_issue ignores a future-timestamped cache entry and refetches from the forge
+_fut_digest = audit.hashlib.sha256(b"github/octo/x/99").hexdigest()
+_fut_cache = audit.state_dir() / f"issue-{_fut_digest}.json"
+_fut_cache.write_text(json.dumps({"ts": time.time() + 3600, "body": "Stale broad issue body"}))
+with mock.patch("greenlight.run", return_value=json.dumps({"body": "Narrowed live body"})) as _fut_run:
+    assert audit._fetch_issue("github", "octo/x", 99, use_cache=True) == "Narrowed live body"
+    assert _fut_run.called
+
+# _fs_cache_valid fails closed on row_for OSError/ValueError for scope_rejudged, while keeping pending_rejudge blocks
+_rejudged_c = {"ok": True, "failed": [], "scope_rejudged": True, "fs_scope": "g|codex|ev|github|octo/x|677"}
+_pending_c = {"ok": False, "inconclusive": True, "failed": [{"check": "diff_matches_goal"}], "fs_scope": "mismatch|g"}
+for _exc in (OSError("unreadable"), ValueError("corrupt")):
+    with mock.patch.object(audit, "row_for", side_effect=_exc):
+        assert audit._fs_cache_valid(_rejudged_c, wt, "octo/x", 677, "github", scoped=True) is False
+        assert audit._fs_cache_valid(_pending_c, wt, "octo/x", 677, "github", scoped=True) is True
+
+# merge_verdict and _cmd_merge suppress escalation during Full send's quiet retry window, then escalate after expiry
+_q_mr = {**_scoped_mr, "sha": sha, "target_branch": "main"}
+_q_ws = {**_scoped_ws, "name": "ws-quiet", "card": "ws-quiet", "goal": "Bump x (quiet-retry)", "mr": _q_mr}
+_q_tag = audit.ident(_q_ws, _q_mr)
+_q_err = {"ok": False, "failed": [], "error": "RuntimeError: transient", "target_oid": g("rev-parse", "main")}
+audit.save(wt, sha, _q_err, _q_tag)
+with mock.patch.object(fullsend, "entry", return_value={"card": "ws-quiet", "since": 1}), \
+     mock.patch.object(fullsend, "wake") as q_wake, \
+     mock.patch.object(audit, "forge_refs", return_value=(sha, "main", g("rev-parse", "main"))), \
+     mock.patch.object(audit, "escalate") as q_esc:
+    got_q1 = audit.merge_verdict(_q_ws, _q_mr)
+    assert not got_q1["ok"] and got_q1.get("pending") and not q_esc.called and q_wake.called
+    # A second scan within the quiet window also suppresses escalation and stays pending so evaluator keeps owner='ci'
+    got_q2 = audit.merge_verdict(_q_ws, _q_mr)
+    assert not got_q2["ok"] and got_q2.get("pending") and not q_esc.called
+    import greenlight as _gl_eval
+    with mock.patch.object(fullsend, "peer_hold", return_value=""):
+        _ev_owner, _ev_action, _ = _gl_eval._audited_merge(_q_ws, _q_mr, ["gh", "pr", "merge", "677", "-R", "octo/x", "--squash"], full_send=True)
+    assert _ev_owner == "ci" and "semantic audit" in _ev_action
+# Once the quiet marker expires and a retry still fails transiently, _cmd_merge --escalate escalates
+_q_marker = audit.state_dir() / f"{audit.key(wt, sha, _q_tag)}.quiet"
+_q_marker.write_text(json.dumps({"retry_at": time.time() - 1, "target_oid": g("rev-parse", "main")}))
+with mock.patch.object(audit, "row_for", return_value=_q_ws), \
+     mock.patch.object(audit, "merge_audit", return_value=_q_err), \
+     mock.patch.object(fullsend, "entry", return_value={"card": "ws-quiet", "since": 1}), \
+     mock.patch.object(fullsend, "peer_hold", return_value=""), \
+     mock.patch.object(audit, "escalate") as q_esc2:
+    code_q, _ = cli("merge", wt, "--escalate")
+assert code_q == 4 and q_esc2.called
+# A successful merge audit clears the consumed .quiet marker so a later transient failure after target drift gets a quiet retry
+audit.save(wt, sha, {"ok": True, "failed": [], "target_oid": g("rev-parse", "main")}, _q_tag)
+assert not _q_marker.exists()
+_q_err2 = {"ok": False, "failed": [], "error": "RuntimeError: transient-after-target-move", "target_oid": "f" * 40}
+audit.save(wt, sha, _q_err2, _q_tag)
+with mock.patch.object(fullsend, "entry", return_value={"card": "ws-quiet", "since": 1}), \
+     mock.patch.object(fullsend, "wake") as q_wake2, \
+     mock.patch.object(audit, "forge_refs", return_value=(sha, "main", "f" * 40)), \
+     mock.patch.object(audit, "escalate") as q_esc3:
+    got_q3 = audit.merge_verdict(_q_ws, _q_mr)
+    assert not got_q3["ok"] and got_q3.get("pending") and not q_esc3.called and q_wake2.called
+
+# merge_audit preserves resolved target_oid on exception so a later failure on a new target gets a fresh quiet window
+with mock.patch.object(audit, "forge_refs", return_value=(sha, "main", "e" * 40)), \
+     mock.patch.object(audit, "_refresh_audit_target", side_effect=RuntimeError("git fetch failed")):
+    _exc_res = audit.merge_audit(wt, sha=sha, target="main", goal="Bump x (exc-oid)", project="octo/x", iid=677, forge="github", tag="exc-oid")
+    assert not _exc_res["ok"] and _exc_res.get("target_oid") == "e" * 40
+
+# checked_merge re-checks peer ownership fresh and refuses to merge when a peer took ownership
+with mock.patch("peers.peers", return_value=["far"]), \
+     mock.patch.object(audit, "forge_refs", return_value=(sha, "main", g("rev-parse", "main"))), \
+     mock.patch.object(audit, "check_merge_drift", return_value=None), \
+     mock.patch("ws_state.cards_for_mr", return_value=[("ws-cm", {**_q_ws, "mr": {**_q_mr, "state": "closed"}})]), \
+     mock.patch.object(fullsend, "members", return_value={fullsend.norm(wt): {"since": 1}}), \
+     mock.patch.object(fullsend, "peer_hold", return_value="far already drives this PR") as cm_peer, \
+     mock.patch("greenlight.run", side_effect=AssertionError("must not merge when peer drives")):
+    assert audit.checked_merge("github", "octo/x", 677, "main", sha, g("rev-parse", "main"),
+                               ["gh", "pr", "merge", "677", "-R", "octo/x", "--squash"]) == 4
+    assert cm_peer.call_args.kwargs.get("refresh") is True
+    assert cm_peer.call_args.args[0]["mr"]["state"] == "opened"
+# Stale / non-member row still queries peers.driver directly and blocks when a peer actively drives the PR
+with mock.patch("peers.peers", return_value=["far"]), \
+     mock.patch.object(audit, "forge_refs", return_value=(sha, "main", g("rev-parse", "main"))), \
+     mock.patch.object(audit, "check_merge_drift", return_value=None), \
+     mock.patch("ws_state.cards_for_mr", return_value=[("ws-stale", {**_q_ws, "branch": "other-branch"})]), \
+     mock.patch.object(fullsend, "members", return_value={}), \
+     mock.patch("peers.driver", return_value=("far", "drives")) as cm_drv, \
+     mock.patch("greenlight.run", side_effect=AssertionError("must not merge when peer drives stale row")):
+    assert audit.checked_merge("github", "octo/x", 677, "main", sha, g("rev-parse", "main"),
+                               ["gh", "pr", "merge", "677", "-R", "octo/x", "--squash"]) == 4
+    assert cm_drv.call_args.kwargs.get("refresh") is True
+# No rows + no local Full send members + unreachable peer does NOT block a non-Full-send automerge
+with mock.patch("peers.peers", return_value=["far"]), \
+     mock.patch.object(audit, "forge_refs", return_value=(sha, "main", g("rev-parse", "main"))), \
+     mock.patch.object(audit, "check_merge_drift", return_value=None), \
+     mock.patch("ws_state.cards_for_mr", return_value=[]), \
+     mock.patch.object(fullsend, "members", return_value={}), \
+     mock.patch("peers.driver", return_value=("far", "unreachable")), \
+     mock.patch("greenlight.run", return_value="merged") as cm_ok:
+    assert audit.checked_merge("github", "octo/x", 677, "main", sha, g("rev-parse", "main"),
+                               ["gh", "pr", "merge", "677", "-R", "octo/x", "--squash"]) == 0
+    assert cm_ok.called
+# No rows + local Full send members exist + unreachable peer fails closed
+with mock.patch("peers.peers", return_value=["far"]), \
+     mock.patch.object(audit, "forge_refs", return_value=(sha, "main", g("rev-parse", "main"))), \
+     mock.patch.object(audit, "check_merge_drift", return_value=None), \
+     mock.patch("ws_state.cards_for_mr", return_value=[]), \
+     mock.patch.object(fullsend, "members", return_value={"/other/ws": {"since": 1}}), \
+     mock.patch("peers.driver", return_value=("far", "unreachable")), \
+     mock.patch("greenlight.run", side_effect=AssertionError("must fail closed when local Full send members exist")):
+    assert audit.checked_merge("github", "octo/x", 677, "main", sha, g("rev-parse", "main"),
+                               ["gh", "pr", "merge", "677", "-R", "octo/x", "--squash"]) == 4
+# Stale row matching a local Full send member (same path, different branch) fails closed when peer is unreachable
+with mock.patch("peers.peers", return_value=["far"]), \
+     mock.patch.object(audit, "forge_refs", return_value=(sha, "main", g("rev-parse", "main"))), \
+     mock.patch.object(audit, "check_merge_drift", return_value=None), \
+     mock.patch("ws_state.cards_for_mr", return_value=[("ws-stale", {**_q_ws, "branch": "other-branch"})]), \
+     mock.patch.object(fullsend, "members", return_value={fullsend.norm(wt): {"since": 1, "branch": "feat"}}), \
+     mock.patch("peers.driver", return_value=("far", "unreachable")), \
+     mock.patch("greenlight.run", side_effect=AssertionError("stale local Full send member must fail closed")):
+    assert audit.checked_merge("github", "octo/x", 677, "main", sha, g("rev-parse", "main"),
+                               ["gh", "pr", "merge", "677", "-R", "octo/x", "--squash"]) == 4
+# Non-member row matching no local Full send entry merges even when other Full send members exist and peer is unreachable
+with mock.patch("peers.peers", return_value=["far"]), \
+     mock.patch.object(audit, "forge_refs", return_value=(sha, "main", g("rev-parse", "main"))), \
+     mock.patch.object(audit, "check_merge_drift", return_value=None), \
+     mock.patch("ws_state.cards_for_mr", return_value=[("ws-other", {**_q_ws, "path": "/untracked/ws", "id": "w-other", "card": "ws-other"})]), \
+     mock.patch.object(fullsend, "members", return_value={fullsend.norm(wt): {"since": 1, "id": "w-fs", "card": "ws-fs"}}), \
+     mock.patch("peers.driver", return_value=("far", "unreachable")), \
+     mock.patch("greenlight.run", return_value="merged") as cm_other_ok:
+    assert audit.checked_merge("github", "octo/x", 677, "main", sha, g("rev-parse", "main"),
+                               ["gh", "pr", "merge", "677", "-R", "octo/x", "--squash"]) == 0
+    assert cm_other_ok.called
+# Malformed fullsend.json (parse error or non-dict shape) fails closed instead of looking empty
+_fs_file = fullsend._file()
+_fs_file.parent.mkdir(parents=True, exist_ok=True)
+try:
+    for _bad_fs in ("{not-valid-json", "[]"):
+        _fs_file.write_text(_bad_fs)
+        with mock.patch("peers.peers", return_value=["far"]), \
+             mock.patch.object(audit, "forge_refs", return_value=(sha, "main", g("rev-parse", "main"))), \
+             mock.patch.object(audit, "check_merge_drift", return_value=None), \
+             mock.patch("ws_state.cards_for_mr", return_value=[]), \
+             mock.patch("peers.driver", return_value=("far", "unreachable")), \
+             mock.patch("greenlight.run", side_effect=AssertionError("must fail closed on malformed fullsend.json")):
+            assert audit.checked_merge("github", "octo/x", 677, "main", sha, g("rev-parse", "main"),
+                                       ["gh", "pr", "merge", "677", "-R", "octo/x", "--squash"]) == 4
+finally:
+    _fs_file.unlink(missing_ok=True)
+# cards_for_mr raising fails closed
+with mock.patch("peers.peers", return_value=["far"]), \
+     mock.patch.object(audit, "forge_refs", return_value=(sha, "main", g("rev-parse", "main"))), \
+     mock.patch.object(audit, "check_merge_drift", return_value=None), \
+     mock.patch("ws_state.cards_for_mr", side_effect=OSError("disk error")), \
+     mock.patch("greenlight.run", side_effect=AssertionError("must fail closed when cards_for_mr fails")):
+    assert audit.checked_merge("github", "octo/x", 677, "main", sha, g("rev-parse", "main"),
+                               ["gh", "pr", "merge", "677", "-R", "octo/x", "--squash"]) == 4
+# checked_merge checks peer ownership BEFORE forge_refs so target movement during the blocking SSH peer check is caught
+_cm_order = []
+_cm_base_oid = g("rev-parse", "main")
+def _cm_peer_then_move(*_a, **_kw):
+    _cm_order.append("peer")
+    return None
+def _cm_refs_moved(*_a, **_kw):
+    _cm_order.append("forge_refs")
+    return (sha, "main", "d" * 40)
+with mock.patch("peers.peers", return_value=["far"]), \
+     mock.patch("ws_state.cards_for_mr", return_value=[]), \
+     mock.patch.object(fullsend, "members", return_value={}), \
+     mock.patch("peers.driver", side_effect=_cm_peer_then_move), \
+     mock.patch.object(audit, "forge_refs", side_effect=_cm_refs_moved), \
+     mock.patch("greenlight.run", side_effect=AssertionError("must not merge after target moved during peer check")):
+    assert audit.checked_merge("github", "octo/x", 677, "main", sha, _cm_base_oid,
+                               ["gh", "pr", "merge", "677", "-R", "octo/x", "--squash"]) == 4
+assert _cm_order == ["peer", "forge_refs"]
+# checked_merge refuses if Full send membership is revoked during the blocking peer check
+_cm_fs_members = [{fullsend.norm(wt): {"since": 1, "generation": "g-cm"}}, {}]
+with mock.patch("peers.peers", return_value=["far"]), \
+     mock.patch("ws_state.cards_for_mr", return_value=[("ws-cm", {**_q_ws, "mr": {**_q_mr, "state": "opened"}})]), \
+     mock.patch.object(fullsend, "members", side_effect=lambda **_kw: _cm_fs_members.pop(0)), \
+     mock.patch.object(fullsend, "peer_hold", return_value=""), \
+     mock.patch.object(audit, "forge_refs", return_value=(sha, "main", _cm_base_oid)), \
+     mock.patch.object(audit, "check_merge_drift", return_value=None), \
+     mock.patch("greenlight.run", side_effect=AssertionError("must not merge after leaving full send during peer check")):
+    assert audit.checked_merge("github", "octo/x", 677, "main", sha, _cm_base_oid,
+                               ["gh", "pr", "merge", "677", "-R", "octo/x", "--squash"]) == 4
+# _cmd_gate_push runs peer_hold BEFORE _recorded_push_allowed so a user veto arriving during SSH refresh blocks the push
+_push_veto = [False]
+def _push_peer_then_veto(*_a, **_kw):
+    _push_veto[0] = True
+    return ""
+_push_row = {**_q_ws, "mr": {**_q_mr, "source_branch": "feat", "target_branch": "main"}}
+with mock.patch.object(audit, "refresh_stale_scan", return_value=_push_row), \
+     mock.patch.object(fullsend, "generation", return_value="g-push"), \
+     mock.patch.object(fullsend, "peer_hold", side_effect=_push_peer_then_veto), \
+     mock.patch.object(audit, "_preflight_push_gate", return_value=(sha, True, (sha, "main", _cm_base_oid))), \
+     mock.patch.object(audit, "_check_push_execute_refs", return_value=("origin", sha, "main", _cm_base_oid)), \
+     mock.patch("local_gates.run", return_value={"ok": True, "complete": True, "untrusted": False, "outcomes": {}}), \
+     mock.patch.object(audit, "branch_diff", return_value="diff --git a/x b/x\n+1\n"), \
+     mock.patch.object(audit, "branch_messages", return_value="msg"), \
+     mock.patch.object(audit, "branch_history", return_value="hist"), \
+     mock.patch.object(audit, "contracts", return_value={"ok": True, "failed": [], "checks": {}}), \
+     mock.patch.object(audit, "_verify_post_audit_push_refs"), \
+     mock.patch.object(audit, "push_objection"), \
+     mock.patch.object(audit, "_recorded_push_allowed", side_effect=lambda *_a, **_kw: not _push_veto[0]), \
+     mock.patch.object(audit, "_execute_push_gate", side_effect=AssertionError("must not push after veto during peer refresh")):
+    assert audit._cmd_gate_push(wt, "main", True, False, expected="g-push") == 4
+# _cmd_gate_push re-checks generation AFTER _recorded_push_allowed so revocation during live goal lookup blocks the push
+_push_gen = ["g-push"]
+def _revoke_during_allowed(*_a, **_kw):
+    _push_gen[0] = ""
+    return True
+with mock.patch.object(audit, "refresh_stale_scan", return_value=_push_row), \
+     mock.patch.object(fullsend, "generation", side_effect=lambda *_a, **_kw: _push_gen[0]), \
+     mock.patch.object(fullsend, "peer_hold", return_value=""), \
+     mock.patch.object(audit, "_preflight_push_gate", return_value=(sha, True, (sha, "main", _cm_base_oid))), \
+     mock.patch.object(audit, "_check_push_execute_refs", return_value=("origin", sha, "main", _cm_base_oid)), \
+     mock.patch("local_gates.run", return_value={"ok": True, "complete": True, "untrusted": False, "outcomes": {}}), \
+     mock.patch.object(audit, "branch_diff", return_value="diff --git a/x b/x\n+1\n"), \
+     mock.patch.object(audit, "branch_messages", return_value="msg"), \
+     mock.patch.object(audit, "branch_history", return_value="hist"), \
+     mock.patch.object(audit, "contracts", return_value={"ok": True, "failed": [], "checks": {}}), \
+     mock.patch.object(audit, "_verify_post_audit_push_refs"), \
+     mock.patch.object(audit, "push_objection"), \
+     mock.patch.object(audit, "_recorded_push_allowed", side_effect=_revoke_during_allowed), \
+     mock.patch.object(audit, "_execute_push_gate", side_effect=AssertionError("must not push after revocation during allowed check")):
+    assert audit._cmd_gate_push(wt, "main", True, False, expected="g-push") == 4
+# An expired orchestrator rereview_hold does not fall through to create a second quiet-retry window,
+# and a malformed or non-finite retry_at in rereview_hold never crashes or suppresses escalation indefinitely
+with mock.patch.object(fullsend, "entry", return_value={"card": "ws-quiet", "since": 1}), \
+     mock.patch("ws_state.load", return_value={"rereview_hold": {"sha": sha, "target": "main", "quiet": True, "retry_at": time.time() - 5}}):
+    assert not audit._quiet_merge_retry(_q_ws, _q_mr, _q_err, tag="expired-hold-tag")
+    assert not (audit.state_dir() / f"{audit.key(wt, sha, 'expired-hold-tag')}.quiet").exists()
+# Disambiguated card key from fullsend.entry() is used when row lacks 'card' (scan before ws_state.keyed / _cmd_merge --req)
+_q_ws_nocard = {k: v for k, v in _q_ws.items() if k != "card"}
+_seen_cards = []
+def _load_disambig_card(ck):
+    _seen_cards.append(ck)
+    return {"rereview_hold": {"sha": sha, "target": "main", "quiet": True, "retry_at": time.time() - 5}} if ck == "ws-quiet@id-disambig" else {}
+with mock.patch.object(fullsend, "entry", return_value={"card": "ws-quiet@id-disambig", "since": 1}), \
+     mock.patch("ws_state.load", side_effect=_load_disambig_card):
+    assert not audit._quiet_merge_retry(_q_ws_nocard, _q_mr, _q_err, tag="disambig-hold-tag")
+    assert _seen_cards == ["ws-quiet@id-disambig"]
+    assert not (audit.state_dir() / f"{audit.key(wt, sha, 'disambig-hold-tag')}.quiet").exists()
+# merge_verdict -> _cmd_merge --req preserves id/branch/card/source_branch so a recreated/switched worktree is not falsely matched
+_req_captured = []
+def _capture_kick(path, ksha, tag="", escalate=False, spec=None):
+    rf = audit.state_dir() / "test-req-identity.json"
+    rf.write_text(json.dumps({**(spec or {}), "path": path, "sha": ksha, "tag": tag}))
+    _req_captured.append(str(rf))
+_stale_ws_new = {**_scoped_ws, "name": "ws-recreated", "id": "w-new", "branch": "new-branch", "card": "ws-recreated@id-new",
+                 "goal": "Bump x (recreated-wt)"}
+_stale_mr_new = {**_scoped_mr, "sha": sha, "target_branch": "main", "source_branch": "new-branch"}
+_fs_file.parent.mkdir(parents=True, exist_ok=True)
+try:
+    _fs_file.write_text(json.dumps({"members": {fullsend.norm(wt): {"id": "w-old", "branch": "old-branch", "card": "ws-recreated@id-old", "since": 1}}}))
+    with mock.patch.object(audit, "kick", side_effect=_capture_kick):
+        got_pending = audit.merge_verdict(_stale_ws_new, _stale_mr_new)
+        assert got_pending.get("pending") and len(_req_captured) == 1
+    _sp_data = json.loads(Path(_req_captured[0]).read_text())
+    assert (_sp_data.get("id"), _sp_data.get("branch"), _sp_data.get("card"), _sp_data.get("source_branch")) == (
+        "w-new", "new-branch", "ws-recreated@id-new", "new-branch")
+    with mock.patch.object(audit, "merge_audit", return_value=_q_err), \
+         mock.patch("peers.peers", return_value=["far"]), \
+         mock.patch("peers.driver", return_value=("far", "unreachable")), \
+         mock.patch.object(audit, "escalate") as q_esc_recreated:
+        code_rec, _ = cli("merge", wt, "--escalate", "--req", _req_captured[0])
+    assert code_rec == 4 and q_esc_recreated.called
+finally:
+    _fs_file.unlink(missing_ok=True)
+with mock.patch.object(fullsend, "entry", return_value={"card": "ws-quiet", "since": 1}), \
+     mock.patch("ws_state.load", return_value={"rereview_hold": {"sha": sha, "target": "main", "quiet": True, "retry_at": "bad"}}):
+    assert not audit._quiet_merge_retry(_q_ws, _q_mr, _q_err, tag="malformed-hold-tag")
+with mock.patch.object(fullsend, "entry", return_value={"card": "ws-quiet", "since": 1}), \
+     mock.patch("ws_state.load", return_value={"rereview_hold": {"sha": sha, "target": "main", "quiet": True, "retry_at": float("inf")}}):
+    assert not audit._quiet_merge_retry(_q_ws, _q_mr, _q_err, tag="inf-hold-tag")
+with mock.patch.object(fullsend, "entry", return_value={"card": "ws-quiet", "since": 1}), \
+     mock.patch("ws_state.load", return_value={"rereview_hold": {"sha": sha, "target": "main", "quiet": True, "retry_at": time.time() + 10**9}}):
+    assert not audit._quiet_merge_retry(_q_ws, _q_mr, _q_err, tag="far-future-hold-tag")
+_ff_marker = audit.state_dir() / f"{audit.key(wt, sha, 'far-future-marker-tag')}.quiet"
+_ff_marker.write_text(json.dumps({"retry_at": time.time() + 10**9, "target_oid": g("rev-parse", "main")}))
+with mock.patch.object(fullsend, "entry", return_value={"card": "ws-quiet", "since": 1}), \
+     mock.patch("ws_state.load", return_value={}), \
+     mock.patch.object(fullsend, "wake") as ff_wake:
+    assert audit._quiet_merge_retry(_q_ws, _q_mr, _q_err, tag="far-future-marker-tag")
+    assert ff_wake.called
+    _ff_repaired = json.loads(_ff_marker.read_text())
+    assert _ff_repaired["retry_at"] <= time.time() + audit.RETRY + 5
+
+# a head another checkout pushed is fetched by its id, and no tracking ref moves; one the remote doesn't have still blocks
+with tempfile.TemporaryDirectory() as fetch_dir:
+    def fg(where, *args):
+        return subprocess.run(["git", "-C", os.path.join(fetch_dir, where), "-c", "user.name=t", "-c", "user.email=t", *args],
+                              check=True, capture_output=True, text=True).stdout.strip()
+    os.mkdir(os.path.join(fetch_dir, "origin"))
+    fg("origin", "init", "-q", "-b", "main")
+    fg("origin", "config", "uploadpack.allowAnySHA1InWant", "true")
+    fg("origin", "commit", "-q", "--allow-empty", "-m", "base")
+    subprocess.run(["git", "clone", "-q", os.path.join(fetch_dir, "origin"), os.path.join(fetch_dir, "here")], check=True, capture_output=True)
+    base_oid = fg("origin", "rev-parse", "main")
+    fg("origin", "checkout", "-q", "-b", "feat")
+    fg("origin", "commit", "-q", "--allow-empty", "-m", "pushed elsewhere")
+    pushed, here = fg("origin", "rev-parse", "HEAD"), os.path.join(fetch_dir, "here")
+    refs_before = fg("here", "for-each-ref")
+    audit._refresh_audit_target(here, pushed, "main", (pushed, "main", base_oid), "o/x", 1, "github")
+    assert fg("here", "cat-file", "-t", pushed) == "commit" and fg("here", "for-each-ref") == refs_before
+    try:
+        audit._refresh_audit_target(here, "9" * 40, "main", ("9" * 40, "main", base_oid), "o/x", 1, "github")
+        raise AssertionError("a missing commit passed")
+    except RuntimeError as e:
+        assert "unavailable locally" in str(e)
 print("merge audit rejudge ok")
 
 # ---- Cluster B regression tests: usage_cap re-judge fallback + post-merge duplicate audit guard ----
@@ -1526,6 +2145,104 @@ with mock.patch.object(audit, "row_for", return_value={**_scoped_ws, "mr": {**_s
         mock.patch.object(audit, "contracts") as ct, mock.patch.object(audit, "escalate") as esc:
     code, out = cli("merge", wt, "--escalate")
 assert code == 0 and json.loads(out)["closed"] is True and not ct.called and not esc.called, (code, out)
+
+# Regression: malformed forge issue JSON in strict mode raises, never caches, and retains scope block
+for bad_forge, bad_payload in (
+    ("github", "null"),
+    ("github", "[]"),
+    ("github", json.dumps({"message": "Not Found"})),
+    ("github", json.dumps({"body": 123})),
+    ("github", json.dumps({"pull_request": None})),
+    ("github", json.dumps({"pull_request": None, "body": "text"})),
+    ("gitlab", json.dumps({"message": "404 Issue Not Found"})),
+    ("gitlab", json.dumps({"description": ["not", "a", "str"]})),
+    ("gitlab", json.dumps({"pull_request": {}})),
+    ("gitlab", json.dumps({"pull_request": {}, "description": "text"})),
+    ("gitlab", json.dumps({"pull_request": None})),
+):
+    bad_iid = "771"
+    bad_digest = audit.hashlib.sha256(f"{bad_forge}/o/x/{bad_iid}".encode()).hexdigest()
+    bad_cache = audit.state_dir() / f"issue-{bad_digest}.json"
+    bad_cache.unlink(missing_ok=True)
+    with mock.patch.object(greenlight, "run", return_value=bad_payload):
+        try:
+            audit._fetch_issue(bad_forge, "o/x", bad_iid, strict=True)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"malformed issue {bad_payload!r} must raise in strict mode")
+    assert not bad_cache.exists(), f"malformed issue {bad_payload!r} must not populate cache"
+    # Non-strict mode returns "" without poisoning cache
+    with mock.patch.object(greenlight, "run", return_value=bad_payload):
+        assert audit._fetch_issue(bad_forge, "o/x", bad_iid, strict=False) == ""
+    assert not bad_cache.exists()
+# Valid empty-body issue and GitHub PR payloads still succeed in strict mode
+for ok_forge, ok_payload in (("github", json.dumps({"body": None})), ("github", json.dumps({"pull_request": {}})),
+                             ("gitlab", json.dumps({"description": ""}))):
+    with mock.patch.object(greenlight, "run", return_value=ok_payload):
+        assert audit._fetch_issue(ok_forge, "o/x", "772", strict=True) == ""
+# scope_rejudge(strict_issue=True) retains original NoScopeCreep block when issue response is malformed
+import fullsend as _fs_mod  # noqa: E402
+_mal_row = {"id": "mal-ws-id", "name": "mal-ws", "card": "mal-ws", "path": wt, "branch": "feat",
+            "project": "o/x", "forge": "github", "goal": "Fix for #773",
+            "mr": {"iid": 7, "web_url": "https://github.com/o/x/pull/7"}}
+_fs_mod.set_member(wt, "mal-ws", "mal-ws", True, wid="mal-ws-id", branch="feat")
+_mal_gen = _fs_mod.generation(_mal_row)
+_mal_res = {"ok": False, "inconclusive": True, "failed": [{"check": "diff_matches_goal", "contract": "NoScopeCreep",
+                                                           "p_broken": 0.9, "provider": "haiku"}]}
+try:
+    with mock.patch.object(greenlight, "run", return_value=json.dumps({"message": "API rate limit exceeded"})), \
+            mock.patch.object(audit, "_rejudge_batch", side_effect=AssertionError("judge must not run on malformed issue")):
+        _mal_out = audit.scope_rejudge({"action": "merge", "sha": sha, "cwd": wt}, _mal_row, _mal_res, "Fix for #773", DIFF, _mal_gen,
+                                       sha=sha, target="main", target_oid="b" * 40, strict_issue=True)
+    assert not _mal_out["ok"] and _mal_out["scope_rejudge"]["error"] == "ValueError" and "issue_hash" not in _mal_out["scope_rejudge"]
+finally:
+    _fs_mod.set_member(wt, "mal-ws", "mal-ws", False, wid="mal-ws-id", branch="feat")
+
+# Regression: future-dated or invalid retryable timestamps expire in fresh() so scheduled retries actually re-run
+_now_ts = time.time()
+assert not audit.fresh({"ok": False, "error": "timeout", "ts": _now_ts + 300})
+assert not audit.fresh({"ok": False, "error": "timeout", "ts": "bad"})
+assert not audit.fresh({"ok": False, "error": "timeout", "ts": 10**400})
+assert not audit.fresh({"ok": False, "scope_rejudge": {"passed": False, "error": "TimeoutError"}, "ts": _now_ts + 300})
+assert not audit.fresh({"ok": False, "rejudged": {"passed": False, "second": {"diff_matches_goal": {"provider": "none"}}}, "ts": _now_ts + 300})
+assert audit.fresh({"ok": False, "scope_rejudge": {"passed": False, "error": "TimeoutError"}, "ts": _now_ts - 5})
+# merge_audit(refresh=False) does not reuse a future-dated retryable failure; it invokes contracts again
+_skew_sha = "e" * 40
+_skew_tag = "skew-retry"
+audit.save(wt, _skew_sha, {"ok": False, "failed": [{"check": "diff_matches_goal", "contract": "NoScopeCreep"}],
+                           "scope_rejudge": {"passed": False, "error": "TimeoutError"}}, _skew_tag)
+_skew_path = audit.state_dir() / f"{audit.key(wt, _skew_sha, _skew_tag)}.json"
+_skew_saved = json.loads(_skew_path.read_text())
+_skew_saved["ts"] = time.time() + 300
+_skew_path.write_text(json.dumps(_skew_saved))
+with mock.patch.object(audit, "forge_diff", return_value=DIFF), \
+        mock.patch.object(audit, "contracts", return_value={"ok": True, "failed": [], "checks": {}}) as m_skew_ct:
+    _skew_res = audit.merge_audit(wt, sha=_skew_sha, goal="Fix #774", project="o/x", iid=7, forge="github", tag=_skew_tag, refresh=False)
+assert _skew_res["ok"] is True and m_skew_ct.call_count == 1, (_skew_res, m_skew_ct.call_count)
+
+# Regression: merge_verdict refreshes peer_hold before escalating or opening a quiet retry on a cached audit failure
+_ph_sha = "f" * 40
+_ph_ws = {"name": "peer-owned", "card": "peer-owned", "path": wt, "project": "o/x", "forge": "github", "goal": "Fix #775"}
+_ph_mr = {"iid": 75, "sha": _ph_sha, "target_branch": "main", "web_url": "https://github.com/o/x/pull/75"}
+_ph_tag = audit.ident(_ph_ws, _ph_mr)
+audit.save(wt, _ph_sha, {"ok": False, "failed": [{"check": "diff_matches_goal", "contract": "NoScopeCreep", "p_broken": 0.9}],
+                         "target_oid": "base75"}, _ph_tag)
+with mock.patch.object(audit, "forge_refs", return_value=(_ph_sha, "main", "base75")), \
+        mock.patch.object(_fs_mod, "peer_hold", return_value="buildbox already drives this PR") as m_ph, \
+        mock.patch.object(audit, "escalate", side_effect=AssertionError("must not escalate peer-owned PR")), \
+        mock.patch.object(_fs_mod, "wake", side_effect=AssertionError("must not wake peer-owned PR")):
+    _ph_res = audit.merge_verdict(_ph_ws, _ph_mr)
+assert _ph_res["peer_hold"] == "buildbox already drives this PR" and m_ph.call_args.kwargs == {"refresh": True}
+assert not (audit.state_dir() / f"{audit.key(wt, _ph_sha, _ph_tag)}.quiet").exists()
+# If peer_hold(refresh=True) raises, merge_verdict fails closed with peer_hold (no escalation, no merge-anyway)
+with mock.patch.object(audit, "forge_refs", return_value=(_ph_sha, "main", "base75")), \
+        mock.patch.object(_fs_mod, "peer_hold", side_effect=UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad")), \
+        mock.patch.object(audit, "escalate", side_effect=AssertionError("must not escalate on peer_hold error")), \
+        mock.patch.object(_fs_mod, "wake", side_effect=AssertionError("must not wake on peer_hold error")):
+    _ph_err = audit.merge_verdict(_ph_ws, _ph_mr)
+assert _ph_err["peer_hold"] == "couldn't check peer ownership: UnicodeDecodeError"
+assert not (audit.state_dir() / f"{audit.key(wt, _ph_sha, _ph_tag)}.quiet").exists()
 print("cluster b ok")
 with mock.patch.object(audit, "branch_diff", return_value=None):
     code, out = cli("gate", "push", "--path", wt)

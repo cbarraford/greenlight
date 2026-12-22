@@ -431,12 +431,13 @@ def test_verify_store_lifecycle_and_cli(tmp_path: Path, capsys: Any) -> None:
 def _fake_eval_gl(**overrides: Any) -> Any:
     decide_mod = SimpleNamespace(configured=lambda: "local", batch=lambda _t, _q: {})
     trust_mod = SimpleNamespace(LIFECYCLE=".greenlight/lifecycle.md", trusted=lambda _m: (None, False))
+    fullsend_mod = SimpleNamespace(peer_hold=lambda _row: "")
     base = SimpleNamespace(
         HERE=SCRIPTS,
         _me=lambda: "alice",
         mr_state=lambda _f, _p, _n: {"state": "opened"},
         _ref_resolved=lambda _f, _p, _s, _n: False,
-        _mod=lambda name: decide_mod if name == "decide" else trust_mod,
+        _mod=lambda name: {"decide": decide_mod, "fullsend": fullsend_mod}.get(name, trust_mod),
         when=evaluator.when,
         lifecycle=lambda _p: ("default.md", ["mr_open", "ci_green", "no_conflicts", "verified", "review_bot", "milestone", "ready", "threads", "approved", "merge"]),
         lifecycle_doc=lambda _p: {"stages": [{"key": "merge", "done": "", "req": ""}]},
@@ -546,6 +547,10 @@ def test_evaluator_checks_and_evaluate() -> None:
     assert evaluator.audited_merge(ws, mr, ["glab", "mr", "merge"], gl=_fake_eval_gl(_audit_merge_verdict=lambda *_: {"pending": True}))[0] == "ci"
     assert evaluator.audited_merge(ws, mr, ["glab", "mr", "merge"], gl=_fake_eval_gl(_audit_merge_verdict=lambda *_: {"closed": True}))[0] == "done"
     assert evaluator.audited_merge(ws, mr, ["glab", "mr", "merge"], gl=_fake_eval_gl(_audit_merge_verdict=lambda *_: {"ok": False}))[0] == "me"
+    # a PR another host drives waits before its merge audit: the stand-in has no audit to call
+    held = _fake_eval_gl(_mod=lambda _name: SimpleNamespace(peer_hold=lambda row: "far already drives this PR" if row["mr"] is mr else ""),
+                         _audit_merge_verdict=None)
+    assert evaluator.audited_merge(ws, mr, ["glab", "mr", "merge"], gl=held) == ("dependency", "waiting on another host: far already drives this PR", None)
 
     # Custom stages (label, check, signoff)
     gl_custom = _fake_eval_gl(lifecycle_doc=lambda _p: {"stages": [
@@ -803,3 +808,14 @@ def test_forge_helpers_mr_cache_and_gh_pr(tmp_path: Path) -> None:
     assert forge._gh_detailed_status({"state": "OPEN", "mergeStateStatus": "CLEAN", "reviewDecision": None, "isDraft": False}, False, "running")[0] == "ci_still_running"
     assert forge._gh_detailed_status({"state": "OPEN", "mergeStateStatus": "BLOCKED", "reviewDecision": None, "isDraft": False}, False, "failed")[0] == "ci_must_pass"
     assert time.time() > 0
+
+
+def test_audited_merge_honors_fresh_peer_hold_from_verdict():
+    """When cached peer_hold was clear but merge_verdict's fresh refresh found a peer driver, wait instead of asking me."""
+    gl = _fake_eval_gl(
+        _audit_merge_verdict=lambda ws, mr: {"ok": False, "failed": [{"contract": "NoScopeCreep"}], "peer_hold": "buildbox already drives this PR"},
+    )
+    ws = {"path": "/w/a", "project": "o/r", "forge": "github"}
+    mr = {"iid": 7, "sha": "a" * 40, "target_branch": "main"}
+    owner, action, cmd = evaluator.audited_merge(ws, mr, ["gh", "pr", "merge", "7"], full_send=True, gl=gl)
+    assert (owner, action, cmd) == ("dependency", "waiting on another host: buildbox already drives this PR", None)

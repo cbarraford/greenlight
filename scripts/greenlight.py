@@ -3464,7 +3464,9 @@ def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, *, auto_o
     _ensure_state_dir()
     q = None
     if reuse and reuse.get("acts"):
-        q = {f: reuse[f] for f in ("options", "shown", "acts")} | {"text": f"{text}\nOptions: {' | '.join(reuse['shown'])}", "raw": text, "auto": None}
+        q = ({f: reuse[f] for f in ("options", "shown", "acts")}
+             | {"text": f"{text}\nOptions: {' | '.join(reuse['shown'])}", "raw": text, "auto": None,
+                "asked_why": {"reason": "never_auto" if never_auto else "reuse", "bar": None, "tree": ""}})
         if reuse.get("loop_breaker"):
             q["loop_breaker"] = True
             q["loop_snapshot"] = reuse.get("loop_snapshot", {})
@@ -3475,10 +3477,15 @@ def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, *, auto_o
     elif not verbatim and not proactive and not (key or "").startswith("@undo:") and _full_send_of([*([key] if key and not key.startswith("@") else []), *ws]):
         try:  # before the lock: a model writes it
             q = _mod("asks").compose(text, key, ws, kind, ask, auto_ok, never_auto=never_auto)
+            if q is None and not (meta or {}).get("asked_why"):
+                meta = {**(meta or {}), "asked_why": {"reason": "uncomposed", "bar": None, "tree": ""}}
         except Exception as e:  # noqa: BLE001 - the caller's own question still goes out
             diag.event("ping", ping_kind=kind, op="compose", err=type(e).__name__)
+            meta = {**(meta or {}), "asked_why": {"reason": "compose_error", "bar": None, "tree": ""}}
     if q and never_auto:
-        q = q | {"auto": None}
+        raw_why = q.get("asked_why")
+        why = dict(raw_why) if isinstance(raw_why, dict) else {"reason": "", "bar": None, "tree": ""}
+        q = q | {"auto": None, "asked_why": why | ({"reason": "never_auto"} if not why.get("reason") else {})}
     with (STATE / "ping.lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if reuse and reuse.get("loop_breaker") and not _mod("asks").attempts_current(reuse.get("loop_snapshot", {})):
@@ -3589,8 +3596,12 @@ def _send_composed(q, key, display_ws, decision_ws, kind, delivery_meta, *, meta
           | ({"deadline": meta["deadline"]} if isinstance(meta, dict) and meta.get("deadline") else {})
           | delivery_meta)
     conf = q.get("confidence")  # the writer's; none on a repeat of an earlier record's answers
+    asked_why = q.get("asked_why") if isinstance(q.get("asked_why"), dict) else None
+    if q["auto"] is None and not (asked_why and asked_why.get("reason")):
+        asked_why = (asked_why or {"bar": None, "tree": ""}) | {"reason": "manual"}
     extra = ({f: q[f] for f in ("options", "shown", "acts", "raw")} | q.get("binding", {})
              | ({"loop_breaker": True} if q.get("loop") or q.get("loop_breaker") else {})
+             | ({"asked_why": asked_why} if asked_why else {})
              | (meta or {}))
     if "loop_snapshot" in q:
         extra["loop_snapshot"] = q["loop_snapshot"]
@@ -3603,10 +3614,17 @@ def _send_composed(q, key, display_ws, decision_ws, kind, delivery_meta, *, meta
         if any(e.get("record") == rid for e in outbox_events()):
             return {"asked": rid}
         _mod("autonomy").record_loop_hold(q["loop"], kind, q["raw"], key, display_ws)
+    late = ""
     if q["auto"] is not None and not _composed_matches(q, saved, decisions_mod):
-        q = q | {"auto": None}  # the scan moved on or two same-named workspaces split between compose and the record
-    if q["auto"] is not None and _outcome_held(rid, decisions_mod):
+        late = "scan_moved"  # the scan moved on or two same-named workspaces split between compose and the record
+    elif q["auto"] is not None and _outcome_held(rid, decisions_mod):
+        late = "outcome_held"
+    if late:
         q = q | {"auto": None}
+        with decisions_mod.book() as recs:
+            for r in recs:
+                if r["id"] == rid:
+                    r["asked_why"] = (r["asked_why"] if isinstance(r.get("asked_why"), dict) else {"bar": None, "tree": ""}) | {"reason": late}
     if q["auto"] is not None:
         act = q["acts"][q["auto"]]
         resolved_kind = (saved.get("kind") if saved else None) or q.get("kind") or kind
@@ -3749,7 +3767,8 @@ def _drop_looped_auto(q, slug, decision_ws, text, autonomy_mod):
     """q without its auto answer when the step started looping while the model wrote it (checked under ping.lock): a
     question with answers of its own (Push it) is never answered for you on a looping step."""
     if q.get("auto") is not None and slug == "agent-stuck" and autonomy_mod.loop_state(slug, ws=decision_ws, text=text):
-        return q | {"auto": None}
+        why = q.get("asked_why") if isinstance(q.get("asked_why"), dict) else {"reason": "", "bar": None, "tree": ""}
+        return q | {"auto": None, "asked_why": why | {"reason": "loop"}}
     return q
 
 

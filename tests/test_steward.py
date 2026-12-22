@@ -247,6 +247,35 @@ def pending_repair(gl_home, tmp_path, monkeypatch):
     return row, prompts, audits, tick
 
 
+def _quiet_retry(row, tick, monkeypatch):
+    """The first audit that couldn't run: no question, and a retry of its own, which is now due."""
+    asked = len(decisions.load())
+    assert "before asking" in tick()[0] and len(decisions.load()) == asked
+    hold = ws_state.load(row["card"])["rereview_hold"]
+    assert hold["quiet"] and "awaits a fresh audit" in tick()[0] and len(decisions.load()) == asked
+    monkeypatch.setattr(time, "time", lambda: hold["retry_at"] + 1)
+
+
+def test_an_audit_that_could_not_run_asks_only_after_its_own_retry_fails(pending_repair, monkeypatch):
+    row, _, _, tick = pending_repair
+    with monkeypatch.context() as mp:
+        mp.setattr(audit, "merge_audit", lambda *a, **kw: {"ok": False, "failed": [], "error": "temporary"})
+        _quiet_retry(row, tick, monkeypatch)
+        out = tick()[0]
+    assert "fail-closed" in out and "before asking" not in out
+    question, = decisions.load()
+    assert decisions.is_open(question) and "quiet" not in ws_state.load(row["card"])["rereview_hold"]
+
+
+def test_an_audit_retry_that_passes_never_asks(pending_repair, monkeypatch):
+    row, _, _, tick = pending_repair
+    with monkeypatch.context() as mp:
+        mp.setattr(audit, "merge_audit", lambda *a, **kw: {"ok": False, "failed": [], "error": "temporary"})
+        _quiet_retry(row, tick, monkeypatch)
+    monkeypatch.setattr(audit, "merge_audit", lambda *a, **kw: {"ok": True, "failed": []})
+    assert "re-reviewed" in tick()[0] and not decisions.load()
+
+
 def test_repair_recovers_after_quota_before_and_after_launch(pending_repair, monkeypatch):
     row, prompts, _, tick = pending_repair
     monkeypatch.setitem(greenlight.CONFIG, "agents", ["claude", "codex"])
@@ -715,6 +744,9 @@ def test_automatic_audit_retry_keeps_the_undone_auto_answer_readable(pending_rep
     """An audit error's automatic retry fails closed again under the same key without asking again: the hold keeps the auto
     answer's id, so the user's answer to its Undo still releases it."""
     row, _, audits, tick = pending_repair
+    with monkeypatch.context() as mp:
+        mp.setattr(audit, "merge_audit", lambda *a, **kw: {"ok": False, "failed": [], "error": "temporary"})
+        _quiet_retry(row, tick, monkeypatch)
     monkeypatch.setattr(audit, "merge_audit", lambda *a, **kw: audits.append(kw["sha"]) or {"ok": False, "failed": [], "error": "temporary"})
     _writes(monkeypatch, FIX, {"id": "o0"}, {"id": "o1"})
     assert "fail-closed" in tick()[0]
@@ -771,6 +803,7 @@ def test_repair_respects_pause_and_revocation_during_audit(pending_repair, monke
 def test_leave_it_during_automatic_audit_retry_keeps_review_paused(pending_repair, monkeypatch, passed):
     row, prompts, _, tick = pending_repair
     monkeypatch.setattr(audit, "merge_audit", lambda *a, **kw: {"ok": False, "failed": [], "error": "temporary"})
+    _quiet_retry(row, tick, monkeypatch)
     assert "fail-closed" in tick()[0]
     retry = ws_state.load(row["card"])["rereview_hold"]["retry_at"]
     assert orchestrate.plan([row], {})[0]["recheck_at"] == retry
@@ -1154,6 +1187,7 @@ def test_rereview_fail_closed_dedupes_by_situation_and_stays_open(pending_repair
                                                          "options": ["retry on next tick", "leave it"], "shown": ["retry on next tick", "leave it"],
                                                          "acts": [], "auto": None})
     first_sha, second_sha = row["mr"]["sha"], "f" * 40
+    assert "before asking" in orchestrate._rereview_fail_closed(row, row["name"], first_sha, "main", "boom", "Diff re-review error")[0]
     assert "fail-closed" in orchestrate._rereview_fail_closed(row, row["name"], first_sha, "main", "boom", "Diff re-review error")[0]
     recs = decisions.load()
     assert len(recs) == 1 and decisions.is_open(recs[0]) and recs[0].get("answer_via") is None
@@ -1162,6 +1196,7 @@ def test_rereview_fail_closed_dedupes_by_situation_and_stays_open(pending_repair
     card = ws_state.load(row["card"])
     card.update(steward_pending_rereview_sha=second_sha)
     ws_state.save(card)
+    assert "before asking" in orchestrate._rereview_fail_closed(row, row["name"], second_sha, "main", "boom", "Diff re-review error")[0]
     assert "fail-closed" in orchestrate._rereview_fail_closed(row, row["name"], second_sha, "main", "boom", "Diff re-review error")[0]
     recs = decisions.load()
     assert len(recs) == 1 and recs[0]["asked"] == 2 and decisions.is_open(recs[0])
@@ -1185,6 +1220,7 @@ def test_rereview_adopted_key_survives_same_sha_state_reset_and_automatic_retry(
 
     monkeypatch.setattr(asks, "compose", fake_compose)
     first_sha, second_sha = row["mr"]["sha"], "e" * 40
+    assert "before asking" in orchestrate._rereview_fail_closed(row, row["name"], first_sha, "main", "boom", "Diff re-review error")[0]
     assert "fail-closed" in orchestrate._rereview_fail_closed(row, row["name"], first_sha, "main", "boom", "Diff re-review error")[0]
     first_key = decisions.load()[0]["key"]
     assert first_key == f"@rereview:{row['card']}:{first_sha[:12]}"
@@ -1195,6 +1231,7 @@ def test_rereview_adopted_key_survives_same_sha_state_reset_and_automatic_retry(
     card = ws_state.load(row["card"])
     card.update(steward_pending_rereview_sha=second_sha)
     ws_state.save(card)
+    assert "before asking" in orchestrate._rereview_fail_closed(row, row["name"], second_sha, "main", "boom", "Diff re-review error")[0]
     assert "fail-closed" in orchestrate._rereview_fail_closed(row, row["name"], second_sha, "main", "boom", "Diff re-review error")[0]
     hold = ws_state.load(row["card"])["rereview_hold"]
     assert hold["ping_key"] == first_key and orchestrate._review_question_delivered(hold)
