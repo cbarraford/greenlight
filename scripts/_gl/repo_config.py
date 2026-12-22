@@ -196,7 +196,7 @@ def _lifecycle(raw: dict[str, Any], warn: list[str]) -> dict[str, Any]:
     return sec
 
 
-def _too_deep(obj: Any, limit: int = MAX_DEPTH) -> bool:
+def too_deep(obj: Any, limit: int = MAX_DEPTH) -> bool:
     """Iterative nesting-depth check so tiny deeply-nested JSON can never trigger RecursionError."""
     stack: list[tuple[Any, int]] = [(obj, 0)]
     while stack:
@@ -255,7 +255,7 @@ def validate_repo_config(cfg: Any) -> tuple[dict[str, Any], list[str]]:
     """(the valid part of cfg, warnings): unknown keys, wrong types and bad values are dropped and named."""
     if not isinstance(cfg, dict):
         return {}, [f"expected a JSON object, got {type(cfg).__name__}"]
-    if _too_deep(cfg):
+    if too_deep(cfg):
         return {}, [f"nested more than {MAX_DEPTH} levels deep"]
     warn: list[str] = []
     out = _keys(cfg, SCHEMA, "", warn)
@@ -283,7 +283,7 @@ def _sig(st: os.stat_result) -> tuple[int, int, int, int]:
     return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
 
 
-def _check_root_path(p: Path, root: str | Path) -> str | None:
+def check_root_path(p: Path, root: str | Path) -> str | None:
     """Return an error reason if p (or a parent dir under root) is a symlink or escapes root."""
     root_p = Path(root)
     if os.path.islink(p):
@@ -302,9 +302,9 @@ def _check_root_path(p: Path, root: str | Path) -> str | None:
     return None
 
 
-def _open_regular_bytes(p: Path, cap: int) -> tuple[os.stat_result | None, bytes | None, str | None]:
-    """Open p without following a final symlink, verify regular file and cap via fstat, return (stat, bytes|None, err)."""
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+def open_regular_bytes(p: Path, cap: int) -> tuple[os.stat_result | None, bytes | None, str | None]:
+    """Open p without following a final symlink or blocking on a FIFO, verify regular file and cap via fstat."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(p, flags)
     except OSError as e:
@@ -312,7 +312,7 @@ def _open_regular_bytes(p: Path, cap: int) -> tuple[os.stat_result | None, bytes
             return None, None, None
         if e.errno == errno.ELOOP:
             return None, None, f"{p.name}: a symlink, not read"
-        if e.errno == errno.EISDIR:
+        if e.errno in (errno.EISDIR, errno.ENXIO):
             return None, None, f"{p.name}: not a file"
         return None, None, f"{p.name}: could not read"
     try:
@@ -340,7 +340,7 @@ def read_file(f: str | Path, root: str | Path | None = None) -> tuple[dict[str, 
     p = Path(f)
     if not os.path.lexists(p):
         return None, ()
-    if root is not None and (err := _check_root_path(p, root)):
+    if root is not None and (err := check_root_path(p, root)):
         return None, (err,)
     try:
         lst = os.lstat(p)
@@ -353,7 +353,7 @@ def read_file(f: str | Path, root: str | Path | None = None) -> tuple[dict[str, 
         hit = _CACHE.get(key)
     if hit and hit[0] == _sig(lst):
         return copy.deepcopy(hit[1]), hit[2]
-    st, data, err = _open_regular_bytes(p, CAP)
+    st, data, err = open_regular_bytes(p, CAP)
     if err:
         return None, (err,)
     if st is None or data is None:
@@ -421,10 +421,6 @@ def _remote_host_path(url: str) -> tuple[str, str]:
     return host, re.sub(r"\.git/?$", "", u).strip("/")
 
 
-def _remote_path(url: str) -> str:
-    return _remote_host_path(url)[1]
-
-
 def remote_of(main: str | Path | None) -> tuple[str, str]:
     """(host, org/repo) from main's origin (else upstream, else its only remote) in .git/config, without git."""
     if not main:
@@ -468,13 +464,26 @@ def _parts_of(project: str | None) -> list[str]:
     return parts
 
 
+def _is_ambiguous_stem(host: str, rpath: str, parts: list[str]) -> bool:
+    """True when joining host/parts with '__' could collide with another project (e.g. a_/b vs a/_b, a/b__c vs a__b/c,
+    dot-prefixed segments dropped by _parts_of, or '__'/trailing '_' in host)."""
+    if host and ("__" in host or host.endswith("_")):
+        return True
+    if not parts or "/".join(parts) != rpath.strip("/"):
+        return True
+    return any("__" in p or p.startswith("_") or p.endswith("_") for p in parts)
+
+
 def host_stem(host: str, rpath: str) -> str:
-    """Unambiguous forge+path stem (uses a short hash when any path segment contains '__' to avoid collisions)."""
-    parts = _parts_of(rpath)
-    if not host or not parts:
+    """Unambiguous forge+path stem (uses '___h_<sha256[:16]>' whenever '__'-joining could collide)."""
+    rpath_clean = str(rpath or "").strip("/")
+    if not host or not rpath_clean:
         return ""
-    if any("__" in p for p in parts):
-        cand = f"{host}__{hashlib.sha256(rpath.encode()).hexdigest()[:16]}"
+    parts = _parts_of(rpath_clean)
+    if _is_ambiguous_stem(host, rpath_clean, parts):
+        safe_host = re.sub(r"[^A-Za-z0-9.-]", "_", host)
+        digest = hashlib.sha256(f"{host}\0{rpath_clean}".encode()).hexdigest()[:16]
+        cand = f"{safe_host}___h_{digest}"
     else:
         cand = f"{host}__{'__'.join(parts)}"
     return cand if STEM_RE.fullmatch(cand) else ""
@@ -482,13 +491,14 @@ def host_stem(host: str, rpath: str) -> str:
 
 def stems(project: str | None, main: str | Path | None = None) -> list[str]:
     """Override file names for a repo, most specific first: [host__org__repo?, org__repo?, repo]."""
-    parts = _parts_of(project)
+    raw = str(project or "").strip()
+    parts = _parts_of(raw)
     names: list[str] = []
     if main:
         host, rpath = remote_of(main)
         if hs := host_stem(host, rpath):
             names.append(hs)
-    if len(parts) > 1 and not any("__" in p for p in parts):
+    if len(parts) > 1 and not _is_ambiguous_stem("", raw, parts):
         names.append("__".join(parts))
     if parts:
         names.append(parts[-1])
@@ -506,12 +516,6 @@ def override_files(project: str | None, main: str | Path | None = None) -> list[
         return []
     found = [f for n in stems(project, main=main) if (f := d / f"{n}.json").is_file()]
     return list(reversed(found))
-
-
-def override_file(project: str | None, main: str | Path | None = None) -> Path | None:
-    """The most specific of stems(project) that exists in override_dir(), else None."""
-    files = override_files(project, main=main)
-    return files[-1] if files else None
 
 
 def read_override(project: str | None, main: str | Path | None = None) -> dict[str, Any]:
@@ -557,8 +561,8 @@ def _other_host_registered(host: str, rpath: str) -> bool:
 
 def hook_override(main: str | Path | None, kind: str) -> tuple[bool, str | None]:
     """Safe lookup for executable setup/teardown overrides: (present, value). Refuses bare-basename fallbacks,
-    remote-less checkouts, '__' segment collisions and cross-forge host ambiguity so a hook saved for one repo can
-    never run unapproved in another. An explicit empty string '' returns (True, '') to disable the repo's hook."""
+    remote-less checkouts, ambiguous underscore/dot stems and cross-forge host ambiguity so a hook saved for one repo
+    can never run unapproved in another. An explicit empty string '' returns (True, '') to disable the repo's hook."""
     if not main or kind not in HOOKS or not override_dir().is_dir():
         return False, None
     host, rpath = remote_of(main)
@@ -569,7 +573,7 @@ def hook_override(main: str | Path | None, kind: str) -> tuple[bool, str | None]
     if hs := host_stem(host, rpath):
         cands.append(d / f"{hs}.json")
     parts = _parts_of(rpath)
-    if len(parts) > 1 and not any("__" in p for p in parts) and not _other_host_registered(host, rpath):
+    if len(parts) > 1 and not _is_ambiguous_stem("", rpath, parts) and not _other_host_registered(host, rpath):
         cands.append(d / f"{'__'.join(parts)}.json")
     for f in cands:
         if not f.is_file():
@@ -627,7 +631,7 @@ def _read_raw_override(f: Path) -> dict[str, Any]:
     """Read an existing override file strictly: missing -> {}, invalid/symlink/oversized -> ValueError."""
     if not os.path.lexists(f):
         return {}
-    st, data, err = _open_regular_bytes(f, CAP)
+    st, data, err = open_regular_bytes(f, CAP)
     if err:
         raise ValueError(f"cannot edit override: {err}")
     if st is None or data is None:
@@ -640,7 +644,7 @@ def _read_raw_override(f: Path) -> dict[str, Any]:
         raise ValueError(f"cannot edit override: {f.name}: not valid JSON") from e
     if not isinstance(raw, dict):
         raise ValueError(f"cannot edit override: {f.name}: expected a JSON object")
-    if _too_deep(raw):
+    if too_deep(raw):
         raise ValueError(f"cannot edit override: {f.name}: nested more than {MAX_DEPTH} levels deep")
     return raw
 
@@ -664,8 +668,9 @@ def _write_override_file(f: Path, cur: dict[str, Any]) -> None:
 def set_override(stem: str, key: str, value: Any = None, *, reset: bool = False,
                  fallback_stems: tuple[str, ...] = ()) -> tuple[dict[str, Any], list[str]]:
     """Set (or with reset, remove) one dotted key in your override $GREENLIGHT_HOME/repos/<stem>.json, 0600, atomically.
-    Preserves unrelated raw keys and refuses to overwrite an unreadable/malformed file. With reset, also removes the
-    key from fallback_stems when absent from stem. Returns (validated override now, warnings)."""
+    Preserves unrelated raw keys (including unknown sibling keys in the same section) and refuses to overwrite an
+    unreadable/malformed file. With reset, removes the key only from its owning layer (stem if present there, else the
+    first matching fallback file), never disturbing a shared fallback when stem owned the key."""
     if not STEM_RE.fullmatch(stem) or stem.startswith("."):
         raise ValueError("bad repo")
     if not reset and (merr := _managed_error(key, value)):
@@ -674,32 +679,34 @@ def set_override(stem: str, key: str, value: Any = None, *, reset: bool = False,
     with state_io.file_lock(override_dir() / ".lock", mode=0o600):
         cur = _read_raw_override(f)
         if reset:
-            had = _path_get(cur, key)[0]
-            _path_del(cur, key)
-            _prune_empty_sections(cur)
-            if had or os.path.lexists(f):
+            if _path_get(cur, key)[0]:
+                _path_del(cur, key)
+                _prune_empty_sections(cur)
                 _write_override_file(f, cur)
-            for fb in fallback_stems:
-                if not STEM_RE.fullmatch(fb) or fb == stem or fb.startswith("."):
-                    continue
-                fbf = override_dir() / f"{fb}.json"
-                if os.path.lexists(fbf):
-                    fb_cur = _read_raw_override(fbf)
-                    if _path_get(fb_cur, key)[0]:
-                        _path_del(fb_cur, key)
-                        _prune_empty_sections(fb_cur)
-                        _write_override_file(fbf, fb_cur)
+            else:
+                for fb in fallback_stems:
+                    if not STEM_RE.fullmatch(fb) or fb == stem or fb.startswith("."):
+                        continue
+                    fbf = override_dir() / f"{fb}.json"
+                    if os.path.lexists(fbf):
+                        fb_cur = _read_raw_override(fbf)
+                        if _path_get(fb_cur, key)[0]:
+                            _path_del(fb_cur, key)
+                            _prune_empty_sections(fb_cur)
+                            _write_override_file(fbf, fb_cur)
+                            break
             clean, warn = validate_repo_config(cur)
             return clean, warn
-        _path_set(cur, key, value)
-        # Validate the edited key/section without discarding unrelated unknown keys from the raw file.
-        top = key.split(".", 1)[0]
-        probe = {top: cur[top]} if top in cur else {}
+        # Validate only the edited key so an unknown/typo sibling in the same section never wedges edits.
+        probe: dict[str, Any] = {}
+        _path_set(probe, key, value)
         clean_probe, warn = validate_repo_config(probe)
         if warn:
             raise ValueError("; ".join(warn))
-        if top in clean_probe:
-            cur[top] = clean_probe[top]
+        has_clean, clean_val = _path_get(clean_probe, key)
+        if not has_clean:
+            raise ValueError(f"{key}: invalid value")
+        _path_set(cur, key, clean_val)
         _prune_empty_sections(cur)
         _write_override_file(f, cur)
         clean, all_warn = validate_repo_config(cur)
@@ -712,8 +719,8 @@ def section(name: str, root: str | Path, main: str | Path | None = None, project
             *, also: tuple[str, ...] = ()) -> dict[str, Any]:
     """One object section (web, ios, macos) as it applies to the checkout at root, lowest first: the main checkout's
     files, root's own (a worktree's branch), your config.json's section (only what you set), your override's. Each
-    layer's section updates the one below key by key; also: sections read before it at each layer (macos: ios first).
-    Env comes last, in the callers that read it."""
+    layer's section updates the one below key by key; all layers of each `also` section apply beneath all layers of
+    `name` (so a user's `ios` override never clobbers a repo's `macos` keys). Env comes last, in callers."""
     names = (*also, name)
     layers: list[dict[str, Any]] = []
     if main and os.path.realpath(main) != os.path.realpath(root):
@@ -827,48 +834,40 @@ def _playbook_value(k: str, opts: dict[str, str]) -> tuple[bool, Any]:
     return (v is not None, v)
 
 
-def _repo_value_for(key: str, ctx: dict[str, Any]) -> tuple[bool, Any]:
-    """(present, value) from the repo's checked-in config (or .greenlight/prompts/<kind>.md for prompts.*)."""
-    if key.startswith("prompts."):
-        pk = key.split(".", 1)[1]
-        if pk in ctx["repo_prompt_files"]:
-            return True, ctx["repo_prompt_files"][pk]
-    return _path_get(ctx["repo"], key)
+def _own_value_for(key: str, ctx: dict[str, Any]) -> tuple[bool, Any]:
+    """(present, value) from the user's effective override layer for key."""
+    if key in HOOKS:
+        return ctx["own_hooks"].get(key, (False, None))
+    if key == "automation.autorun":
+        return ctx["autorun"] is not None, ctx["autorun"]
+    if key in MANAGED and not key.startswith("prompts."):
+        return False, None
+    return _path_get(ctx["own"], key)
 
 
 def _layers_for(key: str, ctx: dict[str, Any]) -> list[tuple[str, bool, Any]]:
     """[(source, present, value)] lowest first for one key."""
     out: list[tuple[str, bool, Any]] = [("built-in", key in BUILTIN, BUILTIN.get(key))]
     held = key.split(".", 1)[0] in TRUST_GATED and not ctx["trusted"]
-    has, val = _repo_value_for(key, ctx)
+    has, val = _path_get(ctx["repo"], key)
     out.append(("repo", has and not held, val))
     if gk := GLOBAL_KEYS.get(key):
         out.append(("global", gk in ctx["global"], ctx["global"].get(gk)))
     if key in _LC_KEYS and key.split(".", 1)[1] in _OPT:
         has, val = _playbook_value(key.split(".", 1)[1], ctx["opts"])
         out.append((ctx["opts_src"], has, val))
-    if key == "automation.autorun":
-        out.append(("you", ctx["autorun"] is not None, ctx["autorun"]))
-    elif key.startswith("prompts.") and key in MANAGED:
-        pk = key.split(".", 1)[1]
-        if pk in ctx["own_prompts"]:
-            out.append(("you", True, ctx["own_prompts"][pk]))
-        else:
-            has, val = _path_get(ctx["own"], key)
-            out.append(("you", has, val))
-    elif key not in MANAGED:
-        has, val = _path_get(ctx["own"], key)
-        out.append(("you", has, val))
+    has_own, own_val = _own_value_for(key, ctx)
+    out.append(("you", has_own, own_val))
     return out
 
 
 def _row(key: str, ctx: dict[str, Any]) -> dict[str, Any] | None:
     layers = _layers_for(key, ctx)
     on = [(src, v) for src, has, v in layers if has]
-    has_repo, repo_val = _repo_value_for(key, ctx)
-    has_own, own_val = (False, None) if key in MANAGED else _path_get(ctx["own"], key)
-    if key.startswith("prompts.") and key in MANAGED and (pk := key.split(".", 1)[1]) in ctx["own_prompts"]:
-        has_own, own_val = True, ctx["own_prompts"][pk]
+    has_repo, repo_val = _path_get(ctx["repo"], key)
+    has_own, own_val = _own_value_for(key, ctx)
+    if key == "automation.autorun":
+        has_own, own_val = False, None
     if not on and not has_repo and key not in _FIXED_ROWS and key not in ctx["always_keys"]:
         return None
     value: Any = None
@@ -899,15 +898,18 @@ def explain(main: str | Path | None, project: str | None = None, *, trusted: boo
     value and yours. trusted: trust.py approved the repo's gated sections/hooks (else they show as held, and don't apply).
     opts: the lifecycle document's Options; autorun: your Auto-run entry for the repo (None: none)."""
     repo = read_repo(main) or {}
+    if repo_prompt_files:
+        repo = {**repo, "prompts": {**(repo.get("prompts") or {}), **repo_prompt_files}}
     proj = canonical_project(main, project)
     own = override_for(main, proj) if (main or proj) else {}
-    own_p = own_prompts or {}
-    repo_pf = repo_prompt_files or {}
+    if own_prompts:
+        own = {**own, "prompts": {**(own.get("prompts") or {}), **own_prompts}}
+    own_hooks = {k: hook_override(main, k) for k in HOOKS}
     always = {f"prompts.{k}" for k in prompt_kinds}
     ctx = {"repo": repo, "own": own, "global": global_config(), "trusted": trusted, "opts": opts or {},
            "opts_src": "you (lifecycle)" if opts_yours else "lifecycle", "autorun": autorun,
-           "own_prompts": own_p, "repo_prompt_files": repo_pf, "always_keys": always}
-    kinds = list(dict.fromkeys([*prompt_kinds, *(repo.get("prompts") or {}), *repo_pf, *(own.get("prompts") or {}), *own_p]))
+           "own_hooks": own_hooks, "always_keys": always}
+    kinds = list(dict.fromkeys([*prompt_kinds, *(repo.get("prompts") or {}), *(own.get("prompts") or {})]))
     colors = [f"appearance.colors.{m}.{k}" for m in MODES for k in COLOR_KEYS]
     keys = list(dict.fromkeys([*_FIXED_ROWS[:5], *colors, "look", *_FIXED_ROWS[5:], *(f"prompts.{k}" for k in kinds)]))
     rows = [r for k in keys if (r := _row(k, ctx))]

@@ -947,26 +947,28 @@ def _cfg_write_obj(sent: dict[str, Any], on_disk: dict[str, Any], shown: dict[st
     return out
 
 
-def _read_existing_cfg_for_write(f: Path, path: str, rel: str, cap: int) -> tuple[dict[str, Any] | None, str | None]:
+def _read_existing_cfg_for_write(f: Path, path: str, rel: str, cap: int) -> tuple[dict[str, Any] | None, int, str | None]:
     """Safely read an existing repo config file for Save to repo: refuse symlinks/escapes/non-files/malformed/oversized."""
+    import stat as _stat  # noqa: PLC0415
     from _gl import repo_config  # noqa: PLC0415
 
-    if err := repo_config._check_root_path(f, path):
-        return None, f"refusing to overwrite {rel}: {err}"
+    if err := repo_config.check_root_path(f, path):
+        return None, 0o644, f"refusing to overwrite {rel}: {err}"
     if not os.path.lexists(f):
-        return {}, None
-    st, data, err = repo_config._open_regular_bytes(f, cap)
+        return {}, 0o644, None
+    st, data, err = repo_config.open_regular_bytes(f, cap)
     if err:
-        return None, f"refusing to overwrite {rel}: {err}"
+        return None, 0o644, f"refusing to overwrite {rel}: {err}"
     if st is None or data is None:
-        return {}, None
+        return {}, 0o644, None
+    file_mode = _stat.S_IMODE(st.st_mode) or 0o644
     try:
         parsed = json.loads(data)
     except (ValueError, RecursionError):
-        return None, f"refusing to overwrite invalid JSON in {rel}"
+        return None, file_mode, f"refusing to overwrite invalid JSON in {rel}"
     if not isinstance(parsed, dict):
-        return None, f"refusing to overwrite non-object JSON in {rel}"
-    return parsed, None
+        return None, file_mode, f"refusing to overwrite non-object JSON in {rel}"
+    return parsed, file_mode, None
 
 
 def tree_cfg(path: str, text: str, *, source: DashDataSource | None = None) -> dict[str, Any]:
@@ -989,14 +991,14 @@ def tree_cfg(path: str, text: str, *, source: DashDataSource | None = None) -> d
     rel = repo_config.FILE if os.path.lexists(new) else CFG
     cap = repo_config.CAP
     f = Path(path) / rel
-    on_disk, err = _read_existing_cfg_for_write(f, path, rel, cap)
+    on_disk, file_mode, err = _read_existing_cfg_for_write(f, path, rel, cap)
     if err or on_disk is None:
         return {"error": err or f"refusing to overwrite {rel}"}
     obj = _cfg_write_obj(o, on_disk, repo_cfg(path) or {})
     encoded = json.dumps(obj, indent=2) + "\n"
     if len(encoded.encode()) > cap:
         return {"error": f"{rel} must be {cap // 1024} KB or less"}
-    state_io.atomic_write_text(f, encoded)
+    state_io.atomic_write_text(f, encoded, mode=file_mode)
     return {"ok": True, "cfg": repo_cfg(path) or {}, "file": rel}
 
 

@@ -311,6 +311,7 @@ with tempfile.TemporaryDirectory() as td:
     stage_tmp, stage_root = check_diff_quality._materialize_staged(git_repo, staged_added)
     with stage_tmp:
         assert (stage_root / "scripts" / "pkg" / "side.py").is_file()
+        assert not (stage_root / "scripts" / "mod.py").exists()  # top-level scripts/ is not a package
         if shutil.which("uv") or shutil.which("mypy"):
             assert check_diff_quality.check_mypy_on_added(stage_root, staged_added) == []
 

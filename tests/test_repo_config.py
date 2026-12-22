@@ -254,18 +254,32 @@ def test_hook_override_rejects_ambiguous_stems_and_empty_disables_repo_hook(repo
     assert trust.repo_hook("setup", str(tmp_path), str(plain_named)) == (False, None)
     assert not (tmp_path / "bare-ran").exists()
 
-    # Delimiter collision: a/b__c vs a__b/c cannot collide via a__b__c.json
+    # Delimiter & boundary-underscore collisions: a/b__c vs a__b/c and a_/b vs a/_b cannot collide
     c1 = git_repo("c1")
     git(c1, "remote", "add", "origin", "https://github.com/a/b__c.git")
     own({"setup": "touch collide-ran"}, stem="a__b__c")
     assert trust.repo_hook("setup", str(tmp_path), str(c1)) == (False, None)
     assert not (tmp_path / "collide-ran").exists()
-    # Host-qualified hashed stem for a/b__c DOES match only a/b__c
     hs = repo_config.host_stem("github.com", "a/b__c")
     assert hs and hs != repo_config.host_stem("github.com", "a__b/c")
-    own({"setup": "touch exact-ran"}, stem=hs)
+    assert repo_config.host_stem("github.com", "a_/b") != repo_config.host_stem("github.com", "a/_b")
+    c_left, c_right = git_repo("c-left"), git_repo("c-right")
+    git(c_left, "remote", "add", "origin", "https://github.com/a_/b.git")
+    git(c_right, "remote", "add", "origin", "https://github.com/a/_b.git")
+    own({"setup": "touch under-collide"}, stem="a___b")
+    assert trust.repo_hook("setup", str(tmp_path), str(c_left)) == (False, None)
+    assert trust.repo_hook("setup", str(tmp_path), str(c_right)) == (False, None)
+    # Settings save -> trust.repo_hook works end-to-end for a/b__c, a_/b, and two-forge same org/repo
+    out = _settings("repo-config-set", "b__c", json.dumps({"key": "setup", "value": "touch exact-ran"}), c1)
+    assert {k["key"]: k for k in out["keys"]}["setup"]["source"] == "you"
     ran, err = trust.repo_hook("setup", str(tmp_path), str(c1))
     assert ran and err is None and (tmp_path / "exact-ran").exists()
+    out_l = _settings("repo-config-set", "b", json.dumps({"key": "setup", "value": "touch left-ran"}), c_left)
+    assert {k["key"]: k for k in out_l["keys"]}["setup"]["source"] == "you"
+    assert trust.repo_hook("setup", str(tmp_path), str(c_right)) == (False, None)
+    assert not (tmp_path / "left-ran").exists()
+    # Repo with no remote refuses setup/teardown overrides in Settings instead of saving a dead hook
+    assert "error" in _settings("repo-config-set", "widgets", json.dumps({"key": "setup", "value": ""}), plain_named)
 
     # Cross-forge collision: when gitlab.com/acme/widgets is registered, evil.example/acme/widgets cannot use acme__widgets.json
     evil = git_repo("evil-widgets")
@@ -274,6 +288,11 @@ def test_hook_override_rejects_ambiguous_stems_and_empty_disables_repo_hook(repo
     own({"setup": "touch cross-forge-ran"})
     assert trust.repo_hook("setup", str(tmp_path), str(evil)) == (False, None)
     assert not (tmp_path / "cross-forge-ran").exists()
+    # Saving via Settings for evil.example writes its own host-qualified stem and runs ONLY on evil.example
+    out_e = _settings("repo-config-set", "widgets", json.dumps({"key": "setup", "value": "touch evil-own"}), evil)
+    assert {k["key"]: k for k in out_e["keys"]}["setup"]["source"] == "you"
+    ran_e, err_e = trust.repo_hook("setup", str(tmp_path), str(evil))
+    assert ran_e and err_e is None and (tmp_path / "evil-own").exists()
 
 
 def test_repo_autorun_default_until_you_save_your_own(repo):
@@ -303,7 +322,7 @@ def test_settings_shows_sources_and_sets_and_resets_overrides(repo):
     assert {k["key"]: k for k in out["keys"]}["appearance.theme"] | {} == {
         "key": "appearance.theme", "value": "phosphor", "source": "you", "kind": "enum", "gated": False, "repo": "night", "yours": "phosphor",
         "choices": list(repo_config.THEMES)}
-    f = repo_config.override_dir() / "acme__widgets.json"
+    f = repo_config.override_dir() / "gitlab.com__acme__widgets.json"
     assert json.loads(f.read_text()) == {"appearance": {"theme": "phosphor"}} and oct(f.stat().st_mode & 0o777) == "0o600"
     assert "error" in _settings("repo-config-set", "widgets", json.dumps({"key": "appearance.theme", "value": "pink"}), repo)
     assert "error" in _settings("repo-config-set", "widgets", json.dumps({"key": "lifecycle.host", "value": "mac"}), repo)
@@ -336,6 +355,18 @@ def test_deeply_nested_json_rejected_without_recursion_error(repo):
     assert any("deep" in w or "nested" in w for w in warn), warn
     snap = trust.snapshot(str(repo))
     assert repo_config.FILE in snap["rejected"] and snap["rejected"][repo_config.FILE] == "too deep"
+    # lifecycle_doc (and its cache-key helper) must not crash on deeply nested JSON either
+    doc = greenlight.lifecycle_doc(str(repo))
+    assert isinstance(doc, dict) and "config_lifecycle" not in doc
+
+
+def test_fifo_at_config_path_never_hangs(repo, monkeypatch):
+    fifo = repo / repo_config.LEGACY
+    os.mkfifo(fifo)
+    assert repo_config.read_file(fifo, repo) == (None, (".greenlight.json: not a file",))
+    monkeypatch.setattr(dash, "tree", lambda _p: (None, {"isMainWorktree": True}))
+    res = dash.tree_cfg(str(repo), json.dumps({"look": {"dark": {"strip": "#111"}}}))
+    assert "error" in res and "not a file" in res["error"]
 
 
 def test_commands_agent_type_and_autorun_gate_contract():
@@ -348,6 +379,7 @@ def test_commands_agent_type_and_autorun_gate_contract():
     assert any(w.startswith("commands:") for w in warn) and any(w.startswith("automation.autorun:") for w in warn)
     expected = {k: max(1, len(gs)) for k, (_, gs) in prompt_store.AUTO.items()}
     assert expected == repo_config._AUTORUN_MAX_GATE
+    assert set(prompt_store.KINDS) == set(repo_config._MANAGED_PROMPTS)
 
 
 def test_tree_cfg_blocks_symlink_dir_escape_preserves_bom_unknown_and_refuses_invalid(repo, tmp_path, monkeypatch):
@@ -360,11 +392,13 @@ def test_tree_cfg_blocks_symlink_dir_escape_preserves_bom_unknown_and_refuses_in
     assert "error" in res and json.loads(sentinel.read_text()) == {"secret": "untouched"}
     os.unlink(repo / ".greenlight")
 
-    # UTF-8 BOM + unknown keys preserved; 16 KB legacy cap works; malformed/oversized refused
+    # UTF-8 BOM + unknown keys + 0o644 file mode preserved; 16 KB legacy cap works; malformed/oversized refused
     bom_bytes = b"\xef\xbb\xbf" + json.dumps({"$schema": "https://example/s.json", "name": "W", "prompts": {"ci": "keep"}}).encode()
     (repo / repo_config.LEGACY).write_bytes(bom_bytes)
+    os.chmod(repo / repo_config.LEGACY, 0o644)
     out = dash.tree_cfg(str(repo), json.dumps({"look": {"dark": {"strip": "#222"}}}))
     assert out["ok"] and out["file"] == repo_config.LEGACY
+    assert oct((repo / repo_config.LEGACY).stat().st_mode & 0o777) == "0o644"
     disk = json.loads((repo / repo_config.LEGACY).read_text())
     assert disk["$schema"] == "https://example/s.json" and disk["prompts"] == {"ci": "keep"} and disk["look"] == {"dark": {"strip": "#222"}}
 
@@ -396,21 +430,31 @@ def test_set_override_preserves_unknown_keys_refuses_corrupt_and_handles_fallbac
         repo_config.set_override("acme__widgets", "name", reset=True)
     assert bad.read_text() == "{corrupt"
 
-    # Unrelated unknown keys in override file are preserved when editing another key
-    write(repo_config.override_dir(), "acme__widgets.json", {"future_key": 42, "name": "Old"})
+    # Unrelated unknown keys (top-level AND same-section sibling) are preserved when editing another key
+    write(repo_config.override_dir(), "acme__widgets.json", {"future_key": 42, "name": "Old", "lifecycle": {"auto_merg": True}})
     repo_config.set_override("acme__widgets", "appearance.theme", "night")
+    repo_config.set_override("acme__widgets", "lifecycle.auto_merge", True)
     raw = json.loads(bad.read_text())
-    assert raw == {"future_key": 42, "name": "Old", "appearance": {"theme": "night"}}
+    assert raw == {"future_key": 42, "name": "Old", "appearance": {"theme": "night"},
+                   "lifecycle": {"auto_merg": True, "auto_merge": True}}
     bad.unlink()
 
-    # Fallback widgets.json + acme__widgets.json merge on read, and reset clears legacy fallback too
-    fb = own({"name": "Legacy Name", "host": "devbox"}, stem="widgets")
-    out = _settings("repo-config-set", "widgets", json.dumps({"key": "appearance.theme", "value": "night"}), repo)
-    by = {k["key"]: k for k in out["keys"]}
-    assert by["name"]["value"] == "Legacy Name" and by["appearance.theme"]["value"] == "night"
+    # Reset removes only the owning layer: shared widgets.json survives when acme's specific file owned the key
+    fb = own({"name": "Legacy Name", "host": "shared"}, stem="widgets")
+    out = _settings("repo-config-set", "widgets", json.dumps({"key": "host", "value": "private"}), repo)
+    assert {k["key"]: k for k in out["keys"]}["host"]["value"] == "private"
+    out = _settings("repo-config-set", "widgets", json.dumps({"key": "host", "reset": True}), repo)
+    # Specific override dropped; shared widgets.json fallback is still intact (never wiped when stem owned it)
+    assert {k["key"]: k for k in out["keys"]}["host"]["value"] == "shared" and json.loads(fb.read_text())["host"] == "shared"
+    # Resetting a key owned ONLY by fallback removes it from fallback
     out = _settings("repo-config-set", "widgets", json.dumps({"key": "name", "reset": True}), repo)
-    by = {k["key"]: k for k in out["keys"]}
-    assert by["name"]["source"] == "unset" and json.loads(fb.read_text()) == {"host": "devbox"}
+    assert {k["key"]: k for k in out["keys"]}["name"]["source"] == "unset" and json.loads(fb.read_text()) == {"host": "shared"}
+    # Editing & resetting an existing host-qualified override file directly updates/clears it
+    hf = own({"name": "HostQual"}, stem="gitlab.com__acme__widgets")
+    out = _settings("repo-config-set", "widgets", json.dumps({"key": "name", "value": "UpdatedHost"}), repo)
+    assert {k["key"]: k for k in out["keys"]}["name"]["value"] == "UpdatedHost" and json.loads(hf.read_text())["name"] == "UpdatedHost"
+    out = _settings("repo-config-set", "widgets", json.dumps({"key": "name", "reset": True}), repo)
+    assert {k["key"]: k for k in out["keys"]}["name"]["source"] == "unset" and not hf.exists()
 
 
 def test_explain_without_main_shows_overrides_and_held_hooks_and_prompts(repo):
@@ -443,7 +487,9 @@ def test_macos_config_ios_override_does_not_clobber_repo_macos_scheme(repo, monk
 
 def test_lifecycle_doc_cache_invalidates_when_custom_doc_changes(repo):
     write(repo, ".greenlight/flow.md", "1. `merge` — m\n")
-    write(repo, repo_config.FILE, {"lifecycle": {"doc": ".greenlight/flow.md", "auto_merge": True}})
+    # Split across both files: legacy sets lifecycle.doc, new config sets lifecycle.auto_merge
+    write(repo, repo_config.LEGACY, {"lifecycle": {"doc": ".greenlight/flow.md"}})
+    write(repo, repo_config.FILE, {"lifecycle": {"auto_merge": True}})
     trust.allow(str(repo))
     # User has an unstamped lifecycle copy, so f is user's file and followed is None
     write(greenlight.STATE, "lifecycles/widgets.md", "1. `merge` — mine\n")
@@ -517,5 +563,6 @@ def test_dash_settings_autorun_get_and_purge_repo_config(repo):
     got = dash_settings._handle_autorun("autorun-get", "widgets", "")
     assert got["on"] == {"ci": 1} and "repo_default" not in got
     f = own({"name": "W"})
-    removed = dash_admin._purge_repo_config("widgets", "widgets", "acme/widgets")
-    assert "config" in removed and not f.exists()
+    hf = own({"name": "W-host"}, stem="gitlab.com__acme__widgets")
+    removed = dash_admin._purge_repo_config("widgets", "widgets", "acme/widgets", main=str(repo))
+    assert "config" in removed and not f.exists() and not hf.exists()

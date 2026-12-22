@@ -115,11 +115,10 @@ def _config(main, rejected):
         except OSError:
             continue
         if cfg is not None:
-            clean, warn = repo_config.validate_repo_config(cfg)
-            if not clean and any("nested more than" in w for w in warn):
+            if repo_config.too_deep(cfg):
                 rejected[rel] = "too deep"
                 continue
-            merged = repo_config.merge(merged, clean)
+            merged = repo_config.merge(merged, repo_config.validate_repo_config(cfg)[0])
     return merged
 
 

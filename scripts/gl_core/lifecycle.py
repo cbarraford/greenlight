@@ -211,11 +211,12 @@ def is_repo_untrusted(main: Any, untrusted: dict[str, Any]) -> bool:
         return False
 
 
-def _custom_doc_path(main: Any) -> Path | None:
+def _custom_doc_path(main: Any, *, gl: Any) -> Path | None:
     """Resolve a repo config's custom lifecycle.doc under .greenlight/, else None."""
     if not main:
         return None
-    cfg = _read_repo_cfg(Path(main))
+    rc = getattr(gl, "_repo_config", None)
+    cfg = (rc.read_repo(main) or {}) if rc is not None else _read_repo_cfg(Path(main))
     lc = cfg.get("lifecycle") if isinstance(cfg, dict) else None
     doc = lc.get("doc") if isinstance(lc, dict) else None
     if not isinstance(doc, str) or not doc.startswith(".greenlight/") or not doc.endswith(".md") or ".." in doc.split("/"):
@@ -233,7 +234,7 @@ def lifecycle_cache_key(project: Any, *, gl: Any) -> tuple[Any, ...] | None:
     if is_repo_untrusted(main, gl.UNTRUSTED):
         return None
     repo_lc = Path(main) / trust_mod.LIFECYCLE if main else None
-    custom_lc = _custom_doc_path(main)
+    custom_lc = _custom_doc_path(main, gl=gl)
     repo_cfg = Path(main) / REPO_CFG_FILES[0] if main else None
     repo_new = Path(main) / REPO_CFG_FILES[1] if main else None  # its lifecycle.doc and lifecycle section
     return (
@@ -630,7 +631,7 @@ def _read_repo_cfg(root: Path) -> dict[str, Any]:
             if f.is_file() and not f.is_symlink() and f.stat().st_size <= 16384:
                 raw = json.loads(f.read_text())
                 out.update(raw if isinstance(raw, dict) else {})
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             continue
     return out
 

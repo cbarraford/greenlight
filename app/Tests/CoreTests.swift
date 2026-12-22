@@ -1015,6 +1015,8 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
           numKey.value == "1" && boolKey.value == "true" && nullKey.value == "")
 
     var pendingCfgDone: ((RPCResult) -> Void)?
+    var deferReset = false
+    var pendingResetDone: ((RPCResult) -> Void)?
     final class CfgExec: RemoteExecutor {
         let onRun: (String, String, String, @escaping (RPCResult) -> Void) -> Void
         init(_ onRun: @escaping (String, String, String, @escaping (RPCResult) -> Void) -> Void) { self.onRun = onRun }
@@ -1037,6 +1039,10 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
         if cmd.contains("repo-config-set") {
             if h == "local" {
                 done(RPCResult(stdout: #"{"error":"disk full"}"#, exitCode: 0))
+                return
+            }
+            if deferReset && stdin.contains("\"reset\":true") {
+                pendingResetDone = done
                 return
             }
             if stdin.contains("\"pink\"") {
@@ -1065,12 +1071,20 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     let dropMsg = rsCfg.status == "Dropped your host override."
     rsCfg.setConfig("name", nil)
     let resetMsg = rsCfg.status == "Reset name to the repo's."
+    // Typing a replacement while a reset RPC is in flight must not be wiped when the reset completes
+    deferReset = true
+    rsCfg.cfgDraft["name"] = "Old Draft"
+    rsCfg.setConfig("name", nil)
+    rsCfg.cfgDraft["name"] = "Replacement Typed During Reset"
+    pendingResetDone?(RPCResult(stdout: #"{"keys":[{"key":"name","value":"Widgets","source":"repo","kind":"text","repo":"Widgets"}],"warnings":[],"files":[".greenlight/config.json"]}"#, exitCode: 0))
+    let keptResetDraft = rsCfg.cfgDraft["name"] == "Replacement Typed During Reset"
+    deferReset = false
     // Remote host local mirror failure surfaces in status
     rsCfg.mirrorLocal = true
     rsCfg.setConfig("name", "Mine", raw: true)
     let mirrorWarn = rsCfg.status.contains("Local mirror failed: disk full")
     check("repo-config: RulesStore setConfig guards order, preserves newer drafts, surfaces errors & mirror failures",
-          keptNewerDraft && seqGuarded && errShown && dropMsg && resetMsg && mirrorWarn)
+          keptNewerDraft && seqGuarded && errShown && dropMsg && resetMsg && keptResetDraft && mirrorWarn)
     _ = (mainC.localShown, mainC.hostPending, mainC.shortcut, mainC.pasteFiles())
     mainC.dockIcon = "Default"
     // Legacy gemini-4-neon migration on session 0 (uses isolated unittest UserDefaults)

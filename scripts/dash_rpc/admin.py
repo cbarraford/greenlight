@@ -229,7 +229,24 @@ def import_op(verb: str, stdin: str) -> dict[str, Any]:
         return {"error": str(e)}
 
 
-def _purge_repo_config(arg: str, stem: str, forge_path: str | None, *, source: DashDataSource | None = None) -> list[str]:
+def _purge_repo_overrides(stems: set[str], main: str | None) -> list[str]:
+    """Delete per-repo override JSON files in $GREENLIGHT_HOME/repos/ for stems and main's host-qualified stem."""
+    from _gl import repo_config  # noqa: PLC0415
+
+    ov_stems = set(stems)
+    if main and (hs := repo_config.host_stem(*repo_config.remote_of(main))):
+        ov_stems.add(hs)
+    removed = False
+    for s in ov_stems:
+        of = repo_config.override_dir() / f"{s}.json"
+        if of.exists():
+            of.unlink(missing_ok=True)
+            removed = True
+    return ["config"] if removed else []
+
+
+def _purge_repo_config(arg: str, stem: str, forge_path: str | None, *, source: DashDataSource | None = None,
+                       main: str | None = None) -> list[str]:
     """Remove Greenlight's saved per-repo config (lifecycle, prompts, autorun) for ``arg``."""
     import greenlight  # noqa: PLC0415
     from prompt_store import KINDS, _agents_file, _atomic_write, autorun  # noqa: PLC0415
@@ -266,14 +283,7 @@ def _purge_repo_config(arg: str, stem: str, forge_path: str | None, *, source: D
             a.pop(k, None)
         _atomic_write(greenlight.STATE / "autorun.json", json.dumps(a, indent=1))
         removed.append("autorun")
-    from _gl import repo_config  # noqa: PLC0415
-
-    for s in {s for s in (stem, forge_stem) if s}:
-        of = repo_config.override_dir() / f"{s}.json"
-        if of.exists():
-            of.unlink(missing_ok=True)
-            if "config" not in removed:
-                removed.append("config")
+    removed.extend(_purge_repo_overrides({s for s in (stem, forge_stem) if s}, main))
     return sorted(removed)
 
 
@@ -345,7 +355,10 @@ def _remove_repo(arg: str, stdin: str, *, source: DashDataSource | None = None) 
     if match:
         ade_basement.forget(match)
         unregistered.append(match)
-    removed_config = _purge_repo_config(arg, stem, forge_path or None, source=source)
+    removed_config = _purge_repo_config(
+        arg, stem, forge_path or None, source=source,
+        main=match or (os.path.expanduser(checkout) if checkout else None),
+    )
     cur_ade = _ade_name()
     checkouts = unregistered or ([checkout] if checkout else [])
     still_in_ade = _repo_still_in_ade(arg, forge_path or None, checkouts)

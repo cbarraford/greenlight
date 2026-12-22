@@ -137,7 +137,7 @@ def _handle_repo_config(op: str, arg: str, stdin: str, *, lifecycle_key_fn, find
         return {"error": "bad repo"}
     main = find_repo_path_fn(arg)
     proj = repo_config.canonical_project(main, arg)
-    stems = repo_config.stems(proj)
+    stems = repo_config.stems(proj, main=main)
     stem = stems[0] if stems else lifecycle_key_fn(arg)
     warn: list[str] = []
     if op == "repo-config-set":
@@ -147,9 +147,12 @@ def _handle_repo_config(op: str, arg: str, stdin: str, *, lifecycle_key_fn, find
             req = None
         if not isinstance(req, dict) or not isinstance(req.get("key"), str) or not _CFG_KEY_RE.fullmatch(req["key"]):
             return {"error": "send {\"key\": \"section.name\", \"value\": …} or {\"key\": …, \"reset\": true}"}
+        reset = req.get("reset") is True
+        if req["key"] in repo_config.HOOKS and not reset and not (main and repo_config.host_stem(*repo_config.remote_of(main))):
+            return {"error": f"{req['key']}: a setup/teardown override requires a git remote"}
         try:
             _, warn = repo_config.set_override(
-                stem, req["key"], req.get("value"), reset=req.get("reset") is True,
+                stem, req["key"], req.get("value"), reset=reset,
                 fallback_stems=tuple(stems[1:]),
             )
         except ValueError as e:
@@ -163,9 +166,9 @@ def _handle_repo_config(op: str, arg: str, stdin: str, *, lifecycle_key_fn, find
         doc = {"options": {}, "source": ""}
     short = (proj or arg).rsplit("/", 1)[-1]
     own_prompts = {
-        k: pf.read_text().strip()
+        k: txt
         for k in prompt_store.KINDS
-        if (pf := prompt_store.own_prompt(short, k)).is_file() and pf.read_text().strip()
+        if (pf := prompt_store.own_prompt(short, k)).is_file() and (txt := pf.read_text().strip())
     }
     prefix = f"{trust.PROMPTS}/"
     repo_prompt_files = {

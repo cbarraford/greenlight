@@ -318,6 +318,7 @@ final class RulesStore: ObservableObject {
         guard !repo.isEmpty else { return }
         let r = repo, seq = nextCfgSeq(for: r)
         let hadRepo = cfgKeys.first(where: { $0.key == key })?.repo != nil
+        let draftAtSubmit = cfgDraft[key]
         var body: [String: Any] = ["key": key]
         if let text {
             let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -329,7 +330,7 @@ final class RulesStore: ObservableObject {
             guard let self else { return }
             let okMsg = text == nil ? (hadRepo ? "Reset \(key) to the repo's." : "Dropped your \(key) override.") : "Saved your \(key)."
             if self.repo == r && self.cfgSeqByRepo[r] == seq {
-                if text == nil || self.cfgDraft[key] == text { self.cfgDraft[key] = nil }
+                if (text == nil ? self.cfgDraft[key] == draftAtSubmit : self.cfgDraft[key] == text) { self.cfgDraft[key] = nil }
                 self.gotConfig(j)
                 self.status = okMsg
             }
