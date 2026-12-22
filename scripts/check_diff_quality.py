@@ -101,12 +101,7 @@ def _materialize_staged(root, added):
     # A staged module's packages come along (their staged __init__.py), or mypy maps scripts/_gl/x.py both as
     # `x` and, through a staged importer's `from _gl import x`, as `_gl.x` ("Source file found twice").
     inits = {str(Path(*Path(rel).parts[:i]) / "__init__.py") for rel in added for i in range(1, len(Path(rel).parts))}
-    # ... and so do those packages' other modules: once a package's __init__.py is here, `from _gl import paths` (or
-    # `from . import paths`) must find its unstaged sibling here too, not fail as "has no attribute".
-    pkgs = sorted({str(Path(i).parent) for i in inits if Path(i).parent.parts[:1] == ("scripts",) and len(Path(i).parent.parts) > 1})
-    ls = subprocess.run(["git", "-C", str(root), "ls-files", "--", *(f"{d}/*.py" for d in pkgs)], capture_output=True, text=True) if pkgs else None
-    siblings = {rel for rel in (ls.stdout.splitlines() if ls and ls.returncode == 0 else []) if Path(rel).parent.as_posix() in pkgs}
-    for rel in sorted(set(added) | inits | siblings):
+    for rel in sorted(set(added) | inits):
         p = subprocess.run(["git", "-C", str(root), "show", f":{rel}"], capture_output=True)
         if p.returncode != 0:
             continue
