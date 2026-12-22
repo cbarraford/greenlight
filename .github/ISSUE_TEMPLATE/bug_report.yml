@@ -1,0 +1,67 @@
+name: Bug report
+description: Report a bug or unexpected behavior in Greenlight
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! Before submitting:
+        - **Privacy**: Do **not** paste secrets, API keys, tokens, `~/.greenlight/diag/salt`, private journals (`log.jsonl`, `outbox.jsonl`, `decisions.jsonl`, `tasks.json`, `history/`, `pane-logs/`, `auto/*.log`, `report.html`), or unredacted personal data/paths.
+        - **Security vulnerabilities**: Please report security issues privately via [GitHub Private Vulnerability Reporting](https://github.com/cbarraford/greenlight/security/advisories/new) instead of opening a public issue.
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: A clear and concise description of the bug.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: How can we reproduce the issue?
+      placeholder: |
+        1. Run '...'
+        2. Trigger '...'
+        3. Observe '...'
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs. actual behavior
+      description: What did you expect to happen, and what happened instead?
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Version / commit
+      description: Output of `python3 scripts/diag.py version` or `git rev-parse --short HEAD` (and macOS app version if applicable).
+      placeholder: "e.g. abc1234 / v0.1.0"
+    validations:
+      required: true
+
+  - type: input
+    id: os
+    attributes:
+      label: OS & environment
+      description: Operating system, Python version, and relevant harness/forge (e.g. macOS 15.2, Python 3.12, Claude Code / gh).
+      placeholder: "e.g. macOS 15.2 (arm64), Python 3.12, gh"
+    validations:
+      required: true
+
+  - type: textarea
+    id: bundle
+    attributes:
+      label: Sanitized diagnostic bundle (optional)
+      description: |
+        If helpful, attach or paste output from `python3 scripts/diag.py bundle --since 7d` (which re-checks strings against `audit.py` secret/PII patterns and `leak.re`). Do not attach raw logs or unredacted files.
+      render: json
+    validations:
+      required: false
