@@ -106,13 +106,20 @@ def _config(main, rejected):
         try:
             raw = _read(main, rel, CFG_CAP)
             cfg = json.loads(raw) if raw is not None else None
+        except RecursionError:
+            rejected[rel] = "too deep"
+            continue
         except ValueError as e:  # json errors are ValueErrors too
             rejected[rel] = str(e) if str(e) in ("symlink", "escapes", "not a file", "too big") else "not json"
             continue
         except OSError:
             continue
         if cfg is not None:
-            merged = repo_config.merge(merged, repo_config.validate_repo_config(cfg)[0])
+            clean, warn = repo_config.validate_repo_config(cfg)
+            if not clean and any("nested more than" in w for w in warn):
+                rejected[rel] = "too deep"
+                continue
+            merged = repo_config.merge(merged, clean)
     return merged
 
 
@@ -313,8 +320,10 @@ def repo_hook(kind, path, main=None, timeout=None):
     """Run main's trusted `kind` hook (setup | teardown) in the worktree at path. Returns (ran, error): (False, None)
     when there's no hook, (False, "untrusted") when there's one you haven't approved (pinged), (True, err|None) else."""
     main = main or main_of(path)
-    own = repo_config.override_for(main).get(kind) if main else None
-    if isinstance(own, str) and own.strip():  # your own override's hook: yours, so no approval to wait for
+    has_own, own = repo_config.hook_override(main, kind) if main else (False, None)
+    if has_own:  # your own unambiguous override: empty disables the repo's hook; non-empty runs without approval
+        if not (isinstance(own, str) and own.strip()):
+            return False, None
         with diag.span("hook", op=kind) as sp:
             err = run_hook(own, path, timeout)
             sp["outcome"] = "fail" if err else "pass"

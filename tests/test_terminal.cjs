@@ -1592,8 +1592,9 @@ test("a repo's .greenlight.json: its project, and a window of it wears its look,
   await page.click("#shead [aria-label='Customize look']"); await page.click("#dlg button:has-text('Save to widgets')");
   const w = (await posts(page, "tree")).pop();
   assert.equal(w.op, "cfg"); assert.equal(w.path, "/w/widgets");
-  assert.deepEqual(JSON.parse(w.text), {...cfg, look: {dark: {strip: "#112233", accent: "#ff0000"}, light: {strip: "#f5f3ee"}}}, "a pair; the old flat look is its dark half");
-  const saved = JSON.parse(w.text); await page.evaluate(o => term.tree(o), {op: "cfg", path: "/w/widgets", ok: true, cfg: saved});
+  assert.deepEqual(JSON.parse(w.text), {look: {dark: {strip: "#112233", accent: "#ff0000"}, light: {strip: "#f5f3ee"}}}, "explicit look patch only; never echoes unrelated or private cfg keys back");
+  const saved = {...cfg, ...JSON.parse(w.text)}; await page.evaluate(o => term.tree(o), {op: "cfg", path: "/w/widgets", ok: true, cfg: saved, file: ".greenlight/config.json"});
+  assert.match(await page.textContent("#toast"), /\.greenlight\/config\.json/, "toast names the file written");
   assert.deepEqual((await lastSave(page)).skin, {}, "the file has it now");
   assert.equal(await page.evaluate(() => document.documentElement.style.getPropertyValue("--accent")), "#ff0000");
   assert.deepEqual(page._errs, []); await page.close();

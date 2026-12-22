@@ -29,11 +29,20 @@ def own_prompt(repo, kind):
 
 
 def prompt_of(repo, kind, project=None):
-    """(template, yours): ~/.greenlight/prompts/<repo>/<kind>.md, else the repo main checkout's .greenlight/prompts/<kind>.md
-    (only once trust.py allows its playbook), else the bundled prompts/<kind>.md. {default} in yours pulls in the one below it."""
-    d = greenlight.repo_prompt(project or repo, kind) or (PROMPTS / f"{kind}.md").read_text().strip()
+    """(template, yours): ~/.greenlight/prompts/<repo>/<kind>.md, else your per-repo override's prompts.<kind>, else the
+    repo main checkout's .greenlight/prompts/<kind>.md / config prompts.<kind> (once approved), else bundled prompts/<kind>.md.
+    {default} in yours pulls in the one below it."""
+    from _gl import repo_config  # noqa: PLC0415
+
+    proj = project or repo
+    d = greenlight.repo_prompt(proj, kind) or (PROMPTS / f"{kind}.md").read_text().strip()
     f = own_prompt(repo, kind)
-    return (f.read_text().strip().replace("{default}", d), True) if f.exists() else (d, False)
+    if f.exists():
+        return f.read_text().strip().replace("{default}", d), True
+    own_p = (repo_config.override_for(greenlight.repo_main(proj), proj).get("prompts") or {}).get(kind)
+    if isinstance(own_p, str) and own_p.strip():
+        return own_p.strip().replace("{default}", d), True
+    return d, False
 
 
 def _agents_file(repo):
@@ -370,6 +379,7 @@ def moves(r, blk=None, card=None, attempts=None, full_send=False, *, autorun_con
           "review": review or (block_of(r, blk) or {}).get("reason") == "approval"}
     cmd = nxt.get("cmd") or []
     repo = r["project"].rsplit("/", 1)[-1]
+    greenlight.seed_row_main(r)
     on_auto = _auto_gates(r, nxt, repo, on, full_send, autorun_config)
     out = _agent_moves(r, mr, repo, on, card, attempts)
     fix = any(m["kind"] not in ("review", "verify") for m in out)  # conflicts, CI or threads: fix those first

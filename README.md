@@ -190,7 +190,7 @@ State and config live in `$GREENLIGHT_HOME` (default `~/.greenlight`). Start fro
 | Key | Type | What it does |
 |---|---|---|
 | `name`, `look`, `host`, `hosts`, `commands`, `setup`, `teardown` | as `.greenlight.json` below | the terminal project, its look, the Basement's saved commands (`[{name, run, agent?}]`), the workspace hooks |
-| `appearance` | `{theme: "forest"\|"night"\|"phosphor", colors: {light: {key: "#RRGGBB"}, dark: {…}}}` | color keys `canvas`, `chrome`, `chrome_fg`, `surface`, `fg`, `muted`, `accent`, `needs`, `your_move`, `working`, `crashed`; the sidebar's `cfg.appearance` carries it resolved, with `yours` naming the keys your override set |
+| `appearance` | `{theme: "forest"\|"night"\|"phosphor", colors: {light: {key: "#RRGGBB"}, dark: {…}}}` | color keys `canvas`, `chrome`, `chrome_fg`, `surface`, `fg`, `muted`, `accent`, `needs`, `your_move`, `working`, `crashed`; the sidebar's `cfg.appearance` carries it resolved (not yet applied to the window's theme), with `yours` naming the keys your override set |
 | `lifecycle` | `{doc, merge_method: "merge"\|"squash"\|"rebase", review_bot: string\|null, auto_ready, auto_merge, auto_stack, human_approval: bool, host: "server"\|"mac"\|"auto"}` | the dev cycle's knobs; `doc` is the lifecycle markdown (default `.greenlight/lifecycle.md`) |
 | `prompts` | `{<kind>: string}` | default prompts for the card moves (`review`, `verify`, `threads`, `ci`, `conflicts`) and `dispatch` (notes every dispatched agent's brief carries); a `.greenlight/prompts/<kind>.md` file wins over the inline one, and yours over both |
 | `automation` | `{autorun: {<kind>: gate}}` | Auto-run's default gates until you save your own in Settings › Repositories › Auto-run |

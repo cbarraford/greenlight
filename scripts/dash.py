@@ -639,7 +639,7 @@ def _cli_tree(a: list[str]) -> None:
             else _resolve("feedback", tmod.feedback)(arg, sys.stdin.read(tmod.FEEDBACK_MAX * 2))
         ),
         "hold": lambda: _resolve("tree_hold", tmod.tree_hold)(arg, sys.stdin.read(8).strip() == "on"),
-        "cfg": lambda: _resolve("tree_cfg", tmod.tree_cfg)(arg, sys.stdin.read(16385)),
+        "cfg": lambda: _resolve("tree_cfg", tmod.tree_cfg)(arg, sys.stdin.read(32769)),
     }
     _cli_json(a, dispatch[op], {"op": op, "path": arg}, cap=300)
 

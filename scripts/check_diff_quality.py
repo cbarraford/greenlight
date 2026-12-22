@@ -103,7 +103,7 @@ def _materialize_staged(root, added):
     inits = {str(Path(*Path(rel).parts[:i]) / "__init__.py") for rel in added for i in range(1, len(Path(rel).parts))}
     # ... and so do those packages' other modules: once a package's __init__.py is here, `from _gl import paths` (or
     # `from . import paths`) must find its unstaged sibling here too, not fail as "has no attribute".
-    pkgs = sorted({str(Path(i).parent) for i in inits if Path(i).parent.parts[:1] == ("scripts",)})
+    pkgs = sorted({str(Path(i).parent) for i in inits if Path(i).parent.parts[:1] == ("scripts",) and len(Path(i).parent.parts) > 1})
     ls = subprocess.run(["git", "-C", str(root), "ls-files", "--", *(f"{d}/*.py" for d in pkgs)], capture_output=True, text=True) if pkgs else None
     siblings = {rel for rel in (ls.stdout.splitlines() if ls and ls.returncode == 0 else []) if Path(rel).parent.as_posix() in pkgs}
     for rel in sorted(set(added) | inits | siblings):

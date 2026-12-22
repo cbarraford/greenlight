@@ -227,9 +227,53 @@ def test_knob_precedence(repo, monkeypatch):
 
 def test_your_override_hook_runs_without_approval(repo, tmp_path):
     write(repo, repo_config.LEGACY, {"setup": "touch repo-ran"})
-    own({"setup": "touch mine-ran"}, stem="widgets")
+    own({"setup": "touch mine-ran"})  # acme__widgets.json: unambiguous org__repo stem
     ran, err = trust.repo_hook("setup", str(tmp_path), str(repo))
     assert ran and err is None and (tmp_path / "mine-ran").exists() and not (tmp_path / "repo-ran").exists()
+
+
+def test_hook_override_rejects_ambiguous_stems_and_empty_disables_repo_hook(repo, tmp_path, git_repo):
+    # Bare basename widgets.json must NEVER authorize unapproved hook execution for acme/widgets or another repo
+    write(repo, repo_config.LEGACY, {"setup": "touch repo-ran", "teardown": "touch repo-td"})
+    own({"setup": "touch bare-ran"}, stem="widgets")
+    ran, err = trust.repo_hook("setup", str(tmp_path), str(repo))
+    assert (ran, err) == (False, "untrusted") and not (tmp_path / "bare-ran").exists()
+
+    # Empty string override explicitly disables an approved repo hook instead of falling through
+    trust.allow(str(repo))
+    own({"setup": "", "teardown": "   "})
+    assert trust.repo_hook("setup", str(tmp_path), str(repo)) == (False, None)
+    assert trust.repo_hook("teardown", str(tmp_path), str(repo)) == (False, None)
+    assert not (tmp_path / "repo-ran").exists() and not (tmp_path / "repo-td").exists()
+
+    # Remote-less checkout must not inherit widgets.json hook
+    plain = git_repo("widgets-plain")
+    plain_named = tmp_path / "local" / "widgets"
+    plain_named.parent.mkdir(parents=True)
+    plain.rename(plain_named)
+    assert trust.repo_hook("setup", str(tmp_path), str(plain_named)) == (False, None)
+    assert not (tmp_path / "bare-ran").exists()
+
+    # Delimiter collision: a/b__c vs a__b/c cannot collide via a__b__c.json
+    c1 = git_repo("c1")
+    git(c1, "remote", "add", "origin", "https://github.com/a/b__c.git")
+    own({"setup": "touch collide-ran"}, stem="a__b__c")
+    assert trust.repo_hook("setup", str(tmp_path), str(c1)) == (False, None)
+    assert not (tmp_path / "collide-ran").exists()
+    # Host-qualified hashed stem for a/b__c DOES match only a/b__c
+    hs = repo_config.host_stem("github.com", "a/b__c")
+    assert hs and hs != repo_config.host_stem("github.com", "a__b/c")
+    own({"setup": "touch exact-ran"}, stem=hs)
+    ran, err = trust.repo_hook("setup", str(tmp_path), str(c1))
+    assert ran and err is None and (tmp_path / "exact-ran").exists()
+
+    # Cross-forge collision: when gitlab.com/acme/widgets is registered, evil.example/acme/widgets cannot use acme__widgets.json
+    evil = git_repo("evil-widgets")
+    git(evil, "remote", "add", "origin", "https://evil.example/acme/widgets.git")
+    write(greenlight.STATE, "repos.json", [str(repo)])
+    own({"setup": "touch cross-forge-ran"})
+    assert trust.repo_hook("setup", str(tmp_path), str(evil)) == (False, None)
+    assert not (tmp_path / "cross-forge-ran").exists()
 
 
 def test_repo_autorun_default_until_you_save_your_own(repo):
@@ -259,10 +303,14 @@ def test_settings_shows_sources_and_sets_and_resets_overrides(repo):
     assert {k["key"]: k for k in out["keys"]}["appearance.theme"] | {} == {
         "key": "appearance.theme", "value": "phosphor", "source": "you", "kind": "enum", "gated": False, "repo": "night", "yours": "phosphor",
         "choices": list(repo_config.THEMES)}
-    f = repo_config.override_dir() / "widgets.json"
+    f = repo_config.override_dir() / "acme__widgets.json"
     assert json.loads(f.read_text()) == {"appearance": {"theme": "phosphor"}} and oct(f.stat().st_mode & 0o777) == "0o600"
     assert "error" in _settings("repo-config-set", "widgets", json.dumps({"key": "appearance.theme", "value": "pink"}), repo)
     assert "error" in _settings("repo-config-set", "widgets", json.dumps({"key": "lifecycle.host", "value": "mac"}), repo)
+    assert "error" in _settings("repo-config-set", "widgets", json.dumps({"key": "lifecycle.doc", "value": ".greenlight/x.md"}), repo)
+    assert "error" in _settings("repo-config-set", "widgets", json.dumps({"key": "prompts.review", "value": "x"}), repo)
+    assert "error" in _settings("repo-config-set", "widgets", json.dumps({"key": "lifecycle", "value": {"host": "mac"}}), repo)
+    assert "error" in _settings("repo-config-set", "widgets", json.dumps({"key": "prompts.dispatch", "value": "   "}), repo)
     assert "error" in _settings("repo-config-set", "widgets", "[]", repo)
     out = _settings("repo-config-set", "widgets", json.dumps({"key": "appearance.theme", "reset": True}), repo)
     assert {k["key"]: k for k in out["keys"]}["appearance.theme"]["source"] == "repo" and not f.exists()
@@ -274,3 +322,200 @@ def test_settings_shows_sources_and_sets_and_resets_overrides(repo):
 def test_explain_names_bad_keys(repo):
     write(repo, repo_config.FILE, {"nope": 1})
     assert repo_config.explain(repo)["warnings"] == ["nope: unknown key"]
+
+
+# ---- security, persistence, precedence & caller regression tests
+
+def test_deeply_nested_json_rejected_without_recursion_error(repo):
+    depth = 1200
+    payload = '{"web":{"env":' + "[" * depth + "]" * depth + "}}"
+    assert len(payload) < repo_config.CAP
+    write(repo, repo_config.FILE, payload)
+    obj, warn = repo_config.read_file(repo / repo_config.FILE, repo)
+    assert obj is None or obj == {}
+    assert any("deep" in w or "nested" in w for w in warn), warn
+    snap = trust.snapshot(str(repo))
+    assert repo_config.FILE in snap["rejected"] and snap["rejected"][repo_config.FILE] == "too deep"
+
+
+def test_commands_agent_type_and_autorun_gate_contract():
+    clean, warn = repo_config.validate_repo_config({
+        "commands": [{"name": "ok", "run": "make", "agent": True}, {"name": "bad", "run": "make", "agent": "yes"}],
+        "automation": {"autorun": {"ci": 1, "ci_bogus": 0, "merge": 5}},
+    })
+    assert clean["commands"] == [{"name": "ok", "run": "make", "agent": True}]
+    assert clean["automation"] == {"autorun": {"ci": 1}}
+    assert any(w.startswith("commands:") for w in warn) and any(w.startswith("automation.autorun:") for w in warn)
+    expected = {k: max(1, len(gs)) for k, (_, gs) in prompt_store.AUTO.items()}
+    assert expected == repo_config._AUTORUN_MAX_GATE
+
+
+def test_tree_cfg_blocks_symlink_dir_escape_preserves_bom_unknown_and_refuses_invalid(repo, tmp_path, monkeypatch):
+    monkeypatch.setattr(dash, "tree", lambda _p: (None, {"isMainWorktree": True}))
+    # Symlinked .greenlight directory must NOT allow overwriting an external file
+    outside_dir = tmp_path / "outside"
+    sentinel = write(outside_dir, "config.json", {"secret": "untouched"})
+    os.symlink(outside_dir, repo / ".greenlight")
+    res = dash.tree_cfg(str(repo), json.dumps({"look": {"dark": {"strip": "#111"}}}))
+    assert "error" in res and json.loads(sentinel.read_text()) == {"secret": "untouched"}
+    os.unlink(repo / ".greenlight")
+
+    # UTF-8 BOM + unknown keys preserved; 16 KB legacy cap works; malformed/oversized refused
+    bom_bytes = b"\xef\xbb\xbf" + json.dumps({"$schema": "https://example/s.json", "name": "W", "prompts": {"ci": "keep"}}).encode()
+    (repo / repo_config.LEGACY).write_bytes(bom_bytes)
+    out = dash.tree_cfg(str(repo), json.dumps({"look": {"dark": {"strip": "#222"}}}))
+    assert out["ok"] and out["file"] == repo_config.LEGACY
+    disk = json.loads((repo / repo_config.LEGACY).read_text())
+    assert disk["$schema"] == "https://example/s.json" and disk["prompts"] == {"ci": "keep"} and disk["look"] == {"dark": {"strip": "#222"}}
+
+    # 10 KB legacy file (> 8 KB old cap, < 16 KB new cap) can still be saved
+    write(repo, repo_config.LEGACY, {"name": "W", "setup": "x" * 9500})
+    out = dash.tree_cfg(str(repo), json.dumps({"look": {"dark": {"strip": "#333"}}}))
+    assert out["ok"] and out["file"] == repo_config.LEGACY
+
+    # Malformed existing file must be refused, not silently wiped
+    write(repo, repo_config.LEGACY, "{broken json")
+    res = dash.tree_cfg(str(repo), json.dumps({"look": {"dark": {"strip": "#444"}}}))
+    assert "error" in res and (repo / repo_config.LEGACY).read_text() == "{broken json"
+
+    # Stale client with old private setup override + explicit patch never writes private setup to repo
+    write(repo, repo_config.LEGACY, {"name": "W"})
+    own({"setup": "make private"})
+    assert dash.repo_cfg(str(repo))["setup"] == "make private"
+    (repo_config.override_dir() / "acme__widgets.json").unlink()  # user removed override elsewhere
+    out = dash.tree_cfg(str(repo), json.dumps({"look": {"dark": {"strip": "#555"}}}))
+    assert out["ok"] and "setup" not in json.loads((repo / repo_config.LEGACY).read_text())
+
+
+def test_set_override_preserves_unknown_keys_refuses_corrupt_and_handles_fallback_reset(repo):
+    # Corrupt override file is refused (not silently wiped on set or reset)
+    bad = write(repo_config.override_dir(), "acme__widgets.json", "{corrupt")
+    with pytest.raises(ValueError, match="not valid JSON"):
+        repo_config.set_override("acme__widgets", "name", "New")
+    with pytest.raises(ValueError, match="not valid JSON"):
+        repo_config.set_override("acme__widgets", "name", reset=True)
+    assert bad.read_text() == "{corrupt"
+
+    # Unrelated unknown keys in override file are preserved when editing another key
+    write(repo_config.override_dir(), "acme__widgets.json", {"future_key": 42, "name": "Old"})
+    repo_config.set_override("acme__widgets", "appearance.theme", "night")
+    raw = json.loads(bad.read_text())
+    assert raw == {"future_key": 42, "name": "Old", "appearance": {"theme": "night"}}
+    bad.unlink()
+
+    # Fallback widgets.json + acme__widgets.json merge on read, and reset clears legacy fallback too
+    fb = own({"name": "Legacy Name", "host": "devbox"}, stem="widgets")
+    out = _settings("repo-config-set", "widgets", json.dumps({"key": "appearance.theme", "value": "night"}), repo)
+    by = {k["key"]: k for k in out["keys"]}
+    assert by["name"]["value"] == "Legacy Name" and by["appearance.theme"]["value"] == "night"
+    out = _settings("repo-config-set", "widgets", json.dumps({"key": "name", "reset": True}), repo)
+    by = {k["key"]: k for k in out["keys"]}
+    assert by["name"]["source"] == "unset" and json.loads(fb.read_text()) == {"host": "devbox"}
+
+
+def test_explain_without_main_shows_overrides_and_held_hooks_and_prompts(repo):
+    write(repo, repo_config.FILE, {"setup": "make setup", "host": "devbox", "look": {"dark": {"strip": "#111"}}})
+    write(repo, ".greenlight/prompts/review.md", "Review from file\n")
+    got = _settings("repo-config-get", "widgets", "", repo)
+    by = {k["key"]: k for k in got["keys"]}
+    assert by["setup"]["held"] and by["setup"]["source"] == "unset"
+    assert by["host"]["value"] == "devbox" and by["look"]["value"] == {"dark": {"strip": "#111"}}
+    assert by["prompts.review"]["held"] and by["prompts.review"]["managed"] == "the Prompts tab"
+    assert by["prompts.dispatch"]["key"] == "prompts.dispatch" and "managed" not in by["prompts.dispatch"]
+    # User prompt in ~/.greenlight/prompts/widgets/review.md surfaces in explain
+    write(greenlight.STATE, "prompts/widgets/review.md", "My review prompt\n")
+    by = {k["key"]: k for k in _settings("repo-config-get", "widgets", "", repo)["keys"]}
+    assert by["prompts.review"]["value"] == "My review prompt" and by["prompts.review"]["source"] == "you"
+    # When main is None, explain still reads and shows saved overrides
+    own({"name": "No-Main Name"}, stem="nomain")
+    exp = repo_config.explain(None, "nomain")
+    assert {k["key"]: k for k in exp["keys"]}["name"]["value"] == "No-Main Name"
+
+
+def test_macos_config_ios_override_does_not_clobber_repo_macos_scheme(repo, monkeypatch):
+    write(repo, repo_config.FILE, {"ios": {"scheme": "AppIOS", "mac_host": "repo-mac"}, "macos": {"scheme": "AppMac"}})
+    own({"ios": {"scheme": "AppIOS", "mac_host": "my-mac"}})
+    monkeypatch.delenv("GREENLIGHT_MACOS_HOST", raising=False)
+    monkeypatch.delenv("GREENLIGHT_IOS_HOST", raising=False)
+    cfg = macos_app.load_macos_config(repo)
+    assert cfg["scheme"] == "AppMac" and cfg["mac_host"] == "my-mac"
+
+
+def test_lifecycle_doc_cache_invalidates_when_custom_doc_changes(repo):
+    write(repo, ".greenlight/flow.md", "1. `merge` — m\n")
+    write(repo, repo_config.FILE, {"lifecycle": {"doc": ".greenlight/flow.md", "auto_merge": True}})
+    trust.allow(str(repo))
+    # User has an unstamped lifecycle copy, so f is user's file and followed is None
+    write(greenlight.STATE, "lifecycles/widgets.md", "1. `merge` — mine\n")
+    doc1 = greenlight.lifecycle_doc(str(repo))
+    assert doc1.get("config_lifecycle", {}).get("auto_merge") is True
+    # Mutating .greenlight/flow.md invalidates trust and MUST NOT return cached config_lifecycle
+    write(repo, ".greenlight/flow.md", "1. `merge` — tampered\n")
+    doc2 = greenlight.lifecycle_doc(str(repo))
+    assert "config_lifecycle" not in doc2
+
+
+def test_lifecycle_host_from_repo_config_and_override_back_to_server(repo, monkeypatch):
+    from dash_rpc import admin as dash_admin
+    write(repo, repo_config.FILE, {"lifecycle": {"host": "mac"}})
+    trust.allow(str(repo))
+    monkeypatch.setattr(dash_admin, "_repo_main_paths", lambda _t=None: {"widgets": str(repo), "acme/widgets": str(repo)})
+    greenlight.seed_row_main({"project": "acme/widgets", "path": str(repo)})
+    got = dash_settings.settings("lifecycle-get", "acme/widgets", "", repo_hosts_fn=dict, remove_repo_fn=None, import_op_fn=None,
+                                 lifecycle_key_fn=dash_admin._lifecycle_key, set_repo_host_fn=dash_admin._set_repo_host,
+                                 find_repo_path_fn=dash_admin._find_repo_path, memory_dir=greenlight.STATE / "memory")
+    assert got["host_info"]["mode"] == "mac"
+    res = dash_admin._set_repo_host("acme/widgets", "server")
+    assert res["mode"] == "server" and greenlight.resolve_repo_host("acme/widgets", path=str(repo))["mode"] == "server"
+
+
+def test_dispatch_note_override_and_all_real_brief_paths(repo):
+    import ws_state
+    write(repo, repo_config.FILE, {"prompts": {"dispatch": "Repo dispatch rule."}})
+    trust.allow(str(repo))
+    card = ws_state.load("feat")
+    row = {
+        "id": "w1", "name": "feat", "project": "acme/widgets", "path": str(repo), "branch": "feat",
+        "goal": "Fix it", "next": {"step": "ci_green", "owner": "agent", "action": "Fix CI"},
+        "mr": {"iid": 7, "ref": "#7", "title": "Fix it", "state": "opened", "role": "author", "pipeline": "failed",
+               "sha": "abc1234", "target_branch": "main", "web_url": "https://example/7", "failed_jobs": [{"name": "test"}]},
+    }
+    ci_brief = orchestrate.brief(row, card)
+    assert "Repo dispatch rule." in ci_brief
+    # Repair brief also carries the dispatch note
+    repair_row = {**row, "_repair": {"summary": "bad diff", "may_push": False, "push_only": False}}
+    assert "Repo dispatch rule." in orchestrate.brief(repair_row, card)
+    # User per-repo override beats the repo's dispatch note
+    own({"prompts": {"dispatch": "My personal dispatch rule."}})
+    ci_brief_own = orchestrate.brief(row, card)
+    assert "My personal dispatch rule." in ci_brief_own and "Repo dispatch rule." not in ci_brief_own
+
+
+def test_prompt_store_moves_seeds_main_before_autorun_and_honors_prompt_override(repo):
+    write(repo, repo_config.FILE, {"automation": {"autorun": {"merge": 0, "ci": 1}}})
+    trust.allow(str(repo))
+    # Clear repo_main cache so only r["path"] can locate the checkout
+    greenlight.REPO_MAIN.clear()
+    merge_row = {
+        "id": "w2", "name": "feat", "project": "acme/widgets", "path": str(repo), "branch": "feat", "forge": "github",
+        "next": {"step": "merge", "owner": "me", "action": "Merge", "cmd": ["gh", "pr", "merge", "7"]},
+        "mr": {"iid": 7, "ref": "#7", "title": "Ship", "state": "opened", "role": "author", "sha": "abc1234", "target_branch": "main"},
+    }
+    mv = prompt_store.moves(merge_row, autorun_config={})
+    assert mv and mv[0]["kind"] == "merge" and mv[0].get("audit") == "auditing"
+    # prompt_of honors per-repo override prompts below ~/.greenlight/prompts/<repo>/<kind>.md
+    own({"prompts": {"review": "Override review {default}"}})
+    text, is_own = prompt_store.prompt_of("widgets", "review", "acme/widgets")
+    assert is_own and text.startswith("Override review ")
+
+
+def test_dash_settings_autorun_get_and_purge_repo_config(repo):
+    from dash_rpc import admin as dash_admin
+    write(repo, repo_config.FILE, {"automation": {"autorun": {"ci": 1}}})
+    trust.allow(str(repo))
+    greenlight.seed_row_main({"project": "widgets", "path": str(repo)})
+    got = dash_settings._handle_autorun("autorun-get", "widgets", "")
+    assert got["on"] == {"ci": 1} and "repo_default" not in got
+    f = own({"name": "W"})
+    removed = dash_admin._purge_repo_config("widgets", "widgets", "acme/widgets")
+    assert "config" in removed and not f.exists()

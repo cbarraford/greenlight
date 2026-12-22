@@ -184,8 +184,8 @@ def _set_repo_host(arg: str, mode: str, *, source: DashDataSource | None = None)
         return {"error": f"bad host {mode!r}: expected server, mac, or auto"}
     doc = greenlight.lifecycle_doc(arg)
     opts = dict(doc.get("options") or {})
-    bundled_has_host = "host" in _bundled_lifecycle_opts(arg)
-    if mode == "server" and not bundled_has_host:
+    base_has_host = "host" in _bundled_lifecycle_opts(arg) or "host" in (doc.get("config_lifecycle") or {})
+    if mode == "server" and not base_has_host:
         opts.pop("host", None)
     else:
         opts["host"] = mode
@@ -195,7 +195,7 @@ def _set_repo_host(arg: str, mode: str, *, source: DashDataSource | None = None)
     updated = greenlight.lifecycle_doc(arg)
     return {
         "repo": arg,
-        **greenlight.resolve_repo_host(arg, path=_find_repo_path(arg, source=source), opts=updated["options"]),
+        **greenlight.resolve_repo_host(arg, path=_find_repo_path(arg, source=source)),
         "options": updated["options"],
         "source": updated["source"],
     }
@@ -266,6 +266,14 @@ def _purge_repo_config(arg: str, stem: str, forge_path: str | None, *, source: D
             a.pop(k, None)
         _atomic_write(greenlight.STATE / "autorun.json", json.dumps(a, indent=1))
         removed.append("autorun")
+    from _gl import repo_config  # noqa: PLC0415
+
+    for s in {s for s in (stem, forge_stem) if s}:
+        of = repo_config.override_dir() / f"{s}.json"
+        if of.exists():
+            of.unlink(missing_ok=True)
+            if "config" not in removed:
+                removed.append("config")
     return sorted(removed)
 
 

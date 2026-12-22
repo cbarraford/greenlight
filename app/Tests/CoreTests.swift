@@ -988,6 +988,7 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
         if r.contains("lifecycle-") { return ([#"{"stages":[{"key":"ci","req":"ci","done":"ci"}],"options":{},"rules":"","intro":"","source":"default","builtins":{"ci":"CI"}}"#], 0) }
         if r.contains("autorun-") { return ([#"{"on":{"ci":0},"kinds":[{"kind":"ci","when":"fail","gates":["a"]}]}"#], 0) }
         if r.contains("prompt-") { return ([#"{"kind":"review","text":"Mine","default":"Def","own":true,"vars":["mr"]}"#], 0) }
+        if r.contains("repo-config-") { return ([#"{"keys":[{"key":"name","value":"Widgets","source":"repo","kind":"text","repo":"Widgets"},{"key":"appearance.theme","value":"night","source":"repo","kind":"enum","choices":["forest","night","phosphor"],"repo":"night"}],"warnings":[],"files":[".greenlight/config.json"]}"#], 0) }
         return ([], 0)
     }
     let rs = RulesStore()
@@ -1005,6 +1006,71 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     let removedOk = removedNote == "" && !rs.repos.contains("widgets") && rs.repoPaths["widgets"] == nil
         && rs.repoCheckouts["widgets"] == nil && rs.repo.isEmpty
         && (removedStdin.last?.contains("/srv/widgets") ?? false) && (removedStdin.last?.contains("acme/widgets") ?? false)
+
+    // 11b. RepoConfigKey decoding/text (CFBoolean vs NSNumber int), RulesStore.gotConfig/setConfig, sequence guard, draft preservation & error/mirror status
+    let numKey = RepoConfigKey(["key": "k", "value": NSNumber(value: 1), "source": "repo", "kind": "text"])
+    let boolKey = RepoConfigKey(["key": "b", "value": NSNumber(value: true), "source": "repo", "kind": "bool"])
+    let nullKey = RepoConfigKey(["key": "n", "value": NSNull(), "source": "unset", "kind": "text"])
+    check("repo-config: RepoConfigKey.text distinguishes CFBoolean from NSNumber int and formats null",
+          numKey.value == "1" && boolKey.value == "true" && nullKey.value == "")
+
+    var pendingCfgDone: ((RPCResult) -> Void)?
+    final class CfgExec: RemoteExecutor {
+        let onRun: (String, String, String, @escaping (RPCResult) -> Void) -> Void
+        init(_ onRun: @escaping (String, String, String, @escaping (RPCResult) -> Void) -> Void) { self.onRun = onRun }
+        @discardableResult
+        func run(_ remote: String, on h: String, stdin: String, mux: Bool, onFinish: @escaping (RPCResult) -> Void) -> Process {
+            onRun(remote, h, stdin, onFinish); return Process()
+        }
+        @discardableResult
+        func stream(_ remote: String, on h: String, stdin: String, mux: Bool, keepStdin: Bool,
+                    onReplace: ((Process) -> Void)?, onLine: @escaping (String) -> Void,
+                    onFinish: @escaping (RPCResult) -> Void) -> Process {
+            onFinish(RPCResult(stdout: "", exitCode: 0)); return Process()
+        }
+    }
+    let cfgExec = CfgExec { cmd, h, stdin, done in
+        if cmd.contains("repo-config-get") {
+            pendingCfgDone = done
+            return
+        }
+        if cmd.contains("repo-config-set") {
+            if h == "local" {
+                done(RPCResult(stdout: #"{"error":"disk full"}"#, exitCode: 0))
+                return
+            }
+            if stdin.contains("\"pink\"") {
+                done(RPCResult(stdout: #"{"error":"appearance.theme: expected one of forest, night, phosphor"}"#, exitCode: 0))
+                return
+            }
+            done(RPCResult(stdout: #"{"keys":[{"key":"name","value":"Mine","source":"you","kind":"text","repo":"Widgets","yours":"Mine"},{"key":"host","value":"devbox","source":"you","kind":"text","yours":"devbox"}],"warnings":[],"files":[".greenlight/config.json"]}"#, exitCode: 0))
+            return
+        }
+        done(RPCResult(stdout: "{}", exitCode: 0))
+    }
+    let rsCfg = RulesStore(executor: cfgExec)
+    rsCfg.targetHost = "devbox.example"
+    rsCfg.mirrorLocal = false
+    rsCfg.pick("widgets")
+    let staleGet = pendingCfgDone
+    rsCfg.cfgDraft["name"] = "Typed While Saving"
+    rsCfg.setConfig("name", "Mine", raw: true)
+    let keptNewerDraft = rsCfg.cfgDraft["name"] == "Typed While Saving" && rsCfg.cfgKeys.first(where: { $0.key == "name" })?.value == "Mine"
+    // Stale repo-config-get landing after setConfig must NOT clobber newer cfgKeys
+    staleGet?(RPCResult(stdout: #"{"keys":[{"key":"name","value":"Stale","source":"repo","kind":"text"}],"warnings":[],"files":[]}"#, exitCode: 0))
+    let seqGuarded = rsCfg.cfgKeys.first(where: { $0.key == "name" })?.value == "Mine"
+    rsCfg.setConfig("appearance.theme", "pink", raw: true)
+    let errShown = rsCfg.status.contains("expected one of")
+    rsCfg.setConfig("host", nil)
+    let dropMsg = rsCfg.status == "Dropped your host override."
+    rsCfg.setConfig("name", nil)
+    let resetMsg = rsCfg.status == "Reset name to the repo's."
+    // Remote host local mirror failure surfaces in status
+    rsCfg.mirrorLocal = true
+    rsCfg.setConfig("name", "Mine", raw: true)
+    let mirrorWarn = rsCfg.status.contains("Local mirror failed: disk full")
+    check("repo-config: RulesStore setConfig guards order, preserves newer drafts, surfaces errors & mirror failures",
+          keptNewerDraft && seqGuarded && errShown && dropMsg && resetMsg && mirrorWarn)
     _ = (mainC.localShown, mainC.hostPending, mainC.shortcut, mainC.pasteFiles())
     mainC.dockIcon = "Default"
     // Legacy gemini-4-neon migration on session 0 (uses isolated unittest UserDefaults)

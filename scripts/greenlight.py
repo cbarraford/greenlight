@@ -760,7 +760,7 @@ def lifecycle_opts(project):
     per-repo override's lifecycle section."""
     doc = lifecycle_doc(project)
     repo_lc = doc.get("config_lifecycle") or {}
-    own = _repo_config.read_override(project).get("lifecycle") or {}
+    own = _repo_config.override_for(repo_main(project), project).get("lifecycle") or {}
     if not repo_lc and not own:
         return doc["options"]
     return _repo_config.lifecycle_options(doc["options"], repo_lc, own, _repo_config.global_set(CONFIG, DEFAULTS))

@@ -25,7 +25,7 @@ struct RepoConfigKey: Identifiable, Equatable {
         switch v {
         case nil, is NSNull: return ""
         case let s as String: return s
-        case let b as Bool: return b ? "true" : "false"
+        case let n as NSNumber where CFGetTypeID(n) == CFBooleanGetTypeID(): return n.boolValue ? "true" : "false"
         default:
             guard let v, let d = try? JSONSerialization.data(withJSONObject: v, options: [.fragmentsAllowed, .sortedKeys, .withoutEscapingSlashes]),
                   let s = String(data: d, encoding: .utf8) else { return "" }
@@ -46,6 +46,8 @@ struct RepoHostSync {
 final class RulesStore: ObservableObject {
     var hostSync: RepoHostSync
     var executor: RemoteExecutor
+    var targetHost: String = host
+    var mirrorLocal: Bool = !isLocalHost(host) && !uitest && !selftest
     init(hostSync: RepoHostSync = RepoHostSync(), executor: RemoteExecutor = defaultExecutor) {
         self.hostSync = hostSync
         self.executor = executor
@@ -116,10 +118,16 @@ final class RulesStore: ObservableObject {
     var loaded = false
     private var pending = 0
     private var hostSeqByRepo = [String: Int]()
+    private var cfgSeqByRepo = [String: Int]()
 
     private func nextHostSeq(for r: String) -> Int {
         let s = (hostSeqByRepo[r] ?? 0) + 1
         hostSeqByRepo[r] = s
+        return s
+    }
+    private func nextCfgSeq(for r: String) -> Int {
+        let s = (cfgSeqByRepo[r] ?? 0) + 1
+        cfgSeqByRepo[r] = s
         return s
     }
 
@@ -162,10 +170,11 @@ final class RulesStore: ObservableObject {
 
     func call(_ op: String, _ arg: String, _ stdin: String = "", onError: (() -> Void)? = nil, _ done: @escaping ([String: Any]) -> Void) {
         pending += 1; busy = true
-        executor.run(DashCommand.task(op, arg), on: host, stdin: stdin) { [weak self] result in
+        let h = targetHost
+        executor.run(DashCommand.task(op, arg), on: h, stdin: stdin) { [weak self] result in
             guard let self else { return }
             self.pending = max(0, self.pending - 1); self.busy = self.pending > 0
-            let j = result.jsonObject() ?? ["error": noAnswer(host: host, result: result)]
+            let j = result.jsonObject() ?? ["error": noAnswer(host: h, result: result)]
             if let e = j["error"] as? String { self.status = e; onError?() } else { done(j) }
         }
     }
@@ -292,7 +301,11 @@ final class RulesStore: ObservableObject {
         getPrompt()
         call("autorun-get", r) { [weak self] j in if self?.repo == r { self?.gotAuto(j) } }
         cfgKeys = []; cfgWarnings = []; cfgFiles = []; cfgDraft = [:]
-        call("repo-config-get", r) { [weak self] j in if self?.repo == r { self?.gotConfig(j) } }
+        let cfgSeq = nextCfgSeq(for: r)
+        call("repo-config-get", r) { [weak self] j in
+            guard let self, self.repo == r, self.cfgSeqByRepo[r] == cfgSeq else { return }
+            self.gotConfig(j)
+        }
     }
     func gotConfig(_ j: [String: Any]) {
         cfgKeys = ((j["keys"] as? [[String: Any]]) ?? []).map(RepoConfigKey.init).filter { !$0.key.isEmpty }
@@ -303,17 +316,30 @@ final class RulesStore: ObservableObject {
     /// when greenlight runs on a server, as the lifecycle is, so agents on either host see the same override.
     func setConfig(_ key: String, _ text: String?, raw: Bool = false) {
         guard !repo.isEmpty else { return }
-        let r = repo
+        let r = repo, seq = nextCfgSeq(for: r)
+        let hadRepo = cfgKeys.first(where: { $0.key == key })?.repo != nil
         var body: [String: Any] = ["key": key]
         if let text {
             let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
             body["value"] = raw ? text : t.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0, options: [.fragmentsAllowed]) } ?? t
         } else { body["reset"] = true }
         guard let d = try? JSONSerialization.data(withJSONObject: body, options: [.sortedKeys]), let s = String(data: d, encoding: .utf8) else { return }
+        status = ""
         call("repo-config-set", r, s) { [weak self] j in
             guard let self else { return }
-            if !isLocalHost(host) && !uitest && !selftest { self.executor.run(DashCommand.task("repo-config-set", r), on: "local", stdin: s) }
-            if self.repo == r { self.cfgDraft[key] = nil; self.gotConfig(j); self.status = text == nil ? "Reset \(key) to the repo's." : "Saved your \(key)." }
+            let okMsg = text == nil ? (hadRepo ? "Reset \(key) to the repo's." : "Dropped your \(key) override.") : "Saved your \(key)."
+            if self.repo == r && self.cfgSeqByRepo[r] == seq {
+                if text == nil || self.cfgDraft[key] == text { self.cfgDraft[key] = nil }
+                self.gotConfig(j)
+                self.status = okMsg
+            }
+            if self.mirrorLocal {
+                self.executor.run(DashCommand.task("repo-config-set", r), on: "local", stdin: s) { [weak self] res in
+                    guard let self, self.repo == r, self.cfgSeqByRepo[r] == seq else { return }
+                    let err = !res.succeeded ? (res.stderrTail.isEmpty ? "exit \(res.exitCode)" : res.stderrTail) : (res.jsonObject()?["error"] as? String)
+                    if let err, !err.isEmpty { self.status = "\(okMsg) Local mirror failed: \(err)" }
+                }
+            }
         }
     }
     func applyHostInfo(_ raw: [String: Any]?, for r: String, clearOnChange: Bool) {

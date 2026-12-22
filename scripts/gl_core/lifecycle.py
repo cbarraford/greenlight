@@ -211,6 +211,18 @@ def is_repo_untrusted(main: Any, untrusted: dict[str, Any]) -> bool:
         return False
 
 
+def _custom_doc_path(main: Any) -> Path | None:
+    """Resolve a repo config's custom lifecycle.doc under .greenlight/, else None."""
+    if not main:
+        return None
+    cfg = _read_repo_cfg(Path(main))
+    lc = cfg.get("lifecycle") if isinstance(cfg, dict) else None
+    doc = lc.get("doc") if isinstance(lc, dict) else None
+    if not isinstance(doc, str) or not doc.startswith(".greenlight/") or not doc.endswith(".md") or ".." in doc.split("/"):
+        return None
+    return Path(main) / doc
+
+
 def lifecycle_cache_key(project: Any, *, gl: Any) -> tuple[Any, ...] | None:
     own = gl._own_lifecycle(project)
     names = lifecycle_names(project)
@@ -221,12 +233,14 @@ def lifecycle_cache_key(project: Any, *, gl: Any) -> tuple[Any, ...] | None:
     if is_repo_untrusted(main, gl.UNTRUSTED):
         return None
     repo_lc = Path(main) / trust_mod.LIFECYCLE if main else None
+    custom_lc = _custom_doc_path(main)
     repo_cfg = Path(main) / REPO_CFG_FILES[0] if main else None
     repo_new = Path(main) / REPO_CFG_FILES[1] if main else None  # its lifecycle.doc and lifecycle section
     return (
         str(gl.STATE), str(gl.ROOT), str(project or ""),
         gl._file_stat_key(own), gl._file_stat_key(bundled), gl._file_stat_key(default_lc),
-        str(main or ""), gl._file_stat_key(repo_lc), gl._file_stat_key(repo_cfg), gl._file_stat_key(repo_new),
+        str(main or ""), gl._file_stat_key(repo_lc), gl._file_stat_key(custom_lc),
+        gl._file_stat_key(repo_cfg), gl._file_stat_key(repo_new),
         gl._base_id(project, "repo") if main else None,
         gl._prompts_stat_key(main), gl._file_stat_key(trust_mod.STORE),
         id(trust_mod.trusted),

@@ -729,13 +729,14 @@ extension SettingsView {
         let files = rs.cfgFiles.isEmpty ? "No .greenlight/config.json in \(rs.repo) yet: every value is Greenlight's or yours." : "From \(rs.cfgFiles.reversed().joined(separator: " over ")) in the main checkout."
         banner("file-text", "\(files) Your settings win: an override is yours only, in \(greenlightHome)/repos/ on \(hostLabel). Prompts, lifecycle and Auto-run from the repo apply once you approve its playbook.")
         if !rs.cfgWarnings.isEmpty { banner("alert", "Not used: " + rs.cfgWarnings.prefix(6).joined(separator: "; ") + (rs.cfgWarnings.count > 6 ? "; …" : "")) }
+        if !rs.status.isEmpty { note(rs.status) }
         box {
             ForEach(rs.cfgKeys) { k in cfgRow(k) }
             if rs.cfgKeys.isEmpty { note(rs.busy ? "Loading…" : "Nothing from \(hostLabel).").padding(DS.Space.s16) }
         }
     }
 
-    static let cfgSources = ["built-in": "Greenlight's default", "repo": "from the repo", "repo (not approved)": "the repo's, not approved yet",
+    static let cfgSources = ["built-in": "Greenlight's default", "repo": "from the repo",
                              "global": "yours, all repos", "lifecycle": "the lifecycle", "you (lifecycle)": "your lifecycle", "you": "yours", "unset": "not set"]
 
     func cfgHint(_ k: RepoConfigKey) -> String {
@@ -762,16 +763,16 @@ extension SettingsView {
     @ViewBuilder func cfgControl(_ k: RepoConfigKey) -> some View {
         switch k.kind {
         case "bool":
-            Toggle(k.key, isOn: Binding(get: { k.value == "true" }, set: { rs.setConfig(k.key, $0 ? "true" : "false") })).labelsHidden().toggleStyle(.switch)
+            Toggle(k.key, isOn: Binding(get: { k.value == "true" }, set: { rs.setConfig(k.key, $0 ? "true" : "false") })).labelsHidden().toggleStyle(.switch).disabled(rs.busy)
         case "enum":
-            Picker(k.key, selection: Binding(get: { k.value }, set: { rs.setConfig(k.key, $0) })) {
+            Picker(k.key, selection: Binding(get: { k.value }, set: { rs.setConfig(k.key, $0, raw: true) })) {
                 ForEach(k.choices, id: \.self) { Text($0).tag($0) }
-            }.labelsHidden().fixedSize()
+            }.labelsHidden().fixedSize().disabled(rs.busy)
         default:
             let draft = Binding(get: { rs.cfgDraft[k.key] ?? k.value }, set: { rs.cfgDraft[k.key] = $0 })
             TextField(k.kind == "json" ? "JSON" : "not set", text: draft).textFieldStyle(DSField())
                 .font(sys(size: DS.TypeRole.label.size, design: .monospaced)).frame(width: 260)
-                .onSubmit { rs.setConfig(k.key, draft.wrappedValue, raw: k.kind == "text") }
+                .onSubmit { if !rs.busy { rs.setConfig(k.key, draft.wrappedValue, raw: k.kind == "text") } }
                 .accessibilityLabel(k.key)
             if let d = rs.cfgDraft[k.key], d != k.value {
                 Button("Save") { rs.setConfig(k.key, d, raw: k.kind == "text") }.disabled(rs.busy)

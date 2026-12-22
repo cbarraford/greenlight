@@ -71,7 +71,6 @@ def _handle_autorun(op: str, arg: str, stdin: str) -> dict[str, Any]:
         a = prompt_store.autorun()
     return {
         "on": prompt_store.autorun_for(a, arg),
-        **({} if arg in a else {"repo_default": True}),
         "kinds": [{"kind": k, "when": w, "gates": [g for g, _ in gs]} for k, (w, gs) in prompt_store.AUTO.items()],
     }
 
@@ -120,7 +119,7 @@ def _handle_lifecycle(op: str, arg: str, stdin: str, *, lifecycle_key_fn, find_r
     return {
         **doc,
         "builtins": greenlight.BUILTIN,
-        "host_info": greenlight.resolve_repo_host(arg, path=find_repo_path_fn(arg), opts=doc["options"]),
+        "host_info": greenlight.resolve_repo_host(arg, path=find_repo_path_fn(arg)),
     }
 
 
@@ -134,9 +133,12 @@ def _handle_repo_config(op: str, arg: str, stdin: str, *, lifecycle_key_fn, find
     import trust  # noqa: PLC0415
     from _gl import repo_config  # noqa: PLC0415
 
-    stem = lifecycle_key_fn(arg)
-    if not stem:
+    if not lifecycle_key_fn(arg):
         return {"error": "bad repo"}
+    main = find_repo_path_fn(arg)
+    proj = repo_config.canonical_project(main, arg)
+    stems = repo_config.stems(proj)
+    stem = stems[0] if stems else lifecycle_key_fn(arg)
     warn: list[str] = []
     if op == "repo-config-set":
         try:
@@ -146,19 +148,36 @@ def _handle_repo_config(op: str, arg: str, stdin: str, *, lifecycle_key_fn, find
         if not isinstance(req, dict) or not isinstance(req.get("key"), str) or not _CFG_KEY_RE.fullmatch(req["key"]):
             return {"error": "send {\"key\": \"section.name\", \"value\": …} or {\"key\": …, \"reset\": true}"}
         try:
-            _, warn = repo_config.set_override(stem, req["key"], req.get("value"), reset=req.get("reset") is True)
+            _, warn = repo_config.set_override(
+                stem, req["key"], req.get("value"), reset=req.get("reset") is True,
+                fallback_stems=tuple(stems[1:]),
+            )
         except ValueError as e:
             return {"error": str(e)[:300]}
     elif op != "repo-config-get":
         return {"error": f"no op {op}"}
-    main = find_repo_path_fn(arg)
-    _, ok = trust.trusted(main) if main else (None, False)
+    snap, ok = trust.trusted(main) if main else (None, False)
     try:
-        doc = greenlight.lifecycle_doc(arg)
+        doc = greenlight.lifecycle_doc(proj or arg)
     except (OSError, ValueError):
         doc = {"options": {}, "source": ""}
-    out = repo_config.explain(main, arg, trusted=ok, opts=doc.get("options") or {}, opts_yours=doc.get("source") == "yours",
-                              prompt_kinds=(*prompt_store.KINDS, "dispatch"), autorun=prompt_store.autorun().get(arg))
+    short = (proj or arg).rsplit("/", 1)[-1]
+    own_prompts = {
+        k: pf.read_text().strip()
+        for k in prompt_store.KINDS
+        if (pf := prompt_store.own_prompt(short, k)).is_file() and pf.read_text().strip()
+    }
+    prefix = f"{trust.PROMPTS}/"
+    repo_prompt_files = {
+        rel[len(prefix):-3]: text.strip()
+        for rel, text in ((snap or {}).get("files") or {}).items()
+        if rel.startswith(prefix) and rel.endswith(".md") and text.strip()
+    }
+    out = repo_config.explain(
+        main, proj, trusted=ok, opts=doc.get("options") or {}, opts_yours=doc.get("source") == "yours",
+        prompt_kinds=(*prompt_store.KINDS, "dispatch"), autorun=prompt_store.autorun().get(arg),
+        own_prompts=own_prompts, repo_prompt_files=repo_prompt_files,
+    )
     return {"repo": arg, "path": main or "", **out, **({"set_warnings": warn} if warn else {})}
 
 

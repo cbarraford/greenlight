@@ -4964,8 +4964,12 @@ function lookDialog(text = ""){
   }, () => { preview = null; paint() }, {cls: "big cc", sub: "Sidebar, tabs and menus. Terminals keep their own colors.", head: [seg], left: [undo], right, done: true});
   box.focus();
 }
-// Save to repo: this look (the repo's, yours over it) into the main checkout's .greenlight.json, with the project's name; you commit it
-function saveToRepo(a){ post({cmd: "tree", op: "cfg", path: a.home.path, text: JSON.stringify({...a.home.cfg, name: a.name, look: {dark: worn(), light: {...skinOk(half(a.home.cfg?.look, "light")), ...skinLight}}}, null, 2)}) }
+// Save to repo: send only this look (and project name when not already matching cfg.name) so stale private overrides or unrelated keys are never written to the repo
+function saveToRepo(a){
+  const patch = {look: {dark: worn(), light: {...skinOk(half(a.home.cfg?.look, "light")), ...skinLight}}};
+  if (!a.home.cfg?.name || a.name !== a.home.cfg.name) patch.name = a.name;
+  post({cmd: "tree", op: "cfg", path: a.home.path, text: JSON.stringify(patch, null, 2)});
+}
 function restyle(text){
   const css = getComputedStyle(document.documentElement), now = Object.entries(SKIN).map(([k, d]) => `${k} (${d}): ${css.getPropertyValue("--" + k).trim()}`).join("\n");
   const design = /^\/design\b/i.test(text), ask = text.replace(/^\/design\b\s*/i, "") || "surprise me";

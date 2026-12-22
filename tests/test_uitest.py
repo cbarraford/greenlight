@@ -962,6 +962,17 @@ def verify_repo_subviews(ui: uitest.UITestSession, left: float, shot_dir: Path |
             shot = shot_dir / f"settings-repo-prompts-{SETTINGS_MIN_W}.png"
             assert ui.screenshot(shot, window="settings")["width"] == SETTINGS_MIN_W, shot.name
             assert_png(shot)
+        # Config tab (.greenlight/config.json effective values & overrides)
+        assert ui.action("openSettings", path="widgets/config")["ok"]
+        deadline = time.time() + 10
+        while (r := ui.action("settingsFit"))["fields"] < 3 and time.time() < deadline:
+            time.sleep(0.3)
+        assert r["fields"] >= 3, (f"repo config tab did not load ({how})", r)
+        settings_fit(ui, left, f"Repositories › widgets config ({how})")
+        if shot_dir:
+            shot = shot_dir / f"settings-repo-config-{SETTINGS_MIN_W}.png"
+            assert ui.screenshot(shot, window="settings")["width"] == SETTINGS_MIN_W, shot.name
+            assert_png(shot)
         # Add repository form (Project picker + New project… button)
         assert ui.action("openSettings", path="+")["ok"]
         time.sleep(0.3)
