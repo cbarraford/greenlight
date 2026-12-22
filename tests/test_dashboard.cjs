@@ -8526,6 +8526,116 @@ test("done/quiet working hexes render cleanly across desktop and narrow layouts 
   assert.equal(await page.locator("#main .lrow[data-name='done-idle']").count(), 1, "narrow: Show reveals idle done row");
 });
 
+// CI running with no agent on it is teal (DESIGN.md §2.4, §10.9), on the hexes, the rails, the list, the hover card and the page.
+const ciPuck = (name, extra = {}, agent = {}) => { const p = puck(name, "Goal of " + name, "idle");
+  return {...p, owner: "ci", why: "CI running", action: "pipeline running", step: "ci_green", steps: ["mr_open", "reviewed", "ci_green", "merge"], step_index: 2, sig: name,
+    mr: {iid: 90, ref: "#" + name.length + name.charCodeAt(name.length - 1), title: "Title " + name, state: "opened", pipeline: "running", approvals_required: 0}, ...extra, agent: {...p.agent, type: "", ...agent}} };
+const hexClasses = page => page.$$eval("#main .cell[data-name]", es => Object.fromEntries(es.map(e => [e.dataset.name, [...e.querySelector(".hx").classList].find(c => c.startsWith("st-")).slice(3)])));
+
+test("CI hex: teal only while a pipeline runs with no agent on the workspace", async page => {
+  const cases = {
+    "ci-running": [ciPuck("ci-running"), "ci"],
+    "ci-pending": [ciPuck("ci-pending", {step: "merge", step_index: 3, mr: {iid: 1, ref: "#1", state: "opened", pipeline: "pending"}}), "ci"],
+    "ci-queued-review": [ciPuck("ci-queued-review", {state: "queued", owner: "agent", step: "reviewed", step_index: 1}), "ci"],
+    "agent-on-it": [ciPuck("agent-on-it", {}, {state: "working", type: "claude"}), "working"],
+    "other-agent-on-it": [ciPuck("other-agent-on-it", {}, {state: "done", type: "claude", any_active: true}), "working"],
+    "outside-agent": [ciPuck("outside-agent", {owner: "working"}), "working"],
+    "failed-queued": [ciPuck("failed-queued", {state: "queued", owner: "agent", mr: {iid: 2, ref: "#2", state: "opened", pipeline: "failed"}}), "queued"],
+    "failed-crashed": [ciPuck("failed-crashed", {state: "crashed", mr: {iid: 3, ref: "#3", state: "opened", pipeline: "failed"}}), "crashed"],
+    "passed-checking": [ciPuck("passed-checking", {step: "no_conflicts", mr: {iid: 4, ref: "#4", state: "opened", pipeline: "success"}}), "working"],
+    "asks-you": [ciPuck("asks-you", {state: "needs", owner: "me"}, {state: "waiting", type: "claude", last: "Which?"}), "needs"],
+    "your-move": [ciPuck("your-move", {state: "raised", owner: "me", step: "merge"}), "raised"],
+  };
+  await page.evaluate(s => mc.update(s), {...SNAP, ts: 2, pucks: Object.values(cases).map(c => c[0])});
+  assert.deepEqual(await hexClasses(page), Object.fromEntries(Object.entries(cases).map(([n, c]) => [n, c[1]])));
+  const face = n => page.$eval(`#main .cell[data-name="${n}"]`, e => ({icon: e.querySelector(".hin svg").dataset.icon, sub: e.querySelector(".hin span").textContent, spin: getComputedStyle(e.querySelector(".hin svg")).animationName,
+    size: e.querySelector(".hx").offsetWidth, badge: !!e.querySelector(".abadge"), label: e.getAttribute("aria-label")}));
+  const ci = await face("ci-running"), work = await face("agent-on-it");
+  assert.deepEqual([ci.icon, ci.sub, ci.spin, ci.badge], ["waiting", "CI", "none", false], "a still hourglass and the word CI");
+  assert.deepEqual([work.icon, work.sub, work.spin, work.badge], ["working", "CI", "spin", true], "an agent at work keeps the blue ring");
+  assert.equal(ci.size, work.size, "the same size");
+  assert.equal(ci.label, "ci-running, CI: pipeline running");
+  assert.equal((await face("ci-queued-review")).sub, "CI", "labelled CI whichever step is next");
+  assert.match(await page.textContent("#main .whead"), /Working4.*CI3/, "the board counts it apart");
+});
+
+test("CI hex: it follows the agent and the pipeline, a stack of them is teal too, and the page's fresher pipeline wins", async page => {
+  const show = pucks => page.evaluate(s => mc.update(s), {...SNAP, ts: Math.random(), pucks});
+  await show([ciPuck("x", {}, {state: "working", type: "claude"})]);
+  assert.deepEqual(await hexClasses(page), {x: "working"});
+  await show([ciPuck("x")]);
+  assert.deepEqual(await hexClasses(page), {x: "ci"}, "the agent stopped, CI goes on");
+  await show([ciPuck("x", {state: "queued", owner: "agent", mr: {iid: 90, ref: "#90", state: "opened", pipeline: "failed", pipeline_url: "https://ci.example/1", sha: "a"}})]);
+  assert.deepEqual(await hexClasses(page), {x: "queued"}, "failed CI looks as it did");
+  assert.equal(await page.textContent("#main .cell .hin span"), "Fix CI");
+  await page.evaluate(() => { const p = puckOf("x"); rememberCI(p, ciTarget(p), {mr_live: {pipeline: "running", pipeline_url: "https://ci.example/2", jobs: []}}); render() });
+  assert.deepEqual(await hexClasses(page), {x: "ci"}, "its page saw the retry run");
+  await show(["a", "b", "c"].map(n => ciPuck(n)));
+  assert.equal(await page.locator("#main .fan .hub .hx.st-ci").count(), 1, "three fold into one teal stack");
+  assert.equal(await page.textContent("#main .fan .hub .hin span"), "CI");
+  assert.equal(await page.locator("#main .fan .fp .hx.st-ci").count(), 3);
+});
+
+test("CI in the list: its own group, chip and tag, teal signals; the menu bar's Working count still opens both", async page => {
+  await page.evaluate(s => { mc.update(s); ui.view = "list"; render() }, {...SNAP, ts: 2, pucks: [ciPuck("run"), ciPuck("agent", {}, {state: "working", type: "claude"})]});
+  const teal = await page.evaluate(() => { const e = document.body.appendChild(document.createElement("i")); e.style.color = "var(--ds-status-ci-solid)"; const a = getComputedStyle(e).color; e.style.color = "var(--ds-status-ci-fg)"; const b = getComputedStyle(e).color; e.remove(); return [a, b] });
+  assert.deepEqual(await page.$$eval("#main .lsec", es => es.map(e => e.textContent)), ["Working1", "CI1"]);
+  const row = n => page.$eval(`.lrow[data-name="${n}"]`, e => ({hex: getComputedStyle(e.querySelector(".lhex polygon")).stroke, aria: e.querySelector(".lhex").getAttribute("aria-label"), tag: e.querySelector(".ltag").textContent,
+    sig: getComputedStyle(e.querySelector(".sig")).color, icon: e.querySelector(".sig svg").dataset.icon}));
+  assert.deepEqual(await row("run"), {hex: teal[0], aria: "CI", tag: "CI", sig: teal[1], icon: "waiting"});
+  const a = await row("agent");
+  assert.ok(a.hex !== teal[0] && a.sig !== teal[1] && a.icon === "working" && a.aria === "Working", JSON.stringify(a));
+  const rows = () => page.$$eval("#main .lrow[data-name]", es => es.map(e => e.dataset.name).sort());
+  await page.click(".lchip:has-text('CI')");
+  assert.deepEqual(await rows(), ["run"]);
+  await page.click(".lchip:has-text('CI')");
+  await page.click(".lchip:has-text('Working')");
+  assert.deepEqual(await rows(), ["agent"]);
+  await page.evaluate(() => mc.glance("working"));
+  assert.deepEqual(await rows(), ["agent", "run"], "the glance counts a CI run as working, so its click shows as many");
+  await page.click(".lchip[aria-pressed=true]");
+  await page.fill("#q", "ci");
+  assert.ok((await rows()).includes("run"), "searching ci finds it");
+  await page.fill("#q", "working");
+  assert.deepEqual(await rows(), ["agent"], "the state's name lists that state");
+});
+
+test("CI on the rails, the hover card and the workspace page", async page => {
+  await page.evaluate(s => { mc.update(s); mc.dock("docked") }, {...SNAP, ts: 2, pucks: [ciPuck("docked", {}, {state: "working", type: "claude"}), ciPuck("parked", {hidden: true, auto_parked: true}), ciPuck("open")]});
+  assert.equal(await page.locator("#dock .dockhx.st-working").count(), 1);
+  assert.equal(await page.locator("#dock .cimark").count(), 0, "the hourglass is CI's only");
+  assert.equal(await page.locator("#park .dockhx.st-ci .cimark svg[data-icon=waiting]").count(), 1, "no room for the label: the hourglass says it");
+  assert.equal(await page.getAttribute("#park .dslot.full", "aria-label"), "parked, parked automatically, CI");
+  const [num, mark, body] = await page.evaluate(() => { const r = q => document.querySelector("#park " + q).getBoundingClientRect(), t = document.createRange(); t.selectNodeContents(document.querySelector("#park .dlab"));
+    return [t.getBoundingClientRect(), r(".cimark svg"), r(".dockhx .body")].map(b => [b.top, b.bottom]) });
+  assert.ok(mark[0] >= num[1] - 1 && mark[1] <= body[1], `the hourglass sits under the number, inside the hex: ${JSON.stringify([num, mark, body])}`);
+  await page.evaluate(s => mc.update(s), {...SNAP, ts: 3, pucks: [ciPuck("docked"), ciPuck("open")]});
+  assert.equal(await page.locator("#dock .dockhx.st-ci .cimark").count(), 1, "the docked hex follows its workspace");
+  await page.evaluate(() => document.body.append(hoverCard(puckOf("open"))));
+  assert.equal(await page.textContent("#hcard .pill.teal"), "CI");
+  await page.evaluate(() => { document.getElementById("hcard").remove(); openPage("open") });
+  assert.equal(await page.textContent(".hero .pill.teal"), "CI");
+  assert.equal(await page.locator(".hero .hx.st-ci").count(), 1);
+  assert.equal(await page.locator(".rail li[aria-current] svg[data-icon=waiting]").count(), 1, "the lifecycle rail's CI step holds the hourglass");
+  assert.equal(await page.locator(".wp svg[data-icon=working]").count(), 0, "nothing on its page spins");
+});
+
+test("CI hex: its words read at 4.5:1 and its outline and track aren't the working blue, in every theme and appearance", async page => {
+  await page.evaluate(s => mc.update(s), {...SNAP, ts: 2, pucks: [ciPuck("run"), ciPuck("agent", {}, {state: "working", type: "claude"})]});
+  for (const theme of ["", "night", "phosphor"]) for (const look of ["light", "dark"]) {
+    const [ci, work] = await page.evaluate(([theme, look]) => {
+      const d = document.documentElement.dataset; if (theme) d.theme = theme; else delete d.theme; d.appearance = look;
+      const rgb = v => v.match(/[\d.]+/g).slice(0, 3).map(Number), lum = v => { const [r, g, b] = rgb(v).map(x => (x /= 255) <= .04045 ? x / 12.92 : ((x + .055) / 1.055) ** 2.4); return .2126 * r + .7152 * g + .0722 * b };
+      const ratio = (a, b) => { const [x, y] = [lum(a), lum(b)].sort((p, q) => q - p); return (x + .05) / (y + .05) };
+      return ["run", "agent"].map(n => { const e = document.querySelector(`#main .cell[data-name="${n}"]`), cs = q => getComputedStyle(e.querySelector(q)), fill = cs(".body").fill;
+        return {fill, line: cs(".body").stroke, prog: cs(".prog").stroke, worst: Math.min(...[".hname", ".hin span", ".hin b:not(.hname)", ".hin svg"].map(q => ratio(cs(q).color, fill))), prog_on: ratio(cs(".prog").stroke, fill)} });
+    }, [theme, look]);
+    const at = `${theme || "forest"} ${look}`;
+    assert.ok(ci.worst >= 4.5 && ci.prog_on >= 3, `${at}: ${JSON.stringify(ci)}`);
+    for (const k of ["fill", "line", "prog"]) assert.notEqual(ci[k], work[k], `${at} ${k}`);
+  }
+});
+
 (async () => {
   const browser = await launchBrowser();
   let failed = 0;

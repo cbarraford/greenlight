@@ -621,19 +621,34 @@ def _check_pairs(spec, theme):
             pairs += [(f"status.{s}.fg", bg) for s in spec["semantic"]["status"] for bg in ("bg.surface", "bg.canvas")]
             pairs += [(f"status.{s}.on_solid", f"status.{s}.solid") for s in spec["semantic"]["status"]
                       if f"status.{s}.on_solid" in c]
+            pairs += [(f"status.{s}.fg", f"status.{s}.bg") for s in spec["semantic"]["status"]]  # a hex's words on its tint
             pairs += [(f"diff.{k}.fg", f"diff.{k}.bg") for k in spec["semantic"].get("diff", {})]
         for fg, bg in pairs:
             for mode in MODES:
                 ratio = wcag(c[fg][mode], c[bg][mode])
                 if ratio < 4.5:
                     errs.append(f"[{theme}/{accent}] {fg} on {bg} ({mode}) is {ratio:.2f}:1, needs 4.5:1")
+    return errs + _check_marks(spec, theme)
+
+
+def _check_marks(spec, theme):
+    """The solid step of the states drawn as an outline or a dot (WCAG 1.4.11: 3:1). Amber and yellow are full fills."""
+    c, errs = resolve(spec, theme=theme), []
+    for s in ("working", "ci", "crashed"):
+        for bg in ("bg.canvas", "bg.surface") if s in spec["semantic"]["status"] else ():
+            for mode in MODES:
+                ratio = wcag(c[f"status.{s}.solid"][mode], c[bg][mode])
+                if ratio < 3:
+                    errs.append(f"[{theme}] status.{s}.solid on {bg} ({mode}) is {ratio:.2f}:1, needs 3:1")
     return errs
 
 
 def spec_hues(spec):
-    """(accent hues by name, status hues), read from the primitives' step 9 so a spec change is checked."""
+    """(accent hues by name, status hues), read from the primitives' step 9 so a spec change is checked. A status on a
+    derived accent's own scale (ci on teal, DESIGN.md section 2.3) is that accent by design, so it isn't measured against it."""
     hue = {n: round(lch(modes["light"][8])[2]) for n, modes in spec["primitives"].items()}
-    status = {s["hue"] for s in spec["semantic"]["status"].values() if s["hue"] != "neutral"}
+    status = {s["hue"] for s in spec["semantic"]["status"].values()
+              if s["hue"] != "neutral" and s["hue"] not in ACCENT_HUES}
     return {"signal": hue["signal"], **ACCENT_HUES}, sorted(hue[s] for s in status)
 
 

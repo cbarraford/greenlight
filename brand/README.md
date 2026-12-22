@@ -38,7 +38,7 @@ The rules are in DESIGN.md §8.
 Colour comes from generated OKLCH scales (DESIGN.md §2). Each scale has 12 steps, and each step has one job. A theme comes from three inputs: theme (Forest, Night shift or Phosphor; DESIGN.md §2.6), accent and contrast. Advanced colours can replace ten key colours per appearance.
 
 - **Signal green**, the brand accent: `#00823A` light, `#05893E` dark. It marks the one primary action per view, links, focus and selection, and covers under 3% of any screen.
-- **Accents:** Signal (the default), Teal or Graphite. A guard keeps any accent away from the status hues and from violet.
+- **Accents:** Signal (the default), Teal or Graphite. A guard keeps any accent away from the status hues and from violet; only the CI status shares Teal's scale.
 - **Status colours:** one meaning each, never the accent, and always paired with a glyph.
 
 | State | Colour | Glyph |
@@ -46,6 +46,7 @@ Colour comes from generated OKLCH scales (DESIGN.md §2). Each scale has 12 step
 | needs you | amber | diamond with ! |
 | your move | yellow | arrow in a circle |
 | working | blue | open ring |
+| CI running, no agent on it | teal | hourglass, still, with the label "CI" |
 | crashed / failed | red | octagon with × |
 | queued | neutral | dotted circle |
 | waiting on others | neutral | hourglass |
