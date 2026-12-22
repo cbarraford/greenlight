@@ -8699,7 +8699,14 @@ test("CI on the workspace page: a remembered reply never turns a finished pipeli
   assert.deepEqual([await teal(), (await story()).stepIcon, await page.locator('.wp a[href="https://e.example/2"]').count() > 0], [0, "close", true], "a failure newer than the snapshot counts");
   await late(11, "success");
   assert.deepEqual([await teal(), (await story()).factIcon], [0, "done"], "and so does a pass");
-  await late(13, "running");
+  const rerun = snap(16, "running"), old = own("running");
+  rerun.pucks[0].mr.pipeline_url = "https://e.example/3"; old.mr.pipeline_url = "https://e.example/2";
+  await page.evaluate(() => closePage());
+  await open(snap(15, "pending"));
+  await page.evaluate(s => mc.update(s), rerun);
+  await reply({facts: {history: [], puck: old, mr_live: {pipeline: "success", pipeline_url: "https://e.example/2"}}});
+  assert.deepEqual([await teal(), await story()], [1, RUNNING], "the run before on the same commit passed: this one still runs");
+  await late(17, "running");
   assert.equal(await teal(), 1);
   await reply({facts: {history: [], puck: own("running"), mr_live: {pipeline: "running", jobs: [{name: "lint", status: "success"}, {name: "unit", status: "success"}]}}});
   assert.deepEqual([await teal(), await story()], [1, {...RUNNING, fact: "running · 2 of 2", step: "2 of 2"}], "the jobs so far passed, the pipeline still runs");

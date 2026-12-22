@@ -7304,7 +7304,7 @@ const liveCIFor = p => p ? liveCI.get(reviewKey(p)) : undefined;
 function ciHead(p){
   return p?.mr && JSON.stringify([p._runHost, p.path, p.project, p.mr.iid, p.mr.sha || skey(p), p.mr.target_branch]);
 }
-const ciSeen = p => p?.mr ? JSON.stringify([ciHead(p), p.mr.pipeline]) : null;  // the head and pipeline a snapshot has, to tell whether the page's facts came after it
+const ciSeen = p => p?.mr ? JSON.stringify([ciHead(p), p.mr.pipeline, p.mr.pipeline_url]) : null;  // the head and pipeline a snapshot has (a rerun on one head has its own link), to tell whether the page's facts came after it
 function ciTarget(p){
   return p?.mr?.pipeline === "failed" ? JSON.stringify([ciHead(p), p.mr.pipeline_url]) : null;
 }
