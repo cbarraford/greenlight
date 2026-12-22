@@ -1020,10 +1020,10 @@ def verify_settings_controls(ui: uitest.UITestSession, shot_dir: Path) -> None:
     picked = wait_for_settings("Teal selected", lambda s: s["accent"] == "teal")
     capture("appearance-dark")
     click_form(6)  # Advanced colours: a light and a dark well per key colour
-    wait_for_settings("Advanced colours open", lambda s: s["formKeys"] >= picked["formKeys"] + 20)
+    wait_for_settings("Advanced colours open", lambda s: s["formHeight"] >= picked["formHeight"] + 300)  # colour wells aren't key views
     capture("appearance-advanced")
     click_form(6)  # and closed again
-    wait_for_settings("Advanced colours closed", lambda s: s["formKeys"] == picked["formKeys"])
+    wait_for_settings("Advanced colours closed", lambda s: s["formHeight"] == picked["formHeight"])
     click_form(-3)  # Fonts, immediately before Terminal theme and Dashboard
     expanded = wait_for_settings("both font menus open", lambda s: s["formKeys"] >= picked["formKeys"] + 2)
     click_form(10)  # Show preview
