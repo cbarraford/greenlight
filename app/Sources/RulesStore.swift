@@ -85,6 +85,8 @@ final class RulesStore: ObservableObject {
     @Published var autoOn = [String: Int]()
     @Published var cfgKeys = [RepoConfigKey]()  // Settings › Repositories › Config: dash.py's repo-config-get for repo
     @Published var cfgWarnings = [String]()
+    @Published var cfgError = ""  // why the host can't show repo's config (no checkout of it, a name two repositories share)
+    var cfgStatus: String { status == cfgError ? "" : status }  // the status line beside cfgError: another setting's own trouble, never the same reason twice
     @Published var cfgFiles = [String]()  // which of .greenlight.json / .greenlight/config.json the repo has
     @Published var cfgDraft = [String: String]()  // key → the override being typed (text keys only)
     @Published var repoHostMode = "server"  // Settings → Repositories: server (default) | mac | auto
@@ -170,14 +172,18 @@ final class RulesStore: ObservableObject {
         }
     }
 
-    func call(_ op: String, _ arg: String, _ stdin: String = "", onError: (() -> Void)? = nil, _ done: @escaping ([String: Any]) -> Void) {
+    func call(_ op: String, _ arg: String, _ stdin: String = "", onError: (() -> Void)? = nil, report: ((String) -> Void)? = nil,
+              _ done: @escaping ([String: Any]) -> Void) {  // report: takes the error in place of the status line every tab shows
         pending += 1; busy = true
         let h = targetHost
         executor.run(DashCommand.task(op, arg), on: h, stdin: stdin) { [weak self] result in
             guard let self else { return }
             self.pending = max(0, self.pending - 1); self.busy = self.pending > 0
             let j = result.jsonObject() ?? ["error": noAnswer(host: h, result: result)]
-            if let e = j["error"] as? String { self.status = e; onError?() } else { done(j) }
+            if let e = j["error"] as? String {
+                if let report { report(e) } else { self.status = e }
+                onError?()
+            } else { done(j) }
         }
     }
     private func addRepos(_ payload: [String: Any], local: Bool = false) {
@@ -302,14 +308,18 @@ final class RulesStore: ObservableObject {
         }
         getPrompt()
         call("autorun-get", r) { [weak self] j in if self?.repo == r { self?.gotAuto(j) } }
-        cfgKeys = []; cfgWarnings = []; cfgFiles = []; cfgDraft = [:]
+        cfgKeys = []; cfgWarnings = []; cfgFiles = []; cfgDraft = [:]; cfgError = ""
         let cfgSeq = nextCfgSeq(for: r)
-        call("repo-config-get", r) { [weak self] j in
+        call("repo-config-get", r, report: { [weak self] e in
+            guard let self, self.repo == r, self.cfgSeqByRepo[r] == cfgSeq else { return }
+            self.cfgError = e
+        }) { [weak self] j in
             guard let self, self.repo == r, self.cfgSeqByRepo[r] == cfgSeq else { return }
             self.gotConfig(j)
         }
     }
     func gotConfig(_ j: [String: Any]) {
+        cfgError = ""
         cfgKeys = ((j["keys"] as? [[String: Any]]) ?? []).map(RepoConfigKey.init).filter { !$0.key.isEmpty }
         cfgWarnings = (j["warnings"] as? [String] ?? []) + (j["set_warnings"] as? [String] ?? [])
         cfgFiles = j["files"] as? [String] ?? []

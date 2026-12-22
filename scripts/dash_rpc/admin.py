@@ -156,7 +156,7 @@ def _config_checkout(repo: str) -> str:
     else:
         hits = [p for n, p in rows if n == want]
     if not hits:
-        raise ValueError(f"{repo}: no checkout of it on this host, {no}")
+        raise ValueError(f"{repo}: no checkout of it on this host, {no}. Clone it there first.")
     if len(names := sorted({repo_config.checkout_identity(p) for p in hits})) > 1:
         raise ValueError(f"{repo} means {len(names)} repositories on this host, {no}: {', '.join(names)}")
     host, proj = repo_config.remote_of(hits[0])

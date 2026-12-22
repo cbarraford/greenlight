@@ -637,10 +637,15 @@ final class UITestServer {
                 }
                 let round1: (CGFloat) -> Double = { Double(($0 * 10).rounded() / 10) }
                 let panes = UITestServer.settingsScrolls(app.settingsHost)
+                var tags = [String]()
+                _ = UITestServer.firstView(in: app.settingsWindow) { v in
+                    if v is UITestTag.TagView, let id = v.identifier?.rawValue { tags.append(id) }
+                    return false
+                }
                 var barList: Any = NSNull()  // null: no report yet, or a host older than #682
                 if let bars = app.greenlight.autonomy?.writtenBar { barList = bars.map { ["id": $0.id, "min": $0.min] as [String: Any] } }
                 done(["ok": true, "width": Int(w), "controls": xs.count, "fields": vs.filter { $0 is NSTextField }.count,
-                      "tab": app.greenlight.settingsTab, "launch": app.greenlight.termOpens, "appearance": appearanceMode,
+                      "tab": app.greenlight.settingsTab, "tags": tags, "launch": app.greenlight.termOpens, "appearance": appearanceMode,
                       "accent": accentName, "theme": themeName, "custom": customColors, "contrastWarning": customContrastWarningText() ?? "", "size": Int(fontSize),
                       "paneKeys": panes.first.map { UITestServer.keyViews($0.contentView).count } ?? 0,
                       "formKeys": panes.dropFirst().last.map { UITestServer.keyViews($0.contentView).count } ?? 0,

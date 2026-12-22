@@ -1078,12 +1078,20 @@ def verify_settings_controls(ui: uitest.UITestSession, shot_dir: Path) -> None:
     assert ui.action("openSettings", tab="Projects")["ok"]
     wait_for_settings("empty Projects has no form", lambda s: s["tab"] == "Projects" and s["paneKeys"] == len(SETTINGS_PANES) and not s["formKeys"])
     assert ui.action("openSettings", path="widgets/stages")["ok"]
-    closed = wait_for_settings("built-in stages loaded", lambda s: s["tab"] == "Repositories" and s["formKeys"] >= 10 and s["switches"] >= 4)
+    # all 13: Save and the host picker are off until every call is back, and a click by index before that means another stage after it
+    closed = wait_for_settings("built-in stages loaded", lambda s: s["tab"] == "Repositories" and s["formKeys"] >= 13 and s["switches"] >= 4)
     click_form(2)  # a built-in lifecycle stage in the default fixture
     wait_for_settings("stage requirement and actions shown", lambda s: s["formHeight"] > closed["formHeight"] and s["buttons"] >= closed["buttons"] + 3)
     capture("stage-requirement")
     click_form(2)
     wait_for_settings("stage collapsed", lambda s: s["formHeight"] == closed["formHeight"] and s["buttons"] == closed["buttons"])
+    assert ui.action("openSettings", path="not-cloned/config")["ok"]  # no checkout of it here: the tab says so and offers nothing to edit
+    wait_for_settings("config refused", lambda s: "configRefused" in s["tags"] and s["fields"] == 1 and s["switches"] == 0)
+    for theme in ("light", "dark"):
+        assert ui.action("setAppearance", to=theme)["ok"]
+        time.sleep(0.3)
+        capture(f"repo-config-refused-{theme}")
+    assert ui.action("setAppearance", to="auto")["ok"]
 
     assert ui.action("openSettings", path="+")["ok"]
     wait_for_settings("first repository without a project", lambda s: s["fields"] == 2 and s["formKeys"] == 2)

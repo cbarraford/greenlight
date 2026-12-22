@@ -726,13 +726,18 @@ extension SettingsView {
     /// Settings › Repositories › Config: what the repo checks in (.greenlight/config.json over .greenlight.json), key by
     /// key, beside where each value comes from; an override is yours alone ($GREENLIGHT_HOME/repos/), never the repo's.
     @ViewBuilder var repoConfig: some View {
-        let files = rs.cfgFiles.isEmpty ? "No .greenlight/config.json in \(rs.repo) yet: every value is Greenlight's or yours." : "From \(rs.cfgFiles.reversed().joined(separator: " over ")) in the main checkout."
-        banner("file-text", "\(files) Your settings win: an override is yours only, in \(greenlightHome)/repos/ on \(hostLabel). Prompts, lifecycle and Auto-run from the repo apply once you approve its playbook.")
-        if !rs.cfgWarnings.isEmpty { banner("alert", "Not used: " + rs.cfgWarnings.prefix(6).joined(separator: "; ") + (rs.cfgWarnings.count > 6 ? "; …" : "")) }
-        if !rs.status.isEmpty { note(rs.status) }
-        box {
-            ForEach(rs.cfgKeys) { k in cfgRow(k) }
-            if rs.cfgKeys.isEmpty { note(rs.busy ? "Loading…" : "Nothing from \(hostLabel).").padding(DS.Space.s16) }
+        if !rs.cfgError.isEmpty {
+            banner("alert", rs.cfgError, failed: true).background(UITestTag(id: "configRefused"))
+            if !rs.cfgStatus.isEmpty { note(rs.cfgStatus) }
+        } else {
+            let files = rs.cfgFiles.isEmpty ? "No .greenlight/config.json in \(rs.repo) yet: every value is Greenlight's or yours." : "From \(rs.cfgFiles.reversed().joined(separator: " over ")) in the main checkout."
+            banner("file-text", "\(files) Your settings win: an override is yours only, in \(greenlightHome)/repos/ on \(hostLabel). Prompts, lifecycle and Auto-run from the repo apply once you approve its playbook.")
+            if !rs.cfgWarnings.isEmpty { banner("alert", "Not used: " + rs.cfgWarnings.prefix(6).joined(separator: "; ") + (rs.cfgWarnings.count > 6 ? "; …" : "")) }
+            if !rs.status.isEmpty { note(rs.status) }
+            box {
+                ForEach(rs.cfgKeys) { k in cfgRow(k) }
+                if rs.cfgKeys.isEmpty { note(rs.busy ? "Loading…" : "Nothing from \(hostLabel).").padding(DS.Space.s16) }
+            }
         }
     }
 

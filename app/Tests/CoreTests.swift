@@ -1039,6 +1039,10 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     }
     var mirrorWrites = [[String: Any]]()
     let cfgExec = CfgExec { cmd, h, stdin, done in
+        if cmd.contains("host-set") {
+            done(RPCResult(stdout: #"{"error":"host-set refused"}"#, exitCode: 0))
+            return
+        }
         if cmd.contains("repo-config-get") {
             pendingCfgDone = done
             return
@@ -1119,6 +1123,26 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     check("repo-config: missing server identity skips reset", mirrorWrites.count == 2 && rsCfg.status.contains("Local mirror skipped"))
     rsCfg.setConfig("shared", nil)
     check("repo-config: empty server identity skips reset", mirrorWrites.count == 2 && rsCfg.status.contains("shared override still applies. Local mirror skipped"))
+    // A repo this host can't show the config of: its reason belongs to the Config tab, not to the status every tab shows
+    rsCfg.pick("widgets")
+    pendingCfgDone?(RPCResult(stdout: #"{"error":"widgets: no checkout of it on this host"}"#, exitCode: 0))
+    let cfgErrKept = rsCfg.cfgError.contains("no checkout") && rsCfg.status == "" && rsCfg.cfgKeys.isEmpty
+    rsCfg.setHost("mac")  // fails: said beside the refusal, never instead of it or hidden by it
+    let bothShown = rsCfg.cfgStatus == "host-set refused" && rsCfg.cfgError.contains("no checkout")
+    rsCfg.status = rsCfg.cfgError  // the host is offline: every call gives the one reason
+    check("repo-config: a refusal and another setting's error both show, the same reason only once", bothShown && rsCfg.cfgStatus == "")
+    let olderCfgDone = pendingCfgDone  // answered already: its refusal again stands for one that lands late
+    rsCfg.pick("widgets")
+    pendingCfgDone?(RPCResult(stdout: #"{"keys":[{"key":"name","value":"Fresh","source":"repo","kind":"text"}],"warnings":[],"files":[]}"#, exitCode: 0))
+    olderCfgDone?(RPCResult(stdout: #"{"error":"widgets: late"}"#, exitCode: 0))
+    check("repo-config: a config the host can't show says why in its own tab only, never over a newer answer",
+          cfgErrKept && rsCfg.cfgError == "" && rsCfg.cfgKeys.first?.value == "Fresh")
+    rsCfg.pick("widgets")
+    let widgetsDone = pendingCfgDone
+    rsCfg.pick("gadgets")
+    widgetsDone?(RPCResult(stdout: #"{"error":"widgets: late"}"#, exitCode: 0))
+    check("repo-config: a late refusal never shows for another repo", rsCfg.cfgError == "")
+    rsCfg.pick("widgets")
     check("repo-config: RulesStore setConfig guards order, preserves newer drafts, surfaces errors & mirror failures",
           keptNewerDraft && seqGuarded && errShown && dropMsg && resetMsg && sharedMsg && keptResetDraft && mirrorWarn)
     _ = (mainC.localShown, mainC.hostPending, mainC.shortcut, mainC.pasteFiles())
