@@ -135,35 +135,33 @@ def _find_repo_path(repo: str, *, source: DashDataSource | None = None) -> str |
     return paths.get(repo) or paths.get(str(repo or "").rsplit("/", 1)[-1])
 
 
-def _config_checkout(repo: str) -> str | None:
-    """The main checkout Settings › Repositories › Config acts on for repo, None when no checkout has that bare name.
-    Overrides can hold commands (setup, teardown), so this never guesses as _find_repo_path does: org/repo must be the
-    checkout's own full project, a bare name is the one the app lists it by (else its remote's), and either must mean
-    one repository. Else ValueError, saying why."""
+def _config_checkout(repo: str) -> str:
+    """The main checkout Settings › Repositories › Config acts on for repo. Overrides can hold commands (setup, teardown),
+    so this never guesses as _find_repo_path does: org/repo must be the checkout's own full project, a bare name the one
+    the app lists it by, and either must mean one repository on this host. Else ValueError, saying why."""
     import greenlight  # noqa: PLC0415
     from _gl import repo_config  # noqa: PLC0415
 
-    want = repo.strip("/")
+    want, no = repo.strip("/"), "so its config can't be shown or changed"
     try:
         rows = [(r.get("displayName"), r["path"]) for r in greenlight.orca("repo", "list").get("repos") or [] if r.get("path")]
     except Exception as e:
-        raise ValueError(f"{repo}: could not list this host's repositories, so its config can't be shown or changed") from e
-    remotes = [(p, *repo_config.remote_of(p)) for _, p in rows]
+        raise ValueError(f"{repo}: could not list this host's repositories, {no}") from e
     if "/" in want:
-        exact = {host for _, host, proj in remotes if host and proj == want}  # these forges have it spelled so: no other case
-        hits = [p for p, host, proj in remotes if (proj == want if host in exact else
+        remotes = [(p, host, proj, repo_config.checkout_identity(p).removesuffix(proj))
+                   for _, p in rows for host, proj in [repo_config.remote_of(p)] if host and proj]
+        exact = {forge for _, _, proj, forge in remotes if proj == want}  # these forges have it spelled so: no other case
+        hits = [p for p, host, proj, forge in remotes if (proj == want if forge in exact else
                 host in repo_config.CASELESS_HOSTS and proj.lower() == want.lower())]
     else:
-        hits = [p for n, p in rows if n == want] or [p for p, _, proj in remotes if proj.rsplit("/", 1)[-1] == want]
-    if "/" not in want and "__" in want and not any(repo_config.remote_of(p)[0] for p in hits):
-        raise ValueError(f"{repo}: org__repo is how another repository's override is named, so without a remote its config "
-                         "can't be shown or changed")
-    if not hits and "/" in want:
-        raise ValueError(f"{repo}: no checkout of it on this host, so its config can't be shown or changed")
+        hits = [p for n, p in rows if n == want]
+    if not hits:
+        raise ValueError(f"{repo}: no checkout of it on this host, {no}")
+    if "/" not in want and "__" in want and not any("/" in repo_config.remote_of(p)[1] for p in hits):
+        raise ValueError(f"{repo}: org__repo is how another repository's override is named, and its remote names no org/repo, {no}")
     if len(names := sorted({repo_config.checkout_identity(p) for p in hits})) > 1:
-        raise ValueError(f"{repo} means {len(names)} repositories on this host, so its config can't be shown or changed: "
-                         + ", ".join(names))
-    return hits[0] if hits else None
+        raise ValueError(f"{repo} means {len(names)} repositories on this host, {no}: {', '.join(names)}")
+    return hits[0]
 
 
 def _bundled_lifecycle_opts(project: str) -> dict[str, str]:

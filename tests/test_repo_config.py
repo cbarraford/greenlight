@@ -980,6 +980,7 @@ def test_a_name_two_repositories_share_is_refused_until_its_said_in_full(cli):
     ("acme/widgets", "https://github.com/acme/widgets.git", "https://gitlab.com/acme/widgets.git"),  # two forges
     ("acme/widgets", "https://forge.example:8443/acme/widgets", "https://forge.example:9443/acme/widgets"),  # two ports
     ("acme/widgets", "git+ssh://forge.example:2222/acme/widgets", "git+ssh://forge.example:3333/acme/widgets"),
+    ("acme/widgets", "ssh://github.com:2222/Acme/widgets", "ssh://github.com:3333/acme/widgets"),
     ("acme/widgets", "https://github.com/Acme/widgets", "https://gitlab.com/acme/widgets"),  # both are it, each by its own case rule
     ("widgets", "", "https://github.com/other/widgets.git"),  # one nobody can identify, first or last
     ("widgets", "https://github.com/other/widgets.git", ""),
@@ -1014,13 +1015,17 @@ def test_a_bare_name_is_the_folder_the_app_lists_and_never_an_override_files_nam
     (first,) = register(a="https://github.com/other/widgets.git")
     mine = first.rename(home / "a" / "fork")  # listed as fork, its remote still other/widgets
     write(home, "repos.json", [str(mine)])
-    assert call("get", "fork")["identity"] == call("get", "widgets")["identity"] == "github.com/other/widgets"
+    assert call("get", "fork")["identity"] == "github.com/other/widgets"
     call("set", "fork", key="name", value="Theirs")
-    _refuses_everything(call, saved, "other__widgets", "github.com/other/widgets", "another repository's override")
+    # the app lists the Mac's repositories too: its own widgets, asked of this host, is not this host's fork of another
+    _refuses_everything(call, saved, "widgets", "github.com/other/widgets", "no checkout of it")
+    _refuses_everything(call, saved, "other__widgets", "github.com/other/widgets", "no checkout of it")
     named = home / "b" / "other__widgets"  # nor by a folder of that name nobody can identify
     named.mkdir(parents=True)
     git(named, "init", "-q", "-b", "main")
     write(home, "repos.json", [str(mine), str(named)])
+    _refuses_everything(call, saved, "other__widgets", "github.com/other/widgets", "another repository's override")
+    git(named, "remote", "add", "origin", "git" + "@forge.example:solo.git")  # a remote that names no org/repo
     _refuses_everything(call, saved, "other__widgets", "github.com/other/widgets", "another repository's override")
 
 
