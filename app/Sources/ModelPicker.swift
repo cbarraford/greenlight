@@ -328,7 +328,7 @@ struct ModelPicker: View {
         if let choice, choice.hasOtherEffort(than: effort) {
             title("Effort")
             Picker("Effort", selection: Binding(get: { effort }, set: { set(i, choice, $0, r) })) {
-                ForEach(choice.supportedEfforts, id: \.self) { Text(effortName($0)).tag($0) }
+                ForEach(efforts.filter { choice.supportedEfforts.contains($0) || $0 == effort }, id: \.self) { Text(effortName($0)).tag($0) }  // the one in use, also when no tool offers it now
             }.pickerStyle(.segmented).labelsHidden().controlSize(.small)
             if let note = effortNotes[effort] { Text(note).font(ds(DS.TypeRole.caption)).foregroundColor(dim).fixedSize(horizontal: false, vertical: true) }
         } else {
