@@ -8715,6 +8715,17 @@ test("CI on the workspace page: a remembered reply never turns a finished pipeli
   assert.deepEqual([await teal(), await story()], [1, RUNNING], "the pass was the run before's");
   await page.evaluate(() => { closePage(); openPage("open") });
   assert.equal(await teal(), 1, "and isn't remembered as this one's");
+  await page.evaluate(() => closePage());
+  await open(snap(44, "pending"));
+  await page.evaluate(s => mc.update(s), snap(45, "success"));  // the board never showed it running; the backend did
+  await pass(own("running"));
+  await page.evaluate(s => { closePage(); mc.update(s); openPage("open") }, snap(46, "running"));
+  assert.deepEqual([await teal(), await story()], [1, RUNNING], "a run the board skipped isn't the one it shows next");
+  await page.evaluate(() => closePage());
+  await open(snap(47, "failed"));
+  await page.evaluate(ss => ss.forEach(s => mc.update(s)), [snap(48, "success"), snap(49, "running")]);  // the board showed that pass itself, then the next run
+  await pass(own("running"));
+  assert.deepEqual([await teal(), await story()], [1, RUNNING], "a verdict the board has already moved past isn't news");
   const other = own("success"); other.mr = {...other.mr, iid: 10, ref: "#10"};
   await pass(other);
   assert.equal(await teal(), 1, "another MR's pass isn't this one's");

@@ -7303,11 +7303,17 @@ const liveCIFor = p => p ? liveCI.get(reviewKey(p)) : undefined;
 function ciHead(p){
   return p?.mr && JSON.stringify([p._runHost, p.path, p.project, p.mr.iid, p.mr.sha || skey(p), p.mr.target_branch]);
 }
-// Is a page reply newer than the snapshot? The forge is read after the snapshot the page asked from, and after the backend's own (facts.puck), so
-// it is on either of those (of), until a snapshot has left that state (left): CI may come back to it in a later run. Kept from the ask on, with the reply.
+// Is a page reply newer than the snapshot? The forge is read after the snapshot the page asked from, and after the backend's own (facts.puck): it is
+// while the snapshot is at either (of). A move leaves only the state it goes to, so a state CI comes back to, or one skipped, is a later run's.
 const ciSeen = p => p?.mr ? JSON.stringify([ciHead(p), p.mr.pipeline, p.mr.pipeline_url]) : null;  // a rerun on one head has its own link on GitLab
-const ciFresh = (ci, p) => !!ci && ci.of.includes(ciSeen(p)) && !ci.left.includes(ciSeen(p));
-function ciMoved(ci, p){ const id = ciSeen(p); if (ci && ci.now !== id) { ci.left.push(ci.now); ci.now = id } }
+const ciFresh = (ci, p) => !!ci && ci.of.includes(ciSeen(p));
+function ciMoved(ci, p){ const id = ciSeen(p); if (ci && ci.now !== id) { ci.left.push(ci.now); ci.now = id; ci.of = ci.of.filter(x => x === id) } }
+function ciReply(ci, own, p, pipeline){  // the reply is in, with the backend's snapshot of the workspace and the forge's verdict
+  if (own) ci.of = [...(own.mr?.iid === p?.mr?.iid ? ci.of : []), ciSeen(own)];  // another MR's verdict says nothing about this one
+  const seen = p?.mr && ciSeen({...p, mr: {...p.mr, pipeline}});
+  if (ci.left.length) ci.of = ci.of.filter(x => x === ci.now && !ci.left.includes(x) && !ci.left.includes(seen));  // it moved while the page waited: not back to a state it left, nor past this very verdict
+  return ci;
+}
 function ciTarget(p){
   return p?.mr?.pipeline === "failed" ? JSON.stringify([ciHead(p), p.mr.pipeline_url]) : null;
 }
@@ -8870,8 +8876,7 @@ window.mc = {
     ui.page.resp = resp;
     if (!resp.error && resp.facts?.mr_live && ui.page.ci) {
       const p = pagePuck(), own = resp.facts.puck && {...resp.facts.puck, _runHost: resp.facts.puck._runHost ?? p?._runHost};
-      if (own) ui.page.ci.of = own.mr?.iid === p?.mr?.iid ? [...ui.page.ci.of, ciSeen(own)] : [ciSeen(own)];  // another MR's verdict says nothing about this one
-      resp.ci = ui.page.ci;
+      resp.ci = ciReply(ui.page.ci, own, p, resp.facts.mr_live.pipeline);
     }
     rememberCI(pagePuck() || puckOf(resp.name), ui.page.ciTarget, resp.facts);
     if (!resp.error && resp.facts) pageMemo(resp);
