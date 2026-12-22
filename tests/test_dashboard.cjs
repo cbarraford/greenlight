@@ -2637,6 +2637,18 @@ test("refresh: a snapshot that came before the click doesn't end the refresh it 
   await page.evaluate(s => mc.update({...s, ts: s.ts + 2, scanned: s.ts}), s);
   assert.equal(await page.evaluate(() => ui.rescan), 0, "its own scan's snapshot didn't end it");
 });
+test("full send: a confidence save confirmed under the next one's press stands when that next save fails", async page => {
+  await page.setViewportSize({width: 1300, height: 900});
+  await page.evaluate(s => { mc.update({...s, full_send: {...s.full_send, min_confidence: 0.75}}); mc.paletteAction("view", "fullsend"); __posts.length = 0 }, fsSnap());
+  await page.click("#fs-conf-z-yolo");
+  const b = await page.locator("#fs-conf-z-cautious").boundingBox();
+  await page.mouse.move(b.x + b.width / 2, b.y + b.height / 2); await page.mouse.down();
+  await page.evaluate(() => mc.fullsendConf({ok: true, seq: ui.fsConfSeq, min_confidence: 0}));  // YOLO saved
+  await page.mouse.up();
+  await page.waitForFunction(() => __posts.filter(m => m.op === "confidence").length === 2, null, {timeout: 3000});
+  await page.evaluate(() => mc.fullsendConf({ok: false, seq: ui.fsConfSeq, error: "read-only"}));  // Cautious didn't
+  assert.equal(await page.getAttribute("#fs-conf-z-yolo", "aria-pressed"), "true", "the dial doesn't show what Chief runs at");
+});
 test("decision queue: a question that goes away mid-press never hands its click to the one that takes its place", async page => {
   const q = [{id: "qa", text: "srv-ws: Keep A?", options: ["Keep A", "Drop A"], ws: [], ts: 1, ping: true}, {id: "qb", text: "srv-ws: Delete B?", options: ["Delete B", "Leave B"], ws: [], ts: 2, ping: true}];
   await page.evaluate(q => { mc.bell(2, false, []); mc.decisions({pings: q, approvals: []}); dqOpen(); __posts.length = 0 }, q);

@@ -3789,6 +3789,7 @@ function setFsConf(val){
   const n = Number(val);
   if (!Number.isFinite(n)) return;
   const clamped = Math.round(Math.max(0, Math.min(1, n)) * 10000) / 10000;
+  takeOwed();  // the last save's answer, held by this click's press, isn't stale
   const seq = ++ui.fsConfSeq;
   ui.fsConfDrag = null;
   ui.fsConfPending = {val: clamped, seq, saved: false, at: Date.now()};
