@@ -749,14 +749,19 @@ extension SettingsView {
     static func short(_ s: String) -> String { s.count > 60 ? String(s.prefix(57)) + "…" : s }
 
     @ViewBuilder func cfgRow(_ k: RepoConfigKey) -> some View {
+        let field = k.managed.isEmpty && k.kind != "bool" && k.kind != "enum"
         row(k.key, cfgHint(k)) {
-            if !k.managed.isEmpty {
-                Text(Self.short(k.value.isEmpty ? "—" : k.value)).font(sys(size: DS.TypeRole.label.size, design: .monospaced)).foregroundColor(sub)
-            } else { cfgControl(k) }
-            if k.yours != nil && k.managed.isEmpty {
-                Button("Reset") { rs.setConfig(k.key, nil) }.buttonStyle(.link).font(sys(size: DS.TypeRole.label.size)).disabled(rs.busy)
-                    .help(k.repo == nil ? "Drop your override" : "Use the repo's value")
-            }
+            // A field and its buttons share one fixed width: `row` picks its layout by width, so a Save that widened the row
+            // mid-word would flip it to the stacked one, a new field without the keyboard or the text.
+            HStack(spacing: DS.Space.s8) {
+                if !k.managed.isEmpty {
+                    Text(Self.short(k.value.isEmpty ? "—" : k.value)).font(sys(size: DS.TypeRole.label.size, design: .monospaced)).foregroundColor(sub)
+                } else { cfgControl(k) }
+                if k.yours != nil && k.managed.isEmpty {
+                    Button("Reset") { rs.setConfig(k.key, nil) }.buttonStyle(.link).font(sys(size: DS.TypeRole.label.size)).disabled(rs.busy)
+                        .help(k.repo == nil ? "Drop your override" : "Use the repo's value")
+                }
+            }.frame(width: field ? 260 : nil)
         }
     }
 
@@ -771,7 +776,7 @@ extension SettingsView {
         default:
             let draft = Binding(get: { rs.cfgDraft[k.key] ?? k.value }, set: { rs.cfgDraft[k.key] = $0 })
             TextField(k.kind == "json" ? "JSON" : "not set", text: draft).textFieldStyle(DSField())
-                .font(sys(size: DS.TypeRole.label.size, design: .monospaced)).frame(width: 260)
+                .font(sys(size: DS.TypeRole.label.size, design: .monospaced))
                 .onSubmit { if !rs.busy { rs.setConfig(k.key, draft.wrappedValue, raw: k.kind == "text") } }
                 .accessibilityLabel(k.key)
             if let d = rs.cfgDraft[k.key], d != k.value {

@@ -600,6 +600,19 @@ def test_prompt_store_moves_seeds_main_before_autorun_and_honors_prompt_override
     assert is_own and text.startswith("Override review ")
 
 
+def test_example_config_loads_clean_and_its_prompt_names_the_mr_once(repo):
+    example = json.loads((Path(__file__).resolve().parent.parent / "examples" / "repo-config.example.json").read_text())
+    write(repo, repo_config.FILE, example)
+    trust.allow(str(repo))
+    assert repo_config.validate_repo_config(example)[1] == []
+    row = {"id": "w1", "name": "feat", "path": str(repo), "branch": "feat", "goal": "Fix it"}
+    for project, forge, ref in (("acme/widgets", "gitlab", "!12"), ("acme/widgets", "github", "#12")):
+        mr = {"iid": 12, "ref": ref, "title": "Fix it", "state": "opened", "role": "reviewer", "sha": "abc1234",
+              "target_branch": "main", "web_url": "https://example/12"}
+        text, _own = prompt_store.filled_prompt({**row, "project": project, "forge": forge, "mr": mr}, "review")
+        assert text.startswith(f"Review {ref} (https://example/12)"), text  # {mr} brings its own sigil
+
+
 def test_dash_settings_autorun_get_and_purge_repo_config(repo, git_repo, monkeypatch):
     import ade_basement
     from dash_rpc import admin as dash_admin

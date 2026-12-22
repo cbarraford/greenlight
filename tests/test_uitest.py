@@ -1101,6 +1101,66 @@ def verify_settings_controls(ui: uitest.UITestSession, shot_dir: Path) -> None:
     print("ok  Settings launch and appearance choices, links, fonts, preview, reset, search, built-in stages and first project")
 
 
+def verify_repo_config_typing(ui: uitest.UITestSession, shot_dir: Path) -> None:
+    """Settings › Repositories › Config typed a key at a time (#785): Save, then Reset, appear beside the field without it losing
+    the keyboard or its text. 1000pt is the one width of the three where their room once decided the row's layout."""
+    assert ui.home and ui.root
+    main = ui.root / "repos" / "widgets" / ".greenlight"
+    main.mkdir(exist_ok=True)
+    (main / "config.json").write_text(json.dumps({"name": "Widgets"}))
+
+    def saved() -> list:
+        return [json.loads(f.read_text()).get("name") for f in (ui.home / "repos").glob("*.json")]
+
+    def focus_name(width: int) -> None:
+        press(ui, "find@settings")
+        time.sleep(0.5)  # Find moves the keyboard on a later turn: a Tab right behind it is lost
+        press(ui, "key:tab@settings")  # to the form's first text field, `name`, its text selected
+        time.sleep(0.5)
+        assert ui.action("composerText", window="settings", text="")["ok"], f"Tab reached no field at {width}pt"
+
+    def type_and_save(text: str, how: str) -> None:
+        for n, c in enumerate(text, 1):
+            press(ui, f"key:{c}@settings")
+            time.sleep(0.4)  # a SwiftUI pass between two keys, as between a person's
+            assert ui.action("composerText", window="settings", text="")["ok"], f"the field lost the keyboard after {text[:n]!r} ({how})"
+        assert ui.action("settingsFit")["paneKeys"] == len(SETTINGS_PANES), f"typed into the search field, not the form ({how})"
+        shot = shot_dir / f"settings-repo-config-typing-{how}.png"
+        assert ui.screenshot(shot, window="settings")["ok"]
+        assert_png(shot)
+        deadline = time.time() + 20
+        while saved() != [text] and time.time() < deadline:
+            press(ui, "key:return@settings")  # again if it was ignored: the store takes no save while another call is out
+            time.sleep(1.5)
+        assert saved() == [text], (how, saved())
+
+    try:
+        for width in (1000, SETTINGS_MIN_W, 1400):
+            assert ui.action("openSettings", tab="General")["ok"]  # leaving the pane, so each width loads the repo afresh
+            assert ui.action("resize", window="settings", width=width, height=720)["width"] == width
+            assert ui.action("openSettings", path="widgets/config")["ok"]
+            deadline = time.time() + 25
+            while (r := ui.action("settingsFit"))["switches"] < 4 and time.time() < deadline:
+                time.sleep(0.2)
+            assert r["switches"] >= 4, (f"repo config tab did not load at {width}pt", r)
+            rest = r["formHeight"]
+            focus_name(width)
+            type_and_save("Mine", f"{width}-first")
+            deadline = time.time() + 15  # the host's answer: the "Saved your name." note above the rows, and Reset in this one
+            while (r := ui.action("settingsFit"))["formHeight"] <= rest and time.time() < deadline:
+                time.sleep(0.2)
+            assert r["formHeight"] > rest, (f"the save was never reported at {width}pt", rest, r)
+            focus_name(width)
+            type_and_save("Ours", f"{width}-again")
+            for f in (ui.home / "repos").glob("*.json"):
+                f.unlink()
+    finally:
+        shutil.rmtree(main, ignore_errors=True)
+        shutil.rmtree(ui.home / "repos", ignore_errors=True)
+    assert ui.action("closeSettings")["ok"]
+    print("ok  Settings › Repositories › Config keeps the keyboard and the text while Save and Reset appear, at 1000, 820 and 1400pt")
+
+
 def verify_settings_fit(ui1: uitest.UITestSession, shot_dir: Path) -> None:
     """Issue 372: at Settings' minimum width every pane fits inside the window (light and dark, and every Repositories sub-view),
     and a ~60-character failover in the chat model's row (in the list, picked, saved but no longer listed) never pushes it
@@ -3665,6 +3725,7 @@ def main() -> None:
         # 4. Viewport resize (small/large) + rescan + Settings open/close
         verify_resize_rescan_and_settings(ui1, shot_dir)
         verify_gemini_settings(ui1, shot_dir)
+        verify_repo_config_typing(ui1, shot_dir)
         # The two Settings passes use separate app instances and can overlap.
         primary_settings = executor.submit(verify_settings_fit, ui1, shot_dir)
 

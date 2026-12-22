@@ -18,7 +18,7 @@
     "host": "auto"
   },
   "prompts": {
-    "review": "Review !{mr} ({url}): check the API docs changed with the code.",
+    "review": "Review {mr} ({url}): check the API docs changed with the code.",
     "dispatch": "Run `make check` before every push."
   },
   "automation": {"autorun": {"ci": 0}},
