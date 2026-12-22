@@ -227,8 +227,29 @@ def test_a_trust_prompt_only_the_scan_saw_closes(rig, monkeypatch):
     greenlight.ping("ws-a: its agent is on a trust prompt", f"@trust:{rig.ws}", [str(rig.ws)], "trust")
     rig.ag.update(state="done")
     monkeypatch.setattr(ade_basement, "prompt_gone", lambda handle, kind: True)
-    rig.sweep()  # accepted before this dashboard opened
+    rig.sweep()
+    assert f"@trust:{rig.ws}" in greenlight.pinged()  # maybe asked by another launch after this frame's listing
+    rig.sweep()  # accepted before this dashboard opened: no trust prompt shows in a listing taken since it was asked
     assert f"@trust:{rig.ws}" not in greenlight.pinged()
+
+
+def test_an_old_pane_never_answers_a_new_launchs_trust_prompt(rig, monkeypatch):
+    key, prompt = f"@trust:{rig.ws}", {"agent": "claude", "kind": "trust", "text": "Do you trust this folder?", "cmd": ""}
+    monkeypatch.setattr(ade_basement, "prompt_gone", lambda handle, kind: handle == "%9")
+    greenlight.ping("ws-a: its agent is on a trust prompt", key, [str(rig.ws)], "trust")
+    rig.ag.update(state="waiting", asking=prompt)
+    rig.sweep()
+    greenlight.resolve(key, "a scan closed it")
+    rig.ag.update(state="done")
+    del rig.ag["asking"]
+    greenlight.pinged({key: 12345})  # the next launch asks, a moment after this frame listed the panes
+    rig.sweep()
+    assert key in greenlight.pinged()
+    rig.w["agents"].append({"paneKey": "basement:%10", "handle": "%10", "createdAt": 5, "agentType": "claude", "state": "waiting", "asking": prompt})
+    rig.sweep()
+    rig.w["agents"][1].update(state="working", asking=None)
+    rig.sweep()
+    assert key in greenlight.pinged()  # its own screen still shows it
 
 
 def test_the_row_leaves_you_even_when_the_scan_could_not_name_the_prompt(rig):
