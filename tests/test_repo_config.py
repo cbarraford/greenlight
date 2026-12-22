@@ -125,12 +125,12 @@ def test_save_to_repo_never_writes_your_override_or_the_other_file(repo, monkeyp
     shown = dash.repo_cfg(str(repo))
     assert shown["name"] == "My widgets" and shown["setup"] == "make mine"
     monkeypatch.setattr(dash, "tree", lambda _p: (None, {"isMainWorktree": True}))
-    out = dash.tree_cfg(str(repo), json.dumps({**shown, "look": {"dark": {"strip": "#333"}}}))
+    out = dash.tree_cfg(str(repo), json.dumps({**shown, "look_edits": {"dark": {"strip": "#333"}}}))
     assert out["ok"] and out["file"] == ".greenlight.json" and out["cfg"]["name"] == "My widgets"
     on_disk = json.loads((repo / repo_config.LEGACY).read_text())
     assert on_disk == {"name": "Widgets", "look": {"dark": {"strip": "#333"}}, "prompts": {"ci": "keep me"}}
     write(repo, repo_config.FILE, {"name": "From config"})  # the repo uses the new file: Save to repo writes that one
-    out = dash.tree_cfg(str(repo), json.dumps({**dash.repo_cfg(str(repo)), "look": {"dark": {"strip": "#444"}}}))
+    out = dash.tree_cfg(str(repo), json.dumps({**dash.repo_cfg(str(repo)), "look_edits": {"dark": {"strip": "#444"}}}))
     assert out["file"] == repo_config.FILE
     assert json.loads((repo / repo_config.FILE).read_text()) == {"name": "From config", "look": {"dark": {"strip": "#444"}}}
 
@@ -152,11 +152,10 @@ def test_save_to_repo_writes_only_the_look_colors_you_set(repo, monkeypatch):
     assert save({"dark": {"strip": "#141a26"}}) == {**look, "dark": {"strip": "#141a26", "o": "#aa0000"}}
     # a color you picked is written even when it's the one your private override shows
     assert save({"light": {"strip": "#abcdef"}})["light"] == {"strip": "#abcdef"}
-    # an older app posts the whole look it shows, private colors and all: only what changed is written
-    write(repo, repo_config.FILE, {"name": "W", "look": look})
-    shown = dash.repo_cfg(str(repo))["look"]
-    out = dash.tree_cfg(str(repo), json.dumps({"look": {"dark": {**shown["dark"], "strip": "#141a26"}, "light": shown["light"]}}))
-    assert out["ok"] and json.loads((repo / repo_config.FILE).read_text())["look"] == {**look, "dark": {"strip": "#141a26", "o": "#aa0000"}}
+    # an older app posts the whole look it shows, private colors and all: refused, the file as it was
+    before = (repo / repo_config.FILE).read_text()
+    out = dash.tree_cfg(str(repo), json.dumps({"look": dash.repo_cfg(str(repo))["look"]}))
+    assert "update Greenlight" in out["error"] and (repo / repo_config.FILE).read_text() == before
 
 
 def test_flat_look_is_the_dark_half_when_layered_or_saved(repo, monkeypatch):
@@ -436,7 +435,7 @@ def test_fifo_at_config_path_never_hangs(repo, monkeypatch):
     os.mkfifo(fifo)
     assert repo_config.read_file(fifo, repo) == (None, (".greenlight.json: not a file",))
     monkeypatch.setattr(dash, "tree", lambda _p: (None, {"isMainWorktree": True}))
-    res = dash.tree_cfg(str(repo), json.dumps({"look": {"dark": {"strip": "#111"}}}))
+    res = dash.tree_cfg(str(repo), json.dumps({"look_edits": {"dark": {"strip": "#111"}}}))
     assert "error" in res and "not a file" in res["error"]
 
 
@@ -459,14 +458,14 @@ def test_tree_cfg_blocks_symlink_dir_escape_preserves_bom_unknown_and_refuses_in
     outside_dir = tmp_path / "outside"
     sentinel = write(outside_dir, "config.json", {"secret": "untouched"})
     os.symlink(outside_dir, repo / ".greenlight")
-    res = dash.tree_cfg(str(repo), json.dumps({"look": {"dark": {"strip": "#111"}}}))
+    res = dash.tree_cfg(str(repo), json.dumps({"look_edits": {"dark": {"strip": "#111"}}}))
     assert "error" in res and json.loads(sentinel.read_text()) == {"secret": "untouched"}
     os.unlink(repo / ".greenlight")
 
     # New file creation respects private permissions (never bypasses umask 077); existing 0o600 and 0o644 modes preserved
     old_umask = os.umask(0o077)
     try:
-        out_new = dash.tree_cfg(str(repo), json.dumps({"look": {"dark": {"strip": "#111"}}}))
+        out_new = dash.tree_cfg(str(repo), json.dumps({"look_edits": {"dark": {"strip": "#111"}}}))
         assert out_new["ok"] and oct((repo / repo_config.LEGACY).stat().st_mode & 0o777) == "0o600"
         (repo / repo_config.LEGACY).unlink()
     finally:
@@ -476,23 +475,23 @@ def test_tree_cfg_blocks_symlink_dir_escape_preserves_bom_unknown_and_refuses_in
     bom_bytes = b"\xef\xbb\xbf" + json.dumps({"$schema": "https://example/s.json", "name": "W", "prompts": {"ci": "keep"}}).encode()
     (repo / repo_config.LEGACY).write_bytes(bom_bytes)
     os.chmod(repo / repo_config.LEGACY, 0o644)
-    out = dash.tree_cfg(str(repo), json.dumps({"look": {"dark": {"strip": "#222"}}}))
+    out = dash.tree_cfg(str(repo), json.dumps({"look_edits": {"dark": {"strip": "#222"}}}))
     assert out["ok"] and out["file"] == repo_config.LEGACY
     assert oct((repo / repo_config.LEGACY).stat().st_mode & 0o777) == "0o644"
     os.chmod(repo / repo_config.LEGACY, 0o600)
-    out = dash.tree_cfg(str(repo), json.dumps({"look": {"dark": {"strip": "#223"}}}))
+    out = dash.tree_cfg(str(repo), json.dumps({"look_edits": {"dark": {"strip": "#223"}}}))
     assert out["ok"] and oct((repo / repo_config.LEGACY).stat().st_mode & 0o777) == "0o600"
     disk = json.loads((repo / repo_config.LEGACY).read_text())
     assert disk["$schema"] == "https://example/s.json" and disk["prompts"] == {"ci": "keep"} and disk["look"] == {"dark": {"strip": "#223"}}
 
     # 10 KB legacy file (> 8 KB old cap, < 16 KB new cap) can still be saved
     write(repo, repo_config.LEGACY, {"name": "W", "setup": "x" * 9500})
-    out = dash.tree_cfg(str(repo), json.dumps({"look": {"dark": {"strip": "#333"}}}))
+    out = dash.tree_cfg(str(repo), json.dumps({"look_edits": {"dark": {"strip": "#333"}}}))
     assert out["ok"] and out["file"] == repo_config.LEGACY
 
     # Malformed existing file must be refused, not silently wiped
     write(repo, repo_config.LEGACY, "{broken json")
-    res = dash.tree_cfg(str(repo), json.dumps({"look": {"dark": {"strip": "#444"}}}))
+    res = dash.tree_cfg(str(repo), json.dumps({"look_edits": {"dark": {"strip": "#444"}}}))
     assert "error" in res and (repo / repo_config.LEGACY).read_text() == "{broken json"
 
     # Stale client with old private setup override + explicit patch never writes private setup to repo
@@ -500,7 +499,7 @@ def test_tree_cfg_blocks_symlink_dir_escape_preserves_bom_unknown_and_refuses_in
     own({"setup": "make private"})
     assert dash.repo_cfg(str(repo))["setup"] == "make private"
     (repo_config.override_dir() / "acme__widgets.json").unlink()  # user removed override elsewhere
-    out = dash.tree_cfg(str(repo), json.dumps({"look": {"dark": {"strip": "#555"}}}))
+    out = dash.tree_cfg(str(repo), json.dumps({"look_edits": {"dark": {"strip": "#555"}}}))
     assert out["ok"] and "setup" not in json.loads((repo / repo_config.LEGACY).read_text())
 
 

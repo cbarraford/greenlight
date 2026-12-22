@@ -940,16 +940,11 @@ def repo_cfg(path: str | None) -> dict[str, Any] | None:
 def _cfg_write_obj(sent: dict[str, Any], on_disk: dict[str, Any], shown: dict[str, Any]) -> dict[str, Any]:
     """What Save to repo writes: merge only keys that changed from `shown` onto the raw `on_disk` object, preserving
     unrelated/unknown/gated keys and never leaking synthetic `appearance.yours` or untouched override keys.
-    `look_edits` ({dark, light}) is the colors you set in the page: they go over the file's own look, whatever is shown.
-    An older app sends the whole `look` it shows instead: of a pair, only the colors that differ from `shown` count."""
+    `look_edits` ({dark, light}) is the colors you set in the page: they go over the file's own look, whatever is shown."""
     from _gl import repo_config  # noqa: PLC0415
 
     out = dict(on_disk)
-    edits, look = sent.get("look_edits"), sent.get("look")
-    if edits is None and isinstance(look, dict) and any(isinstance(look.get(m), dict) for m in repo_config.MODES):
-        was = repo_config.look_pair(shown.get("look"))
-        edits = {m: {k: v for k, v in (look.get(m) or {}).items() if (was.get(m) or {}).get(k) != v} for m in repo_config.MODES}
-        sent = {k: v for k, v in sent.items() if k != "look"}
+    edits = sent.get("look_edits")
     halves = {m: edits[m] for m in repo_config.MODES if edits.get(m)} if isinstance(edits, dict) else {}
     if halves:
         out["look"] = repo_config.merge(repo_config.look_pair(on_disk.get("look")), halves)
@@ -1003,6 +998,9 @@ def tree_cfg(path: str, text: str, *, source: DashDataSource | None = None) -> d
         o = None
     if not isinstance(o, dict):
         return {"error": "not a JSON object"}
+    if "look_edits" not in o and isinstance(o.get("look"), dict) and any(m in o["look"] for m in repo_config.MODES):
+        # an older app's whole look: your private colors are in it, and in Light its dark half is the light one
+        return {"error": "this version of the app can't save colors without changing the repo's others: update Greenlight, then save again"}
     gl_dir = Path(path) / ".greenlight"
     if gl_dir.is_symlink():
         return {"error": f"refusing to overwrite symlink {repo_config.FILE}"}

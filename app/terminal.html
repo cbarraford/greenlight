@@ -3485,11 +3485,15 @@ async function treeDone(o){
     else if (o.run?.active) pvTimer = setTimeout(() => previewAction("status"), 1800);
     return;
   }
-  if (o.op === "cfg") {  // Save to repo: the file is the look now, so what you sent goes (Undo brings it back)
-    if (o.error) return ask({icon: "warn", title: "Couldn't save to the repo", text: o.error, cancel: false});
+  if (o.op === "cfg") {  // Save to repo: what you sent is the file's now, so it isn't yours to save any more. What you wear doesn't change
+    const sent = saving, wore = bothWorn(); saving = null;
+    if (o.error) { lookRedraw(); return ask({icon: "warn", title: "Couldn't save to the repo", text: o.error, cancel: false}) }
     const w = wsInfo(o.path); if (w) w.cfg = o.cfg; merge();
-    const mine = lights === "own" && sentLook, left = (c, sent = {}) => Object.fromEntries(Object.entries(c).filter(([k, v]) => sent[k] !== v)); sentLook = null;
-    if (mine) { const d = left(skin, mine.dark), l = left(skinLight, mine.light); setLook(anyKey(d) || anyKey(l) ? "own" : "local", d, l, "local") }  // a color set since the click stays yours
+    const mine = lights === "own" && sent && anyKey(sent), left = (c, was = {}) => Object.fromEntries(Object.entries(c).filter(([k, v]) => was[k] !== v));
+    if (mine) {  // a color set since the click stays yours. Local Lights when that's what you wear; else (an older layout, a private color over yours) the rest is worn as it was
+      const d = left(skin, sent.dark), l = left(skinLight, sent.light), fits = sameLook({...repoLook("dark"), ...d}, wore.dark) && sameLook({...repoLook("light"), ...l}, wore.light);
+      setLook(fits && !anyKey(d) && !anyKey(l) ? "local" : "own", d, l, fits ? "local" : wore);
+    }
     toast(`Saved to ${o.path.split("/").pop()}/${o.file || ".greenlight.json"}: commit it to share`, !!mine);
     lookRedraw();
   } else if (o.op === "info") {
@@ -4911,8 +4915,9 @@ function editLook(edit){
   const own = lights === "own";
   setLook("own", {...(own ? skin : {}), ...edit.dark}, {...(own ? skinLight : {}), ...edit.light}, own ? lookBase : lights === "local" ? "local" : "default");
 }
-// a model's answer, without the colors it only repeats from what you wear: those aren't yours to save (one may be your private override's)
-const newIn = look => Object.fromEntries(["dark", "light"].map(m => { const w = worn(m); return [m, Object.fromEntries(Object.entries(look[m]).filter(([k, v]) => v.toLowerCase() !== w[k]?.toLowerCase()))] }));
+const bothWorn = () => ({dark: worn("dark"), light: worn("light")}), sameLook = (a, b) => Object.keys({...a, ...b}).every(k => a[k] === b[k]);
+// a model's answer, without the colors it only repeats from what you wore when you asked: those aren't yours to save (one may be your private override's)
+const newIn = (look, wore) => Object.fromEntries(["dark", "light"].map(m => [m, Object.fromEntries(Object.entries(look[m]).filter(([k, v]) => v.toLowerCase() !== wore[m][k]?.toLowerCase()))]));
 function undoLook(){ if (!skinHist.length) return;
   ({lights, skin, skinLight, lookBase} = skinHist[skinHist.length - 1]); skinHist = skinHist.slice(0, -1); paint(); save() }
 // Colors for this window: wear the app's or the repo's; a premade look; your words; or every color by hand. Each choice is worn at once and
@@ -4958,8 +4963,8 @@ function lookDialog(text = ""){
   const right = [], saveBtn = home && Object.assign(el("button"), {type: "button", textContent: `Save to ${repo}`});
   if (saveBtn) { saveBtn.onclick = again(() => saveToRepo(acct())); right.push(saveBtn) }
   const saveState = () => { if (!saveBtn) return;
-    const p = savePatch(acct()), halves = Object.keys(p.look_edits || {}).join(" and "); saveBtn.disabled = !anyKey(p);
-    saveBtn.title = saveBtn.disabled ? "Nothing new to save: change a color first"
+    const p = savePatch(acct()), halves = Object.keys(p.look_edits || {}).join(" and "); saveBtn.disabled = !!saving || !anyKey(p);
+    saveBtn.title = saving ? "Saving…" : saveBtn.disabled ? "Nothing new to save: change a color first"
       : `Write ${[halves && `your ${halves} colors`, p.name && "the project's name"].filter(Boolean).join(", and ")} to ${home.path}/${home.cfg_file || ".greenlight.json"}; commit it to share` };
   const redrawn = () => { undo.replaceChildren(ico("undo", 13), `Undo${skinHist.length ? ` (${skinHist.length})` : ""}`); undo.disabled = !skinHist.length; saveState() };
   document.body.append(probe);
@@ -4989,20 +4994,20 @@ function savePatch(a){
   const cfg = a.home.cfg, edits = lights === "own" ? Object.fromEntries([["dark", skin], ["light", skinLight]].filter(([, c]) => anyKey(c))) : {};
   return {...(anyKey(edits) ? {look_edits: edits} : {}), ...(!cfg?.name || a.name !== cfg.name ? {name: a.name} : {})};
 }
-let sentLook = null, askedSide = null;  // the edits a Save under way sent; the half a restyle under way was asked for
+let saving = null, asked = null;  // the edits a Save under way sent (one at a time); what you wore when you asked for the restyle under way, and its half
 function saveToRepo(a){
   const p = savePatch(a), cfg = a.home.cfg, ed = p.look_edits || {};
   // a host from before cfg_file writes the text as the whole file, so it gets the whole file
   const text = a.home.cfg_file ? p : {...cfg, name: a.name, look: {dark: {...skinOk(half(cfg?.look, "dark")), ...ed.dark}, light: {...skinOk(half(cfg?.look, "light")), ...ed.light}}};
-  sentLook = p.look_edits || null;
+  saving = ed;
   post({cmd: "tree", op: "cfg", path: a.home.path, text: JSON.stringify(text, null, 2)});
 }
 function lookRedraw(){ const a = !$("dlg").hidden && $("dlg").querySelector("#look-ask"); if (a) lookDialog(a.value) }  // the Colors dialog, if open, shows what changed under it
 function restyle(text){
   const css = getComputedStyle(document.documentElement), now = Object.entries(SKIN).map(([k, d]) => `${k} (${d}): ${css.getPropertyValue("--" + k).trim()}`).join("\n");
   const design = /^\/design\b/i.test(text), ask = text.replace(/^\/design\b\s*/i, "") || "surprise me";
-  const here = askedSide = lookSide(), other = light ? "dark" : "light";
-  restyling = true; toast(design ? "Designing a few looks…" : "Restyling…");
+  const here = lookSide(), other = light ? "dark" : "light";
+  asked = {side: here, ...bothWorn()}; restyling = true; toast(design ? "Designing a few looks…" : "Restyling…");
   const rules = "Design like a professional UI designer: one cohesive palette, not a pile of loud colors. Every look is a pair: " + `${here} is this window; ${other} is the same palette for a ${other} window (${light ? "a deep strip near #16181D, light text" : "a pale strip near #F5F3EE, dark text"}), with the same contrast rules. `  /* drift-ok: LLM prompt example */
     + `The strip should sit close to the terminal area's background (${bg}) in lightness so the window reads as one surface; tint it, don't flood it. `
     + "Text (fg) on the strip needs at least 7:1 contrast, dim at least 4.5:1. hair is a quiet line, about 12% of the way from the strip toward fg. "
@@ -5015,7 +5020,7 @@ function restyle(text){
       : "Change every variable the request needs to stay cohesive. Reply with only a JSON object: " + `{"${here}": {the variables to change (keys as above)}, "${other}": {the same look for a ${other} window, every variable}}. No prose.`)});
 }
 // /design's answer: each option a card in its own colors; choosing one previews it on the whole window, Use this keeps it
-function pickDesign(opts, title = "Pick a design"){
+function pickDesign(opts, wore, title = "Pick a design"){
   let sel = 0; const body = el("div", "dz");
   const pick = i => { sel = i; preview = {...worn(), ...opts[i].look[lookSide()]}; paint(); body.querySelectorAll("button").forEach((b, j) => b.setAttribute("aria-pressed", i === j)) };
   opts.forEach((o, i) => {
@@ -5024,7 +5029,7 @@ function pickDesign(opts, title = "Pick a design"){
     ["accent", "o", "r", "g", "b", "p", "y", "t"].forEach(k => { const d = el("i"); d.style.background = c[k] || "transparent"; dots.append(d) });
     b.onclick = () => pick(i); body.append(b);
   });
-  dlgForm(title, body, "Use this", () => { editLook(newIn(opts[sel].look)); toast("Restyled this window", true); return true }, () => { preview = null; paint() });
+  dlgForm(title, body, "Use this", () => { editLook(newIn(opts[sel].look, wore)); toast("Restyled this window", true); return true }, () => { preview = null; paint() });
   pick(0);
 }
 $("jump").onclick = () => openPalette("jump");
@@ -5094,7 +5099,7 @@ function restore(st){
     // yours as {lights, skin, skinLight, lookBase}; o: a saved layout or one of its Undo steps. Older ones kept the whole look (worn, not saved), the oldest only your edits over the repo's
     const pair = o => ({dark: skinOk(o?.dark), light: skinOk(o?.light)});
     const look = o => { const c = {skin: skinOk(o.skin), skinLight: skinOk(o.skinLight)}, b = o.lookBase;
-      return b || o.lights !== "own" ? {lights: o.lights, ...c, lookBase: b === "local" ? b : pair(b)} : {lights: "own", skin: {}, skinLight: {}, lookBase: {dark: c.skin, light: c.skinLight}} };
+      return b || o.lights !== "own" ? {lights: o.lights, ...c, lookBase: typeof b === "object" ? pair(b) : b === "local" ? b : "default"} : {lights: "own", skin: {}, skinLight: {}, lookBase: {dark: c.skin, light: c.skinLight}} };
     const was = o => ({lights: anyKey(o) ? "own" : null, skin: o, skinLight: {}, lookBase: "local"});
     ({lights, skin, skinLight, lookBase} = ["local", "default", "own"].includes(st?.lights) ? look(st) : was(skinOk(st?.skin)));
     skinHist = (st?.skinHist || []).map(h => h?.skin ? look(h) : was(skinOk(h))).slice(-30); paint(); offer();
@@ -5839,16 +5844,16 @@ $("fprev").onclick = () => findGo(-1); $("fnext").onclick = () => findGo(1); $("
 // a model's answer as a pair of halves; a single unlabeled set is for the half it was asked for
 function pairOf(o, m){ return o?.dark || o?.light ? {dark: skinOk(o.dark), light: skinOk(o.light)} : {dark: {}, light: {}, [m]: skinOk(o)} }
 function looked(out){  // the model's answer to a restyle: a JSON object of colors, maybe wrapped in prose or a fence
-  const m = askedSide || lookSide(); restyling = false; askedSide = null; let o = null; const s = String(out), a = s.indexOf("["), b = s.indexOf("{");
+  const wore = asked || {side: lookSide(), ...bothWorn()}, m = wore.side; restyling = false; asked = null; let o = null; const s = String(out), a = s.indexOf("["), b = s.indexOf("{");
   try { o = a >= 0 && (b < 0 || a < b) ? JSON.parse(s.slice(a, s.lastIndexOf("]") + 1)) : JSON.parse(s.slice(b, s.lastIndexOf("}") + 1)) } catch { }
   if (Array.isArray(o)) {  // /design: options to pick from
     const opts = o.slice(0, 6).map(d => ({name: String(d?.name || "Untitled").slice(0, 40), look: pairOf(d?.dark || d?.light ? d : d?.colors, m)})).filter(d => anyKey(d.look[m]));
     if (!opts.length) return toast("Couldn't design. No usable colors came back. Try again.");
-    $("toast").hidden = true; return pickDesign(opts);
+    $("toast").hidden = true; return pickDesign(opts, wore);
   }
   const v = pairOf(o, m);
   if (!anyKey(v[m])) return toast("Couldn't restyle. No usable colors came back. Try again.");
-  editLook(newIn(v)); toast("Restyled this window", true);
+  editLook(newIn(v, wore)); toast("Restyled this window", true);
 }
 // —— the Basement's own workspace tools: New workspace, Diff, ports, alerts, file drop, saved commands ——
 const mainOf = ws => { const p = wsInfo(ws)?.project; return p ? trees.find(w => w.main && w.project === p) : null };
