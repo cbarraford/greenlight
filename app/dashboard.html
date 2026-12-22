@@ -3542,7 +3542,7 @@ function hexAfter(main, was){
     el._z = o.going && el._st === "needs" ? o.el._z : 0;
     if (el === o.el && Math.hypot(o.x0 - el._x, o.y0 - el._y) < 1) continue;
     if (el._mv) el._mv.cancel();
-    if (Math.hypot(o.x - el._x, o.y - el._y) >= 1 || Math.abs(o.R - el._R) >= 1) moved.push([el, o]);
+    if (el === lead || el._z || Math.hypot(o.x - el._x, o.y - el._y) >= 1 || Math.abs(o.R - el._R) >= 1) moved.push([el, o]);
   }
   if (lead) lead._z = 1 + Math.max(3, ...[...was.cells.values()].map(o => o.going && o.el._z || 0));  // over one promoted a moment ago, too
   if (!still) hexRipple(moved, lead, lead || fresh[0] || (left[0] && {_x: left[0][1].x, _y: left[0][1].y}));  // reduced motion: they are already in place
@@ -3573,7 +3573,12 @@ function hexTurn(el, o, still){  // a new state floods the old one; "Needs you" 
   const hx = el.querySelector(".hx"), old = o.face ||= hexFace(o.el), d = el._R - o.el._R;
   const face = h("div", {class:"hxold", "aria-hidden":"true", style:`left:${d}px;top:${d}px;transform:scale(${el._R / o.el._R})`}, old);
   if (o.step) stepOut(o, old, o.el._R);
-  if (still) { el.append(face); thenDrop(play(face, {opacity: [1, 0]}, 150, {easing: "ease", fill: "both"}), face); return }
+  if (still) {
+    el.append(face);
+    [old, old.querySelector(".body")].forEach(e => e.getAnimations().forEach(a => a.cancel()));  // the turn before this one, begun in full motion
+    thenDrop(play(face, {opacity: [1, 0]}, 150, {easing: "ease", fill: "both"}), face);
+    return;
+  }
   if (el._st === "needs") {
     el.append(face);
     // opacity: WebKit keeps painting a layer turned edge-on

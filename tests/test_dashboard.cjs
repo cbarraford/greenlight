@@ -7434,12 +7434,13 @@ test("board motion: landing on the shelf flies to the chip; a chip behind +N mor
     const mid = e => { const r = e.getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2] };
     const face = document.querySelector("#hexfx > div > .hx"), chip = document.querySelector("#main .shelf .chip"), go = face.getAnimations()[0], from = mid(face);
     const shown = chip.getAnimations().map(a => [a.effect.getTiming().duration, a.effect.getKeyframes()[0].opacity]);
-    const end = go.effect.getKeyframes().at(-1).transform;
+    const end = go.effect.getKeyframes().at(-1).transform, {duration, delay} = go.effect.getTiming();
     go.cancel(); face.style.transform = end;  // where it lands, whatever the clock says
     const at = mid(face), to = mid(chip);
-    return {ring: !!document.querySelector("#hexfx .ring"), shown, off: Math.hypot(at[0] - to[0], at[1] - to[1]), went: Math.hypot(from[0] - to[0], from[1] - to[1])};
+    return {ring: !!document.querySelector("#hexfx .ring"), shown, time: [duration, delay], off: Math.hypot(at[0] - to[0], at[1] - to[1]), went: Math.hypot(from[0] - to[0], from[1] - to[1])};
   }, {...SNAP, pucks: [a, done]});
   assert.ok(!fly.ring && fly.went > 50 && fly.off < 2, `it travels into its chip: ${JSON.stringify(fly)}`);
+  assert.deepEqual(fly.time, [320, 0]);
   assert.deepEqual(fly.shown, [[150, "0"]], "the chip fades in under it");
   assert.deepEqual(await settled(page), CLEAN);
   const crowd = Array.from({length: 40}, (_, i) => idleHex("a-long-shelf-name-" + i, "done"));
@@ -7542,6 +7543,20 @@ test("board motion: a refresh that redraws a hex picks its trace or flip up wher
   await boardTo(page, [a, b]); await settled(page);
   assert.deepEqual(await switched(true, [a, ask], [{...a, why: "another reason"}, ask]), over, "reduced motion: the flip played on in a hex kept as it was");
   await boardTo(page, [a]); await settled(page);
+  await boardTo(page, [a, b]); await settled(page);
+  for (const [what, first, next] of [["flip", ask, b], ["flood", work, b]]) {  // its state changes again in the same refresh
+    const turns = await page.evaluate(([s1, s2]) => {
+      const real = window.matchMedia;
+      window.mc.update(s1);
+      window.matchMedia = q => /reduced-motion/.test(q) ? {matches: true} : real.call(window, q);
+      window.mc.update(s2);
+      window.matchMedia = real;
+      return document.querySelector(".cell[data-name='m-b']").getAnimations({subtree: true}).filter(a => a.playState === "running" && !(a instanceof CSSAnimation) && a.effect.getKeyframes().some(k => k.transform && k.transform !== "none")).length;
+    }, [first, next].map(p => ({...SNAP, pucks: [a, p]})));
+    assert.equal(turns, 0, `reduced motion: the ${what} before it played on in the old face`);
+    assert.deepEqual(await settled(page), CLEAN);
+  }
+  await boardTo(page, [a]); await settled(page);
   assert.deepEqual(await switched(false, [a, b], [a, {...b, why: "another reason"}]), over, "motion back on: a hex that had faded in traced in again");
   assert.deepEqual(await settled(page), CLEAN);
 });
@@ -7591,18 +7606,19 @@ test("board motion: hexes start from where they stood when the agent strip above
   const shrunk = await page.evaluate(([s1, s2]) => {  // the agent stops as the board shrinks its hex, then a neighbour is done mid-move
     window.mc.update(s1);
     const step = document.querySelector(".cell[data-name='m-0'] .step"), el = document.querySelector(".cell[data-name='m-1']");
-    const light = Math.abs(step.getBoundingClientRect().width - step.parentElement.getBoundingClientRect().width);
+    const s = step.getBoundingClientRect(), hx = step.parentElement.getBoundingClientRect(), light = Math.max(Math.abs(s.width - hx.width), Math.abs(s.height - hx.height));
     el._mv.pause(); el._mv.currentTime = 0; el._mv.play();
     window.mc.update(s2);
     const mid = e => { const r = e.getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2] };
     const face = document.querySelector("#hexfx > div > .hx"), chip = document.querySelector("#main .shelf .chip"), go = face.getAnimations()[0], k = face.parentElement.getBoundingClientRect().width / face.offsetWidth;
-    const end = go.effect.getKeyframes().at(-1).transform;
+    const end = go.effect.getKeyframes().at(-1).transform, {duration, delay} = go.effect.getTiming();
     go.cancel(); face.style.transform = end;  // where it lands, whatever the clock says
     const at = mid(face), to = mid(chip);
-    return {k, light, off: Math.hypot(at[0] - to[0], at[1] - to[1])};
+    return {k, light, time: [duration, delay], off: Math.hypot(at[0] - to[0], at[1] - to[1])};
   }, [{...SNAP, pucks: [{...busy, agent: {...busy.agent, state: "idle"}}, ...few.slice(1), ...crowd]}, {...SNAP, pucks: [{...busy, agent: {...busy.agent, state: "idle"}}, {...few[1], state: "done"}, few[2], ...crowd]}]);
   assert.ok(shrunk.k > 1.05, `the fixture must catch it mid-shrink: ${JSON.stringify(shrunk)}`);
   assert.ok(shrunk.light < 1, `the fading segment kept the old size: ${JSON.stringify(shrunk)}`);
+  assert.deepEqual(shrunk.time, [320, 0]);
   assert.ok(shrunk.off < 2, `it missed its chip: ${JSON.stringify(shrunk)}`);
   assert.deepEqual(await settled(page), CLEAN);
 });
@@ -7617,21 +7633,19 @@ test("board motion: an open card follows its hex, a flipping hex takes clicks, a
   await page.mouse.move(at[0], at[1]);  // reading the card as its hex is promoted
   assert.ok(await page.$("#hcard[data-name='m-6']:hover"), "the fixture must hold the card open");
   const from = await page.$eval(".cell[data-name='m-6']", e => [e._x, e._y]);
-  const up = await page.evaluate(s => {  // all in one go: moved out from under the pointer, the card may close
-    window.mc.update(s);
-    const el = document.querySelector(".cell[data-name='m-6']"), f = el.parentElement.getBoundingClientRect(), card = document.getElementById("hcard"), left = parseFloat(card.style.left), x = f.left + el._x;
-    return {at: [el._x, el._y], z: +getComputedStyle(el).zIndex, off: Math.min(Math.abs(left - x - el._R - 10), Math.abs(x - el._R - left - card.offsetWidth - 10))};
-  }, {...SNAP, pucks: set.map((p, i) => i === 6 ? needs(p) : p)});
+  // promoted, then redrawn while it is still on its way: all in one go, as a card moved out from under the pointer may close
+  const [up, again] = await page.evaluate(([s1, s2]) => {
+    const look = s => {
+      window.mc.update(s);
+      const el = document.querySelector(".cell[data-name='m-6']"), f = el.parentElement.getBoundingClientRect(), card = document.getElementById("hcard"), left = parseFloat(card.style.left), x = f.left + el._x;
+      return {at: [el._x, el._y], moving: el._mv?.playState === "running", z: +getComputedStyle(el).zIndex, off: Math.min(Math.abs(left - x - el._R - 10), Math.abs(x - el._R - left - card.offsetWidth - 10))};
+    };
+    return [look(s1), look(s2)];
+  }, ["", "another reason"].map(why => ({...SNAP, pucks: set.map((p, i) => i === 6 ? needs(p, why) : p)})));
   assert.notDeepEqual(up.at, from, "the fixture must move the hex");
   assert.ok(up.off < 2, `the card is ${up.off}px off where its hex will stand`);
-  assert.equal(up.z, 4);
-  const again = await page.evaluate(s => {  // the same hex redrawn while it is still on its way
-    const el = document.querySelector(".cell[data-name='m-6']");
-    el._mv.pause(); el._mv.currentTime = 0; el._mv.play();
-    window.mc.update(s);
-    return +getComputedStyle(document.querySelector(".cell[data-name='m-6']")).zIndex;
-  }, {...SNAP, pucks: set.map((p, i) => i === 6 ? needs(p, "another reason") : p)});
-  assert.equal(again, 4, "a redraw put the promoted hex under the others");
+  assert.ok(again.moving && again.off < 2, `redrawn on its way, the card is ${again.off}px off`);
+  assert.deepEqual([up.z, again.z], [4, 4], "a redraw put the promoted hex under the others");
   assert.deepEqual(await settled(page), CLEAN);
   await boardTo(page, set); await settled(page);
   const two = await page.evaluate(([s1, s2]) => {  // a second one promoted while the first is on its way
@@ -7640,6 +7654,17 @@ test("board motion: an open card follows its hex, a flipping hex takes clicks, a
     return ["m-6", "m-5"].map(n => +getComputedStyle(document.querySelector(`.cell[data-name='${n}']`)).zIndex);
   }, [{...SNAP, pucks: set.map((p, i) => i === 6 ? needs(p) : p)}, {...SNAP, pucks: set.map((p, i) => i >= 5 ? needs(p) : p)}]);
   assert.ok(two[1] > two[0], `the last one promoted is on top: ${two}`);
+  assert.deepEqual(await settled(page), CLEAN);
+  const row = ["a", "b", "c"].map(n => idleHex("r-" + n, "raised", {step: n}));
+  await boardTo(page, row); await settled(page);
+  const stay = await page.evaluate(([s1, s2]) => {  // the second is already where it belongs
+    window.mc.update(s1);
+    const el = n => document.querySelector(`.cell[data-name='r-${n}']`), was = [el("a")._x, el("a")._y];
+    const from = el("a")._mv && new DOMMatrix(getComputedStyle(el("a")).transform);
+    window.mc.update(s2);
+    return {still: Math.hypot(was[0] + (from ? from.e : 0) - el("a")._x, was[1] + (from ? from.f : 0) - el("a")._y) < 1, a: +getComputedStyle(el("a")).zIndex, c: +getComputedStyle(el("c")).zIndex};
+  }, [[row[0], row[1], {...row[2], state: "needs"}], [{...row[0], state: "needs"}, row[1], {...row[2], state: "needs"}]].map(pucks => ({...SNAP, pucks})));
+  assert.ok(stay.still && stay.a > stay.c, `promoted where it stands, it is still on top: ${JSON.stringify(stay)}`);
   assert.deepEqual(await settled(page), CLEAN);
   await page.mouse.move(5, 5); await page.evaluate(() => hideCard());
   await boardTo(page, [set[0]]); await settled(page);
