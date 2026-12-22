@@ -7,7 +7,9 @@ enum ModelDiscovery {
 
     /// Whether `model` is in the list. True until the list has loaded: a missing model means nothing before that.
     func lists(_ model: String, in raw: [(String, String)]) -> Bool {
-        self != .loaded || raw.contains { $0.1 == model || modelRouteKey($0.1) == modelRouteKey(model) }
+        // An id that names its effort must be there at that effort: one level can go while another stays
+        let want = routeModel(model), key = modelRouteKey(model), anyEffort = splitBakedEffort(id: model, name: "").bakedEffort == nil
+        return self != .loaded || raw.contains { routeModel($0.1) == want || (anyEffort && modelRouteKey($0.1) == key) }
     }
 }
 
@@ -393,6 +395,14 @@ struct ModelChoice: Identifiable, Equatable, Sendable {
     func bakedEffort(for modelId: String) -> String? {
         bakedVariants.first { $0.value == modelId }?.key
     }
+
+    /// Without the efforts whose id isn't in `live`, unless none is: a saved one still matches, but isn't chosen again.
+    func offering(_ live: Set<String>) -> ModelChoice {
+        let on = supportedEfforts.filter { bakedVariants[$0].map(live.contains) ?? true }
+        return on.isEmpty ? self : ModelChoice(id: id, name: name, manufacturer: manufacturer, harness: harness, icon: icon, bakedVariants: bakedVariants, supportedEfforts: on)
+    }
+    /// Whether there's another effort to change `effort` to.
+    func hasOtherEffort(than effort: String) -> Bool { supportedEfforts.contains { $0 != effort } }
 
     /// Concrete `(modelId, effort)` pair when choosing this model with `desiredEffort`.
     func resolve(desiredEffort: String) -> (modelId: String, effort: String) {
@@ -826,7 +836,8 @@ func buildModelRows(from raw: [(String, String)], using: [String], where keep: (
     var list = raw.filter { keep($0.1) }
     for id in using where !id.isEmpty && keep(id) && !list.contains(where: { $0.1 == id }) { list.append((id, id)) }
     var rows = [ModelRow](), at = [String: Int]()
-    for choice in buildModelCatalog(from: list, current: "").flatMap(\.choices) {
+    let live = Set(raw.map(\.1))
+    for choice in buildModelCatalog(from: list, current: "").flatMap(\.choices).map({ $0.offering(live) }) {
         let key = modelKey(choice.id)
         if let i = at[key] { rows[i].routes.append(choice); continue }
         at[key] = rows.count
@@ -887,6 +898,8 @@ struct ModelChain: Equatable, Sendable {
 
     var failovers: [ModelFallback]? { automatic ? nil : Array(entries.dropFirst()) }
     func index(of key: String) -> Int? { entries.firstIndex { modelKey($0.model) == key } }
+    /// The entry `pick` stands for: on its own route first (a chain saved before the picker can have the model on two routes).
+    func index(for pick: ModelFallback) -> Int? { entries.firstIndex { $0.id == pick.id } ?? index(of: modelKey(pick.model)) }
 
     /// What a picker row takes: the favorite as starred, else the model as the chain has it, else its best route at `effort`.
     func pick(_ row: ModelRow, _ favorite: ModelFavorite?, effort: String) -> ModelFallback {
@@ -899,8 +912,7 @@ struct ModelChain: Equatable, Sendable {
     /// Makes `pick` the model: moved up if it's a failover already, else in place of the current one.
     /// `exact` (a favorite): with `pick`'s own effort and route, not the ones it has in the chain.
     mutating func use(_ pick: ModelFallback, exact: Bool = false) {
-        // Its own route first: a chain saved before the picker can have the model on two routes
-        guard let i = entries.firstIndex(where: { $0.id == pick.id }) ?? index(of: modelKey(pick.model)) else { entries[0] = pick; return }
+        guard let i = index(for: pick) else { entries[0] = pick; return }
         let old = entries.remove(at: i)
         entries.insert(exact ? pick : old, at: 0)
     }

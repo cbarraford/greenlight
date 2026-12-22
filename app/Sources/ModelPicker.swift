@@ -191,7 +191,7 @@ struct ModelPicker: View {
     }
 
     private func modelRow(_ row: ModelRow, favorite: ModelFavorite?, _ r: ModelPickerRequest, _ chain: ModelChain) -> some View {
-        let at = chain.index(of: row.id), pick = chain.pick(row, favorite, effort: r.effort.wrappedValue)
+        let pick = chain.pick(row, favorite, effort: r.effort.wrappedValue), at = chain.index(for: pick)
         let used = at == 0 && (favorite == nil || chain.entries[0] == pick)  // a favorite is its model at its own effort
         let id = (favorite.map { "\($0.model)@\($0.effort)" } ?? "") + row.id
         let offered = telemetry.modelDiscovery.lists(pick.model, in: telemetry.availableModels)
@@ -208,7 +208,7 @@ struct ModelPicker: View {
             }
             .buttonStyle(.plain).background(UITestTag(id: "\(favorite == nil ? "use" : "favorite"):\(row.id)")).help(pick.model)
             .accessibilityLabel("Use \(row.name), \(detail)").accessibilityAddTraits(used ? .isSelected : [])
-            star(row, ModelFavorite(model: pick.model, effort: pick.effort)).background(UITestTag(id: "\(favorite == nil ? "star" : "unstar"):\(row.id)"))
+            star(row, favorite ?? ModelFavorite(model: pick.model, effort: pick.effort)).background(UITestTag(id: "\(favorite == nil ? "star" : "unstar"):\(row.id)"))
             place(row, at, used, pick, r)
         }
         .padding(.leading, DS.Space.s8).padding(.trailing, DS.Space.s4)
@@ -325,7 +325,7 @@ struct ModelPicker: View {
     }
 
     @ViewBuilder private func details(_ i: Int, _ e: ModelFallback, _ effort: String, _ choice: ModelChoice?, _ row: ModelRow?, _ r: ModelPickerRequest) -> some View {
-        if let choice, choice.supportsEffortSlider {
+        if let choice, choice.hasOtherEffort(than: effort) {
             title("Effort")
             Picker("Effort", selection: Binding(get: { effort }, set: { set(i, choice, $0, r) })) {
                 ForEach(choice.supportedEfforts, id: \.self) { Text(effortName($0)).tag($0) }
