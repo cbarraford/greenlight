@@ -1013,18 +1013,27 @@ def verify_settings_controls(ui: uitest.UITestSession, shot_dir: Path) -> None:
     wait_for_settings("Appearance rendered", lambda s: s["tab"] == "Appearance" and s["formKeys"] >= 10)
     click_form(2)  # Dark
     wait_for_settings("Dark selected", lambda s: s["appearance"] == "dark")
-    click_form(4)  # Teal
+    click_form(5)  # Phosphor, after Forest and Night shift (§2.6)
+    wait_for_settings("Phosphor selected", lambda s: s["theme"] == "phosphor")
+    capture("appearance-phosphor-dark")
+    click_form(8)  # Teal, after the three themes, Advanced colours and Signal
     picked = wait_for_settings("Teal selected", lambda s: s["accent"] == "teal")
     capture("appearance-dark")
+    click_form(6)  # Advanced colours: a light and a dark well per key colour
+    wait_for_settings("Advanced colours open", lambda s: s["formKeys"] >= picked["formKeys"] + 20)
+    capture("appearance-advanced")
+    click_form(6)  # and closed again
+    wait_for_settings("Advanced colours closed", lambda s: s["formKeys"] == picked["formKeys"])
     click_form(-3)  # Fonts, immediately before Terminal theme and Dashboard
     expanded = wait_for_settings("both font menus open", lambda s: s["formKeys"] >= picked["formKeys"] + 2)
-    click_form(6)  # Show preview
+    click_form(10)  # Show preview
     wait_for_settings("preview shown", lambda s: s["formHeight"] > expanded["formHeight"])
     assert ui.action("scroll", window="settings", height=260)["ok"]
     capture("appearance-preview")
     assert ui.action("textSize", to=17)["ok"]
     press(ui, "click:SettingsWindowView~0@settings")  # Reset appearance stays pinned while scrolling
-    wait_for_settings("reset appearance", lambda s: s["accent"] == "signal" and s["appearance"] == "auto" and s["size"] == 13)
+    wait_for_settings("reset appearance", lambda s: s["accent"] == "signal" and s["appearance"] == "auto" and s["size"] == 13
+                      and s["theme"] == "forest" and not s["custom"])
 
     press(ui, "find@settings")
     press(ui, *[f"key:{c}@settings" for c in "xyzzy"])
