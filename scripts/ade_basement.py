@@ -377,6 +377,18 @@ def screen(handle):
     return out.splitlines()
 
 
+def prompt_gone(handle, kind):
+    """True when the pane, read twice, shows no prompt that stops kind's agent on you: a read that caught it mid-redraw, or a
+    pane that went away, proves nothing."""
+    def clear():
+        tail = screen(handle)
+        return bool(tail) and any(x.strip() for x in tail) and state("✳" if kind == "claude" else "", tail, kind) != "waiting"
+    if not clear():
+        return False
+    time.sleep(0.25)
+    return clear()
+
+
 _STATE_PRIO = {"done": 0, "working": 1, "waiting": 2}
 _TITLE_PREFIX = {"codex": "⌬ ", "agy": "◈ "}
 
