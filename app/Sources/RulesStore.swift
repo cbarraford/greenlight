@@ -13,6 +13,8 @@ struct RepoConfigKey: Identifiable, Equatable {
     var id: String { key }
     let key: String, value: String, source: String, kind: String, choices: [String]
     let repo: String?, yours: String?, managed: String, held: Bool
+    /// What the row's field edits: of an object (its layers merge) your part alone, none yet if unset, or a save would make the repo's yours too.
+    var editable: String { kind == "json" && value.hasPrefix("{") ? yours ?? "" : value }
 
     init(_ j: [String: Any]) {
         key = j["key"] as? String ?? ""; source = j["source"] as? String ?? ""; kind = j["kind"] as? String ?? "text"

@@ -1014,6 +1014,12 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     check("repo-config: RepoConfigKey.text distinguishes CFBoolean from NSNumber int and formats null",
           numKey.value == "1" && boolKey.value == "true" && nullKey.value == "")
 
+    let lookKey = RepoConfigKey(["key": "look", "kind": "json", "source": "you", "value": ["dark": ["accent": "#c0ffee", "strip": "#112233"]],
+                                 "repo": ["dark": ["strip": "#112233"]], "yours": ["dark": ["accent": "#c0ffee"]]])
+    let repoLook = RepoConfigKey(["key": "look", "kind": "json", "source": "repo", "value": ["strip": "#112233"], "repo": ["strip": "#112233"]])
+    check("repo-config: a layered object shows what's in use, and its field edits only your part",
+          lookKey.editable == ##"{"dark":{"accent":"#c0ffee"}}"## && lookKey.value.contains("strip") && repoLook.editable.isEmpty && numKey.editable == "1")
+
     var pendingCfgDone: ((RPCResult) -> Void)?
     var deferReset = false
     var pendingResetDone: ((RPCResult) -> Void)?

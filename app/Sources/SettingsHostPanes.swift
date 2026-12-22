@@ -742,6 +742,7 @@ extension SettingsView {
     func cfgHint(_ k: RepoConfigKey) -> String {
         var parts = [Self.cfgSources[k.source] ?? k.source]
         if let r = k.repo, k.source != "repo" { parts.append("repo: \(r.isEmpty ? "none" : Self.short(r))") }
+        if k.managed.isEmpty && k.editable != k.value { parts.append("in use: \(Self.short(k.value))") }  // the field holds only your part of it
         if k.held { parts.append("waiting on your approval (trust.py)") }
         if !k.managed.isEmpty { parts.append("change it in \(k.managed)") }
         return parts.joined(separator: " · ")
@@ -774,12 +775,12 @@ extension SettingsView {
                 ForEach(k.choices, id: \.self) { Text($0).tag($0) }
             }.labelsHidden().fixedSize().disabled(rs.busy)
         default:
-            let draft = Binding(get: { rs.cfgDraft[k.key] ?? k.value }, set: { rs.cfgDraft[k.key] = $0 })
+            let draft = Binding(get: { rs.cfgDraft[k.key] ?? k.editable }, set: { rs.cfgDraft[k.key] = $0 })
             TextField(k.kind == "json" ? "JSON" : "not set", text: draft).textFieldStyle(DSField())
                 .font(sys(size: DS.TypeRole.label.size, design: .monospaced))
                 .onSubmit { if !rs.busy { rs.setConfig(k.key, draft.wrappedValue, raw: k.kind == "text") } }
                 .accessibilityLabel(k.key)
-            if let d = rs.cfgDraft[k.key], d != k.value {
+            if let d = rs.cfgDraft[k.key], d != k.editable {
                 Button("Save") { rs.setConfig(k.key, d, raw: k.kind == "text") }.disabled(rs.busy)
             }
         }

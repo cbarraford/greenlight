@@ -4998,16 +4998,17 @@ function lookDialog(text = ""){
   }, () => { preview = null; paint() }, {cls: "big cc", sub: "Sidebar, tabs and menus. Terminals keep their own colors.", head: [seg], left: [undo], right, done: true});
   box.focus();
 }
-// what Save to repo has to write: only the colors you set (never one you just wear: it may be your private override's), and the project's name if the file lacks it
+// what Save to repo has to write: only the colors you set (never one you just wear: it may be your private override's), and, for a project you
+// named in the app, its name if the repo has none (any other name is some checkout's cfg.name, trimmed and cut: maybe your private override's)
 function savePatch(a){
   const cfg = a.home.cfg, edits = lights === "own" ? Object.fromEntries([["dark", skin], ["light", skinLight]].filter(([, c]) => anyKey(c))) : {};
-  return {...(anyKey(edits) ? {look_edits: edits} : {}), ...(!cfg?.name || a.name !== cfg.name ? {name: a.name} : {})};
+  return {...(anyKey(edits) ? {look_edits: edits} : {}), ...(a.own && cfg?.name == null ? {name: a.name} : {})};
 }
 let saving = null, asked = null;  // the edits a Save under way sent (one at a time); what you wore when you asked for the restyle under way, and its half
 function saveToRepo(a){
   const p = savePatch(a), cfg = a.home.cfg, ed = p.look_edits || {};
   // a host from before cfg_file writes the text as the whole file, so it gets the whole file
-  const text = a.home.cfg_file ? p : {...cfg, name: a.name, look: {dark: {...skinOk(half(cfg?.look, "dark")), ...ed.dark}, light: {...skinOk(half(cfg?.look, "light")), ...ed.light}}};
+  const text = a.home.cfg_file ? p : {...(a.own ? {name: a.name} : {}), ...cfg, look: {dark: {...skinOk(half(cfg?.look, "dark")), ...ed.dark}, light: {...skinOk(half(cfg?.look, "light")), ...ed.light}}};
   saving = ed;
   post({cmd: "tree", op: "cfg", path: a.home.path, text: JSON.stringify(text, null, 2)});
 }

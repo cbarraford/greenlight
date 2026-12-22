@@ -159,6 +159,59 @@ def test_save_to_repo_writes_only_the_look_colors_you_set(repo, monkeypatch):
     assert "update Greenlight" in out["error"] and (repo / repo_config.FILE).read_text() == before
 
 
+@pytest.mark.parametrize(("theirs", "mine", "sent"), [
+    ("Widgets", "Private Label ", "Private Label"),  # the page's project name is your override's, trimmed
+    ("Widgets", "", "Team"),  # a project of your own, named in the app
+    ("Widgets", None, "Team"),
+    (None, "Private Label ", "Private Label"),
+])
+def test_save_to_repo_never_replaces_a_name_or_writes_your_private_one(repo, monkeypatch, theirs, mine, sent):
+    monkeypatch.setattr(dash, "tree", lambda _p: (None, {"isMainWorktree": True}))
+    disk = {**({"name": theirs} if theirs else {}), "look": {"dark": {"strip": "#112233"}, "light": {"strip": "#fefefe"}}, "host": "devbox"}
+    write(repo, repo_config.FILE, disk)
+    if mine is not None:
+        own({"name": mine})
+    out = dash.tree_cfg(str(repo), json.dumps({"look_edits": {"dark": {"strip": "#223344"}}, "name": sent}))
+    assert out["ok"]
+    assert json.loads((repo / repo_config.FILE).read_text()) == {**disk, "look": {**disk["look"], "dark": {"strip": "#223344"}}}
+
+
+def test_save_to_repo_keeps_the_legacy_files_name(repo, monkeypatch):
+    monkeypatch.setattr(dash, "tree", lambda _p: (None, {"isMainWorktree": True}))
+    write(repo, repo_config.LEGACY, {"name": "Widgets"})
+    write(repo, repo_config.FILE, {"host": "devbox"})
+    own({"name": ""})
+    assert dash.tree_cfg(str(repo), json.dumps({"name": "Team"}))["ok"]
+    assert json.loads((repo / repo_config.FILE).read_text()) == {"host": "devbox"}
+
+
+def test_save_to_repo_keeps_the_name_of_a_file_that_fails_validation(repo, monkeypatch):
+    monkeypatch.setattr(dash, "tree", lambda _p: (None, {"isMainWorktree": True}))
+    deep: dict = {}
+    for _ in range(repo_config.MAX_DEPTH + 2):
+        deep = {"x": deep}
+    write(repo, repo_config.FILE, {"name": "Widgets", "later": deep})
+    assert not (dash.repo_cfg(str(repo)) or {}).get("name")
+    assert dash.tree_cfg(str(repo), json.dumps({"name": "Team"}))["ok"]
+    assert json.loads((repo / repo_config.FILE).read_text()) == {"name": "Widgets", "later": deep}
+
+
+@pytest.mark.parametrize(("theirs", "mine"), [
+    ({"dark": {"strip": "#112233"}, "light": {"strip": "#fefefe"}}, {"dark": {"accent": "#c0ffee"}}),
+    ({"strip": "#112233"}, {"light": {"accent": "#c0ffee"}}),  # a flat look is the dark half
+    ({"strip": "#112233"}, None),
+    (None, {"dark": {"accent": "#c0ffee"}}),
+])
+def test_config_look_row_is_the_look_the_sidebar_gets(repo, theirs, mine):
+    write(repo, repo_config.FILE, {"hosts": {"mini": {"a": 1}}, **({"look": theirs} if theirs else {})})
+    own({"hosts": {"gpu": {"b": 2}}, **({"look": mine} if mine else {})})
+    rows = {k["key"]: k for k in _settings("repo-config-get", "widgets", "", repo)["keys"]}
+    shown = dash.repo_cfg(str(repo))
+    assert rows["look"]["value"] == shown["look"] and rows["hosts"]["value"] == shown["hosts"] == {"mini": {"a": 1}, "gpu": {"b": 2}}
+    assert rows["look"].get("yours") == mine and rows["look"].get("repo") == theirs
+    assert rows["look"]["source"] == ("you" if mine else "repo")
+
+
 def test_flat_look_is_the_dark_half_when_layered_or_saved(repo, monkeypatch):
     monkeypatch.setattr(dash, "tree", lambda _p: (None, {"isMainWorktree": True}))
     write(repo, repo_config.LEGACY, {"look": {"strip": "#111111", "fg": "#eeeeee"}})

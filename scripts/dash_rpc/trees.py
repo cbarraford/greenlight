@@ -940,7 +940,8 @@ def repo_cfg(path: str | None) -> dict[str, Any] | None:
 def _cfg_write_obj(sent: dict[str, Any], on_disk: dict[str, Any], shown: dict[str, Any]) -> dict[str, Any]:
     """What Save to repo writes: merge only keys that changed from `shown` onto the raw `on_disk` object, preserving
     unrelated/unknown/gated keys and never leaking synthetic `appearance.yours` or untouched override keys.
-    `look_edits` ({dark, light}) is the colors you set in the page: they go over the file's own look, whatever is shown."""
+    `look_edits` ({dark, light}) is the colors you set in the page: they go over the file's own look, whatever is shown.
+    `name` only fills in for a repo with none: the page's is its project's, maybe your override's, trimmed or cut."""
     from _gl import repo_config  # noqa: PLC0415
 
     out = dict(on_disk)
@@ -951,7 +952,7 @@ def _cfg_write_obj(sent: dict[str, Any], on_disk: dict[str, Any], shown: dict[st
     for k, v in sent.items():
         if k == "look_edits":
             continue
-        if k in shown and shown[k] == v:
+        if k in shown and shown[k] == v or k == "name" and (k in shown or k in on_disk):  # on_disk: a file that fails validation shows none
             continue
         if k == "appearance" and isinstance(v, dict):
             v = {ak: av for ak, av in v.items() if ak != "yours"}

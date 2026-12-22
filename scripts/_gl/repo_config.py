@@ -921,6 +921,11 @@ def _row(key: str, ctx: dict[str, Any]) -> dict[str, Any] | None:
     if _kind_of(key) == "json" and key in ("web", "ios", "macos"):
         for _, v in on:
             value = {**(value or {}), **(v if isinstance(v, dict) else {})}
+    elif on and key in ("look", "hosts"):  # layered as resolved() does, so the row shows what the sidebar gets
+        eff: dict[str, Any] = {}
+        for _, v in on:
+            eff = _layer(eff, {key: v})
+        value = eff[key]
     elif on:
         value = on[-1][1]
     gated = key.split(".", 1)[0] in TRUST_GATED

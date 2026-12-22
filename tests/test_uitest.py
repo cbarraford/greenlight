@@ -1161,6 +1161,51 @@ def verify_repo_config_typing(ui: uitest.UITestSession, shot_dir: Path) -> None:
     print("ok  Settings › Repositories › Config keeps the keyboard and the text while Save and Reset appear, at 1000, 820 and 1400pt")
 
 
+def verify_repo_config_layered_edit(ui: uitest.UITestSession, shot_dir: Path) -> None:
+    """Settings › Repositories › Config, `look` set in the repo and in your override: the field edits only your part (#785), so
+    typing into it and saving never writes the repo's colors into your override."""
+    assert ui.home and ui.root
+    main, own = ui.root / "repos" / "widgets" / ".greenlight", ui.home / "repos" / "acme__widgets.json"
+    main.mkdir(exist_ok=True)
+    own.parent.mkdir(exist_ok=True)
+    (main / "config.json").write_text(json.dumps({"name": "Widgets", "look": {"dark": {"strip": "#112233"}, "light": {"strip": "#fefefe"}}}))
+    own.write_text(json.dumps({"look": {"dark": {"accent": "#c0ffee"}}}))
+
+    def looks() -> list:
+        return [json.loads(f.read_text()).get("look") for f in own.parent.glob("*.json")]
+
+    try:
+        assert ui.action("openSettings", tab="General")["ok"]
+        assert ui.action("resize", window="settings", width=1000, height=720)["width"] == 1000
+        assert ui.action("openSettings", path="widgets/config")["ok"]
+        deadline = time.time() + 25
+        while (r := ui.action("settingsFit"))["switches"] < 4 and time.time() < deadline:
+            time.sleep(0.2)
+        assert r["switches"] >= 4, ("repo config tab did not load", r)
+        press(ui, "find@settings")
+        time.sleep(0.5)
+        for _ in ("name", "host", "setup", "teardown", "look"):  # the form's text fields, in order
+            press(ui, "key:tab@settings")
+            time.sleep(0.3)
+        press(ui, "key:right@settings", "key:left@settings", "key:left@settings")  # to the end of its text, then inside its last two braces
+        assert ui.action("composerText", window="settings", text=',"strip":"#223344"')["ok"]
+        time.sleep(0.5)
+        shot = shot_dir / "settings-repo-config-layered-look.png"
+        assert ui.screenshot(shot, window="settings")["ok"]
+        assert_png(shot)
+        want = [{"dark": {"accent": "#c0ffee", "strip": "#223344"}}]
+        deadline = time.time() + 20
+        while looks() != want and time.time() < deadline:
+            press(ui, "key:return@settings")
+            time.sleep(1.5)
+        assert looks() == want, looks()
+    finally:
+        shutil.rmtree(main, ignore_errors=True)
+        shutil.rmtree(own.parent, ignore_errors=True)
+    assert ui.action("closeSettings")["ok"]
+    print("ok  Settings › Repositories › Config edits only your part of a look the repo sets too")
+
+
 def verify_settings_fit(ui1: uitest.UITestSession, shot_dir: Path) -> None:
     """Issue 372: at Settings' minimum width every pane fits inside the window (light and dark, and every Repositories sub-view),
     and a ~60-character failover in the chat model's row (in the list, picked, saved but no longer listed) never pushes it
@@ -3726,6 +3771,7 @@ def main() -> None:
         verify_resize_rescan_and_settings(ui1, shot_dir)
         verify_gemini_settings(ui1, shot_dir)
         verify_repo_config_typing(ui1, shot_dir)
+        verify_repo_config_layered_edit(ui1, shot_dir)
         # The two Settings passes use separate app instances and can overlap.
         primary_settings = executor.submit(verify_settings_fit, ui1, shot_dir)
 

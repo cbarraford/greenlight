@@ -1701,6 +1701,51 @@ test("Save to repo, on disk: only the palette you changed is written, in Dark an
   } finally { fs.rmSync(tmp, {recursive: true, force: true}) }
 });
 
+// the whole shared file after a color edit, not just its look: the page's name for the project may be your private one, trimmed or cut
+test("Save to repo, on disk: a color edit never touches the project's name, however your private one is written", async page => {
+  const {execFileSync} = require("child_process");
+  const b = page.context().browser(), tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "term-name-"))), home = path.join(tmp, "home"), repo = path.join(tmp, "widgets");
+  const file = path.join(repo, ".greenlight/config.json"), env = {...process.env, GREENLIGHT_HOME: home, GREENLIGHT_ADE: "native", GREENLIGHT_USAGE: "off", GREENLIGHT_TMUX_SOCKET: "gl-name-" + process.pid};
+  const dash = (args, input = "") => JSON.parse(execFileSync("python3", [path.join(__dirname, "../scripts/dash.py"), ...args], {env, input, encoding: "utf8"}));
+  const LOOK = {dark: {strip: "#112233"}, light: {strip: "#fefefe"}}, saveBtn = "#dlg button:has-text('Save to widgets')", STRIP = "#dlg input[aria-label='sidebar and tab strip background']";
+  try {
+    fs.mkdirSync(home); fs.mkdirSync(path.dirname(file), {recursive: true});
+    execFileSync("git", ["init", "-q", "-b", "main", repo]); execFileSync("git", ["-C", repo, "remote", "add", "origin", "https://github.com/acme/widgets.git"]);
+    execFileSync("git", ["-C", repo, "-c", "user.name=test", "-c", "user.email=test@localhost", "commit", "-q", "--allow-empty", "-m", "init"]);
+    fs.writeFileSync(path.join(home, "repos.json"), JSON.stringify([repo])); fs.writeFileSync(path.join(home, "imported.json"), "{}");
+    // [the file's name, your override's, your own project's in the app]
+    for (const [theirs, mine, team] of [["Widgets", "Private Label "], ["Widgets", "Private " + "x".repeat(80)], ["Widgets", "WIDGETS"], ["Widgets ", null], [undefined, "Private Label "], ["Widgets", null, "Team"], ["Widgets", "", "Team"]]) {
+      const why = JSON.stringify([theirs, mine, team]), want = {name: theirs, look: LOOK, host: "devbox"};
+      fs.writeFileSync(file, JSON.stringify(want));
+      dash(["task", "repo-config-set", "widgets"], JSON.stringify(mine == null ? {key: "name", reset: true} : {key: "name", value: mine}));
+      const list = dash(["trees"]), p = await boot(b, null, "", list);
+      if (team) await p.evaluate(n => term.projects([{id: "pteam", name: n, repos: [trees[0].project], dirs: []}]), team);
+      const only = await p.evaluate(() => JSON.stringify([allP.find(p => p.home)?.id])); await p.close();
+      const w = await boot(b, null, "?only=" + encodeURIComponent(only), list);
+      if (team) await w.evaluate(n => term.projects([{id: "pteam", name: n, repos: [trees[0].project], dirs: []}]), team);
+      await w.click("#adopt button:has-text('Yes')"); await w.click("#shead [aria-label='Customize look']");
+      assert.ok(await w.isDisabled(saveBtn), `${why}: nothing to save before a color changes`);
+      await w.fill(STRIP, "#223344"); assert.doesNotMatch(await w.getAttribute(saveBtn, "title"), /project's name/, why); await w.click(saveBtn);
+      const m = (await posts(w, "tree")).pop(), res = dash(["tree", "cfg", m.path], m.text); assert.ok(res.ok, JSON.stringify(res));
+      assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), JSON.parse(JSON.stringify({...want, look: {...LOOK, dark: {strip: "#223344"}}})), why);
+      await w.evaluate(o => term.tree(o), res); assert.ok(await w.isDisabled(saveBtn), `${why}: nothing left to save`);
+      assert.deepEqual(w._errs, []); await w.close();
+    }
+    // two checkouts with one folder name share a project: its name may come from your private override for the other one
+    const other = path.join(tmp, "other/widgets"), want = {look: LOOK, host: "devbox"};
+    execFileSync("git", ["clone", "-q", repo, other]); execFileSync("git", ["-C", other, "remote", "set-url", "origin", "https://github.com/other/widgets.git"]);
+    fs.rmSync(path.join(home, "repos"), {recursive: true, force: true}); fs.mkdirSync(path.join(home, "repos"));
+    fs.writeFileSync(path.join(home, "repos/other__widgets.json"), JSON.stringify({name: "Private Label"}));
+    fs.writeFileSync(path.join(home, "repos.json"), JSON.stringify([repo, other])); fs.writeFileSync(file, JSON.stringify(want));
+    const w = await boot(b, null, "?only=" + encodeURIComponent(JSON.stringify(["pprivate_label"])), dash(["trees"]));
+    assert.deepEqual(await w.evaluate(() => allP.map(p => [p.name, p.home.path, p.home.cfg.name])), [["Private Label", repo, undefined]]);
+    await w.click("#adopt button:has-text('Yes')"); await w.click("#shead [aria-label='Customize look']"); await w.fill(STRIP, "#223344"); await w.click(saveBtn);
+    const m = (await posts(w, "tree")).pop(), res = dash(["tree", "cfg", m.path], m.text); assert.ok(res.ok, JSON.stringify(res));
+    assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), {...want, look: {...LOOK, dark: {strip: "#223344"}}}, "another checkout's private name");
+    assert.deepEqual(w._errs, []); await w.close();
+  } finally { fs.rmSync(tmp, {recursive: true, force: true}) }
+});
+
 test("premade looks read in both appearances: text contrast on their own strip and on the dialogs", async page => {
   const bad = await page.evaluate(() => {
     const lum = c => { const [r, g, b] = [1, 3, 5].map(i => parseInt(c.slice(i, i + 2), 16) / 255).map(v => v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4); return 0.2126 * r + 0.7152 * g + 0.0722 * b };
