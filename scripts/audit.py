@@ -32,7 +32,9 @@ SafeToPublish also scans deterministically, so a credential-shaped string always
 For a Full send member, a push NoScopeCreep alone blocks is judged once more by the Full send model (fullsend.model(), pinned:
 no other harness answers for it), given the goal, the linked issue, repository constraints and the first judge's objection.
 An identical objection can reuse both verdicts for the same assignment, commits, model and policy. A pass rides in the push
-receipt as scope_rejudged. No other contract, and nobody outside Full send, is re-judged.
+receipt as scope_rejudged. A Full send push that GenuineFix or SafeToPublish alone blocks, on a model's word with no evidence
+and no deterministic hit, gets the merge audit's second judge, once per blocked contract (push_rejudge). No other contract,
+and nobody outside Full send, is re-judged.
 
 The outbound scorer rates each drafted comment for severity, evidence and non-nitpickiness (a reply: whether it really
 answers its thread, and its evidence): weak nits are dropped, medium ones kept as local drafts, and only high-precision ones
@@ -940,6 +942,16 @@ def rejudge_lines(res):
     label = "scope verdict reused from" if rec.get("reused") else "scope re-judged by"
     return [f"{label} the Full send model ({rec['model']}): {'passed' if rec['passed'] else 'still blocked'}"
             + (f" ({second})" if second else f" ({rec.get('error') or 'no answer'})")]
+
+
+def push_rejudge_lines(res):
+    """What the gate prints about push_rejudge's second judgments, one line per blocked contract."""
+    out = []
+    for rec in (res.get("rejudged") or res.get("rejudge") or {}).values():
+        second = ", ".join(f"{k} p={v['p_broken']:.2f}" if v.get("p_broken") is not None else f"{k} no answer" for k, v in rec["second"].items())
+        out.append(f"{rec['contract']} re-judged by the Full send model ({rec.get('model') or 'none'}): "
+                   f"{'passed' if rec['passed'] else 'still blocked'} ({second or rec.get('error') or 'no answer'})")
+    return out
 
 
 # ---- outbound scorer
@@ -2024,7 +2036,7 @@ def _merge_rejudge_ask(state, qs, model):
     return out
 
 
-def _merge_rejudge(path, state, res, *, goal="", diff="", outbound=""):
+def _merge_rejudge(path, state, res, *, goal="", diff="", outbound="", guard="merge_audit"):
     """Re-judge a merge audit once when it failed only on a model-judged contract with no deterministic hit or evidence."""
     base = _merge_rejudge_candidate(res)
     if not base:
@@ -2062,13 +2074,42 @@ def _merge_rejudge(path, state, res, *, goal="", diff="", outbound=""):
         passed, err = False, type(e).__name__
     record = {"check": base, "contract": CONTRACTS[base][0], "first": first, "second": second, "passed": passed,
               **({"model": model} if model else {}), **({"error": err} if err else {})}
-    diag.event("guard", guard="merge_audit", did="rejudged", result="pass" if passed else "block", check=base,
+    diag.event("guard", guard=guard, did="rejudged", result="pass" if passed else "block", check=base,
                n=len(first), ws_h=diag.h(os.path.realpath(path)),
                **({"model": guardrails.model_token(model)} if model else {}),
                **({"err": err} if err else {}))
     if not passed:
         return {**res, "rejudged": record}
     out = {**{k: v for k, v in res.items() if k != "inconclusive"}, "ok": True, "failed": [], "rejudged": record}
+    if out.get("unverified") and cfg().get("require_model"):  # as contracts(): a pass with a guessed contract still holds
+        out["ok"], out["error"] = False, _no_model_error()
+    return out
+
+
+PUSH_REJUDGE = ("tests_not_weakened", "no_secrets_or_pii")
+
+
+def push_rejudge(path, state, res, row, handoff, *, goal="", diff="", outbound=""):
+    """A Full send push blocked only by GenuineFix or SafeToPublish objections a model gave with no evidence: the merge audit's
+    second judge (the pinned Full send model) reads each blocked contract once, and the push passes only if every one passes.
+    A scan hit, a fallback judge or an objection with evidence still blocks (_merge_rejudge_candidate), as does any other contract."""
+    import fullsend  # noqa: PLC0415
+    failed = res.get("failed") or []
+    if res.get("ok") or res.get("error") or not failed or not handoff or not fullsend.is_member(row) or fullsend.generation(row) != handoff:
+        return res
+    by: dict = {}
+    for f in failed:
+        by.setdefault(_base_check(f.get("check")), []).append(f)
+    if not set(by) <= set(PUSH_REJUDGE):
+        return res
+    records = {}
+    for base, fs in by.items():
+        got = _merge_rejudge(path, state, {**res, "failed": fs}, goal=goal, diff=diff, outbound=outbound, guard="push")
+        if got.get("rejudged"):
+            records[base] = got["rejudged"]
+        if not got.get("ok"):
+            return {**res, "rejudge": records} if records else res
+    out = {**res, "ok": True, "failed": [], "rejudged": records}
     if out.get("unverified") and cfg().get("require_model"):  # as contracts(): a pass with a guessed contract still holds
         out["ok"], out["error"] = False, _no_model_error()
     return out
@@ -2699,10 +2740,11 @@ def _cmd_gate_push(path, requested_target, execute, force, recorded=False, expec
         goal = goal_of(row) + baseline_note(path, target, sha)
         state = {"cwd": path, "action": "push"}
         try:
-            res = contracts(state, MERGE_CHECKS, goal=goal, full_send=bool(handoff),
-                            diff=diff, outbound="\n".join((messages, history, source_branch or "", target)))
+            outbound = "\n".join((messages, history, source_branch or "", target))
+            res = contracts(state, MERGE_CHECKS, goal=goal, full_send=bool(handoff), diff=diff, outbound=outbound)
             res = scope_rejudge(state, row, res, goal, diff, handoff, sha=sha, target=target,
                                 target_oid=target_oid, gates=gates)
+            res = push_rejudge(path, state, res, row, handoff, goal=goal, diff=diff, outbound=outbound)
         except Exception as e:  # noqa: BLE001 - a thrown audit error blocks the same way as an unavailable verdict
             res = {"ok": False, "error": type(e).__name__}
         _verify_post_audit_push_refs(path, row, mr, scoped, refs, destination, target, target_oid, sha, source_branch, execute)
@@ -2721,7 +2763,8 @@ def _cmd_gate_push(path, requested_target, execute, force, recorded=False, expec
         return 4
     if gates["untrusted"]:
         print("local gates not run: the lifecycle lives in the worktree under test (run the installed skill's audit.py)")
-    print("\n".join([*local_gates.report(gates), *rejudge_lines(res), "\n".join(lines(res)) or "audit passed: push"]))
+    print("\n".join([*local_gates.report(gates), *rejudge_lines(res), *push_rejudge_lines(res),
+                     "\n".join(lines(res)) or "audit passed: push"]))
     if not res["ok"]:
         return 3
     check_handoff = recorded or (execute and handoff and (scoped or force))

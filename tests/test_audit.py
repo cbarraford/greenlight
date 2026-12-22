@@ -2797,3 +2797,64 @@ except ValueError as e:
 else:
     raise AssertionError("unsupported forge must raise ValueError")
 print("unstick ok")
+
+
+# ---- push gate second judge: GenuineFix / SafeToPublish blocks a model gave with no evidence are read once more
+def _push_first(blocked, *, evidence="", provider="haiku", second=0.95):
+    calls = []
+    def batch(state, questions, **kwargs):
+        calls.append((bool(state.get("merge_rejudge")), sorted(questions), dict(kwargs)))
+        if state.get("merge_rejudge"):
+            return {k: {"value": second >= 0.5, "prob": second, "provider": "haiku"} for k in questions}
+        return {k: ({"value": False, "prob": 0.1, "provider": provider, "evidence": evidence} if audit._base_check(k) in blocked
+                    else {"value": True, "prob": 0.95, "provider": "haiku"}) for k in questions}
+    return batch, calls
+
+
+def _push_judged(blocked, *, member=True, gen="g1", diff=DIFF, **kw):
+    batch, calls = _push_first(blocked, **kw)
+    state = {"cwd": wt, "action": "push"}
+    with mock.patch.object(fake, "batch", side_effect=batch), mock.patch.object(audit, "row_for", return_value={"path": wt}), \
+         mock.patch.object(fullsend, "is_member", return_value=member), mock.patch.object(fullsend, "generation", return_value=gen), \
+         mock.patch.object(fullsend, "model", return_value="claude-opus-5-5"):
+        first = audit.contracts(state, audit.MERGE_CHECKS, goal="Bump x (push judge)", diff=diff, outbound="msg")
+        got = audit.push_rejudge(wt, state, first, {"path": wt}, "g1", goal="Bump x (push judge)", diff=diff, outbound="msg")
+    return first, got, [c for c in calls if c[0]]
+
+
+both = ("tests_not_weakened", "no_secrets_or_pii")
+first, got, second = _push_judged(both)
+assert not first["ok"] and got["ok"] and got["failed"] == [] and set(got["rejudged"]) == set(both), got
+assert sorted(q for _, qs, _ in second for q in qs) == sorted(both) and all(kw == {"model": "claude-opus-5-5", "pinned": True} for *_, kw in second), second
+assert any("GenuineFix re-judged by the Full send model (claude-opus-5-5): passed" in ln for ln in audit.push_rejudge_lines(got)), got
+first, got, second = _push_judged(both, second=0.1)
+assert not got["ok"] and got["failed"] == first["failed"] and len(second) == 1, (got, second)  # the first block that holds ends it
+assert any("still blocked" in ln for ln in audit.push_rejudge_lines(got)), got
+for case in ({"evidence": "tests/test_x.py: the assertion on the retry count was dropped"}, {"provider": "local"},
+             {"member": False}, {"gen": "g2"}):
+    first, got, second = _push_judged(("tests_not_weakened",), **case)
+    assert got == first and not second, (case, got, second)
+first, got, second = _push_judged(("tests_not_weakened", "diff_matches_goal"))  # scope has its own judge: a mixed block stays
+assert got == first and not second, got
+token = "gh" + "p_" + "Z9y8" * 9  # split, so this file itself never holds a credential-shaped string
+leaky = DIFF + f"+API_TOKEN = \"{token}\"\n"
+first, got, second = _push_judged((), diff=leaky)  # the deterministic scan's hit is never re-judged
+assert any(f.get("provider") == "scan" for f in first["failed"]) and got == first and not second, got
+
+# the push gate prints the second judge's verdict and pushes on its pass
+_pj_batch, _ = _push_first(("tests_not_weakened",))
+_pj_out = io.StringIO()
+with mock.patch.object(audit, "refresh_stale_scan", return_value=_push_row), mock.patch.object(audit, "row_for", return_value={"path": wt}), \
+     mock.patch.object(fullsend, "generation", return_value="g-push"), mock.patch.object(fullsend, "is_member", return_value=True), \
+     mock.patch.object(fullsend, "model", return_value="claude-opus-5-5"), mock.patch.object(fullsend, "peer_hold", return_value=""), \
+     mock.patch.object(fake, "batch", side_effect=_pj_batch), \
+     mock.patch.object(audit, "_preflight_push_gate", return_value=(sha, True, (sha, "main", _cm_base_oid))), \
+     mock.patch.object(audit, "_check_push_execute_refs", return_value=("origin", sha, "main", _cm_base_oid)), \
+     mock.patch("local_gates.run", return_value={"ok": True, "complete": True, "untrusted": False, "outcomes": {}}), \
+     mock.patch.object(audit, "branch_diff", return_value=DIFF), mock.patch.object(audit, "branch_messages", return_value="msg"), \
+     mock.patch.object(audit, "branch_history", return_value="hist"), mock.patch.object(audit, "_verify_post_audit_push_refs"), \
+     mock.patch.object(audit, "push_objection"), mock.patch.object(audit, "_recorded_push_allowed", return_value=True), \
+     mock.patch.object(audit, "_execute_push_gate", return_value=0) as _pj_push, contextlib.redirect_stdout(_pj_out):
+    assert audit._cmd_gate_push(wt, "main", True, False, expected="g-push") == 0, _pj_out.getvalue()
+assert _pj_push.called and "GenuineFix re-judged by the Full send model (claude-opus-5-5): passed" in _pj_out.getvalue(), _pj_out.getvalue()
+print("push rejudge ok")
