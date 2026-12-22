@@ -2271,7 +2271,17 @@ test("Settings' theme and Advanced colours reach an open Basement: data-theme, t
   assert.match(r.s, /--ds-status-needs-fg: #FF9F2E/); assert.match(r.s, /--ds-status-needs-bg: color-mix/);
   assert.doesNotMatch(r.s, /--ds-fg-default|--mc-bg|--ds-fg-muted|url/, "a value or name outside the two shapes is refused");
   assert.ok(["#F6F9FF", "#151E30"].includes(await page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue("--ds-neutral-2").trim().toUpperCase())), "the theme's own neutrals");
-  await page.evaluate(() => term.theme("phosphor", {}));
+  // Switching to Phosphor (monospace UI) must refit both footers on the same rAF without a resize or manual basementFit().
+  const bandsBeforePhosphor = (await posts(page, "band")).length;
+  await page.evaluate(() => { $("bfoot").classList.add("bare"); term.theme("phosphor", {}); });
+  await page.waitForFunction(n => (window.__posts || []).filter(m => m.cmd === "band").length > n, bandsBeforePhosphor);
+  const fit = await page.evaluate(() => ({
+    footFitW,
+    bare: $("bfoot").classList.contains("bare"),
+    bOver: $("bfoot").scrollWidth > $("bfoot").clientWidth,
+    sOver: $("sfoot").scrollWidth > $("sfoot").clientWidth,
+  }));
+  assert.deepEqual(fit, {footFitW: 0, bare: false, bOver: false, sOver: false}, "Phosphor switch must refit both footers immediately");
   r = await root();
   assert.equal(r.t, "phosphor"); assert.doesNotMatch(r.s, /--ds-bg-canvas/, "a colour no longer chosen is dropped");
   await page.evaluate(() => term.theme("x'];alert(1)//", {}));
