@@ -77,14 +77,14 @@ let themes = [
 struct AccentSet { let id, name: String; let solid, hover, fg, subtle, ring, onSolid: DSColor }
 /// The three preset accents in the current theme (Graphite follows the theme's neutral scale).
 var accents: [AccentSet] {
-    let p = themeSet.palette
+    let p = themeSet.palette, g = themeSet.graphite
     return [
         AccentSet(id: "signal", name: "Signal", solid: p.accentSolid, hover: p.accentHover, fg: p.accentFg,
                   subtle: p.accentSubtle, ring: p.accentRing, onSolid: p.accentOnSolid),
         AccentSet(id: "teal", name: "Teal", solid: DS.AccentTeal.solid, hover: DS.AccentTeal.hover, fg: DS.AccentTeal.fg,
                   subtle: DS.AccentTeal.subtle, ring: DS.AccentTeal.ring, onSolid: DS.AccentTeal.onSolid),
-        AccentSet(id: "graphite", name: "Graphite", solid: DS.AccentGraphite.solid, hover: DS.AccentGraphite.hover, fg: DS.AccentGraphite.fg,
-                  subtle: DS.AccentGraphite.subtle, ring: DS.AccentGraphite.ring, onSolid: DS.AccentGraphite.onSolid),
+        AccentSet(id: "graphite", name: "Graphite", solid: g.solid, hover: g.hover, fg: g.fg,
+                  subtle: g.subtle, ring: g.ring, onSolid: g.onSolid),
     ]
 }
 /// An accent from before the redesign (one of eight swatch hexes, or nil for the theme's own) to the nearest of the three
@@ -137,50 +137,57 @@ struct CustomColorSpec {
     let id, name: String
     let cssVars: [String]
     let paths: [WritableKeyPath<DSPalette, DSColor>]
-    let tintCSS: String?
-    let tintBg: WritableKeyPath<DSPalette, DSColor>?
-    let tintBorder: WritableKeyPath<DSPalette, DSColor>?
-    let onSolidCSS: String?
-    let onSolidPath: WritableKeyPath<DSPalette, DSColor>?
+    var tintBgCSS: String? = nil
+    var tintBorderCSS: String? = nil
+    var tintBg: WritableKeyPath<DSPalette, DSColor>? = nil
+    var tintBorder: WritableKeyPath<DSPalette, DSColor>? = nil
+    var onSolidCSS: String? = nil
+    var onSolidPath: WritableKeyPath<DSPalette, DSColor>? = nil
 }
 
 let customColorSpecs: [CustomColorSpec] = [
-    CustomColorSpec(id: "canvas", name: "Background", cssVars: ["--ds-bg-canvas"], paths: [\.bgCanvas],
-                    tintCSS: nil, tintBg: nil, tintBorder: nil, onSolidCSS: nil, onSolidPath: nil),
-    CustomColorSpec(id: "chrome", name: "Bars and sidebar", cssVars: ["--ds-bg-chrome"], paths: [\.bgChrome],
-                    tintCSS: nil, tintBg: nil, tintBorder: nil, onSolidCSS: nil, onSolidPath: nil),
-    CustomColorSpec(id: "surface", name: "Cards and panels", cssVars: ["--ds-bg-surface", "--ds-bg-raised"], paths: [\.bgSurface, \.bgRaised],
-                    tintCSS: nil, tintBg: nil, tintBorder: nil, onSolidCSS: nil, onSolidPath: nil),
-    CustomColorSpec(id: "fg", name: "Text", cssVars: ["--ds-fg-default"], paths: [\.fgDefault],
-                    tintCSS: nil, tintBg: nil, tintBorder: nil, onSolidCSS: nil, onSolidPath: nil),
-    CustomColorSpec(id: "muted", name: "Secondary text", cssVars: ["--ds-fg-muted"], paths: [\.fgMuted],
-                    tintCSS: nil, tintBg: nil, tintBorder: nil, onSolidCSS: nil, onSolidPath: nil),
+    CustomColorSpec(id: "canvas", name: "Background", cssVars: ["--ds-bg-canvas"], paths: [\.bgCanvas]),
+    CustomColorSpec(id: "chrome", name: "Bars and sidebar", cssVars: ["--ds-bg-chrome"], paths: [\.bgChrome]),
+    CustomColorSpec(id: "surface", name: "Cards and panels", cssVars: ["--ds-bg-surface", "--ds-bg-raised"], paths: [\.bgSurface, \.bgRaised]),
+    CustomColorSpec(id: "fg", name: "Text", cssVars: ["--ds-fg-default"], paths: [\.fgDefault]),
+    CustomColorSpec(id: "muted", name: "Secondary text", cssVars: ["--ds-fg-muted"], paths: [\.fgMuted]),
     CustomColorSpec(id: "accent", name: "Accent", cssVars: ["--ds-accent-solid", "--ds-accent-hover", "--ds-accent-ring", "--ds-accent-fg"],
                     paths: [\.accentSolid, \.accentHover, \.accentRing, \.accentFg],
-                    tintCSS: "--ds-accent-subtle", tintBg: \.accentSubtle, tintBorder: nil,
+                    tintBgCSS: "--ds-accent-subtle", tintBg: \.accentSubtle,
                     onSolidCSS: "--ds-accent-on-solid", onSolidPath: \.accentOnSolid),
     CustomColorSpec(id: "needs", name: "Needs you", cssVars: ["--ds-status-needs-solid", "--ds-status-needs-fg"],
                     paths: [\.statusNeedsSolid, \.statusNeedsFg],
-                    tintCSS: "--ds-status-needs", tintBg: \.statusNeedsBg, tintBorder: \.statusNeedsBorder,
+                    tintBgCSS: "--ds-status-needs-bg", tintBorderCSS: "--ds-status-needs-border",
+                    tintBg: \.statusNeedsBg, tintBorder: \.statusNeedsBorder,
                     onSolidCSS: "--ds-status-needs-on-solid", onSolidPath: \.statusNeedsOnSolid),
     CustomColorSpec(id: "your_move", name: "Your move", cssVars: ["--ds-status-your-move-solid", "--ds-status-your-move-fg"],
                     paths: [\.statusYourMoveSolid, \.statusYourMoveFg],
-                    tintCSS: "--ds-status-your-move", tintBg: \.statusYourMoveBg, tintBorder: \.statusYourMoveBorder,
+                    tintBgCSS: "--ds-status-your-move-bg", tintBorderCSS: "--ds-status-your-move-border",
+                    tintBg: \.statusYourMoveBg, tintBorder: \.statusYourMoveBorder,
                     onSolidCSS: "--ds-status-your-move-on-solid", onSolidPath: \.statusYourMoveOnSolid),
     CustomColorSpec(id: "working", name: "Working", cssVars: ["--ds-status-working-solid", "--ds-status-working-fg"],
                     paths: [\.statusWorkingSolid, \.statusWorkingFg],
-                    tintCSS: "--ds-status-working", tintBg: \.statusWorkingBg, tintBorder: \.statusWorkingBorder,
-                    onSolidCSS: nil, onSolidPath: nil),
+                    tintBgCSS: "--ds-status-working-bg", tintBorderCSS: "--ds-status-working-border",
+                    tintBg: \.statusWorkingBg, tintBorder: \.statusWorkingBorder,
+                    onSolidCSS: "--ds-status-working-on-solid", onSolidPath: \.statusWorkingOnSolid),
     CustomColorSpec(id: "crashed", name: "Crashed", cssVars: ["--ds-status-crashed-solid", "--ds-status-crashed-fg"],
                     paths: [\.statusCrashedSolid, \.statusCrashedFg],
-                    tintCSS: "--ds-status-crashed", tintBg: \.statusCrashedBg, tintBorder: \.statusCrashedBorder,
+                    tintBgCSS: "--ds-status-crashed-bg", tintBorderCSS: "--ds-status-crashed-border",
+                    tintBg: \.statusCrashedBg, tintBorder: \.statusCrashedBorder,
                     onSolidCSS: "--ds-status-crashed-on-solid", onSolidPath: \.statusCrashedOnSolid),
 ]
 /// The key colours the Advanced view offers, in its order: (key, label).
 let customColorKeys: [(id: String, name: String)] = customColorSpecs.map { ($0.id, $0.name) }
 private let customColorSpecById: [String: CustomColorSpec] = Dictionary(uniqueKeysWithValues: customColorSpecs.map { ($0.id, $0) })
 
-/// Only known keys and strictly six ASCII hex digits (optional single leading `#`) survive.
+/// Converts an NSColor into a clamped 6-digit uppercase sRGB hex string ("RRGGBB"), or nil if not convertible to sRGB.
+func srgbHex(_ c: NSColor) -> String? {
+    guard let n = c.usingColorSpace(.sRGB) else { return nil }
+    let ch = { (x: CGFloat) in min(255, max(0, Int((x * 255).rounded()))) }
+    return String(format: "%02X%02X%02X", ch(n.redComponent), ch(n.greenComponent), ch(n.blueComponent))
+}
+
+/// Only known keys and strictly six ASCII hex bytes (optional single leading `#`) survive.
 func cleanCustomColors(_ raw: [String: Any]?) -> [String: [String: String]] {
     var out: [String: [String: String]] = [:]
     for mode in ["light", "dark"] {
@@ -188,9 +195,9 @@ func cleanCustomColors(_ raw: [String: Any]?) -> [String: [String: String]] {
         let kept = m.compactMapValues { v -> String? in
             guard var s = v as? String else { return nil }
             if s.hasPrefix("#") { s.removeFirst() }
-            let h = s.uppercased()
-            guard h.count == 6, h.allSatisfy({ ("0"..."9").contains($0) || ("A"..."F").contains($0) }) else { return nil }
-            return h
+            let bytes = s.utf8
+            guard bytes.count == 6, bytes.allSatisfy({ (0x30...0x39).contains($0) || (0x41...0x46).contains($0) || (0x61...0x66).contains($0) }) else { return nil }
+            return s.uppercased()
         }.filter { customColorSpecById[$0.key] != nil }
         if !kept.isEmpty { out[mode] = kept }
     }
@@ -222,12 +229,7 @@ func onSolidRGB(_ fill: UInt32, ink: UInt32 = themeSet.palette.fgDefault.light) 
 
 /// Every variable the custom colours can set, so a page drops the ones no longer chosen.
 let customColorVarNames: [String] = customColorSpecs.flatMap { spec -> [String] in
-    var names = spec.cssVars
-    if let t = spec.tintCSS {
-        names += spec.tintBorder != nil ? ["\(t)-bg", "\(t)-border"] : [t]
-    }
-    if let on = spec.onSolidCSS { names.append(on) }
-    return names
+    spec.cssVars + [spec.tintBgCSS, spec.tintBorderCSS, spec.onSolidCSS].compactMap { $0 }
 }.sorted()
 
 /// The custom colours as page variables for one appearance: name → CSS value (hex, or a color-mix of a hex over the surface).
@@ -237,14 +239,8 @@ func customColorCSS(dark: Bool) -> [String: String] {
     for (k, h) in customColors[dark ? "dark" : "light"] ?? [:] {
         guard let spec = customColorSpecById[k] else { continue }
         for v in spec.cssVars { out[v] = "#" + h }
-        if let t = spec.tintCSS {
-            if spec.tintBorder != nil {
-                out["\(t)-bg"] = "color-mix(in srgb, #\(h) 16%, var(--ds-bg-surface))"
-                out["\(t)-border"] = "color-mix(in srgb, #\(h) 45%, var(--ds-bg-surface))"
-            } else {
-                out[t] = "color-mix(in srgb, #\(h) 16%, var(--ds-bg-surface))"
-            }
-        }
+        if let bg = spec.tintBgCSS { out[bg] = "color-mix(in srgb, #\(h) 16%, var(--ds-bg-surface))" }
+        if let bd = spec.tintBorderCSS { out[bd] = "color-mix(in srgb, #\(h) 45%, var(--ds-bg-surface))" }
         if let on = spec.onSolidCSS, let rgb = UInt32(h, radix: 16) {
             out[on] = String(format: "#%06X", onSolidRGB(rgb, ink: ink))
         }

@@ -431,8 +431,8 @@ def theme_rules(spec):
         pal, sel = palette(spec, th), f':root[data-theme="{th}"]'
         hc = increased(spec, resolve(spec, theme=th), th)
         font = "--ds-type-family-ui:var(--ds-type-family-mono);" if t.get("font") == "mono" else ""
-        ink_d = _decls((css_name(p), pal["neutral"]["light"][11]) for p in ink_paths)
-        neu = {m: _decls((f"--ds-neutral-{i + 1}", hx) for i, hx in enumerate(pal["neutral"][m])) + ink_d for m in MODES}
+        neu = {m: _decls((f"--ds-neutral-{i + 1}", hx) for i, hx in enumerate(pal["neutral"][m]))
+               + _decls((css_name(p), ref(refs[p][m], m, pal)) for p in ink_paths) for m in MODES}
         hcd = {m: _decls((css_name(p), v[m]) for p, v in hc.items()) for m in MODES}
         rules += [f"{sel}{{{font}{neu['dark']}}}", f"@media (prefers-color-scheme: light){{{sel}{{{neu['light']}}}}}",
                   f"@media (prefers-contrast: more){{{sel}{{{hcd['dark']}}}}}",

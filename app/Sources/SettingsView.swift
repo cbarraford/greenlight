@@ -57,9 +57,7 @@ struct CustomColorWell: View {
     var body: some View {
         let mode = dark ? "dark" : "light", own = customColors[mode]?[key]
         ColorPicker(name, selection: Binding(get: { Color(nsColor: own.map { hex($0) } ?? themeKeyColor(key, dark: dark)) }, set: { v in
-            guard let n = NSColor(v).usingColorSpace(.sRGB) else { return }
-            let ch = { (x: CGFloat) in min(255, max(0, Int((x * 255).rounded()))) }
-            let h = String(format: "%02X%02X%02X", ch(n.redComponent), ch(n.greenComponent), ch(n.blueComponent))
+            guard let h = srgbHex(NSColor(v)) else { return }
             c.restyle { customColors[mode, default: [:]][key] = h }
         }), supportsOpacity: false).labelsHidden().accessibilityLabel("\(name), \(dark ? "dark" : "light")")
             .overlay(alignment: .topTrailing) { if own != nil { Circle().fill(fg).frame(width: 5, height: 5).offset(x: 3, y: -3).accessibilityHidden(true) } }

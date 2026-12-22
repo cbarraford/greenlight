@@ -1130,7 +1130,11 @@ let light, bg, fg;
 const THEME_VAL = /^(#[0-9A-F]{6}|color-mix\(in srgb, #[0-9A-F]{6} \d{1,2}%, var\(--ds-bg-surface\)\))$/;
 let themeSet = new Set();
 function syncBand(){
-  if (!standbyMode) requestAnimationFrame(() => { footFitW = -1; if ($("bar")) post({cmd: "band", color: getComputedStyle($("bar")).backgroundColor}) });
+  if (!standbyMode) requestAnimationFrame(() => {
+    footFitW = -1;
+    if ($("bfoot") && $("sfoot")) basementFit();
+    if ($("bar")) post({cmd: "band", color: getComputedStyle($("bar")).backgroundColor});
+  });
 }
 function applyTheme(t, vars){
   const root = document.documentElement;

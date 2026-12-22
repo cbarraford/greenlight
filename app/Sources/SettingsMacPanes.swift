@@ -172,15 +172,12 @@ extension SettingsView {
                 CustomColorWell(c: c, key: k.id, name: k.name, dark: true).frame(width: 44)
             }
         }
-        if let warn = customContrastWarning { row("", warn) { EmptyView() } }
+        if let warn = customContrastWarningText() { row("", warn) { EmptyView() } }
         row("") {
             Button("Use the theme's colours") { c.restyle { customColors = [:] } }.disabled(customColors.isEmpty)
                 .background(UITestTag(id: "resetCustomColors"))
         }
     }
-
-    /// Text that falls under 4.5:1 on the background or the cards with your colours, in either appearance.
-    private var customContrastWarning: String? { customContrastWarningText() }
 
     private var customDashboard: Bool { c.customPage || !c.fluidURL.isEmpty }
 

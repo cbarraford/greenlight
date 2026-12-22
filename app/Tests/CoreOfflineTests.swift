@@ -529,12 +529,15 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
             applyTheme()
         }
         let cleaned = cleanCustomColors([
-            "light": ["canvas": "#f0f4fa", "accent": "001133", "fg": "+12345", "muted": "12#3456", "chrome": "##112233", "bad": "112233"],
+            "light": ["canvas": "#f0f4fa", "accent": "001133", "fg": "+12345", "muted": "12#3456", "chrome": "##112233", "needs": "1\u{0301}23456", "working": "ß1234", "bad": "112233"],
             "dark": ["needs": "ff8800", "surface": "102030", "working": "zzzzzz"],
             "other": ["canvas": "112233"],
         ])
-        check("theme: cleanCustomColors keeps strict 6-digit hex (optional single leading #) and drops malformed or unknown keys",
-              cleaned == ["light": ["canvas": "F0F4FA", "accent": "001133"], "dark": ["needs": "FF8800", "surface": "102030"]])
+        check("theme: cleanCustomColors keeps strict 6-byte ASCII hex and drops malformed, Unicode combining, or unknown keys",
+              cleaned == ["light": ["canvas": "F0F4FA", "accent": "001133"], "dark": ["needs": "FF8800", "surface": "102030"]]
+              && srgbHex(.white) == "FFFFFF" && srgbHex(.black) == "000000"
+              && srgbHex(NSColor(srgbRed: 1.2, green: -0.2, blue: 0.5, alpha: 1)) == "FF0080"
+              && srgbHex(NSColor(patternImage: NSImage(size: NSSize(width: 1, height: 1)))) == nil)
 
         func resolveDark(_ c: NSColor) -> NSColor {
             var out = c
@@ -559,26 +562,29 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
 
         themeName = "forest"; accentName = "teal"
         customColors = [
-            "dark": ["surface": "102030", "needs": "FF8800", "working": "2266EE", "accent": "FFFFFF"],
-            "light": ["accent": "001133"],
+            "dark": ["surface": "102030", "needs": "FF8800", "working": "FFFFFF", "accent": "FFFFFF"],
+            "light": ["accent": "001133", "working": "001133"],
         ]
         applyTheme()
         let darkCSS = customColorCSS(dark: true), lightCSS = customColorCSS(dark: false)
         let forestInk = String(format: "#%06X", DSPalette.themes[0].palette.fgDefault.light)
-        check("theme: customColorCSS emits status solid+fg+mix tints and contrasting accent on-solid per appearance",
+        check("theme: customColorCSS emits status solid+fg+mix tints and contrasting on-solid per appearance",
               darkCSS["--ds-status-needs-solid"] == "#FF8800" && darkCSS["--ds-status-needs-fg"] == "#FF8800"
               && darkCSS["--ds-status-needs-bg"] == "color-mix(in srgb, #FF8800 16%, var(--ds-bg-surface))"
               && darkCSS["--ds-status-needs-border"] == "color-mix(in srgb, #FF8800 45%, var(--ds-bg-surface))"
-              && darkCSS["--ds-status-working-solid"] == "#2266EE" && darkCSS["--ds-status-working-fg"] == "#2266EE"
+              && darkCSS["--ds-status-working-solid"] == "#FFFFFF" && darkCSS["--ds-status-working-fg"] == "#FFFFFF"
+              && darkCSS["--ds-status-working-on-solid"] == forestInk && lightCSS["--ds-status-working-on-solid"] == "#FFFFFF"
               && darkCSS["--ds-accent-on-solid"] == forestInk && darkCSS["--ds-accent-subtle"]?.hasPrefix("color-mix(") == true
               && lightCSS["--ds-accent-on-solid"] == "#FFFFFF" && lightCSS["--ds-status-needs-solid"] == nil)
 
-        check("theme: applyTheme updates native status tints/fg/solid and accentSet (with contrasting onSolid) while keeping baseAccentSet",
+        check("theme: applyTheme updates native status tints/fg/solid/onSolid and accentSet while keeping baseAccentSet",
               DS.Palette.bgSurface.dark == 0x102030 && DS.Palette.bgSurface.light == DSPalette.themes[0].palette.bgSurface.light
               && DS.Palette.statusNeedsSolid.dark == 0xFF8800 && DS.Palette.statusNeedsFg.dark == 0xFF8800
               && DS.Palette.statusNeedsBg.dark == mixRGB(0xFF8800, 0x102030, 0.16)
               && DS.Palette.statusNeedsBorder.dark == mixRGB(0xFF8800, 0x102030, 0.45)
-              && DS.Palette.statusWorkingSolid.dark == 0x2266EE && DS.Palette.statusWorkingFg.dark == 0x2266EE
+              && DS.Palette.statusWorkingSolid.dark == 0xFFFFFF && DS.Palette.statusWorkingFg.dark == 0xFFFFFF
+              && DS.Palette.statusWorkingOnSolid.dark == DSPalette.themes[0].palette.fgDefault.light
+              && DS.Palette.statusWorkingOnSolid.light == 0xFFFFFF
               && accentSet.solid.dark == 0xFFFFFF && accentSet.onSolid.dark == DSPalette.themes[0].palette.fgDefault.light
               && accentSet.solid.light == 0x001133 && accentSet.onSolid.light == 0xFFFFFF
               && baseAccentSet.solid.dark == DS.AccentTeal.solid.dark
@@ -609,11 +615,17 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
         customColors = ["dark": ["accent": "FFFFFF", "canvas": "102030"], "light": ["accent": "FFFFFF", "canvas": "F0F4FA"]]
         applyTheme()
         let varsCustom = appInst.themeVars()
+        customColors = ["dark": ["chrome": "112233"], "light": ["chrome": "EEF2F6"]]; applyTheme()
+        let varsChrome = appInst.themeVars()
+        customColors = ["dark": ["surface": "102030"], "light": ["surface": "F0F4FA"]]; applyTheme()
+        let varsSurface = appInst.themeVars()
         customColors = [:]; themeName = "night"; applyTheme()
         let varsNight = appInst.themeVars()
-        check("theme: themeVars suppresses --mc-accent for custom accent and --mc-bg for non-default themes or custom canvas",
+        check("theme: themeVars suppresses --mc-* whenever custom accent, chrome, surface, canvas, or a non-default theme owns that role",
               varsCustom.contains("s.removeProperty('--mc-accent')") && varsCustom.contains("s.removeProperty('--mc-bg')")
               && varsCustom.contains("s.setProperty('--ds-accent-solid', '#FFFFFF')")
+              && varsChrome.contains("s.removeProperty('--mc-surface')") && varsChrome.contains("s.setProperty('--ds-bg-chrome',")
+              && varsSurface.contains("s.removeProperty('--mc-bg')") && varsSurface.contains("s.removeProperty('--mc-surface')")
               && varsNight.contains("s.removeProperty('--mc-bg')") && varsNight.contains("dataset.theme = 'night'")
               && varsNight.contains("s.setProperty('--mc-accent',"))
     }

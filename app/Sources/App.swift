@@ -2898,18 +2898,14 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         let custom = customColorCSS(dark: isDark)
         let key = "\(theme.name)|\(isDark)|\(accentSet.id)|\(themeName)|\(custom.sorted { $0.key < $1.key })"
         if key == lastThemeVarsKey { return lastThemeVarsVal }
-        func css(_ c: NSColor) -> String? {
-            guard let c = c.usingColorSpace(.sRGB) else { return nil }
-            let ch = { (x: CGFloat) in min(255, max(0, Int((x * 255).rounded()))) }
-            return String(format: "#%02X%02X%02X", ch(c.redComponent), ch(c.greenComponent), ch(c.blueComponent))
-        }
+        let css: (NSColor) -> String? = { srgbHex($0).map { "#" + $0 } }
         let own = theme.name != (theme.dark ? "Greenlight" : "GitHub Light"), a = accentSet
         let modeCustom = customColors[isDark ? "dark" : "light"] ?? [:]
         let surfaceOwn = own && themeName == DSPalette.themes[0].id
         let tinted = a.id != "signal" && custom["--ds-accent-solid"] == nil
         let vars: [(String, String?)] = [
-            ("bg", surfaceOwn && modeCustom["canvas"] == nil ? css(theme.bg) : nil),
-            ("surface", surfaceOwn && modeCustom["surface"] == nil ? css(theme.blend(0.05)) : nil),
+            ("bg", surfaceOwn && modeCustom["canvas"] == nil && modeCustom["surface"] == nil ? css(theme.bg) : nil),
+            ("surface", surfaceOwn && modeCustom["surface"] == nil && modeCustom["chrome"] == nil ? css(theme.blend(0.05)) : nil),
             ("raised", surfaceOwn && modeCustom["surface"] == nil ? css(theme.blend(0.1)) : nil),
             ("text", surfaceOwn && modeCustom["fg"] == nil ? css(theme.fg) : nil),
             ("text2", surfaceOwn && modeCustom["muted"] == nil ? css(theme.blend(0.82)) : nil),
