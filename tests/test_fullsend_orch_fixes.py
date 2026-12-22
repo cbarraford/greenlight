@@ -230,10 +230,12 @@ def test_wake_deferred_siblings_on_merge_and_finished_turn(gl_home, tmp_path, mo
 # ---- Fix 3: re-review stop rule in .greenlight/lifecycle.md
 
 
-def test_greenlight_lifecycle_allows_third_rereview_on_distinct_new_findings():
+def test_greenlight_lifecycle_review_limit_never_asks_for_another_round_or_a_push():
     text = (Path(__file__).resolve().parents[1] / ".greenlight" / "lifecycle.md").read_text()
-    assert "distinct new localized findings" in text
-    assert "Never start a fourth" in text
+    step = next(line for line in text.splitlines() if line.startswith("2. `reviewed`"))
+    assert "never ask the user for another one" in step
+    assert "Never ask whether to push a tested fix" in step
+    assert "if the third still confirms one, ask the user" not in step
 
 
 # ---- Fix 4: duplicate concurrent pings (agent-waiting + @stuck:...:publish)
