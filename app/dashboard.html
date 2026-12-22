@@ -1903,7 +1903,7 @@ const VIEWS = ["overview", "list", "fullsend"];
 const ui = {view: VIEWS.includes(localGet("view")) ? localGet("view") : "overview",  // a view no longer offered (the old CI or tasks view) opens on Overview
   fsing: {}, fsTwinOf: {}, fsSel: null, fsFilter: "all", fsWin: null, fsCardWin: null, fsRanges: {}, fsDrag: null, fsLogOpen: localGet("fsLog") !== "0", fsPb: null, fsFleetTop: null, fsFold: fsFoldGet(), fsH: (n => Number.isFinite(n) && n > 0 ? n : 0)(Number(localGet("fsLogH"))), fsConfPending: null, fsConfSeq: 0, fsConfGen: 0, fsConfPop: false, fsConfDrag: null,  // full send: handed to Chief, not yet in a snapshot (as parking); the Full send view's selected row, log filter and confidence dial
   goaling: null,  // a goal edit on its way (g)
-  listBy: localGet("listBy") || "state", listOnly: null, paths: null, showDone: false, showParked: false, parking: {}, acting: {}, agentsFolded: localGet("agentsFolded") === "1", q: "", snap: null, page: null, at: 0, ask: {}, answering: null, fullAsk: {}, picked: new Set(), out: null, stage: null, copiedSid: null, copiedSidTimer: 0};
+  listBy: localGet("listBy") || "state", listOnly: null, paths: null, showDone: false, showParked: false, parking: {}, parkSet: {}, acting: {}, agentsFolded: localGet("agentsFolded") === "1", q: "", snap: null, page: null, at: 0, ask: {}, answering: null, fullAsk: {}, picked: new Set(), out: null, stage: null, copiedSid: null, copiedSidTimer: 0};
 const CONN = {tries: 0, last: 0, failed: false, t: 0};  // no snapshot yet: after 15s say so, and offer Retry
 function armConn(){ clearTimeout(CONN.t); clearTimeout(CONN.t5); CONN.last = Date.now(); CONN.failed = CONN.slow = false;
   CONN.t5 = setTimeout(() => { if (!ui.snap) { CONN.slow = true; renderMain() } }, 5000);  // 5s in: Settings is offered while it keeps waiting
@@ -7653,7 +7653,7 @@ function renderDock(fromRender){
 function park(ps, on){  // a park takes every host's copy off the floor; an unpark brings back the one copy, so two hosts never both work on it
   const keys = new Set(ps.map(fsTwin)), copies = on ? ui.snap.pucks.filter(p => keys.has(fsTwin(p)) && (isFS(p) || !isParked(p) || p.auto_parked)) : ps;  // one in full send leaves it: dash.py park takes it out
   for (const p of new Map(copies.map(p => [parkKey(p), p])).values()) {
-    ui.parking[parkKey(p)] = on;
+    ui.parking[parkKey(p)] = on; delete ui.parkSet[parkKey(p)];
     post({cmd: "park", name: p.name, on, ...onHost(p)});
   }
   render();
@@ -8480,6 +8480,7 @@ function updateHostClocks(snap){
     ui.hostSkew = {}; ui.hostTs = {};
   }
 }
+function parkTs(snap, host){ return (arr(snap.halves).find(x => x.host === host) || snap).ts }  // when that copy's host last looked
 function reconcilePending(snap, fromHeartbeat = false){
   for (const p of snap.pucks) {  // next steps written ahead (dash.py suggest's cache) for the puck's current state
     const sg = ui.sug[p.name], k = skey(p), old = !p.suggestion && p.suggestion_stale;
@@ -8489,7 +8490,11 @@ function reconcilePending(snap, fromHeartbeat = false){
       relabelCard(p.name);
     }
   }
-  for (const p of snap.pucks) if (ui.parking[parkKey(p)] === !!p.hidden) delete ui.parking[parkKey(p)];  // the snapshot caught up
+  for (const p of snap.pucks) {
+    const k = parkKey(p), set = ui.parkSet[k], ts = parkTs(snap, p._runHost);
+    if (set && ts !== set.ts) { set.ts = ts; set.n++ }
+    if (ui.parking[k] === !!p.hidden || set?.n > 1) { delete ui.parking[k]; delete ui.parkSet[k] }  // the snapshot caught up; or it's done and its host still says otherwise (it needed you since): the first frame after can be from before
+  }
   for (const n in ui.fsing) {  // full send too; a workspace gone takes its flag. By name, one in full send settles an on and none an off; per host, each twin its own
     const ps = snap.pucks.filter(x => x.name === n && fsHold(x) !== undefined), at = ui.fsTwinOf[n]?.at;
     const out = x => x.hidden && !x.auto_parked && !x.full_send;  // parked by hand: that took it out of full send, so an on it was held at never comes true
@@ -8699,10 +8704,14 @@ window.mc = {
   ran(r){ if (r.ok || r.waiting === "trust") delete ui.sug[r.name];  // the agent changes the state; the next suggestion follows it
     if (r.waiting === "trust" && ui.acting[r.name]) ui.acting[r.name].fail = `${r.name}: waiting on a trust prompt`;
     acted(r.name, r.ok ? null : r.status || r.error || "it didn't start") },
-  parked(r){  // the goal is set; the next snapshot carries it. A failure puts the hex back
-    if (!r.error) return;
-    for (const k in ui.parking) { const [, name, at] = k.split("\n"); if (name === r.name && (!r.host || !at || at === r.host)) delete ui.parking[k] }  // no host: a refusal before it had one
-    render();
+  parked(r){  // the goal is set; the next snapshots carry it. A failure puts the hex back
+    for (const k in ui.parking) {
+      const [, name, at] = k.split("\n");
+      if (name !== r.name || r.host && at && at !== r.host) continue;  // no host: a refusal before it had one
+      if (r.error) { delete ui.parking[k]; delete ui.parkSet[k] }
+      else if (/\(parked\)/i.test(r.goal) === ui.parking[k]) ui.parkSet[k] = {ts: parkTs(ui.snap, at), n: 0};  // not a late answer to the click before
+    }
+    if (r.error) render();
   },
   fullsend(r){  // the app's answer to a fullsend on/off: the puck's new state and log, or an error that puts it back
     if (!r || typeof r !== "object") return;

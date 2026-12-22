@@ -156,8 +156,7 @@ def _rows(data):
         row = {k: one_line(r.get(k)) for k in keys}
         if r.get("source_project"):
             row["source_project"] = one_line(r.get("source_project"))
-        if r.get("wakes") is True:
-            row["wakes"] = "yes"
+        row |= {k: "yes" for k in ("parked", "wakes") if r.get(k) is True}
         if "full_send" in r:
             row["full_send"] = _full_send_field(r["full_send"])
         out.append(row)
@@ -289,8 +288,8 @@ def has_live_copy(row, boards_map):
     mr, project = row.get("mr") or {}, str(row.get("project") or "")
     ref = str(mr.get("ref") or "")
     return any(
-        (r.get("step") != "parked" or r.get("wakes") and _short(str(got.get("host") or p)) < here()) and (_same_pr(r, mr.get("web_url") or "", project, ref)
-                                       or bool(project) and (r.get("name"), r.get("project")) == (row.get("name"), project))
+        (not (r.get("step") == "parked" or r.get("parked")) or r.get("wakes") and _short(str(got.get("host") or p)) < here())
+        and (_same_pr(r, mr.get("web_url") or "", project, ref) or bool(project) and (r.get("name"), r.get("project")) == (row.get("name"), project))
         for p, got in boards_map.items() for r in got.get("rows") or ())
 
 

@@ -148,17 +148,23 @@ def wakes(live: Any) -> set[str]:
     return back(live) if microtick.orchestrator_enabled() else set()
 
 
+def _held(wid: str, live: Any) -> list[str]:
+    """What it needs you for as you park it. When the workspaces can't be listed now, what the last scan saw."""
+    for listing in (lambda: _live() if live is None else live, lambda: None):
+        with contextlib.suppress(Exception):
+            if got := current(listing(), wid).get(wid):
+                return sorted(got[1])
+    return []
+
+
 @contextlib.contextmanager
-def changing(wid: str, before: Any, after: Any, again: bool = False) -> Iterator[None]:
+def changing(wid: str, before: Any, after: Any, again: bool = False, live: Any = None) -> Iterator[None]:
     """Around your change of a goal. A park is recorded first (a snapshot between the two would show it back on the floor), and taken
-    back when the goal can't be written; an unpark is forgotten after. again: you parked it, though its goal said so already."""
+    back when the goal can't be written; an unpark is forgotten after. again: you parked it, though its goal said so already.
+    live: the listing you read its goal from, when you have it."""
     was, park = records().get(wid), says_parked(after) and (again or not says_parked(before))
     if park:
-        try:
-            held = sorted(current(_live(), wid).get(wid, (False, {}))[1])
-        except Exception:  # noqa: BLE001 - you can park one whose needs can't be read: it comes back if it has any
-            held = []
-        mine: dict[str, Any] = {"held": held, "at": time.time_ns()}
+        mine: dict[str, Any] = {"held": _held(wid, live), "at": time.time_ns()}
         _set(wid, mine)
     try:
         yield
@@ -231,11 +237,16 @@ def asking(name: str) -> tuple[dict[str, Any], dict[str, Any] | None] | None:
 
 
 def answered(back: tuple[dict[str, Any], dict[str, Any] | None] | None) -> None:
+    import microtick  # noqa: PLC0415
     import peers  # noqa: PLC0415
     if back:
         r, was = back
         with contextlib.suppress(Exception):  # the answer is sent: a goal that can't be written now is the next tick's
-            _unpark(r, _owe(r["id"], was), peers.read_cache()["peers"])  # the cached boards: you're waiting on this call
+            rec = _owe(r["id"], was)
+            if peers.peers() and microtick.orchestrator_enabled():  # another host may have brought its copy back: the tick asks it, as you're waiting on this call
+                microtick.enqueue(r["path"], "recheck")
+            else:
+                _unpark(r, rec, {})
 
 
 def question_answered(rec: dict[str, Any]) -> None:

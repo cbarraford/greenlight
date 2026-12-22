@@ -48,7 +48,8 @@ def park(
 
     live_fn = resolve("live_agents", _default_live_agents, source=source)
     with ws_state.lock() if expected is not None else contextlib.nullcontext():
-        w = next((w for w, _ in live_fn().values() if (w["worktreeId"] == worktree_id if worktree_id else w["displayName"] == name)), None)
+        live = live_fn()
+        w = next((w for w, _ in live.values() if (w["worktreeId"] == worktree_id if worktree_id else w["displayName"] == name)), None)
         if not w:
             import peers  # noqa: PLC0415
 
@@ -65,7 +66,7 @@ def park(
             asks._still_current(expected)
             if (w.get("comment") or "").strip() != (expected.get("goal") or "").strip():
                 raise asks.StaleAnswer("its live goal changed since you were asked")
-        with parking.changing(w["worktreeId"], w.get("comment"), goal, again=on):
+        with parking.changing(w["worktreeId"], w.get("comment"), goal, again=on, live=live):
             greenlight.orca("worktree", "set", "--worktree", f"id:{w['worktreeId']}", "--comment", goal)
     if on and w.get("path"):
         if cur := fullsend.member(w["path"], wid=w.get("worktreeId")):

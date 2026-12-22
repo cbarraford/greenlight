@@ -283,6 +283,79 @@ def test_one_brought_back_keeps_the_other_hosts_copy_parked_before_its_next_scan
     assert [(r["step"], r["owner"]) for r in board["rows"]] == [("freeform", "greenlight")]
 
 
+@pytest.mark.parametrize("theirs,live", [("aaa", True), ("zzz", True), ("zzz", False)])
+def test_an_answer_leaves_the_choice_between_hosts_to_the_tick(ws, monkeypatch, theirs, live):
+    """The saved board of the other host says parked, also after it brought its own copy back."""
+    def board(step):
+        return {"other": {"host": theirs, "rows": [{"name": "ws", "project": "acme/app", "ref": "#7", "step": step}]}}
+    monkeypatch.setattr(dash, "answer", lambda name, text, chat=False, pick=False: {"ok": True})
+    monkeypatch.setattr("sys.stdin", io.StringIO("the first"))
+    monkeypatch.setattr(peers, "peers", lambda: ["other"])
+    monkeypatch.setattr(peers, "here", lambda: "mmm")
+    monkeypatch.setattr(peers, "read_cache", lambda: {"peers": board("parked")})
+    monkeypatch.setattr(peers, "boards", lambda refresh=False: board("verified" if live else "parked"))
+    ws.asks()
+    ws.scan()
+    dash.main(["answer", "ws"])
+    assert ws.goal == "Ship it (parked)" and ws.queued == [("/w/ws", "recheck")]
+    ws.agent = {}
+    ws.scan()
+    assert ws.on_floor(), "answered, and back in the rail"
+    assert ws.tick() == ([] if live else ["ws"]) and parking.says_parked(ws.goal) == live
+
+
+@pytest.mark.parametrize("theirs,asks,unparks", [("aaa", True, False), ("zzz", True, True), ("aaa", False, True)])
+def test_two_parked_copies_of_a_workspace_with_no_forge_dont_wait_for_each_other(ws, monkeypatch, theirs, asks, unparks):
+    """A scan gives it the step freeform, parked or not (workbench.local_step)."""
+    scan = ws.scan
+
+    def local():
+        row = {**scan(), "forge": None, "mr": None, "project": "app", "local": {"state": "waiting" if ws.agent else "idle"}}
+        row["next"]["step"] = "freeform"
+        (greenlight.STATE / "last.json").write_text(json.dumps({"ts": 1, "rows": [row]}))
+        return row
+    monkeypatch.setattr(ws, "scan", local)
+    if asks:
+        ws.asks()
+    ws.scan()
+    board = {**dash.board_json(), "host": theirs}
+    assert [r["step"] for r in board["rows"]] == ["freeform"]
+    monkeypatch.setattr(peers, "here", lambda: "mmm")
+    monkeypatch.setattr(peers, "boards", lambda refresh=False: {theirs: {"host": theirs, "rows": peers._rows(board)}})
+    ws.asks()
+    assert ws.tick() == (["ws"] if unparks else [])
+    ws.goal = "Ship it"  # brought back there: this one stays parked
+    ws.scan()
+    board = {**dash.board_json(), "host": theirs}
+    ws.goal = "Ship it (parked)"
+    assert ws.tick() == []
+
+
+@pytest.mark.parametrize("listing", ["fails", "misses it"])
+@pytest.mark.parametrize("how", ["the rail", "a goal you type"])
+def test_a_park_holds_when_the_workspaces_cant_be_listed_again(ws, monkeypatch, listing, how):
+    ws.goal = "Ship it"
+    ws.asks()
+    ws.scan()
+    live, listed = dash.live_agents, []
+
+    def once():
+        listed.append(1)
+        if how == "the rail" and len(listed) == 1:
+            return live()
+        if listing == "fails":
+            raise RuntimeError("tmux: timed out")
+        return {}
+    with monkeypatch.context() as m:
+        m.setattr(dash, "live_agents", once)
+        if how == "the rail":
+            assert dash.park("ws", True)["ok"]
+        else:
+            m.setattr(dash, "tree", lambda path: (greenlight.orca, ws.tree()))
+            dash.tree_goal("/w/ws", "Ship it (parked)")
+    assert not ws.on_floor() and ws.tick() == [] and ws.goal == "Ship it (parked)"
+
+
 def test_a_board_leaves_greenlights_own_park_and_a_merged_one_as_scanned(ws):
     row = ws.scan()
     ws.goal = "Ship it. Pause until #5 merges"

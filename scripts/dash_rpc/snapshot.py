@@ -386,7 +386,8 @@ def board_json(*, source: DashDataSource | None = None) -> dict[str, Any]:
     mr_required_steps = (set(BUILTIN) - {"mr_open"}) | {"error", "review"}
     seen_members: set[int] = set()
     wakes: set[str] = set()
-    if any(r["next"]["step"] == "parked" for r in rows):
+    parked = {r.get("id") for r in rows if r["next"]["step"] == "parked" or parking.says_parked((r if live is None else live[r["id"]][0]).get("comment"))}
+    if parked:
         with contextlib.suppress(Exception):  # unknown: the other hosts don't wait for this one
             wakes = parking.wakes(live)
     for r in rows:
@@ -425,8 +426,9 @@ def board_json(*, source: DashDataSource | None = None) -> dict[str, Any]:
             "detail": why if (r.get("agent") or {}).get("state") == "waiting" else (nxt.get("action") or why),
             "full_send": (entry.get("since") or 1) if entry else "",  # when it was handed to Chief here; "": it isn't
         }
-        if r.get("id") in wakes:
-            item["wakes"] = True
+        for k, ids in (("parked", parked), ("wakes", wakes)):  # parked: a workspace with no forge never has that step
+            if r.get("id") in ids:
+                item[k] = True
         raw_proj = r.get("project")
         if isinstance(raw_proj, str) and _valid_project(raw_proj) and isinstance(proj, str) and raw_proj.casefold() != proj.casefold():
             item["source_project"] = raw_proj

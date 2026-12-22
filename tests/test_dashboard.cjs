@@ -4375,6 +4375,32 @@ test("copies on two hosts: a workspace is on the floor or in the Parked rail, ne
   assert.deepEqual(await spots(page), {rail: ["devbox"], floor: ["devbox"]}, "another repo's parked plan-c was taken for a copy");
 });
 
+test("a workspace that needs you right after you parked it comes back to the floor, though no snapshot showed it parked", async page => {
+  const say = (srv, tick) => page.evaluate(([s, tick]) => { s.halves[0].ts = tick; s.pucks = s.pucks.filter(p => p._runHost !== "local"); mc.update(s) }, [copies(srv, {}), tick]);
+  const beat = tick => page.evaluate(tick => mc.heartbeat({ts: ++window.__beat, halves: [{host: "devbox", label: "devbox", ts: tick, scanned: 1}]}), tick);
+  const needs = {state: "needs", owner: "me", hidden: false}, rail = {rail: ["devbox"], floor: []}, floor = {rail: [], floor: ["devbox"]};
+  await page.evaluate(() => { window.__beat = 1e6 });
+  await say({}, 1);
+  await dragTo(page, "#main .cell[data-name='plan-c'] .hx", "#park .dslot.target");
+  assert.deepEqual((await posts(page, "park")).map(m => [m.name, m.on, m.host]), [["plan-c", true, "devbox"]]);
+  for (const tick of [2, 3]) { await say({}, tick); assert.deepEqual(await spots(page), rail, "back on the floor before its host answered") }
+  await page.evaluate(() => mc.parked({ok: true, name: "plan-c", goal: "Ship it (parked)", host: "local"}));  // another host's copy
+  for (const tick of [4, 5]) { await say({}, tick); assert.deepEqual(await spots(page), rail, "another copy's answer counted for this one") }
+  await page.evaluate(() => mc.parked({ok: true, name: "plan-c", goal: "Ship it (parked)", host: "devbox"}));
+  await say({}, 6);  // looked at before the goal was set
+  assert.deepEqual(await spots(page), rail, "a snapshot from before the park put it back");
+  await beat(6);  // the same look again: another host's frame
+  assert.deepEqual(await spots(page), rail);
+  await say(needs, 7);
+  assert.deepEqual(await spots(page), floor, "it needs you, and it's still in the rail");
+  // parked again and dragged straight out: the first answer, landing late, is not the second one's
+  await dragTo(page, "#main .cell[data-name='plan-c'] .hx", "#park .dslot.target");
+  await say(PARKED, 8);
+  await dragTo(page, "#park .dslot[data-unpark='plan-c']", "#main");
+  await page.evaluate(() => mc.parked({ok: true, name: "plan-c", goal: "Ship it (parked)", host: "devbox"}));
+  for (const tick of [9, 10]) { await say(PARKED, tick); assert.deepEqual(await spots(page), floor, "the park's own answer took the unpark back") }
+});
+
 test("copies on two hosts: a parked copy of one Chief has in Full send isn't in the rail", async page => {
   await page.evaluate(s => mc.update(s), twins(true, false, "", PARKED));
   assert.deepEqual(await spots(page), {rail: [], floor: []});
