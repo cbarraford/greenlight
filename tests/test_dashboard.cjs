@@ -2586,6 +2586,34 @@ test("full send: the log's top edge drags to resize it, by pointer and keys, bou
     try { await p3.evaluate(s => mc.update(s), s); assert.ok(Math.abs((await geo(p3)).log - g0.log) <= 1, `a stored ${bad} broke the default`) } finally { await p3.close() }
   }
 });
+test("a snapshot landing between a press and its release keeps the click: the board waits for the release, a second at most", async page => {
+  const s = fsSnap(), row = ".fsrow[data-fs='plan-c']";
+  await page.setViewportSize({width: 1300, height: 900});
+  await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, s);
+  let n = 0;
+  const frame = why => page.evaluate(([s, why, n]) => mc.update({...s, ts: s.ts + n, pucks: s.pucks.map(p => p.name === "plan-c" ? {...p, state: "working", why, action: why, sig: "press" + n} : p)}), [s, why, ++n]);
+  const mark = () => page.evaluate(q => { document.querySelector(q).__pressed = true }, row), kept = () => page.evaluate(q => !!document.querySelector(q).__pressed, row);
+  const press = async () => { const b = await page.locator(row + " .fsws").boundingBox(); await page.mouse.move(b.x + 8, b.y + b.height / 2); await mark(); await page.mouse.down() };
+  await press(); await frame("first news"); await frame("second news");
+  assert.equal(await kept(), true, "a snapshot replaced the row under the press");
+  await page.mouse.up();
+  await page.waitForSelector("#fs-brush", {timeout: 3000});  // the click opened its log
+  await page.waitForFunction(q => document.querySelector(q).textContent.includes("second news"), row, {timeout: 3000});
+  await page.click("#fs-close");
+
+  await press(); await frame("third news");
+  await page.mouse.move(650, 5); await page.mouse.up();  // let go elsewhere: no click, and the news still shows
+  await page.waitForFunction(q => document.querySelector(q).textContent.includes("third news"), row, {timeout: 3000});
+  assert.equal(await page.locator("#fs-brush").count(), 0, "a press let go off the row clicked it");
+
+  await press(); await frame("fourth news");  // held down: the board carries on after a second
+  assert.equal(await kept(), true);
+  await page.waitForFunction(q => document.querySelector(q).textContent.includes("fourth news"), row, {timeout: 5000});
+  assert.equal(await page.evaluate(() => press.on), false, "the hold outlived its second");
+  await frame("fifth news");
+  assert.equal(await page.evaluate(q => document.querySelector(q).textContent.includes("fifth news"), row), true, "a long press still holds the board");
+  await page.mouse.up();
+});
 test("full send: dragging inside the top timeline scrubs with fixed duration, edge handles resize independently, and the log updates live and stays put on release (issue 692)", async page => {
   const now = Math.floor(Date.now() / 1000), s = fsSnap(), p = s.pucks[2];
   Object.assign(p, {steps: ["mr_open", "ci_green", "no_conflicts", "verified", "merge"], step: "ci_green", step_index: 1, full_send_since: now - 19 * 3600, activity: swimLog(now),
