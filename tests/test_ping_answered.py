@@ -151,17 +151,19 @@ def test_another_sessions_answer_proves_nothing(kind, line, tmp_path, monkeypatc
     said = ade_common.agent_said(kind, "/w/a", session_id="mine"), ade_common.agent_said(kind, "/w/a", session_id="theirs")
     assert said == (ASK, "")
     _session(kind, tmp_path, monkeypatch, "mine", asked, yes)
-    assert answered("mine") and answered()
     _session(kind, tmp_path, monkeypatch, "theirs", asked)
     assert answered("mine") and not answered("theirs") and not answered()
-    _session(kind, tmp_path, monkeypatch, "theirs", line("assistant", "Something else."))
-    assert answered()  # a session that never asked this has no say
+    f = _session(kind, tmp_path, monkeypatch, "theirs", line("assistant", "Something else."))
+    assert not answered()  # its question may lie further back than is read
+    os.utime(f, (10, 10))
+    assert ade_common.agent_answered(kind, "/w/a", H, since_ms=11_000)  # from before this agent started: "mine" is alone
 
 
 def test_answering_a_sibling_with_the_same_question_leaves_this_one_open(rig):
     asked, yes = _claude("assistant", ASK), _claude("user", "yes")
     sibling = {"paneKey": "basement:%8", "handle": "%8", "session": "mc-b", "createdAt": 500, "agentType": "claude", "state": "working", "sessionId": "b"}
-    rig.ag["sessionId"] = "a"
+    rig.row["agent"]["sid"] = rig.ag["sessionId"] = "a"
+    rig.save()
     rig.w["agents"].append(sibling)
     _write(rig.claude, rig.ws, asked, name="a.jsonl")
     b = _write(rig.claude, rig.ws, asked, yes, _claude("assistant", "Running it."), name="b.jsonl")
@@ -170,12 +172,17 @@ def test_answering_a_sibling_with_the_same_question_leaves_this_one_open(rig):
     for live in ({"said": ASK}, {"said": "Running it."}, {"state": "working"}):
         rig.ag.update(live)
         assert rig.sweep() and not rig.w.get("answered"), live
-    sibling["session"] = rig.ag["session"]  # split panes of one tmux session: the listing gave both the id of one
-    rig.ag["sessionId"] = "b"
+    rig.ag["sessionId"] = "b"  # its pane resumed the session where the same question was answered
     assert rig.sweep()
-    sibling["session"], rig.ag["sessionId"] = "mc-b", "a"
+    rig.ag["sessionId"] = "a"
+    del rig.row["agent"]["sid"]  # a scan that couldn't tell whose session it read
+    rig.save()
+    assert rig.sweep()
+    rig.row["agent"]["sid"] = "a"
+    rig.save()
     assert not rig.reasons() and not rig.resolves()
     _write(rig.claude, rig.ws, asked, name="b.jsonl")
+    sibling.update(state="done", said=ASK)
     _write(rig.claude, rig.ws, asked, yes, name="a.jsonl")
     assert not rig.sweep() and rig.w["answered"] and len(rig.resolves()) == 1  # yours, while the sibling still asks
 
@@ -211,8 +218,35 @@ def test_real_tmux_siblings_keep_their_own_reply(rig, tmp_path, monkeypatch):
         os.utime(f, (time.time() + 60,) * 2)
         want = {"mc-a": ASK, "mc-b": "Running it."}
         assert said(ab.worktrees()) == want and said([ab.show(str(ws))]) == want
+
+        def scanned(w):
+            w = {**w, "displayName": "two", "repoId": "r"}
+            return greenlight.workspace_row(w, "demo", "github", "acme/w", {})[0]["agent"].get("sid")
+        listed = next(w for w in ab.worktrees() if w["path"] == str(ws))
+        assert scanned(listed) == greenlight.primary_agent(listed["agents"])["sessionId"]
+        for a in listed["agents"]:  # split panes of one tmux session: the listing knows the id of only one
+            a.update(session="mc-a", sessionId="sid-a")
+        assert scanned(listed) is None
     finally:
         subprocess.run(["tmux", "-L", ab.TMUX_SOCKET, "kill-server"], capture_output=True)
+
+
+def test_a_sibling_reads_its_reply_from_its_own_login(tmp_path, monkeypatch):
+    monkeypatch.setattr(ade_basement, "_agent_home", lambda session, kind: str(tmp_path / session))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "mc-b"))
+    for home, said in (("mc-a", ASK), ("mc-b", "Another login's copy of the session.")):
+        _write(tmp_path / home, "/w/a", _claude("assistant", said), name="a.jsonl")
+    ags = [{"agentType": "claude", "state": "done", "session": s, "sessionId": sid, "said": "newest"} for s, sid in (("mc-a", "a"), ("mc-b", "gone"))]
+    ade_basement._attach_own_said({"path": "/w/a", "agents": ags})
+    assert [a.get("said") for a in ags] == [ASK, None]
+
+
+def test_a_new_empty_transcript_never_brings_back_the_last_sessions_reply(tmp_path, monkeypatch):
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
+    os.utime(_write(tmp_path, "/w/a", _claude("assistant", ASK), _claude("user", "yes"), name="old.jsonl"), (10, 10))
+    assert ade_common.agent_answered("claude", "/w/a", H)
+    _write(tmp_path, "/w/a", name="new.jsonl")
+    assert ade_common.claude_turn("/w/a") == (None, "") and not ade_common.agent_answered("claude", "/w/a", H)
 
 
 def test_a_note_claude_code_writes_itself_is_not_you(tmp_path, monkeypatch):

@@ -4,6 +4,7 @@ storage for ADEs with no comment/description field."""
 import contextlib
 import fcntl
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -543,7 +544,7 @@ def _newest(files, since_ms):
     for f in files:
         with contextlib.suppress(OSError):
             st = f.stat()
-            if st.st_size > 0 and not (since_ms and st.st_mtime * 1000 < since_ms):
+            if not (since_ms and st.st_mtime * 1000 < since_ms):
                 out.append((f, st))
     return sorted(out, key=lambda x: x[1].st_mtime, reverse=True)
 
@@ -579,7 +580,8 @@ def _agy_files(path, since_ms=None, session_id=None, exclude_sids=None):
         uri_map = agent_sessions._agy_uri_map({path})
         excluded = set(exclude_sids) if exclude_sids else set()
         sids = [sid for sid, keys, _ in agent_sessions._load_agy_rows(db_path) if sid not in excluded and any(k in uri_map for k in keys)]
-    return _newest([root / "brain" / sid / ".system_generated" / "logs" / "transcript.jsonl" for sid in sids], since_ms)
+    files = [root / "brain" / sid / ".system_generated" / "logs" / "transcript.jsonl" for sid in sids]
+    return [(f, st) for f, st in _newest(files, since_ms) if st.st_size]
 
 
 def agy_turn(path, since_ms=None, *, session_id=None, exclude_sids=None):
@@ -665,28 +667,27 @@ ANSWER_TAIL = 8 << 20  # agent_answered reads further back: the answered turn ma
 def agent_answered(kind, path, said_h, since_ms=None, login=None, *, session_id=None):
     """True only when the agent's transcript shows you prompted it after the reply said_h names: that reply is answered. The
     agent saying more by itself (a background task woke it), or a transcript that no longer holds the reply, proves nothing.
-    session_id: the agent's own session. Without it any session here may be the one that asked, so each that holds the reply
-    must show an answer: two agents can ask the same thing."""
+    session_id: the session that asked. Without it only a lone session here can be the one: two agents can ask the same thing."""
     reader = {"claude": _claude_turns, "codex": _codex_turns, "agy": _agy_turns}.get(kind)
     if not reader or not said_h:
         return False
 
     def answered(lines):
-        got = None  # None: it doesn't hold the reply
+        asked = got = False
         for turn in reader(lines):
             if turn is None:
-                got = got if got is None else True
+                got = asked
             elif said_hash(turn) == said_h:  # asked again, word for word: open again
-                got = False
+                asked, got = True, False
         return got
 
     files = _agy_files(path, since_ms, session_id) if kind == "agy" else (
         _claude_files if kind == "claude" else _codex_files)(path, since_ms, login, session_id)
     try:
-        found = [got for f, st in files if (got := _scan_turn_file(f, st, f"{kind}:{said_h}", answered, ANSWER_TAIL)) is not None]
-    except OSError:  # one that can't be read may be the one that asked
+        (f, st), = itertools.islice(files, 2)
+        return _scan_turn_file(f, st, f"{kind}:{said_h}", answered, ANSWER_TAIL)
+    except (OSError, ValueError):  # it went away; none, or not the only one
         return False
-    return bool(found) and all(found)
 
 
 def claude_ask(path, tail, login=None):

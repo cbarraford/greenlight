@@ -2859,6 +2859,7 @@ def workspace_row(w, branch, forge, project, backfills):
                   **({"external": True, "since": ext.get("stateStartedAt"), "ext_type": canonical_agent(ext.get("agentType"))}
                      if (ext := next((a for a in w.get("agents") or [] if a.get("external")), None)) else {}),
                   "pane_key": ag.get("paneKey"),
+                  **({"sid": sid} if (sid := ade_common.own_session(ag, w.get("agents") or [])) else {}),
                   **({"state_since": ag["stateStartedAt"]} if isinstance(ag.get("stateStartedAt"), int) else {}),
                   **({"created": ag["createdAt"]} if isinstance(ag.get("createdAt"), int) else {}),  # its session's start (ms)
                   "last": (ag.get("lastAssistantMessage") or ag.get("said") or "")[-400:],

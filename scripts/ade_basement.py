@@ -1088,7 +1088,8 @@ def _attach_own_said(row):
                 or sum(a.get("agentType") == kind for a in ags) < 2 or not (sid := ade_common.own_session(ag, ags))):
             continue
         ag.pop("said", None)
-        if said := ade_common.agent_said(kind, row["path"], since_ms=ag.get("createdAt"), session_id=sid):
+        login = _agent_home(ag.get("session"), kind)
+        if said := ade_common.agent_said(kind, row["path"], since_ms=ag.get("createdAt"), login=login, session_id=sid):
             ag["said"] = said[-4000:]
 
 
