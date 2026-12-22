@@ -484,7 +484,11 @@ def test_signals(diff):
                 skips.append(f"{f}: {line[1:].strip()[:100]}")
     if not (rm or add or skips):
         return ""
+    # Kept in sync with _BENIGN_TEST_SIGNALS_RE below.
     return f"Test files: {rm} assertion lines removed, {add} added." + ("".join(f"\nSkip/only added: {s}" for s in skips[:10]))
+
+
+_BENIGN_TEST_SIGNALS_RE = re.compile(r"Test files: 0 assertion lines removed, \d+ added")
 
 
 def parts(diff, n=None):
@@ -1992,8 +1996,18 @@ def _refresh_audit_target(path, sha, target, refs, project, iid, forge):
             raise RuntimeError("target changed while refreshing the local ref; retry the merge audit")
 
 
+def _has_objection_evidence(base, f, checks):
+    """True when the failure carries objection evidence (model evidence, or deterministic signals other than pure test additions)."""
+    if _evidence(checks.get(f.get("check")) or {}):
+        return True
+    ev = _evidence(f)
+    if not ev:
+        return False
+    return not (base == "tests_not_weakened" and _BENIGN_TEST_SIGNALS_RE.fullmatch(ev))
+
+
 def _merge_rejudge_candidate(res):
-    """Return the single failed base check when a merge audit failed only on one model-judged contract with no evidence."""
+    """Return the single failed base check when a merge audit failed only on one model-judged contract with no objection evidence."""
     failed = res.get("failed") or []
     if res.get("ok") or res.get("error") or not failed:
         return None
@@ -2007,7 +2021,7 @@ def _merge_rejudge_candidate(res):
     for f in failed:
         if f.get("provider") == "scan" or low(f.get("provider")):
             return None
-        if _evidence(f) or _evidence(checks.get(f.get("check")) or {}):
+        if _has_objection_evidence(base, f, checks):
             return None
     return base
 

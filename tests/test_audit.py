@@ -1415,6 +1415,21 @@ assert not v_sc_fail["ok"] and not v_sc_fail["rejudged"]["passed"], v_sc_fail
 assert not any(st.get("independent_scope_review") for st, _, _ in sc), sc
 assert sum(1 for st, _, _ in sc if st.get("merge_rejudge")) == 1 and guards[0]["result"] == "block", (sc, guards)
 
+# 9b. GenuineFix on a test-file diff: pure test additions aren't objection evidence and re-judge; removed assertions still block
+def _gf_fail_then_pass(state, questions, **kwargs):
+    if state.get("merge_rejudge"):
+        return {k: {"value": True, "prob": 0.95, "provider": "jev"} for k in questions}
+    return {k: ({"value": False, "prob": 0.15, "provider": "jev"} if k == "tests_not_weakened"
+                else {"value": True, "prob": 0.95, "provider": "jev"}) for k in questions}
+
+
+_ma_test_add = DIFF + "diff --git a/tests/test_app.py b/tests/test_app.py\n--- a/tests/test_app.py\n+++ b/tests/test_app.py\n@@ -1 +1,3 @@\n+def test_bump():\n+    assert x == 2\n+    assert x > 0\n"
+_ma_test_rm = DIFF + "diff --git a/tests/test_app.py b/tests/test_app.py\n--- a/tests/test_app.py\n+++ b/tests/test_app.py\n@@ -1,2 +1,2 @@\n-assert x == 1\n+assert x == 2\n"
+_v_gf_add, _sc_gf_add, _ = _run_merge_rejudge("rj-gf-test-add", _gf_fail_then_pass, diff=_ma_test_add)
+assert _v_gf_add["ok"] and _v_gf_add["rejudged"]["check"] == "tests_not_weakened" and any(st.get("merge_rejudge") for st, _, _ in _sc_gf_add), _v_gf_add
+_v_gf_rm, _sc_gf_rm, _ = _run_merge_rejudge("rj-gf-test-rm", _gf_fail_then_pass, diff=_ma_test_rm)
+assert not _v_gf_rm["ok"] and "rejudged" not in _v_gf_rm and not any(st.get("merge_rejudge") for st, _, _ in _sc_gf_rm), _v_gf_rm
+
 # 10. Scope blocks the first judge gave reasons for (a reason it couldn't tie to the diff is inconclusive): the push gate's second judge
 # reads them, for a Full send workspace only, and never past another failed contract.
 def _scope_audit(tag, *, member=True, second=0.94, also=(), row_iid=677, audit_iid=677, gen="g1", model="claude-opus-5-5", goal=None):
@@ -2854,6 +2869,25 @@ for case in ({"evidence": "tests/test_x.py: the assertion on the retry count was
              {"member": False}, {"gen": "g2"}, {"model": ""}):
     first, got, second = _push_judged(("tests_not_weakened",), **case)
     assert got == first and not second, (case, got, second)
+
+# diff touching a test file: pure test additions aren't objection evidence, so GenuineFix still re-judges;
+# removed assertions, added skips, or explicit model evidence still block without re-judging
+_test_add_diff = DIFF + "diff --git a/tests/test_app.py b/tests/test_app.py\n--- a/tests/test_app.py\n+++ b/tests/test_app.py\n@@ -1 +1,3 @@\n+def test_bump():\n+    assert x == 2\n+    assert x > 0\n"
+first, got, second = _push_judged(("tests_not_weakened",), diff=_test_add_diff)
+assert first["failed"][0]["evidence"] == "Test files: 0 assertion lines removed, 2 added." and got["ok"] and len(second) == 1, (first, got, second)
+first, got, second = _push_judged(both, diff=_test_add_diff)
+assert got["ok"] and set(got["push_rejudged"]) == set(both) and len(second) == 2, (first, got, second)
+first, got, second = _push_judged(("tests_not_weakened",), diff=_test_add_diff, evidence="tests/test_app.py: assertion is tautological")
+assert got == first and not second, (first, got, second)
+_test_rm_diff = DIFF + "diff --git a/tests/test_app.py b/tests/test_app.py\n--- a/tests/test_app.py\n+++ b/tests/test_app.py\n@@ -1,2 +1,2 @@\n-assert x == 1\n+assert x == 2\n"
+first, got, second = _push_judged(("tests_not_weakened",), diff=_test_rm_diff)
+assert got == first and not second, (first, got, second)
+_test_skip_diff = DIFF + skip_diff.replace(skip_token, "later")
+first, got, second = _push_judged(("tests_not_weakened",), diff=_test_skip_diff)
+assert "Skip/only added:" in first["failed"][0]["evidence"] and got == first and not second, (first, got, second)
+assert audit._merge_rejudge_candidate({"ok": False, "failed": [{"check": "no_secrets_or_pii", "provider": "haiku",
+                                                                "evidence": "Test files: 0 assertion lines removed, 2 added."}],
+                                       "checks": {}}) is None
 
 # a fallback-provider failure directly in failed is never re-judged
 _fb_res = {"ok": False, "failed": [{"check": "tests_not_weakened", "contract": "GenuineFix", "p_broken": 0.9, "provider": "local"}], "checks": {}}
