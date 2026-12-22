@@ -2595,7 +2595,7 @@ test("a snapshot landing between a press and its release keeps the click; a long
   const mark = () => page.evaluate(q => { document.querySelector(q).__pressed = true }, row), kept = () => page.evaluate(q => !!document.querySelector(q).__pressed, row);
   const says = t => page.waitForFunction(([q, t]) => document.querySelector(q).textContent.includes(t), [row, t], {timeout: 5000});
   const press = async () => { const b = await page.locator(row + " .fsws").boundingBox(); await page.mouse.move(b.x + 8, b.y + b.height / 2); await mark(); await page.mouse.down() };
-  await press(); await frame("first news"); await page.evaluate(() => mc.heartbeat({ts: 1234})); await frame("second news");
+  await press(); await frame("first news"); await page.evaluate(() => { mc.heartbeat({ts: 1234}); mc.bell(1, false, []); mc.decisions({pings: [], approvals: []}); mc.chat(false, 1) }); await frame("second news");  // a fresh ping's three, and two snapshots
   assert.equal(await kept(), true, "a snapshot replaced the row under the press");
   await page.evaluate(() => dispatchEvent(new PointerEvent("pointerup", {pointerId: 99})));  // another pointer's release isn't this one's
   await page.waitForTimeout(30);
@@ -2605,13 +2605,13 @@ test("a snapshot landing between a press and its release keeps the click; a long
   await says("second news");  // both came after it, in order
   await page.click("#fs-close");
 
-  const order = await page.evaluate(() => new Promise(done => {  // released: the next message is taken at once, after any owed one
-    const el = document.querySelector("#fsbox") || document.body, at = [], ev = t => el.dispatchEvent(new PointerEvent(t, {pointerId: 7, button: 0, bubbles: true}));
-    ev("pointerdown"); mc.bell(3, false, []); at.push(ui.bell.n); ev("pointerup"); mc.bell(4, false, []); at.push(ui.bell.n);
-    setTimeout(() => { at.push(ui.bell.n); mc.bell(0, false, []); done(at) }, 30);
+  const seen = await page.evaluate(() => new Promise(done => {  // every message is taken, in the order sent; one after the release brings the owed ones first
+    const at = [], ev = t => document.body.dispatchEvent(new PointerEvent(t, {pointerId: 7, button: 0, bubbles: true}));
+    let bell = ui.bell; Object.defineProperty(ui, "bell", {configurable: true, enumerable: true, get: () => bell, set: v => { bell = v; at.push(v.n) }});
+    ev("pointerdown"); mc.bell(3, false, []); mc.bell(5, false, []); mc.chat(false, 2); at.push("release"); ev("pointerup"); mc.bell(4, false, []); at.push("sent");
+    setTimeout(() => { mc.bell(0, false, []); Object.defineProperty(ui, "bell", {configurable: true, enumerable: true, writable: true, value: bell}); done(at) }, 30);
   }));
-  assert.ok(order[0] !== 3, "a message was taken mid-press");
-  assert.deepEqual(order.slice(1), [4, 4], "a message after the release waited, or an older one came after it");
+  assert.deepEqual(seen, ["release", 3, 5, 4, "sent", 0]);
 
   await press(); await frame("third news");
   await page.mouse.move(650, 5); await page.mouse.up();  // let go elsewhere: no click, and the news still shows
@@ -2624,6 +2624,18 @@ test("a snapshot landing between a press and its release keeps the click; a long
   await frame("fifth news");
   assert.equal(await page.evaluate(q => document.querySelector(q).textContent.includes("fifth news"), row), true, "a long press still holds the board");
   await page.mouse.up();
+});
+test("refresh: a snapshot that came before the click doesn't end the refresh it asked for", async page => {
+  const s = JSON.parse(JSON.stringify(SNAP)); s.scanned = s.ts - 600;
+  await page.evaluate(s => { ui.rescan = 0; ui.rescanFail = 0; mc.update(s); __posts.length = 0 }, s);
+  const b = await page.locator("#foot .rescan[aria-label='Refresh now']").boundingBox();
+  await page.mouse.move(b.x + b.width / 2, b.y + b.height / 2); await page.mouse.down();
+  await page.evaluate(s => mc.update({...s, ts: s.ts + 1, scanned: s.ts - 5}), s);  // an earlier scan's
+  await page.mouse.up(); await page.waitForTimeout(50);
+  assert.equal(await page.evaluate(() => __posts.filter(m => m.cmd === "rescan").length), 1, "the click was lost");
+  assert.ok(await page.evaluate(() => !!ui.rescan), "the earlier scan's snapshot ended the refresh");
+  await page.evaluate(s => mc.update({...s, ts: s.ts + 2, scanned: s.ts}), s);
+  assert.equal(await page.evaluate(() => ui.rescan), 0, "its own scan's snapshot didn't end it");
 });
 test("decision queue: a question that goes away mid-press never hands its click to the one that takes its place", async page => {
   const q = [{id: "qa", text: "srv-ws: Keep A?", options: ["Keep A", "Drop A"], ws: [], ts: 1, ping: true}, {id: "qb", text: "srv-ws: Delete B?", options: ["Delete B", "Leave B"], ws: [], ts: 2, ping: true}];

@@ -3405,7 +3405,7 @@ function footer(){
       title: "When greenlight last checked GitLab, GitHub and Orca for every workspace. It rescans when Greenlight opens and on the scan interval in Settings." + each},
       ui.rescan ? "Refreshing…" : !isFinite(hrs) ? "Not scanned yet" : hrs < 1 / 60 ? "Scanned just now" : `Scanned ${ago(hrs)} ago${on}`),
       h("button", {class: "rescan" + (ui.rescan ? " on" : ""), title: stale ? "Retry scan (~40s)" : "Refresh now (~40s)", "aria-label": stale ? "Retry scan" : "Refresh now", disabled: !!ui.rescan,
-        onclick: () => { ui.rescanFail = 0; ui.rescanErr = null; rescanFor(); footer() }}, icon("refresh", 13), stale ? "Retry" : null));
+        onclick: () => { takeOwed(); ui.rescanFail = 0; ui.rescanErr = null; rescanFor(); footer() }}, icon("refresh", 13), stale ? "Retry" : null));  // owed first: a snapshot that came before the click isn't its result
     const sErr = ui.snap.scan_error, rErr = ui.rescanErr;  // the newest scan died (greenlight.py's scan_error.json, or SSH exit 255): pick whichever is newer
     const se = sErr && rErr ? (rErr.ts > sErr.ts ? rErr : sErr) : (sErr || rErr);
     if (se && !ui.rescan) {
@@ -8844,9 +8844,9 @@ window.mc = {
     }
   },
 };
-// What the app pushes unasked can land between a press and its release (~100 ms). Its redraw replaces the pressed element, and the
-// browser then sends no click. So these wait for the release and are taken in order, whole: the click acts on what was on screen,
-// never on newer data behind it. A live drag redraws under the pointer by design, and a long press holds nothing past a second.
+// A message from the app can land between a press and its release (~100 ms). Its redraw replaces the pressed element, and the browser
+// then sends no click. So messages wait for the release and are taken in order, whole: the click acts on what was on screen, never on
+// newer data behind it. A live drag redraws under the pointer by design, and a press holds them a second at most.
 const press = {id: null, owed: [], t: 0};
 const takeOwed = () => { while (press.owed.length) press.owed.shift()() };
 const pressEnd = () => { press.id = null; takeOwed() };
@@ -8854,7 +8854,7 @@ function afterPress(take){
   press.owed.push(take);
   if (press.id === null || ui.drag || ui.fsDrag || document.body.classList.contains("fsrsz")) takeOwed();
 }
-for (const k of ["update", "heartbeat", "bell", "decisions"]) { const take = mc[k]; mc[k] = (...a) => afterPress(() => take(...a)) }
+for (const [k, take] of Object.entries(mc)) if (!["focus", "ringPath", "paletteAction"].includes(k)) mc[k] = (...a) => afterPress(() => take(...a));  // those three answer the app
 addEventListener("pointerdown", e => { if (e.button === 0) { clearTimeout(press.t); press.id = e.pointerId; press.t = setTimeout(pressEnd, 1000) } }, true);
 for (const t of ["pointerup", "pointercancel"]) addEventListener(t, e => {
   if (e.pointerId !== press.id) return;
