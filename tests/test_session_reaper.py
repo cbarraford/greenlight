@@ -674,6 +674,7 @@ def test_real_tmux_end_to_end_reap_and_protections(gl_home, tmp_path, monkeypatc
         end = time.time() + 10
         while time.time() < end and any(p["cwd"] != str(gone_dir) for p in sr.list_panes()):
             time.sleep(0.05)
+        assert {p["cwd"] for p in sr.list_panes()} == {str(gone_dir)}, sr.list_panes()
         gone_dir.rmdir()
         time.sleep(0.3)
 

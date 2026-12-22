@@ -372,9 +372,11 @@ def test_a_drag_shows_no_position_badge_and_the_wheel_still_does(pane):
     pane.out = b""
     pane.send(press(1, 5) + drag(3, 6) + drag(3, 8))
     assert pane.fmt("#{pane_in_mode} #{selection_present}") == "1 1", "held: still tmux's copy-mode selection"
+    # a selected row is padded to its full width with spaces, any other ends in an erase
+    assert set(re.findall(rb"(28[234]) {70,}", pane.out)) == {b"282", b"283", b"284"}, "the selected rows were drawn, so the badge had its chance"
     # tmux 3.6 (Ubuntu 26.04's) drops the selection style's attributes, reverse included; 3.6a fixed it (tmux issue 4713)
     if pane.tmux("-V") != "tmux 3.6":
-        assert b"\x1b[7m" in pane.out, "the selection was drawn (mode-style reverse), so the badge had its chance"
+        assert b"\x1b[7m" in pane.out, "the selection is highlighted (mode-style reverse)"
     assert not BADGE.search(pane.out), "a held drag draws no position badge"
     pane.send(release(3, 8))
     let_go(pane)
