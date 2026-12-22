@@ -1079,3 +1079,98 @@ def test_macos_row_shows_the_ios_settings_it_inherits(repo, monkeypatch):
     assert got["value"] == {"scheme": "Desk", "mac_host": "repo-mac"} and got["repo"] == {"scheme": "Desk"}
     own({"ios": {"mac_host": "my-mac"}})
     assert "yours" not in row()  # nothing of macos's own to reset
+
+
+# ---- two repositories on one host, told apart by port alone, never share a hook
+
+PORTS = [("ssh://git" + "@forge.example:2222/team/demo.git", "ssh://git" + "@forge.example:3333/team/demo.git"),
+         ("ssh://git" + "@forge.example:2222/team/demo.git", "ssh://git" + "@forge.example/team/demo.git"),  # the default port
+         ("ssh://git" + "@forge.example:22/team/demo.git", "ssh://git" + "@forge.example/team/demo.git"),  # ~/.ssh/config may move it
+         ("https://forge.example/team/demo", "https://forge.example:0/team/demo"),
+         ("ssh://git" + "@[2001:db8::1]/team/demo", "ssh://git" + "@[2001:db8::2]/team/demo")]  # an IPv6 host is all of it
+
+
+@pytest.mark.parametrize("one,two", [*PORTS, *(p[::-1] for p in PORTS)])
+def test_a_hook_saved_for_one_port_never_runs_or_resets_in_another(cli, one, two):
+    """Settings saves it, `greenlight.py ade worktree create` runs it: the commands the app runs, with a stand-in for wt."""
+    from test_ade_backend import _make_fake_wt
+    _register, call, saved, home = cli
+    roots = {}
+    for name, url in (("alpha", one), ("beta", two)):
+        roots[name] = root = home / name
+        git(home, "init", "-q", "-b", "main", str(root))
+        git(root, "remote", "add", "origin", url)
+        git(root, "-c", "user.name=t", "-c", "user.email=t", "commit", "-q", "--allow-empty", "-m", "x")
+    write(home, "repos.json", [str(r) for r in roots.values()])
+    env = {**os.environ, "HOME": str(home), "GREENLIGHT_ME": "tester", "WORKTRUNK_BIN": str(_make_fake_wt(home))}
+    gl = Path(__file__).resolve().parent.parent / "scripts" / "greenlight.py"
+
+    def created(name, ws):
+        p = subprocess.run([sys.executable, str(gl), "ade", "worktree", "create", "--repo", f"id:{roots[name]}", "--name", ws,
+                            "--base-branch", "HEAD", "--change", "test"], env=env, capture_output=True, text=True, timeout=60)
+        assert p.returncode == 0, p.stderr
+        out = json.loads(p.stdout)
+        assert "error" not in out, out
+        return {f.name for f in Path(out["worktree"]["path"]).iterdir()} - {".git"}
+
+    def mine(name):
+        return {k["key"]: k for k in call("get", name)["keys"]}["setup"].get("yours")
+
+    assert "error" not in call("set", "alpha", key="setup", value="touch from-alpha")
+    alphas = saved()
+    assert mine("beta") is None and created("beta", "b1") == set() and created("alpha", "a1") == {"from-alpha"}
+    assert "error" not in call("set", "beta", key="setup", reset=True)  # nothing of beta's to reset
+    assert saved() == alphas
+    assert "error" not in call("set", "beta", key="setup", value="touch from-beta")
+    assert (mine("alpha"), mine("beta")) == ("touch from-alpha", "touch from-beta")
+    assert created("beta", "b2") == {"from-beta"}
+    assert "error" not in call("set", "beta", key="setup", reset=True)
+    assert saved() == alphas
+
+    # a hook written by hand in the file both paths share is neither's: not run, and not reset from either
+    write(home, "repos/team__demo.json", {"setup": "touch from-shared"})
+    before = saved()
+    assert mine("beta") is None and created("beta", "b3") == set()
+    assert "error" not in call("set", "beta", key="setup", reset=True)
+    assert saved() == before
+
+    # removing beta from Greenlight leaves alpha's hook alone
+    p = subprocess.run([sys.executable, str(gl.with_name("dash.py")), "task", "repo-remove", "beta"], env=env, text=True,
+                       input=json.dumps({"path": "team/demo", "checkout": str(roots["beta"])}), capture_output=True, check=True)
+    assert "error" not in json.loads(p.stdout), p.stdout
+    assert json.loads((home / "repos.json").read_text()) == [str(roots["alpha"])]
+    assert alphas.items() <= saved().items()
+
+
+def test_a_forge_is_its_host_and_any_port_the_remote_names(repo, git_repo):
+    at, other = "git" + "@", git_repo("other")
+    git(other, "remote", "add", "origin", "x")
+    for url, forge in (("ssh://" + at + "Forge.example:22/team/demo.git", "forge.example:22"), (at + "forge.example:team/demo", "forge.example"),
+                       ("https://forge.example:443/team/demo", "forge.example:443"), ("https://forge.example:/team/demo", "forge.example"),
+                       ("ssh://" + at + "forge.example:443/team/demo", "forge.example:443"), ("https://u:9" + "@forge.example/team/demo", "forge.example"),
+                       ("ssh://[2001:DB8::1]/team/demo", "[2001:db8::1]"), ("ssh://[2001:db8::1]:2222/team/demo", "[2001:db8::1]:2222"),
+                       ("ssh://forge.example:x/team/demo", "forge.example:x")):
+        git(other, "remote", "set-url", "origin", url)
+        assert repo_config.remote_of(other) == (forge, "team/demo"), url
+        assert repo_config.checkout_identity(other) == f"{forge}/team/demo"
+    stems = {repo_config.host_stem(h, "team/demo") for h in ("forge.example", "forge.example:22", "forge.example:2222",
+                                                            "forge.example_2222", "[2001:db8::1]", "[2001:db8::2]", "[2001:db8::1]:2222")}
+    assert len(stems) == 7 and all(repo_config._valid_stem(s) for s in stems)
+    long = ".".join(["a" * 60] * 4)  # as long as a host name gets: still a file name, still one per port
+    ports = {repo_config.host_stem(f"{long}:{n}", "a/b") for n in (22, 23)}
+    assert len(ports) == 2 and "" not in ports
+    for url in ("ssh://:2222/team/demo.git", "ssh://" + at + ":2222/team/demo.git", "ssh:///team/demo.git"):  # no host: no hook to share
+        git(other, "remote", "set-url", "origin", url)
+        assert repo_config.remote_of(other) == ("", "team/demo") and repo_config.hook_stems(other) == [], url
+
+
+def test_removing_a_deleted_checkout_spares_a_hook_it_cant_tell_whose_it_is(gl_home):
+    """Two leftover hooks for team/demo, one on a port: its file name doesn't say so, and neither is taken for the other's."""
+    from dash_rpc import admin as dash_admin
+    write(greenlight.STATE, "repos.json", [])
+    first = own({"setup": "echo first"}, repo_config.host_stem("first.example", "team/demo"))
+    second = own({"setup": "echo second"}, repo_config.host_stem("second.example:2222", "team/demo"))
+    assert dash_admin._purge_repo_overrides("demo", {"demo", "team__demo"}, "team/demo", None) == []
+    assert first.exists() and second.exists()
+    second.unlink()
+    assert dash_admin._purge_repo_overrides("demo", {"demo", "team__demo"}, "team/demo", None) == ["config"] and not first.exists()

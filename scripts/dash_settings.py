@@ -128,10 +128,11 @@ _CFG_KEY_RE = re.compile(r"[\w-]{1,64}(?:\.[\w-]{1,64}){0,3}")
 
 def _choose_override_stem(key: str, reset: bool, proj: str, main: str | None) -> tuple[str, tuple[str, ...]]:
     """Pick (target_stem, fallback_stems) for repo-config-set: hooks and ambiguous paths go to by-host/<host_stem>,
-    regular keys go to <org>__<repo> (unless by-host/ already defines that key); reset searches all layers top-down."""
+    regular keys go to <org>__<repo> (unless by-host/ already defines that key); reset searches all layers top-down, for
+    a hook only the ones it's read from (another repository's hook may be in the rest)."""
     from _gl import repo_config  # noqa: PLC0415
 
-    all_stems = repo_config.stems(proj, main=main)
+    all_stems = repo_config.hook_stems(main) if reset and key in repo_config.HOOKS else repo_config.stems(proj, main=main)
     if not all_stems:
         raise ValueError(f"{proj or 'repo'}: cannot resolve an unambiguous override file without a local git remote")
     if reset:

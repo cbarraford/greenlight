@@ -436,7 +436,9 @@ def _remote_host_path(url: str) -> tuple[str, str]:
         rest = u.split("://", 1)[1]
         if "/" in rest:
             authority, u = rest.split("/", 1)
-            host = authority.rsplit("@", 1)[-1].split(":", 1)[0].lower()
+            # any port it names stays, :22 too: another one may be another forge, and ~/.ssh/config can move the default
+            host = authority.rsplit("@", 1)[-1].lower().removesuffix(":")
+            host = "" if host.startswith(":") else host
         else:
             u = ""
     elif re.fullmatch(r"(?:[\w.-]+@)?[^:/]+:.+", u):
@@ -459,7 +461,7 @@ def _remote_url(main: str | Path | None) -> str:
 
 
 def remote_of(main: str | Path | None) -> tuple[str, str]:
-    """(host, org/repo) from main's remote (_remote_url), or ("", "")."""
+    """(host[:port], org/repo) from main's remote (_remote_url), or ("", ""). The port is there when the URL names one."""
     url = _remote_url(main)
     return _remote_host_path(url) if url else ("", "")
 
@@ -469,8 +471,7 @@ def checkout_identity(main: str | Path) -> str:
     host, project = remote_of(main)
     if not host or not project:
         return os.path.realpath(main)
-    port = re.match(r"[^:/]+://[^/]*?(:\d+)/", _remote_url(main))
-    return f"{host}{port[1] if port else ''}/{project}"
+    return f"{host}/{project}"
 
 
 def mirror_identity(main: str | Path | None) -> str:
@@ -479,7 +480,7 @@ def mirror_identity(main: str | Path | None) -> str:
     if "://" in url:
         scheme, rest = url.split("://", 1)
         if scheme not in ("https", "http", "ssh", "git") or ":" in rest.partition("/")[0].rsplit("@", 1)[-1]:
-            return ""  # remote_of drops explicit ports, which could identify different forges
+            return ""  # an explicit port could be another forge on the other machine
     host, project = _remote_host_path(url)
     if not re.fullmatch(r"[\w.-]+", host) or not re.fullmatch(r"[\w.-]+(?:/[\w.-]+)+", project):
         return ""
@@ -517,8 +518,9 @@ def _parts_of(project: str | None) -> list[str]:
 
 def _is_ambiguous_stem(host: str, rpath: str, parts: list[str]) -> bool:
     """True when joining host/parts with '__' could collide with another project (e.g. a_/b vs a/_b, a/b__c vs a__b/c,
-    dot-prefixed segments dropped by _parts_of, or '__'/trailing '_' in host)."""
-    if host and ("__" in host or host.endswith("_")):
+    dot-prefixed segments dropped by _parts_of, or '__'/trailing '_' in host), or host has a port or anything else a
+    file name can't spell."""
+    if host and ("__" in host or host.endswith("_") or not re.fullmatch(r"[A-Za-z0-9_.-]+", host)):
         return True
     if not parts or "/".join(parts) != rpath.strip("/"):
         return True
@@ -552,13 +554,14 @@ def unambiguous_qualified_stem(project: str | None) -> str:
 
 
 def host_stem(host: str, rpath: str) -> str:
-    """Unambiguous forge+path stem in the disjoint `by-host/` namespace (cannot collide with flat subgroup/basename stems)."""
+    """Unambiguous forge+path stem in the disjoint `by-host/` namespace (cannot collide with flat subgroup/basename stems).
+    host is remote_of's, port included; one that can't be spelled in a file name is told apart by a digest."""
     rpath_clean = str(rpath or "").strip("/")
     if not host or not rpath_clean:
         return ""
     parts = _parts_of(rpath_clean)
     if _is_ambiguous_stem(host, rpath_clean, parts):
-        safe_host = re.sub(r"[^A-Za-z0-9.-]", "_", host)
+        safe_host = re.sub(r"[^A-Za-z0-9.-]", "_", host)[:100]  # to read; the digest tells hosts apart
         digest = hashlib.sha256(f"{host}\0{rpath_clean}".encode()).hexdigest()[:16]
         inner = f"{safe_host}___h_{digest}"
     else:
@@ -637,23 +640,25 @@ def _other_host_registered(host: str, rpath: str) -> bool:
     return False
 
 
-def hook_override(main: str | Path | None, kind: str) -> tuple[bool, str | None]:
-    """Safe lookup for executable setup/teardown overrides: (present, value). Refuses bare-basename fallbacks,
-    remote-less checkouts, ambiguous underscore/dot stems and cross-forge host ambiguity so a hook saved for one repo
-    can never run unapproved in another. An explicit empty string '' returns (True, '') to disable the repo's hook."""
-    if not main or kind not in HOOKS or not override_dir().is_dir():
-        return False, None
+def hook_stems(main: str | Path | None) -> list[str]:
+    """The override files a setup/teardown for main is read from, and reset in, most specific first. Leaves out
+    bare-basename fallbacks, remote-less checkouts, ambiguous underscore/dot stems and an org__repo file that a checkout
+    of the same path on another forge (host or port) could mean too, so a hook saved for one repo never runs in another."""
     host, rpath = remote_of(main)
     if not host or not rpath:
+        return []
+    out = [host_stem(host, rpath)]
+    if (flat := unambiguous_qualified_stem(rpath)) and not _other_host_registered(host, rpath):
+        out.append(flat)
+    return [s for s in out if s]
+
+
+def hook_override(main: str | Path | None, kind: str) -> tuple[bool, str | None]:
+    """Safe lookup for executable setup/teardown overrides: (present, value), from hook_stems' files only. An explicit
+    empty string '' returns (True, '') to disable the repo's hook."""
+    if not main or kind not in HOOKS or not override_dir().is_dir():
         return False, None
-    d = override_dir()
-    cands: list[Path] = []
-    if hs := host_stem(host, rpath):
-        cands.append(override_path(hs))
-    parts = _parts_of(rpath)
-    if len(parts) > 1 and not _is_ambiguous_stem("", rpath, parts) and not _other_host_registered(host, rpath):
-        cands.append(d / f"{'__'.join(parts)}.json")
-    for f in cands:
+    for f in map(override_path, hook_stems(main)):
         if not f.is_file():
             continue
         obj, _ = read_file(f)

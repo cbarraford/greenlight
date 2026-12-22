@@ -148,11 +148,10 @@ def _config_checkout(repo: str) -> str:
     except Exception as e:
         raise ValueError(f"{repo}: could not list this host's repositories, {no}") from e
     if "/" in want:
-        remotes = [(p, host, proj, repo_config.checkout_identity(p).removesuffix(proj))
-                   for _, p in rows for host, proj in [repo_config.remote_of(p)] if host and proj]
-        exact = {forge for _, _, proj, forge in remotes if proj == want}  # these forges have it spelled so: no other case
-        hits = [p for p, host, proj, forge in remotes if (proj == want if forge in exact else
-                host in repo_config.CASELESS_HOSTS and proj.lower() == want.lower())]
+        remotes = [(p, forge, proj) for _, p in rows for forge, proj in [repo_config.remote_of(p)] if forge and proj]
+        exact = {forge for _, forge, proj in remotes if proj == want}  # these forges have it spelled so: no other case
+        hits = [p for p, forge, proj in remotes if (proj == want if forge in exact else
+                forge.partition(":")[0] in repo_config.CASELESS_HOSTS and proj.lower() == want.lower())]
     else:
         hits = [p for n, p in rows if n == want]
     if not hits:
@@ -297,7 +296,9 @@ def _purge_repo_overrides(arg: str, stems: set[str], forge_path: str | None, mai
                 and part[0] and not part[0].endswith("_") and part[2] == expected
                 and f"{repo_config.HOST_DIR}/{f.stem}" not in remaining_stems
             ]
-            if len(hits) == 1:
+            # a digest name (a port, an ambiguous path) doesn't say whose it is: with one left over, hits[0] may be another repo's
+            unknown = any(f"{repo_config.HOST_DIR}/{f.stem}" not in remaining_stems for f in by_host.glob("*___h_*.json"))
+            if len(hits) == 1 and not unknown:
                 ov_stems.add(f"{repo_config.HOST_DIR}/{hits[0].stem}")
     removed = False
     for s in ov_stems:
