@@ -818,13 +818,9 @@ func modelRowDetail(_ pick: ModelFallback, favorite: Bool, offered: Bool) -> Str
     return effort + (offered ? modelRouteName(pick.model) : effort.isEmpty ? "Not offered now" : "not offered now")
 }
 
-/// Why a chain's `model` can't run now. `instead`: the id that can, on its own route at another effort or on another route.
-func modelGoneNote(_ model: String, instead: String?) -> String {
-    guard let instead else { return "No tool offers this model now." }
-    let route = modelRouteName(model)
-    if modelRouteKey(instead) == modelRouteKey(model) { return "\(route) doesn't offer this effort now." }
-    let other = modelRouteName(instead)
-    return other == route ? "\(route) lists this model under another id now." : "\(route) doesn't offer this model now. \(other) does."
+/// The note on a chain entry that can't run now. `instead`: an id that can. It says "as saved", not what's gone: the tool, the effort or the id.
+func modelGoneNote(instead: String?) -> String {
+    instead.map { "Not offered as saved now. \(modelRouteName($0)) has this model." } ?? "No tool offers this model now."
 }
 
 /// Who makes `model`, whichever harness runs it.

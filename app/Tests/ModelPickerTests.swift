@@ -105,10 +105,9 @@ func checkModelPicker(_ raw: [(String, String)], check: (String, Bool) -> Void) 
           && sonnet.map { inUse.pick($0, nil) { _ in false } } == inUse.entries[0])
     let again = ModelChain(model: "claude-opus-5-5", effort: "medium", failovers: [ModelChain.entry(lost, ""), ModelChain.entry("claude-sonnet-5-5", "low")])
     check("picker: with a model saved on two routes, a row takes the one on offer", sonnet.map { again.pick($0, nil, offered: on) } == ModelChain.entry("claude-sonnet-5-5", "low"))
-    check("picker: the note on a model that can't run says which tool dropped it, and which has it",
-          modelGoneNote(lost, instead: nil) == "No tool offers this model now." && modelGoneNote(lost, instead: "claude-sonnet-5-5") == "OpenCode via Gone doesn't offer this model now. Claude Code does."
-          && modelGoneNote("agy:claude-opus-5-5-high", instead: "agy:claude-opus-5-5-low") == "Antigravity doesn't offer this effort now."
-          && modelGoneNote("claude-haiku-4-5", instead: "claude-haiku-4-5-20251001") == "Claude Code lists this model under another id now.")
+    check("picker: the note on a model that can't run says which tool has it, if one does",
+          modelGoneNote(instead: nil) == "No tool offers this model now."
+          && modelGoneNote(instead: sonnet?.onOffer(effort: "low", on)?.model) == "Not offered as saved now. Claude Code has this model.")
     // Antigravity lists the model with no effort in its id: the saved high is gone, and OpenCode has it
     let plain = [("x", "agy:claude-opus-5-5"), ("y", "opencode:opencode/claude-opus-5-5")], was = ModelChain(model: "agy:claude-opus-5-5-high", effort: "high", failovers: [])
     check("picker: a row passes over a listed route with no id on offer",

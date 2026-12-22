@@ -323,8 +323,7 @@ struct ModelPicker: View {
                 }
             }
             if !offered(e.model) {
-                let instead = [choice?.resolve(desiredEffort: effort).modelId, row?.onOffer(effort: effort, offered)?.model].compactMap { $0 }.first(where: offered)
-                Label { Text(modelGoneNote(e.model, instead: instead)) } icon: { Image(ds: "alert", size: iconSize(DS.TypeRole.caption.size)) }
+                Label { Text(modelGoneNote(instead: row?.onOffer(effort: effort, offered)?.model)) } icon: { Image(ds: "alert", size: iconSize(DS.TypeRole.caption.size)) }
                     .font(ds(DS.TypeRole.caption)).foregroundColor(dim)
             }
             if open { details(i, effort, choice, row, chain) }
