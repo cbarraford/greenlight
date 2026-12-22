@@ -489,7 +489,7 @@ button.aline:hover .aexp,button.aline:focus-visible .aexp{opacity:1}
 @keyframes hstep{0%,100%{opacity:0}50%{opacity:1}}
 /* board motion: a cell's old face, its outline as it arrives, and the layer where leaving cells play out (hexAfter) */
 .hx .body{transform-box:fill-box;transform-origin:center}
-.hxold,.cell>.trace{position:absolute;pointer-events:none} .cell .hxold .hx .halo{pointer-events:none}
+.hxold,.cell>.trace{position:absolute;pointer-events:none}
 .cell>.trace,#hexfx .ring{inset:0;overflow:visible} .cell>.trace polygon,#hexfx .ring polygon{fill:none;stroke-linejoin:round}
 #hexfx{position:fixed;overflow:hidden;pointer-events:none;z-index:5} #hexfx:empty{display:none}
 #hexfx>div,#hexfx .ring{position:absolute}
@@ -2545,7 +2545,7 @@ function hexEl(p, R, opts = {}){
     s("polygon", {class:"body", points: hpoly(R * .97)}),
     i ? s("polygon", {class:"track", points: hpoly(R * .92), "stroke-width": 2}) : null,  // no step done: one edge, no empty ring inside it (§10.9)
     i ? s("polygon", {class:"prog", points: hpoly(R * .92), "stroke-width": 2, pathLength: n, "stroke-dasharray": "0.86 0.14 ".repeat(i) + `0 ${n}`}) : null);
-  const step = opts.live && p.agent && p.agent.state === "working" && p.steps && p.steps.length && i < n ? s("svg", {class:"step", width: 2 * R, height: 2 * R, viewBox: `${-R} ${-R} ${2 * R} ${2 * R}`, "aria-hidden": "true"},
+  const step = opts.live && p.agent && p.agent.state === "working" && p.steps && p.steps.length && p.step_index != null && i < n ? s("svg", {class:"step", width: 2 * R, height: 2 * R, viewBox: `${-R} ${-R} ${2 * R} ${2 * R}`, "aria-hidden": "true"},
     s("polygon", {points: hpoly(R * .92), "stroke-width": 2, pathLength: n, "stroke-dasharray": `0 ${i} 0.86 ${n}`})) : null;
   const b = Math.max(6, Math.round(R * .15)), named = !compact && R >= 50 && lb.num !== "No MR" && !opts.num;  // named: task, MR, step
   const ly = named ? R * 1.02 : R * 1.04;  // under the bell and agent dot's band
@@ -2684,10 +2684,10 @@ function stackFan(st, hx, hy, R, WW, HH){
   const sx = hx - (cx - ext) - R, sy = hy - (cy - ext) - R;  // hub's collapsed spot, in fan coordinates
   st.members.forEach((p, i) => {
     const [q, r] = cells[i], x = ext + rs * SQ3 * (q + r / 2) - mr, y = ext + rs * 1.5 * r - mr;
-    fan.append(h("div", {class:`fp${matches(p) ? "" : " dim"}${ui.picked.has(p.name) ? " picked" : ""}${inDock(p) ? " indock" : ""}`, "data-name": p.name, "data-dock": dockable(p), "data-host": p._runHost || null, style:`--x:${x}px;--y:${y}px;--hx:${sx + R - mr}px;--hy:${sy + R - mr}px;--d:${i * 10}ms`,
+    fan.append(Object.assign(h("div", {class:`fp${matches(p) ? "" : " dim"}${ui.picked.has(p.name) ? " picked" : ""}${inDock(p) ? " indock" : ""}`, "data-name": p.name, "data-dock": dockable(p), "data-host": p._runHost || null, style:`--x:${x}px;--y:${y}px;--hx:${sx + R - mr}px;--hy:${sy + R - mr}px;--d:${i * 10}ms`,
       "aria-label": `${p.name}, ${STATE[faceOf(p)].label}${boardState(p) !== faceOf(p) ? `, ${STATE[boardState(p)].label}` : ""}: ${p.action || p.why}`, onclick: () => { if (ui.picked.has(p.name)) unpick(); openPuck(p) }, role:"button", tabindex:"0",
       onmouseenter: () => hl(p.name, true), onmouseleave: () => hl(p.name, false),
-      onkeydown: e => e.key === "Enter" && openPuck(p)}, hexEl(p, mr, {compact: true, who: st.dup, cut})));  // an MR's fan: the number is the hub's, so each says which workspace
+      onkeydown: e => e.key === "Enter" && openPuck(p)}, hexEl(p, mr, {compact: true, who: st.dup, cut})), {_key: hexKey(p)}));  // an MR's fan: the number is the hub's, so each says which workspace
   });
   fan.append(h("div", {class:`hub${st.members.some(matches) ? "" : " dim"}${st.members.some(m => ui.picked.has(m.name)) ? " picked" : ""}${inDock(st) ? " indock" : ""}`, "data-dock": dockable(st), style:`--hx:${sx}px;--hy:${sy}px;--cx:${ext - R}px;--cy:${ext - R}px;--hs:${Math.min(.55, rs * .85 / R).toFixed(3)}`,
     role:"button", tabindex:"0", "aria-label":`${label}, ${n} workspaces${st.dup ? " on the same MR" : ""}. Hover to fan out, click to open.`,
@@ -3482,21 +3482,26 @@ function cellSig(p, R, who){
 }
 /* board motion (DESIGN.md §10.9): a render places every cell at once; these play the change from where each one was.
    One-shots are el.animate(), which outlives the detach and re-insert of a refresh (a CSS animation would restart). */
-const HEX_OUT = "cubic-bezier(.23,1,.32,1)", HEX_INOUT = "cubic-bezier(.77,0,.175,1)", HEX_FEW = 3;  // more than this arriving or leaving at once: a plain fade
+const [HEX_OUT, HEX_INOUT] = ["out", "in-out"].map(k => getComputedStyle(document.documentElement).getPropertyValue(`--ds-easing-${k}`).trim()), HEX_FEW = 3;  // more than this arriving or leaving at once: a plain fade
 const lessMotion = () => matchMedia("(prefers-reduced-motion: reduce)").matches;  // asked each time: WebKit does not refresh a kept query
-const hexKey = (name, host) => `${name}\u0000${host || ""}`;  // two hosts can hold the same workspace
-const elKey = e => hexKey(e.dataset.name, e.dataset.host);
-const hexNames = main => new Set([...main.querySelectorAll(".fieldwrap .cell[data-name],.fieldwrap .fp[data-name]")].map(elKey));
+const hexKey = p => `${p.name}\u0000${connKey(p)}`;  // two hosts, or two repos on one, can hold the same name
+const hexCells = main => new Map([...main.querySelectorAll(".fieldwrap > .cell[data-name]")].map(e => [e._key, e]));
+const hexNames = main => new Set([...main.querySelectorAll(".fieldwrap .cell[data-name],.fieldwrap .fp[data-name]")].map(e => e._key));
+const isStack = el => el.classList.contains("fan");
 const play = (el, frames, ms, opts) => el.animate(frames, {duration: ms, easing: HEX_OUT, fill: "backwards", ...opts});
 const thenDrop = (anim, el) => anim.finished.catch(() => {}).then(() => el.remove());
 const fadeIn = (el, opts) => play(el, [{opacity: 0, offset: 0}], 150, {easing: "ease", ...opts});  // to its own opacity: a dimmed cell stays dim
 const HEX_ON = '.fieldwrap > .cell[data-name],.fieldwrap > .fan';  // what stands on the board: hexes, and stacks (which only move)
 function hexShot(el, run, at){  // play a one-shot; `at`: the refresh that rebuilt this cell caught it that far along, so go on from there
-  const now = performance.now();
-  el._shot = {run, at: at ?? now};
+  const now = performance.now(), shot = el._shot = {run, at: at ?? now};
+  setTimeout(() => { if (el._shot === shot) el._shot = null }, 360 + shot.at - now);  // it holds the cell it replaced
   run(el);
   if (at != null) el.getAnimations({subtree: true}).filter(a => !(a instanceof CSSAnimation || a instanceof CSSTransition)).forEach(a => { a.currentTime = now - at });
 }
+const fieldAt = main => {  // the honeycomb's corner in the view: the agent strip above it comes and goes
+  const m = main.getBoundingClientRect(), w = main.querySelector(".fieldwrap")?.getBoundingClientRect() || m;
+  return {x: w.left - m.left, y: w.top - m.top};
+};
 const mainSize = main => `${main.offsetWidth}x${main.offsetHeight}`;
 const hexRing = (R, k, color, cls, attrs) => s("svg", {class: cls, width: 2 * R, height: 2 * R, viewBox: `${-R} ${-R} ${2 * R} ${2 * R}`}, s("polygon", {points: hpoly(R * k), stroke: color, ...attrs}));
 function hexFace(el){  // a replaced cell's hex, still
@@ -3507,60 +3512,71 @@ function hexFace(el){  // a replaced cell's hex, still
 function hexBefore(main){  // read the board just before a render clears it; null: nothing to move from (another view, a resized window)
   const ov = main._ov;
   if (!ov || document.hidden || ov.size !== mainSize(main)) return null;
-  const wrap = main.querySelector(".fieldwrap"), cells = new Map();
-  if (!wrap) return {drill: ov.drill, cells, names: new Set()};
+  const cells = new Map(), at = fieldAt(main);
+  if (!main.querySelector(".fieldwrap")) return {drill: ov.drill, cells, names: new Set()};
   for (const el of main.querySelectorAll(HEX_ON)) {
     const t = el._mv && el._mv.playState === "running" ? new DOMMatrix(getComputedStyle(el).transform) : null;  // mid-move: go on from where it is
     const step = el.querySelector(":scope > .hx > .step");
-    cells.set(el._key || elKey(el), {el, going: !!t, x0: el._x, y0: el._y, x: el._x + (t ? t.e : 0), y: el._y + (t ? t.f : 0), R: el._R * (t ? t.a : 1), st: el._st, step, glow: step ? getComputedStyle(step).opacity : 0});
+    const x0 = at.x + el._x, y0 = at.y + el._y;  // in the view, not the field: the field itself can move
+    cells.set(el._key, {el, going: !!t, x0, y0, x: x0 + (t ? t.e : 0), y: y0 + (t ? t.f : 0), R: el._R * (t ? t.a : 1), st: el._st, step, glow: step ? getComputedStyle(step).opacity : 0});
   }
-  const w = wrap.getBoundingClientRect(), m = main.getBoundingClientRect();
-  return {drill: ov.drill, cells, names: hexNames(main), left: w.left - m.left, top: w.top - m.top};
+  return {drill: ov.drill, cells, names: hexNames(main)};
 }
 function hexAfter(main, was){
   const fx = document.getElementById("hexfx");
   if (!was || !main._ov || was.drill !== main._ov.drill) { fx.replaceChildren(); return }
-  const still = lessMotion(), all = [...main.querySelectorAll(HEX_ON)], cells = all.filter(el => !el._key), here = hexNames(main);
-  const fresh = cells.filter(el => !was.names.has(elKey(el))), left = [...was.cells].filter(([k, o]) => !o.el._key && !here.has(k));  // into or out of a stack is still on the board
+  const still = lessMotion(), all = [...main.querySelectorAll(HEX_ON)], here = hexNames(main), at = fieldAt(main);
+  const fresh = all.filter(el => !isStack(el) && !was.names.has(el._key)), left = [...was.cells].filter(([k, o]) => !isStack(o.el) && !here.has(k));  // into or out of a stack is still on the board
+  if (left.length) hexLeave(main, fx, left, still);
+  for (const o of was.cells.values()) { o.x -= at.x; o.y -= at.y; o.x0 -= at.x; o.y0 -= at.y }  // from here on, in the field as it stands now
   const moved = [];
   let lead = null;
   for (const el of all) {
-    const o = was.cells.get(el._key || elKey(el)), shot = o && o.el._shot;
+    const o = was.cells.get(el._key), shot = o && o.el._shot;
     if (!o) continue;
-    if (el !== o.el && o.st !== el._st) { hexShot(el, e => hexTurn(e, o, still)); if (el._st === "needs") lead ||= el }
-    else if (el !== o.el && shot && performance.now() - shot.at < 360) hexShot(el, shot.run, shot.at);
-    else if (o.step && el !== o.el && el._R === o.el._R && !el.querySelector(".step")) {  // the agent stopped: the step's light goes out from where it was
-      o.step.style.animation = "none";
-      el.querySelector(".hx").append(o.step);
-      thenDrop(play(o.step, {opacity: [o.glow, 0]}, 150, {easing: "ease", fill: "both"}), o.step);
-    }
-    if (el === o.el && el._x === o.x0 && el._y === o.y0) continue;
+    if (el !== o.el && o.st !== el._st) { hexShot(el, e => hexTurn(e, o)); if (el._st === "needs") lead ||= el }
+    else if (el !== o.el && shot) hexShot(el, shot.run, shot.at);
+    if (o.step && el !== o.el && o.st === el._st) stepOut(o, el, el.querySelector(".hx"), el._R);
+    if (el === o.el && Math.hypot(o.x0 - el._x, o.y0 - el._y) < 1) continue;
     if (el._mv) el._mv.cancel();
     if (Math.hypot(o.x - el._x, o.y - el._y) >= 1 || Math.abs(o.R - el._R) >= 1) moved.push([el, o]);
   }
   if (!still) hexRipple(moved, lead, lead || fresh[0] || (left[0] && {_x: left[0][1].x, _y: left[0][1].y}));  // reduced motion: they are already in place
-  fresh.forEach(el => hexShot(el, e => hexTrace(e, still || fresh.length > HEX_FEW)));
-  if (left.length) hexLeave(main, fx, was, left, still);
+  fresh.forEach(el => hexShot(el, e => hexTrace(e, fresh.length > HEX_FEW)));
+}
+function stepOut(o, el, hx, R){  // the agent stopped: the step's light goes out from where it was
+  if (el.querySelector(":scope > .hx > .step")) return;  // still at it
+  o.step.style.animation = "none";
+  o.step.setAttribute("width", 2 * R); o.step.setAttribute("height", 2 * R);
+  hx.append(o.step);
+  thenDrop(play(o.step, {opacity: [o.glow, 0]}, 150, {easing: "ease", fill: "both"}), o.step);
 }
 function hexRipple(moved, lead, from){  // the promoted cell first, then outward from its new slot by where each one was: whoever stands there clears it first
   if (moved.length) play(moved[0][0].parentElement, {overflow: ["visible", "visible"]}, 350);  // the shelf may have just taken the room a hex is still leaving
   const far = ([el, o]) => el === lead ? -1 : from ? Math.hypot(o.x - from._x, o.y - from._y) : 0;
   moved.sort((a, b) => far(a) - far(b)).forEach(([el, o], k) => {
-    const z = el === lead ? {zIndex: 4} : {};  // over every other; a needs-you or crashed hex (3) stays over the rest
+    el._lead = el === lead || o.going && o.el._lead;
+    const z = el._lead ? {zIndex: 4} : {};  // over every other; a needs-you or crashed hex (3) stays over the rest
     el._mv = play(el, [{transform: `translate(${o.x - el._x}px,${o.y - el._y}px) scale(${o.R / el._R})`, ...z}, {transform: "none", ...z}], 200, {delay: o.going ? 0 : 30 * Math.min(k, 5)});
   });
 }
 function hexTrace(el, plain){  // arriving: the outline draws itself, then the hex fills it
   const hx = el.querySelector(".hx");
-  if (plain) { fadeIn(hx); return }
+  if (plain || lessMotion()) { fadeIn(hx); return }
   const ring = el.appendChild(hexRing(el._R, .97, c(STATE[el._st].color), "trace", {"stroke-width": 1.5, pathLength: 1, "stroke-dasharray": 1}));
   thenDrop(play(ring.firstChild, [{strokeDashoffset: 1, opacity: 1, easing: HEX_INOUT}, {strokeDashoffset: 0, opacity: 1, offset: .65}, {strokeDashoffset: 0, opacity: 0}], 360, {easing: "linear", fill: "both"}), ring);
   fadeIn(hx, {delay: 210});
 }
-function hexTurn(el, o, still){  // a new state floods the old one; "Needs you" flips over
+function hexTurn(el, o){  // a new state floods the old one; "Needs you" flips over
   const hx = el.querySelector(".hx"), old = o.face ||= hexFace(o.el), d = el._R - o.el._R;
   const face = h("div", {class:"hxold", "aria-hidden":"true", style:`left:${d}px;top:${d}px;transform:scale(${el._R / o.el._R})`}, old);
-  if (still) { el.append(face); thenDrop(play(face, {opacity: [1, 0]}, 150, {easing: "ease", fill: "both"}), face); return }
+  if (o.step) stepOut(o, el, old, o.el._R);
+  if (lessMotion()) {
+    el.append(face);
+    old.getAnimations().forEach(a => a.cancel());  // a flip caught by the switch to reduced motion
+    thenDrop(play(face, {opacity: [1, 0]}, 150, {easing: "ease", fill: "both"}), face);
+    return;
+  }
   if (el._st === "needs") {
     el.append(face);
     // opacity: WebKit keeps painting a layer turned edge-on
@@ -3573,16 +3589,16 @@ function hexTurn(el, o, still){  // a new state floods the old one; "Needs you" 
   hx.querySelectorAll(":scope > :not(svg),:scope > svg > .track,:scope > svg > .prog").forEach(e => fadeIn(e, {delay: 110}));
   thenDrop(play(face, {opacity: [1, 0]}, 100, {easing: "ease", delay: 180, fill: "both"}), face);
 }
-function hexLeave(main, fx, was, left, still){  // leaving: into its chip when it lands on the shelf, else one last ring
+function hexLeave(main, fx, left, still){  // leaving: into its chip when it lands on the shelf, else one last ring
   const m = main.getBoundingClientRect(), chips = [...main.querySelectorAll(".shelf .chip")].filter(e => e._key && (ui.shelfAll || e.offsetTop === e.parentElement.firstElementChild.offsetTop));  // not one behind "+N more"
   Object.assign(fx.style, {left: `${m.left}px`, top: `${m.top}px`, width: `${m.width}px`, height: `${m.height}px`});
   for (const [k, o] of left) {
-    const R = o.el._R, x = was.left + o.x, y = was.top + o.y, face = hexFace(o.el), chip = chips.find(e => e._key === k);
-    const ghost = fx.appendChild(h("div", {style:`left:${x - R}px;top:${y - R}px;width:${2 * R}px;height:${2 * R}px${o.el.classList.contains("dim") ? ";opacity:.35" : ""}`}, face));
+    const R = o.el._R, k1 = o.R / R, {x, y} = o, face = hexFace(o.el), chip = chips.find(e => e._key === k);
+    const ghost = fx.appendChild(h("div", {style:`left:${x - R}px;top:${y - R}px;width:${2 * R}px;height:${2 * R}px;transform:scale(${k1})${o.el.classList.contains("dim") ? ";opacity:.35" : ""}`}, face));
     if (!chip || still || left.length > HEX_FEW) face.querySelectorAll(":scope > :not(svg)").forEach(e => e.remove());  // its words would print over the hex taking its place
     if (still || left.length > HEX_FEW) thenDrop(play(face, {opacity: [1, 0]}, 150, {easing: "ease", fill: "both"}), ghost);
     else if (chip) {
-      const b = chip.getBoundingClientRect(), to = `translate(${b.left + b.width / 2 - m.left - x}px,${b.top + b.height / 2 - m.top - y}px) scale(.3)`;
+      const b = chip.getBoundingClientRect(), to = `translate(${(b.left + b.width / 2 - m.left - x) / k1}px,${(b.top + b.height / 2 - m.top - y) / k1}px) scale(.3)`;
       thenDrop(play(face, [{transform: "none", opacity: 1}, {opacity: 1, offset: .75}, {transform: to, opacity: 0}], 320, {easing: HEX_INOUT, fill: "both"}), ghost);
       fadeIn(chip, {delay: 230});
     } else {
@@ -3618,7 +3634,7 @@ function renderOverview(main, prevCells){
   const shelfEl = rows.length ? main.appendChild(h("div", {class:"shelf" + (ui.shelfAll ? " all" : "")}, rows.map(([k, ps]) => h("div", {class:"shrow"},
     h("span", {class:"slab"}, stateGlyph(STATE[k]), STATE[k].label, h("b", {}, ps.length)),
     h("div", {class:"chips"}, ps.map(p => Object.assign(h("button", {class:"chip" + (matches(p) ? "" : " dim"), onclick: () => openPuck(p), title: `${p.name}\n${p.cleanup_skip?.reason || p.action || p.why}`},
-      h("span", {class:"mono"}, short(p.name, 28)), h("span", {class:"rs"}, k === "done" && p.cleanup_skip ? `${p.mr && p.mr.state === "merged" ? "merged · " : ""}${cleanupSkipLabel(p.cleanup_skip)}` : k === "done" && p.mr && p.mr.state === "merged" ? "merged" : short((p.why || "").replace(/^waiting on /, ""), 22))), {_key: hexKey(p.name, p._runHost)}))))))) : null;
+      h("span", {class:"mono"}, short(p.name, 28)), h("span", {class:"rs"}, k === "done" && p.cleanup_skip ? `${p.mr && p.mr.state === "merged" ? "merged · " : ""}${cleanupSkipLabel(p.cleanup_skip)}` : k === "done" && p.mr && p.mr.state === "merged" ? "merged" : short((p.why || "").replace(/^waiting on /, ""), 22))), {_key: hexKey(p)}))))))) : null;
   if (ui.shelfAll) main.querySelectorAll(".shrow .chips").forEach(row => {  // expanded: a row that wraps folds back from its end
     const kids = [...row.children];
     if (kids.some(k => k.offsetTop > kids[0].offsetTop)) row.append(h("button", {class:"chip more", "aria-expanded":"true", onclick: () => { ui.shelfAll = false; render() }}, "Show less"));
@@ -3659,7 +3675,7 @@ function renderOverview(main, prevCells){
       const x = ml + pos[k].x, y = mt + pos[k].y;
       if (p.members) { wrap.append(stackFan(p, x, y, R, WW, HH)); return }
       const cls = `cell${matches(p) ? "" : " dim"}${ui.picked.has(p.name) ? " picked" : ""}${inDock(p) ? " indock" : ""}`;
-      const sig = cellSig(p, R, whoFlag), cached = prevCells && prevCells.get(p.name);
+      const sig = cellSig(p, R, whoFlag), cached = prevCells && prevCells.get(hexKey(p));
       if (cached && cached._cellSig === sig) {
         dockable(p);
         if (cached.className !== cls) cached.className = cls;
@@ -3673,15 +3689,15 @@ function renderOverview(main, prevCells){
         "aria-label": p.asked ? `${p.name}, ${p.why}` : `${p.name}, ${STATE[faceOf(p)].label}${boardState(p) !== faceOf(p) ? `, ${STATE[boardState(p)].label}` : ""}: ${p.action || p.why}`, onclick: () => { if (ui.picked.has(p.name)) unpick(); openPuck(p) }, role:"button", tabindex:"0",
         onmouseenter: () => hl(p.name, true), onmouseleave: () => hl(p.name, false),
         onkeydown: e => e.key === "Enter" && openPuck(p)}, hexEl(p, R, whoFlag ? {live: true, who: true} : {live: true}));  // an MR's hexes too small to name themselves all read its number
-      el._cellSig = sig; el._x = x; el._y = y; el._R = R; el._st = boardState(p);
+      el._key = hexKey(p); el._cellSig = sig; el._x = x; el._y = y; el._R = R; el._st = boardState(p);
       if (el._st === "needs" || el._st === "crashed") el.style.zIndex = 3;  // nothing on the move covers it
       wrap.append(el);
     });
+    prevCells = null;  // the hexes' handlers close over it: kept, each redraw would hold the board before it
     main.insertBefore(wrap, shelfEl);
   }
   if (main.clientWidth < cw && !main.style.overflowY) {
-    const nextPrev = new Map();
-    main.querySelectorAll(".fieldwrap > .cell[data-name]").forEach(el => nextPrev.set(el.dataset.name, el));
+    const nextPrev = hexCells(main);
     main.style.overflowY = "scroll"; main.replaceChildren(); renderOverview(main, nextPrev);
   }  // the board itself overflowed (its 260 floor, a tall honeycomb): lay out once more inside the classic scrollbar
 }
@@ -6840,7 +6856,7 @@ function renderMain(hasFullSend = fsPucks().length > 0){
   const fname = !fid && fe && fe.matches && fe.matches(`#main :is(${NAV})`) && fe.dataset.name;  // j/k's ring: the same workspace after a refresh, focused or not (followUp rings it before Center is up)
   const fsv = main.querySelector(".fsv"), fsKeep = fsv && {tw: fsv.querySelector(".fstw")?.scrollTop || 0}, fsPb = fsv?.querySelector(".fspb:not([hidden])");  // Full send: its table and log, as .w-log
   if (fsPb) ui.fsPb = [fsv.dataset.k, fsPb.scrollTop];  // a folded log keeps the place it was folded at
-  const prevCells = !ui.page && shows("hex") && ui.view === "overview" ? new Map([...main.querySelectorAll(".fieldwrap > .cell[data-name]")].map(el => [el.dataset.name, el])) : null;
+  const prevCells = !ui.page && shows("hex") && ui.view === "overview" ? hexCells(main) : null;
   const was = hexBefore(main);
   main._ov = null;
   if (visibleDiff && visibleDiff !== (ui.page?.tab === "diff" && ui.page.diff)) {
@@ -7655,8 +7671,14 @@ document.addEventListener("mouseover", e => {
   if (card && aiming()) { hcPend = {el, p}; return wantCard(el, p, HC.rest) }  // passing through on the way to the card
   wantCard(el, p, card || performance.now() - hcGone < HC.warmFor ? HC.warm : HC.open);
 });
+function restRect(el){  // where a hex stands once its move is over (§10.9)
+  const r = el.getBoundingClientRect(), on = el.closest(".fan") || el;
+  if (on._mv?.playState !== "running") return r;
+  const f = on.parentElement.getBoundingClientRect(), t = new DOMMatrix(getComputedStyle(on).transform), x = f.left + on._x, y = f.top + on._y;
+  return new DOMRect(x + (r.left - x - t.e) / t.a, y + (r.top - y - t.f) / t.a, r.width / t.a, r.height / t.a);
+}
 function placeCard(card, el){  // beside its hex, right if there's room, else left; inside the window and clear of the footer
-  const r = el.getBoundingClientRect(), w = card.offsetWidth, ht = card.offsetHeight;
+  const r = restRect(el), w = card.offsetWidth, ht = card.offsetHeight;
   card.style.left = `${Math.max(8, Math.min(r.right + 10 + w < innerWidth - 8 ? r.right + 10 : r.left - 10 - w, innerWidth - w - 8))}px`;
   card.style.top = `${Math.max(8, Math.min(r.top + r.height / 2 - ht / 2, innerHeight - 32 - 8 - ht))}px`;  // clear of the 32px footer
 }

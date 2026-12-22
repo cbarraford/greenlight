@@ -708,7 +708,7 @@ The board is Greenlight's signature view: one hex per workspace, sized by urgenc
   - **Leaves (Last ring, 400ms):** its words go at once and the hex fades (100ms) while one 2px ring in its state colour grows to 1.18. When it lands on the shelf, it travels into its chip instead (320ms, `in_out`); a chip behind "+N more" gets the ring.
   - **Moves (Ripple, 200ms, `out`):** the promoted hex goes first and the rest follow outward from its new slot, by where they stood, 30ms apart (6 steps at most). A hex already moving goes on from where it is, at once. Needs-you and crashed hexes stay above the hexes passing them; the promoted one is on top.
   - **Changes state (Flood, 280ms):** the new fill grows from the centre over the old one. Becoming needs-you flips the hex over instead (300ms).
-  - **Working:** the segment of the step being worked on fades in and out every 1.4s. When the agent stops, it fades out from where it was.
+  - **Working:** the segment of the step being worked on fades in and out every 1.4s. When the agent stops, it fades out from where it was. A stack shows it only when its members share one MR, as only then does it have a lifecycle.
   - A refresh that redraws a hex mid-motion picks the motion up where it was.
   - A stack moves with the ripple. Its changes of state, and hexes joining or leaving it, are instant.
   - More than 3 hexes arriving, or more than 3 leaving, just fade (150ms). The first load, a change of view and a window resize are instant.
