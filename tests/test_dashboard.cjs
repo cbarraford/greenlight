@@ -8670,6 +8670,11 @@ test("CI on the workspace page: a remembered reply never turns a finished pipeli
   assert.equal(await teal(), 0, "reopened on what it remembers");
   await reply({error: "offline"});
   assert.equal(await teal(), 0, "and when the refresh fails");
+  await page.evaluate(() => closePage());
+  await open(snap(5, "running"));
+  await page.evaluate(s => mc.update(s), snap(6, "success"));  // it finishes while the page still waits for its facts
+  await reply({facts: {history: [], mr_live: {pipeline: "running"}}});
+  assert.equal(await teal(), 0, "a reply asked for before it finished doesn't count either");
 });
 
 test("CI hex: its words read at 4.5:1 and its outline and track aren't the working blue, in every theme and appearance", async page => {

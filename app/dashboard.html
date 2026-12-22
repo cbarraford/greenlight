@@ -4976,7 +4976,7 @@ function renderPage(main){
     ml.pipeline_url = live?.pipeline_url;
     ml.jobs = live?.jobs;
   }
-  const face = ml.pipeline && ui.page.ciSeen === ciSeen(p) ? {...p, mr: {...p.mr, pipeline: ml.pipeline}} : p;  // this open's facts are fresher than the snapshot they came in on; a remembered reply isn't
+  const face = ml.pipeline && ui.page.ciSeen === ciSeen(p) ? {...p, mr: {...p.mr, pipeline: ml.pipeline}} : p;  // this open's facts are fresher than the snapshot they were asked from; a remembered reply isn't
   const st = p.asked ? p.was : p.state, wait = asking(p), box = wait || chatOn(p), mr = p.mr || {};  // box: a chat shows while the agent replies
   const t = mrTitle(p), m = t.match(/^(\w+(?:\([^)]*\))?!?):\s+(.+)$/);
   const pill = wait ? ["Needs you", "wait"] : st === "crashed" ? ["Crashed", "red"] : st === "done" ? ["Done", "green"]
@@ -7030,7 +7030,7 @@ function requestPage(fresh, quick = !fresh){  // quick: the facts without waitin
   ui.page.req = req;
   if (fresh) ui.page.resp = ui.page.prev = null;
   const p = pagePuck(), host = (p && reviewHost(p)) || ui.page.host;  // a twin not in the snapshot yet: the host it was opened for
-  ui.page.ciTarget = ciTarget(p);
+  ui.page.ciTarget = ciTarget(p); ui.page.ciAsked = ciSeen(p);
   post({cmd: "page", name: ui.page.name, fresh, quick, req, ...(host && {host})});
   render();
 }
@@ -7301,7 +7301,7 @@ const liveCIFor = p => p ? liveCI.get(reviewKey(p)) : undefined;
 function ciHead(p){
   return p?.mr && JSON.stringify([p._runHost, p.path, p.project, p.mr.iid, p.mr.sha || skey(p), p.mr.target_branch]);
 }
-const ciSeen = p => p?.mr ? JSON.stringify([ciHead(p), p.mr.pipeline]) : null;  // the head and pipeline the snapshot had when the page's facts came
+const ciSeen = p => p?.mr ? JSON.stringify([ciHead(p), p.mr.pipeline]) : null;  // the head and pipeline the snapshot had when the page asked for its facts
 function ciTarget(p){
   return p?.mr?.pipeline === "failed" ? JSON.stringify([ciHead(p), p.mr.pipeline_url]) : null;
 }
@@ -8860,7 +8860,7 @@ window.mc = {
       render(); return;
     }
     ui.page.resp = resp;
-    if (!resp.error && resp.facts?.mr_live) ui.page.ciSeen = ciSeen(pagePuck());
+    if (!resp.error && resp.facts?.mr_live) ui.page.ciSeen = ui.page.ciAsked;
     rememberCI(pagePuck() || puckOf(resp.name), ui.page.ciTarget, resp.facts);
     if (!resp.error && resp.facts) pageMemo(resp);
     if (resp.stale && !resp.error) { requestPage(false, false); return }  // the facts are in; now the designer, behind the cached layout
