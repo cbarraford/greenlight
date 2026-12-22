@@ -5,7 +5,8 @@ starts from. The legacy `.greenlight.json` still counts, beneath it, key by key.
 default: what you set wins. Precedence, lowest to highest:
 
   built-in  <  repo `.greenlight.json`  <  repo `.greenlight/config.json`  <  your `~/.greenlight/config.json` (only the
-  keys you set)  <  your per-repo override `$GREENLIGHT_HOME/repos/<org>__<repo>.json`  <  env (GREENLIGHT_IOS_HOST, …)
+  keys you set)  <  your per-repo override `$GREENLIGHT_HOME/repos/<org>__<repo>.json` (and `by-host/<host>__<org>__<repo>.json`
+  for hooks/host-specific overrides)  <  env (GREENLIGHT_IOS_HOST, …)
 
 Files are read from the repo's main checkout (web/ios/macos also from the worktree, above the main checkout's), never
 through a symlink, never past CAP. The sections in GATED steer or run agents (prompts, the lifecycle's automerge and
@@ -33,6 +34,7 @@ LEGACY = ".greenlight.json"
 CAP = 16 * 1024  # bytes, each file
 MAX_DEPTH = 16  # max JSON nesting depth (guards against RecursionError DoS in small files)
 OVERRIDES = "repos"  # $GREENLIGHT_HOME/repos/<stem>.json
+HOST_DIR = "by-host"  # $GREENLIGHT_HOME/repos/by-host/<host>__<org>__<repo>.json (disjoint namespace from flat stems)
 DEFAULT_DOC = ".greenlight/lifecycle.md"
 
 THEMES: tuple[str, ...] = ("forest", "night", "phosphor")
@@ -474,8 +476,25 @@ def _is_ambiguous_stem(host: str, rpath: str, parts: list[str]) -> bool:
     return any("__" in p or p.startswith("_") or p.endswith("_") for p in parts)
 
 
+def _valid_stem(stem: str) -> bool:
+    """True for a safe flat stem (<STEM_RE>) or host-scoped stem (by-host/<STEM_RE>)."""
+    if stem.startswith(f"{HOST_DIR}/"):
+        inner = stem[len(HOST_DIR) + 1:]
+        return bool(STEM_RE.fullmatch(inner)) and not inner.startswith(".")
+    return bool(STEM_RE.fullmatch(stem)) and not stem.startswith(".")
+
+
+def override_path(stem: str) -> Path:
+    """Path for a validated override stem (flat `<stem>.json` or `by-host/<host_stem>.json`)."""
+    if not _valid_stem(stem):
+        raise ValueError("bad repo")
+    if stem.startswith(f"{HOST_DIR}/"):
+        return override_dir() / HOST_DIR / f"{stem[len(HOST_DIR) + 1:]}.json"
+    return override_dir() / f"{stem}.json"
+
+
 def host_stem(host: str, rpath: str) -> str:
-    """Unambiguous forge+path stem (uses '___h_<sha256[:16]>' whenever '__'-joining could collide)."""
+    """Unambiguous forge+path stem in the disjoint `by-host/` namespace (cannot collide with flat subgroup/basename stems)."""
     rpath_clean = str(rpath or "").strip("/")
     if not host or not rpath_clean:
         return ""
@@ -483,14 +502,15 @@ def host_stem(host: str, rpath: str) -> str:
     if _is_ambiguous_stem(host, rpath_clean, parts):
         safe_host = re.sub(r"[^A-Za-z0-9.-]", "_", host)
         digest = hashlib.sha256(f"{host}\0{rpath_clean}".encode()).hexdigest()[:16]
-        cand = f"{safe_host}___h_{digest}"
+        inner = f"{safe_host}___h_{digest}"
     else:
-        cand = f"{host}__{'__'.join(parts)}"
-    return cand if STEM_RE.fullmatch(cand) else ""
+        inner = f"{host}__{'__'.join(parts)}"
+    cand = f"{HOST_DIR}/{inner}"
+    return cand if _valid_stem(cand) else ""
 
 
 def stems(project: str | None, main: str | Path | None = None) -> list[str]:
-    """Override file names for a repo, most specific first: [host__org__repo?, org__repo?, repo]."""
+    """Override stems for a repo, most specific first: [by-host/host__org__repo?, org__repo?, repo]."""
     raw = str(project or "").strip()
     parts = _parts_of(raw)
     names: list[str] = []
@@ -502,7 +522,7 @@ def stems(project: str | None, main: str | Path | None = None) -> list[str]:
         names.append("__".join(parts))
     if parts:
         names.append(parts[-1])
-    return list(dict.fromkeys(n for n in names if STEM_RE.fullmatch(n)))
+    return list(dict.fromkeys(n for n in names if _valid_stem(n)))
 
 
 def override_dir() -> Path:
@@ -510,11 +530,11 @@ def override_dir() -> Path:
 
 
 def override_files(project: str | None, main: str | Path | None = None) -> list[Path]:
-    """Existing override files for project, ordered least-specific first (basename beneath org__repo beneath host__)."""
+    """Existing override files for project, ordered least-specific first (basename beneath org__repo beneath by-host/)."""
     d = override_dir()
     if not d.is_dir():
         return []
-    found = [f for n in stems(project, main=main) if (f := d / f"{n}.json").is_file()]
+    found = [f for n in stems(project, main=main) if (f := override_path(n)).is_file()]
     return list(reversed(found))
 
 
@@ -571,7 +591,7 @@ def hook_override(main: str | Path | None, kind: str) -> tuple[bool, str | None]
     d = override_dir()
     cands: list[Path] = []
     if hs := host_stem(host, rpath):
-        cands.append(d / f"{hs}.json")
+        cands.append(override_path(hs))
     parts = _parts_of(rpath)
     if len(parts) > 1 and not _is_ambiguous_stem("", rpath, parts) and not _other_host_registered(host, rpath):
         cands.append(d / f"{'__'.join(parts)}.json")
@@ -669,34 +689,25 @@ def set_override(stem: str, key: str, value: Any = None, *, reset: bool = False,
                  fallback_stems: tuple[str, ...] = ()) -> tuple[dict[str, Any], list[str]]:
     """Set (or with reset, remove) one dotted key in your override $GREENLIGHT_HOME/repos/<stem>.json, 0600, atomically.
     Preserves unrelated raw keys (including unknown sibling keys in the same section) and refuses to overwrite an
-    unreadable/malformed file. With reset, removes the key only from its owning layer (stem if present there, else the
-    first matching fallback file), never disturbing a shared fallback when stem owned the key."""
-    if not STEM_RE.fullmatch(stem) or stem.startswith("."):
-        raise ValueError("bad repo")
+    unreadable/malformed file. With reset, removes the key only from its owning layer (the first of stem and
+    fallback_stems that defines it), never disturbing a shared fallback when a more specific file owned the key."""
+    f = override_path(stem)
     if not reset and (merr := _managed_error(key, value)):
         raise ValueError(merr)
-    f = override_dir() / f"{stem}.json"
     with state_io.file_lock(override_dir() / ".lock", mode=0o600):
         cur = _read_raw_override(f)
         if reset:
-            if _path_get(cur, key)[0]:
-                _path_del(cur, key)
-                _prune_empty_sections(cur)
-                _write_override_file(f, cur)
-            else:
-                for fb in fallback_stems:
-                    if not STEM_RE.fullmatch(fb) or fb == stem or fb.startswith("."):
-                        continue
-                    fbf = override_dir() / f"{fb}.json"
-                    if os.path.lexists(fbf):
-                        fb_cur = _read_raw_override(fbf)
-                        if _path_get(fb_cur, key)[0]:
-                            _path_del(fb_cur, key)
-                            _prune_empty_sections(fb_cur)
-                            _write_override_file(fbf, fb_cur)
-                            break
-            clean, warn = validate_repo_config(cur)
-            return clean, warn
+            for s in dict.fromkeys((stem, *fallback_stems)):
+                if not _valid_stem(s):
+                    continue
+                sf = override_path(s)
+                raw = cur if s == stem else _read_raw_override(sf)
+                if _path_get(raw, key)[0]:
+                    _path_del(raw, key)
+                    _prune_empty_sections(raw)
+                    _write_override_file(sf, raw)
+                    break
+            return validate_repo_config(cur)
         # Validate only the edited key so an unknown/typo sibling in the same section never wedges edits.
         probe: dict[str, Any] = {}
         _path_set(probe, key, value)

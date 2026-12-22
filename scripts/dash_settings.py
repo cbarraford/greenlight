@@ -126,19 +126,45 @@ def _handle_lifecycle(op: str, arg: str, stdin: str, *, lifecycle_key_fn, find_r
 _CFG_KEY_RE = re.compile(r"[\w-]{1,64}(?:\.[\w-]{1,64}){0,3}")
 
 
+def _choose_override_stem(key: str, reset: bool, proj: str, main: str | None, fallback: str) -> tuple[str, tuple[str, ...]]:
+    """Pick (target_stem, fallback_stems) for repo-config-set: hooks and ambiguous paths go to by-host/<host_stem>,
+    regular keys go to <org>__<repo> (unless by-host/ already defines that key); reset searches all layers top-down."""
+    from _gl import repo_config  # noqa: PLC0415
+
+    all_stems = repo_config.stems(proj, main=main)
+    if reset:
+        return (all_stems[0], tuple(all_stems[1:])) if all_stems else (fallback, ())
+    host_ref = all_stems[0] if all_stems and all_stems[0].startswith(f"{repo_config.HOST_DIR}/") else ""
+    if key in repo_config.HOOKS:
+        if not host_ref:
+            raise ValueError(f"{key}: a setup/teardown override requires a git remote")
+        return host_ref, ()
+    if host_ref:
+        hf = repo_config.override_path(host_ref)
+        if hf.is_file():
+            hobj, _ = repo_config.read_file(hf)
+            if isinstance(hobj, dict) and repo_config._path_get(hobj, key)[0]:
+                return host_ref, ()
+    unqual = repo_config.stems(proj)
+    # Use unambiguous org__repo when available; for ambiguous paths like a/b__c or a_/b, prefer host_ref over bare basename.
+    if unqual and ("__" in unqual[0] or not host_ref):
+        return unqual[0], ()
+    return host_ref or (unqual[0] if unqual else fallback), ()
+
+
 def _handle_repo_config(op: str, arg: str, stdin: str, *, lifecycle_key_fn, find_repo_path_fn) -> dict[str, Any]:
     """Settings › Repositories › Config: each key of the repo's checked-in .greenlight/config.json (and .greenlight.json),
-    its effective value and where it came from; repo-config-set overrides one key for you, or resets it to the repo's
-    ({"key", "value"} or {"key", "reset": true} on stdin), in $GREENLIGHT_HOME/repos/<org>__<repo>.json."""
+    its effective value and where it came from; repo-config-set overrides one key for you, or resets it
+    ({"key", "value"} or {"key", "reset": true} on stdin), in $GREENLIGHT_HOME/repos/<org>__<repo>.json
+    (and $GREENLIGHT_HOME/repos/by-host/<host>__<org>__<repo>.json for hooks/host-specific overrides)."""
     import trust  # noqa: PLC0415
     from _gl import repo_config  # noqa: PLC0415
 
-    if not lifecycle_key_fn(arg):
+    fallback_stem = lifecycle_key_fn(arg)
+    if not fallback_stem:
         return {"error": "bad repo"}
     main = find_repo_path_fn(arg)
     proj = repo_config.canonical_project(main, arg)
-    stems = repo_config.stems(proj, main=main)
-    stem = stems[0] if stems else lifecycle_key_fn(arg)
     warn: list[str] = []
     if op == "repo-config-set":
         try:
@@ -148,13 +174,9 @@ def _handle_repo_config(op: str, arg: str, stdin: str, *, lifecycle_key_fn, find
         if not isinstance(req, dict) or not isinstance(req.get("key"), str) or not _CFG_KEY_RE.fullmatch(req["key"]):
             return {"error": "send {\"key\": \"section.name\", \"value\": …} or {\"key\": …, \"reset\": true}"}
         reset = req.get("reset") is True
-        if req["key"] in repo_config.HOOKS and not reset and not (main and repo_config.host_stem(*repo_config.remote_of(main))):
-            return {"error": f"{req['key']}: a setup/teardown override requires a git remote"}
         try:
-            _, warn = repo_config.set_override(
-                stem, req["key"], req.get("value"), reset=reset,
-                fallback_stems=tuple(stems[1:]),
-            )
+            stem, fb_stems = _choose_override_stem(req["key"], reset, proj, main, fallback_stem)
+            _, warn = repo_config.set_override(stem, req["key"], req.get("value"), reset=reset, fallback_stems=fb_stems)
         except ValueError as e:
             return {"error": str(e)[:300]}
     elif op != "repo-config-get":

@@ -288,11 +288,26 @@ def test_hook_override_rejects_ambiguous_stems_and_empty_disables_repo_hook(repo
     own({"setup": "touch cross-forge-ran"})
     assert trust.repo_hook("setup", str(tmp_path), str(evil)) == (False, None)
     assert not (tmp_path / "cross-forge-ran").exists()
-    # Saving via Settings for evil.example writes its own host-qualified stem and runs ONLY on evil.example
+    # Saving via Settings for evil.example writes its own by-host/ stem and runs ONLY on evil.example
     out_e = _settings("repo-config-set", "widgets", json.dumps({"key": "setup", "value": "touch evil-own"}), evil)
     assert {k["key"]: k for k in out_e["keys"]}["setup"]["source"] == "you"
     ran_e, err_e = trust.repo_hook("setup", str(tmp_path), str(evil))
     assert ran_e and err_e is None and (tmp_path / "evil-own").exists()
+
+    # Disjoint by-host/ namespace: hook saved for github.com/acme/widgets must NEVER run in gitlab.com/github.com/acme/widgets
+    gh_w = git_repo("gh-widgets")
+    git(gh_w, "remote", "add", "origin", "https://github.com/acme/widgets.git")
+    gl_sub = git_repo("gl-sub-widgets")
+    git(gl_sub, "remote", "add", "origin", "https://gitlab.com/github.com/acme/widgets.git")
+    out_gh = _settings("repo-config-set", "widgets", json.dumps({"key": "setup", "value": "touch gh-only-ran"}), gh_w)
+    assert {k["key"]: k for k in out_gh["keys"]}["setup"]["source"] == "you"
+    assert trust.repo_hook("setup", str(tmp_path), str(gl_sub)) == (False, None)
+    assert not (tmp_path / "gh-only-ran").exists()
+
+    # Non-hook overrides (like lifecycle.auto_merge) saved via Settings apply through lifecycle_opts even with two forges sharing org/repo
+    _settings("repo-config-set", "widgets", json.dumps({"key": "lifecycle.auto_merge", "value": False}), gh_w)
+    greenlight.seed_row_main({"project": "acme/widgets", "path": str(repo)})  # points to gitlab clone
+    assert greenlight.lifecycle_opts("acme/widgets").get("auto_merge") == "false"
 
 
 def test_repo_autorun_default_until_you_save_your_own(repo):
@@ -322,7 +337,7 @@ def test_settings_shows_sources_and_sets_and_resets_overrides(repo):
     assert {k["key"]: k for k in out["keys"]}["appearance.theme"] | {} == {
         "key": "appearance.theme", "value": "phosphor", "source": "you", "kind": "enum", "gated": False, "repo": "night", "yours": "phosphor",
         "choices": list(repo_config.THEMES)}
-    f = repo_config.override_dir() / "gitlab.com__acme__widgets.json"
+    f = repo_config.override_dir() / "acme__widgets.json"
     assert json.loads(f.read_text()) == {"appearance": {"theme": "phosphor"}} and oct(f.stat().st_mode & 0o777) == "0o600"
     assert "error" in _settings("repo-config-set", "widgets", json.dumps({"key": "appearance.theme", "value": "pink"}), repo)
     assert "error" in _settings("repo-config-set", "widgets", json.dumps({"key": "lifecycle.host", "value": "mac"}), repo)
@@ -392,15 +407,27 @@ def test_tree_cfg_blocks_symlink_dir_escape_preserves_bom_unknown_and_refuses_in
     assert "error" in res and json.loads(sentinel.read_text()) == {"secret": "untouched"}
     os.unlink(repo / ".greenlight")
 
-    # UTF-8 BOM + unknown keys + 0o644 file mode preserved; 16 KB legacy cap works; malformed/oversized refused
+    # New file creation respects private permissions (never bypasses umask 077); existing 0o600 and 0o644 modes preserved
+    old_umask = os.umask(0o077)
+    try:
+        out_new = dash.tree_cfg(str(repo), json.dumps({"look": {"dark": {"strip": "#111"}}}))
+        assert out_new["ok"] and oct((repo / repo_config.LEGACY).stat().st_mode & 0o777) == "0o600"
+        (repo / repo_config.LEGACY).unlink()
+    finally:
+        os.umask(old_umask)
+
+    # UTF-8 BOM + unknown keys + existing 0o644 and 0o600 modes preserved; 16 KB legacy cap works; malformed/oversized refused
     bom_bytes = b"\xef\xbb\xbf" + json.dumps({"$schema": "https://example/s.json", "name": "W", "prompts": {"ci": "keep"}}).encode()
     (repo / repo_config.LEGACY).write_bytes(bom_bytes)
     os.chmod(repo / repo_config.LEGACY, 0o644)
     out = dash.tree_cfg(str(repo), json.dumps({"look": {"dark": {"strip": "#222"}}}))
     assert out["ok"] and out["file"] == repo_config.LEGACY
     assert oct((repo / repo_config.LEGACY).stat().st_mode & 0o777) == "0o644"
+    os.chmod(repo / repo_config.LEGACY, 0o600)
+    out = dash.tree_cfg(str(repo), json.dumps({"look": {"dark": {"strip": "#223"}}}))
+    assert out["ok"] and oct((repo / repo_config.LEGACY).stat().st_mode & 0o777) == "0o600"
     disk = json.loads((repo / repo_config.LEGACY).read_text())
-    assert disk["$schema"] == "https://example/s.json" and disk["prompts"] == {"ci": "keep"} and disk["look"] == {"dark": {"strip": "#222"}}
+    assert disk["$schema"] == "https://example/s.json" and disk["prompts"] == {"ci": "keep"} and disk["look"] == {"dark": {"strip": "#223"}}
 
     # 10 KB legacy file (> 8 KB old cap, < 16 KB new cap) can still be saved
     write(repo, repo_config.LEGACY, {"name": "W", "setup": "x" * 9500})
@@ -449,8 +476,8 @@ def test_set_override_preserves_unknown_keys_refuses_corrupt_and_handles_fallbac
     # Resetting a key owned ONLY by fallback removes it from fallback
     out = _settings("repo-config-set", "widgets", json.dumps({"key": "name", "reset": True}), repo)
     assert {k["key"]: k for k in out["keys"]}["name"]["source"] == "unset" and json.loads(fb.read_text()) == {"host": "shared"}
-    # Editing & resetting an existing host-qualified override file directly updates/clears it
-    hf = own({"name": "HostQual"}, stem="gitlab.com__acme__widgets")
+    # Editing & resetting an existing by-host/ override file directly updates/clears it
+    hf = write(repo_config.override_dir(), "by-host/gitlab.com__acme__widgets.json", {"name": "HostQual"})
     out = _settings("repo-config-set", "widgets", json.dumps({"key": "name", "value": "UpdatedHost"}), repo)
     assert {k["key"]: k for k in out["keys"]}["name"]["value"] == "UpdatedHost" and json.loads(hf.read_text())["name"] == "UpdatedHost"
     out = _settings("repo-config-set", "widgets", json.dumps({"key": "name", "reset": True}), repo)
@@ -555,14 +582,33 @@ def test_prompt_store_moves_seeds_main_before_autorun_and_honors_prompt_override
     assert is_own and text.startswith("Override review ")
 
 
-def test_dash_settings_autorun_get_and_purge_repo_config(repo):
+def test_dash_settings_autorun_get_and_purge_repo_config(repo, git_repo, monkeypatch):
+    import ade_basement
     from dash_rpc import admin as dash_admin
     write(repo, repo_config.FILE, {"automation": {"autorun": {"ci": 1}}})
     trust.allow(str(repo))
     greenlight.seed_row_main({"project": "widgets", "path": str(repo)})
     got = dash_settings._handle_autorun("autorun-get", "widgets", "")
     assert got["on"] == {"ci": 1} and "repo_default" not in got
+
+    # 1. Mismatched unregistered checkout in repo-remove must NOT delete another repo's by-host override
+    other = git_repo("other-repo")
+    git(other, "remote", "add", "origin", "https://github.com/other/secret.git")
+    other_hf = write(repo_config.override_dir(), "by-host/github.com__other__secret.json", {"setup": "keep"})
+    dash_admin._remove_repo("widgets", json.dumps({"checkout": str(other)}))
+    assert other_hf.exists()
+
+    # 2. Two registered clones sharing the same remote: removing clone2 keeps the shared by-host override for repo
+    clone2 = git_repo("widgets-2")
+    git(clone2, "remote", "add", "origin", "git" + "@gitlab.com:acme/widgets.git")
+    write(greenlight.STATE, "repos.json", [str(repo), str(clone2)])
+    shared_hf = write(repo_config.override_dir(), "by-host/gitlab.com__acme__widgets.json", {"setup": ""})
+    dash_admin._remove_repo("widgets-2", json.dumps({"checkout": str(clone2)}))
+    assert shared_hf.exists() and str(repo) in ade_basement.saved()
+
+    # 3. Removing an unregistered repo known only via _repo_main_paths() purges its by-host override
+    write(greenlight.STATE, "repos.json", [])
     f = own({"name": "W"})
-    hf = own({"name": "W-host"}, stem="gitlab.com__acme__widgets")
-    removed = dash_admin._purge_repo_config("widgets", "widgets", "acme/widgets", main=str(repo))
-    assert "config" in removed and not f.exists() and not hf.exists()
+    monkeypatch.setattr(dash_admin, "_repo_main_paths", lambda _t=None: {"acme/widgets": str(repo), "widgets": str(repo)})
+    res = dash_admin._remove_repo("widgets", json.dumps({"path": "acme/widgets"}))
+    assert "config" in res["removed_config"] and not f.exists() and not shared_hf.exists()

@@ -947,27 +947,29 @@ def _cfg_write_obj(sent: dict[str, Any], on_disk: dict[str, Any], shown: dict[st
     return out
 
 
-def _read_existing_cfg_for_write(f: Path, path: str, rel: str, cap: int) -> tuple[dict[str, Any] | None, int, str | None]:
-    """Safely read an existing repo config file for Save to repo: refuse symlinks/escapes/non-files/malformed/oversized."""
+def _read_existing_cfg_for_write(f: Path, path: str, rel: str, cap: int) -> tuple[dict[str, Any] | None, int | None, str | None]:
+    """Safely read an existing repo config file for Save to repo: refuse symlinks/escapes/non-files/malformed/oversized.
+    Returns (parsed, existing_mode_or_None, err): None for a new file keeps atomic_write_text's private creation mode
+    (never bypassing umask 077); existing files preserve their exact mode."""
     import stat as _stat  # noqa: PLC0415
     from _gl import repo_config  # noqa: PLC0415
 
     if err := repo_config.check_root_path(f, path):
-        return None, 0o644, f"refusing to overwrite {rel}: {err}"
+        return None, None, f"refusing to overwrite {rel}: {err}"
     if not os.path.lexists(f):
-        return {}, 0o644, None
+        return {}, None, None
     st, data, err = repo_config.open_regular_bytes(f, cap)
     if err:
-        return None, 0o644, f"refusing to overwrite {rel}: {err}"
+        return None, None, f"refusing to overwrite {rel}: {err}"
     if st is None or data is None:
-        return {}, 0o644, None
-    file_mode = _stat.S_IMODE(st.st_mode) or 0o644
+        return {}, None, None
+    file_mode = _stat.S_IMODE(st.st_mode)
     try:
         parsed = json.loads(data)
     except (ValueError, RecursionError):
-        return None, file_mode, f"refusing to overwrite invalid JSON in {rel}"
+        return None, None, f"refusing to overwrite invalid JSON in {rel}"
     if not isinstance(parsed, dict):
-        return None, file_mode, f"refusing to overwrite non-object JSON in {rel}"
+        return None, None, f"refusing to overwrite non-object JSON in {rel}"
     return parsed, file_mode, None
 
 

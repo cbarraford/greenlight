@@ -317,7 +317,6 @@ final class RulesStore: ObservableObject {
     func setConfig(_ key: String, _ text: String?, raw: Bool = false) {
         guard !repo.isEmpty else { return }
         let r = repo, seq = nextCfgSeq(for: r)
-        let hadRepo = cfgKeys.first(where: { $0.key == key })?.repo != nil
         let draftAtSubmit = cfgDraft[key]
         var body: [String: Any] = ["key": key]
         if let text {
@@ -328,7 +327,17 @@ final class RulesStore: ObservableObject {
         status = ""
         call("repo-config-set", r, s) { [weak self] j in
             guard let self else { return }
-            let okMsg = text == nil ? (hadRepo ? "Reset \(key) to the repo's." : "Dropped your \(key) override.") : "Saved your \(key)."
+            let okMsg: String
+            if text != nil {
+                okMsg = "Saved your \(key)."
+            } else {
+                let row = ((j["keys"] as? [[String: Any]]) ?? []).first(where: { ($0["key"] as? String) == key })
+                switch row?["source"] as? String {
+                case "you": okMsg = "Dropped this repo's \(key) override; a shared override still applies."
+                case "repo": okMsg = "Reset \(key) to the repo's."
+                default: okMsg = "Dropped your \(key) override."
+                }
+            }
             if self.repo == r && self.cfgSeqByRepo[r] == seq {
                 if (text == nil ? self.cfgDraft[key] == draftAtSubmit : self.cfgDraft[key] == text) { self.cfgDraft[key] = nil }
                 self.gotConfig(j)

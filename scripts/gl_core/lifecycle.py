@@ -215,13 +215,10 @@ def _custom_doc_path(main: Any, *, gl: Any) -> Path | None:
     """Resolve a repo config's custom lifecycle.doc under .greenlight/, else None."""
     if not main:
         return None
-    rc = getattr(gl, "_repo_config", None)
-    cfg = (rc.read_repo(main) or {}) if rc is not None else _read_repo_cfg(Path(main))
+    cfg = gl._repo_config.read_repo(main) or {}
     lc = cfg.get("lifecycle") if isinstance(cfg, dict) else None
     doc = lc.get("doc") if isinstance(lc, dict) else None
-    if not isinstance(doc, str) or not doc.startswith(".greenlight/") or not doc.endswith(".md") or ".." in doc.split("/"):
-        return None
-    return Path(main) / doc
+    return Path(main) / doc if isinstance(doc, str) and doc else None
 
 
 def lifecycle_cache_key(project: Any, *, gl: Any) -> tuple[Any, ...] | None:

@@ -1049,6 +1049,18 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
                 done(RPCResult(stdout: #"{"error":"appearance.theme: expected one of forest, night, phosphor"}"#, exitCode: 0))
                 return
             }
+            if stdin.contains("\"reset\":true") {
+                if stdin.contains("\"key\":\"host\"") {
+                    done(RPCResult(stdout: #"{"keys":[{"key":"host","value":"","source":"unset","kind":"text"}],"warnings":[],"files":[".greenlight/config.json"]}"#, exitCode: 0))
+                    return
+                }
+                if stdin.contains("\"key\":\"shared\"") {
+                    done(RPCResult(stdout: #"{"keys":[{"key":"shared","value":"s","source":"you","kind":"text","yours":"s"}],"warnings":[],"files":[".greenlight/config.json"]}"#, exitCode: 0))
+                    return
+                }
+                done(RPCResult(stdout: #"{"keys":[{"key":"name","value":"Widgets","source":"repo","kind":"text","repo":"Widgets"}],"warnings":[],"files":[".greenlight/config.json"]}"#, exitCode: 0))
+                return
+            }
             done(RPCResult(stdout: #"{"keys":[{"key":"name","value":"Mine","source":"you","kind":"text","repo":"Widgets","yours":"Mine"},{"key":"host","value":"devbox","source":"you","kind":"text","yours":"devbox"}],"warnings":[],"files":[".greenlight/config.json"]}"#, exitCode: 0))
             return
         }
@@ -1071,6 +1083,8 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     let dropMsg = rsCfg.status == "Dropped your host override."
     rsCfg.setConfig("name", nil)
     let resetMsg = rsCfg.status == "Reset name to the repo's."
+    rsCfg.setConfig("shared", nil)
+    let sharedMsg = rsCfg.status == "Dropped this repo's shared override; a shared override still applies."
     // Typing a replacement while a reset RPC is in flight must not be wiped when the reset completes
     deferReset = true
     rsCfg.cfgDraft["name"] = "Old Draft"
@@ -1084,7 +1098,7 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     rsCfg.setConfig("name", "Mine", raw: true)
     let mirrorWarn = rsCfg.status.contains("Local mirror failed: disk full")
     check("repo-config: RulesStore setConfig guards order, preserves newer drafts, surfaces errors & mirror failures",
-          keptNewerDraft && seqGuarded && errShown && dropMsg && resetMsg && keptResetDraft && mirrorWarn)
+          keptNewerDraft && seqGuarded && errShown && dropMsg && resetMsg && sharedMsg && keptResetDraft && mirrorWarn)
     _ = (mainC.localShown, mainC.hostPending, mainC.shortcut, mainC.pasteFiles())
     mainC.dockIcon = "Default"
     // Legacy gemini-4-neon migration on session 0 (uses isolated unittest UserDefaults)

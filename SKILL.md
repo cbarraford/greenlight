@@ -23,7 +23,7 @@ If `~/.greenlight/instructions.md` exists, read it first: the user's standing in
 
 ### A repo's checked-in defaults
 
-A repo may commit `.greenlight/config.json` (the legacy `.greenlight.json` beneath it, key by key): shared defaults for its look (`appearance`), dev cycle (`lifecycle`: `merge_method`, `auto_ready`, `auto_merge`, `auto_stack`, `human_approval`, `review_bot`, `host`, `doc`), `prompts`, `automation.autorun`, and `name`, `hosts`, `setup`, `teardown`, `commands`, `web`, `ios`, `macos`. They are defaults only: the user's global `~/.greenlight/config.json` keys, their per-repo override `~/.greenlight/repos/<org>__<repo>.json` (Settings › Repositories › Config) and env win. `scripts/_gl/repo_config.py` is the one reader; never parse either file yourself, and never edit the user's override for them unasked.
+A repo may commit `.greenlight/config.json` (the legacy `.greenlight.json` beneath it, key by key): shared defaults for its look (`appearance`), dev cycle (`lifecycle`: `merge_method`, `auto_ready`, `auto_merge`, `auto_stack`, `human_approval`, `review_bot`, `host`, `doc`), `prompts`, `automation.autorun`, and `name`, `hosts`, `setup`, `teardown`, `commands`, `web`, `ios`, `macos`. They are defaults only: the user's global `~/.greenlight/config.json` keys, their per-repo override `~/.greenlight/repos/<org>__<repo>.json` (and `repos/by-host/<host>__<org>__<repo>.json` for hooks/host-specific overrides, Settings › Repositories › Config) and env win. `scripts/_gl/repo_config.py` is the one reader; never parse either file yourself, and never edit the user's override for them unasked.
 
 ```json
 {"appearance": {"theme": "night"}, "lifecycle": {"merge_method": "squash", "auto_ready": true},

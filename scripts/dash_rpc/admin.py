@@ -229,16 +229,49 @@ def import_op(verb: str, stdin: str) -> dict[str, Any]:
         return {"error": str(e)}
 
 
-def _purge_repo_overrides(stems: set[str], main: str | None) -> list[str]:
-    """Delete per-repo override JSON files in $GREENLIGHT_HOME/repos/ for stems and main's host-qualified stem."""
+def _remote_matches_remove(rpath: str, arg: str, forge_path: str | None) -> bool:
+    """True when rpath belongs to the repository targeted by arg / forge_path."""
+    if not rpath:
+        return False
+    rp = rpath.strip("/").lower()
+    if forge_path and rp != forge_path.strip("/").lower():
+        return False
+    a = arg.strip("/").lower()
+    return rp == a if "/" in a else rp.rsplit("/", 1)[-1] == a
+
+
+def _purge_repo_overrides(arg: str, stems: set[str], forge_path: str | None, forge_stem: str | None,
+                          main: str | None) -> list[str]:
+    """Delete per-repo override JSON files in $GREENLIGHT_HOME/repos/ (and by-host/) for the removed repo,
+    verifying checkout identity and keeping any host-qualified file still shared by another registered clone."""
+    import ade_basement  # noqa: PLC0415
     from _gl import repo_config  # noqa: PLC0415
 
+    main_real = os.path.realpath(main) if main else ""
+    remaining_hs = {
+        hs for p in ade_basement.saved()
+        if (not main_real or os.path.realpath(p) != main_real)
+        and (hs := repo_config.host_stem(*repo_config.remote_of(p)))
+    }
     ov_stems = set(stems)
-    if main and (hs := repo_config.host_stem(*repo_config.remote_of(main))):
-        ov_stems.add(hs)
+    if main:
+        host, rpath = repo_config.remote_of(main)
+        if _remote_matches_remove(rpath, arg, forge_path) and (hs := repo_config.host_stem(host, rpath)):
+            if hs not in remaining_hs:
+                ov_stems.add(hs)
+    elif forge_stem:
+        by_host = repo_config.override_dir() / repo_config.HOST_DIR
+        if by_host.is_dir():
+            hits = [f for f in by_host.glob(f"*__{forge_stem}.json")
+                    if f"{repo_config.HOST_DIR}/{f.stem}" not in remaining_hs]
+            if len(hits) == 1:
+                ov_stems.add(f"{repo_config.HOST_DIR}/{hits[0].stem}")
     removed = False
     for s in ov_stems:
-        of = repo_config.override_dir() / f"{s}.json"
+        try:
+            of = repo_config.override_path(s)
+        except ValueError:
+            continue
         if of.exists():
             of.unlink(missing_ok=True)
             removed = True
@@ -283,7 +316,8 @@ def _purge_repo_config(arg: str, stem: str, forge_path: str | None, *, source: D
             a.pop(k, None)
         _atomic_write(greenlight.STATE / "autorun.json", json.dumps(a, indent=1))
         removed.append("autorun")
-    removed.extend(_purge_repo_overrides({s for s in (stem, forge_stem) if s}, main))
+    removed.extend(_purge_repo_overrides(arg, {s for s in (stem, forge_stem) if s},
+                                         forge_path if same_short else None, forge_stem, main))
     return sorted(removed)
 
 
@@ -355,10 +389,12 @@ def _remove_repo(arg: str, stdin: str, *, source: DashDataSource | None = None) 
     if match:
         ade_basement.forget(match)
         unregistered.append(match)
-    removed_config = _purge_repo_config(
-        arg, stem, forge_path or None, source=source,
-        main=match or (os.path.expanduser(checkout) if checkout else None),
+    purge_main = (
+        match
+        or (os.path.expanduser(checkout) if checkout else None)
+        or resolve("_repo_main_paths", _repo_main_paths, source=source)().get(forge_path or arg)
     )
+    removed_config = _purge_repo_config(arg, stem, forge_path or None, source=source, main=purge_main)
     cur_ade = _ade_name()
     checkouts = unregistered or ([checkout] if checkout else [])
     still_in_ade = _repo_still_in_ade(arg, forge_path or None, checkouts)
