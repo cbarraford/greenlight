@@ -283,8 +283,9 @@ def test_one_brought_back_keeps_the_other_hosts_copy_parked_before_its_next_scan
     assert [(r["step"], r["owner"]) for r in board["rows"]] == [("freeform", "greenlight")]
 
 
+@pytest.mark.parametrize("ticks", [True, False])
 @pytest.mark.parametrize("theirs,live", [("aaa", True), ("zzz", True), ("zzz", False)])
-def test_an_answer_leaves_the_choice_between_hosts_to_the_tick(ws, monkeypatch, theirs, live):
+def test_an_answer_leaves_the_choice_between_hosts_to_the_tick(ws, monkeypatch, theirs, live, ticks):
     """The saved board of the other host says parked, also after it brought its own copy back."""
     def board(step):
         return {"other": {"host": theirs, "rows": [{"name": "ws", "project": "acme/app", "ref": "#7", "step": step}]}}
@@ -293,11 +294,12 @@ def test_an_answer_leaves_the_choice_between_hosts_to_the_tick(ws, monkeypatch, 
     monkeypatch.setattr(peers, "peers", lambda: ["other"])
     monkeypatch.setattr(peers, "here", lambda: "mmm")
     monkeypatch.setattr(peers, "read_cache", lambda: {"peers": board("parked")})
-    monkeypatch.setattr(peers, "boards", lambda refresh=False: board("verified" if live else "parked"))
+    monkeypatch.setattr(peers, "boards", lambda refresh=False: board("verified" if live and refresh else "parked"))
+    monkeypatch.setattr(microtick, "orchestrator_enabled", lambda: ticks)
     ws.asks()
     ws.scan()
     dash.main(["answer", "ws"])
-    assert ws.goal == "Ship it (parked)" and ws.queued == [("/w/ws", "recheck")]
+    assert ws.goal == "Ship it (parked)" and ws.queued == ([("/w/ws", "recheck")] if ticks else [])
     ws.agent = {}
     ws.scan()
     assert ws.on_floor(), "answered, and back in the rail"

@@ -243,10 +243,10 @@ def answered(back: tuple[dict[str, Any], dict[str, Any] | None] | None) -> None:
         r, was = back
         with contextlib.suppress(Exception):  # the answer is sent: a goal that can't be written now is the next tick's
             rec = _owe(r["id"], was)
-            if peers.peers() and microtick.orchestrator_enabled():  # another host may have brought its copy back: the tick asks it, as you're waiting on this call
-                microtick.enqueue(r["path"], "recheck")
-            else:
+            if not peers.peers():
                 _unpark(r, rec, {})
+            elif microtick.orchestrator_enabled():  # another host may have brought its copy back: the tick asks it, as you're waiting on this call
+                microtick.enqueue(r["path"], "recheck")
 
 
 def question_answered(rec: dict[str, Any]) -> None:
