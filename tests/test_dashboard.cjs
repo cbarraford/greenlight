@@ -7657,14 +7657,25 @@ test("board motion: an open card follows its hex, a flipping hex takes clicks, a
   assert.deepEqual(await settled(page), CLEAN);
   const row = ["a", "b", "c"].map(n => idleHex("r-" + n, "raised", {step: n}));
   await boardTo(page, row); await settled(page);
-  const stay = await page.evaluate(([s1, s2]) => {  // the second is already where it belongs
+  const stay = await page.evaluate(([s1, s2, s3]) => {  // the second is already where it belongs
     window.mc.update(s1);
     const el = n => document.querySelector(`.cell[data-name='r-${n}']`), was = [el("a")._x, el("a")._y];
     const from = el("a")._mv && new DOMMatrix(getComputedStyle(el("a")).transform);
     window.mc.update(s2);
-    return {still: Math.hypot(was[0] + (from ? from.e : 0) - el("a")._x, was[1] + (from ? from.f : 0) - el("a")._y) < 1, a: +getComputedStyle(el("a")).zIndex, c: +getComputedStyle(el("c")).zIndex};
-  }, [[row[0], row[1], {...row[2], state: "needs"}], [{...row[0], state: "needs"}, row[1], {...row[2], state: "needs"}]].map(pucks => ({...SNAP, pucks})));
+    const z = n => +getComputedStyle(el(n)).zIndex, now = {still: Math.hypot(was[0] + (from ? from.e : 0) - el("a")._x, was[1] + (from ? from.f : 0) - el("a")._y) < 1, a: z("a"), c: z("c")}, first = el("a");
+    window.mc.update(s3);
+    return {...now, redrawn: el("a") !== first, a2: z("a"), c2: z("c")};
+  }, [[row[0], row[1], {...row[2], state: "needs"}], [{...row[0], state: "needs"}, row[1], {...row[2], state: "needs"}], [{...row[0], state: "needs", why: "another reason"}, row[1], {...row[2], state: "needs"}]].map(pucks => ({...SNAP, pucks})));
   assert.ok(stay.still && stay.a > stay.c, `promoted where it stands, it is still on top: ${JSON.stringify(stay)}`);
+  assert.ok(stay.redrawn && stay.a2 > stay.c2, `and stays there when redrawn: ${JSON.stringify(stay)}`);
+  assert.deepEqual(await settled(page), CLEAN);
+  const pair = ["a", "b"].map(n => idleHex("r-" + n, n === "a" ? "queued" : "raised", {step: n}));
+  await boardTo(page, pair); await settled(page);
+  const waits = await page.evaluate(([s1, s2]) => {  // "b" is promoted in place, then "a" takes its slot
+    window.mc.update(s1); window.mc.update(s2);
+    return ["a", "b"].map(n => document.querySelector(`.cell[data-name='r-${n}']`)._mv.effect.getTiming().delay);
+  }, [[pair[0], {...pair[1], state: "needs"}], pair.map(p => ({...p, state: "needs"}))].map(pucks => ({...SNAP, pucks})));
+  assert.deepEqual(waits, [0, 30], "one that stood still waits its turn in the ripple");
   assert.deepEqual(await settled(page), CLEAN);
   await page.mouse.move(5, 5); await page.evaluate(() => hideCard());
   await boardTo(page, [set[0]]); await settled(page);

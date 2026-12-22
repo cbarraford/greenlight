@@ -3559,7 +3559,7 @@ function hexRipple(moved, lead, from){  // the promoted cell first, then outward
   const far = ([el, o]) => el === lead ? -1 : from ? Math.hypot(o.x - from._x, o.y - from._y) : 0;
   moved.sort((a, b) => far(a) - far(b)).forEach(([el, o], k) => {
     const z = el._z ? {zIndex: el._z} : {};  // the promoted one: over every other; a needs-you or crashed hex (3) stays over the rest
-    el._mv = play(el, [{transform: `translate(${o.x - el._x}px,${o.y - el._y}px) scale(${o.R / el._R})`, ...z}, {transform: "none", ...z}], 200, {delay: o.going ? 0 : 30 * Math.min(k, 5)});
+    el._mv = play(el, [{transform: `translate(${o.x - el._x}px,${o.y - el._y}px) scale(${o.R / el._R})`, ...z}, {transform: "none", ...z}], 200, {delay: o.going && Math.hypot(o.x - o.x0, o.y - o.y0) > 0 ? 0 : 30 * Math.min(k, 5)});
   });
 }
 function hexTrace(el, plain){  // arriving: the outline draws itself, then the hex fills it
