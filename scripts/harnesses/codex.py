@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 
 from harnesses.protocol import BaseAdapter
 from harnesses.screen_parse import MENU_ITEM_RE, OPTION_RE, WRAPPED_MAX
@@ -98,9 +98,8 @@ def join_codex_timer(rows: list[str]) -> list[str]:
     return rows
 
 
-def codex_scan(lines: Iterable[str]) -> str:
-    """Return the last assistant reply in Codex rollout JSONL lines (user turns reset it)."""
-    said = ""
+def codex_turns(lines: Iterable[str]) -> Iterator[str | None]:
+    """Each reply's text in Codex rollout JSONL lines, and None for each user turn."""
     for line in lines:
         try:
             d = json.loads(line)
@@ -111,9 +110,9 @@ def codex_scan(lines: Iterable[str]) -> str:
             continue
         ptype = p.get("type")
         if ptype == "user_message":
-            said = ""
+            yield None
         elif ptype == "agent_message" and (msg := str(p.get("message") or "").strip()):
-            said = msg
+            yield msg
         elif ptype == "message" and p.get("role") in ("user", "assistant"):
             parts = [
                 t
@@ -121,7 +120,14 @@ def codex_scan(lines: Iterable[str]) -> str:
                 if isinstance(b, dict) and (t := str(b.get("text") or "").strip()) and not t.startswith("<")
             ]
             if parts:
-                said = "" if p["role"] == "user" else "\n\n".join(parts)
+                yield None if p["role"] == "user" else "\n\n".join(parts)
+
+
+def codex_scan(lines: Iterable[str]) -> str:
+    """Return the last assistant reply in Codex rollout JSONL lines (user turns reset it)."""
+    said = ""
+    for turn in codex_turns(lines):
+        said = turn or ""
     return said
 
 

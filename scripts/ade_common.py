@@ -4,6 +4,7 @@ storage for ADEs with no comment/description field."""
 import contextlib
 import fcntl
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -23,6 +24,7 @@ from harnesses.agy import (
     TRAY_RE as TRAY_RE,
     agy_question as agy_question,
     agy_scan as agy_scan,
+    agy_turns as _agy_turns,
     agy_task_entries as _agy_task_entries,
 )
 from harnesses.claude import (
@@ -30,6 +32,7 @@ from harnesses.claude import (
     CLAUDE_SPIN_RE as CLAUDE_SPIN_RE,
     TABS_RE as TABS_RE,
     claude_scan as claude_scan,
+    claude_turns as _claude_turns,
     on_screen as on_screen,
 )
 from harnesses.codex import (
@@ -43,6 +46,7 @@ from harnesses.codex import (
     codex_footer as _codex_footer,
     codex_question_menu as _codex_question_menu,
     codex_scan as codex_scan,
+    codex_turns as _codex_turns,
     hook_menu as _hook_menu,
     join_codex_timer as _join_codex_timer,
 )
@@ -522,79 +526,70 @@ def claude_transcripts(path, login=None):
     return [f for root in ([Path(login) / "projects"] if login else claude_projects()) for f in (root / folder).glob("*.jsonl")]
 
 
-def _scan_turn_file(f, st, kind, scanner):
+def _scan_turn_file(f, st, kind, scanner, tail=TURN_TAIL):
     key = (kind, str(f), st.st_mtime, st.st_size)
     if key not in _TURNS:
         with f.open("rb") as fh:
-            fh.seek(max(0, st.st_size - TURN_TAIL))
-            lines = fh.read().split(b"\n")[1 if st.st_size > TURN_TAIL else 0:]  # a line cut by the seek is dropped
+            fh.seek(max(0, st.st_size - tail))
+            lines = fh.read().split(b"\n")[1 if st.st_size > tail else 0:]  # a line cut by the seek is dropped
         if len(_TURNS) >= 128:
             _TURNS.clear()
         _TURNS[key] = scanner(x.decode("utf-8", "replace") for x in lines if x.strip())
     return _TURNS[key]
 
 
-def claude_turn(path, since_ms=None, login=None):
+def _newest(files, since_ms):
+    """(path, stat) of each of files written since since_ms, newest first; one that went away meanwhile is left out."""
+    out = []
+    for f in files:
+        with contextlib.suppress(OSError):
+            st = f.stat()
+            if not (since_ms and st.st_mtime * 1000 < since_ms):
+                out.append((f, st))
+    return sorted(out, key=lambda x: x[1].st_mtime, reverse=True)
+
+
+def _claude_files(path, since_ms=None, login=None, session_id=None):
+    return _newest([f for f in claude_transcripts(path, login) if not session_id or f.stem == session_id], since_ms)
+
+
+def claude_turn(path, since_ms=None, login=None, session_id=None):
     """claude_scan of the newest Claude transcript of a session in path: (pending AskUserQuestion block, last reply).
     since_ms: one written before then is another session's (the pane's own has said nothing yet). login: the directory of the
-    login the pane runs under, where known: another login's agent in the same worktree never speaks for it."""
+    login the pane runs under, where known: another login's agent in the same worktree never speaks for it. session_id: only
+    that session's transcript."""
     try:
-        f = max(claude_transcripts(path, login), key=lambda f: f.stat().st_mtime)
-        st = f.stat()
-        if since_ms and st.st_mtime * 1000 < since_ms:
-            return None, ""
+        f, st = _claude_files(path, since_ms, login, session_id)[0]
         return _scan_turn_file(f, st, "claude", claude_scan)
-    except (OSError, ValueError):  # no transcript (max of nothing), or it went away
+    except (OSError, IndexError):  # no transcript, or it went away
         return None, ""
 
 
-def _agy_turn_by_sid(root, session_id, since_ms):
-    tr = root / "brain" / str(session_id) / ".system_generated" / "logs" / "transcript.jsonl"
-    try:
-        st = tr.stat()
-    except OSError:
-        return ""
-    if st.st_size <= 0 or (since_ms and st.st_mtime * 1000 < since_ms):
-        return ""
-    try:
-        return _scan_turn_file(tr, st, "agy", agy_scan)
-    except OSError:
-        return ""
+def _agy_files(path, since_ms=None, session_id=None, exclude_sids=None):
+    root = Path(os.environ.get("AGY_HOME") or Path.home() / ".gemini/antigravity-cli")
+    sids = [str(session_id)] if session_id else []
+    if not session_id:
+        import agent_sessions  # noqa: PLC0415 - imports greenlight, which imports this module
+
+        db_path = root / "conversation_summaries.db"
+        try:
+            if not path or not db_path.is_file():
+                return []
+        except OSError:
+            return []
+        uri_map = agent_sessions._agy_uri_map({path})
+        excluded = set(exclude_sids) if exclude_sids else set()
+        sids = [sid for sid, keys, _ in agent_sessions._load_agy_rows(db_path) if sid not in excluded and any(k in uri_map for k in keys)]
+    files = [root / "brain" / sid / ".system_generated" / "logs" / "transcript.jsonl" for sid in sids]
+    return [(f, st) for f, st in _newest(files, since_ms) if st.st_size]
 
 
 def agy_turn(path, since_ms=None, *, session_id=None, exclude_sids=None):
     """The latest assistant reply from Antigravity's transcript.jsonl for `path`, scoped to `since_ms` and optional `session_id`."""
-    root = Path(os.environ.get("AGY_HOME") or Path.home() / ".gemini/antigravity-cli")
-    if session_id:
-        return _agy_turn_by_sid(root, session_id, since_ms)
-    import agent_sessions  # noqa: PLC0415 - imports greenlight, which imports this module
-
-    db_path = root / "conversation_summaries.db"
     try:
-        if not path or not db_path.is_file():
-            return ""
-    except OSError:
-        return ""
-    uri_map = agent_sessions._agy_uri_map({path})
-    excluded = set(exclude_sids) if exclude_sids else set()
-    best = None
-    for sid, keys, _ in agent_sessions._load_agy_rows(db_path):
-        if sid in excluded or not any(k in uri_map for k in keys):
-            continue
-        tr = root / "brain" / sid / ".system_generated" / "logs" / "transcript.jsonl"
-        try:
-            st = tr.stat()
-        except OSError:
-            continue
-        if st.st_size <= 0 or (since_ms and st.st_mtime * 1000 < since_ms):
-            continue
-        if best is None or st.st_mtime > best[0]:
-            best = (st.st_mtime, tr, st)
-    if not best:
-        return ""
-    try:
-        return _scan_turn_file(best[1], best[2], "agy", agy_scan)
-    except OSError:
+        f, st = _agy_files(path, since_ms, session_id, exclude_sids)[0]
+        return _scan_turn_file(f, st, "agy", agy_scan)
+    except (OSError, IndexError):
         return ""
 
 
@@ -612,45 +607,48 @@ def _iter_codex_rollouts(roots, cutoff):
                     yield ent
 
 
-def codex_turn(path, since_ms=None, login=None):
-    """The latest assistant reply from Codex's newest rollout for `path`, scoped to `since_ms` and `login`."""
+def _codex_files(path, since_ms=None, login=None, session_id=None):
+    """(rollout, stat) of each Codex session in path, or of session_id alone, newest first. Lazy: a rollout's head is read
+    only when it's its turn."""
     if not path or login == "":
-        return ""
+        return
     import agent_sessions  # noqa: PLC0415 - imports greenlight, which imports this module
     import subscriptions  # noqa: PLC0415 - imports greenlight, which imports this module
 
     roots = [Path(login) / "sessions"] if login else subscriptions.transcripts("codex")
     cutoff = max(0.0, since_ms / 1000.0 - 1.0) if since_ms else (time.time() - 30 * 86400)
     want = agent_sessions._path_alias_map({path})
-    best = None
-    for ent in _iter_codex_rollouts(roots, cutoff):
-        try:
-            st = ent.stat()
-        except OSError:
-            continue
-        if st.st_size <= 0 or (since_ms and st.st_mtime * 1000 < since_ms) or (best and st.st_mtime <= best[0]):
-            continue
-        ep = Path(ent.path)
-        cwd, real_cwd, _ = agent_sessions._codex_rollout_head(ep, st.st_ino, st.st_size)
-        if cwd in want or (real_cwd and real_cwd in want):
-            best = (st.st_mtime, ep, st)
-    if not best:
-        return ""
+    for f, st in _newest([Path(ent.path) for ent in _iter_codex_rollouts(roots, cutoff)], since_ms):
+        cwd, real_cwd, sid = agent_sessions._codex_rollout_head(f, st.st_ino, st.st_size)
+        if (sid == session_id) if session_id else (cwd in want or (real_cwd and real_cwd in want)):
+            yield f, st
+
+
+def codex_turn(path, since_ms=None, login=None, session_id=None):
+    """The latest assistant reply from Codex's newest rollout for `path`, scoped to `since_ms`, `login` and `session_id`."""
     try:
-        return _scan_turn_file(best[1], best[2], "codex", codex_scan)
-    except OSError:
+        f, st = next(_codex_files(path, since_ms, login, session_id))
+        return _scan_turn_file(f, st, "codex", codex_scan)
+    except (OSError, StopIteration):
         return ""
 
 
 def agent_said(kind, path, since_ms=None, login=None, *, session_id=None, exclude_sids=None):
     """Latest assistant reply from the transcript for Claude, Antigravity, or Codex, scoped to `since_ms`."""
     if kind == "claude":
-        return claude_turn(path, since_ms=since_ms, login=login)[1]
+        return claude_turn(path, since_ms=since_ms, login=login, session_id=session_id)[1]
     if kind == "agy":
         return agy_turn(path, since_ms=since_ms, session_id=session_id, exclude_sids=exclude_sids)
     if kind == "codex":
-        return codex_turn(path, since_ms=since_ms, login=login)
+        return codex_turn(path, since_ms=since_ms, login=login, session_id=session_id)
     return ""
+
+
+def own_session(ag, agents):
+    """The id of ag's own session. None when nothing tells: the listing knows it per tmux session, so two agents of a kind in
+    one tmux session (a split pane) carry the same id, which is only one of theirs."""
+    twin = any(a is not ag and a.get("session") and all(a.get(k) == ag.get(k) for k in ("session", "agentType")) for a in agents)
+    return None if twin else ag.get("sessionId")
 
 
 SAID_H_TAIL = 2000  # chars of a reply its hash covers: under every copy's cut (the scan row keeps 3000, the live listing 4000)
@@ -661,6 +659,35 @@ def said_hash(said):
     Only its last SAID_H_TAIL chars count, so the scan row's shorter copy and the live listing's longer one hash the same."""
     s = str(said or "").rstrip()[-SAID_H_TAIL:].strip()
     return hashlib.sha1(s.encode()).hexdigest()[:12] if s else ""
+
+
+ANSWER_TAIL = 8 << 20  # agent_answered reads further back: the answered turn may have read a screenshot or a long log already
+
+
+def agent_answered(kind, path, said_h, since_ms=None, login=None, *, session_id=None):
+    """True only when the agent's transcript shows you prompted it after the reply said_h names: that reply is answered. The
+    agent saying more by itself (a background task woke it), or a transcript that no longer holds the reply, proves nothing.
+    session_id: the session that asked. Without it only a lone session here can be the one: two agents can ask the same thing."""
+    reader = {"claude": _claude_turns, "codex": _codex_turns, "agy": _agy_turns}.get(kind)
+    if not reader or not said_h:
+        return False
+
+    def answered(lines):
+        asked = got = False
+        for turn in reader(lines):
+            if turn is None:
+                got = asked
+            elif said_hash(turn) == said_h:  # asked again, word for word: open again
+                asked, got = True, False
+        return got
+
+    files = _agy_files(path, since_ms, session_id) if kind == "agy" else (
+        _claude_files if kind == "claude" else _codex_files)(path, since_ms, login, session_id)
+    try:
+        (f, st), = itertools.islice(files, 2)
+        return _scan_turn_file(f, st, f"{kind}:{said_h}", answered, ANSWER_TAIL)
+    except (OSError, ValueError):  # it went away; none, or not the only one
+        return False
 
 
 def claude_ask(path, tail, login=None):

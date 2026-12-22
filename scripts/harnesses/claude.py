@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from typing import Any
 
 from harnesses.protocol import BaseAdapter
@@ -24,6 +24,38 @@ CLAUDE_NO_CMD_RE = re.compile(r"Do you want to (?:make this edit|create)\b", re.
 _BASH_HEAD_RE = re.compile(r"\s*Bash command\s*", re.I)
 
 
+# user lines Claude Code writes itself: a background task that finished, a local command (/usage; /goal starts a turn) and
+# what it printed. A skill you ran starts with <command-message> instead.
+_NOT_YOU_RE = re.compile(r"\s*(?:<task-notification|<command-name>(?!/goal\b)|<local-command-|\Z)")
+
+
+def claude_prompted(d: dict[str, Any]) -> bool:
+    """Whether a transcript line is a prompt you (or whoever drives the session) sent, not a note from the harness."""
+    content = (d.get("message") or {}).get("content")
+    if d.get("type") != "user" or d.get("isMeta") or d.get("isCompactSummary"):
+        return False
+    texts = [content] if isinstance(content, str) else [
+        str(b.get("text") or "") for b in content or [] if isinstance(b, dict) and b.get("type") == "text"]
+    return any(not _NOT_YOU_RE.match(t) for t in texts)
+
+
+def claude_turns(lines: Iterable[str]) -> Iterator[str | None]:
+    """Each reply's text in Claude JSONL lines, and None for each prompt you sent (an interrupt answers nothing)."""
+    for line in lines:
+        try:
+            d = json.loads(line)
+            content = (d.get("message") or {}).get("content")
+        except (ValueError, AttributeError):
+            continue
+        blocks = [b for b in content if isinstance(b, dict)] if isinstance(content, list) else []
+        if d.get("type") == "assistant":
+            yield from (t for b in blocks if b.get("type") == "text" and (t := str(b.get("text") or "").strip()))
+        elif claude_prompted(d):
+            text = content if isinstance(content, str) else next((str(b.get("text")) for b in blocks if b.get("type") == "text"), "")
+            if not text.lstrip().startswith("[Request interrupted"):
+                yield None
+
+
 def claude_scan(lines: Iterable[str]) -> tuple[dict[str, Any] | None, str]:
     """Return `(pending AskUserQuestion tool_use block or None, last reply text)` from Claude JSONL lines."""
     pend: dict[str, Any] | None = None
@@ -36,14 +68,7 @@ def claude_scan(lines: Iterable[str]) -> tuple[dict[str, Any] | None, str]:
             continue
         if content is None:
             continue
-        if (
-            d.get("type") == "user"
-            and not d.get("isMeta")
-            and (
-                isinstance(content, str)
-                or any(isinstance(b, dict) and b.get("type") == "text" for b in content or [])
-            )
-        ):
+        if claude_prompted(d):
             said = ""
         for b in content if isinstance(content, list) else []:
             if not isinstance(b, dict):

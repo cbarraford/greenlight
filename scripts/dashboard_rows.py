@@ -333,7 +333,8 @@ def update_agent(r, w, ag, now, full):
         agent.pop("menu_h", None)
     hold_reply(agent, reply, ag)
     nxt = r["next"]
-    if ((scanned_ask, scanned_menu) != (agent.get("asking"), agent.get("menu_h")) and nxt.get("owner") == "me"
+    answered = w.get("answered") and agent.get("state") != "waiting"  # ping_answered: proved, whatever the scan could name
+    if ((answered or (scanned_ask, scanned_menu) != (agent.get("asking"), agent.get("menu_h"))) and nxt.get("owner") == "me"
             and (nxt.get("action") or "").startswith("agent is waiting")):
         waiting = agent.get("state") == "waiting"  # else the prompt was answered: whose move it is now is the next scan's
         r["next"] = {**nxt, "action": greenlight.waiting_action(agent) if waiting else NEXT_SCAN,

@@ -11,6 +11,7 @@ import subprocess
 import time
 from typing import Any
 
+import ping_answered
 from dash_rpc.admin import oops
 from dash_rpc.page_design import record
 from dash_rpc.snapshot import DisplayFrame, _remember_board_agents, live_agents, snapshot
@@ -51,6 +52,7 @@ def _frame(with_trees: bool, *, source: DashDataSource | None = None) -> dict[st
         frame = DisplayFrame()
         live = resolve("live_agents", live_agents)(frame=frame)
         _remember_board_agents(live, at)
+        ping_answered.sweep(frame, live)
         board = _stream_snapshot(snap_fn(live=live, frame=frame))
         try:
             listings = {"native": [w for w, _ in live.values()]}

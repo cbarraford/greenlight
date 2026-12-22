@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from typing import Any
 
 from harnesses.protocol import BaseAdapter
@@ -96,9 +96,8 @@ def agy_task_entries(foot: Sequence[str]) -> list[str]:
     return entries
 
 
-def agy_scan(lines: Iterable[str]) -> str:
-    """Return the last assistant reply in Antigravity transcript.jsonl lines (USER_INPUT resets it)."""
-    said = ""
+def agy_turns(lines: Iterable[str]) -> Iterator[str | None]:
+    """Each reply's text in Antigravity transcript.jsonl lines, and None for each USER_INPUT."""
     for line in lines:
         try:
             d = json.loads(line)
@@ -108,9 +107,16 @@ def agy_scan(lines: Iterable[str]) -> str:
             continue
         kind = d.get("type")
         if kind == "USER_INPUT":
-            said = ""
+            yield None
         elif kind == "PLANNER_RESPONSE" and (text := str(d.get("content") or "").strip()):
-            said = text
+            yield text
+
+
+def agy_scan(lines: Iterable[str]) -> str:
+    """Return the last assistant reply in Antigravity transcript.jsonl lines (USER_INPUT resets it)."""
+    said = ""
+    for turn in agy_turns(lines):
+        said = turn or ""
     return said
 
 
