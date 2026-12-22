@@ -133,14 +133,15 @@ def main():
         assert st["windows"]["dashboard"]["visible"] is True, st["windows"]
         for k in ("x", "y", "width", "height"):
             assert abs(st["windows"]["dashboard"][k] - main_frame[k]) <= 2, (k, st["windows"]["dashboard"], main_frame)
-        ui.wait_for("dashboard", "ui.view === 'list' && (ringNow() || lastRinged) === 'add-metrics'", timeout=15)
+        # window.mc / window.term first in each wait after a relaunch: a poll that throws while the page still loads is recorded as its error
+        ui.wait_for("dashboard", "window.mc && ui.view === 'list' && (ringNow() || lastRinged) === 'add-metrics'", timeout=15)
         assert st["chatDraft"] == "Main draft survives relaunch", st["chatDraft"]
 
         # L1 A frame, open workspace page + Diff tab, independent composer draft
         la = other(ls, a)
         assert la["visible"] is True and la["draft"] == "L1 A draft stays independent", la
         assert la["frame"] == [a_frame["x"], a_frame["y"], a_frame["width"], a_frame["height"]], (la["frame"], a_frame)
-        ui.wait_for(f"l1:{a}", "ui.page?.name === 'fix-auth' && ui.page?.tab === 'diff'", timeout=15)
+        ui.wait_for(f"l1:{a}", "window.mc && ui.page?.name === 'fix-auth' && ui.page?.tab === 'diff'", timeout=15)
 
         # L1 B zoomed state restored
         lb = other(ls, b)
@@ -150,7 +151,7 @@ def main():
         t1_st = ui.action("winState", window=f"term:{t1}")["window"]
         assert t1_st["miniaturized"] is True, t1_st
         assert ui.action("deminiaturize", window=f"term:{t1}")["ok"]
-        ui.wait_for(f"term:{t1}", f"term.isRestored() && cur?.focus?.session === {focused_split!r}", timeout=15)
+        ui.wait_for(f"term:{t1}", f"window.term && term.isRestored() && cur?.focus?.session === {focused_split!r}", timeout=15)
 
         # Settings restored open on Terminal pane with saved frame
         assert st["settingsOpen"] is True and st["settingsTab"] == "Terminal", (st["settingsOpen"], st["settingsTab"])
@@ -186,7 +187,7 @@ def main():
         assert st2["upstairs"] is False and st2["termSide"] is True, (st2["upstairs"], st2["termSide"])
         assert st2["windows"]["terminal"]["visible"] is True and st2["windows"]["dashboard"]["visible"] is False, st2["windows"]
         assert st2["settingsOpen"] is False, st2["settingsOpen"]
-        ui.wait_for("terminal", f"term.isRestored() && cur?.focus?.session === {main_split!r}", timeout=15)
+        ui.wait_for("terminal", f"window.term && term.isRestored() && cur?.focus?.session === {main_split!r}", timeout=15)
         la2 = other(ls2, a)
         assert la2["basementVisible"] is True and la2["visible"] is False, la2
         assert st2["chatDraft"] == "Main draft survives relaunch" and la2["draft"] == "L1 A draft stays independent"

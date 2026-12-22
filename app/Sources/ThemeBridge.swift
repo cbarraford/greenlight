@@ -75,9 +75,9 @@ let themes = [
 ]
 /// The accents (brand/DESIGN.md §2.3): Signal (the default), Teal and Graphite. Each is the 12-step scale's semantic set.
 struct AccentSet { let id, name: String; let solid, hover, fg, subtle, ring, onSolid: DSColor }
-/// The three preset accents in the current theme (Graphite follows the theme's neutral scale).
-var accents: [AccentSet] {
-    let p = themeSet.palette, g = themeSet.graphite
+/// The three preset accents in a theme (Graphite follows the theme's neutral scale).
+func themeAccents(_ t: DSTheme) -> [AccentSet] {
+    let p = t.palette, g = t.graphite
     return [
         AccentSet(id: "signal", name: "Signal", solid: p.accentSolid, hover: p.accentHover, fg: p.accentFg,
                   subtle: p.accentSubtle, ring: p.accentRing, onSolid: p.accentOnSolid),
@@ -87,6 +87,8 @@ var accents: [AccentSet] {
                   subtle: g.subtle, ring: g.ring, onSolid: g.onSolid),
     ]
 }
+/// The three preset accents in the current theme.
+var accents: [AccentSet] { themeAccents(themeSet) }
 /// An accent from before the redesign (one of eight swatch hexes, or nil for the theme's own) to the nearest of the three
 /// (§2.3): Cyan, Blue and Purple become Teal; Green, Amber, Orange, Rose, Pink and the theme's own become Signal.
 func migratedAccent(_ oldHex: String?) -> String { ["2AC3DE", "7AA2F7", "BD93F9"].contains(oldHex?.uppercased() ?? "") ? "teal" : "signal" }
@@ -107,14 +109,18 @@ var isDark: Bool { appearanceMode == "auto" ? NSApp.effectiveAppearance.bestMatc
 var theme: Theme { isDark ? darkTheme : lightTheme }
 /// The accent's id ("signal", "teal", "graphite"); a stored pre-redesign swatch migrates once.
 var accentName = ud.string(forKey: "accentName").flatMap { n in accents.contains { $0.id == n } ? n : nil } ?? migratedAccent(ud.string(forKey: "accent"))
-/// The chosen preset accent before any Advanced accent override.
-var baseAccentSet: AccentSet { accents.first { $0.id == accentName } ?? accents[0] }
+/// The chosen preset accent in a theme, before any Advanced accent override.
+func baseAccent(_ t: DSTheme) -> AccentSet { let all = themeAccents(t); return all.first { $0.id == accentName } ?? all[0] }
+var baseAccentSet: AccentSet { baseAccent(themeSet) }
 /// The active accent set, with any per-appearance Advanced "accent" override applied across every token.
-var accentSet: AccentSet {
-    let base = baseAccentSet
+var accentSet: AccentSet { themeAccent(themeSet, surface: DS.Palette.bgSurface) }
+/// The accent as a theme would wear it (Settings' theme previews draw the two you're not on): the chosen preset in that theme,
+/// then the Advanced "accent" override, its tint mixed over that theme's cards.
+func themeAccent(_ t: DSTheme, surface surf: DSColor) -> AccentSet {
+    let base = baseAccent(t)
     let l = customRGB("accent", dark: false), d = customRGB("accent", dark: true)
     guard l != nil || d != nil else { return base }
-    let surf = DS.Palette.bgSurface, ink = themeSet.palette.fgDefault.light
+    let ink = t.palette.fgDefault.light
     let pair = { (fallback: DSColor) in DSColor(light: l ?? fallback.light, dark: d ?? fallback.dark) }
     return AccentSet(
         id: base.id, name: base.name,
@@ -255,10 +261,11 @@ func themeKeyColor(_ key: String, dark: Bool) -> NSColor {
     return (customColorSpecById[key]?.paths.first.map { p[keyPath: $0] } ?? p.fgDefault).ns(dark: dark)
 }
 
-/// Puts the chosen theme and its custom colours into DS.Palette / DS.contrast / DS.graphite for native views.
-func applyTheme() {
-    var p = themeSet.palette
-    let ink = themeSet.palette.fgDefault.light
+/// A theme's colours as the app would draw them: its own palette with your Advanced colours over it. Pure, so Settings can
+/// preview a theme you're not on.
+func themedPalette(_ t: DSTheme) -> DSPalette {
+    var p = t.palette
+    let ink = t.palette.fgDefault.light
     // Apply direct keys (including bgSurface) before derived tints that mix over bgSurface.
     for spec in customColorSpecs {
         let l = customRGB(spec.id, dark: false), d = customRGB(spec.id, dark: true)
@@ -284,7 +291,12 @@ func applyTheme() {
                                          dark: d.map { mixRGB($0, surf.dark, 0.45) } ?? p[keyPath: bdPath].dark)
         }
     }
-    DS.palette = p
+    return p
+}
+
+/// Puts the chosen theme and its custom colours into DS.Palette / DS.contrast / DS.graphite for native views.
+func applyTheme() {
+    DS.palette = themedPalette(themeSet)
     DS.contrast = themeSet.contrast
     DS.graphite = themeSet.graphite
 }

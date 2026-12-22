@@ -98,7 +98,13 @@ extension SettingsView {
                     Spacer()
                     note(customColors.isEmpty ? themeSet.name : "\(themeSet.name) with your colours")
                 }
-                HStack(spacing: DS.Space.s16) { ForEach(DSPalette.themes, id: \.id) { ThemeTile(c: c, t: $0) } }
+                HStack(spacing: DS.Space.s16) {
+                    ForEach(DSPalette.themes, id: \.id) { t in
+                        SettingsChoice(title: t.name, selected: t.id == themeName, floor: "greenlight", dark: isDark, theme: t) {
+                            c.restyle { themeName = t.id }
+                        }
+                    }
+                }
             }
             box {
                 appearanceDisclosure(.colors, "Advanced colours", customColors.isEmpty ? "The theme's own" : "Custom") { customColorRows }

@@ -59,6 +59,8 @@ primitives:
     dark:  ["0.235 0.014 40", "0.277 0.019 40", "0.310 0.036 40", "0.340 0.050 40", "0.370 0.060 40", "0.405 0.070 40", "0.450 0.082 40", "0.530 0.098 40", "0.680 0.120 40", "0.720 0.120 40", "0.800 0.084 40", "0.950 0.025 40"]
 
 contrast_checks:   # measured on the values above; tokens.py re-checks them in CI (section 13)
+  status_fg_on_bg: "4.5:1 or more for every status in every theme, both modes (a hex's words sit on its own tint)"
+  status_solid: "3:1 or more on bg.canvas and bg.surface for working, ci and crashed (the list's mini hex, dots, progress)"
   step11_on_step2: "APCA Lc 61–77 on every scale, both modes (WCAG 5.3–8.2:1)"
   step12_on_step2: "APCA Lc 92–100 on every scale, both modes (WCAG ≥ 12.7:1)"
   on_solid9:
@@ -98,6 +100,7 @@ semantic:          # name → primitive step. The light and dark columns differ 
     needs:    { hue: amber,  bg: amber.3,  border: amber.6,  solid: amber.9,  fg: amber.11,  on_solid: ink,   glyph: needs }
     your_move: { hue: yellow, bg: yellow.3, border: yellow.6, solid: yellow.9, fg: yellow.11, on_solid: ink,   glyph: your-move }
     working:  { hue: blue,   bg: blue.3,   border: blue.6,   solid: blue.9,   fg: blue.11,   on_solid: white, glyph: working }
+    ci:       { hue: teal,   bg: teal.3,   border: teal.6,   solid: teal.9,   fg: teal.11,   on_solid: white, glyph: waiting }   # CI is running and no agent is on it; teal is the derived scale of section 2.3
     crashed:  { hue: red,    bg: red.3,    border: red.6,    solid: red.9,    fg: red.11,    on_solid: white, glyph: crashed }
     queued:   { hue: neutral, bg: neutral.3, border: neutral.6, solid: neutral.9, fg: neutral.11, glyph: queued }
     waiting:  { hue: neutral, bg: neutral.3, border: neutral.6, solid: neutral.9, fg: neutral.11, glyph: waiting }   # waiting on others (was purple)
@@ -327,7 +330,7 @@ Only use semantic tokens in UI code: `bg.*`, `element.*`, `border.*`, `fg.*`, `a
   | **Graphite** | — | the accent is neutral.12/neutral.11, a monochrome UI for people who want no colour at all |
 
   Each accent is a 12-step scale with Signal's L and C at its own hue, so contrast holds without re-checking.
-- **Guard:** no accent may come within 25° of a status hue (62, 95, 252, 25) or fall in 270–330 (violet and lavender are banned). That's why blue, amber and pink stop being accents. They now mean working, needs-you and nothing.
+- **Guard:** no accent may come within 25° of a status hue (62, 95, 252, 25) or fall in 270–330 (violet and lavender are banned). The one exception is the `ci` status (§2.4), which wears the Teal accent's own scale: it asks nothing of you, and its hourglass and label say it when you pick that accent. That's why blue, amber and pink stop being accents. They now mean working, needs-you and nothing.
 - **Migrating today's 8 swatches:**
   - Green and Cyan → Signal and Teal.
   - Blue and Purple → Teal.
@@ -340,14 +343,15 @@ Only use semantic tokens in UI code: `bg.*`, `element.*`, `border.*`, `fg.*`, `a
 | needs | needs you | amber 62 | diamond with ! | hex fill, list dot, Dock badge |
 | your_move | your move (raised) | yellow 95 | arrow in a circle | hex outline + tint |
 | working | an agent is working | blue 252 | open ring (spins at the `spinner` period; still under reduced motion) | dot, progress |
+| ci | CI is running and no agent is on it | teal 190 | hourglass (still) | hex outline + tint |
 | crashed | crashed or failed | red 25 | octagon with × | hex fill, banner |
 | queued | queued | neutral | dotted circle | — |
 | waiting | waiting on others | neutral | hourglass | — |
 | done | done or merged | neutral | check in a circle | — |
 
 - **Colour and shape together.** A status is always colour and glyph, and when there's room, a text label too. Amber against blue and red against green are the classic colour-blind pairs: the shapes carry them.
-- **Solid vs tinted.** Solid fills (step 9) are only for the states asking for you: needs and crashed. Working and your_move use the tinted pair (step 3 background, step 6 border, step 11 text). Queued, waiting and done are neutral.
-- **CI states** (success, failed, running, pending, canceled, skipped, manual) map to done, crashed, working and queued plus their glyphs. Merge-request draft/open/merged use neutral text and glyphs, not colour.
+- **Solid vs tinted.** Solid fills (step 9) are only for the states asking for you: needs and crashed. Working, ci and your_move use the tinted pair (step 3 background, step 6 border, step 11 text). Queued, waiting and done are neutral.
+- **CI states** (success, failed, running, pending, canceled, skipped, manual) map to done, crashed, working and queued plus their glyphs. On the board, the rails, the list, the hover card and the workspace page, a pipeline that runs with no agent on the workspace is `ci` instead. Merge-request draft/open/merged use neutral text and glyphs, not colour.
 - **Terminal sidebar sections** (Hosts, Needs you, Working, Workspaces, Waiting on others, Done) lose their tints. The headers are neutral, and only the row's status dot is coloured.
 
 ### 2.5 Themes, repo looks, terminal palettes
@@ -367,6 +371,7 @@ Settings › Appearance › Theme picks one of the front matter's `themes`; each
 
 - **A theme changes only the neutral scale** (and the increased-contrast tokens mixed from it) and, for Phosphor, the UI font. The accent (§2.3) and the status hues (§2.4) are shared, so a status reads the same in every theme. Every theme passes the same `tokens.py check` gates: WCAG pairs for each accent and APCA on each scale.
 - **The pages** wear it through `<html data-theme="…">` (no attribute is Forest); `tokens.py` writes a rule per theme and per forced appearance. **Swift** reads `DS.Palette`, which follows `DSPalette.themes` through `applyTheme()`.
+- **The picker previews what you'd get.** Each theme choice is the same miniature window the Appearance choices draw, in that theme's neutrals for the current appearance, with your accent and Advanced colours over it and the window's title set in the theme's UI font. Its name below is set in that font too.
 - **Advanced colours:** ten key colours per appearance (background, bars and sidebar, cards, text, secondary text, accent, and the four asking statuses) replace the theme's own; a status colour also sets its tint and edge, mixed over the surface. Settings warns under 4.5:1 for text on the background or cards, and "Use the theme's colours" clears them. They are stored as `themeColors` and sent to the pages as `--ds-*` overrides; only six-digit hex is kept.
 
 ## 3. Typography
@@ -566,7 +571,7 @@ Each concept gets a greyscale sketch at 32px. Pick three, render them in Icon Co
 | working | an open ring, 270°; spins at the `spinner` period (still under reduced motion) |
 | crashed | an octagon with × |
 | queued | a dotted circle |
-| waiting | an hourglass |
+| waiting, ci | an hourglass (never spins); teal and labelled "CI" for ci |
 | done | a check in a circle |
 
 At 12px and under, use the filled variants, where the cut-out carries the shape.
@@ -683,13 +688,14 @@ The board is Greenlight's signature view: one hex per workspace, sized by urgenc
   | State | Fill | Border | Text |
   |---|---|---|---|
   | needs, crashed | `status.solid` | — | `on_solid` |
-  | working, your_move | `status.bg` | 1.5px `status.border` | `status.fg` |
+  | working, ci, your_move | `status.bg` | 1.5px `status.border` | `status.fg` |
   | queued, waiting, done | `bg.surface` | 1.5px `border.subtle` | `fg.muted` |
   | no MR | `bg.surface` | dashed 4 3 | `fg.muted` |
   | needs, crashed with no MR | `status.solid` | dashed 4 3 `border.default` | `on_solid` |
   | working with no MR | `status.working.bg` | dashed 4 3 `status.working.border` | `status.working.fg` |
 - **Labels inside:** the ref in `strong` tabular figures, the task name in `label` (only when R ≥ 50), and the sub-label in `caption`.
 - **Status glyph:** 12, top centre, so the hex never depends on colour alone.
+- **CI:** a running pipeline with no agent on the workspace is teal, with a still hourglass and the label "CI", at the size of any other hex. An agent at work keeps it blue. It covers working and queued only: needs you, your move, crashed, waiting and done keep their own look, and a failed pipeline is never teal. A parked workspace counts too: its hex on the rail is teal while its pipeline runs. A hex too small for the label (a fan's member) keeps the hourglass.
 - **Progress:** a 2px track around the inside edge in `border.subtle`, with completed segments in `status.fg` (or `fg.muted` when neutral).
 - **States:**
   - H: elevation 1 plus the hover card after a 350ms intent delay.
@@ -702,6 +708,7 @@ The board is Greenlight's signature view: one hex per workspace, sized by urgenc
 - **Bell and agent dot:** the "Greenlight asked" bell (12, `status.needs.fg`) sits top-left and the working-agent dot top-right. Both use glyphs from the set.
 - **Shelf** (waiting / done): chips by the §10.5 filter-chip recipe, neutral.
 - **Dock and park rail:**
+  - A `ci` hex carries its hourglass (10) under the number: the 44px hexes have no room for the label.
   - A drop socket is a 1.5px dashed `border.default` hex. While dragging, it is `accent.subtle` with an `accent.ring` dashed border.
   - Edge glows are replaced by a 2px `accent.ring` inner edge on the target rail.
   - The drag ghost is the hex at 90% with elevation 2.

@@ -8,9 +8,13 @@ struct SettingsChoice: View {
     let selected: Bool
     let floor: String
     let dark: Bool?  // nil shows the split light/dark System appearance
+    var theme: DSTheme?  // a Theme choice (§2.6): the window in that theme's colours and UI font, with your accent and Advanced colours
     let choose: () -> Void
+    @FocusState private var focused: Bool
+    @StateObject private var hover = Flag()  // not @State: see Config.swift
 
     var body: some View {
+        let role = selected ? DS.TypeRole.strong : DS.TypeRole.body
         Button(action: choose) {
             VStack(spacing: DS.Space.s8) {
                 ZStack {
@@ -21,7 +25,7 @@ struct SettingsChoice: View {
                 }
                 .frame(height: 104)
                 .clipShape(RoundedRectangle(cornerRadius: DS.Radius.md))
-                .overlay(RoundedRectangle(cornerRadius: DS.Radius.md).strokeBorder(line))
+                .overlay(RoundedRectangle(cornerRadius: DS.Radius.md).strokeBorder(hover.on || focused ? edge : line))
                 .overlay {
                     if selected {
                         RoundedRectangle(cornerRadius: DS.Radius.lg)
@@ -35,7 +39,8 @@ struct SettingsChoice: View {
                                 .foregroundColor(Color(accentSet.onSolid, dark: isDark))
                                 .frame(width: DS.Space.s16, height: DS.Space.s16).background(Circle().fill(accent))
                         }
-                        Text(title).font(ds(selected ? DS.TypeRole.strong : DS.TypeRole.body)).foregroundColor(fg)
+                        Text(title).font(theme.map { sys(size: role.size, weight: role.fontWeight, design: $0.mono ? .monospaced : .default) } ?? ds(role))
+                            .foregroundColor(fg)
                     }
                     if let subtitle {
                         Text(subtitle).font(ds(DS.TypeRole.caption)).foregroundColor(dim)
@@ -44,42 +49,54 @@ struct SettingsChoice: View {
                 }
             }
             .frame(maxWidth: .infinity).contentShape(Rectangle())
-        }.buttonStyle(.plain)
-            .accessibilityLabel(title)
+        }.buttonStyle(.plain).focused($focused).onHover { hover.on = $0 }
+            .accessibilityLabel(theme == nil ? title : "\(title) theme")
             .accessibilityHint(subtitle ?? "").accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     private func miniature(_ dark: Bool) -> some View {
-        SettingsMiniature(floor: floor, dark: dark, colors: accentSet)
+        let p = theme.map(themedPalette) ?? DS.palette
+        return SettingsMiniature(floor: floor, dark: dark, colors: theme.map { themeAccent($0, surface: p.bgSurface) } ?? accentSet,
+                                 p: p, titleDesign: theme.map { $0.mono ? .monospaced : .default })
             .padding(.horizontal, DS.Space.s16).padding(.top, DS.Space.s16)
-            .background(Color(DS.Palette.elementHover, dark: dark))
+            .background(Color(p.elementHover, dark: dark))
     }
 }
 
-/// The same window in all six choices. These small diagrams draw only app chrome
+/// The same window in every choice. These small diagrams draw only app chrome
 /// and sample marks, so opening Settings never starts another terminal or WebView.
 private struct SettingsMiniature: View {
     let floor: String
     let dark: Bool
     let colors: AccentSet
+    let p: DSPalette  // the colours it's drawn in: the theme you're on, or the one a theme choice offers
+    let titleDesign: Font.Design?  // a theme choice sets the window's title in that theme's UI font, the one thing bars can't show
 
     private func ink(_ token: DSColor) -> Color { Color(token, dark: dark) }
 
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: DS.Space.s2) {
-                ForEach(0..<3) { _ in Circle().fill(ink(DS.Palette.borderDefault)).frame(width: 4, height: 4) }
+                ForEach(0..<3) { _ in Circle().fill(ink(p.borderDefault)).frame(width: 4, height: 4) }
                 Spacer()
             }
             .padding(.horizontal, DS.Space.s4).frame(height: DS.Space.s16)
-            .overlay(Capsule().fill(ink(DS.Palette.borderSubtle)).frame(width: DS.Space.s32, height: 3))
-            .background(ink(DS.Palette.bgChrome))
-            Rectangle().fill(ink(DS.Palette.borderSubtle)).frame(height: 1)
+            .overlay {
+                if let titleDesign {
+                    // the bar is a fixed 16pt, so the title stays caption-sized whatever Settings › Text size says
+                    Text("Greenlight").font(sys(size: DS.TypeRole.caption.size * 13 / fontSize, weight: .medium, design: titleDesign))
+                        .foregroundColor(ink(p.fgDefault)).lineLimit(1)  // the one piece of primary text, so your Text colour shows
+                } else {
+                    Capsule().fill(ink(p.borderSubtle)).frame(width: DS.Space.s32, height: 3)
+                }
+            }
+            .background(ink(p.bgChrome))
+            Rectangle().fill(ink(p.borderSubtle)).frame(height: 1)
             if floor == "greenlight" { center } else { terminal.frame(maxHeight: .infinity, alignment: .top) }
         }
-        .background(ink(DS.Palette.bgSurface))
+        .background(ink(p.bgSurface))
         .clipShape(RoundedRectangle(cornerRadius: DS.Radius.sm))
-        .overlay(RoundedRectangle(cornerRadius: DS.Radius.sm).strokeBorder(ink(DS.Palette.borderDefault)))
+        .overlay(RoundedRectangle(cornerRadius: DS.Radius.sm).strokeBorder(ink(p.borderDefault)))
         .padding(.bottom, -DS.Space.s8)
     }
 
@@ -94,23 +111,23 @@ private struct SettingsMiniature: View {
                     }
                 }
             }.frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(ink(DS.Palette.bgCanvas))
-            Rectangle().fill(ink(DS.Palette.borderSubtle)).frame(width: 1)
+                .background(ink(p.bgCanvas))
+            Rectangle().fill(ink(p.borderSubtle)).frame(width: 1)
             VStack(alignment: .leading, spacing: DS.Space.s8) {
-                Capsule().fill(ink(DS.Palette.elementRest)).frame(height: 10).padding(.leading, DS.Space.s24)
+                Capsule().fill(ink(p.elementRest)).frame(height: 10).padding(.leading, DS.Space.s24)
                 HStack(spacing: DS.Space.s4) {
-                    Image(nsImage: GreenlightMark.image(.lit, size: 10)).foregroundColor(ink(DS.Palette.fgMuted))
+                    Image(nsImage: GreenlightMark.image(.lit, size: 10)).foregroundColor(ink(p.fgMuted))
                     VStack(alignment: .leading, spacing: DS.Space.s4) {
-                        bar(DS.Palette.fgFaint)
-                        bar(DS.Palette.borderDefault).padding(.trailing, DS.Space.s12)
+                        bar(p.fgFaint)
+                        bar(p.borderDefault).padding(.trailing, DS.Space.s12)
                     }
                 }
                 HStack {
-                    bar(DS.Palette.borderDefault)
+                    bar(p.borderDefault)
                     Image(ds: "arrow-up", size: 10, medium: true).padding(DS.Space.s2)
                         .foregroundColor(ink(colors.onSolid)).background(ink(colors.solid))
                         .clipShape(RoundedRectangle(cornerRadius: DS.Radius.xs))
-                }.padding(DS.Space.s2).background(RoundedRectangle(cornerRadius: DS.Radius.xs).fill(ink(DS.Palette.elementRest)))
+                }.padding(DS.Space.s2).background(RoundedRectangle(cornerRadius: DS.Radius.xs).fill(ink(p.elementRest)))
             }.padding(.horizontal, DS.Space.s8).frame(maxWidth: .infinity)
         }
     }
@@ -118,10 +135,10 @@ private struct SettingsMiniature: View {
     private func cell(row: Int, column: Int) -> some View {
         let working = (row == 0 && column == 1) || (row == 2 && column == 0)
         let needs = row == 1 && column == 2
-        let fill = working ? DS.Palette.statusWorkingSolid : needs ? DS.Palette.statusNeedsSolid : DS.Palette.borderSubtle
+        let fill = working ? p.statusWorkingSolid : needs ? p.statusNeedsSolid : p.borderSubtle
         return Image(ds: "hex-fill", size: 14).foregroundColor(ink(fill)).overlay {
-            if working { Image(ds: "working", size: 9).foregroundColor(ink(DS.Palette.statusWorkingOnSolid)) }
-            if needs { Image(ds: "needs", size: 9).foregroundColor(ink(DS.Palette.statusNeedsOnSolid)) }
+            if working { Image(ds: "working", size: 9).foregroundColor(ink(p.statusWorkingOnSolid)) }
+            if needs { Image(ds: "needs", size: 9).foregroundColor(ink(p.statusNeedsOnSolid)) }
         }
     }
 
@@ -135,20 +152,20 @@ private struct SettingsMiniature: View {
                 VStack(spacing: DS.Space.s8) {
                     ForEach(0..<5) { i in
                         HStack(spacing: DS.Space.s4) {
-                            Circle().fill(ink(i == 2 ? colors.solid : DS.Palette.borderHover)).frame(width: 4)
-                            bar(DS.Palette.borderDefault)
+                            Circle().fill(ink(i == 2 ? colors.solid : p.borderHover)).frame(width: 4)
+                            bar(p.borderDefault)
                         }.frame(height: 4)
                     }
                 }.padding(.horizontal, DS.Space.s8).frame(width: DS.Space.s48).frame(maxHeight: .infinity)
-                    .background(ink(DS.Palette.bgChrome))
-                Rectangle().fill(ink(DS.Palette.borderSubtle)).frame(width: 1)
+                    .background(ink(p.bgChrome))
+                Rectangle().fill(ink(p.borderSubtle)).frame(width: 1)
             }
             VStack(alignment: .leading, spacing: DS.Space.s4) {
                 bar(colors.fg).padding(.trailing, DS.Space.s24)
-                bar(DS.Palette.fgFaint).padding(.trailing, DS.Space.s8)
-                bar(DS.Palette.fgFaint).padding(.trailing, DS.Space.s32)
+                bar(p.fgFaint).padding(.trailing, DS.Space.s8)
+                bar(p.fgFaint).padding(.trailing, DS.Space.s32)
                 bar(colors.fg).padding(.trailing, DS.Space.s16)
-                Rectangle().fill(ink(DS.Palette.fgDefault)).frame(width: 4, height: 8).padding(.top, DS.Space.s4)
+                Rectangle().fill(ink(p.fgDefault)).frame(width: 4, height: 8).padding(.top, DS.Space.s4)
             }.padding(DS.Space.s12).frame(maxHeight: .infinity, alignment: .top)
         }
     }

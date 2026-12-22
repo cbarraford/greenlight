@@ -2586,6 +2586,95 @@ test("full send: the log's top edge drags to resize it, by pointer and keys, bou
     try { await p3.evaluate(s => mc.update(s), s); assert.ok(Math.abs((await geo(p3)).log - g0.log) <= 1, `a stored ${bad} broke the default`) } finally { await p3.close() }
   }
 });
+test("a snapshot landing between a press and its release keeps the click; a long press doesn't hold the board", async page => {
+  const s = fsSnap(), row = ".fsrow[data-fs='plan-c']";
+  await page.setViewportSize({width: 1300, height: 900});
+  await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, s);
+  let n = 0;
+  const frame = why => page.evaluate(([s, why, n]) => mc.update({...s, ts: s.ts + n, pucks: s.pucks.map(p => p.name === "plan-c" ? {...p, state: "working", why, action: why, sig: "press" + n} : p)}), [s, why, ++n]);
+  const mark = () => page.evaluate(q => { document.querySelector(q).__pressed = true }, row), kept = () => page.evaluate(q => !!document.querySelector(q).__pressed, row);
+  const says = t => page.waitForFunction(([q, t]) => document.querySelector(q).textContent.includes(t), [row, t], {timeout: 5000});
+  const press = async () => { const b = await page.locator(row + " .fsws").boundingBox(); await page.mouse.move(b.x + 8, b.y + b.height / 2); await mark(); await page.mouse.down() };
+  await press(); await frame("first news"); await page.evaluate(() => { mc.heartbeat({ts: 1234}); mc.bell(1, false, []); mc.decisions({pings: [], approvals: []}); mc.chat(false, 1) }); await frame("second news");  // a fresh ping's three, and two snapshots
+  assert.equal(await kept(), true, "a snapshot replaced the row under the press");
+  await page.evaluate(() => dispatchEvent(new PointerEvent("pointerup", {pointerId: 99})));  // another pointer's release isn't this one's
+  await page.waitForTimeout(30);
+  assert.equal(await kept(), true, "another pointer's release ended the press");
+  await page.mouse.up();
+  await page.waitForSelector("#fs-brush", {timeout: 3000});  // the click opened its log
+  await says("second news");  // both came after it, in order
+  await page.click("#fs-close");
+
+  const seen = await page.evaluate(() => new Promise(done => {  // every message is taken, in the order sent; one after the release brings the owed ones first
+    const at = [], ev = t => document.body.dispatchEvent(new PointerEvent(t, {pointerId: 7, button: 0, bubbles: true}));
+    let bell = ui.bell; Object.defineProperty(ui, "bell", {configurable: true, enumerable: true, get: () => bell, set: v => { bell = v; at.push(v.n) }});
+    ev("pointerdown"); mc.bell(3, false, []); mc.bell(5, false, []); mc.chat(false, 2); at.push("release"); ev("pointerup"); mc.bell(4, false, []); at.push("sent");
+    setTimeout(() => { mc.bell(0, false, []); Object.defineProperty(ui, "bell", {configurable: true, enumerable: true, writable: true, value: bell}); done(at) }, 30);
+  }));
+  assert.deepEqual(seen, ["release", 3, 5, 4, "sent", 0]);
+
+  await press(); await frame("third news");
+  await page.mouse.move(650, 5); await page.mouse.up();  // let go elsewhere: no click, and the news still shows
+  await says("third news");
+  assert.equal(await page.locator("#fs-brush").count(), 0, "a press let go off the row clicked it");
+
+  await press(); await frame("fourth news");  // held down: the board carries on by itself
+  assert.equal(await kept(), true);
+  await says("fourth news");
+  await frame("fifth news");
+  assert.equal(await page.evaluate(q => document.querySelector(q).textContent.includes("fifth news"), row), true, "a long press still holds the board");
+  await page.mouse.up();
+});
+test("a window resize's redraw landing between a press and its release keeps the click", async page => {
+  await page.setViewportSize({width: 1300, height: 900});
+  await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "overview") }, SNAP);
+  const b = await page.locator("#main .cell[data-name='plan-a']").boundingBox();
+  await page.mouse.move(b.x + b.width / 2, b.y + b.height / 2); await page.mouse.down();
+  await page.setViewportSize({width: 1300, height: 880});
+  await page.waitForFunction(() => press.owed.length > 0, null, {timeout: 900, polling: 20});  // its redraw is due, and held
+  await page.mouse.up();
+  await page.waitForFunction(() => ui.page?.name === "plan-a" && !press.owed.length, null, {timeout: 3000});  // the click opened its page
+});
+test("refresh: a snapshot that came before the click doesn't end the refresh it asked for", async page => {
+  const s = JSON.parse(JSON.stringify(SNAP)); s.scanned = s.ts - 600;
+  await page.evaluate(s => { ui.rescan = 0; ui.rescanFail = 0; mc.update(s); __posts.length = 0 }, s);
+  const b = await page.locator("#foot .rescan[aria-label='Refresh now']").boundingBox();
+  await page.mouse.move(b.x + b.width / 2, b.y + b.height / 2); await page.mouse.down();
+  await page.evaluate(s => mc.update({...s, ts: s.ts + 1, scanned: s.ts - 5}), s);  // an earlier scan's
+  await page.mouse.up(); await page.waitForTimeout(50);
+  assert.equal(await page.evaluate(() => __posts.filter(m => m.cmd === "rescan").length), 1, "the click was lost");
+  assert.ok(await page.evaluate(() => !!ui.rescan), "the earlier scan's snapshot ended the refresh");
+  await page.evaluate(s => mc.update({...s, ts: s.ts + 2, scanned: s.ts}), s);
+  assert.equal(await page.evaluate(() => ui.rescan), 0, "its own scan's snapshot didn't end it");
+});
+test("full send: a confidence save confirmed under the next one's press stands when that next save fails", async page => {
+  await page.setViewportSize({width: 1300, height: 900});
+  await page.evaluate(s => { mc.update({...s, full_send: {...s.full_send, min_confidence: 0.75}}); mc.paletteAction("view", "fullsend"); __posts.length = 0 }, fsSnap());
+  await page.click("#fs-conf-z-yolo");
+  const b = await page.locator("#fs-conf-z-cautious").boundingBox();
+  await page.mouse.move(b.x + b.width / 2, b.y + b.height / 2); await page.mouse.down();
+  await page.evaluate(() => mc.fullsendConf({ok: true, seq: ui.fsConfSeq, min_confidence: 0}));  // YOLO saved
+  await page.mouse.up();
+  await page.waitForFunction(() => __posts.filter(m => m.op === "confidence").length === 2, null, {timeout: 3000});
+  await page.evaluate(() => mc.fullsendConf({ok: false, seq: ui.fsConfSeq, error: "read-only"}));  // Cautious didn't
+  assert.equal(await page.getAttribute("#fs-conf-z-yolo", "aria-pressed"), "true", "the dial doesn't show what Chief runs at");
+});
+test("decision queue: a question that goes away mid-press never hands its click to the one that takes its place", async page => {
+  const q = [{id: "qa", text: "srv-ws: Keep A?", options: ["Keep A", "Drop A"], ws: [], ts: 1, ping: true}, {id: "qb", text: "srv-ws: Delete B?", options: ["Delete B", "Leave B"], ws: [], ts: 2, ping: true}];
+  await page.evaluate(q => { mc.bell(2, false, []); mc.decisions({pings: q, approvals: []}); dqOpen(); __posts.length = 0 }, q);
+  await page.waitForSelector("#dq .dqsel");
+  assert.match(await page.textContent("#dq .dqsel"), /Keep A\?/);
+  const b = await page.locator("#dq button[data-i='0']").first().boundingBox();
+  await page.mouse.move(b.x + b.width / 2, b.y + b.height / 2); await page.mouse.down();
+  await page.evaluate(q => { mc.bell(1, false, []); mc.decisions({pings: q, approvals: []}) }, q.slice(1));  // A was answered elsewhere
+  assert.match(await page.textContent("#dq .dqsel"), /Keep A\?/, "the queue moved on under the press");
+  await page.mouse.up();
+  await page.waitForFunction(() => !dqItems().some(i => i.key === "q:qa"), null, {timeout: 3000});
+  const sent = JSON.stringify(await page.evaluate(() => __posts));
+  assert.ok(sent.includes("Keep A"), "the click was lost: " + sent);
+  assert.ok(!sent.includes("Delete B"), "the click answered the question that took its place: " + sent);
+  assert.ok(await page.evaluate(() => dqItems().some(i => i.key === "q:qb")), "B still waits");
+});
 test("full send: dragging inside the top timeline scrubs with fixed duration, edge handles resize independently, and the log updates live and stays put on release (issue 692)", async page => {
   const now = Math.floor(Date.now() / 1000), s = fsSnap(), p = s.pucks[2];
   Object.assign(p, {steps: ["mr_open", "ci_green", "no_conflicts", "verified", "merge"], step: "ci_green", step_index: 1, full_send_since: now - 19 * 3600, activity: swimLog(now),
@@ -8524,6 +8613,238 @@ test("done/quiet working hexes render cleanly across desktop and narrow layouts 
   }
   await page.click("#main .lsec .lmore");
   assert.equal(await page.locator("#main .lrow[data-name='done-idle']").count(), 1, "narrow: Show reveals idle done row");
+});
+
+// CI running with no agent on it is teal (DESIGN.md §2.4, §10.9), on the hexes, the rails, the list, the hover card and the page.
+const ciPuck = (name, extra = {}, agent = {}) => { const p = puck(name, "Goal of " + name, "idle");
+  return {...p, owner: "ci", why: "CI running", action: "pipeline running", step: "ci_green", steps: ["mr_open", "reviewed", "ci_green", "merge"], step_index: 2, sig: name,
+    mr: {iid: 90, ref: "#" + name.length + name.charCodeAt(name.length - 1), title: "Title " + name, state: "opened", pipeline: "running", approvals_required: 0}, ...extra, agent: {...p.agent, type: "", ...agent}} };
+const hexClasses = page => page.$$eval("#main .cell[data-name]", es => Object.fromEntries(es.map(e => [e.dataset.name, [...e.querySelector(".hx").classList].find(c => c.startsWith("st-")).slice(3)])));
+
+test("CI hex: teal only while a pipeline runs with no agent on the workspace", async page => {
+  const cases = {
+    "ci-running": [ciPuck("ci-running"), "ci"],
+    "ci-pending": [ciPuck("ci-pending", {step: "merge", step_index: 3, mr: {iid: 1, ref: "#1", state: "opened", pipeline: "pending"}}), "ci"],
+    "ci-queued-review": [ciPuck("ci-queued-review", {state: "queued", owner: "agent", step: "reviewed", step_index: 1}), "ci"],
+    "agent-on-it": [ciPuck("agent-on-it", {}, {state: "working", type: "claude"}), "working"],
+    "other-agent-on-it": [ciPuck("other-agent-on-it", {}, {state: "done", type: "claude", any_active: true}), "working"],
+    "outside-agent": [ciPuck("outside-agent", {owner: "working"}), "working"],
+    "failed-queued": [ciPuck("failed-queued", {state: "queued", owner: "agent", mr: {iid: 2, ref: "#2", state: "opened", pipeline: "failed"}}), "queued"],
+    "failed-crashed": [ciPuck("failed-crashed", {state: "crashed", mr: {iid: 3, ref: "#3", state: "opened", pipeline: "failed"}}), "crashed"],
+    "passed-checking": [ciPuck("passed-checking", {step: "no_conflicts", mr: {iid: 4, ref: "#4", state: "opened", pipeline: "success"}}), "working"],
+    "asks-you": [ciPuck("asks-you", {state: "needs", owner: "me"}, {state: "waiting", type: "claude", last: "Which?"}), "needs"],
+    "your-move": [ciPuck("your-move", {state: "raised", owner: "me", step: "merge"}), "raised"],
+  };
+  await page.evaluate(s => mc.update(s), {...SNAP, ts: 2, pucks: Object.values(cases).map(c => c[0])});
+  assert.deepEqual(await hexClasses(page), Object.fromEntries(Object.entries(cases).map(([n, c]) => [n, c[1]])));
+  const face = n => page.$eval(`#main .cell[data-name="${n}"]`, e => ({icon: e.querySelector(".hin svg").dataset.icon, sub: e.querySelector(".hin span").textContent, spin: getComputedStyle(e.querySelector(".hin svg")).animationName,
+    size: e.querySelector(".hx").offsetWidth, badge: !!e.querySelector(".abadge"), label: e.getAttribute("aria-label")}));
+  const ci = await face("ci-running"), work = await face("agent-on-it");
+  assert.deepEqual([ci.icon, ci.sub, ci.spin, ci.badge], ["waiting", "CI", "none", false], "a still hourglass and the word CI");
+  assert.deepEqual([work.icon, work.sub, work.spin, work.badge], ["working", "CI", "spin", true], "an agent at work keeps the blue ring");
+  assert.equal(ci.size, work.size, "the same size");
+  assert.equal(ci.label, "ci-running, CI: pipeline running");
+  assert.equal((await face("ci-queued-review")).sub, "CI", "labelled CI whichever step is next");
+  assert.match(await page.textContent("#main .whead"), /Working4.*CI3/, "the board counts it apart");
+});
+
+test("CI hex: it follows the agent and the pipeline, a stack of them is teal too, and the page's fresher pipeline wins", async page => {
+  const show = pucks => page.evaluate(s => mc.update(s), {...SNAP, ts: Math.random(), pucks});
+  await show([ciPuck("x", {}, {state: "working", type: "claude"})]);
+  assert.deepEqual(await hexClasses(page), {x: "working"});
+  await show([ciPuck("x")]);
+  assert.deepEqual(await hexClasses(page), {x: "ci"}, "the agent stopped, CI goes on");
+  await show([ciPuck("x", {state: "queued", owner: "agent", mr: {iid: 90, ref: "#90", state: "opened", pipeline: "failed", pipeline_url: "https://ci.example/1", sha: "a"}})]);
+  assert.deepEqual(await hexClasses(page), {x: "queued"}, "failed CI looks as it did");
+  assert.equal(await page.textContent("#main .cell .hin span"), "Fix CI");
+  await page.evaluate(() => { const p = puckOf("x"); rememberCI(p, ciTarget(p), {mr_live: {pipeline: "running", pipeline_url: "https://ci.example/2", jobs: []}}); render() });
+  assert.deepEqual(await hexClasses(page), {x: "ci"}, "its page saw the retry run");
+  await page.evaluate(() => { ui.view = "list"; render() });
+  assert.equal(await page.textContent(".lrow[data-name=x] .sig"), "CI running", "the row's signal says what its hex says");
+  await page.evaluate(() => { ui.view = "overview"; render() });
+  await show(["a", "b", "c"].map(n => ciPuck(n)));
+  assert.equal(await page.locator("#main .fan .hub .hx.st-ci").count(), 1, "three fold into one teal stack");
+  assert.equal(await page.textContent("#main .fan .hub .hin span"), "CI");
+  assert.equal(await page.locator("#main .fan .fp .hx.st-ci .hin svg[data-icon=waiting]").count(), 3, "its members are too small for the label: the hourglass stays");
+});
+
+test("CI in the list: its own group, chip and tag, teal signals; the menu bar's Working count still opens both", async page => {
+  await page.evaluate(s => { mc.update(s); ui.view = "list"; render() }, {...SNAP, ts: 2, pucks: [ciPuck("run"), ciPuck("agent", {}, {state: "working", type: "claude"})]});
+  const teal = await page.evaluate(() => { const e = document.body.appendChild(document.createElement("i")); e.style.color = "var(--ds-status-ci-solid)"; const a = getComputedStyle(e).color; e.style.color = "var(--ds-status-ci-fg)"; const b = getComputedStyle(e).color; e.remove(); return [a, b] });
+  assert.deepEqual(await page.$$eval("#main .lsec", es => es.map(e => e.textContent)), ["Working1", "CI1"]);
+  const row = n => page.$eval(`.lrow[data-name="${n}"]`, e => ({hex: getComputedStyle(e.querySelector(".lhex polygon")).stroke, aria: e.querySelector(".lhex").getAttribute("aria-label"), tag: e.querySelector(".ltag").textContent,
+    sig: getComputedStyle(e.querySelector(".sig")).color, icon: e.querySelector(".sig svg").dataset.icon}));
+  assert.deepEqual(await row("run"), {hex: teal[0], aria: "CI", tag: "CI", sig: teal[1], icon: "waiting"});
+  const a = await row("agent");
+  assert.ok(a.hex !== teal[0] && a.sig !== teal[1] && a.icon === "working" && a.aria === "Working", JSON.stringify(a));
+  const rows = () => page.$$eval("#main .lrow[data-name]", es => es.map(e => e.dataset.name).sort());
+  await page.click(".lchip:has-text('CI')");
+  assert.deepEqual(await rows(), ["run"]);
+  await page.click(".lchip:has-text('CI')");
+  await page.click(".lchip:has-text('Working')");
+  assert.deepEqual(await rows(), ["agent"]);
+  await page.evaluate(() => mc.glance("working"));
+  assert.deepEqual(await rows(), ["agent", "run"], "the glance counts a CI run as working, so its click shows as many");
+  await page.click(".lchip[aria-pressed=true]");
+  const plain = {step: "reviewed", why: "greenlight goes on", action: "on its way", steps: ["mr_open", "reviewed", "merge"], step_index: 1};  // no other word on it says ci
+  const failed = ciPuck("quiet-one", {...plain, state: "queued", owner: "agent", mr: {iid: 7, ref: "#7", state: "opened", pipeline: "failed", pipeline_url: "https://e.example/1", sha: "a"}});
+  await page.evaluate(s => mc.update(s), {...SNAP, ts: 3, pucks: [ciPuck("run", plain), failed, ciPuck("agent", plain, {state: "working", type: "claude"})]});
+  await page.fill("#q", "ci");
+  assert.deepEqual(await rows(), ["run"], "the label alone is found");
+  await page.evaluate(() => { const p = puckOf("quiet-one"); rememberCI(p, ciTarget(p), {mr_live: {pipeline: "running", pipeline_url: "https://e.example/2", jobs: []}}); render() });
+  assert.deepEqual(await rows(), ["quiet-one", "run"], "and once its page sees CI run again");
+  await page.fill("#q", "working");
+  assert.deepEqual(await rows(), ["agent"], "the state's name lists that state");
+});
+
+test("CI on the rails, the hover card and the workspace page", async page => {
+  await page.evaluate(s => { mc.update(s); mc.dock("docked") }, {...SNAP, ts: 2, pucks: [ciPuck("docked", {}, {state: "working", type: "claude"}), ciPuck("parked", {hidden: true, auto_parked: true}), ciPuck("by-hand", {hidden: true, state: "quiet", owner: "parked"}), ciPuck("open")]});
+  assert.equal(await page.locator("#dock .dockhx.st-working").count(), 1);
+  assert.equal(await page.locator("#dock .cimark").count(), 0, "the hourglass is CI's only");
+  assert.equal(await page.locator("#park .dockhx.st-ci .cimark svg[data-icon=waiting]").count(), 2, "no room for the label: the hourglass says it");
+  assert.equal(await page.getAttribute("#park .dslot.full", "aria-label"), "parked, parked automatically, CI");
+  const [num, mark, body] = await page.evaluate(() => { const r = q => document.querySelector("#park " + q).getBoundingClientRect(), t = document.createRange(); t.selectNodeContents(document.querySelector("#park .dlab"));
+    return [t.getBoundingClientRect(), r(".cimark svg"), r(".dockhx .body")].map(b => [b.top, b.bottom]) });
+  assert.ok(mark[0] >= num[1] - 1 && mark[1] <= body[1], `the hourglass sits under the number, inside the hex: ${JSON.stringify([num, mark, body])}`);
+  await page.evaluate(s => mc.update(s), {...SNAP, ts: 3, pucks: [ciPuck("docked"), ciPuck("open")]});
+  assert.equal(await page.locator("#dock .dockhx.st-ci .cimark").count(), 1, "the docked hex follows its workspace");
+  await page.evaluate(() => document.body.append(hoverCard(puckOf("open"))));
+  assert.equal(await page.textContent("#hcard .pill.teal"), "CI");
+  await page.evaluate(() => { document.getElementById("hcard").remove(); openPage("open") });
+  assert.equal(await page.textContent(".hero .pill.teal"), "CI");
+  assert.equal(await page.locator(".hero .hx.st-ci").count(), 1);
+  assert.equal(await page.locator(".rail li[aria-current] svg[data-icon=waiting]").count(), 1, "the lifecycle rail's CI step holds the hourglass");
+  assert.equal(await page.locator(".wp svg[data-icon=working]").count(), 0, "nothing on its page spins");
+  const facts = pipeline => page.evaluate(pl => { const req = window.__posts.filter(m => m.cmd === "page").at(-1).req; mc.page({name: "open", req, facts: {history: [], mr_live: {pipeline: pl, conflicts: null}}}) }, pipeline);
+  await facts("failed");
+  assert.deepEqual([await page.locator(".hero .hx.st-ci,.hero .pill.teal").count(), await page.locator(".rail li[aria-current] svg[data-icon=close]").count()], [0, 1], "its fresher facts say CI failed: the hero does too");
+});
+
+test("CI on the dock: a docked stack follows its members, and a conflict check on a CI page isn't drawn as CI", async page => {
+  const three = agent => ["a", "b", "c"].map(n => ciPuck(n, {}, agent));
+  await page.evaluate(s => { mc.update(s); dockToggle(Object.values(ui.dk).find(it => it.members)) }, {...SNAP, ts: 2, pucks: three({})});
+  assert.equal(await page.locator("#dock .dockhx.st-ci .cimark").count(), 1);
+  await page.evaluate(s => mc.update(s), {...SNAP, ts: 3, pucks: three({state: "working", type: "claude"})});
+  assert.deepEqual([await page.locator("#dock .dockhx.st-working").count(), await page.locator("#dock .cimark").count(), await page.textContent("#dock .dlab")], [1, 0, "×3"]);
+  await page.evaluate(s => { mc.update(s); openPage("z") }, {...SNAP, ts: 4, pucks: [ciPuck("z", {steps: ["mr_open", "ci_green", "no_conflicts"], step_index: 1, mr: {iid: 5, ref: "#5", state: "opened", pipeline: "running", conflicts: null}})]});
+  assert.deepEqual(await page.$$eval(".rail li", es => es.map(e => e.querySelector("svg")?.dataset.icon)), ["check", "waiting", "working"], "only the CI step holds the hourglass");
+});
+
+test("CI on the dock: a stack keeps each member's own workspace, and its number when its lead loses the MR", async page => {
+  const mr = {iid: 90, ref: "#90", title: "T", state: "opened", pipeline: "running", approvals_required: 0};
+  const pair = (b, agent) => [ciPuck("same", {path: "/w/one", project: "acme/one"}), ciPuck("same", {path: "/w/two", project: "acme/two", ...b}, agent), ciPuck("third", {path: "/w/three"})];
+  await page.evaluate(s => { mc.update(s); dockToggle(Object.values(ui.dk).find(it => it.members)) }, {...SNAP, ts: 2, pucks: pair()});
+  await page.evaluate(s => mc.update(s), {...SNAP, ts: 3, pucks: pair({}, {state: "working", type: "claude"})});
+  assert.deepEqual(await page.evaluate(() => ui.dock[0].item.members.map(m => m.path).sort()), ["/w/one", "/w/three", "/w/two"], "two projects' workspaces share a name");
+  assert.equal(await page.locator("#dock .dockhx.st-working").count(), 1, "the one with the agent leads");
+  await page.evaluate(s => { ui.dock = []; mc.update(s); dockToggle(Object.values(ui.dk).find(it => it.dup)) }, {...SNAP, ts: 4, pucks: [ciPuck("a", {mr}), ciPuck("b", {mr})]});
+  assert.equal(await page.locator("#dock .dockhx.st-ci").count(), 1);
+  await page.evaluate(s => mc.update(s), {...SNAP, ts: 5, pucks: [ciPuck("a", {mr}), ciPuck("b", {mr: {}, state: "needs", owner: "you"}, {state: "waiting", type: "claude", last: "Which?"})]});
+  assert.equal(await page.locator("#dock .dockhx.st-needs").count(), 1);
+  assert.ok((await page.textContent("#dock")).includes("#90"), "still under its number");
+});
+
+test("CI on the workspace page: a remembered reply never turns a finished pipeline teal again", async page => {
+  const snap = (ts, pipeline) => ({...SNAP, ts, pucks: [ciPuck("open", {sig: "s" + ts, mr: {iid: 9, ref: "#9", title: "T", state: "opened", sha: "a", pipeline, approvals_required: 0}})]});
+  const reply = extra => page.evaluate(x => mc.page({name: "open", req: window.__posts.filter(m => m.cmd === "page").at(-1).req, ...x}), extra);
+  const teal = () => page.locator(".hero .hx.st-ci").count();
+  const story = () => page.evaluate(() => { const fact = [...document.querySelectorAll(".wp aside.r *")].find(e => !e.children.length && e.textContent === "Pipeline").nextElementSibling, step = document.querySelectorAll(".rail li")[2];
+    return {fact: fact.textContent.trim(), factIcon: fact.querySelector("svg")?.dataset.icon, step: step.querySelector(".n").textContent, stepIcon: step.querySelector("svg")?.dataset.icon} });
+  const RUNNING = {fact: "running", factIcon: "waiting", step: "running", stepIcon: "waiting"}, DONE = {fact: "passed", factIcon: "done", step: "success", stepIcon: undefined};
+  const open = s => page.evaluate(s => { mc.update(s); openPage("open") }, s);
+  await open(snap(2, "running"));
+  await reply({facts: {history: [], mr_live: {pipeline: "running"}}});
+  assert.equal(await teal(), 1);
+  assert.deepEqual(await story(), RUNNING);
+  await page.evaluate(s => mc.update(s), snap(3, "success"));
+  assert.equal(await teal(), 0, "the snapshot moved on: the reply before it doesn't count");
+  assert.deepEqual(await story(), DONE);
+  await page.evaluate(() => closePage());
+  await open(snap(4, "success"));
+  assert.equal(await teal(), 0, "reopened on what it remembers");
+  await reply({error: "offline"});
+  assert.equal(await teal(), 0, "and when the refresh fails");
+  await page.evaluate(() => closePage());
+  await open(snap(5, "running"));
+  await page.evaluate(s => mc.update(s), snap(6, "success"));  // it finishes while the page still waits for its facts
+  await reply({facts: {history: [], mr_live: {pipeline: "running"}}});
+  assert.equal(await teal(), 0, "a reply asked for before it finished doesn't count either");
+  assert.deepEqual(await story(), DONE, "nor anywhere else on the page");
+  await page.evaluate(() => closePage());
+  await open(snap(7, "success"));
+  await page.evaluate(s => mc.update(s), snap(8, "running"));  // the other way: a new run starts while it waits
+  await reply({facts: {history: [], mr_live: {pipeline: "success", pipeline_url: "https://e.example/1", jobs: [{name: "lint", status: "success"}, {name: "unit", status: "success"}]}}});
+  assert.equal(await teal(), 1);
+  assert.deepEqual(await story(), RUNNING, "the hero, the lifecycle and the Pipeline row tell one story");
+  assert.equal(await page.locator('.wp a[href="https://e.example/1"]').count(), 0, "and don't link to the run before");
+  const own = pipeline => snap(0, pipeline).pucks[0];  // the backend's own snapshot, inside its reply
+  const late = async (ts, pipeline) => {  // the snapshot goes pending → running while the page waits; the reply was built on running
+    await page.evaluate(() => closePage());
+    await open(snap(ts, "pending"));
+    await page.evaluate(s => mc.update(s), snap(ts + 1, "running"));
+    await reply({facts: {history: [], puck: own("running"), mr_live: {pipeline, pipeline_url: "https://e.example/2", jobs: [{name: "unit", status: pipeline}]}}});
+  };
+  await late(9, "failed");
+  assert.deepEqual([await teal(), (await story()).stepIcon, await page.locator('.wp a[href="https://e.example/2"]').count() > 0], [0, "close", true], "a failure newer than the snapshot counts");
+  await late(11, "success");
+  assert.deepEqual([await teal(), (await story()).factIcon], [0, "done"], "and so does a pass");
+  for (const [at, verdict, fact] of [[21, "failed", "failed"], [31, "success", "1 of 1"]]) {  // closed and opened again before the next scan
+    const reopen = async () => { await page.evaluate(() => { closePage(); openPage("open") }); await reply({error: "offline"}); return [await teal(), (await story()).fact.includes(fact)] };
+    await late(at, verdict);
+    assert.deepEqual(await reopen(), [0, true], verdict + " is remembered while the snapshot is the one it came after");
+    await page.evaluate(([a, b]) => { closePage(); mc.update(a); mc.update(b) }, [snap(at + 2, "pending"), snap(at + 3, "running")]);
+    await page.evaluate(() => openPage("open"));
+    assert.deepEqual([await teal(), await story()], [1, RUNNING], "CI ran again since: " + verdict + " is old");
+  }
+  const pass = puck => reply({facts: {history: [], ...(puck && {puck}), mr_live: {pipeline: "success", pipeline_url: "https://e.example/1"}}});
+  await page.evaluate(() => closePage());
+  await open(snap(41, "running"));
+  await page.evaluate(ss => ss.forEach(s => mc.update(s)), [snap(42, "success"), snap(43, "running")]);  // one run ends and the next starts while the page waits
+  await pass(own("running"));
+  assert.deepEqual([await teal(), await story()], [1, RUNNING], "the pass was the run before's");
+  await page.evaluate(() => { closePage(); openPage("open") });
+  assert.equal(await teal(), 1, "and isn't remembered as this one's");
+  await page.evaluate(() => closePage());
+  await open(snap(44, "pending"));
+  await page.evaluate(s => mc.update(s), snap(45, "success"));  // the board never showed it running; the backend did
+  await pass(own("running"));
+  await page.evaluate(s => { closePage(); mc.update(s); openPage("open") }, snap(46, "running"));
+  assert.deepEqual([await teal(), await story()], [1, RUNNING], "a run the board skipped isn't the one it shows next");
+  await page.evaluate(() => closePage());
+  await open(snap(47, "failed"));
+  await page.evaluate(ss => ss.forEach(s => mc.update(s)), [snap(48, "success"), snap(49, "running")]);  // the board showed that pass itself, then the next run
+  await pass(own("running"));
+  assert.deepEqual([await teal(), await story()], [1, RUNNING], "a verdict the board has already moved past isn't news");
+  const other = own("success"); other.mr = {...other.mr, iid: 10, ref: "#10"};
+  await pass(other);
+  assert.equal(await teal(), 1, "another MR's pass isn't this one's");
+  const rerun = snap(16, "running"), old = own("running");
+  rerun.pucks[0].mr.pipeline_url = "https://e.example/3"; old.mr.pipeline_url = "https://e.example/2";
+  await page.evaluate(() => closePage());
+  await open(snap(15, "pending"));
+  await page.evaluate(s => mc.update(s), rerun);
+  await reply({facts: {history: [], puck: old, mr_live: {pipeline: "success", pipeline_url: "https://e.example/2"}}});
+  assert.deepEqual([await teal(), await story()], [1, RUNNING], "the run before on the same commit passed: this one still runs");
+  await late(17, "running");
+  assert.equal(await teal(), 1);
+  await reply({facts: {history: [], puck: own("running"), mr_live: {pipeline: "running", jobs: [{name: "lint", status: "success"}, {name: "unit", status: "success"}]}}});
+  assert.deepEqual([await teal(), await story()], [1, {...RUNNING, fact: "running · 2 of 2", step: "2 of 2"}], "the jobs so far passed, the pipeline still runs");
+});
+
+test("CI hex: its words read at 4.5:1 and its outline and track aren't the working blue, in every theme and appearance", async page => {
+  await page.evaluate(s => mc.update(s), {...SNAP, ts: 2, pucks: [ciPuck("run"), ciPuck("agent", {}, {state: "working", type: "claude"})]});
+  for (const theme of ["", "night", "phosphor"]) for (const look of ["light", "dark"]) {
+    const [ci, work] = await page.evaluate(([theme, look]) => {
+      const d = document.documentElement.dataset; if (theme) d.theme = theme; else delete d.theme; d.appearance = look;
+      const rgb = v => v.match(/[\d.]+/g).slice(0, 3).map(Number), lum = v => { const [r, g, b] = rgb(v).map(x => (x /= 255) <= .04045 ? x / 12.92 : ((x + .055) / 1.055) ** 2.4); return .2126 * r + .7152 * g + .0722 * b };
+      const ratio = (a, b) => { const [x, y] = [lum(a), lum(b)].sort((p, q) => q - p); return (x + .05) / (y + .05) };
+      return ["run", "agent"].map(n => { const e = document.querySelector(`#main .cell[data-name="${n}"]`), cs = q => getComputedStyle(e.querySelector(q)), fill = cs(".body").fill;
+        return {fill, line: cs(".body").stroke, prog: cs(".prog").stroke, worst: Math.min(...[".hname", ".hin span", ".hin b:not(.hname)", ".hin svg"].map(q => ratio(cs(q).color, fill))), prog_on: ratio(cs(".prog").stroke, fill)} });
+    }, [theme, look]);
+    const at = `${theme || "forest"} ${look}`;
+    assert.ok(ci.worst >= 4.5 && ci.prog_on >= 3, `${at}: ${JSON.stringify(ci)}`);
+    for (const k of ["fill", "line", "prog"]) assert.notEqual(ci[k], work[k], `${at} ${k}`);
+  }
 });
 
 (async () => {

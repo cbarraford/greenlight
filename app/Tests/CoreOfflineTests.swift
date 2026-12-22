@@ -608,6 +608,17 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
               && customContrastWarningText() == nil
               && DS.Palette.bgSurface.dark == DSPalette.themes[0].palette.bgSurface.dark)
 
+        // Settings' theme choices preview the two themes you're not on: their own neutrals and Graphite, your Advanced colours over them
+        themeName = "forest"; accentName = "graphite"; customColors = ["dark": ["canvas": "102030"]]; applyTheme()
+        let night = DSPalette.themes[1], asNight = themedPalette(night)
+        check("theme: themedPalette and themeAccent draw another theme with your colours, leaving the theme you're on alone",
+              asNight.bgCanvas.dark == 0x102030 && asNight.bgCanvas.light == night.palette.bgCanvas.light
+              && asNight.bgSurface.dark == night.palette.bgSurface.dark
+              && themeAccent(night, surface: asNight.bgSurface).solid.dark == night.graphite.solid.dark
+              && DS.Palette.bgSurface.dark == DSPalette.themes[0].palette.bgSurface.dark && DS.Palette.bgCanvas.dark == 0x102030
+              && themeName == "forest" && accentSet.solid.dark == DSPalette.themes[0].graphite.solid.dark)
+        customColors = [:]; applyTheme()
+
         let appInst = App()
         accentName = "teal"; themeName = "forest"
         darkTheme = themes.first { $0.name == "Dracula" } ?? themes[0]
