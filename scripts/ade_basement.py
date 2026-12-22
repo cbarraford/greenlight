@@ -1049,6 +1049,7 @@ def _worktrees(target=None, *, display=False, with_pane_states=False):
     _attach_live_sessions(out, start, remaining, pm, recs, owned_panes, status_by_handle)
     for row in out:
         _attach_agy_said(row)
+        _attach_own_said(row)
     if with_pane_states:
         pstates = _pane_states_from(remaining, recs, run_before, osc_states, now_ms, status_by_handle)
         return out, paths, remaining, pstates
@@ -1075,6 +1076,19 @@ def _attach_agy_said(row):
         else:
             said = ade_common.agent_said("agy", path, since_ms=ag.get("createdAt"), exclude_sids=all_sids)
         if said:
+            ag["said"] = said[-4000:]
+
+
+def _attach_own_said(row):
+    """Two agents of one kind in a worktree: `said` came from the newest transcript there, so give each its own session's."""
+    ags = row.get("agents") or []
+    for ag in ags:
+        kind = ag.get("agentType")
+        if (kind not in ("claude", "codex") or ag.get("external") or ag.get("state") not in ("waiting", "done")
+                or sum(a.get("agentType") == kind for a in ags) < 2 or not (sid := ade_common.own_session(ag, ags))):
+            continue
+        ag.pop("said", None)
+        if said := ade_common.agent_said(kind, row["path"], since_ms=ag.get("createdAt"), session_id=sid):
             ag["said"] = said[-4000:]
 
 
@@ -1137,7 +1151,7 @@ def show(worktree_id):
     row = {**info, "path": target, "id": target, "worktreeId": target, "displayName": Path(target).name, "comment": g.get(target, ""),
            "isPinned": False, "linkedGitLabMR": None, "agents": ags,
            "lastOutputAt": max((int(p["at"] or 0) * 1000 for p in live_mine), default=None)}
-    if any(a.get("agentType") == "agy" and not a.get("external") for a in ags):
+    if len(ags) > 1 or any(a.get("agentType") == "agy" and not a.get("external") for a in ags):
         with contextlib.suppress(OSError, subscriptions.ConfigError):
             live = _live(live_mine, pm, recs) or {}
             for ag in ags:
@@ -1146,6 +1160,7 @@ def show(worktree_id):
                     ag["sessionId"] = rec["sid"]
                     ag["sessionCwd"] = rec["cwd"]
         _attach_agy_said(row)
+        _attach_own_said(row)
     return row
 
 

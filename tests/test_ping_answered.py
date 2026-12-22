@@ -1,9 +1,14 @@
 """ping_answered: an answered agent's "waiting on you" question closes on the next stream frame, an unanswered one never does."""
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
+import shutil
+import sqlite3
+import subprocess
+import time
 from types import SimpleNamespace
 from unittest import mock
 
@@ -42,6 +47,27 @@ def _write(home, ws, *entries, name="s.jsonl"):
     d.mkdir(parents=True, exist_ok=True)
     (d / name).write_text("".join(json.dumps(e) + "\n" for e in entries))
     return d / name
+
+
+def _session(kind, home, monkeypatch, sid, *entries, ws="/w/a"):
+    """One agent's session in ws, stored where its harness keeps it."""
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(home / "claude"))
+    monkeypatch.setenv("CODEX_HOME", str(home / "codex"))
+    monkeypatch.setenv("AGY_HOME", str(home / "agy"))
+    if kind == "claude":
+        return _write(home / "claude", ws, *entries, name=f"{sid}.jsonl")
+    if kind == "codex":
+        f = home / "codex" / "sessions" / time.strftime("%Y/%m/%d") / f"rollout-{sid}.jsonl"
+        entries = ({"type": "session_meta", "payload": {"id": sid, "cwd": ws}}, *entries)
+    else:
+        f = home / "agy" / "brain" / sid / ".system_generated" / "logs" / "transcript.jsonl"
+        (home / "agy").mkdir(exist_ok=True)
+        with contextlib.closing(sqlite3.connect(home / "agy" / "conversation_summaries.db")) as db, db:
+            db.execute("create table if not exists conversation_summaries (conversation_id text primary key, workspace_uris text)")
+            db.execute("insert or replace into conversation_summaries values (?, ?)", (sid, json.dumps([f"file://{ws}"])))
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text("".join(json.dumps(e) + "\n" for e in entries))
+    return f
 
 
 @pytest.fixture()
@@ -91,13 +117,12 @@ def rig(gl_home, tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(("turns", "line"), [(ade_common._claude_turns, _claude), (ade_common._codex_turns, _codex), (ade_common._agy_turns, _agy)])
-def test_your_prompt_after_the_reply_is_the_proof(turns, line, monkeypatch):
+def test_your_prompt_after_the_reply_is_the_proof(turns, line, tmp_path, monkeypatch):
     kind = {_claude: "claude", _codex: "codex", _agy: "agy"}[line]
 
     def answered(*entries):
-        def turn(*a, scan, **kw):
-            return scan[1](json.dumps(e) for e in entries)
-        monkeypatch.setattr(ade_common, f"{kind}_turn", turn)
+        _session(kind, tmp_path, monkeypatch, "one", *entries)
+        ade_common._TURNS.clear()
         return ade_common.agent_answered(kind, "/w/a", H)
 
     assert list(turns([json.dumps(line("user", "go")), json.dumps(line("assistant", ASK))])) == [None, ASK]
@@ -108,6 +133,86 @@ def test_your_prompt_after_the_reply_is_the_proof(turns, line, monkeypatch):
     assert not answered(line("assistant", ASK), line("user", "wait"), line("assistant", ASK))  # asked again, word for word
     assert not answered(line("assistant", "Something else."), line("user", "yes"))  # the ask isn't in what was read
     assert not ade_common.agent_answered(kind, "/w/a", "")
+
+
+@pytest.mark.parametrize(("kind", "line"), [("claude", _claude), ("codex", _codex), ("agy", _agy)])
+def test_another_sessions_answer_proves_nothing(kind, line, tmp_path, monkeypatch):
+    """Two agents here asked the same thing. The one you answered never speaks for the other, whichever wrote last."""
+    def answered(sid=None):
+        return ade_common.agent_answered(kind, "/w/a", H, session_id=sid)
+    asked, yes = line("assistant", ASK), line("user", "yes")
+    theirs = _session(kind, tmp_path, monkeypatch, "theirs", asked, yes)
+    mine = _session(kind, tmp_path, monkeypatch, "mine", asked)
+    for newest in (theirs, mine):
+        os.utime(newest, (time.time() + 60,) * 2)
+        assert answered("theirs") and not answered("mine") and not answered("gone"), newest
+        assert not answered(), newest  # it can't tell whose question this is: one of them is still open
+        os.utime(newest, None)
+    said = ade_common.agent_said(kind, "/w/a", session_id="mine"), ade_common.agent_said(kind, "/w/a", session_id="theirs")
+    assert said == (ASK, "")
+    _session(kind, tmp_path, monkeypatch, "mine", asked, yes)
+    assert answered("mine") and answered()
+    _session(kind, tmp_path, monkeypatch, "theirs", asked)
+    assert answered("mine") and not answered("theirs") and not answered()
+    _session(kind, tmp_path, monkeypatch, "theirs", line("assistant", "Something else."))
+    assert answered()  # a session that never asked this has no say
+
+
+def test_answering_a_sibling_with_the_same_question_leaves_this_one_open(rig):
+    asked, yes = _claude("assistant", ASK), _claude("user", "yes")
+    sibling = {"paneKey": "basement:%8", "handle": "%8", "session": "mc-b", "createdAt": 500, "agentType": "claude", "state": "working", "sessionId": "b"}
+    rig.ag["sessionId"] = "a"
+    rig.w["agents"].append(sibling)
+    _write(rig.claude, rig.ws, asked, name="a.jsonl")
+    b = _write(rig.claude, rig.ws, asked, yes, _claude("assistant", "Running it."), name="b.jsonl")
+    os.utime(b, (time.time() + 60,) * 2)
+    rig.ask()
+    for live in ({"said": ASK}, {"said": "Running it."}, {"state": "working"}):
+        rig.ag.update(live)
+        assert rig.sweep() and not rig.w.get("answered"), live
+    sibling["session"] = rig.ag["session"]  # split panes of one tmux session: the listing gave both the id of one
+    rig.ag["sessionId"] = "b"
+    assert rig.sweep()
+    sibling["session"], rig.ag["sessionId"] = "mc-b", "a"
+    assert not rig.reasons() and not rig.resolves()
+    _write(rig.claude, rig.ws, asked, name="b.jsonl")
+    _write(rig.claude, rig.ws, asked, yes, name="a.jsonl")
+    assert not rig.sweep() and rig.w["answered"] and len(rig.resolves()) == 1  # yours, while the sibling still asks
+
+
+@pytest.mark.skipif(not shutil.which("tmux"), reason="needs tmux")
+def test_real_tmux_siblings_keep_their_own_reply(rig, tmp_path, monkeypatch):
+    """The live listing of two Claude tabs in one workspace: each shows its own session's reply, so the row stays yours too."""
+    ab = ade_basement
+    monkeypatch.setattr(ab, "TMUX_SOCKET", f"gl-pa-{os.getpid()}")
+    monkeypatch.setattr(ab, "CLAUDE_SESSIONS", rig.claude / "sessions")
+    monkeypatch.setitem(ab.last_agent.CMDS, "claude", {"sleep"})
+    monkeypatch.setattr(ab, "state", lambda *a, **kw: "done")
+    monkeypatch.setattr(ab.external, "by_worktree_safe", lambda paths: {})
+    (rig.home / "imported.json").write_text("{}")
+    ws = tmp_path.resolve() / "two"
+    subprocess.run(["git", "init", "-q", str(ws)], check=True)
+    ab.REPOS.write_text(json.dumps([str(ws)]))
+    (rig.claude / "sessions").mkdir(parents=True)
+    asked = _claude("assistant", ASK)
+    try:
+        for s, sid in (("mc-a", "sid-a"), ("mc-b", "sid-b")):
+            ab.tmux("new-session", "-d", "-s", s, "-c", str(ws), "printf '\\033]2;✳ Claude Code\\007'; exec sleep 300")
+            (rig.claude / "sessions" / f"{s}.json").write_text(json.dumps(
+                {"sessionId": sid, "kind": "interactive", "tmux": f"{s}:@1.%1", "updatedAt": 1}))
+            os.utime(_write(rig.claude, ws, asked, name=f"{sid}.jsonl"), (time.time() + 5,) * 2)
+
+        def said(listing):
+            return {a["session"]: a.get("said") for w in listing for a in w["agents"]}
+        deadline = time.monotonic() + 10
+        while said(ab.worktrees()) != {"mc-a": ASK, "mc-b": ASK} and time.monotonic() < deadline:
+            time.sleep(0.2)
+        f = _write(rig.claude, ws, asked, _claude("user", "yes"), _claude("assistant", "Running it."), name="sid-b.jsonl")
+        os.utime(f, (time.time() + 60,) * 2)
+        want = {"mc-a": ASK, "mc-b": "Running it."}
+        assert said(ab.worktrees()) == want and said([ab.show(str(ws))]) == want
+    finally:
+        subprocess.run(["tmux", "-L", ab.TMUX_SOCKET, "kill-server"], capture_output=True)
 
 
 def test_a_note_claude_code_writes_itself_is_not_you(tmp_path, monkeypatch):

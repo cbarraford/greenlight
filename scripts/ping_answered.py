@@ -75,7 +75,8 @@ def proved(row: dict[str, Any], w: dict[str, Any]) -> bool:
     if asked and asked != "reply":
         return _prompt_gone(ag)
     if said_h and ade_common.said_hash(ag.get("said")) != said_h and ade_common.agent_answered(
-            kind, row["path"], said_h, since_ms=ag.get("createdAt"), login=_login(ag, kind), session_id=ag.get("sessionId")):
+            kind, row["path"], said_h, since_ms=ag.get("createdAt"), login=_login(ag, kind),
+            session_id=ade_common.own_session(ag, w["agents"])):
         return True
     # A prompt the scan could only call waiting. A pick from Claude's menus leaves no prompt in its transcript, and an agent
     # with no reply on record has none to read. Any other question is part of a reply, and only the transcript answers it.
