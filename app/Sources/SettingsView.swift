@@ -38,7 +38,7 @@ struct ThemeTile: View {
                             .overlay(alignment: .topLeading) { k(p.fgDefault).frame(width: 18, height: 2).padding(DS.Space.s4) }
                         VStack(alignment: .leading, spacing: DS.Space.s4) {
                             k(p.fgMuted).frame(width: 22, height: 2)
-                            Capsule().fill(k(p.accentSolid)).frame(width: 18, height: 6)
+                            Capsule().fill(accent).frame(width: 18, height: 6)  // the accent you picked (or your Advanced colour), as the theme will wear it
                         }
                     }.padding(DS.Space.s4).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading).background(k(p.bgCanvas))
                 }.frame(width: 80, height: 52).clipShape(RoundedRectangle(cornerRadius: DS.Radius.sm))
@@ -127,11 +127,6 @@ struct VisualPreview: NSViewRepresentable {
     }
 }
 
-/// The system sidebar material (§5: glass and materials only in native chrome).
-struct SidebarMaterial: NSViewRepresentable {
-    func makeNSView(context: Context) -> NSVisualEffectView { let v = NSVisualEffectView(); v.material = .sidebar; v.blendingMode = .behindWindow; v.state = .followsWindowActiveState; return v }
-    func updateNSView(_ v: NSVisualEffectView, context: Context) {}
-}
 
 struct SettingsWindowView: View {
     let c: Core
@@ -200,7 +195,7 @@ struct SettingsView: View {
     var body: some View {
         let _ = settings.look
         HStack(spacing: 0) {
-            sidebar.frame(width: 220).background(SidebarMaterial())
+            sidebar.frame(width: 220).background(Color(DS.Palette.bgChrome, dark: isDark))  // the theme's chrome (§2.6), not the system's grey material
             Rectangle().fill(line).frame(width: 1)
             Group {
                 if Self.wide.contains(settings.settingsTab) { widePane } else { formPane }

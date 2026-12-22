@@ -863,7 +863,7 @@ The board is Greenlight's signature view: one hex per workspace, sized by urgenc
 - **Orb:** see §8.4. Draggable within its area; hover raises its elevation; pressed is .97; the ride animation is §7.
 
 ### 10.20 Settings
-- The 220pt sidebar uses the system sidebar material. Group panes under “This Mac” and “Greenlight on [host]”. Use a shared icon and a `body` label. Selection uses `element.active`, `fg.default`, the heavier icon and a `strong` label.
+- The 220pt sidebar is `bg.chrome`, so it wears the theme (§2.6) like the Basement's sidebar. Group panes under “This Mac” and “Greenlight on [host]”. Use a shared icon and a `body` label. Selection uses `element.active`, `fg.default`, the heavier icon and a `strong` label.
 - The Settings title and search field (§10.4) stay above the scrolling pane list. ⌘F focuses search, Return opens the first result and Escape clears the query. Show a way to clear an empty result.
 - Keep a single `title-sm` pane title above the scrolling content. Centre grouped forms in a column up to 640pt wide. Each section has a `strong` header with an optional `caption` description under it, then rows of label (left, `body`) and control (right).
   - Use native controls tinted with the accent. For two or three short options use a segmented control. For longer lists use a pop-up. Align controls to the right. Move a control below its label if there is too little room for both.
