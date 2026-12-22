@@ -1824,14 +1824,17 @@ func runThemeChoiceRenderTests(check: (String, Bool) -> Void) {
     let keep = customColors
     defer { customColors = keep }
     let night = DSPalette.themes[1]
-    /// The 104pt tile's pixels as sRGB triples, without the name under it (that is set in the theme's font too).
-    func shot(_ t: DSTheme, dark: Bool) -> [[CGFloat]] {
+    /// A theme choice in a window of its own, off the screen's front.
+    func host(_ t: DSTheme, dark: Bool) -> (view: NSView, window: NSWindow) {
         let view = NSHostingView(rootView: SettingsChoice(title: t.name, selected: false, floor: "greenlight", dark: dark, theme: t) {})
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 200, height: 180), styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.contentView = view
         window.orderBack(nil)
-        defer { window.orderOut(nil) }
+        return (view, window)
+    }
+    /// The 104pt tile's pixels as sRGB triples, without the name under it (that is set in the theme's font too).
+    func pixels(_ view: NSView) -> [[CGFloat]] {
         view.layoutSubtreeIfNeeded()
         spin(until: { false }, secs: 0.3)
         guard let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return [] }
@@ -1841,6 +1844,11 @@ func runThemeChoiceRenderTests(check: (String, Bool) -> Void) {
             let c = rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB)
             return [c?.redComponent ?? 0, c?.greenComponent ?? 0, c?.blueComponent ?? 0]
         } }
+    }
+    func shot(_ t: DSTheme, dark: Bool) -> [[CGFloat]] {
+        let (view, window) = host(t, dark: dark)
+        defer { window.orderOut(nil) }
+        return pixels(view)
     }
     func differ(_ a: [[CGFloat]], _ b: [[CGFloat]]) -> Int {
         a.isEmpty || a.count != b.count ? -1 : zip(a, b).filter { p, q in zip(p, q).contains { abs($0 - $1) > 0.15 } }.count
@@ -1862,6 +1870,47 @@ func runThemeChoiceRenderTests(check: (String, Bool) -> Void) {
     let mono = DSTheme(id: night.id, name: night.name, palette: night.palette, contrast: night.contrast, graphite: night.graphite, mono: true)
     let again = differ(plain, shot(night, dark: true)), font = differ(plain, shot(mono, dark: true))
     check("theme choice render: a mono theme sets the title in its own font (\(font) px differ, \(again) between two alike)", again == 0 && font > 5)
+
+    // The border under the pointer and the keys: the hosting view's own enter and exit events, as AppKit sends them for its
+    // tracking area, and the control Tab lands on made first responder.
+    let (view, window) = host(night, dark: true)
+    window.ignoresMouseEvents = true  // the real pointer may be over it
+    defer { window.orderOut(nil) }
+    let rest = pixels(view), scale = Int(window.backingScaleFactor), rows = 104 * scale, width = max(1, rest.count / rows), corner = Int(DS.Radius.md * 1.5) * scale  // a continuous corner runs on past its radius
+    func pointer(_ type: NSEvent.EventType) {
+        let at = type == .mouseEntered ? NSPoint(x: view.bounds.midX, y: view.bounds.midY) : NSPoint(x: -5, y: -5)
+        guard let area = view.trackingAreas.first,
+              let e = NSEvent.enterExitEvent(with: type, location: at, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                                             windowNumber: window.windowNumber, context: nil, eventNumber: 0,
+                                             trackingNumber: Int(bitPattern: Unmanaged.passUnretained(area).toOpaque()), userData: nil) else { return }
+        if type == .mouseEntered { view.mouseEntered(with: e) } else { view.mouseExited(with: e) }
+    }
+    /// The tile's pixels that aren't as at rest, once `done` says so (a loaded Mac draws late); nil when it couldn't be drawn.
+    func lit(until done: (Set<Int>) -> Bool) -> Set<Int>? {
+        var out: Set<Int>?
+        for _ in 0..<15 {
+            let now = pixels(view)
+            // any difference at all: `line` and `edge` are neighbouring greys
+            out = rest.isEmpty || now.count != rest.count ? nil : Set(rest.indices.filter { i in zip(rest[i], now[i]).contains { abs($0 - $1) > 0.01 } })
+            if let out, done(out) { break }
+        }
+        return out
+    }
+    pointer(.mouseEntered)
+    let border = lit { !$0.isEmpty } ?? []
+    // the 1pt line itself: all of its straight runs, and nothing else but the rounded corners
+    let line = Set((0..<rest.count).filter { i in
+        let x = min(i % width, width - 1 - i % width), y = min(i / width, rows - 1 - i / width)
+        return (x < scale && y >= corner) || (y < scale && x >= corner)
+    })
+    let stray = border.subtracting(line).filter { i in min(i % width, width - 1 - i % width) >= corner || min(i / width, rows - 1 - i / width) >= corner }
+    pointer(.mouseExited)
+    let left = lit { $0.isEmpty }
+    check("theme choice render: the pointer lights the tile's border (\(border.count) px, \(stray.count) off it) and leaving puts it back (\(left?.count ?? -1) px)",
+          !line.isEmpty && line.isSubset(of: border) && stray.isEmpty && left?.isEmpty == true)
+    let key = view.subviews.first { String(describing: type(of: $0)) == "KeyViewProxy" }
+    let took = key.map { window.makeFirstResponder($0) } ?? false, focused = lit { line.isSubset(of: $0) } ?? []
+    check("theme choice render: the keys on a tile light the same border (\(focused.count) px)", took && !line.isEmpty && line.isSubset(of: focused))
 }
 
 /// A pointer click still works when an accessibility modifier replaces the Button with an inert element.
