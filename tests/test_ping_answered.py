@@ -70,8 +70,8 @@ def rig(gl_home, tmp_path, monkeypatch):
         greenlight.ping(text, str(ws), [str(ws)], kind)
         assert str(ws) in greenlight.pinged()
 
-    def save(ts=1, alone=None):
-        r.scan = {"ts": ts, "rows": json.loads(json.dumps([row])), "row_patches": [{"id": str(ws), "started_ns": alone}] if alone else []}
+    def save(ts=1, alone=None, scan_id="s1"):
+        r.scan = {"scan_id": scan_id, "ts": ts, "rows": json.loads(json.dumps([row])), "row_patches": [{"id": str(ws), "started_ns": alone}] if alone else []}
         (gl_home / "last.json").write_text(json.dumps(r.scan))
 
     def sweep():
@@ -336,6 +336,56 @@ def test_a_question_asked_between_the_check_and_the_close_stays_open(rig):
     assert str(rig.ws) in greenlight.pinged()
 
 
+def test_a_question_published_after_its_answer_closes_on_every_open_stream(rig):
+    """The tick asks seconds after its scan. Streams that saw the answer in between must still close it, with no new scan."""
+    memos = (ping_answered._ANSWERED, ping_answered._FINISHING, ping_answered._ON_SCREEN)
+    streams = [[{} for _ in memos] for _ in range(2)]
+
+    def frame(stream):
+        for memo, own in zip(memos, stream):
+            memo.clear()
+            memo.update(own)
+        still_open = rig.sweep()
+        for memo, own in zip(memos, stream):
+            own.clear()
+            own.update(memo)
+        return still_open
+
+    answer = [_claude("assistant", ASK), _claude("user", "no")]
+    rig.transcript(*answer)
+    rig.ag.update(state="done", said="Left it.")
+    for s in streams * 2:
+        assert not frame(s) and rig.w["answered"]  # both know the answer, and nothing has been asked yet
+    rig.transcript(*answer, _claude("assistant", ASK))  # the agent asks the same thing anew before the question goes out
+    rig.ask()
+    for s in streams:
+        assert frame(s) and not rig.w.get("answered")
+    rig.transcript(*answer, _claude("assistant", ASK), _claude("user", "still no"))
+    assert not frame(streams[0])
+    assert decisions.reopen_record(decisions.load()[-1]["id"])["ok"]
+    assert frame(streams[0]) and frame(streams[1])  # you put it back yourself
+    greenlight.resolve(str(rig.ws), "test")
+    for s in streams:
+        n = len(rig.resolves())
+        assert not frame(s)
+        rig.ask()
+        assert not frame(s) and len(rig.resolves()) == n + 1
+    rig.ask("ws-a: everything is green. Mark it ready?", "keep-draft")
+    assert frame(streams[0]) and frame(streams[1])  # another question under its id
+
+
+@pytest.mark.parametrize("newer", [{"alone": 7}, {"scan_id": "s2"}])
+def test_a_late_question_a_newer_scan_asked_in_the_same_words_stays_open(rig, newer):
+    rig.transcript(_claude("assistant", ASK), _claude("user", "yes"))
+    rig.ag.update(state="working", said="")
+    assert not rig.sweep()
+    stale = rig.scan
+    rig.save(1, **newer)  # a one-workspace scan, or a full one in the same second, read the same words after this frame did
+    rig.ask()
+    rig.scan = stale
+    assert rig.sweep() and not rig.resolves()
+
+
 def test_the_same_prompt_again_is_a_new_question(rig, monkeypatch):
     rig.row["agent"]["asking"] = {"agent": "claude", "kind": "permission", "text": "Do you want to proceed?", "cmd": "make"}
     rig.save()
@@ -368,6 +418,13 @@ def test_a_prompt_only_the_screen_showed_closes_once_it_was_seen_and_left(rig, m
     assert rig.sweep()
     rig.ag.update(state="working")
     assert rig.sweep() is not closes  # Codex asked in a reply: only its transcript can say it was answered
+
+
+def test_an_unreadable_scan_never_stops_the_frame(rig):
+    rig.ask()
+    rig.scan["row_patches"] = [None]
+    assert rig.sweep()
+    assert "AttributeError" in (rig.home / "diag" / "events.jsonl").read_text()
 
 
 def test_a_close_that_failed_is_tried_again(rig, monkeypatch):

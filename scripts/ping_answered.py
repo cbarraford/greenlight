@@ -96,16 +96,26 @@ def _open(key: str) -> dict[str, Any] | None:
     return None if rec and rec.get("user_reopened") else rec
 
 
-def _close(wid: str, ask: tuple[Any, ...], pings: dict[str, Any]) -> bool:
-    """Resolve the open question about that ask; another one asked under the workspace's id stays."""
+def _scans(data: dict[str, Any]) -> tuple[Any, dict[Any, Any]]:
+    """Which scan read each row: the full scan, and the start of each one-workspace scan since (it keeps the file's id)."""
+    return (data.get("scan_id"), data.get("ts")), {p.get("id"): p.get("started_ns") for p in data.get("row_patches") or []}
+
+
+def _waiting_ping(wid: str, pings: dict[str, Any]) -> dict[str, Any] | None:
+    """The open question about wid's waiting agent; None for any other one asked under the workspace's id."""
+    rec = _open(wid) if wid in pings else None
+    return rec if rec and rec.get("kind") == "agent-waiting" and WAITING in str(rec.get("raw") or rec.get("question")) else None
+
+
+def _close(wid: str, ask: tuple[Any, ...], rec: dict[str, Any], scan: Any) -> bool:
+    """Resolve rec when it is about that ask, as that scan read it."""
     import greenlight  # noqa: PLC0415
     import ws_state  # noqa: PLC0415
-    rec = _open(wid) if wid in pings else None
-    if not rec or rec.get("kind") != "agent-waiting" or WAITING not in str(rec.get("raw") or rec.get("question")):
-        return False
-    # A scan saves its rows before its tick asks about them. Read after the question, so a newer one always shows here.
-    rows = json.loads((greenlight.STATE / "last.json").read_text())["rows"]
-    if not any(r.get("id") == wid and _ask(r.get("agent") or {}) == ask for r in rows):
+    # A scan saves its rows before its tick asks about them. Read after the question, so a newer one always shows here, also
+    # one in the same words.
+    last = json.loads((greenlight.STATE / "last.json").read_text())
+    full, alone = _scans(last)
+    if (full, alone.get(wid)) != scan or not any(r.get("id") == wid and _ask(r.get("agent") or {}) == ask for r in last["rows"]):
         return False
     _resolve(wid, rec)
     for name in (ws_state.safe(wid), ws_state.safe(wid) + ".generated"):  # orchestrate.phase_me's marker: the same words
@@ -134,11 +144,14 @@ def _sweep_row(row: dict[str, Any], w: dict[str, Any], pings: dict[str, Any], sc
     done = _ANSWERED.get(wid)
     if done and (done[1:] != ask or _waits(w)):
         done = None  # another question, or the same words asked again
-    if not done or done[0] != scan:
+    # The tick can ask well after its scan, so also after your answer: a question that opens now is checked again, since the
+    # agent may have asked the same thing anew meanwhile.
+    rec = _waiting_ping(wid, pings)
+    if rec or not done or done[0] != scan:
         if not proved(row, w):
             _ANSWERED.pop(wid, None)
             return
-        closed = _close(wid, ask, pings)
+        closed = bool(rec and _close(wid, ask, rec, scan))
         _ANSWERED[wid] = (scan, *ask)  # only now: a close that failed is tried again on the next frame
         if closed or not done:
             if (_agent(w, (ask[0], ask[1])) or {}).get("state") == "working":
@@ -181,14 +194,13 @@ def sweep(frame: Any, live: dict[str, tuple[dict[str, Any], Any]]) -> None:
     """One stream frame's look at every workspace whose agent waits on you. Never fails the frame."""
     try:
         import greenlight  # noqa: PLC0415
-        pings, rows, ts = greenlight.pinged(), frame.scan.get("rows") or [], frame.scan.get("ts")
-        alone = {p.get("id"): p.get("started_ns") for p in frame.scan.get("row_patches") or []}  # a one-workspace scan keeps ts
+        pings, rows, (full, alone) = greenlight.pinged(), frame.scan.get("rows") or [], _scans(frame.scan)
     except Exception as e:  # noqa: BLE001 - no scan yet, or an unreadable one: snapshot() says so
         diag.event("ping_answered", op="load", **diag.failure(e))
         return
     for r in rows:
         if r.get("id") in live and r.get("path"):
-            _try(_sweep_row, r, live[r["id"]][0], pings, (ts, alone.get(r["id"])))
+            _try(_sweep_row, r, live[r["id"]][0], pings, (full, alone.get(r["id"])))
     by_id = {r.get("id"): r for r in rows}
     for key in pings:
         if key.startswith("@trust:"):
