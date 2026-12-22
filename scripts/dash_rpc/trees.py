@@ -479,6 +479,7 @@ def _sidebar_tree(
 ) -> dict[str, Any]:
     import greenlight  # noqa: PLC0415
     import harness  # noqa: PLC0415
+    from _gl import repo_config  # noqa: PLC0415
 
     launch_agent, model, effort = choice
     flags = harness.interactive_flags(launch_agent, w["path"], model, effort)
@@ -504,6 +505,8 @@ def _sidebar_tree(
     }
     if item["main"] and (c := resolve("repo_cfg", repo_cfg, source=source)(w["path"])):
         item["cfg"] = c
+    if item["main"] and os.path.lexists(Path(w["path"]) / repo_config.FILE):
+        item["cfg_file"] = repo_config.FILE  # where Save to repo writes; without it, the legacy .greenlight.json
     return item
 
 
@@ -934,6 +937,29 @@ def repo_cfg(path: str | None) -> dict[str, Any] | None:
     return repo_config.resolved(path) if path else None
 
 
+def _look_write_obj(sent: dict[str, Any], on_disk: Any, shown: Any) -> dict[str, Any]:
+    """Save to repo's look, a merge patch per half and color: a half `sent` lacks stays as the file has it, null drops a
+    color, and one equal to what the page was shown isn't written (it may be your private override's, not the repo's)."""
+    from _gl import repo_config  # noqa: PLC0415
+
+    out, was = repo_config.look_pair(on_disk), repo_config.look_pair(shown)
+    for mode in repo_config.MODES:
+        patch = sent.get(mode)
+        if not isinstance(patch, dict):
+            continue
+        colors = dict(out[mode]) if isinstance(out.get(mode), dict) else {}
+        before = was[mode] if isinstance(was.get(mode), dict) else {}
+        for k, v in patch.items():
+            if v is None:
+                colors.pop(k, None)
+            elif before.get(k) != v:
+                colors[k] = v
+        out.pop(mode, None)
+        if colors:
+            out[mode] = colors
+    return out
+
+
 def _cfg_write_obj(sent: dict[str, Any], on_disk: dict[str, Any], shown: dict[str, Any]) -> dict[str, Any]:
     """What Save to repo writes: merge only keys that changed from `shown` onto the raw `on_disk` object, preserving
     unrelated/unknown/gated keys and never leaking synthetic `appearance.yours` or untouched override keys."""
@@ -941,7 +967,9 @@ def _cfg_write_obj(sent: dict[str, Any], on_disk: dict[str, Any], shown: dict[st
     for k, v in sent.items():
         if k in shown and shown[k] == v:
             continue
-        if k == "appearance" and isinstance(v, dict):
+        if k == "look" and isinstance(v, dict) and any(m in v for m in ("dark", "light")):
+            v = _look_write_obj(v, on_disk.get(k), shown.get(k))
+        elif k == "appearance" and isinstance(v, dict):
             v = {ak: av for ak, av in v.items() if ak != "yours"}
         out[k] = v
     return out

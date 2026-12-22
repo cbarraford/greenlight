@@ -279,6 +279,22 @@ def merge(base: Any, over: Any) -> Any:
     return copy.deepcopy(over)
 
 
+def look_pair(look: Any) -> dict[str, Any]:
+    """A look as its pair of halves, {dark, light}: a flat one (older files) is the dark half, as terminal.html reads it."""
+    if not isinstance(look, dict) or not look:
+        return {}
+    return dict(look) if any(isinstance(look.get(m), dict) for m in MODES) else {"dark": dict(look)}
+
+
+def _layer(base: dict[str, Any], over: dict[str, Any]) -> dict[str, Any]:
+    """merge() for whole config files: a flat look and a paired one meet as pairs, or the flat one's colors would be lost."""
+    a, b = base.get("look"), over.get("look")
+    if a and b:
+        base, over = {**base, "look": look_pair(a)}, {**over, "look": look_pair(b)}
+    out: dict[str, Any] = merge(base, over)
+    return out
+
+
 # ---- reading files
 
 def _sig(st: os.stat_result) -> tuple[int, int, int, int]:
@@ -395,7 +411,7 @@ def read_repo(root: str | Path | None) -> dict[str, Any] | None:
         return None
     out: dict[str, Any] = {}
     for obj in objs:
-        out = merge(out, obj)
+        out = _layer(out, obj)
     return out
 
 
@@ -557,7 +573,7 @@ def read_override(project: str | None, main: str | Path | None = None) -> dict[s
     for f in files:
         obj, _ = read_file(f)
         if obj:
-            out = merge(out, obj)
+            out = _layer(out, obj)
     return out
 
 
@@ -784,7 +800,7 @@ def resolved(main: str | Path | None, project: str | None = None) -> dict[str, A
     own = override_for(main, project) if (main or project) else {}
     if repo is None and not own:
         return None
-    out = merge(repo or {}, own)
+    out = _layer(repo or {}, own)
     for k in GATED:
         out.pop(k, None)
     if "appearance" in out:

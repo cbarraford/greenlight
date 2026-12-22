@@ -135,6 +135,38 @@ def test_save_to_repo_never_writes_your_override_or_the_other_file(repo, monkeyp
     assert json.loads((repo / repo_config.FILE).read_text()) == {"name": "From config", "look": {"dark": {"strip": "#444"}}}
 
 
+def test_save_to_repo_writes_only_the_look_colors_you_changed(repo, monkeypatch):
+    monkeypatch.setattr(dash, "tree", lambda _p: (None, {"isMainWorktree": True}))
+    look = {"dark": {"strip": "#112233", "o": "#aa0000"}, "light": {"strip": "#fefefe"}, "note": "kept"}
+    write(repo, repo_config.FILE, {"name": "W", "look": look})
+    own({"look": {"dark": {"o": "#c0ffee"}, "light": {"strip": "#abcdef"}}})
+
+    def save(patch):
+        out = dash.tree_cfg(str(repo), json.dumps({"look": patch}))
+        assert out["ok"] and out["file"] == repo_config.FILE
+        return json.loads((repo / repo_config.FILE).read_text())["look"]
+
+    # a half the page didn't send stays as the file has it, and your private colors (either half) never get in
+    assert save({"dark": {"strip": "#141a26", "o": "#c0ffee"}}) == {**look, "dark": {"strip": "#141a26", "o": "#aa0000"}}
+    assert save({"light": {"strip": "#abcdef", "fg": "#222222"}})["light"] == {"strip": "#fefefe", "fg": "#222222"}
+    # null drops a color, and a half left without any goes
+    assert save({"dark": {"o": None}, "light": {"strip": None, "fg": None}}) == {"dark": {"strip": "#141a26"}, "note": "kept"}
+
+
+def test_flat_look_is_the_dark_half_when_layered_or_saved(repo, monkeypatch):
+    monkeypatch.setattr(dash, "tree", lambda _p: (None, {"isMainWorktree": True}))
+    write(repo, repo_config.LEGACY, {"look": {"strip": "#111111", "fg": "#eeeeee"}})
+    dash.tree_cfg(str(repo), json.dumps({"look": {"light": {"strip": "#fefefe"}}}))
+    assert json.loads((repo / repo_config.LEGACY).read_text())["look"] == {
+        "dark": {"strip": "#111111", "fg": "#eeeeee"}, "light": {"strip": "#fefefe"}}
+    # flat in the legacy file, a pair in the new one: Save writes only the change there, and the flat colors still show
+    write(repo, repo_config.LEGACY, {"look": {"strip": "#111111", "fg": "#eeeeee"}})
+    write(repo, repo_config.FILE, {"name": "W"})
+    out = dash.tree_cfg(str(repo), json.dumps({"look": {"dark": {"strip": "#111111", "fg": "#ffffff"}}}))
+    assert json.loads((repo / repo_config.FILE).read_text()) == {"name": "W", "look": {"dark": {"fg": "#ffffff"}}}
+    assert out["cfg"]["look"] == {"dark": {"strip": "#111111", "fg": "#ffffff"}}
+
+
 # ---- web / ios / macos: the repo is only a default now
 
 def test_web_ios_macos_sections_yours_beat_the_repo(repo, tmp_path, monkeypatch):

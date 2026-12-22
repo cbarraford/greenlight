@@ -1600,6 +1600,74 @@ test("a repo's .greenlight.json: its project, and a window of it wears its look,
   assert.deepEqual(page._errs, []); await page.close();
 });
 
+// Save to repo against the real dash.py and a real checkout: what the shared file holds after each click, not only what the page posts
+test("Save to repo, on disk: only the palette you changed is written, in Dark and in Light, never your private colors; tooltip and toast name the file", async page => {
+  const {execFileSync} = require("child_process");
+  const b = page.context().browser(), tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "term-cfg-"))), home = path.join(tmp, "home"), repo = path.join(tmp, "widgets");
+  const file = path.join(repo, ".greenlight/config.json"), env = {...process.env, GREENLIGHT_HOME: home, GREENLIGHT_ADE: "native", GREENLIGHT_USAGE: "off", GREENLIGHT_TMUX_SOCKET: "gl-cfg-" + process.pid};
+  const dash = (args, input = "") => JSON.parse(execFileSync("python3", [path.join(__dirname, "../scripts/dash.py"), ...args], {env, input, encoding: "utf8"}));
+  const LOOK = {dark: {strip: "#112233", o: "#aa5500"}, light: {strip: "#fefefe", g: "#118822"}}, disk = () => JSON.parse(fs.readFileSync(file, "utf8")).look;
+  const reset = () => fs.writeFileSync(file, JSON.stringify({name: "Widgets", look: LOOK}));
+  const open = async mode => {  // a window of the repo, wearing its colors, in this appearance
+    const p = await boot(b, null, "?only=" + encodeURIComponent('["pwidgets"]'), dash(["trees"]));
+    await p.emulateMedia({colorScheme: mode}); await p.waitForFunction(m => light === (m === "light"), mode);
+    await p.click("#adopt button:has-text('Yes')"); await p.click("#shead [aria-label='Customize look']"); return p;
+  };
+  const strip = p => p.evaluate(() => document.documentElement.style.getPropertyValue("--strip"));
+  const save = async p => {
+    const btn = p.locator("#dlg button:has-text('Save to widgets')"), tip = await btn.getAttribute("title"); await btn.click();
+    const m = (await posts(p, "tree")).pop(), res = dash(["tree", "cfg", m.path], m.text); assert.ok(res.ok, JSON.stringify(res));
+    await p.evaluate(o => term.tree(o), res);
+    assert.ok(tip.includes(file + ";"), `the tooltip names the file: ${tip}`); assert.match(await p.textContent("#toast"), /widgets\/\.greenlight\/config\.json/);
+    return tip;
+  };
+  try {
+    fs.mkdirSync(home); fs.mkdirSync(path.dirname(file), {recursive: true});
+    execFileSync("git", ["init", "-q", "-b", "main", repo]); execFileSync("git", ["-C", repo, "remote", "add", "origin", "https://github.com/acme/widgets.git"]);
+    execFileSync("git", ["-C", repo, "-c", "user.name=test", "-c", "user.email=test@localhost", "commit", "-q", "--allow-empty", "-m", "init"]);
+    fs.writeFileSync(path.join(home, "repos.json"), JSON.stringify([repo])); fs.writeFileSync(path.join(home, "imported.json"), "{}"); reset();
+    const PRE = await page.evaluate(() => PRESETS[0].colors);
+    for (const [mode, other, mine, theirs] of [["dark", "light", "#223344", "#abcdef"], ["light", "dark", "#eeddcc", "#0a0b0c"]]) {
+      // your private strip in the palette you aren't looking at
+      reset(); dash(["task", "repo-config-set", "widgets"], JSON.stringify({key: "look", value: {[other]: {strip: theirs}}}));
+      let p = await open(mode); assert.equal(await strip(p), LOOK[mode].strip);
+      await save(p); assert.deepEqual(disk(), LOOK, `${mode}: saved before any edit, the file's look is as it was`); await p.close();
+      // one color by hand
+      p = await open(mode); await p.fill("#dlg input[aria-label='sidebar and tab strip background']", mine); assert.equal(await strip(p), mine, "live, and worn");
+      await save(p); assert.deepEqual(disk(), {...LOOK, [mode]: {...LOOK[mode], strip: mine}}, `${mode}: a color by hand changes that color only`);
+      assert.equal(await strip(p), mine, "still worn, from the file now"); await p.close();
+      // a premade look
+      reset(); p = await open(mode); await p.locator("#dlg .dz button").first().click(); assert.equal(await strip(p), PRE.strip, `${mode}: a premade look is worn at once`);
+      const tip = await save(p); assert.ok(tip.includes(`window's ${mode} colors`), tip);
+      assert.deepEqual(disk(), {...LOOK, [mode]: {...LOOK[mode], ...PRE}}, `${mode}: a premade look leaves the ${other} palette and your private strip alone`); await p.close();
+      // Default: the palette you see goes back to the app's colors, the other one stays
+      reset(); p = await open(mode); await p.click("#dlg button:has-text('Default')"); await save(p);
+      assert.deepEqual(disk(), {[other]: LOOK[other]}, `${mode}: Default clears only what you're looking at`);
+      assert.deepEqual(p._errs, []); await p.close();
+    }
+  } finally { fs.rmSync(tmp, {recursive: true, force: true}) }
+});
+
+test("look in Light: a restyle, /design and Undo work on the light half; a dark edit made earlier is kept", async page => {
+  const strip = () => page.evaluate(() => document.documentElement.style.getPropertyValue("--strip")), last = async () => { const {lights, skin, skinLight} = await lastSave(page); return {lights, skin, skinLight} };
+  await page.click("#shead [aria-label='Customize look']"); await page.click("#dlg .dz button:has-text('Forest')");
+  const forest = await page.evaluate(() => PRESETS[2].colors);
+  await page.emulateMedia({colorScheme: "light"}); await page.waitForFunction(() => light);
+  await page.fill("#dlg #look-ask", "warmer"); await page.click("#dlg button:has-text('Restyle')");
+  assert.match((await posts(page, "look")).pop().text, /light is this window; dark is the same palette for a dark window/);
+  await page.evaluate(() => term.looked('{"strip": "#f5f3ee"}'));
+  assert.equal(await strip(), "#f5f3ee", "a single set is for the window you see");
+  assert.deepEqual(await last(), {lights: "own", skin: forest, skinLight: {strip: "#f5f3ee"}});
+  await page.click("#dlg button:has-text('Undo')"); assert.deepEqual(await last(), {lights: "own", skin: forest, skinLight: {}}, "Undo walks the light half back, and only it");
+  await page.evaluate(() => term.looked('[{"name": "Fog", "dark": {"strip": "#101214"}, "light": {"strip": "#e8ebee"}}]'));
+  assert.equal(await strip(), "#e8ebee", "a design previews its light half"); await page.click("#dlg button.pri");
+  assert.deepEqual(await last(), {lights: "own", skin: {...forest, strip: "#101214"}, skinLight: {strip: "#e8ebee"}});
+  // a saved layout brings the pair back, Undo's steps too
+  const st = await lastSave(page), again = await boot(page.context().browser(), st); await again.emulateMedia({colorScheme: "light"}); await again.waitForFunction(() => light);
+  await again.evaluate(() => { setLook("default"); undoLook() }); assert.deepEqual(await again.evaluate(() => skinLight), {strip: "#e8ebee"});
+  assert.deepEqual(page._errs, []); await again.close();
+});
+
 test("look: a prompt restyles the chrome (not the terminals), undo walks back, and it's saved", async page => {
   const strip = () => page.evaluate(() => document.documentElement.style.getPropertyValue("--strip"));
   const before = await strip(), theme = await page.evaluate(() => JSON.stringify([...panes.values()][0].t.options.theme));
