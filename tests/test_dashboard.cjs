@@ -7381,7 +7381,8 @@ const boardTo = (page, pucks) => page.evaluate(s => {
   const cell = {};
   for (const e of document.querySelectorAll("#main .cell")) {
     const mv = e.getAnimations().filter(a => !(a instanceof CSSTransition));
-    cell[e.dataset.name] = {trace: !!e.querySelector(".trace"), old: !!e.querySelector(".hxold"), oldFirst: !!e.firstElementChild?.matches(".hxold"), step: !!e.querySelector(".step"), n: kinds(e), fadeIn: fades(e.querySelector(":scope > .hx"), "in"), oldFades: [...e.querySelectorAll(".hxold")].some(f => fades(f, "out")),
+    cell[e.dataset.name] = {trace: !!e.querySelector(".trace"), old: !!e.querySelector(".hxold"), oldFirst: !!e.firstElementChild?.matches(".hxold"),
+      over: e.querySelector(":scope > .hxold > .hx")?.className.match(/st-(\w+)/)[1], floods: !!e.querySelector(":scope > .hx .body")?.getAnimations().some(a => a.effect.getKeyframes()[0].transform === "scale(0.3)"), step: !!e.querySelector(".step"), n: kinds(e), fadeIn: fades(e.querySelector(":scope > .hx"), "in"), oldFades: [...e.querySelectorAll(".hxold")].some(f => fades(f, "out")),
       move: mv.length ? mv[0].effect.getTiming().delay : null, at: [e._x, e._y], z: +getComputedStyle(e).zIndex || 0, opacity: +getComputedStyle(e).opacity};
   }
   const fans = [...document.querySelectorAll("#main .fan")].map(e => ({at: [e._x, e._y], n: e.getAnimations().filter(a => !(a instanceof CSSTransition)).length}));
@@ -9303,14 +9304,14 @@ test("CI hex: board motion floods it in when the agent stops and out when one st
   await boardTo(page, [on, b]); await settled(page);
   assert.equal(await page.locator(".cell[data-name='m-a'] > .hx.st-working > .step").count(), 1);
   const teal = (await boardTo(page, [ci, b])).cell["m-a"];
-  assert.ok(teal.oldFirst && teal.step, "blue to teal floods, and the step's light goes out with the old face");
-  assert.equal(await page.locator(".cell[data-name='m-a'] > .hxold .hx.st-working").count(), 1, "over the agent's blue");
+  assert.ok(teal.oldFirst && teal.floods && teal.step, "blue to teal floods, and the step's light goes out with the old face");
+  assert.equal(teal.over, "working", "over the agent's blue");
   assert.deepEqual(await settled(page), CLEAN);
   assert.equal((await hexClasses(page))["m-a"], "ci");
   assert.equal(await page.locator(".cell[data-name='m-a'] .step").count(), 0, "no agent: nothing breathes on a teal hex");
   const blue = (await boardTo(page, [on, b])).cell["m-a"];
-  assert.ok(blue.oldFirst && blue.step, "teal to blue floods too");
-  assert.equal(await page.locator(".cell[data-name='m-a'] > .hxold .hx.st-ci").count(), 1, "over the teal");
+  assert.ok(blue.oldFirst && blue.floods && blue.step, "teal to blue floods too");
+  assert.equal(blue.over, "ci", "over the teal");
   assert.deepEqual(await settled(page), CLEAN);
 });
 
