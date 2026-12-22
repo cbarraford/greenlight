@@ -33,20 +33,28 @@ func checkModelPicker(_ raw: [(String, String)], check: (String, Bool) -> Void) 
                                          saved = updatingFallbacksAfterPrimaryChange(oldPrimary: was, oldEffort: effort, newPrimary: old, saved: saved) }),
                                      effort: Binding(get: { effort }, set: { effort = $0; writes += 1 }),
                                      fallbacks: Binding(get: { saved }, set: { saved = $0; writes += 1 }))
-    func edit(_ change: (inout ModelChain) -> Void) { var c = request.chain(in: raw); change(&c); request.save(c) }
-    ModelPickerState.shared.open(request); ModelPickerState.shared.close()
+    let ui = ModelPickerState.shared
+    func edit(_ change: (inout ModelChain) -> Void) { ui.open(request); ui.edit(change); ui.close() }
     edit { _ in }
-    check("picker: opening and closing, or an edit that changes nothing, writes nothing, and automatic stays automatic", writes == 0 && saved == nil && request.chain(in: raw).automatic)
+    check("picker: opening and closing, or an edit that changes nothing, writes nothing, and automatic stays automatic", writes == 0 && saved == nil && request.chain().automatic)
     edit { $0.use(ModelChain.entry("claude-sonnet-5-5", "high")) }
     check("picker: another model leaves the failovers automatic", model == "claude-sonnet-5-5" && saved == nil)
+    ui.open(request); ui.edit { $0.use(ModelChain.entry("claude-haiku-5-5", "high")) }
+    let shown = ui.chain
+    model = "claude-opus-5-5"; ui.follow("another setting", request.chain())
+    let kept = ui.chain == shown
+    ui.follow("t", request.chain())
+    check("picker: the window shows what an edit saved, and a change from elsewhere to its own setting only",
+          shown?.entries.map(\.model) == ["claude-haiku-5-5"] && kept && ui.chain?.entries[0].model == "claude-opus-5-5")
+    ui.close()
     edit { $0.use(ModelChain.entry("claude-opus-5-5", "high")); $0.add(ModelChain.entry("claude-sonnet-5-5", "medium")); $0.add(ModelChain.entry("claude-haiku-5-5", "low")) }
-    let args = fallbackCLIArgs(request.failovers(in: raw), explicit: true)
+    let args = fallbackCLIArgs(request.chain().failovers ?? [], explicit: true)
     check("picker: several failovers from one provider are kept, in order",
           saved?.map(\.model) == ["claude-sonnet-5-5", "claude-haiku-5-5"] && args == " --fallback 'claude-sonnet-5-5@medium' --fallback 'claude-haiku-5-5@low'")
     edit { $0.use(ModelChain.entry("claude-haiku-5-5", "low")) }
     check("picker: using a failover moves it to the front", model == "claude-haiku-5-5" && effort == "low" && saved?.map(\.model) == ["claude-opus-5-5", "claude-sonnet-5-5"])
     var favorite = ModelChain(model: "claude-opus-5-5", effort: "medium", failovers: [ModelChain.entry("claude-haiku-5-5", "low")])
-    favorite.use(ModelChain.entry("claude-opus-5-5", "high"), exact: true)
+    favorite.use(ModelChain.entry("claude-opus-5-5", "high"))
     check("picker: a favorite brings its own effort, also for a model already in the chain", favorite.entries.map(\.effort) == ["high", "low"])
     check("picker: a model is missing only once the list has loaded",
           !ModelDiscovery.loaded.lists("opencode:gone/x", in: raw) && ModelDiscovery.failed.lists("opencode:gone/x", in: raw) && ModelDiscovery.loaded.lists("claude-opus-5-5", in: raw))
@@ -68,7 +76,7 @@ func checkModelPicker(_ raw: [(String, String)], check: (String, Bool) -> Void) 
     // What a row takes, and a chain from before the picker: one model on two routes
     let two = ModelChain(model: "claude-opus-5-5", effort: "high", failovers: [ModelChain.entry("agy:claude-opus-5-5-high", "high")])
     var swapped = two
-    swapped.use(ModelChain.entry("agy:claude-opus-5-5-high", "high"), exact: true)
+    swapped.use(ModelChain.entry("agy:claude-opus-5-5-high", "high"))
     check("picker: a favorite moves up the entry on its own route, and keeps the one on the other",
           swapped.entries.map(\.model) == ["agy:claude-opus-5-5-high", "claude-opus-5-5"])
     let both = ModelChain(model: "gpt-6.2-sol", effort: "high", failovers: [ModelChain.entry("claude-opus-5-5", "high"), ModelChain.entry("agy:claude-opus-5-5-high", "high")])
@@ -77,17 +85,34 @@ func checkModelPicker(_ raw: [(String, String)], check: (String, Bool) -> Void) 
           && both.index(for: ModelChain.entry("opencode:opencode/claude-opus-5-5", "low")) == 1 && both.index(for: ModelChain.entry("claude-haiku-5-5", "low")) == nil)
     let agy = ModelChain(model: "gpt-6.2-sol", effort: "max", failovers: [ModelChain.entry("agy:claude-opus-5-5-low", "low")])
     let older = rows.first { $0.name == "Claude Opus 4.8" }, star = ModelFavorite(model: "claude-opus-5-5", effort: "medium")
+    let all = { (_: String) in true }
     check("picker: a row takes the chain's own route and effort, a favorite its own, any other the best route at the setting's effort",
-          opus.map { agy.pick($0, nil, effort: "max") } == ModelChain.entry("agy:claude-opus-5-5-low", "low")
-          && opus.map { agy.pick($0, star, effort: "max") } == ModelChain.entry("claude-opus-5-5", "medium")
-          && older.map { agy.pick($0, nil, effort: "max") } == ModelChain.entry("claude-opus-4-8", "max"))
+          opus.map { agy.pick($0, nil, offered: all) } == ModelChain.entry("agy:claude-opus-5-5-low", "low")
+          && opus.map { agy.pick($0, star, offered: all) } == ModelChain.entry("claude-opus-5-5", "medium")
+          && older.map { agy.pick($0, nil, offered: all) } == ModelChain.entry("claude-opus-4-8", "max"))
     let foreign = buildModelRows(from: [("x", "opencode:opencode/claude-opus-5-5")], using: ["claude-opus-5-5"]).first { $0.name == "Claude Opus 5.5" }
     check("picker: a route no tool offers comes after one on offer, whoever makes it", foreign?.routes.map(\.harness) == ["opencode", "claude"])
+    // Sonnet is saved on a route that's gone; Claude Code still has it
+    let lost = "opencode:gone/claude-sonnet-5-5", on: (String) -> Bool = { ModelDiscovery.loaded.lists($0, in: raw + [("Sonnet 5.5", "claude-sonnet-5-5")]) }
+    let sonnet = buildModelRows(from: raw + [("Sonnet 5.5", "claude-sonnet-5-5")], using: [lost]).first { $0.name == "Claude Sonnet 5.5" }
+    var heal = ModelChain(model: "claude-opus-5-5", effort: "medium", failovers: [ModelChain.entry(lost, "")])
+    let taken = sonnet.map { heal.pick($0, nil, offered: on) }
+    if let taken { heal.use(taken) }
+    let inUse = ModelChain(model: lost, effort: "low", failovers: [])
+    check("picker: a row takes a route on offer in place of a saved one that's gone, as a failover or as the model",
+          taken == ModelChain.entry("claude-sonnet-5-5", "medium") && heal.entries.map(\.model) == ["claude-sonnet-5-5", "claude-opus-5-5"]
+          && sonnet.map { inUse.pick($0, nil, offered: on) } == ModelChain.entry("claude-sonnet-5-5", "low")
+          && sonnet.map { inUse.pick($0, nil) { _ in false } } == inUse.entries[0])
+    let again = ModelChain(model: "claude-opus-5-5", effort: "medium", failovers: [ModelChain.entry(lost, ""), ModelChain.entry("claude-sonnet-5-5", "low")])
+    check("picker: with a model saved on two routes, a row takes the one on offer", sonnet.map { again.pick($0, nil, offered: on) } == ModelChain.entry("claude-sonnet-5-5", "low"))
+    check("picker: the note on a model that can't run says which tool dropped it, and which has it",
+          modelGoneNote(lost, instead: nil) == "No tool offers this model now." && modelGoneNote(lost, instead: "claude-sonnet-5-5") == "OpenCode via Gone doesn't offer this model now. Claude Code does."
+          && modelGoneNote("agy:claude-opus-5-5-high", instead: "agy:claude-opus-5-5-low") == "Antigravity doesn't offer this effort now.")
     // Antigravity lists low now; a favorite still has high
     let low = [("Claude Opus 5.5 (Low) · agy", "agy:claude-opus-5-5-low")], high = "agy:claude-opus-5-5-high"
     let half = buildModelRows(from: low, using: [high]).first { $0.name == "Claude Opus 5.5" }, listed = ModelDiscovery.loaded
     check("picker: an effort no tool offers now isn't chosen again, but its favorite keeps it and it can be changed",
-          half.map { ModelChain(model: "codex", effort: "", failovers: nil).pick($0, nil, effort: "high").model } == "agy:claude-opus-5-5-low"
+          half.map { ModelChain(model: "codex", effort: "high", failovers: nil).pick($0, nil) { listed.lists($0, in: low) }.model } == "agy:claude-opus-5-5-low"
           && half?.route(for: high)?.hasOtherEffort(than: "high") == true && half?.route(for: high)?.hasOtherEffort(than: "low") == false
           && buildModelRows(from: [], using: [high]).first?.routes.first?.supportedEfforts == ["high"])
     check("picker: a model is offered at the effort its id names; an id that names none, at any",

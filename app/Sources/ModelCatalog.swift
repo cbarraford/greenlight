@@ -814,6 +814,13 @@ func modelRowDetail(_ pick: ModelFallback, favorite: Bool, offered: Bool) -> Str
     return effort + (offered ? modelRouteName(pick.model) : effort.isEmpty ? "Not offered now" : "not offered now")
 }
 
+/// Why a chain's `model` can't run now. `instead`: the id that can, on its own route at another effort or on another route.
+func modelGoneNote(_ model: String, instead: String?) -> String {
+    guard let instead else { return "No tool offers this model now." }
+    let route = modelRouteName(model)
+    return modelRouteKey(instead) == modelRouteKey(model) ? "\(route) doesn't offer this effort now." : "\(route) doesn't offer this model now. \(modelRouteName(instead)) does."
+}
+
 /// Who makes `model`, whichever harness runs it.
 func modelMaker(_ model: String) -> ModelManufacturer {
     let key = modelKey(model)
@@ -884,8 +891,10 @@ func buildModelRows(from raw: [(String, String)], using: [String], where keep: (
 struct ModelChain: Equatable, Sendable {
     private(set) var entries: [ModelFallback]
     private(set) var automatic: Bool
+    let effort: String  // the setting's own, also when its model takes none: what a model new to the chain starts with
 
     init(model: String, effort: String, failovers: [ModelFallback]?) {
+        self.effort = effort
         entries = [Self.entry(model, effort)] + (failovers ?? []).map { Self.entry($0.model, $0.effort) }
         automatic = failovers == nil
     }
@@ -901,20 +910,22 @@ struct ModelChain: Equatable, Sendable {
     /// The entry `pick` stands for: on its own route first (a chain saved before the picker can have the model on two routes).
     func index(for pick: ModelFallback) -> Int? { entries.firstIndex { $0.id == pick.id } ?? index(of: modelKey(pick.model)) }
 
-    /// What a picker row takes: the favorite as starred, else the model as the chain has it, else its best route at `effort`.
-    func pick(_ row: ModelRow, _ favorite: ModelFavorite?, effort: String) -> ModelFallback {
+    /// What a picker row takes: the favorite as starred, else the model as the chain has it, else its best route. A route in the
+    /// chain that isn't `offered` now gives way to one that is.
+    func pick(_ row: ModelRow, _ favorite: ModelFavorite?, offered: (String) -> Bool) -> ModelFallback {
         if let favorite { return Self.entry(favorite.model, favorite.effort) }
-        if let i = index(of: row.id) { return entries[i] }
-        let to = row.routes[0].resolve(desiredEffort: effort)
-        return Self.entry(to.modelId, to.effort)
+        let saved = entries.filter { modelKey($0.model) == row.id }
+        if let live = saved.first(where: { offered($0.model) }) { return live }
+        let own = saved.first?.effort ?? "", to = row.routes[0].resolve(desiredEffort: own.isEmpty ? effort : own)
+        let best = Self.entry(to.modelId, to.effort)
+        return offered(best.model) ? best : saved.first ?? best
     }
 
-    /// Makes `pick` the model: moved up if it's a failover already, else in place of the current one.
-    /// `exact` (a favorite): with `pick`'s own effort and route, not the ones it has in the chain.
-    mutating func use(_ pick: ModelFallback, exact: Bool = false) {
+    /// Makes `pick` the model, at its own effort and route: moved up if the chain has the model already, else in place of the current one.
+    mutating func use(_ pick: ModelFallback) {
         guard let i = index(for: pick) else { entries[0] = pick; return }
-        let old = entries.remove(at: i)
-        entries.insert(exact ? pick : old, at: 0)
+        entries.remove(at: i)
+        entries.insert(pick, at: 0)
     }
     /// A failover after the others; the chain is then the user's own.
     mutating func add(_ pick: ModelFallback) {

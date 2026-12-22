@@ -1123,6 +1123,20 @@ def verify_settings_fit(ui1: uitest.UITestSession, shot_dir: Path) -> None:
     print(f"ok  Settings fits at its {SETTINGS_MIN_W}pt minimum: every pane, Repositories sub-views, and long failovers, light and dark")
 
 
+def picker_draws(ui1: uitest.UITestSession, *chain: str) -> dict:
+    """The window shows `chain` in order, and each of its models' rows a check or a number in place of the plus: what's drawn, not what's saved."""
+    keys = [re.sub(r"(?<=-)(\d)-(\d)$", r"\1.\2", m.split("/")[-1]) for m in chain]
+    want = {f"entry:{i}:{m}" for i, m in enumerate(chain, 1)} | {f"{'used' if i == 0 else 'drop'}:{k}" for i, k in enumerate(keys)}
+    deadline = time.time() + 5
+    while True:
+        r = ui1.action("modelPicker")
+        drawn = {t for t in r["drawn"] if t.startswith(("entry:", "used:", "drop:"))}
+        if drawn == want and not any(f"add:{k}" in r["drawn"] for k in keys):
+            return r
+        assert time.time() < deadline, ("the picker draws another chain than", sorted(want), sorted(drawn), r["chain"])
+        time.sleep(0.2)
+
+
 def verify_picker_clicks(ui1: uitest.UITestSession) -> None:
     """Real clicks, through the settings' own bindings: the row's button opens the window, a plus adds, a row and a favorite are used."""
     def clicked(what: str, window: str = "modelPicker") -> dict:
@@ -1155,14 +1169,57 @@ def verify_picker_clicks(ui1: uitest.UITestSession) -> None:
     assert ui1.action("models", fallbacks=[])["ok"]
     r = clicked("model:Chat model", "settings")
     assert r["open"] and r["visible"] and r["title"] == "Chat model" and len(r["chain"]) == 1, r
-    for key in ("sonnet", "haiku"):
-        r = clicked(f"add:claude-{key}-5.5")
+    # Each click shows at once, in the same open window
+    opus, sonnet, haiku = "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"
+    picker_draws(ui1, opus)
+    clicked("add:claude-sonnet-5.5")
+    picker_draws(ui1, opus, sonnet)
+    r = clicked("add:claude-haiku-5.5")
+    picker_draws(ui1, opus, sonnet, haiku)
     assert [m for m, _ in r["chain"]] == ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"], r
     r = clicked("use:claude-haiku-5.5")
     assert [m for m, _ in r["chain"]] == ["claude-haiku-5-5", "claude-opus-5-5", "claude-sonnet-5-5"], r
+    picker_draws(ui1, haiku, opus, sonnet)
     r = clicked("favorite:claude-opus-5.5")
     assert r["chain"][0] == ["claude-opus-5-5", "high"] and len(r["chain"]) == 3 and not r["automatic"], r
-    print("ok  Model picker by hand: the Settings button opens it; star, plus, row and favorite clicks save, two failovers from one provider")
+    assert ui1.action("modelPicker", favorites=[])["ok"]  # a favorite of a model in the chain draws its own check or number
+    picker_draws(ui1, opus, haiku, sonnet)
+    clicked("drop:claude-haiku-5.5")
+    picker_draws(ui1, opus, sonnet)
+    assert ui1.action("models", fallbacks=[["claude", haiku, "low"]])["ok"]  # changed elsewhere while the picker is open
+    picker_draws(ui1, opus, haiku)
+
+    # A failover on a route no tool offers now: its model's row takes the route on offer
+    gone = "opencode:gone/claude-sonnet-5-5"
+    assert ui1.action("models", fallbacks=[["opencode", gone, "low"]])["ok"]
+    r = picker_draws(ui1, opus, gone)
+    assert r["missing"] == [gone], r
+    r = clicked("use:claude-sonnet-5.5")
+    assert [m for m, _ in r["chain"]] == [sonnet, opus] and not r["missing"], r
+    picker_draws(ui1, sonnet, opus)
+    clicked("use:claude-opus-5.5")
+    assert ui1.action("models", fallbacks=[])["ok"]
+    # Escape: with nothing focused it closes; in the search field it clears the search first
+    def escape() -> dict:
+        assert ui1.action("press", steps=["key:escape@modelPicker"])["ok"]
+        time.sleep(0.5)
+        return ui1.action("modelPicker")
+
+    assert not escape()["visible"]
+    assert clicked("model:Chat model", "settings")["visible"]
+    assert ui1.action("close", window="modelPicker")["ok"] and not ui1.action("modelPicker")["visible"]  # its title bar's close button
+    assert clicked("model:Chat model", "settings")["visible"]
+    assert ui1.action("press", steps=["find@modelPicker"])["ok"]
+    time.sleep(0.3)
+    assert ui1.action("press", steps=["key:z@modelPicker"])["ok"]
+    time.sleep(0.5)
+    r = ui1.action("modelPicker")
+    assert r["query"] == "z", r
+    r = escape()
+    assert r["visible"] and r["query"] == "", r
+    r = escape()
+    assert not r["visible"] and not r["open"], r
+    print("ok  Model picker by hand: the Settings button opens it; star, plus, row and favorite clicks save and show at once, two failovers from one provider; Escape clears, then closes")
 
 
 def verify_prompt_picker(ui1: uitest.UITestSession) -> None:
@@ -1182,6 +1239,16 @@ def verify_prompt_picker(ui1: uitest.UITestSession) -> None:
             time.sleep(0.3)
             y = (y + 150) % 900
         assert r["title"] == "Review model" and r["chain"] == [["claude-opus-5-5", "high"]], r
+        assert ui1.action("press", steps=["click:id:use:claude-haiku-5.5@modelPicker"])["ok"]
+        picker_draws(ui1, "claude-haiku-5-5")
+        widgets = ui1.home / "prompts" / "widgets" / "agents.json"
+        assert json.loads(widgets.read_text())["review"]["model"] == "claude-opus-5-5"  # part of the form until it's saved
+        assert ui1.action("press", steps=["click:id:Save prompt@settings"])["ok"]
+        deadline = time.time() + 20
+        while (saved := json.loads(widgets.read_text())["review"]) != {"model": "claude-haiku-5-5", "effort": "high"} and time.time() < deadline:
+            time.sleep(0.2)
+        assert saved == {"model": "claude-haiku-5-5", "effort": "high"}, saved
+        picker_draws(ui1, "claude-haiku-5-5")
         assert ui1.action("openSettings", path="gadgets/review")["ok"]
         deadline = time.time() + 10
         while (r := ui1.action("modelPicker"))["open"] and time.time() < deadline:
@@ -1190,7 +1257,7 @@ def verify_prompt_picker(ui1: uitest.UITestSession) -> None:
     finally:
         for f in files:
             f.unlink(missing_ok=True)
-    print("ok  Model picker: a repository prompt's closes when Settings goes to another repository")
+    print("ok  Model picker: a repository prompt's saves with Save prompt, and closes when Settings goes to another repository")
 
 
 def verify_model_picker(ui1: uitest.UITestSession, shot_dir: Path) -> None:

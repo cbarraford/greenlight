@@ -675,7 +675,7 @@ final class UITestServer {
                 }
                 done(["ok": true, "loading": c.modelDiscovery == .loading, "loaded": c.modelDiscovery == .loaded, "models": c.availableModels.count])
             case "modelPicker":  // --path chat|pages|fullsend: opens it on that setting; --to all|favorites|<maker>, --text <query>, --favorites [[model, effort]],
-                // --more true: all of each maker's models; --reset true: closes it. Always: what it shows
+                // --more true: all of each maker's models; --reset true: closes it. Always: what the setting holds, and `drawn`: the tags in the window
                 let c = app.greenlight, ui = ModelPickerState.shared
                 func on<T>(_ key: ReferenceWritableKeyPath<Core, T>) -> Binding<T> { Binding(get: { c[keyPath: key] }, set: { c[keyPath: key] = $0 }) }
                 switch req["path"] as? String {
@@ -689,11 +689,16 @@ final class UITestServer {
                 if let q = req["text"] as? String { ui.query = q }
                 if let more = req["more"] as? Bool { ui.expanded = more ? Set(ModelManufacturer.allCases) : [] }
                 if req["reset"] as? Bool == true { ui.close() }
-                let chain = ui.request?.chain(in: c.availableModels)
+                let chain = ui.request?.chain()  // what's saved; `drawn` is what the window shows
+                var drawn = [String]()
+                _ = UITestServer.firstView(in: app.modelPickerWindow) { v in
+                    if v is UITestTag.TagView, let id = v.identifier?.rawValue { drawn.append(id) }
+                    return false
+                }
                 done(["ok": true, "open": ui.request != nil, "visible": app.modelPickerWindow.isVisible, "title": app.modelPickerWindow.title,
                       "chain": (chain?.entries ?? []).map { [$0.model, $0.effort] }, "automatic": chain?.automatic ?? false,
                       "missing": (chain?.entries ?? []).map(\.model).filter { !c.modelDiscovery.lists($0, in: c.availableModels) },
-                      "favorites": c.settings.modelFavorites.map { [$0.model, $0.effort] }])
+                      "favorites": c.settings.modelFavorites.map { [$0.model, $0.effort] }, "drawn": drawn, "query": ui.query])
             case "closeSettings":
                 app.greenlight.settingsOpen = false
                 app.settingsWindow.orderOut(nil)
@@ -1005,9 +1010,9 @@ final class UITestServer {
                 app.flushTermStates()
                 app.allCenters.forEach { $0.core.flushPersistence() }
                 done(["ok": true])
-            case "close":  // --window l1:<id>, view:<name>, dashboard or terminal (the main ones hide): its close button
+            case "close":  // --window l1:<id>, view:<name>, modelPicker, dashboard or terminal (the main ones hide): its close button
                 let t = req["window"] as? String ?? ""
-                guard t.contains(":") || t == "dashboard" || t == "terminal", let w = window(for: t, app: app) else { return done(["ok": false, "error": "no window"]) }
+                guard t.contains(":") || ["dashboard", "terminal", "modelPicker"].contains(t), let w = window(for: t, app: app) else { return done(["ok": false, "error": "no window"]) }
                 w.performClose(nil)
                 done(["ok": true, "l1": UITestServer.l1State(app)])
             case "activate":  // --window W: the app active with W key, as a click on W leaves it on a desktop (--uitest never is otherwise)

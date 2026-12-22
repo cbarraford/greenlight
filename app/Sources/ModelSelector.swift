@@ -29,7 +29,7 @@ struct ModelSelector: View {
 
     var body: some View {
         let _ = settings.look
-        let chain = request.chain(in: telemetry.availableModels)
+        let chain = request.chain()
         ViewThatFits(in: .horizontal) {
             HStack(alignment: .top, spacing: DS.Space.s16) {
                 label.frame(minWidth: 160, maxWidth: .infinity, alignment: .leading)
@@ -42,6 +42,7 @@ struct ModelSelector: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .onAppear(perform: onLoadModels)
         .onChange(of: request.title) { old, _ in ModelPickerState.shared.close(old) }  // the row edits another prompt now
+        .onChange(of: chain) { _, new in ModelPickerState.shared.follow(request.title, new) }
         .onDisappear { ModelPickerState.shared.close(request.title) }
     }
 
@@ -87,7 +88,7 @@ struct ModelSelector: View {
         if request.fallbacks == nil { return "One model, no failovers" }
         guard let failovers = chain.failovers else { return "Automatic failovers" }
         return failovers.isEmpty ? "No failovers" : "Then " + failovers.map { f in
-            cleanModelName(f.model) + (telemetry.modelDiscovery.lists(f.model, in: telemetry.availableModels) ? "" : " (no tool offers it now)")
+            cleanModelName(f.model) + (telemetry.modelDiscovery.lists(f.model, in: telemetry.availableModels) ? "" : " (not offered now)")
         }.joined(separator: ", ")
     }
 }

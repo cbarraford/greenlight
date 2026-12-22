@@ -11,15 +11,17 @@ struct ModelPickerRequest {
 
     func allows(_ model: String) -> Bool { allowedHarnesses?.contains(harnessOf(model)) ?? true }
 
-    /// The failovers in use: the saved ones, or the ones greenlight picks.
-    func failovers(in raw: [(String, String)]) -> [ModelFallback] {
-        guard let fallbacks else { return [] }
-        return resolvedModelFallbacks(saved: fallbacks.wrappedValue, primaryModel: model.wrappedValue, rawOptions: raw, tier: tier, allowedHarnesses: allowedHarnesses)
+    /// What the setting holds now. Not for the picker's body: while a view updates, a `Binding` gives the value it was made with.
+    func chain() -> ModelChain {
+        let used = model.wrappedValue, saved: [ModelFallback]? = fallbacks == nil ? [] : fallbacks?.wrappedValue
+        return ModelChain(model: used, effort: effort.wrappedValue, failovers: saved.map {
+            resolvedModelFallbacks(saved: $0, primaryModel: used, rawOptions: [], tier: tier, allowedHarnesses: allowedHarnesses)
+        })
     }
 
-    func chain(in raw: [(String, String)]) -> ModelChain {
-        let automatic = fallbacks != nil && fallbacks?.wrappedValue == nil
-        return ModelChain(model: model.wrappedValue, effort: effort.wrappedValue, failovers: automatic ? nil : failovers(in: raw))
+    /// The failovers greenlight picks for `model`.
+    func automaticFailovers(for model: String, in raw: [(String, String)]) -> [ModelFallback] {
+        resolvedModelFallbacks(saved: nil, primaryModel: model, rawOptions: raw, tier: tier, allowedHarnesses: allowedHarnesses)
     }
 
     /// Writes only what changed. The failovers go last: a new model can add the old one to them (`updatingFallbacksAfterPrimaryChange`).
@@ -36,7 +38,8 @@ final class ModelPickerState: ObservableObject {
     static let shared = ModelPickerState()
     enum Filter: Hashable { case all, favorites, maker(ModelManufacturer) }
 
-    @Published var request: ModelPickerRequest?
+    @Published private(set) var request: ModelPickerRequest?
+    @Published private(set) var chain: ModelChain?  // what `request` holds, read outside a view update: all the window draws
     @Published var filter = Filter.all
     @Published var query = ""
     @Published var expanded = Set<ModelManufacturer>()  // "Show more models" is on
@@ -45,13 +48,25 @@ final class ModelPickerState: ObservableObject {
     var onClose: () -> Void = {}
 
     func open(_ r: ModelPickerRequest) {
-        request = r; filter = .all; query = ""; expanded = []; hovered = nil
-        editing = modelRouteKey(r.model.wrappedValue)
+        request = r; chain = r.chain(); filter = .all; query = ""; expanded = []; hovered = nil
+        editing = chain?.entries[0].id
+    }
+    /// Saves an edit of the chain, then shows what the setting kept.
+    func edit(_ change: (inout ModelChain) -> Void) {
+        guard let request else { return }
+        var next = request.chain()
+        change(&next)
+        request.save(next)
+        chain = request.chain()
+    }
+    /// The setting called `title` holds `new` now: its row in Settings says so, also when something else changed it.
+    func follow(_ title: String, _ new: ModelChain) {
+        if request?.title == title, chain != new { chain = new }
     }
     /// Closes the window, if it's on the setting called `title` (nil: whichever).
     func close(_ title: String? = nil) {
         guard let request, title == nil || request.title == title else { return }
-        self.request = nil
+        self.request = nil; chain = nil
         onClose()
     }
 }
@@ -74,8 +89,7 @@ struct ModelPicker: View {
         let _ = settings.look
         VStack(spacing: 0) {
             rule(.horizontal)
-            if let r = ui.request {
-                let chain = r.chain(in: telemetry.availableModels)
+            if let r = ui.request, let chain = ui.chain {
                 let rows = buildModelRows(from: telemetry.availableModels, using: chain.entries.map(\.model) + settings.modelFavorites.map(\.model), where: r.allows)
                 HStack(spacing: 0) {
                     filters(rows).frame(width: max(160, fontSize * 12))
@@ -92,20 +106,18 @@ struct ModelPicker: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity).background(bg).tint(accent)
-        .onExitCommand { if ui.query.isEmpty { ui.close() } else { ui.query = "" } }
+        .background(Button("", action: escape).keyboardShortcut(.cancelAction).opacity(0).accessibilityHidden(true))  // with nothing focused
+        .onExitCommand(perform: escape)  // from the search field
     }
+
+    /// Escape clears the search first, then closes.
+    private func escape() { if ui.query.isEmpty { ui.close() } else { ui.query = "" } }
 
     private func rule(_ axis: Axis) -> some View {
         Rectangle().fill(line).frame(width: axis == .vertical ? 1 : nil, height: axis == .horizontal ? 1 : nil)
     }
 
-    /// Saves an edit of the chain and redraws (a binding can point at a store this view doesn't observe: the rules').
-    private func edit(_ r: ModelPickerRequest, _ change: (inout ModelChain) -> Void) {
-        var chain = r.chain(in: telemetry.availableModels)
-        change(&chain)
-        r.save(chain)
-        ui.objectWillChange.send()
-    }
+    private func offered(_ model: String) -> Bool { telemetry.modelDiscovery.lists(model, in: telemetry.availableModels) }
 
     // MARK: Filters
 
@@ -191,19 +203,18 @@ struct ModelPicker: View {
     }
 
     private func modelRow(_ row: ModelRow, favorite: ModelFavorite?, _ r: ModelPickerRequest, _ chain: ModelChain) -> some View {
-        let pick = chain.pick(row, favorite, effort: r.effort.wrappedValue), at = chain.index(for: pick)
-        let used = at == 0 && (favorite == nil || chain.entries[0] == pick)  // a favorite is its model at its own effort
+        let pick = chain.pick(row, favorite, offered: offered), at = chain.index(for: pick)
+        let used = chain.entries[0] == pick  // not when a click would change the effort or route in use
         let id = (favorite.map { "\($0.model)@\($0.effort)" } ?? "") + row.id
-        let offered = telemetry.modelDiscovery.lists(pick.model, in: telemetry.availableModels)
-        let detail = modelRowDetail(pick, favorite: favorite != nil, offered: offered)
+        let live = offered(pick.model), detail = modelRowDetail(pick, favorite: favorite != nil, offered: live)
         let fill = used ? DS.Palette.elementActive : DS.Palette.elementHover
         return HStack(spacing: DS.Space.s4) {
-            Button { use(pick, exact: favorite != nil, r) } label: {
+            Button { ui.edit { $0.use(pick) }; ui.editing = pick.id } label: {
                 HStack(spacing: DS.Space.s8) {
                     Image(ds: row.maker.icon, size: iconSize(DS.TypeRole.body.size)).foregroundColor(fg).accessibilityHidden(true)
                     Text(row.name).font(ds(DS.TypeRole.body)).foregroundColor(fg).lineLimit(1).truncationMode(.middle).layoutPriority(1)
                     Spacer(minLength: DS.Space.s8)
-                    Text(detail).font(ds(DS.TypeRole.caption)).foregroundColor(dim).lineLimit(1).layoutPriority(offered ? 0 : 2)  // a long name gives way to the note
+                    Text(detail).font(ds(DS.TypeRole.caption)).foregroundColor(dim).lineLimit(1).layoutPriority(live ? 0 : 2)  // a long name gives way to the note
                 }.frame(minHeight: DS.Layout.controlHeightLg).contentShape(Rectangle())
             }
             .buttonStyle(.plain).background(UITestTag(id: "\(favorite == nil ? "use" : "favorite"):\(row.id)")).help(pick.model)
@@ -214,11 +225,6 @@ struct ModelPicker: View {
         .padding(.leading, DS.Space.s8).padding(.trailing, DS.Space.s4)
         .background(RoundedRectangle(cornerRadius: DS.Radius.sm).fill(used || ui.hovered == id ? Color(fill, dark: isDark) : .clear))
         .onHover { on in if on { ui.hovered = id } else if ui.hovered == id { ui.hovered = nil } }
-    }
-
-    private func use(_ pick: ModelFallback, exact: Bool, _ r: ModelPickerRequest) {
-        edit(r) { $0.use(pick, exact: exact) }
-        ui.editing = modelRouteKey(r.model.wrappedValue)
     }
 
     /// Stars exactly what the row takes: the same model at another effort, or on another route, is its own favorite.
@@ -234,11 +240,13 @@ struct ModelPicker: View {
         if used {
             Image(ds: "check", size: iconSize(DS.TypeRole.label.size), medium: true).foregroundColor(Color(accentSet.fg, dark: isDark))
                 .frame(width: DS.Layout.controlHeightSm, height: DS.Layout.controlHeightSm).accessibilityHidden(true)
+                .background(UITestTag(id: "used:\(row.id)"))
         } else if let at, at > 0 {
-            Button { edit(r) { $0.remove(at: at) } } label: { number(at + 1).frame(width: DS.Layout.controlHeightSm, height: DS.Layout.controlHeightSm) }
+            Button { ui.edit { $0.remove(at: at) } } label: { number(at + 1).frame(width: DS.Layout.controlHeightSm, height: DS.Layout.controlHeightSm) }
                 .buttonStyle(.plain).help("Remove from failovers").accessibilityLabel("Remove \(row.name), failover \(at)")
+                .background(UITestTag(id: "drop:\(row.id)"))
         } else if at == nil, r.fallbacks != nil {
-            iconButton("plus", "Add \(row.name) as a failover") { edit(r) { $0.add(pick) } }
+            iconButton("plus", "Add \(row.name) as a failover") { ui.edit { $0.add(pick) } }
                 .background(UITestTag(id: "add:\(row.id)"))
         } else {
             Color.clear.frame(width: DS.Layout.controlHeightSm, height: DS.Layout.controlHeightSm)  // keeps the stars in line
@@ -261,12 +269,12 @@ struct ModelPicker: View {
     private func chainColumn(_ r: ModelPickerRequest, _ chain: ModelChain, _ rows: [ModelRow]) -> some View {
         VStack(alignment: .leading, spacing: DS.Space.s8) {
             title("Model")
-            entry(0, r, chain, rows)
+            entry(0, chain, rows)
             if r.fallbacks == nil {
                 body("This setting uses one model and has no failovers.")
             } else if chain.automatic {
                 title("Automatic failovers").padding(.top, DS.Space.s8)
-                ForEach(Array(r.failovers(in: telemetry.availableModels).enumerated()), id: \.element.id) { i, f in
+                ForEach(Array(r.automaticFailovers(for: chain.entries[0].model, in: telemetry.availableModels).enumerated()), id: \.element.id) { i, f in
                     HStack(spacing: DS.Space.s8) {
                         number(i + 2)
                         VStack(alignment: .leading, spacing: 0) {
@@ -278,9 +286,9 @@ struct ModelPicker: View {
                 body("Greenlight picks one from each of your other providers. Add a model from the list to choose your own.")
             } else {
                 title("Failovers").padding(.top, DS.Space.s8)
-                ForEach(Array(chain.entries.enumerated().dropFirst()), id: \.element.id) { i, _ in entry(i, r, chain, rows) }
+                ForEach(Array(chain.entries.enumerated().dropFirst()), id: \.element.id) { i, _ in entry(i, chain, rows) }
                 body(chain.entries.count > 1 ? "Each one takes over when the model above it reaches its limit." : "No failovers. Add one with the plus beside a model.")
-                link("Use automatic failovers") { edit(r) { $0.useAutomatic() } }
+                link("Use automatic failovers") { ui.edit { $0.useAutomatic() } }
             }
         }.frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -288,7 +296,7 @@ struct ModelPicker: View {
     private func title(_ t: String) -> some View { Text(t).font(ds(DS.TypeRole.label)).foregroundColor(dim).accessibilityAddTraits(.isHeader) }
     private func body(_ t: String) -> some View { Text(t).font(ds(DS.TypeRole.body)).foregroundColor(dim).fixedSize(horizontal: false, vertical: true) }
 
-    @ViewBuilder private func entry(_ i: Int, _ r: ModelPickerRequest, _ chain: ModelChain, _ rows: [ModelRow]) -> some View {
+    @ViewBuilder private func entry(_ i: Int, _ chain: ModelChain, _ rows: [ModelRow]) -> some View {
         let e = chain.entries[i], name = cleanModelName(e.model), row = rows.first { $0.route(for: e.model) != nil }
         let choice = row?.route(for: e.model)
         let effort = choice.map { currentModelEffort(for: $0, modelId: e.model, storedEffort: e.effort) } ?? e.effort
@@ -308,26 +316,27 @@ struct ModelPicker: View {
                 }.buttonStyle(.plain).accessibilityHint(open ? "Hides its effort" : "Shows its effort")
                 if chain.entries.count > 1 {
                     HStack(spacing: 0) {
-                        iconButton("chevron-up", "Move \(name) up", off: i == 0) { edit(r) { $0.move(i, by: -1) } }
-                        iconButton("chevron-down", "Move \(name) down", off: i == chain.entries.count - 1) { edit(r) { $0.move(i, by: 1) } }
-                        iconButton("close", "Remove \(name)") { edit(r) { $0.remove(at: i) } }
+                        iconButton("chevron-up", "Move \(name) up", off: i == 0) { ui.edit { $0.move(i, by: -1) } }
+                        iconButton("chevron-down", "Move \(name) down", off: i == chain.entries.count - 1) { ui.edit { $0.move(i, by: 1) } }
+                        iconButton("close", "Remove \(name)") { ui.edit { $0.remove(at: i) } }
                     }
                 }
             }
-            if !telemetry.modelDiscovery.lists(e.model, in: telemetry.availableModels) {
-                Label { Text("No tool offers this model now.") } icon: { Image(ds: "alert", size: iconSize(DS.TypeRole.caption.size)) }
+            if !offered(e.model) {
+                let instead = [choice, row?.routes.first].compactMap { $0?.resolve(desiredEffort: effort).modelId }.first(where: offered)
+                Label { Text(modelGoneNote(e.model, instead: instead)) } icon: { Image(ds: "alert", size: iconSize(DS.TypeRole.caption.size)) }
                     .font(ds(DS.TypeRole.caption)).foregroundColor(dim)
             }
-            if open { details(i, e, effort, choice, row, r) }
+            if open { details(i, e, effort, choice, row, chain) }
         }
-        .padding(DS.Space.s8)
+        .padding(DS.Space.s8).background(UITestTag(id: "entry:\(i + 1):\(e.model)"))
         .background(shape.fill(open ? card : .clear)).overlay(shape.strokeBorder(open ? line : .clear))
     }
 
-    @ViewBuilder private func details(_ i: Int, _ e: ModelFallback, _ effort: String, _ choice: ModelChoice?, _ row: ModelRow?, _ r: ModelPickerRequest) -> some View {
+    @ViewBuilder private func details(_ i: Int, _ e: ModelFallback, _ effort: String, _ choice: ModelChoice?, _ row: ModelRow?, _ chain: ModelChain) -> some View {
         if let choice, choice.hasOtherEffort(than: effort) {
             title("Effort")
-            Picker("Effort", selection: Binding(get: { effort }, set: { set(i, choice, $0, r) })) {
+            Picker("Effort", selection: Binding(get: { effort }, set: { set(i, choice, $0) })) {
                 ForEach(efforts.filter { choice.supportedEfforts.contains($0) || $0 == effort }, id: \.self) { Text(effortName($0)).tag($0) }  // the one in use, also when no tool offers it now
             }.pickerStyle(.segmented).labelsHidden().controlSize(.small)
             if let note = effortNotes[effort] { Text(note).font(ds(DS.TypeRole.caption)).foregroundColor(dim).fixedSize(horizontal: false, vertical: true) }
@@ -340,7 +349,7 @@ struct ModelPicker: View {
             FlowRow(spacing: DS.Space.s4) {
                 ForEach(row.routes) { route in
                     let on = route.id == choice?.id, shape = RoundedRectangle(cornerRadius: DS.Radius.sm)
-                    Button { set(i, route, effort.isEmpty ? r.effort.wrappedValue : effort, r) } label: {
+                    Button { set(i, route, effort.isEmpty ? chain.effort : effort) } label: {
                         HStack(spacing: DS.Space.s4) {
                             if on { Image(ds: "check", size: iconSize(DS.TypeRole.label.size)).accessibilityHidden(true) }
                             Text(modelRouteName(route.id))
@@ -354,9 +363,9 @@ struct ModelPicker: View {
         }
     }
 
-    private func set(_ i: Int, _ route: ModelChoice, _ effort: String, _ r: ModelPickerRequest) {
+    private func set(_ i: Int, _ route: ModelChoice, _ effort: String) {
         let to = route.resolve(desiredEffort: effort), entry = ModelChain.entry(to.modelId, to.effort)
-        edit(r) { $0.replace(i, with: entry) }
+        ui.edit { $0.replace(i, with: entry) }
         ui.editing = entry.id
     }
 
