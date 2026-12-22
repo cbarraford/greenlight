@@ -7514,7 +7514,8 @@ test("board motion: a refresh that redraws a hex picks its trace or flip up wher
     const cell = () => document.querySelector(".cell[data-name='m-b']");
     window.mc.update(s1);
     const was = cell(), on = was.getAnimations({subtree: true}).filter(a => !(a instanceof CSSAnimation || a instanceof CSSTransition || a === was._mv));
-    while (Math.max(...on.map(a => a.currentTime)) < 60) await new Promise(r => setTimeout(r, 5));
+    const end = performance.now() + 5000, far = () => Math.max(...on.map(a => a.currentTime));
+    while (!(far() >= 60)) { if (performance.now() > end) throw new Error(`the motion never got under way: ${far()}`); await new Promise(r => setTimeout(r, 5)) }
     window.mc.update(s2);
     const el = cell(), shots = el.getAnimations({subtree: true}).filter(a => !(a instanceof CSSAnimation || a instanceof CSSTransition || a === el._mv));  // its move is its own: that starts again from where the hex is
     return {rebuilt: el !== was, extra: !!el.querySelector(".trace,.hxold"), at: Math.min(...shots.map(a => a.currentTime))};
@@ -7742,7 +7743,7 @@ test("board motion: the board goes on after any end of a press, and a long press
     else document.querySelector(type === "pointerdown" ? "#main .fieldwrap" : "body").dispatchEvent(new PointerEvent(type, {pointerId: 7, button: 0, bubbles: true}));
   }, type);
   const holds = async what => { await page.waitForTimeout(30); assert.equal(await stillRuns(page), 0, what) };
-  const goesOn = () => page.waitForFunction(() => shots.some(a => a.playState === "running"), null, {timeout: 3000});
+  const goesOn = () => page.waitForFunction(() => shots.length && shots.every(a => a.playState === "running"), null, {timeout: 3000});
   await page.evaluate(() => { document.querySelector("#main .cell[data-name='m-0']").focus(); window.blurs = 0; addEventListener("blur", () => blurs++, {capture: true, once: true}) });
   await page.mouse.move(...gap); await page.mouse.down();
   assert.equal(await page.evaluate(() => blurs), 1, "the fixture must have the press take the focus from a hex");
