@@ -27,7 +27,7 @@ WAITING = "agent is waiting"  # how greenlight.waiting_action starts: the row is
 _ANSWERED: dict[str, tuple[Any, ...]] = {}  # workspace id -> (the scan, the ask it read) already proved answered
 _ON_SCREEN: dict[str, tuple[Any, ...]] = {}  # workspace id -> the ask its live listing showed too, so its going can be seen
 _FINISHING: dict[str, tuple[Any, Any]] = {}  # workspace id -> the pane whose answered turn still runs
-_TRUST: dict[str, tuple[Any, Any]] = {}  # workspace id -> (when its open trust question was asked, the pane it's about)
+_TRUST: dict[str, tuple[Any, Any]] = {}  # workspace id -> (its open trust question, the pane that is about)
 
 
 def _agent(w: dict[str, Any], pane: tuple[Any, Any] | None) -> dict[str, Any] | None:
@@ -147,10 +147,12 @@ def _sweep_row(row: dict[str, Any], w: dict[str, Any], pings: dict[str, Any], sc
     w["answered"] = True  # dashboard_rows.update_agent: the row waits on that scan, not on you
 
 
-def _sweep_trust(key: str, asked: Any, live: dict[str, tuple[dict[str, Any], Any]], row: dict[str, Any] | None) -> None:
+def _sweep_trust(key: str, live: dict[str, tuple[dict[str, Any], Any]], row: dict[str, Any] | None) -> None:
     """A trust prompt's own question, asked at launch: often before a scan has seen the agent wait, or accepted before a frame
     has."""
-    wid = key.removeprefix("@trust:")
+    if not (rec := _open(key)):
+        return
+    wid, asked = key.removeprefix("@trust:"), (rec["id"], rec.get("asked"))  # asking again can reopen the same record
     w = live[wid][0] if wid in live else {}
     on_it = next((a for a in w.get("agents") or [] if isinstance(a, dict) and (a.get("asking") or {}).get("kind") == "trust"), None)
     if on_it:
@@ -161,7 +163,7 @@ def _sweep_trust(key: str, asked: Any, live: dict[str, tuple[dict[str, Any], Any
         _TRUST[wid] = asked, (ask[:2] if ask[2] == "trust" else None)
         return
     ag = _agent(w, _TRUST[wid][1])
-    if ag and _prompt_gone(ag) and (rec := _open(key)):
+    if ag and _prompt_gone(ag):
         _resolve(key, rec)
         _TRUST.pop(wid, None)
         _rescan(w.get("path") or wid, "answer")
@@ -190,4 +192,4 @@ def sweep(frame: Any, live: dict[str, tuple[dict[str, Any], Any]]) -> None:
     by_id = {r.get("id"): r for r in rows}
     for key in pings:
         if key.startswith("@trust:"):
-            _try(_sweep_trust, key, pings[key], live, by_id.get(key.removeprefix("@trust:")))
+            _try(_sweep_trust, key, live, by_id.get(key.removeprefix("@trust:")))

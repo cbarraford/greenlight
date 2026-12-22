@@ -236,21 +236,30 @@ def test_a_trust_prompt_only_the_scan_saw_closes(rig, monkeypatch):
 def test_an_old_pane_never_answers_a_new_launchs_trust_prompt(rig, monkeypatch):
     key, prompt = f"@trust:{rig.ws}", {"agent": "claude", "kind": "trust", "text": "Do you trust this folder?", "cmd": ""}
     monkeypatch.setattr(ade_basement, "prompt_gone", lambda handle, kind: handle == "%9")
-    greenlight.ping("ws-a: its agent is on a trust prompt", key, [str(rig.ws)], "trust")
+
+    def launch():
+        greenlight.ping("ws-a: claude is waiting on a trust prompt", key, [str(rig.ws)], "trust-prompt", ask=True, dedupe=False)
+        assert any(r["key"] == key and decisions.is_open(r) for r in decisions.load())
+    now = greenlight.time.time()
+    monkeypatch.setattr(greenlight.time, "time", lambda: now)  # both within one second
+    launch()
     rig.ag.update(state="waiting", asking=prompt)
     rig.sweep()
     greenlight.resolve(key, "a scan closed it")
     rig.ag.update(state="done")
     del rig.ag["asking"]
-    greenlight.pinged({key: 12345})  # the next launch asks, a moment after this frame listed the panes
+    launch()  # another agent asks, a moment after this frame listed the panes
     rig.sweep()
     assert key in greenlight.pinged()
-    rig.w["agents"].append({"paneKey": "basement:%10", "handle": "%10", "createdAt": 5, "agentType": "claude", "state": "waiting", "asking": prompt})
+    new = {"paneKey": "basement:%10", "handle": "%10", "createdAt": 5, "agentType": "claude", "state": "waiting", "asking": prompt}
+    rig.w["agents"].append(new)
     rig.sweep()
-    rig.w["agents"][1].update(state="working", asking=None)
+    new.update(state="working", asking=None)
     rig.sweep()
     assert key in greenlight.pinged()  # its own screen still shows it
-
+    monkeypatch.setattr(ade_basement, "prompt_gone", lambda handle, kind: handle == "%10")
+    rig.sweep()
+    assert key not in greenlight.pinged()
 
 def test_the_row_leaves_you_even_when_the_scan_could_not_name_the_prompt(rig):
     del rig.row["agent"]["asking"]  # waiting by the screen's reading alone, so nothing on the row changes when it's answered
