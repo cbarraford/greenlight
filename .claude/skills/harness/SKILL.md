@@ -107,9 +107,10 @@ footer: in light and dark, at 0%, near the limit (80%, amber), at the limit (100
 
 Every provider discovers its available models dynamically via `scripts/harness_models.py` (invoked in parallel by
 `harness.py models [--refresh]`), cached per harness in `$GREENLIGHT_HOME/models-<harness>.json` for `MODEL_CACHE_TTL`
-(1 hour). Opening `ModelSelector` triggers a debounced live refresh (`TelemetryStore.refreshModelsOnAppear` →
-`harness.py models --refresh`), `TelemetryStore.loadModels` also refreshes after 1 hour, and `ModelSelector` exposes a
-manual Refresh button.
+(1 hour). Showing a `ModelSelector` (a model setting's row) triggers a debounced live refresh (`TelemetryStore.refreshModelsOnAppear` →
+`harness.py models --refresh`), `TelemetryStore.loadModels` also refreshes after 1 hour, and the picker it opens
+(`ModelPicker`) has a manual Refresh button. The picker's names come from the id (`cleanModelName`): a brand or a provider path it
+spells wrong needs a word in `modelWords` or a case in `modelRouteName`.
 
 | Harness | Live discovery source | Fallback chain |
 |---|---|---|

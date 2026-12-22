@@ -236,6 +236,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                 }
             } else {
                 self.cancelShortcutCapture()
+                ModelPickerState.shared.close()
                 if self.settingsWindowLoaded && self.settingsWindow.isVisible { self.settingsWindow.orderOut(nil) }
             }
         }
@@ -434,6 +435,27 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         settingsWindowLoaded = true
         return w
     }()
+    /// The model picker, one window for every model setting: over Settings, closed with it or with the setting's row.
+    lazy var modelPickerWindow: NSWindow = {
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 880, height: 608), styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                         backing: .buffered, defer: false)
+        w.titlebarAppearsTransparent = true; w.isReleasedWhenClosed = false; w.collectionBehavior.insert(.fullScreenNone)
+        let host = NSHostingView(rootView: ModelPicker(c: greenlight)); host.sizingOptions = []
+        w.contentView = host; w.contentMinSize = NSSize(width: 760, height: 420)
+        ModelPickerState.shared.onClose = { [weak w] in w?.close() }
+        NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: w, queue: .main) { _ in ModelPickerState.shared.closed() }
+        return w
+    }()
+    func openModelPicker(_ request: ModelPickerRequest) {
+        let w = modelPickerWindow, over = settingsWindow.frame
+        ModelPickerState.shared.open(request)
+        w.title = request.title; w.backgroundColor = NSColor(bg)
+        if !w.isVisible {
+            w.setFrameOrigin(NSPoint(x: over.midX - w.frame.width / 2, y: over.midY - w.frame.height / 2))
+            if let screen = settingsWindow.screen { w.setFrame(w.constrainFrameRect(w.frame, to: screen), display: false) }
+        }
+        presentWindow(w)
+    }
     lazy var inboxHost: NSHostingView<InboxOverlay> = { let h = NSHostingView(rootView: InboxOverlay(c: greenlight)); h.sizingOptions = []; return h }()
     var settingsSub: AnyCancellable?, inboxSub: AnyCancellable?
     /// Web views whose page has drawn once (the dashboard's "ready", the terminal's "painted": its restored layout is up). §10.1: a

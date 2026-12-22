@@ -864,6 +864,9 @@ SETTINGS_MIN_W = 820  # app/Sources/App.swift settingsWindow.minSize: Repositori
 SETTINGS_PANES = ("General", "Appearance", "Chat & voice", "Keyboard", "Terminal", "Hosts",
                   "Automation", "Autonomy", "Projects", "Repositories", "Instructions", "Import", "Memory")
 LONG_MODEL = ("OpenRouter Anthropic Claude Sonnet 5.5 Thinking Extended Beta", "opencode:openrouter/anthropic/claude-sonnet-5-5-thinking-extended-beta")
+PICKER_MODELS = (("Claude Opus 5.5 (High) · agy", "agy:claude-opus-5-5-high"), ("Claude Opus 5.5 (Low) · agy", "agy:claude-opus-5-5-low"),
+                 ("opencode/claude-opus-5-5", "opencode:opencode/claude-opus-5-5"), ("Claude Opus 4.8", "claude-opus-4-8"),
+                 ("cloudflare-ai-gateway/deepseek/deepseek-v4-pro", "opencode:cloudflare-ai-gateway/deepseek/deepseek-v4-pro"))
 GONE_MODEL = "opencode:gone/a-saved-model-opencode-no-longer-lists-under-a-long-id"
 LONG_PROJECT = "WORKFLOW AUTOMATION PLATFORM INFRASTRUCTURE MONITORING SUITE"
 SAVED_NARROW_SETTINGS = ["-NSWindow Frame settings", "100 100 620 600 0 0 1024 768"]  # the frame autosave, as the old 620 minimum let it be
@@ -876,7 +879,7 @@ CUSTOM_STAGES = """# widgets lifecycle
 4. `demo` — You watched a demo. Done: `signoff` Run: `python3 scripts/demo.py --record --open-when-done` Owner: `reviewers` Phase: `verify`
 5. `merge` — Mergeable.
 """  # Repositories' detail with your own stages: their fields are the pane's widest rows
-FALLBACKS_Y = 300  # points down the Chat & voice pane to the chat model's Fallbacks rows at the minimum width
+FALLBACKS_Y = 0  # points down the Chat & voice pane to the chat model's row and its failovers: the pane's first
 
 
 def settings_fit(ui: uitest.UITestSession, left: float, what: str) -> dict:
@@ -1089,13 +1092,13 @@ def verify_settings_controls(ui: uitest.UITestSession, shot_dir: Path) -> None:
 
 def verify_settings_fit(ui1: uitest.UITestSession, shot_dir: Path) -> None:
     """Issue 372: at Settings' minimum width every pane fits inside the window (light and dark, and every Repositories sub-view),
-    and a ~60-character model name in the chat model's Fallbacks (in the list, picked, saved but no longer listed) never pushes it
-    past the edge, light and dark."""
+    and a ~60-character failover in the chat model's row (in the list, picked, saved but no longer listed) never pushes it
+    past the edge, light and dark. Then the model picker's window."""
     left = settings_panes_fit(ui1, "the Mac's scroll bars")
     verify_repo_subviews(ui1, left, shot_dir, "the Mac's scroll bars")
     assert not ui1.action("models", fallbacks=[["opencode"]])["ok"]  # malformed short fallback entry fails cleanly
     for _ in range(40):  # the list `harness.py models` gives replaces one added while it loads
-        r = ui1.action("models", text="\t".join(LONG_MODEL))
+        r = ui1.action("models", text="\n".join("\t".join(m) for m in (LONG_MODEL, *PICKER_MODELS)))
         if not r["loading"]:
             break
         time.sleep(0.25)
@@ -1112,12 +1115,245 @@ def verify_settings_fit(ui1: uitest.UITestSession, shot_dir: Path) -> None:
                 shot = shot_dir / f"settings-fallbacks-{SETTINGS_MIN_W}-{theme}-{slug}.png"
                 assert ui1.screenshot(shot, window="settings")["width"] == SETTINGS_MIN_W, shot.name
                 assert_png(shot)
+        verify_model_picker(ui1, shot_dir)
     finally:
         with contextlib.suppress(Exception):
+            ui1.action("modelPicker", reset=True, favorites=[])
             ui1.action("models", resetFallbacks=True)
     assert ui1.action("setAppearance", to="system")["ok"]
     assert ui1.action("closeSettings")["ok"]
-    print(f"ok  Settings fits at its {SETTINGS_MIN_W}pt minimum: every pane, Repositories sub-views, and long fallback models, light and dark")
+    print(f"ok  Settings fits at its {SETTINGS_MIN_W}pt minimum: every pane, Repositories sub-views, and long failovers, light and dark")
+
+
+def picker_draws(ui1: uitest.UITestSession, *chain: str) -> dict:
+    """The window shows `chain` in order, and each of its models' rows a check or a number in place of the plus: what's drawn, not what's saved."""
+    keys = [re.sub(r"(?<=-)(\d)-(\d)$", r"\1.\2", m.split("/")[-1]) for m in chain]
+    want = {f"entry:{i}:{m}" for i, m in enumerate(chain, 1)} | {f"number:{i}:{k}" if i > 1 else f"used:{k}" for i, k in enumerate(keys, 1)}
+    deadline = time.time() + 5
+    while True:
+        r = ui1.action("modelPicker")
+        drawn = {t for t in r["drawn"] if t.startswith(("entry:", "used:", "number:"))}
+        if drawn == want and not any(f"add:{k}" in r["drawn"] for k in keys):
+            return r
+        assert time.time() < deadline, ("the picker draws another chain than", sorted(want), sorted(drawn), r["chain"])
+        time.sleep(0.2)
+
+
+def verify_picker_clicks(ui1: uitest.UITestSession) -> None:
+    """Real clicks, through the settings' own bindings: the row's button opens the window, a plus adds, a row and a favorite are used."""
+    def clicked(what: str, window: str = "modelPicker") -> dict:
+        deadline = time.time() + 5  # the window's list draws a moment after it opens
+        while (r := ui1.action("press", steps=[f"click:id:{what}@{window}"])).get("errors") == [f"no control: id:{what}"] and time.time() < deadline:
+            time.sleep(0.2)
+        assert r["ok"], r
+        time.sleep(0.3)
+        return ui1.action("modelPicker")
+
+    # Stars: a model in the chain is starred as the chain has it, and each effort is its own favorite
+    assert ui1.action("models", fallbacks=[["claude", "claude-sonnet-5-5", "low"]])["ok"]
+    r = ui1.action("modelPicker", path="chat")
+    model, effort = r["chain"][0]
+    other = [model, "low" if effort != "low" else "high"]
+    # In the maker's own list the rows stay put (the Favorites section moves them)
+    assert model == "claude-opus-5-5" and ui1.action("modelPicker", favorites=[other], to="anthropic")["ok"], r
+    time.sleep(0.5)
+    r = clicked("star:claude-sonnet-5.5")
+    assert r["favorites"] == [other, ["claude-sonnet-5-5", "low"]], r
+    r = clicked("star:claude-opus-5.5")
+    assert r["favorites"] == [other, ["claude-sonnet-5-5", "low"], [model, effort]], r
+    r = clicked("star:claude-opus-5.5")
+    assert r["favorites"] == [other, ["claude-sonnet-5-5", "low"]], r
+    assert ui1.action("modelPicker", to="favorites")["ok"]
+    r = clicked("unstar:claude-sonnet-5.5")
+    assert r["favorites"] == [other] and len(r["chain"]) == 2, r
+
+    assert ui1.action("modelPicker", reset=True, favorites=[["claude-opus-5-5", "high"]])["ok"]
+    assert ui1.action("models", fallbacks=[])["ok"]
+    r = clicked("model:Chat model", "settings")
+    assert r["open"] and r["visible"] and r["title"] == "Chat model" and len(r["chain"]) == 1, r
+    # Each click shows at once, in the same open window
+    opus, sonnet, haiku = "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"
+    picker_draws(ui1, opus)
+    clicked("add:claude-sonnet-5.5")
+    picker_draws(ui1, opus, sonnet)
+    r = clicked("add:claude-haiku-5.5")
+    picker_draws(ui1, opus, sonnet, haiku)
+    assert [m for m, _ in r["chain"]] == ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"], r
+    r = clicked("use:claude-haiku-5.5")
+    assert [m for m, _ in r["chain"]] == ["claude-haiku-5-5", "claude-opus-5-5", "claude-sonnet-5-5"], r
+    picker_draws(ui1, haiku, opus, sonnet)
+    r = clicked("favorite:claude-opus-5.5")
+    assert r["chain"][0] == ["claude-opus-5-5", "high"] and len(r["chain"]) == 3 and not r["automatic"], r
+    assert ui1.action("modelPicker", favorites=[])["ok"]  # a favorite of a model in the chain draws its own check or number
+    picker_draws(ui1, opus, haiku, sonnet)
+    clicked("drop:claude-haiku-5.5")
+    picker_draws(ui1, opus, sonnet)
+    assert ui1.action("models", fallbacks=[["claude", haiku, "low"]])["ok"]  # changed elsewhere while the picker is open
+    picker_draws(ui1, opus, haiku)
+
+    # A failover on a route no tool offers now: its model's row takes the route on offer
+    gone = "opencode:gone/claude-sonnet-5-5"
+    assert ui1.action("models", fallbacks=[["opencode", gone, "low"]])["ok"]
+    r = picker_draws(ui1, opus, gone)
+    assert r["missing"] == [gone], r
+    r = clicked("use:claude-sonnet-5.5")
+    assert [m for m, _ in r["chain"]] == [sonnet, opus] and not r["missing"], r
+    picker_draws(ui1, sonnet, opus)
+    clicked("use:claude-opus-5.5")
+    assert ui1.action("models", fallbacks=[])["ok"]
+    # Escape: with nothing focused it closes; in the search field it clears the search first
+    def escape() -> dict:
+        assert ui1.action("press", steps=["key:escape@modelPicker"])["ok"]
+        time.sleep(0.5)
+        return ui1.action("modelPicker")
+
+    assert not escape()["visible"]
+    assert clicked("model:Chat model", "settings")["visible"]
+    assert ui1.action("close", window="modelPicker")["ok"]  # its title bar's close button
+    r = ui1.action("modelPicker")
+    assert not r["visible"] and not r["open"], r
+    assert clicked("model:Chat model", "settings")["visible"]
+    assert ui1.action("press", steps=["find@modelPicker"])["ok"]
+    time.sleep(0.3)
+    assert ui1.action("press", steps=["key:z@modelPicker"])["ok"]
+    time.sleep(0.5)
+    r = ui1.action("modelPicker")
+    assert r["query"] == "z", r
+    r = escape()
+    assert r["visible"] and r["query"] == "", r
+    r = escape()
+    assert not r["visible"] and not r["open"], r
+    print("ok  Model picker by hand: the Settings button opens it; star, plus, row and favorite clicks save and show at once, two failovers from one provider; Escape clears, then closes")
+
+
+def verify_picker_effort(ui1: uitest.UITestSession) -> None:
+    """Real clicks on the effort control, whose action runs inside a view update: right after a model was added, and after a reorder.
+    The window draws what was clicked, and so does the picker opened again."""
+    low, medium, high = range(3)
+
+    def step(what: str, *want: tuple[str, str], window: str = "modelPicker") -> None:
+        deadline = time.time() + 5  # the window draws a moment after it opens
+        while not (r := ui1.action("press", steps=[f"click:{what}@{window}"]))["ok"] and time.time() < deadline:
+            time.sleep(0.2)
+        assert r["ok"], r
+        time.sleep(0.3)
+        r = picker_draws(ui1, *(m for m, _ in want))
+        assert r["chain"] == [list(w) for w in want], (what, r["chain"], want)
+        drawn = sorted(t for t in r["drawn"] if t.startswith("effort:"))
+        assert drawn == [f"effort:{i}:{e}" for i, (_, e) in enumerate(want, 1)], (what, drawn, want)
+
+    def reopen(*want: tuple[str, str]) -> None:
+        assert ui1.action("press", steps=["key:escape@modelPicker"])["ok"]
+        time.sleep(0.5)
+        assert not ui1.action("modelPicker")["visible"]
+        step("id:model:Chat model", *want, window="settings")
+
+    opus, sonnet = "claude-opus-5-5", "claude-sonnet-5-5"
+    assert ui1.action("modelPicker", reset=True, favorites=[])["ok"]
+    assert ui1.action("models", fallbacks=[])["ok"]
+    was = ui1.action("modelPicker", path="chat")["chain"][0][1]
+    if was != "medium":  # as the checks before left it
+        step(f"segment:{medium}", (opus, "medium"))
+    reopen((opus, "medium"))
+    step("id:add:claude-sonnet-5.5", (opus, "medium"), (sonnet, "medium"))
+    step(f"id:entry:2:{sonnet}", (opus, "medium"), (sonnet, "medium"))  # opens its effort
+    step(f"segment:{high}", (opus, "medium"), (sonnet, "high"))
+    reopen((opus, "medium"), (sonnet, "high"))
+    step("id:use:claude-sonnet-5.5", (sonnet, "high"), (opus, "medium"))
+    step(f"id:entry:2:{opus}", (sonnet, "high"), (opus, "medium"))
+    step(f"segment:{high}", (sonnet, "high"), (opus, "high"))
+    step(f"segment:{low}", (sonnet, "high"), (opus, "low"))
+    reopen((sonnet, "high"), (opus, "low"))
+    # Back to what the window opened with: the model, its effort, then the failover's
+    step("id:use:claude-opus-5.5", (opus, "low"), (sonnet, "high"))
+    step(f"segment:{high}", (opus, "high"), (sonnet, "high"))
+    step(f"segment:{medium}", (opus, "medium"), (sonnet, "high"))
+    step(f"id:entry:2:{sonnet}", (opus, "medium"), (sonnet, "high"))
+    step(f"segment:{low}", (opus, "medium"), (sonnet, "low"))
+    step(f"segment:{high}", (opus, "medium"), (sonnet, "high"))
+    reopen((opus, "medium"), (sonnet, "high"))
+    assert ui1.action("modelPicker", reset=True)["ok"] and ui1.action("models", fallbacks=[])["ok"]
+    print("ok  Model picker effort: clicks on the segmented control after an add and a reorder are drawn, saved and there on reopening")
+
+
+def verify_prompt_picker(ui1: uitest.UITestSession) -> None:
+    """A repository prompt's picker closes when Settings goes to the same prompt in another repository: its clicks would go there."""
+    assert ui1.home
+    files = {ui1.home / "prompts" / r / "agents.json": m for r, m in (("widgets", "claude-opus-5-5"), ("gadgets", "claude-sonnet-5-5"))}
+    try:
+        for f, m in files.items():
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text(json.dumps({"review": {"model": m, "effort": "high"}}))
+        assert ui1.action("openSettings", path="widgets/review")["ok"]
+        deadline, y = time.time() + 20, 0  # the row is under the prompt, there once `prompt-get` answers
+        while not (r := ui1.action("modelPicker"))["open"] and time.time() < deadline:
+            assert ui1.action("scroll", window="settings", height=y)["ok"]
+            time.sleep(0.4)
+            ui1.action("press", steps=["click:id:model:Review model@settings"])
+            time.sleep(0.3)
+            y = (y + 150) % 900
+        assert r["title"] == "Review model" and r["chain"] == [["claude-opus-5-5", "high"]], r
+        assert ui1.action("press", steps=["click:id:use:claude-haiku-5.5@modelPicker"])["ok"]
+        picker_draws(ui1, "claude-haiku-5-5")
+        widgets = ui1.home / "prompts" / "widgets" / "agents.json"
+        assert json.loads(widgets.read_text())["review"]["model"] == "claude-opus-5-5"  # part of the form until it's saved
+        assert ui1.action("press", steps=["click:id:Save prompt@settings"])["ok"]
+        deadline = time.time() + 20
+        while (saved := json.loads(widgets.read_text())["review"]) != {"model": "claude-haiku-5-5", "effort": "high"} and time.time() < deadline:
+            time.sleep(0.2)
+        assert saved == {"model": "claude-haiku-5-5", "effort": "high"}, saved
+        picker_draws(ui1, "claude-haiku-5-5")
+        assert ui1.action("openSettings", path="gadgets/review")["ok"]
+        deadline = time.time() + 10
+        while (r := ui1.action("modelPicker"))["open"] and time.time() < deadline:
+            time.sleep(0.2)
+        assert not r["open"] and not r["visible"], ("the picker closes with its repository", r)
+    finally:
+        for f in files:
+            f.unlink(missing_ok=True)
+    print("ok  Model picker: a repository prompt's saves with Save prompt, and closes when Settings goes to another repository")
+
+
+def verify_model_picker(ui1: uitest.UITestSession, shot_dir: Path) -> None:
+    """The picker's own window: it opens on a setting, keeps two failovers from one provider, shows every state in light and dark,
+    and closes with Settings."""
+    verify_picker_clicks(ui1)
+    verify_picker_effort(ui1)
+    verify_prompt_picker(ui1)
+    assert ui1.action("openSettings", tab="Chat & voice")["ok"]
+    chain = [["claude", "claude-sonnet-5-5", "medium"], ["claude", "claude-haiku-5-5", "low"], ["codex", "gpt-6.2-sol", "high"]]
+    states = {
+        "chain": {"path": "chat"}, "automatic": {"path": "chat"}, "favorites": {"path": "chat", "to": "favorites"}, "more": {"path": "chat", "to": "anthropic", "more": True},
+        "search": {"path": "chat", "text": "opus"}, "nomatch": {"path": "chat", "text": "zzz"}, "nofavorites": {"path": "chat", "to": "favorites", "favorites": []},
+        "one": {"path": "fullsend"}, "limited": {"path": "pages"}, "none": {"path": "chat"}, "missing": {"path": "chat", "favorites": [[GONE_MODEL, ""], ["claude-opus-5-5", "high"]]},
+        "failed": {"path": "chat"},
+    }
+    for slug, how in states.items():
+        saved = {"resetFallbacks": True} if slug == "automatic" else {"fallbacks": {"none": [], "missing": [["opencode", GONE_MODEL], *chain[:1]]}.get(slug, chain)}
+        assert ui1.action("models", **saved, failed=slug == "failed")["ok"]
+        favorites = [["claude-opus-5-5", "high"], ["gpt-6.2-sol", "high"], ["claude-haiku-5-5", "low"]]
+        r = ui1.action("modelPicker", **{"favorites": favorites, **how})
+        assert r["open"] and r["visible"] and r["title"], r
+        assert r["automatic"] == (slug in ("automatic", "limited")), (slug, r)
+        assert (GONE_MODEL in r["missing"]) == (slug == "missing") and "claude-sonnet-5-5" not in r["missing"], (slug, r)
+        if slug == "chain":
+            assert [m for m, _ in r["chain"]][1:] == [m for _, m, _ in chain], r
+        for theme in ("light", "dark"):
+            assert ui1.action("setAppearance", to=theme)["ok"]
+            time.sleep(0.3)
+            assert ("caption:failed" in ui1.action("modelPicker")["drawn"]) == (slug == "failed"), slug
+            shot = shot_dir / f"model-picker-{slug}-{theme}.png"
+            assert ui1.screenshot(shot, window="modelPicker")["width"] == 880, shot.name
+            assert_png(shot)
+    assert ui1.action("models", failed=False)["ok"]
+    assert ui1.action("closeSettings")["ok"]
+    for _ in range(20):
+        r = ui1.action("modelPicker")
+        if not r["visible"]:
+            break
+        time.sleep(0.25)
+    assert not r["visible"] and not r["open"], ("the picker closes with Settings", r)
+    print("ok  Model picker: its own window, two failovers from one provider, every state in light and dark, closed with Settings")
 
 
 FRAME = ("x", "y", "width", "height")

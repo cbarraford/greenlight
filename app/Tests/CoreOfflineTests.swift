@@ -739,10 +739,10 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
         ]
         let fullCat = buildModelCatalog(from: sampleRaw, current: "gemini-4-neon-high")
         check("catalog only reports discovery failure after an unsuccessful lookup",
-              ModelDiscovery.idle.caption(source: nil) == nil
-              && ModelDiscovery.loading.caption(source: nil) == nil
-              && ModelDiscovery.failed.caption(source: nil) == "Bundled · discovery unavailable"
-              && ModelDiscovery.loaded.caption(source: "live") == "Catalog · live")
+              ModelDiscovery.idle.caption == nil
+              && ModelDiscovery.loading.caption == nil
+              && ModelDiscovery.failed.caption == "Couldn't refresh the list. These are the built-in models."
+              && ModelDiscovery.loaded.caption == nil)
         let extra = [("OpenCode default", "opencode"), ("Vendor model", "opencode:vendor/small")]
         let group = buildModelCatalog(from: extra, current: "opencode").first
         check("catalog search by name and id keeps provider defaults automatic",
@@ -854,6 +854,7 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
         let autoArgs = fallbackCLIArgs(resolvedCustom, explicit: false)
         let cliArgs = fallbackCLIArgs(resolvedCustom, explicit: true)
         let noFbArgs = fallbackCLIArgs([], explicit: true)
+        checkModelPicker(fbRaw, check: check)
         let nowEpoch: TimeInterval = 2_000_000_000
         let sampleUsage: [[String: Any]] = [
             ["id": "claude", "at": nowEpoch - 20, "windows": [["label": "5h", "pct": 100.0, "resets": nowEpoch + 600]]],
@@ -897,12 +898,12 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
               && autoCapable[0].model == "gemini-4-neon-high" && autoCapable[1].model == "gpt-6.2-sol"
               && autoFast.map(\.harness) == ["agy", "codex"]
               && autoFast[0].model == "gemini-3.8-flash-medium" && autoFast[1].model == "gpt-6-luna" && autoFast[1].effort == "low"
-              && resolvedCustom.map(\.harness) == ["codex", "agy"]
-              && savedSameProvider.map(\.model) == ["claude-haiku-5-5", "gpt-6.2-sol", "gemini-4-neon-high"]
+              && resolvedCustom.map(\.harness) == ["codex", "agy", "codex"]
+              && savedSameProvider.map(\.model) == ["claude-haiku-5-5", "gpt-6.2-sol", "gemini-4-neon-high", "gpt-6-luna"]
               && afterSwitch?.first?.harness == "claude" && afterSwitch?.first?.model == "claude-opus-5-5"
               && afterEmptySwitch == []
               && autoArgs == ""
-              && cliArgs == " --fallback 'gpt-6.2-sol@high' --fallback 'gemini-4-neon-high@high'"
+              && cliArgs == " --fallback 'gpt-6.2-sol@high' --fallback 'gemini-4-neon-high@high' --fallback 'gpt-6-luna@low'"
               && noFbArgs == " --no-fallback"
               && cappedHarnessesFromUsage(sampleUsage, now: nowEpoch) == Set(["claude"])
               && cappedHarnessesFromUsage([["id": "claude", "subscriptions": [

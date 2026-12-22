@@ -264,6 +264,7 @@ final class UITestServer {
         case "dashboard", "mc", "center": return app.window
         case "terminal", "term", "basement", "pipe": return app.termWindow
         case "settings": return app.settingsWindow
+        case "modelPicker": return app.modelPickerWindow
         case "chat": return app.chatWindow  // the chat popped out into its own window (popChat)
         case "orb": return app.termOrb  // the floating orb's own panel
         case "palette": return app.palettePanel  // the native Command Palette's panel, while it's up
@@ -653,7 +654,8 @@ final class UITestServer {
                       "speech": Speech.shared.kind, "speechVoice": LiveAPI.of(Speech.shared.kind)?.voice ?? "",
                       "minX": round1(xs.map(\.minX).min() ?? 0), "maxX": round1(xs.map(\.maxX).max() ?? 0)])
             case "models":  // --text "name\tid" lines: added to the model list as `harness.py models` lists them (call again until `loading` is false:
-                // a list still loading replaces it); --fallbacks [[harness, model, effort]]: the chat model's, as saved; --resetFallbacks true: restore nil
+                // a list still loading replaces it); --fallbacks [[harness, model, effort]]: the chat model's, as saved; --resetFallbacks true: restore nil;
+                // --failed true|false: as when the list couldn't be read, or could
                 let c = app.greenlight
                 if let f = req["fallbacks"] as? [[String]] {
                     guard f.allSatisfy({ $0.count >= 2 }) else { return done(["ok": false, "error": "fallback needs [harness, model]"]) }
@@ -672,7 +674,33 @@ final class UITestServer {
                     c.telemetry.uitestCatalogInjected = true
                     if c.modelDiscovery != .loading { c.modelDiscovery = .loaded }  // --uitest only: keep later onAppear loadModels() from overwriting injected items
                 }
+                if let failed = req["failed"] as? Bool { c.modelDiscovery = failed ? .failed : .loaded }
                 done(["ok": true, "loading": c.modelDiscovery == .loading, "loaded": c.modelDiscovery == .loaded, "models": c.availableModels.count])
+            case "modelPicker":  // --path chat|pages|fullsend: opens it on that setting; --to all|favorites|<maker>, --text <query>, --favorites [[model, effort]],
+                // --more true: all of each maker's models; --reset true: closes it. Always: what the setting holds, and `drawn`: the tags in the window
+                let c = app.greenlight, ui = ModelPickerState.shared
+                func on<T>(_ key: ReferenceWritableKeyPath<Core, T>) -> Binding<T> { Binding(get: { c[keyPath: key] }, set: { c[keyPath: key] = $0 }) }
+                switch req["path"] as? String {
+                case "chat": app.openModelPicker(ModelPickerRequest(title: "Chat model", model: on(\.model), effort: on(\.effort), fallbacks: on(\.modelFallbacks)))
+                case "pages": app.openModelPicker(ModelPickerRequest(title: "Workspace pages", model: on(\.designModel), effort: on(\.designEffort), fallbacks: on(\.designFallbacks), allowedHarnesses: writerHarnesses, tier: .fast))
+                case "fullsend": app.openModelPicker(ModelPickerRequest(title: "Full send model", model: on(\.fsModel), effort: on(\.fsEffort)))
+                default: break
+                }
+                if let f = req["favorites"] as? [[String]] { c.settings.modelFavorites = f.filter { $0.count == 2 }.map { ModelFavorite(model: $0[0], effort: $0[1]) } }
+                if let to = req["to"] as? String { ui.filter = to == "all" ? .all : to == "favorites" ? .favorites : ModelManufacturer(rawValue: to).map { .maker($0) } ?? .all }
+                if let q = req["text"] as? String { ui.query = q }
+                if let more = req["more"] as? Bool { ui.expanded = more ? Set(ModelManufacturer.allCases) : [] }
+                if req["reset"] as? Bool == true { ui.close() }
+                let chain = ui.request?.chain()  // what's saved; `drawn` is what the window shows
+                var drawn = [String]()
+                _ = UITestServer.firstView(in: app.modelPickerWindow) { v in
+                    if v is UITestTag.TagView, let id = v.identifier?.rawValue { drawn.append(id) }
+                    return false
+                }
+                done(["ok": true, "open": ui.request != nil || ui.chain != nil, "visible": app.modelPickerWindow.isVisible, "title": app.modelPickerWindow.title,
+                      "chain": (chain?.entries ?? []).map { [$0.model, $0.effort] }, "automatic": chain?.automatic ?? false,
+                      "missing": (chain?.entries ?? []).map(\.model).filter { !c.modelDiscovery.lists($0, in: c.availableModels) },
+                      "favorites": c.settings.modelFavorites.map { [$0.model, $0.effort] }, "drawn": drawn, "query": ui.query])
             case "closeSettings":
                 app.greenlight.settingsOpen = false
                 app.settingsWindow.orderOut(nil)
@@ -984,9 +1012,9 @@ final class UITestServer {
                 app.flushTermStates()
                 app.allCenters.forEach { $0.core.flushPersistence() }
                 done(["ok": true])
-            case "close":  // --window l1:<id>, view:<name>, dashboard or terminal (the main ones hide): its close button
+            case "close":  // --window l1:<id>, view:<name>, modelPicker, dashboard or terminal (the main ones hide): its close button
                 let t = req["window"] as? String ?? ""
-                guard t.contains(":") || t == "dashboard" || t == "terminal", let w = window(for: t, app: app) else { return done(["ok": false, "error": "no window"]) }
+                guard t.contains(":") || ["dashboard", "terminal", "modelPicker"].contains(t), let w = window(for: t, app: app) else { return done(["ok": false, "error": "no window"]) }
                 w.performClose(nil)
                 done(["ok": true, "l1": UITestServer.l1State(app)])
             case "activate":  // --window W: the app active with W key, as a click on W leaves it on a desktop (--uitest never is otherwise)
@@ -1493,7 +1521,14 @@ extension UITestServer {
     /// view (SwiftUI's KeyViewProxy, in the order SwiftUI made them): Floors#0–2 Center, Basement, Pipe; GlanceView#4–5 Center, Basement.
     /// "<Class>~n": the n-th in reading order (top to bottom, then left to right; negative from the end), for a view whose
     /// controls come and go: InboxOverlay~-1 the inbox footer's Clear all, ~-2 the last Answered row's Ask again.
+    /// "segment:n": the n-th of equal parts of the window's first segmented control. Wide labels move the segments: check what it chose.
     static func viewFrame(_ win: NSWindow, _ spec: String) -> NSRect? {
+        if spec.hasPrefix("segment:") {
+            guard let n = Int(spec.dropFirst(8)), let v = UITestServer.firstView(in: win, where: { $0 is NSSegmentedControl }) as? NSSegmentedControl,
+                  (0..<v.segmentCount).contains(n) else { return nil }
+            let f = v.convert(v.bounds, to: nil), w = f.width / CGFloat(v.segmentCount)
+            return NSRect(x: f.minX + w * CGFloat(n), y: f.minY, width: w, height: f.height)
+        }
         if spec.hasPrefix("id:") {
             let id = String(spec.dropFirst(3))
             guard let v = UITestServer.firstView(in: win, where: { $0.identifier?.rawValue == id }) else { return nil }

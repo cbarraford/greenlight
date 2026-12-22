@@ -336,6 +336,9 @@ def test_model_selector_swift_contracts():
 
     # Command Line Tools swiftc has no SwiftUI macro plugin: @State and @Observable are disallowed
     assert "@State " not in selector_src and "@Observable" not in selector_src
+    picker_src = _read("app/Sources/ModelPicker.swift")
+    assert "@State " not in picker_src and "@Observable" not in picker_src
+    assert "delegate.openModelPicker(request)" in selector_src  # the row's button opens the picker's window
     # All 6 Settings model selectors use the shared component (Chat model, Naming model, Workspace pages, Next-step suggestions,
     # Full send model, and each prompt button's own agent in Repositories › Prompts)
     selector_calls = re.findall(r"ModelSelector\([^)]*title:\s*\"([^\"]+)\"", views_src)

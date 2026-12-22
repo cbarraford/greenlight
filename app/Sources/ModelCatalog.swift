@@ -3,9 +3,13 @@ import Foundation
 enum ModelDiscovery {
     case idle, loading, loaded, failed
 
-    func caption(source: String?) -> String? {
-        if let source { return "Catalog · \(source)" }
-        return self == .failed ? "Bundled · discovery unavailable" : nil
+    var caption: String? { self == .failed ? "Couldn't refresh the list. These are the built-in models." : nil }
+
+    /// Whether `model` is in the list. True until the list has loaded: a missing model means nothing before that.
+    func lists(_ model: String, in raw: [(String, String)]) -> Bool {
+        // An id that names its effort must be there at that effort: one level can go while another stays
+        let want = routeModel(model), key = modelRouteKey(model), anyEffort = splitBakedEffort(id: model, name: "").bakedEffort == nil
+        return self != .loaded || raw.contains { routeModel($0.1) == want || (anyEffort && modelRouteKey($0.1) == key) }
     }
 }
 
@@ -392,6 +396,14 @@ struct ModelChoice: Identifiable, Equatable, Sendable {
         bakedVariants.first { $0.value == modelId }?.key
     }
 
+    /// Without the efforts whose id isn't in `live`, unless none is: a saved one still matches, but isn't chosen again.
+    func offering(_ live: Set<String>) -> ModelChoice {
+        let on = supportedEfforts.filter { bakedVariants[$0].map(live.contains) ?? true }
+        return on.isEmpty ? self : ModelChoice(id: id, name: name, manufacturer: manufacturer, harness: harness, icon: icon, bakedVariants: bakedVariants, supportedEfforts: on)
+    }
+    /// Whether there's another effort to change `effort` to.
+    func hasOtherEffort(than effort: String) -> Bool { supportedEfforts.contains { $0 != effort } }
+
     /// Concrete `(modelId, effort)` pair when choosing this model with `desiredEffort`.
     func resolve(desiredEffort: String) -> (modelId: String, effort: String) {
         guard !supportedEfforts.isEmpty else { return (id, desiredEffort) }
@@ -485,9 +497,9 @@ enum ModelTier: Sendable {
     case fast
 }
 
-/// One per-provider (per-harness) fallback model + effort entry, used when the primary hits a 5-hour or weekly cap.
+/// One failover: a model and its effort, used when the one before it hits a 5-hour or weekly cap.
 struct ModelFallback: Codable, Equatable, Hashable, Sendable, Identifiable {
-    var id: String { harness }
+    var id: String { modelRouteKey(model) }
     let harness: String
     var model: String
     var effort: String
@@ -551,13 +563,13 @@ func defaultFallbackChoice(for harness: String, in rawOptions: [(String, String)
     return ModelFallback(harness: harness, model: resolved.modelId, effort: picked.supportedEfforts.isEmpty ? "" : resolved.effort)
 }
 
-/// Reads saved per-provider fallbacks from `ud` (`nil` means unset: use automatic per-provider defaults).
+/// Reads saved fallbacks from `ud` (`nil` means unset: use automatic per-provider defaults).
 func savedModelFallbacks(_ key: String) -> [ModelFallback]? {
     guard let data = ud.data(forKey: key), let list = try? JSONDecoder().decode([ModelFallback].self, from: data) else { return nil }
     return list.filter { !$0.harness.isEmpty && !$0.model.isEmpty }
 }
 
-/// Persists optional per-provider fallbacks to `ud` (`nil` clears back to automatic defaults).
+/// Persists optional fallbacks to `ud` (`nil` clears back to automatic defaults).
 func persistModelFallbacks(_ fallbacks: [ModelFallback]?, forKey key: String) {
     if let fallbacks, let data = try? JSONEncoder().encode(fallbacks) {
         ud.set(data, forKey: key)
@@ -566,7 +578,7 @@ func persistModelFallbacks(_ fallbacks: [ModelFallback]?, forKey key: String) {
     }
 }
 
-/// Active ordered fallback chain. Automatic defaults use other providers, and a saved choice can also use another model on the primary provider.
+/// Active ordered fallback chain. Automatic defaults use one model on each other provider; a saved chain can hold any number per provider.
 func resolvedModelFallbacks(
     saved: [ModelFallback]?,
     primaryModel: String,
@@ -591,12 +603,10 @@ func resolvedModelFallbacks(
     }
     var seen = Set<String>()
     var out = [ModelFallback]()
-    let primary = routeModel(primaryModel)
+    let primary = modelRouteKey(primaryModel)
     for fb in saved where !fb.model.isEmpty {
-        let candidate = routeModel(fb.model)
-        if candidate.harness == primary.harness && candidate.id == primary.id { continue }
         if let allowed = allowedHarnesses, !allowed.contains(fb.harness) { continue }
-        guard seen.insert(fb.harness).inserted else { continue }
+        guard fb.id != primary, seen.insert(fb.id).inserted else { continue }
         out.append(fb)
     }
     return out
@@ -728,4 +738,214 @@ func isAuthErrorText(_ text: String) -> Bool {
     // Antigravity signed out: its exact stderr and result lines (harness_limits.AUTH_ERR_RE), never git's "Authentication failed"
     text.range(of: #"not logged in|login expired|invalid api key|authentication_error|Please run /login|Error: authentication required\. Run 'agy'|authentication failed or timed out"#,
                options: [.regularExpression, .caseInsensitive]) != nil
+}
+
+// MARK: Model picker (ModelPicker.swift): clean names, one row per model, the ordered chain
+
+/// `model` without its harness and baked effort; "" for a harness's own default.
+private func modelBase(_ model: String) -> String {
+    let id = routeModel(model).id ?? ""  // the harness prefix goes first: "agy:x-high" and "x-high" are one model
+    return harnessOf(model) == "agy" ? effortSuffixes.first(where: id.hasSuffix).map { String(id.dropLast($0.count)) } ?? id : id
+}
+
+/// One model on one harness, whatever its effort: what makes two failovers the same.
+func modelRouteKey(_ model: String) -> String { "\(routeModel(model).harness)|\(modelBase(model))" }
+
+/// One model whichever harness runs it: its id without the harness, provider path, date and effort, in one spelling
+/// ("agy:claude-opus-5-5-high", "opencode:opencode/claude-opus-5.5" → "claude-opus-5.5").
+func modelKey(_ model: String) -> String {
+    let path = modelBase(model).lowercased()
+    guard !path.isEmpty else { return harnessOf(model) }  // a harness's own default
+    var slug = path.split(separator: "/").last.map(String.init) ?? path
+    if path.contains("minimax/"), !slug.hasPrefix("minimax") { slug = "minimax-" + slug }
+    if slug.hasPrefix("duo-chat-") { slug = String(slug.dropFirst(9)) }  // GitLab's names for other makers' models
+    if ["opus-", "sonnet-", "haiku-", "fable-"].contains(where: slug.hasPrefix) { slug = "claude-" + slug }
+    for (pattern, with) in [(#"-20\d{6}$"#, ""), (#"(?<=-)(\d{1,2})-(\d{1,2})(?=-|$)"#, "$1.$2"), (#"^(qwen|hy)(?=\d)"#, "$1-")] {
+        slug = slug.replacingOccurrences(of: pattern, with: with, options: .regularExpression)
+    }
+    return slug
+}
+
+private let modelWords = ["gpt": "GPT", "oss": "OSS", "glm": "GLM", "deepseek": "DeepSeek", "minimax": "MiniMax", "mimo": "MiMo", "longcat": "LongCat",
+                          "tts": "TTS", "it": "IT", "vl": "VL", "ai": "AI"]
+
+/// The picker's name for a model, one pattern for all: brand, version, variant ("GPT 6.3 Astra", "Claude Opus 5.5", "DeepSeek V4 Pro").
+func cleanModelName(_ model: String) -> String {
+    let key = modelKey(model)
+    if knownHarnesses.contains(key) { return "\(harnessDisplayName(key)) default" }
+    return key.split { $0 == "-" || $0 == "_" }.map { part in
+        let w = String(part)
+        if let known = modelWords[w] { return known }
+        if w.range(of: #"^([vkm]\d[\d.]*|a?\d+b)$"#, options: .regularExpression) != nil { return w.uppercased() }
+        return w.prefix(1).uppercased() + w.dropFirst()
+    }.joined(separator: " ")
+}
+
+/// What runs a model id, for the "Runs through" choice: the harness, and OpenCode's provider when it isn't its own.
+func modelRouteName(_ model: String) -> String {
+    let name = harnessDisplayName(harnessOf(model))
+    guard harnessOf(model) == "opencode", let id = routeModel(model).id, let slash = id.firstIndex(of: "/") else { return name }
+    let provider = String(id[..<slash])
+    let known = ["opencode": "", "opencode-go": " Go", "openai": " via OpenAI", "google": " via Google", "gitlab": " via GitLab", "cloudflare-ai-gateway": " via Cloudflare", "openrouter": " via OpenRouter"]
+    return name + (known[provider] ?? " via \(provider.prefix(1).uppercased() + provider.dropFirst())")
+}
+
+/// One row in the picker: a model and every harness that can run it, best first.
+struct ModelRow: Identifiable, Equatable, Sendable {
+    let id: String
+    let name: String
+    let maker: ModelManufacturer
+    var routes: [ModelChoice]
+    /// Shown before "Show more models": the newest of its family, on a harness of its maker's when there is one.
+    var featured = true
+
+    func route(for model: String) -> ModelChoice? { routes.first { $0.matches(modelId: model) } }
+    /// The best route that's `offered` as it would be saved: one can be listed, but not at any effort its ids name.
+    func onOffer(effort: String, _ offered: (String) -> Bool) -> ModelFallback? {
+        routes.lazy.map { $0.resolve(desiredEffort: effort) }.first { offered($0.modelId) }.map { ModelChain.entry($0.modelId, $0.effort) }
+    }
+
+    /// Every word of `query` is in the maker, the name or a route.
+    func matches(_ query: String) -> Bool {
+        let text = ([maker.name, name, id] + routes.map { modelRouteName($0.id) }).joined(separator: " ")
+        return query.split(whereSeparator: \.isWhitespace).allSatisfy { text.localizedCaseInsensitiveContains(String($0)) }
+    }
+}
+
+/// The end of a picker row: what runs `pick`, or that nothing does now. A favorite starts with its effort.
+func modelRowDetail(_ pick: ModelFallback, favorite: Bool, offered: Bool) -> String {
+    let effort = favorite && !pick.effort.isEmpty ? effortName(pick.effort) + ", " : ""
+    return effort + (offered ? modelRouteName(pick.model) : effort.isEmpty ? "Not offered now" : "not offered now")
+}
+
+/// The note on a chain entry that can't run now. `instead`: an id that can. It says "as saved", not what's gone: the tool, the effort or the id.
+func modelGoneNote(instead: String?) -> String {
+    instead.map { "Not offered as saved now. \(modelRouteName($0)) has this model." } ?? "No tool offers this model now."
+}
+
+/// Who makes `model`, whichever harness runs it.
+func modelMaker(_ model: String) -> ModelManufacturer {
+    let key = modelKey(model)
+    if key.hasPrefix("claude") { return .anthropic }
+    if key.hasPrefix("gpt-") || key.hasPrefix("text-embedding-") { return .openai }
+    if key.hasPrefix("gemini") || key.hasPrefix("gemma") || key.hasPrefix("lyria") { return .google }
+    return .of(model)
+}
+
+/// (family, version) of a model key: "gpt-6.3-astra" → ("gpt-astra", "6.3").
+private func modelFamily(_ key: String) -> (family: String, version: String) {
+    var words = key.split(separator: "-").map(String.init)
+    guard let i = words.firstIndex(where: { $0.range(of: #"^[vkm]?\d[\d.]*$"#, options: .regularExpression) != nil }) else { return (key, "") }
+    let version = words.remove(at: i)
+    return (words.joined(separator: "-"), version)
+}
+
+/// The picker's rows, by maker, most capable first. `using` (the chain's models and the favorites) are always listed, even if no harness offers them now.
+func buildModelRows(from raw: [(String, String)], using: [String], where keep: (String) -> Bool = { _ in true }) -> [ModelRow] {
+    var list = raw.filter { keep($0.1) }
+    for id in using where !id.isEmpty && keep(id) && !list.contains(where: { $0.1 == id }) { list.append((id, id)) }
+    var rows = [ModelRow](), at = [String: Int]()
+    let live = Set(raw.map(\.1))
+    for choice in buildModelCatalog(from: list, current: "").flatMap(\.choices).map({ $0.offering(live) }) {
+        let key = modelKey(choice.id)
+        if let i = at[key] { rows[i].routes.append(choice); continue }
+        at[key] = rows.count
+        rows.append(ModelRow(id: key, name: cleanModelName(choice.id), maker: modelMaker(choice.id), routes: [choice]))
+    }
+    let offered = Set(raw.map { modelRouteKey($0.1) })
+    for i in rows.indices {  // routes on offer first, then the maker's own CLI; the sort keeps the list's order within one harness
+        rows[i].routes = rows[i].routes.enumerated().sorted { a, b in
+            let live = offered.contains(modelRouteKey(a.element.id))
+            if live != offered.contains(modelRouteKey(b.element.id)) { return live }
+            let x = harnessFallbackOrder.firstIndex(of: a.element.harness) ?? .max, y = harnessFallbackOrder.firstIndex(of: b.element.harness) ?? .max
+            return x == y ? a.offset < b.offset : x < y
+        }.map(\.element)
+    }
+    return ModelManufacturer.allCases.flatMap { maker -> [ModelRow] in
+        var mine = rows.filter { $0.maker == maker }
+        let own = mine.filter { $0.routes.contains { writerHarnesses.contains($0.harness) } }
+        var newest = [String: String]()
+        for r in maker == .other || own.isEmpty ? mine : own {
+            let f = modelFamily(r.id)
+            if newest[f.family].map({ $0.compare(f.version, options: .numeric) == .orderedAscending }) ?? true { newest[f.family] = f.version }
+        }
+        for i in mine.indices {
+            let r = mine[i], f = modelFamily(r.id)
+            mine[i].featured = knownHarnesses.contains(r.id) || using.contains { r.route(for: $0) != nil }
+                || (newest[f.family] == f.version && (maker == .other || own.isEmpty || own.contains { $0.id == r.id }))
+        }
+        // Families in the list's order, the newest of each first
+        var first = [String: Int]()
+        let keyed = mine.enumerated().map { i, r -> (row: ModelRow, family: Int, version: String, at: Int) in
+            let f = modelFamily(r.id), family = first[f.family] ?? i
+            first[f.family] = family
+            return (r, family, f.version, i)
+        }
+        return keyed.sorted { a, b in
+            if a.family != b.family { return a.family < b.family }
+            let order = a.version.compare(b.version, options: .numeric)
+            return order == .orderedSame ? a.at < b.at : order == .orderedDescending
+        }.map(\.row)
+    }
+}
+
+/// What a model setting holds: the model it uses, then its failovers in order. `automatic`: greenlight picks the failovers.
+struct ModelChain: Equatable, Sendable {
+    private(set) var entries: [ModelFallback]
+    private(set) var automatic: Bool
+    let effort: String  // the setting's own, also when its model takes none: what a model new to the chain starts with
+
+    init(model: String, effort: String, failovers: [ModelFallback]?) {
+        self.effort = effort
+        entries = [Self.entry(model, effort)] + (failovers ?? []).map { Self.entry($0.model, $0.effort) }
+        automatic = failovers == nil
+    }
+
+    /// `effort` as the model takes it: the one in its id, "" when it takes none.
+    static func entry(_ model: String, _ effort: String) -> ModelFallback {
+        let baked = splitBakedEffort(id: model, name: "").bakedEffort
+        return ModelFallback(harness: harnessOf(model), model: model, effort: baked ?? (modelSupportsEffort(model) ? effort : ""))
+    }
+
+    var failovers: [ModelFallback]? { automatic ? nil : Array(entries.dropFirst()) }
+    func index(of key: String) -> Int? { entries.firstIndex { modelKey($0.model) == key } }
+    /// The entry `pick` stands for: on its own route first (a chain saved before the picker can have the model on two routes).
+    func index(for pick: ModelFallback) -> Int? { entries.firstIndex { $0.id == pick.id } ?? index(of: modelKey(pick.model)) }
+
+    /// What a picker row takes: the favorite as starred, else the model as the chain has it, else its best route. A route in the
+    /// chain that isn't `offered` now gives way to one that is.
+    func pick(_ row: ModelRow, _ favorite: ModelFavorite?, offered: (String) -> Bool) -> ModelFallback {
+        if let favorite { return Self.entry(favorite.model, favorite.effort) }
+        let saved = entries.filter { modelKey($0.model) == row.id }
+        if let live = saved.first(where: { offered($0.model) }) { return live }
+        let want = saved.first.flatMap { $0.effort.isEmpty ? nil : $0.effort } ?? effort
+        if let best = row.onOffer(effort: want, offered) ?? saved.first { return best }
+        let to = row.routes[0].resolve(desiredEffort: want)
+        return Self.entry(to.modelId, to.effort)
+    }
+
+    /// Makes `pick` the model, at its own effort and route: moved up if the chain has the model already, else in place of the current one.
+    mutating func use(_ pick: ModelFallback) {
+        guard let i = index(for: pick) else { entries[0] = pick; return }
+        entries.remove(at: i)
+        entries.insert(pick, at: 0)
+    }
+    /// A failover after the others; the chain is then the user's own.
+    mutating func add(_ pick: ModelFallback) {
+        guard index(of: modelKey(pick.model)) == nil else { return }
+        automatic = false
+        entries.append(pick)
+    }
+    /// Removing the model itself promotes the next one. The last entry stays.
+    mutating func remove(at i: Int) {
+        if entries.count > 1, entries.indices.contains(i) { entries.remove(at: i) }
+    }
+    mutating func move(_ i: Int, by step: Int) {
+        if entries.indices.contains(i), entries.indices.contains(i + step) { entries.swapAt(i, i + step) }
+    }
+    /// Another effort or route for entry `i`; ignored when another entry is that model on that route.
+    mutating func replace(_ i: Int, with pick: ModelFallback) {
+        if entries.indices.contains(i), !entries.enumerated().contains(where: { $0 != i && $1.id == pick.id }) { entries[i] = pick }
+    }
+    mutating func useAutomatic() { entries = [entries[0]]; automatic = true }
 }
