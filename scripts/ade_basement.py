@@ -161,10 +161,16 @@ def tmux(*args):
     return p.stdout
 
 
+# A pane tmux is still starting has no current folder yet, or the tmux server's own (it runs as "tmux" until its exec, after
+# its chdir): a scan then would miss an agent just launched or revived, so read the folder it was started in.
+_PANE_CWD = ("#{?#{||:#{?pane_current_path,0,1},#{==:#{pane_current_command},tmux}},"
+             "#{pane_start_path},#{pane_current_path}}")
+
+
 def panes(cmd=False):
     """Every pane: handle (%id), session, folder, title, last activity (s; a redraw counts), cmd: also what runs in it
     (#{pane_current_command}), created: when its session started (s), the one thing a redraw can't move."""
-    f = SEP.join(("#{pane_id}", "#{session_name}", "#{pane_current_path}", "#{pane_title}", "#{window_activity}",
+    f = SEP.join(("#{pane_id}", "#{session_name}", _PANE_CWD, "#{pane_title}", "#{window_activity}",
                   "#{pane_current_command}", "#{session_created}", "#{pane_pid}"))
     out = []
     for l in tmux("list-panes", "-a", "-F", f).splitlines():

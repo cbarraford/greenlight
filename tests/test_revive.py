@@ -409,6 +409,36 @@ def _wait_cmd(session, want, secs=20):
 
 
 @pytest.mark.skipif(not shutil.which("tmux"), reason="needs tmux")
+def test_a_pane_still_starting_is_in_the_folder_it_was_started_in(home, monkeypatch, tmp_path):
+    """Between fork and exec tmux gives a new pane no folder, or its server's: the scan after a revive missed the agent."""
+    monkeypatch.setattr(ab, "TMUX_SOCKET", f"gl-panecwd-{os.getpid()}")
+    w = tmp_path.resolve() / "w"
+    w.mkdir()
+
+    def cwd_of(session, want):
+        end = time.time() + 10
+        while (got := {p["session"]: p["cwd"] for p in ab.panes()}.get(session)) != want and time.time() < end:
+            time.sleep(0.05)
+        return got
+
+    try:
+        ab.tmux("new-session", "-d", "-s", "moved", "-c", str(w), "cd / && exec sleep 300")
+        assert cwd_of("moved", "/") == "/", "a running pane: where it is now"
+        ab.tmux("set-option", "-g", "remain-on-exit", "on")
+        ab.tmux("new-session", "-d", "-s", "none", "-c", str(w), "exit 0")  # a dead pane has no current folder either
+        end = time.time() + 10
+        while ab.tmux("display-message", "-p", "-t", "none", "#{pane_current_path}").strip() and time.time() < end:
+            time.sleep(0.05)
+        assert cwd_of("none", str(w)) == str(w), "no folder yet"
+        if sys.platform == "linux" and shutil.which("bash"):  # macOS reads the name from the executable, not argv[0]
+            ab.tmux("new-session", "-d", "-s", "forked", "-c", str(w), "cd / && exec bash -c 'exec -a tmux sleep 300'")
+            _wait_cmd("forked", "tmux")
+            assert cwd_of("forked", str(w)) == str(w), "not exec'd yet: the server's folder"
+    finally:
+        subprocess.run(["tmux", "-L", ab.TMUX_SOCKET, "kill-server"], capture_output=True)
+
+
+@pytest.mark.skipif(not shutil.which("tmux"), reason="needs tmux")
 def test_real_tmux_server_death(home, monkeypatch, tmp_path):
     """A real tmux server on a scratch socket: an agent recorded, the server killed, back in its own session both ways
     (nothing open; the app's tab reopened first as a bare shell), immediately visible as working in worktrees() even
