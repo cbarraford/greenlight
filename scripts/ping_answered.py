@@ -13,7 +13,9 @@ from the screen, in the same session of the same pane.
 """
 from __future__ import annotations
 
+import json
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -22,14 +24,20 @@ import ade_common  # noqa: E402
 import diag  # noqa: E402
 
 WAITING = "agent is waiting"  # how greenlight.waiting_action starts: the row is yours because of its agent's prompt
-_ANSWERED: dict[str, tuple[Any, ...]] = {}  # workspace id -> the ask already proved answered, until a scan replaces it
+_ANSWERED: dict[str, tuple[Any, ...]] = {}  # workspace id -> (the scan, the ask it read) already proved answered
+_ON_SCREEN: dict[str, tuple[Any, ...]] = {}  # workspace id -> the ask its live listing showed too, so its going can be seen
 _FINISHING: dict[str, tuple[Any, Any]] = {}  # workspace id -> the pane whose answered turn still runs
+_TRUST: dict[str, tuple[Any, Any]] = {}  # workspace id -> the pane last seen on a trust prompt
 
 
-def _agent(w: dict[str, Any], pane: tuple[Any, Any]) -> dict[str, Any] | None:
+def _agent(w: dict[str, Any], pane: tuple[Any, Any] | None) -> dict[str, Any] | None:
     """The live agent in that pane, in the same session of it."""
-    return next((a for a in w.get("agents") or [] if isinstance(a, dict) and pane[0] and a.get("paneKey") == pane[0]
+    return next((a for a in w.get("agents") or [] if isinstance(a, dict) and pane and pane[0] and a.get("paneKey") == pane[0]
                  and (pane[1] is None or a.get("createdAt") == pane[1])), None)
+
+
+def _waits(w: dict[str, Any]) -> bool:
+    return any(isinstance(a, dict) and a.get("state") == "waiting" for a in w.get("agents") or [])
 
 
 def _ask(agent: dict[str, Any]) -> tuple[Any, ...]:
@@ -47,45 +55,62 @@ def _login(ag: dict[str, Any], kind: str) -> str | None:
     return ade_basement._agent_home(ag.get("session"), kind)
 
 
+def _prompt_gone(ag: dict[str, Any]) -> bool:
+    """The prompt left the agent's screen. Another ADE's screen isn't read here: its scan says."""
+    if not (ag.get("handle") and str(ag.get("paneKey")).startswith("basement:")):
+        return False
+    import ade_basement  # noqa: PLC0415
+    return ade_basement.prompt_gone(ag["handle"], str(ag.get("agentType") or ""))
+
+
 def proved(row: dict[str, Any], w: dict[str, Any]) -> bool:
     """Whether the agent the scan found waiting in row has been answered since, by the live listing's worktree w."""
-    pane_key, created, asked, said_h, *_ = _ask(row["agent"])
-    ag = _agent(w, (pane_key, created))
-    if not ag or any(isinstance(a, dict) and a.get("state") == "waiting" for a in w.get("agents") or []):
+    ask = _ask(row["agent"])
+    ag = _agent(w, (ask[0], ask[1]))
+    if ag and ag.get("state") == "waiting":
+        _ON_SCREEN[row["id"]] = ask
+    if not ag or _waits(w):
         return False  # gone, or something there still waits on you
-    kind = str(ag.get("agentType") or "")
+    kind, asked, said_h = str(ag.get("agentType") or ""), ask[2], ask[3]
     if asked and asked != "reply":
-        if not (ag.get("handle") and str(pane_key).startswith("basement:")):
-            return False  # another ADE's screen: its scan says
-        import ade_basement  # noqa: PLC0415
-        return ade_basement.prompt_gone(ag["handle"], kind)
-    if not said_h or ade_common.said_hash(ag.get("said")) == said_h:
-        return False  # still on the reply that asked
-    return ade_common.agent_answered(kind, row["path"], said_h, since_ms=ag.get("createdAt"), login=_login(ag, kind),
-                                     session_id=ag.get("sessionId"))
+        return _prompt_gone(ag)
+    if said_h and ade_common.said_hash(ag.get("said")) != said_h and ade_common.agent_answered(
+            kind, row["path"], said_h, since_ms=ag.get("createdAt"), login=_login(ag, kind), session_id=ag.get("sessionId")):
+        return True
+    # A prompt the scan could only call waiting. A pick from Claude's menus leaves no prompt in its transcript, and an agent
+    # with no reply on record has none to read. Any other question is part of a reply, and only the transcript answers it.
+    return not asked and (kind == "claude" or not said_h) and _ON_SCREEN.get(row["id"]) == ask and _prompt_gone(ag)
 
 
-def _close(wid: str, asked: Any, pings: dict[str, Any]) -> None:
-    """Resolve the open question about this agent's prompt; another one asked under the workspace's id stays."""
-    import decisions  # noqa: PLC0415
+def _resolve(key: str, rec: dict[str, Any]) -> None:
     import greenlight  # noqa: PLC0415
     import ping_validity  # noqa: PLC0415
+    greenlight.resolve(key, "its agent was answered", only=rec)
+    diag.event("ping_clear", ping_kind=ping_validity.ping_kind_token(rec.get("kind")), via="answered", reason="agent_answered",
+               ws_h=diag.h(key.removeprefix("@trust:")))
+
+
+def _open(key: str) -> dict[str, Any] | None:
+    import decisions  # noqa: PLC0415
+    rec = next((r for r in reversed(decisions.load()) if r.get("key") == key and decisions.is_open(r)), None)
+    return None if rec and rec.get("user_reopened") else rec
+
+
+def _close(wid: str, ask: tuple[Any, ...], pings: dict[str, Any]) -> bool:
+    """Resolve the open question about that ask; another one asked under the workspace's id stays."""
+    import greenlight  # noqa: PLC0415
     import ws_state  # noqa: PLC0415
-    keys = [wid] + ([f"@trust:{wid}"] if asked == "trust" else [])
-    if not any(k in pings for k in keys):
-        return
-    recs = [r for r in decisions.load() if r.get("key") in keys and decisions.is_open(r)]
-    for key in keys:
-        rec = next((r for r in reversed(recs) if r["key"] == key), None)
-        if key not in pings or not rec or rec.get("user_reopened"):
-            continue
-        if key == wid and not (rec.get("kind") == "agent-waiting" and WAITING in str(rec.get("raw") or rec.get("question"))):
-            continue
-        greenlight.resolve(key, "its agent was answered")
-        diag.event("ping_clear", ping_kind=ping_validity.ping_kind_token(rec.get("kind")), via="answered", reason="agent_answered", ws_h=diag.h(wid))
-        if key == wid:  # orchestrate.phase_me's marker: the same words asked again are a new question
-            for name in (ws_state.safe(wid), ws_state.safe(wid) + ".generated"):
-                (greenlight.STATE / "me-pings" / name).unlink(missing_ok=True)
+    rec = _open(wid) if wid in pings else None
+    if not rec or rec.get("kind") != "agent-waiting" or WAITING not in str(rec.get("raw") or rec.get("question")):
+        return False
+    # A scan saves its rows before its tick asks about them. Read after the question, so a newer one always shows here.
+    rows = json.loads((greenlight.STATE / "last.json").read_text())["rows"]
+    if not any(r.get("id") == wid and _ask(r.get("agent") or {}) == ask for r in rows):
+        return False
+    _resolve(wid, rec)
+    for name in (ws_state.safe(wid), ws_state.safe(wid) + ".generated"):  # orchestrate.phase_me's marker: the same words
+        (greenlight.STATE / "me-pings" / name).unlink(missing_ok=True)  # asked again are a new question
+    return True
 
 
 def _rescan(path: str, reason: str) -> None:
@@ -96,8 +121,8 @@ def _rescan(path: str, reason: str) -> None:
         auto.drain_microticks()
 
 
-def _sweep_row(row: dict[str, Any], w: dict[str, Any], pings: dict[str, Any]) -> None:
-    wid, agent, nxt = row["id"], row.get("agent") or {}, row.get("next") or {}
+def _sweep_row(row: dict[str, Any], w: dict[str, Any], pings: dict[str, Any], scan: Any) -> None:
+    wid, nxt = row["id"], row.get("next") or {}
     if (pane := _FINISHING.get(wid)) and (ag := _agent(w, pane) or {}).get("state") != "working":
         del _FINISHING[wid]
         if ag:
@@ -105,31 +130,57 @@ def _sweep_row(row: dict[str, Any], w: dict[str, Any], pings: dict[str, Any]) ->
     if nxt.get("owner") != "me" or not str(nxt.get("action") or "").startswith(WAITING):
         _ANSWERED.pop(wid, None)
         return
-    ask = _ask(agent)
-    if _ANSWERED.get(wid) != ask:
-        _ANSWERED.pop(wid, None)
+    ask = _ask(row["agent"])
+    done = _ANSWERED.get(wid)
+    if done and (done[1:] != ask or _waits(w)):
+        done = None  # another question, or the same words asked again
+    if not done or done[0] != scan:
         if not proved(row, w):
+            _ANSWERED.pop(wid, None)
             return
-        _ANSWERED[wid] = ask
-        if (_agent(w, (ask[0], ask[1])) or {}).get("state") == "working":
-            _FINISHING[wid] = (ask[0], ask[1])
-        _close(wid, ask[2], pings)
-        _rescan(row["path"], "answer")
+        closed = _close(wid, ask, pings)
+        _ANSWERED[wid] = (scan, *ask)  # only now: a close that failed is tried again on the next frame
+        if closed or not done:
+            if (_agent(w, (ask[0], ask[1])) or {}).get("state") == "working":
+                _FINISHING[wid] = (ask[0], ask[1])
+            _rescan(row["path"], "answer")
     w["answered"] = True  # dashboard_rows.update_agent: the row waits on that scan, not on you
 
 
-def sweep(frame: Any, live: dict[str, tuple[dict[str, Any], Any]]) -> None:
-    """One stream frame's look at every workspace the last scan left waiting on you. Never fails the frame."""
+def _sweep_trust(key: str, live: dict[str, tuple[dict[str, Any], Any]]) -> None:
+    """A trust prompt's own question, asked at launch, before any scan has seen the agent wait."""
+    wid = key.removeprefix("@trust:")
+    w = live[wid][0] if wid in live else {}
+    on_it = next((a for a in w.get("agents") or [] if isinstance(a, dict) and (a.get("asking") or {}).get("kind") == "trust"), None)
+    if on_it:
+        _TRUST[wid] = (on_it.get("paneKey"), on_it.get("createdAt"))
+        return
+    ag = _agent(w, _TRUST.get(wid))
+    if ag and _prompt_gone(ag) and (rec := _open(key)):
+        _resolve(key, rec)
+        del _TRUST[wid]
+        _rescan(w.get("path") or wid, "answer")
+
+
+def _try(step: Callable[..., None], *args: Any) -> None:
+    """One workspace's transcript or lock never stops the others, or the frame."""
     try:
-        rows = frame.scan.get("rows") or []
+        step(*args)
+    except Exception as e:  # noqa: BLE001
+        diag.event("ping_answered", op="sweep", **diag.failure(e))
+
+
+def sweep(frame: Any, live: dict[str, tuple[dict[str, Any], Any]]) -> None:
+    """One stream frame's look at every workspace whose agent waits on you. Never fails the frame."""
+    try:
         import greenlight  # noqa: PLC0415
-        pings = greenlight.pinged()
+        pings, rows, scan = greenlight.pinged(), frame.scan.get("rows") or [], frame.scan.get("ts")
     except Exception as e:  # noqa: BLE001 - no scan yet, or an unreadable one: snapshot() says so
         diag.event("ping_answered", op="load", **diag.failure(e))
         return
-    for row in rows:
-        try:
-            if row.get("id") in live and row.get("path"):
-                _sweep_row(row, live[row["id"]][0], pings)
-        except Exception as e:  # noqa: BLE001 - one workspace's transcript or lock never stops the others
-            diag.event("ping_answered", op="sweep", **diag.failure(e))
+    for r in rows:
+        if r.get("id") in live and r.get("path"):
+            _try(_sweep_row, r, live[r["id"]][0], pings, scan)
+    for key in pings:
+        if key.startswith("@trust:"):
+            _try(_sweep_trust, key, live)

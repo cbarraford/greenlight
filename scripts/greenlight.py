@@ -3998,10 +3998,15 @@ def ping_cli(args):
     ping(" ".join(args), key, ws, kind, proactive)
 
 
-def resolve(key, why):
+def resolve(key, why, only=None):
+    """Close the open question under key. only: its decision record as the caller read it; one asked
+    under the key since then stays open (asking again can reopen the same record, so its id alone doesn't tell)."""
     _ensure_state_dir()
     with (STATE / "ping.lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        ask = ("id", "asked", "last_ts")
+        if only and not any(_mod("decisions").is_open(r) and all(r.get(k) == only.get(k) for k in ask) for r in _mod("decisions").load()):
+            return
         keys = _mod("decisions").resolve(key, why, lambda delivered: outbox({"resolve": delivered, "why": why}))
         pinged({k: t for k, t in pinged().items() if k not in keys})
 

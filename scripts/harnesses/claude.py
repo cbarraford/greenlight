@@ -24,8 +24,9 @@ CLAUDE_NO_CMD_RE = re.compile(r"Do you want to (?:make this edit|create)\b", re.
 _BASH_HEAD_RE = re.compile(r"\s*Bash command\s*", re.I)
 
 
-# user lines Claude Code writes itself: a background task that finished, a local command (/usage) and what it printed
-_NOT_YOU_RE = re.compile(r"\s*<(?:task-notification|command-name|local-command-)")
+# user lines Claude Code writes itself: a background task that finished, a local command (/usage; /goal starts a turn) and
+# what it printed. A skill you ran starts with <command-message> instead.
+_NOT_YOU_RE = re.compile(r"\s*(?:<task-notification|<command-name>(?!/goal\b)|<local-command-|\Z)")
 
 
 def claude_prompted(d: dict[str, Any]) -> bool:

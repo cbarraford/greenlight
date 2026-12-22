@@ -525,12 +525,12 @@ def claude_transcripts(path, login=None):
     return [f for root in ([Path(login) / "projects"] if login else claude_projects()) for f in (root / folder).glob("*.jsonl")]
 
 
-def _scan_turn_file(f, st, kind, scanner):
+def _scan_turn_file(f, st, kind, scanner, tail=TURN_TAIL):
     key = (kind, str(f), st.st_mtime, st.st_size)
     if key not in _TURNS:
         with f.open("rb") as fh:
-            fh.seek(max(0, st.st_size - TURN_TAIL))
-            lines = fh.read().split(b"\n")[1 if st.st_size > TURN_TAIL else 0:]  # a line cut by the seek is dropped
+            fh.seek(max(0, st.st_size - tail))
+            lines = fh.read().split(b"\n")[1 if st.st_size > tail else 0:]  # a line cut by the seek is dropped
         if len(_TURNS) >= 128:
             _TURNS.clear()
         _TURNS[key] = scanner(x.decode("utf-8", "replace") for x in lines if x.strip())
@@ -541,7 +541,7 @@ def claude_turn(path, since_ms=None, login=None, scan=("claude", claude_scan)):
     """claude_scan of the newest Claude transcript of a session in path: (pending AskUserQuestion block, last reply).
     since_ms: one written before then is another session's (the pane's own has said nothing yet). login: the directory of the
     login the pane runs under, where known: another login's agent in the same worktree never speaks for it.
-    scan: (cache name, reader) for another reading of that transcript (agent_answered)."""
+    scan: (cache name, reader[, bytes to read]) for another reading of that transcript (agent_answered)."""
     try:
         f = max(claude_transcripts(path, login), key=lambda f: f.stat().st_mtime)
         st = f.stat()
@@ -667,6 +667,9 @@ def said_hash(said):
     return hashlib.sha1(s.encode()).hexdigest()[:12] if s else ""
 
 
+ANSWER_TAIL = 8 << 20  # agent_answered reads further back: the answered turn may have read a screenshot or a long log already
+
+
 def agent_answered(kind, path, said_h, since_ms=None, login=None, *, session_id=None):
     """True only when the agent's transcript shows you prompted it after the reply said_h names: that reply is answered. The
     agent saying more by itself (a background task woke it), or a transcript that no longer holds the reply, proves nothing."""
@@ -683,7 +686,7 @@ def agent_answered(kind, path, said_h, since_ms=None, login=None, *, session_id=
                 asked, got = True, False
         return got
 
-    scan = (f"{kind}:{said_h}", answered)
+    scan = (f"{kind}:{said_h}", answered, ANSWER_TAIL)
     if kind == "agy":
         return agy_turn(path, since_ms, session_id=session_id, scan=scan) is True
     return (claude_turn if kind == "claude" else codex_turn)(path, since_ms, login, scan=scan) is True

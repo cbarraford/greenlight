@@ -5,6 +5,7 @@ import json
 import os
 import re
 from types import SimpleNamespace
+from unittest import mock
 
 import pytest
 
@@ -48,8 +49,8 @@ def rig(gl_home, tmp_path, monkeypatch):
     """A workspace whose agent asked ASK, as the last scan saw it, with its question open and a live listing to change."""
     monkeypatch.setattr(greenlight, "_OUTBOX_CACHE", None, raising=False)
     decisions.clear_cache()
-    ping_answered._ANSWERED.clear()
-    ping_answered._FINISHING.clear()
+    for memo in (ping_answered._ANSWERED, ping_answered._FINISHING, ping_answered._ON_SCREEN, ping_answered._TRUST):
+        memo.clear()
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude"))
     monkeypatch.setattr(ade_basement, "_agent_home", lambda session, kind: str(tmp_path / "claude"))
     drained: list[int] = []
@@ -61,7 +62,6 @@ def rig(gl_home, tmp_path, monkeypatch):
              "asking": {"agent": "claude", "kind": "reply", "text": ASK, "cmd": "", "said_h": H}}
     row = {"id": str(ws), "name": "ws-a", "path": str(ws), "project": "acme/w", "agent": agent, "mr": {},
            "next": {"step": "ci_green", "owner": "me", "action": f"agent is waiting on you: {ASK}"}}
-    (gl_home / "last.json").write_text(json.dumps({"ts": 1, "rows": [row]}))
     ag = {"paneKey": "basement:%9", "handle": "%9", "session": "mc-a", "createdAt": 1000, "agentType": "claude", "state": "done", "said": ASK}
     w = {"worktreeId": str(ws), "path": str(ws), "agents": [ag]}
     r = SimpleNamespace(home=gl_home, claude=tmp_path / "claude", ws=ws, row=row, ag=ag, w=w, drained=drained)
@@ -70,16 +70,21 @@ def rig(gl_home, tmp_path, monkeypatch):
         greenlight.ping(text, str(ws), [str(ws)], kind)
         assert str(ws) in greenlight.pinged()
 
+    def save(ts=1):
+        r.scan = {"ts": ts, "rows": json.loads(json.dumps([row]))}
+        (gl_home / "last.json").write_text(json.dumps(r.scan))
+
     def sweep():
         w.pop("answered", None)
-        ping_answered.sweep(SimpleNamespace(scan={"rows": [row]}), {str(ws): (w, ag)})
+        ping_answered.sweep(SimpleNamespace(scan=r.scan), {str(ws): (w, ag)})
         return str(ws) in greenlight.pinged()
 
     def resolves():
         lines = [json.loads(x) for x in (gl_home / "outbox.jsonl").read_text().splitlines()]
         return [x for x in lines if x.get("resolve") == str(ws)]
 
-    r.ask, r.sweep, r.resolves = ask, sweep, resolves
+    r.ask, r.sweep, r.resolves, r.save = ask, sweep, resolves, save
+    save()
     r.reasons = lambda: next((e["reasons"] for e in microtick.entries()), {})
     r.transcript = lambda *entries: _write(r.claude, ws, *entries)
     return r
@@ -107,7 +112,7 @@ def test_your_prompt_after_the_reply_is_the_proof(turns, line, monkeypatch):
 
 def test_a_note_claude_code_writes_itself_is_not_you(tmp_path, monkeypatch):
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
-    notes = [_claude("user", NOTE), _claude("user", "<command-name>/usage</command-name>"),
+    notes = [_claude("user", NOTE), _claude("user", " \n"), _claude("user", "<command-name>/usage</command-name>"),
              _claude("user", "<local-command-stdout>5%</local-command-stdout>"),
              _claude("user", "a reminder", isMeta=True), _claude("user", "This session is continued", isCompactSummary=True)]
     for note in notes:
@@ -118,7 +123,8 @@ def test_a_note_claude_code_writes_itself_is_not_you(tmp_path, monkeypatch):
     _write(tmp_path, "/w/a", _claude("assistant", ASK), _claude("user", NOTE), _claude("user", "[Request interrupted by user]"))
     assert not ade_common.agent_answered("claude", "/w/a", H)  # Esc on the woken turn answers nothing
     ade_common._TURNS.clear()
-    for you in ("yes", "<command-message>go</command-message>\n<command-name>/go</command-name>", "<bash-input>gh run rerun 123</bash-input>"):
+    for you in ("yes", "<command-message>go</command-message>\n<command-name>/go</command-name>", "<bash-input>gh run rerun 123</bash-input>",
+                "<command-name>/goal</command-name>\n<command-args>re-run it</command-args>"):
         f = _write(tmp_path, "/w/a", _claude("assistant", ASK), _claude("user", NOTE), _claude("assistant", "Still waiting."), _claude("user", you))
         assert ade_common.agent_answered("claude", "/w/a", H), you
         assert ade_common.claude_turn("/w/a")[1] == ""
@@ -187,6 +193,7 @@ def test_a_prompt_counts_as_answered_only_once_it_left_the_screen(rig, monkeypat
     menu = ["⏺ I need to run this.", "", "Do you want to proceed?", "❯ 1. Yes", "  2. No"]
     idle = ["⏺ Done.", "", "─" * 40, "❯ ", "─" * 40, "  ? for shortcuts"]
     rig.row["agent"]["asking"] = {"agent": "claude", "kind": "permission", "text": "Do you want to proceed?", "cmd": "gh run rerun 123"}
+    rig.save()
     rig.ask()
     rig.ag.update(state="working")
     monkeypatch.setattr(ade_basement.time, "sleep", lambda s: None)
@@ -197,20 +204,26 @@ def test_a_prompt_counts_as_answered_only_once_it_left_the_screen(rig, monkeypat
     assert rig.reasons() == {"answer": 1}
 
 
-def test_a_trust_prompt_you_accepted_closes_its_own_question_too(rig, monkeypatch):
-    rig.row["agent"]["asking"] = {"agent": "claude", "kind": "trust", "text": "Do you trust the files in this folder?", "cmd": ""}
+def test_a_trust_prompt_asked_and_accepted_between_two_scans_closes(rig, monkeypatch):
+    rig.row["next"].update(owner="greenlight", action="dispatch an agent")  # the last scan is from before the launch
+    rig.save()
+    rig.ag.update(state="waiting", asking={"agent": "claude", "kind": "trust", "text": "Do you trust this folder?", "cmd": ""})
+    monkeypatch.setattr(ade_basement, "prompt_gone", lambda handle, kind: 1 / 0)
     greenlight.ping("ws-a: its agent is on a trust prompt", f"@trust:{rig.ws}", [str(rig.ws)], "trust")
+    rig.sweep()  # the frame that shows it says which pane it's on
     rig.ag.update(state="done")
+    del rig.ag["asking"]
     monkeypatch.setattr(ade_basement, "prompt_gone", lambda handle, kind: False)
     rig.sweep()
-    assert f"@trust:{rig.ws}" in greenlight.pinged()
+    assert f"@trust:{rig.ws}" in greenlight.pinged() and not rig.reasons()
     monkeypatch.setattr(ade_basement, "prompt_gone", lambda handle, kind: (handle, kind) == ("%9", "claude"))
     rig.sweep()
-    assert f"@trust:{rig.ws}" not in greenlight.pinged()
+    assert f"@trust:{rig.ws}" not in greenlight.pinged() and rig.reasons() == {"answer": 1}
 
 
 def test_the_row_leaves_you_even_when_the_scan_could_not_name_the_prompt(rig):
     del rig.row["agent"]["asking"]  # waiting by the screen's reading alone, so nothing on the row changes when it's answered
+    rig.save()
     rig.ask()
     rig.transcript(_claude("assistant", ASK), _claude("user", "yes"))
     rig.ag.update(state="done", said="Running it.")
@@ -225,7 +238,8 @@ def test_the_row_leaves_you_even_when_the_scan_could_not_name_the_prompt(rig):
     assert row["next"]["owner"] == "me"  # without the proof it's still yours
 
 
-def test_the_stream_frame_that_moves_the_row_has_already_closed_the_question(rig, monkeypatch):
+@pytest.mark.parametrize("with_trees", [True, False])
+def test_the_stream_frame_that_moves_the_row_has_already_closed_the_question(rig, monkeypatch, with_trees):
     """What any dashboard reads, on this machine or over ssh: the outbox line is written before the frame goes out."""
     rig.ask()
     rig.transcript(_claude("assistant", ASK), _claude("user", "yes"))
@@ -238,7 +252,7 @@ def test_the_stream_frame_that_moves_the_row_has_already_closed_the_question(rig
     monkeypatch.setattr(dash, "live_agents", lambda frame=None: {str(rig.ws): (rig.w, rig.ag)})
     monkeypatch.setattr(dash, "snapshot", snapshot)
     monkeypatch.setattr(dash, "trees_payload", lambda *a, **k: {})
-    assert dash._frame(True)["ts"] == 1
+    assert dash._frame(with_trees)["ts"] == 1
     assert seen == {"answered": True, "resolved": 1}
 
 
@@ -252,3 +266,79 @@ def test_no_rescan_where_no_scheduled_tick_runs_and_a_failure_never_stops_the_fr
     monkeypatch.undo()
     trail = (rig.home / "diag" / "events.jsonl").read_text()
     assert "ZeroDivisionError" in trail and str(rig.ws) not in trail
+
+
+def test_a_newer_question_under_the_same_workspace_stays_open(rig):
+    """The frame still holds the scan that read A. Its answer must not close B, which a newer scan just asked."""
+    rig.transcript(_claude("assistant", ASK), _claude("user", "yes"))
+    rig.ag.update(state="working", said="")
+    stale = rig.scan
+    rig.row["agent"].update(said="Delete it?", asking={"kind": "reply", "text": "Delete it?", "said_h": ade_common.said_hash("Delete it?")})
+    rig.save(2)
+    rig.ask("ws-a: agent is waiting on you: Delete it?")
+    rig.scan = stale
+    assert rig.sweep() and not rig.resolves()
+
+
+def test_a_question_asked_between_the_check_and_the_close_stays_open(rig):
+    rig.ask()
+    old = decisions.load()[-1]
+    greenlight.resolve(str(rig.ws), "superseded")
+    rig.ask("ws-a: agent is waiting on you: Delete it?")
+    greenlight.resolve(str(rig.ws), "its agent was answered", only=old)
+    assert str(rig.ws) in greenlight.pinged() and len(rig.resolves()) == 1
+    greenlight.resolve(str(rig.ws), "its agent was answered", only=decisions.load()[-1])
+    assert str(rig.ws) not in greenlight.pinged()
+
+
+def test_the_same_prompt_again_is_a_new_question(rig, monkeypatch):
+    rig.row["agent"]["asking"] = {"agent": "claude", "kind": "permission", "text": "Do you want to proceed?", "cmd": "make"}
+    rig.save()
+    monkeypatch.setattr(ade_basement, "prompt_gone", lambda handle, kind: True)
+    for ts in (1, 2, 3):  # each time a scan reads it, the tick asks and you pick Yes, with or without a frame in between
+        rig.save(ts)
+        rig.ask()
+        if ts == 2:
+            rig.ag.update(state="waiting")
+            assert rig.sweep() and not rig.w.get("answered")
+        rig.ag.update(state="working")
+        assert not rig.sweep(), ts
+        assert len(rig.resolves()) == ts and rig.reasons()["answer"] == ts
+    rig.save(4)
+    rig.sweep()  # one more scan that still lags, with nothing asked: it must not start a scan of its own each time
+    assert rig.reasons()["answer"] == 3 and rig.w["answered"]
+
+
+@pytest.mark.parametrize(("kind", "said", "closes"), [("claude", ASK, True), ("codex", "", True), ("codex", ASK, False)])
+def test_a_prompt_only_the_screen_showed_closes_once_it_was_seen_and_left(rig, monkeypatch, kind, said, closes):
+    del rig.row["agent"]["asking"]
+    rig.row["agent"].update(said=said)
+    rig.save()
+    rig.ask()
+    rig.transcript(_claude("assistant", ASK))
+    monkeypatch.setattr(ade_basement, "prompt_gone", lambda handle, k: True)
+    rig.ag.update(state="working", said="", agentType=kind)
+    assert rig.sweep()  # its screen never showed this stream a prompt, so nothing has been seen to leave
+    rig.ag.update(state="waiting")
+    assert rig.sweep()
+    rig.ag.update(state="working")
+    assert rig.sweep() is not closes  # Codex asked in a reply: only its transcript can say it was answered
+
+
+def test_a_close_that_failed_is_tried_again(rig, monkeypatch):
+    rig.ask()
+    rig.transcript(_claude("assistant", ASK), _claude("user", "yes"))
+    rig.ag.update(state="working", said="")
+    real = greenlight.resolve
+    monkeypatch.setattr(greenlight, "resolve", mock.Mock(side_effect=OSError("disk")))
+    assert rig.sweep() and not rig.w.get("answered")
+    monkeypatch.setattr(greenlight, "resolve", real)
+    assert not rig.sweep() and rig.w["answered"]
+
+
+def test_an_answered_turn_that_already_read_a_large_file_still_counts(rig):
+    rig.ask()
+    big = {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t", "content": "x" * (3 * ade_common.TURN_TAIL)}]}}
+    rig.transcript(_claude("assistant", ASK), _claude("user", "yes, look at the screenshot"), big)
+    rig.ag.update(state="working", said="")
+    assert not rig.sweep()
