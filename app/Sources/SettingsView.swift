@@ -21,35 +21,6 @@ struct AccentDot: View {
     }
 }
 
-/// One Settings › Appearance › Theme choice (§2.6): a small window drawn in the theme's own colours for the current appearance
-/// (its bar, canvas, a card and the accent), its name under it, and a ring when it's the one you're on.
-struct ThemeTile: View {
-    @ObservedObject var c: Core
-    let t: DSTheme
-    @FocusState private var focused: Bool
-    var body: some View {
-        let on = t.id == themeName, hover = c.hint == t.name, p = t.palette, k = { (v: DSColor) in Color(v, dark: isDark) }
-        Button { c.restyle { themeName = t.id } } label: {
-            VStack(spacing: DS.Space.s4) {
-                VStack(spacing: 0) {
-                    k(p.bgChrome).frame(height: 10)
-                    HStack(alignment: .top, spacing: DS.Space.s4) {
-                        RoundedRectangle(cornerRadius: DS.Radius.xs).fill(k(p.bgSurface)).frame(width: 30, height: 22)
-                            .overlay(alignment: .topLeading) { k(p.fgDefault).frame(width: 18, height: 2).padding(DS.Space.s4) }
-                        VStack(alignment: .leading, spacing: DS.Space.s4) {
-                            k(p.fgMuted).frame(width: 22, height: 2)
-                            Capsule().fill(accent).frame(width: 18, height: 6)  // the accent you picked (or your Advanced colour), as the theme will wear it
-                        }
-                    }.padding(DS.Space.s4).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading).background(k(p.bgCanvas))
-                }.frame(width: 80, height: 52).clipShape(RoundedRectangle(cornerRadius: DS.Radius.sm))
-                    .overlay(RoundedRectangle(cornerRadius: DS.Radius.sm).stroke(on ? Color(accentSet.ring, dark: isDark) : hover || focused ? edge : line, lineWidth: on ? 2 : 1))
-                Text(t.name).font(t.mono ? ds(DS.TypeRole.caption, mono: true) : ds(DS.TypeRole.caption)).foregroundColor(on ? fg : dim).lineLimit(1).fixedSize()
-            }.contentShape(Rectangle())
-        }.buttonStyle(.plain).focused($focused)
-            .modifier(Tip(c: c, text: t.name)).accessibilityLabel("\(t.name) theme").accessibilityAddTraits(on ? .isSelected : [])
-    }
-}
-
 /// One Settings › Appearance › Advanced colour: a picker for one key colour in one appearance, over the theme's own value.
 struct CustomColorWell: View {
     @ObservedObject var c: Core

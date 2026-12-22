@@ -367,6 +367,7 @@ Settings › Appearance › Theme picks one of the front matter's `themes`; each
 
 - **A theme changes only the neutral scale** (and the increased-contrast tokens mixed from it) and, for Phosphor, the UI font. The accent (§2.3) and the status hues (§2.4) are shared, so a status reads the same in every theme. Every theme passes the same `tokens.py check` gates: WCAG pairs for each accent and APCA on each scale.
 - **The pages** wear it through `<html data-theme="…">` (no attribute is Forest); `tokens.py` writes a rule per theme and per forced appearance. **Swift** reads `DS.Palette`, which follows `DSPalette.themes` through `applyTheme()`.
+- **The picker previews what you'd get.** Each theme choice is the same miniature window the Appearance choices draw, in that theme's neutrals for the current appearance, with your accent and Advanced colours over it and the window's title set in the theme's UI font. Its name below is set in that font too.
 - **Advanced colours:** ten key colours per appearance (background, bars and sidebar, cards, text, secondary text, accent, and the four asking statuses) replace the theme's own; a status colour also sets its tint and edge, mixed over the surface. Settings warns under 4.5:1 for text on the background or cards, and "Use the theme's colours" clears them. They are stored as `themeColors` and sent to the pages as `--ds-*` overrides; only six-digit hex is kept.
 
 ## 3. Typography
