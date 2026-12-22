@@ -3492,11 +3492,12 @@ const play = (el, frames, ms, opts) => el.animate(frames, {duration: ms, easing:
 const thenDrop = (anim, el) => anim.finished.catch(() => {}).then(() => el.remove());
 const fadeIn = (el, opts) => play(el, [{opacity: 0, offset: 0}], 150, {easing: "ease", ...opts});  // to its own opacity: a dimmed cell stays dim
 const HEX_ON = '.fieldwrap > .cell[data-name],.fieldwrap > .fan';  // what stands on the board: hexes, and stacks (which only move)
-function hexShot(el, run, at){  // play a one-shot; `at`: the refresh that rebuilt this cell caught it that far along, so go on from there
-  const now = performance.now(), shot = el._shot = {run, at: at ?? now};
+const oneShots = el => el.getAnimations({subtree: true}).filter(a => !(a instanceof CSSAnimation || a instanceof CSSTransition));
+function hexShot(el, run, still, at){  // play a one-shot; `at`: the refresh that rebuilt this cell caught it that far along, so go on from there
+  const now = performance.now(), shot = el._shot = {run, still, at: at ?? now};
   setTimeout(() => { if (el._shot === shot) el._shot = null }, 360 + shot.at - now);  // it holds the cell it replaced
   run(el);
-  if (at != null) el.getAnimations({subtree: true}).filter(a => !(a instanceof CSSAnimation || a instanceof CSSTransition)).forEach(a => { a.currentTime = now - at });
+  if (at != null) oneShots(el).forEach(a => { a.currentTime = now - at });
 }
 const fieldAt = main => {  // the honeycomb's corner in the view: the agent strip above it comes and goes
   const m = main.getBoundingClientRect(), w = main.querySelector(".fieldwrap")?.getBoundingClientRect() || m;
@@ -3513,7 +3514,6 @@ function hexBefore(main){  // read the board just before a render clears it; nul
   const ov = main._ov;
   if (!ov || document.hidden || ov.size !== mainSize(main)) return null;
   const cells = new Map(), at = fieldAt(main);
-  if (!main.querySelector(".fieldwrap")) return {drill: ov.drill, cells, names: new Set()};
   for (const el of main.querySelectorAll(HEX_ON)) {
     const t = el._mv && el._mv.playState === "running" ? new DOMMatrix(getComputedStyle(el).transform) : null;  // mid-move: go on from where it is
     const step = el.querySelector(":scope > .hx > .step");
@@ -3532,51 +3532,48 @@ function hexAfter(main, was){
   const moved = [];
   let lead = null;
   for (const el of all) {
-    const o = was.cells.get(el._key), shot = o && o.el._shot;
+    const o = was.cells.get(el._key), shot = o && o.el._shot, hx = el.querySelector(":scope > .hx");
     if (!o) continue;
-    if (el !== o.el && o.st !== el._st) { hexShot(el, e => hexTurn(e, o)); if (el._st === "needs") lead ||= el }
-    else if (el !== o.el && shot) hexShot(el, shot.run, shot.at);
-    if (o.step && el !== o.el && o.st === el._st) stepOut(o, el, el.querySelector(".hx"), el._R);
+    if (hx?.querySelector(":scope > .step")) o.step = null;  // still at it: no light to put out
+    if (el !== o.el && o.st !== el._st) { hexShot(el, e => hexTurn(e, o, still), still); if (el._st === "needs") lead ||= el }
+    else if (shot && shot.still !== still) { oneShots(o.el).forEach(a => a.finish()); o.el._shot = null }  // reduced motion went on or off meanwhile: it is over
+    else if (el !== o.el && shot) hexShot(el, shot.run, still, shot.at);
+    if (o.step && el !== o.el && o.st === el._st) stepOut(o, hx, el._R);
+    el._z = o.going && el._st === "needs" ? o.el._z : 0;
     if (el === o.el && Math.hypot(o.x0 - el._x, o.y0 - el._y) < 1) continue;
     if (el._mv) el._mv.cancel();
     if (Math.hypot(o.x - el._x, o.y - el._y) >= 1 || Math.abs(o.R - el._R) >= 1) moved.push([el, o]);
   }
+  if (lead) lead._z = 1 + Math.max(3, ...[...was.cells.values()].map(o => o.going && o.el._z || 0));  // over one promoted a moment ago, too
   if (!still) hexRipple(moved, lead, lead || fresh[0] || (left[0] && {_x: left[0][1].x, _y: left[0][1].y}));  // reduced motion: they are already in place
-  fresh.forEach(el => hexShot(el, e => hexTrace(e, fresh.length > HEX_FEW)));
+  if (all.some(el => el._mv?.playState === "running")) play(all[0].parentElement, {overflow: ["visible", "visible"]}, 350);  // the shelf or the agent strip may have just taken the room a hex is still leaving
+  fresh.forEach(el => hexShot(el, e => hexTrace(e, still || fresh.length > HEX_FEW), still));
 }
-function stepOut(o, el, hx, R){  // the agent stopped: the step's light goes out from where it was
-  if (el.querySelector(":scope > .hx > .step")) return;  // still at it
+function stepOut(o, hx, R){  // the agent stopped: the step's light goes out from where it was
   o.step.style.animation = "none";
   o.step.setAttribute("width", 2 * R); o.step.setAttribute("height", 2 * R);
   hx.append(o.step);
   thenDrop(play(o.step, {opacity: [o.glow, 0]}, 150, {easing: "ease", fill: "both"}), o.step);
 }
 function hexRipple(moved, lead, from){  // the promoted cell first, then outward from its new slot by where each one was: whoever stands there clears it first
-  if (moved.length) play(moved[0][0].parentElement, {overflow: ["visible", "visible"]}, 350);  // the shelf may have just taken the room a hex is still leaving
   const far = ([el, o]) => el === lead ? -1 : from ? Math.hypot(o.x - from._x, o.y - from._y) : 0;
   moved.sort((a, b) => far(a) - far(b)).forEach(([el, o], k) => {
-    el._lead = el === lead || o.going && o.el._lead;
-    const z = el._lead ? {zIndex: 4} : {};  // over every other; a needs-you or crashed hex (3) stays over the rest
+    const z = el._z ? {zIndex: el._z} : {};  // the promoted one: over every other; a needs-you or crashed hex (3) stays over the rest
     el._mv = play(el, [{transform: `translate(${o.x - el._x}px,${o.y - el._y}px) scale(${o.R / el._R})`, ...z}, {transform: "none", ...z}], 200, {delay: o.going ? 0 : 30 * Math.min(k, 5)});
   });
 }
 function hexTrace(el, plain){  // arriving: the outline draws itself, then the hex fills it
   const hx = el.querySelector(".hx");
-  if (plain || lessMotion()) { fadeIn(hx); return }
+  if (plain) { fadeIn(hx); return }
   const ring = el.appendChild(hexRing(el._R, .97, c(STATE[el._st].color), "trace", {"stroke-width": 1.5, pathLength: 1, "stroke-dasharray": 1}));
   thenDrop(play(ring.firstChild, [{strokeDashoffset: 1, opacity: 1, easing: HEX_INOUT}, {strokeDashoffset: 0, opacity: 1, offset: .65}, {strokeDashoffset: 0, opacity: 0}], 360, {easing: "linear", fill: "both"}), ring);
   fadeIn(hx, {delay: 210});
 }
-function hexTurn(el, o){  // a new state floods the old one; "Needs you" flips over
+function hexTurn(el, o, still){  // a new state floods the old one; "Needs you" flips over
   const hx = el.querySelector(".hx"), old = o.face ||= hexFace(o.el), d = el._R - o.el._R;
   const face = h("div", {class:"hxold", "aria-hidden":"true", style:`left:${d}px;top:${d}px;transform:scale(${el._R / o.el._R})`}, old);
-  if (o.step) stepOut(o, el, old, o.el._R);
-  if (lessMotion()) {
-    el.append(face);
-    old.getAnimations().forEach(a => a.cancel());  // a flip caught by the switch to reduced motion
-    thenDrop(play(face, {opacity: [1, 0]}, 150, {easing: "ease", fill: "both"}), face);
-    return;
-  }
+  if (o.step) stepOut(o, old, o.el._R);
+  if (still) { el.append(face); thenDrop(play(face, {opacity: [1, 0]}, 150, {easing: "ease", fill: "both"}), face); return }
   if (el._st === "needs") {
     el.append(face);
     // opacity: WebKit keeps painting a layer turned edge-on
