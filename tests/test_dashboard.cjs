@@ -4485,7 +4485,10 @@ test("copies on two hosts: a workspace in Full send is only there, whichever cop
   await page.click(".cell[data-name='plan-c']", {modifiers: ["Meta"]});
   await page.evaluate(() => { openPage("plan-c") });
   await page.click("#wp-park");
-  await page.evaluate(() => { closePage(); mc.parked({ok: true, name: "plan-c", host: "devbox", goal: "Ship it (parked)"}) });
+  // the park's answer first, then the hand-over's, late: the snapshot of the parked workspace ends the hold (in a window that never clicked, too)
+  await page.evaluate(() => { closePage(); mc.parked({ok: true, name: "plan-c", host: "devbox", goal: "Ship it (parked)"}); mc.fullsend({ok: true, name: "plan-c", host: "devbox", full_send: true, full_send_since: 1}) });
+  const parkedBoth = twins(false, false, "", PARKED); Object.assign(parkedBoth.pucks.find(p => p._runHost === "devbox"), PARKED);
+  await page.evaluate(s => mc.update(s), {...parkedBoth, ts: ++copyTs, scanned: copyTs});
   assert.deepEqual(await page.evaluate(() => ui.fsing), {}, "no snapshot will ever settle the hand-over");
   assert.deepEqual(await spots(page), {rail: ["devbox"], floor: []});
   await page.evaluate(() => { ui.parking = {} });

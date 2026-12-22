@@ -210,26 +210,34 @@ def test_a_copy_another_host_works_on_keeps_this_one_parked(ws, monkeypatch, the
     assert ws.on_floor(), "it needs you either way"
 
 
-@pytest.mark.parametrize("host,need,theirs,unparks", [
-    ("aaa", "block", "none", False),  # the PR's: both hosts see it, and the first by name brings its copy back
-    ("zzz", "block", "none", True),
-    ("aaa", "waiting", "none", True),  # this copy's own: the other host has nothing to bring its copy back for
-    ("aaa", "waiting", "waiting", False),
-    ("zzz", "waiting", "waiting", True),
-    ("aaa", "question", "none", True),
-    ("aaa", "back", "waiting", True)])
-def test_of_two_parked_copies_one_host_brings_its_own_back(ws, monkeypatch, host, need, theirs, unparks):
+@pytest.mark.parametrize("host,theirs,unparks", [("aaa", True, False), ("aaa", False, True), ("zzz", True, True)])
+@pytest.mark.parametrize("need", ["waiting", "question", "back", "both"])
+def test_of_two_parked_copies_that_need_you_one_host_brings_its_own_back(ws, monkeypatch, host, theirs, unparks, need):
+    board = {"host": host, "rows": [{"name": "ws", "project": "acme/app", "ref": "#7", "step": "parked", "agent": "waiting", "wakes": theirs}]}
     monkeypatch.setattr(peers, "here", lambda: "mmm")
-    monkeypatch.setattr(peers, "boards", lambda refresh=False: {"box": {"host": host, "rows": [
-        {"name": "ws", "project": "acme/app", "ref": "#7", "step": "parked", "agent": theirs}]}})
-    monkeypatch.setattr("lifestage.blocks", lambda: {"acme/app!7": {"reason": "discussion", "why": "3 threads are waiting on you"}} if need == "block" else {})
-    if need == "waiting":
+    monkeypatch.setattr(peers, "boards", lambda refresh=False: {"box": {**board, "rows": peers._rows(board)}})
+    if need in ("waiting", "both"):
         ws.asks()
-    elif need == "question":
+    if need in ("question", "both"):
         monkeypatch.setattr("decisions.load", lambda: [{"id": "d1", "key": "@budget:1", "worktree_id": "w1", "answer": None, "closed": None}])
-    elif need == "back":
+    if need == "back":
         parking._set("w1", {"back": True})
     assert ws.tick() == (["ws"] if unparks else [])
+
+
+def test_a_board_says_which_parked_rows_its_host_brings_back(ws, monkeypatch):
+    def wakes():
+        ws.scan()
+        return [bool(r.get("wakes")) for r in dash.board_json()["rows"]]
+    assert wakes() == [False]
+    ws.asks()
+    assert wakes() == [True]
+    dash.park("ws", True)  # parked with that question: another host with a new one doesn't wait for this
+    assert wakes() == [False]
+    ws.asks("And this?")
+    assert wakes() == [True]
+    monkeypatch.setattr(microtick, "orchestrator_enabled", lambda: False)  # no tick here to bring it back
+    assert wakes() == [False]
 
 
 def test_a_failed_change_never_undoes_a_park_made_meanwhile(ws):
@@ -243,15 +251,22 @@ def test_a_failed_change_never_undoes_a_park_made_meanwhile(ws):
         assert parking.records() == {"w1": {"held": ["theirs"], "at": at}}, after
 
 
-def test_answering_the_question_you_parked_it_with_doesnt_unpark(ws, monkeypatch):
+@pytest.mark.parametrize("how", ["agent", "question"])
+def test_answering_the_question_you_parked_it_with_doesnt_unpark(ws, monkeypatch, how):
     monkeypatch.setattr(dash, "answer", lambda name, text, chat=False, pick=False: {"ok": True})
     monkeypatch.setattr("sys.stdin", io.StringIO("the first"))
     ws.asks()
     ws.scan()
     dash.park("ws", True)
-    monkeypatch.setattr("decisions.load", lambda: [{"id": "d1", "key": "w1", "worktree_id": "w1", "answer": None, "closed": None}])  # greenlight asks about it too
-    dash.main(["answer", "ws"])
-    assert ws.goal == "Ship it (parked)"
+    rec = {"id": "d1", "key": "w1", "worktree_id": "w1", "question": "Which one?", "options": ["a"], "answer": None, "closed": None, "via": "ping"}
+    monkeypatch.setattr(greenlight.decisions, "load", lambda: [rec])  # greenlight asks about it too
+    if how == "agent":
+        dash.main(["answer", "ws"])
+        rec["closed"] = "resolved: answered in its terminal"  # as the scan does
+    else:
+        greenlight.decisions.settle(rec, "a", "ping")
+    ws.agent = {}
+    assert ws.tick() == [] and ws.goal == "Ship it (parked)" and not ws.on_floor()
 
 
 @pytest.mark.parametrize("how", ["agent", "question"])
@@ -272,6 +287,9 @@ def test_an_answer_before_the_park_is_scanned_still_unparks(ws, monkeypatch, how
         assert ws.on_floor()
         greenlight.decisions.settle(rec, "yes", "ping")
     assert ws.on_floor(), "answered, and back in the rail"
+    if how == "question":  # a tick that read its rows before the park and the answer
+        old = {**ws.scan(), "comment": "Ship it", "next": {"step": "ci_green", "owner": "ci", "action": ""}}
+        assert parking.run([old], {}, [old], 1) == [] and ws.on_floor()
     ws.tick()
     assert ws.goal == "Ship it"
 

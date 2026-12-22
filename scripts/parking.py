@@ -87,12 +87,18 @@ def needs(r: dict[str, Any], blocks: Any, card: dict[str, Any], asked: dict[str,
     return out | {ws_state.digest(f"asked:{d}"): OWN if own else "asked" for d, own in asked.get(r["id"], {}).items()}
 
 
-def new_needs(now: Needs, rec: dict[str, Any] | None) -> set[str]:
-    """The kinds of what it needs you for and didn't when you parked it. greenlight asking about what you parked it with isn't new."""
-    if rec and rec.get("back"):
-        return {"back"}
-    facts = {d: k for d, k in now.items() if k != OWN} or now
-    return {k for d, k in facts.items() if d not in ((rec or {}).get("held") or [])}
+def new_need(now: Needs, rec: dict[str, Any] | None) -> bool:
+    """Whether it needs you for something it didn't when you parked it. greenlight asking about what you parked it with isn't new."""
+    facts = [d for d, kind in now.items() if kind != OWN] or now
+    return bool((rec or {}).get("back")) or not set(facts) <= set((rec or {}).get("held") or [])
+
+
+def wakes(r: dict[str, Any], blocks: Any) -> bool:
+    """Whether this host's next tick brings this parked row back: its board says so, for the other hosts with a copy (_unpark)."""
+    import microtick  # noqa: PLC0415
+    import ws_state  # noqa: PLC0415
+    now = needs(r, blocks, ws_state.load(r.get("card") or r["name"]), open_questions())
+    return new_need(now, records().get(r["id"])) and microtick.orchestrator_enabled()
 
 
 def _now(wid: str) -> Needs:
@@ -133,13 +139,12 @@ def changing(wid: str, before: Any, after: Any, again: bool = False) -> Iterator
         _set(wid, None, was)
 
 
-def _unpark(r: dict[str, Any], was: dict[str, Any] | None, boards: dict[str, Any], why: set[str]) -> bool:
+def _unpark(r: dict[str, Any], was: dict[str, Any] | None, boards: dict[str, Any]) -> bool:
     """False when it was parked again meanwhile, or another host has a copy that greenlight works on (or brings back) there: two hosts
-    on one PR would fight. why (new_needs): what someone is blocked on is the PR's, so both hosts see it; the rest is this copy's own,
-    and a parked one there comes back for it only when its agent waits on you as well."""
+    on one PR would fight."""
     dash: Any = importlib.import_module("dash")
     import peers  # noqa: PLC0415
-    if peers.has_live_copy(r, boards, lambda p: why == {"block"} or why == {"waiting"} and p.get("agent") == "waiting") or records().get(r["id"]) != was:
+    if peers.has_live_copy(r, boards) or records().get(r["id"]) != was:
         return False
     return not dash.park(r["name"], False, r["id"], why="as it needs you").get("error")
 
@@ -152,6 +157,7 @@ def run(rows: list[dict[str, Any]], cards: dict[str, Any], known: list[dict[str,
     import microtick  # noqa: PLC0415
     import peers  # noqa: PLC0415
     recs, asked, blocks, done = {k: v for k, v in records().items() if int(v.get("at") or 0) <= since}, open_questions(), lifestage.blocks(), []
+    boards: dict[str, Any] | None = None
     for r in rows:
         wid, was = r["id"], recs.get(r["id"])
         if r.get("hostId") or not dashboard_rows.parked_by_hand(r, r):
@@ -159,8 +165,9 @@ def run(rows: list[dict[str, Any]], cards: dict[str, Any], known: list[dict[str,
                 _set(wid, None, was)
             continue
         now = needs(r, blocks, cards.get(str(r.get("card"))) or {}, asked)
-        if why := new_needs(now, was):
-            if _unpark(r, was, peers.boards(), why):
+        if new_need(now, was):
+            boards = peers.boards(refresh=True) if boards is None else boards  # now: the other host may have just brought its own back
+            if _unpark(r, was, boards):
                 r["_unparked"] = True
                 done.append(r["name"])
                 with contextlib.suppress(OSError, ValueError):  # its real step is the next scan's
@@ -175,9 +182,11 @@ def run(rows: list[dict[str, Any]], cards: dict[str, Any], known: list[dict[str,
     return done
 
 
-def _owe(wid: str, was: dict[str, Any] | None) -> None:
+def _owe(wid: str, was: dict[str, Any] | None) -> dict[str, Any]:
     """You answered one that came back while parked: its unpark is owed, whatever becomes of the need. Not one parked again since (was)."""
-    _set(wid, {"back": True}, was)
+    rec = {"back": True, "at": time.time_ns()}
+    _set(wid, rec, was)
+    return rec
 
 
 def asking(name: str) -> tuple[dict[str, Any], dict[str, Any] | None] | None:
@@ -189,7 +198,7 @@ def asking(name: str) -> tuple[dict[str, Any], dict[str, Any] | None] | None:
             dash: Any = importlib.import_module("dash")
             live, was = dash.live_agents().get(str(r["id"])), records().get(str(r["id"]))
             waits = live and says_parked(live[0].get("comment")) and (live[1] or {}).get("state") == "waiting"
-            return (r, was) if waits and new_needs(_now(str(r["id"])), was) else None
+            return (r, was) if waits and new_need(_now(str(r["id"])), was) else None
     return None
 
 
@@ -198,8 +207,7 @@ def answered(back: tuple[dict[str, Any], dict[str, Any] | None] | None) -> None:
     if back:
         r, was = back
         with contextlib.suppress(Exception):  # the answer is sent: a goal that can't be written now is the next tick's
-            _owe(r["id"], was)
-            _unpark(r, {"back": True}, peers.read_cache()["peers"], {"back"})  # the cached boards: you're waiting on this call
+            _unpark(r, _owe(r["id"], was), peers.read_cache()["peers"])  # the cached boards: you're waiting on this call
 
 
 def question_answered(rec: dict[str, Any], rows: list[dict[str, Any]]) -> None:
@@ -207,6 +215,6 @@ def question_answered(rec: dict[str, Any], rows: list[dict[str, Any]]) -> None:
     import ws_state  # noqa: PLC0415
     d, recs, scanned = ws_state.digest(f"asked:{rec.get('id') or rec.get('key')}"), records(), {r.get("id"): r.get("comment") for r in rows}
     for wid in _names(rec):  # a record: parked, though the last scan may be from before
-        was = recs.get(wid)
-        if (was or says_parked(scanned.get(wid))) and d not in ((was or {}).get("held") or []):
+        was, held = recs.get(wid), (recs.get(wid) or {}).get("held") or []
+        if (was or says_parked(scanned.get(wid))) and d not in held and not (held and rec.get("key") == wid):  # as new_need: said again
             _owe(wid, was)

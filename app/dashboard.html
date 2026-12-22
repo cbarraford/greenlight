@@ -2320,10 +2320,6 @@ function fsHold(p){  // the full send this puck is held at until a snapshot agre
   if (fsTwin(p) !== t.k) return undefined;
   return !t.at || !p._runHost ? ui.fsing[p.name] : Object.hasOwn(t.at, p._runHost) ? t.at[p._runHost] : undefined;  // own keys only: a host may be called "constructor"
 }
-function fsLetGo(name, h){  // drop one host's hold; the workspace's with no host named (a bad name never left the app), or the last one
-  const at = ui.fsTwinOf[name]?.at;
-  if (at && h && Object.keys(at).some(x => x !== h)) delete at[h]; else { delete ui.fsing[name]; delete ui.fsTwinOf[name] }
-}
 function isFS(p){ const v = fsHold(p); return v === undefined ? !!p.full_send : v }  // fsing: handed over (or back) here, not yet in a snapshot
 const wsKeys = keep => new Set(arr(ui.snap?.pucks).filter(keep).map(fsTwin));  // the workspaces with such a copy. A workspace is in view, or in full send, as a whole: its copies' paths differ, and a filter on one's must not show it in two places
 const fsKeys = () => wsKeys(isFS);
@@ -8496,7 +8492,8 @@ function reconcilePending(snap, fromHeartbeat = false){
   for (const p of snap.pucks) if (ui.parking[parkKey(p)] === !!p.hidden) delete ui.parking[parkKey(p)];  // the snapshot caught up
   for (const n in ui.fsing) {  // full send too; a workspace gone takes its flag. By name, one in full send settles an on and none an off; per host, each twin its own
     const ps = snap.pucks.filter(x => x.name === n && fsHold(x) !== undefined), at = ui.fsTwinOf[n]?.at;
-    if (!ps.length || (at ? ps.every(x => !!x.full_send === fsHold(x)) : ui.fsing[n] === ps.some(x => x.full_send))) { delete ui.fsing[n]; delete ui.fsTwinOf[n] }
+    const out = x => x.hidden && !x.auto_parked && !x.full_send;  // parked by hand: that took it out of full send, so an on it was held at never comes true
+    if (!ps.length || ps.every(out) || (at ? ps.every(x => !!x.full_send === fsHold(x) || out(x)) : ui.fsing[n] === ps.some(x => x.full_send))) { delete ui.fsing[n]; delete ui.fsTwinOf[n] }
   }
   if (ui.fsConfPending?.saved) {
     const expired = Date.now() - (ui.fsConfPending.at || 0) > 15000;
@@ -8703,10 +8700,7 @@ window.mc = {
     if (r.waiting === "trust" && ui.acting[r.name]) ui.acting[r.name].fail = `${r.name}: waiting on a trust prompt`;
     acted(r.name, r.ok ? null : r.status || r.error || "it didn't start") },
   parked(r){  // the goal is set; the next snapshot carries it. A failure puts the hex back
-    if (!r.error) {  // parked while its hand-over to Full send was held here: a park takes it out, so no snapshot would settle that hold
-      if (ui.fsing[r.name] && /\(parked\)/i.test(r.goal || "")) { fsLetGo(r.name, r.host); render() }
-      return;
-    }
+    if (!r.error) return;
     for (const k in ui.parking) { const [, name, at] = k.split("\n"); if (name === r.name && (!r.host || !at || at === r.host)) delete ui.parking[k] }  // no host: a refusal before it had one
     render();
   },
@@ -8719,7 +8713,8 @@ window.mc = {
       const at = t?.at, h = r.host;
       const otherOp = !!(at && h && r.op && Object.hasOwn(at, h)) && at[h] !== (r.op === "on");  // that host's hold is the other op's (sent or answered since): it stands
       if (!otherOp) {
-        fsLetGo(r.name, h);
+        if (at && h && Object.keys(at).some(x => x !== h)) delete at[h];
+        else { delete ui.fsing[r.name]; delete ui.fsTwinOf[r.name] }  // no host named (a bad name never left the app), or the last one
       }
       note("Full send didn't change", `${r.name}: ${String(r.error || "no reason given")}`, true); return;
     }

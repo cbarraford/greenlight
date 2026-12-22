@@ -369,6 +369,7 @@ def board_json(*, source: DashDataSource | None = None) -> dict[str, Any]:
     """``dash.py board --all --json``: this host's unfinished workspaces as rows, and the peers it can ask in turn."""
     import fullsend  # noqa: PLC0415
     import greenlight  # noqa: PLC0415
+    import parking  # noqa: PLC0415
     import peers  # noqa: PLC0415
     from gl_core.lifecycle import BUILTIN  # noqa: PLC0415
 
@@ -414,6 +415,8 @@ def board_json(*, source: DashDataSource | None = None) -> dict[str, Any]:
             "detail": why if (r.get("agent") or {}).get("state") == "waiting" else (nxt.get("action") or why),
             "full_send": (entry.get("since") or 1) if entry else "",  # when it was handed to Chief here; "": it isn't
         }
+        if nxt["step"] == "parked" and parking.wakes(safe_r, blk):
+            item["wakes"] = True
         raw_proj = r.get("project")
         if isinstance(raw_proj, str) and _valid_project(raw_proj) and isinstance(proj, str) and raw_proj.casefold() != proj.casefold():
             item["source_project"] = raw_proj
@@ -845,7 +848,7 @@ def _parked(r: dict[str, Any], w: dict[str, Any], frame: DisplayFrame, card: dic
     import parking  # noqa: PLC0415
 
     if parked_by_hand(w, r):
-        return not parking.new_needs(parking.needs(r, frame.blocks, card, frame.questions), frame.parks.get(r["id"])), False
+        return not parking.new_need(parking.needs(r, frame.blocks, card, frame.questions), frame.parks.get(r["id"])), False
     if (r.get("local") or {}).get("state") == "archived":
         return False, True
     return False, auto_parked(r, card) and not parking.needs(r, frame.blocks, card, frame.questions)
