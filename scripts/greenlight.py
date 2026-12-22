@@ -61,7 +61,7 @@ import bins  # noqa: E402
 import ade  # noqa: E402
 import ade_common  # noqa: E402
 import diag  # noqa: E402
-from _gl import config_store as _config_store, proc as _proc  # noqa: E402
+from _gl import config_store as _config_store, proc as _proc, repo_config as _repo_config  # noqa: E402
 from gl_core import (  # noqa: E402
     evaluator as _evaluator,
     forge as _forge,
@@ -755,11 +755,27 @@ def post_merge(project):
 
 
 def lifecycle_opts(project):
-    return lifecycle_doc(project)["options"]
+    """The lifecycle's Options with the config files' knobs slotted in (_gl/repo_config.py lifecycle_options): the repo's
+    approved lifecycle section beneath your global config.json beneath the lifecycle document's Options beneath your
+    per-repo override's lifecycle section."""
+    doc = lifecycle_doc(project)
+    repo_lc = doc.get("config_lifecycle") or {}
+    own = _repo_config.read_override(project).get("lifecycle") or {}
+    if not repo_lc and not own:
+        return doc["options"]
+    return _repo_config.lifecycle_options(doc["options"], repo_lc, own, _repo_config.global_set(CONFIG, DEFAULTS))
 
 
 def opt_val(opts, key, default=""):
     return _lifecycle.opt_val(opts, key, default)
+
+
+def repo_autorun(project):
+    """The repo config's approved automation.autorun ({kind: gate}), {} for none: Auto-run's default when you saved none."""
+    try:
+        return dict(lifecycle_doc(project).get("config_autorun") or {})
+    except (OSError, ValueError):
+        return {}
 
 
 def repo_bot(project):
@@ -808,7 +824,7 @@ def _scan_mac_tree(root):
 
 
 def _scan_mac_sources(root):
-    return _lifecycle.scan_mac_sources(root)
+    return _lifecycle.scan_mac_sources(root, _repo_config.read_repo)
 
 
 def needs_mac_reason(path):

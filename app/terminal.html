@@ -3482,7 +3482,7 @@ async function treeDone(o){
   }
   if (o.op === "cfg") {  // Save to repo: the file is the look now, so yours goes (Undo brings it back)
     if (o.error) return ask({icon: "warn", title: "Couldn't save to the repo", text: o.error, cancel: false});
-    const w = wsInfo(o.path); if (w) w.cfg = o.cfg; merge(); setLook("local", {}); toast(`Saved to ${o.path.split("/").pop()}/.greenlight.json: commit it to share`, true);
+    const w = wsInfo(o.path); if (w) w.cfg = o.cfg; merge(); setLook("local", {}); toast(`Saved to ${o.path.split("/").pop()}/${o.file || ".greenlight.json"}: commit it to share`, true);
   } else if (o.op === "info") {
     infoPending.delete(o.path);
     facts.set(o.path, {...o, at: Date.now()});

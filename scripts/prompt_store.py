@@ -176,6 +176,20 @@ def autorun():
         return {}
 
 
+def autorun_for(config, repo, project=None):
+    """repo's Auto-run gates: yours from autorun.json (Settings › Repositories › Auto-run, even all off) when you saved
+    some, else the repo config's approved automation.autorun (greenlight.repo_autorun), kinds Auto-run knows only."""
+    if repo in config:
+        return config[repo]
+    if not repo and not project:
+        return {}
+    try:
+        gates = greenlight.repo_autorun(project or repo)
+    except Exception:  # noqa: BLE001 - a repo default never blocks a move
+        return {}
+    return {k: g for k, g in gates.items() if k in AUTO and 0 <= g < max(1, len(AUTO[k][1]))}
+
+
 def merge_how(cmd):
     """'Squash', 'Rebase' or 'Merge': how greenlight's merge cmd lands it."""
     return next((f[2:].capitalize() for f in cmd if f in ("--squash", "--rebase")), "Merge")
@@ -297,7 +311,7 @@ def _auto_gates(r, nxt, repo, on, full_send, autorun_config):
         # Display readers can share preferences for one refresh. Dispatch and membership checks read live state.
         config = _effective_autorun() if autorun_config is None else autorun_config
         # but such a title still keeps Auto-run's own moves, like merge, off
-        on_auto = {**({} if stop_words else config.get(repo, {})), **(FULL_SEND_AUTO if full_send else {})}
+        on_auto = {**({} if stop_words else autorun_for(config, repo, r.get("project"))), **(FULL_SEND_AUTO if full_send else {})}
     if not full_send and any(on[k] for k in FULL_SEND_AUTO if k in on_auto) and _in_full_send(r):
         on_auto = {k: g for k, g in on_auto.items() if k not in FULL_SEND_AUTO}  # the orchestrator drives a member's fixes: two drivers launched twice on one commit; merge and review stay Auto-run's
     return on_auto

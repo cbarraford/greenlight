@@ -32,7 +32,7 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _gl import apple_common, ssh_util  # noqa: E402
+from _gl import apple_common, repo_config, ssh_util  # noqa: E402
 import diag  # noqa: E402
 import ios  # noqa: E402
 
@@ -104,24 +104,10 @@ def drop_workspace_record(ws_path: str | Path) -> dict[str, Any] | None:
 
 
 def load_macos_config(ws_path: str | Path) -> dict[str, Any]:
-    """Merge global config.json (`ios`/`macos`), main checkout `.greenlight.json`, and worktree `.greenlight.json`."""
+    """The `ios` then `macos` sections as they apply (_gl/repo_config.py section): the main checkout's files, the
+    worktree's, your config.json (only what you set), your per-repo override, then GREENLIGHT_MACOS_HOST / _IOS_HOST."""
     root = Path(ws_path).resolve()
-    merged: dict[str, Any] = {}
-    global_cfg = ios._load_json(ios.gl_home() / "config.json", {})
-    if isinstance(global_cfg, dict):
-        for key in ("ios", "macos"):
-            if isinstance(global_cfg.get(key), dict):
-                merged.update(global_cfg[key])
-    main = ios._git_main_checkout(root)
-    if main and main.resolve() != root:
-        mcfg = ios._read_greenlight_json(main)
-        for key in ("ios", "macos"):
-            if isinstance(mcfg.get(key), dict):
-                merged.update(mcfg[key])
-    lcfg = ios._read_greenlight_json(root)
-    for key in ("ios", "macos"):
-        if isinstance(lcfg.get(key), dict):
-            merged.update(lcfg[key])
+    merged = repo_config.section("macos", root, ios._git_main_checkout(root), also=("ios",))
     if env_host := (os.environ.get("GREENLIGHT_MACOS_HOST") or os.environ.get("GREENLIGHT_IOS_HOST") or "").strip():
         merged["mac_host"] = env_host
     return merged
@@ -285,17 +271,7 @@ def _desktop_host_setting(ws_path: str | Path) -> str:
     if env := (os.environ.get("GREENLIGHT_MACOS_HOST") or "").strip():
         return env
     root = Path(ws_path).resolve()
-    layers = [ios._load_json(ios.gl_home() / "config.json", {})]
-    main = ios._git_main_checkout(root)
-    if main and main.resolve() != root:
-        layers.append(ios._read_greenlight_json(main))
-    layers.append(ios._read_greenlight_json(root))
-    host = ""
-    for layer in layers:
-        sec = layer.get("macos") if isinstance(layer, dict) else None
-        if isinstance(sec, dict) and sec.get("mac_host"):
-            host = str(sec["mac_host"]).strip()
-    return host
+    return str(repo_config.section("macos", root, ios._git_main_checkout(root)).get("mac_host") or "").strip()
 
 
 def resolve_mac_host(ws_path: str | Path, mac_host: str = "") -> str:

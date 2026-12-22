@@ -6,6 +6,34 @@ import Foundation
 /// One lifecycle stage as dash.py's lifecycle-get gives it: a built-in check, or the user's own (done: "signoff" | "label=x" | "check=x").
 struct Stage: Identifiable, Equatable { let id = UUID(); var key: String, req: String, done: String, run = "", owner = "", phase = "" }
 
+/// One key of a repo's checked-in config (.greenlight/config.json over .greenlight.json) as dash.py's repo-config-get gives it:
+/// its effective value, where that came from (built-in, repo, global, lifecycle, you), the repo's value and your override.
+/// Values are JSON text (a string bare) so one row shows any type.
+struct RepoConfigKey: Identifiable, Equatable {
+    var id: String { key }
+    let key: String, value: String, source: String, kind: String, choices: [String]
+    let repo: String?, yours: String?, managed: String, held: Bool
+
+    init(_ j: [String: Any]) {
+        key = j["key"] as? String ?? ""; source = j["source"] as? String ?? ""; kind = j["kind"] as? String ?? "text"
+        choices = j["choices"] as? [String] ?? []; managed = j["managed"] as? String ?? ""; held = j["held"] as? Bool ?? false
+        value = Self.text(j["value"]); repo = j.keys.contains("repo") ? Self.text(j["repo"]) : nil
+        yours = j.keys.contains("yours") ? Self.text(j["yours"]) : nil
+    }
+    /// A value as the row shows and edits it: a string as itself, null as "", anything else as compact JSON.
+    static func text(_ v: Any?) -> String {
+        switch v {
+        case nil, is NSNull: return ""
+        case let s as String: return s
+        case let b as Bool: return b ? "true" : "false"
+        default:
+            guard let v, let d = try? JSONSerialization.data(withJSONObject: v, options: [.fragmentsAllowed, .sortedKeys, .withoutEscapingSlashes]),
+                  let s = String(data: d, encoding: .utf8) else { return "" }
+            return s
+        }
+    }
+}
+
 /// Injected bridge to the app's live repo-host routing table (avoids hard-coupling RulesStore to the App singleton).
 struct RepoHostSync {
     var current: () -> [String: RepoHostInfo] = { delegate.repoHosts }
@@ -51,6 +79,10 @@ final class RulesStore: ObservableObject {
     static let kinds = [("review", "Review"), ("verify", "Verify"), ("threads", "Resolve threads"), ("ci", "Fix CI"), ("conflicts", "Fix conflicts")]
     @Published var autoKinds = [(kind: String, when: String, gates: [String])]()  // Auto-run: dash.py's AUTO, and this repo's {kind: gate}
     @Published var autoOn = [String: Int]()
+    @Published var cfgKeys = [RepoConfigKey]()  // Settings › Repositories › Config: dash.py's repo-config-get for repo
+    @Published var cfgWarnings = [String]()
+    @Published var cfgFiles = [String]()  // which of .greenlight.json / .greenlight/config.json the repo has
+    @Published var cfgDraft = [String: String]()  // key → the override being typed (text keys only)
     @Published var repoHostMode = "server"  // Settings → Repositories: server (default) | mac | auto
     @Published var repoHostTarget = "server"
     @Published var repoNeedsMac = false
@@ -259,6 +291,30 @@ final class RulesStore: ObservableObject {
         }
         getPrompt()
         call("autorun-get", r) { [weak self] j in if self?.repo == r { self?.gotAuto(j) } }
+        cfgKeys = []; cfgWarnings = []; cfgFiles = []; cfgDraft = [:]
+        call("repo-config-get", r) { [weak self] j in if self?.repo == r { self?.gotConfig(j) } }
+    }
+    func gotConfig(_ j: [String: Any]) {
+        cfgKeys = ((j["keys"] as? [[String: Any]]) ?? []).map(RepoConfigKey.init).filter { !$0.key.isEmpty }
+        cfgWarnings = (j["warnings"] as? [String] ?? []) + (j["set_warnings"] as? [String] ?? [])
+        cfgFiles = j["files"] as? [String] ?? []
+    }
+    /// Override one key for you (value: JSON text, or a bare string; raw: the text as it is), or with nil reset it to the repo's. Mirrored to this Mac
+    /// when greenlight runs on a server, as the lifecycle is, so agents on either host see the same override.
+    func setConfig(_ key: String, _ text: String?, raw: Bool = false) {
+        guard !repo.isEmpty else { return }
+        let r = repo
+        var body: [String: Any] = ["key": key]
+        if let text {
+            let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            body["value"] = raw ? text : t.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0, options: [.fragmentsAllowed]) } ?? t
+        } else { body["reset"] = true }
+        guard let d = try? JSONSerialization.data(withJSONObject: body, options: [.sortedKeys]), let s = String(data: d, encoding: .utf8) else { return }
+        call("repo-config-set", r, s) { [weak self] j in
+            guard let self else { return }
+            if !isLocalHost(host) && !uitest && !selftest { self.executor.run(DashCommand.task("repo-config-set", r), on: "local", stdin: s) }
+            if self.repo == r { self.cfgDraft[key] = nil; self.gotConfig(j); self.status = text == nil ? "Reset \(key) to the repo's." : "Saved your \(key)." }
+        }
     }
     func applyHostInfo(_ raw: [String: Any]?, for r: String, clearOnChange: Bool) {
         let localKnown = lookupRepoHost(r, in: hostSync.current())

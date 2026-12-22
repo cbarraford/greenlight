@@ -24,7 +24,6 @@ from dash_rpc.page_design import suggestion_fields
 from dash_rpc.source import (
     DashDataSource,
     _clone_last_json,
-    _read_cached_json_file,
     _scanned_row_for,
     bind_source,
     resolve,
@@ -928,12 +927,33 @@ def tree_preview(path: str, payload_text: str = "") -> dict[str, Any]:
 
 
 def repo_cfg(path: str | None) -> dict[str, Any] | None:
-    if not path:
-        return None
-    return _read_cached_json_file(Path(path) / CFG, max_bytes=8192, no_symlink=True)
+    """The repo's checked-in defaults at its main checkout path (.greenlight/config.json over the legacy .greenlight.json),
+    your per-repo override on top, appearance resolved (cfg.appearance): _gl/repo_config.py's resolved()."""
+    from _gl import repo_config  # noqa: PLC0415
+
+    return repo_config.resolved(path) if path else None
+
+
+def _cfg_write_obj(sent: dict[str, Any], on_disk: dict[str, Any], shown: dict[str, Any]) -> dict[str, Any]:
+    """What Save to repo writes: the page sends back the cfg it was shown (the repo's files and your override merged) with
+    its edits. A key it didn't change keeps the file's own value (or stays out of it), so your override and the other
+    file's keys never land in the repo; keys the page never sees (prompts, lifecycle, automation) are kept as they were."""
+    from _gl import repo_config  # noqa: PLC0415
+
+    out = {k: v for k, v in on_disk.items() if k in repo_config.GATED}
+    for k, v in sent.items():
+        if k in shown and shown[k] == v:
+            if k in on_disk:
+                out[k] = on_disk[k]
+        else:
+            out[k] = v
+    return out
 
 
 def tree_cfg(path: str, text: str, *, source: DashDataSource | None = None) -> dict[str, Any]:
+    """Save to repo: write the main checkout's .greenlight/config.json when it has one, else the legacy .greenlight.json."""
+    from _gl import repo_config  # noqa: PLC0415
+
     _, w = resolve("tree", tree, source=source)(path)
     if not w.get("isMainWorktree"):
         return {"error": "only a repo's main checkout holds .greenlight.json"}
@@ -943,14 +963,21 @@ def tree_cfg(path: str, text: str, *, source: DashDataSource | None = None) -> d
         o = None
     if not isinstance(o, dict):
         return {"error": "not a JSON object"}
-    f = Path(path) / CFG
+    new = Path(path) / repo_config.FILE
+    rel, cap = (repo_config.FILE, repo_config.CAP) if os.path.lexists(new) else (CFG, 8192)
+    f = Path(path) / rel
     if f.is_symlink():
-        return {"error": "refusing to overwrite symlink .greenlight.json"}
-    encoded = json.dumps(o, indent=2) + "\n"
-    if len(encoded.encode()) > 8192:
-        return {"error": ".greenlight.json must be 8 KB or less"}
+        return {"error": f"refusing to overwrite symlink {rel}"}
+    try:
+        on_disk = json.loads(f.read_text()) if f.is_file() else {}
+    except (OSError, ValueError):
+        on_disk = {}
+    obj = _cfg_write_obj(o, on_disk if isinstance(on_disk, dict) else {}, repo_cfg(path) or {})
+    encoded = json.dumps(obj, indent=2) + "\n"
+    if len(encoded.encode()) > cap:
+        return {"error": f"{rel} must be {cap // 1024} KB or less"}
     f.write_text(encoded)
-    return {"ok": True, "cfg": o}
+    return {"ok": True, "cfg": repo_cfg(path) or {}, "file": rel}
 
 
 def main_of(path: str) -> str | None:

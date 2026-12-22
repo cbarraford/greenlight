@@ -70,7 +70,8 @@ def _handle_autorun(op: str, arg: str, stdin: str) -> dict[str, Any]:
     else:
         a = prompt_store.autorun()
     return {
-        "on": a.get(arg, {}),
+        "on": prompt_store.autorun_for(a, arg),
+        **({} if arg in a else {"repo_default": True}),
         "kinds": [{"kind": k, "when": w, "gates": [g for g, _ in gs]} for k, (w, gs) in prompt_store.AUTO.items()],
     }
 
@@ -121,6 +122,44 @@ def _handle_lifecycle(op: str, arg: str, stdin: str, *, lifecycle_key_fn, find_r
         "builtins": greenlight.BUILTIN,
         "host_info": greenlight.resolve_repo_host(arg, path=find_repo_path_fn(arg), opts=doc["options"]),
     }
+
+
+_CFG_KEY_RE = re.compile(r"[\w-]{1,64}(?:\.[\w-]{1,64}){0,3}")
+
+
+def _handle_repo_config(op: str, arg: str, stdin: str, *, lifecycle_key_fn, find_repo_path_fn) -> dict[str, Any]:
+    """Settings › Repositories › Config: each key of the repo's checked-in .greenlight/config.json (and .greenlight.json),
+    its effective value and where it came from; repo-config-set overrides one key for you, or resets it to the repo's
+    ({"key", "value"} or {"key", "reset": true} on stdin), in $GREENLIGHT_HOME/repos/<org>__<repo>.json."""
+    import trust  # noqa: PLC0415
+    from _gl import repo_config  # noqa: PLC0415
+
+    stem = lifecycle_key_fn(arg)
+    if not stem:
+        return {"error": "bad repo"}
+    warn: list[str] = []
+    if op == "repo-config-set":
+        try:
+            req = json.loads(stdin or "{}")
+        except ValueError:
+            req = None
+        if not isinstance(req, dict) or not isinstance(req.get("key"), str) or not _CFG_KEY_RE.fullmatch(req["key"]):
+            return {"error": "send {\"key\": \"section.name\", \"value\": …} or {\"key\": …, \"reset\": true}"}
+        try:
+            _, warn = repo_config.set_override(stem, req["key"], req.get("value"), reset=req.get("reset") is True)
+        except ValueError as e:
+            return {"error": str(e)[:300]}
+    elif op != "repo-config-get":
+        return {"error": f"no op {op}"}
+    main = find_repo_path_fn(arg)
+    _, ok = trust.trusted(main) if main else (None, False)
+    try:
+        doc = greenlight.lifecycle_doc(arg)
+    except (OSError, ValueError):
+        doc = {"options": {}, "source": ""}
+    out = repo_config.explain(main, arg, trusted=ok, opts=doc.get("options") or {}, opts_yours=doc.get("source") == "yours",
+                              prompt_kinds=(*prompt_store.KINDS, "dispatch"), autorun=prompt_store.autorun().get(arg))
+    return {"repo": arg, "path": main or "", **out, **({"set_warnings": warn} if warn else {})}
 
 
 def _handle_instructions(op: str, stdin: str) -> dict[str, Any]:
@@ -183,6 +222,8 @@ def settings(
         return _handle_autorun(op, arg, stdin)
     if op.startswith("lifecycle-"):
         return _handle_lifecycle(op, arg, stdin, lifecycle_key_fn=lifecycle_key_fn, find_repo_path_fn=find_repo_path_fn)
+    if op in ("repo-config-get", "repo-config-set"):
+        return _handle_repo_config(op, arg, stdin, lifecycle_key_fn=lifecycle_key_fn, find_repo_path_fn=find_repo_path_fn)
     if op in ("chat-allow-list", "chat-allow-rm"):
         import chief_perms  # noqa: PLC0415
         if op == "chat-allow-rm":

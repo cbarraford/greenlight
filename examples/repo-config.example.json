@@ -1,0 +1,27 @@
+{
+  "name": "Widgets",
+  "setup": "make bootstrap",
+  "teardown": "docker compose down",
+  "commands": [{"name": "Tests", "run": "make test"}, {"name": "Explain the diff", "run": "Summarize this branch's diff", "agent": true}],
+  "appearance": {
+    "theme": "night",
+    "colors": {"light": {"accent": "#2F6FEB"}, "dark": {"accent": "#7AA7FF", "canvas": "#101418"}}
+  },
+  "lifecycle": {
+    "doc": ".greenlight/lifecycle.md",
+    "merge_method": "squash",
+    "review_bot": null,
+    "auto_ready": true,
+    "auto_merge": false,
+    "auto_stack": false,
+    "human_approval": true,
+    "host": "auto"
+  },
+  "prompts": {
+    "review": "Review !{mr} ({url}): check the API docs changed with the code.",
+    "dispatch": "Run `make check` before every push."
+  },
+  "automation": {"autorun": {"ci": 0}},
+  "web": {"start": "npm run dev", "health_url": "http://localhost:{port}/"},
+  "ios": {"scheme": "Widgets", "bundle_id": "dev.example.widgets"}
+}

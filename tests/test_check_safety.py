@@ -299,6 +299,20 @@ with tempfile.TemporaryDirectory() as td:
         assert (stage_root / "scripts" / "pkg" / "__init__.py").is_file()
         if shutil.which("uv") or shutil.which("mypy"):
             assert check_diff_quality.check_mypy_on_added(stage_root, staged_added) == []
+    # ... and that package's unstaged modules: a staged package module importing a sibling (`from . import side`)
+    # finds it, rather than mypy failing "Module has no attribute"
+    subprocess.run(["git", "-C", str(git_repo), "commit", "-qm", "leaf"], check=True)
+    (git_repo / "scripts" / "pkg" / "side.py").write_text("V: int = 1\n")
+    subprocess.run(["git", "-C", str(git_repo), "add", "scripts/pkg/side.py"], check=True)
+    subprocess.run(["git", "-C", str(git_repo), "commit", "-qm", "side"], check=True)
+    (git_repo / "scripts" / "pkg" / "leaf.py").write_text("from . import side\n\n\ndef f() -> int:\n    return side.V\n")
+    subprocess.run(["git", "-C", str(git_repo), "add", "scripts/pkg/leaf.py"], check=True)
+    staged_added = {"scripts/pkg/leaf.py": {1: "from . import side", 5: "    return side.V"}}
+    stage_tmp, stage_root = check_diff_quality._materialize_staged(git_repo, staged_added)
+    with stage_tmp:
+        assert (stage_root / "scripts" / "pkg" / "side.py").is_file()
+        if shutil.which("uv") or shutil.which("mypy"):
+            assert check_diff_quality.check_mypy_on_added(stage_root, staged_added) == []
 
 # 11. agent_hook: bypasses, zero auto-approve, zero false positives, relative paths, termination reasons, configs
 assert agent_hook.handle_agy_pre_tool({"toolCall": {"args": {"CommandLine": "rm -rf /"}}}) == {"decision": "ask"}

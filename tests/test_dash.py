@@ -670,7 +670,7 @@ with mock.patch.object(dash.ade.get("native"), "call", side_effect=_ade):
     assert dash.tree_rm(str(_wt_path))["risks"] == ["it's pinned"]
     assert dash.tree_goal(str(_wt_path), "  ship   it \n") == {"ok": True} and _calls[-1][-2:] == ("--comment", "ship it")
     # Save to repo: the main checkout's .greenlight.json, read back by trees(); a worktree or a non-object is refused
-    assert dash.tree_cfg(str(_repo), '{"name": "Greenlight", "look": {"strip": "#222"}}') == {"ok": True, "cfg": {"name": "Greenlight", "look": {"strip": "#222"}}}
+    assert dash.tree_cfg(str(_repo), '{"name": "Greenlight", "look": {"strip": "#222"}}') == {"ok": True, "cfg": {"name": "Greenlight", "look": {"strip": "#222"}}, "file": ".greenlight.json"}
     assert dash.repo_cfg(str(_repo)) == {"name": "Greenlight", "look": {"strip": "#222"}} and dash.repo_cfg(str(_wt_path)) is None
     assert "error" in dash.tree_cfg(str(_wt_path), "{}") and "error" in dash.tree_cfg(str(_repo), "[1]")
     # the card's Diff counts (staged and unstaged, no origin/HEAD here: against HEAD), and Delete's teardown: a failure or a changed file warns
