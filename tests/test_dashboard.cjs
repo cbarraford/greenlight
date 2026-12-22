@@ -2586,33 +2586,60 @@ test("full send: the log's top edge drags to resize it, by pointer and keys, bou
     try { await p3.evaluate(s => mc.update(s), s); assert.ok(Math.abs((await geo(p3)).log - g0.log) <= 1, `a stored ${bad} broke the default`) } finally { await p3.close() }
   }
 });
-test("a snapshot landing between a press and its release keeps the click: the board waits for the release, a second at most", async page => {
+test("a snapshot landing between a press and its release keeps the click; a long press doesn't hold the board", async page => {
   const s = fsSnap(), row = ".fsrow[data-fs='plan-c']";
   await page.setViewportSize({width: 1300, height: 900});
   await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, s);
   let n = 0;
   const frame = why => page.evaluate(([s, why, n]) => mc.update({...s, ts: s.ts + n, pucks: s.pucks.map(p => p.name === "plan-c" ? {...p, state: "working", why, action: why, sig: "press" + n} : p)}), [s, why, ++n]);
   const mark = () => page.evaluate(q => { document.querySelector(q).__pressed = true }, row), kept = () => page.evaluate(q => !!document.querySelector(q).__pressed, row);
+  const says = t => page.waitForFunction(([q, t]) => document.querySelector(q).textContent.includes(t), [row, t], {timeout: 5000});
   const press = async () => { const b = await page.locator(row + " .fsws").boundingBox(); await page.mouse.move(b.x + 8, b.y + b.height / 2); await mark(); await page.mouse.down() };
-  await press(); await frame("first news"); await frame("second news");
+  await press(); await frame("first news"); await page.evaluate(() => mc.heartbeat({ts: 1234})); await frame("second news");
   assert.equal(await kept(), true, "a snapshot replaced the row under the press");
+  await page.evaluate(() => dispatchEvent(new PointerEvent("pointerup", {pointerId: 99})));  // another pointer's release isn't this one's
+  await page.waitForTimeout(30);
+  assert.equal(await kept(), true, "another pointer's release ended the press");
   await page.mouse.up();
   await page.waitForSelector("#fs-brush", {timeout: 3000});  // the click opened its log
-  await page.waitForFunction(q => document.querySelector(q).textContent.includes("second news"), row, {timeout: 3000});
+  await says("second news");  // both came after it, in order
   await page.click("#fs-close");
+
+  const order = await page.evaluate(() => new Promise(done => {  // released: the next message is taken at once, after any owed one
+    const el = document.querySelector("#fsbox") || document.body, at = [], ev = t => el.dispatchEvent(new PointerEvent(t, {pointerId: 7, button: 0, bubbles: true}));
+    ev("pointerdown"); mc.bell(3, false, []); at.push(ui.bell.n); ev("pointerup"); mc.bell(4, false, []); at.push(ui.bell.n);
+    setTimeout(() => { at.push(ui.bell.n); mc.bell(0, false, []); done(at) }, 30);
+  }));
+  assert.ok(order[0] !== 3, "a message was taken mid-press");
+  assert.deepEqual(order.slice(1), [4, 4], "a message after the release waited, or an older one came after it");
 
   await press(); await frame("third news");
   await page.mouse.move(650, 5); await page.mouse.up();  // let go elsewhere: no click, and the news still shows
-  await page.waitForFunction(q => document.querySelector(q).textContent.includes("third news"), row, {timeout: 3000});
+  await says("third news");
   assert.equal(await page.locator("#fs-brush").count(), 0, "a press let go off the row clicked it");
 
-  await press(); await frame("fourth news");  // held down: the board carries on after a second
+  await press(); await frame("fourth news");  // held down: the board carries on by itself
   assert.equal(await kept(), true);
-  await page.waitForFunction(q => document.querySelector(q).textContent.includes("fourth news"), row, {timeout: 5000});
-  assert.equal(await page.evaluate(() => press.on), false, "the hold outlived its second");
+  await says("fourth news");
   await frame("fifth news");
   assert.equal(await page.evaluate(q => document.querySelector(q).textContent.includes("fifth news"), row), true, "a long press still holds the board");
   await page.mouse.up();
+});
+test("decision queue: a question that goes away mid-press never hands its click to the one that takes its place", async page => {
+  const q = [{id: "qa", text: "srv-ws: Keep A?", options: ["Keep A", "Drop A"], ws: [], ts: 1, ping: true}, {id: "qb", text: "srv-ws: Delete B?", options: ["Delete B", "Leave B"], ws: [], ts: 2, ping: true}];
+  await page.evaluate(q => { mc.bell(2, false, []); mc.decisions({pings: q, approvals: []}); dqOpen(); __posts.length = 0 }, q);
+  await page.waitForSelector("#dq .dqsel");
+  assert.match(await page.textContent("#dq .dqsel"), /Keep A\?/);
+  const b = await page.locator("#dq button[data-i='0']").first().boundingBox();
+  await page.mouse.move(b.x + b.width / 2, b.y + b.height / 2); await page.mouse.down();
+  await page.evaluate(q => { mc.bell(1, false, []); mc.decisions({pings: q, approvals: []}) }, q.slice(1));  // A was answered elsewhere
+  assert.match(await page.textContent("#dq .dqsel"), /Keep A\?/, "the queue moved on under the press");
+  await page.mouse.up();
+  await page.waitForFunction(() => !dqItems().some(i => i.key === "q:qa"), null, {timeout: 3000});
+  const sent = JSON.stringify(await page.evaluate(() => __posts));
+  assert.ok(sent.includes("Keep A"), "the click was lost: " + sent);
+  assert.ok(!sent.includes("Delete B"), "the click answered the question that took its place: " + sent);
+  assert.ok(await page.evaluate(() => dqItems().some(i => i.key === "q:qb")), "B still waits");
 });
 test("full send: dragging inside the top timeline scrubs with fixed duration, edge handles resize independently, and the log updates live and stays put on release (issue 692)", async page => {
   const now = Math.floor(Date.now() / 1000), s = fsSnap(), p = s.pucks[2];

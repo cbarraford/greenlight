@@ -6665,7 +6665,6 @@ addEventListener("focus", () => {
 });
 const ringNow = () => navName(document.activeElement) || (document.activeElement === document.body && ringLater) || null;
 function renderMain(hasFullSend = fsPucks().length > 0){
-  if (pressHolds(renderMain)) return;
   const main = document.getElementById("main");
   const keep = main.scrollTop, acardsEl = main.querySelector(".acards"), keepAgents = acardsEl ? acardsEl.scrollTop : 0, inner = [...main.querySelectorAll(".w-log")].map(e => e.scrollTop);  // a refresh rebuilds them at the top; keepAgents is the detached window's own scroll (the docked strip never scrolls)
   const fe = document.activeElement, fid = document.hasFocus() && fe && main.contains(fe) && fe.id, fsel = fid && [fe.selectionStart, fe.selectionEnd];
@@ -6949,22 +6948,7 @@ function kickSuggest(name){
   const st = name && ui.ask[name];
   if (st && st.wantSug && !st.suggesting) { st.wantSug = false; st.suggesting = true; post({cmd: "ask", name, suggest: true}) }
 }
-// A press keeps what it's on. Once the pressed element is replaced the browser sends no click, so a snapshot landing between a
-// person's press and release (~100 ms) lost it. Renders wait for the release, then run once, after the click's own handlers.
-// A live drag redraws under the pointer by design, a reload's restore scrolls what its first draw made, and nothing waits past
-// a second (a long press, a release we never heard).
-const press = {on: false, owed: null, t: 0};
-function pressHolds(draw){
-  const holds = press.on && !pendingRestore && !ui.drag && !ui.fsDrag && !document.body.classList.contains("fsrsz");
-  if (holds) { if (press.owed !== render) press.owed = draw }  // render draws #main too
-  else if (draw === render || press.owed === draw) press.owed = null;  // drawn now: nothing owed
-  return holds;
-}
-function pressEnd(){ const draw = press.owed; press.on = false; press.owed = null; if (draw) draw() }
-addEventListener("pointerdown", e => { if (e.button === 0) { clearTimeout(press.t); press.on = true; press.t = setTimeout(pressEnd, 1000) } }, true);
-for (const t of ["pointerup", "pointercancel"]) addEventListener(t, () => { clearTimeout(press.t); press.on = false; press.t = setTimeout(pressEnd, 0) }, true);  // the click comes in the release's own task
 function render(){
-  if (pressHolds(render)) return;
   if (!ui.answering) ui.answerNote = null;  // the sheet went (its workspace, a page, a menu command): its line goes with it
   kickSuggest(ui.answering); kickSuggest(ui.page && ui.page.name);
   const ae = document.activeElement, q = document.hasFocus() && ae && ["q", "areply", "preply", "aother"].includes(ae.id) && ae.id;
@@ -8860,6 +8844,22 @@ window.mc = {
     }
   },
 };
+// What the app pushes unasked can land between a press and its release (~100 ms). Its redraw replaces the pressed element, and the
+// browser then sends no click. So these wait for the release and are taken in order, whole: the click acts on what was on screen,
+// never on newer data behind it. A live drag redraws under the pointer by design, and a long press holds nothing past a second.
+const press = {id: null, owed: [], t: 0};
+const takeOwed = () => { while (press.owed.length) press.owed.shift()() };
+const pressEnd = () => { press.id = null; takeOwed() };
+function afterPress(take){
+  press.owed.push(take);
+  if (press.id === null || ui.drag || ui.fsDrag || document.body.classList.contains("fsrsz")) takeOwed();
+}
+for (const k of ["update", "heartbeat", "bell", "decisions"]) { const take = mc[k]; mc[k] = (...a) => afterPress(() => take(...a)) }
+addEventListener("pointerdown", e => { if (e.button === 0) { clearTimeout(press.t); press.id = e.pointerId; press.t = setTimeout(pressEnd, 1000) } }, true);
+for (const t of ["pointerup", "pointercancel"]) addEventListener(t, e => {
+  if (e.pointerId !== press.id) return;
+  clearTimeout(press.t); press.id = null; press.t = setTimeout(pressEnd, 0);  // what's owed comes after the click, sent in the release's own task
+}, true);
 document.addEventListener("keydown", e => {
   if (e.metaKey && e.shiftKey && e.key.toLowerCase() === "c") { e.preventDefault(); post({cmd: "toggleChat"}); return }  // if the menu's ⌘⇧C doesn't reach us
   if (ui.out) { if (e.key === "Escape") closeOut(true); return }  // All output covers everything: its keys are its own

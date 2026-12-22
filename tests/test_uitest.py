@@ -1592,9 +1592,9 @@ def verify_fullsend_timeline_drag(
         refreshed()
         row_sel = f".fsrow[data-fs={json.dumps(name)}]"
         assert ui1.native_drag("dashboard", row_sel, hold=True)["ok"]  # a press, and a snapshot that changed the board before its release
-        assert ui1.eval("dashboard", "(() => { mc.update({...ui.raw, rev: 'mid-press', halves: null}); return press.owed === render })()")["result"] is True
+        assert ui1.eval("dashboard", "(() => { mc.update({...ui.raw, rev: 'mid-press', halves: null}); return press.owed.length > 0 })()")["result"] is True
         assert ui1.native_drag("dashboard", None, 0)["ok"]
-        ui1.wait_for("dashboard", "Boolean(document.getElementById('fs-brush')) && !press.owed", timeout=5)
+        ui1.wait_for("dashboard", "Boolean(document.getElementById('fs-brush')) && !press.owed.length", timeout=5)
         print("ok  a snapshot landing between a native press and its release keeps the click")
         assert ui1.native_click("dashboard", "#fs-close")["ok"]
         ui1.wait_for("dashboard", "!document.getElementById('fs-brush')", timeout=5)
