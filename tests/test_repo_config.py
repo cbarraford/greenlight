@@ -152,6 +152,11 @@ def test_save_to_repo_writes_only_the_look_colors_you_set(repo, monkeypatch):
     assert save({"dark": {"strip": "#141a26"}}) == {**look, "dark": {"strip": "#141a26", "o": "#aa0000"}}
     # a color you picked is written even when it's the one your private override shows
     assert save({"light": {"strip": "#abcdef"}})["light"] == {"strip": "#abcdef"}
+    # an older app posts the whole look it shows, private colors and all: only what changed is written
+    write(repo, repo_config.FILE, {"name": "W", "look": look})
+    shown = dash.repo_cfg(str(repo))["look"]
+    out = dash.tree_cfg(str(repo), json.dumps({"look": {"dark": {**shown["dark"], "strip": "#141a26"}, "light": shown["light"]}}))
+    assert out["ok"] and json.loads((repo / repo_config.FILE).read_text())["look"] == {**look, "dark": {"strip": "#141a26", "o": "#aa0000"}}
 
 
 def test_flat_look_is_the_dark_half_when_layered_or_saved(repo, monkeypatch):

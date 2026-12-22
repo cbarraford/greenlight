@@ -940,13 +940,18 @@ def repo_cfg(path: str | None) -> dict[str, Any] | None:
 def _cfg_write_obj(sent: dict[str, Any], on_disk: dict[str, Any], shown: dict[str, Any]) -> dict[str, Any]:
     """What Save to repo writes: merge only keys that changed from `shown` onto the raw `on_disk` object, preserving
     unrelated/unknown/gated keys and never leaking synthetic `appearance.yours` or untouched override keys.
-    `look_edits` ({dark, light}) is the colors you set in the page: they go over the file's own look, whatever is shown."""
+    `look_edits` ({dark, light}) is the colors you set in the page: they go over the file's own look, whatever is shown.
+    An older app sends the whole `look` it shows instead: of a pair, only the colors that differ from `shown` count."""
     from _gl import repo_config  # noqa: PLC0415
 
     out = dict(on_disk)
-    edits = sent.get("look_edits")
-    if isinstance(edits, dict):
-        halves = {m: edits[m] for m in repo_config.MODES if isinstance(edits.get(m), dict)}
+    edits, look = sent.get("look_edits"), sent.get("look")
+    if edits is None and isinstance(look, dict) and any(isinstance(look.get(m), dict) for m in repo_config.MODES):
+        was = repo_config.look_pair(shown.get("look"))
+        edits = {m: {k: v for k, v in (look.get(m) or {}).items() if (was.get(m) or {}).get(k) != v} for m in repo_config.MODES}
+        sent = {k: v for k, v in sent.items() if k != "look"}
+    halves = {m: edits[m] for m in repo_config.MODES if edits.get(m)} if isinstance(edits, dict) else {}
+    if halves:
         out["look"] = repo_config.merge(repo_config.look_pair(on_disk.get("look")), halves)
     for k, v in sent.items():
         if k == "look_edits":
