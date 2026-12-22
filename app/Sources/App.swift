@@ -443,6 +443,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         let host = NSHostingView(rootView: ModelPicker(c: greenlight)); host.sizingOptions = []
         w.contentView = host; w.contentMinSize = NSSize(width: 760, height: 420)
         ModelPickerState.shared.onClose = { [weak w] in w?.close() }
+        NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: w, queue: .main) { _ in ModelPickerState.shared.closed() }
         return w
     }()
     func openModelPicker(_ request: ModelPickerRequest) {

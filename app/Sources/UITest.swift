@@ -654,7 +654,8 @@ final class UITestServer {
                       "speech": Speech.shared.kind, "speechVoice": LiveAPI.of(Speech.shared.kind)?.voice ?? "",
                       "minX": round1(xs.map(\.minX).min() ?? 0), "maxX": round1(xs.map(\.maxX).max() ?? 0)])
             case "models":  // --text "name\tid" lines: added to the model list as `harness.py models` lists them (call again until `loading` is false:
-                // a list still loading replaces it); --fallbacks [[harness, model, effort]]: the chat model's, as saved; --resetFallbacks true: restore nil
+                // a list still loading replaces it); --fallbacks [[harness, model, effort]]: the chat model's, as saved; --resetFallbacks true: restore nil;
+                // --failed true|false: as when the list couldn't be read, or could
                 let c = app.greenlight
                 if let f = req["fallbacks"] as? [[String]] {
                     guard f.allSatisfy({ $0.count >= 2 }) else { return done(["ok": false, "error": "fallback needs [harness, model]"]) }
@@ -673,6 +674,7 @@ final class UITestServer {
                     c.telemetry.uitestCatalogInjected = true
                     if c.modelDiscovery != .loading { c.modelDiscovery = .loaded }  // --uitest only: keep later onAppear loadModels() from overwriting injected items
                 }
+                if let failed = req["failed"] as? Bool { c.modelDiscovery = failed ? .failed : .loaded }
                 done(["ok": true, "loading": c.modelDiscovery == .loading, "loaded": c.modelDiscovery == .loaded, "models": c.availableModels.count])
             case "modelPicker":  // --path chat|pages|fullsend: opens it on that setting; --to all|favorites|<maker>, --text <query>, --favorites [[model, effort]],
                 // --more true: all of each maker's models; --reset true: closes it. Always: what the setting holds, and `drawn`: the tags in the window
@@ -1519,7 +1521,14 @@ extension UITestServer {
     /// view (SwiftUI's KeyViewProxy, in the order SwiftUI made them): Floors#0–2 Center, Basement, Pipe; GlanceView#4–5 Center, Basement.
     /// "<Class>~n": the n-th in reading order (top to bottom, then left to right; negative from the end), for a view whose
     /// controls come and go: InboxOverlay~-1 the inbox footer's Clear all, ~-2 the last Answered row's Ask again.
+    /// "segment:n": the n-th segment of the window's first segmented control, its segments being of one width.
     static func viewFrame(_ win: NSWindow, _ spec: String) -> NSRect? {
+        if spec.hasPrefix("segment:") {
+            guard let n = Int(spec.dropFirst(8)), let v = UITestServer.firstView(in: win, where: { $0 is NSSegmentedControl }) as? NSSegmentedControl,
+                  (0..<v.segmentCount).contains(n) else { return nil }
+            let f = v.convert(v.bounds, to: nil), w = f.width / CGFloat(v.segmentCount)
+            return NSRect(x: f.minX + w * CGFloat(n), y: f.minY, width: w, height: f.height)
+        }
         if spec.hasPrefix("id:") {
             let id = String(spec.dropFirst(3))
             guard let v = UITestServer.firstView(in: win, where: { $0.identifier?.rawValue == id }) else { return nil }

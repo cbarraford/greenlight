@@ -1209,7 +1209,9 @@ def verify_picker_clicks(ui1: uitest.UITestSession) -> None:
 
     assert not escape()["visible"]
     assert clicked("model:Chat model", "settings")["visible"]
-    assert ui1.action("close", window="modelPicker")["ok"] and not ui1.action("modelPicker")["visible"]  # its title bar's close button
+    assert ui1.action("close", window="modelPicker")["ok"]  # its title bar's close button
+    r = ui1.action("modelPicker")
+    assert not r["visible"] and not r["open"] and not r["chain"], r
     assert clicked("model:Chat model", "settings")["visible"]
     assert ui1.action("press", steps=["find@modelPicker"])["ok"]
     time.sleep(0.3)
@@ -1222,6 +1224,56 @@ def verify_picker_clicks(ui1: uitest.UITestSession) -> None:
     r = escape()
     assert not r["visible"] and not r["open"], r
     print("ok  Model picker by hand: the Settings button opens it; star, plus, row and favorite clicks save and show at once, two failovers from one provider; Escape clears, then closes")
+
+
+def verify_picker_effort(ui1: uitest.UITestSession) -> None:
+    """Real clicks on the effort control, whose action runs inside a view update: right after a model was added, and after a reorder.
+    The window draws what was clicked, and so does the picker opened again."""
+    low, medium, high = range(3)
+
+    def step(what: str, *want: tuple[str, str], window: str = "modelPicker") -> None:
+        deadline = time.time() + 5  # the window draws a moment after it opens
+        while not (r := ui1.action("press", steps=[f"click:{what}@{window}"]))["ok"] and time.time() < deadline:
+            time.sleep(0.2)
+        assert r["ok"], r
+        time.sleep(0.3)
+        r = picker_draws(ui1, *(m for m, _ in want))
+        assert r["chain"] == [list(w) for w in want], (what, r["chain"], want)
+        drawn = sorted(t for t in r["drawn"] if t.startswith("effort:"))
+        assert drawn == [f"effort:{i}:{e}" for i, (_, e) in enumerate(want, 1)], (what, drawn, want)
+
+    def reopen(*want: tuple[str, str]) -> None:
+        assert ui1.action("press", steps=["key:escape@modelPicker"])["ok"]
+        time.sleep(0.5)
+        assert not ui1.action("modelPicker")["visible"]
+        step("id:model:Chat model", *want, window="settings")
+
+    opus, sonnet = "claude-opus-5-5", "claude-sonnet-5-5"
+    assert ui1.action("modelPicker", reset=True, favorites=[])["ok"]
+    assert ui1.action("models", fallbacks=[])["ok"]
+    was = ui1.action("modelPicker", path="chat")["chain"][0][1]
+    if was != "medium":  # as the checks before left it
+        step(f"segment:{medium}", (opus, "medium"))
+    reopen((opus, "medium"))
+    step("id:add:claude-sonnet-5.5", (opus, "medium"), (sonnet, "medium"))
+    step(f"id:entry:2:{sonnet}", (opus, "medium"), (sonnet, "medium"))  # opens its effort
+    step(f"segment:{high}", (opus, "medium"), (sonnet, "high"))
+    reopen((opus, "medium"), (sonnet, "high"))
+    step("id:use:claude-sonnet-5.5", (sonnet, "high"), (opus, "medium"))
+    step(f"id:entry:2:{opus}", (sonnet, "high"), (opus, "medium"))
+    step(f"segment:{high}", (sonnet, "high"), (opus, "high"))
+    step(f"segment:{low}", (sonnet, "high"), (opus, "low"))
+    reopen((sonnet, "high"), (opus, "low"))
+    # Back to what the window opened with: the model, its effort, then the failover's
+    step("id:use:claude-opus-5.5", (opus, "low"), (sonnet, "high"))
+    step(f"segment:{high}", (opus, "high"), (sonnet, "high"))
+    step(f"segment:{medium}", (opus, "medium"), (sonnet, "high"))
+    step(f"id:entry:2:{sonnet}", (opus, "medium"), (sonnet, "high"))
+    step(f"segment:{low}", (opus, "medium"), (sonnet, "low"))
+    step(f"segment:{high}", (opus, "medium"), (sonnet, "high"))
+    reopen((opus, "medium"), (sonnet, "high"))
+    assert ui1.action("modelPicker", reset=True)["ok"] and ui1.action("models", fallbacks=[])["ok"]
+    print("ok  Model picker effort: clicks on the segmented control after an add and a reorder are drawn, saved and there on reopening")
 
 
 def verify_prompt_picker(ui1: uitest.UITestSession) -> None:
@@ -1266,6 +1318,7 @@ def verify_model_picker(ui1: uitest.UITestSession, shot_dir: Path) -> None:
     """The picker's own window: it opens on a setting, keeps two failovers from one provider, shows every state in light and dark,
     and closes with Settings."""
     verify_picker_clicks(ui1)
+    verify_picker_effort(ui1)
     verify_prompt_picker(ui1)
     assert ui1.action("openSettings", tab="Chat & voice")["ok"]
     chain = [["claude", "claude-sonnet-5-5", "medium"], ["claude", "claude-haiku-5-5", "low"], ["codex", "gpt-6.2-sol", "high"]]
@@ -1273,10 +1326,11 @@ def verify_model_picker(ui1: uitest.UITestSession, shot_dir: Path) -> None:
         "chain": {"path": "chat"}, "automatic": {"path": "chat"}, "favorites": {"path": "chat", "to": "favorites"}, "more": {"path": "chat", "to": "anthropic", "more": True},
         "search": {"path": "chat", "text": "opus"}, "nomatch": {"path": "chat", "text": "zzz"}, "nofavorites": {"path": "chat", "to": "favorites", "favorites": []},
         "one": {"path": "fullsend"}, "limited": {"path": "pages"}, "none": {"path": "chat"}, "missing": {"path": "chat", "favorites": [[GONE_MODEL, ""], ["claude-opus-5-5", "high"]]},
+        "failed": {"path": "chat"},
     }
     for slug, how in states.items():
         saved = {"resetFallbacks": True} if slug == "automatic" else {"fallbacks": {"none": [], "missing": [["opencode", GONE_MODEL], *chain[:1]]}.get(slug, chain)}
-        assert ui1.action("models", **saved)["ok"]
+        assert ui1.action("models", **saved, failed=slug == "failed")["ok"]
         favorites = [["claude-opus-5-5", "high"], ["gpt-6.2-sol", "high"], ["claude-haiku-5-5", "low"]]
         r = ui1.action("modelPicker", **{"favorites": favorites, **how})
         assert r["open"] and r["visible"] and r["title"], r
@@ -1287,9 +1341,11 @@ def verify_model_picker(ui1: uitest.UITestSession, shot_dir: Path) -> None:
         for theme in ("light", "dark"):
             assert ui1.action("setAppearance", to=theme)["ok"]
             time.sleep(0.3)
+            assert ("caption:failed" in ui1.action("modelPicker")["drawn"]) == (slug == "failed"), slug
             shot = shot_dir / f"model-picker-{slug}-{theme}.png"
             assert ui1.screenshot(shot, window="modelPicker")["width"] == 880, shot.name
             assert_png(shot)
+    assert ui1.action("models", failed=False)["ok"]
     assert ui1.action("closeSettings")["ok"]
     for _ in range(20):
         r = ui1.action("modelPicker")

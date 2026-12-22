@@ -47,6 +47,28 @@ func checkModelPicker(_ raw: [(String, String)], check: (String, Bool) -> Void) 
     check("picker: the window shows what an edit saved, and a change from elsewhere to its own setting only",
           shown?.entries.map(\.model) == ["claude-haiku-5-5"] && kept && ui.chain?.entries[0].model == "claude-opus-5-5")
     ui.close()
+    // A segmented control's click is inside a view update, where a binding still gives what it had when the window opened
+    var held = (model: "claude-opus-5-5", effort: "medium", failovers: [ModelFallback]?.some([]))
+    let opened = held
+    let frozen = ModelPickerRequest(title: "t", model: Binding(get: { opened.model }, set: { held.model = $0 }), effort: Binding(get: { opened.effort }, set: { held.effort = $0 }),
+                                    fallbacks: Binding(get: { opened.failovers }, set: { held.failovers = $0 }))
+    let sonnetHigh = ModelChain.entry("claude-sonnet-5-5", "high"), opusHigh = ModelChain.entry("claude-opus-5-5", "high")
+    func holds(_ want: [ModelFallback]) -> Bool {
+        ui.chain?.entries == want && held.model == want[0].model && held.effort == want[0].effort && held.failovers == Array(want.dropFirst())
+    }
+    ui.open(frozen)
+    ui.edit { $0.add(ModelChain.entry("claude-sonnet-5-5", "medium")) }
+    ui.edit { $0.replace(1, with: sonnetHigh) }
+    check("picker: a failover's effort is kept right after the failover was added", holds([ModelChain.entry("claude-opus-5-5", "medium"), sonnetHigh]))
+    ui.edit { $0.use(sonnetHigh) }
+    ui.edit { $0.replace(1, with: opusHigh) }
+    check("picker: a failover's effort is kept after a reorder, and so is the order", holds([sonnetHigh, opusHigh]))
+    ui.edit { $0.replace(0, with: ModelChain.entry("claude-sonnet-5-5", "medium")) }
+    ui.edit { $0.move(0, by: 1) }
+    ui.edit { $0.replace(0, with: ModelChain.entry("claude-opus-5-5", "medium")) }
+    ui.edit { $0.remove(at: 1) }
+    check("picker: every part of a setting can go back to what it was when the window opened", holds([ModelChain.entry("claude-opus-5-5", "medium")]))
+    ui.close()
     edit { $0.use(ModelChain.entry("claude-opus-5-5", "high")); $0.add(ModelChain.entry("claude-sonnet-5-5", "medium")); $0.add(ModelChain.entry("claude-haiku-5-5", "low")) }
     let args = fallbackCLIArgs(request.chain().failovers ?? [], explicit: true)
     check("picker: several failovers from one provider are kept, in order",

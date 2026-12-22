@@ -11,7 +11,8 @@ struct ModelPickerRequest {
 
     func allows(_ model: String) -> Bool { allowedHarnesses?.contains(harnessOf(model)) ?? true }
 
-    /// What the setting holds now. Not for the picker's body: while a view updates, a `Binding` gives the value it was made with.
+    /// What the setting holds, for a window that opens on it. Not for the picker's body or an edit: while a view updates (a segmented
+    /// control's click is part of one), a `Binding` gives the value it was made with.
     func chain() -> ModelChain {
         let used = model.wrappedValue, saved: [ModelFallback]? = fallbacks == nil ? [] : fallbacks?.wrappedValue
         return ModelChain(model: used, effort: effort.wrappedValue, failovers: saved.map {
@@ -24,12 +25,13 @@ struct ModelPickerRequest {
         resolvedModelFallbacks(saved: nil, primaryModel: model, rawOptions: raw, tier: tier, allowedHarnesses: allowedHarnesses)
     }
 
-    /// Writes only what changed. The failovers go last: a new model can add the old one to them (`updatingFallbacksAfterPrimaryChange`).
-    func save(_ chain: ModelChain) {
-        let used = chain.entries[0]
-        if model.wrappedValue != used.model { model.wrappedValue = used.model }
-        if !used.effort.isEmpty, effort.wrappedValue != used.effort { effort.wrappedValue = used.effort }
-        if let fallbacks, fallbacks.wrappedValue != chain.failovers { fallbacks.wrappedValue = chain.failovers }
+    /// Writes what changed since `was`, and reads nothing back (see `chain`). The failovers go last, also after a new model: that can
+    /// add the old one to them (`updatingFallbacksAfterPrimaryChange`).
+    func save(_ chain: ModelChain, over was: ModelChain) {
+        let used = chain.entries[0], moved = used.model != was.entries[0].model
+        if moved { model.wrappedValue = used.model }
+        if chain.effort != was.effort { effort.wrappedValue = chain.effort }
+        if let fallbacks, moved || chain.failovers != was.failovers { fallbacks.wrappedValue = chain.failovers }
     }
 }
 
@@ -51,13 +53,15 @@ final class ModelPickerState: ObservableObject {
         request = r; chain = r.chain(); filter = .all; query = ""; expanded = []; hovered = nil
         editing = chain?.entries[0].id
     }
-    /// Saves an edit of the chain, then shows what the setting kept.
+    /// Edits the chain the window draws, and saves it.
     func edit(_ change: (inout ModelChain) -> Void) {
-        guard let request else { return }
-        var next = request.chain()
+        guard let request, let was = chain else { return }
+        var next = was
         change(&next)
-        request.save(next)
-        chain = request.chain()
+        let used = next.entries[0]  // its effort is the setting's now
+        next = ModelChain(model: used.model, effort: used.effort.isEmpty ? was.effort : used.effort, failovers: next.failovers)
+        chain = next
+        request.save(next, over: was)
     }
     /// The setting called `title` holds `new` now: its row in Settings says so, also when something else changed it.
     func follow(_ title: String, _ new: ModelChain) {
@@ -66,9 +70,11 @@ final class ModelPickerState: ObservableObject {
     /// Closes the window, if it's on the setting called `title` (nil: whichever).
     func close(_ title: String? = nil) {
         guard let request, title == nil || request.title == title else { return }
-        self.request = nil; chain = nil
+        closed()
         onClose()
     }
+    /// The window has closed, also by its own close button.
+    func closed() { request = nil; chain = nil }
 }
 
 /// The model picker (§10.20): who makes it | the models | the setting's own chain, in order.
@@ -177,7 +183,7 @@ struct ModelPicker: View {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
                     if let caption = telemetry.modelDiscovery.caption {
-                        Text(caption).font(ds(DS.TypeRole.caption)).foregroundColor(dim).padding(.horizontal, DS.Space.s8)
+                        Text(caption).font(ds(DS.TypeRole.caption)).foregroundColor(dim).padding(.horizontal, DS.Space.s8).background(UITestTag(id: "caption:failed"))
                     }
                     if !starred.isEmpty {
                         heading("Favorites")
@@ -310,6 +316,7 @@ struct ModelPicker: View {
                             Text(name).font(ds(DS.TypeRole.strong)).foregroundColor(fg).fixedSize(horizontal: false, vertical: true)
                             Text([effort.isEmpty ? "" : effortName(effort), modelRouteName(e.model)].filter { !$0.isEmpty }.joined(separator: ", "))
                                 .font(ds(DS.TypeRole.caption)).foregroundColor(dim).fixedSize(horizontal: false, vertical: true)
+                                .background(UITestTag(id: "effort:\(i + 1):\(effort)"))
                         }
                         Spacer(minLength: 0)
                     }.contentShape(Rectangle())
