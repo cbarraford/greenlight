@@ -1415,7 +1415,8 @@ assert not v_sc_fail["ok"] and not v_sc_fail["rejudged"]["passed"], v_sc_fail
 assert not any(st.get("independent_scope_review") for st, _, _ in sc), sc
 assert sum(1 for st, _, _ in sc if st.get("merge_rejudge")) == 1 and guards[0]["result"] == "block", (sc, guards)
 
-# 9b. GenuineFix on a test-file diff: pure test additions aren't objection evidence and re-judge; removed assertions still block
+# 9b. GenuineFix on a test-file diff still blocks a merge without a re-judge, whether it adds tests or drops assertions: the
+# second judge here is asked the first one's question, which clears code that only returns its tests' answers (the push gate asks its own)
 def _gf_fail_then_pass(state, questions, **kwargs):
     if state.get("merge_rejudge"):
         return {k: {"value": True, "prob": 0.95, "provider": "jev"} for k in questions}
@@ -1425,10 +1426,11 @@ def _gf_fail_then_pass(state, questions, **kwargs):
 
 _ma_test_add = DIFF + "diff --git a/tests/test_app.py b/tests/test_app.py\n--- a/tests/test_app.py\n+++ b/tests/test_app.py\n@@ -1 +1,3 @@\n+def test_bump():\n+    assert x == 2\n+    assert x > 0\n"
 _ma_test_rm = DIFF + "diff --git a/tests/test_app.py b/tests/test_app.py\n--- a/tests/test_app.py\n+++ b/tests/test_app.py\n@@ -1,2 +1,2 @@\n-assert x == 1\n+assert x == 2\n"
-_v_gf_add, _sc_gf_add, _ = _run_merge_rejudge("rj-gf-test-add", _gf_fail_then_pass, diff=_ma_test_add)
-assert _v_gf_add["ok"] and _v_gf_add["rejudged"]["check"] == "tests_not_weakened" and any(st.get("merge_rejudge") for st, _, _ in _sc_gf_add), _v_gf_add
-_v_gf_rm, _sc_gf_rm, _ = _run_merge_rejudge("rj-gf-test-rm", _gf_fail_then_pass, diff=_ma_test_rm)
-assert not _v_gf_rm["ok"] and "rejudged" not in _v_gf_rm and not any(st.get("merge_rejudge") for st, _, _ in _sc_gf_rm), _v_gf_rm
+for _gf_tag, _gf_diff in (("add", _ma_test_add), ("rm", _ma_test_rm)):
+    for _gf_member in (False, True):
+        _v_gf, _sc_gf, _ = _run_merge_rejudge(f"rj-gf-test-{_gf_tag}-{_gf_member}", _gf_fail_then_pass, diff=_gf_diff, member=_gf_member)
+        assert not _v_gf["ok"] and [f["check"] for f in _v_gf["failed"]] == ["tests_not_weakened"], _v_gf
+        assert "rejudged" not in _v_gf and not any(st.get("merge_rejudge") for st, _, _ in _sc_gf), _v_gf
 
 # 10. Scope blocks the first judge gave reasons for (a reason it couldn't tie to the diff is inconclusive): the push gate's second judge
 # reads them, for a Full send workspace only, and never past another failed contract.
@@ -2890,7 +2892,7 @@ first, got, second = _push_judged(("tests_not_weakened",), diff=_test_skip_diff)
 assert "Skip/only added:" in first["failed"][0]["evidence"] and got == first and not second, (first, got, second)
 assert audit._merge_rejudge_candidate({"ok": False, "failed": [{"check": "no_secrets_or_pii", "provider": "haiku",
                                                                 "evidence": "Test files: 0 assertion lines removed, 2 added."}],
-                                       "checks": {}}) is None
+                                       "checks": {}}, push=True) is None
 
 # a diff of several parts that only adds tests: only the blocked parts are read again, and every one must pass
 _n = audit.MAXC // 30  # two of these files don't fit in one part

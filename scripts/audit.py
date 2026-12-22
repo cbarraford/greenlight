@@ -1997,18 +1997,21 @@ def _refresh_audit_target(path, sha, target, refs, project, iid, forge):
             raise RuntimeError("target changed while refreshing the local ref; retry the merge audit")
 
 
-def _has_objection_evidence(base, f, checks):
-    """True when the failure carries objection evidence (model evidence, or deterministic signals other than pure test additions)."""
+def _has_objection_evidence(base, f, checks, push):
+    """True when the failure carries objection evidence: model evidence or deterministic signals. For a push, the note that a
+    diff only adds tests isn't any. A merge audit still blocks on it: its second judge is asked the first one's question, which
+    clears code that only returns its tests' own answers."""
     if _evidence(checks.get(f.get("check")) or {}):
         return True
     ev = _evidence(f)
     if not ev:
         return False
-    return not (base == "tests_not_weakened" and _BENIGN_TEST_SIGNALS_RE.fullmatch(ev))
+    return not (push and base == "tests_not_weakened" and _BENIGN_TEST_SIGNALS_RE.fullmatch(ev))
 
 
-def _merge_rejudge_candidate(res):
-    """Return the single failed base check when a merge audit failed only on one model-judged contract with no objection evidence."""
+def _merge_rejudge_candidate(res, push=False):
+    """Return the single failed base check when a merge audit (or a push) failed only on one model-judged contract with no
+    objection evidence."""
     failed = res.get("failed") or []
     if res.get("ok") or res.get("error") or not failed:
         return None
@@ -2022,7 +2025,7 @@ def _merge_rejudge_candidate(res):
     for f in failed:
         if f.get("provider") == "scan" or low(f.get("provider")):
             return None
-        if _has_objection_evidence(base, f, checks):
+        if _has_objection_evidence(base, f, checks, push):
             return None
     return base
 
@@ -2062,7 +2065,8 @@ PUSH_GENUINE_Q = ("A first judge blocked this push here and gave no reason. Judg
 def _merge_rejudge(path, state, res, *, goal="", diff="", outbound="", guard="merge_audit", model=None):
     """Re-judge a merge audit once when it failed only on a model-judged contract with no deterministic hit or evidence.
     guard="push" (push_rejudge): only the pinned model answers, and GenuineFix is asked as PUSH_GENUINE_Q."""
-    base = _merge_rejudge_candidate(res)
+    push = guard == "push"
+    base = _merge_rejudge_candidate(res, push)
     if not base:
         return res
     import diag  # noqa: PLC0415
@@ -2083,7 +2087,6 @@ def _merge_rejudge(path, state, res, *, goal="", diff="", outbound="", guard="me
         if not failed_keys or any(k not in all_qs for k in failed_keys):
             raise ValueError("missing re-judge question")
         qs = {k: all_qs[k] for k in failed_keys}
-        push = guard == "push"
         if push and base == "tests_not_weakened":
             qs = {k: {**q, "question": PUSH_GENUINE_Q} for k, q in qs.items()}
         ans = _merge_rejudge_ask(state, qs, model, fallback=not push)
@@ -2128,7 +2131,7 @@ def push_rejudge(path, state, res, row, handoff, *, goal="", diff="", outbound="
     by: dict = {}
     for f in failed:
         by.setdefault(_base_check(f.get("check")), []).append(f)
-    if not set(by) <= set(PUSH_REJUDGE) or not all(_merge_rejudge_candidate({**res, "failed": fs}) for fs in by.values()):
+    if not set(by) <= set(PUSH_REJUDGE) or not all(_merge_rejudge_candidate({**res, "failed": fs}, push=True) for fs in by.values()):
         return res
     model = fullsend.model()
     def current():
