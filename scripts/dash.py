@@ -584,7 +584,10 @@ def _cli_ask_answer(a: list[str]) -> None:
                 sp["op"] = "error" if r.get("error") else "suggest" if sug else r.get("kind")
             print(json.dumps(r))
             return
+        import parking  # noqa: PLC0415
+
         batch, chat, pick = "--batch" in a[2:], "--chat" in a[2:], "--pick" in a[2:]
+        back = None if chat else parking.asking(a[1])
         text = sys.stdin.read().strip()[: 200000 if batch else 4000]
         with diag.span("answer", op="batch" if batch else "chat" if chat else "answer") as sp:
             if not text:
@@ -597,6 +600,8 @@ def _cli_ask_answer(a: list[str]) -> None:
             else:
                 r = _resolve("answer", _answer)(a[1], text, chat=chat, pick=pick)
             sp["result"] = "fail" if r.get("error") else r.get("via") or "pass"
+            if not r.get("error"):
+                parking.answered(back)
         print(json.dumps({"name": a[1], **r}))
     except Exception as e:
         _resolve("oops", _oops)(a, e)

@@ -799,9 +799,13 @@ def page_hooks(call: Any) -> list[str]:
 
 
 def tree_goal(path: str, goal: str, *, source: DashDataSource | None = None) -> dict[str, Any]:
+    import parking  # noqa: PLC0415
+
     call, w = resolve("tree", tree, source=source)(path)
     goal = " ".join(goal.split())[:500]
-    call("worktree", "set", "--worktree", f"id:{w.get('worktreeId') or w['id']}", "--comment", goal)
+    wid = w.get("worktreeId") or w["id"]
+    with parking.changing(wid, w.get("comment"), goal):
+        call("worktree", "set", "--worktree", f"id:{wid}", "--comment", goal)
     return {"ok": True}
 
 

@@ -215,7 +215,7 @@ test("workspaces without an agent still show Steward drift and ready MRs; parked
       {...snap.pucks[2], name: "land-no-agent", agent: noAg},
       {...snap.pucks[2], name: "parked-land", agent: noAg},
     ]});
-    ui.parking["parked-land"] = true;
+    ui.parking[parkKey(ui.snap.pucks[2])] = true;
     render();
   }, SNAP);
   assert.equal(await page.textContent(".dqbtn .badge"), "2");

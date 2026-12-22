@@ -708,6 +708,7 @@ The board is Greenlight's signature view: one hex per workspace, sized by urgenc
 - **Bell and agent dot:** the "Greenlight asked" bell (12, `status.needs.fg`) sits top-left and the working-agent dot top-right. Both use glyphs from the set.
 - **Shelf** (waiting / done): chips by the §10.5 filter-chip recipe, neutral.
 - **Dock and park rail:**
+  - A workspace is on the floor, in the park rail or in Full send, never in two. Its copies on every host count as one: with one in Full send it is only there, also when it needs you; else with one on the floor it isn't in the rail. "Show parked" moves the rail's hexes to the floor.
   - A `ci` hex carries its hourglass (10) under the number: the 44px hexes have no room for the label.
   - A drop socket is a 1.5px dashed `border.default` hex. While dragging, it is `accent.subtle` with an `accent.ring` dashed border.
   - Edge glows are replaced by a 2px `accent.ring` inner edge on the target rail.

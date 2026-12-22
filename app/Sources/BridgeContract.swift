@@ -185,9 +185,9 @@ enum DashboardCommand {
     case stats(window: String)
     case copyText(text: String)
     case saveText(text: String, filename: String)
-    case ask(name: String, text: String, write: Bool, seq: Int, suggest: Bool)
-    case answer(name: String, text: String, chat: Bool, pick: Bool, batch: Bool)
-    case park(name: String, on: Bool)
+    case ask(name: String, text: String, write: Bool, seq: Int, suggest: Bool, host: String?)
+    case answer(name: String, text: String, chat: Bool, pick: Bool, batch: Bool, host: String?)
+    case park(name: String, on: Bool, host: String?)
     case goal(path: String, text: String)
     case steward(op: String, name: String)
     case fullsend(DashboardFullSendOp)
@@ -330,14 +330,15 @@ enum DashboardCommand {
                 text: d.string("text") ?? "",
                 write: d.bool("write"),
                 seq: d.int("seq", default: 0),
-                suggest: d.bool("suggest")
+                suggest: d.bool("suggest"),
+                host: d.string("host")
             )
         case "answer":
             guard let name = d.string("name"), let text = d.string("text"), !text.isEmpty else { return nil }
-            return .answer(name: name, text: text, chat: d.bool("chat"), pick: d.bool("pick"), batch: d.bool("batch"))
+            return .answer(name: name, text: text, chat: d.bool("chat"), pick: d.bool("pick"), batch: d.bool("batch"), host: d.string("host"))
         case "park":
             guard let name = d.string("name"), let on = d.optionalBool("on") else { return nil }
-            return .park(name: name, on: on)
+            return .park(name: name, on: on, host: d.string("host"))
         case "goal":
             guard let path = d.posixPath("path"), let text = d.strictString("text", maxLength: maxGoalChars) else { return nil }
             return .goal(path: path, text: text)
@@ -655,12 +656,10 @@ struct DashboardJS {
         web.callJS("window.mc && mc.saved", [payload])
     }
     func asked(_ payload: [String: Any]) { web.callJS("window.mc && mc.asked", [payload]) }
-    func asked(_ payload: ValidatedJSON) { web.callJSRawJSON("window.mc && mc.asked", payload) }
     func answered(_ payload: [String: Any]) { web.callJS("window.mc && mc.answered", [payload]) }
     func answered(_ payload: ValidatedJSON) { web.callJSRawJSON("window.mc && mc.answered", payload) }
     func fsWrote(_ payload: [String: Any]) { web.callJS("window.mc && mc.fsWrote", [payload]) }
     func parked(_ payload: [String: Any]) { web.callJS("window.mc && mc.parked", [payload]) }
-    func parked(_ payload: ValidatedJSON) { web.callJSRawJSON("window.mc && mc.parked", payload) }
     func goaled(_ payload: [String: Any]) { web.callJS("window.mc && mc.goaled", [payload]) }
     func steward(_ payload: [String: Any]) { web.callJS("window.mc && mc.steward", [payload]) }
     func fullsend(_ payload: [String: Any]) { web.callJS("window.mc && mc.fullsend", [payload]) }

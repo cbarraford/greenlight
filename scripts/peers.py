@@ -156,6 +156,7 @@ def _rows(data):
         row = {k: one_line(r.get(k)) for k in keys}
         if r.get("source_project"):
             row["source_project"] = one_line(r.get("source_project"))
+        row |= {k: "yes" for k in ("parked", "wakes") if r.get(k) is True}
         if "full_send" in r:
             row["full_send"] = _full_send_field(r["full_send"])
         out.append(row)
@@ -279,6 +280,17 @@ def _same_pr(row, url, project, ref):
     if a_url and b_url:
         return a_url == b_url
     return bool(a_projs and b_projs and (a_projs & b_projs) and a_ref and a_ref == b_ref)
+
+
+def has_live_copy(row, boards_map):
+    """True when a peer's last board has this workspace (its PR, or its name in the same project) and not parked there, or parked and
+    about to come back (parking.wakes) on a host before this one by name: of two copies that need you, one host's comes back."""
+    mr, project = row.get("mr") or {}, str(row.get("project") or "")
+    ref = str(mr.get("ref") or "")
+    return any(
+        (not (r.get("step") == "parked" or r.get("parked")) or r.get("wakes") and _short(str(got.get("host") or p)) < here())
+        and (_same_pr(r, mr.get("web_url") or "", project, ref) or bool(project) and (r.get("name"), r.get("project")) == (row.get("name"), project))
+        for p, got in boards_map.items() for r in got.get("rows") or ())
 
 
 def _valid_driver_row(row):

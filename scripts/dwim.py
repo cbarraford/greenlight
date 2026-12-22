@@ -492,6 +492,7 @@ def apply(o):
     """Run a direct plan's actions in parallel. Goal edits record what they replaced, for undo."""
     import dash
     import greenlight
+    import parking
     t0 = time.monotonic()
     acts = [a for a in o.get("actions") or [] if isinstance(a, dict) and a.get("verb") in VERBS and isinstance(a.get("ws"), str)]
     if not acts:
@@ -598,7 +599,8 @@ def apply(o):
                 return {"ws": a["ws"], "error": "goal changed since planning"}
             after = _goal_after(a["verb"], before)
             if after == before:
-                return {"ws": a["ws"], "unchanged": True}
+                with parking.changing(w["worktreeId"], before, after, again=a["verb"] == "park"):
+                    return {"ws": a["ws"], "unchanged": True}
             edit = {"ws": a["ws"], "id": w["worktreeId"], "before": before, "after": after}
             with journal_lock:
                 record["edits"].append(edit)
@@ -608,7 +610,8 @@ def apply(o):
                     record["edits"].pop()
                     raise
             try:
-                greenlight.orca("worktree", "set", "--worktree", f"id:{w['worktreeId']}", "--comment", after)
+                with parking.changing(w["worktreeId"], before, after):
+                    greenlight.orca("worktree", "set", "--worktree", f"id:{w['worktreeId']}", "--comment", after)
             except Exception:
                 try:
                     now = dash.live_agents().get(w["worktreeId"])
@@ -648,6 +651,7 @@ def undo(uid):
     """Put each goal back, unless someone edited it since (then it's left, and said)."""
     import dash
     import greenlight
+    import parking
     if not re.fullmatch(r"[0-9a-f]{12}", uid or ""):
         return {"error": "bad undo id"}
     f = _dwim() / "undo" / f"{uid}.json"
@@ -666,7 +670,8 @@ def undo(uid):
                 kept.append(e["ws"])
                 unresolved.append(e)
                 continue
-            greenlight.orca("worktree", "set", "--worktree", f"id:{e['id']}", "--comment", e["before"])
+            with parking.changing(e["id"], e["after"], e["before"]):
+                greenlight.orca("worktree", "set", "--worktree", f"id:{e['id']}", "--comment", e["before"])
             back.append(e["ws"])
             try:
                 _note(e["ws"], f"undid: “{rec.get('text', '')}”")

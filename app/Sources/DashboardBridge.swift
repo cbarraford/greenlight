@@ -285,14 +285,14 @@ extension App {
                 from.dashboardJS.saved(ok: false, error: error.localizedDescription)
             }
 
-        case .ask(let name, let text, let write, let seq, let suggest):
+        case .ask(let name, let text, let write, let seq, let suggest, let rawHost):
             // A waiting agent's question (ask), or Full send card's question (write: true -> mc.fsWrote).
             guard isValidWorkspaceName(name) else {
                 let err: [String: Any] = ["name": name, "error": badNameErr, "seq": seq]
                 if write { from.dashboardJS.fsWrote(err) } else { from.dashboardJS.asked(err) }
                 return
             }
-            let h = workspaceHost(name: name, fallback: winHost), pyH = pyCmd(on: h)
+            let h = resolvePageHost(rawHost) ?? workspaceHost(name: name, fallback: winHost), pyH = pyCmd(on: h)
             let designFbs = fallbackCLIArgs(greenlight.activeDesignFallbacks, explicit: greenlight.designFallbacks != nil)
             let remote = "\(pyH)/dash.py ask \(shellQuote(name))\(suggest ? " --suggest" : "")\(write ? " --write" : "") --model \(shellQuote(greenlight.designModel)) --effort \(shellQuote(greenlight.designEffort))\(designFbs)"
             defaultExecutor.run(remote, on: h, stdin: text, onFinish: { result in
@@ -304,15 +304,17 @@ extension App {
                     from.dashboardJS.fsWrote(r)
                     return
                 }
-                from.dashboardJS.asked(safeJSONPayload(out, fallback: fb))
+                var r = result.jsonObject() ?? fb
+                r["host"] = h  // whose question: by the time it comes the page may show another copy's
+                from.dashboardJS.asked(r)
             })
 
-        case .answer(let name, let text, let chat, let pick, let batch):
+        case .answer(let name, let text, let chat, let pick, let batch, let rawHost):
             guard isValidWorkspaceName(name) else {
                 from.dashboardJS.answered(["name": name, "error": badNameErr, "seq": 0])
                 return
             }
-            let h = workspaceHost(name: name, fallback: winHost), pyH = pyCmd(on: h)
+            let h = resolvePageHost(rawHost) ?? workspaceHost(name: name, fallback: winHost), pyH = pyCmd(on: h)
             let remote = "\(pyH)/dash.py answer \(shellQuote(name))\(chat ? " --chat" : "")\(pick ? " --pick" : "")\(batch ? " --batch" : "")"
             greenlight.log(.greenlight, name, .action, "\(chat ? "chatting with" : "answering") its agent: \(batch ? "\(text.count) characters of answers" : text)")
             defaultExecutor.run(remote, on: h, stdin: text, onFinish: { result in
@@ -321,17 +323,18 @@ extension App {
                 from.dashboardJS.answered(safeJSONPayload(result.stdout, fallback: fb))
             })
 
-        case .park(let name, let on):
+        case .park(let name, let on, let rawHost):
             guard isValidWorkspaceName(name) else {
                 from.dashboardJS.parked(["name": name, "error": badNameErr])
                 return
             }
-            let h = workspaceHost(name: name, fallback: winHost)
+            let h = resolvePageHost(rawHost) ?? workspaceHost(name: name, fallback: winHost)  // each host's copy is parked on its own
             greenlight.log(.greenlight, name, .action, on ? "parking" : "unparking")
             defaultExecutor.run("\(pyCmd(on: h))/dash.py park \(shellQuote(name)) \(on ? "on" : "off")", on: h, onFinish: { result in
                 chief.acted(name, on ? "park" : "unpark", result.exitCode, result.stdout)
-                let js = safeJSONPayload(result.stdout, fallback: ["name": name, "error": noAnswer(host: h, result: result)])
-                from.dashboardJS.parked(js)
+                var obj = result.jsonObject() ?? ["name": name, "error": noAnswer(host: h, result: result)]
+                obj["host"] = h  // which copy
+                from.dashboardJS.parked(obj)
             })
 
         case .goal(let path, let goal):

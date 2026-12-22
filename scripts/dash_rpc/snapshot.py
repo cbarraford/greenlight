@@ -27,6 +27,7 @@ from dash_rpc.source import (
     resolve,
 )
 from dashboard_rows import (
+    NEXT_SCAN,
     WorkspaceHosts,
     _normalize_row,
     advice,
@@ -240,11 +241,12 @@ def _read_board_rows(
     *,
     quick: bool = False,
     source: DashDataSource | None = None,
-) -> tuple[list[dict[str, Any]], Any, int | None, float | None, int | None]:
-    """Join the saved scan with worktrees, the blocking cache, scan timestamps, and observation start floor."""
+) -> tuple[list[dict[str, Any]], Any, int | None, float | None, int | None, Any]:
+    """Join the saved scan with worktrees, the blocking cache, scan timestamps, observation start floor, and the live listing (None: it failed)."""
     import blocking  # noqa: PLC0415
     import diag  # noqa: PLC0415
     import greenlight  # noqa: PLC0415
+    import parking  # noqa: PLC0415
 
     scan_mtime = 0.0
     try:
@@ -282,11 +284,15 @@ def _read_board_rows(
             elif isinstance(w.get("agents"), list):
                 r["agent"] = {**r["agent"], "state": "none"}
             live_asking(r["agent"], ag)
+            nxt = r.get("next") or {}
+            if (nxt.get("step") == "parked" and not nxt.get("auto")
+                    and parking.says_parked(r.get("comment")) and not parking.says_parked(w.get("comment"))):
+                r["next"] = {"step": "freeform", "owner": "greenlight", "action": NEXT_SCAN}  # unparked since that scan: it's worked on again
     if any(not r.get("card") for r in rows):
         import ws_state  # noqa: PLC0415
 
         rows = ws_state.keyed(rows, migrate=False)
-    return rows, blk, scanned, observed, scan_floor
+    return rows, blk, scanned, observed, scan_floor, live
 
 
 def _board_rows(
@@ -296,7 +302,7 @@ def _board_rows(
     source: DashDataSource | None = None,
 ) -> tuple[list[dict[str, Any]], Any, int | None, float | None]:
     """Join the saved scan with worktrees, the blocking cache and the two sources' timestamps."""
-    rows, blk, scanned, observed, _ = _read_board_rows(unscanned_ok=unscanned_ok, quick=quick, source=source)
+    rows, blk, scanned, observed, _, _ = _read_board_rows(unscanned_ok=unscanned_ok, quick=quick, source=source)
     return rows, blk, scanned, observed
 
 
@@ -369,15 +375,21 @@ def board_json(*, source: DashDataSource | None = None) -> dict[str, Any]:
     """``dash.py board --all --json``: this host's unfinished workspaces as rows, and the peers it can ask in turn."""
     import fullsend  # noqa: PLC0415
     import greenlight  # noqa: PLC0415
+    import parking  # noqa: PLC0415
     import peers  # noqa: PLC0415
     from gl_core.lifecycle import BUILTIN  # noqa: PLC0415
 
-    rows, blk, scanned, _, scan_floor = _read_board_rows(unscanned_ok=True, source=source)
+    rows, blk, scanned, _, scan_floor, live = _read_board_rows(unscanned_ok=True, source=source)
     progress_fn = resolve("progress", progress, source=source)
     out, done, members = [], 0, fullsend.members(strict=True)
     incomplete = scanned is None and bool(members)
     mr_required_steps = (set(BUILTIN) - {"mr_open"}) | {"error", "review"}
     seen_members: set[int] = set()
+    wakes: set[str] = set()
+    parked = {r.get("id") for r in rows if r["next"]["step"] == "parked" or parking.says_parked((r if live is None else live[r["id"]][0]).get("comment"))}
+    if parked:
+        with contextlib.suppress(Exception):  # unknown: the other hosts don't wait for this one
+            wakes = parking.wakes(live)
     for r in rows:
         raw_mr = r.get("mr")
         bad_mr = raw_mr is not None and not isinstance(raw_mr, dict)
@@ -414,6 +426,9 @@ def board_json(*, source: DashDataSource | None = None) -> dict[str, Any]:
             "detail": why if (r.get("agent") or {}).get("state") == "waiting" else (nxt.get("action") or why),
             "full_send": (entry.get("since") or 1) if entry else "",  # when it was handed to Chief here; "": it isn't
         }
+        for k, ids in (("parked", parked), ("wakes", wakes)):  # parked: a workspace with no forge never has that step
+            if r.get("id") in ids:
+                item[k] = True
         raw_proj = r.get("project")
         if isinstance(raw_proj, str) and _valid_project(raw_proj) and isinstance(proj, str) and raw_proj.casefold() != proj.casefold():
             item["source_project"] = raw_proj
@@ -660,6 +675,18 @@ class DisplayFrame:
         return blocking.cached()
 
     @cached_property
+    def questions(self) -> dict[str, dict[str, bool]]:
+        import parking  # noqa: PLC0415
+
+        return parking.open_questions()
+
+    @cached_property
+    def parks(self) -> dict[str, dict[str, Any]]:
+        import parking  # noqa: PLC0415
+
+        return parking.records()
+
+    @cached_property
     def cleanup_skipped(self) -> dict[str, Any]:
         return _default_read_cleanup_skipped()
 
@@ -828,6 +855,17 @@ def _full_send_status(row: dict[str, Any], card: dict[str, Any], agent: dict[str
     return ""
 
 
+def _parked(r: dict[str, Any], w: dict[str, Any], frame: DisplayFrame, card: dict[str, Any]) -> tuple[bool, bool]:
+    """(parked by hand, parked by greenlight). One that needs you is on the floor, unless that's what you parked it with (parking.py)."""
+    import parking  # noqa: PLC0415
+
+    if parked_by_hand(w, r):
+        return not parking.new_need(parking.needs(r, frame.blocks, card, frame.questions), frame.parks.get(r["id"])), False
+    if (r.get("local") or {}).get("state") == "archived":
+        return False, True
+    return False, auto_parked(r, card) and not parking.needs(r, frame.blocks, card, frame.questions)
+
+
 def _dashboard_puck(
     r: dict[str, Any],
     w: dict[str, Any],
@@ -857,8 +895,7 @@ def _dashboard_puck(
         if s["key"] not in greenlight.BUILTIN
     }
     page_data = resolve("cached_page", cached_page, source=source)(r["name"]) if frame.has_pages else {}
-    by_hand = parked_by_hand(w, r)
-    auto = not by_hand and ((r.get("local") or {}).get("state") == "archived" or auto_parked(r, card))
+    by_hand, auto = _parked(r, w, frame, card)
     puck: dict[str, Any] = {
         "name": r["name"],
         "path": r["path"],

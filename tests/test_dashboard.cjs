@@ -1687,10 +1687,12 @@ test("full send twins: a hand-over goes to the copy working on the PR, never a p
   await page.click(".cell[data-name='plan-c'][data-host='devbox']", {modifiers: ["Meta"]});
   assert.deepEqual((await posts(page, "fullsend")).map(m => m.host), ["devbox"], "the ⌘-click on the server's hex went to the Mac's twin");
   assert.equal(await page.locator(".cell[data-name='plan-c'][data-host='devbox']").count(), 0, "the clicked hex stayed on the board");
-  assert.equal(await page.locator(".cell[data-name='plan-c'][data-host='local']").count(), 1, "the other twin left the board too");
-  // parked hexes shown, the working twin already in full send: a ⌘-click on the parked Mac hex sends nothing, and says so
+  assert.equal(await page.locator(".cell[data-name='plan-c'][data-host='local']").count(), 0, "handed over, and its other copy is still on the board");
+  // parked hexes shown, the working twin already in full send: the parked Mac copy isn't on the board, and a hand-over of it (it was
+  // on screen a moment ago) sends nothing
   await page.evaluate(s => { ui.fsing = {}; ui.fsTwinOf = {}; window.__posts = []; ui.showParked = true; mc.update(s) }, twins(true, false, "", parkedMac));
-  await page.click(".cell[data-name='plan-c'][data-host='local']", {modifiers: ["Meta"]});
+  assert.equal(await page.locator(".cell[data-name='plan-c']").count(), 0, "the parked copy of a workspace in full send is on the board");
+  await page.evaluate(() => fsSent(ui.snap.pucks.find(p => p.name === "plan-c" && p._runHost === "local")));
   assert.deepEqual(await posts(page, "fullsend"), [], "a hand-over went to a twin already in full send");
   assert.match(await page.textContent(".toast"), /Already in Full send/, "no word that it was already Chief's");
   await page.evaluate(() => { ui.showParked = false; render() });
@@ -1712,22 +1714,22 @@ test("full send twins: a hand-over goes to the copy working on the PR, never a p
     assert.deepEqual(await page.evaluate(() => dkAt(document.querySelector("#main .fan .hub")).members.map(p => p._runHost)), mac.state === "needs" ? ["local", "devbox"] : ["devbox", "local"], "the stack's order isn't the case's");
     if (how === "click") await page.click("#main .fan .hub", {modifiers: ["Meta"]}); else { await fsDrag(page, "#main .fan .hub"); await page.mouse.up() }
     assert.deepEqual((await posts(page, "fullsend")).map(m => m.host).sort(), want, `a ${how} on the twins' stack (${mac.hidden ? `one parked, ${mac.state}` : "both working"}) went to the wrong copies`);
-    assert.equal(await page.locator(".cell[data-name='plan-c'],.fp[data-name='plan-c']").count(), mac.hidden ? 1 : 0, `a ${how} on the twins' stack left the wrong copies on the board`);
+    assert.equal(await page.locator(".cell[data-name='plan-c'],.fp[data-name='plan-c']").count(), 0, `a ${how} on the twins' stack left a copy on the board`);
     assert.match(await page.textContent(".toast"), /Sent to Full send.*plan-c: Chief/, `the ${how}'s word counts the twins as two workspaces`);
   }
   await page.evaluate(() => { ui.showParked = false; render() });
-  // the page of the working twin, its parked Mac twin in full send: the toggle reads off, and hands over the copy it's on
+  // the page of the working twin, its parked Mac twin in full send: the workspace is Chief's, so the toggle reads on and returns that twin
   await page.evaluate(s => { ui.fsing = {}; ui.fsTwinOf = {}; window.__posts = []; mc.update(s); openPage("plan-c") }, twins(false, true, "", parkedMac));
-  assert.equal(await page.getAttribute("#wp-fullsend", "aria-pressed"), "false", "the working copy's page reads in full send");
+  assert.equal(await page.getAttribute("#wp-fullsend", "aria-pressed"), "true", "the working copy's page doesn't say its workspace is in full send");
   await page.click("#wp-fullsend");
-  assert.deepEqual((await posts(page, "fullsend")).map(m => [m.op, m.host]), [["on", "devbox"]], "the working copy's page returned the parked one");
+  assert.deepEqual((await posts(page, "fullsend")).map(m => [m.op, m.host]), [["off", "local"]], "the working copy's page didn't return the twin in full send");
   await page.evaluate(() => closePage());
   // the state from before the fix: the parked Mac twin in full send, the server's working outside it. The row is the twin in full send
-  // (its own log, its own age) and the working copy stays on the board, once
+  // (its own log, its own age) and no copy is on the board
   await page.evaluate(s => { ui.fsing = {}; ui.fsTwinOf = {}; window.__posts = []; mc.update(s); mc.paletteAction("view", "fullsend") }, twins(false, true, "", parkedMac));
   assert.equal(await rows(), 1);
   assert.doesNotMatch(await page.textContent(".fsrow[data-fs='plan-c']"), /#441/, "the row is the copy outside full send");
-  assert.deepEqual(await page.evaluate(() => shown().filter(p => p.name === "plan-c").map(p => p._runHost)), ["devbox"], "the working copy left the board");
+  assert.deepEqual(await page.evaluate(() => shown().filter(p => p.name === "plan-c").map(p => p._runHost)), [], "in full send and on the board at once");
   await page.click(".fsrow[data-fs='plan-c']");
   await page.click("#fs-pret");
   assert.deepEqual(await posts(page, "fullsend"), [{cmd: "fullsend", op: "off", name: "plan-c", host: "local"}], "Return missed the twin actually in full send");
@@ -4333,6 +4335,225 @@ test("auto-parked: a drag takes it to chat, and a drop on the floor or back on P
   await drag(await center("#dock"), /^Release to add .* to chat$/);
   assert.deepEqual(await page.evaluate(() => ui.dock.map(x => x.key)), ["plan-b"]);
   assert.equal((await parks()).length, 0, "joining the chat changed its park");
+});
+
+/* plan-c on both hosts, as the Mac merges them: its own copy (local) and the other host's (devbox) */
+let copyTs = 100;  // each a new scan: mc.update skips a snapshot the same as the last
+const copies = (srv, mac) => {
+  const s = twins(false, false, "", mac);
+  return {...s, ts: ++copyTs, scanned: copyTs, pucks: s.pucks.map(p => p.name === "plan-c" && p._runHost === "devbox" ? {...p, ...srv} : p)};
+};
+const PARKED = {hidden: true, step: "parked", owner: "parked", state: "quiet"};
+const spots = page => page.evaluate(() => ({
+  rail: [...document.querySelectorAll("#park .dslot[data-name='plan-c']")].map(e => e.dataset.host),
+  floor: [...document.querySelectorAll("#main .cell[data-name='plan-c'], #main .fp[data-name='plan-c']")].map(e => e.dataset.host)}));
+const dragTo = async (page, from, to) => {
+  const at = sel => page.evaluate(s => { const r = document.querySelector(s).getBoundingClientRect(); return {x: r.left + r.width / 2, y: r.top + r.height / 2} }, sel);
+  const a = await at(from);
+  await page.mouse.move(a.x, a.y); await page.mouse.down();
+  await page.mouse.move(a.x + 30, a.y + 30, {steps: 3});
+  const b = await at(to);  // after the drag starts: the rail may only open then
+  await page.mouse.move(b.x, b.y, {steps: 5}); await page.mouse.up();
+};
+
+test("copies on two hosts: a workspace is on the floor or in the Parked rail, never both, whichever copy is parked", async page => {
+  const needs = {state: "needs", owner: "me"};
+  for (const [say, srv, mac, want] of [
+    ["the Mac's parked, the server's needs you", needs, PARKED, {rail: [], floor: ["devbox"]}],
+    ["the server's parked, the Mac's works", PARKED, {}, {rail: [], floor: ["local"]}],
+    ["both parked", PARKED, PARKED, {rail: ["devbox"], floor: []}],
+    ["the server's parked itself, the Mac's by hand", {...PARKED, auto_parked: true}, PARKED, {rail: ["local"], floor: []}],  // the one you can drag out
+  ]) {
+    await page.evaluate(s => mc.update(s), copies(srv, mac));
+    assert.deepEqual(await spots(page), want, say);
+  }
+  await page.evaluate(s => mc.update(s), copies(needs, PARKED));
+  assert.equal(await page.locator("#foot button.rescan:has-text('parked')").count(), 0, "the footer counts a workspace that's on the floor as parked");
+  // another repo's workspace of the same name is another workspace
+  const other = copies(needs, PARKED); other.pucks.push({...other.pucks.find(p => p.name === "plan-c"), ...PARKED, project: "acme/other", path: "/w/other/plan-c"});
+  await page.evaluate(s => mc.update(s), other);
+  assert.deepEqual(await spots(page), {rail: ["devbox"], floor: ["devbox"]}, "another repo's parked plan-c was taken for a copy");
+});
+
+test("a workspace that needs you right after you parked it comes back to the floor, though no snapshot showed it parked", async page => {
+  const say = (srv, tick) => page.evaluate(([s, tick]) => { s.halves[0].ts = tick; s.pucks = s.pucks.filter(p => p._runHost !== "local"); mc.update(s) }, [copies(srv, {}), tick]);
+  const beat = tick => page.evaluate(tick => mc.heartbeat({ts: ++window.__beat, halves: [{host: "devbox", label: "devbox", ts: tick, scanned: 1}]}), tick);
+  const needs = {state: "needs", owner: "me", hidden: false}, rail = {rail: ["devbox"], floor: []}, floor = {rail: [], floor: ["devbox"]};
+  await page.evaluate(() => { window.__beat = 1e6 });
+  await say({}, 1);
+  await dragTo(page, "#main .cell[data-name='plan-c'] .hx", "#park .dslot.target");
+  assert.deepEqual((await posts(page, "park")).map(m => [m.name, m.on, m.host]), [["plan-c", true, "devbox"]]);
+  for (const tick of [2, 3]) { await say({}, tick); assert.deepEqual(await spots(page), rail, "back on the floor before its host answered") }
+  await page.evaluate(() => mc.parked({ok: true, name: "plan-c", goal: "Ship it (parked)", host: "local"}));  // another host's copy
+  for (const tick of [4, 5]) { await say({}, tick); assert.deepEqual(await spots(page), rail, "another copy's answer counted for this one") }
+  await page.evaluate(() => mc.parked({ok: true, name: "plan-c", goal: "Ship it (parked)", host: "devbox"}));
+  await say({}, 6);  // looked at before the goal was set
+  assert.deepEqual(await spots(page), rail, "a snapshot from before the park put it back");
+  await beat(6);  // the same look again: another host's frame
+  assert.deepEqual(await spots(page), rail);
+  await say(needs, 7);
+  assert.deepEqual(await spots(page), floor, "it needs you, and it's still in the rail");
+  // parked again and dragged straight out: the first answer, landing late, is not the second one's
+  await dragTo(page, "#main .cell[data-name='plan-c'] .hx", "#park .dslot.target");
+  await say(PARKED, 8);
+  await dragTo(page, "#park .dslot[data-unpark='plan-c']", "#main");
+  await page.evaluate(() => mc.parked({ok: true, name: "plan-c", goal: "Ship it (parked)", host: "devbox"}));
+  for (const tick of [9, 10]) { await say(PARKED, tick); assert.deepEqual(await spots(page), floor, "the park's own answer took the unpark back") }
+});
+
+test("copies on two hosts: a parked copy of one Chief has in Full send isn't in the rail", async page => {
+  await page.evaluate(s => mc.update(s), twins(true, false, "", PARKED));
+  assert.deepEqual(await spots(page), {rail: [], floor: []});
+});
+
+test("copies on two hosts: a workspace in Full send is only there, whichever copy is in it and whichever needs you", async page => {
+  const needs = {state: "needs", owner: "me", why: "Which one?"}, row = () => page.locator(".fsrow[data-fs='plan-c']"), view = v => page.evaluate(v => mc.paletteAction("view", v), v);
+  const put = (srv, mac, srvOver, macOver) => { const s = twins(srv, mac, "", macOver); Object.assign(s.pucks.find(p => p._runHost === "devbox"), srvOver); return page.evaluate(s => { ui.fsing = {}; ui.fsTwinOf = {}; mc.update(s); render() }, s) };
+  for (const [say, srv, mac, srvOver, macOver, asks] of [
+    ["the server's in it, the Mac's works", true, false, {}, {}, false],
+    ["the Mac's in it, the server's works", false, true, {}, {}, false],
+    ["the one in it needs you", true, false, needs, {}, true],
+    ["the one outside it needs you", true, false, {}, needs, true],
+    ["the one outside it needs you, the server's", false, true, needs, {}, true],
+    ["both need you", true, false, needs, needs, true],
+    ["one in it, one parked", false, true, PARKED, {}, false],
+    ["both in it", true, true, {}, {}, false],
+  ]) for (const parkedToo of [false, true]) {
+    await page.evaluate(v => { ui.showParked = v }, parkedToo);
+    await put(srv, mac, srvOver, macOver);
+    await view("overview");
+    assert.deepEqual(await spots(page), {rail: [], floor: []}, `${say}: in Full send and on the board`);
+    await view("fullsend");
+    assert.equal(await row().count(), 1, `${say}: not one row in Full send`);
+    assert.equal(await row().evaluate(e => e.classList.contains("asks")), asks, `${say}: the row ${asks ? "hides that it needs you" : "says it needs you"}`);
+  }
+  await page.evaluate(() => { ui.showParked = false });
+  // Return, from a row standing for the copy outside it: the copy in it goes back, and the workspace is on the floor and nowhere else
+  await put(true, false, {}, needs);
+  await page.evaluate(() => { window.__posts = [] });
+  await row().locator(".fsret").click();
+  assert.deepEqual((await posts(page, "fullsend")).map(m => [m.op, m.host]), [["off", "devbox"]]);
+  assert.equal(await row().count(), 0);
+  await view("overview");
+  assert.deepEqual((await spots(page)).floor.sort(), ["devbox", "local"]);
+  // the copy outside it needs you with no question open (greenlight writes them only for the one in it): what it needs, and the way there
+  await put(true, false, {}, {state: "raised", owner: "me", why: "your move"});
+  await view("fullsend");
+  await page.evaluate(() => { window.__posts = [] });
+  await row().locator("button:has-text('Answer')").click();
+  assert.match(await page.textContent(".sheet"), /your move.*Open its workspace/s);
+  assert.deepEqual((await posts(page, "ask")).filter(m => m.name === "plan-c"), [], "asked greenlight for a question it refuses to write there");
+  await page.keyboard.press("Escape");
+  // a filter on one host's path is on the workspace: never on the floor for the copy it matches while the other is in Full send
+  await put(true, false, {}, {});
+  await page.evaluate(() => { ui.paths = ["/mac/w/plan-c"]; ui.pathSet = new Set(ui.paths); render() });
+  assert.equal(await row().count(), 1, "its workspace is in the picked project, and in no view");
+  await view("overview");
+  assert.deepEqual(await spots(page), {rail: [], floor: []}, "a filter that matches one copy puts it on the floor too");
+  await put(false, false, {}, PARKED);
+  assert.deepEqual(await spots(page), {rail: [], floor: ["devbox"]}, "a filter that matches the parked copy hides the live one");
+  await page.evaluate(() => { ui.paths = null; ui.pathSet = null; render() });
+  // Park on the page of one in full send parks it (dash.py park takes it out of full send)
+  await put(true, false, {}, PARKED);
+  await page.evaluate(() => { window.__posts = []; openPage("plan-c") });
+  await page.click("#wp-park");
+  assert.deepEqual((await posts(page, "park")).map(m => [m.name, m.on, m.host]), [["plan-c", true, "devbox"]], "Park did nothing");
+  await page.evaluate(() => { closePage(); ui.parking = {} });
+  // its Answer asks for, and answers, the question of the copy that has one, on that copy's host, in either host order
+  const asks = {...needs, agent: {state: "waiting", type: "claude", last: "Which one?", since: Date.now() - 6e4, asking: {text: "Which one?"}}};
+  for (const [host, srv, mac, srvOver, macOver] of [["local", true, false, {}, asks], ["devbox", false, true, asks, {}]]) {
+    await page.evaluate(() => { ui.ask = {}; window.__posts = [] });
+    await put(srv, mac, srvOver, macOver);
+    await view("fullsend");
+    await row().locator("button:has-text('Answer')").click();
+    assert.deepEqual([...new Set((await posts(page, "ask")).filter(m => m.name === "plan-c").map(m => m.host))], [host], "the question wasn't asked for, or of another copy");
+    await page.evaluate(() => { ui.ask["plan-c"] = {...ui.ask["plan-c"], loading: false, resp: {kind: "text", question: "Which one?", options: []}}; render() });
+    await page.fill(".sheet #areply", "the first");
+    await page.click(".sheet button:has-text('Send')");
+    assert.deepEqual((await posts(page, "answer")).map(m => [m.name, m.text, m.host]), [["plan-c", "the first", host]], "the answer went to the copy that isn't asking");
+    await page.evaluate(() => { ui.acting = {}; ui.answering = null; render() });
+  }
+  // the other copy asks too while the sheet is open and takes its place: its own question is fetched, and the answer never crosses
+  await page.evaluate(() => { ui.ask = {} });
+  await put(true, false, {}, asks);
+  await view("fullsend");
+  await row().locator("button:has-text('Answer')").click();
+  await page.evaluate(() => { ui.ask["plan-c"] = {...ui.ask["plan-c"], loading: false, resp: {kind: "text", question: "Which one?", options: []}}; render() });
+  await page.fill(".sheet #areply", "for the Mac's");
+  await page.evaluate(() => { window.__posts = [] });
+  await put(true, false, asks, asks);
+  assert.deepEqual((await posts(page, "ask")).filter(m => m.name === "plan-c").map(m => m.host), ["devbox"]);
+  await page.evaluate(() => { ui.ask["plan-c"] = {...ui.ask["plan-c"], loading: false, resp: {kind: "text", question: "Which one?", options: []}}; render() });
+  assert.equal(await page.inputValue(".sheet #areply"), "", "what was typed for one agent is under the other's question");
+  await page.fill(".sheet #areply", "for the server's");
+  await page.click(".sheet button:has-text('Send')");
+  assert.deepEqual((await posts(page, "answer")).map(m => [m.text, m.host]), [["for the server's", "devbox"]]);
+  await page.evaluate(() => { ui.acting = {}; ui.answering = null; render() });
+  await view("overview");
+  // the same while the first copy's question is still being fetched: a reply typed then, and the fetch that comes late, are each their own copy's
+  await page.evaluate(() => { ui.ask = {} });
+  await put(true, false, {}, asks);
+  await view("fullsend");
+  await row().locator("button:has-text('Answer')").click();
+  await page.evaluate(() => { window.__posts = [] });
+  await put(true, false, {...asks, agent: {...asks.agent, last: "Ship it?", asking: {text: "Ship it?"}}}, asks);
+  await page.evaluate(() => mc.asked({name: "plan-c", host: "local", kind: "text", question: "Which one?", options: []}));
+  assert.match(await page.textContent(".sheet"), /Ship it\?/);
+  assert.doesNotMatch(await page.textContent(".sheet"), /Which one\?/, "the first copy's question came late and replaced the second's");
+  await page.evaluate(() => mc.asked({name: "plan-c", host: "devbox", kind: "text", question: "Ship it?", options: []}));
+  await page.fill(".sheet #areply", "ship");
+  await page.click(".sheet button:has-text('Send')");
+  assert.deepEqual((await posts(page, "answer")).map(m => [m.text, m.host]), [["ship", "devbox"]]);
+  await page.evaluate(() => { ui.acting = {}; ui.answering = null; ui.ask = {}; render() });
+  // handed to Full send and parked before a snapshot says so: the park ends the hand-over's hold, and it's in the rail
+  await put(false, false, {}, PARKED);
+  await view("overview");
+  await page.click(".cell[data-name='plan-c']", {modifiers: ["Meta"]});
+  await page.evaluate(() => { openPage("plan-c") });
+  await page.click("#wp-park");
+  // the park's answer first, then the hand-over's, late: the snapshot of the parked workspace ends the hold (in a window that never clicked, too)
+  await page.evaluate(() => { closePage(); mc.parked({ok: true, name: "plan-c", host: "devbox", goal: "Ship it (parked)"}); mc.fullsend({ok: true, name: "plan-c", host: "devbox", full_send: true, full_send_since: 1}) });
+  const parkedBoth = twins(false, false, "", PARKED); Object.assign(parkedBoth.pucks.find(p => p._runHost === "devbox"), PARKED);
+  await page.evaluate(s => mc.update(s), {...parkedBoth, ts: ++copyTs, scanned: copyTs});
+  assert.deepEqual(await page.evaluate(() => ui.fsing), {}, "no snapshot will ever settle the hand-over");
+  assert.deepEqual(await spots(page), {rail: ["devbox"], floor: []});
+  await page.evaluate(() => { ui.parking = {} });
+  // another repo's workspace of the same name stays on the floor
+  const s = twins(true, false); s.pucks.push({...s.pucks.find(p => p.name === "plan-c"), full_send: false, project: "acme/other", path: "/w/other/plan-c"});
+  await page.evaluate(s => { ui.fsing = {}; ui.fsTwinOf = {}; mc.update(s) }, s);
+  assert.deepEqual(await spots(page), {rail: [], floor: ["devbox"]});
+  assert.deepEqual(page._errs, []);
+});
+
+test("Show parked puts the parked on the floor and empties the rail; Hide parked puts them back", async page => {
+  await page.evaluate(s => mc.update(s), copies(PARKED, PARKED));
+  await page.click("#foot button.rescan:has-text('Show parked (1)')");
+  assert.deepEqual((await spots(page)).rail, [], "on the floor and still in the rail");
+  assert.deepEqual((await spots(page)).floor.sort(), ["devbox", "local"]);
+  assert.equal(await page.evaluate(() => document.body.matches(".haspark")), false, "the empty rail kept its gutter");
+  await page.click("#foot button.rescan:has-text('Hide parked (1)')");
+  assert.deepEqual(await spots(page), {rail: ["devbox"], floor: []});
+});
+
+test("copies on two hosts: a drag to Park parks each host's copy, and holds until every host agrees", async page => {
+  await page.evaluate(s => mc.update(s), copies({mr: null}, {mr: null}));
+  await dragTo(page, "#main .cell[data-name='plan-c'][data-host='devbox']", "#park");
+  assert.deepEqual((await posts(page, "park")).map(m => [m.name, m.on, m.host]).sort(), [["plan-c", true, "devbox"], ["plan-c", true, "local"]], "a copy was left on the floor");
+  assert.deepEqual(await spots(page), {rail: ["devbox"], floor: []});
+  await page.evaluate(s => mc.update(s), copies({mr: null}, {...PARKED, mr: null}));  // the Mac's snapshot is first
+  assert.deepEqual(await spots(page), {rail: ["devbox"], floor: []}, "it came back while the server's copy caught up");
+  // the server refused: its copy is live again, so the workspace is on the floor
+  await page.evaluate(() => mc.parked({name: "plan-c", host: "devbox", error: "orca busy"}));
+  assert.deepEqual(await spots(page), {rail: [], floor: ["devbox"]});
+});
+
+test("copies on two hosts: a drag out of the rail unparks one copy, on its own host, and it's then on the floor only", async page => {
+  await page.evaluate(s => mc.update(s), copies({...PARKED, mr: null}, {...PARKED, mr: null}));
+  await dragTo(page, "#park .dslot[data-name='plan-c']", "#main");
+  assert.deepEqual((await posts(page, "park")).map(m => [m.name, m.on, m.host]), [["plan-c", false, "devbox"]], "both hosts would work on it");
+  assert.deepEqual(await spots(page), {rail: [], floor: ["devbox"]});
+  await page.evaluate(s => mc.update(s), copies({mr: null}, {...PARKED, mr: null}));
+  assert.deepEqual(await spots(page), {rail: [], floor: ["devbox"]});
 });
 
 const STAGES = ["mr_open", "ci_green", "threads", "merge"];
