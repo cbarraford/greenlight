@@ -8641,6 +8641,37 @@ test("CI on the dock: a docked stack follows its members, and a conflict check o
   assert.deepEqual(await page.$$eval(".rail li", es => es.map(e => e.querySelector("svg")?.dataset.icon)), ["check", "waiting", "working"], "only the CI step holds the hourglass");
 });
 
+test("CI on the dock: a stack keeps each member's own workspace, and its number when its lead loses the MR", async page => {
+  const mr = {iid: 90, ref: "#90", title: "T", state: "opened", pipeline: "running", approvals_required: 0};
+  const pair = (b, agent) => [ciPuck("same", {path: "/w/one", project: "acme/one"}), ciPuck("same", {path: "/w/two", project: "acme/two", ...b}, agent), ciPuck("third", {path: "/w/three"})];
+  await page.evaluate(s => { mc.update(s); dockToggle(Object.values(ui.dk).find(it => it.members)) }, {...SNAP, ts: 2, pucks: pair()});
+  await page.evaluate(s => mc.update(s), {...SNAP, ts: 3, pucks: pair({}, {state: "working", type: "claude"})});
+  assert.deepEqual(await page.evaluate(() => ui.dock[0].item.members.map(m => m.path).sort()), ["/w/one", "/w/three", "/w/two"], "two projects' workspaces share a name");
+  assert.equal(await page.locator("#dock .dockhx.st-working").count(), 1, "the one with the agent leads");
+  await page.evaluate(s => { ui.dock = []; mc.update(s); dockToggle(Object.values(ui.dk).find(it => it.dup)) }, {...SNAP, ts: 4, pucks: [ciPuck("a", {mr}), ciPuck("b", {mr})]});
+  assert.equal(await page.locator("#dock .dockhx.st-ci").count(), 1);
+  await page.evaluate(s => mc.update(s), {...SNAP, ts: 5, pucks: [ciPuck("a", {mr}), ciPuck("b", {mr: {}, state: "needs", owner: "you"}, {state: "waiting", type: "claude", last: "Which?"})]});
+  assert.equal(await page.locator("#dock .dockhx.st-needs").count(), 1);
+  assert.ok((await page.textContent("#dock")).includes("#90"), "still under its number");
+});
+
+test("CI on the workspace page: a remembered reply never turns a finished pipeline teal again", async page => {
+  const snap = (ts, pipeline) => ({...SNAP, ts, pucks: [ciPuck("open", {sig: "s" + ts, mr: {iid: 9, ref: "#9", title: "T", state: "opened", sha: "a", pipeline, approvals_required: 0}})]});
+  const reply = extra => page.evaluate(x => mc.page({name: "open", req: window.__posts.filter(m => m.cmd === "page").at(-1).req, ...x}), extra);
+  const teal = () => page.locator(".hero .hx.st-ci").count();
+  const open = s => page.evaluate(s => { mc.update(s); openPage("open") }, s);
+  await open(snap(2, "running"));
+  await reply({facts: {history: [], mr_live: {pipeline: "running"}}});
+  assert.equal(await teal(), 1);
+  await page.evaluate(s => mc.update(s), snap(3, "success"));
+  assert.equal(await teal(), 0, "the snapshot moved on: the reply before it doesn't count");
+  await page.evaluate(() => closePage());
+  await open(snap(4, "success"));
+  assert.equal(await teal(), 0, "reopened on what it remembers");
+  await reply({error: "offline"});
+  assert.equal(await teal(), 0, "and when the refresh fails");
+});
+
 test("CI hex: its words read at 4.5:1 and its outline and track aren't the working blue, in every theme and appearance", async page => {
   await page.evaluate(s => mc.update(s), {...SNAP, ts: 2, pucks: [ciPuck("run"), ciPuck("agent", {}, {state: "working", type: "claude"})]});
   for (const theme of ["", "night", "phosphor"]) for (const look of ["light", "dark"]) {
