@@ -7368,6 +7368,144 @@ test("verification screenshots render in hover card and open zoom lightbox on cl
   assert.equal(await page.$(".vzoom"), null, "Escape closes screenshot zoom lightbox");
 });
 
+// Board motion (DESIGN.md §10.9): each check reads the animations the same update started, never a clock.
+const hexPuck = (name, state, extra = {}) => ({...puck(name, name, state), steps: ["a", "b", "c", "d"], step: "b", step_index: 1, ...extra});
+const idleHex = (name, state = "queued", extra = {}) => { const p = hexPuck(name, "idle", extra); return {...p, state} };
+const boardTo = (page, pucks) => page.evaluate(s => {
+  window.mc.update(s);
+  const kinds = e => e.getAnimations({subtree: true}).filter(a => !(a instanceof CSSAnimation) && !(a instanceof CSSTransition)).length;
+  const cell = {};
+  for (const e of document.querySelectorAll("#main .cell")) {
+    const mv = e.getAnimations().filter(a => !(a instanceof CSSTransition));
+    cell[e.dataset.name] = {trace: !!e.querySelector(".trace"), old: !!e.querySelector(".hxold"), oldFirst: !!e.firstElementChild?.matches(".hxold"), step: !!e.querySelector(".step"), n: kinds(e),
+      move: mv.length ? mv[0].effect.getTiming().delay : null};
+  }
+  return {cell, ghosts: [...document.querySelectorAll("#hexfx > div")].map(g => ({ring: !!g.querySelector(".ring")}))};
+}, {...SNAP, pucks});
+const settled = page => page.evaluate(async () => {
+  const live = () => document.getAnimations().filter(a => a.effect.getTiming().iterations === 1 && !(a instanceof CSSTransition));
+  while (live().length) await Promise.allSettled(live().map(a => a.finished));
+  await new Promise(r => setTimeout(r));
+  return {left: document.querySelectorAll("#hexfx > *,#main .trace,#main .hxold").length, off: [...document.querySelectorAll("#main .cell")].filter(e => getComputedStyle(e).transform !== "none").length};
+});
+const CLEAN = {left: 0, off: 0};
+
+test("board motion: a new hex traces in, one that leaves gets a last ring, and nothing is left behind", async page => {
+  const a = idleHex("m-a"), b = idleHex("m-b", "raised"), d = idleHex("m-c", "crashed");
+  assert.equal((await boardTo(page, [a, b])).ghosts.length, 2, "plan-a and plan-b left");
+  await settled(page);
+  const inn = await boardTo(page, [a, b, d]);
+  assert.ok(inn.cell["m-c"].trace && !inn.cell["m-a"].trace, "only the new hex traces");
+  assert.equal((await boardTo(page, [a, b, d])).cell["m-c"].trace, true, "a refresh mid-trace cut it short");
+  assert.deepEqual(await settled(page), CLEAN);
+  assert.deepEqual((await boardTo(page, [a, b])).ghosts, [{ring: true}]);
+  assert.equal(await page.locator("#main .cell").count(), 2, "the leaving hex is off the board at once");
+  assert.deepEqual(await settled(page), CLEAN);
+  const many = await boardTo(page, [a, b, ...["w", "x", "y", "z"].map((n, i) => idleHex("n-" + n, "raised", {step: n, step_index: i}))]);
+  assert.equal(Object.values(many.cell).filter(c => c.trace).length, 0, "four at once fade in, no traces");
+  assert.deepEqual(await settled(page), CLEAN);
+});
+
+test("board motion: landing on the shelf flies to the chip; a chip behind +N more gets the ring", async page => {
+  const a = idleHex("m-a", "raised"), b = hexPuck("m-b", "working");
+  await boardTo(page, [a, b]); await settled(page);
+  const done = idleHex("m-b", "done", {mr: {iid: 4, state: "merged"}});
+  assert.deepEqual((await boardTo(page, [a, done])).ghosts, [{ring: false}], "no ring: it travels");
+  assert.deepEqual(await settled(page), CLEAN);
+  const crowd = Array.from({length: 40}, (_, i) => idleHex("a-long-shelf-name-" + i, "done"));
+  await boardTo(page, [a, b, ...crowd]); await settled(page);
+  assert.deepEqual((await boardTo(page, [a, ...crowd, done])).ghosts, [{ring: true}], "its chip is hidden");
+  assert.deepEqual(await settled(page), CLEAN);
+});
+
+test("board motion: a promoted hex flips and leads the ripple; another state floods; a step or a resize moves nothing", async page => {
+  const set = Array.from({length: 7}, (_, i) => hexPuck("m-" + i, "working", {step: "s" + i}));
+  await boardTo(page, set); await settled(page);
+  const next = set.map((p, i) => i === 6 ? {...p, state: "needs", agent: {...p.agent, state: "waiting"}} : p);
+  const up = await boardTo(page, next), delays = Object.values(up.cell).map(c => c.move).filter(d => d != null);
+  assert.ok(up.cell["m-6"].old && !up.cell["m-6"].oldFirst, "needs-you flips: the old face is in front");
+  assert.equal(up.cell["m-6"].move, 0, "the promoted hex goes first");
+  assert.ok(delays.length > 2 && Math.max(...delays) <= 150 && delays.filter(d => d === 0).length === 1, `the rest follow: ${delays}`);
+  assert.deepEqual(await settled(page), CLEAN);
+  const crash = next.map((p, i) => i === 6 ? {...p, state: "crashed", agent: {...p.agent, state: "idle"}} : p);
+  assert.ok((await boardTo(page, crash)).cell["m-6"].oldFirst, "any other state floods over the old face");
+  assert.deepEqual(await settled(page), CLEAN);
+  const step = await boardTo(page, crash.map((p, i) => i === 0 ? {...p, step_index: 2} : p));
+  assert.ok(Object.values(step.cell).every(c => !c.n), "a step forward redraws in place");
+  await page.setViewportSize({width: 1000, height: 700});
+  await page.evaluate(() => render());
+  assert.equal((await page.evaluate(() => document.getAnimations().filter(a => a.effect.getTiming().iterations === 1 && !(a instanceof CSSAnimation) && !(a instanceof CSSTransition)).length)), 0, "a window resize is instant");
+  await page.setViewportSize({width: 1300, height: 900});
+});
+
+test("board motion: the current step breathes only while the agent works, and reduced motion only fades", async page => {
+  const on = hexPuck("m-a", "working"), off = {...on, agent: {...on.agent, state: "idle"}};
+  await boardTo(page, [on, idleHex("m-b", "raised")]); await settled(page);
+  assert.equal(await page.$eval(".cell[data-name='m-a'] .step", e => getComputedStyle(e).animationName), "hstep");
+  assert.equal(await page.locator(".cell[data-name='m-b'] .step").count(), 0);
+  await boardTo(page, [off, idleHex("m-b", "raised")]); await settled(page);
+  assert.equal(await page.locator(".cell .step").count(), 0, "the step still breathes after the agent stopped");
+  await page.emulateMedia({reducedMotion: "reduce"});
+  const calm = await boardTo(page, [on, idleHex("m-b", "crashed"), idleHex("m-c", "raised")]);
+  assert.ok(!Object.values(calm.cell).some(c => c.trace), "reduced motion: no trace");
+  assert.deepEqual(await page.$eval(".cell[data-name='m-a'] .step", e => [getComputedStyle(e).animationName, getComputedStyle(e).opacity]), ["none", "0.5"]);
+  const moving = await page.evaluate(() => document.getAnimations().filter(a => !(a instanceof CSSTransition) && a.effect.getKeyframes().some(k => k.transform && k.transform !== "none")).length);
+  assert.equal(moving, 0, "reduced motion: something still moves");
+  assert.deepEqual(await settled(page), CLEAN);
+});
+
+test("board motion: a refresh that redraws a hex picks its trace or flip up where it was", async page => {
+  const a = idleHex("m-a", "raised"), b = idleHex("m-b", "raised"), work = idleHex("m-b", "crashed");
+  const redraw = pucks => page.evaluate(async s => {
+    await new Promise(r => setTimeout(r, 60));
+    const cell = () => document.querySelector(".cell[data-name='m-b']"), was = cell();
+    window.mc.update(s);
+    const el = cell(), shots = el.getAnimations({subtree: true}).filter(a => !(a instanceof CSSAnimation || a instanceof CSSTransition || a === el._mv));  // its move is its own: that starts again from where the hex is
+    return {rebuilt: el !== was, extra: !!el.querySelector(".trace,.hxold"), at: Math.min(...shots.map(a => a.currentTime))};
+  }, {...SNAP, pucks});
+  const goesOn = (r, what) => { assert.ok(r.rebuilt, `${what}: the change should rebuild the hex`); assert.ok(r.extra && r.at >= 50, `${what} started over or was lost: ${JSON.stringify(r)}`) };
+  await boardTo(page, [a]); await settled(page);
+  await boardTo(page, [a, b]);
+  goesOn(await redraw([a, {...b, action: "something new"}]), "trace");
+  assert.deepEqual(await settled(page), CLEAN);
+  await boardTo(page, [a, work]);
+  goesOn(await redraw([a, {...work, why: "another reason"}]), "flood");
+  assert.deepEqual(await settled(page), CLEAN);
+});
+
+test("board motion: whoever stands in the promoted hex's slot clears it first, needs-you stays on top, reduced motion hides nothing", async page => {
+  const set = Array.from({length: 7}, (_, i) => hexPuck("m-" + i, "working", {step: "s" + i}));
+  const needs = p => ({...p, state: "needs", agent: {...p.agent, state: "waiting"}});
+  const spots = () => page.evaluate(() => Object.fromEntries([...document.querySelectorAll("#main .cell")].map(e => [e.dataset.name, [e._x, e._y]])));
+  const one = set.map((p, i) => i ? p : needs(p));
+  await boardTo(page, one); await settled(page);
+  const from = await spots(), up = await boardTo(page, one.map((p, i) => i === 6 ? needs(p) : p)), to = await spots();
+  const near = Object.keys(up.cell).filter(n => n !== "m-6" && up.cell[n].move != null).sort((a, b) => up.cell[a].move - up.cell[b].move);
+  const d = n => Math.hypot(from[n][0] - to["m-6"][0], from[n][1] - to["m-6"][1]);
+  assert.ok(near.length > 1 && near.every((n, i) => !i || up.cell[n].move === up.cell[near[i - 1]].move || d(n) >= d(near[i - 1]) - 1), `out of order: ${near.map(n => [n, d(n)])}`);
+  const z = await page.$$eval("#main .cell", els => Object.fromEntries(els.map(e => [e.dataset.name, +getComputedStyle(e).zIndex || 0])));
+  assert.ok(z["m-6"] > z["m-0"] && z["m-0"] > z["m-1"], `stacking: ${JSON.stringify(z)}`);
+  assert.deepEqual(await settled(page), CLEAN);
+  await page.emulateMedia({reducedMotion: "reduce"});
+  await boardTo(page, [...one, idleHex("m-new", "raised")]);
+  assert.ok((await page.$$eval("#main .cell:not([data-name='m-new'])", els => els.map(e => +getComputedStyle(e).opacity))).every(o => o === 1), "reduced motion: a hex that only moved went blank");
+  assert.deepEqual(await settled(page), CLEAN);
+});
+
+test("board motion: a stack rides the ripple", async page => {
+  const twin = n => idleHex(n, "raised", {mr: {iid: 77, ref: "!77", state: "opened"}});
+  const set = [twin("s-a"), twin("s-b"), twin("s-c"), idleHex("m-a", "raised")];
+  await boardTo(page, set); await settled(page);
+  assert.equal(await page.locator("#main .fan").count(), 1, "the fixture makes one stack");
+  const x = () => page.$eval("#main .fan", e => [e._x, e._y, e.getAnimations().filter(a => !(a instanceof CSSTransition)).length]);
+  const was = await x();
+  await boardTo(page, [...set, idleHex("m-n", "needs"), idleHex("m-o", "needs")]);
+  const now = await x();
+  assert.ok(was[0] !== now[0] || was[1] !== now[1], "the fixture must move the stack");
+  assert.equal(now[2], 1, "the stack jumped");
+  assert.deepEqual(await settled(page), CLEAN);
+});
+
 test("working rings spin across Center hexes, legends, and pills, and stop under reduced motion", async page => {
   await page.evaluate(s => window.mc.update(s), {...SNAP, pucks: [{...puck("busy", "Working on fix", "working"), state: "working"}]});
   const anims = await page.evaluate(() => [...document.querySelectorAll('svg[data-icon="working"]')].map(e => getComputedStyle(e).animationName));

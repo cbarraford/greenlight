@@ -445,12 +445,12 @@ Settings › Appearance › Theme picks one of the front matter's `themes`; each
 | 100+ times a day, or from the keyboard | ⌘K, ⌘J, switching tabs, selecting rows, list navigation, typing | none (instant) |
 | tens of times a day | hover, pressing a button, chevrons | colour only, `fast`; press `scale(.97)` over `press` |
 | occasional | menus and hover cards (150–200ms, `out`, from scale .96 plus opacity, from their trigger); sheets and dialogs (`slow`, `out`); toasts (`base`, rising 8px); the sidebar (`drawer`/320ms) | standard |
-| rare | the first launch, a merge that lands (one ring pulse on the hex), switching floors | can delight, 400ms or less |
+| rare | the first launch, a hex arriving, leaving, moving or changing state (§10.9), switching floors | can delight, 400ms or less |
 
-- **Properties:** animate `transform` and `opacity` only, plus colour on hover. Never `transition: all`. Every animation is interruptible.
+- **Properties:** animate `transform` and `opacity` only, plus colour on hover and the outline an arriving hex draws (§10.9). Never `transition: all`. Every animation is interruptible.
 - **Loops:**
-  - The only infinite loops allowed are the working spinner (spins at the `spinner` period wherever a working ring is shown; static under reduced motion), the needs pulse, and the voice stage's thinking field (§10.18: the chosen thinking visual, and its live previews in Settings), which runs while Chief works and as a subtle voice-reactive floor in open whitespace below short cards (staying completely quiet when a card fills the viewport, when muted, or when turned off).
-  - The needs pulse runs 3 cycles of 2.4s when a workspace becomes needs-you, then rests on a static halo. No breathing segments, no ambient pulses.
+  - The only infinite loops allowed are the working spinner (spins at the `spinner` period wherever a working ring is shown; static under reduced motion), the needs pulse, the step an agent is working on (§10.9), and the voice stage's thinking field (§10.18: the chosen thinking visual, and its live previews in Settings), which runs while Chief works and as a subtle voice-reactive floor in open whitespace below short cards (staying completely quiet when a card fills the viewport, when muted, or when turned off).
+  - The needs pulse runs 3 cycles of 2.4s when a workspace becomes needs-you, then rests on a static halo. No other breathing segments, no ambient pulses.
 - **Spinners** wait 200ms before appearing and stay at least 400ms. Updates are optimistic with Undo.
 - **The ride between floors** stays, as the rare moment:
   - 400ms or less by default (today it's 600ms);
@@ -704,7 +704,16 @@ The board is Greenlight's signature view: one hex per workspace, sized by urgenc
   - Dim (filtered out): 35% opacity.
 - **Motion:**
   - A needs hex pulses 3 times when it arrives (scale 1 → 1.06 on `out`, 2.4s), then rests.
-  - Hexes reflow instantly when sizes change. The stack fan opens at `base`/`out` with a 30ms stagger (6 at most).
+  - **Arrives (Trace, 360ms):** the outline draws itself in the state colour, then the hex fades in.
+  - **Leaves (Last ring, 400ms):** its words go at once and the hex fades (100ms) while one 2px ring in its state colour grows to 1.18. When it lands on the shelf, it travels into its chip instead (320ms, `in_out`); a chip behind "+N more" gets the ring.
+  - **Moves (Ripple, 200ms, `out`):** the promoted hex goes first and the rest follow outward from its new slot, by where they stood, 30ms apart (6 steps at most). A hex already moving goes on from where it is, at once. Needs-you and crashed hexes stay above the hexes passing them; the promoted one is on top.
+  - **Changes state (Flood, 280ms):** the new fill grows from the centre over the old one. Becoming needs-you flips the hex over instead (300ms).
+  - **Working:** the segment of the step being worked on fades in and out every 1.4s. When the agent stops, it fades out from where it was.
+  - A refresh that redraws a hex mid-motion picks the motion up where it was.
+  - A stack moves with the ripple. Its changes of state, and hexes joining or leaving it, are instant.
+  - More than 3 hexes arriving, or more than 3 leaving, just fade (150ms). The first load, a change of view and a window resize are instant.
+  - Reduced motion: arriving, leaving and changing state are a 150ms fade, moves are instant, and the working segment rests at half strength.
+  - The stack fan opens at `base`/`out` with a 30ms stagger (6 at most).
 - **Bell and agent dot:** the "Greenlight asked" bell (12, `status.needs.fg`) sits top-left and the working-agent dot top-right. Both use glyphs from the set.
 - **Shelf** (waiting / done): chips by the §10.5 filter-chip recipe, neutral.
 - **Dock and park rail:**
@@ -949,8 +958,8 @@ Every ban comes with the move to make instead. The critique agent (§13) checks 
 | Shape | Radii outside 4/6/8/12/full; a child rounder than its parent | The radius tokens, concentric (inner = outer − padding) |
 | Shape | Hexagons as decoration | The hex only for the workspace cell and the mark |
 | Motion | Animating frequent or keyboard actions (⌘K, tabs, row selection) | Instant |
-| Motion | Infinite breathing, pulsing or glowing | The needs pulse (3 cycles, then rest), the working spinner, and the stage's thinking field while Chief works (§10.18) only |
-| Motion | `transition: all`, animating layout properties, ease-in, starting from `scale(0)` | `transform` and `opacity` with the `out` curve, from scale .96 |
+| Motion | Infinite breathing, pulsing or glowing | The needs pulse (3 cycles, then rest), the working spinner, the hex's current step while its agent works (§10.9), and the stage's thinking field while Chief works (§10.18) only |
+| Motion | `transition: all`, animating layout properties, ease-in, starting from `scale(0)` | `transform` and `opacity` with the `out` curve, from scale .96 (a hex's flood starts at .3, over its old fill) |
 | Motion | Ignoring Reduce Motion in any file | A 150ms fade, loops stopped, nothing hidden |
 | Buttons | More than one primary per view; ghost, gradient or shadowed buttons; one-off variants | The five button variants (§10.2), one primary |
 | Buttons | Vague labels ("OK", "Submit", "Go") | A verb plus an object, with `…` when another step follows |
