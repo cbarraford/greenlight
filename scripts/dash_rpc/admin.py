@@ -240,8 +240,7 @@ def _remote_matches_remove(rpath: str, arg: str, forge_path: str | None) -> bool
     return rp == a if "/" in a else rp.rsplit("/", 1)[-1] == a
 
 
-def _purge_repo_overrides(arg: str, stems: set[str], forge_path: str | None, forge_stem: str | None,
-                          main: str | None) -> list[str]:
+def _purge_repo_overrides(arg: str, stems: set[str], forge_path: str | None, main: str | None) -> list[str]:
     """Delete per-repo override JSON files in $GREENLIGHT_HOME/repos/ (and by-host/) for the removed repo,
     verifying checkout identity and preserving any flat or host-qualified file still used by another registered clone."""
     import ade_basement  # noqa: PLC0415
@@ -321,7 +320,7 @@ def _purge_repo_config(arg: str, stem: str, forge_path: str | None, *, source: D
         _atomic_write(greenlight.STATE / "autorun.json", json.dumps(a, indent=1))
         removed.append("autorun")
     removed.extend(_purge_repo_overrides(arg, {s for s in (stem, forge_stem) if s},
-                                         forge_path if same_short else None, forge_stem, main))
+                                         forge_path if same_short else None, main))
     return sorted(removed)
 
 

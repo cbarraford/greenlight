@@ -283,6 +283,15 @@ def test_hook_override_rejects_ambiguous_stems_and_empty_disables_repo_hook(repo
     _settings("repo-config-set", "c", json.dumps({"key": "name", "value": "BC Name"}), bc)
     assert (repo_config.override_dir() / "b__c.json").is_file()
     assert {k["key"]: k for k in _settings("repo-config-get", "b__c", "", c1)["keys"]}["name"]["source"] == "unset"
+    # Ambiguous org/repo with no local checkout (main=None) refuses set/reset instead of clobbering subgroup a/b/c's a__b__c.json
+    sub_abc = own({"name": "Subgroup ABC"}, stem="a__b__c")
+    no_main = lambda op, arg, body: dash_settings.settings(  # noqa: E731
+        op, arg, body, repo_hosts_fn=dict, remove_repo_fn=None, import_op_fn=None,
+        lifecycle_key_fn=lambda a: a.replace("/", "__"), set_repo_host_fn=None,
+        find_repo_path_fn=lambda _r: None, memory_dir=greenlight.STATE / "memory")
+    assert "error" in no_main("repo-config-set", "a/b__c", json.dumps({"key": "name", "value": "Clobber"}))
+    assert "error" in no_main("repo-config-set", "a/b__c", json.dumps({"key": "name", "reset": True}))
+    assert json.loads(sub_abc.read_text()) == {"name": "Subgroup ABC"}
     out_l = _settings("repo-config-set", "b", json.dumps({"key": "setup", "value": "touch left-ran"}), c_left)
     assert {k["key"]: k for k in out_l["keys"]}["setup"]["source"] == "you"
     assert trust.repo_hook("setup", str(tmp_path), str(c_right)) == (False, None)

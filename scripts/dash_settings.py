@@ -126,15 +126,17 @@ def _handle_lifecycle(op: str, arg: str, stdin: str, *, lifecycle_key_fn, find_r
 _CFG_KEY_RE = re.compile(r"[\w-]{1,64}(?:\.[\w-]{1,64}){0,3}")
 
 
-def _choose_override_stem(key: str, reset: bool, proj: str, main: str | None, fallback: str) -> tuple[str, tuple[str, ...]]:
+def _choose_override_stem(key: str, reset: bool, proj: str, main: str | None) -> tuple[str, tuple[str, ...]]:
     """Pick (target_stem, fallback_stems) for repo-config-set: hooks and ambiguous paths go to by-host/<host_stem>,
     regular keys go to <org>__<repo> (unless by-host/ already defines that key); reset searches all layers top-down."""
     from _gl import repo_config  # noqa: PLC0415
 
     all_stems = repo_config.stems(proj, main=main)
+    if not all_stems:
+        raise ValueError(f"{proj or 'repo'}: cannot resolve an unambiguous override file without a local git remote")
     if reset:
-        return (all_stems[0], tuple(all_stems[1:])) if all_stems else (fallback, ())
-    host_ref = all_stems[0] if all_stems and all_stems[0].startswith(f"{repo_config.HOST_DIR}/") else ""
+        return all_stems[0], tuple(all_stems[1:])
+    host_ref = all_stems[0] if all_stems[0].startswith(f"{repo_config.HOST_DIR}/") else ""
     if key in repo_config.HOOKS:
         if not host_ref:
             raise ValueError(f"{key}: a setup/teardown override requires a git remote")
@@ -147,10 +149,7 @@ def _choose_override_stem(key: str, reset: bool, proj: str, main: str | None, fa
                 return host_ref, ()
     if q := repo_config.unambiguous_qualified_stem(proj):
         return q, ()
-    if host_ref:
-        return host_ref, ()
-    unqual = repo_config.stems(proj)
-    return (unqual[0] if unqual else fallback), ()
+    return (host_ref or all_stems[0]), ()
 
 
 def _handle_repo_config(op: str, arg: str, stdin: str, *, lifecycle_key_fn, find_repo_path_fn) -> dict[str, Any]:
@@ -161,8 +160,7 @@ def _handle_repo_config(op: str, arg: str, stdin: str, *, lifecycle_key_fn, find
     import trust  # noqa: PLC0415
     from _gl import repo_config  # noqa: PLC0415
 
-    fallback_stem = lifecycle_key_fn(arg)
-    if not fallback_stem:
+    if not lifecycle_key_fn(arg):
         return {"error": "bad repo"}
     main = find_repo_path_fn(arg)
     proj = repo_config.canonical_project(main, arg)
@@ -176,7 +174,7 @@ def _handle_repo_config(op: str, arg: str, stdin: str, *, lifecycle_key_fn, find
             return {"error": "send {\"key\": \"section.name\", \"value\": …} or {\"key\": …, \"reset\": true}"}
         reset = req.get("reset") is True
         try:
-            stem, fb_stems = _choose_override_stem(req["key"], reset, proj, main, fallback_stem)
+            stem, fb_stems = _choose_override_stem(req["key"], reset, proj, main)
             _, warn = repo_config.set_override(stem, req["key"], req.get("value"), reset=reset, fallback_stems=fb_stems)
         except ValueError as e:
             return {"error": str(e)[:300]}
