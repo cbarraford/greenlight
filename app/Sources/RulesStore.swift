@@ -346,7 +346,16 @@ final class RulesStore: ObservableObject {
                 self.status = okMsg
             }
             if self.mirrorLocal {
-                self.executor.run(DashCommand.task("repo-config-set", r), on: "local", stdin: s) { [weak self] res in
+                guard let identity = j["identity"] as? String, !identity.isEmpty else {
+                    if self.repo == r && self.cfgSeqByRepo[r] == seq {
+                        self.status = "\(okMsg) Local mirror skipped because the server could not identify the repository."
+                    }
+                    return
+                }
+                var mirror = body
+                mirror["identity"] = identity
+                guard let data = try? JSONSerialization.data(withJSONObject: mirror, options: [.sortedKeys]) else { return }
+                self.executor.run(DashCommand.task("repo-config-mirror", r), on: "local", stdin: String(decoding: data, as: UTF8.self)) { [weak self] res in
                     guard let self, self.repo == r, self.cfgSeqByRepo[r] == seq else { return }
                     let err = !res.succeeded ? (res.stderrTail.isEmpty ? "exit \(res.exitCode)" : res.stderrTail) : (res.jsonObject()?["error"] as? String)
                     if let err, !err.isEmpty { self.status = "\(okMsg) Local mirror failed: \(err)" }

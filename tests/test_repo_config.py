@@ -835,3 +835,63 @@ def test_full_send_merge_guard_sees_a_held_custom_doc_or_knobs(repo):
     assert not may()  # so are its knobs
     trust.allow(str(repo))
     assert may()
+
+
+def test_mirror_requires_same_forge_and_project_for_save_and_reset(repo, git_repo):
+    local = git_repo("local")
+    git(local, "remote", "add", "origin", "https://gitlab.com/acme/widgets.git")
+    edit = {"key": "lifecycle.auto_merge", "value": True}
+    reset = {"key": edit["key"], "reset": True}
+    server = _settings("repo-config-set", "widgets", json.dumps(edit), repo)
+    assert server["identity"] == "gitlab.com/acme/widgets"
+    identity = server["identity"]
+    target = own({"lifecycle": {"auto_merge": False}})
+
+    def mirror(body, expected=identity):
+        return _settings("repo-config-mirror", "widgets", json.dumps({**body, "identity": expected}), local)
+
+    assert "error" in mirror(edit, None)
+    assert "error" in _settings("repo-config-mirror", "widgets", json.dumps(edit), local)
+    assert "error" not in mirror(edit)
+    assert json.loads(target.read_text())["lifecycle"]["auto_merge"] is True
+    assert "error" not in mirror(reset)
+    assert not target.exists()
+    for url in ("https://gitlab.com/other/widgets", "https://github.com/acme/widgets",
+                "https://gitlab.com/group/acme/widgets", "https://gitlab.com:8443/acme/widgets",
+                "/tmp/acme/widgets", "file://gitlab.com/acme/widgets", ""):
+        if url:
+            git(local, "remote", "set-url", "origin", url)
+        else:
+            git(local, "remote", "remove", "origin")
+        own({"lifecycle": {"auto_merge": False}})
+        own({"lifecycle": {"auto_merge": False}}, "other__widgets")
+        files = repo_config.override_dir()
+
+        def snapshot():
+            return {p: p.read_bytes() for p in files.rglob("*.json")}
+
+        before = snapshot()
+        assert "error" in mirror(edit), url
+        assert "error" in mirror(reset), url
+        assert snapshot() == before
+
+
+@pytest.mark.parametrize("url", ["", "acme/widgets", "/srv/acme/widgets", "file://gitlab.com/acme/widgets",
+                                 "https://gitlab.com:8443/acme/widgets", "ssh://gitlab.com:2222/acme/widgets",
+                                 "https://gitlab.com/widgets"])
+def test_two_checkouts_nobody_can_identify_never_mirror(repo, git_repo, url):
+    """The same unusable remote on both hosts gives the same answer, which must not count as a match."""
+    server, local = git_repo("server"), git_repo("local")
+    if url:
+        git(server, "remote", "add", "origin", url)
+        git(local, "remote", "add", "origin", url)
+    edit = {"key": "lifecycle.auto_merge", "value": True}
+    reply = _settings("repo-config-set", "widgets", json.dumps(edit), server)
+    assert "error" not in reply and reply["identity"] == ""  # the server keeps its change
+    files = repo_config.override_dir()
+    before = {p: p.read_bytes() for p in files.rglob("*.json")}
+    assert before
+    for body in (edit, {"key": edit["key"], "reset": True}):
+        req = json.dumps({**body, "identity": reply["identity"]})
+        assert "error" in _settings("repo-config-mirror", "widgets", req, local)
+        assert {p: p.read_bytes() for p in files.rglob("*.json")} == before

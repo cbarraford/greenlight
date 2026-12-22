@@ -1037,14 +1037,21 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
             onFinish(RPCResult(stdout: "", exitCode: 0)); return Process()
         }
     }
+    var mirrorWrites = [[String: Any]]()
     let cfgExec = CfgExec { cmd, h, stdin, done in
         if cmd.contains("repo-config-get") {
             pendingCfgDone = done
             return
         }
+        if cmd.contains("repo-config-mirror") && h == "local" {
+            mirrorWrites.append((try? JSONSerialization.jsonObject(with: Data(stdin.utf8))) as? [String: Any] ?? [:])
+            done(RPCResult(stdout: #"{"error":"disk full"}"#, exitCode: 0))
+            return
+        }
         if cmd.contains("repo-config-set") {
             if h == "local" {
-                done(RPCResult(stdout: #"{"error":"disk full"}"#, exitCode: 0))
+                mirrorWrites.append([:])
+                done(RPCResult(stdout: #"{"error":"unguarded local write"}"#, exitCode: 0))
                 return
             }
             if deferReset && stdin.contains("\"reset\":true") {
@@ -1057,17 +1064,17 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
             }
             if stdin.contains("\"reset\":true") {
                 if stdin.contains("\"key\":\"host\"") {
-                    done(RPCResult(stdout: #"{"keys":[{"key":"host","value":"","source":"unset","kind":"text"}],"warnings":[],"files":[".greenlight/config.json"]}"#, exitCode: 0))
+                    done(RPCResult(stdout: #"{"identity":"github.com/acme/widgets","keys":[{"key":"host","value":"","source":"unset","kind":"text"}],"warnings":[],"files":[".greenlight/config.json"]}"#, exitCode: 0))
                     return
                 }
                 if stdin.contains("\"key\":\"shared\"") {
-                    done(RPCResult(stdout: #"{"keys":[{"key":"shared","value":"s","source":"you","kind":"text","yours":"s"}],"warnings":[],"files":[".greenlight/config.json"]}"#, exitCode: 0))
+                    done(RPCResult(stdout: #"{"identity":"","keys":[{"key":"shared","value":"s","source":"you","kind":"text","yours":"s"}],"warnings":[],"files":[".greenlight/config.json"]}"#, exitCode: 0))
                     return
                 }
                 done(RPCResult(stdout: #"{"keys":[{"key":"name","value":"Widgets","source":"repo","kind":"text","repo":"Widgets"}],"warnings":[],"files":[".greenlight/config.json"]}"#, exitCode: 0))
                 return
             }
-            done(RPCResult(stdout: #"{"keys":[{"key":"name","value":"Mine","source":"you","kind":"text","repo":"Widgets","yours":"Mine"},{"key":"host","value":"devbox","source":"you","kind":"text","yours":"devbox"}],"warnings":[],"files":[".greenlight/config.json"]}"#, exitCode: 0))
+            done(RPCResult(stdout: #"{"identity":"github.com/acme/widgets","keys":[{"key":"name","value":"Mine","source":"you","kind":"text","repo":"Widgets","yours":"Mine"},{"key":"host","value":"devbox","source":"you","kind":"text","yours":"devbox"}],"warnings":[],"files":[".greenlight/config.json"]}"#, exitCode: 0))
             return
         }
         done(RPCResult(stdout: "{}", exitCode: 0))
@@ -1103,6 +1110,15 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     rsCfg.mirrorLocal = true
     rsCfg.setConfig("name", "Mine", raw: true)
     let mirrorWarn = rsCfg.status.contains("Local mirror failed: disk full")
+    check("repo-config: local copy includes server identity and edit", mirrorWrites.count == 1 &&
+          mirrorWrites[0]["identity"] as? String == "github.com/acme/widgets" && mirrorWrites[0]["value"] as? String == "Mine")
+    rsCfg.setConfig("host", nil)
+    check("repo-config: reset carries the same identity", mirrorWrites.count == 2 &&
+          mirrorWrites[1]["identity"] as? String == "github.com/acme/widgets" && mirrorWrites[1]["reset"] as? Bool == true)
+    rsCfg.setConfig("name", nil)
+    check("repo-config: missing server identity skips reset", mirrorWrites.count == 2 && rsCfg.status.contains("Local mirror skipped"))
+    rsCfg.setConfig("shared", nil)
+    check("repo-config: empty server identity skips reset", mirrorWrites.count == 2 && rsCfg.status.contains("shared override still applies. Local mirror skipped"))
     check("repo-config: RulesStore setConfig guards order, preserves newer drafts, surfaces errors & mirror failures",
           keptNewerDraft && seqGuarded && errShown && dropMsg && resetMsg && sharedMsg && keptResetDraft && mirrorWarn)
     _ = (mainC.localShown, mainC.hostPending, mainC.shortcut, mainC.pasteFiles())

@@ -32,6 +32,8 @@ Options: `automerge`
 - When fixing a bug that slipped past earlier verification, add a matching trigger to `## Checklist` so that class of bug is caught upstream from then on.
 
 ## Checklist
+
+- Mirroring repository settings across hosts (`RulesStore.swift`, `dash_settings.py` or repository identity changes) requires save and reset tests against two homes. Match the same project over SSH and HTTPS, then try a different owner, another forge with the same path, an explicit port and a missing remote. Try the same missing or unusable remote on both hosts too: two empty identities are no match. Only a verified match may change local overrides. Check an older server that returns no identity too.
 - Change what a repo can put in its config: with it not approved yet, once as a custom `lifecycle.doc` and once as lifecycle knobs alone, check that Full send won't take the merge.
 - Give an approved repo config `auto_merge`, then save your own lifecycle Options without it: it must be off in `lifecycle_opts` and in Settings › Repositories › Config. Picking only “Run agents on” must keep the repo's other knobs, also over a base whose Options name a host, and after the base's Options change and you save again.
 - For Full send conflict and publication recovery, leave a resolved commit in a temporary checkout while the forge still reports conflicts. Restart the planner and move the target. Check the audited push, an unavailable judge and a scope refusal separately. Keep one valid question through stage changes. Change either commit, the goal or the handoff and verify the old answer grants no permission.

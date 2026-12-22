@@ -444,18 +444,36 @@ def _remote_host_path(url: str) -> tuple[str, str]:
     return host, re.sub(r"\.git/?$", "", u).strip("/")
 
 
-def remote_of(main: str | Path | None) -> tuple[str, str]:
-    """(host, org/repo) from main's origin (else upstream, else its only remote) in .git/config, without git."""
+def _remote_url(main: str | Path | None) -> str:
+    """URL from main's origin (else upstream, else its only remote) in .git/config, without git."""
     if not main:
-        return "", ""
+        return ""
     cfg = Path(main) / ".git" / "config"
     try:
         text = cfg.read_text(errors="replace")[:65536] if cfg.is_file() else ""
     except OSError:
         text = ""
     urls = {m[1]: u[1] for m in _REMOTE_RE.finditer(text) if (u := re.search(r"^\s*url\s*=\s*(\S+)", m[2], re.M))}
-    url = urls.get("origin") or urls.get("upstream") or (next(iter(urls.values())) if len(urls) == 1 else "")
+    return urls.get("origin") or urls.get("upstream") or (next(iter(urls.values())) if len(urls) == 1 else "")
+
+
+def remote_of(main: str | Path | None) -> tuple[str, str]:
+    """(host, org/repo) from main's remote (_remote_url), or ("", "")."""
+    url = _remote_url(main)
     return _remote_host_path(url) if url else ("", "")
+
+
+def mirror_identity(main: str | Path | None) -> str:
+    """host/full/project from main's remote, or "" when it can't be told for sure. Never falls back to a folder name."""
+    url = _remote_url(main)
+    if "://" in url:
+        scheme, rest = url.split("://", 1)
+        if scheme not in ("https", "http", "ssh", "git") or ":" in rest.partition("/")[0].rsplit("@", 1)[-1]:
+            return ""  # remote_of drops explicit ports, which could identify different forges
+    host, project = _remote_host_path(url)
+    if not re.fullmatch(r"[\w.-]+", host) or not re.fullmatch(r"[\w.-]+(?:/[\w.-]+)+", project):
+        return ""
+    return f"{host}/{project}"
 
 
 def project_of(main: str | Path | None) -> str:
