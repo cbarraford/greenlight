@@ -9269,7 +9269,7 @@ test("done/quiet working hexes render cleanly across desktop and narrow layouts 
 const ciPuck = (name, extra = {}, agent = {}) => { const p = puck(name, "Goal of " + name, "idle");
   return {...p, owner: "ci", why: "CI running", action: "pipeline running", step: "ci_green", steps: ["mr_open", "reviewed", "ci_green", "merge"], step_index: 2, sig: name,
     mr: {iid: 90, ref: "#" + name.length + name.charCodeAt(name.length - 1), title: "Title " + name, state: "opened", pipeline: "running", approvals_required: 0}, ...extra, agent: {...p.agent, type: "", ...agent}} };
-const hexClasses = page => page.$$eval("#main .cell[data-name]", es => Object.fromEntries(es.map(e => [e.dataset.name, [...e.querySelector(".hx").classList].find(c => c.startsWith("st-")).slice(3)])));
+const hexClasses = page => page.$$eval("#main .cell[data-name]", es => Object.fromEntries(es.map(e => [e.dataset.name, [...e.querySelector(":scope > .hx").classList].find(c => c.startsWith("st-")).slice(3)])));  // its own face, not the one a flood is leaving
 
 test("CI hex: teal only while a pipeline runs with no agent on the workspace", async page => {
   const cases = {
@@ -9298,8 +9298,24 @@ test("CI hex: teal only while a pipeline runs with no agent on the workspace", a
   assert.match(await page.textContent("#main .whead"), /Working4.*CI3/, "the board counts it apart");
 });
 
+test("CI hex: board motion floods it in when the agent stops and out when one starts, and only the agent's step breathes", async page => {
+  const ci = ciPuck("m-a"), on = ciPuck("m-a", {}, {state: "working", type: "claude"}), b = idleHex("m-b", "raised");
+  await boardTo(page, [on, b]); await settled(page);
+  assert.equal(await page.locator(".cell[data-name='m-a'] > .hx.st-working > .step").count(), 1);
+  const teal = (await boardTo(page, [ci, b])).cell["m-a"];
+  assert.ok(teal.oldFirst && teal.step, "blue to teal floods, and the step's light goes out with the old face");
+  assert.equal(await page.locator(".cell[data-name='m-a'] > .hxold .hx.st-working").count(), 1, "over the agent's blue");
+  assert.deepEqual(await settled(page), CLEAN);
+  assert.equal((await hexClasses(page))["m-a"], "ci");
+  assert.equal(await page.locator(".cell[data-name='m-a'] .step").count(), 0, "no agent: nothing breathes on a teal hex");
+  const blue = (await boardTo(page, [on, b])).cell["m-a"];
+  assert.ok(blue.oldFirst && blue.step, "teal to blue floods too");
+  assert.equal(await page.locator(".cell[data-name='m-a'] > .hxold .hx.st-ci").count(), 1, "over the teal");
+  assert.deepEqual(await settled(page), CLEAN);
+});
+
 test("CI hex: it follows the agent and the pipeline, a stack of them is teal too, and the page's fresher pipeline wins", async page => {
-  const show = pucks => page.evaluate(s => mc.update(s), {...SNAP, ts: Math.random(), pucks});
+  const show = async pucks => { await page.evaluate(s => mc.update(s), {...SNAP, ts: Math.random(), pucks}); await settled(page) };
   await show([ciPuck("x", {}, {state: "working", type: "claude"})]);
   assert.deepEqual(await hexClasses(page), {x: "working"});
   await show([ciPuck("x")]);
