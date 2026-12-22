@@ -4,6 +4,7 @@ lifecycle knobs, prompts, Auto-run, web/ios/macos, Settings › Repositories ›
 import hashlib
 import json
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -697,3 +698,87 @@ def test_dash_settings_autorun_get_and_purge_repo_config(repo, git_repo, monkeyp
     exact_orphan = write(repo_config.override_dir(), "by-host/gitlab.com__acme__widgets.json", {"setup": "drop-me"})
     res_orphan = dash_admin._remove_repo("widgets", json.dumps({"path": "acme/widgets"}))
     assert "config" in res_orphan["removed_config"] and not exact_orphan.exists() and sub_decoy.exists()
+
+
+def test_your_own_lifecycle_options_are_yours_whole(repo, monkeypatch):
+    write(repo, repo_config.FILE, {"lifecycle": {"auto_merge": True, "merge_method": "squash"}})
+    trust.allow(str(repo))
+    monkeypatch.setattr(greenlight, "repo_main", lambda _p: str(repo))
+    assert greenlight.lifecycle_opts(str(repo))["auto_merge"] == "true"
+    write(greenlight.STATE, "lifecycles/widgets.md", "Options: `auto_ready`\n\n1. `merge` — mine\n")  # yours, edited: no auto_merge
+    opts = greenlight.lifecycle_opts(str(repo))
+    assert "auto_merge" not in opts and "merge_method" not in opts and not greenlight.repo_auto_merge(opts)
+    by = {k["key"]: k for k in _settings("repo-config-get", "widgets", "", repo)["keys"]}
+    assert (by["lifecycle.auto_merge"]["value"], by["lifecycle.auto_merge"]["source"]) == (False, "built-in")
+    assert by["lifecycle.auto_ready"]["source"] == "you (lifecycle)"
+    own({"lifecycle": {"auto_merge": True}})  # your per-repo override still applies
+    assert greenlight.lifecycle_opts(str(repo))["auto_merge"] == "true"
+
+
+def test_picking_a_host_keeps_the_repos_other_knobs(repo, monkeypatch):
+    write(repo, repo_config.FILE, {"lifecycle": {"host": "mac", "merge_method": "squash", "auto_merge": True}})
+    trust.allow(str(repo))
+    monkeypatch.setattr(dash, "_repo_main_paths", lambda tree_rows=None: {"widgets": str(repo)})
+    monkeypatch.setattr(greenlight, "repo_main", lambda _p: str(repo))
+    for mode in ("server", "auto", "server", "mac"):
+        assert dash.settings("host-set", "widgets", mode)["mode"] == mode
+        opts = greenlight.lifecycle_opts("widgets")
+        assert (greenlight.repo_host_mode("widgets"), opts["merge_method"], opts["auto_merge"]) == (mode, "squash", "true")
+    by = {k["key"]: k for k in _settings("repo-config-get", "widgets", "", repo)["keys"]}
+    assert by["lifecycle.merge_method"]["source"] == "repo"
+    assert by["lifecycle.host"]["source"] == "you (lifecycle)"
+
+
+@pytest.mark.parametrize("base", ["", "Options: `host=auto`\n\n", "Options: `host=Mac`\n\n"])
+def test_a_host_pick_keeps_the_knobs_over_any_base_and_once_it_moves(repo, monkeypatch, base):
+    flow = "1. `merge` — m\n"
+    write(repo, ".greenlight/lifecycle.md", base + flow)
+    write(repo, repo_config.FILE, {"lifecycle": {"merge_method": "squash", "auto_merge": True}})
+    trust.allow(str(repo))
+    monkeypatch.setattr(dash, "_repo_main_paths", lambda tree_rows=None: {"widgets": str(repo)})
+    monkeypatch.setattr(greenlight, "repo_main", lambda _p: str(repo))
+
+    def knobs():
+        opts = greenlight.lifecycle_opts("widgets")
+        return opts.get("host"), opts.get("merge_method"), opts.get("auto_merge")
+
+    dash.settings("host-set", "widgets", "server")
+    assert knobs()[1:] == ("squash", "true")
+    dash.settings("host-set", "widgets", "mac")
+    assert knobs() == ("mac", "squash", "true")
+    mine = greenlight.STATE / "lifecycles/widgets.md"
+    mine.write_text(re.sub(r" host_only=\w+", "", mine.read_text()))  # a copy saved before the stamp had it
+    assert "host_only" not in mine.read_text() and knobs() == ("mac", "squash", "true")
+    write(repo, ".greenlight/lifecycle.md", "Options: `auto_ready`\n\n" + flow)  # the base's Options move
+    trust.allow(str(repo))
+    dash.settings("host-set", "widgets", "auto")
+    assert knobs() == ("auto", "squash", "true")
+    doc = {k: v for k, v in greenlight.lifecycle_doc("widgets").items() if k in ("intro", "options", "stages")} | {"rules": "- mine"}
+    dash.settings("lifecycle-set", "widgets", json.dumps(doc))
+    assert knobs() == ("auto", "squash", "true")
+    saved = mine.read_text()
+    mine.write_text(saved.replace("Options: ", "Options: `solo` ", 1))  # a hand edit makes them yours whole
+    assert "`solo`" in mine.read_text() and knobs() == ("auto", None, None)
+    mine.write_text(saved)
+    dash.settings("lifecycle-set", "widgets", json.dumps({**doc, "options": {**doc["options"], "solo": "true"}}))  # now they're yours whole
+    assert knobs() == ("auto", None, None)
+
+
+def test_full_send_merge_guard_sees_a_held_custom_doc_or_knobs(repo):
+    from types import SimpleNamespace
+
+    from gl_core import evaluator
+
+    gl = SimpleNamespace(_full_send_is_member=lambda _w: True, _repo_default_branch=lambda _p: "main",
+                         repo_main=lambda _p: str(repo), _mod=lambda _n: trust)
+    mr = {"target_branch": "main", "_default_branch": "main"}
+    may = lambda: evaluator.full_send_may_merge({}, mr, "acme/widgets", ["verified"], gl=gl)  # noqa: E731
+    assert may()  # nothing held
+    write(repo, ".greenlight/flow.md", "1. `merge` — m\n")
+    write(repo, repo_config.FILE, {"lifecycle": {"doc": ".greenlight/flow.md"}})
+    assert not may()  # its custom doc is held
+    os.unlink(repo / ".greenlight/flow.md")
+    write(repo, repo_config.FILE, {"lifecycle": {"human_approval": True}})
+    assert not may()  # so are its knobs
+    trust.allow(str(repo))
+    assert may()

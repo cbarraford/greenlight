@@ -754,12 +754,18 @@ def post_merge(project):
     return split_merge(lifecycle(project)[1])[1]
 
 
+def own_options(doc):
+    """Whether you edited this lifecycle document's Options (more than picking its host): they're yours whole then, an
+    option left out is off, so the repo config's knobs don't apply."""
+    return doc.get("source") == "yours" and "options" not in (doc.get("tracks_base") or []) and not doc.get("host_only")
+
+
 def lifecycle_opts(project):
     """The lifecycle's Options with the config files' knobs slotted in (_gl/repo_config.py lifecycle_options): the repo's
     approved lifecycle section beneath your global config.json beneath the lifecycle document's Options beneath your
     per-repo override's lifecycle section."""
     doc = lifecycle_doc(project)
-    repo_lc = doc.get("config_lifecycle") or {}
+    repo_lc = {} if own_options(doc) else doc.get("config_lifecycle") or {}
     own = _repo_config.override_for(repo_main(project), project).get("lifecycle") or {}
     if not repo_lc and not own:
         return doc["options"]

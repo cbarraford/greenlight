@@ -199,6 +199,7 @@ def _handle_repo_config(op: str, arg: str, stdin: str, *, lifecycle_key_fn, find
     }
     out = repo_config.explain(
         main, proj, trusted=ok, opts=doc.get("options") or {}, opts_yours=doc.get("source") == "yours",
+        opts_whole=greenlight.own_options(doc),
         prompt_kinds=(*prompt_store.KINDS, "dispatch"), autorun=prompt_store.autorun().get(arg),
         own_prompts=own_prompts, repo_prompt_files=repo_prompt_files,
     )

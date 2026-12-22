@@ -896,7 +896,8 @@ def _layers_for(key: str, ctx: dict[str, Any]) -> list[tuple[str, bool, Any]]:
     out: list[tuple[str, bool, Any]] = [("built-in", key in BUILTIN, BUILTIN.get(key))]
     held = key.split(".", 1)[0] in TRUST_GATED and not ctx["trusted"]
     has, val = _path_get(ctx["repo"], key)
-    out.append(("repo", has and not held, val))
+    replaced = ctx["opts_whole"] and key in _LC_KEYS and key.split(".", 1)[1] in _OPT  # your own Options are yours whole
+    out.append(("repo", has and not held and not replaced, val))
     if gk := GLOBAL_KEYS.get(key):
         out.append(("global", gk in ctx["global"], ctx["global"].get(gk)))
     if key in _LC_KEYS and key.split(".", 1)[1] in _OPT:
@@ -938,11 +939,11 @@ def _row(key: str, ctx: dict[str, Any]) -> dict[str, Any] | None:
 
 
 def explain(main: str | Path | None, project: str | None = None, *, trusted: bool = False, opts: dict[str, str] | None = None,
-            opts_yours: bool = False, prompt_kinds: tuple[str, ...] = (), autorun: dict[str, Any] | None = None,
+            opts_yours: bool = False, opts_whole: bool = False, prompt_kinds: tuple[str, ...] = (), autorun: dict[str, Any] | None = None,
             own_prompts: dict[str, str] | None = None, repo_prompt_files: dict[str, str] | None = None) -> dict[str, Any]:
     """Every key's effective value for the repo, where it came from (built-in, repo, global, lifecycle, you), the repo's
     value and yours. trusted: trust.py approved the repo's gated sections/hooks (else they show as held, and don't apply).
-    opts: the lifecycle document's Options; autorun: your Auto-run entry for the repo (None: none)."""
+    opts: the lifecycle document's Options (opts_whole: yours whole, the repo's knobs are off); autorun: your Auto-run entry for the repo (None: none)."""
     repo = read_repo(main) or {}
     if repo_prompt_files:
         repo = {**repo, "prompts": {**(repo.get("prompts") or {}), **repo_prompt_files}}
@@ -953,7 +954,7 @@ def explain(main: str | Path | None, project: str | None = None, *, trusted: boo
     own_hooks = {k: hook_override(main, k) for k in HOOKS}
     always = {f"prompts.{k}" for k in prompt_kinds}
     ctx = {"repo": repo, "own": own, "global": global_config(), "trusted": trusted, "opts": opts or {},
-           "opts_src": "you (lifecycle)" if opts_yours else "lifecycle", "autorun": autorun,
+           "opts_src": "you (lifecycle)" if opts_yours else "lifecycle", "opts_whole": opts_whole, "autorun": autorun,
            "own_hooks": own_hooks, "always_keys": always}
     kinds = list(dict.fromkeys([*prompt_kinds, *(repo.get("prompts") or {}), *(own.get("prompts") or {})]))
     colors = [f"appearance.colors.{m}.{k}" for m in MODES for k in COLOR_KEYS]

@@ -266,7 +266,7 @@ def lifecycle_doc(project: Any, *, gl: Any) -> dict[str, Any]:
         doc |= {"tracks_base": list(BASE_PARTS), "tracks_src": source}
     else:
         st = stamp(text)
-        doc.update(tracks_base=[], tracks_src=st.get("src", ""))
+        doc.update(tracks_base=[], tracks_src=st.get("src", ""), host_only=host_only(doc["options"], st))
         if st:
             followed = gl._follow_base(project, doc, st)
     main = gl.repo_main(project)
@@ -276,6 +276,21 @@ def lifecycle_doc(project: Any, *, gl: Any) -> dict[str, Any]:
                 gl._LIFECYCLE_CACHE.clear()
             gl._LIFECYCLE_CACHE[ck] = (clone_lifecycle_doc(doc), [(x, gl._file_stat_key(x)) for x in (f, followed) if x])
     return doc
+
+
+def but_host(options: dict[str, Any]) -> str:
+    """Hash of the Options other than "Run agents on"."""
+    return part_hash({"options": {k: v for k, v in options.items() if k != "host"}}, "options")
+
+
+def host_only(options: dict[str, Any], st: dict[str, str]) -> bool:
+    """Whether a copy's Options differ from the base's by "Run agents on" at most: the stamp's `host_only` is their hash
+    when saved so (a hand edit since no longer matches). A copy stamped without one is compared with its base's hash."""
+    if st.get("host_only") == but_host(options):
+        return True
+    rest = {k: v for k, v in options.items() if k != "host"}
+    return st.get("options") in {
+        part_hash({"options": o}, "options") for o in (rest, *({**rest, "host": h} for m in HOST_MODES for h in (m, m.title(), m.upper())))}
 
 
 def stamp(text: str) -> dict[str, str]:
@@ -360,23 +375,28 @@ def follow_base(project: Any, doc: dict[str, Any], st: dict[str, str], *, gl: An
 
 def stamped_lifecycle_md(project: Any, doc: dict[str, Any], unsent: tuple[str, ...] = (), *, gl: Any) -> str:
     """Render `lifecycle_md` stamped with the base it overrides."""
-    cur = gl.lifecycle_doc(project) if unsent else {}
+    was = gl.lifecycle_doc(project)
+    cur = was if unsent else {}
     held = {k for k in unsent if k in cur.get("follows_base", ())}
     merged = {**doc, **{k: cur.get(k, "") for k in unsent}, **{k: cur["saved"][k] for k in held}}
     md = settled_md(project, merged, state=gl.STATE, root=gl.ROOT)
     prev = stamp(own.read_text()) if (own := gl._own_lifecycle(project)) else {}
     f, text, kind = gl._kind_base(project, prev.get("src"))
     bid = gl._base_id(project, kind, f)
+    same = {but_host(was["options"])} if was.get("host_only") else set()  # Options that leave the repo's knobs on
     if keeps_stamp(project, prev, kind, bid, gl=gl):
         st = {k: prev[k] for k in ("src", "id", *BASE_PARTS) if k in prev}
     else:
         base, refused = as_saved(project, f, text, kind, root=gl.ROOT)
+        same.add(but_host(base["options"]))
         kept = refused | held if (prev.get("src"), prev.get("id")) == (kind, bid) else set()
         st = {
             "src": kind,
             **({"id": bid} if bid else {}),
             **{k: prev[k] if k in kept and k in prev else part_hash(base, k) for k in BASE_PARTS},
         }
+    if (opts := but_host(parse_lifecycle(f, md, "yours", root=gl.ROOT)["options"])) in same:
+        st["host_only"] = opts
     title, _, rest = md.partition("\n")
     return f"{title}\n<!-- greenlight-base: {' '.join(f'{k}={v}' for k, v in st.items())} -->\n{rest}"
 
