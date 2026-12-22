@@ -8884,11 +8884,11 @@ document.addEventListener("pointerdown", e => {
   fsConfPopClose(false);
 });
 let rt; addEventListener("resize", () => {
-  clearTimeout(rt); rt = setTimeout(() => {
+  clearTimeout(rt); rt = setTimeout(() => afterPress(() => {  // a press right after a resize keeps its click too
     if (document.querySelector("main.fsmode")) { fsGripAria(); if (ui.fsConfPop) fsConfPopPosition(document.getElementById("fs-conf-pop")) }  // Full send reflows in CSS. Replacing a pressed button loses its click.
     else renderMain();
     footer();
-  }, 60);
+  }), 60);
 });
 setInterval(() => { if (!document.hidden && !document.body.classList.contains("paused")) footer() }, 5000);
 armConn(); render(); renderDock(); renderPark();  // armed first: the Waiting clock starts at 0:00, not at the epoch

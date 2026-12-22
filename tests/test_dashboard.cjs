@@ -2625,6 +2625,16 @@ test("a snapshot landing between a press and its release keeps the click; a long
   assert.equal(await page.evaluate(q => document.querySelector(q).textContent.includes("fifth news"), row), true, "a long press still holds the board");
   await page.mouse.up();
 });
+test("a window resize's redraw landing between a press and its release keeps the click", async page => {
+  await page.setViewportSize({width: 1300, height: 900});
+  await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "overview") }, SNAP);
+  const b = await page.locator("#main .cell[data-name='plan-a']").boundingBox();
+  await page.mouse.move(b.x + b.width / 2, b.y + b.height / 2); await page.mouse.down();
+  await page.setViewportSize({width: 1300, height: 880});
+  await page.waitForFunction(() => press.owed.length > 0, null, {timeout: 900, polling: 20});  // its redraw is due, and held
+  await page.mouse.up();
+  await page.waitForFunction(() => ui.page?.name === "plan-a" && !press.owed.length, null, {timeout: 3000});  // the click opened its page
+});
 test("refresh: a snapshot that came before the click doesn't end the refresh it asked for", async page => {
   const s = JSON.parse(JSON.stringify(SNAP)); s.scanned = s.ts - 600;
   await page.evaluate(s => { ui.rescan = 0; ui.rescanFail = 0; mc.update(s); __posts.length = 0 }, s);
