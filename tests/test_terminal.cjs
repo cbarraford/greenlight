@@ -1667,8 +1667,15 @@ test("Save to repo, on disk: only the palette you changed is written, in Dark an
     reset(); r = await open("dark"); await r.evaluate(() => term.looked('{"dark": {"strip": "#112233", "o": "#C0FFEE", "accent": "#008080"}, "light": {"strip": "#FEFEFE"}}')); await save(r);
     assert.deepEqual(disk(), {...LOOK, dark: {...LOOK.dark, accent: "#008080"}});
     // the echo is of what you wore when you asked, though you've gone to Default since
-    reset(); await r.click("#dlg button:has-text('Local Lights')").catch(() => {}); await r.fill("#dlg #look-ask", "teal"); await r.click("#dlg button:has-text('Restyle')"); await r.click("#dlg button:has-text('Default')");
-    await r.evaluate(() => term.looked('{"dark": {"o": "#c0ffee", "accent": "#118888"}}')); await save(r); assert.deepEqual(disk(), {...LOOK, dark: {...LOOK.dark, accent: "#118888"}});
+    await r.close(); reset(); r = await open("dark"); assert.equal((await r.evaluate(() => worn())).o, "#c0ffee"); await r.fill("#dlg #look-ask", "teal"); await r.click("#dlg button:has-text('Restyle')"); await r.click("#dlg button:has-text('Default')");
+    await r.evaluate(() => term.looked('{"dark": {"o": "#c0ffee", "accent": "#118888"}}'));
+    assert.deepEqual(await r.evaluate(() => worn()), {o: "#c0ffee", accent: "#118888"}, "worn as answered, all the same"); await save(r); assert.deepEqual(disk(), {...LOOK, dark: {...LOOK.dark, accent: "#118888"}});
+    // however your private color is written; and a design picked after you changed looks is worn as previewed
+    await r.close(); override({dark: {o: "rgb(192, 255, 238)", r: "#c36"}}); reset(); r = await open("dark"); await r.fill("#dlg #look-ask", "/design teal"); await r.click("#dlg button:has-text('Restyle')");
+    await r.click("#dlg .dz button:has-text('Plum')"); await r.evaluate(() => term.looked('[{"name": "Teal", "dark": {"strip": "#112233", "o": "#c0ffee", "r": "#cc3366", "accent": "#118888"}}]'));
+    const seen = await r.evaluate(() => ({...preview})); await r.click("#dlg button.pri"); assert.deepEqual(await r.evaluate(() => worn()), seen, "Use this wears the preview"); assert.equal(seen.strip, "#112233");
+    await r.click("#shead [aria-label='Customize look']"); await save(r); const {strip: _, ...plum} = await r.evaluate(() => PRESETS.find(o => o.name === "Plum").colors);
+    assert.deepEqual(disk(), {...LOOK, dark: {...LOOK.dark, ...plum, accent: "#118888"}}, "neither private color, nor Plum's strip"); await r.close(); override({dark: {o: "#c0ffee"}}); reset(); r = await open("dark");
     // a save that fails keeps your colors, to try again
     await r.fill(TEXT, "#cccccc"); await r.click(saveBtn); assert.ok(await r.isDisabled(saveBtn), "one save at a time");
     await r.evaluate(p => term.tree({op: "cfg", path: p, error: "read-only"}), repo); assert.match(await r.textContent("#dlg"), /read-only/); await r.keyboard.press("Escape");

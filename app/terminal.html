@@ -4916,8 +4916,17 @@ function editLook(edit){
   setLook("own", {...(own ? skin : {}), ...edit.dark}, {...(own ? skinLight : {}), ...edit.light}, own ? lookBase : lights === "local" ? "local" : "default");
 }
 const bothWorn = () => ({dark: worn("dark"), light: worn("light")}), sameLook = (a, b) => Object.keys({...a, ...b}).every(k => a[k] === b[k]);
-// a model's answer, without the colors it only repeats from what you wore when you asked: those aren't yours to save (one may be your private override's)
-const newIn = (look, wore) => Object.fromEntries(["dark", "light"].map(m => [m, Object.fromEntries(Object.entries(look[m]).filter(([k, v]) => v.toLowerCase() !== wore[m][k]?.toLowerCase()))]));
+const pixel = c => { const x = Object.assign(el("canvas"), {width: 1, height: 1}).getContext("2d"); x.fillStyle = c; x.fillRect(0, 0, 1, 1); return x.getImageData(0, 0, 1, 1).data };
+const sameColor = (a, b) => { if (!a || !b) return a === b; const q = pixel(b); return pixel(a).every((n, i) => Math.abs(n - q[i]) <= 2) };  // the same on screen, however each is written
+// wear a model's answer. The colors it only repeats from what you wore when you asked aren't yours to save (one may be your private override's):
+// they're worn all the same, beneath your edits, if you've changed looks since
+function wearAnswer(look, wore){
+  const pick = (m, echo) => Object.fromEntries(Object.entries(look[m]).filter(([k, v]) => sameColor(v, wore[m][k]) === echo));
+  const mine = {dark: pick("dark", false), light: pick("light", false)}, echo = {dark: pick("dark", true), light: pick("light", true)}, now = bothWorn();
+  if (["dark", "light"].every(m => Object.entries(echo[m]).every(([k, v]) => sameColor(v, now[m][k])))) return editLook(mine);
+  const keep = (c, m) => ({...Object.fromEntries(Object.entries(lights === "own" ? c : {}).filter(([k]) => !(k in echo[m]))), ...mine[m]});
+  setLook("own", keep(skin, "dark"), keep(skinLight, "light"), {dark: {...now.dark, ...echo.dark}, light: {...now.light, ...echo.light}});
+}
 function undoLook(){ if (!skinHist.length) return;
   ({lights, skin, skinLight, lookBase} = skinHist[skinHist.length - 1]); skinHist = skinHist.slice(0, -1); paint(); save() }
 // Colors for this window: wear the app's or the repo's; a premade look; your words; or every color by hand. Each choice is worn at once and
@@ -5029,7 +5038,7 @@ function pickDesign(opts, wore, title = "Pick a design"){
     ["accent", "o", "r", "g", "b", "p", "y", "t"].forEach(k => { const d = el("i"); d.style.background = c[k] || "transparent"; dots.append(d) });
     b.onclick = () => pick(i); body.append(b);
   });
-  dlgForm(title, body, "Use this", () => { editLook(newIn(opts[sel].look, wore)); toast("Restyled this window", true); return true }, () => { preview = null; paint() });
+  dlgForm(title, body, "Use this", () => { wearAnswer(opts[sel].look, wore); toast("Restyled this window", true); return true }, () => { preview = null; paint() });
   pick(0);
 }
 $("jump").onclick = () => openPalette("jump");
@@ -5853,7 +5862,7 @@ function looked(out){  // the model's answer to a restyle: a JSON object of colo
   }
   const v = pairOf(o, m);
   if (!anyKey(v[m])) return toast("Couldn't restyle. No usable colors came back. Try again.");
-  editLook(newIn(v, wore)); toast("Restyled this window", true);
+  wearAnswer(v, wore); toast("Restyled this window", true);
 }
 // —— the Basement's own workspace tools: New workspace, Diff, ports, alerts, file drop, saved commands ——
 const mainOf = ws => { const p = wsInfo(ws)?.project; return p ? trees.find(w => w.main && w.project === p) : null };
