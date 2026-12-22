@@ -2,6 +2,7 @@
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -421,19 +422,37 @@ def test_a_pane_still_starting_is_in_the_folder_it_was_started_in(home, monkeypa
             time.sleep(0.05)
         return got
 
-    try:
-        ab.tmux("new-session", "-d", "-s", "moved", "-c", str(w), "cd / && exec sleep 300")
-        assert cwd_of("moved", "/") == "/", "a running pane: where it is now"
-        ab.tmux("set-option", "-g", "remain-on-exit", "on")
-        ab.tmux("new-session", "-d", "-s", "none", "-c", str(w), "exit 0")  # a dead pane has no current folder either
+    def shows(session, fmt, want):
         end = time.time() + 10
-        while ab.tmux("display-message", "-p", "-t", "none", "#{pane_current_path}").strip() and time.time() < end:
+        while (got := ab.tmux("display-message", "-p", "-t", session, fmt).strip()) != want and time.time() < end:
             time.sleep(0.05)
-        assert cwd_of("none", str(w)) == str(w), "no folder yet"
+        assert got == want, f"{session}: {fmt}"
+
+    def start(session, command):
+        ab.tmux("new-session", "-d", "-s", session, "-c", str(w), command)
+
+    try:
+        start("moved", "cd / && exec sleep 300")
+        assert cwd_of("moved", "/") == "/", "a running pane: where it is now"
+        start("client", f"cd / && TMUX= exec tmux -L {ab.TMUX_SOCKET} attach -t moved")
+        shows("client", "#{pane_current_command} #{alternate_on}", "tmux 1")
+        assert cwd_of("client", "/") == "/", "a tmux client of its own: where it is now"
+        start("waits", "cd / && echo && exec tmux wait-for never")
+        shows("waits", "#{pane_current_command} #{cursor_y}", "tmux 1")
+        assert cwd_of("waits", "/") == "/", "a tmux command of its own: where it is now"
+        ab.tmux("set-option", "-g", "remain-on-exit", "on")
+        start("dead", "exit 0")
+        shows("dead", "#{pane_dead} #{pane_current_path}", "1")
+        assert cwd_of("dead", "") == "", "a dead pane is nowhere"
         if sys.platform == "linux" and shutil.which("bash"):  # macOS reads the name from the executable, not argv[0]
-            ab.tmux("new-session", "-d", "-s", "forked", "-c", str(w), "cd / && exec bash -c 'exec -a tmux sleep 300'")
-            _wait_cmd("forked", "tmux")
+            start("forked", "cd / && exec bash -c 'exec -a tmux sleep 300'")
+            shows("forked", "#{pane_current_command} #{pane_current_path}", "tmux /")
             assert cwd_of("forked", str(w)) == str(w), "not exec'd yet: the server's folder"
+        if sys.platform == "linux" and os.geteuid():  # PR_SET_DUMPABLE 0 hides a live process's folder, except from root
+            hide = "import ctypes, time; ctypes.CDLL(None).prctl(4, 0, 0, 0, 0); time.sleep(300)"
+            start("none", f"exec {shlex.quote(sys.executable)} -c {shlex.quote(hide)}")
+            shows("none", "#{pane_dead} #{pane_current_path}", "0")
+            assert cwd_of("none", str(w)) == str(w), "no folder yet"
     finally:
         subprocess.run(["tmux", "-L", ab.TMUX_SOCKET, "kill-server"], capture_output=True)
 
