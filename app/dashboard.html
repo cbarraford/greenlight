@@ -4976,9 +4976,9 @@ function renderPage(main){
     ml.pipeline = live?.pipeline;
     ml.pipeline_url = live?.pipeline_url;
     ml.jobs = live?.jobs;
-  } else if (!ui.page.ciSeen?.includes(ciSeen(p)) && ml.pipeline !== p.mr?.pipeline) ml.pipeline = ml.pipeline_url = ml.jobs = undefined;
+  } else if (!r?.ciSeen?.includes(ciSeen(p)) && ml.pipeline !== p.mr?.pipeline) ml.pipeline = ml.pipeline_url = ml.jobs = undefined;
   // The forge is read after the snapshot a reply was asked from, and after the backend's own (facts.puck): on either, the reply is the newer.
-  // Past both, or for a remembered reply, a CI status that isn't the snapshot's is old, and the whole page goes by the snapshot.
+  // Past both, a CI status that isn't the snapshot's is old, and the whole page goes by the snapshot. A remembered reply is held to the same.
   const face = ml.pipeline && p.mr ? {...p, mr: {...p.mr, pipeline: ml.pipeline}} : p;
   const st = p.asked ? p.was : p.state, wait = asking(p), box = wait || chatOn(p), mr = p.mr || {};  // box: a chat shows while the agent replies
   const t = mrTitle(p), m = t.match(/^(\w+(?:\([^)]*\))?!?):\s+(.+)$/);
@@ -7305,6 +7305,10 @@ function ciHead(p){
   return p?.mr && JSON.stringify([p._runHost, p.path, p.project, p.mr.iid, p.mr.sha || skey(p), p.mr.target_branch]);
 }
 const ciSeen = p => p?.mr ? JSON.stringify([ciHead(p), p.mr.pipeline, p.mr.pipeline_url]) : null;  // the head and pipeline a snapshot has (a rerun on one head has its own link), to tell whether the page's facts came after it
+function ciMoved(resp, p){  // the snapshot is at p now: a reply isn't newer than the ones before it, even if CI goes back to that state later (its page may be closed)
+  const seen = resp?.ciSeen, i = seen ? seen.lastIndexOf(ciSeen(p)) : 0;
+  if (seen) seen.splice(0, i < 0 ? seen.length : i);
+}
 function ciTarget(p){
   return p?.mr?.pipeline === "failed" ? JSON.stringify([ciHead(p), p.mr.pipeline_url]) : null;
 }
@@ -8519,6 +8523,7 @@ function receiveBoard(snap, sameRows = false, fromHeartbeat = false){
     || Object.keys(ui.acting).join(",") !== prevAct || Object.keys(ui.parking).join(",") !== prevPark || Object.keys(ui.fsing).join(",") !== prevFs
     || ui.picked.size !== prevPick || ui.rescan !== prevRescan || ui.rescanErr !== prevRescanErr;
   ui.lastSnapSig = nextSig;
+  for (const p of ui.snap.pucks) ciMoved(PAGE_MEMO.get(reviewKey(p)), p);
   if (ui.page) {
     const pp = pagePuck(), raw = pagePuck(true), sg = sigOf(raw), fk = factsOf(raw);
     // it moved: refresh facts + layout (only the facts moved, the MR, state, owner or agent's turn: the quick ask is a hit,
@@ -8863,7 +8868,11 @@ window.mc = {
       render(); return;
     }
     ui.page.resp = resp;
-    if (!resp.error && resp.facts?.mr_live) ui.page.ciSeen = [ui.page.ciAsked, ciSeen(resp.facts.puck && {...resp.facts.puck, _runHost: resp.facts.puck._runHost ?? pagePuck()?._runHost})];
+    if (!resp.error && resp.facts?.mr_live) {
+      const p = pagePuck(), own = resp.facts.puck;
+      resp.ciSeen = [ui.page.ciAsked, ciSeen(own && {...own, _runHost: own._runHost ?? p?._runHost})];  // oldest first
+      ciMoved(resp, p);
+    }
     rememberCI(pagePuck() || puckOf(resp.name), ui.page.ciTarget, resp.facts);
     if (!resp.error && resp.facts) pageMemo(resp);
     if (resp.stale && !resp.error) { requestPage(false, false); return }  // the facts are in; now the designer, behind the cached layout
