@@ -274,6 +274,15 @@ def test_hook_override_rejects_ambiguous_stems_and_empty_disables_repo_hook(repo
     assert {k["key"]: k for k in out["keys"]}["setup"]["source"] == "you"
     ran, err = trust.repo_hook("setup", str(tmp_path), str(c1))
     assert ran and err is None and (tmp_path / "exact-ran").exists()
+    # Regular (non-hook) overrides on ambiguous a/b__c must route to by-host/ and never collide with b/c in either direction
+    bc = git_repo("bc")
+    git(bc, "remote", "add", "origin", "https://github.com/b/c.git")
+    _settings("repo-config-set", "b__c", json.dumps({"key": "lifecycle.auto_merge", "value": True}), c1)
+    assert not (repo_config.override_dir() / "b__c.json").exists()
+    assert {k["key"]: k for k in _settings("repo-config-get", "c", "", bc)["keys"]}["lifecycle.auto_merge"]["source"] == "built-in"
+    _settings("repo-config-set", "c", json.dumps({"key": "name", "value": "BC Name"}), bc)
+    assert (repo_config.override_dir() / "b__c.json").is_file()
+    assert {k["key"]: k for k in _settings("repo-config-get", "b__c", "", c1)["keys"]}["name"]["source"] == "unset"
     out_l = _settings("repo-config-set", "b", json.dumps({"key": "setup", "value": "touch left-ran"}), c_left)
     assert {k["key"]: k for k in out_l["keys"]}["setup"]["source"] == "you"
     assert trust.repo_hook("setup", str(tmp_path), str(c_right)) == (False, None)
@@ -598,17 +607,34 @@ def test_dash_settings_autorun_get_and_purge_repo_config(repo, git_repo, monkeyp
     dash_admin._remove_repo("widgets", json.dumps({"checkout": str(other)}))
     assert other_hf.exists()
 
-    # 2. Two registered clones sharing the same remote: removing clone2 keeps the shared by-host override for repo
+    # 2. Two registered clones sharing the same remote: removing clone2 via "widgets" preserves BOTH flat and by-host overrides
     clone2 = git_repo("widgets-2")
     git(clone2, "remote", "add", "origin", "git" + "@gitlab.com:acme/widgets.git")
     write(greenlight.STATE, "repos.json", [str(repo), str(clone2)])
+    flat_ov = own({"lifecycle": {"auto_merge": True}})
     shared_hf = write(repo_config.override_dir(), "by-host/gitlab.com__acme__widgets.json", {"setup": ""})
-    dash_admin._remove_repo("widgets-2", json.dumps({"checkout": str(clone2)}))
-    assert shared_hf.exists() and str(repo) in ade_basement.saved()
+    dash_admin._remove_repo("widgets", json.dumps({"path": "acme/widgets", "checkout": str(clone2)}))
+    assert str(clone2) not in ade_basement.saved() and str(repo) in ade_basement.saved()
+    assert flat_ov.exists() and shared_hf.exists()
+    greenlight.seed_row_main({"project": "acme/widgets", "path": str(repo)})
+    assert greenlight.lifecycle_opts("acme/widgets").get("auto_merge") == "true"
+    # Removing the final registered clone deletes both flat and by-host overrides
+    res_last = dash_admin._remove_repo("widgets", json.dumps({"path": "acme/widgets", "checkout": str(repo)}))
+    assert "config" in res_last["removed_config"] and not flat_ov.exists() and not shared_hf.exists()
 
-    # 3. Removing an unregistered repo known only via _repo_main_paths() purges its by-host override
+    # 3. Removing an unregistered repo known only via _repo_main_paths() purges its flat and by-host overrides
     write(greenlight.STATE, "repos.json", [])
     f = own({"name": "W"})
+    hf_unreg = write(repo_config.override_dir(), "by-host/gitlab.com__acme__widgets.json", {"setup": "echo hi"})
     monkeypatch.setattr(dash_admin, "_repo_main_paths", lambda _t=None: {"acme/widgets": str(repo), "widgets": str(repo)})
     res = dash_admin._remove_repo("widgets", json.dumps({"path": "acme/widgets"}))
-    assert "config" in res["removed_config"] and not f.exists() and not shared_hf.exists()
+    assert "config" in res["removed_config"] and not f.exists() and not hf_unreg.exists()
+
+    # 4. Deleted/missing checkout fallback (main=None): purges exact host__acme__widgets.json, never subgroup decoy
+    monkeypatch.setattr(dash_admin, "_repo_main_paths", lambda _t=None: {})
+    sub_decoy = write(repo_config.override_dir(), "by-host/gitlab.com__team__acme__widgets.json", {"setup": "keep-sub"})
+    dash_admin._remove_repo("widgets", json.dumps({"path": "acme/widgets"}))
+    assert sub_decoy.exists()  # sole unregistered subgroup file must NOT be matched or deleted
+    exact_orphan = write(repo_config.override_dir(), "by-host/gitlab.com__acme__widgets.json", {"setup": "drop-me"})
+    res_orphan = dash_admin._remove_repo("widgets", json.dumps({"path": "acme/widgets"}))
+    assert "config" in res_orphan["removed_config"] and not exact_orphan.exists() and sub_decoy.exists()

@@ -143,13 +143,14 @@ def _choose_override_stem(key: str, reset: bool, proj: str, main: str | None, fa
         hf = repo_config.override_path(host_ref)
         if hf.is_file():
             hobj, _ = repo_config.read_file(hf)
-            if isinstance(hobj, dict) and repo_config._path_get(hobj, key)[0]:
+            if isinstance(hobj, dict) and repo_config.has_key(hobj, key):
                 return host_ref, ()
+    if q := repo_config.unambiguous_qualified_stem(proj):
+        return q, ()
+    if host_ref:
+        return host_ref, ()
     unqual = repo_config.stems(proj)
-    # Use unambiguous org__repo when available; for ambiguous paths like a/b__c or a_/b, prefer host_ref over bare basename.
-    if unqual and ("__" in unqual[0] or not host_ref):
-        return unqual[0], ()
-    return host_ref or (unqual[0] if unqual else fallback), ()
+    return (unqual[0] if unqual else fallback), ()
 
 
 def _handle_repo_config(op: str, arg: str, stdin: str, *, lifecycle_key_fn, find_repo_path_fn) -> dict[str, Any]:

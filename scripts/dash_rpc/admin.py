@@ -243,27 +243,31 @@ def _remote_matches_remove(rpath: str, arg: str, forge_path: str | None) -> bool
 def _purge_repo_overrides(arg: str, stems: set[str], forge_path: str | None, forge_stem: str | None,
                           main: str | None) -> list[str]:
     """Delete per-repo override JSON files in $GREENLIGHT_HOME/repos/ (and by-host/) for the removed repo,
-    verifying checkout identity and keeping any host-qualified file still shared by another registered clone."""
+    verifying checkout identity and preserving any flat or host-qualified file still used by another registered clone."""
     import ade_basement  # noqa: PLC0415
     from _gl import repo_config  # noqa: PLC0415
 
     main_real = os.path.realpath(main) if main else ""
-    remaining_hs = {
-        hs for p in ade_basement.saved()
-        if (not main_real or os.path.realpath(p) != main_real)
-        and (hs := repo_config.host_stem(*repo_config.remote_of(p)))
-    }
-    ov_stems = set(stems)
+    remaining_stems: set[str] = set()
+    for p in ade_basement.saved():
+        if main_real and os.path.realpath(p) == main_real:
+            continue
+        remaining_stems.update(repo_config.stems(repo_config.canonical_project(p), main=p))
+    ov_stems = set(stems) - remaining_stems
     if main:
         host, rpath = repo_config.remote_of(main)
         if _remote_matches_remove(rpath, arg, forge_path) and (hs := repo_config.host_stem(host, rpath)):
-            if hs not in remaining_hs:
+            if hs not in remaining_stems:
                 ov_stems.add(hs)
-    elif forge_stem:
+    elif forge_path and (expected := repo_config.unambiguous_qualified_stem(forge_path)):
         by_host = repo_config.override_dir() / repo_config.HOST_DIR
         if by_host.is_dir():
-            hits = [f for f in by_host.glob(f"*__{forge_stem}.json")
-                    if f"{repo_config.HOST_DIR}/{f.stem}" not in remaining_hs]
+            hits = [
+                f for f in by_host.glob(f"*__{expected}.json")
+                if (part := f.stem.partition("__"))[1] == "__"
+                and part[0] and not part[0].endswith("_") and part[2] == expected
+                and f"{repo_config.HOST_DIR}/{f.stem}" not in remaining_stems
+            ]
             if len(hits) == 1:
                 ov_stems.add(f"{repo_config.HOST_DIR}/{hits[0].stem}")
     removed = False

@@ -478,19 +478,28 @@ def _is_ambiguous_stem(host: str, rpath: str, parts: list[str]) -> bool:
 
 def _valid_stem(stem: str) -> bool:
     """True for a safe flat stem (<STEM_RE>) or host-scoped stem (by-host/<STEM_RE>)."""
-    if stem.startswith(f"{HOST_DIR}/"):
-        inner = stem[len(HOST_DIR) + 1:]
-        return bool(STEM_RE.fullmatch(inner)) and not inner.startswith(".")
-    return bool(STEM_RE.fullmatch(stem)) and not stem.startswith(".")
+    inner = stem.removeprefix(f"{HOST_DIR}/")
+    return bool(STEM_RE.fullmatch(inner)) and not inner.startswith(".")
 
 
 def override_path(stem: str) -> Path:
     """Path for a validated override stem (flat `<stem>.json` or `by-host/<host_stem>.json`)."""
     if not _valid_stem(stem):
         raise ValueError("bad repo")
-    if stem.startswith(f"{HOST_DIR}/"):
-        return override_dir() / HOST_DIR / f"{stem[len(HOST_DIR) + 1:]}.json"
-    return override_dir() / f"{stem}.json"
+    inner = stem.removeprefix(f"{HOST_DIR}/")
+    if inner != stem:
+        return override_dir() / HOST_DIR / f"{inner}.json"
+    return override_dir() / f"{inner}.json"
+
+
+def unambiguous_qualified_stem(project: str | None) -> str:
+    """Unambiguous flat `<org>__<repo>` stem for multi-segment project, or '' when ambiguous/single-segment."""
+    raw = str(project or "").strip()
+    parts = _parts_of(raw)
+    if len(parts) <= 1 or _is_ambiguous_stem("", raw, parts):
+        return ""
+    cand = "__".join(parts)
+    return cand if _valid_stem(cand) else ""
 
 
 def host_stem(host: str, rpath: str) -> str:
@@ -518,9 +527,9 @@ def stems(project: str | None, main: str | Path | None = None) -> list[str]:
         host, rpath = remote_of(main)
         if hs := host_stem(host, rpath):
             names.append(hs)
-    if len(parts) > 1 and not _is_ambiguous_stem("", raw, parts):
-        names.append("__".join(parts))
-    if parts:
+    if q := unambiguous_qualified_stem(raw):
+        names.append(q)
+    if parts and (len(parts) == 1 or "__" not in parts[-1]):
         names.append(parts[-1])
     return list(dict.fromkeys(n for n in names if _valid_stem(n)))
 
@@ -610,6 +619,11 @@ def _path_get(obj: Any, key: str) -> tuple[bool, Any]:
             return False, None
         obj = obj[part]
     return True, obj
+
+
+def has_key(obj: Any, key: str) -> bool:
+    """True when dotted key is present in obj."""
+    return _path_get(obj, key)[0]
 
 
 def _path_set(obj: dict[str, Any], key: str, val: Any) -> None:
