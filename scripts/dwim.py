@@ -598,9 +598,9 @@ def apply(o):
             if a["verb"] in ("unpark", "release") and (not isinstance(a.get("expected_goal"), str) or before != a["expected_goal"]):
                 return {"ws": a["ws"], "error": "goal changed since planning"}
             after = _goal_after(a["verb"], before)
-            parking.goal_set(w["worktreeId"], before, after, again=a["verb"] == "park")
             if after == before:
-                return {"ws": a["ws"], "unchanged": True}
+                with parking.changing(w["worktreeId"], before, after, again=a["verb"] == "park"):
+                    return {"ws": a["ws"], "unchanged": True}
             edit = {"ws": a["ws"], "id": w["worktreeId"], "before": before, "after": after}
             with journal_lock:
                 record["edits"].append(edit)
@@ -610,7 +610,8 @@ def apply(o):
                     record["edits"].pop()
                     raise
             try:
-                greenlight.orca("worktree", "set", "--worktree", f"id:{w['worktreeId']}", "--comment", after)
+                with parking.changing(w["worktreeId"], before, after):
+                    greenlight.orca("worktree", "set", "--worktree", f"id:{w['worktreeId']}", "--comment", after)
             except Exception:
                 try:
                     now = dash.live_agents().get(w["worktreeId"])
@@ -669,8 +670,8 @@ def undo(uid):
                 kept.append(e["ws"])
                 unresolved.append(e)
                 continue
-            greenlight.orca("worktree", "set", "--worktree", f"id:{e['id']}", "--comment", e["before"])
-            parking.goal_set(e["id"], e["after"], e["before"])
+            with parking.changing(e["id"], e["after"], e["before"]):
+                greenlight.orca("worktree", "set", "--worktree", f"id:{e['id']}", "--comment", e["before"])
             back.append(e["ws"])
             try:
                 _note(e["ws"], f"undid: “{rec.get('text', '')}”")

@@ -65,11 +65,8 @@ def park(
             asks._still_current(expected)
             if (w.get("comment") or "").strip() != (expected.get("goal") or "").strip():
                 raise asks.StaleAnswer("its live goal changed since you were asked")
-        if on:  # first: a snapshot between the two would show it back on the floor
-            parking.goal_set(w["worktreeId"], w.get("comment"), goal, again=True)
-        greenlight.orca("worktree", "set", "--worktree", f"id:{w['worktreeId']}", "--comment", goal)
-        if not on:
-            parking.goal_set(w["worktreeId"], w.get("comment"), goal)
+        with parking.changing(w["worktreeId"], w.get("comment"), goal, again=on):
+            greenlight.orca("worktree", "set", "--worktree", f"id:{w['worktreeId']}", "--comment", goal)
     if on and w.get("path"):
         if cur := fullsend.member(w["path"], wid=w.get("worktreeId")):
             fullsend.remove_if_same(w["path"], cur)

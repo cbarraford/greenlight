@@ -4271,7 +4271,7 @@ def tick(workspace=None, generation=None):
     except Exception as e:  # noqa: BLE001 - a failed refusal leaves the prompt the user's, never stops the tick
         out["phases"]["safety"] = {"ok": False, "error": str(e)[:200]}
     try:  # before `me`: one that needs you comes back with its real step, which its next scan asks about
-        out["phases"]["unpark"] = {"ok": True, "done": parking.run(rows, cards, peers)}
+        out["phases"]["unpark"] = {"ok": True, "done": parking.run(rows, cards, peers, scan_started * 10**9)}
     except Exception as e:  # noqa: BLE001 - a goal that can't be read or written never stops the tick
         out["phases"]["unpark"] = {"ok": False, "error": str(e)[:200]}
     try:

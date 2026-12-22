@@ -537,6 +537,9 @@ def settle(r, text, via, now=False, *, at=None, enqueue=True):
     _pick(r, text)
     if not enqueue:
         return
+    with contextlib.suppress(Exception):  # before its micro-tick: one parked that this question brought back stays back
+        import parking  # noqa: PLC0415
+        parking.question_answered(r, rows())
     with contextlib.suppress(Exception):  # an answer moves its workspace within a minute, not at the next scheduled tick
         import microtick  # noqa: PLC0415 - stdlib + diag only, like this module
         if not microtick.orchestrator_enabled():

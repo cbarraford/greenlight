@@ -660,16 +660,16 @@ class DisplayFrame:
         return blocking.cached()
 
     @cached_property
-    def questions(self) -> dict[str, str]:
+    def questions(self) -> dict[str, dict[str, bool]]:
         import parking  # noqa: PLC0415
 
         return parking.open_questions()
 
     @cached_property
-    def park_holds(self) -> dict[str, str]:
+    def parks(self) -> dict[str, dict[str, Any]]:
         import parking  # noqa: PLC0415
 
-        return parking.holds()
+        return parking.records()
 
     @cached_property
     def cleanup_skipped(self) -> dict[str, Any]:
@@ -841,14 +841,14 @@ def _full_send_status(row: dict[str, Any], card: dict[str, Any], agent: dict[str
 
 
 def _parked(r: dict[str, Any], w: dict[str, Any], frame: DisplayFrame, card: dict[str, Any]) -> tuple[bool, bool]:
-    """(parked by hand, parked by greenlight). One that needs you is on the floor, unless you parked it with that need (parking.py)."""
+    """(parked by hand, parked by greenlight). One that needs you is on the floor, unless that's what you parked it with (parking.py)."""
     import parking  # noqa: PLC0415
 
     if parked_by_hand(w, r):
-        return r["id"] in frame.park_holds or not parking.need(r, frame.blocks, card, frame.questions), False
+        return not parking.new_need(parking.needs(r, frame.blocks, card, frame.questions), frame.parks.get(r["id"])), False
     if (r.get("local") or {}).get("state") == "archived":
         return False, True
-    return False, auto_parked(r, card) and not parking.need(r, frame.blocks, card, frame.questions)
+    return False, auto_parked(r, card) and not any(parking.needs(r, frame.blocks, card, frame.questions))
 
 
 def _dashboard_puck(

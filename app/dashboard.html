@@ -2307,8 +2307,8 @@ const viewPaths = () => ui.paths && [...new Set([...ui.paths, ...arr(ui.snap?.pu
   ...arr(ui.snap?.trees).filter(w => inRepos({repo: w.project})).map(w => w.path)])];
 const inView = p => !ui.paths || (ui.pathSet && ui.pathSet.has(p.path)) || (p.path && pathInDirs(normWsPath(p.path), ui.dirs)) || inRepos(p) || (ui.repoSet && ui.treeRepoByPath && ui.repoSet.has(ui.treeRepoByPath.get(p.path)));
 function shown(){  // the workspaces in the picked project (all of them when none is picked), minus "(parked)" ones unless shown
-  const fs = fsKeys();
-  return ui.snap.pucks.filter(p => inView(p) && (ui.showParked || !isParked(p)) && !(p.name in ui.acting) && !fs.has(fsTwin(p)));  // acting: a card action is on it; full send: Chief has it, in its own view
+  const fs = fsKeys(), view = wsKeys(inView);
+  return ui.snap.pucks.filter(p => view.has(fsTwin(p)) && (ui.showParked || !isParked(p)) && !(p.name in ui.acting) && !fs.has(fsTwin(p)));  // acting: a card action is on it; full send: Chief has it, in its own view
 }
 const MINE = ["needs", "raised", "crashed"];  // the board's "needs attention": the title's count, the list's rows
 const fsNeeds = p => asking(p) || MINE.includes(p.state);  // a full-send workspace that waits on you: its agent asks, or Chief does (a ping lifts it to needs)
@@ -2321,14 +2321,15 @@ function fsHold(p){  // the full send this puck is held at until a snapshot agre
   return !t.at || !p._runHost ? ui.fsing[p.name] : Object.hasOwn(t.at, p._runHost) ? t.at[p._runHost] : undefined;  // own keys only: a host may be called "constructor"
 }
 function isFS(p){ const v = fsHold(p); return v === undefined ? !!p.full_send : v }  // fsing: handed over (or back) here, not yet in a snapshot
-const fsKeys = () => new Set(arr(ui.snap?.pucks).filter(p => inView(p) && isFS(p)).map(fsTwin));  // the workspaces in full send: with one copy in it, the whole workspace is, on no other view
+const wsKeys = keep => new Set(arr(ui.snap?.pucks).filter(keep).map(fsTwin));  // the workspaces with such a copy. A workspace is in view, or in full send, as a whole: its copies' paths differ, and a filter on one's must not show it in two places
+const fsKeys = () => wsKeys(isFS);
 /* how well a copy stands for its workspace's row: a live one that needs you (in full send or not: the row is the only place that shows
    it), then one in full send, then one working (not parked); a tie keeps the first (a merged snapshot orders greenlight's host first) */
 const fsStand = p => (fsNeeds(p) && (isFS(p) || !isParked(p)) ? 4 : 0) + (isFS(p) ? 2 : 0) + (isParked(p) ? 0 : 1);
 function fsPucks(){  // Chief's workspaces, each once: a workspace on both hosts is one row, its best copy (fsStand)
-  const rows = new Map(), fs = fsKeys();
+  const rows = new Map(), fs = fsKeys(), view = wsKeys(inView);
   for (const p of ui.snap ? ui.snap.pucks : []) {
-    if (!inView(p) || !fs.has(fsTwin(p)) || p.name in ui.acting) continue;
+    if (!view.has(fsTwin(p)) || !fs.has(fsTwin(p)) || p.name in ui.acting) continue;
     const k = fsTwin(p), q = rows.get(k);
     if (!q || fsStand(p) > fsStand(q)) rows.set(k, p);  // a Map keeps the first twin's place
   }
@@ -2344,9 +2345,9 @@ function isParked(p){ const k = parkKey(p); return k in ui.parking ? ui.parking[
 /* the parked workspaces, each once. Its copies on every host are judged together: with one on the floor (or Chief's), the workspace
    isn't parked, whatever its other copies' goals say. A copy parked by hand stands for it over one greenlight parked: it can be dragged out */
 function parkedRows(){
-  const rows = new Map(), out = new Set();
+  const rows = new Map(), out = new Set(), view = wsKeys(inView);
   for (const p of arr(ui.snap?.pucks)) {
-    if (!inView(p)) continue;
+    if (!view.has(fsTwin(p))) continue;
     const k = fsTwin(p), q = rows.get(k);
     if (isFS(p) || !isParked(p)) out.add(k);
     else if (!q || q.auto_parked && !p.auto_parked) rows.set(k, p);
@@ -5293,17 +5294,17 @@ function chatLive(st){ return !!(st && st.chat && (st.chat.thread.length || st.c
 function chatOn(p){ return chatLive(ui.ask[p.name]) && ["working", "done"].includes(p.agent.state) }  // a chat goes on past "waiting": the agent replies, or ends its turn with its reply
 function asking(p){ return !!(p && p.agent && (p.agent.state === "waiting" || (p.agent.state === "done" && chatOn(p)))) }  // waits on you: a question, or a chat's reply
 function agentAsk(p){ const k = p.agent.asking; return String((k && k.text) || p.agent.last || "").trim() }  // what it asks: the prompt read off its screen (or its transcript), else its last words
-const askKey = a => JSON.stringify([a.state, a.since, a.last, a.asking?.kind, a.asking?.text, a.asking?.cmd, a.menu_h]);
-const trustSheet = p => { const st = ui.ask[p.name]; return trustAsking(p) || !!(st && st.key === askKey(p.agent) && st.resp && st.resp.kind === "trust") };  // known from the puck, or from the ask reply to this same wait
+const askKey = ({agent: a, _runHost}) => JSON.stringify([a.state, a.since, a.last, a.asking?.kind, a.asking?.text, a.asking?.cmd, a.menu_h, _runHost]);
+const trustSheet = p => { const st = ui.ask[p.name]; return trustAsking(p) || !!(st && st.key === askKey(p) && st.resp && st.resp.kind === "trust") };  // known from the puck, or from the ask reply to this same wait
 function trustAsking(p){ return !!(p && p.agent && p.agent.state === "waiting" && p.agent.asking && p.agent.asking.kind === "trust") }
 function askState(p){
-  const a = p.agent, st = ui.ask[p.name], key = askKey(a);
+  const a = p.agent, st = ui.ask[p.name], key = askKey(p);
   if (st && st.chat && !["waiting", "working", "done"].includes(a.state)) st.chat = null;  // it crashed or went away: the chat is over
   if (trustAsking(p)) return {key, loading: false, resp: {kind: "trust", question: String((a.asking && a.asking.text) || a.last || ""), options: []}};
   const reply = a.state === "done" && chatOn(p) && (st.sent ? st.typed == null || since(a.since) > since(st.typed) : !!st.failed);  // its reply ends its turn: a "done" newer than your message (or its turn after one failed over a picker); never a turn you didn't start
   if ((a.state === "waiting" || reply) && (!st || (st.key !== key && !st.loading && !st.sending) || (st.errAt && !st.loading && !st.sending && Date.now() - st.errAt > ASK_RETRY))) {  // a failed ask tries again: the terminal may just have been busy  // an ask in flight finishes first: its reply, if stale, refetches  // never mid-send: the reply keeps its place in the chat
     const chat = !chatLive(st) ? null : reply ? {...st.chat, at: Date.now()} : st.chat;  // a reply in time carries the chat on, with its own CHAT_KEEP to read and answer it
-    ui.ask[p.name] = {key, loading: true, resp: null, draft: st ? st.draft : "", chat};
+    ui.ask[p.name] = {key, host: p._runHost, loading: true, resp: null, draft: st && st.host === p._runHost ? st.draft : "", chat};  // another copy asks: what you typed was for the first
     post({cmd: "ask", name: p.name, ...onHost(p)});  // a reply too: the stream cuts the agent's message to 400 characters
   }
   return ui.ask[p.name] || {};
@@ -5323,7 +5324,7 @@ function sendAnswer(name, text, said, batch, shown, pick){  // said: in a chat, 
   if (said && st.chat) st.chat.tried = true;  // even if it fails, the picker may be gone: the chat stays to try again
   const p = ui.answering === name && !ui.page && puckOf(name);  // the answer sheet (from a hex's card, a row or an agent card): its hex or row leaves with it
   if (p && !said) act(p, "The answer didn't send");  // a chat keeps the sheet and its hex: the reply comes back here
-  post({cmd: "answer", name, ...onHost(actionPuck(name)), text: batch ? JSON.stringify({answers: batch}) : text, ...(said && {chat: true}), ...(batch && {batch: true}), ...(pick && {pick: true})});  // pick: the host refuses it once the menu is gone
+  post({cmd: "answer", name, ...onHost({_runHost: st.host}), text: batch ? JSON.stringify({answers: batch}) : text, ...(said && {chat: true}), ...(batch && {batch: true}), ...(pick && {pick: true})});  // pick: the host refuses it once the menu is gone
   if (p && !said) moveOn(name, batch ? nAns(batch.length) : `“${short(shown || text, 60)}”`);
   render();
   return true;
@@ -5578,6 +5579,10 @@ function fsForget(name, always){  // Answer again asks again; a question that ca
   if (w && (always || !w.loading)) { clearTimeout(w.timer); delete ui.fsWrite[name] }
 }
 function fsNeedsBox(p){
+  if (!isFS(p)) return h("div", {class:"abox"},  // the copy outside full send: greenlight writes questions only for the one in it
+    h("div", {class:"shd"}, statusPill("orange", "Needs you"), h("small", {style:"flex-grow:1"}, "No question is open")),
+    h("p", {class:"aq"}, short(sayOf(p) || "It needs you", 400)),
+    h("div", {class:"ast"}, "Open its workspace to act on it, or jump to its terminal."));
   const st = ui.fsWrite[p.name] ||= {}, sig = [p.state, p.step, p.why, p.action].join("\n");
   if (st.wrote !== sig && !st.loading) Object.assign(st, {wrote: sig, loading: true, resp: null, err: null, late: false, seq: ++fsSeq}),
     post({cmd: "ask", name: p.name, write: true, seq: st.seq, ...onHost(p)}), fsWriteBy(p.name, st, FS_WRITING_MS);
@@ -6981,7 +6986,7 @@ function syncToast(){
 }
 function kickSuggest(name){
   const st = name && ui.ask[name];
-  if (st && st.wantSug && !st.suggesting) { st.wantSug = false; st.suggesting = true; post({cmd: "ask", name, suggest: true, ...onHost(actionPuck(name))}) }
+  if (st && st.wantSug && !st.suggesting) { st.wantSug = false; st.suggesting = true; post({cmd: "ask", name, suggest: true, ...onHost({_runHost: st.host})}) }
 }
 function render(){
   if (!ui.answering) ui.answerNote = null;  // the sheet went (its workspace, a page, a menu command): its line goes with it
@@ -7646,7 +7651,7 @@ function renderDock(fromRender){
     dr ? "" : h("div", {class: "dcount"}, ui.dock.length ? `${ui.dock.length} in chat` : "Drag here to add to chat"));
 }
 function park(ps, on){  // a park takes every host's copy off the floor; an unpark brings back the one copy, so two hosts never both work on it
-  const keys = new Set(ps.map(fsTwin)), copies = on ? ui.snap.pucks.filter(p => keys.has(fsTwin(p)) && !isFS(p) && (!isParked(p) || p.auto_parked)) : ps;
+  const keys = new Set(ps.map(fsTwin)), copies = on ? ui.snap.pucks.filter(p => keys.has(fsTwin(p)) && (isFS(p) || !isParked(p) || p.auto_parked)) : ps;  // one in full send leaves it: dash.py park takes it out
   for (const p of new Map(copies.map(p => [parkKey(p), p])).values()) {
     ui.parking[parkKey(p)] = on;
     post({cmd: "park", name: p.name, on, ...onHost(p)});

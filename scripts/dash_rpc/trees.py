@@ -804,8 +804,8 @@ def tree_goal(path: str, goal: str, *, source: DashDataSource | None = None) -> 
     call, w = resolve("tree", tree, source=source)(path)
     goal = " ".join(goal.split())[:500]
     wid = w.get("worktreeId") or w["id"]
-    call("worktree", "set", "--worktree", f"id:{wid}", "--comment", goal)
-    parking.goal_set(wid, w.get("comment"), goal)
+    with parking.changing(wid, w.get("comment"), goal):
+        call("worktree", "set", "--worktree", f"id:{wid}", "--comment", goal)
     return {"ok": True}
 
 

@@ -4410,21 +4410,59 @@ test("copies on two hosts: a workspace in Full send is only there, whichever cop
   assert.equal(await row().count(), 0);
   await view("overview");
   assert.deepEqual((await spots(page)).floor.sort(), ["devbox", "local"]);
+  // the copy outside it needs you with no question open (greenlight writes them only for the one in it): what it needs, and the way there
+  await put(true, false, {}, {state: "raised", owner: "me", why: "your move"});
+  await view("fullsend");
+  await page.evaluate(() => { window.__posts = [] });
+  await row().locator("button:has-text('Answer')").click();
+  assert.match(await page.textContent(".sheet"), /your move.*Open its workspace/s);
+  assert.deepEqual((await posts(page, "ask")).filter(m => m.name === "plan-c"), [], "asked greenlight for a question it refuses to write there");
+  await page.keyboard.press("Escape");
+  // a filter on one host's path is on the workspace: never on the floor for the copy it matches while the other is in Full send
+  await put(true, false, {}, {});
+  await page.evaluate(() => { ui.paths = ["/mac/w/plan-c"]; ui.pathSet = new Set(ui.paths); render() });
+  assert.equal(await row().count(), 1, "its workspace is in the picked project, and in no view");
+  await view("overview");
+  assert.deepEqual(await spots(page), {rail: [], floor: []}, "a filter that matches one copy puts it on the floor too");
+  await put(false, false, {}, PARKED);
+  assert.deepEqual(await spots(page), {rail: [], floor: ["devbox"]}, "a filter that matches the parked copy hides the live one");
+  await page.evaluate(() => { ui.paths = null; ui.pathSet = null; render() });
+  // Park on the page of one in full send parks it (dash.py park takes it out of full send)
+  await put(true, false, {}, PARKED);
+  await page.evaluate(() => { window.__posts = []; openPage("plan-c") });
+  await page.click("#wp-park");
+  assert.deepEqual((await posts(page, "park")).map(m => [m.name, m.on, m.host]), [["plan-c", true, "devbox"]], "Park did nothing");
+  await page.evaluate(() => { closePage(); ui.parking = {} });
   // its Answer asks for, and answers, the question of the copy that has one, on that copy's host, in either host order
   const asks = {...needs, agent: {state: "waiting", type: "claude", last: "Which one?", since: Date.now() - 6e4, asking: {text: "Which one?"}}};
   for (const [host, srv, mac, srvOver, macOver] of [["local", true, false, {}, asks], ["devbox", false, true, asks, {}]]) {
-    await page.evaluate(() => { ui.ask = {} });
+    await page.evaluate(() => { ui.ask = {}; window.__posts = [] });
     await put(srv, mac, srvOver, macOver);
     await view("fullsend");
-    await page.evaluate(() => { window.__posts = [] });
     await row().locator("button:has-text('Answer')").click();
-    assert.deepEqual((await posts(page, "ask")).map(m => m.host).filter(h => h !== host), []);
+    assert.deepEqual([...new Set((await posts(page, "ask")).filter(m => m.name === "plan-c").map(m => m.host))], [host], "the question wasn't asked for, or of another copy");
     await page.evaluate(() => { ui.ask["plan-c"] = {...ui.ask["plan-c"], loading: false, resp: {kind: "text", question: "Which one?", options: []}}; render() });
     await page.fill(".sheet #areply", "the first");
     await page.click(".sheet button:has-text('Send')");
     assert.deepEqual((await posts(page, "answer")).map(m => [m.name, m.text, m.host]), [["plan-c", "the first", host]], "the answer went to the copy that isn't asking");
     await page.evaluate(() => { ui.acting = {}; ui.answering = null; render() });
   }
+  // the other copy asks too while the sheet is open and takes its place: its own question is fetched, and the answer never crosses
+  await page.evaluate(() => { ui.ask = {} });
+  await put(true, false, {}, asks);
+  await view("fullsend");
+  await row().locator("button:has-text('Answer')").click();
+  await page.evaluate(() => { ui.ask["plan-c"] = {...ui.ask["plan-c"], loading: false, resp: {kind: "text", question: "Which one?", options: []}}; render() });
+  await page.fill(".sheet #areply", "for the Mac's");
+  await page.evaluate(() => { window.__posts = [] });
+  await put(true, false, asks, asks);
+  assert.deepEqual((await posts(page, "ask")).filter(m => m.name === "plan-c").map(m => m.host), ["devbox"]);
+  await page.evaluate(() => { ui.ask["plan-c"] = {...ui.ask["plan-c"], loading: false, resp: {kind: "text", question: "Which one?", options: []}}; render() });
+  assert.equal(await page.inputValue(".sheet #areply"), "", "what was typed for one agent is under the other's question");
+  await page.fill(".sheet #areply", "for the server's");
+  await page.click(".sheet button:has-text('Send')");
+  assert.deepEqual((await posts(page, "answer")).map(m => [m.text, m.host]), [["for the server's", "devbox"]]);
+  await page.evaluate(() => { ui.acting = {}; ui.answering = null; render() });
   await view("overview");
   // another repo's workspace of the same name stays on the floor
   const s = twins(true, false); s.pucks.push({...s.pucks.find(p => p.name === "plan-c"), full_send: false, project: "acme/other", path: "/w/other/plan-c"});

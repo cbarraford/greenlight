@@ -4,6 +4,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 os.environ.setdefault("GREENLIGHT_HOME", tempfile.mkdtemp())
@@ -57,7 +58,7 @@ class Host:
 
     def tick(self):
         row = self.scan()
-        return parking.run([row], {}, [row])
+        return parking.run([row], {}, [row], time.time_ns())
 
     def asks(self, text="Which one?"):
         self.agent = {"state": "waiting", "agentType": "claude", "lastAssistantMessage": text}
@@ -92,6 +93,7 @@ def test_a_park_holds_against_the_need_it_was_parked_with_and_not_the_next_one(w
     assert not ws.on_floor(), "it jumped back before the tick saw the park"
     assert ws.tick() == [] and ws.tick() == [] and not ws.on_floor()
     ws.asks("Something else?")  # no quiet tick between the two
+    assert ws.on_floor(), "a new question stays hidden till a tick"
     assert ws.tick() == ["ws"] and ws.goal == "Ship it" and ws.on_floor()
     dash.park("ws", True)  # parked again
     assert ws.tick() == [] and not ws.on_floor()
@@ -102,7 +104,7 @@ def test_the_same_question_after_a_quiet_spell_is_a_new_need(ws):
     dash.park("ws", True)
     assert ws.tick() == []
     ws.agent = {}
-    assert ws.tick() == [] and parking.holds() == {}
+    assert ws.tick() == [] and parking.records()["w1"]["held"] == []
     ws.asks()
     assert ws.on_floor() and ws.tick() == ["ws"]
 
@@ -113,10 +115,62 @@ def test_parking_one_that_came_back_before_its_tick_holds(ws, monkeypatch):
     assert ws.on_floor()
     dash.park("ws", True)  # its goal said (parked) all along
     assert not ws.on_floor()
-    held = parking.holds()
-    reads = iter([{}, held])  # parked while the tick was already running
-    monkeypatch.setattr(parking, "holds", lambda: next(reads, held))
-    assert parking.run([row], {}, [row]) == [] and ws.goal == "Ship it (parked)"
+    ws.goal = "Ship it (parked)"
+    assert parking.run([row], {}, [row], 0) == [] and ws.goal == "Ship it (parked)", "parked after the tick read its rows"
+
+    def fetched(refresh=False):  # parked again, with the same need, while the tick waits on the peers
+        dash.park("ws", True)
+        return {}
+    ws.asks("And this?")
+    row = ws.scan()
+    monkeypatch.setattr(peers, "boards", fetched)
+    assert parking.run([row], {}, [row], time.time_ns()) == [] and ws.goal == "Ship it (parked)"
+
+
+def test_a_question_asked_after_the_park_is_new_even_before_a_tick(ws):
+    ws.goal = "Ship it"
+    ws.agent = {"state": "working", "agentType": "claude"}
+    ws.scan()
+    dash.park("ws", True)
+    assert not ws.on_floor()
+    ws.asks()  # its first tick sees the park and the question together
+    assert ws.on_floor() and ws.tick() == ["ws"]
+
+
+def test_one_need_never_hides_another(ws, monkeypatch):
+    opened = []
+    monkeypatch.setattr("decisions.load", lambda: opened)
+    ws.asks()
+    ws.scan()
+    dash.park("ws", True)
+    opened.append({"id": "d1", "key": "w1", "worktree_id": "w1", "answer": None, "closed": None})  # greenlight asks about that same wait
+    assert not ws.on_floor() and ws.tick() == []
+    ws.agent = {"state": "done", "agentType": "claude"}  # the wait timed out; its question is still open
+    assert ws.tick() == [] and not ws.on_floor()
+    ws.asks()
+    ws.scan()
+    dash.park("ws", True)
+    opened.append({"id": "d2", "key": "@budget:1", "worktree_id": "w1", "answer": None, "closed": None})  # another matter
+    assert ws.on_floor() and ws.tick() == ["ws"]
+
+
+def test_a_park_or_unpark_that_fails_leaves_the_record_as_it_was(ws, monkeypatch):
+    ws.asks()
+    ws.scan()
+    dash.park("ws", True)
+    before = parking.records()
+
+    def broken(*a):
+        if a[:2] == ("worktree", "set"):
+            raise RuntimeError("orca: not running")
+        return {"worktrees": [ws.tree()]}
+    monkeypatch.setattr(greenlight, "orca", broken)
+    for on in (True, False):
+        with pytest.raises(RuntimeError):
+            dash.park("ws", on)
+        assert parking.records() == before
+    r = dwim.apply({"actions": [{"verb": "unpark", "ws": "ws", "expected_goal": ws.goal}], "text": "unpark ws"})
+    assert r["errors"] and parking.records() == before
 
 
 @pytest.mark.parametrize("why", ["block", "error", "drift", "question"])
@@ -130,14 +184,14 @@ def test_every_need_the_floor_shows_unparks(ws, monkeypatch, why):
         row["card"], cards = "ws", {"ws": {"steward_drift": {"kind": "head_changed"}}}
     else:
         monkeypatch.setattr("decisions.load", lambda: [{"id": "d1", "worktree_id": "w1", "answer": None, "closed": None}])
-    assert parking.run([row], cards, [row]) == ["ws"] and ws.goal == "Ship it"
+    assert parking.run([row], cards, [row], time.time_ns()) == ["ws"] and ws.goal == "Ship it"
 
 
 def test_left_alone_merged_other_hosts_and_answered_questions(ws, monkeypatch):
     ws.asks()
     row = ws.scan()
-    assert parking.run([{**row, "hostId": "other"}], {}, [row]) == []
-    assert parking.run([{**row, "mr": {**row["mr"], "state": "merged"}}], {}, [row]) == []
+    assert parking.run([{**row, "hostId": "other"}], {}, [row], time.time_ns()) == []
+    assert parking.run([{**row, "mr": {**row["mr"], "state": "merged"}}], {}, [row], time.time_ns()) == []
     monkeypatch.setattr("decisions.load", lambda: [{"id": "d1", "worktree_id": "w1", "answer": "yes", "closed": None}])
     ws.agent = {}
     assert ws.tick() == [] and ws.goal == "Ship it (parked)"
@@ -153,6 +207,55 @@ def test_a_copy_another_host_works_on_keeps_this_one_parked(ws, monkeypatch, the
     ws.asks()
     assert ws.tick() == (["ws"] if unparks else []) and parking.says_parked(ws.goal) != unparks
     assert ws.on_floor(), "it needs you either way"
+
+
+@pytest.mark.parametrize("host,waits,unparks", [("aaa", False, False), ("zzz", False, True), ("aaa", True, True)])
+def test_of_two_parked_copies_one_host_brings_its_own_back(ws, monkeypatch, host, waits, unparks):
+    monkeypatch.setattr(peers, "here", lambda: "mmm")
+    monkeypatch.setattr(peers, "boards", lambda refresh=False: {"box": {"host": host, "rows": [{"name": "ws", "project": "acme/app", "ref": "#7", "step": "parked"}]}})
+    monkeypatch.setattr("lifestage.blocks", lambda: {} if waits else {"acme/app!7": {"reason": "discussion", "why": "3 threads are waiting on you"}})
+    if waits:  # its own agent's question: no other host can bring that back
+        ws.asks()
+    assert ws.tick() == (["ws"] if unparks else [])
+
+
+def test_an_answer_whose_unpark_fails_is_still_owed_it(ws, monkeypatch):
+    monkeypatch.setattr(dash, "answer", lambda name, text, chat=False, pick=False: {"ok": True})
+    monkeypatch.setattr("sys.stdin", io.StringIO("the first"))
+    ws.asks()
+    ws.scan()
+    park = dash.park
+    monkeypatch.setattr(dash, "park", lambda *a, **k: {"error": "orca: not running"})
+    dash.main(["answer", "ws"])
+    assert ws.goal == "Ship it (parked)"
+    ws.agent = {}  # the agent moved on
+    assert ws.on_floor(), "back in the rail once answered"
+    monkeypatch.setattr(dash, "park", park)
+    assert ws.tick() == ["ws"] and ws.goal == "Ship it" and parking.records() == {}
+
+
+def test_parking_it_again_while_the_answer_is_sent_holds(ws, monkeypatch):
+    monkeypatch.setattr(dash, "answer", lambda name, text, chat=False, pick=False: dash.park("ws", True))
+    monkeypatch.setattr("sys.stdin", io.StringIO("the first"))
+    ws.asks()
+    ws.scan()
+    dash.main(["answer", "ws"])
+    assert ws.goal == "Ship it (parked)" and not ws.on_floor() and ws.tick() == []
+
+
+def test_answering_greenlights_question_before_the_tick_keeps_it_back(ws, monkeypatch):
+    decisions = greenlight.decisions
+    rec = {"id": "d1", "key": "@budget:1", "worktree_id": "w1", "question": "Go on?", "options": ["yes", "no"], "answer": None, "closed": None, "via": "ping"}
+    monkeypatch.setattr(decisions, "load", lambda: [rec])
+    monkeypatch.setattr(decisions, "rows", lambda: json.loads((greenlight.STATE / "last.json").read_text())["rows"])
+    ws.scan()
+    assert ws.on_floor()
+    decisions.settle(rec, "yes", "ping")
+    assert ws.on_floor() and ws.tick() == ["ws"] and ws.goal == "Ship it"
+    rec.update(answer=None)
+    dash.park("ws", True)  # parked with that question open: answering it doesn't bring it back
+    decisions.settle(rec, "yes", "ping")
+    assert not ws.on_floor() and ws.tick() == []
 
 
 def test_an_answer_unparks_before_any_tick(ws, monkeypatch, capsys):
@@ -176,7 +279,7 @@ def test_goals_you_type_and_board_commands_hold_too(ws, monkeypatch):
     dash.tree_goal("/w/ws", "Ship it (parked)")
     assert not ws.on_floor() and ws.tick() == []
     dash.tree_goal("/w/ws", "Ship it")
-    assert parking.holds() == {} and ws.on_floor()
+    assert parking.records() == {} and ws.on_floor()
     r = dwim.apply({"actions": [{"verb": "park", "ws": "ws"}], "text": "park ws"})
     assert r["done"] == ["ws"] and not ws.on_floor() and ws.tick() == []
     dwim.undo(r["undo"])
@@ -196,10 +299,11 @@ def test_waiting_on_another_mr_stays_parked_unless_someone_is_blocked_on_you(ws,
 
 
 def test_holds_of_removed_workspaces_go_and_a_fresh_one_stays(ws):
-    for wid, v in (("gone", "n1"), ("new", parking.FRESH)):
+    new = {"held": [], "at": time.time_ns() + 60 * 10**9}  # parked after the scan's rows were read
+    for wid, v in (("gone", {"held": ["n1"], "at": 1}), ("new", new)):
         parking._set(wid, v)
     ws.tick()
-    assert parking.holds() == {"new": parking.FRESH}
+    assert parking.records() == {"new": new}
 
 
 def test_the_tick_unparks_before_it_asks(ws, monkeypatch):
