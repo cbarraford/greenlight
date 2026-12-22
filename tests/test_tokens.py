@@ -404,3 +404,8 @@ def test_check_pairs_reads_status_words_on_their_tint_and_solids_on_the_ground(s
 def test_accent_guard_still_measures_ci_against_other_accents(spec):
     spec["semantic"]["status"]["ci"]["hue"] = "signal"  # a status on a primitive scale is measured like any other
     assert any("accent signal" in e for e in tokens.check_accents(spec))
+
+
+def test_only_ci_may_sit_on_the_teal_accent(spec):
+    spec["semantic"]["status"]["working"]["hue"] = "teal"
+    assert any("accent teal" in e for e in tokens.check_accents(spec))

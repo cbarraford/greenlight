@@ -60,7 +60,7 @@ primitives:
 
 contrast_checks:   # measured on the values above; tokens.py re-checks them in CI (section 13)
   status_fg_on_bg: "4.5:1 or more for every status in every theme, both modes (a hex's words sit on its own tint)"
-  status_solid: "3:1 or more on bg.canvas and bg.surface for working, ci and crashed (outlines and dots)"
+  status_solid: "3:1 or more on bg.canvas and bg.surface for working, ci and crashed (the list's mini hex, dots, progress)"
   step11_on_step2: "APCA Lc 61–77 on every scale, both modes (WCAG 5.3–8.2:1)"
   step12_on_step2: "APCA Lc 92–100 on every scale, both modes (WCAG ≥ 12.7:1)"
   on_solid9:
@@ -695,7 +695,7 @@ The board is Greenlight's signature view: one hex per workspace, sized by urgenc
   | working with no MR | `status.working.bg` | dashed 4 3 `status.working.border` | `status.working.fg` |
 - **Labels inside:** the ref in `strong` tabular figures, the task name in `label` (only when R ≥ 50), and the sub-label in `caption`.
 - **Status glyph:** 12, top centre, so the hex never depends on colour alone.
-- **CI:** a running pipeline with no agent on the workspace is teal, with a still hourglass and the label "CI", at the size of any other hex. An agent at work keeps it blue. It covers working and queued only: needs you, your move, crashed, waiting and done keep their own look, and a failed pipeline is never teal.
+- **CI:** a running pipeline with no agent on the workspace is teal, with a still hourglass and the label "CI", at the size of any other hex. An agent at work keeps it blue. It covers working and queued only: needs you, your move, crashed, waiting and done keep their own look, and a failed pipeline is never teal. A parked workspace counts too: its hex on the rail is teal while its pipeline runs. A hex too small for the label (a fan's member) keeps the hourglass.
 - **Progress:** a 2px track around the inside edge in `border.subtle`, with completed segments in `status.fg` (or `fg.muted` when neutral).
 - **States:**
   - H: elevation 1 plus the hover card after a 350ms intent delay.
