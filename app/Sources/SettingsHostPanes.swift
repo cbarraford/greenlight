@@ -508,7 +508,7 @@ extension SettingsView {
                     Text("Lifecycle").tag("stages"); Text(autoFull).tag("auto"); Text("Rules").tag("rules"); Text("Prompts").tag("prompts"); Text("Config").tag("config")
                 }.labelsHidden().fixedSize()
             }
-            if !rs.source.isEmpty { HStack(alignment: .firstTextBaseline, spacing: DS.Space.s8) {
+            if !rs.source.isEmpty && rs.rtab != "config" { HStack(alignment: .firstTextBaseline, spacing: DS.Space.s8) {
                 Text(own ? "Your own lifecycle: \(greenlightHome)/lifecycles/\(rs.repo.replacingOccurrences(of: "/", with: "__")).md on \(hostLabel)." : "Using the \(rs.source) lifecycle. Saving makes it your own.")
                     .font(sys(size: DS.TypeRole.label.size)).foregroundColor(own ? accent : dim).fixedSize(horizontal: false, vertical: true)
                 if own { Button("Use default", action: rs.reset).buttonStyle(.link).font(sys(size: DS.TypeRole.label.size)).disabled(rs.busy) }
@@ -728,7 +728,7 @@ extension SettingsView {
     @ViewBuilder var repoConfig: some View {
         let files = rs.cfgFiles.isEmpty ? "No .greenlight/config.json in \(rs.repo) yet: every value is Greenlight's or yours." : "From \(rs.cfgFiles.reversed().joined(separator: " over ")) in the main checkout."
         banner("file-text", "\(files) Your settings win: an override is yours only, in \(greenlightHome)/repos/ on \(hostLabel). Prompts, lifecycle and Auto-run from the repo apply once you approve its playbook.")
-        if !rs.cfgWarnings.isEmpty { banner("alert", rs.cfgWarnings.prefix(6).joined(separator: "\n"), failed: true) }
+        if !rs.cfgWarnings.isEmpty { banner("alert", "Not used: " + rs.cfgWarnings.prefix(6).joined(separator: "; ") + (rs.cfgWarnings.count > 6 ? "; …" : "")) }
         box {
             ForEach(rs.cfgKeys) { k in cfgRow(k) }
             if rs.cfgKeys.isEmpty { note(rs.busy ? "Loading…" : "Nothing from \(hostLabel).").padding(DS.Space.s16) }
