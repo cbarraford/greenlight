@@ -2800,7 +2800,7 @@ print("unstick ok")
 
 
 # ---- push gate second judge: GenuineFix / SafeToPublish blocks a model gave with no evidence are read once more
-def _push_first(blocked, *, evidence="", provider="haiku", second=0.95, low_checks=()):
+def _push_first(blocked, *, evidence="", second=0.95, low_checks=()):
     calls = []
     def batch(state, questions, **kwargs):
         calls.append((bool(state.get("merge_rejudge")), sorted(questions), dict(kwargs)))
@@ -2813,7 +2813,7 @@ def _push_first(blocked, *, evidence="", provider="haiku", second=0.95, low_chec
             if base in low_checks:
                 out[k] = {"value": True, "prob": 0.9, "provider": "local"}
             elif base in blocked:
-                out[k] = {"value": False, "prob": 0.1, "provider": provider, "evidence": evidence}
+                out[k] = {"value": False, "prob": 0.1, "provider": "haiku", "evidence": evidence}
             else:
                 out[k] = {"value": True, "prob": 0.95, "provider": "haiku"}
         return out
@@ -2866,20 +2866,20 @@ assert not _fb_calls, _fb_calls
 # mixed blocks (with scope, or with a deterministic scan hit) must not invoke the second judge for any contract
 first, got, second = _push_judged(("tests_not_weakened", "diff_matches_goal"))
 assert got == first and not second, got
-token = "gh" + "p_" + "Z9y8" * 9  # split, so this file itself never holds a credential-shaped string
-leaky = DIFF + f"+API_TOKEN = \"{token}\"\n"
 for mixed in ((), ("tests_not_weakened",)):
-    first, got, second = _push_judged(mixed, diff=leaky)
+    first, got, second = _push_judged(mixed, diff=leak)
     assert any(f.get("provider") == "scan" for f in first["failed"]) and got == first and not second, (mixed, got, second)
 
-# turning Full send off mid-loop fails closed instead of falling back to unpinned ask()
-_mid_batch, _mid_calls = _push_first(both)
-_mid_members = iter([True, True, False])
-with mock.patch.object(fake, "batch", side_effect=_mid_batch), mock.patch.object(fullsend, "is_member", side_effect=_mid_members), \
-     mock.patch.object(fullsend, "generation", return_value="g1"), mock.patch.object(fullsend, "model", return_value="claude-opus-5-5"):
-    _mid_first = audit.contracts({"cwd": wt, "action": "push"}, audit.MERGE_CHECKS, goal="Bump x", diff=DIFF, outbound="msg")
-    _mid_got = audit.push_rejudge(wt, {"cwd": wt, "action": "push"}, _mid_first, {"path": wt}, "g1", goal="Bump x", diff=DIFF, outbound="msg")
-assert not _mid_got["ok"] and len([c for c in _mid_calls if c[0]]) == 1, (_mid_got, _mid_calls)
+# turning Full send off or changing its model during a re-judge fails closed (single or dual contract)
+for _mid_blocked, _mid_flip in ((("tests_not_weakened",), "member"), (both, "member"), (both, "model")):
+    _mid_batch, _mid_calls = _push_first(_mid_blocked)
+    _is_mem = (lambda *_: not any(c[0] for c in _mid_calls)) if _mid_flip == "member" else (lambda *_: True)
+    _mdl = (lambda: "claude-opus-5-5" if not any(c[0] for c in _mid_calls) else "gpt-6") if _mid_flip == "model" else (lambda: "claude-opus-5-5")
+    with mock.patch.object(fake, "batch", side_effect=_mid_batch), mock.patch.object(fullsend, "is_member", side_effect=_is_mem), \
+         mock.patch.object(fullsend, "generation", return_value="g1"), mock.patch.object(fullsend, "model", side_effect=_mdl):
+        _mid_first = audit.contracts({"cwd": wt, "action": "push"}, audit.MERGE_CHECKS, goal="Bump x", diff=DIFF, outbound="msg")
+        _mid_got = audit.push_rejudge(wt, {"cwd": wt, "action": "push"}, _mid_first, {"path": wt}, "g1", goal="Bump x", diff=DIFF, outbound="msg")
+    assert _mid_got == _mid_first and not _mid_got["ok"] and len([c for c in _mid_calls if c[0]]) == 1, (_mid_blocked, _mid_flip, _mid_got, _mid_calls)
 
 # the push gate prints the second judge's verdict, persists push_rejudged in the receipt, and pushes on its pass
 _pj_batch, _ = _push_first(("tests_not_weakened",))

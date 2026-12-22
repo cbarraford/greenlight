@@ -936,7 +936,7 @@ def scope_rejudge(state, row, res, goal, diff, handoff, *, sha="", target="", ta
 def _rejudge_line(label, rec):
     second = ", ".join(f"{k} p={v['p_broken']:.2f}" if v.get("p_broken") is not None else f"{k} no answer" for k, v in rec["second"].items())
     return (f"{label} the Full send model ({rec.get('model') or 'none'}): {'passed' if rec['passed'] else 'still blocked'}"
-            + (f" ({second})" if second else f" ({rec.get('error') or 'no answer'})"))
+            f" ({second or rec.get('error') or 'no answer'})")
 
 
 def rejudge_lines(res):
@@ -2090,22 +2090,24 @@ def push_rejudge(path, state, res, row, handoff, *, goal="", diff="", outbound="
     A scan hit, a fallback judge or an objection with evidence still blocks (_merge_rejudge_candidate), as does any other contract."""
     import fullsend  # noqa: PLC0415
     failed = res.get("failed") or []
-    if res.get("ok") or res.get("error") or not failed or not handoff or not fullsend.is_member(row) or fullsend.generation(row) != handoff:
+    if res.get("ok") or res.get("error") or not failed or not handoff:
         return res
     by: dict = {}
     for f in failed:
         by.setdefault(_base_check(f.get("check")), []).append(f)
     if not set(by) <= set(PUSH_REJUDGE) or not all(_merge_rejudge_candidate({**res, "failed": fs}) for fs in by.values()):
         return res
+    model = fullsend.model()
+    def current():
+        return bool(model) and fullsend.is_member(row) and fullsend.generation(row) == handoff and fullsend.model() == model
+    if not current():
+        return res
     records: dict = {}
     for base, fs in by.items():
-        if not fullsend.is_member(row) or fullsend.generation(row) != handoff:
-            return {**res, "push_rejudge": records} if records else res
-        model = fullsend.model()
-        if not model:
-            return {**res, "push_rejudge": records} if records else res
         got = _merge_rejudge(path, state, {**res, "failed": fs, "unverified": False},
                              goal=goal, diff=diff, outbound=outbound, guard="push", model=model)
+        if not current():
+            return res
         if got.get("rejudged"):
             records[base] = got["rejudged"]
         if not got.get("ok"):
