@@ -2859,12 +2859,16 @@ assert sorted(q for _, qs, _ in second for q in qs) == sorted(both) and all(kw =
 assert any("GenuineFix re-judged by the Full send model (claude-opus-5-5): passed" in ln for ln in audit.rejudge_lines(got)), got
 assert sum(1 for c in _pj_ev.call_args_list if c.args == ("guard",) and c.kwargs.get("guard") == "push" and c.kwargs.get("result") == "pass") == 2, _pj_ev.call_args_list
 
-# first block that holds stops immediately; partial pass drops only the passed contract from failed
+# every blocked contract is asked once, even after one holds (either order); a pass drops only its own contract from failed
 first, got, second = _push_judged(both, second=0.1)
-assert not got["ok"] and got["failed"] == first["failed"] and len(second) == 1, (got, second)
-assert any("still blocked" in ln for ln in audit.rejudge_lines(got)), got
-first, got, second = _push_judged(both, second=lambda qs: 0.95 if "tests_not_weakened" in qs else 0.1)
-assert not got["ok"] and [f["check"] for f in got["failed"]] == ["no_secrets_or_pii"] and len(second) == 2, (got, second)
+assert not got["ok"] and got["failed"] == first["failed"] and set(got["push_rejudge"]) == set(both), (got, second)
+assert [qs for _, qs, _ in second] == [[k] for k in both], second
+assert sum("still blocked" in ln for ln in audit.rejudge_lines(got)) == 2, got
+for held, cleared in (both, both[::-1]):
+    first, got, second = _push_judged(both, second=lambda qs, cleared=cleared: 0.95 if cleared in qs else 0.1)
+    assert not got["ok"] and [f["check"] for f in got["failed"]] == [held], (got, second)
+    assert [qs for _, qs, _ in second] == [[k] for k in both], second
+    assert {b: r["passed"] for b, r in got["push_rejudge"].items()} == {held: False, cleared: True}, got
 
 # unverified sibling contract + require_model still holds as an audit error (never misreported as a contract block)
 first, got, second = _push_judged(("tests_not_weakened",), low_checks=("diff_matches_goal",))

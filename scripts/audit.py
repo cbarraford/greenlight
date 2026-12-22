@@ -2146,9 +2146,9 @@ def push_rejudge(path, state, res, row, handoff, *, goal="", diff="", outbound="
             return res
         if got.get("rejudged"):
             records[base] = got["rejudged"]
-        if not got.get("ok"):
-            remaining = [f for b, b_fs in by.items() if not (records.get(b) or {}).get("passed") for f in b_fs]
-            return {**res, "failed": remaining, "push_rejudge": records} if records else res
+    remaining = [f for b, fs in by.items() if not (records.get(b) or {}).get("passed") for f in fs]
+    if remaining:  # a block that holds never skips the other contract's second read: the report names only what still fails
+        return {**res, "failed": remaining, "push_rejudge": records}
     out = {**{k: v for k, v in res.items() if k != "inconclusive"}, "ok": True, "failed": [], "push_rejudged": records}
     if out.get("unverified") and cfg().get("require_model"):  # as contracts(): a pass with a guessed contract still holds
         out["ok"], out["error"] = False, _no_model_error()
