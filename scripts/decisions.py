@@ -530,6 +530,10 @@ def _pick(r, text):
 
 def settle(r, text, via, now=False, *, at=None, enqueue=True):
     """Record the answer. now: its workspace's micro-tick is due at once (deliver: the tick carries it out), not debounced."""
+    if enqueue:
+        with contextlib.suppress(Exception):  # while it's still open: one parked that this question brought back stays back
+            import parking  # noqa: PLC0415
+            parking.question_answered(r)
     t = time.time() if at is None else float(at)  # answered_ns orders answers within one second (tasks.py: an answer just after a task starts)
     ns = int(t) * 1_000_000_000 + round((t - int(t)) * 1_000_000_000)
     r.update(answer=text, answered=ns // 1_000_000_000, answered_ns=ns, answer_via=via, choice=choice(r["options"], text),
@@ -537,9 +541,6 @@ def settle(r, text, via, now=False, *, at=None, enqueue=True):
     _pick(r, text)
     if not enqueue:
         return
-    with contextlib.suppress(Exception):  # before its micro-tick: one parked that this question brought back stays back
-        import parking  # noqa: PLC0415
-        parking.question_answered(r, rows())
     with contextlib.suppress(Exception):  # an answer moves its workspace within a minute, not at the next scheduled tick
         import microtick  # noqa: PLC0415 - stdlib + diag only, like this module
         if not microtick.orchestrator_enabled():

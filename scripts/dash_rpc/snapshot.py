@@ -27,6 +27,7 @@ from dash_rpc.source import (
     resolve,
 )
 from dashboard_rows import (
+    NEXT_SCAN,
     WorkspaceHosts,
     _normalize_row,
     advice,
@@ -240,11 +241,12 @@ def _read_board_rows(
     *,
     quick: bool = False,
     source: DashDataSource | None = None,
-) -> tuple[list[dict[str, Any]], Any, int | None, float | None, int | None]:
-    """Join the saved scan with worktrees, the blocking cache, scan timestamps, and observation start floor."""
+) -> tuple[list[dict[str, Any]], Any, int | None, float | None, int | None, Any]:
+    """Join the saved scan with worktrees, the blocking cache, scan timestamps, observation start floor, and the live listing (None: it failed)."""
     import blocking  # noqa: PLC0415
     import diag  # noqa: PLC0415
     import greenlight  # noqa: PLC0415
+    import parking  # noqa: PLC0415
 
     scan_mtime = 0.0
     try:
@@ -282,11 +284,15 @@ def _read_board_rows(
             elif isinstance(w.get("agents"), list):
                 r["agent"] = {**r["agent"], "state": "none"}
             live_asking(r["agent"], ag)
+            nxt = r.get("next") or {}
+            if (nxt.get("step") == "parked" and not nxt.get("auto")
+                    and parking.says_parked(r.get("comment")) and not parking.says_parked(w.get("comment"))):
+                r["next"] = {"step": "freeform", "owner": "greenlight", "action": NEXT_SCAN}  # unparked since that scan: it's worked on again
     if any(not r.get("card") for r in rows):
         import ws_state  # noqa: PLC0415
 
         rows = ws_state.keyed(rows, migrate=False)
-    return rows, blk, scanned, observed, scan_floor
+    return rows, blk, scanned, observed, scan_floor, live
 
 
 def _board_rows(
@@ -296,7 +302,7 @@ def _board_rows(
     source: DashDataSource | None = None,
 ) -> tuple[list[dict[str, Any]], Any, int | None, float | None]:
     """Join the saved scan with worktrees, the blocking cache and the two sources' timestamps."""
-    rows, blk, scanned, observed, _ = _read_board_rows(unscanned_ok=unscanned_ok, quick=quick, source=source)
+    rows, blk, scanned, observed, _, _ = _read_board_rows(unscanned_ok=unscanned_ok, quick=quick, source=source)
     return rows, blk, scanned, observed
 
 
@@ -373,7 +379,7 @@ def board_json(*, source: DashDataSource | None = None) -> dict[str, Any]:
     import peers  # noqa: PLC0415
     from gl_core.lifecycle import BUILTIN  # noqa: PLC0415
 
-    rows, blk, scanned, _, scan_floor = _read_board_rows(unscanned_ok=True, source=source)
+    rows, blk, scanned, _, scan_floor, live = _read_board_rows(unscanned_ok=True, source=source)
     progress_fn = resolve("progress", progress, source=source)
     out, done, members = [], 0, fullsend.members(strict=True)
     incomplete = scanned is None and bool(members)
@@ -382,7 +388,7 @@ def board_json(*, source: DashDataSource | None = None) -> dict[str, Any]:
     wakes: set[str] = set()
     if any(r["next"]["step"] == "parked" for r in rows):
         with contextlib.suppress(Exception):  # unknown: the other hosts don't wait for this one
-            wakes = parking.wakes()
+            wakes = parking.wakes(live)
     for r in rows:
         raw_mr = r.get("mr")
         bad_mr = raw_mr is not None and not isinstance(raw_mr, dict)

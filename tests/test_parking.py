@@ -271,6 +271,42 @@ def test_a_board_reads_a_reply_that_ends_in_a_question_as_the_floor_does(ws):
     assert parking.run([row], {}, [row], time.time_ns()) == [] and wakes == [False] and not ws.on_floor()
 
 
+@pytest.mark.parametrize("theirs", ["aaa", "zzz"])
+def test_one_brought_back_keeps_the_other_hosts_copy_parked_before_its_next_scan(ws, monkeypatch, theirs):
+    ws.asks()
+    assert ws.tick() == ["ws"]
+    board = {**dash.board_json(), "host": theirs}  # last.json still says parked
+    ws.goal = "Ship it (parked)"  # from here on, the other host: its copy needs you too
+    monkeypatch.setattr(peers, "here", lambda: "mmm")
+    monkeypatch.setattr(peers, "boards", lambda refresh=False: {theirs: {"host": theirs, "rows": peers._rows(board)}})
+    assert ws.tick() == [] and ws.goal == "Ship it (parked)"
+    assert [(r["step"], r["owner"]) for r in board["rows"]] == [("freeform", "greenlight")]
+
+
+def test_a_board_leaves_greenlights_own_park_and_a_merged_one_as_scanned(ws):
+    row = ws.scan()
+    ws.goal = "Ship it. Pause until #5 merges"
+    for nxt in ({"step": "parked", "owner": "parked", "action": "parked until #5 merges", "auto": True}, {"step": "merge", "owner": "me", "action": "Merge it"}):
+        (greenlight.STATE / "last.json").write_text(json.dumps({"ts": 1, "rows": [{**row, "next": nxt}]}))
+        assert dash._board_rows()[0][0]["next"] == nxt
+
+
+def test_a_board_lists_the_live_workspaces_once(ws, monkeypatch):
+    listed, live = [], dash.live_agents
+
+    def once():
+        listed.append(1)
+        if len(listed) > 1:
+            raise RuntimeError("tmux: timed out")
+        return live()
+    ws.asks()
+    ws.scan()
+    monkeypatch.setattr(dash, "live_agents", once)
+    assert [bool(r.get("wakes")) for r in dash.board_json()["rows"]] == [True] and len(listed) == 1
+    listed.append(1)  # and when that one listing fails, it says what the scan saw, as the tick does
+    assert [bool(r.get("wakes")) for r in dash.board_json()["rows"]] == [True]
+
+
 def test_a_failed_change_never_undoes_a_park_made_meanwhile(ws):
     ws.asks()
     ws.scan()
@@ -323,6 +359,51 @@ def test_an_answer_before_the_park_is_scanned_still_unparks(ws, monkeypatch, how
         assert parking.run([old], {}, [old], 1) == [] and ws.on_floor()
     ws.tick()
     assert ws.goal == "Ship it"
+
+
+@pytest.mark.parametrize("how", ["answer sheet", "Chief asks whether to leave it parked"])
+def test_an_answer_recorded_with_its_question_doesnt_unpark(ws, how):
+    """Both record the question only once you've answered: it wasn't what brought the workspace back."""
+    decisions = greenlight.decisions
+    ws.asks()
+    ws.scan()
+    dash.park("ws", True)
+    ws.scan()
+    if how == "answer sheet":
+        decisions.workspace_answers("ws", [("Which one?", ["a", "b"], "a")])
+    else:
+        f = greenlight.STATE / "last.json"
+        f.write_text(f.read_text().replace('"name": "ws"', '"name": "the-ws"'))  # a question names no workspace shorter than 4 letters
+        ask = {"question": "Leave the-ws parked?", "header": "ws", "options": [{"label": "Yes"}, {"label": "No"}]}
+        decisions.hook({"tool_name": "AskUserQuestion", "tool_input": {"questions": [ask]}, "tool_response": {"answers": {ask["question"]: "Yes"}}})
+    rec, = decisions.load()
+    assert rec["answer"] and parking._names(rec) == {"w1"}
+    ws.agent = {}
+    assert ws.tick() == [] and ws.goal == "Ship it (parked)" and not ws.on_floor()
+
+
+@pytest.mark.parametrize("own", [False, True])
+@pytest.mark.parametrize("listing", ["fails", "misses it"])
+def test_an_answer_counts_when_the_live_listing_fails(ws, monkeypatch, own, listing):
+    """Through the real journal: asked, then answered while tmux or git doesn't answer."""
+    decisions = greenlight.decisions
+    ws.scan()
+    dash.park("ws", True)
+    ws.scan()
+    with decisions.book() as recs:
+        recs.append({**decisions.record("Go on with ws?", "ping", key="w1" if own else "@budget:1", ws=["ws"], infer_ws=False), "options": ["yes"]})
+    assert ws.on_floor()
+
+    def broken():
+        if listing == "fails":
+            raise RuntimeError("tmux: timed out")
+        return {}
+    with monkeypatch.context() as m:
+        m.setattr(dash, "live_agents", broken)
+        with decisions.book() as recs:
+            decisions.settle(recs[0], "yes", "ping")
+    assert ws.on_floor(), "answered, and back in the rail"
+    assert ws.tick() == ["ws"] and ws.goal == "Ship it"
 
 
 @pytest.mark.parametrize("how", ["another question", "another prompt"])
