@@ -5,49 +5,49 @@
    "fullsend_load": 1,
    "lifecycle_keys": 20,
    "git": 0,
-   "files": 860,
+   "files": 930,
    "subprocesses": 1,
-   "lines": 455134
+   "lines": 438232
   },
   "board, unresolved checkouts": {
    "fullsend_load": 1,
    "lifecycle_keys": 20,
    "git": 10,
-   "files": 1150,
+   "files": 1160,
    "subprocesses": 11,
-   "lines": 455364
+   "lines": 437962
   },
   "board, saved cards and previews": {
    "fullsend_load": 1,
    "lifecycle_keys": 20,
    "git": 0,
-   "files": 927,
+   "files": 997,
    "subprocesses": 1,
-   "lines": 460743
+   "lines": 443841
   },
   "one workspace's details": {
    "fullsend_load": 1,
    "lifecycle_keys": 2,
    "git": 0,
-   "files": 47,
+   "files": 54,
    "subprocesses": 1,
-   "lines": 29805
+   "lines": 29882
   },
   "50 real worktrees with panes": {
    "fullsend_load": 1,
    "lifecycle_keys": 12,
    "git": 8,
-   "files": 321,
+   "files": 441,
    "subprocesses": 8,
-   "lines": 92583
+   "lines": 92599
   },
   "50 real worktrees, page facts": {
    "fullsend_load": 1,
    "lifecycle_keys": 2,
    "git": 9,
-   "files": 99,
+   "files": 111,
    "subprocesses": 9,
-   "lines": 11270
+   "lines": 11514
   },
   "Chief's board note, 1000 rows": {
    "fullsend_load": 0,
