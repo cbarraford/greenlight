@@ -342,6 +342,45 @@ def test_deploy_refuses_a_source_that_fails_the_smoke_test(env):
     assert e.value.reason == "smoke" and (env["skill"] / "VERSION").read_text().strip() == "0ld0ld0"
 
 
+def test_deploy_fast_forwards_a_clean_git_checkout_and_leaves_local_work(env):
+    origin = _source_repo(env["tmp"] / "origin")
+    g = ["-c", "user.name=t", "-c", "user.email=tester"]
+
+    def git(at, *args):
+        return subprocess.run(["git", "-C", str(at), *g, *args], check=True, capture_output=True, text=True).stdout.strip()
+
+    git(origin, "branch", "-M", "main")
+    subprocess.run(["git", "clone", "-q", str(origin), str(env["skill"])], check=True)
+    skill = env["skill"]
+    (env["gl"] / "config.json").write_text(json.dumps({"self_update": {"source": str(skill), "ref": "origin/main"}}))
+    assert update.deploy(wait=1)["did"] == "current"
+    old = git(skill, "rev-parse", "HEAD")
+    (origin / "SKILL.md").write_text("# skill v2\n")
+    git(origin, "commit", "-qam", "v2")
+    (skill / "scheduled.lock").write_text("")  # untracked files don't count as local work
+    out = update.deploy(wait=1)
+    new = git(origin, "rev-parse", "HEAD")
+    assert out == {"ok": True, "did": "deployed", "version": new[:8], "previous": old[:8]}, out
+    assert git(skill, "rev-parse", "HEAD") == new and (skill / "SKILL.md").read_text() == "# skill v2\n"
+    (origin / "SKILL.md").write_text("# skill v3\n")
+    git(origin, "commit", "-qam", "v3")
+    (skill / "AGENTS.md").write_text("an edit\n")
+    assert update.deploy(wait=1)["why"] == "dirty" and git(skill, "rev-parse", "HEAD") == new
+    git(skill, "checkout", "-q", "AGENTS.md")
+    git(skill, "commit", "-q", "--allow-empty", "-m", "local")
+    local = git(skill, "rev-parse", "HEAD")
+    assert update.deploy(wait=1)["why"] == "diverged" and git(skill, "rev-parse", "HEAD") == local
+    git(skill, "checkout", "-q", "-b", "side")
+    assert update.deploy(wait=1)["why"] == "branch"
+    git(skill, "checkout", "-q", "main")
+    git(skill, "reset", "-q", "--hard", new)
+    (origin / "scripts" / "greenlight.py").write_text("def broken(:\n")
+    git(origin, "commit", "-qam", "broken")
+    with pytest.raises(update.UpdateError) as e:
+        update.deploy(wait=1)
+    assert e.value.reason == "smoke" and git(skill, "rev-parse", "HEAD") == new
+
+
 def test_auto_tick_starts_a_deploy_at_most_every_ten_minutes(env, monkeypatch):
     started = []
     monkeypatch.setattr(auto, "STATE", env["gl"])

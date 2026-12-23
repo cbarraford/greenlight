@@ -2920,6 +2920,13 @@ def _same_open_situation(r, text, kind, decs):
     return cur_fp == greenlight.decisions.situation_fingerprint(cand, ws=[r["id"]])
 
 
+def _same_words_same_commit(r, question_text, decs):
+    """True when `r`'s open question asks the same thing at the same commit, whatever step the lifecycle has moved to."""
+    cur = next((q for q in reversed(decs) if q.get("key") == r["id"] and greenlight.decisions.is_open(q)), None)
+    return bool(cur and cur.get("sha") and cur.get("sha") == (r.get("mr") or {}).get("sha")
+                and decisions_raw(cur) == question_text.strip())
+
+
 def phase_me(rows, cards):
     """Notify once for each new user-owned situation during an unattended tick."""
     sent: list = []
@@ -2967,6 +2974,8 @@ def phase_me(rows, cards):
                 with marker_file.open("a") as fh:
                     fh.write(marker + "\n")
                 continue  # a more specific manual question already asks about this situation
+            if _same_words_same_commit(r, question_text, decs):
+                continue  # only the step moved (CI went green under a waiting agent): the open question still stands
             if not _same_open_situation(r, text, kind, decs):
                 greenlight.resolve(r["id"], f"superseded by {step}/me")
                 all_decisions = None

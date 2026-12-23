@@ -400,14 +400,17 @@ def deploy(wait: float = 600.0) -> dict[str, Any]:
     """A copied install (managed() == "copy") brought up to config.json "self_update": {"source": "<a git checkout>",
     "ref": "origin/main"}: fetch, and when the ref isn't the copy's VERSION, smoke-test that tree and copy it over under the
     tick lock. Files only the copy has (local worktrees, design files) stay, as scripts/sync.sh leaves them. Off without
-    the setting; never for a git checkout or a versioned install (those update themselves)."""
+    the setting; never for a versioned install (it updates itself). A git checkout whose "source" is the checkout itself
+    fast-forwards instead (_deploy_git)."""
     conf = read_json(diag.home() / "config.json", {})
     conf = conf.get("self_update") if isinstance(conf, dict) else None
     if not (isinstance(conf, dict) and isinstance(conf.get("source"), str) and conf["source"].strip()):
         return {"ok": True, "did": "off"}
+    src, ref = Path(conf["source"]).expanduser(), str(conf.get("ref") or "origin/main")
+    if managed() == "git" and src.resolve() == skill_path().resolve():
+        return _deploy_git(src, ref, wait)
     if managed() != "copy":
         return {"ok": True, "did": "skip", "managed": managed()}
-    src, ref = Path(conf["source"]).expanduser(), str(conf.get("ref") or "origin/main")
     if "/" in ref:
         _git(src, "fetch", "-q", ref.split("/", 1)[0], out=False)
     sha = _git(src, "rev-parse", "--short=8", f"{ref}^{{commit}}")
@@ -430,6 +433,36 @@ def deploy(wait: float = 600.0) -> dict[str, Any]:
             shutil.copytree(root, skill_path(), symlinks=True, dirs_exist_ok=True,
                             ignore=lambda d, names: [n for n in names if n in SKIP or n == ".gitignore"])
     return {"ok": True, "did": "deployed", "version": sha, "previous": cur}
+
+
+def _deploy_git(src: Path, ref: str, wait: float) -> dict[str, Any]:
+    """The skill's own git checkout, fast-forwarded to ref once that tree passes smoke(). Only a clean checkout on ref's
+    branch moves, and only forward: local commits or edits are someone's work, so it reports "skip" and leaves them.
+    Every commit on main came in through a PR whose CI gate passed (the repo is squash-only), so ff-only takes only those."""
+    remote, _, branch = ref.partition("/")
+    if branch:
+        _git(src, "fetch", "-q", remote, out=False)
+    if _git(src, "symbolic-ref", "-q", "--short", "HEAD") != (branch or ref):
+        return {"ok": True, "did": "skip", "managed": "git", "why": "branch"}
+    if _git(src, "status", "--porcelain", "--untracked-files=no"):
+        return {"ok": True, "did": "skip", "managed": "git", "why": "dirty"}
+    head, sha = _git(src, "rev-parse", "HEAD"), _git(src, "rev-parse", f"{ref}^{{commit}}")
+    if head == sha:
+        return {"ok": True, "did": "current", "version": sha[:8]}
+    try:
+        _git(src, "merge-base", "--is-ancestor", head, sha, out=False)
+    except UpdateError:
+        return {"ok": True, "did": "skip", "managed": "git", "why": "diverged"}
+    with tempfile.TemporaryDirectory(prefix="gl-deploy-") as t:
+        tar, root = Path(t) / "tree.tar", Path(t) / "tree"
+        _git(src, "archive", "--format=tar", "-o", str(tar), sha, out=False)
+        with tarfile.open(tar) as tf:  # our own checkout's tree; the data filter still refuses links or paths that leave it
+            tf.extractall(root, filter="data")
+        if why := smoke(root):
+            raise UpdateError("smoke", why)
+    with drained(wait):
+        _git(src, "merge", "--ff-only", "-q", sha, out=False)
+    return {"ok": True, "did": "deployed", "version": sha[:8], "previous": head[:8]}
 
 
 def run(a: argparse.Namespace) -> dict[str, Any]:

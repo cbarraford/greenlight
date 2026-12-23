@@ -334,6 +334,24 @@ def test_phase_me_asks_again_when_the_situation_changes_at_the_same_commit(membe
     assert not decisions.is_open(next(d for d in decisions.load() if d["id"] == first["id"])) and decisions.is_open(decisions.load()[-1])
 
 
+def test_phase_me_keeps_the_open_question_when_only_the_step_moves(member, monkeypatch):
+    """CI going green under an agent that waits on you moves the step, not the question: the same words at the same commit
+    stay one open question instead of being closed and asked again."""
+    r, say = member
+    monkeypatch.setattr(greenlight, "orca", lambda *a: {"worktrees": [{"worktreeId": "w1", "agents": []}]})
+    monkeypatch.setattr(orchestrate, "_me_live_ok", lambda *a: True)
+    cards = {r["card"]: ws_state.load(r["card"])}
+    assert orchestrate.phase_me([r], cards) == ["footer"]
+    first = decisions.load()[-1]
+    r["next"]["step"] = "merge"
+    (asks.STATE / "last.json").write_text(json.dumps({"rows": [r]}))
+    assert orchestrate.phase_me([r], cards) == []
+    assert len(decisions.load()) == 1 and decisions.is_open(decisions.load()[0]) and decisions.load()[0]["id"] == first["id"]
+    r["mr"]["sha"] = "f" * 40  # a new commit is a new situation: asked afresh
+    (asks.STATE / "last.json").write_text(json.dumps({"rows": [r]}))
+    assert orchestrate.phase_me([r], cards) == ["footer"] and not decisions.is_open(decisions.load()[0])
+
+
 def test_write_for_asks_though_the_model_is_sure_of_an_answer_greenlight_could_give_itself(member, monkeypatch):
     """The real ping, no stand-in: an open question with no answers of its own is written again by the model, which is sure of
     an answer Greenlight could give itself. Answered for you, it would be filed under Answered, never on the puck: write_for asks."""
