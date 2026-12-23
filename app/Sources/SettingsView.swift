@@ -44,10 +44,11 @@ struct VisualTile: View {
     @FocusState private var focused: Bool
     var body: some View {
         let on = c.voice.thinkingVisual == v, hover = c.hint == v.name
+        let animate = c.voice.thinkingMotion && (hover || focused)
         Button { c.voice.thinkingVisual = v; c.objectWillChange.send() } label: {
             VStack(spacing: DS.Space.s4) {
                 Group {
-                    if c.settingsOpen { VisualPreview(id: v.rawValue, dark: isDark, motion: c.voice.thinkingMotion) }
+                    if c.settingsOpen { VisualPreview(id: v.rawValue, dark: isDark, motion: animate) }
                     else { Color.clear }
                 }.frame(width: 72, height: 48).clipShape(RoundedRectangle(cornerRadius: DS.Radius.sm))
                     .overlay(RoundedRectangle(cornerRadius: DS.Radius.sm).stroke(on ? fg : hover || focused ? edge : line, lineWidth: on ? 2 : 1))
@@ -58,6 +59,7 @@ struct VisualTile: View {
     }
 }
 /// A tile's preview: stage.html showing one visual alone. No message handlers, and it takes no clicks (the tile does).
+/// Non-hovered/inactive tiles render a static preview (`still=1` + paused) instead of spinning 5 concurrent 60fps rAF loops.
 struct VisualPreview: NSViewRepresentable {
     let id: String, dark: Bool, motion: Bool  // dark & motion: inputs, so changes reach updateNSView
     final class Still: WKWebView {
@@ -73,7 +75,10 @@ struct VisualPreview: NSViewRepresentable {
     }
     func updateNSView(_ w: WKWebView, context: Context) {
         w.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
-        if let s = w as? Still, s.lastMotion != motion { load(s) }
+        if let s = w as? Still, s.lastMotion != motion {
+            load(s)
+            s.setPagePaused(!motion)
+        }
     }
     static func dismantleNSView(_ w: WKWebView, coordinator: ()) {
         w.stopLoading()

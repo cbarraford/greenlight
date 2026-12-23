@@ -416,6 +416,42 @@ enum TreesPolicy {
     static let pokeWait: TimeInterval = 6  // a poke no frame answered by then (an older host's dash.py, a stream stuck mid-frame): fetch
     static let firstRetry: TimeInterval = 10  // a host that never listed, the sidebar empty: the tick asks again this often
     static let visitFresh: TimeInterval = 5  // going down, with no live stream: a list this fresh is kept
+    static let staleBackoff: [TimeInterval] = [30, 60, 300]  // exponential backoff for repeated stale/down tick fetches
+}
+
+/// Effective tick interval for stale/down `dash.py trees` fetches: backs off 30s -> 60s -> 300s on consecutive stale fetches.
+func staleTreesInterval(base: TimeInterval, consecutiveStaleFetches: Int) -> TimeInterval {
+    guard base.isFinite, base > 0 else { return base }
+    let idx = min(max(0, consecutiveStaleFetches), TreesPolicy.staleBackoff.count - 1)
+    return max(base, TreesPolicy.staleBackoff[idx])
+}
+
+/// Tracks exponential backoff for restarting silent/hung `dash.py stream` processes (30s -> 60s -> 120s -> 300s).
+struct StreamRestartBackoff {
+    static let silentThreshold: TimeInterval = 30
+    static let schedule: [TimeInterval] = [30, 60, 120, 300]
+    private(set) var attempts = 0
+    private(set) var lastRestartAt = Date.distantPast
+
+    var nextCooldown: TimeInterval {
+        Self.schedule[min(attempts, Self.schedule.count - 1)]
+    }
+
+    mutating func shouldRestart(frameAt: Date, running: Bool, now: Date) -> Bool {
+        guard running, now.timeIntervalSince(frameAt) > Self.silentThreshold else { return false }
+        if attempts > 0 {
+            let cooldown = Self.schedule[min(attempts - 1, Self.schedule.count - 1)]
+            guard now.timeIntervalSince(lastRestartAt) >= cooldown else { return false }
+        }
+        attempts += 1
+        lastRestartAt = now
+        return true
+    }
+
+    mutating func reset() {
+        attempts = 0
+        lastRestartAt = .distantPast
+    }
 }
 /// Whether one host's trees need a `dash.py trees` fetch now. Never while its stream is live (running, a current frame within
 /// staleAfter): the stream's next frame carries any change, and an action pokes it for that frame at once. A fetch only for a
@@ -760,12 +796,14 @@ struct DashStreamState {
     }
 
     /// Caches `mr.verify.thumbs` keyed by `thumbs_hash` and restores omitted `thumbs` from cache.
-    /// Returns `false` if a puck omitted `thumbs` with an unknown `thumbs_hash` (caller must resync).
-    private mutating func hydrateThumbs(in pucks: inout [[String: Any]]) -> Bool {
+    /// Returns `false` if a delta puck omitted `thumbs` with an unknown `thumbs_hash` while inline thumbs are active (caller must resync).
+    /// When board snapshots omit inline `mr.verify.thumbs` (loaded on-demand via `dash.py page`), full frames and thumb-less streams succeed cleanly.
+    private mutating func hydrateThumbs(in pucks: inout [[String: Any]], requireCached: Bool) -> Bool {
         // Stage cache changes until every reference has resolved. A rejected frame may
         // be followed by more traffic before the resync throttle allows a restart.
         var supplied = [String: Any]()
         var touches = [(String, Any)]()
+        let enforceCache = requireCached && !thumbsCache.isEmpty
         for i in pucks.indices {
             guard var mr = pucks[i]["mr"] as? [String: Any],
                   var verify = mr["verify"] as? [String: Any],
@@ -778,7 +816,7 @@ struct DashStreamState {
                 verify["thumbs"] = cached
                 mr["verify"] = verify
                 pucks[i]["mr"] = mr
-            } else {
+            } else if enforceCache {
                 return false
             }
         }
@@ -828,7 +866,7 @@ struct DashStreamState {
         if let base = frame["base_seq"] as? Int, base != lastSeq { return .resyncNeeded }
         var boardChanged = false
         if var pucks = frame["pucks"] as? [[String: Any]] {
-            guard hydrateThumbs(in: &pucks) else { return .resyncNeeded }
+            guard hydrateThumbs(in: &pucks, requireCached: true) else { return .resyncNeeded }
             snap["pucks"] = pucks
             boardChanged = true
         }
@@ -871,7 +909,7 @@ struct DashStreamState {
             return .error(frame, basement: basement)
         }
         if var pucks = frame["pucks"] as? [[String: Any]] {
-            guard hydrateThumbs(in: &pucks) else { return .resyncNeeded }
+            guard hydrateThumbs(in: &pucks, requireCached: false) else { return .resyncNeeded }
             frame["pucks"] = pucks
         }
         advance(frame)

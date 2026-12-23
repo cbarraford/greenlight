@@ -26,11 +26,14 @@ final class TermBridgePool {
         private var qClosed = false
         var maxInput = 1024 * 1024  // older bridges have a 1 MiB queue
         var panes = [String: PaneHooks]()
+        var sendOverride: (([String: Any]) -> Void)?
         init(host: String, proc: Process, inHandle: FileHandle, reader: PipeReader) {
             self.host = host; self.proc = proc; self.inHandle = inHandle; self.reader = reader
         }
         func send(_ obj: [String: Any]) {
-            guard !closed, JSONSerialization.isValidJSONObject(obj),
+            guard !closed else { return }
+            if let sendOverride { sendOverride(obj); return }
+            guard JSONSerialization.isValidJSONObject(obj),
                   var raw = try? JSONSerialization.data(withJSONObject: obj, options: .withoutEscapingSlashes) else { return }
             raw.append(10)
             let payload = raw, h = inHandle
@@ -75,6 +78,24 @@ final class TermBridgePool {
     }
 
     static func hostKey(_ h: String) -> String { isLocalHost(h) ? "local" : h }
+
+    /// Warm hint to send immediately when a bridge reaches `ready`: replays `lastWarm` if recorded,
+    /// otherwise primes a warm shell for local and primary remote hosts so the first pane open hits warm.
+    static func readyWarmHint(hostKey: String, primaryHost: String, lastWarm: [String: String]?) -> [String: String]? {
+        if let lastWarm { return lastWarm }
+        if hostKey == "local" || hostKey == Self.hostKey(primaryHost) {
+            return ["op": "warm", "cwd": "", "from": ""]
+        }
+        return nil
+    }
+
+    /// Warm hint to replenish immediately after `open()` consumes a standby shell on a host.
+    static func warmHintAfterOpen(cwd: String, from: String, existing: [String: String]?) -> [String: String] {
+        if !cwd.isEmpty || !from.isEmpty || existing == nil {
+            return ["op": "warm", "cwd": cwd, "from": from]
+        }
+        return existing ?? ["op": "warm", "cwd": cwd, "from": from]
+    }
 
     /// A `pane_open` `why` token: why a pane can't open on its host's bridge right now.
     static func skipReason(exists: Bool, ready: Bool, cooldownUntil: Date?, now: Date) -> String {
@@ -202,7 +223,10 @@ final class TermBridgePool {
                             b.send(["op": "config", "tmux_opts": App.tmuxOpts, "hooks": App.paneRecorderHooks(for: b.host),
                                     "tmux_mark": "\u{1b}]6973;greenlight-tmux\u{07}", "run_mark": "\u{1b}]6973;greenlight-run\u{07}",
                                     "fresh_mark": "\u{1b}]6973;greenlight-fresh\u{07}"])
-                            if let hint = self.lastWarm[b.host] { b.send(hint) }
+                            if let hint = Self.readyWarmHint(hostKey: b.host, primaryHost: host, lastWarm: self.lastWarm[b.host]) {
+                                self.lastWarm[b.host] = hint
+                                b.send(hint)
+                            }
                             b.send(["op": "metrics"])
                         case let .opened(id, warm):
                             b.panes[id]?.onOpened(warm)
@@ -276,7 +300,27 @@ final class TermBridgePool {
         b.panes[id] = hooks
         paneBridge[id] = b
         b.send(["op": "open", "id": id, "session": session, "cwd": cwd, "cols": cols, "rows": rows, "run": run, "from": from])
+        let replenish = Self.warmHintAfterOpen(cwd: cwd, from: from, existing: lastWarm[key])
+        lastWarm[key] = replenish
+        b.send(replenish)
         return true
+    }
+
+    /// Registers a mock ready bridge for offline unit tests (never spawns a subprocess).
+    func registerReadyBridgeForTesting(host targetHost: String, primaryHost: String = host, onSend: @escaping ([String: Any]) -> Void) {
+        let key = Self.hostKey(targetHost)
+        let pipe = Pipe()
+        let reader = PipeReader(pipe.fileHandleForReading, on: DispatchQueue(label: "greenlight.termbridge.test")) { _ in }
+        reader.cancel()
+        let b = Bridge(host: key, proc: Process(), inHandle: pipe.fileHandleForWriting, reader: reader)
+        b.sendOverride = onSend
+        b.ready = true
+        b.wasReady = true
+        bridges[key] = b
+        if let hint = Self.readyWarmHint(hostKey: key, primaryHost: primaryHost, lastWarm: lastWarm[key]) {
+            lastWarm[key] = hint
+            b.send(hint)
+        }
     }
 
     func inputLimit(id: String) -> Int { paneBridge[id]?.maxInput ?? Self.maxInput }

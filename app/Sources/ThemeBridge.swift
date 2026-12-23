@@ -97,9 +97,13 @@ let fontChoices = ["System", "SF Mono", "Menlo", "Monaco", "JetBrains Mono", "Fi
                    "IBM Plex Mono", "Iosevka", "Berkeley Mono", "Geist Mono", "Inter", "Helvetica Neue", "Avenir Next"]
     .filter { ["System", "SF Mono"].contains($0) || NSFontManager.shared.availableFontFamilies.contains($0) }
 
+/// Monotonic revision bumped whenever any theme, accent, terminal theme, or custom colour changes,
+/// so `App.themeVars()` skips rebuilding/sorting CSS dictionaries on every tick.
+var themeRevision: UInt64 = 0
+
 func named(_ key: String, _ fallback: String) -> Theme { themes.first { $0.name == (ud.string(forKey: key) ?? fallback) } ?? themes[0] }
-var darkTheme = named("darkTheme", "Greenlight")
-var lightTheme = named("lightTheme", "GitHub Light")
+var darkTheme = named("darkTheme", "Greenlight") { didSet { themeRevision &+= 1 } }
+var lightTheme = named("lightTheme", "GitHub Light") { didSet { themeRevision &+= 1 } }
 /// Settings › Appearance › Appearance (§2.2): "auto" follows macOS (the default); "light" or "dark" overrides it for every
 /// window, through NSApp.appearance. No window or floor forces its own.
 var appearanceMode: String { ud.string(forKey: "appearance") ?? "auto" }
@@ -108,7 +112,7 @@ var isDark: Bool { appearanceMode == "auto" ? NSApp.effectiveAppearance.bestMatc
 /// The terminal canvas's theme for the current appearance (§2.5: named themes style the terminal only).
 var theme: Theme { isDark ? darkTheme : lightTheme }
 /// The accent's id ("signal", "teal", "graphite"); a stored pre-redesign swatch migrates once.
-var accentName = ud.string(forKey: "accentName").flatMap { n in accents.contains { $0.id == n } ? n : nil } ?? migratedAccent(ud.string(forKey: "accent"))
+var accentName = ud.string(forKey: "accentName").flatMap { n in accents.contains { $0.id == n } ? n : nil } ?? migratedAccent(ud.string(forKey: "accent")) { didSet { themeRevision &+= 1 } }
 /// The chosen preset accent in a theme, before any Advanced accent override.
 func baseAccent(_ t: DSTheme) -> AccentSet { let all = themeAccents(t); return all.first { $0.id == accentName } ?? all[0] }
 var baseAccentSet: AccentSet { baseAccent(themeSet) }
@@ -133,10 +137,10 @@ func themeAccent(_ t: DSTheme, surface surf: DSColor) -> AccentSet {
     )
 }
 /// Settings › Appearance › Theme (brand/DESIGN.md §2.6): Forest (the default), Night shift or Phosphor.
-var themeName = ud.string(forKey: "themeName").flatMap { n in DSPalette.themes.contains { $0.id == n } ? n : nil } ?? DSPalette.themes[0].id
+var themeName = ud.string(forKey: "themeName").flatMap { n in DSPalette.themes.contains { $0.id == n } ? n : nil } ?? DSPalette.themes[0].id { didSet { themeRevision &+= 1 } }
 var themeSet: DSTheme { DSPalette.themes.first { $0.id == themeName } ?? DSPalette.themes[0] }
 /// Settings › Appearance › Advanced: key colours over the theme, per appearance ("light"/"dark" → key → "RRGGBB").
-var customColors: [String: [String: String]] = cleanCustomColors(ud.dictionary(forKey: "themeColors"))
+var customColors: [String: [String: String]] = cleanCustomColors(ud.dictionary(forKey: "themeColors")) { didSet { themeRevision &+= 1 } }
 
 /// One Advanced colour entry (brand/DESIGN.md §2.6): single source of truth for validation, CSS, Swift palette and Settings.
 struct CustomColorSpec {
@@ -299,6 +303,7 @@ func applyTheme() {
     DS.palette = themedPalette(themeSet)
     DS.contrast = themeSet.contrast
     DS.graphite = themeSet.graphite
+    themeRevision &+= 1
 }
 
 /// Warning when Advanced colours put text or secondary text under 4.5:1 on the background or cards, in either appearance.
