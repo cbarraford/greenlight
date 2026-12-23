@@ -296,15 +296,15 @@ extension App {
 
     func setChat(hidden: Bool) { setChat(primaryCenter, hidden: hidden) }
 
-    /// Taking the keys selects the composer's text, so the next key would replace the draft: once `chat`'s field has them, its cursor
-    /// goes after the text. SwiftUI hands the keys over in a later update, so it looks again for up to a second.
+    /// Taking the keys selects the composer's text, so the next key would replace the draft: the cursor goes after it, in the same turn as
+    /// the keys arrive. Laying the chat out runs SwiftUI's pending update (typeTick's focus); should that take longer, it looks again for up to a second.
     static func cursorToEnd(in chat: NSView, tries: Int = 50) {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) { [weak chat] in
-            guard let chat else { return }
-            if let tv = chat.window?.firstResponder as? NSTextView, tv.isDescendant(of: chat) {
-                tv.setSelectedRange(NSRange(location: (tv.string as NSString).length, length: 0))
-            } else if tries > 1 { cursorToEnd(in: chat, tries: tries - 1) }
+        chat.layoutSubtreeIfNeeded()
+        if let tv = chat.window?.firstResponder as? NSTextView, tv.isDescendant(of: chat) {
+            return tv.setSelectedRange(NSRange(location: (tv.string as NSString).length, length: 0))
         }
+        guard tries > 1 else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) { [weak chat] in if let chat { cursorToEnd(in: chat, tries: tries - 1) } }
     }
 
     func popChat(_ center: CenterWindowController, out: Bool) {

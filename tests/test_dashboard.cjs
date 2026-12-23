@@ -1492,6 +1492,12 @@ test("Loft: one MR open in two workspaces is one part, and search works while a 
     await p.click(".lftt .lftname");
     assert.deepEqual([await p.textContent(".lfthead h1"), await p.evaluate(() => ui.q)], ["Pick a store", ""], "opening a match ends the search");
     await p.evaluate(() => { ui.q = "nothing like it"; renderMain() });
+    await p.evaluate(s => { ui.q = ""; mc.update(s) }, {...s, scanned: 2, pucks: [base, {...puck("base-copy", "Base", "waiting"), mr: base.mr}]});
+    await p.click(".lftcard button:has-text('Answer…')");
+    await p.keyboard.press("z"); await p.keyboard.press("Escape");  // snoozed in the queue
+    assert.equal(await p.locator(".lftcard").count(), 0);
+    assert.deepEqual([await p.textContent(".lftt .pill"), await p.textContent(".lfthead h1")], ["Needs you", "One goal needs you"], "the copy still waits on you");
+    await p.evaluate(() => { ui.q = "nothing like it"; renderMain() });
     await p.click(".lftnone button:has-text('Search in Center')");
     assert.equal(await p.locator(".lft").count(), 0);
     assert.deepEqual(p._errs, []);
@@ -1541,7 +1547,8 @@ test("Loft: the floor bar goes up to it and back down to the Center view you lef
       await w.evaluate(s => mc.update(s), loftSnap());
       return w;
     };
-    const main = await open("main"), other = await open("l1:2");
+    const main = await open("main"), other = await open("l1:2"), third = await open("l1:3");  // third: on Overview, never switched
+    await third.evaluate(() => mc.floor("loft"));
     await main.click("#bar .seg button[data-view=list]");
     await main.evaluate(() => mc.floor("loft"));
     await main.click(".lftt .lftname:has-text('Part 1')");
@@ -1552,6 +1559,11 @@ test("Loft: the floor bar goes up to it and back down to the Center view you lef
     assert.equal(await again.textContent(".lfthead h1"), "Part 1", "the goal that was open");
     await again.evaluate(() => mc.floor("greenlight"));
     assert.equal(await again.getAttribute("#bar .seg button[data-view=list]", "aria-pressed"), "true", "its own Center view, not the other window's");
+    const st3 = await third.evaluate(() => dashSnapState());
+    await third.close();
+    const back = await open("l1:3", st3);
+    await back.evaluate(() => mc.floor("greenlight"));
+    assert.equal(await back.getAttribute("#bar .seg button[data-view=overview]", "aria-pressed"), "true", "not the main window's List");
   } finally { await ctx.close() }
 });
 test("Loft: a campaign is one goal, its merged members counted even with no workspace left", async page => {
@@ -1593,8 +1605,13 @@ test("Loft: a workspace is Chief's whichever host's copy shows, and taking a goa
     assert.equal(await p.textContent(".lfthead p"), "Chief is driving 1 of 1 goal");
     await p.click(".lftt .lftname"); await p.click("#lft-pause");
     assert.deepEqual((await posts(p, "fullsend")).map(m => [m.name, m.op, m.host]), [["twin", "off", "srv"]]);
+    const ping = {id: "q5", text: "Which store?", options: ["Redis", "SQLite"], ws: ["twin"], ts: 1, host: "local"};  // both copies ask: the server's stands for it, the Mac's question is still its own
+    await p.evaluate(([s, ping]) => { ui.goal = null; ui.fsing = {}; ui.fsTwinOf = {}; mc.update(s); mc.decisions({pings: [ping]}) }, [{...s, scanned: 3, pucks: [{...puck("twin", "Twin", "waiting"), full_send: true, _runHost: "srv", path: "/srv/twin"}, s.pucks[1]]}, ping]);
+    await p.click(".lftt .lftname");
+    assert.equal(await p.locator(".lftcard", {hasText: "Which store?"}).count(), 1);
+    await p.evaluate(() => mc.decisions({pings: []}));
     const base = loftSnap().pucks.find(x => x.name === "base");
-    await p.evaluate(s => { ui.goal = null; window.__posts = []; mc.update(s) }, {...s, scanned: 2, pucks: [base, {...base, name: "base-2", path: "/w/base-2"}]});
+    await p.evaluate(s => { ui.goal = null; window.__posts = []; mc.update(s) }, {...s, scanned: 4, pucks: [base, {...base, name: "base-2", path: "/w/base-2"}]});
     await p.click(".lftt .lftname"); await p.click("#lft-pause");
     assert.deepEqual((await posts(p, "fullsend")).map(m => [m.name, m.op]), [["base", "off"], ["base-2", "off"]]);
     assert.deepEqual(p._errs, []);

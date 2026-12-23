@@ -477,7 +477,6 @@ def new_goal(ui, a):
             assert ui.action("press", steps=[f"keys@{target}"])["ok"]  # the page has the keys: the click has to move them
             assert ui.native_click(target, "#lft-new")["ok"]
             wait(lambda: not seen(who)["chat"]["hidden"] and keys(who) == "text", what=f"New goal… opens {target}'s chat with the keys")
-            time.sleep(0.1)  # a hand's way from the mouse to the keys: the cursor goes after the text a moment after the keys arrive
             assert ui.action("press", steps=[f"key:{c}@{target}" for c in text])["ok"]
             wait(lambda: seen(who)["draft"] == want, what=f"{target}'s composer holds {want!r}, not {seen(who)['draft']!r}")
         assert (seen(twin)["draft"], seen(twin)["chat"]["hidden"]) == was, "the other window's chat is left alone"

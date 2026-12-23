@@ -5372,7 +5372,6 @@ const goalTitle = p => {  // what it's for, without the forge's shorthand: "Draf
   return cap(t.trim() || raw);
 };
 const gone = p => p.state === "done" || ["merged", "closed"].includes(p.mr?.state);
-const mine = p => p.mr?.role !== "review" && !["review", "automation"].includes(p.step) && !!(p.goal || p.campaign || fsOn(p));
 const TRUNK = /^(main|master|develop|trunk)$/;
 const GOAL_KINDS = {needs: ["needs-fill", "Needs you"], off: ["crashed", "Off track"], move: ["your-move", "Your move"], track: ["working", "On track"], quiet: ["waiting", "Quiet"]};
 function goalSets(ps){  // rows that are one goal: the same campaign, the same MR, or MRs stacked on each other's branch
@@ -5400,7 +5399,7 @@ function goalOff(live, usual, now){  // what's off right now, in plain words, or
 const GOAL_SAY = {mr_open: "Being built", ci_green: "Waiting on checks", no_conflicts: "Catching up with other changes", verified: "Being tested", review_bot: "Waiting on the review bot", reviewed: "Being reviewed",
   milestone: "Almost ready for review", ready: "Almost ready for review", threads: "Working through review comments", approved: "Waiting for a reviewer", merge: "About to merge"};
 const WAITS = new Set(["ci_green", "review_bot", "approved"]);  // what goes on with nobody on it: anything else is just waiting for someone
-const askOn = (it, p) => it.wsAll ? it.wsAll.includes(p.name) && askedHere(it.asker, p) : it.path ? it.path === p.path : it.ws === p.name;  // a ping can name several: each of them has it
+const askOn = (it, p) => arr(ui.snap?.pucks).some(q => fsTwin(q) === fsTwin(p) && (it.wsAll ? it.wsAll.includes(q.name) && askedHere(it.asker, q) : it.path ? it.path === q.path : it.ws === q.name));  // on either host's copy of it; a ping can name several workspaces: each of them has it
 function goalPart(p, asks, usual, now){  // one workspace of a goal: {kind, say}. The goal takes its most urgent part's, so the two never disagree
   const own = asks.filter(it => askOn(it, p)), off = !gone(p) && goalOff([p], usual, now), busy = p.agent?.state === "working";
   if (own.some(it => it.tier !== "land") || !gone(p) && (asking(p) || p.state === "needs")) return {kind: "needs", say: "Waiting on your answer"};
@@ -5413,6 +5412,7 @@ function goalPart(p, asks, usual, now){  // one workspace of a goal: {kind, say}
 const movedAt = p => num(newest(arr(p.activity))[0]?.ts) || Date.parse(p.mr?.updated_at || "") / 1000 || 0;
 function loftGoals(){  // {goals, reviews}: every goal of yours in this window's projects, most urgent first
   const view = wsKeys(inView), best = new Map(), now = Date.now() / 1000, fs = fsKeys(), driven = p => fs.has(fsTwin(p));  // driven: its workspace is Chief's, whichever host's copy stands for it
+  const mine = p => p.mr?.role !== "review" && !["review", "automation"].includes(p.step) && !!(p.goal || p.campaign || driven(p));
   for (const p of arr(ui.snap?.pucks)) { const k = fsTwin(p), q = best.get(k); if (view.has(k) && (!q || fsStand(p) > fsStand(q))) best.set(k, p) }
   const all = [...best.values()].filter(p => !isParked(p) || driven(p)), usual = fsUsual(all.filter(isFS), now), queue = dqLive(), asks = dqRanked(queue).filter(it => it.tier !== "info"), rank = [...Object.keys(GOAL_KINDS), "done"];
   const urgent = xs => xs.sort((a, b) => rank.indexOf(a.kind) - rank.indexOf(b.kind))[0];
@@ -5421,7 +5421,7 @@ function loftGoals(){  // {goals, reviews}: every goal of yours in this window's
     for (const p of every) { const k = mrKey(p) || fsTwin(p); copies.set(k, [...(copies.get(k) || []), p]) }
     const ps = [...copies.values()].map(cs => {  // one MR open in two workspaces is one part: the copy Chief drives stands for it, and a question on either shows
       const p = cs.find(driven) || cs.find(p => !gone(p)) || cs[0];
-      part.set(p, urgent(cs.filter(c => c === p || !driven(p) || asks.some(it => askOn(it, c))).map(c => goalPart(c, asks, usual, now))));
+      part.set(p, urgent(cs.map(c => ({c, ...goalPart(c, asks, usual, now)})).filter(({c, kind}) => c === p || !driven(p) || kind === "needs" || asks.some(it => askOn(it, c)))));  // needs: one you snoozed isn't in asks
       return p;
     });
     const live = ps.filter(p => !gone(p)), chief = live.filter(driven), items = asks.filter(it => every.some(p => askOn(it, p)));
@@ -7756,7 +7756,7 @@ function render(){
   const ae = document.activeElement, q = document.hasFocus() && ae && ["q", "areply", "preply", "aother"].includes(ae.id) && ae.id;
   const sel = q && [ae.selectionStart, ae.selectionEnd, ae.scrollTop];
   const driving = ui.page ? [] : fsPucks(), at = ui.view === "loft" ? "loft" : "greenlight";
-  if (at === "greenlight" && ui.seg !== ui.view) localSet("seg", ui.seg = ui.view);
+  if (at === "greenlight" && (ui.seg !== ui.view || ui.floorSaid !== at)) localSet("seg", ui.seg = ui.view);
   if (ui.floorSaid !== at) post({cmd: "floor", at: ui.floorSaid = at});  // the floor bar lights what the page shows
   topBar(driving); renderDock(true); renderPark(true); renderMain(driving.length > 0); footer(); renderFsBox(driving);
   syncToast();
