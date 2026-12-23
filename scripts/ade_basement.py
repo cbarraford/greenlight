@@ -772,8 +772,9 @@ def agent_worktree(path):
         return False
     if _AGENT_WORKTREE_RE.search(path):
         return True
-    home = harness.agy_home()  # AGY_HOME: git lists a checkout by its real path, however that spells the folder
-    return any(path.startswith(h + "/") and _AGY_WORKER_RE.match(path, len(h)) for h in (str(home), os.path.realpath(home)))
+    home = str(harness.agy_home())  # AGY_HOME: either path may go through a symlink, so compare the real ones too
+    return any(p.startswith(h + "/") and _AGY_WORKER_RE.match(p, len(h))
+               for p, h in ((path, home), (os.path.realpath(path) + "/", os.path.realpath(home))))
 
 
 class _WorktreePaths:
