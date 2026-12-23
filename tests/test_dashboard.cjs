@@ -9170,6 +9170,15 @@ test("relaunch state: saveState + mc.restoreState restore view, list scroll, sel
     await w2.evaluate(() => mc.paletteAction("view", "fullsend"));
     assert.equal(await w1.evaluate(() => localStorage.getItem("view")), "list", "main keeps its view key");
     assert.equal(await w2.evaluate(() => localStorage.getItem("w:l1:2:view")), "fullsend", "L1 scopes its view key");
+    // L1 goes to the Loft from its Overview, and the quit loses its localStorage: the way back down is its own, not the main window's List
+    await w2.evaluate(() => { mc.paletteAction("view", "overview"); mc.floor("loft"); mc.flushState() });
+    const savedLoft = (await posts(w2, "saveState")).at(-1).state;
+    await w2.evaluate(() => { localStorage.removeItem("w:l1:2:view"); localStorage.setItem("view", "list"); localStorage.setItem("seg", "list") });  // the app's windows share one store; these pages don't
+    await w2.reload();
+    await w2.evaluate(({st, s}) => { mc.update(s); mc.restoreState(st); mc.update(s) }, {st: savedLoft, s: SNAP});
+    assert.equal(await w2.evaluate(() => ui.view), "loft");
+    await w2.evaluate(() => mc.floor("greenlight"));
+    assert.equal(await w2.evaluate(() => ui.view), "overview", "down from the Loft to its own Overview");
 
     const bigSnap = {...SNAP, pucks: Array.from({length: 30}, (_, i) => puck(`ws-${i}`, `Goal ${i}`, i % 2 ? "working" : "idle"))};
     await w1.evaluate(s => window.mc.update(s), bigSnap);

@@ -7859,6 +7859,7 @@ function dashSnapState(){
   return {
     v: 1,
     view: ui.view,
+    seg: ui.seg,
     listBy: ui.listBy,
     listOnly: ui.listOnly || null,
     showDone: !!ui.showDone,
@@ -7894,6 +7895,7 @@ function scheduleDashSave(){
 function restoreDashState(st){
   if (!st || typeof st !== "object") return;
   if (VIEWS.includes(st.view)) { ui.view = st.view; localSet("view", st.view) }
+  if (VIEWS.includes(st.seg)) { ui.seg = st.seg; localSet("seg", st.seg) }  // the way down from the Loft: localStorage's can be lost at the quit, and falls back to the main window's
   if (["state", "project", "step"].includes(st.listBy)) { ui.listBy = st.listBy; localSet("listBy", st.listBy) }
   ui.listOnly = typeof st.listOnly === "string" && (LIST_GLANCE[st.listOnly] || STATE[st.listOnly]) ? st.listOnly : null;
   if (typeof st.showDone === "boolean") ui.showDone = st.showDone;
