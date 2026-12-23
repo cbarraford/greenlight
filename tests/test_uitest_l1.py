@@ -164,7 +164,7 @@ def own_floors(ui, a, b):
         was = floors_seen(ui)
         assert was[wid] == (True, False) and was["main"][1:] == (False, False), was
         for jump in (False, True):
-            assert ui.action("press", steps=[f"click:Floors#1@{target}"])["ok"]
+            assert ui.action("press", steps=[f"click:Floors#2@{target}"])["ok"]
             settle(ui, {**was, wid: (False, True)}, f"L1 {wid} down to its own Basement, in its place, no other window moved")
             wait(lambda: ui.state()["pendingFloor"] == [], what="its page has the floor it was asked for")
             tid = other(l1(ui), wid)["basement"]
@@ -175,7 +175,7 @@ def own_floors(ui, a, b):
                 ev = ui.eval(base, f"(term.ws({json.dumps(path)}, {{}}), 1)")
                 assert ev.get("result") == 1, ev
                 ui.wait_for(base, f"term.focusInfo().path === {json.dumps(path)}", timeout=15)
-            assert ui.action("press", steps=[f"click:Floors#0@{base}"])["ok"]
+            assert ui.action("press", steps=[f"click:Floors#1@{base}"])["ok"]
             settle(ui, was, f"up again to L1 {wid}, no other window moved")
         for step, down in ((f"toggle@{target}", True), (f"toggle@{base}", False), (f"toggle@{target}", True), (f"up@{base}", False)):
             assert ui.action("press", steps=[step])["ok"]
@@ -308,6 +308,7 @@ def queue_to_basement(ui, a):
         return s["upstairs"] and not s["riding"] and s["windows"]["dashboard"]["visible"] and not s["windows"]["terminal"]["visible"]
     down_and_up("dashboard", on_main)
     both_centers_up(ui, a, down_and_up, on_main)
+    new_goal(ui, a)
     l1_ways_down(ui, a, ws, on_a)
     subprocess.run(["tmux", "-L", ui.tmux_socket, "kill-session", "-t", "mc-uitest-dq"], capture_output=True)
     for t in ("dashboard", f"l1:{a}"):  # the board settles before the next step reads it
@@ -426,11 +427,64 @@ def both_centers_up(ui, a, down_and_up, on_main):
     ui.wait_for("terminal", "!document.body.classList.contains('noside')", timeout=15)
     assert ui.action("floorBar", window="terminal", to="greenlight")["ok"]
     wait(lambda: on_main(ui.state()), what="up after palette goBasement over main Center")
+    # Loft is the main Center's window on your goals: the floor bar follows its page both ways, and a floor below goes up to either
+    at = lambda f: wait(lambda: l1(ui)["main"]["floor"] == f and on_main(ui.state()), what=f"the main window's floor bar on {f}")
+    assert ui.action("floorBar", window="dashboard", to="loft")["ok"]
+    at("loft"); assert ui.eval("dashboard", "Boolean(document.querySelector('.lft h1'))")["result"] is True
+    assert ui.action("floorBar", window="dashboard", to="basement")["ok"]
+    wait(lambda: ui.state()["windows"]["terminal"]["visible"] and not ui.state()["windows"]["dashboard"]["visible"], what="down from Loft")
+    assert ui.action("floorBar", window="terminal", to="loft")["ok"]
+    at("loft")
+    assert ui.action("floorBar", window="dashboard", to="basement")["ok"]
+    wait(lambda: ui.state()["windows"]["terminal"]["visible"] and not ui.state()["windows"]["dashboard"]["visible"], what="down from Loft again")
+    assert ui.action("floorBar", window="terminal", to="greenlight")["ok"]
+    at("greenlight")
+    for back in ("palette", "up"):  # "Go to Greenlight Center" and ⌘⇧G name Center: they leave Loft, never just raise its window
+        palette_jump(ui, "dashboard", None, "action", "Loft", "appAct:goLoft")
+        at("loft")
+        if back == "palette":
+            palette_jump(ui, "dashboard", None, "action", "Greenlight Center", "appAct:goCenter")
+        else:
+            assert ui.action("press", steps=["up"])["ok"]
+        at("greenlight")
+    palette_jump(ui, "dashboard", None, "action", "Loft", "appAct:goLoft")
+    at("loft")
+    assert ui.eval("dashboard", "(toView('list'), 1)")["result"] == 1  # the page moves off Loft on its own (Show in Center): the bar follows
+    at("greenlight")
+    assert ui.eval("dashboard", "(toView('overview'), 1)")["result"] == 1
     a_down()
     assert ui.action("floorBar", window=base, to="greenlight")["ok"]
     wait(lambda: floors_seen(ui)[a] == (True, False) and on_main(ui.state()), what="up again to L1 a at last, the main Center as it was")
     print("ok  with both Centers up, L1 a's trip leaves the main window's floors be, and the main Center's b, Chief and floor bar go down to the main"
           " Basement and up to the main Center, leaving L1 a's Basement be; another window's palette goes up to it, and palette Go to Basement opens the sidebar")
+
+
+def new_goal(ui, a):
+    """The Loft's "New goal…", by a real click in each Center with its chat hidden: that window's chat opens with the goal started
+    and its composer has the keys, so what's typed next goes on from there; with something written already, a click leaves it be."""
+    seen = lambda who: l1(ui)["main"] if who == "main" else other(l1(ui), a)
+    keys = lambda who: ui.state()["keys"] if who == "main" else seen(who)["keys"]
+    for who, target in (("main", "dashboard"), ("a", f"l1:{a}")):
+        twin = "a" if who == "main" else "main"
+        assert seen(who)["draft"] == "", seen(who)["draft"]
+        was = (seen(twin)["draft"], seen(twin)["chat"]["hidden"])
+        assert ui.action("floorBar", window=target, to="loft")["ok"]
+        ui.wait_for(target, "Boolean(document.getElementById('lft-new')?.offsetWidth)", timeout=10)
+        if not seen(who)["chat"]["hidden"]:
+            assert ui.native_click(target, "#bar [aria-label='Hide the chat']")["ok"]
+        wait(lambda: seen(who)["chat"]["hidden"], what=f"{target}'s chat hidden")
+        for text, want in (("Tidy", "New goal: Tidy"), (" up", "New goal: Tidy up")):  # the second: a draft is there
+            assert ui.action("press", steps=[f"keys@{target}"])["ok"]  # the page has the keys: the click has to move them
+            assert ui.native_click(target, "#lft-new")["ok"]
+            wait(lambda: not seen(who)["chat"]["hidden"] and keys(who) == "text", what=f"New goal… opens {target}'s chat with the keys")
+            assert ui.action("press", steps=[f"key:{c}@{target}" for c in text])["ok"]
+            wait(lambda: seen(who)["draft"] == want, what=f"{target}'s composer holds {want!r}, not {seen(who)['draft']!r}")
+        assert (seen(twin)["draft"], seen(twin)["chat"]["hidden"]) == was, "the other window's chat is left alone"
+        assert ui.action("press", steps=[f"key:return@{target}"])["ok"]  # sent: the composer is empty again for the steps after this one
+        wait(lambda: seen(who)["draft"] == "" and seen(who)["chat"]["lastMsg"].startswith("Stub Chief reply"), what=f"{target}'s Chief answers the new goal")
+        assert ui.action("floorBar", window=target, to="greenlight")["ok"]
+        ui.wait_for(target, "!document.querySelector('.lft')", timeout=10)
+    print("ok  the Loft's New goal… opens its own window's hidden chat on \"New goal: \" with the keys, and keeps a draft")
 
 
 def l1_ways_down(ui, a, ws, on_a):
@@ -1003,9 +1057,31 @@ def main():
         wait(lambda: all(born(s) for s in a_sessions + b_sessions), what="both L1 Basements' shells up before the relaunch")
         was_born = {s: born(s) for s in a_sessions + b_sessions}
         print(f"    before relaunch: a's frame {other(l1(ui), a)['frame']}, screens {st['screens']}")
+        # L1 c goes to the Loft from the Overview it opened on; the main Center moves to List. Each has its own way back down (one store)
+        assert ui.eval(f"l1:{c}", "ui.view")["result"] == "overview"
+        assert ui.action("press", steps=[f"click:Floors#0@l1:{c}"])["ok"]
+        ui.wait_for(f"l1:{c}", "Boolean(document.querySelector('.lft h1'))", timeout=10)
+        assert ui.native_click("dashboard", "#bar .seg button[data-view=list]")["ok"]
+        ui.wait_for("dashboard", "ui.view === 'list'", timeout=10)
+        for page in (f"l1:{c}", "dashboard"):  # each page saves its view a moment later (longer in a covered window)
+            assert ui.eval(page, "(mc.flushState(), true)")["result"] is True
+        def saved_views():
+            f = ui.home / "app-support" / "dash-state.json"
+            d = json.loads(f.read_text()) if f.exists() else {}
+            return [d.get(k, {}).get("view") for k in (f"l1:{c}", "main")]
+        wait(lambda: saved_views() == ["loft", "list"], what="both windows' views on disk before the quit")
         ui.relaunch(keep_tmux=True)  # as a real quit, the Basements' shells live on in tmux
         assert {s: born(s) for s in a_sessions + b_sessions} == was_born, "the relaunch's quit ended the L1 Basements' shells"
         wait(lambda: l1(ui)["projectsLoaded"], what="the projects list after relaunch")
+        ui.wait_for(f"l1:{c}", "window.mc && Boolean(document.querySelector('.lft h1'))", timeout=20)
+        wait(lambda: other(l1(ui), c)["floor"] == "loft", what=f"L1 {c}'s floor bar on the Loft: a click on the floor it shows does nothing")
+        assert ui.action("press", steps=[f"click:Floors#1@l1:{c}"])["ok"]
+        ui.wait_for(f"l1:{c}", "ui.view !== 'loft'", timeout=10)
+        assert ui.eval(f"l1:{c}", "ui.view")["result"] == "overview", "down from the Loft on the main window's List, not its own Overview"
+        ui.wait_for("dashboard", "window.mc && ui.view === 'list' && Boolean(document.querySelector('#bar .seg button[data-view=overview]:not(:disabled)'))", timeout=20)
+        assert ui.native_click("dashboard", "#bar .seg button[data-view=overview]")["ok"]
+        ui.wait_for("dashboard", "ui.view === 'overview'", timeout=10)
+        print(f"ok  after relaunch L1 {c} is still on the Loft, and its floor bar goes down to its own Overview while the main Center was on List")
         st = l1(ui)
         # Issue #611: relaunching the same session restores dashboard's own saved frame from isolated support/session.json
         # (fresh sessions still ignore LEAKED_MAIN and keep paneWidth >= 400, verified at line 642).
@@ -1016,6 +1092,7 @@ def main():
         got = {o["id"]: o["only"] for o in st["others"]}
         assert got == {a: ["pauth"], b: ["pauth", "pmetrics"], c: ["pmetrics"]}, got
         assert st["main"]["only"] == ["pmetrics"], st["main"]
+        wait(lambda: {0, t, t2} <= set(terms(ui)), what="the terminal windows back (the main Basement is built a moment after launch)")
         assert {k: v for k, v in terms(ui).items() if k in (0, t, t2)} == {0: ["pauth"], t: ["pmetrics"], t2: ["pmetrics"]}, terms(ui)
         wait(lambda: term_only(ui, f"terminal:{t}") == ["pmetrics"], what=f"terminal {t} to come back on its projects")
         wait(lambda: term_only(ui, "terminal") == ["pauth"], what="the main window's Basement to come back on its own projects")

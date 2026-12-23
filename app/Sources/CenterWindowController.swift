@@ -201,6 +201,13 @@ extension App {
         center.isPrimary ? mainWebs : [center.web]
     }
 
+    /// Loft and Center share a window: moves `center`'s page to `f` when it's one of the two. False: a floor below, another window's.
+    @discardableResult func pageFloor(_ f: String, of center: CenterWindowController) -> Bool {
+        guard f == "loft" || f == "greenlight" else { return false }
+        center.web.dashboardJS.floor(f)
+        return true
+    }
+
     /// Builds the primary Center window (`id == 0`) lazily on first access.
     func makePrimaryWindow() -> NSWindow {
         let c = primaryCenter
@@ -215,6 +222,7 @@ extension App {
         w.animationBehavior = greenlight.rideTime > 0 ? .default : .none
         c.floor.at = "greenlight"; syncL1()
         let go: (String) -> Void = { [unowned self] f in  // down from Greenlight: the Basement or the Pipe
+            if pageFloor(f, of: primaryCenter) { return }
             floorDown(f, from: fluid); down(from: window)
         }  // fluid: the Basement follows it even when it's hidden (upstairs false)
         floorGo[ObjectIdentifier(w)] = (c.floor, go)
@@ -287,6 +295,17 @@ extension App {
     }
 
     func setChat(hidden: Bool) { setChat(primaryCenter, hidden: hidden) }
+
+    /// Taking the keys selects the composer's text, so the next key would replace the draft: the cursor goes after it, in the same turn as
+    /// the keys arrive. Laying the chat out runs SwiftUI's pending update (typeTick's focus); should that take longer, it looks again for up to a second.
+    static func cursorToEnd(in chat: NSView, tries: Int = 50) {
+        chat.layoutSubtreeIfNeeded()
+        if let tv = chat.window?.firstResponder as? NSTextView, tv.isDescendant(of: chat) {
+            return tv.setSelectedRange(NSRange(location: (tv.string as NSString).length, length: 0))
+        }
+        guard tries > 1 else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) { [weak chat] in if let chat { cursorToEnd(in: chat, tries: tries - 1) } }
+    }
 
     func popChat(_ center: CenterWindowController, out: Bool) {
         if !center.core.prompting { center.core.hint = "" }  // the pop knob moves out from under the cursor: no hover-exit comes
@@ -467,7 +486,7 @@ extension App {
         }
         l.floor.at = "greenlight"
         let go: (String) -> Void = { [unowned self] f in  // down to its own Basement or Pipe (issue 450); ponytail: a cut, the ride is the main window's
-            if let l = centers[id] { l1Down(l, to: f) }
+            if let l = centers[id], !pageFloor(f, of: l) { l1Down(l, to: f) }
         }
         floorGo[ObjectIdentifier(w)] = (l.floor, go)
         floorBar(w, Floors(s: l.floor, look: greenlight.chromeLook, pick: { [weak self, weak l] in if let l { self?.l1Pick(in: l) } }, go: go))

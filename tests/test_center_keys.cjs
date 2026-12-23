@@ -132,7 +132,7 @@ test("a refresh with the keys in the composer never focus()es the search field, 
   assert.deepEqual(await page.evaluate(() => [document.activeElement.id, document.activeElement.value, document.activeElement.selectionStart]), ["q", "bil", 1], "the search field didn't get the keys back, caret and all");
   await page.fill("#q", "");
   const FS = {...SNAP, pucks: SNAP.pucks.map(p => ({...p, full_send: true, full_send_since: 1700000000}))};
-  await page.evaluate(u => mc.update(u), FS); await page.click("#bar .seg button[data-view=fullsend]"); await page.focus(".fsrow");
+  await page.evaluate(u => mc.update(u), FS); await page.click("#fsbox"); await page.focus(".fsrow");
   const row = (await active(page)).id; assert.ok(row.startsWith("fs-"), row);
   await away(moved(FS, 4), moved(FS, 5));
   assert.equal((await active(page)).id, row, "the Full send row didn't get the keys back");

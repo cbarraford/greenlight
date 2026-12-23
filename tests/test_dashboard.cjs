@@ -1371,12 +1371,12 @@ test("connecting: after 15s with no update it says so, and Retry says hello to t
   assert.equal(await page.evaluate(() => CONN.refocus), false, "the refocus flag outlived its retry");
 });
 
-test("the bar offers Overview, List and Full send; a stored view that's gone (the old CI or tasks view) opens on Overview", async page => {
-  assert.deepEqual(await page.$$eval("#bar .seg button", es => es.map(e => e.textContent)), ["Overview", "List", "Full send"], "none in full send: no count");
-  for (const [view, on] of [["ci", "Overview"], ["tasks", "Overview"], ["list", "List"], ["fullsend", "Full send"]]) {
+test("the bar offers Overview and List; a stored view that's gone (the old CI or tasks view) opens on Overview", async page => {
+  assert.deepEqual(await page.$$eval("#bar .seg button", es => es.map(e => e.textContent)), ["Overview", "List"]);
+  for (const [view, on] of [["ci", ["Overview"]], ["tasks", ["Overview"]], ["list", ["List"]], ["fullsend", []]]) {
     const p = await boot(page.context().browser(), {view});
     try {
-      assert.deepEqual(await p.$$eval("#bar .seg button[aria-pressed=true]", es => es.map(e => e.textContent)), [on], view);
+      assert.deepEqual(await p.$$eval("#bar .seg button[aria-pressed=true]", es => es.map(e => e.textContent)), on, view);
       assert.deepEqual(p._errs, [], view);
     } finally { await p.close() }
   }
@@ -1390,6 +1390,637 @@ test("the bar offers Overview, List and Full send; a stored view that's gone (th
   assert.equal(await page.locator("#bar .seg button[data-view=tasks]").count(), 0);
   assert.equal(await page.locator("#chief-list").count(), 0);
   assert.deepEqual(page._errs, []);
+});
+/* ---------- Loft ---------- */
+const loftSnap = () => {
+  const now = Math.floor(Date.now() / 1000), mr = (iid, source_branch, target_branch, over) => ({iid, state: "opened", title: `Draft: feat(x): part ${iid} (#${iid})`, source_branch, target_branch, role: "author", ...over});
+  const idle = (n, goal, over) => ({...puck(n, goal, "idle"), ...over});
+  return {ts: 1, scanned: 1, pucks: [
+    puck("ask", "Pick a store", "waiting"),
+    {...puck("base", "Base", "working"), full_send: true, full_send_since: now - 7200, mr: mr(1, "b-one", "main"), activity: [{ts: now - 60, kind: "decided", step: "ci_green", summary: "Chief retried the job", ok: true}]},
+    idle("top", "Top", {mr: mr(2, "b-two", "b-one", {state: "merged"}), state: "done", activity: [{ts: now - 90, kind: "merge", summary: "Merged #2", ok: true}]}),
+    idle("quiet", "Quiet one"), idle("rev", "", {goal: "Review", step: "review", mr: mr(9, "x", "main", {role: "review"})}),
+    idle("parked", "Later", {hidden: true})]};
+};
+test("Loft: a row is a goal: stacked parts are one, reviews and quiet goals are counted, parked work is left out", async page => {
+  const p = await boot(page.context().browser(), {view: "loft"});
+  try {
+    await p.evaluate(s => mc.update(s), loftSnap());
+    assert.deepEqual(await p.$$eval(".lftt .lftname", es => es.map(e => e.textContent)), ["Pick a store", "Part 1"], "the forge's shorthand is gone, and what needs you is first");
+    assert.deepEqual(await p.$$eval(".lftt .pill", es => es.map(e => e.textContent)), ["Needs you", "On track"]);
+    assert.match(await p.textContent(".lftt tbody tr:nth-child(2) .lftdone"), /1 of 2 parts/);
+    assert.equal(await p.textContent(".lfthead h1"), "One answer needed");
+    assert.equal(await p.textContent(".lfthead p"), "Chief is driving 1 of 3 goals");
+    assert.match(await p.textContent(".lftrest"), /1 quiet goal of yours and 1 review/);
+    assert.match(await p.textContent(".lftship"), /Part 2/);
+    assert.match(await p.textContent(".lftcalls"), /Retried the job/);
+    assert.equal(await p.locator("#fsbox.on, #bar .seg:visible").count(), 0, "Center's own controls stay in Center");
+    assert.deepEqual((await posts(p, "floor")).map(m => m.at), ["loft"], "the floor bar hears it once");
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("Loft: a goal opens on its parts, Esc closes it, and handing it over or changing the confidence tells the app", async page => {
+  const p = await boot(page.context().browser(), {view: "loft"});
+  try {
+    await p.evaluate(s => mc.update(s), loftSnap());
+    await p.click(".lftt .lftname:has-text('Part 1')");
+    assert.match(await p.textContent(".lfthead p"), /Done when both parts are merged/);
+    assert.deepEqual(await p.$$eval(".lftt.parts .pill", es => es.map(e => e.textContent)), ["On track", "Done"]);
+    await p.keyboard.press("Escape");
+    assert.equal(await p.locator(".lftt.parts").count(), 0);
+    assert.equal(await p.evaluate(() => document.activeElement.textContent), "Part 1", "focus goes back to its row");
+    await p.click(".lftt tbody tr:first-child .lftc-by button");
+    assert.deepEqual((await posts(p, "fullsend")).map(m => [m.name, m.op]), [["ask", "on"]]);
+    await p.click("#lft-z-bold");
+    assert.equal((await posts(p, "fullsend")).at(-1).value, .5);
+    assert.equal(await p.getAttribute("#lft-z-bold", "aria-pressed"), "true");
+    await p.click("#lft-new");
+    assert.equal((await posts(p, "newGoal")).length, 1);
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("Loft: a question on one part shows on the goal, in its line and on that part", async page => {
+  const p = await boot(page.context().browser(), {view: "loft"});
+  try {
+    await p.evaluate(s => { mc.update(s); mc.decisions({pings: [{id: "q2", text: "Which store?", options: ["Redis", "SQLite"], ws: ["base"], ts: 1}]}) }, loftSnap());
+    const row = p.locator(".lftt tbody tr", {hasText: "Part 1"});
+    assert.deepEqual([await row.locator(".pill").textContent(), await row.locator(".lftsay").textContent()], ["Needs you", "Waiting on your answer"]);
+    await row.locator(".lftname").click();
+    assert.deepEqual(await p.$$eval(".lftt.parts tbody tr", es => es.map(e => [e.querySelector(".lftsay").textContent, e.querySelector(".pill").textContent])), [["Waiting on your answer", "Needs you"], ["Done", "Done"]]);
+    await p.keyboard.press("Escape");
+    await p.evaluate(() => mc.decisions({pings: [{id: "chat:1", ping: false, text: "Which store?", options: ["Redis", "SQLite"], ws: ["base"], ts: 1}]}));  // Chief's own, asked in its chat: nothing on the board says it waits
+    await p.locator(".lftcard", {hasText: "Which store?"}).locator("button:has-text('Details…')").click();
+    await p.keyboard.press("z"); await p.keyboard.press("Escape");
+    assert.deepEqual([await p.locator(".lftcard", {hasText: "Which store?"}).count(), await row.locator(".pill").textContent()], [0, "Needs you"], "snoozed: off the cards, still on you");
+    await p.evaluate(s => { const b = s.pucks.find(x => x.name === "base"); b.steward_drift = {kind: "target_changed", target: "next", sha: "abc", ts: 1}; mc.update({...s, scanned: 2}); mc.decisions({pings: []}) }, loftSnap());
+    await p.locator(".lftcard", {hasText: "Target changed"}).locator("button:has-text('Details…')").click();
+    await p.keyboard.press("z"); await p.keyboard.press("Escape");
+    assert.deepEqual([await p.locator(".lftcard", {hasText: "Target changed"}).count(), await row.locator(".pill").textContent()], [0, "Needs you"], "a paused Steward too");
+    await p.evaluate(s => { s.pucks.find(x => x.name === "top").state = "needs"; mc.update({...s, scanned: 3}); mc.decisions({pings: [{id: "chat:2", ping: false, text: "Keep the old flag?", options: ["Yes", "No"], ws: ["top"], ts: 2}]}) }, loftSnap());
+    await p.locator(".lftcard", {hasText: "Keep the old flag?"}).locator("button:has-text('Details…')").click();
+    await p.keyboard.press("z"); await p.keyboard.press("Escape");
+    assert.deepEqual([await p.locator(".lftcard", {hasText: "Keep the old flag?"}).count(), await row.locator(".pill").textContent()], [0, "Needs you"], "one about the part that merged too");
+    await p.evaluate(() => mc.decisions({pings: []}));
+    assert.notEqual(await row.locator(".pill").textContent(), "Needs you", "answered: nothing left on you");
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("Loft: the heading is never calmer than its rows or the queue", async page => {
+  const p = await boot(page.context().browser(), {view: "loft"});
+  try {
+    const say = (over, pings = []) => p.evaluate(([over, pings]) => { const s = window.__s; mc.update({...s, pucks: over}); mc.decisions({pings}); return document.querySelector(".lfthead h1").textContent }, [over, pings]);
+    const s = loftSnap(), quiet = s.pucks.find(x => x.name === "quiet"), base = s.pucks.find(x => x.name === "base");
+    await p.evaluate(s => { window.__s = s }, s);
+    assert.equal(await say([quiet, base]), "Nothing needs you");
+    assert.equal(await say([{...quiet, state: "crashed", agent: {...quiet.agent, state: "crashed"}}, base]), "One goal off track");
+    assert.equal(await say([{...quiet, state: "needs"}, base]), "One goal needs you", "a snoozed question still has its row");
+    assert.equal(await say([quiet, base], [{id: "fyi", text: "The nightly run finished", options: [], ts: 1}]), "No goal needs you", "a note in the queue");
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("Loft: a card keeps the suggested answer in view, writes out its deadline, and never shows half a risky choice", async page => {
+  const p = await boot(page.context().browser(), {view: "loft"});
+  try {
+    const at = Math.floor(Date.now() / 1000) + 1800, acts = n => p.$$eval(`.lftcard:nth-child(${n}) .lftacts button`, es => es.map(e => e.textContent));
+    await p.evaluate(([s, at]) => { mc.update(s); mc.decisions({pings: [{id: "q1", text: "Which store?", options: ["A", "B", "C", "D", "E"], ws: ["base"], ts: 1, suggest: {choice: "E"}, deadline: {at, label: "18:00", choice: "A"}}]}) }, [{...loftSnap(), pucks: loftSnap().pucks.slice(1)}, at]);
+    assert.deepEqual(await acts(1), ["A", "B", "E", "2 more choices…", "Ask Chief…"]);
+    assert.equal(await p.textContent(".lftcard .btn.primary"), "E");
+    assert.match(await p.textContent(".lftdue"), /I’ll do “A” at 18:00 .* unless you say otherwise/);
+    await p.evaluate(s => { mc.update(s); mc.decisions({approvals: [{id: "a1", ts: 1, calls: [{kind: "exec", tool: "Bash", what: "git push --force"}]}]}) }, {...loftSnap(), pucks: loftSnap().pucks.slice(1)});
+    assert.deepEqual(await acts(1), ["Answer…"], "never a Deny with nothing beside it, and no Ask Chief: a new message would expire the call");
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("Loft: one MR open in two workspaces is one part, and search works while a goal is open", async page => {
+  const p = await boot(page.context().browser(), {view: "loft"});
+  try {
+    const s = loftSnap(), base = s.pucks.find(x => x.name === "base");
+    s.pucks.push({...puck("base-copy", "Base", "idle"), mr: base.mr});
+    await p.evaluate(s => mc.update(s), s);
+    const row = p.locator(".lftt tbody tr", {hasText: "Part 1"});
+    assert.match(await row.locator(".lftdone").textContent(), /1 of 2 parts/);
+    assert.equal(await row.locator(".lftc-by").textContent(), "Chief", "the copy isn't offered to Chief a second time");
+    await row.locator(".lftname").click();
+    assert.equal(await p.locator(".lftt.parts tbody tr").count(), 2);
+    await p.evaluate(() => { ui.q = "store"; renderMain() });
+    assert.deepEqual(await p.$$eval(".lftt .lftname", es => es.map(e => e.textContent)), ["Pick a store"]);
+    await p.click(".lftt .lftname");
+    assert.deepEqual([await p.textContent(".lfthead h1"), await p.evaluate(() => ui.q)], ["Pick a store", ""], "opening a match ends the search");
+    await p.evaluate(() => { ui.q = "nothing like it"; renderMain() });
+    await p.evaluate(s => { ui.q = ""; mc.update(s) }, {...s, scanned: 2, pucks: [base, {...puck("base-copy", "Base", "waiting"), mr: base.mr}]});
+    await p.click(".lftcard button:has-text('Answer…')");
+    await p.keyboard.press("z"); await p.keyboard.press("Escape");  // snoozed in the queue
+    assert.equal(await p.locator(".lftcard").count(), 0);
+    assert.deepEqual([await p.textContent(".lftt .pill"), await p.textContent(".lfthead h1")], ["Needs you", "One goal needs you"], "the copy still waits on you");
+    await p.evaluate(() => { ui.q = "nothing like it"; renderMain() });
+    await p.click(".lftnone button:has-text('Search in Center')");
+    assert.equal(await p.locator(".lft").count(), 0);
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("Loft: the keys stay in the page when their control goes, and a goal's list comes back where it was", async page => {
+  const p = await boot(page.context().browser(), {view: "loft"});
+  try {
+    const s = loftSnap(), focused = () => p.evaluate(() => document.activeElement.id);
+    for (let i = 0; i < 40; i++) s.pucks.push({...puck("w" + i, "Goal " + i, "working")});
+    await p.evaluate(s => { mc.update(s); mc.decisions({pings: [{id: "q1", text: "Which store?", options: ["Redis", "SQLite"], ws: ["base"], ts: 1}]}) }, s);
+    await p.focus(".lftcard button:has-text('Redis')"); await p.keyboard.press("Enter");
+    assert.match(await focused(), /-more$|-open$|^tg-/, "after an answer: nothing that answers the next one");
+    const name = p.locator(".lftt .lftname", {hasText: "Goal 30"});
+    await name.scrollIntoViewIfNeeded();
+    const top = await p.evaluate(() => document.getElementById("main").scrollTop);
+    assert.ok(top > 0);
+    await name.click();
+    await p.click(".lftt.parts .lftname");
+    assert.match(await p.textContent("#bar .back"), /Goal$/);
+    await p.keyboard.press("Escape");
+    assert.match(await focused(), /^tp-/, "back on the part it was opened from");
+    await p.keyboard.press("Escape");
+    assert.equal(await p.evaluate(() => document.activeElement.textContent), "Goal 30");
+    assert.equal(await p.evaluate(() => document.getElementById("main").scrollTop), top);
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("Loft: the floor bar goes up to it and back down to the Center view you left; a relaunch keeps it", async page => {
+  const p = await boot(page.context().browser(), {view: "list"});
+  try {
+    await p.evaluate(() => mc.floor("loft"));
+    assert.equal(await p.locator(".lft").count(), 1);
+    assert.equal(await p.evaluate(() => dashSnapState().view), "loft");
+    await p.evaluate(() => mc.floor("greenlight"));
+    assert.equal(await p.getAttribute("#bar .seg button[data-view=list]", "aria-pressed"), "true");
+    assert.deepEqual((await posts(p, "floor")).map(m => m.at), ["greenlight", "loft", "greenlight"]);
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+  const ctx = await page.context().browser().newContext();  // a relaunch: the page loads again on what it stored, one store for every window
+  try {
+    const open = async (win, st) => {
+      const w = await ctx.newPage();
+      await w.addInitScript(() => { window.webkit = {messageHandlers: {mc: {postMessage: () => {}}}} });
+      await w.goto(PAGE + "?win=" + win);
+      if (st) await w.evaluate(st => mc.restoreState(st), st);
+      await w.evaluate(s => mc.update(s), loftSnap());
+      return w;
+    };
+    const main = await open("main"), other = await open("l1:2"), third = await open("l1:3");  // third: on Overview, never switched
+    await third.evaluate(() => mc.floor("loft"));
+    await main.click("#bar .seg button[data-view=list]");
+    await main.evaluate(() => mc.floor("loft"));
+    await main.click(".lftt .lftname:has-text('Part 1')");
+    await other.click("#bar .seg button[data-view=list]"); await other.click("#bar .seg button[data-view=overview]");
+    const st = await main.evaluate(() => dashSnapState());
+    await main.close();
+    const again = await open("main", st);
+    assert.equal(await again.textContent(".lfthead h1"), "Part 1", "the goal that was open");
+    await again.evaluate(() => mc.floor("greenlight"));
+    assert.equal(await again.getAttribute("#bar .seg button[data-view=list]", "aria-pressed"), "true", "its own Center view, not the other window's");
+    const st3 = await third.evaluate(() => dashSnapState());
+    await third.close();
+    const back = await open("l1:3", st3);
+    await back.evaluate(() => mc.floor("greenlight"));
+    assert.equal(await back.getAttribute("#bar .seg button[data-view=overview]", "aria-pressed"), "true", "not the main window's List");
+  } finally { await ctx.close() }
+});
+test("Loft: a campaign is one goal, its merged members counted even with no workspace left", async page => {
+  const p = await boot(page.context().browser(), {view: "loft"});
+  try {
+    const s = loftSnap(), camp = {id: "c1", title: "Move the billing store", members: 4, merged: 1}, mr = s.pucks.find(x => x.name === "base").mr;
+    const member = (n, iid) => ({...puck(n, "Member " + n, "working"), campaign: camp, mr: {...mr, iid, title: `Member ${n}`, source_branch: "c-" + n}});
+    s.pucks = [member("m1", 21), puck("alone", "Alone", "working"), member("m2", 22)];
+    await p.evaluate(s => mc.update(s), s);
+    assert.deepEqual((await p.$$eval(".lftt .lftname", es => es.map(e => e.textContent))).sort(), ["Alone", "Move the billing store"]);
+    assert.match(await p.locator(".lftt tbody tr", {hasText: "billing"}).locator(".lftdone").textContent(), /1 of 4 parts/);
+    await p.click(".lftt .lftname:has-text('billing')");
+    assert.deepEqual(await p.$$eval(".lftt.parts .lftname", es => es.map(e => e.textContent)), ["Member m1", "Member m2"]);
+    assert.match(await p.textContent(".lft"), /Done when all 4 parts are merged[\s\S]*2 more parts aren't listed/);
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("Loft: a question that names several goals' workspaces is on each of them", async page => {
+  const p = await boot(page.context().browser(), {view: "loft"});
+  try {
+    const s = loftSnap(); s.pucks = [puck("one", "Goal one", "working"), puck("two", "Goal two", "working"), puck("three", "Goal three", "working")];
+    const q = {id: "q9", text: "CI is down: wait or retry?", options: ["Wait", "Retry"], ws: ["one", "two"], ts: 1};
+    await p.evaluate(([s, q]) => { mc.update(s); mc.decisions({pings: [q]}) }, [s, q]);
+    for (const [g, n] of [["Goal one", 1], ["Goal two", 1], ["Goal three", 0]]) {
+      await p.click(`.lftt .lftname:has-text('${g}')`);
+      assert.equal(await p.locator(".lftcard").count(), n, g);
+      await p.keyboard.press("Escape");
+    }
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("Loft: a workspace is Chief's whichever host's copy shows, and taking a goal back takes every copy of its MR", async page => {
+  const p = await boot(page.context().browser(), {view: "loft"});
+  try {
+    const s = loftSnap(), t = {...puck("twin", "Twin", "working"), full_send: true, _runHost: "srv"};
+    s.pucks = [t, {...puck("twin", "Twin", "waiting"), _runHost: "local"}];
+    await p.evaluate(s => mc.update(s), s);
+    assert.deepEqual([await p.textContent(".lftt .pill"), await p.textContent(".lftt td.lftc-by")], ["Needs you", "Chief"], "never handed over a second time");
+    assert.equal(await p.textContent(".lfthead p"), "Chief is driving 1 of 1 goal");
+    await p.click(".lftt .lftname"); await p.click("#lft-pause");
+    assert.deepEqual((await posts(p, "fullsend")).map(m => [m.name, m.op, m.host]), [["twin", "off", "srv"]]);
+    const ping = {id: "q5", text: "Which store?", options: ["Redis", "SQLite"], ws: ["twin"], ts: 1, host: "local"};  // both copies ask: the server's stands for it, the Mac's question is still its own
+    await p.evaluate(([s, ping]) => { ui.goal = null; ui.fsing = {}; ui.fsTwinOf = {}; mc.update(s); mc.decisions({pings: [ping]}) }, [{...s, scanned: 3, pucks: [{...puck("twin", "Twin", "waiting"), full_send: true, _runHost: "srv", path: "/srv/twin"}, s.pucks[1]]}, ping]);
+    await p.click(".lftt .lftname");
+    assert.equal(await p.locator(".lftcard", {hasText: "Which store?"}).count(), 1);
+    await p.evaluate(() => mc.decisions({pings: []}));
+    await p.evaluate(s => { ui.goal = null; mc.update(s) }, {...s, scanned: 5, pucks: [{...puck("twin", "Twin", "idle"), state: "crashed", full_send: true, _runHost: "srv", path: "/srv/twin"}, s.pucks[1]]});
+    await p.click(".lftcard button:has-text('Answer…')"); await p.keyboard.press("z"); await p.keyboard.press("Escape");
+    assert.deepEqual([await p.locator(".lftcard").count(), await p.textContent(".lftt .pill")], [0, "Needs you"], "snoozed on one host, crashed on the other: it still waits on you");
+    const base = loftSnap().pucks.find(x => x.name === "base");
+    await p.evaluate(s => { ui.goal = null; window.__posts = []; mc.update(s) }, {...s, scanned: 6, pucks: [base, {...base, name: "base-2", path: "/w/base-2"}]});
+    await p.click(".lftt .lftname"); await p.click("#lft-pause");
+    assert.deepEqual((await posts(p, "fullsend")).map(m => [m.name, m.op]), [["base", "off"], ["base-2", "off"]]);
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("Loft: only what Chief chose itself is listed, and a merge is as old as its merge", async page => {
+  const p = await boot(page.context().browser(), {view: "loft"});
+  try {
+    const now = Math.floor(Date.now() / 1000), s = loftSnap(), base = s.pucks.find(x => x.name === "base"), top = s.pucks.find(x => x.name === "top");
+    base.activity = [["Chief chose: Retry"], ["You chose: Keep waiting"], ["Deadline default chose: Wait"], ["Chief chose: Close it", false]].map(([summary, ok = true]) => ({ts: now - 60, kind: "decided", step: "ci_green", summary, ok}));
+    const merged = (n, iid, ago) => ({...top, name: n, path: "/w/" + n, mr: {...top.mr, iid, title: n, source_branch: n, target_branch: "main", merged_at: ago == null ? null : new Date((now - ago) * 1000).toISOString()}, activity: [{ts: now - 60, kind: "stage", summary: "(new) → done", ok: true}]});
+    s.pucks = [base, merged("Fresh", 31, 3600), merged("Old", 32, 31 * 86400), merged("Unknown", 33, null)];
+    await p.evaluate(s => mc.update(s), s);
+    assert.deepEqual(await p.$$eval(".lftcalls b", es => es.map(e => e.textContent)), ["Chose: Retry"]);
+    assert.deepEqual(await p.$$eval(".lftship li span:first-of-type", es => es.map(e => e.textContent)), ["Fresh"]);
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("Loft: a second click on an answer never lands on what took its place", async page => {
+  const p = await boot(page.context().browser(), {view: "loft"});
+  try {
+    const q = (id, ws) => ({id, text: `Which store for ${ws}?`, options: ["Redis", "SQLite"], ws: [ws], ts: 1});
+    await p.evaluate(([s, pings]) => { mc.update(s); mc.decisions({pings}) }, [loftSnap(), [q("q1", "ask"), q("q2", "base"), q("q3", "quiet")]]);
+    const b = await p.locator(".lftcard:first-child button:has-text('Redis')").boundingBox();
+    await p.mouse.dblclick(b.x + b.width / 2, b.y + b.height / 2);
+    assert.deepEqual((await posts(p, "answerPing")).map(m => m.id), ["q1"]);
+    await p.waitForTimeout(450);
+    await p.click(".lftcard:first-child button:has-text('Redis')");
+    assert.deepEqual((await posts(p, "answerPing")).map(m => m.id), ["q1", "q2"], "a click of its own still answers");
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("Loft: an agent's old menu never answers its new question", async page => {
+  const p = await boot(page.context().browser(), {view: "loft"});
+  try {
+    const s = loftSnap(), acts = () => p.$$eval(".lftcard .lftacts button", es => es.map(e => e.textContent));
+    await p.evaluate(s => mc.update(s), s);
+    assert.deepEqual(await acts(), ["Answer…", "Ask Chief…"]);
+    await p.click(".lftcard button:has-text('Answer…')");
+    await p.evaluate(() => mc.asked({name: "ask", kind: "menu", question: "Delete the table?", options: [{key: "1", label: "Yes"}, {key: "2", label: "No"}]}));
+    await p.keyboard.press("Escape");
+    assert.deepEqual(await acts(), ["Yes", "No", "Details…", "Ask Chief…"], "read: answered from the card");
+    const a = s.pucks[0].agent; a.since += 60000; a.last = "Deploy it now?";
+    await p.evaluate(s => mc.update(s), {...s, scanned: 2});
+    assert.deepEqual([await acts(), await p.textContent(".lftcard h3")], [["Answer…", "Ask Chief…"], "Deploy it now?"]);
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("Loft: a question that changes under the press never gets the old one's answer; an unrelated refresh keeps the click", async page => {
+  const p = await boot(page.context().browser(), {view: "loft"});
+  try {
+    const menu = question => p.evaluate(question => mc.asked({name: "ask", kind: "menu", question, options: [{key: "1", label: "Yes"}, {key: "2", label: "No"}]}), question);
+    const acts = () => p.$$eval(".lftcard .lftacts button", es => es.map(e => e.textContent));
+    const press = async (label, during) => {  // a real press, what the app sends during it, and the release
+      await p.hover(`.lftcard button:text-is("${label}")`); await p.mouse.down(); await during(); await p.mouse.up(); await p.waitForTimeout(50);
+    };
+    const s = loftSnap(), a = s.pucks[0].agent, board = () => { s.scanned++; return p.evaluate(s => mc.update(s), s) };
+    const sent = async () => (await posts(p, "answer")).map(m => [m.text, m.pick]);
+    const ask = async q => { await p.click(".lftcard button:has-text('Answer…')"); await menu(q); await p.keyboard.press("Escape"); await p.waitForTimeout(450) };
+    await board(); await ask("Run the tests?");
+    await press("Yes", () => { a.since += 60000; a.last = "Deploy it now?"; return board() });
+    assert.deepEqual(await sent(), [], "the old Yes went to the new question");
+    assert.deepEqual([await acts(), await p.textContent(".lftcard h3")], [["Answer…", "Ask Chief…"], "Deploy it now?"], "the new question waits, unanswered");
+    assert.match(await p.textContent(".toast"), /Your answer wasn't sent.*ask moved on/);
+    await p.waitForTimeout(450); await ask("Deploy it now?");
+    await press("Yes", () => menu("Drop the table?"));  // the same wait, read again: another menu
+    assert.deepEqual(await sent(), [], "the old Yes went to the menu read after it");
+    await p.waitForTimeout(450);
+    await press("No", () => { a.state = "working"; return board() });
+    assert.deepEqual(await sent(), [], "an answer went to an agent back at work");
+    a.state = "waiting"; await board(); await p.waitForTimeout(450);
+    await press("No", () => { s.pucks[1].goal = "Renamed"; return board() });
+    assert.deepEqual(await sent(), [["2", true]], "an unrelated refresh lost the click");
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("answer sheet: a question that changes under the press gets neither the old option nor the old words, and the draft stays", async page => {
+  const p = await boot(page.context().browser());
+  try {
+    const s = JSON.parse(JSON.stringify(SNAP)), a = s.pucks[0].agent, asked = over => p.evaluate(r => mc.asked(r), {name: "plan-a", ...over});
+    const press = async (sel, last) => { await p.hover(sel); await p.mouse.down(); a.since += 60000; a.last = last; s.scanned++; await p.evaluate(s => mc.update(s), s); await p.mouse.up(); await p.waitForTimeout(50) };
+    await p.evaluate(() => openAnswer("plan-a"));
+    await asked({kind: "menu", question: "Which one?", options: [{key: "1", label: "Left"}, {key: "2", label: "Right"}]});
+    await press(".sheet .aopts button:has-text('Left')", "Delete it?");
+    assert.deepEqual(await posts(p, "answer"), [], "the old option went to the new question");
+    await asked({kind: "prompt", question: "Delete it?", options: []});
+    await p.fill("#areply", "yes, delete it"); await press("#asend", "Push to main?");
+    assert.deepEqual(await posts(p, "answer"), [], "the old words went to the new question");
+    await asked({kind: "prompt", question: "Push to main?", options: []});
+    assert.equal(await p.inputValue("#areply"), "yes, delete it", "what you typed was lost");
+    await p.click("#asend");
+    assert.deepEqual((await posts(p, "answer")).map(m => m.text), ["yes, delete it"], "a click with nothing new under it sends");
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("answer sheet: picks for questions that change under the press aren't sent, then or by the next click", async page => {
+  const p = await boot(page.context().browser());
+  try {
+    const ask = qs => p.evaluate(qs => mc.asked({name: "plan-a", kind: "menu", question: "Two things", options: [], questions: qs.map(question => ({question, options: ["Yes", "No"]}))}), qs);
+    const fill = async () => { for (const i of [0, 1]) { await p.waitForTimeout(450); await p.click(`#aopt-${i}-0`) } await p.waitForTimeout(450) };
+    const send = async during => { await p.hover("#asend"); await p.mouse.down(); await during(); await p.mouse.up(); await p.waitForTimeout(50) };
+    await p.evaluate(() => openAnswer("plan-a")); await ask(["Run tests?", "Lint?"]); await fill();
+    await send(() => ask(["Drop the table?", "Force push?"]));
+    assert.deepEqual(await posts(p, "answer"), [], "old picks went to new questions");
+    assert.equal(await p.isDisabled("#asend"), true, "the old picks were carried into the new questions");
+    await fill(); await send(() => ask(["Drop the table?", "Force push?"]));
+    assert.equal((await posts(p, "answer")).length, 1, "the same questions read again lost the click");
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("answer sheet: when one of its questions changes under the press, only that one's answer goes, after a failed read too", async page => {
+  const p = await boot(page.context().browser());
+  try {
+    const ask = qs => p.evaluate(qs => mc.asked({name: "plan-a", kind: "menu", question: "Two things", options: [], questions: qs.map(question => ({question, options: ["Yes", "No"]}))}), qs);
+    await p.evaluate(() => openAnswer("plan-a")); await ask(["Run tests?", "Lint?"]);
+    await p.fill("#aother", "only the slow ones"); await p.click("#atab-1"); await p.waitForTimeout(450); await p.click("#aopt-1-0"); await p.waitForTimeout(450);
+    await p.hover("#asend"); await p.mouse.down(); await p.evaluate(() => mc.asked({name: "plan-a", error: "host busy"})); await ask(["Run tests?", "Force push?"]); await p.mouse.up(); await p.waitForTimeout(50);
+    assert.deepEqual(await posts(p, "answer"), [], "an old pick went to a new question");
+    assert.match(await p.textContent(".acount"), /1 of 2/);
+    await p.click("#atab-0"); assert.equal(await p.inputValue("#aother"), "only the slow ones", "the answer to the unchanged question was lost");
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("answer sheet: picks follow the questions drawn under the press, whatever the order of their fields or a question left out", async page => {
+  const p = await boot(page.context().browser());
+  try {
+    const q = question => ({question, header: "H", options: [{label: "Yes", description: "y"}, {label: "No", description: "n"}]}), none = {question: "No options", options: []};
+    const flip = q => ({options: q.options.map(o => ({description: o.description, label: o.label})), header: q.header, question: q.question});  // the same, its keys the other way round
+    const ask = questions => p.evaluate(questions => mc.asked({name: "plan-a", kind: "menu", question: "Two things", options: [], questions}), questions);
+    const press = async during => { await p.hover("#asend"); await p.mouse.down(); await during(); await p.mouse.up(); await p.waitForTimeout(50) };
+    await p.evaluate(() => openAnswer("plan-a")); await ask([none, q("A?"), q("B?")]);
+    for (const i of [0, 1]) { await p.click(`#aopt-${i}-0`); await p.waitForTimeout(450) }
+    await press(() => ask([none, q("A?"), q("C?")]));
+    assert.deepEqual([(await posts(p, "answer")).length, await p.isDisabled("#asend"), await p.textContent(".acount")], [0, true, "1 of 2 answered"], "B's answer was left on C");
+    await p.click("#aopt-1-1"); await p.waitForTimeout(450);
+    await press(() => ask([none, flip(q("A?")), flip(q("C?"))]));
+    assert.deepEqual((await posts(p, "answer")).map(m => JSON.parse(m.text).answers.map(a => [a.question, a.keys])), [[["A?", ["1"]], ["C?", ["2"]]]], "the same questions, their fields in another order, lost the click");
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("answer sheet: an answer goes along with its question when others come or go before it under the press", async page => {
+  const p = await boot(page.context().browser());
+  try {
+    const ask = qs => p.evaluate(qs => mc.asked({name: "plan-a", kind: "menu", question: "Two things", options: [], questions: qs.map(question => ({question, options: ["Yes", "No"]}))}), qs);
+    const press = async qs => { await p.hover("#asend"); await p.mouse.down(); await ask(qs); await p.mouse.up(); await p.waitForTimeout(450) };
+    await p.evaluate(() => openAnswer("plan-a")); await ask(["A?", "B?"]);
+    await p.click("#aopt-0-0"); await p.waitForTimeout(450); await p.fill("#aother", "only on Fridays");
+    await press(["C?", "A?", "B?"]);
+    assert.deepEqual([(await posts(p, "answer")).length, await p.textContent(".acount"), await p.textContent("#aq")], [0, "2 of 3 answered", "C?"]);
+    await p.click("#aopt-0-1"); await p.waitForTimeout(450);
+    await press(["B?", "C?"]);
+    assert.equal((await posts(p, "answer")).length, 0, "picks for three questions went to two");
+    await p.click("#asend");
+    assert.deepEqual((await posts(p, "answer")).map(m => JSON.parse(m.text).answers.map(a => [a.question, a.keys, a.text])), [[["B?", [], "only on Fridays"], ["C?", ["2"], ""]]]);
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("answer sheet: a chat message doesn't answer words that came under the press, and stays in the box", async page => {
+  const p = await boot(page.context().browser());
+  try {
+    const menu = (said, label = "Left") => p.evaluate(([said, label]) => mc.asked({name: "plan-a", kind: "menu", question: "Which one?", chat: "3", said, options: [{key: "1", label}]}), [said, label]);
+    await p.evaluate(() => openAnswer("plan-a")); await menu(""); await p.click("#achat"); await p.fill("#areply", "why not both?");
+    await p.hover("#asend"); await p.mouse.down(); await menu("Both would double the cost."); await p.mouse.up(); await p.waitForTimeout(50);
+    assert.deepEqual(await posts(p, "answer"), [], "it answered words nobody had read");
+    assert.equal(await p.inputValue("#areply"), "why not both?", "what you typed was lost");
+    await p.hover("#asend"); await p.mouse.down(); await menu("Both would double the cost.", "Up"); await p.mouse.up(); await p.waitForTimeout(50);
+    assert.deepEqual(await posts(p, "answer"), [], "it answered a menu nobody had read");
+    assert.equal(await p.inputValue("#areply"), "why not both?");
+    await p.click("#asend"); assert.deepEqual((await posts(p, "answer")).map(m => [m.text, m.chat]), [["why not both?", true]]);
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("answer sheet: Retry on an answer whose agent moves on under the press doesn't say Sending for ever", async page => {
+  const p = await boot(page.context().browser());
+  try {
+    const s = JSON.parse(JSON.stringify(SNAP)); s.pucks[1] = puck("plan-b", "Beta", "waiting");
+    const menu = name => p.evaluate(name => mc.asked({name, kind: "menu", question: "Which one?", options: [{key: "1", label: "Left"}, {key: "2", label: "Right"}]}), name);
+    await p.evaluate(s => { mc.update(s); openAnswer("plan-a") }, s); await menu("plan-a");
+    await p.click(".sheet .aopts button:has-text('Left')"); await menu("plan-b");
+    await p.evaluate(() => mc.answered({name: "plan-a", error: "host unreachable"}));
+    await p.hover(".anote button:has-text('Retry')"); await p.mouse.down();
+    s.pucks[0].agent.since += 60000; s.pucks[0].agent.last = "Delete it?"; s.scanned++;
+    await p.evaluate(s => mc.update(s), s); await p.mouse.up(); await p.waitForTimeout(50);
+    assert.equal((await posts(p, "answer")).length, 1, "the failed answer went to the new question");
+    assert.equal(await p.locator(".anote").count(), 0, "it still says Sending");
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("Desk round: an answer refused because its agent moved on under the press isn't counted, and a typed reply is kept", async page => {
+  const p = await boot(page.context().browser());
+  try {
+    const s = JSON.parse(JSON.stringify(SNAP)), a = s.pucks[0].agent, board = () => { s.scanned++; return p.evaluate(s => mc.update(s), s) };
+    await p.evaluate(() => { mc.decisions({pings: [], approvals: []}); dqOpenRound({settled: 0}) });
+    await p.evaluate(() => mc.asked({name: "plan-a", kind: "prompt", question: "Which one?", options: []}));
+    await p.fill("#dq-reply", "the left one"); await p.hover("#dq-reply"); await p.mouse.down();
+    a.since += 60000; a.last = "Delete it?"; await board(); await p.keyboard.press("Enter"); await p.mouse.up(); await p.waitForTimeout(50);
+    assert.deepEqual(await posts(p, "answer"), [], "the reply went to the new question");
+    assert.equal(await p.inputValue("#dq-reply"), "the left one", "what you typed was lost");
+    await p.evaluate(() => mc.asked({name: "plan-a", kind: "menu", question: "Delete it?", options: [{key: "1", label: "Yes"}, {key: "2", label: "No"}]}));
+    await p.hover("#dq button[data-i='0']"); await p.mouse.down(); a.state = "working"; await board(); await p.mouse.up(); await p.waitForTimeout(50);
+    assert.deepEqual(await posts(p, "answer"), [], "an answer went to an agent back at work");
+    assert.deepEqual((await posts(p, "roundDone")).map(m => m.answered), [0], "the round counted an answer that never went");
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("Loft: a Steward pause that changes under the press isn't confirmed unseen", async page => {
+  const p = await boot(page.context().browser(), {view: "loft"});
+  try {
+    const s = loftSnap(), base = s.pucks.find(x => x.name === "base"), at = sha => { base.steward_drift = {kind: "head_changed", sha, ts: 1}; s.scanned++; return p.evaluate(s => mc.update(s), s) };
+    const press = async during => { await p.hover(".lftcard button:text-is('Confirm and keep watching')"); await p.mouse.down(); await during(); await p.mouse.up(); await p.waitForTimeout(50) };
+    await at("aaaaaaaa11"); await press(() => at("bbbbbbbb22"));
+    assert.deepEqual(await posts(p, "steward"), [], "a head nobody saw was confirmed");
+    assert.match(await p.textContent(".lft"), /Head changed to bbbbbbbb/);
+    await p.waitForTimeout(450); await press(() => at("bbbbbbbb22"));
+    assert.deepEqual((await posts(p, "steward")).map(m => [m.op, m.name]), [["confirm", "base"]]);
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("Loft: what Chief is asked keeps its \"don't act\" however long the decision", async page => {
+  const p = await boot(page.context().browser(), {view: "loft"});
+  try {
+    const s = loftSnap(); s.pucks.find(x => x.name === "base").activity[0].detail = "d".repeat(5000);
+    await p.evaluate(s => { mc.update(s); mc.decisions({pings: [{id: "q1", text: "Which store?\n" + "x".repeat(5000), options: ["Redis", "SQLite"], ws: ["base"], ts: 1}]}) }, s);
+    await p.locator(".lftcard", {hasText: "Which store?"}).locator("button:has-text('Ask Chief…')").click(); await p.click(".lftcalls button");
+    const [help, change] = (await posts(p, "askChief")).map(m => m.text);
+    assert.match(help, /Don't act on it\.[\s\S]*Options: Redis; SQLite\.[\s\S]*Which store\?/);
+    assert.match(change, /Don't change anything yet\.[\s\S]*Chief retried the job/);
+    assert.ok(help.length < 3900 && change.length < 3900);
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("Loft: Esc from the queue goes back to the card's button that opened it", async page => {
+  const p = await boot(page.context().browser(), {view: "loft"});
+  try {
+    await p.evaluate(s => { mc.update(s); mc.decisions({pings: [{id: "q1", text: "Which store?", options: ["Redis", "SQLite"], ws: ["base"], ts: 1}]}) }, loftSnap());
+    const id = await p.locator(".lftcard button:has-text('Details…')").first().getAttribute("id");
+    await p.focus("#" + id); await p.keyboard.press("Enter");
+    assert.equal(await p.locator("#dq").count(), 1);
+    await p.keyboard.press("Escape");
+    assert.deepEqual([await p.locator("#dq").count(), await p.evaluate(() => document.activeElement.id)], [0, id]);
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("Loft: a direct answer goes through the queue, once; a workspace's text is never markup", async page => {
+  const p = await boot(page.context().browser(), {view: "loft"});
+  try {
+    const s = loftSnap(); s.pucks[0].goal = "<img src=x onerror=window.bad=1>";
+    await p.evaluate(s => { mc.update(s); mc.decisions({pings: [{id: "q1", text: "Which store?", options: ["Redis", "SQLite"], ws: ["ask"], ts: 1}]}) }, s);
+    assert.equal(await p.evaluate(() => window.bad), undefined);
+    assert.equal(await p.locator(".lftcard .btn.primary:has-text('Redis')").count(), 0, "nothing suggested it: no answer is pushed");
+    await p.click(".lftcard button:has-text('Redis')");
+    assert.deepEqual((await posts(p, "answerPing")).map(m => [m.id, m.text]), [["q1", "Redis"]]);
+    assert.equal(await p.locator(".lftcard button:has-text('Redis')").count(), 0, "answered: it doesn't ask again");
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("Loft: at 480px a long answer, title or name wraps inside its card and row, light and dark", async page => {
+  const p = await boot(page.context().browser(), {view: "loft"});
+  try {
+    const long = "Keep the old store running beside the new one until every reader has moved, then delete it for good now", solid = "LongGoal".repeat(28);
+    const s = loftSnap(), base = s.pucks.find(x => x.name === "base");
+    base.mr.title = solid; base.activity[0].summary = "Chief " + solid;
+    await p.evaluate(([s, options]) => { mc.update(s); mc.decisions({pings: [{id: "q1", text: "Which store?", options, ws: ["base"], ts: 1}]}) }, [s, [long, solid]]);
+    const over = () => p.evaluate(() => {  // what a reader can't see: text or a button past its card, its row or the window, or cut inside its own button
+      const out = [];
+      for (const box of document.querySelectorAll(".lftcard, .lftcalls li, .lfthead")) {
+        const b = box.getBoundingClientRect(), right = Math.min(b.right, innerWidth) + .5;
+        for (const e of box.querySelectorAll("button, h1, h3, p, b, .muted")) {
+          const r = document.createRange(); r.selectNodeContents(e);
+          const own = e.getBoundingClientRect(), t = r.getBoundingClientRect();
+          if (own.right > right || t.right > right || e.matches("button") && (t.right > own.right + .5 || t.bottom > own.bottom + .5 || t.top < own.top - .5)) out.push(`${box.className || box.tagName} ${e.tagName} ${e.textContent.slice(0, 20)}`);
+        }
+      }
+      for (const li of document.querySelectorAll(".lftcalls li")) {  // the text stops before Change…
+        const r = document.createRange(); r.selectNodeContents(li.querySelector("div"));
+        if (r.getBoundingClientRect().right > li.querySelector("button").getBoundingClientRect().left) out.push("runs through Change…");
+      }
+      return out;
+    });
+    await resizeTo(p, 480, 760);
+    for (const colorScheme of ["light", "dark"]) {
+      await p.emulateMedia({colorScheme});
+      assert.equal(await p.locator(".lftcard button").filter({hasText: long}).count(), 1, "the whole answer is on it");
+      assert.deepEqual(await over(), [], `the list, ${colorScheme}`);
+      await p.click(".lftt .lftname:has-text('LongGoal')");
+      assert.equal(await p.locator(".lftt.parts").count(), 1);
+      assert.deepEqual(await over(), [], `a goal, ${colorScheme}`);
+      await p.click("#lft-back");
+    }
+    await p.click(`.lftcard button:has-text('${long.slice(0, 30)}')`);
+    assert.deepEqual((await posts(p, "answerPing")).map(m => m.text), [long]);
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("Loft: a relaunch opens the goal you had open, whichever host's board comes first; what you do meanwhile wins", async page => {
+  const browser = page.context().browser(), full = loftSnap(), part = {...loftSnap(), scanned: 2, pucks: full.pucks.filter(x => !["base", "top"].includes(x.name))};
+  full.pucks.push(...Array.from({length: 30}, (_, i) => ({...puck("s" + i, "Stacked " + i, "idle"), mr: {iid: 20 + i, state: "opened", title: "Piece " + i, source_branch: "s-" + i, target_branch: "b-one", role: "author"}})));  // a goal page long enough to scroll
+  const p = await boot(browser, {view: "loft"}), h1 = w => w.textContent(".lfthead h1"), open = w => w.locator("#lft-back").count();
+  let st;
+  try {
+    await p.evaluate(s => mc.update(s), full);
+    await p.click(".lftt .lftname:has-text('Part 1')");
+    await p.evaluate(() => { document.getElementById("main").scrollTop = 300 });
+    await p.waitForFunction(() => __posts.some(m => m.cmd === "saveState" && m.state.goal && m.state.scroll.main === 300));
+    st = (await posts(p, "saveState")).at(-1).state;
+    await p.evaluate(s => mc.update(s), part);  // its host drops out and comes back while you read it
+    assert.equal(await open(p), 0);
+    await p.evaluate(s => mc.update(s), {...full, scanned: 3});
+    assert.equal(await h1(p), "Part 1");
+    assert.equal(await p.evaluate(() => document.getElementById("main").scrollTop), 300);
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+  const relaunch = async (...boards) => {
+    const w = await browser.newPage({viewport: {width: 1300, height: 900}});
+    w._errs = []; w.on("pageerror", e => w._errs.push(e.message));
+    await w.addInitScript(() => { window.__posts = []; window.webkit = {messageHandlers: {mc: {postMessage: m => window.__posts.push(JSON.parse(JSON.stringify(m)))}}} });
+    await w.goto(PAGE);
+    await w.evaluate(st => mc.restoreState(st), st);
+    for (const b of boards) { await w.evaluate(s => mc.update(s), b); await w.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))) }
+    return w;
+  };
+  for (const boards of [[full], [part, full], [part, {...part, scanned: 3}, {...part, scanned: 4, pucks: []}, {...part, scanned: 5}, {...part, scanned: 6}, {...part, scanned: 7}, full]]) {
+    const w = await relaunch(...boards);
+    try {
+      assert.equal(await h1(w), "Part 1", `after ${boards.length} boards`);
+      assert.equal(await w.evaluate(() => document.getElementById("main").scrollTop), 300, "where you were in it");
+      assert.equal(await w.evaluate(() => dashSnapState().goal), st.goal);
+      assert.deepEqual(w._errs, []);
+    } finally { await w.close() }
+  }
+  for (const act of [w => w.click(".lfthead h1"), w => w.keyboard.press("Escape"), w => w.click(".lftt .lftname:has-text('Pick a store')")]) {
+    const w = await relaunch(part);
+    try {
+      assert.equal(await open(w), 0, "the list stands in for it");
+      assert.deepEqual(await w.evaluate(() => [dashSnapState().goal, dashSnapState().scroll.main, document.getElementById("main").scrollTop]), [st.goal, 300, 0], "quitting now still keeps it and where you were in it");
+      await act(w);
+      const was = await h1(w);
+      await w.evaluate(s => mc.update(s), full);
+      assert.equal(await h1(w), was, "you've moved on: nothing opens under you");
+      assert.notEqual(await w.evaluate(() => dashSnapState().goal), st.goal);
+      assert.deepEqual(w._errs, []);
+    } finally { await w.close() }
+  }
+  const merged = {...full.pucks.find(x => x.name === "base"), state: "done"}; merged.mr = {...merged.mr, state: "merged"};
+  const w = await relaunch({...part, pucks: [...part.pucks, merged]}, {...full, pucks: full.pucks.map(x => x.name === "base" ? merged : x)});
+  try {
+    assert.equal(await h1(w), "Part 1", "a merged part came first, its live ones after: the goal wasn't over");
+  } finally { await w.close() }
+  for (const [back, during, goal] of [["Escape", part, null], ["click", part, null], ["Escape", full, st.goal]]) {  // the app opened a page over the list (a banner): going back is something you did
+    const b = await relaunch(part);
+    try {
+      await b.evaluate(s => { mc.openPage("ask"); mc.update(s) }, {...during, scanned: 8});
+      back === "click" ? await b.click("#bar .btn.back") : await b.keyboard.press("Escape");
+      assert.equal(await b.evaluate(() => ui.page), null);
+      assert.equal(await open(b), goal ? 1 : 0, "a goal back while the page was up is there");
+      await b.evaluate(s => mc.update(s), {...full, scanned: 9});
+      assert.equal(await open(b), goal ? 1 : 0, "else nothing opens under you");
+      assert.equal(await b.evaluate(() => dashSnapState().goal), goal);
+      assert.deepEqual(b._errs, []);
+    } finally { await b.close() }
+  }
+  const o = await relaunch(part);
+  try {
+    await o.evaluate(() => mc.pickProjects());  // the app's menu: the pop-up takes its own Esc, and that's still something you did
+    await o.waitForSelector("#pp:not([hidden])");
+    await o.keyboard.press("Escape");
+    await o.waitForSelector("#pp", {state: "hidden"});
+    await o.evaluate(s => mc.update(s), full);
+    assert.equal(await open(o), 0, "nothing opens under you after a pop-up's Esc");
+    assert.deepEqual(o._errs, []);
+  } finally { await o.close() }
+  const q = await relaunch();
+  try {
+    await q.setViewportSize({width: 1300, height: 300});
+    const many = {...full, pucks: full.pucks.map(x => ({...x, mr: null}))};
+    await q.evaluate(([a, b]) => { mc.update(a); mc.floor("greenlight"); mc.paletteAction("view", "list"); mc.update(b) }, [part, many]);  // before the frame that puts the scroll back
+    await q.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+    assert.deepEqual(await q.evaluate(() => { const m = document.getElementById("main"); return [m.scrollTop, m.scrollHeight > m.clientHeight + 300] }), [0, true], "the goal's scroll isn't put on Center");
+  } finally { await q.close() }
+  const f = await relaunch(part);
+  try {
+    await f.setViewportSize({width: 1300, height: 300});
+    await f.evaluate(() => { mc.floor("greenlight"); mc.paletteAction("view", "list") });  // the native floor bar: no click in the page
+    await f.evaluate(s => mc.update(s), {...full, pucks: full.pucks.map(x => ({...x, mr: null}))});
+    const top = await f.evaluate(() => { const m = document.getElementById("main"); m.scrollTop = 120; return m.scrollTop });
+    assert.equal(top, 120);
+    assert.deepEqual(await f.evaluate(() => [dashSnapState().goal, dashSnapState().scroll.main]), [null, 120], "Center saves its own scroll");
+    await f.evaluate(() => mc.floor("loft"));
+    assert.equal(await open(f), 0, "you left it: the list");
+    assert.deepEqual(f._errs, []);
+  } finally { await f.close() }
 });
 /* ---------- Full send ---------- */
 const fsSnap = (over = {}) => {  // plan-a needs you, plan-b works, plan-c is Chief's
@@ -1416,7 +2047,7 @@ test("full send: recovery status is visible in the row and log as plain text", a
   const s = fsSnap(), p = s.pucks.at(-1);
   p.full_send_status = "Rebase interrupted · 2 unresolved files · <img src=x>";
   await page.evaluate(s => mc.update(s), s);
-  await page.click("#bar .seg button[data-view=fullsend]");
+  await page.click("#fsbox");
   assert.equal(await page.textContent("#fs-plan-c .fsnow"), p.full_send_status);
   await page.setViewportSize({width: 480, height: 800});
   assert.ok(await page.isVisible("#fs-plan-c .fsnow"));
@@ -1428,7 +2059,7 @@ test("full send: the decision banner uses the same status glyph as its row", asy
   const s = fsSnap(), p = s.pucks.at(-1);
   p.full_send_status = "Waiting for test Mac";
   await page.evaluate(s => mc.update(s), s);
-  await page.click("#bar .seg button[data-view=fullsend]");
+  await page.click("#fsbox");
   await page.click("#fs-plan-c");
   const glyph = () => page.getAttribute(".fsask svg", "data-icon");
   assert.equal(await glyph(), "info");
@@ -1441,6 +2072,11 @@ test("full send: the decision banner uses the same status glyph as its row", asy
   assert.equal(await page.textContent(".fsask span"), p.full_send_status);
 });
 
+const fsBox = async page => {  // what the Full send box says on the Overview, from any view
+  const [v, t] = await page.evaluate(() => { const v = ui.view; mc.paletteAction("view", "overview"); const b = document.getElementById("fsbox"), n = b.querySelector(".fsgc.asks"); return [v, `${b.querySelector(".fsbm").textContent}, ${n ? n.getAttribute("aria-label") : "no asks"}`] });
+  await page.evaluate(v => mc.paletteAction("view", v), v);
+  return t;
+};
 const fsDrag = async (page, from) => {  // a pointer drag from an element onto the Full send box
   const b = await page.locator(from).first().boundingBox();
   await page.mouse.move(b.x + b.width / 2, b.y + b.height / 2); await page.mouse.down();
@@ -1449,17 +2085,19 @@ const fsDrag = async (page, from) => {  // a pointer drag from an element onto t
   const t = await page.locator("#fsbox").boundingBox();
   await page.mouse.move(t.x + t.width / 2, t.y + t.height / 2, {steps: 6});
 };
-test("full send: the bar reads Overview, List, Full send with its count; picking it sticks, and so does the palette's", async page => {
+test("full send: it has no segment in the bar; its box opens it and it sticks, a segment or the floor bar leaves and comes back, and so does the palette", async page => {
   await page.evaluate(s => mc.update(s), fsSnap());
-  assert.deepEqual(await page.$$eval("#bar .seg button .sl", es => es.map(e => e.textContent)), ["Overview", "List", "Full send"]);
-  assert.equal(await page.textContent("#bar .seg button[data-view=fullsend] .fsn"), "1");
-  assert.equal(await page.locator("#bar .seg button[data-view=fullsend] svg[data-icon=bolt]").count(), 1, "the segment has no bolt");
-  await page.click("#bar .seg button[data-view=fullsend]");
-  assert.equal(await page.getAttribute("#bar .seg button[data-view=fullsend]", "aria-pressed"), "true");
+  assert.deepEqual(await page.$$eval("#bar .seg button", es => es.map(e => e.textContent)), ["Overview", "List"]);
+  await page.click("#fsbox");
+  assert.ok(await page.isVisible(".fshead"), "the box didn't open Full send");
   assert.equal(await page.evaluate(() => localStorage.getItem("view")), "fullsend");
+  await page.evaluate(() => { mc.floor("loft"); mc.floor("greenlight") });
+  assert.equal(await page.evaluate(() => ui.view), "fullsend", "back down from the Loft isn't the view you left");
+  await page.click("#bar .seg button[data-view=list]");
+  assert.equal(await page.evaluate(() => ui.view), "list", "no way back from Full send");
   const p = await boot(page.context().browser(), {view: "fullsend"});
   try {
-    assert.equal(await p.getAttribute("#bar .seg button[data-view=fullsend]", "aria-pressed"), "true", "a stored Full send view didn't come back");
+    assert.ok(await p.isVisible(".fsmain"), "a stored Full send view didn't come back");
     assert.equal(await p.evaluate(() => mc.paletteAction("view", "overview")), true);
     assert.equal(await p.evaluate(() => mc.paletteAction("view", "fullsend") && localStorage.getItem("view")), "fullsend");
     assert.deepEqual(p._errs, []);
@@ -1476,7 +2114,7 @@ test("full send: a workspace in it leaves the Overview, the List and the counts,
   await page.click("#bar .seg button:has-text('List')");
   assert.deepEqual(await page.$$eval(".lrow[data-name]", es => es.map(e => e.dataset.name).sort()), ["plan-a", "plan-b"]);
   assert.ok(await page.isVisible("#fsbox"), "no Full send box on the List");
-  await page.click("#bar .seg button[data-view=fullsend]");
+  await page.click("#fsbox");
   assert.deepEqual(await page.$$eval(".fsrow", es => es.map(e => e.dataset.fs)), ["plan-c"]);
   assert.equal(await page.isVisible("#fsbox"), false, "the box sits over its own view");
   assert.match(await page.textContent(".fshead"), /Full send\s*1 driving\s*Opus 5\.5 · high/, "an older backend's default model label");
@@ -1510,7 +2148,6 @@ test("full send: dropping a hex on the box hands it to Chief and takes it off th
 test("full send: a List row drops on the box too", async page => {
   await page.click("#bar .seg button:has-text('List')");
   assert.equal(await page.isVisible("#fsbox"), false, "an idle drop target covered a row");
-  assert.ok(await page.isVisible("#bar .seg button[data-view=fullsend]"), "the toolbar always opens Full send");
   assert.equal(await page.locator(".fsgap").count(), 0);
   await fsDrag(page, ".lrow[data-name='plan-a']");
   await page.keyboard.press("Escape");
@@ -1550,6 +2187,19 @@ test("full send: at a 480px page with the parked rail out, the ⌘-click toast s
     return [b.left, b.right, innerWidth, s.scrollWidth > s.clientWidth] });
   assert.ok(l >= 16 && r <= vw - 16, `the toast runs past the window: ${l}–${r} in ${vw}`);
   assert.equal(cut, false, "the toast's line is cut off: the toast was squeezed to the map's width");
+});
+test("full send: the toast leaves the Full send box clear, so a click right after handing one over opens it", async page => {
+  await page.evaluate(() => { window.__rz = new Promise(r => addEventListener("resize", () => setTimeout(r, 61), {once: true})) });
+  await page.setViewportSize({width: 787, height: 760}); await page.evaluate(() => window.__rz);
+  await page.evaluate(ps => mc.update({ts: 2, scanned: 2, pucks: ps}), [puck("ws-a", "Ship it", "working"), puck("ws-b", "Later", "working")]);
+  await page.click("#main .cell[data-name='ws-a']", {modifiers: ["Meta"]});
+  await page.waitForSelector(".toast"); await page.waitForSelector("#fsbox:not([hidden])");
+  const [t, b] = await page.evaluate(() => [".toast", "#fsbox"].map(s => { const e = document.querySelector(s); e.getAnimations().forEach(a => a.finish()); const r = e.getBoundingClientRect(); return {l: r.left, r: r.right, t: r.top, b: r.bottom} }));
+  assert.ok(t.r > b.l && t.l < b.r, "the toast isn't wide enough here to reach the box: this checks nothing");
+  assert.ok(t.b <= b.t, `the toast covers the Full send box: ${JSON.stringify([t, b])}`);
+  const at = await page.locator("#fsbox").boundingBox();
+  await page.mouse.click(at.x + at.width / 2, at.y + at.height / 2);  // a plain click there, no waiting for the toast to go
+  assert.equal(await page.evaluate(() => ui.view), "fullsend");
 });
 test("full send: a double ⌘-click sends only the hex aimed at, not the neighbour that slides under the pointer (#419)", async page => {
   await page.evaluate(ps => mc.update({ts: 2, scanned: 2, pucks: ps}), ["ws-a", "ws-b", "ws-c", "ws-d", "ws-e", "ws-f"].map((n, i) => ({...puck(n, n, "working"), step: "s" + i})));  // a step each: no stack
@@ -1623,7 +2273,7 @@ test("full send: a workspace on both hosts is one row; returning it gives back e
   await page.evaluate(s => mc.update(s), twins(true, true));
   assert.match(await page.textContent(".fsrow[data-fs='plan-c']"), /#441/, "the row isn't greenlight's host's twin");
   assert.match(await page.textContent(".fshead"), /1 driving/);
-  assert.equal(await page.textContent("#bar .seg button[data-view=fullsend] .fsn"), "1", "the segment counts the twin twice");
+  assert.equal(await fsBox(page), "1 driving, no asks", "the box counts the twin twice");
   await page.click(".fsrow[data-fs='plan-c']");
   await page.click("#fs-pret");
   assert.deepEqual(await posts(page, "fullsend"), [{cmd: "fullsend", op: "off", name: "plan-c", host: "devbox"}, {cmd: "fullsend", op: "off", name: "plan-c", host: "local"}]);
@@ -1862,7 +2512,7 @@ test("full send twins: one host's failed Return brings its twin back, another wi
   await page.evaluate(s => mc.update(s), twins(true, true, "", {state: "needs"}));
   assert.equal(await rows(), 1);
   assert.equal(await page.locator(".fsrow.asks[data-fs='plan-c']").count(), 1, "the row lost the Mac twin's needs-you");
-  assert.match(await page.getAttribute("#bar .seg button[data-view=fullsend]", "aria-label"), /1 driving, 1 needs you/, "the segment lost the Mac twin's needs-you");
+  assert.equal(await fsBox(page), "1 driving, 1 needs you", "the box lost the Mac twin's needs-you");
   // another repo's plan-c, second in the snapshot: its own Return reaches its own host, and the first row stays
   const before = (await posts(page, "fullsend")).length;
   await page.evaluate(s => mc.update(s), twins(true, false, "local"));
@@ -1968,7 +2618,7 @@ test("full send: an unchanged PR and a pending conflict check aren't two rebases
       move(6, "no_conflicts/me", "verified/me", "a"),
       move(90, "verified/working", "no_conflicts/me", "a")]});
   await page.evaluate(s => mc.update(s), s);
-  await page.click("#bar .seg button[data-view=fullsend]");
+  await page.click("#fsbox");
   assert.equal(await page.locator(".fsoff").count(), 0);
   assert.match(await page.textContent(".fsfl[data-fs=plan-c] .fsfnow"), /Checking conflicts/);
   await page.setViewportSize({width: 480, height: 900});
@@ -2000,7 +2650,7 @@ test("full send: a narrow fleet bar keeps every alert pin visible after resize",
   p.activity = [60, 120, 180].map(age => ({kind: "dispatch", ts: now - age, agent: "claude", routed: "agy"}));
   p.activity.push({kind: "stage", ts: now - 2170, summary: "(new) → verified/agent"});
   await page.evaluate(s => mc.update(s), s);
-  await page.click("#bar .seg button[data-view=fullsend]");
+  await page.click("#fsbox");
   await page.setViewportSize({width: 480, height: 900});
   const pins = page.locator(".fsfl[data-fs=plan-c] .fsbar .fspin");
   assert.equal(await pins.count(), 3);
@@ -3141,7 +3791,7 @@ test("full send: dragging inside the top timeline scrubs with fixed duration, ed
   assert.equal(await page.evaluate(() => document.body.classList.contains("fsscrub") || !!ui.fsDrag), false, "switching view mid-drag should cancel drag and clear body class");
   await page.mouse.move(preCancel.br.x - 200, preCancel.br.y + preCancel.br.height / 2, {steps: 3});
   await page.mouse.up();
-  await page.click("#bar .seg button[data-view=fullsend]");
+  await page.click("#fsbox");
   const afterCancel = await state();
   assert.ok(Math.abs(afterCancel.w0 - midCancel.w0) <= 2 && Math.abs(afterCancel.w1 - midCancel.w1) <= 2, "pointer movement after view switch shouldn't mutate custom range");
 
@@ -3163,13 +3813,12 @@ test("full send: dragging inside the top timeline scrubs with fixed duration, ed
   assert.equal(await page.evaluate(() => Object.hasOwn(ui.fsRanges, "plan-c")), false, "Return to the board should prune workspace's custom range");
   assert.deepEqual(page._errs, []);
 });
-test("full send: when Chief stops to ask, the segment shows the needs badge and the row's Answer opens its question with a Jump down to its session", async page => {
+test("full send: when Chief stops to ask, its box shows the needs badge and the row's Answer opens its question with a Jump down to its session", async page => {
   const s = fsSnap();
   Object.assign(s.pucks[2], {state: "needs"}); Object.assign(s.pucks[2].agent, {state: "waiting", last: "Rebase or merge main?"});
   await page.evaluate(s => mc.update(s), s);
-  assert.equal(await page.getAttribute("#bar .seg button[data-view=fullsend] .fsn", "class"), "fsn asks", "an ask isn't signalled on the segment");
-  assert.match(await page.getAttribute("#bar .seg button[data-view=fullsend]", "aria-label"), /1 needs you/);
-  await page.click("#bar .seg button[data-view=fullsend]");
+  assert.equal(await fsBox(page), "1 driving, 1 needs you", "an ask isn't signalled on the box");
+  await page.click("#fsbox");
   assert.equal(await page.locator(".fsrow[data-fs='plan-a']").count(), 0, "a board workspace in the table");
   await page.click("button[aria-label='Answer plan-c']");
   assert.ok(await page.isVisible(".sheet .abox"), "Answer didn't open its question");
@@ -3180,8 +3829,7 @@ test("full send: when Chief stops to ask, the segment shows the needs badge and 
   assert.equal(await page.textContent(".fslog h3"), "Chief's moves", "Answer also selected the row");
   const w = fsSnap(); Object.assign(w.pucks[2].agent, {state: "working"});  // answered: back to its count
   await page.evaluate(s => mc.update({...s, ts: 3}), w);
-  assert.equal(await page.getAttribute("#bar .seg button[data-view=fullsend] .fsn", "class"), "fsn");
-  assert.equal(await page.textContent("#bar .seg button[data-view=fullsend] .fsn"), "1");
+  assert.equal(await fsBox(page), "1 driving, no asks");
 });
 test("full send: ↑/↓ move between rows and Return opens the row's log; focus survives a filter's Enter and a snapshot on a row's button", async page => {
   const s = fsSnap(); s.pucks[1].full_send = true;  // plan-b and plan-c are Chief's
@@ -3266,7 +3914,7 @@ test("full send: stage matrix keeps Now readable on 8-10 step lifecycles, draws 
   await page.evaluate(s => { mc.update(s) }, s);
   assert.equal(await page.textContent(".acard[data-name='plan-rev'] .astep b"), "Reviewed", "agent card fell back from STEP_GOALS.reviewed");
 
-  await page.click("#bar .seg button[data-view=fullsend]");
+  await page.click("#fsbox");
   for (const width of [1004, 1095, 1120]) {
     await page.setViewportSize({width, height: 900}); await page.waitForTimeout(120);
     assert.ok(await page.isVisible(".fssec .fscols"), `matrix mode inactive at ${width}px`);
@@ -3461,7 +4109,7 @@ test("full send: a ping lifts only its own host's workspace: a same-named twin o
   assert.equal(await page.evaluate(() => puckOf("plan-c").asked && puckOf("plan-c").asked.id), "q1", "this Mac's ping didn't lift its plan-c");
   assert.deepEqual(await page.evaluate(([l, r]) => [dqWs("plan-c", l).ws, dqWs("plan-c", r).ws], [ask("local", false)[0], ask("server", true)[0]]),
                    ["plan-c", undefined], "the Decision Queue's row jumps to the asking host's workspace, never its twin");
-  await page.click("#bar .seg button[data-view=fullsend]");
+  await page.click("#fsbox");
   assert.equal(await page.textContent("#fsans-plan-c"), "Answer");
   assert.deepEqual(page._errs || [], []);
 });
@@ -3623,13 +4271,12 @@ test("full send: the stage groups' order holds whoever comes first or asks; a li
   // no lifecycle steps: no goal yet, on it, or reached with its agent still working, all one Goal group
   assert.deepEqual(await heads(["goal", "freeform", "done"].map(st => fs("ff-" + st, {steps: [], step: st, step_index: null}))), ["Goal"]);
 });
-test("full send: Chief's own question (a ping, its agent not waiting) badges the segment, counts in the title, and Answer opens it over the view, never its page", async page => {
+test("full send: Chief's own question (a ping, its agent not waiting) badges the box, counts in the title, and Answer opens it over the view, never its page", async page => {
   await page.evaluate(s => { mc.update(s); mc.bell(1, false, [{id: "q1", text: "Rebase onto main or merge it?", options: ["Rebase", "Merge"], ws: ["plan-c"], ts: 1}]) }, fsSnap());
   assert.equal(await page.evaluate(() => puckOf("plan-c").agent.state), "working", "the fixture's agent is waiting");
-  assert.equal(await page.getAttribute("#bar .seg button[data-view=fullsend] .fsn", "class"), "fsn asks");
-  assert.match(await page.getAttribute("#bar .seg button[data-view=fullsend]", "aria-label"), /1 needs you/);
+  assert.equal(await fsBox(page), "1 driving, 1 needs you", "an ask isn't signalled on the box");
   assert.equal(await page.textContent("#bar .title .count"), "2", "the title doesn't count Chief's workspace that needs you");
-  await page.click("#bar .seg button[data-view=fullsend]");
+  await page.click("#fsbox");
   assert.equal(await page.textContent("#fsans-plan-c"), "Answer");
   await page.click("#fsans-plan-c");
   assert.deepEqual(await page.evaluate(() => [ui.page, ui.answering]), [null, "plan-c"], "Answer opened its page");
@@ -3819,10 +4466,10 @@ test("answer sheet: on the board, a ping that names the workspace never hides wh
   assert.match(await shown("plan-c", ["plan-c"]), /Set the milestone/);
   assert.deepEqual(page._errs || [], []);
 });
-const tabToFullSend = async page => {  // the sheet's scrim covers the bar and the native palette has no Full send: ⇧Tab (⇧⌥Tab on WebKit, as on a Mac) back out of the sheet, which traps no focus, up to the bar's segment
-  const on = () => page.evaluate(() => document.activeElement.matches("#bar .seg button[data-view=fullsend]"));
+const tabToFullSend = async page => {  // the sheet's scrim covers the bar and the native palette has no Full send: ⇧Tab (⇧⌥Tab on WebKit, as on a Mac) back out of the sheet, which traps no focus, to the Full send box
+  const on = () => page.evaluate(() => document.activeElement.id === "fsbox");
   for (let i = 0; i < 80 && !await on(); i++) await page.keyboard.press(ENGINE === "webkit" ? "Shift+Alt+Tab" : "Shift+Tab");
-  assert.ok(await on(), "⇧Tab never reached the Full send segment");
+  assert.ok(await on(), "⇧Tab never reached the Full send box");
   await page.keyboard.press("Enter");
 };
 test("full send: its agent's question shows in the row with no last words, and its log answers it beside the row", async page => {
@@ -4059,7 +4706,7 @@ test("full send: a full kept log says its tiles count only it; Esc clears the se
   if (!(await page.evaluate(() => ui.drill))) await page.evaluate(() => drill(stackUp(shown()).find(p => p.members).name));
   const d = await page.evaluate(() => ui.drill);
   assert.ok(d, "no drill to keep");
-  await page.click("#bar .seg button[data-view=fullsend]");
+  await page.click("#fsbox");
   assert.equal(await page.locator(".fsfl[data-fs='plan-c'] .fsbar.cut").count(), 1, "a fleet row cut short at 500 moves has no dashed start");
   await page.click(".fsrow[data-fs='plan-c']");
   assert.equal(await page.textContent(".fskept"), "From the last 500 moves");
@@ -4092,10 +4739,10 @@ test("full send: a parked workspace in full send isn't in Show parked; the empty
   assert.match(await page.textContent("#main"), /Working on it/);
 });
 test("full send: with none in it, the view says how to start and goes back to the Overview", async page => {
-  await page.click("#bar .seg button[data-view=fullsend]");
+  assert.equal(await page.isVisible("#fsbox"), false, "a box with nothing behind it");
+  await page.evaluate(() => mc.paletteAction("view", "fullsend"));  // a stored view, or the last one left while you watched
   assert.equal(await page.textContent(".fsempty h2"), "Nothing in full send");
   assert.equal(await page.textContent(".fsempty p"), "Drag a workspace onto Full send, or turn it on from its page. Chief drives it to merge and asks you only when it has to.");
-  assert.equal(await page.locator("#bar .seg button[data-view=fullsend] .fsn").count(), 0, "a count of none");
   await page.click(".fsempty button:has-text('Go to Overview')");
   assert.equal(await page.evaluate(() => ui.view), "overview");
   assert.ok(await page.isVisible(".cell[data-name='plan-a']"));
@@ -5360,7 +6007,7 @@ test("search: at 480, 560 and 640 wide the note fits its heading row in Overview
       await page.click(".lchip:has-text('Working')");  // a chip on: the note carries all three buttons
       await check(`${at}: List, Working only`, "lgrp", 4);
       await page.click(".lchip:has-text('Working')");
-      await page.click("#bar .seg button[data-view=fullsend]");
+      await page.click("#fsbox");
       await check(`${at}: Full send`, "fshead", 2);
       assert.ok(await page.evaluate(() => Math.abs(document.getElementById("fs-model").getBoundingClientRect().right - document.querySelector(".fshead").getBoundingClientRect().right) <= 1),
         `${at}: Full send's model chip left the heading's right end`);
@@ -5375,7 +6022,7 @@ test("search: at 480, 560 and 640 wide the note fits its heading row in Overview
 test("full send: a heading that wraps never squeezes the rows under their least: with the log dragged to the top the log gives up the lines, and a whole row and its button still show", async page => {
   await resizeTo(page, 480, 760);
   await page.evaluate(ps => mc.update({ts: 2, scanned: 2, pucks: ps}), FIT_PS(12));
-  await page.click("#bar .seg button[data-view=fullsend]");
+  await page.click("#fsbox");
   const geo = () => page.evaluate(() => { const r = q => document.querySelector(q).getBoundingClientRect(), tw = r(".fstw"), row = r(".fsrow");
     return {head: r(".fshead").height, log: r(".fslog").height, rows: tw.height, whole: row.top >= tw.top - .5 && row.bottom <= tw.bottom + .5} });
   const g0 = await geo(), grip = await page.locator("#fs-grip").boundingBox(), x = grip.x + grip.width / 2;
@@ -8520,7 +9167,7 @@ test("relaunch state: saveState + mc.restoreState restore view, list scroll, sel
     await w2.goto(PAGE + "?win=l1:2");
     await w2.evaluate(s => window.mc.update(s), SNAP);
     await w1.click("#bar .seg button[data-view=list]");
-    await w2.click("#bar .seg button[data-view=fullsend]");
+    await w2.evaluate(() => mc.paletteAction("view", "fullsend"));
     assert.equal(await w1.evaluate(() => localStorage.getItem("view")), "list", "main keeps its view key");
     assert.equal(await w2.evaluate(() => localStorage.getItem("w:l1:2:view")), "fullsend", "L1 scopes its view key");
 
@@ -9166,7 +9813,7 @@ test("#650 Center top bar: All clear until, round pending, banner waiting with r
   await page.evaluate(snap => mc.update(snap), badged);
   const badges = await page.evaluate(() => ({
     title: (document.querySelector(".bar .title i.count")?.textContent || "").trim(),
-    fs: (document.querySelector(".bar .seg button[data-view=fullsend] .fsn")?.textContent || "").trim(),
+    fs: (document.querySelector("#fsbox .fsgc.asks")?.textContent || "").trim(),
     tasksTab: !!document.querySelector(".bar .seg button[data-view=tasks]"),
   }));
   assert.deepEqual(badges, {title: "12", fs: "12", tasksTab: false}, `worst-case badges must render without a tasks tab: ${JSON.stringify(badges)}`);

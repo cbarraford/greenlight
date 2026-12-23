@@ -239,7 +239,11 @@ extension App {
     @objc func appGoUp() { goUp(in: keyCenterWindow) }
     /// ⌘⇧G in window `k`: a second Center's Basement or popped-out chat goes up to that Center; in that Center, it stays up (issue
     /// 450). Anywhere else, the main window's.
-    func goUp(in k: NSWindow?) { if let l = l1Owning(k) { l1Up(l) } else { goUp() } }
+    func goUp(in k: NSWindow?) {
+        let l = l1Owning(k)
+        pageFloor("greenlight", of: l ?? primaryCenter)  // it names Center: never stays on Loft
+        if let l { l1Up(l) } else { goUp() }
+    }
     /// Up to Center, the tab you were on ringed there (followUp). `from`: the terminal page asking (default: the main window's).
     func goUp(from web: WKWebView? = nil) {
         if let l = basementOwner(termId(web)) { return l1Up(l) }  // a second Center's Basement: up to that Center (issue 450)

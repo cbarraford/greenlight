@@ -775,7 +775,7 @@ def _puck_mr(r: dict[str, Any], frame: DisplayFrame) -> Any:
             "iid", "ref", "forge", "web_url", "title", "role", "draft", "author", "state",
             "pipeline", "conflicts", "threads", "approvals", "approvals_required", "mergeable",
             "source_branch", "target_branch", "labels", "milestone", "approved_by",
-            "pipeline_url", "threads_total", "sha", "verify", "updated_at",
+            "pipeline_url", "threads_total", "sha", "verify", "updated_at", "merged_at",
         )
     }
     if isinstance(mr_out, dict) and isinstance(mr_out.get("verify"), dict):

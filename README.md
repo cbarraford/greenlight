@@ -16,9 +16,11 @@ asks you what only you can answer.
 - **A Claude Code skill** (`SKILL.md` + stdlib Python): run `/greenlight` and it scans every workspace, reports what
   each needs and does the safe steps.
 - **A scheduler** (`auto.py`): the same work on a timer, with or without an LLM session, so nothing sits idle overnight.
-- **A macOS menubar app** with three floors:
+- **A macOS menubar app** with four floors:
   - **the Pipe**: just the terminal, dark;
   - **the Basement** (⌘B): the terminal with a sidebar of hosts and workspaces;
+  - **Loft**: your goals rather than your workspaces: which need an answer, which are on track, what shipped, and what Chief
+    decided for you;
   - **Greenlight Center** (⌘⇧G): the dashboard of every workspace and its lifecycle stage, plus a chat (text or voice)
     with **Chief**, Greenlight's own agent, which can answer questions about the board and act on it.
 - **The Decision Queue** (⌘⇧U, or the bell): every gate waiting on you in one keyboard list: Chief's denied calls and
@@ -402,10 +404,18 @@ When the model's login fails across 15 minutes with no answer in between (an exp
 
 A model can only add to what the patterns find: it can add a hold or a draft but never remove one, and it parks a workspace only at P ≥ 0.85. `decide.py test` asks each configured model a question with a known answer.
 
+## Loft
+
+The top floor, for work you've handed over. Reach it from the floor bar, with ⌘↑ from Center, or as "Loft" in the command palette.
+Each row is a goal: your own work, with a campaign's workspaces or a stack of PRs joined into one. A row says whether the goal needs
+you, is off track, is your move or is on track, how much is done, and who drives it; **Hand to Chief** puts the rest of it in Full send.
+Up to two questions sit on top, with their safe answers as buttons. Open a goal for its parts. Quiet goals and reviews are counted in
+one line and stay in Center, along with every step, check and agent.
+
 ## Full send
 
 Start dragging a workspace to reveal the **Full send** box at the bottom right, beside the orb. Drop it there to hand it to
-Chief. The box stays visible while Chief is driving work. You can always open **Full send** from the toolbar.
+Chief. The box stays while Chief is driving work, with how many need you: click it to open **Full send**.
 The workspace moves from the Overview and List into **Full send**. Chief drives it to merge. Its coding agents and Chief's calls about it run on one strong model
 (the fresh verifier keeps its own, different agent). The merge that would be yours ("merge it?", or your solo review) is
 Chief's once it passes the semantic audit, as `automerge` would take it: only with a step of your own before merge, a lifecycle

@@ -366,14 +366,14 @@ final class UITestServer {
         func frame(_ w: NSWindow) -> [Int] { [Int(w.frame.minX), Int(w.frame.minY), Int(w.frame.width), Int(w.frame.height)] }
         let screens = NSScreen.screens.map { s in [Int(s.visibleFrame.minX), Int(s.visibleFrame.minY), Int(s.visibleFrame.width), Int(s.visibleFrame.height)] }
         let others: [[String: Any]] = app.secondaryCenters.map { l in
-            ["id": l.id, "only": l.only ?? NSNull(), "chip": l.floor.project, "title": l.window.title, "visible": l.window.isVisible, "frame": frame(l.window),
+            ["id": l.id, "floor": l.floor.at, "only": l.only ?? NSNull(), "chip": l.floor.project, "title": l.window.title, "visible": l.window.isVisible, "frame": frame(l.window),
              "miniaturized": l.window.isMiniaturized, "zoomed": l.window.isZoomed, "fullScreen": l.window.styleMask.contains(.fullScreen),
              "draft": l.core.input,
              "scope": app.scope(l.only) ?? NSNull(), "chatHost": l.core.chatHost, "keys": UITestServer.responder(l.window, l.web),
              "basement": l.tid ?? NSNull(), "basementVisible": l.tid.flatMap { app.termWins[$0]?.isVisible } ?? false,
              "chat": chatState(l.core, l.chat, slot: l.chatSlot, hidden: l.chatHidden, shown: l.chatShown, win: l.chatWindow)]
         }
-        return ["main": ["only": app.mainOnly ?? NSNull(), "chip": app.l1Floor.project, "title": app.window.title, "visible": app.window.isVisible,
+        return ["main": ["floor": app.l1Floor.at, "only": app.mainOnly ?? NSNull(), "chip": app.l1Floor.project, "title": app.window.title, "visible": app.window.isVisible,
                          "frame": frame(app.window), "draft": app.greenlight.input, "chatHost": app.greenlight.chatHost, "scope": app.pickScope ?? NSNull(),
                          "chat": chatState(app.greenlight, app.chat, slot: app.chatSlot, hidden: app.chatHidden, shown: app.chatShown,
                                            win: app.greenlight.chatOut ? app.chatWindow : nil)] as [String: Any],
@@ -572,9 +572,10 @@ final class UITestServer {
         switch name {
             case "floor":
                 let to = req["to"] as? String ?? "basement"
-                if to == "center" || to == "greenlight" {
+                if to == "center" || to == "greenlight" || to == "loft" {
                     if !app.upstairs { app.followUp() }  // as the app's own switches up: Center rings the tab's workspace
                     app.show()
+                    app.pageFloor(to == "center" ? "greenlight" : to, of: app.primaryCenter)
                 } else {
                     app.floorDown(to)  // the floor bar's way down, as a cut
                     app.basement()
@@ -595,7 +596,7 @@ final class UITestServer {
                 guard m.items[i].isEnabled else { return done(["ok": true, "enabled": false]) }
                 m.performActionForItem(at: i)
                 done(["ok": true, "enabled": true])
-            case "floorBar":  // --window W --to greenlight|basement|pipe: W's title-bar floor control, as a click on it (the app's own paths)
+            case "floorBar":  // --window W --to loft|greenlight|basement|pipe: W's title-bar floor control, as a click on it (the app's own paths)
                 guard let w = window(for: req["window"] as? String ?? "dashboard", app: app), let go = app.floorGo[ObjectIdentifier(w)]?.1
                 else { return done(["ok": false, "error": "no floor bar"]) }
                 go(req["to"] as? String ?? "basement")
@@ -1493,6 +1494,7 @@ extension UITestServer {
     /// tracks the press (a text field's selection) finds it. `spec`: where (viewFrame); empty: the window's middle (the orb).
     private func click(_ win: NSWindow, _ spec: String) -> String? {
         guard win.isVisible else { return "window not visible" }  // nobody clicks a hidden one
+        win.contentView?.superview?.layoutSubtreeIfNeeded()  // the title bar's controls too: the floor bar's segments change width with the floor
         let f = spec.isEmpty ? win.contentView?.frame : UITestServer.viewFrame(win, spec)
         guard let f else { return "no control: \(spec)" }
         let p = NSPoint(x: f.midX, y: f.midY), t = ProcessInfo.processInfo.systemUptime
@@ -1546,7 +1548,7 @@ extension UITestServer {
 
     /// A control's frame in window coordinates, found by its view (SwiftUI builds no accessibility tree without a client):
     /// "<Class>" the first view whose class name contains it, "<Class>#n" the n-th keyboard-focusable control in that
-    /// view (SwiftUI's KeyViewProxy, in the order SwiftUI made them): Floors#0–2 Center, Basement, Pipe; GlanceView#4–5 Center, Basement.
+    /// view (SwiftUI's KeyViewProxy, in the order SwiftUI made them): Floors#0–3 Loft, Center, Basement, Pipe; GlanceView#4–5 Center, Basement.
     /// "<Class>~n": the n-th in reading order (top to bottom, then left to right; negative from the end), for a view whose
     /// controls come and go: InboxOverlay~-1 the inbox footer's Clear all, ~-2 the last Answered row's Ask again.
     /// "segment:n": the n-th of equal parts of the window's first segmented control. Wide labels move the segments: check what it chose.

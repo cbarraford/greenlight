@@ -513,7 +513,7 @@ Each concept gets a greyscale sketch at 32px. Pick three, render them in Icon Co
   - The mark's light is Signal on L1 and the terminal glyph on B1/B2.
   - Hover raises it to elevation 2+ with no animation; pressed is scale .97.
   - The three faces (matte, traffic light, terminal disc) are retired.
-- **Floor badges:** "Greenlight Center", "Basement" and "Pipe" in sentence case, each with a 16px glyph (center = the mark, basement = terminal, pipe = a single pane). No colour of their own: the selected floor uses `element.active` with `fg.default`.
+- **Floor badges:** "Loft", "Greenlight Center", "Basement" and "Pipe" in sentence case, each with a 16px glyph (loft = the bolt, center = the mark, basement = terminal, pipe = a single pane). No colour of their own: the selected floor uses `element.active` with `fg.default`.
 
 ### 8.5 Production pipeline
 1. Draw the icon layers as vector in `brand/icon/layers/NN-name.svg`, numbered back to front, square and unmasked. Text is outlined.
@@ -561,7 +561,7 @@ Each concept gets a greyscale sketch at 32px. Pick three, render them in Icon Co
   - Delete the duplicates: x/close, svg16 search vs ICONS search, and three spinner glyphs.
 - **Domain:** workspace (the hex cell), mr (merge request), branch, merge, rebase, conflict, threads, review, ci, flag (milestone), deploy, host, terminal (shell), bell, bell-filled, keyboard, mic, waveform, play, pause, stop.
 - **Status** (§9.4): needs, your-move, working, crashed, queued, waiting, done, plus the CI-specific ci-pass, ci-fail, ci-run and ci-skip (dashed circle).
-- **Floors:** center (the mark), basement, pipe.
+- **Floors:** loft (the bolt), center (the mark), basement, pipe.
 
 ### 9.4 Status glyphs (shape carries the meaning)
 | Glyph | Shape |
@@ -797,7 +797,7 @@ The board is Greenlight's signature view: one hex per workspace, sized by urgenc
 
 ### 10.14 Toast and tooltip
 - **Toast:**
-  - Bottom-centre, 8px above the footer. `bg.raised` inverted, i.e. `fg.default` background with `bg.canvas` text: the one inverted surface, so it reads as transient.
+  - Bottom-centre, 8px above the footer; where it would cover the Full send box, 8px above the box. `bg.raised` inverted, i.e. `fg.default` background with `bg.canvas` text: the one inverted surface, so it reads as transient.
   - Radius `md`, `label`, at most 1 quiet action plus close. Enters at `base`/`out`, rising 8px.
   - Lasts 5s, or 10s with an action, paused on hover. The error tone adds the crashed glyph; it never turns the toast red.
 - **Tooltip:**
@@ -880,13 +880,24 @@ The board is Greenlight's signature view: one hex per workspace, sized by urgenc
 
 ### 10.19 Floor bar and orb
 - **Floor bar:** the §10.3 segmented control, the same track as the dashboard's Overview/List. No glass behind it.
-  - Segments: Center, Basement and Pipe, each with a 16 glyph. Only the current floor shows its name, in sentence case and `fg.default`; the others are glyphs in `fg.muted` with a "Go to …" tooltip and their name as the accessibility label. No floor colours, no glow.
+  - Segments: Loft, Center, Basement and Pipe, top floor first, each with a 16 glyph. Loft and Center are one window, so moving between them doesn't ride. Only the current floor shows its name, in sentence case and `fg.default`; the others are glyphs in `fg.muted` with a "Go to …" tooltip and their name as the accessibility label. No floor colours, no glow.
   - The highlight is always the window's floor, never the last click: a click that doesn't move the window leaves it where it was.
   - Settings › Open on launch shows three labelled previews (§10.20).
   - The Auto/Light/Dark track moves to Settings and the View menu. It doesn't belong in the titlebar.
   - The dev-copy tag becomes a `tag` "Dev" with the debug icon.
   - **Project chip:** up to 4 project colour squares are replaced by the project's monogram tag, its name in `label` and a chevron, as a quiet button.
 - **Orb:** see §8.4. Draggable within its area; hover raises its elevation; pressed is .97; the ride animation is §7.
+
+### 10.19a Loft
+The top floor: your goals, and the answers they need. **The test for anything here:** if you need to know a lifecycle step, a check or an agent's name to act on it, it belongs in Center.
+- **Row = a goal**, not a workspace: your own live work, joined by campaign, by MR and by stacked branches. Quiet goals and reviews are one count line with a way to Center; parked work and automations aren't here.
+- **Column:** centred on `bg.canvas`, in this order: heading, up to two decision cards, the goal table, the count line, "Shipped lately", "Decided for you in the last day". An empty section isn't drawn.
+- **Heading:** a `title` sentence that counts questions ("Two answers needed"), else goals ready for you, else goals off track, else goals that need you (a snoozed question). "Nothing needs you" only when the Decision Queue is empty too; else "No goal needs you". A merge or a sign-off is its goal's "Your move", not a question. The Confidence control sits at its right, with what the picked level does in `caption` under it.
+- **Status:** a §10.5 pill with its §9.4 glyph and a word. Only "Needs you" is solid; "Off track" and "Your move" are tinted; "On track" and "Quiet" are neutral, so only what wants you has colour.
+- **Done:** a segmented track and its count, in parts for a goal with several and in steps for one.
+- **Decision card:** a §10.7 card with its safe answers as buttons. At most one button on the page is `primary`, and an answer only when it's the suggested one. A choice with a risky or locked option, or a written answer, is one "Answer…" that opens the Decision Queue: never half the options. The suggested answer is always among the three shown, and a deadline is written out on the card. A long answer wraps inside its button, at any width: never cut, never past the card.
+- **A goal, opened:** a page of its own under a "Goals" breadcrumb; Esc goes back to its row, where the list was. When a board comes without its workspace (a relaunch, a host that dropped out) the list stands in, and the goal opens again once it's back, unless you've done something meanwhile. Its parts are MRs: one open in two workspaces is one part.
+- **Narrow:** the Done column goes first (860), then Moved (640) and Driven by (520), so the goal's name keeps its room.
 
 ### 10.20 Settings
 - The 220pt sidebar is `bg.chrome`, so it wears the theme (§2.6) like the Basement's sidebar. Group panes under “This Mac” and “Greenlight on [host]”. Use a shared icon and a `body` label. Selection uses `element.active`, `fg.default`, the heavier icon and a `strong` label.
@@ -1038,5 +1049,5 @@ Each step is one PR with its own screenshots.
 The owner answered these after the first review, keeping the spec as written:
 - **Chat and stage looks:** Default and Phosphor only. The other five are parked.
 - **Accents:** three, Signal, Teal and Graphite. Old choices migrate per §2.3.
-- **Floor names:** Center, Basement and Pipe in the floor bar. "Greenlight Center" stays in the window title.
+- **Floor names:** Loft, Center, Basement and Pipe in the floor bar. "Greenlight Center" stays in the window title.
 - **Native icons:** the shared SVG set everywhere. SF Symbols stay only inside system controls.

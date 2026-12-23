@@ -1862,7 +1862,7 @@ def verify_real_clicks(ui1: uitest.UITestSession) -> None:
     names, a, b = two_tabbed(ui1)
     be_on(ui1, True, "up to start")
     assert ui1.state()["waitingCount"] == 0, "a waiting question puts its buttons before the glance's Center and Basement"
-    ways = [("Center's floor bar", ["click:Floors#1@dashboard"], ["click:Floors#0@terminal"]),
+    ways = [("Center's floor bar", ["click:Floors#2@dashboard"], ["click:Floors#1@terminal"]),
             ("the orb", ["click:@orb"], ["click:@orb"]),
             ("the glance", ["glance", "click:GlanceView#5@glance"], ["glance", "click:GlanceView#4@glance"])]
     for what, down, up in ways:
@@ -1949,7 +1949,7 @@ def verify_native_keys(ui1: uitest.UITestSession) -> None:
     # Which hands the keys over is a race: the ring's reply landing before Center's show() (keysOnShow, the usual one on a
     # ride) or after (at once). Each way once, then ⌘⇧G again until show() has handed them over; the extra Basement
     # window's way up (verify_window_floor_bars) always hands them at once.
-    shown = any([up_from_composer(way) for way in (["up"], ["click:Floors#0@terminal"], ["click:@orb"])])  # a list: every way runs
+    shown = any([up_from_composer(way) for way in (["up"], ["click:Floors#1@terminal"], ["click:@orb"])])  # a list: every way runs
     for _ in range(8):
         if shown:
             break
@@ -1997,7 +1997,7 @@ def verify_refresh_keys(ui1: uitest.UITestSession) -> None:
     composer_keys(ui1)
     refreshed()  # the ring waits for the keys; the floor bar's way down still follows it
     assert ui1.eval("terminal", f"term.follow({b!r})")["result"] is True  # the Basement on another workspace first
-    press(ui1, "click:Floors#1@dashboard")
+    press(ui1, "click:Floors#2@dashboard")
     landed(ui1, False, "the floor bar goes down")
     ui1.wait_for("terminal", f"{BASEMENT} && window.term.focusInfo().path === {a!r}", timeout=10)
     print("ok  the floor bar's way down after a refresh with the keys in the composer: the Basement follows the ring")
@@ -2171,7 +2171,7 @@ def verify_fullsend_panel(ui1: uitest.UITestSession, shot_dir: Path) -> None:
     try:
         rescan(ui1)
         ui1.wait_for("dashboard", f"ui.raw.pucks.some(p => p.name === {name!r} && p.full_send)", timeout=30)  # one feed (#318): the stream's next frame, ~5 s apart, slower under the suite's load
-        assert ui1.native_click("dashboard", "#bar .seg button[data-view=fullsend]")["ok"]
+        assert ui1.native_click("dashboard", "#fsbox")["ok"]
         ui1.wait_for("dashboard", "Boolean(document.getElementById('fs-logtog'))", timeout=5)
         for look in ("light", "dark"):
             ui1.action("setAppearance", mode=look)
@@ -2328,6 +2328,8 @@ def verify_board_click_modifiers(ui: uitest.UITestSession, shot_dir: Path) -> No
     # second ⌘⌥-click hit the card.
     rescan(ui)
     ui.wait_for("dashboard", "(ui.raw?.pucks || []).length >= 2 && ui.raw.pucks.every(p => p.step === 'freeform')", timeout=30)
+    # Re-sorted, the hexes slide to their new places: a click on the way lands on whichever is passing, or leaves its card open.
+    ui.wait_for("dashboard", "!oneShots(document.getElementById('main')).length", timeout=10)
     name = ui.eval("dashboard", "document.querySelector('#main .cell[data-dock]').dataset.dock")["result"]
     hexsel, rowsel = f'#main .cell[data-dock="{name}"]', f'.lrow[data-dock="{name}"] .lmain'
     try:
@@ -3238,7 +3240,7 @@ def verify_window_floor_bars(ui1: uitest.UITestSession) -> None:
     ui1.wait_for(l1, f"Boolean(window.mc) && [...document.querySelectorAll('#main .cell')].some(e => e.dataset.name === {names[a]!r})", timeout=15)
 
     def down(main_was: tuple, focus: str) -> None:
-        press(ui1, f"click:Floors#1@{l1}")
+        press(ui1, f"click:Floors#2@{l1}")
         wait_state(ui1, lambda st: l1_floors(ui1, lid) == (False, True), "the L1's floor bar goes down to its own Basement")
         ui1.wait_for(base, f"{BASEMENT} && {focus}", timeout=10)
         wait_state(ui1, lambda st: st["pendingFloor"] == [], "pendingFloor cleared once its page has the floor")
@@ -3246,7 +3248,7 @@ def verify_window_floor_bars(ui1: uitest.UITestSession) -> None:
 
 
     def up(main_was: tuple) -> None:
-        press(ui1, f"click:Floors#0@{base}")
+        press(ui1, f"click:Floors#1@{base}")
         wait_state(ui1, lambda st: l1_floors(ui1, lid) == (True, False), "its Basement's floor bar goes up to the L1")
         assert main_floors(ui1) == main_was, "an L1's way up moved the main window's floors"
     try:
@@ -3301,7 +3303,7 @@ def verify_window_floor_bars(ui1: uitest.UITestSession) -> None:
             be_on(ui1, main_up, "start")
             assert ui1.eval("terminal", f"term.follow({b!r})")["result"] is True  # the main Basement on another workspace
             shown = ui1.state()["keysShown"]
-            press(ui1, f"click:Floors#0@{tw}")
+            press(ui1, f"click:Floors#1@{tw}")
             landed(ui1, True, "the extra Basement's floor bar goes up")
             ui1.wait_for("dashboard", f"document.activeElement?.dataset?.name === {names[a]!r}", timeout=10)
             wait_state(ui1, lambda st: st["keys"] == "page", "Center's page has the keys")

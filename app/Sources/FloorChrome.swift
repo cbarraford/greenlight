@@ -28,7 +28,7 @@ struct LevelFace: View {
     }
 }
 
-/// The window bar's floor control (§10.19): the §10.3 segmented recipe, Center, Basement and Pipe, each with its glyph. Only the
+/// The window bar's floor control (§10.19): the §10.3 segmented recipe, Loft, Center, Basement and Pipe, each with its glyph. Only the
 /// current floor shows its name; the others are glyphs with a tooltip. No floor colours, no glow.
 final class FloorState: ObservableObject { @Published var at = "pipe"; @Published var project = ""; @Published var colors = [String]() }  // project: the window's, centered in the title bar; colors: its projects' (none: All projects)
 struct Floors: View {
@@ -36,13 +36,14 @@ struct Floors: View {
     @ObservedObject var look: ChromeLook  // bumps only when appearance/theme/font changes (never on chat keystrokes/ticks)
     var pick: () -> Void = {}  // the project chip: a terminal window's Open projects, L1's menu
     let go: (String) -> Void
-    /// (floor, name, glyph): center = the mark, basement = terminal, pipe = a single pane.
-    static let levels = [("greenlight", "Center", "hex"), ("basement", "Basement", "terminal"), ("pipe", "Pipe", "window")]
-    /// The track at its widest: Basement named at the largest Text size, the other two as glyphs. Fixed, so the project chip's
+    /// (floor, name, glyph), top to bottom. Loft is Center's window with its page on your goals (its page says which, DashboardCommand.floor),
+    /// so it isn't a window to restore or launch into. Loft = the bolt, center = the mark, basement = terminal, pipe = a single pane.
+    static let levels = [("loft", "Loft", "bolt"), ("greenlight", "Center", "hex"), ("basement", "Basement", "terminal"), ("pipe", "Pipe", "window")]
+    /// The track at its widest: the longest name at the largest Text size, the other three as glyphs. Fixed, so the project chip's
     /// clearance (floorBar) is set once.
-    static let width: CGFloat = ceil(("Basement" as NSString).size(withAttributes:
-        [.font: NSFont.systemFont(ofSize: DS.TypeRole.label.size * textSizes.upperBound / 13, weight: .medium)]).width)
-        + FloorSegment.padOn * 2 + FloorSegment.glyph + FloorSegment.gap + FloorSegment.minWidth * 2 + DS.Space.s2 * 2
+    static let width: CGFloat = ceil(levels.map { ($0.1 as NSString).size(withAttributes:
+        [.font: NSFont.systemFont(ofSize: DS.TypeRole.label.size * textSizes.upperBound / 13, weight: .medium)]).width }.max() ?? 0)
+        + FloorSegment.padOn * 2 + FloorSegment.glyph + FloorSegment.gap + FloorSegment.minWidth * 3 + DS.Space.s2 * 2
     var body: some View {
         let _ = look.look
         HStack(spacing: DS.Space.s8) {
@@ -59,7 +60,7 @@ struct Floors: View {
 /// The floors as the §10.3 track. Stateless: the highlight is always `at`, the window's floor, never the last click (an
 /// NSSegmentedControl kept its clicked segment when the floor didn't change, e.g. Center's window after a ride down and back).
 struct FloorSegments: View {
-    let at: String, dark: Bool, size: Double, go: (String) -> Void  // dark, size: inputs, so an appearance or Text size change redraws it (Center's `at` never changes)
+    let at: String, dark: Bool, size: Double, go: (String) -> Void  // dark, size: inputs, so an appearance or Text size change redraws it (a terminal window's `at` can stay put)
     var body: some View {
         HStack(spacing: 0) {
             ForEach(Floors.levels, id: \.0) { l in FloorSegment(level: l, on: l.0 == at, dark: dark, size: size) { if l.0 != at { go(l.0) } } }
