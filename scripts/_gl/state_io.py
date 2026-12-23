@@ -15,7 +15,10 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 _JSON_CACHE: dict[Path, tuple[tuple[int, int, int, int], Any]] = {}
 _JSON_CACHE_LOCK = threading.Lock()
@@ -191,6 +194,32 @@ def read_json(path: str | Path, default: Any = None) -> Any:
         return json.loads(p.read_text(encoding="utf-8")) if p.is_file() else default
     except (OSError, ValueError):
         return default
+
+
+def _is_object(data: Any) -> bool:
+    return isinstance(data, dict)
+
+
+def set_aside(path: str | Path, whole: Callable[[Any], bool] = _is_object) -> Path | None:
+    """Keep a copy of a state file its reader can't use in full (torn by a crash, broken by hand) as `<name>.unreadable-<ns>`.
+
+    For a writer whose reader sees such a file, or a part of it, as empty: call it under the writer's lock, before
+    the replacement. `whole` is the shape the reader needs. A file that can't be read at all raises: replacing it is no better.
+    """
+    p = Path(path)
+    try:
+        raw = p.read_bytes()
+    except FileNotFoundError:
+        return None
+    if not raw.strip():
+        return None
+    with contextlib.suppress(ValueError):
+        data = json.loads(raw.decode("utf-8"))
+        if data in ({}, []) or whole(data):
+            return None
+    kept = p.with_name(f"{p.name}.unreadable-{time.time_ns()}")
+    shutil.copy2(p, kept)
+    return kept
 
 
 def write_json_atomic(

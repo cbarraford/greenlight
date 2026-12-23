@@ -1,0 +1,4 @@
+{"ts": 1795500000.1, "v": "1a2b3c4", "comp": "greenlight", "pid": 11, "kind": "cmd", "tool": "glab", "sub": "api", "rc": 0, "tries": 1, "secs": 0.4, "ok": true}
+{"ts": 1795500001.1, "v": "1a2b3c4", "comp": "greenlight", "pid": 11, "kind": "scan", "rows": 3, "secs": 2.5, "ok": true}
+{"ts": 1795500002.1, "v": "1a2b3c4", "comp": "auto", "pid": 12, "kind": "automation", "status": "failed", "engine": "claude", "secs": 3.0, "msg_class": "auth"}
+{"ts": 1795500003.1, "v": "1a2b3c4", "comp": "greenlight", "pid": 13, "kind": "scan", "secs": 1.0, "ok": false, "err": "RuntimeError", "msg_class": "network", "where": "greenlight.py:10:scan"}

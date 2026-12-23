@@ -186,17 +186,18 @@ def test_reuse_of_split_mac_checks_follows_the_suite(isolated):
 
 # ---- 2. Unthrottled local execution (tryout.py & run_py_tests.py) ----
 
-def test_tmux_workers_collect_every_case_exactly_once():
+@pytest.mark.parametrize("name", ["test_tmux_scroll.py", "test_home_migration.py"])
+def test_split_suites_collect_every_case_exactly_once(name):
     import run_py_tests as rpt
 
-    suite = ROOT / "tests" / "test_tmux_scroll.py"
+    suite = ROOT / "tests" / name
 
     def collected(jobs):
         ids = []
         for _, cmd in jobs:
             result = subprocess.run([*cmd, "--collect-only"], cwd=ROOT,
                                     capture_output=True, text=True, timeout=60, check=True)
-            ids.extend(line for line in result.stdout.splitlines() if "test_tmux_scroll.py::" in line)
+            ids.extend(line for line in result.stdout.splitlines() if f"{name}::" in line)
         return sorted(ids)
 
     serial = rpt._suite_commands([], [suite], 1, False)
@@ -204,12 +205,31 @@ def test_tmux_workers_collect_every_case_exactly_once():
     assert len(serial) == 1 and "-k" not in serial[0][1]
     assert len(parallel) == 2
     expected = collected(serial)
-    assert any("[vim]" in case for case in expected) and any("[nano]" in case for case in expected)
+    if name == "test_tmux_scroll.py":
+        assert any("[vim]" in case for case in expected) and any("[nano]" in case for case in expected)
     assert any("[" not in case for case in expected)
     assert collected(parallel) == expected
     covered = rpt._suite_commands([], [suite], 2, True)
     assert all("--parallel-mode" in cmd for _, cmd in covered)
     assert [cmd[-2:] for _, cmd in covered] == [cmd[-2:] for _, cmd in parallel]
+
+
+def test_a_slow_suite_never_shares_a_batch():
+    """Batches are packed by file size, so a small file of slow CLI runs could push a full one past JOB_TIMEOUT."""
+    import run_py_tests as rpt
+
+    suites = [p for p in sorted((ROOT / "tests").glob("test_*.py")) if not rpt.is_ui_suite(p.name)]
+    split = {"test_home_migration.py": ["damaged", "not damaged"], "test_tmux_scroll.py": ["vim", "not vim"]}
+    for workers in (1, 4):
+        jobs = [cmd for _, cmd in rpt._suite_commands([], suites, workers, True)]
+        own = {name: exprs if workers > 1 else [None] for name, exprs in split.items()}
+        for name, exprs in own.items():
+            path = ROOT / "tests" / name
+            mine = [i for i, cmd in enumerate(jobs) if str(path) in cmd]
+            assert [jobs[i][jobs[i].index("-k") + 1] if "-k" in jobs[i] else None for i in mine] == exprs, (workers, name)
+            assert max(mine) < sum(map(len, own.values())), "it starts first"
+            assert not any(str(other) in jobs[i] for i in mine for other in suites if other != path)
+        assert all(sum(str(p) in cmd for cmd in jobs) == 1 for p in suites if p.name not in own), "the rest run once"
 
 
 def test_local_slots_default_jobs_batching_and_multislot_lock(isolated, tmp_path, monkeypatch):

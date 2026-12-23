@@ -1,0 +1,2 @@
+{"name": "nightly-triage", "ts": 1795503600, "log": "__ROOT__/run.log", "status": "ok", "engine": "claude", "summary": "Nothing to do", "secs": 41}
+{"name": "nightly-triage", "ts": 1795590000, "log": "__ROOT__/run.log", "status": "skipped", "summary": "precheck exited 1", "secs": 0}

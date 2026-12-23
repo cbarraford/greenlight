@@ -1,0 +1,29 @@
+{
+ "ws": "metrics/v1",
+ "goal_contract": "",
+ "current_hypothesis": "",
+ "decisions_made": [
+  "Counters, not gauges"
+ ],
+ "failed_approaches": [],
+ "open_risks": [],
+ "last_action": "",
+ "last_stage": "",
+ "goal_source": "",
+ "situation_source": "",
+ "mr_ref": "",
+ "noted_risks": [],
+ "noted_decisions": [
+  "Counters, not gauges"
+ ],
+ "transitions": [],
+ "dispatches": [],
+ "forks": {},
+ "updated": 1795600000,
+ "id": "__ROOT__/worktrees/add-metrics",
+ "display_name": "metrics/v1",
+ "branch": "add-metrics",
+ "project": "acme/widgets",
+ "forge": "gitlab",
+ "target_branch": null
+}

@@ -388,17 +388,21 @@ def _pytest_batch_label(batch: list[Path], idx: int, total: int) -> str:
     return f"pytest [{idx}/{total}] ({preview}{more})"
 
 
+# Suites far slower than their size says: each runs beside the size-packed batches, never inside one, and starts first.
+# With more than one worker the `-k` expressions split it into complementary jobs that run each test once.
+OWN_JOBS = {"test_tmux_scroll.py": ("vim", "not vim"),  # each editor uses its own server
+            "test_home_migration.py": ("damaged", "not damaged")}  # some 200 real CLI runs, each 4x slower under coverage
+
+
 def _suite_commands(scripts: list[Path], pytests: list[Path], workers: int, use_cov: bool) -> list[tuple[str, list[str]]]:
-    """Schedule the real tmux waits first, then balance the other suites by size."""
+    """Schedule the slow suites (OWN_JOBS) first, then balance the other suites by size."""
     early: list[tuple[str, list[str]]] = []
     remaining = []
-    tmux_suite = ROOT / "tests" / "test_tmux_scroll.py"
     for path in pytests:
-        if workers > 1 and path.name == tmux_suite.name and path.resolve() == tmux_suite:
-            # Each editor uses its own server. Complementary expressions also
-            # cover unparameterized tests and any future editor variants once.
+        if path.name in OWN_JOBS and path.resolve() == ROOT / "tests" / path.name:
             cmd = pytest_cmd([path], use_cov=use_cov)
-            early.extend((f"pytest {_rel(path)} [{expr}]", [*cmd, "-k", expr]) for expr in ("vim", "not vim"))
+            early.extend((f"pytest {_rel(path)} [{expr}]", [*cmd, "-k", expr]) if expr else (f"pytest {_rel(path)}", cmd)
+                         for expr in (OWN_JOBS[path.name] if workers > 1 else ("",)))
         else:
             remaining.append(path)
     jobs = [(_rel(p), script_cmd(p, use_cov=use_cov), p.stat().st_size) for p in scripts]

@@ -1,0 +1,9 @@
+{
+ "__ROOT__/worktrees/fix-auth": "Merge !42",
+ "__ROOT__/worktrees/add-metrics": null,
+ "__ROOT__/worktrees/retry-queue": [
+  "not",
+  "text"
+ ],
+ "__ROOT__/worktrees/long-gone": 7
+}

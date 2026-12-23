@@ -51,6 +51,13 @@ def verify_phase(verdict: Any, stale: bool, rnd: int, rec: dict[str, Any] | None
     return "verify"
 
 
+def _round_of(rec: dict[str, Any]) -> int:
+    try:
+        return int(rec.get("round") or 0)
+    except (TypeError, ValueError, OverflowError):  # a receipt edited by hand
+        return 0
+
+
 def verify_status(
     project: Any,
     iid: Any,
@@ -63,9 +70,11 @@ def verify_status(
 ) -> dict[str, Any] | None:
     """The MR's verification at `head_sha`, or None if never verified."""
     rec = verifications_fn().get(f"{project}#{iid}")
-    if not rec:
+    if not rec or not isinstance(rec, dict):
         return None
-    sha, rnd = rec.get("sha"), int(rec.get("round") or 0)
+    if rec.get("sha") is not None and not isinstance(rec["sha"], str):  # it names no commit, so it proves none
+        return None
+    sha, rnd = rec.get("sha"), _round_of(rec)
     stale = bool(head_sha and sha and not (head_sha.startswith(sha) or sha.startswith(head_sha)))
     out = {**rec, "stale": stale, "phase": verify_phase(rec.get("verdict"), stale, rnd, rec), "max_rounds": VERIFY_MAX_ROUNDS}
     if workspace and out["phase"] == "pass" and lifestage_mod is not None and verify_grade_mod is not None:
@@ -175,7 +184,7 @@ def emit_verify_diag(project: Any, iid: Any, rec: dict[str, Any], *, diag_mod: A
         "mr_h": diag_mod.h(f"{project}#{iid}"),
         "repo_h": diag_mod.h(project),
         "verdict": rec.get("verdict") or "unknown",
-        "round": int(rec.get("round") or 0),
+        "round": _round_of(rec),
         "defects": len(rec.get("defects") or []),
         "unproven": len(rec.get("unproven") or []),
         "gates_ok": sum(1 for g in gates if isinstance(g, dict) and g.get("ok")),
@@ -333,7 +342,7 @@ def build_verify_rec(
         verdict, defs, unp, grading, str(provider or ""),
         graded=graded, verify_grade_mod=verify_grade_mod, waivable_fn=waivable_fn,
     )
-    last = int(prev.get("round") or 0) if prev.get("verdict") in ("fail", "uncertain") else 0
+    last = _round_of(prev) if prev.get("verdict") in ("fail", "uncertain") else 0
     rnd = 0 if final_verdict == "pass" else last if last and prev.get("sha") == (sha or "") else last + 1
     sum_text = summary.strip() or (grade["reason"] if grade else "")
     rec: dict[str, Any] = {
@@ -457,7 +466,8 @@ def verify_record(
         vs = gl.verifications()
         if f.exists() and not vs and f.read_text().strip() not in ("", "{}"):
             raise ValueError(f"{f} is unreadable: fix or move it, then record again")
-        prev, rec = vs.pop(key, None) or {}, None
+        prev, rec = vs.pop(key, None), None
+        prev = prev if isinstance(prev, dict) else {}
         if verdict != "reset":
             pins = [*(required_scenarios or ()), *gl._verification_pins(project, iid, workspace)]
             rec = gl._build_verify_rec(
@@ -628,23 +638,26 @@ def verify_cli(args: list[str], *, gl: Any) -> None:
     if a.verdict == "pass" and not (scores and gf.get("gates")):
         ap.error("a pass is graded: record auto with every --score and a --grade-file whose required gates ran "
                  "(tryout.py run or web_env.py verify writes one); without them it would only file as uncertain")
-    rec = gl.verify_record(
-        a.project, a.iid, a.verdict, sha=a.sha,
-        summary=a.summary or str(gf.get("summary") or ""),
-        evidence=a.evidence,
-        defects=[*(gf.get("defects") or ()), *a.defect],
-        unproven=[*(gf.get("unproven") or ()), *a.unproven],
-        screenshots=[*(gf.get("screenshots") or ()), *a.screenshot],
-        scores=scores, gates=gf.get("gates"),
-        tier=tier,
-        runner=a.runner or str(gf.get("runner") or ""),
-        scenarios=gf.get("scenarios") or (),
-        telemetry=gf.get("telemetry"),
-        comparisons=gf.get("comparisons") or (),
-        provider=str(gf.get("provider") or ""),
-        workspace=a.workspace,
-        required_gates=required,
-        required_scenarios=gf.get("required_scenarios") or (),
-        revision_verified=gf.get("revision_verified", True) is True,
-    )
+    try:
+        rec = gl.verify_record(
+            a.project, a.iid, a.verdict, sha=a.sha,
+            summary=a.summary or str(gf.get("summary") or ""),
+            evidence=a.evidence,
+            defects=[*(gf.get("defects") or ()), *a.defect],
+            unproven=[*(gf.get("unproven") or ()), *a.unproven],
+            screenshots=[*(gf.get("screenshots") or ()), *a.screenshot],
+            scores=scores, gates=gf.get("gates"),
+            tier=tier,
+            runner=a.runner or str(gf.get("runner") or ""),
+            scenarios=gf.get("scenarios") or (),
+            telemetry=gf.get("telemetry"),
+            comparisons=gf.get("comparisons") or (),
+            provider=str(gf.get("provider") or ""),
+            workspace=a.workspace,
+            required_gates=required,
+            required_scenarios=gf.get("required_scenarios") or (),
+            revision_verified=gf.get("revision_verified", True) is True,
+        )
+    except ValueError as e:  # a verify.json it can't read: nothing was written
+        sys.exit(f"greenlight.py verify: {e}")
     print(json.dumps(rec or {"reset": f"{a.project}#{a.iid}"}, indent=1))

@@ -1,0 +1,51 @@
+{
+ "ws": "fix-auth",
+ "goal_contract": "Merge !42",
+ "current_hypothesis": "The refresh races the logout",
+ "decisions_made": [
+  "Keep the old cookie name"
+ ],
+ "failed_approaches": [
+  "Locking the whole session"
+ ],
+ "open_risks": [
+  "Clock skew"
+ ],
+ "last_action": "",
+ "last_stage": "4.1 ready/me",
+ "goal_source": "Merge !42",
+ "situation_source": "[\"ready\", [], null, 42, \"000000000000000000000000000000000000002a\", null, \"main\"]",
+ "mr_ref": "!42",
+ "noted_risks": [
+  "Clock skew"
+ ],
+ "noted_decisions": [
+  "Keep the old cookie name"
+ ],
+ "transitions": [
+  {
+   "ts": 1795590000,
+   "from": "3.1 ci_green/ci",
+   "to": "4.1 ready/me"
+  }
+ ],
+ "dispatches": [
+  {
+   "ts": 1795580000,
+   "agent": "claude",
+   "step": "ready",
+   "sha": "000000000000000000000000000000000000002a"
+  }
+ ],
+ "forks": {},
+ "updated": 1795600000,
+ "id": "__ROOT__/worktrees/fix-auth",
+ "hypothesis_by": "note",
+ "hypothesis_stage": "4.1 ready/me",
+ "display_name": "fix-auth",
+ "branch": "fix-auth",
+ "sha": "000000000000000000000000000000000000002a",
+ "project": "acme/widgets",
+ "forge": "gitlab",
+ "target_branch": "main"
+}

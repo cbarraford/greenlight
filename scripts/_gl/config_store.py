@@ -132,6 +132,11 @@ def validate_config(cfg: Any) -> list[str]:
     return warnings
 
 
+def usable(cfg: dict[str, Any]) -> dict[str, Any]:
+    """The settings whose value has a type SCHEMA accepts, and the unknown ones: a mistyped one falls back to its default."""
+    return {k: v for k, v in cfg.items() if k not in SCHEMA or _matches_types(v, SCHEMA[k])}
+
+
 def config(
     *,
     path: str | Path | None = None,
@@ -142,7 +147,7 @@ def config(
     raw = state_io.stat_cached_json(config_path(path), default=None, copy_result=False)
     if not isinstance(raw, dict):
         return base
-    merged = {**base, **copy.deepcopy(raw)}
+    merged = {**base, **copy.deepcopy(usable(raw))}
     return merged
 
 

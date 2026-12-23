@@ -1,0 +1,7 @@
+{"ts":1796800000.1,"v":"5d6e7f8","comp":"greenlight","pid":21,"kind":"scan","rows":3,"secs":1.5,"ok":true}
+[]
+null
+{"kind":"scan"}
+{"ts":"late","kind":"cmd","secs":"slow"}
+{"ts":1796800003.1,"v":"5d6e7f8","comp":"auto","pid":21,"kind":"automation","status":"failed","engine":"claude","secs":1.5,"in_tokens":"many"}
+{"ts":17968000

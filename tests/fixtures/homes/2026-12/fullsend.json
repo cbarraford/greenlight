@@ -1,0 +1,19 @@
+{
+ "members": {
+  "__ROOT__/worktrees/fix-auth": {
+   "name": "fix-auth",
+   "card": "fix-auth",
+   "id": "__ROOT__/worktrees/fix-auth",
+   "branch": "fix-auth",
+   "since": 1796400000,
+   "prev_steward": false,
+   "local": true
+  },
+  "__ROOT__/worktrees/add-metrics": {
+   "name": "add-metrics",
+   "card": "add-metrics",
+   "since": 1796400500,
+   "prev_steward": true
+  }
+ }
+}

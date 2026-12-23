@@ -1,0 +1,3 @@
+{"ts": 1796800000.1, "v": "5d6e7f8", "comp": "orchestrate", "run": "abcdef12", "pid": 21, "kind": "scan", "rows": 3, "secs": 1.5, "ok": true}
+{"ts": 1796800001.1, "v": "5d6e7f8", "comp": "orchestrate", "run": "abcdef12", "pid": 21, "kind": "full_send", "did": "on", "ws_h": "0011aabb"}
+{"ts": 1796800002.1, "v": "5d6e7f8", "comp": "chat", "pid": 22, "kind": "chat_turn", "harness": "claude", "model": "opus", "secs": 8.0, "in_tokens": 100, "out_tokens": 20, "cost_cents": 3, "ok": true}

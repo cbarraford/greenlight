@@ -1,0 +1,14 @@
+{
+ "nightly-triage": {
+  "enabled": true,
+  "schedule": "0 3 31 2 *",
+  "prompt": "Triage the queue",
+  "cwd": "__ROOT__",
+  "provider": "claude"
+ },
+ "weekly-report": {
+  "enabled": false,
+  "schedule": "0 9 * * 1",
+  "prompt": "Write the weekly report"
+ }
+}

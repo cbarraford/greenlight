@@ -1,0 +1,75 @@
+{
+ "version": 2,
+ "tasks": [
+  {
+   "id": "t-0a1b2c3d",
+   "ts": 1797300000,
+   "source": "chat",
+   "text": "Land the auth fix",
+   "status": "open",
+   "links": {
+    "workspaces": [
+     "fix-auth"
+    ],
+    "mr": "!42"
+   },
+   "done_when": "mr_merged",
+   "next_check": 1797300000,
+   "due": null,
+   "evidence": null,
+   "history": [
+    {
+     "ts": 1797300000,
+     "note": "created"
+    }
+   ]
+  },
+  {
+   "id": 17,
+   "ts": 1797300000,
+   "source": "chat",
+   "text": "Numbered by hand",
+   "status": "open",
+   "links": {
+    "workspaces": [],
+    "mr": null,
+    "issue": null,
+    "chat": null
+   },
+   "done_when": "manual",
+   "next_check": 1797300000,
+   "due": null,
+   "evidence": null,
+   "history": [
+    {
+     "ts": 1797300000,
+     "note": "created"
+    }
+   ]
+  },
+  "just a line of text",
+  {
+   "text": "No id at all"
+  },
+  {
+   "id": "t-3a1b2c3d",
+   "text": "Bare record"
+  },
+  {
+   "id": "t-4a1b2c3d",
+   "ts": 1797300000,
+   "source": "chat",
+   "text": "Odd links",
+   "status": "paused",
+   "links": [
+    "fix-auth"
+   ],
+   "done_when": null,
+   "next_check": "soon",
+   "due": null,
+   "evidence": null,
+   "history": null,
+   "watch": "x"
+  }
+ ]
+}

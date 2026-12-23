@@ -55,6 +55,7 @@ import uuid
 import time
 import urllib.parse
 from pathlib import Path
+from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import bins  # noqa: E402
@@ -121,7 +122,10 @@ def config():
     if not isinstance(raw, dict):
         print(f"greenlight: invalid {p}: expected a JSON object", file=sys.stderr)
         return dict(DEFAULTS)
-    return {**DEFAULTS, **raw}
+    good = _config_store.usable(raw)
+    if bad := sorted(raw.keys() - good.keys()):
+        print(f"greenlight: {p}: ignoring {', '.join(bad)} (wrong type; `diag.py doctor` checks it)", file=sys.stderr)
+    return {**DEFAULTS, **good}
 
 
 CONFIG = _config_store._SHARED_CONFIG if _config_store._SHARED_CONFIG is not None else config()
@@ -2655,6 +2659,89 @@ def _write_last(result):
         marker.unlink(missing_ok=True)
 
 
+# The types last.json's readers count on, by row section ("" is the row itself); an absent or null field is fine.
+_ROW_TYPES: dict[str, dict[str, Any]] = {
+    "": dict.fromkeys(("name", "path", "branch", "project", "forge", "goal", "comment", "card", "_stale_class"), str)
+        | dict.fromkeys(("mr", "agent", "next", "life", "_base_next", "_revisit", "campaign"), dict)
+        | dict.fromkeys(("_stale_since", "_stale_seen"), (int, float)) | {"overlaps": list},
+    "next": dict.fromkeys(("step", "owner", "action", "phase"), str),
+    "mr": dict.fromkeys(("ref", "state", "sha", "title"), str) | {"iid": (int, str)},
+    "agent": {"state": str},
+}
+_SCAN_TYPES: dict[str, Any] = {"rows": list, "row_patches": list, "dashboard_merges": list, "scan_id": str, "scan_clock_id": str,
+               "scan_started_ns": int, "accepted_scan_started_ns": int, "dashboard_base_started_ns": int,
+               "ts": (int, float), "gone": list}
+
+
+def _typed(rec, types):
+    return all(rec.get(k) is None or isinstance(rec[k], t) for k, t in types.items())
+
+
+def _typed_facts(r):
+    return isinstance(r, dict) and all(_typed((r.get(part) or {}) if part else r, types) for part, types in _ROW_TYPES.items())
+
+
+def _typed_row(r):
+    return _typed_facts(r) and isinstance(r.get("id"), str) and "\0" not in (r.get("path") or "")
+
+
+def _unhide(r):
+    """The row without a next.hidden that isn't true, false or null: an odd value hides no workspace."""
+    n = r.get("next") if isinstance(r, dict) else None
+    if not isinstance(n, dict) or n.get("hidden") is None or isinstance(n["hidden"], bool):
+        return r
+    return r | {"next": {k: v for k, v in n.items() if k != "hidden"}}
+
+
+def _has_next(r):
+    return (r.get("next") or {}).get("owner") in OWNERS
+
+
+def _showable(r):
+    """A saved row with everything a scan's output needs, so it can stand in for a fresh one."""
+    import conflict_radar  # noqa: PLC0415
+    try:
+        seen = r | {"next": {k: v for k, v in r["next"].items() if k != "hidden"}}  # the report would skip a hidden row unread
+        return _whole_row(r) and isinstance(r["next"].get("action"), str) and bool(_report.render_report({"rows": [seen]}, overlap_short_fn=conflict_radar.short))
+    except (ArithmeticError, AttributeError, KeyError, TypeError, ValueError):
+        return False
+
+
+def _damaged(saved, real):
+    """Whether a saved row can't be shown where the `real` scan can show that workspace (or, not having it, any other)."""
+    shows = {r["id"]: _showable(r) for r in real}
+    return any(not _showable(r) and shows.get(r["id"], not shows or any(shows.values())) for r in saved)
+
+
+def _saved_scan():
+    """-> (last.json without the fields and rows of a shape its readers can't use, whether every row was fine). A caller
+    that would keep or show it as every workspace checks the second. ({}, False) when it can't be read."""
+    try:
+        raw = json.loads((STATE / "last.json").read_text())
+    except (OSError, ValueError):
+        return {}, False
+    if not isinstance(raw, dict):
+        return {}, False
+    good = {k: v for k, v in raw.items() if k not in _SCAN_TYPES or isinstance(v, _SCAN_TYPES[k])}
+    by_id: dict[str, Any] = {}
+    for r in map(_unhide, good.get("rows") or []):
+        if _typed_row(r) and (r["id"] not in by_id or _showable(r) and not _showable(by_id[r["id"]])):
+            by_id[r["id"]] = r  # a second row with the same id may stand where another workspace's was: one stays, the file isn't whole
+    good["rows"] = list(by_id.values())
+    if not 0 <= good.get("ts", 0) < 1e11:  # a time no clock can show
+        del good["ts"]
+    if "gone" in good:
+        good["gone"] = [n for n in good["gone"] if isinstance(n, str)]
+    if "row_patches" in good:
+        good["row_patches"] = [p | {"row": _unhide(p.get("row"))} for p in good["row_patches"]
+                               if isinstance(p, dict) and _typed_row(p.get("row")) and p.get("id") == p["row"]["id"]]
+    if "dashboard_merges" in good:
+        good["dashboard_merges"] = [p | {"row": _unhide(p.get("row"))} for p in good["dashboard_merges"] if isinstance(p, dict) and "iid" in p
+                                    and (p.get("request") or "sha" in p) and _typed_facts(p.get("row"))
+                                    and ("next" not in p["row"] or _has_next(p["row"]))]
+    return good, good["rows"] == raw.get("rows")
+
+
 def _row_sort_key(r):
     owner = (r.get("next") or {}).get("owner")
     return (OWNERS.index(owner) if owner in OWNERS else len(OWNERS), r.get("project") or "", r.get("name") or "")
@@ -2684,16 +2771,11 @@ def _drop_workspace_from_last(target):
     real = os.path.realpath(os.path.expanduser(t))
     import ws_state  # noqa: PLC0415
     with backfill_lock(), ws_state.lock():
-        try:
-            prev = json.loads((STATE / "last.json").read_text())
-        except (OSError, ValueError):
-            return None
-        if not isinstance(prev, dict) or not isinstance(prev.get("rows"), list) or not prev.get("scan_id"):
-            return prev if isinstance(prev, dict) else None
+        prev, whole = _saved_scan()
+        if not prev.get("scan_id"):
+            return prev or None
 
         def _gone(r):
-            if not isinstance(r, dict):
-                return False
             rp = os.path.realpath(r["path"]) if r.get("path") else ""
             return rp == real or r.get("id") == t or r.get("name") == t
 
@@ -2701,11 +2783,12 @@ def _drop_workspace_from_last(target):
         if len(matched) != 1:
             return prev
         gone_id = matched[0].get("id")
-        kept = [r for r in prev["rows"] if not (isinstance(r, dict) and r.get("id") == gone_id)]
-        kept_ids = {r.get("id") for r in kept if isinstance(r, dict)}
-        patches = [pt for pt in prev.get("row_patches") or [] if isinstance(pt, dict) and pt.get("id") in kept_ids]
+        kept = [r for r in prev["rows"] if r["id"] != gone_id]
+        kept_ids = {r["id"] for r in kept}
+        patches = [pt for pt in prev.get("row_patches") or [] if pt["id"] in kept_ids]
         updated = prev | {"rows": kept, "row_patches": patches}
-        _write_last(updated)
+        if whole:  # else the file stays as it is, so the next scan sees it's damaged and reads every workspace again
+            _write_last(updated)
         return updated
 
 
@@ -2719,11 +2802,8 @@ def keep_rows(new_rows, started_ns, clock_id, expected_backfill_revision=ANY_BAC
     with backfill_lock(), ws_state.lock():
         if expected_backfill_revision is not ANY_BACKFILL_REVISION and backfill_revision() != expected_backfill_revision:
             raise BackfillChanged()
-        try:
-            prev = json.loads((STATE / "last.json").read_text())
-        except (OSError, ValueError):
-            return False
-        if not isinstance(prev, dict) or not isinstance(prev.get("rows"), list) or not prev.get("scan_id"):
+        prev, whole = _saved_scan()
+        if not (whole and prev.get("scan_id") and all(map(_has_next, prev["rows"]))) or _damaged(prev["rows"], new_rows):  # none, or a damaged one: a full scan replaces it
             return False
         newer = _newer_patch_rows(new_rows, prev, started_ns, clock_id)
         if not newer:
@@ -2731,9 +2811,9 @@ def keep_rows(new_rows, started_ns, clock_id, expected_backfill_revision=ANY_BAC
         ids = {r["id"] for r in newer}
         scan_id = prev["scan_id"]
         fresh = [r | {"_scan_id": scan_id} for r in newer]
-        rows = [r for r in prev["rows"] if not (isinstance(r, dict) and r.get("id") in ids)] + fresh
+        rows = [r for r in prev["rows"] if r["id"] not in ids] + fresh
         rows.sort(key=_row_sort_key)
-        patches = [pt for pt in prev.get("row_patches") or [] if isinstance(pt, dict) and pt.get("id") not in ids]
+        patches = [pt for pt in prev.get("row_patches") or [] if pt["id"] not in ids]
         patches += [{"id": r["id"], "path": r.get("path"), "started_ns": started_ns, "clock": clock_id, "row": r} for r in fresh]
         _write_last(prev | {"rows": rows, "row_patches": patches})
         close_stale(rows, scan_started=started, scanned_ids=ids)
@@ -2746,7 +2826,7 @@ def _replay_row_patches(result, previous):
     started = result.get("accepted_scan_started_ns", result.get("scan_started_ns", 0))
     clock = result.get("scan_clock_id")
     live = [pt for pt in previous.get("row_patches") or [] if isinstance(pt, dict) and pt.get("clock") == clock and
-            clock != "unknown" and isinstance(pt.get("started_ns"), int) and pt["started_ns"] > started]
+            clock != "unknown" and isinstance(pt.get("started_ns"), int) and pt["started_ns"] > started and _showable(pt["row"])]
     if not live:
         return result | {"row_patches": []}
     by_id = {pt["id"]: pt for pt in live}
@@ -2781,10 +2861,13 @@ def _reusable_scan(asked, waited, asked_ns=None, clock=None):
     price of single-flight. A caller that must see its own change first passes reuse=False (--fresh)."""
     try:
         done = json.loads(_scan_done_file().read_text())
-        last = json.loads((STATE / "last.json").read_text())
     except (OSError, ValueError):
         return None
-    if not isinstance(done, dict) or not isinstance(last, dict) or last.get("scan_id") != done.get("scan_id"):
+    last, whole = _saved_scan()
+    if not isinstance(done, dict) or not whole or last.get("scan_id") != done.get("scan_id"):
+        return None
+    odd = done.get("odd", ())  # the rows that scan itself couldn't show: any other is damaged since
+    if odd is not None and any(not _showable(r) and not (isinstance(odd, list) and r["id"] in odd) for r in last["rows"]):
         return None
     finished = float(done.get("finished") or 0)
     fresh = float(CONFIG.get("scan_fresh_secs", 0) or 0)
@@ -2800,6 +2883,7 @@ def _mark_scan_done(res):
     with contextlib.suppress(OSError, KeyError, TypeError):
         tmp = _scan_done_file().with_suffix(f".{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
         tmp.write_text(json.dumps({"scan_id": res["scan_id"], "finished": time.time(),
+                                   "odd": [r["id"] for r in res["rows"] if not _showable(r)] if "rows" in res else None,
                                    "finished_ns": time.monotonic_ns(), "clock": scan_clock_id()}))
         os.replace(tmp, _scan_done_file())
 
@@ -3136,13 +3220,14 @@ def stack_context(listed, failed, pairs):
 
 def _previous_scan():
     """-> (last.json as a dict, its rows by worktree id)."""
-    prev_file = STATE / "last.json"
-    try:
-        prev = json.loads(prev_file.read_text()) if prev_file.exists() else {}
-    except (OSError, ValueError):
-        prev = {}
-    prev = prev if isinstance(prev, dict) else {}
-    return prev, {r["id"]: r for r in prev.get("rows", []) if isinstance(r, dict) and "id" in r}
+    prev, _ = _saved_scan()
+    return prev, {r["id"]: r for r in prev.get("rows") or [] if _showable(r)}  # carried forward, a damaged one would hide its workspace
+
+
+def _whole_row(r):
+    """A saved row a scan can carry from or compare with; a broken one's workspace is scanned as new."""
+    n = r.get("next") or {}
+    return bool(r["id"] and r.get("name") and n.get("step")) and n.get("owner") in OWNERS
 
 
 def scratch_row(r):
@@ -3283,7 +3368,7 @@ def _save_scan(result, only, backfill_read, prune_candidates, after=None):
                              expected_backfill_revision=backfill_read, started=result.get("started")):
                 return "full"
         elif not keep(result, expected_backfill_revision=backfill_read):
-            return json.loads((STATE / "last.json").read_text())
+            return _reportable(_saved_scan()[0])
     except BackfillChanged:
         return None
     saved = json.loads((STATE / "last.json").read_text())
@@ -3404,19 +3489,15 @@ def keep(result, expected_backfill_revision=ANY_BACKFILL_REVISION):
     with backfill_lock(), ws_state.lock():
         if expected_backfill_revision is not ANY_BACKFILL_REVISION and backfill_revision() != expected_backfill_revision:
             raise BackfillChanged()
-        saved = STATE / "last.json"
-        try:
-            previous = json.loads(saved.read_text())
-            previous_started = previous.get("scan_started_ns", 0)
-        except (OSError, ValueError):
-            previous = {}
-            previous_started = 0
+        previous, whole = _saved_scan()
+        whole = whole and all(map(_has_next, previous["rows"])) and not _damaged(previous["rows"], result["rows"])  # a damaged one is never kept over this scan, however new
+        previous_started = previous.get("scan_started_ns", 0)
         same_clock = (result.get("scan_clock_id") == previous.get("scan_clock_id")
                       and result.get("scan_clock_id") != "unknown")
         if same_clock and result.get("scan_started_ns", 0) < previous_started:
             patches = previous.get("dashboard_merges") or []
             baseline = previous.get("accepted_scan_started_ns", previous.get("dashboard_base_started_ns", previous_started))
-            if not patches or result.get("scan_started_ns", 0) < baseline:
+            if whole and (not patches or result.get("scan_started_ns", 0) < baseline):
                 return False
             rows = [row.copy() for row in result["rows"]]
             for patch in patches:
@@ -3430,13 +3511,15 @@ def keep(result, expected_backfill_revision=ANY_BACKFILL_REVISION):
                         merged = row.copy()
                         merged["mr"] = mr | {"state": "merged"}
                         if "next" in patch["row"]:
-                            merged["next"] = patch["row"]["next"]
+                            said = {k: v for k, v in patch["row"]["next"].items() if v is not None}
+                            merged["next"] = {"step": "done", "action": "merged"} | said
                         merged["life"] = _mod("lifestage").place(merged) if patch.get("request") else patch["row"].get("life", merged.get("life"))
                         rows[i] = merged
-            result = result | {"rows": rows, "scan_started_ns": previous_started, "dashboard_merges": patches,
-                               "dashboard_base_started_ns": previous.get("dashboard_base_started_ns", previous_started),
-                               "accepted_scan_started_ns": result.get("scan_started_ns", 0)}
-        result = _replay_row_patches(result, previous if isinstance(previous, dict) else {})
+            if patches:
+                result = result | {"rows": rows, "scan_started_ns": previous_started, "dashboard_merges": patches,
+                                   "dashboard_base_started_ns": previous.get("dashboard_base_started_ns", previous_started),
+                                   "accepted_scan_started_ns": result.get("scan_started_ns", 0)}
+        result = _replay_row_patches(result, previous)
         result = result | {"rows": [row.copy() for row in result["rows"]]}
         scan_id = result.setdefault("scan_id", uuid.uuid4().hex)
         for row in result["rows"]:
@@ -4845,26 +4928,41 @@ def main():
     scan_main(sys.argv[1:])
 
 
+def _reportable(res):
+    """A saved scan less each row the report or the list can't show (one broken by hand)."""
+    return res | {"rows": [r for r in res.get("rows") or [] if _showable(r)]}
+
+
+def _saved_for_report(gone=None):
+    """The last full scan, less the workspace `gone` names, for a report nothing was scanned for. When a saved row can't be
+    shown, a full scan is run instead, so its workspace isn't missing; if that fails, the rows that can be shown."""
+    saved, whole = _saved_scan()
+    if whole and all(map(_showable, saved["rows"])):
+        return (_drop_workspace_from_last(gone) if gone else None) or saved
+    try:
+        return scan_cli("report")
+    except Exception as e:  # noqa: BLE001 - offline, say: part of a report is better than none
+        print(f"greenlight.py: last.json is damaged and a new scan failed ({type(e).__name__}): some workspaces may be missing", file=sys.stderr)
+        return _reportable((_drop_workspace_from_last(gone) if gone else None) or _saved_scan()[0])
+
+
 def scan_main(argv):
     """scan / report / precheck (or no argument): scan, then print, report or gate on the result."""
     cmd, opts = scan_args(argv)
+    gone = False
     try:
         res = scan_cli(cmd, workspace=opts["workspace"], reuse=not opts["fresh"])
     except WorkspaceNotFound as e:  # --workspace named nothing scannable
         print(f"greenlight.py: {e}", file=sys.stderr)
         if cmd != "report" or not (STATE / "last.json").exists():
             sys.exit(2)
-        if e.ambiguous:
-            res = json.loads((STATE / "last.json").read_text())
-        else:
-            res = _drop_workspace_from_last(opts["workspace"]) or json.loads((STATE / "last.json").read_text())
+        res, gone = _saved_for_report(None if e.ambiguous else opts["workspace"]), True
     if cmd == "precheck":
         precheck_cli(res)
     if cmd == "report":
         out = STATE / "report.html"
-        if opts["workspace"]:  # a one-row rescan was merged into last.json: the report still covers every workspace
-            with contextlib.suppress(OSError, ValueError):
-                res = json.loads((STATE / "last.json").read_text())
+        if opts["workspace"] and not gone:  # a one-row rescan was merged into last.json: the report still covers every workspace
+            res = _reportable(_saved_scan()[0] or res)
         out.write_text(report(res))
         print(out)
         return

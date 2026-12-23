@@ -36,6 +36,7 @@ import decisions  # noqa: E402
 import diag  # noqa: E402
 
 from _gl import paths as _paths
+from _gl import state_io
 
 
 def _state() -> Path:
@@ -68,6 +69,14 @@ def norm(path):
     return os.path.normpath(os.path.expanduser(str(path))) if path else ""
 
 
+def _is_member(v):
+    return isinstance(v, dict) and bool(v)
+
+
+def _whole(data):
+    return isinstance(data, dict) and isinstance(data.get("members"), dict) and all(map(_is_member, data["members"].values()))
+
+
 def load(*, strict=False):
     try:
         data = json.loads(_file().read_text())
@@ -77,14 +86,11 @@ def load(*, strict=False):
         if strict:
             raise
         return {"members": {}}
-    if not (isinstance(data, dict) and isinstance(data.get("members"), dict)):
-        if strict:
-            raise ValueError("malformed fullsend.json")
-        return {"members": {}}
-    kept = {k: v for k, v in data["members"].items() if isinstance(v, dict) and v}  # a hand-broken entry is no member
-    if strict and len(kept) != len(data["members"]):
+    if strict and not _whole(data):
         raise ValueError("malformed fullsend.json")
-    data["members"] = kept
+    if not (isinstance(data, dict) and isinstance(data.get("members"), dict)):
+        return {"members": {}}
+    data["members"] = {k: v for k, v in data["members"].items() if _is_member(v)}  # a hand-broken entry is no member
     return data
 
 
@@ -102,6 +108,12 @@ def _write(path, data, indent=1):
         json.dump(data, tmp, indent=indent)
         tmp.write("\n")
     os.replace(tmp.name, path)
+
+
+def _save(data):
+    """Replace fullsend.json. What load() can't use of it (all of a torn one, a broken member) stays recoverable."""
+    state_io.set_aside(_file(), _whole)
+    _write(_file(), data)
 
 
 def members(*, strict=False):
@@ -232,7 +244,7 @@ def set_member(path, name, card, on, prev_steward=False, wid="", branch="", *, j
             if not cur:
                 return None, False
             del m[key]
-        _write(_file(), data)
+        _save(data)
         if previous:
             _restore_steward(previous, automatic=False)
     diag.event("full_send", did="on" if on else "off", ws_h=diag.h(name))
@@ -254,7 +266,7 @@ def finish_join(row, expected):
         if repaired:
             ws_state.set_steward(m["card"], True, row=row)
         if m.pop("joining", False):
-            _write(_file(), data)
+            _save(data)
             return True
         return repaired
 
@@ -287,7 +299,7 @@ def remove_if_same(path, expected):
         if data["members"].get(key) != expected:
             return False
         del data["members"][key]
-        _write(_file(), data)
+        _save(data)
         _restore_steward(expected)
     diag.event("full_send", did="off", ws_h=diag.h(expected.get("name")))
     return True
@@ -336,7 +348,7 @@ def prune(rows):
                 v.pop("rebase", None)
                 cleaned = True
         if gone or cleaned:
-            _write(_file(), data)
+            _save(data)
         if gone:
             for entry in removed:
                 _restore_steward(entry)
@@ -647,7 +659,7 @@ def _save_rebase(row, record):
         if record.get("result") and (m.get("rebase") or {}).get("assignment") != record["assignment"]:
             raise ValueError("Rebase assignment changed")
         m["rebase"] = record
-        _write(_file(), data)
+        _save(data)
 
 
 def conflict_history(row, card):
@@ -1037,6 +1049,8 @@ def set_conf(model=None, effort=None):
             d = json.loads(f.read_text())
         except FileNotFoundError:
             d = {}
+        if not isinstance(d, dict):
+            raise ValueError("config.json must be a JSON object")
         cur = dict(d.get("full_send") or {}) if isinstance(d.get("full_send"), dict) else {}
         cur.update({k: v for k, v in (("model", model), ("effort", effort)) if v is not None})
         d["full_send"] = cur

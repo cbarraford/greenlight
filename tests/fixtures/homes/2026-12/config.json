@@ -1,0 +1,41 @@
+{
+ "me": "octo",
+ "agents": [
+  "claude",
+  "codex",
+  "agy"
+ ],
+ "ade": "basement",
+ "harnesses": {
+  "claude": {
+   "bypass": true,
+   "model": "opus"
+  }
+ },
+ "model_fallbacks": {
+  "work": [
+   "claude-opus-5-5",
+   "gpt-6"
+  ]
+ },
+ "full_send": {
+  "model": "claude-opus-5-5",
+  "effort": "high"
+ },
+ "orchestrator": {
+  "min_confidence": 0.9
+ },
+ "verify": {
+  "waivers": [
+   "needs a real phone"
+  ]
+ },
+ "system_one": "local",
+ "auto_merge": true,
+ "retired_setting": {
+  "kept": true
+ },
+ "microticks": {
+  "poll": false
+ }
+}

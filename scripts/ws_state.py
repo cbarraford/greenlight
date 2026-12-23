@@ -61,6 +61,7 @@ import diag  # noqa: E402
 import fullsend  # noqa: E402
 
 from _gl import paths as _paths
+from _gl import state_io
 
 
 def _state() -> Path:
@@ -353,7 +354,9 @@ def load(name):
 def _decode_card(name, ent):
     if ent is None:
         return blank(name)
-    return blank(name) | json.loads(ent[0])
+    empty = blank(name)
+    card = empty | json.loads(ent[0])
+    return card | {k: v for k, v in empty.items() if card[k] is None}  # a null list in a hand-edited card reads as empty
 
 
 @contextlib.contextmanager
@@ -407,6 +410,8 @@ def save(card):
                 os.replace(owner_tmp, owner)
         tmp = path(card["ws"]).with_suffix(".tmp")
         tmp.write_text(json.dumps(card, indent=1))
+        if _read_cached_card_entry(path(card["ws"])) is None:
+            state_io.set_aside(path(card["ws"]))  # a torn card loaded as blank: keep the notes it still holds
         os.replace(tmp, path(card["ws"]))
         try:
             with index() as db:
@@ -704,13 +709,19 @@ def activity_of(card, limit=30):
 MR_REF_RE = re.compile(r"^(?:(?P<proj>[\w.-]+(?:/[\w.-]+)+))?(?P<sigil>[#!])(?P<iid>\d+)$")
 
 
+def _named(rows):
+    """Copies of the scan rows a card can belong to (a damaged last.json can hold others)."""
+    return [dict(r) for r in (rows if isinstance(rows, list) else ()) if isinstance(r, dict)
+            and all(isinstance(r.get(k), str) and r[k] for k in ("id", "name")) and isinstance(r.get("card"), str | None)]
+
+
 def _scan_rows(rows=None):
     if rows is None:
         try:
             rows = json.loads((_state() / "last.json").read_text()).get("rows") or []
-        except (OSError, ValueError):
+        except (OSError, ValueError, AttributeError):
             rows = []
-    return keyed([dict(r) for r in rows], migrate=False) if rows else []
+    return keyed(_named(rows), migrate=False) if rows else []
 
 
 def cards_for_mr(forge, project, iid, rows=None):
@@ -1758,7 +1769,10 @@ def reindex():
         with index(fresh) as db:
             for f in sorted(d.glob("*.json")):
                 with contextlib.suppress(OSError, ValueError, KeyError):
-                    c = blank(f.stem) | json.loads(f.read_text())
+                    raw = json.loads(f.read_text())
+                    if not isinstance(raw, dict):
+                        continue
+                    c = _decode_card(f.stem, (json.dumps(raw), None))
                     put(db, "card:" + c["ws"], "card", text_of(c))
             sync_memory(db)
             count = stats(db)[0]
@@ -2198,9 +2212,9 @@ def current_key(name):
     """A manual show/brief by display name follows the current scan, not a replaced worktree's old card."""
     try:
         rows = json.loads((_state() / "last.json").read_text())["rows"]
-    except (OSError, ValueError, KeyError):
+    except (OSError, ValueError, KeyError, TypeError):
         return name
-    matches = [r for r in keyed([dict(r) for r in rows], migrate=False) if r["name"] == name]
+    matches = [r for r in keyed(_named(rows), migrate=False) if r["name"] == name]
     if len(matches) > 1:
         raise SystemExit(f"{name!r} is ambiguous; use the exact card key from a dispatch brief")
     return matches[0]["card"] if matches else name

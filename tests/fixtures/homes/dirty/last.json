@@ -1,0 +1,50 @@
+{
+ "ts": null,
+ "rows": [
+  {
+   "id": "__ROOT__/worktrees/fix-auth",
+   "name": "fix-auth",
+   "path": "__ROOT__/worktrees/fix-auth",
+   "branch": "fix-auth",
+   "project": "acme/widgets",
+   "forge": "gitlab",
+   "goal": "Merge !42",
+   "comment": "Merge !42",
+   "pinned": false,
+   "linked_mr": null,
+   "agent": {
+    "state": "none",
+    "type": null,
+    "last": "",
+    "idle_h": null
+   },
+   "mr": {
+    "iid": 42,
+    "ref": "!42",
+    "title": "Refresh the token",
+    "state": "opened",
+    "role": "author",
+    "web_url": "https://example.invalid/acme/widgets/-/merge_requests/42"
+   },
+   "next": {
+    "step": "freeform",
+    "owner": "agent",
+    "action": "work toward goal"
+   }
+  },
+  {
+   "id": "__ROOT__/worktrees/add-metrics",
+   "name": "add-metrics",
+   "path": "__ROOT__/worktrees/add-metrics"
+  },
+  {
+   "id": "__ROOT__/worktrees/retry-queue",
+   "name": "retry-queue",
+   "next": null,
+   "mr": null,
+   "agent": null
+  },
+  "text",
+  null
+ ]
+}

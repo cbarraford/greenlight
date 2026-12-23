@@ -1,0 +1,94 @@
+{
+ "ts": 1795600000,
+ "prev_ts": 1795596400,
+ "skipped": 1,
+ "gone": [],
+ "rows": [
+  {
+   "id": "__ROOT__/worktrees/fix-auth",
+   "name": "fix-auth",
+   "path": "__ROOT__/worktrees/fix-auth",
+   "branch": "fix-auth",
+   "project": "acme/widgets",
+   "forge": "gitlab",
+   "goal": "Merge !42",
+   "comment": "Merge !42",
+   "pinned": false,
+   "linked_mr": null,
+   "agent": {
+    "state": "none",
+    "type": null,
+    "last": "",
+    "idle_h": null
+   },
+   "mr": {
+    "iid": 42,
+    "ref": "!42",
+    "title": "Refresh the token",
+    "state": "opened",
+    "role": "author",
+    "web_url": "https://example.invalid/acme/widgets/-/merge_requests/42"
+   },
+   "next": {
+    "step": "ci_green",
+    "owner": "ci",
+    "action": "pipeline running"
+   }
+  },
+  {
+   "id": "__ROOT__/worktrees/add-metrics",
+   "name": "add-metrics",
+   "path": "__ROOT__/worktrees/add-metrics",
+   "branch": "add-metrics",
+   "project": "acme/widgets",
+   "forge": "gitlab",
+   "goal": "Add Prometheus counters for queue latency",
+   "comment": "Add Prometheus counters for queue latency",
+   "pinned": false,
+   "linked_mr": null,
+   "agent": {
+    "state": "none",
+    "type": null,
+    "last": "",
+    "idle_h": null
+   },
+   "mr": null,
+   "next": {
+    "step": "freeform",
+    "owner": "agent",
+    "action": "work toward goal"
+   }
+  },
+  {
+   "id": "__ROOT__/worktrees/long-gone",
+   "name": "long-gone",
+   "path": "__ROOT__/worktrees/long-gone",
+   "branch": "long-gone",
+   "project": "acme/widgets",
+   "forge": "gitlab",
+   "goal": "Merge !7",
+   "comment": "Merge !7",
+   "pinned": false,
+   "linked_mr": null,
+   "agent": {
+    "state": "none",
+    "type": null,
+    "last": "",
+    "idle_h": null
+   },
+   "mr": {
+    "iid": 7,
+    "ref": "!7",
+    "title": "Old work",
+    "state": "opened",
+    "role": "author",
+    "web_url": "https://example.invalid/acme/widgets/-/merge_requests/7"
+   },
+   "next": {
+    "step": "freeform",
+    "owner": "agent",
+    "action": "work toward goal"
+   }
+  }
+ ]
+}

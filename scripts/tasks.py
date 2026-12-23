@@ -395,6 +395,65 @@ def parse_markers(reply: str | None, *, board_rows: list[dict[str, Any]] | None 
     return out
 
 
+def _is_task(item: Any) -> bool:
+    return isinstance(item, dict) and isinstance(item.get("id"), str)
+
+
+def _usable_links(links: Any) -> dict[str, Any]:
+    if not isinstance(links, dict):  # names listed without the {workspaces: ...} around them
+        links = {"workspaces": links} if isinstance(links, list) else {}
+    out = {k: v for k, v in links.items() if k not in ("mr", "issue", "chat") or not isinstance(v, dict | list)}
+    if "workspaces" in out:
+        names = out["workspaces"]
+        names = [names] if isinstance(names, str) else names if isinstance(names, list) else []
+        out["workspaces"] = [w for w in names if isinstance(w, str)]
+    return out
+
+
+def _usable(items: list[Any]) -> list[dict[str, Any]]:
+    """The ledger's tasks, each with every field its readers count on (a hand-written one can lack some)."""
+    out = []
+    for t in filter(_is_task, items):
+        defaults: dict[str, Any] = {"text": "", "source": "chat", "status": "open", "done_when": "manual", "history": []}
+        out.append({**t, **{k: v for k, v in defaults.items() if not isinstance(t.get(k), type(v))},
+                    "links": _usable_links(t.get("links"))})
+        out[-1]["history"] = [h for h in out[-1]["history"] if isinstance(h, dict)]
+        if "projects" in t:  # one name on its own counts; a number or an object names none
+            out[-1]["projects"] = _norm_projects(t["projects"] if isinstance(t["projects"], str | list) else None)
+    return out
+
+
+def _as_written(rec: dict[str, Any], raw: dict[str, Any]) -> dict[str, Any]:
+    """`rec` for the file: a field nobody changed keeps the value it had there, and an odd value that a change
+    replaces (see _usable) is kept under `unreadable`."""
+    shown = _usable([raw])[0]
+    out, odd = dict(rec), {}
+    for k, v in raw.items():
+        if k in rec and rec[k] == shown[k]:
+            out[k] = v
+        elif shown[k] != v and v is not None:
+            odd[k] = v
+    if odd:
+        was = rec.get("unreadable")
+        out["unreadable"] = [*(was if isinstance(was, list) else [] if was is None else [was]), odd]
+    return out
+
+
+def _ledger(recs: list[dict[str, Any]]) -> dict[str, Any]:
+    """tasks.json with `recs` in it, and whatever else it holds (other keys, entries that aren't tasks) as it was.
+    Raises when the file can't be read again: the caller holds the lock, and a write would lose those."""
+    try:
+        raw = json.loads(file().read_text())
+    except FileNotFoundError:
+        raw = {}
+    items = raw.get("tasks") or []
+    was: dict[str, list[dict[str, Any]]] = {}
+    for t in filter(_is_task, items):
+        was.setdefault(t["id"], []).append(t)
+    tasks = [_as_written(r, was[r["id"]].pop(0)) if was.get(r["id"]) else r for r in recs]
+    return {**raw, "tasks": [*tasks, *(t for t in items if not _is_task(t))]}
+
+
 _TASKS_CACHE: tuple[str, tuple[int, int, int, int], str, list[dict[str, Any]]] | None = None
 
 
@@ -411,18 +470,16 @@ def _load_strict(*, copy_data: bool = True) -> list[dict[str, Any]]:
     if _TASKS_CACHE is not None and _TASKS_CACHE[0] == str(f) and _TASKS_CACHE[1] == key:
         if not copy_data:
             return _TASKS_CACHE[3]
-        raw = json.loads(_TASKS_CACHE[2])
-        return [dict(t) for t in raw["tasks"] if isinstance(t, dict) and isinstance(t.get("id"), str)]
+        return _usable(json.loads(_TASKS_CACHE[2])["tasks"])
     text = f.read_text()
     raw = json.loads(text)
     items = raw.get("tasks") if isinstance(raw, dict) else None
     if not isinstance(items, list):
         raise ValueError(f"corrupt task ledger: {f.name} must contain a JSON object with a 'tasks' list")
-    recs = [dict(t) for t in items if isinstance(t, dict) and isinstance(t.get("id"), str)]
+    recs = _usable(items)
     _TASKS_CACHE = (str(f), key, text, recs)
     if copy_data:
-        raw2 = json.loads(text)
-        return [dict(t) for t in raw2["tasks"] if isinstance(t, dict) and isinstance(t.get("id"), str)]
+        return _usable(json.loads(text)["tasks"])
     return recs
 
 
@@ -443,12 +500,13 @@ def _write_unlocked(recs: list[dict[str, Any]]) -> None:
     global _TASKS_CACHE
     _TASKS_CACHE = None
     f = file()
+    data = _ledger(recs)
     tmp = f.with_name(f".{f.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
     try:
         fd = os.open(tmp, flags, 0o600)
         with os.fdopen(fd, "w") as fh:
-            json.dump({"tasks": recs}, fh, indent=1)
+            json.dump(data, fh, indent=1)
             fh.write("\n")
         with contextlib.suppress(OSError):
             os.chmod(tmp, 0o600)  # guard against a restrictive umask

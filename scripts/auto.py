@@ -77,8 +77,69 @@ def valid_name(name):
 
 
 def load():
+    """Every automation as written; ValueError when the file can't be read, so a save never replaces it with less."""
     f = _file()
-    return json.loads(f.read_text()) if f.exists() else {}
+    if not f.exists():
+        return {}
+    try:
+        autos = json.loads(f.read_text())
+    except ValueError:
+        autos = None
+    if not isinstance(autos, dict):
+        raise ValueError(f"{f} is unreadable: fix or move it")
+    return autos
+
+
+def _text(v, errors="strict"):
+    """A string a command can take: no NUL, nothing UTF-8 can't write."""
+    try:
+        return b"\0" not in v.encode(errors=errors)
+    except (AttributeError, UnicodeEncodeError):
+        return False
+
+
+def valid_timeout(minutes):
+    """Unset, or whole minutes subprocess can wait: it refuses more than 2**31 ms."""
+    if minutes is True or isinstance(minutes, list | dict):  # an empty one is damage, not "unset"
+        return False
+    try:
+        return not minutes or 0 < int(minutes) <= 35791
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
+def _unset_or_text(v, errors="strict"):
+    """Text, or null or false for unset. An empty list or object is damage, not "unset"."""
+    return v in (None, False) or _text(v, errors)
+
+
+def faults(a):
+    """The fields that keep an entry from running, by name (a hand edit can lose one, or leave a value no run can use)."""
+    a = a if isinstance(a, dict) else {}
+    orch = a.get("kind") == "orchestrator"  # it has no prompt, and ignores the agent's fields
+    return [k for k, ok in (
+        ("schedule", valid_cron(a.get("schedule"))),
+        ("kind", a.get("kind") in (None, False) or isinstance(a["kind"], str)),
+        ("prompt", orch or bool(a.get("prompt")) and _text(a["prompt"])),
+        ("cwd", _unset_or_text(a.get("cwd"), "surrogateescape")),  # a folder's name may not be UTF-8
+        ("precheck", _unset_or_text(a.get("precheck"))),
+        *((k, orch or _unset_or_text(a.get(k))) for k in ("provider", "model", "effort")),
+        ("timeout", valid_timeout(a.get("timeout")))) if not ok]
+
+
+def runnable(a):
+    return not faults(a)
+
+
+def run_line(r):
+    """One line for a saved run; None for a record that isn't one (torn, hand-edited)."""
+    try:
+        if not (r["name"] and isinstance(r["name"], str) and type(r["ts"]) in (int, float)):
+            return None
+        return (f"{time.strftime('%m-%d %H:%M', time.localtime(r['ts']))} {r['name']:24} {str(r.get('status') or '?'):8}"
+                f" {str(r.get('engine') or ''):6} {r.get('secs') or 0}s  {str(r.get('summary') or '')[-80:]!r}")
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError, OSError):
+        return None
 
 
 def _ensure_private_dir(path):
@@ -123,12 +184,21 @@ def field(spec, lo, hi):
 def due(cron, t):
     """Does a 5-field cron match struct_time t (to the minute)?"""
     m, h, dom, mon, dow = cron.split()
+    minutes, hours, months = field(m, 0, 59), field(h, 0, 23), field(mon, 1, 12)  # all read, so a bad one fails at any time
     dow_vals = field(dow, 0, 7)
     if 7 in dow_vals:
         dow_vals.add(0)
     ok_dom, ok_dow = t.tm_mday in field(dom, 1, 31), (t.tm_wday + 1) % 7 in dow_vals
     day = (ok_dom and ok_dow) if "*" in (dom, dow) else (ok_dom or ok_dow)  # cron: both restricted → either matches
-    return t.tm_min in field(m, 0, 59) and t.tm_hour in field(h, 0, 23) and t.tm_mon in field(mon, 1, 12) and day
+    return t.tm_min in minutes and t.tm_hour in hours and t.tm_mon in months and day
+
+
+def valid_cron(cron):
+    try:
+        due(cron, time.localtime())
+    except (AttributeError, TypeError, ValueError):
+        return False
+    return True
 
 
 def alive(name):
@@ -370,6 +440,9 @@ def execute(name):
                     except subprocess.TimeoutExpired:
                         log.write(f"$ precheck: {a['precheck']}\n[timed out]\n")
                         rec |= {"status": "failed", "summary": "precheck timed out"}
+                    except (OSError, ValueError) as e:  # its folder is gone, or its output isn't text
+                        log.write(f"$ precheck: {a['precheck']}\n{e}\n")
+                        rec |= {"status": "failed", "summary": f"precheck didn't finish: {e}"}
                 if "status" not in rec and a.get("kind") == "orchestrator":
                     out, code = orchestrator(a, log)
                     rec |= {"status": "ok" if code == 0 else "failed", "engine": "orchestrator", "summary": out.strip()[-300:]}
@@ -422,12 +495,17 @@ def tick(now=None):
         (d / "last_tick").touch()  # diag.py doctor: a timer that stopped firing shows as a stale file
     except OSError:
         pass  # a heartbeat never stops the tick
+    try:
+        autos = load()
+    except (OSError, ValueError) as e:  # micro-ticks and self-update below don't need it
+        diag.event("automation", status="failed", **diag.failure(e))
+        autos = {}
     # ponytail: a minute the timer misses (machine down) is skipped, not caught up; add a last-run check if that matters
-    for name, a in load().items():
+    for name, a in autos.items():
         try:
-            if not NAME_RE.fullmatch(name):
+            if not NAME_RE.fullmatch(name) or not runnable(a):
                 continue
-            if a.get("enabled", True) and due(a["schedule"], t):
+            if diag.automation_on(a) and due(a["schedule"], t):
                 spawn(name)
         except Exception as e:
             diag.event("automation", name_h=diag.h(name), status="failed", **diag.failure(e))
@@ -520,11 +598,17 @@ def main():
     args = sys.argv[1:]
     cmd, name = (args or ["list"])[0], (args[1] if len(args) > 1 else None)
     opt = lambda k: args[i + 1] if f"--{k}" in args and (i := args.index(f"--{k}")) + 1 < len(args) else None
-    autos = load()
+    try:
+        autos = load() if cmd != "tick" else {}  # tick reads it itself, and goes on without it
+    except ValueError as e:
+        sys.exit(str(e))
     if cmd == "list":
         for n, a in autos.items():
+            if bad := faults(a):
+                print(f"{n:24} broken: check its {', '.join(bad)} (auto.py show {n})")
+                continue
             orch = a.get("kind") == "orchestrator"
-            print(f"{n:24} {'on ' if a.get('enabled', True) else 'off'}  {a['schedule']:15} {'tick' if orch else provider(a):8}"
+            print(f"{n:24} {'on ' if diag.automation_on(a) else 'off'}  {a['schedule']:15} {'tick' if orch else provider(a):8}"
                   f" {'running' if alive(n) else ''}\n    {'orchestrate.py tick' if orch else a['prompt'][:100]}")
     elif cmd in ("add", "edit"):
         try:
@@ -533,7 +617,9 @@ def main():
             sys.exit(str(e))
         if (cmd == "add") == (name in autos):
             sys.exit(f"{name}: {'already exists' if cmd == 'add' else 'no such automation'}")
-        a = autos.get(name, {"enabled": True}) | {k: opt(k) for k in OPTS if opt(k) is not None}
+        had = autos.get(name)
+        on = cmd == "add" or (runnable(had) and diag.automation_on(had))  # a broken one never ran: only --enabled starts it once repaired
+        a = (had if isinstance(had, dict) else {}) | {k: opt(k) for k in OPTS if opt(k) is not None} | {"enabled": on}
         if "--enabled" in args or "--disabled" in args:
             a["enabled"] = "--enabled" in args
         if "--orchestrator" in args:
@@ -542,31 +628,43 @@ def main():
             a.pop("kind", None)
         if not a.get("schedule") or not (a.get("prompt") or a.get("kind") == "orchestrator"):
             sys.exit("--schedule and --prompt (or --orchestrator) are required")
-        due(a["schedule"], time.localtime())  # fails loudly on a bad cron
+        if not valid_cron(a["schedule"]):
+            sys.exit(f"{name}: invalid schedule {a['schedule']!r}: use five cron fields, like '0 3 * * *'")
+        if not valid_timeout(opt("timeout")):
+            sys.exit(f"{name}: invalid timeout {opt('timeout')!r}: use whole minutes, 1 to 35791")
         autos[name] = a
         save(autos)
         print(json.dumps({name: a}, indent=2))
+        if bad := faults(a):
+            print(f"{name} is broken and won't run: check its {', '.join(bad)}", file=sys.stderr)
+        elif cmd == "edit" and not runnable(had) and not a["enabled"]:
+            print(f"{name} was broken, so it is now off: auto.py edit {name} --enabled turns it on", file=sys.stderr)
     elif cmd == "show":
-        print(json.dumps(autos[name]) if name in autos else sys.exit(f"{name}: no such automation"))
+        a = autos[name] if name in autos else sys.exit(f"{name}: no such automation")
+        # the app reads this: an odd "enabled" says what the tick makes of it
+        print(json.dumps(a | {"enabled": diag.automation_on(a)} if isinstance(a, dict) and "enabled" in a else a))
     elif cmd == "rm":
         autos.pop(name) if name in autos else sys.exit(f"{name}: no such automation")
         save(autos)
         print(f"removed {name}")
     elif cmd == "run":
-        spawn(name) if name in autos else sys.exit(f"{name}: no such automation")
+        if name not in autos:
+            sys.exit(f"{name}: no such automation")
+        if bad := faults(autos[name]):
+            sys.exit(f"{name} is broken: check its {', '.join(bad)} (auto.py show {name})")
+        spawn(name)
     elif cmd == "exec":
         execute(name)
     elif cmd == "runs":
         f = _dir() / "runs.jsonl"
-        rows = []
-        if f.exists():
-            for line in f.read_text().splitlines():
-                if line.strip():
-                    with contextlib.suppress(ValueError):
-                        rows.append(json.loads(line))
-        for r in [r for r in rows if not name or r["name"] == name][-20:]:
-            print(f"{time.strftime('%m-%d %H:%M', time.localtime(r['ts']))} {r['name']:24} {r['status']:8}"
-                  f" {r.get('engine', ''):6} {r['secs']}s  {r['summary'][-80:]!r}")
+        shown = []
+        for line in f.read_text(errors="replace").splitlines() if f.exists() else ():
+            with contextlib.suppress(ValueError):
+                r = json.loads(line)
+                if (text := run_line(r)) and (not name or r["name"] == name):
+                    shown.append(text)
+        if shown:
+            print("\n".join(shown[-20:]))
     elif cmd == "tick":
         tick()
     elif cmd == "watch":

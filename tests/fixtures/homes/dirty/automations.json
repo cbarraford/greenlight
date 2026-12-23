@@ -1,0 +1,19 @@
+{
+ "digest": {
+  "enabled": true,
+  "schedule": "0 3 31 2 *",
+  "prompt": "Digest"
+ },
+ "no-schedule": {
+  "prompt": "Never ran"
+ },
+ "bad-cron": {
+  "schedule": "often",
+  "prompt": "x"
+ },
+ "no-prompt": {
+  "schedule": "0 3 31 2 *"
+ },
+ "text": "off",
+ "nothing": null
+}

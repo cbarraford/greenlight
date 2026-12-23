@@ -1,0 +1,81 @@
+{
+ "tasks": [
+  {
+   "id": "t-0a1b2c3d",
+   "ts": 1797300000,
+   "source": "chat",
+   "text": "Land the auth fix",
+   "status": "open",
+   "links": {
+    "workspaces": [
+     "fix-auth"
+    ],
+    "mr": "!42",
+    "issue": null,
+    "chat": null
+   },
+   "done_when": "mr_merged",
+   "next_check": 1797300000,
+   "due": null,
+   "evidence": null,
+   "history": [
+    {
+     "ts": 1797300000,
+     "note": "created"
+    }
+   ]
+  },
+  {
+   "id": "t-1a1b2c3d",
+   "ts": 1797300000,
+   "source": "promise",
+   "text": "Ask about the counters",
+   "status": "waiting",
+   "links": {
+    "workspaces": [
+     "add-metrics"
+    ],
+    "mr": null,
+    "issue": "#12",
+    "chat": "c1"
+   },
+   "done_when": "step_reached:ready",
+   "next_check": 1797300000,
+   "due": null,
+   "evidence": null,
+   "history": [
+    {
+     "ts": 1797300000,
+     "note": "created"
+    }
+   ]
+  },
+  {
+   "id": "t-2a1b2c3d",
+   "ts": 1797300000,
+   "source": "chat",
+   "text": "Old reminder",
+   "status": "done",
+   "links": {
+    "workspaces": [],
+    "mr": null,
+    "issue": null,
+    "chat": null
+   },
+   "done_when": "manual",
+   "next_check": null,
+   "due": null,
+   "evidence": "closed by hand",
+   "history": [
+    {
+     "ts": 1797300000,
+     "note": "created"
+    },
+    {
+     "ts": 1797303600,
+     "note": "closed: closed by hand"
+    }
+   ]
+  }
+ ]
+}

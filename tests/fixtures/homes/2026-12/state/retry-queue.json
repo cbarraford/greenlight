@@ -1,0 +1,28 @@
+{
+ "ws": "retry-queue",
+ "goal_contract": "",
+ "current_hypothesis": "",
+ "decisions_made": [],
+ "failed_approaches": [],
+ "open_risks": [],
+ "last_action": "",
+ "last_stage": "",
+ "goal_source": "",
+ "situation_source": "",
+ "mr_ref": "",
+ "noted_risks": [],
+ "noted_decisions": [],
+ "transitions": [],
+ "dispatches": [],
+ "forks": {},
+ "updated": 1796800000,
+ "id": "__ROOT__/worktrees/retry-queue",
+ "ci_retries": {
+  "unit": 1
+ },
+ "display_name": "retry-queue",
+ "branch": "retry-queue",
+ "project": "acme/widgets",
+ "forge": "gitlab",
+ "target_branch": null
+}

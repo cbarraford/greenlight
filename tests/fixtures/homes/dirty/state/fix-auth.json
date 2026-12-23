@@ -1,0 +1,15 @@
+{
+ "ws": "fix-auth",
+ "id": "__ROOT__/worktrees/fix-auth",
+ "decisions_made": [
+  "Keep the old cookie name"
+ ],
+ "noted_decisions": [
+  "Keep the old cookie name"
+ ],
+ "noted_risks": null,
+ "dispatches": null,
+ "transitions": null,
+ "forks": null,
+ "updated": null
+}
