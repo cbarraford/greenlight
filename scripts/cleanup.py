@@ -61,6 +61,7 @@ import greenlight  # noqa: E402
 
 ACTIVE_MINUTES = 30
 FRESH_HOURS = 48
+SEED_MAX_AGE = 120  # seconds: reuse fresh last.json / mr_cache.json state before redundant forge lookups
 ME = greenlight.ME
 from _gl import paths as _paths
 
@@ -103,14 +104,18 @@ _CACHE_LOCK = threading.Lock()
 _GH_ME_LOCK = threading.Lock()
 _TURN_MS_CACHE: dict[tuple[str, int, int, int, int], float] = {}
 _LAST_ROWS_CACHE: tuple[tuple[str, int, int, int, int] | None, list] = (None, [])
+_LAST_DATA_CACHE: tuple[tuple[str, int, int, int, int] | None, dict] = (None, {})
+_MR_CACHE_DATA: tuple[tuple[str, int, int, int, int] | None, dict] = (None, {})
 
 
 def clear_caches():
     """Reset stat-keyed file caches (used by tests and callers needing fresh reads)."""
-    global _LAST_ROWS_CACHE
+    global _LAST_ROWS_CACHE, _LAST_DATA_CACHE, _MR_CACHE_DATA
     with _CACHE_LOCK:
         _TURN_MS_CACHE.clear()
         _LAST_ROWS_CACHE = (None, [])
+        _LAST_DATA_CACHE = (None, {})
+        _MR_CACHE_DATA = (None, {})
 
 
 def run(cmd, cwd=None, timeout=60, check=True):
@@ -534,6 +539,26 @@ def in_use(wt, busy, merged_ms=None):
     return any(a.get("state") != "done" for a in ags)
 
 
+def _load_json_stat_cached(path, slot):
+    try:
+        st = path.stat()
+    except OSError:
+        return {}
+    key = (str(path), *diag.stat_key(path, st))
+    with _CACHE_LOCK:
+        cached = globals()[slot]
+        if cached[0] == key:
+            return cached[1]
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+    data = data if isinstance(data, dict) else {}
+    with _CACHE_LOCK:
+        globals()[slot] = (key, data)
+    return data
+
+
 def _last_rows_cached():
     global _LAST_ROWS_CACHE
     path = greenlight.STATE / "last.json"
@@ -552,6 +577,88 @@ def _last_rows_cached():
     with _CACHE_LOCK:
         _LAST_ROWS_CACHE = (key, rows)
     return list(rows)
+
+
+def _fresh_paths_from_env():
+    raw = os.environ.get("GREENLIGHT_CLEANUP_FRESH_PATHS") or ""
+    if not raw:
+        return set()
+    try:
+        items = json.loads(raw)
+    except ValueError:
+        return set()
+    return {os.path.normpath(p) for p in items if isinstance(p, str) and p} if isinstance(items, list) else set()
+
+
+def _seed_from_last(repo, path, branch, iids, tip, now):
+    last = _load_json_stat_cached(greenlight.STATE / "last.json", "_LAST_DATA_CACHE")
+    ts = float(last.get("ts") or 0)
+    if not ts or not (0 <= now - ts <= SEED_MAX_AGE):
+        return None
+    norm = os.path.normpath(path)
+    row = next((r for r in last.get("rows") or () if isinstance(r, dict) and r.get("path") and os.path.normpath(r["path"]) == norm), None)
+    if (not row or row.get("project") != repo.project or row.get("forge") != repo.forge
+            or row.get("branch") != branch or row.get("_stale_forge") or row.get("local") or row.get("rebase")
+            or (row.get("next") or {}).get("step") == "error"):
+        return None
+    mr = row.get("mr")
+    if mr is None:
+        if not iids and branch and not is_ancestor(path, tip, repo.base):
+            return []
+        return None
+    if not isinstance(mr, dict) or not mr.get("iid"):
+        return None
+    iid = mr["iid"]
+    if any(n > iid for n in iids):
+        return None
+    label = f"#{iid}" if repo.forge == "github" else f"!{iid}"
+    state = mr.get("state")
+    if state == "opened":
+        if mr.get("role") == "author" or (repo.forge == "github" and not mr.get("approved_by")):
+            return [{"label": label, "iid": iid, "state": "open", "sha": mr.get("sha"),
+                     "merged_at": None, "target": mr.get("target_branch")}]
+        return None
+    if state == "merged" and mr.get("sha"):
+        return [{"label": label, "iid": iid, "state": "merged", "sha": mr.get("sha"),
+                 "merged_at": _ms(mr.get("merged_at")), "target": mr.get("target_branch")}]
+    return None
+
+
+def _seed_from_mr_cache(repo, path, branch, lookup, iids, tip, now):
+    cache = _load_json_stat_cached(greenlight.STATE / greenlight.MR_CACHE, "_MR_CACHE_DATA")
+    if not cache:
+        return None
+    if iids:
+        top_iid = max(iids)
+        ent = (cache.get("mrs") or {}).get(f"{repo.forge}:{repo.project}#{top_iid}")
+        if isinstance(ent, dict) and 0 <= now - float(ent.get("at") or 0) <= SEED_MAX_AGE:
+            mr = ent.get("mr")
+            if (isinstance(mr, dict) and mr.get("state") == "opened"
+                    and (not lookup or mr.get("source_branch") == lookup)):
+                author = (mr.get("author") or {}).get("username")
+                if author == greenlight._me() or (repo.forge == "github" and not mr.get("_approved_by")):
+                    label = f"#{top_iid}" if repo.forge == "github" else f"!{top_iid}"
+                    return [{"label": label, "iid": top_iid, "state": "open", "sha": mr.get("sha"),
+                             "merged_at": None, "target": mr.get("target_branch")}]
+        return None
+    if lookup and branch:
+        bent = (cache.get("branches") or {}).get(f"{repo.forge}:{repo.project}:{lookup}")
+        if (isinstance(bent, dict) and bent.get("iid") is None and bent.get("sha") == tip
+                and 0 <= now - float(bent.get("at") or 0) <= SEED_MAX_AGE
+                and not is_ancestor(path, tip, repo.base)):
+            return []
+    return None
+
+
+def _seeded_mrs(repo, path, branch, lookup, iids, tip, allow_seed=True):
+    """Reuse fresh last.json / mr_cache.json PR/MR state (within SEED_MAX_AGE) before hitting the forge."""
+    if not allow_seed or os.path.normpath(path) in _fresh_paths_from_env():
+        return None
+    now = time.time()
+    seeded = _seed_from_last(repo, path, branch, iids, tip, now)
+    if seeded is not None:
+        return seeded
+    return _seed_from_mr_cache(repo, path, branch, lookup, iids, tip, now)
 
 
 def post_merge_left(path, project):
@@ -577,17 +684,15 @@ def mr_numbers(wt, branch, repo):
     return list(dict.fromkeys(n for n in ns if n))
 
 
-def evaluate(wt, repo, busy):
-    """-> (verdict, reason) with verdict in candidate / keep / skip."""
-    path, branch = wt["path"], (wt.get("branch") or "").removeprefix("refs/heads/")
+def _precheck_worktree(wt, repo, path, branch):
     if wt.get("isMainWorktree"):
         return "keep", "main checkout"
     if not branch:
         import fullsend  # noqa: PLC0415
         if fullsend.interrupted(path, wt.get("worktreeId")):
             return "keep", "Full send rebase in progress"
-    if not branch and not MR_REF.match(wt.get("comment") or "") and not wt.get("linkedGitLabMR") and not wt.get("linkedPR"):
-        return "keep", "detached HEAD"  # e.g. cache trees; a review checkout names its MR
+        if not MR_REF.match(wt.get("comment") or "") and not wt.get("linkedGitLabMR") and not wt.get("linkedPR"):
+            return "keep", "detached HEAD"  # e.g. cache trees; a review checkout names its MR
     if wt.get("isPinned"):
         return "keep", "pinned"
     if (wt.get("comment") or "").startswith("Plan:"):
@@ -601,57 +706,54 @@ def evaluate(wt, repo, busy):
         return "skip", f"repo: {repo.error}"
     if branch and branch == repo.default:
         return "keep", "default branch"
+    return None
 
-    remote_name = branch and git(path, "config", f"branch.{branch}.merge", check=False).removeprefix("refs/heads/")
-    pushed_as_self = bool(branch) and remote_name == branch
-    lookup = remote_name if remote_name and remote_name != repo.default else branch
-    tip = wt.get("_tip") or git(path, "rev-parse", "HEAD")
 
-    try:
-        mrs = repo.mrs(lookup or None, mr_numbers(wt, branch, repo))
-    except Exception as e:
-        return "skip", f"MR lookup failed: {e}"
+def _evaluate_with_mrs(mrs, repo, path, tip):
+    newest = mrs[0]  # an open MR older than a merged one for the same work is stale; a closed duplicate never supersedes an open MR
+    open_mrs = [m for m in mrs if m["state"] == "open"]
+    if newest["state"] == "open" or (open_mrs and newest["state"] != "merged"):
+        active = newest if newest["state"] == "open" else open_mrs[0]
+        return ("keep", f"MR {active['label']} is open"), None
+    if newest["state"] == "merged" and (left := post_merge_left(path, repo.project)):
+        return ("keep", f"MR {newest['label']} merged, still to do: {left}"), None
+    reason = f"MR {newest['label']} {newest['state']}"
+    if open_mrs:
+        reason += f" (older {', '.join(m['label'] for m in open_mrs)} open, stale)"
+    # Local commits must already be on the forge: in a finished MR head (squash merges delete the remote
+    # branch), in an earlier pushed version of the MR (GitLab rebases before merging), or in a remote.
+    finished = [m for m in mrs if m["state"] != "open"]
+    contains = lambda sha: sha and (tip == sha or is_ancestor(path, tip, sha))
+    target = newest.get("target")
+    base = (f"origin/{target}" if target and git(path, "rev-parse", "--verify", "--quiet",
+                                                 f"refs/remotes/origin/{target}", check=False) else repo.base)
+    safe = (any(contains(m["sha"]) for m in finished)
+            or not git(path, "rev-list", "-1", tip, "--not", "--remotes")
+            or (newest["state"] == "merged" and squash_landed(path, tip, base))
+            or _pushed_head_safe(repo, tip, finished, contains))
+    if not safe:
+        return ("skip", f"{reason}, but local commits aren't in the MR head or any remote"), None
+    return None, reason
 
-    if mrs:
-        newest = mrs[0]  # an open MR older than a merged one for the same work is stale; a closed duplicate never supersedes an open MR
-        open_mrs = [m for m in mrs if m["state"] == "open"]
-        if newest["state"] == "open" or (open_mrs and newest["state"] != "merged"):
-            active = newest if newest["state"] == "open" else open_mrs[0]
-            return "keep", f"MR {active['label']} is open"
-        if newest["state"] == "merged" and (left := post_merge_left(path, repo.project)):
-            return "keep", f"MR {newest['label']} merged, still to do: {left}"
-        reason = f"MR {newest['label']} {newest['state']}"
-        if open_mrs:
-            reason += f" (older {', '.join(m['label'] for m in open_mrs)} open, stale)"
-        # Local commits must already be on the forge: in a finished MR head (squash merges delete the remote
-        # branch), in an earlier pushed version of the MR (GitLab rebases before merging), or in a remote.
-        finished = [m for m in mrs if m["state"] != "open"]
-        contains = lambda sha: sha and (tip == sha or is_ancestor(path, tip, sha))
-        target = newest.get("target")
-        base = f"origin/{target}" if target and git(path, "rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{target}",
-                                                   check=False) else repo.base
-        safe = (any(contains(m["sha"]) for m in finished)
-                or not git(path, "rev-list", "-1", tip, "--not", "--remotes")
-                or (newest["state"] == "merged" and squash_landed(path, tip, base))
-                or _pushed_head_safe(repo, tip, finished, contains))
-        if not safe:
-            return "skip", f"{reason}, but local commits aren't in the MR head or any remote"
-    elif not branch:
-        return "keep", "detached HEAD, its MR wasn't found"
-    else:
-        comment = (wt.get("comment") or "").strip()
-        if greenlight.PARKED_RE.search(comment) or greenlight.AUTOMATION_RE.search(comment):
-            return "keep", "no MR/PR, parked or automation workspace"
-        if m_rev := greenlight.REVISIT_RE.search(comment):
-            if m_rev.group(1) >= time.strftime("%Y-%m-%d"):
-                return "keep", f"no MR/PR, revisit scheduled for {m_rev.group(1)}"
-        if not is_ancestor(path, tip, repo.base):
-            return "keep", "no MR/PR, branch not merged"
-        if (not greenlight.GOAL_MET_RE.match(comment) and not pushed_as_self
-                and (idle_h := (NOW_MS - idle_since_ms(wt)) / 3.6e6) < FRESH_HOURS):
-            return "keep", f"no MR/PR, tip in {repo.base} but never pushed and idle only {idle_h:.0f}h (fresh branch?)"
-        reason = f"no MR/PR, branch merged into {repo.base}"
 
+def _evaluate_without_mrs(wt, repo, path, branch, tip, pushed_as_self):
+    if not branch:
+        return ("keep", "detached HEAD, its MR wasn't found"), None
+    comment = (wt.get("comment") or "").strip()
+    if greenlight.PARKED_RE.search(comment) or greenlight.AUTOMATION_RE.search(comment):
+        return ("keep", "no MR/PR, parked or automation workspace"), None
+    if m_rev := greenlight.REVISIT_RE.search(comment):
+        if m_rev.group(1) >= time.strftime("%Y-%m-%d"):
+            return ("keep", f"no MR/PR, revisit scheduled for {m_rev.group(1)}"), None
+    if not is_ancestor(path, tip, repo.base):
+        return ("keep", "no MR/PR, branch not merged"), None
+    if (not greenlight.GOAL_MET_RE.match(comment) and not pushed_as_self
+            and (idle_h := (NOW_MS - idle_since_ms(wt)) / 3.6e6) < FRESH_HOURS):
+        return ("keep", f"no MR/PR, tip in {repo.base} but never pushed and idle only {idle_h:.0f}h (fresh branch?)"), None
+    return None, f"no MR/PR, branch merged into {repo.base}"
+
+
+def _evaluate_removable(wt, repo, path, busy, mrs, reason):
     is_merged = bool(mrs and mrs[0]["state"] == "merged")
     merged_at = mrs[0].get("merged_at") if is_merged else None
     if _has_real_dirty(path, merged=is_merged):
@@ -672,6 +774,33 @@ def evaluate(wt, repo, busy):
     if (ext := outside_agent(path, quiet=ACTIVE_MINUTES * 60)):
         return "skip", f"{reason}, but {ext} runs in it outside Greenlight"
     return "candidate", reason + DRAFT_NOTE if draft else reason
+
+
+def evaluate(wt, repo, busy, *, allow_seed=True):
+    """-> (verdict, reason) with verdict in candidate / keep / skip."""
+    path, branch = wt["path"], (wt.get("branch") or "").removeprefix("refs/heads/")
+    if early := _precheck_worktree(wt, repo, path, branch):
+        return early
+    remote_name = branch and git(path, "config", f"branch.{branch}.merge", check=False).removeprefix("refs/heads/")
+    pushed_as_self = bool(branch) and remote_name == branch
+    lookup = remote_name if remote_name and remote_name != repo.default else branch
+    tip = wt.get("_tip") or git(path, "rev-parse", "HEAD")
+
+    iids = mr_numbers(wt, branch, repo)
+    seeded = _seeded_mrs(repo, path, branch, lookup or None, iids, tip, allow_seed=allow_seed)
+    if seeded is not None:
+        mrs = seeded
+    else:
+        try:
+            mrs = repo.mrs(lookup or None, iids)
+        except Exception as e:
+            return "skip", f"MR lookup failed: {e}"
+
+    done, reason = (_evaluate_with_mrs(mrs, repo, path, tip) if mrs
+                    else _evaluate_without_mrs(wt, repo, path, branch, tip, pushed_as_self))
+    if done is not None:
+        return done
+    return _evaluate_removable(wt, repo, path, busy, mrs, reason)
 
 
 ALL_PATHS: list = []  # every worktree this run listed (scan() fills it)
@@ -806,7 +935,7 @@ def goal_met_still_candidate(r):
     wt = next((w for w in trees if os.path.normpath(w["path"]) == os.path.normpath(r["path"])), None)
     if not wt or wt["id"] not in r.get("ids", [r["id"]]) or not greenlight.GOAL_MET_RE.match((wt.get("comment") or "").strip()):
         return False
-    verdict, _ = evaluate(wt, Repo(wt["path"]), busy_terminals()[0])
+    verdict, _ = evaluate(wt, Repo(wt["path"]), busy_terminals()[0], allow_seed=False)
     return verdict == "candidate"
 
 

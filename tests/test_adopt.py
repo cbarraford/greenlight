@@ -576,3 +576,162 @@ def test_apply_dismiss_cli_and_log_permissions(gl_home, monkeypatch, capsys):
     assert ex.value.code == 1
     rows = json.loads(capsys.readouterr().out)
     assert len(rows) == 3 and all("repo" not in r for r in rows)
+
+
+def test_github_graphql_folds_reviews_and_requests_zero_pr_view(gl_home):
+    """GH_SEARCH includes viewer, latestReviews, and reviewRequests so review_done/rerequested make 0 gh pr view calls."""
+    gh_calls: list[tuple] = []
+
+    def pr(n, *, approved=False, rerequested=False, has_next_rev=False, updated="2033-05-18T04:00:00Z"):
+        return {
+            "number": n,
+            "title": f"t{n}",
+            "isDraft": False,
+            "isCrossRepository": False,
+            "headRefName": f"b{n}",
+            "headRefOid": f"s{n}",
+            "updatedAt": updated,
+            "url": f"https://github.com/o/r/pull/{n}",
+            "author": {"login": "alice"},
+            "repository": {"nameWithOwner": "o/r"},
+            "latestReviews": {
+                "pageInfo": {"hasNextPage": has_next_rev},
+                "nodes": [{"author": {"login": "octo"}, "state": "APPROVED"}] if approved else [],
+            },
+            "reviewRequests": {
+                "pageInfo": {"hasNextPage": False},
+                "nodes": [{"requestedReviewer": {"login": "octo"}}] if rerequested else [],
+            },
+        }
+
+    def fake_gh(*a):
+        gh_calls.append(a)
+        if a[:2] == ("api", "graphql"):
+            q = " ".join(a)
+            nodes = []
+            if "review-requested:@me" in q:
+                nodes = [
+                    pr(10, approved=True),         # approved by me -> skip without gh pr view
+                    pr(11, rerequested=True),      # tombstoned, re-requested -> create without gh pr view
+                    pr(12, rerequested=False),     # tombstoned, not re-requested -> stay skipped without gh pr view
+                ]
+            return {"data": {"viewer": {"login": "octo"}, "search": {"nodes": nodes}}}
+        raise AssertionError(f"unexpected extra gh call: {a}")
+
+    adopt.save(
+        adopt.DISMISSED,
+        {
+            "o/r!11": {"ts": NOW - 3600, "why": "manual"},
+            "o/r!12": {"ts": NOW - 3600, "why": "manual"},
+        },
+    )
+    with (
+        mock.patch.object(greenlight, "gh", side_effect=fake_gh),
+        mock.patch.object(adopt, "repo_map", return_value={"o/r": {"id": "r-gh", "path": "/w/r", "forge": "github"}}),
+        mock.patch.object(adopt, "checked_out", return_value={}),
+    ):
+        p = adopt.plan([], NOW - 60, now=NOW)
+
+    assert _verdicts(p) == {
+        "10": ("skip", "approved by me"),
+        "11": ("create", "review MR with no workspace"),
+        "12": ("skip", "tombstoned"),
+    }
+    # Only the 2 GraphQL search queries (author + reviewer): 0 `gh pr view`, 0 `gh api user`
+    assert len(gh_calls) == 2 and all(c[:2] == ("api", "graphql") for c in gh_calls)
+
+    # Fallback: when latestReviews pagination is truncated (hasNextPage=True), review_done falls back to gh pr view
+    trunc_pr = pr(13, approved=False, has_next_rev=True)
+    fallback_calls: list[tuple] = []
+
+    def fake_gh_fallback(*a):
+        fallback_calls.append(a)
+        if a[:2] == ("api", "graphql"):
+            nodes = [trunc_pr] if "review-requested:@me" in " ".join(a) else []
+            return {"data": {"viewer": {"login": "octo"}, "search": {"nodes": nodes}}}
+        if a[:3] == ("pr", "view", "13"):
+            return {"latestReviews": [{"author": {"login": "octo"}, "state": "APPROVED"}]}
+        raise AssertionError(f"unexpected gh call: {a}")
+
+    with (
+        mock.patch.object(greenlight, "gh", side_effect=fake_gh_fallback),
+        mock.patch.object(adopt, "repo_map", return_value={"o/r": {"id": "r-gh", "path": "/w/r", "forge": "github"}}),
+        mock.patch.object(adopt, "checked_out", return_value={}),
+    ):
+        p2 = adopt.plan([], NOW - 60, now=NOW)
+    assert _verdicts(p2) == {"13": ("skip", "approved by me")}
+    assert any(c[:3] == ("pr", "view", "13") for c in fallback_calls)
+
+
+def test_gh_renamed_disk_cache_and_ttl(gl_home):
+    repos = {
+        "old/a": {"id": "r1", "path": "/w/a", "forge": "github"},
+        "same/b": {"id": "r2", "path": "/w/b", "forge": "github"},
+        "gl/c": {"id": "r3", "path": "/w/c", "forge": "gitlab"},
+    }
+    calls: list[tuple] = []
+
+    def fake_gh(*a):
+        calls.append(a)
+        if a == ("api", "repos/old/a"):
+            return {"full_name": "new/a"}
+        if a == ("api", "repos/same/b"):
+            return {"full_name": "same/b"}
+        raise AssertionError(a)
+
+    with mock.patch.object(greenlight, "gh", side_effect=fake_gh):
+        assert adopt.gh_renamed(repos, now=NOW) == {"new/a": "old/a"}
+        assert len(calls) == 2
+        # Within TTL: 0 gh calls
+        assert adopt.gh_renamed(repos, now=NOW + 3600) == {"new/a": "old/a"}
+        assert len(calls) == 2
+        # Past TTL (24h): refreshes both GitHub repos
+        assert adopt.gh_renamed(repos, now=NOW + adopt.GH_RENAMED_TTL + 10) == {"new/a": "old/a"}
+        assert len(calls) == 4
+
+
+def test_current_rows_grace_window_and_apply_scan_reuse(gl_home, monkeypatch):
+    import sys
+    import time as _time
+
+    now = int(_time.time())
+    (gl_home / "automations.json").write_text(json.dumps({"greenlight": {"schedule": "*/5 * * * *"}}))
+    # Slightly past interval_s (300s) by 45s -> within INTERVAL_GRACE_S (120s), reuses last.json with 0 scans
+    (gl_home / "last.json").write_text(json.dumps({"ts": now - 345, "rows": [_row(1)]}))
+    with mock.patch.object(greenlight, "scan", side_effect=AssertionError("should reuse last.json within grace")):
+        rows, ts = adopt.current_rows()
+    assert len(rows) == 1 and ts == now - 345
+
+    # Genuinely stale (beyond interval + grace): adopt.py apply saves scan so orchestrator can reuse it
+    (gl_home / "last.json").write_text(json.dumps({"ts": now - 1000, "rows": []}))
+    scan_calls: list[bool] = []
+
+    def fake_scan(save=True, **_kw):
+        scan_calls.append(save)
+        if save:
+            (gl_home / "scan.done").write_text(json.dumps({"scan_id": "s1", "finished": _time.time()}))
+        return {"rows": [], "ts": now}
+
+    monkeypatch.setattr(greenlight, "scan", fake_scan)
+    monkeypatch.setattr(adopt, "repo_map", dict)
+    monkeypatch.setattr(adopt, "candidates", lambda _f: ([], True))
+    monkeypatch.setattr(sys, "argv", ["adopt.py", "apply"])
+    adopt.main()
+    assert scan_calls == [True]
+    assert (gl_home / "scan.done").exists(), "0 creates keeps scan.done so greenlight.py report can reuse it"
+
+    # Creating a workspace in apply() removes scan.done so greenlight.py report scans fresh
+    plan_create = {
+        "items": [],
+        "create": [{
+            "key": "acme/widgets!5", "project": "acme/widgets", "iid": 5, "forge": "gitlab",
+            "role": "author", "title": "Fix", "source_branch": "me/x", "name": "me/x", "repo": REPO_TN,
+        }],
+        "dismissed": {},
+        "seen": {},
+        "pings": [],
+    }
+    monkeypatch.setattr(adopt, "create", lambda _c: {"path": "/w/x", "branch": "me/x"})
+    monkeypatch.setattr(greenlight, "note", lambda *_a: None)
+    adopt.apply(plan_create)
+    assert not (gl_home / "scan.done").exists(), "creating a workspace invalidates scan.done"

@@ -1084,9 +1084,109 @@ def mr_reusable(mr, forge=None):
     return _forge.mr_reusable(mr, forge=forge)
 
 
+_BRANCH_MISS: Any = object()
+BY_BRANCH_CACHE_TTL = 300  # seconds to reuse by_branch() results (including None misses) while HEAD is unchanged
+
+
 class MrCache(_forge.MrCache):
-    def __init__(self, full_scan=True, ttl=None, every=None, force_refresh=False):
+    def __init__(self, full_scan=True, ttl=None, every=None, force_refresh=False, branch_ttl=None):
         super().__init__(state=STATE, config=CONFIG, full_scan=full_scan, ttl=ttl, every=every, force_refresh=force_refresh)
+        self.branch_ttl = float(CONFIG.get("by_branch_cache_ttl", BY_BRANCH_CACHE_TTL) if branch_ttl is None else branch_ttl)
+        try:
+            raw = json.loads(self.file.read_text())
+        except (OSError, ValueError):
+            raw = {}
+        branches = raw.get("branches") if isinstance(raw, dict) else None
+        self.branch_entries: dict[str, Any] = dict(branches) if isinstance(branches, dict) else {}
+        self.branch_seen: set[str] = set()
+        self.branch_written: dict[str, Any] = {}
+        self.branch_deleted: set[str] = set()
+        self.branch_hits = self.branch_misses = 0
+
+    @staticmethod
+    def branch_key(forge, project, branch):
+        return f"{forge}:{project}:{branch}"
+
+    def get_branch(self, forge, project, branch, head_sha):
+        k = self.branch_key(forge, project, branch)
+        with self.lock:
+            self.branch_seen.add(k)
+            e = self.branch_entries.get(k)
+            if (self.refresh or self.branch_ttl <= 0 or not head_sha or not isinstance(e, dict)
+                    or e.get("sha") != head_sha or time.time() - float(e.get("at") or 0) > self.branch_ttl):
+                self.branch_misses += 1
+                return _BRANCH_MISS
+            self.branch_hits += 1
+            return e.get("iid")
+
+    def put_branch(self, forge, project, branch, head_sha, iid):
+        if not head_sha or self.branch_ttl <= 0:
+            return
+        k = self.branch_key(forge, project, branch)
+        with self.lock:
+            self.branch_seen.add(k)
+            entry = {"sha": head_sha, "iid": iid, "at": time.time()}
+            self.branch_entries[k] = entry
+            self.branch_written[k] = entry
+            self.branch_deleted.discard(k)
+
+    def invalidate_branch(self, forge, project, branch):
+        k = self.branch_key(forge, project, branch)
+        with self.lock:
+            self.branch_entries.pop(k, None)
+            self.branch_written.pop(k, None)
+            self.branch_deleted.add(k)
+
+    def _merge_disk_branches(self, disk, snap_written, snap_deleted):
+        disk_b = disk.get("branches") if isinstance(disk, dict) else None
+        merged = dict(disk_b) if isinstance(disk_b, dict) else {}
+        for k in snap_deleted:
+            merged.pop(k, None)
+        merged.update(snap_written)
+        now = time.time()
+        limit = max(self.branch_ttl, 0.0)
+        return {k: e for k, e in merged.items()
+                if isinstance(e, dict) and (limit <= 0 or now - float(e.get("at") or 0) <= limit)}
+
+    def save(self, prune=True, spare=()):
+        with self.lock:
+            snap_entries, snap_seen = dict(self.entries), set(self.seen)
+            snap_written, snap_deleted = dict(self.written), set(self.deleted)
+            snap_b_entries, snap_b_seen = dict(self.branch_entries), set(self.branch_seen)
+            snap_b_written, snap_b_deleted = dict(self.branch_written), set(self.branch_deleted)
+            scans = self.scans
+        with contextlib.suppress(OSError):
+            self.state.mkdir(parents=True, exist_ok=True)
+            with (self.state / "mr_cache.lock").open("a+") as lf:
+                fcntl.flock(lf, fcntl.LOCK_EX)
+                try:
+                    disk = json.loads(self.file.read_text())
+                except (OSError, ValueError):
+                    disk = {}
+                if prune:
+                    kept = tuple(self.key(f, p, "") for f, p in spare)
+                    keep_mrs = {k: e for k, e in snap_entries.items() if k in snap_seen or k.startswith(kept)}
+                    kept_b = tuple(f"{f}:{p}:" for f, p in spare)
+                    now = time.time()
+                    keep_b = {
+                        k: e for k, e in snap_b_entries.items()
+                        if k not in snap_b_deleted and (k in snap_b_seen or k.startswith(kept_b))
+                        and isinstance(e, dict) and now - float(e.get("at") or 0) <= max(self.branch_ttl, 0.0)
+                    }
+                    out: dict[str, Any] = {"scans": scans, "mrs": keep_mrs, "branches": keep_b}
+                else:
+                    out = self._merge_disk(snap_written, snap_deleted, scans)
+                    out["branches"] = self._merge_disk_branches(disk, snap_b_written, snap_b_deleted)
+                tmp = self.file.with_suffix(f".{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+                try:
+                    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                    with os.fdopen(fd, "w") as fh:
+                        fh.write(json.dumps(out))
+                    os.replace(tmp, self.file)
+                except BaseException:
+                    with contextlib.suppress(OSError):
+                        os.unlink(tmp)
+                    raise
 
 
 def cached_mr_details(project, iid, forge, listed, cache):
@@ -1494,8 +1594,39 @@ def evaluate(ws, mr, milestone):
 _SCAN_BRANCH_INFO = threading.local()
 
 
-def _batch_repo_branch_info(rows):
-    """Per-repo batched git config + for-each-ref for lookup_branch() and upstream_gone() during a scan."""
+def _read_repo_branch_info(item):
+    rid, path = item
+    upstreams: dict[str, str] = {}
+    gone: dict[str, bool] = {}
+    heads: dict[str, str] = {}
+    try:
+        cfg = subprocess.run(
+            ["git", "-C", path, "config", "--get-regexp", r"^branch\..*\.merge$"],
+            capture_output=True, text=True, timeout=15,
+        )
+        if cfg.returncode in (0, 1):
+            for line in cfg.stdout.splitlines():
+                k, _, v = line.partition(" ")
+                if k.startswith("branch.") and k.endswith(".merge"):
+                    upstreams[k[7:-6]] = v.strip().removeprefix("refs/heads/")
+        refs = subprocess.run(
+            ["git", "-C", path, "for-each-ref", "--format=%(refname:short)\t%(upstream:track)\t%(objectname)", "refs/heads/"],
+            capture_output=True, text=True, timeout=15,
+        )
+        if refs.returncode == 0:
+            for line in refs.stdout.splitlines():
+                parts = line.split("\t")
+                if br := (parts[0] if parts else ""):
+                    gone[br] = (parts[1].strip() == "[gone]") if len(parts) > 1 else False
+                    if len(parts) > 2 and parts[2].strip():
+                        heads[br] = parts[2].strip()
+    except (OSError, subprocess.SubprocessError):
+        return rid, None, None
+    return rid, (upstreams, gone), heads
+
+
+def _batch_repo_branch_info(rows, heads_out=None):
+    """Per-repo batched git config + for-each-ref for lookup_branch(), upstream_gone(), and HEAD SHAs during a scan."""
     repo_sample: dict[str, str] = {}
     for r in rows:
         rid, path = r.get("repo_id"), r.get("path") or ""
@@ -1503,42 +1634,35 @@ def _batch_repo_branch_info(rows):
             repo_sample[rid] = path
     if not repo_sample:
         return {}
-
-    def _one_repo(item):
-        rid, path = item
-        upstreams: dict[str, str] = {}
-        gone: dict[str, bool] = {}
-        try:
-            cfg = subprocess.run(
-                ["git", "-C", path, "config", "--get-regexp", r"^branch\..*\.merge$"],
-                capture_output=True, text=True, timeout=15,
-            )
-            if cfg.returncode in (0, 1):
-                for line in cfg.stdout.splitlines():
-                    k, _, v = line.partition(" ")
-                    if k.startswith("branch.") and k.endswith(".merge"):
-                        upstreams[k[7:-6]] = v.strip().removeprefix("refs/heads/")
-            refs = subprocess.run(
-                ["git", "-C", path, "for-each-ref", "--format=%(refname:short)\t%(upstream:track)", "refs/heads/"],
-                capture_output=True, text=True, timeout=15,
-            )
-            if refs.returncode == 0:
-                for line in refs.stdout.splitlines():
-                    br, _, track = line.partition("\t")
-                    if br:
-                        gone[br] = track.strip() == "[gone]"
-        except (OSError, subprocess.SubprocessError):
-            return rid, None
-        return rid, (upstreams, gone)
-
     items = list(repo_sample.items())
     if len(items) > 1:
         from concurrent.futures import ThreadPoolExecutor
         with ThreadPoolExecutor(max_workers=min(8, len(items))) as ex:
-            results = list(ex.map(_one_repo, items))
+            results = list(ex.map(_read_repo_branch_info, items))
     else:
-        results = [_one_repo(items[0])]
-    return {rid: data for rid, data in results if data is not None}
+        results = [_read_repo_branch_info(items[0])]
+    if heads_out is not None:
+        for rid, _data, heads in results:
+            if heads is not None:
+                heads_out[rid] = heads
+    return {rid: data for rid, data, _heads in results if data is not None}
+
+
+def _local_head_sha(r):
+    """Current local HEAD SHA for row r's branch (using batched for-each-ref when available), else ''."""
+    path = r.get("path") or ""
+    if not path or not os.path.isdir(path):
+        return ""
+    heads_cache = getattr(_SCAN_BRANCH_INFO, "heads_by_repo", None)
+    br = r.get("branch") or ""
+    if heads_cache and br and (heads := heads_cache.get(r.get("repo_id"))):
+        if br in heads:
+            return heads[br]
+    if br:
+        sha = ade_common.git(path, "rev-parse", "--verify", "-q", f"refs/heads/{br}")
+        if sha:
+            return sha
+    return ade_common.git(path, "rev-parse", "--verify", "-q", "HEAD")
 
 
 def upstream_gone(r):
@@ -2871,10 +2995,16 @@ def _reusable_scan(asked, waited, asked_ns=None, clock=None):
         return None
     finished = float(done.get("finished") or 0)
     fresh = float(CONFIG.get("scan_fresh_secs", 0) or 0)
+    try:
+        reuse_after = float(os.environ.get("GREENLIGHT_SCAN_REUSE_AFTER") or 0)
+    except ValueError:
+        reuse_after = 0.0
     same_clock = bool(clock and clock != "unknown" and done.get("clock") == clock and
                       isinstance(done.get("finished_ns"), int) and asked_ns is not None)
     finished_after_ask = (done["finished_ns"] >= asked_ns) if same_clock else (finished >= asked)
-    if (waited and finished_after_ask) or (fresh > 0 and time.time() - finished <= fresh):
+    if ((waited and finished_after_ask)
+            or (fresh > 0 and time.time() - finished <= fresh)
+            or (reuse_after > 0 and finished >= reuse_after)):
         return last
     return None
 
@@ -3129,8 +3259,8 @@ class RowScanner:
         return hits[0]["iid"] if hits else None
 
     @staticmethod
-    def by_branch(r, branch):
-        """Newest MR/PR of any state whose source branch is this one."""
+    def _by_branch_forge(r, branch):
+        """Query the forge directly for the newest MR/PR of any state whose source branch is `branch`."""
         if r["forge"] == "github":
             hits = gh("pr", "list", "-R", forge_repo(r["project"]), "--head", branch, "--state", "all", "--limit", "1", "--json", "number")
             return hits[0]["number"] if hits else None
@@ -3138,19 +3268,40 @@ class RowScanner:
         hits = gl(f"projects/{pid(r['project'])}/merge_requests?{q}")
         return hits[0]["iid"] if hits else None
 
+    def by_branch(self, r, branch, *, head_sha=None):
+        """Newest MR/PR of any state whose source branch is this one, with TTL + HEAD-SHA caching (including None misses)."""
+        if (open_iid := self.open_by_branch.get((r["project"], branch))) is not None:
+            if self.cache is not None and hasattr(self.cache, "invalidate_branch"):
+                self.cache.invalidate_branch(r["forge"], r["project"], branch)
+            return open_iid
+        if head_sha and self.cache is not None and hasattr(self.cache, "get_branch"):
+            cached = self.cache.get_branch(r["forge"], r["project"], branch, head_sha)
+            if cached is not _BRANCH_MISS:
+                return cached
+        iid = self._by_branch_forge(r, branch)
+        if head_sha and self.cache is not None and hasattr(self.cache, "put_branch"):
+            self.cache.put_branch(r["forge"], r["project"], branch, head_sha, iid)
+        return iid
+
     def find_mr(self, r):
         upstream, tracked = lookup_branch(r)
         gitlab = r["forge"] == "gitlab"
         named = re.fullmatch(r"mr-(\d+)(?:-.*)?", r["branch"])  # review checkouts: mr-5191 (adopt names PR ones mr-N too)
-        iid = (r["linked_mr"] or self.open_by_branch.get((r["project"], upstream))
-               or self.open_by_branch.get((r["project"], r["branch"])) or (named and int(named[1])))
+        open_up = self.open_by_branch.get((r["project"], upstream))
+        open_br = self.open_by_branch.get((r["project"], r["branch"]))
+        if self.cache is not None and hasattr(self.cache, "invalidate_branch"):
+            if open_up is not None:
+                self.cache.invalidate_branch(r["forge"], r["project"], upstream)
+            if open_br is not None:
+                self.cache.invalidate_branch(r["forge"], r["project"], r["branch"])
+        iid = r["linked_mr"] or open_up or open_br or (named and int(named[1]))
         if not iid and (m := re.search(r"!(\d+)" if gitlab else r"^(?:Review|Merge) #(\d+)", r["comment"])):  # old status line: "Thread !129 — dispatched …"
             iid = int(m[1])
         if not iid and (m := ISSUE_GOAL_RE.match(r["goal"])):  # a sent plan: the MR/PR that closes its issue
             iid = self.closing(r, int(m[1]))
         by_name = not iid
         if by_name:
-            iid = self.by_branch(r, upstream)
+            iid = self.by_branch(r, upstream, head_sha=_local_head_sha(r))
         if not iid:
             return None
         mr = cached_mr_details(r["project"], iid, r["forge"], self.listed.get((r["project"], iid)), self.cache)
@@ -3252,15 +3403,19 @@ def _evaluate_rows(rows, prev_rows, failed, scanner):
              for r in rows if (cls := failed.get((r["forge"], r["project"])))
              for p, d in [(prev_rows.get(r["id"]), r["forge"] in down)]]
     live_rows = [r for r in rows if (r["forge"], r["project"]) not in failed]
-    branch_cache = _batch_repo_branch_info(live_rows) if len(live_rows) > 1 else {}
+    heads_cache: dict[str, dict[str, str]] = {}
+    branch_cache = _batch_repo_branch_info(live_rows, heads_out=heads_cache) if len(live_rows) > 1 else {}
 
     def _eval_one(r):
         prev_cache = getattr(_SCAN_BRANCH_INFO, "by_repo", None)
+        prev_heads = getattr(_SCAN_BRANCH_INFO, "heads_by_repo", None)
         _SCAN_BRANCH_INFO.by_repo = branch_cache
+        _SCAN_BRANCH_INFO.heads_by_repo = heads_cache
         try:
             return scanner.one(r)
         finally:
             _SCAN_BRANCH_INFO.by_repo = prev_cache
+            _SCAN_BRANCH_INFO.heads_by_repo = prev_heads
 
     if len(live_rows) > 1:
         from concurrent.futures import ThreadPoolExecutor
