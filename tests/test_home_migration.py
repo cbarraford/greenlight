@@ -306,13 +306,19 @@ def test_newer_facts_outlive_a_damaged_row(home):
     for broken in ([], [{"id": []}], [{"id": "x"}]):
         for odd, goal, state in (({"row_patches": [patch]}, "Newer", "opened"),
                                  (merged | {"dashboard_merges": [merge]}, "Merge !42", "merged"),
-                                 ({"row_patches": [patch | {"row": {"id": row["id"]}}]}, "Merge !42", "opened"),
+                                 *(({"row_patches": [patch | {"row": bad}]}, "Merge !42", "opened") for bad in (
+                                     {"id": row["id"]}, row | {"next": {"owner": "done"}}, *({k: v for k, v in row.items() if k != gone} for gone in ("name", "agent")))),
+                                 (merged | {"dashboard_merges": [merge | {"row": {"next": {"owner": "done"}}}]}, "Merge !42", "merged"),
                                  (merged | {"dashboard_merges": [merge | {"row": {"next": 7}}, merge | {"row": 7}]}, "Merge !42", "opened")):
             (home.path / "last.json").write_text(json.dumps(good | {"rows": good["rows"] + broken} | odd))
             if not broken and odd.get("dashboard_merges") and state == "opened":
-                rows_of(home)  # nothing is damaged but the merge: the saved scan, which says it's newer, stands
+                rows_of(home)
+                assert home.json("last.json")["scan_id"] == good["scan_id"]  # only the merge is damaged: the saved scan, newer, stands
                 continue
-            got = rows_of(home)["fix-auth"]
+            home.run("greenlight", "report")
+            assert home.json("last.json")["scan_id"] != good["scan_id"], "this scan is saved"
+            home.run("greenlight", "scan")  # and reads back what it saved
+            got = {r["name"]: r for r in home.json("last.json")["rows"]}["fix-auth"]
             assert (got["goal"], got["mr"]["state"]) == (goal, state), (broken, odd)
 
 
@@ -323,7 +329,8 @@ def test_dropping_a_gone_workspace_loses_no_damaged_one(home):
     gone, damaged = home.worktree("retry-queue"), home.worktree("fix-auth")
     (home.path / "last.json").write_text(json.dumps(good | {"rows": [r | {"goal": 7} if r["name"] == "fix-auth" else r for r in good["rows"]]}))
     subprocess.run(["git", "-C", str(damaged), "worktree", "remove", "--force", str(gone)], check=True, env=home.env)
-    home.run("greenlight", "report", "--workspace", str(gone))
+    page = Path(home.run("greenlight", "report", "--workspace", str(gone)).stdout.strip()).read_text()
+    assert "add-metrics" in page and "retry-queue" not in page
     home.run("greenlight", "scan", "--workspace", str(home.worktree("add-metrics")))
     assert {r["name"] for r in home.json("last.json")["rows"]} == {"fix-auth", "add-metrics"}
 

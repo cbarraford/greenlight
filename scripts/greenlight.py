@@ -2675,6 +2675,15 @@ def _has_next(r):
     return (r.get("next") or {}).get("owner") in OWNERS
 
 
+def _showable(r):
+    """A saved row with everything a scan's output needs, so it can stand in for a fresh one."""
+    import conflict_radar  # noqa: PLC0415
+    try:
+        return _whole_row(r) and bool(_report.render_report({"rows": [r]}, overlap_short_fn=conflict_radar.short))
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return False
+
+
 def _saved_scan():
     """-> (last.json without the fields and rows of a shape its readers can't use, whether every row was fine). A caller
     that would keep or show it as every workspace checks the second. ({}, False) when it can't be read."""
@@ -2760,7 +2769,7 @@ def keep_rows(new_rows, started_ns, clock_id, expected_backfill_revision=ANY_BAC
         if expected_backfill_revision is not ANY_BACKFILL_REVISION and backfill_revision() != expected_backfill_revision:
             raise BackfillChanged()
         prev, whole = _saved_scan()
-        if not whole or not prev.get("scan_id"):  # none, or a damaged one: a full scan replaces it
+        if not (whole and prev.get("scan_id") and all(map(_has_next, prev["rows"]))):  # none, or a damaged one: a full scan replaces it
             return False
         newer = _newer_patch_rows(new_rows, prev, started_ns, clock_id)
         if not newer:
@@ -2783,7 +2792,7 @@ def _replay_row_patches(result, previous):
     started = result.get("accepted_scan_started_ns", result.get("scan_started_ns", 0))
     clock = result.get("scan_clock_id")
     live = [pt for pt in previous.get("row_patches") or [] if isinstance(pt, dict) and pt.get("clock") == clock and
-            clock != "unknown" and isinstance(pt.get("started_ns"), int) and pt["started_ns"] > started and _has_next(pt["row"])]
+            clock != "unknown" and isinstance(pt.get("started_ns"), int) and pt["started_ns"] > started and _showable(pt["row"])]
     if not live:
         return result | {"row_patches": []}
     by_id = {pt["id"]: pt for pt in live}
@@ -3464,7 +3473,8 @@ def keep(result, expected_backfill_revision=ANY_BACKFILL_REVISION):
                         merged = row.copy()
                         merged["mr"] = mr | {"state": "merged"}
                         if "next" in patch["row"]:
-                            merged["next"] = patch["row"]["next"]
+                            said = {k: v for k, v in patch["row"]["next"].items() if v is not None}
+                            merged["next"] = {k: row["next"][k] for k in ("step", "action") if k in row["next"]} | said
                         merged["life"] = _mod("lifestage").place(merged) if patch.get("request") else patch["row"].get("life", merged.get("life"))
                         rows[i] = merged
             if patches:
@@ -4882,19 +4892,13 @@ def main():
 
 def _reportable(res):
     """A saved scan less each row the report or the list can't show (one broken by hand)."""
-    import conflict_radar  # noqa: PLC0415
-
-    def shows(r):
-        try:
-            return _whole_row(r) and bool(_report.render_report({"rows": [r]}, overlap_short_fn=conflict_radar.short))
-        except (AttributeError, KeyError, TypeError, ValueError):
-            return False
-    return res | {"rows": [r for r in res.get("rows") or [] if shows(r)]}
+    return res | {"rows": [r for r in res.get("rows") or [] if _showable(r)]}
 
 
 def scan_main(argv):
     """scan / report / precheck (or no argument): scan, then print, report or gate on the result."""
     cmd, opts = scan_args(argv)
+    gone = False
     try:
         res = scan_cli(cmd, workspace=opts["workspace"], reuse=not opts["fresh"])
     except WorkspaceNotFound as e:  # --workspace named nothing scannable
@@ -4905,12 +4909,12 @@ def scan_main(argv):
             res = _saved_scan()[0]
         else:
             res = _drop_workspace_from_last(opts["workspace"]) or _saved_scan()[0]
-        res = _reportable(res)
+        res, gone = _reportable(res), True
     if cmd == "precheck":
         precheck_cli(res)
     if cmd == "report":
         out = STATE / "report.html"
-        if opts["workspace"]:  # a one-row rescan was merged into last.json: the report still covers every workspace
+        if opts["workspace"] and not gone:  # a one-row rescan was merged into last.json: the report still covers every workspace
             res = _reportable(_saved_scan()[0] or res)
         out.write_text(report(res))
         print(out)
