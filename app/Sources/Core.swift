@@ -372,7 +372,7 @@ final class Core: ObservableObject {
         if pb.availableType(from: [.fileURL]) == nil && pb.string(forType: .string) != nil { return false }  // text pastes as text
         return dropped(pb)
     }
-    @Published var typeTick = 0  // bumped to put the keys in the composer (Mezzanine's "New goal…")
+    @Published var typeTick = 0  // bumped to put the keys in the composer (Loft's "New goal…")
     @Published var input = "" { didSet { if !recalling { hp = -1; saveDraft() } } }  // typing over a recalled prompt makes it the draft
     // Prompt history (forwarded to shared AppSettings)
     var sent: [Sent] { get { settings.sent } set { settings.sent = newValue } }

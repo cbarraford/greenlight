@@ -290,7 +290,7 @@ enum DashboardCommand {
         case "toggleChat":
             return .toggleChat
         case "floor":
-            guard let at = d.string("at"), ["mezzanine", "greenlight"].contains(at) else { return nil }
+            guard let at = d.string("at"), ["loft", "greenlight"].contains(at) else { return nil }
             return .floor(at: at)
         case "newGoal":
             return .newGoal
@@ -652,7 +652,7 @@ struct DashboardJS {
     func glance(_ kind: String) { web.callJS("window.mc && mc.glance", [kind]) }
     func rescanned(_ code: Int32) { web.callJS("window.mc && mc.rescanned", [code]) }
     func usageResetResult(_ payload: [String: Any]) { web.callJS("window.mc && mc.usageResetResult", [payload]) }
-    func floor(_ f: String) { web.callJS("window.mc && mc.floor", [f]) }  // Mezzanine, or back to the Center view it was on
+    func floor(_ f: String) { web.callJS("window.mc && mc.floor", [f]) }  // Loft, or back to the Center view it was on
     func paletteAction(_ kind: String, _ value: String) { web.callJS("window.mc && mc.paletteAction", [kind, value]) }
     func focus(done: ((Any?, Error?) -> Void)? = nil) { web.callJS("window.mc && mc.focus", done: done) }
     func ringPath(_ path: String, done: ((Any?, Error?) -> Void)? = nil) { web.callJS("window.mc && mc.ringPath", [path], done: done) }

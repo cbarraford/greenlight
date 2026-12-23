@@ -241,7 +241,7 @@ extension App {
     /// 450). Anywhere else, the main window's.
     func goUp(in k: NSWindow?) {
         let l = l1Owning(k)
-        pageFloor("greenlight", of: l ?? primaryCenter)  // it names Center: never stays on Mezzanine
+        pageFloor("greenlight", of: l ?? primaryCenter)  // it names Center: never stays on Loft
         if let l { l1Up(l) } else { goUp() }
     }
     /// Up to Center, the tab you were on ringed there (followUp). `from`: the terminal page asking (default: the main window's).

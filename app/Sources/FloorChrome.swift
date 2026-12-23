@@ -28,7 +28,7 @@ struct LevelFace: View {
     }
 }
 
-/// The window bar's floor control (§10.19): the §10.3 segmented recipe, Mezzanine, Center, Basement and Pipe, each with its glyph. Only the
+/// The window bar's floor control (§10.19): the §10.3 segmented recipe, Loft, Center, Basement and Pipe, each with its glyph. Only the
 /// current floor shows its name; the others are glyphs with a tooltip. No floor colours, no glow.
 final class FloorState: ObservableObject { @Published var at = "pipe"; @Published var project = ""; @Published var colors = [String]() }  // project: the window's, centered in the title bar; colors: its projects' (none: All projects)
 struct Floors: View {
@@ -36,9 +36,9 @@ struct Floors: View {
     @ObservedObject var look: ChromeLook  // bumps only when appearance/theme/font changes (never on chat keystrokes/ticks)
     var pick: () -> Void = {}  // the project chip: a terminal window's Open projects, L1's menu
     let go: (String) -> Void
-    /// (floor, name, glyph), top to bottom. Mezzanine is Center's window with its page on your goals (its page says which, DashboardCommand.floor),
-    /// so it isn't a window to restore or launch into. Mezzanine = the bolt, center = the mark, basement = terminal, pipe = a single pane.
-    static let levels = [("mezzanine", "Mezzanine", "bolt"), ("greenlight", "Center", "hex"), ("basement", "Basement", "terminal"), ("pipe", "Pipe", "window")]
+    /// (floor, name, glyph), top to bottom. Loft is Center's window with its page on your goals (its page says which, DashboardCommand.floor),
+    /// so it isn't a window to restore or launch into. Loft = the bolt, center = the mark, basement = terminal, pipe = a single pane.
+    static let levels = [("loft", "Loft", "bolt"), ("greenlight", "Center", "hex"), ("basement", "Basement", "terminal"), ("pipe", "Pipe", "window")]
     /// The track at its widest: the longest name at the largest Text size, the other three as glyphs. Fixed, so the project chip's
     /// clearance (floorBar) is set once.
     static let width: CGFloat = ceil(levels.map { ($0.1 as NSString).size(withAttributes:

@@ -1594,7 +1594,7 @@ enum PaletteBuilder {
 
         out.append(contentsOf: [
             appAct("goCenter", "Go to", "Greenlight Center", "arrow-up", "⌘⇧G", "Rides up to the dashboard and Chief chat."),
-            appAct("goMezzanine", "Go to", "Mezzanine", "bolt", "", "Shows your goals and the answers they need."),
+            appAct("goLoft", "Go to", "Loft", "bolt", "", "Shows your goals and the answers they need."),
             appAct("goBasement", "Go to", "Basement (Terminal)", "terminal", "⌘⇧T", "Switches to the terminal window with the sidebar."),
             appAct("toggleChat", "Center", "Show / Hide Chat", "panel", "⌘⇧C", "Toggles Chief's chat pane on Greenlight Center."),
             appAct("toggleLive", "Center", "Live Voice Chat", "waveform", "⌘⇧L", "Starts or stops live voice conversation with Chief."),

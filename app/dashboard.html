@@ -737,41 +737,41 @@ main.fsmode{overflow:hidden}
   .fsv .fsrow .fsseg span.c.s-needs::after{background:var(--ds-status-needs-solid)} .fsv .fsrow .fsseg span.c.s-crashed::after{background:var(--ds-status-crashed-solid)}
   .fsv .fsrow .fsseg span.c.s-working::after{background:var(--ds-status-working-solid)} .fsv .fsrow .fsseg span.c.s-your-move::after{background:var(--ds-status-your-move-solid)}
 }
-/* Mezzanine (DESIGN.md §10.19a): your goals, the floor above Center */
-.mznew{flex-shrink:0} .bar:not(.mezzanine) .mznew,.bar.mezzanine :is(.title,.seg){display:none}
-main.mzmode{background:var(--ds-bg-canvas)}
-.mz{container-type:inline-size;box-sizing:border-box;width:100%;max-width:1200px;margin:0 auto;padding:var(--ds-space-24) var(--ds-space-24) var(--ds-space-48);color:var(--ds-fg-default)}
-.mz h1,.mz h2,.mz h3,.mz p,.mz ul{margin:0;padding:0} .mz ul{list-style:none}
-.mzcrumb{margin:0 0 var(--ds-space-8) calc(-1 * var(--ds-space-8))}
-.mzhead{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:var(--ds-space-12) var(--ds-space-24)} .mzhead>div:first-child{min-width:0}
-.mzhead h1{font:var(--ds-type-title);letter-spacing:var(--ds-type-title-track);overflow-wrap:anywhere} .mzhead p{font:var(--ds-type-body);color:var(--ds-fg-muted)}
-.mzconf{display:flex;flex-direction:column;align-items:flex-end;gap:var(--ds-space-4);font:var(--ds-type-label);color:var(--ds-fg-muted)} .mzconf>div{display:flex;align-items:center;gap:var(--ds-space-8)} .mzhead .mzconf p{max-width:320px;font:var(--ds-type-caption);text-align:right}
-.mzacts{display:flex;flex-wrap:wrap;align-items:center;gap:var(--ds-space-8)}
-.mzcards{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,320px),1fr));gap:var(--ds-space-12);margin-top:var(--ds-space-24)}
-.mzcard{display:flex;flex-direction:column;gap:var(--ds-space-4);min-width:0;padding:var(--ds-space-16);border:1px solid var(--ds-border-subtle);border-radius:var(--ds-radius-md);background:var(--ds-bg-surface)}
-.mzcard h3{font:var(--ds-type-title-sm);overflow-wrap:anywhere} .mzcard p{font:var(--ds-type-body-copy);color:var(--ds-fg-muted);overflow-wrap:anywhere} .mzcard .mzdue{color:var(--ds-fg-default)} .mzcard .mzacts{margin-top:auto;padding-top:var(--ds-space-8)}
-.mzhold{display:flex;align-items:center;gap:var(--ds-space-8);min-width:0;font:var(--ds-type-label);color:var(--ds-status-needs-fg)} .mzhold.land{color:var(--ds-status-your-move-fg)} .mzhold .ic{flex-shrink:0} .mzhold span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.mzall{margin-top:var(--ds-space-8)}
-.mzt{width:100%;margin-top:var(--ds-space-16);border-collapse:collapse;table-layout:fixed;font:var(--ds-type-body)}
-.mzt th{height:32px;padding:0 var(--ds-space-8);font:var(--ds-type-label);color:var(--ds-fg-muted);text-align:left;border-bottom:1px solid var(--ds-border-subtle)}
-.mzt td{padding:var(--ds-space-8);vertical-align:middle;border-bottom:1px solid var(--ds-border-subtle);color:var(--ds-fg-muted)} .mzt tbody tr:last-child td{border-bottom:0}
-.mzt th:nth-child(2){width:120px} .mzt th.mzc-done{width:172px} .mzt th.mzc-by{width:136px} .mzt .mzc-at{width:64px;text-align:right;font-variant-numeric:tabular-nums}
-.mzt.parts th:nth-child(2){width:38%} .mzt.parts th:nth-child(3){width:120px}
-.mzrow:hover td{background:var(--ds-element-rest)}
-.mzname{display:block;max-width:100%;padding:0;border:0;background:none;font:var(--ds-type-strong);color:var(--ds-fg-default);text-align:left;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;border-radius:var(--ds-radius-xs)} .mzname:focus-visible{outline:none;box-shadow:var(--ds-ring)}
-.mzsay{color:var(--ds-fg-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.mzdone{display:flex;align-items:center;gap:var(--ds-space-8);font:var(--ds-type-label);color:var(--ds-fg-muted);font-variant-numeric:tabular-nums;white-space:nowrap}
-.mzbar{display:flex;flex:0 0 64px;gap:2px} .mzbar i{flex:1;height:3px;border-radius:var(--ds-radius-full);background:var(--ds-border-default)} .mzbar i.d{background:var(--ds-fg-muted)} .mzbar i.c{background:var(--ds-status-needs-solid)}
-.mzdrive{display:flex;flex-wrap:wrap;align-items:center;gap:var(--ds-space-4)}
-.pill.mz-needs{background:var(--ds-status-needs-solid);color:var(--ds-status-needs-on-solid)} .pill.mz-off{background:var(--red-tint);color:var(--red-ink)} .pill.mz-move{background:var(--yellow-tint);color:var(--yellow-ink)}
-.mzrest{display:flex;flex-wrap:wrap;align-items:center;gap:var(--ds-space-4);padding:var(--ds-space-8)!important;font:var(--ds-type-body);color:var(--ds-fg-muted)}
-.mzsec{margin-top:var(--ds-space-24)} .mzsec h2{display:flex;align-items:center;gap:var(--ds-space-8);font:var(--ds-type-label);color:var(--ds-fg-muted)}
-.mzship{display:flex;flex-wrap:wrap;gap:var(--ds-space-8) var(--ds-space-24);margin-top:var(--ds-space-8)!important} .mzship li{display:flex;align-items:center;gap:var(--ds-space-8);min-width:0;font:var(--ds-type-body)} .mzship .ic{flex-shrink:0;color:var(--ds-fg-muted)} .mzship li span:nth-of-type(1){overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.mzcalls li{display:flex;align-items:center;justify-content:space-between;gap:var(--ds-space-16);padding:var(--ds-space-8) 0;border-bottom:1px solid var(--ds-border-subtle)} .mzcalls li:last-child{border-bottom:0} .mzcalls div{min-width:0} .mzcalls b{display:block;font:var(--ds-type-body);overflow-wrap:anywhere} .mzcalls span{font:var(--ds-type-label)} .mzcalls .btn{flex-shrink:0}
-.mznone{display:flex;flex-direction:column;align-items:center;gap:var(--ds-space-8);padding:var(--ds-space-48) 0;text-align:center} .mznone .ic{color:var(--ds-fg-faint)} .mznone h2{font:var(--ds-type-title-sm)} .mznone p{font:var(--ds-type-body-copy);color:var(--ds-fg-muted)}
-@container (max-width:860px){.mzt:not(.parts) .mzc-done{display:none}}
-@container (max-width:640px){.mzt .mzc-at{display:none} .mzconf{align-items:flex-start} .mzhead .mzconf p{text-align:left}}
-@container (max-width:520px){.mzt:not(.parts) .mzc-by{display:none}}
+/* Loft (DESIGN.md §10.19a): your goals, the floor above Center */
+.lftnew{flex-shrink:0} .bar:not(.loft) .lftnew,.bar.loft :is(.title,.seg){display:none}
+main.lftmode{background:var(--ds-bg-canvas)}
+.lft{container-type:inline-size;box-sizing:border-box;width:100%;max-width:1200px;margin:0 auto;padding:var(--ds-space-24) var(--ds-space-24) var(--ds-space-48);color:var(--ds-fg-default)}
+.lft h1,.lft h2,.lft h3,.lft p,.lft ul{margin:0;padding:0} .lft ul{list-style:none}
+.lftcrumb{margin:0 0 var(--ds-space-8) calc(-1 * var(--ds-space-8))}
+.lfthead{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:var(--ds-space-12) var(--ds-space-24)} .lfthead>div:first-child{min-width:0}
+.lfthead h1{font:var(--ds-type-title);letter-spacing:var(--ds-type-title-track);overflow-wrap:anywhere} .lfthead p{font:var(--ds-type-body);color:var(--ds-fg-muted)}
+.lftconf{display:flex;flex-direction:column;align-items:flex-end;gap:var(--ds-space-4);font:var(--ds-type-label);color:var(--ds-fg-muted)} .lftconf>div{display:flex;align-items:center;gap:var(--ds-space-8)} .lfthead .lftconf p{max-width:320px;font:var(--ds-type-caption);text-align:right}
+.lftacts{display:flex;flex-wrap:wrap;align-items:center;gap:var(--ds-space-8)}
+.lftcards{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,320px),1fr));gap:var(--ds-space-12);margin-top:var(--ds-space-24)}
+.lftcard{display:flex;flex-direction:column;gap:var(--ds-space-4);min-width:0;padding:var(--ds-space-16);border:1px solid var(--ds-border-subtle);border-radius:var(--ds-radius-md);background:var(--ds-bg-surface)}
+.lftcard h3{font:var(--ds-type-title-sm);overflow-wrap:anywhere} .lftcard p{font:var(--ds-type-body-copy);color:var(--ds-fg-muted);overflow-wrap:anywhere} .lftcard .lftdue{color:var(--ds-fg-default)} .lftcard .lftacts{margin-top:auto;padding-top:var(--ds-space-8)}
+.lfthold{display:flex;align-items:center;gap:var(--ds-space-8);min-width:0;font:var(--ds-type-label);color:var(--ds-status-needs-fg)} .lfthold.land{color:var(--ds-status-your-move-fg)} .lfthold .ic{flex-shrink:0} .lfthold span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.lftall{margin-top:var(--ds-space-8)}
+.lftt{width:100%;margin-top:var(--ds-space-16);border-collapse:collapse;table-layout:fixed;font:var(--ds-type-body)}
+.lftt th{height:32px;padding:0 var(--ds-space-8);font:var(--ds-type-label);color:var(--ds-fg-muted);text-align:left;border-bottom:1px solid var(--ds-border-subtle)}
+.lftt td{padding:var(--ds-space-8);vertical-align:middle;border-bottom:1px solid var(--ds-border-subtle);color:var(--ds-fg-muted)} .lftt tbody tr:last-child td{border-bottom:0}
+.lftt th:nth-child(2){width:120px} .lftt th.lftc-done{width:172px} .lftt th.lftc-by{width:136px} .lftt .lftc-at{width:64px;text-align:right;font-variant-numeric:tabular-nums}
+.lftt.parts th:nth-child(2){width:38%} .lftt.parts th:nth-child(3){width:120px}
+.lftrow:hover td{background:var(--ds-element-rest)}
+.lftname{display:block;max-width:100%;padding:0;border:0;background:none;font:var(--ds-type-strong);color:var(--ds-fg-default);text-align:left;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;border-radius:var(--ds-radius-xs)} .lftname:focus-visible{outline:none;box-shadow:var(--ds-ring)}
+.lftsay{color:var(--ds-fg-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.lftdone{display:flex;align-items:center;gap:var(--ds-space-8);font:var(--ds-type-label);color:var(--ds-fg-muted);font-variant-numeric:tabular-nums;white-space:nowrap}
+.lftbar{display:flex;flex:0 0 64px;gap:2px} .lftbar i{flex:1;height:3px;border-radius:var(--ds-radius-full);background:var(--ds-border-default)} .lftbar i.d{background:var(--ds-fg-muted)} .lftbar i.c{background:var(--ds-status-needs-solid)}
+.lftdrive{display:flex;flex-wrap:wrap;align-items:center;gap:var(--ds-space-4)}
+.pill.lft-needs{background:var(--ds-status-needs-solid);color:var(--ds-status-needs-on-solid)} .pill.lft-off{background:var(--red-tint);color:var(--red-ink)} .pill.lft-move{background:var(--yellow-tint);color:var(--yellow-ink)}
+.lftrest{display:flex;flex-wrap:wrap;align-items:center;gap:var(--ds-space-4);padding:var(--ds-space-8)!important;font:var(--ds-type-body);color:var(--ds-fg-muted)}
+.lftsec{margin-top:var(--ds-space-24)} .lftsec h2{display:flex;align-items:center;gap:var(--ds-space-8);font:var(--ds-type-label);color:var(--ds-fg-muted)}
+.lftship{display:flex;flex-wrap:wrap;gap:var(--ds-space-8) var(--ds-space-24);margin-top:var(--ds-space-8)!important} .lftship li{display:flex;align-items:center;gap:var(--ds-space-8);min-width:0;font:var(--ds-type-body)} .lftship .ic{flex-shrink:0;color:var(--ds-fg-muted)} .lftship li span:nth-of-type(1){overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.lftcalls li{display:flex;align-items:center;justify-content:space-between;gap:var(--ds-space-16);padding:var(--ds-space-8) 0;border-bottom:1px solid var(--ds-border-subtle)} .lftcalls li:last-child{border-bottom:0} .lftcalls div{min-width:0} .lftcalls b{display:block;font:var(--ds-type-body);overflow-wrap:anywhere} .lftcalls span{font:var(--ds-type-label)} .lftcalls .btn{flex-shrink:0}
+.lftnone{display:flex;flex-direction:column;align-items:center;gap:var(--ds-space-8);padding:var(--ds-space-48) 0;text-align:center} .lftnone .ic{color:var(--ds-fg-faint)} .lftnone h2{font:var(--ds-type-title-sm)} .lftnone p{font:var(--ds-type-body-copy);color:var(--ds-fg-muted)}
+@container (max-width:860px){.lftt:not(.parts) .lftc-done{display:none}}
+@container (max-width:640px){.lftt .lftc-at{display:none} .lftconf{align-items:flex-start} .lfthead .lftconf p{text-align:left}}
+@container (max-width:520px){.lftt:not(.parts) .lftc-by{display:none}}
 .fsnone{margin:0;padding:var(--sp-3) 0;font:var(--ds-type-body);color:var(--ds-fg-muted)}
 .fsempty{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:var(--sp-2);text-align:center;padding:var(--sp-5)}
 .fsempty .ehx{color:var(--ds-fg-faint)}
@@ -1978,10 +1978,10 @@ function footFit(f, steps = ["tight", "tighter", "tightest"], force = false){
 const WIN_ID = new URLSearchParams(location.search).get("win") || "main";
 const WIN_SCOPED_KEYS = new Set(["view", "listBy", "agentsFolded", "fsLog", "fsLogH", "fsFold", "gl.diff.compare"]);
 function winKey(k){ return WIN_ID !== "main" && WIN_SCOPED_KEYS.has(k) ? `w:${WIN_ID}:${k}` : k }
-const SEGS = ["overview", "list", "fullsend"], VIEWS = ["mezzanine", ...SEGS];  // SEGS: Center's own views, its bar's segments. Mezzanine is the floor above, picked in the floor bar
+const SEGS = ["overview", "list", "fullsend"], VIEWS = ["loft", ...SEGS];  // SEGS: Center's own views, its bar's segments. Loft is the floor above, picked in the floor bar
 const ui = {view: VIEWS.includes(localGet("view")) ? localGet("view") : "overview",  // a view no longer offered (the old CI or tasks view) opens on Overview
   fsing: {}, fsTwinOf: {}, fsSel: null, fsFilter: "all", fsWin: null, fsCardWin: null, fsRanges: {}, fsDrag: null, fsLogOpen: localGet("fsLog") !== "0", fsPb: null, fsFleetTop: null, fsFold: fsFoldGet(), fsH: (n => Number.isFinite(n) && n > 0 ? n : 0)(Number(localGet("fsLogH"))), fsConfPending: null, fsConfSeq: 0, fsConfGen: 0, fsConfPop: false, fsConfDrag: null,  // full send: handed to Chief, not yet in a snapshot (as parking); the Full send view's selected row, log filter and confidence dial
-  goal: null, mezzanineAll: false, seg: SEGS.includes(localGet("seg")) ? localGet("seg") : "overview", floorSaid: null,  // Mezzanine: the goal opened (a workspace of it), all of Chief's calls shown; the Center view to come back down to; the floor last told to the app
+  goal: null, loftAll: false, seg: SEGS.includes(localGet("seg")) ? localGet("seg") : "overview", floorSaid: null,  // Loft: the goal opened (a workspace of it), all of Chief's calls shown; the Center view to come back down to; the floor last told to the app
   goaling: null,  // a goal edit on its way (g)
   listBy: localGet("listBy") || "state", listOnly: null, paths: null, showDone: false, showParked: false, parking: {}, parkSet: {}, acting: {}, agentsFolded: localGet("agentsFolded") === "1", q: "", snap: null, page: null, at: 0, ask: {}, answering: null, fullAsk: {}, picked: new Set(), out: null, stage: null, copiedSid: null, copiedSidTimer: 0};
 const CONN = {tries: 0, last: 0, failed: false, t: 0};  // no snapshot yet: after 15s say so, and offer Retry
@@ -2568,7 +2568,7 @@ function searchKey(e){  // Esc clears the search, then leaves the field; Enter o
     e.preventDefault(); e.stopPropagation();  // the field's own: never also backs out of a stack or a page
     if (e.target.value) setSearch(""); else e.target.blur();
   } else if (e.key === "Enter" && !e.isComposing && e.keyCode !== 229 && searching() && SEARCH.top) {  // 229: WebKit's Enter that ends an IME composition
-    e.preventDefault(); ui.view === "fullsend" ? fsSelect(SEARCH.top) : ui.view === "mezzanine" ? openGoal(SEARCH.top) : openPage(SEARCH.top);
+    e.preventDefault(); ui.view === "fullsend" ? fsSelect(SEARCH.top) : ui.view === "loft" ? openGoal(SEARCH.top) : openPage(SEARCH.top);
   }
 }
 const SQ3 = Math.sqrt(3);
@@ -3028,7 +3028,7 @@ function topBar(fsAll){
     bar._mode = "page"; bar._board = null;
     bar.replaceChildren();
     const p = pagePuck(), mr = p && p.mr || {};
-    bar.append(h("button", {class:"btn back", onclick: closePage}, icon("chevron-left"), ui.view !== "mezzanine" ? "Workspaces" : ui.goal ? "Goal" : "Goals"),
+    bar.append(h("button", {class:"btn back", onclick: closePage}, icon("chevron-left"), ui.view !== "loft" ? "Workspaces" : ui.goal ? "Goal" : "Goals"),
       h("span", {class:"muted", "aria-hidden":"true"}, "›"), h("span", {class:"mono bcrumb", title: ui.page.name}, ui.page.name),
       h("span", {style:"flex-grow:1"}));
     const busy = agentBusy(p) || (p && ui.acting[p.name] ? "Greenlight is on it" : null);
@@ -3063,7 +3063,7 @@ function topBar(fsAll){
       oninput: e => { ui.q = e.target.value; renderMain(); renderPark(true) }, onkeydown: searchKey});
     const qWrap = h("span", {class:"qwrap"}, icon("search"), qInp);
     const tailEl = h("span", {class:"bartail", style:"display:contents"});
-    bar.append(titleEl, deskEl, segEl, h("button", {type:"button", class:"btn mznew", id:"mz-new", onclick: newGoal}, icon("plus", 14), "New goal…"), qWrap, tailEl);
+    bar.append(titleEl, deskEl, segEl, h("button", {type:"button", class:"btn lftnew", id:"lft-new", onclick: newGoal}, icon("plus", 14), "New goal…"), qWrap, tailEl);
     bar._mode = "board";
     bar._board = {titleEl, deskEl, segEl, segBtns, qWrap, qInp, tailEl, tailSig: "", attSig: "", fsSig: "", deskSig: ""};
   }
@@ -3084,7 +3084,7 @@ function topBar(fsAll){
       if (oldI) oldI.replaceWith(ni); else B.titleEl.append(ni);
     }
   }
-  bar.classList.toggle("mezzanine", ui.view === "mezzanine");
+  bar.classList.toggle("loft", ui.view === "loft");
   B.segEl.className = "seg" + (live ? "" : " wait");
   for (const v of SEGS) {
     const b = B.segBtns.get(v);
@@ -3631,7 +3631,7 @@ function footer(){
     }
   }
   const np = parkedRows().length;  // the rail's count
-  if ((np || ui.showParked && ui.snap?.pucks.some(p => isParked(p) && inView(p) && !fsOn(p))) && !ui.page && ui.view !== "mezzanine") kids.push(h("button", {class: "rescan", "aria-pressed": String(ui.showParked), title: "Workspaces whose goal says (parked)",
+  if ((np || ui.showParked && ui.snap?.pucks.some(p => isParked(p) && inView(p) && !fsOn(p))) && !ui.page && ui.view !== "loft") kids.push(h("button", {class: "rescan", "aria-pressed": String(ui.showParked), title: "Workspaces whose goal says (parked)",
     onclick: () => { ui.showParked = !ui.showParked; render() }}, `${ui.showParked ? "Hide" : "Show"} parked (${np})`));
   if (!ui.page) kids.push(h("button", {class: "rescan", id: "stats-btn", "aria-haspopup": "dialog", "aria-expanded": String(!!ui.stats),
     title: "Spend, the harness scorecard and where workspaces wait", onclick: () => statsOpen(!ui.stats)}, "Stats"));
@@ -4133,7 +4133,7 @@ function fsConfState(val = fsMinConf()){
   return {val, idx, zone, pct, yolo, custom, fillPct: (idx / (FS_ZONES.length - 1)) * 100, summary: zone.summary(pct)};
 }
 function fsConfSync(val){  // live drag preview and save settlement in place without rebuilding the range input
-  if (ui.view === "mezzanine") return void (ui.page || renderMain());  // its own control: redrawn whole
+  if (ui.view === "loft") return void (ui.page || renderMain());  // its own control: redrawn whole
   const el = document.getElementById("fs-dial");
   if (!el) return;
   const st = fsConfState(val);
@@ -5378,7 +5378,7 @@ function pathInDirs(np, dirs){
 }
 /* ---------- the workspace page: fixed parts, plus the designer's Insights slot (≤3 tiles + 1 wide panel) ---------- */
 const QUIET = /\bunchanged\b|no action|SKIPPED again/i;  // automation runs that found nothing to do
-/* ---------- Mezzanine: your goals, the floor above Center ----------
+/* ---------- Loft: your goals, the floor above Center ----------
    A row is a goal, not a workspace: your own live work, grouped by campaign, MR or stacked MR. Reviews, parked work and goals of yours
    that nobody is on stay in Center, as one count line. Anything that needs a lifecycle step's name to be understood belongs in Center. */
 const goalTitle = p => {  // what it's for, without the forge's shorthand: "Draft: feat(x): add y (#7)" → "Add y"
@@ -5428,7 +5428,7 @@ function goalPart(p, asks, usual, now){  // one workspace of a goal: {kind, say}
   return {kind: isFS(p) || busy ? "track" : "quiet", say: isFS(p) || busy || WAITS.has(p.step) ? GOAL_SAY[p.step] || (busy ? "An agent is on it" : "Chief has the next step") : "Nobody is on it"};
 }
 const movedAt = p => num(newest(arr(p.activity))[0]?.ts) || Date.parse(p.mr?.updated_at || "") / 1000 || 0;
-function mezzanineGoals(){  // {goals, reviews}: every goal of yours in this window's projects, most urgent first
+function loftGoals(){  // {goals, reviews}: every goal of yours in this window's projects, most urgent first
   const view = wsKeys(inView), best = new Map(), now = Date.now() / 1000;
   for (const p of arr(ui.snap?.pucks)) { const k = fsTwin(p), q = best.get(k); if (view.has(k) && (!q || fsStand(p) > fsStand(q))) best.set(k, p) }
   const all = [...best.values()].filter(p => !isParked(p) || isFS(p)), usual = fsUsual(all.filter(isFS), now), asks = dqRanked(dqLive()).filter(it => it.tier !== "info"), rank = [...Object.keys(GOAL_KINDS), "done"];
@@ -5451,50 +5451,50 @@ function mezzanineGoals(){  // {goals, reviews}: every goal of yours in this win
     reviews: all.filter(p => p.mr?.role === "review" && !gone(p)).length,
     ps: all.filter(mine)};
 }
-const mezzanineKeys = id => document.getElementById(id.replace(/^th-/, "tg-")) || document.querySelector('#main :is(.mzcard [id$="-more"], .mzcard [id$="-open"], #mz-back, .mzname)');  // the control in use is gone: the nearest that can't answer or hand over anything
+const loftKeys = id => document.getElementById(id.replace(/^th-/, "tg-")) || document.querySelector('#main :is(.lftcard [id$="-more"], .lftcard [id$="-open"], #lft-back, .lftname)');  // the control in use is gone: the nearest that can't answer or hand over anything
 function openGoal(id){
   const main = document.getElementById("main"), was = ui.goal;
   if (id && !was) ui.goalTop = searching() ? 0 : main.scrollTop;
   ui.goal = id;
   if (id && searching()) setSearch(""); else renderMain();
   main.scrollTop = id ? 0 : num(ui.goalTop);
-  const e = document.getElementById(id ? "mz-back" : "tg-" + cssId(was || "")) || mezzanineKeys("");
+  const e = document.getElementById(id ? "lft-back" : "tg-" + cssId(was || "")) || loftKeys("");
   e?.focus({preventScroll: true}); if (!id) e?.scrollIntoView({block: "nearest"});
   scheduleDashSave();
 }
 const newGoal = () => post({cmd: "newGoal"});
 function goalAsk(p, shown, text){ post({cmd: "askChief", name: p?.name || "", shown: short(shown, 280), text: short(text, 3900)}) }
-function mezzanineDecision(it, goal, primary, alone){  // one decision, answered here when a click is enough; the queue has the rest (a confirm, a reply, its detail)
+function loftDecision(it, goal, primary, alone){  // one decision, answered here when a click is enough; the queue has the rest (a confirm, a reply, its detail)
   const id = "td-" + cssId(it.key), open = () => window.mc.queue(true, it.key), can = it.actions.some(a => a.danger || a.disabled || a.keep) ? [] : it.actions;  // half a choice is worse than none: the queue shows it whole
   const s = can.findIndex(a => a.suggested), safe = s > 2 ? [...can.slice(0, 2), can[s]] : can.slice(0, 3), sug = Math.min(s, 2), left = can.length - safe.length;
   const run = a => { dqAnswered(it, a.label); if (a.run() === false) dqUnanswer(it.key); else dqResolve(it) };
   const p = goal?.every.find(p => askOn(it, p)) || goal?.live[0], plain = t => String(t || "").replace(/\*\*|`/g, "").replace(/^[.…\s]+|\s*Next: none\.?\s*$/g, ""), land = it.tier === "land";
   const why = it.tier === "agent" || /^your move$/i.test(it.text || "") ? it.note : it.text || it.note;
-  return h("section", {class: "mzcard", "aria-label": it.title},
-    h("div", {class: "mzhold" + (land ? " land" : "")}, icon(land ? "your-move" : "needs", 14), h("span", {}, alone ? land ? "Ready for you" : p ? goalTitle({...p, campaign: null}) : it.meta : goal ? `Holds up ${goal.title}` : it.meta)),
+  return h("section", {class: "lftcard", "aria-label": it.title},
+    h("div", {class: "lfthold" + (land ? " land" : "")}, icon(land ? "your-move" : "needs", 14), h("span", {}, alone ? land ? "Ready for you" : p ? goalTitle({...p, campaign: null}) : it.meta : goal ? `Holds up ${goal.title}` : it.meta)),
     h("h3", {}, (land || it.tier === "drift") && p ? goalTitle({...p, campaign: null}) : short(plain(it.tier === "agent" ? it.text : it.title), 160)), why ? h("p", {}, short(plain(why), 220)) : null,
-    it.deadline ? h("p", {class: "mzdue"}, dqDeadlineNote(it.deadline, Date.now() / 1000)) : null,
-    h("div", {class: "mzacts"}, it.sending ? h("span", {class: "muted"}, "Sending…")
+    it.deadline ? h("p", {class: "lftdue"}, dqDeadlineNote(it.deadline, Date.now() / 1000)) : null,
+    h("div", {class: "lftacts"}, it.sending ? h("span", {class: "muted"}, "Sending…")
       : [...(safe.length ? safe.map((a, i) => h("button", {type: "button", id: `${id}-${i}`, class: "btn sm" + (primary && i === sug ? " primary" : ""), title: a.detail || null, onclick: () => run(a)}, a.label))
         : [h("button", {type: "button", id: id + "-open", class: "btn sm" + (primary ? " primary" : ""), onclick: open}, land ? "Review…" : "Answer…")]),
       safe.length ? h("button", {type: "button", id: id + "-more", class: "btn quiet sm", onclick: open}, left ? `${left} more choice${left > 1 ? "s" : ""}…` : "Details…") : null,
       h("button", {type: "button", id: id + "-ask", class: "btn quiet sm", onclick: () => goalAsk(p, `Help me decide: ${it.title}`,
         `I have to decide this${it.ws ? ` for workspace ${it.ws}` : ""}: "${it.title}". ${it.text || ""}\nOptions: ${it.actions.map(a => a.label).join("; ") || "a reply in words"}.\nExplain what each choice means and what you recommend. Don't act on it.`)}, "Ask Chief…")]));
 }
-const goalPill = k => h("span", {class: "pill mz-" + k}, icon(GOAL_KINDS[k][0], 12, "pg"), GOAL_KINDS[k][1]);
-const goalBar = g => !g.cur.of ? null : h("div", {class: "mzdone", title: `${g.cur.n} of ${g.cur.of} ${g.cur.unit} done`}, h("span", {class: "mzbar", "aria-hidden": "true"}, Array.from({length: g.cur.of}, (_, i) => h("i", {class: i < g.cur.n ? "d" : i === g.cur.n && g.kind === "needs" ? "c" : null}))),
+const goalPill = k => h("span", {class: "pill lft-" + k}, icon(GOAL_KINDS[k][0], 12, "pg"), GOAL_KINDS[k][1]);
+const goalBar = g => !g.cur.of ? null : h("div", {class: "lftdone", title: `${g.cur.n} of ${g.cur.of} ${g.cur.unit} done`}, h("span", {class: "lftbar", "aria-hidden": "true"}, Array.from({length: g.cur.of}, (_, i) => h("i", {class: i < g.cur.n ? "d" : i === g.cur.n && g.kind === "needs" ? "c" : null}))),
   h("span", {}, `${g.cur.n} of ${g.cur.of} ${g.cur.unit}`));
 const handLabel = g => g.chief.length ? "Hand over the rest" : "Hand to Chief";
-const goalDrive = (g, id) => g.chief.length === g.live.length ? h("span", {}, "Chief") : h("span", {class: "mzdrive"}, g.chief.length ? h("span", {}, `Chief, ${g.chief.length} of ${g.live.length}`) : null,
+const goalDrive = (g, id) => g.chief.length === g.live.length ? h("span", {}, "Chief") : h("span", {class: "lftdrive"}, g.chief.length ? h("span", {}, `Chief, ${g.chief.length} of ${g.live.length}`) : null,
   h("button", {type: "button", id, class: "btn sm", "aria-label": `${handLabel(g)}: ${g.title}`, onclick: e => { e.stopPropagation(); const ps = g.live.filter(p => !isFS(p)); fullSend(ps.map(p => p.name), true, ps) }}, handLabel(g)));
-function mezzanineConf(){
+function loftConf(){
   const st = fsConfState();
-  return h("div", {class: "mzconf"}, h("div", {}, h("span", {id: "mz-confl"}, "Confidence"), h("div", {class: "seg", role: "group", "aria-labelledby": "mz-confl"}, FS_ZONES.map((z, i) =>
-    h("button", {type: "button", id: "mz-z-" + z.key, "aria-pressed": String(i === st.idx), title: z.detail, onclick: () => setFsConf(z.threshold)}, z.name)))), h("p", {}, st.summary));
+  return h("div", {class: "lftconf"}, h("div", {}, h("span", {id: "lft-confl"}, "Confidence"), h("div", {class: "seg", role: "group", "aria-labelledby": "lft-confl"}, FS_ZONES.map((z, i) =>
+    h("button", {type: "button", id: "lft-z-" + z.key, "aria-pressed": String(i === st.idx), title: z.detail, onclick: () => setFsConf(z.threshold)}, z.name)))), h("p", {}, st.summary));
 }
 const COUNT = ["No", "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine"];
 const dayOf = ts => { const d = new Date(ts * 1000); return d.toDateString() === new Date().toDateString() ? "Today" : d.toLocaleDateString([], {weekday: "short"}) };
-function mezzanineShipped(ps){  // this week's merges among the workspaces still here. ponytail: a cleaned-up workspace takes its merge along, so no total is claimed; the journal has them all
+function loftShipped(ps){  // this week's merges among the workspaces still here. ponytail: a cleaned-up workspace takes its merge along, so no total is claimed; the journal has them all
   const since = Date.now() / 1000 - 7 * 86400, seen = new Map();
   for (const p of ps) {
     const ts = arr(p.activity).reduce((m, e) => e?.kind === "merge" && e.ok !== false ? Math.max(m, num(e.ts)) : m, 0) || (p.mr?.state === "merged" ? movedAt(p) : 0), k = mrKey(p) || fsTwin(p);
@@ -5502,56 +5502,56 @@ function mezzanineShipped(ps){  // this week's merges among the workspaces still
   }
   return [...seen.values()].sort((a, b) => b.ts - a.ts).slice(0, 8);
 }
-function mezzanineCalls(goals){  // the choices Chief made without you in the last day, a goal that shipped since included
+function loftCalls(goals){  // the choices Chief made without you in the last day, a goal that shipped since included
   const since = Date.now() / 1000 - 86400;
   return goals.flatMap(g => g.every.flatMap(p => arr(p.activity).filter(e => e?.kind === "decided" && num(e.ts) >= since).map(e => ({g, p, e})))).sort((a, b) => num(b.e.ts) - num(a.e.ts));
 }
-function renderMezzanine(main){
-  const {all, goals, asks, more, reviews, ps} = mezzanineGoals(), open = ui.goal && goals.find(g => g.every.some(p => fsTwin(p) === ui.goal));
-  main.classList.add("mzmode");
+function renderLoft(main){
+  const {all, goals, asks, more, reviews, ps} = loftGoals(), open = ui.goal && goals.find(g => g.every.some(p => fsTwin(p) === ui.goal));
+  main.classList.add("lftmode");
   if (open && !searching()) return renderGoal(main, open);  // a search looks through the goals: clearing it goes back to this one
   if (!open) ui.goal = null;
   const hit = g => g.title.toLowerCase().includes(ui.q.trim().toLowerCase()) || g.ps.some(matches), rows = searching() ? goals.filter(hit) : goals.filter(g => g.kind !== "quiet"), quiet = searching() ? 0 : goals.length - rows.length;
   if (searching()) SEARCH.top = rows[0]?.id || null;
-  const n = asks.length, driven = goals.filter(g => g.chief.length).length, calls = mezzanineCalls(all), shipped = mezzanineShipped(ps), rest = [quiet && `${quiet} quiet goal${quiet > 1 ? "s" : ""} of yours`, reviews && !searching() && `${reviews} review${reviews > 1 ? "s" : ""}`].filter(Boolean);
+  const n = asks.length, driven = goals.filter(g => g.chief.length).length, calls = loftCalls(all), shipped = loftShipped(ps), rest = [quiet && `${quiet} quiet goal${quiet > 1 ? "s" : ""} of yours`, reviews && !searching() && `${reviews} review${reviews > 1 ? "s" : ""}`].filter(Boolean);
   const count = (k, one, many) => { const c = goals.filter(g => g.kind === k).length; return c ? `${COUNT[c] || c} ${c === 1 ? one : many}` : "" };
   const head = n ? `${COUNT[n] || n} answer${n === 1 ? "" : "s"} needed` : count("move", "goal ready for you", "goals ready for you") || count("off", "goal off track", "goals off track")
     || count("needs", "goal needs you", "goals need you") || (more ? "No goal needs you" : "Nothing needs you");  // never calmer than the rows under it, or the queue
   const goalOf = it => goals.find(g => g.items.includes(it));
-  const row = g => h("tr", {class: "mzrow", onclick: e => { if (!e.target.closest("button")) openGoal(g.id) }},
-    h("td", {}, h("button", {type: "button", id: "tg-" + cssId(g.id), class: "mzname", onclick: () => openGoal(g.id)}, g.title), h("div", {class: "mzsay"}, g.say)),
-    h("td", {}, goalPill(g.kind)), h("td", {class: "mzc-done"}, goalBar(g)), h("td", {class: "mzc-by"}, goalDrive(g, "th-" + cssId(g.id))), h("td", {class: "mzc-at"}, g.at ? ago(Math.max(0, Date.now() / 1000 - g.at) / 3600) : ""));
-  main.append(h("div", {class: "mz"},
-    h("header", {class: "mzhead"}, h("div", {}, h("h1", {}, head),
-      h("p", {}, goals.length ? `Chief is driving ${driven} of ${goals.length} goal${goals.length === 1 ? "" : "s"}` : "No goals under way")), mezzanineConf()),
-    n && !searching() ? h("div", {class: "mzcards"}, asks.slice(0, 2).map((it, i) => mezzanineDecision(it, goalOf(it), !i))) : null,
-    n > 2 && !searching() ? h("button", {type: "button", id: "mz-queue", class: "btn quiet sm mzall", onclick: () => window.mc.queue(true)}, `${n - 2} more waiting…`) : null,
-    rows.length ? h("table", {class: "mzt"}, h("thead", {}, h("tr", {}, h("th", {scope: "col"}, "Goal"), h("th", {scope: "col"}, "Status"), h("th", {scope: "col", class: "mzc-done"}, "Done"), h("th", {scope: "col", class: "mzc-by"}, "Driven by"), h("th", {scope: "col", class: "mzc-at"}, "Moved"))),
+  const row = g => h("tr", {class: "lftrow", onclick: e => { if (!e.target.closest("button")) openGoal(g.id) }},
+    h("td", {}, h("button", {type: "button", id: "tg-" + cssId(g.id), class: "lftname", onclick: () => openGoal(g.id)}, g.title), h("div", {class: "lftsay"}, g.say)),
+    h("td", {}, goalPill(g.kind)), h("td", {class: "lftc-done"}, goalBar(g)), h("td", {class: "lftc-by"}, goalDrive(g, "th-" + cssId(g.id))), h("td", {class: "lftc-at"}, g.at ? ago(Math.max(0, Date.now() / 1000 - g.at) / 3600) : ""));
+  main.append(h("div", {class: "lft"},
+    h("header", {class: "lfthead"}, h("div", {}, h("h1", {}, head),
+      h("p", {}, goals.length ? `Chief is driving ${driven} of ${goals.length} goal${goals.length === 1 ? "" : "s"}` : "No goals under way")), loftConf()),
+    n && !searching() ? h("div", {class: "lftcards"}, asks.slice(0, 2).map((it, i) => loftDecision(it, goalOf(it), !i))) : null,
+    n > 2 && !searching() ? h("button", {type: "button", id: "lft-queue", class: "btn quiet sm lftall", onclick: () => window.mc.queue(true)}, `${n - 2} more waiting…`) : null,
+    rows.length ? h("table", {class: "lftt"}, h("thead", {}, h("tr", {}, h("th", {scope: "col"}, "Goal"), h("th", {scope: "col"}, "Status"), h("th", {scope: "col", class: "lftc-done"}, "Done"), h("th", {scope: "col", class: "lftc-by"}, "Driven by"), h("th", {scope: "col", class: "lftc-at"}, "Moved"))),
       h("tbody", {}, rows.map(row)))
-      : h("div", {class: "mznone"}, icon(searching() ? "search" : "bolt", 20), h("h2", {}, searching() ? "No goals match" : goals.length ? "Nothing is moving" : "No goals yet"), h("p", {}, searching() ? "Center's search looks through every workspace." : goals.length ? "Hand one of your quiet goals to Chief from Center." : "Tell Chief what you want done. It becomes a goal here."),
-        searching() ? h("button", {type: "button", id: "mz-center", class: "btn", onclick: () => toView("overview")}, "Search in Center") : goals.length ? null : h("button", {type: "button", id: "mz-first", class: "btn", onclick: newGoal}, "New goal…")),
-    rest.length ? h("p", {class: "mzrest"}, `Also in Center: ${rest.join(" and ")}`, h("button", {type: "button", id: "mz-center", class: "btn quiet sm", onclick: () => toView("overview")}, "Show in Center")) : null,
-    shipped.length && !searching() ? h("section", {class: "mzsec"}, h("h2", {}, "Shipped lately"), h("ul", {class: "mzship"}, shipped.map(({p, ts}) => h("li", {}, icon("done", 14), h("span", {}, goalTitle({...p, campaign: null})), h("span", {class: "muted"}, dayOf(ts)))))) : null,
-    calls.length && !searching() ? h("section", {class: "mzsec"}, h("h2", {}, "Decided for you in the last day", h("span", {class: "muted"}, String(calls.length)),
-        calls.length > 3 ? h("button", {type: "button", id: "mz-calls", class: "btn quiet sm", "aria-expanded": String(ui.mezzanineAll), onclick: () => { ui.mezzanineAll = !ui.mezzanineAll; renderMain() }}, ui.mezzanineAll ? "Show fewer" : "Show all") : null),
-      h("ul", {class: "mzcalls"}, (ui.mezzanineAll ? calls : calls.slice(0, 3)).map(({g, p, e}, i) => h("li", {title: e.detail || null}, h("div", {}, h("b", {}, cap(short(String(e.summary || "").replace(/^Chief\s+/, ""), 160))), h("span", {class: "muted"}, g.title)),
-        h("button", {type: "button", id: "mz-ch-" + i, class: "btn quiet sm", "aria-label": `Change… ${short(String(e.summary || ""), 80)}`, onclick: () => goalAsk(p, `Change this decision: ${e.summary}`,
+      : h("div", {class: "lftnone"}, icon(searching() ? "search" : "bolt", 20), h("h2", {}, searching() ? "No goals match" : goals.length ? "Nothing is moving" : "No goals yet"), h("p", {}, searching() ? "Center's search looks through every workspace." : goals.length ? "Hand one of your quiet goals to Chief from Center." : "Tell Chief what you want done. It becomes a goal here."),
+        searching() ? h("button", {type: "button", id: "lft-center", class: "btn", onclick: () => toView("overview")}, "Search in Center") : goals.length ? null : h("button", {type: "button", id: "lft-first", class: "btn", onclick: newGoal}, "New goal…")),
+    rest.length ? h("p", {class: "lftrest"}, `Also in Center: ${rest.join(" and ")}`, h("button", {type: "button", id: "lft-center", class: "btn quiet sm", onclick: () => toView("overview")}, "Show in Center")) : null,
+    shipped.length && !searching() ? h("section", {class: "lftsec"}, h("h2", {}, "Shipped lately"), h("ul", {class: "lftship"}, shipped.map(({p, ts}) => h("li", {}, icon("done", 14), h("span", {}, goalTitle({...p, campaign: null})), h("span", {class: "muted"}, dayOf(ts)))))) : null,
+    calls.length && !searching() ? h("section", {class: "lftsec"}, h("h2", {}, "Decided for you in the last day", h("span", {class: "muted"}, String(calls.length)),
+        calls.length > 3 ? h("button", {type: "button", id: "lft-calls", class: "btn quiet sm", "aria-expanded": String(ui.loftAll), onclick: () => { ui.loftAll = !ui.loftAll; renderMain() }}, ui.loftAll ? "Show fewer" : "Show all") : null),
+      h("ul", {class: "lftcalls"}, (ui.loftAll ? calls : calls.slice(0, 3)).map(({g, p, e}, i) => h("li", {title: e.detail || null}, h("div", {}, h("b", {}, cap(short(String(e.summary || "").replace(/^Chief\s+/, ""), 160))), h("span", {class: "muted"}, g.title)),
+        h("button", {type: "button", id: "lft-ch-" + i, class: "btn quiet sm", "aria-label": `Change… ${short(String(e.summary || ""), 80)}`, onclick: () => goalAsk(p, `Change this decision: ${e.summary}`,
           `For workspace ${p.name} you decided on your own: "${e.summary}". ${e.detail || ""}\nI may want this changed. Tell me what the other choices were and what changing it would undo, then ask me which one I want. Don't change anything yet.`)}, "Change…"))))) : null));
 }
 function renderGoal(main, g){
   const more = g.cur.unit === "parts" ? g.cur.of - g.ps.length : 0, asks = g.items, on = g.chief.length;
-  main.append(h("div", {class: "mz"},
-    h("nav", {class: "mzcrumb", "aria-label": "Breadcrumb"}, h("button", {type: "button", id: "mz-back", class: "btn quiet sm", onclick: () => openGoal(null)}, icon("chevron-left", 14), "Goals")),
-    h("header", {class: "mzhead"}, h("div", {}, h("h1", {}, g.title), h("p", {}, g.ps.length > 1 || more ? `Done when ${g.cur.of === 2 ? "both" : `all ${g.cur.of}`} parts are merged` : g.ps[0].mr?.iid ? `Done when ${mrRef(g.ps[0].mr)} is merged` : "Done when its change is merged")),
-      h("div", {class: "mzacts"}, on ? h("button", {type: "button", id: "mz-pause", class: "btn quiet sm", title: "Chief stops driving it. The work stays where it is, in Center", onclick: () => fullSend(g.chief.map(p => p.name), false, g.chief)}, "Take back from Chief") : null,
-        on < g.live.length ? goalDrive({...g, chief: on ? g.chief : []}, "mz-hand") : null,
-        h("button", {type: "button", id: "mz-show", class: "btn sm", onclick: () => { toView(on ? "fullsend" : "overview"); if (on) fsSelect(g.chief[0].name) }}, "Show in Center"))),
-    asks.length ? h("div", {class: "mzcards"}, asks.map((it, i) => mezzanineDecision(it, g, !i, true))) : null,
-    h("section", {class: "mzsec"}, h("h2", {}, "Parts", goalBar(g)),
-      h("table", {class: "mzt parts"}, h("thead", {}, h("tr", {}, h("th", {scope: "col"}, "Part"), h("th", {scope: "col"}, "Where it is"), h("th", {scope: "col"}, "Status"))),
-        h("tbody", {}, g.ps.map(p => h("tr", {class: "mzrow", onclick: e => { if (!e.target.closest("button")) openPuck(p) }}, h("td", {}, h("button", {type: "button", id: "tp-" + cssId(p.name), class: "mzname", onclick: () => openPuck(p)}, goalTitle({...p, campaign: null}))),
-          h("td", {class: "mzsay"}, g.part.get(p).say), h("td", {}, g.part.get(p).kind === "done" ? h("span", {class: "pill green"}, icon("done", 12, "pg"), "Done") : goalPill(g.part.get(p).kind)))))),
-      more > 0 ? h("p", {class: "mzrest"}, `${more} more part${more > 1 ? "s aren't" : " isn't"} listed: no workspace is open for ${more > 1 ? "them" : "it"}`) : null)));
+  main.append(h("div", {class: "lft"},
+    h("nav", {class: "lftcrumb", "aria-label": "Breadcrumb"}, h("button", {type: "button", id: "lft-back", class: "btn quiet sm", onclick: () => openGoal(null)}, icon("chevron-left", 14), "Goals")),
+    h("header", {class: "lfthead"}, h("div", {}, h("h1", {}, g.title), h("p", {}, g.ps.length > 1 || more ? `Done when ${g.cur.of === 2 ? "both" : `all ${g.cur.of}`} parts are merged` : g.ps[0].mr?.iid ? `Done when ${mrRef(g.ps[0].mr)} is merged` : "Done when its change is merged")),
+      h("div", {class: "lftacts"}, on ? h("button", {type: "button", id: "lft-pause", class: "btn quiet sm", title: "Chief stops driving it. The work stays where it is, in Center", onclick: () => fullSend(g.chief.map(p => p.name), false, g.chief)}, "Take back from Chief") : null,
+        on < g.live.length ? goalDrive({...g, chief: on ? g.chief : []}, "lft-hand") : null,
+        h("button", {type: "button", id: "lft-show", class: "btn sm", onclick: () => { toView(on ? "fullsend" : "overview"); if (on) fsSelect(g.chief[0].name) }}, "Show in Center"))),
+    asks.length ? h("div", {class: "lftcards"}, asks.map((it, i) => loftDecision(it, g, !i, true))) : null,
+    h("section", {class: "lftsec"}, h("h2", {}, "Parts", goalBar(g)),
+      h("table", {class: "lftt parts"}, h("thead", {}, h("tr", {}, h("th", {scope: "col"}, "Part"), h("th", {scope: "col"}, "Where it is"), h("th", {scope: "col"}, "Status"))),
+        h("tbody", {}, g.ps.map(p => h("tr", {class: "lftrow", onclick: e => { if (!e.target.closest("button")) openPuck(p) }}, h("td", {}, h("button", {type: "button", id: "tp-" + cssId(p.name), class: "lftname", onclick: () => openPuck(p)}, goalTitle({...p, campaign: null}))),
+          h("td", {class: "lftsay"}, g.part.get(p).say), h("td", {}, g.part.get(p).kind === "done" ? h("span", {class: "pill green"}, icon("done", 12, "pg"), "Done") : goalPill(g.part.get(p).kind)))))),
+      more > 0 ? h("p", {class: "lftrest"}, `${more} more part${more > 1 ? "s aren't" : " isn't"} listed: no workspace is open for ${more > 1 ? "them" : "it"}`) : null)));
 }
 function mrTitle(p){ return String((p.mr && p.mr.title) || p.goal || p.name).replace(/^Draft:\s*/i, "") }
 function hm(ts){ const d = String(ts || ""), t = new Date(d.slice(0, 16).replace(" ", "T"));  // "YYYY-MM-DD HH:MM", local
@@ -7468,7 +7468,7 @@ const ringNow = () => navName(document.activeElement) || (document.activeElement
 function renderMain(hasFullSend = fsPucks().length > 0){
   const main = document.getElementById("main");
   const keep = main.scrollTop, acardsEl = main.querySelector(".acards"), keepAgents = acardsEl ? acardsEl.scrollTop : 0, inner = [...main.querySelectorAll(".w-log")].map(e => e.scrollTop);  // a refresh rebuilds them at the top; keepAgents is the detached window's own scroll (the docked strip never scrolls)
-  const wasMezzanine = main.classList.contains("mzmode"), fe = document.activeElement, fid = document.hasFocus() && fe && main.contains(fe) && fe.id, fsel = fid && [fe.selectionStart, fe.selectionEnd];
+  const wasLoft = main.classList.contains("lftmode"), fe = document.activeElement, fid = document.hasFocus() && fe && main.contains(fe) && fe.id, fsel = fid && [fe.selectionStart, fe.selectionEnd];
   const fsName = fid && fe.closest(".fsrow")?.dataset.fs;  // a Full send row (or its button) whose group a refresh folds away: the keys go to that group's header
   const fname = !fid && fe && fe.matches && fe.matches(`#main :is(${NAV})`) && fe.dataset.name;  // j/k's ring: the same workspace after a refresh, focused or not (followUp rings it before Center is up)
   const fsv = main.querySelector(".fsv"), fsKeep = fsv && {tw: fsv.querySelector(".fstw")?.scrollTop || 0}, fsPb = fsv?.querySelector(".fspb:not([hidden])");  // Full send: its table and log, as .w-log
@@ -7493,7 +7493,7 @@ function renderMain(hasFullSend = fsPucks().length > 0){
     ui.fsConfDrag = null;  // never leave an uncommitted range drag stuck across a DOM rebuild
     main.replaceChildren();
   }
-  main.classList.remove("ov", "fsmode", "mzmode"); main.style.overflowY = ""; ui.dk = {}; SEARCH.top = null;  // each view names its first match
+  main.classList.remove("ov", "fsmode", "lftmode"); main.style.overflowY = ""; ui.dk = {}; SEARCH.top = null;  // each view names its first match
   document.body.classList.toggle("nohex", !shows("hex"));
   if (!ui.snap) { main.classList.add("ov"); const bad = CONN.failed, retrying = !bad && CONN.tries > 0;
     const retry = () => { CONN.tries++; CONN.refocus = true; post({cmd: "ready"}); armConn(); renderMain(); footer(); document.querySelector("#main .empty").focus() };  // the page's own hello again: the app answers with the latest update
@@ -7508,7 +7508,7 @@ function renderMain(hasFullSend = fsPucks().length > 0){
   if (ui.page) renderPage(main);
   else if (!shows("hex")) { if (shows("agents")) main.append(agentsStrip()) }  // a view's own window; the hive stays in the main one
   else if (ui.view === "fullsend") renderFullSend(main);  // its own empty state; never the list's narrow fallback
-  else if (ui.view === "mezzanine") renderMezzanine(main);
+  else if (ui.view === "loft") renderLoft(main);
   else if (!board.length) renderNone(main);  // one empty state for every view
   else if (liveList || ui.view === "list" || main.clientWidth < 560) renderList(main, liveList, board);
   else renderOverview(main, prevCells);
@@ -7534,7 +7534,7 @@ function renderMain(hasFullSend = fsPucks().length > 0){
     let fi = document.getElementById(fid);
     if (!fi && fid === "wp-next") fi = document.getElementById("ci-link") || document.getElementById("wp-goal");
     if (!fi && fsName) fi = fsKeysFor(fsName);
-    if (!fi && wasMezzanine && ui.view === "mezzanine" && !ui.page) fi = mezzanineKeys(fid);
+    if (!fi && wasLoft && ui.view === "loft" && !ui.page) fi = loftKeys(fid);
     if (fi?.disabled && fi.classList.contains("aconn")) fi = fi.parentElement.querySelector(".asid");
     if (fi) { fi.focus({preventScroll: true}); try { fi.setSelectionRange(...fsel) } catch {} }
   });
@@ -7763,7 +7763,7 @@ function render(){
   kickSuggest(ui.answering); kickSuggest(ui.page && ui.page.name);
   const ae = document.activeElement, q = document.hasFocus() && ae && ["q", "areply", "preply", "aother"].includes(ae.id) && ae.id;
   const sel = q && [ae.selectionStart, ae.selectionEnd, ae.scrollTop];
-  const driving = ui.page ? [] : fsPucks(), at = ui.view === "mezzanine" ? "mezzanine" : "greenlight";
+  const driving = ui.page ? [] : fsPucks(), at = ui.view === "loft" ? "loft" : "greenlight";
   if (at === "greenlight" && ui.seg !== ui.view) localSet("seg", ui.seg = ui.view);
   if (ui.floorSaid !== at) post({cmd: "floor", at: ui.floorSaid = at});  // the floor bar lights what the page shows
   topBar(driving); renderDock(true); renderPark(true); renderMain(driving.length > 0); footer(); renderFsBox(driving);
@@ -7830,7 +7830,7 @@ function requestPage(fresh, quick = !fresh){  // quick: the facts without waitin
   post({cmd: "page", name: ui.page.name, fresh, quick, req, ...(host && {host})});
   render();
 }
-function closePage(){ const back = ui.page && ui.page.back, name = ui.page?.name; ui.page = null; render(); if (ui.view === "mezzanine") (document.getElementById("tp-" + cssId(name || "")) || mezzanineKeys(""))?.focus({preventScroll: true}); else ringBack(back) }  // Esc from a page opened off the ring: the ring comes back
+function closePage(){ const back = ui.page && ui.page.back, name = ui.page?.name; ui.page = null; render(); if (ui.view === "loft") (document.getElementById("tp-" + cssId(name || "")) || loftKeys(""))?.focus({preventScroll: true}); else ringBack(back) }  // Esc from a page opened off the ring: the ring comes back
 function drill(name){ ui.drill = name; ui.openStack = null; render() }
 
 /* ---------- hover card ---------- */
@@ -8401,7 +8401,7 @@ function dockSync(){
 function renderDock(fromRender){
   let d = document.getElementById("dock");
   if (!d) { d = h("aside", {id: "dock", "aria-label": "Context dock"}); document.body.append(h("div", {class: "dedge"}), d) }
-  const R = DOCK_R, dr = ui.drag, on = !!ui.snap && (ui.view !== "mezzanine" || !!ui.page || ui.dock.length > 0);  // always drawn, as on main: an empty dock still shows where to drop
+  const R = DOCK_R, dr = ui.drag, on = !!ui.snap && (ui.view !== "loft" || !!ui.page || ui.dock.length > 0);  // always drawn, as on main: an empty dock still shows where to drop
   const gut = dr ? document.body.classList.contains("hasdock") : on, flip = gut !== document.body.classList.contains("hasdock");  // mid-drag the map holds still: the rail floats over it
   document.body.classList.toggle("hasdock", gut);
   d.hidden = !on;
@@ -8439,7 +8439,7 @@ function park(ps, on){  // a park takes every host's copy off the floor; an unpa
 function renderPark(fromRender){
   let d = document.getElementById("park");
   if (!d) { d = h("aside", {id: "park", "aria-label": "Parked workspaces"}); document.body.append(h("div", {class: "pedge"}), d) }
-  const R = PARK_R, step = 2 * R + 24, dr = ui.drag, all = ui.showParked || ui.view === "mezzanine" ? [] : parkedRows();  // shown parked, they're on the floor
+  const R = PARK_R, step = 2 * R + 24, dr = ui.drag, all = ui.showParked || ui.view === "loft" ? [] : parkedRows();  // shown parked, they're on the floor
   const fit = Math.max(2, Math.floor((innerHeight - 180) / step)), more = all.length >= fit ? all.length - (fit - 2) : 0;  // the last two slots: "+N" and the drop socket
   const ps = more ? all.slice(0, fit - 2) : all, socks = dr ? 1 : 0;  // one socket mid-drag: where it lands
   const gut = dr ? document.body.classList.contains("haspark") : !!ps.length, flip = gut !== document.body.classList.contains("haspark");
@@ -9423,8 +9423,8 @@ window.mc = {
     dqToggle(!!force);
   },
   round(opts){ dqOpenRound(opts) },  // Desk round: ranked by cost of waiting, drafted answers, capped at 10
-  floor(f){  // the floor bar: up to Mezzanine, or down to the Center view you left
-    if ((f === "mezzanine") !== (ui.view === "mezzanine")) toView(f === "mezzanine" ? "mezzanine" : ui.seg);  // already there: a page open on it stays
+  floor(f){  // the floor bar: up to Loft, or down to the Center view you left
+    if ((f === "loft") !== (ui.view === "loft")) toView(f === "loft" ? "loft" : ui.seg);  // already there: a page open on it stays
   },
   mode(m){
     ui.only = m.only || null; ui.away = m.away || [];
@@ -9737,7 +9737,7 @@ document.addEventListener("keydown", e => {
   else if (e.key === "Escape" && ui.page) closePage();
   else if (e.key === "Escape" && ui.fsConfPop) fsConfPopClose(true);
   else if (e.key === "Escape" && ui.view === "fullsend" && ui.fsSel && !ui.page) { const n = ui.fsSel; ui.fsSel = null; ui.fsCardWin = null; renderMain(); fsKeysFor(n)?.focus({preventScroll: true}) }  // its row, or its group's header when a fold or the search hides it
-  else if (e.key === "Escape" && ui.view === "mezzanine" && ui.goal && !ui.page) openGoal(null);
+  else if (e.key === "Escape" && ui.view === "loft" && ui.goal && !ui.page) openGoal(null);
   else if (e.key === "Escape" && ui.drill && onBoard()) drill(null);  // the drill is the Overview's: hidden behind Full send, Esc leaves it be
   else if (e.key === "Escape" && navName(document.activeElement)) { lastRinged = ""; document.activeElement.blur(); scheduleDashSave() }  // j/k's ring goes
   else if (e.key === "/" && !ui.page && !ui.stats && !ui.fsConfPop && !/INPUT|TEXTAREA/.test(document.activeElement.tagName)) { const i = document.getElementById("q"); if (i) { e.preventDefault(); i.focus() } }
