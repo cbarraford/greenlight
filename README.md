@@ -458,7 +458,10 @@ To report a bug, use the app's **Help › Report a Bug…**, ask Chief to file o
 cbarraford/greenlight with `gh` (or opens GitHub's form without it). The report carries the trail's summary, its
 errors and its newest events. Every string is checked again against the secret and personal-data patterns `audit.py`
 uses and your `leak.re`: an event that matches is left out, your own text must pass the same check, and if the check
-can't run, nothing is exported. `diag.py bundle` writes the same data to a file (mode 0600) for you to read or attach.
+can't run, nothing is exported. In the app you can add screenshots and video, up to GitHub's limits. Greenlight redraws still PNG and JPEG
+files without their metadata, takes the location out of MOV and MP4, and gives every file a neutral name. It can't check what's in a picture, so
+look before you tick the box. GitHub takes uploads through `gh` only from people who can write to the repo; for everyone else the app files the text, opens the issue and shows the
+files in Finder to drag in. `diag.py bundle` writes the same data to a file (mode 0600) for you to read or attach.
 
 The footer's **Report a bug** button becomes **Report a new error** when a Greenlight script crashes, or a page throws, in a way this
 install hasn't seen before, and stays so until you file or skip it. The report holds only versions, the error's type and its place in the

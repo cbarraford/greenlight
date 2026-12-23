@@ -265,6 +265,7 @@ final class UITestServer {
         case "terminal", "term", "basement", "pipe": return app.termWindow
         case "settings": return app.settingsWindow
         case "modelPicker": return app.modelPickerWindow
+        case "bugReport": return app.bugReportWindow.attachedSheet ?? app.bugReportWindow  // "Discard this report?" is in front
         case "chat": return app.chatWindow  // the chat popped out into its own window (popChat)
         case "orb": return app.termOrb  // the floating orb's own panel
         case "palette": return app.palettePanel  // the native Command Palette's panel, while it's up
@@ -706,6 +707,28 @@ final class UITestServer {
                       "chain": (chain?.entries ?? []).map { [$0.model, $0.effort] }, "automatic": chain?.automatic ?? false,
                       "missing": (chain?.entries ?? []).map(\.model).filter { !c.modelDiscovery.lists($0, in: c.availableModels) },
                       "favorites": c.settings.modelFavorites.map { [$0.model, $0.effort] }, "drawn": drawn, "query": ui.query])
+            case "bugReport":  // --open true: Help › Report a Bug…; --title, --text, --files [paths], --looked, --diagnostics: as typed, picked or ticked;
+                // --tab words|diagnostics|attachments. Always: where it is, and `drawn`: the tags in the window
+                let ui = BugReportState.shared
+                if req["open"] as? Bool == true { app.appReportBug() }
+                if let t = req["title"] as? String { ui.title = t }
+                if let t = req["text"] as? String { ui.words = t }
+                if let f = req["files"] as? [String] { ui.add(f.map { URL(fileURLWithPath: $0) }) }
+                if let on = req["looked"] as? Bool { ui.looked = on }
+                if let on = req["diagnostics"] as? Bool { ui.diagnostics = on }
+                if let t = req["tab"] as? String { ui.tab = t == "diagnostics" ? .diagnostics : t == "attachments" ? .attachments : .words }
+                var drawn = [String]()
+                _ = UITestServer.firstView(in: app.bugReportWindow) { v in
+                    if v is UITestTag.TagView, let id = v.identifier?.rawValue { drawn.append(id) }
+                    return false
+                }
+                let stage: String = switch ui.stage {
+                case .edit: "edit"
+                case .preview: "preview"
+                case .done(let o): switch o { case .filed: "filed"; case .missing: "missing"; case .drag: "drag"; case .form: "form"; case .unsure: "unsure" }
+                }
+                done(["ok": true, "visible": app.bugReportWindow.isVisible, "stage": stage, "busy": ui.busy, "error": ui.error, "titleError": ui.titleError, "wordsError": ui.wordsError,
+                      "title": ui.title, "files": ui.files.map(\.name), "looked": ui.looked, "can": ui.can, "sheet": app.bugReportWindow.attachedSheet != nil, "drawn": drawn])
             case "closeSettings":
                 app.greenlight.settingsOpen = false
                 app.settingsWindow.orderOut(nil)
@@ -1017,9 +1040,9 @@ final class UITestServer {
                 app.flushTermStates()
                 app.allCenters.forEach { $0.core.flushPersistence() }
                 done(["ok": true])
-            case "close":  // --window l1:<id>, view:<name>, modelPicker, dashboard or terminal (the main ones hide): its close button
+            case "close":  // --window l1:<id>, view:<name>, modelPicker, bugReport, dashboard or terminal (the main ones hide): its close button
                 let t = req["window"] as? String ?? ""
-                guard t.contains(":") || ["dashboard", "terminal", "modelPicker"].contains(t), let w = window(for: t, app: app) else { return done(["ok": false, "error": "no window"]) }
+                guard t.contains(":") || ["dashboard", "terminal", "modelPicker", "bugReport"].contains(t), let w = window(for: t, app: app) else { return done(["ok": false, "error": "no window"]) }
                 w.performClose(nil)
                 done(["ok": true, "l1": UITestServer.l1State(app)])
             case "activate":  // --window W: the app active with W key, as a click on W leaves it on a desktop (--uitest never is otherwise)

@@ -138,16 +138,9 @@ def status(s, j, app_events, now):
     return {"ok": True, "pending": rs[0] if rs else None, "auto": auto[-1] if auto else None, "capped": len(auto) >= AUTO_CAP}
 
 
-def gh_run(gh, *args, text=""):
-    with diag.span("report", tool="gh", sub=args[0]) as d:
-        p = subprocess.run([gh, *args], input=text, capture_output=True, text=True, timeout=60)
-        d.update(rc=p.returncode, msg_class=diag.classify(p.stderr) if p.returncode else None)
-    return p
-
-
 def existing(gh, sig):
     """The open issue that already carries this signature, or None. Raises when GitHub can't say: then nothing is filed."""
-    p = gh_run(gh, "issue", "list", "--repo", diag.REPO, "--state", "open", "--search", f'"{sig}" in:body', "--json", "url,body")
+    p = diag.gh_run(gh, "issue", "list", "--repo", diag.REPO, "--state", "open", "--search", f'"{sig}" in:body', "--json", "url,body")
     if p.returncode:
         raise OSError(p.stderr.strip()[-300:] or "gh issue list failed")
     return next((i["url"] for i in json.loads(p.stdout or "[]") if sig in (i.get("body") or "")), None)
@@ -155,9 +148,9 @@ def existing(gh, sig):
 
 def create(gh, r):
     args = ["issue", "create", "--repo", diag.REPO, "--title", r["title"], "--body-file", "-"]
-    p = gh_run(gh, *args, "--label", LABEL, text=r["body"])
+    p = diag.gh_run(gh, *args, "--label", LABEL, text=r["body"])
     if p.returncode and "label" in p.stderr.lower():  # no such label, or an account that can't set one: gh checks before it creates
-        p = gh_run(gh, *args, text=r["body"])
+        p = diag.gh_run(gh, *args, text=r["body"])
     if p.returncode or not p.stdout.strip():
         raise OSError(p.stderr.strip()[-300:] or "gh issue create failed")
     return p.stdout.strip().splitlines()[-1]
@@ -182,7 +175,7 @@ def file(s, j, app_events, now):
     if not ok:
         return {"ok": False, "blocked": True, "reason": "The privacy check found something private in the report."}
     gh = diag.find_gh()
-    if not gh or gh_run(gh, "auth", "status", "--hostname", "github.com").returncode:
+    if not gh or diag.gh_run(gh, "auth", "status", "--hostname", "github.com").returncode:
         q = urllib.parse.urlencode({"title": r["title"], "body": r["body"]})
         return {"ok": True, "filed": False, "form": f"https://github.com/{diag.REPO}/issues/new?{q}"}
     known = existing(gh, sig)

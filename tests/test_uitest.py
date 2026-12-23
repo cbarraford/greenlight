@@ -21,11 +21,13 @@ Proves:
   10. Zero `webErrors`, zero `consoleErrors`, valid non-blank screenshots, and zero leaked tmux servers
      or Greenlight child processes on teardown.
 """
+import base64
 import contextlib
 import json
 import os
 import pty
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -1436,6 +1438,119 @@ def verify_prompt_picker(ui1: uitest.UITestSession) -> None:
         for f in files:
             f.unlink(missing_ok=True)
     print("ok  Model picker: a repository prompt's saves with Save prompt, and closes when Settings goes to another repository")
+
+
+def verify_bug_report(ui1: uitest.UITestSession, shot_dir: Path) -> None:
+    """Your own bug report in its window: real clicks through form, preview and filing, with a stub gh that can upload; what the host
+    received; Escape and the close button ask before anything written is lost."""
+    ui1.action("closeSettings")
+    log, gh, pic = ui1.root / "gh.log", ui1.root / "bin" / "gh", ui1.root / "Private plans.png"
+    was = gh.read_text() if gh.exists() else None
+    if gh.is_symlink() or gh.exists():
+        gh.unlink()
+    gh.write_text(f"""#!/bin/sh
+case "$1 $2" in
+  "issue create") case "$*" in *--help*) echo "--attach <file>"; exit 0;; esac
+    printf '%s\\n' "$@" > {shlex.quote(str(log))}; ls >> {shlex.quote(str(log))}; cat >> {shlex.quote(str(log))}; echo https://github.com/o/r/issues/7;;
+  "repo view") echo ADMIN;;
+esac
+""")
+    gh.chmod(0o755)
+    pic.write_bytes(base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="))
+
+    def until(what: str, ok) -> dict:
+        deadline = time.time() + 20
+        while not ok(r := ui1.action("bugReport")):
+            assert time.time() < deadline, (what, r)
+            time.sleep(0.15)
+        return r
+
+    def click(tag: str) -> None:
+        until(tag, lambda r: tag in r["drawn"])
+        r = ui1.action("press", steps=[f"click:id:{tag}@bugReport"])
+        assert r["ok"], (tag, r)
+
+    def shot(name: str) -> None:
+        for theme in ("light", "dark"):
+            assert ui1.action("setAppearance", to=theme)["ok"]
+            time.sleep(0.4)
+            p = shot_dir / f"bug-report-{name}-{theme}.png"
+            assert ui1.screenshot(p, window="bugReport")["ok"], p.name
+            assert_png(p)
+
+    try:
+        r = ui1.action("bugReport", open=True)
+        assert r["visible"] and r["stage"] == "edit" and not r["files"], r
+        shot("empty")
+        click("bug:preview")
+        r = until("a title is needed", lambda r: r["titleError"])
+        assert r["stage"] == "edit", r
+        shot("no-title")
+        ui1.action("bugReport", title="The sidebar goes blank", text="I renamed a project. The list stayed empty until I restarted.", files=[str(pic)])
+        until("the picture is ready", lambda r: r["files"] == ["screenshot-1.png"] and not r["busy"])
+        shot("files")
+        assert ui1.action("press", steps=["key:escape@bugReport"])["ok"]
+        r = until("Escape asks first", lambda r: r["sheet"])
+        assert r["visible"] and r["title"], r
+        assert ui1.action("press", steps=["click:id:bug:keep@bugReport"])["ok"]  # the question is a sheet, in front
+        until("the question is gone", lambda r: not r["sheet"])
+        click("bug:looked")
+        until("ticked", lambda r: r["looked"])
+        click("bug:preview")
+        r = until("the preview", lambda r: r["stage"] == "preview")
+        assert r["can"] == "attach" and not log.exists(), r
+        for tab in ("words", "diagnostics", "attachments"):
+            ui1.action("bugReport", tab=tab)
+            shot(f"preview-{tab}")
+        click("bug:file")
+        until("filed", lambda r: r["stage"] == "filed")
+        sent = log.read_text()
+        assert "screenshot-1.png#Screenshot 1" in sent and "The list stayed empty" in sent and "Private plans" not in sent, sent
+        assert not list((ui1.home / "diag").glob("attach-*")), "the host keeps no copy"
+        shot("filed")
+        click("bug:done")
+        until("closed", lambda r: not r["visible"])
+
+        gh.write_text(gh.read_text().replace("ADMIN", "READ"))  # signed in, but GitHub takes no uploads from them
+        ui1.action("bugReport", open=True, title="From someone else", files=[str(pic)])
+        until("the picture is ready", lambda r: r["files"] == ["screenshot-1.png"] and not r["busy"])
+        click("bug:looked")
+        until("ticked", lambda r: r["looked"])
+        click("bug:preview")
+        assert until("the preview", lambda r: r["stage"] == "preview")["can"] == "file"
+        click("bug:file")
+        until("drag them in", lambda r: r["stage"] == "drag")
+        sent = log.read_text()
+        assert "From someone else" in sent and "--attach" not in sent, sent
+        shot("drag")
+        click("bug:done")
+        until("closed", lambda r: not r["visible"])
+
+        gh.write_text("#!/bin/sh\nexit 1\n")  # nobody signed in
+        r = ui1.action("bugReport", open=True, title="Again")
+        assert r["visible"] and r["stage"] == "edit" and not r["files"], r
+        click("bug:preview")
+        assert until("the preview", lambda r: r["stage"] == "preview")["can"] == "form"
+        shot("preview-form")
+        click("bug:file")
+        until("GitHub's form", lambda r: r["stage"] == "form")
+        shot("form")
+        assert ui1.action("close", window="bugReport")["ok"]
+        until("its close button", lambda r: not r["visible"])
+
+        ui1.action("bugReport", open=True, title="Never mind")
+        assert ui1.action("close", window="bugReport")["ok"]
+        until("closing asks first", lambda r: r["sheet"])
+        assert ui1.action("press", steps=["click:id:bug:discard@bugReport"])["ok"]
+        r = until("discarded", lambda r: not r["visible"])
+        assert not r["title"], r
+    finally:
+        gh.unlink(missing_ok=True)
+        if was is not None:
+            gh.write_text(was)
+            gh.chmod(0o755)
+        ui1.action("setAppearance", to="system")
+    print("ok  Bug report: title needed, Escape asks, ticked picture sent under a neutral name and removed from the host, GitHub's form without gh")
 
 
 def verify_model_picker(ui1: uitest.UITestSession, shot_dir: Path) -> None:
@@ -3796,6 +3911,7 @@ def main() -> None:
 
         # 4. Viewport resize (small/large) + rescan + Settings open/close
         verify_resize_rescan_and_settings(ui1, shot_dir)
+        verify_bug_report(ui1, shot_dir)
         verify_gemini_settings(ui1, shot_dir)
         verify_repo_config_typing(ui1, shot_dir)
         verify_repo_config_layered_edit(ui1, shot_dir)
