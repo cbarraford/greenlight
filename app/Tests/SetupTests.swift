@@ -40,10 +40,17 @@ func checkSetup(check: (String, Bool) -> Void) {
     let kinds = [code(copy), code { copy(); try? fm.createDirectory(atPath: skill + "/.git", withIntermediateDirectories: true) },
                  code { tool(skill + "/notes.txt", "") },
                  code { try? fm.createSymbolicLink(atPath: skill, withDestinationPath: home + "/.greenlight/code/current") },
+                 code { try? fm.createSymbolicLink(atPath: skill, withDestinationPath: "/private" + home + "/.greenlight/code/current") },
                  code { try? fm.createSymbolicLink(atPath: skill, withDestinationPath: "/other/project/code/current") },
                  code { try? fm.createSymbolicLink(atPath: skill, withDestinationPath: home + "/gone") }]
     check("setup: tells a copy, a checkout, something else, unrelated /code/current links, and its own unfinished install apart: \(kinds)",
-          kinds == ["copy", "git", "other", "", "other", "other"])
+          kinds == ["copy", "git", "other", "", "", "other", "other"])
+    // On Linux, a dangling /private-prefixed link is NOT treated as Greenlight's unfinished install
+    tool("\(dir)/first/uname", "if [ \"$1\" = -s ]; then echo Linux; else echo x86_64; fi")
+    let linuxPriv = code { try? fm.createSymbolicLink(atPath: skill, withDestinationPath: "/private" + home + "/.greenlight/code/current") }
+    let linuxCanon = code { try? fm.createSymbolicLink(atPath: skill, withDestinationPath: home + "/.greenlight/code/current") }
+    try? fm.removeItem(atPath: "\(dir)/first/uname")
+    check("setup: Linux rejects /private-prefixed dangling links while keeping canonical ones", linuxPriv == "other" && linuxCanon == "")
 
     func facts(_ s: String) -> SetupFacts {
         let tagged = s.split(separator: "\n", omittingEmptySubsequences: true).map { SetupFacts.tag + $0 }.joined(separator: "\n")
@@ -93,6 +100,9 @@ func checkSetup(check: (String, Bool) -> Void) {
           pythonDir(on: "local").isEmpty && localPythonPath() == "/h/.pyenv/shims/python3"
           && localPython(exists: ["/h/.pyenv/shims/python3", apple, "/var/db/xcode_select_link"].contains) == "/h/.pyenv/shims/python3"
           && !waits(run, [scripts, "/h/.pyenv/shims/python3"]))
+    // Persisted ~/ path expands relative to home in localPython
+    setLocalPythonPath("~/.pyenv/shims/python3")
+    check("setup: localPython expands ~/ against home", localPython(home: "/h", exists: ["/h/.pyenv/shims/python3"].contains) == "/h/.pyenv/shims/python3")
     // Persisted /usr/bin/python3 still respects appleTools() if Command Line Tools are later removed
     setLocalPythonPath(apple)
     check("setup: persisted /usr/bin/python3 is rejected once Command Line Tools are absent",
@@ -175,4 +185,17 @@ func checkSetup(check: (String, Bool) -> Void) {
     if let p = hex.proc, p.isRunning { p.terminate(); p.waitUntilExit() }
     check("setup: a hanging probe times out, terminates the child within deadline, and clears busy",
           hung.busy.isEmpty && gotNil && hung.detail.contains("Timed out") && killed)
+    // Dropping a SetupState mid-probe terminates its active child in deinit
+    let dex = HangingExecutor()
+    weak var weakState: SetupState?
+    do {
+        let dropped = SetupState(); weakState = dropped
+        dropped.executor = dex; dropped.checkDeadline = 30
+        dropped.check(on: "box")
+    }
+    let deinitDeadline = Date().addingTimeInterval(3)
+    while dex.proc?.isRunning == true && Date() < deinitDeadline { RunLoop.current.run(until: Date().addingTimeInterval(0.05)) }
+    let deinitKilled = dex.proc?.isRunning == false && dex.proc?.terminationReason == .uncaughtSignal
+    if let p = dex.proc, p.isRunning { p.terminate(); p.waitUntilExit() }
+    check("setup: releasing SetupState mid-probe terminates its active child", weakState == nil && deinitKilled)
 }

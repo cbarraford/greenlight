@@ -107,6 +107,33 @@ def test_boot_surfaces_update_status_crash_and_malformed_status(tmp_path: Path):
     bogus = _run_boot(tmp_path, _make_archive(update_override="print('{\"ok\": true}')\n"))
     assert bogus["ok"] is False and bogus["reason"] == "crashed" and "managed" in bogus["detail"]
 
+    # Non-dict JSON and nonzero exit with {"ok": true} are both rejected as crashed
+    non_dict = _run_boot(tmp_path, _make_archive(update_override="print('[]')\n"))
+    assert non_dict["ok"] is False and non_dict["reason"] == "crashed"
+    bad_rc = _run_boot(tmp_path, _make_archive(update_override="import sys\nprint('{\"ok\": true}')\nsys.exit(1)\n"))
+    assert bad_rc["ok"] is False and bad_rc["reason"] == "crashed" and "exit 1" in bad_rc["detail"]
+
+    # Install returning {"ok": true} without a valid string version is rejected as crashed
+    no_ver = _run_boot(
+        tmp_path,
+        _make_archive(update_override="import json, sys\nprint(json.dumps({'managed': 'none'} if sys.argv[1] == 'status' else {'ok': True}))\n"),
+    )
+    assert no_ver["ok"] is False and no_ver["reason"] == "crashed" and "version" in no_ver["detail"]
+
+
+def test_boot_limit_parsing_handles_invalid_and_excessive_values(monkeypatch):
+    src = _extract_boot().split("def main(", 1)[0]
+    ns: dict = {}
+    exec(compile(src, "boot", "exec"), ns)  # noqa: S102 - static code from Setup.swift
+    _limit = ns["_limit"]
+    for raw in ("nan", "inf", "-inf", "-1", "0", "abc", ""):
+        monkeypatch.setenv("GL_TEST_LIM", raw)
+        assert _limit("GL_TEST_LIM", 30.0) == 30.0
+    monkeypatch.setenv("GL_TEST_LIM", "999")
+    assert _limit("GL_TEST_LIM", 30.0) == 30.0
+    monkeypatch.setenv("GL_TEST_LIM", "0.3")
+    assert _limit("GL_TEST_LIM", 30.0) == 0.3
+
 
 def test_boot_timeouts_on_updater_and_post_swap_scan(tmp_path: Path):
     hung_status = _run_boot(
@@ -116,12 +143,21 @@ def test_boot_timeouts_on_updater_and_post_swap_scan(tmp_path: Path):
     )
     assert hung_status["ok"] is False and hung_status["reason"] == "timeout"
 
-    # A hanging post-swap scan times out cleanly without undoing the install
+    # A hanging post-swap scan starts and is cut off before finishing without undoing the install
+    started = tmp_path / "scan_started.txt"
+    marker = tmp_path / "scan_finished.txt"
     hung_scan = _run_boot(
         tmp_path / "scan_timeout",
-        _make_archive("1.0.0", broken_scan="import time\ntime.sleep(10)\n"),
+        _make_archive(
+            "1.0.0",
+            broken_scan=(
+                f"import pathlib, time\npathlib.Path({str(started)!r}).write_text('go')\n"
+                f"time.sleep(5)\npathlib.Path({str(marker)!r}).write_text('done')\n"
+            ),
+        ),
         extra_env={"GREENLIGHT_SETUP_SCAN_TIMEOUT": "0.3"},
     )
+    assert started.exists() and not marker.exists()
     assert hung_scan["ok"] is True and hung_scan["current"] == "1.0.0"
     assert (tmp_path / "scan_timeout" / "skill" / "VERSION").read_text().strip() == "1.0.0"
 

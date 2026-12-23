@@ -156,6 +156,8 @@ def backend(ver: str, out: Path, root: Path = ROOT, worktree: bool = False) -> d
     if not update.VERSION_RE.fullmatch(ver):
         raise ReleaseError(f"bad version {ver!r}")
     if worktree:
+        if (root / ".git").exists():
+            raise ReleaseError("--worktree is only for gitless test mirrors")
         when, entries = 0, _worktree_entries(root)
     else:
         when = int(git("log", "-1", "--format=%ct", root=root))

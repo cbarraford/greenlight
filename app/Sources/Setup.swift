@@ -156,14 +156,14 @@ func isExecutableBinary(_ p: String) -> Bool {
 func appleTools(_ exists: (String) -> Bool = FileManager.default.fileExists) -> Bool {
     exists("/Library/Developer/CommandLineTools/usr/bin/python3") || exists("/var/db/xcode_select_link")
 }
+private func expandTilde(_ p: String, home: String) -> String { p.hasPrefix("~/") ? home + p.dropFirst(1) : p }
 /// This Mac's Python for what's started without a shell.
 func localPython(home: String = NSHomeDirectory(), exists: ((String) -> Bool)? = nil) -> String? {
-    let full = { (p: String) in p.hasPrefix("~/") ? home + p.dropFirst(1) : p }
     let binOk = exists ?? isExecutableBinary
     let fileOk = exists ?? { FileManager.default.fileExists(atPath: $0) }
     let hasApple = appleTools(fileOk)
     let saved = localPythonPath(), d = pythonDir(on: "local")
-    let cands = (saved.isEmpty ? [] : [full(saved)]) + (d.isEmpty ? [] : [full(d) + "/python3"])
+    let cands = (saved.isEmpty ? [] : [expandTilde(saved, home: home)]) + (d.isEmpty ? [] : [expandTilde(d, home: home) + "/python3"])
         + ["/opt/homebrew/bin/python3", "/usr/local/bin/python3"] + (hasApple ? ["/usr/bin/python3"] : [])
     return cands.first { ($0 != "/usr/bin/python3" || hasApple) && binOk($0) }
 }
@@ -176,9 +176,8 @@ func waitsForSetup(_ remote: String, server: String = host, bundled: Bool = bund
                    exists: ((String) -> Bool)? = nil) -> Bool {
     let code = hostPaths(for: "local", defaultHost: server).code
     guard bundled, remote.contains("python3 \(shellPath(code))/scripts") else { return false }
-    let full = { (p: String) in p.hasPrefix("~/") ? home + p.dropFirst(1) : p }
     let fileOk = exists ?? { FileManager.default.fileExists(atPath: $0) }
-    if isLocalHost(server), !fileOk(full(code) + "/scripts/greenlight.py") { return true }
+    if isLocalHost(server), !fileOk(expandTilde(code, home: home) + "/scripts/greenlight.py") { return true }
     // Only trust a probe-verified Python or standard macOS prefixes — not unverified SetupFacts.dirs before a probe.
     return !appleTools(fileOk) && localPython(home: home, exists: exists) == nil
 }
@@ -269,10 +268,16 @@ final class SetupState: ObservableObject {
     /// a copy, or an already-active managed install. The first scan is for the dashboard; it can fail or time out without undoing an install.
     /// Step budgets sum to 175s (15 + 45 + 85 + 30) < installDeadline (180s).
     static let boot = """
-    import base64, binascii, glob, json, os, subprocess, sys, tarfile, tempfile, zlib
-    STEP_LIMIT = float(os.environ.get("GREENLIGHT_SETUP_TIMEOUT") or 85)
-    SCAN_LIMIT = float(os.environ.get("GREENLIGHT_SETUP_SCAN_TIMEOUT") or 30)
-    def run(script, *args, timeout=45):
+    import base64, binascii, glob, json, math, os, subprocess, sys, tarfile, tempfile, zlib
+    def _limit(k, d):
+        try:
+            v = float(os.environ.get(k) or d)
+            return min(v, d) if math.isfinite(v) and v > 0 else d
+        except ValueError:
+            return d
+    STEP_LIMIT = _limit("GREENLIGHT_SETUP_TIMEOUT", 85.0)
+    SCAN_LIMIT = _limit("GREENLIGHT_SETUP_SCAN_TIMEOUT", 30.0)
+    def run(script, *args, timeout):
         try:
             p = subprocess.run([sys.executable, script, *args], capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=min(timeout, STEP_LIMIT))
         except subprocess.TimeoutExpired:
@@ -280,7 +285,7 @@ final class SetupState: ObservableObject {
         try:
             data = json.loads(p.stdout)
         except ValueError:
-            return {"ok": False, "reason": "crashed", "detail": p.stderr[-2000:]}
+            return {"ok": False, "reason": "crashed", "detail": p.stderr[-2000:] or f"invalid updater output (exit {p.returncode})"}
         if not isinstance(data, dict):
             return {"ok": False, "reason": "crashed", "detail": "unexpected updater output"}
         if p.returncode != 0 and data.get("ok") is not False:
@@ -309,7 +314,10 @@ final class SetupState: ObservableObject {
             return {"ok": False, "reason": "already_installed" if kind == "versions" else "managed", "detail": str(st.get("current") or kind)}
         r = run(update, "install", tar, timeout=45)
         if r.get("ok"):
-            r = run(update, "swap", "--fresh", "--wait", "15", r["version"], timeout=85)
+            ver = r.get("version")
+            if not isinstance(ver, str) or not ver:
+                return {"ok": False, "reason": "crashed", "detail": "install had no version field"}
+            r = run(update, "swap", "--fresh", "--wait", "15", ver, timeout=85)
         if r.get("ok"):
             try:
                 subprocess.run([sys.executable, os.path.join(os.path.expanduser(os.environ["GREENLIGHT_SKILL"]), "scripts", "greenlight.py"), "scan"],
