@@ -3583,13 +3583,13 @@ def delivery_policy(kind, cfg=None):
     return _mod("autonomy").delivery_policy(kind, cfg=cfg, state=STATE)
 
 
-def _dedupe_ping(text, key, display_ws, decision_ws, kind, decisions_mod, delivery_meta, trail, *, mute_dismissed=True, deadline=None, valid_while=None):
+def _dedupe_ping(text, key, display_ws, decision_ws, kind, decisions_mod, delivery_meta, trail, *, mute_dismissed=True, deadline=None, valid_while=None, infer_ws=True):
     """Dedupe pings by situation fingerprint (kind, worktree, step, normalised options). trail: the ping's diag fields, logged
     once here with outcome="deduped" in place of the delivered event (#654).
     Returns (deduped_result, match_info). When deduped_result is not None, no new record or banner is sent."""
     try:
         match = decisions_mod.match_ping(text, key=key, ws=decision_ws, kind=kind, window=FLAP,
-                                         mute_dismissed=mute_dismissed, deadline=deadline, valid_while=valid_while)
+                                         mute_dismissed=mute_dismissed, deadline=deadline, valid_while=valid_while, infer_ws=infer_ws)
     except OSError:
         return None, None
     if not match["deduped"]:
@@ -3903,7 +3903,7 @@ def _ping_dedupe_and_send(ev, q, prop, auto_failed, dedupe, text, key, display_w
     match = None
     if dedupe and not auto_failed and not (key or "").startswith("@undo:"):
         done, match = _dedupe_ping(text, key, display_ws, decision_ws, kind, decisions_mod, delivery_meta, trail,
-                                   mute_dismissed=dedupe != "open", deadline=deadline, valid_while=eff_valid_while)
+                                   mute_dismissed=dedupe != "open", deadline=deadline, valid_while=eff_valid_while, infer_ws=infer_ws)
         if done is not None:
             if done.get("open") and match and match.get("deadline"):
                 _schedule_deadline_wake(decision_ws, match["deadline"])

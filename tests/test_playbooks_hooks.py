@@ -210,7 +210,9 @@ def _warn_and_sweep(repo):
     return _open_rejections()
 
 
-def test_only_the_newest_rejection_stays_open(repo):
+@pytest.mark.parametrize("rows", [[], [{"id": "w", "name": "widgets", "next": {"step": "ci_green", "owner": "agent"}}]])
+def test_only_the_newest_rejection_stays_open(repo, monkeypatch, rows):
+    (greenlight.STATE / "last.json").write_text(json.dumps({"rows": rows}))  # a workspace may share the repo's name
     lifecycle, config = repo / ".greenlight" / "lifecycle.md", repo / ".greenlight.json"
     lifecycle.write_text("x" * (trust.FILE_CAP + 1))
     config.write_text("{" + " " * trust.CFG_CAP)
@@ -221,7 +223,10 @@ def test_only_the_newest_rejection_stays_open(repo):
     assert len(second) == 1 and second[0]["key"] != first[0]["key"]
     lifecycle.write_bytes(b"\xff\xfe")  # the same file, another reason
     third = _warn_and_sweep(repo)
-    assert len(third) == 1 and third[0]["key"] != second[0]["key"]
+    assert len(third) == 1 and third[0]["key"] != second[0]["key"] and "not utf-8" in third[0]["question"]
+    sent = lambda: sum(e.get("key") == third[0]["key"] and "text" in e for e in greenlight.outbox_events())
+    monkeypatch.setattr(greenlight, "FLAP", -1)  # a day later, still broken: the open question stands, no second banner
+    assert [d["id"] for d in _warn_and_sweep(repo)] == [third[0]["id"]] and sent() == 1
     repo.rename(repo.with_name("moved"))
     assert _warn_and_sweep(repo) == []
 
@@ -239,6 +244,21 @@ def test_a_link_to_itself_or_to_nothing_is_reported(repo, target):
     prompts.rmdir()
     prompts.symlink_to("prompts" if target == "lifecycle.md" else "nowhere")
     assert trust.snapshot(repo)["rejected"][trust.PROMPTS] == "unreadable"
+
+
+@pytest.mark.parametrize("rel", [trust.CFG, trust.CONFIG])
+def test_a_config_file_that_cannot_be_read_is_reported(repo, monkeypatch, rel):
+    (repo / rel).write_text("{}")
+    real = trust._read
+
+    def denied(main, name, cap):  # chmod 000 proves nothing when the tests run as root
+        if name == rel:
+            raise PermissionError(13, "denied")
+        return real(main, name, cap)
+    monkeypatch.setattr(trust, "_read", denied)
+    assert trust.snapshot(repo)["rejected"] == {rel: "unreadable"}
+    asked = _warn_and_sweep(repo)
+    assert len(asked) == 1 and f"{rel}: unreadable" in asked[0]["question"]
 
 
 def test_doctor_finds_an_unapproved_repo_through_the_scan(repo, worktree):

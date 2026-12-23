@@ -308,6 +308,7 @@ def warn_rejected(snap):
             key=f"@rejected-playbook:{diag.h(snap['repo'])}:{digest_of[:12]}",
             kind="trust",
             meta={"valid_while": {"playbook_repo": snap["repo"], "playbook_rejected": bad}},
+            infer_ws=False,  # it's about the repo: a workspace of that name has questions of its own
         )
 
 
