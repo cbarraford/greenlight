@@ -42,6 +42,7 @@ import diag
 import phone_answers
 import update
 import _gl.paths as paths
+import _gl.state_io as state_io
 from _gl.config_store import get_section
 from web_terminal import LoginRateLimiter, is_allowed_host
 
@@ -57,6 +58,11 @@ UPDATED = 75  # the service's exit code for "start me again on the new code"; 0 
 UNIT = "greenlight-phone"
 ANSWER_PATH = re.compile(r"/v1/questions/([0-9a-f]{1,32}-[0-9a-f]{1,16})/answer")
 STATUS = {"tick": 200, "held": 403, "stale": 409, "changed": 409, "gone": 409}
+
+
+def _is_enabled() -> bool:
+    cfg = get_section("phone")
+    return isinstance(cfg, dict) and cfg.get("enabled") is True
 
 
 def settings() -> dict[str, Any]:
@@ -75,16 +81,17 @@ def _devices(write: bool = False) -> Iterator[dict[str, Any]]:
     """phone.json: {"devices": [{id, name, hash, paired, seen}], "code": {hash, until}}. Written back when `write`."""
     paths.ensure_home()
     f = paths.state_path("phone.json")
-    with open(paths.state_path("phone.lock"), "w") as lock:
+    with open(paths.state_path("phone.lock"), "a+") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX if write else fcntl.LOCK_SH)
         doc = json.loads(f.read_text()) if f.exists() else {}  # unreadable: refuse everyone rather than start an empty list over it
-        doc.setdefault("devices", [])
+        if not isinstance(doc, dict):
+            raise ValueError("phone.json must be a JSON object")
+        devices = doc.setdefault("devices", [])
+        if not isinstance(devices, list) or any(not isinstance(d, dict) for d in devices):
+            raise ValueError("phone.json devices must be a list of objects")
         yield doc
         if write:
-            tmp = f.with_suffix(".tmp")
-            with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as fh:
-                json.dump(doc, fh)
-            os.replace(tmp, f)
+            state_io.write_private_atomic(f, json.dumps(doc))
 
 
 def _hash(secret: str) -> str:
@@ -104,8 +111,14 @@ def redeem(code: str, name: str, now: float | None = None) -> dict[str, str] | N
     now = time.time() if now is None else now
     given = _hash(re.sub(r"[\s-]", "", code).upper())
     with _devices(write=True) as doc:
-        live = doc.get("code") or {}
-        if not hmac.compare_digest(str(live.get("hash") or ""), given) or now > float(live.get("until") or 0):
+        live = doc.get("code")
+        if not isinstance(live, dict):
+            return None
+        try:
+            until = float(live.get("until") or 0)
+        except (TypeError, ValueError):
+            return None
+        if not hmac.compare_digest(str(live.get("hash") or ""), given) or not (now <= until):
             return None
         doc.pop("code")
         token, device = secrets.token_urlsafe(32), secrets.token_hex(4)
@@ -117,13 +130,13 @@ def device_of(token: str) -> str | None:
     """The paired phone this token belongs to."""
     given = _hash(token)
     with _devices() as doc:
-        dev = next((d for d in doc["devices"] if hmac.compare_digest(str(d["hash"]), given)), None)
+        dev = next((d for d in doc["devices"] if (h := d.get("hash")) and hmac.compare_digest(str(h), given)), None)
     if dev is None:
         return None
     if time.time() - dev.get("seen", 0) > SEEN_EVERY:
         with _devices(write=True) as doc:
             for d in doc["devices"]:
-                if d["id"] == dev["id"]:
+                if d.get("id") == dev.get("id"):
                     d["seen"] = int(time.time())
     return str(dev["id"])
 
@@ -144,6 +157,7 @@ class Server(http.server.ThreadingHTTPServer):
 
     def __init__(self, port: int) -> None:
         self.tries = LoginRateLimiter()
+        self.pair_lock = threading.Lock()
         self.updated = False
         super().__init__(("127.0.0.1", port), Handler)
 
@@ -197,9 +211,24 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._refuse(401, "unpaired", "This phone isn't paired with this host.")
         return dev
 
+    def _reject_body(self) -> bool:
+        """Refuse GET/DELETE requests carrying a body so persistent HTTP/1.1 framing cannot desync."""
+        lengths = self.headers.get_all("Content-Length") or []
+        if self.headers.get("Transfer-Encoding") is not None or len(lengths) > 1 or any(v.strip() not in ("", "0") for v in lengths):
+            self._refuse(400, "bad_request", "This request takes no body.")
+            return True
+        return False
+
     def _body(self) -> dict[str, Any] | None:
         """The request's JSON object; None once refused. A body cut short is refused whole, so half an answer is never recorded."""
-        n = (self.headers.get("Content-Length") or "").strip()
+        if self.headers.get("Transfer-Encoding") is not None:
+            self._refuse(400, "bad_request", "Send a Content-Length.")
+            return None
+        lengths = self.headers.get_all("Content-Length") or []
+        if len(lengths) > 1:
+            self._refuse(400, "bad_request", "Send one Content-Length.")
+            return None
+        n = (lengths[0] if lengths else "").strip()
         if not (n.isascii() and n.isdigit()):
             self._refuse(411, "bad_request", "Send a Content-Length.")
             return None
@@ -220,7 +249,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, TimeoutError):
             self.close_connection = True  # the phone went away; what was recorded stands, and its retry hears about it
         except Exception as e:  # noqa: BLE001 - one request's failure is its own
-            diag.failure(e)
+            diag.event("phone", op="request", **diag.failure(e))
             with contextlib.suppress(OSError):
                 self._refuse(500, "failed", "Something went wrong on the host. Its diagnostics have the details.")
 
@@ -234,7 +263,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self._handle(self._delete)
 
     def _get(self, path: str) -> None:
-        if not self._device():
+        if self._reject_body() or not self._device():
             return
         if path == "/v1/host":
             return self._reply(200, {"api": API, "name": host_name(), "version": diag.version()})
@@ -268,14 +297,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._refuse(429, "slow_down", "Too many tries. Wait a minute.")
         if (doc := self._body()) is None:
             return None
-        got = redeem(str(doc.get("code") or ""), str(doc.get("name") or ""))
-        diag.event("phone", op="pair", outcome="ok" if got else "denied")
-        if not got:
-            self.server.tries.record_failure("pair")
-            return self._refuse(403, "bad_code", "That code is wrong, used or older than 10 minutes. Make a new one on the host.")
+        with self.server.pair_lock:
+            if self.server.tries.blocked("pair"):
+                return self._refuse(429, "slow_down", "Too many tries. Wait a minute.")
+            got = redeem(str(doc.get("code") or ""), str(doc.get("name") or ""))
+            diag.event("phone", op="pair", outcome="ok" if got else "denied")
+            if not got:
+                self.server.tries.record_failure("pair")
+                return self._refuse(403, "bad_code", "That code is wrong, used or older than 10 minutes. Make a new one on the host.")
         return self._reply(200, {**got, "api": API, "name": host_name()})
 
     def _delete(self, path: str) -> None:
+        if self._reject_body():
+            return
         device = self._device()
         if not device:
             return
@@ -292,21 +326,30 @@ def host_name() -> str:
 def _code_stamp() -> tuple[str, int]:
     """Changes when this checkout's scripts do."""
     here = update.stable_script("phone_api.py", __file__).resolve().parent
-    return str(here), max((f.stat().st_mtime_ns for f in here.glob("*.py")), default=0)
+    return str(here), max((f.stat().st_mtime_ns for f in here.rglob("*.py") if "__pycache__" not in f.parts), default=0)
 
 
-def _watch(srv: Server) -> None:
-    """Stop when it's turned off in config.json, or when Greenlight has updated and its files have settled (`updated`: the service
-    manager then starts the new code)."""
-    first = last = _code_stamp()
+def _watch(srv: Server, service: bool = False) -> None:
+    """Stop when it's turned off in config.json, or (under a service manager) when Greenlight has updated and settled."""
+    first: tuple[str, int] | None = None
+    last: tuple[str, int] | None = None
+    if service:
+        with contextlib.suppress(OSError, ValueError):
+            first = last = _code_stamp()
     while True:
         time.sleep(WATCH_SECS)
         with contextlib.suppress(OSError, ValueError):  # a file replaced as we looked: look again
-            now = _code_stamp()
-            srv.updated = now != first and now == last
-            if srv.updated or not settings()["enabled"]:
+            if not _is_enabled():
                 return srv.shutdown()
-            last = now
+            if service:
+                now = _code_stamp()
+                if first is None:
+                    first = last = now
+                    continue
+                srv.updated = now != first and now == last
+                if srv.updated:
+                    return srv.shutdown()
+                last = now
 
 
 def serve(service: bool = False) -> int:
@@ -315,7 +358,7 @@ def serve(service: bool = False) -> int:
         print('The phone server is off. Turn it on with `"phone": {"enabled": true}` in config.json.', file=sys.stderr)
         return 0 if service else 2
     srv = Server(cfg["port"])
-    threading.Thread(target=_watch, args=(srv,), daemon=True).start()
+    threading.Thread(target=_watch, args=(srv, service), daemon=True).start()
     diag.event("phone", op="serve", outcome="listening")
     print(f"Greenlight's phone server is listening on 127.0.0.1:{srv.server_address[1]}", flush=True)
     with contextlib.suppress(KeyboardInterrupt):
@@ -339,11 +382,23 @@ def _tailscale_doc(*args: str) -> dict[str, Any]:
 
 def tailnet_url(port: int, doc: dict[str, Any]) -> tuple[str | None, bool]:
     """(the https address `tailscale serve` gives this server, whether Funnel opens it to the internet)."""
-    for host, web in (doc.get("Web") or {}).items():
-        target = ((web.get("Handlers") or {}).get("/") or {}).get("Proxy") or ""
-        if target.rstrip("/") in (f"http://127.0.0.1:{port}", f"http://localhost:{port}"):
-            return "https://" + host.removesuffix(":443"), bool((doc.get("AllowFunnel") or {}).get(host))
-    return None, False
+    targets = (f"http://127.0.0.1:{port}", f"http://localhost:{port}")
+    web_map = w if isinstance(w := doc.get("Web"), dict) else {}
+    allow_funnel = af if isinstance(af := doc.get("AllowFunnel"), dict) else {}
+    url: str | None = None
+    funnel = False
+    for host, web in web_map.items():
+        if not isinstance(web, dict):
+            continue
+        handlers = h if isinstance(h := web.get("Handlers"), dict) else {}
+        root = r if isinstance(r := handlers.get("/"), dict) else {}
+        target = str(root.get("Proxy") or "").rstrip("/")
+        if target in targets:
+            if url is None:
+                url = "https://" + str(host).removesuffix(":443")
+            if allow_funnel.get(host):
+                funnel = True
+    return url, funnel
 
 
 def _listening(port: int) -> bool:
@@ -385,7 +440,8 @@ def pair(url: str | None) -> int:
     if not st["enabled"] or not st["listening"] or st["funnel"] or not url:
         print(st["next"], file=sys.stderr)
         return 2
-    if urllib.parse.urlsplit(url).scheme != "https":
+    u = urllib.parse.urlsplit(url)
+    if u.scheme != "https" or not u.hostname:
         print("The address must start with https://", file=sys.stderr)
         return 2
     code = new_code()
@@ -437,9 +493,11 @@ def uninstall() -> int:
     f = _service_file()
     if sys.platform == "darwin":
         subprocess.run(["launchctl", "unload", str(f)], capture_output=True)
+        f.unlink(missing_ok=True)
     else:
         subprocess.run(["systemctl", "--user", "disable", "--now", UNIT], capture_output=True)
-    f.unlink(missing_ok=True)
+        f.unlink(missing_ok=True)
+        subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True)
     print(f"{UNIT} removed")
     return 0
 

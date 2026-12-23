@@ -737,37 +737,50 @@ def _too_late(r, answer, device):
     return "it was closed before you answered" if r.get("did") == "late" else None
 
 
-def land(find, via, device=None):
+def _settle_or_hold(r, answer, via, device, tick_only, held_why):
+    """Under book() lock: settle an open record (or accept a retry) and return (early_result, act, tick, drain)."""
+    import microtick  # noqa: PLC0415
+    enabled = microtick.orchestrator_enabled()
+    can_tick = by_tick(_pick(dict(r), answer))
+    tick = can_tick and (enabled or (tick_only and r["answer"] is not None))
+    if tick_only and not tick:
+        return {"did": "held", "why": held_why or "Chief acts on this answer."}, None, False, False
+    if r["answer"] is None and not tick and (why := _stale_diagnostic(r)):
+        return {"did": "stale", "why": why}, None, False, False
+    if r["answer"] is None:  # else a retry of what's recorded: it stands, and runs once (run_answers claims it)
+        settle(r, answer, via, now=tick)
+        if device:
+            r["device"] = device
+    return None, chosen(r), tick, tick and enabled
+
+
+def land(find, via, device=None, *, tick_only=False, held_why=None):
     """Record an answer and say what became of it (deliver's results). find(records) -> (record, answer), or the result itself when
     there's nothing to record; it runs under the lock, so what it checks still holds when the answer is written.
     device: the paired phone it came from (phone_answers.py), None for the Mac app: the same words from another device are
-    late, not a retry, or both would have Chief act on them."""
-    import microtick  # noqa: PLC0415
+    late, not a retry, or both would have Chief act on them. tick_only: refuse instead of settling when no tick can carry it out."""
     claimed_review = None
     promo_done = None
+    act, tick, drain = None, False, False
     with book() as recs:
         found = find(recs)
         if isinstance(found, dict):
             return found
         r, answer = found
-        _clear_stale_review_claim(r)
+        if not tick_only:
+            _clear_stale_review_claim(r)
         if why := _too_late(r, answer, device):
             return {"did": "stale", "why": why}
-        claimed_review, early = _claim_review_act(r, answer, via)
-        if early is not None:
-            return early
-        if claimed_review is None:
-            if (promo := _apply_promotion_reply(r, answer, via)) is not None:
+        if not tick_only:
+            claimed_review, early = _claim_review_act(r, answer, via)
+            if early is not None:
+                return early
+            if claimed_review is None and (promo := _apply_promotion_reply(r, answer, via)) is not None:
                 promo_done = (r["id"], promo[0], promo[1])
-            else:
-                tick = by_tick(_pick(dict(r), answer)) and microtick.orchestrator_enabled()
-                if r["answer"] is None and not tick and (why := _stale_diagnostic(r)):
-                    return {"did": "stale", "why": why}
-                if r["answer"] is None:  # else a retry of what's recorded: it stands, and runs once (run_answers claims it)
-                    settle(r, answer, via, now=tick)
-                    if device:
-                        r["device"] = device
-                act = chosen(r)
+        if claimed_review is None and promo_done is None:
+            early, act, tick, drain = _settle_or_hold(r, answer, via, device, tick_only, held_why)
+            if early is not None:
+                return early
     if claimed_review is not None:
         return _deliver_fleet_review(*claimed_review)
     if promo_done is not None:
@@ -775,9 +788,10 @@ def land(find, via, device=None):
         return {"did": "tick", "id": rid, "said": said, "agent": False}
     if not tick:
         return {"did": "chief", "id": r["id"]}
-    with contextlib.suppress(Exception):
-        import auto  # noqa: PLC0415
-        auto.drain_microticks()  # the tick that carries it out starts now, not at the next minute's timer
+    if drain:
+        with contextlib.suppress(Exception):
+            import auto  # noqa: PLC0415
+            auto.drain_microticks()  # the tick that carries it out starts now, not at the next minute's timer
     return {"did": "tick", "id": r["id"], "said": _said(act), "agent": (act or {}).get("id") in ("tell", "fix", "verify", "fresh")}
 
 

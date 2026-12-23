@@ -15,7 +15,6 @@ from typing import Any
 
 import asks
 import decisions
-import greenlight
 import microtick
 
 # Not here, so held: merge-held and any merge step, signoff, promotion, demotion, fleet-review, trust, trust-prompt, and a kind nobody listed.
@@ -25,12 +24,26 @@ PHONE_KINDS = frozenset({
     "task-due", "task-stalled", "verified", "watch",
 })
 PHONE_ACTS = frozenset({"tell", "fix", "verify", "fresh", "park", "leave", "narrow", "hint"})  # not accept: a verifier's verdict is accepted on the Mac
-MAC_LABEL = re.compile(r"\b(?:merg\w*|sign\w*[ -]?off|approv\w*|accept\w*|promot\w*|trust\w*|allow\w*)\b", re.I)
-MAC_SAY = re.compile(asks.RISKY_SAY_RE.pattern + r"|\bmerge\s+(?:it|(?:this|the|its)\s+(?:pr|mr|pull|merge))\b|\bchecked-merge\b|\bsign(?:s|ed)?[ -]?off\b", re.I)
+MAC_LABEL = re.compile(r"\b(?:merg\w*|sign\w*[\s-]*off|approv\w*|accept\w*|promot\w*|trust\w*|allow\w*)\b", re.I)
+MAC_SAY = re.compile(
+    asks.RISKY_SAY_RE.pattern
+    + r"|\bmerge\s+(?:it|(?:this|the|its)\s+(?:pr|mr|pull|merge))\b|\bchecked-merge\b|\bsign(?:s|ed)?[\s-]*off\b"
+    + r"|\b(?:gh\s+pr\s+review\b[^\n]*--approve|glab\s+mr\s+approve)\b",
+    re.I,
+)
 ON_MAC = "This one is answered on your Mac."
 NEEDS_CHIEF = "Chief acts on this answer, and Chief isn't on the phone yet. Answer it on your Mac."
 MAX_TEXT = 4000
-SEEN_FIELDS = ("id", "question", "options", "shown", "acts", "key", "kind", "fs_generation", *decisions.FIELDS)
+SEEN_FIELDS = (
+    "id", "question", "options", "shown", "acts", "key", "kind", "fs_generation",
+    "workspaces", "loop_snapshot", "user_reopened", *decisions.FIELDS,
+)
+
+
+def _is_merge_step(rec: dict[str, Any]) -> bool:
+    if str(rec.get("step") or "").strip().lower() == "merge":
+        return True
+    return any(isinstance(w, dict) and str(w.get("step") or "").strip().lower() == "merge" for w in rec.get("workspaces") or ())
 
 
 def seen(rec: dict[str, Any]) -> str:
@@ -39,17 +52,29 @@ def seen(rec: dict[str, Any]) -> str:
     return hashlib.sha256(raw.encode()).hexdigest()[:32]
 
 
-def held(rec: dict[str, Any], answer: str) -> str | None:
+def held(rec: dict[str, Any], answer: str | None) -> str | None:
     """Why the phone may not give this answer, or None. Asked of every answer, whatever the app offered."""
-    if rec.get("kind") not in PHONE_KINDS:
+    if rec.get("kind") not in PHONE_KINDS or _is_merge_step(rec):
         return ON_MAC
+    if answer is None:
+        return NEEDS_CHIEF
     picked = decisions._pick(dict(rec, picked=None), answer)
     act = decisions.chosen(picked)
     if act and not (act["id"] in PHONE_ACTS or re.fullmatch(r"o\d+", act["id"])):
         return ON_MAC
-    native, i = rec.get("options") or [], picked["choice"] if act else decisions.choice(rec.get("options") or (), answer)
-    labels = [answer] * bool(act) + ([native[i]] if i is not None and i < len(native) else [])  # asks.py may reword the caller's own option
-    if any(MAC_LABEL.search(str(label)) for label in labels) or act and asks.risky_say(act.get("say") or "", pattern=MAC_SAY):
+    native = rec.get("options") or ()
+    shown = rec.get("shown") or ()
+    i = picked["choice"] if act else decisions.choice(native, answer)
+    labels: list[str] = []
+    if act:
+        labels.append(answer)
+        if act.get("label"):
+            labels.append(str(act["label"]))
+        if (p := picked.get("picked")) is not None and p < len(shown):
+            labels.append(str(shown[p]))
+    if i is not None and i < len(native):  # asks.py may reword the caller's own option
+        labels.append(str(native[i]))
+    if any(MAC_LABEL.search(" ".join(label.split())) for label in labels) or (act and asks.risky_say(act.get("say") or "", pattern=MAC_SAY)):
         return ON_MAC
     if not decisions.by_tick(picked) or not microtick.orchestrator_enabled():
         return NEEDS_CHIEF
@@ -64,7 +89,7 @@ def view(rec: dict[str, Any]) -> dict[str, Any]:
         "id": rec["id"], "seen": seen(rec), "kind": rec.get("kind"), "question": rec["question"], "asked": rec["ts"],
         "workspace": rec.get("workspace"), "worktree_id": rec.get("worktree_id"), "goal": rec.get("goal"), "step": rec.get("step"), "mr": rec.get("mr"),
         "options": [{"label": label, "does": acts[i].get("does") or "" if i < len(acts) else "", "held": held(rec, label)} for i, label in enumerate(labels)],
-        "typed_held": held(rec, "\0"),  # why it can't be answered in your own words, or null
+        "typed_held": held(rec, None),  # why it can't be answered in your own words, or null
     }
 
 
@@ -81,13 +106,16 @@ def answer(rec_id: str, shown: str, text: str, device: str) -> dict[str, Any]:
         r = next((r for r in recs if r.get("id") == rec_id and r.get("via") == "ping"), None)
         if r is None:
             return {"did": "gone", "why": "that question is no longer there"}
+        if r.get("kind") not in PHONE_KINDS or _is_merge_step(r):
+            return {"did": "held", "why": ON_MAC}
         if decisions.is_open(r):
             if seen(r) != shown:
                 return {"did": "changed", "why": "the question changed since you saw it"}
             if why := held(r, text):
                 return {"did": "held", "why": why}
         return r, text
-    res = decisions.land(find, "inbox", device)  # "inbox": the push gate and full send act on an answer you gave, and only on that
+    res = decisions.land(find, "inbox", device, tick_only=True, held_why=NEEDS_CHIEF)  # "inbox": the push gate and full send act on an answer you gave, and only on that
     if res["did"] == "tick":  # on a retry too: the first try may have died before this line, and a second one changes nothing
+        import greenlight  # noqa: PLC0415
         greenlight.outbox({"resolve_record": rec_id, "reason": "answered on your phone"})
     return res

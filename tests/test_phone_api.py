@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import pytest
 
 import decisions
+import diag
 import greenlight
 import microtick
 import phone_answers
@@ -26,7 +27,7 @@ def home(tmp_path, monkeypatch):
     monkeypatch.setenv("GREENLIGHT_HOME", str(tmp_path))
     monkeypatch.setattr(greenlight, "STATE", tmp_path)
     monkeypatch.setattr(microtick, "orchestrator_enabled", lambda: True)
-    monkeypatch.setattr(microtick, "queue", lambda *a, **k: None, raising=False)
+    monkeypatch.setattr(microtick, "enqueue", lambda *a, **k: None)
     (tmp_path / "config.json").write_text(json.dumps({"phone": {"enabled": True}}))
     return tmp_path
 
@@ -104,9 +105,20 @@ def test_an_old_or_replaced_code_is_refused(srv):
 
 def test_guessing_codes_is_cut_off(srv):
     code = phone_api.new_code()
-    codes = [call(srv, "POST", "/v1/pair", {"code": f"wrong{i}"}).code for i in range(11)]
-    assert codes[:10] == [403] * 10 and codes[10] == 429
+    with ThreadPoolExecutor(16) as pool:
+        codes = list(pool.map(lambda i: call(srv, "POST", "/v1/pair", {"code": f"wrong{i}"}).code, range(16)))
+    assert codes.count(403) == 10 and codes.count(429) == 6
     assert call(srv, "POST", "/v1/pair", {"code": code}).code == 429
+
+
+def test_corrupt_phone_store_and_nan_expiry(home):
+    code = phone_api.new_code()
+    doc = json.loads((home / "phone.json").read_text())
+    doc["code"]["until"] = "NaN"
+    (home / "phone.json").write_text(json.dumps(doc))
+    assert phone_api.redeem(code, "A") is None
+    (home / "phone.json").write_text(json.dumps({"devices": None}))
+    assert phone_api.main(["devices"]) == 2
 
 
 def test_a_revoked_phone_is_refused_at_once(srv):
@@ -154,11 +166,26 @@ def test_bad_requests(srv):
     assert call(srv, "POST", path, {"seen": "x", "answer": "y"}, token).doc["did"] == "gone"
 
 
+def test_ambiguous_http_framing_is_refused(srv):
+    token = paired(srv)
+    for raw in (
+        f"POST /v1/questions/abc-1/answer HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+        f"POST /v1/questions/abc-1/answer HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{{}}",
+        f"GET /v1/host HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nContent-Length: 2\r\n\r\n{{}}",
+    ):
+        with socket.create_connection(srv.server_address) as s:
+            s.sendall(raw.encode())
+            assert s.recv(128).startswith(b"HTTP/1.1 400 ")
+
+
 def test_a_failure_says_nothing_about_the_host(srv, monkeypatch):
     token = paired(srv)
     monkeypatch.setattr(phone_answers, "questions", lambda: 1 / 0)
     r = call(srv, "GET", "/v1/questions", token=token)
     assert r.code == 500 and "division" not in json.dumps(r.doc)
+    events = [e for e in diag.read(kinds=("phone",)) if e.get("op") == "request" and e.get("ok") is False]
+    assert events and events[-1].get("err") == "ZeroDivisionError"
+    assert "division" not in json.dumps(events[-1])
 
 
 # ---- answering
@@ -192,6 +219,15 @@ def test_the_mac_and_a_phone_dont_both_win(srv):
     assert decisions.deliver(f'{prefix}{q["question"]}")\nRetry it')["did"] == "tick"
     r = send(srv, token, shown, "Retry it")
     assert (r.code, r.doc["did"]) == (409, "stale")
+    # and in reverse: phone answers first, then Mac cannot win too; settle() clears device on reopen
+    q2 = ask(question="Run the second job?", key="@t:2")
+    shown2 = listed(srv, token)[0]
+    assert send(srv, token, shown2, "Retry it").code == 200
+    assert decisions.deliver(f'{prefix}{q2["question"]}")\nRetry it')["did"] == "stale"
+    with decisions.book() as recs:
+        rec = next(r for r in recs if r["id"] == q2["id"])
+        decisions.settle(rec, "Leave it", "inbox", now=False)
+        assert "device" not in rec
 
 
 def test_a_retry_gets_the_first_result_and_runs_once(srv):
@@ -269,6 +305,8 @@ def act(aid, label, say="Go."):
     ("agent-stuck", act("tell", "Approve it")), ("agent-stuck", act("tell", "Trust this folder")),
     ("agent-stuck", act("tell", "Finish", "Run gh pr merge 1")), ("agent-stuck", act("tell", "Finish", "Then merge the PR.")),
     ("agent-stuck", act("tell", "Finish", "Push with --no-verify")),
+    ("agent-stuck", act("tell", "Finish", "Run gh pr review 1 --approve")),
+    ("agent-stuck", act("tell", "Finish", "Run glab mr approve 1")),
 ])
 def test_what_a_phone_may_not_answer(srv, kind, option):
     q, token = ask(kind=kind or "x", acts=[option]), paired(srv)
@@ -282,6 +320,52 @@ def test_what_a_phone_may_not_answer(srv, kind, option):
     assert rec_of(q["id"])["answer"] is None
 
 
+def test_whitespace_cannot_bypass_mac_label_and_reworded_options_stay_held(srv):
+    token = paired(srv)
+    q = ask(acts=[act("tell", "Sign off", "Mark it ready.")])
+    shown = listed(srv, token)[0]
+    for variant in ("Sign  off", "Sign\toff"):
+        r = send(srv, token, shown, variant)
+        assert (r.code, r.doc["did"]) == (403, "held")
+    assert rec_of(q["id"])["answer"] is None
+    # o0 with an allowed native option works; o0 rewording a Mac-only native option stays held
+    q_ok = ask(question="Continue?", acts=[act("o0", "Continue", "")], key="@t:o0-ok")
+    with decisions.book() as recs:
+        recs[-1]["options"] = ["Continue"]
+    shown_ok = next(x for x in listed(srv, token) if x["id"] == q_ok["id"])
+    assert send(srv, token, shown_ok, "Continue").code == 200
+    q_reword = ask(question="Ship?", acts=[act("o0", "Ship it", "")], key="@t:o0-hold")
+    with decisions.book() as recs:
+        recs[-1]["options"] = ["Merge it"]
+    shown_reword = next(x for x in listed(srv, token) if x["id"] == q_reword["id"])
+    assert shown_reword["options"][0]["held"] == phone_answers.ON_MAC
+    assert send(srv, token, shown_reword, "Ship it").code == 403
+
+
+def test_merge_step_and_expired_fleet_review_stay_on_mac(srv, monkeypatch):
+    token = paired(srv)
+    q_merge = ask(kind="agent-stuck", question="Continue merge?", acts=[act("o0", "Continue", "")], key="@t:merge")
+    q_multi = ask(kind="asked", question="Multi?", acts=[act("tell", "Go", "Proceed.")], key="@t:multi")
+    with decisions.book() as recs:
+        next(r for r in recs if r["id"] == q_merge["id"])["step"] = "merge"
+        next(r for r in recs if r["id"] == q_multi["id"])["workspaces"] = [{"step": "merge"}]
+    for q in (q_merge, q_multi):
+        shown = next(x for x in listed(srv, token) if x["id"] == q["id"])
+        assert shown["options"][0]["held"] == phone_answers.ON_MAC
+        assert send(srv, token, shown, shown["options"][0]["label"]).code == 403
+        assert rec_of(q["id"])["answer"] is None
+    # An expired fleet-review running claim must never be reclaimed or executed by a phone
+    ran = []
+    monkeypatch.setattr(decisions, "_deliver_fleet_review", lambda *a: ran.append(a) or {"did": "tick"})
+    q_fr = ask(kind="fleet-review", question="Apply proposal?", acts=[act("o0", "Apply it", "")], key="@t:fr")
+    with decisions.book() as recs:
+        rec = next(r for r in recs if r["id"] == q_fr["id"])
+        rec |= {"review_proposals": [{"label": "Apply it", "proposal_id": "p1"}],
+                "answer": "Apply it", "did": "running", "did_at": time.time() - 120}
+    r = call(srv, "POST", f"/v1/questions/{q_fr['id']}/answer", {"seen": phone_answers.seen(rec_of(q_fr["id"])), "answer": "Apply it"}, token)
+    assert (r.code, r.doc["did"]) == (403, "held") and not ran
+
+
 def test_an_answer_chief_must_act_on_is_held_for_now(srv, monkeypatch):
     q, token = ask(), paired(srv)
     shown = listed(srv, token)[0]
@@ -290,6 +374,18 @@ def test_an_answer_chief_must_act_on_is_held_for_now(srv, monkeypatch):
     monkeypatch.setattr(microtick, "orchestrator_enabled", lambda: False)
     assert send(srv, token, shown, "Retry it").doc["why"] == phone_answers.NEEDS_CHIEF
     assert rec_of(q["id"])["answer"] is None
+    # If orchestrator flips off between held() and land(), refuse without settling
+    flips = iter([True, False])
+    monkeypatch.setattr(microtick, "orchestrator_enabled", lambda: next(flips, False))
+    r_race = send(srv, token, shown, "Retry it")
+    assert (r_race.code, r_race.doc["did"]) == (403, "held") and rec_of(q["id"])["answer"] is None
+    # Answering while enabled, then retrying after orchestrator is disabled, still returns the 200 tick result
+    monkeypatch.setattr(microtick, "orchestrator_enabled", lambda: True)
+    first = send(srv, token, shown, "Retry it")
+    assert (first.code, first.doc["did"]) == (200, "tick")
+    monkeypatch.setattr(microtick, "orchestrator_enabled", lambda: False)
+    retry = send(srv, token, shown, "Retry it")
+    assert (retry.code, retry.doc) == (first.code, first.doc)
 
 
 # ---- off by default, and setup
@@ -311,12 +407,18 @@ def test_check_names_the_next_step(home, srv, monkeypatch, capsys):
     served = {"doc": {}}
     monkeypatch.setattr(phone_api, "_tailscale_doc", lambda *a: served["doc"])
     assert phone_api.check()["next"].startswith("Give it an address")
-    served["doc"] = web | {"AllowFunnel": {"box.tail1.ts.net:8443": True}}
+    served["doc"] = {
+        "Web": {
+            "a.tail1.ts.net:8443": {"Handlers": {"/": {"Proxy": f"http://127.0.0.1:{port}"}}},
+            "b.tail1.ts.net:443": {"Handlers": {"/": {"Proxy": f"http://localhost:{port}"}}},
+        },
+        "AllowFunnel": {"b.tail1.ts.net:443": True},
+    }
     assert "Funnel" in phone_api.check()["next"] and phone_api.main(["pair"]) == 2
     served["doc"] = web
     assert phone_api.check()["url"] == "https://box.tail1.ts.net:8443" and phone_api.check()["next"].startswith("Pair")
     capsys.readouterr()
-    assert phone_api.main(["pair", "--url", "http://x"]) == 2 and phone_api.main(["pair"]) == 0
+    assert phone_api.main(["pair", "--url", "http://x"]) == 2 and phone_api.main(["pair", "--url", "https://"]) == 2 and phone_api.main(["pair"]) == 0
     link = next(line.strip() for line in capsys.readouterr().out.splitlines() if "greenlight://pair?" in line)
     code = link.split("code=")[1]
     assert call(srv, "POST", "/v1/pair", {"code": code, "name": "A"}).code == 200
@@ -326,7 +428,7 @@ def test_check_names_the_next_step(home, srv, monkeypatch, capsys):
     assert phone_api.main(["revoke", device]) == 0 and phone_api.main(["revoke", device]) == 1 and phone_api.main(["devices"]) == 0
 
 
-@pytest.mark.parametrize("change,code", [("off", 0), ("update", phone_api.UPDATED)])
+@pytest.mark.parametrize("change,code", [("off", 0), ("off_bad_port", 0), ("update", phone_api.UPDATED)])
 def test_the_service_stops_when_turned_off_and_restarts_on_new_code(home, monkeypatch, change, code):
     (home / "config.json").write_text(json.dumps({"phone": {"enabled": True, "port": free_port()}}))
     monkeypatch.setattr(phone_api, "WATCH_SECS", 0.05)
@@ -338,6 +440,8 @@ def test_the_service_stops_when_turned_off_and_restarts_on_new_code(home, monkey
         assert not out.done()
         if change == "off":
             (home / "config.json").write_text('{"phone": {"enabled": false}}')
+        elif change == "off_bad_port":
+            (home / "config.json").write_text('{"phone": {"enabled": false, "port": 0}}')
         else:
             stamp["v"] = ("a", 2)
         assert out.result(timeout=5) == code
