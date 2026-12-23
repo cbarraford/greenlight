@@ -422,6 +422,16 @@ def test_deploy_takes_the_fetched_ref_over_a_local_one_of_the_same_name(git_skil
     assert update.deploy(wait=1)["did"] == "deployed" and _git_at(skill, "rev-parse", "HEAD") == new
 
 
+@pytest.mark.parametrize("switch", [["checkout", "-q", "-b", "side"], ["checkout", "-q", "--orphan", "side"]], ids=["branch", "orphan"])
+def test_deploy_leaves_another_branch_that_has_no_fetched_ref(git_skill, switch):
+    """The branch is checked first: without the ref, or without a commit at HEAD, that checkout is still just left alone."""
+    _, skill = git_skill
+    _git_at(skill, "config", "remote.origin.fetch", "+refs/heads/other*:refs/remotes/origin/other*")
+    _git_at(skill, "update-ref", "-d", "refs/remotes/origin/main")
+    _git_at(skill, *switch)
+    assert update.deploy(wait=1) == {"ok": True, "did": "skip", "managed": "git", "why": "branch"}
+
+
 def test_deploy_never_overwrites_an_ignored_file(git_skill):
     origin, skill = git_skill
     new = _commit(origin, "memory/\n", ".gitignore")

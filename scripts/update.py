@@ -436,12 +436,13 @@ def deploy(wait: float = 600.0) -> dict[str, Any]:
     return {"ok": True, "did": "deployed", "version": sha, "previous": cur}
 
 
-def _git_blocked(src: Path, branch: str, sha: str) -> str | None:
-    """Why the checkout can't be fast-forwarded to sha: not on branch ("" when detached), edited, or with commits of its own."""
+def _git_blocked(src: Path, branch: str, rev: str) -> str | None:
+    """Why the checkout can't be fast-forwarded to rev: not on branch ("" when detached), edited, or with commits of its own."""
     if _git(src, "branch", "--show-current") != branch:
         return "branch"
     if _git(src, "status", "--porcelain", "--untracked-files=no"):
         return "dirty"
+    sha = _git(src, "rev-parse", f"{rev}^{{commit}}")  # after the branch check: a checkout on another branch may not have rev
     try:
         _git(src, "merge-base", "--is-ancestor", "HEAD", sha, out=False)
     except UpdateError:
@@ -457,9 +458,10 @@ def _deploy_git(src: Path, ref: str, wait: float) -> dict[str, Any]:
     if branch:
         _git(src, "fetch", "-q", remote, out=False)
     # in full: a local branch or tag may be called "origin/main" too, and git would take that one
-    head, sha = (_git(src, "rev-parse", f"{r}^{{commit}}") for r in ("HEAD", f"refs/remotes/{ref}" if branch else ref))
-    if why := _git_blocked(src, branch or ref, sha):
+    target = f"refs/remotes/{ref}" if branch else ref
+    if why := _git_blocked(src, branch or ref, target):
         return {"ok": True, "did": "skip", "managed": "git", "why": why}
+    head, sha = (_git(src, "rev-parse", f"{r}^{{commit}}") for r in ("HEAD", target))
     if head == sha:
         return {"ok": True, "did": "current", "version": sha[:8]}
     with tempfile.TemporaryDirectory(prefix="gl-deploy-") as t:
