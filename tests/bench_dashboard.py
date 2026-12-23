@@ -156,12 +156,20 @@ def measure(dash, args):
                 assert facts["puck"]["name"] == "ws-0" and facts["git"]["commits"] and facts["mr_live"]["pipeline"] == "success"
                 return facts
             frame = dash.snapshot(full=True, live=live, only_name="ws-0")
-            return next(p for p in frame["pucks"] if p["name"] == "ws-0")
+            puck = next(p for p in frame["pucks"] if p["name"] == "ws-0")
+            if args.thumb_kib:
+                assert puck["mr"]["verify"]["thumbs"]
+            return puck
         frame = dash._frame(True)
         assert len(frame["pucks"]) == args.rows
         assert len(frame["basement"]["trees"]) == args.rows + (min(4, args.rows) if args.native else 0)
         if args.thumb_kib:
-            assert all(p["mr"]["verify"]["thumbs"] for p in frame["pucks"])
+            assert all(
+                p["mr"]["verify"].get("screenshots")
+                and "thumbs" not in p["mr"]["verify"]
+                and "thumbs_hash" not in p["mr"]["verify"]
+                for p in frame["pucks"]
+            )
         return json.dumps(dash._encode_delta_frame(frame, state, with_trees=True))
 
     with ExitStack() as stack:
