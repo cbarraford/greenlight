@@ -694,7 +694,7 @@ MR_REF_RE = re.compile(r"^(?:(?P<proj>[\w.-]+(?:/[\w.-]+)+))?(?P<sigil>[#!])(?P<
 
 def _named(rows):
     """Copies of the scan rows a card can belong to (a damaged last.json can hold others)."""
-    return [dict(r) for r in rows or () if isinstance(r, dict) and r.get("id") and r.get("name")]
+    return [dict(r) for r in (rows if isinstance(rows, list) else ()) if isinstance(r, dict) and r.get("id") and r.get("name")]
 
 
 def _scan_rows(rows=None):

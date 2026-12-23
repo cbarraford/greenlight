@@ -107,9 +107,12 @@ def lost(old, new, at=""):
         return [x for k, v in old.items() for x in (lost(v, new[k], f"{at}/{k}") if k in new else [f"{at}/{k}"])]
     if isinstance(old, list) and isinstance(new, list):
         left, gone = list(new), []
-        for o in old:  # each survivor stands for one item only
-            i = next((i for i, n in enumerate(left) if not lost(o, n)), None)
-            gone += [f"{at}: {o!r}"] if i is None else (left.pop(i), [])[1]
+        for o in sorted(old, key=lambda o: -len(repr(o))):  # each survivor stands for one item only: the fullest choose first
+            fits = [i for i, n in enumerate(left) if not lost(o, n)]
+            if fits:
+                left.pop(next((i for i in fits if left[i] == o), fits[0]))
+            else:
+                gone.append(f"{at}: {o!r}")
         return gone
     return [] if old is None or (type(old), old) == (type(new), new) else [f"{at}: {old!r} -> {new!r}"]  # null held nothing: a default may fill it
 
@@ -139,6 +142,7 @@ def test_lost_sees_what_went_missing():
     assert lost({"a": 1}, {}) == ["/a"]
     assert lost({"a": [1, 2]}, {"a": [2]}) == ["/a: 1"]
     assert lost({"a": {"b": 1}}, {"a": {"b": 2}}) == ["/a/b: 1 -> 2"]
+    assert lost([{"a": 1}, {"a": 1, "b": 2}], [{"a": 1, "b": 2}, {"a": 1}]) == [] == lost([{}, {"a": 1}], [{"a": 1}, {}])
     assert lost([1, 1], [1]) == [": 1"] and lost({"a": True}, {"a": 1}) == ["/a: True -> 1"]
 
 
@@ -308,7 +312,7 @@ def test_set_aside_keeps_only_what_cannot_be_read(tmp_path):
         assert state_io.set_aside(f) is None
     f.write_text("[1]")
     assert state_io.set_aside(f, lambda data: isinstance(data, list)) is None
-    for raw in (b"[1]", b'{"a": 1', b'{"a": "\xff"}'):  # the last: JSON, but no reader can decode it
+    for raw in (b"[1]", b"false", b"0", b'{"a": 1', b'{"a": "\xff"}'):  # the last: JSON, but no reader can decode it
         f.write_bytes(raw)
         kept = state_io.set_aside(f)
         assert kept and kept.read_bytes() == raw and f.exists()
@@ -340,10 +344,12 @@ def test_a_full_send_file_of_the_wrong_shape_is_kept(gl_home, tmp_path):
 def test_a_torn_repo_list_is_kept(gl_home, tmp_path):
     import ade_basement
     f = gl_home / "repos.json"
-    f.write_text('["/old",')
-    ade_basement.remember(str(tmp_path))
-    assert json.loads(f.read_text()) == [str(tmp_path)]
-    assert [k.read_text() for k in gl_home.glob("repos.json.unreadable-*")] == ['["/old",']
+    texts = ['["/old",', '[{"path": "/old"}, 7]']
+    for text in texts:
+        f.write_text(text)
+        ade_basement.remember(str(tmp_path))
+        assert json.loads(f.read_text()) == [str(tmp_path)]
+    assert sorted(k.read_text() for k in gl_home.glob("repos.json.unreadable-*")) == sorted(texts)
 
 
 ODD = {"id": "t-12345678", "text": "keep", "history": "called the vendor", "links": ["fix", {"mr": "!42"}], "due": 5}
@@ -360,7 +366,11 @@ def test_odd_task_fields_outlive_other_writes(gl_home):
     tasks.add_note(ODD["id"], "Still on it")  # this one replaces the text that stood where the history goes
     task = json.loads(f.read_text())["tasks"][0]
     assert [h["note"] for h in task["history"]] == ["Still on it"] and task["links"] == ODD["links"]
-    assert task["unreadable"] == {"history": "called the vendor"}
+    assert task["unreadable"] == [{"history": "called the vendor"}]
+    for was, kept in ((task["unreadable"], task["unreadable"]), ({"history": "older"}, [{"history": "older"}]), ("x", ["x"])):
+        f.write_text(json.dumps({"tasks": [ODD | {"unreadable": was}]}))
+        tasks.add_note(ODD["id"], "Again")  # a second repair keeps what the first one kept
+        assert json.loads(f.read_text())["tasks"][0]["unreadable"] == [*kept, {"history": "called the vendor"}]
 
 
 def test_a_task_write_stops_when_the_ledger_cannot_be_read_again(gl_home):
@@ -394,13 +404,14 @@ def test_tick_starts_only_whole_automations(gl_home):
 
 def test_an_edit_that_repairs_an_automation_leaves_it_off(gl_home, monkeypatch, capsys):
     import auto
-    (gl_home / "automations.json").write_text('{"daily": false, "mine": {"schedule": "0 3 * * *", "prompt": "p"}}')
-    for name in ("daily", "mine"):
+    (gl_home / "automations.json").write_text(json.dumps({
+        "daily": False, "half": {"schedule": "* * * * *"}, "nothing": None, "mine": {"schedule": "0 3 * * *", "prompt": "p"}}))
+    for name in ("daily", "half", "nothing", "mine"):
         monkeypatch.setattr("sys.argv", ["auto.py", "edit", name, "--schedule", "* * * * *", "--prompt", "p"])
         auto.main()
     capsys.readouterr()
     saved = json.loads((gl_home / "automations.json").read_text())
-    assert saved["daily"]["enabled"] is False and saved["mine"].get("enabled", True)
+    assert {name: a["enabled"] for name, a in saved.items()} == {"daily": False, "half": False, "nothing": False, "mine": True}
 
 
 def test_a_damaged_run_record_hides_no_other(gl_home, monkeypatch, capsys):
@@ -408,16 +419,29 @@ def test_a_damaged_run_record_hides_no_other(gl_home, monkeypatch, capsys):
     (gl_home / "auto").mkdir(exist_ok=True)
     ts = 1796800000
     rows = [{"name": "first", "ts": ts, "status": "ok", "secs": 3, "summary": "fine"}, {"name": "number", "ts": ts, "summary": 42},
-            {"name": "far", "ts": 10 ** 30}, {"ts": ts}, ["x"], None, {"name": "last", "ts": ts}]
+            {"name": "far", "ts": 10 ** 30}, *[{"name": "undated", "ts": None}] * 20, {"ts": ts}, {"name": 7, "ts": ts}, ["x"], None,
+            {"name": "last", "ts": ts}]
     (gl_home / "auto" / "runs.jsonl").write_bytes(b"\n".join(json.dumps(r).encode() for r in rows) + b'\n{"name": "\xff')
     monkeypatch.setattr("sys.argv", ["auto.py", "runs"])
     auto.main()
     assert [line.split()[2] for line in capsys.readouterr().out.splitlines()] == ["first", "number", "last"]
 
 
-def test_odd_receipts_are_never_a_pass():
+def test_a_receipt_counts_only_for_a_commit_it_names(gl_home):
+    f, head, mr = gl_home / "verify.json", "c" * 40, {"iid": 1, "sha": "c" * 40}
+    import greenlight
     from gl_core import verify_store
-    status = lambda rec: verify_store.verify_status("a/b", 1, "c" * 40, verifications_fn=lambda: {"a/b#1": rec})
-    assert status("pass") is None and status(None) is None
-    assert status({"verdict": "pass", "sha": 7, "round": "unknown"})["phase"] != "pass"
-    assert status({"verdict": "pass", "sha": "c" * 40, "round": "x"})["phase"] == "pass"
+    for rec in ("pass", None, *({"verdict": "pass", "sha": sha, "round": "unknown"} for sha in (7, 0, False, ["c"]))):
+        f.write_text(json.dumps({"a/b#1": rec}))
+        assert greenlight.verify_status("a/b", 1, head) is None, rec
+        assert (greenlight._check_verify("a/b", dict(mr)) or ["passed"])[0] == "agent", rec
+    for odd in ("x", [], float("inf")):  # a round nobody can count is the first one; the commit still holds
+        assert verify_store.verify_status("a/b", 1, head, verifications_fn=lambda odd=odd: {
+            "a/b#1": {"verdict": "pass", "sha": head, "round": odd}})["phase"] == "pass"
+
+
+def test_a_scan_file_whose_rows_are_no_list_reads_as_empty(gl_home):
+    import ws_state
+    for text in ('{"rows": 1}', "[]", '{"rows": ["x", {"id": "1"}]}'):
+        (gl_home / "last.json").write_text(text)
+        assert ws_state._scan_rows() == [] and ws_state.current_key("fix-auth") == "fix-auth"

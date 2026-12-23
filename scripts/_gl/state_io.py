@@ -215,7 +215,7 @@ def set_aside(path: str | Path, whole: Callable[[Any], bool] = _is_object) -> Pa
         return None
     with contextlib.suppress(ValueError):
         data = json.loads(raw.decode("utf-8"))
-        if not data or whole(data):
+        if data in ({}, []) or whole(data):
             return None
     kept = p.with_name(f"{p.name}.unreadable-{time.time_ns()}")
     shutil.copy2(p, kept)

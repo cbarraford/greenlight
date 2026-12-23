@@ -98,6 +98,8 @@ def runnable(a):
 def run_line(r):
     """One line for a saved run; None for a record that isn't one (torn, hand-edited)."""
     try:
+        if not (r["name"] and isinstance(r["name"], str) and isinstance(r["ts"], int | float)):
+            return None
         return (f"{time.strftime('%m-%d %H:%M', time.localtime(r['ts']))} {r['name']:24} {str(r.get('status') or '?'):8}"
                 f" {str(r.get('engine') or ''):6} {r.get('secs') or 0}s  {str(r.get('summary') or '')[-80:]!r}")
     except (AttributeError, KeyError, TypeError, ValueError, OverflowError, OSError):
@@ -567,8 +569,9 @@ def main():
             sys.exit(str(e))
         if (cmd == "add") == (name in autos):
             sys.exit(f"{name}: {'already exists' if cmd == 'add' else 'no such automation'}")
-        had = autos.get(name, {"enabled": True})
-        a = (had if isinstance(had, dict) else {"enabled": False}) | {k: opt(k) for k in OPTS if opt(k) is not None}
+        had = autos.get(name)
+        # one that was broken never ran: repairing it doesn't start it
+        a = {"enabled": cmd == "add" or runnable(had)} | (had if isinstance(had, dict) else {}) | {k: opt(k) for k in OPTS if opt(k) is not None}
         if "--enabled" in args or "--disabled" in args:
             a["enabled"] = "--enabled" in args
         if "--orchestrator" in args:

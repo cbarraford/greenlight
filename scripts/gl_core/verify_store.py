@@ -54,7 +54,7 @@ def verify_phase(verdict: Any, stale: bool, rnd: int, rec: dict[str, Any] | None
 def _round_of(rec: dict[str, Any]) -> int:
     try:
         return int(rec.get("round") or 0)
-    except (TypeError, ValueError):  # a receipt edited by hand
+    except (TypeError, ValueError, OverflowError):  # a receipt edited by hand
         return 0
 
 
@@ -72,8 +72,10 @@ def verify_status(
     rec = verifications_fn().get(f"{project}#{iid}")
     if not rec or not isinstance(rec, dict):
         return None
+    if rec.get("sha") is not None and not isinstance(rec["sha"], str):  # it names no commit, so it proves none
+        return None
     sha, rnd = rec.get("sha"), _round_of(rec)
-    stale = bool(head_sha and sha and not (isinstance(sha, str) and (head_sha.startswith(sha) or sha.startswith(head_sha))))
+    stale = bool(head_sha and sha and not (head_sha.startswith(sha) or sha.startswith(head_sha)))
     out = {**rec, "stale": stale, "phase": verify_phase(rec.get("verdict"), stale, rnd, rec), "max_rounds": VERIFY_MAX_ROUNDS}
     if workspace and out["phase"] == "pass" and lifestage_mod is not None and verify_grade_mod is not None:
         pins = (lifestage_mod.scenarios_for(workspace) or {}).get("items", ())

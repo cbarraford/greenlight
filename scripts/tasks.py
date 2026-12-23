@@ -425,7 +425,7 @@ def _as_written(rec: dict[str, Any], raw: dict[str, Any]) -> dict[str, Any]:
             odd[k] = v
     if odd:
         was = rec.get("unreadable")
-        out["unreadable"] = {**(was if isinstance(was, dict) else {}), **odd}
+        out["unreadable"] = [*(was if isinstance(was, list) else [] if was is None else [was]), odd]
     return out
 
 
