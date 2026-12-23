@@ -284,7 +284,8 @@ def test_a_scan_replaces_a_damaged_last_scan(home):
     whole = next(r for r in good["rows"] if r["name"] == "fix-auth")
     bad_rows = [1, {"id": "x"}, [{"id": ["a"], "name": "w", "next": {"step": "a", "owner": "b"}}],
                 *([whole | odd] for odd in ({"name": 7}, {"project": ["a"]}, {"mr": 7}, {"mr": {"iid": ["a"]}}, {"next": "x"}, {"card": ["a"]},
-                                             {"agent": None}, {"name": None}, *({"next": whole["next"] | {k: None}} for k in ("step", "action", "owner"))))]
+                                             {"agent": None}, {"name": None}, {"agent": None, "next": whole["next"] | {"hidden": True}},
+                                             {"mr": whole["mr"] | {"verify": {"verdict": "pass", "grade": {"average": 10 ** 400}}}}, *({"next": whole["next"] | {k: None}} for k in ("step", "action", "owner"))))]
     for args in ((), ("--workspace", wt)):
         for rows in bad_rows:
             (home.path / "last.json").write_text(json.dumps(newer | {"rows": rows}))
@@ -301,9 +302,29 @@ def test_a_finished_scan_is_reused_only_when_every_row_shows(home):
     home.run("greenlight", "scan")
     good = home.json("last.json")
     assert set(rows_of(home)) == set(BRANCHES) and home.json("last.json")["scan_id"] == good["scan_id"], "a whole one is"
-    rows = [r | {"next": r["next"] | {"step": None}} if r["name"] == "fix-auth" else r for r in good["rows"]]
-    (home.path / "last.json").write_text(json.dumps(good | {"rows": rows}))
-    assert set(rows_of(home)) == set(BRANCHES) and home.json("last.json")["scan_id"] != good["scan_id"]
+    for drop in ((), ("whole",)):  # the second: a scan.done from before it said so
+        good, done = home.json("last.json"), json.loads((home.path / "scan.done").read_text())
+        rows = [r | {"next": r["next"] | {"step": None}} if r["name"] == "fix-auth" else r for r in good["rows"]]
+        (home.path / "last.json").write_text(json.dumps(good | {"rows": rows}))
+        (home.path / "scan.done").write_text(json.dumps({k: v for k, v in done.items() if k not in drop}))
+        assert set(rows_of(home)) == set(BRANCHES) and home.json("last.json")["scan_id"] != good["scan_id"], drop
+
+
+@pytest.mark.parametrize("home", ["2026-12"], indirect=True)
+def test_one_odd_fresh_row_does_not_excuse_a_damaged_saved_one(home, monkeypatch):
+    import greenlight
+    home.run("greenlight", "scan")
+    good = home.json("last.json")
+    monkeypatch.setattr(greenlight, "STATE", home.path)
+    one, two, three = good["rows"]
+    def broken(r):
+        return r | {"next": r["next"] | {"step": None}}
+    older = {"scan_clock_id": "c", "scan_started_ns": 1, "scan_id": "real"}
+    for saved, fresh, wins in (([one, broken(two), three], [broken(one), two, three], True), ([one, broken(two), three], [one, three], True),
+                               ([broken(one), two, three], [broken(one), two, three], False), ([one, two, three], [one, two, three], False)):
+        (home.path / "last.json").write_text(json.dumps(older | {"scan_id": "saved", "scan_started_ns": 2, "rows": saved}))
+        assert greenlight.keep(older | {"rows": fresh}) is wins
+        assert home.json("last.json")["scan_id"] == ("real" if wins else "saved")
 
 
 @pytest.mark.parametrize("home", ["2026-12"], indirect=True)
@@ -368,7 +389,8 @@ def test_a_row_carried_over_a_failed_read_comes_from_a_whole_one(home):
     good = home.json("last.json")
     glab = home.root / "bin" / "glab"
     glab.write_text(glab.read_text().replace("url = sys.argv[-1]\n", "url = sys.argv[-1]\nif '/merge_requests/42' in url: sys.exit('HTTP 502 Bad Gateway')\n"))
-    for bad, title in (({}, "Kept"), ({"goal": 7}, None), ({"next": {"step": "ready", "owner": None}}, None)):
+    for bad, title in (({}, "Kept"), ({"goal": 7}, None), ({"next": {"step": "ready", "owner": None}}, None),
+                       ({"next": {"step": "ready", "owner": "agent", "action": None}}, None)):
         (home.path / "mr_cache.json").unlink(missing_ok=True)
         rows = [r | {"mr": r["mr"] | {"title": "Kept"}} | bad if r["name"] == "fix-auth" else r for r in good["rows"]]
         (home.path / "last.json").write_text(json.dumps(good | {"rows": rows}))
@@ -394,7 +416,7 @@ def test_repairing_an_automation_does_not_start_it(home):
 @pytest.mark.parametrize("home", ["dirty"], indirect=True)
 def test_an_automation_switched_off_by_an_odd_value_stays_off(home):
     """Listed off, repaired off, and the real tick starts none of it; its precheck leaves a mark when it does run."""
-    odd = ("false", "off", None, 0, 7, "", [], ["x"], {"a": 1})
+    odd = ("false", "off", "1", " TRUE ", None, 0, 7, "", [], ["x"], {"a": 1})
     due = {"prompt": "p", "cwd": str(home.root)}
     def entry(name, **kw):
         return due | {"precheck": f"touch {home.root / (name + '.ran')}; exit 1"} | kw
@@ -417,11 +439,14 @@ def test_an_automation_switched_off_by_an_odd_value_stays_off(home):
 
 def test_every_reader_agrees_an_odd_value_is_off(gl_home):
     import brief
+    import diag
     import microtick
     for value, on in ((True, True), (1, True), ("true", True), ("false", False), (None, False), ("x", False), ([1], False)):
         autos = {"greenlight": {"kind": "orchestrator", "schedule": "*/5 * * * *", "enabled": value}}
         (gl_home / "automations.json").write_text(json.dumps(autos))
         assert microtick.orchestrator_enabled() is on and bool(brief._collect_enabled_automations(autos)) is on, value
+        checks = {c["check"]: c for c in diag.doctor(quick=True)["checks"]}
+        assert ("auto_timer" in checks) is on and (checks.get("tick_driver", {}).get("state") == "timer") is on, value
 
 
 # ---- torn files: a crash mid-write, or JSON of the wrong shape

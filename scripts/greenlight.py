@@ -2679,14 +2679,16 @@ def _showable(r):
     """A saved row with everything a scan's output needs, so it can stand in for a fresh one."""
     import conflict_radar  # noqa: PLC0415
     try:
-        return _whole_row(r) and isinstance(r["next"].get("action"), str) and bool(_report.render_report({"rows": [r]}, overlap_short_fn=conflict_radar.short))
-    except (AttributeError, KeyError, TypeError, ValueError):
+        seen = r | {"next": {k: v for k, v in r["next"].items() if k != "hidden"}}  # the report would skip a hidden row unread
+        return _whole_row(r) and isinstance(r["next"].get("action"), str) and bool(_report.render_report({"rows": [seen]}, overlap_short_fn=conflict_radar.short))
+    except (ArithmeticError, AttributeError, KeyError, TypeError, ValueError):
         return False
 
 
 def _damaged(saved, real):
-    """Whether saved rows miss something a scan's output needs that the `real` scan's rows all have: they'd hide a workspace."""
-    return all(map(_showable, real)) and not all(map(_showable, saved))
+    """Whether a saved row can't be shown where the `real` scan can show that workspace (or, not having it, any other)."""
+    shows = {r["id"]: _showable(r) for r in real}
+    return any(not _showable(r) and shows.get(r["id"], any(shows.values())) for r in saved)
 
 
 def _saved_scan():
@@ -2837,7 +2839,7 @@ def _reusable_scan(asked, waited, asked_ns=None, clock=None):
     last, whole = _saved_scan()
     if not isinstance(done, dict) or not whole or last.get("scan_id") != done.get("scan_id"):
         return None
-    if done.get("whole") and not all(map(_showable, last["rows"])):  # damaged since that scan saved it
+    if done.get("whole", True) and not all(map(_showable, last["rows"])):  # damaged since that scan saved it
         return None
     finished = float(done.get("finished") or 0)
     fresh = float(CONFIG.get("scan_fresh_secs", 0) or 0)
@@ -3190,7 +3192,7 @@ def stack_context(listed, failed, pairs):
 def _previous_scan():
     """-> (last.json as a dict, its rows by worktree id)."""
     prev, _ = _saved_scan()
-    return prev, {r["id"]: r for r in prev.get("rows") or [] if _whole_row(r)}
+    return prev, {r["id"]: r for r in prev.get("rows") or [] if _showable(r)}  # carried forward, a damaged one would hide its workspace
 
 
 def _whole_row(r):
