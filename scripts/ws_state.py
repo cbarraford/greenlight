@@ -701,7 +701,7 @@ def _scan_rows(rows=None):
     if rows is None:
         try:
             rows = json.loads((_state() / "last.json").read_text()).get("rows") or []
-        except (OSError, ValueError):
+        except (OSError, ValueError, AttributeError):
             rows = []
     return keyed(_named(rows), migrate=False) if rows else []
 

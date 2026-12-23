@@ -409,19 +409,39 @@ def _usable(items: list[Any]) -> list[dict[str, Any]]:
         defaults: dict[str, Any] = {"text": "", "source": "chat", "status": "open", "done_when": "manual", "history": []}
         out.append({**t, **{k: v for k, v in defaults.items() if not isinstance(t.get(k), type(v))},
                     "links": links if isinstance(links, dict) else {}})
+        out[-1]["history"] = [h for h in out[-1]["history"] if isinstance(h, dict)]
     return out
 
 
-def _rest_of_ledger() -> tuple[dict[str, Any], list[Any]]:
-    """What tasks.json holds that isn't a usable task (other keys, other entries): written back as it was."""
+def _as_written(rec: dict[str, Any], raw: dict[str, Any]) -> dict[str, Any]:
+    """`rec` for the file: a field nobody changed keeps the value it had there, and an odd value that a change
+    replaces (see _usable) is kept under `unreadable`."""
+    shown = _usable([raw])[0]
+    out, odd = dict(rec), {}
+    for k, v in raw.items():
+        if k in rec and rec[k] == shown[k]:
+            out[k] = v
+        elif shown[k] != v and v is not None:
+            odd[k] = v
+    if odd:
+        was = rec.get("unreadable")
+        out["unreadable"] = {**(was if isinstance(was, dict) else {}), **odd}
+    return out
+
+
+def _ledger(recs: list[dict[str, Any]]) -> dict[str, Any]:
+    """tasks.json with `recs` in it, and whatever else it holds (other keys, entries that aren't tasks) as it was.
+    Raises when the file can't be read again: the caller holds the lock, and a write would lose those."""
     try:
         raw = json.loads(file().read_text())
-    except (OSError, ValueError):
-        return {}, []
-    if not isinstance(raw, dict):
-        return {}, []
-    items = raw.get("tasks")
-    return raw, [t for t in items if not _is_task(t)] if isinstance(items, list) else []
+    except FileNotFoundError:
+        raw = {}
+    items = raw.get("tasks") or []
+    was: dict[str, list[dict[str, Any]]] = {}
+    for t in filter(_is_task, items):
+        was.setdefault(t["id"], []).append(t)
+    tasks = [_as_written(r, was[r["id"]].pop(0)) if was.get(r["id"]) else r for r in recs]
+    return {**raw, "tasks": [*tasks, *(t for t in items if not _is_task(t))]}
 
 
 _TASKS_CACHE: tuple[str, tuple[int, int, int, int], str, list[dict[str, Any]]] | None = None
@@ -470,13 +490,13 @@ def _write_unlocked(recs: list[dict[str, Any]]) -> None:
     global _TASKS_CACHE
     _TASKS_CACHE = None
     f = file()
-    top, others = _rest_of_ledger()
+    data = _ledger(recs)
     tmp = f.with_name(f".{f.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
     try:
         fd = os.open(tmp, flags, 0o600)
         with os.fdopen(fd, "w") as fh:
-            json.dump({**top, "tasks": [*recs, *others]}, fh, indent=1)
+            json.dump(data, fh, indent=1)
             fh.write("\n")
         with contextlib.suppress(OSError):
             os.chmod(tmp, 0o600)  # guard against a restrictive umask

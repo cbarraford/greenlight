@@ -95,6 +95,15 @@ def runnable(a):
     return isinstance(a, dict) and isinstance(a.get("schedule"), str) and (a.get("kind") == "orchestrator" or isinstance(a.get("prompt"), str))
 
 
+def run_line(r):
+    """One line for a saved run; None for a record that isn't one (torn, hand-edited)."""
+    try:
+        return (f"{time.strftime('%m-%d %H:%M', time.localtime(r['ts']))} {r['name']:24} {str(r.get('status') or '?'):8}"
+                f" {str(r.get('engine') or ''):6} {r.get('secs') or 0}s  {str(r.get('summary') or '')[-80:]!r}")
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError, OSError):
+        return None
+
+
 def _ensure_private_dir(path):
     path.mkdir(parents=True, exist_ok=True, mode=0o700)
     with contextlib.suppress(OSError):
@@ -558,8 +567,8 @@ def main():
             sys.exit(str(e))
         if (cmd == "add") == (name in autos):
             sys.exit(f"{name}: {'already exists' if cmd == 'add' else 'no such automation'}")
-        had = autos.get(name)
-        a = (had if isinstance(had, dict) else {"enabled": True}) | {k: opt(k) for k in OPTS if opt(k) is not None}
+        had = autos.get(name, {"enabled": True})
+        a = (had if isinstance(had, dict) else {"enabled": False}) | {k: opt(k) for k in OPTS if opt(k) is not None}
         if "--enabled" in args or "--disabled" in args:
             a["enabled"] = "--enabled" in args
         if "--orchestrator" in args:
@@ -584,17 +593,14 @@ def main():
         execute(name)
     elif cmd == "runs":
         f = _dir() / "runs.jsonl"
-        rows = []
-        if f.exists():
-            for line in f.read_text().splitlines():
-                if line.strip():
-                    with contextlib.suppress(ValueError):
-                        r = json.loads(line)
-                        if isinstance(r, dict) and r.get("name") and isinstance(r.get("ts"), int | float):
-                            rows.append(r)
-        for r in [r for r in rows if not name or r["name"] == name][-20:]:
-            print(f"{time.strftime('%m-%d %H:%M', time.localtime(r['ts']))} {r['name']:24} {r.get('status') or '?':8}"
-                  f" {r.get('engine') or '':6} {r.get('secs') or 0}s  {(r.get('summary') or '')[-80:]!r}")
+        shown = []
+        for line in f.read_text(errors="replace").splitlines() if f.exists() else ():
+            with contextlib.suppress(ValueError):
+                r = json.loads(line)
+                if (text := run_line(r)) and (not name or r["name"] == name):
+                    shown.append(text)
+        if shown:
+            print("\n".join(shown[-20:]))
     elif cmd == "tick":
         tick()
     elif cmd == "watch":

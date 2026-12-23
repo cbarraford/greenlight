@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from unittest import mock
 
 import pytest
 from conftest import ROOT, SCRIPTS
@@ -105,8 +106,12 @@ def lost(old, new, at=""):
     if isinstance(old, dict) and isinstance(new, dict):
         return [x for k, v in old.items() for x in (lost(v, new[k], f"{at}/{k}") if k in new else [f"{at}/{k}"])]
     if isinstance(old, list) and isinstance(new, list):
-        return [f"{at}: {o!r}" for o in old if all(lost(o, n) for n in new)]
-    return [] if old == new or old is None else [f"{at}: {old!r} -> {new!r}"]  # null held nothing: a default may fill it
+        left, gone = list(new), []
+        for o in old:  # each survivor stands for one item only
+            i = next((i for i, n in enumerate(left) if not lost(o, n)), None)
+            gone += [f"{at}: {o!r}"] if i is None else (left.pop(i), [])[1]
+        return gone
+    return [] if old is None or (type(old), old) == (type(new), new) else [f"{at}: {old!r} -> {new!r}"]  # null held nothing: a default may fill it
 
 
 def snapshot(home):
@@ -134,6 +139,7 @@ def test_lost_sees_what_went_missing():
     assert lost({"a": 1}, {}) == ["/a"]
     assert lost({"a": [1, 2]}, {"a": [2]}) == ["/a: 1"]
     assert lost({"a": {"b": 1}}, {"a": {"b": 2}}) == ["/a/b: 1 -> 2"]
+    assert lost([1, 1], [1]) == [": 1"] and lost({"a": True}, {"a": 1}) == ["/a: True -> 1"]
 
 
 def test_fixtures_cover_the_state_files():
@@ -157,7 +163,7 @@ def test_loads_without_a_crash_or_a_loss(home):
     assert_kept(before, snapshot(home))
     assert (home.path / "goals.json").read_bytes() == goals, "reading never rewrites the goals"
     aside = {f.name.split(".json")[0] for f in home.path.rglob("*.unreadable-*")}
-    assert aside == ({"add-metrics", "retry-queue"} if home.name == "dirty" else set()), "only its cut card and the one that is a list"
+    assert aside == ({"add-metrics"} if home.name == "dirty" else set()), "only its card cut in half (the other holds an empty list)"
 
 
 @pytest.mark.parametrize("home", NAMES, indirect=True)
@@ -179,6 +185,7 @@ def test_writers_keep_what_they_do_not_own(home):
     home.run("greenlight", "scan")
     home.run("greenlight", "ade", "worktree", "set", "--worktree", f"id:{wt}", "--comment", "A new goal")
     home.run("greenlight", "verify", "acme/widgets", "44", "fail", "--sha", "c" * 40, "--defect", "It crashes")
+    home.run("greenlight", "verify", "acme/widgets", "43", "fail", "--sha", SHAS[43], "--defect", "It hangs")
     home.run("tasks", "add", "A new task")
     home.run("auto", "add", "new-one", "--schedule", "0 3 31 2 *", "--prompt", "p")
     home.run("ws_state", "set", "fix-auth", "--decision", "A new decision")
@@ -186,7 +193,7 @@ def test_writers_keep_what_they_do_not_own(home):
     home.run("fullsend", "on", "retry-queue")
     after = snapshot(home)
     assert after["goals.json"][str(wt)] == "A new goal"
-    assert after["verify.json"]["acme/widgets#44"]["verdict"] == "fail"
+    assert {after["verify.json"][f"acme/widgets#{n}"]["verdict"] for n in (43, 44)} == {"fail"}
     assert "A new task" in [t["text"] for t in after["tasks.json"]["tasks"] if isinstance(t, dict)]
     assert after["automations.json"]["new-one"]["prompt"] == "p"
     assert "A new decision" in after["state/fix-auth.json"]["decisions_made"]
@@ -194,15 +201,13 @@ def test_writers_keep_what_they_do_not_own(home):
     assert str(wt) in after["fullsend.json"]["members"]
     # what these commands replaced on purpose
     before["goals.json"].pop(str(wt), None)
-    before["verify.json"].pop("acme/widgets#44", None)
+    for n in (43, 44):
+        before["verify.json"].pop(f"acme/widgets#{n}", None)
     for key in ("full_send", "orchestrator"):
         before["config.json"].pop(key, None)
     before.pop("state/retry-queue.json", None)
     if before["fullsend.json"]:  # an entry broken by hand is no member (fullsend.load)
         before["fullsend.json"]["members"] = {k: v for k, v in before["fullsend.json"]["members"].items() if isinstance(v, dict) and v}
-    for t in (before["tasks.json"] or {}).get("tasks", ()):
-        if isinstance(t, dict) and isinstance(t.get("links"), list):
-            t["links"] = {"workspaces": t["links"]}  # the one shape that is rewritten: same names, where readers look
     assert_kept(before, after)
 
 
@@ -297,14 +302,18 @@ def test_unreadable_files_are_never_replaced(home, damage):
 def test_set_aside_keeps_only_what_cannot_be_read(tmp_path):
     from _gl import state_io
     f = tmp_path / "x.json"
-    for text in (None, "", "{}", '{"a": 1}'):
+    for text in (None, "", "{}", "[]", '{"a": 1}'):
         if text is not None:
             f.write_text(text)
         assert state_io.set_aside(f) is None
     f.write_text("[1]")
-    assert state_io.set_aside(f, list) is None
-    kept = state_io.set_aside(f)
-    assert kept and kept.read_text() == "[1]" and not f.exists()
+    assert state_io.set_aside(f, lambda data: isinstance(data, list)) is None
+    for raw in (b"[1]", b'{"a": 1', b'{"a": "\xff"}'):  # the last: JSON, but no reader can decode it
+        f.write_bytes(raw)
+        kept = state_io.set_aside(f)
+        assert kept and kept.read_bytes() == raw and f.exists()
+    with pytest.raises(IsADirectoryError):  # there but unreadable: the writer stops
+        state_io.set_aside(tmp_path)
 
 
 def test_a_mistyped_setting_falls_back_to_its_default(gl_home):
@@ -313,3 +322,102 @@ def test_a_mistyped_setting_falls_back_to_its_default(gl_home):
     cfg = config_store.config()
     assert cfg["adopt"] == config_store.DEFAULTS["adopt"] and cfg["auto_merge"] is False
     assert cfg["merge_method"] == "squash" and cfg["mine"] == 1
+
+
+def test_a_full_send_file_of_the_wrong_shape_is_kept(gl_home, tmp_path):
+    import fullsend
+    f = gl_home / "fullsend.json"
+    for text in ('{"members": [{"name": "old"}], "version": 2}', '{"members": {"/old": "yes"}}', '{"members": {"/ol'):
+        f.write_text(text)
+        fullsend.set_member(str(tmp_path), "new", "new", True)
+        assert list(json.loads(f.read_text())["members"]) == [str(tmp_path.resolve())]
+        assert text in [k.read_text() for k in gl_home.glob("fullsend.json.unreadable-*")]
+    kept = len(list(gl_home.glob("fullsend.json.unreadable-*")))
+    fullsend.set_member(str(tmp_path), "new", "new", False)
+    assert len(list(gl_home.glob("fullsend.json.unreadable-*"))) == kept, "a whole file leaves no copy"
+
+
+def test_a_torn_repo_list_is_kept(gl_home, tmp_path):
+    import ade_basement
+    f = gl_home / "repos.json"
+    f.write_text('["/old",')
+    ade_basement.remember(str(tmp_path))
+    assert json.loads(f.read_text()) == [str(tmp_path)]
+    assert [k.read_text() for k in gl_home.glob("repos.json.unreadable-*")] == ['["/old",']
+
+
+ODD = {"id": "t-12345678", "text": "keep", "history": "called the vendor", "links": ["fix", {"mr": "!42"}], "due": 5}
+
+
+def test_odd_task_fields_outlive_other_writes(gl_home):
+    import tasks
+    f = gl_home / "tasks.json"
+    f.write_text(json.dumps({"version": 2, "tasks": [ODD, dict(ODD, text="same id"), "a note"]}))
+    tasks.add("another")
+    data = json.loads(f.read_text())
+    assert not lost({"version": 2, "tasks": [ODD, dict(ODD, text="same id"), "a note"]}, data)
+    f.write_text(json.dumps({"tasks": [ODD]}))
+    tasks.add_note(ODD["id"], "Still on it")  # this one replaces the text that stood where the history goes
+    task = json.loads(f.read_text())["tasks"][0]
+    assert [h["note"] for h in task["history"]] == ["Still on it"] and task["links"] == ODD["links"]
+    assert task["unreadable"] == {"history": "called the vendor"}
+
+
+def test_a_task_write_stops_when_the_ledger_cannot_be_read_again(gl_home):
+    import tasks
+    f = gl_home / "tasks.json"
+    f.write_text(json.dumps({"tasks": ["keep me"]}))
+    before = f.read_bytes()
+    real, reads = Path.read_text, []
+
+    def second_read_fails(self, *a, **kw):
+        if self == f:
+            reads.append(1)
+            if len(reads) > 1:
+                raise PermissionError("no")
+        return real(self, *a, **kw)
+    with mock.patch.object(Path, "read_text", second_read_fails), pytest.raises(PermissionError):
+        tasks.add("another")
+    assert f.read_bytes() == before
+
+
+def test_tick_starts_only_whole_automations(gl_home):
+    import auto
+    due = {"schedule": "* * * * *"}
+    (gl_home / "automations.json").write_text(json.dumps({
+        "no-prompt": due, "text": "off", "nothing": None, "no-schedule": {"prompt": "p"}, "bad-cron": {"schedule": "x", "prompt": "p"},
+        "good": due | {"prompt": "p"}}))
+    with mock.patch.object(auto, "spawn") as spawn:
+        auto.tick()
+    assert [c.args for c in spawn.call_args_list] == [("good",)]
+
+
+def test_an_edit_that_repairs_an_automation_leaves_it_off(gl_home, monkeypatch, capsys):
+    import auto
+    (gl_home / "automations.json").write_text('{"daily": false, "mine": {"schedule": "0 3 * * *", "prompt": "p"}}')
+    for name in ("daily", "mine"):
+        monkeypatch.setattr("sys.argv", ["auto.py", "edit", name, "--schedule", "* * * * *", "--prompt", "p"])
+        auto.main()
+    capsys.readouterr()
+    saved = json.loads((gl_home / "automations.json").read_text())
+    assert saved["daily"]["enabled"] is False and saved["mine"].get("enabled", True)
+
+
+def test_a_damaged_run_record_hides_no_other(gl_home, monkeypatch, capsys):
+    import auto
+    (gl_home / "auto").mkdir(exist_ok=True)
+    ts = 1796800000
+    rows = [{"name": "first", "ts": ts, "status": "ok", "secs": 3, "summary": "fine"}, {"name": "number", "ts": ts, "summary": 42},
+            {"name": "far", "ts": 10 ** 30}, {"ts": ts}, ["x"], None, {"name": "last", "ts": ts}]
+    (gl_home / "auto" / "runs.jsonl").write_bytes(b"\n".join(json.dumps(r).encode() for r in rows) + b'\n{"name": "\xff')
+    monkeypatch.setattr("sys.argv", ["auto.py", "runs"])
+    auto.main()
+    assert [line.split()[2] for line in capsys.readouterr().out.splitlines()] == ["first", "number", "last"]
+
+
+def test_odd_receipts_are_never_a_pass():
+    from gl_core import verify_store
+    status = lambda rec: verify_store.verify_status("a/b", 1, "c" * 40, verifications_fn=lambda: {"a/b#1": rec})
+    assert status("pass") is None and status(None) is None
+    assert status({"verdict": "pass", "sha": 7, "round": "unknown"})["phase"] != "pass"
+    assert status({"verdict": "pass", "sha": "c" * 40, "round": "x"})["phase"] == "pass"

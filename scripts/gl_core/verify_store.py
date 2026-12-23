@@ -51,6 +51,13 @@ def verify_phase(verdict: Any, stale: bool, rnd: int, rec: dict[str, Any] | None
     return "verify"
 
 
+def _round_of(rec: dict[str, Any]) -> int:
+    try:
+        return int(rec.get("round") or 0)
+    except (TypeError, ValueError):  # a receipt edited by hand
+        return 0
+
+
 def verify_status(
     project: Any,
     iid: Any,
@@ -65,8 +72,8 @@ def verify_status(
     rec = verifications_fn().get(f"{project}#{iid}")
     if not rec or not isinstance(rec, dict):
         return None
-    sha, rnd = rec.get("sha"), int(rec.get("round") or 0)
-    stale = bool(head_sha and sha and not (head_sha.startswith(sha) or sha.startswith(head_sha)))
+    sha, rnd = rec.get("sha"), _round_of(rec)
+    stale = bool(head_sha and sha and not (isinstance(sha, str) and (head_sha.startswith(sha) or sha.startswith(head_sha))))
     out = {**rec, "stale": stale, "phase": verify_phase(rec.get("verdict"), stale, rnd, rec), "max_rounds": VERIFY_MAX_ROUNDS}
     if workspace and out["phase"] == "pass" and lifestage_mod is not None and verify_grade_mod is not None:
         pins = (lifestage_mod.scenarios_for(workspace) or {}).get("items", ())
@@ -175,7 +182,7 @@ def emit_verify_diag(project: Any, iid: Any, rec: dict[str, Any], *, diag_mod: A
         "mr_h": diag_mod.h(f"{project}#{iid}"),
         "repo_h": diag_mod.h(project),
         "verdict": rec.get("verdict") or "unknown",
-        "round": int(rec.get("round") or 0),
+        "round": _round_of(rec),
         "defects": len(rec.get("defects") or []),
         "unproven": len(rec.get("unproven") or []),
         "gates_ok": sum(1 for g in gates if isinstance(g, dict) and g.get("ok")),
@@ -333,7 +340,7 @@ def build_verify_rec(
         verdict, defs, unp, grading, str(provider or ""),
         graded=graded, verify_grade_mod=verify_grade_mod, waivable_fn=waivable_fn,
     )
-    last = int(prev.get("round") or 0) if prev.get("verdict") in ("fail", "uncertain") else 0
+    last = _round_of(prev) if prev.get("verdict") in ("fail", "uncertain") else 0
     rnd = 0 if final_verdict == "pass" else last if last and prev.get("sha") == (sha or "") else last + 1
     sum_text = summary.strip() or (grade["reason"] if grade else "")
     rec: dict[str, Any] = {
