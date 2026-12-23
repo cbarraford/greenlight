@@ -144,9 +144,11 @@ def test_a_connection_lost_midway_is_a_failure_not_a_short_board(net):
     workspace(beta, "far-fix")
     beta.lose_reply()
     assert boards(alpha, "--refresh")["beta"]["err"] == "unreachable"
-    beta.lose_reply()
+    beta.cut_reply()
     p = alpha.script("peers.py", "run", "beta", "--", "dash.py", "board", "--all", "--json")
-    assert p.returncode == 255 and not p.stdout
+    assert p.returncode == 255 and json.loads(p.stdout)["rows"]  # a whole board got here, and ssh still failed:
+    beta.cut_reply()
+    assert boards(alpha, "--refresh")["beta"]["err"] == "unreachable"  # so it isn't taken for beta's answer
     assert boards(alpha, "--refresh")["beta"]["rows"]
 
 
@@ -177,6 +179,11 @@ def test_a_dropped_shared_connection_is_replaced(net, monkeypatch):
     assert run("echo five").stdout == b"five\n" and beta.logins() == logins + 1
 
 
+def record(host, rid):
+    """The question's record in the host's decisions.jsonl."""
+    return next(r for r in map(json.loads, (host.state / "decisions.jsonl").read_text().splitlines()) if r["id"] == rid)
+
+
 ASK = "import decisions, sys; print(decisions.asked(sys.argv[1], 'ping', sys.argv[2], ['far-fix'], 'agent-waiting'))"
 
 
@@ -190,17 +197,15 @@ def test_an_answer_lands_once_on_the_host_that_asked(net):
     def send(text):
         return ssh(net, "beta", f"{SCRIPTS}/decisions.py answer", input=f'(Replying to your question: "{said}")\n{text}')
 
-    def record():
-        return next(json.loads(ln) for ln in (beta.state / "decisions.jsonl").read_text().splitlines() if json.loads(ln)["id"] == rid)
     beta.stop()
-    assert send("Keep them").returncode == 255 and record()["answer"] is None
+    assert send("Keep them").returncode == 255 and record(beta, rid)["answer"] is None
     beta.start()
     beta.lose_reply()
     lost = send("Keep them")
-    assert lost.returncode == 255 and not lost.stdout and record()["answer"] == "Keep them"
+    assert lost.returncode == 255 and not lost.stdout and record(beta, rid)["answer"] == "Keep them"
     again = send("Keep them")
     assert again.returncode == 0 and json.loads(again.stdout) == {"did": "chief", "id": rid}
-    assert json.loads(send("Drop them").stdout) == {"did": "stale", "why": "it was already answered"} and record()["answer"] == "Keep them"
+    assert json.loads(send("Drop them").stdout) == {"did": "stale", "why": "it was already answered"} and record(beta, rid)["answer"] == "Keep them"
 
 
 def test_a_reopen_round_trip(net):
@@ -210,20 +215,17 @@ def test_a_reopen_round_trip(net):
     rid = beta.py(ASK, "far-fix: still needed?", "far-fix")
     beta.py("import decisions; decisions.resolve('far-fix', 'merged')")
 
-    def record():
-        return next(json.loads(ln) for ln in (beta.state / "decisions.jsonl").read_text().splitlines() if json.loads(ln)["id"] == rid)
-
     def reopen():
         return ssh(net, "beta", f"{SCRIPTS}/decisions.py reopen", input=json.dumps({"record": rid, "key": "far-fix", "text": "far-fix: still needed?"}))
-    assert record()["closed"] == "resolved: merged"
+    assert record(beta, rid)["closed"] == "resolved: merged"
     beta.stop()
-    assert reopen().returncode == 255 and record()["closed"] == "resolved: merged"
+    assert reopen().returncode == 255 and record(beta, rid)["closed"] == "resolved: merged"
     beta.start()
     beta.lose_reply()
-    assert reopen().returncode == 255 and record()["closed"] is None and record()["user_reopened"] is True
+    assert reopen().returncode == 255 and record(beta, rid)["closed"] is None and record(beta, rid)["user_reopened"] is True
     assert json.loads(reopen().stdout) == {"ok": True, "id": rid, "key": "far-fix", "already_open": True}
     ssh(net, "beta", f"{SCRIPTS}/decisions.py answer", input='(Replying to your question: "far-fix: still needed?")\nNo')
-    assert record()["answer"] == "No"
+    assert record(beta, rid)["answer"] == "No"
     assert json.loads(reopen().stdout) == {"ok": False, "why": "not found or already answered"}
 
 
@@ -231,7 +233,29 @@ def test_the_harness_reaches_nothing_but_its_own_machines(net):
     """The fence itself: another host's name, loopback's own sshd included, is refused, and a command sees only the throwaway home."""
     for other in ("localhost", "127.0.0.1", "github.com", "gamma"):
         assert ssh(net, other, "echo reached").returncode == 255
-    p = ssh(net, "beta", 'env; hostname; python3 -c "import socket; print(socket.gethostname())"')
+    p = ssh(net, "beta", 'pwd; env; hostname; python3 -c "import socket; print(socket.gethostname())"')
+    assert p.stdout.startswith(f"{net['beta'].home}\n")  # and starts there: not in the account's home, as sshd does
     seen = dict(ln.split("=", 1) for ln in p.stdout.splitlines() if "=" in ln)
     assert seen["HOME"] == str(net["beta"].home) and seen["GREENLIGHT_HOME"] == str(net["beta"].state) and p.stdout.endswith("beta-box\n")
     assert set(seen) <= {"HOME", "PATH", "SHELL", "LANG", "PWD", "_", "SHLVL", "OLDPWD"} | {k for k in seen if k.startswith("GREENLIGHT_")}
+
+
+def test_nothing_is_left_running(net):
+    """A command goes on when its connection drops, as on a real host, and ends with the machines."""
+    beta = net["beta"]
+    p = subprocess.Popen([str(net.ssh), "beta", "echo $$ > ~/pid; exec sleep 60"], stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    ssh_loopback._wait("the command to start on beta", lambda: (beta.home / "pid").exists() and (beta.home / "pid").read_text().strip())
+    pid = int((beta.home / "pid").read_text())
+    beta.drop()
+    assert p.wait(5) == 255
+    os.kill(pid, 0)
+    net.close()
+
+    def gone():
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        return False
+    ssh_loopback._wait("the command to end", gone, 5)
+    assert not net.root.exists()

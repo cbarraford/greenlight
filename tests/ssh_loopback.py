@@ -3,7 +3,8 @@
 Each `Machine` is an unprivileged sshd on its own loopback port with a home, a hostname and a greenlight checkout of its own.
 Nothing here can reach a real host or your own greenlight state:
   - the `ssh` tests call (`Net.ssh`) reads only this net's config, whose catch-all entry refuses every other host name;
-  - every command an sshd here is asked for runs through its `shell` (ForceCommand): an empty environment, the throwaway HOME;
+  - every command an sshd here is asked for runs through its `shell` (ForceCommand): an empty environment, in the throwaway HOME.
+    sshd starts that through the account's login shell, which gets the same HOME, so it reads no startup file of yours;
   - `exec` gives the command it runs a throwaway HOME too.
 
     ssh_loopback.py exec <command…>       runs it beside one machine, `alpha` (Greenlight-ci --sshtest), and exits with its code
@@ -25,23 +26,33 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-ACTIONS = ("start", "stop", "drop", "freeze", "thaw", "refuse", "allow", "lose-reply")
+ACTIONS = ("start", "stop", "drop", "freeze", "thaw", "refuse", "allow", "lose-reply", "cut-reply")
 SBIN = os.pathsep.join(("/usr/sbin", "/usr/local/sbin", "/opt/homebrew/sbin", "/sbin"))
 
 # Every command runs here, whatever the client asked: none of the account's own environment, HOME or PATH comes along.
 SHELL_SRC = """#!/bin/sh
 cmd=${SSH_ORIGINAL_COMMAND:-true}
+cd %(home)s || exit 1  # sshd starts in the account's real home
+ps -o pgid= -p $$ >> %(root)s/groups  # what close() ends: a command outlives its dropped connection
 if [ -e %(root)s/lose-reply ]; then  # the command runs, then the connection goes before its reply does
   rm -f %(root)s/lose-reply
   %(env)s /bin/sh -c "$cmd" >/dev/null 2>&1
   exec %(python)s %(me)s ctl %(net)s %(name)s drop
 fi
+if [ -e %(root)s/cut-reply ]; then  # the whole reply gets out, and still the connection goes before the exit code does
+  rm -f %(root)s/cut-reply
+  %(env)s /bin/sh -c "$cmd"
+  sleep 0.5
+  exec %(python)s %(me)s ctl %(net)s %(name)s drop
+fi
 exec %(env)s /bin/sh -c "$cmd"
 """
 # Answers one-shot and stream-json turns, so a chat turn over ssh needs no agent signed in
-CLAUDE_SRC = """import json, sys, time
+CLAUDE_SRC = """import json, os, sys, time
 def emit(prompt):
-    time.sleep(3 if "reply slowly" in prompt else 0)
+    end = time.time() + 30
+    while "wait for ~/go" in prompt and not os.path.exists(os.path.expanduser("~/go")) and time.time() < end:
+        time.sleep(0.05)
     print(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "Loopback reply."}]}}), flush=True)
     print(json.dumps({"type": "result", "is_error": False, "result": "Loopback reply.", "duration_ms": 10}), flush=True)
 if "--input-format" in sys.argv:
@@ -100,12 +111,9 @@ class Machine:
     def create(self, client_key: str) -> None:
         self.state.mkdir(parents=True)
         (self.state / "imported.json").write_text("{}")  # never the first-run import of this machine's real ADEs
-        port = _free_port()
-        (self.root / "port").write_text(str(port))
-        (self.root / "host_key.known").write_text(f"[127.0.0.1]:{port} {_keygen(self.root / 'host_key')}\n")
+        self.host_key = _keygen(self.root / "host_key")
         (self.root / "client.pub").write_text(client_key + "\n")
         self.allow()
-        self.configure()
         skill = self.home / ".claude/skills/greenlight"
         skill.parent.mkdir(parents=True)
         skill.symlink_to(ROOT)
@@ -125,14 +133,28 @@ class Machine:
                "GREENLIGHT_NO_MICROTICK": "1", "GREENLIGHT_WARM_CHIEF": "0", "GREENLIGHT_TMUX_SOCKET": f"{self.net.root.name}-{self.name}"}
         quoted = " ".join(["env", "-i", *(f"{k}={shlex.quote(str(v))}" for k, v in env.items())])
         _script(self.root / "shell", SHELL_SRC % {
-            "env": quoted, "root": shlex.quote(str(self.root)), "net": shlex.quote(str(self.net.root)), "name": self.name,
+            "env": quoted, "home": shlex.quote(str(self.home)), "root": shlex.quote(str(self.root)), "net": shlex.quote(str(self.net.root)), "name": self.name,
             "python": shlex.quote(sys.executable), "me": shlex.quote(str(Path(__file__).resolve()))})
+
+    def boot(self) -> None:
+        """The first start(), on a port of its own: another one when something else got there first."""
+        for left in reversed(range(5)):
+            port = _free_port()
+            (self.root / "port").write_text(str(port))
+            (self.root / "host_key.known").write_text(f"[127.0.0.1]:{port} {self.host_key}\n")
+            self.configure()
+            try:
+                return self.start()
+            except RuntimeError:
+                if not left:
+                    raise
 
     def configure(self) -> None:
         conf = self.root / "sshd_config"
         lines = [f"ListenAddress 127.0.0.1:{(self.root / 'port').read_text()}", f"HostKey {self.root / 'host_key'}",
                  f"AuthorizedKeysFile {self.root / 'authorized_keys'}", f"ForceCommand {self.root / 'shell'}", "PidFile none", "UsePAM no",
-                 "StrictModes no", "PasswordAuthentication no", "KbdInteractiveAuthentication no", "AllowTcpForwarding no"]
+                 "StrictModes no", "PasswordAuthentication no", "KbdInteractiveAuthentication no", "AllowTcpForwarding no",
+                 f"SetEnv HOME={self.home} ZDOTDIR={self.home}"]
         # OpenSSH 9.8+ shuts out an address whose sessions crash or fail to sign in, which is what these tests do; older ones reject the line
         conf.write_text("\n".join([*lines, "PerSourcePenalties no", ""]))
         if subprocess.run([sshd_bin() or "sshd", "-t", "-f", str(conf)], capture_output=True).returncode:
@@ -145,6 +167,7 @@ class Machine:
     # -- the machine and its network
 
     def start(self) -> None:
+        before = self.log.read_text().count("Server listening on") if self.log.exists() else 0
         with self.log.open("ab") as log:
             self.proc = subprocess.Popen([sshd_bin() or "sshd", "-D", "-e", "-f", str(self.root / "sshd_config")],
                                          stdin=subprocess.DEVNULL, stdout=log, stderr=log)
@@ -153,7 +176,7 @@ class Machine:
         def up() -> bool:
             if self.proc and self.proc.poll() is not None:
                 raise RuntimeError(f"sshd exited {self.proc.returncode}: {self.log.read_text()[-800:]}")
-            return self._listening()
+            return self.log.read_text().count("Server listening on") > before  # its own word: another process may hold the port
         _wait(f"{self.name}'s sshd to listen", up)
 
     def _listening(self) -> bool:
@@ -207,6 +230,18 @@ class Machine:
         """The next command runs to its end, then its connection drops before a byte of the reply gets out."""
         (self.root / "lose-reply").touch()
 
+    def cut_reply(self) -> None:
+        """The next command's whole reply arrives, and the connection drops before its exit code does."""
+        (self.root / "cut-reply").touch()
+
+    def end_commands(self) -> None:
+        """Whatever the commands run here left running: one whose connection dropped goes on, as it would on a real host."""
+        f = self.root / "groups"
+        for pgid in {int(ln) for ln in f.read_text().split()} if f.exists() else ():
+            if pgid != os.getpgrp():  # sh() runs one in our own group
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.killpg(pgid, signal.SIGKILL)
+
     def logins(self) -> int:
         """Connections that signed in so far: commands sharing one through a ControlMaster count once."""
         return len(re.findall(r"^Accepted publickey", self.log.read_text(), re.M)) if self.log.exists() else 0
@@ -248,15 +283,14 @@ class Net:
                 raise RuntimeError("needs ssh and sshd (OpenSSH) on this machine")
             key = _keygen(self.root / "id")
             _script(self.ssh, f"#!/bin/sh\nexec {shlex.quote(real)} -F {shlex.quote(str(self.root / 'ssh_config'))} \"$@\"\n")
-            for m in self.machines.values():
+            for m in self.machines.values():  # each is listening before the next one picks a port
                 m.create(key)
+                m.boot()
             self.known.write_text("".join((m.root / "host_key.known").read_text() for m in self.machines.values()))
             hosts = [f"Host {n}\n  HostName 127.0.0.1\n  Port {(m.root / 'port').read_text()}\n  ProxyCommand none\n" for n, m in self.machines.items()]
             (self.root / "ssh_config").write_text("".join(hosts) + (  # ssh keeps the first value it reads: a name above never takes the refusal
                 f"Host *\n  ProxyCommand /usr/bin/false\n  IdentityFile {self.root / 'id'}\n  IdentitiesOnly yes\n  IdentityAgent none\n"
                 f"  UserKnownHostsFile {self.known}\n  GlobalKnownHostsFile /dev/null\n  StrictHostKeyChecking yes\n"))
-            for m in self.machines.values():
-                m.start()
         except BaseException:
             self.close()
             raise
@@ -268,6 +302,7 @@ class Net:
     def close(self) -> None:
         for m in self.machines.values():
             m.stop()
+            m.end_commands()
         shutil.rmtree(self.root, ignore_errors=True)
 
 

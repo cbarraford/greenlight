@@ -29,6 +29,8 @@ func sshTest() -> Never {
         if !r.succeeded { check("the loopback machine: \(action)", false, r.stderrTail) }
     }
     /// Connections that signed in so far: commands sharing one count once.
+    let there = (log as NSString).deletingLastPathComponent + "/home"  // the machine's home, read here with no ssh in the way
+    func onDisk(_ name: String) -> String? { try? String(contentsOfFile: "\(there)/\(name)", encoding: .utf8) }
     func logins() -> Int { ((try? String(contentsOfFile: log, encoding: .utf8)) ?? "").components(separatedBy: "Accepted publickey").count - 1 }
 
     final class Call { var out = [String](), result: RPCResult?, finishes = 0, replaced = 0 }
@@ -70,23 +72,29 @@ func sshTest() -> Never {
           silent && wedged.out == ["rescued"] && wedged.finishes == 1, said(wedged))
 
     // Started there, cut off within 3 s, not a byte back: the app runs it again directly, once, and hands its owner the new process
-    let warmForCut = spin(until: warm)
-    let cut = start("echo x >> ~/cuts; if [ $(wc -l < ~/cuts) -gt 1 ]; then echo rerun; else sleep 5; echo late; fi")
-    let began = spin(2, until: { rpc("cat ~/cuts", mux: false).out == ["x"] })
-    machine("drop")
-    spin(4, until: { cut.result != nil })
+    // (a loaded machine can take longer than that to cut it: then it isn't the case under test, so try again)
+    var cut = Call(), began = false, inTime = false
+    for _ in 0..<4 where !inTime {
+        try? FileManager.default.removeItem(atPath: "\(there)/cuts")
+        began = spin(until: warm)
+        let t0 = Date()
+        cut = start("echo x >> ~/cuts; if [ $(wc -l < ~/cuts) -gt 1 ]; then echo rerun; else sleep 8; echo late; fi")
+        began = spin(until: { onDisk("cuts") == "x\n" }) && began
+        machine("drop")
+        spin(until: { cut.result != nil })
+        inTime = Date().timeIntervalSince(t0) < 2.8 || cut.replaced > 0
+    }
     check("ssh mux: a command cut off before any output is run again directly, once, and its owner gets the new process",
-          warmForCut && began && cut.out == ["rerun"] && cut.finishes == 1 && cut.replaced == 1, "began \(began) \(said(cut))")
+          began && inTime && cut.out == ["rerun"] && cut.finishes == 1 && cut.replaced == 1 && onDisk("cuts") == "x\nx\n", "began \(began) in time \(inTime) \(said(cut))")
 
     spin(until: warm)
     let midway = start("echo x >> ~/runs; echo first; sleep 5; echo last")
     spin(until: { !midway.out.isEmpty })
     machine("drop")
     spin(4, until: { midway.result != nil })
-    let runs = rpc("wc -l < ~/runs", mux: false)
     check("ssh mux: a connection lost after some output fails with 255 and never runs the command twice",
           midway.out == ["first"] && midway.result?.exitCode == 255 && midway.finishes == 1 && midway.replaced == 0
-          && runs.out.first?.trimmingCharacters(in: .whitespaces) == "1", "\(said(midway)) runs \(runs.out)")
+          && onDisk("runs") == "x\n", "\(said(midway)) runs \(onDisk("runs") ?? "nil")")
 
     // 2. A pane's ssh: the shared connection drops under it, and a direct one opens
     func pane(_ args: [String], drop: Bool) -> (out: String, code: Int32?) {
@@ -103,11 +111,11 @@ func sshTest() -> Never {
     if let slot = pool.acquire(host: host) {
         let n = logins(), lost = pane(SshMux.slaveArgs(host: host, sockPath: slot.sockPath, remoteCmd: "echo pane-up; sleep 20"), drop: true)
         pool.release(slot)
-        check("ssh pane: a dropped shared connection ends the pane with 255, the code its reconnect waits for",
+        check("ssh pane: a dropped shared connection ends the pane with 255, the code terminal.html reconnects on",
               lost.out.contains("pane-up") && lost.code == 255 && logins() == n, "\(lost) logins \(n)→\(logins())")
     } else { check("ssh pane: a shared connection to open it on", false) }
     let direct = pane(SshMux.directArgs(host: host, devArgs: [], remoteCmd: "echo pane-up"), drop: false)
-    check("ssh pane: it reconnects without the shared connection", direct.out.contains("pane-up") && direct.code == 0, direct)
+    check("ssh pane: one opened directly works right after, with no shared connection", direct.out.contains("pane-up") && direct.code == 0, direct)
 
     // 3. An offline host, and one that refuses us
     machine("stop")
@@ -220,23 +228,51 @@ func sshTest() -> Never {
               c.reopenFailures[q.id]?.canRetry == false && here(q)?.answer == "(resolved: merged)", String(describing: c.reopenFailures[q.id]))
     } else { check("reopen: a second question from the host", false) }
 
-    // 6. A chat turn whose connection drops before the reply
+    // 6. A relaunch, with two answers the last run left on their way: one reached the host, one never did
+    if let (landed, landedID) = ask("ws-d: rebase it?", "ws-d"), let (lost, lostID) = ask("ws-e: skip it?", "ws-e") {
+        _ = onHost("import decisions, sys\nwith decisions.book() as recs: decisions.settle(next(r for r in recs if r['id'] == sys.argv[1]), 'Keep them', 'chat')", landedID)
+        let saved = [landed, lost].map { (q: Question) -> Question in
+            var q = q
+            q.answer = "Keep them"; q.sending = PendingAnswer(since: Date() - 60, heldAt: nil)
+            return q
+        }
+        let file = support.appendingPathComponent("questions--9102.json")
+        try? JSONEncoder().encode(saved).write(to: file)
+        let next = Core(session: -9102)
+        var retry: (() -> Void)?
+        next.scheduleReconcile = { _, run in retry = run }
+        machine("stop")
+        next.reconcileSending(on: host)
+        spin(until: { retry != nil })
+        let offline = retry != nil && next.questions.allSatisfy { $0.answer != nil && $0.sending != nil }
+        machine("start")
+        retry?()
+        spin(until: { next.questions.allSatisfy { $0.sending == nil } })
+        let after = [landed, lost].map { q in next.questions.first { $0.id == q.id }?.answer ?? "open" }
+        check("relaunch: an answer the last run left sending is asked about once its host is back: kept if it landed, open again if it didn't",
+              offline && after == ["Keep them", "open"] && record(landedID)["answer"] as? String == "Keep them" && record(lostID)["answer"] is NSNull,
+              "offline \(offline) \(after)")
+    } else { check("relaunch: two questions from the host", false) }
+
+    // 7. A chat turn whose connection drops before the reply (the agent there holds it until ~/go)
     let refollow = Core.refollowDelay
-    Core.refollowDelay = 0.2
+    Core.refollowDelay = 0.5
     let before = c.msgs.count
-    c.send("reply slowly, please")
+    c.send("wait for ~/go, then reply")
     spin(until: { c.run?.turnId != nil })
     let running = c.run?.turnId != nil
     machine("drop")
+    let reconnecting = spin(until: { c.run?.status.hasPrefix("Reconnecting") == true })
+    FileManager.default.createFile(atPath: "\(there)/go", contents: nil)
     spin(60, until: { c.run == nil })
     Core.refollowDelay = refollow
     let new = c.msgs.dropFirst(before).map(\.text)
-    check("chat: a turn whose connection drops goes on there, and its reply arrives once", running && new.filter { $0.contains("Loopback reply.") }.count == 1
-          && !new.contains { $0.contains("Lost the connection") }, "running \(running) \(new)")
+    check("chat: a turn whose connection drops goes on there, and its reply arrives once", running && reconnecting && new.filter { $0.contains("Loopback reply.") }.count == 1
+          && !new.contains { $0.contains("Lost the connection") }, "running \(running) reconnecting \(reconnecting) \(new)")
 
     c.modelFallbacks = keep
     pool.stopAll(); sshRpcMux = nil
-    for f in [c.transcriptFile, c.questionsURL] { try? FileManager.default.removeItem(at: f) }
+    try? FileManager.default.removeItem(at: support)  // this process's own temp folder
     if let suite = uitestSuiteName { dropDomain(suite) }
     print(failed > 0 ? "FAILED \(failed)/\(total) ssh checks" : "ok  \(total)/\(total) ssh checks passed")
     exit(failed > 0 ? 1 : 0)
