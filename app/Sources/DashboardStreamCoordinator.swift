@@ -29,13 +29,27 @@ final class DashboardStreamCoordinator {
     var waitingForFirstFrame = false
 
     private let streamParseQ = DispatchQueue(label: "greenlight.stream.parse", qos: .userInitiated)
+    /// Offload snapshot/trees merge & JSON encoding to `streamParseQ` in production/UI tests; synchronous in `--unittest` unless toggled.
+    var asyncPublish = !unittest
+    /// Optional test seam for screen-on state (defaults to `Diag.isScreenOn`).
+    var screenOnOverride: Bool?
+    var isScreenOn: Bool { screenOnOverride ?? Diag.isScreenOn }
     var dirtyDashWebs = Set<ObjectIdentifier>()
     var dirtyTermWebs = Set<ObjectIdentifier>()
+    var webPaused = [ObjectIdentifier: Bool]()
     var lastTreesObj: [String: Any]?
     var lastTreesJSON: ValidatedJSON?
     private var lastTermMetricsSig = ""
     private var serverStreamGen: UInt64 = 0
     private var localStreamGen: UInt64 = 0
+    private var dashPublishGen: UInt64 = 0
+    private var treesPublishGen: UInt64 = 0
+    private var dashFlushGen: UInt64 = 0
+    private var treesFlushGen: UInt64 = 0
+    var serverRestartBackoff = StreamRestartBackoff()
+    var localRestartBackoff = StreamRestartBackoff()
+    var serverStaleFetches = 0
+    var localStaleFetches = 0
 
     var treesAgain = false
     var treesProc: Process?
@@ -79,9 +93,75 @@ final class DashboardStreamCoordinator {
         if server || local { pushTrees(server: server, local: local) }
     }
 
+    /// Pure visibility policy: detached views (`!hasWindow`) or hidden windows are never visible;
+    /// in production (`!testMode`), occluded windows and display-sleep (`!screenOn`) also count as not visible.
+    static func webVisible(hasWindow: Bool, windowVisible: Bool, occluded: Bool, screenOn: Bool, testMode: Bool) -> Bool {
+        guard hasWindow, windowVisible else { return false }
+        if testMode { return true }
+        return !occluded && screenOn
+    }
+
     func isWebVisible(_ w: WKWebView) -> Bool {
-        guard let win = w.window else { return true }
-        return win.isVisible
+        guard let win = w.window else { return false }
+        return Self.webVisible(
+            hasWindow: true,
+            windowVisible: win.isVisible && !win.isMiniaturized && !w.isHiddenOrHasHiddenAncestor,
+            occluded: !win.occlusionState.contains(.visible),
+            screenOn: isScreenOn,
+            testMode: uitest
+        )
+    }
+
+    /// Pushes `window.glSetPaused(paused)` (with `body.paused` fallback) to every live dashboard, terminal, and stage WebView
+    /// only when its effective visibility transitions.
+    func syncWebPausedStates() {
+        guard let app else { return }
+        var liveIds = Set<ObjectIdentifier>()
+        func apply(_ w: WKWebView, visible: Bool) {
+            let id = ObjectIdentifier(w)
+            liveIds.insert(id)
+            let paused = !visible
+            if webPaused[id] != paused {
+                webPaused[id] = paused
+                w.setPagePaused(paused)
+            }
+        }
+        for w in app.webs where app.readyDash.contains(ObjectIdentifier(w)) {
+            apply(w, visible: isWebVisible(w))
+        }
+        for w in app.termWebs {
+            apply(w, visible: isWebVisible(w))
+        }
+        if let standby = app.standbyTermWeb, app.standbyTermReady {
+            apply(standby, visible: false)
+        }
+        for c in app.allCenters {
+            if let sw = c.core.voice.loadedStageWeb {
+                apply(sw, visible: c.core.voice.on && !c.core.voice.transcript && isWebVisible(sw))
+            }
+            if let cw = c.core.canvas.loadedWeb {
+                let visible = c.core.canvas.has && !c.core.canvas.collapsed && c.chatShown && isWebVisible(cw)
+                if visible { c.core.canvas.restoreIfBlanked() }
+                apply(cw, visible: visible)
+            }
+            if let pw = c.core.canvas.loadedPopoutWeb {
+                apply(pw, visible: isWebVisible(pw))
+            }
+        }
+        webPaused = webPaused.filter { liveIds.contains($0.key) }
+    }
+
+    func syncWebVisibility() {
+        syncWebPausedStates()
+        flushDirtyWebs()
+        app?.kickBackgroundWork()
+    }
+
+    func resetBackoffsOnWake() {
+        serverRestartBackoff.reset()
+        localRestartBackoff.reset()
+        serverStaleFetches = 0
+        localStaleFetches = 0
     }
 
     func flushDirtyWebs() {
@@ -89,13 +169,42 @@ final class DashboardStreamCoordinator {
         if !dirtyDashWebs.isEmpty {
             let liveDash = Set(app.webs.map(ObjectIdentifier.init))
             dirtyDashWebs.formIntersection(liveDash)
-            if !dirtyDashWebs.isEmpty, let payload: ValidatedJSON = dashSnapJSON ?? dashSnapObj.flatMap({ encodeJSONLiteral($0) }) {
-                if dashSnapJSON == nil { dashSnapJSON = payload }
-                for w in app.webs {
-                    let id = ObjectIdentifier(w)
-                    if dirtyDashWebs.contains(id), app.readyDash.contains(id), isWebVisible(w) {
-                        dirtyDashWebs.remove(id)
+            let readyVisible = app.webs.filter {
+                let id = ObjectIdentifier($0)
+                return dirtyDashWebs.contains(id) && app.readyDash.contains(id) && isWebVisible($0)
+            }
+            if !readyVisible.isEmpty {
+                if let payload = dashSnapJSON {
+                    for w in readyVisible {
+                        dirtyDashWebs.remove(ObjectIdentifier(w))
                         w.dashboardJS.update(payload)
+                    }
+                } else if let snap = dashSnapObj {
+                    if asyncPublish {
+                        dashFlushGen &+= 1
+                        let gen = dashFlushGen
+                        let box = UncheckedBox(value: snap)
+                        streamParseQ.async { [weak self] in
+                            let encoded = encodeJSONLiteral(box.value)
+                            DispatchQueue.main.async {
+                                guard let self, let app = self.app, gen == self.dashFlushGen, let encoded else { return }
+                                if self.dashSnapJSON == nil { self.dashSnapJSON = encoded }
+                                let payload = self.dashSnapJSON ?? encoded
+                                for w in app.webs {
+                                    let id = ObjectIdentifier(w)
+                                    if self.dirtyDashWebs.contains(id), app.readyDash.contains(id), self.isWebVisible(w) {
+                                        self.dirtyDashWebs.remove(id)
+                                        w.dashboardJS.update(payload)
+                                    }
+                                }
+                            }
+                        }
+                    } else if let payload = encodeJSONLiteral(snap) {
+                        dashSnapJSON = payload
+                        for w in readyVisible {
+                            dirtyDashWebs.remove(ObjectIdentifier(w))
+                            w.dashboardJS.update(payload)
+                        }
                     }
                 }
             }
@@ -103,13 +212,41 @@ final class DashboardStreamCoordinator {
         if !dirtyTermWebs.isEmpty {
             let liveTerm = Set(app.termWebs.map(ObjectIdentifier.init))
             dirtyTermWebs.formIntersection(liveTerm)
-            if !dirtyTermWebs.isEmpty, let payload: ValidatedJSON = lastTreesJSON ?? lastTreesObj.flatMap({ encodeJSONLiteral($0) }) {
-                if lastTreesJSON == nil { lastTreesJSON = payload }
-                for w in app.termWebs {
-                    let id = ObjectIdentifier(w)
-                    if dirtyTermWebs.contains(id), isWebVisible(w) {
-                        dirtyTermWebs.remove(id)
+            let visibleTerms = app.termWebs.filter {
+                dirtyTermWebs.contains(ObjectIdentifier($0)) && isWebVisible($0)
+            }
+            if !visibleTerms.isEmpty {
+                if let payload = lastTreesJSON {
+                    for w in visibleTerms {
+                        dirtyTermWebs.remove(ObjectIdentifier(w))
                         w.terminalJS.workspaces(payload)
+                    }
+                } else if let trees = lastTreesObj {
+                    if asyncPublish {
+                        treesFlushGen &+= 1
+                        let gen = treesFlushGen
+                        let box = UncheckedBox(value: trees)
+                        streamParseQ.async { [weak self] in
+                            let encoded = encodeJSONLiteral(box.value)
+                            DispatchQueue.main.async {
+                                guard let self, let app = self.app, gen == self.treesFlushGen, let encoded else { return }
+                                if self.lastTreesJSON == nil { self.lastTreesJSON = encoded }
+                                let payload = self.lastTreesJSON ?? encoded
+                                for w in app.termWebs {
+                                    let id = ObjectIdentifier(w)
+                                    if self.dirtyTermWebs.contains(id), self.isWebVisible(w) {
+                                        self.dirtyTermWebs.remove(id)
+                                        w.terminalJS.workspaces(payload)
+                                    }
+                                }
+                            }
+                        }
+                    } else if let payload = encodeJSONLiteral(trees) {
+                        lastTreesJSON = payload
+                        for w in visibleTerms {
+                            dirtyTermWebs.remove(ObjectIdentifier(w))
+                            w.terminalJS.workspaces(payload)
+                        }
                     }
                 }
             }
@@ -124,8 +261,12 @@ final class DashboardStreamCoordinator {
         dashProc = ssh("\(pyCmd(on: host, env: "GREENLIGHT_STREAM_DELTA=1"))/dash.py stream 5 --trees", mux: false, keepStdin: true,
                        onLine: { [weak self] l in self?.enqueueDashFrame(l, server: true, gen: gen) },
                        onExit: { [weak self] _ in
-            self?.closeStdin(self?.dashProc)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 10) { self?.streamDash() }
+            guard let self else { return }
+            self.closeStdin(self.dashProc)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in
+                guard let self, self.serverStreamGen == gen else { return }
+                self.streamDash()
+            }
         })
     }
 
@@ -149,9 +290,13 @@ final class DashboardStreamCoordinator {
         let gen = localStreamGen
         localDashProc = ssh("\(pyCmd(on: "local", env: "GREENLIGHT_STREAM_DELTA=1"))/dash.py stream 5 --trees", on: "local", mux: false, keepStdin: true,
                             onLine: { [weak self] l in self?.enqueueDashFrame(l, server: false, gen: gen) }, onExit: { [weak self] _ in
-            self?.closeStdin(self?.localDashProc)
-            self?.localDashProc = nil
-            DispatchQueue.main.asyncAfter(deadline: .now() + 10) { self?.ensureLocalDashIfNeeded() }
+            guard let self else { return }
+            self.closeStdin(self.localDashProc)
+            if self.localStreamGen == gen { self.localDashProc = nil }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in
+                guard let self, self.localStreamGen == gen else { return }
+                self.ensureLocalDashIfNeeded()
+            }
         })
     }
 
@@ -219,9 +364,21 @@ final class DashboardStreamCoordinator {
 
     private func noteFrame(server: Bool, listingFresh: Bool, listedAt: Any?) {
         let now = Date()
-        if server { serverFrameAt = now } else { localFrameAt = now }
+        if server {
+            serverFrameAt = now
+            serverRestartBackoff.reset()
+        } else {
+            localFrameAt = now
+            localRestartBackoff.reset()
+        }
         guard listingFresh else { return }
-        if server { streamTreesAt = now } else { localStreamTreesAt = now }
+        if server {
+            streamTreesAt = now
+            serverStaleFetches = 0
+        } else {
+            localStreamTreesAt = now
+            localStaleFetches = 0
+        }
         retakeStreamTrees(server: server, listedAt: listedAt)
     }
 
@@ -242,39 +399,93 @@ final class DashboardStreamCoordinator {
 
     // MARK: Snapshot Publication & Usage Reset
 
-    func publishDashSnap(heartbeat: Bool = false) {
-        guard let app else { return }
-        Diag.enter("publishDashSnap"); defer { Diag.leave() }
-        let dual = !isLocalHost(host) && localSnapObj != nil
-        let obj: [String: Any], js: ValidatedJSON
-        let compact = heartbeat && dashSnapObj != nil
-        if compact, var current = dashSnapObj {
+    private static func buildDashSnapPayload(
+        serverSnap: [String: Any]?,
+        localSnap: [String: Any]?,
+        currentDash: [String: Any]?,
+        compact: Bool,
+        primaryHost: String,
+        encode: Bool
+    ) -> (obj: [String: Any], js: ValidatedJSON?, metrics: [String: [String: Any]]?)? {
+        let dual = !isLocalHost(primaryHost) && localSnap != nil
+        let metrics = hostMetricsOf(serverSnap, !isLocalHost(primaryHost) ? localSnap : nil, primaryHost: primaryHost, secondaryHost: "local")
+        if compact, var current = currentDash {
             let source = dual
-                ? mergedDashboardMetadata(serverSnapObj, localSnapObj, primaryHost: host, secondaryHost: "local")
-                : serverSnapObj ?? localSnapObj ?? [:]
+                ? mergedDashboardMetadata(serverSnap, localSnap, primaryHost: primaryHost, secondaryHost: "local")
+                : serverSnap ?? localSnap ?? [:]
             var patch = [String: Any]()
             for key in ["ts", "usage", "hostMetrics", "halves"] {
                 current[key] = source[key]
                 patch[key] = source[key]
             }
-            guard let encoded = encodeJSONLiteral(patch) else { return }
-            obj = current
-            js = encoded
-            dashSnapJSON = nil  // a newly ready window must replay the updated full object
+            let encoded = encode ? encodeJSONLiteral(patch) : nil
+            if encode && encoded == nil { return nil }
+            return (current, encoded, metrics)
+        }
+        let full = dual
+            ? mergeSnapshots(serverSnap, localSnap, primaryHost: primaryHost, secondaryHost: "local")
+            : serverSnap ?? localSnap
+        guard let full else { return nil }
+        let encoded = encode ? encodeJSONLiteral(full) : nil
+        if encode && encoded == nil { return nil }
+        return (full, encoded, metrics)
+    }
+
+    func publishDashSnap(heartbeat: Bool = false) {
+        guard let app else { return }
+        Diag.enter("publishDashSnap"); defer { Diag.leave() }
+        let compact = heartbeat && dashSnapObj != nil
+        let hasVisibleDash = app.webs.contains { app.readyDash.contains(ObjectIdentifier($0)) && isWebVisible($0) }
+        // Full snapshots keep dashSnapJSON warm for instant reveal; compact heartbeats only need patch JSON if a dashboard is visible.
+        let needEncode = !compact || hasVisibleDash
+        dashPublishGen &+= 1
+        let gen = dashPublishGen
+        let primaryHost = host
+        if asyncPublish {
+            let srvBox = UncheckedBox(value: serverSnapObj)
+            let locBox = UncheckedBox(value: localSnapObj)
+            let curBox = UncheckedBox(value: dashSnapObj)
+            streamParseQ.async { [weak self] in
+                guard let built = Self.buildDashSnapPayload(
+                    serverSnap: srvBox.value,
+                    localSnap: locBox.value,
+                    currentDash: curBox.value,
+                    compact: compact,
+                    primaryHost: primaryHost,
+                    encode: needEncode
+                ) else { return }
+                let objBox = UncheckedBox(value: built.obj)
+                let metricsBox = UncheckedBox(value: built.metrics)
+                let js = built.js
+                DispatchQueue.main.async {
+                    guard let self, gen == self.dashPublishGen else { return }
+                    self.applyPublishedDashSnap(obj: objBox.value, js: js, metrics: metricsBox.value, compact: compact)
+                }
+            }
+            return
+        }
+        guard let built = Self.buildDashSnapPayload(
+            serverSnap: serverSnapObj,
+            localSnap: localSnapObj,
+            currentDash: dashSnapObj,
+            compact: compact,
+            primaryHost: primaryHost,
+            encode: needEncode
+        ) else { return }
+        applyPublishedDashSnap(obj: built.obj, js: built.js, metrics: built.metrics, compact: compact)
+    }
+
+    private func applyPublishedDashSnap(obj: [String: Any], js: ValidatedJSON?, metrics: [String: [String: Any]]?, compact: Bool) {
+        guard let app else { return }
+        if compact {
+            dashSnapJSON = nil  // a newly ready or revealed window must replay the updated full object
         } else {
-            let full = dual
-                ? mergeSnapshots(serverSnapObj, localSnapObj, primaryHost: host, secondaryHost: "local")
-                : serverSnapObj ?? localSnapObj
-            guard let full, let encoded = encodeJSONLiteral(full) else { return }
-            obj = full
-            js = encoded
             app.indexSnapshotHosts(obj, fallbackHost: host)
             dashSnapJSON = js
         }
         dashSnapObj = obj
         app.greenlight.updateUsageCaps(obj["usage"] as? [[String: Any]])
-        let snapMetrics = hostMetricsOf(serverSnapObj, !isLocalHost(host) ? localSnapObj : nil, primaryHost: host, secondaryHost: "local")
-        syncHostMetrics(snapMetrics, pushToTerm: true)
+        syncHostMetrics(metrics, pushToTerm: true)
         // nil means the rows did not change. An empty array still clears every consumer.
         let rows = compact ? nil : (obj["pucks"] as? [[String: Any]] ?? [])
         app.updateDashboardWork(rows)
@@ -282,9 +493,25 @@ final class DashboardStreamCoordinator {
         if rows != nil && (app.greenlight.inboxOpen || app.glancePop?.isShown == true) { app.greenlight.objectWillChange.send() }
         for w in app.webs where app.readyDash.contains(ObjectIdentifier(w)) {
             let id = ObjectIdentifier(w)
-            if !compact || isWebVisible(w) {
-                dirtyDashWebs.remove(id)
-                if compact { w.dashboardJS.heartbeat(js) } else { w.dashboardJS.update(js) }
+            if isWebVisible(w) {
+                if compact {
+                    if dirtyDashWebs.contains(id) {
+                        // A window revealed after missing an earlier full snapshot must receive the full state, not just a heartbeat patch.
+                        flushDirtyWebs()
+                    } else if let js {
+                        dirtyDashWebs.remove(id)
+                        w.dashboardJS.heartbeat(js)
+                    } else {
+                        dirtyDashWebs.insert(id)
+                        flushDirtyWebs()
+                    }
+                } else if let js {
+                    dirtyDashWebs.remove(id)
+                    w.dashboardJS.update(js)
+                } else {
+                    dirtyDashWebs.insert(id)
+                    flushDirtyWebs()
+                }
             } else {
                 dirtyDashWebs.insert(id)
             }
@@ -384,7 +611,7 @@ final class DashboardStreamCoordinator {
         guard let app, !rescanning else { return }
         rescanning = true
         app.greenlight.log(.greenlight, "Greenlight", .action, "rescanning every workspace")
-        restartSilentStreams()
+        restartSilentStreams(force: true)
         let h = host
         ssh("\(py)/greenlight.py scan >/dev/null", onExit: { [weak self] code in
             self?.app?.greenlight.acted("Greenlight", "rescan", code, "", tell: false)  // the board, not a workspace: nothing for Chief
@@ -419,11 +646,35 @@ final class DashboardStreamCoordinator {
         })
     }
 
-    /// Refresh restarts a stream that sent no snapshot for 30 s (a hung ssh, a dash.py that only errs): its onExit starts it again.
-    private func restartSilentStreams() {
-        let quiet: (Date) -> Bool = { Date().timeIntervalSince($0) > 30 }
-        if quiet(serverFrameAt), let p = dashProc, p.isRunning { p.terminate() }
-        if quiet(localFrameAt), let p = localDashProc, p.isRunning { p.terminate() }
+    /// Restarts a stream that sent no snapshot for >30s (a hung ssh, a stuck dash.py): its onExit starts it again.
+    /// When `force` is false (called from `tick()`), respects `isScreenOn` and exponential backoff (30s -> 60s -> 120s -> 300s).
+    @discardableResult
+    func restartSilentStreams(force: Bool = false, now: Date = Date()) -> (server: Bool, local: Bool) {
+        if !force && !isScreenOn { return (false, false) }
+        var restartedServer = false, restartedLocal = false
+        let serverRunning = dashProc?.isRunning == true
+        if force {
+            if serverRunning && now.timeIntervalSince(serverFrameAt) > StreamRestartBackoff.silentThreshold {
+                serverRestartBackoff.reset()
+                dashProc?.terminate()
+                restartedServer = true
+            }
+        } else if serverRestartBackoff.shouldRestart(frameAt: serverFrameAt, running: serverRunning, now: now) {
+            dashProc?.terminate()
+            restartedServer = true
+        }
+        let localRunning = localDashProc?.isRunning == true
+        if force {
+            if localRunning && now.timeIntervalSince(localFrameAt) > StreamRestartBackoff.silentThreshold {
+                localRestartBackoff.reset()
+                localDashProc?.terminate()
+                restartedLocal = true
+            }
+        } else if localRestartBackoff.shouldRestart(frameAt: localFrameAt, running: localRunning, now: now) {
+            localDashProc?.terminate()
+            restartedLocal = true
+        }
+        return (restartedServer, restartedLocal)
     }
 
     // MARK: Host Metrics & Trees
@@ -510,9 +761,20 @@ final class DashboardStreamCoordinator {
 
     func wantTrees(_ ask: TreesAsk, only: TreesSide? = nil) {
         let now = Date()
+        if ask == .action || ask == .visit {
+            if only == nil || only == .server { serverStaleFetches = 0 }
+            if only == nil || only == .mac { localStaleFetches = 0 }
+        }
         var calls = [(TreesSide, TreesCall)]()
         for side in [TreesSide.server] + (macSide ? [.mac] : []) where only == nil || only == side {
-            var call = treesCall(ask, treesHost(side), now: now)
+            let effectiveAsk: TreesAsk
+            if case let .tick(every) = ask {
+                let staleCount = side == .server ? serverStaleFetches : localStaleFetches
+                effectiveAsk = .tick(every: staleTreesInterval(base: every, consecutiveStaleFetches: staleCount))
+            } else {
+                effectiveAsk = ask
+            }
+            var call = treesCall(effectiveAsk, treesHost(side), now: now)
             if call == .poke {
                 if !pokeStream(side) { call = .fetch("down") }  // a stand-in or a closed pipe: no frame is coming
                 else if side == .server { serverPokedAt = now } else { localPokedAt = now }
@@ -523,6 +785,9 @@ final class DashboardStreamCoordinator {
         let went = wants(.server) || wants(.mac) ? pushTrees(server: wants(.server), local: wants(.mac)) : (server: false, mac: false)
         for (side, call) in calls {
             let busy = call.did == "fetch" && !(side == .server ? went.server : went.mac)
+            if !busy, case .tick = ask, case let .fetch(why) = call, why == "stale" || why == "down" {
+                if side == .server { serverStaleFetches += 1 } else { localStaleFetches += 1 }
+            }
             noteTrees(ask, side, busy ? .skip("busy") : call)
         }
     }
@@ -548,30 +813,105 @@ final class DashboardStreamCoordinator {
         app?.termBridge.requestMetricsForReady(excluding: Set([TermBridgePool.hostKey(host), "local"]))
     }
 
+    private static func buildTreesPayload(
+        server: [String: Any]?,
+        local: [String: Any]?,
+        merge: Bool,
+        primaryHost: String,
+        serverPending: Bool,
+        localPending: Bool,
+        bridgeMetrics: [String: [String: Any]]
+    ) -> (obj: [String: Any], js: ValidatedJSON, hm: [String: [String: Any]])? {
+        var srv = server, loc = local
+        guard var obj = treesToPublish(
+            server: &srv,
+            local: &loc,
+            merge: merge,
+            primaryHost: primaryHost,
+            serverPending: serverPending,
+            localPending: localPending
+        ) else { return nil }
+        var hm = bridgeMetrics
+        if let fromTrees = obj["hostMetrics"] as? [String: [String: Any]] {
+            for (k, v) in fromTrees { hm[k] = v }
+        }
+        if !hm.isEmpty { obj["hostMetrics"] = hm }
+        guard let js = encodeJSONLiteral(obj) else { return nil }
+        return (obj, js, hm)
+    }
+
     func publishTrees() {
         guard let app else { return }
         Diag.enter("publishTrees"); defer { Diag.leave() }
-        let obj = treesToPublish(server: &serverTreesObj, local: &localTreesObj, merge: !isLocalHost(host), primaryHost: host,
-                                 serverPending: !initialServerTreesDone,
-                                 localPending: !initialLocalTreesDone && macSide)
-        if var obj {
-            var hm = bridgeHostMetrics
-            if let fromTrees = obj["hostMetrics"] as? [String: [String: Any]] {
-                for (k, v) in fromTrees { hm[k] = v }
-            }
-            if !hm.isEmpty { obj["hostMetrics"] = hm }
-            if let js = encodeJSONLiteral(obj) {
-                lastTreesObj = obj; lastTreesJSON = js
-                app.paneReplay.add(obj["panes"])
-                app.paneReplay.hold(obj["pane_events"], open: Set(app.termWins.keys))
-                syncHostMetrics(hm)
-                app.refreshProjects()
-                for w in app.termWebs {
-                    dirtyTermWebs.remove(ObjectIdentifier(w))
-                    w.terminalJS.workspaces(js)
+        // Capture & consume one-shot pane states/events synchronously on main before offloading merge + JSON encode.
+        let srvSnap = serverTreesObj
+        let locSnap = localTreesObj
+        let openWins = Set(app.termWins.keys)
+        if let p = srvSnap?["panes"] { app.paneReplay.add(p) }
+        if let p = locSnap?["panes"] { app.paneReplay.add(p) }
+        if let pe = srvSnap?["pane_events"] { app.paneReplay.hold(pe, open: openWins) }
+        if let pe = locSnap?["pane_events"] { app.paneReplay.hold(pe, open: openWins) }
+        serverTreesObj?["panes"] = nil; localTreesObj?["panes"] = nil
+        serverTreesObj?["pane_events"] = nil; localTreesObj?["pane_events"] = nil
+
+        let merge = !isLocalHost(host)
+        let primaryHost = host
+        let serverPending = !initialServerTreesDone
+        let localPending = !initialLocalTreesDone && macSide
+        let hmBridge = bridgeHostMetrics
+        treesPublishGen &+= 1
+        let gen = treesPublishGen
+
+        if asyncPublish {
+            let srvBox = UncheckedBox(value: srvSnap)
+            let locBox = UncheckedBox(value: locSnap)
+            let hmBox = UncheckedBox(value: hmBridge)
+            streamParseQ.async { [weak self] in
+                let built = Self.buildTreesPayload(
+                    server: srvBox.value,
+                    local: locBox.value,
+                    merge: merge,
+                    primaryHost: primaryHost,
+                    serverPending: serverPending,
+                    localPending: localPending,
+                    bridgeMetrics: hmBox.value
+                )
+                let objBox = UncheckedBox(value: built?.obj)
+                let hmOutBox = UncheckedBox(value: built?.hm)
+                let js = built?.js
+                DispatchQueue.main.async {
+                    guard let self, gen == self.treesPublishGen else { return }
+                    self.applyPublishedTrees(obj: objBox.value, js: js, hm: hmOutBox.value)
                 }
-            } else if !app.projectsLoaded {
-                app.refreshProjects()
+            }
+            return
+        }
+        let built = Self.buildTreesPayload(
+            server: srvSnap,
+            local: locSnap,
+            merge: merge,
+            primaryHost: primaryHost,
+            serverPending: serverPending,
+            localPending: localPending,
+            bridgeMetrics: hmBridge
+        )
+        applyPublishedTrees(obj: built?.obj, js: built?.js, hm: built?.hm)
+    }
+
+    private func applyPublishedTrees(obj: [String: Any]?, js: ValidatedJSON?, hm: [String: [String: Any]]?) {
+        guard let app else { return }
+        if let obj, let js {
+            lastTreesObj = obj; lastTreesJSON = js
+            if let hm { syncHostMetrics(hm) }
+            app.refreshProjects()
+            for w in app.termWebs {
+                let id = ObjectIdentifier(w)
+                if isWebVisible(w) {
+                    dirtyTermWebs.remove(id)
+                    w.terminalJS.workspaces(js)
+                } else {
+                    dirtyTermWebs.insert(id)
+                }
             }
         } else if !app.projectsLoaded {
             app.refreshProjects()  // fallback to projects.json so filtered L1 windows never hang on a failed trees fetch

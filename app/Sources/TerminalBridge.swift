@@ -78,6 +78,7 @@ extension App {
 
         case .painted:
             discardPreopen(wid: wid)  // any unclaimed cold pre-open for this window detaches cleanly once restored layout paints
+            dashStream.syncWebVisibility()
         case .open(let tid, let session, let ws, let cols, let rows, let run, let from, let checkFresh):
             if !run.isEmpty { greenlight.active() }  // as a typed command ("in") counts
             openPane(wid: wid, tid: tid, session: session, ws: ws, cols: cols, rows: rows, run: run,

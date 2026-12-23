@@ -125,7 +125,7 @@ func page(_ name: String) -> URL? {
 }
 
 /// A JSON object string already validated and re-serialized by `safeJSON(_:fallback:)`.
-struct ValidatedJSON {
+struct ValidatedJSON: Sendable {
     fileprivate let raw: String
     var text: String { raw }  // read-only: only this file can mint one
 }
@@ -157,17 +157,57 @@ func encodeJSONLiteral(_ obj: Any) -> ValidatedJSON? {
 }
 
 extension WKWebView {
+    /// Forwards a `callAsyncJavaScript` result to an `evaluateJavaScript`-compatible callback, mapping JS `undefined` to `nil`.
+    private static func forwardAsyncJSResult(_ result: Result<Any, Error>, to done: ((Any?, Error?) -> Void)?) {
+        guard let done else { return }
+        switch result {
+        case let .success(val):
+            if val is Void {
+                done(nil, nil)
+            } else if case Optional<Any>.none = val {
+                done(nil, nil)
+            } else {
+                done(val, nil)
+            }
+        case let .failure(err):
+            done(nil, err)
+        }
+    }
+
     /// Safely invokes a JS function path (e.g. "window.mc && mc.openPage") with JSON-serialized arguments.
+    /// Passes JSON payloads via `callAsyncJavaScript` arguments + `JSON.parse` so WebKit caches a tiny constant
+    /// function body instead of compiling large JSON literals as JS source code.
     func callJS(_ fn: String, _ args: [Any] = [], done: ((Any?, Error?) -> Void)? = nil) {
+        if args.isEmpty {
+            let body = done == nil
+                ? "const __gl_fn = (\(fn)); if (typeof __gl_fn === 'function') __gl_fn();"
+                : "const __gl_fn = (\(fn)); return typeof __gl_fn === 'function' ? __gl_fn() : undefined;"
+            callAsyncJavaScript(body, arguments: [:], in: nil, in: .page) { result in
+                Self.forwardAsyncJSResult(result, to: done)
+            }
+            return
+        }
         guard JSONSerialization.isValidJSONObject(args),
               let data = try? JSONSerialization.data(withJSONObject: args),
               let json = String(data: data, encoding: .utf8) else { return }
-        evaluateJavaScript("(() => { const f = \(fn); return typeof f === 'function' ? f(...\(json)) : undefined; })()", completionHandler: done)  // safety-ok
+        let body = done == nil
+            ? "const __gl_fn = (\(fn)); if (typeof __gl_fn === 'function') __gl_fn(...JSON.parse(__gl_json));"
+            : "const __gl_fn = (\(fn)); return typeof __gl_fn === 'function' ? __gl_fn(...JSON.parse(__gl_json)) : undefined;"
+        callAsyncJavaScript(body, arguments: ["__gl_json": json], in: nil, in: .page) { result in
+            Self.forwardAsyncJSResult(result, to: done)
+        }
     }
 
     /// Safely invokes a JS function path with a pre-validated JSON payload (zero extra parse/serialize round-trips).
+    /// Passes the JSON string via `callAsyncJavaScript` arguments + `JSON.parse` so JSC uses its native C++ JSON parser
+    /// instead of compiling multi-MB JSON literals as JS source AST/bytecode.
     func callJSRawJSON(_ fn: String, _ payload: ValidatedJSON, done: ((Any?, Error?) -> Void)? = nil) {
-        evaluateJavaScript("(() => { const f = \(fn); return typeof f === 'function' ? f(\(payload.raw)) : undefined; })()", completionHandler: done)  // safety-ok
+        let body = done == nil
+            ? "const __gl_fn = (\(fn)); if (typeof __gl_fn === 'function') __gl_fn(JSON.parse(__gl_json));"
+            : "const __gl_fn = (\(fn)); return typeof __gl_fn === 'function' ? __gl_fn(JSON.parse(__gl_json)) : undefined;"
+        callAsyncJavaScript(body, arguments: ["__gl_json": payload.raw], in: nil, in: .page) { result in
+            Self.forwardAsyncJSResult(result, to: done)
+        }
     }
 
     /// Safely invokes a JS function path with a pre-serialized JSON object/array string (validated via JSONSerialization).
@@ -178,6 +218,17 @@ extension WKWebView {
               let clean = try? JSONSerialization.data(withJSONObject: obj),
               let json = String(data: clean, encoding: .utf8) else { return }
         callJSRawJSON(fn, ValidatedJSON(raw: json), done: done)
+    }
+
+    /// Pauses or resumes page animations, rAF loops, and non-essential timers when hidden, occluded, or screen-off.
+    func setPagePaused(_ paused: Bool) {
+        callAsyncJavaScript(
+            "if (typeof window.glSetPaused === 'function') window.glSetPaused(__gl_paused); else document.body?.classList.toggle('paused', __gl_paused);",
+            arguments: ["__gl_paused": paused],
+            in: nil,
+            in: .page,
+            completionHandler: nil
+        )
     }
 
     /// Dispatches one or more validated `(tid, base64)` terminal output chunks in a single IPC call.
