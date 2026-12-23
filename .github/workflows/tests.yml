@@ -24,6 +24,7 @@ jobs:
     outputs:
       app: ${{ steps.filter.outputs.app }}
       native: ${{ steps.filter.outputs.native }}
+      perf: ${{ steps.filter.outputs.perf }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -52,6 +53,10 @@ jobs:
             scripts/_gl/ scripts/{ade*,attach,auto,autonomy,chat*,cleanup,dash*,decide,decisions,diag,dwim,fullsend,greenlight}.py \
             scripts/{harness*,pane,pane_log,peers,run_py_tests,term_bridge,tmux_server,tryout,uitest,usage,ws_state}.py)
           echo "native=$native" >> "$GITHUB_OUTPUT"
+          # A board refresh runs code from about 40 modules, so any script counts as a hot path.
+          perf=$(changed .github/workflows/tests.yml scripts/ app/*.html app/vendor/ \
+            tests/{bench_dashboard.py,bench_panes.py,perf_memory.cjs,js_harness.cjs,perf_baseline.json})
+          echo "perf=$perf" >> "$GITHUB_OUTPUT"
 
   python-and-lint:
     runs-on: ${{ (github.repository == 'cbarraford/greenlight' || vars.USE_SELF_HOSTED == 'true') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "Linux"]') || 'ubuntu-latest' }}
@@ -93,6 +98,8 @@ jobs:
         run: python3 scripts/check_diff_quality.py --base "origin/$GITHUB_BASE_REF"
       - name: mypy (strict zero-error check on all of scripts/ and app/kokoro.py)
         run: python3 scripts/mypy_ratchet.py
+      - name: fuzz smoke (lock contention, concurrent state writes, parsers)
+        run: python3 scripts/fuzz_backend.py --smoke
       - name: Python test suites (scripts + pytest + coverage >= 85%, per-file >= 80%)
         run: python3 scripts/run_py_tests.py --coverage "$RUNNER_TEMP/coverage.xml" --fail-under 85 --min-file 80
       - name: diff coverage gate (PRs)
@@ -124,6 +131,22 @@ jobs:
             python3 scripts/run_js_tests.py
           fi
 
+  perf-gate:
+    needs: changes
+    if: needs.changes.outputs.perf == 'true'
+    runs-on: ${{ (github.repository == 'cbarraford/greenlight' || vars.USE_SELF_HOSTED == 'true') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "Linux"]') || 'ubuntu-latest' }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+        with:
+          node-version: "22"
+      - uses: ./.github/actions/setup-playwright
+        with:
+          browser: chromium
+      - name: Key make perf benchmarks against their baseline
+        run: python3 scripts/perf_gate.py
+
   macos-swift:
     name: macos-swift (swift)
     needs: changes
@@ -151,42 +174,11 @@ jobs:
           tmux -V
       - name: Typecheck production Swift
         run: swiftc "-j$(sysctl -n hw.ncpu)" -typecheck -warnings-as-errors -strict-concurrency=targeted app/Sources/*.swift
-      - &mac-compile
-        name: Compile the Swift test binary
-        run: swiftc "-j$(sysctl -n hw.ncpu)" -Onone -warnings-as-errors -strict-concurrency=targeted -DGREENLIGHT_TESTS app/Sources/*.swift app/Tests/*.swift -o "$RUNNER_TEMP/Greenlight-ci"
-      - name: Run Swift --unittest, --vimtest, --attachtest and --sshtest
-        timeout-minutes: 5
-        env:
-          GREENLIGHT_HOST: local
-          GREENLIGHT_CODE: ${{ github.workspace }}
-          GREENLIGHT_ME: ci  # a fresh home has no me.json: without this, import greenlight asks glab/gh who you are
-        run: |
-          export GREENLIGHT_HOME="$RUNNER_TEMP/gl-ci-home"
-          export GREENLIGHT_TMUX_SOCKET="gl-ci-swift-$$"
-          mkdir -p "$GREENLIGHT_HOME" "$RUNNER_TEMP/gl-ci-bin"
-          cat > "$RUNNER_TEMP/gl-ci-bin/claude" <<'PY'
-          #!/usr/bin/env python3
-          import json, sys, time
-          reply = "Codeword is FENNEL-4821, square.png is red, got it."
-          def emit(prompt):
-              if "Say one word." in prompt:
-                  time.sleep(2.0)
-              print(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": reply}]}}), flush=True)
-              print(json.dumps({"type": "result", "is_error": False, "result": reply, "duration_ms": 10}), flush=True)
-          if "--input-format" in sys.argv:
-              for line in sys.stdin:
-                  if line.strip():
-                      emit(line)
-          else:
-              emit(sys.stdin.read())
-          PY
-          chmod +x "$RUNNER_TEMP/gl-ci-bin/claude"
-          printf '{}\n' > "$GREENLIGHT_HOME/imported.json"
-          printf '{"harnesses":{"claude":{"bin":"%s/gl-ci-bin/claude"}}}\n' "$RUNNER_TEMP" > "$GREENLIGHT_HOME/config.json"
-          "$RUNNER_TEMP/Greenlight-ci" --unittest
-          "$RUNNER_TEMP/Greenlight-ci" --vimtest
-          "$RUNNER_TEMP/Greenlight-ci" --attachtest
-          python3 tests/ssh_loopback.py exec "$RUNNER_TEMP/Greenlight-ci" --sshtest
+      # The same suites as `make coverage-swift`, compiled once. Floors sit just under what they cover without the UI
+      # suites; nightly.yml adds those and holds core logic to 80%.
+      - name: Swift --unittest, --vimtest, --attachtest and --sshtest (coverage floors)
+        timeout-minutes: 9
+        run: python3 scripts/swift_coverage.py --fail-under 45 --fail-under-logic 63
 
   macos-native-ui:
     name: macos-swift (native-ui-${{ matrix.name }})
@@ -211,7 +203,8 @@ jobs:
       - *mac-checkout
       - *mac-xcode
       - *mac-tmux
-      - *mac-compile
+      - name: Compile the Swift test binary
+        run: swiftc "-j$(sysctl -n hw.ncpu)" -Onone -warnings-as-errors -strict-concurrency=targeted -DGREENLIGHT_TESTS app/Sources/*.swift app/Tests/*.swift -o "$RUNNER_TEMP/Greenlight-ci"
       - name: Run native UI suites (${{ matrix.name }})
         env:
           SUITES: ${{ matrix.suites }}
@@ -234,7 +227,7 @@ jobs:
             /tmp/gl-uitest-*/shots
 
   ci-gate:
-    needs: [changes, python-and-lint, js-playwright, macos-swift, macos-native-ui]
+    needs: [changes, python-and-lint, js-playwright, perf-gate, macos-swift, macos-native-ui]
     if: always() && !cancelled()
     runs-on: ${{ (github.repository == 'cbarraford/greenlight' || vars.USE_SELF_HOSTED == 'true') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "Linux"]') || 'ubuntu-latest' }}
     timeout-minutes: 5
@@ -246,17 +239,21 @@ jobs:
           NATIVE: ${{ needs.changes.outputs.native }}
           PY: ${{ needs.python-and-lint.result }}
           JS: ${{ needs.js-playwright.result }}
+          PERF: ${{ needs.changes.outputs.perf }}
+          PERF_GATE: ${{ needs.perf-gate.result }}
           SWIFT: ${{ needs.macos-swift.result }}
           NATIVE_UI: ${{ needs.macos-native-ui.result }}
         run: |
-          echo "changes:         $CHANGES (app=$APP native=$NATIVE)"
+          echo "changes:         $CHANGES (app=$APP native=$NATIVE perf=$PERF)"
           echo "python-and-lint: $PY"
           echo "js-playwright:   $JS"
+          echo "perf-gate:       $PERF_GATE"
           echo "macos-swift:     $SWIFT"
           echo "macos-native-ui: $NATIVE_UI"
           [ "$CHANGES" = "success" ] || exit 1
           [ "$PY" = "success" ] || exit 1
           [ "$JS" = "success" ] || exit 1
+          case "$PERF:$PERF_GATE" in true:success | false:skipped) ;; *) exit 1 ;; esac
           if [ "$APP" = "true" ]; then
             [ "$SWIFT" = "success" ] || exit 1
           elif [ "$APP:$SWIFT" != "false:skipped" ]; then

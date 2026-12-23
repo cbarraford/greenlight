@@ -6,6 +6,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -153,6 +154,18 @@ def test_synthetic_security_detection_dwim_and_adopt(monkeypatch: pytest.MonkeyP
     assert any(h["oracle"] == "security" and "adopt._valid_branch" in h["title"] for h in sec_hits)
 
 
+def test_isolated_env_leaves_no_module_pinned_to_a_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Modules that work their paths out from GREENLIGHT_HOME must follow it again afterwards, whichever test runs next."""
+    import autonomy
+    import ws_state
+
+    for name in ("before", "after"):
+        monkeypatch.setenv("GREENLIGHT_HOME", str(tmp_path / name))
+        assert autonomy.STATE == ws_state.STATE == tmp_path / name
+        with fuzz_backend.isolated_env(5) as (home, _):
+            assert autonomy.STATE == ws_state.STATE == home
+
+
 def test_synthetic_process_leak_detection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     class _FakeProc:
         def __init__(self) -> None:
@@ -286,3 +299,103 @@ def test_review_fixes_session_loops_and_toctou_confirmation(tmp_path: Path, monk
     assert confirmed_hits[0]["reproducible"] is True
     assert "2/2" in confirmed_hits[0]["details"]
 
+
+
+BREAK = {  # a lock that no longer locks -> what the fuzzer must blame
+    "import contextlib, ade_common; ade_common.locked = lambda f: contextlib.nullcontext()": "scripts/ade_common.py:set_goal",
+    "import contextlib, fullsend; fullsend._lock = contextlib.nullcontext": "scripts/fullsend.py:set_member",
+    "import contextlib, last_agent; last_agent._lock = contextlib.nullcontext": "scripts/last_agent.py:note",
+    "import contextlib, ws_state; ws_state.lock = contextlib.nullcontext": "scripts/ws_state.py:update",
+}
+
+
+@pytest.mark.parametrize("broken", BREAK)
+def test_state_locks_names_the_file_whose_lock_is_broken(broken: str, monkeypatch: pytest.MonkeyPatch):
+    assert fuzz_backend.fuzz_state_locks(seed=2) == []
+    monkeypatch.setattr(fuzz_backend, "STATE_WORKER", f"{broken}\n{fuzz_backend.STATE_WORKER}")
+    hits = fuzz_backend.fuzz_state_locks(seed=2)
+    assert [h["where"] for h in hits] == [BREAK[broken]], hits
+    _assert_valid_finding(hits[0])
+    assert "lost [" in hits[0]["summary"]
+
+
+def test_state_locks_reports_a_shared_slot_a_torn_file_and_a_stuck_writer(monkeypatch: pytest.MonkeyPatch):
+    worker = fuzz_backend.STATE_WORKER
+    # A slot lock that lets everyone in: a second holder finds the first one's marker.
+    monkeypatch.setattr(fuzz_backend, "STATE_WORKER", "import contextlib; from _gl import state_io\n"
+                        f"state_io.acquire_slot = lambda *a, **k: contextlib.nullcontext()\n{worker}")
+    slot = fuzz_backend.fuzz_state_locks(seed=1)
+    assert slot and all("slot-in-use" in h["summary"] for h in slot), slot
+
+    # A writer that skips the temp file: a reader catches the file half written.
+    monkeypatch.setattr(fuzz_backend, "STATE_WORKER", "import time, ade_common\n"
+                        "def in_place(path, goal):\n"
+                        "    with ade_common.locked(ade_common._goals()), open(ade_common._goals(), 'w') as fh:\n"
+                        "        fh.write('{{'); fh.flush(); time.sleep(0.05); fh.write('}}')\n"
+                        f"ade_common.set_goal = in_place\n{worker}")
+    assert "half-written" in fuzz_backend.fuzz_state_locks(seed=1)[0]["summary"]
+
+    # Writers that never finish, or never get past their imports, are reported and killed, not waited for.
+    monkeypatch.setattr(fuzz_backend, "STATE_TIMEOUT", 0.2)
+    monkeypatch.setattr(fuzz_backend, "STATE_WORKER", "import time; time.sleep(60)")
+    began = time.monotonic()
+    stuck = fuzz_backend.fuzz_state_locks(seed=1)
+    assert len(stuck) == 1 and "still blocked" in stuck[0]["summary"], stuck
+    assert time.monotonic() - began < 30
+
+
+def test_state_locks_reports_a_writer_killed_after_its_last_write_and_misplaced_values(monkeypatch: pytest.MonkeyPatch):
+    worker = fuzz_backend.STATE_WORKER
+    monkeypatch.setattr(fuzz_backend, "STATE_WORKER", f"{worker}; import os, signal; os.kill(os.getpid(), signal.SIGKILL)")
+    killed = fuzz_backend.fuzz_state_locks(seed=1)
+    assert killed and all("exit -9" in h["summary"] for h in killed), killed
+
+    # Every value is there, but two worktrees hold each other's.
+    swap = "tag.replace('r1', 'rX').replace('r2', 'r1').replace('rX', 'r2')"
+    monkeypatch.setattr(fuzz_backend, "STATE_WORKER", "import ade_common, fullsend\n"
+                        "goal, member = ade_common.set_goal, fullsend.set_member\n"
+                        f"ade_common.set_goal = lambda path, tag: goal(path, {swap})\n"
+                        f"fullsend.set_member = lambda path, tag, *a, **k: member(path, {swap}, *a, **k)\n{worker}")
+    assert [h["where"] for h in fuzz_backend.fuzz_state_locks(seed=1)] == ["scripts/ade_common.py:set_goal", "scripts/fullsend.py:set_member"]
+
+    # Every worktree is there by name, but under another folder.
+    moved = "path.replace('/wt/', '/elsewhere/')"
+    monkeypatch.setattr(fuzz_backend, "STATE_WORKER", "import ade_common, fullsend, last_agent\n"
+                        "goal, member, note = ade_common.set_goal, fullsend.set_member, last_agent.note\n"
+                        f"ade_common.set_goal = lambda path, tag: goal({moved}, tag)\n"
+                        f"fullsend.set_member = lambda path, *a, **k: member({moved}, *a, **k)\n"
+                        f"last_agent.note = lambda seen: note({{{{{moved}: v for path, v in seen.items()}}}})\n{worker}")
+    assert [h["where"] for h in fuzz_backend.fuzz_state_locks(seed=1)] == [
+        "scripts/ade_common.py:set_goal", "scripts/fullsend.py:set_member", "scripts/last_agent.py:note"]
+
+
+def test_a_writer_that_cannot_start_ends_the_ones_already_running(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    popen, begun = subprocess.Popen, []
+
+    def third_fails(*a: Any, **k: Any) -> Any:
+        if len(begun) == 2:
+            raise OSError("no more processes")
+        begun.append(popen(*a, **k))
+        return begun[-1]
+
+    monkeypatch.setattr(fuzz_backend.subprocess, "Popen", third_fails)
+    with pytest.raises(OSError, match="no more processes"):
+        fuzz_backend._run_state_pass(tmp_path / "home", 0)
+    assert len(begun) == 2 and all(p.returncode is not None for p in begun)
+
+
+def test_a_state_writer_left_alone_ends_by_itself(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("GREENLIGHT_HOME", str(tmp_path))
+    monkeypatch.setenv("PYTHONPATH", str(fuzz_backend.SCRIPTS_DIR))
+    code = "import fuzz_backend; fuzz_backend.STATE_TIMEOUT = 0.3; fuzz_backend._state_worker(0, 0)"
+    left = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=30)
+    assert left.returncode == 1 and "never reached step 0-0" in left.stderr
+
+
+def test_smoke_runs_the_fast_suites_on_each_seed(gl_home: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
+    _ = gl_home
+    ran: list[tuple[int, list[str] | None]] = []
+    monkeypatch.setattr(fuzz_backend, "run_all", lambda seed, suites: ran.append((seed, suites)) or [])
+    assert fuzz_backend.main(["--smoke", "--seed", "5"]) == 0
+    assert ran == [(s, ["state_locks", "parsers", "agent_state"]) for s in (5, 6, 7)]
+    assert "findings=0" in capsys.readouterr().out

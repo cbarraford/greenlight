@@ -379,8 +379,6 @@ def moves(r, blk=None, card=None, attempts=None, full_send=False, *, autorun_con
           "review": review or (block_of(r, blk) or {}).get("reason") == "approval"}
     cmd = nxt.get("cmd") or []
     repo = r["project"].rsplit("/", 1)[-1]
-    greenlight.seed_row_main(r)
-    on_auto = _auto_gates(r, nxt, repo, on, full_send, autorun_config)
     out = _agent_moves(r, mr, repo, on, card, attempts)
     fix = any(m["kind"] not in ("review", "verify") for m in out)  # conflicts, CI or threads: fix those first
     if not fix and not stale_forge and nxt.get("step") == "merge" and (cmd[:1] in (["gh"], ["glab"]) or cmd[2:3] == ["checked-merge"]):
@@ -389,7 +387,10 @@ def moves(r, blk=None, card=None, attempts=None, full_send=False, *, autorun_con
         out.append({"kind": "ready"})
     if not fix and not stale_forge and sm:
         out.append(sm)
-    _attach_auto(out, r, mr, mine, on_auto, bool(attempts and attempts.get("stuck")))
+    if out:  # most rows have no button to mark, and a repo's Auto-run default costs stats, plus git for an unknown checkout
+        greenlight.seed_row_main(r)
+        on_auto = _auto_gates(r, nxt, repo, on, full_send, autorun_config)
+        _attach_auto(out, r, mr, mine, on_auto, bool(attempts and attempts.get("stuck")))
     if full_send:
         for m in out:
             if m["kind"] == "ci" and isinstance(m.get("auto"), str):

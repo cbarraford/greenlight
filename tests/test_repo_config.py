@@ -692,6 +692,23 @@ def test_prompt_store_moves_seeds_main_before_autorun_and_honors_prompt_override
     assert is_own and text.startswith("Override review ")
 
 
+def test_a_row_without_buttons_reads_no_repo_settings(repo, monkeypatch):
+    """A board refresh asks for every row's moves, twice: one with none must not cost a git call or a lifecycle read."""
+    read = []
+    seed, autorun = greenlight.seed_row_main, greenlight.repo_autorun
+    monkeypatch.setattr(greenlight, "seed_row_main", lambda r: (read.append("main"), seed(r))[1])
+    monkeypatch.setattr(greenlight, "repo_autorun", lambda p: (read.append("autorun"), autorun(p))[1])
+    row = {
+        "id": "w3", "name": "feat", "project": "acme/widgets", "path": str(repo), "branch": "feat", "forge": "github",
+        "next": {"step": "ci_green", "owner": "ci", "action": "CI is running"},
+        "mr": {"iid": 7, "ref": "#7", "title": "Ship", "state": "opened", "role": "author", "sha": "abc1234", "target_branch": "main"},
+    }
+    assert prompt_store.moves(row, autorun_config={}) == [] and read == []
+    row["next"] = {"step": "merge", "owner": "me", "action": "Merge", "cmd": ["gh", "pr", "merge", "7"]}
+    assert [m["kind"] for m in prompt_store.moves(row, autorun_config={})] == ["merge"]
+    assert read[0] == "main" and "autorun" in read  # the checkout is known before its settings are read
+
+
 def test_example_config_loads_clean_and_its_prompt_names_the_mr_once(repo):
     example = json.loads((Path(__file__).resolve().parent.parent / "examples" / "repo-config.example.json").read_text())
     write(repo, repo_config.FILE, example)

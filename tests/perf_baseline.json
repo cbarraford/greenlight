@@ -1,0 +1,64 @@
+{
+ "python": "3.12",
+ "cases": {
+  "board, 300 rows": {
+   "fullsend_load": 1,
+   "lifecycle_keys": 20,
+   "git": 0,
+   "files": 930,
+   "subprocesses": 1,
+   "lines": 438232
+  },
+  "board, unresolved checkouts": {
+   "fullsend_load": 1,
+   "lifecycle_keys": 20,
+   "git": 10,
+   "files": 1160,
+   "subprocesses": 11,
+   "lines": 437962
+  },
+  "board, saved cards and previews": {
+   "fullsend_load": 1,
+   "lifecycle_keys": 20,
+   "git": 0,
+   "files": 997,
+   "subprocesses": 1,
+   "lines": 443841
+  },
+  "one workspace's details": {
+   "fullsend_load": 1,
+   "lifecycle_keys": 2,
+   "git": 0,
+   "files": 54,
+   "subprocesses": 1,
+   "lines": 29882
+  },
+  "50 real worktrees with panes": {
+   "fullsend_load": 1,
+   "lifecycle_keys": 12,
+   "git": 8,
+   "files": 441,
+   "subprocesses": 8,
+   "lines": 92599
+  },
+  "50 real worktrees, page facts": {
+   "fullsend_load": 1,
+   "lifecycle_keys": 2,
+   "git": 9,
+   "files": 111,
+   "subprocesses": 9,
+   "lines": 11514
+  },
+  "Chief's board note, 1000 rows": {
+   "fullsend_load": 0,
+   "lifecycle_keys": 0,
+   "git": 0,
+   "files": 16,
+   "subprocesses": 0,
+   "lines": 24342
+  },
+  "1000 panes to worktrees": {
+   "lines": 74017
+  }
+ }
+}

@@ -6,6 +6,7 @@ the real `~/.greenlight`, production tmux servers, or the network.
 
 CLI usage:
     python3 scripts/fuzz_backend.py [--seed N] [--suite NAME] [--json]
+    python3 scripts/fuzz_backend.py --smoke      the fast suites on three seeds (PR CI, `make fuzz-smoke`)
 """
 from __future__ import annotations
 
@@ -99,6 +100,9 @@ def _tb_where(exc: BaseException, fallback: str) -> str:
     return fallback
 
 
+_UNSET: Any = object()  # the module had no such global: its __getattr__ works the path out from GREENLIGHT_HOME each time
+
+
 def _patch_module_paths(home: Path, tmux_socket: str) -> list[tuple[Any, str, Any]]:
     """Temporarily repoint already-imported module path globals to isolated tempdirs."""
     updates: list[tuple[str, str, Any]] = [
@@ -133,7 +137,7 @@ def _patch_module_paths(home: Path, tmux_socket: str) -> list[tuple[Any, str, An
     for mod_name, attr, new_val in updates:
         mod = sys.modules.get(mod_name)
         if mod is not None and hasattr(mod, attr):
-            saved.append((mod, attr, getattr(mod, attr)))
+            saved.append((mod, attr, vars(mod).get(attr, _UNSET)))
             setattr(mod, attr, new_val)
     return saved
 
@@ -155,7 +159,10 @@ def isolated_env(seed: int) -> Iterator[tuple[Path, str]]:
             yield home, tmux_sock
         finally:
             for mod, attr, old_val in reversed(saved):
-                setattr(mod, attr, old_val)
+                if old_val is _UNSET:  # setting it would pin the module to this home for good
+                    delattr(mod, attr)
+                else:
+                    setattr(mod, attr, old_val)
             diag._leak = prev_leak
             for k, old_v in prev_env.items():
                 if old_v is None:
@@ -1192,6 +1199,197 @@ def fuzz_workbench(seed: int = 0) -> list[dict[str, Any]]:
 
 
 # ---------------------------------------------------------------------------
+# Suite 6: State files under lock contention (several processes, one home)
+# ---------------------------------------------------------------------------
+
+STATE_WORKERS, STATE_ROUNDS = 4, 3  # 12 notes on one card: under ws_state.CAPS["noted_decisions"], so none is dropped by design
+STATE_TIMEOUT = 45.0
+STATE_WORKER = "import fuzz_backend; fuzz_backend._state_worker({worker}, {seed})"  # tests put a broken lock in front
+STATE_JSON = ("goals.json", "fullsend.json", "last_agent.json", "state/shared.json")
+STATE_OWNER = {"goals.json": "ade_common.py:set_goal", "fullsend.json": "fullsend.py:set_member", "last_agent.json": "last_agent.py:note",
+               "state/shared.json": "ws_state.py:update", "decisions.jsonl": "decisions.py:book",
+               "journal.jsonl": "_gl/state_io.py:append_jsonl_locked"}
+
+
+def _state_ops(home: Path, tag: str) -> list[Callable[[], Any]]:
+    """One round of writes, each a read-modify-write of a file every worker shares."""
+    import ade_common
+    import decisions
+    import fullsend
+    import last_agent
+    import ws_state
+    from _gl import state_io
+
+    path = str(home / "wt" / tag)
+
+    def ask() -> None:
+        with decisions.book() as recs:
+            recs.append(decisions.record(f"Proceed with {tag}?", "ping", key=tag))
+
+    def slot() -> None:
+        with state_io.acquire_slot(home / "slots", max_slots=1, wait_secs=STATE_TIMEOUT, poll_secs=0.002):
+            os.close(os.open(home / "slot-in-use", os.O_CREAT | os.O_EXCL))  # FileExistsError: two holders at once
+            time.sleep(0.001)
+            (home / "slot-in-use").unlink()
+
+    return [
+        ask,
+        slot,
+        lambda: ade_common.set_goal(path, tag),
+        lambda: fullsend.set_member(path, tag, tag, True, wid=tag, branch=tag),
+        lambda: last_agent.note({path: ("claude", None, int(time.time() * 1000))}),
+        lambda: ws_state.update("shared", decision=tag),
+        lambda: state_io.append_jsonl_locked(home / "journal.jsonl", {"tag": tag}),
+    ]
+
+
+def _meet(place: Path, worker: int) -> bool:
+    """Wait until every worker reaches this step; False once one has died (its exit code says why)."""
+    place.mkdir(parents=True, exist_ok=True)
+    (place / str(worker)).touch()
+    deadline = time.monotonic() + STATE_TIMEOUT  # nobody is left to kill this process if the fuzzer itself was
+    while len(os.listdir(place)) < STATE_WORKERS:
+        if (place.parent / "died").exists():
+            return False
+        if time.monotonic() > deadline:
+            raise TimeoutError(f"the other writers never reached step {place.name}")
+        time.sleep(0.0002)
+    return True
+
+
+def _state_worker(worker: int, seed: int) -> None:
+    """A writer process: run every round in step with the others, then undo its first goal and member."""
+    import ade_common
+    import fullsend
+
+    home = Path(os.environ["GREENLIGHT_HOME"])
+    rng = random.Random(f"{seed}:{worker}")
+    rounds = [_state_ops(home, f"w{worker}-r{i}") for i in range(STATE_ROUNDS)]
+    replace = os.replace
+
+    def slow_replace(src: Any, dst: Any, **kw: Any) -> None:
+        time.sleep(rng.uniform(0.001, 0.005))  # between reading a file and swapping it: where an unlocked write loses another's
+        replace(src, dst, **kw)
+
+    os.replace = slow_replace
+    together = True
+    try:
+        for i, ops in enumerate(rounds):
+            random.Random(f"{seed}/{i}").shuffle(ops)  # the same order for every worker: they reach each file at once
+            for j, op in enumerate(ops):
+                together = together and _meet(home / "meet" / f"{i}-{j}", worker)
+                op()
+    except BaseException:
+        (home / "meet" / "died").touch()
+        raise
+    first = str(home / "wt" / f"w{worker}-r0")
+    ade_common.set_goal(first, "")
+    fullsend.set_member(first, "", "", False)
+
+
+def _torn_state(home: Path) -> str | None:
+    """The first shared file a reader without a lock can't parse right now, else None."""
+    for name in (*STATE_JSON, "decisions.jsonl"):
+        try:
+            text = (home / name).read_text(encoding="utf-8")
+        except FileNotFoundError:
+            continue
+        try:
+            for doc in text.splitlines() if name.endswith(".jsonl") else [text]:
+                json.loads(doc)
+        except ValueError:
+            return name
+    return None
+
+
+def _state_problems(home: Path) -> list[tuple[str, str]]:
+    """(file, what's wrong) for every shared file that isn't exactly the sum of all the workers' writes."""
+    every = sorted(f"w{w}-r{i}" for w in range(STATE_WORKERS) for i in range(STATE_ROUNDS))
+    kept = [t for t in every if not t.endswith("-r0")]
+
+    def doc(name: str) -> Any:
+        return json.loads((home / name).read_text(encoding="utf-8"))
+
+    def lines(name: str) -> list[Any]:
+        return [json.loads(x) for x in (home / name).read_text(encoding="utf-8").splitlines()]
+
+    def held(entries: dict[str, str]) -> list[str]:
+        """Each worktree's tag; a wrong path or another worktree's value is spelled out, so it never matches."""
+        return [tag if p == str(home / "wt" / tag) else f"{p} holding {tag}" for p, tag in entries.items()]
+
+    checks: tuple[tuple[str, list[str], Callable[[], list[str]]], ...] = (
+        ("goals.json", kept, lambda: held(doc("goals.json"))),
+        ("fullsend.json", kept, lambda: held({p: m["name"] for p, m in doc("fullsend.json")["members"].items()})),
+        ("last_agent.json", every, lambda: held({p: Path(p).name for p in doc("last_agent.json")})),
+        ("state/shared.json", every, lambda: doc("state/shared.json")["noted_decisions"]),
+        ("decisions.jsonl", every, lambda: [r["key"] for r in lines("decisions.jsonl")]),
+        ("journal.jsonl", every, lambda: [r["tag"] for r in lines("journal.jsonl")]),
+    )
+    out = []
+    for name, want, read in checks:
+        try:
+            got = sorted(read())
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            out.append((name, f"unreadable after the run: {type(exc).__name__}"))
+            continue
+        if got != want:
+            out.append((name, f"lost {sorted(set(want) - set(got))}, unexpected {sorted(set(got) - set(want))}, {len(got)}/{len(want)} entries"))
+    return out
+
+
+def _run_state_pass(home: Path, seed: int) -> list[tuple[str, str]]:
+    """Start the writers, read the files while they run, then check what's left."""
+    home.mkdir(parents=True)
+    env = {**os.environ, "GREENLIGHT_HOME": str(home), "GREENLIGHT_MEMORY": str(home / "memory"), "GREENLIGHT_ME": "octo",
+           "PYTHONPATH": str(SCRIPTS_DIR)}
+    procs: list[subprocess.Popen[str]] = []
+    torn: str | None = None
+    problems: list[tuple[str, str]] = []
+    deadline = time.monotonic() + STATE_TIMEOUT
+    try:
+        procs.extend(  # one at a time: when a later one can't start, `finally` still ends the earlier ones
+            subprocess.Popen([sys.executable, "-c", STATE_WORKER.format(worker=w, seed=int(seed))],
+                             env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+            for w in range(STATE_WORKERS))
+        while any(p.poll() is None for p in procs) and time.monotonic() < deadline:
+            torn = torn or _torn_state(home)
+            time.sleep(0.001)
+        stuck = [w for w, p in enumerate(procs) if p.poll() is None]
+        if stuck:
+            problems.append(("locks", f"writers {stuck} still blocked after {STATE_TIMEOUT:.0f} s"))
+    finally:
+        for p in procs:
+            if running := p.poll() is None:
+                p.kill()
+            err = p.communicate()[1]
+            if p.returncode and not running:  # below zero: a signal ended it
+                problems.append(("a writer process", (err.strip().splitlines() or [f"exit {p.returncode}"])[-1]))
+    if torn:
+        problems.append((torn, "a reader saw a half-written file"))
+    return problems or _state_problems(home)
+
+
+def fuzz_state_locks(seed: int = 0) -> list[dict[str, Any]]:
+    """Suite 6: concurrent writers must lose no update, tear no file and never hold one slot twice."""
+    with isolated_env(seed) as (home, _):
+        problems = _run_state_pass(home / "pass-1", seed)
+        again = {name for name, _ in _run_state_pass(home / "pass-2", seed)} if problems else set()
+    return [
+        make_finding(
+            oracle="python_exception",
+            fixture="state_locks",
+            title=f"Concurrent writers break {name}",
+            summary=f"{STATE_WORKERS} processes x {STATE_ROUNDS} rounds: {what}",
+            details=f"{name}: {what}\nconfirmed_passes={'2/2' if name in again else '1/2'}",
+            where=f"scripts/{STATE_OWNER.get(name, 'fuzz_backend.py:_state_worker')}",
+            reproducible=name in again,
+            repro_cmd=_repro(seed, "state_locks"),
+        )
+        for name, what in problems
+    ]
+
+
+# ---------------------------------------------------------------------------
 # Public entrypoint & CLI
 # ---------------------------------------------------------------------------
 
@@ -1201,7 +1399,10 @@ SUITES: dict[str, Callable[[int], list[dict[str, Any]]]] = {
     "tmux_bridge": fuzz_tmux_bridge,
     "cli_security": fuzz_cli_security,
     "workbench": fuzz_workbench,
+    "state_locks": fuzz_state_locks,
 }
+SMOKE_SUITES = ["state_locks", "parsers", "agent_state"]  # seconds, and no tmux timing: safe to block a PR on
+SMOKE_SEEDS = 3
 
 
 def run_all(seed: int = 0, suites: list[str] | None = None) -> list[dict[str, Any]]:
@@ -1239,10 +1440,12 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Deterministic isolated backend fuzzer for Greenlight")
     ap.add_argument("--seed", type=int, default=0, help="Deterministic RNG seed (default: 0)")
     ap.add_argument("--suite", choices=sorted(SUITES), action="append", help="Run only named suite(s)")
+    ap.add_argument("--smoke", action="store_true", help=f"Run {', '.join(SMOKE_SUITES)} on {SMOKE_SEEDS} seeds from --seed")
     ap.add_argument("--json", action="store_true", help="Print findings as JSON array")
     args = ap.parse_args(argv)
+    suites = args.suite or (SMOKE_SUITES if args.smoke else None)
     with diag.span("fuzz_backend", seed=args.seed) as sp:
-        findings = run_all(seed=args.seed, suites=args.suite)
+        findings = [f for i in range(SMOKE_SEEDS if args.smoke else 1) for f in run_all(seed=args.seed + i, suites=suites)]
         sp["findings"] = len(findings)
     if args.json:
         print(json.dumps(findings, indent=2))

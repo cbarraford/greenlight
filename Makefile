@@ -12,7 +12,7 @@ SWIFT_SRCS = $(wildcard app/Sources/*.swift)
 SWIFT_TEST_SRCS = $(wildcard app/Tests/*.swift)
 DARWIN := $(filter Darwin,$(shell uname -s))
 
-.PHONY: help perf profile test lint check-diff coverage coverage-py coverage-js coverage-swift coverage-all setup-hooks test-py test-js test-webkit test-swift test-ui bughunt typecheck typecheck-py build restart deploy report sync dev-status
+.PHONY: help perf perf-gate fuzz-smoke profile test lint check-diff coverage coverage-py coverage-js coverage-swift coverage-all setup-hooks test-py test-js test-webkit test-swift test-ui bughunt typecheck typecheck-py build restart deploy report sync dev-status
 
 help: ## list targets
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-15s %s\n", $$1, $$2}'
@@ -58,7 +58,7 @@ coverage-py: ## Python coverage with subprocess tracking and >= 85% total / >= 8
 coverage-js: ## Playwright Chromium V8 JS coverage for app/*.html (>= 80% floor)
 	$(PY) scripts/js_coverage.py --fail-under 80 --min-file 80
 
-coverage-swift: ## macOS Swift llvm-cov coverage (--unittest, --vimtest, --attachtest)
+coverage-swift: ## macOS Swift llvm-cov coverage (--unittest, --vimtest, --attachtest, --sshtest)
 	$(PY) scripts/swift_coverage.py
 
 coverage-all: ## Run Python, JS, and Swift coverage harnesses and print unified summary
@@ -87,6 +87,12 @@ perf: ## Synthetic backend, interaction, and memory scorecard (requires Chromium
 	node tests/perf_pty.cjs
 	node tests/perf_journeys.cjs
 	node tests/perf_memory.cjs
+
+perf-gate: ## fail when a key perf benchmark does more work than tests/perf_baseline.json (PR CI)
+	$(PY) scripts/perf_gate.py
+
+fuzz-smoke: ## lock contention, concurrent state writes and parser fuzz, in seconds (PR CI)
+	$(PY) scripts/fuzz_backend.py --smoke
 
 profile: ## Export recent diag spans to a Perfetto trace and print top wall-time hotspots
 	$(PY) scripts/prof.py trace --since 24h
