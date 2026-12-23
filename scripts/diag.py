@@ -506,8 +506,14 @@ def automations(n=10):
     return out
 
 
-# codeSigningID prefixes that are Greenlight: your own builds and dev copies (app/build.sh), and downloaded releases (app/release.sh)
-APP_IDS = ("dev.greenlight.", "io.github.cbarraford.greenlight")
+# codeSigningID values that are Greenlight: your own builds and dev copies (app/build.sh), and downloaded releases (app/release.sh)
+RELEASE_APP_ID = "io.github.cbarraford.greenlight"
+APP_ID_PREFIXES = ("dev.greenlight.", f"{RELEASE_APP_ID}.")
+
+
+def is_app_id(cid: object) -> bool:
+    s = str(cid or "")
+    return s == RELEASE_APP_ID or s.startswith(APP_ID_PREFIXES)
 
 
 def crash_dir():
@@ -531,7 +537,7 @@ def crashes(after, n=5):
                 continue
             head, body = f.read_text(errors="replace").split("\n", 1)
             hd, b = json.loads(head), json.loads(body)
-            if not str(b.get("codeSigningID") or "").startswith(APP_IDS):
+            if not is_app_id(b.get("codeSigningID")):
                 continue  # another app whose name starts with Greenlight
             imgs = ["greenlight-dev" if str(i.get("name") or "").lower().startswith("greenlight-") else (i.get("name") or "?")
                     for i in b.get("usedImages", [])]

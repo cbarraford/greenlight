@@ -231,6 +231,22 @@ def test_ips_crash_parsing_clustering_and_filtering(gl_home: Path, tmp_path: Pat
         ],
         mtime=now - 60,
     )
+    # Downloaded release bundle id -> included; near-collision prefix -> ignored
+    _write_ips(
+        ips_dir / "Greenlight-2026-11-29-03.ips",
+        signing_id="io.github.cbarraford.greenlight",
+        build_version="191d9a3",
+        images=[{"name": "Greenlight"}],
+        frames=[{"imageIndex": 0, "symbol": "ReleaseApp.boot"}],
+        mtime=now - 45,
+    )
+    _write_ips(
+        ips_dir / "GreenlightPhotos-2026.ips",
+        signing_id="io.github.cbarraford.greenlightphotos",
+        images=[{"name": "GreenlightPhotos"}],
+        frames=[{"imageIndex": 0, "symbol": "Photos.open"}],
+        mtime=now - 40,
+    )
     # Non-Greenlight codeSigningID -> ignored
     _write_ips(ips_dir / "GreenlightOther-2026.ips", signing_id="com.other.app", mtime=now - 30)
     # Stale .ips outside window -> ignored
@@ -242,13 +258,15 @@ def test_ips_crash_parsing_clustering_and_filtering(gl_home: Path, tmp_path: Pat
         since_hours=72, greenlight_home=gl_home, app_log=tmp_path / "no-app.jsonl", ips_dir=ips_dir,
     )
     _assert_finding_contract(findings)
-    assert len(findings) == 2  # Greenlight:App.tick and greenlight-dev:App.tick
+    assert len(findings) == 3  # Greenlight:App.tick, greenlight-dev:App.tick, Greenlight:ReleaseApp.boot
     wheres = {f["where"] for f in findings}
     assert "Greenlight:App.tick" in wheres
     assert "greenlight-dev:App.tick" in wheres
+    assert "Greenlight:ReleaseApp.boot" in wheres
+    assert "GreenlightPhotos:Photos.open" not in wheres
     assert all(f["oracle"] == "crash" for f in findings)
     assert all("EXC_CRASH" not in f["title"] for f in findings)
-    assert len(ctx) == 2
+    assert len(ctx) == 3
 
 
 def test_transient_blip_suppression_vs_high_rate_surfacing(gl_home: Path, tmp_path: Path) -> None:

@@ -19,7 +19,7 @@ case "$build" in ''|*[!0-9]*) echo "release.sh: bad build: $build" >&2; exit 2 ;
 [ -f "$backend" ] || { echo "release.sh: no backend at $backend" >&2; exit 2; }
 min_macos=15.0  # scripts/release.py's MIN_MACOS matches; release-check.yml opens the app on macOS 15
 # Not build.sh's dev.greenlight.app: a self-built app is another app to macOS, and the updater never replaces it. Never change
-# this one: people's settings, permissions and Keychain items are filed under it.
+# this one: people's settings, permissions and Keychain access are tied to it.
 name=Greenlight id=io.github.cbarraford.greenlight
 mkdir -p "$out"
 work=$(mktemp -d)

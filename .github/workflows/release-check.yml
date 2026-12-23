@@ -24,10 +24,13 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - name: Select Xcode 27.2
+        env:
+          XCODE: /Applications/Xcode_27.2.app
         run: |
-          test -d /Applications/Xcode_27.2.app
-          sudo xcode-select -s /Applications/Xcode_27.2.app/Contents/Developer
-          sudo ln -sfn /Applications/Xcode_27.2.app /Applications/Xcode.app
+          [ -d "$XCODE" ] || { echo "::error::$XCODE isn't on this runner image"; exit 1; }
+          [ -L /Applications/Xcode.app ] || { echo "::error::/Applications/Xcode.app isn't a symlink on this image: can't re-point it"; exit 1; }
+          sudo xcode-select -s "$XCODE/Contents/Developer"
+          sudo ln -sfn "$XCODE" /Applications/Xcode.app
       - name: Build
         run: |
           set -euo pipefail
@@ -55,7 +58,10 @@ jobs:
           gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name app --dir dl
           ditto -x -k dl/Greenlight-main-1-abcdef0.zip /Applications
           codesign --verify --deep --strict /Applications/Greenlight.app
-          /Applications/Greenlight.app/Contents/Helpers/gl-sim ax-check || true  # it runs; the runner grants no Accessibility
+          rc=0
+          out=$(/Applications/Greenlight.app/Contents/Helpers/gl-sim check) || rc=$?
+          [ "$rc" -le 1 ] || { echo "::error::gl-sim check exited $rc: $out"; exit 1; }
+          python3 -c 'import json, sys; d = json.loads(sys.argv[1]); assert isinstance(d.get("trusted"), bool) and "fix" in d, d' "$out"
           open /Applications/Greenlight.app
           for _ in 1 2 3 4 5 6; do
             sleep 5

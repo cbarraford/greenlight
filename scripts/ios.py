@@ -1360,9 +1360,12 @@ def run_app(
 # ---- Native Accessibility helper (`gl-sim`) & Simulator UI driving
 
 
+_SYSTEM_APPS_DIR = Path("/Applications")
+
+
 def gl_sim_bin() -> Path | None:
     """Locate bundled `gl-sim` AX helper, or compile app/Tools/gl-sim.swift on macOS into $GREENLIGHT_HOME/bin/gl-sim."""
-    for apps in (Path.home() / "Applications", Path("/Applications")):  # your own build, then a downloaded app
+    for apps in (Path.home() / "Applications", _SYSTEM_APPS_DIR):  # your own build, then a downloaded app
         bundled = apps / "Greenlight.app" / "Contents" / "Helpers" / "gl-sim"
         if bundled.is_file() and os.access(bundled, os.X_OK):
             return bundled

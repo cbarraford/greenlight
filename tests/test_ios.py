@@ -610,13 +610,21 @@ def test_gl_sim_ax_driver_and_dash_preview_thumbs(gl_home, tmp_path, monkeypatch
     ws.mkdir()
     (ws / ".greenlight.json").write_text(json.dumps({"ios": {"scheme": "AxApp", "bundle_id": "dev.acme.ax"}}))
 
-    # gl_sim_bin finds the helper in an installed app, without compiling it
-    helper = tmp_path / "home" / "Applications" / "Greenlight.app" / "Contents" / "Helpers" / "gl-sim"
-    helper.parent.mkdir(parents=True)
-    helper.write_text("#!/bin/sh\n")
-    helper.chmod(0o755)
+    # gl_sim_bin falls back to /Applications when ~/Applications lacks an executable helper, and prefers ~/Applications when both exist
+    sys_helper = tmp_path / "sys_apps" / "Greenlight.app" / "Contents" / "Helpers" / "gl-sim"
+    sys_helper.parent.mkdir(parents=True)
+    sys_helper.write_text("#!/bin/sh\n")
+    sys_helper.chmod(0o755)
     monkeypatch.setattr(ios.Path, "home", classmethod(lambda _c: tmp_path / "home"))
-    assert ios.gl_sim_bin() == helper
+    monkeypatch.setattr(ios, "_SYSTEM_APPS_DIR", tmp_path / "sys_apps")
+    assert ios.gl_sim_bin() == sys_helper
+    user_helper = tmp_path / "home" / "Applications" / "Greenlight.app" / "Contents" / "Helpers" / "gl-sim"
+    user_helper.parent.mkdir(parents=True)
+    user_helper.write_text("#!/bin/sh\n")
+    user_helper.chmod(0o644)  # non-executable user helper is skipped in favour of /Applications
+    assert ios.gl_sim_bin() == sys_helper
+    user_helper.chmod(0o755)
+    assert ios.gl_sim_bin() == user_helper
 
     # gl_sim_bin + run_gl_sim + ios.ui_action (ax-check, tree, tap, type)
     fake_bin = tmp_path / "gl-sim"

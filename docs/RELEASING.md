@@ -29,8 +29,9 @@ pending.
 
 Each release holds three files:
 - `Greenlight-<version>.zip`: the app, for Apple silicon Macs on macOS 15 or later, with the backend inside. Its bundle id is
-  `io.github.cbarraford.greenlight`, which must never change: settings, permissions and Keychain items are filed under it. An app
-  you build yourself (`app/build.sh`) is `dev.greenlight.app`, a separate app to macOS.
+  `io.github.cbarraford.greenlight`, which must never change: settings, permissions and Keychain access are tied to it. An app
+  you build yourself (`app/build.sh`) is `dev.greenlight.app`, a separate app to macOS (though both share the `greenlight`
+  login Keychain service entries).
 - `greenlight-backend-<version>.tar.gz`: the backend, the same for every machine. It's read from the commit (uncommitted edits
   never get in), so the same commit gives the same tar anywhere. The gzip bytes match too where zlib is the same build, as on
   the release runner; another machine's zlib can compress the same tar differently.
@@ -87,7 +88,7 @@ secret would be readable from every branch.
 The release job runs on a GitHub-hosted runner (the `xcode-27` image: macOS 27 with Xcode 27), a fresh VM for every run. Its
 first step points `/Applications/Xcode.app` and `xcode-select` at the pinned Xcode (27.2) and fails if the image no longer has
 it. It's the Xcode the self-hosted Mac tests the app with (`tests.yml`'s `macos-swift`): when that one moves, bump `XCODE` in
-that step to match, from the image's readme (actions/runner-images). The image has the rest: `swiftc`, `codesign`,
+both `release.yml` and `release-check.yml` to match, from the image's readme (actions/runner-images). The image has the rest: `swiftc`, `codesign`,
 `xcrun notarytool`, `stapler`, `python3` 3.10 or later, `gh` and `openssl`, which the next step checks for, and Apple's
 Developer ID intermediate certificate. The signing identity goes into a throwaway keychain that the job deletes when
 it ends, even if it fails. The feed key reaches only the step that signs the feed.
