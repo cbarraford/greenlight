@@ -80,6 +80,22 @@ def test_everything_when_the_diff_is_unknown_and_an_error_when_there_is_no_list(
     assert checklist.main([]) == 1 and "no items" in capsys.readouterr().err
 
 
+def test_a_base_list_that_cannot_be_read_is_an_error_not_an_empty_one(repo, capsys):
+    (repo / checklist.FILE).write_text("- `scripts/*.py`: The new check.\n")
+    blob = subprocess.run(["git", "rev-parse", f"base:{checklist.FILE}"], check=True, capture_output=True, text=True).stdout.strip()
+    (repo / ".git" / "objects" / blob[:2] / blob[2:]).unlink()
+    assert checklist.main(["--base", "base"]) == 1
+    got = capsys.readouterr()
+    assert got.out == "" and "can't read" in got.err
+
+
+def test_a_checkout_whose_name_ends_in_a_space(repo, capsys, monkeypatch):
+    spaced = repo.with_name("listed ")
+    repo.rename(spaced)
+    monkeypatch.chdir(spaced)
+    assert "5 of 5 items" in run(capsys, "--all")
+
+
 def test_this_repos_playbook_loads_and_its_checks_stay_out_of_it():
     snap = trust.snapshot(ROOT)
     assert snap["rejected"] == {}, "a playbook file Greenlight can't load, so every host keeps its old copy"

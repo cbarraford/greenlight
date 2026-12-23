@@ -601,8 +601,8 @@ def _doctor_playbooks(add):
         rows: list[Any] = []
         with contextlib.suppress(OSError, ValueError, AttributeError):
             rows = json.loads((home() / "last.json").read_text()).get("rows") or []
-        ids = {str(r.get("repo_id") or "") for r in rows if isinstance(r, dict)}
-        mains = set(trust.load()) | {trust.main_of(i) for i in ids if i.startswith("/")}
+        paths = {str(r.get(k) or "") for r in rows if isinstance(r, dict) for k in ("repo_id", "path")}  # an Orca repo_id is no path
+        mains = set(trust.load()) | {trust.main_of(p) for p in paths if p.startswith("/")}
         n = sum(len(trust.snapshot(m)["rejected"]) for m in mains if m)
     except Exception as e:  # noqa: BLE001 - one unreadable repo never stops the other checks
         add("playbook_files", None, err=type(e).__name__)

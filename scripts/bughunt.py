@@ -2780,7 +2780,7 @@ def _format_track_b_context(track_b_context: dict[str, Any] | None) -> str:
     checklist = [str(x).lstrip("- ").strip() for x in (track_b_context.get("checklist_items") or [])[:15] if str(x).strip()]
     if checklist:
         c_items = "\n".join(f"- {line}" for line in checklist)
-        blocks.append(f"\nMatched `.greenlight/checklist.md` items to verify:\n{c_items}\n")
+        blocks.append(f"\nMatched checklist items to verify:\n{c_items}\n")
     return "".join(blocks)
 
 

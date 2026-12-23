@@ -144,11 +144,13 @@ def _playbook_resolved(repo: str, sha: str) -> str:
     return ""
 
 
-def _playbook_loads(repo: str, rejected: Collection[str]) -> str:
+def _playbook_rejection_moved(repo: str, rejected: dict[str, str]) -> str:
+    """Why a ping about files that can't load is over: they load, the repo is gone, or the next scan asks about what's left."""
     try:
         import trust  # noqa: PLC0415
-        if os.path.isdir(repo) and not set(trust.snapshot(repo)["rejected"]) & set(rejected):
-            return "playbook files load"
+        now = trust.snapshot(repo)["rejected"]
+        if now != rejected:
+            return "playbook files changed" if now else "playbook files load"
     except Exception as e:  # noqa: BLE001 - fail open, as _playbook_resolved
         diag.event("ping_validity", op="playbook", err=type(e).__name__)
     return ""
@@ -216,7 +218,7 @@ def evaluate(
         return "", ""
     if pred.get("playbook_repo"):
         repo, bad = str(pred["playbook_repo"]), pred.get("playbook_rejected")
-        why = _playbook_loads(repo, bad) if bad else _playbook_resolved(repo, str(pred.get("playbook_sha") or ""))
+        why = _playbook_rejection_moved(repo, bad) if bad else _playbook_resolved(repo, str(pred.get("playbook_sha") or ""))
         if why:
             return why, "trust_gone"
         return "", ""

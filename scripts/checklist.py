@@ -87,15 +87,19 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--base", default="origin/main", help="the branch the change merges into (default: origin/main)")
     ap.add_argument("--all", action="store_true", help="every item, whatever changed")
     a = ap.parse_args(argv)
-    root = (_git(".", "rev-parse", "--show-toplevel") or "").strip()
+    root = (_git(".", "rev-parse", "--show-toplevel") or "").removesuffix("\n")
     if not root:
         print("checklist: not in a git checkout", file=sys.stderr)
         return 1
     here = Path(root) / FILE
     mine = parse(here.read_text(encoding="utf-8", errors="replace")) if here.is_file() else []
     sha = (_git(root, "rev-parse", "--verify", "--quiet", "--end-of-options", f"{a.base}^{{commit}}") or "").strip()
-    text = _git(root, "show", f"{sha}:{FILE}") if sha else None
-    base = parse(text) if text is not None else []
+    listed = _git(root, "ls-tree", "--full-tree", "--name-only", sha, "--", FILE) if sha else ""
+    text = _git(root, "show", f"{sha}:{FILE}") if listed else ""
+    if listed is None or text is None:  # never pass this branch's own list off as the base's
+        print(f"checklist: can't read {FILE} on {a.base}", file=sys.stderr)
+        return 1
+    base = parse(text)
     items = base + [i for i in mine if i not in base]
     if not items:
         print(f"checklist: no items in {FILE}, here or on {a.base}", file=sys.stderr)
