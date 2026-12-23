@@ -105,10 +105,11 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     mainC.runHost = "box"
     responder = { _, _, _ in (["ok"], 0) }; mainC.testHost(); let hOk = mainC.hostCheck
     responder = { _, _, _ in (["nopy"], 3) }; mainC.testHost(); let hNoPy = mainC.hostCheck
+    responder = { _, _, _ in (["oldpy"], 3) }; mainC.testHost(); let hOldPy = mainC.hostCheck
     responder = { _, _, _ in ([], 255) }; mainC.testHost(); let h255 = mainC.hostCheck
     responder = { _, _, _ in ([], 1) }; mainC.testHost(); let hMiss = mainC.hostCheck
-    check("core: testHost formats ok/nopy/ssh/missing states",
-          hOk.contains("ready") && hNoPy.contains("no python3") && h255.contains("BatchMode") && hMiss.contains("Clone"))
+    check("core: testHost formats ok/nopy/oldpy/ssh/missing states",
+          hOk.contains("ready") && hNoPy.contains("no python3") && hOldPy.contains("older than 3.12") && h255.contains("BatchMode") && hMiss.contains("Clone"))
 
     responder = { _, _, _ in ([#"{"schedule":"*/15 * * * *","enabled":true}"#], 0) }
     mainC.loadGreenlightEvery()
@@ -1214,6 +1215,11 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
         ["ts": 12, "scanned": 12, "scan_error": ["ts": 20, "msg": "GitHub rate limited", "fix": ""], "pucks": [], "trees": []],
         primaryHost: "devbox", secondaryHost: "local"
     )
+    let noBoard: [String: Any] = ["msg": "devbox couldn’t load its workspaces", "why": "needs Python 3.12", "ts": 9]
+    let why = { (s: [String: Any]?) in (s?["scan_error"] as? [String: Any])?["why"] as? String }
+    check("mergeSnapshots says why the selected host sent no board, until it sends one",
+          why(mergeSnapshots(nil, ["ts": 5, "pucks": []], primaryHost: "devbox", secondaryHost: "local", primaryError: noBoard)) == "needs Python 3.12"
+          && why(mergeSnapshots(["ts": 6], ["ts": 5], primaryHost: "devbox", secondaryHost: "local", primaryError: noBoard)) == nil)
     check("mergeSnapshots preserves scan_error across dual-host merges, picks the newer error, and omits scan_started",
           (mergedSnapPrimaryErr?["scan_error"] as? [String: Any])?["msg"] as? String == "GitLab login expired"
           && mergedSnapPrimaryErr?["scan_started"] == nil

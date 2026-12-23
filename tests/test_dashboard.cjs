@@ -800,6 +800,12 @@ test("footer: a scan that died says why and how to fix it until a newer scan lan
   await page.evaluate(s => window.mc.update(s), {...snap, scanned: 0, pucks: [], scan_error: seFresh});
   assert.equal(await page.textContent("#foot .scan"), "Not scanned yet");
   assert.match(await page.getAttribute("#foot .scanerr", "title"), /^The scan stopped just now, so no workspaces have been scanned yet\./);
+  // the selected host never sent a board (the app's merge says why): the Mac's empty one doesn't pass for "No workspaces yet"
+  await page.evaluate(s => window.mc.update(s), {...snap, scanned: now, pucks: [], scan_error: {msg: "devbox couldn’t load its workspaces", why: "Greenlight needs Python 3.12", ts: now}});
+  assert.equal(await page.textContent("#main .empty h2"), "Couldn’t load your workspaces");
+  assert.equal(await page.textContent("#main .empty .ep"), "Greenlight needs Python 3.12");
+  assert.equal(await page.getAttribute("#foot .scanerr", "title"), "Greenlight needs Python 3.12");
+  await page.evaluate(s => window.mc.update(s), {...snap, scanned: 0, pucks: [], scan_error: seFresh});
   await page.click(refreshSel);
   assert.equal(await page.textContent("#foot .scan"), "Refreshing…");
   assert.equal(await page.$("#foot .scanerr"), null);
@@ -1369,6 +1375,10 @@ test("connecting: after 15s with no update it says so, and Retry says hello to t
   await page.clock.fastForward(15000);
   assert.equal(await page.evaluate(() => document.activeElement.id), "retry", "a failed retry hands focus back to Retry");
   assert.equal(await page.evaluate(() => CONN.refocus), false, "the refocus flag outlived its retry");
+  await page.click("#retry");
+  await page.evaluate(() => window.mc.update({error: "Greenlight needs Python 3.12 or later"}));
+  await page.clock.fastForward(15000);
+  assert.match(await page.textContent("#main"), /Couldn’t load your workspaces.*needs Python 3\.12/, "the host's own reason is shown");
 });
 
 test("the bar offers Overview and List; a stored view that's gone (the old CI or tasks view) opens on Overview", async page => {

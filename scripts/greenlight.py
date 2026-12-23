@@ -3629,7 +3629,7 @@ def scan_clock_id():
             cid = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
         except OSError:
             try:
-                cid = subprocess.run(["sysctl", "-n", "kern.boottime"], capture_output=True, text=True,
+                cid = subprocess.run(["/usr/sbin/sysctl", "-n", "kern.boottime"], capture_output=True, text=True,
                                      timeout=2, check=True).stdout.strip() or "unknown"
             except (OSError, subprocess.SubprocessError):
                 cid = "unknown"

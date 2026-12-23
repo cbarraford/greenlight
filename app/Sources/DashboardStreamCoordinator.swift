@@ -15,6 +15,7 @@ final class DashboardStreamCoordinator {
     var dashSnapObj: [String: Any]?
     var serverSnapObj: [String: Any]?
     var localSnapObj: [String: Any]?
+    private var serverError: [String: Any]?  // why the server has sent no board yet, as a scan_error
     var localScanned = false
     var initialServerTreesDone = false
     var initialLocalTreesDone = isLocalHost(host)
@@ -266,9 +267,10 @@ final class DashboardStreamCoordinator {
         let gen = serverStreamGen
         dashProc = ssh("\(pyCmd(on: host, env: "GREENLIGHT_STREAM_DELTA=1"))/dash.py stream 5 --trees", mux: false, keepStdin: true,
                        onLine: { [weak self] l in self?.enqueueDashFrame(l, server: true, gen: gen) },
-                       onExit: { [weak self] _ in
+                       onExit: { [weak self] code in
             guard let self else { return }
             self.closeStdin(self.dashProc)
+            if code == 255 { self.noServerBoard("Can’t reach \(hostDisplayName(host)) over ssh. Check that it’s on, and that ssh connects in a terminal without asking anything.") }
             DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in
                 guard let self, self.serverStreamGen == gen else { return }
                 self.streamDash()
@@ -335,6 +337,7 @@ final class DashboardStreamCoordinator {
             if server && serverSnapObj == nil && localSnapObj == nil, let app {
                 for w in app.webs where app.readyDash.contains(ObjectIdentifier(w)) { w.dashboardJS.update(errObj) }
             }
+            if server, let why = errObj["error"] as? String { noServerBoard(why) }
         case let .heartbeat(_, _, paneEvents, fresh):
             noteFrame(server: server, listingFresh: fresh, listedAt: obj["listedAt"])
             acceptSnapshot(nil, server: server)
@@ -366,6 +369,13 @@ final class DashboardStreamCoordinator {
             }
             acceptSnapshot(snap, server: server)
         }
+    }
+
+    /// The server has sent no board yet: say why, or the Mac's own rows (often none) would pass for all of them.
+    private func noServerBoard(_ why: String) {
+        guard !isLocalHost(host), serverSnapObj == nil, serverError?["why"] as? String != why else { return }
+        serverError = ["msg": "\(hostDisplayName(host)) couldn’t load its workspaces", "why": why, "ts": Int(Date().timeIntervalSince1970)]
+        if localSnapObj != nil { publishDashSnap() }
     }
 
     private func noteFrame(server: Bool, listingFresh: Bool, listedAt: Any?) {
@@ -408,6 +418,7 @@ final class DashboardStreamCoordinator {
     private static func buildDashSnapPayload(
         serverSnap: [String: Any]?,
         localSnap: [String: Any]?,
+        serverError: [String: Any]?,
         currentDash: [String: Any]?,
         compact: Bool,
         primaryHost: String,
@@ -429,7 +440,7 @@ final class DashboardStreamCoordinator {
             return (current, encoded, metrics)
         }
         let full = dual
-            ? mergeSnapshots(serverSnap, localSnap, primaryHost: primaryHost, secondaryHost: "local")
+            ? mergeSnapshots(serverSnap, localSnap, primaryHost: primaryHost, secondaryHost: "local", primaryError: serverError)
             : serverSnap ?? localSnap
         guard let full else { return nil }
         let encoded = encode ? encodeJSONLiteral(full) : nil
@@ -451,11 +462,13 @@ final class DashboardStreamCoordinator {
         if asyncPublish {
             let srvBox = UncheckedBox(value: serverSnapObj)
             let locBox = UncheckedBox(value: localSnapObj)
+            let errBox = UncheckedBox(value: serverError)
             let curBox = UncheckedBox(value: dashSnapObj)
             streamParseQ.async { [weak self] in
                 guard let built = Self.buildDashSnapPayload(
                     serverSnap: srvBox.value,
                     localSnap: locBox.value,
+                    serverError: errBox.value,
                     currentDash: curBox.value,
                     compact: compact,
                     primaryHost: primaryHost,
@@ -474,6 +487,7 @@ final class DashboardStreamCoordinator {
         guard let built = Self.buildDashSnapPayload(
             serverSnap: serverSnapObj,
             localSnap: localSnapObj,
+            serverError: serverError,
             currentDash: dashSnapObj,
             compact: compact,
             primaryHost: primaryHost,

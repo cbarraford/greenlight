@@ -411,8 +411,8 @@ extension SettingsView {
 
     @ViewBuilder var addRepoForm: some View {
         box("Add a repository") {
-            row("Name", "The repository's folder name: the last part of its path. A remote like gitlab.com/group/repo works too.") {
-                TextField("repo", text: $rs.draftRepo).textFieldStyle(DSField()).font(sys(size: DS.TypeRole.label.size, design: .monospaced)).frame(width: 240).onSubmit(addRepo)
+            row("Folder", "Its full path where Greenlight runs, like ~/code/repo. A folder of repositories adds each one.") {
+                TextField("~/code/repo", text: $rs.draftRepo).textFieldStyle(DSField()).font(sys(size: DS.TypeRole.label.size, design: .monospaced)).frame(width: 240).onSubmit(addRepo)
             }
             row("Project", rs.projs.isEmpty ? "Create a project to add this repository." : nil) {
                 if !rs.projs.isEmpty {
@@ -434,13 +434,25 @@ extension SettingsView {
                 .disabled(rs.draftRepo.trimmingCharacters(in: .whitespaces).isEmpty || !hasDraftProject)
         }
     }
+    /// A folder is registered (repos.json, as `greenlight.py repos add` does), or no scan would ever look in it.
     func addRepo() {
-        var name = String(rs.draftRepo.trimmingCharacters(in: .whitespaces).split(separator: "/").last ?? "")
-        if name.hasSuffix(".git") { name.removeLast(4) }
-        guard name.range(of: #"^[\w.-]{1,100}$"#, options: .regularExpression) != nil else { rs.projNote = "A repo name is letters, digits and ._- only."; return }  // it reaches a shell command
+        let path = rs.draftRepo.trimmingCharacters(in: .whitespaces)
+        guard path.hasPrefix("/") || path.hasPrefix("~") else { rs.projNote = "Give the folder’s full path, starting with / or ~."; return }
         guard hasDraftProject else { rs.projNote = "Pick a project for it."; return }
-        setProject(name, rs.draftProj)
-        rs.adding = false; rs.rtab = "stages"; rs.pick(name)
+        let proj = rs.draftProj
+        let body = (try? JSONSerialization.data(withJSONObject: ["from": ["folder"], "paths": [path]])).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
+        rs.projNote = ""
+        rs.call("import-apply", "-", body, report: { rs.projNote = $0 }) { j in
+            let names = pstrings(j, "repos").map { ($0 as NSString).lastPathComponent }.filter { $0.range(of: #"^[\w.-]{1,100}$"#, options: .regularExpression) != nil }
+            guard let first = names.first else {
+                rs.projNote = pstrings(j, "repos").isEmpty ? "There’s no git repository at \(path)." : "Greenlight needs a folder name of letters, digits and ._- only."
+                return
+            }
+            for n in names { setProject(n, proj) }
+            rs.adding = false; rs.rtab = "stages"; rs.pick(first)
+            actions.refreshTrees()
+            actions.rescan()
+        }
     }
 
     func removeRepo(_ r: String) {

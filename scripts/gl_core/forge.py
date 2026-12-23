@@ -388,10 +388,14 @@ def gh_api(*args: Any, gl: Any) -> Any:
 
 
 def gh_open_prs(project: str, *, gl: Any) -> Any:
-    return gl.gh(
-        "pr", "list", "-R", gl.forge_repo(project), "--state", "open", "--limit", "500",
-        "--json", "number,headRefName,baseRefName,closingIssuesReferences,updatedAt,headRefOid,isDraft,reviewDecision",
-    )
+    fields = "number,headRefName,baseRefName,updatedAt,headRefOid,isDraft,reviewDecision"
+    args = ("pr", "list", "-R", gl.forge_repo(project), "--state", "open", "--limit", "500", "--json")
+    try:
+        return gl.gh(*args, f"{fields},closingIssuesReferences")
+    except RuntimeError as e:
+        if "Unknown JSON field" not in str(e):
+            raise
+        return gl.gh(*args, fields)  # gh before 2.72 (Ubuntu 24.04's own is 2.45): PRs match by branch, not by the issue they close
 
 
 def mr_state(forge: Any, project: str, iid: Any, *, gl: Any) -> dict[str, Any] | None:

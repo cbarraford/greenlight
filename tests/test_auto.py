@@ -4,6 +4,8 @@ import plistlib
 import time
 from unittest import mock
 
+import pytest
+
 import auto
 
 
@@ -364,3 +366,8 @@ def test_execute_orchestrator_permissions_and_cli(gl_home, monkeypatch, capsys):
         assert (gl_home / ".config/systemd/user/greenlight-auto.service").is_file()
         assert (gl_home / ".config/systemd/user/greenlight-auto.timer").is_file()
         assert m_run.call_count == 2
+        m_run.side_effect = FileNotFoundError("systemctl")  # a container, or WSL without systemd
+        with pytest.raises(SystemExit, match="needs systemd"):
+            run_cli("install")
+        assert not list((gl_home / ".config/systemd/user").glob("greenlight-auto.*"))
+        assert "not installed" in run_cli("uninstall")
