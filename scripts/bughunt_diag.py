@@ -165,7 +165,7 @@ def _parse_ips_file(path: Path, cutoff: float) -> dict[str, Any] | None:
         return None
     if not isinstance(head, dict) or not isinstance(body, dict):
         return None
-    if not str(body.get("codeSigningID") or "").startswith("dev.greenlight."):
+    if not diag.is_app_id(body.get("codeSigningID")):
         return None
     imgs = [
         "greenlight-dev" if str(img.get("name") or "").lower().startswith("greenlight-") else str(img.get("name") or "?")

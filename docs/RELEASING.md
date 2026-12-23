@@ -28,8 +28,10 @@ an old run: a re-run never cancels the build that's running, but while waiting i
 pending.
 
 Each release holds three files:
-- `Greenlight-<version>.zip`: the app. It's universal (Apple silicon and Intel), runs on macOS 14 or later, and carries the
-  backend inside.
+- `Greenlight-<version>.zip`: the app, for Apple silicon Macs on macOS 15 or later, with the backend inside. Its bundle id is
+  `io.github.cbarraford.greenlight`, which must never change: settings, permissions and Keychain access are tied to it. An app
+  you build yourself (`app/build.sh`) is `dev.greenlight.app`, a separate app to macOS (though both share the `greenlight`
+  login Keychain service entries).
 - `greenlight-backend-<version>.tar.gz`: the backend, the same for every machine. It's read from the commit (uncommitted edits
   never get in), so the same commit gives the same tar anywhere. The gzip bytes match too where zlib is the same build, as on
   the release runner; another machine's zlib can compress the same tar differently.
@@ -47,11 +49,15 @@ https://github.com/cbarraford/greenlight/releases/download/feed-main/channel-mai
 Nothing is published until the feed key is set. A stable release also needs the Apple signing and notarization secrets; a
 main build without them is signed ad hoc, and its feed says so (`"signing": "adhoc"`).
 
+The secrets live in the repo's `release` environment, which only `main` and `v*` tags can use, so a workflow on another branch
+can't read them. A ruleset lets only repo admins create, move or delete `v*` tags. Always pass `--env release`: a repo-wide
+secret would be readable from every branch.
+
 1. **The feed key.** It signs every feed; the app trusts only its public half.
 
    ```bash
    (umask 077; python3 scripts/release.py keygen > /tmp/feed-key.json)
-   python3 -c 'import json; print(json.load(open("/tmp/feed-key.json"))["private"])' | gh secret set GREENLIGHT_FEED_KEY
+   python3 -c 'import json; print(json.load(open("/tmp/feed-key.json"))["private"])' | gh secret set GREENLIGHT_FEED_KEY --env release
    python3 -c 'import json; print(json.load(open("/tmp/feed-key.json"))["public"])' > app/feed-key.pub
    rm /tmp/feed-key.json   # keep no other copy of the private half
    ```
@@ -59,21 +65,22 @@ main build without them is signed ad hoc, and its feed says so (`"signing": "adh
    Commit `app/feed-key.pub`. Each build checks its feed against that file before it publishes anything, and a build
    without the file stops at its first step.
 2. **Apple Developer ID** (needs the Apple Developer Program, $99/yr).
-   - Make a **Developer ID Application** certificate.
+   - Make a **Developer ID Application** certificate (Xcode › Settings › Accounts › Manage Certificates › +). Only the account
+     holder can.
    - Export it from Keychain Access as a `.p12` **with its chain**: select the certificate and Apple's *Developer ID
      Certification Authority* intermediate. The build only accepts an identity that validates.
    - Then set the secrets:
 
      ```bash
-     base64 -i DeveloperID.p12 | gh secret set DEVELOPER_ID_P12
-     gh secret set DEVELOPER_ID_P12_PASSWORD
+     base64 -i DeveloperID.p12 | gh secret set DEVELOPER_ID_P12 --env release
+     gh secret set DEVELOPER_ID_P12_PASSWORD --env release
      ```
 3. **Notarization.** In App Store Connect, make an API key (Users and Access › Integrations, role *Developer*). Then:
 
    ```bash
-   gh secret set NOTARY_KEY_P8 < AuthKey_XXXXXXXXXX.p8
-   gh secret set NOTARY_KEY_ID      # the key's ID
-   gh secret set NOTARY_ISSUER      # the issuer ID on that page
+   gh secret set NOTARY_KEY_P8 --env release < AuthKey_XXXXXXXXXX.p8
+   gh secret set NOTARY_KEY_ID --env release      # the key's ID
+   gh secret set NOTARY_ISSUER --env release      # the issuer ID on that page
    ```
 4. **Turn on main builds.** Run `gh variable set RELEASE_MAIN --body true`. Until then, pushes to main build nothing; stable tags
    build either way.
@@ -81,16 +88,17 @@ main build without them is signed ad hoc, and its feed says so (`"signing": "adh
 The release job runs on a GitHub-hosted runner (the `xcode-27` image: macOS 27 with Xcode 27), a fresh VM for every run. Its
 first step points `/Applications/Xcode.app` and `xcode-select` at the pinned Xcode (27.2) and fails if the image no longer has
 it. It's the Xcode the self-hosted Mac tests the app with (`tests.yml`'s `macos-swift`): when that one moves, bump `XCODE` in
-that step to match, from the image's readme (actions/runner-images). The image has the rest: `swiftc`, `lipo`, `codesign`,
+both `release.yml` and `release-check.yml` to match, from the image's readme (actions/runner-images). The image has the rest: `swiftc`, `codesign`,
 `xcrun notarytool`, `stapler`, `python3` 3.10 or later, `gh` and `openssl`, which the next step checks for, and Apple's
 Developer ID intermediate certificate. The signing identity goes into a throwaway keychain that the job deletes when
 it ends, even if it fails. The feed key reaches only the step that signs the feed.
 
 **Why not the self-hosted macOS runner.** It also builds pull requests from this repo's own branches (`tests.yml`) and the
 nightly coverage, so anything that can push a branch here could leave something on it (a `PATH` shim, a shell rc) that the
-next release would run with the secrets. A hosted VM starts clean and is thrown away. The secrets are still repo-wide,
-though: a workflow on any branch here can ask for them. Only people and agents you'd trust with the secrets should be able to
-push branches; for more than that, put the secrets in a GitHub Environment limited to `main` and `v*` tags.
+next release would run with the secrets. A hosted VM starts clean and is thrown away.
+
+`release-check.yml` builds the same app without the secrets on every PR that touches the build, and nightly, then opens it on
+macOS 15.
 
 ## Cutting a stable release
 

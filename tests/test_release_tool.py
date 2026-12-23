@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+import diag
 import ed25519
 import release
 import update
@@ -279,21 +280,37 @@ def test_release_and_dev_builds_share_the_bundle_and_agree_on_macos():
         assert ". ./bundle.sh" in script and "gl_plist " in script and "gl_resources " in script
     assert re.search(r"^min_macos=(\S+)", rel, re.M)[1] == release.MIN_MACOS
     assert "--options runtime" in rel and "com.apple.security.device.audio-input" in rel
+    # the simulator helper ships in both, and is signed before the app that contains it
+    assert "Tools/gl-sim.swift" in build and "Tools/gl-sim.swift" in rel
+    for sign in ('--sign "$GREENLIGHT_SIGN_ID"', "--sign -"):
+        assert rel.index(f'{sign} "$app/Contents/Helpers/gl-sim"') < rel.index(f'{sign} "$app"')
+    # a release has its own bundle id, which crash reports are recognised by, and never a self-built app's
+    rid = re.search(r"^name=\S+ id=(\S+)", rel, re.M)[1]
+    assert rid == "io.github.cbarraford.greenlight" and diag.is_app_id(rid) and diag.is_app_id(f"{rid}.gl-sim")
+    assert not diag.is_app_id(f"{rid}photos") and rid != re.search(r"^id=(\S+)", build, re.M)[1]
+    # the committed feed public key parses as a valid 32-byte Ed25519 point
+    pub = release.default_pub()
+    assert pub is not None and len(pub) == 32 and ed25519._decompress(pub) is not None
 
 
 def test_release_workflow_runs_only_here_and_keeps_expressions_out_of_scripts():
     wf = (ROOT / ".github" / "workflows" / "release.yml").read_text()
     assert "github.repository == 'cbarraford/greenlight'" in wf and "vars.RELEASE_MAIN == 'true'" in wf
     assert "pull_request" not in wf  # a fork's PR never reaches the signing secrets
-    in_run = False
-    for line in wf.splitlines():
-        indent = len(line) - len(line.lstrip())
-        if re.match(r"\s*run: \|", line):
-            in_run, run_indent = True, indent
-            continue
-        if in_run and line.strip() and indent <= run_indent:
-            in_run = False
-        assert not (in_run and "${{" in line), f"an expression inside a run script (use env:): {line.strip()}"
+    assert re.search(r"^    environment: release\b", wf, re.M)  # which holds them, for main and v* tags only
+    check = (ROOT / ".github" / "workflows" / "release-check.yml").read_text()  # builds PRs: no secrets, no environment, read-only
+    assert "secrets." not in check and "environment:" not in check and "contents: write" not in check
+    assert "gl-sim check" in check and "gl-sim ax-check" not in check and "|| true" not in check
+    for text in (wf, check):
+        in_run = False
+        for line in text.splitlines():
+            indent = len(line) - len(line.lstrip())
+            if re.match(r"\s*run: \|", line):
+                in_run, run_indent = True, indent
+                continue
+            if in_run and line.strip() and indent <= run_indent:
+                in_run = False
+            assert not (in_run and "${{" in line), f"an expression inside a run script (use env:): {line.strip()}"
 
 
 def _step(wf: str, name: str) -> str:
@@ -323,6 +340,13 @@ def test_release_workflow_builds_on_a_hosted_runner_with_its_pinned_xcode():
     assert "tc=/Applications/Xcode.app/Contents/Developer" in (ROOT / "app" / "release.sh").read_text()
     # a missing Xcode stops the job: never another toolchain
     assert re.search(r'^ +\[ -d "\$XCODE" \] \|\| \{ echo "::error::.*; exit 1; \}(  #.*)?$', pin, re.M) and "XCODE=" not in pin
+    # release-check.yml stays aligned with release.yml's Xcode pin and release.MIN_MACOS
+    check = (ROOT / ".github" / "workflows" / "release-check.yml").read_text()
+    check_pin = _step(check, "Select Xcode ")
+    check_path = re.search(r"^ +XCODE: /Applications/Xcode_([\d.]+)\.app", check_pin, re.M)
+    assert check_path and check_path[1] == path[1] and "[ -L /Applications/Xcode.app ]" in check_pin
+    min_major = release.MIN_MACOS.split(".")[0]
+    assert re.search(rf"^ +runs-on: macos-{re.escape(min_major)}\b", check, re.M)
 
 
 def test_release_workflow_guards_the_key_the_feed_and_reruns():

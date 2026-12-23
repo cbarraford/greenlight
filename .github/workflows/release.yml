@@ -29,6 +29,7 @@ jobs:
     # xcode-27 provides macOS 27 with Xcode 27
     # (macos-latest has only Xcode 26, whose Swift < 6.4 drops AudioCore.swift's macOS 27 paths).
     runs-on: xcode-27
+    environment: release  # holds the secrets, and only main and v* tags can use it (docs/RELEASING.md)
     timeout-minutes: 60
     env:
       CHANNEL: ${{ startsWith(github.ref, 'refs/tags/') && 'stable' || 'main' }}
@@ -66,7 +67,7 @@ jobs:
 
       - name: Check the tools and what this channel needs
         run: |
-          for t in python3 gh swiftc lipo codesign ditto openssl; do command -v "$t" >/dev/null || { echo "::error::$t is not on the runner's PATH"; exit 1; }; done
+          for t in python3 gh swiftc codesign ditto openssl; do command -v "$t" >/dev/null || { echo "::error::$t is not on the runner's PATH"; exit 1; }; done
           for t in notarytool stapler; do xcrun --find "$t" >/dev/null || { echo "::error::xcrun can't find $t"; exit 1; }; done
           python3 -c 'import sys; sys.exit(sys.version_info < (3, 10))' || { echo "::error::python3 is older than 3.10"; exit 1; }
           if [ "$CHANNEL" = main ] && [ "$REF_NAME" != main ]; then echo "::error::the main channel builds main only, not $REF_NAME"; exit 1; fi

@@ -283,7 +283,14 @@ def test_crash_reports_bundle_and_report_flow(diag_env, monkeypatch):
     )
     (crash / "Greenlight-bad.ips").write_text("not json")
     (crash / "GreenlightPhotos-2026.ips").write_text("{}\n" + json.dumps({"codeSigningID": "com.other.photos"}))
+    (crash / "GreenlightPhotos2-2026.ips").write_text("{}\n" + json.dumps({"codeSigningID": "io.github.cbarraford.greenlightphotos"}))
     c = diag.crashes(0)
+    ips = crash / "Greenlight-2026-11-21-101010.ips"  # a downloaded release's crash counts too: its own bundle id (and dotted helpers)
+    own = ips.read_text()
+    for cid in ("io.github.cbarraford.greenlight", "io.github.cbarraford.greenlight.gl-sim"):
+        ips.write_text(own.replace("dev.greenlight.app", cid))
+        assert len(diag.crashes(0)) == 1, cid
+    ips.write_text(own)
     assert c == [{"ts": c[0]["ts"], "v": "abc1234", "exc": "EXC_BAD_ACCESS", "signal": "SIGSEGV", "frames": ["Greenlight:AppDelegate.scan()", "?:0x10"]}], c
 
     # export: a bundle re-checks every event, and leaves out one that now hits (a phone-shaped token, a term added to leak.re since)
