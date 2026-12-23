@@ -100,10 +100,17 @@ def _text(v, errors="strict"):
 
 def valid_timeout(minutes):
     """Unset, or whole minutes subprocess can wait: it refuses more than 2**31 ms."""
+    if minutes is True or isinstance(minutes, list | dict):  # an empty one is damage, not "unset"
+        return False
     try:
         return not minutes or 0 < int(minutes) <= 35791
     except (TypeError, ValueError, OverflowError):
         return False
+
+
+def _unset_or_text(v, errors="strict"):
+    """Text, or null or false for unset. An empty list or object is damage, not "unset"."""
+    return v in (None, False) or _text(v, errors)
 
 
 def faults(a):
@@ -112,11 +119,11 @@ def faults(a):
     orch = a.get("kind") == "orchestrator"  # it has no prompt, and ignores the agent's fields
     return [k for k, ok in (
         ("schedule", valid_cron(a.get("schedule"))),
-        ("prompt", orch or _text(a.get("prompt"))),
-        ("cwd", _text(a.get("cwd") or "", "surrogateescape")),  # a folder's name may not be UTF-8
-        ("precheck", _text(a.get("precheck") or "")),
-        *((k, orch or _text(a.get(k) or "")) for k in ("provider", "model")),
-        ("effort", orch or a.get("effort") in (None, False) or _text(a["effort"])),  # used as it is: an empty list crashes the run
+        ("kind", a.get("kind") is None or isinstance(a["kind"], str)),
+        ("prompt", orch or bool(a.get("prompt")) and _text(a["prompt"])),
+        ("cwd", _unset_or_text(a.get("cwd"), "surrogateescape")),  # a folder's name may not be UTF-8
+        ("precheck", _unset_or_text(a.get("precheck"))),
+        *((k, orch or _unset_or_text(a.get(k))) for k in ("provider", "model", "effort")),
         ("timeout", valid_timeout(a.get("timeout")))) if not ok]
 
 

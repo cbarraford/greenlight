@@ -310,6 +310,34 @@ def test_a_finished_scan_is_reused_only_when_every_row_shows(home):
         assert set(rows_of(home)) == set(BRANCHES) and home.json("last.json")["scan_id"] != good["scan_id"], drop
 
 
+@pytest.mark.parametrize("fresh_secs", [0, 3600])
+@pytest.mark.parametrize("home", ["2026-12"], indirect=True)
+def test_a_row_saved_twice_hides_no_workspace(home, fresh_secs):
+    """Another workspace's row in fix-auth's place, in a file that is reused as fresh or claims to be newer than a real scan."""
+    (home.path / "config.json").write_text(json.dumps(home.json("config.json") | {"scan_fresh_secs": fresh_secs}))
+    for ns in (2 ** 62, 0):
+        for args in ((), ("--workspace", str(home.worktree("retry-queue"))), ("--workspace", "/nowhere")):
+            home.run("greenlight", "scan", "--fresh")
+            good = home.json("last.json")
+            twice = next(r for r in good["rows"] if r["name"] == "add-metrics")
+            rows = [twice if r["name"] == "fix-auth" else r for r in good["rows"]]
+            (home.path / "last.json").write_text(json.dumps(good | {"rows": rows, "scan_started_ns": ns}))
+            assert shown_in(home, *args) == set(BRANCHES), (ns, args)
+            assert sorted(r["name"] for r in home.json("last.json")["rows"]) == sorted(BRANCHES), (ns, args)
+
+
+@pytest.mark.parametrize("home", ["2026-12"], indirect=True)
+def test_a_patch_with_another_workspaces_row_hides_none(home):
+    home.run("greenlight", "scan")
+    good = home.json("last.json")
+    ids = {r["name"]: r["id"] for r in good["rows"]}
+    other = next(r for r in good["rows"] if r["name"] == "add-metrics")
+    patch = {"id": ids["fix-auth"], "clock": good["scan_clock_id"], "started_ns": 2 ** 62, "row": other}
+    (home.path / "last.json").write_text(json.dumps(good | {"row_patches": [patch]}))
+    assert shown_in(home) == set(BRANCHES)
+    assert sorted(r["name"] for r in home.json("last.json")["rows"]) == sorted(BRANCHES)
+
+
 def shown_in(home, *args):
     """The workspaces in the page `report` writes, by name."""
     page = Path(home.run("greenlight", "report", *args).stdout.strip()).read_text()
@@ -528,9 +556,11 @@ def test_the_tick_starts_a_repaired_automation_only_when_told(home):
 
 
 BAD_FIELDS = {  # field: (values no run can use, a repair)
-    "cwd": ((["x"], 7, {"a": 1}, "a\0b", "\ud800"), "~"), "precheck": ((7, ["x"], "a\0b", "\ud800"), None),  # None: the marker command
-    "prompt": ((7, ["x"], "a\0b", None), "p"), "effort": ((5, ["x"], [], {}), "high"), "model": ((5, ["x"]), "sonnet"), "provider": ((5, ["x"]), "claude"),
-    "timeout": (("soon", -1, "0", 0.5, 10 ** 30, ["x"]), "5")}
+    "cwd": ((["x"], 7, {"a": 1}, "a\0b", "\ud800", [], {}), "~"),
+    "precheck": ((7, ["x"], "a\0b", "\ud800", [], {}), None),  # None: the marker command
+    "prompt": ((7, ["x"], "a\0b", None, [], ""), "p"), "effort": ((5, ["x"], [], {}), "high"),
+    "model": ((5, ["x"], [], {}), "sonnet"), "provider": ((5, ["x"], [], {}), "claude"),
+    "timeout": (("soon", -1, "0", 0.5, 10 ** 30, ["x"], [], {}, True), "5")}
 
 
 def ran(home, want):
@@ -569,6 +599,26 @@ def test_a_field_no_run_can_use_starts_no_worker_and_repairs_to_off(home, kind):
     assert {line.split(":")[0] for line in home.run("auto", "tick").stdout.splitlines()} == some
     assert ran(home, some | {"good"}) == some | {"good"}
     assert (home.path / "auto" / "errors.log").read_text() == "", "no worker crashed"
+
+
+def test_an_empty_collection_is_damage_not_unset():
+    import auto
+    whole = {"schedule": "* * * * *", "prompt": "p"}
+    for field in ("cwd", "precheck", "provider", "model", "effort", "timeout", "kind"):
+        unset = (None, "") if field == "kind" else (None, "", False, 0)
+        assert all(auto.runnable(whole | {field: v}) for v in unset), field
+        assert all(auto.faults(whole | {field: odd}) == [field] for odd in ([], {})), field
+
+
+@pytest.mark.parametrize("home", ["dirty"], indirect=True)
+def test_an_odd_kind_repairs_to_off(home):
+    odd = {"schedule": "* * * * *", "prompt": "p", "kind": [], "enabled": True, "precheck": "exit 1"}
+    (home.path / "automations.json").write_text(json.dumps({"a": odd, "b": odd}))
+    assert home.run("auto", "list").stdout.count("broken: check its kind") == 2
+    for name, flag in (("a", "--agentic"), ("b", "--orchestrator")):
+        home.run("auto", "edit", name, flag)
+        assert home.json("automations.json")[name]["enabled"] is False
+    assert home.run("auto", "tick").stdout == ""
 
 
 @pytest.mark.parametrize("home", ["dirty"], indirect=True)

@@ -2709,13 +2709,18 @@ def _saved_scan():
     if not isinstance(raw, dict):
         return {}, False
     good = {k: v for k, v in raw.items() if k not in _SCAN_TYPES or isinstance(v, _SCAN_TYPES[k])}
-    good["rows"] = [r for r in map(_unhide, good.get("rows") or []) if _typed_row(r)]
+    by_id: dict[str, Any] = {}
+    for r in map(_unhide, good.get("rows") or []):
+        if _typed_row(r):
+            by_id.setdefault(r["id"], r)  # a second row with the same id may stand where another workspace's was
+    good["rows"] = list(by_id.values())
     if not 0 <= good.get("ts", 0) < 1e11:  # a time no clock can show
         del good["ts"]
     if "gone" in good:
         good["gone"] = [n for n in good["gone"] if isinstance(n, str)]
     if "row_patches" in good:
-        good["row_patches"] = [p | {"row": _unhide(p.get("row"))} for p in good["row_patches"] if isinstance(p, dict) and isinstance(p.get("id"), str) and _typed_row(p.get("row"))]
+        good["row_patches"] = [p | {"row": _unhide(p.get("row"))} for p in good["row_patches"]
+                               if isinstance(p, dict) and _typed_row(p.get("row")) and p.get("id") == p["row"]["id"]]
     if "dashboard_merges" in good:
         good["dashboard_merges"] = [p | {"row": _unhide(p.get("row"))} for p in good["dashboard_merges"] if isinstance(p, dict) and "iid" in p
                                     and (p.get("request") or "sha" in p) and _typed_facts(p.get("row"))
