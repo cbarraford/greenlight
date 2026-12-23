@@ -12,6 +12,8 @@ A scan that fails fails closed (cleanup: strict; native rows: by_worktree_safe).
 from one at work by its terminal's last output (`out_at`, quiet()); one with no terminal counts as at work. Known gap: an app that runs its
 agents inside one server process whose cwd isn't the worktree (the Codex desktop app's app-server) isn't seen.
 """
+import contextlib
+import contextvars
 import functools
 import json
 import os
@@ -30,9 +32,34 @@ import bins
 AGENTS = ("claude", "codex", "agy", "gemini", "opencode", "pi")
 ALIASES = {"claude-code": "claude"}  # not "antigravity": that's the editor, open for days in a folder; its CLI is agy
 TTL = 5.0
+PS_SNAP_TTL = 1.0  # short-TTL process/tmux snapshot shared across external._proc_mac, ade_basement._kids, and trees.ports
 FAIL_BACKOFF = 5.0  # after a failed scan, don't retry for this long (orchestrate sets TTL 0 but keeps this)
 _CACHE: dict = {"at": 0.0, "val": None, "failed": 0.0}
 _LOCK = threading.Lock()  # one scan at a time: cleanup's worker threads share it
+_PS_LOCK = threading.Lock()
+_PS_SNAP: dict = {"at": 0.0, "procs": None, "kids": None, "pairs": None}
+_TMUX_LOCK = threading.Lock()
+_TMUX_SNAP: dict = {"at": 0.0, "sock": None, "roots": None}
+_SCOPE: contextvars.ContextVar[dict | None] = contextvars.ContextVar("external_snap_scope", default=None)
+
+
+@contextlib.contextmanager
+def snapshot_scope():
+    """Share one fresh ps + tmux snapshot across concurrent calls (e.g. tree_info's ports() + outside_agent())."""
+    box: dict = {"ps_lock": threading.Lock(), "ps": None, "tmux_lock": threading.Lock(), "tmux": None}
+    tok = _SCOPE.set(box)
+    try:
+        yield box
+    finally:
+        _SCOPE.reset(tok)
+
+
+def clear_ps_cache() -> None:
+    """Reset the short-TTL process-table and tmux-roots snapshots."""
+    with _PS_LOCK:
+        _PS_SNAP.update(at=0.0, procs=None, kids=None, pairs=None)
+    with _TMUX_LOCK:
+        _TMUX_SNAP.update(at=0.0, sock=None, roots=None)
 
 
 PACKAGES = {"claude": ("/@anthropic-ai/claude-code/", "/@anthropic-ai/claude-agent-sdk/"),  # the SDK: T3 Code's Claude
@@ -170,27 +197,89 @@ def _tty_of(tdev, names):
     return names.get(os.makedev(int(major), int(minor)))
 
 
-def _proc_mac():
-    """ps has no NUL-split argv: the program is `comm` (its whole path, spaces and all: ~/Library/Application Support/…),
-    the arguments are what follows it in `args`."""
+def _read_ps_mac():
+    """Run macOS `ps` once and build (procs, kids, pairs) for external._proc_mac, ade_basement._kids, and trees.ports."""
     with ThreadPoolExecutor(max_workers=2) as ex:
         f_args = ex.submit(_ps, "pid=,args=")
         f_stat = ex.submit(_ps, "pid=,ppid=,etime=,uid=,tdev=,comm=")
         args_lines, stat_lines = f_args.result(), f_stat.result()
     ttys = _tty_names()  # after ps: every terminal it listed is in /dev by now
     args = {int(p[0]): p[1] if len(p) > 1 else "" for line in args_lines if (p := line.strip().split(None, 1)) and p[0].isdigit()}
-    out, now = {}, int(time.time())
+    procs: dict[int, dict] = {}
+    kids: dict[int, list[tuple[int, str, str]]] = {}
+    pairs: list[tuple[int, int]] = []
+    now = int(time.time())
     me = str(os.getuid())
     for line in stat_lines:
         parts = line.split(None, 5)
         if len(parts) >= 5 and parts[0].isdigit() and parts[1].isdigit():
-            pid, comm, up = int(parts[0]), parts[5] if len(parts) > 5 else "", etime_secs(parts[2])
-            rest = args.get(pid, "")
-            rest = rest[len(comm):] if comm and rest.startswith(comm) else " ".join(rest.split()[1:])
-            out[pid] = {"ppid": int(parts[1]), "argv": [comm, *rest.split()] if comm else rest.split(),
-                        "start": now - up if up is not None else None, "other": parts[3] != me,
-                        "tty": _tty_of(parts[4], ttys)}
-    return out
+            pid, ppid = int(parts[0]), int(parts[1])
+            comm, up = parts[5] if len(parts) > 5 else "", etime_secs(parts[2])
+            raw_args = args.get(pid, "")
+            rest = raw_args[len(comm):] if comm and raw_args.startswith(comm) else " ".join(raw_args.split()[1:])
+            procs[pid] = {"ppid": ppid, "argv": [comm, *rest.split()] if comm else rest.split(),
+                          "start": now - up if up is not None else None, "other": parts[3] != me,
+                          "tty": _tty_of(parts[4], ttys)}
+            kids.setdefault(ppid, []).append((pid, parts[2], raw_args or comm))
+            pairs.append((pid, ppid))
+    return procs, kids, pairs
+
+
+def _proc_mac():
+    """ps has no NUL-split argv: the program is `comm` (its whole path, spaces and all: ~/Library/Application Support/…),
+    the arguments are what follows it in `args`."""
+    return _read_ps_mac()[0]
+
+
+def _read_ps_kids():
+    """Fallback ps reader for kids/pairs on non-Darwin platforms."""
+    kids: dict[int, list[tuple[int, str, str]]] = {}
+    pairs: list[tuple[int, int]] = []
+    for line in _ps("pid=,ppid=,etime=,args="):
+        if len(r := line.split(None, 3)) == 4 and r[0].isdigit() and r[1].isdigit():
+            pid, ppid = int(r[0]), int(r[1])
+            kids.setdefault(ppid, []).append((pid, r[2], r[3]))
+            pairs.append((pid, ppid))
+    return kids, pairs
+
+
+def _read_ps_snapshot(mac: bool) -> dict:
+    if mac:
+        procs, kids, pairs = _read_ps_mac()
+    else:
+        procs = None
+        kids, pairs = _read_ps_kids()
+    return {"at": time.monotonic(), "procs": procs, "kids": kids, "pairs": pairs}
+
+
+def ps_snapshot(fresh=False):
+    """Short-TTL (~1s) unified process snapshot returning {procs, kids, pairs} so external, ade_basement._kids,
+    and trees.ports share one ps pass in the same second."""
+    mac = platform.system() == "Darwin"
+    if (scope := _SCOPE.get()) is not None:
+        with scope["ps_lock"]:
+            if scope["ps"] is None:
+                scope["ps"] = _read_ps_snapshot(mac)
+            return scope["ps"]
+    use_cache = not fresh and TTL > 0
+    with _PS_LOCK:
+        now = time.monotonic()
+        if use_cache and _PS_SNAP["at"] > 0 and (now - _PS_SNAP["at"]) < PS_SNAP_TTL and _PS_SNAP["kids"] is not None:
+            if not mac or _PS_SNAP["procs"] is not None:
+                return _PS_SNAP
+        snap = _read_ps_snapshot(mac)
+        _PS_SNAP.update(snap)
+        return _PS_SNAP
+
+
+def ps_kids(fresh=False):
+    """Cached pid -> [(child_pid, etime, args)] from the unified short-TTL ps snapshot."""
+    return ps_snapshot(fresh=fresh)["kids"]
+
+
+def ps_pairs(fresh=False):
+    """Cached [(pid, ppid)] list from the unified short-TTL ps snapshot."""
+    return ps_snapshot(fresh=fresh)["pairs"]
 
 
 def _cwds_mac(pids):
@@ -232,6 +321,24 @@ def _tmux_roots():
     return {int(k): v for k, _, v in (x.partition("\t") for x in p.stdout.splitlines()) if k.isdigit()}
 
 
+def tmux_roots(fresh=False):
+    """Cached short-TTL (~1s) wrapper around _tmux_roots() shared between external.scan() and trees.ports()."""
+    if (scope := _SCOPE.get()) is not None:
+        with scope["tmux_lock"]:
+            if scope["tmux"] is None:
+                scope["tmux"] = _tmux_roots()
+            return dict(scope["tmux"])
+    sock = os.environ.get("GREENLIGHT_TMUX_SOCKET") or "greenlight"
+    use_cache = not fresh and TTL > 0
+    with _TMUX_LOCK:
+        now = time.monotonic()
+        if use_cache and _TMUX_SNAP["roots"] is not None and _TMUX_SNAP["sock"] == sock and (now - _TMUX_SNAP["at"]) < PS_SNAP_TTL:
+            return dict(_TMUX_SNAP["roots"])
+        roots = _tmux_roots()
+        _TMUX_SNAP.update(at=time.monotonic(), sock=sock, roots=roots)
+        return dict(roots)
+
+
 def _out_at(tty):
     """When the terminal last got output (its device's mtime, epoch s; Linux keeps it to 8 s), else None."""
     try:
@@ -247,7 +354,7 @@ def quiet(agent, secs):
     return bool(agent.get("out_at")) and time.time() - agent["out_at"] > secs
 
 
-def scan(procs=None, roots=None, cwd_of=None):
+def scan(procs=None, roots=None, cwd_of=None, *, fresh=False):
     """[{pid, agent, cwd, start[, out_at][, pane]}] for every agent process (start: when it began, epoch s; out_at:
     its terminal's last output, when it has one). One under a Greenlight
     pane carries that pane's folder as `pane`: by_worktree, the one way callers read this, keeps it only when it works in
@@ -255,15 +362,16 @@ def scan(procs=None, roots=None, cwd_of=None):
     agent another agent started counts on its own only in another folder (a claude's own children aren't another
     agent; a codex it runs in another worktree is). procs/roots/cwd_of: injected by tests."""
     mac = platform.system() == "Darwin"
+    get_procs = (lambda: ps_snapshot(fresh=fresh)["procs"]) if mac else _proc_linux
     if procs is None and roots is None:
         with ThreadPoolExecutor(max_workers=2) as ex:
-            f_procs = ex.submit(_proc_mac if mac else _proc_linux)
-            f_roots = ex.submit(_tmux_roots)
+            f_procs = ex.submit(contextvars.copy_context().run, get_procs)
+            f_roots = ex.submit(contextvars.copy_context().run, tmux_roots, fresh)
             procs, roots = f_procs.result(), f_roots.result()
     else:
         if procs is None:
-            procs = _proc_mac() if mac else _proc_linux()
-        roots = _tmux_roots() if roots is None else roots
+            procs = get_procs()
+        roots = tmux_roots(fresh=fresh) if roots is None else roots
     roots = roots if isinstance(roots, dict) else dict.fromkeys(roots)  # tests: a set, no folders
 
     def root_of(pid):
@@ -303,6 +411,9 @@ def scan(procs=None, roots=None, cwd_of=None):
     return out
 
 
+_SCAN_FN = scan
+
+
 def _diag_failed(e):
     """A failed scan holds every worktree: say why in the trail (diag.py errors), once per failure."""
     try:
@@ -328,7 +439,7 @@ def agents(fresh=False, strict=False):
                 raise Unknown("recent scan failed")
             return []
         try:
-            val = scan()
+            val = scan(fresh=fresh) if scan is _SCAN_FN else scan()
         except (OSError, subprocess.SubprocessError, ValueError) as e:
             _CACHE.update(at=0.0, val=None, failed=time.time())  # never cached as "none"
             _diag_failed(e)

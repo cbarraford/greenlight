@@ -465,3 +465,50 @@ def test_cleanup_removes_a_finished_workspace_under_a_quiet_external_agent(monke
         ade_basement.launch(str(wt), "claude", "")
     ade_basement.remove(str(wt))
     assert removed == [str(wt)]
+
+
+def test_unified_ps_snapshot_shared_between_external_and_kids(monkeypatch):
+    """external.ps_snapshot(), ade_basement._kids(), and external.ps_pairs() share one short-TTL ps pass."""
+    external.clear_ps_cache()
+    monkeypatch.setattr(ade_basement, "_KIDS", ade_basement._KIDS_INIT)
+    ps_calls = []
+
+    def fake_ps(fields):
+        ps_calls.append(fields)
+        if fields == "pid=,args=":
+            return [" 201 zsh", " 202 /usr/bin/claude --resume"]
+        if fields == "pid=,ppid=,etime=,uid=,tdev=,comm=":
+            return [f" 201 1 00:10 {os.getuid()} ?? zsh", f" 202 201 00:05 {os.getuid()} ?? /usr/bin/claude"]
+        return [" 201 1 00:10 zsh", " 202 201 00:05 /usr/bin/claude --resume"]
+
+    monkeypatch.setattr(external, "_ps", fake_ps)
+    monkeypatch.setattr(external, "_tty_names", dict)
+    try:
+        snap = external.ps_snapshot()
+        count_after_first = len(ps_calls)
+        assert count_after_first >= 1
+        kids = ade_basement._kids()
+        pairs = external.ps_pairs()
+        assert len(ps_calls) == count_after_first, "ade_basement._kids and ps_pairs must reuse unified ps snapshot"
+        assert 201 in kids and kids[201][0][0] == 202
+        assert (202, 201) in pairs and snap["kids"] == kids
+        # fresh=True forces a new ps read
+        external.ps_snapshot(fresh=True)
+        assert len(ps_calls) > count_after_first
+    finally:
+        external.clear_ps_cache()
+        monkeypatch.setattr(ade_basement, "_KIDS", ade_basement._KIDS_INIT)
+
+
+def test_outside_agent_uses_fast_worktree_paths_without_fleet_scan(monkeypatch):
+    """dash.outside_agent uses fast ade_basement.worktree_paths() instead of full ade_basement.worktrees() scan."""
+    import dash
+
+    monkeypatch.setattr(external, "agents", lambda fresh=False, strict=False: [
+        {"pid": 14, "agent": "codex", "cwd": "/srv/w/x", "pane": "/srv/w/x/.wt/b"}
+    ])
+    fast_calls = []
+    monkeypatch.setattr(ade_basement, "worktree_paths", lambda path=None: fast_calls.append(path) or ["/srv/w/x", "/srv/w/x/.wt/b"])
+    monkeypatch.setattr(ade_basement, "_worktrees", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("full fleet scan called")))
+    assert dash.outside_agent("/srv/w/x") == "codex"
+    assert fast_calls == ["/srv/w/x"]
