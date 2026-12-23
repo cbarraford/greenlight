@@ -153,6 +153,7 @@ class _WarmWorker:
         self._stderr_thread: threading.Thread | None = None
         self._pending: bytes = b""
         self._bg_tasks: set[str] = set()
+        self._denied = False  # agy repeats a denial in every later result of the same process
 
     def _write_request(self, text: str) -> None:
         path = request_path(self.chat_dir)
@@ -173,6 +174,7 @@ class _WarmWorker:
         self.proc, self.key, self.engine, self.sid, self.stderr_tail, self._stderr_thread = None, "", "", None, [], None
         self._pending = b""
         self._bg_tasks.clear()
+        self._denied = False
         if p is not None:
             with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
                 os.killpg(p.pid, signal.SIGTERM)
@@ -238,6 +240,7 @@ class _WarmWorker:
             and bool(want_sid)
             and want_sid == self.sid
             and not self._bg_tasks
+            and not self._denied
             and not self._stdout_dirty()
         )
         if reusable:
@@ -327,6 +330,8 @@ class _WarmWorker:
             if new_sid := _extract_sid(self.engine, obj):
                 self.sid = new_sid
             if _is_turn_done(self.engine, obj):
+                result = obj.get("result")
+                self._denied = self.engine == "agy" and isinstance(result, dict) and bool(result.get("denied_actions"))
                 return True
         return False
 

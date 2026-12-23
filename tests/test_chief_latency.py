@@ -377,6 +377,38 @@ def test_warm_pool_reuses_live_child_across_turns(tmp_path, monkeypatch):
         warm_pool.reset(chat_dir)
 
 
+def test_agy_child_is_replaced_after_a_denial(tmp_path, monkeypatch):
+    """A live agy process repeats an old denial in every later result, which failed turns that had an answer."""
+    monkeypatch.setenv("GREENLIGHT_WARM_CHIEF", "1")
+    fake = tmp_path / "fake-agy"
+    fake.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, sys\n"
+        "denied = []\n"
+        "for line in sys.stdin:\n"
+        "    denied += [{'action': 'command'}] if 'deny' in line else []\n"
+        "    print(json.dumps({'event': 'result', 'conversation_id': 'c1', 'result': {'status': 'SUCCESS', 'response': str(os.getpid()),\n"
+        "                      'denied_actions': denied}}), flush=True)\n"
+    )
+    fake.chmod(0o700)
+    chat_dir = str(tmp_path / "chat")
+    os.makedirs(chat_dir, exist_ok=True)
+
+    def turn(text, sid):
+        p = warm_pool.start_warm_turn(chat_dir, str(SCRIPTS / "chat.py"), "agy", [str(fake), "--output-format", "stream-json"], text, sid=sid)
+        assert p is not None
+        lines = [json.loads(x) for x in p.stdout]
+        p.close()
+        return next(x["result"] for x in lines if x.get("event") == "result")
+
+    try:
+        denied, clean, again = turn("deny", None), turn("ping", "c1"), turn("ping", "c1")
+        assert denied["denied_actions"] and not clean["denied_actions"]
+        assert denied["response"] != clean["response"] == again["response"]  # replaced once, then reused
+    finally:
+        warm_pool.reset(chat_dir)
+
+
 def test_diag_chief_lat_summary():
     events = [
         {"kind": "chief_lat", "via": "live_gemini", "host_kind": "local", "turn_ms": 40, "first_ms": 180, "tts_ms": 220, "done_ms": 900},

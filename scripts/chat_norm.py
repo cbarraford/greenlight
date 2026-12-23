@@ -686,8 +686,8 @@ class Norm:
             raw = res.get("denied_actions")
             denied = [a if isinstance(a, dict) else {"action": "unknown"} for a in raw] if isinstance(raw, list) else []
             self._agy_summary(denied)
-            ok = res.get("status") == "SUCCESS" and not denied
             reply = res.get("response") or self.text
+            ok = res.get("status") == "SUCCESS" and bool(reply or not denied)  # a denied call has its card: never hide the reply
             duration = res.get("duration_seconds")
             reason = res.get("error") or ("agy was denied permission for " + ", ".join(str(x.get("action") or "a tool") for x in denied) if denied else "")
             out.append({"e": "done", "ok": ok, "text": reply if ok else reason or reply or "agy failed",

@@ -68,6 +68,36 @@ def test_short_flags_and_detect_hook_bypass_edge_cases():
     assert agent_hook.detect_hook_bypass("ls && /usr/local/bin/git push origin main --no-verify") is not None
 
 
+def test_deleting_the_real_greenlight_home_is_blocked(tmp_path, monkeypatch):
+    """Strings only: nothing here ever runs."""
+    home = tmp_path / "home"
+    (home / ".greenlight").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    env = {"HOME": str(home), "GREENLIGHT_HOME": str(home / ".greenlight")}
+    wiped_a_live_install = """cat > /tmp/t.py <<'E'
+print("it's a test")
+E
+python3 -m pytest -q tests/test_x.py 2>&1 | tail -4; git status --short; rm -rf "$GREENLIGHT_HOME\""""
+    blocked = [
+        wiped_a_live_install, 'rm -rf "${GREENLIGHT_HOME}"', "rm -rf ${GREENLIGHT_HOME:?}", 'rm -rf "${GREENLIGHT_HOME}"/*',
+        "rm -fr ~/.greenlight/", "rm -r -f $HOME/.greenlight", "/bin/rm --recursive ~/.greenlight*", "sudo rm -Rf ~", "rm -rf /*",
+        f"rm -rf \\\n  {home}/.greenlight", """bash -c 'rm -rf "$GREENLIGHT_HOME"'""", "(cd /tmp && rm -rf $GREENLIGHT_HOME)",
+        'export GREENLIGHT_HOME="${GREENLIGHT_HOME:-$(mktemp -d)}"; pytest; rm -rf "$GREENLIGHT_HOME"',
+        "( export GREENLIGHT_HOME=$(mktemp -d); pytest )\nrm -rf $GREENLIGHT_HOME",
+    ]
+    for cmd in blocked:
+        assert agent_hook.detect_home_delete(cmd, env), cmd
+        assert agent_hook.detect_home_delete(cmd, {"HOME": str(home)}), cmd  # unset: scripts fall back to ~/.greenlight
+    for cmd in ("rm -rf /tmp/gl-test", 'T=$(mktemp -d); rm -rf "$T"', 'for d in a b; do rm -rf "$d"/*; done', "rm -f ~/.greenlight/x.json",
+                "rm -rf ~/.greenlight/diag/profiles", "rm -rf ~/.greenlight-old", "rm -rf build ./dist", "docker run --rm -it ~", "ls ~/.greenlight", ""):
+        assert agent_hook.detect_home_delete(cmd, env) is None, cmd
+
+    monkeypatch.setenv("GREENLIGHT_HOME", env["GREENLIGHT_HOME"])
+    code, message = agent_hook.handle_claude_pre_bash({"tool_input": {"command": wiped_a_live_install}})
+    assert code == 2 and message.startswith("Blocked: ")
+    assert agent_hook.handle_agy_pre_tool({"toolCall": {"args": {"CommandLine": wiped_a_live_install}}})["decision"] == "deny"
+
+
 def test_read_payload_and_run_cmd_error_handling(tmp_path):
     with mock.patch("sys.stdin", io.StringIO("")):
         assert agent_hook._read_payload() == {}

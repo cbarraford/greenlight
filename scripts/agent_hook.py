@@ -2,17 +2,19 @@
 """Deterministic lifecycle hook runner for coding agents (Antigravity, Codex and Claude Code).
 
 Modes:
-  --agy-pre-tool     Antigravity PreToolUse (run_command): blocks `--no-verify` / `core.hooksPath` bypasses.
+  --agy-pre-tool     Antigravity PreToolUse (run_command): blocks `--no-verify` / `core.hooksPath` bypasses, and
+                     deleting the real ~/.greenlight.
   --agy-post-edit    Antigravity PostToolUse (write_file|edit_file).
   --codex-post-edit  Codex PostToolUse (apply_patch).
   --agy-stop         Antigravity Stop: if tracked edits exist and fast lint/safety fails,
                      asks the agent to fix them before stopping (never loops when continuationActive).
-  --claude-pre-bash  Claude Code and Codex PreToolUse (Bash): blocks `--no-verify` / `core.hooksPath` bypasses.
+  --claude-pre-bash  Claude Code and Codex PreToolUse (Bash): the same blocks.
   --claude-post-edit Claude Code PostToolUse (Edit|Write): fast lint/safety on the edited file.
   --claude-stop-ask  Claude Code Stop (greenlight's interactive launches, harness.interactive): a turn that ends on a
                      plain-text question is sent back once to ask it with AskUserQuestion, which the app answers.
 """
 import argparse
+import fnmatch
 import json
 import os
 import re
@@ -129,6 +131,38 @@ def detect_hook_bypass(cmd):
     return None
 
 
+RM_RE = re.compile(r"(?<![\w./$-])(?:/\S*/)?rm\s+([^\n;&|]*)")
+VAR_RE = re.compile(r"\$(?:\{(\w+)[^}]*\}|(\w+))")
+
+
+def detect_home_delete(cmd, environ=None):
+    """Return a denial reason if `cmd` recursively removes Greenlight's own folder, all of its contents, or a folder above it.
+
+    Every agent session has GREENLIGHT_HOME set to the real folder, and an `export` doesn't outlive its own tool call: a
+    test's cleanup, `rm -rf "$GREENLIGHT_HOME"`, erased a live install that way (2026-12-23). An assignment earlier in the
+    command is no excuse: it may sit in a subshell or a heredoc, or keep the old value.
+    ponytail: reads the text, so quoting such a command is blocked too, while `cd ~/.greenlight && rm -rf *`,
+    `find -delete` and a script's own rm get past it. Read-only mounts or a sandbox if that's ever not enough."""
+    env = dict(os.environ if environ is None else environ)
+    default = os.path.expanduser("~/.greenlight")
+    env["GREENLIGHT_HOME"] = env.get("GREENLIGHT_HOME") or default
+    homes = {os.path.realpath(default), os.path.realpath(os.path.expanduser(env["GREENLIGHT_HOME"]))}
+    for m in RM_RE.finditer(re.sub(r"\\\r?\n", " ", cmd or "")):
+        words = re.sub(r"[\"'\\]", "", m[1]).split()
+        if not any(w == "--recursive" or re.fullmatch(r"-[A-Za-z]*[rR][A-Za-z]*", w) for w in words):
+            continue
+        for word in words:
+            # an unknown variable stays as it is, so its word is no absolute path and is skipped
+            path = os.path.expanduser(VAR_RE.sub(lambda v: env.get(v[1] or v[2]) or v[0], word.rstrip(")`")))
+            if not os.path.isabs(path) or "$" in path or path == "/":  # rm itself refuses a bare /
+                continue
+            target = os.path.realpath(re.sub(r"/+(?:\.?\*)?$", "", path) or "/")
+            if any(fnmatch.fnmatch(h, target) or h.startswith(target.rstrip("/") + "/") for h in homes):
+                return ("This would delete the user's real Greenlight folder. GREENLIGHT_HOME points there in every new shell "
+                        "(an export from an earlier call is gone). Delete a temp folder by its own path, not by that variable.")
+    return None
+
+
 def _read_payload():
     raw = sys.stdin.read().strip()
     if not raw:
@@ -181,7 +215,8 @@ def _fast_lint(cwd):
 
 def handle_agy_pre_tool(payload):
     args = ((payload.get("toolCall") or {}).get("args")) or {}
-    reason = detect_hook_bypass(str(args.get("CommandLine") or ""))
+    cmd = str(args.get("CommandLine") or "")
+    reason = detect_hook_bypass(cmd) or detect_home_delete(cmd)
     if reason:
         return {"decision": "deny", "reason": reason}
     # Never auto-approve arbitrary commands; defer to permission prompts/cache.
@@ -250,7 +285,7 @@ def handle_claude_stop_ask(payload):
 
 def handle_claude_pre_bash(payload):
     cmd = str(((payload.get("tool_input") or {}).get("command")) or "")
-    reason = detect_hook_bypass(cmd)
+    reason = detect_hook_bypass(cmd) or detect_home_delete(cmd)
     if reason:
         return 2, f"Blocked: {reason}"
     return 0, ""
