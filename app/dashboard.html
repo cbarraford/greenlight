@@ -5561,7 +5561,6 @@ function renderFullSend(main, liveFs){
   const nextK = ui.fsSel ? `${ui.fsSel}\n${ui.fsFilter}` : "fleet";
   const pSig = fsPanelSig(all);
   if (liveFs && liveFs.querySelector(".fstw")) {
-    liveFs.dataset.k = nextK;
     const fsMain = liveFs.querySelector(":scope > .fsmain");
     const oldHead = fsMain?.querySelector(":scope > .fshead");
     if (!oldHead || oldHead._fsHeadSig !== headSig) { const nh = makeHead(); if (oldHead) oldHead.replaceWith(nh); else fsMain?.prepend(nh) }
@@ -5573,6 +5572,7 @@ function renderFullSend(main, liveFs){
     if (!ps.length) nextChildren.push(fstw.querySelector(":scope > .fsnone") || h("p", {class: "fsnone"}, "Nothing matches the search"));
     reconcileList(fstw, nextChildren);
     const oldLog = liveFs.querySelector(":scope > aside.fslog");
+    let logEl = oldLog;
     if (oldLog && oldLog._fsPanelSig === pSig) {
       if (ui.fsH) oldLog.style.setProperty("--fs-h", `${ui.fsH}px`); else oldLog.style.removeProperty("--fs-h");
       const pb = oldLog.querySelector("#fslog-b");
@@ -5587,10 +5587,10 @@ function renderFullSend(main, liveFs){
         }
       }
     } else {
-      const nextLog = fsPanel(all);
-      nextLog._fsPanelSig = pSig;
-      if (oldLog) oldLog.replaceWith(nextLog); else liveFs.append(nextLog);
+      logEl = fsPanel(all);
+      logEl._fsPanelSig = pSig;
     }
+    main.replaceChildren(h("div", {class: "fsv", "data-k": nextK}, fsMain, logEl));
     if (ui.fsConfPop) fsConfPopRender();
     return;
   }

@@ -176,20 +176,20 @@ test("renderFullSend reconciles .fsv, #fs-dial, groups, rows, and .fslog without
   await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, base);
   const check = await page.evaluate(baseSnap => {
     const main = document.getElementById("main");
-    const fsv0 = main.querySelector(".fsv");
+    const fsMain0 = main.querySelector(".fsmain");
     const dial0 = document.getElementById("fs-dial");
     const sec0 = main.querySelector("section.fssec");
     const row1_0 = document.getElementById("fs-fs-1");
     const row2_0 = document.getElementById("fs-fs-2");
     const log0 = main.querySelector("aside.fslog");
 
-    // 1. Update only an unrelated non-fullsend workspace: entire Full Send DOM stays identical.
+    // 1. Update only an unrelated non-fullsend workspace: all Full Send inner subtrees stay identical.
     const s2 = structuredClone(baseSnap);
     s2.rev = "fs:2";
     s2.pucks[2].why = "unrelated change";
     mc.update(s2);
     const unrelated = {
-      sameFsv: main.querySelector(".fsv") === fsv0,
+      sameFsMain: main.querySelector(".fsmain") === fsMain0,
       sameDial: document.getElementById("fs-dial") === dial0,
       sameSec: main.querySelector("section.fssec") === sec0,
       sameRow1: document.getElementById("fs-fs-1") === row1_0,
@@ -197,13 +197,13 @@ test("renderFullSend reconciles .fsv, #fs-dial, groups, rows, and .fslog without
       sameLog: main.querySelector("aside.fslog") === log0,
     };
 
-    // 2. Update only fs-1's full_send_status: .fsv, #fs-dial, .fssec, and fs-2 stay identical; fs-1 updates.
+    // 2. Update only fs-1's full_send_status: .fsmain, #fs-dial, .fssec, and fs-2 stay identical; fs-1 updates.
     const s3 = structuredClone(s2);
     s3.rev = "fs:3";
     s3.pucks[0].full_send_status = "Waiting for test Mac · Position 1";
     mc.update(s3);
     const oneRow = {
-      sameFsv: main.querySelector(".fsv") === fsv0,
+      sameFsMain: main.querySelector(".fsmain") === fsMain0,
       sameDial: document.getElementById("fs-dial") === dial0,
       sameSec: main.querySelector("section.fssec") === sec0,
       sameRow2: document.getElementById("fs-fs-2") === row2_0,
@@ -212,10 +212,10 @@ test("renderFullSend reconciles .fsv, #fs-dial, groups, rows, and .fslog without
     return {unrelated, oneRow};
   }, base);
   assert.deepEqual(check.unrelated, {
-    sameFsv: true, sameDial: true, sameSec: true, sameRow1: true, sameRow2: true, sameLog: true,
+    sameFsMain: true, sameDial: true, sameSec: true, sameRow1: true, sameRow2: true, sameLog: true,
   });
   assert.deepEqual(check.oneRow, {
-    sameFsv: true, sameDial: true, sameSec: true, sameRow2: true, row1Updated: true,
+    sameFsMain: true, sameDial: true, sameSec: true, sameRow2: true, row1Updated: true,
   });
 });
 
