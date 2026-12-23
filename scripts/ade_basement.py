@@ -758,7 +758,7 @@ def unregister(ref, forge_path=None):
 _CONVERSATION = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
 # agy's /swarm workers and subagents, under its data folder: worktrees/<conversation>/swarm-<name>-<hex>, and where older
 # versions put them. The conversation id must be there: a checkout you made in that folder under another name is yours
-_AGY_WORKER_RE = re.compile(rf"/(?:worktrees/{_CONVERSATION}|brain/{_CONVERSATION}/\.system_generated/worktrees)/")
+_AGY_WORKER_RE = re.compile(rf"/(?:worktrees/{_CONVERSATION}|brain/{_CONVERSATION}/\.system_generated/worktrees)(?=/)")
 
 
 def agent_worktree(path):
@@ -767,11 +767,9 @@ def agent_worktree(path):
     cleanup). Removing it is the harness's job; the swarm's own workspace stays listed."""
     if "/.claude/worktrees/" in path + "/":
         return True
-    if not (m := _AGY_WORKER_RE.search(path + "/")):
-        return False
-    data = path[:m.start()]
-    return data.endswith(("/.gemini/antigravity-cli", "/.gemini/antigravity")) \
-        or os.path.realpath(data) == os.path.realpath(harness.agy_home())
+    folders = [path[:m.start()] for m in _AGY_WORKER_RE.finditer(path + "/")]  # all: the data folder may be inside such a path
+    return any(f.endswith(("/.gemini/antigravity-cli", "/.gemini/antigravity"))
+               or os.path.realpath(f) == os.path.realpath(harness.agy_home()) for f in folders)
 
 
 class _WorktreePaths:

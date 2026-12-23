@@ -674,6 +674,11 @@ def test_agent_worktree_follows_agy_home(tmp_path, monkeypatch):
         monkeypatch.setenv("AGY_HOME", str(value))
         assert ade_basement.agent_worktree(str(worker))
         assert not ade_basement.agent_worktree(str(home / "worktrees/my-feature"))
+    nested = tmp_path / "worktrees" / AGY_CONVERSATION  # a data folder that itself sits where a worker could
+    for data in (nested, nested / "agy"):
+        monkeypatch.setenv("AGY_HOME", str(data))
+        assert ade_basement.agent_worktree(str(data / "worktrees" / AGY_CONVERSATION / "swarm-fixer-bf1c1c27"))
+        assert not ade_basement.agent_worktree(str(nested / "my-feature"))
 
 
 def test_swarm_checkouts_stay_hidden_and_their_parent_stays_tracked(gl_home, tmp_path, monkeypatch):
