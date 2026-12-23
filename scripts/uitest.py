@@ -1646,6 +1646,7 @@ class UITestSession:
             "GREENLIGHT_TMUX_SOCKET": self.tmux_socket,
             "GREENLIGHT_ADE": "native",
             "GREENLIGHT_USAGE": os.environ.get("GREENLIGHT_USAGE", "off"),
+            "GREENLIGHT_BUG_REPO": "github.invalid/uitest/none",  # a test that loses its stub gh finds this Mac's real one: it must reach nothing
             "PATH": f"{bindir}:{os.environ.get('PATH', '')}",
         }
         env.pop("GREENLIGHT_UITEST_SUITE", None)  # never one inherited from the caller's shell: that would share its defaults

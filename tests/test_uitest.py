@@ -1505,6 +1505,7 @@ esac
         click("bug:file")
         until("filed", lambda r: r["stage"] == "filed")
         sent = log.read_text()
+        assert "github.invalid/uitest/none" in sent, "a UI test must never be able to file on the real repo"
         assert "screenshot-1.png#Screenshot 1" in sent and "The list stayed empty" in sent and "Private plans" not in sent, sent
         assert not list((ui1.home / "diag").glob("attach-*")), "the host keeps no copy"
         shot("filed")

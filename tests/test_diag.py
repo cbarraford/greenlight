@@ -567,8 +567,9 @@ def test_report_empty_title_inline_and_gh_failure(diag_env, monkeypatch):
     ):
         r_fail = diag.report("Crash on startup", "Happens on launch", execute=True)
     assert r_fail["ok"] is False and r_fail["filed"] is False and "auth required" in r_fail["reason"]
-    with mock.patch.object(diag.subprocess, "run", return_value=subprocess.CompletedProcess(["gh"], 1, stdout="", stderr="HTTP 502: Bad gateway")):
-        assert diag.file_issue("gh", "T", "B")["unsure"] is True  # it may have been created before the gateway gave up
+    for lost in ("HTTP 502: Bad gateway", "context deadline exceeded", "write: broken pipe"):  # it may have been created first
+        with mock.patch.object(diag.subprocess, "run", return_value=subprocess.CompletedProcess(["gh"], 1, stdout="", stderr=lost)):
+            assert diag.file_issue("gh", "T", "B")["unsure"] is True
     assert r_fail["gh"] is True  # the app puts gh's own words behind Details
 
 

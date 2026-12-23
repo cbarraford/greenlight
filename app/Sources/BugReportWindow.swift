@@ -138,11 +138,15 @@ final class BugReportState: NSObject, ObservableObject, NSWindowDelegate {
     /// No signed-in gh there: GitHub's own form, with your words in it, and Finder on what to drag into it.
     private func finishInForm(_ url: String?) {
         guard let u = url.flatMap(URL.init(string:)), u.scheme == "https" else { error = "GitHub’s form couldn’t be opened"; return }
-        report["url"] = url
         extras = []
         for (name, data) in [("greenlight-diagnostics.json", bundle), ("full-description.txt", long ? Data(words.utf8) : nil)] {
-            if let data, let at = folder?.appendingPathComponent(name), (try? data.write(to: at)) != nil { extras.append(at) }
+            guard let data else { continue }
+            guard let at = folder?.appendingPathComponent(name), (try? data.write(to: at)) != nil else {  // closing would lose what the form can't take
+                error = "\(name) couldn’t be saved, so GitHub’s form wasn’t opened"; return
+            }
+            extras.append(at)
         }
+        report["url"] = url
         stage = .done(.form); showBoth()
     }
     /// What Finder shows: the files that still have to be dragged in.
@@ -365,7 +369,7 @@ struct BugReportView: View {
                 }
             }
             if ui.can == "form" {
-                banner(note("gh isn’t signed in on \(hostDisplayName(ui.on)), so GitHub’s form opens in your browser with your words in it."
+                banner(note("gh isn’t signed in on \(hostDisplayName(ui.on)), so GitHub’s form opens in your browser with \(ui.long ? "the start of your description" : "your words") in it."
                      + (ui.long ? " It takes the first 4,000 characters, so the full text goes in a file." : "")
                      + (ui.files.isEmpty && ui.bundle == nil && !ui.long ? "" : " Finder shows the rest, ready to drag in.")))
             } else if ui.can == "file", !ui.files.isEmpty {
@@ -382,7 +386,7 @@ struct BugReportView: View {
         case .filed: ("done", "Filed", "Thank you. The issue is public on GitHub.")
         case .missing: ("alert", "Filed, but \(n == 1 ? "a file is" : "\(n) files are") missing", "GitHub has the report. Open the issue and drag \(them) into a comment.")
         case .drag: ("done", "Filed. Now drag your \(n == 1 ? "file" : "files") in", "The issue is open in your browser, and Finder shows \(n == 1 ? "the file" : "the files"). Drag \(them) into a comment there.")
-        case .form: ("external", "Finish on GitHub", "GitHub’s form is open in your browser with your words in it."
+        case .form: ("external", "Finish on GitHub", "GitHub’s form is open in your browser with \(ui.long ? "the start of your description" : "your words") in it."
                      + (n == 0 ? "" : " Drag in what Finder shows, then submit it."))
         case .unsure(let why): ("alert", "This may already be filed", "\(why.upperFirst). Look for it on GitHub before you try again.")
         }

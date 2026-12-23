@@ -1186,7 +1186,7 @@ def file_issue(gh, title, body, files=()):
     url = out[-1] if out else ""
     if not p.returncode:
         return {"filed": True, "url": url}
-    if not url.startswith("https://") and re.search(r"HTTP 5\d\d|time(d )?out|\bEOF\b|connection reset", p.stderr, re.I):  # GitHub may have it
+    if not url.startswith("https://") and re.search(r"HTTP 5\d\d|time(d )?out|deadline exceeded|\bEOF\b|connection reset|broken pipe", p.stderr, re.I):  # GitHub may have it
         return {"ok": False, "filed": False, "unsure": True, "reason": "GitHub's answer was lost, so the issue may or may not be there"}
     if not url.startswith("https://"):
         return {"ok": False, "filed": False, "gh": True, "reason": (p.stderr.strip() or "gh issue create failed")[-500:]}

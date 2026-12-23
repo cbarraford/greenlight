@@ -143,6 +143,11 @@ private func checkBugFiling(_ dir: URL, _ spin: (() -> Bool) -> Void, check: (St
     let whole = ui.left.first { $0.lastPathComponent == "full-description.txt" }.flatMap { try? String(contentsOf: $0, encoding: .utf8) }
     check("bug report: words too long for GitHub's form come along in a file", whole == ui.words && shown.contains("full-description.txt"))
     if let f = ui.folder { try? FileManager.default.removeItem(at: f) }
+    ui.start(on: "local"); opened = []; ui.title = "T"; ui.words = String(repeating: "w", count: 4001)
+    ui.preview(); spin { ui.busy.isEmpty }
+    if let f = ui.folder { try? FileManager.default.removeItem(at: f) }
+    ui.file()
+    check("bug report: words that can't be saved aren't left behind in a closed window", ui.stage == .preview && ui.unsaved && opened.isEmpty && ui.error.contains("couldn’t be saved"))
     for (what, r) in [("no answer", RPCResult(exitCode: 255)), ("a GitHub timeout", json(#"{"ok": false, "filed": false, "unsure": true, "reason": "slow"}"#))] {
         run("attach", files: 0, r)
         if case .done(.unsure) = ui.stage { check("bug report: \(what) while filing says it may be there, and keeps what you wrote", ui.unsaved) } else { check("bug report: \(what) while filing says it may be there", false) }
