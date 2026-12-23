@@ -1,0 +1,69 @@
+name: clean-install
+# The first install (docs/UPDATES.md) from nothing: a downloaded app on a macOS 15 with no Homebrew, Xcode, Command Line Tools or
+# agent CLI, driven through its own setup window with real clicks. Runs the commands it copies, installs, and reopens it.
+# No secrets, publishes nothing. On PRs that touch setup, and weekly, since the installers it points at change without us.
+on:
+  pull_request:
+    paths: [app/Sources/Setup.swift, .github/workflows/clean-install.yml, .github/clean_install.sh, .github/clean_install_ui.swift]
+  schedule:
+    - cron: "15 8 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read  # gh run download
+
+concurrency:
+  group: clean-install-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    if: github.repository == 'cbarraford/greenlight'
+    runs-on: xcode-27
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - name: Select Xcode 27.2
+        run: |
+          test -d /Applications/Xcode_27.2.app
+          sudo xcode-select -s /Applications/Xcode_27.2.app/Contents/Developer
+          sudo ln -sfn /Applications/Xcode_27.2.app /Applications/Xcode.app
+      - name: Build
+        run: |
+          set -euo pipefail
+          python3 scripts/release.py backend --version main-1-abcdef0 --out "$RUNNER_TEMP/out"
+          app/release.sh main-1-abcdef0 0.0.0 1 "$RUNNER_TEMP/out/greenlight-backend-main-1-abcdef0.tar.gz" "$RUNNER_TEMP/out"
+          cp .github/clean_install.sh "$RUNNER_TEMP/out/"
+          swiftc -target arm64-apple-macos15 -o "$RUNNER_TEMP/out/ui" .github/clean_install_ui.swift
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: app
+          path: |
+            ${{ runner.temp }}/out/Greenlight-main-1-abcdef0.zip
+            ${{ runner.temp }}/out/clean_install.sh
+            ${{ runner.temp }}/out/ui
+          retention-days: 3
+          if-no-files-found: error
+
+  first-install:
+    needs: build
+    runs-on: macos-15
+    timeout-minutes: 45  # Apple's Command Line Tools are most of it
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Get the app
+        run: |
+          set -euo pipefail
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name app --dir "$RUNNER_TEMP/dl"
+      - name: From the download to the dashboard
+        run: |
+          chmod +x "$RUNNER_TEMP/dl/ui"  # an artifact drops the mode
+          bash "$RUNNER_TEMP/dl/clean_install.sh" "$RUNNER_TEMP/dl/Greenlight-main-1-abcdef0.zip" "$RUNNER_TEMP/dl/ui" "$RUNNER_TEMP/shots"
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: shots
+          path: ${{ runner.temp }}/shots
+          retention-days: 14

@@ -78,7 +78,7 @@ func shellPath(_ p: String) -> String {
     return shellQuote(p)
 }
 
-let py = "GREENLIGHT_HOME=\(shellPath(greenlightHome)) GREENLIGHT_TMUX_SOCKET=\(shellQuote(tmuxSocketName)) python3 \(shellPath(greenlightCode))/scripts"  // + "/greenlight.py ..."
+var py: String { "GREENLIGHT_HOME=\(shellPath(greenlightHome)) GREENLIGHT_TMUX_SOCKET=\(shellQuote(tmuxSocketName)) \(pythonPath(on: host))python3 \(shellPath(greenlightCode))/scripts" }  // + "/greenlight.py ..."; computed: setup can find another python3
 let selftest = CommandLine.arguments.contains("--selftest") || CommandLine.arguments.contains("--attachtest") || (unittest && !sshtest)  // scratch chat session + transcript, see selfTest()
 /// --uitest as a Mac whose greenlight runs on a server (uitest.py's dual-host `server` session): GREENLIGHT_HOST is the
 /// fixture's remote, reached through its offline ssh shim (GREENLIGHT_SSH_BIN), and the Mac's side runs in the fixture's home.
@@ -209,6 +209,7 @@ func posixLoginShell() -> String {
 func remoteArgv(_ remote: String, on host: String = host, muxSocket: String? = nil) -> (String, [String]) {
     if host.isEmpty || host == "local" {
         if uitest || selftest { return ("/bin/sh", ["-c", remote]) }
+        if waitsForSetup(remote) { return ("/bin/sh", ["-c", "echo \"greenlight: this Mac isn't set up yet: Help > Set Up Greenlight\" >&2; exit 1"]) }
         return (posixLoginShell(), ["-lc", localBackendPrefix() + remote])
     }
     if let muxSocket {

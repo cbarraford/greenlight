@@ -1,0 +1,384 @@
+import SwiftUI
+
+/// The first install (issue 815): a downloaded Greenlight carries its backend (Resources/backend.tar.gz) and puts it on the host it
+/// runs on, once that host has what the backend needs. A build from a checkout carries none, so none of this runs there.
+
+/// What the host has, read by `script` in plain sh: the backend's own checks can't run before there's a Python to run them.
+struct SetupFacts: Equatable {
+    var os = "", at = [String: String]()  // a tool → its path there
+    var bare = false  // `python3` on its own is the one in `at`
+    var oldPython = "", apt = false
+    var code = ""  // what's at the skill's path: a "git" checkout, a "link", a "copy", or "other": something that isn't Greenlight
+    var auth = [String]()  // gh and glab, when signed in
+
+    static let agents = ["claude": "Claude Code", "codex": "Codex", "opencode": "OpenCode", "pi": "Pi", "gemini": "Gemini", "agy": "Antigravity"]
+    /// bins.py's DIRS, in its order (tests/test_setup_app.py keeps them the same).
+    static let dirs = ["~/.local/bin", "/opt/homebrew/bin", "/usr/local/bin", "~/.cargo/bin", "/opt/local/bin", "~/.nix-profile/bin",
+                       "/nix/var/nix/profiles/default/bin", "~/bin"]
+
+    /// A Mac without Apple's Command Line Tools has stand-ins at /usr/bin/python3 and /usr/bin/git that only ask you to install
+    /// them, so there they count as missing and are never run.
+    static func script(code: String) -> String {
+        let folders = dirs.map(shellPath).joined(separator: " "), c = shellPath(code)
+        let sh = """
+        exec 2>/dev/null </dev/null
+        os=$(uname -s); echo "os $os"
+        c=\(c)
+        if [ -f "$c/scripts/greenlight.py" ]; then
+          if [ -L "$c" ]; then echo "code link"; elif [ -e "$c/.git" ]; then echo "code git"; else echo "code copy"; fi
+        elif [ -L "$c" ]; then case $(readlink "$c") in */code/current) ;; *) echo "code other";; esac  # ours: an install that stopped halfway
+        elif [ -e "$c" ]; then echo "code other"; fi
+        stub=
+        if [ "$os" = Darwin ]; then t=$(xcode-select -p) && [ -d "$t" ] || stub=1; fi
+        real() { case $1 in /usr/bin/python3|/usr/bin/git) [ -z "$stub" ] || return 1;; /*) ;; *) return 1;; esac; [ -f "$1" ] && [ -x "$1" ]; }
+        locate() { for p in "$(command -v "$1")" \(folders); do case $p in */"$1") ;; *) p=$p/$1;; esac; real "$p" && { echo "$p"; return; }; done; return 1; }
+        for n in brew tmux git wt gh glab \(agents.keys.sorted().joined(separator: " ")); do p=$(locate "$n") && echo "$n $p"; done
+        for p in "$(command -v python3)" \(dirs.map { shellPath($0 + "/python3") }.joined(separator: " ")) /usr/bin/python3; do
+          real "$p" || continue
+          if "$p" -c 'import sys; sys.exit(sys.version_info < (3, 12))'; then
+            echo "python3 $p"; [ "$p" != "$(command -v python3)" ] || echo "bare yes"; break
+          fi
+          echo "oldpython $p"
+        done
+        command -v apt-get >/dev/null && echo "apt yes"
+        for n in gh glab; do p=$(locate "$n") && "$p" auth status >/dev/null && echo "auth $n"; done
+        echo "end yes"
+        """
+        return "/bin/sh -c " + shellQuote(sh)
+    }
+
+    /// nil: it didn't run to its end. A login shell can print lines of its own first: unknown words are skipped.
+    init?(_ out: String) {
+        var ended = false
+        for l in out.split(separator: "\n") {
+            let p = l.split(separator: " ", maxSplits: 1).map(String.init)
+            guard p.count == 2 else { continue }
+            switch p[0] {
+            case "os": os = p[1]
+            case "code": code = p[1]
+            case "bare": bare = true
+            case "oldpython": oldPython = p[1]
+            case "apt": apt = true
+            case "auth": auth.append(p[1])
+            case "end": ended = true
+            case "brew", "python3", "tmux", "git", "wt", "gh", "glab": at[p[0]] = p[1]
+            case let a where Self.agents[a] != nil: at[a] = p[1]
+            default: break
+            }
+        }
+        if !ended { return nil }
+    }
+
+    var installed: Bool { !code.isEmpty && code != "other" }
+    var checkout: Bool { code == "git" }
+    /// The folder every later `python3` has to come from; "" when the plain name finds the right one.
+    var pythonDir: String { bare ? "" : at["python3"].map { ($0 as NSString).deletingLastPathComponent } ?? "" }
+
+    struct Row: Equatable { let id: String, title: String, detail: String, ok: Bool; var lack = "Missing" }
+    var rows: [Row] {
+        let found = Self.agents.filter { at[$0.key] != nil }.values.sorted()
+        let cli = at["gh"] ?? at["glab"]
+        return [
+            Row(id: "python", title: "Python 3.12 or later", detail: at["python3"] ?? (oldPython.isEmpty ? "Runs Greenlight’s scripts" : "\(oldPython) is an older version"), ok: at["python3"] != nil),
+            Row(id: "tmux", title: "tmux", detail: at["tmux"] ?? "Keeps agents running when Greenlight closes", ok: at["tmux"] != nil),
+            Row(id: "git", title: "git", detail: at["git"] ?? "Reads and writes your repositories", ok: at["git"] != nil),
+            Row(id: "wt", title: "Worktrunk", detail: at["wt"] ?? "Gives each branch its own folder", ok: at["wt"] != nil),
+            Row(id: "auth", title: "GitHub or GitLab", detail: !auth.isEmpty ? auth.joined(separator: " and ") + (auth.count > 1 ? " are signed in" : " is signed in")
+                : cli ?? "Needs gh or glab, signed in", ok: !auth.isEmpty, lack: cli == nil ? "Missing" : "Not signed in"),
+            Row(id: "agent", title: "A coding agent", detail: found.isEmpty ? "Claude Code, Codex, Gemini or another" : found.joined(separator: ", "), ok: !found.isEmpty),
+        ]
+    }
+
+    /// What installs the missing ones, from nothing: one block, each step only after the one before it worked. "" when there's nothing
+    /// to install, or no package manager here whose commands we know. Each line was run on a clean machine (docs/UPDATES.md).
+    var command: String {
+        var steps = [String]()
+        let missing = { (n: String) in self.at[n] == nil }, forge = missing("gh") && missing("glab")
+        let agent = !at.keys.contains { Self.agents[$0] != nil }
+        if os == "Darwin" {
+            let want = [("python3", "python"), ("tmux", "tmux"), ("git", "git"), ("wt", "worktrunk")].filter { missing($0.0) }.map(\.1) + (forge ? ["gh"] : [])
+            if !want.isEmpty {
+                if missing("brew") { steps.append("/bin/bash -c \"$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)\"") }
+                steps.append("\(at["brew"] ?? "/opt/homebrew/bin/brew") install " + want.joined(separator: " "))
+            }
+        } else if apt {
+            let want = [("python3", "python3"), ("tmux", "tmux"), ("git", "git")].filter { missing($0.0) && ($0.0 != "python3" || oldPython.isEmpty) }.map(\.1) + (forge ? ["gh"] : [])
+            let uv = missing("python3") && !oldPython.isEmpty
+            if !want.isEmpty || uv || missing("wt") || agent { steps += ["sudo apt-get update", "sudo apt-get install -y curl xz-utils " + want.joined(separator: " ")] }
+            if uv { steps += ["curl -LsSf https://astral.sh/uv/install.sh | sh", "~/.local/bin/uv python install 3.13 --default"] }
+            if missing("wt") { steps.append("curl -LsSf https://github.com/max-sixty/worktrunk/releases/latest/download/worktrunk-installer.sh | sh") }
+        } else { return "" }
+        if agent { steps.append("curl -fsSL https://claude.ai/install.sh | bash") }
+        if auth.isEmpty {  // last: it asks questions
+            let cli = at["gh"] ?? at["glab"] ?? (os == "Darwin" ? ((at["brew"] ?? "/opt/homebrew/bin/brew") as NSString).deletingLastPathComponent + "/gh" : "gh")
+            steps.append("\(cli) auth login")
+        }
+        return steps.map { $0.trimmingCharacters(in: .whitespaces) }.joined(separator: " &&\n")
+    }
+}
+
+/// The folder a host's `python3` comes from, when its plain name isn't 3.12 or later there (a Homebrew one next to Apple's).
+func pythonDir(on h: String = host) -> String { (ud.dictionary(forKey: "pythonDirs") as? [String: String])?[hostNorm(h)] ?? "" }
+/// The same as a prefix for its commands.
+func pythonPath(on h: String) -> String { let d = pythonDir(on: h); return d.isEmpty ? "" : "PATH=\(shellQuote(d)):\"$PATH\" " }
+func setPythonDir(_ d: String, on h: String) {
+    var all = ud.dictionary(forKey: "pythonDirs") as? [String: String] ?? [:]
+    all[hostNorm(h)] = d.isEmpty ? nil : d
+    all.isEmpty ? ud.removeObject(forKey: "pythonDirs") : ud.set(all, forKey: "pythonDirs")
+}
+/// Apple's developer tools are here, so /usr/bin/python3 is a Python and not the stand-in that asks to install them.
+func appleTools(_ exists: (String) -> Bool = FileManager.default.fileExists) -> Bool {
+    exists("/Library/Developer/CommandLineTools/usr/bin/python3") || exists("/var/db/xcode_select_link")
+}
+/// This Mac's Python for what's started without a shell.
+func localPython(exists: (String) -> Bool = FileManager.default.fileExists) -> String? {
+    let d = pythonDir(on: "local")
+    return ((d.isEmpty ? [] : [d + "/python3"]) + ["/opt/homebrew/bin/python3", "/usr/local/bin/python3"] + (appleTools(exists) ? ["/usr/bin/python3"] : []))
+        .first(where: exists)
+}
+
+let bundledBackend = Bundle.main.url(forResource: "backend.tar", withExtension: "gz")
+
+/// A command for this Mac that can't run yet: before setup there are no scripts to run, and running Apple's stand-in
+/// for python3 puts up its "install the command line developer tools" dialog, once for every command.
+func waitsForSetup(_ remote: String, server: String = host, bundled: Bool = bundledBackend != nil, home: String = NSHomeDirectory(),
+                   exists: (String) -> Bool = FileManager.default.fileExists) -> Bool {
+    let code = hostPaths(for: "local", defaultHost: server).code
+    guard bundled, remote.contains("python3 \(shellPath(code))/scripts") else { return false }
+    let full = { (p: String) in p.hasPrefix("~/") ? home + p.dropFirst(1) : p }
+    if isLocalHost(server), !exists(full(code) + "/scripts/greenlight.py") { return true }
+    return !appleTools(exists) && !(SetupFacts.dirs + [pythonDir(on: "local")]).contains { !$0.isEmpty && exists(full($0) + "/python3") }
+}
+
+/// Greenlight has to be somewhere it can stay: macOS runs a fresh download from a random read-only copy, and a disk image goes away.
+func misplaced(_ path: String, readOnly: Bool, home: String = NSHomeDirectory()) -> Bool {
+    readOnly || path.contains("/AppTranslocation/") || path.hasPrefix(home + "/Downloads/")
+}
+
+final class SetupState: ObservableObject {
+    static let shared = SetupState()
+    enum Stage: Equatable { case move, check, done }
+    @Published var stage = Stage.check
+    @Published private(set) var facts: SetupFacts?
+    @Published private(set) var busy = ""
+    @Published private(set) var error = "" { didSet { detail = ""; detailOpen = false } }
+    @Published private(set) var detail = ""
+    @Published var detailOpen = false
+    private(set) var on = host
+    private var checkedAt = Date.distantPast, turn = 0
+    // what leaves the app; the tests swap these
+    var executor: RemoteExecutor = defaultExecutor
+    var archive = bundledBackend
+    var close: () -> Void = {}
+    var reopen: () -> Void = {}
+
+    var canInstall: Bool { busy.isEmpty && archive != nil && facts.map { $0.code.isEmpty && $0.at["python3"] != nil } == true }
+
+    /// `then` gets what was found, nil when the host didn't answer.
+    func check(on h: String = host, then: ((SetupFacts?) -> Void)? = nil) {
+        guard busy.isEmpty else { return }
+        turn += 1; let t = turn
+        on = h; busy = "Checking \(hostDisplayName(h))…"; error = ""; checkedAt = Date()
+        executor.run(SetupFacts.script(code: hostPaths(for: h).code), on: h, stdin: "", mux: false) { [weak self] r in
+            guard let self, t == self.turn else { return }
+            self.busy = ""; self.checkedAt = Date()
+            if let f = SetupFacts(r.stdout) {
+                self.facts = f
+                if f.at["python3"] != nil { setPythonDir(f.pythonDir, on: h) }
+            } else {
+                self.facts = nil
+                self.fail(isLocalHost(h) ? "Couldn’t check this Mac" : "Couldn’t reach \(h) over ssh", r.stderrTail)
+            }
+            then?(self.facts)
+        }
+    }
+    /// Back from the Terminal: look again, unless it only just did or an install's error is still up to be read.
+    func activated(after: TimeInterval = 2) { if stage == .check, busy.isEmpty, facts == nil || error.isEmpty, checkedAt.timeIntervalSinceNow < -after { check(on: on) } }
+
+    private func fail(_ why: String, _ more: String) {
+        error = why
+        detail = more.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Unpacks the archive on stdin and runs its own update.py: `install`, then `swap`, which refuses to touch a checkout or a copy.
+    /// The first scan is for the dashboard, which waits for one; it can fail without undoing an install.
+    static let boot = """
+    import base64, glob, json, os, subprocess, sys, tarfile, tempfile
+    def run(script, *args):
+        p = subprocess.run([sys.executable, script, *args], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        try:
+            return json.loads(p.stdout)
+        except ValueError:
+            return {"ok": False, "reason": "crashed", "detail": p.stderr[-2000:]}
+    def main(tmp):
+        tar = os.path.join(tmp, "backend.tar.gz")
+        with open(tar, "wb") as f:
+            f.write(base64.b64decode(sys.stdin.read()))
+        with tarfile.open(tar) as t:
+            t.extractall(tmp, filter="data")
+        update = glob.glob(os.path.join(tmp, "greenlight-*", "scripts", "update.py"))[0]
+        kind = run(update, "status").get("managed")
+        if kind not in ("none", "versions"):  # versions: one that stopped halfway, or there'd be no Install button
+            return {"ok": False, "reason": "managed", "detail": str(kind)}
+        r = run(update, "install", tar)
+        if r.get("ok"):
+            r = run(update, "swap", r["version"])
+        if r.get("ok"):
+            subprocess.run([sys.executable, os.path.join(os.path.expanduser(os.environ["GREENLIGHT_SKILL"]), "scripts", "greenlight.py"), "scan"], capture_output=True, stdin=subprocess.DEVNULL)
+        return r
+    with tempfile.TemporaryDirectory(prefix="greenlight-setup-") as tmp:
+        print("\\n" + json.dumps(main(tmp)))
+    """
+
+    func install() {
+        guard canInstall, let archive, let data = try? Data(contentsOf: archive) else { return }
+        turn += 1; let t = turn, h = on, p = hostPaths(for: h)
+        busy = "Installing on \(hostDisplayName(h))…"; error = ""
+        let cmd = "GREENLIGHT_HOME=\(shellPath(p.home)) GREENLIGHT_SKILL=\(shellPath(p.code)) \(pythonPath(on: h))python3 -I -c \(shellQuote(Self.boot))"
+        executor.run(cmd, on: h, stdin: data.base64EncodedString(), mux: false) { [weak self] r in
+            guard let self, t == self.turn else { return }
+            self.busy = ""
+            let last = r.stdout.split(separator: "\n").last.map(String.init) ?? ""
+            let j = (try? JSONSerialization.jsonObject(with: Data(last.utf8))) as? [String: Any] ?? [:]
+            if j["ok"] as? Bool == true { self.stage = .done; return }
+            self.fail("Couldn’t install on \(hostDisplayName(h))", [j["reason"], j["detail"]].compactMap { $0 as? String }.joined(separator: ": ") + (j.isEmpty ? r.stderrTail : ""))
+        }
+    }
+}
+
+struct SetupView: View {
+    @ObservedObject var settings: AppSettings
+    @ObservedObject var ui = SetupState.shared
+
+    var body: some View {
+        let _ = settings.look
+        VStack(spacing: 0) {
+            Rectangle().fill(line).frame(height: 1)
+            switch ui.stage {
+            case .move: message("download", "Move Greenlight to Applications", "It’s running from a place macOS can take away. Quit Greenlight, drag it into your Applications folder, then open it from there.")
+            case .done: message("done", "Greenlight is installed", "It’s on \(hostDisplayName(ui.on)). Reopen Greenlight to start.")
+            case .check:
+                if unanswered {
+                    message("crashed", ui.error, isLocalHost(ui.on) ? ui.detail.isEmpty ? "The check didn’t finish. Check again in a moment." : "The check didn’t finish. Details has what came back." : "Make sure “ssh \(ui.on)” works in Terminal, then check again.")
+                } else { ScrollView { list.padding(DS.Space.s16) } }
+            }
+            Rectangle().fill(line).frame(height: 1)
+            footer
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity).background(bg).tint(accent)
+        .background(Button("") { ui.close() }.keyboardShortcut(.cancelAction).opacity(0).accessibilityHidden(true))
+    }
+
+    private var here: String { hostDisplayName(ui.on) }
+    private var unanswered: Bool { ui.facts == nil && !ui.error.isEmpty }
+    private var list: some View {
+        VStack(alignment: .leading, spacing: DS.Space.s16) {
+            VStack(alignment: .leading, spacing: DS.Space.s4) {
+                Text(isLocalHost(ui.on) ? "Set up this Mac" : "Set up \(ui.on)").font(ds(DS.TypeRole.titleSm)).foregroundColor(fg).accessibilityAddTraits(.isHeader)
+                Text("Greenlight uses these tools on \(here).").font(ds(DS.TypeRole.body)).foregroundColor(dim).fixedSize(horizontal: false, vertical: true)
+            }
+            if let f = ui.facts {
+                if f.installed {
+                    banner("Greenlight’s scripts are already on \(here), at \(hostPaths(for: ui.on).code)\(f.checkout ? ", as a git checkout" : ""). Setup leaves them alone.")
+                } else if f.code == "other" {
+                    banner("Something that isn’t Greenlight is at \(hostPaths(for: ui.on).code) on \(here). Setup leaves it alone: move it, then check again.", needs: true)
+                }
+                VStack(spacing: DS.Space.s4) { ForEach(f.rows, id: \.id) { row($0) } }
+                if !f.command.isEmpty { commandBox(f.command) } else if f.rows.contains(where: { !$0.ok }) {
+                    banner("Greenlight doesn’t know the package manager on \(here). Install what’s missing and sign in to gh or glab, then check again.")
+                }
+            } else {
+                let rest = Color(DS.Palette.elementRest, dark: isDark)  // out here: a ForEach that captures nothing keeps the old theme's
+                VStack(spacing: DS.Space.s4) {
+                    ForEach(0..<6, id: \.self) { _ in RoundedRectangle(cornerRadius: DS.Radius.sm).fill(rest).frame(height: DS.Space.s48) }
+                }.accessibilityHidden(true)
+            }
+        }.frame(maxWidth: .infinity, alignment: .leading)
+    }
+    private func row(_ r: SetupFacts.Row) -> some View {
+        HStack(spacing: DS.Space.s8) {
+            Image(ds: r.ok ? "done" : "needs", size: iconSize(DS.TypeRole.body.size))
+                .foregroundColor(Color(r.ok ? DS.Palette.statusDoneFg : DS.Palette.statusNeedsFg, dark: isDark)).accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 0) {
+                Text(r.title).font(ds(DS.TypeRole.body)).foregroundColor(fg)
+                Text(r.detail).font(ds(DS.TypeRole.caption)).foregroundColor(dim).lineLimit(1).truncationMode(.middle)
+            }
+            Spacer(minLength: DS.Space.s8)
+            if !r.ok { Text(r.lack).font(ds(DS.TypeRole.caption)).foregroundColor(Color(DS.Palette.statusNeedsFg, dark: isDark)).accessibilityHidden(true) }
+        }.padding(.horizontal, DS.Space.s12).frame(minHeight: DS.Space.s48)
+            .background(RoundedRectangle(cornerRadius: DS.Radius.sm).fill(Color(DS.Palette.elementHover, dark: isDark)))
+            .accessibilityElement(children: .combine).accessibilityValue(r.ok ? "Ready" : r.lack)
+            .background(UITestTag(id: "setup:row:\(r.id):\(r.ok ? "ok" : "missing")"))
+    }
+    private func commandBox(_ c: String) -> some View {
+        VStack(alignment: .leading, spacing: DS.Space.s8) {
+            HStack {
+                Text(isLocalHost(ui.on) ? "Run this in Terminal, then come back" : "Run this on \(ui.on), then come back").font(ds(DS.TypeRole.label)).foregroundColor(fg)
+                Spacer()
+                Button { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(c, forType: .string) } label: {
+                    Label { Text("Copy") } icon: { Image(ds: "copy", size: iconSize(DS.TypeRole.label.size)) }
+                }.controlSize(.small).background(UITestTag(id: "setup:copy"))
+            }
+            Text(c).font(ds(DS.TypeRole.code, mono: true)).foregroundColor(fg).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                .padding(DS.Space.s12).frame(maxWidth: .infinity, alignment: .leading)
+                .background(RoundedRectangle(cornerRadius: DS.Radius.sm).fill(Color(DS.Palette.bgSunken, dark: isDark)))
+                .overlay(RoundedRectangle(cornerRadius: DS.Radius.sm).strokeBorder(edge))
+        }
+    }
+    private func banner(_ t: String, needs: Bool = false) -> some View {
+        HStack(alignment: .top, spacing: DS.Space.s8) {
+            Image(ds: needs ? "needs" : "info", size: iconSize(DS.TypeRole.body.size)).foregroundColor(needs ? Color(DS.Palette.statusNeedsFg, dark: isDark) : sub).accessibilityHidden(true)
+            Text(t).font(ds(DS.TypeRole.body)).foregroundColor(fg).fixedSize(horizontal: false, vertical: true)
+        }.padding(DS.Space.s12).frame(maxWidth: .infinity, alignment: .leading).background(RoundedRectangle(cornerRadius: DS.Radius.md).fill(needs ? Color(DS.Palette.statusNeedsBg, dark: isDark) : surface))
+    }
+    private func message(_ icon: String, _ title: String, _ text: String) -> some View {
+        VStack(spacing: DS.Space.s8) {
+            Image(ds: icon, size: DS.Space.s16 + DS.Space.s4).foregroundColor(faint).accessibilityHidden(true)
+            Text(title).font(ds(DS.TypeRole.titleSm)).foregroundColor(fg)
+            Text(text).font(ds(DS.TypeRole.body)).foregroundColor(dim).frame(maxWidth: 400).fixedSize(horizontal: false, vertical: true)
+        }.multilineTextAlignment(.center).padding(DS.Space.s16).frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var hint: String {
+        guard let f = ui.facts, f.code.isEmpty else { return "" }
+        if f.at["python3"] == nil { return "Installing needs Python 3.12 or later" }
+        return ui.canInstall && f.rows.contains { !$0.ok } ? "You can install now and add the rest later" : ""
+    }
+    private var footer: some View {
+        HStack(spacing: DS.Space.s8) {
+            if !ui.busy.isEmpty {
+                ProgressView().controlSize(.small)
+                Text(ui.busy).font(ds(DS.TypeRole.caption)).foregroundColor(dim)
+            } else if !ui.error.isEmpty {
+                if !unanswered { Label { Text(ui.error).fixedSize(horizontal: false, vertical: true) } icon: { Image(ds: "crashed", size: iconSize(DS.TypeRole.caption.size)) }
+                    .font(ds(DS.TypeRole.caption)).foregroundColor(Color(DS.Palette.statusCrashedFg, dark: isDark)) }
+                if !ui.detail.isEmpty {
+                    Button("Details") { ui.detailOpen = true }.buttonStyle(.borderless).foregroundColor(dim).background(UITestTag(id: "setup:details"))
+                        .popover(isPresented: $ui.detailOpen, arrowEdge: .top) {
+                            ScrollView { Text(ui.detail).font(ds(DS.TypeRole.code, mono: true)).foregroundColor(fg).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).padding(DS.Space.s12) }
+                                .frame(width: 360, height: 120)
+                        }
+                }
+            } else if ui.stage == .check, !hint.isEmpty {
+                Text(hint).font(ds(DS.TypeRole.caption)).foregroundColor(dim)
+            }
+            Spacer(minLength: DS.Space.s8)
+            switch ui.stage {
+            case .move:
+                Button("Continue here") { ui.stage = .check; ui.check() }.background(UITestTag(id: "setup:stay"))
+                primary("Quit Greenlight", "setup:quit") { NSApp.terminate(nil) }
+            case .done:
+                primary("Reopen Greenlight", "setup:reopen") { ui.reopen() }
+            case .check:
+                let set = ui.facts?.installed == true
+                Button("Check again") { ui.check(on: ui.on) }.disabled(!ui.busy.isEmpty).background(UITestTag(id: "setup:check"))
+                if set { primary("Done", "setup:close") { ui.close() } } else {
+                    primary("Install Greenlight", "setup:install") { ui.install() }.disabled(!ui.canInstall)
+                }
+            }
+        }.padding(.horizontal, DS.Space.s16).padding(.vertical, DS.Space.s12)
+    }
+    private func primary(_ t: String, _ tag: String, _ act: @escaping () -> Void) -> some View {
+        Button(t, action: act).buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction).background(UITestTag(id: tag))
+    }
+}

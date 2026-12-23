@@ -827,6 +827,11 @@ The board is Greenlight's signature view: one hex per workspace, sized by urgenc
 - **Bug report** (the footer's Report a bug, Help › Report a Bug…): this form in a window of its own (640 × 560), so you can use and capture the app behind it.
   - Three steps in one window: write it, read all of it, then one result (§10.21's empty state). Preview comes before File, always.
   - With files added, a neutral banner says what a picture can give away, and Preview waits for its tick. Files get neutral names, shown in the preview.
+- **Setup** (a downloaded Greenlight's first launch, Help › Set Up Greenlight…): a window of its own (640 × 640), since the dashboard has nothing to show yet.
+  - One row per tool: its name in `body`, where it was found (or what it's for) in `caption`, and the done or needs glyph. A missing one also says "Missing" ("Not signed in" for a `gh` or `glab` without an account), so colour is never the only sign.
+  - The first check shows skeleton rows. A host that doesn't answer gets §10.21's error in the rows' place. Something in the install's way is a needs banner. A disabled Install says why beside it.
+  - One block of commands in a `bg.sunken` well installs everything missing, with Copy. Coming back to the window checks again.
+  - One primary: Install, or Done when the host already has Greenlight. An install ends in one result (§10.21's empty state) that reopens the app.
 - **Ask, New workspace, Projects, Colours, Diff, Delete** are all this recipe.
   - The Colours dialog edits theme inputs (§2.5): neutral hue slider, accent picker, contrast. A live mini-preview shows the dashboard and sidebar in light and dark side by side.
   - Delete lists what will be lost, then a two-step danger confirm.

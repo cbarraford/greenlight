@@ -25,6 +25,25 @@ Today the Mac app and the backend (`scripts/`, `SKILL.md`, `lifecycles/`, `promp
 - **The two halves check each other's version.** `diag.py version` returns `{version, schema, protocol}`. An app that finds a
   backend with a different `protocol` installs its own copy (after asking) before it sends any chat or dashboard command.
 
+## The first install
+
+Built in `app/Sources/Setup.swift`. Only an app that carries a backend does any of this; a build from a checkout doesn't.
+
+- **At launch** the app asks to be moved if macOS runs it from a temporary copy, a read-only volume or Downloads. Otherwise it runs one
+  probe in plain `sh` on the host greenlight runs on (this Mac, or over ssh). The setup window opens when that host has no Greenlight or
+  no Python 3.12. A host that doesn't answer is left to the dashboard's own offline state. Help › Set Up Greenlight… opens it any time.
+- **The probe isn't `diag.py doctor`**, which needs the Python it would be checking for. It never runs Apple's stand-ins at
+  `/usr/bin/python3` and `/usr/bin/git`, which put up a dialog on a Mac without the Command Line Tools.
+- **What it asks for**: Python 3.12+, tmux, git, Worktrunk, `gh` or `glab` signed in, and one agent CLI. Only Python is needed to install.
+  It prints one block of commands for what's missing: Homebrew on a Mac, apt on Debian and Ubuntu, nothing for other systems.
+  `.github/workflows/clean-install.yml` runs the Mac's from nothing every week. The Linux ones were run by hand in clean Ubuntu 24.04
+  and 22.04 containers.
+- **Installing** sends `Resources/backend.tar.gz` to that host, runs its own `update.py install` and `swap`, then a first scan. A checkout,
+  a copy, a link or anything else at the skill path is left alone, and the window says so.
+- **Which Python**: when the host's plain `python3` is too old, the app remembers the folder of the one it found and puts it first in
+  `PATH` for every later command there (`pythonPath`).
+- **Before setup**, commands for this Mac's scripts fail at once with a reason (`waitsForSetup`).
+
 ## Building and signing (CI)
 
 Built in step 5; `docs/RELEASING.md` has the setup and how to cut a release.
