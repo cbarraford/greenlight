@@ -2373,15 +2373,15 @@ test("full send tips: who and how it ended, case by case, from the log alone (is
         by("You chose: wait", {kind: "decided"}), by("Deadline default: wait", {kind: "decided"}), by("Chief answered", {kind: "decided"}), by("Dispatched"), by("Dispatched", {ts: now - 5000})],
       end: [end([st(900, "(new)", "3.1 ci_green/ci"), st(600, "3.1 ci_green/ci", "3.4 verified/agent")]), end([st(900, "(new)", "3.1 ci_green/ci"), st(700, "3.1 ci_green/ci", "3.1 ci_green/agent"), st(600, "3.1 ci_green/agent", "3.3 no_conflicts/agent")]),
         end([st(900, "(new)", "3.4 verified/agent"), st(600, "3.4 verified/agent", "3.1 ci_green/ci")])],
-      run: [run({}, done()), run({}, {...done(), kind: "verify", verdict: "fail", score: 2}, done({ts: now - 99})), run({}, {...done(), kind: "verify", verdict: "pass", score: 4.6}, done({ts: now - 99})), run({}, {...done(), kind: "dispatch", summary: "Dispatched"}), run({ok: false, detail: "waits for you to trust the folder"}, done({kind: "stage", summary: "3.4 verified/agent → 3.1 ci_green/ci"}))],
-      text: tip({ok: false, detail: "waits for you to trust the folder"}).text,
+      run: [run({}, done()), run({}, done({ok: false})), run({}, {...done(), kind: "verify", verdict: "fail", score: 2}, done({ts: now - 99})), run({}, {...done(), kind: "verify", verdict: "pass", score: 4.6}, done({ts: now - 99})), run({}, {...done(), kind: "dispatch", summary: "Dispatched"}), run({ok: false, detail: "waits for you to trust the folder"}, done({kind: "stage", summary: "3.4 verified/agent → 3.1 ci_green/ci"}))],
+      text: [tip({ok: false, detail: "waits for you to trust the folder"}).text, tip({detail: "Prove it"}, {...done(), kind: "verify", verdict: "fail", detail: "drawer empty"}, done({ts: now - 99, ok: false, detail: "exited 1"})).text],
       day: [fsStamp(now, now), fsStamp(now - 3 * 86400, now)],
     };
   });
   assert.deepEqual(got.by, ["Auto-run, automatically", "You, by hand", "You, from Diff notes", "An answered question", "You", "The deadline, automatically", "Chief, automatically", "Full send, automatically", "Greenlight, automatically"]);
   assert.deepEqual(got.end, ["Passed", "CI failed", "Went back"]);
-  assert.deepEqual(got.run, ["Finished", "Failed", "Passed", "Replaced", "Held at start"]);
-  assert.equal(got.text, "waits for you to trust the folder", "a launch that was held doesn't say why");
+  assert.deepEqual(got.run, ["Finished", "Failed", "Failed", "Passed", "Replaced", "Held at start"]);
+  assert.deepEqual(got.text, ["waits for you to trust the folder", "exited 1"], "a held launch or a failed run doesn't say why");
   assert.match(got.day[0], /^\d+:\d\d:\d\d/); assert.match(got.day[1], /^\w+ \d+(,| at) \d+:\d\d:\d\d/, "an older time has no day");
 });
 test("full send tips: a verdict goes to its own run and commit, the newest wins, and a closed MR or a failing CI never reads as passed (issue 767)", async page => {
@@ -2402,11 +2402,17 @@ test("full send tips: a verdict goes to its own run and commit, the newest wins,
       retry: runs([go(500), says(410, "fail"), done(400), go(390), says(360, "pass"), done(350)]),
       other: runs([go(500, "a1"), done(400, "a1"), says(380, "fail", "b2")]),
       own: runs([go(500), says(420, "fail"), done(400)], {verify: {verdict: "pass", ts: now - 410, sha: "a1ffffff", grade: {average: 4.2}, summary: "all good"}}),
+      again: runs([go(500), says(420, "fail"), done(400)], {verify: {verdict: "fail", ts: now - 410, sha: "a1", grade: {average: 3}, summary: "still broken"}}),
+      accepted: [runs([go(500), says(420, "fail"), done(400)], {verify: {verdict: "pass", accepted: {was: "fail"}, ts: now - 420, sha: "a1", summary: "failed why"}}), runs([go(500), done(400)], {verify: {verdict: "pass", accepted: {was: "fail"}, ts: now - 420, sha: "a1", summary: "broken"}})],
+      nosha: runs([go(500, ""), done(400, ""), says(380, "fail", "")]),
+      second: runs([go(500), says(400, "fail"), done(400), go(400), done(300)]),
+      paused: (c => fsTipRun({...c.spans[0], run: c.sp.runs[0]}, c).status[2])(ctx([go(500), done(400)], {}, [{state: "working", at: now - 500, t0: now - 620, t1: now - 520, to: "ci"}])),
+      capped: ["ci", "agent"].map(own => fsSpans([{...st(300, "3.1 ci_green/" + own, "3.1 ci_green/agent"), secs: 100}, st(200, "3.1 ci_green/agent", "3.1 ci_green/ci"), st(100, "3.1 ci_green/ci", "3.1 ci_green/agent")], now).stages[0].agentAt.map(t => now - t)),
       older: runs([go(500), says(420, "fail"), done(400)], {verify: {verdict: "pass", ts: now - 450, sha: "a1", summary: "stale"}}),
       ends: [ends(ciEnd, {state: "closed"}), ends(ciEnd, {state: "merged"}), ends([ciEnd[0], st(300, "3.1 ci_green/ci", "done/done")], {state: "merged"})],
       moved: runs([go(500, "a1"), says(420, "pass", "b2"), done(400, "a1")]),
       waited: [late, again].map(c => fsTipRun(c.sp.runs[0], c).rows.find(r => r[0] === "Waited")[1]),
-      flow: (t => [t.title, t.status[2], t.took, Object.fromEntries(t.rows.filter(r => r[1]))])(fsTipFlow(seen, {...skewed, ...ctx([ciEnd[0], st(600, "3.1 ci_green/ci", "3.1 ci_green/agent"), st(590, "3.1 ci_green/agent", "3.3 no_conflicts/agent")], {}, [seen])})),
+      flow: (t => [t.title, t.status[2], t.took, Object.fromEntries(t.rows.filter(r => r[1]))])(fsTipFlow(seen, ctx([ciEnd[0], st(600, "3.1 ci_green/ci", "3.1 ci_green/agent"), st(590, "3.1 ci_green/agent", "3.3 no_conflicts/agent")], {}, [seen]))),
       held: (c => fsTipFlow(c.spans[0], c))(ctx([{ts: now - 890, kind: "full_send", state: "sibling", summary: "Waiting on sibling · conflict with #566", sha: "a1", target: "main", ok: true}], {}, [{...seen, state: "sibling", from: "working"}])),
       ask: (t => [t.title, t.when.slice(0, 5), t.text, t.rows[0][1]])(fsTipAsk({...skewed, p: {...p, asked: true, why: "Merge it now?", step: "ci_green"}})),
       ci: fsTipStage(skewed.sp.stages[0], skewed).rows.find(r => r[0] === "CI")[1],
@@ -2418,6 +2424,12 @@ test("full send tips: a verdict goes to its own run and commit, the newest wins,
   assert.deepEqual(got.other, [["Finished", ""]], "another commit's verdict");
   assert.deepEqual(got.own, [["Passed", "all good"]], "a newer verdict that never reached the log");
   assert.deepEqual(got.older, [["Failed", "failed why"]]);
+  assert.deepEqual(got.again, [["Failed", "still broken"]], "a newer fail hidden by an older one");
+  assert.deepEqual(got.accepted, [[["Failed", "failed why"]], [["Failed", "broken"]]], "a fail you accepted later reads as the verifier's pass");
+  assert.deepEqual(got.nosha, [["Finished", ""]], "a verdict on no commit, after the run");
+  assert.deepEqual(got.second, [["Failed", "failed why"], ["Finished", ""]], "a verdict in the second the retry began");
+  assert.equal(got.paused, "Finished", "the host's clock ahead of this Mac's");
+  assert.deepEqual(got.capped, [[300, 100], [400, 100]], "a log cut off inside a step");
   assert.deepEqual(got.ends, ["MR closed", "CI failed", "Passed"]);
   assert.deepEqual(got.moved, [["Passed", "passed why"]], "the head moved while the verifier ran: its verdict is still its own");
   assert.deepEqual(got.waited, ["2m for an agent", "1m for an agent"], "CI's own time counted as waiting for an agent");
