@@ -136,26 +136,29 @@ VAR_RE = re.compile(r"\$(?:\{(\w+)(?:[^{}]|\{[^{}]*\})*\}|(\w+))")
 
 
 def _expand_tilde(path, home):
-    if not home:
-        return os.path.expanduser(path)
     if path == "~":
-        return home
+        return home or os.path.expanduser("~")
     if path.startswith("~/"):
-        return home.rstrip("/") + path[1:]
+        return (home or os.path.expanduser("~")).rstrip("/") + path[1:]
+    if path.startswith("~"):
+        return os.path.expanduser(path)
     return path
 
 
 def _home_paths(path):
-    norm = os.path.normpath(path)
-    parent_real = os.path.join(os.path.realpath(os.path.dirname(norm)), os.path.basename(norm))
-    return {os.path.realpath(norm), norm, parent_real}
+    real = os.path.realpath(path)
+    stripped = path.rstrip("/") or "/"
+    base = os.path.basename(stripped)
+    if base in ("", ".", ".."):
+        return {real}
+    return {real, os.path.join(os.path.realpath(os.path.dirname(stripped)), base)}
 
 
 def _split_rm_args(text):
     s = text.strip()
     for _ in range(4):
         try:
-            return shlex.split(s, comments=True)
+            return shlex.split(s)
         except ValueError:
             if s and s[-1] in "'\"`)":
                 s = s[:-1]

@@ -3880,6 +3880,11 @@ def test_agy_reply_shows_beside_a_denial():
     done_blank = blank.agy({"event": "result", "result": {"status": "SUCCESS", "response": "  \n", "denied_actions": [{"action": "command"}]}})[-1]
     assert not done_blank["ok"] and "denied permission" in done_blank["text"] and blank.denials
 
+    streamed = Norm()
+    streamed.agy({"event": "step_update", "step_update": {"step_type": "agent_response", "text_delta": "streamed answer"}})
+    done_streamed = streamed.agy({"event": "result", "result": {"status": "SUCCESS", "response": "  \n", "denied_actions": [{"action": "command"}]}})[-1]
+    assert done_streamed["ok"] and done_streamed["text"] == "streamed answer" and streamed.denials
+
 
 def test_agy_command_with_distinct_cwd_is_blocked(tmp_path, monkeypatch):
     _isolate_approvals(tmp_path, monkeypatch)

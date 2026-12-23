@@ -1,6 +1,8 @@
 """Unit tests for scripts/agent_hook.py: shell segmentation, git bypass detection, and Claude/Antigravity hooks."""
 import io
 import json
+import os
+import pwd
 import subprocess
 from unittest import mock
 
@@ -83,6 +85,7 @@ python3 -m pytest -q tests/test_x.py 2>&1 | tail -4; git status --short; rm -rf 
         'rm -rf "${GREENLIGHT_HOME:?must be set}"', 'rm -rf "${GREENLIGHT_HOME:-$(mktemp -d)}"',
         'rm -rf "${GREENLIGHT_HOME:-${TMPDIR}}"', 'rm -rf "${GREENLIGHT_HOME}"/*',
         'rm -rf "${GREENLIGHT_HOME}"/**', "rm -rf ~/.greenlight/*/",
+        'rm -rf /tmp/foo#bar "$GREENLIGHT_HOME"',
         "rm -fr ~/.greenlight/", "rm -r -f $HOME/.greenlight", "/bin/rm --recursive ~/.greenlight*", "sudo rm -Rf ~", "rm -rf /*",
         f"rm -rf \\\n  {home}/.greenlight", f"rm -rf {home}/.green\\\nlight",
         """bash -c 'rm -rf "$GREENLIGHT_HOME"'""", """bash -c 'rm -rf "${GREENLIGHT_HOME:?must be set}"'""",
@@ -125,6 +128,22 @@ python3 -m pytest -q tests/test_x.py 2>&1 | tail -4; git status --short; rm -rf 
     assert agent_hook.detect_home_delete("rm -rf ~", sym_env)
     assert agent_hook.detect_home_delete(f'rm -rf "{live_dir}"', sym_env)
     assert agent_hook.detect_home_delete("rm -rf ~/.greenlight-old", sym_env) is None
+
+    # Symlink + .. in GREENLIGHT_HOME resolves POSIX-style (not lexically via normpath)
+    srv_sub = tmp_path / "srv" / "app" / "subdir"
+    srv_live = tmp_path / "srv" / "app" / "live"
+    srv_sub.mkdir(parents=True)
+    srv_live.mkdir(parents=True)
+    (tmp_path / "link").symlink_to(srv_sub)
+    dotdot_env = {"HOME": str(home), "GREENLIGHT_HOME": f"{tmp_path / 'link'}/../live"}
+    assert agent_hook.detect_home_delete('rm -rf "$GREENLIGHT_HOME"', dotdot_env)
+    assert agent_hook.detect_home_delete(f'rm -rf "{srv_live}"', dotdot_env)
+    assert agent_hook.detect_home_delete(f'rm -rf "{tmp_path / "live"}"', dotdot_env) is None
+
+    # ~username expansion still works when environ["HOME"] is set
+    pw = pwd.getpwuid(os.getuid())
+    user_env = {"HOME": pw.pw_dir, "GREENLIGHT_HOME": os.path.join(pw.pw_dir, ".greenlight")}
+    assert agent_hook.detect_home_delete(f"rm -rf ~{pw.pw_name}/.greenlight", user_env)
 
     monkeypatch.setenv("GREENLIGHT_HOME", env["GREENLIGHT_HOME"])
     code, message = agent_hook.handle_claude_pre_bash({"tool_input": {"command": wiped_a_live_install}})
