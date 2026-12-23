@@ -202,3 +202,60 @@ def test_evidence_refresh_handles_size_limits_overwrites_and_platforms(gl_home, 
     assert dt.Thumbnails(root).read(ws)[1] != key
     png.write_bytes(b"a" * (512 * 1024 + 1))
     assert dt.Thumbnails(root).read(ws) == ([], "")
+
+
+def test_board_snapshot_omits_thumbs_while_detail_and_page_facts_keep_them(gl_home, monkeypatch):
+    import json
+    from unittest.mock import patch
+
+    import dashboard_thumbs as dt
+
+    root = gl_home / "verify"
+    root.mkdir()
+    shot = root / "shot.png"
+    shot.write_bytes(b"\x89PNG\r\n\x1a\nverified")
+    ws = gl_home / "ws-0"
+    ws.mkdir()
+    row = {
+        "id": "ws-0", "name": "ws-0", "path": str(ws), "project": "acme/app", "forge": "github", "goal": "Verify UI",
+        "mr": {
+            "iid": 1, "ref": "#1", "forge": "github", "state": "opened", "role": "author", "sha": "abc123",
+            "verify": {
+                "verdict": "pass", "screenshots": [str(shot)],
+                "thumbs": [{"label": "stale", "data_uri": "data:image/png;base64,AAAA"}], "thumbs_hash": "stale",
+            },
+        },
+        "next": {"step": "ready", "owner": "greenlight", "action": "mark ready for review"},
+        "agent": {"state": "none", "type": None, "last": ""},
+    }
+    (gl_home / "last.json").write_text(json.dumps({"ts": 1, "rows": [row]}))
+    live = {"ws-0": ({"displayName": "ws-0", "worktreeId": "ws-0", "path": str(ws), "comment": "Verify UI",
+                      "branch": "refs/heads/ws-0", "repo": "app", "agents": []}, {})}
+    monkeypatch.setattr(dash, "live_agents", lambda **kw: live)
+    monkeypatch.setattr(dash, "host_metrics_now", lambda: None)
+    monkeypatch.setattr(dash, "usage_now", lambda since=0: [])
+    monkeypatch.setattr(dash, "add_sessions", lambda *args, **kwargs: None)
+    dt.clear_cache()
+
+    with patch.object(dt, "_encode", wraps=dt._encode) as encode:
+        board = dash.snapshot(live=live)
+        verify = board["pucks"][0]["mr"]["verify"]
+        assert verify["verdict"] == "pass"
+        assert verify["screenshots"] == [str(shot)]
+        assert "thumbs" not in verify and "thumbs_hash" not in verify
+        assert encode.call_count == 0
+
+        detail = dash.snapshot(full=True, live=live, only_name="ws-0")
+        d_verify = detail["pucks"][0]["mr"]["verify"]
+        assert d_verify["thumbs"][0]["label"] == "shot"
+        assert d_verify["thumbs"][0]["data_uri"].startswith("data:image/png;base64,")
+        assert d_verify["thumbs_hash"] and d_verify["thumbs_hash"] != "stale"
+        assert encode.call_count == 1
+
+    monkeypatch.setattr(dash, "history", lambda name: [])
+    monkeypatch.setattr(dash, "git_facts", lambda path: {"commits": []})
+    monkeypatch.setattr(dash, "mr_facts", lambda *args: {"pipeline": "success"})
+    monkeypatch.setattr(dash.greenlight, "verify_status", lambda *args: {"verdict": "pass", "screenshots": [str(shot)]})
+    page_facts = dash.facts("ws-0")
+    assert page_facts["verify"]["thumbs"][0]["label"] == "shot"
+    assert page_facts["verify"]["thumbs"][0]["data_uri"].startswith("data:image/png;base64,")

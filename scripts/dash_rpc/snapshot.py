@@ -714,6 +714,7 @@ def snapshot(
     live: dict[str, Any] | None = None,
     *,
     only_name: str | None = None,
+    include_thumbs: bool | None = None,
     frame: DisplayFrame | None = None,
     source: DashDataSource | None = None,
 ) -> dict[str, Any]:
@@ -749,6 +750,7 @@ def snapshot(
     hosts = WorkspaceHosts(live)
     pucks = []
     failed = None
+    with_thumbs = bool(full or only_name is not None) if include_thumbs is None else include_thumbs
     for r in rows:
         w, ag = live[r["id"]]
         _normalize_row(r)
@@ -756,7 +758,7 @@ def snapshot(
         card = frame.card(r, r["name"])
         if only_name is not None and len(rows) == 1:
             failed = card.get("failed_approaches")
-        pucks.append(_dashboard_puck(r, w, frame, hosts, members, card, source=source))
+        pucks.append(_dashboard_puck(r, w, frame, hosts, members, card, include_thumbs=with_thumbs, source=source))
     add_resume_fn = resolve("add_resume", _default_add_resume, source=source)
     resume_agent_fn = resolve("resume_agent", _default_resume_agent, source=source)
     add_resume_fn(pucks, [(r["path"], resume_agent_fn(live[r["id"]][1], live[r["id"]][0])) for r in fleet], frame=frame)
@@ -767,7 +769,7 @@ def snapshot(
     return _board_snapshot(snap, live, pucks, hosts.machines, source=source)
 
 
-def _puck_mr(r: dict[str, Any], frame: DisplayFrame) -> Any:
+def _puck_mr(r: dict[str, Any], frame: DisplayFrame, *, include_thumbs: bool = True) -> Any:
     mr = r.get("mr") or {}
     mr_out = mr and {
         k: mr.get(k)
@@ -781,9 +783,10 @@ def _puck_mr(r: dict[str, Any], frame: DisplayFrame) -> Any:
     if isinstance(mr_out, dict) and isinstance(mr_out.get("verify"), dict):
         verify = {k: v for k, v in mr_out["verify"].items() if k not in ("thumbs", "thumbs_hash")}
         mr_out["verify"] = verify
-        thumbs, thumbs_hash = frame.thumbnails.read(r.get("path") or "", verify)
-        if thumbs:
-            verify.update(thumbs=thumbs, thumbs_hash=thumbs_hash)
+        if include_thumbs:
+            thumbs, thumbs_hash = frame.thumbnails.read(r.get("path") or "", verify)
+            if thumbs:
+                verify.update(thumbs=thumbs, thumbs_hash=thumbs_hash)
     return mr_out
 
 
@@ -874,6 +877,7 @@ def _dashboard_puck(
     members: Any,
     card: dict[str, Any],
     *,
+    include_thumbs: bool = False,
     source: DashDataSource | None = None,
 ) -> dict[str, Any]:
     import conflict_radar  # noqa: PLC0415
@@ -916,7 +920,7 @@ def _dashboard_puck(
         "action": r["next"].get("action", ""),
         "changed": r.get("changed"),
         "agent": r["agent"],
-        "mr": _puck_mr(r, frame),
+        "mr": _puck_mr(r, frame, include_thumbs=include_thumbs),
         "branch": (w.get("branch") or (r.get("rebase") or {}).get("branch") or "").removeprefix("refs/heads/"),
         "host": placement.host_of(w, hosts.machines),
         "away": hosts.misplaced(r, w),
