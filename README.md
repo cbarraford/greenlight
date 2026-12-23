@@ -415,7 +415,7 @@ one line and stay in Center, along with every step, check and agent.
 ## Full send
 
 Start dragging a workspace to reveal the **Full send** box at the bottom right, beside the orb. Drop it there to hand it to
-Chief. The box stays visible while Chief is driving work. You can always open **Full send** from the toolbar.
+Chief. The box stays while Chief is driving work, with how many need you: click it to open **Full send**.
 The workspace moves from the Overview and List into **Full send**. Chief drives it to merge. Its coding agents and Chief's calls about it run on one strong model
 (the fresh verifier keeps its own, different agent). The merge that would be yours ("merge it?", or your solo review) is
 Chief's once it passes the semantic audit, as `automerge` would take it: only with a step of your own before merge, a lifecycle

@@ -575,11 +575,9 @@ body.dockhot #dock .dhint{color:var(--accent-fg)} body.parkhot #park .dhint{colo
 body.dragging .dedge,body.dragging .pedge{opacity:.5} body.dockhot .dedge,body.parkhot .pedge{opacity:1}
 body.haspark main{margin-left:var(--park-w)}
 body.parkhot #park .dslot .sock polygon{stroke:var(--text2)}
-/* Full send: the bar's segment, the drop box left of the orb, the view's rows and its log panel */
-.seg button[data-view]{display:inline-flex;align-items:center;gap:var(--sp-1)}
-.seg .fsn,.fsgc{min-width:16px;height:16px;padding:0 5px;border-radius:var(--ds-radius-full);font:var(--ds-type-label-sm);line-height:16px;font-variant-numeric:tabular-nums;text-align:center;background:var(--ds-element-active);color:var(--ds-fg-default)}  /* a count badge (§10.5) */
-.seg .fsn.asks,.fsgc.asks{background:var(--ds-status-needs-solid);color:var(--ds-status-needs-on-solid)}  /* one of Chief's asks you: the attention badge (§10.11) */
-@media (max-width:900px){.seg button[data-view=fullsend] .sl{display:none}}  /* narrow: the bolt and its count say it; the button keeps its name */
+/* Full send: the box left of the orb (its way in, and the drop target), the view's rows and its log panel */
+.fsgc{min-width:16px;height:16px;padding:0 5px;border-radius:var(--ds-radius-full);font:var(--ds-type-label-sm);line-height:16px;font-variant-numeric:tabular-nums;text-align:center;background:var(--ds-element-active);color:var(--ds-fg-default)}  /* a count badge (§10.5) */
+.fsgc.asks{background:var(--ds-status-needs-solid);color:var(--ds-status-needs-on-solid)}  /* one of Chief's asks you: the attention badge (§10.11) */
 #fsbox{position:fixed;right:calc(var(--dock-w) + var(--orb-w, 0px) + var(--sp-4));bottom:calc(var(--foot-h) + var(--sp-4));z-index:18;display:flex;align-items:center;gap:var(--sp-2);
   max-width:280px;height:var(--ds-layout-control-height-lg);padding:0 var(--sp-3);border:1px solid var(--ds-border-subtle);border-radius:var(--ds-radius-md);background:var(--ds-bg-surface);color:var(--ds-fg-default);text-align:left}  /* flat at rest (§5: content has no elevation) */
 #fsbox[hidden]{display:none} .fsgap{height:calc(2 * var(--sp-6))}
@@ -679,7 +677,7 @@ main.fsmode{overflow:hidden}
 .fsgt{display:inline-flex;align-items:center;gap:var(--sp-1);max-width:100%;min-width:0;height:var(--ds-layout-control-height-sm);padding:0 var(--sp-2) 0 var(--sp-1);border:0;border-radius:var(--ds-radius-sm);background:none;font:inherit;color:inherit;cursor:default}  /* a section header (§10.8): chevron, label, count */
 .fsgt:hover{background:var(--ds-element-hover)} .fsgt:focus-visible{outline:none;box-shadow:var(--ds-ring)}
 .fsgt .ic{flex-shrink:0} .fsgt b{min-width:0;font-weight:inherit;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.fsgc{flex-shrink:0}  /* the segment's count badge (§10.5): a folded group still says how many */
+.fsgc{flex-shrink:0}  /* the count badge (§10.5): a folded group still says how many */
 .fsrow{display:grid;grid-template-columns:16px minmax(96px,180px) minmax(0,1fr) 112px 32px 128px;gap:var(--sp-4);align-items:center;padding:var(--sp-2);border-radius:var(--ds-radius-sm)}  /* a flat row (§10.8), never a card */
 .fsrow:hover{background:var(--ds-element-rest)} .fsrow.sel{background:var(--ds-element-active)}
 .fsrow:focus-visible{outline:2px solid var(--ds-accent-ring);outline-offset:-2px;box-shadow:none}
@@ -1978,10 +1976,10 @@ function footFit(f, steps = ["tight", "tighter", "tightest"], force = false){
 const WIN_ID = new URLSearchParams(location.search).get("win") || "main";
 const WIN_SCOPED_KEYS = new Set(["view", "listBy", "agentsFolded", "fsLog", "fsLogH", "fsFold", "gl.diff.compare"]);
 function winKey(k){ return WIN_ID !== "main" && WIN_SCOPED_KEYS.has(k) ? `w:${WIN_ID}:${k}` : k }
-const SEGS = ["overview", "list", "fullsend"], VIEWS = ["loft", ...SEGS];  // SEGS: Center's own views, its bar's segments. Loft is the floor above, picked in the floor bar
+const SEGS = ["overview", "list"], VIEWS = ["loft", "fullsend", ...SEGS];  // SEGS: the bar's segments. Full send has none: its box opens it, or a goal's Show in Center. Loft is the floor above, picked in the floor bar
 const ui = {view: VIEWS.includes(localGet("view")) ? localGet("view") : "overview",  // a view no longer offered (the old CI or tasks view) opens on Overview
   fsing: {}, fsTwinOf: {}, fsSel: null, fsFilter: "all", fsWin: null, fsCardWin: null, fsRanges: {}, fsDrag: null, fsLogOpen: localGet("fsLog") !== "0", fsPb: null, fsFleetTop: null, fsFold: fsFoldGet(), fsH: (n => Number.isFinite(n) && n > 0 ? n : 0)(Number(localGet("fsLogH"))), fsConfPending: null, fsConfSeq: 0, fsConfGen: 0, fsConfPop: false, fsConfDrag: null,  // full send: handed to Chief, not yet in a snapshot (as parking); the Full send view's selected row, log filter and confidence dial
-  goal: null, loftAll: false, seg: SEGS.includes(localGet("seg")) ? localGet("seg") : "overview", floorSaid: null,  // Loft: the goal opened (a workspace of it), all of Chief's calls shown; the Center view to come back down to; the floor last told to the app
+  goal: null, loftAll: false, seg: VIEWS.includes(localGet("seg")) ? localGet("seg") : "overview", floorSaid: null,  // Loft: the goal opened (a workspace of it), all of Chief's calls shown; the Center view to come back down to; the floor last told to the app
   goaling: null,  // a goal edit on its way (g)
   listBy: localGet("listBy") || "state", listOnly: null, paths: null, showDone: false, showParked: false, parking: {}, parkSet: {}, acting: {}, agentsFolded: localGet("agentsFolded") === "1", q: "", snap: null, page: null, at: 0, ask: {}, answering: null, fullAsk: {}, picked: new Set(), out: null, stage: null, copiedSid: null, copiedSidTimer: 0};
 const CONN = {tries: 0, last: 0, failed: false, t: 0};  // no snapshot yet: after 15s say so, and offer Retry
@@ -2385,7 +2383,7 @@ function bellSvg(px, fill){ return icon(fill ? "bell-fill" : "bell", px, "") }  
 const inRepos = w => !!(ui.repoSet && w.repo && ui.repoSet.has(w.repo));
 const viewPaths = () => ui.paths && [...new Set([...ui.paths, ...arr(ui.snap?.pucks).filter(inRepos).map(p => p.path),
   ...arr(ui.snap?.trees).filter(w => inRepos({repo: w.project})).map(w => w.path)])];
-const onBoard = () => SEGS.includes(ui.view) && ui.view !== "fullsend";  // the views that show the hexes' workspaces: Overview and List
+const onBoard = () => SEGS.includes(ui.view);  // the views that show the hexes' workspaces: Overview and List
 const inView = p => !ui.paths || (ui.pathSet && ui.pathSet.has(p.path)) || (p.path && pathInDirs(normWsPath(p.path), ui.dirs)) || inRepos(p) || (ui.repoSet && ui.treeRepoByPath && ui.repoSet.has(ui.treeRepoByPath.get(p.path)));
 function shown(){  // the workspaces in the picked project (all of them when none is picked), minus "(parked)" ones unless shown
   const fs = fsKeys(), view = wsKeys(inView);
@@ -3045,7 +3043,6 @@ function topBar(fsAll){
   const att = (n.needs || 0) + (n.raised || 0) + (n.crashed || 0);
   const attn = att && `${att} need${att > 1 ? "" : "s"} attention`;
   const crashedOnly = !!(n.crashed && !n.needs);
-  const fsN = fsAll.length, fsW = fsAll.filter(fsNeeds).length;
   const dqN = dqCount();
   const workingTotal = ui.snap ? [...shown(), ...fsAll].filter(p => p.state === "working").length : 0;  // CI runs too, as the menu bar counts it
   const deskSt = deskStatusModel(workingTotal);
@@ -3056,7 +3053,7 @@ function topBar(fsAll){
     const segBtns = new Map();
     const segEl = h("div", {class:"seg", role:"group", "aria-label":"View"}, SEGS.map(v => {
       const b = h("button", {"data-view": v, onclick: () => { ui.view = v; localSet("view", v); render() }},
-        v === "fullsend" ? [icon("bolt", 14), h("span", {class:"sl"}, "Full send")] : h("span", {class:"sl"}, v === "overview" ? "Overview" : "List"));
+        h("span", {class:"sl"}, v === "overview" ? "Overview" : "List"));
       segBtns.set(v, b); return b;
     }));
     const qInp = h("input", {class:"search", id:"q", type:"search", placeholder:"Search", "aria-label":"Search workspaces",
@@ -3065,7 +3062,7 @@ function topBar(fsAll){
     const tailEl = h("span", {class:"bartail", style:"display:contents"});
     bar.append(titleEl, deskEl, segEl, h("button", {type:"button", class:"btn lftnew", id:"lft-new", onclick: newGoal}, icon("plus", 14), "New goal…"), qWrap, tailEl);
     bar._mode = "board";
-    bar._board = {titleEl, deskEl, segEl, segBtns, qWrap, qInp, tailEl, tailSig: "", attSig: "", fsSig: "", deskSig: ""};
+    bar._board = {titleEl, deskEl, segEl, segBtns, qWrap, qInp, tailEl, tailSig: "", attSig: "", deskSig: ""};
   }
   const B = bar._board;
   const deskSig = deskSt ? `${deskSt.state}|${deskSt.line}|${deskSt.detail}|${deskSt.topKey || ""}|${deskSt.round?.slot || ""}|${deskSt.round?.settled ?? ""}` : "";
@@ -3090,20 +3087,6 @@ function topBar(fsAll){
     const b = B.segBtns.get(v);
     b.setAttribute("aria-pressed", String(ui.view === v));
     b.disabled = !live;
-    if (v === "fullsend") {
-      const al = (fsN ? `Full send, ${fsN} driving` : "Full send") + (fsW ? `, ${fsW} need${fsW === 1 ? "s" : ""} you` : "");
-      if (b.getAttribute("aria-label") !== al) b.setAttribute("aria-label", al);
-      const fsSig = `${fsN}|${fsW}`;
-      if (B.fsSig !== fsSig) {
-        B.fsSig = fsSig;
-        const oldF = b.querySelector(".fsn");
-        if (!fsN) { if (oldF) oldF.remove() }
-        else {
-          const nf = h("span", {class: "fsn" + (fsW ? " asks" : ""), title: fsW ? `${fsW} need${fsW === 1 ? "s" : ""} you` : null}, String(fsW || fsN));
-          if (oldF) oldF.replaceWith(nf); else b.append(nf);
-        }
-      }
-    }
   }
   B.qWrap.className = "qwrap" + (live ? "" : " wait");
   B.qInp.readOnly = !live;
@@ -4313,19 +4296,19 @@ function fsMergedToday(ps){
 function renderFsBox(ps = fsPucks()){
   let b = document.getElementById("fsbox");
   if (!b) { b = h("button", {type: "button", id: "fsbox", onclick: () => { if (!ui.drag) toView("fullsend") }}); document.body.append(b) }
-  // Keep the idle list clear. The toolbar always opens Full send. A drag reveals the drop target.
+  // Keep the idle list clear: shown while Chief drives something (it's the way into Full send) or a drag needs the drop target.
   const dr = ui.drag?.fs ? ui.drag : null;
   const on = !!ui.snap && !ui.page && shows("hex") && onBoard() && (!!dr || ps.length > 0);
   b.hidden = !on;
   if (!on) return;
-  const merged = dr ? 0 : fsMergedToday(ps);
-  const sig = dr ? "d:" + dr.it.name : `r:${ps.length}:${merged}`;
+  const asks = dr ? 0 : ps.filter(fsNeeds).length, merged = dr || asks ? 0 : fsMergedToday(ps), need = `${asks} need${asks === 1 ? "s" : ""} you`;  // an ask takes the merges' room
+  const sig = dr ? "d:" + dr.it.name : `r:${ps.length}:${merged}:${asks}`;
   if (b._sig === sig) return;
   b._sig = sig;
   const who = dr && (dr.it.members ? `${dr.it.members.length} workspaces` : dr.it.name);
   b.title = dr ? "" : "Open Full send. Drag a workspace here, or ⌘-click it, to hand it to Chief";
   b.replaceChildren(icon("bolt", 16, "fsbi"), dr ? h("span", {class: "fsbt"}, h("b", {}, `Drop to hand ${who} to Chief`))
-    : h("span", {class: "fsbt"}, h("b", {}, "Full send"), h("span", {class: "fsbm"}, `${ps.length} driving` + (merged ? ` · ${merged} merged today` : ""))));
+    : h("span", {class: "fsbt"}, h("b", {}, "Full send"), h("span", {class: "fsbm"}, `${ps.length} driving` + (merged ? ` · ${merged} merged today` : "")), asks ? h("span", {class: "fsgc asks", role: "img", title: need, "aria-label": need}, String(asks)) : null));
 }
 const FS_KEPT = 500;  // ws_state.CAPS["activity"]: a full-send workspace's whole kept log
 const FS_FILTER = {all: ["All", () => true], chief: ["Chief's calls", e => e.kind === "decided"],

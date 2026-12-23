@@ -2171,7 +2171,7 @@ def verify_fullsend_panel(ui1: uitest.UITestSession, shot_dir: Path) -> None:
     try:
         rescan(ui1)
         ui1.wait_for("dashboard", f"ui.raw.pucks.some(p => p.name === {name!r} && p.full_send)", timeout=30)  # one feed (#318): the stream's next frame, ~5 s apart, slower under the suite's load
-        assert ui1.native_click("dashboard", "#bar .seg button[data-view=fullsend]")["ok"]
+        assert ui1.native_click("dashboard", "#fsbox")["ok"]
         ui1.wait_for("dashboard", "Boolean(document.getElementById('fs-logtog'))", timeout=5)
         for look in ("light", "dark"):
             ui1.action("setAppearance", mode=look)
