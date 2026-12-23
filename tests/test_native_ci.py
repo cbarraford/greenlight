@@ -41,7 +41,10 @@ def test_native_ci(tmp_path):
         out = Path(env["GITHUB_OUTPUT"])
         out.write_text("")
         subprocess.run(["bash", "-ec", FILTER], env=env, cwd=tmp_path, check=True)
-        assert out.read_text() == f"app={app}\nnative={native}\nperf={name in perf}\n".lower(), name
+        *rest, perf_line = out.read_text().splitlines(keepends=True)
+        assert perf_line == f"perf={name in perf}\n".lower(), name
+        out.write_text("".join(rest))
+        assert out.read_text() == f"app={app}\nnative={native}\n".lower(), name
         env.update(APP=str(app).lower(), NATIVE=str(native).lower(), SWIFT="success" if app else "skipped",
                    PERF=str(name in perf).lower(), NATIVE_UI="success" if native else "skipped")
         for result in ("success", "failure", "cancelled", "skipped", ""):
