@@ -113,6 +113,7 @@ def _config(main, rejected):
             rejected[rel] = str(e) if str(e) in ("symlink", "escapes", "not a file", "too big") else "not json"
             continue
         except OSError:
+            rejected[rel] = "unreadable"
             continue
         if cfg is not None:
             if repo_config.too_deep(cfg):
@@ -139,9 +140,12 @@ def _prompt_names(main, rejected):
         if not d.is_dir() or Path(main).resolve() not in real.parents:
             if d.is_dir():
                 rejected[PROMPTS] = "escapes"
+            elif d.is_symlink():  # to nothing, or to a file
+                rejected[PROMPTS] = "unreadable"
             return []
         names = sorted(n for n in os.listdir(real) if n.endswith(".md"))
-    except OSError:
+    except (OSError, RuntimeError):  # RuntimeError: a symlink to itself, before Python 3.13
+        rejected[PROMPTS] = "unreadable"
         return []
     for n in [n for n in names if not PROMPT_RE.fullmatch(n)]:
         rejected[f"{PROMPTS}/{n}"] = "bad name"
@@ -171,8 +175,8 @@ def snapshot(main):
             rejected[rel] = "not utf-8"
         except ValueError as e:
             rejected[rel] = str(e)
-        except OSError:
-            continue
+        except (OSError, RuntimeError):  # no permission, or a symlink to nothing or (RuntimeError, before Python 3.13) to itself
+            rejected[rel] = "unreadable"
     hooks = _hooks(cfg)
     return {"repo": main, "files": files, "hooks": hooks, "config": gated, "lifecycle": doc, "rejected": rejected,
             "sha": digest(files, hooks, gated)}
@@ -286,6 +290,26 @@ def warn(snap, why):
 
 def _timeout_label(timeout):
     return f"{timeout // 60} minute{'s' * (timeout != 60)}" if timeout >= 60 and timeout % 60 == 0 else f"{timeout}s"
+
+
+def warn_rejected(snap):
+    """Tell the user which committed playbook files can't load (too big, a symlink out, ...): one ping per set of reasons."""
+    bad = snap["rejected"]
+    diag.event("trust", op="rejected", n=len(bad), repo_h=diag.h(snap["repo"]))
+    why = "; ".join(f"{rel}: {reason}" for rel, reason in sorted(bad.items())[:5])
+    digest_of = hashlib.sha256(json.dumps(bad, sort_keys=True).encode()).hexdigest()
+    text = (f"{Path(snap['repo']).name}'s committed Greenlight playbook has {len(bad)} file{'s' * (len(bad) != 1)} that can't load ({why}). "
+            f"This host uses your saved copy or the default instead, so changes to it have no effect. "
+            f"A playbook file may be up to {FILE_CAP // 1024} KB (a config file {CFG_CAP // 1024} KB) and must be a regular file in the checkout.")
+    with contextlib.suppress(Exception), contextlib.redirect_stdout(sys.stderr):  # as warn
+        import greenlight
+        greenlight.ping(
+            text,
+            key=f"@rejected-playbook:{diag.h(snap['repo'])}:{digest_of[:12]}",
+            kind="trust",
+            meta={"valid_while": {"playbook_repo": snap["repo"], "playbook_rejected": bad}},
+            infer_ws=False,  # it's about the repo: a workspace of that name has questions of its own
+        )
 
 
 def run_hook(cmd, cwd, timeout=None):

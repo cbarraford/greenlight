@@ -2,7 +2,7 @@
 """Phase 3 quality & compounding-loop helpers for Greenlight's nightly bug hunter.
 
 Reuses scripts/verify_grade.py, scripts/tryout.py, scripts/audit.py, scripts/harness.py,
-and .greenlight/lifecycle.md directly (Python stdlib only).
+and .greenlight/checklist.md directly (Python stdlib only).
 
 Public API:
   - build_track_b_context(repo_dir, commits, recent_files, max_diff_lines=180)
@@ -18,7 +18,6 @@ import argparse
 import ast
 import contextlib
 import datetime as dt
-import fnmatch
 import html
 import inspect
 import json
@@ -39,6 +38,7 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 import audit  # noqa: E402
+import checklist  # noqa: E402
 import diag  # noqa: E402
 import harness  # noqa: E402
 from greenlight import DEFAULT_AGENTS  # noqa: E402
@@ -389,38 +389,19 @@ def _extract_checklist_section(md_text: str) -> list[str]:
     return bullets
 
 
-def _pattern_matches_file(pattern: str, rel_file: str) -> bool:
-    pat = _norm_rel(pattern)
-    rel = _norm_rel(rel_file)
-    if not pat or not rel:
-        return False
-    if fnmatch.fnmatchcase(rel, pat):
-        return True
-    if "/" not in pat:
-        return fnmatch.fnmatchcase(Path(rel).name, pat)
-    return False
-
-
 def _match_lifecycle_checklist(repo_dir: Path, recent_files: set[str]) -> list[str]:
-    lc_path = repo_dir / ".greenlight" / "lifecycle.md"
-    if not lc_path.is_file():
-        lc_path = repo_dir / "lifecycles" / "greenlight.md"
-    if not lc_path.is_file() or not recent_files:
+    """The repo's checklist items these files trigger: its checklist.md, else its lifecycle's `## Checklist`."""
+    path = next((p for rel in (checklist.FILE, ".greenlight/lifecycle.md", "lifecycles/greenlight.md") if (p := repo_dir / rel).is_file()), None)
+    if not path or not recent_files:
         return []
     try:
-        bullets = _extract_checklist_section(lc_path.read_text(encoding="utf-8", errors="replace"))
+        text = path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return []
-    norm_files = sorted({_norm_rel(f) for f in recent_files if _norm_rel(f)})
-    matched: list[str] = []
-    for bullet in bullets:
-        trigger_part, _, _ = bullet.partition(":")
-        patterns = [m.strip() for m in re.findall(r"`([^`]+)`", trigger_part) if m.strip()]
-        if any(_pattern_matches_file(pat, rf) for pat in patterns for rf in norm_files):
-            clean = _sanitize_text(bullet[:320], repo_dir)
-            if clean not in matched:
-                matched.append(clean)
-    return matched[:15]
+    bullets = checklist.parse(text) if path.name == "checklist.md" else _extract_checklist_section(text)
+    norm_files = {_norm_rel(f) for f in recent_files if _norm_rel(f)}
+    matched = [_sanitize_text(b[:320], repo_dir) for b in checklist.select(bullets, norm_files, ())[0]]
+    return list(dict.fromkeys(matched))[:15]
 
 
 def build_track_b_context(

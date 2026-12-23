@@ -339,7 +339,7 @@ def _update_matched_valid_while(latest, valid_while, *, still_open, reopened):
         latest["valid_while"] = dict(valid_while)
 
 
-def match_ping(text, key=None, ws=(), kind=None, window=24 * 3600, now=None, *, mute_dismissed=True, deadline=None, valid_while=None):
+def match_ping(text, key=None, ws=(), kind=None, window=24 * 3600, now=None, *, mute_dismissed=True, deadline=None, valid_while=None, infer_ws=True):
     """Match a ping against prior records by situation fingerprint.
 
     If the newest matching record is open or closed within `window` seconds without a user answer (and not
@@ -349,7 +349,7 @@ def match_ping(text, key=None, ws=(), kind=None, window=24 * 3600, now=None, *, 
     callers waiting on an answer re-ask instead of stalling. Composed records (`acts`) keep their original `sha`
     so `asks.run_answers` catches stale head-specific buttons instead of executing them on a newer head.
     Otherwise return {"deduped": False, "repeat": <trailing user-answered streak>, "fp": <fingerprint>}."""
-    cand = record(text, "ping", key, ws, kind)
+    cand = record(text, "ping", key, ws, kind, infer_ws=infer_ws)
     fp = situation_fingerprint(cand, ws=ws)
     now_ts = time.time() if now is None else now
     cut = now_ts - window
