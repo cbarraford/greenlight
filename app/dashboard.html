@@ -4645,6 +4645,7 @@ function fsBy(e, p){  // who set it off: you, or Greenlight by itself
   return num(p.full_send_since) && num(e.ts) >= num(p.full_send_since) ? "Full send, automatically" : "Greenlight, automatically";
 }
 const FS_VERDICT = {pass: ["done", "done", "Passed"], fail: ["crashed", "crashed", "Failed"], uncertain: ["question", "needs", "Uncertain"]};
+const fsUnlogged = c => { const v = c.p.mr?.verify; return v && !c.acts.some(x => x.kind === "verify" && x.verdict === (v.accepted?.was || v.verdict) && num(x.ts) === Math.floor(num(v.ts)) && String(v.sha || "").startsWith(x.sha)) ? v : null };  // the MR's own verdict, when its log line was never written
 function fsVerdict(acts, v, t0, t1, sha = "", end = t1){  // the latest verdict in this time (after `end`, only on this commit): the log's, or v, the MR's own, when that's newer
   const same = x => Boolean(x && sha) && (x.startsWith(sha) || sha.startsWith(x)), at = x => Math.floor(num(x.ts));
   const fits = x => Object.hasOwn(FS_VERDICT, x.verdict) && at(x) >= t0 && at(x) <= t1 && (at(x) <= end || same(x.sha));
@@ -4681,7 +4682,7 @@ function fsStageWhy(s, sp, acts){  // a stage move says no why of its own: its l
 }
 function fsTipStage(bar, c){
   const s = bar.whole || bar, {p, sp, now} = c, took = s.t1 - s.t0, end = s.open ? now + 1 : s.t1;
-  const runs = sp.runs.filter(r => r.t0 >= s.t0 && r.t0 < end), verdict = s.step === "verified" ? fsVerdict(c.acts, p.mr?.verify, s.t0, end) : null;
+  const runs = sp.runs.filter(r => r.t0 >= s.t0 && r.t0 < end), verdict = s.step === "verified" ? fsVerdict(c.acts, fsUnlogged(c), s.t0, end) : null;
   const owners = [...new Set(s.owners.map(o => o === "working" ? "agent" : o))].map(o => OWNER_SAY[o]).filter(Boolean);
   const status = fsStageEnd(s, c, verdict), [why, whyE] = !s.open && !verdict && ["Went back", "CI failed"].includes(status[2]) ? fsStageWhy(s, sp, c.acts) : [];
   const by = [...new Set(runs.map(r => fsBy(r.e, p)))], usual = c.usual[s.step] ? dur(c.usual[s.step]) : "";
@@ -4711,11 +4712,11 @@ function fsTipRun(s, c){  // an agent's launch, or one working spell of it (s.ru
   const run = s.state ? s.run : s.whole || s, {p, sp, now} = c;
   if (!run) return {title: "Agent working", status: fsLive(s, now) ? fsGlyph(p) : ["done", "", "Ended"], ...fsWhen(s, now), rows: [["From", fsPhaseSay(s.from)], ["To", fsPhaseSay(s.to)]], events: fsTipEvents(c, ...fsHost(s))};
   const e = run.e, then = sp.runs[sp.runs.indexOf(run) + 1], span = s.state ? s : run, wall = run.t1 - run.t0, worked = num(run.end?.secs);
-  const verdict = e.role === "verify" || !e.role && e.step === "verified" ? fsVerdict(c.acts.slice(c.acts.indexOf(e), then ? c.acts.indexOf(then.e) : undefined), p.mr?.verify, run.t0, Math.min(run.t1 + 60, then?.t0 ?? now), e.sha, run.t1) : null;
+  const verdict = e.role === "verify" || !e.role && e.step === "verified" ? fsVerdict(c.acts.slice(c.acts.indexOf(e), then ? c.acts.indexOf(then.e) : undefined), fsUnlogged(c), run.t0, Math.min(run.t1 + 60, then?.t0 ?? Infinity), e.sha, run.t1) : null;
   const stage = sp.stages.find(x => x.step === e.step && x.t0 <= run.t0 && x.t1 > run.t0), due = stage?.agentAt?.findLast(t => t <= run.t0), first = due && !sp.runs.some(r => r.t0 >= due && r.t0 < run.t0);
   const tries = e.sha ? sp.runs.filter(r => r.e.step === e.step && r.e.sha === e.sha && r.t0 <= run.t0).length : 0, late = first ? run.t0 - due : 0;
   return {title: fsWho(fsRunAgent(e) || "Agent") + (e.step ? ` on ${fsTipStep(e.step)}` : ""), status: fsRunEnd(s, run, c, verdict), ...fsWhen(span, now),
-    text: run.end?.ok === false && run.end.detail || verdict?.why || fsNote(e), rows: [
+    text: run.done && run.end.ok === false && run.end.detail || verdict?.why || fsNote(e), rows: [
       ["Started by", fsBy(e, p)],
       ["Model", fsModel(e)],
       ["Login", e.subscription && e.subscription !== "default" ? e.subscription : ""],

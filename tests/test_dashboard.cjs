@@ -2381,7 +2381,7 @@ test("full send tips: who and how it ended, case by case, from the log alone (is
   assert.deepEqual(got.by, ["Auto-run, automatically", "You, by hand", "You, from Diff notes", "An answered question", "You", "The deadline, automatically", "Chief, automatically", "Full send, automatically", "Greenlight, automatically"]);
   assert.deepEqual(got.end, ["Passed", "CI failed", "Went back"]);
   assert.deepEqual(got.run, ["Finished", "Failed", "Failed", "Passed", "Replaced", "Held at start"]);
-  assert.deepEqual(got.text, ["waits for you to trust the folder", "exited 1"], "a held launch or a failed run doesn't say why");
+  assert.deepEqual(got.text, ["waits for you to trust the folder", "exited 1"], "a held launch, or a finish logged as failed (nothing writes one today), doesn't say why");
   assert.match(got.day[0], /^\d+:\d\d:\d\d/); assert.match(got.day[1], /^\w+ \d+(,| at) \d+:\d\d:\d\d/, "an older time has no day");
 });
 test("full send tips: a verdict goes to its own run and commit, the newest wins, and a closed MR or a failing CI never reads as passed (issue 767)", async page => {
@@ -2405,7 +2405,10 @@ test("full send tips: a verdict goes to its own run and commit, the newest wins,
       again: runs([go(500), says(420, "fail"), done(400)], {verify: {verdict: "fail", ts: now - 410, sha: "a1", grade: {average: 3}, summary: "still broken"}}),
       accepted: [runs([go(500), says(420, "fail"), done(400)], {verify: {verdict: "pass", accepted: {was: "fail"}, ts: now - 420, sha: "a1", summary: "failed why"}}), runs([go(500), done(400)], {verify: {verdict: "pass", accepted: {was: "fail"}, ts: now - 420, sha: "a1", summary: "broken"}})],
       nosha: runs([go(500, ""), done(400, ""), says(380, "fail", "")]),
-      second: runs([go(500), says(400, "fail"), done(400), go(400), done(300)]),
+      second: runs([go(500), says(400, "fail"), done(400), go(400), done(300)], {verify: {verdict: "fail", ts: now - 400, sha: "a1", summary: "failed why"}}),
+      unlogged: runs([go(500), says(400, "fail"), done(400), go(400, "b2"), done(300, "b2")], {verify: {verdict: "pass", ts: now - 400, sha: "b2", summary: "ok now"}}),
+      held: runs([{...go(500), detail: "Prove it"}, {...go(400), ok: false, detail: "waits for you to trust the folder"}]),
+      ahead: runs([go(100), says(-1, "fail"), done(-1)]),
       paused: (c => fsTipRun({...c.spans[0], run: c.sp.runs[0]}, c).status[2])(ctx([go(500), done(400)], {}, [{state: "working", at: now - 500, t0: now - 620, t1: now - 520, to: "ci"}])),
       capped: ["ci", "agent"].map(own => fsSpans([{...st(300, "3.1 ci_green/" + own, "3.1 ci_green/agent"), secs: 100}, st(200, "3.1 ci_green/agent", "3.1 ci_green/ci"), st(100, "3.1 ci_green/ci", "3.1 ci_green/agent")], now).stages[0].agentAt.map(t => now - t)),
       older: runs([go(500), says(420, "fail"), done(400)], {verify: {verdict: "pass", ts: now - 450, sha: "a1", summary: "stale"}}),
@@ -2413,7 +2416,7 @@ test("full send tips: a verdict goes to its own run and commit, the newest wins,
       moved: runs([go(500, "a1"), says(420, "pass", "b2"), done(400, "a1")]),
       waited: [late, again].map(c => fsTipRun(c.sp.runs[0], c).rows.find(r => r[0] === "Waited")[1]),
       flow: (t => [t.title, t.status[2], t.took, Object.fromEntries(t.rows.filter(r => r[1]))])(fsTipFlow(seen, ctx([ciEnd[0], st(600, "3.1 ci_green/ci", "3.1 ci_green/agent"), st(590, "3.1 ci_green/agent", "3.3 no_conflicts/agent")], {}, [seen]))),
-      held: (c => fsTipFlow(c.spans[0], c))(ctx([{ts: now - 890, kind: "full_send", state: "sibling", summary: "Waiting on sibling · conflict with #566", sha: "a1", target: "main", ok: true}], {}, [{...seen, state: "sibling", from: "working"}])),
+      flowHeld: (c => fsTipFlow(c.spans[0], c))(ctx([{ts: now - 890, kind: "full_send", state: "sibling", summary: "Waiting on sibling · conflict with #566", sha: "a1", target: "main", ok: true}], {}, [{...seen, state: "sibling", from: "working"}])),
       ask: (t => [t.title, t.when.slice(0, 5), t.text, t.rows[0][1]])(fsTipAsk({...skewed, p: {...p, asked: true, why: "Merge it now?", step: "ci_green"}})),
       ci: fsTipStage(skewed.sp.stages[0], skewed).rows.find(r => r[0] === "CI")[1],
       run: fsRunAt(fsSpans([go(500), done(400)], now), work)?.e.agent,
@@ -2428,13 +2431,16 @@ test("full send tips: a verdict goes to its own run and commit, the newest wins,
   assert.deepEqual(got.accepted, [[["Failed", "failed why"]], [["Failed", "broken"]]], "a fail you accepted later reads as the verifier's pass");
   assert.deepEqual(got.nosha, [["Finished", ""]], "a verdict on no commit, after the run");
   assert.deepEqual(got.second, [["Failed", "failed why"], ["Finished", ""]], "a verdict in the second the retry began");
+  assert.deepEqual(got.unlogged, [["Failed", "failed why"], ["Passed", "ok now"]], "an unlogged verdict lost to another commit's in the same second");
+  assert.deepEqual(got.held, [["Replaced", "Prove it"], ["Held at start", "waits for you to trust the folder"]], "a held retry's reason on the run before it");
+  assert.deepEqual(got.ahead, [["Failed", "failed why"]], "a verdict lost to a host whose clock is ahead");
   assert.equal(got.paused, "Finished", "the host's clock ahead of this Mac's");
   assert.deepEqual(got.capped, [[300, 100], [400, 100]], "a log cut off inside a step");
   assert.deepEqual(got.ends, ["MR closed", "CI failed", "Passed"]);
   assert.deepEqual(got.moved, [["Passed", "passed why"]], "the head moved while the verifier ran: its verdict is still its own");
   assert.deepEqual(got.waited, ["2m for an agent", "1m for an agent"], "CI's own time counted as waiting for an agent");
   assert.deepEqual(got.flow, ["CI running", "CI failed", "5m", {From: "CI queued", To: "Working"}]);
-  assert.deepEqual([got.held.title, got.held.status[2], got.held.text, got.held.rows.find(r => r[0] === "Commit")[1]], ["Sibling hold", "Ended", "conflict with #566", "a1 into main"]);
+  assert.deepEqual([got.flowHeld.title, got.flowHeld.status[2], got.flowHeld.text, got.flowHeld.rows.find(r => r[0] === "Commit")[1]], ["Sibling hold", "Ended", "conflict with #566", "a1 into main"]);
   assert.deepEqual([got.ask[0], got.ask[2], got.ask[3]], ["Waiting on you", "Merge it now?", "Chief"]);
   assert.equal(got.ci, "5m running", "the host's clock and this Mac's mixed");
   assert.equal(got.run, "claude"); assert.equal(got.live, false, "ended just now reads as still going");
