@@ -1362,9 +1362,10 @@ def run_app(
 
 def gl_sim_bin() -> Path | None:
     """Locate bundled `gl-sim` AX helper, or compile app/Tools/gl-sim.swift on macOS into $GREENLIGHT_HOME/bin/gl-sim."""
-    bundled = Path.home() / "Applications" / "Greenlight.app" / "Contents" / "Helpers" / "gl-sim"
-    if bundled.is_file() and os.access(bundled, os.X_OK):
-        return bundled
+    for apps in (Path.home() / "Applications", Path("/Applications")):  # your own build, then a downloaded app
+        bundled = apps / "Greenlight.app" / "Contents" / "Helpers" / "gl-sim"
+        if bundled.is_file() and os.access(bundled, os.X_OK):
+            return bundled
     src = Path(__file__).resolve().parent.parent / "app" / "Tools" / "gl-sim.swift"
     cached = gl_home() / "bin" / "gl-sim"
     sig_file = gl_home() / "bin" / "gl-sim.sha1"

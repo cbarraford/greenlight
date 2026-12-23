@@ -32,7 +32,7 @@ Built in step 5; `docs/RELEASING.md` has the setup and how to cut a release.
 - **`.github/workflows/release.yml`** runs on a fresh GitHub-hosted macOS runner (the `xcode-27` image), and only in this repo.
   - **Stable**: a `vX.Y.Z` tag on a commit that's on main.
   - **Main**: every push to main, once the repo variable `RELEASE_MAIN` is on.
-- **`app/release.sh`** builds a universal app for macOS 14 or later, with the backend tarball inside (`Resources/backend.tar.gz`).
+- **`app/release.sh`** builds the app for Apple silicon on macOS 15 or later, with the backend tarball inside (`Resources/backend.tar.gz`).
   It signs with the **Developer ID Application** cert under the hardened runtime, whose only entitlement is the mic. Then it
   **notarizes** (`notarytool`), staples and zips. Without the cert it signs ad hoc, and the feed records that; a stable release
   refuses to.
@@ -58,11 +58,15 @@ Built in step 5; `docs/RELEASING.md` has the setup and how to cut a release.
   unverifiable feed is "no update": no prompt, and the next check tries again.
 - **A newer build** is downloaded in the background and checked (sha256, Ed25519, then `SecStaticCodeCheckValidity` against
   Greenlight's Team ID requirement). Then a quiet prompt:
-  **"Greenlight 0.5.0 is ready. Everything comes back where it is."** with **Restart now**, **When idle**, **Later** and the release notes.
+  **"Greenlight 0.5.0 is ready. Restarting is safe: your agents keep running, and your windows, terminals, chats and drafts come
+  back where you left them."** with **Restart now**, **When idle**, **Later** and the release notes.
+  - **The promise is tested, not assumed**: every thing the prompt names has a check in the update test (see Work), and the prompt
+    doesn't ship before that passes. Settings › Updates and the release notes say the same.
+  - **Port forwards** end with the app. When any is open, the prompt adds "Open port forwards will close."
   - **When idle**: wait until nothing below holds the restart back, then restart without asking again. The user already said yes.
   - **Skip this version**: the next build asks again.
-- **What holds a restart back**: an open voice session, a backend migration the new version can't undo (see State), or keystrokes
-  in the last 10 s. Chief turns and running automations don't hold it back, because they survive it.
+- **What holds a restart back**: an open voice session, an action still running (a merge just clicked, an answer being sent), an
+  open bug report, a backend migration the new version can't undo (see State), or keystrokes in the last 10 s. Chief turns and running automations don't hold it back, because they survive it.
 - **Changing channel**: `main` → `stable` moves only forward. It waits for a stable release newer than the installed main build,
   unless the user picks "Install stable now". That is a downgrade, and it is allowed only when the state schema matches.
 
@@ -163,17 +167,24 @@ Events `update_check`, `update_download`, `update_apply` and `rollback`, with `c
 
 1. **Backend** (done in #139): `realpath` everywhere, the `auto.py` unit through `current`, the versioned install layout,
    `update.py` with a locked `swap`, `doctor --quick`, and `diag.py version`.
-2. **Chief turns survive**: the separate turn runner, `chat.py follow`, and the app following turns and picking them up again.
+2. **Chief turns survive** (built: `chat.py follow`): the separate turn runner, `chat.py follow`, and the app following turns and picking them up again.
 3. **Terminal history**: capture-pane on reattach.
 4. **Restart path**: `resume.json`, `restart.planned`, `update.sh`, crash-check rollback. Built and tested on the Mac mini.
 5. **CI release pipeline** (built; needs the owner's secrets, see `docs/RELEASING.md`): Developer ID signing, notarization,
    the Ed25519-signed feed, `stable` and `main` channels.
-6. **Updater UI**: Settings › Updates, the prompt, "when idle", the version handshake with a remote backend.
+6. **First install**: the app installs the backend it carries, here or on the ssh host, and a setup screen lists what's missing
+   (Python 3.12+, tmux, Worktrunk, `gh`/`glab`, an agent CLI) from `diag.py doctor`. It asks to be moved to Applications.
+7. **Compatibility**: the `protocol` handshake with local and remote backends, each backend also serving the previous app's
+   protocol, tests on older versions' saved state (#781), and agent hooks through `current` (`hook_setup.py` writes the resolved
+   version folder today, which is deleted 24 h after a later swap). One updater per install: the app never touches a git
+   checkout, a copy, or an app you built yourself (`dev.greenlight.*`).
+8. **Updater UI**: Settings › Updates, the prompt, "when idle". A build older than the installed one is refused.
+9. **Proof, on the test Mac**: build N updates to N+1 from a local feed with a throwaway key while an agent, a Chief turn and a
+   terminal run; again over `tests/ssh_loopback.py`, with a bad signature, and with a build that crashes at launch.
 
 Steps 1–3 help even without an updater (a clean relaunch, a page reload), so they can merge first.
 
 ## Needs the owner
 
-- **An Apple Developer Program membership** ($99/yr) for the Developer ID cert and notarization. Without one, step 5 can ship only
-  ad-hoc builds, and macOS warns on first open and re-asks for permissions after every update.
-- **An Ed25519 signing key pair** made once, the private half stored as a CI secret; the public half is compiled into the app.
+- **The Developer ID certificate and a notary key**, from the owner's Apple Developer account (`docs/RELEASING.md`). Until they're
+  set, step 5 can ship only ad-hoc builds, and macOS warns on first open and re-asks for permissions after every update.

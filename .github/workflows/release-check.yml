@@ -1,0 +1,64 @@
+name: release-check
+# Builds the app the way release.yml does, ad hoc and with no secrets, and opens it on the oldest macOS it claims to support.
+# Publishes nothing. On PRs that touch the build, and every night.
+on:
+  pull_request:
+    paths: [app/release.sh, app/bundle.sh, app/Tools/**, scripts/release.py, .github/workflows/release.yml, .github/workflows/release-check.yml]
+  schedule:
+    - cron: "30 7 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read  # gh run download
+
+concurrency:
+  group: release-check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    if: github.repository == 'cbarraford/greenlight'
+    runs-on: xcode-27
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - name: Select Xcode 27.2
+        run: |
+          test -d /Applications/Xcode_27.2.app
+          sudo xcode-select -s /Applications/Xcode_27.2.app/Contents/Developer
+          sudo ln -sfn /Applications/Xcode_27.2.app /Applications/Xcode.app
+      - name: Build
+        run: |
+          set -euo pipefail
+          python3 scripts/release.py backend --version main-1-abcdef0 --out "$RUNNER_TEMP/out"
+          app/release.sh main-1-abcdef0 0.0.0 1 "$RUNNER_TEMP/out/greenlight-backend-main-1-abcdef0.tar.gz" "$RUNNER_TEMP/out"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: app
+          path: ${{ runner.temp }}/out/Greenlight-main-1-abcdef0.zip
+          retention-days: 3
+          if-no-files-found: error
+
+  oldest-macos:
+    needs: build
+    runs-on: macos-15  # app/release.sh's min_macos
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Open the app and keep it open for 30 s
+        run: |
+          set -euo pipefail
+          sw_vers
+          cd "$RUNNER_TEMP"
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name app --dir dl
+          ditto -x -k dl/Greenlight-main-1-abcdef0.zip /Applications
+          codesign --verify --deep --strict /Applications/Greenlight.app
+          /Applications/Greenlight.app/Contents/Helpers/gl-sim ax-check || true  # it runs; the runner grants no Accessibility
+          open /Applications/Greenlight.app
+          for _ in 1 2 3 4 5 6; do
+            sleep 5
+            pgrep -x Greenlight >/dev/null || { echo "::error::Greenlight quit on macOS $(sw_vers -productVersion)"; cat ~/Library/Logs/DiagnosticReports/Greenlight*.ips 2>/dev/null | head -c 6000; exit 1; }
+          done
+          echo "still running after 30 s"

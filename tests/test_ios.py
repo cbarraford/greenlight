@@ -610,6 +610,14 @@ def test_gl_sim_ax_driver_and_dash_preview_thumbs(gl_home, tmp_path, monkeypatch
     ws.mkdir()
     (ws / ".greenlight.json").write_text(json.dumps({"ios": {"scheme": "AxApp", "bundle_id": "dev.acme.ax"}}))
 
+    # gl_sim_bin finds the helper in an installed app, without compiling it
+    helper = tmp_path / "home" / "Applications" / "Greenlight.app" / "Contents" / "Helpers" / "gl-sim"
+    helper.parent.mkdir(parents=True)
+    helper.write_text("#!/bin/sh\n")
+    helper.chmod(0o755)
+    monkeypatch.setattr(ios.Path, "home", classmethod(lambda _c: tmp_path / "home"))
+    assert ios.gl_sim_bin() == helper
+
     # gl_sim_bin + run_gl_sim + ios.ui_action (ax-check, tree, tap, type)
     fake_bin = tmp_path / "gl-sim"
     fake_bin.write_text("#!/bin/sh\nexit 0\n")

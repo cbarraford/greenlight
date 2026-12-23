@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+import diag
 import ed25519
 import release
 import update
@@ -279,12 +280,22 @@ def test_release_and_dev_builds_share_the_bundle_and_agree_on_macos():
         assert ". ./bundle.sh" in script and "gl_plist " in script and "gl_resources " in script
     assert re.search(r"^min_macos=(\S+)", rel, re.M)[1] == release.MIN_MACOS
     assert "--options runtime" in rel and "com.apple.security.device.audio-input" in rel
+    # the simulator helper ships in both, and is signed before the app that contains it
+    assert "Tools/gl-sim.swift" in build and "Tools/gl-sim.swift" in rel
+    for sign in ('--sign "$GREENLIGHT_SIGN_ID"', "--sign -"):
+        assert rel.index(f'{sign} "$app/Contents/Helpers/gl-sim"') < rel.index(f'{sign} "$app"')
+    # a release has its own bundle id, which crash reports are recognised by, and never a self-built app's
+    rid = re.search(r"^name=\S+ id=(\S+)", rel, re.M)[1]
+    assert rid == "io.github.cbarraford.greenlight" and rid.startswith(diag.APP_IDS) and rid != re.search(r"^id=(\S+)", build, re.M)[1]
 
 
 def test_release_workflow_runs_only_here_and_keeps_expressions_out_of_scripts():
     wf = (ROOT / ".github" / "workflows" / "release.yml").read_text()
     assert "github.repository == 'cbarraford/greenlight'" in wf and "vars.RELEASE_MAIN == 'true'" in wf
     assert "pull_request" not in wf  # a fork's PR never reaches the signing secrets
+    assert re.search(r"^    environment: release\b", wf, re.M)  # which holds them, for main and v* tags only
+    check = (ROOT / ".github" / "workflows" / "release-check.yml").read_text()  # builds PRs: no secrets, no environment, read-only
+    assert "secrets." not in check and "environment:" not in check and "contents: write" not in check
     in_run = False
     for line in wf.splitlines():
         indent = len(line) - len(line.lstrip())

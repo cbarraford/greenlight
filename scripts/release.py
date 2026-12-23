@@ -46,7 +46,7 @@ PUBKEY_FILE = ROOT / "app" / "feed-key.pub"  # the public half, compiled into th
 CHANNELS = ("stable", "main")
 TAG_RE = re.compile(r"v(0|[1-9]\d{0,3})\.(0|[1-9]\d{0,3})\.(0|[1-9]\d{0,3})\Z")  # no leading zeros: v1.02.3 would be 1.2.3 too
 BACKEND = ("scripts/", "lifecycles/", "prompts/", "examples/", "SKILL.md", "README.md", "LICENSE")  # tracked files only
-MIN_MACOS = "14.0"
+MIN_MACOS = "15.0"
 KEY_ENV = "GREENLIGHT_FEED_KEY"
 
 

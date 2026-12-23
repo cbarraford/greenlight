@@ -506,6 +506,10 @@ def automations(n=10):
     return out
 
 
+# codeSigningID prefixes that are Greenlight: your own builds and dev copies (app/build.sh), and downloaded releases (app/release.sh)
+APP_IDS = ("dev.greenlight.", "io.github.cbarraford.greenlight")
+
+
 def crash_dir():
     return Path.home() / "Library" / "Logs" / "DiagnosticReports"
 
@@ -527,7 +531,7 @@ def crashes(after, n=5):
                 continue
             head, body = f.read_text(errors="replace").split("\n", 1)
             hd, b = json.loads(head), json.loads(body)
-            if not str(b.get("codeSigningID") or "").startswith("dev.greenlight."):
+            if not str(b.get("codeSigningID") or "").startswith(APP_IDS):
                 continue  # another app whose name starts with Greenlight
             imgs = ["greenlight-dev" if str(i.get("name") or "").lower().startswith("greenlight-") else (i.get("name") or "?")
                     for i in b.get("usedImages", [])]
