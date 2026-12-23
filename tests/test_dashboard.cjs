@@ -2334,6 +2334,8 @@ test("full send tips: a step's bar says when to the second, how long, where it c
   assert.match(c.when, /^\d+:\d\d:\d\d [AP]M to (\d+:\d\d:\d\d [AP]M|now)$|^\w+ \d+/, "not to the second: " + c.when);
   assert.ok(c.inside && !c.scrolls, JSON.stringify(c.box));
   assert.equal(await page.locator("#fstip button, #fstip a").count(), 0);
+  assert.deepEqual(await page.evaluate(() => { const p = fsPucks().find(x => x.name === "plan-c"), sp = fsSpans(fsAsc(p.activity), Date.now() / 1000); return sp.stages.slice(-7).filter(s => !document.getElementById("fst-stage-" + s.t0)).length }), 0,
+    "a bar's id isn't its start, so a refresh can move the tip to another bar");
   assert.equal(await page.locator(".fslanes [title]").count(), 0, "a native tooltip over the tip");
 });
 test("full send tips: an agent's bar says who started it, model, handoff, try, wait and how it ended; holds, waits and decisions say theirs (issue 767)", async page => {
@@ -2371,24 +2373,71 @@ test("full send tips: who and how it ended, case by case, from the log alone (is
         by("You chose: wait", {kind: "decided"}), by("Deadline default: wait", {kind: "decided"}), by("Chief answered", {kind: "decided"}), by("Dispatched"), by("Dispatched", {ts: now - 5000})],
       end: [end([st(900, "(new)", "3.1 ci_green/ci"), st(600, "3.1 ci_green/ci", "3.4 verified/agent")]), end([st(900, "(new)", "3.1 ci_green/ci"), st(700, "3.1 ci_green/ci", "3.1 ci_green/agent"), st(600, "3.1 ci_green/agent", "3.3 no_conflicts/agent")]),
         end([st(900, "(new)", "3.4 verified/agent"), st(600, "3.4 verified/agent", "3.1 ci_green/ci")])],
-      run: [run({}, done()), run({}, done({ok: false})), run({}, {...done(), kind: "verify", verdict: "pass", score: 4.6}, done({ts: now - 99})), run({}, {...done(), kind: "dispatch", summary: "Dispatched"}), run({ok: false}, done({kind: "stage", summary: "3.4 verified/agent → 3.1 ci_green/ci"}))],
-      text: tip({detail: "Prove it"}, {...done(), kind: "verify", verdict: "fail", detail: "drawer empty"}, done({ts: now - 99, ok: false, detail: "exited 1"})).text,
+      run: [run({}, done()), run({}, {...done(), kind: "verify", verdict: "fail", score: 2}, done({ts: now - 99})), run({}, {...done(), kind: "verify", verdict: "pass", score: 4.6}, done({ts: now - 99})), run({}, {...done(), kind: "dispatch", summary: "Dispatched"}), run({ok: false, detail: "waits for you to trust the folder"}, done({kind: "stage", summary: "3.4 verified/agent → 3.1 ci_green/ci"}))],
+      text: tip({ok: false, detail: "waits for you to trust the folder"}).text,
       day: [fsStamp(now, now), fsStamp(now - 3 * 86400, now)],
     };
   });
   assert.deepEqual(got.by, ["Auto-run, automatically", "You, by hand", "You, from Diff notes", "An answered question", "You", "The deadline, automatically", "Chief, automatically", "Full send, automatically", "Greenlight, automatically"]);
   assert.deepEqual(got.end, ["Passed", "CI failed", "Went back"]);
   assert.deepEqual(got.run, ["Finished", "Failed", "Passed", "Replaced", "Held at start"]);
-  assert.equal(got.text, "exited 1", "the run's own error hidden by its verdict");
-  assert.match(got.day[0], /^\d+:\d\d:\d\d/); assert.match(got.day[1], /^\w+ \d+, \d+:\d\d:\d\d/, "an older time has no day");
+  assert.equal(got.text, "waits for you to trust the folder", "a launch that was held doesn't say why");
+  assert.match(got.day[0], /^\d+:\d\d:\d\d/); assert.match(got.day[1], /^\w+ \d+(,| at) \d+:\d\d:\d\d/, "an older time has no day");
+});
+test("full send tips: a verdict goes to its own run and commit, the newest wins, and a closed MR or a failing CI never reads as passed (issue 767)", async page => {
+  await swimTips(page);
+  const got = await page.evaluate(() => {
+    const now = 1.8e9, p = {steps: ["no_conflicts", "ci_green", "verified"], full_send_since: now - 9000, agent: {state: "working"}, mr: {}};
+    const ctx = (acts, mr = {}, spans = []) => { const sp = fsSpans(acts, now); return {p: {...p, mr}, acts, sp, now, usual: {}, spans} };
+    const go = (t, sha = "a1") => ({ts: now - t, kind: "dispatch", step: "verified", agent: "claude", summary: "Dispatched", sha, ok: true}), done = (t, sha = "a1") => ({...go(t, sha), kind: "agent_done", summary: "claude finished verified"});
+    const says = (t, verdict, sha = "a1") => ({ts: now - t, kind: "verify", step: "verified", verdict, score: verdict === "pass" ? 4.6 : 2, ok: verdict !== "fail", sha, summary: "Verify " + verdict, detail: verdict + "ed why"});
+    const runs = (acts, mr) => { const c = ctx(acts, mr); return c.sp.runs.map(r => [fsTipRun(r, c).status[2], fsTipRun(r, c).text]) };
+    const st = (t, a, b) => ({ts: now - t, kind: "stage", summary: `${a} → ${b}`, sha: "a1", ok: true}), ends = (acts, mr) => { const c = ctx(acts, mr); return fsTipStage(c.sp.stages[0], c).status[2] };
+    const ciEnd = [st(900, "(new)", "3.1 ci_green/ci"), st(600, "3.1 ci_green/ci", "3.1 ci_green/agent"), st(300, "3.1 ci_green/agent", "done/done")];
+    const back = [...ciEnd.slice(0, 2), st(560, "3.1 ci_green/agent", "3.1 ci_green/ci"), st(500, "3.1 ci_green/ci", "3.1 ci_green/agent")];  // CI's, an agent's, CI's, an agent's
+    const again = ctx([...back, {...go(440), step: "ci_green"}]), late = ctx([...ciEnd.slice(0, 2), {...go(480), step: "ci_green"}, {...done(400), step: "ci_green"}]);
+    // the host's clock two minutes behind this Mac's: an observed span keeps the host's time in `at`
+    const seen = {state: "ci_running", at: now - 900, t0: now - 780, t1: now - 480, from: "ci_queued", to: "working"}, skewed = ctx(ciEnd, {}, [seen]), work = {state: "working", at: now - 500, t0: now - 380, t1: now - 330};
+    return {
+      retry: runs([go(500), says(410, "fail"), done(400), go(390), says(360, "pass"), done(350)]),
+      other: runs([go(500, "a1"), done(400, "a1"), says(380, "fail", "b2")]),
+      own: runs([go(500), says(420, "fail"), done(400)], {verify: {verdict: "pass", ts: now - 410, sha: "a1ffffff", grade: {average: 4.2}, summary: "all good"}}),
+      older: runs([go(500), says(420, "fail"), done(400)], {verify: {verdict: "pass", ts: now - 450, sha: "a1", summary: "stale"}}),
+      ends: [ends(ciEnd, {state: "closed"}), ends(ciEnd, {state: "merged"}), ends([ciEnd[0], st(300, "3.1 ci_green/ci", "done/done")], {state: "merged"})],
+      moved: runs([go(500, "a1"), says(420, "pass", "b2"), done(400, "a1")]),
+      waited: [late, again].map(c => fsTipRun(c.sp.runs[0], c).rows.find(r => r[0] === "Waited")[1]),
+      flow: (t => [t.title, t.status[2], t.took, Object.fromEntries(t.rows.filter(r => r[1]))])(fsTipFlow(seen, {...skewed, ...ctx([ciEnd[0], st(600, "3.1 ci_green/ci", "3.1 ci_green/agent"), st(590, "3.1 ci_green/agent", "3.3 no_conflicts/agent")], {}, [seen])})),
+      held: (c => fsTipFlow(c.spans[0], c))(ctx([{ts: now - 890, kind: "full_send", state: "sibling", summary: "Waiting on sibling · conflict with #566", sha: "a1", target: "main", ok: true}], {}, [{...seen, state: "sibling", from: "working"}])),
+      ask: (t => [t.title, t.when.slice(0, 5), t.text, t.rows[0][1]])(fsTipAsk({...skewed, p: {...p, asked: true, why: "Merge it now?", step: "ci_green"}})),
+      ci: fsTipStage(skewed.sp.stages[0], skewed).rows.find(r => r[0] === "CI")[1],
+      run: fsRunAt(fsSpans([go(500), done(400)], now), work)?.e.agent,
+      live: fsLive({t1: now - .5, end: {}}, now),
+    };
+  });
+  assert.deepEqual(got.retry, [["Failed", "failed why"], ["Passed", "passed why"]], "a retry's verdict on the run before it");
+  assert.deepEqual(got.other, [["Finished", ""]], "another commit's verdict");
+  assert.deepEqual(got.own, [["Passed", "all good"]], "a newer verdict that never reached the log");
+  assert.deepEqual(got.older, [["Failed", "failed why"]]);
+  assert.deepEqual(got.ends, ["MR closed", "CI failed", "Passed"]);
+  assert.deepEqual(got.moved, [["Passed", "passed why"]], "the head moved while the verifier ran: its verdict is still its own");
+  assert.deepEqual(got.waited, ["2m for an agent", "1m for an agent"], "CI's own time counted as waiting for an agent");
+  assert.deepEqual(got.flow, ["CI running", "CI failed", "5m", {From: "CI queued", To: "Working"}]);
+  assert.deepEqual([got.held.title, got.held.status[2], got.held.text, got.held.rows.find(r => r[0] === "Commit")[1]], ["Sibling hold", "Ended", "conflict with #566", "a1 into main"]);
+  assert.deepEqual([got.ask[0], got.ask[2], got.ask[3]], ["Waiting on you", "Merge it now?", "Chief"]);
+  assert.equal(got.ci, "5m running", "the host's clock and this Mac's mixed");
+  assert.equal(got.run, "claude"); assert.equal(got.live, false, "ended just now reads as still going");
 });
 test("full send tips: a pointer has to settle, can move onto the tip, and Escape, a press or leaving puts it away; the pin's click still works (issue 767)", async page => {
-  await swimTips(page);
+  const {s} = await swimTips(page);
   const bar = laneBar("stage", "Verify"), t = await hoverTip(page, bar);
   await page.mouse.move(t.box[0] + 30, t.box[1] + 20, {steps: 4}); await page.waitForTimeout(400);
   assert.ok(await tipOf(page), "it closed under the pointer (WCAG 1.4.13)");
   await page.mouse.move(4, 4); await page.waitForFunction(() => !document.getElementById("fstip"));
   await page.waitForTimeout(400);
+  await hoverTip(page, bar);  // a refresh between the pointer leaving and the tip going
+  await page.mouse.move(4, 4); await page.evaluate(s => mc.update({...s, ts: 8, scanned: 8}), s);
+  assert.ok(await tipOf(page), "gone at once"); await page.waitForTimeout(500);
+  assert.equal(await tipOf(page), null, "a refresh kept a tip nobody points at");
   await page.mouse.move(...t.at); await page.mouse.move(4, 4); await page.waitForTimeout(500);
   assert.equal(await tipOf(page), null, "passing over a bar opened it");
   await hoverTip(page, bar);

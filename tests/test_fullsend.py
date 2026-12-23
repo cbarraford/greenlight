@@ -6053,11 +6053,19 @@ def test_a_verdict_is_logged_on_every_workspace_of_its_mr(gl_home: Path, monkeyp
         assert (e["summary"], e["detail"], e["verdict"], e["score"], e["ok"]) == ("Verify failed: 3.4 of 5", "The drawer is empty", "fail", 3.4, False)
         assert (e["step"], e["sha"], e["target"]) == ("verified", "abc1234567", "main")
     assert not log("ws-8")  # another project's #7
+    rows.append({**_row("/w/9", name="ws-9"), "forge": "gitlab"})  # a namesake project on the other forge, its #7 at another commit
+    rows[-1]["mr"]["sha"] = "fff9999999"
+    ws_state.record_verdict("octo/greenlight", 7, {"verdict": "pass", "sha": "abc1234", "ts": 1_700_000_000, "summary": "ok", "grade": {}})
+    assert not log("ws-9") and [(e["verdict"], e["ts"]) for e in log("ws-7") if e["ts"] == 1_700_000_000] == [("pass", 1_700_000_000)]
+    rows.pop()
     _uncertain()  # through the real recorder, with no grade
     e = log("ws-7")[0]
     assert (e["summary"], e["verdict"], e["ok"]) == ("Verify uncertain", "uncertain", True) and "score" not in e
-    greenlight.verify_record("octo/greenlight", 7, "pass", sha="abc1234567", summary="docs", evidence="e", provider="docs-fasttrack", trigger_microtick=False)
-    assert len(log("ws-7")) == 2  # the orchestrator logs a docs fast-track itself
+    monkeypatch.setattr(greenlight, "_trigger_verify_microtick", lambda *a, **kw: True)
+    before = len(log("ws-7"))
+    bundle = {"ok": True, "gates": [{"name": "lint", "ok": True}, {"name": "test-py", "ok": True}]}
+    assert orchestrate._try_docs_fasttrack(rows[0], "ws-7", "ws-7", "#7", bundle)
+    assert len(log("ws-7")) == before + 1 and log("ws-7")[0]["verdict"] == "pass"  # the orchestrator logs a docs fast-track itself, once
 
 
 def test_a_verdict_stands_when_its_log_line_cannot_be_written(gl_home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
