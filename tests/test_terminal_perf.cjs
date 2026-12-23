@@ -177,6 +177,8 @@ test("terminal: feedBatch coalesces noisy bursts and skips renderSide on active 
     }));
     await page.evaluate(t => { term.restore(null); term.workspaces({ trees: t }) }, trees);
     const res = await page.evaluate(async () => {
+      // Drain any pending 250ms debounced save() scheduled by term.restore(null) before measuring title-only bursts.
+      flushSave();
       const p = cur.focus;
       let sideCalls = 0;
       const origSide = renderSide;
@@ -187,7 +189,7 @@ test("terminal: feedBatch coalesces noisy bursts and skips renderSide on active 
       for (let i = 0; i < 25; i++) {
         term.feedBatch([[p.id, btoa(`\x1b]0;shell-step-${i}\x07output ${i}\r\n`)]]);
       }
-      await new Promise(ok => setTimeout(ok, 150));
+      await new Promise(ok => setTimeout(ok, 300));
       const titleOnly = {
         sideCalls,
         tabText: document.querySelector("#tabs .tab.on .nm")?.textContent,

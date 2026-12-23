@@ -1087,10 +1087,11 @@ func runPerfOfflineUnitTests(check: (String, Bool) -> Void) {
         asyncApp.dashStream.serverTreesObj = ["trees": [["path": "/w/ev2"]], "ts": 511]
         asyncApp.dashStream.publishTrees()
         let evDeadline = Date().addingTimeInterval(3.0)
-        while ((asyncApp.lastTreesObj?["trees"] as? [[String: Any]])?.first?["path"] as? String != "/w/ev2") && Date() < evDeadline {
+        while (asyncApp.dashStream.lastTreesJSON?.text.contains("/w/ev2") != true) && Date() < evDeadline {
             RunLoop.main.run(until: Date().addingTimeInterval(0.01))
         }
         let preservedEvents = ((asyncApp.lastTreesObj?["pane_events"] as? [[String: Any]])?.first?["session"] as? String) == "mc-ev"
+            && asyncApp.dashStream.lastTreesJSON?.text.contains("mc-ev") == true
         check("perf: asyncPublish offloads mergeSnapshots/treesToPublish + encodeJSONLiteral and preserves full updates & pane_events across supersedes",
               asyncOk && hbPreservedFull && preservedEvents)
 

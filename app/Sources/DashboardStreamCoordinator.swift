@@ -824,7 +824,7 @@ final class DashboardStreamCoordinator {
         app?.termBridge.requestMetricsForReady(excluding: Set([TermBridgePool.hostKey(host), "local"]))
     }
 
-    private static func buildTreesPayload(
+    private static func mergeTreesObject(
         server: [String: Any]?,
         local: [String: Any]?,
         merge: Bool,
@@ -832,7 +832,7 @@ final class DashboardStreamCoordinator {
         serverPending: Bool,
         localPending: Bool,
         bridgeMetrics: [String: [String: Any]]
-    ) -> (obj: [String: Any], js: ValidatedJSON, hm: [String: [String: Any]])? {
+    ) -> (obj: [String: Any], hm: [String: [String: Any]])? {
         var srv = server, loc = local
         guard var obj = treesToPublish(
             server: &srv,
@@ -847,8 +847,7 @@ final class DashboardStreamCoordinator {
             for (k, v) in fromTrees { hm[k] = v }
         }
         if !hm.isEmpty { obj["hostMetrics"] = hm }
-        guard let js = encodeJSONLiteral(obj) else { return nil }
-        return (obj, js, hm)
+        return (obj, hm)
     }
 
     private static func hasUrgentTreesPayload(_ obj: [String: Any]) -> Bool {
@@ -908,31 +907,7 @@ final class DashboardStreamCoordinator {
         treesPublishGen &+= 1
         let gen = treesPublishGen
 
-        if asyncPublish {
-            let srvBox = UncheckedBox(value: srvSnap)
-            let locBox = UncheckedBox(value: locSnap)
-            let hmBox = UncheckedBox(value: hmBridge)
-            streamParseQ.async { [weak self] in
-                let built = Self.buildTreesPayload(
-                    server: srvBox.value,
-                    local: locBox.value,
-                    merge: merge,
-                    primaryHost: primaryHost,
-                    serverPending: serverPending,
-                    localPending: localPending,
-                    bridgeMetrics: hmBox.value
-                )
-                let objBox = UncheckedBox(value: built?.obj)
-                let hmOutBox = UncheckedBox(value: built?.hm)
-                let js = built?.js
-                DispatchQueue.main.async {
-                    guard let self, gen == self.treesPublishGen else { return }
-                    self.applyPublishedTrees(obj: objBox.value, js: js, hm: hmOutBox.value)
-                }
-            }
-            return
-        }
-        let built = Self.buildTreesPayload(
+        guard let merged = Self.mergeTreesObject(
             server: srvSnap,
             local: locSnap,
             merge: merge,
@@ -940,33 +915,50 @@ final class DashboardStreamCoordinator {
             serverPending: serverPending,
             localPending: localPending,
             bridgeMetrics: hmBridge
-        )
-        applyPublishedTrees(obj: built?.obj, js: built?.js, hm: built?.hm)
-    }
+        ) else {
+            if !app.projectsLoaded {
+                app.refreshProjects()  // fallback to projects.json so filtered L1 windows never hang on a failed trees fetch
+            }
+            return
+        }
+        // Keep lastTreesObj atomically up to date on main (e.g. listOk/uitestMark on fetch completion) while offloading JSON serialization.
+        lastTreesObj = merged.obj
+        lastTreesJSON = nil
+        syncHostMetrics(merged.hm)
+        app.refreshProjects()
 
-    private func applyPublishedTrees(obj: [String: Any]?, js: ValidatedJSON?, hm: [String: [String: Any]]?) {
-        guard let app else { return }
-        treesFlushGen &+= 1  // invalidate any older in-flight flushDirtyWebs encode
-        if let obj, let js {
-            pendingServerPanes = nil
-            pendingLocalPanes = nil
-            pendingServerPaneEvents.removeAll()
-            pendingLocalPaneEvents.removeAll()
-            lastTreesObj = obj; lastTreesJSON = js
-            if let hm { syncHostMetrics(hm) }
-            app.refreshProjects()
-            let urgent = Self.hasUrgentTreesPayload(obj)
-            for w in app.termWebs {
-                let id = ObjectIdentifier(w)
-                if urgent || isWebVisible(w) {
-                    dirtyTermWebs.remove(id)
-                    w.terminalJS.workspaces(js)
-                } else {
-                    dirtyTermWebs.insert(id)
+        if asyncPublish {
+            let objBox = UncheckedBox(value: merged.obj)
+            streamParseQ.async { [weak self] in
+                let js = encodeJSONLiteral(objBox.value)
+                DispatchQueue.main.async {
+                    guard let self, gen == self.treesPublishGen else { return }
+                    self.applyPublishedTrees(obj: objBox.value, js: js)
                 }
             }
-        } else if !app.projectsLoaded {
-            app.refreshProjects()  // fallback to projects.json so filtered L1 windows never hang on a failed trees fetch
+            return
+        }
+        applyPublishedTrees(obj: merged.obj, js: encodeJSONLiteral(merged.obj))
+    }
+
+    private func applyPublishedTrees(obj: [String: Any], js: ValidatedJSON?) {
+        guard let app, let js else { return }
+        treesFlushGen &+= 1  // invalidate any older in-flight flushDirtyWebs encode
+        pendingServerPanes = nil
+        pendingLocalPanes = nil
+        pendingServerPaneEvents.removeAll()
+        pendingLocalPaneEvents.removeAll()
+        lastTreesObj = obj
+        lastTreesJSON = js
+        let urgent = Self.hasUrgentTreesPayload(obj)
+        for w in app.termWebs {
+            let id = ObjectIdentifier(w)
+            if urgent || isWebVisible(w) {
+                dirtyTermWebs.remove(id)
+                w.terminalJS.workspaces(js)
+            } else {
+                dirtyTermWebs.insert(id)
+            }
         }
     }
 
