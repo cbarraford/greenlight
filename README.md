@@ -547,6 +547,7 @@ itself, at most three a day. Failures from the network, a sign-in or a timeout d
 | `scripts/web_env.py` | web & full-stack workbench: deterministic per-worktree ports and `COMPOSE_PROJECT_NAME`, `.env.greenlight`, dev servers in Basement panes with healthchecks, and Playwright light/dark × desktop/mobile screenshots with console, page-error and network-failure evidence packs (`greenlight.py web …`; driver `scripts/web_snap.cjs`) |
 | `scripts/ios_bridge.py` | Linux ↔ Mac SSH bridge for `ios.py` and `macos_app.py`: syncs a Linux worktree to your Mac, runs Xcode/Simulator/macOS commands there, and pulls back screenshots and evidence |
 | `app/` | the macOS menubar app (Swift + `dashboard.html`, `terminal.html`) |
+| `ios/` | the iPhone app (SwiftUI, built with XcodeGen from `ios/project.yml`): pair with a host and answer its questions. `make test-ios` tests it in a simulator against a throwaway host; see [docs/iphone.md](docs/iphone.md) |
 | `app/Sources/HostRouting.swift`, `app/Sources/DashboardWork.swift` | per-host stream state, background page and suggestion queues |
 | `app/diff.js` | the Diff workbench both pages share; `scripts/web_build.py generate` inlines it (and `app/web/shared/*.js`) into them after an edit (`check` runs in `make lint`) |
 | `lifecycles/`, `prompts/` | bundled defaults (including `lifecycles/ios.md`, `lifecycles/macos.md` and `lifecycles/web.md`); yours in `~/.greenlight/` override them |

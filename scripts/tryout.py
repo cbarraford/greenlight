@@ -71,11 +71,12 @@ GATE_CMDS: dict[str, list[str]] = {
     "typecheck": ["make", "typecheck"],
     "test-swift": ["make", "test-swift"],
     "test-ui": ["make", "test-ui"],
+    "test-ios": ["make", "test-ios"],
     "bughunt-fuzz": ["make", "bughunt"],
 }
-MAC_ONLY_GATES = frozenset({"typecheck", "test-swift", "test-ui", "test-webkit", "bughunt-fuzz", "macos-test", "macos-snap"})
+MAC_ONLY_GATES = frozenset({"typecheck", "test-swift", "test-ui", "test-ios", "test-webkit", "bughunt-fuzz", "macos-test", "macos-snap"})
 PARALLEL_LOCAL_GATES = frozenset({"lint", "test-py", "test-js"})
-CPU_REMOTE_GATES = frozenset({"typecheck", "test-swift"})
+CPU_REMOTE_GATES = frozenset({"typecheck", "test-swift", "test-ios"})  # a simulator needs no desktop
 # Gates that drive the real app on the desktop. test-webkit is headless Playwright: it needs a Mac, not the desktop.
 GUI_REMOTE_GATES = frozenset({"test-ui", "bughunt-fuzz", "macos-test", "macos-snap"})
 GATE_CACHE_PRUNE_DAYS = 14

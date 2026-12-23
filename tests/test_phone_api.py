@@ -85,6 +85,20 @@ def rec_of(rid):
 
 # ---- pairing
 
+def test_pair_draws_a_qr_code_when_qrencode_is_there(monkeypatch, home, tmp_path, capfd):
+    monkeypatch.setattr(phone_api, "check", lambda: {"enabled": True, "listening": True, "funnel": False, "url": "https://h.ts.net:8443", "next": ""})
+    tool = tmp_path / "bin" / "qrencode"
+    tool.parent.mkdir()
+    tool.write_text('#!/bin/sh\necho "args: $*"; echo "qr of: $(cat)"\n')
+    tool.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tool.parent}:/usr/bin:/bin")
+    monkeypatch.setattr(phone_api.sys.stdout, "isatty", lambda: True, raising=False)
+    assert phone_api.pair(None) == 0
+    out = capfd.readouterr().out
+    link = next(x.strip() for x in out.splitlines() if x.startswith("  greenlight://"))
+    assert f"qr of: {link}\n" in out and "args: -t ANSIUTF8\n" in out
+
+
 def test_a_code_pairs_one_phone_once(srv, home):
     code = phone_api.new_code()
     first = call(srv, "POST", "/v1/pair", {"code": f"{code[:5]}-{code[5:]}".lower(), "name": "A"})

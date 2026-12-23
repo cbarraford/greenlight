@@ -12,7 +12,7 @@ SWIFT_SRCS = $(wildcard app/Sources/*.swift)
 SWIFT_TEST_SRCS = $(wildcard app/Tests/*.swift)
 DARWIN := $(filter Darwin,$(shell uname -s))
 
-.PHONY: help perf perf-gate fuzz-smoke profile test lint check-diff coverage coverage-py coverage-js coverage-swift coverage-all setup-hooks test-py test-js test-webkit test-swift test-ui bughunt typecheck typecheck-py build restart deploy report sync dev-status
+.PHONY: help perf perf-gate fuzz-smoke profile test lint check-diff coverage coverage-py coverage-js coverage-swift coverage-all setup-hooks test-py test-js test-webkit test-swift test-ui test-ios bughunt typecheck typecheck-py build restart deploy report sync dev-status
 
 help: ## list targets
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-15s %s\n", $$1, $$2}'
@@ -128,6 +128,9 @@ test-ui: ## parallel background macOS --uitest end-to-end suite
 	$(PY) tests/test_uitest_l1.py
 	$(PY) tests/test_uitest_palette.py
 	$(PY) tests/test_uitest_relaunch.py
+
+test-ios: ## the iPhone app's unit and UI tests in a simulator, against a real phone server (needs Xcode and XcodeGen)
+	$(PY) tests/ios_fixture.py
 
 bughunt: ## dry-run nightly bug hunter locally (fast Track A fuzz + ranking)
 	$(PY) scripts/bughunt.py run --dry-run --skip-baseline --skip-llm --soak-secs 15 --fuzz-steps 25
