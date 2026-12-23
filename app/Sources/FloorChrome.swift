@@ -28,7 +28,7 @@ struct LevelFace: View {
     }
 }
 
-/// The window bar's floor control (§10.19): the §10.3 segmented recipe, Tower, Center, Basement and Pipe, each with its glyph. Only the
+/// The window bar's floor control (§10.19): the §10.3 segmented recipe, Mezzanine, Center, Basement and Pipe, each with its glyph. Only the
 /// current floor shows its name; the others are glyphs with a tooltip. No floor colours, no glow.
 final class FloorState: ObservableObject { @Published var at = "pipe"; @Published var project = ""; @Published var colors = [String]() }  // project: the window's, centered in the title bar; colors: its projects' (none: All projects)
 struct Floors: View {
@@ -36,13 +36,13 @@ struct Floors: View {
     @ObservedObject var look: ChromeLook  // bumps only when appearance/theme/font changes (never on chat keystrokes/ticks)
     var pick: () -> Void = {}  // the project chip: a terminal window's Open projects, L1's menu
     let go: (String) -> Void
-    /// (floor, name, glyph), top to bottom. Tower is Center's window with its page on your goals (its page says which, DashboardCommand.floor),
-    /// so it isn't a window to restore or launch into. Tower = the bolt, center = the mark, basement = terminal, pipe = a single pane.
-    static let levels = [("tower", "Tower", "bolt"), ("greenlight", "Center", "hex"), ("basement", "Basement", "terminal"), ("pipe", "Pipe", "window")]
-    /// The track at its widest: Basement named at the largest Text size, the other three as glyphs. Fixed, so the project chip's
+    /// (floor, name, glyph), top to bottom. Mezzanine is Center's window with its page on your goals (its page says which, DashboardCommand.floor),
+    /// so it isn't a window to restore or launch into. Mezzanine = the bolt, center = the mark, basement = terminal, pipe = a single pane.
+    static let levels = [("mezzanine", "Mezzanine", "bolt"), ("greenlight", "Center", "hex"), ("basement", "Basement", "terminal"), ("pipe", "Pipe", "window")]
+    /// The track at its widest: the longest name at the largest Text size, the other three as glyphs. Fixed, so the project chip's
     /// clearance (floorBar) is set once.
-    static let width: CGFloat = ceil(("Basement" as NSString).size(withAttributes:
-        [.font: NSFont.systemFont(ofSize: DS.TypeRole.label.size * textSizes.upperBound / 13, weight: .medium)]).width)
+    static let width: CGFloat = ceil(levels.map { ($0.1 as NSString).size(withAttributes:
+        [.font: NSFont.systemFont(ofSize: DS.TypeRole.label.size * textSizes.upperBound / 13, weight: .medium)]).width }.max() ?? 0)
         + FloorSegment.padOn * 2 + FloorSegment.glyph + FloorSegment.gap + FloorSegment.minWidth * 3 + DS.Space.s2 * 2
     var body: some View {
         let _ = look.look

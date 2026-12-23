@@ -130,9 +130,9 @@ the title and description and ask `Options: file it | edit | cancel`. Only on "f
 - **Merge drift guard:** `audit.py checked-merge` (and `orchestrate.py`) checks head SHA and target branch against the card baseline and live forge before every merge, pausing and asking the user (`merge-held`, human-only) on unexpected change (`ws_state.py steward <ws|#N|!N> confirm` to accept).
 - **Permissions & activity:** Reuses the repo lifecycle's `automerge` option, `autonomy.py` opt-ins (`merge-held` stays human-only), and `decide.py` `@stuck` handling. Every stage transition, action, re-review, and drift pause is recorded in the card's per-MR activity log (`ws_state.py steward <ws|#N|!N> log` and the hex popover's Log tab).
 
-## Tower
+## Mezzanine
 
-The app's top floor (Center's window, the page's `tower` view) lists goals, not workspaces, from the same snapshot; it has no state of its own. Its answers go through the Decision Queue's actions, "Hand to Chief" is `fullsend.py on` for each of the goal's workspaces, and "Change…" on something Chief decided asks Chief for the other choices first: explain them, and change nothing until the user picks.
+The app's top floor (Center's window, the page's `mezzanine` view) lists goals, not workspaces, from the same snapshot; it has no state of its own. Its answers go through the Decision Queue's actions, "Hand to Chief" is `fullsend.py on` for each of the goal's workspaces, and "Change…" on something Chief decided asks Chief for the other choices first: explain them, and change nothing until the user picks.
 
 ## Full send
 

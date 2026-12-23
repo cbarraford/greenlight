@@ -572,7 +572,7 @@ final class UITestServer {
         switch name {
             case "floor":
                 let to = req["to"] as? String ?? "basement"
-                if to == "center" || to == "greenlight" || to == "tower" {
+                if to == "center" || to == "greenlight" || to == "mezzanine" {
                     if !app.upstairs { app.followUp() }  // as the app's own switches up: Center rings the tab's workspace
                     app.show()
                     app.pageFloor(to == "center" ? "greenlight" : to, of: app.primaryCenter)
@@ -596,7 +596,7 @@ final class UITestServer {
                 guard m.items[i].isEnabled else { return done(["ok": true, "enabled": false]) }
                 m.performActionForItem(at: i)
                 done(["ok": true, "enabled": true])
-            case "floorBar":  // --window W --to tower|greenlight|basement|pipe: W's title-bar floor control, as a click on it (the app's own paths)
+            case "floorBar":  // --window W --to mezzanine|greenlight|basement|pipe: W's title-bar floor control, as a click on it (the app's own paths)
                 guard let w = window(for: req["window"] as? String ?? "dashboard", app: app), let go = app.floorGo[ObjectIdentifier(w)]?.1
                 else { return done(["ok": false, "error": "no floor bar"]) }
                 go(req["to"] as? String ?? "basement")
@@ -1547,7 +1547,7 @@ extension UITestServer {
 
     /// A control's frame in window coordinates, found by its view (SwiftUI builds no accessibility tree without a client):
     /// "<Class>" the first view whose class name contains it, "<Class>#n" the n-th keyboard-focusable control in that
-    /// view (SwiftUI's KeyViewProxy, in the order SwiftUI made them): Floors#0–3 Tower, Center, Basement, Pipe; GlanceView#4–5 Center, Basement.
+    /// view (SwiftUI's KeyViewProxy, in the order SwiftUI made them): Floors#0–3 Mezzanine, Center, Basement, Pipe; GlanceView#4–5 Center, Basement.
     /// "<Class>~n": the n-th in reading order (top to bottom, then left to right; negative from the end), for a view whose
     /// controls come and go: InboxOverlay~-1 the inbox footer's Clear all, ~-2 the last Answered row's Ask again.
     /// "segment:n": the n-th of equal parts of the window's first segmented control. Wide labels move the segments: check what it chose.

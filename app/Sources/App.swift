@@ -339,7 +339,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             if e.type == .keyDown { if !e.isARepeat { c.voice.pttDown() } } else { c.voice.pttUp() }
             return nil
         }
-        floorMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] e in  // ⌘↑ up a floor (Pipe → Basement → Center → Tower → Pipe), ⌘↓ down, round the loop
+        floorMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] e in  // ⌘↑ up a floor (Pipe → Basement → Center → Mezzanine → Pipe), ⌘↓ down, round the loop
             if let self, let panel = self.palettePanel, panel.isVisible, e.window === panel {
                 return self.paletteModel.handleKey(e) ? nil : e
             }
@@ -1267,9 +1267,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             paletteRun(paletteTargetTermWeb(), arg.map { [id, $0] } ?? [id])
         case let .appAction(id):
             switch id {
-            case "goCenter", "goTower":  // up to the second Center it opened over (one that's up stays), its page on the floor named; else up from that Basement
+            case "goCenter", "goMezzanine":  // up to the second Center it opened over (one that's up stays), its page on the floor named; else up from that Basement
                 let l = l1Owning(paletteReturnWindow)
-                pageFloor(id == "goTower" ? "tower" : "greenlight", of: l ?? primaryCenter)
+                pageFloor(id == "goMezzanine" ? "mezzanine" : "greenlight", of: l ?? primaryCenter)
                 if let l { l1Up(l) } else { goUp(from: paletteTermWeb) }
             case "goBasement":  // over a visible Center: its own floor bar's way down (opens the sidebar if on the Pipe, rides on main, a second's to its own)
                 if let c = paletteCenter, c.isVisible, let go = floorGo[ObjectIdentifier(c)]?.1 { go("basement") }

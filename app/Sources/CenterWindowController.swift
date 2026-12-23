@@ -201,9 +201,9 @@ extension App {
         center.isPrimary ? mainWebs : [center.web]
     }
 
-    /// Tower and Center share a window: moves `center`'s page to `f` when it's one of the two. False: a floor below, another window's.
+    /// Mezzanine and Center share a window: moves `center`'s page to `f` when it's one of the two. False: a floor below, another window's.
     @discardableResult func pageFloor(_ f: String, of center: CenterWindowController) -> Bool {
-        guard f == "tower" || f == "greenlight" else { return false }
+        guard f == "mezzanine" || f == "greenlight" else { return false }
         center.web.dashboardJS.floor(f)
         return true
     }
