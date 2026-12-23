@@ -4914,6 +4914,19 @@ def _reportable(res):
     return res | {"rows": [r for r in res.get("rows") or [] if _showable(r)]}
 
 
+def _saved_for_report(gone=None):
+    """The last full scan, less the workspace `gone` names, for a report nothing was scanned for. When a saved row can't be
+    shown, a full scan is run instead, so its workspace isn't missing; if that fails, the rows that can be shown."""
+    saved, whole = _saved_scan()
+    if whole and all(map(_showable, saved["rows"])):
+        return (_drop_workspace_from_last(gone) if gone else None) or saved
+    try:
+        return scan_cli("report")
+    except Exception as e:  # noqa: BLE001 - offline, say: part of a report is better than none
+        print(f"greenlight.py: last.json is damaged and a new scan failed ({type(e).__name__}): some workspaces may be missing", file=sys.stderr)
+        return _reportable((_drop_workspace_from_last(gone) if gone else None) or _saved_scan()[0])
+
+
 def scan_main(argv):
     """scan / report / precheck (or no argument): scan, then print, report or gate on the result."""
     cmd, opts = scan_args(argv)
@@ -4924,11 +4937,7 @@ def scan_main(argv):
         print(f"greenlight.py: {e}", file=sys.stderr)
         if cmd != "report" or not (STATE / "last.json").exists():
             sys.exit(2)
-        if e.ambiguous:
-            res = _saved_scan()[0]
-        else:
-            res = _drop_workspace_from_last(opts["workspace"]) or _saved_scan()[0]
-        res, gone = _reportable(res), True
+        res, gone = _saved_for_report(None if e.ambiguous else opts["workspace"]), True
     if cmd == "precheck":
         precheck_cli(res)
     if cmd == "report":

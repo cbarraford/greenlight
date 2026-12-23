@@ -335,7 +335,7 @@ def test_an_odd_hidden_flag_hides_no_workspace(home, saved_by):
     for odd in ("false", "true", ["x"], {"a": 1}, 1):
         scan_id = flag(odd)
         assert shown_in(home, *args) == set(BRANCHES), odd
-        assert (home.json("last.json")["scan_id"] == scan_id) is (saved_by == "gone"), odd
+        assert home.json("last.json")["scan_id"] != scan_id, odd
     for value, shown in ((True, {"add-metrics", "retry-queue"}), (False, set(BRANCHES)), (None, set(BRANCHES))):  # these are whole: the file stands
         scan_id = flag(value)
         assert shown_in(home, *args) == shown and home.json("last.json")["scan_id"] == scan_id, value
@@ -441,22 +441,35 @@ def test_dropping_a_gone_workspace_loses_no_damaged_one(home):
     gone, damaged = home.worktree("retry-queue"), home.worktree("fix-auth")
     (home.path / "last.json").write_text(json.dumps(good | {"rows": [r | {"goal": 7} if r["name"] == "fix-auth" else r for r in good["rows"]]}))
     subprocess.run(["git", "-C", str(damaged), "worktree", "remove", "--force", str(gone)], check=True, env=home.env)
-    page = Path(home.run("greenlight", "report", "--workspace", str(gone)).stdout.strip()).read_text()
-    assert "add-metrics" in page and "retry-queue" not in page
+    assert shown_in(home, "--workspace", str(gone)) == {"fix-auth", "add-metrics"}
     home.run("greenlight", "scan", "--workspace", str(home.worktree("add-metrics")))
     assert {r["name"] for r in home.json("last.json")["rows"]} == {"fix-auth", "add-metrics"}
 
 
 @pytest.mark.parametrize("home", ["2026-12"], indirect=True)
-def test_a_report_for_a_gone_workspace_skips_broken_rows(home):
+def test_a_report_for_a_gone_workspace_misses_no_broken_row(home):
     home.run("greenlight", "scan")
     good = home.json("last.json")
     first, *rest = good["rows"]
     for odd in ({"rows": 1}, {"rows": None}, {"ts": "x"}, {"ts": 10 ** 30}, {"gone": [7]}, *({"rows": [first | bad, *rest]} for bad in (
-            {"id": ["a"]}, {"name": 7}, {"path": 7}, {"path": "a\0b"}, {"branch": None}, {"agent": None}, {"next": None}, {"mr": {"iid": 42}}))):
+            {"id": ["a"]}, {"name": 7}, {"path": 7}, {"path": "a\0b"}, {"branch": None}, {"agent": None}, {"next": None}, {"mr": {"iid": 42}}, {"card": 7}, {"goal": 7}, {"overlaps": "x"}, {"_base_next": "x"}))):
         (home.path / "last.json").write_text(json.dumps(good | odd))
-        page = Path(home.run("greenlight", "report", "--workspace", "/nowhere").stdout.strip()).read_text()
-        assert ("rows" in odd and not isinstance(odd["rows"], list)) or all(r["name"] in page for r in rest), odd
+        assert shown_in(home, "--workspace", "/nowhere") == set(BRANCHES), odd
+
+
+@pytest.mark.parametrize("home", ["2026-12"], indirect=True)
+def test_a_report_says_when_a_damaged_scan_cannot_be_replaced(home):
+    home.run("greenlight", "scan")
+    good = home.json("last.json")
+    (home.path / "last.json").write_text(json.dumps(good | {"rows": [r | {"goal": 7} if r["name"] == "fix-auth" else r for r in good["rows"]]}))
+    code = ("import sys, greenlight as g\nreal = g.scan_cli\n"
+            "def scan_cli(cmd, workspace=None, reuse=True):\n    if workspace is None: raise OSError('offline')\n    return real(cmd, workspace, reuse)\n"
+            "g.scan_cli = scan_cli\ng.scan_main(['report', '--workspace', '/nowhere'])")
+    p = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, cwd=SCRIPTS, env=home.env, timeout=120)
+    page = Path(p.stdout.strip()).read_text()
+    assert p.returncode == 0 and "some workspaces may be missing" in p.stderr
+    assert "add-metrics" in page and "retry-queue" in page
+    assert 7 in [r["goal"] for r in home.json("last.json")["rows"]], "the damaged file stays, so the next scan replaces it"
 
 
 @pytest.mark.parametrize("home", ["2026-12"], indirect=True)
