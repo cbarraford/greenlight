@@ -399,16 +399,24 @@ def _is_task(item: Any) -> bool:
     return isinstance(item, dict) and isinstance(item.get("id"), str)
 
 
+def _usable_links(links: Any) -> dict[str, Any]:
+    if not isinstance(links, dict):  # names listed without the {workspaces: ...} around them
+        links = {"workspaces": links} if isinstance(links, list) else {}
+    out = {k: v for k, v in links.items() if k not in ("mr", "issue", "chat") or not isinstance(v, dict | list)}
+    if "workspaces" in out:
+        names = out["workspaces"]
+        names = [names] if isinstance(names, str) else names if isinstance(names, list) else []
+        out["workspaces"] = [w for w in names if isinstance(w, str)]
+    return out
+
+
 def _usable(items: list[Any]) -> list[dict[str, Any]]:
     """The ledger's tasks, each with every field its readers count on (a hand-written one can lack some)."""
     out = []
     for t in filter(_is_task, items):
-        links = t.get("links")
-        if isinstance(links, list):  # names listed without the {workspaces: ...} around them
-            links = {"workspaces": [w for w in links if isinstance(w, str)]}
         defaults: dict[str, Any] = {"text": "", "source": "chat", "status": "open", "done_when": "manual", "history": []}
         out.append({**t, **{k: v for k, v in defaults.items() if not isinstance(t.get(k), type(v))},
-                    "links": links if isinstance(links, dict) else {}})
+                    "links": _usable_links(t.get("links"))})
         out[-1]["history"] = [h for h in out[-1]["history"] if isinstance(h, dict)]
     return out
 

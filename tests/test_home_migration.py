@@ -263,11 +263,76 @@ def test_old_tasks_go_through_their_life(home):
 @pytest.mark.parametrize("home", ["dirty"], indirect=True)
 def test_dirty_entries_are_named_not_run(home):
     listed = home.run("auto", "list").stdout
-    assert all(f"{n:24} broken" in listed for n in ("no-schedule", "no-prompt", "text", "nothing"))
+    assert all(f"{n:24} broken" in listed for n in ("no-schedule", "bad-cron", "no-prompt", "text", "nothing"))
     scan = home.run("greenlight", "scan")
     assert "ignoring adopt, audit" in scan.stderr and "my_own_note" not in scan.stderr
     checks = {c["check"]: c for c in json.loads(home.run("diag", "doctor", ok=False).stdout)["checks"]}
     assert checks["config_json"]["ok"] is True and checks["config_schema"]["state"] == "warnings"
+
+
+def rows_of(home, *args):
+    return {r["name"]: r for r in json.loads(home.run("greenlight", "scan", *args, "--json").stdout)["rows"]}
+
+
+@pytest.mark.parametrize("home", ["2026-12"], indirect=True)
+def test_a_scan_replaces_a_damaged_last_scan(home):
+    home.run("greenlight", "scan")
+    good, wt = home.json("last.json"), str(home.worktree("fix-auth"))
+    # as if it had been written by a newer scan: it must still not win over a real one
+    newer = good | {"scan_started_ns": 2 ** 62}
+    whole = next(r for r in good["rows"] if r["name"] == "fix-auth")
+    bad_rows = [1, {"id": "x"}, [{"id": ["a"], "name": "w", "next": {"step": "a", "owner": "b"}}],
+                *([whole | odd] for odd in ({"name": 7}, {"project": ["a"]}, {"mr": 7}, {"mr": {"iid": ["a"]}}, {"next": "x"}, {"card": ["a"]}))]
+    for args in ((), ("--workspace", wt)):
+        for rows in bad_rows:
+            (home.path / "last.json").write_text(json.dumps(newer | {"rows": rows}))
+            assert set(rows_of(home, *args)) >= {"fix-auth"}, rows
+            assert {r["name"] for r in home.json("last.json")["rows"]} == set(BRANCHES), rows
+        for odd in ({"scan_started_ns": "x"}, {"row_patches": 7}, {"row_patches": [{"id": ["a"]}, 3]}, {"dashboard_merges": [3]}, {"rows": None}):
+            (home.path / "last.json").write_text(json.dumps(good | odd))
+            rows_of(home, *args)
+
+
+@pytest.mark.parametrize("home", ["2026-12"], indirect=True)
+def test_a_report_for_a_gone_workspace_skips_broken_rows(home):
+    home.run("greenlight", "scan")
+    good = home.json("last.json")
+    first, *rest = good["rows"]
+    for odd in ({"rows": 1}, {"rows": None}, {"ts": "x"}, *({"rows": [first | bad, *rest]} for bad in (
+            {"id": ["a"]}, {"name": 7}, {"path": 7}, {"branch": None}, {"agent": None}, {"next": None}, {"mr": {"iid": 42}}))):
+        (home.path / "last.json").write_text(json.dumps(good | odd))
+        page = Path(home.run("greenlight", "report", "--workspace", "/nowhere").stdout.strip()).read_text()
+        assert ("rows" in odd and not isinstance(odd["rows"], list)) or all(r["name"] in page for r in rest), odd
+
+
+@pytest.mark.parametrize("home", ["2026-12"], indirect=True)
+def test_a_row_carried_over_a_failed_read_comes_from_a_whole_one(home):
+    """MR !42's own read fails: its last good row stands in, unless that one is broken."""
+    home.run("greenlight", "scan")
+    good = home.json("last.json")
+    glab = home.root / "bin" / "glab"
+    glab.write_text(glab.read_text().replace("url = sys.argv[-1]\n", "url = sys.argv[-1]\nif '/merge_requests/42' in url: sys.exit('HTTP 502 Bad Gateway')\n"))
+    for bad, title in (({}, "Kept"), ({"goal": 7}, None), ({"next": {"step": "ready", "owner": None}}, None)):
+        (home.path / "mr_cache.json").unlink(missing_ok=True)
+        rows = [r | {"mr": r["mr"] | {"title": "Kept"}} | bad if r["name"] == "fix-auth" else r for r in good["rows"]]
+        (home.path / "last.json").write_text(json.dumps(good | {"rows": rows}))
+        row = rows_of(home)["fix-auth"]
+        assert row["_stale_forge"] and (row["mr"] or {}).get("title") == title
+
+
+@pytest.mark.parametrize("home", ["dirty"], indirect=True)
+def test_repairing_an_automation_does_not_start_it(home):
+    p = home.run("auto", "edit", "bad-cron", "--schedule", "0 3 * * *")
+    assert home.json("automations.json")["bad-cron"] == {"enabled": False, "schedule": "0 3 * * *", "prompt": "x"}
+    assert "--enabled" in p.stderr
+    assert f"{'bad-cron':24} off" in home.run("auto", "list").stdout
+    home.run("auto", "edit", "bad-cron", "--enabled")
+    assert home.json("automations.json")["bad-cron"]["enabled"] is True
+    before = home.json("automations.json")
+    for cron in ("often", "0 99 * * *", "0 3 * *"):
+        p = home.run("auto", "edit", "bad-cron", "--schedule", cron, ok=False)
+        assert p.returncode and "invalid schedule" in p.stderr and "Traceback" not in p.stderr
+    assert home.json("automations.json") == before
 
 
 # ---- torn files: a crash mid-write, or JSON of the wrong shape
@@ -373,6 +438,21 @@ def test_odd_task_fields_outlive_other_writes(gl_home):
         assert json.loads(f.read_text())["tasks"][0]["unreadable"] == [*kept, {"history": "called the vendor"}]
 
 
+@pytest.mark.parametrize("home", ["2026-12"], indirect=True)
+def test_odd_links_inside_a_task_are_listed_and_kept(home):
+    odd = [{"id": f"t-0000000{i}", "text": f"Task {i}", "links": links} for i, links in enumerate((
+        {"workspaces": 7}, {"workspaces": "fix-auth"}, {"workspaces": [["a"], "fix-auth", None]}, {"workspaces": {"a": 1}, "mr": ["!42"], "issue": {}}))]
+    (home.path / "tasks.json").write_text(json.dumps({"tasks": odd}))
+    listed = home.run("tasks", "list", "--all").stdout.splitlines()
+    assert ["fix-auth" in line for line in listed] == [False, True, True, False]
+    assert [t["id"] for t in json.loads(home.run("tasks", "list", "--ws", "fix-auth", "--json").stdout)] == [odd[1]["id"], odd[2]["id"]]
+    for t in odd:
+        home.run("tasks", "show", t["id"])
+        home.run("tasks", "note", t["id"], "Seen")
+        home.run("tasks", "close", t["id"])
+    assert [t["links"] for t in home.json("tasks.json")["tasks"]] == [t["links"] for t in odd]
+
+
 def test_a_task_write_stops_when_the_ledger_cannot_be_read_again(gl_home):
     import tasks
     f = gl_home / "tasks.json"
@@ -396,6 +476,7 @@ def test_tick_starts_only_whole_automations(gl_home):
     due = {"schedule": "* * * * *"}
     (gl_home / "automations.json").write_text(json.dumps({
         "no-prompt": due, "text": "off", "nothing": None, "no-schedule": {"prompt": "p"}, "bad-cron": {"schedule": "x", "prompt": "p"},
+        "odd-model": due | {"prompt": "p", "model": ["x"]},
         "good": due | {"prompt": "p"}}))
     with mock.patch.object(auto, "spawn") as spawn:
         auto.tick()
@@ -405,14 +486,15 @@ def test_tick_starts_only_whole_automations(gl_home):
 def test_an_edit_that_repairs_an_automation_leaves_it_off(gl_home, monkeypatch, capsys):
     import auto
     (gl_home / "automations.json").write_text(json.dumps({
-        "daily": False, "half": {"schedule": "* * * * *"}, "nothing": None, "wanted": {"enabled": True}, "mine": {"schedule": "0 3 * * *", "prompt": "p"}}))
-    for name in ("daily", "half", "nothing", "wanted", "mine"):
+        "daily": False, "half": {"schedule": "* * * * *"}, "nothing": None, "bad-hour": {"schedule": "0 99 * * *", "prompt": "p"},
+        "wanted": {"enabled": True}, "mine": {"schedule": "0 3 * * *", "prompt": "p"}}))
+    for name in ("daily", "half", "nothing", "bad-hour", "wanted", "mine"):
         monkeypatch.setattr("sys.argv", ["auto.py", "edit", name, "--schedule", "* * * * *", "--prompt", "p"])
         auto.main()
     capsys.readouterr()
     saved = json.loads((gl_home / "automations.json").read_text())
     on = {name for name, a in saved.items() if a["enabled"]}
-    assert len(saved) == 5 and on == {"wanted", "mine"}, "unless its own entry says it's on"
+    assert len(saved) == 6 and on == {"wanted", "mine"}, "unless its own entry says it's on"
 
 
 def test_a_damaged_run_record_hides_no_other(gl_home, monkeypatch, capsys):
@@ -443,6 +525,6 @@ def test_a_receipt_counts_only_for_a_commit_it_names(gl_home):
 
 def test_a_scan_file_whose_rows_are_no_list_reads_as_empty(gl_home):
     import ws_state
-    for text in ('{"rows": 1}', "[]", '{"rows": ["x", {"id": "1"}]}'):
+    for text in ('{"rows": 1}', "[]", '{"rows": ["x", {"id": "1"}, {"id": 7, "name": "a"}, {"id": "1", "name": ["a"]}, {"id": "1", "name": "a", "card": ["x"]}]}'):
         (gl_home / "last.json").write_text(text)
         assert ws_state._scan_rows() == [] and ws_state.current_key("fix-auth") == "fix-auth"

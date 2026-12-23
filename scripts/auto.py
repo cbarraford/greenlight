@@ -91,8 +91,9 @@ def load():
 
 
 def runnable(a):
-    """An entry with what a run needs (a hand edit can leave one without)."""
-    return isinstance(a, dict) and isinstance(a.get("schedule"), str) and (a.get("kind") == "orchestrator" or isinstance(a.get("prompt"), str))
+    """An entry with what a run needs (a hand edit can leave one without, or with a schedule cron can't read)."""
+    return (isinstance(a, dict) and valid_cron(a.get("schedule")) and (a.get("kind") == "orchestrator" or isinstance(a.get("prompt"), str))
+            and all(isinstance(a.get(k), str | None) for k in ("provider", "model")))
 
 
 def run_line(r):
@@ -148,12 +149,21 @@ def field(spec, lo, hi):
 def due(cron, t):
     """Does a 5-field cron match struct_time t (to the minute)?"""
     m, h, dom, mon, dow = cron.split()
+    minutes, hours, months = field(m, 0, 59), field(h, 0, 23), field(mon, 1, 12)  # all read, so a bad one fails at any time
     dow_vals = field(dow, 0, 7)
     if 7 in dow_vals:
         dow_vals.add(0)
     ok_dom, ok_dow = t.tm_mday in field(dom, 1, 31), (t.tm_wday + 1) % 7 in dow_vals
     day = (ok_dom and ok_dow) if "*" in (dom, dow) else (ok_dom or ok_dow)  # cron: both restricted → either matches
-    return t.tm_min in field(m, 0, 59) and t.tm_hour in field(h, 0, 23) and t.tm_mon in field(mon, 1, 12) and day
+    return t.tm_min in minutes and t.tm_hour in hours and t.tm_mon in months and day
+
+
+def valid_cron(cron):
+    try:
+        due(cron, time.localtime())
+    except (AttributeError, TypeError, ValueError):
+        return False
+    return True
 
 
 def alive(name):
@@ -557,7 +567,7 @@ def main():
     if cmd == "list":
         for n, a in autos.items():
             if not runnable(a):
-                print(f"{n:24} broken: needs a schedule and a prompt (auto.py show {n})")
+                print(f"{n:24} broken: check its schedule, prompt, provider and model (auto.py show {n})")
                 continue
             orch = a.get("kind") == "orchestrator"
             print(f"{n:24} {'on ' if a.get('enabled', True) else 'off'}  {a['schedule']:15} {'tick' if orch else provider(a):8}"
@@ -580,10 +590,13 @@ def main():
             a.pop("kind", None)
         if not a.get("schedule") or not (a.get("prompt") or a.get("kind") == "orchestrator"):
             sys.exit("--schedule and --prompt (or --orchestrator) are required")
-        due(a["schedule"], time.localtime())  # fails loudly on a bad cron
+        if not valid_cron(a["schedule"]):
+            sys.exit(f"{name}: invalid schedule {a['schedule']!r}: use five cron fields, like '0 3 * * *'")
         autos[name] = a
         save(autos)
         print(json.dumps({name: a}, indent=2))
+        if cmd == "edit" and not runnable(had) and runnable(a) and not a["enabled"]:
+            print(f"{name} was broken, so it stays off: auto.py edit {name} --enabled starts it", file=sys.stderr)
     elif cmd == "show":
         print(json.dumps(autos[name]) if name in autos else sys.exit(f"{name}: no such automation"))
     elif cmd == "rm":
