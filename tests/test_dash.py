@@ -1678,8 +1678,8 @@ with mock.patch.object(dash, "live_agents", return_value={"w-ua": ({"displayName
     _ua_bak = (dash.greenlight.STATE / "last.json").read_text()
     (dash.greenlight.STATE / "last.json").write_text(json.dumps(_ua_snap))
     try:
-        _ua_mr = dash.snapshot()["pucks"][0]["mr"]
-        assert _ua_mr["updated_at"] == "2026-11-04T21:09:04Z" and _ua_mr["merged_at"] == "2026-11-04T20:00:00Z"  # merged_at: the Loft's "Shipped lately"
+        assert dash.snapshot()["pucks"][0]["mr"]["updated_at"] == "2026-11-04T21:09:04Z"
+        assert dash.snapshot()["pucks"][0]["mr"]["merged_at"] == "2026-11-04T20:00:00Z"  # the Loft's "Shipped lately"
     finally:
         (dash.greenlight.STATE / "last.json").write_text(_ua_bak)
 print("dash usage integration ok")

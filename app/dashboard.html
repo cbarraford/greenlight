@@ -5461,7 +5461,7 @@ function goalAsk(p, shown, ask, about){ post({cmd: "askChief", name: p?.name || 
 function loftDecision(it, goal, primary, alone){  // one decision, answered here when a click is enough; the queue has the rest (a confirm, a reply, its detail)
   const id = "td-" + cssId(it.key), open = () => window.mc.queue(true, it.key), can = it.actions.some(a => a.danger || a.disabled || a.keep) ? [] : it.actions;  // half a choice is worse than none: the queue shows it whole
   const s = can.findIndex(a => a.suggested), safe = s > 2 ? [...can.slice(0, 2), can[s]] : can.slice(0, 3), sug = Math.min(s, 2), left = can.length - safe.length;
-  const run = a => { ui.loftAt = Date.now(); dqAnswered(it, a.label); if (a.run() === false) dqUnanswer(it.key); else dqResolve(it) };
+  const run = a => { ui.loftAt = Date.now(); if (!dqStill(it)) return; dqAnswered(it, a.label); if (a.run() === false) dqUnanswer(it.key); else dqResolve(it) };
   const p = goal?.every.find(p => askOn(it, p)) || goal?.live[0], plain = t => String(t || "").replace(/\*\*|`/g, "").replace(/^[.…\s]+|\s*Next: none\.?\s*$/g, ""), land = it.tier === "land";
   const why = it.tier === "agent" || /^your move$/i.test(it.text || "") ? it.note : it.text || it.note;
   return h("section", {class: "lftcard", "aria-label": it.title},
@@ -6084,9 +6084,15 @@ function askState(p){
    Choosing an option, End chat, a permission prompt, the agent crashing, or a long stretch of work (CHAT_KEEP) ends the chat. */
 const ASK_RETRY = 20000;  // ms before a failed question fetch tries again
 const CHAT_KEEP = 10 * 60000, CHAT_MAX = 12;  // ms a chat lasts after your last message, keystroke or its reply (a task you answered in words that runs longer doesn't come back as a reply); entries kept
+function askNow(name){ const p = puckOf(name), rs = ui.ask[name]?.resp || {}; return JSON.stringify([p?.agent && askKey(p), rs.kind, rs.question, rs.said, rs.kind === "menu" && [arr(rs.options).map(o => [o.key, o.label, o.detail]), askSigs(rs)]]) }  // a prompt's options are only suggestions, which can come late
+function stillAsked(asks, name){  // an answer goes to whatever its agent asks now, by name, so it goes only if that's still what the click saw: what came during its press is taken first (afterPress)
+  const was = asks(); takeOwed(); if (asks() === was) return true;
+  note("Your answer wasn't sent", `${name} moved on while you clicked. Check what it asks now.`); return false;
+}
 function sendAnswer(name, text, said, batch, shown, pick){  // said: in a chat, the agent's messages this one replies to; batch: every question of a picker at once; shown: what to call it (an option's label, not its key); pick: a menu option's key, not typed words
-  const st = ui.ask[name];
+  let st = ui.ask[name];
   if (!st || st.sending || text == null || !String(text).trim()) return false;
+  if (!stillAsked(() => askNow(name), name) || !(st = ui.ask[name]) || st.sending) return false;  // the host can't tell: the next menu has a key 1 too
   st.sending = true; st.err = null; st.errAt = 0; st.failed = false; st.sentText = text; st.pick = !!pick; st.batch = batch || null; st.pend = said ? [...said, {who: "you", text}] : null;
   if (said && st.chat) st.chat.tried = true;  // even if it fails, the picker may be gone: the chat stays to try again
   const p = ui.answering === name && !ui.page && puckOf(name);  // the answer sheet (from a hex's card, a row or an agent card): its hex or row leaves with it
@@ -6117,16 +6123,18 @@ function answerNoteEl(){
     h("span", {class: "anm"}, bad ? `${n.name} didn't get ${n.what}: ${short(String(n.err || ""), 160).replace(/\.$/, "")}.` : n.state === "sending" ? `Sending ${n.what} to ${n.name}…` : `Sent ${n.what} to ${n.name}.`),
     bad ? h("button", {type: "button", class: "btn sm", onclick: () => { const st = ui.ask[n.name], p = puckOf(n.name);
       if (!st || st.sending || st.sentText == null || st.key !== n.key || !p || !asking(p)) { ui.answerNote = null; return render() }  // it moved on to another question: nothing to retry
-      ui.answerNote = {...n, state: "sending", err: null}; sendAnswer(n.name, st.sentText, null, st.batch, null, st.pick); document.getElementById("ahead")?.focus() }}, "Retry") : null);
+      ui.answerNote = {...n, state: "sending", err: null}; if (!sendAnswer(n.name, st.sentText, null, st.batch, null, st.pick)) { ui.answerNote = null; render() } document.getElementById("ahead")?.focus() }}, "Retry") : null);
 }
 /* Several questions in one picker (Claude Code's AskUserQuestion, agy's ask_question; or one multi-select): a tab each, then
    Review and one Send answers (dash.py answer --batch). A pick on a one-of question opens the next. Digits pick, ←/→ move, ⌘↵ sends. */
 function qOpts(q){ return arr(q.options).map(o => typeof o === "string" ? {label: o, detail: ""} : {label: String((o && o.label) || ""), detail: String((o && o.description) || "")}).filter(o => o.label) }
+const askQs = rs => arr(rs?.questions).filter(q => q && q.question && qOpts(q).length).slice(0, 4);  // the ones the picker draws
+const askSigs = rs => askQs(rs).map(q => JSON.stringify([q.header, q.question, !!q.multiSelect, qOpts(q).map(o => [o.label, o.detail])]));  // field by field: the app sends the keys in any order
 function batchQs(st){
-  const rs = st.resp || {}, qs = arr(rs.questions).filter(q => q && q.question && qOpts(q).length).slice(0, 4);
+  const rs = st.resp || {}, qs = askQs(rs);
   return rs.kind === "menu" && !st.chat && (qs.length > 1 || (qs.length === 1 && !!qs[0].multiSelect)) ? qs : null;
 }
-const bState = st => st.b ||= {step: 0, picks: {}, other: {}};
+const bState = st => st.b ||= {step: 0, picks: {}, other: {}, qs: askSigs(st.resp)};
 const bOther = (b, i) => String(b.other[i] || "").trim();
 const bDone = (b, i) => arr(b.picks[i]).length > 0 || !!bOther(b, i);
 const nAns = n => n === 1 ? "1 answer" : `${n} answers`;
@@ -8754,12 +8762,13 @@ function dqAgentItem(p){
   return {key: "w:" + p.name, sig: [a.since, a.last].join("|"), tier: "agent", glyph: "needs-fill", tone: "--orange", title: mrTitle(p),
     text: String(rs.question || agentAsk(p) || "Waiting on you."), meta: `${agentMeta(a.type).name} is waiting · ${p.name}`, ts: since(a.since) / 1000, ws: p.name, path: p.path,
     loading: !!st.loading, actions: arr(rs.options).map(o => ({label: String(o.label), detail: o.detail, run: () => sendAnswer(p.name, menu ? o.key : o.label, null, null, null, menu)})),
-    reply: t => sendAnswer(p.name, t)};
+    now: () => askNow(p.name), reply: t => sendAnswer(p.name, t)};
 }
 function dqDriftItem(p){
   const d = p.steward_drift, what = d.kind === "target_changed" ? `Target changed to ${d.target || "?"}` : `Head changed to ${String(d.sha || "").slice(0, 8)}`;
   return {key: "d:" + p.name, sig: [d.kind, d.sha, d.target].join("|"), tier: "drift", glyph: "alert", tone: "--orange", title: mrTitle(p),
     text: `${what}. Steward paused until you confirm it should keep watching this MR to merge.`, meta: `Steward paused · ${p.name}`, ts: num(d.ts), ws: p.name, path: p.path,
+    now: () => { const d = puckOf(p.name)?.steward_drift; return d ? [d.kind, d.sha, d.target].join("|") : "" },
     actions: [{label: "Confirm and keep watching", run: () => post({cmd: "steward", op: "confirm", name: p.name})},
       {label: "Stop watching", run: () => post({cmd: "steward", op: "off", name: p.name})}]};
 }
@@ -8857,6 +8866,7 @@ function dqCur(items){  // the selected item: its key, else the one now at its p
 }
 // answeredKeys holds key + "\n" + sig: a drift that changes again after its answer is a second decision
 function dqAnswered(it, said){ const r = ui.dq.round; if (!r) return; r.answeredKeys.add(it.key + "\n" + it.sig); if (it.key.startsWith("q:")) r.sent[it.key] = {...it, said: said ?? r.sent[it.key]?.said} }  // sent: a ping's row, shown as sending until it lands
+const dqStill = it => !it.now || stillAsked(it.now, it.ws);  // before it's recorded as answered or its draft goes: an emptied round logs on the way. now: what an item answered by its workspace's name asks; a ping or an approval goes by its own id
 function dqUnanswer(key, r = ui.dq.round){ const last = r && [...r.answeredKeys].filter(k => k.startsWith(key + "\n")).pop(); if (last) r.answeredKeys.delete(last) }  // its latest action failed: an earlier one that went through stays
 /* a ping answered from the queue is on its way until Core.answer says where it went (mc.answerState): a round whose last answers
    are still sending is logged once they land, and one that failed comes back to retry, counted as no answer (verify send-back) */
@@ -8969,6 +8979,7 @@ function dqPick(i){
   if (a.danger && !(armed && armed.key === it.key && armed.i === i)) {  // the first press only arms it
     clearTimeout(ui.dq.armT); ui.dq.armed = {key: it.key, i}; ui.dq.armT = setTimeout(dqDisarm, DQ_ARM); syncQueue(); dqFocus(); return;
   }
+  if (!a.keep && !dqStill(it)) return dqDisarm();
   if (!a.keep || it.key.startsWith("a:")) dqAnswered(it, a.label);  // before run: a merge's act() renders, and an emptied round logs then (an approval stays until Chief's turn takes it, but it's answered)
   if (a.run() === false) { dqUnanswer(it.key); dqDisarm(); return }  // refused (an agent's last answer is still sending): not answered, and it stays
   if (!a.keep) dqResolve(it); else dqDisarm();
@@ -8978,7 +8989,7 @@ function dqSnoozeCur(){ const it = dqCur(dqItems()); if (!it || it.sending) retu
 function dqBasement(){ const it = dqCur(dqItems()); if (!it || !it.path) return; dqClose()  // as the page's Basement button: its agent's session first
   const r = ui.snap?.pucks.find(p => p.path === it.path)?.resume; post({cmd: "basement", path: it.path, resume: r && typeof r === "object" ? r : {}}) }
 function dqReply(){ const it = dqCur(dqItems()); if (!it || !it.reply) return; ui.dq.reply = true; syncQueue(); const i = document.getElementById("dq-reply"); if (i) i.focus() }
-function dqSend(it, text){ if (!String(text).trim()) return; delete ui.dq.drafts[it.key]; dqAnswered(it, String(text).trim());
+function dqSend(it, text){ if (!String(text).trim() || !dqStill(it)) return; delete ui.dq.drafts[it.key]; dqAnswered(it, String(text).trim());
   if (it.reply(String(text).trim()) === false) { dqUnanswer(it.key); return }  // refused (its last answer is still sending): not answered, and it stays
   dqResolve(it) }
 const KBD = k => h("kbd", {class: "dqk"}, k);
@@ -9648,6 +9659,11 @@ window.mc = {
       st.suggesting = false;
       if (!r.error && st.resp && st.resp.kind === "prompt" && !arr(st.resp.options).length) st.resp = {...st.resp, options: arr(r.options)};
       return render();
+    }
+    if (st.b && !r.error) {  // picks are kept by place: each goes along with its own question, and one whose question is gone goes too
+      const b = st.b, qs = askSigs(r), from = qs.map((q, i) => b.qs[i] === q ? i : b.qs.filter(x => x === q).length === 1 ? b.qs.indexOf(q) : -1), fresh = from.indexOf(-1);
+      const carry = was => Object.fromEntries(from.flatMap((j, i) => was[j] === undefined ? [] : [[i, was[j]]]));
+      Object.assign(b, {qs, picks: carry(b.picks), other: carry(b.other), step: fresh < 0 ? b.step : Math.min(b.step, fresh)});  // back at the first new one
     }
     st.loading = false; st.resp = r.error ? null : r; st.err = r.error || null; st.errAt = r.error ? Date.now() : 0;
     st.wantSug = !!r.suggest && !r.error;  // a model call: only once it's on screen (render), never for a prefetch

@@ -1678,6 +1678,176 @@ test("Loft: an agent's old menu never answers its new question", async page => {
     assert.deepEqual(p._errs, []);
   } finally { await p.close() }
 });
+test("Loft: a question that changes under the press never gets the old one's answer; an unrelated refresh keeps the click", async page => {
+  const p = await boot(page.context().browser(), {view: "loft"});
+  try {
+    const menu = question => p.evaluate(question => mc.asked({name: "ask", kind: "menu", question, options: [{key: "1", label: "Yes"}, {key: "2", label: "No"}]}), question);
+    const acts = () => p.$$eval(".lftcard .lftacts button", es => es.map(e => e.textContent));
+    const press = async (label, during) => {  // a real press, what the app sends during it, and the release
+      await p.hover(`.lftcard button:text-is("${label}")`); await p.mouse.down(); await during(); await p.mouse.up(); await p.waitForTimeout(50);
+    };
+    const s = loftSnap(), a = s.pucks[0].agent, board = () => { s.scanned++; return p.evaluate(s => mc.update(s), s) };
+    const sent = async () => (await posts(p, "answer")).map(m => [m.text, m.pick]);
+    const ask = async q => { await p.click(".lftcard button:has-text('Answer…')"); await menu(q); await p.keyboard.press("Escape"); await p.waitForTimeout(450) };
+    await board(); await ask("Run the tests?");
+    await press("Yes", () => { a.since += 60000; a.last = "Deploy it now?"; return board() });
+    assert.deepEqual(await sent(), [], "the old Yes went to the new question");
+    assert.deepEqual([await acts(), await p.textContent(".lftcard h3")], [["Answer…", "Ask Chief…"], "Deploy it now?"], "the new question waits, unanswered");
+    assert.match(await p.textContent(".toast"), /Your answer wasn't sent.*ask moved on/);
+    await p.waitForTimeout(450); await ask("Deploy it now?");
+    await press("Yes", () => menu("Drop the table?"));  // the same wait, read again: another menu
+    assert.deepEqual(await sent(), [], "the old Yes went to the menu read after it");
+    await p.waitForTimeout(450);
+    await press("No", () => { a.state = "working"; return board() });
+    assert.deepEqual(await sent(), [], "an answer went to an agent back at work");
+    a.state = "waiting"; await board(); await p.waitForTimeout(450);
+    await press("No", () => { s.pucks[1].goal = "Renamed"; return board() });
+    assert.deepEqual(await sent(), [["2", true]], "an unrelated refresh lost the click");
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("answer sheet: a question that changes under the press gets neither the old option nor the old words, and the draft stays", async page => {
+  const p = await boot(page.context().browser());
+  try {
+    const s = JSON.parse(JSON.stringify(SNAP)), a = s.pucks[0].agent, asked = over => p.evaluate(r => mc.asked(r), {name: "plan-a", ...over});
+    const press = async (sel, last) => { await p.hover(sel); await p.mouse.down(); a.since += 60000; a.last = last; s.scanned++; await p.evaluate(s => mc.update(s), s); await p.mouse.up(); await p.waitForTimeout(50) };
+    await p.evaluate(() => openAnswer("plan-a"));
+    await asked({kind: "menu", question: "Which one?", options: [{key: "1", label: "Left"}, {key: "2", label: "Right"}]});
+    await press(".sheet .aopts button:has-text('Left')", "Delete it?");
+    assert.deepEqual(await posts(p, "answer"), [], "the old option went to the new question");
+    await asked({kind: "prompt", question: "Delete it?", options: []});
+    await p.fill("#areply", "yes, delete it"); await press("#asend", "Push to main?");
+    assert.deepEqual(await posts(p, "answer"), [], "the old words went to the new question");
+    await asked({kind: "prompt", question: "Push to main?", options: []});
+    assert.equal(await p.inputValue("#areply"), "yes, delete it", "what you typed was lost");
+    await p.click("#asend");
+    assert.deepEqual((await posts(p, "answer")).map(m => m.text), ["yes, delete it"], "a click with nothing new under it sends");
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("answer sheet: picks for questions that change under the press aren't sent, then or by the next click", async page => {
+  const p = await boot(page.context().browser());
+  try {
+    const ask = qs => p.evaluate(qs => mc.asked({name: "plan-a", kind: "menu", question: "Two things", options: [], questions: qs.map(question => ({question, options: ["Yes", "No"]}))}), qs);
+    const fill = async () => { for (const i of [0, 1]) { await p.waitForTimeout(450); await p.click(`#aopt-${i}-0`) } await p.waitForTimeout(450) };
+    const send = async during => { await p.hover("#asend"); await p.mouse.down(); await during(); await p.mouse.up(); await p.waitForTimeout(50) };
+    await p.evaluate(() => openAnswer("plan-a")); await ask(["Run tests?", "Lint?"]); await fill();
+    await send(() => ask(["Drop the table?", "Force push?"]));
+    assert.deepEqual(await posts(p, "answer"), [], "old picks went to new questions");
+    assert.equal(await p.isDisabled("#asend"), true, "the old picks were carried into the new questions");
+    await fill(); await send(() => ask(["Drop the table?", "Force push?"]));
+    assert.equal((await posts(p, "answer")).length, 1, "the same questions read again lost the click");
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("answer sheet: when one of its questions changes under the press, only that one's answer goes, after a failed read too", async page => {
+  const p = await boot(page.context().browser());
+  try {
+    const ask = qs => p.evaluate(qs => mc.asked({name: "plan-a", kind: "menu", question: "Two things", options: [], questions: qs.map(question => ({question, options: ["Yes", "No"]}))}), qs);
+    await p.evaluate(() => openAnswer("plan-a")); await ask(["Run tests?", "Lint?"]);
+    await p.fill("#aother", "only the slow ones"); await p.click("#atab-1"); await p.waitForTimeout(450); await p.click("#aopt-1-0"); await p.waitForTimeout(450);
+    await p.hover("#asend"); await p.mouse.down(); await p.evaluate(() => mc.asked({name: "plan-a", error: "host busy"})); await ask(["Run tests?", "Force push?"]); await p.mouse.up(); await p.waitForTimeout(50);
+    assert.deepEqual(await posts(p, "answer"), [], "an old pick went to a new question");
+    assert.match(await p.textContent(".acount"), /1 of 2/);
+    await p.click("#atab-0"); assert.equal(await p.inputValue("#aother"), "only the slow ones", "the answer to the unchanged question was lost");
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("answer sheet: picks follow the questions drawn under the press, whatever the order of their fields or a question left out", async page => {
+  const p = await boot(page.context().browser());
+  try {
+    const q = question => ({question, header: "H", options: [{label: "Yes", description: "y"}, {label: "No", description: "n"}]}), none = {question: "No options", options: []};
+    const flip = q => ({options: q.options.map(o => ({description: o.description, label: o.label})), header: q.header, question: q.question});  // the same, its keys the other way round
+    const ask = questions => p.evaluate(questions => mc.asked({name: "plan-a", kind: "menu", question: "Two things", options: [], questions}), questions);
+    const press = async during => { await p.hover("#asend"); await p.mouse.down(); await during(); await p.mouse.up(); await p.waitForTimeout(50) };
+    await p.evaluate(() => openAnswer("plan-a")); await ask([none, q("A?"), q("B?")]);
+    for (const i of [0, 1]) { await p.click(`#aopt-${i}-0`); await p.waitForTimeout(450) }
+    await press(() => ask([none, q("A?"), q("C?")]));
+    assert.deepEqual([(await posts(p, "answer")).length, await p.isDisabled("#asend"), await p.textContent(".acount")], [0, true, "1 of 2 answered"], "B's answer was left on C");
+    await p.click("#aopt-1-1"); await p.waitForTimeout(450);
+    await press(() => ask([none, flip(q("A?")), flip(q("C?"))]));
+    assert.deepEqual((await posts(p, "answer")).map(m => JSON.parse(m.text).answers.map(a => [a.question, a.keys])), [[["A?", ["1"]], ["C?", ["2"]]]], "the same questions, their fields in another order, lost the click");
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("answer sheet: an answer goes along with its question when others come or go before it under the press", async page => {
+  const p = await boot(page.context().browser());
+  try {
+    const ask = qs => p.evaluate(qs => mc.asked({name: "plan-a", kind: "menu", question: "Two things", options: [], questions: qs.map(question => ({question, options: ["Yes", "No"]}))}), qs);
+    const press = async qs => { await p.hover("#asend"); await p.mouse.down(); await ask(qs); await p.mouse.up(); await p.waitForTimeout(450) };
+    await p.evaluate(() => openAnswer("plan-a")); await ask(["A?", "B?"]);
+    await p.click("#aopt-0-0"); await p.waitForTimeout(450); await p.fill("#aother", "only on Fridays");
+    await press(["C?", "A?", "B?"]);
+    assert.deepEqual([(await posts(p, "answer")).length, await p.textContent(".acount"), await p.textContent("#aq")], [0, "2 of 3 answered", "C?"]);
+    await p.click("#aopt-0-1"); await p.waitForTimeout(450);
+    await press(["B?", "C?"]);
+    assert.equal((await posts(p, "answer")).length, 0, "picks for three questions went to two");
+    await p.click("#asend");
+    assert.deepEqual((await posts(p, "answer")).map(m => JSON.parse(m.text).answers.map(a => [a.question, a.keys, a.text])), [[["B?", [], "only on Fridays"], ["C?", ["2"], ""]]]);
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("answer sheet: a chat message doesn't answer words that came under the press, and stays in the box", async page => {
+  const p = await boot(page.context().browser());
+  try {
+    const menu = (said, label = "Left") => p.evaluate(([said, label]) => mc.asked({name: "plan-a", kind: "menu", question: "Which one?", chat: "3", said, options: [{key: "1", label}]}), [said, label]);
+    await p.evaluate(() => openAnswer("plan-a")); await menu(""); await p.click("#achat"); await p.fill("#areply", "why not both?");
+    await p.hover("#asend"); await p.mouse.down(); await menu("Both would double the cost."); await p.mouse.up(); await p.waitForTimeout(50);
+    assert.deepEqual(await posts(p, "answer"), [], "it answered words nobody had read");
+    assert.equal(await p.inputValue("#areply"), "why not both?", "what you typed was lost");
+    await p.hover("#asend"); await p.mouse.down(); await menu("Both would double the cost.", "Up"); await p.mouse.up(); await p.waitForTimeout(50);
+    assert.deepEqual(await posts(p, "answer"), [], "it answered a menu nobody had read");
+    assert.equal(await p.inputValue("#areply"), "why not both?");
+    await p.click("#asend"); assert.deepEqual((await posts(p, "answer")).map(m => [m.text, m.chat]), [["why not both?", true]]);
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("answer sheet: Retry on an answer whose agent moves on under the press doesn't say Sending for ever", async page => {
+  const p = await boot(page.context().browser());
+  try {
+    const s = JSON.parse(JSON.stringify(SNAP)); s.pucks[1] = puck("plan-b", "Beta", "waiting");
+    const menu = name => p.evaluate(name => mc.asked({name, kind: "menu", question: "Which one?", options: [{key: "1", label: "Left"}, {key: "2", label: "Right"}]}), name);
+    await p.evaluate(s => { mc.update(s); openAnswer("plan-a") }, s); await menu("plan-a");
+    await p.click(".sheet .aopts button:has-text('Left')"); await menu("plan-b");
+    await p.evaluate(() => mc.answered({name: "plan-a", error: "host unreachable"}));
+    await p.hover(".anote button:has-text('Retry')"); await p.mouse.down();
+    s.pucks[0].agent.since += 60000; s.pucks[0].agent.last = "Delete it?"; s.scanned++;
+    await p.evaluate(s => mc.update(s), s); await p.mouse.up(); await p.waitForTimeout(50);
+    assert.equal((await posts(p, "answer")).length, 1, "the failed answer went to the new question");
+    assert.equal(await p.locator(".anote").count(), 0, "it still says Sending");
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("Desk round: an answer refused because its agent moved on under the press isn't counted, and a typed reply is kept", async page => {
+  const p = await boot(page.context().browser());
+  try {
+    const s = JSON.parse(JSON.stringify(SNAP)), a = s.pucks[0].agent, board = () => { s.scanned++; return p.evaluate(s => mc.update(s), s) };
+    await p.evaluate(() => { mc.decisions({pings: [], approvals: []}); dqOpenRound({settled: 0}) });
+    await p.evaluate(() => mc.asked({name: "plan-a", kind: "prompt", question: "Which one?", options: []}));
+    await p.fill("#dq-reply", "the left one"); await p.hover("#dq-reply"); await p.mouse.down();
+    a.since += 60000; a.last = "Delete it?"; await board(); await p.keyboard.press("Enter"); await p.mouse.up(); await p.waitForTimeout(50);
+    assert.deepEqual(await posts(p, "answer"), [], "the reply went to the new question");
+    assert.equal(await p.inputValue("#dq-reply"), "the left one", "what you typed was lost");
+    await p.evaluate(() => mc.asked({name: "plan-a", kind: "menu", question: "Delete it?", options: [{key: "1", label: "Yes"}, {key: "2", label: "No"}]}));
+    await p.hover("#dq button[data-i='0']"); await p.mouse.down(); a.state = "working"; await board(); await p.mouse.up(); await p.waitForTimeout(50);
+    assert.deepEqual(await posts(p, "answer"), [], "an answer went to an agent back at work");
+    assert.deepEqual((await posts(p, "roundDone")).map(m => m.answered), [0], "the round counted an answer that never went");
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("Loft: a Steward pause that changes under the press isn't confirmed unseen", async page => {
+  const p = await boot(page.context().browser(), {view: "loft"});
+  try {
+    const s = loftSnap(), base = s.pucks.find(x => x.name === "base"), at = sha => { base.steward_drift = {kind: "head_changed", sha, ts: 1}; s.scanned++; return p.evaluate(s => mc.update(s), s) };
+    const press = async during => { await p.hover(".lftcard button:text-is('Confirm and keep watching')"); await p.mouse.down(); await during(); await p.mouse.up(); await p.waitForTimeout(50) };
+    await at("aaaaaaaa11"); await press(() => at("bbbbbbbb22"));
+    assert.deepEqual(await posts(p, "steward"), [], "a head nobody saw was confirmed");
+    assert.match(await p.textContent(".lft"), /Head changed to bbbbbbbb/);
+    await p.waitForTimeout(450); await press(() => at("bbbbbbbb22"));
+    assert.deepEqual((await posts(p, "steward")).map(m => [m.op, m.name]), [["confirm", "base"]]);
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
 test("Loft: what Chief is asked keeps its \"don't act\" however long the decision", async page => {
   const p = await boot(page.context().browser(), {view: "loft"});
   try {
