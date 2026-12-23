@@ -45,7 +45,7 @@ jobs:
           }
           set -f  # Pass wildcards to Git so they match deleted files too.
           shared=(.github/workflows/tests.yml tests/answer_probe.js tests/test_uitest{,_l1,_palette,_relaunch}.py)
-          echo "app=$(changed app/ scripts/ "${shared[@]}")" >> "$GITHUB_OUTPUT"
+          echo "app=$(changed app/ scripts/ tests/ssh_loopback.py "${shared[@]}")" >> "$GITHUB_OUTPUT"
           # Reserve the Mac for app runtime, UI fixtures and app-facing scripts.
           # Hosted Swift checks still cover all scripts. Nightly runs the full UI suite.
           native=$(changed "${shared[@]}" app/{Sources,web,vendor}/ app/*.html app/{diff.js,kokoro.py} \
@@ -154,7 +154,7 @@ jobs:
       - &mac-compile
         name: Compile the Swift test binary
         run: swiftc "-j$(sysctl -n hw.ncpu)" -Onone -warnings-as-errors -strict-concurrency=targeted -DGREENLIGHT_TESTS app/Sources/*.swift app/Tests/*.swift -o "$RUNNER_TEMP/Greenlight-ci"
-      - name: Run Swift --unittest, --vimtest and --attachtest
+      - name: Run Swift --unittest, --vimtest, --attachtest and --sshtest
         timeout-minutes: 5
         env:
           GREENLIGHT_HOST: local
@@ -186,6 +186,7 @@ jobs:
           "$RUNNER_TEMP/Greenlight-ci" --unittest
           "$RUNNER_TEMP/Greenlight-ci" --vimtest
           "$RUNNER_TEMP/Greenlight-ci" --attachtest
+          python3 tests/ssh_loopback.py exec "$RUNNER_TEMP/Greenlight-ci" --sshtest
 
   macos-native-ui:
     name: macos-swift (native-ui-${{ matrix.name }})

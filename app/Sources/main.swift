@@ -11,6 +11,7 @@ var delegate: App {
 if uitest || unittest { sweepTestDomains() }
 #if GREENLIGHT_TESTS
 if CommandLine.arguments.contains("--vimtest") { vimTest() }
+if sshtest { sshTest() }
 if unittest {
     app.setActivationPolicy(.accessory)
     unitTest()

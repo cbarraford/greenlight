@@ -23,7 +23,9 @@ import WebKit
 
 let localDefault: String = { var b = [CChar](repeating: 0, count: 256); gethostname(&b, 255); return String(cString: b).components(separatedBy: ".")[0] }()  // "Local" in the Basement, until you rename it
 let uitest = CommandLine.arguments.contains("--uitest")
-let unittest = CommandLine.arguments.contains("--unittest")
+/// --sshtest: a --unittest process whose remote commands really run, over real ssh to a loopback sshd (tests/ssh_loopback.py exec).
+let sshtest = CommandLine.arguments.contains("--sshtest")
+let unittest = CommandLine.arguments.contains("--unittest") || sshtest
 /// --uitest: its own defaults, per process; GREENLIGHT_UITEST_SUITE (a dev.greenlight.uitest.* name) keeps them across a relaunch.
 let uitestSuiteKept: String? = ProcessInfo.processInfo.environment["GREENLIGHT_UITEST_SUITE"].flatMap {
     uitest && $0.range(of: #"^dev\.greenlight\.uitest\.[\w-]{1,64}$"#, options: .regularExpression) != nil ? $0 : nil
@@ -77,18 +79,19 @@ func shellPath(_ p: String) -> String {
 }
 
 let py = "GREENLIGHT_HOME=\(shellPath(greenlightHome)) GREENLIGHT_TMUX_SOCKET=\(shellQuote(tmuxSocketName)) python3 \(shellPath(greenlightCode))/scripts"  // + "/greenlight.py ..."
-let selftest = CommandLine.arguments.contains("--selftest") || CommandLine.arguments.contains("--attachtest") || unittest  // scratch chat session + transcript, see selfTest()
+let selftest = CommandLine.arguments.contains("--selftest") || CommandLine.arguments.contains("--attachtest") || (unittest && !sshtest)  // scratch chat session + transcript, see selfTest()
 /// --uitest as a Mac whose greenlight runs on a server (uitest.py's dual-host `server` session): GREENLIGHT_HOST is the
 /// fixture's remote, reached through its offline ssh shim (GREENLIGHT_SSH_BIN), and the Mac's side runs in the fixture's home.
 let uitestOnServer = uitest && ProcessInfo.processInfo.environment["GREENLIGHT_UITEST_SERVER"] == "1"
-/// The ssh every remote command, pane and tunnel runs: under uitestOnServer the fixture's offline shim (it refuses any other host).
-let sshBin = sshBinary(uitestOnServer: uitestOnServer, env: ProcessInfo.processInfo.environment)
+/// The ssh every remote command, pane and tunnel runs: under uitestOnServer the fixture's offline shim, under --sshtest ssh with
+/// only the loopback machine in its config (both refuse any other host).
+let sshBin = sshBinary(uitestOnServer: uitestOnServer || sshtest, env: ProcessInfo.processInfo.environment)
 func sshBinary(uitestOnServer: Bool, env: [String: String]) -> String {
     uitestOnServer ? env["GREENLIGHT_SSH_BIN"] ?? "/usr/bin/false" : "/usr/bin/ssh"
 }
 /// Greenlight runs on a server and this Mac rides beside it: the Mac's own scan, stream and trees. Never in a test run but
 /// uitestOnServer's, whose every command stays in its fixture.
-let macSide = macSideOn(host: host, uitest: uitest, selftest: selftest, uitestOnServer: uitestOnServer)
+let macSide = macSideOn(host: host, uitest: uitest, selftest: selftest || sshtest, uitestOnServer: uitestOnServer)
 func macSideOn(host: String, uitest: Bool, selftest: Bool, uitestOnServer: Bool) -> Bool {
     !isLocalHost(host) && !selftest && (!uitest || uitestOnServer)
 }

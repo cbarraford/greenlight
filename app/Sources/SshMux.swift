@@ -117,7 +117,7 @@ final class SshMux {
     }
 
     func warm(_ targetHost: String) {
-        guard !uitest && !unittest && !isLocalHost(targetHost) else { return }
+        guard !uitest && (!unittest || sshtest) && !isLocalHost(targetHost) else { return }
         let existing = slots[targetHost] ?? []
         if existing.contains(where: { ($0.state == .ready && $0.activePanes < Self.maxPanesPerMaster && Self.socketReady($0.sockPath)) || $0.state == .starting }) { return }
         if let failedAt = lastFail[targetHost], Date().timeIntervalSince(failedAt) < Self.failCooldown { return }
@@ -125,7 +125,7 @@ final class SshMux {
     }
 
     func acquire(host targetHost: String) -> Slot? {
-        guard !uitest && !unittest && !isLocalHost(targetHost) else { return nil }
+        guard !uitest && (!unittest || sshtest) && !isLocalHost(targetHost) else { return nil }
         for s in (slots[targetHost] ?? []) where s.state == .ready && !Self.socketReady(s.sockPath) {
             if s.activePanes > 0 { s.state = .draining } else { teardown(s) }
         }

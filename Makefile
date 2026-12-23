@@ -98,7 +98,7 @@ test-webkit: ## page tests on WebKit (matches macOS WKWebView), side by side
 	BROWSER=webkit $(PY) scripts/run_js_tests.py
 
 ifneq ($(DARWIN),)
-test-swift: ## compile and run offline Swift unit + vim tests (macOS)
+test-swift: ## compile and run offline Swift unit + vim tests, and the app's ssh against a loopback sshd (macOS)
 	@set -e; mkdir -p "$(SWIFT_MODULE_CACHE)"; \
 	if [ -n "$${UITEST_BINARY:-}" ] && [ -x "$${UITEST_BINARY:-}" ]; then \
 		bin="$$UITEST_BINARY"; \
@@ -112,7 +112,8 @@ test-swift: ## compile and run offline Swift unit + vim tests (macOS)
 		bin="$$tmp/Greenlight-test"; \
 	fi; \
 	"$$bin" --unittest && \
-	"$$bin" --vimtest
+	"$$bin" --vimtest && \
+	$(PY) tests/ssh_loopback.py exec "$$bin" --sshtest
 
 endif
 
