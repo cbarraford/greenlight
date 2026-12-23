@@ -3871,6 +3871,21 @@ def test_agy_permission_error_without_summary_blocks_edit():
     assert norm.denials == [{"tool_name": "edit_file", "tool_input": {"action": "edit_file", "parameters": {"Path": "/work/file"}}}]
 
 
+def test_agy_reply_shows_beside_a_denial():
+    norm = Norm()
+    done = norm.agy({"event": "result", "result": {"status": "SUCCESS", "response": "pong", "denied_actions": [{"action": "command"}]}})[-1]
+    assert done["ok"] and done["text"] == "pong" and norm.denials  # the reply, and still a card for what was denied
+
+    blank = Norm()
+    done_blank = blank.agy({"event": "result", "result": {"status": "SUCCESS", "response": "  \n", "denied_actions": [{"action": "command"}]}})[-1]
+    assert not done_blank["ok"] and "denied permission" in done_blank["text"] and blank.denials
+
+    streamed = Norm()
+    streamed.agy({"event": "step_update", "step_update": {"step_type": "agent_response", "text_delta": "streamed answer"}})
+    done_streamed = streamed.agy({"event": "result", "result": {"status": "SUCCESS", "response": "  \n", "denied_actions": [{"action": "command"}]}})[-1]
+    assert done_streamed["ok"] and done_streamed["text"] == "streamed answer" and streamed.denials
+
+
 def test_agy_command_with_distinct_cwd_is_blocked(tmp_path, monkeypatch):
     _isolate_approvals(tmp_path, monkeypatch)
     norm = Norm()

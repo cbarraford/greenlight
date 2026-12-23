@@ -1,6 +1,8 @@
 """Unit tests for scripts/agent_hook.py: shell segmentation, git bypass detection, and Claude/Antigravity hooks."""
 import io
 import json
+import os
+import pwd
 import subprocess
 from unittest import mock
 
@@ -66,6 +68,93 @@ def test_short_flags_and_detect_hook_bypass_edge_cases():
     # Blocked commands via wrappers, pipelines, and short flags
     assert agent_hook.detect_hook_bypass("FOO=1 env git commit -an -m msg") is not None
     assert agent_hook.detect_hook_bypass("ls && /usr/local/bin/git push origin main --no-verify") is not None
+
+
+def test_deleting_the_real_greenlight_home_is_blocked(tmp_path, monkeypatch):
+    """Strings only: nothing here ever runs."""
+    home = tmp_path / "home"
+    (home / ".greenlight").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    env = {"HOME": str(home), "GREENLIGHT_HOME": str(home / ".greenlight")}
+    wiped_a_live_install = """cat > /tmp/t.py <<'E'
+print("it's a test")
+E
+python3 -m pytest -q tests/test_x.py 2>&1 | tail -4; git status --short; rm -rf "$GREENLIGHT_HOME\""""
+    blocked = [
+        wiped_a_live_install, 'rm -rf "${GREENLIGHT_HOME}"', "rm -rf ${GREENLIGHT_HOME:?}",
+        'rm -rf "${GREENLIGHT_HOME:?must be set}"', 'rm -rf "${GREENLIGHT_HOME:-$(mktemp -d)}"',
+        'rm -rf "${GREENLIGHT_HOME:-${TMPDIR}}"', 'rm -rf "${GREENLIGHT_HOME}"/*',
+        'rm -rf "${GREENLIGHT_HOME}"/**', "rm -rf ~/.greenlight/*/",
+        'rm -rf /tmp/foo#bar "$GREENLIGHT_HOME"',
+        "rm -fr ~/.greenlight/", "rm -r -f $HOME/.greenlight", "/bin/rm --recursive ~/.greenlight*", "sudo rm -Rf ~", "rm -rf /*",
+        f"rm -rf \\\n  {home}/.greenlight", f"rm -rf {home}/.green\\\nlight",
+        """bash -c 'rm -rf "$GREENLIGHT_HOME"'""", """bash -c 'rm -rf "${GREENLIGHT_HOME:?must be set}"'""",
+        "(cd /tmp && rm -rf $GREENLIGHT_HOME)",
+        'export GREENLIGHT_HOME="${GREENLIGHT_HOME:-$(mktemp -d)}"; pytest; rm -rf "$GREENLIGHT_HOME"',
+        "( export GREENLIGHT_HOME=$(mktemp -d); pytest )\nrm -rf $GREENLIGHT_HOME",
+    ]
+    for cmd in blocked:
+        assert agent_hook.detect_home_delete(cmd, env), cmd
+        assert agent_hook.detect_home_delete(cmd, {"HOME": str(home)}), cmd  # unset: scripts fall back to ~/.greenlight
+    for cmd in ("rm -rf /tmp/gl-test", 'T=$(mktemp -d); rm -rf "$T"', 'for d in a b; do rm -rf "$d"/*; done', "rm -f ~/.greenlight/x.json",
+                "rm -rf ~/.greenlight/diag/profiles", "rm -rf ~/.greenlight-old", "rm -rf build ./dist", "docker run --rm -it ~", "ls ~/.greenlight",
+                "which rm\ncp -r ~/.greenlight /tmp/backup", "# do not use rm\ngrep -r foo ~/.greenlight", ""):
+        assert agent_hook.detect_home_delete(cmd, env) is None, cmd
+
+    # Spaces, brackets, custom GREENLIGHT_HOME, symlinked ~/.greenlight, and environ["HOME"] distinct from os.environ["HOME"]
+    spaced_home = tmp_path / "Jane Doe"
+    (spaced_home / ".greenlight").mkdir(parents=True)
+    spaced_env = {"HOME": str(spaced_home), "GREENLIGHT_HOME": str(spaced_home / ".greenlight")}
+    assert agent_hook.detect_home_delete(f'rm -rf "{spaced_home}/.greenlight"', spaced_env)
+    assert agent_hook.detect_home_delete(f"rm -rf {str(spaced_home).replace(' ', r'\ ')}/.greenlight", spaced_env)
+    assert agent_hook.detect_home_delete(f"""bash -c 'rm -rf "{spaced_home}/.greenlight"'""", spaced_env)
+    assert agent_hook.detect_home_delete("rm -rf $HOME/.greenlight", {"HOME": str(spaced_home)})
+    assert agent_hook.detect_home_delete('rm -rf "/tmp/my home/other"', {"HOME": "/tmp/my"}) is None
+
+    bracket_home = tmp_path / "work[1]" / ".greenlight"
+    bracket_home.mkdir(parents=True)
+    bracket_env = {"HOME": str(home), "GREENLIGHT_HOME": str(bracket_home)}
+    assert agent_hook.detect_home_delete('rm -rf "$GREENLIGHT_HOME"', bracket_env)
+    assert agent_hook.detect_home_delete('rm -rf "$GREENLIGHT_HOME"/*', bracket_env)
+    assert agent_hook.detect_home_delete(f'rm -rf "{bracket_home}"', bracket_env)
+
+    sym_home = tmp_path / "symhome"
+    live_dir = tmp_path / "live_data"
+    sym_home.mkdir()
+    live_dir.mkdir()
+    (sym_home / ".greenlight").symlink_to(live_dir)
+    sym_env = {"HOME": str(sym_home), "GREENLIGHT_HOME": str(sym_home / ".greenlight")}
+    assert agent_hook.detect_home_delete('rm -rf "$HOME"', sym_env)
+    assert agent_hook.detect_home_delete("rm -rf ~", sym_env)
+    assert agent_hook.detect_home_delete(f'rm -rf "{live_dir}"', sym_env)
+    assert agent_hook.detect_home_delete("rm -rf ~/.greenlight-old", sym_env) is None
+
+    # Symlink + .. in GREENLIGHT_HOME resolves POSIX-style (not lexically via normpath)
+    srv_sub = tmp_path / "srv" / "app" / "subdir"
+    srv_live = tmp_path / "srv" / "app" / "live"
+    srv_sub.mkdir(parents=True)
+    srv_live.mkdir(parents=True)
+    (tmp_path / "link").symlink_to(srv_sub)
+    dotdot_env = {"HOME": str(home), "GREENLIGHT_HOME": f"{tmp_path / 'link'}/../live"}
+    assert agent_hook.detect_home_delete('rm -rf "$GREENLIGHT_HOME"', dotdot_env)
+    assert agent_hook.detect_home_delete(f'rm -rf "{srv_live}"', dotdot_env)
+    assert agent_hook.detect_home_delete(f'rm -rf "{tmp_path / "live"}"', dotdot_env) is None
+
+    # Trailing /. and /.. in GREENLIGHT_HOME resolve to realpath without adding a bogus ancestor prefix
+    assert agent_hook.detect_home_delete(f'rm -rf "{srv_live}"', {"HOME": str(home), "GREENLIGHT_HOME": f"{srv_live}/."})
+    sub_dotdot_env = {"HOME": str(home), "GREENLIGHT_HOME": f"{srv_sub}/.."}
+    assert agent_hook.detect_home_delete(f'rm -rf "{srv_sub.parent}"', sub_dotdot_env)
+    assert agent_hook.detect_home_delete(f'rm -rf "{srv_sub}"', sub_dotdot_env) is None
+
+    # ~username expansion still works when environ["HOME"] is set
+    pw = pwd.getpwuid(os.getuid())
+    user_env = {"HOME": pw.pw_dir, "GREENLIGHT_HOME": os.path.join(pw.pw_dir, ".greenlight")}
+    assert agent_hook.detect_home_delete(f"rm -rf ~{pw.pw_name}/.greenlight", user_env)
+
+    monkeypatch.setenv("GREENLIGHT_HOME", env["GREENLIGHT_HOME"])
+    code, message = agent_hook.handle_claude_pre_bash({"tool_input": {"command": wiped_a_live_install}})
+    assert code == 2 and message.startswith("Blocked: ")
+    assert agent_hook.handle_agy_pre_tool({"toolCall": {"args": {"CommandLine": wiped_a_live_install}}})["decision"] == "deny"
 
 
 def test_read_payload_and_run_cmd_error_handling(tmp_path):
