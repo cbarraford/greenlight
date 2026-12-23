@@ -33,9 +33,9 @@ def _verify_tag(r: dict[str, Any]) -> str:
     v = (r.get("mr") or {}).get("verify")
     if not v:
         return ""
-    st = "stale" if v.get("stale") and v.get("verdict") == "pass" else v.get("verdict") or ""
+    st = "stale" if v.get("stale") and v.get("verdict") == "pass" else str(v.get("verdict") or "")
     avg = (v.get("grade") or {}).get("average") if isinstance(v.get("grade"), dict) else None
-    if isinstance(avg, int | float):
+    if isinstance(avg, int | float) and abs(avg) < 1e6:  # a hand-edited one can be too big to print
         st = f"{st} ({avg:.2f}/5)"
     ev = str(v.get("evidence") or "")
     href = ev if re.match(r"https?://", ev) else "file://" + ev if ev.startswith("/") else ""

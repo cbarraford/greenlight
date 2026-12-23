@@ -608,7 +608,7 @@ def _doctor_config_schema(add, cfg_raw):
 
 def automation_on(entry):
     """Whether an automations.json entry is switched on: one that doesn't say is; a hand-edited "false", null or other odd
-    value isn't. Here because every reader of that file imports diag, and doctor runs without the rest."""
+    value isn't. Here because doctor runs without the other scripts (the app reads `auto.py show`, which applies it)."""
     return isinstance(entry, dict) and entry.get("enabled", True) in (True, "true")
 
 

@@ -284,8 +284,7 @@ def test_a_scan_replaces_a_damaged_last_scan(home):
     whole = next(r for r in good["rows"] if r["name"] == "fix-auth")
     bad_rows = [1, {"id": "x"}, [{"id": ["a"], "name": "w", "next": {"step": "a", "owner": "b"}}],
                 *([whole | odd] for odd in ({"name": 7}, {"project": ["a"]}, {"mr": 7}, {"mr": {"iid": ["a"]}}, {"next": "x"}, {"card": ["a"]},
-                                             {"agent": None}, {"name": None}, {"agent": None, "next": whole["next"] | {"hidden": True}},
-                                             {"mr": whole["mr"] | {"verify": {"verdict": "pass", "grade": {"average": 10 ** 400}}}}, *({"next": whole["next"] | {k: None}} for k in ("step", "action", "owner"))))]
+                                             {"agent": None}, {"name": None}, {"agent": None, "next": whole["next"] | {"hidden": True}}, *({"next": whole["next"] | {k: None}} for k in ("step", "action", "owner"))))]
     for args in ((), ("--workspace", wt)):
         for rows in bad_rows:
             (home.path / "last.json").write_text(json.dumps(newer | {"rows": rows}))
@@ -302,12 +301,38 @@ def test_a_finished_scan_is_reused_only_when_every_row_shows(home):
     home.run("greenlight", "scan")
     good = home.json("last.json")
     assert set(rows_of(home)) == set(BRANCHES) and home.json("last.json")["scan_id"] == good["scan_id"], "a whole one is"
-    for drop in ((), ("whole",)):  # the second: a scan.done from before it said so
+    for drop in ((), ("odd",)):  # the second: a scan.done from before it said so
         good, done = home.json("last.json"), json.loads((home.path / "scan.done").read_text())
         rows = [r | {"next": r["next"] | {"step": None}} if r["name"] == "fix-auth" else r for r in good["rows"]]
         (home.path / "last.json").write_text(json.dumps(good | {"rows": rows}))
         (home.path / "scan.done").write_text(json.dumps({k: v for k, v in done.items() if k not in drop}))
         assert set(rows_of(home)) == set(BRANCHES) and home.json("last.json")["scan_id"] != good["scan_id"], drop
+
+
+@pytest.mark.parametrize("home", ["2026-12"], indirect=True)
+def test_an_odd_verify_grade_costs_no_rescan(home):
+    """A grade or verdict nobody can print still leaves a row the report shows, so one workspace's scan merges into the last full one."""
+    (home.path / "config.json").write_text(json.dumps(home.json("config.json") | {"scan_fresh_secs": 3600}))
+    for odd in ({"verdict": "pass", "grade": {"average": 10 ** 400}}, {"verdict": 7}):
+        (home.path / "verify.json").write_text(json.dumps({"acme/widgets#42": odd | {"sha": SHAS[42]}}))
+        home.run("greenlight", "scan", "--fresh")
+        full, wt = home.json("last.json")["scan_id"], home.worktree("retry-queue")
+        assert json.loads((home.path / "scan.done").read_text())["odd"] == []
+        home.run("greenlight", "ade", "worktree", "set", "--worktree", f"id:{wt}", "--comment", f"Changed {odd['verdict']}")
+        assert rows_of(home, "--workspace", str(wt))["retry-queue"]["goal"] == f"Changed {odd['verdict']}"
+        assert home.json("last.json")["scan_id"] == full
+        assert "fix-auth" in Path(home.run("greenlight", "report").stdout.strip()).read_text()
+
+
+def test_a_reused_scan_may_miss_only_what_it_never_had(gl_home):
+    import greenlight
+    whole = {"id": "a", "name": "a", "project": "p", "branch": "a", "goal": "", "mr": None, "agent": {"state": "none", "idle_h": None},
+             "next": {"step": "ready", "owner": "me", "action": "x"}}
+    odd = {"id": "b", "name": "b"}
+    greenlight._mark_scan_done({"scan_id": "s", "rows": [whole, odd]})
+    for rows, reused in (([whole, odd], True), ([whole | {"name": None}, odd], False)):
+        (gl_home / "last.json").write_text(json.dumps({"scan_id": "s", "rows": rows}))
+        assert bool(greenlight._reusable_scan(0, True)) is reused
 
 
 @pytest.mark.parametrize("home", ["2026-12"], indirect=True)
@@ -320,7 +345,7 @@ def test_one_odd_fresh_row_does_not_excuse_a_damaged_saved_one(home, monkeypatch
     def broken(r):
         return r | {"next": r["next"] | {"step": None}}
     older = {"scan_clock_id": "c", "scan_started_ns": 1, "scan_id": "real"}
-    for saved, fresh, wins in (([one, broken(two), three], [broken(one), two, three], True), ([one, broken(two), three], [one, three], True),
+    for saved, fresh, wins in (([one, broken(two), three], [broken(one), two, three], True), ([one, broken(two), three], [one, three], True), ([broken(one)], [], True),
                                ([broken(one), two, three], [broken(one), two, three], False), ([one, two, three], [one, two, three], False)):
         (home.path / "last.json").write_text(json.dumps(older | {"scan_id": "saved", "scan_started_ns": 2, "rows": saved}))
         assert greenlight.keep(older | {"rows": fresh}) is wins
@@ -430,6 +455,8 @@ def test_an_automation_switched_off_by_an_odd_value_stays_off(home):
     home.run("auto", "edit", "odd-0", "--timeout", "5")  # an edit of a whole one turns nothing on either
     listed = [line.split() for line in home.run("auto", "list").stdout.splitlines() if not line.startswith(" ")]
     assert {name for name, state, *_ in listed if state != "off"} == {"on-0", "on-1", "on-2"}
+    shown = {n: json.loads(home.run("auto", "show", n).stdout)["enabled"] for n in ("odd-0", "odd-4", "on-1", "on-2")}
+    assert shown == {"odd-0": False, "odd-4": False, "on-1": True, "on-2": True}, "what the app draws"
     assert {line.split(":")[0] for line in home.run("auto", "tick").stdout.splitlines()} == {"on-0", "on-1", "on-2"}
     deadline = time.monotonic() + 60
     while len(list(home.root.glob("*.ran"))) < 3 and time.monotonic() < deadline:

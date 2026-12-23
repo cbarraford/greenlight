@@ -2688,7 +2688,7 @@ def _showable(r):
 def _damaged(saved, real):
     """Whether a saved row can't be shown where the `real` scan can show that workspace (or, not having it, any other)."""
     shows = {r["id"]: _showable(r) for r in real}
-    return any(not _showable(r) and shows.get(r["id"], any(shows.values())) for r in saved)
+    return any(not _showable(r) and shows.get(r["id"], not shows or any(shows.values())) for r in saved)
 
 
 def _saved_scan():
@@ -2839,7 +2839,8 @@ def _reusable_scan(asked, waited, asked_ns=None, clock=None):
     last, whole = _saved_scan()
     if not isinstance(done, dict) or not whole or last.get("scan_id") != done.get("scan_id"):
         return None
-    if done.get("whole", True) and not all(map(_showable, last["rows"])):  # damaged since that scan saved it
+    odd = done.get("odd", ())  # the rows that scan itself couldn't show: any other is damaged since
+    if odd is not None and any(not _showable(r) and r["id"] not in odd for r in last["rows"]):
         return None
     finished = float(done.get("finished") or 0)
     fresh = float(CONFIG.get("scan_fresh_secs", 0) or 0)
@@ -2854,7 +2855,8 @@ def _reusable_scan(asked, waited, asked_ns=None, clock=None):
 def _mark_scan_done(res):
     with contextlib.suppress(OSError, KeyError, TypeError):
         tmp = _scan_done_file().with_suffix(f".{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
-        tmp.write_text(json.dumps({"scan_id": res["scan_id"], "finished": time.time(), "whole": "rows" in res and all(map(_showable, res["rows"])),
+        tmp.write_text(json.dumps({"scan_id": res["scan_id"], "finished": time.time(),
+                                   "odd": [r["id"] for r in res["rows"] if not _showable(r)] if "rows" in res else None,
                                    "finished_ns": time.monotonic_ns(), "clock": scan_clock_id()}))
         os.replace(tmp, _scan_done_file())
 

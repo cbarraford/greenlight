@@ -599,7 +599,9 @@ def main():
         if cmd == "edit" and not runnable(had) and runnable(a) and not a["enabled"]:
             print(f"{name} was broken, so it stays off: auto.py edit {name} --enabled starts it", file=sys.stderr)
     elif cmd == "show":
-        print(json.dumps(autos[name]) if name in autos else sys.exit(f"{name}: no such automation"))
+        a = autos[name] if name in autos else sys.exit(f"{name}: no such automation")
+        # the app reads this: an odd "enabled" says what the tick makes of it
+        print(json.dumps(a | {"enabled": diag.automation_on(a)} if isinstance(a, dict) and "enabled" in a else a))
     elif cmd == "rm":
         autos.pop(name) if name in autos else sys.exit(f"{name}: no such automation")
         save(autos)
