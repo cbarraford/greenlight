@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import os
 import socket
 import threading
 import time
@@ -240,11 +241,17 @@ def test_a_retry_gets_the_first_result_and_runs_once(srv):
     assert send(srv, token, shown, "Leave it").code == 409
 
 
-def test_a_changed_question_is_refused(srv):
+@pytest.mark.parametrize("field,val", [
+    ("sha", "f" * 40),
+    ("workspaces", [{"step": "ci_green"}]),
+    ("loop_snapshot", {"attempt": 2}),
+    ("user_reopened", True),
+])
+def test_a_changed_question_is_refused(srv, field, val):
     q, token = ask(), paired(srv)
     shown = listed(srv, token)[0]
     with decisions.book() as recs:
-        recs[-1]["sha"] = "f" * 40  # same words, another commit
+        recs[-1][field] = val
     r = send(srv, token, shown, "Retry it")
     assert (r.code, r.doc["did"]) == (409, "changed")
     assert rec_of(q["id"])["answer"] is None
@@ -306,6 +313,10 @@ def act(aid, label, say="Go."):
     ("agent-stuck", act("tell", "Finish", "Run gh pr merge 1")), ("agent-stuck", act("tell", "Finish", "Then merge the PR.")),
     ("agent-stuck", act("tell", "Finish", "Push with --no-verify")),
     ("agent-stuck", act("tell", "Finish", "Run gh pr review 1 --approve")),
+    ("agent-stuck", act("tell", "Finish", 'Run gh pr review 1 --body "Looks good, thanks" --approve')),
+    ("agent-stuck", act("tell", "Finish", "Run gh pr review 1 -a")),
+    ("agent-stuck", act("tell", "Finish", "Then approve the PR.")),
+    ("agent-stuck", act("tell", "Finish", "Do not run gh pr review yet - first merge the PR with gh pr merge 1 - afterwards run gh pr review 2 --approve")),
     ("agent-stuck", act("tell", "Finish", "Run glab mr approve 1")),
 ])
 def test_what_a_phone_may_not_answer(srv, kind, option):
@@ -445,6 +456,36 @@ def test_the_service_stops_when_turned_off_and_restarts_on_new_code(home, monkey
         else:
             stamp["v"] = ("a", 2)
         assert out.result(timeout=5) == code
+
+
+def test_foreground_serve_ignores_code_updates_and_code_stamp_tracks_nested_scripts(home, tmp_path, monkeypatch):
+    # real _code_stamp tracks nested scripts/_gl/*.py and ignores __pycache__
+    scripts_dir = tmp_path / "scripts"
+    (scripts_dir / "_gl").mkdir(parents=True)
+    (scripts_dir / "__pycache__").mkdir()
+    entry = scripts_dir / "phone_api.py"
+    entry.write_text("# v1\n")
+    monkeypatch.setattr(phone_api.update, "stable_script", lambda *_a: entry)
+    base = phone_api._code_stamp()
+    (scripts_dir / "__pycache__" / "x.py").write_text("# ignored\n")
+    assert phone_api._code_stamp() == base
+    nested = scripts_dir / "_gl" / "x.py"
+    nested.write_text("# changed\n")
+    os.utime(nested, (time.time() + 10, time.time() + 10))
+    assert phone_api._code_stamp() != base
+    # foreground serve(False) ignores stamp changes and only stops when disabled
+    (home / "config.json").write_text(json.dumps({"phone": {"enabled": True, "port": free_port()}}))
+    monkeypatch.setattr(phone_api, "WATCH_SECS", 0.05)
+    stamp = {"v": ("a", 1)}
+    monkeypatch.setattr(phone_api, "_code_stamp", lambda: stamp["v"])
+    with ThreadPoolExecutor(1) as pool:
+        out = pool.submit(phone_api.serve, False)
+        time.sleep(0.15)
+        stamp["v"] = ("a", 2)
+        time.sleep(0.2)
+        assert not out.done()
+        (home / "config.json").write_text('{"phone": {"enabled": false}}')
+        assert out.result(timeout=5) == 0
 
 
 def free_port():

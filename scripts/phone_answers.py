@@ -27,8 +27,8 @@ PHONE_ACTS = frozenset({"tell", "fix", "verify", "fresh", "park", "leave", "narr
 MAC_LABEL = re.compile(r"\b(?:merg\w*|sign\w*[\s-]*off|approv\w*|accept\w*|promot\w*|trust\w*|allow\w*)\b", re.I)
 MAC_SAY = re.compile(
     asks.RISKY_SAY_RE.pattern
-    + r"|\bmerge\s+(?:it|(?:this|the|its)\s+(?:pr|mr|pull|merge))\b|\bchecked-merge\b|\bsign(?:s|ed)?[\s-]*off\b"
-    + r"|\b(?:gh\s+pr\s+review\b[^\n]*--approve|glab\s+mr\s+approve)\b",
+    + r"|\b(?:merge|approve)\s+(?:it|(?:this|the|its)\s+(?:pr|mr|pull|merge))\b|\bchecked-merge\b|\bsign(?:s|ed)?[\s-]*off\b"
+    + r"|\b(?:gh\s+pr\s+review|glab\s+mr\s+approve)\b",
     re.I,
 )
 ON_MAC = "This one is answered on your Mac."
