@@ -93,7 +93,7 @@ def load():
 def runnable(a):
     """An entry with what a run needs (a hand edit can leave one without, or with a schedule cron can't read)."""
     return (isinstance(a, dict) and valid_cron(a.get("schedule")) and (a.get("kind") == "orchestrator" or isinstance(a.get("prompt"), str))
-            and all(isinstance(a.get(k), str | None) for k in ("provider", "model")))
+            and (a.get("kind") == "orchestrator" or all(isinstance(a.get(k) or "", str) for k in ("provider", "model"))))
 
 
 def run_line(r):

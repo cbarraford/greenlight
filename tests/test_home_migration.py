@@ -294,12 +294,47 @@ def test_a_scan_replaces_a_damaged_last_scan(home):
 
 
 @pytest.mark.parametrize("home", ["2026-12"], indirect=True)
+def test_newer_facts_outlive_a_damaged_row(home):
+    """A workspace's own newer scan and a merge from the dashboard still win over an older full scan when another row is broken."""
+    home.run("greenlight", "scan")
+    good, late = home.json("last.json"), 2 ** 62
+    row = next(r for r in good["rows"] if r["name"] == "fix-auth")
+    patch = {"id": row["id"], "clock": good["scan_clock_id"], "started_ns": late, "row": row | {"goal": "Newer"}}
+    merge = {"request": True, "forge": row["forge"], "project": row["project"], "iid": 42,
+             "row": {"next": {"step": "done", "owner": "done", "action": "merged"}}}
+    merged = {"scan_started_ns": late, "dashboard_base_started_ns": 0}
+    for broken in ([], [{"id": []}], [{"id": "x"}]):
+        for odd, goal, state in (({"row_patches": [patch]}, "Newer", "opened"),
+                                 (merged | {"dashboard_merges": [merge]}, "Merge !42", "merged"),
+                                 ({"row_patches": [patch | {"row": {"id": row["id"]}}]}, "Merge !42", "opened"),
+                                 (merged | {"dashboard_merges": [merge | {"row": {"next": 7}}, merge | {"row": 7}]}, "Merge !42", "opened")):
+            (home.path / "last.json").write_text(json.dumps(good | {"rows": good["rows"] + broken} | odd))
+            if not broken and odd.get("dashboard_merges") and state == "opened":
+                rows_of(home)  # nothing is damaged but the merge: the saved scan, which says it's newer, stands
+                continue
+            got = rows_of(home)["fix-auth"]
+            assert (got["goal"], got["mr"]["state"]) == (goal, state), (broken, odd)
+
+
+@pytest.mark.parametrize("home", ["2026-12"], indirect=True)
+def test_dropping_a_gone_workspace_loses_no_damaged_one(home):
+    home.run("greenlight", "scan")
+    good = home.json("last.json")
+    gone, damaged = home.worktree("retry-queue"), home.worktree("fix-auth")
+    (home.path / "last.json").write_text(json.dumps(good | {"rows": [r | {"goal": 7} if r["name"] == "fix-auth" else r for r in good["rows"]]}))
+    subprocess.run(["git", "-C", str(damaged), "worktree", "remove", "--force", str(gone)], check=True, env=home.env)
+    home.run("greenlight", "report", "--workspace", str(gone))
+    home.run("greenlight", "scan", "--workspace", str(home.worktree("add-metrics")))
+    assert {r["name"] for r in home.json("last.json")["rows"]} == {"fix-auth", "add-metrics"}
+
+
+@pytest.mark.parametrize("home", ["2026-12"], indirect=True)
 def test_a_report_for_a_gone_workspace_skips_broken_rows(home):
     home.run("greenlight", "scan")
     good = home.json("last.json")
     first, *rest = good["rows"]
-    for odd in ({"rows": 1}, {"rows": None}, {"ts": "x"}, *({"rows": [first | bad, *rest]} for bad in (
-            {"id": ["a"]}, {"name": 7}, {"path": 7}, {"branch": None}, {"agent": None}, {"next": None}, {"mr": {"iid": 42}}))):
+    for odd in ({"rows": 1}, {"rows": None}, {"ts": "x"}, {"ts": 10 ** 30}, {"gone": [7]}, *({"rows": [first | bad, *rest]} for bad in (
+            {"id": ["a"]}, {"name": 7}, {"path": 7}, {"path": "a\0b"}, {"branch": None}, {"agent": None}, {"next": None}, {"mr": {"iid": 42}}))):
         (home.path / "last.json").write_text(json.dumps(good | odd))
         page = Path(home.run("greenlight", "report", "--workspace", "/nowhere").stdout.strip()).read_text()
         assert ("rows" in odd and not isinstance(odd["rows"], list)) or all(r["name"] in page for r in rest), odd
@@ -477,10 +512,11 @@ def test_tick_starts_only_whole_automations(gl_home):
     (gl_home / "automations.json").write_text(json.dumps({
         "no-prompt": due, "text": "off", "nothing": None, "no-schedule": {"prompt": "p"}, "bad-cron": {"schedule": "x", "prompt": "p"},
         "odd-model": due | {"prompt": "p", "model": ["x"]},
+        "ticks": due | {"kind": "orchestrator", "model": 5, "provider": ["x"]}, "unset": due | {"prompt": "p", "model": False, "provider": False},
         "good": due | {"prompt": "p"}}))
     with mock.patch.object(auto, "spawn") as spawn:
         auto.tick()
-    assert [c.args for c in spawn.call_args_list] == [("good",)]
+    assert [c.args for c in spawn.call_args_list] == [("ticks",), ("unset",), ("good",)]
 
 
 def test_an_edit_that_repairs_an_automation_leaves_it_off(gl_home, monkeypatch, capsys):

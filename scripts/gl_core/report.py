@@ -93,7 +93,7 @@ def render_report(res: dict[str, Any], *, overlap_short_fn: Any = None) -> str:
     bar = "".join(f'<span class="seg o-{o}" style="flex:{n}" title="{OWNER_LABELS[o]}: {n}"></span>' for o, n in counts.items() if n)
     legend = "".join(f'<li><i class="o-{o}"></i>{OWNER_LABELS[o]} <b>{n}</b></li>' for o, n in counts.items() if n)
     sections = []
-    if changes := _changes_section(rows, res["gone"]):
+    if changes := _changes_section(rows, res.get("gone") or []):
         sections.append(changes)
     for o in OWNERS:
         group = [r for r in rows if r["next"]["owner"] == o]
@@ -104,7 +104,7 @@ def render_report(res: dict[str, Any], *, overlap_short_fn: Any = None) -> str:
             f'<section><h2><i class="o-{o}"></i>{OWNER_LABELS[o]} <span class=n>{len(group)}</span></h2>'
             f"<table><tr><th>Workspace</th><th>MR</th><th>Step</th><th>Next</th><th>Agent</th></tr>{trs}</table></section>"
         )
-    when_s = time.strftime("%Y-%m-%d %H:%M", time.localtime(res["ts"]))
+    when_s = time.strftime("%Y-%m-%d %H:%M", time.localtime(res.get("ts")))
     return f"""<!doctype html><html><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
 <title>Greenlight Report</title><style>
@@ -123,7 +123,7 @@ table{{border-collapse:collapse;width:100%}}th,td{{text-align:left;padding:6px 8
 th{{color:var(--mut);font-weight:500;border-top:0}}.sub{{color:var(--mut);font-size:12px}}.warn{{color:var(--me)}}
 a{{color:var(--reviewers)}}code{{font-size:12px}}ul.changes{{margin:0;padding-left:18px}}
 </style></head><body><main><h1>Greenlight</h1>
-<div class=meta>{when_s} · {len(rows)} workspaces tracked · {res['skipped']} skipped (main checkouts / detached / not on GitLab or GitHub)</div>
+<div class=meta>{when_s} · {len(rows)} workspaces tracked · {res.get('skipped') or 0} skipped (main checkouts / detached / not on GitLab or GitHub)</div>
 <div class=bar>{bar}</div><ul class=legend>{legend}</ul>{''.join(sections)}</main></body></html>"""
 
 
