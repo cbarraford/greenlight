@@ -2020,4 +2020,5 @@ decisions.register_hooks(
 )
 
 if __name__ == "__main__":
+    diag.check_state()
     main()

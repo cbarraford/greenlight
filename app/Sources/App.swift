@@ -444,7 +444,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.scheduleSessionSave() }
         }
-        if !uitest && !selftest && !unittest { offerSetup() }  // after the windows above, or they cover it
+        if !uitest && !selftest && !unittest {
+            onMisfit = { [weak self] h in SetupState.shared.misfit(on: h) { self?.showSetup() } }
+            offerSetup()
+        }  // after the windows above, or they cover it
         if uitest, let sock = uitestSocketPath {
             let srv = UITestServer(app: self, socketPath: sock)
             uitestServer = srv
@@ -983,7 +986,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         w.backgroundColor = NSColor(bg)
         presentWindow(w)
     }
-    /// A downloaded Greenlight at launch: does it have to move, and does its host have the scripts and a Python for them? One that
+    /// A downloaded Greenlight at launch: does it have to move, and does its host have a Python and scripts that fit this app? One that
     /// can't be reached is the dashboard's to report.
     func offerSetup() {
         guard bundledBackend != nil, devDir == nil else { return }
@@ -992,7 +995,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             SetupState.shared.stage = .move
             return showSetup()
         }
-        SetupState.shared.check { [weak self] f in if let f, !f.installed || f.at["python3"] == nil { self?.showSetup() } }
+        SetupState.shared.check { [weak self] f in if let f, !f.installed || f.at["python3"] == nil || f.fit != .fits { self?.showSetup() } }
     }
     @objc func appToggleTerm() { toggleTerm(in: keyCenterWindow) }
     /// ⌘⇧T in window `k`: a second Center, its popped-out chat or its Basement switches that Center's floors (issue 450); anywhere

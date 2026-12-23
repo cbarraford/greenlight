@@ -540,8 +540,9 @@ def _mode() -> str:
 
 
 def _rewrite_remote(cmd: str, target_home: str, target_tmux: str) -> str:
-    pat = r"^(?:\\s*(?:GREENLIGHT_HOME|GREENLIGHT_TMUX_SOCKET)=(?:'[^']*'|\\"[^\\"]*\\"|\\S+))+"
-    body = re.sub(pat, "", cmd).lstrip()
+    # at the start, or after the app's version check (protocolGate), which goes before them
+    pat = r"(^|; )(?:\\s*(?:GREENLIGHT_HOME|GREENLIGHT_TMUX_SOCKET)=(?:'[^']*'|\\"[^\\"]*\\"|\\S+))+"
+    body = re.sub(pat, r"\\1", cmd).lstrip()
     if target_home == REMOTE_HOME and LOCAL_HOME in body:
         body = body.replace(LOCAL_HOME, REMOTE_HOME)
     return f"GREENLIGHT_HOME={shlex.quote(target_home)} GREENLIGHT_TMUX_SOCKET={shlex.quote(target_tmux)} {body}"

@@ -1889,6 +1889,7 @@ final class Core: ObservableObject {
 
     /// Why a turn ended without its reply: a Mac with no greenlight to run gets the fix, not a dropped-connection notice.
     static func lostText(_ h: String, _ code: Int32, server: String = host) -> String {
+        if code == misfit { return "This app and the Greenlight on \(hostDisplayName(h)) are different versions. Help › Set Up Greenlight says which one to update." }
         if isLocalHost(h) && !isLocalHost(server) && (code == localBackendMissing || (code == 2 && !FileManager.default.fileExists(
             atPath: (hostPaths(for: h, defaultHost: server).code as NSString).expandingTildeInPath + "/scripts/chat.py"))) {
             return "Greenlight's scripts aren't on this Mac, and copying them from \(server) failed (exit \(code)). "

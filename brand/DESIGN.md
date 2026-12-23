@@ -832,6 +832,7 @@ The board is Greenlight's signature view: one hex per workspace, sized by urgenc
   - The first check shows skeleton rows. A host that doesn't answer gets §10.21's error in the rows' place. Something in the install's way is a needs banner. A disabled Install says why beside it.
   - One block of commands in a `bg.sunken` well installs everything missing, with Copy. Coming back to the window checks again.
   - One primary: Install, or Done when the host already has Greenlight. An install ends in one result (§10.21's empty state) that reopens the app.
+  - When the app and the host's Greenlight are too far apart to work together, the window opens by itself and §10.21's empty state replaces the rows. The title is what to update; the line says which side is older and that they can't work together. The primary does it (Update Greenlight, Get the latest Greenlight). When only you can, for a checkout or a copy of your own, the primary is Check again, beside Close. While it updates the title says Updating.
 - **Ask, New workspace, Projects, Colours, Diff, Delete** are all this recipe.
   - The Colours dialog edits theme inputs (§2.5): neutral hue slider, accent picker, contrast. A live mini-preview shows the dashboard and sidebar in light and dark side by side.
   - Delete lists what will be lost, then a two-step danger confirm.

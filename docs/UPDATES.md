@@ -1,6 +1,6 @@
 # Over-the-air updates: design
 
-Status: backend updater and release pipeline built (`scripts/update.py`, `scripts/release.py`, `app/release.sh`, `.github/workflows/release.yml`); in-app update UI pending.
+Status: backend updater and release pipeline built (`scripts/update.py`, `scripts/release.py`, `app/release.sh`, `.github/workflows/release.yml`); version checks between the app and the backend built (`PROTOCOLS`, `app/Sources/Setup.swift`); in-app update UI pending.
 
 ## Goals (decided)
 
@@ -22,8 +22,28 @@ Today the Mac app and the backend (`scripts/`, `SKILL.md`, `lifecycles/`, `promp
   people who download the app.
 - **A checkout with `.git` is "managed by git"**: the app never overwrites it. It only tells you when the checkout is behind its
   own version. Developers keep working as they do now.
-- **The two halves check each other's version.** `diag.py version` returns `{version, schema, protocol}`. An app that finds a
-  backend with a different `protocol` installs its own copy (after asking) before it sends any chat or dashboard command.
+- **The two halves check each other's version** before the app runs a command: see Compatibility below.
+
+## Compatibility
+
+Either half can be updated first, on every machine Greenlight runs on.
+
+- **The contract has a number.** `appProtocol` in `app/Sources/Config.swift` is the app's. The `PROTOCOLS` file at the root lists the
+  ones a backend serves. A backend without the file serves protocol 1.
+- **When to raise it**: a change to a command's input or output that the last release's app or backend would get wrong. A new field or a new
+  command isn't one. Raise `appProtocol`, add the number to `PROTOCOLS`, and keep the one before, still answered the old way.
+- **The check runs with the command.** The app puts a line of `sh` before each backend command, local or over ssh, that reads `PROTOCOLS`
+  on that machine (`protocolGate`). No match: nothing runs, and it exits 96. So it holds for a backend that changed a second ago, and
+  costs no extra round trip. `diag.py` and `update.py` always run, since they find and fix a mismatch.
+- **What isn't checked**: terminals. A pane talks to tmux, so it stays open and usable whatever the versions are.
+- **On a mismatch** the app opens the setup window once per host, which says which side is older. Exit 96 in a chat says the same.
+  - The backend is older: **Update Greenlight** installs the app's own copy, but only over a versioned install. A checkout, a copy or
+    a link belongs to whoever made it, so the window says how to update that instead. An app without a backend inside (a build of your
+    own) never installs one.
+  - The app is older: **Get the latest Greenlight** opens the releases page. The app never puts an older backend over a newer one.
+- **Saved state**: scripts that read or write it refuse with the same exit 96 when it's from a newer schema than they can read. See
+  State and schema.
+- **Agent hooks and briefs name `code/current`** (`update.stable_script`), not a version's folder, which is deleted a day after it's replaced.
 
 ## The first install
 
@@ -40,7 +60,8 @@ Built in `app/Sources/Setup.swift`. Only an app that carries a backend does any 
   and 22.04 containers.
 - **Installing** sends `Resources/backend.tar.gz` to that host, runs its own `update.py install` and `swap --fresh`, then a bounded first
   scan (a failed or timed-out scan doesn't undo the install). A checkout, a copy, a link, an already-active managed install, or anything
-  else at the skill path is left alone, and the window says so.
+  else at the skill path is left alone, and the window says so. An older versioned install is updated with a plain `swap`
+  (Compatibility above).
 - **Which Python**: when the host's plain `python3` is too old, the app remembers the folder of the one it found and puts it first in
   `PATH` for every later command there (`pythonPath`).
 - **Before setup**, commands for this Mac's scripts fail at once with a reason (`waitsForSetup`).
@@ -164,8 +185,12 @@ Built in step 1: `scripts/update.py` (`version`, `status`, `install`, `swap`, `r
 
 ## State and schema
 
-- **`~/.greenlight/schema.json`** holds `{"schema": N}`. Each release declares the `schema` it needs and a `compat` range of
-  schemas it can read.
+- **`~/.greenlight/schema.json`** holds `{"schema": N}`. Each release declares the `schema` it writes and a `compat` range of
+  schemas it can read (`SCHEMA` and `COMPAT` in `scripts/diag.py`).
+- **`diag.install()` checks it** (`check_state`) at the start of every script that uses the state. State outside `compat`: the script
+  stops before it reads or writes anything. Older state it can read: it stamps its own schema.
+- **Raising `SCHEMA` is one-way for that home.** Once a script with the higher number has run on `~/.greenlight`, versions that can't read
+  it stop. Try such a branch with its own `GREENLIGHT_HOME`.
 - **Additive changes are the default**: new keys, old keys left in place. Most releases don't change `schema`.
 - **A real migration**: back up the files it touches to `~/.greenlight/backup/<from>-<to>/`, run it forward only, and record it.
   The prompt says "this update upgrades your saved data". Rolling back restores the backup.
@@ -192,15 +217,7 @@ Events `update_check`, `update_download`, `update_apply` and `rollback`, with `c
 4. **Restart path**: `resume.json`, `restart.planned`, `update.sh`, crash-check rollback. Built and tested on the Mac mini.
 5. **CI release pipeline** (built; needs the owner's secrets, see `docs/RELEASING.md`): Developer ID signing, notarization,
    the Ed25519-signed feed, `stable` and `main` channels.
-6. **First install**: the app installs the backend it carries, here or on the ssh host, and a setup screen lists what's missing
-   (Python 3.12+, tmux, Worktrunk, `gh`/`glab`, an agent CLI) from `diag.py doctor`. It asks to be moved to Applications.
-7. **Compatibility**: the `protocol` handshake with local and remote backends, each backend also serving the previous app's
-   protocol, tests on older versions' saved state (#781), and agent hooks through `current` (`hook_setup.py` writes the resolved
-   version folder today, which is deleted 24 h after a later swap). One updater per install: the app never touches a git
-   checkout, a copy, or an app you built yourself (`dev.greenlight.*`).
-8. **Updater UI**: Settings › Updates, the prompt, "when idle". A build older than the installed one is refused.
-9. **Proof, on the test Mac**: build N updates to N+1 from a local feed with a throwaway key while an agent, a Chief turn and a
-   terminal run; again over `tests/ssh_loopback.py`, with a bad signature, and with a build that crashes at launch.
+6. **Updater UI**: Settings › Updates, the prompt, "when idle". The version check between app and backend is built (Compatibility).
 
 Steps 1–3 help even without an updater (a clean relaunch, a page reload), so they can merge first.
 

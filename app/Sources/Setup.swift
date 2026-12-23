@@ -8,9 +8,10 @@ struct SetupFacts: Equatable {
     var os = "", arch = "", at = [String: String]()  // a tool → its path there
     var bare = false  // `python3` on its own is the one in `at`
     var oldPython = "", apt = false
-    var code = ""  // what's at the skill's path: a "git" checkout, a "link", a "copy", or "other": something that isn't Greenlight
+    var code = ""  // what's at the skill's path: "versions" (Setup's own), a "git" checkout, a "link", a "copy", or "other": something that isn't Greenlight
     var auth = [String]()  // gh and glab, when signed in
     var slowAuth = [String]()  // gh or glab whose auth status timed out
+    var serves = [1], reads = [1, 1], state = 1  // `diag.py version`; one from before it said so has the first of each
 
     static let tag = "GLSETUP "
     static let agents = ["claude": "Claude Code", "codex": "Codex", "opencode": "OpenCode", "pi": "Pi", "gemini": "Gemini", "agy": "Antigravity"]
@@ -28,11 +29,11 @@ struct SetupFacts: Equatable {
         p() { printf '\(tag)%s %s\\n' "$1" "$2"; }
         os=$(uname -s); p os "$os"; p arch "$(uname -m)"
         c=\(c); h=\(h); h=${h%/}
+        own() { t=$(readlink "$c") && { [ "$t" = "$h/code/current" ] || { [ "$os" = Darwin ] && [ "$t" = "/private$h/code/current" ]; }; }; }
         if [ -f "$c/scripts/greenlight.py" ]; then
-          if [ -L "$c" ]; then p code link; elif [ -e "$c/.git" ]; then p code git; else p code copy; fi
+          if own; then p code versions; elif [ -L "$c" ]; then p code link; elif [ -e "$c/.git" ]; then p code git; else p code copy; fi
         elif [ -L "$c" ]; then
-          t=$(readlink "$c")
-          if [ "$t" = "$h/code/current" ] || { [ "$os" = Darwin ] && [ "$t" = "/private$h/code/current" ]; }; then :; else p code other; fi
+          own || p code other  # ours: an install that stopped halfway
         elif [ -e "$c" ]; then p code other; fi
         stub=
         if [ "$os" = Darwin ]; then t=$(xcode-select -p) && [ -d "$t" ] || stub=1; fi
@@ -66,7 +67,9 @@ struct SetupFacts: Equatable {
         for x in "$q" \(dirs.map { shellPath($0 + "/python3") }.joined(separator: " ")) /usr/bin/python3; do
           real "$x" || continue
           if "$x" -c 'import sys; sys.exit(sys.version_info < (3, 12))'; then
-            p python3 "$x"; [ "$x" != "$q" ] || p bare yes; break
+            p python3 "$x"; [ "$x" != "$q" ] || p bare yes
+            [ -f "$c/scripts/diag.py" ] && p speaks "$(GREENLIGHT_HOME=$h "$x" "$c/scripts/diag.py" version)"
+            break
           fi
           p oldpython "$x"
         done
@@ -102,6 +105,11 @@ struct SetupFacts: Equatable {
             case "apt": apt = p[1] == "yes"
             case "auth": auth.append(p[1])
             case "slowauth": slowAuth.append(p[1])
+            case "speaks":
+                let j = (try? JSONSerialization.jsonObject(with: Data(p[1].utf8))) as? [String: Any] ?? [:]
+                if let s = j["serves"] as? [Int] ?? (j["protocol"] as? Int).map({ [$0] }), !s.isEmpty { serves = s }
+                if let r = j["compat"] as? [Int], r.count == 2 { reads = r }
+                state = j["state"] as? Int ?? state
             case "end": if p[1] == "yes" { ended = true }
             case "brew", "python3", "tmux", "git", "wt", "gh", "glab": at[p[0]] = p[1]
             case let a where Self.agents[a] != nil: at[a] = p[1]
@@ -123,6 +131,13 @@ struct SetupFacts: Equatable {
     }
     var unknownManager: Bool {
         os != "Darwin" && !apt && rows.contains { !$0.ok && ($0.id != "auth" || !allAuthTimedOut) }
+    }
+    enum Fit { case fits, appOld, backendOld }
+    /// Which side has to be updated before the two can talk. Unknown without a Python: that comes first.
+    var fit: Fit {
+        guard installed, at["python3"] != nil else { return .fits }
+        if serves.max()! < appProtocol || state > reads[1] { return .backendOld }
+        return serves.contains(appProtocol) ? .fits : .appOld
     }
     /// The folder every later `python3` has to come from; "" when the plain name finds the right one.
     var pythonDir: String { bare ? "" : at["python3"].map { ($0 as NSString).deletingLastPathComponent } ?? "" }
@@ -238,14 +253,14 @@ final class SetupState: ObservableObject {
     @Published private(set) var error = "" { didSet { detail = ""; detailOpen = false } }
     @Published private(set) var detail = ""
     @Published var detailOpen = false
-    private(set) var on = host
+    private(set) var on = host, updating = false
     private var checkedAt = Date.distantPast, turn = 0
     private var activeProcess: Process?, timeoutItem: DispatchWorkItem?
     // what leaves the app; the tests swap these
     var executor: RemoteExecutor = defaultExecutor
     var archive = bundledBackend
     var checkDeadline: TimeInterval = 30
-    var installDeadline: TimeInterval = 180
+    var installDeadline: TimeInterval = 180, updateDeadline: TimeInterval = 285
     var close: () -> Void = {}
     var reopen: () -> Void = {}
 
@@ -274,7 +289,16 @@ final class SetupState: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + secs, execute: item)
     }
 
-    var canInstall: Bool { busy.isEmpty && archive != nil && facts.map { $0.code.isEmpty && $0.at["python3"] != nil } == true }
+    /// Nothing there yet, or an older one Setup put there. A checkout, a copy or a link has an updater of its own, and a newer one
+    /// is never replaced by an older.
+    var canInstall: Bool { busy.isEmpty && archive != nil && facts.map { $0.at["python3"] != nil && ($0.code.isEmpty || $0.code == "versions" && $0.fit == .backendOld) } == true }
+    private var asked = Set<String>()  // the hosts whose misfit has been shown
+
+    /// A command to `h` was turned down: look at why, and show it once.
+    func misfit(on h: String, show: @escaping () -> Void) {
+        guard stage == .check, busy.isEmpty, facts == nil || on == h || facts?.fit == .fits, asked.insert(h).inserted else { return }
+        check(on: h) { [weak self] f in if let f, f.fit != .fits { show() } else { self?.asked.remove(h) } }
+    }
 
     /// `then` gets what was found, nil when the host didn't answer.
     func check(on h: String = host, then: ((SetupFacts?) -> Void)? = nil) {
@@ -288,6 +312,7 @@ final class SetupState: ObservableObject {
             self.clearPending(); self.busy = ""; self.checkedAt = Date()
             if r.exitCode == 0, let f = SetupFacts(r.stdout) {
                 self.facts = f
+                if f.fit == .fits { self.asked.remove(h) }
                 setPythonDir(f.pythonDir, on: h)
                 if isLocalHost(h) { setLocalPythonPath(f.at["python3"] ?? "") }
             } else {
@@ -309,6 +334,8 @@ final class SetupState: ObservableObject {
     /// Unpacks the archive on stdin and runs its own update.py: `install`, then `swap --fresh`, which refuses to touch a checkout,
     /// a copy, or an already-active managed install. The first scan is for the dashboard; it can fail or time out without undoing an install.
     /// Step budgets sum to 175s (15 + 45 + 85 + 30) < installDeadline (180s).
+    /// With any argument it updates an older managed install instead: a plain `swap`, which waits up to 120s for a running tick and
+    /// goes back if the new one doesn't run, and no scan (15 + 45 + 215 = 275s < updateDeadline).
     static let boot = """
     import base64, binascii, glob, json, math, os, subprocess, sys, tarfile, tempfile, zlib
     def _limit(k, d):
@@ -317,7 +344,8 @@ final class SetupState: ObservableObject {
             return min(v, d) if math.isfinite(v) and v > 0 else d
         except ValueError:
             return d
-    STEP_LIMIT = _limit("GREENLIGHT_SETUP_TIMEOUT", 85.0)
+    OVER = bool(sys.argv[1:])
+    STEP_LIMIT = _limit("GREENLIGHT_SETUP_TIMEOUT", 215.0 if OVER else 85.0)
     SCAN_LIMIT = _limit("GREENLIGHT_SETUP_SCAN_TIMEOUT", 30.0)
     def run(script, *args, timeout):
         try:
@@ -352,15 +380,15 @@ final class SetupState: ObservableObject {
         if "managed" not in st:
             return {"ok": False, "reason": "crashed", "detail": "status had no managed field"}
         kind = st["managed"]
-        if kind not in ("none", "versions") or (kind == "versions" and st.get("current")):
+        if kind not in ("none", "versions") or (kind == "versions" and st.get("current") and not OVER):
             return {"ok": False, "reason": "already_installed" if kind == "versions" else "managed", "detail": str(st.get("current") or kind)}
         r = run(update, "install", tar, timeout=45)
         if r.get("ok"):
             ver = r.get("version")
             if not isinstance(ver, str) or not ver:
                 return {"ok": False, "reason": "crashed", "detail": "install had no version field"}
-            r = run(update, "swap", "--fresh", "--wait", "15", ver, timeout=85)
-        if r.get("ok"):
+            r = run(update, "swap", ver, timeout=215) if OVER else run(update, "swap", "--fresh", "--wait", "15", ver, timeout=85)
+        if r.get("ok") and not OVER:
             try:
                 subprocess.run([sys.executable, os.path.join(os.path.expanduser(os.environ["GREENLIGHT_SKILL"]), "scripts", "greenlight.py"), "scan"],
                                capture_output=True, stdin=subprocess.DEVNULL, timeout=SCAN_LIMIT)
@@ -379,10 +407,11 @@ final class SetupState: ObservableObject {
             return
         }
         turn += 1; let t = turn, h = on, p = hostPaths(for: h)
-        let why = "Couldn’t install on \(hostDisplayName(h))"
-        busy = "Installing on \(hostDisplayName(h))…"; error = ""
-        let cmd = "GREENLIGHT_HOME=\(shellPath(p.home)) GREENLIGHT_SKILL=\(shellPath(p.code)) \(pythonPath(on: h))python3 -I -c \(shellQuote(Self.boot))"
-        armTimeout(installDeadline, turn: t, why: why)
+        updating = facts?.installed == true
+        let why = "Couldn’t \(updating ? "update Greenlight" : "install") on \(hostDisplayName(h))"
+        busy = "\(updating ? "Updating Greenlight" : "Installing") on \(hostDisplayName(h))…"; error = ""
+        let cmd = "GREENLIGHT_HOME=\(shellPath(p.home)) GREENLIGHT_SKILL=\(shellPath(p.code)) \(pythonPath(on: h))python3 -I -c \(shellQuote(Self.boot))\(updating ? " update" : "")"
+        armTimeout(updating ? updateDeadline : installDeadline, turn: t, why: why)
         let proc = executor.run(cmd, on: h, stdin: data.base64EncodedString(), mux: false) { [weak self] r in
             guard let self, t == self.turn else { return }
             self.clearPending(); self.busy = ""
@@ -407,10 +436,13 @@ struct SetupView: View {
             Rectangle().fill(line).frame(height: 1)
             switch ui.stage {
             case .move: message("download", "Move Greenlight to Applications", "It’s running from a place macOS can take away. Quit Greenlight, drag it into your Applications folder, then open it from there.")
-            case .done: message("done", "Greenlight is installed", "It’s on \(hostDisplayName(ui.on)). Reopen Greenlight to start.")
+            case .done: ui.updating ? message("done", "Greenlight is up to date on \(here)", "Reopen Greenlight to go on.")
+                : message("done", "Greenlight is installed", "It’s on \(here). Reopen Greenlight to start.")
             case .check:
                 if unanswered {
                     message("crashed", ui.error, isLocalHost(ui.on) ? ui.detail.isEmpty ? "The check didn’t finish. Check again in a moment." : "The check didn’t finish. Details has what came back." : "Make sure “ssh \(ui.on)” works in Terminal, then check again.")
+                } else if let f = ui.facts, f.fit != .fits {
+                    message(f.fit == .appOld ? "download" : "refresh", f.fit == .appOld ? "Update this app" : "\(ui.updating && !ui.busy.isEmpty ? "Updating" : "Update") Greenlight on \(here)", why(f))
                 } else { ScrollView { list.padding(DS.Space.s16) } }
             }
             Rectangle().fill(line).frame(height: 1)
@@ -422,6 +454,19 @@ struct SetupView: View {
 
     private var here: String { hostDisplayName(ui.on) }
     private var unanswered: Bool { ui.facts == nil && !ui.error.isEmpty }
+    /// Why the two can't talk, and who updates the older one.
+    private func why(_ f: SetupFacts) -> String {
+        let scripts = "Greenlight’s scripts on \(here)", at = hostPaths(for: ui.on).code
+        if f.fit == .appOld {
+            return "It’s older than \(scripts), so they can’t work together. " + (ui.archive == nil ? "Build it again from a newer checkout, then open it." : "Download the latest Greenlight, then open it.")
+        }
+        let old = scripts + (f.serves.max()! < appProtocol ? " are older than this app, so they can’t work together. " : " are older than the data saved there, so they can’t read it. ")
+        switch f.code {
+        case "versions": return old + (ui.archive == nil ? "This app was built without a copy to install. Update them from a downloaded Greenlight, then check again." : "Updating keeps your settings and history.")
+        case "git": return old + "They’re a git checkout at \(at). Pull there, then check again."
+        default: return old + "You put them at \(at) yourself. Update them the same way, then check again."
+        }
+    }
     private var list: some View {
         VStack(alignment: .leading, spacing: DS.Space.s16) {
             VStack(alignment: .leading, spacing: DS.Space.s4) {
@@ -521,10 +566,17 @@ struct SetupView: View {
             case .done:
                 primary("Reopen Greenlight", "setup:reopen") { ui.reopen() }
             case .check:
-                let set = ui.facts?.installed == true
-                Button("Check again") { ui.check(on: ui.on) }.disabled(!ui.busy.isEmpty).background(UITestTag(id: "setup:check"))
-                if set { primary("Done", "setup:close") { ui.close() } } else {
-                    primary("Install Greenlight", "setup:install") { ui.install() }.disabled(!ui.canInstall)
+                let fit = ui.facts?.fit ?? .fits, mine = ui.archive != nil && (fit == .appOld || ui.facts?.code == "versions")
+                if fit != .fits, !mine {  // only its owner can end this one
+                    Button("Close") { ui.close() }.background(UITestTag(id: "setup:close"))
+                    primary("Check again", "setup:check") { ui.check(on: ui.on) }.disabled(!ui.busy.isEmpty)
+                } else if fit == .appOld {
+                    primary("Get the latest Greenlight", "setup:releases") { NSWorkspace.shared.open(URL(string: "https://github.com/cbarraford/greenlight/releases")!) }
+                } else {
+                    Button("Check again") { ui.check(on: ui.on) }.disabled(!ui.busy.isEmpty).background(UITestTag(id: "setup:check"))
+                    if fit == .fits, ui.facts?.installed == true { primary("Done", "setup:close") { ui.close() } } else {
+                        primary(fit == .fits ? "Install Greenlight" : "Update Greenlight", "setup:install") { ui.install() }.disabled(!ui.canInstall)
+                    }
                 }
             }
         }.padding(.horizontal, DS.Space.s16).padding(.vertical, DS.Space.s12)

@@ -48,6 +48,7 @@ import diag
 import harness_limits
 import harness_models
 import subscriptions
+import update
 import worktree_trust
 from _gl import config_store as _gl_config_store, harnesses_gen, paths as _gl_paths
 from _gl.state_io import write_private_atomic as _write_private_atomic
@@ -337,7 +338,7 @@ def ask_hook(name):
 @functools.lru_cache(maxsize=2)
 def _hook_settings(bypass: bool) -> str:
     # Only the bypass preference varies. Keep the cached string immutable and each argv fresh.
-    hook = str(Path(__file__).resolve().parent / "agent_hook.py")
+    hook = str(update.stable_script("agent_hook.py", __file__))  # through `current`: this version's folder goes a day after a swap
     # fail open: a stale agent_hook.py without the flag exits 2, which a Stop hook reads as "keep going"
     cmd = shlex.join(["python3", hook, "--claude-stop-ask"]) + " || true"
     def relay(event: str) -> dict[str, Any]:

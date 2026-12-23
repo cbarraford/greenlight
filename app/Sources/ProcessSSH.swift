@@ -269,6 +269,9 @@ extension RemoteExecutor {
     }
 }
 
+/// Told, on the main thread, which host's Greenlight turned a command down as a different version's (`misfit`). The app sets it.
+nonisolated(unsafe) var onMisfit: (String) -> Void = { _ in }
+
 /// Default production `RemoteExecutor` backed by `remoteArgv`, `sshRpcMux`, and `PipeReader`.
 final class SSHExecutor: RemoteExecutor {
     @discardableResult
@@ -370,6 +373,7 @@ final class SSHExecutor: RemoteExecutor {
                     for l in String(decoding: leftover, as: UTF8.self).split(separator: "\n") { onLine(String(l)) }
                 }
                 onFinish(result)
+                if rc == misfit, !protocolGate(remote, on: h).isEmpty { onMisfit(h) }
             }
         }
         do { try p.run() } catch {

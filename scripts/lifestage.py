@@ -63,6 +63,7 @@ from pathlib import Path
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ade_common  # noqa: E402
+import diag  # noqa: E402
 
 from _gl import paths as _paths
 
@@ -735,4 +736,5 @@ def evidence(ck):
 
 
 if __name__ == "__main__":
+    diag.check_state()
     main()

@@ -59,6 +59,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import diag  # noqa: E402
 import fullsend  # noqa: E402
+from update import stable_script  # noqa: E402
 
 from _gl import paths as _paths
 from _gl import state_io
@@ -1641,7 +1642,7 @@ def brief(c):
     lines = lambda xs, n: clip("".join(f"\n  - {x}" for x in xs) or " (none)", n)
     files = c["touched_files"]
     text = (f"WORKSPACE STATE (handoff card {path(c['ws'])}). Keep it current as you learn: "
-            f"`python3 {shlex.quote(str(Path(__file__).resolve()))} set {shlex.quote(c['ws'])} --exact --if-situation {situation_token(c)} --hypothesis \"...\" --decision \"...\" --failed \"...\" --risk \"...\"`.\n"
+            f"`python3 {shlex.quote(str(stable_script("ws_state.py", __file__)))} set {shlex.quote(c['ws'])} --exact --if-situation {situation_token(c)} --hypothesis \"...\" --decision \"...\" --failed \"...\" --risk \"...\"`.\n"
             f"Goal contract: {clip(c['goal_contract'] or '(none)', 450)}\n"
             f"Last stage: {clip(c['last_stage'] or '(not scanned)', 120)}\n"
             f"Open risks:{lines(c['open_risks'][:8], 450)}\n"
@@ -2334,4 +2335,5 @@ def main():
 
 
 if __name__ == "__main__":
+    diag.check_state()
     main()
