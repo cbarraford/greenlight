@@ -409,3 +409,41 @@ def test_center_and_basement_keys_agree_on_a_reply_ask_with_a_dispatch(gl_home, 
 def test_failed_ci_key_binds_fix_to_target(gl_home, field):
     row = _row()
     assert dash.suggest_key(row) != dash.suggest_key(row | {"mr": row["mr"] | {field: "changed"}})
+
+
+def test_suggest_fast_cache_path_skips_live_snapshot(gl_home, tmp_path):
+    """Warm suggest cache hit validates directly against last.json without calling snapshot(full=True)."""
+    ws_dir = tmp_path / "ws"
+    ws_dir.mkdir()
+    row = _row(path=str(ws_dir))
+    (gl_home / "last.json").write_text(json.dumps({"ts": 100, "rows": [row]}))
+    dash.clear_caches()
+    adv = dash.advice(row)
+    key = dash.suggest_key(row, None, adv, None)
+    _cache(key=key, sig="old-sig", label="Fix lint", prompt="Fix the lint job.", advice="", ok=True)
+
+    with mock.patch.object(dash, "snapshot", side_effect=AssertionError("live snapshot should not run on fast cache hit")), \
+            mock.patch.object(dash, "ask", side_effect=AssertionError("model should not run on cache hit")):
+        out = dash.suggest("ws")
+    assert out["label"] == "Fix lint" and out["prompt"] == "Fix the lint job." and out["key"] == key
+    ev = _events("suggest")[-1]
+    assert ev["op"] == "hit" and "facts_secs" not in ev
+
+
+def test_suggest_facts_gathers_sources_in_parallel(gl_home):
+    """On cache miss, suggest_facts runs history, git_facts, mr_facts, and verify_status concurrently."""
+    import threading
+
+    barrier = threading.Barrier(4, timeout=3.0)
+
+    def _wait(ret):
+        barrier.wait()
+        return ret
+
+    puck = _big_puck()
+    with mock.patch.object(dash, "history", side_effect=lambda _n: _wait([])), \
+            mock.patch.object(dash, "git_facts", side_effect=lambda _p: _wait({"commits": [], "files": []})), \
+            mock.patch.object(dash, "mr_facts", side_effect=lambda *a: _wait({"pipeline": "failed", "jobs": [], "unresolved": 1})), \
+            mock.patch.object(dash.greenlight, "verify_status", side_effect=lambda *a: _wait({"verdict": "fail"})):
+        out = dash.suggest_facts(puck)
+    assert out["mr_live"]["pipeline"] == "failed" and out["verify"]["verdict"] == "fail"

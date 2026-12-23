@@ -688,3 +688,155 @@ def test_stream_and_trees_propagate_explicit_source(capsys):
     inner = DashDataSource(oops=lambda *_a: None)
     with src_mod.use_source(outer):
         assert stream_mod._frame(False, source=inner)["ts"] == 30
+
+
+def test_trees_payload_shares_single_display_frame_and_pane_states(monkeypatch):
+    """trees_payload() creates ONE DisplayFrame and reuses frame.pane_states across trees(), add_resume(), and panes."""
+    from dash_rpc import trees as trees_mod
+
+    frames_created = []
+
+    class FakeFrame:
+        def __init__(self, *, source=None):
+            self.scan = {"ts": 1, "rows": []}
+            self.cards = mock.Mock(keyed=lambda rows: rows)
+            self.checklists: dict = {}
+            self.remotes: dict = {}
+            self.blocks = None
+            self.auto: dict = {}
+            self.bases = None
+            self.listed_panes = [{"handle": "%1", "session": "mc-1", "cwd": "/w/a", "title": "✳ Done", "cmd": "claude"}]
+            self.pane_states = {"mc-1": {"state": "done", "title": "✳ Done"}}
+            self.tmux = (self.listed_panes, lambda _t: "done", True)
+            self.cleanup_skipped: dict = {}
+            self.local_work: dict = {}
+            self.suggestions: dict = {}
+            self.previous: dict = {}
+            self.has_suggestions = False
+            frames_created.append(self)
+
+    monkeypatch.setattr(trees_mod, "_default_display_frame", lambda source=None: FakeFrame(source=source))
+    monkeypatch.setattr(trees_mod, "_native_worktrees", lambda failed=None, frame=None: [])
+    import importlib
+
+    ab = importlib.import_module("ade_basement")
+    monkeypatch.setattr(ab, "pane_states", lambda *a: (_ for _ in ()).throw(AssertionError("should reuse frame.pane_states")))
+
+    src = DashDataSource(
+        repo_hosts=lambda _ts: {},
+        usage_now=list,
+        host_metrics_now=lambda: None,
+        scan_facts=lambda: {"ts": 10, "scanned": 9},
+        pane_events=list,
+        workspace_chain=lambda: [("claude", None, None)],
+        mark_external=lambda _out: None,
+    )
+    out = trees_mod.trees_payload(source=src)
+    assert len(frames_created) == 1, "trees_payload must instantiate exactly one DisplayFrame"
+    assert out["panes"] == {"mc-1": {"state": "done", "title": "✳ Done"}}
+
+
+def test_tree_info_parallel_git_status_and_shared_ps_tmux_snapshot(tmp_path, monkeypatch):
+    """tree_info() shares one ps+tmux snapshot between ports() and outside_agent() inside snapshot_scope()."""
+    import external
+    import subprocess
+    from dash_rpc import trees as trees_mod
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@e.com"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "T"], check=True)
+    (repo / "a.txt").write_text("hi\n")
+    subprocess.run(["git", "-C", str(repo), "add", "a.txt"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+    (repo / "dirty.txt").write_text("x\n")
+
+    ps_reads = []
+    tmux_reads = []
+    monkeypatch.setattr(external, "_read_ps_snapshot", lambda mac: ps_reads.append(1) or {"at": 1.0, "procs": {}, "kids": {}, "pairs": [(100, 1)]})
+    monkeypatch.setattr(external, "_tmux_roots", lambda: tmux_reads.append(1) or {100: str(repo)})
+    monkeypatch.setattr(external, "_cwds_mac", lambda pids: {})
+    external.clear_ps_cache()
+
+    orig_run = subprocess.run
+
+    def fake_run(cmd, *a, **kw):
+        if cmd and cmd[0] == "lsof":
+            return subprocess.CompletedProcess(cmd, 0, stdout="p100\ncnode\nn*:5173\n", stderr="")
+        return orig_run(cmd, *a, **kw)
+
+    monkeypatch.setattr(trees_mod.subprocess, "run", fake_run)
+    info = trees_mod.tree_info(str(repo))
+    assert info["dirty"] == 1 and info["ports"] == [5173] and info["outside"] is None
+    assert len(tmux_reads) == 1 and len(ps_reads) == 1, f"expected 1 shared snapshot, got tmux={len(tmux_reads)} ps={len(ps_reads)}"
+
+
+def test_turn_normalizes_volatile_terminal_noise_for_decide_cache(tmp_path, monkeypatch):
+    """normalize_turn_lines collapses spinner/timer/token noise for decide-cache.json without collapsing state transitions."""
+    import ade_common
+    import decide
+    import term_bridge
+    from dash_rpc import turn as turn_mod
+
+    s1 = [
+        "● Done fixing the build.",
+        "✻ Churned for 12s · done 12:52 PM · 1,234 tokens · ↑ 1.2k ↓ 450 · $0.042",
+        "─" * 40,
+        "❯ \x1b[2mtype a follow-up\x1b[0m",
+        "─" * 40,
+        "  [Opus 5.5] 42.1k/200k · 136.3 tok/s",
+    ]
+    s2 = [
+        "● Done fixing the build.",
+        "✻ Churned for 1m 23s · done 12:53 PM · 1.8k tokens · ↑ 1.9k ↓ 920 · $0.089",
+        "─" * 40,
+        "❯ \x1b[2mtype a follow-up\x1b[0m",
+        "─" * 40,
+        "  [Opus 5.5] 58.0k/200k · 142.0 tok/s",
+    ]
+    n1 = turn_mod.normalize_turn_lines(s1)
+    n2 = turn_mod.normalize_turn_lines(s2)
+    assert n1 == n2, (n1, n2)
+    assert "\x1b[2m" in n1[3], "ANSI dim codes must stay intact for ghost-text stripping"
+
+    # Meaningful state transitions are preserved: working, waiting_for_user, rate_limited, logged_out
+    assert ade_common.screen_state(turn_mod.normalize_turn_lines(["⠹ Working… (14s • esc to interrupt)", "❯ "]))["state"] == "working"
+    assert ade_common.screen_state(turn_mod.normalize_turn_lines(["Pick one:", "❯ 1. Yes", "  2. No"]))["state"] == "waiting_for_user"
+    assert ade_common.screen_state(turn_mod.normalize_turn_lines(["⚠ 5h limit: 0% left", "❯ "]))["state"] == "rate_limited"
+    assert ade_common.screen_state(turn_mod.normalize_turn_lines(["API Error: 401 OAuth access token has been revoked", "❯ "]))["state"] == "logged_out"
+
+    # End-to-end decide-cache.json hit across volatile variations
+    monkeypatch.setenv("GREENLIGHT_HOME", str(tmp_path))
+    decide_calls = []
+
+    def fake_choice(state, question, options, context=""):
+        k = decide._cache_key("haiku", {"haiku_model": "m", "anthropic_url": "u"}, state, [question])
+        hit = decide._cache_get(k)
+        if hit is not None:
+            return hit
+        decide_calls.append(state)
+        ans = {"choice": "finished", "confidence": 0.95, "probs": {"finished": 0.95}, "provider": "haiku"}
+        decide._cache_put(k, ans)
+        return ans
+
+    monkeypatch.setattr(decide, "choice", fake_choice)
+    screens = iter(["\n".join(s1), "\n".join(s2)])
+    src = DashDataSource(
+        tmux=lambda *a: next(screens) if a[0] == "capture-pane" else "✳ Done\tclaude",
+    )
+    r1 = turn_mod.turn("mc-abc", source=src)
+    r2 = turn_mod.turn("mc-abc", source=src)
+    assert r1["state"] == "finished" and r2["state"] == "finished"
+    assert len(decide_calls) == 1, "second screen with only timer/token drift must hit decide-cache.json"
+
+    # TermBridge._run_turn delegates directly without requiring dash when not loaded
+    with mock.patch.object(turn_mod, "turn", return_value={"state": "finished", "prob": 0.9}):
+        saved_dash = sys.modules.pop("dash", None)
+        try:
+            res = term_bridge.TermBridge._run_turn("mc-abc")
+            assert res == {"session": "mc-abc", "state": "finished", "prob": 0.9}
+            assert "dash" not in sys.modules
+        finally:
+            if saved_dash is not None:
+                sys.modules["dash"] = saved_dash

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import fcntl
 import hashlib
 import json
@@ -12,6 +13,7 @@ import signal
 import subprocess
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from _gl.state_io import write_json_atomic as _write_json
@@ -274,6 +276,59 @@ def ask(
     )
 
 
+def _fast_cached_suggest(
+    name: str,
+    cached: dict[str, Any],
+    *,
+    source: DashDataSource | None = None,
+) -> dict[str, Any] | None:
+    """Validate a cached suggestion directly against last.json before running a live worktree/ps/tmux snapshot."""
+    if not isinstance(cached, dict) or "key" not in cached:
+        return None
+    prompt = cached.get("prompt")
+    if not (isinstance(prompt, str) and prompt.strip() and not cached.get("stale") and not cached.get("error")):
+        return None
+    if "label" not in cached or not (bool(cached["label"]) or cached.get("ok") is True):
+        return None
+    import blocking  # noqa: PLC0415
+    import ws_state  # noqa: PLC0415
+    from dash_rpc.source import _load_last_json  # noqa: PLC0415
+    from dashboard_rows import _normalize_row, advice, state_of  # noqa: PLC0415
+
+    try:
+        snap = resolve("_load_last_json", _load_last_json, source=source)(copy_data=False)
+    except (OSError, ValueError):
+        return None
+    raw_rows = snap.get("rows") if isinstance(snap, dict) else None
+    if not isinstance(raw_rows, list):
+        return None
+    matches = [r for r in raw_rows if isinstance(r, dict) and r.get("name") == name]
+    if len(matches) != 1:
+        return None
+    r = dict(matches[0])
+    ws_path = r.get("path")
+    if not isinstance(ws_path, str) or not ws_path or not os.path.exists(ws_path):
+        return None
+    _normalize_row(r)
+    blk = blocking.cached()
+    card_key = r.get("card")
+    if not card_key:
+        keyed = ws_state.keyed([r], migrate=False)
+        card_key = keyed[0].get("card") if keyed else None
+    card = ws_state.load(card_key) if card_key else ws_state.blank(name)
+    att = ws_state.stage_attempts(card, r, check_local=True)
+    adv = advice(r, attempts=att)
+    key = suggest_key(r, att, adv, blk)
+    if cached.get("key") != key or (adv is None and "advice" not in cached):
+        return None
+    st, _ = state_of(r, blk)
+    sig_val = sig(
+        {"state": st, "step": r["next"]["step"], "owner": r["next"]["owner"], "agent": r.get("agent") or {}, "mr": r.get("mr"), "attempts": att},
+        source=source,
+    )
+    return cached | {"sig": sig_val, "key": key}
+
+
 def suggest(
     name: str,
     model: str | None = None,
@@ -292,6 +347,11 @@ def suggest(
         facts_fn = resolve("suggest_facts", suggest_facts, source=source)
         ask_fn = resolve("ask", ask, source=source)
         t = time.monotonic()
+        cached = cached_fn(name)
+        if (fast := _fast_cached_suggest(name, cached, source=source)) is not None:
+            sp["snap_secs"] = time.monotonic() - t
+            sp["op"] = "hit"
+            return fast
         detail = snap_fn(full=True, only_name=name)
         p = next((p for p in detail["pucks"] if p["name"] == name), None)
         sp["snap_secs"] = time.monotonic() - t
@@ -299,7 +359,6 @@ def suggest(
             sp["op"] = "gone"
             return {"name": name, "error": f"no workspace {name}"}
         cache, s, key = dash_dir(source=source) / "suggest" / f"{safe(name)}.json", p["sig"], p.get("suggest_key") or p["sig"]
-        cached = cached_fn(name)
         if usable_suggest(cached, p):
             sp["op"] = "hit"
             if "key" not in cached and p.get("suggest_key"):
@@ -416,9 +475,18 @@ def suggest_facts(p: dict[str, Any], detail: dict[str, Any] | None = None, *, so
     mr_fn = resolve("mr_facts", mr_facts, source=source)
     hist_fn = resolve("history", history, source=source)
     git_fn = resolve("git_facts", git_facts, source=source)
-    mr_live = mr_fn(p["project"], mr["iid"], mr.get("forge") or "gitlab") if mr.get("iid") and mr.get("state") == "opened" else None
-    verify = greenlight.verify_status(p["project"], mr["iid"], mr.get("sha")) if mr.get("iid") else None
-    return {"puck": suggest_puck(p), **suggest_extras(hist_fn(name), git_fn(p["path"]), failed, mr_live, verify)}
+    want_mr = bool(mr.get("iid") and mr.get("state") == "opened")
+    want_verify = bool(mr.get("iid"))
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        f_hist = pool.submit(contextvars.copy_context().run, hist_fn, name)
+        f_git = pool.submit(contextvars.copy_context().run, git_fn, p["path"])
+        f_mr = pool.submit(contextvars.copy_context().run, mr_fn, p["project"], mr["iid"], mr.get("forge") or "gitlab") if want_mr else None
+        f_ver = pool.submit(contextvars.copy_context().run, greenlight.verify_status, p["project"], mr["iid"], mr.get("sha")) if want_verify else None
+        hist = f_hist.result()
+        git = f_git.result()
+        mr_live = f_mr.result() if f_mr is not None else None
+        verify = f_ver.result() if f_ver is not None else None
+    return {"puck": suggest_puck(p), **suggest_extras(hist, git, failed, mr_live, verify)}
 
 
 def cached_suggest(name: str, *, source: DashDataSource | None = None) -> dict[str, Any]:

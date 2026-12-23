@@ -463,7 +463,9 @@ def pane_states(listing=None):
     osc_states = osc.load_all_states(_home())
     global _KIDS
     if external.TTL == 0:
-        _KIDS = (0.0, {})
+        external.clear_ps_cache()
+        with _KIDS_LOCK:
+            _KIDS = _KIDS_INIT
     return _pane_states_from(panes() if listing is None else listing, recs, run_before, osc_states, now_ms)
 
 
@@ -1033,8 +1035,9 @@ def _worktrees(target=None, *, display=False, with_pane_states=False):
         run_before = {k: v for k, v in run_before.items() if k not in skipped_keys}
     global _KIDS
     if external.TTL == 0:
+        external.clear_ps_cache()
         with _KIDS_LOCK:
-            _KIDS = (0.0, {})
+            _KIDS = _KIDS_INIT
     recs, now_ms = _load_recs(), int(time.time() * 1000)
     osc_states = osc.load_all_states(_home())
     missing_git = [p for p in scan_paths if p not in cwd_infos]
@@ -1115,6 +1118,23 @@ def worktrees():
     return _worktrees()[0]
 
 
+_WORKTREES_FN = worktrees
+
+
+def worktree_paths(path=None):
+    """Fast worktree path list (git worktree list only — no tmux/pane/external/revive scan)."""
+    roots: list[str] = list(dict.fromkeys(r for r in saved() if r))
+    if path:
+        _, repo = ade_common.git_roots(path)
+        if repo and repo not in roots:
+            roots.append(repo)
+    groups = _map_bounded(_repo_worktree_paths, roots)
+    paths = list(dict.fromkeys(p for group in groups for p in group))
+    if path and path not in paths:
+        paths.append(path)
+    return paths
+
+
 def display_listing():
     """Dashboard inputs from the same observation. Actions still use the full worktree contract."""
     rows, _, listing, pstates = _worktrees(display=True, with_pane_states=True)
@@ -1146,8 +1166,9 @@ def show(worktree_id):
     mine = [p for p in ps if _owner_of(p["cwd"], pm) == target]
     global _KIDS
     if external.TTL == 0:
+        external.clear_ps_cache()
         with _KIDS_LOCK:
-            _KIDS = (0.0, {})
+            _KIDS = _KIDS_INIT
     recs, now_ms = _load_recs(), int(time.time() * 1000)
     osc_states = osc.load_all_states(_home())
     before, run_before = _load_starts(), _load_run_starts()
@@ -1331,19 +1352,19 @@ def _pane_agent(p, owner=None, recs=None, now_ms=None):
 _SNAPSHOT_SHELL = "/shell-snapshots/snapshot-"  # Claude runs each Bash call as `zsh -c source ~/.claude/shell-snapshots/snapshot-… && eval '…'`
 
 
-_KIDS: tuple[float, dict[int, list[tuple[int, str, str]]]] = (0.0, {})
+_KIDS_INIT: tuple[float, dict[int, list[tuple[int, str, str]]]] = (0.0, {})
+_KIDS: tuple[float, dict[int, list[tuple[int, str, str]]]] = _KIDS_INIT
 _KIDS_LOCK = threading.Lock()
 
 
 def _kids(fresh=False):
-    """pid -> [(child pid, etime, args)], read once per listing: ps costs ~60 ms, a listing checks every idle Claude pane."""
+    """pid -> [(child pid, etime, args)], sharing external's short-TTL ps snapshot so external._proc_mac and _kids
+    never run duplicate `ps -axww` scans in the same second."""
     global _KIDS
     with _KIDS_LOCK:
-        if fresh or time.monotonic() - _KIDS[0] > 2:
-            kids: dict[int, list[tuple[int, str, str]]] = {}
-            for line in external._ps("pid=,ppid=,etime=,args="):
-                if len(r := line.split(None, 3)) == 4 and r[0].isdigit() and r[1].isdigit():
-                    kids.setdefault(int(r[1]), []).append((int(r[0]), r[2], r[3]))
+        forced = fresh or external.TTL == 0 or (_KIDS is not _KIDS_INIT and _KIDS[0] == 0.0)
+        if forced or _KIDS is _KIDS_INIT or time.monotonic() - _KIDS[0] > 2:
+            kids = external.ps_kids(fresh=forced)
             _KIDS = (time.monotonic(), kids)
         return _KIDS[1]
 

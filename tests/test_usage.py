@@ -1454,3 +1454,92 @@ def test_uncertain_reset_skips_stale_rollout_and_normalizes_reset_edge_cases(pro
     assert dash._cli_misc(["usage-reset", "codex", "default"]) is True
     err_out = json.loads(capsys.readouterr().out)
     assert err_out["ok"] is False and err_out["status"] == "uncertain" and err_out["uncertain"] is True
+
+
+def test_default_ttl_300s_config_override_and_lca_plan_cache(provider_home, monkeypatch):
+    """codex and agy default to 300s TTL (matching Claude), honor config['usage'] overrides,
+    and agy caches loadCodeAssist plan tier across refreshes until expired or token rotates."""
+    import greenlight
+
+    (provider_home / ".codex" / "auth.json").write_text(
+        json.dumps({"tokens": {"access_token": "tok-x", "account_id": "acct-1"}})
+    )
+    _agy_token(provider_home)
+    monkeypatch.setattr(usage, "_agy_cli_usage", mock.Mock(side_effect=usage.Failed("no cli", "cli")))
+    q, s, lca = (usage.AGY_URL + m for m in ("retrieveUserQuota", "retrieveUserQuotaSummary", "loadCodeAssist"))
+    get, calls = _answers({usage.CODEX_URL: CODEX_REC, s: AGY_SUMMARY, q: AGY_QUOTA, lca: GOOGLE_LCA})
+    monkeypatch.setattr(usage, "_get", get)
+
+    cx = usage.fetch("codex")
+    assert cx["next"] - cx["tried"] == usage.RATE_WAIT and cx["wait"] == usage.RATE_WAIT
+    ag = usage.fetch("agy")
+    assert ag["next"] - ag["tried"] == usage.RATE_WAIT and ag["wait"] == usage.RATE_WAIT
+    assert ag["plan"] == "Google AI Ultra" and "plan_at" in ag and "plan_fp" in ag
+
+    # Explicit user config override is respected for both provider-specific and global ttl
+    monkeypatch.setitem(greenlight.CONFIG, "usage", {"ttl": 120, "codex_ttl": 90})
+    assert usage.fetch("codex")["wait"] == 90
+    assert usage.fetch("agy")["wait"] == 120
+    monkeypatch.setitem(greenlight.CONFIG, "usage", {"providers": {"agy": {"ttl": 45}}})
+    ag_fast = usage.fetch("agy")
+    assert ag_fast["next"] - ag_fast["tried"] == 45
+
+    # Cached plan avoids loadCodeAssist HTTP call on subsequent refresh within PLAN_CACHE_TTL
+    calls.clear()
+    monkeypatch.setattr(usage.harness, "installed", lambda n: True)
+    entries = {"agy": ag}
+    assert usage.refresh(entries, ["agy"], force=True) is True
+    assert lca not in [c[0] for c in calls], "cached loadCodeAssist plan should skip HTTP call"
+    assert entries["agy"]["plan"] == "Google AI Ultra"
+
+    # Expired plan_at triggers a fresh loadCodeAssist call
+    calls.clear()
+    entries["agy"]["plan_at"] = int(time.time()) - usage.PLAN_CACHE_TTL - 10
+    assert usage.refresh(entries, ["agy"], force=True) is True
+    assert lca in [c[0] for c in calls], "expired plan cache should refresh loadCodeAssist"
+
+
+def test_current_stale_while_revalidate_nonblocking_deduplicated(gl_home, monkeypatch):
+    """usage.current(..., blocking=False) and usage.nonblocking() return cached usage.json immediately,
+    deduplicate concurrent background refreshes, and persist updated entries without blocking callers."""
+    import threading
+
+    monkeypatch.delenv("GREENLIGHT_USAGE", raising=False)
+    monkeypatch.setattr(usage, "STATE", gl_home)
+    monkeypatch.setattr(usage.harness, "installed", lambda n: True)
+    stale_ts = int(time.time()) - 600
+    usage._save({"p": {
+        "claude": {"id": "claude", "name": "Claude", "state": "ok", "tried": stale_ts, "at": stale_ts,
+                   "next": stale_ts + 300, "windows": [{"label": "5h", "pct": 10.0, "resets": None}]},
+    }})
+
+    started = threading.Event()
+    release = threading.Event()
+    fetch_calls: list[str] = []
+
+    def slow_fetch(name):
+        fetch_calls.append(name)
+        started.set()
+        release.wait(timeout=5.0)
+        now = int(time.time())
+        return {"id": name, "name": "Claude", "state": "ok", "tried": now, "at": now,
+                "next": now + 300, "windows": [{"label": "5h", "pct": 55.0, "resets": None}]}
+
+    monkeypatch.setattr(usage, "fetch", slow_fetch)
+    try:
+        t0 = time.monotonic()
+        with usage.nonblocking():
+            r1 = usage.current(["claude"])
+            r2 = usage.current(["claude"])
+        elapsed = time.monotonic() - t0
+        assert elapsed < 0.5, f"stale-while-revalidate blocked for {elapsed:.2f}s"
+        assert r1[0]["windows"][0]["pct"] == 10.0 and r2[0]["windows"][0]["pct"] == 10.0
+        assert started.wait(timeout=2.0), "background refresh should have started"
+        release.set()
+        assert usage.wait_background(timeout=3.0) is True
+        assert fetch_calls == ["claude"], "concurrent stale calls must deduplicate to one refresh"
+        r3 = usage.current(["claude"], refresh_ok=False)
+        assert r3[0]["windows"][0]["pct"] == 55.0
+    finally:
+        release.set()
+        usage.wait_background(timeout=3.0)

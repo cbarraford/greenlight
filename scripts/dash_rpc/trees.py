@@ -19,8 +19,6 @@ from pathlib import Path
 from typing import Any
 
 from agent_sessions import add_sessions, agent_sessions, created, harness_bin
-from dash_rpc.admin import paused, preflight, repo_hosts
-from dash_rpc.page_design import suggestion_fields
 from dash_rpc.source import (
     DashDataSource,
     _clone_last_json,
@@ -28,7 +26,6 @@ from dash_rpc.source import (
     bind_source,
     resolve,
 )
-from prompt_store import PUSH_RULE, _strip_ctrl, launch_choice, launch_flags, moves, workspace_chain
 
 _UPSTREAM_SHA_CACHE: dict[str, tuple[str, tuple[Any, ...], str]] = {}
 _LAST_PANE_STATES: tuple[float, dict[str, dict[str, str]]] | None = None
@@ -37,6 +34,30 @@ BRANCH_RE = re.compile(r"\w[\w./-]{0,99}")
 DIFF_CAP = 300_000
 FEEDBACK_MAX = 8000
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?")
+
+
+def _default_moves(*args: Any, **kwargs: Any) -> Any:
+    from prompt_store import moves  # noqa: PLC0415
+
+    return moves(*args, **kwargs)
+
+
+def _default_workspace_chain(*args: Any, **kwargs: Any) -> Any:
+    from prompt_store import workspace_chain  # noqa: PLC0415
+
+    return workspace_chain(*args, **kwargs)
+
+
+def _default_preflight(*args: Any, **kwargs: Any) -> Any:
+    from dash_rpc.admin import preflight  # noqa: PLC0415
+
+    return preflight(*args, **kwargs)
+
+
+def _default_repo_hosts(*args: Any, **kwargs: Any) -> Any:
+    from dash_rpc.admin import repo_hosts  # noqa: PLC0415
+
+    return repo_hosts(*args, **kwargs)
 
 
 def _default_display_frame(*, source: DashDataSource | None = None) -> Any:
@@ -70,9 +91,11 @@ def _default_display_stages(row: Any, checklists: Any) -> Any:
 
 
 def _default_usage_now() -> Any:
+    import usage  # noqa: PLC0415
     from dash_rpc.snapshot import usage_now  # noqa: PLC0415
 
-    return usage_now()
+    with usage.nonblocking():
+        return usage_now()
 
 
 def _default_host_metrics_now() -> Any:
@@ -283,7 +306,7 @@ def tree_merge(path: str, automatic: bool = False, *, source: DashDataSource | N
     original = json.loads((greenlight.STATE / "last.json").read_text())
     rows = {r["path"]: r for r in original["rows"]}
     r = rows.get(path) or {}
-    moves_fn = resolve("moves", moves, source=source)
+    moves_fn = resolve("moves", _default_moves, source=source)
     m = next((x for x in moves_fn(r) if x["kind"] == "merge"), None) if r else None
     if not m or not r["mr"].get("sha") or automatic and not m.get("auto"):
         return {"error": "greenlight doesn't say this can merge now"}
@@ -313,7 +336,7 @@ def tree_ready(path: str, *, source: DashDataSource | None = None) -> dict[str, 
     import greenlight  # noqa: PLC0415
 
     r = {x["path"]: x for x in json.loads((greenlight.STATE / "last.json").read_text())["rows"]}.get(path) or {}
-    moves_fn = resolve("moves", moves, source=source)
+    moves_fn = resolve("moves", _default_moves, source=source)
     if not r or not any(x["kind"] == "ready" for x in moves_fn(r)):
         return {"op": "ready", "path": path, "error": "greenlight doesn't say this is waiting to come out of draft"}
     greenlight.run(r["next"]["cmd"], timeout=90)
@@ -325,7 +348,7 @@ def tree_signoff(path: str, *, source: DashDataSource | None = None) -> dict[str
     import greenlight  # noqa: PLC0415
 
     r = {x["path"]: x for x in json.loads((greenlight.STATE / "last.json").read_text())["rows"]}.get(path) or {}
-    moves_fn = resolve("moves", moves, source=source)
+    moves_fn = resolve("moves", _default_moves, source=source)
     m = next((x for x in moves_fn(r) if x["kind"] == "signoff"), None) if r else None
     base = {
         "op": "signoff",
@@ -428,12 +451,13 @@ def trees(
     import greenlight  # noqa: PLC0415
     import harness  # noqa: PLC0415
     from dashboard_rows import hidden_tree  # noqa: PLC0415
+    from prompt_store import launch_choice  # noqa: PLC0415
 
     with bind_source(source):
         frame = frame or _default_display_frame(source=source)
         scan, blocks = _sidebar_scan(frame)
         default_agent = harness.canonical((greenlight.CONFIG.get("agents") or ["claude"])[0])
-        choice, _ = launch_choice(resolve("workspace_chain", workspace_chain, source=source)())
+        choice, _ = launch_choice(resolve("workspace_chain", _default_workspace_chain, source=source)())
         out, seen = [], set()
         ws = (listings or {}).get("native")
         bases = frame.bases if ws is not None else None
@@ -521,6 +545,7 @@ def _apply_sidebar_scan(
     source: DashDataSource | None = None,
 ) -> None:
     import ws_state  # noqa: PLC0415
+    from dash_rpc.page_design import suggestion_fields  # noqa: PLC0415
     from dashboard_rows import _normalize_row, advice, held_row, live_asking, live_stage, live_state, progress, scanned_reply, state_of  # noqa: PLC0415
 
     _normalize_row(r)
@@ -543,7 +568,7 @@ def _apply_sidebar_scan(
     if r.get("life"):
         life = r["life"]
         item["life"] = live_stage(r, life, blk) if "pile" in life and "by" in life else life
-    moves_fn = resolve("moves", moves, source=source)
+    moves_fn = resolve("moves", _default_moves, source=source)
     if mv := moves_fn(r, blk, card=card, attempts=att, autorun_config=frame.auto):
         item["moves"] = mv
         if any("auto" in m for m in mv):
@@ -676,11 +701,10 @@ def _tree_info_shortstat(git_fn: Any) -> str:
 
 
 def tree_info(path: str, *, source: DashDataSource | None = None) -> dict[str, Any]:
+    import external  # noqa: PLC0415
+
     git = lambda *a: subprocess.run(["git", "-C", path, *a], capture_output=True, text=True, timeout=20)
-    st = git("status", "--porcelain", "--untracked-files=normal")
     out_fn = resolve("outside_agent", outside_agent, source=source)
-    if st.returncode:
-        return {"error": (st.stderr.strip() or "not a git checkout")[:200], "outside": out_fn(path)}
 
     def _safe_ports() -> list[tuple[int, str]]:
         try:
@@ -690,13 +714,17 @@ def tree_info(path: str, *, source: DashDataSource | None = None) -> dict[str, A
 
     cfg_fn = resolve("repo_cfg", repo_cfg, source=source)
     main_fn = resolve("main_of", main_of, source=source)
-    with ThreadPoolExecutor(max_workers=4) as pool:
+    with external.snapshot_scope(), ThreadPoolExecutor(max_workers=6) as pool:
+        f_st = pool.submit(git, "status", "--porcelain", "--untracked-files=normal")
         f_last = pool.submit(lambda: git("log", "-1", "--format=%ct").stdout.strip())
         f_ahead = pool.submit(lambda: git("log", "--format=%h %s", "HEAD", "--not", "--remotes").stdout.splitlines())
         f_sh = pool.submit(_tree_info_shortstat, git)
-        f_ports = pool.submit(_safe_ports)
-        f_out = pool.submit(out_fn, path)
+        f_ports = pool.submit(contextvars.copy_context().run, _safe_ports)
+        f_out = pool.submit(contextvars.copy_context().run, out_fn, path)
         f_cmd = pool.submit(lambda: (cfg_fn(main_fn(path)) or {}).get("teardown"))
+        st = f_st.result()
+        if st.returncode:
+            return {"error": (st.stderr.strip() or "not a git checkout")[:200], "outside": f_out.result()}
         last, ahead, sh, lp, out_ag, cmd = f_last.result(), f_ahead.result(), f_sh.result(), f_ports.result(), f_out.result(), f_cmd.result()
     lines = st.stdout.splitlines()
     n = lambda w: int(m[1]) if (m := re.search(rf"(\d+) {w}", sh)) else 0
@@ -756,7 +784,11 @@ def outside_agent(path: str) -> str | None:
     if not near:
         return None
     try:
-        paths = [w["path"] for w in importlib.import_module("ade_basement").worktrees()]
+        ab = importlib.import_module("ade_basement")
+        if ab.worktrees is getattr(ab, "_WORKTREES_FN", None):
+            paths = ab.worktree_paths(path)
+        else:
+            paths = [w["path"] for w in ab.worktrees()]
     except Exception:  # noqa: BLE001
         return "an agent (the worktree list failed, so it can't be ruled out)"
     return cleanup.outside_agent(path, paths=paths, found=found)
@@ -1063,7 +1095,7 @@ def _launch_chain(
     import fullsend  # noqa: PLC0415
     import harness  # noqa: PLC0415
 
-    chain = resolve("workspace_chain", workspace_chain, source=source)(pick or (harness.canonical(agent), None, None))
+    chain = resolve("workspace_chain", _default_workspace_chain, source=source)(pick or (harness.canonical(agent), None, None))
     if fallback_order:
         ranks = {name: i for i, name in enumerate(fallback_order)}
         ordered = sorted(
@@ -1128,6 +1160,7 @@ def _tree_new_launch(
 ) -> dict[str, Any]:
     import greenlight  # noqa: PLC0415
     import lifestage  # noqa: PLC0415
+    from prompt_store import PUSH_RULE, launch_flags  # noqa: PLC0415
 
     agent = (greenlight.CONFIG.get("agents") or ["claude"])[0]
     prompt = (
@@ -1202,11 +1235,13 @@ def _finish_tree_new_agent(
 
 def tree_new(path: str, o: dict[str, Any], *, source: DashDataSource | None = None) -> dict[str, Any]:
     """The sidebar's New workspace: branch ``name`` off ``base``, optional setup hook, then launch default agent."""
+    from dash_rpc.admin import paused  # noqa: PLC0415
+
     name, base = str(o.get("name") or "").strip(), str(o.get("base") or "").strip()
     if not BRANCH_RE.fullmatch(name) or ".." in name or base and (not BRANCH_RE.fullmatch(base) or ".." in base):
         return {"error": "a branch name is letters, digits, and . _ - /"}
     goal = str(o.get("goal") or "").strip()[:500]
-    gate = resolve("preflight", preflight, source=source)(goal, "", o) if o.get("agent") and goal else None
+    gate = resolve("preflight", _default_preflight, source=source)(goal, "", o) if o.get("agent") and goal else None
     if gate and gate["pause"]:
         return paused(gate)
     call, w = resolve("tree", tree, source=source)(path)
@@ -1382,6 +1417,7 @@ def review_feedback(path: str, text: str, comparison: str, *, source: DashDataSo
 
 def feedback(path: str, text: str, *, source: DashDataSource | None = None) -> dict[str, Any]:
     import greenlight  # noqa: PLC0415
+    from prompt_store import _strip_ctrl  # noqa: PLC0415
 
     lines = [" ".join(str(_strip_ctrl(ANSI_RE.sub("", x))).split()) for x in str(text or "").splitlines()]
     lines = [x for x in lines if x]
@@ -1453,26 +1489,21 @@ def under(pairs: list[tuple[int, int]], roots: list[int]) -> set[int]:
 
 
 def ports(path: str) -> list[tuple[int, str]]:
-    import bins  # noqa: PLC0415
+    import external  # noqa: PLC0415
 
-    run_cmd = lambda *a: subprocess.run(a, capture_output=True, text=True, timeout=10).stdout
-    sock = os.environ.get("GREENLIGHT_TMUX_SOCKET") or "greenlight"
-    tmux = bins.find("tmux") or "tmux"
-    roots = [
-        int(pid)
-        for pid, _, cwd in (
-            line.partition(" ")
-            for line in run_cmd(tmux, "-L", sock, "list-panes", "-a", "-F", "#{pane_pid} #{pane_current_path}").splitlines()
-        )
-        if pid.isdigit() and (cwd == path or cwd.startswith(path + "/"))
-    ]
+    tmux_map = external.tmux_roots()
+    roots = [pid for pid, cwd in tmux_map.items() if cwd == path or cwd.startswith(path + "/")]
     if not roots:
         return []
-    pids = under(
-        [(int(a), int(b)) for line in run_cmd("ps", "-A", "-o", "pid=,ppid=").splitlines() if len(line.split()) == 2 for a, b in [line.split()]],
-        roots,
-    )
-    return sorted({(p, c[:40]) for pid, (c, ps) in listeners(run_cmd("lsof", "-nP", "-iTCP", "-sTCP:LISTEN", "-Fpcn")).items() if pid in pids for p in ps})
+    pids = under(external.ps_pairs(), roots)
+    lsof_out = subprocess.run(["lsof", "-nP", "-iTCP", "-sTCP:LISTEN", "-Fpcn"], capture_output=True, text=True, timeout=10).stdout
+    return sorted({(p, c[:40]) for pid, (c, ps) in listeners(lsof_out).items() if pid in pids for p in ps})
+
+
+def _call_frame(fn: Any, default_fn: Any, *args: Any, active_frame: Any, explicit_frame: bool) -> Any:
+    if explicit_frame or fn is default_fn:
+        return fn(*args, frame=active_frame)
+    return fn(*args)
 
 
 def trees_payload(
@@ -1490,30 +1521,40 @@ def trees_payload(
 
     at = time.time() if listed_at is None else listed_at
     failed: list[str] = []
-    shared = {"frame": frame} if frame is not None else {}
+    explicit_frame = frame is not None
     with bind_source(source):
-        ts = resolve("trees", trees)(failed, listings, **shared)
-        tmux_ok = resolve("add_resume", add_resume)(ts, [(w["path"], {"state": w["agent"]}) for w in ts], **shared)
+        active_frame = frame if frame is not None else _default_display_frame(source=source)
+        trees_fn = resolve("trees", trees)
+        add_resume_fn = resolve("add_resume", add_resume)
+        ts = _call_frame(trees_fn, trees, failed, listings, active_frame=active_frame, explicit_frame=explicit_frame)
+        tmux_ok = _call_frame(
+            add_resume_fn, add_resume, ts, [(w["path"], {"state": w["agent"]}) for w in ts],
+            active_frame=active_frame, explicit_frame=explicit_frame,
+        )
         bp_fn = resolve("basement_panes", basement_panes)
         pe_fn = resolve("pane_events", pane_events)
-        rh_fn = resolve("repo_hosts", repo_hosts)
+        rh_fn = resolve("repo_hosts", _default_repo_hosts)
         if board is not None and frame is not None:
             ug, hm = board["usage"], board.get("hostMetrics")
-            bp = frame.pane_states if frame.pane_states is not None else bp_fn(frame.tmux[0])
+            bp = active_frame.pane_states if active_frame.pane_states is not None else bp_fn(active_frame.tmux[0])
             rh, pe = rh_fn(ts), (pe_fn() if drain_pane_events else [])
             sf = {k: board[k] for k in ("ts", "scanned", "scan_error") if k in board}
         else:
             ug_fn = resolve("usage_now", _default_usage_now)
             hm_fn = resolve("host_metrics_now", _default_host_metrics_now)
             sf_fn = resolve("scan_facts", _default_scan_facts)
+            reuse_bp = active_frame.pane_states if (bp_fn is basement_panes and active_frame.pane_states is not None) else None
+            bp_listing = active_frame.listed_panes if (bp_fn is basement_panes and active_frame.listed_panes is not None) else None
             with ThreadPoolExecutor(max_workers=4) as pool:
-                f_bp = pool.submit(contextvars.copy_context().run, bp_fn)
+                f_bp = None if reuse_bp is not None else pool.submit(
+                    contextvars.copy_context().run, bp_fn, *(() if bp_listing is None else (bp_listing,))
+                )
                 f_rh = pool.submit(contextvars.copy_context().run, rh_fn, ts)
                 f_ug = pool.submit(contextvars.copy_context().run, ug_fn)
                 f_hm = pool.submit(contextvars.copy_context().run, hm_fn)
                 sf, pe = sf_fn(), (pe_fn() if drain_pane_events else [])
-                bp, rh = f_bp.result(), f_rh.result()
-                ug, hm = f_ug.result(), f_hm.result()
+                bp = reuse_bp if f_bp is None else f_bp.result()
+                rh, ug, hm = f_rh.result(), f_ug.result(), f_hm.result()
     return {
         "trees": ts,
         "listOk": tmux_ok and not failed,

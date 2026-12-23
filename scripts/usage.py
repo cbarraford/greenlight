@@ -27,6 +27,7 @@ that started after the last fetch (the footer's ↻) fetches again, except durin
 Google's API answers only the client a token belongs to, by User-Agent: each request names agy or Gemini CLI.
 """
 import contextlib
+import contextvars
 import hashlib
 import http.client
 import json
@@ -36,6 +37,7 @@ import re
 import select
 import subprocess
 import sys
+import threading
 import time
 import unicodedata
 import urllib.error
@@ -45,26 +47,119 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TypeGuard
+from typing import Any, TypeGuard
 
-import diag
-import harness
-import harness_limits
-import subscriptions
-from greenlight import CONFIG, DEFAULT_AGENTS
+from _gl import config_store as _config_store
+from _gl import harnesses_gen as _harnesses_gen
 from _gl import paths as _paths
+
+_LAZY_MODS = frozenset({"diag", "harness", "harness_limits", "subscriptions"})
+_last_dynamic_config: dict[str, Any] | None = None
 
 
 def _state() -> Path:
     return globals().get("STATE") or _paths.home()
 
 
-def __getattr__(name: str):
+def _config() -> dict[str, Any]:
+    cfg = globals().get("CONFIG")
+    if isinstance(cfg, dict):
+        if cfg is _last_dynamic_config:
+            globals().pop("CONFIG", None)
+            return _config_store.active_config()
+        return cfg
+    return _config_store.active_config()
+
+
+def _load_mod(name: str) -> Any:
+    mod = globals().get(name)
+    if mod is None:
+        mod = __import__(name)
+        globals()[name] = mod
+    return mod
+
+
+def _diag() -> Any:
+    return _load_mod("diag")
+
+
+def _harness() -> Any:
+    return _load_mod("harness")
+
+
+def _subscriptions() -> Any:
+    return _load_mod("subscriptions")
+
+
+def _canonical(name: str) -> str:
+    low = name.strip().lower()
+    return _harnesses_gen.ALIASES.get(low, low) if low in _harnesses_gen.ALIASES or low in _harnesses_gen.HARNESS_SPECS else name
+
+
+def _harness_conf(name: str) -> dict[str, Any]:
+    hs = _config().get("harnesses")
+    c = hs.get(name) if isinstance(hs, dict) else None
+    return c if isinstance(c, dict) else {}
+
+
+def __getattr__(name: str) -> Any:
+    global _last_dynamic_config
     if name == "STATE":
         return _paths.home()
+    if name == "CONFIG":
+        cfg = _config_store.active_config()
+        _last_dynamic_config = cfg
+        return cfg
+    if name == "DEFAULT_AGENTS":
+        return _config_store.DEFAULT_AGENTS
+    if name in _LAZY_MODS:
+        return _load_mod(name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 TTL, RATE_WAIT, KEYCHAIN_WAIT, TIMEOUT, RESET_TIMEOUT = 60, 300, 6 * 3600, 8, 20
+PLAN_CACHE_TTL = 12 * 3600
+_NONBLOCKING: contextvars.ContextVar[bool] = contextvars.ContextVar("usage_nonblocking", default=False)
+_BG_LOCK = threading.Lock()
+_BG_IN_FLIGHT = False
+_BG_THREAD: threading.Thread | None = None
+
+
+@contextlib.contextmanager
+def nonblocking():
+    """Run usage.current() in non-blocking stale-while-revalidate mode within this scope."""
+    tok = _NONBLOCKING.set(True)
+    try:
+        yield
+    finally:
+        _NONBLOCKING.reset(tok)
+
+
+def wait_background(timeout: float = 5.0) -> bool:
+    """Wait for any in-flight background usage refresh thread to finish. Returns True if none is running."""
+    with _BG_LOCK:
+        th = _BG_THREAD
+    if th is not None and th.is_alive():
+        th.join(timeout=timeout)
+        return not th.is_alive()
+    return True
+
+
+def _provider_wait(provider: str, default: int = RATE_WAIT) -> int:
+    """Resolve provider poll wait/TTL seconds, honoring explicit config `usage` overrides."""
+    ucfg = _config().get("usage")
+    if isinstance(ucfg, dict):
+        provs = ucfg.get("providers")
+        p_cfg = provs.get(provider) if isinstance(provs, dict) else None
+        candidates = (
+            ucfg.get(f"{provider}_ttl"),
+            p_cfg.get("ttl") if isinstance(p_cfg, dict) else None,
+            ucfg.get("ttl"),
+            ucfg.get("poll_secs"),
+        )
+        for val in candidates:
+            if _num(val) and val > 0:
+                return max(10, int(val))
+    return default
 _CODEX_RPC_MAX_BUF = 4 * 1024 * 1024
 _SAFE_TOKEN_RE = re.compile(r"[A-Za-z0-9_.:-]{1,256}\Z")
 _HTTP_PREFIX = r"(?:http(?:/\d(?:\.\d)?)?(?:\s+(?:status|error))?|status(?:\s+code|_code)?)"
@@ -214,7 +309,7 @@ CLAUDE_ITEM = "Claude Code-credentials"
 
 def claude_service(root):
     """The Keychain item Claude Code keeps a login in: one per CLAUDE_CONFIG_DIR, named after a hash of that string."""
-    if subscriptions.is_default("claude", root):
+    if _subscriptions().is_default("claude", root):
         return CLAUDE_ITEM
     return f"{CLAUDE_ITEM}-{hashlib.sha256(unicodedata.normalize('NFC', str(root)).encode()).hexdigest()[:8]}"
 
@@ -241,7 +336,7 @@ def _keychain(service=CLAUDE_ITEM):
 def _claude_api(token):
     """Read at most every RATE_WAIT: the endpoint answers ~5 calls per 5 min per account, so a 60 s poll hit 429 every ~5 min."""
     return {"windows": claude_windows(_get(CLAUDE_URL, {"Authorization": f"Bearer {token}", "anthropic-beta": "oauth-2025-04-20"})),
-            "src": "api", "wait": RATE_WAIT}
+            "src": "api", "wait": _provider_wait("claude", RATE_WAIT)}
 
 
 def claude(root=None):
@@ -251,8 +346,7 @@ def claude(root=None):
     if not (isinstance(o, dict) and o.get("accessToken")):
         o = (_keychain(claude_service(root)) or {}).get("claudeAiOauth")
     if not (isinstance(o, dict) and o.get("accessToken")):
-        import harness  # noqa: PLC0415
-        if harness.claude_enterprise_auth(include_oauth_token=False):
+        if _harness().claude_enterprise_auth(include_oauth_token=False):
             raise Unavailable("billed per use / enterprise auth")
         raise SignedOut()
     if _expired(o.get("expiresAt")):
@@ -309,7 +403,7 @@ def _codex_env(explicit_root=None):
     """Environment for `codex app-server`: isolated to a configured subscription's CODEX_HOME, or inherited when None."""
     env = os.environ.copy()
     if explicit_root is not None:
-        if subscriptions.is_default("codex", explicit_root):
+        if _subscriptions().is_default("codex", explicit_root):
             env.pop("CODEX_HOME", None)
         else:
             env["CODEX_HOME"] = str(explicit_root)
@@ -359,7 +453,7 @@ def _codex_rpc(env, method, params=None, timeout=15):
     Returns (kind, payload):
       ('ok', result) | ('rpc_error', error_dict) | ('pre_error', note) | ('uncertain', note).
     Failures after `method` is written to stdin are reported as 'uncertain' so callers never misreport a completed reset."""
-    cmd = [harness.binary("codex"), "app-server", "--listen", "stdio://"]
+    cmd = [_harness().binary("codex"), "app-server", "--listen", "stdio://"]
     try:
         proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0, env=env)
     except OSError:
@@ -449,7 +543,7 @@ def _codex_reset_meta(explicit_root, applicable, avail):
 def _codex_api(token, account, *, allow_reset=False, explicit_root=None):
     d = _get(CODEX_URL, {"Authorization": f"Bearer {token}", **({"ChatGPT-Account-Id": account} if account else {})})
     rl = d.get("rate_limit") if isinstance(d.get("rate_limit"), dict) else {}
-    out = {"windows": codex_windows(rl), "src": "api", **_plan(d.get("plan_type"))}
+    out = {"windows": codex_windows(rl), "src": "api", "wait": _provider_wait("codex", RATE_WAIT), **_plan(d.get("plan_type"))}
     if allow_reset:
         applicable, avail = _codex_reset_counts(d)
         if applicable > 0 and (meta := _codex_reset_meta(explicit_root, applicable, avail)):
@@ -693,7 +787,7 @@ def _google_try(fn):
 
 def _agy_cli_usage():
     """Run `agy --no-server usage --json` and return (windows, covered) from its summary groups, or raise Failed."""
-    cmd = [harness.binary("agy"), "--no-server", "usage", "--json"]
+    cmd = [_harness().binary("agy"), "--no-server", "usage", "--json"]
     home = Path.home()
     try:
         p = subprocess.run(
@@ -729,14 +823,36 @@ def _agy_cli_usage():
     return wins, covered
 
 
-def agy():
-    import harness  # noqa: PLC0415
-    t = (_json(harness.agy_home() / "antigravity-oauth-token") or {}).get("token")
+def _token_fp(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()[:12]
+
+
+def _cached_plan(cached: Any, fp: str, now: float) -> dict[str, Any] | None:
+    if not isinstance(cached, dict):
+        return None
+    plan = cached.get("plan")
+    plan_at = cached.get("plan_at")
+    if isinstance(plan, str) and plan and cached.get("plan_fp") == fp and _num(plan_at) and 0 <= now - plan_at < PLAN_CACHE_TTL:
+        return {"plan": plan, "plan_at": int(plan_at), "plan_fp": fp}
+    return None
+
+
+def _agy_load_plan(hdr: dict[str, str], fp: str, now: float) -> dict[str, Any]:
+    lca, _ = _google_try(lambda: _get(AGY_URL + "loadCodeAssist", hdr, {"metadata": {**GOOGLE_META, "ideType": "ANTIGRAVITY"}}))
+    plan = _google_plan(lca or {})
+    return {**plan, "plan_at": int(now), "plan_fp": fp} if plan else {}
+
+
+def agy(cached=None):
+    t = (_json(_harness().agy_home() / "antigravity-oauth-token") or {}).get("token")
     if not (isinstance(t, dict) and isinstance(t.get("access_token"), str) and t["access_token"]):
         raise SignedOut()
     if _expired(t.get("expiry")):
         raise Failed("token expired: agy renews it on its next run", "expired")
-    hdr = {"Authorization": f"Bearer {t['access_token']}", "User-Agent": "antigravity (greenlight-usage)"}
+    tok = t["access_token"]
+    fp = _token_fp(tok)
+    now = time.time()
+    hdr = {"Authorization": f"Bearer {tok}", "User-Agent": "antigravity (greenlight-usage)"}
     cli_summary, e_cli = _google_try(_agy_cli_usage)
     if e_cli and e_cli.code == "rate_limit":
         raise e_cli
@@ -747,20 +863,29 @@ def agy():
     wins, covered = summary or ([], set())
     has_gemini_summary = any(counts_gemini(w) for w in wins)
     all_covered = covered >= ALL_GOOGLE_FAMS
+    plan_info = _cached_plan(cached, fp, now)
     if not all_covered:
-        quota, e2 = _google_try(lambda: _get(AGY_URL + "retrieveUserQuota", hdr, {}))
+        if plan_info is None:
+            with ThreadPoolExecutor(max_workers=2) as ex:
+                f_q = ex.submit(_google_try, lambda: _get(AGY_URL + "retrieveUserQuota", hdr, {}))
+                f_p = ex.submit(_agy_load_plan, hdr, fp, now)
+                (quota, e2), plan_info = f_q.result(), f_p.result()
+        else:
+            quota, e2 = _google_try(lambda: _get(AGY_URL + "retrieveUserQuota", hdr, {}))
         if quota is None and not has_gemini_summary:  # without Gemini summary windows or per-model pools, fail and keep the last reading
             raise e1 or e2 or Failed("no answer from the usage API")
         if quota is not None:
             wins = wins + google_pools(quota.get("buckets"), covered)
-    lca, _ = _google_try(lambda: _get(AGY_URL + "loadCodeAssist", hdr, {"metadata": {**GOOGLE_META, "ideType": "ANTIGRAVITY"}}))
+    elif plan_info is None:
+        plan_info = _agy_load_plan(hdr, fp, now)
     # Any family omitted from the summary keeps its last non-reset summary windows via merge() so partial responses never drop caps.
     retain = {} if all_covered else {"_retain_except": sorted(covered)}
     return {
         "windows": [w for w in wins if counts_gemini(w)],
         "other": [w for w in wins if not counts_gemini(w)],
         "src": src,
-        **_google_plan(lca or {}),
+        "wait": _provider_wait("agy", RATE_WAIT),
+        **plan_info,
         **retain,
     }
 
@@ -794,19 +919,23 @@ SOURCES: dict[str, Callable[..., dict]] = {"claude": claude, "codex": codex, "op
 
 # the cache ------------------------------------------------------------------------------------------------------------
 
-def fetch(name, *, allow_rollout=True):
+def fetch(name, *, allow_rollout=True, cached=None):
     """One provider's usage now: an entry for the cache (state out: leave it out of the footer)."""
     now = int(time.time())
-    provider, sub = subscriptions.split(name)
+    subs = _subscriptions()
+    diag_mod = _diag()
+    provider, sub = subs.split(name)
     base = {"id": name, "name": NAMES.get(provider, provider.title()), "tried": now}
-    with diag.span("usage_fetch", provider=provider, sub_h=diag.h(sub)) as sp:
+    with diag_mod.span("usage_fetch", provider=provider, sub_h=diag_mod.h(sub)) as sp:
         try:
             fn = SOURCES.get(provider)
             if fn is None:
                 raise Unavailable("Greenlight has no usage source for this agent yet")
-            location = subscriptions.directory(provider, sub)
+            location = subs.directory(provider, sub)
             if provider == "codex" and not allow_rollout:
                 out = codex(location, allow_rollout=False)
+            elif provider == "agy" and fn is agy:
+                out = agy(cached=cached)
             else:
                 out = fn(location) if location else fn()
         except SignedOut:
@@ -819,14 +948,15 @@ def fetch(name, *, allow_rollout=True):
             sp.update(state="failed", reason=e.code, ok=False, err="Failed")  # a failed read, counted by `diag.py errors`
             return {**base, "state": "failed", "note": e.note, "next": now + e.wait, "wait": e.wait}
         except Exception as e:  # an answer shaped like nothing we know: this provider fails, the others keep their meters
-            sp.update(state="failed", reason="unexpected", **diag.failure(e))
+            sp.update(state="failed", reason="unexpected", **diag_mod.failure(e))
             return {**base, "state": "failed", "note": "unexpected answer from the usage source", "next": now + TTL}
         sp["state"] = "ok"
     wait = out.pop("wait", TTL)
     return {**base, "state": "ok", "at": out.pop("at", now), **out, "next": now + wait, **({"wait": wait} if wait > TTL else {})}
 
 
-KEPT = ("windows", "other", "at", "plan", "src")  # what a failed refresh keeps from the last good one
+_FETCH_FN = fetch
+KEPT = ("windows", "other", "at", "plan", "plan_at", "plan_fp", "src")  # what a failed refresh keeps from the last good one
 
 
 def _retained_summary(old, now, covered=frozenset()):
@@ -936,27 +1066,30 @@ def view(e):
 
 
 def _configured_names(agents=None):
+    defaults = _config_store.DEFAULT_AGENTS
     if agents is None:
-        cfg = CONFIG.get("agents") or DEFAULT_AGENTS
-        raw = [*cfg, *SOURCES] if isinstance(cfg, (list, tuple)) else list(DEFAULT_AGENTS)
-        raw = [a for a in raw if isinstance(a, str) and harness.conf(harness.canonical(a)).get("enabled") is not False]
+        cfg = _config().get("agents") or defaults
+        raw = [*cfg, *SOURCES] if isinstance(cfg, list | tuple) else list(defaults)
+        raw = [a for a in raw if isinstance(a, str) and _harness_conf(_canonical(a)).get("enabled") is not False]
     else:
-        raw = list(agents) if isinstance(agents, (list, tuple)) else list(DEFAULT_AGENTS)
-    return list(dict.fromkeys(c for a in raw if isinstance(a, str) and (c := harness.canonical(a).strip())))
+        raw = list(agents) if isinstance(agents, list | tuple) else list(defaults)
+    return list(dict.fromkeys(c for a in raw if isinstance(a, str) and (c := _canonical(a).strip())))
 
 
 def _format_entries(entries, names):
+    subs_mod = _subscriptions()
+    harnesses_cfg = _config().get("harnesses") or {}
     result = []
     for name in names:
-        subs = subscriptions.for_harness(name)
-        if len(subs) == 1 and subs[0]["id"] == "default" and "subscriptions" not in ((CONFIG.get("harnesses") or {}).get(name) or {}):
+        subs = subs_mod.for_harness(name)
+        if len(subs) == 1 and subs[0]["id"] == "default" and "subscriptions" not in (harnesses_cfg.get(name) or {}):
             entry = entries.get(name)
             if isinstance(entry, dict) and entry.get("state") in ("ok", "failed", "na"):
                 result.append(view(entry))
             continue
         shown = []
         for sub in subs:
-            entry = entries.get(subscriptions.key(name, sub["id"]))
+            entry = entries.get(subs_mod.key(name, sub["id"]))
             if isinstance(entry, dict):
                 shown.append({**view(entry), "id": sub["id"], "provider": name, "label": sub["label"]})
         if shown:
@@ -971,27 +1104,76 @@ def refresh(entries, names, since=0, force=False):
     todo = [a for a in names if force or due(entries.get(a), since, now)]
     if not todo:
         return False
+    subs_mod = _subscriptions()
+    h_mod = _harness()
     live = []
     for a in todo:
-        provider, _ = subscriptions.split(a)
-        if harness.installed(provider):
+        provider, _ = subs_mod.split(a)
+        if h_mod.installed(provider):
             live.append(a)
         else:
             entries[a] = {"id": a, "name": NAMES.get(provider, provider.title()), "state": "out", "tried": now, "next": now + TTL * 5}
     if live:
+        def _run_one(a: str) -> dict[str, Any]:
+            if fetch is _FETCH_FN:
+                return fetch(a, cached=entries.get(a))
+            return fetch(a)
+
         with ThreadPoolExecutor(max_workers=len(live)) as ex:
-            for a, new in zip(live, ex.map(fetch, live), strict=True):
+            for a, new in zip(live, ex.map(_run_one, live), strict=True):
                 entries[a] = merge(entries.get(a), new)
     return True
 
 
-def current(agents=None, refresh_ok=True, since=0, force=False):
+def _bg_refresh_worker(keys: list[str], since: float, force: bool) -> None:
+    global _BG_IN_FLIGHT
+    try:
+        with _lock() as mine:
+            if mine:
+                entries = _load()
+                if refresh(entries, keys, since, force):
+                    with contextlib.suppress(OSError):
+                        _save({"p": entries})
+    except Exception:  # noqa: BLE001 - background refresh must never crash host process
+        pass
+    finally:
+        with _BG_LOCK:
+            _BG_IN_FLIGHT = False
+
+
+def _trigger_bg_refresh(keys: list[str], since: float, force: bool) -> bool:
+    """Start at most one deduplicated background refresh thread. Returns True if spawned."""
+    global _BG_IN_FLIGHT, _BG_THREAD
+    with _BG_LOCK:
+        if _BG_IN_FLIGHT:
+            return False
+        _BG_IN_FLIGHT = True
+        th = threading.Thread(target=_bg_refresh_worker, args=(list(keys), since, force), name="usage-refresh", daemon=True)
+        _BG_THREAD = th
+    try:
+        th.start()
+        return True
+    except RuntimeError:
+        with _BG_LOCK:
+            _BG_IN_FLIGHT = False
+        return False
+
+
+def current(agents=None, refresh_ok=True, since=0, force=False, blocking=None):
     """The footer's providers, in config `agents` order. GREENLIGHT_USAGE=off (the tests) reads nothing."""
     if os.environ.get("GREENLIGHT_USAGE") == "off":
         return []
+    subs_mod = _subscriptions()
     names = _configured_names(agents)
-    keys = [subscriptions.key(name, sub["id"]) for name in names for sub in subscriptions.for_harness(name)]
+    keys = [subs_mod.key(name, sub["id"]) for name in names for sub in subs_mod.for_harness(name)]
+    is_blocking = (True if force else not _NONBLOCKING.get()) if blocking is None else bool(blocking)
     entries = None
+    if refresh_ok and not is_blocking:
+        entries = _load()
+        now = int(time.time())
+        if force or any(due(entries.get(a), since or 0, now) for a in keys):
+            _trigger_bg_refresh(keys, since or 0, force)
+        return _format_entries(entries, names)
     if refresh_ok:
         try:
             with _lock() as mine:
@@ -1011,7 +1193,7 @@ def _refresh_single(provider, sub_id, *, require_live=False, lock_wait=25.0):
     """Force-refresh ONLY (provider, sub_id) in usage.json, leaving every other subscription untouched.
     Waits up to `lock_wait` seconds for usage.lock so post-reset refreshes serialize behind in-flight polls.
     When `require_live` is True (post-reset), skips stale local rollout fallback so a failed API read is reported accurately."""
-    key = subscriptions.key(provider, sub_id)
+    key = _subscriptions().key(provider, sub_id)
 
     def _run(save):
         entries = _load()
@@ -1052,7 +1234,9 @@ def _is_uncertain_rpc_error(err):
 
 def reset_subscription(provider, sub_id="default", credit_id=None, idempotency_key=None):
     """Execute a provider-supported on-demand usage reset scoped strictly to (provider, sub_id)."""
-    canon = harness.canonical(str(provider or "").strip())
+    subs_mod = _subscriptions()
+    diag_mod = _diag()
+    canon = _canonical(str(provider or "").strip())
     sub = str(sub_id or "default").strip()
     base = {"provider": canon, "subscription": sub}
     if canon != "codex":
@@ -1060,8 +1244,8 @@ def reset_subscription(provider, sub_id="default", credit_id=None, idempotency_k
         return {**base, "ok": False, "status": "unsupported", "uncertain": False,
                 "message": f"{label} does not offer a supported on-demand usage reset."}
     try:
-        subs = subscriptions.for_harness(canon)
-    except subscriptions.ConfigError as e:
+        subs = subs_mod.for_harness(canon)
+    except subs_mod.ConfigError as e:
         return {**base, "ok": False, "status": "failed", "uncertain": False, "message": str(e)}
     if not any(s["id"] == sub for s in subs):
         return {**base, "ok": False, "status": "failed", "uncertain": False,
@@ -1070,8 +1254,8 @@ def reset_subscription(provider, sub_id="default", credit_id=None, idempotency_k
     params: dict[str, object] = {"idempotencyKey": idem}
     if isinstance(credit_id, str) and _SAFE_TOKEN_RE.fullmatch(credit_id):
         params["creditId"] = credit_id
-    env = subscriptions.child_env(os.environ, canon, sub)
-    with diag.span("usage_reset", provider=canon, sub_h=diag.h(sub)) as sp:
+    env = subs_mod.child_env(os.environ, canon, sub)
+    with diag_mod.span("usage_reset", provider=canon, sub_h=diag_mod.h(sub)) as sp:
         kind, payload = _codex_rpc(env, "account/rateLimitResetCredit/consume", params, timeout=RESET_TIMEOUT)
         out = _finish_codex_reset(base, canon, sub, idem, kind, payload)
         sp["status"] = out["status"]
@@ -1109,7 +1293,7 @@ def _finish_codex_reset(base, canon, sub, idem, kind, payload):
     outcome = payload.get("outcome") if isinstance(payload, dict) else None
     if outcome in ("reset", "alreadyRedeemed"):
         with contextlib.suppress(Exception):
-            harness_limits.clear_limit(subscriptions.key(canon, sub))
+            _load_mod("harness_limits").clear_limit(_subscriptions().key(canon, sub))
         entry, usage_list = _refresh_single(canon, sub, require_live=True)
         if entry.get("state") == "ok" and entry.get("src") == "api":
             return {**base, "ok": True, "status": "reset", "outcome": outcome, "uncertain": False,
@@ -1133,5 +1317,6 @@ def _finish_codex_reset(base, canon, sub, idem, kind, payload):
 
 
 if __name__ == "__main__":
-    diag.install("usage")
-    print(json.dumps(current(force="--force" in sys.argv[1:]), indent=1))
+    _diag().install("usage")
+    _args = sys.argv[1:]
+    print(json.dumps(current(force="--force" in _args or "--refresh" in _args, blocking=True), indent=1))
