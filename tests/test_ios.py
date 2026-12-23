@@ -360,6 +360,8 @@ def test_build_test_run_and_crashes(gl_home, tmp_path, monkeypatch):
 
     devices = [{"udid": "SIM-1", "name": f"gl-{ios.workspace_slug(ws)}", "state": "Shutdown", "isAvailable": True}]
 
+    asked: list[list[str]] = []
+
     def fake_run(argv, **_kw):
         if argv[:4] == ["xcrun", "simctl", "list", "devices"]:
             return _cp(argv, 0, _sim_list_json(devices))
@@ -368,6 +370,7 @@ def test_build_test_run_and_crashes(gl_home, tmp_path, monkeypatch):
         if argv[0] == "xcodebuild" and "build" in argv:
             return _cp(argv, 0, "** BUILD SUCCEEDED **\n")
         if argv[0] == "xcodebuild" and "test" in argv:
+            asked.append(argv)
             return _cp(argv, 0, "Executed 2 tests, with 0 failures (0 unexpected) in 0.20 (0.25) seconds\n** TEST SUCCEEDED **\n")
         if argv[:3] == ["xcrun", "simctl", "launch"]:
             return _cp(argv, 0, "com.acme.demo: 4242\n")
@@ -380,6 +383,8 @@ def test_build_test_run_and_crashes(gl_home, tmp_path, monkeypatch):
 
     t = ios.test_app(ws, test_plan="All", only="DemoTests/testA")
     assert t["ok"] is True and t["tests"]["passed"] == 2
+    ios.test_app(ws, only="DemoTests/testA,OtherTests")
+    assert [x for x in asked[-1] if x.startswith("-only")] == ["-only-testing:DemoTests/testA", "-only-testing:OtherTests"]
 
     r = ios.run_app(ws, launch_args=["-uitest"])
     assert r["ok"] is True and r["bundle_id"] == "com.acme.demo"

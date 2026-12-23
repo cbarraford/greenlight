@@ -1,0 +1,67 @@
+import SwiftUI
+import Testing
+import WidgetKit
+@testable import Greenlight
+
+@MainActor @Suite struct WidgetFace {
+    private func host(_ id: String) throws -> Host {
+        try JSONDecoder().decode(Host.self, from: Data(#"{"url":"https://\#(id).example.ts.net","name":"\#(id)","token":"t","device":"\#(id)"}"#.utf8))
+    }
+    private func question(_ about: String, asked: Int) throws -> Question {
+        try JSONDecoder().decode(Question.self, from: Data("""
+            {"id":"\(about)","seen":"f","kind":"asked","question":"?","asked":\(asked),"workspace":"w","worktree_id":null,"goal":"\(about)","step":null,"mr":null,"typed_held":"","options":[]}
+            """.utf8))
+    }
+
+    @Test func countsEveryHostAndNamesTheOldest() throws {
+        let (a, b) = (try host("a"), try host("b")), t0 = Date(timeIntervalSince1970: 1_000_000)
+        let first = Glance.look([(a, [try question("Sign-in", asked: 20)]), (b, [try question("Export", asked: 10)])], was: [:], at: t0)
+        #expect(first.glance.words == "2 answers needed")
+        #expect(first.glance.detail == "Export is waiting")
+
+        // b stops answering: its last count stands, and says when it's from
+        let later = Glance.look([(a, []), (b, nil)], was: first.known, at: t0 + 600)
+        #expect(later.glance.words == "1 answer needed")
+        #expect(later.glance.asOf == t0)
+        #expect(later.known["b"]?.at == t0)
+
+        // and an unpaired host's count goes with it
+        #expect(Glance.look([(a, [])], was: first.known, at: t0).glance.words == "Nothing needs you")
+    }
+
+    @Test func neverClaimsNothingNeedsYouWithoutAnAnswer() throws {
+        #expect(Glance.look([(try host("a"), nil)], was: [:]).glance.words == "Can't reach your host")
+        #expect(Glance.look([], was: [:]).glance.words == "Pair a host")
+    }
+
+    @Test func whatItKnewSurvivesInItsFile() throws {
+        let known = Glance.look([(try host("a"), []), (try host("b"), [try question("Export", asked: 10)])], was: [:]).known
+        #expect(try JSONDecoder().decode([String: Glance.Known].self, from: JSONEncoder().encode(known)) == known)
+    }
+
+    /// Pictures of each face, for looking at next to the design.
+    @Test func pictures() throws {
+        let states = ["asks": Glance(count: 2, about: "Faster sign-in"), "clear": Glance(count: 0), "old": Glance(count: 2, about: "Faster sign-in", asOf: Date(timeIntervalSince1970: 1_800_000_000)),
+                      "down": Glance(), "unpaired": Glance(paired: false)]
+        let sizes: [(String, WidgetFamily, CGSize)] = [("small", .systemSmall, .init(width: 170, height: 170)), ("lock", .accessoryRectangular, .init(width: 172, height: 76)),
+                                                       ("circle", .accessoryCircular, .init(width: 76, height: 76))]
+        for (state, glance) in states {
+            for (size, family, box) in sizes {
+                for look in [ColorScheme.light, .dark] {
+                    let face = Face(glance: glance, family: family).padding(family == .systemSmall ? 16 : 0).frame(width: box.width, height: box.height)
+                    let r = ImageRenderer(content: face.background(Color.canvas).environment(\.colorScheme, look))
+                    r.scale = 3
+                    let png = try #require(r.uiImage?.pngData())
+                    Attachment.record(png, named: "shot-widget-\(size)-\(state)-\(look == .dark ? "dark" : "light").png")
+                }
+            }
+        }
+    }
+
+    @Test func aPushSaysWhichHostAndQuestion() throws {
+        let q = try question("Sign-in", asked: 5)
+        let about = Alerts.About(["host": "a", "question": "Sign-in", "ask": String(decoding: try JSONEncoder().encode(q), as: UTF8.self)])
+        #expect((about.device, about.id, about.question) == ("a", "Sign-in", q))
+        #expect(Alerts.About(["aps": 1, "ask": "{"]).question == nil)
+    }
+}

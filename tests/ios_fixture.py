@@ -106,7 +106,7 @@ class Control:
         self.decisions = decisions_mod
         self.phone_api = phone_api_mod
         self.handler_cls = _make_handler(phone_api_mod)
-        self.srv, self.port = None, 0
+        self.srv, self.port, self.pushed = None, 0, []
         self.start()
 
     def start(self, **_):
@@ -115,9 +115,11 @@ class Control:
             self.srv.RequestHandlerClass = self.handler_cls
             self.port = self.srv.server_address[1]
             threading.Thread(target=self.srv.serve_forever, args=(0.02,), daemon=True).start()
+            threading.Thread(target=self.phone_api._push, args=(self.srv,), daemon=True).start()
 
     def stop(self, **_):
         if self.srv:
+            self.srv.stopped.set()
             self.srv.shutdown()
             self.srv.server_close()
             self.srv = None
@@ -126,6 +128,7 @@ class Control:
         """An empty host with no phones, and a pairing code."""
         _assert_owned(self.home)
         self.stop()
+        self.pushed = []
         self.handler_cls.cut = False
         self.handler_cls.delay_secs = 0.0
         self.handler_cls.delay_path = ""
@@ -175,11 +178,26 @@ class Control:
         for d in json.loads((self.home / "phone.json").read_text(encoding="utf-8"))["devices"]:
             self.phone_api.revoke(d["id"])
 
+    def away(self, start="", **_):
+        """The host's away hours, `start` first set as the Mac app would."""
+        import away  # noqa: PLC0415
+        return away.save(away.load() | {"start": int(start), "at": time.time()}) if start else away.load()
+
+    def push(self, _cfg, _to, payload, *_):
+        """phone_push.send, to the app in the simulator and not to Apple. `simctl push` starts no Notify extension, refuses a silent push
+        and wakes the app only sometimes, so the app collects them (Push.swift). The extension itself needs a real phone."""
+        self.pushed.append(payload)
+
+    def collect(self, **_):
+        out, self.pushed = self.pushed, []
+        return {"pushes": out}
+
     def state(self, **_):
-        """What the host recorded: each question's answer and whether a phone gave it, and the phones it knows."""
+        """What the host recorded: each question's answer and whether a phone gave it, and the phones it knows, with how many take pushes."""
         f = self.home / "phone.json"
         phones = json.loads(f.read_text(encoding="utf-8"))["devices"] if f.exists() else []
-        return {"answers": [f"{r['answer']}, {'phone' if r.get('device') else 'mac'}" for r in self.decisions.load() if r.get("answer")], "phones": len(phones)}
+        return {"answers": [f"{r['answer']}, {'phone' if r.get('device') else 'mac'}" for r in self.decisions.load() if r.get("answer")], "phones": len(phones),
+                "pushes": sum(1 for d in phones if d.get("push"))}
 
 
 def control_server(control):
@@ -212,6 +230,8 @@ def _run_host_worker(host_label: str, home: Path) -> int:
     """Serve one isolated phone host + control server in its own process until stdin closes."""
     decisions_mod, phone_api_mod = _load_backend(home, host_label)
     ctrl = Control(home, decisions_mod, phone_api_mod)
+    import phone_push  # noqa: PLC0415
+    phone_api_mod.PUSH_SECS, phone_push.settings, phone_push.send = 0.5, dict, ctrl.push
     print(control_server(ctrl), flush=True)
     with contextlib.suppress(KeyboardInterrupt):
         sys.stdin.read()
@@ -263,7 +283,7 @@ def export_shots(bundle, out):
             for a in test["attachments"]:
                 name = a["suggestedHumanReadableName"]
                 if name.startswith("shot-"):
-                    shutil.copy(Path(tmp) / a["exportedFileName"], out / (name.removeprefix("shot-").split("_")[0] + ".png"))
+                    shutil.copy(Path(tmp) / a["exportedFileName"], out / (name.removeprefix("shot-").split("_")[0].removesuffix(".png") + ".png"))
 
 
 def main(argv: list[str] | None = None) -> int:

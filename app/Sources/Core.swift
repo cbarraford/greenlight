@@ -90,6 +90,7 @@ final class Core: ObservableObject {
             self?.briefCaughtUp = true
         }.store(in: &subs)
         settings.awayHoursDidChange.sink { [weak self] in self?.flushAwayHeld() }.store(in: &subs)
+        settings.awayHoursDidChange.debounce(for: .seconds(1), scheduler: DispatchQueue.main).sink { [weak self] in self?.shareAway() }.store(in: &subs)
     }
     /// Set when the app quits: its ssh processes end, but their turns go on (chat.py runs each in its own session).
     static var quitting = false
@@ -2169,10 +2170,16 @@ final class Core: ObservableObject {
             outboxStarted[hostNorm(h)] = Self.outboxNow()
             if sameHost(h, host) { serverConnected = true; syncConnected() }
             reconcileSending(on: h)  // an answer the last run quit while sending
+            syncAway(with: h)
             return
         }
         setSeen(seen(h) + 1, h)
         guard let d = l.data(using: .utf8), let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { return }
+        if j["away"] != nil {  // away hours changed on your phone, or on another Mac
+            struct Line: Decodable { let away: SharedAway }
+            if let l = try? JSONDecoder().decode(Line.self, from: d) { meetAway(l.away, from: h) }
+            return
+        }
         let mine = { (q: Question) in q.ping && sameHost(self.askedOn(q), h) }  // a line only touches the pings its own host sent
         if let k = j["resolve"] as? String {  // greenlight noticed the question no longer applies: close it quietly
             let why = j["why"] as? String ?? "no longer needed"

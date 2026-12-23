@@ -1264,10 +1264,10 @@ def test_app(
         if test_plan:
             argv.extend(["-testPlan", test_plan])
         if only:
-            argv.extend([f"-only-testing:{only}"])
+            argv.extend(f"-only-testing:{t}" for t in only.split(","))
         argv.append("test")
         t0 = time.monotonic()
-        p = _run(argv, cwd=root, timeout=1200)
+        p = _run(argv, cwd=root, timeout=3600)  # a full UI suite takes half an hour on a small Mac
         secs = round(time.monotonic() - t0, 2)
         combined = p.stdout + ("\n" + p.stderr if p.stderr else "")
         build_info = parse_xcodebuild_output(combined)

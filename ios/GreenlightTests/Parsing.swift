@@ -254,7 +254,7 @@ private func questionJSON(id: String = "q-1", seen: String = "v1", text: String 
     @Test func timesReadLikeTheMacAppAndSurviveExtremeTimestamps() {
         let now = Date(timeIntervalSince1970: 1_000_000)
         #expect([5, 61, 7300, 200_000].map { ago(now.addingTimeInterval(-$0), now: now) } == ["just now", "1m ago", "2h ago", "2d ago"])
-        #expect([1, 2, 12].map(Loft.count) == ["One answer needed", "Two answers needed", "12 answers needed"])
+        #expect([1, 2, 12].map(Question.count) == ["One answer needed", "Two answers needed", "12 answers needed"])
         // extreme / non-finite timestamps must never trap Int(Double)
         #expect(ago(Date(timeIntervalSince1970: 1e30), now: now) == "just now")
         #expect(ago(Date(timeIntervalSince1970: -1e30), now: now) == "long ago")
@@ -277,7 +277,7 @@ private func questionJSON(id: String = "q-1", seen: String = "v1", text: String 
         let vault = Vault(account: account)
         defer { _ = vault.clear() }
         #expect(vault.load() == .success([]))
-        let a = Host(url: URL(string: "https://a.ts.net")!, name: "a", token: "1"), b = Host(url: URL(string: "https://b.ts.net")!, name: "b", token: "2")
+        let a = Host(url: URL(string: "https://a.ts.net")!, name: "a", token: "1", device: "d"), b = Host(url: URL(string: "https://b.ts.net")!, name: "b", token: "2", device: "d")
         #expect(vault.save([a]) && vault.save([a, b]))
         #expect(vault.load() == .success([a, b]))
         #expect(vault.save([]) && vault.load() == .success([]))
@@ -289,7 +289,7 @@ private func questionJSON(id: String = "q-1", seen: String = "v1", text: String 
         #expect(vault.load() == .failure(.corrupt))
 
         let srv = try LocalHTTP { req in
-            if req.path == "/v1/pair" { return .json(200, #"{"token":"tok-ok","name":"studio"}"#) }
+            if req.path == "/v1/pair" { return .json(200, #"{"token":"tok-ok","name":"studio","device":"d"}"#) }
             return .json(200, #"{"questions":[]}"#)
         }
         defer { srv.stop() }
@@ -327,7 +327,7 @@ private func questionJSON(id: String = "q-1", seen: String = "v1", text: String 
             LocalHTTP.Resp(status: 302, headers: [("Location", targetURL)], body: Data())
         }
         defer { srv.stop() }
-        let host = Host(url: srv.url, name: "redir", token: "secret-tok")
+        let host = Host(url: srv.url, name: "redir", token: "secret-tok", device: "d")
         do {
             _ = try await API.questions(host, etag: nil)
             Issue.record("302 redirect should have been refused")
@@ -348,7 +348,7 @@ private func questionJSON(id: String = "q-1", seen: String = "v1", text: String 
             }
         }
         defer { srv.stop() }
-        let host = Host(url: srv.url, name: "s", token: "t")
+        let host = Host(url: srv.url, name: "s", token: "t", device: "d")
         let q = Question(id: "q-1", seen: "v1", question: "?", asked: 1, workspace: nil, goal: nil, options: [])
         do {
             _ = try await API.answer(host, q, "Yes")
@@ -371,7 +371,7 @@ private func questionJSON(id: String = "q-1", seen: String = "v1", text: String 
             .json(200, #"{"questions":[\#(questionJSON(id: "dup-1", seen: "v1", text: "First")),\#(questionJSON(id: "dup-1", seen: "v2", text: "Duplicate"))]}"#)
         }
         defer { srv.stop() }
-        let host = Host(url: srv.url, name: "studio", token: "tok1")
+        let host = Host(url: srv.url, name: "studio", token: "tok1", device: "d")
         let store = Store(vault: StubVault(.success([host])), every: .seconds(600))
         await store.refresh()
         #expect(store.asked.count == 1 && store.asked.first?.q.question == "First")
@@ -395,7 +395,7 @@ private func questionJSON(id: String = "q-1", seen: String = "v1", text: String 
             return .json(401, #"{"error":"unpaired"}"#)
         }
         defer { Task { await gate1.openAll() }; srv.stop() }
-        let host = Host(url: srv.url, name: "studio", token: "tok1")
+        let host = Host(url: srv.url, name: "studio", token: "tok1", device: "d")
         let store = Store(vault: StubVault(.success([host])), every: .seconds(600))
 
         // Start slow GET #1, then complete fast GET #2 before releasing GET #1
@@ -427,7 +427,7 @@ private func questionJSON(id: String = "q-1", seen: String = "v1", text: String 
             }
         }
         defer { srvA.stop() }
-        let storeA = Store(vault: StubVault(.success([Host(url: srvA.url, name: "studio", token: "t1")])), every: .seconds(600))
+        let storeA = Store(vault: StubVault(.success([Host(url: srvA.url, name: "studio", token: "t1", device: "d")])), every: .seconds(600))
         await storeA.refresh()
         let a1 = try #require(storeA.asked.first)
         #expect(await storeA.answer(a1, "Retry it") == false)
@@ -450,7 +450,7 @@ private func questionJSON(id: String = "q-1", seen: String = "v1", text: String 
             }
         }
         defer { srvB.stop() }
-        let storeB = Store(vault: StubVault(.success([Host(url: srvB.url, name: "sB", token: "tB")])), every: .seconds(600))
+        let storeB = Store(vault: StubVault(.success([Host(url: srvB.url, name: "sB", token: "tB", device: "d")])), every: .seconds(600))
         await storeB.refresh()
         let ab = try #require(storeB.asked.first)
         #expect(await storeB.answer(ab, "Retry it") == false)
@@ -466,7 +466,7 @@ private func questionJSON(id: String = "q-1", seen: String = "v1", text: String 
             return phaseC.next() == 1 ? .json(200, #"{"questions":[\#(questionJSON(id: "q-c", seen: "v1"))]}"#) : .json(200, #"{"questions":[]}"#)
         }
         defer { srvC.stop() }
-        let storeC = Store(vault: StubVault(.success([Host(url: srvC.url, name: "sC", token: "tC")])), every: .seconds(600))
+        let storeC = Store(vault: StubVault(.success([Host(url: srvC.url, name: "sC", token: "tC", device: "d")])), every: .seconds(600))
         await storeC.refresh()
         let ac = try #require(storeC.asked.first)
         #expect(await storeC.answer(ac, "Retry it") == true)
@@ -481,12 +481,12 @@ private func questionJSON(id: String = "q-1", seen: String = "v1", text: String 
                 answerGate.blockRequest()
                 return .json(409, #"{"did":"changed"}"#)
             }
-            if req.path == "/v1/pair" { return .json(200, #"{"token":"tok-new","name":"studio"}"#) }
+            if req.path == "/v1/pair" { return .json(200, #"{"token":"tok-new","name":"studio","device":"d"}"#) }
             if req.method == "DELETE" { return .json(200, #"{"ok":true}"#) }
             return .json(200, #"{"questions":[\#(questionJSON(id: "q-1", seen: "v1"))]}"#)
         }
         defer { Task { await answerGate.openAll() }; srv.stop() }
-        let oldHost = Host(url: srv.url, name: "studio", token: "tok-old")
+        let oldHost = Host(url: srv.url, name: "studio", token: "tok-old", device: "d")
         let store = Store(vault: StubVault(.success([oldHost])), every: .seconds(600))
         await store.refresh()
         let oldAsk = try #require(store.asked.first)
@@ -511,11 +511,11 @@ private func questionJSON(id: String = "q-1", seen: String = "v1", text: String 
                 if deleteCount.next() == 1 { raceGate.blockRequest() }
                 return .json(200, #"{"ok":true}"#)
             }
-            if req.method == "POST" && req.path == "/v1/pair" { return .json(200, #"{"token":"tok-b","name":"studio"}"#) }
+            if req.method == "POST" && req.path == "/v1/pair" { return .json(200, #"{"token":"tok-b","name":"studio","device":"d"}"#) }
             return .json(200, #"{"questions":[]}"#)
         }
         defer { Task { await raceGate.openAll() }; raceSrv.stop() }
-        let hostA = Host(url: raceSrv.url, name: "studio", token: "tok-a")
+        let hostA = Host(url: raceSrv.url, name: "studio", token: "tok-a", device: "d")
         let raceStore = Store(vault: StubVault(.success([hostA])), every: .seconds(600))
         let slowUnpair = Task { await raceStore.unpair(hostA) }
         try await raceGate.waitEntered()
@@ -530,8 +530,8 @@ private func questionJSON(id: String = "q-1", seen: String = "v1", text: String 
         defer { srvOk.stop() }
         let srvDown = try LocalHTTP { _ in .json(500, #"{"error":"down"}"#) }
         defer { srvDown.stop() }
-        let hostA = Host(url: srvDown.url, name: "down-host", token: "tok-a")
-        let hostB = Host(url: srvOk.url, name: "ok-host", token: "tok-b")
+        let hostA = Host(url: srvDown.url, name: "down-host", token: "tok-a", device: "d")
+        let hostB = Host(url: srvOk.url, name: "ok-host", token: "tok-b", device: "d")
         let vault = StubVault(.success([hostA, hostB]))
         let store = Store(vault: vault, every: .seconds(600))
 
@@ -565,12 +565,12 @@ private func questionJSON(id: String = "q-1", seen: String = "v1", text: String 
                 }
             }
             if req.method == "POST" && req.path == "/v1/pair" {
-                return .json(200, #"{"token":"tok-\#(UUID().uuidString)","name":"studio"}"#)
+                return .json(200, #"{"token":"tok-\#(UUID().uuidString)","name":"studio","device":"d"}"#)
             }
             return .json(200, #"{"questions":[]}"#)
         }
         defer { srv.stop() }
-        let initial = Host(url: srv.url, name: "studio", token: "tok-0")
+        let initial = Host(url: srv.url, name: "studio", token: "tok-0", device: "d")
         let store = Store(vault: StubVault(.success([initial])), every: .seconds(600))
         let link = try #require(PairLink(url: srv.url, code: "ABCDE-FGHJK"))
 
@@ -587,7 +587,7 @@ private func questionJSON(id: String = "q-1", seen: String = "v1", text: String 
     @Test @MainActor func storeFollowRecoversAutomaticallyFromUnavailableVault() async throws {
         let srv = try LocalHTTP { _ in .json(200, #"{"questions":[\#(questionJSON(id: "q-rec"))]}"#) }
         defer { srv.stop() }
-        let host = Host(url: srv.url, name: "studio", token: "tok-1")
+        let host = Host(url: srv.url, name: "studio", token: "tok-1", device: "d")
         let lockedVault = StubVault(.failure(.unavailable))
         let store = Store(vault: lockedVault, every: .milliseconds(50))
         #expect(store.vaultError == .unavailable)
@@ -617,7 +617,7 @@ private func questionJSON(id: String = "q-1", seen: String = "v1", text: String 
         let srv = try LocalHTTP { req in
             if req.path == "/v1/pair" {
                 gate.blockRequest()
-                return .json(200, #"{"token":"tok-1","name":"studio"}"#)
+                return .json(200, #"{"token":"tok-1","name":"studio","device":"d"}"#)
             }
             return .json(200, #"{"questions":[]}"#)
         }

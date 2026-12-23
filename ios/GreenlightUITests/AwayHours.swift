@@ -1,0 +1,37 @@
+import XCTest
+
+@MainActor final class AwayHours: PhoneTest {
+    func testTheHostAndThePhoneKeepTheSameHours() throws {
+        try host("away", ["start": "1200"])  // 8 PM, as the Mac app would set it
+        launch()
+        try pair()
+        title("Nothing needs you")
+        app.buttons["Hosts"].tap()
+        let on = app.switches["Away hours"]
+        see(on)
+        if on.value as? String == "0" { on.switches.firstMatch.tap() }
+        see(app.staticTexts["From"])
+        shot("away")
+        XCTAssertEqual(app.datePickers.count, 2)
+        XCTAssertTrue(app.datePickers.firstMatch.debugDescription.contains("8:00"), "VoiceOver hears no time: \(app.datePickers.firstMatch.debugDescription)")
+        try until("the host has them on, still from 8 PM") { let h = try host("away"); return h["enabled"] as? Bool == true && h["start"] as? Int == 1200 }
+        on.switches.firstMatch.tap()
+        try until("and off again") { try host("away")["enabled"] as? Bool == false }
+        on.switches.firstMatch.tap()
+        try until("and back on") { try host("away")["enabled"] as? Bool == true }
+        on.switches.firstMatch.tap()  // off and on again, faster than a save takes
+        on.switches.firstMatch.tap()
+        on.switches.firstMatch.tap()
+        try until("off, the last of three quick taps") { try host("away")["enabled"] as? Bool == false }
+        on.switches.firstMatch.tap()
+        try until("and on") { try host("away")["enabled"] as? Bool == true }
+        try host("stop")
+        on.switches.firstMatch.tap()
+        wait(note: "isn't saved")
+        try host("start")
+        on.switches.firstMatch.tap()
+        see(app.staticTexts["From"])
+        // the time inside Apple's own picker has no element of its own; the lines above check it's read out
+        XCTAssertEqual(try audit("away", "dark") { $0.auditType == .elementDetection && $0.element == nil }, [])  // last: Apple's audit leaves the time pickers deformed and the switch deaf
+    }
+}

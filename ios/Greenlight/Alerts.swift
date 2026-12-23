@@ -1,0 +1,84 @@
+import Foundation
+@preconcurrency import UserNotifications
+
+/// Notifications about questions. A push only names its question (scripts/phone_push.py): the Notify extension fetches the words from
+/// the host and adds a button for each answer, and the app does what a button says.
+enum Alerts {
+    static let remind = "remind", answer = "answer:"
+    private static var center: UNUserNotificationCenter { .current() }
+
+    /// What a notification is about: the host that sent it, by this phone's id there, and the question as it was shown.
+    struct About: Sendable {
+        let device: String, id: String?, question: Question?
+        init(_ info: [AnyHashable: Any]) {
+            device = info["host"] as? String ?? ""
+            id = info["question"] as? String
+            question = (info["ask"] as? String).flatMap { try? JSONDecoder().decode(Question.self, from: Data($0.utf8)) }
+        }
+    }
+
+    /// Fills in a push. Left as it came, "Something needs your answer", when its host can't be reached.
+    static func fill(_ c: UNMutableNotificationContent, hosts: [Host]) async {
+        let lists = await API.questions(hosts), about = About(c.userInfo)
+        if lists.allSatisfy({ $0.questions != nil }) { c.badge = lists.reduce(0) { $0 + ($1.questions?.count ?? 0) } as NSNumber }
+        guard let (host, found) = lists.first(where: { $0.host.device == about.device }), let open = found else { return }
+        if hosts.count > 1 { c.subtitle = host.name }
+        guard let id = about.id else {
+            if !open.isEmpty { (c.title, c.body) = (Question.count(open.count), open.prefix(2).map(\.question).joined(separator: "\n")) }
+            return
+        }
+        guard let q = open.first(where: { $0.id == id }) else {
+            (c.title, c.body, c.sound) = ("Already settled", "This question was answered while the notification was on its way.", nil)
+            return
+        }
+        await show(q, in: c)
+    }
+
+    static func show(_ q: Question, in c: UNMutableNotificationContent) async {
+        (c.title, c.body) = (q.headline, q.question)
+        c.userInfo["ask"] = (try? JSONEncoder().encode(q)).map { String(decoding: $0, as: UTF8.self) }
+        let open = q.options.filter { $0.held == nil }
+        if open.isEmpty { c.body += "\n\(q.options.first?.held ?? "Answer it on your Mac.")" }
+        // the phone must be unlocked to answer, not to be reminded
+        let actions = open.prefix(2).map { UNNotificationAction(identifier: answer + $0.label, title: $0.label, options: .authenticationRequired) }
+            + [UNNotificationAction(identifier: remind, title: "Remind me in an hour")]
+        let id = "question " + q.seen
+        // ponytail: two pushes handled at the same moment can drop one's buttons; its notification still opens the question
+        let used = Set(await center.deliveredNotifications().map(\.request.content.categoryIdentifier) + center.pendingNotificationRequests().map(\.content.categoryIdentifier))
+        let kept = await center.notificationCategories().filter { used.contains($0.identifier) && $0.identifier != id }
+        center.setNotificationCategories(kept.union([UNNotificationCategory(
+            identifier: id, actions: actions, intentIdentifiers: [], hiddenPreviewsBodyPlaceholder: "Something needs your answer.")]))
+        _ = await center.notificationCategories()  // waits until they're saved: the notification shows as soon as this returns
+        c.categoryIdentifier = id
+    }
+
+    /// The same question again in an hour, unless it's settled by then (`clear`).
+    static func remindLater(_ about: About, after: TimeInterval = 3600) async {
+        guard let q = about.question else { return }
+        let c = UNMutableNotificationContent()
+        c.userInfo = ["host": about.device, "question": q.id]
+        c.sound = .default
+        await show(q, in: c)
+        try? await center.add(UNNotificationRequest(identifier: "remind \(about.device) \(q.id)", content: c, trigger: UNTimeIntervalNotificationTrigger(timeInterval: after, repeats: false)))
+    }
+
+    /// An answer given on a notification that didn't count.
+    static func notSent(_ about: About, why: String) async {
+        let c = UNMutableNotificationContent()
+        c.userInfo = ["host": about.device, "question": about.id ?? ""]
+        (c.title, c.body, c.sound) = ("Your answer wasn't recorded", why, .default)
+        try? await center.add(UNNotificationRequest(identifier: "not sent \(about.device) \(about.id ?? "")", content: c, trigger: nil))
+    }
+
+    /// Takes down what's settled, or from a host no longer `paired`. `open`: the ids still open on each host that answered, by this phone's id there.
+    static func clear(open: [String: Set<String>], closed: Set<String> = [], paired: Set<String>) async {
+        func settled(_ r: UNNotificationRequest) -> Bool {
+            let a = About(r.content.userInfo)
+            guard paired.contains(a.device) else { return true }
+            guard let id = a.id else { return open[a.device]?.isEmpty ?? false }
+            return closed.contains(id) || !(open[a.device]?.contains(id) ?? true)
+        }
+        center.removeDeliveredNotifications(withIdentifiers: await center.deliveredNotifications().map(\.request).filter(settled).map(\.identifier))
+        center.removePendingNotificationRequests(withIdentifiers: await center.pendingNotificationRequests().filter(settled).map(\.identifier))
+    }
+}

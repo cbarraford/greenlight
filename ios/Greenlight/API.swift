@@ -3,6 +3,7 @@ import Foundation
 /// A paired host: its phone server's address (scripts/phone_api.py) and this phone's token for it.
 struct Host: Codable, Identifiable, Hashable, Sendable {
     let url: URL, name: String, token: String
+    let device: String  // this phone's id there: a push says which host sent it with this
     var id: URL { url }
 }
 
@@ -21,6 +22,18 @@ struct Question: Codable, Identifiable, Hashable, Sendable {
 
     var askedAt: Date { Date(timeIntervalSince1970: asked) }
     var about: String? { [goal, workspace].compactMap { $0 }.first { !$0.isEmpty } }
+    var headline: String { about.map { "Holds up \($0)" } ?? "Needs you" }
+
+    static func count(_ n: Int) -> String {
+        let words = ["", "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine"]
+        return (n < words.count ? words[n] : "\(n)") + (n == 1 ? " answer needed" : " answers needed")
+    }
+}
+
+/// When Greenlight holds what would interrupt you, as every host keeps it (scripts/away.py). The newest edit, by `at`, wins.
+struct Away: Codable, Equatable, Sendable {
+    var enabled: Bool, start: Int, end: Int  // minutes after midnight
+    var tz: String, interrupt: [String], at: Double
 }
 
 /// Why a host's answer isn't there.
@@ -105,7 +118,7 @@ enum API {
 
     private struct Fault: Decodable { let why: String?, did: String? }
 
-    private static func call(_ method: String, _ url: URL, token: String? = nil, etag: String? = nil, body: [String: String]? = nil) async throws(Trouble) -> (Int, Data, String?) {
+    private static func call(_ method: String, _ url: URL, token: String? = nil, etag: String? = nil, body: (any Encodable & Sendable)? = nil) async throws(Trouble) -> (Int, Data, String?) {
         var r = URLRequest(url: url)
         r.httpMethod = method
         if let token { r.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
@@ -131,11 +144,11 @@ enum API {
     }
 
     static func pair(_ link: PairLink, phone: String) async throws(Trouble) -> Host {
-        struct Paired: Decodable { let token: String, name: String }
+        struct Paired: Decodable { let token: String, name: String, device: String }
         let (code, data, _) = try await call("POST", link.url.appending(path: "v1/pair"), body: ["code": link.code, "name": phone])
         guard code == 200 else { throw fault(code, data) }
         let p = try decode(Paired.self, data)
-        return Host(url: link.url, name: p.name, token: p.token)
+        return Host(url: link.url, name: p.name, token: p.token, device: p.device)
     }
 
     /// The host's open questions, or nil when they're the ones `etag` came with.
@@ -158,6 +171,34 @@ enum API {
         case "tick" where code == 200: return .recorded
         default: throw fault(code, data)
         }
+    }
+
+    /// Each host's open questions, asked all at once; nil for one that didn't answer.
+    static func questions(_ hosts: [Host]) async -> [(host: Host, questions: [Question]?)] {
+        await withTaskGroup(of: (Host, [Question]?).self) { group in
+            for h in hosts { group.addTask { (h, (try? await questions(h, etag: nil))?.questions) } }
+            return await group.reduce(into: []) { $0.append(($1.0, $1.1)) }
+        }
+    }
+
+    static func away(_ h: Host) async throws(Trouble) -> Away {
+        let (code, data, _) = try await call("GET", h.url.appending(path: "v1/away"), token: h.token)
+        guard code == 200 else { throw fault(code, data) }
+        return try decode(Away.self, data)
+    }
+
+    /// What stands there now: `new`, or a later edit.
+    static func setAway(_ h: Host, _ new: Away) async throws(Trouble) -> Away {
+        let (code, data, _) = try await call("POST", h.url.appending(path: "v1/away"), token: h.token, body: new)
+        guard code == 200 else { throw fault(code, data) }
+        return try decode(Away.self, data)
+    }
+
+    /// Where the host's pushes go. An empty token stops them.
+    struct PushTarget: Encodable, Sendable { let token: String, topic: String, sandbox: Bool }
+    static func push(_ h: Host, to target: PushTarget) async throws(Trouble) {
+        let (code, data, _) = try await call("POST", h.url.appending(path: "v1/device/push"), token: h.token, body: target)
+        guard code == 200 else { throw fault(code, data) }
     }
 
     static func unpair(_ h: Host) async throws(Trouble) {
