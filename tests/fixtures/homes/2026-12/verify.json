@@ -1,0 +1,42 @@
+{
+ "acme/widgets#42": {
+  "sha": "000000000000000000000000000000000000002a",
+  "verdict": "pass",
+  "round": 0,
+  "ts": 1796800000,
+  "summary": "All gates green",
+  "evidence": "__ROOT__/evidence-42.html",
+  "defects": [],
+  "unproven": [],
+  "grade": {
+   "average": 4.4,
+   "min_score": 4,
+   "lowest_dim": "tests",
+   "computed_verdict": "pass",
+   "failed_gates": [],
+   "reason": "pass"
+  },
+  "scores": {
+   "correctness": 5,
+   "tests": 4
+  },
+  "gates": [
+   {
+    "name": "test",
+    "ok": true
+   }
+  ]
+ },
+ "acme/widgets#43": {
+  "sha": "000000000000000000000000000000000000002b",
+  "verdict": "uncertain",
+  "round": 1,
+  "ts": 1796800100,
+  "summary": "Could not see the counters",
+  "evidence": "",
+  "defects": [],
+  "unproven": [
+   "No Prometheus here"
+  ]
+ }
+}

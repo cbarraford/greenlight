@@ -1,0 +1,15 @@
+{
+ "version": 3,
+ "members": {
+  "__ROOT__/worktrees/fix-auth": {
+   "name": "fix-auth",
+   "card": "fix-auth",
+   "since": 1796400000,
+   "prev_steward": false,
+   "local": true,
+   "later_field": "kept"
+  },
+  "__ROOT__/worktrees/add-metrics": "yes",
+  "__ROOT__/worktrees/retry-queue": {}
+ }
+}

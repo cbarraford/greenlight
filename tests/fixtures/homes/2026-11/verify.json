@@ -1,0 +1,24 @@
+{
+ "acme/widgets#42": {
+  "sha": "000000000000000000000000000000000000002a",
+  "verdict": "pass",
+  "round": 0,
+  "ts": 1795600000,
+  "summary": "Signed in, refreshed the token twice",
+  "evidence": "__ROOT__/evidence-42.html",
+  "defects": [],
+  "unproven": []
+ },
+ "acme/widgets#7": {
+  "sha": "ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12",
+  "verdict": "fail",
+  "round": 2,
+  "ts": 1795500000,
+  "summary": "The retry never fires",
+  "evidence": "",
+  "defects": [
+   "No retry after a timeout"
+  ],
+  "unproven": []
+ }
+}

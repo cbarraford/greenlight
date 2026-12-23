@@ -395,6 +395,35 @@ def parse_markers(reply: str | None, *, board_rows: list[dict[str, Any]] | None 
     return out
 
 
+def _is_task(item: Any) -> bool:
+    return isinstance(item, dict) and isinstance(item.get("id"), str)
+
+
+def _usable(items: list[Any]) -> list[dict[str, Any]]:
+    """The ledger's tasks, each with every field its readers count on (a hand-written one can lack some)."""
+    out = []
+    for t in filter(_is_task, items):
+        links = t.get("links")
+        if isinstance(links, list):  # names listed without the {workspaces: ...} around them
+            links = {"workspaces": [w for w in links if isinstance(w, str)]}
+        defaults: dict[str, Any] = {"text": "", "source": "chat", "status": "open", "done_when": "manual", "history": []}
+        out.append({**t, **{k: v for k, v in defaults.items() if not isinstance(t.get(k), type(v))},
+                    "links": links if isinstance(links, dict) else {}})
+    return out
+
+
+def _rest_of_ledger() -> tuple[dict[str, Any], list[Any]]:
+    """What tasks.json holds that isn't a usable task (other keys, other entries): written back as it was."""
+    try:
+        raw = json.loads(file().read_text())
+    except (OSError, ValueError):
+        return {}, []
+    if not isinstance(raw, dict):
+        return {}, []
+    items = raw.get("tasks")
+    return raw, [t for t in items if not _is_task(t)] if isinstance(items, list) else []
+
+
 _TASKS_CACHE: tuple[str, tuple[int, int, int, int], str, list[dict[str, Any]]] | None = None
 
 
@@ -411,18 +440,16 @@ def _load_strict(*, copy_data: bool = True) -> list[dict[str, Any]]:
     if _TASKS_CACHE is not None and _TASKS_CACHE[0] == str(f) and _TASKS_CACHE[1] == key:
         if not copy_data:
             return _TASKS_CACHE[3]
-        raw = json.loads(_TASKS_CACHE[2])
-        return [dict(t) for t in raw["tasks"] if isinstance(t, dict) and isinstance(t.get("id"), str)]
+        return _usable(json.loads(_TASKS_CACHE[2])["tasks"])
     text = f.read_text()
     raw = json.loads(text)
     items = raw.get("tasks") if isinstance(raw, dict) else None
     if not isinstance(items, list):
         raise ValueError(f"corrupt task ledger: {f.name} must contain a JSON object with a 'tasks' list")
-    recs = [dict(t) for t in items if isinstance(t, dict) and isinstance(t.get("id"), str)]
+    recs = _usable(items)
     _TASKS_CACHE = (str(f), key, text, recs)
     if copy_data:
-        raw2 = json.loads(text)
-        return [dict(t) for t in raw2["tasks"] if isinstance(t, dict) and isinstance(t.get("id"), str)]
+        return _usable(json.loads(text)["tasks"])
     return recs
 
 
@@ -443,12 +470,13 @@ def _write_unlocked(recs: list[dict[str, Any]]) -> None:
     global _TASKS_CACHE
     _TASKS_CACHE = None
     f = file()
+    top, others = _rest_of_ledger()
     tmp = f.with_name(f".{f.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
     try:
         fd = os.open(tmp, flags, 0o600)
         with os.fdopen(fd, "w") as fh:
-            json.dump({"tasks": recs}, fh, indent=1)
+            json.dump({**top, "tasks": [*recs, *others]}, fh, indent=1)
             fh.write("\n")
         with contextlib.suppress(OSError):
             os.chmod(tmp, 0o600)  # guard against a restrictive umask

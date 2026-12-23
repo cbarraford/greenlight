@@ -121,7 +121,10 @@ def config():
     if not isinstance(raw, dict):
         print(f"greenlight: invalid {p}: expected a JSON object", file=sys.stderr)
         return dict(DEFAULTS)
-    return {**DEFAULTS, **raw}
+    good = _config_store.usable(raw)
+    if bad := sorted(raw.keys() - good.keys()):
+        print(f"greenlight: {p}: ignoring {', '.join(bad)} (wrong type; `diag.py doctor` checks it)", file=sys.stderr)
+    return {**DEFAULTS, **good}
 
 
 CONFIG = _config_store._SHARED_CONFIG if _config_store._SHARED_CONFIG is not None else config()
@@ -3128,7 +3131,13 @@ def _previous_scan():
     except (OSError, ValueError):
         prev = {}
     prev = prev if isinstance(prev, dict) else {}
-    return prev, {r["id"]: r for r in prev.get("rows", []) if isinstance(r, dict) and "id" in r}
+    return prev, {r["id"]: r for r in prev.get("rows") or [] if _whole_row(r)}
+
+
+def _whole_row(r):
+    """A saved row a scan can carry from or compare with; a broken one's workspace is scanned as new."""
+    return (isinstance(r, dict) and bool(r.get("id")) and "name" in r and isinstance(r.get("next"), dict)
+            and {"step", "owner"} <= r["next"].keys())
 
 
 def scratch_row(r):
@@ -3394,7 +3403,7 @@ def keep(result, expected_backfill_revision=ANY_BACKFILL_REVISION):
         try:
             previous = json.loads(saved.read_text())
             previous_started = previous.get("scan_started_ns", 0)
-        except (OSError, ValueError):
+        except (OSError, ValueError, AttributeError):
             previous = {}
             previous_started = 0
         same_clock = (result.get("scan_clock_id") == previous.get("scan_clock_id")

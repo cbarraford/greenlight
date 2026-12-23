@@ -77,8 +77,22 @@ def valid_name(name):
 
 
 def load():
+    """Every automation as written; ValueError when the file can't be read, so a save never replaces it with less."""
     f = _file()
-    return json.loads(f.read_text()) if f.exists() else {}
+    if not f.exists():
+        return {}
+    try:
+        autos = json.loads(f.read_text())
+    except ValueError:
+        autos = None
+    if not isinstance(autos, dict):
+        raise ValueError(f"{f} is unreadable: fix or move it")
+    return autos
+
+
+def runnable(a):
+    """An entry with what a run needs (a hand edit can leave one without)."""
+    return isinstance(a, dict) and isinstance(a.get("schedule"), str) and (a.get("kind") == "orchestrator" or isinstance(a.get("prompt"), str))
 
 
 def _ensure_private_dir(path):
@@ -422,10 +436,15 @@ def tick(now=None):
         (d / "last_tick").touch()  # diag.py doctor: a timer that stopped firing shows as a stale file
     except OSError:
         pass  # a heartbeat never stops the tick
+    try:
+        autos = load()
+    except (OSError, ValueError) as e:  # micro-ticks and self-update below don't need it
+        diag.event("automation", status="failed", **diag.failure(e))
+        autos = {}
     # ponytail: a minute the timer misses (machine down) is skipped, not caught up; add a last-run check if that matters
-    for name, a in load().items():
+    for name, a in autos.items():
         try:
-            if not NAME_RE.fullmatch(name):
+            if not NAME_RE.fullmatch(name) or not runnable(a):
                 continue
             if a.get("enabled", True) and due(a["schedule"], t):
                 spawn(name)
@@ -520,9 +539,15 @@ def main():
     args = sys.argv[1:]
     cmd, name = (args or ["list"])[0], (args[1] if len(args) > 1 else None)
     opt = lambda k: args[i + 1] if f"--{k}" in args and (i := args.index(f"--{k}")) + 1 < len(args) else None
-    autos = load()
+    try:
+        autos = load() if cmd != "tick" else {}  # tick reads it itself, and goes on without it
+    except ValueError as e:
+        sys.exit(str(e))
     if cmd == "list":
         for n, a in autos.items():
+            if not runnable(a):
+                print(f"{n:24} broken: needs a schedule and a prompt (auto.py show {n})")
+                continue
             orch = a.get("kind") == "orchestrator"
             print(f"{n:24} {'on ' if a.get('enabled', True) else 'off'}  {a['schedule']:15} {'tick' if orch else provider(a):8}"
                   f" {'running' if alive(n) else ''}\n    {'orchestrate.py tick' if orch else a['prompt'][:100]}")
@@ -533,7 +558,8 @@ def main():
             sys.exit(str(e))
         if (cmd == "add") == (name in autos):
             sys.exit(f"{name}: {'already exists' if cmd == 'add' else 'no such automation'}")
-        a = autos.get(name, {"enabled": True}) | {k: opt(k) for k in OPTS if opt(k) is not None}
+        had = autos.get(name)
+        a = (had if isinstance(had, dict) else {"enabled": True}) | {k: opt(k) for k in OPTS if opt(k) is not None}
         if "--enabled" in args or "--disabled" in args:
             a["enabled"] = "--enabled" in args
         if "--orchestrator" in args:
@@ -563,10 +589,12 @@ def main():
             for line in f.read_text().splitlines():
                 if line.strip():
                     with contextlib.suppress(ValueError):
-                        rows.append(json.loads(line))
+                        r = json.loads(line)
+                        if isinstance(r, dict) and r.get("name") and isinstance(r.get("ts"), int | float):
+                            rows.append(r)
         for r in [r for r in rows if not name or r["name"] == name][-20:]:
-            print(f"{time.strftime('%m-%d %H:%M', time.localtime(r['ts']))} {r['name']:24} {r['status']:8}"
-                  f" {r.get('engine', ''):6} {r['secs']}s  {r['summary'][-80:]!r}")
+            print(f"{time.strftime('%m-%d %H:%M', time.localtime(r['ts']))} {r['name']:24} {r.get('status') or '?':8}"
+                  f" {r.get('engine') or '':6} {r.get('secs') or 0}s  {(r.get('summary') or '')[-80:]!r}")
     elif cmd == "tick":
         tick()
     elif cmd == "watch":

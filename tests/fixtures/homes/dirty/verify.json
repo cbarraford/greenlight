@@ -1,0 +1,17 @@
+{
+ "acme/widgets#42": {
+  "sha": "000000000000000000000000000000000000002a",
+  "verdict": "pass",
+  "round": null,
+  "ts": 1796800000,
+  "summary": null
+ },
+ "acme/widgets#43": "pass",
+ "acme/widgets#44": null,
+ "acme/widgets#7": {
+  "sha": "ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12",
+  "verdict": "fail",
+  "round": "2",
+  "defects": null
+ }
+}

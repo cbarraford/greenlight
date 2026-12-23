@@ -193,6 +193,26 @@ def read_json(path: str | Path, default: Any = None) -> Any:
         return default
 
 
+def set_aside(path: str | Path, kind: type = dict) -> Path | None:
+    """Keep a state file that isn't a JSON `kind` (torn by a crash, broken by hand) as `<name>.unreadable-<ns>`.
+
+    For a writer whose reader sees such a file as empty: call it under the writer's lock, before the replacement.
+    """
+    p = Path(path)
+    try:
+        text = p.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    if not text.strip():
+        return None
+    with contextlib.suppress(ValueError):
+        if isinstance(json.loads(text), kind):
+            return None
+    kept = p.with_name(f"{p.name}.unreadable-{time.time_ns()}")
+    os.replace(p, kept)
+    return kept
+
+
 def write_json_atomic(
     path: str | Path,
     obj: Any,

@@ -662,6 +662,7 @@ def _sync_starts(before, working):
 
 
 def _save_repos(repos):
+    state_io.set_aside(_repos(), list)
     state_io.write_json_atomic(_repos(), repos, indent=1)
 
 

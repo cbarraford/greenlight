@@ -1,0 +1,28 @@
+{
+ "me": "octo",
+ "review_bot": "review-robot",
+ "agents": [
+  "claude",
+  "codex"
+ ],
+ "harnesses": {
+  "claude": {
+   "bypass": true
+  }
+ },
+ "llm_harness": "claude",
+ "merge_method": "squash",
+ "require_human_approval": false,
+ "adopt": {
+  "cap": 4,
+  "roles": [
+   "author"
+  ]
+ },
+ "blocking": null,
+ "suggest_rules": [
+  "Prefer small changes"
+ ],
+ "name": "greenlight",
+ "ade": "orca"
+}

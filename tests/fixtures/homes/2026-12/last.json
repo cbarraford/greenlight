@@ -1,0 +1,101 @@
+{
+ "ts": 1796800000,
+ "prev_ts": 1796799000,
+ "started": 1796799990,
+ "scan_id": "00000000000000000000000000000000",
+ "scan_started_ns": 5,
+ "scan_clock_id": "unknown",
+ "skipped": 1,
+ "gone": [],
+ "rows": [
+  {
+   "id": "__ROOT__/worktrees/fix-auth",
+   "name": "fix-auth",
+   "path": "__ROOT__/worktrees/fix-auth",
+   "branch": "fix-auth",
+   "project": "acme/widgets",
+   "forge": "gitlab",
+   "goal": "Merge !42",
+   "comment": "Merge !42",
+   "pinned": false,
+   "linked_mr": null,
+   "agent": {
+    "state": "none",
+    "type": null,
+    "last": "",
+    "idle_h": null
+   },
+   "mr": {
+    "iid": 42,
+    "ref": "!42",
+    "title": "Refresh the token",
+    "state": "opened",
+    "role": "author",
+    "web_url": "https://example.invalid/acme/widgets/-/merge_requests/42"
+   },
+   "next": {
+    "step": "verified",
+    "owner": "agent",
+    "action": "Verify changes"
+   },
+   "card": "fix-auth"
+  },
+  {
+   "id": "__ROOT__/worktrees/add-metrics",
+   "name": "add-metrics",
+   "path": "__ROOT__/worktrees/add-metrics",
+   "branch": "add-metrics",
+   "project": "acme/widgets",
+   "forge": "gitlab",
+   "goal": "Merge !43",
+   "comment": "Merge !43",
+   "pinned": false,
+   "linked_mr": null,
+   "agent": {
+    "state": "none",
+    "type": null,
+    "last": "",
+    "idle_h": null
+   },
+   "mr": {
+    "iid": 43,
+    "ref": "!43",
+    "title": "Queue counters",
+    "state": "opened",
+    "role": "author",
+    "web_url": "https://example.invalid/acme/widgets/-/merge_requests/43"
+   },
+   "next": {
+    "step": "verified",
+    "owner": "me",
+    "action": "verifier uncertain"
+   },
+   "card": "add-metrics"
+  },
+  {
+   "id": "__ROOT__/worktrees/retry-queue",
+   "name": "retry-queue",
+   "path": "__ROOT__/worktrees/retry-queue",
+   "branch": "retry-queue",
+   "project": "acme/widgets",
+   "forge": "gitlab",
+   "goal": "Retry the queue — ümlaut (hold)",
+   "comment": "Retry the queue — ümlaut (hold)",
+   "pinned": false,
+   "linked_mr": null,
+   "agent": {
+    "state": "none",
+    "type": null,
+    "last": "",
+    "idle_h": null
+   },
+   "mr": null,
+   "next": {
+    "step": "freeform",
+    "owner": "agent",
+    "action": "work toward goal"
+   },
+   "card": "retry-queue"
+  }
+ ]
+}

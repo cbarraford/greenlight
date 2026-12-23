@@ -1,0 +1,22 @@
+{
+ "me": "octo",
+ "ade": "Orca",
+ "agents": [
+  "claude",
+  "codex"
+ ],
+ "adopt": null,
+ "harnesses": [],
+ "orchestrator": "on",
+ "full_send": "yes",
+ "verify": null,
+ "audit": [],
+ "usage": 7,
+ "forges": null,
+ "bins": null,
+ "model_fallbacks": null,
+ "forge_concurrency": "8",
+ "suggest_rules": null,
+ "my_own_note": "keep me",
+ "delivery": null
+}

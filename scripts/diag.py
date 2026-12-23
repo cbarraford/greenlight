@@ -498,6 +498,8 @@ def automations(n=10):
         for line in (home() / "auto" / "runs.jsonl").read_text().splitlines()[-n:]:
             with contextlib.suppress(ValueError):
                 r = json.loads(line)
+                if not isinstance(r, dict):
+                    continue
                 out.append(clean({"ts": r.get("ts"), "name_h": h(r.get("name")), "status": r.get("status"), "engine": r.get("engine"),
                                   "secs": r.get("secs"), **{k: r.get(k) for k in ("in_tokens", "out_tokens", "cost_cents")}}))
     return out

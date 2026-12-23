@@ -17,6 +17,7 @@ from pathlib import Path
 import bins
 import harnesses
 from _gl import paths as _paths
+from _gl import state_io
 from harnesses.agy import (
     AGY_FOOT_RE as AGY_FOOT_RE,
     AGY_HEAD_RE as AGY_HEAD_RE,
@@ -1063,11 +1064,16 @@ def agent_state(lines, agent=""):
     return h
 
 
-def goals():
+def _goals_raw():
     try:
-        return json.loads(_goals().read_text())
+        g = json.loads(_goals().read_text())
     except (OSError, ValueError):
         return {}
+    return g if isinstance(g, dict) else {}
+
+
+def goals():
+    return {path: goal for path, goal in _goals_raw().items() if isinstance(goal, str)}
 
 
 @contextlib.contextmanager
@@ -1082,7 +1088,8 @@ def locked(f):
 def set_goal(path, goal):
     gf = _goals()
     with locked(gf):
-        g = goals()
+        g = _goals_raw()
+        state_io.set_aside(gf)  # one it can't read holds the other workspaces' goals: never replaced
         g.pop(path, None) if not goal else g.update({path: goal})
         tmp = gf.with_name(f".{gf.name}.{os.getpid()}.tmp")
         tmp.write_text(json.dumps(g, indent=1))

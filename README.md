@@ -157,7 +157,7 @@ To verify, open Greenlight Center, launch a Basement agent, and make it reach a 
 
 ## Configuration
 
-State and config live in `$GREENLIGHT_HOME` (default `~/.greenlight`). Start from [examples/config.example.json](examples/config.example.json); `config.json` overrides these defaults (each key replaces its default whole).
+State and config live in `$GREENLIGHT_HOME` (default `~/.greenlight`). Start from [examples/config.example.json](examples/config.example.json); `config.json` overrides these defaults (each key replaces its default whole). A setting of the wrong type counts as not set: `scan` names it and `diag.py doctor` reports it. A goals, repos, Full send or card file that can't be read is kept beside its replacement as `<file>.unreadable-<time>`; the other ledgers refuse to write until you fix or move theirs.
 
 | key | default | what |
 |---|---|---|

@@ -1,0 +1,44 @@
+{
+ "ws": "fix-auth",
+ "goal_contract": "Merge !42",
+ "current_hypothesis": "",
+ "decisions_made": [
+  "Keep the old cookie name"
+ ],
+ "failed_approaches": [],
+ "open_risks": [],
+ "last_action": "",
+ "last_stage": "4.1 ready/me",
+ "goal_source": "Merge !42",
+ "situation_source": "[\"ready\", [], null, 42, \"000000000000000000000000000000000000002a\", null, \"main\"]",
+ "mr_ref": "!42",
+ "noted_risks": [],
+ "noted_decisions": [],
+ "transitions": [],
+ "dispatches": [
+  {
+   "ts": 1796500000,
+   "agent": "claude",
+   "step": "ready",
+   "sig": "ready@000000000000000000000000000000000000002a"
+  }
+ ],
+ "forks": {},
+ "updated": 1796800000,
+ "id": "__ROOT__/worktrees/fix-auth",
+ "steward": true,
+ "steward_head": "",
+ "activity": [
+  {
+   "ts": 1796400000,
+   "kind": "steward",
+   "text": "Steward mode enabled"
+  }
+ ],
+ "display_name": "fix-auth",
+ "branch": "fix-auth",
+ "sha": "000000000000000000000000000000000000002a",
+ "project": "acme/widgets",
+ "forge": "gitlab",
+ "target_branch": "main"
+}

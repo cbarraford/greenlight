@@ -1,0 +1,16 @@
+{
+ "greenlight": {
+  "enabled": true,
+  "schedule": "0 3 31 2 *",
+  "kind": "orchestrator",
+  "precheck": "true",
+  "timeout": "30"
+ },
+ "digest": {
+  "enabled": true,
+  "schedule": "0 3 31 2 *",
+  "prompt": "Digest",
+  "model": "agy:claude-opus-5-5-high",
+  "effort": "high"
+ }
+}

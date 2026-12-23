@@ -36,6 +36,7 @@ import decisions  # noqa: E402
 import diag  # noqa: E402
 
 from _gl import paths as _paths
+from _gl import state_io
 
 
 def _state() -> Path:
@@ -228,6 +229,7 @@ def set_member(path, name, card, on, prev_steward=False, wid="", branch="", *, j
                                    "generation": uuid.uuid4().hex}
             if joining:
                 cur["joining"] = True
+            state_io.set_aside(_file())  # a torn file reads as no members: theirs stay recoverable
         else:
             if not cur:
                 return None, False
@@ -1037,6 +1039,8 @@ def set_conf(model=None, effort=None):
             d = json.loads(f.read_text())
         except FileNotFoundError:
             d = {}
+        if not isinstance(d, dict):
+            raise ValueError("config.json must be a JSON object")
         cur = dict(d.get("full_send") or {}) if isinstance(d.get("full_send"), dict) else {}
         cur.update({k: v for k, v in (("model", model), ("effort", effort)) if v is not None})
         d["full_send"] = cur
