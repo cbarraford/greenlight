@@ -42,6 +42,60 @@ targets:
         CFBundleURLTypes:
           - CFBundleURLName: $(PRODUCT_BUNDLE_IDENTIFIER)
             CFBundleURLSchemes: [greenlight]
+        UIBackgroundModes: [remote-notification]
+    entitlements:
+      path: Greenlight/Greenlight.entitlements
+      properties:
+        keychain-access-groups: [$(AppIdentifierPrefix)$(GL_BUNDLE_ID)]  # the widget and Notify read the pairings
+        aps-environment: development  # Xcode makes it production when it exports for TestFlight or the App Store
+    dependencies:
+      - target: Notify
+      - target: Widget
+  Notify:  # puts the question's words on a push
+    type: app-extension
+    platform: iOS
+    sources: [Notify, Greenlight/Alerts.swift, Greenlight/API.swift, Greenlight/Vault.swift]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(GL_BUNDLE_ID).notify
+    info:
+      path: Notify/Info.plist
+      properties:
+        <<: &version
+          CFBundleShortVersionString: $(MARKETING_VERSION)
+          CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+          NSAppTransportSecurity: {NSAllowsLocalNetworking: true}
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.usernotifications.service
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).Notify
+    entitlements:
+      path: Notify/Notify.entitlements
+      properties: &shared
+        keychain-access-groups: [$(AppIdentifierPrefix)$(GL_BUNDLE_ID)]
+  Widget:
+    type: app-extension
+    platform: iOS
+    sources:
+      - Widget
+      - Greenlight/API.swift
+      - Greenlight/Face.swift
+      - Greenlight/Icons.swift
+      - Greenlight/Theme.swift
+      - Greenlight/Vault.swift
+      - ../app/Sources/Tokens.swift
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(GL_BUNDLE_ID).widget
+    info:
+      path: Widget/Info.plist
+      properties:
+        <<: *version
+        CFBundleDisplayName: Greenlight
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+    entitlements:
+      path: Widget/Widget.entitlements
+      properties: *shared
   GreenlightTests:
     type: bundle.unit-test
     platform: iOS

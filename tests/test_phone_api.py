@@ -553,3 +553,17 @@ def test_ios_fixture_is_safe_to_import_and_never_wipes_unowned_home(tmp_path):
     spec.loader.exec_module(mod)
     with pytest.raises(RuntimeError, match="unowned"):
         mod._assert_owned(sentinel_home)
+
+
+def test_away_hours_and_push_tokens_through_the_server(srv, home):
+    assert call(srv, "GET", "/v1/away").code == 401
+    token = paired(srv)
+    assert call(srv, "GET", "/v1/away", token=token).doc["at"] == 0
+    hours = {"enabled": True, "start": 1320, "end": 420, "tz": "Europe/Berlin", "interrupt": [], "at": 5}
+    assert call(srv, "POST", "/v1/away", hours, token).doc == hours == call(srv, "GET", "/v1/away", token=token).doc
+    r = call(srv, "POST", "/v1/away", hours | {"start": 9999}, token)
+    assert (r.code, r.doc["error"]) == (400, "bad_request")
+    push = {"token": "ab" * 32, "topic": "com.example.app", "sandbox": True}
+    assert call(srv, "POST", "/v1/device/push", push, token).code == 200
+    assert call(srv, "POST", "/v1/device/push", push | {"token": "no"}, token).code == 400
+    assert json.loads((home / "phone.json").read_text())["devices"][0]["push"] == push | {"told": []}

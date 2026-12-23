@@ -50,14 +50,9 @@ struct Loft: View {
     }
 
     private func title(_ n: Int) -> String {
-        if n > 0 { return Loft.count(n) }
+        if n > 0 { return Question.count(n) }
         if store.loading { return "Checking your hosts" }
         return store.hosts.contains { $0.trouble != nil } ? "No questions that it knows of" : "Nothing needs you"
-    }
-
-    nonisolated static func count(_ n: Int) -> String {
-        let words = ["", "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine"]
-        return (n < words.count ? words[n] : "\(n)") + (n == 1 ? " answer needed" : " answers needed")
     }
 }
 
@@ -112,7 +107,7 @@ private struct Done: View {
 }
 
 /// A host that isn't answering, and what to do about it.
-private struct TroubleRow: View {
+struct TroubleRow: View {
     @Environment(Store.self) private var store
     let host: Store.HostState, trouble: Trouble, pair: () -> Void
 
@@ -149,7 +144,7 @@ private struct TroubleRow: View {
     }
 }
 
-private struct Skeleton: View {
+struct Skeleton: View {
     var body: some View {
         VStack(alignment: .leading, spacing: DS.Space.s12) {
             ForEach([0.45, 0.9, 0.7], id: \.self) { w in
@@ -223,8 +218,7 @@ struct About: View {
         .accessibilityElement(children: .combine)
     }
     private var words: String {
-        let what = asked.q.about.map { "Holds up \($0)" } ?? "Needs you"
-        return store.hosts.count > 1 ? "\(what), on \(asked.host.name)" : what
+        store.hosts.count > 1 ? "\(asked.q.headline), on \(asked.host.name)" : asked.q.headline
     }
 }
 

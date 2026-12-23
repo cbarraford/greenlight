@@ -204,7 +204,7 @@ private func questionJSON(id: String = "q-1", seen: String = "v1", text: String 
     @Test func timesReadLikeTheMacAppAndSurviveExtremeTimestamps() {
         let now = Date(timeIntervalSince1970: 1_000_000)
         #expect([5, 61, 7300, 200_000].map { ago(now.addingTimeInterval(-$0), now: now) } == ["just now", "1m ago", "2h ago", "2d ago"])
-        #expect([1, 2, 12].map(Loft.count) == ["One answer needed", "Two answers needed", "12 answers needed"])
+        #expect([1, 2, 12].map(Question.count) == ["One answer needed", "Two answers needed", "12 answers needed"])
         // extreme / non-finite timestamps must never trap Int(Double)
         #expect(ago(Date(timeIntervalSince1970: 1e30), now: now) == "just now")
         #expect(ago(Date(timeIntervalSince1970: -1e30), now: now) == "long ago")
@@ -219,7 +219,7 @@ private func questionJSON(id: String = "q-1", seen: String = "v1", text: String 
             SecItemDelete(query as CFDictionary)
         }
         #expect(vault.load() == .success([]))
-        let a = Host(url: URL(string: "https://a.ts.net")!, name: "a", token: "1"), b = Host(url: URL(string: "https://b.ts.net")!, name: "b", token: "2")
+        let a = Host(url: URL(string: "https://a.ts.net")!, name: "a", token: "1", device: "d"), b = Host(url: URL(string: "https://b.ts.net")!, name: "b", token: "2", device: "d")
         #expect(vault.save([a]) && vault.save([a, b]))
         #expect(vault.load() == .success([a, b]))
         #expect(vault.save([]) && vault.load() == .success([]))
@@ -252,7 +252,7 @@ private func questionJSON(id: String = "q-1", seen: String = "v1", text: String 
             LocalHTTP.Resp(status: 302, headers: [("Location", targetURL)], body: Data())
         }
         defer { srv.stop() }
-        let host = Host(url: srv.url, name: "redir", token: "secret-tok")
+        let host = Host(url: srv.url, name: "redir", token: "secret-tok", device: "d")
         do {
             _ = try await API.questions(host, etag: nil)
             Issue.record("302 redirect should have been refused")
@@ -273,7 +273,7 @@ private func questionJSON(id: String = "q-1", seen: String = "v1", text: String 
             }
         }
         defer { srv.stop() }
-        let host = Host(url: srv.url, name: "s", token: "t")
+        let host = Host(url: srv.url, name: "s", token: "t", device: "d")
         let q = Question(id: "q-1", seen: "v1", question: "?", asked: 1, workspace: nil, goal: nil, options: [])
         do {
             _ = try await API.answer(host, q, "Yes")
@@ -309,7 +309,7 @@ private func questionJSON(id: String = "q-1", seen: String = "v1", text: String 
             return .json(401, #"{"error":"unpaired"}"#)
         }
         defer { srv.stop() }
-        let host = Host(url: srv.url, name: "studio", token: "tok1")
+        let host = Host(url: srv.url, name: "studio", token: "tok1", device: "d")
         let store = Store(vault: StubVault(.success([host])), every: .seconds(600))
 
         // Start slow GET #1, then complete fast GET #2 before releasing GET #1
@@ -339,7 +339,7 @@ private func questionJSON(id: String = "q-1", seen: String = "v1", text: String 
             return .json(200, #"{"questions":[]}"#)                // question gone on next refresh
         }
         defer { srv.stop() }
-        let host = Host(url: srv.url, name: "studio", token: "tok1")
+        let host = Host(url: srv.url, name: "studio", token: "tok1", device: "d")
         let store = Store(vault: StubVault(.success([host])), every: .seconds(600))
         await store.refresh()
         let a = try #require(store.asked.first)
@@ -362,7 +362,7 @@ private func questionJSON(id: String = "q-1", seen: String = "v1", text: String 
             return phase2.next() == 1 ? .json(200, #"{"questions":[\#(questionJSON(id: "q-2", seen: "v1"))]}"#) : .json(200, #"{"questions":[]}"#)
         }
         defer { srv2.stop() }
-        let store2 = Store(vault: StubVault(.success([Host(url: srv2.url, name: "s2", token: "t2")])), every: .seconds(600))
+        let store2 = Store(vault: StubVault(.success([Host(url: srv2.url, name: "s2", token: "t2", device: "d")])), every: .seconds(600))
         await store2.refresh()
         let a2 = try #require(store2.asked.first)
         #expect(await store2.answer(a2, "Retry it") == true)
@@ -373,7 +373,7 @@ private func questionJSON(id: String = "q-1", seen: String = "v1", text: String 
     @Test @MainActor func storeUnpairProtectsSaveFailureAndSlowRepairRaceAndRevokesReplacedToken() async throws {
         let srvFast = try LocalHTTP { req in
             if req.method == "DELETE" { return .json(200, #"{"ok":true}"#) }
-            if req.method == "POST" && req.path == "/v1/pair" { return .json(200, #"{"token":"tok-2","name":"fast"}"#) }
+            if req.method == "POST" && req.path == "/v1/pair" { return .json(200, #"{"token":"tok-2","name":"fast","device":"d"}"#) }
             return .json(200, #"{"questions":[]}"#)
         }
         defer { srvFast.stop() }
@@ -386,11 +386,11 @@ private func questionJSON(id: String = "q-1", seen: String = "v1", text: String 
                 if deleteCount.next() == 1 { raceGate.blockRequest() }
                 return .json(200, #"{"ok":true}"#)
             }
-            if req.method == "POST" && req.path == "/v1/pair" { return .json(200, #"{"token":"tok-b","name":"studio"}"#) }
+            if req.method == "POST" && req.path == "/v1/pair" { return .json(200, #"{"token":"tok-b","name":"studio","device":"d"}"#) }
             return .json(200, #"{"questions":[]}"#)
         }
         defer { raceSrv.stop() }
-        let hostA = Host(url: raceSrv.url, name: "studio", token: "tok-a")
+        let hostA = Host(url: raceSrv.url, name: "studio", token: "tok-a", device: "d")
         let raceVault = StubVault(.success([hostA]))
         let raceStore = Store(vault: raceVault, every: .seconds(600))
         let slowUnpair = Task { await raceStore.unpair(hostA) }
@@ -402,7 +402,7 @@ private func questionJSON(id: String = "q-1", seen: String = "v1", text: String 
         #expect(raceStore.hosts.map(\.host.token) == ["tok-b"], "stale unpair must never remove the replacement pairing")
 
         // 2. Save failure on unpair must keep host in memory and return .notSaved (not .untold)
-        let saveVault = StubVault(.success([Host(url: srvFast.url, name: "fast", token: "tok-1")]))
+        let saveVault = StubVault(.success([Host(url: srvFast.url, name: "fast", token: "tok-1", device: "d")]))
         let saveStore = Store(vault: saveVault, every: .seconds(600))
         saveVault.saveAllowed = false
         let res = await saveStore.unpair(saveStore.hosts[0].host)
@@ -431,7 +431,7 @@ private func questionJSON(id: String = "q-1", seen: String = "v1", text: String 
         } catch {
             if case .refused = error {} else { Issue.record("expected .refused, got \(error)") }
         }
-        lockedVault.loadResult = .success([Host(url: srvFast.url, name: "fast", token: "tok-old")])
+        lockedVault.loadResult = .success([Host(url: srvFast.url, name: "fast", token: "tok-old", device: "d")])
         #expect(lockedStore.reloadVault())
         #expect(lockedStore.vaultError == nil && lockedStore.hosts.count == 1)
     }

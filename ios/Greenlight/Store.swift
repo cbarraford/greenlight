@@ -17,7 +17,8 @@ import Observation
     /// A question and the host asking it: ids repeat across hosts.
     struct Asked: Identifiable, Hashable {
         let host: Host, q: Question
-        var id: String { host.url.absoluteString + "#" + q.id }
+        var id: String { Asked.id(host, q.id) }
+        static func id(_ host: Host, _ question: String) -> String { host.url.absoluteString + "#" + question }
     }
 
     /// One settled-answer banner, with its own id so repeated identical labels re-announce and reset the timer.
@@ -48,6 +49,9 @@ import Observation
     private(set) var pairing = false                    // a pair call is in flight
     var hostNotice: String?                             // host-management warning kept across navigation
     var done: Notice?                                   // the last answer's result, shown for a few seconds
+    var opened: String?                                 // the Asked.id of a notification that was tapped
+    var muted = false                                   // notifications are turned off for Greenlight in Settings
+    private(set) var away: Away?                        // as the hosts keep them; nil until one has said
     private let vault: any HostVault, every: Duration
 
     init(vault: any HostVault = Vault(), every: Duration = .seconds(4)) {
@@ -71,7 +75,7 @@ import Observation
     var asked: [Asked] { hosts.flatMap { h in h.questions.map { Asked(host: h.host, q: $0) } }.sorted { $0.q.asked < $1.q.asked } }
     var loading: Bool { hosts.contains { $0.updated == nil && $0.trouble == nil } }
     func isStale(_ a: Asked) -> Bool { staleSeen[a.id] == a.q.seen }
-    func hostState(forAskedID id: String) -> HostState? { hosts.first { id.hasPrefix($0.host.url.absoluteString + "#") } }
+    func hostState(forAskedID id: String) -> HostState? { hosts.first { id.hasPrefix(Asked.id($0.host, "")) } }
 
     // ---- hosts
 
@@ -129,13 +133,13 @@ import Observation
     /// Keeps the list current while the app is open.
     func follow() async {
         while !Task.isCancelled {
-            if vaultError == .unavailable { reloadVault() }
             await refresh()
             try? await Task.sleep(for: every)
         }
     }
 
     func refresh() async {
+        if vaultError == .unavailable { reloadVault() }  // the Keychain can't be read before the first unlock
         await withTaskGroup { group in
             for id in hosts.map(\.id) { group.addTask { _ = await self.refreshHost(id) } }
         }
@@ -255,6 +259,37 @@ import Observation
         staleSeen = staleSeen.filter { key, seen in
             if let prefix, key.hasPrefix(prefix) { return false }
             return open[key] == seen
+        }
+    }
+
+    // ---- away hours
+
+    /// The newest edit on any host, passed on to a host that missed it. This phone knows best which time zone you're in.
+    func syncAway() async {
+        let all = await each { h in try? await API.away(h) }
+        guard var newest = all.compactMap(\.1).max(by: { $0.at < $1.at }) else { return }
+        if let away, away.at > newest.at { newest = away }  // saved while the hosts were being asked
+        if newest.at > 0, newest.tz != TimeZone.current.identifier { (newest.tz, newest.at) = (TimeZone.current.identifier, Date.now.timeIntervalSince1970) }
+        away = newest
+        for (h, theirs) in all where newest.at > 0 && theirs != nil && theirs != newest { _ = try? await API.setAway(h, newest) }
+    }
+
+    /// Saves an edit on every host. False when none of them took it; one that was away gets it from the next `syncAway`.
+    func setAway(_ new: Away) async -> Bool {
+        var edit = new
+        (edit.tz, edit.at) = (TimeZone.current.identifier, Date.now.timeIntervalSince1970)
+        let sent = edit
+        guard let stands = await each({ h in try? await API.setAway(h, sent) }).compactMap(\.1).max(by: { $0.at < $1.at }) else { return false }
+        if stands.at >= away?.at ?? 0 { away = stands }  // not when a later edit was saved first
+        return true
+    }
+
+    private func each<T: Sendable>(_ ask: @escaping @Sendable (Host) async -> T?) async -> [(Host, T?)] {
+        await withTaskGroup(of: (Host, T?).self) { group in
+            for h in hosts.map(\.host) { group.addTask { (h, await ask(h)) } }
+            var out: [(Host, T?)] = []
+            for await one in group { out.append(one) }
+            return out
         }
     }
 }

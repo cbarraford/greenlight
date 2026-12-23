@@ -74,6 +74,7 @@ SCHEMA: dict[str, tuple[type[Any], ...]] = {
     "audit": (dict,),
     "auto": (dict,),
     "autonomy": (dict,),
+    "away": (dict,),
     "bughunt": (dict,),
     "chat_context": (dict, int, _NONE_TYPE),
     "ci_intel": (dict,),
