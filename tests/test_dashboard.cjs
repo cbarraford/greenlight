@@ -1459,6 +1459,7 @@ test("Loft: the heading is never calmer than its rows or the queue", async page 
     assert.equal(await say([quiet, base]), "Nothing needs you");
     assert.equal(await say([{...quiet, state: "crashed", agent: {...quiet.agent, state: "crashed"}}, base]), "One goal off track");
     assert.equal(await say([{...quiet, state: "needs"}, base]), "One goal needs you", "a snoozed question still has its row");
+    assert.equal(await say([quiet, base], [{id: "fyi", text: "The nightly run finished", options: [], ts: 1}]), "No goal needs you", "a note in the queue");
     assert.deepEqual(p._errs, []);
   } finally { await p.close() }
 });
@@ -1471,7 +1472,7 @@ test("Loft: a card keeps the suggested answer in view, writes out its deadline, 
     assert.equal(await p.textContent(".lftcard .btn.primary"), "E");
     assert.match(await p.textContent(".lftdue"), /I’ll do “A” at 18:00 .* unless you say otherwise/);
     await p.evaluate(s => { mc.update(s); mc.decisions({approvals: [{id: "a1", ts: 1, calls: [{kind: "exec", tool: "Bash", what: "git push --force"}]}]}) }, {...loftSnap(), pucks: loftSnap().pucks.slice(1)});
-    assert.deepEqual(await acts(1), ["Answer…", "Ask Chief…"], "never a Deny with nothing beside it");
+    assert.deepEqual(await acts(1), ["Answer…"], "never a Deny with nothing beside it, and no Ask Chief: a new message would expire the call");
     assert.deepEqual(p._errs, []);
   } finally { await p.close() }
 });
@@ -1528,6 +1529,142 @@ test("Loft: the floor bar goes up to it and back down to the Center view you lef
     await p.evaluate(() => mc.floor("greenlight"));
     assert.equal(await p.getAttribute("#bar .seg button[data-view=list]", "aria-pressed"), "true");
     assert.deepEqual((await posts(p, "floor")).map(m => m.at), ["greenlight", "loft", "greenlight"]);
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+  const ctx = await page.context().browser().newContext();  // a relaunch: the page loads again on what it stored, one store for every window
+  try {
+    const open = async (win, st) => {
+      const w = await ctx.newPage();
+      await w.addInitScript(() => { window.webkit = {messageHandlers: {mc: {postMessage: () => {}}}} });
+      await w.goto(PAGE + "?win=" + win);
+      if (st) await w.evaluate(st => mc.restoreState(st), st);
+      await w.evaluate(s => mc.update(s), loftSnap());
+      return w;
+    };
+    const main = await open("main"), other = await open("l1:2");
+    await main.click("#bar .seg button[data-view=list]");
+    await main.evaluate(() => mc.floor("loft"));
+    await main.click(".lftt .lftname:has-text('Part 1')");
+    await other.click("#bar .seg button[data-view=list]"); await other.click("#bar .seg button[data-view=overview]");
+    const st = await main.evaluate(() => dashSnapState());
+    await main.close();
+    const again = await open("main", st);
+    assert.equal(await again.textContent(".lfthead h1"), "Part 1", "the goal that was open");
+    await again.evaluate(() => mc.floor("greenlight"));
+    assert.equal(await again.getAttribute("#bar .seg button[data-view=list]", "aria-pressed"), "true", "its own Center view, not the other window's");
+  } finally { await ctx.close() }
+});
+test("Loft: a campaign is one goal, its merged members counted even with no workspace left", async page => {
+  const p = await boot(page.context().browser(), {view: "loft"});
+  try {
+    const s = loftSnap(), camp = {id: "c1", title: "Move the billing store", members: 4, merged: 1}, mr = s.pucks.find(x => x.name === "base").mr;
+    const member = (n, iid) => ({...puck(n, "Member " + n, "working"), campaign: camp, mr: {...mr, iid, title: `Member ${n}`, source_branch: "c-" + n}});
+    s.pucks = [member("m1", 21), puck("alone", "Alone", "working"), member("m2", 22)];
+    await p.evaluate(s => mc.update(s), s);
+    assert.deepEqual((await p.$$eval(".lftt .lftname", es => es.map(e => e.textContent))).sort(), ["Alone", "Move the billing store"]);
+    assert.match(await p.locator(".lftt tbody tr", {hasText: "billing"}).locator(".lftdone").textContent(), /1 of 4 parts/);
+    await p.click(".lftt .lftname:has-text('billing')");
+    assert.deepEqual(await p.$$eval(".lftt.parts .lftname", es => es.map(e => e.textContent)), ["Member m1", "Member m2"]);
+    assert.match(await p.textContent(".lft"), /Done when all 4 parts are merged[\s\S]*2 more parts aren't listed/);
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("Loft: a question that names several goals' workspaces is on each of them", async page => {
+  const p = await boot(page.context().browser(), {view: "loft"});
+  try {
+    const s = loftSnap(); s.pucks = [puck("one", "Goal one", "working"), puck("two", "Goal two", "working"), puck("three", "Goal three", "working")];
+    const q = {id: "q9", text: "CI is down: wait or retry?", options: ["Wait", "Retry"], ws: ["one", "two"], ts: 1};
+    await p.evaluate(([s, q]) => { mc.update(s); mc.decisions({pings: [q]}) }, [s, q]);
+    for (const [g, n] of [["Goal one", 1], ["Goal two", 1], ["Goal three", 0]]) {
+      await p.click(`.lftt .lftname:has-text('${g}')`);
+      assert.equal(await p.locator(".lftcard").count(), n, g);
+      await p.keyboard.press("Escape");
+    }
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("Loft: a workspace is Chief's whichever host's copy shows, and taking a goal back takes every copy of its MR", async page => {
+  const p = await boot(page.context().browser(), {view: "loft"});
+  try {
+    const s = loftSnap(), t = {...puck("twin", "Twin", "working"), full_send: true, _runHost: "srv"};
+    s.pucks = [t, {...puck("twin", "Twin", "waiting"), _runHost: "local"}];
+    await p.evaluate(s => mc.update(s), s);
+    assert.deepEqual([await p.textContent(".lftt .pill"), await p.textContent(".lftt td.lftc-by")], ["Needs you", "Chief"], "never handed over a second time");
+    assert.equal(await p.textContent(".lfthead p"), "Chief is driving 1 of 1 goal");
+    await p.click(".lftt .lftname"); await p.click("#lft-pause");
+    assert.deepEqual((await posts(p, "fullsend")).map(m => [m.name, m.op, m.host]), [["twin", "off", "srv"]]);
+    const base = loftSnap().pucks.find(x => x.name === "base");
+    await p.evaluate(s => { ui.goal = null; window.__posts = []; mc.update(s) }, {...s, scanned: 2, pucks: [base, {...base, name: "base-2", path: "/w/base-2"}]});
+    await p.click(".lftt .lftname"); await p.click("#lft-pause");
+    assert.deepEqual((await posts(p, "fullsend")).map(m => [m.name, m.op]), [["base", "off"], ["base-2", "off"]]);
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("Loft: only what Chief chose itself is listed, and a merge is as old as its merge", async page => {
+  const p = await boot(page.context().browser(), {view: "loft"});
+  try {
+    const now = Math.floor(Date.now() / 1000), s = loftSnap(), base = s.pucks.find(x => x.name === "base"), top = s.pucks.find(x => x.name === "top");
+    base.activity = [["Chief chose: Retry"], ["You chose: Keep waiting"], ["Deadline default chose: Wait"], ["Chief chose: Close it", false]].map(([summary, ok = true]) => ({ts: now - 60, kind: "decided", step: "ci_green", summary, ok}));
+    const merged = (n, iid, ago) => ({...top, name: n, path: "/w/" + n, mr: {...top.mr, iid, title: n, source_branch: n, target_branch: "main", merged_at: ago == null ? null : new Date((now - ago) * 1000).toISOString()}, activity: [{ts: now - 60, kind: "stage", summary: "(new) → done", ok: true}]});
+    s.pucks = [base, merged("Fresh", 31, 3600), merged("Old", 32, 31 * 86400), merged("Unknown", 33, null)];
+    await p.evaluate(s => mc.update(s), s);
+    assert.deepEqual(await p.$$eval(".lftcalls b", es => es.map(e => e.textContent)), ["Chose: Retry"]);
+    assert.deepEqual(await p.$$eval(".lftship li span:first-of-type", es => es.map(e => e.textContent)), ["Fresh"]);
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("Loft: a second click on an answer never lands on what took its place", async page => {
+  const p = await boot(page.context().browser(), {view: "loft"});
+  try {
+    const q = (id, ws) => ({id, text: `Which store for ${ws}?`, options: ["Redis", "SQLite"], ws: [ws], ts: 1});
+    await p.evaluate(([s, pings]) => { mc.update(s); mc.decisions({pings}) }, [loftSnap(), [q("q1", "ask"), q("q2", "base"), q("q3", "quiet")]]);
+    const b = await p.locator(".lftcard:first-child button:has-text('Redis')").boundingBox();
+    await p.mouse.dblclick(b.x + b.width / 2, b.y + b.height / 2);
+    assert.deepEqual((await posts(p, "answerPing")).map(m => m.id), ["q1"]);
+    await p.waitForTimeout(450);
+    await p.click(".lftcard:first-child button:has-text('Redis')");
+    assert.deepEqual((await posts(p, "answerPing")).map(m => m.id), ["q1", "q2"], "a click of its own still answers");
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("Loft: an agent's old menu never answers its new question", async page => {
+  const p = await boot(page.context().browser(), {view: "loft"});
+  try {
+    const s = loftSnap(), acts = () => p.$$eval(".lftcard .lftacts button", es => es.map(e => e.textContent));
+    await p.evaluate(s => mc.update(s), s);
+    assert.deepEqual(await acts(), ["Answer…", "Ask Chief…"]);
+    await p.click(".lftcard button:has-text('Answer…')");
+    await p.evaluate(() => mc.asked({name: "ask", kind: "menu", question: "Delete the table?", options: [{key: "1", label: "Yes"}, {key: "2", label: "No"}]}));
+    await p.keyboard.press("Escape");
+    assert.deepEqual(await acts(), ["Yes", "No", "Details…", "Ask Chief…"], "read: answered from the card");
+    const a = s.pucks[0].agent; a.since += 60000; a.last = "Deploy it now?";
+    await p.evaluate(s => mc.update(s), {...s, scanned: 2});
+    assert.deepEqual([await acts(), await p.textContent(".lftcard h3")], [["Answer…", "Ask Chief…"], "Deploy it now?"]);
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("Loft: what Chief is asked keeps its \"don't act\" however long the decision", async page => {
+  const p = await boot(page.context().browser(), {view: "loft"});
+  try {
+    const s = loftSnap(); s.pucks.find(x => x.name === "base").activity[0].detail = "d".repeat(5000);
+    await p.evaluate(s => { mc.update(s); mc.decisions({pings: [{id: "q1", text: "Which store?\n" + "x".repeat(5000), options: ["Redis", "SQLite"], ws: ["base"], ts: 1}]}) }, s);
+    await p.locator(".lftcard", {hasText: "Which store?"}).locator("button:has-text('Ask Chief…')").click(); await p.click(".lftcalls button");
+    const [help, change] = (await posts(p, "askChief")).map(m => m.text);
+    assert.match(help, /Don't act on it\.[\s\S]*Options: Redis; SQLite\.[\s\S]*Which store\?/);
+    assert.match(change, /Don't change anything yet\.[\s\S]*Chief retried the job/);
+    assert.ok(help.length < 3900 && change.length < 3900);
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("Loft: Esc from the queue goes back to the card's button that opened it", async page => {
+  const p = await boot(page.context().browser(), {view: "loft"});
+  try {
+    await p.evaluate(s => { mc.update(s); mc.decisions({pings: [{id: "q1", text: "Which store?", options: ["Redis", "SQLite"], ws: ["base"], ts: 1}]}) }, loftSnap());
+    const id = await p.locator(".lftcard button:has-text('Details…')").first().getAttribute("id");
+    await p.focus("#" + id); await p.keyboard.press("Enter");
+    assert.equal(await p.locator("#dq").count(), 1);
+    await p.keyboard.press("Escape");
+    assert.deepEqual([await p.locator("#dq").count(), await p.evaluate(() => document.activeElement.id)], [0, id]);
     assert.deepEqual(p._errs, []);
   } finally { await p.close() }
 });

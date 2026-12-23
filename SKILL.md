@@ -132,7 +132,7 @@ the title and description and ask `Options: file it | edit | cancel`. Only on "f
 
 ## Loft
 
-The app's top floor (Center's window, the page's `loft` view) lists goals, not workspaces, from the same snapshot; it has no state of its own. Its answers go through the Decision Queue's actions, "Hand to Chief" is `fullsend.py on` for each of the goal's workspaces, and "Change…" on something Chief decided asks Chief for the other choices first: explain them, and change nothing until the user picks.
+The app's top floor (Center's window, the page's `loft` view) lists goals, not workspaces. It works them out from the same snapshot and stores nothing but which goal is open. Its answers go through the Decision Queue's actions, "Hand to Chief" is `fullsend.py on` for each of the goal's workspaces, and "Change…" on something Chief decided asks Chief for the other choices first: explain them, and change nothing until the user picks.
 
 ## Full send
 

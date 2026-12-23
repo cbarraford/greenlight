@@ -1974,7 +1974,7 @@ function footFit(f, steps = ["tight", "tighter", "tightest"], force = false){
 }
 // footer-fit:end
 const WIN_ID = new URLSearchParams(location.search).get("win") || "main";
-const WIN_SCOPED_KEYS = new Set(["view", "listBy", "agentsFolded", "fsLog", "fsLogH", "fsFold", "gl.diff.compare"]);
+const WIN_SCOPED_KEYS = new Set(["view", "seg", "listBy", "agentsFolded", "fsLog", "fsLogH", "fsFold", "gl.diff.compare"]);
 function winKey(k){ return WIN_ID !== "main" && WIN_SCOPED_KEYS.has(k) ? `w:${WIN_ID}:${k}` : k }
 const SEGS = ["overview", "list"], VIEWS = ["loft", "fullsend", ...SEGS];  // SEGS: the bar's segments. Full send has none: its box opens it, or a goal's Show in Center. Loft is the floor above, picked in the floor bar
 const ui = {view: VIEWS.includes(localGet("view")) ? localGet("view") : "overview",  // a view no longer offered (the old CI or tasks view) opens on Overview
@@ -5372,7 +5372,7 @@ const goalTitle = p => {  // what it's for, without the forge's shorthand: "Draf
   return cap(t.trim() || raw);
 };
 const gone = p => p.state === "done" || ["merged", "closed"].includes(p.mr?.state);
-const mine = p => p.mr?.role !== "review" && !["review", "automation"].includes(p.step) && !!(p.goal || p.campaign || isFS(p));
+const mine = p => p.mr?.role !== "review" && !["review", "automation"].includes(p.step) && !!(p.goal || p.campaign || fsOn(p));
 const TRUNK = /^(main|master|develop|trunk)$/;
 const GOAL_KINDS = {needs: ["needs-fill", "Needs you"], off: ["crashed", "Off track"], move: ["your-move", "Your move"], track: ["working", "On track"], quiet: ["waiting", "Quiet"]};
 function goalSets(ps){  // rows that are one goal: the same campaign, the same MR, or MRs stacked on each other's branch
@@ -5381,10 +5381,10 @@ function goalSets(ps){  // rows that are one goal: the same campaign, the same M
   for (const p of ps) {
     const ks = [p.campaign?.id && "c:" + p.campaign.id, mrKey(p) && "m:" + mrKey(p),
       ...[p.mr?.source_branch, p.mr?.target_branch].map(b => `${at(p)}\n${b}`).filter(b => heads.has(b))].filter(Boolean);
-    const all = new Set([...new Set(ks.map(k => by.get(k)).filter(Boolean))].flatMap(g => { sets.delete(g); return g.ps }).concat(p));
-    const g = {ps: [...all], keys: new Set(ks)};
-    for (const [k, v] of by) if (g.ps.some(q => v.ps.includes(q))) by.set(k, g);
-    for (const k of ks) by.set(k, g);
+    const met = [...new Set(ks.map(k => by.get(k)).filter(Boolean))];  // the groups this one joins into one
+    const g = {ps: [...met.flatMap(m => m.ps), p], ks: [...met.flatMap(m => m.ks), ...ks]};
+    for (const m of met) sets.delete(m);
+    for (const k of g.ks) by.set(k, g);
     sets.add(g);
   }
   return [...sets].map(g => g.ps);
@@ -5400,7 +5400,7 @@ function goalOff(live, usual, now){  // what's off right now, in plain words, or
 const GOAL_SAY = {mr_open: "Being built", ci_green: "Waiting on checks", no_conflicts: "Catching up with other changes", verified: "Being tested", review_bot: "Waiting on the review bot", reviewed: "Being reviewed",
   milestone: "Almost ready for review", ready: "Almost ready for review", threads: "Working through review comments", approved: "Waiting for a reviewer", merge: "About to merge"};
 const WAITS = new Set(["ci_green", "review_bot", "approved"]);  // what goes on with nobody on it: anything else is just waiting for someone
-const askOn = (it, p) => it.path ? it.path === p.path : it.ws === p.name || arr(it.wsAll).includes(p.name);
+const askOn = (it, p) => it.wsAll ? it.wsAll.includes(p.name) && askedHere(it.asker, p) : it.path ? it.path === p.path : it.ws === p.name;  // a ping can name several: each of them has it
 function goalPart(p, asks, usual, now){  // one workspace of a goal: {kind, say}. The goal takes its most urgent part's, so the two never disagree
   const own = asks.filter(it => askOn(it, p)), off = !gone(p) && goalOff([p], usual, now), busy = p.agent?.state === "working";
   if (own.some(it => it.tier !== "land") || !gone(p) && (asking(p) || p.state === "needs")) return {kind: "needs", say: "Waiting on your answer"};
@@ -5412,25 +5412,25 @@ function goalPart(p, asks, usual, now){  // one workspace of a goal: {kind, say}
 }
 const movedAt = p => num(newest(arr(p.activity))[0]?.ts) || Date.parse(p.mr?.updated_at || "") / 1000 || 0;
 function loftGoals(){  // {goals, reviews}: every goal of yours in this window's projects, most urgent first
-  const view = wsKeys(inView), best = new Map(), now = Date.now() / 1000;
+  const view = wsKeys(inView), best = new Map(), now = Date.now() / 1000, fs = fsKeys(), driven = p => fs.has(fsTwin(p));  // driven: its workspace is Chief's, whichever host's copy stands for it
   for (const p of arr(ui.snap?.pucks)) { const k = fsTwin(p), q = best.get(k); if (view.has(k) && (!q || fsStand(p) > fsStand(q))) best.set(k, p) }
-  const all = [...best.values()].filter(p => !isParked(p) || isFS(p)), usual = fsUsual(all.filter(isFS), now), asks = dqRanked(dqLive()).filter(it => it.tier !== "info"), rank = [...Object.keys(GOAL_KINDS), "done"];
+  const all = [...best.values()].filter(p => !isParked(p) || driven(p)), usual = fsUsual(all.filter(isFS), now), queue = dqLive(), asks = dqRanked(queue).filter(it => it.tier !== "info"), rank = [...Object.keys(GOAL_KINDS), "done"];
   const urgent = xs => xs.sort((a, b) => rank.indexOf(a.kind) - rank.indexOf(b.kind))[0];
   const goals = goalSets(all.filter(p => mine(p) && p.mr?.state !== "closed")).map(every => {
     const copies = new Map(), part = new Map();
     for (const p of every) { const k = mrKey(p) || fsTwin(p); copies.set(k, [...(copies.get(k) || []), p]) }
     const ps = [...copies.values()].map(cs => {  // one MR open in two workspaces is one part: the copy Chief drives stands for it, and a question on either shows
-      const p = cs.find(isFS) || cs.find(p => !gone(p)) || cs[0];
-      part.set(p, urgent(cs.filter(c => c === p || !isFS(p) || asks.some(it => askOn(it, c))).map(c => goalPart(c, asks, usual, now))));
+      const p = cs.find(driven) || cs.find(p => !gone(p)) || cs[0];
+      part.set(p, urgent(cs.filter(c => c === p || !driven(p) || asks.some(it => askOn(it, c))).map(c => goalPart(c, asks, usual, now))));
       return p;
     });
-    const live = ps.filter(p => !gone(p)), chief = live.filter(isFS), items = asks.filter(it => every.some(p => askOn(it, p)));
+    const live = ps.filter(p => !gone(p)), chief = live.filter(driven), items = asks.filter(it => every.some(p => askOn(it, p)));
     const lead = ps.find(p => p.mr && TRUNK.test(p.mr.target_branch || "")) || ps[0], {kind, say} = urgent([...part.values()]);
     const camp = ps.find(p => p.campaign)?.campaign, parts = Math.max(ps.length, num(camp?.members));
     const cur = parts > 1 ? {n: Math.max(ps.length - live.length, num(camp?.merged)), of: parts, unit: "parts"} : (c => ({n: Math.max(0, c.cur), of: c.n, unit: "steps"}))(fsCur(ps[0]));  // one workspace: its own steps are the measure
-    return {id: fsTwin(lead), title: goalTitle(ps.find(p => p.campaign) || lead), every, ps, live, chief, items, part, kind, say, cur, at: Math.max(...every.map(movedAt))};
+    return {id: fsTwin(lead), title: goalTitle(ps.find(p => p.campaign) || lead), every, ps, live, chief, held: every.filter(p => driven(p) && !gone(p)), items, part, kind, say, cur, at: Math.max(...every.map(movedAt))};
   });
-  return {all: goals, more: asks.length, goals: goals.filter(g => g.live.length).sort((a, b) => rank.indexOf(a.kind) - rank.indexOf(b.kind) || b.at - a.at), asks: asks.filter(it => it.tier !== "land"),  // a merge or a go-ahead is its goal's "Your move", not a question
+  return {all: goals, more: queue.length, goals: goals.filter(g => g.live.length).sort((a, b) => rank.indexOf(a.kind) - rank.indexOf(b.kind) || b.at - a.at), asks: asks.filter(it => it.tier !== "land"),  // a merge or a go-ahead is its goal's "Your move", not a question
     reviews: all.filter(p => p.mr?.role === "review" && !gone(p)).length,
     ps: all.filter(mine)};
 }
@@ -5445,12 +5445,18 @@ function openGoal(id){
   e?.focus({preventScroll: true}); if (!id) e?.scrollIntoView({block: "nearest"});
   scheduleDashSave();
 }
+// An answered card leaves and something else takes its place: a second click on that spot was meant for the answer, as on the answer sheet (justSwapped)
+const LOFT_CLICK = {x: 0, y: 0};
+document.addEventListener("click", e => {
+  const same = !e.detail || Math.hypot(e.clientX - LOFT_CLICK.x, e.clientY - LOFT_CLICK.y) < 8;  // no detail: a key
+  if (same && Date.now() - (ui.loftAt || 0) < 400 && e.target.closest?.(".lft")) { e.preventDefault(); e.stopPropagation() } else Object.assign(LOFT_CLICK, {x: e.clientX, y: e.clientY});
+}, true);
 const newGoal = () => post({cmd: "newGoal"});
-function goalAsk(p, shown, text){ post({cmd: "askChief", name: p?.name || "", shown: short(shown, 280), text: short(text, 3900)}) }
+function goalAsk(p, shown, ask, about){ post({cmd: "askChief", name: p?.name || "", shown: short(shown, 280), text: `${ask}\n\n${short(about, 3000)}`}) }  // what's asked goes first: a long decision is cut, never the "don't act on it"
 function loftDecision(it, goal, primary, alone){  // one decision, answered here when a click is enough; the queue has the rest (a confirm, a reply, its detail)
   const id = "td-" + cssId(it.key), open = () => window.mc.queue(true, it.key), can = it.actions.some(a => a.danger || a.disabled || a.keep) ? [] : it.actions;  // half a choice is worse than none: the queue shows it whole
   const s = can.findIndex(a => a.suggested), safe = s > 2 ? [...can.slice(0, 2), can[s]] : can.slice(0, 3), sug = Math.min(s, 2), left = can.length - safe.length;
-  const run = a => { dqAnswered(it, a.label); if (a.run() === false) dqUnanswer(it.key); else dqResolve(it) };
+  const run = a => { ui.loftAt = Date.now(); dqAnswered(it, a.label); if (a.run() === false) dqUnanswer(it.key); else dqResolve(it) };
   const p = goal?.every.find(p => askOn(it, p)) || goal?.live[0], plain = t => String(t || "").replace(/\*\*|`/g, "").replace(/^[.…\s]+|\s*Next: none\.?\s*$/g, ""), land = it.tier === "land";
   const why = it.tier === "agent" || /^your move$/i.test(it.text || "") ? it.note : it.text || it.note;
   return h("section", {class: "lftcard", "aria-label": it.title},
@@ -5461,15 +5467,17 @@ function loftDecision(it, goal, primary, alone){  // one decision, answered here
       : [...(safe.length ? safe.map((a, i) => h("button", {type: "button", id: `${id}-${i}`, class: "btn sm" + (primary && i === sug ? " primary" : ""), title: a.detail || null, onclick: () => run(a)}, a.label))
         : [h("button", {type: "button", id: id + "-open", class: "btn sm" + (primary ? " primary" : ""), onclick: open}, land ? "Review…" : "Answer…")]),
       safe.length ? h("button", {type: "button", id: id + "-more", class: "btn quiet sm", onclick: open}, left ? `${left} more choice${left > 1 ? "s" : ""}…` : "Details…") : null,
-      h("button", {type: "button", id: id + "-ask", class: "btn quiet sm", onclick: () => goalAsk(p, `Help me decide: ${it.title}`,
-        `I have to decide this${it.ws ? ` for workspace ${it.ws}` : ""}: "${it.title}". ${it.text || ""}\nOptions: ${it.actions.map(a => a.label).join("; ") || "a reply in words"}.\nExplain what each choice means and what you recommend. Don't act on it.`)}, "Ask Chief…")]));
+      it.key.startsWith("a:") ? null  // a new message to Chief expires the call it's waiting to run (Core.send)
+        : h("button", {type: "button", id: id + "-ask", class: "btn quiet sm", onclick: () => goalAsk(p, `Help me decide: ${it.title}`,
+          `I have to decide something${it.ws ? ` for workspace ${it.ws}` : ""}. Explain what each choice means and what you recommend. Don't act on it.`,
+          `Options: ${it.actions.map(a => a.label).join("; ") || "a reply in words"}.\nThe decision: "${it.title}". ${it.text || ""}`)}, "Ask Chief…")]));
 }
 const goalPill = k => h("span", {class: "pill lft-" + k}, icon(GOAL_KINDS[k][0], 12, "pg"), GOAL_KINDS[k][1]);
 const goalBar = g => !g.cur.of ? null : h("div", {class: "lftdone", title: `${g.cur.n} of ${g.cur.of} ${g.cur.unit} done`}, h("span", {class: "lftbar", "aria-hidden": "true"}, Array.from({length: g.cur.of}, (_, i) => h("i", {class: i < g.cur.n ? "d" : i === g.cur.n && g.kind === "needs" ? "c" : null}))),
   h("span", {}, `${g.cur.n} of ${g.cur.of} ${g.cur.unit}`));
 const handLabel = g => g.chief.length ? "Hand over the rest" : "Hand to Chief";
 const goalDrive = (g, id) => g.chief.length === g.live.length ? h("span", {}, "Chief") : h("span", {class: "lftdrive"}, g.chief.length ? h("span", {}, `Chief, ${g.chief.length} of ${g.live.length}`) : null,
-  h("button", {type: "button", id, class: "btn sm", "aria-label": `${handLabel(g)}: ${g.title}`, onclick: e => { e.stopPropagation(); const ps = g.live.filter(p => !isFS(p)); fullSend(ps.map(p => p.name), true, ps) }}, handLabel(g)));
+  h("button", {type: "button", id, class: "btn sm", "aria-label": `${handLabel(g)}: ${g.title}`, onclick: e => { e.stopPropagation(); const ps = g.live.filter(p => !g.chief.includes(p)); fullSend(ps.map(p => p.name), true, ps) }}, handLabel(g)));
 function loftConf(){
   const st = fsConfState();
   return h("div", {class: "lftconf"}, h("div", {}, h("span", {id: "lft-confl"}, "Confidence"), h("div", {class: "seg", role: "group", "aria-labelledby": "lft-confl"}, FS_ZONES.map((z, i) =>
@@ -5480,14 +5488,14 @@ const dayOf = ts => { const d = new Date(ts * 1000); return d.toDateString() ===
 function loftShipped(ps){  // this week's merges among the workspaces still here. ponytail: a cleaned-up workspace takes its merge along, so no total is claimed; the journal has them all
   const since = Date.now() / 1000 - 7 * 86400, seen = new Map();
   for (const p of ps) {
-    const ts = arr(p.activity).reduce((m, e) => e?.kind === "merge" && e.ok !== false ? Math.max(m, num(e.ts)) : m, 0) || (p.mr?.state === "merged" ? movedAt(p) : 0), k = mrKey(p) || fsTwin(p);
+    const ts = arr(p.activity).reduce((m, e) => e?.kind === "merge" && e.ok !== false ? Math.max(m, num(e.ts)) : m, 0) || Date.parse(p.mr?.merged_at || "") / 1000 || 0, k = mrKey(p) || fsTwin(p);
     if (gone(p) && ts >= since && !seen.has(k)) seen.set(k, {p, ts});
   }
   return [...seen.values()].sort((a, b) => b.ts - a.ts).slice(0, 8);
 }
 function loftCalls(goals){  // the choices Chief made without you in the last day, a goal that shipped since included
   const since = Date.now() / 1000 - 86400;
-  return goals.flatMap(g => g.every.flatMap(p => arr(p.activity).filter(e => e?.kind === "decided" && num(e.ts) >= since).map(e => ({g, p, e})))).sort((a, b) => num(b.e.ts) - num(a.e.ts));
+  return goals.flatMap(g => g.every.flatMap(p => arr(p.activity).filter(e => e?.kind === "decided" && e.ok !== false && num(e.ts) >= since && fsBy(e, p).startsWith("Chief")).map(e => ({g, p, e})))).sort((a, b) => num(b.e.ts) - num(a.e.ts));
 }
 function renderLoft(main){
   const {all, goals, asks, more, reviews, ps} = loftGoals(), open = ui.goal && goals.find(g => g.every.some(p => fsTwin(p) === ui.goal));
@@ -5519,15 +5527,16 @@ function renderLoft(main){
         calls.length > 3 ? h("button", {type: "button", id: "lft-calls", class: "btn quiet sm", "aria-expanded": String(ui.loftAll), onclick: () => { ui.loftAll = !ui.loftAll; renderMain() }}, ui.loftAll ? "Show fewer" : "Show all") : null),
       h("ul", {class: "lftcalls"}, (ui.loftAll ? calls : calls.slice(0, 3)).map(({g, p, e}, i) => h("li", {title: e.detail || null}, h("div", {}, h("b", {}, cap(short(String(e.summary || "").replace(/^Chief\s+/, ""), 160))), h("span", {class: "muted"}, g.title)),
         h("button", {type: "button", id: "lft-ch-" + i, class: "btn quiet sm", "aria-label": `Change… ${short(String(e.summary || ""), 80)}`, onclick: () => goalAsk(p, `Change this decision: ${e.summary}`,
-          `For workspace ${p.name} you decided on your own: "${e.summary}". ${e.detail || ""}\nI may want this changed. Tell me what the other choices were and what changing it would undo, then ask me which one I want. Don't change anything yet.`)}, "Change…"))))) : null));
+          `I may want to change something you decided on your own for workspace ${p.name}. Tell me what the other choices were and what changing it would undo, then ask me which one I want. Don't change anything yet.`,
+          `What you decided: "${e.summary}". ${e.detail || ""}`)}, "Change…"))))) : null));
 }
 function renderGoal(main, g){
   const more = g.cur.unit === "parts" ? g.cur.of - g.ps.length : 0, asks = g.items, on = g.chief.length;
   main.append(h("div", {class: "lft"},
     h("nav", {class: "lftcrumb", "aria-label": "Breadcrumb"}, h("button", {type: "button", id: "lft-back", class: "btn quiet sm", onclick: () => openGoal(null)}, icon("chevron-left", 14), "Goals")),
     h("header", {class: "lfthead"}, h("div", {}, h("h1", {}, g.title), h("p", {}, g.ps.length > 1 || more ? `Done when ${g.cur.of === 2 ? "both" : `all ${g.cur.of}`} parts are merged` : g.ps[0].mr?.iid ? `Done when ${mrRef(g.ps[0].mr)} is merged` : "Done when its change is merged")),
-      h("div", {class: "lftacts"}, on ? h("button", {type: "button", id: "lft-pause", class: "btn quiet sm", title: "Chief stops driving it. The work stays where it is, in Center", onclick: () => fullSend(g.chief.map(p => p.name), false, g.chief)}, "Take back from Chief") : null,
-        on < g.live.length ? goalDrive({...g, chief: on ? g.chief : []}, "lft-hand") : null,
+      h("div", {class: "lftacts"}, on ? h("button", {type: "button", id: "lft-pause", class: "btn quiet sm", title: "Chief stops driving it. The work stays where it is, in Center", onclick: () => fullSend(g.held.map(p => p.name), false, g.held)}, "Take back from Chief") : null,
+        on < g.live.length ? goalDrive(g, "lft-hand") : null,
         h("button", {type: "button", id: "lft-show", class: "btn sm", onclick: () => { toView(on ? "fullsend" : "overview"); if (on) fsSelect(g.chief[0].name) }}, "Show in Center"))),
     asks.length ? h("div", {class: "lftcards"}, asks.map((it, i) => loftDecision(it, g, !i, true))) : null,
     h("section", {class: "lftsec"}, h("h2", {}, "Parts", goalBar(g)),
@@ -8720,7 +8729,7 @@ function dqAgentItem(p){
       text: String((trustAsking(p) ? a.asking.text : ui.ask[p.name].resp.question) || a.last || "Trust prompt"),  // the trust prompt's own text, as its sheet shows
       meta: `${agentMeta(a.type).name} is waiting on a trust prompt · ${p.name}`, ts: since(a.since) / 1000, ws: p.name, path: p.path,
       actions: [{label: "Open workspace", keep: true, run: () => { dqClose(); openPuck(p) }}]} }
-  const a = p.agent, on = ui.dq.open && dqSel() === "w:" + p.name, st = on ? askState(p) : ui.ask[p.name] || {}, rs = st.resp || {}, menu = rs.kind === "menu";
+  const a = p.agent, on = ui.dq.open && dqSel() === "w:" + p.name, kept = ui.ask[p.name], st = on ? askState(p) : kept && kept.key === askKey(p) ? kept : {}, rs = st.resp || {}, menu = rs.kind === "menu";
   if (on) kickSuggest(p.name);  // its suggested replies, now that it's the one shown
   return {key: "w:" + p.name, sig: [a.since, a.last].join("|"), tier: "agent", glyph: "needs-fill", tone: "--orange", title: mrTitle(p),
     text: String(rs.question || agentAsk(p) || "Waiting on you."), meta: `${agentMeta(a.type).name} is waiting · ${p.name}`, ts: since(a.since) / 1000, ws: p.name, path: p.path,
@@ -8913,6 +8922,7 @@ function dqClose(fromToggle){
   ui.dq = {...ui.dq, open: false, round: null, armed: null, reply: false, back: null, ...(fromToggle === true ? {} : {t: 0})}; render();
   if (backName) ringBack(backName, false);  // the ring, by name: a render may have rebuilt its hex (never scrolled, as before)
   else if (back && back.isConnected && back !== document.body) back.focus({preventScroll: true});
+  else if (back && !back.isConnected && ui.view === "loft" && !ui.page) loftKeys(back.id)?.focus({preventScroll: true});  // a Loft card's button, drawn again under the queue
 }
 function dqToggle(force){
   const now = Date.now(); if (now - ui.dq.t < 300) return; ui.dq.t = now;  // the menu's ⌘⇧U and the page's are one press

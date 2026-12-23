@@ -308,6 +308,7 @@ def queue_to_basement(ui, a):
         return s["upstairs"] and not s["riding"] and s["windows"]["dashboard"]["visible"] and not s["windows"]["terminal"]["visible"]
     down_and_up("dashboard", on_main)
     both_centers_up(ui, a, down_and_up, on_main)
+    new_goal(ui, a)
     l1_ways_down(ui, a, ws, on_a)
     subprocess.run(["tmux", "-L", ui.tmux_socket, "kill-session", "-t", "mc-uitest-dq"], capture_output=True)
     for t in ("dashboard", f"l1:{a}"):  # the board settles before the next step reads it
@@ -456,6 +457,35 @@ def both_centers_up(ui, a, down_and_up, on_main):
     wait(lambda: floors_seen(ui)[a] == (True, False) and on_main(ui.state()), what="up again to L1 a at last, the main Center as it was")
     print("ok  with both Centers up, L1 a's trip leaves the main window's floors be, and the main Center's b, Chief and floor bar go down to the main"
           " Basement and up to the main Center, leaving L1 a's Basement be; another window's palette goes up to it, and palette Go to Basement opens the sidebar")
+
+
+def new_goal(ui, a):
+    """The Loft's "New goal…", by a real click in each Center with its chat hidden: that window's chat opens with the goal started
+    and its composer has the keys, so what's typed next goes on from there; with something written already, a click leaves it be."""
+    seen = lambda who: l1(ui)["main"] if who == "main" else other(l1(ui), a)
+    keys = lambda who: ui.state()["keys"] if who == "main" else seen(who)["keys"]
+    for who, target in (("main", "dashboard"), ("a", f"l1:{a}")):
+        twin = "a" if who == "main" else "main"
+        assert seen(who)["draft"] == "", seen(who)["draft"]
+        was = (seen(twin)["draft"], seen(twin)["chat"]["hidden"])
+        assert ui.action("floorBar", window=target, to="loft")["ok"]
+        ui.wait_for(target, "Boolean(document.getElementById('lft-new')?.offsetWidth)", timeout=10)
+        if not seen(who)["chat"]["hidden"]:
+            assert ui.native_click(target, "#bar [aria-label='Hide the chat']")["ok"]
+        wait(lambda: seen(who)["chat"]["hidden"], what=f"{target}'s chat hidden")
+        for text, want in (("Tidy", "New goal: Tidy"), (" up", "New goal: Tidy up")):  # the second: a draft is there
+            assert ui.action("press", steps=[f"keys@{target}"])["ok"]  # the page has the keys: the click has to move them
+            assert ui.native_click(target, "#lft-new")["ok"]
+            wait(lambda: not seen(who)["chat"]["hidden"] and keys(who) == "text", what=f"New goal… opens {target}'s chat with the keys")
+            time.sleep(0.1)  # a hand's way from the mouse to the keys: the cursor goes after the text a moment after the keys arrive
+            assert ui.action("press", steps=[f"key:{c}@{target}" for c in text])["ok"]
+            wait(lambda: seen(who)["draft"] == want, what=f"{target}'s composer holds {want!r}, not {seen(who)['draft']!r}")
+        assert (seen(twin)["draft"], seen(twin)["chat"]["hidden"]) == was, "the other window's chat is left alone"
+        assert ui.action("press", steps=[f"key:return@{target}"])["ok"]  # sent: the composer is empty again for the steps after this one
+        wait(lambda: seen(who)["draft"] == "" and seen(who)["chat"]["lastMsg"].startswith("Stub Chief reply"), what=f"{target}'s Chief answers the new goal")
+        assert ui.action("floorBar", window=target, to="greenlight")["ok"]
+        ui.wait_for(target, "!document.querySelector('.lft')", timeout=10)
+    print("ok  the Loft's New goal… opens its own window's hidden chat on \"New goal: \" with the keys, and keeps a draft")
 
 
 def l1_ways_down(ui, a, ws, on_a):

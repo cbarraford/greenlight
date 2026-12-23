@@ -296,6 +296,17 @@ extension App {
 
     func setChat(hidden: Bool) { setChat(primaryCenter, hidden: hidden) }
 
+    /// Taking the keys selects the composer's text, so the next key would replace the draft: once `chat`'s field has them, its cursor
+    /// goes after the text. SwiftUI hands the keys over in a later update, so it looks again for up to a second.
+    static func cursorToEnd(in chat: NSView, tries: Int = 50) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) { [weak chat] in
+            guard let chat else { return }
+            if let tv = chat.window?.firstResponder as? NSTextView, tv.isDescendant(of: chat) {
+                tv.setSelectedRange(NSRange(location: (tv.string as NSString).length, length: 0))
+            } else if tries > 1 { cursorToEnd(in: chat, tries: tries - 1) }
+        }
+    }
+
     func popChat(_ center: CenterWindowController, out: Bool) {
         if !center.core.prompting { center.core.hint = "" }  // the pop knob moves out from under the cursor: no hover-exit comes
         center.core.chatOut = out

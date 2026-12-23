@@ -168,6 +168,7 @@ extension App {
             setChat(target, hidden: false)
             if chief.input.isEmpty { chief.input = "New goal: " }
             chief.typeTick += 1
+            App.cursorToEnd(in: target.chat)
 
         case .queue:
             lastQueue = Date(); greenlight.inboxOpen = false  // the page opened its own queue on ⌘⇧U or the bell: close the native inbox and dedupe the menu key
