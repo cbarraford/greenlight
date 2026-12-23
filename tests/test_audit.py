@@ -1609,6 +1609,7 @@ with mock.patch.object(audit, "refresh_stale_scan", return_value=_push_row), \
      mock.patch.object(audit, "_execute_push_gate", return_value=0) as _plain_push, \
      mock.patch.object(_lg, "run", return_value={"ok": True, "complete": True, "untrusted": False, "checks": []}):
     assert audit._cmd_gate_push(wt, None, True, False) == 4 and _plain_peer.call_count == 2 and not _plain_push.called
+assert all(c.kwargs.get("refresh") is True for c in _plain_peer.call_args_list)  # a cached board could miss the takeover
 # A copy that isn't in Full send here doesn't push either while another host drives the PR, and nothing is audited for it
 with mock.patch.object(audit, "refresh_stale_scan", return_value=_push_row), \
      mock.patch.object(fullsend, "generation", return_value=""), \

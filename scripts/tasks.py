@@ -1933,9 +1933,10 @@ def check(
     rows: the whole scan (last.json's rows). full: a full tick (a micro-tick never decides a workspace is gone).
     only: a micro-tick's own rows: only tasks about them are looked at. skip: rows held back (e.g. peer-driven PRs):
     tasks about them are skipped so this host never asks about them (a time: reminder still fires: only this host has
-    it). Every looked-at task's done_when and movement are tested on the rows each tick (free); a task whose next_check passed also gets forge lookups, System One (`manual`,
-    daily) and the stall/gone check. ping(text, key, ws, kind), forge(kind, project, number, forge) -> state,
-    judge(state, question) -> {value, prob} and resolve(key, why) come from orchestrate.py (left out: that part is skipped)."""
+    it). Every looked-at task's done_when and movement are tested on the rows each tick (free); a task whose next_check
+    passed also gets forge lookups, System One (`manual`, daily) and the stall/gone check. ping(text, key, ws, kind),
+    forge(kind, project, number, forge) -> state, judge(state, question) -> {value, prob} and resolve(key, why) come
+    from orchestrate.py (left out: that part is skipped)."""
     all_recs = load()
     _settle_closed_asks(all_recs, resolve)
     active = [t for t in all_recs if t.get("status") in ACTIVE_STATUSES]
