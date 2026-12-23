@@ -1063,6 +1063,9 @@ def main():
         ui.wait_for(f"l1:{c}", "Boolean(document.querySelector('.lft h1'))", timeout=10)
         assert ui.native_click("dashboard", "#bar .seg button[data-view=list]")["ok"]
         ui.wait_for("dashboard", "ui.view === 'list'", timeout=10)
+        for t in (f"l1:{c}", "dashboard"):  # each page saves its view a moment later (longer in a covered window): saved before the quit
+            assert ui.eval(t, "(mc.flushState(), true)")["result"] is True
+        time.sleep(0.4)
         ui.relaunch(keep_tmux=True)  # as a real quit, the Basements' shells live on in tmux
         assert {s: born(s) for s in a_sessions + b_sessions} == was_born, "the relaunch's quit ended the L1 Basements' shells"
         wait(lambda: l1(ui)["projectsLoaded"], what="the projects list after relaunch")

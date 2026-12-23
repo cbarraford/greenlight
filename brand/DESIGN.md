@@ -797,7 +797,7 @@ The board is Greenlight's signature view: one hex per workspace, sized by urgenc
 
 ### 10.14 Toast and tooltip
 - **Toast:**
-  - Bottom-centre, 8px above the footer. `bg.raised` inverted, i.e. `fg.default` background with `bg.canvas` text: the one inverted surface, so it reads as transient.
+  - Bottom-centre, 8px above the footer; where it would cover the Full send box, 8px above the box. `bg.raised` inverted, i.e. `fg.default` background with `bg.canvas` text: the one inverted surface, so it reads as transient.
   - Radius `md`, `label`, at most 1 quiet action plus close. Enters at `base`/`out`, rising 8px.
   - Lasts 5s, or 10s with an action, paused on hover. The error tone adds the crashed glyph; it never turns the toast red.
 - **Tooltip:**

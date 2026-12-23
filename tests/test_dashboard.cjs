@@ -1876,6 +1876,19 @@ test("full send: at a 480px page with the parked rail out, the ⌘-click toast s
   assert.ok(l >= 16 && r <= vw - 16, `the toast runs past the window: ${l}–${r} in ${vw}`);
   assert.equal(cut, false, "the toast's line is cut off: the toast was squeezed to the map's width");
 });
+test("full send: the toast leaves the Full send box clear, so a click right after handing one over opens it", async page => {
+  await page.evaluate(() => { window.__rz = new Promise(r => addEventListener("resize", () => setTimeout(r, 61), {once: true})) });
+  await page.setViewportSize({width: 787, height: 760}); await page.evaluate(() => window.__rz);
+  await page.evaluate(ps => mc.update({ts: 2, scanned: 2, pucks: ps}), [puck("ws-a", "Ship it", "working"), puck("ws-b", "Later", "working")]);
+  await page.click("#main .cell[data-name='ws-a']", {modifiers: ["Meta"]});
+  await page.waitForSelector(".toast"); await page.waitForSelector("#fsbox:not([hidden])");
+  const [t, b] = await page.evaluate(() => [".toast", "#fsbox"].map(s => { const e = document.querySelector(s); e.getAnimations().forEach(a => a.finish()); const r = e.getBoundingClientRect(); return {l: r.left, r: r.right, t: r.top, b: r.bottom} }));
+  assert.ok(t.r > b.l && t.l < b.r, "the toast isn't wide enough here to reach the box: this checks nothing");
+  assert.ok(t.b <= b.t, `the toast covers the Full send box: ${JSON.stringify([t, b])}`);
+  const at = await page.locator("#fsbox").boundingBox();
+  await page.mouse.click(at.x + at.width / 2, at.y + at.height / 2);  // a plain click there, no waiting for the toast to go
+  assert.equal(await page.evaluate(() => ui.view), "fullsend");
+});
 test("full send: a double ⌘-click sends only the hex aimed at, not the neighbour that slides under the pointer (#419)", async page => {
   await page.evaluate(ps => mc.update({ts: 2, scanned: 2, pucks: ps}), ["ws-a", "ws-b", "ws-c", "ws-d", "ws-e", "ws-f"].map((n, i) => ({...puck(n, n, "working"), step: "s" + i})));  // a step each: no stack
   const box = await page.locator("#main .cell[data-name='ws-a']").boundingBox();

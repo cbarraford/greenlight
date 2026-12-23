@@ -7742,8 +7742,10 @@ function syncSheet(){  // keep the open sheet mounted across renders so .sheet's
 function syncToast(){
   const d = ui.toast.done, key = d ? JSON.stringify(d) : "", old = document.querySelector(".toast");
   if (!key) { if (old) old.remove(); return }
-  const place = el => { const m = document.getElementById("main").getBoundingClientRect(), half = el.offsetWidth / 2; el.style.bottom = `${innerHeight - m.bottom + 12}px`;
-    el.style.left = `${Math.min(Math.max(m.left + m.width / 2, 16 + half), innerWidth - 16 - half)}px` };  // centred on the map, but 16px clear of both window edges: the parked rail moves the map's centre off the window's
+  const place = el => { const m = document.getElementById("main").getBoundingClientRect(), half = el.offsetWidth / 2, x = Math.min(Math.max(m.left + m.width / 2, 16 + half), innerWidth - 16 - half);
+    const fb = document.getElementById("fsbox"), b = fb && !fb.hidden && fb.getBoundingClientRect(), lift = b && x + half + 8 > b.left && x - half - 8 < b.right;  // the Full send box is the way in: a toast that would cover it sits above it
+    el.style.bottom = `${innerHeight - (lift ? b.top - 8 : m.bottom - 12)}px`;
+    el.style.left = `${x}px` };  // centred on the map, but 16px clear of both window edges: the parked rail moves the map's centre off the window's
   if (old && old._toastKey === key) { place(old); return }
   if (old) old.remove();
   const t = toastEl(); if (!t) return;
@@ -8474,7 +8476,7 @@ document.addEventListener("pointerdown", e => {
         hexEl(it, DOCK_R, {num: "", sub: "", stacked: !!it.members, dock: true}),
         h("span", {class: "dlab", style: `height:${2 * DOCK_R}px`}, it.members ? `×${it.members.length}` : it.mr && it.mr.iid ? mrRef(it.mr) : "")), say)};
       ui.drag.fs = !out && !unpark && !auto;  // a hex, row or stack off the board can go to Chief; the chat's chips and the parked can't
-      document.body.append(ui.drag.ghost); document.body.classList.add("dragging"); document.body.classList.toggle("fsdrag", ui.drag.fs); renderDock(); renderPark(); renderFsBox();
+      document.body.append(ui.drag.ghost); document.body.classList.add("dragging"); document.body.classList.toggle("fsdrag", ui.drag.fs); renderDock(); renderPark(); renderFsBox(); syncToast();
     }
     const gw = ui.drag.ghost.offsetWidth || 160, flip = ev.clientX - DOCK_R + gw > innerWidth - 8;  // the hex stays under the pointer; near the right edge its caption goes to its left
     ui.drag.ghost.classList.toggle("flip", flip);
@@ -8495,12 +8497,12 @@ document.addEventListener("pointerdown", e => {
   const cancelDrag = () => {
     off();
     if (!ui.drag) return;
-    ui.drag.ghost.remove(); ui.drag = null; dead = true; document.body.classList.remove("dragging", "dockhot", "parkhot", "fsdrag", "fshot"); renderDock(); renderPark(); renderFsBox();
+    ui.drag.ghost.remove(); ui.drag = null; dead = true; document.body.classList.remove("dragging", "dockhot", "parkhot", "fsdrag", "fshot"); renderDock(); renderPark(); renderFsBox(); syncToast();
   };
   const esc = ev => {  // Esc drops it back where it came from: nothing moves
     if (ev.key !== "Escape" || !ui.drag) return;
     ev.preventDefault(); ev.stopImmediatePropagation(); removeEventListener("pointermove", move);
-    ui.drag.ghost.remove(); ui.drag = null; dead = true; document.body.classList.remove("dragging", "dockhot", "parkhot", "fsdrag", "fshot"); renderDock(); renderPark(); renderFsBox();
+    ui.drag.ghost.remove(); ui.drag = null; dead = true; document.body.classList.remove("dragging", "dockhot", "parkhot", "fsdrag", "fshot"); renderDock(); renderPark(); renderFsBox(); syncToast();
   };
   const up = () => {
     off();

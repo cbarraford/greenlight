@@ -2328,6 +2328,8 @@ def verify_board_click_modifiers(ui: uitest.UITestSession, shot_dir: Path) -> No
     # second ⌘⌥-click hit the card.
     rescan(ui)
     ui.wait_for("dashboard", "(ui.raw?.pucks || []).length >= 2 && ui.raw.pucks.every(p => p.step === 'freeform')", timeout=30)
+    # Re-sorted, the hexes slide to their new places: a click on the way lands on whichever is passing, or leaves its card open.
+    ui.wait_for("dashboard", "!oneShots(document.getElementById('main')).length", timeout=10)
     name = ui.eval("dashboard", "document.querySelector('#main .cell[data-dock]').dataset.dock")["result"]
     hexsel, rowsel = f'#main .cell[data-dock="{name}"]', f'.lrow[data-dock="{name}"] .lmain'
     try:
