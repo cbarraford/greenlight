@@ -2840,7 +2840,7 @@ def _reusable_scan(asked, waited, asked_ns=None, clock=None):
     if not isinstance(done, dict) or not whole or last.get("scan_id") != done.get("scan_id"):
         return None
     odd = done.get("odd", ())  # the rows that scan itself couldn't show: any other is damaged since
-    if odd is not None and any(not _showable(r) and r["id"] not in odd for r in last["rows"]):
+    if odd is not None and any(not _showable(r) and not (isinstance(odd, list) and r["id"] in odd) for r in last["rows"]):
         return None
     finished = float(done.get("finished") or 0)
     fresh = float(CONFIG.get("scan_fresh_secs", 0) or 0)

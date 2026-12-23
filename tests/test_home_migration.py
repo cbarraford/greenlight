@@ -333,6 +333,11 @@ def test_a_reused_scan_may_miss_only_what_it_never_had(gl_home):
     for rows, reused in (([whole, odd], True), ([whole | {"name": None}, odd], False)):
         (gl_home / "last.json").write_text(json.dumps({"scan_id": "s", "rows": rows}))
         assert bool(greenlight._reusable_scan(0, True)) is reused
+    done = json.loads((gl_home / "scan.done").read_text())
+    (gl_home / "last.json").write_text(json.dumps({"scan_id": "s", "rows": [whole, odd]}))
+    for bad in (7, True, "abc", {"b": 1}):  # a damaged list excuses nothing, and crashes nothing
+        (gl_home / "scan.done").write_text(json.dumps(done | {"odd": bad}))
+        assert greenlight._reusable_scan(0, True) is None, bad
 
 
 @pytest.mark.parametrize("home", ["2026-12"], indirect=True)
