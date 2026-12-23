@@ -46,6 +46,11 @@ final class DashboardStreamCoordinator {
     private var treesPublishGen: UInt64 = 0
     private var dashFlushGen: UInt64 = 0
     private var treesFlushGen: UInt64 = 0
+    private var pendingFullDashPublish = false
+    private var pendingServerPanes: Any?
+    private var pendingLocalPanes: Any?
+    private var pendingServerPaneEvents: [[String: Any]] = []
+    private var pendingLocalPaneEvents: [[String: Any]] = []
     var serverRestartBackoff = StreamRestartBackoff()
     var localRestartBackoff = StreamRestartBackoff()
     var serverStaleFetches = 0
@@ -93,12 +98,13 @@ final class DashboardStreamCoordinator {
         if server || local { pushTrees(server: server, local: local) }
     }
 
-    /// Pure visibility policy: detached views (`!hasWindow`) or hidden windows are never visible;
-    /// in production (`!testMode`), occluded windows and display-sleep (`!screenOn`) also count as not visible.
+    /// Pure visibility policy: detached views (`!hasWindow`) are never visible;
+    /// in production (`!testMode`), hidden/occluded windows and display-sleep (`!screenOn`) also count as not visible.
+    /// In `--uitest` (`testMode == true`), mounted windows stay deliverable so tests can inspect background/closed floors.
     static func webVisible(hasWindow: Bool, windowVisible: Bool, occluded: Bool, screenOn: Bool, testMode: Bool) -> Bool {
-        guard hasWindow, windowVisible else { return false }
+        guard hasWindow else { return false }
         if testMode { return true }
-        return !occluded && screenOn
+        return windowVisible && !occluded && screenOn
     }
 
     func isWebVisible(_ w: WKWebView) -> Bool {
@@ -434,7 +440,8 @@ final class DashboardStreamCoordinator {
     func publishDashSnap(heartbeat: Bool = false) {
         guard let app else { return }
         Diag.enter("publishDashSnap"); defer { Diag.leave() }
-        let compact = heartbeat && dashSnapObj != nil
+        if !heartbeat { pendingFullDashPublish = true }
+        let compact = heartbeat && dashSnapObj != nil && !pendingFullDashPublish
         let hasVisibleDash = app.webs.contains { app.readyDash.contains(ObjectIdentifier($0)) && isWebVisible($0) }
         // Full snapshots keep dashSnapJSON warm for instant reveal; compact heartbeats only need patch JSON if a dashboard is visible.
         let needEncode = !compact || hasVisibleDash
@@ -477,9 +484,11 @@ final class DashboardStreamCoordinator {
 
     private func applyPublishedDashSnap(obj: [String: Any], js: ValidatedJSON?, metrics: [String: [String: Any]]?, compact: Bool) {
         guard let app else { return }
+        dashFlushGen &+= 1  // invalidate any older in-flight flushDirtyWebs encode
         if compact {
             dashSnapJSON = nil  // a newly ready or revealed window must replay the updated full object
         } else {
+            pendingFullDashPublish = false
             app.indexSnapshotHosts(obj, fallbackHost: host)
             dashSnapJSON = js
         }
@@ -491,31 +500,33 @@ final class DashboardStreamCoordinator {
         app.updateDashboardWork(rows)
         app.syncGlance(pucks: rows, usage: obj["usage"] as? [[String: Any]], refreshPucks: rows != nil)
         if rows != nil && (app.greenlight.inboxOpen || app.glancePop?.isShown == true) { app.greenlight.objectWillChange.send() }
+        var needFlush = false
         for w in app.webs where app.readyDash.contains(ObjectIdentifier(w)) {
             let id = ObjectIdentifier(w)
             if isWebVisible(w) {
                 if compact {
                     if dirtyDashWebs.contains(id) {
                         // A window revealed after missing an earlier full snapshot must receive the full state, not just a heartbeat patch.
-                        flushDirtyWebs()
+                        needFlush = true
                     } else if let js {
                         dirtyDashWebs.remove(id)
                         w.dashboardJS.heartbeat(js)
                     } else {
                         dirtyDashWebs.insert(id)
-                        flushDirtyWebs()
+                        needFlush = true
                     }
                 } else if let js {
                     dirtyDashWebs.remove(id)
                     w.dashboardJS.update(js)
                 } else {
                     dirtyDashWebs.insert(id)
-                    flushDirtyWebs()
+                    needFlush = true
                 }
             } else {
                 dirtyDashWebs.insert(id)
             }
         }
+        if needFlush { flushDirtyWebs() }
     }
 
     /// Applies freshly fetched usage from `sourceHost` to both Center and Basement caches and republishes immediately.
@@ -840,19 +851,54 @@ final class DashboardStreamCoordinator {
         return (obj, js, hm)
     }
 
+    private static func hasUrgentTreesPayload(_ obj: [String: Any]) -> Bool {
+        if let panes = obj["panes"] as? [Any], !panes.isEmpty { return true }
+        if let panes = obj["panes"] as? [String: Any], !panes.isEmpty { return true }
+        if let events = obj["pane_events"] as? [[String: Any]], !events.isEmpty { return true }
+        if let trees = obj["trees"] as? [[String: Any]] {
+            for t in trees {
+                if let auto = t["auto"] as? [Any], !auto.isEmpty { return true }
+                if let auto = t["auto"] as? [String: Any], !auto.isEmpty { return true }
+            }
+        }
+        return false
+    }
+
     func publishTrees() {
         guard let app else { return }
         Diag.enter("publishTrees"); defer { Diag.leave() }
-        // Capture & consume one-shot pane states/events synchronously on main before offloading merge + JSON encode.
-        let srvSnap = serverTreesObj
-        let locSnap = localTreesObj
+        // Accumulate one-shot pane states/events until a publish actually applies on main so an async supersede never drops them.
         let openWins = Set(app.termWins.keys)
-        if let p = srvSnap?["panes"] { app.paneReplay.add(p) }
-        if let p = locSnap?["panes"] { app.paneReplay.add(p) }
-        if let pe = srvSnap?["pane_events"] { app.paneReplay.hold(pe, open: openWins) }
-        if let pe = locSnap?["pane_events"] { app.paneReplay.hold(pe, open: openWins) }
-        serverTreesObj?["panes"] = nil; localTreesObj?["panes"] = nil
-        serverTreesObj?["pane_events"] = nil; localTreesObj?["pane_events"] = nil
+        if let p = serverTreesObj?["panes"] {
+            app.paneReplay.add(p)
+            pendingServerPanes = p
+            serverTreesObj?["panes"] = nil
+        }
+        if let p = localTreesObj?["panes"] {
+            app.paneReplay.add(p)
+            pendingLocalPanes = p
+            localTreesObj?["panes"] = nil
+        }
+        if let pe = serverTreesObj?["pane_events"] {
+            app.paneReplay.hold(pe, open: openWins)
+            if let list = pe as? [[String: Any]] { pendingServerPaneEvents.append(contentsOf: list) }
+            serverTreesObj?["pane_events"] = nil
+        }
+        if let pe = localTreesObj?["pane_events"] {
+            app.paneReplay.hold(pe, open: openWins)
+            if let list = pe as? [[String: Any]] { pendingLocalPaneEvents.append(contentsOf: list) }
+            localTreesObj?["pane_events"] = nil
+        }
+        var srvSnap = serverTreesObj
+        if srvSnap != nil {
+            if let p = pendingServerPanes { srvSnap?["panes"] = p }
+            if !pendingServerPaneEvents.isEmpty { srvSnap?["pane_events"] = pendingServerPaneEvents }
+        }
+        var locSnap = localTreesObj
+        if locSnap != nil {
+            if let p = pendingLocalPanes { locSnap?["panes"] = p }
+            if !pendingLocalPaneEvents.isEmpty { locSnap?["pane_events"] = pendingLocalPaneEvents }
+        }
 
         let merge = !isLocalHost(host)
         let primaryHost = host
@@ -900,13 +946,19 @@ final class DashboardStreamCoordinator {
 
     private func applyPublishedTrees(obj: [String: Any]?, js: ValidatedJSON?, hm: [String: [String: Any]]?) {
         guard let app else { return }
+        treesFlushGen &+= 1  // invalidate any older in-flight flushDirtyWebs encode
         if let obj, let js {
+            pendingServerPanes = nil
+            pendingLocalPanes = nil
+            pendingServerPaneEvents.removeAll()
+            pendingLocalPaneEvents.removeAll()
             lastTreesObj = obj; lastTreesJSON = js
             if let hm { syncHostMetrics(hm) }
             app.refreshProjects()
+            let urgent = Self.hasUrgentTreesPayload(obj)
             for w in app.termWebs {
                 let id = ObjectIdentifier(w)
-                if isWebVisible(w) {
+                if urgent || isWebVisible(w) {
                     dirtyTermWebs.remove(id)
                     w.terminalJS.workspaces(js)
                 } else {

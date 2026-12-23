@@ -618,9 +618,8 @@ def _seed_from_last(repo, path, branch, iids, tip, now):
             return [{"label": label, "iid": iid, "state": "open", "sha": mr.get("sha"),
                      "merged_at": None, "target": mr.get("target_branch")}]
         return None
-    if state == "merged" and mr.get("sha"):
-        return [{"label": label, "iid": iid, "state": "merged", "sha": mr.get("sha"),
-                 "merged_at": _ms(mr.get("merged_at")), "target": mr.get("target_branch")}]
+    # Never seed destructive "merged"/"closed" states from last.json: a follow-up PR may have
+    # been opened on the same branch since the last scan, so deletion candidates always check live.
     return None
 
 

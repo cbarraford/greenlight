@@ -1497,9 +1497,12 @@ def test_cleanup_seeds_from_fresh_last_json_and_mr_cache(gl_home):
 
     assert _evaluate(world, {"path": "/w/open", "branch": "refs/heads/feat-open", "linkedPR": 10}, _gh_repo()) == ("keep", "MR #10 is open")
     assert _evaluate(world, {"path": "/w/rev", "branch": "refs/heads/mr-11", "linkedPR": 11}, _gh_repo()) == ("keep", "MR #11 is open")
-    assert _evaluate(world, {"path": "/w/merged", "branch": "refs/heads/feat-merged", "linkedPR": 12}, _gh_repo()) == ("candidate", "MR #12 merged")
     assert _evaluate(world, {"path": "/w/wip", "branch": "refs/heads/wip-local"}, _gh_repo()) == ("keep", "no MR/PR, branch not merged")
     assert [c for c in world.calls if c[0] == "gh"] == []
+
+    # Cached state=="merged" in last.json must still verify live before destructive deletion
+    assert _evaluate(world, {"path": "/w/merged", "branch": "refs/heads/feat-merged", "linkedPR": 12}, _gh_repo()) == ("candidate", "MR #12 merged")
+    assert any(c[0] == "gh" for c in world.calls)
 
     # Seeding from mr_cache.json alone (without last.json) also makes 0 gh calls
     (gl_home / "last.json").unlink()
@@ -1577,3 +1580,17 @@ def test_cleanup_seed_safety_fallbacks(gl_home, monkeypatch):
     world.calls.clear()
     assert _evaluate(world, {"path": "/w/just-merged", "branch": "refs/heads/just-merged", "linkedPR": 20}, _gh_repo()) == ("candidate", "MR #20 merged")
     assert any(c[0] == "gh" for c in world.calls)
+
+    # 5. Cached merged PR in last.json still queries live so a newly opened follow-up PR on the same branch is never deleted
+    pr_followup = _gh_pr(22, "OPEN", "just-merged", head_oid="h22") | {"author": {"login": "gh-me"}}
+    world2 = _gh_world([pr_followup, pr_merged])
+    world2.tree("/w/just-merged", tip="h22", merge="just-merged")
+    (gl_home / "last.json").write_text(json.dumps({
+        "ts": now - 2,
+        "rows": [{"path": "/w/just-merged", "project": "octo/app", "forge": "github", "branch": "just-merged",
+                  "next": {"step": "done", "owner": "done"},
+                  "mr": {"iid": 20, "state": "merged", "role": "author", "sha": "h20", "target_branch": "main"}}],
+    }))
+    cleanup.clear_caches()
+    assert _evaluate(world2, {"path": "/w/just-merged", "branch": "refs/heads/just-merged"}, _gh_repo()) == ("keep", "MR #22 is open")
+    assert any(c[0] == "gh" for c in world2.calls)

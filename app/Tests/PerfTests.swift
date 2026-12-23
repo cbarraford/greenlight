@@ -1061,7 +1061,7 @@ func runPerfOfflineUnitTests(check: (String, Bool) -> Void) {
         check("perf: stale dash.py trees fetches back off 30s->60s->300s and reset when stream frames resume",
               treesBackoffSchedule && f1 && skippedAt45 && f2 && skippedAt120 && f3 && resetOnFrame)
 
-        // 14d. Off-main-thread async publishDashSnap & publishTrees on streamParseQ
+        // 14d. Off-main-thread async publishDashSnap & publishTrees on streamParseQ (incl. heartbeat supersede & one-shot pane_events preservation)
         let asyncApp = App()
         asyncApp.dashStream.asyncPublish = true
         asyncApp.dashFrame(#"{"kind":"full","seq":1,"rev":"a1","basement_rev":"b1","ts":500,"pucks":[{"name":"ws-async"}],"basement":{"trees":[{"path":"/w/async"}],"ts":500}}"#, server: true)
@@ -1073,7 +1073,26 @@ func runPerfOfflineUnitTests(check: (String, Bool) -> Void) {
             && asyncApp.dashSnapJSON?.text.contains("ws-async") == true
             && (asyncApp.lastTreesObj?["trees"] as? [[String: Any]])?.first?["path"] as? String == "/w/async"
             && asyncApp.dashStream.lastTreesJSON?.text.contains("async") == true
-        check("perf: asyncPublish offloads mergeSnapshots/treesToPublish + encodeJSONLiteral onto streamParseQ cleanly", asyncOk)
+        // Superseding an in-flight full board delta with an immediate heartbeat must still publish the full pucks (never drop to compact)
+        asyncApp.dashFrame(#"{"kind":"delta","seq":2,"base_seq":1,"rev":"a2","basement_rev":"b1","ts":505,"pucks":[{"name":"ws-after-hb"}]}"#, server: true)
+        asyncApp.dashFrame(#"{"kind":"heartbeat","seq":3,"base_seq":2,"rev":"a2","basement_rev":"b1","ts":506}"#, server: true)
+        let hbDeadline = Date().addingTimeInterval(3.0)
+        while ((asyncApp.dashSnapObj?["pucks"] as? [[String: Any]])?.first?["name"] as? String != "ws-after-hb") && Date() < hbDeadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        let hbPreservedFull = (asyncApp.dashSnapObj?["pucks"] as? [[String: Any]])?.first?["name"] as? String == "ws-after-hb"
+        // Superseding an in-flight publishTrees that carries one-shot pane_events must preserve those events on the winning publish
+        asyncApp.dashStream.serverTreesObj = ["trees": [["path": "/w/ev"]], "ts": 510, "pane_events": [["kind": "bell", "session": "mc-ev"]]]
+        asyncApp.dashStream.publishTrees()
+        asyncApp.dashStream.serverTreesObj = ["trees": [["path": "/w/ev2"]], "ts": 511]
+        asyncApp.dashStream.publishTrees()
+        let evDeadline = Date().addingTimeInterval(3.0)
+        while ((asyncApp.lastTreesObj?["trees"] as? [[String: Any]])?.first?["path"] as? String != "/w/ev2") && Date() < evDeadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        let preservedEvents = ((asyncApp.lastTreesObj?["pane_events"] as? [[String: Any]])?.first?["session"] as? String) == "mc-ev"
+        check("perf: asyncPublish offloads mergeSnapshots/treesToPublish + encodeJSONLiteral and preserves full updates & pane_events across supersedes",
+              asyncOk && hbPreservedFull && preservedEvents)
 
         // 14e. DashStreamState accepts board snapshots omitting mr.verify.thumbs without triggering resync loops
         var noThumbsSt = DashStreamState()
@@ -1130,13 +1149,15 @@ func runPerfOfflineUnitTests(check: (String, Bool) -> Void) {
         canvas.draw("stage.text", ["md": "hello"])
         canvas.collapsed = true
         canvas.evictIfHidden()
-        let canvasBlanked = canvas.blanked && canvas.has && !canvas.markdown.isEmpty
+        // Wait briefly for about:blank loadHTMLString("", baseURL: nil) to finish and confirm StageNav never marks blank ready
+        RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+        let blankStaysNotReady = canvas.blanked && canvas.has && !canvas.markdown.isEmpty && !canvas.isStageReady && canvas.queued == 1
         canvas.collapsed = false
         let canvasRestored = !canvas.blanked && canvas.has
         canvas.reset()
         let canvasResetBlank = canvas.blanked && !canvas.has
-        check("perf: memory pressure evicts standbyTermWeb and hidden/reset ChatCanvas blanks and restores cleanly",
-              hadEvictWork && standbyEvicted && canvasBlanked && canvasRestored && canvasResetBlank)
+        check("perf: memory pressure evicts standbyTermWeb and hidden/reset ChatCanvas blanks without marking about:blank ready",
+              hadEvictWork && standbyEvicted && blankStaysNotReady && canvasRestored && canvasResetBlank)
 
         // 14h. TermBridgePool warm shell priming on ready and auto-replenishment after open()
         let readyLocal = TermBridgePool.readyWarmHint(hostKey: "local", primaryHost: "devbox", lastWarm: nil)
@@ -1174,16 +1195,23 @@ func runPerfOfflineUnitTests(check: (String, Bool) -> Void) {
         let afterAppend = ring.snapshot { "never" }
         let ringEvictOk = afterAppend.count == 200 && (afterAppend.first?["line"] as? Int) == 11
             && (afterAppend.last?["line"] as? Int) == 999 && ring.diskReads == 1
+        var ring2 = Diag.JsErrorRing()
+        ring2.append(["kind": "js_error", "page": "dashboard", "line": 88, "ts": 200.0])
+        let mergedSnap = ring2.snapshot { #"{"kind":"js_error","page":"dashboard","line":12,"ts":100.0}"# }
+        let mergedSecond = ring2.snapshot { "never-read-twice" }
+        let mergedOk = mergedSnap.count == 2 && (mergedSnap.first?["line"] as? Int) == 12
+            && (mergedSnap.last?["line"] as? Int) == 88 && mergedSecond.count == 2 && ring2.diskReads == 1
         Diag.resetJsErrorRingForTesting()
         Diag.event("js_error", ["page": "dashboard", "line": 77, "col": 3])
-        var liveRingCount = 0, liveDiskReads = -1
+        var liveRingCount = 0
         Diag.q.sync {
+            _ = Diag.recentJsErrorsOnQueue()
             let errs = Diag.recentJsErrorsOnQueue()
             liveRingCount = errs.count
         }
-        liveDiskReads = Diag.jsErrorRingDiskReadsForTesting()
+        let liveDiskReads = Diag.jsErrorRingDiskReadsForTesting()
         check("perf: Diag suppresses screen-off hangs and serves js_error events from a 200-entry ring buffer without re-reading disk",
-              hangFilterOk && coldSeedOk && ringEvictOk && liveRingCount == 1 && liveDiskReads == 0)
+              hangFilterOk && coldSeedOk && ringEvictOk && mergedOk && liveRingCount >= 1 && liveDiskReads == 1)
 
         // 14j. themeVars() revision caching (zero rebuilds on steady-state ticks, immediate rebuild on theme/accent/color changes)
         let savedAccent = accentName, savedTheme = themeName, savedCustom = customColors

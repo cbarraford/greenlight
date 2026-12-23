@@ -3980,22 +3980,19 @@ function renderOverview(main, prevCells){
     const WW = Math.max(W0, w + 32), HH = Math.max(H0, ht + 32), ml = (WW - w) / 2, mt = (HH - ht) / 2;
     const wrapCls = "fieldwrap" + (ui.openStack ? " stackopen" : "") + (items.some(p => ui.picked.has(p.name) || (p.members || []).some(m => ui.picked.has(m.name))) ? " picking" : "");
     const whoFlag = !!(st && st.dup && R < 50);
-    let anyChanged = !prevWrap || prevWrap.className !== wrapCls || prevWrap.style.width !== `${WW}px` || prevWrap.style.height !== `${HH}px` || prevWrap.childElementCount !== items.length;
     const nextItems = items.map((p, k) => {
       const x = ml + pos[k].x, y = mt + pos[k].y;
-      if (p.members) { anyChanged = true; return stackFan(p, x, y, R, WW, HH) }
+      if (p.members) return stackFan(p, x, y, R, WW, HH);
       const cls = `cell${matches(p) ? "" : " dim"}${ui.picked.has(p.name) ? " picked" : ""}${inDock(p) ? " indock" : ""}`;
       const sig = cellSig(p, R, whoFlag), cached = prevCells && prevCells.get(hexKey(p));
       if (cached && cached._cellSig === sig) {
         dockable(p);
         cached._p = p;
-        if (cached.className !== cls) { cached.className = cls; anyChanged = true }
-        if (cached._x !== x || cached._y !== y) anyChanged = true;
+        if (cached.className !== cls) cached.className = cls;
         cached.style.left = `${x - R}px`; cached.style.top = `${y - R}px`;
         cached._x = x; cached._y = y;
         return cached;
       }
-      anyChanged = true;
       const el = h("div", {class: cls, "data-name": p.name,
  "data-dock": dockable(p), "data-host": p._runHost || null, style:`left:${x - R}px;top:${y - R}px`,
         "aria-label": p.asked ? `${p.name}, ${p.why}` : `${p.name}, ${STATE[faceOf(p)].label}${boardState(p) !== faceOf(p) ? `, ${STATE[boardState(p)].label}` : ""}: ${p.action || p.why}`, onclick: () => { const cp = el._p; if (ui.picked.has(cp.name)) unpick(); openPuck(cp) }, role:"button", tabindex:"0",
@@ -4006,13 +4003,8 @@ function renderOverview(main, prevCells){
       return el;
     });
     prevCells = null;  // the hexes' handlers close over it: kept, each redraw would hold the board before it
-    if (anyChanged) {
-      wrap = h("div", {class: wrapCls, style:`width:${WW}px;height:${HH}px;--hph:${-Math.round(performance.now() % 1400)}ms`});
-      wrap.append(...nextItems);
-    } else {
-      wrap = prevWrap;
-      reconcileList(wrap, nextItems);
-    }
+    wrap = h("div", {class: wrapCls, style:`width:${WW}px;height:${HH}px;--hph:${-Math.round(performance.now() % 1400)}ms`});
+    wrap.append(...nextItems);
   } else if (prevWrap) prevWrap.remove();
   reconcileList(main, [strip, head, wrap, shelfEl].filter(Boolean));
   if (main.clientWidth < cw && !main.style.overflowY) {
@@ -4607,7 +4599,7 @@ function fsRowSig(p, primary){
   return JSON.stringify([
     p.name, p._runHost || "", p.path || "", sel, fsNeeds(p), !!primary, g, fsWhere(p), now, p.why || "",
     !!(p.full_send_status || fsChecking(p)), n, done, cur, off, fsStepNow(p), since,
-    ask, e ? [e.state, ansSay(e), e.text] : null, !ask && p.path ? basementTip(p) : "",
+    ask, p.asked?.id || "", e ? [e.state, ansSay(e), e.text] : null, !ask && p.path ? basementTip(p) : "",
   ]);
 }
 function fsGroup(g, prevSec){  // one stage's rows. One lifecycle among them: its steps head the columns, with how many are at each; mixed, each row says its own step
@@ -5514,7 +5506,7 @@ function fsPanelSig(all){
   const min = Math.floor(Date.now() / 60000);
   const p = ui.fsSel && all.find(x => x.name === ui.fsSel);
   if (!p) {
-    return JSON.stringify(["fleet", min, ui.fsFWin || "", searching(), !!ui.answering, ui.snap?.max_concurrent_agents ?? null,
+    return JSON.stringify(["fleet", min, !!ui.fsLogOpen, ui.fsFWin || "", searching(), !!ui.answering, ui.snap?.max_concurrent_agents ?? null,
       all.map(x => [x.name, x.state, x.step || "", x.full_send_status || "", x.full_send_since || 0,
         x.agent?.state || "", x.agent?.type || "", x.agent?.since || 0, x.agent?.run_since || 0, x.agent?.idle_h ?? null,
         x.asked?.id || "", x.asked?.ts || 0, asking(x), asking(x) ? agentAsk(x) : "", x.why || "", x.mr?.ref || "",
@@ -5522,7 +5514,7 @@ function fsPanelSig(all){
   }
   const askSt = ui.ask[p.name], pa = p.asked ? ui.pingAns[p.asked.id] : null, fw = ui.fsWrite[p.name];
   const wpCopied = ui.copiedSid && ui.copiedSid.key === `wp:${p.name}` ? [ui.copiedSid.text, ui.copiedSid.kind] : null;
-  return JSON.stringify(["ws", min, p.name, p.state, p.step || "", p.full_send_since || 0, p.full_send_status || "",
+  return JSON.stringify(["ws", min, !!ui.fsLogOpen, p.name, p.state, p.step || "", p.full_send_since || 0, p.full_send_status || "",
     fsWhere(p), fsNeeds(p), fsGlyph(p), p.asked || null, asking(p), asking(p) ? agentAsk(p) : "",
     !!ui.answering, !!ui.afull, ui.fsFilter, ui.fsWin || "", ui.fsRanges[p.name] || null, ui.fsCardWin || null, wpCopied,
     askSt ? [!!askSt.loading, !!askSt.suggesting, !!askSt.sending, !!askSt.sent, !!askSt.failed, askSt.err || "", askSt.draft || "", askSt.resp || null, askSt.chat || null, askSt.b || null] : null,
@@ -5584,7 +5576,16 @@ function renderFullSend(main, liveFs){
     if (oldLog && oldLog._fsPanelSig === pSig) {
       if (ui.fsH) oldLog.style.setProperty("--fs-h", `${ui.fsH}px`); else oldLog.style.removeProperty("--fs-h");
       const pb = oldLog.querySelector("#fslog-b");
-      if (pb && pb.hidden === !!ui.fsLogOpen) pb.hidden = !ui.fsLogOpen;
+      if (pb && pb.hidden === !!ui.fsLogOpen) {
+        const open = !!ui.fsLogOpen;
+        pb.hidden = !open;
+        const tog = oldLog.querySelector("#fs-logtog");
+        if (tog) {
+          tog.setAttribute("aria-expanded", String(open));
+          tog.title = fsTip(tog.querySelector("span")?.textContent || "", open);
+          tog.querySelector(".ic")?.replaceWith(icon(open ? "chevron-down" : "chevron-up", 16));
+        }
+      }
     } else {
       const nextLog = fsPanel(all);
       nextLog._fsPanelSig = pSig;
@@ -8203,7 +8204,7 @@ function hoverCard(p, tab = "overview"){
     fixCI(p) ? ciActions(p, false) : null,
     tabs,
     arr(p.steps).length ? stepsEl(p) : null,  // a goal-only tree has no lifecycle
-    verifyThumbsEl(mr && mr.verify),
+    verifyThumbsEl(verifyForCard(p)),
     ...body,
   ];
   const card = h("div", {id: "hcard", role: "dialog", "aria-modal": "false", "aria-label": `${mr ? mrRef(mr) + " " : ""}${mr ? mr.title : p.name}`, "data-name": p.name, "data-tab": tab},
@@ -8606,16 +8607,45 @@ function refreshActionCard(refreshed){
     if (match) { match.focus({preventScroll:true}); clearTimeout(hcT) }
   }
 }
+const hoverThumbs = new Map();
+let hoverThumbReq = null;
+function hoverThumbKey(p){
+  const v = p?.mr?.verify, shots = arr(v && v.screenshots);
+  return shots.length ? `${p.name}|${v.sha || ""}|${v.ts || 0}|${shots.join(",")}` : "";
+}
+function rememberHoverThumbs(puck){
+  const k = hoverThumbKey(puck), thumbs = arr(puck?.mr?.verify?.thumbs);
+  if (!k || !thumbs.length) return false;
+  if (hoverThumbs.has(k)) hoverThumbs.delete(k);
+  hoverThumbs.set(k, thumbs);
+  if (hoverThumbs.size > 60) hoverThumbs.delete(hoverThumbs.keys().next().value);
+  return true;
+}
+function verifyForCard(p){
+  const v = p?.mr?.verify;
+  if (!v || arr(v.thumbs).length) return v;
+  const k = hoverThumbKey(p), cached = k && hoverThumbs.get(k);
+  return cached ? {...v, thumbs: cached} : v;
+}
 function showCard(el, p){
   if (ui.drag || !el.isConnected) return;
   // Back can close the page before the board observes a short agent turn.
   // The page and card share one native request slot, so never interrupt an open page.
   const live = liveCIFor(p);
+  let sentHoverPage = false;
   if (!ui.page && live?.recheck && live.blocked?.length && (!live.hoverReq || live.hoverReq !== requestPage.seq)) {
     live.hoverReq = requestPage.seq = (requestPage.seq || 0) + 1;
     live.hoverTarget = cardTarget(rawPuckFor(p));
     const host = reviewHost(p);
     post({cmd:"page", name:p.name, req:live.hoverReq, quick:true, fresh:false, ...(host && {host})});
+    sentHoverPage = true;
+  }
+  const tk = hoverThumbKey(p);
+  if (!ui.page && !sentHoverPage && tk && !arr(p.mr?.verify?.thumbs).length && !hoverThumbs.has(tk) && (!hoverThumbReq || hoverThumbReq.key !== tk)) {
+    const req = requestPage.seq = (requestPage.seq || 0) + 1;
+    hoverThumbReq = {req, name: p.name, key: tk};
+    const host = reviewHost(p);
+    post({cmd:"page", name:p.name, req, quick:true, fresh:false, ...(host && {host})});
   }
   const old = cardEl(), card = hoverCard(p);
   card.addEventListener("mouseleave", leaveCard);
@@ -9984,6 +10014,12 @@ window.mc = {
   logshared(r){ gotShare(r) },  // Share log…'s redacted text
   saved(r){ const sh = ui.out && ui.out.share; if (sh && r) { sh.saved = {ok: !!r.ok, error: r.error}; outShareRender() } },  // Save as file…'s outcome
   page(resp){
+    const gotThumbs = !resp.error && resp.facts?.puck && rememberHoverThumbs(resp.facts.puck);
+    if (hoverThumbReq && resp.req === hoverThumbReq.req) {
+      hoverThumbReq = null;
+      if (!ui.page && gotThumbs) refreshActionCard(resp.name);
+      return;
+    }
     const hover = resp.req != null ? [...liveCI.entries()].find(([, v]) => v.hoverReq === resp.req) : null;
     if (!ui.page && hover && resp.req === requestPage.seq) {
       const [key, live] = hover, hp = arr(ui.snap?.pucks).find(x => x.name === resp.name && reviewKey(x) === key);

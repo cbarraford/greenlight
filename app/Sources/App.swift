@@ -2857,7 +2857,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         flushDirtyWebs()
         let hasVisibleDash = webs.contains { dashStream.isWebVisible($0) }
         let hasVisibleTerm = termWebs.contains { dashStream.isWebVisible($0) }
-        let hasVisibleUI = unittest || uitest || NSApp?.isActive == true || hasVisibleDash || hasVisibleTerm || glancePop?.isShown == true
+        let hasVisibleChat = allCenters.contains { $0.chatWindow?.isVisible == true }
+        let hasVisibleUI = unittest || uitest || NSApp?.isActive == true || hasVisibleDash || hasVisibleTerm || hasVisibleChat || glancePop?.isShown == true
 
         if hintStale { (hintCore ?? greenlight).hint = "" }  // a window hidden or moved mid-hover: drop the hint
         if greenlight.prompting, tab.isVisible != NSApp.isActive { NSApp.isActive ? tab.orderFront(nil) : tab.orderOut(nil) }  // the prompt waits with the recorder

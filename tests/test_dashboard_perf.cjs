@@ -263,6 +263,82 @@ test("window.glSetPaused pauses animations & periodic timers, defers updates, an
   assert.equal(res.titleAfterUnpause, "After pause");
 });
 
+test("hover card loads verification screenshots on demand and caches them across hovers", async page => {
+  const now = Math.floor(Date.now() / 1000);
+  const pngUri = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+  const snap = {
+    ts: now, scanned: now, rev: "th:1",
+    pucks: [mkPuck("ws-thumb", "raised", {
+      mr: {
+        iid: 9, ref: "#9", title: "Verified PR", state: "opened", pipeline: "success",
+        verify: {verdict: "pass", sha: "abc123", ts: now, screenshots: ["/tmp/shot.png"]},
+      },
+    })],
+  };
+  await page.evaluate(s => { ui.view = "overview"; mc.update(s) }, snap);
+  const res = await page.evaluate(uri => {
+    window.__posts.length = 0;
+    const cell = document.querySelector(".cell[data-name='ws-thumb']");
+    const p = puckOf("ws-thumb");
+    showCard(cell, p);
+    const req1 = window.__posts.find(m => m.cmd === "page" && m.name === "ws-thumb" && m.quick === true);
+    const beforeImgs = document.querySelectorAll("#hcard .vthumbs img").length;
+    mc.page({
+      name: "ws-thumb", req: req1.req,
+      facts: {
+        puck: {
+          ...p,
+          mr: {...p.mr, verify: {...p.mr.verify, thumbs: [{label: "shot.png", data_uri: uri}]}},
+        },
+      },
+    });
+    const afterImgs = document.querySelectorAll("#hcard .vthumbs img").length;
+    // Hovering again must hit hoverThumbs cache without sending a second page RPC
+    hideCard();
+    window.__posts.length = 0;
+    showCard(cell, p);
+    const req2 = window.__posts.find(m => m.cmd === "page");
+    const cachedImgs = document.querySelectorAll("#hcard .vthumbs img").length;
+    return {gotReq1: !!req1, beforeImgs, afterImgs, gotReq2: !!req2, cachedImgs};
+  }, pngUri);
+  assert.deepEqual(res, {gotReq1: true, beforeImgs: 0, afterImgs: 1, gotReq2: false, cachedImgs: 1});
+});
+
+test("renderFullSend syncs #fs-logtog aria-expanded, title, and chevron when reopening a folded log", async page => {
+  const now = Math.floor(Date.now() / 1000);
+  const snap = {
+    ts: now, scanned: now, rev: "fsl:1",
+    pucks: [mkPuck("fs-1", "working", {full_send: true, full_send_since: now - 30, mr: {iid: 1, ref: "#1", title: "One", state: "opened", pipeline: "running"}})],
+  };
+  await page.evaluate(s => { ui.view = "fullsend"; mc.update(s) }, snap);
+  const res = await page.evaluate(() => {
+    fsSelect("fs-1");
+    document.getElementById("fs-logtog").click();
+    const folded = {
+      hidden: document.getElementById("fslog-b")?.hidden,
+      expanded: document.getElementById("fs-logtog")?.getAttribute("aria-expanded"),
+      title: document.getElementById("fs-logtog")?.title,
+      icon: document.querySelector("#fs-logtog svg")?.getAttribute("data-icon"),
+    };
+    fsSelect("fs-1");
+    const reopened = {
+      hidden: document.getElementById("fslog-b")?.hidden,
+      expanded: document.getElementById("fs-logtog")?.getAttribute("aria-expanded"),
+      title: document.getElementById("fs-logtog")?.title,
+      icon: document.querySelector("#fs-logtog svg")?.getAttribute("data-icon"),
+    };
+    return {folded, reopened};
+  });
+  assert.equal(res.folded.hidden, true);
+  assert.equal(res.folded.expanded, "false");
+  assert.match(res.folded.title, /Show the log/);
+  assert.equal(res.folded.icon, "chevron-up");
+  assert.equal(res.reopened.hidden, false);
+  assert.equal(res.reopened.expanded, "true");
+  assert.match(res.reopened.title, /Hide the log/);
+  assert.equal(res.reopened.icon, "chevron-down");
+});
+
 (async () => {
   const browser = await launchBrowser();
   let passed = 0;

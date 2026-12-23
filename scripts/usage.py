@@ -54,20 +54,26 @@ from _gl import harnesses_gen as _harnesses_gen
 from _gl import paths as _paths
 
 _LAZY_MODS = frozenset({"diag", "harness", "harness_limits", "subscriptions"})
-_last_dynamic_config: dict[str, Any] | None = None
+_INITIAL_STATE: Path = _paths.home()
+STATE: Path = _INITIAL_STATE
+_INITIAL_CONFIG: dict[str, Any] = _config_store.active_config()
+_INITIAL_CONFIG_SNAPSHOT: dict[str, Any] = dict(_INITIAL_CONFIG)
+CONFIG: dict[str, Any] = _INITIAL_CONFIG
+DEFAULT_AGENTS: tuple[str, ...] = _config_store.DEFAULT_AGENTS
 
 
 def _state() -> Path:
-    return globals().get("STATE") or _paths.home()
+    st = globals().get("STATE")
+    if isinstance(st, Path) and st != _INITIAL_STATE:
+        return st
+    return _paths.home()
 
 
 def _config() -> dict[str, Any]:
     cfg = globals().get("CONFIG")
     if isinstance(cfg, dict):
-        if cfg is _last_dynamic_config:
-            globals().pop("CONFIG", None)
-            return _config_store.active_config()
-        return cfg
+        if cfg is not _INITIAL_CONFIG or cfg != _INITIAL_CONFIG_SNAPSHOT:
+            return cfg
     return _config_store.active_config()
 
 
@@ -103,15 +109,6 @@ def _harness_conf(name: str) -> dict[str, Any]:
 
 
 def __getattr__(name: str) -> Any:
-    global _last_dynamic_config
-    if name == "STATE":
-        return _paths.home()
-    if name == "CONFIG":
-        cfg = _config_store.active_config()
-        _last_dynamic_config = cfg
-        return cfg
-    if name == "DEFAULT_AGENTS":
-        return _config_store.DEFAULT_AGENTS
     if name in _LAZY_MODS:
         return _load_mod(name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

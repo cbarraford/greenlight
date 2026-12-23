@@ -70,13 +70,24 @@ enum Diag {
         mutating func snapshot(fallbackReader: () -> String?) -> [[String: Any]] {
             if !seeded {
                 seeded = true
-                if items.isEmpty {
-                    diskReads += 1
-                    if let raw = fallbackReader(), !raw.isEmpty {
-                        items = raw.split(separator: "\n")
-                            .filter { $0.contains("\"js_error\"") }
-                            .suffix(Self.cap)
-                            .compactMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any] }
+                diskReads += 1
+                if let raw = fallbackReader(), !raw.isEmpty {
+                    let diskItems: [[String: Any]] = raw.split(separator: "\n")
+                        .filter { $0.contains("\"js_error\"") }
+                        .suffix(Self.cap)
+                        .compactMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any] }
+                    if items.isEmpty {
+                        items = diskItems
+                    } else if !diskItems.isEmpty {
+                        // Preserve prior-session disk entries ahead of in-session appends without duplicating identical ts+msg.
+                        var merged = diskItems
+                        let seen = Set(diskItems.compactMap { rec in (rec["ts"] as? Double).map { "\($0)|\(rec["where"] ?? "")" } })
+                        for rec in items {
+                            let key = (rec["ts"] as? Double).map { "\($0)|\(rec["where"] ?? "")" }
+                            if let key, seen.contains(key) { continue }
+                            merged.append(rec)
+                        }
+                        items = Array(merged.suffix(Self.cap))
                     }
                 }
             }

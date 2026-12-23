@@ -68,6 +68,7 @@ final class Canvas: ObservableObject {
     weak var core: Core?
     private var nav: Voice.StageNav?, pending = [(String, [Any])]()
     var queued: Int { pending.count }  // calls waiting for the page (tests)
+    var isStageReady: Bool { nav?.ready == true }
     private(set) var webLoaded = false
     private(set) var blanked = false
     /// Returns `web` only if already instantiated, so passive probes never force-create a hidden WebView.
@@ -118,7 +119,7 @@ final class Canvas: ObservableObject {
     /// The look, the app's theme and the motion setting, now: on each draw, and when any of them changes (Voice.look and
     /// thinkingMotion call it). The page also learns it's the canvas: no voice hints there.
     func retheme() {
-        guard let c = core, nav?.ready == true else { return }
+        guard let c = core, !blanked, nav?.ready == true else { return }
         applyStageTheme(to: web, voice: c.voice, themeVars: delegate.themeVars(), surface: "canvas")
         pop?.retheme(core: c)
     }
@@ -135,7 +136,7 @@ final class Canvas: ObservableObject {
         }
     }
     private func fit() {
-        guard nav?.ready == true, has, !collapsed else { return }
+        guard !blanked, nav?.ready == true, has, !collapsed else { return }
         if let h = Canvas.preferredHeight { height = h; return }  // you sized it: it stays that size
         let js = "(() => { const s = document.getElementById('s'); if (!s) return 0; if (s.classList.contains('frame')) return 280; const t = s.getBoundingClientRect().top, p = parseFloat(getComputedStyle(s).paddingBottom) || 24; return [...s.children].reduce((a, e) => Math.max(a, e.getBoundingClientRect().bottom - t), 0) + p; })()"
         web.evaluateJavaScript(js) { [weak self] h, _ in  // safety-ok: a constant expression, no data in it
@@ -144,7 +145,7 @@ final class Canvas: ObservableObject {
         }
     }
     private func flush() {
-        guard let c = core, nav?.ready == true else { return }
+        guard let c = core, !blanked, nav?.ready == true else { return }
         retheme()
         web.setPagePaused(collapsed || !has)
         guard has, !pending.isEmpty else { return }
