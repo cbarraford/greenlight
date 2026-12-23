@@ -90,10 +90,38 @@ def load():
     return autos
 
 
+def _text(v, errors="strict"):
+    """A string a command can take: no NUL, nothing UTF-8 can't write."""
+    try:
+        return b"\0" not in v.encode(errors=errors)
+    except (AttributeError, UnicodeEncodeError):
+        return False
+
+
+def valid_timeout(minutes):
+    """Unset, or whole minutes subprocess can wait: it refuses more than 2**31 ms."""
+    try:
+        return not minutes or 0 < int(minutes) <= 35791
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
+def faults(a):
+    """The fields that keep an entry from running, by name (a hand edit can lose one, or leave a value no run can use)."""
+    a = a if isinstance(a, dict) else {}
+    orch = a.get("kind") == "orchestrator"  # it has no prompt, and ignores the agent's fields
+    return [k for k, ok in (
+        ("schedule", valid_cron(a.get("schedule"))),
+        ("prompt", orch or _text(a.get("prompt"))),
+        ("cwd", _text(a.get("cwd") or "", "surrogateescape")),  # a folder's name may not be UTF-8
+        ("precheck", _text(a.get("precheck") or "")),
+        *((k, orch or _text(a.get(k) or "")) for k in ("provider", "model")),
+        ("effort", orch or a.get("effort") in (None, False) or _text(a["effort"])),  # used as it is: an empty list crashes the run
+        ("timeout", valid_timeout(a.get("timeout")))) if not ok]
+
+
 def runnable(a):
-    """An entry with what a run needs (a hand edit can leave one without, or with a schedule cron can't read)."""
-    return (isinstance(a, dict) and valid_cron(a.get("schedule")) and (a.get("kind") == "orchestrator" or isinstance(a.get("prompt"), str))
-            and (a.get("kind") == "orchestrator" or all(isinstance(a.get(k) or "", str) for k in ("provider", "model"))))
+    return not faults(a)
 
 
 def run_line(r):
@@ -405,6 +433,9 @@ def execute(name):
                     except subprocess.TimeoutExpired:
                         log.write(f"$ precheck: {a['precheck']}\n[timed out]\n")
                         rec |= {"status": "failed", "summary": "precheck timed out"}
+                    except (OSError, ValueError) as e:  # its folder is gone, or its output isn't text
+                        log.write(f"$ precheck: {a['precheck']}\n{e}\n")
+                        rec |= {"status": "failed", "summary": f"precheck didn't finish: {e}"}
                 if "status" not in rec and a.get("kind") == "orchestrator":
                     out, code = orchestrator(a, log)
                     rec |= {"status": "ok" if code == 0 else "failed", "engine": "orchestrator", "summary": out.strip()[-300:]}
@@ -566,8 +597,8 @@ def main():
         sys.exit(str(e))
     if cmd == "list":
         for n, a in autos.items():
-            if not runnable(a):
-                print(f"{n:24} broken: check its schedule, prompt, provider and model (auto.py show {n})")
+            if bad := faults(a):
+                print(f"{n:24} broken: check its {', '.join(bad)} (auto.py show {n})")
                 continue
             orch = a.get("kind") == "orchestrator"
             print(f"{n:24} {'on ' if diag.automation_on(a) else 'off'}  {a['schedule']:15} {'tick' if orch else provider(a):8}"
@@ -592,10 +623,14 @@ def main():
             sys.exit("--schedule and --prompt (or --orchestrator) are required")
         if not valid_cron(a["schedule"]):
             sys.exit(f"{name}: invalid schedule {a['schedule']!r}: use five cron fields, like '0 3 * * *'")
+        if not valid_timeout(opt("timeout")):
+            sys.exit(f"{name}: invalid timeout {opt('timeout')!r}: use whole minutes, 1 to 35791")
         autos[name] = a
         save(autos)
         print(json.dumps({name: a}, indent=2))
-        if cmd == "edit" and not runnable(had) and runnable(a) and not a["enabled"]:
+        if bad := faults(a):
+            print(f"{name} is broken and won't run: check its {', '.join(bad)}", file=sys.stderr)
+        elif cmd == "edit" and not runnable(had) and not a["enabled"]:
             print(f"{name} was broken, so it is now off: auto.py edit {name} --enabled turns it on", file=sys.stderr)
     elif cmd == "show":
         a = autos[name] if name in autos else sys.exit(f"{name}: no such automation")
@@ -606,7 +641,11 @@ def main():
         save(autos)
         print(f"removed {name}")
     elif cmd == "run":
-        spawn(name) if name in autos else sys.exit(f"{name}: no such automation")
+        if name not in autos:
+            sys.exit(f"{name}: no such automation")
+        if bad := faults(autos[name]):
+            sys.exit(f"{name} is broken: check its {', '.join(bad)} (auto.py show {name})")
+        spawn(name)
     elif cmd == "exec":
         execute(name)
     elif cmd == "runs":

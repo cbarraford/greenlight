@@ -527,6 +527,76 @@ def test_the_tick_starts_a_repaired_automation_only_when_told(home):
     assert home.json("automations.json")["repaired"]["enabled"] is True
 
 
+BAD_FIELDS = {  # field: (values no run can use, a repair)
+    "cwd": ((["x"], 7, {"a": 1}, "a\0b", "\ud800"), "~"), "precheck": ((7, ["x"], "a\0b", "\ud800"), None),  # None: the marker command
+    "prompt": ((7, ["x"], "a\0b", None), "p"), "effort": ((5, ["x"], [], {}), "high"), "model": ((5, ["x"]), "sonnet"), "provider": ((5, ["x"]), "claude"),
+    "timeout": (("soon", -1, "0", 0.5, 10 ** 30, ["x"]), "5")}
+
+
+def ran(home, want):
+    """The markers there once every automation in `want` ran."""
+    deadline = time.monotonic() + 60
+    while not want <= (seen := {f.stem for f in home.root.glob("*.ran")}) and time.monotonic() < deadline:
+        time.sleep(0.1)
+    return seen
+
+
+@pytest.mark.parametrize("kind", [None, "orchestrator"])
+@pytest.mark.parametrize("home", ["dirty"], indirect=True)
+def test_a_field_no_run_can_use_starts_no_worker_and_repairs_to_off(home, kind):
+    """Listed broken and never started, so no worker crashes; repaired, the real tick starts it only after --enabled."""
+    def marker(name):
+        return f"touch {home.root / (name + '.ran')}; exit 1"
+    whole = {"schedule": "* * * * *", "enabled": True, "prompt": "p", "cwd": str(home.root)} | ({"kind": kind} if kind else {})
+    fields = {k: v for k, v in BAD_FIELDS.items() if not kind or k in ("cwd", "precheck", "timeout")}
+    bad = {f"{field}-{i}": (field, value) for field, (values, _) in fields.items() for i, value in enumerate(values)}
+    (home.path / "automations.json").write_text(json.dumps(
+        {n: whole | {"precheck": marker(n), field: value} for n, (field, value) in bad.items()} | {"good": whole | {"precheck": marker("good")}}))
+    listed = home.run("auto", "list").stdout
+    assert all(f"{n:24} broken: check its {field} (" in listed for n, (field, _) in bad.items()) and f"{'good':24} on " in listed
+    assert home.run("auto", "tick").stdout == "good: started\n"
+    assert ran(home, {"good"}) == {"good"}
+    p = home.run("auto", "run", "cwd-0", ok=False)
+    assert p.returncode and "cwd-0 is broken: check its cwd" in p.stderr and "Traceback" not in p.stderr
+    home.run("auto", "edit", "good", "--disabled")
+    for n, (field, _) in bad.items():
+        said = home.run("auto", "edit", n, f"--{field}", fields[field][1] or marker(n)).stderr
+        assert f"{n} was broken, so it is now off: auto.py edit {n} --enabled turns it on" in said
+    assert home.run("auto", "tick").stdout == ""
+    some = {f"{field}-0" for field in fields}
+    for n in some:
+        home.run("auto", "edit", n, "--enabled")
+    assert {line.split(":")[0] for line in home.run("auto", "tick").stdout.splitlines()} == some
+    assert ran(home, some | {"good"}) == some | {"good"}
+    assert (home.path / "auto" / "errors.log").read_text() == "", "no worker crashed"
+
+
+@pytest.mark.parametrize("home", ["dirty"], indirect=True)
+def test_an_edit_says_what_is_still_broken(home):
+    (home.path / "automations.json").write_text(json.dumps({"two": {"schedule": "often", "prompt": "p", "cwd": ["x"], "enabled": True}}))
+    assert "two is broken and won't run: check its cwd" in home.run("auto", "edit", "two", "--schedule", "* * * * *", "--enabled").stderr
+    assert "two was broken, so it is now off" in home.run("auto", "edit", "two", "--cwd", "~").stderr
+    before = home.json("automations.json")
+    p = home.run("auto", "edit", "two", "--timeout", "soon", ok=False)
+    assert p.returncode and "invalid timeout 'soon'" in p.stderr and home.json("automations.json") == before
+
+
+@pytest.mark.parametrize("home", ["2026-12"], indirect=True)
+def test_a_precheck_that_cannot_finish_is_a_failed_run(home):
+    for name, field, why in (("moved", {"precheck": "exit 1", "cwd": str(home.root / "gone")}, "gone"),
+                             ("binary", {"precheck": "printf '\\377'; exit 1"}, "can't decode")):
+        (home.path / "automations.json").write_text(json.dumps({name: {"schedule": "* * * * *", "prompt": "p"} | field}))
+        home.run("auto", "exec", name)
+        last = json.loads((home.path / "auto" / "runs.jsonl").read_text().splitlines()[-1])
+        assert last["name"] == name and last["status"] == "failed" and why in last["summary"]
+
+
+def test_a_folder_whose_name_is_not_utf8_still_runs():
+    import auto
+    whole = {"schedule": "* * * * *", "prompt": "p", "cwd": os.fsdecode(b"/tmp/caf\xe9")}
+    assert auto.runnable(whole) and all(auto.runnable(whole | {"effort": e}) for e in ("", None, False, 0, "high"))
+
+
 @pytest.mark.parametrize("home", ["dirty"], indirect=True)
 def test_an_automation_switched_off_by_an_odd_value_stays_off(home):
     """Listed off, repaired off, and the real tick starts none of it; its precheck leaves a mark when it does run."""
