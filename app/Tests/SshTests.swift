@@ -1,0 +1,243 @@
+import AppKit
+import Foundation
+
+/// `python3 tests/ssh_loopback.py exec Greenlight --sshtest`: the app's own ssh against a real sshd on 127.0.0.1 (#780). Its
+/// SSHExecutor and SshMux through drops, a wedged connection, an offline host and a refused key; a pane's ssh; and Core's answers,
+/// reopens and chat turns, checked in that machine's decisions.jsonl. GREENLIGHT_SSHTEST_CTL takes the machine down and up.
+func sshTest() -> Never {
+    app.setActivationPolicy(.accessory)
+    let env = ProcessInfo.processInfo.environment
+    guard let ctl = env["GREENLIGHT_SSHTEST_CTL"], let log = env["GREENLIGHT_SSHTEST_LOG"], !isLocalHost(host), sshBin != "/usr/bin/ssh" else {
+        print("FAIL --sshtest needs its loopback machine: python3 tests/ssh_loopback.py exec <binary> --sshtest"); exit(2)
+    }
+    // Never this Mac's login Keychain (its prompt would hang a headless run): it holds nothing, and keeps nothing
+    keychainOps = KeychainOps(copy: { _, _ in errSecItemNotFound }, update: { _, _ in errSecItemNotFound },
+                              add: { _, _ in errSecSuccess }, delete: { _ in errSecItemNotFound })
+    signal(SIGPIPE, SIG_IGN)  // as App does: an ssh can die between our write and its read
+    var total = 0, failed = 0
+    func check(_ what: String, _ ok: Bool, _ saw: @autoclosure () -> Any = "") {
+        total += 1; if !ok { failed += 1 }
+        print(ok ? "ok  " : "FAIL", what, ok ? "" : "— saw: \(saw())"); fflush(stdout)
+    }
+    @discardableResult func spin(_ secs: Double = 20, until ok: () -> Bool) -> Bool {
+        let end = Date() + secs
+        while !ok() { if Date() > end { return false }; RunLoop.main.run(until: Date() + 0.01) }
+        return true
+    }
+    func machine(_ action: String) {
+        let r = Subprocess.runBounded(exe: ctl, args: [action], timeout: 30)
+        if !r.succeeded { check("the loopback machine: \(action)", false, r.stderrTail) }
+    }
+    /// Connections that signed in so far: commands sharing one count once.
+    func logins() -> Int { ((try? String(contentsOfFile: log, encoding: .utf8)) ?? "").components(separatedBy: "Accepted publickey").count - 1 }
+
+    final class Call { var out = [String](), result: RPCResult?, finishes = 0, replaced = 0 }
+    let ex = SSHExecutor()
+    func start(_ cmd: String, mux: Bool = true) -> Call {
+        let c = Call()
+        ex.stream(cmd, on: host, mux: mux, onReplace: { _ in c.replaced += 1 }, onLine: { c.out.append($0) }, onFinish: { c.result = $0; c.finishes += 1 })
+        return c
+    }
+    func rpc(_ cmd: String, mux: Bool = true) -> Call {
+        let c = start(cmd, mux: mux)
+        spin(until: { c.result != nil })
+        return c
+    }
+    func said(_ c: Call) -> String { "\(c.out) rc \(c.result?.exitCode ?? -99) finishes \(c.finishes) replaced \(c.replaced) \(c.result?.stderrTail ?? "")" }
+
+    // 1. The shared connection (SshMux)
+    let pool = SshMux()
+    sshRpcMux = pool
+    func warm() -> Bool { guard let s = pool.acquire(host: host) else { return false }; pool.release(s); return true }  // acquire starts one when there's none
+    let warmed = spin(until: warm), n0 = logins()
+    let one = rpc("echo one"), two = rpc("echo two")
+    check("ssh mux: commands run over one shared connection", warmed && one.out == ["one"] && two.out == ["two"] && logins() == n0,
+          "warmed \(warmed) \(said(one)) \(said(two)) logins \(n0)→\(logins())")
+
+    machine("drop")  // nobody was using it: the next command must not notice
+    let after = rpc("echo after")
+    check("ssh mux: the first command after a dropped connection still runs, once", after.out == ["after"] && after.finishes == 1, said(after))
+    let back = spin(until: warm), n1 = logins(), shared = rpc("echo shared")
+    check("ssh mux: a new shared connection replaces the dropped one", back && shared.out == ["shared"] && logins() == n1, "back \(back) \(said(shared)) logins \(n1)→\(logins())")
+
+    machine("freeze")  // a wedged connection: up, never answers
+    let wedged = start("echo rescued")
+    spin(0.3, until: { wedged.result != nil })
+    let silent = wedged.result == nil
+    machine("drop")
+    spin(until: { wedged.result != nil })
+    check("ssh mux: a command waiting on a wedged connection runs once that connection dies, and is answered once",
+          silent && wedged.out == ["rescued"] && wedged.finishes == 1, said(wedged))
+
+    // Started there, cut off within 3 s, not a byte back: the app runs it again directly, once, and hands its owner the new process
+    let warmForCut = spin(until: warm)
+    let cut = start("echo x >> ~/cuts; if [ $(wc -l < ~/cuts) -gt 1 ]; then echo rerun; else sleep 5; echo late; fi")
+    let began = spin(2, until: { rpc("cat ~/cuts", mux: false).out == ["x"] })
+    machine("drop")
+    spin(4, until: { cut.result != nil })
+    check("ssh mux: a command cut off before any output is run again directly, once, and its owner gets the new process",
+          warmForCut && began && cut.out == ["rerun"] && cut.finishes == 1 && cut.replaced == 1, "began \(began) \(said(cut))")
+
+    spin(until: warm)
+    let midway = start("echo x >> ~/runs; echo first; sleep 5; echo last")
+    spin(until: { !midway.out.isEmpty })
+    machine("drop")
+    spin(4, until: { midway.result != nil })
+    let runs = rpc("wc -l < ~/runs", mux: false)
+    check("ssh mux: a connection lost after some output fails with 255 and never runs the command twice",
+          midway.out == ["first"] && midway.result?.exitCode == 255 && midway.finishes == 1 && midway.replaced == 0
+          && runs.out.first?.trimmingCharacters(in: .whitespaces) == "1", "\(said(midway)) runs \(runs.out)")
+
+    // 2. A pane's ssh: the shared connection drops under it, and a direct one opens
+    func pane(_ args: [String], drop: Bool) -> (out: String, code: Int32?) {
+        let p = Pty(); var out = Data(), code: Int32?
+        p.onOutput = { out.append($0) }; p.onExit = { code = $0 }
+        p.start(cols: 80, rows: 24, exe: sshBin, args: args)
+        spin(until: { String(decoding: out, as: UTF8.self).contains("pane-up") || code != nil })
+        if drop { machine("drop") }
+        spin(8, until: { code != nil })
+        p.stop()
+        return (String(decoding: out, as: UTF8.self), code)
+    }
+    spin(until: warm)
+    if let slot = pool.acquire(host: host) {
+        let n = logins(), lost = pane(SshMux.slaveArgs(host: host, sockPath: slot.sockPath, remoteCmd: "echo pane-up; sleep 20"), drop: true)
+        pool.release(slot)
+        check("ssh pane: a dropped shared connection ends the pane with 255, the code its reconnect waits for",
+              lost.out.contains("pane-up") && lost.code == 255 && logins() == n, "\(lost) logins \(n)→\(logins())")
+    } else { check("ssh pane: a shared connection to open it on", false) }
+    let direct = pane(SshMux.directArgs(host: host, devArgs: [], remoteCmd: "echo pane-up"), drop: false)
+    check("ssh pane: it reconnects without the shared connection", direct.out.contains("pane-up") && direct.code == 0, direct)
+
+    // 3. An offline host, and one that refuses us
+    machine("stop")
+    let off = rpc("echo off")
+    check("ssh offline: a command fails with 255, once, and says which host didn't answer",
+          off.out.isEmpty && off.finishes == 1 && off.result?.exitCode == 255 && off.result.map { noAnswer(host: host, result: $0) } == "\(host) didn't answer (exit 255)"
+          && Diag.classify(off.result?.stderrTail ?? "") == "network", said(off))
+    machine("start")
+    let on = rpc("echo on")
+    pool.retireAll()  // the network came back: what wake and roam do, instead of waiting out the failure's cooldown
+    let rejoined = spin(4, until: warm), n2 = logins(), again = rpc("echo again")
+    check("ssh offline: back online, the next command works and the shared connection returns at once",
+          on.out == ["on"] && rejoined && again.out == ["again"] && logins() == n2, "\(said(on)) rejoined \(rejoined) \(said(again)) logins \(n2)→\(logins())")
+    machine("refuse")
+    let refused = rpc("echo in", mux: false)
+    check("ssh refused: a host that won't have our key fails with 255 and never prompts",
+          refused.out.isEmpty && refused.result?.exitCode == 255 && Diag.classify(refused.result?.stderrTail ?? "") == "auth", said(refused))
+    machine("allow")
+
+    // 4. Core: answers to the host that asked
+    let c = Core(session: -9101)
+    let keep = c.modelFallbacks
+    c.model = "claude-haiku-5-5"; c.modelFallbacks = nil
+    var states = [String]()
+    c.onAnswer = { _, _, state, _ in states.append(state) }
+    func onHost(_ code: String, _ args: String...) -> String {
+        rpc("cd \(shellPath(greenlightCode))/scripts && GREENLIGHT_HOME=\(shellPath(greenlightHome)) python3 -c \(([code] + args).map(shellQuote).joined(separator: " "))", mux: false)
+            .out.joined(separator: "\n")
+    }
+    func ask(_ text: String, _ key: String) -> (q: Question, record: String)? {  // on the host, and its outbox line here
+        let rid = onHost("import decisions, sys; print(decisions.asked(sys.argv[1], 'ping', sys.argv[2], [sys.argv[2]], 'agent-waiting'))", text, key)
+        guard let d = try? JSONSerialization.data(withJSONObject: ["ts": Date().timeIntervalSince1970, "record": rid, "key": key, "ws": [key],
+                                                                   "text": "\(text)\nOptions: Keep them | Leave it", "ping_kind": "agent-waiting"] as [String: Any]) else { return nil }
+        c.ping(String(decoding: d, as: UTF8.self), from: host)
+        return c.questions.last(where: { $0.record == rid }).map { ($0, rid) }
+    }
+    func record(_ rid: String) -> [String: Any] {
+        var r: RPCResult?
+        ex.run("\(pyCmd(on: host))/decisions.py list --json", on: host, mux: false) { r = $0 }
+        spin(until: { r != nil })
+        return r?.jsonArray()?.first { $0["id"] as? String == rid } ?? [:]
+    }
+    func here(_ q: Question) -> Question? { c.questions.first { $0.id == q.id } }
+    func settled() -> Bool { ["sent", "done", "failed", "stale"].contains(states.last ?? "") }
+    if let (q, rid) = ask("ws-a: keep the old assertions?", "ws-a") {
+        machine("stop")
+        c.answer(q, "Keep them")
+        spin(until: settled)
+        let offline = states, waits = here(q)?.answer == nil
+        machine("start")
+        check("answer: one that can't reach its host fails, waits again and is recorded nowhere",
+              offline == ["sending", "failed"] && waits && record(rid)["answer"] is NSNull, "\(offline) waits \(waits) \(record(rid))")
+        sshRpcMux = nil; states = []
+        machine("lose-reply")
+        c.answer(here(q) ?? q, "Keep them")
+        spin(until: settled)
+        let lost = states, waitsAgain = here(q)?.answer == nil, kept = record(rid)["answer"] as? String
+        check("answer: the host recorded it but its reply was lost, so here it waits again",
+              lost == ["sending", "failed"] && waitsAgain && kept == "Keep them", "\(lost) waits \(waitsAgain) host \(kept ?? "nil")")
+        states = []
+        c.answer(here(q) ?? q, "Keep them")
+        spin(until: settled)
+        let retried = states
+        spin(60, until: { c.run == nil && c.queue.isEmpty })
+        check("answer: its Retry lands on that same record, and Chief there takes its turn",
+              retried == ["sending", "sent"] && here(q)?.answer == "Keep them" && record(rid)["answer"] as? String == "Keep them"
+              && c.msgs.last?.text.contains("Loopback reply.") == true, "\(retried) \(record(rid)) last: \(c.msgs.last?.text ?? "")")
+        sshRpcMux = pool
+    } else { check("answer: a question from the host", false) }
+
+    // 5. Core: reopening an auto-cleared question
+    if let (q, rid) = ask("ws-b: still needed?", "ws-b") {
+        func clear() {
+            _ = onHost("import decisions, sys; decisions.resolve(sys.argv[1], 'merged')", "ws-b")
+            c.ping(#"{"resolve": "ws-b", "why": "merged"}"#, from: host)
+        }
+        func reopen() -> ReopenFailure? {
+            if let now = here(q) { c.reopenResolved(now) }
+            spin(until: { c.reopeningIDs.isEmpty })
+            return c.reopenFailures[q.id]
+        }
+        clear()
+        machine("stop")
+        let off = reopen()
+        machine("start")
+        check("reopen: an offline host leaves it cleared on both sides, says so and offers a retry",
+              off?.canRetry == true && off?.text.contains("Couldn’t reach \(host)") == true && here(q)?.answer == "(resolved: merged)"
+              && record(rid)["closed"] as? String == "resolved: merged", "\(String(describing: off)) \(record(rid))")
+        let deadline = Core.reopenDeadline
+        Core.reopenDeadline = 1
+        machine("freeze")
+        let stuck = reopen()
+        machine("drop")
+        Core.reopenDeadline = deadline
+        check("reopen: a host that never answers times out with a retry", stuck?.canRetry == true && stuck?.detail == ReopenFailure.timedOut, String(describing: stuck))
+        let ok = reopen()
+        check("reopen: the retry opens it on the host and here", ok == nil && here(q)?.answer == nil && record(rid)["closed"] is NSNull, "\(String(describing: ok)) \(record(rid))")
+        states = []
+        c.answer(here(q) ?? q, "Leave it")
+        spin(until: settled)
+        spin(60, until: { c.run == nil && c.queue.isEmpty })
+        check("reopen: the reopened question takes an answer", states.first == "sending" && states.contains("sent") && record(rid)["answer"] as? String == "Leave it", "\(states) \(record(rid))")
+    } else { check("reopen: a question from the host", false) }
+    if let (q, rid) = ask("ws-c: ship it?", "ws-c") {
+        c.ping(#"{"resolve": "ws-c", "why": "merged"}"#, from: host)  // cleared here, answered there
+        _ = onHost("import decisions, sys\nwith decisions.book() as recs: decisions.settle(next(r for r in recs if r['id'] == sys.argv[1]), 'Keep them', 'chat')", rid)
+        if let now = here(q) { c.reopenResolved(now) }
+        spin(until: { c.reopeningIDs.isEmpty })
+        check("reopen: the host refuses one it has an answer for, and no retry is offered",
+              c.reopenFailures[q.id]?.canRetry == false && here(q)?.answer == "(resolved: merged)", String(describing: c.reopenFailures[q.id]))
+    } else { check("reopen: a second question from the host", false) }
+
+    // 6. A chat turn whose connection drops before the reply
+    let refollow = Core.refollowDelay
+    Core.refollowDelay = 0.2
+    let before = c.msgs.count
+    c.send("reply slowly, please")
+    spin(until: { c.run?.turnId != nil })
+    let running = c.run?.turnId != nil
+    machine("drop")
+    spin(60, until: { c.run == nil })
+    Core.refollowDelay = refollow
+    let new = c.msgs.dropFirst(before).map(\.text)
+    check("chat: a turn whose connection drops goes on there, and its reply arrives once", running && new.filter { $0.contains("Loopback reply.") }.count == 1
+          && !new.contains { $0.contains("Lost the connection") }, "running \(running) \(new)")
+
+    c.modelFallbacks = keep
+    pool.stopAll(); sshRpcMux = nil
+    for f in [c.transcriptFile, c.questionsURL] { try? FileManager.default.removeItem(at: f) }
+    if let suite = uitestSuiteName { dropDomain(suite) }
+    print(failed > 0 ? "FAILED \(failed)/\(total) ssh checks" : "ok  \(total)/\(total) ssh checks passed")
+    exit(failed > 0 ? 1 : 0)
+}

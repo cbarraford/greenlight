@@ -245,6 +245,7 @@ Options: `automerge`
 - `scripts/_gl/repo_config.py` `explain`/`_row` (the Config tab's rows): Set the same object (`look`, `hosts`) in the repo and in your override with different inner keys. The row's `value` from `dash.py task repo-config-get` must equal that key in `dash.py trees`' `cfg`, with `yours` still only your part. In Settings, edit that row and save, with an override and without one: the override file must not gain the repo's keys.
 - `tests/test_uitest*.py` (a `click:<form>~n` by index in Settings): Wait until the form has all its controls first. Disabled ones aren't counted, so while a call is out `~n` is one control and after it another; two clicks meant for one row then open two.
 - `examples/*.json`: Load it through the real reader with no warnings, and render each template in it (the `mr` placeholder brings its own `!` or `#`) for a GitLab and a GitHub row.
+- `scripts/peers.py`, `scripts/_gl/ssh_util.py`, `app/Sources/SshMux.swift` or `app/Sources/ProcessSSH.swift` (a new remote command, or what happens when one fails): Add its case to `tests/test_multi_host.py` or `app/Tests/SshTests.swift` with the host off, the connection dropped before and after the command ran, and the reply lost after the host recorded it. Then break the change and see that case fail.
 
 ## Local Checks
 

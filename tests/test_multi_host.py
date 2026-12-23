@@ -1,0 +1,237 @@
+"""Two hosts over a real ssh connection: peers.py's boards and Full send handoffs both ways, a host that is off, refuses the
+connection or drops it midway, a shared connection (ControlMaster) that dies and comes back, and answers and reopens sent to
+the host that asked (#780).
+
+Each host is a throwaway sshd on 127.0.0.1 (ssh_loopback.py) running this checkout's scripts in a home of its own. The app's
+side of the same (its SshMux, SSHExecutor and Core) is `--sshtest`, app/Tests/SshTests.swift.
+"""
+import json
+import os
+import subprocess
+import threading
+import time
+
+import pytest
+
+import ssh_loopback
+from _gl import ssh_util
+
+URL = "https://github.com/o/g/pull/7"
+SCRIPTS = 'GREENLIGHT_HOME="$HOME"/.greenlight python3 "$HOME"/.claude/skills/greenlight/scripts'  # as the app's pyCmd(on:) writes it
+
+
+@pytest.fixture()
+def net(git_repo):
+    if not ssh_loopback.sshd_bin():
+        if os.environ.get("CI"):
+            pytest.fail("no sshd on this runner: install openssh-server, or nothing checks greenlight over ssh")
+        pytest.skip("needs sshd (openssh-server)")
+    with ssh_loopback.Net("alpha", "beta") as n:
+        for m, peer in ((n["alpha"], "beta"), (n["beta"], "alpha")):
+            m.config(peers=[peer])
+            (m.state / "repos.json").write_text(json.dumps([str(git_repo(str(m.home / "g")))]))
+        yield n
+
+
+def workspace(host, name, step="ci_green", url=URL):
+    """A real worktree `name` on the host, in its last scan on PR 7 at `step`. Returns the row."""
+    path = host.home / "w" / name
+    if not path.exists():
+        subprocess.run(["git", "-C", str(host.home / "g"), "worktree", "add", "-q", "-b", name, str(path)], check=True)
+        (host.state / "goals.json").write_text(json.dumps({str(path): "Ship it"}))
+    row = {"id": str(path), "name": name, "card": name, "path": str(path), "forge": "github", "project": "o/g", "repo": "g",
+           "branch": name, "goal": "Ship it", "comment": "Ship it", "agent": {"state": "none", "type": None, "last": ""},
+           "mr": {"iid": 7, "ref": "#7", "forge": "github", "state": "opened", "web_url": url, "source_branch": name, "target_branch": "main"},
+           "next": {"step": step, "owner": "agent", "action": "Fix CI", "cmd": None}}
+    (host.state / "last.json").write_text(json.dumps({"ts": int(time.time()), "rows": [row]}))
+    return row
+
+
+def boards(host, *flags):
+    p = host.script("peers.py", "boards", "--json", *flags)
+    assert p.returncode == 0, p.stderr
+    return json.loads(p.stdout)
+
+
+def hold(host, row):
+    """Why `host` leaves this PR to another one, asked afresh as the push gate does; "" when it's the host's own."""
+    return host.py("import fullsend, json, sys; print(fullsend.peer_hold(json.loads(sys.argv[1]), refresh=True))", json.dumps(row))
+
+
+def ssh(net, host, cmd, **kw):
+    return subprocess.run([str(net.ssh), "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", host, cmd], capture_output=True, text=True, timeout=60, **kw)
+
+
+def test_two_hosts_read_each_others_boards(net):
+    alpha, beta = net["alpha"], net["beta"]
+    workspace(alpha, "near-fix")
+    workspace(beta, "far-fix")
+    assert [r["name"] for r in boards(alpha)["beta"]["rows"]] == ["far-fix"]
+    got = boards(beta)["alpha"]
+    assert [r["name"] for r in got["rows"]] == ["near-fix"] and got["host"] == "alpha-box" and got["peers"] == ["beta"]
+    assert got["peer_hosts"] == ["beta-box"]  # alpha learned beta's own name from its board: an ssh alias isn't a hostname
+
+    workspace(beta, "far-fix", step="threads")
+    assert "ci_green" in boards(alpha)["beta"]["rows"][0]["step"]  # under PEERS_TTL: the cached listing, no ssh
+    assert "threads" in boards(alpha, "--refresh")["beta"]["rows"][0]["step"]
+    assert alpha.script("peers.py", "locate", "far-fix").stdout.strip() == "beta"
+
+    there = alpha.script("peers.py", "run", "beta", "--", "dash.py", "board", "--all", "--json")
+    assert there.returncode == 0 and json.loads(there.stdout)["host"] == "beta-box"
+    odd = alpha.script("peers.py", "run", "beta", "--", "ws_state.py", "show", "it's; exit 9")  # one argument there too, not a shell line
+    assert odd.returncode == 0 and "it%27s%3B%20exit%209.json" in odd.stdout and str(beta.state) in odd.stdout
+    assert alpha.script("peers.py", "run", "beta", "--", "ws_state.py", "show").returncode == 1  # the script's own exit code comes back
+
+
+def test_two_hosts_agree_who_drives_a_full_send_pr(net):
+    alpha, beta = net["alpha"], net["beta"]
+    a, b = workspace(alpha, "near-fix"), workspace(beta, "far-fix")
+    join = ("import fullsend, json, sys; r = json.loads(sys.argv[1]);"
+            "fullsend.set_member(r['path'], r['name'], r['card'], True, wid=r['id'], branch=r['branch']);"
+            "d = fullsend.load(); d['members'][fullsend.norm(r['path'])]['since'] = int(sys.argv[2]); fullsend._write(fullsend._state() / 'fullsend.json', d)")
+    assert hold(alpha, a) == "" and hold(beta, b) == ""  # in Full send on neither: nobody yields (and each learns the other's hostname)
+    alpha.py(join, json.dumps(a), "1000")
+    assert hold(alpha, a) == ""
+    assert hold(beta, b) == "alpha already drives this PR"  # a plain copy yields to the host that has it (#799)
+    beta.py(join, json.dumps(b), "2000")
+    assert hold(alpha, a) == ""  # both have it now: the earlier handoff keeps it, and both hosts say so
+    assert hold(beta, b) == "alpha already drives this PR"
+
+    alpha.stop()
+    assert hold(beta, b) == "Can't reach alpha to check that it isn't driving this PR"  # never "it's mine" because alpha is off
+    alpha.start()
+    assert hold(beta, b) == "alpha already drives this PR"
+    alpha.py("import fullsend, sys; fullsend.set_member(sys.argv[1], '', '', False)", a["path"])
+    assert hold(beta, b) == "" and hold(alpha, a) == "beta already drives this PR"
+
+
+def test_an_offline_host_is_named_and_comes_back(net):
+    alpha, beta = net["alpha"], net["beta"]
+    workspace(beta, "far-fix")
+    assert boards(alpha)["beta"]["rows"]
+    beta.stop()
+    assert boards(alpha, "--refresh")["beta"]["err"] == "unreachable"
+    lines = alpha.py("import peers; print('\\n'.join(peers.board_lines()))")
+    assert lines == "(beta unreachable: its workspaces aren't listed)"
+    p = alpha.script("peers.py", "run", "beta", "--", "dash.py", "board")
+    assert p.returncode == 255 and "Connection refused" in p.stderr and "ssh to beta failed: it's unreachable" in p.stderr
+    beta.start()
+    assert [r["name"] for r in boards(alpha, "--refresh")["beta"]["rows"]] == ["far-fix"]
+
+
+@pytest.mark.parametrize("why", ["key", "host key"])
+def test_a_host_that_refuses_the_connection_never_prompts(net, why):
+    alpha, beta = net["alpha"], net["beta"]
+    workspace(beta, "far-fix")
+    known = net.known.read_text()
+    if why == "key":
+        beta.refuse()
+    else:  # beta answers with a key that isn't the one known for it: a rebuilt host, or not beta at all
+        port = (beta.root / "port").read_text()
+        net.known.write_text(f"[127.0.0.1]:{port} {(alpha.root / 'host_key.known').read_text().split(' ', 1)[1]}")
+    logins = beta.logins()
+    p = alpha.script("peers.py", "run", "beta", "--", "dash.py", "board", "--all", "--json", timeout=20)
+    assert p.returncode == 255 and not p.stdout and "or needs a key ssh can use without asking" in p.stderr
+    assert ("Permission denied" if why == "key" else "Host key verification failed") in p.stderr
+    assert boards(alpha, "--refresh")["beta"]["err"] == "unreachable" and beta.logins() == logins
+    beta.allow()
+    net.known.write_text(known)
+    assert boards(alpha, "--refresh")["beta"]["rows"]
+
+
+def test_a_connection_lost_midway_is_a_failure_not_a_short_board(net):
+    alpha, beta = net["alpha"], net["beta"]
+    workspace(beta, "far-fix")
+    beta.lose_reply()
+    assert boards(alpha, "--refresh")["beta"]["err"] == "unreachable"
+    beta.lose_reply()
+    p = alpha.script("peers.py", "run", "beta", "--", "dash.py", "board", "--all", "--json")
+    assert p.returncode == 255 and not p.stdout
+    assert boards(alpha, "--refresh")["beta"]["rows"]
+
+
+def test_a_dropped_shared_connection_is_replaced(net, monkeypatch):
+    """The scripts' ControlMaster (tryout.py, ios_bridge.py): commands share one login; a drop fails the one running, never the next."""
+    beta = net["beta"]
+    monkeypatch.setenv("PATH", f"{net.ssh.parent}{os.pathsep}{os.environ['PATH']}")
+    sock = ssh_util.control_path(net.root / "mux", "t", "beta")
+
+    def run(cmd, timeout=30):
+        return ssh_util.ssh_run("beta", cmd, control_sock=sock, timeout=timeout)
+    assert run("echo one").stdout == b"one\n" and run("cat", ).returncode == 0
+    assert beta.logins() == 1  # the second command rode the first one's connection
+    out = []
+    t = threading.Thread(target=lambda: out.append(run("touch ~/up; sleep 5; echo late")))
+    t.start()
+    ssh_loopback._wait("the command to start on beta", (beta.home / "up").exists)
+    beta.drop()
+    t.join(4)
+    assert not t.is_alive() and out[0].returncode == 255 and out[0].stdout == b""  # told at once, not when the 5 s are up
+    assert run("echo two").stdout == b"two\n" and beta.logins() == 2
+    assert run("echo three").stdout == b"three\n" and beta.logins() == 2  # the replacement is shared too
+    beta.stop()
+    p = run("echo four")
+    assert p.returncode == 255 and b"Connection refused" in p.stderr
+    beta.start()
+    logins = beta.logins()
+    assert run("echo five").stdout == b"five\n" and beta.logins() == logins + 1
+
+
+ASK = "import decisions, sys; print(decisions.asked(sys.argv[1], 'ping', sys.argv[2], ['far-fix'], 'agent-waiting'))"
+
+
+def test_an_answer_lands_once_on_the_host_that_asked(net):
+    """decisions.py answer, sent as the app sends it: nothing recorded while the host is off, and a reply lost after it was recorded
+    leaves one answer when it's sent again."""
+    beta = net["beta"]
+    said = "far-fix: keep the old assertions?"
+    rid = beta.py(ASK, said, "far-fix")
+
+    def send(text):
+        return ssh(net, "beta", f"{SCRIPTS}/decisions.py answer", input=f'(Replying to your question: "{said}")\n{text}')
+
+    def record():
+        return next(json.loads(ln) for ln in (beta.state / "decisions.jsonl").read_text().splitlines() if json.loads(ln)["id"] == rid)
+    beta.stop()
+    assert send("Keep them").returncode == 255 and record()["answer"] is None
+    beta.start()
+    beta.lose_reply()
+    lost = send("Keep them")
+    assert lost.returncode == 255 and not lost.stdout and record()["answer"] == "Keep them"
+    again = send("Keep them")
+    assert again.returncode == 0 and json.loads(again.stdout) == {"did": "chief", "id": rid}
+    assert json.loads(send("Drop them").stdout) == {"did": "stale", "why": "it was already answered"} and record()["answer"] == "Keep them"
+
+
+def test_a_reopen_round_trip(net):
+    """decisions.py reopen, sent as the app's Inbox sends it: offline it changes nothing, sent again after a lost reply it says it's
+    open already, and the host refuses one that was answered."""
+    beta = net["beta"]
+    rid = beta.py(ASK, "far-fix: still needed?", "far-fix")
+    beta.py("import decisions; decisions.resolve('far-fix', 'merged')")
+
+    def record():
+        return next(json.loads(ln) for ln in (beta.state / "decisions.jsonl").read_text().splitlines() if json.loads(ln)["id"] == rid)
+
+    def reopen():
+        return ssh(net, "beta", f"{SCRIPTS}/decisions.py reopen", input=json.dumps({"record": rid, "key": "far-fix", "text": "far-fix: still needed?"}))
+    assert record()["closed"] == "resolved: merged"
+    beta.stop()
+    assert reopen().returncode == 255 and record()["closed"] == "resolved: merged"
+    beta.start()
+    beta.lose_reply()
+    assert reopen().returncode == 255 and record()["closed"] is None and record()["user_reopened"] is True
+    assert json.loads(reopen().stdout) == {"ok": True, "id": rid, "key": "far-fix", "already_open": True}
+    ssh(net, "beta", f"{SCRIPTS}/decisions.py answer", input='(Replying to your question: "far-fix: still needed?")\nNo')
+    assert record()["answer"] == "No"
+    assert json.loads(reopen().stdout) == {"ok": False, "why": "not found or already answered"}
+
+
+def test_the_harness_reaches_nothing_but_its_own_machines(net):
+    """The fence itself: another host's name, loopback's own sshd included, is refused, and a command sees only the throwaway home."""
+    for other in ("localhost", "127.0.0.1", "github.com", "gamma"):
+        assert ssh(net, other, "echo reached").returncode == 255
+    p = ssh(net, "beta", 'env; hostname; python3 -c "import socket; print(socket.gethostname())"')
+    seen = dict(ln.split("=", 1) for ln in p.stdout.splitlines() if "=" in ln)
+    assert seen["HOME"] == str(net["beta"].home) and seen["GREENLIGHT_HOME"] == str(net["beta"].state) and p.stdout.endswith("beta-box\n")
+    assert set(seen) <= {"HOME", "PATH", "SHELL", "LANG", "PWD", "_", "SHLVL", "OLDPWD"} | {k for k in seen if k.startswith("GREENLIGHT_")}
