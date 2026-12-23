@@ -2650,7 +2650,7 @@ _ROW_TYPES: dict[str, dict[str, Any]] = {
     "": dict.fromkeys(("name", "path", "branch", "project", "forge", "goal", "comment", "card", "_stale_class"), str)
         | dict.fromkeys(("mr", "agent", "next", "life", "_base_next", "_revisit", "campaign"), dict)
         | dict.fromkeys(("_stale_since", "_stale_seen"), (int, float)) | {"overlaps": list},
-    "next": dict.fromkeys(("step", "owner", "action"), str),
+    "next": dict.fromkeys(("step", "owner", "action", "phase"), str),
     "mr": dict.fromkeys(("ref", "state", "sha", "title"), str) | {"iid": (int, str)},
     "agent": {"state": str},
 }
@@ -3474,7 +3474,7 @@ def keep(result, expected_backfill_revision=ANY_BACKFILL_REVISION):
                         merged["mr"] = mr | {"state": "merged"}
                         if "next" in patch["row"]:
                             said = {k: v for k, v in patch["row"]["next"].items() if v is not None}
-                            merged["next"] = {"step": "merged", "action": "merged"} | said
+                            merged["next"] = {"step": "done", "action": "merged"} | said
                         merged["life"] = _mod("lifestage").place(merged) if patch.get("request") else patch["row"].get("life", merged.get("life"))
                         rows[i] = merged
             if patches:

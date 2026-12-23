@@ -496,6 +496,20 @@ def test_odd_links_inside_a_task_are_listed_and_kept(home):
     assert [t["links"] for t in home.json("tasks.json")["tasks"]] == [t["links"] for t in odd]
 
 
+def test_a_merge_saved_without_a_step_invents_none(gl_home):
+    import greenlight
+    row = {"id": "x", "name": "x", "mr": {"iid": 42, "state": "opened"}, "next": {"owner": "me", "step": "ready", "action": "mark ready for review"}}
+    scan = {"scan_clock_id": "c", "scan_started_ns": 1, "rows": [row]}
+    for said, state in (({"owner": "me"}, "merged"), ({"owner": "done"}, "merged"), ({"owner": "me", "phase": ["land"]}, "opened")):
+        merge = {"request": True, "iid": 42, "row": {"next": said}}
+        (gl_home / "last.json").write_text(json.dumps(
+            scan | {"rows": [row, 7], "scan_started_ns": 2, "dashboard_base_started_ns": 0, "dashboard_merges": [merge]}))
+        assert greenlight.keep(scan)
+        got = json.loads((gl_home / "last.json").read_text())["rows"][0]
+        assert got["mr"]["state"] == state and "sign it off" not in json.dumps(got.get("life")), said
+        assert got["next"]["step"] == ("done" if state == "merged" else "ready"), said
+
+
 def test_a_task_write_stops_when_the_ledger_cannot_be_read_again(gl_home):
     import tasks
     f = gl_home / "tasks.json"
