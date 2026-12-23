@@ -42,6 +42,15 @@ def other(st, wid):
     return next(o for o in st["others"] if o["id"] == wid)
 
 
+def place(ui, win, x, y, width, height):
+    """Set a window's frame, shrunk to fit the screen: a relaunch fits a bigger one (hosted macOS VMs have a 1024x674 visible desktop)."""
+    sx, sy, sw, sh = l1_state(ui)["screens"][0]
+    width, height = min(width, sw), min(height, sh - 40)  # shorter than the screen (filling it counts as zoomed), as wide as fits: Overview turns to rows in a narrow page
+    x, y = max(sx, min(x, sx + sw - width)), max(sy, min(y, sy + sh - height))
+    r = ui.action("setFrame", window=win, x=x, y=y, width=width, height=height)
+    assert r["ok"], (win, r)
+
+
 def type_composer(ui, win, text):
     """Click the real native chat composer in `win` and enter text through NSTextInputClient."""
     r = ui.action("press", steps=[f"click:AppKitTextField@{win}"])
@@ -69,7 +78,7 @@ def main():
         # 1. Arrange rich multi-window state before normal quit + relaunch
         assert ui.action("floor", to="center")["ok"]
         ui.wait_for("dashboard", "Boolean(window.mc && ui.snap && ui.snap.pucks.length >= 2)", timeout=15)
-        assert ui.action("setFrame", window="dashboard", x=80, y=90, width=1160, height=760)["ok"]
+        place(ui, "dashboard", 80, 90, 1160, 760)
 
         # Switch main Center to List view via real click and ring a workspace
         assert ui.native_click("dashboard", "#bar .seg button[data-view=list]")["ok"]
@@ -82,7 +91,7 @@ def main():
         ui.wait_for(f"l1:{a}", "Boolean(window.mc && ui.snap && document.querySelector('#bar .seg button[data-view=overview]'))", timeout=15)
         assert ui.native_click(f"l1:{a}", "#bar .seg button[data-view=overview]")["ok"]
         ui.wait_for(f"l1:{a}", "ui.view === 'overview' && Boolean(document.querySelector('#main .cell[data-name=\"fix-auth\"]'))", timeout=15)
-        assert ui.action("setFrame", window=f"l1:{a}", x=140, y=100, width=1020, height=700)["ok"]
+        place(ui, f"l1:{a}", 140, 100, 1020, 700)
         assert ui.native_click(f"l1:{a}", "#main .cell[data-name='fix-auth']")["ok"]
         ui.wait_for(f"l1:{a}", "ui.page?.name === 'fix-auth' && Boolean(document.getElementById('wp-tab-diff'))", timeout=10)
         assert ui.native_click(f"l1:{a}", "#wp-tab-diff")["ok"]
@@ -92,7 +101,7 @@ def main():
         # L1 B: zoomed window
         b = ui.action("newL1", only=["pmetrics"])["id"]
         ui.wait_for(f"l1:{b}", "Boolean(window.mc && ui.snap)", timeout=15)
-        assert ui.action("setFrame", window=f"l1:{b}", x=120, y=110, width=920, height=640)["ok"]
+        place(ui, f"l1:{b}", 120, 110, 920, 640)
         rz = ui.action("zoom", window=f"l1:{b}")
         assert rz["ok"] and rz["window"]["zoomed"] is True, rz
 
@@ -101,7 +110,7 @@ def main():
         assert ui.action("newWindow", window="terminal")["ok"]
         t1 = next(iter({t["id"] for t in l1_state(ui)["terms"]} - before_terms))
         ui.wait_for(f"term:{t1}", "Boolean(window.term && term.isRestored() && cur && cur.focus)", timeout=15)
-        assert ui.action("setFrame", window=f"term:{t1}", x=200, y=120, width=880, height=600)["ok"]
+        place(ui, f"term:{t1}", 200, 120, 880, 600)
         focused_split = ui.eval(f"term:{t1}", "(() => { split(cur.focus, false); focusPane(paneOf(cur)[1]); term.flushSave(); return cur.focus.session })()")["result"]
         assert focused_split, "could not split standalone terminal"
         rm = ui.action("miniaturize", window=f"term:{t1}")
@@ -110,7 +119,7 @@ def main():
 
         # Settings open on Terminal pane at a custom frame
         assert ui.action("openSettings", tab="Terminal")["ok"]
-        assert ui.action("setFrame", window="settings", x=240, y=140, width=900, height=580)["ok"]
+        place(ui, "settings", 240, 140, 900, 580)
 
         # Flush debounced JS saves & let continuous persistence settle
         ui.eval("dashboard", "(mc.flushState(), true)")
