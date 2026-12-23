@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Whole-tree zero-error mypy check for scripts/ (`make typecheck`, the pre-push hook and CI's python-and-lint job).
+"""Whole-tree zero-error mypy check for scripts/ and app/kokoro.py (`make typecheck`, the pre-push hook and CI's python-and-lint job).
 
 check_diff_quality.py types only the lines a change adds, so a renamed function or a changed return type that
-breaks unchanged lines passes it. This runs mypy on all of scripts/ and fails on any error.
+breaks unchanged lines passes it. This runs mypy on all of TARGETS and fails on any error.
 """
 import re
 import subprocess
@@ -12,12 +12,13 @@ from pathlib import Path
 from check_diff_quality import MYPY_VERSION, _mypy_cmd
 
 ROOT = Path(__file__).resolve().parent.parent
-ERR_RE = re.compile(r"^(scripts/[^:]+\.py):\d+:(?:\d+:)? error: ")
+TARGETS = ("scripts", "app/kokoro.py")
+ERR_RE = re.compile(r"^((?:scripts|app)/[^:]+\.py):\d+:(?:\d+:)? error: ")
 
 
 def run_mypy(root=ROOT):
-    """mypy's output on scripts/; raises RuntimeError when mypy can't run or crashed."""
-    cmd = _mypy_cmd(root, ["--platform", "linux", "scripts"])  # CI is Linux: the Mac hook checks the same
+    """mypy's output on TARGETS; raises RuntimeError when mypy can't run or crashed."""
+    cmd = _mypy_cmd(root, ["--platform", "linux", *TARGETS])  # CI is Linux: the Mac hook checks the same
     if not cmd:
         raise RuntimeError(f"mypy not found (pip install mypy=={MYPY_VERSION}, or install uv)")
     p = subprocess.run(cmd, cwd=root, capture_output=True, text=True, timeout=300)
@@ -49,7 +50,7 @@ def main(argv=None, root=ROOT):
             for row in found:
                 print(f"  {row}", file=sys.stderr)
         return 1
-    print("ok  mypy passed (0 errors in scripts/)")
+    print("ok  mypy passed (0 errors in scripts/ and app/kokoro.py)")
     return 0
 
 

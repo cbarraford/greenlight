@@ -70,7 +70,7 @@ Run the local verification suite before considering any change done:
 make lint        # ruff (scripts/, tests/, app/kokoro.py), check_safety.py (incl. JS syntax, token drift), tokens.py check, icons.py check, shellcheck
 make test-py     # all Python test suites (auto-routes script tests and pytest tests)
 make test-js     # Playwright Chromium UI & security tests (add `make test-webkit` for WKWebView parity)
-make typecheck   # mypy ratchet on all of scripts/ (typecheck-py), then Swift typecheck with -warnings-as-errors -strict-concurrency=targeted (runs on tryout.host off a Mac)
+make typecheck   # mypy ratchet on all of scripts/ and app/kokoro.py (typecheck-py), then Swift typecheck with -warnings-as-errors -strict-concurrency=targeted (runs on tryout.host off a Mac)
 make check-diff  # diff-scoped quality ratchet (stricter ruff, mypy, function size, Swift evalJS)
 make coverage    # Python tests with combined coverage.xml (PR CI enforces >= 70% diff coverage)
 ```
@@ -88,7 +88,7 @@ make coverage    # Python tests with combined coverage.xml (PR CI enforces >= 70
 - **Swift preferences & shell paths:** Always use `ud` instead of `UserDefaults.standard` (so `--uitest` stays isolated), `shellPath(_:)` for paths that may start with `~`, and `shellQuote(_:)` for arbitrary arguments.
 - **Python subprocesses:** Use argv lists; never add `shell=True` without owner-config justification and `# noqa: S602`.
 - **HTML/CSP:** Keep `<meta http-equiv="Content-Security-Policy">` intact on `app/dashboard.html`, `app/terminal.html`, and `app/stage.html`. Never add inline event handlers (`onclick=`, etc.), and keep `stageWeb` free of `WKScriptMessageHandler`.
-- **Modularity & tests:** Keep newly added Python functions in `scripts/` at or under **100 lines** and low complexity (`C901 <= 15`, enforced by `make check-diff`). Use `with open(...)` (`SIM115`), never leave `breakpoint()`/`pdb` (`T10`), and add tests in `tests/test_<module>.py` (script or `pytest` style — `scripts/run_py_tests.py` runs both and fails on empty files). Never weaken or skip existing assertions. `make typecheck-py` runs strict zero-error mypy across all of `scripts/`.
+- **Modularity & tests:** Keep newly added Python functions in `scripts/` at or under **100 lines** and low complexity (`C901 <= 15`, enforced by `make check-diff`). Use `with open(...)` (`SIM115`), never leave `breakpoint()`/`pdb` (`T10`), and add tests in `tests/test_<module>.py` (script or `pytest` style — `scripts/run_py_tests.py` runs both and fails on empty files). Never weaken or skip existing assertions. `make typecheck-py` runs strict zero-error mypy across all of `scripts/` and `app/kokoro.py`.
 - **Shell scripts:** Use `set -euo pipefail`, quote all expansions, and pass `shellcheck -S warning`.
 - **Visual design:** Always design in Greenlight's own visual language, defined in [`brand/DESIGN.md`](brand/DESIGN.md): its tokens (`--ds-*` in the pages, `DS` in Swift), its component recipes (§10) and its do/don't list (§12). A UI change is done only when it passes the acceptance gate in §13: screenshots in light and dark, every state, and a fresh-eyes critique. `brand/README.md` is the short version.
 - **Design tokens:** `brand/DESIGN.md`'s front matter is the token source. Never edit the generated `<style id="ds-tokens">` blocks or `app/Sources/Tokens.swift` by hand; change the spec and run `python3 scripts/tokens.py generate`. New UI code uses `--ds-*` / `DS` tokens, and `check_safety.py` enforces zero design-token drift.
