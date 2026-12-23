@@ -559,3 +559,18 @@ def test_transcript_files_keeps_resumed_and_subagent_codex_rollouts(isolated_hom
     assert found == {resumed.name, sub.name}, found
     st = sub.stat()
     assert agent_sessions._codex_rollout_head(sub, st.st_ino, st.st_size) == ("", "", "")  # the latest-session pick: still skipped
+
+
+def test_lazy_cold_imports_avoid_heavy_modules():
+    """Importing usage, agent_sessions, and dash_rpc.trees must not eagerly pull in greenlight, harness,
+    harness_limits, or ade_common at module import time."""
+    heavy = ("greenlight", "harness", "harness_limits", "ade_common")
+    for mod in ("usage", "agent_sessions", "dash_rpc.trees"):
+        code = (
+            f"import json, sys; sys.path.insert(0, {str(ROOT / 'scripts')!r}); "
+            f"import {mod}; "
+            f"print(json.dumps([m for m in {heavy!r} if m in sys.modules]))"
+        )
+        p = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True, timeout=15)
+        loaded = json.loads(p.stdout.strip())
+        assert loaded == [], f"importing {mod} eagerly loaded heavy modules: {loaded}"

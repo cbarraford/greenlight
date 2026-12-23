@@ -198,6 +198,17 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             w.makeKeyAndOrderFront(nil)
             if activate { NSApp.activate(ignoringOtherApps: true) }
         }
+        dashStream.syncWebVisibility()
+    }
+
+    var screenSleepObs: NSObjectProtocol?, screenWakeObs: NSObjectProtocol?
+    var memoryPressureSource: DispatchSourceMemoryPressure?
+
+    func handleMemoryPressure() {
+        discardStandbyTermWeb()
+        for c in allCenters { c.core.canvas.evictIfHidden() }
+        if !webs.contains(where: { dashStream.isWebVisible($0) }) { dashStream.dashSnapJSON = nil }
+        if !termWebs.contains(where: { dashStream.isWebVisible($0) }) { dashStream.lastTreesJSON = nil }
     }
 
     func applicationDidFinishLaunching(_ n: Notification) {
@@ -223,6 +234,34 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                     }
                 }
             }
+        }
+        for n in [NSWindow.didChangeOcclusionStateNotification, NSWindow.didMiniaturizeNotification, NSWindow.didDeminiaturizeNotification] {
+            NotificationCenter.default.addObserver(forName: n, object: nil, queue: .main) { [weak self] _ in
+                self?.dashStream.syncWebVisibility()
+                self?.adjustTickCadence()
+            }
+        }
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        screenSleepObs = wsCenter.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            guard let self else { return }
+            self.dashStream.syncWebPausedStates()
+            self.discardStandbyTermWeb()
+            for c in self.allCenters { c.core.canvas.evictIfHidden() }
+            self.adjustTickCadence()
+        }
+        screenWakeObs = wsCenter.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            guard let self else { return }
+            self.dashStream.resetBackoffsOnWake()
+            self.dashStream.restartSilentStreams(force: true)
+            self.dashStream.syncWebVisibility()
+            self.adjustTickCadence()
+            self.tick()
+        }
+        if !unittest {
+            let mem = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
+            mem.setEventHandler { [weak self] in self?.handleMemoryPressure() }
+            mem.resume()
+            memoryPressureSource = mem
         }
         installSessionObservers()
         // Installed at launch (not lazily in `window`) so relaunch can restore an open Settings pane when starting on Basement/Pipe.
@@ -1598,8 +1637,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     var preopenedPanes = [Int: PreopenedPane]()  // cold-load pre-forked first PTYs keyed by window id
     var standbyTermWeb: WKWebView?
     var standbyTermReady = false
+    static let standbyTermIdleTTL: TimeInterval = 60
     var standbyTermSig = ""
     var standbyTermWork: DispatchWorkItem?
+    var standbyTermEvictWork: DispatchWorkItem?
     var standbyTermClaims = 0
     private var lastSavedTermStateData = [Int: Data]()
     var termSaveWork = [Int: DispatchWorkItem]()  // internal for PerfTests: a held save's work item
@@ -1747,24 +1788,39 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         web.setValue(false, forKey: "drawsBackground")
         return web
     }
+    func scheduleStandbyTermEviction(after delay: TimeInterval = App.standbyTermIdleTTL) {
+        standbyTermEvictWork?.cancel()
+        guard standbyTermWeb != nil else { standbyTermEvictWork = nil; return }
+        let work = DispatchWorkItem { [weak self] in
+            self?.standbyTermEvictWork = nil
+            self?.discardStandbyTermWeb()
+        }
+        standbyTermEvictWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
     func warmStandbyTermWeb() {
-        guard !unittest, standbyTermWeb == nil, page("terminal") != nil else { return }
+        guard !unittest, standbyTermWeb == nil, dashStream.isScreenOn, page("terminal") != nil else { return }
         let web = makeTermWeb(frame: NSRect(x: 0, y: 0, width: 760, height: 460))
         standbyTermWeb = web
         standbyTermReady = false
         standbyTermSig = standbySignature()
         loadTerm(web, only: nil, standby: true)
+        scheduleStandbyTermEviction()
     }
     func discardStandbyTermWeb() {
         standbyTermWork?.cancel(); standbyTermWork = nil
+        standbyTermEvictWork?.cancel(); standbyTermEvictWork = nil
         let web = standbyTermWeb
         standbyTermWeb = nil
         standbyTermReady = false
         standbyTermSig = ""
         if let web {
+            let id = ObjectIdentifier(web)
             web.navigationDelegate = nil
             web.stopLoading()
-            paintedWebs.remove(ObjectIdentifier(web))
+            web.loadHTMLString("", baseURL: nil)
+            paintedWebs.remove(id)
+            dashStream.webPaused.removeValue(forKey: id)
             web.configuration.userContentController.removeScriptMessageHandler(forName: "term")
         }
     }
@@ -1775,10 +1831,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             return nil
         }
         guard standbyTermReady, !web.isLoading else { return nil }
+        standbyTermEvictWork?.cancel(); standbyTermEvictWork = nil
         standbyTermWeb = nil
         standbyTermReady = false
         standbyTermSig = ""
         standbyTermClaims += 1
+        dashStream.webPaused.removeValue(forKey: ObjectIdentifier(web))
+        web.setPagePaused(false)
         scheduleStandbyTermWeb(after: 0.4)
         return web
     }
@@ -2073,6 +2132,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         if let web = termWindow.contentView as? WKWebView { revealOnPaint(termWindow, web) }
         presentWindow(termWindow)
         if !uitest { (termWindow.contentView as? WKWebView)?.terminalJS.focus() }
+        dashStream.syncWebVisibility()
         syncOrbs()
         scheduleSessionSave()
     }
@@ -2708,7 +2768,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     func noteCheckInAction() { checkIn.noteAction() }
     func applicationDidBecomeActive(_ n: Notification) {
         adjustTickCadence()
-        flushDirtyWebs()
+        dashStream.syncWebVisibility()
         if !unittest { warmTermMetadata() }
         syncGlance(refreshPucks: false)
         emitCheckIn(checkIn.begin(via: "app", state: glance.desk.state))
@@ -2717,19 +2777,24 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     }
     func applicationDidResignActive(_ n: Notification) {
         adjustTickCadence()
+        dashStream.syncWebPausedStates()
         emitCheckIn(checkIn.end(via: "app"))
     }
     func applicationWillHide(_ n: Notification) {
         mainCenterOpenBeforeHide = isMainCenterOpen
         mainBasementOpenBeforeHide = isMainBasementOpen
+        dashStream.syncWebPausedStates()
     }
     func applicationDidUnhide(_ n: Notification) {
         mainCenterOpenBeforeHide = false; mainBasementOpenBeforeHide = false
-        flushDirtyWebs()
+        dashStream.syncWebVisibility()
     }
 
     private var tickInterval: TimeInterval = 0
-    private var lastThemeVarsKey = "", lastThemeVarsVal = ""
+    private var lastThemeVarsRev: UInt64 = .max
+    private var lastThemeVarsDark = false
+    private var lastThemeVarsVal = ""
+    private(set) var themeVarsRebuilds = 0
 
     func pushDecisionsIfNeeded() {
         let now = Date()
@@ -2754,11 +2819,15 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         tickInterval = interval
         timer?.invalidate()
         let t = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in self?.tick() }
-        t.tolerance = interval >= 5 ? 0.5 : 0.1
+        t.tolerance = interval >= 15 ? 2.0 : (interval >= 5 ? 0.5 : 0.1)
         timer = t
     }
 
     func adjustTickCadence() {
+        if !dashStream.isScreenOn && !uitest && !unittest {
+            scheduleTickTimer(interval: 15)
+            return
+        }
         let fast = uitest || NSApp?.isActive == true || treesProc != nil || localTreesProc != nil
             || allCenters.contains(where: { $0.core.run != nil })
             || tab.isVisible || greenlight.prompting || !(hintCore ?? greenlight).hint.isEmpty
@@ -2769,7 +2838,28 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     func tick() {
         Diag.enter("tick"); defer { Diag.leave() }
         adjustTickCadence()
+        greenlight.checkIn()
+        greenlight.deskReady = deskInputsReady
+        greenlight.checkRound(now: greenlight.awayClock(), calendar: greenlight.awayCalendar)
+        greenlight.checkBrief(now: greenlight.awayClock(), calendar: greenlight.awayCalendar)
+        greenlight.watchTurn()  // one held back by a running turn or the 5-minute gap
+        dashStream.terminateHungTreeFetches()
+        for c in allCenters { c.core.flushAwayHeld() }
+
+        let screenOn = dashStream.isScreenOn
+        if !screenOn && !unittest && !uitest {
+            dashStream.syncWebPausedStates()
+            return
+        }
+
+        dashStream.restartSilentStreams()
+        dashStream.syncWebPausedStates()
         flushDirtyWebs()
+        let hasVisibleDash = webs.contains { dashStream.isWebVisible($0) }
+        let hasVisibleTerm = termWebs.contains { dashStream.isWebVisible($0) }
+        let hasVisibleChat = allCenters.contains { $0.chatWindow?.isVisible == true }
+        let hasVisibleUI = unittest || uitest || NSApp?.isActive == true || hasVisibleDash || hasVisibleTerm || hasVisibleChat || glancePop?.isShown == true
+
         if hintStale { (hintCore ?? greenlight).hint = "" }  // a window hidden or moved mid-hover: drop the hint
         if greenlight.prompting, tab.isVisible != NSApp.isActive { NSApp.isActive ? tab.orderFront(nil) : tab.orderOut(nil) }  // the prompt waits with the recorder
         if NSApp.appearance?.name != appAppearance?.name { NSApp.appearance = appAppearance; palettePanel?.appearance = appAppearance }  // Settings › Appearance: System, Light or Dark, every window
@@ -2778,19 +2868,18 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         if termSync.themeName != theme.name { termSync.themeName = theme.name  // the terminals' chrome follows the mode; their screens stay as they are
             let m = termMode; termWebs.forEach { $0.terminalJS.mode(mode: m["mode"]!, lightBg: m["lightBg"]!, lightFg: m["lightFg"]!) }
             if projectsLoaded { refreshProjects() } }
-        greenlight.checkIn()
-        greenlight.deskReady = deskInputsReady
-        greenlight.checkRound(now: greenlight.awayClock(), calendar: greenlight.awayCalendar)
-        greenlight.checkBrief(now: greenlight.awayClock(), calendar: greenlight.awayCalendar)
-        greenlight.watchTurn()  // one held back by a running turn or the 5-minute gap
-        dashStream.terminateHungTreeFetches()
-        // keep workspaces and Basement pane states fresh while hidden (auto-run and background-tab alerts): a live stream does; a host
-        // whose stream is down or stale is fetched every 30 s (a terminal window up) or 60 s; one that never listed, every 10 s
-        // while the sidebar shows nothing
-        wantTrees(.tick(every: !termLoaded ? .infinity : termWins.values.contains(where: \.isVisible) ? 30 : devDir == nil ? 60 : .infinity))
-        if Date().timeIntervalSince(dashStream.metricsAt) > 30 { askBridgeMetrics() }
-        syncOrbs()
+        // Only poll stale `dash.py trees` on tick while a terminal window is actually visible & unoccluded (and screen is on);
+        // `wantTrees` also applies exponential backoff (30s -> 60s -> 300s) on consecutive stale fetches.
+        if screenOn {
+            wantTrees(.tick(every: !termLoaded || !hasVisibleTerm ? .infinity : 30))
+        }
+        if hasVisibleUI && Date().timeIntervalSince(dashStream.metricsAt) > 30 { askBridgeMetrics() }
         menuBar.syncGlanceIfScopesChanged()
+        if !hasVisibleUI {
+            menuBar.updateStatusItem(chiefRunning: greenlight.run != nil, runStart: greenlight.run?.start, markState: currentMenuBarMarkState, badgeCount: menuBarBadgeCount)
+            return
+        }
+        syncOrbs()
         let bellSig = "\(greenlight.questionsRev):\(greenlight.pucksRev):\(greenlight.inboxOpen):\(host):\(greenlight.chatHost):\(dashSync.repos)"
         if dashSync.bell.isEmpty || dashSync.bellSig != bellSig {
             dashSync.bellSig = bellSig
@@ -2818,7 +2907,6 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                 if !c.isPrimary, let cw = c.chatWindow, cw.title != t { cw.title = t }
             }
             if c.core.run != nil { c.core.now = Date() }
-            c.core.flushAwayHeld()
             if !c.isPrimary {
                 c.core.serverConnected = greenlight.serverConnected
                 let wantConnected = isLocalHost(c.core.chatHost) ? true : greenlight.serverConnected
@@ -2865,13 +2953,17 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
 
     /// What a page needs to wear the app's choices (§2.3, §2.5, §2.6): its data-accent, data-theme, Advanced --ds-* overrides,
     /// and --mc-* only where neither a non-default theme nor an Advanced colour already sets that role.
+    /// Cached behind `(themeRevision, isDark)` so steady-state ticks do zero dictionary/sorting allocations.
     func themeVars() -> String {
-        let custom = customColorCSS(dark: isDark)
-        let key = "\(theme.name)|\(isDark)|\(accentSet.id)|\(themeName)|\(custom.sorted { $0.key < $1.key })"
-        if key == lastThemeVarsKey { return lastThemeVarsVal }
+        let dark = isDark
+        if lastThemeVarsRev == themeRevision && lastThemeVarsDark == dark && !lastThemeVarsVal.isEmpty {
+            return lastThemeVarsVal
+        }
+        themeVarsRebuilds += 1
+        let custom = customColorCSS(dark: dark)
         let css: (NSColor) -> String? = { srgbHex($0).map { "#" + $0 } }
         let own = theme.name != (theme.dark ? "Greenlight" : "GitHub Light"), a = accentSet
-        let modeCustom = customColors[isDark ? "dark" : "light"] ?? [:]
+        let modeCustom = customColors[dark ? "dark" : "light"] ?? [:]
         let surfaceOwn = own && themeName == DSPalette.themes[0].id
         let tinted = a.id != "signal" && custom["--ds-accent-solid"] == nil
         let vars: [(String, String?)] = [
@@ -2881,14 +2973,15 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             ("text", surfaceOwn && modeCustom["fg"] == nil ? css(theme.fg) : nil),
             ("text2", surfaceOwn && modeCustom["muted"] == nil ? css(theme.blend(0.82)) : nil),
             ("dim", surfaceOwn && modeCustom["muted"] == nil ? css(theme.blend(0.6)) : nil),
-            ("accent", tinted ? "#" + dsHex(a.solid, dark: isDark) : nil),
-            ("on-accent", tinted ? "#" + dsHex(a.onSolid, dark: isDark) : nil),
+            ("accent", tinted ? "#" + dsHex(a.solid, dark: dark) : nil),
+            ("on-accent", tinted ? "#" + dsHex(a.onSolid, dark: dark) : nil),
         ]
         let res = "document.documentElement.dataset.accent = '\(a.id)'; "  // one of three fixed ids
             + "document.documentElement.dataset.theme = '\(themeSet.id)'; "  // one of the spec's theme ids (§2.6)
             + customColorVarNames.map { n in custom[n].map { "s.setProperty('\(n)', '\($0)');" } ?? "s.removeProperty('\(n)');" }.joined(separator: " ") + " "  // hex or color-mix of a hex: cleanCustomColors
             + vars.map { k, v in v.map { "s.setProperty('--mc-\(k)', '\($0)');" } ?? "s.removeProperty('--mc-\(k)');" }.joined(separator: " ")
-        lastThemeVarsKey = key
+        lastThemeVarsRev = themeRevision
+        lastThemeVarsDark = dark
         lastThemeVarsVal = res
         return res
     }
@@ -3048,6 +3141,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         wakeWork?.cancel(); wakeWork = nil
         netMonitor?.cancel(); netMonitor = nil
         if let o = wakeObs { NSWorkspace.shared.notificationCenter.removeObserver(o); wakeObs = nil }
+        if let o = screenSleepObs { NSWorkspace.shared.notificationCenter.removeObserver(o); screenSleepObs = nil }
+        if let o = screenWakeObs { NSWorkspace.shared.notificationCenter.removeObserver(o); screenWakeObs = nil }
+        memoryPressureSource?.cancel(); memoryPressureSource = nil
         dashStream.stopAll()
         greenlight.outboxProc?.terminate(); greenlight.outboxProc = nil
         greenlight.localOutboxProc?.terminate(); greenlight.localOutboxProc = nil
@@ -3075,6 +3171,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         revealOnPaint(window, fluid)
         presentWindow(window)
         placeChat()
+        dashStream.syncWebVisibility()
         if keysOnShow { keysOnShow = false; keysShown += 1; DispatchQueue.main.async { self.window.makeFirstResponder(self.fluid) } }  // followUp rang a workspace: j/k act on it
         scheduleSessionSave()
     }

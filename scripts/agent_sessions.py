@@ -14,20 +14,31 @@ import time
 from pathlib import Path
 from typing import Any
 
-import diag
-import external
-import greenlight
-import harness
-import last_agent
-import subscriptions
+from _gl import config_store as _config_store
 from _gl.tmux_screen import PathOwners
 
+_LAZY_MODS = frozenset({"diag", "external", "greenlight", "harness", "last_agent", "subscriptions"})
+_SESSION_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
 BIN_RE = re.compile(r"/[\w./@+-]{1,300}")  # fullmatch  # a harness binary the page may type: App.swift resumeOf, terminal.html BIN_OK
+
+
+def _mod(name: str) -> Any:
+    m = globals().get(name)
+    if m is None:
+        m = __import__(name)
+        globals()[name] = m
+    return m
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_MODS:
+        return _mod(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def harness_bin(h):
     """config.json's harnesses.<h>.bin when it's a plain absolute path (the page types it), else None: the PATH's."""
-    hs = greenlight.CONFIG.get("harnesses")
+    hs = _config_store.active_config().get("harnesses")
     c = hs.get(h) if isinstance(hs, dict) else None
     b = c.get("bin") if isinstance(c, dict) else None  # a malformed config.json must not take the snapshot down
     return b if isinstance(b, str) and BIN_RE.fullmatch(b) and ".." not in b else None
@@ -68,12 +79,13 @@ def agent_sessions(panes, paths):
     leaves behind): the console keeps an attached agent's tab while its session is one of these."""
     if not panes:
         return {}
+    la = _mod("last_agent")
     owners = PathOwners.literal(paths)
-    names = set().union(*last_agent.CMDS.values())
+    names = set().union(*la.CMDS.values())
     out: dict[str, set[str]] = {}
     for p in panes:
         s, w = p.get("session") or "", owners.find(p.get("cwd") or "")
-        if w and last_agent.SESSION_RE.fullmatch(s) and last_agent.cmd(p) in names:
+        if w and la.SESSION_RE.fullmatch(s) and la.cmd(p) in names:
             out.setdefault(w, set()).add(s)
     return {w: sorted(v) for w, v in out.items()}
 
@@ -95,6 +107,7 @@ def clear_caches() -> None:
 
 
 def _db_stamp(db_path: Path) -> tuple | None:
+    d_mod = _mod("diag")
     try:
         target = db_path.resolve()
         st = target.stat()
@@ -103,14 +116,14 @@ def _db_stamp(db_path: Path) -> tuple | None:
     wal = Path(f"{target}-wal")
     try:
         wst = wal.stat()
-        wkey: tuple[int, ...] = diag.stat_key(wal, wst)
+        wkey: tuple[int, ...] = d_mod.stat_key(wal, wst)
     except OSError:
         wkey = (0, 0, 0, 0)
-    return (*diag.stat_key(target, st), *wkey)
+    return (*d_mod.stat_key(target, st), *wkey)
 
 
 def _valid_session_id(val: object) -> str | None:
-    return val if isinstance(val, str) and harness.SESSION_ID_RE.fullmatch(val) else None
+    return val if isinstance(val, str) and _SESSION_ID_RE.fullmatch(val) else None
 
 
 def _explicit_session_id(ag: object) -> str | None:
@@ -124,7 +137,7 @@ def _explicit_session_id(ag: object) -> str | None:
 
 def _path_variants(path: str) -> list[str]:
     norm = path.rstrip("/") or "/"
-    real = external.real(path).rstrip("/") or "/"
+    real = _mod("external").real(path).rstrip("/") or "/"
     return [norm] if real == norm else [norm, real]
 
 
@@ -190,7 +203,7 @@ def _read_codex_rollout_head(path: Path) -> tuple[str, str, str, bool]:
     if cwd and not sid and (m := _UUID_TAIL_RE.search(path.stem)):
         sid = m.group(1)
     if cwd:
-        real_cwd = external.real(cwd).rstrip("/") or "/"
+        real_cwd = _mod("external").real(cwd).rstrip("/") or "/"
     return (cwd, real_cwd, sid, sub) if cwd else ("", "", "", sub)
 
 
@@ -291,7 +304,7 @@ def _codex_latest_sessions(paths: set[str], cutoff: float) -> dict[str, tuple[fl
     seen_keys: set[tuple[str, int, int]] = set()
     now = time.time()
     today_parts = time.strftime("%Y/%m/%d").split("/")
-    for home, d in [(h, d) for h in subscriptions.directories("codex") for d in _codex_day_dirs(h / "sessions", cutoff)]:
+    for home, d in [(h, d) for h in _mod("subscriptions").directories("codex") for d in _codex_day_dirs(h / "sessions", cutoff)]:
         is_today = list(d.parts[-3:]) == today_parts
         for ent_path, ino, size, mtime in _codex_day_entries(d, is_today, now):
             if mtime <= cutoff:
@@ -439,11 +452,12 @@ def _opencode_latest_sessions(paths: set[str], cutoff: float) -> dict[str, tuple
             return {}
     except OSError:
         return {}
+    ext = _mod("external")
     want = _path_alias_map(paths)
-    has_symlink = any((p.rstrip("/") or "/") != (external.real(p).rstrip("/") or "/") for p in paths)
+    has_symlink = any((p.rstrip("/") or "/") != (ext.real(p).rstrip("/") or "/") for p in paths)
     best: dict[str, tuple[float, str]] = {}
     for sid, dnorm, mt in _load_opencode_rows(db_path):
-        orig = want.get(dnorm) or (has_symlink and want.get(external.real(dnorm).rstrip("/") or "/"))
+        orig = want.get(dnorm) or (has_symlink and want.get(ext.real(dnorm).rstrip("/") or "/"))
         if not orig or orig in best or mt <= cutoff:
             continue
         best[orig] = (mt, sid)
@@ -453,7 +467,7 @@ def _opencode_latest_sessions(paths: set[str], cutoff: float) -> dict[str, tuple
 def _pick_session(
     path: str, ag: dict, live_ag: dict | None, cands: dict[str, tuple[Any, ...]], native: bool = True
 ) -> tuple[str | None, str | None]:
-    want = last_agent.harness_of((live_ag or {}).get("agentType") or ag.get("type"))
+    want = _mod("last_agent").harness_of((live_ag or {}).get("agentType") or ag.get("type"))
     if sid := _explicit_session_id(live_ag):
         return want, sid
     if not native or not cands:
@@ -476,6 +490,7 @@ def _pair_live_agents(pucks: list[dict], agents: list[tuple[str, dict | None]]) 
 
 
 def _needed_session_paths(pucks: list[dict], live_list: list[dict | None]) -> dict[str, set[str]]:
+    la = _mod("last_agent")
     need: dict[str, set[str]] = {"claude": set(), "codex": set(), "agy": set(), "opencode": set()}
     for puck, live_ag in zip(pucks, live_list):
         path, ag = puck.get("path"), puck.get("agent")
@@ -483,7 +498,7 @@ def _needed_session_paths(pucks: list[dict], live_list: list[dict | None]) -> di
             continue
         if _explicit_session_id(live_ag):
             continue
-        want = last_agent.harness_of((live_ag or {}).get("agentType") or ag.get("type"))
+        want = la.harness_of((live_ag or {}).get("agentType") or ag.get("type"))
         for h in (want,) if want is not None else tuple(need):
             if h in need:
                 need[h].add(path)
@@ -493,7 +508,7 @@ def _needed_session_paths(pucks: list[dict], live_list: list[dict | None]) -> di
 def _discover_sessions(need: dict[str, set[str]], cutoff: float) -> dict[str, dict[str, tuple[Any, ...]]]:
     """{path: {harness: (mtime, session id[, its login's directory: claude and codex])}}"""
     by_path: dict[str, dict[str, tuple[Any, ...]]] = {}
-    homes = [h for h in subscriptions.directories("claude") if os.path.isdir(h / "projects")] if need["claude"] else []
+    homes = [h for h in _mod("subscriptions").directories("claude") if os.path.isdir(h / "projects")] if need["claude"] else []
     for ws_path in need["claude"] if homes else ():
         hits = [(*found, h) for h in homes if (found := _claude_latest_session(ws_path, cutoff, h / "projects"))]
         if hits:
@@ -509,9 +524,10 @@ def _discover_sessions(need: dict[str, set[str]], cutoff: float) -> dict[str, di
 def _login_to_name(name, home):
     """The login directory a resume command names when there are several, as the tab's shell may export another: "~" for the
     CLI's own default, whose real name opens Claude's first-run setup."""
-    if len(subscriptions.directories(name)) < 2:
+    subs = _mod("subscriptions")
+    if len(subs.directories(name)) < 2:
         return ""
-    return "~" if subscriptions.is_default(name, home) else str(home)
+    return "~" if subs.is_default(name, home) else str(home)
 
 
 def add_sessions(pucks: list[dict], agents: list[tuple[str, dict | None]]) -> None:

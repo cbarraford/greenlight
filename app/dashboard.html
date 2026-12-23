@@ -1000,7 +1000,7 @@ body.hasdock:not(.nohex) .empty{right:var(--dock-w)}
 .empty .etry{min-height:16px;font-size:var(--fs-2);line-height:var(--lh-2);font-variant-numeric:tabular-nums;color:var(--text3)} .empty .etry .mono{font-size:var(--fs-2)}
 @keyframes spin{to{transform:rotate(360deg)}}
 svg[data-icon="working"]{animation:spin .9s linear infinite}
-body.gl-hidden *,body.paused *{animation-play-state:paused !important}
+body.gl-hidden *,body.gl-hidden *::before,body.gl-hidden *::after,body.paused *,body.paused *::before,body.paused *::after{animation-play-state:paused !important}
 .rescan{display:inline-flex;align-items:center;gap:var(--sp-1);margin-left:calc(-1 * var(--sp-2));border:0;background:none;color:inherit;font:inherit;padding:0 var(--sp-1);border-radius:var(--r-0);opacity:.8}
 .rescan:hover{opacity:1;background:var(--fill)}.rescan.on{animation:spin .9s linear infinite;cursor:default}
 
@@ -2926,6 +2926,21 @@ function sessionControls(p, scope){
 /* the MR's source branch, else the checkout's (as the hover card); a review checkout's local mr-N names nothing new */
 const branchOf = p => String((p.mr && p.mr.source_branch) || (p.branch !== "HEAD" && p.branch) || "");
 const CI_GLYPH = {success: ["done", ""], failed: ["crashed", "bad"], running: ["working", "run"], pending: ["queued", ""], canceled: ["queued", ""]};
+function agentCardSig(p){
+  const a = p.agent, mr = p.mr || {}, s = sessionInfo(p), c = s && connPlan(p);
+  const sidKey = `ac:${p.name}`, copied = !!(ui.copiedSid && ui.copiedSid.key === sidKey && s && (ui.copiedSid.text === s.id || ui.copiedSid.text === s.cmd));
+  const st = ui.stage && ui.stage.name === p.name ? [ui.stage.up, ui.stage.hush] : null;
+  return JSON.stringify([
+    p.name, p._runHost || "", p.path || "", p.project || "", p.goal || "", p.branch || "",
+    p.state, p.step || "", p.step_index ?? "", arr(p.steps), p.step_meta || null, p.why || "", p.action || "",
+    asking(p), trustAsking(p), agentAsk(p), !!ui.fullAsk[p.name], askLabel(p),
+    a.type || "", a.state || "", a.task || "", a.tool || "", a.input || "", a.last || "", agentSince(p),
+    mr.iid || "", mr.ref || "", mr.title || "", !!mr.draft, mr.source_branch || "", mr.pipeline || "",
+    !!mr.conflicts, mr.threads || 0, mr.threads_total || 0, mr.approvals || 0, mr.approvals_required || 0,
+    st, s ? [s.id, s.cmd] : null, c ? [c.live || "", c.busy || "", c.s?.cmd || ""] : null,
+    copied ? ui.copiedSid.kind : "",
+  ]);
+}
 function agentCard(p){  // one size everywhere: title + action, status + step bar, current question or tool output, then quiet MR signals and session actions
   const a = p.agent, wait = asking(p), trust = trustAsking(p), ag = agentMeta(a.type), mr = p.mr || {}, crash = p.state === "crashed" && !wait && a.state !== "working";
   const said = String(a.last || "").split("\n").filter(Boolean).pop() || "";
@@ -2944,14 +2959,14 @@ function agentCard(p){  // one size everywhere: title + action, status + step ba
   ].filter(Boolean);
   const sessEl = sessionControls(p, "ac"), br = branchOf(p);
   const sub = [mr.iid && mrRef(mr), p.project, br !== title && br, mr.draft && "draft", ag.tag, p.goal && p.goal !== title && short(p.goal, 80)].filter(Boolean).join(" · ");  // not when the goal is the title
-  return h("article", {class:"acard" + (wait ? " wait" : crash ? " crashed" : ""), "data-name": p.name, "aria-label":`${a.type || "agent"} on ${title}`,
+  const card = h("article", {class:"acard" + (wait ? " wait" : crash ? " crashed" : ""), "data-name": p.name, "aria-label":`${a.type || "agent"} on ${title}`,
     onmouseenter: () => hl(p.name, true), onmouseleave: () => hl(p.name, false)},
     h("div", {class:"atop"}, agentAv(a.type, 20),
       h("div", {class:"at"}, h("b", {title: a.task || title}, short(title, 160)),
         h("span", {title: sub}, sub)),
       h("div", {class:"aright"},
         h("span", {class:"el", "data-since": t0}, clock(t0)),
-        h("button", {class:"open" + (wait ? " ans" : ""), onclick: () => wait && !trust ? openAnswer(p.name) : openPuck(p)}, wait ? (trust ? "Open" : "Answer") : crash ? askLabel(p) : "Open"))),
+        h("button", {class:"open" + (wait ? " ans" : ""), onclick: () => wait && !trust ? openAnswer(p.name) : openPuck(card._p)}, wait ? (trust ? "Open" : "Answer") : crash ? askLabel(p) : "Open"))),
     h("div", {class:"astatus"},
       statusPill(wait ? "wait" : crash ? "red" : "blue", wait ? "Needs you" : crash ? "Crashed" : DOING[p.step] || (steps.length && STEP_NAMES[p.step]) || "Working"),
       steps.length ? h("span", {class:"astep"}, curName ? [h("b", {}, curName), ` · ${Math.min(i + 1, n)}/${n}`] : `All ${n} steps done`) : null),
@@ -2967,12 +2982,14 @@ function agentCard(p){  // one size everywhere: title + action, status + step ba
       : outLine(p, act, "", icon("terminal", 12, "alic"),
           h("span", {class:"mono", title: act}, a.tool ? [h("b", {class:"atool"}, a.tool), a.input ? `: ${a.input}` : ""] : act)),
     metaItems.length || sessEl ? h("div", {class:"afoot"}, metaItems.length ? h("div", {class:"ameta"}, ...metaItems) : null, sessEl) : null);
+  card._p = p;
+  return card;
 }
 /* the action a human request asks for, said the same in every row that offers it */
 const askLabel = p => asking(p) ? (trustAsking(p) ? "Open workspace" : "Answer") : p.mr && p.mr.role === "review" ? "Review MR" : p.step === "merge" ? "Review merge"
   : p.step === "milestone" ? "Set milestone" : p.state === "crashed" ? "Inspect failure" : p.state === "needs" ? "View request" : "Review MR";  // only an agent asking (a question, or a chat's reply) has one
 const agentRank = p => asking(p) ? 0 : p.state === "crashed" && p.agent.state !== "working" ? 1 : 2;  // urgency order: needs you, crashed, working
-function agentsStrip(docked){  // docked: the overview's strip, where idle crashed workspaces show only in the "N crashed" chip; every live agent shows, whatever its workspace's state
+function agentsStrip(docked, prevStrip){  // docked: the overview's strip, where idle crashed workspaces show only in the "N crashed" chip; every live agent shows, whatever its workspace's state
   const detached = !docked && ui.only === "agents";
   const all = detached ? [...shown(), ...fsPucks()] : shown();
   const cand = all.filter(p => agentLive(p) || !docked && p.state === "crashed"), live = cand.filter(matches).sort((a, b) => byMatch(a, b) || agentRank(a) - agentRank(b)), hid = live.length < cand.length;  // detached: crashed workspaces show as cards too (docked, idle ones show only in the chip); hid: the search hides some
@@ -2981,28 +2998,72 @@ function agentsStrip(docked){  // docked: the overview's strip, where idle crash
   const idle = all.filter(p => p.agent.type && !agentLive(p) && p.state !== "crashed").length;  // as the hover card: an idle agent on a crashed workspace reads "crashed"
   const working = live.filter(p => p.agent.state === "working").length;  // the pills count the cards below them
   const waiting = live.filter(asking).length;
-  const pills = [working ? statusPill("blue", `Working ${working}`) : null, waiting ? statusPill("orange", `${waiting} need${waiting === 1 ? "s" : ""} you`, {title:"Agents waiting on your answer"}) : null];  // agents only: waiting-on-others and done sit on the shelf
   const crashFilter = ui.q.trim().toLowerCase() === "crashed";
-  const emptyBody = detached && !live.length ? h("div", {class:"aempty"},
-    icon(hid ? "search" : "terminal", 20, "aemic"),
-    h("h3", {}, hid ? "No matching agents" : "No agents working"),
-    h("p", {}, hid ? `Clear the filter to see all ${cand.length} agent${cand.length === 1 ? "" : "s"}.`
-      : idle ? `${idle} idle workspace${idle === 1 ? "" : "s"} in Greenlight Center.` : "Start a task in Greenlight Center to see live agents here."),
-    hid ? h("button", {type:"button", class:"btn", onclick: () => { ui.q = ""; renderMain() }}, "Clear filter") : null) : null;
   const showCrash = crashed && !(detached && !live.length && hid);
-  return h("section", {class:"agents" + (detached ? " detached" : "")},
-    h("div", {class:"shead"}, h("h2", {}, "Agents"), ...pills, showCrash ? h("button", {class:"crash" + (crashFilter ? " on" : ""),
+  const showCards = !!(live.length && !(ui.agentsFolded && !ui.only));
+  const headSig = JSON.stringify([detached, working, waiting, crashed, idle, !!showCrash, crashFilter, live.length, hid, cand.length, !!ui.agentsFolded, ui.only || "", ui.away.includes("agents")]);
+  const cardEntries = showCards ? live.map(p => [hexKey(p), agentCardSig(p), p]) : [];
+  const bodySig = showCards ? cardEntries.map(([k, s]) => `${k}\u0001${s}`).join("\u0002") : `empty:${detached}:${hid}:${cand.length}:${idle}`;
+  const stripSig = `${headSig}\u0000${bodySig}`;
+  if (prevStrip && prevStrip._stripSig === stripSig) {
+    if (showCards) {
+      const cards = prevStrip.querySelectorAll(":scope > .acards > article.acard");
+      for (let i = 0; i < cardEntries.length && i < cards.length; i++) cards[i]._p = cardEntries[i][2];
+    }
+    return prevStrip;
+  }
+  const makeHead = () => {
+    const pills = [working ? statusPill("blue", `Working ${working}`) : null, waiting ? statusPill("orange", `${waiting} need${waiting === 1 ? "s" : ""} you`, {title:"Agents waiting on your answer"}) : null];  // agents only: waiting-on-others and done sit on the shelf
+    return h("div", {class:"shead"}, h("h2", {}, "Agents"), ...pills, showCrash ? h("button", {class:"crash" + (crashFilter ? " on" : ""),
         onclick: () => { ui.q = crashFilter && detached ? "" : "Crashed"; render() }}, icon("crashed-fill", 12, ""), `${crashed} crashed`) : null,
       live.length || ui.agentsFolded && !ui.only ? null : h("span", {class:"muted", style:"font-size:var(--fs-2)"}, hid ? "No agents match the search" : `No agents working · ${idle} idle`),
       h("span", {class:"sp"}),
       ui.only || !live.length ? null : h("button", {class:"fold", "aria-expanded": String(!ui.agentsFolded), title: ui.agentsFolded ? "Show agents" : "Hide agents",
             onclick: () => { ui.agentsFolded = !ui.agentsFolded; localSet("agentsFolded", ui.agentsFolded ? "1" : ""); renderMain() }},
           ui.agentsFolded ? `Show ${live.length} agent${live.length === 1 ? "" : "s"}` : "Hide", h("span", {class:"chev"},
- icon(ui.agentsFolded ? "chevron-right" : "chevron-down", 12))), popBtn("agents")),
-    live.length && !(ui.agentsFolded && !ui.only) ? h("div", {class:"acards"}, live.map(agentCard)) : emptyBody);
+ icon(ui.agentsFolded ? "chevron-right" : "chevron-down", 12))), popBtn("agents"));
+  };
+  const makeEmpty = () => detached && !live.length ? h("div", {class:"aempty"},
+    icon(hid ? "search" : "terminal", 20, "aemic"),
+    h("h3", {}, hid ? "No matching agents" : "No agents working"),
+    h("p", {}, hid ? `Clear the filter to see all ${cand.length} agent${cand.length === 1 ? "" : "s"}.`
+      : idle ? `${idle} idle workspace${idle === 1 ? "" : "s"} in Greenlight Center.` : "Start a task in Greenlight Center to see live agents here."),
+    hid ? h("button", {type:"button", class:"btn", onclick: () => { ui.q = ""; renderMain() }}, "Clear filter") : null) : null;
+  const cls = "agents" + (detached ? " detached" : "");
+  const sec = prevStrip && prevStrip.classList.contains("agents") ? prevStrip : h("section", {class: cls});
+  if (sec.className !== cls) sec.className = cls;
+  const oldHead = sec.querySelector(":scope > .shead");
+  if (!oldHead || sec._headSig !== headSig) {
+    const nextHead = makeHead();
+    if (oldHead) oldHead.replaceWith(nextHead); else sec.prepend(nextHead);
+    sec._headSig = headSig;
+  }
+  const oldCards = sec.querySelector(":scope > .acards"), oldEmpty = sec.querySelector(":scope > .aempty");
+  if (showCards) {
+    if (oldEmpty) oldEmpty.remove();
+    const wrap = oldCards || sec.appendChild(h("div", {class:"acards"}));
+    const prevByKey = new Map([...wrap.querySelectorAll(":scope > article.acard")].map(el => [el._cardKey, el]));
+    const nextCards = cardEntries.map(([key, sig, p]) => {
+      const hit = prevByKey.get(key);
+      if (hit && hit._cardSig === sig) { hit._p = p; return hit }
+      const card = agentCard(p);
+      card._cardKey = key; card._cardSig = sig;
+      return card;
+    });
+    reconcileList(wrap, nextCards);
+  } else {
+    if (oldCards) oldCards.remove();
+    const emptyBody = makeEmpty();
+    if (emptyBody) { if (oldEmpty) oldEmpty.replaceWith(emptyBody); else sec.append(emptyBody) }
+    else if (oldEmpty) oldEmpty.remove();
+  }
+  sec._stripSig = stripSig;
+  return sec;
 }
-setInterval(() => {
-  if (document.hidden || document.body.classList.contains("paused")) return;
+let clockTimer = 0, footTimer = 0, pausedDirty = false;
+const isPaused = () => document.hidden || document.body.classList.contains("paused");
+function tickClocks(){
+  if (isPaused()) return;
   document.querySelectorAll("[data-since]").forEach(e => {
     const v = clock(Number(e.dataset.since) || null);
     if (e.textContent !== v) e.textContent = v;
@@ -3014,7 +3075,16 @@ setInterval(() => {
       const s = relTime(t, now); if (e.textContent !== s) e.textContent = s;
     });
   }
-}, 1000);
+}
+function syncTimers(){
+  if (isPaused()) {
+    if (clockTimer) { clearInterval(clockTimer); clockTimer = 0 }
+    if (footTimer) { clearInterval(footTimer); footTimer = 0 }
+  } else {
+    if (!clockTimer) clockTimer = setInterval(tickClocks, 1000);
+    if (!footTimer) footTimer = setInterval(() => { if (!isPaused()) footer() }, 5000);
+  }
+}
 
 /* ---------- views ---------- */
 function counts(rows = shown()){
@@ -3584,48 +3654,83 @@ const FOOT_SHORT = {needs:"need you", raised:"your move", quiet:"waiting"};
 const halves = s => s.halves || [s];  // each host's own ts, scanned and scan_started (the app's merge of the server's and the Mac's); one host: the snapshot
 const oldest = (hs, k) => hs.reduce((a, x) => !a || (x[k] || 0) < (a[k] || 0) ? x : a, null);
 function footer(){
-  const f = document.getElementById("foot"), fid = umFocusId(f), kids = [];
-  const um = umMeters(ui.snap?.usage);  // each agent's plan usage, at the right end (issues 193, 393)
+  const f = document.getElementById("foot");
+  bugPoll();
+  const usageList = Array.isArray(ui.snap?.usage) ? ui.snap.usage.filter(p => p && p.id && ["ok", "failed", "na", "out"].includes(p.state)) : [];
   const hs = ui.snap ? halves(ui.snap) : [], two = hs.length > 1, old = oldest(hs, "ts");  // the stalest host: a frozen stream can't hide behind the other's Live
   const age = old && old.ts ? Math.round((Date.now() / 1000 - old.ts)) : NaN;
-  const live = ui.snap && age < 45, from = two ?` from ${old.label}` : "";
-  const stale = ui.view === "fullsend" && !ui.page && !ui.rescan && (ui.snap?.scan_error || ui.rescanErr);
-  if (live && stale) kids.push(h("span", {class: "fsgl s-crashed", role: "img", "aria-label": "Connected, but the scan failed", title: "Connected, but the scan failed"}, icon("crashed-fill", 14)));
-  else kids.push(h("span", {class: "live" + (live ? "" : " off") + (!ui.snap ? CONN.failed ? " bad" : " connecting" : "")}, !ui.snap ? (CONN.failed ? "Update timed out" : "Connecting…") : live ? "Live" : isFinite(age) ? `Last update${from} ${ago(age / 3600)} ago` : "No update time"));
-  if (!ui.snap && CONN.failed) kids.push(h("span", {}, "Last attempt at " + new Date(CONN.last).toLocaleTimeString([], {hour:"numeric", minute:"2-digit"})));
+  const live = !!(ui.snap && age < 45), from = two ? ` from ${old.label}` : "";
+  const stale = !!(ui.view === "fullsend" && !ui.page && !ui.rescan && (ui.snap?.scan_error || ui.rescanErr));
+  const liveText = live && stale ? "stale" : !ui.snap ? (CONN.failed ? "Update timed out" : "Connecting…") : live ? "Live" : isFinite(age) ? `Last update${from} ${ago(age / 3600)} ago` : "No update time";
+  const failAt = !ui.snap && CONN.failed ? "Last attempt at " + new Date(CONN.last).toLocaleTimeString([], {hour:"numeric", minute:"2-digit"}) : "";
   const todo = ui.snap ? ui.snap.pucks.filter(p => !p.built && p.state !== "done").length : 0, nb = ui.builds ? ui.builds.building.length : 0;
-  if (todo || nb) kids.push(h("span", {title: ui.builds ? ui.builds.building.join("\n") : ""},
-    nb ? icon("spark", 13) : null, (nb ? ` ${nb} building · ` : "") + `${todo} page${todo === 1 ? "" : "s"} to build` + (ui.builds && !ui.builds.parallel ? " (background builds off)" : "")));
+  const buildsTitle = ui.builds ? ui.builds.building.join("\n") : "", buildsPar = !(ui.builds && !ui.builds.parallel);
+  let scanText = "", scanTone = 0, each = "", se = null, seWhen = "";
   if (ui.snap) {  // the hexes' MR facts are only as fresh as greenlight's last scan (every 30 min); amber past 45m, red past 2h
     const hrsOf = x => x.scanned ? (Date.now() / 1000 - x.scanned) / 3600 : NaN, sc = oldest(hs.filter(x => x.scanned), "scanned") || ui.snap;  // the host scanned longest ago (one never scanned: its line in the title)
-    const hrs = hrsOf(sc), on = two && hrs > .75 ?` on ${sc.label}` : "";
-    const each = two ? "\n" + hs.map(x => `${x.label}: ${!x.scanned ? "not scanned yet" : hrsOf(x) < 1 / 60 ? "scanned just now" : `scanned ${ago(hrsOf(x))} ago`}`).join("\n") : "";
-    kids.push(h("span", {class: "scan", style: hrs > 2 ? `color:${ink("--red")}` : hrs > .75 ? `color:${ink("--orange")}` : null,
-      title: "When greenlight last checked GitLab, GitHub and Orca for every workspace. It rescans when Greenlight opens and on the scan interval in Settings." + each},
-      ui.rescan ? "Refreshing…" : !isFinite(hrs) ? "Not scanned yet" : hrs < 1 / 60 ? "Scanned just now" : `Scanned ${ago(hrs)} ago${on}`),
+    const hrs = hrsOf(sc), on = two && hrs > .75 ? ` on ${sc.label}` : "";
+    each = two ? "\n" + hs.map(x => `${x.label}: ${!x.scanned ? "not scanned yet" : hrsOf(x) < 1 / 60 ? "scanned just now" : `scanned ${ago(hrsOf(x))} ago`}`).join("\n") : "";
+    scanTone = hrs > 2 ? 2 : hrs > .75 ? 1 : 0;
+    scanText = ui.rescan ? "Refreshing…" : !isFinite(hrs) ? "Not scanned yet" : hrs < 1 / 60 ? "Scanned just now" : `Scanned ${ago(hrs)} ago${on}`;
+    const sErr = ui.snap.scan_error, rErr = ui.rescanErr;  // the newest scan died (greenlight.py's scan_error.json, or SSH exit 255): pick whichever is newer
+    se = sErr && rErr ? (rErr.ts > sErr.ts ? rErr : sErr) : (sErr || rErr);
+    if (se && !ui.rescan) {
+      const sa = ago((hostNow() - se.ts) / 3600);
+      seWhen = sa === "now" ? "just now" : `${sa} ago`;
+    } else se = null;
+  }
+  const np = parkedRows().length;  // the rail's count
+  const showParked = !!(np || ui.showParked && ui.snap?.pucks.some(p => isParked(p) && inView(p) && !fsOn(p))) && !ui.page && ui.view !== "loft";
+  const fn = ui.snap && !shows("hex") ? counts() : null;
+  const fnSig = fn ? ORDER.map(k => fn[k] || 0) : null;
+  const bugSt = bugState();
+  const umSig = usageList.map(p => {
+    const w = umTight(p);
+    return [p.id, p.state, umStale(p), !!(UM.pop && UM.at === p.id), w ? umPct(w) : null, w ? umIn(w.resets) : "", umSays(p)];
+  });
+  const fSig = JSON.stringify([
+    !!ui.snap, live, stale, liveText, failAt, todo, nb, buildsTitle, buildsPar,
+    scanText, scanTone, each, !!ui.rescan, se ? [se.msg || "", se.fix || "", seWhen, !!ui.snap?.scanned] : null,
+    showParked, np, !!ui.showParked, !ui.page, !!ui.stats, bugSt, !!BUG.pop, fnSig, umSig,
+  ]);
+  if (f._footSig === fSig) {
+    UM.list = usageList;
+    if (!usageList.length) umClose();
+    else if (UM.pop) umFill(UM.pop);
+    footFit(f);
+    umPlace(); bugPlace();
+    return;
+  }
+  const fid = umFocusId(f), kids = [];
+  const um = umMeters(ui.snap?.usage);  // each agent's plan usage, at the right end (issues 193, 393)
+  if (live && stale) kids.push(h("span", {class: "fsgl s-crashed", role: "img", "aria-label": "Connected, but the scan failed", title: "Connected, but the scan failed"}, icon("crashed-fill", 14)));
+  else kids.push(h("span", {class: "live" + (live ? "" : " off") + (!ui.snap ? CONN.failed ? " bad" : " connecting" : "")}, liveText));
+  if (failAt) kids.push(h("span", {}, failAt));
+  if (todo || nb) kids.push(h("span", {title: buildsTitle},
+    nb ? icon("spark", 13) : null, (nb ? ` ${nb} building · ` : "") + `${todo} page${todo === 1 ? "" : "s"} to build` + (!buildsPar ? " (background builds off)" : "")));
+  if (ui.snap) {
+    kids.push(h("span", {class: "scan", style: scanTone === 2 ? `color:${ink("--red")}` : scanTone === 1 ? `color:${ink("--orange")}` : null,
+      title: "When greenlight last checked GitLab, GitHub and Orca for every workspace. It rescans when Greenlight opens and on the scan interval in Settings." + each}, scanText),
       h("button", {class: "rescan" + (ui.rescan ? " on" : ""), title: stale ? "Retry scan (~40s)" : "Refresh now (~40s)", "aria-label": stale ? "Retry scan" : "Refresh now", disabled: !!ui.rescan,
         onclick: () => { takeOwed(); ui.rescanFail = 0; ui.rescanErr = null; rescanFor(); footer() }}, icon("refresh", 13), stale ? "Retry" : null));  // owed first: a snapshot that came before the click isn't its result
-    const sErr = ui.snap.scan_error, rErr = ui.rescanErr;  // the newest scan died (greenlight.py's scan_error.json, or SSH exit 255): pick whichever is newer
-    const se = sErr && rErr ? (rErr.ts > sErr.ts ? rErr : sErr) : (sErr || rErr);
-    if (se && !ui.rescan) {
-      const sa = ago((hostNow() - se.ts) / 3600), when = sa === "now" ? "just now" : `${sa} ago`;
-      const lead = ui.snap.scanned ? `The last scan stopped ${when}, so these facts are from the one before.` : `The scan stopped ${when}, so no workspaces have been scanned yet.`;
+    if (se) {
+      const lead = ui.snap.scanned ? `The last scan stopped ${seWhen}, so these facts are from the one before.` : `The scan stopped ${seWhen}, so no workspaces have been scanned yet.`;
       kids.push(h("span", {class: "scanerr", title: lead + (se.fix ? `\nFix: ${se.fix}.` : "")},
         `Scan failed: ${se.msg || "unknown error"}`, se.fix ? h("span", {class: "scanfix"}, ` · ${se.fix}`) : null));
     }
   }
-  const np = parkedRows().length;  // the rail's count
-  if ((np || ui.showParked && ui.snap?.pucks.some(p => isParked(p) && inView(p) && !fsOn(p))) && !ui.page && ui.view !== "loft") kids.push(h("button", {class: "rescan", "aria-pressed": String(ui.showParked), title: "Workspaces whose goal says (parked)",
+  if (showParked) kids.push(h("button", {class: "rescan", "aria-pressed": String(ui.showParked), title: "Workspaces whose goal says (parked)",
     onclick: () => { ui.showParked = !ui.showParked; render() }}, `${ui.showParked ? "Hide" : "Show"} parked (${np})`));
   if (!ui.page) kids.push(h("button", {class: "rescan", id: "stats-btn", "aria-haspopup": "dialog", "aria-expanded": String(!!ui.stats),
     title: "Spend, the harness scorecard and where workspaces wait", onclick: () => statsOpen(!ui.stats)}, "Stats"));
-  bugPoll(); kids.push(bugButton());
-  const fn = ui.snap && !shows("hex") ? counts() : null;
+  kids.push(bugButton());
   if (!ui.page) kids.push(h("span", {style:"flex-grow:1"}), fn ? h("span", {class:"fscope", title:"These counts cover all workspaces"}, "All", h("span", {class:"w"}, " workspaces"), ":") : "", ...ORDER.filter(k => fn && fn[k]).map(k =>  // the map's header counts them; a detached window keeps them here
     h("span", {class:"fst" + (["needs", "raised", "crashed"].includes(k) ? " ask" : ""), title: STATE[k].label}, h("span", {style:`color:${c(STATE[k].color)};display:flex`}, icon("hex", 12)), `${fn[k]}`, h("span", {class:"lbl"}, " " + stateWord(k)), h("span", {class:"sh"}, " " + (FOOT_SHORT[k] || stateWord(k))))));
   if (um) kids.push(um);
-  const fSig = kids.map(k => typeof k === "string" ? k : k.outerHTML).join("");
-  if (f._footSig !== fSig) { const onBug = document.activeElement === bugBtn() && !!bugBtn(); f._footSig = fSig; f.replaceChildren(...kids); if (um) umRestoreFocus(f, fid); if (onBug) bugBtn().focus({preventScroll: true}) }
+  const onBug = document.activeElement === bugBtn() && !!bugBtn();
+  f._footSig = fSig; f.replaceChildren(...kids);
+  if (um) umRestoreFocus(f, fid);
+  if (onBug) bugBtn().focus({preventScroll: true});
   footFit(f);  // past the width: short words, then only the counts that need you, then the scan age (shared with the Basement); only when the contents, width or font size changed
   umPlace(); bugPlace();
 }
@@ -3783,7 +3888,14 @@ function hexLeave(main, fx, left, still){  // leaving: into its chip when it lan
 function renderOverview(main, prevCells){
   const all = shown();
   main.classList.add("ov");
-  const strip = shows("agents") ? main.appendChild(agentsStrip(true)) : null, cards = strip && strip.querySelector(".acards"), CARDS = 240;  // §10.7: the board sizes as if the cards stood at most this tall
+  const prevStrip = main.querySelector(":scope > section.agents"), prevHead = main.querySelector(":scope > .whead");
+  const prevWrap = main.querySelector(":scope > .fieldwrap"), prevShelf = main.querySelector(":scope > .shelf");
+  let strip = null;
+  if (shows("agents")) {
+    strip = agentsStrip(true, prevStrip);
+    if (strip !== prevStrip) { if (prevStrip) prevStrip.replaceWith(strip); else main.prepend(strip) }
+  } else if (prevStrip) prevStrip.remove();
+  const cards = strip && strip.querySelector(".acards"), CARDS = 240;  // §10.7: the board sizes as if the cards stood at most this tall
   if (cards && cards.offsetHeight > CARDS) main.style.overflowY = "scroll";  // the page will scroll: reserve a classic scrollbar now, so W0 and the shelf's chips measure the width that remains (spares the second layout at the end)
   const cw = main.clientWidth;
   const pucks = all.filter(p => !onShelf(p)), shelf = all.filter(onShelf);  // nothing to do here: they wait on the shelf unless their agent is live
@@ -3792,82 +3904,109 @@ function renderOverview(main, prevCells){
   if (!st) ui.drill = null;
   const items = st ? st.members : stacks;
   if (st) shelf.length = 0;
-  const crumbs = st ? [h("button", {class:"crumb", onclick: () => drill(null)}, "Workspaces"), h("span", {class:"sep"}, "›"),
-    h("h2", {}, `${stackTitle(st)} · ${STATE[boardState(st)].label}`), h("span", {}, `${st.members.length} workspaces${st.dup ? " on this MR" : ""}`)] : [h("h2", {class:"sect"}, "Workspaces")];
   const found = (st ? st.members : all).filter(matches).sort(byMatch), out = st ? all.filter(p => matches(p) && !st.members.includes(p)).length : 0;
   SEARCH.top = searching() && found.length ? found[0].name : null;
-  crumbs.push(searchNote(found.length, undefined, [out, `${out} outside this stack`, () => drill(null)]));
   const on = {};
   for (const p of pucks) { const k = boardState(p); on[k] = (on[k] || 0) + 1 }
-  const head = h("div", {class:"whead"}, ...crumbs, h("span", {class:"sp"}),
-    ...ORDER.filter(k => on[k]).map(k => h("span", {class:"lg"}, stateGlyph(STATE[k]), STATE[k].label, h("b", {}, on[k]))));  // the shelf counts its own
-  main.append(head);
+  const headSig = JSON.stringify([st ? [st.name, stackTitle(st), st.members.length, !!st.dup, boardState(st)] : null, ui.q, found.length, out, ORDER.map(k => on[k] || 0)]);
+  let head = prevHead;
+  if (!head || head._headSig !== headSig) {
+    const crumbs = st ? [h("button", {class:"crumb", onclick: () => drill(null)}, "Workspaces"), h("span", {class:"sep"}, "›"),
+      h("h2", {}, `${stackTitle(st)} · ${STATE[boardState(st)].label}`), h("span", {}, `${st.members.length} workspaces${st.dup ? " on this MR" : ""}`)] : [h("h2", {class:"sect"}, "Workspaces")];
+    crumbs.push(searchNote(found.length, undefined, [out, `${out} outside this stack`, () => drill(null)]));
+    head = h("div", {class:"whead"}, ...crumbs, h("span", {class:"sp"}),
+      ...ORDER.filter(k => on[k]).map(k => h("span", {class:"lg"}, stateGlyph(STATE[k]), STATE[k].label, h("b", {}, on[k]))));  // the shelf counts its own
+    head._headSig = headSig;
+    if (prevHead) prevHead.replaceWith(head);
+    else if (strip) strip.after(head);
+    else main.prepend(head);
+  }
   const rows = SHELF.map(k => [k, shelf.filter(p => p.state === k).sort(byMatch)]).filter(([, ps]) => ps.length);  // a search: its matches lead the row, never behind "+N more"
-  const shelfEl = rows.length ? main.appendChild(h("div", {class:"shelf" + (ui.shelfAll ? " all" : "")}, rows.map(([k, ps]) => h("div", {class:"shrow"},
-    h("span", {class:"slab"}, stateGlyph(STATE[k]), STATE[k].label, h("b", {}, ps.length)),
-    h("div", {class:"chips"}, ps.map(p => Object.assign(h("button", {class:"chip" + (matches(p) ? "" : " dim"), onclick: () => openPuck(p), title: `${p.name}\n${p.cleanup_skip?.reason || p.action || p.why}`},
-      h("span", {class:"mono"}, short(p.name, 28)), h("span", {class:"rs"}, k === "done" && p.cleanup_skip ? `${p.mr && p.mr.state === "merged" ? "merged · " : ""}${cleanupSkipLabel(p.cleanup_skip)}` : k === "done" && p.mr && p.mr.state === "merged" ? "merged" : short((p.why || "").replace(/^waiting on /, ""), 22))), {_key: hexKey(p)}))))))) : null;
-  if (ui.shelfAll) main.querySelectorAll(".shrow .chips").forEach(row => {  // expanded: a row that wraps folds back from its end
-    const kids = [...row.children];
-    if (kids.some(k => k.offsetTop > kids[0].offsetTop)) row.append(h("button", {class:"chip more", "aria-expanded":"true", onclick: () => { ui.shelfAll = false; render() }}, "Show less"));
-  });
-  else {
-    const shRows = [...main.querySelectorAll(".shrow .chips")];
-    const measured = shRows.map(row => {
-      const kids = [...row.children], y = kids[0].offsetTop;
-      const tops = kids.map(k => k.offsetTop);
-      const i = tops.findIndex(t => t > y);
-      if (i < 0) return null;
-      return {row, kids, y, i, lefts: kids.slice(0, i).map(k => k.offsetLeft), widths: kids.slice(0, i).map(k => k.offsetWidth), rowRight: row.offsetLeft + row.clientWidth};
-    }).filter(Boolean);
-    for (const m of measured) {
-      let i = m.i;
-      // Estimate "+N more" button width (~72px) from already-measured chip positions to avoid iterative DOM reflows.
-      const estW = 76;
-      while (i > 0 && m.lefts[i - 1] + m.widths[i - 1] + estW > m.rowRight) i--;
-      const more = h("button", {class:"chip more", "aria-expanded":"false", onclick: () => { ui.shelfAll = true; render() }}, `+${m.kids.length - i} more`);
-      m.row.insertBefore(more, m.kids[i]);
-      if (more.offsetTop > m.y && i > 0) {
-        const mw = more.offsetWidth + 6;
-        while (i > 0 && m.lefts[i - 1] + m.widths[i - 1] + mw > m.rowRight) i--;
-        more.textContent = `+${m.kids.length - i} more`;
-        m.row.insertBefore(more, m.kids[i]);
+  let shelfEl = null;
+  if (rows.length) {
+    const shelfSig = JSON.stringify([cw, !!ui.shelfAll, rows.map(([k, ps]) => [k, ps.map(p => [
+      hexKey(p), matches(p), p.name, p.cleanup_skip?.reason || "", p.cleanup_skip ? cleanupSkipLabel(p.cleanup_skip) : "",
+      p.action || "", p.why || "", p.mr?.state || "",
+    ])])]);
+    if (prevShelf && prevShelf._shelfSig === shelfSig) {
+      shelfEl = prevShelf;
+      const flat = rows.flatMap(([, ps]) => ps);
+      const chips = [...shelfEl.querySelectorAll(".shrow .chips > .chip:not(.more)")];
+      for (let i = 0; i < flat.length && i < chips.length; i++) chips[i]._p = flat[i];
+    } else {
+      shelfEl = h("div", {class:"shelf" + (ui.shelfAll ? " all" : "")}, rows.map(([k, ps]) => h("div", {class:"shrow"},
+        h("span", {class:"slab"}, stateGlyph(STATE[k]), STATE[k].label, h("b", {}, ps.length)),
+        h("div", {class:"chips"}, ps.map(p => Object.assign(h("button", {class:"chip" + (matches(p) ? "" : " dim"), onclick: e => openPuck(e.currentTarget._p), title: `${p.name}\n${p.cleanup_skip?.reason || p.action || p.why}`},
+          h("span", {class:"mono"}, short(p.name, 28)), h("span", {class:"rs"}, k === "done" && p.cleanup_skip ? `${p.mr && p.mr.state === "merged" ? "merged · " : ""}${cleanupSkipLabel(p.cleanup_skip)}` : k === "done" && p.mr && p.mr.state === "merged" ? "merged" : short((p.why || "").replace(/^waiting on /, ""), 22))), {_key: hexKey(p), _p: p}))))));
+      shelfEl._shelfSig = shelfSig;
+      if (prevShelf) prevShelf.replaceWith(shelfEl);
+      else main.append(shelfEl);
+      if (ui.shelfAll) shelfEl.querySelectorAll(".shrow .chips").forEach(row => {  // expanded: a row that wraps folds back from its end
+        const kids = [...row.children];
+        if (kids.some(k => k.offsetTop > kids[0].offsetTop)) row.append(h("button", {class:"chip more", "aria-expanded":"true", onclick: () => { ui.shelfAll = false; render() }}, "Show less"));
+      });
+      else {
+        const shRows = [...shelfEl.querySelectorAll(".shrow .chips")];
+        const measured = shRows.map(row => {
+          const kids = [...row.children], y = kids[0].offsetTop;
+          const tops = kids.map(k => k.offsetTop);
+          const i = tops.findIndex(t => t > y);
+          if (i < 0) return null;
+          return {row, kids, y, i, lefts: kids.slice(0, i).map(k => k.offsetLeft), widths: kids.slice(0, i).map(k => k.offsetWidth), rowRight: row.offsetLeft + row.clientWidth};
+        }).filter(Boolean);
+        for (const m of measured) {
+          let i = m.i;
+          // Estimate "+N more" button width (~72px) from already-measured chip positions to avoid iterative DOM reflows.
+          const estW = 76;
+          while (i > 0 && m.lefts[i - 1] + m.widths[i - 1] + estW > m.rowRight) i--;
+          const more = h("button", {class:"chip more", "aria-expanded":"false", onclick: () => { ui.shelfAll = true; render() }}, `+${m.kids.length - i} more`);
+          m.row.insertBefore(more, m.kids[i]);
+          if (more.offsetTop > m.y && i > 0) {
+            const mw = more.offsetWidth + 6;
+            while (i > 0 && m.lefts[i - 1] + m.widths[i - 1] + mw > m.rowRight) i--;
+            more.textContent = `+${m.kids.length - i} more`;
+            m.row.insertBefore(more, m.kids[i]);
+          }
+        }
       }
     }
-  }
+  } else if (prevShelf) prevShelf.remove();
   const stripH = strip ? strip.offsetHeight - (cards ? Math.max(0, cards.offsetHeight - CARDS) : 0) : 0;  // more agents push the board down the page, never shrink it
   const H0 = Math.max(260, main.clientHeight - stripH - head.offsetHeight - (shelfEl ? shelfEl.offsetHeight : 0));  // the shelf measured, never sliced by the drawer
   if (!items.some(p => p.name === ui.openStack)) ui.openStack = null;
+  let wrap = null;
   if (items.length) {
     const {R, pos, w, h: ht} = honey(items.length, W0, H0, 40, 3);
     const WW = Math.max(W0, w + 32), HH = Math.max(H0, ht + 32), ml = (WW - w) / 2, mt = (HH - ht) / 2;
-    const wrap = h("div", {class:"fieldwrap" + (ui.openStack ? " stackopen" : "") + (items.some(p => ui.picked.has(p.name) || (p.members || []).some(m => ui.picked.has(m.name))) ? " picking" : ""), style:`width:${WW}px;height:${HH}px;--hph:${-Math.round(performance.now() % 1400)}ms`});
+    const wrapCls = "fieldwrap" + (ui.openStack ? " stackopen" : "") + (items.some(p => ui.picked.has(p.name) || (p.members || []).some(m => ui.picked.has(m.name))) ? " picking" : "");
     const whoFlag = !!(st && st.dup && R < 50);
-    items.forEach((p, k) => {
+    const nextItems = items.map((p, k) => {
       const x = ml + pos[k].x, y = mt + pos[k].y;
-      if (p.members) { wrap.append(stackFan(p, x, y, R, WW, HH)); return }
+      if (p.members) return stackFan(p, x, y, R, WW, HH);
       const cls = `cell${matches(p) ? "" : " dim"}${ui.picked.has(p.name) ? " picked" : ""}${inDock(p) ? " indock" : ""}`;
       const sig = cellSig(p, R, whoFlag), cached = prevCells && prevCells.get(hexKey(p));
       if (cached && cached._cellSig === sig) {
         dockable(p);
+        cached._p = p;
         if (cached.className !== cls) cached.className = cls;
         cached.style.left = `${x - R}px`; cached.style.top = `${y - R}px`;
         cached._x = x; cached._y = y;
-        wrap.append(cached);
-        return;
+        return cached;
       }
       const el = h("div", {class: cls, "data-name": p.name,
  "data-dock": dockable(p), "data-host": p._runHost || null, style:`left:${x - R}px;top:${y - R}px`,
-        "aria-label": p.asked ? `${p.name}, ${p.why}` : `${p.name}, ${STATE[faceOf(p)].label}${boardState(p) !== faceOf(p) ? `, ${STATE[boardState(p)].label}` : ""}: ${p.action || p.why}`, onclick: () => { if (ui.picked.has(p.name)) unpick(); openPuck(p) }, role:"button", tabindex:"0",
-        onmouseenter: () => hl(p.name, true), onmouseleave: () => hl(p.name, false),
-        onkeydown: e => e.key === "Enter" && openPuck(p)}, hexEl(p, R, whoFlag ? {live: true, who: true} : {live: true}));  // an MR's hexes too small to name themselves all read its number
-      el._key = hexKey(p); el._cellSig = sig; el._x = x; el._y = y; el._R = R; el._st = boardState(p);
+        "aria-label": p.asked ? `${p.name}, ${p.why}` : `${p.name}, ${STATE[faceOf(p)].label}${boardState(p) !== faceOf(p) ? `, ${STATE[boardState(p)].label}` : ""}: ${p.action || p.why}`, onclick: () => { const cp = el._p; if (ui.picked.has(cp.name)) unpick(); openPuck(cp) }, role:"button", tabindex:"0",
+        onmouseenter: () => hl(el._p.name, true), onmouseleave: () => hl(el._p.name, false),
+        onkeydown: e => e.key === "Enter" && openPuck(el._p)}, hexEl(p, R, whoFlag ? {live: true, who: true} : {live: true}));  // an MR's hexes too small to name themselves all read its number
+      el._key = hexKey(p); el._p = p; el._cellSig = sig; el._x = x; el._y = y; el._R = R; el._st = boardState(p);
       if (el._st === "needs" || el._st === "crashed") el.style.zIndex = 3;  // nothing on the move covers it
-      wrap.append(el);
+      return el;
     });
     prevCells = null;  // the hexes' handlers close over it: kept, each redraw would hold the board before it
-    main.insertBefore(wrap, shelfEl);
-  }
+    wrap = h("div", {class: wrapCls, style:`width:${WW}px;height:${HH}px;--hph:${-Math.round(performance.now() % 1400)}ms`});
+    wrap.append(...nextItems);
+  } else if (prevWrap) prevWrap.remove();
+  reconcileList(main, [strip, head, wrap, shelfEl].filter(Boolean));
   if (main.clientWidth < cw && !main.style.overflowY) {
     const nextPrev = hexCells(main);
     main.style.overflowY = "scroll"; main.replaceChildren(); renderOverview(main, nextPrev);
@@ -4453,19 +4592,59 @@ function fsFold(key){  // fold a group shut, or open it again: kept through refr
   // may have had no focused header to restore.
   keysHere(() => document.getElementById("fsgt-" + cssId(key))?.focus({preventScroll: true}));
 }
-function fsGroup(g){  // one stage's rows. One lifecycle among them: its steps head the columns, with how many are at each; mixed, each row says its own step
+function fsRowSig(p, primary){
+  const sel = ui.fsSel === p.name, {n, done, cur, off} = fsCur(p), g = fsGlyph(p), now = fsNow(p);
+  const since = num(p.full_send_since) ? ago(Math.max(0, Date.now() / 1000 - num(p.full_send_since)) / 3600) : "";
+  const ask = fsNeeds(p) || !!p.asked, e = p.answerErr;
+  return JSON.stringify([
+    p.name, p._runHost || "", p.path || "", sel, fsNeeds(p), !!primary, g, fsWhere(p), now, p.why || "",
+    !!(p.full_send_status || fsChecking(p)), n, done, cur, off, fsStepNow(p), since,
+    ask, p.asked?.id || "", e ? [e.state, ansSay(e), e.text] : null, !ask && p.path ? basementTip(p) : "",
+  ]);
+}
+function fsGroup(g, prevSec){  // one stage's rows. One lifecycle among them: its steps head the columns, with how many are at each; mixed, each row says its own step
   const xs = g.rows, ls = new Set(xs.map(p => arr(p.steps).join(" "))), one = ls.size === 1, n = Math.max(...xs.map(p => arr(p.steps).length));
   const steps = arr(xs[0].steps), at = steps.map(() => 0), shut = ui.fsFold.has(g.key), id = cssId(g.key), c = xs.length;
   if (one) for (const p of xs) { const q = fsCur(p); if (!q.done && !q.off && n) at[q.cur]++ }  // a dot off the lifecycle is a guess: it counts nowhere
-  return h("section", {class: "fssec" + (n ? "" : " fs0") + (one && n ? " mx" : "") + (shut ? " shut" : ""), "aria-label": g.title, "data-g": g.key, style: `--fsn:${n}`},
-    h("div", {class: "fsgh"}, h("h3", {}, h("button", {type: "button", id: "fsgt-" + id, class: "fsgt", "aria-expanded": String(!shut), "aria-controls": "fsgb-" + id,
-        title: `${shut ? "Show" : "Hide"} ${g.title}`, onclick: () => fsFold(g.key)},
-      icon(shut ? "chevron-right" : "chevron-down", 14), h("b", {}, g.title), h("span", {class: "fsgc" + (g.key === "needs" ? " asks" : ""), title: `${c} workspace${c === 1 ? "" : "s"}`}, String(c)))),
-      one && n && !shut ? h("div", {class: "fscols", "aria-hidden": "true"}, steps.map((k, j) => h("span", {title: STEP_GOALS[k] || fsCol(k)}, h("b", {}, fsCol(k)), h("i", {}, at[j] ? String(at[j]) : "")))) : null,
-      shut ? null : h("span", {class: "fsghn", "aria-hidden": "true"}, "Now")),
+  const cls = "fssec" + (n ? "" : " fs0") + (one && n ? " mx" : "") + (shut ? " shut" : "");
+  const ghSig = JSON.stringify([g.key, g.title, shut, one, n, steps.join(" "), at.join(","), c]);
+  const makeGh = () => h("div", {class: "fsgh"}, h("h3", {}, h("button", {type: "button", id: "fsgt-" + id, class: "fsgt", "aria-expanded": String(!shut), "aria-controls": "fsgb-" + id,
+      title: `${shut ? "Show" : "Hide"} ${g.title}`, onclick: () => fsFold(g.key)},
+    icon(shut ? "chevron-right" : "chevron-down", 14), h("b", {}, g.title), h("span", {class: "fsgc" + (g.key === "needs" ? " asks" : ""), title: `${c} workspace${c === 1 ? "" : "s"}`}, String(c)))),
+    one && n && !shut ? h("div", {class: "fscols", "aria-hidden": "true"}, steps.map((k, j) => h("span", {title: STEP_GOALS[k] || fsCol(k)}, h("b", {}, fsCol(k)), h("i", {}, at[j] ? String(at[j]) : "")))) : null,
+    shut ? null : h("span", {class: "fsghn", "aria-hidden": "true"}, "Now"));
+  if (prevSec && prevSec._fsGroupKey === g.key) {
+    if (prevSec.className !== cls) prevSec.className = cls;
+    prevSec.style.setProperty("--fsn", String(n));
+    const oldGh = prevSec.querySelector(":scope > .fsgh");
+    if (!oldGh || prevSec._fsGhSig !== ghSig) {
+      const nextGh = makeGh();
+      if (oldGh) oldGh.replaceWith(nextGh); else prevSec.prepend(nextGh);
+      prevSec._fsGhSig = ghSig;
+    }
+    const body = prevSec.querySelector(":scope > .fsgb");
+    if (body) {
+      body.hidden = shut;
+      if (shut) { if (body.childNodes.length) body.replaceChildren() }
+      else {
+        const oldRows = new Map([...body.querySelectorAll(":scope > .fsrow")].map(r => [r._fsKey, r]));
+        const nextRows = xs.map((p, i) => {
+          const primary = !i && g.key === "needs", sig = fsRowSig(p, primary), hit = oldRows.get(p.name);
+          if (hit && hit._fsSig === sig) { hit._p = p; return hit }
+          return fsRow(p, primary, sig);
+        });
+        reconcileList(body, nextRows);
+      }
+    }
+    return prevSec;
+  }
+  const sec = h("section", {class: cls, "aria-label": g.title, "data-g": g.key, style: `--fsn:${n}`},
+    makeGh(),
     h("div", {id: "fsgb-" + id, class: "fsgb", hidden: shut}, shut ? null : xs.map((p, i) => fsRow(p, !i && g.key === "needs"))));  // the first that needs you holds the view's one primary (§10.7)
+  sec._fsGroupKey = g.key; sec._fsGhSig = ghSig;
+  return sec;
 }
-function fsRow(p, primary){
+function fsRow(p, primary, preSig){
   const sel = ui.fsSel === p.name, {steps, n, done, cur, off} = fsCur(p), g = fsGlyph(p), now = fsNow(p);
   const step = done ? "Done" : fsStepNow(p);
   const since = num(p.full_send_since) ? ago(Math.max(0, Date.now() / 1000 - num(p.full_send_since)) / 3600) : "";
@@ -4474,7 +4653,7 @@ function fsRow(p, primary){
     if (e.key === "Enter" || e.key === " ") { e.preventDefault(); fsSelect(p.name) }
     else if (e.key === "ArrowDown" || e.key === "ArrowUp") { e.preventDefault(); const rs = [...document.querySelectorAll(".fsrow")], k = rs.indexOf(e.currentTarget); const r = rs[k + (e.key === "ArrowDown" ? 1 : -1)]; if (r) { r.focus({preventScroll: true}); r.scrollIntoView({block: "nearest"}) } }  // focus() alone may center it; nearest moves it the least, and .fstw's scroll-padding keeps it below a sticky head
   };
-  return h("div", {id: "fs-" + cssId(p.name), class: "fsrow" + (sel ? " sel" : "") + (fsNeeds(p) ? " asks" : ""), tabindex: "0", "aria-current": sel ? "true" : null, "data-fs": p.name,
+  const row = h("div", {id: "fs-" + cssId(p.name), class: "fsrow" + (sel ? " sel" : "") + (fsNeeds(p) ? " asks" : ""), tabindex: "0", "aria-current": sel ? "true" : null, "data-fs": p.name,
       onclick: () => fsSelect(p.name), onkeydown: nav},
     h("span", {class: "fsgl s-" + g[1], role: "img", "aria-label": g[2], title: g[2]}, icon(g[0], 16, "")),
     h("div", {class: "fsws"}, h("b", {title: p.name}, p.name), fsWhere(p) ? h("span", {class: "muted"}, fsWhere(p)) : null),
@@ -4484,7 +4663,9 @@ function fsRow(p, primary){
     h("span", {class: "fsage", title: since ? `In full send for ${since}` : null}, since),
     h("div", {class: "fsact"}, fsGo(p, primary),
       h("button", {type: "button", id: "fsret-" + cssId(p.name), class: "btn ico fsret", "aria-label": `Return ${p.name} to the board`, title: "Return to the board",
-        onclick: e => { e.stopPropagation(); fullSend([p.name], false, [p]) }}, icon("undo", 16))));
+        onclick: e => { e.stopPropagation(); fullSend([p.name], false, [row._p]) }}, icon("undo", 16))));
+  row._p = p; row._fsKey = p.name; row._fsSig = preSig || fsRowSig(p, primary);
+  return row;
 }
 function fsTip(name, open){ return `${name} · ${open ? "Hide" : "Show"} the log` }
 function fsLogToggle(e){  // in place, not a re-render: the button keeps the keys, and the log its scroll
@@ -5321,23 +5502,54 @@ function fsPanel(all){  // the selected workspace's log, or every workspace's la
       arr(p.activity).length >= FS_KEPT ? h("p", {class: "fskept"}, `From the last ${FS_KEPT} moves`) : null,  // the host keeps that many: older ones aren't counted
       fsActivityEl(p, acts, f, pins, listW0, listW1)]);
 }
-function renderFullSend(main){
+function fsPanelSig(all){
+  const min = Math.floor(Date.now() / 60000);
+  const p = ui.fsSel && all.find(x => x.name === ui.fsSel);
+  if (!p) {
+    return JSON.stringify(["fleet", min, !!ui.fsLogOpen, ui.fsFWin || "", searching(), !!ui.answering, ui.snap?.max_concurrent_agents ?? null,
+      all.map(x => [x.name, x.state, x.step || "", x.full_send_status || "", x.full_send_since || 0,
+        x.agent?.state || "", x.agent?.type || "", x.agent?.since || 0, x.agent?.run_since || 0, x.agent?.idle_h ?? null,
+        x.asked?.id || "", x.asked?.ts || 0, asking(x), asking(x) ? agentAsk(x) : "", x.why || "", x.mr?.ref || "",
+        arr(x.steps), arr(x.activity)])]);
+  }
+  const askSt = ui.ask[p.name], pa = p.asked ? ui.pingAns[p.asked.id] : null, fw = ui.fsWrite[p.name];
+  const wpCopied = ui.copiedSid && ui.copiedSid.key === `wp:${p.name}` ? [ui.copiedSid.text, ui.copiedSid.kind] : null;
+  return JSON.stringify(["ws", min, !!ui.fsLogOpen, p.name, p.state, p.step || "", p.full_send_since || 0, p.full_send_status || "",
+    fsWhere(p), fsNeeds(p), fsGlyph(p), p.asked || null, asking(p), asking(p) ? agentAsk(p) : "",
+    !!ui.answering, !!ui.afull, ui.fsFilter, ui.fsWin || "", ui.fsRanges[p.name] || null, ui.fsCardWin || null, wpCopied,
+    askSt ? [!!askSt.loading, !!askSt.suggesting, !!askSt.sending, !!askSt.sent, !!askSt.failed, askSt.err || "", askSt.draft || "", askSt.resp || null, askSt.chat || null, askSt.b || null] : null,
+    pa ? [!!pa.sending, pa.draft || ""] : null,
+    fw ? [!!fw.loading, fw.err || "", fw.resp?.kind || ""] : null,
+    arr(p.activity), all.map(x => [x.name, arr(x.activity).length])]);
+}
+function renderFullSend(main, liveFs){
   const all = fsPucks(), ps = all.filter(matches), conf = fsConf(), merged = fsMergedToday(all);
   const liveNames = new Set(all.map(p => p.name));
   for (const k of Object.keys(ui.fsRanges)) if (!liveNames.has(k)) delete ui.fsRanges[k];
   if (ui.fsSel && !liveNames.has(ui.fsSel)) { ui.fsSel = null; ui.fsCardWin = null }
   main.classList.add("fsmode");
-  const head = h("div", {class: "fshead"}, h("h2", {}, "Full send"),
-    h("span", {class: "muted"}, all.length ? `${all.length} driving` + (merged ? ` · ${merged} merged today` : "") : "None driving"), all.length ? searchNote(ps.length) : null,
-    h("button", {type: "button", id: "fs-model", class: "btn quiet sm fschip", title: "The model Chief drives full send with. Change it in Settings", onclick: () => post({cmd: "fullsend", op: "settings"})},
-      icon("spark", 14), h("span", {}, String(conf.label || FS_DEFAULT.label))));
-  const dial = fsDial();
+  const headSig = JSON.stringify([all.length, merged, ps.length, ui.q, String(conf.label || FS_DEFAULT.label)]);
+  const makeHead = () => {
+    const el = h("div", {class: "fshead"}, h("h2", {}, "Full send"),
+      h("span", {class: "muted"}, all.length ? `${all.length} driving` + (merged ? ` · ${merged} merged today` : "") : "None driving"), all.length ? searchNote(ps.length) : null,
+      h("button", {type: "button", id: "fs-model", class: "btn quiet sm fschip", title: "The model Chief drives full send with. Change it in Settings", onclick: () => post({cmd: "fullsend", op: "settings"})},
+        icon("spark", 14), h("span", {}, String(conf.label || FS_DEFAULT.label))));
+    el._fsHeadSig = headSig;
+    return el;
+  };
   if (!all.length) {
     ui.fsFleetTop = null; ui.fsCardWin = null;
-    main.append(h("div", {class: "fsv"}, h("div", {class: "fsmain"}, head, dial,
-      h("div", {class: "fsempty"}, icon("bolt", 20, "ehx"), h("h2", {}, "Nothing in full send"),
-        h("p", {}, "Drag a workspace onto Full send, or turn it on from its page. Chief drives it to merge and asks you only when it has to."),
-        h("button", {type: "button", class: "btn", onclick: () => toView("overview")}, "Go to Overview")))));
+    if (liveFs && liveFs.querySelector(".fsempty")) {
+      const oldHead = liveFs.querySelector(".fsmain > .fshead");
+      if (!oldHead || oldHead._fsHeadSig !== headSig) { const nh = makeHead(); if (oldHead) oldHead.replaceWith(nh); else liveFs.querySelector(".fsmain")?.prepend(nh) }
+      fsConfSync(fsMinConf());
+      document.getElementById("fs-conf-info")?.setAttribute("aria-expanded", String(ui.fsConfPop));
+    } else {
+      main.replaceChildren(h("div", {class: "fsv"}, h("div", {class: "fsmain"}, makeHead(), fsDial(),
+        h("div", {class: "fsempty"}, icon("bolt", 20, "ehx"), h("h2", {}, "Nothing in full send"),
+          h("p", {}, "Drag a workspace onto Full send, or turn it on from its page. Chief drives it to merge and asks you only when it has to."),
+          h("button", {type: "button", class: "btn", onclick: () => toView("overview")}, "Go to Overview")))));
+    }
     if (ui.fsConfPop) fsConfPopRender();
     return;
   }
@@ -5346,11 +5558,49 @@ function renderFullSend(main){
     gs.sort((a, b) => byMatch(a.rows[0], b.rows[0]));
     SEARCH.top = gs.find(g => !ui.fsFold.has(g.key))?.rows[0].name || null;
   }
-  main.append(h("div", {class: "fsv", "data-k": ui.fsSel ? `${ui.fsSel}\n${ui.fsFilter}` : "fleet"},
-    h("div", {class: "fsmain"}, head, dial, h("div", {class: "fstw"},
+  const nextK = ui.fsSel ? `${ui.fsSel}\n${ui.fsFilter}` : "fleet";
+  const pSig = fsPanelSig(all);
+  if (liveFs && liveFs.querySelector(".fstw")) {
+    const fsMain = liveFs.querySelector(":scope > .fsmain");
+    const oldHead = fsMain?.querySelector(":scope > .fshead");
+    if (!oldHead || oldHead._fsHeadSig !== headSig) { const nh = makeHead(); if (oldHead) oldHead.replaceWith(nh); else fsMain?.prepend(nh) }
+    fsConfSync(fsMinConf());
+    document.getElementById("fs-conf-info")?.setAttribute("aria-expanded", String(ui.fsConfPop));
+    const fstw = fsMain.querySelector(":scope > .fstw");
+    const oldGroups = new Map([...fstw.querySelectorAll(":scope > section.fssec")].map(s => [s._fsGroupKey, s]));
+    const nextChildren = gs.map(g => fsGroup(g, oldGroups.get(g.key)));
+    if (!ps.length) nextChildren.push(fstw.querySelector(":scope > .fsnone") || h("p", {class: "fsnone"}, "Nothing matches the search"));
+    reconcileList(fstw, nextChildren);
+    const oldLog = liveFs.querySelector(":scope > aside.fslog");
+    let logEl = oldLog;
+    if (oldLog && oldLog._fsPanelSig === pSig) {
+      if (ui.fsH) oldLog.style.setProperty("--fs-h", `${ui.fsH}px`); else oldLog.style.removeProperty("--fs-h");
+      const pb = oldLog.querySelector("#fslog-b");
+      if (pb && pb.hidden === !!ui.fsLogOpen) {
+        const open = !!ui.fsLogOpen;
+        pb.hidden = !open;
+        const tog = oldLog.querySelector("#fs-logtog");
+        if (tog) {
+          tog.setAttribute("aria-expanded", String(open));
+          tog.title = fsTip(tog.querySelector("span")?.textContent || "", open);
+          tog.querySelector(".ic")?.replaceWith(icon(open ? "chevron-down" : "chevron-up", 16));
+        }
+      }
+    } else {
+      logEl = fsPanel(all);
+      logEl._fsPanelSig = pSig;
+    }
+    main.replaceChildren(h("div", {class: "fsv", "data-k": nextK}, fsMain, logEl));
+    if (ui.fsConfPop) fsConfPopRender();
+    return;
+  }
+  const panel = fsPanel(all);
+  panel._fsPanelSig = pSig;
+  main.replaceChildren(h("div", {class: "fsv", "data-k": nextK},
+    h("div", {class: "fsmain"}, makeHead(), fsDial(), h("div", {class: "fstw"},
       gs.map(g => fsGroup(g)),
       ps.length ? null : h("p", {class: "fsnone"}, "Nothing matches the search"))),
-    fsPanel(all)));
+    panel));
   if (ui.fsConfPop) fsConfPopRender();
 }
 function normWsPath(p){
@@ -7439,8 +7689,13 @@ function outShareRender(first){
 }
 document.addEventListener("visibilitychange", () => {
   document.body.classList.toggle("gl-hidden", document.hidden);
+  syncTimers();
   if (document.hidden && ui.out) saveOutLooked(ui.out);
   if (document.hidden) flushDashSave();
+  else if (!document.body.classList.contains("paused")) {
+    if (pausedDirty) flushPausedRender();
+    else { tickClocks(); footer(); if (ui.dq.open) dqTickDeadlines() }
+  }
 });
 window.addEventListener("pagehide", () => { if (ui.out) saveOutLooked(ui.out); flushDashSave() });
 function renderNone(main){  // no workspaces at all: Chief starts one; all hidden by the project or parked filter: clear them
@@ -7487,7 +7742,7 @@ function renderMain(hasFullSend = fsPucks().length > 0){
   const wasLoft = main.classList.contains("lftmode"), fe = document.activeElement, fid = document.hasFocus() && fe && main.contains(fe) && fe.id, fsel = fid && [fe.selectionStart, fe.selectionEnd];
   const fsName = fid && fe.closest(".fsrow")?.dataset.fs;  // a Full send row (or its button) whose group a refresh folds away: the keys go to that group's header
   const fname = !fid && fe && fe.matches && fe.matches(`#main :is(${NAV})`) && fe.dataset.name;  // j/k's ring: the same workspace after a refresh, focused or not (followUp rings it before Center is up)
-  const fsv = main.querySelector(".fsv"), fsKeep = fsv && {tw: fsv.querySelector(".fstw")?.scrollTop || 0}, fsPb = fsv?.querySelector(".fspb:not([hidden])");  // Full send: its table and log, as .w-log
+  const fsv = main.querySelector(".fsv"), prevFsK = fsv?.dataset.k, fsKeep = fsv && {tw: fsv.querySelector(".fstw")?.scrollTop || 0}, fsPb = fsv?.querySelector(".fspb:not([hidden])");  // Full send: its table and log, as .w-log
   if (fsPb) ui.fsPb = [fsv.dataset.k, fsPb.scrollTop];  // a folded log keeps the place it was folded at
   const prevCells = !ui.page && shows("hex") && ui.view === "overview" ? hexCells(main) : null;
   const was = hexBefore(main);
@@ -7501,15 +7756,22 @@ function renderMain(hasFullSend = fsPucks().length > 0){
     visibleDiff = null;
   }
   const board = ui.snap && !ui.page && shows("hex") && onBoard() ? shown() : [];
-  const liveList = board.length && main.firstElementChild?.classList.contains("list")
-    && (ui.view === "list" || main.offsetWidth < 560) ? main.firstElementChild : null;
-  if (liveList) main.querySelector(":scope > .fsgap")?.remove();
+  const wasOv = main.classList.contains("ov"), wasFs = main.classList.contains("fsmode");
+  main.style.overflowY = "";
+  const narrowList = ui.view === "list" || main.clientWidth < 560;
+  const liveList = board.length && main.firstElementChild?.classList.contains("list") && narrowList ? main.firstElementChild : null;
+  const liveOv = board.length && wasOv && !narrowList && main.querySelector(":scope > .whead") ? main : null;
+  const liveAgentsOnly = ui.snap && !ui.page && !shows("hex") && shows("agents")
+    && main.childElementCount === 1 && main.firstElementChild?.classList.contains("detached") ? main.firstElementChild : null;
+  const liveFs = ui.snap && !ui.page && shows("hex") && ui.view === "fullsend"
+    && wasFs && main.firstElementChild?.classList.contains("fsv") ? main.firstElementChild : null;
+  ui.fsConfDrag = null;  // never leave an uncommitted range drag stuck across a refresh
+  if (liveList || liveOv || liveAgentsOnly || liveFs) main.querySelector(":scope > .fsgap")?.remove();
   else {
     main.firstElementChild?._observer?.disconnect();
-    ui.fsConfDrag = null;  // never leave an uncommitted range drag stuck across a DOM rebuild
     main.replaceChildren();
   }
-  main.classList.remove("ov", "fsmode", "lftmode"); main.style.overflowY = ""; ui.dk = {}; SEARCH.top = null;  // each view names its first match
+  main.classList.remove("ov", "fsmode", "lftmode"); ui.dk = {}; SEARCH.top = null;  // each view names its first match
   document.body.classList.toggle("nohex", !shows("hex"));
   if (!ui.snap) { main.classList.add("ov"); const bad = CONN.failed, retrying = !bad && CONN.tries > 0;
     const retry = () => { CONN.tries++; CONN.refocus = true; post({cmd: "ready"}); armConn(); renderMain(); footer(); document.querySelector("#main .empty").focus() };  // the page's own hello again: the app answers with the latest update
@@ -7522,11 +7784,16 @@ function renderMain(hasFullSend = fsPucks().length > 0){
       h("div", {class:"ebtns", style: bad || retrying || CONN.slow ? null : "visibility:hidden"}, bad || retrying ? h("button", {class:"btn primary", id:"retry", disabled: retrying, onclick: retry}, icon("refresh", 13), retrying ? "Retrying…" : "Retry") : null,
         h("button", {class:"btn", id:"connset", onclick: () => post({cmd:"settings"})}, "Open settings")))); return }  // the host lives in Settings; its row is kept from the start so nothing jumps at 5s  // seen, not re-announced every second; the clock ticks: it's trying, not stuck
   if (ui.page) renderPage(main);
-  else if (!shows("hex")) { if (shows("agents")) main.append(agentsStrip()) }  // a view's own window; the hive stays in the main one
-  else if (ui.view === "fullsend") renderFullSend(main);  // its own empty state; never the list's narrow fallback
+  else if (!shows("hex")) {
+    if (shows("agents")) {
+      const strip = agentsStrip(false, liveAgentsOnly);
+      if (strip !== liveAgentsOnly) main.replaceChildren(strip);
+    }
+  }  // a view's own window; the hive stays in the main one
+  else if (ui.view === "fullsend") renderFullSend(main, liveFs);  // its own empty state; never the list's narrow fallback
   else if (ui.view === "loft") top = renderLoft(main, keep);
   else if (!board.length) renderNone(main);  // one empty state for every view
-  else if (liveList || ui.view === "list" || main.clientWidth < 560) renderList(main, liveList, board);
+  else if (liveList || narrowList) renderList(main, liveList, board);
   else renderOverview(main, prevCells);
   if (ui.snap && !ui.page && ui.view === "overview" && main.querySelector(":scope > .whead,:scope > .empty")) main._ov = {size: mainSize(main), drill: ui.drill};
   if (ui.fsDrag && (ui.view !== "fullsend" || ui.page || !ui.fsLogOpen || ui.fsSel !== ui.fsDrag.ws || !document.getElementById("fs-strip"))) ui.fsDrag.cancel();
@@ -7542,7 +7809,7 @@ function renderMain(hasFullSend = fsPucks().length > 0){
   if (fsv2) {
     const tw = fsv2.querySelector(".fstw"), pb = fsv2.querySelector(".fspb");
     if (tw) tw.scrollTop = fsKeep.tw;
-    if (fsv2.dataset.k === "fleet" && fsv.dataset.k !== "fleet" && ui.fsFleetTop != null) { ui.fsPb = ["fleet", ui.fsFleetTop]; ui.fsFleetTop = null }
+    if (fsv2.dataset.k === "fleet" && prevFsK !== "fleet" && ui.fsFleetTop != null) { ui.fsPb = ["fleet", ui.fsFleetTop]; ui.fsFleetTop = null }
     if (pb && ui.fsPb && fsv2.dataset.k === ui.fsPb[0]) pb.scrollTop = ui.fsPb[1];
   }  // ponytail: matched by order; key them if a layout ever reorders logs
   // a Full send row, Retry: never focus() with the keys in the composer; a Connect that now waits hands it to its Copy beside it
@@ -7552,7 +7819,7 @@ function renderMain(hasFullSend = fsPucks().length > 0){
     if (!fi && fsName) fi = fsKeysFor(fsName);
     if (!fi && wasLoft && ui.view === "loft" && !ui.page) fi = loftKeys(fid);
     if (fi?.disabled && fi.classList.contains("aconn")) fi = fi.parentElement.querySelector(".asid");
-    if (fi) { fi.focus({preventScroll: true}); try { fi.setSelectionRange(...fsel) } catch {} }
+    if (fi && fi !== document.activeElement) { fi.focus({preventScroll: true}); try { fi.setSelectionRange(...fsel) } catch {} }
   });
   if (fname && keysAway && navEl(fname)) ringLater = fname;  // the keys are elsewhere: rung once they're back
   else if (ringLater && !navEl(ringLater)) ringLater = "";  // its workspace is gone (or out of view): nothing waits
@@ -7937,7 +8204,7 @@ function hoverCard(p, tab = "overview"){
     fixCI(p) ? ciActions(p, false) : null,
     tabs,
     arr(p.steps).length ? stepsEl(p) : null,  // a goal-only tree has no lifecycle
-    verifyThumbsEl(mr && mr.verify),
+    verifyThumbsEl(verifyForCard(p)),
     ...body,
   ];
   const card = h("div", {id: "hcard", role: "dialog", "aria-modal": "false", "aria-label": `${mr ? mrRef(mr) + " " : ""}${mr ? mr.title : p.name}`, "data-name": p.name, "data-tab": tab},
@@ -8330,25 +8597,55 @@ function refreshActionCard(refreshed){
   const card = cardEl(), current = card && puckOf(card.dataset.name);
   if (current && (current.name === refreshed || (card.querySelector(".nx, #ci-terminal") || fixCI(current)) && (card._target !== cardTarget(current) || card._pipeline !== current.mr?.pipeline_url))) {
     const fresh = hoverCard(current, card.dataset.tab);
+    fresh.style.animation = "none";
     fresh.addEventListener("mouseleave", leaveCard);
     const focused = document.activeElement;
     const match = card.contains(focused) && [...fresh.querySelectorAll("button,a")].find(el =>
       focused.id ? el.id === focused.id : el.className === focused.className && el.textContent === focused.textContent);
     card.replaceWith(fresh);
     orphanCard();
-    if (match) match.focus({preventScroll:true});
+    if (match) { match.focus({preventScroll:true}); clearTimeout(hcT) }
   }
+}
+const hoverThumbs = new Map();
+let hoverThumbReq = null;
+function hoverThumbKey(p){
+  const v = p?.mr?.verify, shots = arr(v && v.screenshots);
+  return shots.length ? `${p.name}|${v.sha || ""}|${v.ts || 0}|${shots.join(",")}` : "";
+}
+function rememberHoverThumbs(puck){
+  const k = hoverThumbKey(puck), thumbs = arr(puck?.mr?.verify?.thumbs);
+  if (!k || !thumbs.length) return false;
+  if (hoverThumbs.has(k)) hoverThumbs.delete(k);
+  hoverThumbs.set(k, thumbs);
+  if (hoverThumbs.size > 60) hoverThumbs.delete(hoverThumbs.keys().next().value);
+  return true;
+}
+function verifyForCard(p){
+  const v = p?.mr?.verify;
+  if (!v || arr(v.thumbs).length) return v;
+  const k = hoverThumbKey(p), cached = k && hoverThumbs.get(k);
+  return cached ? {...v, thumbs: cached} : v;
 }
 function showCard(el, p){
   if (ui.drag || !el.isConnected) return;
   // Back can close the page before the board observes a short agent turn.
   // The page and card share one native request slot, so never interrupt an open page.
   const live = liveCIFor(p);
+  let sentHoverPage = false;
   if (!ui.page && live?.recheck && live.blocked?.length && (!live.hoverReq || live.hoverReq !== requestPage.seq)) {
     live.hoverReq = requestPage.seq = (requestPage.seq || 0) + 1;
     live.hoverTarget = cardTarget(rawPuckFor(p));
     const host = reviewHost(p);
     post({cmd:"page", name:p.name, req:live.hoverReq, quick:true, fresh:false, ...(host && {host})});
+    sentHoverPage = true;
+  }
+  const tk = hoverThumbKey(p);
+  if (!ui.page && !sentHoverPage && tk && !arr(p.mr?.verify?.thumbs).length && !hoverThumbs.has(tk) && (!hoverThumbReq || hoverThumbReq.key !== tk)) {
+    const req = requestPage.seq = (requestPage.seq || 0) + 1;
+    hoverThumbReq = {req, name: p.name, key: tk};
+    const host = reviewHost(p);
+    post({cmd:"page", name:p.name, req, quick:true, fresh:false, ...(host && {host})});
   }
   const old = cardEl(), card = hoverCard(p);
   card.addEventListener("mouseleave", leaveCard);
@@ -9079,6 +9376,7 @@ function queueEl(){
           h("button", {type: "button", class: "lnk", onclick: () => { dqClose(); post({cmd: "inbox"}) }}, "All questions…")))));
 }
 function dqTickDeadlines(){
+  if (isPaused()) return;
   const root = document.getElementById("dq");
   if (!root || !ui.dq.open) { clearInterval(ui.dqDlTimer); ui.dqDlTimer = null; return }
   const nowSec = Date.now() / 1000;
@@ -9385,6 +9683,10 @@ function receiveBoard(snap, sameRows = false, fromHeartbeat = false){
       renderDock(true); renderPark(true); footer(); outHead(); return;
     }
   }
+  if (document.body.classList.contains("paused")) {
+    if (stateChanged || !hadSnap) pausedDirty = true;
+    return;
+  }
   if (!stateChanged) {
     if (ui.stage) document.getElementById("pg-" + cssId(ui.stage.name))?.classList.add("steady");
     if (!ui.page && fsMinConf() !== prevFsConf) fsConfSync(fsMinConf());
@@ -9397,6 +9699,24 @@ function receiveBoard(snap, sameRows = false, fromHeartbeat = false){
     dashSaveArmed = true; lastDashSaved = JSON.stringify(dashSnapState());
   }
 }
+function flushPausedRender(){
+  pausedDirty = false;
+  if (!ui.snap) { footer(); return }
+  render(); outHead(); orphanCard();
+  if (pendingRestore) applyPendingRestore();
+  else if (!dashSaveArmed) { dashSaveArmed = true; lastDashSaved = JSON.stringify(dashSnapState()) }
+  tickClocks();
+  if (ui.dq.open) dqTickDeadlines();
+}
+window.glSetPaused = paused => {
+  const next = !!paused, prev = document.body.classList.contains("paused");
+  document.body.classList.toggle("paused", next);
+  syncTimers();
+  if (!next && (prev || pausedDirty)) {
+    if (pausedDirty) flushPausedRender();
+    else { tickClocks(); footer(); if (ui.dq.open) dqTickDeadlines() }
+  }
+};
 window.mc = {
   restoreState(st){ restoreDashState(st) },
   flushState(){ flushDashSave() },
@@ -9694,6 +10014,12 @@ window.mc = {
   logshared(r){ gotShare(r) },  // Share log…'s redacted text
   saved(r){ const sh = ui.out && ui.out.share; if (sh && r) { sh.saved = {ok: !!r.ok, error: r.error}; outShareRender() } },  // Save as file…'s outcome
   page(resp){
+    const gotThumbs = !resp.error && resp.facts?.puck && rememberHoverThumbs(resp.facts.puck);
+    if (hoverThumbReq && resp.req === hoverThumbReq.req) {
+      hoverThumbReq = null;
+      if (!ui.page && gotThumbs) refreshActionCard(resp.name);
+      return;
+    }
     const hover = resp.req != null ? [...liveCI.entries()].find(([, v]) => v.hoverReq === resp.req) : null;
     if (!ui.page && hover && resp.req === requestPage.seq) {
       const [key, live] = hover, hp = arr(ui.snap?.pucks).find(x => x.name === resp.name && reviewKey(x) === key);
@@ -9784,7 +10110,7 @@ let rt; addEventListener("resize", () => {
     footer();
   }), 60);
 });
-setInterval(() => { if (!document.hidden && !document.body.classList.contains("paused")) footer() }, 5000);
+syncTimers();
 armConn(); render(); renderDock(); renderPark();  // armed first: the Waiting clock starts at 0:00, not at the epoch
 post({cmd: "ready"});
 </script>

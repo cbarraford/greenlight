@@ -2987,3 +2987,72 @@ assert _pj_push.called and "GenuineFix re-judged by the Full send model (claude-
 _pj_receipt = json.loads((audit.state_dir() / f"{audit.key(wt, _push_row['mr']['sha'], '', 'push')}.json").read_text())
 assert "tests_not_weakened" in (_pj_receipt.get("push_rejudged") or {}), _pj_receipt
 print("push rejudge ok")
+
+# ---- _cmd_review: runs ruff, check_safety.py, and branch_diff concurrently while preserving output order and exit codes
+import threading as _threading
+_rev_root = Path(tempfile.mkdtemp())
+(_rev_root / "scripts").mkdir()
+(_rev_root / "scripts" / "check_safety.py").write_text("# stub\n")
+_rev_barrier = _threading.Barrier(3, timeout=5)
+
+
+def _rev_fake_run(cmd, cwd=None, capture_output=True, text=True, timeout=60):
+    _rev_barrier.wait()
+    return subprocess.CompletedProcess(cmd, 0, "ok", "")
+
+
+def _rev_fake_diff(path, tgt, sha):
+    _rev_barrier.wait()
+    return DIFF
+
+
+_rev_out = io.StringIO()
+with mock.patch.object(audit, "_review_mr_closed", return_value=None), \
+     mock.patch.object(audit.subprocess, "run", side_effect=_rev_fake_run), \
+     mock.patch.object(audit, "git", return_value="abc1234"), \
+     mock.patch.object(audit, "_review_subject", return_value=None), \
+     mock.patch.object(audit, "branch_diff", side_effect=_rev_fake_diff), \
+     mock.patch.object(audit, "contracts", return_value={"ok": True, "failed": [], "checks": {}}), \
+     contextlib.redirect_stdout(_rev_out):
+    assert audit._cmd_review(str(_rev_root), "main", False) == 0, _rev_out.getvalue()
+assert "audit review passed" in _rev_out.getvalue()
+
+# Preserves exact error ordering (ruff before safety) even when safety finishes first, and returns 3
+def _rev_order_run(cmd, cwd=None, capture_output=True, text=True, timeout=60):
+    if cmd[0] == "ruff":
+        time.sleep(0.05)
+        return subprocess.CompletedProcess(cmd, 1, "ruff-err", "")
+    return subprocess.CompletedProcess(cmd, 1, "safety-err", "")
+
+
+_rev_err_out = io.StringIO()
+with mock.patch.object(audit, "_review_mr_closed", return_value=None), \
+     mock.patch.object(audit.subprocess, "run", side_effect=_rev_order_run), \
+     mock.patch.object(audit, "git", return_value="abc1234"), \
+     mock.patch.object(audit, "_review_subject", return_value=None), \
+     mock.patch.object(audit, "branch_diff", side_effect=RuntimeError("ignored when det fails")), \
+     contextlib.redirect_stdout(_rev_err_out):
+    assert audit._cmd_review(str(_rev_root), "main", False) == 3
+_rev_err_text = _rev_err_out.getvalue()
+assert "ruff failed:\nruff-err" in _rev_err_text and "safety failed:\nsafety-err" in _rev_err_text
+assert _rev_err_text.index("ruff failed:") < _rev_err_text.index("safety failed:")
+
+# --deterministic-only skips branch_diff; diff failure when det passes returns 4 with AUDIT ERROR
+_rev_det_out = io.StringIO()
+with mock.patch.object(audit, "_review_mr_closed", return_value=None), \
+     mock.patch.object(audit.subprocess, "run", return_value=subprocess.CompletedProcess(["x"], 0, "", "")), \
+     mock.patch.object(audit, "branch_diff", side_effect=AssertionError("det_only must not compute diff")), \
+     contextlib.redirect_stdout(_rev_det_out):
+    assert audit._cmd_review(str(_rev_root), "main", True) == 0
+assert "audit review passed (deterministic checks)" in _rev_det_out.getvalue()
+
+_rev_diff_err = io.StringIO()
+with mock.patch.object(audit, "_review_mr_closed", return_value=None), \
+     mock.patch.object(audit.subprocess, "run", return_value=subprocess.CompletedProcess(["x"], 0, "", "")), \
+     mock.patch.object(audit, "git", return_value="abc1234"), \
+     mock.patch.object(audit, "_review_subject", return_value=None), \
+     mock.patch.object(audit, "branch_diff", side_effect=RuntimeError("bad git")), \
+     contextlib.redirect_stdout(_rev_diff_err):
+    assert audit._cmd_review(str(_rev_root), "main", False) == 4
+assert "AUDIT ERROR RuntimeError: bad git" in _rev_diff_err.getvalue()
+print("parallel review ok")

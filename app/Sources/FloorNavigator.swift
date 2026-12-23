@@ -130,6 +130,7 @@ extension App {
     func stepAside(_ w: NSWindow) {
         guard w !== fsShare?.host, !w.styleMask.contains(.fullScreen) else { return }
         w.orderOut(nil); unguest(w)
+        dashStream.syncWebPausedStates()
     }
     /// The host leaves full screen under its guest: the guest's floor, which you were on, comes back as a window at the host's frame.
     func fullScreen(_ n: Notification.Name, _ w: NSWindow) {

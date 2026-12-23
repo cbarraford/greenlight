@@ -292,6 +292,7 @@ extension App {
         center.chatHidden = hidden
         if center.isPrimary && !hidden { greenlight.inboxOpen = false }  // asking for the chat closes the inbox
         placeChat(center)
+        dashStream.syncWebPausedStates()
     }
 
     func setChat(hidden: Bool) { setChat(primaryCenter, hidden: hidden) }
@@ -638,16 +639,18 @@ extension App {
         if let web { revealOnPaint(w, web) }
         presentWindow(w)
         if !uitest { web?.terminalJS.focus() }
+        dashStream.syncWebVisibility()
         scheduleSessionSave()
     }
 
     /// Up from a secondary Center's Basement to that Center, which takes its frame and rings the workspace of the tab you were on (followUp).
     func l1Up(_ l: CenterWindowController) {
         l.down = false
-        guard let t = l.tid, let w = termWins[t], w.isVisible else { presentWindow(l.window); scheduleSessionSave(); return }  // already up
+        guard let t = l.tid, let w = termWins[t], w.isVisible else { presentWindow(l.window); dashStream.syncWebVisibility(); scheduleSessionSave(); return }  // already up
         followUp(w.contentView as? WKWebView, into: l.web)
         hand(l.window, from: w); stepAside(w)
         presentWindow(l.window)
+        dashStream.syncWebVisibility()
         scheduleSessionSave()
     }
 

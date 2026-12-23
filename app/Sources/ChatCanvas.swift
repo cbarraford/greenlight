@@ -40,7 +40,14 @@ final class Canvas: ObservableObject {
     @Published var collapsed = ud.bool(forKey: "canvasCollapsed") {
         didSet {
             ud.set(collapsed, forKey: "canvasCollapsed")
-            if !collapsed { fresh = false; DispatchQueue.main.async { [weak self] in self?.fit() } }  // your place in the transcript stays; refit once shown
+            if collapsed {
+                if webLoaded { web.setPagePaused(true) }
+            } else {
+                fresh = false
+                restoreIfBlanked()
+                if webLoaded { web.setPagePaused(false) }
+                DispatchQueue.main.async { [weak self] in self?.fit() }  // your place in the transcript stays; refit once shown
+            }
         }
     }
     @Published var fresh = false  // drawn while collapsed: its header says so
@@ -61,9 +68,12 @@ final class Canvas: ObservableObject {
     weak var core: Core?
     private var nav: Voice.StageNav?, pending = [(String, [Any])]()
     var queued: Int { pending.count }  // calls waiting for the page (tests)
+    var isStageReady: Bool { nav?.ready == true }
     private(set) var webLoaded = false
+    private(set) var blanked = false
     /// Returns `web` only if already instantiated, so passive probes never force-create a hidden WebView.
     var loadedWeb: WKWebView? { webLoaded ? web : nil }
+    var loadedPopoutWeb: WKWebView? { pop?.loadedWeb }
     private(set) lazy var web: WKWebView = {
         webLoaded = true
         let u = page("stage"), n = Voice.StageNav(u); nav = n
@@ -73,24 +83,60 @@ final class Canvas: ObservableObject {
     }()
     func draw(_ f: String, _ arg: Any) {
         has = true; last = (f, arg); pending.append((f, [arg])); if collapsed { fresh = true }
-        if nav?.ready == true { flush() } else { _ = web }
+        if blanked {
+            blanked = false
+            if webLoaded, let u = page("stage") {
+                nav?.ready = false
+                web.loadFileURL(u, allowingReadAccessTo: u)
+            }
+        } else if nav?.ready == true {
+            flush()
+        } else {
+            _ = web
+        }
         core?.canvasTick += 1  // the transcript keeps its newest reply in view as the panel changes
+    }
+    /// Blanks the hidden/collapsed canvas WebView (releasing stage.html DOM/canvas memory) while preserving `last` for instant reload on reveal.
+    func evictIfHidden() {
+        guard webLoaded, !blanked else { return }
+        let hidden = !has || collapsed || web.window == nil || web.window?.isVisible == false
+        guard hidden else { return }
+        web.stopLoading()
+        web.loadHTMLString("", baseURL: nil)
+        nav?.ready = false
+        blanked = true
+    }
+    /// Reloads `stage.html` and replays the last card if the canvas was blanked while hidden.
+    func restoreIfBlanked() {
+        guard blanked, has, !collapsed, webLoaded else { return }
+        blanked = false
+        if pending.isEmpty, let last { pending.append((last.f, [last.arg])) }
+        if let u = page("stage") {
+            nav?.ready = false
+            web.loadFileURL(u, allowingReadAccessTo: u)
+        }
     }
     /// The look, the app's theme and the motion setting, now: on each draw, and when any of them changes (Voice.look and
     /// thinkingMotion call it). The page also learns it's the canvas: no voice hints there.
     func retheme() {
-        guard let c = core, nav?.ready == true else { return }
+        guard let c = core, !blanked, nav?.ready == true else { return }
         applyStageTheme(to: web, voice: c.voice, themeVars: delegate.themeVars(), surface: "canvas")
         pop?.retheme(core: c)
     }
     /// A new conversation: nothing of the last one stays, its cards (the page's history) included, nor a draw still waiting.
+    /// Blanks the WebView instead of eagerly reloading `stage.html` so an empty canvas keeps zero active stage animations.
     func reset() {
         has = false; fresh = false; pending = []; height = Canvas.preferredHeight ?? Canvas.tallest; last = nil
         targets = StageTargets()  // the new page knows none of the old indexes
-        if nav?.ready == true, let u = page("stage") { nav?.ready = false; web.loadFileURL(u, allowingReadAccessTo: u) }  // a draw meanwhile waits for the new page
+        if webLoaded {
+            nav?.ready = false
+            web.stopLoading()
+            web.loadHTMLString("", baseURL: nil)
+            blanked = true
+        }
     }
     private func fit() {
-        guard nav?.ready == true, has, !collapsed else { return }
+        guard !blanked, nav?.ready == true, has, !collapsed else { return }
         if let h = Canvas.preferredHeight { height = h; return }  // you sized it: it stays that size
         let js = "(() => { const s = document.getElementById('s'); if (!s) return 0; if (s.classList.contains('frame')) return 280; const t = s.getBoundingClientRect().top, p = parseFloat(getComputedStyle(s).paddingBottom) || 24; return [...s.children].reduce((a, e) => Math.max(a, e.getBoundingClientRect().bottom - t), 0) + p; })()"
         web.evaluateJavaScript(js) { [weak self] h, _ in  // safety-ok: a constant expression, no data in it
@@ -99,8 +145,9 @@ final class Canvas: ObservableObject {
         }
     }
     private func flush() {
-        guard let c = core, nav?.ready == true else { return }
+        guard let c = core, !blanked, nav?.ready == true else { return }
         retheme()
+        web.setPagePaused(collapsed || !has)
         guard has, !pending.isEmpty else { return }
         web.callJS("stage.targets", [targets.update(c.pucks)])  // the workspaces its rows and chips link to (#14)
         web.callJS("stage.refs", [refStatus(c.pucks)])  // the snapshot's MRs as chips: a table's refs say their status
@@ -131,6 +178,7 @@ func canvasHeight(_ h: CGFloat) -> CGFloat { min(Canvas.tallestDragged, max(Canv
 /// drawn once with the card and the workspaces its links go to (its own copy of the list, so its indexes stay its own).
 final class CanvasPopout: NSObject, NSWindowDelegate {
     private var window: NSPanel?, web: WKWebView?, nav: Voice.StageNav?, targets = StageTargets()
+    var loadedWeb: WKWebView? { web }
     private let onClose: () -> Void
     init(onClose: @escaping () -> Void) { self.onClose = onClose }
     func show(_ f: String, _ arg: Any, core c: Core, targets t: StageTargets) {

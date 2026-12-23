@@ -49,7 +49,9 @@ struct DashboardWork {
             guard suggesting.count + names.count < limit else { break }
             guard !suggesting.contains(pick.name), !names.contains(pick.name),
                   suggestDue(suggestTried[pick.name], key: pick.key, now: now) else { continue }
-            suggestTried[pick.name] = SuggestTry(key: pick.key, at: now)
+            let prev = suggestTried[pick.name]
+            let attempts = (prev?.key == pick.key ? (prev?.attempts ?? 0) : 0) + 1
+            suggestTried[pick.name] = SuggestTry(key: pick.key, at: now, attempts: attempts)
             names.append(pick.name)
         }
         return names
@@ -60,9 +62,31 @@ struct DashboardWork {
         sent = (building, parallel)
         return true
     }
+
+    mutating func invalidatePublished() {
+        sent = nil
+    }
 }
 
 extension App {
+    /// True when background dashboard AI work (`dash.py page`, `dash.py suggest`) should run:
+    /// requires the screen to be on and either the app active or a dashboard/terminal WebView actually visible.
+    var shouldRunBackgroundWork: Bool {
+        guard dashStream.isScreenOn else { return false }
+        if uitest { return true }
+        return NSApp?.isActive == true
+            || webs.contains { dashStream.isWebVisible($0) }
+            || termWebs.contains { dashStream.isWebVisible($0) }
+    }
+
+    /// Launches eligible background page builds and next-step suggestions when the user is active/visible.
+    func kickBackgroundWork() {
+        guard shouldRunBackgroundWork else { return }
+        for page in dashboardWork.startPages(limit: greenlight.designParallel) { buildPage(page) }
+        pushBuilds(force: false)
+        for name in dashboardWork.dueSuggestions(now: Date()) { suggest(name) }
+    }
+
     /// The stream still drives the watch, pending console continuations, voice and background
     /// queues on a quiet tick. Only a replacement snapshot needs new agent and activity diffs.
     func updateDashboardWork(_ rows: [[String: Any]]?) {
@@ -87,9 +111,7 @@ extension App {
             c.voice.refs(c.pucks)
             if baseline { c.fed(c.pucks) } else { c.carryOn() }
         }
-        for page in dashboardWork.startPages(limit: greenlight.designParallel) { buildPage(page) }
-        pushBuilds(force: false)
-        for name in dashboardWork.dueSuggestions(now: Date()) { suggest(name) }
+        kickBackgroundWork()
     }
 
     private func buildPage(_ page: DashboardWork.Page) {
@@ -105,12 +127,18 @@ extension App {
 
     /// A newly ready web view always gets the current queue, even when the other windows already have it.
     func pushBuilds(force: Bool = true) {
+        let visible = webs.filter { dashStream.isWebVisible($0) }
+        guard !visible.isEmpty else {
+            if force { dashboardWork.invalidatePublished() }
+            return
+        }
         let parallel = greenlight.designParallel
         guard dashboardWork.shouldPublish(parallel: parallel, force: force) else { return }
-        broadcastJS("window.mc && mc.builds", [["building": dashboardWork.building.sorted(), "parallel": parallel]])
+        let payload: [Any] = [["building": dashboardWork.building.sorted(), "parallel": parallel]]
+        visible.forEach { $0.callJS("window.mc && mc.builds", payload) }
     }
 
-    /// dash.py suggest for one workspace; every page gets the answer (mc.suggest), so an open hover card relabels at once.
+    /// dash.py suggest for one workspace; every visible page gets the answer (mc.suggest), so an open hover card relabels at once.
     func suggest(_ name: String, retry: String = "") {
         guard dashboardWork.suggesting.begin(name, retry: retry) else { return }
         let h = workspaceHost(name: name)
@@ -119,8 +147,13 @@ extension App {
             guard let self else { return }
             let flight = self.dashboardWork.suggesting.finish(name)
             let result = rpc.jsonObject() ?? ["name": name, "error": noAnswer(host: h, result: rpc)]
-            self.broadcastJS("window.mc && mc.suggest", [result, flight.ticket, flight.displaced])
-            self.termWebs.forEach { $0.callJS("window.term && term.suggest", [result]) }  // the sidebar card's button
+            let explicit = !flight.ticket.isEmpty || !flight.displaced.isEmpty
+            for w in self.webs where explicit || self.dashStream.isWebVisible(w) {
+                w.callJS("window.mc && mc.suggest", [result, flight.ticket, flight.displaced])
+            }
+            for w in self.termWebs where explicit || self.dashStream.isWebVisible(w) {
+                w.callJS("window.term && term.suggest", [result])  // the sidebar card's button
+            }
         })
     }
 }
@@ -144,17 +177,30 @@ struct SuggestFlights {
     }
 }
 
-/// A background `suggest` the queue started: the key it was for, and when.
-struct SuggestTry { let key: String; let at: Date }
+/// A background `suggest` the queue started: the key it was for, when, and consecutive attempts under that key.
+struct SuggestTry {
+    let key: String
+    let at: Date
+    let attempts: Int
+    init(key: String, at: Date, attempts: Int = 1) {
+        self.key = key; self.at = at; self.attempts = max(1, attempts)
+    }
+}
 let suggestRetrySecs: TimeInterval = 600
+let suggestRetrySchedule: [TimeInterval] = [600, 1800, 7200]
 
-/// The queue asks again for a puck it already tried once its next step moves on (a new key), or after suggestRetrySecs
-/// under the same key: the run failed (a usage limit, a host that didn't answer), since a written one makes the snapshot's
-/// `suggestion` current and the puck is no pick. suggest_key moves only with the step, so without the retry a failed run
-/// would leave the card without a next step until the step moved.
+/// Exponential retry delay for repeated `dash.py suggest` attempts on the same key: 600s -> 1800s -> 7200s.
+func suggestRetryDelay(attempts: Int) -> TimeInterval {
+    let idx = min(max(0, attempts - 1), suggestRetrySchedule.count - 1)
+    return suggestRetrySchedule[idx]
+}
+
+/// The queue asks again for a puck it already tried once its next step moves on (a new key), or after the exponential
+/// retry delay (`600s -> 1800s -> 7200s`) under the same key: the run failed (a usage limit, a host that didn't answer),
+/// since a written one makes the snapshot's `suggestion` current and the puck is no pick.
 func suggestDue(_ tried: SuggestTry?, key: String, now: Date) -> Bool {
     guard let tried else { return true }
-    return tried.key != key || now.timeIntervalSince(tried.at) >= suggestRetrySecs
+    return tried.key != key || now.timeIntervalSince(tried.at) >= suggestRetryDelay(attempts: tried.attempts)
 }
 
 /// The background `suggest` queue's pick from a snapshot puck: (its name, the key its next step is written under) when a

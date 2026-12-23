@@ -960,4 +960,276 @@ func runPerfOfflineUnitTests(check: (String, Bool) -> Void) {
                 && c1 && c2 && beforeOverflow && !c3 && pre.overflowed && pre.chunks.isEmpty
                 && sawOutput && livePre.chunks.isEmpty && livePty.pid == 0 && livePty.onOutputBase64 == nil)
     }
+
+    // 14. Visibility gating, stale stream restart/backoff, trees backoff, off-main publish, omitted thumbs,
+    //     suggest backoff, standby/canvas eviction, warm shell replenishment, js_error ring buffer, and themeVars revision caching
+    do {
+        // 14a. Visibility gating policy + detached WKWebView + dirty marking on full/compact publishDashSnap & publishTrees
+        let visPolicyOk =
+            !DashboardStreamCoordinator.webVisible(hasWindow: false, windowVisible: true, occluded: false, screenOn: true, testMode: false)
+            && !DashboardStreamCoordinator.webVisible(hasWindow: true, windowVisible: false, occluded: false, screenOn: true, testMode: false)
+            && !DashboardStreamCoordinator.webVisible(hasWindow: true, windowVisible: true, occluded: true, screenOn: true, testMode: false)
+            && !DashboardStreamCoordinator.webVisible(hasWindow: true, windowVisible: true, occluded: false, screenOn: false, testMode: false)
+            && DashboardStreamCoordinator.webVisible(hasWindow: true, windowVisible: true, occluded: false, screenOn: true, testMode: false)
+            && DashboardStreamCoordinator.webVisible(hasWindow: true, windowVisible: true, occluded: true, screenOn: false, testMode: true)
+            && !DashboardStreamCoordinator.webVisible(hasWindow: false, windowVisible: true, occluded: false, screenOn: true, testMode: true)
+
+        let visApp = App()
+        let detachedWeb = WKWebView(frame: .zero)
+        let detachedHidden = !visApp.dashStream.isWebVisible(detachedWeb)
+        visApp.readyDash.insert(ObjectIdentifier(visApp.fluid))
+        visApp.dashFrame(#"{"kind":"full","seq":1,"rev":"v1","basement_rev":"b1","ts":100,"pucks":[{"name":"ws-a"}],"basement":{"trees":[{"path":"/w/a"}],"ts":100}}"#, server: true)
+        let fullMarkedDirty = visApp.dashStream.dirtyDashWebs.contains(ObjectIdentifier(visApp.fluid))
+        let hiddenTermWin = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 300), styleMask: [.titled], backing: .buffered, defer: false)
+        let hiddenTermWeb = WKWebView(frame: .zero)
+        hiddenTermWin.contentView = hiddenTermWeb
+        visApp.termWins[99] = hiddenTermWin
+        visApp.dashStream.publishTrees()
+        let treesMarkedDirty = visApp.dashStream.dirtyTermWebs.contains(ObjectIdentifier(hiddenTermWeb))
+        visApp.termWins[99] = nil
+        check("perf: isWebVisible requires mounted visible unoccluded screen-on window and gates full publishDashSnap & publishTrees",
+              visPolicyOk && detachedHidden && fullMarkedDirty && treesMarkedDirty)
+
+        // 14b. StreamRestartBackoff (30s -> 60s -> 120s -> 300s) & restartSilentStreams screen-on gating
+        let t0 = Date(timeIntervalSince1970: 2_000_000)
+        var rb = StreamRestartBackoff()
+        let notRunning = !rb.shouldRestart(frameAt: t0.addingTimeInterval(-60), running: false, now: t0)
+        let freshFrame = !rb.shouldRestart(frameAt: t0.addingTimeInterval(-10), running: true, now: t0)
+        let firstRestart = rb.shouldRestart(frameAt: t0.addingTimeInterval(-31), running: true, now: t0)
+        let blockedBefore30 = !rb.shouldRestart(frameAt: t0.addingTimeInterval(-31), running: true, now: t0.addingTimeInterval(29))
+        let secondRestart = rb.shouldRestart(frameAt: t0.addingTimeInterval(-31), running: true, now: t0.addingTimeInterval(30))
+        let blockedBefore60 = !rb.shouldRestart(frameAt: t0.addingTimeInterval(-31), running: true, now: t0.addingTimeInterval(89))
+        let thirdRestart = rb.shouldRestart(frameAt: t0.addingTimeInterval(-31), running: true, now: t0.addingTimeInterval(90))
+        let blockedBefore120 = !rb.shouldRestart(frameAt: t0.addingTimeInterval(-31), running: true, now: t0.addingTimeInterval(209))
+        let fourthRestart = rb.shouldRestart(frameAt: t0.addingTimeInterval(-31), running: true, now: t0.addingTimeInterval(210))
+        let blockedBefore300 = !rb.shouldRestart(frameAt: t0.addingTimeInterval(-31), running: true, now: t0.addingTimeInterval(509))
+        let fifthRestart = rb.shouldRestart(frameAt: t0.addingTimeInterval(-31), running: true, now: t0.addingTimeInterval(510))
+        rb.reset()
+        let afterReset = rb.attempts == 0 && rb.shouldRestart(frameAt: t0.addingTimeInterval(-31), running: true, now: t0.addingTimeInterval(511))
+
+        let sleepProc = Process()
+        sleepProc.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        sleepProc.arguments = ["5"]
+        try? sleepProc.run()
+        let streamApp = App()
+        streamApp.dashProc = sleepProc
+        streamApp.dashStream.serverFrameAt = Date(timeIntervalSinceNow: -45)
+        streamApp.dashStream.screenOnOverride = false
+        let skippedOff = !streamApp.dashStream.restartSilentStreams(force: false).server && sleepProc.isRunning
+        streamApp.dashStream.screenOnOverride = true
+        let restartedOn = streamApp.dashStream.restartSilentStreams(force: false).server
+        sleepProc.waitUntilExit()
+        check("perf: StreamRestartBackoff enforces 30s->60s->120s->300s backoff and restartSilentStreams gates on screenOn",
+              notRunning && freshFrame && firstRestart && blockedBefore30 && secondRestart && blockedBefore60
+                && thirdRestart && blockedBefore120 && fourthRestart && blockedBefore300 && fifthRestart && afterReset
+                && skippedOff && restartedOn && !sleepProc.isRunning)
+
+        // 14c. Stale dash.py trees exponential backoff (30s -> 60s -> 300s) and reset on fresh frame/action
+        let treesBackoffSchedule =
+            staleTreesInterval(base: 30, consecutiveStaleFetches: 0) == 30
+            && staleTreesInterval(base: 30, consecutiveStaleFetches: 1) == 60
+            && staleTreesInterval(base: 30, consecutiveStaleFetches: 2) == 300
+            && staleTreesInterval(base: 30, consecutiveStaleFetches: 5) == 300
+            && staleTreesInterval(base: .infinity, consecutiveStaleFetches: 2).isInfinite
+        let savedSsh = sshOverride
+        defer { sshOverride = savedSsh }
+        var treeRemotes = [String]()
+        sshOverride = { remote, _, _, _, _ in treeRemotes.append(remote); return Process() }
+        let btApp = App()
+        btApp.dashFrame(#"{"kind":"full","seq":1,"rev":1,"basement_rev":1,"ts":100,"pucks":[],"basement":{"trees":[{"path":"/w/a"}],"ts":100}}"#, server: true)
+        btApp.streamTreesAt = Date(timeIntervalSinceNow: -400)
+        btApp.treesAt = Date(timeIntervalSinceNow: -40)
+        btApp.wantTrees(.tick(every: 30), only: .server)  // stale fetch #1 (30s)
+        let f1 = treeRemotes.count == 1 && btApp.dashStream.serverStaleFetches == 1
+        btApp.treesProc = nil
+        btApp.treesAt = Date(timeIntervalSinceNow: -45)  // < 60s backoff -> skip
+        btApp.wantTrees(.tick(every: 30), only: .server)
+        let skippedAt45 = treeRemotes.count == 1
+        btApp.treesAt = Date(timeIntervalSinceNow: -65)  // >= 60s -> stale fetch #2
+        btApp.wantTrees(.tick(every: 30), only: .server)
+        let f2 = treeRemotes.count == 2 && btApp.dashStream.serverStaleFetches == 2
+        btApp.treesProc = nil
+        btApp.treesAt = Date(timeIntervalSinceNow: -120)  // < 300s backoff -> skip
+        btApp.wantTrees(.tick(every: 30), only: .server)
+        let skippedAt120 = treeRemotes.count == 2
+        btApp.treesAt = Date(timeIntervalSinceNow: -310)  // >= 300s -> stale fetch #3
+        btApp.wantTrees(.tick(every: 30), only: .server)
+        let f3 = treeRemotes.count == 3 && btApp.dashStream.serverStaleFetches == 3
+        btApp.treesProc = nil
+        btApp.dashFrame(#"{"kind":"heartbeat","seq":2,"rev":1,"basement_rev":1,"ts":105}"#, server: true)
+        let resetOnFrame = btApp.dashStream.serverStaleFetches == 0
+        check("perf: stale dash.py trees fetches back off 30s->60s->300s and reset when stream frames resume",
+              treesBackoffSchedule && f1 && skippedAt45 && f2 && skippedAt120 && f3 && resetOnFrame)
+
+        // 14d. Off-main-thread async publishDashSnap & publishTrees on streamParseQ (incl. heartbeat supersede & one-shot pane_events preservation)
+        let asyncApp = App()
+        asyncApp.dashStream.asyncPublish = true
+        asyncApp.dashFrame(#"{"kind":"full","seq":1,"rev":"a1","basement_rev":"b1","ts":500,"pucks":[{"name":"ws-async"}],"basement":{"trees":[{"path":"/w/async"}],"ts":500}}"#, server: true)
+        let asyncDeadline = Date().addingTimeInterval(3.0)
+        while (asyncApp.dashSnapJSON == nil || asyncApp.dashStream.lastTreesJSON == nil) && Date() < asyncDeadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        let asyncOk = (asyncApp.dashSnapObj?["pucks"] as? [[String: Any]])?.first?["name"] as? String == "ws-async"
+            && asyncApp.dashSnapJSON?.text.contains("ws-async") == true
+            && (asyncApp.lastTreesObj?["trees"] as? [[String: Any]])?.first?["path"] as? String == "/w/async"
+            && asyncApp.dashStream.lastTreesJSON?.text.contains("async") == true
+        // Superseding an in-flight full board delta with an immediate heartbeat must still publish the full pucks (never drop to compact)
+        asyncApp.dashFrame(#"{"kind":"delta","seq":2,"base_seq":1,"rev":"a2","basement_rev":"b1","ts":505,"pucks":[{"name":"ws-after-hb"}]}"#, server: true)
+        asyncApp.dashFrame(#"{"kind":"heartbeat","seq":3,"base_seq":2,"rev":"a2","basement_rev":"b1","ts":506}"#, server: true)
+        let hbDeadline = Date().addingTimeInterval(3.0)
+        while ((asyncApp.dashSnapObj?["pucks"] as? [[String: Any]])?.first?["name"] as? String != "ws-after-hb") && Date() < hbDeadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        let hbPreservedFull = (asyncApp.dashSnapObj?["pucks"] as? [[String: Any]])?.first?["name"] as? String == "ws-after-hb"
+        // Superseding an in-flight publishTrees that carries one-shot pane_events must preserve those events on the winning publish
+        asyncApp.dashStream.serverTreesObj = ["trees": [["path": "/w/ev"]], "ts": 510, "pane_events": [["kind": "bell", "session": "mc-ev"]]]
+        asyncApp.dashStream.publishTrees()
+        asyncApp.dashStream.serverTreesObj = ["trees": [["path": "/w/ev2"]], "ts": 511]
+        asyncApp.dashStream.publishTrees()
+        let evDeadline = Date().addingTimeInterval(3.0)
+        while (asyncApp.dashStream.lastTreesJSON?.text.contains("/w/ev2") != true) && Date() < evDeadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        let preservedEvents = ((asyncApp.lastTreesObj?["pane_events"] as? [[String: Any]])?.first?["session"] as? String) == "mc-ev"
+            && asyncApp.dashStream.lastTreesJSON?.text.contains("mc-ev") == true
+        check("perf: asyncPublish offloads mergeSnapshots/treesToPublish + encodeJSONLiteral and preserves full updates & pane_events across supersedes",
+              asyncOk && hbPreservedFull && preservedEvents)
+
+        // 14e. DashStreamState accepts board snapshots omitting mr.verify.thumbs without triggering resync loops
+        var noThumbsSt = DashStreamState()
+        let noThumbsFull: [String: Any] = [
+            "kind": "full", "seq": 1, "rev": "nt1", "ts": 100.0,
+            "pucks": [["name": "ws-nt", "mr": ["ref": "!9", "verify": ["thumbs_hash": "h-omitted", "thumb_count": 2]]]],
+        ]
+        let noThumbsDelta: [String: Any] = [
+            "kind": "delta", "seq": 2, "base_seq": 1, "rev": "nt2", "ts": 105.0,
+            "pucks": [["name": "ws-nt", "state": "working", "mr": ["ref": "!9", "verify": ["thumbs_hash": "h-omitted-2", "thumb_count": 2]]]],
+        ]
+        var noThumbsOk = false
+        if case .update = noThumbsSt.apply(noThumbsFull), case .update = noThumbsSt.apply(noThumbsDelta) {
+            noThumbsOk = noThumbsSt.lastSeq == 2
+        }
+        check("perf: DashStreamState handles omitted mr.verify.thumbs cleanly on full and delta frames", noThumbsOk)
+
+        // 14f. DashboardWork exponential suggest retry backoff (600s -> 1800s -> 7200s) & screen-off gating
+        var sugWork = DashboardWork()
+        let row1: [String: Any] = ["name": "ws-s", "sig": "k1", "suggest_key": "k1", "built": true, "suggestion": NSNull()]
+        sugWork.replaceRows([row1])
+        let s1 = sugWork.dueSuggestions(now: t0, limit: 3)
+        let sWait1 = sugWork.dueSuggestions(now: t0.addingTimeInterval(599), limit: 3)
+        let s2 = sugWork.dueSuggestions(now: t0.addingTimeInterval(600), limit: 3)
+        let sWait2 = sugWork.dueSuggestions(now: t0.addingTimeInterval(600 + 1799), limit: 3)
+        let s3 = sugWork.dueSuggestions(now: t0.addingTimeInterval(600 + 1800), limit: 3)
+        let sWait3 = sugWork.dueSuggestions(now: t0.addingTimeInterval(600 + 1800 + 7199), limit: 3)
+        let s4 = sugWork.dueSuggestions(now: t0.addingTimeInterval(600 + 1800 + 7200), limit: 3)
+        var row2 = row1; row2["suggest_key"] = "k2"
+        sugWork.replaceRows([row2])
+        let sNewKey = sugWork.dueSuggestions(now: t0.addingTimeInterval(600 + 1800 + 7201), limit: 3)
+        let bgApp = App()
+        bgApp.dashStream.screenOnOverride = false
+        let bgPausedOff = !bgApp.shouldRunBackgroundWork
+        check("perf: DashboardWork backs off suggest retries 600s->1800s->7200s, resets on new key, and pauses when screen is off",
+              suggestRetryDelay(attempts: 1) == 600 && suggestRetryDelay(attempts: 2) == 1800 && suggestRetryDelay(attempts: 3) == 7200
+                && s1 == ["ws-s"] && sWait1.isEmpty && s2 == ["ws-s"] && sWait2.isEmpty
+                && s3 == ["ws-s"] && sWait3.isEmpty && s4 == ["ws-s"] && sNewKey == ["ws-s"] && bgPausedOff)
+
+        // 14g. standbyTermWeb eviction on memory pressure & ChatCanvas blank/restore lifecycle
+        let memApp = App()
+        let fakeStandby = memApp.makeTermWeb(frame: NSRect(x: 0, y: 0, width: 100, height: 100))
+        memApp.standbyTermWeb = fakeStandby
+        memApp.standbyTermReady = true
+        memApp.scheduleStandbyTermEviction(after: 60)
+        let hadEvictWork = memApp.standbyTermEvictWork != nil
+        memApp.handleMemoryPressure()
+        let standbyEvicted = memApp.standbyTermWeb == nil && !memApp.standbyTermReady && memApp.standbyTermEvictWork == nil
+
+        let canvas = Canvas()
+        let savedCollapsed = ud.object(forKey: "canvasCollapsed")
+        defer { if let savedCollapsed { ud.set(savedCollapsed, forKey: "canvasCollapsed") } else { ud.removeObject(forKey: "canvasCollapsed") } }
+        canvas.collapsed = false
+        canvas.draw("stage.text", ["md": "hello"])
+        canvas.collapsed = true
+        canvas.evictIfHidden()
+        // Wait briefly for about:blank loadHTMLString("", baseURL: nil) to finish and confirm StageNav never marks blank ready
+        RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+        let blankStaysNotReady = canvas.blanked && canvas.has && !canvas.markdown.isEmpty && !canvas.isStageReady && canvas.queued == 1
+        canvas.collapsed = false
+        let canvasRestored = !canvas.blanked && canvas.has
+        canvas.reset()
+        let canvasResetBlank = canvas.blanked && !canvas.has
+        check("perf: memory pressure evicts standbyTermWeb and hidden/reset ChatCanvas blanks without marking about:blank ready",
+              hadEvictWork && standbyEvicted && blankStaysNotReady && canvasRestored && canvasResetBlank)
+
+        // 14h. TermBridgePool warm shell priming on ready and auto-replenishment after open()
+        let readyLocal = TermBridgePool.readyWarmHint(hostKey: "local", primaryHost: "devbox", lastWarm: nil)
+        let readyPrimary = TermBridgePool.readyWarmHint(hostKey: "devbox", primaryHost: "devbox", lastWarm: nil)
+        let readyOther = TermBridgePool.readyWarmHint(hostKey: "other", primaryHost: "devbox", lastWarm: nil)
+        let pool = TermBridgePool()
+        var sentMsgs = [[String: Any]]()
+        pool.registerReadyBridgeForTesting(host: "devbox", primaryHost: "devbox") { sentMsgs.append($0) }
+        let primedOnReady = sentMsgs.count == 1 && sentMsgs[0]["op"] as? String == "warm"
+        let hooks = TermBridgePool.PaneHooks(onOpened: { _ in }, onOutput: { _, _ in }, onExit: { _ in })
+        let opened = pool.open(id: "0:1", host: "devbox", session: "mc-test01", cwd: "/w/repo", cols: 80, rows: 24, run: "", from: "mc-prev", hooks: hooks)
+        let replenishedAfterOpen = opened && sentMsgs.count == 3
+            && sentMsgs[1]["op"] as? String == "open"
+            && sentMsgs[2]["op"] as? String == "warm"
+            && sentMsgs[2]["cwd"] as? String == "/w/repo"
+            && sentMsgs[2]["from"] as? String == "mc-prev"
+        pool.stopAll()
+        check("perf: TermBridgePool primes warm shell on ready for local/primary and immediately replenishes after open()",
+              readyLocal?["op"] == "warm" && readyPrimary?["op"] == "warm" && readyOther == nil
+                && primedOnReady && replenishedAfterOpen)
+
+        // 14i. Diag screen-off hang suppression & 200-entry in-memory js_error ring buffer
+        let hangFilterOk =
+            Diag.shouldReportHang(screenOnBefore: true, screenOnAfter: true)
+            && !Diag.shouldReportHang(screenOnBefore: false, screenOnAfter: true)
+            && !Diag.shouldReportHang(screenOnBefore: true, screenOnAfter: false)
+            && !Diag.shouldReportHang(screenOnBefore: false, screenOnAfter: false)
+        var ring = Diag.JsErrorRing()
+        let seedText = (0..<210).map { #"{"kind":"js_error","page":"dashboard","line":\#($0)}"# }.joined(separator: "\n")
+        let coldSnap = ring.snapshot { seedText }
+        let warmSnap = ring.snapshot { "should-not-be-read" }
+        let coldSeedOk = coldSnap.count == 200 && (coldSnap.first?["line"] as? Int) == 10
+            && (coldSnap.last?["line"] as? Int) == 209 && warmSnap.count == 200 && ring.diskReads == 1
+        ring.append(["kind": "js_error", "page": "terminal", "line": 999])
+        let afterAppend = ring.snapshot { "never" }
+        let ringEvictOk = afterAppend.count == 200 && (afterAppend.first?["line"] as? Int) == 11
+            && (afterAppend.last?["line"] as? Int) == 999 && ring.diskReads == 1
+        var ring2 = Diag.JsErrorRing()
+        ring2.append(["kind": "js_error", "page": "dashboard", "line": 88, "ts": 200.0])
+        let mergedSnap = ring2.snapshot { #"{"kind":"js_error","page":"dashboard","line":12,"ts":100.0}"# }
+        let mergedSecond = ring2.snapshot { "never-read-twice" }
+        let mergedOk = mergedSnap.count == 2 && (mergedSnap.first?["line"] as? Int) == 12
+            && (mergedSnap.last?["line"] as? Int) == 88 && mergedSecond.count == 2 && ring2.diskReads == 1
+        Diag.resetJsErrorRingForTesting()
+        Diag.event("js_error", ["page": "dashboard", "line": 77, "col": 3])
+        var liveRingCount = 0
+        Diag.q.sync {
+            _ = Diag.recentJsErrorsOnQueue()
+            let errs = Diag.recentJsErrorsOnQueue()
+            liveRingCount = errs.count
+        }
+        let liveDiskReads = Diag.jsErrorRingDiskReadsForTesting()
+        check("perf: Diag suppresses screen-off hangs and serves js_error events from a 200-entry ring buffer without re-reading disk",
+              hangFilterOk && coldSeedOk && ringEvictOk && mergedOk && liveRingCount >= 1 && liveDiskReads == 1)
+
+        // 14j. themeVars() revision caching (zero rebuilds on steady-state ticks, immediate rebuild on theme/accent/color changes)
+        let savedAccent = accentName, savedTheme = themeName, savedCustom = customColors
+        defer { accentName = savedAccent; themeName = savedTheme; customColors = savedCustom; applyTheme() }
+        let tvApp = App()
+        let v1 = tvApp.themeVars()
+        let r1 = tvApp.themeVarsRebuilds
+        let v2 = tvApp.themeVars()
+        let v3 = tvApp.themeVars()
+        let r2 = tvApp.themeVarsRebuilds
+        accentName = accentName == "teal" ? "signal" : "teal"
+        let v4 = tvApp.themeVars()
+        let r3 = tvApp.themeVarsRebuilds
+        customColors["dark", default: [:]]["canvas"] = "123456"
+        let v5 = tvApp.themeVars()
+        let r4 = tvApp.themeVarsRebuilds
+        check("perf: App.themeVars caches behind themeRevision with zero steady-state rebuilds and invalidates on edits",
+              v1 == v2 && v2 == v3 && r1 == r2 && v4 != v1 && r3 == r2 + 1 && r4 == r3 + 1 && !v5.isEmpty)
+    }
 }

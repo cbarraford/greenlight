@@ -1229,8 +1229,12 @@ class TermBridge:
     @staticmethod
     def _run_turn(session: str) -> dict[str, Any]:
         try:
-            import dash  # noqa: PLC0415
-            return {"session": session, **dash.turn(session)}
+            dash_mod = sys.modules.get("dash")
+            if dash_mod is not None and hasattr(dash_mod, "turn"):
+                return {"session": session, **dash_mod.turn(session)}
+            from dash_rpc.turn import turn  # noqa: PLC0415
+
+            return {"session": session, **turn(session)}
         except Exception as exc:  # noqa: BLE001
             return {"session": session, "error": str(exc)[:200]}
 

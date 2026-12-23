@@ -44,7 +44,9 @@ def _stream_snapshot(s: Any) -> Any:
 
 def _frame(with_trees: bool, *, source: DashDataSource | None = None) -> dict[str, Any]:
     """One stream line; with ``with_trees``, carries Basement's sidebar as ``basement``."""
-    with bind_source(source):
+    import usage  # noqa: PLC0415
+
+    with bind_source(source), usage.nonblocking():
         snap_fn = resolve("snapshot", snapshot)
         if not with_trees:
             return _stream_snapshot(snap_fn())

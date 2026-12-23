@@ -674,3 +674,47 @@ def test_publish_key_isolated_from_generic_retry_and_bound_to_assignment(decisio
     greenlight.pinged({})
     fresh = greenlight.ping("pub-ws: push?\nOptions: Push it | Leave it", key=key, ws=["pub-1"], kind="agent-stuck")
     assert fresh.get("asked") and fresh["asked"] != pub["asked"]
+
+
+def test_decisions_append_only_fast_path_and_atomic_update(decisions_env, monkeypatch):
+    """Simple appends (chat ask, new ping, workspace_answers, hook, append-only book) append in place
+    without rewriting decisions.jsonl, while in-place updates still rewrite atomically."""
+    f = decisions.file()
+    rid1 = decisions.asked("Initial ping?\nOptions: Yes | No", via="ping", key="k-init")
+    assert f.exists()
+    ino_before = f.stat().st_ino
+
+    replaces = []
+    orig_replace = decisions.os.replace
+
+    def track_replace(src, dst):
+        replaces.append((str(src), str(dst)))
+        return orig_replace(src, dst)
+
+    monkeypatch.setattr(decisions.os, "replace", track_replace)
+
+    # 1. Chat ask, new distinct ping, workspace_answers, and append-only book() all append without os.replace
+    rid2 = decisions.asked("Chat question?\nOptions: A | B", via="chat")
+    rid3 = decisions.asked("Second ping?\nOptions: Yes | No", via="ping", key="k-second")
+    decisions.workspace_answers("fix-001", [("Ship?", ["Yes", "No"], "Yes")])
+    with decisions.book() as recs:
+        recs.append(decisions.record("Manual append?", "chat"))
+    # No-op book() does not rewrite either
+    with decisions.book():
+        pass
+    assert replaces == [], f"append-only and no-op writes must not rewrite decisions.jsonl: {replaces}"
+    assert f.stat().st_ino == ino_before
+    loaded = decisions.load()
+    assert len(loaded) == 5 and {rid1, rid2, rid3} <= {r["id"] for r in loaded}
+
+    # 2. Appending when the file lacks a trailing newline still writes valid JSONL
+    raw = f.read_bytes().rstrip(b"\n")
+    f.write_bytes(raw)
+    rid4 = decisions.asked("After missing newline?\nOptions: A | B", via="chat")
+    assert replaces == []
+    assert any(r["id"] == rid4 for r in decisions.load()) and len(decisions.load()) == 6
+
+    # 3. In-place mutation (dismiss) DOES trigger atomic tmp + os.replace rewrite
+    decisions.dismiss("Initial ping?\nOptions: Yes | No", key="k-init", ping=True)
+    assert len(replaces) == 1
+    assert next(r for r in decisions.load() if r["id"] == rid1)["closed"] == "dismissed"

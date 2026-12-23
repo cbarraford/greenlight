@@ -169,6 +169,11 @@ final class Voice: NSObject, ObservableObject {
         var loaded: (() -> Void)?  // a fresh page (the first, or one WebKit reloaded) has none of what was sent to the last
         func webView(_ w: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) { ready = false }
         func webView(_ w: WKWebView, didFinish navigation: WKNavigation!) {
+            // Blanking a hidden Canvas loads about:blank; never mark the stage ready or flush queued cards into a blank document.
+            guard let expectedPath = stageURL?.path, w.url?.scheme == "file", w.url?.path == expectedPath else {
+                ready = false
+                return
+            }
             ready = true
             flushedQueue = !queued.isEmpty
             if !queued.isEmpty {

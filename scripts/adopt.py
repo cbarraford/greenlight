@@ -161,37 +161,90 @@ def cand(m):
             "updated_at": m.get("updated_at") or "", "sha": m.get("sha"), "web_url": m["web_url"]}
 
 
-GH_SEARCH = """query($q: String!) { search(type: ISSUE, first: 100, query: $q) { nodes { ... on PullRequest {
-  number title isDraft isCrossRepository headRefName headRefOid updatedAt url author { login } repository { nameWithOwner } } } } }"""
+GH_SEARCH = """query($q: String!) {
+  viewer { login }
+  search(type: ISSUE, first: 100, query: $q) {
+    nodes {
+      ... on PullRequest {
+        number title isDraft isCrossRepository headRefName headRefOid updatedAt url
+        author { login }
+        repository { nameWithOwner }
+        latestReviews(first: 50) { pageInfo { hasNextPage } nodes { author { login } state } }
+        reviewRequests(first: 50) { pageInfo { hasNextPage } nodes { requestedReviewer { ... on User { login } } } }
+      }
+    }
+  }
+}"""
 GH_ROLES = {"author": "author:@me", "reviewer": "review-requested:@me"}
+GH_RENAMED_TTL = 86400
+INTERVAL_GRACE_S = 120
+_SAVE_SCAN = False
 gh_login = functools.cache(lambda: greenlight.gh("api", "user")["login"])  # ME may be the GitLab name
+
+
+def _gh_cand_extra(p, viewer_login):
+    extra: dict = {}
+    if viewer_login:
+        extra["_gh_login"] = viewer_login
+    lr = p.get("latestReviews")
+    if isinstance(lr, dict) and not (lr.get("pageInfo") or {}).get("hasNextPage"):
+        extra["_latest_reviews"] = [n for n in (lr.get("nodes") or []) if isinstance(n, dict)]
+    rr = p.get("reviewRequests")
+    if isinstance(rr, dict) and not (rr.get("pageInfo") or {}).get("hasNextPage"):
+        extra["_review_requests"] = [
+            {"login": u["login"]}
+            for n in (rr.get("nodes") or [])
+            if isinstance(n, dict) and isinstance(u := n.get("requestedReviewer"), dict) and u.get("login")
+        ]
+    return extra
 
 
 def gh_cands(role):
     """Open PRs I wrote or was asked to review, in cand()'s shape. The key keeps `!` like GitLab's (adopt.json,
     dismissed.json and greenlight's rows all use <project>!<n>)."""
     d = greenlight.gh("api", "graphql", "-f", f"q=is:pr is:open archived:false {GH_ROLES[role]}", "-f", f"query={GH_SEARCH}")
+    data = d.get("data") or {}
+    viewer_login = (data.get("viewer") or {}).get("login")
     return [{"key": f"{p['repository']['nameWithOwner']}!{p['number']}", "project": p["repository"]["nameWithOwner"],
              "project_id": None, "iid": p["number"], "forge": "github", "title": p["title"], "source_branch": p["headRefName"],
              "draft": p["isDraft"], "role": "author" if role == "author" else "review", "author": (p["author"] or {}).get("login"),
              "fork": bool(p.get("isCrossRepository")),
-             "updated_at": p["updatedAt"], "sha": p["headRefOid"], "web_url": p["url"]}
-            for p in d["data"]["search"]["nodes"] if p]
+             "updated_at": p["updatedAt"], "sha": p["headRefOid"], "web_url": p["url"], **_gh_cand_extra(p, viewer_login)}
+            for p in data["search"]["nodes"] if p]
 
 
-def gh_renamed(repos):
+def _renamed_cache_file() -> Path:
+    return greenlight.STATE / "gh_renamed_cache.json"
+
+
+def gh_renamed(repos, *, now=None):
     """{GitHub's current owner/name: the ADE's} for GitHub repos renamed since they were cloned. Search reports a PR
     under the new name, the ADE's remote (so greenlight's rows) keeps the old one, and GitHub redirects the old to the new."""
+    now = time.time() if now is None else now
+    ttl = float((greenlight.CONFIG.get("adopt") or {}).get("renamed_ttl", GH_RENAMED_TTL))
+    cache_f = _renamed_cache_file()
+    raw = load(cache_f, {})
+    cache = raw if isinstance(raw, dict) else {}
+    dirty = False
     out = {}
     for proj, r in repos.items():
         if r["forge"] != "github":
             continue
-        try:
-            name = greenlight.gh("api", f"repos/{proj}")["full_name"]
-        except Exception:  # noqa: BLE001 - gone or no access: its PRs stay unmatched, as before
-            continue
+        ent = cache.get(proj)
+        if ttl > 0 and isinstance(ent, dict) and isinstance(ent.get("full_name"), str) and now - float(ent.get("at") or 0) <= ttl:
+            name = ent["full_name"]
+        else:
+            try:
+                name = greenlight.gh("api", f"repos/{proj}")["full_name"]
+            except Exception:  # noqa: BLE001 - gone or no access: its PRs stay unmatched, as before
+                continue
+            cache[proj] = {"full_name": name, "at": now}
+            dirty = True
         if name.lower() != proj.lower():
             out[name] = proj
+    if dirty and ttl > 0:
+        with contextlib.suppress(OSError):
+            save(cache_f, cache)
     return out
 
 
@@ -226,8 +279,10 @@ def iso_ts(s):
 def review_done(c):
     """Why someone else's MR needs no review workspace from me (approved, or GitLab won't let me), else None."""
     if c["forge"] == "github":  # GitHub never blocks approving a PR with your commits in it
-        revs = greenlight.gh("pr", "view", str(c["iid"]), "-R", c["project"], "--json", "latestReviews")["latestReviews"]
-        return "approved by me" if any((r.get("author") or {}).get("login") == gh_login() and r["state"] == "APPROVED" for r in revs) else None
+        me = c.get("_gh_login") or gh_login()
+        revs = c["_latest_reviews"] if "_latest_reviews" in c else greenlight.gh(
+            "pr", "view", str(c["iid"]), "-R", c["project"], "--json", "latestReviews")["latestReviews"]
+        return "approved by me" if any((r.get("author") or {}).get("login") == me and r["state"] == "APPROVED" for r in revs) else None
     ap = greenlight.gl(f"projects/{c['project_id']}/merge_requests/{c['iid']}/approvals")
     if any(a["user"]["username"] == ME for a in ap.get("approved_by", [])):
         return "approved by me"
@@ -245,8 +300,10 @@ def rerequested(c, tomb):
     if c["role"] != "review":
         return False
     if c["forge"] == "github":
-        rr = greenlight.gh("pr", "view", str(c["iid"]), "-R", c["project"], "--json", "reviewRequests")["reviewRequests"]
-        return any(r.get("login") == gh_login() for r in rr)
+        me = c.get("_gh_login") or gh_login()
+        rr = c["_review_requests"] if "_review_requests" in c else greenlight.gh(
+            "pr", "view", str(c["iid"]), "-R", c["project"], "--json", "reviewRequests")["reviewRequests"]
+        return any(r.get("login") == me for r in rr)
     revs = greenlight.gl(f"projects/{c['project_id']}/merge_requests/{c['iid']}/reviewers")
     return any(r["user"]["username"] == ME and r.get("state") == "unreviewed" for r in revs)
 
@@ -260,12 +317,13 @@ def interval_s():
     return int(m[1]) * 60 if m else 1800
 
 
-def current_rows():
-    """-> (rows, ts) from last.json, or a fresh scan when that's older than one automation interval."""
+def current_rows(save=None):
+    """-> (rows, ts) from last.json, or a fresh scan when that's older than one automation interval (+ grace)."""
     last = load(greenlight.STATE / "last.json", {})
-    if last.get("rows") is not None and time.time() - last.get("ts", 0) <= interval_s():
+    if last.get("rows") is not None and time.time() - last.get("ts", 0) <= interval_s() + INTERVAL_GRACE_S:
         return last["rows"], last["ts"]
-    res = greenlight.scan(save=False)
+    save_scan = _SAVE_SCAN if save is None else save
+    res = greenlight.scan(save=save_scan)
     return res["rows"], res["ts"]
 
 
@@ -307,7 +365,7 @@ def plan(rows=None, rows_ts=None, cap=CAP, now=None):
     repos, busy_cache, items = repo_map(), {}, []
     create: list = []
     cands, blocks_ok = candidates({r["forge"] for r in repos.values()})
-    if renamed := (gh_renamed(repos) if any(c["forge"] == "github" and c["project"] not in repos for c in cands) else {}):
+    if renamed := (gh_renamed(repos, now=now) if any(c["forge"] == "github" and c["project"] not in repos for c in cands) else {}):
         for c in cands:  # back to the ADE's name, the one greenlight's rows use, so a renamed repo's PR still reads as covered
             if c["forge"] == "github" and c["project"] in renamed:
                 c.update(project=renamed[c["project"]], key=f"{renamed[c['project']]}!{c['iid']}")
@@ -537,6 +595,9 @@ def apply(p):
             c.update(created=False, error=str(e)[-300:])
             log({"ws": c["name"], "mr": greenlight.ref(c["forge"], c["iid"]), "did": "adopt failed", "error": c["error"]})
     save(_state_file(), {"seen": p["seen"], "created": created})
+    if any(c.get("created") is True for c in p["create"]):  # worktrees mutated: next scan must not reuse a pre-adopt snapshot
+        with contextlib.suppress(OSError):
+            (greenlight.STATE / "scan.done").unlink(missing_ok=True)
     with contextlib.redirect_stdout(sys.stderr):  # ping's "skipped" note mustn't pollute --json
         for key, text in p["pings"]:
             greenlight.ping(text, key)
@@ -556,11 +617,16 @@ def main():
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--cap", type=int, default=CAP)
     a = ap.parse_args()
+    global _SAVE_SCAN
+    prev_save = _SAVE_SCAN
+    _SAVE_SCAN = a.cmd == "apply"
     try:
         p = plan(cap=a.cap)
     except Exception as e:
         print(f"adopt plan failed: {e}", file=sys.stderr)
         sys.exit(1 if a.cmd == "precheck" else 2)
+    finally:
+        _SAVE_SCAN = prev_save
     if a.cmd == "precheck":
         print(f"{len(p['create'])} workspace(s) to adopt")
         sys.exit(0 if p["create"] else 1)
@@ -569,7 +635,7 @@ def main():
     items = p["items"]
     failed = a.cmd == "apply" and any(i.get("created") is False for i in p["create"])
     if a.json:
-        print(json.dumps([{k: v for k, v in i.items() if k != "repo"} for i in items], indent=1))
+        print(json.dumps([{k: v for k, v in i.items() if k != "repo" and not k.startswith("_")} for i in items], indent=1))
         if failed:
             sys.exit(1)
         return

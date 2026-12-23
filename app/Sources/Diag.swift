@@ -55,8 +55,71 @@ enum Diag {
             try? fm.moveItem(atPath: path, toPath: "\(path).1")
         }
     }
+    /// Bounded 200-entry ring buffer of `js_error` events, avoiding repeated full-file reads of `app.jsonl`.
+    struct JsErrorRing {
+        static let cap = 200
+        private(set) var items = [[String: Any]]()
+        private(set) var seeded = false
+        private(set) var diskReads = 0
+
+        mutating func append(_ rec: [String: Any]) {
+            items.append(rec)
+            if items.count > Self.cap { items.removeFirst(items.count - Self.cap) }
+        }
+
+        mutating func snapshot(fallbackReader: () -> String?) -> [[String: Any]] {
+            if !seeded {
+                seeded = true
+                diskReads += 1
+                if let raw = fallbackReader(), !raw.isEmpty {
+                    let diskItems: [[String: Any]] = raw.split(separator: "\n")
+                        .filter { $0.contains("\"js_error\"") }
+                        .suffix(Self.cap)
+                        .compactMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any] }
+                    if items.isEmpty {
+                        items = diskItems
+                    } else if !diskItems.isEmpty {
+                        // Preserve prior-session disk entries ahead of in-session appends without duplicating identical ts+msg.
+                        var merged = diskItems
+                        let seen = Set(diskItems.compactMap { rec in (rec["ts"] as? Double).map { "\($0)|\(rec["where"] ?? "")" } })
+                        for rec in items {
+                            let key = (rec["ts"] as? Double).map { "\($0)|\(rec["where"] ?? "")" }
+                            if let key, seen.contains(key) { continue }
+                            merged.append(rec)
+                        }
+                        items = Array(merged.suffix(Self.cap))
+                    }
+                }
+            }
+            return items
+        }
+
+        mutating func reset() {
+            items.removeAll()
+            seeded = false
+            diskReads = 0
+        }
+    }
+
     private static let keyPattern = "\\A[a-z][a-z0-9_]{0,31}\\z"
     private static let writer = WriterState()
+    private final class JsErrorBox: @unchecked Sendable { var ring = JsErrorRing() }
+    private static let jsErrors = JsErrorBox()
+
+    /// Returns up to 200 recent `js_error` events from the in-memory ring buffer, falling back to reading `Diag.url` once if cold/empty.
+    /// Must be called on `Diag.q`.
+    static func recentJsErrorsOnQueue() -> [[String: Any]] {
+        jsErrors.ring.snapshot { try? String(contentsOf: url, encoding: .utf8) }
+    }
+
+    static func resetJsErrorRingForTesting() {
+        q.sync { jsErrors.ring.reset() }
+    }
+
+    static func jsErrorRingDiskReadsForTesting() -> Int {
+        q.sync { jsErrors.ring.diskReads }
+    }
+
     static func event(_ kind: String, _ f: [String: Any] = [:]) {
         var e: [String: Any] = ["ts": (Date().timeIntervalSince1970 * 1000).rounded() / 1000, "v": v, "comp": "app", "run": run,
                                 "pid": Int(getpid()), "kind": kind]
@@ -81,7 +144,9 @@ enum Diag {
         if dropped > 0 { e["dropped"] = dropped }
         if let t = crumb(kind, f) { look.crumb(t, at: uptimeNs(), main: Thread.isMainThread) }
         let rec = e
+        let isJsError = kind == "js_error"
         q.async {
+            if isJsError { jsErrors.ring.append(rec) }
             guard JSONSerialization.isValidJSONObject(rec),
                   var d = try? JSONSerialization.data(withJSONObject: rec) else { return }
             d.append(10)
@@ -125,7 +190,15 @@ enum Diag {
         watchScreen()
         Thread.detachNewThread { watch() }
     }
-    /// Pings the main thread every second: a reply later than 2s is a `hang`, recorded once it's back
+    /// Returns false when a stalled main-thread ping occurred while the display was asleep (macOS App Nap),
+    /// avoiding misreporting display-sleep throttling as interactive hangs.
+    static func shouldReportHang(screenOnBefore: Bool, screenOnAfter: Bool) -> Bool {
+        screenOnBefore && screenOnAfter
+    }
+
+    static var isScreenOn: Bool { look.isScreenOn }
+
+    /// Pings the main thread every second while the screen is on: a reply later than 2s is a `hang`, recorded once it's back
     /// (one that never ends is a kill, which the next launch's prev_crash shows). Every 5 min a `sample` of memory and CPU,
     /// the app's and its WebKit helpers'. A hang's `secs` is awake time (`wall_secs` counts system sleep too), and it
     /// carries what main last said before it (the app active, a window visible, the screen on), the handler main was in when
@@ -134,23 +207,30 @@ enum Diag {
         let t0 = Date()
         var lastCPU = cpu(), lastAt = t0, lastUp = uptimeNs(), lastMach = mach_absolute_time(), helperCPU = [Int32: UInt64](), n = 0
         while true {
-            let sentUp = uptimeNs(), sentWall = monoNs(), back = DispatchSemaphore(value: 0), sampling = (n + 1) % 300 == 0
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    look.seen(active: NSApp.isActive, visible: NSApp.windows.contains { $0.isVisible && $0.occlusionState.contains(.visible) },
-                              web: sampling ? webPids() : nil)
+            let sampling = (n + 1) % 300 == 0
+            if look.isScreenOn || sampling {
+                let sentUp = uptimeNs(), sentWall = monoNs(), back = DispatchSemaphore(value: 0)
+                let screenAtSend = look.isScreenOn
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        look.seen(active: NSApp.isActive, visible: NSApp.windows.contains { $0.isVisible && $0.occlusionState.contains(.visible) },
+                                  web: sampling ? webPids() : nil)
+                    }
+                    back.signal()
                 }
-                back.signal()
-            }
-            if back.wait(timeout: .now() + 2) == .timedOut {
-                // now, while main is stuck: once it's back, its handlers have unwound and its own events overwrite the crumbs
-                let before = look.snapshot(), seenAt = uptimeNs()
-                back.wait()
-                var f = hangTiming(awakeNs: uptimeNs() - sentUp, wallNs: monoNs() - sentWall)
-                f.merge(before.crumbs.fields(hangAt: sentUp)) { a, _ in a }
-                f.merge(before.ops.fields(now: seenAt)) { a, _ in a }
-                f.merge(["active": before.active, "visible": before.visible, "screen_on": before.screenOn]) { a, _ in a }
-                event("hang", f)
+                if back.wait(timeout: .now() + 2) == .timedOut {
+                    // now, while main is stuck: once it's back, its handlers have unwound and its own events overwrite the crumbs
+                    let before = look.snapshot(), seenAt = uptimeNs()
+                    back.wait()
+                    let afterScreenOn = look.isScreenOn
+                    if shouldReportHang(screenOnBefore: screenAtSend && before.screenOn, screenOnAfter: afterScreenOn) {
+                        var f = hangTiming(awakeNs: uptimeNs() - sentUp, wallNs: monoNs() - sentWall)
+                        f.merge(before.crumbs.fields(hangAt: sentUp)) { a, _ in a }
+                        f.merge(before.ops.fields(now: seenAt)) { a, _ in a }
+                        f.merge(["active": before.active, "visible": before.visible, "screen_on": before.screenOn]) { a, _ in a }
+                        event("hang", f)
+                    }
+                }
             }
             Thread.sleep(forTimeInterval: 1)
             n += 1
@@ -249,6 +329,7 @@ enum Diag {
             lock.withLock { active = a; visible = v; if let w { web = w } }
         }
         func screen(on: Bool) { lock.withLock { screenOn = on } }
+        var isScreenOn: Bool { lock.withLock { screenOn } }
         func snapshot() -> (crumbs: Crumbs, ops: Ops, active: Bool, visible: Bool, screenOn: Bool, web: WebPids?) {
             lock.withLock { (crumbs, ops, active, visible, screenOn, web) }
         }

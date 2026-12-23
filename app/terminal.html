@@ -1522,6 +1522,13 @@ function ownBlocks(t){
 // forever.
 const offscreen = new IntersectionObserver(es => es.forEach(({target: {_p: p}, isIntersecting: on}) => drawLoop(p, on)));
 function idleOffscreen(p, host){ host._p = p; offscreen.observe(host) }
+let termPaused = document.hidden || document.body.classList.contains("paused"), pausedRenderDirty = false;
+function releaseCanvas(p, force = false){
+  const hidden = force || p.tab.r.hidden || (p.tab.r.classList.contains("zoom") && p !== p.tab.focus);
+  if (!hidden) return;
+  const c = p.t.renderer?.getCanvas?.() || p.box.querySelector("canvas");
+  if (c && (c.width || c.height)) { c.width = 0; c.height = 0 }
+}
 
 // a pane: one terminal on one pty, with a header that shows once its tab is split
 function newPane(tab, cmd, session = sid(), from){  // from: the pane whose live folder a new shell starts in (inheritFrom)
@@ -1530,9 +1537,9 @@ function newPane(tab, cmd, session = sid(), from){  // from: the pane whose live
   const t = new GhosttyWeb.Terminal({fontSize: px,
     // non-Mono Nerd Fonts: their icons are full-size like Orca's; the Mono variants squeeze each icon into one cell
     fontFamily: fontStack(),
-    // This WASM build budgets bytes in pages, allocated as output arrives.
-    // 24 MiB retains over 10k rows at 160 columns. tmux keeps its own history.
-    cursorBlink: !WEB_RO, disableStdin: WEB_RO, scrollback: 24 * 1024 * 1024, theme: theme()});
+    // This WASM build budgets bytes in pages, allocated as output arrives and never shrunk until dispose.
+    // Cap at 1 MiB (~500-800 local rows, ~6.7 MiB WASM heap per pane); tmux owns deep scrollback history.
+    cursorBlink: !WEB_RO, disableStdin: WEB_RO, scrollback: 1 * 1024 * 1024, theme: theme()});
   // ghostty-web's focus() focuses again on a 0 ms timer; that retry mustn't take focus back from whatever took it since (⌘J's input, Find…); a host that couldn't take it yet still gets it
   t.focus = () => { if (!t.element) return; t.element.focus(); const was = document.activeElement; setTimeout(() => { if ([was, document.body].includes(document.activeElement)) t.element?.focus() }) };
   const fit = new GhosttyWeb.FitAddon();
@@ -1544,7 +1551,7 @@ function newPane(tab, cmd, session = sid(), from){  // from: the pane whose live
   return {p, mount(){
     t.open(host);
     t.renderer.onCanvasReset = (reason, scale) => { DITHER.clear(); post({cmd: "canvasReset", reason, scale}) };  // its patterns went with the canvas: they'd draw solid
-    ownBlocks(t); edgeScroll(t); dragCursor(p); fit.fit(); fit.observeResize(); idleOffscreen(p, host); if (tab.r.hidden) drawLoop(p, false);  // the app's split into a tab not on screen
+    ownBlocks(t); edgeScroll(t); dragCursor(p); fit.fit(); fit.observeResize(); idleOffscreen(p, host); if (tab.r.hidden || termPaused) drawLoop(p, false);  // the app's split into a tab not on screen
     if (WEB_RO) {
       t.inputHandler?.dispose?.();
       host.removeAttribute("contenteditable");
@@ -1707,7 +1714,7 @@ function tmuxDrag(p, e){
     if (k === at || !p.dragged && !wheeled && (edge ? !off : x === x0 && y === y0)) return;
     if (!p.dragged) {
       cancelLocalDrag(t);
-      p.dragged = p.hist = p.noCursor = true; send(`\x1b[<0;${x0};${y0}M`);
+      p.dragged = p.hist = p.noCursor = true; p.t.scheduleRender?.(); send(`\x1b[<0;${x0};${y0}M`);
     }
     at = k; cells.add(k); send(`\x1b[<32;${k}M`);
   };
@@ -1745,7 +1752,10 @@ function dragCursor(p){
 }
 // a kept selection goes, copy-mode with it: HIST_EXIT before what's sent next (d) when the pane may be in copy-mode
 function leaveHist(p, d = ""){
-  const k = p.kept; if (k) { p.kept = null; p.noCursor = {cells: k.cells, until: Date.now() + 2000} }
+  const k = p.kept; if (k) {
+    p.kept = null; p.noCursor = {cells: k.cells, until: Date.now() + 2000}; p.t.scheduleRender?.();
+    clearTimeout(p.noCursorT); p.noCursorT = setTimeout(() => { p.noCursorT = 0; if (panes.has(p.id)) p.t.scheduleRender?.() }, 2050);
+  }
   if (!p.hist) return d; p.hist = false; return HIST_EXIT + d;
 }
 // done with a kept selection, nothing else to send: a click in its pane, another pane or tab (a key goes through onData's leaveHist)
@@ -1934,6 +1944,7 @@ var RECONN_BASE = 2000, RECONN_MAX_TRIES = 5;
 function reconnect(p, manual){
   clearTimeout(p.reconnT); p.reconnT = 0;
   clearTimeout(p.aliveT); p.aliveT = 0;
+  clearTimeout(p.noCursorT); p.noCursorT = 0;
   if (manual) p.reconnN = 0;
   p.dead = p.tmux = p.hist = false; p.kept = p.noCursor = p.c52 = null;
   p.control = p.linkStart = null; p.clips = p.wheel = 0; p.oscBuf = p.c52t = ""; p.dec = new TextDecoder();
@@ -2029,7 +2040,7 @@ function drag(e, dv, down){
 // was deleted (a failed fetch marks its host's trees stale: listOk), its session goes
 const keeps = (p, end) => !end && !!p.keep && (!treesIn || !listOk || hostsPending || !p.tab.seenHere
   || trees.some(w => w.resume?.session === p.session || w.agentSessions?.includes(p.session)));
-function kill(p, end){ if (cm.on && cm.p === p) exitCopyMode(); clearTimeout(p.scanT); clearTimeout(p.workT); clearTimeout(p.endT); clearTimeout(p.askT); clearTimeout(p.lnkT); clearTimeout(p.reconnT); clearTimeout(p.aliveT); pinged.delete(p.id); post({cmd: "close", id: p.id, session: p.session, ws: p.tab.ws, ...keeps(p, end) ? {keep: true} : {}}); panes.delete(p.id); if (p.tab._panes) { const pi = p.tab._panes.indexOf(p); if (pi >= 0) p.tab._panes.splice(pi, 1) } offscreen.unobserve(p.box.querySelector(".t")); p.t.dispose && p.t.dispose() }
+function kill(p, end){ if (cm.on && cm.p === p) exitCopyMode(); clearTimeout(p.scanT); clearTimeout(p.workT); clearTimeout(p.endT); clearTimeout(p.askT); clearTimeout(p.lnkT); clearTimeout(p.reconnT); clearTimeout(p.aliveT); clearTimeout(p.noCursorT); pinged.delete(p.id); post({cmd: "close", id: p.id, session: p.session, ws: p.tab.ws, ...keeps(p, end) ? {keep: true} : {}}); panes.delete(p.id); if (p.tab._panes) { const pi = p.tab._panes.indexOf(p); if (pi >= 0) p.tab._panes.splice(pi, 1) } offscreen.unobserve(p.box.querySelector(".t")); releaseCanvas(p, true); p.t.dispose && p.t.dispose() }
 function closePane(p){
   kill(p);
   const tab = p.tab; unsplit(p);
@@ -2100,13 +2111,24 @@ function histGo(d){
   try { show(t) } finally { hist.nav = false }
   return true;
 }
-// Only the tab on screen draws. A write to a paused pane still lands in its buffer; on show it's all drawn.
+// Only the tab on screen draws. A write to a paused pane still lands in its buffer; hidden panes release their canvas
+// backing stores (0x0) and restore + repaint all rows synchronously on reveal.
 function showOnly(tab){ tabs.forEach(x => { x.r.hidden = x !== tab; if (x !== tab) paneOf(x).forEach(p => drawLoop(p, false)) }) }  // show() wakes the shown one's
 function drawLoop(p, on){
   const t = p.t;
-  if (!t.isOpen || t.isDisposed || on === !p.asleep) return;  // not mounted yet (open() starts its loop), or already so: never a 2nd loop
-  cancelAnimationFrame(t.animationFrameId); t.animationFrameId = undefined; p.asleep = !on;
-  if (!on) return;
+  if (!t.isOpen || t.isDisposed) return;  // not mounted yet (open() starts its loop)
+  const want = !!on && !termPaused;
+  if (want === !p.asleep) {
+    if (!on) releaseCanvas(p);
+    return;
+  }
+  p.asleep = !want;
+  if (!want) {
+    if (t.stopRenderLoop) t.stopRenderLoop();
+    else { cancelAnimationFrame(t.animationFrameId); t.animationFrameId = undefined }
+    if (!on) releaseCanvas(p);
+    return;
+  }
   t.renderer.render(t.wasmTerm, true, t.viewportY, t, t.scrollbarOpacity);  // every row: what was written while hidden, a new size or theme
   t.startRenderLoop();
 }
@@ -2375,10 +2397,22 @@ function sniff(p, s, deferRender = false){
   if (hasOsc) for (const [, v] of s.matchAll(/\x1b\](?:9;(?!4;)|777;notify;)([^\x07\x1b]*)(?:\x07|\x1b\\)/g)) ping(p, "says", v.replace(/;/, ": "));
   // Spinner-only OSC title frames ("⠋ Foo" → "⠙ Foo") keep the same visible title and agent; skip render() so hover/clicks stay steady.
   const nowOsc = p.osc7501 ? `${p.osc7501.state}|${p.osc7501.kind}|${p.osc7501.app}|${p.osc7501.msg}` : "";
-  const changed = paneTitle(p) !== wasTitle || agentOf(p) !== wasAgent || p.bell !== wasBell || p.why !== wasWhy || p.cwd !== wasCwd || nowOsc !== wasOsc;
+  const statusChanged = agentOf(p) !== wasAgent || p.bell !== wasBell || p.why !== wasWhy || nowOsc !== wasOsc;
+  const titleChanged = paneTitle(p) !== wasTitle || p.cwd !== wasCwd;
+  const changed = statusChanged || titleChanged;
+  const saveNeeded = statusChanged || (paneTitle(p) !== wasTitle && isAgent(p));
   if (p === cur?.focus && p.cwd !== wasCwd) warmFocused(true);
-  if (changed && !editing && !deferRender) render();
-  return changed;
+  if (changed && !editing && !deferRender) {
+    if (statusChanged) render();
+    else {
+      render({side: false, foot: false, save: false});
+      if (saveNeeded) save();
+      if (!p.tab.name && p === p.tab.focus && !patchSideTabTitle(p.tab)) {
+        scheduleFeedRender({status: true, saveNeeded: false});
+      }
+    }
+  }
+  return deferRender ? {changed, statusChanged, titleChanged, saveNeeded} : changed;
 }
 // Claude works while its spinner line ("✶ Skedaddling… (3s · …)") sits above its ❯ input box (never its footer below); Codex and agy show a timer or interrupt hint
 const BUSY_CLAUDE = /^[^\w\s❯>] ?\S[^(]*…(?: \(\d+[smh]\b|$)/;
@@ -2856,10 +2890,59 @@ function buildTab(x, i, prev){
   } else if (!showBell && b._tail.title !== `Close ${name}`) b._tail.title = `Close ${name}`;
   return b;
 }
+let feedHdrRaf = 0, feedSideT = 0, feedSidePending = false, feedSavePending = false;
+function patchSideTabTitle(tab){
+  if (!tab || document.body.classList.contains("noside")) return true;
+  const host = !tab.ws || tab.ws[0] === "@";
+  if (host && isShut("win:" + tab.set)) return false;
+  const row = $("tree").querySelector(`.tm[data-k="t${tab.key}"]`);
+  if (!row) return false;
+  if (editing === tab && editSide) return true;
+  const nm = shown(tabName(tab));
+  const wn = row.querySelector(".wn");
+  if (wn && wn.textContent !== nm) wn.textContent = nm;
+  const closeBtn = row.querySelector(".ib");
+  if (closeBtn && closeBtn.title !== `Close ${nm}`) closeBtn.title = `Close ${nm}`;
+  row._rowSig = undefined;
+  return true;
+}
+function scheduleFeedRender({status = false, title = false, saveNeeded = false, tabs: titled = null} = {}){
+  if (termPaused) {
+    pausedRenderDirty = true;
+    if (saveNeeded) save();
+    return;
+  }
+  if (saveNeeded) { feedSavePending = true; save() }
+  if (status) feedSidePending = true;
+  else if (title && titled) {
+    for (const tab of titled) if (!patchSideTabTitle(tab)) feedSidePending = true;
+  }
+  if (!feedHdrRaf) {
+    feedHdrRaf = requestAnimationFrame(() => {
+      feedHdrRaf = 0;
+      if (!editing && !termPaused) render({side: false, foot: false, save: false});
+    });
+  }
+  if (feedSidePending && !feedSideT) {
+    feedSideT = setTimeout(() => {
+      feedSideT = 0;
+      const doSave = feedSavePending;
+      feedSidePending = false; feedSavePending = false;
+      if (editing) return;
+      if (termPaused) { pausedRenderDirty = true; return }
+      render({save: doSave});
+    }, 80);
+  }
+}
 function render(opts = {}){
   if (booting) { bootDirty = true; return }
   bootDirty = false;
   if (editing && document.activeElement?.matches("#tabs input, #tree input")) return;  // a refresh mid-rename would wipe what you typed; the commit renders
+  if (feedHdrRaf) { cancelAnimationFrame(feedHdrRaf); feedHdrRaf = 0 }
+  if (opts.side !== false) {
+    if (feedSideT) { clearTimeout(feedSideT); feedSideT = 0 }
+    feedSidePending = false; feedSavePending = false;
+  }
   const curPanes = cur ? paneOf(cur) : [];
   curPanes.forEach(p => {
     p.box.classList.toggle("on", p === p.tab.focus);
@@ -2879,7 +2962,8 @@ function render(opts = {}){
   tabs.forEach(x => x.r.classList.toggle("multi", paneOf(x).length > 1));
   const sideOpen = !document.body.classList.contains("noside");
   if (sideOpen && opts.side !== false) renderSide();
-  save(); badgeSync();
+  if (opts.save !== false) save();
+  badgeSync();
   const bar = $("tabs"), prevTabs = new Map();
   for (const c of bar.children) if (c.dataset?.k) prevTabs.set(c.dataset.k, c);
   const addBtn = $("newtab") || Object.assign(iconBtn("", I.plus(16), "New tab  ⌘T", () => newTab(), "New tab"), {id: "newtab"});
@@ -6198,7 +6282,46 @@ addEventListener("resize", () => {
   if (document.body.classList.contains("noside") || footResizeRaf) return;
   footResizeRaf = requestAnimationFrame(() => { footResizeRaf = 0; if (!document.body.classList.contains("noside")) foot() });
 });  // the ages and the meters' reset countdowns
-document.addEventListener("visibilitychange", () => { document.body.classList.toggle("gl-hidden", document.hidden); if (document.hidden) flushSave() });
+function syncTermPaused(){
+  const next = document.hidden || document.body.classList.contains("paused");
+  if (next === termPaused) return;
+  termPaused = next;
+  if (termPaused) {
+    flushSave();
+    if (feedHdrRaf) { cancelAnimationFrame(feedHdrRaf); feedHdrRaf = 0; pausedRenderDirty = true }
+    if (feedSideT) { clearTimeout(feedSideT); feedSideT = 0; pausedRenderDirty = true }
+    panes.forEach(p => {
+      if (!p.t.isOpen || p.t.isDisposed) return;
+      p.asleep = true;
+      if (p.t.stopRenderLoop) p.t.stopRenderLoop();
+      else { cancelAnimationFrame(p.t.animationFrameId); p.t.animationFrameId = undefined }
+    });
+  } else {
+    if (pausedRenderDirty) {
+      pausedRenderDirty = false;
+      if (!editing) render();
+    } else if (!document.body.classList.contains("noside")) {
+      foot();
+    }
+    if (cur) {
+      paneOf(cur).forEach(p => { if (p.t.renderer) p.t.renderer.sentinelAt = -Infinity });
+      inSight(cur);
+    }
+  }
+}
+window.glSetPaused = paused => {
+  document.body.classList.toggle("paused", !!paused);
+  syncTermPaused();
+};
+new MutationObserver(syncTermPaused).observe(document.body, {attributes: true, attributeFilter: ["class"]});
+document.addEventListener("visibilitychange", () => { document.body.classList.toggle("gl-hidden", document.hidden); syncTermPaused() });
+window.addEventListener("focus", () => {
+  if (termPaused || !cur) return;
+  paneOf(cur).forEach(p => {
+    if (p.t.renderer) p.t.renderer.sentinelAt = -Infinity;
+    if (!p.asleep) p.t.scheduleRender?.();
+  });
+});
 window.addEventListener("pagehide", () => flushSave());
 function b64Bytes(b64){
   const raw = atob(b64), len = raw.length, b = new Uint8Array(len);
@@ -6402,7 +6525,8 @@ window.term = {
       if (!list) grouped.set(p, list = []);
       list.push(b);
     }
-    let dirty = false;
+    let statusDirty = false, titleDirty = false, saveDirty = false;
+    const titledTabs = new Set();
     for (const [p, list] of grouped) {
       let buf;
       if (list.length === 1) buf = list[0];
@@ -6411,9 +6535,19 @@ window.term = {
         buf = new Uint8Array(total);
         let off = 0; for (const b of list) { buf.set(b, off); off += b.length }
       }
-      if (feedOne(p, buf, true)) dirty = true;
+      const res = feedOne(p, buf, true);
+      if (res?.changed) {
+        if (res.statusChanged) statusDirty = true;
+        if (res.titleChanged) {
+          titleDirty = true;
+          if (!p.tab.name && p === p.tab.focus) titledTabs.add(p.tab);
+        }
+        if (res.saveNeeded) saveDirty = true;
+      }
     }
-    if (dirty && !editing) render();
+    if ((statusDirty || titleDirty) && !editing) {
+      scheduleFeedRender({status: statusDirty, title: titleDirty, saveNeeded: saveDirty, tabs: titledTabs});
+    }
   },
   exited: (id, code) => {
     const p = panes.get(id); if (!p) return;

@@ -128,16 +128,21 @@ def clear_cache():
         _LOAD_CACHE = (None, [])
 
 
-def _load_uncached(f):
+def _load_uncached_with_raw(f):
     if not f.exists():
-        return []
-    records = []
+        return [], []
+    records, raw_lines = [], []
     for line in f.read_text().splitlines():
         if line.strip():
             with contextlib.suppress(ValueError):  # an interrupted append must not hide earlier valid answers
                 if isinstance(rec := json.loads(line), dict):  # nor a stray scalar or list line
                     records.append(rec)
-    return records
+                    raw_lines.append(line)
+    return records, raw_lines
+
+
+def _load_uncached(f):
+    return _load_uncached_with_raw(f)[0]
 
 
 def load():
@@ -168,20 +173,69 @@ def _decisions_lock():
         yield
 
 
+def _append_records_locked(new_recs):
+    """Append JSON lines to decisions.jsonl while holding _decisions_lock(), preserving 0600 mode and newline framing."""
+    if not new_recs:
+        return
+    f = file()
+    payload = "".join(json.dumps(r) + "\n" for r in new_recs).encode("utf-8")
+    fd = os.open(f, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        size = os.lseek(fd, 0, os.SEEK_END)
+        if size > 0:
+            os.lseek(fd, size - 1, os.SEEK_SET)
+            if os.read(fd, 1) != b"\n":
+                payload = b"\n" + payload
+            os.lseek(fd, 0, os.SEEK_END)
+        mv = memoryview(payload)
+        written = 0
+        while written < len(mv):
+            n = os.write(fd, mv[written:])
+            if n <= 0:
+                raise OSError("short write appending decisions.jsonl")
+            written += n
+    finally:
+        os.close(fd)
+    with contextlib.suppress(OSError):
+        os.chmod(f, 0o600)
+    clear_cache()
+
+
+def _append_records(new_recs):
+    """Fast append-only write path for new decision records without reading or rewriting decisions.jsonl."""
+    if not new_recs:
+        return
+    with _decisions_lock():
+        _append_records_locked(new_recs)
+
+
+def _write_book_locked(recs):
+    tmp = file().with_suffix(".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as fh:
+        fh.write("".join(json.dumps(r) + "\n" for r in recs))
+    with contextlib.suppress(OSError):
+        os.chmod(tmp, 0o600)
+    os.replace(tmp, file())
+    clear_cache()
+
+
 @contextlib.contextmanager
 def book():
     """Every record, under a lock. What the caller leaves in the list is written back."""
     with _decisions_lock():
-        recs = _load_uncached(file())
+        f = file()
+        existed = f.exists()
+        recs, orig_raw = _load_uncached_with_raw(f)
         yield recs
-        tmp = file().with_suffix(".tmp")
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w") as fh:
-            fh.write("".join(json.dumps(r) + "\n" for r in recs))
-        with contextlib.suppress(OSError):
-            os.chmod(tmp, 0o600)
-        os.replace(tmp, file())
-        clear_cache()
+        orig_n = len(orig_raw)
+        if existed and len(recs) >= orig_n:
+            prefix_json = [json.dumps(r) for r in recs[:orig_n]]
+            if prefix_json == orig_raw:
+                if len(recs) > orig_n:
+                    _append_records_locked(recs[orig_n:])
+                return
+        _write_book_locked(recs)
 
 
 def split_options(text):
@@ -471,6 +525,9 @@ def asked(text, via="ping", key=None, ws=(), kind=None, chat=None, proposal=None
         rec.setdefault("asked", 1)
         rec.setdefault("last_ts", rec["ts"])
         rec.setdefault("repeat", 0)
+    if via != "ping" and not rec.get("loop_breaker"):
+        _append_records([rec])
+        return rec["id"]
     held = (next(((r.get("next") or {}).get("asked") for r in rows() if r.get("id") == rec.get("worktree_id")), None)
             if via == "ping" and rec.get("loop_snapshot") else None)
     with book() as recs:
@@ -1664,8 +1721,7 @@ def workspace_answers(name, replies):
         r["options"] = options
         settle(r, answer, "ask")
         records.append(r)
-    with book() as recs:
-        recs.extend(records)
+    _append_records(records)
 
 
 def hook(payload):
@@ -1694,8 +1750,7 @@ def hook(payload):
                 r["choice"] = [n for n, l in enumerate(labels) if l and l.lower() in ans.lower()]
         out.append(r)
     if out:
-        with book() as recs:
-            recs += out
+        _append_records(out)
     return out
 
 

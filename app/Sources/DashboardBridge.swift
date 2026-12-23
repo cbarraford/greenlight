@@ -20,8 +20,11 @@ extension App {
         if m.name == "term" {
             if let b = m.body as? [String: Any], let cmd = b["cmd"] as? String, let w = m.webView {
                 if w === standbyTermWeb {
-                    if cmd == "ready" { standbyTermReady = true }
-                    else if cmd == "error" {
+                    if cmd == "ready" {
+                        standbyTermReady = true
+                        w.setPagePaused(true)
+                        dashStream.webPaused[ObjectIdentifier(w)] = true
+                    } else if cmd == "error" {
                         NSLog("greenlight standby terminal error: %@", b["text"] as? String ?? "")
                         Diag.event("js_error", ["page": "terminal", "name": b["name"] ?? NSNull(), "line": b["line"] ?? NSNull(), "col": b["col"] ?? NSNull()])
                         discardStandbyTermWeb()
@@ -71,6 +74,8 @@ extension App {
             pushBuilds(); pushPicks(from)
             if from === web(showing: "hex") { greenlight.attached = [] }  // a reloaded hive starts with an empty dock
             dashSync.resetSurface()  // tick sends the code font, the bell and the orb's room
+            dashStream.webPaused.removeValue(forKey: ObjectIdentifier(from))
+            dashStream.syncWebPausedStates()
 
         case .error(let message, let name, let line, let col):
             NSLog("greenlight page error: %@", message)
@@ -504,8 +509,9 @@ extension App {
     }
 
     func webView(_ w: WKWebView, didStartProvisionalNavigation _: WKNavigation!) {
-        if w === standbyTermWeb { standbyTermReady = false; return }
         let id = ObjectIdentifier(w)
+        dashStream.webPaused.removeValue(forKey: id)
+        if w === standbyTermWeb { standbyTermReady = false; return }
         readyDash.remove(id); waitingDash.remove(id)
     }
 
