@@ -1610,8 +1610,11 @@ test("Loft: a workspace is Chief's whichever host's copy shows, and taking a goa
     await p.click(".lftt .lftname");
     assert.equal(await p.locator(".lftcard", {hasText: "Which store?"}).count(), 1);
     await p.evaluate(() => mc.decisions({pings: []}));
+    await p.evaluate(s => { ui.goal = null; mc.update(s) }, {...s, scanned: 5, pucks: [{...puck("twin", "Twin", "idle"), state: "crashed", full_send: true, _runHost: "srv", path: "/srv/twin"}, s.pucks[1]]});
+    await p.click(".lftcard button:has-text('Answer…')"); await p.keyboard.press("z"); await p.keyboard.press("Escape");
+    assert.deepEqual([await p.locator(".lftcard").count(), await p.textContent(".lftt .pill")], [0, "Needs you"], "snoozed on one host, crashed on the other: it still waits on you");
     const base = loftSnap().pucks.find(x => x.name === "base");
-    await p.evaluate(s => { ui.goal = null; window.__posts = []; mc.update(s) }, {...s, scanned: 4, pucks: [base, {...base, name: "base-2", path: "/w/base-2"}]});
+    await p.evaluate(s => { ui.goal = null; window.__posts = []; mc.update(s) }, {...s, scanned: 6, pucks: [base, {...base, name: "base-2", path: "/w/base-2"}]});
     await p.click(".lftt .lftname"); await p.click("#lft-pause");
     assert.deepEqual((await posts(p, "fullsend")).map(m => [m.name, m.op]), [["base", "off"], ["base-2", "off"]]);
     assert.deepEqual(p._errs, []);

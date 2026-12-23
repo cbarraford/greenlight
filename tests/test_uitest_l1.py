@@ -1057,9 +1057,23 @@ def main():
         wait(lambda: all(born(s) for s in a_sessions + b_sessions), what="both L1 Basements' shells up before the relaunch")
         was_born = {s: born(s) for s in a_sessions + b_sessions}
         print(f"    before relaunch: a's frame {other(l1(ui), a)['frame']}, screens {st['screens']}")
+        # L1 c goes to the Loft from the Overview it opened on; the main Center moves to List. Each has its own way back down (one store)
+        assert ui.eval(f"l1:{c}", "ui.view")["result"] == "overview"
+        assert ui.action("press", steps=[f"click:Floors#0@l1:{c}"])["ok"]
+        ui.wait_for(f"l1:{c}", "Boolean(document.querySelector('.lft h1'))", timeout=10)
+        assert ui.native_click("dashboard", "#bar .seg button[data-view=list]")["ok"]
+        ui.wait_for("dashboard", "ui.view === 'list'", timeout=10)
         ui.relaunch(keep_tmux=True)  # as a real quit, the Basements' shells live on in tmux
         assert {s: born(s) for s in a_sessions + b_sessions} == was_born, "the relaunch's quit ended the L1 Basements' shells"
         wait(lambda: l1(ui)["projectsLoaded"], what="the projects list after relaunch")
+        ui.wait_for(f"l1:{c}", "window.mc && Boolean(document.querySelector('.lft h1'))", timeout=20)
+        assert ui.action("press", steps=[f"click:Floors#1@l1:{c}"])["ok"]
+        ui.wait_for(f"l1:{c}", "ui.view !== 'loft'", timeout=10)
+        assert ui.eval(f"l1:{c}", "ui.view")["result"] == "overview", "down from the Loft on the main window's List, not its own Overview"
+        ui.wait_for("dashboard", "window.mc && ui.view === 'list' && Boolean(document.querySelector('#bar .seg button[data-view=overview]:not(:disabled)'))", timeout=20)
+        assert ui.native_click("dashboard", "#bar .seg button[data-view=overview]")["ok"]
+        ui.wait_for("dashboard", "ui.view === 'overview'", timeout=10)
+        print(f"ok  after relaunch L1 {c} is still on the Loft, and its floor bar goes down to its own Overview while the main Center was on List")
         st = l1(ui)
         # Issue #611: relaunching the same session restores dashboard's own saved frame from isolated support/session.json
         # (fresh sessions still ignore LEAKED_MAIN and keep paneWidth >= 400, verified at line 642).
