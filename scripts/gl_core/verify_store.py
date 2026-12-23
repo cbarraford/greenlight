@@ -475,6 +475,8 @@ def verify_record(
         _atomic_write_json(f, vs)
     if rec:
         gl._emit_verify_diag(project, iid, rec)
+        if provider != "docs-fasttrack":  # the orchestrator logs its own
+            gl._log_verdict(project, iid, rec)
         if trigger_microtick:
             gl._trigger_verify_microtick(project, iid, workspace=workspace)
     return rec

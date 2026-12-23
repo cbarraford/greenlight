@@ -723,7 +723,7 @@ def _try_docs_fasttrack(r, name, key, ref, bundle):
         return None
     log({"ws": name, "mr": ref, "did": "auto-verified (docs fast-track)", "ok": True, "step": "verified"}, row=r)
     ws_state.record_activity(key, "Auto-verified pure docs diff via tryout fast-track", kind="verify",
-                             step="verified", sha=sha, target=mr.get("target_branch") or "", ok=True)
+                             step="verified", sha=sha, target=mr.get("target_branch") or "", ok=True, verdict="pass")
     greenlight.note(name, f"{ref} verified: docs-only fast-track pass (orchestrator)")
     return [f"auto-verified {name} (docs fast-track): pass"]
 

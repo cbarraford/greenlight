@@ -801,6 +801,24 @@ body.fsedge,body.fsedge *,body.fsedge .fsstrip .br,body.fsedge .fsstrip .fsh{cur
 .fsleg{display:flex;flex-wrap:wrap;gap:var(--sp-1) var(--sp-4);font:var(--ds-type-caption);color:var(--ds-fg-muted);font-variant-numeric:tabular-nums} .fsleg i{display:inline-block;width:12px;height:8px;margin-right:var(--sp-1);box-sizing:border-box;border-radius:var(--ds-radius-xs);background:var(--ds-element-active)}
 .fsleg i.q{background:var(--ds-element-rest)} .fsleg i.off{background:var(--off-bg);border:1px solid var(--off-fg)} .fsleg i.nw{width:1px;background:var(--ds-fg-default)}
 .fsnoff{margin:0;font:var(--ds-type-caption);color:var(--ds-fg-muted)}
+/* timeline tip (issue 767): a bar or mark in the lanes, in full. The popover recipe (DESIGN.md §10.13), in the caption size of the lanes it explains */
+#fstip{position:fixed;z-index:22;width:320px;max-width:calc(100vw - var(--ds-space-16));max-height:calc(100vh - var(--foot-h) - var(--ds-space-16));overflow:auto;display:flex;flex-direction:column;gap:var(--ds-space-8);padding:var(--ds-space-12);
+  border-radius:var(--ds-radius-lg);background:var(--ds-bg-raised);color:var(--ds-fg-default);box-shadow:var(--ds-elevation-2);font:var(--ds-type-caption);font-variant-numeric:tabular-nums;overflow-wrap:anywhere;animation:umin var(--ds-duration-fast) var(--ds-easing-out)}
+@media (prefers-reduced-motion: reduce){#fstip{animation:none}}
+#fstip p,#fstip dl,#fstip ul{margin:0;padding:0;list-style:none}
+.fsth{display:flex;align-items:flex-start;gap:var(--ds-space-8)} .fsth b{flex:1;min-width:0;font:var(--ds-type-strong)}
+.fstst{display:inline-flex;align-items:center;gap:var(--ds-space-4);flex-shrink:0;max-width:50%;font:var(--ds-type-label);color:var(--ds-fg-muted)}
+.fstst.s-needs{color:var(--ds-status-needs-fg)} .fstst.s-crashed{color:var(--ds-status-crashed-fg)} .fstst.s-working{color:var(--ds-status-working-fg)} .fstst.s-done{color:var(--ds-status-done-fg)} .fstst.s-your-move{color:var(--ds-status-your-move-fg)}
+.fstst .ic{animation:none}
+.fstwh{display:flex;flex-wrap:wrap;justify-content:space-between;gap:0 var(--ds-space-8);color:var(--ds-fg-muted)} .fstwh b{font-weight:600;color:var(--ds-fg-default)}
+.fstx{font:var(--ds-type-body-copy);display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;overflow:hidden}
+.fstd{display:grid;grid-template-columns:72px minmax(0,1fr);gap:var(--ds-space-4) var(--ds-space-8)} .fstd dt{color:var(--ds-fg-muted)} .fstd dd{margin:0}
+.fstev{display:flex;flex-direction:column;gap:var(--ds-space-4);border-top:1px solid var(--ds-border-subtle)} #fstip .fstev{padding-top:var(--ds-space-8)}
+.fstev li{display:grid;grid-template-columns:72px minmax(0,1fr);gap:0 var(--ds-space-8)} .fstev time{color:var(--ds-fg-muted)}
+.fstev .bad{color:var(--ds-status-crashed-fg)} .fstev small{grid-column:2;font:inherit;color:var(--ds-fg-muted);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.fsto{display:flex;gap:var(--ds-space-8);padding:var(--ds-space-8);border-radius:var(--ds-radius-sm);background:var(--ds-status-needs-bg)} #fstip .fsto+.fsto{margin-top:calc(-1 * var(--ds-space-4))}
+.fsto .fspin{background:var(--ds-status-needs-solid);color:var(--ds-status-needs-on-solid)} .fsto div{min-width:0;display:flex;flex-direction:column} .fsto b{font-weight:600}
+.fslt>[data-tip]:focus-visible{z-index:2}
 /* fleet lanes (issue 616): no workspace picked, one row per workspace on one clock */
 .fsfask{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-2);padding:var(--sp-2) var(--sp-3);border-radius:var(--ds-radius-md);background:var(--ds-status-needs-bg);font:var(--ds-type-body-copy);color:var(--ds-fg-default);overflow-wrap:anywhere}
 .fsfask>.ic{flex-shrink:0;color:var(--ds-status-needs-solid)} .fsfask>span{flex:1 1 200px;min-width:0} .fsfask b{font-weight:600} .fsfask>.btn{flex-shrink:0}
@@ -4169,10 +4187,11 @@ function modelLabel(id){  // claude-opus-5-5 → Opus 5.5, gpt-6-astra → GPT 6
   }
   return out.join(" ") || String(id);
 }
+const fsSure = e => e.prob != null && isFinite(Number(e.prob)) ? Math.round(Math.min(1, Math.max(0, Number(e.prob))) * 100) : null;
 function fsEntry(e, pin){  // one line of a full-send log: what happened, who did it and how long it took, then when; pin: its card's number in the swimlanes
   const bad = e.ok === false, g = bad ? "crashed" : Object.hasOwn(FS_GLYPH, e.kind) ? FS_GLYPH[e.kind] : "done";
   const when = num(e.ts) ? ago(Math.max(0, Date.now() / 1000 - num(e.ts)) / 3600) : "";
-  const p = e.prob != null && isFinite(Number(e.prob)) ? Math.round(Math.min(1, Math.max(0, Number(e.prob))) * 100) : null;
+  const p = fsSure(e);
   const meta = [e.agent ? (Object.hasOwn(HARNESS, e.agent) ? HARNESS[e.agent] : String(e.agent)) : null, e.model ? modelLabel(e.model) : null,
     e.effort ? String(e.effort) : null, p != null ? `${p}% sure` : null, e.step ? STEP_NAMES[e.step] || STEP_GOALS[e.step] || String(e.step) : null].filter(Boolean);
   const d = e.secs != null && isFinite(Number(e.secs)) ? dur(e.secs) : "";
@@ -4230,9 +4249,7 @@ function fsNow(p){  // what it's on: your answer on its way, its agent's questio
   if (p.asked) return short(p.why, 200);
   if (fsChecking(p)) return "Checking conflicts";
   const e = newest(arr(p.activity))[0];
-  const move = e?.kind === "stage" && FS_ST.exec(String(e.summary || ""));
-  if (move) return move[1] && move[1] !== move[4] ? `${fsStepName(move[1])} → ${fsStepName(move[4])}` : fsStepName(move[4]);
-  return short(e ? e.summary || e.kind : sayOf(p), 200);
+  return e ? fsSay(e) : short(sayOf(p), 200);
 }
 function fsGo(p, primary){  // a Full send row that needs you always reads Answer and opens its question over the view, Jump inside it; one that doesn't
   // reads Jump (issue 421): down to its session in the Basement (toBasement: attach, continue, or a shell in its worktree)
@@ -4402,7 +4419,7 @@ function fsSpans(acts, now){  // acts oldest first → stage spans (owner change
   const prior = first && FS_ST.exec(first.summary);
   if (prior?.[1] && num(first.secs) > 0) {
     const t0 = num(first.ts) - num(first.secs);
-    stages.push(st = {step: prior[1], at: "", t0, t1: now, open: true, own: prior[2], ot: t0, idle: 0});
+    stages.push(st = {step: prior[1], at: "", t0, t1: now, open: true, own: prior[2], owners: [prior[2]], ot: t0, agentAt: prior[2] === "agent" ? [t0] : [], idle: 0});
   }
   acts.forEach((e, i) => {
     const t = num(e.ts), m = e.kind === "stage" && FS_ST.exec(String(e.summary || ""));
@@ -4414,27 +4431,29 @@ function fsSpans(acts, now){  // acts oldest first → stage spans (owner change
       if (same && !checkBoundary) {
         if (!st.sha) { st.sha = e.sha; st.target = e.target }
         if (e.sha) st.latest = e;  // preserve the entry revision for checks immediately before this span
-        if (st.own !== m[5]) { st.own = m[5]; st.ot = t }
+        if (st.own !== m[5]) { st.own = m[5]; st.ot = t; st.owners.push(m[5]); if (m[5] === "agent") st.agentAt.push(t) }
         return;
       }
       const from = same ? st.from : st?.step || m[1] || "";
+      const was = st;
       if (st) st.t1 = t;
-      stages.push(st = {step: m[4], from, sha: e.sha, target: e.target, at: m[3] || "", t0: t, t1: now, open: true, own: m[5], ot: t, idle: 0});
+      stages.push(st = {step: m[4], from, sha: e.sha, target: e.target, at: m[3] || "", t0: t, t1: now, open: true, own: m[5], owners: [m[5]], ot: t, agentAt: m[5] === "agent" ? [t] : [], idle: 0});
+      if (was) was.next = st;
       stages.forEach(s => { if (s !== st) s.open = false });
       return;
     }
     const later = acts.slice(i + 1);
     if (fsStart(e)) {  // to its agent_done; else (no finish logged) to the next run or the step it worked on ending
       const end = later.find(x => x.kind === "agent_done" || fsStart(x) || e.step && x.kind === "stage" && (y => y && y[4] !== e.step)(FS_ST.exec(String(x.summary || ""))));
-      runs.push({e, t0: t, t1: end ? num(end.ts) : now, done: end?.kind === "agent_done"});
+      runs.push({e, end, t0: t, t1: end ? num(end.ts) : now, done: end?.kind === "agent_done"});
     } else if (e.kind === "full_send" && fsRep(e)) {  // "Waiting on sibling · …": held until Chief's next move
       const end = later.find(x => x.kind !== "verify" && !fsRevisionOnly(x)), t1 = end ? num(end.ts) : now;
-      holds.push({e, t0: t, t1});
+      holds.push({e, end, t0: t, t1});
       if (["approval", "audit", "sibling", "human", "publish"].includes(e.state) ||
           ["Waiting on sibling", "Decision required", "CI outage"].includes(fsRep(e))) heldUntil = t1;
     } else if (e.kind === "verify" && fsRep(e)) {
       const end = later.find(x => !fsRevisionOnly(x)), t1 = Math.min(end ? num(end.ts) : now, t + 600);
-      waits.push({e, t0: t, t1});
+      waits.push({e, end, t0: t, t1});
       // Use the same bounded queue interval shown on the lane, excluding time already held by Chief.
       if (fsRep(e) === "Waiting for test Mac") heldUntil = Math.max(heldUntil, t1);
     }
@@ -4470,8 +4489,9 @@ function fsUsual(all, now){  // step → its median time across every workspace 
     return [k, (v[(v.length - 1) >> 1] + v[v.length >> 1]) / 2];
   }));
 }
+function fsBefore(a, b, steps){ const o = steps.includes(a) && steps.includes(b) ? steps : FS_CANON; return o.includes(a) && o.includes(b) && o.indexOf(a) < o.indexOf(b) }  // step a comes before b in this lifecycle
 function fsOff(acts, sp, usual, steps = [], done = false){  // what's off, worst first: [{rank, lane, at, title, ev, act, es}]. Pure, so tests can replay a log. steps: its lifecycle, in order
-  const out = [], name = fsStepName, before = (a, b) => (o => o.includes(a) && o.includes(b) && o.indexOf(a) < o.indexOf(b))(steps.includes(a) && steps.includes(b) ? steps : FS_CANON);
+  const out = [], name = fsStepName;
   for (const r of sp.runs) {  // 1. sent a different agent than the out-of-tokens handoff routed
     const m = FS_OOT.exec(String(r.e.detail || ""));
     const from = r.e.handoff_from || m?.[1], to = r.e.routed || m?.[2];
@@ -4481,7 +4501,7 @@ function fsOff(acts, sp, usual, steps = [], done = false){  // what's off, worst
   }
   const backs = [], back = {};  // 2. back to an earlier step (every push re-enters CI: not that)
   for (const s of sp.stages) {
-    if (!s.from || s.step === "ci_green" || !before(s.step, s.from)) continue;
+    if (!s.from || s.step === "ci_green" || !fsBefore(s.step, s.from, steps)) continue;
     const recent = backs.filter(x => x.step === s.step && s.t0 - x.t0 < 21600);
     // A base update can make GitHub recheck the same conflicting head. Older logs have no SHA.
     if (s.step === "no_conflicts" && (s.own === "ci" || s.sha && recent.some(x => x.sha === s.sha && x.target === s.target))) continue;
@@ -4553,7 +4573,7 @@ function fsObserved(p, now){
   const skew = hostSkewMs(p) / 1000, t = now - skew, active = f.state === "working";
   const live = f.state === "done" || active && p.agent?.state !== "working" ? 0 : Math.max(0, t - num(f.at));
   const windows = arr(f.windows).filter(Array.isArray);
-  const spans = windows.map(([t0, state], i) => ({t0: num(t0) + skew, state, t1: num(windows[i + 1]?.[0] ?? num(f.at) + live) + skew}));
+  const spans = windows.map(([t0, state], i) => ({at: num(t0), t0: num(t0) + skew, state, from: windows[i - 1]?.[1], to: windows[i + 1]?.[1], t1: num(windows[i + 1]?.[0] ?? num(f.at) + live) + skew}));  // at: the host's own time, the same in every frame
   return {f, t, live, spans};
 }
 function fsTiming(p, now){
@@ -4597,53 +4617,301 @@ function fsRangeBounds(p, acts, now){
   const win = FS_WIN.find(w => w[0] === pick) || FS_WIN[1], w0 = win[1] ? r1 - win[1] : r0, w1 = r1;
   return {r0, r1, full, since, w0, w1, effW0: Math.max(r0, Math.min(w0, r1)), win, custom: false, atNow: true};
 }
+/* ---------- timeline tips (issue 767): what a bar or mark in the swimlanes stands for, on hover and on keyboard focus ----------
+   Each fsTip* below is pure and runs only when its tip opens: {title, status: [icon, tone, word], when, took, text, rows: [[label, value]], events, offs}. */
+const fsStamp = (t, now) => {  // to the second, with the day when it isn't today
+  const d = new Date(t * 1000), clock = {hour: "numeric", minute: "2-digit", second: "2-digit"};
+  return d.toDateString() === new Date(now * 1000).toDateString() ? d.toLocaleTimeString([], clock) : d.toLocaleString([], {month: "short", day: "numeric", ...clock});
+};
+const fsLive = (s, now) => !s.end && !s.next && !s.to && s.t1 >= now - 1;  // nothing has ended it yet
+const fsHost = s => s.state ? [s.at, s.at + s.t1 - s.t0] : [s.t0, s.t1];  // an observed span on the host's clock, the log's own: its t0 is on this Mac's
+const fsWhen = (s, now) => ({when: `${fsStamp(s.t0, now)} to ${fsLive(s, now) ? "now" : fsStamp(s.t1, now)}`, took: dur(s.t1 - s.t0)});
+const fsCommit = (sha, target, latest) => !sha ? "" : sha.slice(0, 8) + (latest && latest !== sha ? ` → ${latest.slice(0, 8)}` : "") + (target ? ` into ${target}` : "");
+const fsRest = e => { const s = String(e.summary || ""), k = fsRep(e); return [k ? s.slice(k.length + 3) : "", e.detail].filter(Boolean).join(". ") };  // after "Waiting for test Mac · "
+const fsModel = e => [e.model && modelLabel(e.model), e.effort].filter(Boolean).join(" · ");
+const fsTipStep = k => k === "ci_green" ? "CI" : fsStepName(k);  // "CI pending" is where a workspace is now; a tip also tells of a step that passed
+const fsRunAgent = e => e.agent || /\((\S+) via \S+\)/.exec(String(e.summary || ""))?.[1] || "";  // older launches name it only in their words
+const fsPhaseSay = k => k === "done" ? "Done" : FS_PHASE[k] || "";
+function fsSay(e){  // a move in words: a stage move by its steps' names, anything else by its summary
+  const m = e.kind === "stage" && FS_ST.exec(String(e.summary || ""));
+  return m ? m[1] && m[1] !== m[4] ? `${fsStepName(m[1])} → ${fsStepName(m[4])}` : fsStepName(m[4]) : short(e.summary || e.kind, 200);
+}
+function fsBy(e, p){  // who set it off: you, or Greenlight by itself
+  const s = String(e.summary || ""), via = /\(\S+ via (\S+?)\)/.exec(s)?.[1];
+  if (via) return {autorun: "Auto-run, automatically", ask: "An answered question", notes: "You, from Diff notes"}[via] || "You, by hand";
+  if (/^You chose/.test(s)) return "You";
+  if (/^Deadline default/.test(s)) return "The deadline, automatically";
+  if (e.kind === "decided") return "Chief, automatically";
+  return num(p.full_send_since) && num(e.ts) >= num(p.full_send_since) ? "Full send, automatically" : "Greenlight, automatically";
+}
+const FS_VERDICT = {pass: ["done", "done", "Passed"], fail: ["crashed", "crashed", "Failed"], uncertain: ["question", "needs", "Uncertain"]};
+const fsUnlogged = c => { const v = c.p.mr?.verify; return v && !c.acts.some(x => x.kind === "verify" && x.verdict === (v.accepted?.was || v.verdict) && num(x.ts) === Math.floor(num(v.ts)) && String(v.sha || "").startsWith(x.sha)) ? v : null };  // the MR's own verdict, when its log line was never written
+function fsVerdict(acts, v, t0, t1, sha = "", end = t1){  // the latest verdict in this time (after `end`, only on this commit): the log's, or v, the MR's own, when that's newer
+  const same = x => Boolean(x && sha) && (x.startsWith(sha) || sha.startsWith(x)), at = x => Math.floor(num(x.ts));
+  const fits = x => Object.hasOwn(FS_VERDICT, x.verdict) && at(x) >= t0 && at(x) <= t1 && (at(x) <= end || same(x.sha));
+  const e = acts.filter(x => x.kind === "verify" && fits(x)).pop(), own = v && fits(v) && !(e && at(e) >= at(v));
+  if (!e && !own) return null;
+  const [k, score, why] = own ? [v.accepted?.was || v.verdict, v.grade?.average, v.summary] : [e.verdict, e.score, e.detail];  // accepted: you overruled it later
+  return {e: own ? null : e, why, status: FS_VERDICT[k] || FS_VERDICT[v.verdict], say: (FS_VERDICT[k] || FS_VERDICT[v.verdict])[2] + (num(score) ? `, ${num(score).toFixed(1)} of 5` : "")};
+}
+const FS_TIP_SKIP = new Set(["stage", "dispatch", "attempt", "agent_done", "steward", "confirm"]);  // said by the tip's own rows, or no news
+function fsTipEvents(c, t0, t1, but){  // the moves inside a span, failures kept first when there are too many: [shown oldest first, how many more]
+  const all = fsFoldList(newest(c.acts.filter(e => e !== but && num(e.ts) >= t0 && num(e.ts) < t1 && !FS_TIP_SKIP.has(e.kind))));
+  const keep = new Set(all.slice().sort((a, b) => (a.ok === false ? 0 : 1) - (b.ok === false ? 0 : 1)).slice(0, 4));
+  return [all.filter(e => keep.has(e)).reverse(), all.length - keep.size];
+}
+function fsStageEnd(s, c, verdict){  // how a step ended: [icon, tone, word]
+  if (s.open) return fsGlyph(c.p);
+  const next = s.next?.step, steps = arr(c.p.steps), own = s.owners.filter(o => o !== "working").pop();
+  if (next === "done" && c.p.mr?.state === "closed") return ["stop", "", "MR closed"];
+  if (next === "done" && !(s.step === "ci_green" && own === "agent") || next && fsBefore(s.step, next, steps)) return ["done", "done", "Passed"];
+  if (s.step === "ci_green" && own === "agent") return ["crashed", "crashed", "CI failed"];  // the lifecycle's rule: CI's while it runs, an agent's once it fails
+  if (verdict) return verdict.status;
+  if (next === s.step) return s.next.sha !== (s.latest || s).sha ? ["refresh", "", "New commit"] : ["done", "", "Checked"];
+  return next && fsBefore(next, s.step, steps) ? ["undo", "", "Went back"] : ["done", "", "Ended"];
+}
+const fsNote = e => String(e?.detail || "").replace(FS_OOT, "").trim();  // the handoff has its own row
+function fsHandoff(e){  // "Codex ran out of tokens, routed to Antigravity"
+  const m = FS_OOT.exec(e.detail || ""), from = e.handoff_from || m?.[1], to = e.routed || m?.[2];
+  return from ? `${fsWho(from)} ran out of tokens${to ? `, routed to ${fsWho(to)}` : ""}` : "";
+}
+function fsStageWhy(s, sp, acts){  // a stage move says no why of its own: its last failure, else what the next step's first agent was sent to do
+  const bad = acts.filter(e => e.ok === false && e.kind !== "decided" && num(e.ts) >= s.t0 && num(e.ts) <= s.t1).pop();
+  const run = s.next && sp.runs.find(r => r.t0 >= s.next.t0 && r.t0 < s.next.t1);
+  return bad ? [[bad.summary, bad.detail].filter(Boolean).join(": "), bad] : [fsNote(run?.e)];
+}
+function fsTipStage(bar, c){
+  const s = bar.whole || bar, {p, sp, now} = c, took = s.t1 - s.t0, end = s.open ? now + 1 : s.t1;
+  const runs = sp.runs.filter(r => r.t0 >= s.t0 && r.t0 < end), verdict = s.step === "verified" ? fsVerdict(c.acts, fsUnlogged(c), s.t0, end) : null;
+  const owners = [...new Set(s.owners.map(o => o === "working" ? "agent" : o))].map(o => OWNER_SAY[o]).filter(Boolean);
+  const status = fsStageEnd(s, c, verdict), [why, whyE] = !s.open && !verdict && ["Went back", "CI failed"].includes(status[2]) ? fsStageWhy(s, sp, c.acts) : [];
+  const by = [...new Set(runs.map(r => fsBy(r.e, p)))], usual = c.usual[s.step] ? dur(c.usual[s.step]) : "";
+  const ci = s.step === "ci_green" ? ["ci_queued", "ci_running"].map(k => c.spans.filter(x => x.state === k).map(fsHost).reduce((n, [a, b]) => n + Math.max(0, Math.min(b, s.t1) - Math.max(a, s.t0)), 0)) : [0, 0];
+  return {title: fsTipStep(s.step), status, ...fsWhen(s, now), text: verdict?.why || why || (!s.open ? "" : asking(p) ? agentAsk(p) || p.why : p.full_send_status || (p.asked ? p.why : "")), rows: [
+    ["From", s.from && s.from !== s.step ? fsTipStep(s.from) : ""],
+    ["To", s.next ? fsTipStep(s.next.step) + (s.next.own !== "ci" && OWNER_SAY[s.next.own] ? `, with ${OWNER_SAY[s.next.own]}` : "") : ""],
+    ["With", owners.length && !runs.length && !(s.step === "ci_green" && owners.length === 1 && s.owners[0] === "ci") ? cap(andJoin(owners)) : ""],  // "CI with CI" says nothing
+    ["Verdict", verdict?.say],
+    ["CI", [ci[0] && `${dur(ci[0])} queued`, ci[1] && `${dur(ci[1])} running`].filter(Boolean).join(", ")],
+    ["Agents", runs.slice(-3).map(r => `${fsWho(fsRunAgent(r.e) || "Agent")} ${dur(r.t1 - r.t0)}`).join(", ") + (runs.length > 3 ? `, ${runs.length} runs in all` : "")],
+    ["Driven by", by.length ? by.join("; ") : num(p.full_send_since) && s.t0 >= num(p.full_send_since) - 1 ? "Full send, automatically" : ""],
+    ["Tries", s.open && num(p.attempts?.count) > 1 ? p.attempts.count + (p.attempts.reason ? `, ${p.attempts.reason}` : "") : ""],
+    ["Waited", s.idle >= 1 ? `${dur(s.idle)} of ${dur(took)}` : ""],
+    ["Usually", usual !== dur(took) ? usual : ""],
+    ["Commit", fsCommit(s.sha, s.target, s.latest?.sha)]], events: fsTipEvents(c, s.t0, end, verdict?.e || whyE)};
+}
+function fsRunEnd(s, run, c, verdict){  // how an agent's run, or one working spell of it, ended
+  const live = fsLive(s, c.now), needs = fsGlyph(c.p);
+  if (s.state && !live && run.t1 > fsHost(s)[1] + 60) return ["pause", "", "Paused"];
+  if (run.done) return run.end.ok === false ? ["crashed", "crashed", "Failed"] : verdict?.status || ["done", "done", "Finished"];
+  if (run.e.ok === false) return ["needs-fill", "needs", "Held at start"];
+  if (live) return c.p.agent?.state === "working" || needs[1] === "needs" || needs[1] === "crashed" ? needs : ["question", "", "No finish logged"];
+  return run.end && fsStart(run.end) ? ["refresh", "", "Replaced"] : ["stop", "", "Step moved on"];
+}
+function fsTipRun(s, c){  // an agent's launch, or one working spell of it (s.run)
+  const run = s.state ? s.run : s.whole || s, {p, sp, now} = c;
+  if (!run) return {title: "Agent working", status: fsLive(s, now) ? fsGlyph(p) : ["done", "", "Ended"], ...fsWhen(s, now), rows: [["From", fsPhaseSay(s.from)], ["To", fsPhaseSay(s.to)]], events: fsTipEvents(c, ...fsHost(s))};
+  const e = run.e, then = sp.runs[sp.runs.indexOf(run) + 1], span = s.state ? s : run, wall = run.t1 - run.t0, worked = num(run.end?.secs);
+  const verdict = e.role === "verify" || !e.role && e.step === "verified" ? fsVerdict(c.acts.slice(c.acts.indexOf(e), then ? c.acts.indexOf(then.e) : undefined), fsUnlogged(c), run.t0, Math.min(run.t1 + 60, then?.t0 ?? Infinity), e.sha, run.t1) : null;
+  const stage = sp.stages.find(x => x.step === e.step && x.t0 <= run.t0 && x.t1 > run.t0), due = stage?.agentAt?.findLast(t => t <= run.t0), first = due && !sp.runs.some(r => r.t0 >= due && r.t0 < run.t0);
+  const tries = e.sha ? sp.runs.filter(r => r.e.step === e.step && r.e.sha === e.sha && r.t0 <= run.t0).length : 0, late = first ? run.t0 - due : 0;
+  return {title: fsWho(fsRunAgent(e) || "Agent") + (e.step ? ` on ${fsTipStep(e.step)}` : ""), status: fsRunEnd(s, run, c, verdict), ...fsWhen(span, now),
+    text: run.done && run.end.ok === false && run.end.detail || verdict?.why || fsNote(e), rows: [
+      ["Started by", fsBy(e, p)],
+      ["Model", fsModel(e)],
+      ["Login", e.subscription && e.subscription !== "default" ? e.subscription : ""],
+      ["Handoff", fsHandoff(e)],
+      ["Verdict", verdict?.say],
+      ["Try", tries > 1 ? `${tries} on this commit` : ""],
+      ["Waited", late >= 60 ? `${dur(late)} for an agent` : ""],
+      ["Worked", run.done && worked && wall - worked >= 60 ? `${dur(worked)} of ${dur(wall)}` : ""],
+      ["Whole run", s.state && Math.abs(wall - (s.t1 - s.t0)) >= 60 ? (w => `${w.when}, ${w.took}`)(fsWhen(run, now)) : ""],
+      ["Then", s.state ? fsPhaseSay(s.to) : run.end && !run.done ? fsSay(run.end) : ""],
+      ["Commit", fsCommit(e.sha, e.target)]]};
+}
+function fsTipHold(bar, c){  // Chief's hold, or a wait for the test Mac
+  const s = bar.whole || bar, e = s.e, live = !s.end && fsLive(s, c.now), at = c.sp.stages.filter(x => x.t0 <= s.t0).pop();
+  return {title: fsRep(e), status: live ? ["waiting", "", "Waiting"] : ["done", "", "Ended"], ...fsWhen(s, c.now), text: fsRest(e), rows: [
+    ["During", at ? fsTipStep(at.step) : ""], ["Then", s.end ? fsSay(s.end) : ""], ["Set by", fsBy(e, c.p)], ["Commit", fsCommit(e.sha, e.target)]]};
+}
+function fsTipFlow(s, c){  // one state of the observed clock: a hold, a CI run, a decision of yours
+  const {p, now, spans, sp} = c, live = fsLive(s, now), [t0, t1] = fsHost(s), prev = spans[spans.indexOf(s) - 1];
+  const e = c.acts.filter(x => x.kind === "full_send" && x.state === s.state && num(x.ts) >= t0 - 5 && num(x.ts) <= t1).pop();
+  const ran = s.state.startsWith("ci") && s.state !== "ci_queued" && sp.stages.find(x => x.step === "ci_green" && !x.open && x.t0 < t1 && Math.abs(x.t1 - t1) <= 120);  // the run this CI step ended on
+  return {title: FS_PHASE[s.state], status: live ? fsGlyph(p) : ran ? fsStageEnd(ran, c) : ["done", "", "Ended"], ...fsWhen(s, now),
+    text: e ? fsRest(e) || e.summary : live ? p.full_send_status : "", rows: [
+      ["From", fsPhaseSay(s.from)], ["To", fsPhaseSay(s.to)],
+      ["Queued", s.state === "ci_running" && prev?.state === "ci_queued" ? `${dur(prev.t1 - prev.t0)} first` : ""],
+      ["Commit", e ? fsCommit(e.sha, e.target) : ""]], events: fsTipEvents(c, t0, live ? now + 1 : t1, e)};
+}
+function fsTipMark(e, c){  // one moment: a decision, or Chief taking or giving back a workspace
+  const s = String(e.summary || e.kind), t = num(e.ts), then = c.acts[c.acts.indexOf(e) + 1], undo = /^undo: (.+)/.exec(e.detail || "")?.[1];
+  const status = e.kind !== "decided" ? e.ok === false ? ["needs-fill", "needs", "Left for you"] : ["bolt", "", "Full send"]
+    : /ask the user/i.test(s) ? ["needs-fill", "needs", "Asked you"] : ["spark", "", /^You chose/.test(s) ? "Your call" : /^Deadline/.test(s) ? "Default taken" : "Chief's call"];
+  const sure = fsSure(e);
+  return {title: short(s, 200), status, when: fsStamp(t, c.now), took: `${dur(c.now - t)} ago`, text: undo ? "" : e.detail, rows: [
+    ["Step", e.step ? fsTipStep(e.step) : ""], ["Decided by", e.kind === "decided" ? fsBy(e, c.p) : ""], ["Confidence", sure == null ? "" : `${sure}%`], ["Model", fsModel(e)],
+    ["Then", then ? fsSay(then) : ""], ["Undo", undo], ["Commit", fsCommit(e.sha, e.target)]]};
+}
+function fsTipAsk(c){  // your turn, now
+  const {p, acts, sp, now} = c, wait = fsAskSecs(p, sp, acts, now);
+  return {title: "Waiting on you", status: fsGlyph(p), when: wait != null ? `Since ${fsStamp(now - wait, now)}` : "Now", took: wait != null ? dur(wait) : "", text: asking(p) ? agentAsk(p) || p.why : p.why, rows: [
+    ["Asked by", asking(p) ? fsWho(p.agent.asking?.agent || p.agent.type || "agent") : "Chief"], ["Step", p.step ? fsTipStep(p.step) : ""]]};
+}
+const fsTipOff = (o, c) => ({title: o.title, status: ["alert", "needs", "Looks off"], ...(o.span ? fsWhen(o.span, c.now) : {when: fsStamp(o.at, c.now)}), text: o.ev});
+function fsTipEl(d){
+  const [ic, tone, word] = d.status || [], [events, more] = d.events || [[], 0], rows = arr(d.rows).filter(([, v]) => v);
+  return h("div", {id: "fstip", role: "tooltip"},
+    h("div", {class: "fsth"}, h("b", {}, d.title), word ? h("span", {class: "fstst" + (tone ? " s-" + tone : "")}, icon(ic, 14), word) : null),
+    h("p", {class: "fstwh"}, h("span", {}, d.when), d.took ? h("b", {}, d.took) : null),
+    d.text ? h("p", {class: "fstx"}, short(d.text, 300)) : null,
+    rows.length ? h("dl", {class: "fstd"}, rows.flatMap(([k, v]) => [h("dt", {}, k), h("dd", {}, String(v))])) : null,
+    events.length ? h("ul", {class: "fstev"}, events.map(e => h("li", {class: e.ok === false ? "bad" : null}, h("time", {}, fsClock(num(e.ts))), h("span", {}, short(e.summary || e.kind, 120)), e.detail ? h("small", {}, short(e.detail, 140)) : null)),
+      more ? h("li", {}, h("time", {}, ""), h("small", {}, `${more} more in the log`)) : null) : null,
+    ...arr(d.offs).map(([n, o]) => h("div", {class: "fsto"}, h("span", {class: "fspin", "aria-hidden": "true"}, String(n)), h("div", {}, h("b", {}, o.title), h("span", {}, o.ev)))));
+}
+function fsTipper(prefix, role = "group"){  // marks an element as a tip's trigger. key: the same in every frame, so a refresh finds it again
+  const seen = new Map();
+  return (el, key, say, make) => {
+    const n = seen.get(key) || 0; seen.set(key, n + 1);
+    el.id = `${prefix}-${key}${n ? "-" + n : ""}`; el.dataset.tip = ""; el.setAttribute("aria-label", say); el._tip = make;
+    el.tabIndex = -1; if (el.tagName !== "BUTTON") el.setAttribute("role", role);
+    return el;
+  };
+}
+function fsTrack(label, kids){  // a lane: one Tab stop, then ← → along it and ↑ ↓ to the next lane
+  const el = h("div", {class: "fslt", role: "group", "aria-label": label, onkeydown: fsTrackKey}, kids);
+  const tips = [...el.children].filter(x => x._tip), last = tips.filter(x => x.tagName !== "BUTTON").pop() || tips.pop();
+  if (last) last.tabIndex = 0;
+  return el;
+}
+const fsTrackTips = t => [...t.querySelectorAll("[data-tip]")].map(el => [el, el.getBoundingClientRect().left]).sort((a, b) => a[1] - b[1]);
+function fsTrackKey(e){
+  const el = e.target.closest("[data-tip]");
+  if (!el || e.metaKey || e.ctrlKey || e.altKey) return;
+  if ((e.key === "Enter" || e.key === " ") && el.getAttribute("role") === "button") { e.preventDefault(); e.stopPropagation(); el.click(); return }
+  const along = {ArrowLeft: -1, ArrowRight: 1}[e.key], across = {ArrowUp: -1, ArrowDown: 1}[e.key];
+  if (!along && !across) return;
+  e.preventDefault(); e.stopPropagation();
+  if (along) { const xs = fsTrackTips(e.currentTarget); return xs[xs.findIndex(x => x[0] === el) + along]?.[0].focus() }
+  const tracks = [...document.querySelectorAll(".fslanes .fslt")].filter(t => t === e.currentTarget || t.querySelector("[data-tip]")), t = tracks[tracks.indexOf(e.currentTarget) + across];
+  if (!t) return;
+  const x = el.getBoundingClientRect().left;
+  fsTrackTips(t).reduce((a, b) => Math.abs(b[1] - x) < Math.abs(a[1] - x) ? b : a)[0].focus();
+}
+// §10.13's timing: 350ms for the pointer to settle, then its neighbours at once; 250ms to reach the tip itself. Escape or a press puts it away until the pointer leaves
+const FST = {open: 350, warm: 40, warmFor: 300, leave: 250};
+let fstT = 0, fstOn = null, fstHush = null, fstGone = -1e9;  // fstOn: {id, x}, x the pointer's when it opened, null on focus; fstHush: the trigger put away
+const fsTipBox = () => document.getElementById("fstip");
+function fsTipHide(hush){ clearTimeout(fstT); fsTipDrop(hush) }
+function fsTipDrop(hush){
+  if (!fstOn) return;
+  if (hush) fstHush = fstOn.id;
+  document.getElementById(fstOn.id)?.removeAttribute("aria-describedby");
+  fsTipBox()?.remove(); fstOn = null; fstGone = performance.now();
+}
+function fsTipLeave(){ clearTimeout(fstT); fstT = setTimeout(fsTipDrop, FST.leave) }
+function fsTipPlace(box, el){  // under its bar and beside the pointer, so moving on to the next lane never runs into it; over the bar when there's no room
+  const r = el.getBoundingClientRect(), clip = el.closest(".fslsc").getBoundingClientRect(), w = box.offsetWidth, ht = box.offsetHeight, foot = document.getElementById("foot")?.offsetHeight || 0;
+  const at = fstOn.x ?? Math.max(r.left, clip.left), left = fstOn.x == null ? at : at + 12 + w <= innerWidth - 8 ? at + 12 : at - 12 - w, x = Math.max(8, Math.min(left, innerWidth - w - 8));
+  const floor = innerHeight - foot - 8, under = r.bottom + 8 + ht <= floor, over = r.top - 8 - ht >= 8, y = under ? r.bottom + 8 : over ? r.top - 8 - ht : Math.max(8, floor - ht);
+  box.style.left = `${x}px`; box.style.top = `${y}px`; box.style.transformOrigin = `${at - x}px ${under ? 0 : ht}px`;
+}
+function fsTipShow(el, x){
+  if (!el?._tip || !el.isConnected || ui.fsDrag) return;
+  const old = fsTipBox(), box = fsTipEl(el._tip());
+  if (fstOn && fstOn.id !== el.id) document.getElementById(fstOn.id)?.removeAttribute("aria-describedby");
+  fstOn = {id: el.id, x};
+  if (!old) document.body.append(box);
+  else if (old.textContent !== box.textContent) { box.style.animation = "none"; old.replaceWith(box) }  // a swap is one tip changing
+  el.setAttribute("aria-describedby", "fstip");
+  fsTipPlace(fsTipBox(), el);
+}
+function fsTipSync(){  // after a redraw: the same bar's new element, with its new facts; gone when the bar is. A timer already running (to close, or on to the next bar) keeps running
+  if (!fstOn) return;
+  const el = document.getElementById(fstOn.id);
+  if (el?._tip) fsTipShow(el, fstOn.x); else fsTipDrop();
+}
+document.addEventListener("mouseover", e => {
+  if (e.target.closest("#fstip")) return clearTimeout(fstT);
+  const el = e.target.closest("[data-tip]");
+  if (!el) { fstHush = null; if (fstOn?.x != null) fsTipLeave(); else if (!fstOn) clearTimeout(fstT); return }
+  if (el.id === fstHush) return;
+  fstHush = null; clearTimeout(fstT);
+  if (el.id === fstOn?.id) return;
+  const id = el.id;  // by id: a refresh in the wait replaces the element
+  fstT = setTimeout(() => fsTipShow(document.getElementById(id), hcPt[0]), fstOn || performance.now() - fstGone < FST.warmFor ? FST.warm : FST.open);
+});
+document.documentElement.addEventListener("mouseleave", () => { fstHush = null; if (fstOn?.x != null) fsTipLeave(); else if (!fstOn) clearTimeout(fstT) });
+document.addEventListener("focusin", e => {
+  const el = e.target.closest?.("[data-tip]");
+  if (!el || el !== e.target) return;
+  for (const x of el.closest(".fslt").querySelectorAll('[data-tip][tabindex="0"]')) x.tabIndex = -1;
+  el.tabIndex = 0;
+  if (el.matches(":focus-visible") && el.id !== fstHush && el.id !== fstOn?.id) { clearTimeout(fstT); fsTipShow(el, null) }
+});
+document.addEventListener("focusout", e => {  // a refresh gives the keys straight back to the same bar: look once it has
+  if (e.target.closest?.("[data-tip]")) setTimeout(() => { if (fstOn && fstOn.x == null && document.activeElement?.id !== fstOn.id) fsTipHide(); if (document.activeElement?.id !== fstHush) fstHush = null }, 0);
+});
+addEventListener("wheel", e => { if (!e.target.closest?.("#fstip")) fsTipHide() }, {passive: true});
+document.addEventListener("pointerdown", e => {
+  if (e.target.closest("#fstip")) return;
+  const el = e.target.closest("[data-tip]");
+  fsTipHide(); if (el) fstHush = el.id;
+}, true);
+const fsRunAt = (sp, s) => sp.runs.find(r => r.t0 <= s.at + 1 && r.t1 > s.at);  // the launch a working spell belongs to
 function fsSwimData(p, acts, all){
   const b = fsRangeBounds(p, acts, Date.now() / 1000), now = b.r1;
-  const sp = fsSpans(acts, now), offs = fsOff(acts, sp, fsUsual(all, now), arr(p.steps), p.state === "done" || fsAsks(p));
+  const sp = fsSpans(acts, now), usual = fsUsual(all, now), offs = fsOff(acts, sp, usual, arr(p.steps), p.state === "done" || fsAsks(p));
   // Keep older bars before observation began. Inside it a pause for input splits an agent's run into working spells.
   const timing = fsTiming(p, now), spans = timing?.spans || [], first = spans[0]?.t0 ?? Infinity;
-  const earlier = bars => bars.filter(s => s.t0 < first).map(s => s.t1 > first ? {...s, t1: first} : s);
+  const earlier = bars => bars.filter(s => s.t0 < first).map(s => s.t1 > first ? {...s, t1: first, whole: s} : s);
   const work = earlier(sp.runs).concat(spans.filter(s => s.state === "working" && s.t1 > s.t0).map(s => {
-    const run = sp.runs.find(r => r.t0 <= s.t0 + 1 && r.t1 > s.t0);
-    return {...s, done: s.t1 < now - 1, e: run?.e.agent ? run.e : {summary: "Working"}};
+    const run = fsRunAt(sp, s);
+    return {...s, run, done: s.t1 < now - 1, e: run?.e.agent ? run.e : {summary: "Working"}};
   }));
-  return {b, now, sp, offs, timing, spans, earlier, work};
+  return {b, now, sp, usual, offs, timing, spans, earlier, work};
 }
 function fsSwimBody(p, acts, data){
-  const {b, now, sp, offs, spans, earlier, work} = data;
+  const {b, now, sp, usual, offs, spans, earlier, work} = data;
   const {w0, w1, win, custom, atNow} = b;
   const inWin = offs.filter(o => o.at >= w0 && (atNow ? true : o.at <= w1)), pin = new Map(inWin.map((o, i) => [o, i + 1]));
   const box = (t0, t1, a = w0, e = w1) => fsBox(t0, t1, a, e);
   const seen = (s, a = w0) => s.t1 >= a && s.t0 <= w1;
   const goPin = n => { const c = document.getElementById("fsoff-" + n); if (c) { c.scrollIntoView({block: "nearest"}); c.focus({preventScroll: true}) } };
-  const pinEl = (o, cls) => h("button", {type: "button", class: "fspin" + (cls || ""), style: cls ? null : fsPinAt(fsPos(o.at, w0, w1)), "aria-label": `Off ${pin.get(o)}: ${o.title}`, title: o.title, onclick: () => goPin(pin.get(o))}, String(pin.get(o)));
+  const c = {p, acts, sp, usual, now, spans}, tipOn = fsTipper("fst");
+  const pinEl = (o, cls) => tipOn(h("button", {type: "button", class: "fspin" + (cls || ""), style: cls ? null : fsPinAt(fsPos(o.at, w0, w1)), onclick: () => goPin(pin.get(o))}, String(pin.get(o))),
+    `off-${o.rank}-${o.lane}-${Math.round(o.at)}`, `Off ${pin.get(o)}: ${o.title}`, () => (barTip.get(o) || (() => fsTipOff(o, c)))());
+  const barTip = new Map();  // what's off → its bar's tip: on a short bar the pin is most of what there is to point at
   const barred = new Set(), offOf = s => inWin.find(o => o.span === s || o.es.includes(s.e));
-  const bar = (s, label, cls, tip) => { const o = offOf(s), pinned = o && label && fsPos(s.t1, w0, w1) - fsPos(s.t0, w0, w1) >= 10 && !barred.has(o) && barred.add(o);  // a thin bar clips its pin, so put it beside
-    return h("span", {class: "fsbar" + (cls ? " " + cls : "") + (o ? " off" : ""), style: box(s.t0, s.t1), title: tip || label}, pinned ? pinEl(o, " in") : null, h("span", {class: "fsname"}, label)) };
-  const mark = (e, g, cls) => h("span", {class: "fsmk" + (cls ? " " + cls : ""), style: `left:${fsPos(num(e.ts), w0, w1)}%`, title: `${fsClock(num(e.ts))} · ${short(e.summary || e.kind, 200)}`}, icon(g, 16, ""));
-  const tip = (e, t0, t1, more) => [short(e.summary || e.kind, 200), e.detail ? short(e.detail, 200) : "", [e.agent && fsWho(e.agent), e.model && modelLabel(e.model), e.effort].filter(Boolean).join(" · "),
-    `${fsClock(t0)} to ${t1 >= now - 1 ? "now" : fsClock(t1)} · ${dur(t1 - t0)}` + (more || "")].filter(Boolean).join("\n");
+  const bar = (lane, s, label, cls, say, tip) => { const o = offOf(s), make = () => ({...tip(), offs: inWin.filter(x => x === o).map(x => [pin.get(x), x])});
+    if (o && (lane !== "ci" || !barTip.has(o))) barTip.set(o, make);  // a slow CI step has a bar in two lanes
+    const pinned = o && label && fsPos(s.t1, w0, w1) - fsPos(s.t0, w0, w1) >= 10 && !barred.has(o) && barred.add(o);  // a thin bar clips its pin, so put it beside
+    return tipOn(h("span", {class: "fsbar" + (cls ? " " + cls : "") + (o ? " off" : ""), style: box(s.t0, s.t1)}, pinned ? pinEl(o, " in") : null, h("span", {class: "fsname"}, label)),
+      `${lane}-${Math.round(s.state ? s.at : s.t0)}`, `${say} · ${fsClock(s.t0)} to ${s.t1 >= now - 1 ? "now" : fsClock(s.t1)} · ${dur(s.t1 - s.t0)}`, make) };
+  const mark = (lane, e, g, cls) => tipOn(h("span", {class: "fsmk" + (cls ? " " + cls : ""), style: `left:${fsPos(num(e.ts), w0, w1)}%`}, icon(g, 16, "")),
+    `${lane}-${num(e.ts)}`, `${short(e.summary || e.kind, 200)} · ${fsClock(num(e.ts))}`, () => fsTipMark(e, c));
   const inW = e => num(e.ts) >= w0 && num(e.ts) <= w1;
   const measured = (...states) => spans.filter(s => seen(s) && s.t1 > s.t0 && states.includes(s.state)).map(s =>
-    bar(s, FS_PHASE[s.state] + " · " + dur(s.t1 - s.t0), s.state === "ci_running" ? "" : "q"));
+    bar("flow", s, FS_PHASE[s.state] + " · " + dur(s.t1 - s.t0), s.state === "ci_running" ? "" : "q", FS_PHASE[s.state], () => fsTipFlow(s, c)));
   const lanes = {
-    stage: sp.stages.filter(s => seen(s)).map(s => bar(s, fsStageLabel(s), s.step === "no_conflicts" ? "q" : "", `${fsStepName(s.step)} · ${fsClock(s.t0)} to ${s.open ? "now" : fsClock(s.t1)} · ${dur(s.t1 - s.t0)}`)),
-    chief: [...earlier(sp.holds).filter(s => seen(s)).map(s => bar(s, `${fsRep(s.e)} · ${dur(s.t1 - s.t0)}`, "q", tip(s.e, s.t0, s.t1))),
+    stage: sp.stages.filter(s => seen(s)).map(s => bar("stage", s, fsStageLabel(s), s.step === "no_conflicts" ? "q" : "", fsStepName(s.step), () => fsTipStage(s, c))),
+    chief: [...earlier(sp.holds).filter(s => seen(s)).map(s => bar("hold", s, `${fsRep(s.e)} · ${dur(s.t1 - s.t0)}`, "q", short(s.e.summary, 200), () => fsTipHold(s, c))),
       ...measured("conflicts", "publish", "audit", "sibling", "verify", "parked"),
-      ...acts.filter(e => inW(e) && (e.kind === "decided" && !/ask the user/i.test(String(e.summary)) || e.kind === "full_send" && !fsRep(e))).map(e => mark(e, e.kind === "decided" ? "spark" : "bolt"))],
-    agents: work.filter(s => seen(s)).map(s => bar(s, `${s.e.agent ? fsWho(s.e.agent) : short(s.e.summary, 40)} · ${dur(s.t1 - s.t0)}`, s.done ? "" : "open",
-      tip(s.e, s.t0, s.t1, s.done ? "" : " · no finish logged"))),
-    ci: [...earlier(sp.stages).filter(s => s.step === "ci_green" && seen(s)).map(s => bar(s, `CI · ${dur(s.t1 - s.t0)}`, "", `CI · ${fsClock(s.t0)} to ${s.open ? "now" : fsClock(s.t1)} · ${dur(s.t1 - s.t0)}`)),
+      ...acts.filter(e => inW(e) && (e.kind === "decided" && !/ask the user/i.test(String(e.summary)) || e.kind === "full_send" && !fsRep(e))).map(e => mark("chief", e, e.kind === "decided" ? "spark" : "bolt"))],
+    agents: work.filter(s => seen(s)).map(s => bar("run", s, `${s.e.agent ? fsWho(s.e.agent) : short(s.e.summary, 40)} · ${dur(s.t1 - s.t0)}`, s.done ? "" : "open",
+      s.e.agent ? fsWho(s.e.agent) : short(s.e.summary, 200), () => fsTipRun(s, c))),
+    ci: [...earlier(sp.stages).filter(s => s.step === "ci_green" && seen(s)).map(s => bar("ci", s, `CI · ${dur(s.t1 - s.t0)}`, "", "CI", () => fsTipStage(s, c))),
       ...measured("ci", "ci_queued", "ci_running"),
-      ...sp.waits.filter(s => seen(s)).map(s => bar(s, "", "q thin", tip(s.e, s.t0, s.t1)))],
+      ...sp.waits.filter(s => seen(s)).map(s => bar("wait", s, "", "q thin", short(s.e.summary, 200), () => fsTipHold(s, c)))],
     you: [...measured("human", "approval"),
-      ...acts.filter(e => inW(e) && e.kind === "decided" && /ask the user/i.test(String(e.summary))).map(e => mark(e, "needs-fill", "needs")),
-      (asking(p) || p.asked) && atNow ? h("span", {class: "fsmk needs", style: "left:100%", title: short(asking(p) ? agentAsk(p) || p.why : p.why, 200) || "Waiting on you"}, icon("needs-fill", 16, "")) : null]};
+      ...acts.filter(e => inW(e) && e.kind === "decided" && /ask the user/i.test(String(e.summary))).map(e => mark("you", e, "needs-fill", "needs")),
+      (asking(p) || p.asked) && atNow ? tipOn(h("span", {class: "fsmk needs", style: "left:100%"}, icon("needs-fill", 16, "")), "you-now", short(asking(p) ? agentAsk(p) || p.why : p.why, 200) || "Waiting on you", () => fsTipAsk(c)) : null]};
   const span = Math.max(1, w1 - w0), step = [60, 300, 900, 1800, 3600, 7200, 10800, 21600, 43200, 86400].find(s => span / s <= 6) || 86400, ticks = [];
   for (let t = Math.ceil(w0 / step) * step; t < w1 - span * .1; t += step) ticks.push(t);
-  const lane = (k, label) => h("div", {class: "fsl", "data-lane": k}, h("span", {}, label), h("div", {class: "fslt"}, ...lanes[k],
+  const lane = (k, label) => h("div", {class: "fsl", "data-lane": k}, h("span", {}, label), fsTrack(label, [...lanes[k],
     ...inWin.filter(o => o.lane === k && !barred.has(o)).map(o => pinEl(o)),
-    atNow ? h("i", {class: "fsnowl", style: "left:calc(100% - 1px)", "aria-hidden": "true"}) : null));
+    atNow ? h("i", {class: "fsnowl", style: "left:calc(100% - 1px)", "aria-hidden": "true"}) : null]));
   const wa = acts.filter(inW), rangeText = `${fsClock(w0)} to ${atNow ? "now" : fsClock(w1)}`;
   const nodes = [
     h("div", {class: "fslanes"},
@@ -4697,7 +4965,7 @@ function fsApplyRange(ws){
   const data = fsSwimData(p, asc, all);
   fsBrushSync(data.b);
   const {nodes, pins, listW0, listW1} = fsSwimBody(p, asc, data);
-  body.replaceChildren(...nodes);
+  body.replaceChildren(...nodes); fsTipSync();
   const f = Object.hasOwn(FS_FILTER, ui.fsFilter) ? ui.fsFilter : "all";
   actEl.replaceWith(fsActivityEl(p, acts, f, pins, listW0, listW1));
   if (pb) pb.scrollTop = keepTop;
@@ -4843,23 +5111,26 @@ function fsFleet(all){  // no workspace picked (issue 616): who waits on you, th
   const cap = Number.isFinite(ui.snap?.max_concurrent_agents) && ui.snap.max_concurrent_agents >= 0 ? ui.snap.max_concurrent_agents : null;
   const busyText = cap != null ? `${busy} of ${fsN(cap, "agent")} working` : `${fsN(busy, "agent")} working`;
   const busyEl = cap != null && busy > cap ? h("span", {class: "fsfover", id: "fs-fover", title: `${busy - cap} over the cap of ${cap}: a second host or a manual start runs past it`}, busyText) : busyText;  // over the cap: say so, don't just print 12 of 6
-  const span = now - w0, step = [600, 1800, 3600, 7200, 10800, 21600].find(x => span / x <= 6) || 21600, ticks = [];
+  const tipOn = fsTipper("fsft", "button"), span = now - w0, step = [600, 1800, 3600, 7200, 10800, 21600].find(x => span / x <= 6) || 21600, ticks = [];
   for (let t = Math.ceil((w0 + span * .08) / step) * step; t < now - span * .08; t += step) ticks.push(t);
   const lane = r => {  // each off rides in the bar it happened in (its own span, else the stage it fell in), so a pin never lands on another bar's label
-    const spans = fsObserved(r.p, now)?.spans || [], start = spans[0]?.t0 ?? Infinity;
-    const prior = r.sp.stages.filter(s => s.t0 < start).map(s => s.t1 > start ? {...s, t1: start, open: false} : s);
+    const spans = fsObserved(r.p, now)?.spans || [], start = spans[0]?.t0 ?? Infinity, c = {p: r.p, acts: r.acts, sp: r.sp, usual, now, spans}, id = cssId(r.p.name);
+    const prior = r.sp.stages.filter(s => s.t0 < start).map(s => s.t1 > start ? {...s, t1: start, open: false, whole: s} : s);
     const shown = prior.concat(spans.filter(s => s.t1 > s.t0 && Object.hasOwn(FS_PHASE, s.state))).filter(s => s.t1 >= w0), at = new Map(), loose = [];
     for (const o of r.offs) { const s = o.span && shown.includes(o.span) ? o.span : shown.find(x => o.at >= x.t0 && o.at <= x.t1); s ? at.set(s, [...(at.get(s) || []), o]) : loose.push(o) }
     const firstT0 = Math.min(num(r.acts[0]?.ts) || now, shown[0]?.t0 ?? now);
-    const cut = r.acts.length >= FS_KEPT && firstT0 > w0 + 60 ? h("span", {class: "fsbar cut", style: box(w0, firstT0), title: `From the last ${FS_KEPT} moves`}) : null;
+    const cut = r.acts.length >= FS_KEPT && firstT0 > w0 + 60 ? tipOn(h("span", {class: "fsbar cut", style: box(w0, firstT0)}), id + "-cut", `Earlier moves aren't kept · before ${fsClock(firstT0)}`,
+      () => ({title: "Earlier moves aren't kept", when: `Before ${fsStamp(firstT0, now)}`, text: `The host keeps a workspace's last ${FS_KEPT} moves.`})) : null;
     const bars = shown.map(s => { const os = at.get(s) || [], w = pos(s.t1) - pos(s.t0);
       const label = w >= 4 + 2 * os.length, pins = os.length ? (pos(s.t0) > 50 ? " pins end" : " pins") : "";
       const idle = s.state ? !["working", "ci_running"].includes(s.state) : FS_IDLE.has(s.own) || s.step === "no_conflicts";
       const phase = s.state && FS_PHASE[s.state];
-      return h("span", {class: "fsbar" + (idle ? " q" : "") + (os.length ? " off" : "") + pins, style: box(s.t0, s.t1),
-        title: [`${phase || fsStepName(s.step)} · ${fsClock(s.t0)} to ${(s.open || (s.state && s.t1 >= now - 1)) ? "now" : fsClock(s.t1)} · ${dur(s.t1 - s.t0)}`, ...os.map(o => `Off ${pin.get(o)}: ${o.title}`)].join("\n")},
-        ...os.map(o => h("span", {class: "fspin", "aria-hidden": "true"}, String(pin.get(o)))), label ? h("span", {class: "fslabel"}, h("span", {class: "fsname"}, phase || fsStageLabel(s))) : "") });  // too short to read: its title says it
-    return [cut, ...bars, ...loose.map(o => h("span", {class: "fspin", style: fsPinAt(pos(o.at)), title: `Off ${pin.get(o)}: ${o.title}`}, String(pin.get(o)))),
+      return tipOn(h("span", {class: "fsbar" + (idle ? " q" : "") + (os.length ? " off" : "") + pins, style: box(s.t0, s.t1)},
+        ...os.map(o => h("span", {class: "fspin", "aria-hidden": "true"}, String(pin.get(o)))), label ? h("span", {class: "fslabel"}, h("span", {class: "fsname"}, phase || fsStageLabel(s))) : ""),  // too short to read: its tip says it
+        `${id}-${s.state ? "flow" : "stage"}-${Math.round(s.state ? s.at : s.t0)}`,
+        [`${phase || fsStepName(s.step)} · ${fsClock(s.t0)} to ${(s.open || (s.state && s.t1 >= now - 1)) ? "now" : fsClock(s.t1)} · ${dur(s.t1 - s.t0)}`, ...os.map(o => `Off ${pin.get(o)}: ${o.title}`)].join(". "),
+        () => ({...(!s.state ? fsTipStage(s, c) : s.state === "working" ? fsTipRun({...s, run: fsRunAt(r.sp, s)}, c) : fsTipFlow(s, c)), offs: os.map(o => [pin.get(o), o])})) });
+    return [cut, ...bars, ...loose.map(o => tipOn(h("span", {class: "fspin", style: fsPinAt(pos(o.at))}, String(pin.get(o))), `${id}-off-${o.rank}-${Math.round(o.at)}`, `Off ${pin.get(o)}: ${o.title}`, () => fsTipOff(o, c))),
       h("i", {class: "fsnowl", style: "left:calc(100% - 1px)", "aria-hidden": "true"})] };
   const heads = ["Needs you", "Off", "Moving", "Done"];
   const list = rows.flatMap((r, i) => { const g = grp(r), [nowT, nowC] = fsNowText(r.p, r.sp, now, r.wait), [gl, gc, gn] = fsGlyph(r.p);
@@ -4867,7 +5138,7 @@ function fsFleet(all){  // no workspace picked (issue 616): who waits on you, th
       h("div", {class: "fsfl", "data-fs": r.p.name, onclick: e => e.target.closest("button") || fsSelect(r.p.name)},
         h("button", {type: "button", class: "fsfn", title: `Show ${r.p.name}'s log`, onclick: () => fsSelect(r.p.name)}, h("span", {class: "fsgl s-" + gc, role: "img", "aria-label": gn, title: gn}, icon(gl, 16, "")), h("span", {}, h("b", {}, r.p.name),
           h("small", {}, [r.p.mr?.ref, fsStepNow(r.p)].filter(Boolean).join(" · ")))),
-        h("div", {class: "fslt"}, ...lane(r)), h("span", {class: "fsfnow" + (nowC ? " " + nowC : "")}, nowT))] });
+        fsTrack(r.p.name, lane(r)), h("span", {class: "fsfnow" + (nowC ? " " + nowC : "")}, nowT))] });
   return [
     ask && !ui.answering ? h("div", {class: "fsfask", role: "status"}, icon("needs-fill", 16), h("span", {}, h("b", {}, ask.name), ` is waiting on you: ${short(asking(ask) ? agentAsk(ask) || ask.why : ask.why || ask.full_send_status, 200) || "it has a question"}`,
       askRow.wait != null ? [" · ", h("span", {class: "fsfwait"}, askRow.wait < 60 ? "just now" : `waited ${dur(askRow.wait)}`)] : null,
@@ -6914,6 +7185,7 @@ function renderMain(hasFullSend = fsPucks().length > 0){
   if (ui.snap && !ui.page && ui.view === "overview" && main.querySelector(":scope > .whead,:scope > .empty")) main._ov = {size: mainSize(main), drill: ui.drill};
   if (ui.fsDrag && (ui.view !== "fullsend" || ui.page || !ui.fsLogOpen || ui.fsSel !== ui.fsDrag.ws || !document.getElementById("fs-strip"))) ui.fsDrag.cancel();
   if (ui.fsConfPop && (ui.view !== "fullsend" || ui.page)) fsConfPopClose();
+  fsTipSync();
   if (hasFullSend && !ui.page && shows("hex") && ui.view !== "fullsend" && main.scrollHeight > main.clientHeight) main.append(h("div", {class: "fsgap", "aria-hidden": "true"}));  // scrolled to the end, nothing stays under the Full send box
   main.scrollTop = keep;
   hexAfter(main, was);
@@ -9120,6 +9392,7 @@ document.addEventListener("keydown", e => {
   if (e.key === "Tab" && ui.stats && !ui.dq.open && !document.querySelector(".kdlg,.vzoom,#pp:not([hidden])")) { statsTrap(e); return }
   if (e.key === "Escape" && ui.stats) statsOpen(false);
   else if (e.key === "Escape" && document.getElementById("hcard")) hideCard();  // the card first: Esc again backs out
+  else if (e.key === "Escape" && document.getElementById("fstip")) fsTipHide(true);
   else if (e.key === "Escape" && ui.answering) closeAnswer();
   else if (e.key === "Escape" && ui.page && document.activeElement?.closest?.("#main .gldiff, #main .wgoal")) document.activeElement.blur();  // a note or the goal: Esc leaves the field, not the page
   else if (e.key === "Escape" && ui.page) closePage();

@@ -1913,6 +1913,24 @@ def fs_click(ui1: uitest.UITestSession, folded: bool) -> None:
     assert fs_folded(ui1) is folded, f"a click didn't {'fold' if folded else 'open'} the log"
 
 
+def verify_fullsend_tips(ui1: uitest.UITestSession, shot_dir: Path) -> None:
+    """A real pointer on an agent's bar opens its tip (issue 767), whole and inside the window; off the page, it goes."""
+    bar = ".fsl[data-lane=agents] .fsbar"
+    for look in ("light", "dark"):
+        ui1.action("setAppearance", mode=look)
+        assert ui1.native_hover("dashboard", bar)["ok"]
+        ui1.wait_for("dashboard", "Boolean(document.getElementById('fstip'))", timeout=5)
+        tip = ui1.eval("dashboard", "(() => { const t = document.getElementById('fstip'), r = t.getBoundingClientRect();"
+                                    " return {text: t.textContent, inside: r.left >= 0 && r.top >= 0 && r.right <= innerWidth && r.bottom <= innerHeight}; })()")["result"]
+        assert tip["inside"] and " on " in tip["text"] and "Started by" in tip["text"], tip
+        time.sleep(0.4)
+        assert ui1.screenshot(shot := shot_dir / f"fullsend-tip-{look}.png", window="dashboard")["ok"]
+        assert_png(shot)
+        assert ui1.native_hover("dashboard", leave=True)["ok"]
+        ui1.wait_for("dashboard", "!document.getElementById('fstip')", timeout=5)
+    print("ok  a native hover opens a timeline bar's tip, and leaving puts it away")
+
+
 def verify_fullsend_timeline_drag(
     ui1: uitest.UITestSession, name: str, path: str, branch: str, home: Path, shot_dir: Path, refreshed,
 ) -> None:
@@ -2001,6 +2019,7 @@ def verify_fullsend_timeline_drag(
             time.sleep(0.4)
             assert ui1.screenshot(shot := shot_dir / f"fullsend-timeline-{look}.png", window="dashboard")["ok"]
             assert_png(shot)
+        verify_fullsend_tips(ui1, shot_dir)
         ui1.action("setAppearance", mode="system")
         assert ui1.native_click("dashboard", "#fs-close")["ok"]
         ui1.wait_for("dashboard", "!document.getElementById('fs-brush')", timeout=5)

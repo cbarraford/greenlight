@@ -931,6 +931,15 @@ def _emit_verify_diag(project, iid, rec):
     _verify_store.emit_verify_diag(project, iid, rec, diag_mod=diag)
 
 
+def _log_verdict(project, iid, rec):
+    """The verdict's line in its workspaces' activity log. The receipt stands if that fails."""
+    try:
+        import ws_state  # noqa: PLC0415
+        ws_state.record_verdict(project, iid, rec)
+    except Exception as e:  # noqa: BLE001 - only the log line is lost
+        diag.event("dash_error", comp="verify", err=type(e).__name__, msg_class=diag.classify(str(e)))
+
+
 def waivable(defects, unproven):
     import verify_grade  # noqa: PLC0415
 

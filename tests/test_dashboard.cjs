@@ -1979,7 +1979,7 @@ test("full send: an unchanged PR and a pending conflict check aren't two rebases
   p.owner = "agent"; p.mr.conflicts = true; p.sig += "-confirmed";
   await page.evaluate(s => mc.update(s), s);
   assert.equal(await page.textContent("#fs-plan-c .fsnow"), "Conflicts");
-  assert.ok(await page.locator(".fsfl[data-fs=plan-c] .fsbar[title^='Conflicts']").count() >= 3, "separate pending and confirmed bars");
+  assert.ok(await page.locator(".fsfl[data-fs=plan-c] .fsbar[aria-label^='Conflicts']").count() >= 3, "separate pending and confirmed bars");
   assert.equal(await page.textContent(".fsoff b"), "Back to Conflicts 2× in 6h");
   assert.doesNotMatch(await page.textContent(".fsoff"), /restarts CI/);
   assert.ok(await page.locator(".fsfleet .fspin").evaluate(pin => {
@@ -2174,8 +2174,8 @@ test("full send: charge overlapping legacy turns once and show the observed spli
   await resizeTo(page, 480, 900);
   assert(await page.$eval("#fs-flow", el => el.scrollWidth <= el.clientWidth), "the timing details should wrap");
   await page.click("#fs-close");
-  assert.equal(await page.locator(".fsfl[data-fs=plan-c] .fsbar[title^='Sibling hold']").count(), 1);
-  assert.equal(await page.locator(".fsfl[data-fs=plan-c] .fsbar[title^='Working']").count(), 2);
+  assert.equal(await page.locator(".fsfl[data-fs=plan-c] .fsbar[aria-label^='Sibling hold']").count(), 1);
+  assert.equal(await page.locator(".fsfl[data-fs=plan-c] .fsbar[aria-label^='Working']").count(), 2);
   assert.deepEqual(page._errs, []);
 });
 // A synthetic replay of a full-send log with five things off (issue 606): back to Conflicts twice, a slow CI run, the wrong agent twice, a flapping test Mac wait
@@ -2285,6 +2285,248 @@ test("full send: the swimlanes put a log on one clock and pin the five things of
   await page.click(".fslanes button[aria-label^='Off 1']");
   assert.equal(await page.evaluate(() => document.activeElement.id), "fsoff-1");
   assert.deepEqual(page._errs, []);
+});
+// Full send on plan-c's lanes, its log filled in as ws_state writes one today: SHAs, a verdict, a failed check. win: the zoom to press
+async function swimTips(page, {win = "6h", width = 1300, height = 1000, edit} = {}){
+  const now = Math.floor(Date.now() / 1000), m = 60, s = fsSnap(), p = s.pucks[2], sha = "942fd9cf879a";
+  const log = swimLog(now).map(e => ({...e, sha: e.sha || sha}));
+  log.push({ts: now - 121 * m, kind: "verify", step: "verified", verdict: "fail", score: 3.4, ok: false, sha, target: "main", summary: "Verify failed: 3.4 of 5", detail: "The drawer keeps the old reply after a failed send."},
+    {ts: now - 90 * m, kind: "rereview", step: "no_conflicts", ok: false, sha, target: "main", summary: "Diff re-review still failing", detail: "tests_not_weakened, p=0.80"},
+    {ts: now - 15 * m, kind: "ci", step: "ci_green", ok: true, sha, target: "main", summary: "auto-retried macos-swift"});
+  Object.assign(p, {steps: ["mr_open", "ci_green", "no_conflicts", "verified", "merge"], step: "ci_green", step_index: 1, full_send_since: now - 19 * 3600,
+    activity: log.sort((a, b) => b.ts - a.ts), mr: {iid: 563, ref: "#563", title: "Helpers", web_url: "https://example.invalid/pr/563"}});
+  edit?.(p, now);
+  await resizeTo(page, width, height);
+  await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, s);
+  await page.click(".fsrow[data-fs='plan-c']");
+  await page.click("#fsw-" + win);
+  return {now, s, p};
+}
+const tipOf = page => page.evaluate(() => { const t = document.getElementById("fstip"); if (!t) return null; const q = s => t.querySelector(s)?.textContent, r = t.getBoundingClientRect();
+  return {title: q(".fsth b"), status: q(".fstst"), when: q(".fstwh span"), took: q(".fstwh b"), text: q(".fstx"), rows: Object.fromEntries([...t.querySelectorAll("dt")].map(d => [d.textContent, d.nextSibling.textContent])),
+    events: [...t.querySelectorAll(".fstev li")].map(e => [...e.children].slice(1).map(c => c.textContent).join(": ") + (e.classList.contains("bad") ? " (bad)" : "")), offs: [...t.querySelectorAll(".fsto b")].map(b => b.textContent),
+    box: [r.left, r.top, r.right, r.bottom], inside: r.left >= 0 && r.top >= 0 && r.right <= innerWidth && r.bottom <= innerHeight, scrolls: t.scrollHeight > t.clientHeight + 1 || t.scrollWidth > t.clientWidth + 1} });
+async function hoverTip(page, sel){  // a real pointer, from outside, over the part of the bar that's drawn and isn't under a pin
+  await page.mouse.move(4, 4); await page.waitForFunction(() => !document.getElementById("fstip"));
+  const el = page.locator(sel).first(); await el.scrollIntoViewIfNeeded();
+  const pt = await el.evaluate(el => { const r = el.getBoundingClientRect(), y = (r.top + r.bottom) / 2; for (let x = r.right - 2; x > r.left; x -= 2) if (document.elementFromPoint(x, y)?.closest("[data-tip]") === el) return [x, y]; return null });
+  assert.ok(pt, "nothing of it to point at: " + sel);
+  await page.mouse.move(...pt); await page.waitForSelector("#fstip");
+  return {...await tipOf(page), at: pt};
+}
+const laneBar = (lane, say) => `.fsl[data-lane=${lane}] .fsbar[aria-label^="${say}"]`;
+test("full send tips: a step's bar says when to the second, how long, where it came from and went, how it ended, and what happened in it (issue 767)", async page => {
+  await swimTips(page);
+  const all = await page.evaluate(() => { const p = fsPucks().find(x => x.name === "plan-c"), now = Date.now() / 1000, acts = fsAsc(p.activity), sp = fsSpans(acts, now), c = {p, acts, sp, now, usual: fsUsual(fsPucks(), now), spans: []};
+    return sp.stages.slice(-7).map(s => { const t = fsTipStage(s, c); return [t.title, t.status[2], t.took, t.text, Object.fromEntries(t.rows.filter(r => r[1])), t.events[0].map(e => e.summary)] }) });
+  assert.deepEqual(all.map(t => t.slice(0, 3)), [["CI", "Passed", "1h 15m"], ["Verify", "Failed", "46m"], ["Conflicts", "Went back", "20m"], ["CI", "Passed", "8m"], ["Verify", "Went back", "32m"], ["Conflicts", "Went back", "20m"], ["CI", "Working", "20m"]]);
+  assert.equal(all[1][3], "The drawer keeps the old reply after a failed send.", "a failed verify doesn't say why");
+  assert.equal(all[1][4].Verdict, "Failed, 3.4 of 5");
+  assert.equal(all[1][4].Agents, "Claude Code 20m");
+  assert.deepEqual([all[2][4].From, all[2][4].To, all[2][4].Commit, all[2][4]["Driven by"]], ["Verify", "CI", "942fd9cf into main", "Full send, automatically"]);
+  assert.equal(all[2][3], "Diff re-review still failing: tests_not_weakened, p=0.80", "a step that went back doesn't say why");
+  assert.deepEqual(all[2][5], [], "its reason said twice");
+  assert.equal(all[4][3], "Rebase Branch (merge conflicts)", "with no failure logged, what the next agent was sent to do says why");
+  assert.equal(all[0][4].With, undefined, "CI is with CI");
+  // and on the page, under a real pointer
+  const c = await hoverTip(page, laneBar("stage", "Conflicts"));
+  assert.equal(c.title, "Conflicts");
+  assert.match(c.when, /^\d+:\d\d:\d\d [AP]M to (\d+:\d\d:\d\d [AP]M|now)$|^\w+ \d+/, "not to the second: " + c.when);
+  assert.ok(c.inside && !c.scrolls, JSON.stringify(c.box));
+  assert.equal(await page.locator("#fstip button, #fstip a").count(), 0);
+  assert.deepEqual(await page.evaluate(() => { const p = fsPucks().find(x => x.name === "plan-c"), sp = fsSpans(fsAsc(p.activity), Date.now() / 1000); return sp.stages.slice(-7).filter(s => !document.getElementById("fst-stage-" + s.t0)).length }), 0,
+    "a bar's id isn't its start, so a refresh can move the tip to another bar");
+  assert.equal(await page.locator(".fslanes [title]").count(), 0, "a native tooltip over the tip");
+});
+test("full send tips: an agent's bar says who started it, model, handoff, try, wait and how it ended; holds, waits and decisions say theirs (issue 767)", async page => {
+  await swimTips(page, {edit: (p, now) => { const e = p.activity.find(x => x.kind === "dispatch" && x.step === "no_conflicts"); Object.assign(e, {subscription: "work", handoff_from: "codex", routed: "agy"}) }});
+  const run = await hoverTip(page, ".fsl[data-lane=agents] .fsbar.off:last-of-type");
+  assert.equal(run.title, "Claude Code on Conflicts");
+  assert.equal(run.status, "Step moved on", "no finish logged reads as a finish");
+  assert.deepEqual([run.rows["Started by"], run.rows.Model, run.rows.Login, run.rows.Handoff], ["Full send, automatically", "Opus 5.5 · high", "work", "Codex ran out of tokens, routed to Antigravity"]);
+  assert.match(run.rows.Try, /^\d on this commit$/);
+  assert.equal(run.rows.Waited, "1m for an agent");
+  assert.deepEqual(run.offs, ["Sent Claude Code, not Antigravity"]);
+  assert.equal(run.text, "Rebase Branch (merge conflicts)", "the handoff's note is said twice, by its raw name");
+  const onPin = await hoverTip(page, ".fsl[data-lane=agents] button.fspin");
+  assert.deepEqual([onPin.title, onPin.rows["Started by"], onPin.offs], [run.title, "Full send, automatically", run.offs], "a short bar's pin hides the bar's own facts");
+  const old = await hoverTip(page, ".fsl[data-lane=agents] .fsbar:first-of-type");
+  assert.deepEqual([old.title, old.status, old.took, old.rows["Started by"]], ["Antigravity on Conflicts", "Finished", "14m", "Auto-run, automatically"], "an attempt names its agent only in its words");
+  const hold = await hoverTip(page, laneBar("chief", "Waiting on sibling"));
+  assert.deepEqual([hold.title, hold.status, hold.took, hold.text, hold.rows.During, hold.rows.Then], ["Waiting on sibling", "Ended", "12m", "hunk conflict with #566 (verifying)", "Verify", "Verify → Conflicts"]);
+  const mark = await hoverTip(page, ".fsl[data-lane=chief] .fsmk");
+  assert.deepEqual([mark.title, mark.status, mark.took, mark.rows.Confidence, mark.rows["Decided by"], mark.rows.Model], ["Chief answered for you: dispatch again", "Chief's call", "1h ago", "82%", "Chief, automatically", "Opus 5.5"]);
+  const bare = await page.evaluate(() => fsTipOff({title: "Back to Conflicts 2× in 6h", at: 1.8e9, ev: "why"}, {now: 1.8e9}));
+  assert.deepEqual([bare.status[2], bare.text], ["Looks off", "why"], "a pin with no bar of its own");
+});
+test("full send tips: who and how it ended, case by case, from the log alone (issue 767)", async page => {
+  await swimTips(page);
+  const got = await page.evaluate(() => {
+    const now = 1.8e9, p = {steps: ["no_conflicts", "ci_green", "verified"], full_send_since: now - 1000, agent: {state: "working"}};
+    const by = (summary, x = {}) => fsBy({ts: now - 10, kind: "attempt", summary, ...x}, p);
+    const st = (t, a, b, sha = "a1") => ({ts: now - t, kind: "stage", summary: `${a} → ${b}`, sha, ok: true});
+    const end = acts => { const sp = fsSpans(acts, now); return fsTipStage(sp.stages[0], {p, acts, sp, now, usual: {}, spans: []}).status[2] };
+    const tip = (x, ...rest) => { const acts = [{ts: now - 500, kind: "dispatch", step: "verified", agent: "claude", summary: "Dispatched", ok: true, ...x}, ...rest], sp = fsSpans(acts, now); return fsTipRun(sp.runs[0], {p, acts, sp, now, usual: {}, spans: []}) }, run = (...a) => tip(...a).status[2];
+    const done = x => ({ts: now - 100, kind: "agent_done", step: "verified", agent: "claude", summary: "claude finished verified", ok: true, ...x});
+    return {
+      by: [by("Started conflicts (agy via autorun)"), by("Started conflicts (agy via center)"), by("Started conflicts (agy via notes)"), by("Started conflicts (agy via ask)"),
+        by("You chose: wait", {kind: "decided"}), by("Deadline default: wait", {kind: "decided"}), by("Chief answered", {kind: "decided"}), by("Dispatched"), by("Dispatched", {ts: now - 5000})],
+      end: [end([st(900, "(new)", "3.1 ci_green/ci"), st(600, "3.1 ci_green/ci", "3.4 verified/agent")]), end([st(900, "(new)", "3.1 ci_green/ci"), st(700, "3.1 ci_green/ci", "3.1 ci_green/agent"), st(600, "3.1 ci_green/agent", "3.3 no_conflicts/agent")]),
+        end([st(900, "(new)", "3.4 verified/agent"), st(600, "3.4 verified/agent", "3.1 ci_green/ci")])],
+      run: [run({}, done()), run({}, done({ok: false})), run({}, {...done(), kind: "verify", verdict: "fail", score: 2}, done({ts: now - 99})), run({}, {...done(), kind: "verify", verdict: "pass", score: 4.6}, done({ts: now - 99})), run({}, {...done(), kind: "dispatch", summary: "Dispatched"}), run({ok: false, detail: "waits for you to trust the folder"}, done({kind: "stage", summary: "3.4 verified/agent → 3.1 ci_green/ci"}))],
+      text: [tip({ok: false, detail: "waits for you to trust the folder"}).text, tip({detail: "Prove it"}, {...done(), kind: "verify", verdict: "fail", detail: "drawer empty"}, done({ts: now - 99, ok: false, detail: "exited 1"})).text],
+      day: [fsStamp(now, now), fsStamp(now - 3 * 86400, now)],
+    };
+  });
+  assert.deepEqual(got.by, ["Auto-run, automatically", "You, by hand", "You, from Diff notes", "An answered question", "You", "The deadline, automatically", "Chief, automatically", "Full send, automatically", "Greenlight, automatically"]);
+  assert.deepEqual(got.end, ["Passed", "CI failed", "Went back"]);
+  assert.deepEqual(got.run, ["Finished", "Failed", "Failed", "Passed", "Replaced", "Held at start"]);
+  assert.deepEqual(got.text, ["waits for you to trust the folder", "exited 1"], "a held launch, or a finish logged as failed (nothing writes one today), doesn't say why");
+  assert.match(got.day[0], /^\d+:\d\d:\d\d/); assert.match(got.day[1], /^\w+ \d+(,| at) \d+:\d\d:\d\d/, "an older time has no day");
+});
+test("full send tips: a verdict goes to its own run and commit, the newest wins, and a closed MR or a failing CI never reads as passed (issue 767)", async page => {
+  await swimTips(page);
+  const got = await page.evaluate(() => {
+    const now = 1.8e9, p = {steps: ["no_conflicts", "ci_green", "verified"], full_send_since: now - 9000, agent: {state: "working"}, mr: {}};
+    const ctx = (acts, mr = {}, spans = []) => { const sp = fsSpans(acts, now); return {p: {...p, mr}, acts, sp, now, usual: {}, spans} };
+    const go = (t, sha = "a1") => ({ts: now - t, kind: "dispatch", step: "verified", agent: "claude", summary: "Dispatched", sha, ok: true}), done = (t, sha = "a1") => ({...go(t, sha), kind: "agent_done", summary: "claude finished verified"});
+    const says = (t, verdict, sha = "a1") => ({ts: now - t, kind: "verify", step: "verified", verdict, score: verdict === "pass" ? 4.6 : 2, ok: verdict !== "fail", sha, summary: "Verify " + verdict, detail: verdict + "ed why"});
+    const runs = (acts, mr) => { const c = ctx(acts, mr); return c.sp.runs.map(r => [fsTipRun(r, c).status[2], fsTipRun(r, c).text]) };
+    const st = (t, a, b) => ({ts: now - t, kind: "stage", summary: `${a} → ${b}`, sha: "a1", ok: true}), ends = (acts, mr) => { const c = ctx(acts, mr); return fsTipStage(c.sp.stages[0], c).status[2] };
+    const ciEnd = [st(900, "(new)", "3.1 ci_green/ci"), st(600, "3.1 ci_green/ci", "3.1 ci_green/agent"), st(300, "3.1 ci_green/agent", "done/done")];
+    const back = [...ciEnd.slice(0, 2), st(560, "3.1 ci_green/agent", "3.1 ci_green/ci"), st(500, "3.1 ci_green/ci", "3.1 ci_green/agent")];  // CI's, an agent's, CI's, an agent's
+    const again = ctx([...back, {...go(440), step: "ci_green"}]), late = ctx([...ciEnd.slice(0, 2), {...go(480), step: "ci_green"}, {...done(400), step: "ci_green"}]);
+    // the host's clock two minutes behind this Mac's: an observed span keeps the host's time in `at`
+    const seen = {state: "ci_running", at: now - 900, t0: now - 780, t1: now - 480, from: "ci_queued", to: "working"}, skewed = ctx(ciEnd, {}, [seen]), work = {state: "working", at: now - 500, t0: now - 380, t1: now - 330};
+    return {
+      retry: runs([go(500), says(410, "fail"), done(400), go(390), says(360, "pass"), done(350)]),
+      other: runs([go(500, "a1"), done(400, "a1"), says(380, "fail", "b2")]),
+      own: runs([go(500), says(420, "fail"), done(400)], {verify: {verdict: "pass", ts: now - 410, sha: "a1ffffff", grade: {average: 4.2}, summary: "all good"}}),
+      again: runs([go(500), says(420, "fail"), done(400)], {verify: {verdict: "fail", ts: now - 410, sha: "a1", grade: {average: 3}, summary: "still broken"}}),
+      accepted: [runs([go(500), says(420, "fail"), done(400)], {verify: {verdict: "pass", accepted: {was: "fail"}, ts: now - 420, sha: "a1", summary: "failed why"}}), runs([go(500), done(400)], {verify: {verdict: "pass", accepted: {was: "fail"}, ts: now - 420, sha: "a1", summary: "broken"}})],
+      nosha: runs([go(500, ""), done(400, ""), says(380, "fail", "")]),
+      second: runs([go(500), says(400, "fail"), done(400), go(400), done(300)], {verify: {verdict: "fail", ts: now - 400, sha: "a1", summary: "failed why"}}),
+      unlogged: runs([go(500), says(400, "fail"), done(400), go(400, "b2"), done(300, "b2")], {verify: {verdict: "pass", ts: now - 400, sha: "b2", summary: "ok now"}}),
+      held: runs([{...go(500), detail: "Prove it"}, {...go(400), ok: false, detail: "waits for you to trust the folder"}]),
+      ahead: runs([go(100), says(-1, "fail"), done(-1)]),
+      paused: (c => fsTipRun({...c.spans[0], run: c.sp.runs[0]}, c).status[2])(ctx([go(500), done(400)], {}, [{state: "working", at: now - 500, t0: now - 620, t1: now - 520, to: "ci"}])),
+      capped: ["ci", "agent"].map(own => fsSpans([{...st(300, "3.1 ci_green/" + own, "3.1 ci_green/agent"), secs: 100}, st(200, "3.1 ci_green/agent", "3.1 ci_green/ci"), st(100, "3.1 ci_green/ci", "3.1 ci_green/agent")], now).stages[0].agentAt.map(t => now - t)),
+      older: runs([go(500), says(420, "fail"), done(400)], {verify: {verdict: "pass", ts: now - 450, sha: "a1", summary: "stale"}}),
+      ends: [ends(ciEnd, {state: "closed"}), ends(ciEnd, {state: "merged"}), ends([ciEnd[0], st(300, "3.1 ci_green/ci", "done/done")], {state: "merged"})],
+      moved: runs([go(500, "a1"), says(420, "pass", "b2"), done(400, "a1")]),
+      waited: [late, again].map(c => fsTipRun(c.sp.runs[0], c).rows.find(r => r[0] === "Waited")[1]),
+      flow: (t => [t.title, t.status[2], t.took, Object.fromEntries(t.rows.filter(r => r[1]))])(fsTipFlow(seen, ctx([ciEnd[0], st(600, "3.1 ci_green/ci", "3.1 ci_green/agent"), st(590, "3.1 ci_green/agent", "3.3 no_conflicts/agent")], {}, [seen]))),
+      flowHeld: (c => fsTipFlow(c.spans[0], c))(ctx([{ts: now - 890, kind: "full_send", state: "sibling", summary: "Waiting on sibling · conflict with #566", sha: "a1", target: "main", ok: true}], {}, [{...seen, state: "sibling", from: "working"}])),
+      ask: (t => [t.title, t.when.slice(0, 5), t.text, t.rows[0][1]])(fsTipAsk({...skewed, p: {...p, asked: true, why: "Merge it now?", step: "ci_green"}})),
+      ci: fsTipStage(skewed.sp.stages[0], skewed).rows.find(r => r[0] === "CI")[1],
+      run: fsRunAt(fsSpans([go(500), done(400)], now), work)?.e.agent,
+      live: fsLive({t1: now - .5, end: {}}, now),
+    };
+  });
+  assert.deepEqual(got.retry, [["Failed", "failed why"], ["Passed", "passed why"]], "a retry's verdict on the run before it");
+  assert.deepEqual(got.other, [["Finished", ""]], "another commit's verdict");
+  assert.deepEqual(got.own, [["Passed", "all good"]], "a newer verdict that never reached the log");
+  assert.deepEqual(got.older, [["Failed", "failed why"]]);
+  assert.deepEqual(got.again, [["Failed", "still broken"]], "a newer fail hidden by an older one");
+  assert.deepEqual(got.accepted, [[["Failed", "failed why"]], [["Failed", "broken"]]], "a fail you accepted later reads as the verifier's pass");
+  assert.deepEqual(got.nosha, [["Finished", ""]], "a verdict on no commit, after the run");
+  assert.deepEqual(got.second, [["Failed", "failed why"], ["Finished", ""]], "a verdict in the second the retry began");
+  assert.deepEqual(got.unlogged, [["Failed", "failed why"], ["Passed", "ok now"]], "an unlogged verdict lost to another commit's in the same second");
+  assert.deepEqual(got.held, [["Replaced", "Prove it"], ["Held at start", "waits for you to trust the folder"]], "a held retry's reason on the run before it");
+  assert.deepEqual(got.ahead, [["Failed", "failed why"]], "a verdict lost to a host whose clock is ahead");
+  assert.equal(got.paused, "Finished", "the host's clock ahead of this Mac's");
+  assert.deepEqual(got.capped, [[300, 100], [400, 100]], "a log cut off inside a step");
+  assert.deepEqual(got.ends, ["MR closed", "CI failed", "Passed"]);
+  assert.deepEqual(got.moved, [["Passed", "passed why"]], "the head moved while the verifier ran: its verdict is still its own");
+  assert.deepEqual(got.waited, ["2m for an agent", "1m for an agent"], "CI's own time counted as waiting for an agent");
+  assert.deepEqual(got.flow, ["CI running", "CI failed", "5m", {From: "CI queued", To: "Working"}]);
+  assert.deepEqual([got.flowHeld.title, got.flowHeld.status[2], got.flowHeld.text, got.flowHeld.rows.find(r => r[0] === "Commit")[1]], ["Sibling hold", "Ended", "conflict with #566", "a1 into main"]);
+  assert.deepEqual([got.ask[0], got.ask[2], got.ask[3]], ["Waiting on you", "Merge it now?", "Chief"]);
+  assert.equal(got.ci, "5m running", "the host's clock and this Mac's mixed");
+  assert.equal(got.run, "claude"); assert.equal(got.live, false, "ended just now reads as still going");
+});
+test("full send tips: a pointer has to settle, can move onto the tip, and Escape, a press or leaving puts it away; the pin's click still works (issue 767)", async page => {
+  const {s} = await swimTips(page);
+  const bar = laneBar("stage", "Verify"), t = await hoverTip(page, bar);
+  await page.mouse.move(t.box[0] + 30, t.box[1] + 20, {steps: 4}); await page.waitForTimeout(400);
+  assert.ok(await tipOf(page), "it closed under the pointer (WCAG 1.4.13)");
+  await page.mouse.move(4, 4); await page.waitForFunction(() => !document.getElementById("fstip"));
+  await page.waitForTimeout(400);
+  await hoverTip(page, bar);  // a refresh between the pointer leaving and the tip going
+  await page.mouse.move(4, 4); await page.evaluate(s => mc.update({...s, ts: 8, scanned: 8}), s);
+  assert.ok(await tipOf(page), "gone at once"); await page.waitForTimeout(500);
+  assert.equal(await tipOf(page), null, "a refresh kept a tip nobody points at");
+  await page.mouse.move(...t.at); await page.mouse.move(4, 4); await page.waitForTimeout(500);
+  assert.equal(await tipOf(page), null, "passing over a bar opened it");
+  await hoverTip(page, bar);
+  await page.keyboard.press("Escape");
+  assert.equal(await tipOf(page), null);
+  assert.equal(await page.evaluate(() => ui.view), "fullsend", "Escape did more than close the tip");
+  assert.equal(await page.locator(".fslanes").count(), 1, "Escape shut the lanes too");
+  await page.mouse.move(t.at[0] - 1, t.at[1]); await page.waitForTimeout(500);
+  assert.equal(await tipOf(page), null, "it came back before the pointer left the bar");
+  const pin = page.locator(".fslanes button.fspin[aria-label^='Off 4']");
+  await hoverTip(page, ".fslanes button.fspin[aria-label^='Off 4']");
+  await pin.click();
+  assert.equal(await tipOf(page), null, "a press left it over what it opened");
+  assert.equal(await page.evaluate(() => document.activeElement.id), "fsoff-4", "the tip ate the pin's click");
+});
+test("full send tips: a refresh under a still pointer or the keys keeps the tip and its focus, with the new facts; the bar gone, so is the tip (issue 767)", async page => {
+  const {s, now} = await swimTips(page);
+  const el = await page.evaluate(() => [...document.querySelectorAll(".fsl[data-lane=stage] .fsbar")].sort((a, b) => a.getBoundingClientRect().left - b.getBoundingClientRect().left).pop().id);
+  await hoverTip(page, "#" + el);
+  const next = structuredClone(s); next.pucks[2].activity.unshift({ts: now - 5, kind: "ci", step: "ci_green", ok: false, sha: "942fd9cf879a", target: "main", summary: "lint failed", detail: "E501 in app.py"}); next.pucks[2].sig += "n";
+  await page.evaluate(s => mc.update({...s, ts: 9}), next);
+  const t = await tipOf(page);
+  assert.ok(t, "a refresh shut the tip under a still pointer");
+  assert.ok(t.events.includes("lint failed: E501 in app.py (bad)"), JSON.stringify(t.events));
+  assert.equal(await page.getAttribute("#" + el, "aria-describedby"), "fstip");
+  const gone = structuredClone(next); gone.pucks[2].activity = []; gone.pucks[2].sig += "g";
+  await page.evaluate(s => mc.update({...s, ts: 10}), gone);
+  assert.equal(await tipOf(page), null, "a tip with no bar");
+});
+test("full send tips: each lane is one Tab stop, the arrows move along and across, focus opens the tip, and Escape keeps the focus (issue 767)", async page => {
+  await swimTips(page);
+  const at = () => page.evaluate(() => [document.activeElement.closest(".fsl")?.dataset.lane, document.activeElement.id]);
+  for (const lane of ["stage", "chief", "agents", "ci"]) assert.equal(await page.locator(`.fsl[data-lane=${lane}] [data-tip][tabindex="0"], .fsl[data-lane=${lane}] button:not([tabindex])`).count(), 1, lane + " isn't one Tab stop");
+  await page.focus("#fsw-all"); await page.keyboard.press("Tab");
+  const first = await at(); assert.equal(first[0], "stage", "Tab from the zoom didn't reach the first lane");
+  let t = await tipOf(page); assert.ok(t && t.inside, "focus didn't open it");
+  await page.keyboard.press("ArrowLeft");
+  const left = await at(), t2 = await tipOf(page); assert.notEqual(left[1], first[1]); assert.notEqual(t2.when, t.when, "the tip didn't follow the focus");
+  await page.keyboard.press("ArrowDown"); assert.notEqual((await at())[0], "stage");
+  await page.keyboard.press("ArrowUp"); assert.equal((await at())[0], "stage");
+  const el = await at();
+  await page.keyboard.press("Escape");
+  assert.equal(await tipOf(page), null); assert.deepEqual(await at(), el, "Escape dropped the keys");
+  const box = await page.evaluate(() => [document.activeElement.getAttribute("role"), document.activeElement.getAttribute("aria-label"), getComputedStyle(document.activeElement).boxShadow]);
+  assert.ok(box[1] && box[0] === "group" && box[2] !== "none", "a focused bar has no name or ring: " + box);
+});
+test("full send tips: whole on a narrow window and at its edges, over the bar when there's no room under it (issue 767)", async page => {
+  for (const [width, height] of [[480, 800], [900, 700], [1300, 620]]) {
+    await swimTips(page, {width, height});
+    const ids = await page.$$eval(".fslanes [data-tip]", es => es.map(e => e.id));
+    assert.ok(ids.length > 8);
+    const bad = await page.evaluate(ids => ids.filter(id => { const el = document.getElementById(id); el.scrollIntoView({block: "nearest"}); const r = el.getBoundingClientRect(); fsTipHide(); fsTipShow(el, (r.left + r.right) / 2);
+      const t = document.getElementById("fstip"), b = t.getBoundingClientRect(); return !(b.left >= 8 && b.right <= innerWidth - 8 && b.top >= 8 && b.bottom <= innerHeight - 8 && t.scrollWidth <= t.clientWidth + 1) }), ids);
+    assert.deepEqual(bad, [], `cut off at ${width}×${height}`);
+    await page.evaluate(() => { fsTipHide(); ui.fsPick = null });
+  }
+});
+test("full send tips: the fleet's lanes have them, Enter opens the workspace, and a log's words stay words (issue 767)", async page => {
+  const evil = "<img src=x onerror=window.__pwned=1>";
+  const {s} = await swimTips(page, {edit: p => { for (const e of p.activity) if (e.kind === "ci") e.summary = evil; }});
+  const last = await page.evaluate(() => [...document.querySelectorAll(".fsl[data-lane=stage] .fsbar")].sort((a, b) => a.getBoundingClientRect().left - b.getBoundingClientRect().left).pop().id);
+  const t = await hoverTip(page, "#" + last);
+  assert.ok(t.events.includes(evil), JSON.stringify(t.events));
+  assert.equal(await page.evaluate(() => window.__pwned || document.querySelectorAll("#fstip img").length), 0);
+  await page.mouse.move(4, 4);
+  await page.click("#fs-close");  // unpicked: every workspace on one clock
+  const f = await hoverTip(page, ".fsfl[data-fs='plan-c'] .fsbar.off");
+  assert.deepEqual([f.title, f.took, f.offs[0]], ["CI", "1h 15m", "CI pending took 1h 15m, usually 10m"]);
+  await page.focus(".fsfl[data-fs='plan-c'] .fslt > [tabindex='0']"); await page.keyboard.press("Enter");
+  assert.equal(await page.locator(".fsl[data-lane=stage]").count(), 1, "Enter on a fleet bar didn't open its lanes");
+  assert.equal(await tipOf(page), null, "the fleet's tip stayed over the lanes");
 });
 test("full send: with no workspace picked, every workspace is a lane on one clock, who waits on you leads, and what's off is numbered across them (issue 616)", async page => {
   const now = Math.floor(Date.now() / 1000), s = fsSnap(), p = s.pucks[2], q = "Push the local branch, or reset it to the MR?";
