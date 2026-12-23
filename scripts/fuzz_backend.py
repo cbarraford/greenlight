@@ -1314,13 +1314,13 @@ def _state_problems(home: Path) -> list[tuple[str, str]]:
         return [json.loads(x) for x in (home / name).read_text(encoding="utf-8").splitlines()]
 
     def held(entries: dict[str, str]) -> list[str]:
-        """Each worktree's tag; one that holds another's value is named as such, so it never matches."""
-        return [Path(p).name if Path(p).name == tag else f"{Path(p).name} holding {tag}" for p, tag in entries.items()]
+        """Each worktree's tag; a wrong path or another worktree's value is spelled out, so it never matches."""
+        return [tag if p == str(home / "wt" / tag) else f"{p} holding {tag}" for p, tag in entries.items()]
 
     checks: tuple[tuple[str, list[str], Callable[[], list[str]]], ...] = (
         ("goals.json", kept, lambda: held(doc("goals.json"))),
         ("fullsend.json", kept, lambda: held({p: m["name"] for p, m in doc("fullsend.json")["members"].items()})),
-        ("last_agent.json", every, lambda: [Path(p).name for p in doc("last_agent.json")]),
+        ("last_agent.json", every, lambda: held({p: Path(p).name for p in doc("last_agent.json")})),
         ("state/shared.json", every, lambda: doc("state/shared.json")["noted_decisions"]),
         ("decisions.jsonl", every, lambda: [r["key"] for r in lines("decisions.jsonl")]),
         ("journal.jsonl", every, lambda: [r["tag"] for r in lines("journal.jsonl")]),

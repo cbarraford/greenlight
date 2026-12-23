@@ -344,7 +344,7 @@ def test_state_locks_reports_a_shared_slot_a_torn_file_and_a_stuck_writer(monkey
     assert time.monotonic() - began < 30
 
 
-def test_state_locks_reports_a_writer_killed_after_its_last_write_and_swapped_values(monkeypatch: pytest.MonkeyPatch):
+def test_state_locks_reports_a_writer_killed_after_its_last_write_and_misplaced_values(monkeypatch: pytest.MonkeyPatch):
     worker = fuzz_backend.STATE_WORKER
     monkeypatch.setattr(fuzz_backend, "STATE_WORKER", f"{worker}; import os, signal; os.kill(os.getpid(), signal.SIGKILL)")
     killed = fuzz_backend.fuzz_state_locks(seed=1)
@@ -357,6 +357,16 @@ def test_state_locks_reports_a_writer_killed_after_its_last_write_and_swapped_va
                         f"ade_common.set_goal = lambda path, tag: goal(path, {swap})\n"
                         f"fullsend.set_member = lambda path, tag, *a, **k: member(path, {swap}, *a, **k)\n{worker}")
     assert [h["where"] for h in fuzz_backend.fuzz_state_locks(seed=1)] == ["scripts/ade_common.py:set_goal", "scripts/fullsend.py:set_member"]
+
+    # Every worktree is there by name, but under another folder.
+    moved = "path.replace('/wt/', '/elsewhere/')"
+    monkeypatch.setattr(fuzz_backend, "STATE_WORKER", "import ade_common, fullsend, last_agent\n"
+                        "goal, member, note = ade_common.set_goal, fullsend.set_member, last_agent.note\n"
+                        f"ade_common.set_goal = lambda path, tag: goal({moved}, tag)\n"
+                        f"fullsend.set_member = lambda path, *a, **k: member({moved}, *a, **k)\n"
+                        f"last_agent.note = lambda seen: note({{{{{moved}: v for path, v in seen.items()}}}})\n{worker}")
+    assert [h["where"] for h in fuzz_backend.fuzz_state_locks(seed=1)] == [
+        "scripts/ade_common.py:set_goal", "scripts/fullsend.py:set_member", "scripts/last_agent.py:note"]
 
 
 def test_a_writer_that_cannot_start_ends_the_ones_already_running(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
