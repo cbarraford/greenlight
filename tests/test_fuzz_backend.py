@@ -153,6 +153,18 @@ def test_synthetic_security_detection_dwim_and_adopt(monkeypatch: pytest.MonkeyP
     assert any(h["oracle"] == "security" and "adopt._valid_branch" in h["title"] for h in sec_hits)
 
 
+def test_isolated_env_leaves_no_module_pinned_to_a_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Modules that work their paths out from GREENLIGHT_HOME must follow it again afterwards, whichever test runs next."""
+    import autonomy
+    import ws_state
+
+    for name in ("before", "after"):
+        monkeypatch.setenv("GREENLIGHT_HOME", str(tmp_path / name))
+        assert autonomy.STATE == ws_state.STATE == tmp_path / name
+        with fuzz_backend.isolated_env(5) as (home, _):
+            assert autonomy.STATE == ws_state.STATE == home
+
+
 def test_synthetic_process_leak_detection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     class _FakeProc:
         def __init__(self) -> None:

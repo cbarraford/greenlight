@@ -100,6 +100,9 @@ def _tb_where(exc: BaseException, fallback: str) -> str:
     return fallback
 
 
+_UNSET: Any = object()  # the module had no such global: its __getattr__ works the path out from GREENLIGHT_HOME each time
+
+
 def _patch_module_paths(home: Path, tmux_socket: str) -> list[tuple[Any, str, Any]]:
     """Temporarily repoint already-imported module path globals to isolated tempdirs."""
     updates: list[tuple[str, str, Any]] = [
@@ -134,7 +137,7 @@ def _patch_module_paths(home: Path, tmux_socket: str) -> list[tuple[Any, str, An
     for mod_name, attr, new_val in updates:
         mod = sys.modules.get(mod_name)
         if mod is not None and hasattr(mod, attr):
-            saved.append((mod, attr, getattr(mod, attr)))
+            saved.append((mod, attr, vars(mod).get(attr, _UNSET)))
             setattr(mod, attr, new_val)
     return saved
 
@@ -156,7 +159,10 @@ def isolated_env(seed: int) -> Iterator[tuple[Path, str]]:
             yield home, tmux_sock
         finally:
             for mod, attr, old_val in reversed(saved):
-                setattr(mod, attr, old_val)
+                if old_val is _UNSET:  # setting it would pin the module to this home for good
+                    delattr(mod, attr)
+                else:
+                    setattr(mod, attr, old_val)
             diag._leak = prev_leak
             for k, old_v in prev_env.items():
                 if old_v is None:
