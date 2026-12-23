@@ -29,7 +29,8 @@ struct SetupFacts: Equatable {
         if [ -f "$c/scripts/greenlight.py" ]; then
           if [ -L "$c" ]; then p code link; elif [ -e "$c/.git" ]; then p code git; else p code copy; fi
         elif [ -L "$c" ]; then
-          case $(readlink "$c") in "$h/code/current"|"/private$h/code/current") ;; *) p code other;; esac
+          t=$(readlink "$c")
+          if [ "$t" = "$h/code/current" ] || { [ "$os" = Darwin ] && [ "$t" = "/private$h/code/current" ]; }; then :; else p code other; fi
         elif [ -e "$c" ]; then p code other; fi
         stub=
         if [ "$os" = Darwin ]; then t=$(xcode-select -p) && [ -d "$t" ] || stub=1; fi
@@ -156,13 +157,15 @@ func appleTools(_ exists: (String) -> Bool = FileManager.default.fileExists) -> 
     exists("/Library/Developer/CommandLineTools/usr/bin/python3") || exists("/var/db/xcode_select_link")
 }
 /// This Mac's Python for what's started without a shell.
-func localPython(exists: ((String) -> Bool)? = nil) -> String? {
+func localPython(home: String = NSHomeDirectory(), exists: ((String) -> Bool)? = nil) -> String? {
+    let full = { (p: String) in p.hasPrefix("~/") ? home + p.dropFirst(1) : p }
     let binOk = exists ?? isExecutableBinary
     let fileOk = exists ?? { FileManager.default.fileExists(atPath: $0) }
+    let hasApple = appleTools(fileOk)
     let saved = localPythonPath(), d = pythonDir(on: "local")
-    return ((saved.isEmpty ? [] : [saved]) + (d.isEmpty ? [] : [d + "/python3"]) + ["/opt/homebrew/bin/python3", "/usr/local/bin/python3"]
-            + (appleTools(fileOk) ? ["/usr/bin/python3"] : []))
-        .first(where: binOk)
+    let cands = (saved.isEmpty ? [] : [full(saved)]) + (d.isEmpty ? [] : [full(d) + "/python3"])
+        + ["/opt/homebrew/bin/python3", "/usr/local/bin/python3"] + (hasApple ? ["/usr/bin/python3"] : [])
+    return cands.first { ($0 != "/usr/bin/python3" || hasApple) && binOk($0) }
 }
 
 let bundledBackend = Bundle.main.url(forResource: "backend.tar", withExtension: "gz")
@@ -175,13 +178,9 @@ func waitsForSetup(_ remote: String, server: String = host, bundled: Bool = bund
     guard bundled, remote.contains("python3 \(shellPath(code))/scripts") else { return false }
     let full = { (p: String) in p.hasPrefix("~/") ? home + p.dropFirst(1) : p }
     let fileOk = exists ?? { FileManager.default.fileExists(atPath: $0) }
-    let binOk = exists ?? isExecutableBinary
     if isLocalHost(server), !fileOk(full(code) + "/scripts/greenlight.py") { return true }
-    if appleTools(fileOk) { return false }
-    let saved = localPythonPath(), dir = pythonDir(on: "local")
-    if !saved.isEmpty && binOk(full(saved)) { return false }
-    if !dir.isEmpty && binOk(full(dir) + "/python3") { return false }
-    return !["/opt/homebrew/bin", "/usr/local/bin"].contains { binOk($0 + "/python3") }
+    // Only trust a probe-verified Python or standard macOS prefixes — not unverified SetupFacts.dirs before a probe.
+    return !appleTools(fileOk) && localPython(home: home, exists: exists) == nil
 }
 
 /// Greenlight has to be somewhere it can stay: macOS runs a fresh download from a random read-only copy, and a disk image goes away.
@@ -209,7 +208,10 @@ final class SetupState: ObservableObject {
     var close: () -> Void = {}
     var reopen: () -> Void = {}
 
-    deinit { clearPending() }
+    deinit {
+        if let p = activeProcess, p.isRunning { p.terminate() }
+        clearPending()
+    }
 
     private func clearPending() {
         timeoutItem?.cancel(); timeoutItem = nil
@@ -265,17 +267,25 @@ final class SetupState: ObservableObject {
 
     /// Unpacks the archive on stdin and runs its own update.py: `install`, then `swap --fresh`, which refuses to touch a checkout,
     /// a copy, or an already-active managed install. The first scan is for the dashboard; it can fail or time out without undoing an install.
+    /// Step budgets sum to 175s (15 + 45 + 85 + 30) < installDeadline (180s).
     static let boot = """
-    import base64, binascii, glob, json, os, subprocess, sys, tarfile, tempfile
-    def run(script, *args, timeout=120):
+    import base64, binascii, glob, json, os, subprocess, sys, tarfile, tempfile, zlib
+    STEP_LIMIT = float(os.environ.get("GREENLIGHT_SETUP_TIMEOUT") or 85)
+    SCAN_LIMIT = float(os.environ.get("GREENLIGHT_SETUP_SCAN_TIMEOUT") or 30)
+    def run(script, *args, timeout=45):
         try:
-            p = subprocess.run([sys.executable, script, *args], capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=timeout)
+            p = subprocess.run([sys.executable, script, *args], capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=min(timeout, STEP_LIMIT))
         except subprocess.TimeoutExpired:
             return {"ok": False, "reason": "timeout", "detail": f"{args[0] if args else os.path.basename(script)} timed out"}
         try:
-            return json.loads(p.stdout)
+            data = json.loads(p.stdout)
         except ValueError:
             return {"ok": False, "reason": "crashed", "detail": p.stderr[-2000:]}
+        if not isinstance(data, dict):
+            return {"ok": False, "reason": "crashed", "detail": "unexpected updater output"}
+        if p.returncode != 0 and data.get("ok") is not False:
+            return {"ok": False, "reason": "crashed", "detail": p.stderr[-2000:] or f"exit {p.returncode}"}
+        return data
     def main(tmp):
         tar = os.path.join(tmp, "backend.tar.gz")
         try:
@@ -283,25 +293,27 @@ final class SetupState: ObservableObject {
                 f.write(base64.b64decode("".join(sys.stdin.read().split()), validate=True))
             with tarfile.open(tar) as t:
                 t.extractall(tmp, filter="data")
-        except (OSError, ValueError, binascii.Error, tarfile.TarError) as e:
+        except (OSError, EOFError, ValueError, binascii.Error, tarfile.TarError, zlib.error) as e:
             return {"ok": False, "reason": "bad_archive", "detail": str(e)}
         found = glob.glob(os.path.join(tmp, "greenlight-*", "scripts", "update.py"))
         if not found:
             return {"ok": False, "reason": "bad_archive", "detail": "update.py missing from archive"}
         update = found[0]
-        st = run(update, "status")
-        if st.get("ok") is False or "managed" not in st:
+        st = run(update, "status", timeout=15)
+        if st.get("ok") is False:
             return st
+        if "managed" not in st:
+            return {"ok": False, "reason": "crashed", "detail": "status had no managed field"}
         kind = st["managed"]
         if kind not in ("none", "versions") or (kind == "versions" and st.get("current")):
             return {"ok": False, "reason": "already_installed" if kind == "versions" else "managed", "detail": str(st.get("current") or kind)}
-        r = run(update, "install", tar)
+        r = run(update, "install", tar, timeout=45)
         if r.get("ok"):
-            r = run(update, "swap", "--fresh", r["version"])
+            r = run(update, "swap", "--fresh", "--wait", "15", r["version"], timeout=85)
         if r.get("ok"):
             try:
                 subprocess.run([sys.executable, os.path.join(os.path.expanduser(os.environ["GREENLIGHT_SKILL"]), "scripts", "greenlight.py"), "scan"],
-                               capture_output=True, stdin=subprocess.DEVNULL, timeout=45)
+                               capture_output=True, stdin=subprocess.DEVNULL, timeout=SCAN_LIMIT)
             except (OSError, subprocess.SubprocessError):
                 pass
         return r

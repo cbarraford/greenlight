@@ -22,7 +22,7 @@ def _extract_boot() -> str:
     return re.sub(r"^    ", "", m.group(1), flags=re.M).replace("\\\\", "\\")
 
 
-def _make_archive(version: str = "1.0.0", *, include_update: bool = True, broken_scan: str = "", crash_status: bool = False) -> bytes:
+def _make_archive(version: str = "1.0.0", *, include_update: bool = True, broken_scan: str = "", update_override: str = "") -> bytes:
     """Build an in-memory release-shaped greenlight-backend tarball using the real scripts/update.py."""
     buf = io.BytesIO()
     prefix = f"greenlight-backend-{version}"
@@ -37,9 +37,7 @@ def _make_archive(version: str = "1.0.0", *, include_update: bool = True, broken
         add("scripts/diag.py", (ROOT / "scripts/diag.py").read_bytes())
         add("scripts/greenlight.py", (broken_scan or "import sys\n").encode())
         if include_update:
-            upd = (ROOT / "scripts/update.py").read_bytes()
-            if crash_status:
-                upd = b"import sys\nprint('boom', file=sys.stderr)\nsys.exit(1)\n"
+            upd = update_override.encode() if update_override else (ROOT / "scripts/update.py").read_bytes()
             add("scripts/update.py", upd)
         # update.py's smoke test runs diag.py doctor --quick which imports _gl
         for p in sorted((ROOT / "scripts/_gl").glob("*.py")):
@@ -47,10 +45,11 @@ def _make_archive(version: str = "1.0.0", *, include_update: bool = True, broken
     return buf.getvalue()
 
 
-def _run_boot(tmp_path: Path, payload: bytes) -> dict:
+def _run_boot(tmp_path: Path, payload: bytes, extra_env: dict[str, str] | None = None) -> dict:
     env = os.environ | {
         "GREENLIGHT_HOME": str(tmp_path / "gl"),
         "GREENLIGHT_SKILL": str(tmp_path / "skill"),
+        **(extra_env or {}),
     }
     p = subprocess.run(
         [sys.executable, "-I", "-c", _extract_boot()],
@@ -91,13 +90,40 @@ def test_boot_bad_archive_and_missing_update_return_clean_json(tmp_path: Path):
     corrupt = _run_boot(tmp_path, b"not a tar.gz")
     assert corrupt["ok"] is False and corrupt["reason"] == "bad_archive"
 
+    # Truncated valid gzip tarball raises EOFError/zlib.error during member extraction
+    valid = _make_archive("1.0.0")
+    truncated = _run_boot(tmp_path, valid[: len(valid) // 2])
+    assert truncated["ok"] is False and truncated["reason"] == "bad_archive"
+
     missing = _run_boot(tmp_path, _make_archive(include_update=False))
     assert missing["ok"] is False and missing["reason"] == "bad_archive" and "update.py" in missing["detail"]
 
 
-def test_boot_surfaces_update_status_crash(tmp_path: Path):
-    res = _run_boot(tmp_path, _make_archive(crash_status=True))
+def test_boot_surfaces_update_status_crash_and_malformed_status(tmp_path: Path):
+    res = _run_boot(tmp_path, _make_archive(update_override="import sys\nprint('boom', file=sys.stderr)\nsys.exit(1)\n"))
     assert res["ok"] is False and res["reason"] == "crashed" and "boom" in res["detail"]
+
+    # A status response claiming {"ok": true} without a managed field must never be treated as installed
+    bogus = _run_boot(tmp_path, _make_archive(update_override="print('{\"ok\": true}')\n"))
+    assert bogus["ok"] is False and bogus["reason"] == "crashed" and "managed" in bogus["detail"]
+
+
+def test_boot_timeouts_on_updater_and_post_swap_scan(tmp_path: Path):
+    hung_status = _run_boot(
+        tmp_path / "status_timeout",
+        _make_archive(update_override="import time\ntime.sleep(10)\n"),
+        extra_env={"GREENLIGHT_SETUP_TIMEOUT": "0.3"},
+    )
+    assert hung_status["ok"] is False and hung_status["reason"] == "timeout"
+
+    # A hanging post-swap scan times out cleanly without undoing the install
+    hung_scan = _run_boot(
+        tmp_path / "scan_timeout",
+        _make_archive("1.0.0", broken_scan="import time\ntime.sleep(10)\n"),
+        extra_env={"GREENLIGHT_SETUP_SCAN_TIMEOUT": "0.3"},
+    )
+    assert hung_scan["ok"] is True and hung_scan["current"] == "1.0.0"
+    assert (tmp_path / "scan_timeout" / "skill" / "VERSION").read_text().strip() == "1.0.0"
 
 
 def test_boot_leaves_existing_checkout_copy_and_unrelated_link_alone(tmp_path: Path):

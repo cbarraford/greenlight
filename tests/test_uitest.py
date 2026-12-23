@@ -1455,9 +1455,11 @@ def verify_setup(ui1: uitest.UITestSession, shot_dir: Path) -> None:
             time.sleep(0.15)
         return r
 
+    def tag(facts: str) -> str:
+        return "".join(f"GLSETUP {ln}\n" for ln in facts.splitlines() if ln) + "GLSETUP end yes\n" if facts else ""
+
     def found(facts: str, **more) -> dict:
-        tagged = "".join(f"GLSETUP {ln}\n" for ln in facts.splitlines() if ln) + "GLSETUP end yes\n" if facts else ""
-        ui1.action("setup", stage="check", open=True, archive=str(archive), facts=tagged, **more)
+        ui1.action("setup", stage="check", open=True, archive=str(archive), facts=tag(facts), **more)
         return until("checked", lambda r: not r["busy"])
 
     def click(tag: str) -> None:
@@ -1490,7 +1492,7 @@ def verify_setup(ui1: uitest.UITestSession, shot_dir: Path) -> None:
     r = found("")
     assert r["error"] and r["detail"] and not r["canInstall"], r
     shot("no-answer")
-    ui1.action("setup", stage="check", open=True, facts="".join(f"GLSETUP {ln}\n" for ln in ready.splitlines() if ln) + "GLSETUP end yes\n", secs=3)
+    ui1.action("setup", stage="check", open=True, facts=tag(ready), secs=3)
     until("checking", lambda r: r["busy"] and not r["error"])
     shot("checking")
     until("checked", lambda r: not r["busy"])

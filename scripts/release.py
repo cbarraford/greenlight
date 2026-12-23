@@ -136,16 +136,32 @@ def blobs(shas: list[str], root: Path = ROOT) -> list[bytes]:
     return data
 
 
-def backend(ver: str, out: Path, root: Path = ROOT) -> dict[str, Any]:
-    """HEAD's backend files under greenlight-<v>/, plus VERSION: read from the commit (uncommitted edits stay out), sorted,
-    owned by root, dated by the commit, and gzipped without a timestamp. The tar is the same for a commit on any machine;
-    the gzip bytes are too wherever zlib is the same build (the CI runner)."""
+def _worktree_entries(root: Path) -> list[tuple[str, bytes, int]]:
+    rows: list[tuple[str, bytes, int]] = []
+    for item in BACKEND:
+        p = root / item.rstrip("/")
+        if p.is_file() and not p.is_symlink():
+            rows.append((item.rstrip("/"), p.read_bytes(), p.stat().st_mode))
+        elif p.is_dir() and not p.is_symlink():
+            rows.extend((f.relative_to(root).as_posix(), f.read_bytes(), f.stat().st_mode)
+                        for f in sorted(p.rglob("*")) if f.is_file() and not f.is_symlink() and "__pycache__" not in f.parts)
+    return sorted(rows, key=lambda r: r[0])
+
+
+def backend(ver: str, out: Path, root: Path = ROOT, worktree: bool = False) -> dict[str, Any]:
+    """HEAD's backend files under greenlight-<v>/, plus VERSION: read from the commit (uncommitted edits stay out;
+    `worktree=True` packs the files on disk for gitless test mirrors), sorted, owned by root, dated by the commit,
+    and gzipped without a timestamp. The tar is the same for a commit on any machine; the gzip bytes are too wherever
+    zlib is the same build (the CI runner)."""
     if not update.VERSION_RE.fullmatch(ver):
         raise ReleaseError(f"bad version {ver!r}")
-    when = int(git("log", "-1", "--format=%ct", root=root))
+    if worktree:
+        when, entries = 0, _worktree_entries(root)
+    else:
+        when = int(git("log", "-1", "--format=%ct", root=root))
+        files = committed(root)
+        entries = [(path, data, mode) for (path, mode, _), data in zip(files, blobs([b for _, _, b in files], root))]
     top = f"greenlight-{ver}"
-    files = committed(root)
-    entries = [(path, data, mode) for (path, mode, _), data in zip(files, blobs([b for _, _, b in files], root))]
     raw = io.BytesIO()
     with tarfile.open(fileobj=raw, mode="w", format=tarfile.PAX_FORMAT) as tf:
         for rel, data, mode in [*entries, ("VERSION", f"{ver}\n".encode(), 0o644)]:
@@ -267,6 +283,7 @@ def parser() -> argparse.ArgumentParser:
     b = sub.add_parser("backend")
     b.add_argument("--version", required=True)
     b.add_argument("--out", required=True)
+    b.add_argument("--worktree", action="store_true", help="pack backend files from disk (for gitless test mirrors)")
     f = sub.add_parser("feed")
     for k in ("--channel", "--version", "--commit", "--app", "--backend", "--base-url", "--out"):
         f.add_argument(k, required=True)
@@ -299,7 +316,7 @@ def run(a: argparse.Namespace) -> dict[str, Any]:
     if a.cmd == "version":
         return version(a.channel, a.ref)
     if a.cmd == "backend":
-        return backend(a.version, Path(a.out))
+        return backend(a.version, Path(a.out), worktree=a.worktree)
     if a.cmd == "feed":
         return feed(a)
     if a.cmd == "verify":

@@ -38,8 +38,9 @@ Built in `app/Sources/Setup.swift`. Only an app that carries a backend does any 
   It prints one block of commands for what's missing: Homebrew on a Mac, apt on Debian, Ubuntu, and other `apt-get` systems, nothing for other systems.
   `.github/workflows/clean-install.yml` runs the Mac's from nothing every week. The Linux ones were run by hand in clean Ubuntu 24.04
   and 22.04 containers.
-- **Installing** sends `Resources/backend.tar.gz` to that host, runs its own `update.py install` and `swap`, then a first scan. A checkout,
-  a copy, a link or anything else at the skill path is left alone, and the window says so.
+- **Installing** sends `Resources/backend.tar.gz` to that host, runs its own `update.py install` and `swap --fresh`, then a bounded first
+  scan (a failed or timed-out scan doesn't undo the install). A checkout, a copy, a link, an already-active managed install, or anything
+  else at the skill path is left alone, and the window says so.
 - **Which Python**: when the host's plain `python3` is too old, the app remembers the folder of the one it found and puts it first in
   `PATH` for every later command there (`pythonPath`).
 - **Before setup**, commands for this Mac's scripts fail at once with a reason (`waitsForSetup`).

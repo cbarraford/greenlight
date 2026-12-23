@@ -93,6 +93,10 @@ func checkSetup(check: (String, Bool) -> Void) {
           pythonDir(on: "local").isEmpty && localPythonPath() == "/h/.pyenv/shims/python3"
           && localPython(exists: ["/h/.pyenv/shims/python3", apple, "/var/db/xcode_select_link"].contains) == "/h/.pyenv/shims/python3"
           && !waits(run, [scripts, "/h/.pyenv/shims/python3"]))
+    // Persisted /usr/bin/python3 still respects appleTools() if Command Line Tools are later removed
+    setLocalPythonPath(apple)
+    check("setup: persisted /usr/bin/python3 is rejected once Command Line Tools are absent",
+          localPython(exists: [apple].contains) == nil && waits(run, [scripts, apple]))
     // Negative probe clears stale localPythonPath
     localUi.executor = MockExecutor { _, _, _ in RPCResult(stdout: "\(SetupFacts.tag)os Darwin\n\(SetupFacts.tag)oldpython /usr/bin/python3\n\(SetupFacts.tag)end yes\n", exitCode: 0) }
     localUi.check(on: "local")
@@ -166,8 +170,9 @@ func checkSetup(check: (String, Bool) -> Void) {
     var gotNil = false
     hung.check(on: "box") { gotNil = ($0 == nil) }
     let deadline = Date().addingTimeInterval(3)
-    while !hung.busy.isEmpty && Date() < deadline { RunLoop.current.run(until: Date().addingTimeInterval(0.05)) }
-    hex.proc?.waitUntilExit()
-    check("setup: a hanging probe times out, terminates the child, and clears busy",
-          hung.busy.isEmpty && gotNil && hung.detail.contains("Timed out") && hex.proc?.isRunning == false)
+    while (!hung.busy.isEmpty || hex.proc?.isRunning == true) && Date() < deadline { RunLoop.current.run(until: Date().addingTimeInterval(0.05)) }
+    let killed = hex.proc?.isRunning == false && hex.proc?.terminationReason == .uncaughtSignal
+    if let p = hex.proc, p.isRunning { p.terminate(); p.waitUntilExit() }
+    check("setup: a hanging probe times out, terminates the child within deadline, and clears busy",
+          hung.busy.isEmpty && gotNil && hung.detail.contains("Timed out") && killed)
 }

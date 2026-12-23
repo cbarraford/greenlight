@@ -281,23 +281,12 @@ func sshTest() -> Never {
             try? fm.createSymbolicLink(atPath: link, withDestinationPath: checkout)
             try? fm.removeItem(atPath: out)
         }
-        let packPy = """
-        import io, os, sys, tarfile
-        root, ver, dest = sys.argv[1], sys.argv[2], sys.argv[3]
-        os.makedirs(os.path.dirname(dest), exist_ok=True)
-        with tarfile.open(dest, "w:gz") as tf:
-            for item in ("scripts", "lifecycles", "prompts", "examples", "SKILL.md", "README.md", "LICENSE"):
-                p = os.path.join(root, item)
-                if os.path.exists(p):
-                    tf.add(p, arcname=f"greenlight-{ver}/{item}", filter=lambda ti: None if "__pycache__" in ti.name.split("/") or ti.issym() or ti.islnk() else ti)
-            v = (ver + "\\n").encode()
-            ti = tarfile.TarInfo(f"greenlight-{ver}/VERSION"); ti.size = len(v)
-            tf.addfile(ti, io.BytesIO(v))
-        """
-        let tgz = out + "/greenlight-backend-main-1-abcdef0.tar.gz"
-        let packed = Subprocess.runBounded(exe: "/usr/bin/env", args: ["python3", "-c", packPy, checkout, "main-1-abcdef0", tgz], timeout: 60)
+        var packArgs = ["python3", checkout + "/scripts/release.py", "backend", "--version", "main-1-abcdef0", "--out", out]
+        if !fm.fileExists(atPath: checkout + "/.git") { packArgs.append("--worktree") }
+        let packed = Subprocess.runBounded(exe: "/usr/bin/env", args: packArgs, timeout: 60)
+        check("setup: release.py packs the backend archive", packed.exitCode == 0, packed.stderrTail)
         let ui = SetupState()
-        ui.archive = URL(fileURLWithPath: tgz)
+        ui.archive = URL(fileURLWithPath: out + "/greenlight-backend-main-1-abcdef0.tar.gz")
         ui.check(); spin(until: { ui.busy.isEmpty })
         check("setup: a host with a checkout keeps it", ui.facts?.installed == true && !ui.canInstall, "\(packed.stderrTail) \(String(describing: ui.facts)) \(ui.error) \(ui.detail)")
         _ = unlink(link)
