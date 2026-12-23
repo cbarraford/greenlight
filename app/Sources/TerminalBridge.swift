@@ -260,6 +260,7 @@ extension App {
             }
 
         case .up:
+            pageFloor("greenlight", of: basementOwner(termId(web)) ?? primaryCenter)
             goUp(from: web)  // Jump › Greenlight Center
 
         case .localName(let name):  // the sidebar's Rename on this Mac

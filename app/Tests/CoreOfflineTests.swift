@@ -656,7 +656,7 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
           accents.map(\.id) == ["signal", "teal", "graphite"] && migratedAccent("2AC3DE") == "teal" && migratedAccent("7aa2f7") == "teal"
           && migratedAccent("BD93F9") == "teal" && migratedAccent("9ECE6A") == "signal" && migratedAccent("F5A524") == "signal" && migratedAccent(nil) == "signal")
     check("config: appearance is one setting for every window: System leaves NSApp's own, Light and Dark override it",
-          App.appearances.map(\.0) == ["auto", "light", "dark"] && Floors.levels.map(\.1) == ["Center", "Basement", "Pipe"])
+          App.appearances.map(\.0) == ["auto", "light", "dark"] && Floors.levels.map(\.1) == ["Tower", "Center", "Basement", "Pipe"])
     ud.set("gemini-4-neon", forKey: "testSavedModel")
     check("config: savedModel migrates legacy gemini-4-neon id", savedModel("testSavedModel", fallback: "codex") == "gemini-4-neon-medium")
     do {
@@ -1061,6 +1061,10 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
         guard case .park(let name, let on, let h)? = DashboardCommand.decode(b) else { return [] }
         return [name, on ? "on" : "off", h ?? "nil"]
     }
+    if case .floor(let at)? = DashboardCommand.decode(["cmd": "floor", "at": "tower"]), at == "tower",
+       DashboardCommand.decode(["cmd": "floor", "at": "pipe"]) == nil, case .newGoal? = DashboardCommand.decode(["cmd": "newGoal"]) {
+        check("Tower: the page reports only its own two floors", true)
+    } else { check("Tower: the page reports only its own two floors", false) }
     if case .answer(_, _, _, _, _, let h)? = DashboardCommand.decode(["cmd": "answer", "name": "ws", "text": "yes", "host": "local"]),
        case .ask(_, _, _, _, _, let k)? = DashboardCommand.decode(["cmd": "ask", "name": "ws"]) {
         check("bridge: an answer carries the copy's host, and a question asked of a one-host snapshot none", h == "local" && k == nil)

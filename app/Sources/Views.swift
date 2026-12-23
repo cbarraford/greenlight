@@ -929,6 +929,7 @@ struct ChatView: View, Looked {
             }
             .padding(DS.Space.s4)
             .background { composerBox }
+            .onChange(of: c.typeTick) { typing = true }
             .onChange(of: c.hq == nil) { if c.hq == nil { typing = true } }  // ⌃R closed: back to the field
             if c.hp >= 0 {
                 Text("History \(c.hp + 1) of \(c.walk.count)\(c.hsaved.isEmpty ? "" : " starting “\(c.hsaved.prefix(32))”") · ↑ older · ↓ newer\(c.vim ? "" : " · esc back to your draft")").font(ui(DS.TypeRole.caption)).foregroundColor(dim)

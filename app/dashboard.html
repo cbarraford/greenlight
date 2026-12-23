@@ -737,6 +737,41 @@ main.fsmode{overflow:hidden}
   .fsv .fsrow .fsseg span.c.s-needs::after{background:var(--ds-status-needs-solid)} .fsv .fsrow .fsseg span.c.s-crashed::after{background:var(--ds-status-crashed-solid)}
   .fsv .fsrow .fsseg span.c.s-working::after{background:var(--ds-status-working-solid)} .fsv .fsrow .fsseg span.c.s-your-move::after{background:var(--ds-status-your-move-solid)}
 }
+/* Tower (DESIGN.md §10.19a): your goals, the floor above Center */
+.twnew{flex-shrink:0} .bar:not(.tower) .twnew,.bar.tower :is(.title,.seg){display:none}
+main.twmode{background:var(--ds-bg-canvas)}
+.tw{container-type:inline-size;box-sizing:border-box;width:100%;max-width:1200px;margin:0 auto;padding:var(--ds-space-24) var(--ds-space-24) var(--ds-space-48);color:var(--ds-fg-default)}
+.tw h1,.tw h2,.tw h3,.tw p,.tw ul{margin:0;padding:0} .tw ul{list-style:none}
+.twcrumb{margin:0 0 var(--ds-space-8) calc(-1 * var(--ds-space-8))}
+.twhead{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:var(--ds-space-12) var(--ds-space-24)} .twhead>div:first-child{min-width:0}
+.twhead h1{font:var(--ds-type-title);letter-spacing:var(--ds-type-title-track);overflow-wrap:anywhere} .twhead p{font:var(--ds-type-body);color:var(--ds-fg-muted)}
+.twconf{display:flex;flex-direction:column;align-items:flex-end;gap:var(--ds-space-4);font:var(--ds-type-label);color:var(--ds-fg-muted)} .twconf>div{display:flex;align-items:center;gap:var(--ds-space-8)} .twhead .twconf p{max-width:320px;font:var(--ds-type-caption);text-align:right}
+.twacts{display:flex;flex-wrap:wrap;align-items:center;gap:var(--ds-space-8)}
+.twcards{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,320px),1fr));gap:var(--ds-space-12);margin-top:var(--ds-space-24)}
+.twcard{display:flex;flex-direction:column;gap:var(--ds-space-4);min-width:0;padding:var(--ds-space-16);border:1px solid var(--ds-border-subtle);border-radius:var(--ds-radius-md);background:var(--ds-bg-surface)}
+.twcard h3{font:var(--ds-type-title-sm);overflow-wrap:anywhere} .twcard p{font:var(--ds-type-body-copy);color:var(--ds-fg-muted);overflow-wrap:anywhere} .twcard .twdue{color:var(--ds-fg-default)} .twcard .twacts{margin-top:auto;padding-top:var(--ds-space-8)}
+.twhold{display:flex;align-items:center;gap:var(--ds-space-8);min-width:0;font:var(--ds-type-label);color:var(--ds-status-needs-fg)} .twhold.land{color:var(--ds-status-your-move-fg)} .twhold .ic{flex-shrink:0} .twhold span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.twall{margin-top:var(--ds-space-8)}
+.twt{width:100%;margin-top:var(--ds-space-16);border-collapse:collapse;table-layout:fixed;font:var(--ds-type-body)}
+.twt th{height:32px;padding:0 var(--ds-space-8);font:var(--ds-type-label);color:var(--ds-fg-muted);text-align:left;border-bottom:1px solid var(--ds-border-subtle)}
+.twt td{padding:var(--ds-space-8);vertical-align:middle;border-bottom:1px solid var(--ds-border-subtle);color:var(--ds-fg-muted)} .twt tbody tr:last-child td{border-bottom:0}
+.twt th:nth-child(2){width:120px} .twt th.twc-done{width:172px} .twt th.twc-by{width:136px} .twt .twc-at{width:64px;text-align:right;font-variant-numeric:tabular-nums}
+.twt.parts th:nth-child(2){width:38%} .twt.parts th:nth-child(3){width:120px}
+.twrow:hover td{background:var(--ds-element-rest)}
+.twname{display:block;max-width:100%;padding:0;border:0;background:none;font:var(--ds-type-strong);color:var(--ds-fg-default);text-align:left;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;border-radius:var(--ds-radius-xs)} .twname:focus-visible{outline:none;box-shadow:var(--ds-ring)}
+.twsay{color:var(--ds-fg-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.twdone{display:flex;align-items:center;gap:var(--ds-space-8);font:var(--ds-type-label);color:var(--ds-fg-muted);font-variant-numeric:tabular-nums;white-space:nowrap}
+.twbar{display:flex;flex:0 0 64px;gap:2px} .twbar i{flex:1;height:3px;border-radius:var(--ds-radius-full);background:var(--ds-border-default)} .twbar i.d{background:var(--ds-fg-muted)} .twbar i.c{background:var(--ds-status-needs-solid)}
+.twdrive{display:flex;flex-wrap:wrap;align-items:center;gap:var(--ds-space-4)}
+.pill.tw-needs{background:var(--ds-status-needs-solid);color:var(--ds-status-needs-on-solid)} .pill.tw-off{background:var(--red-tint);color:var(--red-ink)} .pill.tw-move{background:var(--yellow-tint);color:var(--yellow-ink)}
+.twrest{display:flex;flex-wrap:wrap;align-items:center;gap:var(--ds-space-4);padding:var(--ds-space-8)!important;font:var(--ds-type-body);color:var(--ds-fg-muted)}
+.twsec{margin-top:var(--ds-space-24)} .twsec h2{display:flex;align-items:center;gap:var(--ds-space-8);font:var(--ds-type-label);color:var(--ds-fg-muted)}
+.twship{display:flex;flex-wrap:wrap;gap:var(--ds-space-8) var(--ds-space-24);margin-top:var(--ds-space-8)!important} .twship li{display:flex;align-items:center;gap:var(--ds-space-8);min-width:0;font:var(--ds-type-body)} .twship .ic{flex-shrink:0;color:var(--ds-fg-muted)} .twship li span:nth-of-type(1){overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.twcalls li{display:flex;align-items:center;justify-content:space-between;gap:var(--ds-space-16);padding:var(--ds-space-8) 0;border-bottom:1px solid var(--ds-border-subtle)} .twcalls li:last-child{border-bottom:0} .twcalls div{min-width:0} .twcalls b{display:block;font:var(--ds-type-body);overflow-wrap:anywhere} .twcalls span{font:var(--ds-type-label)} .twcalls .btn{flex-shrink:0}
+.twnone{display:flex;flex-direction:column;align-items:center;gap:var(--ds-space-8);padding:var(--ds-space-48) 0;text-align:center} .twnone .ic{color:var(--ds-fg-faint)} .twnone h2{font:var(--ds-type-title-sm)} .twnone p{font:var(--ds-type-body-copy);color:var(--ds-fg-muted)}
+@container (max-width:860px){.twt:not(.parts) .twc-done{display:none}}
+@container (max-width:640px){.twt .twc-at{display:none} .twconf{align-items:flex-start} .twhead .twconf p{text-align:left}}
+@container (max-width:520px){.twt:not(.parts) .twc-by{display:none}}
 .fsnone{margin:0;padding:var(--sp-3) 0;font:var(--ds-type-body);color:var(--ds-fg-muted)}
 .fsempty{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:var(--sp-2);text-align:center;padding:var(--sp-5)}
 .fsempty .ehx{color:var(--ds-fg-faint)}
@@ -1943,9 +1978,10 @@ function footFit(f, steps = ["tight", "tighter", "tightest"], force = false){
 const WIN_ID = new URLSearchParams(location.search).get("win") || "main";
 const WIN_SCOPED_KEYS = new Set(["view", "listBy", "agentsFolded", "fsLog", "fsLogH", "fsFold", "gl.diff.compare"]);
 function winKey(k){ return WIN_ID !== "main" && WIN_SCOPED_KEYS.has(k) ? `w:${WIN_ID}:${k}` : k }
-const VIEWS = ["overview", "list", "fullsend"];
+const SEGS = ["overview", "list", "fullsend"], VIEWS = ["tower", ...SEGS];  // SEGS: Center's own views, its bar's segments. Tower is the floor above, picked in the floor bar
 const ui = {view: VIEWS.includes(localGet("view")) ? localGet("view") : "overview",  // a view no longer offered (the old CI or tasks view) opens on Overview
   fsing: {}, fsTwinOf: {}, fsSel: null, fsFilter: "all", fsWin: null, fsCardWin: null, fsRanges: {}, fsDrag: null, fsLogOpen: localGet("fsLog") !== "0", fsPb: null, fsFleetTop: null, fsFold: fsFoldGet(), fsH: (n => Number.isFinite(n) && n > 0 ? n : 0)(Number(localGet("fsLogH"))), fsConfPending: null, fsConfSeq: 0, fsConfGen: 0, fsConfPop: false, fsConfDrag: null,  // full send: handed to Chief, not yet in a snapshot (as parking); the Full send view's selected row, log filter and confidence dial
+  goal: null, towerAll: false, seg: SEGS.includes(localGet("seg")) ? localGet("seg") : "overview", floorSaid: null,  // Tower: the goal opened (a workspace of it), all of Chief's calls shown; the Center view to come back down to; the floor last told to the app
   goaling: null,  // a goal edit on its way (g)
   listBy: localGet("listBy") || "state", listOnly: null, paths: null, showDone: false, showParked: false, parking: {}, parkSet: {}, acting: {}, agentsFolded: localGet("agentsFolded") === "1", q: "", snap: null, page: null, at: 0, ask: {}, answering: null, fullAsk: {}, picked: new Set(), out: null, stage: null, copiedSid: null, copiedSidTimer: 0};
 const CONN = {tries: 0, last: 0, failed: false, t: 0};  // no snapshot yet: after 15s say so, and offer Retry
@@ -2349,6 +2385,7 @@ function bellSvg(px, fill){ return icon(fill ? "bell-fill" : "bell", px, "") }  
 const inRepos = w => !!(ui.repoSet && w.repo && ui.repoSet.has(w.repo));
 const viewPaths = () => ui.paths && [...new Set([...ui.paths, ...arr(ui.snap?.pucks).filter(inRepos).map(p => p.path),
   ...arr(ui.snap?.trees).filter(w => inRepos({repo: w.project})).map(w => w.path)])];
+const onBoard = () => SEGS.includes(ui.view) && ui.view !== "fullsend";  // the views that show the hexes' workspaces: Overview and List
 const inView = p => !ui.paths || (ui.pathSet && ui.pathSet.has(p.path)) || (p.path && pathInDirs(normWsPath(p.path), ui.dirs)) || inRepos(p) || (ui.repoSet && ui.treeRepoByPath && ui.repoSet.has(ui.treeRepoByPath.get(p.path)));
 function shown(){  // the workspaces in the picked project (all of them when none is picked), minus "(parked)" ones unless shown
   const fs = fsKeys(), view = wsKeys(inView);
@@ -2531,7 +2568,7 @@ function searchKey(e){  // Esc clears the search, then leaves the field; Enter o
     e.preventDefault(); e.stopPropagation();  // the field's own: never also backs out of a stack or a page
     if (e.target.value) setSearch(""); else e.target.blur();
   } else if (e.key === "Enter" && !e.isComposing && e.keyCode !== 229 && searching() && SEARCH.top) {  // 229: WebKit's Enter that ends an IME composition
-    e.preventDefault(); ui.view === "fullsend" ? fsSelect(SEARCH.top) : openPage(SEARCH.top);
+    e.preventDefault(); ui.view === "fullsend" ? fsSelect(SEARCH.top) : ui.view === "tower" ? openGoal(SEARCH.top) : openPage(SEARCH.top);
   }
 }
 const SQ3 = Math.sqrt(3);
@@ -2991,7 +3028,7 @@ function topBar(fsAll){
     bar._mode = "page"; bar._board = null;
     bar.replaceChildren();
     const p = pagePuck(), mr = p && p.mr || {};
-    bar.append(h("button", {class:"btn back", onclick: closePage}, icon("chevron-left"), "Workspaces"),
+    bar.append(h("button", {class:"btn back", onclick: closePage}, icon("chevron-left"), ui.view !== "tower" ? "Workspaces" : ui.goal ? "Goal" : "Goals"),
       h("span", {class:"muted", "aria-hidden":"true"}, "›"), h("span", {class:"mono bcrumb", title: ui.page.name}, ui.page.name),
       h("span", {style:"flex-grow:1"}));
     const busy = agentBusy(p) || (p && ui.acting[p.name] ? "Greenlight is on it" : null);
@@ -3017,7 +3054,7 @@ function topBar(fsAll){
     const titleEl = h("div", {class:"title"}, h("b", {}, "Spaces"));
     const deskEl = h("div", {class:"deskwrap"});
     const segBtns = new Map();
-    const segEl = h("div", {class:"seg", role:"group", "aria-label":"View"}, VIEWS.map(v => {
+    const segEl = h("div", {class:"seg", role:"group", "aria-label":"View"}, SEGS.map(v => {
       const b = h("button", {"data-view": v, onclick: () => { ui.view = v; localSet("view", v); render() }},
         v === "fullsend" ? [icon("bolt", 14), h("span", {class:"sl"}, "Full send")] : h("span", {class:"sl"}, v === "overview" ? "Overview" : "List"));
       segBtns.set(v, b); return b;
@@ -3026,7 +3063,7 @@ function topBar(fsAll){
       oninput: e => { ui.q = e.target.value; renderMain(); renderPark(true) }, onkeydown: searchKey});
     const qWrap = h("span", {class:"qwrap"}, icon("search"), qInp);
     const tailEl = h("span", {class:"bartail", style:"display:contents"});
-    bar.append(titleEl, deskEl, segEl, qWrap, tailEl);
+    bar.append(titleEl, deskEl, segEl, h("button", {type:"button", class:"btn twnew", id:"tw-new", onclick: newGoal}, icon("plus", 14), "New goal…"), qWrap, tailEl);
     bar._mode = "board";
     bar._board = {titleEl, deskEl, segEl, segBtns, qWrap, qInp, tailEl, tailSig: "", attSig: "", fsSig: "", deskSig: ""};
   }
@@ -3047,8 +3084,9 @@ function topBar(fsAll){
       if (oldI) oldI.replaceWith(ni); else B.titleEl.append(ni);
     }
   }
+  bar.classList.toggle("tower", ui.view === "tower");
   B.segEl.className = "seg" + (live ? "" : " wait");
-  for (const v of VIEWS) {
+  for (const v of SEGS) {
     const b = B.segBtns.get(v);
     b.setAttribute("aria-pressed", String(ui.view === v));
     b.disabled = !live;
@@ -3593,7 +3631,7 @@ function footer(){
     }
   }
   const np = parkedRows().length;  // the rail's count
-  if ((np || ui.showParked && ui.snap?.pucks.some(p => isParked(p) && inView(p) && !fsOn(p))) && !ui.page) kids.push(h("button", {class: "rescan", "aria-pressed": String(ui.showParked), title: "Workspaces whose goal says (parked)",
+  if ((np || ui.showParked && ui.snap?.pucks.some(p => isParked(p) && inView(p) && !fsOn(p))) && !ui.page && ui.view !== "tower") kids.push(h("button", {class: "rescan", "aria-pressed": String(ui.showParked), title: "Workspaces whose goal says (parked)",
     onclick: () => { ui.showParked = !ui.showParked; render() }}, `${ui.showParked ? "Hide" : "Show"} parked (${np})`));
   if (!ui.page) kids.push(h("button", {class: "rescan", id: "stats-btn", "aria-haspopup": "dialog", "aria-expanded": String(!!ui.stats),
     title: "Spend, the harness scorecard and where workspaces wait", onclick: () => statsOpen(!ui.stats)}, "Stats"));
@@ -4095,6 +4133,7 @@ function fsConfState(val = fsMinConf()){
   return {val, idx, zone, pct, yolo, custom, fillPct: (idx / (FS_ZONES.length - 1)) * 100, summary: zone.summary(pct)};
 }
 function fsConfSync(val){  // live drag preview and save settlement in place without rebuilding the range input
+  if (ui.view === "tower") return void (ui.page || renderMain());  // its own control: redrawn whole
   const el = document.getElementById("fs-dial");
   if (!el) return;
   const st = fsConfState(val);
@@ -4276,7 +4315,7 @@ function renderFsBox(ps = fsPucks()){
   if (!b) { b = h("button", {type: "button", id: "fsbox", onclick: () => { if (!ui.drag) toView("fullsend") }}); document.body.append(b) }
   // Keep the idle list clear. The toolbar always opens Full send. A drag reveals the drop target.
   const dr = ui.drag?.fs ? ui.drag : null;
-  const on = !!ui.snap && !ui.page && shows("hex") && ui.view !== "fullsend" && (!!dr || ps.length > 0);
+  const on = !!ui.snap && !ui.page && shows("hex") && onBoard() && (!!dr || ps.length > 0);
   b.hidden = !on;
   if (!on) return;
   const merged = dr ? 0 : fsMergedToday(ps);
@@ -5339,6 +5378,181 @@ function pathInDirs(np, dirs){
 }
 /* ---------- the workspace page: fixed parts, plus the designer's Insights slot (≤3 tiles + 1 wide panel) ---------- */
 const QUIET = /\bunchanged\b|no action|SKIPPED again/i;  // automation runs that found nothing to do
+/* ---------- Tower: your goals, the floor above Center ----------
+   A row is a goal, not a workspace: your own live work, grouped by campaign, MR or stacked MR. Reviews, parked work and goals of yours
+   that nobody is on stay in Center, as one count line. Anything that needs a lifecycle step's name to be understood belongs in Center. */
+const goalTitle = p => {  // what it's for, without the forge's shorthand: "Draft: feat(x): add y (#7)" → "Add y"
+  if (p.campaign && p.campaign.title) return String(p.campaign.title);
+  const raw = String((p.mr && p.mr.title) || p.goal || p.name).split("\n")[0];
+  let t = raw, was;
+  do { was = t; t = t.replace(/^\s*(draft:|wip:|(merge|review|land)( mr| pr)?( for)? [!#]\d+:|[a-z]+(, ?[a-z]+)*(\([^)]*\))?!?:(?=\s))\s*/i, "").replace(/\s*\((#\d+|!\d+|parked[^)]*|stay draft[^)]*)\)\s*$/i, "") } while (t !== was);
+  return cap(t.trim() || raw);
+};
+const gone = p => p.state === "done" || ["merged", "closed"].includes(p.mr?.state);
+const mine = p => p.mr?.role !== "review" && !["review", "automation"].includes(p.step) && !!(p.goal || p.campaign || isFS(p));
+const TRUNK = /^(main|master|develop|trunk)$/;
+const GOAL_KINDS = {needs: ["needs-fill", "Needs you"], off: ["crashed", "Off track"], move: ["your-move", "Your move"], track: ["working", "On track"], quiet: ["waiting", "Quiet"]};
+function goalSets(ps){  // rows that are one goal: the same campaign, the same MR, or MRs stacked on each other's branch
+  const at = p => p.project || p.repo || "", heads = new Set(ps.filter(p => p.mr?.source_branch && !TRUNK.test(p.mr.source_branch)).map(p => `${at(p)}\n${p.mr.source_branch}`));
+  const by = new Map(), sets = new Set();
+  for (const p of ps) {
+    const ks = [p.campaign?.id && "c:" + p.campaign.id, mrKey(p) && "m:" + mrKey(p),
+      ...[p.mr?.source_branch, p.mr?.target_branch].map(b => `${at(p)}\n${b}`).filter(b => heads.has(b))].filter(Boolean);
+    const all = new Set([...new Set(ks.map(k => by.get(k)).filter(Boolean))].flatMap(g => { sets.delete(g); return g.ps }).concat(p));
+    const g = {ps: [...all], keys: new Set(ks)};
+    for (const [k, v] of by) if (g.ps.some(q => v.ps.includes(q))) by.set(k, g);
+    for (const k of ks) by.set(k, g);
+    sets.add(g);
+  }
+  return [...sets].map(g => g.ps);
+}
+function goalOff(live, usual, now){  // what's off right now, in plain words, or null. Center's log has the evidence
+  if (live.some(p => p.state === "crashed")) return "Its agent stopped unexpectedly";
+  for (const p of live.filter(isFS)) {
+    const o = fsOff(arr(p.activity), fsSpans(fsAsc(arr(p.activity)), now), usual, arr(p.steps), fsAsks(p)).find(o => o.rank === 3 ? o.span?.open : o.rank < 3 && num(o.at) >= now - 21600);
+    if (o) return o.rank === 1 ? "A different agent than planned was sent" : o.rank === 2 ? "It keeps going back to an earlier step" : "This is taking much longer than usual";
+  }
+  return null;
+}
+const GOAL_SAY = {mr_open: "Being built", ci_green: "Waiting on checks", no_conflicts: "Catching up with other changes", verified: "Being tested", review_bot: "Waiting on the review bot", reviewed: "Being reviewed",
+  milestone: "Almost ready for review", ready: "Almost ready for review", threads: "Working through review comments", approved: "Waiting for a reviewer", merge: "About to merge"};
+const WAITS = new Set(["ci_green", "review_bot", "approved"]);  // what goes on with nobody on it: anything else is just waiting for someone
+const askOn = (it, p) => it.path ? it.path === p.path : it.ws === p.name || arr(it.wsAll).includes(p.name);
+function goalPart(p, asks, usual, now){  // one workspace of a goal: {kind, say}. The goal takes its most urgent part's, so the two never disagree
+  const own = asks.filter(it => askOn(it, p)), off = !gone(p) && goalOff([p], usual, now), busy = p.agent?.state === "working";
+  if (own.some(it => it.tier !== "land") || !gone(p) && (asking(p) || p.state === "needs")) return {kind: "needs", say: "Waiting on your answer"};
+  if (gone(p)) return {kind: "done", say: "Done"};
+  if (off) return {kind: "off", say: off};
+  if (p.state === "raised") return {kind: "move", say: /same situation/.test(sayOf(p)) ? "An agent already tried this once. Try again?" : cap(short(sayOf(p) || "Ready for you", 160))};
+  if (own.length) return {kind: "move", say: "Ready for you"};
+  return {kind: isFS(p) || busy ? "track" : "quiet", say: isFS(p) || busy || WAITS.has(p.step) ? GOAL_SAY[p.step] || (busy ? "An agent is on it" : "Chief has the next step") : "Nobody is on it"};
+}
+const movedAt = p => num(newest(arr(p.activity))[0]?.ts) || Date.parse(p.mr?.updated_at || "") / 1000 || 0;
+function towerGoals(){  // {goals, reviews}: every goal of yours in this window's projects, most urgent first
+  const view = wsKeys(inView), best = new Map(), now = Date.now() / 1000;
+  for (const p of arr(ui.snap?.pucks)) { const k = fsTwin(p), q = best.get(k); if (view.has(k) && (!q || fsStand(p) > fsStand(q))) best.set(k, p) }
+  const all = [...best.values()].filter(p => !isParked(p) || isFS(p)), usual = fsUsual(all.filter(isFS), now), asks = dqRanked(dqLive()).filter(it => it.tier !== "info"), rank = [...Object.keys(GOAL_KINDS), "done"];
+  const urgent = xs => xs.sort((a, b) => rank.indexOf(a.kind) - rank.indexOf(b.kind))[0];
+  const goals = goalSets(all.filter(p => mine(p) && p.mr?.state !== "closed")).map(every => {
+    const copies = new Map(), part = new Map();
+    for (const p of every) { const k = mrKey(p) || fsTwin(p); copies.set(k, [...(copies.get(k) || []), p]) }
+    const ps = [...copies.values()].map(cs => {  // one MR open in two workspaces is one part: the copy Chief drives stands for it, and a question on either shows
+      const p = cs.find(isFS) || cs.find(p => !gone(p)) || cs[0];
+      part.set(p, urgent(cs.filter(c => c === p || !isFS(p) || asks.some(it => askOn(it, c))).map(c => goalPart(c, asks, usual, now))));
+      return p;
+    });
+    const live = ps.filter(p => !gone(p)), chief = live.filter(isFS), items = asks.filter(it => every.some(p => askOn(it, p)));
+    const lead = ps.find(p => p.mr && TRUNK.test(p.mr.target_branch || "")) || ps[0], {kind, say} = urgent([...part.values()]);
+    const camp = ps.find(p => p.campaign)?.campaign, parts = Math.max(ps.length, num(camp?.members));
+    const cur = parts > 1 ? {n: Math.max(ps.length - live.length, num(camp?.merged)), of: parts, unit: "parts"} : (c => ({n: Math.max(0, c.cur), of: c.n, unit: "steps"}))(fsCur(ps[0]));  // one workspace: its own steps are the measure
+    return {id: fsTwin(lead), title: goalTitle(ps.find(p => p.campaign) || lead), every, ps, live, chief, items, part, kind, say, cur, at: Math.max(...every.map(movedAt))};
+  });
+  return {all: goals, more: asks.length, goals: goals.filter(g => g.live.length).sort((a, b) => rank.indexOf(a.kind) - rank.indexOf(b.kind) || b.at - a.at), asks: asks.filter(it => it.tier !== "land"),  // a merge or a go-ahead is its goal's "Your move", not a question
+    reviews: all.filter(p => p.mr?.role === "review" && !gone(p)).length,
+    ps: all.filter(mine)};
+}
+const towerKeys = id => document.getElementById(id.replace(/^th-/, "tg-")) || document.querySelector('#main :is(.twcard [id$="-more"], .twcard [id$="-open"], #tw-back, .twname)');  // the control in use is gone: the nearest that can't answer or hand over anything
+function openGoal(id){
+  const main = document.getElementById("main"), was = ui.goal;
+  if (id && !was) ui.goalTop = searching() ? 0 : main.scrollTop;
+  ui.goal = id;
+  if (id && searching()) setSearch(""); else renderMain();
+  main.scrollTop = id ? 0 : num(ui.goalTop);
+  const e = document.getElementById(id ? "tw-back" : "tg-" + cssId(was || "")) || towerKeys("");
+  e?.focus({preventScroll: true}); if (!id) e?.scrollIntoView({block: "nearest"});
+  scheduleDashSave();
+}
+const newGoal = () => post({cmd: "newGoal"});
+function goalAsk(p, shown, text){ post({cmd: "askChief", name: p?.name || "", shown: short(shown, 280), text: short(text, 3900)}) }
+function towerDecision(it, goal, primary, alone){  // one decision, answered here when a click is enough; the queue has the rest (a confirm, a reply, its detail)
+  const id = "td-" + cssId(it.key), open = () => window.mc.queue(true, it.key), can = it.actions.some(a => a.danger || a.disabled || a.keep) ? [] : it.actions;  // half a choice is worse than none: the queue shows it whole
+  const s = can.findIndex(a => a.suggested), safe = s > 2 ? [...can.slice(0, 2), can[s]] : can.slice(0, 3), sug = Math.min(s, 2), left = can.length - safe.length;
+  const run = a => { dqAnswered(it, a.label); if (a.run() === false) dqUnanswer(it.key); else dqResolve(it) };
+  const p = goal?.every.find(p => askOn(it, p)) || goal?.live[0], plain = t => String(t || "").replace(/\*\*|`/g, "").replace(/^[.…\s]+|\s*Next: none\.?\s*$/g, ""), land = it.tier === "land";
+  const why = it.tier === "agent" || /^your move$/i.test(it.text || "") ? it.note : it.text || it.note;
+  return h("section", {class: "twcard", "aria-label": it.title},
+    h("div", {class: "twhold" + (land ? " land" : "")}, icon(land ? "your-move" : "needs", 14), h("span", {}, alone ? land ? "Ready for you" : p ? goalTitle({...p, campaign: null}) : it.meta : goal ? `Holds up ${goal.title}` : it.meta)),
+    h("h3", {}, (land || it.tier === "drift") && p ? goalTitle({...p, campaign: null}) : short(plain(it.tier === "agent" ? it.text : it.title), 160)), why ? h("p", {}, short(plain(why), 220)) : null,
+    it.deadline ? h("p", {class: "twdue"}, dqDeadlineNote(it.deadline, Date.now() / 1000)) : null,
+    h("div", {class: "twacts"}, it.sending ? h("span", {class: "muted"}, "Sending…")
+      : [...(safe.length ? safe.map((a, i) => h("button", {type: "button", id: `${id}-${i}`, class: "btn sm" + (primary && i === sug ? " primary" : ""), title: a.detail || null, onclick: () => run(a)}, a.label))
+        : [h("button", {type: "button", id: id + "-open", class: "btn sm" + (primary ? " primary" : ""), onclick: open}, land ? "Review…" : "Answer…")]),
+      safe.length ? h("button", {type: "button", id: id + "-more", class: "btn quiet sm", onclick: open}, left ? `${left} more choice${left > 1 ? "s" : ""}…` : "Details…") : null,
+      h("button", {type: "button", id: id + "-ask", class: "btn quiet sm", onclick: () => goalAsk(p, `Help me decide: ${it.title}`,
+        `I have to decide this${it.ws ? ` for workspace ${it.ws}` : ""}: "${it.title}". ${it.text || ""}\nOptions: ${it.actions.map(a => a.label).join("; ") || "a reply in words"}.\nExplain what each choice means and what you recommend. Don't act on it.`)}, "Ask Chief…")]));
+}
+const goalPill = k => h("span", {class: "pill tw-" + k}, icon(GOAL_KINDS[k][0], 12, "pg"), GOAL_KINDS[k][1]);
+const goalBar = g => !g.cur.of ? null : h("div", {class: "twdone", title: `${g.cur.n} of ${g.cur.of} ${g.cur.unit} done`}, h("span", {class: "twbar", "aria-hidden": "true"}, Array.from({length: g.cur.of}, (_, i) => h("i", {class: i < g.cur.n ? "d" : i === g.cur.n && g.kind === "needs" ? "c" : null}))),
+  h("span", {}, `${g.cur.n} of ${g.cur.of} ${g.cur.unit}`));
+const handLabel = g => g.chief.length ? "Hand over the rest" : "Hand to Chief";
+const goalDrive = (g, id) => g.chief.length === g.live.length ? h("span", {}, "Chief") : h("span", {class: "twdrive"}, g.chief.length ? h("span", {}, `Chief, ${g.chief.length} of ${g.live.length}`) : null,
+  h("button", {type: "button", id, class: "btn sm", "aria-label": `${handLabel(g)}: ${g.title}`, onclick: e => { e.stopPropagation(); const ps = g.live.filter(p => !isFS(p)); fullSend(ps.map(p => p.name), true, ps) }}, handLabel(g)));
+function towerConf(){
+  const st = fsConfState();
+  return h("div", {class: "twconf"}, h("div", {}, h("span", {id: "tw-confl"}, "Confidence"), h("div", {class: "seg", role: "group", "aria-labelledby": "tw-confl"}, FS_ZONES.map((z, i) =>
+    h("button", {type: "button", id: "tw-z-" + z.key, "aria-pressed": String(i === st.idx), title: z.detail, onclick: () => setFsConf(z.threshold)}, z.name)))), h("p", {}, st.summary));
+}
+const COUNT = ["No", "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine"];
+const dayOf = ts => { const d = new Date(ts * 1000); return d.toDateString() === new Date().toDateString() ? "Today" : d.toLocaleDateString([], {weekday: "short"}) };
+function towerShipped(ps){  // this week's merges among the workspaces still here. ponytail: a cleaned-up workspace takes its merge along, so no total is claimed; the journal has them all
+  const since = Date.now() / 1000 - 7 * 86400, seen = new Map();
+  for (const p of ps) {
+    const ts = arr(p.activity).reduce((m, e) => e?.kind === "merge" && e.ok !== false ? Math.max(m, num(e.ts)) : m, 0) || (p.mr?.state === "merged" ? movedAt(p) : 0), k = mrKey(p) || fsTwin(p);
+    if (gone(p) && ts >= since && !seen.has(k)) seen.set(k, {p, ts});
+  }
+  return [...seen.values()].sort((a, b) => b.ts - a.ts).slice(0, 8);
+}
+function towerCalls(goals){  // the choices Chief made without you in the last day, a goal that shipped since included
+  const since = Date.now() / 1000 - 86400;
+  return goals.flatMap(g => g.every.flatMap(p => arr(p.activity).filter(e => e?.kind === "decided" && num(e.ts) >= since).map(e => ({g, p, e})))).sort((a, b) => num(b.e.ts) - num(a.e.ts));
+}
+function renderTower(main){
+  const {all, goals, asks, more, reviews, ps} = towerGoals(), open = ui.goal && goals.find(g => g.every.some(p => fsTwin(p) === ui.goal));
+  main.classList.add("twmode");
+  if (open && !searching()) return renderGoal(main, open);  // a search looks through the goals: clearing it goes back to this one
+  if (!open) ui.goal = null;
+  const hit = g => g.title.toLowerCase().includes(ui.q.trim().toLowerCase()) || g.ps.some(matches), rows = searching() ? goals.filter(hit) : goals.filter(g => g.kind !== "quiet"), quiet = searching() ? 0 : goals.length - rows.length;
+  if (searching()) SEARCH.top = rows[0]?.id || null;
+  const n = asks.length, driven = goals.filter(g => g.chief.length).length, calls = towerCalls(all), shipped = towerShipped(ps), rest = [quiet && `${quiet} quiet goal${quiet > 1 ? "s" : ""} of yours`, reviews && !searching() && `${reviews} review${reviews > 1 ? "s" : ""}`].filter(Boolean);
+  const count = (k, one, many) => { const c = goals.filter(g => g.kind === k).length; return c ? `${COUNT[c] || c} ${c === 1 ? one : many}` : "" };
+  const head = n ? `${COUNT[n] || n} answer${n === 1 ? "" : "s"} needed` : count("move", "goal ready for you", "goals ready for you") || count("off", "goal off track", "goals off track")
+    || count("needs", "goal needs you", "goals need you") || (more ? "No goal needs you" : "Nothing needs you");  // never calmer than the rows under it, or the queue
+  const goalOf = it => goals.find(g => g.items.includes(it));
+  const row = g => h("tr", {class: "twrow", onclick: e => { if (!e.target.closest("button")) openGoal(g.id) }},
+    h("td", {}, h("button", {type: "button", id: "tg-" + cssId(g.id), class: "twname", onclick: () => openGoal(g.id)}, g.title), h("div", {class: "twsay"}, g.say)),
+    h("td", {}, goalPill(g.kind)), h("td", {class: "twc-done"}, goalBar(g)), h("td", {class: "twc-by"}, goalDrive(g, "th-" + cssId(g.id))), h("td", {class: "twc-at"}, g.at ? ago(Math.max(0, Date.now() / 1000 - g.at) / 3600) : ""));
+  main.append(h("div", {class: "tw"},
+    h("header", {class: "twhead"}, h("div", {}, h("h1", {}, head),
+      h("p", {}, goals.length ? `Chief is driving ${driven} of ${goals.length} goal${goals.length === 1 ? "" : "s"}` : "No goals under way")), towerConf()),
+    n && !searching() ? h("div", {class: "twcards"}, asks.slice(0, 2).map((it, i) => towerDecision(it, goalOf(it), !i))) : null,
+    n > 2 && !searching() ? h("button", {type: "button", id: "tw-queue", class: "btn quiet sm twall", onclick: () => window.mc.queue(true)}, `${n - 2} more waiting…`) : null,
+    rows.length ? h("table", {class: "twt"}, h("thead", {}, h("tr", {}, h("th", {scope: "col"}, "Goal"), h("th", {scope: "col"}, "Status"), h("th", {scope: "col", class: "twc-done"}, "Done"), h("th", {scope: "col", class: "twc-by"}, "Driven by"), h("th", {scope: "col", class: "twc-at"}, "Moved"))),
+      h("tbody", {}, rows.map(row)))
+      : h("div", {class: "twnone"}, icon(searching() ? "search" : "bolt", 20), h("h2", {}, searching() ? "No goals match" : goals.length ? "Nothing is moving" : "No goals yet"), h("p", {}, searching() ? "Center's search looks through every workspace." : goals.length ? "Hand one of your quiet goals to Chief from Center." : "Tell Chief what you want done. It becomes a goal here."),
+        searching() ? h("button", {type: "button", id: "tw-center", class: "btn", onclick: () => toView("overview")}, "Search in Center") : goals.length ? null : h("button", {type: "button", id: "tw-first", class: "btn", onclick: newGoal}, "New goal…")),
+    rest.length ? h("p", {class: "twrest"}, `Also in Center: ${rest.join(" and ")}`, h("button", {type: "button", id: "tw-center", class: "btn quiet sm", onclick: () => toView("overview")}, "Show in Center")) : null,
+    shipped.length && !searching() ? h("section", {class: "twsec"}, h("h2", {}, "Shipped lately"), h("ul", {class: "twship"}, shipped.map(({p, ts}) => h("li", {}, icon("done", 14), h("span", {}, goalTitle({...p, campaign: null})), h("span", {class: "muted"}, dayOf(ts)))))) : null,
+    calls.length && !searching() ? h("section", {class: "twsec"}, h("h2", {}, "Decided for you in the last day", h("span", {class: "muted"}, String(calls.length)),
+        calls.length > 3 ? h("button", {type: "button", id: "tw-calls", class: "btn quiet sm", "aria-expanded": String(ui.towerAll), onclick: () => { ui.towerAll = !ui.towerAll; renderMain() }}, ui.towerAll ? "Show fewer" : "Show all") : null),
+      h("ul", {class: "twcalls"}, (ui.towerAll ? calls : calls.slice(0, 3)).map(({g, p, e}, i) => h("li", {title: e.detail || null}, h("div", {}, h("b", {}, cap(short(String(e.summary || "").replace(/^Chief\s+/, ""), 160))), h("span", {class: "muted"}, g.title)),
+        h("button", {type: "button", id: "tw-ch-" + i, class: "btn quiet sm", "aria-label": `Change… ${short(String(e.summary || ""), 80)}`, onclick: () => goalAsk(p, `Change this decision: ${e.summary}`,
+          `For workspace ${p.name} you decided on your own: "${e.summary}". ${e.detail || ""}\nI may want this changed. Tell me what the other choices were and what changing it would undo, then ask me which one I want. Don't change anything yet.`)}, "Change…"))))) : null));
+}
+function renderGoal(main, g){
+  const more = g.cur.unit === "parts" ? g.cur.of - g.ps.length : 0, asks = g.items, on = g.chief.length;
+  main.append(h("div", {class: "tw"},
+    h("nav", {class: "twcrumb", "aria-label": "Breadcrumb"}, h("button", {type: "button", id: "tw-back", class: "btn quiet sm", onclick: () => openGoal(null)}, icon("chevron-left", 14), "Goals")),
+    h("header", {class: "twhead"}, h("div", {}, h("h1", {}, g.title), h("p", {}, g.ps.length > 1 || more ? `Done when ${g.cur.of === 2 ? "both" : `all ${g.cur.of}`} parts are merged` : g.ps[0].mr?.iid ? `Done when ${mrRef(g.ps[0].mr)} is merged` : "Done when its change is merged")),
+      h("div", {class: "twacts"}, on ? h("button", {type: "button", id: "tw-pause", class: "btn quiet sm", title: "Chief stops driving it. The work stays where it is, in Center", onclick: () => fullSend(g.chief.map(p => p.name), false, g.chief)}, "Take back from Chief") : null,
+        on < g.live.length ? goalDrive({...g, chief: on ? g.chief : []}, "tw-hand") : null,
+        h("button", {type: "button", id: "tw-show", class: "btn sm", onclick: () => { toView(on ? "fullsend" : "overview"); if (on) fsSelect(g.chief[0].name) }}, "Show in Center"))),
+    asks.length ? h("div", {class: "twcards"}, asks.map((it, i) => towerDecision(it, g, !i, true))) : null,
+    h("section", {class: "twsec"}, h("h2", {}, "Parts", goalBar(g)),
+      h("table", {class: "twt parts"}, h("thead", {}, h("tr", {}, h("th", {scope: "col"}, "Part"), h("th", {scope: "col"}, "Where it is"), h("th", {scope: "col"}, "Status"))),
+        h("tbody", {}, g.ps.map(p => h("tr", {class: "twrow", onclick: e => { if (!e.target.closest("button")) openPuck(p) }}, h("td", {}, h("button", {type: "button", id: "tp-" + cssId(p.name), class: "twname", onclick: () => openPuck(p)}, goalTitle({...p, campaign: null}))),
+          h("td", {class: "twsay"}, g.part.get(p).say), h("td", {}, g.part.get(p).kind === "done" ? h("span", {class: "pill green"}, icon("done", 12, "pg"), "Done") : goalPill(g.part.get(p).kind)))))),
+      more > 0 ? h("p", {class: "twrest"}, `${more} more part${more > 1 ? "s aren't" : " isn't"} listed: no workspace is open for ${more > 1 ? "them" : "it"}`) : null)));
+}
 function mrTitle(p){ return String((p.mr && p.mr.title) || p.goal || p.name).replace(/^Draft:\s*/i, "") }
 function hm(ts){ const d = String(ts || ""), t = new Date(d.slice(0, 16).replace(" ", "T"));  // "YYYY-MM-DD HH:MM", local
   return t.toDateString() === new Date().toDateString() ? d.slice(11, 16) : t.toLocaleDateString([], {month:"short", day:"numeric"}) }
@@ -7254,7 +7468,7 @@ const ringNow = () => navName(document.activeElement) || (document.activeElement
 function renderMain(hasFullSend = fsPucks().length > 0){
   const main = document.getElementById("main");
   const keep = main.scrollTop, acardsEl = main.querySelector(".acards"), keepAgents = acardsEl ? acardsEl.scrollTop : 0, inner = [...main.querySelectorAll(".w-log")].map(e => e.scrollTop);  // a refresh rebuilds them at the top; keepAgents is the detached window's own scroll (the docked strip never scrolls)
-  const fe = document.activeElement, fid = document.hasFocus() && fe && main.contains(fe) && fe.id, fsel = fid && [fe.selectionStart, fe.selectionEnd];
+  const wasTower = main.classList.contains("twmode"), fe = document.activeElement, fid = document.hasFocus() && fe && main.contains(fe) && fe.id, fsel = fid && [fe.selectionStart, fe.selectionEnd];
   const fsName = fid && fe.closest(".fsrow")?.dataset.fs;  // a Full send row (or its button) whose group a refresh folds away: the keys go to that group's header
   const fname = !fid && fe && fe.matches && fe.matches(`#main :is(${NAV})`) && fe.dataset.name;  // j/k's ring: the same workspace after a refresh, focused or not (followUp rings it before Center is up)
   const fsv = main.querySelector(".fsv"), fsKeep = fsv && {tw: fsv.querySelector(".fstw")?.scrollTop || 0}, fsPb = fsv?.querySelector(".fspb:not([hidden])");  // Full send: its table and log, as .w-log
@@ -7270,7 +7484,7 @@ function renderMain(hasFullSend = fsPucks().length > 0){
     }
     visibleDiff = null;
   }
-  const board = ui.snap && !ui.page && shows("hex") && ui.view !== "fullsend" ? shown() : [];
+  const board = ui.snap && !ui.page && shows("hex") && onBoard() ? shown() : [];
   const liveList = board.length && main.firstElementChild?.classList.contains("list")
     && (ui.view === "list" || main.offsetWidth < 560) ? main.firstElementChild : null;
   if (liveList) main.querySelector(":scope > .fsgap")?.remove();
@@ -7279,7 +7493,7 @@ function renderMain(hasFullSend = fsPucks().length > 0){
     ui.fsConfDrag = null;  // never leave an uncommitted range drag stuck across a DOM rebuild
     main.replaceChildren();
   }
-  main.classList.remove("ov", "fsmode"); main.style.overflowY = ""; ui.dk = {}; SEARCH.top = null;  // each view names its first match
+  main.classList.remove("ov", "fsmode", "twmode"); main.style.overflowY = ""; ui.dk = {}; SEARCH.top = null;  // each view names its first match
   document.body.classList.toggle("nohex", !shows("hex"));
   if (!ui.snap) { main.classList.add("ov"); const bad = CONN.failed, retrying = !bad && CONN.tries > 0;
     const retry = () => { CONN.tries++; CONN.refocus = true; post({cmd: "ready"}); armConn(); renderMain(); footer(); document.querySelector("#main .empty").focus() };  // the page's own hello again: the app answers with the latest update
@@ -7294,6 +7508,7 @@ function renderMain(hasFullSend = fsPucks().length > 0){
   if (ui.page) renderPage(main);
   else if (!shows("hex")) { if (shows("agents")) main.append(agentsStrip()) }  // a view's own window; the hive stays in the main one
   else if (ui.view === "fullsend") renderFullSend(main);  // its own empty state; never the list's narrow fallback
+  else if (ui.view === "tower") renderTower(main);
   else if (!board.length) renderNone(main);  // one empty state for every view
   else if (liveList || ui.view === "list" || main.clientWidth < 560) renderList(main, liveList, board);
   else renderOverview(main, prevCells);
@@ -7301,7 +7516,7 @@ function renderMain(hasFullSend = fsPucks().length > 0){
   if (ui.fsDrag && (ui.view !== "fullsend" || ui.page || !ui.fsLogOpen || ui.fsSel !== ui.fsDrag.ws || !document.getElementById("fs-strip"))) ui.fsDrag.cancel();
   if (ui.fsConfPop && (ui.view !== "fullsend" || ui.page)) fsConfPopClose();
   fsTipSync();
-  if (hasFullSend && !ui.page && shows("hex") && ui.view !== "fullsend" && main.scrollHeight > main.clientHeight) main.append(h("div", {class: "fsgap", "aria-hidden": "true"}));  // scrolled to the end, nothing stays under the Full send box
+  if (hasFullSend && !ui.page && shows("hex") && onBoard() && main.scrollHeight > main.clientHeight) main.append(h("div", {class: "fsgap", "aria-hidden": "true"}));  // scrolled to the end, nothing stays under the Full send box
   main.scrollTop = keep;
   hexAfter(main, was);
   const newAcards = main.querySelector(".acards");
@@ -7319,6 +7534,7 @@ function renderMain(hasFullSend = fsPucks().length > 0){
     let fi = document.getElementById(fid);
     if (!fi && fid === "wp-next") fi = document.getElementById("ci-link") || document.getElementById("wp-goal");
     if (!fi && fsName) fi = fsKeysFor(fsName);
+    if (!fi && wasTower && ui.view === "tower" && !ui.page) fi = towerKeys(fid);
     if (fi?.disabled && fi.classList.contains("aconn")) fi = fi.parentElement.querySelector(".asid");
     if (fi) { fi.focus({preventScroll: true}); try { fi.setSelectionRange(...fsel) } catch {} }
   });
@@ -7371,6 +7587,7 @@ function dashSnapState(){
     fsSel: ui.fsSel || null,
     fsFilter: ui.fsFilter || "all",
     drill: ui.drill || null,
+    goal: ui.goal || null,
     sel: ringNow() || lastRinged || null,
     page: ui.page ? {name: ui.page.name, key: ui.page.key || null, host: ui.page.host || "", tab: ui.page.tab || "overview", mode: ui.page.diff?.mode || null} : null,
     dq: ui.dq.open ? {open: true, sel: ui.dq.sel || null} : {open: false, sel: null},
@@ -7405,6 +7622,7 @@ function restoreDashState(st){
   ui.fsSel = typeof st.fsSel === "string" ? st.fsSel : null;
   ui.fsFilter = typeof st.fsFilter === "string" ? st.fsFilter : "all";
   ui.drill = typeof st.drill === "string" ? st.drill : null;
+  ui.goal = typeof st.goal === "string" ? st.goal : null;
   if (st.reviews && typeof st.reviews === "object") {
     for (const [k, r] of Object.entries(st.reviews)) {
       if (!r || typeof r !== "object") continue;
@@ -7545,7 +7763,9 @@ function render(){
   kickSuggest(ui.answering); kickSuggest(ui.page && ui.page.name);
   const ae = document.activeElement, q = document.hasFocus() && ae && ["q", "areply", "preply", "aother"].includes(ae.id) && ae.id;
   const sel = q && [ae.selectionStart, ae.selectionEnd, ae.scrollTop];
-  const driving = ui.page ? [] : fsPucks();
+  const driving = ui.page ? [] : fsPucks(), at = ui.view === "tower" ? "tower" : "greenlight";
+  if (at === "greenlight" && ui.seg !== ui.view) localSet("seg", ui.seg = ui.view);
+  if (ui.floorSaid !== at) post({cmd: "floor", at: ui.floorSaid = at});  // the floor bar lights what the page shows
   topBar(driving); renderDock(true); renderPark(true); renderMain(driving.length > 0); footer(); renderFsBox(driving);
   syncToast();
   syncSheet();
@@ -7610,7 +7830,7 @@ function requestPage(fresh, quick = !fresh){  // quick: the facts without waitin
   post({cmd: "page", name: ui.page.name, fresh, quick, req, ...(host && {host})});
   render();
 }
-function closePage(){ const back = ui.page && ui.page.back; ui.page = null; render(); ringBack(back) }  // Esc from a page opened off the ring: the ring comes back
+function closePage(){ const back = ui.page && ui.page.back, name = ui.page?.name; ui.page = null; render(); if (ui.view === "tower") (document.getElementById("tp-" + cssId(name || "")) || towerKeys(""))?.focus({preventScroll: true}); else ringBack(back) }  // Esc from a page opened off the ring: the ring comes back
 function drill(name){ ui.drill = name; ui.openStack = null; render() }
 
 /* ---------- hover card ---------- */
@@ -8181,7 +8401,7 @@ function dockSync(){
 function renderDock(fromRender){
   let d = document.getElementById("dock");
   if (!d) { d = h("aside", {id: "dock", "aria-label": "Context dock"}); document.body.append(h("div", {class: "dedge"}), d) }
-  const R = DOCK_R, dr = ui.drag, on = !!ui.snap;  // always drawn, as on main: an empty dock still shows where to drop
+  const R = DOCK_R, dr = ui.drag, on = !!ui.snap && (ui.view !== "tower" || !!ui.page || ui.dock.length > 0);  // always drawn, as on main: an empty dock still shows where to drop
   const gut = dr ? document.body.classList.contains("hasdock") : on, flip = gut !== document.body.classList.contains("hasdock");  // mid-drag the map holds still: the rail floats over it
   document.body.classList.toggle("hasdock", gut);
   d.hidden = !on;
@@ -8219,7 +8439,7 @@ function park(ps, on){  // a park takes every host's copy off the floor; an unpa
 function renderPark(fromRender){
   let d = document.getElementById("park");
   if (!d) { d = h("aside", {id: "park", "aria-label": "Parked workspaces"}); document.body.append(h("div", {class: "pedge"}), d) }
-  const R = PARK_R, step = 2 * R + 24, dr = ui.drag, all = ui.showParked ? [] : parkedRows();  // shown parked, they're on the floor
+  const R = PARK_R, step = 2 * R + 24, dr = ui.drag, all = ui.showParked || ui.view === "tower" ? [] : parkedRows();  // shown parked, they're on the floor
   const fit = Math.max(2, Math.floor((innerHeight - 180) / step)), more = all.length >= fit ? all.length - (fit - 2) : 0;  // the last two slots: "+N" and the drop socket
   const ps = more ? all.slice(0, fit - 2) : all, socks = dr ? 1 : 0;  // one socket mid-drag: where it lands
   const gut = dr ? document.body.classList.contains("haspark") : !!ps.length, flip = gut !== document.body.classList.contains("haspark");
@@ -9143,7 +9363,7 @@ function receiveBoard(snap, sameRows = false, fromHeartbeat = false){
   }
   if (!stateChanged) {
     if (ui.stage) document.getElementById("pg-" + cssId(ui.stage.name))?.classList.add("steady");
-    if (ui.view === "fullsend" && !ui.page && fsMinConf() !== prevFsConf) fsConfSync(fsMinConf());
+    if (!ui.page && fsMinConf() !== prevFsConf) fsConfSync(fsMinConf());
     footer(); outHead(); return;
   }
   render(); outHead(); orphanCard();
@@ -9203,6 +9423,9 @@ window.mc = {
     dqToggle(!!force);
   },
   round(opts){ dqOpenRound(opts) },  // Desk round: ranked by cost of waiting, drafted answers, capped at 10
+  floor(f){  // the floor bar: up to Tower, or down to the Center view you left
+    if ((f === "tower") !== (ui.view === "tower")) toView(f === "tower" ? "tower" : ui.seg);  // already there: a page open on it stays
+  },
   mode(m){
     ui.only = m.only || null; ui.away = m.away || [];
     const b = document.body.classList;
@@ -9310,7 +9533,7 @@ window.mc = {
       if (!keepFallback) ui.fsConfPending = null;
       ui.fsConfDrag = null;
       note("Confidence dial didn't save", String(r.error || "no reason given"), true);
-      if (ui.view === "fullsend" && !ui.page) fsConfSync(fsMinConf());
+      if (!ui.page) fsConfSync(fsMinConf());
       return;
     }
     const patch = {};
@@ -9326,7 +9549,7 @@ window.mc = {
       }
       ui.fsConfDrag = null;
     }
-    if (ui.view === "fullsend" && !ui.page) fsConfSync(fsMinConf());
+    if (!ui.page) fsConfSync(fsMinConf());
   },
   steward(r){
     if (!r || !r.name) return;
@@ -9514,7 +9737,8 @@ document.addEventListener("keydown", e => {
   else if (e.key === "Escape" && ui.page) closePage();
   else if (e.key === "Escape" && ui.fsConfPop) fsConfPopClose(true);
   else if (e.key === "Escape" && ui.view === "fullsend" && ui.fsSel && !ui.page) { const n = ui.fsSel; ui.fsSel = null; ui.fsCardWin = null; renderMain(); fsKeysFor(n)?.focus({preventScroll: true}) }  // its row, or its group's header when a fold or the search hides it
-  else if (e.key === "Escape" && ui.drill && ui.view !== "fullsend") drill(null);  // the drill is the Overview's: hidden behind Full send, Esc leaves it be
+  else if (e.key === "Escape" && ui.view === "tower" && ui.goal && !ui.page) openGoal(null);
+  else if (e.key === "Escape" && ui.drill && onBoard()) drill(null);  // the drill is the Overview's: hidden behind Full send, Esc leaves it be
   else if (e.key === "Escape" && navName(document.activeElement)) { lastRinged = ""; document.activeElement.blur(); scheduleDashSave() }  // j/k's ring goes
   else if (e.key === "/" && !ui.page && !ui.stats && !ui.fsConfPop && !/INPUT|TEXTAREA/.test(document.activeElement.tagName)) { const i = document.getElementById("q"); if (i) { e.preventDefault(); i.focus() } }
 });

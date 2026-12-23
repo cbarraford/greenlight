@@ -186,7 +186,7 @@ final class MenuBarCoordinator: NSObject, NSPopoverDelegate {
             } else {
                 app.web(showing: "hex").dashboardJS.queue(true)
             }
-        case .center: app.goUp()  // as the other ways up: Center rings the tab's workspace; mid-ride it queues
+        case .center: app.pageFloor("greenlight", of: app.primaryCenter); app.goUp()  // as the other ways up: Center rings the tab's workspace; mid-ride it queues
         case .basement: app.followDown(); app.basement()
         case .voice:  // the glance's switch is the main chat's voice (a start there stops another window's: Voice.start)
             let v = app.greenlight.voice

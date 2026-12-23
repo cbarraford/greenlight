@@ -164,7 +164,7 @@ def own_floors(ui, a, b):
         was = floors_seen(ui)
         assert was[wid] == (True, False) and was["main"][1:] == (False, False), was
         for jump in (False, True):
-            assert ui.action("press", steps=[f"click:Floors#1@{target}"])["ok"]
+            assert ui.action("press", steps=[f"click:Floors#2@{target}"])["ok"]
             settle(ui, {**was, wid: (False, True)}, f"L1 {wid} down to its own Basement, in its place, no other window moved")
             wait(lambda: ui.state()["pendingFloor"] == [], what="its page has the floor it was asked for")
             tid = other(l1(ui), wid)["basement"]
@@ -175,7 +175,7 @@ def own_floors(ui, a, b):
                 ev = ui.eval(base, f"(term.ws({json.dumps(path)}, {{}}), 1)")
                 assert ev.get("result") == 1, ev
                 ui.wait_for(base, f"term.focusInfo().path === {json.dumps(path)}", timeout=15)
-            assert ui.action("press", steps=[f"click:Floors#0@{base}"])["ok"]
+            assert ui.action("press", steps=[f"click:Floors#1@{base}"])["ok"]
             settle(ui, was, f"up again to L1 {wid}, no other window moved")
         for step, down in ((f"toggle@{target}", True), (f"toggle@{base}", False), (f"toggle@{target}", True), (f"up@{base}", False)):
             assert ui.action("press", steps=[step])["ok"]
@@ -426,6 +426,31 @@ def both_centers_up(ui, a, down_and_up, on_main):
     ui.wait_for("terminal", "!document.body.classList.contains('noside')", timeout=15)
     assert ui.action("floorBar", window="terminal", to="greenlight")["ok"]
     wait(lambda: on_main(ui.state()), what="up after palette goBasement over main Center")
+    # Tower is the main Center's window on your goals: the floor bar follows its page both ways, and a floor below goes up to either
+    at = lambda f: wait(lambda: l1(ui)["main"]["floor"] == f and on_main(ui.state()), what=f"the main window's floor bar on {f}")
+    assert ui.action("floorBar", window="dashboard", to="tower")["ok"]
+    at("tower"); assert ui.eval("dashboard", "Boolean(document.querySelector('.tw h1'))")["result"] is True
+    assert ui.action("floorBar", window="dashboard", to="basement")["ok"]
+    wait(lambda: ui.state()["windows"]["terminal"]["visible"] and not ui.state()["windows"]["dashboard"]["visible"], what="down from Tower")
+    assert ui.action("floorBar", window="terminal", to="tower")["ok"]
+    at("tower")
+    assert ui.action("floorBar", window="dashboard", to="basement")["ok"]
+    wait(lambda: ui.state()["windows"]["terminal"]["visible"] and not ui.state()["windows"]["dashboard"]["visible"], what="down from Tower again")
+    assert ui.action("floorBar", window="terminal", to="greenlight")["ok"]
+    at("greenlight")
+    for back in ("palette", "up"):  # "Go to Greenlight Center" and ⌘⇧G name Center: they leave Tower, never just raise its window
+        palette_jump(ui, "dashboard", None, "action", "Tower", "appAct:goTower")
+        at("tower")
+        if back == "palette":
+            palette_jump(ui, "dashboard", None, "action", "Greenlight Center", "appAct:goCenter")
+        else:
+            assert ui.action("press", steps=["up"])["ok"]
+        at("greenlight")
+    palette_jump(ui, "dashboard", None, "action", "Tower", "appAct:goTower")
+    at("tower")
+    assert ui.eval("dashboard", "(toView('list'), 1)")["result"] == 1  # the page moves off Tower on its own (Show in Center): the bar follows
+    at("greenlight")
+    assert ui.eval("dashboard", "(toView('overview'), 1)")["result"] == 1
     a_down()
     assert ui.action("floorBar", window=base, to="greenlight")["ok"]
     wait(lambda: floors_seen(ui)[a] == (True, False) and on_main(ui.state()), what="up again to L1 a at last, the main Center as it was")

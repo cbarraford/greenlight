@@ -339,7 +339,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             if e.type == .keyDown { if !e.isARepeat { c.voice.pttDown() } } else { c.voice.pttUp() }
             return nil
         }
-        floorMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] e in  // ⌘↑ up a floor (B2 → B1 → L1 → B2), ⌘↓ down, round the loop
+        floorMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] e in  // ⌘↑ up a floor (Pipe → Basement → Center → Tower → Pipe), ⌘↓ down, round the loop
             if let self, let panel = self.palettePanel, panel.isVisible, e.window === panel {
                 return self.paletteModel.handleKey(e) ? nil : e
             }
@@ -1267,8 +1267,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             paletteRun(paletteTargetTermWeb(), arg.map { [id, $0] } ?? [id])
         case let .appAction(id):
             switch id {
-            case "goCenter":  // up to the second Center it opened over (one that's up stays); else up from that Basement
-                if let l = l1Owning(paletteReturnWindow) { l1Up(l) } else { goUp(from: paletteTermWeb) }
+            case "goCenter", "goTower":  // up to the second Center it opened over (one that's up stays), its page on the floor named; else up from that Basement
+                let l = l1Owning(paletteReturnWindow)
+                pageFloor(id == "goTower" ? "tower" : "greenlight", of: l ?? primaryCenter)
+                if let l { l1Up(l) } else { goUp(from: paletteTermWeb) }
             case "goBasement":  // over a visible Center: its own floor bar's way down (opens the sidebar if on the Pipe, rides on main, a second's to its own)
                 if let c = paletteCenter, c.isVisible, let go = floorGo[ObjectIdentifier(c)]?.1 { go("basement") }
                 else if let l = l1Owning(paletteReturnWindow) ?? basementOwner(termId(paletteTermWeb)) { l1Down(l, follow: false) }  // its Basement's sidebar, or down from its chat
@@ -1806,7 +1808,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         termWins[id] = w
         let fs = FloorState(); floors[id] = fs
         let go: (String) -> Void = { [unowned self, weak web] f in
-            if f != "greenlight" { web?.terminalJS.opens(f) } else if id == 0 { goUp(from: web) }
+            if !pageFloor(f, of: basementOwner(id) ?? primaryCenter) { web?.terminalJS.opens(f) } else if id == 0 { goUp(from: web) }
             else if let l = basementOwner(id) { l1Up(l) } else { followUp(web); show(from: termWins[id]) }  // a second Center's: up to it
         }
         floorGo[ObjectIdentifier(w)] = (fs, go)

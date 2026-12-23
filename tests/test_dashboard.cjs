@@ -1391,6 +1391,159 @@ test("the bar offers Overview, List and Full send; a stored view that's gone (th
   assert.equal(await page.locator("#chief-list").count(), 0);
   assert.deepEqual(page._errs, []);
 });
+/* ---------- Tower ---------- */
+const towerSnap = () => {
+  const now = Math.floor(Date.now() / 1000), mr = (iid, source_branch, target_branch, over) => ({iid, state: "opened", title: `Draft: feat(x): part ${iid} (#${iid})`, source_branch, target_branch, role: "author", ...over});
+  const idle = (n, goal, over) => ({...puck(n, goal, "idle"), ...over});
+  return {ts: 1, scanned: 1, pucks: [
+    puck("ask", "Pick a store", "waiting"),
+    {...puck("base", "Base", "working"), full_send: true, full_send_since: now - 7200, mr: mr(1, "b-one", "main"), activity: [{ts: now - 60, kind: "decided", step: "ci_green", summary: "Chief retried the job", ok: true}]},
+    idle("top", "Top", {mr: mr(2, "b-two", "b-one", {state: "merged"}), state: "done", activity: [{ts: now - 90, kind: "merge", summary: "Merged #2", ok: true}]}),
+    idle("quiet", "Quiet one"), idle("rev", "", {goal: "Review", step: "review", mr: mr(9, "x", "main", {role: "review"})}),
+    idle("parked", "Later", {hidden: true})]};
+};
+test("Tower: a row is a goal: stacked parts are one, reviews and quiet goals are counted, parked work is left out", async page => {
+  const p = await boot(page.context().browser(), {view: "tower"});
+  try {
+    await p.evaluate(s => mc.update(s), towerSnap());
+    assert.deepEqual(await p.$$eval(".twt .twname", es => es.map(e => e.textContent)), ["Pick a store", "Part 1"], "the forge's shorthand is gone, and what needs you is first");
+    assert.deepEqual(await p.$$eval(".twt .pill", es => es.map(e => e.textContent)), ["Needs you", "On track"]);
+    assert.match(await p.textContent(".twt tbody tr:nth-child(2) .twdone"), /1 of 2 parts/);
+    assert.equal(await p.textContent(".twhead h1"), "One answer needed");
+    assert.equal(await p.textContent(".twhead p"), "Chief is driving 1 of 3 goals");
+    assert.match(await p.textContent(".twrest"), /1 quiet goal of yours and 1 review/);
+    assert.match(await p.textContent(".twship"), /Part 2/);
+    assert.match(await p.textContent(".twcalls"), /Retried the job/);
+    assert.equal(await p.locator("#fsbox.on, #bar .seg:visible").count(), 0, "Center's own controls stay in Center");
+    assert.deepEqual((await posts(p, "floor")).map(m => m.at), ["tower"], "the floor bar hears it once");
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("Tower: a goal opens on its parts, Esc closes it, and handing it over or changing the confidence tells the app", async page => {
+  const p = await boot(page.context().browser(), {view: "tower"});
+  try {
+    await p.evaluate(s => mc.update(s), towerSnap());
+    await p.click(".twt .twname:has-text('Part 1')");
+    assert.match(await p.textContent(".twhead p"), /Done when both parts are merged/);
+    assert.deepEqual(await p.$$eval(".twt.parts .pill", es => es.map(e => e.textContent)), ["On track", "Done"]);
+    await p.keyboard.press("Escape");
+    assert.equal(await p.locator(".twt.parts").count(), 0);
+    assert.equal(await p.evaluate(() => document.activeElement.textContent), "Part 1", "focus goes back to its row");
+    await p.click(".twt tbody tr:first-child .twc-by button");
+    assert.deepEqual((await posts(p, "fullsend")).map(m => [m.name, m.op]), [["ask", "on"]]);
+    await p.click("#tw-z-bold");
+    assert.equal((await posts(p, "fullsend")).at(-1).value, .5);
+    assert.equal(await p.getAttribute("#tw-z-bold", "aria-pressed"), "true");
+    await p.click("#tw-new");
+    assert.equal((await posts(p, "newGoal")).length, 1);
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("Tower: a question on one part shows on the goal, in its line and on that part", async page => {
+  const p = await boot(page.context().browser(), {view: "tower"});
+  try {
+    await p.evaluate(s => { mc.update(s); mc.decisions({pings: [{id: "q2", text: "Which store?", options: ["Redis", "SQLite"], ws: ["base"], ts: 1}]}) }, towerSnap());
+    const row = p.locator(".twt tbody tr", {hasText: "Part 1"});
+    assert.deepEqual([await row.locator(".pill").textContent(), await row.locator(".twsay").textContent()], ["Needs you", "Waiting on your answer"]);
+    await row.locator(".twname").click();
+    assert.deepEqual(await p.$$eval(".twt.parts tbody tr", es => es.map(e => [e.querySelector(".twsay").textContent, e.querySelector(".pill").textContent])), [["Waiting on your answer", "Needs you"], ["Done", "Done"]]);
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("Tower: the heading is never calmer than its rows or the queue", async page => {
+  const p = await boot(page.context().browser(), {view: "tower"});
+  try {
+    const say = (over, pings = []) => p.evaluate(([over, pings]) => { const s = window.__s; mc.update({...s, pucks: over}); mc.decisions({pings}); return document.querySelector(".twhead h1").textContent }, [over, pings]);
+    const s = towerSnap(), quiet = s.pucks.find(x => x.name === "quiet"), base = s.pucks.find(x => x.name === "base");
+    await p.evaluate(s => { window.__s = s }, s);
+    assert.equal(await say([quiet, base]), "Nothing needs you");
+    assert.equal(await say([{...quiet, state: "crashed", agent: {...quiet.agent, state: "crashed"}}, base]), "One goal off track");
+    assert.equal(await say([{...quiet, state: "needs"}, base]), "One goal needs you", "a snoozed question still has its row");
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("Tower: a card keeps the suggested answer in view, writes out its deadline, and never shows half a risky choice", async page => {
+  const p = await boot(page.context().browser(), {view: "tower"});
+  try {
+    const at = Math.floor(Date.now() / 1000) + 1800, acts = n => p.$$eval(`.twcard:nth-child(${n}) .twacts button`, es => es.map(e => e.textContent));
+    await p.evaluate(([s, at]) => { mc.update(s); mc.decisions({pings: [{id: "q1", text: "Which store?", options: ["A", "B", "C", "D", "E"], ws: ["base"], ts: 1, suggest: {choice: "E"}, deadline: {at, label: "18:00", choice: "A"}}]}) }, [{...towerSnap(), pucks: towerSnap().pucks.slice(1)}, at]);
+    assert.deepEqual(await acts(1), ["A", "B", "E", "2 more choices…", "Ask Chief…"]);
+    assert.equal(await p.textContent(".twcard .btn.primary"), "E");
+    assert.match(await p.textContent(".twdue"), /I’ll do “A” at 18:00 .* unless you say otherwise/);
+    await p.evaluate(s => { mc.update(s); mc.decisions({approvals: [{id: "a1", ts: 1, calls: [{kind: "exec", tool: "Bash", what: "git push --force"}]}]}) }, {...towerSnap(), pucks: towerSnap().pucks.slice(1)});
+    assert.deepEqual(await acts(1), ["Answer…", "Ask Chief…"], "never a Deny with nothing beside it");
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("Tower: one MR open in two workspaces is one part, and search works while a goal is open", async page => {
+  const p = await boot(page.context().browser(), {view: "tower"});
+  try {
+    const s = towerSnap(), base = s.pucks.find(x => x.name === "base");
+    s.pucks.push({...puck("base-copy", "Base", "idle"), mr: base.mr});
+    await p.evaluate(s => mc.update(s), s);
+    const row = p.locator(".twt tbody tr", {hasText: "Part 1"});
+    assert.match(await row.locator(".twdone").textContent(), /1 of 2 parts/);
+    assert.equal(await row.locator(".twc-by").textContent(), "Chief", "the copy isn't offered to Chief a second time");
+    await row.locator(".twname").click();
+    assert.equal(await p.locator(".twt.parts tbody tr").count(), 2);
+    await p.evaluate(() => { ui.q = "store"; renderMain() });
+    assert.deepEqual(await p.$$eval(".twt .twname", es => es.map(e => e.textContent)), ["Pick a store"]);
+    await p.click(".twt .twname");
+    assert.deepEqual([await p.textContent(".twhead h1"), await p.evaluate(() => ui.q)], ["Pick a store", ""], "opening a match ends the search");
+    await p.evaluate(() => { ui.q = "nothing like it"; renderMain() });
+    await p.click(".twnone button:has-text('Search in Center')");
+    assert.equal(await p.locator(".tw").count(), 0);
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("Tower: the keys stay in the page when their control goes, and a goal's list comes back where it was", async page => {
+  const p = await boot(page.context().browser(), {view: "tower"});
+  try {
+    const s = towerSnap(), focused = () => p.evaluate(() => document.activeElement.id);
+    for (let i = 0; i < 40; i++) s.pucks.push({...puck("w" + i, "Goal " + i, "working")});
+    await p.evaluate(s => { mc.update(s); mc.decisions({pings: [{id: "q1", text: "Which store?", options: ["Redis", "SQLite"], ws: ["base"], ts: 1}]}) }, s);
+    await p.focus(".twcard button:has-text('Redis')"); await p.keyboard.press("Enter");
+    assert.match(await focused(), /-more$|-open$|^tg-/, "after an answer: nothing that answers the next one");
+    const name = p.locator(".twt .twname", {hasText: "Goal 30"});
+    await name.scrollIntoViewIfNeeded();
+    const top = await p.evaluate(() => document.getElementById("main").scrollTop);
+    assert.ok(top > 0);
+    await name.click();
+    await p.click(".twt.parts .twname");
+    assert.match(await p.textContent("#bar .back"), /Goal$/);
+    await p.keyboard.press("Escape");
+    assert.match(await focused(), /^tp-/, "back on the part it was opened from");
+    await p.keyboard.press("Escape");
+    assert.equal(await p.evaluate(() => document.activeElement.textContent), "Goal 30");
+    assert.equal(await p.evaluate(() => document.getElementById("main").scrollTop), top);
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("Tower: the floor bar goes up to it and back down to the Center view you left; a relaunch keeps it", async page => {
+  const p = await boot(page.context().browser(), {view: "list"});
+  try {
+    await p.evaluate(() => mc.floor("tower"));
+    assert.equal(await p.locator(".tw").count(), 1);
+    assert.equal(await p.evaluate(() => dashSnapState().view), "tower");
+    await p.evaluate(() => mc.floor("greenlight"));
+    assert.equal(await p.getAttribute("#bar .seg button[data-view=list]", "aria-pressed"), "true");
+    assert.deepEqual((await posts(p, "floor")).map(m => m.at), ["greenlight", "tower", "greenlight"]);
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("Tower: a direct answer goes through the queue, once; a workspace's text is never markup", async page => {
+  const p = await boot(page.context().browser(), {view: "tower"});
+  try {
+    const s = towerSnap(); s.pucks[0].goal = "<img src=x onerror=window.bad=1>";
+    await p.evaluate(s => { mc.update(s); mc.decisions({pings: [{id: "q1", text: "Which store?", options: ["Redis", "SQLite"], ws: ["ask"], ts: 1}]}) }, s);
+    assert.equal(await p.evaluate(() => window.bad), undefined);
+    assert.equal(await p.locator(".twcard .btn.primary:has-text('Redis')").count(), 0, "nothing suggested it: no answer is pushed");
+    await p.click(".twcard button:has-text('Redis')");
+    assert.deepEqual((await posts(p, "answerPing")).map(m => [m.id, m.text]), [["q1", "Redis"]]);
+    assert.equal(await p.locator(".twcard button:has-text('Redis')").count(), 0, "answered: it doesn't ask again");
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
 /* ---------- Full send ---------- */
 const fsSnap = (over = {}) => {  // plan-a needs you, plan-b works, plan-c is Chief's
   const s = JSON.parse(JSON.stringify(SNAP));

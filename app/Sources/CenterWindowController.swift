@@ -201,6 +201,13 @@ extension App {
         center.isPrimary ? mainWebs : [center.web]
     }
 
+    /// Tower and Center share a window: moves `center`'s page to `f` when it's one of the two. False: a floor below, another window's.
+    @discardableResult func pageFloor(_ f: String, of center: CenterWindowController) -> Bool {
+        guard f == "tower" || f == "greenlight" else { return false }
+        center.web.dashboardJS.floor(f)
+        return true
+    }
+
     /// Builds the primary Center window (`id == 0`) lazily on first access.
     func makePrimaryWindow() -> NSWindow {
         let c = primaryCenter
@@ -215,6 +222,7 @@ extension App {
         w.animationBehavior = greenlight.rideTime > 0 ? .default : .none
         c.floor.at = "greenlight"; syncL1()
         let go: (String) -> Void = { [unowned self] f in  // down from Greenlight: the Basement or the Pipe
+            if pageFloor(f, of: primaryCenter) { return }
             floorDown(f, from: fluid); down(from: window)
         }  // fluid: the Basement follows it even when it's hidden (upstairs false)
         floorGo[ObjectIdentifier(w)] = (c.floor, go)
@@ -467,7 +475,7 @@ extension App {
         }
         l.floor.at = "greenlight"
         let go: (String) -> Void = { [unowned self] f in  // down to its own Basement or Pipe (issue 450); ponytail: a cut, the ride is the main window's
-            if let l = centers[id] { l1Down(l, to: f) }
+            if let l = centers[id], !pageFloor(f, of: l) { l1Down(l, to: f) }
         }
         floorGo[ObjectIdentifier(w)] = (l.floor, go)
         floorBar(w, Floors(s: l.floor, look: greenlight.chromeLook, pick: { [weak self, weak l] in if let l { self?.l1Pick(in: l) } }, go: go))

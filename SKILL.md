@@ -130,6 +130,10 @@ the title and description and ask `Options: file it | edit | cancel`. Only on "f
 - **Merge drift guard:** `audit.py checked-merge` (and `orchestrate.py`) checks head SHA and target branch against the card baseline and live forge before every merge, pausing and asking the user (`merge-held`, human-only) on unexpected change (`ws_state.py steward <ws|#N|!N> confirm` to accept).
 - **Permissions & activity:** Reuses the repo lifecycle's `automerge` option, `autonomy.py` opt-ins (`merge-held` stays human-only), and `decide.py` `@stuck` handling. Every stage transition, action, re-review, and drift pause is recorded in the card's per-MR activity log (`ws_state.py steward <ws|#N|!N> log` and the hex popover's Log tab).
 
+## Tower
+
+The app's top floor (Center's window, the page's `tower` view) lists goals, not workspaces, from the same snapshot; it has no state of its own. Its answers go through the Decision Queue's actions, "Hand to Chief" is `fullsend.py on` for each of the goal's workspaces, and "Change…" on something Chief decided asks Chief for the other choices first: explain them, and change nothing until the user picks.
+
 ## Full send
 
 A workspace in **full send** (`scripts/fullsend.py`; `fullsend.py on|off <ws>`, `list`) is one the user handed to Chief: drive it to merge without asking. One host drives a PR: a host that lists another under config `peers` refuses to take a PR that one has in full send, and leaves one they both have (no launch, push or question, and an answer you gave waits) to the other, or to the earlier handoff when they list each other. While that peer can't be reached it waits. A copy that isn't in full send here is left alone the same way while that peer has the PR in full send, but goes on when the peer can't be reached. If this host yields but that peer, which lists this one, can't get a clear answer from it, neither acts until the peer can; then the peer goes on. Your timed reminders about a held PR still fire here.

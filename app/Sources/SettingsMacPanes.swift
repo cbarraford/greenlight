@@ -8,7 +8,7 @@ extension SettingsView {
         VStack(alignment: .leading, spacing: DS.Space.s12) {
             sectionHeader("Open on launch")
             HStack(alignment: .top, spacing: DS.Space.s16) {
-                ForEach(Floors.levels, id: \.0) { floor in
+                ForEach(Floors.levels.filter { $0.0 != "tower" }, id: \.0) { floor in
                     let description = floor.0 == "greenlight" ? "Dashboard and chat" : floor.0 == "basement" ? "Terminal with sidebar" : "Terminal only"
                     SettingsChoice(title: floor.1, subtitle: description, selected: c.termOpens == floor.0, floor: floor.0, dark: isDark) {
                         c.termOpens = floor.0

@@ -159,6 +159,16 @@ extension App {
         case .toggleChat:
             toggleChat(in: target)  // the window's own chat
 
+        case .floor(let at):  // the page moved between Tower and Center: the floor bar follows it (a detached view has no floors)
+            guard from === target.web, target.floor.at != at else { return }
+            target.floor.at = at
+            Diag.event("floor", ["to": at == "tower" ? "tower" : "center"])
+
+        case .newGoal:  // Tower's "New goal…": Chief's composer, ready to type in
+            setChat(target, hidden: false)
+            if chief.input.isEmpty { chief.input = "New goal: " }
+            chief.typeTick += 1
+
         case .queue:
             lastQueue = Date(); greenlight.inboxOpen = false  // the page opened its own queue on ⌘⇧U or the bell: close the native inbox and dedupe the menu key
 
