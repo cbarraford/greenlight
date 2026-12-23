@@ -755,9 +755,18 @@ def unregister(ref, forge_path=None):
     return repo
 
 
+_AGENT_WORKTREE_RE = re.compile(
+    r"/\.claude/worktrees/"  # Claude Code: <repo>/.claude/worktrees/agent-<hex>
+    # agy's /swarm and subagents: ~/.gemini/antigravity-cli/worktrees/<conversation uuid>/swarm-<name>-<hex>. The uuid
+    # must be there: a checkout you made under another name there is yours
+    r"|/\.gemini/antigravity[^/]*/worktrees/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/"
+    r"|/\.system_generated/worktrees/")  # agy before it moved them to the folder above
+
+
 def agent_worktree(path):
-    """Claude Code's own subagent checkouts (`<repo>/.claude/worktrees/agent-…`): not a workspace, so hidden."""
-    return "/.claude/worktrees/" in path + "/"
+    """A checkout a harness made for one of its own subagents or swarm workers: not a workspace, so no listing has it
+    (board, sidebar, scan, dispatch, cleanup). Removing it is the harness's job; the swarm's own workspace stays listed."""
+    return bool(_AGENT_WORKTREE_RE.search(path + "/"))
 
 
 class _WorktreePaths:

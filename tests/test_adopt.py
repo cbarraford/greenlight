@@ -192,6 +192,13 @@ def test_plan_cap_tombstones_and_created_grace(gl_home):
     }
     assert _verdicts(p) == {"1": ("skip", "tombstoned"), "3": ("skip", "covered"), "4": ("skip", "tombstoned")}
 
+    # a swarm worker's checkout, listed before they were hidden: its open MR gets a workspace, never a tombstone (#772)
+    worker = "/h/.gemini/antigravity-cli/worktrees/fc0c5a24-8263-4d90-be9b-937c0dbadf4f/swarm-fixer-bf1c1c27"
+    adopt.DISMISSED.unlink(missing_ok=True)
+    adopt.save(adopt.STATE_FILE, {"seen": {"acme/widgets!1": {"id": worker, "name": "swarm-fixer-bf1c1c27"}}})
+    p, _ = _run_plan([_mr(1)], [])
+    assert p["dismissed"] == {} and _verdicts(p)["1"][0] == "create"
+
     # an earlier apply created it but no scan has seen it yet: don't create it twice
     adopt.save(adopt.STATE_FILE, {"created": {"acme/widgets!5": NOW - 30}})
     assert _verdicts(_run_plan([_mr(5)], [])[0])["5"][0] == "skip"
