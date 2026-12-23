@@ -3010,40 +3010,62 @@ def _review_mr_closed(root):
     return None
 
 
+def _run_review_cmd(root, label, cmd):
+    try:
+        p = subprocess.run(cmd, cwd=root, capture_output=True, text=True, timeout=60)
+        if p.returncode != 0:
+            return f"{label} failed:\n{(p.stderr or p.stdout).strip()[:800]}"
+        return None
+    except FileNotFoundError:
+        return f"{label}: tool not installed"
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return f"{label} failed: {type(e).__name__}"
+
+
+def _run_local_review_gates(root, requested_target):
+    import local_gates  # noqa: PLC0415
+    row = row_for(str(root))
+    proj = (row or {}).get("project")
+    tgt = requested_target or default_target(str(root))
+    res = local_gates.run(str(root), proj, "push", tgt)
+    errs = [
+        f"{item['name']} failed (rc={item.get('rc')}):\n{(item.get('tail') or '').strip()[:800]}"
+        for item in res.get("ran") or ()
+        if item.get("result") != "pass"
+    ]
+    if not res.get("ok") and not errs:
+        failed = res.get("failed") or {}
+        errs.append(f"{failed.get('name', 'local_gates')} failed ({failed.get('result', 'error')}):\n"
+                    f"{(failed.get('tail') or '').strip()[:800]}")
+    return errs
+
+
+def _compute_review_diff(root_str, requested_target):
+    tgt = requested_target or default_target(root_str)
+    sha = (git(root_str, "rev-parse", "HEAD") or "").strip()
+    subject = _review_subject(root_str, tgt)
+    diff = branch_diff(root_str, tgt, sha) if tgt and sha else None
+    return tgt, sha, subject, diff
+
+
 def _cmd_review(path, requested_target, det_only):
     root = Path(path or ".").resolve()
     if closed_why := _review_mr_closed(root):
         print(f"AUDIT ERROR {closed_why}; skip review")
         return 4
-    errs = []
+    diff_fut = None
     if (root / "scripts" / "check_safety.py").is_file():
-        for label, cmd in (
+        cmds = (
             ("ruff", ["ruff", "check", "scripts/", "tests/", "app/kokoro.py"]),
             ("safety", [sys.executable, str(root / "scripts" / "check_safety.py")]),
-        ):
-            try:
-                p = subprocess.run(cmd, cwd=root, capture_output=True, text=True, timeout=60)
-                if p.returncode != 0:
-                    errs.append(f"{label} failed:\n{(p.stderr or p.stdout).strip()[:800]}")
-            except FileNotFoundError:
-                errs.append(f"{label}: tool not installed")
-            except (OSError, subprocess.TimeoutExpired) as e:
-                errs.append(f"{label} failed: {type(e).__name__}")
-    else:
-        import local_gates  # noqa: PLC0415
-        row = row_for(str(root))
-        proj = (row or {}).get("project")
-        tgt = requested_target or default_target(str(root))
-        res = local_gates.run(str(root), proj, "push", tgt)
-        errs.extend(
-            f"{item['name']} failed (rc={item.get('rc')}):\n{(item.get('tail') or '').strip()[:800]}"
-            for item in res.get("ran") or ()
-            if item.get("result") != "pass"
         )
-        if not res.get("ok") and not errs:
-            failed = res.get("failed") or {}
-            errs.append(f"{failed.get('name', 'local_gates')} failed ({failed.get('result', 'error')}):\n"
-                        f"{(failed.get('tail') or '').strip()[:800]}")
+        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
+            cmd_futs = [ex.submit(_run_review_cmd, root, label, cmd) for label, cmd in cmds]
+            if not det_only:
+                diff_fut = ex.submit(_compute_review_diff, str(root), requested_target)
+            errs = [err for fut in cmd_futs if (err := fut.result())]
+    else:
+        errs = _run_local_review_gates(root, requested_target)
     if errs:
         print("\n".join(errs))
         return 3
@@ -3051,10 +3073,7 @@ def _cmd_review(path, requested_target, det_only):
         print("audit review passed (deterministic checks)")
         return 0
     try:
-        tgt = requested_target or default_target(str(root))
-        sha = (git(str(root), "rev-parse", "HEAD") or "").strip()
-        subject = _review_subject(str(root), tgt)
-        diff = branch_diff(str(root), tgt, sha) if tgt and sha else None
+        tgt, sha, subject, diff = diff_fut.result() if diff_fut is not None else _compute_review_diff(str(root), requested_target)
         if diff is None:
             print(f"AUDIT ERROR could not compute branch diff against target {tgt!r}")
             return 4

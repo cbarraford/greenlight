@@ -4133,6 +4133,28 @@ def phase_auth(now=None):
     )
 
 
+@contextlib.contextmanager
+def _temp_env(**updates):
+    prev = {k: os.environ.get(k) for k in updates}
+    try:
+        for k, v in updates.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        yield
+    finally:
+        for k, old in prev.items():
+            if old is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = old
+
+
+def _created_worktree(text):
+    return any(ln.startswith("- ✓ ") for ln in (text or "").splitlines())
+
+
 def _scan_tick(out, workspace, generation):
     """Refresh the inventory, then narrow the work without losing linked workspaces needed for live guards."""
     if workspace:
@@ -4141,15 +4163,24 @@ def _scan_tick(out, workspace, generation):
         out["phases"]["auth"] = {"ok": True, "did": phase_auth()}
     except Exception as e:  # noqa: BLE001 - an outage ping that can't be sent never stops the tick
         out["phases"]["auth"] = {"ok": False, "error": str(e)[:200]}
+    tick_started = time.time()
+    adopt_created = False
     if not workspace:
         code, text = script("adopt.py", "apply")
         out["phases"]["adopt"] = {"ok": code == 0, "out": text[-1500:]}
+        adopt_created = _created_worktree(text)
     # intake.py is fleet-wide like adopt: scheduled ticks only. Poll after adopt, so new workspaces are scanned this tick.
     intake_on = not workspace and (greenlight.CONFIG.get("intake") or {}).get("enabled") is True
+    intake_created = False
     if intake_on:
         code, text = script("intake.py", "poll")
         out["phases"]["intake"] = {"ok": code == 0, "out": text[-1500:]}
-    code, text = script("greenlight.py", *scan_args(workspace))
+        intake_created = _created_worktree(text)
+    # If adopt.py already ran a fresh saved scan during this tick and neither adopt nor intake mutated worktrees,
+    # greenlight.py report can reuse that exact snapshot instead of running a duplicate full scan.
+    reuse_after = str(tick_started) if (not workspace and not adopt_created and not intake_created) else None
+    with _temp_env(GREENLIGHT_SCAN_REUSE_AFTER=reuse_after):
+        code, text = script("greenlight.py", *scan_args(workspace))
     out["phases"]["scan"] = {"ok": code == 0, "out": text[-300:]}
     if code:
         out["error"] = "scan failed: nothing dispatched"
@@ -4321,7 +4352,9 @@ def tick(workspace=None, generation=None):
     if (not workspace or merged_now
             or (any(r["next"]["owner"] == "done" or (r.get("mr") or {}).get("state") == "merged" for r in rows)
                 and not cleanup_ran_lately())):
-        code, text = script("cleanup.py", "apply")
+        fresh_paths = [os.path.normpath(r["path"]) for r in rows if r.get("_merged_now") and r.get("path")]
+        with _temp_env(GREENLIGHT_CLEANUP_FRESH_PATHS=json.dumps(fresh_paths) if fresh_paths else None):
+            code, text = script("cleanup.py", "apply")
         out["phases"]["cleanup"] = {"ok": code == 0, "out": text[-1500:]}
     if merged_now:
         with contextlib.suppress(Exception):

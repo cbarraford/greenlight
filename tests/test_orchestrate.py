@@ -1997,4 +1997,66 @@ with mock.patch.object(_ab_mod, "tmux", side_effect=_sm_tmux):
     assert orchestrate._stop_merged_agents(_sm_rows) == ["pre-detached"]
 assert _sm_sent == [("send-keys", "-t", "%10", "Escape")], _sm_sent
 
+# ---- single-scan tick: adopt -> greenlight reuse env & cleanup fresh-paths on _merged_now
+_ss_env: list[tuple[str, str | None, str | None]] = []
+(HOME / "last.json").write_text(json.dumps({"rows": [row("ready", step="ready", owner="greenlight", action="mark ready", nxt={"cmd": ["gh", "pr", "ready", "1"]})]}))
+_saved_script_ss = orchestrate.script
+try:
+    def _ss_script(name, *a, timeout=0):
+        _ss_env.append((name, os.environ.get("GREENLIGHT_SCAN_REUSE_AFTER"), os.environ.get("GREENLIGHT_CLEANUP_FRESH_PATHS")))
+        if name == "adopt.py":
+            return 0, "\n## SKIPPED (1)\n- acme/w!1 [author] x — covered"
+        return 0, ""
+
+    orchestrate.script = _ss_script
+    orchestrate.tick()
+    gl_entry = next(e for e in _ss_env if e[0] == "greenlight.py")
+    assert gl_entry[1] is not None and float(gl_entry[1]) > 0, gl_entry
+    assert os.environ.get("GREENLIGHT_SCAN_REUSE_AFTER") is None  # cleaned up after tick
+
+    # When adopt.py creates a workspace, GREENLIGHT_SCAN_REUSE_AFTER is NOT set so greenlight.py scans fresh
+    _ss_env.clear()
+    def _ss_script_created(name, *a, timeout=0):
+        _ss_env.append((name, os.environ.get("GREENLIGHT_SCAN_REUSE_AFTER"), os.environ.get("GREENLIGHT_CLEANUP_FRESH_PATHS")))
+        if name == "adopt.py":
+            return 0, "\n## CREATED (1)\n- ✓ acme/w!9 [author] new — created"
+        return 0, ""
+
+    orchestrate.script = _ss_script_created
+    orchestrate.tick()
+    gl_entry2 = next(e for e in _ss_env if e[0] == "greenlight.py")
+    assert gl_entry2[1] is None, gl_entry2
+
+    # When greenlight.scan() runs with GREENLIGHT_SCAN_REUSE_AFTER matching a scan.done from this tick, it reuses last.json
+    _tick_t0 = time.time()
+    _reusable_scan_id = "tick-reuse-id"
+    _reusable_row = row("ready", step="ready", owner="greenlight", action="mark ready", nxt={"cmd": ["gh", "pr", "ready", "1"]}, mrx={"author": "octo"})
+    (HOME / "last.json").write_text(json.dumps({"scan_id": _reusable_scan_id, "ts": int(_tick_t0), "rows": [_reusable_row]}))
+    greenlight._mark_scan_done({"scan_id": _reusable_scan_id, "rows": [_reusable_row]})
+    with mock.patch.dict(os.environ, {"GREENLIGHT_SCAN_REUSE_AFTER": str(_tick_t0)}), \
+         mock.patch.object(greenlight, "_scan", side_effect=AssertionError("should reuse adopt's fresh scan")):
+        reused = greenlight.scan(save=True)
+    assert reused["scan_id"] == _reusable_scan_id
+
+    # When act() merges a PR (_merged_now), tick() forwards its path in GREENLIGHT_CLEANUP_FRESH_PATHS
+    _ss_env.clear()
+    _merged_row = row("merged-now", step="merge", owner="greenlight", action="merge #5", nxt={"cmd": ["gh", "pr", "merge", "5"]})
+    (HOME / "last.json").write_text(json.dumps({"rows": [_merged_row]}))
+    orchestrate.script = _ss_script
+    _saved_act_ss = orchestrate.act
+    try:
+        def _fake_merge_act(peers, cards, acts):
+            peers[0]["_merged_now"] = True
+            return ["ran gh pr merge 5"]
+        orchestrate.act = _fake_merge_act
+        orchestrate.tick()
+    finally:
+        orchestrate.act = _saved_act_ss
+    cl_entry = next(e for e in _ss_env if e[0] == "cleanup.py")
+    assert cl_entry[2] is not None and os.path.normpath(_merged_row["path"]) in json.loads(cl_entry[2]), cl_entry
+    assert os.environ.get("GREENLIGHT_CLEANUP_FRESH_PATHS") is None
+finally:
+    orchestrate.script = _saved_script_ss
+print("single-scan tick ok")
+
 print("test_orchestrate ok")

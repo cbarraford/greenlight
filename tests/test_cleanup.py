@@ -1447,3 +1447,133 @@ def test_merged_done_agent_with_premerge_turn_is_not_held_30m(gl_home, monkeypat
     turn["at"] = merged_ms - 5 * 60_000
     working_agy = {**done_agy, "state": "working"}
     assert _evaluate(world, {**w, "agents": [working_agy]}, busy=["/w/y"])[0] == "skip"
+
+
+def test_cleanup_seeds_from_fresh_last_json_and_mr_cache(gl_home):
+    """Fresh last.json and mr_cache.json eliminate redundant gh/glab calls for open PRs, merged PRs, and unmerged WIP branches."""
+    cleanup.clear_caches()
+    now = time.time()
+    world = _gh_world([
+        _gh_pr(10, "OPEN", "feat-open", head_oid="h10") | {"author": {"login": "gh-me"}},
+        _gh_pr(11, "OPEN", "rev-unapproved", head_oid="h11") | {"author": {"login": "alice"}},
+        _gh_pr(12, "MERGED", "feat-merged", head_oid="h12") | {"author": {"login": "gh-me"}},
+    ])
+    world.tree("/w/open", tip="h10", merge="feat-open")
+    world.tree("/w/rev", tip="h11")
+    world.tree("/w/merged", tip="h12", merge="feat-merged")
+    world.tree("/w/wip", tip="wip-tip", merge="wip-local")
+
+    # Without fresh last.json, evaluating these 4 workspaces hits `gh` for every one
+    gh_before = 0
+    for wt in (
+        {"path": "/w/open", "branch": "refs/heads/feat-open", "linkedPR": 10},
+        {"path": "/w/rev", "branch": "refs/heads/mr-11", "linkedPR": 11},
+        {"path": "/w/merged", "branch": "refs/heads/feat-merged", "linkedPR": 12},
+        {"path": "/w/wip", "branch": "refs/heads/wip-local"},
+    ):
+        _evaluate(world, wt, _gh_repo())
+    gh_before = sum(1 for c in world.calls if c[0] == "gh")
+    assert gh_before >= 7, world.calls
+
+    # Write fresh last.json (2s ago) matching these 4 workspaces -> 0 gh calls!
+    world.calls.clear()
+    (gl_home / "last.json").write_text(json.dumps({
+        "ts": now - 2,
+        "rows": [
+            {"path": "/w/open", "project": "octo/app", "forge": "github", "branch": "feat-open",
+             "next": {"step": "ci_green", "owner": "ci"},
+             "mr": {"iid": 10, "state": "opened", "role": "author", "sha": "h10", "target_branch": "main"}},
+            {"path": "/w/rev", "project": "octo/app", "forge": "github", "branch": "mr-11",
+             "next": {"step": "review", "owner": "me"},
+             "mr": {"iid": 11, "state": "opened", "role": "review", "sha": "h11", "approved_by": [], "target_branch": "main"}},
+            {"path": "/w/merged", "project": "octo/app", "forge": "github", "branch": "feat-merged",
+             "next": {"step": "done", "owner": "done"},
+             "mr": {"iid": 12, "state": "merged", "role": "author", "sha": "h12", "target_branch": "main"}},
+            {"path": "/w/wip", "project": "octo/app", "forge": "github", "branch": "wip-local",
+             "next": {"step": "freeform", "owner": "me"}, "mr": None},
+        ],
+    }))
+    cleanup.clear_caches()
+
+    assert _evaluate(world, {"path": "/w/open", "branch": "refs/heads/feat-open", "linkedPR": 10}, _gh_repo()) == ("keep", "MR #10 is open")
+    assert _evaluate(world, {"path": "/w/rev", "branch": "refs/heads/mr-11", "linkedPR": 11}, _gh_repo()) == ("keep", "MR #11 is open")
+    assert _evaluate(world, {"path": "/w/merged", "branch": "refs/heads/feat-merged", "linkedPR": 12}, _gh_repo()) == ("candidate", "MR #12 merged")
+    assert _evaluate(world, {"path": "/w/wip", "branch": "refs/heads/wip-local"}, _gh_repo()) == ("keep", "no MR/PR, branch not merged")
+    assert [c for c in world.calls if c[0] == "gh"] == []
+
+    # Seeding from mr_cache.json alone (without last.json) also makes 0 gh calls
+    (gl_home / "last.json").unlink()
+    (gl_home / cleanup.greenlight.MR_CACHE).write_text(json.dumps({
+        "scans": 1,
+        "mrs": {
+            "github:octo/app#10": {
+                "at": now - 5,
+                "mr": {"iid": 10, "state": "opened", "sha": "h10", "source_branch": "feat-open",
+                       "target_branch": "main", "author": {"username": cleanup.greenlight._me()}},
+            }
+        },
+        "branches": {
+            "github:octo/app:wip-local": {"sha": "wip-tip", "iid": None, "at": now - 5},
+        },
+    }))
+    cleanup.clear_caches()
+    world.calls.clear()
+    assert _evaluate(world, {"path": "/w/open", "branch": "refs/heads/feat-open", "linkedPR": 10}, _gh_repo()) == ("keep", "MR #10 is open")
+    assert _evaluate(world, {"path": "/w/wip", "branch": "refs/heads/wip-local"}, _gh_repo()) == ("keep", "no MR/PR, branch not merged")
+    assert [c for c in world.calls if c[0] == "gh"] == []
+
+
+def test_cleanup_seed_safety_fallbacks(gl_home, monkeypatch):
+    """Stale snapshots, just-merged paths, approved reviews, merged no-MR branches, and allow_seed=False always query live."""
+    cleanup.clear_caches()
+    now = time.time()
+    pr_merged = _gh_pr(20, "MERGED", "just-merged", head_oid="h20") | {"author": {"login": "gh-me"}}
+    pr_approved = _gh_pr(21, "OPEN", "rev-approved", head_oid="h21") | {"author": {"login": "alice"}}
+    pr_approved["latestReviews"] = [{"author": {"login": "gh-me"}, "state": "APPROVED"}]
+    world = _gh_world([pr_merged, pr_approved])
+    world.tree("/w/just-merged", tip="h20", merge="just-merged")
+    world.tree("/w/rev-approved", tip="h21")
+    world.tree("/w/merged-nomr", tip="base", merge="merged-nomr", ancestors=[("base", "origin/main")])
+
+    (gl_home / "last.json").write_text(json.dumps({
+        "ts": now - 2,
+        "rows": [
+            {"path": "/w/just-merged", "project": "octo/app", "forge": "github", "branch": "just-merged",
+             "next": {"step": "merge", "owner": "greenlight"},
+             "mr": {"iid": 20, "state": "opened", "role": "author", "sha": "h20", "target_branch": "main"}},
+            {"path": "/w/rev-approved", "project": "octo/app", "forge": "github", "branch": "mr-21",
+             "next": {"step": "review", "owner": "me"},
+             "mr": {"iid": 21, "state": "opened", "role": "review", "sha": "h21", "approved_by": ["gh-me"], "target_branch": "main"}},
+            {"path": "/w/merged-nomr", "project": "octo/app", "forge": "github", "branch": "merged-nomr",
+             "next": {"step": "freeform", "owner": "me"}, "mr": None},
+        ],
+    }))
+    cleanup.clear_caches()
+
+    # 1. GREENLIGHT_CLEANUP_FRESH_PATHS bypasses seed for a PR merged during act() in this tick
+    monkeypatch.setenv("GREENLIGHT_CLEANUP_FRESH_PATHS", json.dumps(["/w/just-merged"]))
+    assert _evaluate(world, {"path": "/w/just-merged", "branch": "refs/heads/just-merged", "linkedPR": 20}, _gh_repo()) == ("candidate", "MR #20 merged")
+    assert any(c[0] == "gh" for c in world.calls)
+    monkeypatch.delenv("GREENLIGHT_CLEANUP_FRESH_PATHS", raising=False)
+
+    # 2. Review PR with approvals falls back to live check (detects "approved by me")
+    world.calls.clear()
+    assert _evaluate(world, {"path": "/w/rev-approved", "branch": "refs/heads/mr-21", "linkedPR": 21}, _gh_repo()) == ("candidate", "MR #21 approved by me")
+    assert any(c[0] == "gh" for c in world.calls)
+
+    # 3. No-MR branch whose tip IS already in origin/default falls back to live check before deleting
+    world.calls.clear()
+    assert _evaluate(world, {"path": "/w/merged-nomr", "branch": "refs/heads/merged-nomr", "comment": "Goal met: done"}, _gh_repo()) == ("candidate", "no MR/PR, branch merged into origin/main")
+    assert any(c[0] == "gh" for c in world.calls)
+
+    # 4. Stale last.json (> SEED_MAX_AGE) falls back to live check
+    (gl_home / "last.json").write_text(json.dumps({
+        "ts": now - cleanup.SEED_MAX_AGE - 30,
+        "rows": [{"path": "/w/just-merged", "project": "octo/app", "forge": "github", "branch": "just-merged",
+                  "next": {"step": "merge", "owner": "greenlight"},
+                  "mr": {"iid": 20, "state": "opened", "role": "author", "sha": "h20", "target_branch": "main"}}],
+    }))
+    cleanup.clear_caches()
+    world.calls.clear()
+    assert _evaluate(world, {"path": "/w/just-merged", "branch": "refs/heads/just-merged", "linkedPR": 20}, _gh_repo()) == ("candidate", "MR #20 merged")
+    assert any(c[0] == "gh" for c in world.calls)
