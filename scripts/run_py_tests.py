@@ -389,7 +389,7 @@ def _pytest_batch_label(batch: list[Path], idx: int, total: int) -> str:
 
 
 # Suites far slower than their size says: each runs beside the size-packed batches, never inside one, and starts first.
-# The `-k` expressions split a suite into complementary jobs (they also cover unparameterized tests once); "" is all of it.
+# With more than one worker the `-k` expressions split it into complementary jobs (unparameterized tests run once); "" is all of it.
 OWN_JOBS = {"test_tmux_scroll.py": ("vim", "not vim"),  # each editor uses its own server
             "test_home_migration.py": ("",)}  # over a hundred real CLI runs
 
@@ -399,10 +399,10 @@ def _suite_commands(scripts: list[Path], pytests: list[Path], workers: int, use_
     early: list[tuple[str, list[str]]] = []
     remaining = []
     for path in pytests:
-        if workers > 1 and path.name in OWN_JOBS and path.resolve() == ROOT / "tests" / path.name:
+        if path.name in OWN_JOBS and path.resolve() == ROOT / "tests" / path.name:
             cmd = pytest_cmd([path], use_cov=use_cov)
             early.extend((f"pytest {_rel(path)} [{expr}]", [*cmd, "-k", expr]) if expr else (f"pytest {_rel(path)}", cmd)
-                         for expr in OWN_JOBS[path.name])
+                         for expr in (OWN_JOBS[path.name] if workers > 1 else ("",)))
         else:
             remaining.append(path)
     jobs = [(_rel(p), script_cmd(p, use_cov=use_cov), p.stat().st_size) for p in scripts]

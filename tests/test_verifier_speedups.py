@@ -217,14 +217,17 @@ def test_a_slow_suite_never_shares_a_batch():
     import run_py_tests as rpt
 
     suites = [p for p in sorted((ROOT / "tests").glob("test_*.py")) if not rpt.is_ui_suite(p.name)]
-    jobs = rpt._suite_commands([], suites, 4, True)
-    for name, exprs in rpt.OWN_JOBS.items():
-        path = ROOT / "tests" / name
-        assert path in suites, f"{name} is gone: drop it from OWN_JOBS"
-        mine = [i for i, (_, cmd) in enumerate(jobs) if str(path) in cmd]
-        assert len(mine) == len(exprs) and max(mine) < sum(map(len, rpt.OWN_JOBS.values())), "it starts first"
-        assert not any(str(other) in jobs[i][1] for i in mine for other in suites if other != path)
-    assert all(sum(str(p) in cmd for _, cmd in jobs) == 1 for p in suites if p.name not in rpt.OWN_JOBS), "the rest run once"
+    split = {"test_home_migration.py": [None], "test_tmux_scroll.py": ["vim", "not vim"]}
+    for workers in (1, 4):
+        jobs = [cmd for _, cmd in rpt._suite_commands([], suites, workers, True)]
+        own = {name: exprs if workers > 1 else [None] for name, exprs in split.items()}
+        for name, exprs in own.items():
+            path = ROOT / "tests" / name
+            mine = [i for i, cmd in enumerate(jobs) if str(path) in cmd]
+            assert [jobs[i][jobs[i].index("-k") + 1] if "-k" in jobs[i] else None for i in mine] == exprs, (workers, name)
+            assert max(mine) < sum(map(len, own.values())), "it starts first"
+            assert not any(str(other) in jobs[i] for i in mine for other in suites if other != path)
+        assert all(sum(str(p) in cmd for cmd in jobs) == 1 for p in suites if p.name not in own), "the rest run once"
 
 
 def test_local_slots_default_jobs_batching_and_multislot_lock(isolated, tmp_path, monkeypatch):
