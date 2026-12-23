@@ -116,6 +116,48 @@ def test_swift_source(repo):
     assert "currentColor" not in src and "extension Image" in src and "init(ds name: String" in src
 
 
+@pytest.mark.parametrize("d, want", [
+    ("M1 2h3v4l-1-1z", [("M", 1, 2), ("L", 4, 2), ("L", 4, 6), ("L", 3, 5), ("Z",)]),
+    ("m1 1 2 0 0 2", [("M", 1, 1), ("L", 3, 1), ("L", 3, 3)]),  # more pairs after a move are lines
+    ("M1 1zl1 0", [("M", 1, 1), ("Z",), ("L", 2, 1)]),  # z goes back to where the path began
+    ("M0 0C1 1 2 2 3 0s2-1 3 0", [("M", 0, 0), ("C", 1, 1, 2, 2, 3, 0), ("C", 4, -2, 5, -1, 6, 0)]),  # s mirrors the last control point
+    ("M0 0a0 5 0 0 1 3 0", [("M", 0, 0), ("L", 3, 0)]),  # an arc with no radius is a line
+])
+def test_flatten(d, want):
+    got = icons.flatten(d)
+    assert [s[0] for s in got] == [s[0] for s in want]
+    assert [s[1:] for s in got] == [pytest.approx(s[1:]) for s in want]
+
+
+def test_flatten_arcs_stay_on_the_circle():
+    r = 6.5
+    segs = icons.flatten(icons._as_path("circle", {"cx": "8", "cy": "8", "r": str(r)}))
+    curves = [s for s in segs if s[0] == "C"]
+    assert len(curves) == 4 and curves[-1][-2:] == pytest.approx((14.5, 8))
+    x, y = segs[0][1:]
+    for c in curves:
+        mid = [(p + 3 * q + 3 * u + v) / 8 for p, q, u, v in zip((x, y), c[1:3], c[3:5], c[5:7], strict=True)]
+        assert (mid[0] - 8) ** 2 + (mid[1] - 8) ** 2 == pytest.approx(r * r, rel=1e-3)
+        x, y = c[5:7]
+    # flags may touch the number after them: a 90° turn from (3, 0) to (0, 3)
+    assert icons.flatten("M3 0a3 3 0 01-3 3")[-1][-2:] == pytest.approx((0, 3))
+
+
+def test_flatten_refuses_what_ios_cannot_draw():
+    with pytest.raises(ValueError, match="command Q"):
+        icons.flatten("M0 0Q1 1 2 2")
+    with pytest.raises(ValueError, match="<ellipse>"):
+        icons._as_path("ellipse", {})
+
+
+def test_ios_file_is_written_where_the_app_is(repo):
+    recs, _ = icons.load(repo)
+    assert icons.IOS not in icons.expected(recs, repo)
+    (repo / icons.IOS).parent.mkdir(parents=True)
+    src = icons.expected(recs, repo)[icons.IOS]
+    assert all(f'"{n}": (' in src for n in recs)
+
+
 def test_repo_is_clean():
     assert icons.run_check(ROOT) == []
 

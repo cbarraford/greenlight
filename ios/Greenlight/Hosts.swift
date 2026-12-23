@@ -1,0 +1,47 @@
+import SwiftUI
+
+/// The paired hosts, and taking one off.
+struct Hosts: View {
+    @Environment(Store.self) private var store
+    let pair: () -> Void
+    @State private var leaving: Host?
+    @State private var untold: String?
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: DS.Space.s12) {
+                Text("Hosts").type(DS.TypeRole.titleLg).foregroundStyle(Color.ink).accessibilityAddTraits(.isHeader)
+                if let untold { Note(words: "\(untold) couldn't be told, so it still lists this iPhone. Take it off there with phone_api.py revoke.") }
+                ForEach(store.hosts) { row($0) }
+                Button("Pair another host…", action: pair).buttonStyle(.ds(.secondary))
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, DS.Space.s16)
+        }
+        .background(Color.canvas)
+        .toolbarTitleDisplayMode(.inline)
+        .confirmationDialog("Unpair \(leaving?.name ?? "")?", isPresented: Binding { leaving != nil } set: { if !$0 { leaving = nil } }, titleVisibility: .visible, presenting: leaving) { host in
+            Button("Unpair", role: .destructive) { Task { untold = await store.unpair(host) ? nil : host.name } }
+        } message: { _ in Text("This iPhone stops showing its questions. You can pair it again with a new code.") }
+    }
+
+    private func row(_ h: Store.HostState) -> some View {
+        VStack(alignment: .leading, spacing: DS.Space.s8) {
+            Text(h.host.name).type(DS.TypeRole.titleSm).foregroundStyle(Color.ink)
+            Text(h.host.url.host() ?? "").type(DS.TypeRole.bodyCopy).foregroundStyle(Color.muted)
+            Text(state(h)).type(DS.TypeRole.bodyCopy).foregroundStyle(Color.muted)
+            Button("Unpair…") { leaving = h.host }.buttonStyle(.ds(.danger)).accessibilityLabel("Unpair \(h.host.name)")
+        }
+        .card()
+    }
+
+    private func state(_ h: Store.HostState) -> String {
+        let when = h.updated.map { "updated \(ago($0))" } ?? "not reached yet"
+        return switch h.trouble {
+        case nil: h.updated == nil ? "Connecting" : "Connected, \(when)"
+        case .unpaired: "It no longer knows this iPhone"
+        case .notRunning: "Its phone server isn't running, \(when)"
+        case .unreachable, .refused: "Can't reach it, \(when)"
+        }
+    }
+}

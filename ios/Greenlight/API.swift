@@ -1,0 +1,154 @@
+import Foundation
+
+/// A paired host: its phone server's address (scripts/phone_api.py) and this phone's token for it.
+struct Host: Codable, Identifiable, Hashable, Sendable {
+    let url: URL, name: String, token: String
+    var id: URL { url }
+}
+
+/// One open question, as phone_answers.view() sends it.
+struct Question: Codable, Identifiable, Hashable, Sendable {
+    struct Option: Codable, Hashable, Sendable {
+        let label: String, does: String
+        let held: String?  // why this answer can't be given from a phone
+    }
+    let id: String
+    let seen: String  // what was on this screen: sent back with the answer, so one meant for an older question is refused
+    let question: String
+    let asked: Double
+    let workspace: String?, goal: String?
+    let options: [Option]
+
+    var askedAt: Date { Date(timeIntervalSince1970: asked) }
+    var about: String? { [goal, workspace].compactMap { $0 }.first { !$0.isEmpty } }
+}
+
+/// Why a host's answer isn't there.
+enum Trouble: Error, Equatable {
+    case unreachable        // no connection: Tailscale is off, or the host is down
+    case notRunning         // the tailnet address answers, the phone server behind it doesn't
+    case unpaired           // it revoked this phone
+    case refused(String)    // it said why
+}
+
+/// What the host did with an answer.
+enum Outcome: Equatable {
+    case recorded
+    case closed(String)     // answered or closed already
+    case changed            // not the question this phone showed: nothing was recorded
+    case held(String)
+}
+
+/// Where a phone server may be: https anywhere, plain http only on this device (tests).
+enum HostAddress {
+    static func parse(_ text: String) -> URL? {
+        let raw = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard var c = URLComponents(string: raw.contains("://") ? raw : "https://" + raw), let host = c.host, !host.isEmpty, c.user == nil, c.password == nil,
+              c.scheme == "https" || c.scheme == "http" && ["127.0.0.1", "localhost"].contains(host) else { return nil }
+        c.path = ""
+        c.query = nil
+        c.fragment = nil
+        return c.url
+    }
+}
+
+/// What `phone_api.py pair` prints: greenlight://pair?url=…&code=…
+struct PairLink: Hashable, Sendable {
+    let url: URL, code: String
+
+    init?(url: URL, code: String) {
+        (self.url, self.code) = (url, code.trimmingCharacters(in: .whitespacesAndNewlines))
+        if self.code.isEmpty { return nil }
+    }
+
+    init?(_ link: URL) {
+        guard link.scheme == "greenlight", link.host() == "pair", let q = URLComponents(url: link, resolvingAgainstBaseURL: false)?.queryItems,
+              let url = q.first(where: { $0.name == "url" })?.value.flatMap(HostAddress.parse),
+              let code = q.first(where: { $0.name == "code" })?.value else { return nil }
+        self.init(url: url, code: code)
+    }
+
+    /// The first link in copied text, which may have the words around it too.
+    init?(in text: String) {
+        guard let word = text.split(whereSeparator: \.isWhitespace).first(where: { $0.hasPrefix("greenlight://") }), let link = URL(string: String(word)) else { return nil }
+        self.init(link)
+    }
+}
+
+/// Calls to one phone server.
+enum API {
+    private static let session: URLSession = {
+        let c = URLSessionConfiguration.ephemeral
+        c.timeoutIntervalForRequest = 10
+        c.httpCookieStorage = nil
+        c.urlCache = nil
+        return URLSession(configuration: c)
+    }()
+
+    /// Never follow a redirect: it would carry the token to another address.
+    private final class NoRedirects: NSObject, URLSessionTaskDelegate {
+        func urlSession(_: URLSession, task _: URLSessionTask, willPerformHTTPRedirection _: HTTPURLResponse, newRequest _: URLRequest) async -> URLRequest? { nil }
+    }
+
+    private struct Fault: Decodable { let error: String?, why: String?, did: String? }
+
+    private static func call(_ method: String, _ url: URL, token: String? = nil, etag: String? = nil, body: [String: String]? = nil) async throws(Trouble) -> (Int, Data, String?) {
+        var r = URLRequest(url: url)
+        r.httpMethod = method
+        if let token { r.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
+        if let etag { r.setValue(etag, forHTTPHeaderField: "If-None-Match") }
+        if let body {
+            r.httpBody = try? JSONEncoder().encode(body)
+            r.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        }
+        guard let (data, reply) = try? await session.data(for: r, delegate: NoRedirects()), let http = reply as? HTTPURLResponse else { throw .unreachable }
+        return (http.statusCode, data, http.value(forHTTPHeaderField: "ETag"))
+    }
+
+    private static func fault(_ code: Int, _ data: Data) -> Trouble {
+        let f = try? JSONDecoder().decode(Fault.self, from: data)
+        if code == 401 { return .unpaired }
+        if let why = f?.why { return .refused(why) }
+        return code >= 500 ? .notRunning : .refused("That address answered, but it isn't a Greenlight phone server.")
+    }
+
+    private static func decode<T: Decodable>(_: T.Type, _ data: Data) throws(Trouble) -> T {
+        guard let v = try? JSONDecoder().decode(T.self, from: data) else { throw .refused("This host's Greenlight and this app don't match. Update both.") }
+        return v
+    }
+
+    static func pair(_ link: PairLink, phone: String) async throws(Trouble) -> Host {
+        struct Paired: Decodable { let token: String, name: String }
+        let (code, data, _) = try await call("POST", link.url.appending(path: "v1/pair"), body: ["code": link.code, "name": phone])
+        guard code == 200 else { throw fault(code, data) }
+        let p = try decode(Paired.self, data)
+        return Host(url: link.url, name: p.name, token: p.token)
+    }
+
+    /// The host's open questions, or nil when they're the ones `etag` came with.
+    static func questions(_ h: Host, etag: String?) async throws(Trouble) -> (questions: [Question], etag: String?)? {
+        struct Page: Decodable { let questions: [Question] }
+        let (code, data, tag) = try await call("GET", h.url.appending(path: "v1/questions"), token: h.token, etag: etag)
+        if code == 304 { return nil }
+        guard code == 200 else { throw fault(code, data) }
+        return (try decode(Page.self, data).questions, tag)
+    }
+
+    /// Safe to send again: the same answer from this phone is recorded once.
+    static func answer(_ h: Host, _ q: Question, _ answer: String) async throws(Trouble) -> Outcome {
+        let (code, data, _) = try await call("POST", h.url.appending(path: "v1/questions/\(q.id)/answer"), token: h.token, body: ["seen": q.seen, "answer": answer])
+        let f = try? JSONDecoder().decode(Fault.self, from: data)
+        switch f?.did {
+        case "changed": return .changed
+        case "held": return .held(f?.why ?? "This one is answered on your Mac.")
+        case "stale", "gone": return .closed(f?.why ?? "")
+        case .some where code == 200: return .recorded
+        default: throw fault(code, data)
+        }
+    }
+
+    static func unpair(_ h: Host) async throws(Trouble) {
+        let (code, data, _) = try await call("DELETE", h.url.appending(path: "v1/device"), token: h.token)
+        guard code == 200 || code == 401 else { throw fault(code, data) }
+    }
+}
