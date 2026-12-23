@@ -1151,12 +1151,19 @@ const fx = (() => {
   addEventListener("resize", () => {
     if (mode === "off") return;
     size(true);
+    last = 0;
     const cur = document.getElementById("s");
     if (mode === "think") syncZone(cur);
-    else if (mode === "ambient") { if (canAmbient(cur)) syncZone(cur); else { mode = "off"; kick(); } }
+    else if (mode === "ambient") { if (canAmbient(cur)) syncZone(cur); else { mode = "off"; kick(); return; } }
     else if (mode === "frontier") { targetFrontierY = contentBottom(cur); histMask(); }
     else if (mode === "reveal") { aim(lines(born || cur)); histMask(); }
     else if (mode === "scatter") { mode = "think"; aimAt = null; document.body.dataset.fx = "think"; syncZone(cur); }
+    if (!isPaused() && vis > 0) {
+      if (!ink) readInk();
+      useVz = mode !== "ambient";
+      if (useVz) visual(0, performance.now() - t0, 0);
+      else draw(0, 0, performance.now() - t0, performance.now());
+    }
   });
   addEventListener("scroll", () => {
     if (!isPaused() && (mode === "ambient" || mode === "frontier") && !scrollRaf) {
