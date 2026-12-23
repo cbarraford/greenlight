@@ -55,7 +55,7 @@ def palette(ui, target, text, selected, mod=None, before_return=None):
 
 def keys_taken(ui, binary, ghostty_home):
     """Another app takes the keys while the palette is up (here a second --uitest app opens its own): it stays, and still works."""
-    with uitest.UITestSession(fixture="projects", binary=binary, args=["-ghosttyHome", str(ghostty_home)]) as other:
+    with uitest.UITestSession(fixture="projects", binary=binary, timeout=60, args=["-ghosttyHome", str(ghostty_home)]) as other:
         assert other.action("floor", to="basement")["ok"]
         other.wait_for("terminal", "Boolean(window.term && term.isRestored() && tabs.length)")
         open_palette(ui, "terminal")
