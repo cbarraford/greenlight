@@ -1447,6 +1447,15 @@ test("Loft: a question on one part shows on the goal, in its line and on that pa
     assert.deepEqual([await row.locator(".pill").textContent(), await row.locator(".lftsay").textContent()], ["Needs you", "Waiting on your answer"]);
     await row.locator(".lftname").click();
     assert.deepEqual(await p.$$eval(".lftt.parts tbody tr", es => es.map(e => [e.querySelector(".lftsay").textContent, e.querySelector(".pill").textContent])), [["Waiting on your answer", "Needs you"], ["Done", "Done"]]);
+    await p.keyboard.press("Escape");
+    await p.evaluate(() => mc.decisions({pings: [{id: "chat:1", ping: false, text: "Which store?", options: ["Redis", "SQLite"], ws: ["base"], ts: 1}]}));  // Chief's own, asked in its chat: nothing on the board says it waits
+    await p.locator(".lftcard", {hasText: "Which store?"}).locator("button:has-text('Details…')").click();
+    await p.keyboard.press("z"); await p.keyboard.press("Escape");
+    assert.deepEqual([await p.locator(".lftcard", {hasText: "Which store?"}).count(), await row.locator(".pill").textContent()], [0, "Needs you"], "snoozed: off the cards, still on you");
+    await p.evaluate(s => { const b = s.pucks.find(x => x.name === "base"); b.steward_drift = {kind: "target_changed", target: "next", sha: "abc", ts: 1}; mc.update({...s, scanned: 2}); mc.decisions({pings: []}) }, loftSnap());
+    await p.locator(".lftcard", {hasText: "Target changed"}).locator("button:has-text('Details…')").click();
+    await p.keyboard.press("z"); await p.keyboard.press("Escape");
+    assert.deepEqual([await p.locator(".lftcard", {hasText: "Target changed"}).count(), await row.locator(".pill").textContent()], [0, "Needs you"], "a paused Steward too");
     assert.deepEqual(p._errs, []);
   } finally { await p.close() }
 });

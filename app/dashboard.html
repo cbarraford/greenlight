@@ -5416,7 +5416,8 @@ function loftGoals(){  // {goals, reviews}: every goal of yours in this window's
   const mine = p => p.mr?.role !== "review" && !["review", "automation"].includes(p.step) && !!(p.goal || p.campaign || driven(p));
   for (const p of arr(ui.snap?.pucks)) { const k = fsTwin(p), q = best.get(k); if (view.has(k) && (!q || fsStand(p) > fsStand(q))) best.set(k, p) }
   const all = [...best.values()].filter(p => !isParked(p) || driven(p)), usual = fsUsual(all.filter(isFS), now), queue = dqLive(), asks = dqRanked(queue).filter(it => it.tier !== "info"), rank = [...Object.keys(GOAL_KINDS), "done"];
-  const waits = wsKeys(p => (asking(p) || p.state === "needs") && (isFS(p) || !isParked(p)));  // waits: on you, on either host, a question you snoozed included
+  const open = dqAll().filter(it => !["land", "info"].includes(it.tier));  // every question, a snoozed one too
+  const waits = wsKeys(p => (asking(p) || p.state === "needs") && (isFS(p) || !isParked(p)) || open.some(it => askHits(it, p)));  // on you, on either host
   for (const it of asks) it.on = wsKeys(p => askHits(it, p));
   const urgent = xs => xs.sort((a, b) => rank.indexOf(a.kind) - rank.indexOf(b.kind))[0];
   const goals = goalSets(all.filter(p => mine(p) && p.mr?.state !== "closed")).map(every => {
