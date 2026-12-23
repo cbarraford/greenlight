@@ -1048,6 +1048,14 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
     check("bug reports: only the setting makes a report automatic",
           bugAllowed("status", auto: false, mode: "ask") && !bugAllowed("status", auto: false, mode: "manual") && bugAllowed("file", auto: false, mode: "manual")
           && bugAllowed("file", auto: true, mode: "auto") && !bugAllowed("file", auto: true, mode: "ask"))
+    let bugSettings = AppSettings()
+    bugSettings.bugReports = "ask"; ud.removeObject(forKey: "bugAutoSince")
+    bugSettings.bugReports = "auto"
+    let autoSince = ud.double(forKey: "bugAutoSince")
+    ud.set(1.0, forKey: "bugAutoSince"); bugSettings.bugReports = "auto"
+    check("bug reports: turning automatic filing on notes when, and choosing it again doesn't move it",
+          abs(Date().timeIntervalSince1970 - autoSince) < 60 && ud.double(forKey: "bugAutoSince") == 1)
+    ["bugReports", "bugAutoSince"].forEach { ud.removeObject(forKey: $0) }
     func parkOf(_ b: [String: Any]) -> [String] {
         guard case .park(let name, let on, let h)? = DashboardCommand.decode(b) else { return [] }
         return [name, on ? "on" : "off", h ?? "nil"]

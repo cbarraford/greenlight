@@ -8,7 +8,8 @@
 Only a script's uncaught exception and a page's JavaScript error count, and only with a place in the code: a failure Greenlight
 handled, or one the network, a sign-in or a timeout caused, isn't a bug to report. A report is built from diag.clean()'s fields
 (versions, component, type, class, code location, count), never from free text, and passes diag.gate() before it is sent.
-`status` never files: the app decides, from the setting that lives on the Mac. "auto" marks a report nobody clicked.
+`status` never files: the app decides, from the setting that lives on the Mac. "auto" marks a report nobody clicked, and only an
+error first seen after "auto_since", when automatic filing was turned on, may go that way: the ones already waiting stay yours.
 State: $GREENLIGHT_HOME/diag/bug-reports.json.
 """
 import hashlib
@@ -88,7 +89,7 @@ def found(s, app_events, now, upto=None):
         sig = signature(e, at[0])
         if ts <= s["done"].get(sig, {}).get("at", 0):
             continue
-        g = groups.setdefault(sig, {"id": sig, "count": 0})
+        g = groups.setdefault(sig, {"id": sig, "count": 0, "first": ts})
         g.update(e=e, at=at, last=ts, count=g["count"] + 1)
     # settled: filed or skipped in this version, or less than a day ago (a version can change many times a day)
     old = s["done"]
@@ -117,8 +118,17 @@ def shareable(r, hit):
     return not (hit(r["title"]) or hit(r["body"]))
 
 
-def status(s, app_events, now):
-    rs = [render(g) for g in found(s, app_events, now)]
+def waiting(g, j, now):
+    """Whether the error was here before automatic filing was turned on (no time given: assume so, so nothing files itself)."""
+    since = j.get("auto_since")
+    return g["first"] <= (since if isinstance(since, int | float) and since > 0 else now)
+
+
+def status(s, j, app_events, now):
+    gs = found(s, app_events, now)
+    if "auto_since" in j:  # automatic: one that can file itself isn't held up behind one that waits for a click
+        gs.sort(key=lambda g: waiting(g, j, now))
+    rs = [render(g) | ({"waiting": True} if "auto_since" in j and waiting(g, j, now) else {}) for g in gs]
     try:
         hit = diag.gate()
         rs = [r for r in rs if shareable(r, hit)]  # one that could never be sent isn't worth asking about
@@ -162,6 +172,8 @@ def file(s, j, app_events, now):
         done = s["done"].get(sig) or {}  # another window got here first
         return ({"ok": True, "filed": False, "known": True, "url": done["url"]} if done.get("url")
                 else {"ok": False, "reason": "This error is no longer in the diagnostic trail."})
+    if auto and waiting(g, j, now):
+        return {"ok": True, "filed": False, "waiting": True}
     r = render(g)
     try:
         ok = shareable(r, diag.gate())
@@ -188,7 +200,7 @@ def run(j):
     with state_io.file_lock(state_path().with_suffix(".lock")):  # two windows, or two Macs, never file one error twice
         s = load(now)
         if op == "status":
-            return status(s, app, now)
+            return status(s, j, app, now)
         if op == "file":
             try:
                 return file(s, j, app, now)

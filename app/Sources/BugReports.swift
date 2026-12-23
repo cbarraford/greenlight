@@ -21,7 +21,9 @@ extension App {
         Diag.q.async {
             let app = ((try? String(contentsOf: Diag.url, encoding: .utf8)) ?? "").split(separator: "\n").filter { $0.contains("\"js_error\"") }.suffix(200)
                 .compactMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) }
-            let input = (try? JSONSerialization.data(withJSONObject: ["op": op, "id": id, "upto": upto, "auto": auto, "app_events": app])) ?? Data("{}".utf8)
+            var ask: [String: Any] = ["op": op, "id": id, "upto": upto, "auto": auto, "app_events": app]
+            if mode == "auto" { ask["auto_since"] = ud.double(forKey: "bugAutoSince") }
+            let input = (try? JSONSerialization.data(withJSONObject: ask)) ?? Data("{}".utf8)
             DispatchQueue.main.async {
                 _ = defaultExecutor.run("\(pyCmd(on: h))/diag.py bug", on: h, stdin: String(decoding: input, as: UTF8.self), onFinish: { result in
                     reply((try? JSONSerialization.jsonObject(with: Data(result.stdout.utf8))) as? [String: Any]

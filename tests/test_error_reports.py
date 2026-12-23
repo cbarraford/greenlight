@@ -179,15 +179,33 @@ def test_a_repo_without_the_label_still_gets_the_issue(env):
 def test_automatic_reports_stop_at_the_daily_cap(env):
     for i in range(er.AUTO_CAP):
         env.crash(err=f"E{i}")
-        assert env.bug("file", env.pending(), auto=True)["filed"]
+        assert env.bug("file", env.pending(), auto=True, auto_since=NOW)["filed"]
     assert env.bug("status")["auto"]["url"].endswith(f"/{er.AUTO_CAP}")
     env.crash(err="OneMore")
     st = env.bug("status")
-    assert st["capped"] and env.bug("file", st["pending"], auto=True) == {"ok": True, "filed": False, "capped": True}
+    assert st["capped"] and env.bug("file", st["pending"], auto=True, auto_since=NOW) == {"ok": True, "filed": False, "capped": True}
     assert len(env.created()) == er.AUTO_CAP
     assert env.bug("file", st["pending"])["filed"]  # a click still files
     env.now += er.DAY + 1
     assert env.bug("status")["capped"] is False and env.bug("status")["auto"] is None
+
+
+def test_turning_on_automatic_leaves_the_errors_already_waiting(env):
+    env.crash()
+    on = env.now + 5
+    env.now += 10
+    r = env.pending(auto_since=on)
+    assert r["waiting"] and "waiting" not in env.pending()
+    env.crash()  # seen again since: still the one that was waiting
+    for kw in ({"auto_since": on}, {"auto_since": 0}, {"auto_since": "x"}, {}):  # no time given: nothing files itself
+        assert env.bug("file", env.pending(), auto=True, **kw) == {"ok": True, "filed": False, "waiting": True}, kw
+    env.crash(err="ValueError")
+    env.crash()  # the waiting one is the newest again, and doesn't hold up the other
+    new = env.pending(auto_since=on)
+    assert new["err"] == "ValueError" and "waiting" not in new
+    assert env.bug("file", new, auto=True, auto_since=on)["filed"]
+    left = env.pending(auto_since=on)
+    assert left["id"] == r["id"] and left["waiting"] and env.bug("file", left)["filed"]  # a click still files it
 
 
 def test_the_command_reads_json_and_survives_junk(env, monkeypatch, capsys):

@@ -226,7 +226,7 @@ body.hasdock main{padding-right:var(--dock-w)}
 #bugpop .bugh{display:flex;flex-direction:column;gap:var(--ds-space-4)} #bugpop h2{display:flex;align-items:center;gap:var(--ds-space-8);font:var(--ds-type-strong)} #bugpop h2 .s-crashed{display:flex}
 #bugpop p{color:var(--ds-fg-muted);font:var(--ds-type-body-copy)}
 #bugpop dl{display:grid;grid-template-columns:56px minmax(0,1fr);gap:var(--ds-space-4) var(--ds-space-8);font:var(--ds-type-body)} #bugpop dt{color:var(--ds-fg-muted)} #bugpop dd{overflow-wrap:anywhere}
-#bugpop .bugtext{max-height:240px;overflow:auto;padding:var(--ds-space-12);border-radius:var(--ds-radius-sm);background:var(--ds-bg-sunken);font:var(--ds-type-code);white-space:pre-wrap;overflow-wrap:anywhere;user-select:text;-webkit-user-select:text} #bugpop .bugtext:focus-visible{outline:none;box-shadow:var(--ds-ring)}
+#bugpop code{font:var(--ds-type-code)} #bugpop .bugtext{max-height:240px;overflow:auto;padding:var(--ds-space-12);border-radius:var(--ds-radius-sm);background:var(--ds-bg-sunken);font:var(--ds-type-code);white-space:pre-wrap;overflow-wrap:anywhere;user-select:text;-webkit-user-select:text} #bugpop .bugtext:focus-visible{outline:none;box-shadow:var(--ds-ring)}
 #bugpop .bugnever{display:flex;align-items:flex-start;gap:var(--ds-space-8);font:var(--ds-type-body)} #bugpop .bugnever input{accent-color:var(--ds-accent-solid);margin:1px 0 0;flex-shrink:0}
 #bugpop .bugacts{display:flex;justify-content:flex-end;gap:var(--ds-space-8)} #bugpop .bugacts .ubtn{height:28px;padding:0 var(--ds-space-12)} #bugpop a.ubtn{text-decoration:none}
 #bugpop .ubtn.quiet{align-self:flex-start;margin-left:calc(-1 * var(--ds-space-8));background:none;color:var(--ds-fg-muted)} #bugpop .ubtn.quiet:hover{background:var(--ds-element-hover);color:var(--ds-fg-default)}
@@ -3512,10 +3512,10 @@ function bugOutcome(x){  // [title, text, buttons, bad]
   const now = BUG.never ? "New errors now file themselves. You can change this in Settings." : "";
   if (x.known) return ["Already reported", `This error is issue ${no}, and it's open. Nothing new was filed. ${now}`, [now ? settings : null, issue]];
   if (x.filed) return [`Filed as ${no}`, now || "You won't be asked about this error again in this version.", [now ? settings : null, issue]];
-  if (safeHttpUrl(x.form)) return ["Finish on GitHub", `gh isn't signed in on ${x.host || "Greenlight's host"}, so GitHub's form opens with the report filled in.${BUG.never ? " Automatic filing is still off. Turn it on in Settings once gh is signed in." : ""}`,
+  if (safeHttpUrl(x.form)) return ["Finish on GitHub", `gh isn't installed or signed in on ${x.host || "Greenlight's host"}, so GitHub's form opens with the report filled in.${BUG.never ? " Automatic filing is still off. Turn it on in Settings once gh is set up." : ""}`,
     [h("a", {class: "ubtn pri", href: x.form, onclick: () => { bugAsk("skip", BUG.r); BUG.st.pending = null; setTimeout(() => bugClose(), 0) }}, "Open the form", icon("external", 12))]];  // opened: it's yours now
   if (x.blocked) return ["Not sent", "The privacy check didn't clear this report, so Greenlight sent nothing.",
-    [go(BUG.open ? "Hide details" : "Details", () => { BUG.open = !BUG.open; bugFill() }), go("Check again", () => bugSend("file"))], true];
+    [go(BUG.open ? "Hide details" : "Details", () => { BUG.open = !BUG.open; bugFill() }), go("Try filing again", () => bugSend("file"))], true];
   return ["Couldn't file it", "Try again, or see the details.", [go(BUG.open ? "Hide details" : "Details", () => { BUG.open = !BUG.open; bugFill() }), go("Try again", () => bugSend("file"))], true];
 }
 function bugFill(){
@@ -3530,11 +3530,11 @@ function bugFill(){
     const wait = !!BUG.busy, when = fmtAgoMs(r.upto * 1000);
     const row = (k, v) => [h("dt", {}, k), h("dd", {}, v)];
     pop.replaceChildren(...[
-      head(`${r.name} hit a new error`, "It's new in this version. A report opens a public issue on GitHub with only the error's type, its place in the code, and version numbers."),
-      h("dl", {}, row("Error", r.err), row("Where", r.where), row("Seen", r.count === 1 ? `Once, ${when}` : `${r.count} times, last ${when}`)),
+      head(`${r.name} hit a new error`, "A report opens a public issue on GitHub with only the error's type, its place in the code, and version numbers."),
+      h("dl", {}, row("Error", r.err), row("Where", h("code", {}, r.where)), row("Seen", r.count === 1 ? `Once, ${when}` : `${r.count} times, last ${when}`)),
       h("button", {class: "ubtn quiet", "aria-expanded": String(BUG.open), onclick: () => { BUG.open = !BUG.open; bugFill(); pop.querySelector(".quiet").focus() }}, icon(BUG.open ? "chevron-down" : "chevron-right", 12), BUG.open ? "Hide the report" : "Show the whole report"),
       BUG.open ? h("pre", {class: "bugtext", tabindex: "0", "aria-label": "The whole report"}, `${r.title}\n\n${r.body}`) : null,
-      BUG.st.mode === "auto" ? h("p", {}, BUG.st.capped ? "Greenlight has filed its limit of new errors for today, so this one waits for you." : "Greenlight couldn't file this one by itself.")  // it's on: an empty box would say it's off
+      BUG.st.mode === "auto" ? h("p", {}, r.waiting ? "This error was here before you turned on automatic filing, so it waits for you." : BUG.st.capped ? "Greenlight has filed its limit of new errors for today, so this one waits for you." : "Greenlight couldn't file this one by itself.")  // it's on: an empty box would say it's off
         : h("label", {class: "bugnever"}, h("input", {type: "checkbox", checked: BUG.never, disabled: wait, onchange: e => { BUG.never = e.target.checked }}), "Don't ask me again. File new errors as public issues from my GitHub account."),
       h("div", {class: "bugacts"}, h("button", {class: "ubtn", disabled: wait, onclick: () => bugSend("skip")}, "Skip this one"),
         h("button", {class: `ubtn pri${BUG.busy === "file" ? " busy" : ""}`, disabled: wait, "aria-busy": String(BUG.busy === "file"), onclick: () => bugSend("file")}, BUG.busy === "file" ? h("span", {class: "spin"}) : icon("arrow-up", 12), "File on GitHub"))].filter(Boolean));
@@ -3547,7 +3547,7 @@ function gotBug(x){  // the app's answer: {op, auto?, mode, host, …diag.py bug
   if (x.op === "mode") { BUG.at = 0; return bugPoll() }  // the setting changed
   if (x.op === "status") {
     if (x.ok) BUG.st = x;
-    if (x.ok && x.mode === "auto" && x.pending && !x.capped && !BUG.auto && !BUG.pop && !BUG.tried.has(x.pending.id)) { BUG.auto = true; BUG.tried.add(x.pending.id); bugAsk("file", x.pending, {auto: true}) }  // the setting is the yes; past the day's cap, or when it can't file, it asks
+    if (x.ok && x.mode === "auto" && x.pending && !x.pending.waiting && !x.capped && !BUG.auto && !BUG.pop && !BUG.tried.has(x.pending.id)) { BUG.auto = true; BUG.tried.add(x.pending.id); bugAsk("file", x.pending, {auto: true}) }  // the setting is the yes; past the day's cap, or when it can't file, it asks
   } else if (x.auto) {
     BUG.auto = false;
     if (x.ok && (x.filed || x.known)) { BUG.st.pending = null; bugAsk("status") }

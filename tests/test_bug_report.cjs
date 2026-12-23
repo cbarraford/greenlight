@@ -126,13 +126,13 @@ test("already reported, signed out, not checked and failed each say what happene
   await press(page, "Details");
   assert.match(await pop(page), /The privacy check couldn't load/);
   await shot(page, "details");
-  await press(page, "Check again");
+  await press(page, "Try filing again");
   assert.equal((await last(page)).op, "file");
   await send(page, {op: "file", ok: false, reason: "HTTP 502"});
   assert.match(await pop(page), /Couldn't file it.*Try again/);
   await shot(page, "failed");
   await page.keyboard.press("Escape");
-  assert.match(await file({ok: true, filed: false, form: "https://github.com/x/y/issues/new?title=a"}, "form"), /Finish on GitHub.*gh isn't signed in on devbox/);
+  assert.match(await file({ok: true, filed: false, form: "https://github.com/x/y/issues/new?title=a"}, "form"), /Finish on GitHub.*gh isn't installed or signed in on devbox/);
   await page.keyboard.press("Escape");
   await page.click("#bug-btn"); await page.check("#bugpop input"); await press(page, "File on GitHub");
   await send(page, {op: "file", ok: true, filed: false, host: "devbox", form: "https://github.com/x/y/issues/new?title=a"});
@@ -178,6 +178,13 @@ test("automatic: files each error once without asking, and falls back to asking"
   await page.click("#bug-btn");
   assert.match(await pop(page), /filed its limit of new errors for today/);
   await shot(page, "auto-capped");
+  await page.keyboard.press("Escape");
+  await send(page, STATUS({mode: "auto", pending: ERR({id: "gle-early", waiting: true})}));
+  assert.equal((await files()).length, 2, "filed one that was waiting before automatic filing was turned on");
+  assert.equal(await label(page), "Report a new error");
+  await page.click("#bug-btn");
+  assert.match(await pop(page), /was here before you turned on automatic filing/);
+  await shot(page, "auto-waiting");
 });
 
 test("the button survives a footer redraw, narrow windows and both themes", async page => {
