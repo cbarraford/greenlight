@@ -42,6 +42,8 @@ def test_real_mypy_zero_error_mode():
     with tempfile.TemporaryDirectory() as d:
         root = Path(d)
         (root / "scripts").mkdir()
+        (root / "app").mkdir()
+        (root / "app" / "kokoro.py").write_text(GOOD)
         (root / "scripts" / "a.py").write_text(BAD)
 
         rc, _, err = run(root)
@@ -53,6 +55,14 @@ def test_real_mypy_zero_error_mode():
         rc, out, err = run(root)
         assert rc == 0 and err == ""
         assert "0 errors in scripts/" in out
+
+        (root / "app" / "kokoro.py").write_text(BAD)
+        rc, _, err = run(root)
+        assert rc == 1 and "app/kokoro.py: 2 mypy error(s):" in err
+
+        (root / "app" / "kokoro.py").unlink()  # a renamed target fails instead of going unchecked
+        rc, _, err = run(root)
+        assert rc == 1 and "mypy failed (exit 2)" in err
 
 
 def test_mypy_crash_fails_closed(monkeypatch):

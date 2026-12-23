@@ -44,7 +44,7 @@ lint: ## ruff bug/security lint, static safety checks, design tokens, JS static 
 # The Swift typecheck (below, or on tryout.host off a Mac) runs after the whole-tree mypy ratchet, here on any host
 typecheck: typecheck-py
 
-typecheck-py: ## strict zero-error mypy check on all of scripts/
+typecheck-py: ## strict zero-error mypy check on all of scripts/ and app/kokoro.py
 	$(PY) scripts/mypy_ratchet.py
 
 check-diff: ## diff-scoped quality ratchet (stricter lint, mypy, function size, shellcheck)

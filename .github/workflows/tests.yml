@@ -44,7 +44,7 @@ jobs:
             if git diff --quiet --no-renames "$range" -- "$@"; then echo false; else echo true; fi
           }
           set -f  # Pass wildcards to Git so they match deleted files too.
-          shared=(.github/workflows/tests.yml tests/answer_probe.js tests/test_uitest{,_l1,_palette}.py)
+          shared=(.github/workflows/tests.yml tests/answer_probe.js tests/test_uitest{,_l1,_palette,_relaunch}.py)
           echo "app=$(changed app/ scripts/ "${shared[@]}")" >> "$GITHUB_OUTPUT"
           # Reserve the Mac for app runtime, UI fixtures and app-facing scripts.
           # Hosted Swift checks still cover all scripts. Nightly runs the full UI suite.
@@ -91,7 +91,7 @@ jobs:
       - name: diff quality ratchet (PRs)
         if: github.event_name == 'pull_request'
         run: python3 scripts/check_diff_quality.py --base "origin/$GITHUB_BASE_REF"
-      - name: mypy (strict zero-error check on all of scripts/)
+      - name: mypy (strict zero-error check on all of scripts/ and app/kokoro.py)
         run: python3 scripts/mypy_ratchet.py
       - name: Python test suites (scripts + pytest + coverage >= 85%, per-file >= 80%)
         run: python3 scripts/run_py_tests.py --coverage "$RUNNER_TEMP/coverage.xml" --fail-under 85 --min-file 80
@@ -201,7 +201,7 @@ jobs:
           - name: core
             suites: tests/test_uitest.py
           - name: multi
-            suites: tests/test_uitest_l1.py tests/test_uitest_palette.py
+            suites: tests/test_uitest_l1.py tests/test_uitest_palette.py tests/test_uitest_relaunch.py
     # Replace only the pending first-attempt main job per shard. Reruns of older commits use their own groups.
     concurrency:
       group: ${{ github.event_name == 'push' && github.run_attempt == 1 && format('tests-main-native-ui-{0}', matrix.name) || format('tests-native-{0}-{1}-{2}', github.run_id, github.run_attempt, matrix.name) }}
