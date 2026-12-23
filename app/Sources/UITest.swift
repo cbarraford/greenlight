@@ -366,7 +366,7 @@ final class UITestServer {
         func frame(_ w: NSWindow) -> [Int] { [Int(w.frame.minX), Int(w.frame.minY), Int(w.frame.width), Int(w.frame.height)] }
         let screens = NSScreen.screens.map { s in [Int(s.visibleFrame.minX), Int(s.visibleFrame.minY), Int(s.visibleFrame.width), Int(s.visibleFrame.height)] }
         let others: [[String: Any]] = app.secondaryCenters.map { l in
-            ["id": l.id, "only": l.only ?? NSNull(), "chip": l.floor.project, "title": l.window.title, "visible": l.window.isVisible, "frame": frame(l.window),
+            ["id": l.id, "floor": l.floor.at, "only": l.only ?? NSNull(), "chip": l.floor.project, "title": l.window.title, "visible": l.window.isVisible, "frame": frame(l.window),
              "miniaturized": l.window.isMiniaturized, "zoomed": l.window.isZoomed, "fullScreen": l.window.styleMask.contains(.fullScreen),
              "draft": l.core.input,
              "scope": app.scope(l.only) ?? NSNull(), "chatHost": l.core.chatHost, "keys": UITestServer.responder(l.window, l.web),

@@ -5401,9 +5401,9 @@ const GOAL_SAY = {mr_open: "Being built", ci_green: "Waiting on checks", no_conf
 const WAITS = new Set(["ci_green", "review_bot", "approved"]);  // what goes on with nobody on it: anything else is just waiting for someone
 const askHits = (it, p) => it.wsAll ? it.wsAll.includes(p.name) && askedHere(it.asker, p) : it.path ? it.path === p.path : it.ws === p.name;  // a ping can name several: each of them has it
 const askOn = (it, p) => it.on.has(fsTwin(p));  // on: loftGoals' own, the workspaces it's about, whichever host's copy asks
-function goalPart(p, asks, usual, now, waits){  // one workspace of a goal: {kind, say}. The goal takes its most urgent part's, so the two never disagree
+function goalPart(p, asks, usual, now, waits, asked){  // one workspace of a goal: {kind, say}. The goal takes its most urgent part's, so the two never disagree
   const own = asks.filter(it => askOn(it, p)), off = !gone(p) && goalOff([p], usual, now), busy = p.agent?.state === "working";
-  if (own.some(it => it.tier !== "land") || !gone(p) && waits.has(fsTwin(p))) return {kind: "needs", say: "Waiting on your answer"};
+  if (own.some(it => it.tier !== "land") || asked.has(fsTwin(p)) || !gone(p) && waits.has(fsTwin(p))) return {kind: "needs", say: "Waiting on your answer"};
   if (gone(p)) return {kind: "done", say: "Done"};
   if (off) return {kind: "off", say: off};
   if (p.state === "raised") return {kind: "move", say: /same situation/.test(sayOf(p)) ? "An agent already tried this once. Try again?" : cap(short(sayOf(p) || "Ready for you", 160))};
@@ -5417,7 +5417,7 @@ function loftGoals(){  // {goals, reviews}: every goal of yours in this window's
   for (const p of arr(ui.snap?.pucks)) { const k = fsTwin(p), q = best.get(k); if (view.has(k) && (!q || fsStand(p) > fsStand(q))) best.set(k, p) }
   const all = [...best.values()].filter(p => !isParked(p) || driven(p)), usual = fsUsual(all.filter(isFS), now), queue = dqLive(), asks = dqRanked(queue).filter(it => it.tier !== "info"), rank = [...Object.keys(GOAL_KINDS), "done"];
   const open = dqAll().filter(it => !["land", "info"].includes(it.tier));  // every question, a snoozed one too
-  const waits = wsKeys(p => (asking(p) || p.state === "needs") && (isFS(p) || !isParked(p)) || open.some(it => askHits(it, p)));  // on you, on either host
+  const waits = wsKeys(p => (asking(p) || p.state === "needs") && (isFS(p) || !isParked(p))), asked = wsKeys(p => open.some(it => askHits(it, p)));  // on you, on either host; asked: by a question still open, about a merged part too
   for (const it of asks) it.on = wsKeys(p => askHits(it, p));
   const urgent = xs => xs.sort((a, b) => rank.indexOf(a.kind) - rank.indexOf(b.kind))[0];
   const goals = goalSets(all.filter(p => mine(p) && p.mr?.state !== "closed")).map(every => {
@@ -5425,7 +5425,7 @@ function loftGoals(){  // {goals, reviews}: every goal of yours in this window's
     for (const p of every) { const k = mrKey(p) || fsTwin(p); copies.set(k, [...(copies.get(k) || []), p]) }
     const ps = [...copies.values()].map(cs => {  // one MR open in two workspaces is one part: the copy Chief drives stands for it, and a question on either shows
       const p = cs.find(driven) || cs.find(p => !gone(p)) || cs[0];
-      part.set(p, urgent(cs.map(c => ({c, ...goalPart(c, asks, usual, now, waits)})).filter(({c, kind}) => c === p || !driven(p) || kind === "needs" || asks.some(it => askOn(it, c)))));  // needs: one you snoozed isn't in asks
+      part.set(p, urgent(cs.map(c => ({c, ...goalPart(c, asks, usual, now, waits, asked)})).filter(({c, kind}) => c === p || !driven(p) || kind === "needs" || asks.some(it => askOn(it, c)))));  // needs: one you snoozed isn't in asks
       return p;
     });
     const live = ps.filter(p => !gone(p)), chief = live.filter(driven), items = asks.filter(it => every.some(p => askOn(it, p)));

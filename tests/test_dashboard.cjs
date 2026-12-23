@@ -1456,6 +1456,12 @@ test("Loft: a question on one part shows on the goal, in its line and on that pa
     await p.locator(".lftcard", {hasText: "Target changed"}).locator("button:has-text('Details…')").click();
     await p.keyboard.press("z"); await p.keyboard.press("Escape");
     assert.deepEqual([await p.locator(".lftcard", {hasText: "Target changed"}).count(), await row.locator(".pill").textContent()], [0, "Needs you"], "a paused Steward too");
+    await p.evaluate(s => { s.pucks.find(x => x.name === "top").state = "needs"; mc.update({...s, scanned: 3}); mc.decisions({pings: [{id: "chat:2", ping: false, text: "Keep the old flag?", options: ["Yes", "No"], ws: ["top"], ts: 2}]}) }, loftSnap());
+    await p.locator(".lftcard", {hasText: "Keep the old flag?"}).locator("button:has-text('Details…')").click();
+    await p.keyboard.press("z"); await p.keyboard.press("Escape");
+    assert.deepEqual([await p.locator(".lftcard", {hasText: "Keep the old flag?"}).count(), await row.locator(".pill").textContent()], [0, "Needs you"], "one about the part that merged too");
+    await p.evaluate(() => mc.decisions({pings: []}));
+    assert.notEqual(await row.locator(".pill").textContent(), "Needs you", "answered: nothing left on you");
     assert.deepEqual(p._errs, []);
   } finally { await p.close() }
 });

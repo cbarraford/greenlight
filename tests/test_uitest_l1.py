@@ -1063,13 +1063,18 @@ def main():
         ui.wait_for(f"l1:{c}", "Boolean(document.querySelector('.lft h1'))", timeout=10)
         assert ui.native_click("dashboard", "#bar .seg button[data-view=list]")["ok"]
         ui.wait_for("dashboard", "ui.view === 'list'", timeout=10)
-        for t in (f"l1:{c}", "dashboard"):  # each page saves its view a moment later (longer in a covered window): saved before the quit
-            assert ui.eval(t, "(mc.flushState(), true)")["result"] is True
-        time.sleep(0.4)
+        for page in (f"l1:{c}", "dashboard"):  # each page saves its view a moment later (longer in a covered window)
+            assert ui.eval(page, "(mc.flushState(), true)")["result"] is True
+        def saved_views():
+            f = ui.home / "app-support" / "dash-state.json"
+            d = json.loads(f.read_text()) if f.exists() else {}
+            return [d.get(k, {}).get("view") for k in (f"l1:{c}", "main")]
+        wait(lambda: saved_views() == ["loft", "list"], what="both windows' views on disk before the quit")
         ui.relaunch(keep_tmux=True)  # as a real quit, the Basements' shells live on in tmux
         assert {s: born(s) for s in a_sessions + b_sessions} == was_born, "the relaunch's quit ended the L1 Basements' shells"
         wait(lambda: l1(ui)["projectsLoaded"], what="the projects list after relaunch")
         ui.wait_for(f"l1:{c}", "window.mc && Boolean(document.querySelector('.lft h1'))", timeout=20)
+        wait(lambda: other(l1(ui), c)["floor"] == "loft", what=f"L1 {c}'s floor bar on the Loft: a click on the floor it shows does nothing")
         assert ui.action("press", steps=[f"click:Floors#1@l1:{c}"])["ok"]
         ui.wait_for(f"l1:{c}", "ui.view !== 'loft'", timeout=10)
         assert ui.eval(f"l1:{c}", "ui.view")["result"] == "overview", "down from the Loft on the main window's List, not its own Overview"
@@ -1087,6 +1092,7 @@ def main():
         got = {o["id"]: o["only"] for o in st["others"]}
         assert got == {a: ["pauth"], b: ["pauth", "pmetrics"], c: ["pmetrics"]}, got
         assert st["main"]["only"] == ["pmetrics"], st["main"]
+        wait(lambda: {0, t, t2} <= set(terms(ui)), what="the terminal windows back (the main Basement is built a moment after launch)")
         assert {k: v for k, v in terms(ui).items() if k in (0, t, t2)} == {0: ["pauth"], t: ["pmetrics"], t2: ["pmetrics"]}, terms(ui)
         wait(lambda: term_only(ui, f"terminal:{t}") == ["pmetrics"], what=f"terminal {t} to come back on its projects")
         wait(lambda: term_only(ui, "terminal") == ["pauth"], what="the main window's Basement to come back on its own projects")
