@@ -467,7 +467,7 @@ def tick(now=None):
         try:
             if not NAME_RE.fullmatch(name) or not runnable(a):
                 continue
-            if a.get("enabled", True) and due(a["schedule"], t):
+            if diag.automation_on(a) and due(a["schedule"], t):
                 spawn(name)
         except Exception as e:
             diag.event("automation", name_h=diag.h(name), status="failed", **diag.failure(e))
@@ -570,7 +570,7 @@ def main():
                 print(f"{n:24} broken: check its schedule, prompt, provider and model (auto.py show {n})")
                 continue
             orch = a.get("kind") == "orchestrator"
-            print(f"{n:24} {'on ' if a.get('enabled', True) else 'off'}  {a['schedule']:15} {'tick' if orch else provider(a):8}"
+            print(f"{n:24} {'on ' if diag.automation_on(a) else 'off'}  {a['schedule']:15} {'tick' if orch else provider(a):8}"
                   f" {'running' if alive(n) else ''}\n    {'orchestrate.py tick' if orch else a['prompt'][:100]}")
     elif cmd in ("add", "edit"):
         try:
@@ -580,8 +580,9 @@ def main():
         if (cmd == "add") == (name in autos):
             sys.exit(f"{name}: {'already exists' if cmd == 'add' else 'no such automation'}")
         had = autos.get(name)
-        # one that was broken never ran: repairing it doesn't start it
-        a = {"enabled": cmd == "add" or runnable(had)} | (had if isinstance(had, dict) else {}) | {k: opt(k) for k in OPTS if opt(k) is not None}
+        # one that was broken never ran: repairing it doesn't start it, unless it says a plain true
+        on = cmd == "add" or (diag.automation_on(had) if runnable(had) else isinstance(had, dict) and had.get("enabled") is True)
+        a = (had if isinstance(had, dict) else {}) | {k: opt(k) for k in OPTS if opt(k) is not None} | {"enabled": on}
         if "--enabled" in args or "--disabled" in args:
             a["enabled"] = "--enabled" in args
         if "--orchestrator" in args:

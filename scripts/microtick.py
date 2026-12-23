@@ -486,7 +486,7 @@ def orchestrator_enabled() -> bool:
         autos = json.loads((home() / "automations.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return False
-    return isinstance(autos, dict) and any(isinstance(a, dict) and a.get("kind") == "orchestrator" and a.get("enabled", True)
+    return isinstance(autos, dict) and any(diag.automation_on(a) and a.get("kind") == "orchestrator"
                                            for a in autos.values())
 
 

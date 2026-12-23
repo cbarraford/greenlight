@@ -606,6 +606,12 @@ def _doctor_config_schema(add, cfg_raw):
         add("config_schema", True, n=0)
 
 
+def automation_on(entry):
+    """Whether an automations.json entry is switched on: one that doesn't say is; a hand-edited "false", null or other odd
+    value isn't. Here because every reader of that file imports diag, and doctor runs without the rest."""
+    return isinstance(entry, dict) and str(entry.get("enabled", True)).strip().lower() in ("true", "1")
+
+
 def doctor(quick=False):
     """Setup checks an AI can read: each {check, ok, ...}, numbers and enums only.
     quick: no network (skips glab/gh auth), for update.py's smoke test of a new version."""
@@ -663,7 +669,7 @@ def doctor(quick=False):
         autos = {}
     if not isinstance(autos, dict):
         autos = {}
-    if any(isinstance(a, dict) and a.get("enabled", True) for a in autos.values()):
+    if any(automation_on(a) for a in autos.values()):
         tick = home() / "auto" / "last_tick"
         age = time.time() - tick.stat().st_mtime if tick.exists() else None
         add("auto_timer", age is not None and age < 600, state="missing" if age is None else "stale" if age >= 600 else "fresh",
@@ -707,7 +713,7 @@ def _doctor_driver(add, autos, now=None, quick=False):
         if not quick and (exe := shutil.which("ps")):  # quick: no commands at all (update.py's smoke test)
             ps = subprocess.run([exe, "-axo", "pid=,etime=,command="], capture_output=True, text=True, timeout=10).stdout
     watch = bool(re.search(r"python[\w.]*\s+\S*microtick\.py watch", ps, re.I))  # the watcher (Homebrew's is .../Python), not a grep for it
-    timed = any(isinstance(a, dict) and a.get("enabled", True) for a in autos.values())  # ponytail: any automation
+    timed = any(automation_on(a) for a in autos.values())  # ponytail: any automation
     late, pending = 0, 0
     for f in (home() / "microticks").glob("*.json"):
         with contextlib.suppress(OSError, ValueError, TypeError, AttributeError):

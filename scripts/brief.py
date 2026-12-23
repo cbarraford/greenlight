@@ -695,7 +695,7 @@ def collect_morning_facts(
 def _collect_enabled_automations(autos: dict[str, Any]) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     for name, cfg in sorted(autos.items(), key=lambda kv: (kv[0] != "greenlight", kv[0])):
-        if isinstance(cfg, dict) and cfg.get("enabled") is not False:
+        if diag.automation_on(cfg):
             out.append({
                 "name": name,
                 "schedule": str(cfg.get("schedule") or ""),

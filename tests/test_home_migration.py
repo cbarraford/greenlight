@@ -7,6 +7,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 from unittest import mock
 
@@ -282,7 +283,8 @@ def test_a_scan_replaces_a_damaged_last_scan(home):
     newer = good | {"scan_started_ns": 2 ** 62}
     whole = next(r for r in good["rows"] if r["name"] == "fix-auth")
     bad_rows = [1, {"id": "x"}, [{"id": ["a"], "name": "w", "next": {"step": "a", "owner": "b"}}],
-                *([whole | odd] for odd in ({"name": 7}, {"project": ["a"]}, {"mr": 7}, {"mr": {"iid": ["a"]}}, {"next": "x"}, {"card": ["a"]}))]
+                *([whole | odd] for odd in ({"name": 7}, {"project": ["a"]}, {"mr": 7}, {"mr": {"iid": ["a"]}}, {"next": "x"}, {"card": ["a"]},
+                                             {"agent": None}, {"name": None}, *({"next": whole["next"] | {k: None}} for k in ("step", "action", "owner"))))]
     for args in ((), ("--workspace", wt)):
         for rows in bad_rows:
             (home.path / "last.json").write_text(json.dumps(newer | {"rows": rows}))
@@ -291,6 +293,17 @@ def test_a_scan_replaces_a_damaged_last_scan(home):
         for odd in ({"scan_started_ns": "x"}, {"row_patches": 7}, {"row_patches": [{"id": ["a"]}, 3]}, {"dashboard_merges": [3]}, {"rows": None}):
             (home.path / "last.json").write_text(json.dumps(good | odd))
             rows_of(home, *args)
+
+
+@pytest.mark.parametrize("home", ["2026-12"], indirect=True)
+def test_a_finished_scan_is_reused_only_when_every_row_shows(home):
+    (home.path / "config.json").write_text(json.dumps(home.json("config.json") | {"scan_fresh_secs": 3600}))
+    home.run("greenlight", "scan")
+    good = home.json("last.json")
+    assert set(rows_of(home)) == set(BRANCHES) and home.json("last.json")["scan_id"] == good["scan_id"], "a whole one is"
+    rows = [r | {"next": r["next"] | {"step": None}} if r["name"] == "fix-auth" else r for r in good["rows"]]
+    (home.path / "last.json").write_text(json.dumps(good | {"rows": rows}))
+    assert set(rows_of(home)) == set(BRANCHES) and home.json("last.json")["scan_id"] != good["scan_id"]
 
 
 @pytest.mark.parametrize("home", ["2026-12"], indirect=True)
@@ -376,6 +389,39 @@ def test_repairing_an_automation_does_not_start_it(home):
         p = home.run("auto", "edit", "bad-cron", "--schedule", cron, ok=False)
         assert p.returncode and "invalid schedule" in p.stderr and "Traceback" not in p.stderr
     assert home.json("automations.json") == before
+
+
+@pytest.mark.parametrize("home", ["dirty"], indirect=True)
+def test_an_automation_switched_off_by_an_odd_value_stays_off(home):
+    """Listed off, repaired off, and the real tick starts none of it; its precheck leaves a mark when it does run."""
+    odd = ("false", "off", None, 0, 7, "", [], ["x"], {"a": 1})
+    due = {"prompt": "p", "cwd": str(home.root)}
+    def entry(name, **kw):
+        return due | {"precheck": f"touch {home.root / (name + '.ran')}; exit 1"} | kw
+    (home.path / "automations.json").write_text(json.dumps(
+        {f"cut-{i}": entry(f"cut-{i}", schedule="often", enabled=v) for i, v in enumerate(odd + ("true", 1))}
+        | {f"odd-{i}": entry(f"odd-{i}", schedule="* * * * *", enabled=v) for i, v in enumerate(odd)}
+        | {f"on-{i}": entry(f"on-{i}", schedule="* * * * *", enabled=v) for i, v in enumerate((True, "true", 1))}))
+    for i in range(len(odd) + 2):
+        assert "--enabled" in home.run("auto", "edit", f"cut-{i}", "--schedule", "* * * * *").stderr
+        assert home.json("automations.json")[f"cut-{i}"]["enabled"] is False
+    home.run("auto", "edit", "odd-0", "--timeout", "5")  # an edit of a whole one turns nothing on either
+    listed = [line.split() for line in home.run("auto", "list").stdout.splitlines() if not line.startswith(" ")]
+    assert {name for name, state, *_ in listed if state != "off"} == {"on-0", "on-1", "on-2"}
+    assert {line.split(":")[0] for line in home.run("auto", "tick").stdout.splitlines()} == {"on-0", "on-1", "on-2"}
+    deadline = time.monotonic() + 60
+    while len(list(home.root.glob("*.ran"))) < 3 and time.monotonic() < deadline:
+        time.sleep(0.1)
+    assert {f.stem for f in home.root.glob("*.ran")} == {"on-0", "on-1", "on-2"}
+
+
+def test_every_reader_agrees_an_odd_value_is_off(gl_home):
+    import brief
+    import microtick
+    for value, on in ((True, True), (1, True), ("true", True), ("false", False), (None, False), ("x", False), ([1], False)):
+        autos = {"greenlight": {"kind": "orchestrator", "schedule": "*/5 * * * *", "enabled": value}}
+        (gl_home / "automations.json").write_text(json.dumps(autos))
+        assert microtick.orchestrator_enabled() is on and bool(brief._collect_enabled_automations(autos)) is on, value
 
 
 # ---- torn files: a crash mid-write, or JSON of the wrong shape

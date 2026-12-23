@@ -2684,6 +2684,11 @@ def _showable(r):
         return False
 
 
+def _damaged(saved, real):
+    """Whether saved rows miss something a scan's output needs that the `real` scan's rows all have: they'd hide a workspace."""
+    return all(map(_showable, real)) and not all(map(_showable, saved))
+
+
 def _saved_scan():
     """-> (last.json without the fields and rows of a shape its readers can't use, whether every row was fine). A caller
     that would keep or show it as every workspace checks the second. ({}, False) when it can't be read."""
@@ -2769,7 +2774,7 @@ def keep_rows(new_rows, started_ns, clock_id, expected_backfill_revision=ANY_BAC
         if expected_backfill_revision is not ANY_BACKFILL_REVISION and backfill_revision() != expected_backfill_revision:
             raise BackfillChanged()
         prev, whole = _saved_scan()
-        if not (whole and prev.get("scan_id") and all(map(_has_next, prev["rows"]))):  # none, or a damaged one: a full scan replaces it
+        if not (whole and prev.get("scan_id") and all(map(_has_next, prev["rows"]))) or _damaged(prev["rows"], new_rows):  # none, or a damaged one: a full scan replaces it
             return False
         newer = _newer_patch_rows(new_rows, prev, started_ns, clock_id)
         if not newer:
@@ -2832,6 +2837,8 @@ def _reusable_scan(asked, waited, asked_ns=None, clock=None):
     last, whole = _saved_scan()
     if not isinstance(done, dict) or not whole or last.get("scan_id") != done.get("scan_id"):
         return None
+    if done.get("whole") and not all(map(_showable, last["rows"])):  # damaged since that scan saved it
+        return None
     finished = float(done.get("finished") or 0)
     fresh = float(CONFIG.get("scan_fresh_secs", 0) or 0)
     same_clock = bool(clock and clock != "unknown" and done.get("clock") == clock and
@@ -2845,7 +2852,7 @@ def _reusable_scan(asked, waited, asked_ns=None, clock=None):
 def _mark_scan_done(res):
     with contextlib.suppress(OSError, KeyError, TypeError):
         tmp = _scan_done_file().with_suffix(f".{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
-        tmp.write_text(json.dumps({"scan_id": res["scan_id"], "finished": time.time(),
+        tmp.write_text(json.dumps({"scan_id": res["scan_id"], "finished": time.time(), "whole": "rows" in res and all(map(_showable, res["rows"])),
                                    "finished_ns": time.monotonic_ns(), "clock": scan_clock_id()}))
         os.replace(tmp, _scan_done_file())
 
@@ -3452,7 +3459,7 @@ def keep(result, expected_backfill_revision=ANY_BACKFILL_REVISION):
         if expected_backfill_revision is not ANY_BACKFILL_REVISION and backfill_revision() != expected_backfill_revision:
             raise BackfillChanged()
         previous, whole = _saved_scan()
-        whole = whole and all(map(_has_next, previous["rows"]))  # a damaged one is never kept over this scan, however new
+        whole = whole and all(map(_has_next, previous["rows"])) and not _damaged(previous["rows"], result["rows"])  # a damaged one is never kept over this scan, however new
         previous_started = previous.get("scan_started_ns", 0)
         same_clock = (result.get("scan_clock_id") == previous.get("scan_clock_id")
                       and result.get("scan_clock_id") != "unknown")
