@@ -212,6 +212,21 @@ def test_tmux_workers_collect_every_case_exactly_once():
     assert [cmd[-2:] for _, cmd in covered] == [cmd[-2:] for _, cmd in parallel]
 
 
+def test_a_slow_suite_never_shares_a_batch():
+    """Batches are packed by file size, so a small file of slow CLI runs could push a full one past JOB_TIMEOUT."""
+    import run_py_tests as rpt
+
+    suites = [p for p in sorted((ROOT / "tests").glob("test_*.py")) if not rpt.is_ui_suite(p.name)]
+    jobs = rpt._suite_commands([], suites, 4, True)
+    for name, exprs in rpt.OWN_JOBS.items():
+        path = ROOT / "tests" / name
+        assert path in suites, f"{name} is gone: drop it from OWN_JOBS"
+        mine = [i for i, (_, cmd) in enumerate(jobs) if str(path) in cmd]
+        assert len(mine) == len(exprs) and max(mine) < sum(map(len, rpt.OWN_JOBS.values())), "it starts first"
+        assert not any(str(other) in jobs[i][1] for i in mine for other in suites if other != path)
+    assert all(sum(str(p) in cmd for _, cmd in jobs) == 1 for p in suites if p.name not in rpt.OWN_JOBS), "the rest run once"
+
+
 def test_local_slots_default_jobs_batching_and_multislot_lock(isolated, tmp_path, monkeypatch):
     _, tryout, rpt, *_ = isolated
 

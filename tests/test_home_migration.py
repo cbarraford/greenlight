@@ -275,8 +275,9 @@ def rows_of(home, *args):
     return {r["name"]: r for r in json.loads(home.run("greenlight", "scan", *args, "--json").stdout)["rows"]}
 
 
+@pytest.mark.parametrize("scope", ["all", "one"])
 @pytest.mark.parametrize("home", ["2026-12"], indirect=True)
-def test_a_scan_replaces_a_damaged_last_scan(home):
+def test_a_scan_replaces_a_damaged_last_scan(home, scope):
     home.run("greenlight", "scan")
     good, wt = home.json("last.json"), str(home.worktree("fix-auth"))
     # as if it had been written by a newer scan: it must still not win over a real one
@@ -285,14 +286,14 @@ def test_a_scan_replaces_a_damaged_last_scan(home):
     bad_rows = [1, {"id": "x"}, [{"id": ["a"], "name": "w", "next": {"step": "a", "owner": "b"}}],
                 *([whole | odd] for odd in ({"name": 7}, {"project": ["a"]}, {"mr": 7}, {"mr": {"iid": ["a"]}}, {"next": "x"}, {"card": ["a"]},
                                              {"agent": None}, {"name": None}, {"agent": None, "next": whole["next"] | {"hidden": True}}, *({"next": whole["next"] | {k: None}} for k in ("step", "action", "owner"))))]
-    for args in ((), ("--workspace", wt)):
-        for rows in bad_rows:
-            (home.path / "last.json").write_text(json.dumps(newer | {"rows": rows}))
-            assert set(rows_of(home, *args)) >= {"fix-auth"}, rows
-            assert {r["name"] for r in home.json("last.json")["rows"]} == set(BRANCHES), rows
-        for odd in ({"scan_started_ns": "x"}, {"row_patches": 7}, {"row_patches": [{"id": ["a"]}, 3]}, {"dashboard_merges": [3]}, {"rows": None}):
-            (home.path / "last.json").write_text(json.dumps(good | odd))
-            rows_of(home, *args)
+    args = ("--workspace", wt) if scope == "one" else ()
+    for rows in bad_rows:
+        (home.path / "last.json").write_text(json.dumps(newer | {"rows": rows}))
+        assert set(rows_of(home, *args)) >= {"fix-auth"}, rows
+        assert {r["name"] for r in home.json("last.json")["rows"]} == set(BRANCHES), rows
+    for odd in ({"scan_started_ns": "x"}, {"row_patches": 7}, {"row_patches": [{"id": ["a"]}, 3]}, {"dashboard_merges": [3]}, {"rows": None}):
+        (home.path / "last.json").write_text(json.dumps(good | odd))
+        rows_of(home, *args)
 
 
 @pytest.mark.parametrize("home", ["2026-12"], indirect=True)
@@ -357,8 +358,9 @@ def test_one_odd_fresh_row_does_not_excuse_a_damaged_saved_one(home, monkeypatch
         assert home.json("last.json")["scan_id"] == ("real" if wins else "saved")
 
 
+@pytest.mark.parametrize("broken", [[], [{"id": []}], [{"id": "x"}]], ids=["none", "odd-id", "bare"])
 @pytest.mark.parametrize("home", ["2026-12"], indirect=True)
-def test_newer_facts_outlive_a_damaged_row(home):
+def test_newer_facts_outlive_a_damaged_row(home, broken):
     """A workspace's own newer scan and a merge from the dashboard still win over an older full scan when another row is broken."""
     home.run("greenlight", "scan")
     good, late = home.json("last.json"), 2 ** 62
@@ -367,24 +369,23 @@ def test_newer_facts_outlive_a_damaged_row(home):
     merge = {"request": True, "forge": row["forge"], "project": row["project"], "iid": 42,
              "row": {"next": {"step": "done", "owner": "done", "action": "merged"}}}
     merged = {"scan_started_ns": late, "dashboard_base_started_ns": 0}
-    for broken in ([], [{"id": []}], [{"id": "x"}]):
-        for odd, goal, state in (({"row_patches": [patch]}, "Newer", "opened"),
-                                 (merged | {"dashboard_merges": [merge]}, "Merge !42", "merged"),
-                                 *(({"row_patches": [patch | {"row": bad}]}, "Merge !42", "opened") for bad in (
-                                     {"id": row["id"]}, row | {"next": {"owner": "done"}}, row | {"next": {"owner": "done", "step": "done", "hidden": True}}, *({k: v for k, v in row.items() if k != gone} for gone in ("name", "agent")))),
-                                 (merged | {"dashboard_merges": [merge | {"row": {"next": {"owner": "done"}}}]}, "Merge !42", "merged"),
-                                 (merged | {"dashboard_merges": [merge | {"row": {"next": 7}}, merge | {"row": 7}]}, "Merge !42", "opened")):
-            (home.path / "last.json").write_text(json.dumps(good | {"rows": good["rows"] + broken} | odd))
-            if not broken and odd.get("dashboard_merges") and state == "opened":
-                rows_of(home)
-                assert home.json("last.json")["scan_id"] == good["scan_id"]  # only the merge is damaged: the saved scan, newer, stands
-                continue
-            home.run("greenlight", "report")
-            assert home.json("last.json")["scan_id"] != good["scan_id"], "this scan is saved"
-            home.run("greenlight", "scan")  # and reads back what it saved
-            got = {r["name"]: r for r in home.json("last.json")["rows"]}["fix-auth"]
-            assert (got["goal"], got["mr"]["state"]) == (goal, state), (broken, odd)
-            assert state == "opened" or "ready for review" not in got["next"]["action"], "a merged MR asks for nothing"
+    for odd, goal, state in (({"row_patches": [patch]}, "Newer", "opened"),
+                             (merged | {"dashboard_merges": [merge]}, "Merge !42", "merged"),
+                             *(({"row_patches": [patch | {"row": bad}]}, "Merge !42", "opened") for bad in (
+                                 {"id": row["id"]}, row | {"next": {"owner": "done"}}, row | {"next": {"owner": "done", "step": "done", "hidden": True}}, *({k: v for k, v in row.items() if k != gone} for gone in ("name", "agent")))),
+                             (merged | {"dashboard_merges": [merge | {"row": {"next": {"owner": "done"}}}]}, "Merge !42", "merged"),
+                             (merged | {"dashboard_merges": [merge | {"row": {"next": 7}}, merge | {"row": 7}]}, "Merge !42", "opened")):
+        (home.path / "last.json").write_text(json.dumps(good | {"rows": good["rows"] + broken} | odd))
+        if not broken and odd.get("dashboard_merges") and state == "opened":
+            rows_of(home)
+            assert home.json("last.json")["scan_id"] == good["scan_id"]  # only the merge is damaged: the saved scan, newer, stands
+            continue
+        home.run("greenlight", "report")
+        assert home.json("last.json")["scan_id"] != good["scan_id"], "this scan is saved"
+        home.run("greenlight", "scan")  # and reads back what it saved
+        got = {r["name"]: r for r in home.json("last.json")["rows"]}["fix-auth"]
+        assert (got["goal"], got["mr"]["state"]) == (goal, state), (broken, odd)
+        assert state == "opened" or "ready for review" not in got["next"]["action"], "a merged MR asks for nothing"
 
 
 @pytest.mark.parametrize("home", ["2026-12"], indirect=True)
