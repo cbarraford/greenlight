@@ -183,6 +183,7 @@ enum DashboardCommand {
     case logextras(name: String, text: String, req: Int)
     case logshare(name: String, text: String, req: Int)
     case stats(window: String)
+    case bug(op: String, id: String, upto: Double, never: Bool, auto: Bool)
     case copyText(text: String)
     case saveText(text: String, filename: String)
     case ask(name: String, text: String, write: Bool, seq: Int, suggest: Bool, host: String?)
@@ -217,7 +218,7 @@ enum DashboardCommand {
     ]
 
     static let silentCommands: Set<String> = [
-        "ready", "error", "context", "pingOpen", "roundDone", "saveState",
+        "ready", "error", "context", "pingOpen", "roundDone", "saveState", "bug",
     ]
 
     static func decode(_ body: [String: Any]) -> DashboardCommand? {
@@ -317,6 +318,11 @@ enum DashboardCommand {
             return .logshare(name: name, text: d.string("text", maxLength: maxTextBytes) ?? "", req: req)
         case "stats":
             return .stats(window: d.string("window") == "30d" ? "30d" : "7d")
+        case "bug":
+            guard let op = d.string("op"), ["status", "file", "skip", "report", "settings"].contains(op) else { return nil }
+            let id = d.string("id", maxLength: 40) ?? ""
+            guard !["file", "skip"].contains(op) || !id.isEmpty else { return nil }
+            return .bug(op: op, id: id, upto: d.numberDouble("upto"), never: d.bool("never"), auto: d.bool("auto"))
         case "copyText":
             guard let text = d.string("text", maxLength: maxTextBytes) else { return nil }
             return .copyText(text: text)
@@ -649,6 +655,7 @@ struct DashboardJS {
     func logextras(_ payload: ValidatedJSON) { web.callJSRawJSON("window.mc && mc.logextras", payload) }
     func logshared(_ payload: [String: Any]) { web.callJS("window.mc && mc.logshared", [payload]) }
     func logshared(_ payload: ValidatedJSON) { web.callJSRawJSON("window.mc && mc.logshared", payload) }
+    func bug(_ payload: [String: Any]) { web.callJS("window.mc && mc.bug", [payload]) }
     func stats(_ payload: ValidatedJSON) { web.callJSRawJSON("window.mc && mc.stats", payload) }
     func saved(ok: Bool, error: String? = nil) {
         var payload: [String: Any] = ["ok": ok]

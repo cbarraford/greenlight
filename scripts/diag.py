@@ -6,6 +6,7 @@
     diag.py summary [--since 24h]                           version, environment, config shape, span timings, recent automations
     diag.py bundle [--since 7d] [--out F|-]                 a bug-report bundle (summary, errors, recent events), re-checked for leaks
     diag.py report --title T [--body-file F|-] [--execute]  preview the GitHub issue for a bug; --execute files it (gh)
+    diag.py bug                                             the app's error reports: JSON on stdin, status | file | skip (error_reports.py)
     diag.py doctor                                          setup checks: forge auth, agent CLIs, disk, the automations timer
     diag.py doctor --quick                                  the same without network checks (update.py's smoke test)
     diag.py version                                         {version, schema, compat, protocol}: the app checks it matches
@@ -410,8 +411,8 @@ def since(s):
 _TS_RE = re.compile(r'"ts"\s*:\s*(-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)(?=[,\s}])')
 
 
-def read(after=0, *, include_flow=False):
-    """Every event, backend and (when it's on this machine) app, oldest first."""
+def read(after=0, *, include_flow=False, kinds=()):
+    """Every event (or only these kinds), backend and (when it's on this machine) app, oldest first."""
     out = []
     fast_filter = after > 0 and not include_flow
     mtime_filter = fast_filter and after <= time.time() + 60
@@ -421,13 +422,15 @@ def read(after=0, *, include_flow=False):
                 if mtime_filter and f != base and f.stat().st_mtime < after - 60:
                     continue
                 for line in f.read_text(errors="replace").splitlines():
+                    if kinds and not any(f'"{k}"' in line for k in kinds):
+                        continue
                     if fast_filter:
                         m = _TS_RE.search(line)
                         if m is not None and float(m[1]) < after:
                             continue
                     with contextlib.suppress(ValueError):
                         e = json.loads(line)
-                        if (isinstance(e, dict) and isinstance(e.get("ts", 0), int | float)
+                        if (isinstance(e, dict) and isinstance(e.get("ts", 0), int | float) and (not kinds or e.get("kind") in kinds)
                                 and (e.get("ts", 0) >= after or include_flow and e.get("kind") == "flow")):
                             out.append(e)
     return sorted(out, key=lambda e: e.get("ts", 0))
@@ -1092,6 +1095,12 @@ def issue_body(text, b):
     return out
 
 
+def find_gh():
+    """gh's path, or None when it isn't installed here."""
+    gh = bins.find("gh") if bins else shutil.which("gh")
+    return gh if gh and (_is_exec(gh) if os.sep in gh else bool(shutil.which(gh))) else None
+
+
 def report(title, text, app_events=(), execute=False, inline=False, shown=None):
     """Preview (default) or file the bug as an issue on REPO. The title and description are checked like the events.
     `shown`: the body a preview returned, filed as it was seen (checked again) instead of rebuilt with newer events."""
@@ -1109,8 +1118,8 @@ def report(title, text, app_events=(), execute=False, inline=False, shown=None):
         out["data"] = b
     if not execute:
         return {**out, "preview": True}
-    gh = bins.find("gh") if bins else shutil.which("gh")
-    if not (gh and (_is_exec(gh) if os.sep in gh else bool(shutil.which(gh)))):
+    gh = find_gh()
+    if not gh:
         import urllib.parse
         q = urllib.parse.urlencode({"title": out["title"], "body": (text or "").strip()[:4000] + "\n\n(Attach the diagnostics bundle from `diag.py bundle`.)"})
         return {**out, "filed": False, "url": f"https://github.com/{REPO}/issues/new?{q}"}
@@ -1123,7 +1132,12 @@ def report(title, text, app_events=(), execute=False, inline=False, shown=None):
     return {**out, "filed": True, "url": p.stdout.strip().splitlines()[-1] if p.stdout.strip() else ""}
 
 
-def _maybe_run_review(raw_args):
+def _maybe_run_other(raw_args):
+    """The subcommands another module runs, imported lazily so diag.py runs standalone (update.py's smoke test)."""
+    if raw_args == ["bug"]:
+        import error_reports  # noqa: PLC0415
+        error_reports.main()
+        return True
     if raw_args[:1] != ["review"]:
         return False
     import fleet_review  # noqa: PLC0415 - lazy so diag.py runs standalone (update.py smoke test)
@@ -1134,7 +1148,7 @@ def _maybe_run_review(raw_args):
 
 def main(argv=None):
     raw_args = list(sys.argv[1:] if argv is None else argv)
-    if _maybe_run_review(raw_args):
+    if _maybe_run_other(raw_args):
         return
     import argparse
     ap = argparse.ArgumentParser(prog="diag.py", description=__doc__.split("\n\n")[0])

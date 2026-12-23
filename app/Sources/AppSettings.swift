@@ -232,6 +232,10 @@ final class AppSettings: ObservableObject {
 
     // MARK: Window, chrome & dashboard preferences
 
+    /// A new error in the diagnostic trail (issue 777): "ask" lights the footer's button, "auto" files it, "manual" never looks.
+    @Published var bugReports: String = ud.string(forKey: "bugReports") ?? "ask" {
+        didSet { ud.set(bugReports, forKey: "bugReports") }
+    }
     @Published var menuClick: String = ud.string(forKey: "menuClick") ?? "glance" {
         didSet { ud.set(menuClick, forKey: "menuClick") }
     }

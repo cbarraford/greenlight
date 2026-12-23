@@ -117,6 +117,8 @@ struct SettingsActions {
     var setTypesafeKey: () -> Void = { delegate.setTypesafeKey() }
     var refreshTrees: () -> Void = { delegate.wantTrees(.action) }
     var rescan: () -> Void = { delegate.rescan() }
+    var reportBug: () -> Void = { delegate.appReportBug() }
+    var bugModeChanged: () -> Void = { delegate.bugModeChanged() }
 }
 
 struct SettingsView: View {
@@ -136,7 +138,7 @@ struct SettingsView: View {
         self.actions = actions
     }
     /// (pane, icon name, words the sidebar's search also matches). This Mac's panes, then greenlight's on its host.
-    static let mac = [("General", "sliders", "startup opens launch center basement pipe dock icon menu bar glance window assistant name"),
+    static let mac = [("General", "sliders", "startup opens launch center basement pipe dock icon menu bar glance window assistant name bug report error github issue automatic file"),
                       ("Appearance", "contrast", "theme dark light system accent color colour contrast font size text chat look phosphor terminal theme dashboard source custom preview"),
                       ("Chat & voice", "chat", "model effort dictation voice whisper engine shortcut microphone mic input output speakers headphones audio device speak daily briefs morning handoff"),
                       ("Keyboard", "keyboard", "vim shortcuts keys"),

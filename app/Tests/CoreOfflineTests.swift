@@ -1039,6 +1039,15 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
           && Diag.classify("") == "none" && Diag.classify("weird") == "other"
           && Diag.verb("python3 /x/scripts/dash.py task repos") == "dash.task"
           && Diag.verb("echo hi") == "shell" && Diag.cpu() >= 0 && Diag.rss() > 0)
+    if case .bug(let op, let id, let upto, let never, let auto)? = DashboardCommand.decode(["cmd": "bug", "op": "file", "id": "gle-a", "upto": 12.5]) {
+        check("bridge: a bug report carries its error and what was shown, and is automatic only when it says so",
+              op == "file" && id == "gle-a" && upto == 12.5 && !never && !auto)
+    } else { check("bridge: a bug report decodes", false) }
+    check("bridge: a bug report with no error, or an unknown op, is dropped",
+          DashboardCommand.decode(["cmd": "bug", "op": "file"]) == nil && DashboardCommand.decode(["cmd": "bug", "op": "rm"]) == nil)
+    check("bug reports: only the setting makes a report automatic",
+          bugAllowed("status", auto: false, mode: "ask") && !bugAllowed("status", auto: false, mode: "manual") && bugAllowed("file", auto: false, mode: "manual")
+          && bugAllowed("file", auto: true, mode: "auto") && !bugAllowed("file", auto: true, mode: "ask"))
     func parkOf(_ b: [String: Any]) -> [String] {
         guard case .park(let name, let on, let h)? = DashboardCommand.decode(b) else { return [] }
         return [name, on ? "on" : "off", h ?? "nil"]
