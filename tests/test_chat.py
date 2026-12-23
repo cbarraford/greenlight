@@ -3876,6 +3876,10 @@ def test_agy_reply_shows_beside_a_denial():
     done = norm.agy({"event": "result", "result": {"status": "SUCCESS", "response": "pong", "denied_actions": [{"action": "command"}]}})[-1]
     assert done["ok"] and done["text"] == "pong" and norm.denials  # the reply, and still a card for what was denied
 
+    blank = Norm()
+    done_blank = blank.agy({"event": "result", "result": {"status": "SUCCESS", "response": "  \n", "denied_actions": [{"action": "command"}]}})[-1]
+    assert not done_blank["ok"] and "denied permission" in done_blank["text"] and blank.denials
+
 
 def test_agy_command_with_distinct_cwd_is_blocked(tmp_path, monkeypatch):
     _isolate_approvals(tmp_path, monkeypatch)

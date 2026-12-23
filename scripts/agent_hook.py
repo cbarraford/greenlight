@@ -131,8 +131,37 @@ def detect_hook_bypass(cmd):
     return None
 
 
-RM_RE = re.compile(r"(?<![\w./$-])(?:/\S*/)?rm\s+([^\n;&|]*)")
-VAR_RE = re.compile(r"\$(?:\{(\w+)[^}]*\}|(\w+))")
+RM_RE = re.compile(r"(?<![\w./$-])(?:/\S*/)?rm[ \t]+([^\n;&|]*)")
+VAR_RE = re.compile(r"\$(?:\{(\w+)(?:[^{}]|\{[^{}]*\})*\}|(\w+))")
+
+
+def _expand_tilde(path, home):
+    if not home:
+        return os.path.expanduser(path)
+    if path == "~":
+        return home
+    if path.startswith("~/"):
+        return home.rstrip("/") + path[1:]
+    return path
+
+
+def _home_paths(path):
+    norm = os.path.normpath(path)
+    parent_real = os.path.join(os.path.realpath(os.path.dirname(norm)), os.path.basename(norm))
+    return {os.path.realpath(norm), norm, parent_real}
+
+
+def _split_rm_args(text):
+    s = text.strip()
+    for _ in range(4):
+        try:
+            return shlex.split(s, comments=True)
+        except ValueError:
+            if s and s[-1] in "'\"`)":
+                s = s[:-1]
+            else:
+                break
+    return re.sub(r"[\"'\\]", "", text).split()
 
 
 def detect_home_delete(cmd, environ=None):
@@ -144,20 +173,21 @@ def detect_home_delete(cmd, environ=None):
     ponytail: reads the text, so quoting such a command is blocked too, while `cd ~/.greenlight && rm -rf *`,
     `find -delete` and a script's own rm get past it. Read-only mounts or a sandbox if that's ever not enough."""
     env = dict(os.environ if environ is None else environ)
-    default = os.path.expanduser("~/.greenlight")
+    home_dir = env.get("HOME") or os.path.expanduser("~")
+    default = os.path.join(home_dir, ".greenlight")
     env["GREENLIGHT_HOME"] = env.get("GREENLIGHT_HOME") or default
-    homes = {os.path.realpath(default), os.path.realpath(os.path.expanduser(env["GREENLIGHT_HOME"]))}
-    for m in RM_RE.finditer(re.sub(r"\\\r?\n", " ", cmd or "")):
-        words = re.sub(r"[\"'\\]", "", m[1]).split()
+    homes = _home_paths(default) | _home_paths(_expand_tilde(env["GREENLIGHT_HOME"], home_dir))
+    for m in RM_RE.finditer(re.sub(r"\\\r?\n", "", cmd or "")):
+        words = _split_rm_args(m[1])
         if not any(w == "--recursive" or re.fullmatch(r"-[A-Za-z]*[rR][A-Za-z]*", w) for w in words):
             continue
         for word in words:
             # an unknown variable stays as it is, so its word is no absolute path and is skipped
-            path = os.path.expanduser(VAR_RE.sub(lambda v: env.get(v[1] or v[2]) or v[0], word.rstrip(")`")))
+            path = _expand_tilde(VAR_RE.sub(lambda v: env.get(v[1] or v[2]) or v[0], word.rstrip(")`")), home_dir)
             if not os.path.isabs(path) or "$" in path or path == "/":  # rm itself refuses a bare /
                 continue
-            target = os.path.realpath(re.sub(r"/+(?:\.?\*)?$", "", path) or "/")
-            if any(fnmatch.fnmatch(h, target) or h.startswith(target.rstrip("/") + "/") for h in homes):
+            target = os.path.realpath(re.sub(r"/+(?:\.?\*+/*)?$", "", path) or "/")
+            if any(h == target or fnmatch.fnmatch(h, target) or h.startswith(target.rstrip("/") + "/") for h in homes):
                 return ("This would delete the user's real Greenlight folder. GREENLIGHT_HOME points there in every new shell "
                         "(an export from an earlier call is gone). Delete a temp folder by its own path, not by that variable.")
     return None
