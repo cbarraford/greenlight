@@ -7,7 +7,8 @@
     update.py swap V [--wait SECS]      switch `current` to V under the tick lock, smoke-test it, switch back on failure
     update.py rollback [--wait SECS]    swap to the previous version
     update.py adopt [--wait SECS]       turn a copied install (scripts/sync.sh) into the versioned layout
-    update.py deploy [--wait SECS]      bring a copied install up to its source checkout's ref (config "self_update"); auto.py runs it
+    update.py deploy [--wait SECS]      bring a copied install up to its source checkout's ref (config "self_update"), or
+                                        fast-forward a git checkout that is its own source; auto.py runs it
 
 Layout ($GREENLIGHT_HOME, default ~/.greenlight):
     code/versions/<v>/      one backend per version, each with memory -> ../../memory
@@ -15,7 +16,7 @@ Layout ($GREENLIGHT_HOME, default ~/.greenlight):
     code/memory/            the notes every version shares
     ~/.claude/skills/greenlight -> code/current   (GREENLIGHT_SKILL overrides the path)
 
-A git checkout is never touched: `status` reports it as managed by git, and `swap`/`adopt` refuse.
+`status` reports a git checkout as managed by git, and `swap`/`adopt` refuse it: only `deploy` moves it, and only forward.
 Running processes keep the version folder they started in, since every script resolves its own path with realpath.
 """
 from __future__ import annotations
@@ -435,6 +436,19 @@ def deploy(wait: float = 600.0) -> dict[str, Any]:
     return {"ok": True, "did": "deployed", "version": sha, "previous": cur}
 
 
+def _git_blocked(src: Path, branch: str, sha: str) -> str | None:
+    """Why the checkout can't be fast-forwarded to sha: not on branch ("" when detached), edited, or with commits of its own."""
+    if _git(src, "branch", "--show-current") != branch:
+        return "branch"
+    if _git(src, "status", "--porcelain", "--untracked-files=no"):
+        return "dirty"
+    try:
+        _git(src, "merge-base", "--is-ancestor", "HEAD", sha, out=False)
+    except UpdateError:
+        return "diverged"
+    return None
+
+
 def _deploy_git(src: Path, ref: str, wait: float) -> dict[str, Any]:
     """The skill's own git checkout, fast-forwarded to ref once that tree passes smoke(). Only a clean checkout on ref's
     branch moves, and only forward: local commits or edits are someone's work, so it reports "skip" and leaves them.
@@ -442,17 +456,12 @@ def _deploy_git(src: Path, ref: str, wait: float) -> dict[str, Any]:
     remote, _, branch = ref.partition("/")
     if branch:
         _git(src, "fetch", "-q", remote, out=False)
-    if _git(src, "symbolic-ref", "-q", "--short", "HEAD") != (branch or ref):
-        return {"ok": True, "did": "skip", "managed": "git", "why": "branch"}
-    if _git(src, "status", "--porcelain", "--untracked-files=no"):
-        return {"ok": True, "did": "skip", "managed": "git", "why": "dirty"}
-    head, sha = _git(src, "rev-parse", "HEAD"), _git(src, "rev-parse", f"{ref}^{{commit}}")
+    # in full: a local branch or tag may be called "origin/main" too, and git would take that one
+    head, sha = (_git(src, "rev-parse", f"{r}^{{commit}}") for r in ("HEAD", f"refs/remotes/{ref}" if branch else ref))
+    if why := _git_blocked(src, branch or ref, sha):
+        return {"ok": True, "did": "skip", "managed": "git", "why": why}
     if head == sha:
         return {"ok": True, "did": "current", "version": sha[:8]}
-    try:
-        _git(src, "merge-base", "--is-ancestor", head, sha, out=False)
-    except UpdateError:
-        return {"ok": True, "did": "skip", "managed": "git", "why": "diverged"}
     with tempfile.TemporaryDirectory(prefix="gl-deploy-") as t:
         tar, root = Path(t) / "tree.tar", Path(t) / "tree"
         _git(src, "archive", "--format=tar", "-o", str(tar), sha, out=False)
@@ -461,7 +470,9 @@ def _deploy_git(src: Path, ref: str, wait: float) -> dict[str, Any]:
         if why := smoke(root):
             raise UpdateError("smoke", why)
     with drained(wait):
-        _git(src, "merge", "--ff-only", "-q", sha, out=False)
+        if why := _git_blocked(src, branch or ref, sha):  # it may have changed during the smoke test and the wait
+            return {"ok": True, "did": "skip", "managed": "git", "why": why}
+        _git(src, "merge", "--ff-only", "--no-overwrite-ignore", "-q", sha, out=False)
     return {"ok": True, "did": "deployed", "version": sha[:8], "previous": head[:8]}
 
 

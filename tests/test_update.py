@@ -342,43 +342,97 @@ def test_deploy_refuses_a_source_that_fails_the_smoke_test(env):
     assert e.value.reason == "smoke" and (env["skill"] / "VERSION").read_text().strip() == "0ld0ld0"
 
 
-def test_deploy_fast_forwards_a_clean_git_checkout_and_leaves_local_work(env):
-    origin = _source_repo(env["tmp"] / "origin")
-    g = ["-c", "user.name=t", "-c", "user.email=tester"]
+def _git_at(at, *args):
+    return subprocess.run(["git", "-C", str(at), "-c", "user.name=t", "-c", "user.email=tester", *args], check=True,
+                          capture_output=True, text=True).stdout.strip()
 
-    def git(at, *args):
-        return subprocess.run(["git", "-C", str(at), *g, *args], check=True, capture_output=True, text=True).stdout.strip()
 
-    git(origin, "branch", "-M", "main")
-    subprocess.run(["git", "clone", "-q", str(origin), str(env["skill"])], check=True)
-    skill = env["skill"]
+@pytest.fixture
+def git_skill(env):
+    """(origin, skill): the skill path is a git checkout of origin's main and its own self_update.source."""
+    origin, skill = _source_repo(env["tmp"] / "origin"), env["skill"]
+    _git_at(origin, "branch", "-M", "main")
+    subprocess.run(["git", "clone", "-q", str(origin), str(skill)], check=True)
     (env["gl"] / "config.json").write_text(json.dumps({"self_update": {"source": str(skill), "ref": "origin/main"}}))
+    return origin, skill
+
+
+def _commit(at, text, path="SKILL.md"):
+    (at / path).parent.mkdir(parents=True, exist_ok=True)
+    (at / path).write_text(text)
+    _git_at(at, "add", "-f", path)
+    _git_at(at, "commit", "-qm", text.strip())
+    return _git_at(at, "rev-parse", "HEAD")
+
+
+def test_deploy_fast_forwards_a_clean_git_checkout_and_leaves_local_work(git_skill):
+    origin, skill = git_skill
     assert update.deploy(wait=1)["did"] == "current"
-    old = git(skill, "rev-parse", "HEAD")
-    (origin / "SKILL.md").write_text("# skill v2\n")
-    git(origin, "commit", "-qam", "v2")
+    old = _git_at(skill, "rev-parse", "HEAD")
+    new = _commit(origin, "# skill v2\n")
     (skill / "scheduled.lock").write_text("")  # untracked files don't count as local work
     out = update.deploy(wait=1)
-    new = git(origin, "rev-parse", "HEAD")
     assert out == {"ok": True, "did": "deployed", "version": new[:8], "previous": old[:8]}, out
-    assert git(skill, "rev-parse", "HEAD") == new and (skill / "SKILL.md").read_text() == "# skill v2\n"
-    (origin / "SKILL.md").write_text("# skill v3\n")
-    git(origin, "commit", "-qam", "v3")
+    assert _git_at(skill, "rev-parse", "HEAD") == new and (skill / "SKILL.md").read_text() == "# skill v2\n"
+    _commit(origin, "# skill v3\n")
     (skill / "AGENTS.md").write_text("an edit\n")
-    assert update.deploy(wait=1)["why"] == "dirty" and git(skill, "rev-parse", "HEAD") == new
-    git(skill, "checkout", "-q", "AGENTS.md")
-    git(skill, "commit", "-q", "--allow-empty", "-m", "local")
-    local = git(skill, "rev-parse", "HEAD")
-    assert update.deploy(wait=1)["why"] == "diverged" and git(skill, "rev-parse", "HEAD") == local
-    git(skill, "checkout", "-q", "-b", "side")
+    assert update.deploy(wait=1)["why"] == "dirty" and _git_at(skill, "rev-parse", "HEAD") == new
+    _git_at(skill, "checkout", "-q", "AGENTS.md")
+    _git_at(skill, "commit", "-q", "--allow-empty", "-m", "local")
+    local = _git_at(skill, "rev-parse", "HEAD")
+    assert update.deploy(wait=1)["why"] == "diverged" and _git_at(skill, "rev-parse", "HEAD") == local
+    _git_at(skill, "checkout", "-q", "-b", "side")
     assert update.deploy(wait=1)["why"] == "branch"
-    git(skill, "checkout", "-q", "main")
-    git(skill, "reset", "-q", "--hard", new)
-    (origin / "scripts" / "greenlight.py").write_text("def broken(:\n")
-    git(origin, "commit", "-qam", "broken")
+    _git_at(skill, "checkout", "-q", "--detach", new)
+    assert update.deploy(wait=1)["why"] == "branch" and _git_at(skill, "rev-parse", "HEAD") == new
+    _git_at(skill, "checkout", "-q", "main")
+    _git_at(skill, "reset", "-q", "--hard", new)
+    _commit(origin, "def broken(:\n", "scripts/greenlight.py")
     with pytest.raises(update.UpdateError) as e:
         update.deploy(wait=1)
-    assert e.value.reason == "smoke" and git(skill, "rev-parse", "HEAD") == new
+    assert e.value.reason == "smoke" and _git_at(skill, "rev-parse", "HEAD") == new
+
+
+@pytest.mark.parametrize("why", ["branch", "dirty", "diverged"])
+def test_deploy_leaves_a_git_checkout_that_changed_during_the_smoke_test(git_skill, monkeypatch, why):
+    origin, skill = git_skill
+    _commit(origin, "# skill v2\n")
+    smoke = update.smoke
+
+    def meanwhile(root):
+        if why == "branch":
+            _git_at(skill, "checkout", "-q", "-b", "side")
+        elif why == "dirty":
+            (skill / "AGENTS.md").write_text("an edit\n")
+        else:
+            _git_at(skill, "commit", "-q", "--allow-empty", "-m", "local")
+        head.append(_git_at(skill, "rev-parse", "HEAD"))
+        return smoke(root)
+    head: list = []
+    monkeypatch.setattr(update, "smoke", meanwhile)
+    assert update.deploy(wait=1) == {"ok": True, "did": "skip", "managed": "git", "why": why}
+    assert _git_at(skill, "rev-parse", "HEAD") == head[0]
+
+
+@pytest.mark.parametrize("kind", ["branch", "tag"])
+def test_deploy_takes_the_fetched_ref_over_a_local_one_of_the_same_name(git_skill, kind):
+    origin, skill = git_skill
+    _git_at(skill, kind, "origin/main")  # git resolves a plain "origin/main" to this one
+    new = _commit(origin, "# skill v2\n")
+    assert update.deploy(wait=1)["did"] == "deployed" and _git_at(skill, "rev-parse", "HEAD") == new
+
+
+def test_deploy_never_overwrites_an_ignored_file(git_skill):
+    origin, skill = git_skill
+    new = _commit(origin, "memory/\n", ".gitignore")
+    update.deploy(wait=1)
+    (skill / "memory").mkdir(exist_ok=True)
+    (skill / "memory" / "mine.md").write_text("my notes\n")
+    _commit(origin, "theirs\n", "memory/mine.md")
+    with pytest.raises(update.UpdateError) as e:
+        update.deploy(wait=1)
+    assert e.value.reason == "git" and (skill / "memory" / "mine.md").read_text() == "my notes\n"
+    assert _git_at(skill, "rev-parse", "HEAD") == new
 
 
 def test_auto_tick_starts_a_deploy_at_most_every_ten_minutes(env, monkeypatch):
