@@ -5063,6 +5063,22 @@ def test_rewrite_review_binding_and_signature(rewrite_review_case, gl_home):
     assert not fullsend.rebase_matches(r, head, target)
 
 
+def test_rewrite_review_judges_against_the_base_after_the_target_moves(rewrite_review_case):
+    """main moving on after the rebase (another PR merged) is no reason to give up: the rewrite is judged against the
+    main commit it sits on, and its receipt still matches while main moves further."""
+    import rewrite_review
+    r, git, _, _, calls = rewrite_review_case
+    head, base = git("rev-parse", "HEAD"), git("rev-parse", "origin/main")
+    tree = git("rev-parse", f"{base}^{{tree}}")
+    moved = git("commit-tree", tree, "-p", base, "-m", "another PR")
+    git("update-ref", "refs/remotes/origin/main", moved)
+    assert rewrite_review.review(r, head, moved) is True and len(calls) == 1
+    assert fullsend.rebase_matches(r, head, moved)
+    further = git("commit-tree", tree, "-p", moved, "-m", "and another")
+    git("update-ref", "refs/remotes/origin/main", further)
+    assert fullsend.rebase_matches(r, head, further) and len(calls) == 1
+
+
 @pytest.mark.parametrize("conflict", [False, True], ids=["squash", "conflict"])
 def test_reviewed_push_keeps_backup_and_lease(rewrite_review_case, monkeypatch, git_repo, conflict, gl_home):
     import audit

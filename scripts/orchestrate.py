@@ -2792,12 +2792,17 @@ def _open_question_matches(r, question_text, generated_file, decisions):
     """True when `r` already has an open decision matching this exact situation (manual or identical wording)."""
     cur = next((q for q in reversed(decisions) if q.get("key") == r["id"] and greenlight.decisions.is_open(q)), None)
     if not (cur and cur.get("worktree_id") == r["id"] and cur.get("mr") == (r.get("mr") or {}).get("ref") and
-            cur.get("step") == r["next"]["step"] and cur.get("goal") == r.get("goal") and
+            cur.get("goal") == r.get("goal") and
             cur.get("sha") == (r.get("mr") or {}).get("sha") and
             cur.get("target_branch") == (r.get("mr") or {}).get("target_branch")):
         return False
-    old_generated = generated_file.read_text() if generated_file.exists() else None
     asked = decisions_raw(cur)
+    if cur.get("step") != r["next"]["step"]:
+        # CI going green under an agent that waits on you moves the step, not its question. A deadline default is for the step
+        # it was offered at (asks._deadline_stale), so that one is asked afresh.
+        return bool(cur.get("sha") and not cur.get("deadline") and asked == question_text.strip() and
+                    cur.get("kind") == "agent-waiting" == _me_prompt(r, question_text)[0])
+    old_generated = generated_file.read_text() if generated_file.exists() else None
     return asked == question_text.strip() or asked != old_generated
 
 

@@ -334,6 +334,62 @@ def test_phase_me_asks_again_when_the_situation_changes_at_the_same_commit(membe
     assert not decisions.is_open(next(d for d in decisions.load() if d["id"] == first["id"])) and decisions.is_open(decisions.load()[-1])
 
 
+@pytest.fixture
+def waiting(member, monkeypatch):
+    """The member's agent waits on you while CI runs, and its question is out: (row, tick), tick() being the next one's phase_me."""
+    r, _ = member
+    r["agent"]["state"] = "waiting"
+    r["next"] = {"owner": "me", "step": "ci_green", "action": "agent waiting for your input"}
+    monkeypatch.setattr(greenlight, "orca", lambda *a: {"worktrees": [{"worktreeId": "w1", "agents": []}]})
+    monkeypatch.setattr(orchestrate, "_me_live_ok", lambda *a: True)
+
+    def tick():
+        (asks.STATE / "last.json").write_text(json.dumps({"rows": [r]}))
+        return orchestrate.phase_me([r], {r["card"]: ws_state.load(r["card"])})
+    assert tick() == ["footer"] and [d["kind"] for d in decisions.load()] == ["agent-waiting"]
+    return r, tick
+
+
+def test_phase_me_keeps_a_waiting_agents_question_when_only_the_step_moves(waiting):
+    """CI going green under an agent that waits on you moves the step, not the question: it stays the one open question,
+    and once answered it isn't asked again."""
+    r, tick = waiting
+    r["next"]["step"] = "merge"
+    assert tick() == [] and tick() == []
+    recs = decisions.load()
+    assert len(recs) == 1 and decisions.is_open(recs[0]) and recs[0]["asked"] == 1
+    with decisions.book() as book:
+        decisions.settle(book[0], "go on", "app", enqueue=False)
+    greenlight.resolve("w1", "answered")
+    assert tick() == [] and len(decisions.load()) == 1
+
+
+@pytest.mark.parametrize("change", [
+    lambda r: r["mr"].update(sha="f" * 40),
+    lambda r: r["mr"].update(target_branch="release"),
+    lambda r: r.update(goal="Add a header"),
+    lambda r: r["next"].update(action="agent waiting for your input: which colour?"),
+    lambda r: r["agent"].update(state="done"),  # the lifecycle's own question now, with its own choices
+], ids=["commit", "target", "goal", "words", "kind"])
+def test_phase_me_asks_a_waiting_agents_question_afresh_when_more_than_the_step_moves(waiting, change):
+    r, tick = waiting
+    r["next"]["step"] = "merge"
+    change(r)
+    assert tick() == ["footer"]
+    old, new = decisions.load()
+    assert not decisions.is_open(old) and decisions.is_open(new) and new["step"] == "merge"
+
+
+def test_phase_me_asks_afresh_when_the_step_moves_under_a_deadline_default(waiting):
+    """fire_deadlines drops a default whose step moved: kept open, that question would close at its deadline unanswered."""
+    r, tick = waiting
+    with decisions.book() as book:
+        book[0]["deadline"] = {"at": 4e9, "label": "4:30 PM", "choice": "leave it"}
+    r["next"]["step"] = "merge"
+    assert tick() == ["footer"]
+    assert [decisions.is_open(d) for d in decisions.load()] == [False, True]
+
+
 def test_write_for_asks_though_the_model_is_sure_of_an_answer_greenlight_could_give_itself(member, monkeypatch):
     """The real ping, no stand-in: an open question with no answers of its own is written again by the model, which is sure of
     an answer Greenlight could give itself. Answered for you, it would be filed under Answered, never on the puck: write_for asks."""

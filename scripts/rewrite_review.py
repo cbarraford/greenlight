@@ -32,7 +32,12 @@ def _binding(row, head, target):
     builder = orchestrate.last_builder(local, ws_state.load(row["card"]), list(harness.H))
     if not builder:
         return None
-    return {**identity, "head": head, "onto": target, "builder": harness.canonical(builder)}
+    # The target moving on after the rebase doesn't change what the rewrite did: judge it against the target commit it sits
+    # on. That commit is in the target's history by definition; publication still audits the live target.
+    onto = (audit.git(path, "merge-base", head, target) or "").strip()
+    if not re.fullmatch("[0-9a-f]{40}", onto):
+        return None
+    return {**identity, "head": head, "onto": onto, "builder": harness.canonical(builder)}
 
 
 def _file(binding):
