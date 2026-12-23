@@ -98,7 +98,7 @@ def runnable(a):
 def run_line(r):
     """One line for a saved run; None for a record that isn't one (torn, hand-edited)."""
     try:
-        if not (r["name"] and isinstance(r["name"], str) and isinstance(r["ts"], int | float)):
+        if not (r["name"] and isinstance(r["name"], str) and type(r["ts"]) in (int, float)):
             return None
         return (f"{time.strftime('%m-%d %H:%M', time.localtime(r['ts']))} {r['name']:24} {str(r.get('status') or '?'):8}"
                 f" {str(r.get('engine') or ''):6} {r.get('secs') or 0}s  {str(r.get('summary') or '')[-80:]!r}")

@@ -405,13 +405,14 @@ def test_tick_starts_only_whole_automations(gl_home):
 def test_an_edit_that_repairs_an_automation_leaves_it_off(gl_home, monkeypatch, capsys):
     import auto
     (gl_home / "automations.json").write_text(json.dumps({
-        "daily": False, "half": {"schedule": "* * * * *"}, "nothing": None, "mine": {"schedule": "0 3 * * *", "prompt": "p"}}))
-    for name in ("daily", "half", "nothing", "mine"):
+        "daily": False, "half": {"schedule": "* * * * *"}, "nothing": None, "wanted": {"enabled": True}, "mine": {"schedule": "0 3 * * *", "prompt": "p"}}))
+    for name in ("daily", "half", "nothing", "wanted", "mine"):
         monkeypatch.setattr("sys.argv", ["auto.py", "edit", name, "--schedule", "* * * * *", "--prompt", "p"])
         auto.main()
     capsys.readouterr()
     saved = json.loads((gl_home / "automations.json").read_text())
-    assert {name: a["enabled"] for name, a in saved.items()} == {"daily": False, "half": False, "nothing": False, "mine": True}
+    on = {name for name, a in saved.items() if a["enabled"]}
+    assert len(saved) == 5 and on == {"wanted", "mine"}, "unless its own entry says it's on"
 
 
 def test_a_damaged_run_record_hides_no_other(gl_home, monkeypatch, capsys):
@@ -419,7 +420,7 @@ def test_a_damaged_run_record_hides_no_other(gl_home, monkeypatch, capsys):
     (gl_home / "auto").mkdir(exist_ok=True)
     ts = 1796800000
     rows = [{"name": "first", "ts": ts, "status": "ok", "secs": 3, "summary": "fine"}, {"name": "number", "ts": ts, "summary": 42},
-            {"name": "far", "ts": 10 ** 30}, *[{"name": "undated", "ts": None}] * 20, {"ts": ts}, {"name": 7, "ts": ts}, ["x"], None,
+            {"name": "far", "ts": 10 ** 30}, *[{"name": "undated", "ts": None}, {"name": "undated", "ts": False}] * 20, {"ts": ts}, {"name": 7, "ts": ts}, ["x"], None,
             {"name": "last", "ts": ts}]
     (gl_home / "auto" / "runs.jsonl").write_bytes(b"\n".join(json.dumps(r).encode() for r in rows) + b'\n{"name": "\xff')
     monkeypatch.setattr("sys.argv", ["auto.py", "runs"])
