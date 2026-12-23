@@ -580,8 +580,7 @@ def main():
         if (cmd == "add") == (name in autos):
             sys.exit(f"{name}: {'already exists' if cmd == 'add' else 'no such automation'}")
         had = autos.get(name)
-        # one that was broken never ran: repairing it doesn't start it, unless it says a plain true
-        on = cmd == "add" or (diag.automation_on(had) if runnable(had) else isinstance(had, dict) and had.get("enabled") is True)
+        on = cmd == "add" or (runnable(had) and diag.automation_on(had))  # a broken one never ran: only --enabled starts it once repaired
         a = (had if isinstance(had, dict) else {}) | {k: opt(k) for k in OPTS if opt(k) is not None} | {"enabled": on}
         if "--enabled" in args or "--disabled" in args:
             a["enabled"] = "--enabled" in args
@@ -597,7 +596,7 @@ def main():
         save(autos)
         print(json.dumps({name: a}, indent=2))
         if cmd == "edit" and not runnable(had) and runnable(a) and not a["enabled"]:
-            print(f"{name} was broken, so it stays off: auto.py edit {name} --enabled starts it", file=sys.stderr)
+            print(f"{name} was broken, so it is now off: auto.py edit {name} --enabled turns it on", file=sys.stderr)
     elif cmd == "show":
         a = autos[name] if name in autos else sys.exit(f"{name}: no such automation")
         # the app reads this: an odd "enabled" says what the tick makes of it

@@ -310,6 +310,52 @@ def test_a_finished_scan_is_reused_only_when_every_row_shows(home):
         assert set(rows_of(home)) == set(BRANCHES) and home.json("last.json")["scan_id"] != good["scan_id"], drop
 
 
+def shown_in(home, *args):
+    """The workspaces in the page `report` writes, by name."""
+    page = Path(home.run("greenlight", "report", *args).stdout.strip()).read_text()
+    return {name for name in BRANCHES if f"<tr><td>{name}<" in page}
+
+
+@pytest.mark.parametrize("saved_by", ["reuse", "newer", "gone"])
+@pytest.mark.parametrize("home", ["2026-12"], indirect=True)
+def test_an_odd_hidden_flag_hides_no_workspace(home, saved_by):
+    """Whether last.json is reused as fresh, claims to be newer than a real scan, or stands in for a workspace that's gone."""
+    if saved_by == "reuse":
+        (home.path / "config.json").write_text(json.dumps(home.json("config.json") | {"scan_fresh_secs": 3600}))
+    args = ("--workspace", "/nowhere") if saved_by == "gone" else ()
+
+    def flag(value):
+        """fix-auth's hidden set to `value` in a real scan's file. -> that scan's id"""
+        home.run("greenlight", "scan", "--fresh")
+        good = home.json("last.json")
+        rows = [r | {"next": r["next"] | {"hidden": value}} if r["name"] == "fix-auth" else r for r in good["rows"]]
+        (home.path / "last.json").write_text(json.dumps(good | {"rows": rows} | ({"scan_started_ns": 2 ** 62} if saved_by == "newer" else {})))
+        return good["scan_id"]
+
+    for odd in ("false", "true", ["x"], {"a": 1}, 1):
+        scan_id = flag(odd)
+        assert shown_in(home, *args) == set(BRANCHES), odd
+        assert (home.json("last.json")["scan_id"] == scan_id) is (saved_by == "gone"), odd
+    for value, shown in ((True, {"add-metrics", "retry-queue"}), (False, set(BRANCHES)), (None, set(BRANCHES))):  # these are whole: the file stands
+        scan_id = flag(value)
+        assert shown_in(home, *args) == shown and home.json("last.json")["scan_id"] == scan_id, value
+
+
+@pytest.mark.parametrize("home", ["2026-12"], indirect=True)
+def test_an_odd_hidden_flag_in_a_patch_or_merge_hides_no_workspace(home):
+    home.run("greenlight", "scan")
+    good, late = home.json("last.json"), 2 ** 62
+    row = next(r for r in good["rows"] if r["name"] == "fix-auth")
+    odd = row | {"goal": "Newer", "next": row["next"] | {"hidden": "false"}}
+    patch = {"id": row["id"], "clock": good["scan_clock_id"], "started_ns": late, "row": odd}
+    merge = {"request": True, "forge": row["forge"], "project": row["project"], "iid": 42,
+             "row": {"next": {"step": "done", "owner": "done", "action": "merged", "hidden": "false"}}}
+    for extra in ({"row_patches": [patch]}, {"dashboard_merges": [merge], "scan_started_ns": late, "dashboard_base_started_ns": 0}):
+        (home.path / "last.json").write_text(json.dumps(good | extra | {"rows": [*good["rows"], {"id": "x"}]}))
+        assert shown_in(home) == set(BRANCHES), extra
+        assert home.json("last.json")["scan_id"] != good["scan_id"]
+
+
 @pytest.mark.parametrize("home", ["2026-12"], indirect=True)
 def test_an_odd_verify_grade_costs_no_rescan(home):
     """A grade or verdict nobody can print still leaves a row the report shows, so one workspace's scan merges into the last full one."""
@@ -445,6 +491,30 @@ def test_repairing_an_automation_does_not_start_it(home):
 
 
 @pytest.mark.parametrize("home", ["dirty"], indirect=True)
+def test_the_tick_starts_a_repaired_automation_only_when_told(home):
+    """`enabled: true` doesn't survive a repair; --enabled in the same edit does it. A whole one keeps its state when its schedule changes."""
+    def entry(name, schedule, enabled):
+        return {"prompt": "p", "cwd": str(home.root), "precheck": f"touch {home.root / (name + '.ran')}; exit 1", "schedule": schedule, "enabled": enabled}
+    (home.path / "automations.json").write_text(json.dumps({n: entry(n, *a) for n, a in {
+        "repaired": ("often", True), "told": ("often", True), "told-off-one": ("often", False),
+        "whole-on": ("0 3 31 2 *", True), "whole-off": ("0 3 31 2 *", False)}.items()}))
+    said = {n: home.run("auto", "edit", n, "--schedule", "* * * * *", *(["--enabled"] if n.startswith("told") else [])).stderr
+            for n in home.json("automations.json")}
+    assert "repaired was broken, so it is now off: auto.py edit repaired --enabled turns it on" in said.pop("repaired")
+    assert not any("--enabled" in text for text in said.values())
+    on = {"told", "told-off-one", "whole-on"}
+    assert {n: a["enabled"] for n, a in home.json("automations.json").items()} == {n: n in on for n in ("repaired", *said)}
+    assert f"{'repaired':24} off" in home.run("auto", "list").stdout
+    assert {line.split(":")[0] for line in home.run("auto", "tick").stdout.splitlines()} == on
+    deadline = time.monotonic() + 60
+    while len(list(home.root.glob("*.ran"))) < len(on) and time.monotonic() < deadline:
+        time.sleep(0.1)
+    assert {f.stem for f in home.root.glob("*.ran")} == on
+    home.run("auto", "edit", "repaired", "--enabled")  # what the message says to do
+    assert home.json("automations.json")["repaired"]["enabled"] is True
+
+
+@pytest.mark.parametrize("home", ["dirty"], indirect=True)
 def test_an_automation_switched_off_by_an_odd_value_stays_off(home):
     """Listed off, repaired off, and the real tick starts none of it; its precheck leaves a mark when it does run."""
     odd = ("false", "off", "1", " TRUE ", None, 0, 7, "", [], ["x"], {"a": 1})
@@ -452,10 +522,10 @@ def test_an_automation_switched_off_by_an_odd_value_stays_off(home):
     def entry(name, **kw):
         return due | {"precheck": f"touch {home.root / (name + '.ran')}; exit 1"} | kw
     (home.path / "automations.json").write_text(json.dumps(
-        {f"cut-{i}": entry(f"cut-{i}", schedule="often", enabled=v) for i, v in enumerate(odd + ("true", 1))}
+        {f"cut-{i}": entry(f"cut-{i}", schedule="often", enabled=v) for i, v in enumerate(odd + ("true", 1, True))}
         | {f"odd-{i}": entry(f"odd-{i}", schedule="* * * * *", enabled=v) for i, v in enumerate(odd)}
         | {f"on-{i}": entry(f"on-{i}", schedule="* * * * *", enabled=v) for i, v in enumerate((True, "true", 1))}))
-    for i in range(len(odd) + 2):
+    for i in range(len(odd) + 3):
         assert "--enabled" in home.run("auto", "edit", f"cut-{i}", "--schedule", "* * * * *").stderr
         assert home.json("automations.json")[f"cut-{i}"]["enabled"] is False
     home.run("auto", "edit", "odd-0", "--timeout", "5")  # an edit of a whole one turns nothing on either
@@ -656,7 +726,7 @@ def test_an_edit_that_repairs_an_automation_leaves_it_off(gl_home, monkeypatch, 
     capsys.readouterr()
     saved = json.loads((gl_home / "automations.json").read_text())
     on = {name for name, a in saved.items() if a["enabled"]}
-    assert len(saved) == 6 and on == {"wanted", "mine"}, "unless its own entry says it's on"
+    assert len(saved) == 6 and on == {"mine"}, "even one whose own entry says it's on"
 
 
 def test_a_damaged_run_record_hides_no_other(gl_home, monkeypatch, capsys):

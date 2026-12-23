@@ -2671,6 +2671,14 @@ def _typed_row(r):
     return _typed_facts(r) and isinstance(r.get("id"), str) and "\0" not in (r.get("path") or "")
 
 
+def _unhide(r):
+    """The row without a next.hidden that isn't true, false or null: an odd value hides no workspace."""
+    n = r.get("next") if isinstance(r, dict) else None
+    if not isinstance(n, dict) or n.get("hidden") is None or isinstance(n["hidden"], bool):
+        return r
+    return r | {"next": {k: v for k, v in n.items() if k != "hidden"}}
+
+
 def _has_next(r):
     return (r.get("next") or {}).get("owner") in OWNERS
 
@@ -2701,15 +2709,15 @@ def _saved_scan():
     if not isinstance(raw, dict):
         return {}, False
     good = {k: v for k, v in raw.items() if k not in _SCAN_TYPES or isinstance(v, _SCAN_TYPES[k])}
-    good["rows"] = [r for r in good.get("rows") or [] if _typed_row(r)]
+    good["rows"] = [r for r in map(_unhide, good.get("rows") or []) if _typed_row(r)]
     if not 0 <= good.get("ts", 0) < 1e11:  # a time no clock can show
         del good["ts"]
     if "gone" in good:
         good["gone"] = [n for n in good["gone"] if isinstance(n, str)]
     if "row_patches" in good:
-        good["row_patches"] = [p for p in good["row_patches"] if isinstance(p, dict) and isinstance(p.get("id"), str) and _typed_row(p.get("row"))]
+        good["row_patches"] = [p | {"row": _unhide(p.get("row"))} for p in good["row_patches"] if isinstance(p, dict) and isinstance(p.get("id"), str) and _typed_row(p.get("row"))]
     if "dashboard_merges" in good:
-        good["dashboard_merges"] = [p for p in good["dashboard_merges"] if isinstance(p, dict) and "iid" in p
+        good["dashboard_merges"] = [p | {"row": _unhide(p.get("row"))} for p in good["dashboard_merges"] if isinstance(p, dict) and "iid" in p
                                     and (p.get("request") or "sha" in p) and _typed_facts(p.get("row"))
                                     and ("next" not in p["row"] or _has_next(p["row"]))]
     return good, good["rows"] == raw.get("rows")
