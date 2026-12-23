@@ -742,6 +742,36 @@ def test_ours_refreshes_peer_ownership_before_acting(net, gl_home, tmp_path):
         assert orchestrate.ours([row]) == []
 
 
+def test_plain_copy_yields_to_the_host_that_has_the_pr_in_full_send(net, gl_home, tmp_path):
+    """A copy that isn't in Full send here is never acted on while a peer drives its PR, and only then."""
+    import fullsend
+    import orchestrate
+    import ws_state
+    row = {"id": "w-p", "name": "ws-p", "card": "ws-p", "path": str(tmp_path), "branch": "b-p",
+           "forge": "github", "project": "o/g", "mr": {"iid": 7, "web_url": URL, "state": "opened"},
+           "next": {"step": "ci_green", "owner": "agent"}}
+    closed = {**row, "mr": {**row["mr"], "state": "merged"}}
+
+    def peers_are(*names):
+        (gl_home / "config.json").write_text(json.dumps({"peers": list(names)}))
+
+    peers_are()
+    assert orchestrate.ours([row]) == [row]
+    peers_are("buildbox")
+    assert orchestrate.ours([{**row, "mr": None}, closed]) == [{**row, "mr": None}, closed]
+    assert net() == []  # no peer, or no open PR: nobody is asked
+    _far(tmp_path, [{**ROWS[0], "full_send": 50}])
+    assert not fullsend.is_member(row)
+    assert "buildbox already drives this PR" in fullsend.peer_hold(row, refresh=True)
+    assert orchestrate.ours([row, closed]) == [closed]
+    assert not ws_state.load("ws-p").get("full_send_wait")  # nothing would clear it once the peer lets go
+    _far(tmp_path, [{**ROWS[0], "full_send": ""}])  # there too it's a plain copy: nobody drives it
+    assert orchestrate.ours([row]) == [row]
+    for peer in ("down", "old"):  # one that can't say never stops a plain copy
+        peers_are(peer)
+        assert orchestrate.ours([row]) == [row]
+
+
 def test_empty_legacy_board_fails_closed_as_old(net, gl_home, tmp_path, monkeypatch):
     """An empty legacy board lacking full_send_incomplete fails closed as 'old', while an explicit false allows ownership."""
     import dash

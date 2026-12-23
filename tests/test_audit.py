@@ -1595,6 +1595,12 @@ with mock.patch.object(audit, "refresh_stale_scan", return_value=_push_row), \
     import local_gates as _lg
     with mock.patch.object(_lg, "run", return_value={"ok": True, "complete": True, "untrusted": False, "checks": []}):
         assert audit._cmd_gate_push(wt, None, True, False) == 4
+# A copy that isn't in Full send here doesn't push either while another host drives the PR, and nothing is audited for it
+with mock.patch.object(audit, "refresh_stale_scan", return_value=_push_row), \
+     mock.patch.object(fullsend, "generation", return_value=""), \
+     mock.patch.object(fullsend, "peer_hold", return_value="far already drives this PR"), \
+     mock.patch.object(audit, "_preflight_push_gate", side_effect=AssertionError("must stop before the audit")):
+    assert audit._cmd_gate_push(wt, None, True, False) == 4
 # Handoff revocation during the post-audit peer refresh is still caught before push execution
 _live_gen = ["g1"]
 _peer_n = [0]

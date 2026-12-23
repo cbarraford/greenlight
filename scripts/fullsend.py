@@ -149,11 +149,13 @@ def peer_hold_reason(peer, state):
 
 
 def peer_hold(row, *, joining=False, refresh=False, snapshot=None, boards_map=None):
-    """Why this host leaves a Full send PR alone: another host drives it, or one can't be asked. "" when it's this host's.
-    joining: it isn't a member yet, and a peer that can't be asked doesn't refuse it (each tick asks again before acting)."""
+    """Why this host leaves a PR alone: another host drives it, or one can't be asked. "" when it's this host's.
+    A copy that isn't in Full send here yields to the host that has it there too. joining (or not a member): a peer that
+    can't be asked doesn't refuse it (each tick asks again before acting)."""
     import peers  # noqa: PLC0415
     m, mr = entry(row, snapshot=snapshot), row.get("mr") or {}
-    if not (m or joining) or not mr or mr.get("state") in ("merged", "closed"):
+    joining = joining or not m
+    if not mr or mr.get("state") in ("merged", "closed"):
         return ""
     url = str(mr.get("web_url") or "").strip()
     bad_url = bool(url) and not peers.valid_pr_url(url)

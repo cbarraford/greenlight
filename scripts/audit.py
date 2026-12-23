@@ -2759,7 +2759,7 @@ def _cmd_gate_push(path, requested_target, execute, force, recorded=False, expec
     if expected is not None and (not handoff or expected != handoff):
         print("AUDIT ERROR Full send handoff expired before the audit")
         return 4
-    if execute and handoff and (why := fullsend.peer_hold(row, refresh=True)):
+    if execute and (why := fullsend.peer_hold(row, refresh=True)):
         print(f"AUDIT ERROR {why}: don't push")
         return 4
     mr = row.get("mr") or {}
@@ -2813,7 +2813,7 @@ def _cmd_gate_push(path, requested_target, execute, force, recorded=False, expec
                           or res.get("unverified")):
         print("AUDIT ERROR missing or changed Full send push evidence")
         return 4
-    if execute and handoff and (why := fullsend.peer_hold(row, refresh=True)):
+    if execute and (why := fullsend.peer_hold(row, refresh=True)):
         print(f"AUDIT ERROR {why}: don't push")
         return 4
     if execute and handoff != fullsend.generation(row):
