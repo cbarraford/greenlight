@@ -418,6 +418,8 @@ def _usable(items: list[Any]) -> list[dict[str, Any]]:
         out.append({**t, **{k: v for k, v in defaults.items() if not isinstance(t.get(k), type(v))},
                     "links": _usable_links(t.get("links"))})
         out[-1]["history"] = [h for h in out[-1]["history"] if isinstance(h, dict)]
+        if "projects" in t:  # one name on its own counts; a number or an object names none
+            out[-1]["projects"] = _norm_projects(t["projects"] if isinstance(t["projects"], str | list) else None)
     return out
 
 

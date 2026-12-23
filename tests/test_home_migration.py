@@ -816,6 +816,30 @@ def test_odd_links_inside_a_task_are_listed_and_kept(home):
     assert [t["links"] for t in home.json("tasks.json")["tasks"]] == [t["links"] for t in odd]
 
 
+@pytest.mark.parametrize("home", ["2026-12"], indirect=True)
+def test_odd_projects_of_a_task_are_shown_and_kept(home):
+    odd = (7, True, False, 1.5, {"a": 1}, {}, None, [], "acme/widgets", ["acme/widgets", 7, None, ["b"], {"c": 1}])
+    recs = [{"id": f"t-0000000{i}", "text": f"Task {i}", "projects": projects} for i, projects in enumerate(odd)]
+    (home.path / "tasks.json").write_text(json.dumps({"tasks": recs}))
+    for t in recs:
+        shown = [line.split()[1:] for line in home.run("tasks", "show", t["id"]).stdout.splitlines() if line.startswith("projects:")]
+        assert shown == ([["acme/widgets"]] if "acme/widgets" in str(t["projects"]) else []), t
+    home.run("tasks", "note", recs[0]["id"], "Seen")
+    assert [t["projects"] for t in home.json("tasks.json")["tasks"]] == list(odd)
+
+
+def test_no_odd_task_field_stops_a_task_command(gl_home, capsys):
+    import tasks
+    full = {"id": "t-00000001", "ts": 1, "ts_ns": 1, "source": "chat", "text": "Ship", "status": "open", "done_when": "mr_merged",
+            "links": {"workspaces": ["fix-auth"], "mr": "acme/widgets#42", "issue": "#7", "chat": "c"}, "next_check": 5, "due": "2026-12-01T00:00:00Z",
+            "evidence": "e", "projects": ["acme/widgets"], "history": [{"ts": 1, "note": "created"}], "unreadable": [], "watch": {"paths": {}}}
+    for key in full.keys() - {"id"}:
+        for value in (None, 7, True, "x", ["a"], [["a"], None], {"a": 1}, [], {}):
+            for args in (["show", full["id"]], ["list", "--all"], ["note", full["id"], "Seen"], ["close", full["id"]]):
+                (gl_home / "tasks.json").write_text(json.dumps({"tasks": [full | {key: value}]}))
+                assert not tasks.main(args), (key, value, args, capsys.readouterr().err)
+
+
 def test_a_merge_saved_without_a_step_invents_none(gl_home):
     import greenlight
     row = {"id": "x", "name": "x", "mr": {"iid": 42, "state": "opened"}, "next": {"owner": "me", "step": "ready", "action": "mark ready for review"}}
