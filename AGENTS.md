@@ -51,7 +51,8 @@ the host: the checkout is `~/.claude/skills/greenlight`.
 
 **Bug reports**: `diag.py bundle` (a file) and `diag.py report --title T --body-file F` (a preview; `--execute` files it on
 cbarraford/greenlight). Both re-check every string with `audit.py`'s patterns and `leak.re` and fail closed. Never file
-without the user's yes, and never attach anything but a bundle.
+without the user's yes, and never attach anything but a bundle. The app's own error reports (`diag.py bug`, `scripts/error_reports.py`)
+follow the same rule: the yes is a click, or Settings › General › File new errors automatically. Never run its `file` op yourself.
 
 ## Privacy rules (the trail may be shared publicly)
 

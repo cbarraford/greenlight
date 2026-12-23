@@ -716,6 +716,7 @@ final class Core: ObservableObject {
     }
     // MARK: Window, host, vim & appearance settings (forwarded to shared AppSettings)
 
+    var bugReports: String { get { settings.bugReports } set { settings.bugReports = newValue } }
     var menuClick: String { get { settings.menuClick } set { settings.menuClick = newValue } }
     var termOpens: String { get { settings.termOpens } set { settings.termOpens = newValue } }
     var rideTime: Double { get { settings.rideTime } set { settings.rideTime = newValue } }

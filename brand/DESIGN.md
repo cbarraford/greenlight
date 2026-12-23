@@ -409,7 +409,7 @@ Settings › Appearance › Theme picks one of the front matter's `themes`; each
   - The sidebar at 200, 264 and 480.
   - The chat at 320 and 440.
   - Long names, 0 items, 1 item and 200 items.
-- **Footer.** macOS advice is to keep critical controls out of the bottom edge. The dashboard footer holds status only (live state, scan age, counts) and no actions apart from rescan.
+- **Footer.** macOS advice is to keep critical controls out of the bottom edge. The dashboard footer holds status only (live state, scan age, counts) and no actions apart from rescan, Stats and Report a bug (§10.11).
 
 ## 5. Depth and materials
 
@@ -743,6 +743,7 @@ The board is Greenlight's signature view: one hex per workspace, sized by urgenc
   - **Workspace mode:** back (quiet icon), breadcrumb in `label` (the last crumb `fg.default`), fix buttons (quiet, with a status glyph), and "Open in GitLab" (secondary). It is **not** primary, because the view's primary is Answer when there's a question.
 - **Footer:** 28 tall, `bg.chrome`, `caption` `fg.muted`, tabular figures.
   - Contents: the live dot (working glyph on connecting, crashed glyph on bad), "Scanned 2m ago", the rescan quiet icon, and per-state counts with glyphs.
+  - Report a bug: a quiet button after Stats. It becomes "Report a new error" with the crashed glyph when Greenlight itself fails in a new way, until that's filed or skipped, and "Error reported" with the done glyph after one files itself. The filing happens in its popover, never in the footer.
   - It collapses in steps by dropping labels, then counts. It never holds primary actions.
 
 ### 10.12 The Basement: sidebar, panes, terminal

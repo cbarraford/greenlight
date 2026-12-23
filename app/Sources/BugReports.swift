@@ -1,0 +1,37 @@
+import AppKit
+import WebKit
+
+/// Whether a page's request may reach diag.py: "Manual only" never looks, and nothing files itself unless Settings says so.
+func bugAllowed(_ op: String, auto: Bool, mode: String) -> Bool {
+    op == "status" ? mode != "manual" : (!auto || mode == "auto")
+}
+
+extension App {
+    /// The footer's Report a bug (issue 777): diag.py bug on the window's host, with this app's own page errors on stdin.
+    func bugCommand(_ op: String, id: String, upto: Double, never: Bool, auto: Bool, from: WKWebView, host h: String) {
+        if op == "report" { return appReportBug() }
+        if op == "settings" { greenlight.settingsTab = "General"; return appSettings() }
+        let mode = greenlight.bugReports
+        let reply: ([String: Any]) -> Void = { [weak self, weak from] r in
+            // "Don't ask me again" holds once its report is in, never on a skip or a failure
+            if never, r["filed"] as? Bool == true || r["known"] as? Bool == true { self?.greenlight.bugReports = "auto" }
+            from?.dashboardJS.bug(r.merging(["op": op, "mode": mode, "host": hostDisplayName(h)]) { $1 }.merging(op == "file" && auto ? ["auto": true] : [:]) { $1 })
+        }
+        guard bugAllowed(op, auto: auto, mode: mode) else { return reply(["ok": op == "status"]) }
+        Diag.q.async {
+            let app = ((try? String(contentsOf: Diag.url, encoding: .utf8)) ?? "").split(separator: "\n").filter { $0.contains("\"js_error\"") }.suffix(200)
+                .compactMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) }
+            var ask: [String: Any] = ["op": op, "id": id, "upto": upto, "auto": auto, "app_events": app]
+            if mode == "auto" { ask["auto_since"] = ud.double(forKey: "bugAutoSince") }
+            let input = (try? JSONSerialization.data(withJSONObject: ask)) ?? Data("{}".utf8)
+            DispatchQueue.main.async {
+                _ = defaultExecutor.run("\(pyCmd(on: h))/diag.py bug", on: h, stdin: String(decoding: input, as: UTF8.self), onFinish: { result in
+                    reply((try? JSONSerialization.jsonObject(with: Data(result.stdout.utf8))) as? [String: Any]
+                          ?? ["ok": false, "reason": noAnswer(host: h, result: result)])
+                })
+            }
+        }
+    }
+    /// Settings changed what happens to a new error: every dashboard asks again now, not at its next five minutes.
+    func bugModeChanged() { for w in webs { w.callJS("window.mc && mc.bug", [["op": "mode"]]) } }
+}

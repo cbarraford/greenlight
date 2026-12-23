@@ -36,9 +36,27 @@ extension SettingsView {
             }
             row("Show or hide the assistant", "Works from any app.") { keycaps("⌃⌥M") }
         }
+        box("When Greenlight hits a new error", aside: "Reports are public issues on github.com/cbarraford/greenlight") {
+            Picker("When Greenlight hits a new error", selection: Binding(get: { c.bugReports }, set: { c.bugReports = $0; actions.bugModeChanged() })) {
+                bugChoice("manual", "Manual only", "Never ask and never send. You can still report a bug yourself.")
+                bugChoice("ask", "Ask when there's a new error", "See the exact report first, then file it or skip it.")
+                bugChoice("auto", "File new errors automatically", "Opens a public issue from your GitHub account for each new error, without asking, up to three a day. Only the error's type, its place in the code, and version numbers. Never attachments or logs.")
+            }.pickerStyle(.radioGroup).labelsHidden().padding([.horizontal, .top], DS.Space.s16).padding(.bottom, DS.Space.s8).frame(maxWidth: .infinity, alignment: .leading)
+        }
+        box("Bug reports", aside: "Files through gh on \(hostLabel). Without it, GitHub's form opens in your browser.") {
+            row("Report something yourself", "Also in the footer, and under Help.") {
+                Button("Report a bug…") { actions.reportBug() }
+            }
+        }
         box {
             linkRow("Keyboard shortcuts", "View all") { c.settingsTab = "Keyboard" }
         }
+    }
+
+    /// One option of a radio group whose description says what it does before you pick it (issue 777).
+    func bugChoice(_ id: String, _ title: String, _ hint: String) -> some View {
+        VStack(alignment: .leading, spacing: DS.Space.s2) { Text(title).font(ds(DS.TypeRole.body)).foregroundColor(fg); note(hint) }
+            .padding(.bottom, DS.Space.s8).tag(id)
     }
 
     func dockTile(_ id: String) -> some View {

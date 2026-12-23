@@ -217,6 +217,21 @@ body.hasdock main{padding-right:var(--dock-w)}
 .umpop .ufoot{color:var(--ds-fg-faint);font:var(--ds-type-caption)}
 /* usage-meters:end */
 #umpop{z-index:40} .foot .ums{margin-left:auto} .foot.tightest .ums{flex-shrink:1;min-width:0;overflow-x:auto;scrollbar-width:none}  /* the meters end the footer (issue 393), on a workspace page too (no spacer there) */
+/* bug-report (issue 777): the footer button (§10.11) and its popover (§10.13), on the usage popover's recipe */
+.bugb{display:inline-flex;align-items:center;justify-content:center;gap:var(--ds-space-4);min-width:24px;height:24px;padding:0 var(--ds-space-4);border:0;border-radius:var(--ds-radius-xs);background:none;color:var(--ds-fg-muted);font:var(--ds-type-caption);white-space:nowrap;cursor:default;flex-shrink:0}
+.bugb:hover,.bugb[aria-expanded="true"]{background:var(--ds-element-hover);color:var(--ds-fg-default)} .bugb:focus-visible{outline:2px solid var(--ds-accent-ring);outline-offset:-2px;box-shadow:none} @media (prefers-contrast: more){.bugb:focus-visible{outline-width:3px;outline-offset:-3px}}
+.bugb.new{color:var(--ds-fg-default)} .bugb.new .ic,#bugpop .s-crashed{color:var(--ds-status-crashed-fg)}
+.bugb .bs,.tight .bugb .bl,.tightest .bugb .bs{display:none} .tight:not(.tightest) .bugb .bs{display:inline}
+#bugpop{z-index:40} #bugpop h2,#bugpop p,#bugpop dl,#bugpop dd,#bugpop pre{margin:0}
+#bugpop .bugh{display:flex;flex-direction:column;gap:var(--ds-space-4)} #bugpop h2{display:flex;align-items:center;gap:var(--ds-space-8);font:var(--ds-type-strong)} #bugpop h2 .s-crashed{display:flex}
+#bugpop p{color:var(--ds-fg-muted);font:var(--ds-type-body-copy)}
+#bugpop dl{display:grid;grid-template-columns:56px minmax(0,1fr);gap:var(--ds-space-4) var(--ds-space-8);font:var(--ds-type-body)} #bugpop dt{color:var(--ds-fg-muted)} #bugpop dd{overflow-wrap:anywhere}
+#bugpop code{font:var(--ds-type-code)} #bugpop .bugtext{max-height:240px;overflow:auto;padding:var(--ds-space-12);border-radius:var(--ds-radius-sm);background:var(--ds-bg-sunken);font:var(--ds-type-code);white-space:pre-wrap;overflow-wrap:anywhere;user-select:text;-webkit-user-select:text} #bugpop .bugtext:focus-visible{outline:none;box-shadow:var(--ds-ring)}
+#bugpop .bugnever{display:flex;align-items:flex-start;gap:var(--ds-space-8);font:var(--ds-type-body)} #bugpop .bugnever input{accent-color:var(--ds-accent-solid);margin:1px 0 0;flex-shrink:0}
+#bugpop .bugacts{display:flex;justify-content:flex-end;gap:var(--ds-space-8)} #bugpop .bugacts .ubtn{height:28px;padding:0 var(--ds-space-12)} #bugpop a.ubtn{text-decoration:none}
+#bugpop .ubtn.quiet{align-self:flex-start;margin-left:calc(-1 * var(--ds-space-8));background:none;color:var(--ds-fg-muted)} #bugpop .ubtn.quiet:hover{background:var(--ds-element-hover);color:var(--ds-fg-default)}
+#bugpop .ubtn.pri:is(:not(:disabled),.busy){background:var(--ds-accent-solid);color:var(--ds-fg-on-solid)} #bugpop .ubtn.pri:hover:not(:disabled){background:var(--ds-accent-hover)}
+#bugpop .pri .spin{box-sizing:border-box;width:12px;height:12px;border-color:color-mix(in srgb,currentColor 35%,transparent);border-top-color:currentColor} @media (prefers-reduced-motion: no-preference){#bugpop .pri .spin{animation:spin .9s linear infinite,bugwait 1ms 200ms backwards}} @keyframes bugwait{from{opacity:0}}
 .live::before{content:"";display:inline-block;width:6px;height:6px;border-radius:var(--r-full);background:var(--accent);margin-right:6px;vertical-align:1px}
 .live.off::before{background:var(--gray)}
 .live.connecting::before{background:var(--blue)} .live.bad{color:var(--red-ink)} .live.bad::before{background:var(--red)}
@@ -3444,6 +3459,105 @@ UM.reset = req => post({cmd: "usageReset", ...req});
 UM.clear = () => {  // the meters end the footer (issue 393): while the orb shows, a popover keeps clear of its default spot and the dock gutter, the sum #fsbox uses (a dragged orb can still cover it; with orbs hidden it may overlay the dock until closed)
   const s = getComputedStyle(document.documentElement), orb = parseFloat(s.getPropertyValue("--orb-w")) || 0;
   return orb ? (parseFloat(s.getPropertyValue("--dock-w")) || 0) + orb + 8 : 0 };
+/* bug-report (issue 777): the footer's Report a bug. A crash the trail hasn't seen before turns it into Report a new error until it is
+   filed or skipped; the popover shows the whole report first. diag.py bug builds, checks and files it; Settings › General sets the mode. */
+const BUG = {st: null, at: 0, pop: null, r: null, res: null, busy: "", auto: false, never: false, open: false, tried: new Set(), seen: localGet("bugSeen")};
+const bugBtn = () => document.getElementById("bug-btn");
+const bugAsk = (op, r, more) => post({cmd: "bug", op, ...(r ? {id: r.id, upto: r.upto} : {}), ...more});
+function bugPoll(){ if (ui.snap && Date.now() - BUG.at >= 5 * 60e3) { BUG.at = Date.now(); bugAsk("status") } }
+function bugState(){  // plain · new: an error to file or skip · filed: one filed itself, until its popover was opened
+  if (BUG.st?.pending && !BUG.auto) return "new";
+  return (BUG.pop && BUG.res?.self) || (BUG.st?.auto && BUG.st.auto.url !== BUG.seen) ? "filed" : "plain";
+}
+const BUG_LOOK = {plain: ["alert", "Report a bug", "Bug"], new: ["crashed-fill", "Report a new error", "New error"], filed: ["done", "Error reported", "Error reported"]};
+function bugButton(){
+  const st = bugState(), [glyph, full, brief] = BUG_LOOK[st];
+  return h("button", {class: `bugb ${st}`, id: "bug-btn", title: full, "aria-label": full, "aria-haspopup": "dialog", "aria-expanded": st === "plain" && !BUG.pop ? null : String(!!BUG.pop), onclick: bugToggle},
+    icon(glyph, 12), h("span", {class: "bl"}, full), h("span", {class: "bs"}, brief));
+}
+function bugToggle(){
+  if (BUG.pop) return bugClose(true);
+  const st = bugState();
+  if (st === "plain") return bugAsk("report");
+  Object.assign(BUG, {r: st === "new" ? BUG.st.pending : null, res: st === "filed" ? {self: true, ...BUG.st.auto} : null, busy: "", never: false, open: false});
+  if (st === "filed") { BUG.seen = BUG.st.auto.url; localSet("bugSeen", BUG.seen) }
+  BUG.pop = h("div", {class: "umpop", id: "bugpop", role: "dialog", "aria-labelledby": "bug-h", tabindex: "-1"});
+  document.body.append(BUG.pop);
+  bugFill(); BUG.pop.focus({preventScroll: true});
+  OverlayStack.push({id: "bugpop", outside: true, restoreFocus: false, contains: t => !!t?.closest?.("#bugpop,#bug-btn"),
+    canEsc: () => { const ae = document.activeElement; return ae === document.body || ae === bugBtn() || !!BUG.pop?.contains(ae) },
+    close: why => bugClose(why === "escape")});
+  footer();
+}
+function bugClose(refocus){
+  if (!BUG.pop) return;
+  OverlayStack.remove("bugpop"); BUG.pop.remove(); BUG.pop = null;
+  footer();
+  if (refocus) bugBtn()?.focus({preventScroll: true});
+}
+function bugPlace(){
+  const r = BUG.pop && bugBtn()?.getBoundingClientRect();
+  if (!r) return;
+  const left = Math.max(8, Math.min(r.left, innerWidth - BUG.pop.offsetWidth - 8 - UM.clear()));
+  BUG.pop.style.left = left + "px"; BUG.pop.style.transformOrigin = `${Math.round(r.left + r.width / 2 - left)}px 100%`;
+  BUG.pop.style.bottom = Math.max(8, innerHeight - r.top + 8) + "px";
+}
+function bugSend(op){ BUG.busy = op; BUG.res = null; bugFill(); bugAsk(op, BUG.r, {never: op === "file" && BUG.never}) }  // skipping never turns automatic filing on
+function bugOutcome(x){  // [title, text, buttons, bad]
+  const go = (label, on, cls = "") => h("button", {class: `ubtn ${cls}`, onclick: on}, label);
+  const issue = safeHttpUrl(x.url) ? h("a", {class: "ubtn", href: x.url}, "Open issue", icon("external", 12)) : null;
+  const settings = go("Settings", () => { bugClose(); bugAsk("settings") });
+  const n = /\/(\d+)$/.exec(x.url || "")?.[1], no = n ? `#${n}` : "an issue";
+  if (x.self) return [`Filed a new error as ${no}`, `${x.name || "Greenlight"} hit an error Greenlight hadn't seen before. It was reported from your GitHub account.`, [settings, issue]];
+  const now = BUG.never ? "New errors now file themselves. You can change this in Settings." : "";
+  if (x.known) return ["Already reported", `This error is issue ${no}, and it's open. Nothing new was filed. ${now}`, [now ? settings : null, issue]];
+  if (x.filed) return [`Filed as ${no}`, now || "You won't be asked about this error again in this version.", [now ? settings : null, issue]];
+  if (safeHttpUrl(x.form)) return ["Finish on GitHub", `gh isn't installed or signed in on ${x.host || "Greenlight's host"}, so GitHub's form opens with the report filled in.${BUG.never ? " Automatic filing is still off. Turn it on in Settings once gh is set up." : ""}`,
+    [h("a", {class: "ubtn pri", href: x.form, onclick: () => { bugAsk("skip", BUG.r); BUG.st.pending = null; setTimeout(() => bugClose(), 0) }}, "Open the form", icon("external", 12))]];  // opened: it's yours now
+  if (x.blocked) return ["Not sent", "The privacy check didn't clear this report, so Greenlight sent nothing.",
+    [go(BUG.open ? "Hide details" : "Details", () => { BUG.open = !BUG.open; bugFill() }), go("Try filing again", () => bugSend("file"))], true];
+  return ["Couldn't file it", "Try again, or see the details.", [go(BUG.open ? "Hide details" : "Details", () => { BUG.open = !BUG.open; bugFill() }), go("Try again", () => bugSend("file"))], true];
+}
+function bugFill(){
+  const pop = BUG.pop, r = BUG.r;
+  if (!pop) return;
+  const had = pop.contains(document.activeElement);
+  const head = (title, text, bad) => h("div", {class: "bugh"}, h("h2", {id: "bug-h"}, bad ? h("span", {class: "s-crashed"}, icon("crashed-fill", 14)) : null, title), h("p", {}, text));
+  if (BUG.res) {
+    const [title, text, acts, bad] = bugOutcome(BUG.res);
+    pop.replaceChildren(...[head(title, text, bad), bad && BUG.open ? h("pre", {class: "bugtext"}, BUG.res.reason || "No answer.") : null, h("div", {class: "bugacts"}, acts)].filter(Boolean));
+  } else {
+    const wait = !!BUG.busy, when = fmtAgoMs(r.upto * 1000);
+    const row = (k, v) => [h("dt", {}, k), h("dd", {}, v)];
+    pop.replaceChildren(...[
+      head(`${r.name} hit a new error`, "A report opens a public issue on GitHub with only the error's type, its place in the code, and version numbers."),
+      h("dl", {}, row("Error", r.err), row("Where", h("code", {}, r.where)), row("Seen", r.count === 1 ? `Once, ${when}` : `${r.count} times, last ${when}`)),
+      h("button", {class: "ubtn quiet", "aria-expanded": String(BUG.open), onclick: () => { BUG.open = !BUG.open; bugFill(); pop.querySelector(".quiet").focus() }}, icon(BUG.open ? "chevron-down" : "chevron-right", 12), BUG.open ? "Hide the report" : "Show the whole report"),
+      BUG.open ? h("pre", {class: "bugtext", tabindex: "0", "aria-label": "The whole report"}, `${r.title}\n\n${r.body}`) : null,
+      BUG.st.mode === "auto" ? h("p", {}, r.waiting ? "This error was here before you turned on automatic filing, so it waits for you." : BUG.st.capped ? "Greenlight has filed its limit of new errors for today, so this one waits for you." : "Greenlight couldn't file this one by itself.")  // it's on: an empty box would say it's off
+        : h("label", {class: "bugnever"}, h("input", {type: "checkbox", checked: BUG.never, disabled: wait, onchange: e => { BUG.never = e.target.checked }}), "Don't ask me again. File new errors as public issues from my GitHub account."),
+      h("div", {class: "bugacts"}, h("button", {class: "ubtn", disabled: wait, onclick: () => bugSend("skip")}, "Skip this one"),
+        h("button", {class: `ubtn pri${BUG.busy === "file" ? " busy" : ""}`, disabled: wait, "aria-busy": String(BUG.busy === "file"), onclick: () => bugSend("file")}, BUG.busy === "file" ? h("span", {class: "spin"}) : icon("arrow-up", 12), "File on GitHub"))].filter(Boolean));
+  }
+  if (had && !pop.contains(document.activeElement)) pop.focus({preventScroll: true});
+  bugPlace();
+}
+function gotBug(x){  // the app's answer: {op, auto?, mode, host, …diag.py bug's result}
+  if (!x || typeof x !== "object") return;
+  if (x.op === "mode") { BUG.at = 0; return bugPoll() }  // the setting changed
+  if (x.op === "status") {
+    if (x.ok) BUG.st = x;
+    if (x.ok && x.mode === "auto" && x.pending && !x.pending.waiting && !x.capped && !BUG.auto && !BUG.pop && !BUG.tried.has(x.pending.id)) { BUG.auto = true; BUG.tried.add(x.pending.id); bugAsk("file", x.pending, {auto: true}) }  // the setting is the yes; past the day's cap, or when it can't file, it asks
+  } else if (x.auto) {
+    BUG.auto = false;
+    if (x.ok && (x.filed || x.known)) { BUG.st.pending = null; bugAsk("status") }
+  } else if (BUG.busy) {
+    const op = BUG.busy; BUG.busy = "";
+    if (x.ok && (op === "skip" || x.filed || x.known)) { BUG.st.pending = null; bugAsk("status") }  // the next one, if there is one
+    if (op === "skip" && x.ok) bugClose(true); else { BUG.res = x; BUG.open = false; bugFill() }
+  }
+  footer();
+}
 const FOOT_SHORT = {needs:"need you", raised:"your move", quiet:"waiting"};
 const halves = s => s.halves || [s];  // each host's own ts, scanned and scan_started (the app's merge of the server's and the Mac's); one host: the snapshot
 const oldest = (hs, k) => hs.reduce((a, x) => !a || (x[k] || 0) < (a[k] || 0) ? x : a, null);
@@ -3483,14 +3597,15 @@ function footer(){
     onclick: () => { ui.showParked = !ui.showParked; render() }}, `${ui.showParked ? "Hide" : "Show"} parked (${np})`));
   if (!ui.page) kids.push(h("button", {class: "rescan", id: "stats-btn", "aria-haspopup": "dialog", "aria-expanded": String(!!ui.stats),
     title: "Spend, the harness scorecard and where workspaces wait", onclick: () => statsOpen(!ui.stats)}, "Stats"));
+  bugPoll(); kids.push(bugButton());
   const fn = ui.snap && !shows("hex") ? counts() : null;
   if (!ui.page) kids.push(h("span", {style:"flex-grow:1"}), fn ? h("span", {class:"fscope", title:"These counts cover all workspaces"}, "All", h("span", {class:"w"}, " workspaces"), ":") : "", ...ORDER.filter(k => fn && fn[k]).map(k =>  // the map's header counts them; a detached window keeps them here
     h("span", {class:"fst" + (["needs", "raised", "crashed"].includes(k) ? " ask" : ""), title: STATE[k].label}, h("span", {style:`color:${c(STATE[k].color)};display:flex`}, icon("hex", 12)), `${fn[k]}`, h("span", {class:"lbl"}, " " + stateWord(k)), h("span", {class:"sh"}, " " + (FOOT_SHORT[k] || stateWord(k))))));
   if (um) kids.push(um);
   const fSig = kids.map(k => typeof k === "string" ? k : k.outerHTML).join("");
-  if (f._footSig !== fSig) { f._footSig = fSig; f.replaceChildren(...kids); if (um) umRestoreFocus(f, fid) }
+  if (f._footSig !== fSig) { const onBug = document.activeElement === bugBtn() && !!bugBtn(); f._footSig = fSig; f.replaceChildren(...kids); if (um) umRestoreFocus(f, fid); if (onBug) bugBtn().focus({preventScroll: true}) }
   footFit(f);  // past the width: short words, then only the counts that need you, then the scan age (shared with the Basement); only when the contents, width or font size changed
-  umPlace();
+  umPlace(); bugPlace();
 }
 function cellSig(p, R, who){
   const mr = p.mr;
@@ -8879,7 +8994,7 @@ function navMove(d){
   return true;
 }
 const isTyping = t => !!(t && t.closest && t.closest("input,textarea,select,[contenteditable]:not([contenteditable='false'])"));
-const inDialog = () => !!(ui.out || ui.answering || ui.stats || ui.dq.open || ui.fsConfPop || document.querySelector(".kdlg,.vzoom,#pp:not([hidden]),#hcard:focus-within"));
+const inDialog = () => !!(ui.out || ui.answering || ui.stats || ui.dq.open || ui.fsConfPop || document.querySelector(".kdlg,.vzoom,#pp:not([hidden]),#hcard:focus-within,#bugpop:focus-within"));
 function centerKeys(e){  // true: handled
   const k = e.key;
   if (e.metaKey || e.ctrlKey || e.altKey || e.isComposing || isTyping(e.target) || inDialog()) return false;
@@ -9049,6 +9164,7 @@ window.mc = {
     if (id === "focusSearch") { const q = document.getElementById("q"); if (q && !q.readOnly) { q.focus(); return true } return false }
     return false;
   },
+  bug(r){ gotBug(r) },  // diag.py bug, for the footer's Report a bug
   stats(r){ gotStats(r) },  // dash.py stats, for the Stats sheet
   focus: () => ({page: ui.page?.name || "", view: ui.view, paths: viewPaths(), repos: ui.paths && arr(ui.repos), path: pathOf(focusedWs()) || ""}),  // for Chief: what this window shows (paths: its projects' workspaces, repos: their repos, so a workspace made after this is in it too; null for all; path: the workspace the keys act on, its page or the ring, for a plain switch down)
   ringPath(path){  // up from the Basement: ring its tab's workspace, unless a page or a dialog is open (they stay as you left them)

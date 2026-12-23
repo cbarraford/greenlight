@@ -460,6 +460,11 @@ errors and its newest events. Every string is checked again against the secret a
 uses and your `leak.re`: an event that matches is left out, your own text must pass the same check, and if the check
 can't run, nothing is exported. `diag.py bundle` writes the same data to a file (mode 0600) for you to read or attach.
 
+The footer's **Report a bug** button becomes **Report a new error** when a Greenlight script crashes, or a page throws, in a way this
+install hasn't seen before, and stays so until you file or skip it. The report holds only versions, the error's type and its place in the
+code, and you can read all of it first. Settings › General chooses between never asking, asking (the default) and filing new errors by
+itself, at most three a day. Failures from the network, a sign-in or a timeout don't count. `scripts/error_reports.py` does the work.
+
 ## Layout
 
 | path | what |
@@ -487,6 +492,7 @@ can't run, nothing is exported. `diag.py bundle` writes the same data to a file 
 | `scripts/harness.py` | the agent CLIs |
 | `scripts/usage.py` | each agent's plan usage (Claude, Codex, pi through its Claude or ChatGPT sign-in, Antigravity and Gemini CLI through their Google sign-ins; OpenCode n/a) for the footer meters, read with the CLIs' own sign-ins and cached a minute |
 | `scripts/diag.py` | the diagnostic trail: structured, hashed events and the `summary`/`errors`/`tail`/`bench` queries (see `AGENTS.md`) |
+| `scripts/error_reports.py` | new crashes offered as public GitHub issues, behind `diag.py bug` and the footer's Report a new error |
 | `scripts/bench.py` | harness outcome scorecard, spend/token burn, step dwell, retry hotspots and +24 h decision outcome rates behind `diag.py bench` and the Center's Stats sheet |
 | `scripts/update.py` | versioned backend installs for over-the-air updates: `install`, a locked `swap` with a smoke test, `rollback`, `adopt` (see `docs/UPDATES.md`) |
 | `scripts/release.py` | builds and signs releases for the `stable` and `main` channels: version, backend tarball, notes, the signed feed (see `docs/RELEASING.md`) |
