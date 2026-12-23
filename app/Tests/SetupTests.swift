@@ -292,4 +292,29 @@ func checkSetup(check: (String, Bool) -> Void) {
     let deinitKilled = dex.proc?.isRunning == false && dex.proc?.terminationReason == .uncaughtSignal
     if let p = dex.proc, p.isRunning { p.terminate(); p.waitUntilExit() }
     check("setup: releasing SetupState mid-probe terminates its active child", weakState == nil && deinitKilled)
+
+    // Ubuntu 22.04 ships tmux 3.2a (no allow-passthrough): App.tmuxOpts must use -q so startup never aborts on older tmux
+    check("setup: App.tmuxOpts uses -q on allow-passthrough for tmux < 3.3 compatibility",
+          App.tmuxOpts.contains("set -gq allow-passthrough on"))
+    if let realTmux = LocalTmux.findBinary() {
+        let compatSock = "gl-setup-compat-\(getpid())", ctrlSock = "gl-setup-ctrl-\(getpid())"
+        defer {
+            _ = LocalTmux.runWithTimeout(exe: realTmux, args: ["-L", compatSock, "kill-server"], env: Pty.ptyEnv(), timeout: 3)
+            _ = LocalTmux.runWithTimeout(exe: realTmux, args: ["-L", ctrlSock, "kill-server"], env: Pty.ptyEnv(), timeout: 3)
+        }
+        let absentOpts = App.tmuxOpts.map { $0.replacingOccurrences(of: "allow-passthrough", with: "allow-passthrough-absent") }
+        let ctrlOpts = App.tmuxOpts.map { $0.replacingOccurrences(of: "set -gq allow-passthrough on", with: "set -g allow-passthrough-absent on") }
+        let okRes = LocalTmux.runWithTimeout(
+            exe: realTmux,
+            args: ["-L", compatSock, "-f", "/dev/null", "start-server"] + LocalTmux.splitTmuxCommands(absentOpts) + [";", "new-session", "-d", "-s", "mc-compat", "/bin/sh"],
+            env: Pty.ptyEnv(), timeout: 5)
+        let sessions = LocalTmux.runWithTimeout(exe: realTmux, args: ["-L", compatSock, "list-sessions", "-F", "#{session_name}"], env: Pty.ptyEnv(), timeout: 3)
+        let modeStyle = LocalTmux.runWithTimeout(exe: realTmux, args: ["-L", compatSock, "show-option", "-gv", "mode-style"], env: Pty.ptyEnv(), timeout: 3)
+        let ctrlRes = LocalTmux.runWithTimeout(
+            exe: realTmux,
+            args: ["-L", ctrlSock, "-f", "/dev/null", "start-server"] + LocalTmux.splitTmuxCommands(ctrlOpts) + [";", "new-session", "-d", "-s", "mc-ctrl", "/bin/sh"],
+            env: Pty.ptyEnv(), timeout: 5)
+        check("setup: App.tmuxOpts opens a session when allow-passthrough is absent (and fails without -q): okRc=\(okRes.rc) sessions=\(sessions.stdout) mode=\(modeStyle.stdout) ctrlRc=\(ctrlRes.rc)",
+              okRes.rc == 0 && sessions.stdout.contains("mc-compat") && modeStyle.stdout.contains("reverse") && ctrlRes.rc != 0)
+    }
 }

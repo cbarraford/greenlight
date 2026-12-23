@@ -4,7 +4,7 @@ name: clean-install
 # No secrets, publishes nothing. On PRs that touch setup, and weekly, since the installers it points at change without us.
 on:
   pull_request:
-    paths: [app/Sources/Setup.swift, scripts/update.py, scripts/release.py, app/release.sh, .github/workflows/clean-install.yml, .github/clean_install.sh, .github/clean_install_ui.swift]
+    paths: [app/Sources/Setup.swift, scripts/update.py, scripts/release.py, app/release.sh, .github/workflows/clean-install.yml, .github/clean_install.sh, app/Tools/clean_install_ui.swift]
   schedule:
     - cron: "15 8 * * 1"
   workflow_dispatch:
@@ -35,7 +35,7 @@ jobs:
           python3 scripts/release.py backend --version main-1-abcdef0 --out "$RUNNER_TEMP/out"
           app/release.sh main-1-abcdef0 0.0.0 1 "$RUNNER_TEMP/out/greenlight-backend-main-1-abcdef0.tar.gz" "$RUNNER_TEMP/out"
           cp .github/clean_install.sh "$RUNNER_TEMP/out/"
-          swiftc -target arm64-apple-macos15 -o "$RUNNER_TEMP/out/ui" .github/clean_install_ui.swift
+          swiftc -target arm64-apple-macos15 -o "$RUNNER_TEMP/out/ui" app/Tools/clean_install_ui.swift
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: app

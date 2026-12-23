@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The first install on a throwaway macOS runner (clean-install.yml). NEVER on a Mac you use: it moves Homebrew and Xcode away.
-#   clean_install.sh <app zip> <clean_install_ui.swift, built> <folder for screenshots and logs>
+#   clean_install.sh <app zip> <app/Tools/clean_install_ui.swift, built> <folder for screenshots and logs>
 set -euo pipefail
 [ "${GITHUB_ACTIONS:-}" = true ] && [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ] || { echo "only on a GitHub-hosted runner" >&2; exit 2; }
 zip=$1 tool=$2 shots=$3 token=$GH_TOKEN
