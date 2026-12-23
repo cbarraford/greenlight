@@ -140,6 +140,12 @@ python3 -m pytest -q tests/test_x.py 2>&1 | tail -4; git status --short; rm -rf 
     assert agent_hook.detect_home_delete(f'rm -rf "{srv_live}"', dotdot_env)
     assert agent_hook.detect_home_delete(f'rm -rf "{tmp_path / "live"}"', dotdot_env) is None
 
+    # Trailing /. and /.. in GREENLIGHT_HOME resolve to realpath without adding a bogus ancestor prefix
+    assert agent_hook.detect_home_delete(f'rm -rf "{srv_live}"', {"HOME": str(home), "GREENLIGHT_HOME": f"{srv_live}/."})
+    sub_dotdot_env = {"HOME": str(home), "GREENLIGHT_HOME": f"{srv_sub}/.."}
+    assert agent_hook.detect_home_delete(f'rm -rf "{srv_sub.parent}"', sub_dotdot_env)
+    assert agent_hook.detect_home_delete(f'rm -rf "{srv_sub}"', sub_dotdot_env) is None
+
     # ~username expansion still works when environ["HOME"] is set
     pw = pwd.getpwuid(os.getuid())
     user_env = {"HOME": pw.pw_dir, "GREENLIGHT_HOME": os.path.join(pw.pw_dir, ".greenlight")}
