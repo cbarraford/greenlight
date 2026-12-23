@@ -2,6 +2,17 @@
 
 Run `make perf` with Python, Git, Node, playwright-core and Chromium. The scorecard uses temporary data, local Git repositories and a mock app bridge. It needs no live checkouts or credentials. The [dashboard walkthrough](dashboard.md) describes what each refresh shares and where actions recheck live state.
 
+## Regression gate
+
+`make perf-gate` runs the backend benchmarks above and the browser memory check. It fails when one does more work than [`tests/perf_baseline.json`](../tests/perf_baseline.json) allows. CI runs it on every pull request that changes `scripts/`, the app's pages or the benchmarks.
+
+- **It compares counts and no timings.** A shared runner's load moves milliseconds. It doesn't move the number of Git commands, subprocesses, Full send file loads, lifecycle keys, stat calls or executed lines of `scripts/`.
+- **Limits.** Stat calls may grow by 15% and executed lines by 10%. The other counts may not grow at all.
+- **Python version.** Executed lines are compared only on the version that saved the baseline. In CI any other version fails until a new baseline is saved.
+- **Blind spots.** Time spent inside a single C call doesn't show: a slow regular expression, a sort, a search through a long list. The timings of `perf_journeys.cjs`, `perf_terminal.cjs` and `perf_pty.cjs` are reported by `make perf` and not gated.
+
+When a change needs the extra work, run `python3 scripts/perf_gate.py --update` with CI's Python version (3.12) and commit the file.
+
 ## Refresh and page requests
 
 The comparison starts at `8ddab9af`. Both checkouts ran the same benchmark code on a shared Linux host. Each cell gives **p50 / p95 in milliseconds** over 20 warm samples. The first sample runs separately. A final instrumented refresh counts Python calls to `os.stat`, `os.lstat` and `subprocess.run`. The counts exclude work inside Git and the OS. Small timing differences can be noise.

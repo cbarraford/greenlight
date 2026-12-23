@@ -5,10 +5,14 @@ Runs:
   - `--unittest` (deterministic offline Swift unit suite)
   - `--vimtest` (Vim engine unit suite)
   - `--attachtest` (isolated attachment suite with stubbed claude binary)
+  - `--sshtest` (the app's ssh against a throwaway sshd on 127.0.0.1, tests/ssh_loopback.py)
   - `--uitest` (optional, via `--include-ui`)
 
 Usage:
-    python3 scripts/swift_coverage.py [--include-ui] [--json out.json] [--lcov out.info] [--fail-under 80]
+    python3 scripts/swift_coverage.py [--include-ui] [--json out.json] [--lcov out.info] [--fail-under 80] [--fail-under-logic 80]
+
+PR CI (tests.yml's macos-swift) runs it without the UI suites and nightly with them, each with its own floors: raise a floor
+when the coverage it prints has stayed above it. In GitHub Actions the totals also go to the job's summary.
 """
 import argparse
 import json
@@ -172,6 +176,8 @@ def _build_runs(binary: Path, prof_dir: Path, stub_env: dict[str, str], skip_att
     ]
     if not skip_attach:
         runs.append(("Swift --attachtest", [str(binary), "--attachtest"], {**stub_env, "LLVM_PROFILE_FILE": str(prof_dir / "attach-%p.profraw")}))
+        runs.append(("Swift --sshtest", [sys.executable, str(ROOT / "tests" / "ssh_loopback.py"), "exec", str(binary), "--sshtest"],
+                     {**stub_env, "LLVM_PROFILE_FILE": str(prof_dir / "ssh-%p.profraw")}))
     if include_ui:
         runs.append((
             "Swift --uitest",
@@ -190,10 +196,19 @@ def _check_swift_thresholds(summary: dict[str, Any], fail_under: float | None, f
     return errs
 
 
+def _totals_table(summary: dict[str, Any], fail_under: float | None, fail_under_logic: float | None) -> str:
+    """The totals beside their floors, as Markdown for the job summary."""
+    out = ["| Swift coverage | Lines | Floor |", "| --- | ---: | ---: |"]
+    for label, pct, lines, floor in (("Core logic", "core_logic_pct", "core_logic", fail_under_logic), ("All Swift", "line_pct", "lines", fail_under)):
+        ratio = f"{summary[f'{lines}_covered']}/{summary[f'{lines}_valid']}"
+        out.append(f"| {label} | {summary[pct]:.2f}% ({ratio}) | {'none' if floor is None else f'{floor:g}%'} |")
+    return "\n".join(out) + "\n"
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Run instrumented Swift tests and report llvm-cov coverage.")
     ap.add_argument("--include-ui", action="store_true", help="Also run the tests/test_uitest*.py suites with coverage")
-    ap.add_argument("--skip-attach", action="store_true", help="Skip --attachtest (only run --unittest and --vimtest)")
+    ap.add_argument("--skip-attach", action="store_true", help="Skip --attachtest and --sshtest (only run --unittest and --vimtest)")
     ap.add_argument("--json", default=None, help="Write coverage summary JSON to this path")
     ap.add_argument("--lcov", default=None, help="Write LCOV report to this path")
     ap.add_argument("--fail-under", type=float, default=None, help="Fail if total Swift line coverage is below this %%")
@@ -217,6 +232,7 @@ def main(argv: list[str] | None = None) -> int:
         prof_dir.mkdir()
         compile_cmd = [
             *_arch_prefix(), *swiftc, f"-j{os.cpu_count() or 4}", "-Onone", "-DGREENLIGHT_TESTS",
+            "-warnings-as-errors", "-strict-concurrency=targeted",  # PR CI builds the tests only here
             "-profile-generate", "-profile-coverage-mapping", *srcs, "-o", str(binary),
         ]
         if not _run_step("swiftc (coverage-instrumented)", compile_cmd, dict(os.environ)):
@@ -251,6 +267,10 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.json:
         Path(args.json).write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+
+    if step_summary := os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(step_summary, "a", encoding="utf-8") as fh:
+            fh.write(_totals_table(summary, args.fail_under, args.fail_under_logic))
 
     errs = _check_swift_thresholds(summary, args.fail_under, args.fail_under_logic)
     for e in errs:

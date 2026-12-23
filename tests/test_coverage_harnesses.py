@@ -164,7 +164,10 @@ def test_swift_coverage_parser_stub_and_cli(tmp_path, monkeypatch):
     assert stub_env["GREENLIGHT_USAGE"] == "off"
     assert run_py_tests.is_ui_suite("test_uitest_relaunch.py")
     runs = swift_coverage._build_runs(tmp_path / "binary", tmp_path, stub_env, False, True)
-    assert len(runs) == 4
+    assert [label.split()[-1] for label, _, _ in runs] == ["--unittest", "--vimtest", "--attachtest", "--sshtest", "--uitest"]
+    _, ssh_cmd, env = runs[3]  # beside its loopback machine: alone the binary refuses to start
+    assert Path(ssh_cmd[1]).is_file() and ssh_cmd[1:] == [str(ROOT / "tests/ssh_loopback.py"), "exec", str(tmp_path / "binary"), "--sshtest"]
+    assert env["LLVM_PROFILE_FILE"] == str(tmp_path / "ssh-%p.profraw") and env["GREENLIGHT_HOME"] == str(tmp_path / "home")
     _, ui_cmd, env = runs[-1]
     assert Path(ui_cmd[-2]).name == "tryout.py" and ui_cmd[-1] == "_ci-ui"
     assert env["UITEST_BINARY"] == str(tmp_path / "binary")
@@ -201,6 +204,15 @@ def test_swift_coverage_parser_stub_and_cli(tmp_path, monkeypatch):
         assert any(c[:2] == ["tmux", "-L"] and c[-1] == "kill-server" for c in seen_cmds)
         assert json.loads(out_json.read_text())["core_logic_pct"] == 80.0
         assert out_lcov.is_file()
+        build = next(c for c in seen_cmds if "swiftc" in c)
+        assert {"-profile-coverage-mapping", "-warnings-as-errors", "-strict-concurrency=targeted"} <= set(build)
+
+        # The totals reach the job summary beside their floors, also when one is missed.
+        job = tmp_path / "summary.md"
+        monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(job))
+        assert swift_coverage.main(["--fail-under-logic", "80.5"]) == 1
+        assert "| Core logic | 80.00% (80/100) | 80.5% |\n| All Swift | 60.00% (120/200) | none |\n" in job.read_text()
+        monkeypatch.delenv("GITHUB_STEP_SUMMARY")
         assert swift_coverage.main(["--skip-attach", "--fail-under", "90", "--fail-under-logic", "90"]) == 1
 
 

@@ -286,3 +286,53 @@ def test_review_fixes_session_loops_and_toctou_confirmation(tmp_path: Path, monk
     assert confirmed_hits[0]["reproducible"] is True
     assert "2/2" in confirmed_hits[0]["details"]
 
+
+
+BREAK = {  # a lock that no longer locks -> what the fuzzer must blame
+    "import contextlib, ade_common; ade_common.locked = lambda f: contextlib.nullcontext()": "scripts/ade_common.py:set_goal",
+    "import contextlib, fullsend; fullsend._lock = contextlib.nullcontext": "scripts/fullsend.py:set_member",
+    "import contextlib, last_agent; last_agent._lock = contextlib.nullcontext": "scripts/last_agent.py:note",
+    "import contextlib, ws_state; ws_state.lock = contextlib.nullcontext": "scripts/ws_state.py:update",
+}
+
+
+@pytest.mark.parametrize("broken", BREAK)
+def test_state_locks_names_the_file_whose_lock_is_broken(broken: str, monkeypatch: pytest.MonkeyPatch):
+    assert fuzz_backend.fuzz_state_locks(seed=2) == []
+    monkeypatch.setattr(fuzz_backend, "STATE_WORKER", f"{broken}\n{fuzz_backend.STATE_WORKER}")
+    hits = fuzz_backend.fuzz_state_locks(seed=2)
+    assert [h["where"] for h in hits] == [BREAK[broken]], hits
+    _assert_valid_finding(hits[0])
+    assert "lost [" in hits[0]["summary"]
+
+
+def test_state_locks_reports_a_shared_slot_a_torn_file_and_a_stuck_writer(monkeypatch: pytest.MonkeyPatch):
+    worker = fuzz_backend.STATE_WORKER
+    # A slot lock that lets everyone in: a second holder finds the first one's marker.
+    monkeypatch.setattr(fuzz_backend, "STATE_WORKER", "import contextlib; from _gl import state_io\n"
+                        f"state_io.acquire_slot = lambda *a, **k: contextlib.nullcontext()\n{worker}")
+    slot = fuzz_backend.fuzz_state_locks(seed=1)
+    assert slot and all("slot-in-use" in h["summary"] for h in slot), slot
+
+    # A writer that skips the temp file: a reader catches the file half written.
+    monkeypatch.setattr(fuzz_backend, "STATE_WORKER", "import time, ade_common\n"
+                        "def in_place(path, goal):\n"
+                        "    with ade_common.locked(ade_common._goals()), open(ade_common._goals(), 'w') as fh:\n"
+                        "        fh.write('{{'); fh.flush(); time.sleep(0.05); fh.write('}}')\n"
+                        f"ade_common.set_goal = in_place\n{worker}")
+    assert "half-written" in fuzz_backend.fuzz_state_locks(seed=1)[0]["summary"]
+
+    # Writers that never finish are reported and killed, not waited for.
+    monkeypatch.setattr(fuzz_backend, "STATE_TIMEOUT", 0.2)
+    monkeypatch.setattr(fuzz_backend, "STATE_WORKER", "import time; print('ready', flush=True); time.sleep(60)")
+    stuck = fuzz_backend.fuzz_state_locks(seed=1)
+    assert len(stuck) == 1 and "still blocked" in stuck[0]["summary"], stuck
+
+
+def test_smoke_runs_the_fast_suites_on_each_seed(gl_home: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
+    _ = gl_home
+    ran: list[tuple[int, list[str] | None]] = []
+    monkeypatch.setattr(fuzz_backend, "run_all", lambda seed, suites: ran.append((seed, suites)) or [])
+    assert fuzz_backend.main(["--smoke", "--seed", "5"]) == 0
+    assert ran == [(s, ["state_locks", "parsers", "agent_state"]) for s in (5, 6, 7)]
+    assert "findings=0" in capsys.readouterr().out

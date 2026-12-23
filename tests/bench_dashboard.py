@@ -19,6 +19,7 @@ import os
 import statistics
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from unittest.mock import patch
@@ -65,6 +66,29 @@ def seed(dash, count, unresolved, *, populated=False, thumb_kib=0, native=False)
     return live
 
 
+def count_lines(run):
+    """Lines of scripts/ that run() executes: work done, whatever the host's load. Exact for one Python version."""
+    scripts, count = str(Path(__file__).resolve().parents[1] / "scripts") + os.sep, 0
+
+    def line(_frame, event, _arg):
+        nonlocal count
+        count += event == "line"
+        return line
+
+    def call(frame, _event, _arg):
+        return line if frame.f_code.co_filename.startswith(scripts) else None
+
+    before = sys.gettrace(), threading.gettrace()
+    threading.settrace(call)
+    sys.settrace(call)
+    try:
+        run()
+    finally:
+        sys.settrace(before[0])
+        threading.settrace(before[1])
+    return count
+
+
 def operation_counts(dash, refresh):
     """Instrument one extra warm iteration. Wrappers never affect latency samples."""
     counts = Counter(fullsend_load=0, lifecycle_keys=0, git=0, stat=0, lstat=0, subprocesses=0)
@@ -96,7 +120,7 @@ def _sample(dash, args, refresh):
         start = time.perf_counter()
         refresh()
         samples.append(round(1000 * (time.perf_counter() - start), 2))
-    counts = operation_counts(dash, refresh)
+    counts = operation_counts(dash, refresh) | {"lines": count_lines(refresh)}
     warm = sorted(samples[1:])
     return {**vars(args), "cold_ms": samples[0], "warm_ms": {"p50": statistics.median(warm), "max": max(warm),
             **{f"p{p}": warm[math.ceil(len(warm) * p / 100) - 1] for p in (95, 99)}},

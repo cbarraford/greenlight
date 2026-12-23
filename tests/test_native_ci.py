@@ -13,6 +13,8 @@ def test_native_ci(tmp_path):
     env = {"PATH": os.environ["PATH"], "HOME": str(tmp_path),
            "GITHUB_OUTPUT": str(tmp_path / "outputs"), "GITHUB_EVENT_NAME": "pull_request",
            "GITHUB_RUN_ATTEMPT": "1", "CHANGES": "success", "JS": "success", "PY": "success"}
+    perf = {"scripts/audit.py", "scripts/dash.py", "scripts/tryout.py", "scripts/run_py_tests.py", "app/dashboard.html",
+            "app/terminal.html", "tests/perf_baseline.json", "tests/bench_panes.py"}  # what runs the benchmark gate
 
     def git(*args):
         subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.org",
@@ -24,6 +26,7 @@ def test_native_ci(tmp_path):
     for name, app, native in [
         ("README.md", False, False), ("scripts/audit.py", True, False), ("app/Tests/Unit.swift", True, False),
         ("scripts/dash.py", True, True), ("app/Sources/App.swift", True, True), ("tests/test_uitest_l1.py", True, True),
+        ("tests/perf_baseline.json", False, False), ("tests/bench_panes.py", False, False),
         ("tests/answer_probe.js", True, True), ("tests/ssh_loopback.py", True, False), ("scripts/tryout.py", True, True), ("scripts/run_py_tests.py", True, True),
         ("app/dashboard.html", True, True), ("app/terminal.html", True, True), ("app/dashboard.html", True, True),
     ]:
@@ -38,8 +41,14 @@ def test_native_ci(tmp_path):
         out = Path(env["GITHUB_OUTPUT"])
         out.write_text("")
         subprocess.run(["bash", "-ec", FILTER], env=env, cwd=tmp_path, check=True)
-        assert out.read_text() == f"app={app}\nnative={native}\n".lower(), name
-        env.update(APP=str(app).lower(), NATIVE=str(native).lower(), SWIFT="success" if app else "skipped")
+        assert out.read_text() == f"app={app}\nnative={native}\nperf={name in perf}\n".lower(), name
+        env.update(APP=str(app).lower(), NATIVE=str(native).lower(), SWIFT="success" if app else "skipped",
+                   PERF=str(name in perf).lower(), NATIVE_UI="success" if native else "skipped")
+        for result in ("success", "failure", "cancelled", "skipped", ""):
+            env["PERF_GATE"] = result
+            passed = subprocess.run(["bash", "-ec", GATE], env=env, cwd=tmp_path).returncode == 0
+            assert passed == (result == ("success" if name in perf else "skipped")), (name, "perf-gate", result)
+        env["PERF_GATE"] = "success" if name in perf else "skipped"
         for result in ("success", "failure", "skipped", "cancelled"):
             env["NATIVE_UI"] = result
             passed = subprocess.run(["bash", "-ec", GATE], env=env, cwd=tmp_path).returncode == 0

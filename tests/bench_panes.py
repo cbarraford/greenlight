@@ -9,6 +9,8 @@ import sys
 import tempfile
 import time
 
+from bench_dashboard import count_lines
+
 
 def measure(count, runs):
     import ade_basement
@@ -35,7 +37,8 @@ def measure(count, runs):
         warm = sorted(samples[2:])
         yield {"rows": count, "runs": runs, "operation": operation.__name__,
                "warm_ms": {"p50": round(statistics.median(warm), 3),
-                           "p95": round(warm[math.ceil(runs * 0.95) - 1], 3)}}
+                           "p95": round(warm[math.ceil(runs * 0.95) - 1], 3)},
+               "warm_counts": {"lines": count_lines(operation)}}
 
 
 if __name__ == "__main__":

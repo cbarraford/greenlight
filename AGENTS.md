@@ -73,6 +73,8 @@ make test-js     # Playwright Chromium UI & security tests (add `make test-webki
 make typecheck   # mypy ratchet on all of scripts/ and app/kokoro.py (typecheck-py), then Swift typecheck with -warnings-as-errors -strict-concurrency=targeted (runs on tryout.host off a Mac)
 make check-diff  # diff-scoped quality ratchet (stricter ruff, mypy, function size, Swift evalJS)
 make coverage    # Python tests with combined coverage.xml (PR CI enforces >= 70% diff coverage)
+make perf-gate   # benchmarks' operation counts against tests/perf_baseline.json, when scripts/ or app/*.html changed (PR CI)
+make fuzz-smoke  # concurrent writers on the shared state files, and parser fuzz (PR CI)
 ```
 
 - **Enable local git hooks once per clone:** `make setup-hooks` (activates `.githooks/pre-commit` and `.githooks/pre-push`). Never pass `--no-verify` to bypass hooks.

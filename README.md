@@ -539,7 +539,7 @@ ssh <host> cat <repo>/scripts/dev.py | python3 - install <host> <repo>
 
 GitHub Actions runs hosted Swift checks for changes under `app/` or `scripts/`. The native Mac runs UI tests for app runtime files, app-facing scripts, the native suites and the test workflow. When adding a new script the app calls, include it in the [native path filter](.github/workflows/tests.yml). Nightly runs the full UI suite.
 
-Run `make perf` for synthetic timings, operation counts and memory checks. See the [performance scorecard](docs/performance.md) for fixtures, results and measurement limits.
+Run `make perf` for synthetic timings, operation counts and memory checks. See the [performance scorecard](docs/performance.md) for fixtures, results and measurement limits. `make perf-gate` fails when a change makes the key ones do more work, and `make fuzz-smoke` runs concurrent writers against the shared state files. CI runs both on pull requests and holds the Swift tests to a coverage floor (`make coverage-swift`).
 
 See [workspace parity checks](docs/HARNESS_PARITY.md) for the offline harness matrix and opt-in local, SSH and connector smoke tests.
 
