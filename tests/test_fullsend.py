@@ -6037,3 +6037,36 @@ def test_ping_records_asked_why_when_compose_returns_none(gl_home, tmp_path, mon
     with decisions.book() as book:
         rec = next(d for d in book if d.get("id") == res["asked"])
     assert rec.get("asked_why") == {"reason": "uncomposed", "bar": None, "tree": ""}
+
+
+def test_a_verdict_is_logged_on_every_workspace_of_its_mr(gl_home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The Full send timeline's tips read the verdict and score from the activity log: verify.json keeps only the latest (issue 767)."""
+    rows = [_row("/w/7"), _row("/w/7b", name="ws-7b"), {**_row("/w/8", name="ws-8"), "project": "octo/other"}]
+    monkeypatch.setattr(ws_state, "_scan_rows", lambda rows_=None: rows)
+
+    def log(name: str) -> list[dict[str, Any]]:
+        return [e for e in ws_state.activity_of(ws_state.load(name)) if e["kind"] == "verify"]
+
+    ws_state.record_verdict("octo/greenlight", 7, {"verdict": "fail", "sha": "abc1234567", "summary": "The drawer is empty", "grade": {"average": 3.4}})
+    for name in ("ws-7", "ws-7b"):
+        (e,) = log(name)
+        assert (e["summary"], e["detail"], e["verdict"], e["score"], e["ok"]) == ("Verify failed: 3.4 of 5", "The drawer is empty", "fail", 3.4, False)
+        assert (e["step"], e["sha"], e["target"]) == ("verified", "abc1234567", "main")
+    assert not log("ws-8")  # another project's #7
+    _uncertain()  # through the real recorder, with no grade
+    e = log("ws-7")[0]
+    assert (e["summary"], e["verdict"], e["ok"]) == ("Verify uncertain", "uncertain", True) and "score" not in e
+    greenlight.verify_record("octo/greenlight", 7, "pass", sha="abc1234567", summary="docs", evidence="e", provider="docs-fasttrack", trigger_microtick=False)
+    assert len(log("ws-7")) == 2  # the orchestrator logs a docs fast-track itself
+
+
+def test_a_verdict_stands_when_its_log_line_cannot_be_written(gl_home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def broken(*_a: Any) -> None:
+        raise OSError("disk full")
+    monkeypatch.setattr(ws_state, "record_verdict", broken)
+    seen: list[dict[str, Any]] = []
+    monkeypatch.setattr(greenlight.diag, "event", lambda kind, **kw: seen.append({"kind": kind, **kw}))
+    _uncertain()
+    v = greenlight.verify_status("octo/greenlight", 7, "abc1234567")
+    assert v is not None and v["verdict"] == "uncertain"
+    assert [(e["comp"], e["err"]) for e in seen if e["kind"] == "dash_error"] == [("verify", "OSError")]

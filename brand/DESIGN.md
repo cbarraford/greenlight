@@ -783,6 +783,10 @@ The board is Greenlight's signature view: one hex per workspace, sized by urgenc
   5. Stat tiles in a 4-up grid of `label` and value.
   6. Footer with quiet links.
 - **Sizing:** it never scrolls inside itself. If content overflows, drop the tiles first.
+- **Timeline tip** (Full send's swimlanes, `#fstip`): the popover recipe on every bar and mark, 320 wide, with no buttons in it.
+  - In order: what it is (`strong`) and how it ended (glyph and word); from, to and how long; why, in `body-copy`, at most 4 lines; `label` and value rows, empty ones left out; what happened inside it, at most 4 moves, failures first; anything off about it, on the needs tint. A pin on a bar opens the bar's tip.
+  - Beside the pointer and under its bar, over it when there's no room, never past the window's edge. A neighbour's opens at once within 300ms.
+  - On the keyboard a lane is one Tab stop: ←/→ along it, ↑/↓ to the next lane, and focus opens the tip.
 - **Inbox overlay:** a 400-wide column anchored top-right under the bar, `bg.raised`, elevation 2, radius `lg`, no scrim. Items are rows (§10.8) with the needs glyph, never cards; an open item's answers are secondary buttons (§10.2) one step up, on `element.hover`, since `bg.raised` is `element.rest` in dark. Empty state: "No questions waiting" (the bar may still count workspaces that need you). Escape or clicking outside closes it.
 - **Decision Queue** (⌘⇧U, the bar's bell): the palette recipe (§10.15, 640 wide, no scrim, no open animation) holding every gate that waits on you, in urgency groups (§10.8 section headers): questions and Chief approvals, waiting agents, Steward drift, merge or sign-off, then updates.
   - Rows are 32 tall and one line; only the selected row opens (on `element.hover`), showing its text, numbered secondary buttons (a kbd chip each) and a reply field. Glyphs take their status colour only on needs-you items; updates stay `fg.muted`.

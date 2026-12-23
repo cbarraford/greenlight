@@ -383,6 +383,7 @@ def test_verify_store_lifecycle_and_cli(tmp_path: Path, capsys: Any) -> None:
     mt_mod = SimpleNamespace(config=lambda: {"verify": True}, enqueue=lambda *a, **kw: {"ok": True}, orchestrator_busy=lambda: True)
     assert verify_store.trigger_verify_microtick("acme/app", 1, spawn=False, state=state, microtick_mod=mt_mod, diag_mod=diag_mod, microtick_script=tmp_path / "mt.py") is True
 
+    logged: list[Any] = []
     gl = SimpleNamespace(
         STATE=state,
         _ensure_state_dir=lambda: state.mkdir(parents=True, exist_ok=True),
@@ -391,6 +392,7 @@ def test_verify_store_lifecycle_and_cli(tmp_path: Path, capsys: Any) -> None:
         _build_verify_rec=lambda *a, **kw: verify_store.build_verify_rec(*a, config={}, verify_grade_mod=vg, waivable_fn=lambda _d, _u: [], **kw),
         verify_html=lambda p, iid, r: verify_store.verify_html(p, iid, r, state=state, verify_grade_mod=vg),
         _emit_verify_diag=lambda p, iid, r: verify_store.emit_verify_diag(p, iid, r, diag_mod=diag_mod),
+        _log_verdict=lambda *a: logged.append(a),
         _trigger_verify_microtick=lambda *a, **kw: True,
         _load_grade_files=lambda paths: verify_store.load_grade_files(paths, verify_grade_mod=vg),
         _verify_tier_and_gates=lambda a, gf: verify_store.verify_tier_and_gates(a, gf, diff_plan_fn=lambda *_a: {}, verify_grade_mod=vg),
@@ -400,6 +402,7 @@ def test_verify_store_lifecycle_and_cli(tmp_path: Path, capsys: Any) -> None:
     stored = verify_store.verify_record("acme/app", 1, "auto", gl=gl, sha="abcdef1", unproven=["no rig"])
     assert stored is not None and stored["verdict"] == "uncertain"
     assert verify_store.fs_acceptable(stored) is True
+    assert logged == [("acme/app", 1, stored)]
 
     triaged = verify_store.verify_triage("acme/app", 1, "abcdef1", [], rig_only=["no rig"], state=state, verifications_fn=load_vs)
     assert triaged is not None and triaged["verdict"] == "pass"

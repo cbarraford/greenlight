@@ -633,7 +633,8 @@ def merge(*lists):
 
 
 ACTIVITY_EXTRA = {"state": str, "secs": int, "agent": str, "model": str, "effort": str, "subscription": str, "prob": float,
-                  "role": str, "handoff_from": str, "routed": str}  # role: verify/push/build; handoff_from/routed: token handoff
+                  "role": str, "handoff_from": str, "routed": str,  # role: verify/push/build; handoff_from/routed: token handoff
+                  "verdict": str, "score": float}  # a verifier's pass/fail/uncertain and its grade's average, out of 5
 BUILD_KINDS = ("conflicts", "ci", "threads")  # the moves that change the MR's code (not verify, review, or the suggested next step):
 # orchestrate.FIX_KIND's values but "verify" (not imported here: orchestrate imports this module)
 
@@ -646,7 +647,8 @@ def started_line(kind, agent, source, subscription="default"):
 
 def append_activity(card, summary, *, kind="event", step="", sha="", target="", detail="", ok=True, **extra):
     """Prepend a structured per-MR activity entry to a card dict in place. extra: any of ACTIVITY_EXTRA (unset ones left out):
-    secs it took, the agent and model that did it, the effort, and prob (how sure Chief was of a call it made for you)."""
+    secs it took, the agent and model that did it, the effort, prob (how sure Chief was of a call it made for you), and a
+    verifier's verdict and score."""
     text = " ".join(str(summary or "").split())[:200]
     if not text:
         return card
@@ -672,6 +674,21 @@ def record_activity(name, summary, **kw):
         append_activity(c, summary, **kw)
         save(c)
         return c
+
+
+VERDICT_SAY = {"pass": "Verify passed", "fail": "Verify failed", "uncertain": "Verify uncertain"}
+
+
+def record_verdict(project, iid, rec):
+    """Log a verifier's verdict on every scanned workspace of `project`'s MR `iid`: verify.json keeps only the latest one."""
+    grade = rec.get("grade") or {}
+    score = grade.get("average")
+    summary = VERDICT_SAY[rec["verdict"]] + (f": {score:g} of 5" if isinstance(score, int | float) else "")
+    for forge in ("github", "gitlab"):
+        for key, row in cards_for_mr(forge, project, iid):
+            record_activity(key, summary, kind="verify", step="verified", sha=rec.get("sha"),
+                            target=(row.get("mr") or {}).get("target_branch") or "", detail=rec.get("summary"),
+                            ok=rec["verdict"] != "fail", verdict=rec["verdict"], score=score)
 
 
 def activity_of(card, limit=30):
