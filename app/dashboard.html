@@ -745,6 +745,7 @@ main.lftmode{background:var(--ds-bg-canvas)}
 .lfthead h1{font:var(--ds-type-title);letter-spacing:var(--ds-type-title-track);overflow-wrap:anywhere} .lfthead p{font:var(--ds-type-body);color:var(--ds-fg-muted)}
 .lftconf{display:flex;flex-direction:column;align-items:flex-end;gap:var(--ds-space-4);font:var(--ds-type-label);color:var(--ds-fg-muted)} .lftconf>div{display:flex;align-items:center;gap:var(--ds-space-8)} .lfthead .lftconf p{max-width:320px;font:var(--ds-type-caption);text-align:right}
 .lftacts{display:flex;flex-wrap:wrap;align-items:center;gap:var(--ds-space-8)}
+.lftcard .lftacts .btn{height:auto;min-height:24px;max-width:100%;padding-block:var(--ds-space-4);white-space:normal;overflow-wrap:anywhere;text-align:left}  /* an answer can be a sentence: it's read whole before it's picked */
 .lftcards{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,320px),1fr));gap:var(--ds-space-12);margin-top:var(--ds-space-24)}
 .lftcard{display:flex;flex-direction:column;gap:var(--ds-space-4);min-width:0;padding:var(--ds-space-16);border:1px solid var(--ds-border-subtle);border-radius:var(--ds-radius-md);background:var(--ds-bg-surface)}
 .lftcard h3{font:var(--ds-type-title-sm);overflow-wrap:anywhere} .lftcard p{font:var(--ds-type-body-copy);color:var(--ds-fg-muted);overflow-wrap:anywhere} .lftcard .lftdue{color:var(--ds-fg-default)} .lftcard .lftacts{margin-top:auto;padding-top:var(--ds-space-8)}
@@ -765,7 +766,7 @@ main.lftmode{background:var(--ds-bg-canvas)}
 .lftrest{display:flex;flex-wrap:wrap;align-items:center;gap:var(--ds-space-4);padding:var(--ds-space-8)!important;font:var(--ds-type-body);color:var(--ds-fg-muted)}
 .lftsec{margin-top:var(--ds-space-24)} .lftsec h2{display:flex;align-items:center;gap:var(--ds-space-8);font:var(--ds-type-label);color:var(--ds-fg-muted)}
 .lftship{display:flex;flex-wrap:wrap;gap:var(--ds-space-8) var(--ds-space-24);margin-top:var(--ds-space-8)!important} .lftship li{display:flex;align-items:center;gap:var(--ds-space-8);min-width:0;font:var(--ds-type-body)} .lftship .ic{flex-shrink:0;color:var(--ds-fg-muted)} .lftship li span:nth-of-type(1){overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.lftcalls li{display:flex;align-items:center;justify-content:space-between;gap:var(--ds-space-16);padding:var(--ds-space-8) 0;border-bottom:1px solid var(--ds-border-subtle)} .lftcalls li:last-child{border-bottom:0} .lftcalls div{min-width:0} .lftcalls b{display:block;font:var(--ds-type-body);overflow-wrap:anywhere} .lftcalls span{font:var(--ds-type-label)} .lftcalls .btn{flex-shrink:0}
+.lftcalls li{display:flex;align-items:center;justify-content:space-between;gap:var(--ds-space-16);padding:var(--ds-space-8) 0;border-bottom:1px solid var(--ds-border-subtle)} .lftcalls li:last-child{border-bottom:0} .lftcalls div{min-width:0} .lftcalls b{display:block;font:var(--ds-type-body);overflow-wrap:anywhere} .lftcalls span{font:var(--ds-type-label);overflow-wrap:anywhere} .lftcalls .btn{flex-shrink:0}
 .lftnone{display:flex;flex-direction:column;align-items:center;gap:var(--ds-space-8);padding:var(--ds-space-48) 0;text-align:center} .lftnone .ic{color:var(--ds-fg-faint)} .lftnone h2{font:var(--ds-type-title-sm)} .lftnone p{font:var(--ds-type-body-copy);color:var(--ds-fg-muted)}
 @container (max-width:860px){.lftt:not(.parts) .lftc-done{display:none}}
 @container (max-width:640px){.lftt .lftc-at{display:none} .lftconf{align-items:flex-start} .lfthead .lftconf p{text-align:left}}
@@ -1979,7 +1980,7 @@ function winKey(k){ return WIN_ID !== "main" && WIN_SCOPED_KEYS.has(k) ? `w:${WI
 const SEGS = ["overview", "list"], VIEWS = ["loft", "fullsend", ...SEGS];  // SEGS: the bar's segments. Full send has none: its box opens it, or a goal's Show in Center. Loft is the floor above, picked in the floor bar
 const ui = {view: VIEWS.includes(localGet("view")) ? localGet("view") : "overview",  // a view no longer offered (the old CI or tasks view) opens on Overview
   fsing: {}, fsTwinOf: {}, fsSel: null, fsFilter: "all", fsWin: null, fsCardWin: null, fsRanges: {}, fsDrag: null, fsLogOpen: localGet("fsLog") !== "0", fsPb: null, fsFleetTop: null, fsFold: fsFoldGet(), fsH: (n => Number.isFinite(n) && n > 0 ? n : 0)(Number(localGet("fsLogH"))), fsConfPending: null, fsConfSeq: 0, fsConfGen: 0, fsConfPop: false, fsConfDrag: null,  // full send: handed to Chief, not yet in a snapshot (as parking); the Full send view's selected row, log filter and confidence dial
-  goal: null, loftAll: false, seg: VIEWS.includes(localGet("seg")) ? localGet("seg") : "overview", floorSaid: null,  // Loft: the goal opened (a workspace of it), all of Chief's calls shown; the Center view to come back down to; the floor last told to the app
+  goal: null, goalAway: null, loftAll: false, seg: VIEWS.includes(localGet("seg")) ? localGet("seg") : "overview", floorSaid: null,  // Loft: the goal opened (a workspace of it), all of Chief's calls shown; the Center view to come back down to; the floor last told to the app
   goaling: null,  // a goal edit on its way (g)
   listBy: localGet("listBy") || "state", listOnly: null, paths: null, showDone: false, showParked: false, parking: {}, parkSet: {}, acting: {}, agentsFolded: localGet("agentsFolded") === "1", q: "", snap: null, page: null, at: 0, ask: {}, answering: null, fullAsk: {}, picked: new Set(), out: null, stage: null, copiedSid: null, copiedSidTimer: 0};
 const CONN = {tries: 0, last: 0, failed: false, t: 0};  // no snapshot yet: after 15s say so, and offer Retry
@@ -5501,11 +5502,19 @@ function loftCalls(goals){  // the choices Chief made without you in the last da
   const since = Date.now() / 1000 - 86400;
   return goals.flatMap(g => g.every.flatMap(p => arr(p.activity).filter(e => e?.kind === "decided" && e.ok !== false && num(e.ts) >= since && fsBy(e, p).startsWith("Chief")).map(e => ({g, p, e})))).sort((a, b) => num(b.e.ts) - num(a.e.ts));
 }
-function renderLoft(main){
+// The goal you had open isn't on the board: at a relaunch, or when a host drops out, a board can come without its live parts, and nothing
+// on it says they're still to come. The list stands in, and the goal opens again where you were once it's back, unless you've done something
+// since (or left for another view: renderMain).
+for (const type of ["pointerdown", "keydown", "wheel"]) window.addEventListener(type, e => {  // window: an overlay takes its Esc there (OverlayStack)
+  if (!ui.goalAway || ui.view !== "loft" || ui.page || ["Meta", "Control", "Alt", "Shift"].includes(e.key)) return;
+  ui.goal = ui.goalAway = null; scheduleDashSave();
+}, {capture: true, passive: true});
+function renderLoft(main, keep){  // returns where to leave the scroll
   const {all, goals, asks, more, reviews, ps} = loftGoals(), open = ui.goal && goals.find(g => g.every.some(p => fsTwin(p) === ui.goal));
   main.classList.add("lftmode");
-  if (open && !searching()) return renderGoal(main, open);  // a search looks through the goals: clearing it goes back to this one
-  if (!open) ui.goal = null;
+  const away = ui.goalAway;
+  ui.goalAway = !open && ui.goal ? away || {top: keep} : null;
+  if (open && !searching()) { renderGoal(main, open); return away ? away.top : keep }  // a search looks through the goals: clearing it goes back to this one
   const hit = g => g.title.toLowerCase().includes(ui.q.trim().toLowerCase()) || g.ps.some(matches), rows = searching() ? goals.filter(hit) : goals.filter(g => g.kind !== "quiet"), quiet = searching() ? 0 : goals.length - rows.length;
   if (searching()) SEARCH.top = rows[0]?.id || null;
   const n = asks.length, driven = goals.filter(g => g.chief.length).length, calls = loftCalls(all), shipped = loftShipped(ps), rest = [quiet && `${quiet} quiet goal${quiet > 1 ? "s" : ""} of yours`, reviews && !searching() && `${reviews} review${reviews > 1 ? "s" : ""}`].filter(Boolean);
@@ -5533,6 +5542,7 @@ function renderLoft(main){
         h("button", {type: "button", id: "lft-ch-" + i, class: "btn quiet sm", "aria-label": `Change… ${short(String(e.summary || ""), 80)}`, onclick: () => goalAsk(p, `Change this decision: ${e.summary}`,
           `I may want to change something you decided on your own for workspace ${p.name}. Tell me what the other choices were and what changing it would undo, then ask me which one I want. Don't change anything yet.`,
           `What you decided: "${e.summary}". ${e.detail || ""}`)}, "Change…"))))) : null));
+  return keep;
 }
 function renderGoal(main, g){
   const more = g.cur.unit === "parts" ? g.cur.of - g.ps.length : 0, asks = g.items, on = g.chief.length;
@@ -7464,6 +7474,8 @@ const ringNow = () => navName(document.activeElement) || (document.activeElement
 function renderMain(hasFullSend = fsPucks().length > 0){
   const main = document.getElementById("main");
   const keep = main.scrollTop, acardsEl = main.querySelector(".acards"), keepAgents = acardsEl ? acardsEl.scrollTop : 0, inner = [...main.querySelectorAll(".w-log")].map(e => e.scrollTop);  // a refresh rebuilds them at the top; keepAgents is the detached window's own scroll (the docked strip never scrolls)
+  let top = keep;
+  if (ui.view !== "loft" && ui.goalAway) ui.goal = ui.goalAway = null;
   const wasLoft = main.classList.contains("lftmode"), fe = document.activeElement, fid = document.hasFocus() && fe && main.contains(fe) && fe.id, fsel = fid && [fe.selectionStart, fe.selectionEnd];
   const fsName = fid && fe.closest(".fsrow")?.dataset.fs;  // a Full send row (or its button) whose group a refresh folds away: the keys go to that group's header
   const fname = !fid && fe && fe.matches && fe.matches(`#main :is(${NAV})`) && fe.dataset.name;  // j/k's ring: the same workspace after a refresh, focused or not (followUp rings it before Center is up)
@@ -7504,7 +7516,7 @@ function renderMain(hasFullSend = fsPucks().length > 0){
   if (ui.page) renderPage(main);
   else if (!shows("hex")) { if (shows("agents")) main.append(agentsStrip()) }  // a view's own window; the hive stays in the main one
   else if (ui.view === "fullsend") renderFullSend(main);  // its own empty state; never the list's narrow fallback
-  else if (ui.view === "loft") renderLoft(main);
+  else if (ui.view === "loft") top = renderLoft(main, keep);
   else if (!board.length) renderNone(main);  // one empty state for every view
   else if (liveList || ui.view === "list" || main.clientWidth < 560) renderList(main, liveList, board);
   else renderOverview(main, prevCells);
@@ -7513,7 +7525,7 @@ function renderMain(hasFullSend = fsPucks().length > 0){
   if (ui.fsConfPop && (ui.view !== "fullsend" || ui.page)) fsConfPopClose();
   fsTipSync();
   if (hasFullSend && !ui.page && shows("hex") && onBoard() && main.scrollHeight > main.clientHeight) main.append(h("div", {class: "fsgap", "aria-hidden": "true"}));  // scrolled to the end, nothing stays under the Full send box
-  main.scrollTop = keep;
+  main.scrollTop = top;
   hexAfter(main, was);
   const newAcards = main.querySelector(".acards");
   if (newAcards && keepAgents) newAcards.scrollTop = keepAgents;
@@ -7563,7 +7575,7 @@ function dashSnapState(){
   }
   const fspb = main?.querySelector(".fspb:not([hidden])");
   const scroll = {
-    main: main ? Math.round(main.scrollTop) : 0,
+    main: Math.round((ui.view === "loft" && !ui.page && ui.goalAway || {top: main?.scrollTop || 0}).top),  // a goal not back yet: where you were in it
     acards: Math.round(main?.querySelector(".acards")?.scrollTop || 0),
     fsTree: Math.round(main?.querySelector(".fstw")?.scrollTop || 0),
     fsPane: Math.round(fspb ? fspb.scrollTop : (ui.fsPb ? ui.fsPb[1] : 0) || 0),
@@ -7618,7 +7630,7 @@ function restoreDashState(st){
   ui.fsSel = typeof st.fsSel === "string" ? st.fsSel : null;
   ui.fsFilter = typeof st.fsFilter === "string" ? st.fsFilter : "all";
   ui.drill = typeof st.drill === "string" ? st.drill : null;
-  ui.goal = typeof st.goal === "string" ? st.goal : null;
+  ui.goal = typeof st.goal === "string" ? st.goal : null; ui.goalAway = null;
   if (st.reviews && typeof st.reviews === "object") {
     for (const [k, r] of Object.entries(st.reviews)) {
       if (!r || typeof r !== "object") continue;
@@ -7670,13 +7682,15 @@ function applyPendingRestore(){
   if (!ui.page) {
     const applyScrolls = () => {
       const main = document.getElementById("main");
-      if (main && sc.main > 0) main.scrollTop = sc.main;
+      if (ui.goalAway) ui.goalAway.top = num(sc.main);  // the goal's own, for when it's back; the list standing in stays at its top
+      else if (main && sc.main > 0) main.scrollTop = sc.main;
       const ac = main?.querySelector(".acards"); if (ac && sc.acards > 0) ac.scrollTop = sc.acards;
       const tw = main?.querySelector(".fstw"); if (tw && sc.fsTree > 0) tw.scrollTop = sc.fsTree;
       const pb = main?.querySelector(".fspb:not([hidden])"); if (pb && sc.fsPane > 0) pb.scrollTop = sc.fsPane;
     };
     applyScrolls();
-    requestAnimationFrame(applyScrolls);
+    const {view, goal} = ui;
+    requestAnimationFrame(() => { if (ui.view === view && ui.goal === goal && !ui.page) applyScrolls() });  // not onto what you've moved to since
     if (pr.sel && navEl(pr.sel)) { lastRinged = pr.sel; ringBack(pr.sel, false) }
   }
   if (pr.dq?.open && dqItems().length > 0) {
@@ -7828,7 +7842,7 @@ function requestPage(fresh, quick = !fresh){  // quick: the facts without waitin
   post({cmd: "page", name: ui.page.name, fresh, quick, req, ...(host && {host})});
   render();
 }
-function closePage(){ const back = ui.page && ui.page.back, name = ui.page?.name; ui.page = null; render(); if (ui.view === "loft") (document.getElementById("tp-" + cssId(name || "")) || loftKeys(""))?.focus({preventScroll: true}); else ringBack(back) }  // Esc from a page opened off the ring: the ring comes back
+function closePage(){ const back = ui.page && ui.page.back, name = ui.page?.name; ui.page = null; render(); if (ui.goalAway) ui.goal = ui.goalAway = null; if (ui.view === "loft") (document.getElementById("tp-" + cssId(name || "")) || loftKeys(""))?.focus({preventScroll: true}); else ringBack(back) }  // Esc from a page opened off the ring: the ring comes back
 function drill(name){ ui.drill = name; ui.openStack = null; render() }
 
 /* ---------- hover card ---------- */

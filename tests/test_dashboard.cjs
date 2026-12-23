@@ -1716,6 +1716,142 @@ test("Loft: a direct answer goes through the queue, once; a workspace's text is 
     assert.deepEqual(p._errs, []);
   } finally { await p.close() }
 });
+test("Loft: at 480px a long answer, title or name wraps inside its card and row, light and dark", async page => {
+  const p = await boot(page.context().browser(), {view: "loft"});
+  try {
+    const long = "Keep the old store running beside the new one until every reader has moved, then delete it for good now", solid = "LongGoal".repeat(28);
+    const s = loftSnap(), base = s.pucks.find(x => x.name === "base");
+    base.mr.title = solid; base.activity[0].summary = "Chief " + solid;
+    await p.evaluate(([s, options]) => { mc.update(s); mc.decisions({pings: [{id: "q1", text: "Which store?", options, ws: ["base"], ts: 1}]}) }, [s, [long, solid]]);
+    const over = () => p.evaluate(() => {  // what a reader can't see: text or a button past its card, its row or the window, or cut inside its own button
+      const out = [];
+      for (const box of document.querySelectorAll(".lftcard, .lftcalls li, .lfthead")) {
+        const b = box.getBoundingClientRect(), right = Math.min(b.right, innerWidth) + .5;
+        for (const e of box.querySelectorAll("button, h1, h3, p, b, .muted")) {
+          const r = document.createRange(); r.selectNodeContents(e);
+          const own = e.getBoundingClientRect(), t = r.getBoundingClientRect();
+          if (own.right > right || t.right > right || e.matches("button") && (t.right > own.right + .5 || t.bottom > own.bottom + .5 || t.top < own.top - .5)) out.push(`${box.className || box.tagName} ${e.tagName} ${e.textContent.slice(0, 20)}`);
+        }
+      }
+      for (const li of document.querySelectorAll(".lftcalls li")) {  // the text stops before Change…
+        const r = document.createRange(); r.selectNodeContents(li.querySelector("div"));
+        if (r.getBoundingClientRect().right > li.querySelector("button").getBoundingClientRect().left) out.push("runs through Change…");
+      }
+      return out;
+    });
+    await resizeTo(p, 480, 760);
+    for (const colorScheme of ["light", "dark"]) {
+      await p.emulateMedia({colorScheme});
+      assert.equal(await p.locator(".lftcard button").filter({hasText: long}).count(), 1, "the whole answer is on it");
+      assert.deepEqual(await over(), [], `the list, ${colorScheme}`);
+      await p.click(".lftt .lftname:has-text('LongGoal')");
+      assert.equal(await p.locator(".lftt.parts").count(), 1);
+      assert.deepEqual(await over(), [], `a goal, ${colorScheme}`);
+      await p.click("#lft-back");
+    }
+    await p.click(`.lftcard button:has-text('${long.slice(0, 30)}')`);
+    assert.deepEqual((await posts(p, "answerPing")).map(m => m.text), [long]);
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("Loft: a relaunch opens the goal you had open, whichever host's board comes first; what you do meanwhile wins", async page => {
+  const browser = page.context().browser(), full = loftSnap(), part = {...loftSnap(), scanned: 2, pucks: full.pucks.filter(x => !["base", "top"].includes(x.name))};
+  full.pucks.push(...Array.from({length: 30}, (_, i) => ({...puck("s" + i, "Stacked " + i, "idle"), mr: {iid: 20 + i, state: "opened", title: "Piece " + i, source_branch: "s-" + i, target_branch: "b-one", role: "author"}})));  // a goal page long enough to scroll
+  const p = await boot(browser, {view: "loft"}), h1 = w => w.textContent(".lfthead h1"), open = w => w.locator("#lft-back").count();
+  let st;
+  try {
+    await p.evaluate(s => mc.update(s), full);
+    await p.click(".lftt .lftname:has-text('Part 1')");
+    await p.evaluate(() => { document.getElementById("main").scrollTop = 300 });
+    await p.waitForFunction(() => __posts.some(m => m.cmd === "saveState" && m.state.goal && m.state.scroll.main === 300));
+    st = (await posts(p, "saveState")).at(-1).state;
+    await p.evaluate(s => mc.update(s), part);  // its host drops out and comes back while you read it
+    assert.equal(await open(p), 0);
+    await p.evaluate(s => mc.update(s), {...full, scanned: 3});
+    assert.equal(await h1(p), "Part 1");
+    assert.equal(await p.evaluate(() => document.getElementById("main").scrollTop), 300);
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+  const relaunch = async (...boards) => {
+    const w = await browser.newPage({viewport: {width: 1300, height: 900}});
+    w._errs = []; w.on("pageerror", e => w._errs.push(e.message));
+    await w.addInitScript(() => { window.__posts = []; window.webkit = {messageHandlers: {mc: {postMessage: m => window.__posts.push(JSON.parse(JSON.stringify(m)))}}} });
+    await w.goto(PAGE);
+    await w.evaluate(st => mc.restoreState(st), st);
+    for (const b of boards) { await w.evaluate(s => mc.update(s), b); await w.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))) }
+    return w;
+  };
+  for (const boards of [[full], [part, full], [part, {...part, scanned: 3}, {...part, scanned: 4, pucks: []}, {...part, scanned: 5}, {...part, scanned: 6}, {...part, scanned: 7}, full]]) {
+    const w = await relaunch(...boards);
+    try {
+      assert.equal(await h1(w), "Part 1", `after ${boards.length} boards`);
+      assert.equal(await w.evaluate(() => document.getElementById("main").scrollTop), 300, "where you were in it");
+      assert.equal(await w.evaluate(() => dashSnapState().goal), st.goal);
+      assert.deepEqual(w._errs, []);
+    } finally { await w.close() }
+  }
+  for (const act of [w => w.click(".lfthead h1"), w => w.keyboard.press("Escape"), w => w.click(".lftt .lftname:has-text('Pick a store')")]) {
+    const w = await relaunch(part);
+    try {
+      assert.equal(await open(w), 0, "the list stands in for it");
+      assert.deepEqual(await w.evaluate(() => [dashSnapState().goal, dashSnapState().scroll.main, document.getElementById("main").scrollTop]), [st.goal, 300, 0], "quitting now still keeps it and where you were in it");
+      await act(w);
+      const was = await h1(w);
+      await w.evaluate(s => mc.update(s), full);
+      assert.equal(await h1(w), was, "you've moved on: nothing opens under you");
+      assert.notEqual(await w.evaluate(() => dashSnapState().goal), st.goal);
+      assert.deepEqual(w._errs, []);
+    } finally { await w.close() }
+  }
+  const merged = {...full.pucks.find(x => x.name === "base"), state: "done"}; merged.mr = {...merged.mr, state: "merged"};
+  const w = await relaunch({...part, pucks: [...part.pucks, merged]}, {...full, pucks: full.pucks.map(x => x.name === "base" ? merged : x)});
+  try {
+    assert.equal(await h1(w), "Part 1", "a merged part came first, its live ones after: the goal wasn't over");
+  } finally { await w.close() }
+  for (const [back, during, goal] of [["Escape", part, null], ["click", part, null], ["Escape", full, st.goal]]) {  // the app opened a page over the list (a banner): going back is something you did
+    const b = await relaunch(part);
+    try {
+      await b.evaluate(s => { mc.openPage("ask"); mc.update(s) }, {...during, scanned: 8});
+      back === "click" ? await b.click("#bar .btn.back") : await b.keyboard.press("Escape");
+      assert.equal(await b.evaluate(() => ui.page), null);
+      assert.equal(await open(b), goal ? 1 : 0, "a goal back while the page was up is there");
+      await b.evaluate(s => mc.update(s), {...full, scanned: 9});
+      assert.equal(await open(b), goal ? 1 : 0, "else nothing opens under you");
+      assert.equal(await b.evaluate(() => dashSnapState().goal), goal);
+      assert.deepEqual(b._errs, []);
+    } finally { await b.close() }
+  }
+  const o = await relaunch(part);
+  try {
+    await o.evaluate(() => mc.pickProjects());  // the app's menu: the pop-up takes its own Esc, and that's still something you did
+    await o.waitForSelector("#pp:not([hidden])");
+    await o.keyboard.press("Escape");
+    await o.waitForSelector("#pp", {state: "hidden"});
+    await o.evaluate(s => mc.update(s), full);
+    assert.equal(await open(o), 0, "nothing opens under you after a pop-up's Esc");
+    assert.deepEqual(o._errs, []);
+  } finally { await o.close() }
+  const q = await relaunch();
+  try {
+    await q.setViewportSize({width: 1300, height: 300});
+    const many = {...full, pucks: full.pucks.map(x => ({...x, mr: null}))};
+    await q.evaluate(([a, b]) => { mc.update(a); mc.floor("greenlight"); mc.paletteAction("view", "list"); mc.update(b) }, [part, many]);  // before the frame that puts the scroll back
+    await q.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+    assert.deepEqual(await q.evaluate(() => { const m = document.getElementById("main"); return [m.scrollTop, m.scrollHeight > m.clientHeight + 300] }), [0, true], "the goal's scroll isn't put on Center");
+  } finally { await q.close() }
+  const f = await relaunch(part);
+  try {
+    await f.setViewportSize({width: 1300, height: 300});
+    await f.evaluate(() => { mc.floor("greenlight"); mc.paletteAction("view", "list") });  // the native floor bar: no click in the page
+    await f.evaluate(s => mc.update(s), {...full, pucks: full.pucks.map(x => ({...x, mr: null}))});
+    const top = await f.evaluate(() => { const m = document.getElementById("main"); m.scrollTop = 120; return m.scrollTop });
+    assert.equal(top, 120);
+    assert.deepEqual(await f.evaluate(() => [dashSnapState().goal, dashSnapState().scroll.main]), [null, 120], "Center saves its own scroll");
+    await f.evaluate(() => mc.floor("loft"));
+    assert.equal(await open(f), 0, "you left it: the list");
+    assert.deepEqual(f._errs, []);
+  } finally { await f.close() }
+});
 /* ---------- Full send ---------- */
 const fsSnap = (over = {}) => {  // plan-a needs you, plan-b works, plan-c is Chief's
   const s = JSON.parse(JSON.stringify(SNAP));
