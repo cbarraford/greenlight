@@ -1032,8 +1032,9 @@ const fx = (() => {
     raf = 0;
     if (mode !== "off" && !onFast()) return stop();
     if (isPaused()) { last = 0; return; }
-    if (mode === "ambient" && last && now - last < 38) { raf = requestAnimationFrame(frame); return; }
-    const dt = Math.min(40, now - (last || now)), e = now - t0; last = now;
+    const minInterval = mode === "ambient" ? 38 : 32;  // cap active fx at ~30fps (~26fps ambient)
+    if (last && now - last < minInterval) { raf = requestAnimationFrame(frame); return; }
+    const dt = Math.min(50, now - (last || now)), e = now - t0; last = now;
     if (!ink) readInk();
     sEnergy += (vEnergy - sEnergy) * Math.min(1, dt / 110);
     if (mode === "scatter" && e >= SCATTER) { mode = "think"; aimAt = null; document.body.dataset.fx = "think"; }
@@ -1158,8 +1159,8 @@ const fx = (() => {
     else if (mode === "scatter") { mode = "think"; aimAt = null; document.body.dataset.fx = "think"; syncZone(cur); }
   });
   addEventListener("scroll", () => {
-    if ((mode === "ambient" || mode === "frontier") && !scrollRaf) {
-      scrollRaf = requestAnimationFrame(() => { scrollRaf = 0; if (mode === "ambient" || mode === "frontier") reclear(); });
+    if (!isPaused() && (mode === "ambient" || mode === "frontier") && !scrollRaf) {
+      scrollRaf = requestAnimationFrame(() => { scrollRaf = 0; if (!isPaused() && (mode === "ambient" || mode === "frontier")) reclear(); });
     }
   }, { passive: true });
   const syncPause = () => {
@@ -1171,7 +1172,7 @@ const fx = (() => {
     syncPause();
   });
   new MutationObserver(syncPause).observe(document.body, {attributes: true, attributeFilter: ["class"]});
-  return {enabled: on, thinking, visible: () => vis >= .08, scatter, think, reveal, frontier, settle, voice, ambient, pulse, reclear, stop};
+  return {enabled: on, thinking, visible: () => vis >= .08, scatter, think, reveal, frontier, settle, voice, ambient, pulse, reclear, stop, syncPause};
 })();
 // The snapshot's MR chips by ref ({"!12": {tone, label}}), and where a ref sits in text: not inside a word, a path or code.
 let REFS = {};
@@ -1435,11 +1436,18 @@ window.stage = {
 document.querySelector("#hist [data-go=back]").append(dsIcon("chevron-left", 16));
 document.querySelector("#hist [data-go=forward]").append(dsIcon("chevron-right", 16));
 document.querySelectorAll("#hist button").forEach(b => b.addEventListener("click", () => b.dataset.go === "back" ? stage.back() : stage.forward()));
+let previewSync = null;
+window.glSetPaused = paused => {
+  document.body.classList.toggle("paused", !!paused);
+  fx.syncPause();
+  previewSync?.();
+};
 // Settings ▸ Thinking visual's tiles: one visual alone on the canvas, looping (a still frame under reduced motion or &still=1).
 function preview(id){
   const cv = document.getElementById("fx"), g = cv.getContext("2d");
   const rm = matchMedia("(prefers-reduced-motion: reduce)"), cs = matchMedia("(prefers-color-scheme: dark)");
   const still = () => /^#preview=\w+&still=1$/.test(location.hash) || rm.matches || document.documentElement.dataset.motion === "off";
+  const isPaused = () => document.hidden || document.body.classList.contains("paused");
   let draw, w = 0, h = 0, t = 0, last = 0, raf = 0, ink = "";
   const readInk = () => { ink = getComputedStyle(document.body).color; };
   readInk();
@@ -1458,13 +1466,14 @@ function preview(id){
   };
   const tick = now => {
     raf = 0;
-    if (document.hidden || still()) { last = 0; return; }
+    if (isPaused() || still()) { last = 0; return; }
+    if (last && now - last < 32) { raf = requestAnimationFrame(tick); return; }
     paint(Math.min(.05, (now - (last || now)) / 1000)); last = now;
     raf = requestAnimationFrame(tick);
   };
   const sync = () => {
     stopRaf();
-    if (document.hidden || !draw || w <= 0 || h <= 0) return;
+    if (isPaused() || !draw || w <= 0 || h <= 0) return;
     if (still()) {
       if (t === 0) {
         if (id === "murmuration" || id === "flow") { for (let i = 0; i < 150; i++) paint(1 / 30); }
@@ -1473,13 +1482,15 @@ function preview(id){
     }  // a still frame 5 s in
     else raf = requestAnimationFrame(tick);
   };
+  previewSync = sync;
   const start = () => { t = 0; fit(); sync(); };
   document.body.dataset.preview = id; start();
   addEventListener("resize", start);
   addEventListener("hashchange", sync);
   document.addEventListener("visibilitychange", sync);
+  new MutationObserver(sync).observe(document.body, {attributes: true, attributeFilter: ["class"]});
   rm.addEventListener("change", sync);
-  cs.addEventListener("change", () => { readInk(); if (!document.hidden && draw && w > 0 && h > 0) paint(0); });
+  cs.addEventListener("change", () => { readInk(); if (!isPaused() && draw && w > 0 && h > 0) paint(0); });
 }
 const previewId = /^#preview=(\w+)(?:&still=1)?$/.exec(location.hash)?.[1];
 if (previewId) preview(previewId); else stage.wait("Listening", "Say something, or “goodbye” to stop.");

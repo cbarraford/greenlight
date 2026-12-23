@@ -414,7 +414,7 @@ test("a terminal out of sight stops drawing; clicked back, its first frame draws
   page = await boot(page.context().browser());
   await page.click("#tree .ws:has-text('sidebar')"); await page.keyboard.press("Meta+d"); await page.waitForTimeout(150);  // a split tab
   await page.keyboard.press("Meta+t"); await page.waitForTimeout(300);  // ⌘T: a new tab; the split one goes out of sight
-  const loops = () => page.evaluate(() => [...panes.values()].map(p => ({id: p.id, hidden: p.tab.r.hidden, loop: !!p.t.animationFrameId})));
+  const loops = () => page.evaluate(() => [...panes.values()].map(p => ({id: p.id, hidden: p.tab.r.hidden, loop: !!p.t.renderLoopActive})));
   const inSightOnly = s => s.every(p => p.loop === !p.hidden);
   let s = await loops(); const split = await page.evaluate(() => paneOf(tabs.find(x => paneOf(x).length === 2)).map(p => p.id));
   assert.equal(s.filter(p => p.hidden && split.includes(p.id)).length, 2, "both split panes are out of sight: " + JSON.stringify(s));
@@ -427,7 +427,7 @@ test("a terminal out of sight stops drawing; clicked back, its first frame draws
       const ps = (ids || paneOf(cur).filter(p => p !== cur.focus).map(p => p.id)).map(id => panes.get(id)), before = ps.map(cv);
       ps.forEach(p => term.feed(p.id, btoa(("meanwhile " + Math.random() + "\r\n").repeat(3))));
       window.__first = null; window.__same = () => ps.every((p, i) => cv(p) === before[i]);
-      window.__snap = () => requestAnimationFrame(() => { window.__first = ps.map((p, i) => ({loop: !!p.t.animationFrameId, drawn: cv(p) !== before[i]})) });
+      window.__snap = () => requestAnimationFrame(() => { window.__first = ps.map((p, i) => ({loop: !!p.t.renderLoopActive, drawn: cv(p) !== before[i]})) });
       const on = e => { if (mods.includes(e.key)) return; removeEventListener(ev, on, true); __snap() };
       if (ev) addEventListener(ev, on, true);
     };
@@ -462,7 +462,7 @@ test("a terminal out of sight stops drawing; clicked back, its first frame draws
   await page.dblclick("#tabs .tab:has-text('2 panes')"); await page.waitForTimeout(100);
   assert.ok(await page.evaluate(() => Boolean(editing) && document.activeElement?.tagName === "INPUT"), "the tab's rename is open");
   const other = await page.evaluate(() => paneOf(cur).find(p => p !== cur.focus).id);
-  const sight = () => page.evaluate(() => paneOf(cur).map(p => ({id: p.id, seen: p.box.getClientRects().length > 0, loop: !!p.t.animationFrameId})));
+  const sight = () => page.evaluate(() => paneOf(cur).map(p => ({id: p.id, seen: p.box.getClientRects().length > 0, loop: !!p.t.renderLoopActive})));
   await page.evaluate(id => term.showPane(id), other);
   s = await sight(); assert.ok(s.every(p => p.loop === p.seen) && s.find(p => p.id === other).seen, "a banner mid-rename: the pane it shows is in sight and draws: " + JSON.stringify(s));
   await page.waitForTimeout(150);
@@ -2705,66 +2705,90 @@ test("block elements are drawn to the cell, not by the font: ░▒▓ a seamles
   assert.ok(n(7) > 0 && n(7) < W * H / 2, "other text is still the font's");
 });
 
-test("a tab not on screen doesn't draw: its rAF loop stops; shown again, it draws what was written while hidden, on one loop (an app's split into it too)", async page => {
+test("a tab not on screen doesn't draw: its loop stops and releases its canvas; shown again, it restores and draws on demand (an app's split into it too)", async page => {
   const first = (await posts(page, "open"))[0];
   await page.evaluate(() => newTab()); await page.waitForTimeout(100);
-  // each pane's ghostty-web render() calls, and the page's frames, over ms
-  const renders = ms => page.evaluate(ms => new Promise(ok => { const n = {}, undo = []; let frames = 0, done = false;
+  // each pane's ghostty-web render() calls, and the page's frames, over ms (optionally writing each frame to active panes)
+  const renders = (ms, writeSessions = []) => page.evaluate(([ms, writeSessions]) => new Promise(ok => { const n = {}, undo = []; let frames = 0, done = false;
     for (const p of panes.values()) { const r = p.t.renderer, f = r.render; n[p.session] = 0; r.render = function(...a){ n[p.session]++; return f.apply(this, a) }; undo.push(() => r.render = f) }
-    const tick = () => { frames++; if (!done) requestAnimationFrame(tick) }; requestAnimationFrame(tick);
-    setTimeout(() => { done = true; undo.forEach(u => u()); ok({frames, n}) }, ms) }), ms);
+    const tick = () => {
+      frames++;
+      for (const s of writeSessions) { const p = [...panes.values()].find(x => x.session === s); if (p) term.feed(p.id, btoa(".")) }
+      if (!done) requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
+    setTimeout(() => { done = true; undo.forEach(u => u()); ok({frames, n}) }, ms) }), [ms, writeSessions]);
+  const paneState = s => page.evaluate(s => { const p = [...panes.values()].find(x => x.session === s), c = p.t.renderer.canvas;
+    return {active: !!p.t.renderLoopActive, w: c.width, h: c.height} }, s);
   const second = await page.evaluate(() => cur.focus.session);
   let r = await renders(300);
   assert.ok(r.frames > 5, "frames ran");
   assert.equal(r.n[first.session], 0, "the hidden tab's terminal draws nothing");
-  assert.ok(r.n[second] >= r.frames * 0.8, "the shown one draws every frame");
-  // yellow █ written to the hidden pane: in its buffer, not on its canvas till it's shown
+  assert.ok(r.n[second] <= 2, `idle visible pane is demand-driven, not 60fps spinning (${r.n[second]} in ${r.frames} frames)`);
+  assert.deepEqual(await paneState(first.session), {active: false, w: 0, h: 0}, "hidden tab releases canvas backing store");
+  assert.equal((await paneState(second)).active, true, "shown tab render loop is active");
+  r = await renders(220, [second, first.session]);
+  assert.equal(r.n[first.session], 0, "written while hidden: still draws nothing");
+  assert.ok(r.n[second] >= Math.max(2, Math.floor(r.frames * 0.4)) && r.n[second] <= r.frames + 2, `active writes draw on demand (${r.n[second]} in ${r.frames})`);
+  // yellow █ written to the hidden pane: in its buffer, canvas stays 0x0 till it's shown
   const lit = () => page.evaluate(s => { const t = [...panes.values()].find(p => p.session === s).t, r = t.renderer, d = r.devicePixelRatio;
+    if (!r.canvas.width || !r.canvas.height) return 0;
     const px = r.ctx.getImageData(0, 0, Math.round(r.metrics.width * d), Math.round(r.metrics.height * d)).data; let on = 0;
     for (let k = 0; k < px.length; k += 4) if (px[k] === 255 && px[k + 1] === 200 && px[k + 2] === 0) on++;
     return on }, first.session);
   await page.evaluate(([id, s]) => term.feed(id, btoa(String.fromCharCode(...new TextEncoder().encode(s)))), [first.id, "\x1b[H\x1b[38;2;255;200;0m\u2588\x1b[0m"]);
   await page.waitForTimeout(100);
   assert.equal(await lit(), 0, "written while hidden: not drawn yet");
-  // a stale canvas (as one hidden through a resize or a re-theme): no row is dirty for it, so only a full redraw on show repaints it
-  const bg = () => page.evaluate(s => { const r = [...panes.values()].find(p => p.session === s).t.renderer, d = r.devicePixelRatio;
-    const px = r.ctx.getImageData(Math.round(r.metrics.width * d * 10.5), Math.round(r.metrics.height * d * 4.5), 1, 1).data; return [px[0], px[1], px[2]].join() }, first.session);
-  const blank = await bg();
-  await page.evaluate(s => { const c = [...panes.values()].find(p => p.session === s).t.renderer.ctx; c.save(); c.setTransform(1, 0, 0, 1, 0, 0); c.fillStyle = "#ff00ff"; c.fillRect(0, 0, c.canvas.width, c.canvas.height); c.restore() }, first.session);
-  assert.equal(await bg(), "255,0,255");
   await page.evaluate(() => show(tabs[0]));
   await page.evaluate(() => new Promise(ok => requestAnimationFrame(() => requestAnimationFrame(ok))));
-  assert.ok(await lit() > 0, "shown: what was written while hidden is drawn");
-  assert.equal(await bg(), blank, "shown: every row is drawn again, not only the dirty ones");
-  // back and forth: the shown terminal runs one loop (not one per show), the hidden one none
+  assert.ok(await lit() > 0, "shown: canvas restored and what was written while hidden is drawn");
+  const firstShown = await paneState(first.session);
+  assert.ok(firstShown.active && firstShown.w > 0 && firstShown.h > 0, "shown tab restored full canvas dimensions");
+  // back and forth: the shown terminal runs one demand-driven loop (not one per show), the hidden one none
   await page.evaluate(() => { show(tabs[1]); show(tabs[0]); show(tabs[1]); show(tabs[0]) });
-  r = await renders(300);
+  r = await renders(250, [first.session]);
   assert.equal(r.n[second], 0, "hidden again: stopped");
-  assert.ok(r.n[first.session] >= r.frames * 0.8 && r.n[first.session] <= r.frames * 1.2 + 2, `one render a frame, not one per show (${r.n[first.session]} in ${r.frames} frames)`);
+  assert.deepEqual(await paneState(second), {active: false, w: 0, h: 0}, "hidden again: canvas released");
+  assert.ok(r.n[first.session] >= Math.max(2, Math.floor(r.frames * 0.4)) && r.n[first.session] <= r.frames + 2, `at most one render a frame on writes, not one per show (${r.n[first.session]} in ${r.frames} frames)`);
   // the app splits a pane into the tab not on screen: it doesn't draw either, till its tab is shown
   await page.evaluate(([t, target]) => term.workspaces({...t, pane_events: [{op: "split", target, session: "mc-hidsplit", direction: "right", ts: Date.now()}]}), [TREES, second]);
-  r = await renders(300);
+  r = await renders(250, ["mc-hidsplit"]);
   assert.equal(r.n["mc-hidsplit"], 0, "a split into a hidden tab: no loop");
+  assert.deepEqual(await paneState("mc-hidsplit"), {active: false, w: 0, h: 0}, "a split into a hidden tab: canvas released");
   await page.evaluate(() => show(tabs[1]));
-  r = await renders(300);
-  assert.ok(r.n["mc-hidsplit"] >= r.frames * 0.8 && r.n[second] >= r.frames * 0.8, "shown: both of its panes draw");
+  r = await renders(250, ["mc-hidsplit", second]);
+  assert.ok(r.n["mc-hidsplit"] >= Math.max(2, Math.floor(r.frames * 0.4)) && r.n[second] >= Math.max(2, Math.floor(r.frames * 0.4)), "shown: both of its panes draw on demand");
   assert.equal(r.n[first.session], 0);
 });
 
-test("a restored layout: only the shown tab's terminals draw, its split's both; the rest stop as each is restored", async page => {
+test("a restored layout: only the shown tab's terminals stay active, its split's both; the rest stop and release canvases as each is restored", async page => {
   const fresh = await boot(page.context().browser(), {cur: 1, tabs: [
     {ws: "/w/fix-login", tree: {s: "mc-r0"}},
     {ws: "/w/fix-login", tree: {col: false, kids: [{s: "mc-r1a"}, {s: "mc-r1b"}]}},
     {ws: "/w/sidebar", tree: {s: "mc-r2"}}]});
   try {
     await fresh.waitForTimeout(150);
-    const r = await fresh.evaluate(() => new Promise(ok => { const n = {}, undo = []; let frames = 0, done = false;
+    const states = await fresh.evaluate(() => Object.fromEntries([...panes.values()].map(p => [p.session, {active: !!p.t.renderLoopActive, w: p.t.renderer.canvas.width, h: p.t.renderer.canvas.height}])));
+    for (const s of ["mc-r1a", "mc-r1b"]) assert.ok(states[s].active && states[s].w > 0 && states[s].h > 0, `${s}, shown: active with allocated canvas`);
+    for (const s of ["mc-r0", "mc-r2"]) assert.deepEqual(states[s], {active: false, w: 0, h: 0}, `${s}, hidden: stopped and canvas released`);
+    const idle = await fresh.evaluate(() => new Promise(ok => { const n = {}, undo = []; let frames = 0, done = false;
       for (const p of panes.values()) { const r = p.t.renderer, f = r.render; n[p.session] = 0; r.render = function(...a){ n[p.session]++; return f.apply(this, a) }; undo.push(() => r.render = f) }
       const tick = () => { frames++; if (!done) requestAnimationFrame(tick) }; requestAnimationFrame(tick);
       setTimeout(() => { done = true; undo.forEach(u => u()); ok({frames, n}) }, 300) }));
-    assert.ok(r.frames > 5, "frames ran");
-    for (const s of ["mc-r1a", "mc-r1b"]) assert.ok(r.n[s] >= r.frames * 0.8 && r.n[s] <= r.frames * 1.2 + 2, `${s}, shown: one render a frame (${r.n[s]} in ${r.frames})`);
-    for (const s of ["mc-r0", "mc-r2"]) assert.equal(r.n[s], 0, `${s}, hidden: none`);
+    assert.ok(idle.frames > 5, "frames ran");
+    for (const s of ["mc-r1a", "mc-r1b"]) assert.ok(idle.n[s] <= 2, `${s}, shown idle: demand-driven, not 60fps (${idle.n[s]} in ${idle.frames})`);
+    for (const s of ["mc-r0", "mc-r2"]) assert.equal(idle.n[s], 0, `${s}, hidden: none`);
+    const active = await fresh.evaluate(() => new Promise(ok => { const n = {}, undo = []; let frames = 0, done = false;
+      for (const p of panes.values()) { const r = p.t.renderer, f = r.render; n[p.session] = 0; r.render = function(...a){ n[p.session]++; return f.apply(this, a) }; undo.push(() => r.render = f) }
+      const tick = () => {
+        frames++;
+        for (const p of panes.values()) term.feed(p.id, btoa("."));
+        if (!done) requestAnimationFrame(tick);
+      };
+      requestAnimationFrame(tick);
+      setTimeout(() => { done = true; undo.forEach(u => u()); ok({frames, n}) }, 220) }));
+    for (const s of ["mc-r1a", "mc-r1b"]) assert.ok(active.n[s] >= Math.max(2, Math.floor(active.frames * 0.4)) && active.n[s] <= active.frames + 2, `${s}, shown writes: at most one render a frame (${active.n[s]} in ${active.frames})`);
+    for (const s of ["mc-r0", "mc-r2"]) assert.equal(active.n[s], 0, `${s}, hidden writes: none`);
     assert.deepEqual(fresh._errs, []);
   } finally { await fresh.close() }
 });
@@ -5835,7 +5859,7 @@ test("terminal review: OSC 52 spans reads without keeping unsolicited payloads o
   assert.deepEqual((await posts(page, "copy")).map(m => m.text.length), [98304, 1]);
 });
 
-test("terminal review: history keeps 10k rows, anchors the reader and rebases metadata on eviction", async page => {
+test("terminal review: history keeps bounded 1 MiB scrollback, anchors the reader and rebases metadata on eviction", async page => {
   const result = await page.evaluate(() => {
     const p = cur.focus, t = p.t, feed = s => term.feed(p.id, btoa(s));
     let n = 0;
@@ -5864,7 +5888,7 @@ test("terminal review: history keeps 10k rows, anchors the reader and rebases me
     }
     throw new Error("history never evicted a page");
   });
-  assert.ok(result.length >= 10000 && result.lost > 0);
+  assert.ok(result.length >= 250 && result.length <= 2000 && result.lost > 0);
   assert.equal(result.first, result.next);
   assert.ok(result.anchored);
   assert.equal(result.selected, "line");
