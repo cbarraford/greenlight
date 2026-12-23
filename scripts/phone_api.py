@@ -155,6 +155,8 @@ class Server(http.server.ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
+    request_queue_size = 64  # the default of 5 has macOS reset the connections past it when a phone reconnects with several at once
+
     def __init__(self, port: int) -> None:
         self.tries = LoginRateLimiter()
         self.pair_lock = threading.Lock()
