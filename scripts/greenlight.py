@@ -616,7 +616,12 @@ def repo_prompt(project, kind):
 
 
 def warn_untrusted():
+    """After a scan: ping about each repo whose playbook waits for approval, or has a file that can't load."""
     _lifecycle.warn_untrusted(gl=_SELF)
+    trust_mod = _mod("trust")
+    for main in sorted({m for _, m in list(REPO_MAIN.values()) if m}):
+        if (snap := trust_mod.snapshot(main))["rejected"]:
+            trust_mod.warn_rejected(snap)
 
 
 BUILTIN = _lifecycle.BUILTIN

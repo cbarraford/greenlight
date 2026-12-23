@@ -594,6 +594,22 @@ def _doctor_ade(add):
         pass  # standalone diagnostics in an incomplete install
 
 
+def _doctor_playbooks(add):
+    """Committed playbook files that can't load (too big, a symlink out, ...): that repo runs a saved copy or the default."""
+    try:
+        import trust
+        rows: list[Any] = []
+        with contextlib.suppress(OSError, ValueError, AttributeError):
+            rows = json.loads((home() / "last.json").read_text()).get("rows") or []
+        ids = {str(r.get("repo_id") or "") for r in rows if isinstance(r, dict)}
+        mains = set(trust.load()) | {trust.main_of(i) for i in ids if i.startswith("/")}
+        n = sum(len(trust.snapshot(m)["rejected"]) for m in mains if m)
+    except Exception as e:  # noqa: BLE001 - one unreadable repo never stops the other checks
+        add("playbook_files", None, err=type(e).__name__)
+        return
+    add("playbook_files", n == 0, state="rejected" if n else "ok", n=n)
+
+
 def _doctor_config_schema(add, cfg_raw):
     """Warn on unknown or mistyped top-level config.json keys without breaking standalone diag.py."""
     try:
@@ -685,6 +701,7 @@ def doctor(quick=False):
     add("stale_pids", dead == 0, n=dead)
     _doctor_driver(add, autos, quick=quick)
     _doctor_ade(add)
+    _doctor_playbooks(add)
     _doctor_ios(add, quick=quick)
     return {"ok": all(c.get("ok") is not False for c in out), "checks": out}
 

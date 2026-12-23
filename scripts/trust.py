@@ -288,6 +288,24 @@ def _timeout_label(timeout):
     return f"{timeout // 60} minute{'s' * (timeout != 60)}" if timeout >= 60 and timeout % 60 == 0 else f"{timeout}s"
 
 
+def warn_rejected(snap):
+    """Tell the user which committed playbook files can't load (too big, a symlink out, ...): one ping per set of reasons."""
+    bad = snap["rejected"]
+    diag.event("trust", op="rejected", n=len(bad), repo_h=diag.h(snap["repo"]))
+    why = "; ".join(f"{rel}: {reason}" for rel, reason in sorted(bad.items())[:5])
+    text = (f"{Path(snap['repo']).name}'s committed Greenlight playbook has {len(bad)} file{'s' * (len(bad) != 1)} that can't load ({why}). "
+            f"This host uses your saved copy or the default instead, so changes to it have no effect. "
+            f"A playbook file may be up to {FILE_CAP // 1024} KB (a config file {CFG_CAP // 1024} KB) and must be a regular file in the checkout.")
+    with contextlib.suppress(Exception), contextlib.redirect_stdout(sys.stderr):  # as warn
+        import greenlight
+        greenlight.ping(
+            text,
+            key=f"@rejected-playbook:{diag.h(snap['repo'])}:{hashlib.sha256(why.encode()).hexdigest()[:12]}",
+            kind="trust",
+            meta={"valid_while": {"playbook_repo": snap["repo"], "playbook_rejected": sorted(bad)}},
+        )
+
+
 def run_hook(cmd, cwd, timeout=None):
     """One setup or teardown shell command, run in cwd, its whole process group killed past timeout.
     None when it passed, else why not (its exit code and the last of its output)."""

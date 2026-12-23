@@ -144,6 +144,16 @@ def _playbook_resolved(repo: str, sha: str) -> str:
     return ""
 
 
+def _playbook_loads(repo: str, rejected: Collection[str]) -> str:
+    try:
+        import trust  # noqa: PLC0415
+        if os.path.isdir(repo) and not set(trust.snapshot(repo)["rejected"]) & set(rejected):
+            return "playbook files load"
+    except Exception as e:  # noqa: BLE001 - fail open, as _playbook_resolved
+        diag.event("ping_validity", op="playbook", err=type(e).__name__)
+    return ""
+
+
 def _evaluate_row_predicate(pred: dict[str, Any], row: dict[str, Any] | None, *, remote: bool) -> tuple[str, str]:
     if row is None:
         wid = str(pred.get("ws_id") or "")
@@ -205,7 +215,8 @@ def evaluate(
             return f"automation {pred['automation']} succeeded", "auto_ok"
         return "", ""
     if pred.get("playbook_repo"):
-        why = _playbook_resolved(str(pred["playbook_repo"]), str(pred.get("playbook_sha") or ""))
+        repo, bad = str(pred["playbook_repo"]), pred.get("playbook_rejected")
+        why = _playbook_loads(repo, bad) if bad else _playbook_resolved(repo, str(pred.get("playbook_sha") or ""))
         if why:
             return why, "trust_gone"
         return "", ""

@@ -875,6 +875,7 @@ mv = dash.moves(r)
 assert [m["kind"] for m in mv] == ["review"] and mv[0]["repo"] == "greenlight" and not mv[0]["own"], mv
 assert "abc123" in mv[0]["prompt"] and "none" in mv[0]["prompt"] and "{" not in mv[0]["prompt"].replace("{sha} in a title", "")
 assert "stdlib-only Python" in mv[0]["prompt"] and "`app/dashboard.html`" in mv[0]["prompt"]  # the bundled lifecycle's rules and checklist, filled in
+assert "scripts/checklist.py" in mv[0]["prompt"] and len(mv[0]["prompt"]) < 30_000  # the checklist is a pointer, not 90 KB of items
 gv = dash.settings("prompt-get", "greenlight/verify", "")
 assert not gv["own"] and "Drive (at the real user surface)" in gv["default"] and {"rules", "checklist", "goal", "project", "iid"} <= set(gv["vars"]), gv
 rv = dash.moves({**r, "mr": {**r["mr"], "reviewed_sha": "def456", "reviewed_base": "0ba5e"}})[0]["prompt"]  # a re-review: the base guards the narrow diff
