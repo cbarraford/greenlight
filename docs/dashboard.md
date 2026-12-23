@@ -38,8 +38,9 @@ them: not Center, the sidebar, the scan, dispatch or cleanup.
 
 - Claude Code: `<repo>/.claude/worktrees/`
 - Antigravity (`agy`), for `/swarm` workers and subagents:
-  `~/.gemini/antigravity-cli/worktrees/<conversation id>/`, and
-  `.system_generated/worktrees/` in older versions
+  `worktrees/<conversation id>/` in its data folder (`AGY_HOME`, by default
+  `~/.gemini/antigravity-cli`), and in older versions
+  `brain/<conversation id>/.system_generated/worktrees/`
 
 A folder or branch name alone never hides a checkout. The workspace that
 started the swarm stays listed, and its agent's state covers the workers.

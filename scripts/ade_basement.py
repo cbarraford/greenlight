@@ -755,18 +755,23 @@ def unregister(ref, forge_path=None):
     return repo
 
 
-_AGENT_WORKTREE_RE = re.compile(
-    r"/\.claude/worktrees/"  # Claude Code: <repo>/.claude/worktrees/agent-<hex>
-    # agy's /swarm and subagents: ~/.gemini/antigravity-cli/worktrees/<conversation uuid>/swarm-<name>-<hex>. The uuid
-    # must be there: a checkout you made under another name there is yours
-    r"|/\.gemini/antigravity[^/]*/worktrees/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/"
-    r"|/\.system_generated/worktrees/")  # agy before it moved them to the folder above
+_CONVERSATION = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
+# agy's /swarm workers and subagents, under its data folder: worktrees/<conversation>/swarm-<name>-<hex>, and where older
+# versions put them. The conversation id must be there: a checkout you made in that folder under another name is yours
+_AGY_WORKER_RE = re.compile(rf"/(?:worktrees/{_CONVERSATION}|brain/{_CONVERSATION}/\.system_generated/worktrees)/")
 
 
 def agent_worktree(path):
-    """A checkout a harness made for one of its own subagents or swarm workers: not a workspace, so no listing has it
-    (board, sidebar, scan, dispatch, cleanup). Removing it is the harness's job; the swarm's own workspace stays listed."""
-    return bool(_AGENT_WORKTREE_RE.search(path + "/"))
+    """A checkout a harness made for one of its own subagents or swarm workers (Claude Code's
+    `<repo>/.claude/worktrees/agent-…`, agy's): not a workspace, so no listing has it (board, sidebar, scan, dispatch,
+    cleanup). Removing it is the harness's job; the swarm's own workspace stays listed."""
+    if "/.claude/worktrees/" in path + "/":
+        return True
+    if not (m := _AGY_WORKER_RE.search(path + "/")):
+        return False
+    data = path[:m.start()]
+    return data.endswith(("/.gemini/antigravity-cli", "/.gemini/antigravity")) \
+        or os.path.realpath(data) == os.path.realpath(harness.agy_home())
 
 
 class _WorktreePaths:

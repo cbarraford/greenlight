@@ -652,12 +652,28 @@ AGY_CONVERSATION = "fc0c5a24-8263-4d90-be9b-937c0dbadf4f"
     (f"/h/.gemini/antigravity-cli/brain/{AGY_CONVERSATION}/.system_generated/worktrees/fixer", True),
     ("/h/.gemini/antigravity-cli/worktrees/my-feature", False),  # no conversation id: a checkout you made there
     (f"/h/worktrees/{AGY_CONVERSATION}/swarm-fixer-bf1c1c27", False),  # not agy's folder
+    (f"/h/.gemini/antigravity-backup/worktrees/{AGY_CONVERSATION}/feature", False),
+    ("/projects/.system_generated/worktrees/release", False),
+    (f"/projects/brain/{AGY_CONVERSATION}/.system_generated/worktrees/release", False),
     ("/h/.worktrees/widgets/swarm-fixer-bf1c1c27", False),  # a name alone never hides a workspace
     ("/h/.worktrees/widgets/hide-swarm-workspaces", False),
     ("/h/.codex/worktrees/a1b2/widgets", False),  # `codex --worktree`: a session you started
 ])
 def test_agent_worktree_knows_each_harness_folder(path, hidden):
     assert ade_basement.agent_worktree(path) is hidden
+
+
+def test_agent_worktree_follows_agy_home(tmp_path, monkeypatch):
+    home, link = tmp_path / "agy-data", tmp_path / "agy-link"
+    home.mkdir()
+    link.symlink_to(home)
+    worker = home / "worktrees" / AGY_CONVERSATION / "swarm-fixer-bf1c1c27"
+    monkeypatch.delenv("AGY_HOME", raising=False)
+    assert not ade_basement.agent_worktree(str(worker))
+    for value in (home, link):  # git lists the real path, whichever way AGY_HOME spells it
+        monkeypatch.setenv("AGY_HOME", str(value))
+        assert ade_basement.agent_worktree(str(worker))
+        assert not ade_basement.agent_worktree(str(home / "worktrees/my-feature"))
 
 
 def test_swarm_checkouts_stay_hidden_and_their_parent_stays_tracked(gl_home, tmp_path, monkeypatch):
