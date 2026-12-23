@@ -1094,7 +1094,9 @@ def save(b, f=None):
 
 
 def issue_body(text, b):
-    """The user's description, then the bundle's summary, errors and as many of the newest events as fit."""
+    """The user's description, then the bundle's summary, errors and as many of the newest events as fit. No bundle: just the version."""
+    if b is None:
+        return (text.strip()[:ISSUE_MAX - 200] or "_(no description)_") + f"\n\n---\nGreenlight `{version()}`, no diagnostics.\n"
     head = (text.strip() or "_(no description)_") + f"\n\n---\nGreenlight `{b['manifest']['version']}`, diagnostics from `diag.py report`" \
         f" ({b['manifest']['events']} events, {b['manifest']['left_out']} left out by the privacy check).\n\n"
 
@@ -1118,35 +1120,125 @@ def find_gh():
     return gh if gh and (_is_exec(gh) if os.sep in gh else bool(shutil.which(gh))) else None
 
 
-def report(title, text, app_events=(), execute=False, inline=False, shown=None):
+ATTACH_RE = re.compile(r"(?:screenshot|recording)-\d{1,2}\.(png|jpg|gif|webp|svg|mp4|mov|webm)")  # neutral names only: gh publishes them
+VIDEO = {"mp4", "mov", "webm"}
+
+
+def attach_dir(token):
+    """Where one report's files wait on this host. The token is the app's, so it's checked."""
+    if not re.fullmatch(r"[0-9a-f]{32}", token or ""):
+        raise SystemExit("diag: not a report id")
+    return home() / "diag" / f"attach-{token}"
+
+
+def attach(token, name, size, src):
+    """One file the user picked for a report, from stdin, kept until `report --execute` files it. The limits are gh's own."""
+    d, m = attach_dir(token), ATTACH_RE.fullmatch(name)
+    if not m or not 0 < size <= (100 if m[1] in VIDEO else 10) << 20:
+        raise SystemExit("diag: GitHub doesn't take that file")
+    for old in d.parent.glob("attach-*"):  # a report whose app went away before it filed
+        if time.time() - old.stat().st_mtime > 86400:
+            shutil.rmtree(old, ignore_errors=True)
+    d.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(d / name, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as w:
+        shutil.copyfileobj(src, w)
+        got = w.tell()
+    if got != size:  # the connection dropped part way
+        (d / name).unlink()
+        raise SystemExit("diag: the file didn't arrive whole")
+
+
+def gh_run(gh, *args, text="", cwd=None, timeout=60):
+    with span("report", tool="gh", sub=args[0]) as d:
+        p = subprocess.run([gh, *args], input=text, capture_output=True, text=True, timeout=timeout, cwd=cwd)
+        d.update(rc=p.returncode, msg_class=classify(p.stderr) if p.returncode else None)
+    return p
+
+
+def gh_can(gh):
+    """What gh here can do with a report: "form" (no gh, or nobody signed in: GitHub's own form), "file" (the text only),
+    or "attach" (its files too: GitHub takes uploads only from people who can write to the repo, and an older gh has no --attach)."""
+    if not gh or gh_run(gh, "auth", "status", "--hostname", "github.com").returncode:
+        return "form"
+    if "--attach" not in gh_run(gh, "issue", "create", "--help").stdout:
+        return "file"
+    p = gh_run(gh, "repo", "view", REPO, "--json", "viewerPermission", "--jq", ".viewerPermission")
+    return "attach" if p.stdout.strip() in ("ADMIN", "MAINTAIN", "WRITE") else "file"
+
+
+def form_url(title, body):
+    import urllib.parse
+    return f"https://github.com/{REPO}/issues/new?" + urllib.parse.urlencode({"title": title, "body": body})
+
+
+def file_issue(gh, title, body, files=()):
+    """`gh issue create`. gh stops at the first upload that fails: with none up it files nothing, else it files the issue, prints its
+    URL and exits non-zero. So a URL always means filed (never retried), and `missing` names the files that aren't on it."""
+    args = ["issue", "create", "--repo", REPO, "--title", title, "--body-file", "-"]
+    for f in files:  # an image needs alt text, or gh uses its filename; a video can't have any
+        args += ["--attach", f.name if f.suffix[1:] in VIDEO else f"{f.name}#{f.stem.replace('-', ' ').capitalize()}"]
+    try:
+        p = gh_run(gh, *args, text=body, cwd=files[0].parent if files else None, timeout=1500 if files else 60)
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "filed": False, "unsure": True, "reason": "GitHub took too long to answer, so the issue may or may not be there"}
+    out = p.stdout.strip().splitlines()
+    url = out[-1] if out else ""
+    if not p.returncode:
+        return {"filed": True, "url": url}
+    if not url.startswith("https://") and re.search(r"HTTP 5\d\d|time(d )?out|deadline exceeded|\bEOF\b|connection reset|broken pipe", p.stderr, re.I):  # GitHub may have it
+        return {"ok": False, "filed": False, "unsure": True, "reason": "GitHub's answer was lost, so the issue may or may not be there"}
+    if not url.startswith("https://"):
+        return {"ok": False, "filed": False, "gh": True, "reason": (p.stderr.strip() or "gh issue create failed")[-500:]}
+    names = [f.name for f in files]
+    first = next((i for i, n in enumerate(names) if n in p.stderr), 0)
+    return {"filed": True, "url": url, "missing": names[first:]}
+
+
+def report(title, text, app_events=(), execute=False, inline=False, shown=None, diagnostics=True, files=()):
     """Preview (default) or file the bug as an issue on REPO. The title and description are checked like the events.
-    `shown`: the body a preview returned, filed as it was seen (checked again) instead of rebuilt with newer events."""
+    `shown`: the body a preview returned, filed as it was seen (checked again) instead of rebuilt with newer events.
+    `files`: what `attach` received. Nothing here can check what's in a picture: the app asks the user to."""
     hit = gate()
     for what, t in (("title", title), ("description", text), ("report", shown)):
         why = hit(t or "")
         if why:
             return {"ok": False, "blocked": what, "reason": f"the {what} contains {why}: take it out and try again"}
-    if not (title or "").strip():
+    title, text, seen = (title or "").strip(), text or "", execute and shown
+    if not title:
         return {"ok": False, "blocked": "title", "reason": "a bug report needs a title"}
-    b = bundle(since("7d"), app_events, hit)
-    out = {"ok": True, "repo": REPO, "title": title.strip(), "body": shown[:ISSUE_MAX] if execute and shown else issue_body(text or "", b),
-           "bundle": str(save(b, home() / "diag" / "bundle-report.json"))}  # one file, overwritten: previews don't pile up
-    if inline:
+    if execute and any(not f.is_file() for f in files):
+        return {"ok": False, "filed": False, "reason": "the files didn't reach greenlight's host, so nothing was filed"}
+    b = bundle(since("7d"), app_events, hit) if diagnostics and not seen else None
+    out = {"ok": True, "repo": REPO, "title": title, "body": shown[:ISSUE_MAX] if seen else issue_body(text, b)}
+    if b:
+        out["bundle"] = str(save(b, home() / "diag" / "bundle-report.json"))  # one file, overwritten: previews don't pile up
+    if b and inline:
         out["data"] = b
-    if not execute:
-        return {**out, "preview": True}
     gh = find_gh()
+    if not execute:
+        if inline:  # the app says before filing what will happen to the files, and opens the form itself
+            out["can"] = gh_can(gh)
+            out["form"] = form_url(title, text.strip()[:4000])
+        return {**out, "preview": True}
     if not gh:
-        import urllib.parse
-        q = urllib.parse.urlencode({"title": out["title"], "body": (text or "").strip()[:4000] + "\n\n(Attach the diagnostics bundle from `diag.py bundle`.)"})
-        return {**out, "filed": False, "url": f"https://github.com/{REPO}/issues/new?{q}"}
-    with span("report", tool="gh") as d:
-        p = subprocess.run([gh, "issue", "create", "--repo", REPO, "--title", out["title"], "--body-file", "-"],
-                           input=out["body"], capture_output=True, text=True, timeout=60)
-        d.update(rc=p.returncode, msg_class=classify(p.stderr) if p.returncode else None)
-    if p.returncode:
-        return {**out, "ok": False, "filed": False, "reason": (p.stderr.strip() or "gh issue create failed")[-500:]}
-    return {**out, "filed": True, "url": p.stdout.strip().splitlines()[-1] if p.stdout.strip() else ""}
+        return {**out, "filed": False, "url": form_url(title, text.strip()[:4000] + "\n\n(Attach the diagnostics bundle from `diag.py bundle`.)")}
+    return {**out, **file_issue(gh, title, out["body"], files)}
+
+
+def report_json(raw, execute):
+    """`report --json`: the app's request on stdin. The files it sent first are gone afterwards, filed or not: it has its own."""
+    j = json.loads(raw or "{}")
+    j = j if isinstance(j, dict) else {}
+    app, names, shown = j.get("app_events"), j.get("files"), j.get("shown")
+    names = [n for n in names if isinstance(n, str) and ATTACH_RE.fullmatch(n)] if isinstance(names, list) else []
+    d = attach_dir(j.get("token")) if names else None
+    try:
+        return report(str(j.get("title") or ""), str(j.get("body") or ""), app if isinstance(app, list) else [], execute, inline=True,
+                      shown=shown if isinstance(shown, str) else None, diagnostics=j.get("diagnostics") is not False, files=[d / n for n in names] if d else ())
+    finally:
+        if d and execute:
+            shutil.rmtree(d, ignore_errors=True)
 
 
 def _maybe_run_other(raw_args):
@@ -1188,8 +1280,12 @@ def main(argv=None):
     r = sub.add_parser("report")
     r.add_argument("--title", default="")
     r.add_argument("--body-file", help="the description: a file, or - for stdin")
-    r.add_argument("--json", action="store_true", help='stdin is {"title", "body", "app_events", "shown"} (the app); the result includes the bundle')
+    r.add_argument("--json", action="store_true", help='stdin is {"title", "body", "app_events", "diagnostics", "shown", "token", "files"} (the app); the result includes the bundle')
     r.add_argument("--execute", action="store_true", help="file it; without this, only a preview")
+    at = sub.add_parser("attach", help="one of a report's files on stdin (the app, before report --json --execute)")
+    at.add_argument("token")
+    at.add_argument("name")
+    at.add_argument("size", type=int)
     a = ap.parse_args(raw_args)
     if a.cmd == "tail":
         ev = [e for e in read(since(a.since)) if (not a.kind or e.get("kind") == a.kind) and (not a.run or e.get("run") == a.run)]
@@ -1217,21 +1313,17 @@ def main(argv=None):
             print(save(bd, a.out))
         else:
             print(save(bd))
+    elif a.cmd == "attach":
+        attach(a.token, a.name, a.size, sys.stdin.buffer)
     elif a.cmd == "report":
-        if a.json:
-            j = json.loads(sys.stdin.read() or "{}")
-            j = j if isinstance(j, dict) else {}
-            title, text, app = str(j.get("title") or ""), str(j.get("body") or ""), j.get("app_events") or []
-            shown = j.get("shown") if isinstance(j.get("shown"), str) else None
-        else:
-            title, app, shown = a.title, [], None
-            try:
-                text = sys.stdin.read() if a.body_file == "-" else Path(a.body_file).read_text() if a.body_file else ""
-            except OSError as e:
-                print(json.dumps({"ok": False, "reason": f"can't read the description: {e.strerror or type(e).__name__}"}))
-                sys.exit(1)
         try:
-            res = report(title, text, app if isinstance(app, list) else [], a.execute, inline=a.json, shown=shown)
+            if a.json:
+                res = report_json(sys.stdin.read(), a.execute)
+            else:
+                text = sys.stdin.read() if a.body_file == "-" else Path(a.body_file).read_text() if a.body_file else ""
+                res = report(a.title, text, execute=a.execute)
+        except OSError as e:
+            res = {"ok": False, "reason": f"can't read the description: {e.strerror or type(e).__name__}"}
         except ImportError:  # failed closed: say why, as JSON, so the app can show it
             res = {"ok": False, "reason": "the privacy check (audit.py) couldn't load, so nothing was exported"}
         except SystemExit as e:

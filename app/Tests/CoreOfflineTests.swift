@@ -855,6 +855,7 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
         let cliArgs = fallbackCLIArgs(resolvedCustom, explicit: true)
         let noFbArgs = fallbackCLIArgs([], explicit: true)
         checkModelPicker(fbRaw, check: check)
+        checkBugReport(check: check)
         let nowEpoch: TimeInterval = 2_000_000_000
         let sampleUsage: [[String: Any]] = [
             ["id": "claude", "at": nowEpoch - 20, "windows": [["label": "5h", "pct": 100.0, "resets": nowEpoch + 600]]],

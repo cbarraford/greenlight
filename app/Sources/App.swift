@@ -446,6 +446,16 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: w, queue: .main) { _ in ModelPickerState.shared.closed() }
         return w
     }()
+    lazy var bugReportWindow: NSWindow = {
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 640, height: 560), styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                         backing: .buffered, defer: false)
+        w.title = "Report a bug"; w.titlebarAppearsTransparent = true; w.isReleasedWhenClosed = false; w.collectionBehavior.insert(.fullScreenNone)
+        let host = NSHostingView(rootView: BugReportView(settings: greenlight.settings)); host.sizingOptions = []
+        w.contentView = host; w.contentMinSize = NSSize(width: 560, height: 440)
+        w.delegate = BugReportState.shared
+        BugReportState.shared.close = { [weak w] in w?.performClose(nil) }
+        return w
+    }()
     func openModelPicker(_ request: ModelPickerRequest) {
         let w = modelPickerWindow, over = settingsWindow.frame
         ModelPickerState.shared.open(request)
@@ -900,78 +910,15 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     }
     @objc func appReload() { loadFluid(secondaryCenters.first { $0.window.isKeyWindow }?.web) }
 
-    /// Help › Report a Bug…: a title and description, then the full issue diag.py would file (its trail, re-checked for
-    /// leaks on greenlight's host), then Save… or File on GitHub. Nothing leaves this Mac before that last click.
+    /// Help › Report a Bug…, the footer's button and Settings › General: your own report, in its own window (BugReportWindow.swift).
     @objc func appReportBug() {
-        let a = NSAlert()
-        a.messageText = "Report a Bug"
-        a.informativeText = "The report goes on GitHub, in public. Greenlight adds its diagnostic trail: event kinds, timings and error classes, with names hashed and no messages. You'll see all of it before anything is sent. Leave names, paths and secrets out of what you write."
-        let box = NSView(frame: NSRect(x: 0, y: 0, width: 420, height: 176))
-        let t = NSTextField(frame: NSRect(x: 0, y: 150, width: 420, height: 24))
-        t.placeholderString = "What went wrong, in a line"
-        let sv = NSTextView.scrollableTextView()
-        sv.frame = NSRect(x: 0, y: 0, width: 420, height: 142)
-        sv.borderType = .bezelBorder
-        let tv = sv.documentView as! NSTextView
-        tv.isRichText = false; tv.font = .systemFont(ofSize: DS.TypeRole.label.size); tv.isAutomaticQuoteSubstitutionEnabled = false
-        box.addSubview(t); box.addSubview(sv)
-        a.accessoryView = box
-        a.addButton(withTitle: "Preview…"); a.addButton(withTitle: "Cancel")
-        a.window.initialFirstResponder = t
-        NSApp.activate(ignoringOtherApps: true)
-        guard a.runModal() == .alertFirstButtonReturn else { return }
-        bugReport(t.stringValue, tv.string, execute: false)
-    }
-    /// diag.py report on greenlight's host, with this app's own events on stdin (it checks them like its own).
-    func bugReport(_ title: String, _ body: String, execute: Bool, shown: String? = nil) {
-        Diag.q.async { [weak self] in
-            let app = ((try? String(contentsOf: Diag.url, encoding: .utf8)) ?? "").split(separator: "\n").suffix(500)
-                .compactMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) }
-            let input = (try? JSONSerialization.data(withJSONObject: ["title": title, "body": body, "app_events": app, "shown": shown.map { $0 as Any } ?? NSNull()])) ?? Data("{}".utf8)
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                var out = ""
-                _ = ssh("\(py)/diag.py report --json\(execute ? " --execute" : "")", stdin: String(decoding: input, as: UTF8.self),
-                        onLine: { out += $0 }, onExit: { [weak self] code in
-                    let j = (try? JSONSerialization.jsonObject(with: Data(out.utf8))) as? [String: Any] ?? [:]
-                    self?.bugResult(j, code, title, body, execute)
-                })
-            }
+        let w = bugReportWindow
+        if !w.isVisible && !w.isMiniaturized {
+            BugReportState.shared.start(on: host)
+            w.setContentSize(NSSize(width: 640, height: 560)); w.center()
         }
-    }
-    func bugResult(_ j: [String: Any], _ code: Int32, _ title: String, _ body: String, _ executed: Bool) {
-        let a = NSAlert()
-        NSApp.activate(ignoringOtherApps: true)
-        guard j["ok"] as? Bool == true else {
-            a.messageText = j["blocked"] != nil ? "Not sent" : "Couldn't make the report"
-            a.informativeText = j["reason"] as? String ?? "diag.py on \(host.isEmpty ? "this Mac" : host) didn't answer (exit \(code)). Is greenlight synced there?"
-            a.runModal(); return
-        }
-        if executed {
-            a.messageText = j["filed"] as? Bool == true ? "Filed" : "Finish on GitHub"
-            a.informativeText = j["filed"] as? Bool == true ? "Thank you. The issue is open in your browser." :
-                "gh isn't set up where greenlight runs, so GitHub's form is open with your title and description. Attach the bundle you saved."
-            if let u = (j["url"] as? String).flatMap(URL.init(string:)), ["http", "https"].contains(u.scheme?.lowercased() ?? "") { NSWorkspace.shared.open(u) }
-            a.runModal(); return
-        }
-        a.messageText = "This is the whole report"
-        a.informativeText = "It will be public on github.com/\(j["repo"] as? String ?? "cbarraford/greenlight"). Events that failed the privacy check are already left out."
-        let sv = NSTextView.scrollableTextView()
-        sv.frame = NSRect(x: 0, y: 0, width: 560, height: 320)
-        let tv = sv.documentView as! NSTextView
-        tv.isEditable = false; tv.font = .monospacedSystemFont(ofSize: DS.TypeRole.caption.size, weight: .regular)
-        tv.string = "\(j["title"] as? String ?? "")\n\n\(j["body"] as? String ?? "")"
-        a.accessoryView = sv
-        a.addButton(withTitle: "File on GitHub"); a.addButton(withTitle: "Save Bundle…"); a.addButton(withTitle: "Cancel")
-        switch a.runModal() {
-        case .alertFirstButtonReturn: bugReport(title, body, execute: true, shown: j["body"] as? String)  // what was shown, not a rebuild
-        case .alertSecondButtonReturn:
-            let s = NSSavePanel()
-            s.nameFieldStringValue = "greenlight-bug-report.json"
-            if s.runModal() == .OK, let u = s.url, let d = j["data"],
-               let data = try? JSONSerialization.data(withJSONObject: d, options: [.prettyPrinted, .sortedKeys]) { try? data.write(to: u) }
-        default: break
-        }
+        w.backgroundColor = NSColor(bg)
+        presentWindow(w)
     }
     @objc func appToggleTerm() { toggleTerm(in: keyCenterWindow) }
     /// ⌘⇧T in window `k`: a second Center, its popped-out chat or its Basement switches that Center's floors (issue 450); anywhere

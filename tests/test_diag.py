@@ -567,6 +567,10 @@ def test_report_empty_title_inline_and_gh_failure(diag_env, monkeypatch):
     ):
         r_fail = diag.report("Crash on startup", "Happens on launch", execute=True)
     assert r_fail["ok"] is False and r_fail["filed"] is False and "auth required" in r_fail["reason"]
+    for lost in ("HTTP 502: Bad gateway", "context deadline exceeded", "write: broken pipe"):  # it may have been created first
+        with mock.patch.object(diag.subprocess, "run", return_value=subprocess.CompletedProcess(["gh"], 1, stdout="", stderr=lost)):
+            assert diag.file_issue("gh", "T", "B")["unsure"] is True
+    assert r_fail["gh"] is True  # the app puts gh's own words behind Details
 
 
 def test_diag_cli_subcommands_step_privacy_and_malformed_configs(diag_env, monkeypatch, capsys):
@@ -965,3 +969,102 @@ def test_where_includes_split_subpackage_frames_and_survives_clean(tmp_path):
 
     wrapped = bughunt._wrap_external_finding({"where": "dash_rpc.trees.py:660:tree", "title": "t"}, "diag")
     assert wrapped["files"] == ["scripts/dash_rpc/trees.py"], wrapped
+
+
+class FakeGh:
+    """gh for a report: what `auth status`, the --attach help and `repo view` say, and what `issue create` does."""
+
+    def __init__(self, auth=0, help_="--attach", perm="ADMIN", rc=0, out="https://github.com/x/y/issues/9\n", err=""):
+        self.auth, self.help, self.perm, self.rc, self.out, self.err, self.made = auth, help_, perm, rc, out, err, []
+
+    def __call__(self, argv, **kw):
+        sub, a = subprocess.CompletedProcess, argv[1:]
+        if a[0] == "auth":
+            return sub(argv, self.auth, "", "")
+        if a[0] == "repo":
+            return sub(argv, 0, self.perm + "\n", "")
+        if "--help" in a:
+            return sub(argv, 0, self.help, "")
+        cwd = Path(kw["cwd"]) if kw.get("cwd") else None
+        self.made.append((a, kw["input"], sorted(f.name for f in cwd.iterdir()) if cwd else []))
+        if self.rc == "timeout":
+            raise subprocess.TimeoutExpired(argv, 1)
+        return sub(argv, self.rc, self.out, self.err)
+
+
+def _report(monkeypatch, gh, execute=False, **j):
+    monkeypatch.setattr(diag, "doctor", lambda quick=False: {"ok": True, "checks": []})
+    monkeypatch.setattr(diag, "find_gh", lambda: "/bin/gh")
+    monkeypatch.setattr(diag.subprocess, "run", gh)
+    return diag.report_json(json.dumps({"title": "Blank sidebar", "body": "It went blank.", **j}), execute)
+
+
+TOKEN = "0123456789abcdef" * 2
+
+
+def test_report_says_what_gh_can_do_with_files(diag_env, monkeypatch):
+    for kw, want in (({}, "attach"), ({"perm": "WRITE"}, "attach"), ({"perm": "READ"}, "file"), ({"perm": "TRIAGE"}, "file"),
+                     ({"perm": ""}, "file"), ({"help_": "--label"}, "file"), ({"auth": 1}, "form")):
+        gh = FakeGh(**kw)
+        r = _report(monkeypatch, gh)
+        assert r["preview"] and r["can"] == want and not gh.made, (kw, r["can"])
+        assert r["form"].startswith(f"https://github.com/{diag.REPO}/issues/new?title=Blank")
+    assert diag.gh_can(None) == "form"
+
+
+def test_report_without_diagnostics_has_only_the_words(diag_env, monkeypatch):
+    r = _report(monkeypatch, FakeGh(), diagnostics=False)
+    assert r["body"].startswith("It went blank.") and "```" not in r["body"] and "data" not in r and "bundle" not in r
+    assert "```json" in _report(monkeypatch, FakeGh())["body"]  # on unless it's turned off
+
+
+def test_report_files_its_attachments_then_deletes_them(diag_env, monkeypatch):
+    names = ["screenshot-1.png", "recording-2.mov"]
+    d = diag.attach_dir(TOKEN)
+
+    def send():
+        for n in names:
+            diag.attach(TOKEN, n, 3, io.BytesIO(b"abc"))
+    send()
+    assert d.stat().st_mode & 0o777 == 0o700 and (d / names[0]).stat().st_mode & 0o777 == 0o600
+    gh = FakeGh()
+    r = _report(monkeypatch, gh, execute=True, shown="as previewed", token=TOKEN, files=names)
+    args, body, there = gh.made[0]
+    assert r["filed"] and "missing" not in r and body == "as previewed" and there == sorted(names)
+    assert [args[i + 1] for i, a in enumerate(args) if a == "--attach"] == ["screenshot-1.png#Screenshot 1", "recording-2.mov"]
+    assert not d.exists()
+
+    # some uploaded, then one failed: gh files the issue and exits 1. Filed, and never tried again
+    send()
+    r = _report(monkeypatch, FakeGh(rc=1, err="could not upload recording-2.mov: rate limited"), execute=True, shown="x", token=TOKEN, files=names)
+    assert r["ok"] and r["filed"] and r["url"].endswith("/9") and r["missing"] == ["recording-2.mov"] and not d.exists()
+
+    # none uploaded: nothing filed
+    send()
+    r = _report(monkeypatch, FakeGh(rc=1, out="", err="attaching files requires write access"), execute=True, shown="x", token=TOKEN, files=names)
+    assert not r["ok"] and not r["filed"] and "write access" in r["reason"] and not d.exists()
+
+    # no answer: it can't say whether it was filed
+    send()
+    r = _report(monkeypatch, FakeGh(rc="timeout"), execute=True, shown="x", token=TOKEN, files=names)
+    assert not r["ok"] and r["unsure"] and not d.exists()
+
+    # a file that never arrived: gh isn't called
+    gh = FakeGh()
+    r = _report(monkeypatch, gh, execute=True, shown="x", token=TOKEN, files=names)
+    assert not r["ok"] and not gh.made
+
+
+def test_attach_takes_only_neutral_names_whole_files_and_githubs_limits(diag_env):
+    mb = 1 << 20
+    for token, name, size in ((TOKEN, "../screenshot-1.png", 3), (TOKEN, "acme-plan.png", 3), (TOKEN, "screenshot-1.pdf", 3), (TOKEN, "screenshot-1.png", 0),
+                              (TOKEN, "screenshot-1.png", 10 * mb + 1), (TOKEN, "recording-1.mov", 100 * mb + 1), ("../../x", "screenshot-1.png", 3)):
+        with pytest.raises(SystemExit):
+            diag.attach(token, name, size, io.BytesIO(b"abc"))
+    assert not list((diag_env / "diag").glob("attach-*"))
+    with pytest.raises(SystemExit, match="whole"):
+        diag.attach(TOKEN, "screenshot-1.png", 4, io.BytesIO(b"abc"))
+    assert not list(diag.attach_dir(TOKEN).iterdir())
+    os.utime(diag.attach_dir(TOKEN), (1, 1))  # left behind by a report that never filed
+    diag.attach("f" * 32, "screenshot-1.png", 3, io.BytesIO(b"abc"))
+    assert not diag.attach_dir(TOKEN).exists() and diag.attach_dir("f" * 32).exists()
