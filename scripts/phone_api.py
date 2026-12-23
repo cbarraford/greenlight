@@ -1,0 +1,548 @@
+#!/usr/bin/env python3
+"""The iPhone app's server on this host: open questions out, answers in. Off until config.json has `"phone": {"enabled": true}`.
+
+  phone_api.py serve [--service]     listen on 127.0.0.1 only (`tailscale serve` in front gives it HTTPS on your tailnet)
+  phone_api.py pair [--url U]        a one-time link that pairs one phone, good for 10 minutes
+  phone_api.py devices               the paired phones
+  phone_api.py revoke <id>           forget a phone: its next request is refused
+  phone_api.py check [--json]        what's set up, and the next thing to do
+  phone_api.py install | uninstall   the background service (a systemd user service, or a launch agent on a Mac)
+
+Setup, step by step: docs/iphone.md. What a phone may answer is phone_answers.py's to say.
+
+A phone proves itself with a 256-bit token kept in its Keychain; only the token's hash is stored here. There are no cookies, and a
+request a web page could have made (Origin, Sec-Fetch-Site) or that came in from the public internet (Tailscale Funnel) is refused."""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import fcntl
+import hashlib
+import hmac
+import http.client
+import http.server
+import json
+import os
+import plistlib
+import re
+import secrets
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+import bins
+import diag
+import phone_answers
+import update
+import _gl.paths as paths
+import _gl.state_io as state_io
+from _gl.config_store import get_section
+from web_terminal import LoginRateLimiter, is_allowed_host
+
+API = 1
+PORT = 8790
+MAX_BODY = 16 * 1024
+CODE_SECS = 600
+CODE_ALPHABET = "23456789ABCDEFGHJKMNPQRSTVWXYZ"  # nothing that reads as something else
+CODE_LEN = 10
+SEEN_EVERY = 60  # how often a phone's "last seen" is written
+WATCH_SECS = 15
+UPDATED = 75  # the service's exit code for "start me again on the new code"; 0 is "turned off"
+UNIT = "greenlight-phone"
+ANSWER_PATH = re.compile(r"/v1/questions/([0-9a-f]{1,32}-[0-9a-f]{1,16})/answer")
+STATUS = {"tick": 200, "held": 403, "stale": 409, "changed": 409, "gone": 409}
+
+
+def _is_enabled() -> bool:
+    cfg = get_section("phone")
+    return isinstance(cfg, dict) and cfg.get("enabled") is True
+
+
+def settings() -> dict[str, Any]:
+    cfg = get_section("phone")
+    cfg = cfg if isinstance(cfg, dict) else {}
+    port = cfg.get("port", PORT)
+    if not isinstance(port, int) or isinstance(port, bool) or not 1 <= port <= 65535:
+        raise ValueError(f"config.json phone.port must be a port number, not {port!r}")
+    return {"enabled": cfg.get("enabled") is True, "port": port}
+
+
+# ---- paired phones
+
+@contextlib.contextmanager
+def _devices(write: bool = False) -> Iterator[dict[str, Any]]:
+    """phone.json: {"devices": [{id, name, hash, paired, seen}], "code": {hash, until}}. Written back when `write`."""
+    paths.ensure_home()
+    f = paths.state_path("phone.json")
+    with open(paths.state_path("phone.lock"), "a+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX if write else fcntl.LOCK_SH)
+        doc = json.loads(f.read_text()) if f.exists() else {}  # unreadable: refuse everyone rather than start an empty list over it
+        if not isinstance(doc, dict):
+            raise ValueError("phone.json must be a JSON object")
+        devices = doc.setdefault("devices", [])
+        if not isinstance(devices, list) or any(not isinstance(d, dict) for d in devices):
+            raise ValueError("phone.json devices must be a list of objects")
+        yield doc
+        if write:
+            state_io.write_private_atomic(f, json.dumps(doc))
+
+
+def _hash(secret: str) -> str:
+    return hashlib.sha256(secret.encode()).hexdigest()
+
+
+def new_code(now: float | None = None) -> str:
+    """A one-time pairing code; it replaces one not used yet."""
+    code = "".join(secrets.choice(CODE_ALPHABET) for _ in range(CODE_LEN))
+    with _devices(write=True) as doc:
+        doc["code"] = {"hash": _hash(code), "until": (time.time() if now is None else now) + CODE_SECS}
+    return code
+
+
+def redeem(code: str, name: str, now: float | None = None) -> dict[str, str] | None:
+    """{"device", "token"} for a phone that brought the live code, which is then spent. None: wrong, used or expired."""
+    now = time.time() if now is None else now
+    given = _hash(re.sub(r"[\s-]", "", code).upper())
+    with _devices(write=True) as doc:
+        live = doc.get("code")
+        if not isinstance(live, dict):
+            return None
+        try:
+            until = float(live.get("until") or 0)
+        except (TypeError, ValueError):
+            return None
+        if not hmac.compare_digest(str(live.get("hash") or ""), given) or not (now <= until):
+            return None
+        doc.pop("code")
+        token, device = secrets.token_urlsafe(32), secrets.token_hex(4)
+        doc["devices"].append({"id": device, "name": " ".join(name.split())[:60] or "iPhone", "hash": _hash(token), "paired": int(now), "seen": int(now)})
+    return {"device": device, "token": token}
+
+
+def device_of(token: str) -> str | None:
+    """The paired phone this token belongs to."""
+    given = _hash(token)
+    with _devices() as doc:
+        dev = next((d for d in doc["devices"] if (h := d.get("hash")) and hmac.compare_digest(str(h), given)), None)
+    if dev is None:
+        return None
+    if time.time() - dev.get("seen", 0) > SEEN_EVERY:
+        with _devices(write=True) as doc:
+            for d in doc["devices"]:
+                if d.get("id") == dev.get("id"):
+                    d["seen"] = int(time.time())
+    return str(dev["id"])
+
+
+def revoke(device: str) -> bool:
+    with _devices(write=True) as doc:
+        kept = [d for d in doc["devices"] if d["id"] != device]
+        gone = len(kept) < len(doc["devices"])
+        doc["devices"] = kept
+    return gone
+
+
+# ---- the server
+
+class Server(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    request_queue_size = 64  # the default of 5 has macOS reset the connections past it when a phone reconnects with several at once
+
+    def __init__(self, port: int) -> None:
+        self.tries = LoginRateLimiter()
+        self.pair_lock = threading.Lock()
+        self.updated = False
+        super().__init__(("127.0.0.1", port), Handler)
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    server_version = "greenlight-phone"
+    sys_version = ""
+    protocol_version = "HTTP/1.1"
+    timeout = 30
+    server: Server
+
+    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+        pass  # never a peer, a path or a header on stderr
+
+    def _reply(self, code: int, obj: dict[str, Any], etag: str = "") -> None:
+        body = b"" if code == 304 else json.dumps(obj, separators=(",", ":")).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        if etag:
+            self.send_header("ETag", etag)
+        if self.close_connection:
+            self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _refuse(self, code: int, error: str, why: str) -> None:
+        self.close_connection = True  # its body may still be unread
+        self._reply(code, {"error": error, "why": why})
+
+    def _allowed(self) -> bool:
+        h = self.headers
+        if h.get("Tailscale-Funnel-Request") is not None:
+            why = "funnel"
+        elif h.get("Origin") is not None or h.get("Sec-Fetch-Site") is not None:
+            why = "browser"
+        elif not is_allowed_host(h.get("Host") or "", bind_addr="127.0.0.1"):
+            why = "host"
+        else:
+            return True
+        diag.event("phone", op="guard", outcome=why)
+        self._refuse(403, "refused", "This server only answers the Greenlight app on your tailnet.")
+        return False
+
+    def _device(self) -> str | None:
+        scheme, _, token = (self.headers.get("Authorization") or "").partition(" ")
+        dev = device_of(token.strip()) if scheme.lower() == "bearer" and token.strip() else None
+        if dev is None:
+            self._refuse(401, "unpaired", "This phone isn't paired with this host.")
+        return dev
+
+    def _reject_body(self) -> bool:
+        """Refuse GET/DELETE requests carrying a body so persistent HTTP/1.1 framing cannot desync."""
+        lengths = self.headers.get_all("Content-Length") or []
+        if self.headers.get("Transfer-Encoding") is not None or len(lengths) > 1 or any(v.strip() not in ("", "0") for v in lengths):
+            self._refuse(400, "bad_request", "This request takes no body.")
+            return True
+        return False
+
+    def _body(self) -> dict[str, Any] | None:
+        """The request's JSON object; None once refused. A body cut short is refused whole, so half an answer is never recorded."""
+        if self.headers.get("Transfer-Encoding") is not None:
+            self._refuse(400, "bad_request", "Send a Content-Length.")
+            return None
+        lengths = self.headers.get_all("Content-Length") or []
+        if len(lengths) > 1:
+            self._refuse(400, "bad_request", "Send one Content-Length.")
+            return None
+        n = (lengths[0] if lengths else "").strip()
+        if not (n.isascii() and n.isdigit()):
+            self._refuse(411, "bad_request", "Send a Content-Length.")
+            return None
+        if int(n) > MAX_BODY:
+            self._refuse(413, "bad_request", "That's too long.")
+            return None
+        raw = self.rfile.read(int(n))
+        with contextlib.suppress(ValueError):
+            if len(raw) == int(n) and isinstance(doc := json.loads(raw), dict):
+                return doc
+        self._refuse(400, "bad_request", "That isn't a request this server understands.")
+        return None
+
+    def _handle(self, route: Any) -> None:
+        try:
+            if self._allowed():
+                route(urllib.parse.urlsplit(self.path).path)
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+            self.close_connection = True  # the phone went away; what was recorded stands, and its retry hears about it
+        except Exception as e:  # noqa: BLE001 - one request's failure is its own
+            diag.event("phone", op="request", **diag.failure(e))
+            with contextlib.suppress(OSError):
+                self._refuse(500, "failed", "Something went wrong on the host. Its diagnostics have the details.")
+
+    def do_GET(self) -> None:  # noqa: N802
+        self._handle(self._get)
+
+    def do_POST(self) -> None:  # noqa: N802
+        self._handle(self._post)
+
+    def do_DELETE(self) -> None:  # noqa: N802
+        self._handle(self._delete)
+
+    def _get(self, path: str) -> None:
+        if self._reject_body() or not self._device():
+            return
+        if path == "/v1/host":
+            return self._reply(200, {"api": API, "name": host_name(), "version": diag.version()})
+        if path == "/v1/questions":
+            doc = {"questions": phone_answers.questions()}
+            etag = f'"{hashlib.sha256(json.dumps(doc, sort_keys=True).encode()).hexdigest()[:32]}"'
+            return self._reply(304 if self.headers.get("If-None-Match") == etag else 200, doc, etag)
+        return self._refuse(404, "not_found", "No such page.")
+
+    def _post(self, path: str) -> None:
+        if path == "/v1/pair":
+            return self._pair()
+        device = self._device()
+        if not device:
+            return None
+        if not (m := ANSWER_PATH.fullmatch(path)):
+            return self._refuse(404, "not_found", "No such page.")
+        if (doc := self._body()) is None:
+            return None
+        shown, answer = doc.get("seen"), doc.get("answer")
+        if not isinstance(shown, str) or not isinstance(answer, str) or not 0 < len(answer.strip()) <= phone_answers.MAX_TEXT:
+            return self._refuse(400, "bad_request", "An answer needs the question it's for and up to 4,000 characters.")
+        with diag.span("phone", op="answer", name_h=diag.h(device)) as sp:
+            res = phone_answers.answer(m[1], shown, answer.strip(), device)
+            sp["did"] = res["did"]
+        return self._reply(STATUS.get(res["did"], 500), res)
+
+    def _pair(self) -> None:
+        # one count for everyone: behind `tailscale serve` every caller is 127.0.0.1
+        if self.server.tries.blocked("pair"):
+            return self._refuse(429, "slow_down", "Too many tries. Wait a minute.")
+        if (doc := self._body()) is None:
+            return None
+        with self.server.pair_lock:
+            if self.server.tries.blocked("pair"):
+                return self._refuse(429, "slow_down", "Too many tries. Wait a minute.")
+            got = redeem(str(doc.get("code") or ""), str(doc.get("name") or ""))
+            diag.event("phone", op="pair", outcome="ok" if got else "denied")
+            if not got:
+                self.server.tries.record_failure("pair")
+                return self._refuse(403, "bad_code", "That code is wrong, used or older than 10 minutes. Make a new one on the host.")
+        return self._reply(200, {**got, "api": API, "name": host_name()})
+
+    def _delete(self, path: str) -> None:
+        if self._reject_body():
+            return
+        device = self._device()
+        if not device:
+            return
+        if path != "/v1/device":
+            return self._refuse(404, "not_found", "No such page.")
+        revoke(device)
+        return self._reply(200, {"did": "revoked"})
+
+
+def host_name() -> str:
+    return socket.gethostname().split(".", 1)[0]
+
+
+def _code_stamp() -> tuple[str, int]:
+    """Changes when this checkout's scripts do."""
+    here = update.stable_script("phone_api.py", __file__).resolve().parent
+    return str(here), max((f.stat().st_mtime_ns for f in here.rglob("*.py") if "__pycache__" not in f.parts), default=0)
+
+
+def _watch(srv: Server, service: bool = False) -> None:
+    """Stop when it's turned off in config.json, or (under a service manager) when Greenlight has updated and settled."""
+    first: tuple[str, int] | None = None
+    last: tuple[str, int] | None = None
+    if service:
+        with contextlib.suppress(OSError, ValueError):
+            first = last = _code_stamp()
+    while True:
+        time.sleep(WATCH_SECS)
+        with contextlib.suppress(OSError, ValueError):  # a file replaced as we looked: look again
+            if not _is_enabled():
+                return srv.shutdown()
+            if service:
+                now = _code_stamp()
+                if first is None:
+                    first = last = now
+                    continue
+                srv.updated = now != first and now == last
+                if srv.updated:
+                    return srv.shutdown()
+                last = now
+
+
+def serve(service: bool = False) -> int:
+    cfg = settings()
+    if not cfg["enabled"]:
+        print('The phone server is off. Turn it on with `"phone": {"enabled": true}` in config.json.', file=sys.stderr)
+        return 0 if service else 2
+    srv = Server(cfg["port"])
+    threading.Thread(target=_watch, args=(srv, service), daemon=True).start()
+    diag.event("phone", op="serve", outcome="listening")
+    print(f"Greenlight's phone server is listening on 127.0.0.1:{srv.server_address[1]}", flush=True)
+    with contextlib.suppress(KeyboardInterrupt):
+        srv.serve_forever()
+    srv.server_close()
+    return UPDATED if service and srv.updated else 0
+
+
+# ---- setup
+
+def _tailscale_doc(*args: str) -> dict[str, Any]:
+    ts = bins.find("tailscale") or shutil.which("tailscale")
+    if not ts:
+        return {}
+    with contextlib.suppress(OSError, ValueError, subprocess.SubprocessError):
+        r = subprocess.run([ts, *args], capture_output=True, text=True, timeout=10)
+        doc = json.loads(r.stdout) if r.returncode == 0 else {}
+        return doc if isinstance(doc, dict) else {}
+    return {}
+
+
+def tailnet_url(port: int, doc: dict[str, Any]) -> tuple[str | None, bool]:
+    """(the https address `tailscale serve` gives this server, whether Funnel opens it to the internet)."""
+    targets = (f"http://127.0.0.1:{port}", f"http://localhost:{port}")
+    web_map = w if isinstance(w := doc.get("Web"), dict) else {}
+    allow_funnel = af if isinstance(af := doc.get("AllowFunnel"), dict) else {}
+    url: str | None = None
+    funnel = False
+    for host, web in web_map.items():
+        if not isinstance(web, dict):
+            continue
+        handlers = h if isinstance(h := web.get("Handlers"), dict) else {}
+        root = r if isinstance(r := handlers.get("/"), dict) else {}
+        target = str(root.get("Proxy") or "").rstrip("/")
+        if target in targets:
+            if url is None:
+                url = "https://" + str(host).removesuffix(":443")
+            if allow_funnel.get(host):
+                funnel = True
+    return url, funnel
+
+
+def _listening(port: int) -> bool:
+    """Whether this server (not some other one) answers there: it refuses a caller with no token in its own words."""
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+    try:
+        c.request("GET", "/v1/host")
+        return json.loads(c.getresponse().read()).get("error") == "unpaired"
+    except (OSError, ValueError, AttributeError, http.client.HTTPException):
+        return False
+    finally:
+        c.close()
+
+
+def check() -> dict[str, Any]:
+    cfg = settings()
+    url, funnel = tailnet_url(cfg["port"], _tailscale_doc("serve", "status", "--json"))
+    with _devices() as doc:
+        n = len(doc["devices"])
+    up = _listening(cfg["port"])
+    if not cfg["enabled"]:
+        todo = 'Turn it on: "phone": {"enabled": true} in config.json.'
+    elif not up:
+        todo = "Start it: phone_api.py install"
+    elif funnel:
+        todo = "Funnel opens this address to the internet. Turn it off: tailscale funnel reset"
+    elif not url:
+        todo = f"Give it an address on your tailnet: tailscale serve --bg --https=8443 http://127.0.0.1:{cfg['port']}"
+    elif not n:
+        todo = "Pair your phone: phone_api.py pair"
+    else:
+        todo = ""
+    return {"enabled": cfg["enabled"], "listening": up, "port": cfg["port"], "url": url, "funnel": funnel, "phones": n, "next": todo}
+
+
+def pair(url: str | None) -> int:
+    st = check()
+    url = url or st["url"]
+    if not st["enabled"] or not st["listening"] or st["funnel"] or not url:
+        print(st["next"], file=sys.stderr)
+        return 2
+    u = urllib.parse.urlsplit(url)
+    if u.scheme != "https" or not u.hostname:
+        print("The address must start with https://", file=sys.stderr)
+        return 2
+    code = new_code()
+    print(f"Open this link on your iPhone (or copy it there and tap Paste link in Greenlight):\n\n"
+          f"  greenlight://pair?{urllib.parse.urlencode({'url': url, 'code': code})}\n\n"
+          f"Or type them in:\n  Address  {url}\n  Code     {code[:5]}-{code[5:]}\n\nIt works once, for the next {CODE_SECS // 60} minutes.")
+    return 0
+
+
+def _unit_text(argv: list[str], env: dict[str, str]) -> str:
+    def quote(s: str) -> str:
+        if any(c in s for c in "\n\r\0"):
+            raise ValueError("a control character in a path systemd would run")
+        return '"' + s.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%") + '"'
+    # KillMode=process: a tick this server started must outlive its restart
+    return ("[Unit]\nDescription=Greenlight's phone server\n[Service]\nRestart=on-failure\nRestartSec=2\nKillMode=process\n"
+            + "".join(f"Environment={quote(f'{k}={v}')}\n" for k, v in env.items())
+            + f"ExecStart={' '.join(quote(a).replace('$', '$$') for a in argv)}\n[Install]\nWantedBy=default.target\n")
+
+
+def _service_file() -> Path:
+    return Path.home() / ("Library/LaunchAgents" if sys.platform == "darwin" else ".config/systemd/user") / \
+        (f"{UNIT}.plist" if sys.platform == "darwin" else f"{UNIT}.service")
+
+
+def install() -> int:
+    if not settings()["enabled"]:
+        print('Turn it on first: "phone": {"enabled": true} in config.json.', file=sys.stderr)
+        return 2
+    argv = [sys.executable, str(update.stable_script("phone_api.py", __file__)), "serve", "--service"]
+    env = {k: v for k in ("PATH", "GREENLIGHT_HOME") if (v := os.environ.get(k))}  # a service starts with a bare PATH
+    f = _service_file()
+    f.parent.mkdir(parents=True, exist_ok=True)
+    if sys.platform == "darwin":
+        f.write_bytes(plistlib.dumps({"Label": UNIT, "ProgramArguments": argv, "EnvironmentVariables": env, "KeepAlive": {"SuccessfulExit": False}, "RunAtLoad": True,
+                                      "AbandonProcessGroup": True}))
+        subprocess.run(["launchctl", "unload", str(f)], capture_output=True)
+        subprocess.run(["launchctl", "load", "-w", str(f)], check=True)
+    else:
+        f.write_text(_unit_text(argv, env))
+        subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
+        subprocess.run(["systemctl", "--user", "enable", UNIT], check=True)
+        subprocess.run(["systemctl", "--user", "restart", UNIT], check=True)
+    print(f"{UNIT} is running ({f})")
+    return 0
+
+
+def uninstall() -> int:
+    f = _service_file()
+    if sys.platform == "darwin":
+        subprocess.run(["launchctl", "unload", str(f)], capture_output=True)
+        f.unlink(missing_ok=True)
+    else:
+        subprocess.run(["systemctl", "--user", "disable", "--now", UNIT], capture_output=True)
+        f.unlink(missing_ok=True)
+        subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True)
+    print(f"{UNIT} removed")
+    return 0
+
+
+def _show_devices() -> int:
+    with _devices() as doc:
+        for d in doc["devices"]:
+            print(f"{d['id']}  {d['name']}  paired {time.strftime('%Y-%m-%d', time.localtime(d['paired']))}, "
+                  f"last seen {time.strftime('%Y-%m-%d %H:%M', time.localtime(d['seen']))}")
+        if not doc["devices"]:
+            print("No phones are paired.")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="phone_api.py", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("serve").add_argument("--service", action="store_true", help="started by the service manager, which starts it again after an update")
+    sub.add_parser("pair").add_argument("--url", help="the server's https address, when `tailscale serve` isn't what gives it one")
+    sub.add_parser("check").add_argument("--json", action="store_true")
+    sub.add_parser("revoke").add_argument("device")
+    for name in ("devices", "install", "uninstall"):
+        sub.add_parser(name)
+    a = ap.parse_args(argv)
+    try:
+        if a.cmd == "serve":
+            return serve(a.service)
+        if a.cmd == "pair":
+            return pair(a.url)
+        if a.cmd == "check":
+            st = check()
+            print(json.dumps(st, indent=1) if a.json else "\n".join(f"{k:10} {v}" for k, v in st.items() if k != "next") + f"\n\n{st['next'] or 'Ready.'}")
+            return 1 if st["next"] else 0
+        if a.cmd == "revoke":
+            ok = revoke(a.device)
+            print("Revoked. Its next request is refused." if ok else "No paired phone has that id; see phone_api.py devices.")
+            return 0 if ok else 1
+        return {"devices": _show_devices, "install": install, "uninstall": uninstall}[a.cmd]()
+    except (ValueError, OSError, subprocess.SubprocessError) as e:
+        print(f"phone_api: {e}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    diag.install("phone_api")
+    sys.exit(main())

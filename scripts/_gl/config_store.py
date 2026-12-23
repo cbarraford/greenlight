@@ -85,6 +85,7 @@ SCHEMA: dict[str, tuple[type[Any], ...]] = {
     "local_gates": (dict,),
     "macos": (dict,),
     "orchestrator": (dict,),
+    "phone": (dict,),
     "routing": (dict,),
     "scrollback_lines": (int,),
     "self_update": (dict,),

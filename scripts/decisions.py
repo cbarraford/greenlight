@@ -538,6 +538,7 @@ def settle(r, text, via, now=False, *, at=None, enqueue=True):
     ns = int(t) * 1_000_000_000 + round((t - int(t)) * 1_000_000_000)
     r.update(answer=text, answered=ns // 1_000_000_000, answered_ns=ns, answer_via=via, choice=choice(r["options"], text),
              closed=None)
+    r.pop("device", None)  # the phone that answered it before it was reopened; land() names this answer's
     _pick(r, text)
     if not enqueue:
         return
@@ -716,38 +717,70 @@ def deliver(message):
     {"did": "tick", "said", "agent"}: the tick carries it out, due now (agent: an agent gets work from it); {"did": "chief"}: Chief
     acts on it, so the app sends it to the chat as well (recorded already unless it isn't a ping's); {"did": "stale", "why"}: not
     recorded, that question no longer stands. Its head and goal are checked again when the tick carries it out (asks.run_answers)."""
-    import microtick  # noqa: PLC0415
     message = reply_of(message)
     via, prefix = next(((v, p) for v, p in REPLY.items() if message.startswith(p)), (None, None))
-    claimed_review = None
-    promo_done = None
-    with book() as recs:
+
+    def find(recs):
         hits = [r for r in recs if via and r["via"] == "ping" and message.startswith(f'{prefix}{r["question"]}")\n')]
         r = max(hits, key=lambda r: (is_open(r), r["ts"]), default=None)  # an open one first, then the newest
         answer = message[len(f'{prefix}{r["question"]}")\n'):].strip() if r else ""
-        if not r or not answer:
-            return {"did": "chief"}  # a chat question's, or one asked before its record: Chief's turn records it (heard)
-        _clear_stale_review_claim(r)
-        if r["answer"] is not None and (r["answer"] != answer or r.get("answer_via") in ("auto", "deadline")):
-            why = "it was already carried out by deadline default" if r.get("answer_via") == "deadline" else "it was already answered"
+        return (r, answer) if r and answer else {"did": "chief"}  # a chat question's, or one asked before its record: Chief's turn records it (heard)
+    return land(find, via)
+
+
+def _too_late(r, answer, device):
+    """Why this answer can't be recorded any more, or None (also for a retry of the one that was)."""
+    if r["answer"] is not None and (r["answer"] != answer or r.get("device") != device or r.get("answer_via") in ("auto", "deadline")):
+        return "it was already carried out by deadline default" if r.get("answer_via") == "deadline" else "it was already answered"
+    if r["answer"] is None and r["closed"]:
+        return str(r["closed"]).removeprefix("resolved: ")
+    return "it was closed before you answered" if r.get("did") == "late" else None
+
+
+def _settle_or_hold(r, answer, via, device, tick_only, held_why):
+    """Under book() lock: settle an open record (or accept a retry) and return (early_result, act, tick, drain)."""
+    import microtick  # noqa: PLC0415
+    enabled = microtick.orchestrator_enabled()
+    can_tick = by_tick(_pick(dict(r), answer))
+    tick = can_tick and (enabled or (tick_only and r["answer"] is not None))
+    if tick_only and not tick:
+        return {"did": "held", "why": held_why or "Chief acts on this answer."}, None, False, False
+    if r["answer"] is None and not tick and (why := _stale_diagnostic(r)):
+        return {"did": "stale", "why": why}, None, False, False
+    if r["answer"] is None:  # else a retry of what's recorded: it stands, and runs once (run_answers claims it)
+        settle(r, answer, via, now=tick)
+        if device:
+            r["device"] = device
+    return None, chosen(r), tick, tick and enabled
+
+
+def land(find, via, device=None, *, tick_only=False, held_why=None):
+    """Record an answer and say what became of it (deliver's results). find(records) -> (record, answer), or the result itself when
+    there's nothing to record; it runs under the lock, so what it checks still holds when the answer is written.
+    device: the paired phone it came from (phone_answers.py), None for the Mac app: the same words from another device are
+    late, not a retry, or both would have Chief act on them. tick_only: refuse instead of settling when no tick can carry it out."""
+    claimed_review = None
+    promo_done = None
+    act, tick, drain = None, False, False
+    with book() as recs:
+        found = find(recs)
+        if isinstance(found, dict):
+            return found
+        r, answer = found
+        if not tick_only:
+            _clear_stale_review_claim(r)
+        if why := _too_late(r, answer, device):
             return {"did": "stale", "why": why}
-        if r["answer"] is None and r["closed"]:
-            return {"did": "stale", "why": str(r["closed"]).removeprefix("resolved: ")}
-        if r.get("did") == "late":
-            return {"did": "stale", "why": "it was closed before you answered"}
-        claimed_review, early = _claim_review_act(r, answer, via)
-        if early is not None:
-            return early
-        if claimed_review is None:
-            if (promo := _apply_promotion_reply(r, answer, via)) is not None:
+        if not tick_only:
+            claimed_review, early = _claim_review_act(r, answer, via)
+            if early is not None:
+                return early
+            if claimed_review is None and (promo := _apply_promotion_reply(r, answer, via)) is not None:
                 promo_done = (r["id"], promo[0], promo[1])
-            else:
-                tick = by_tick(_pick(dict(r), answer)) and microtick.orchestrator_enabled()
-                if r["answer"] is None and not tick and (why := _stale_diagnostic(r)):
-                    return {"did": "stale", "why": why}
-                if r["answer"] is None:  # else a retry of what's recorded: it stands, and runs once (run_answers claims it)
-                    settle(r, answer, via, now=tick)
-                act = chosen(r)
+        if claimed_review is None and promo_done is None:
+            early, act, tick, drain = _settle_or_hold(r, answer, via, device, tick_only, held_why)
+            if early is not None:
+                return early
     if claimed_review is not None:
         return _deliver_fleet_review(*claimed_review)
     if promo_done is not None:
@@ -755,9 +788,10 @@ def deliver(message):
         return {"did": "tick", "id": rid, "said": said, "agent": False}
     if not tick:
         return {"did": "chief", "id": r["id"]}
-    with contextlib.suppress(Exception):
-        import auto  # noqa: PLC0415
-        auto.drain_microticks()  # the tick that carries it out starts now, not at the next minute's timer
+    if drain:
+        with contextlib.suppress(Exception):
+            import auto  # noqa: PLC0415
+            auto.drain_microticks()  # the tick that carries it out starts now, not at the next minute's timer
     return {"did": "tick", "id": r["id"], "said": _said(act), "agent": (act or {}).get("id") in ("tell", "fix", "verify", "fresh")}
 
 
