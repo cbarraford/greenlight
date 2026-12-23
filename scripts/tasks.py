@@ -1902,6 +1902,11 @@ def _check_task(task: dict[str, Any], rows: list[dict[str, Any]], *, full: bool,
     return line or (f"task {task['id']}: {note}" if note else None)
 
 
+def _is_reminder(task: dict[str, Any]) -> bool:
+    """A time:<iso> task: its one ping is the user's own reminder, never a question about the PR it links."""
+    return str(task.get("done_when") or "").lower().startswith("time:")
+
+
 def _about(task: dict[str, Any], rows: list[dict[str, Any]], only: list[dict[str, Any]]) -> bool:
     """Is the task about one of a micro-tick's rows (its links resolved over the whole scan, as the check will)?"""
     mine = {id(r) for r in only} | {r.get("id") for r in only}
@@ -1927,8 +1932,8 @@ def check(
 
     rows: the whole scan (last.json's rows). full: a full tick (a micro-tick never decides a workspace is gone).
     only: a micro-tick's own rows: only tasks about them are looked at. skip: rows held back (e.g. peer-driven PRs):
-    tasks about them are skipped so this host never pings about them. Every looked-at task's done_when and movement are
-    tested on the rows each tick (free); a task whose next_check passed also gets forge lookups, System One (`manual`,
+    tasks about them are skipped so this host never asks about them (a time: reminder still fires: only this host has
+    it). Every looked-at task's done_when and movement are tested on the rows each tick (free); a task whose next_check passed also gets forge lookups, System One (`manual`,
     daily) and the stall/gone check. ping(text, key, ws, kind), forge(kind, project, number, forge) -> state,
     judge(state, question) -> {value, prob} and resolve(key, why) come from orchestrate.py (left out: that part is skipped)."""
     all_recs = load()
@@ -1937,7 +1942,7 @@ def check(
     if only is not None:
         active = [t for t in active if _about(t, rows, only)]
     if skip:
-        active = [t for t in active if not _about(t, rows, skip)]
+        active = [t for t in active if _is_reminder(t) or not _about(t, rows, skip)]
     if not active:
         return []
     ts = int(time.time() if now is None else now)

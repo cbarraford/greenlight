@@ -182,6 +182,29 @@ def test_a_tick_never_acts_on_a_pr_another_host_drives(gl_home: Path, tmp_path: 
     assert pinged  # the stalled task also fires once the PR is this host's
 
 
+@pytest.mark.parametrize("in_full_send", [False, True])
+def test_a_reminder_about_a_held_pr_still_fires(gl_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, in_full_send: bool) -> None:
+    """While another host drives the PR nothing is asked about it here, but the user's own time: reminder fires on time."""
+    import peers
+    import tasks
+    wt = tmp_path / "wt-7"
+    wt.mkdir()
+    row = _row(str(wt))
+    row["mr"]["web_url"] = "https://github.com/octo/greenlight/pull/7"
+    if in_full_send:
+        fullsend.set_member(row["path"], row["name"], row["card"], True, wid=row["id"], branch="b7")
+    old = int(time.time()) - 3600 * 48
+    remind = tasks.add("Check on PR #7", links=[row["mr"]["web_url"]], done_when="time:2020-01-01T00:00:00Z", now=old)
+    watch = tasks.add("Watch PR #7", links=[row["mr"]["web_url"]], done_when="mr_merged", next_check=old, now=old)
+    pinged: list[str] = []
+    monkeypatch.setattr(peers, "driver", lambda url, since=None, refresh=False, **_kw: ("far", "drives"))
+    monkeypatch.setattr(greenlight, "ping", lambda *a, **kw: pinged.append(a[0]) or {"asked": True})
+    assert orchestrate.ours([row]) == []
+    assert orchestrate.phase_tasks([row], [row], skip=[row])["ok"]
+    assert len(pinged) == 1 and "Reminder from Chief: Check on PR #7" in pinged[0], pinged
+    assert tasks.show(remind["id"])["status"] == "done" and tasks.show(watch["id"])["status"] == "open"
+
+
 def test_audited_merge_waits_when_peer_drives_pr(gl_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """During scan, audited_merge does not kick a merge audit or escalate when another host drives the Full send PR."""
     import peers
