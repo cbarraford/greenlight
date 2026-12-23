@@ -1494,6 +1494,7 @@ extension UITestServer {
     /// tracks the press (a text field's selection) finds it. `spec`: where (viewFrame); empty: the window's middle (the orb).
     private func click(_ win: NSWindow, _ spec: String) -> String? {
         guard win.isVisible else { return "window not visible" }  // nobody clicks a hidden one
+        win.contentView?.superview?.layoutSubtreeIfNeeded()  // the title bar's controls too: the floor bar's segments change width with the floor
         let f = spec.isEmpty ? win.contentView?.frame : UITestServer.viewFrame(win, spec)
         guard let f else { return "no control: \(spec)" }
         let p = NSPoint(x: f.midX, y: f.midY), t = ProcessInfo.processInfo.systemUptime
