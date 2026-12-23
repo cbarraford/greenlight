@@ -1247,15 +1247,18 @@ def _meet(place: Path, worker: int) -> bool:
     """Wait until every worker reaches this step; False once one has died (its exit code says why)."""
     place.mkdir(parents=True, exist_ok=True)
     (place / str(worker)).touch()
+    deadline = time.monotonic() + STATE_TIMEOUT  # nobody is left to kill this process if the fuzzer itself was
     while len(os.listdir(place)) < STATE_WORKERS:
         if (place.parent / "died").exists():
             return False
+        if time.monotonic() > deadline:
+            raise TimeoutError(f"the other writers never reached step {place.name}")
         time.sleep(0.0002)
     return True
 
 
 def _state_worker(worker: int, seed: int) -> None:
-    """A writer process: wait for the start line, then run every round, then undo its first goal and member."""
+    """A writer process: run every round in step with the others, then undo its first goal and member."""
     import ade_common
     import fullsend
 
@@ -1269,8 +1272,6 @@ def _state_worker(worker: int, seed: int) -> None:
         replace(src, dst, **kw)
 
     os.replace = slow_replace
-    print("ready", flush=True)
-    sys.stdin.readline()
     together = True
     try:
         for i, ops in enumerate(rounds):
@@ -1312,9 +1313,13 @@ def _state_problems(home: Path) -> list[tuple[str, str]]:
     def lines(name: str) -> list[Any]:
         return [json.loads(x) for x in (home / name).read_text(encoding="utf-8").splitlines()]
 
+    def held(entries: dict[str, str]) -> list[str]:
+        """Each worktree's tag; one that holds another's value is named as such, so it never matches."""
+        return [Path(p).name if Path(p).name == tag else f"{Path(p).name} holding {tag}" for p, tag in entries.items()]
+
     checks: tuple[tuple[str, list[str], Callable[[], list[str]]], ...] = (
-        ("goals.json", kept, lambda: list(doc("goals.json").values())),
-        ("fullsend.json", kept, lambda: [m["name"] for m in doc("fullsend.json")["members"].values()]),
+        ("goals.json", kept, lambda: held(doc("goals.json"))),
+        ("fullsend.json", kept, lambda: held({p: m["name"] for p, m in doc("fullsend.json")["members"].items()})),
         ("last_agent.json", every, lambda: [Path(p).name for p in doc("last_agent.json")]),
         ("state/shared.json", every, lambda: doc("state/shared.json")["noted_decisions"]),
         ("decisions.jsonl", every, lambda: [r["key"] for r in lines("decisions.jsonl")]),
@@ -1333,27 +1338,19 @@ def _state_problems(home: Path) -> list[tuple[str, str]]:
 
 
 def _run_state_pass(home: Path, seed: int) -> list[tuple[str, str]]:
-    """Start the writers together, read the files while they run, then check what's left."""
+    """Start the writers, read the files while they run, then check what's left."""
     home.mkdir(parents=True)
     env = {**os.environ, "GREENLIGHT_HOME": str(home), "GREENLIGHT_MEMORY": str(home / "memory"), "GREENLIGHT_ME": "octo",
            "PYTHONPATH": str(SCRIPTS_DIR)}
-    procs = [
-        subprocess.Popen([sys.executable, "-c", STATE_WORKER.format(worker=w, seed=int(seed))],
-                         env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        for w in range(STATE_WORKERS)
-    ]
+    procs: list[subprocess.Popen[str]] = []
     torn: str | None = None
     problems: list[tuple[str, str]] = []
+    deadline = time.monotonic() + STATE_TIMEOUT
     try:
-        for p in procs:
-            assert p.stdin and p.stdout
-            p.stdout.readline()  # imported, or already dead ("")
-        for p in procs:
-            with contextlib.suppress(OSError):  # it died while importing: its exit code says so below
-                assert p.stdin
-                p.stdin.write("go\n")
-                p.stdin.flush()
-        deadline = time.monotonic() + STATE_TIMEOUT
+        procs.extend(  # one at a time: when a later one can't start, `finally` still ends the earlier ones
+            subprocess.Popen([sys.executable, "-c", STATE_WORKER.format(worker=w, seed=int(seed))],
+                             env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+            for w in range(STATE_WORKERS))
         while any(p.poll() is None for p in procs) and time.monotonic() < deadline:
             torn = torn or _torn_state(home)
             time.sleep(0.001)
@@ -1362,10 +1359,10 @@ def _run_state_pass(home: Path, seed: int) -> list[tuple[str, str]]:
             problems.append(("locks", f"writers {stuck} still blocked after {STATE_TIMEOUT:.0f} s"))
     finally:
         for p in procs:
-            if p.poll() is None:
+            if running := p.poll() is None:
                 p.kill()
             err = p.communicate()[1]
-            if p.returncode > 0:
+            if p.returncode and not running:  # below zero: a signal ended it
                 problems.append(("a writer process", (err.strip().splitlines() or [f"exit {p.returncode}"])[-1]))
     if torn:
         problems.append((torn, "a reader saw a half-written file"))

@@ -6,6 +6,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -334,11 +335,51 @@ def test_state_locks_reports_a_shared_slot_a_torn_file_and_a_stuck_writer(monkey
                         f"ade_common.set_goal = in_place\n{worker}")
     assert "half-written" in fuzz_backend.fuzz_state_locks(seed=1)[0]["summary"]
 
-    # Writers that never finish are reported and killed, not waited for.
+    # Writers that never finish, or never get past their imports, are reported and killed, not waited for.
     monkeypatch.setattr(fuzz_backend, "STATE_TIMEOUT", 0.2)
-    monkeypatch.setattr(fuzz_backend, "STATE_WORKER", "import time; print('ready', flush=True); time.sleep(60)")
+    monkeypatch.setattr(fuzz_backend, "STATE_WORKER", "import time; time.sleep(60)")
+    began = time.monotonic()
     stuck = fuzz_backend.fuzz_state_locks(seed=1)
     assert len(stuck) == 1 and "still blocked" in stuck[0]["summary"], stuck
+    assert time.monotonic() - began < 30
+
+
+def test_state_locks_reports_a_writer_killed_after_its_last_write_and_swapped_values(monkeypatch: pytest.MonkeyPatch):
+    worker = fuzz_backend.STATE_WORKER
+    monkeypatch.setattr(fuzz_backend, "STATE_WORKER", f"{worker}; import os, signal; os.kill(os.getpid(), signal.SIGKILL)")
+    killed = fuzz_backend.fuzz_state_locks(seed=1)
+    assert killed and all("exit -9" in h["summary"] for h in killed), killed
+
+    # Every value is there, but two worktrees hold each other's.
+    swap = "tag.replace('r1', 'rX').replace('r2', 'r1').replace('rX', 'r2')"
+    monkeypatch.setattr(fuzz_backend, "STATE_WORKER", "import ade_common, fullsend\n"
+                        "goal, member = ade_common.set_goal, fullsend.set_member\n"
+                        f"ade_common.set_goal = lambda path, tag: goal(path, {swap})\n"
+                        f"fullsend.set_member = lambda path, tag, *a, **k: member(path, {swap}, *a, **k)\n{worker}")
+    assert [h["where"] for h in fuzz_backend.fuzz_state_locks(seed=1)] == ["scripts/ade_common.py:set_goal", "scripts/fullsend.py:set_member"]
+
+
+def test_a_writer_that_cannot_start_ends_the_ones_already_running(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    popen, begun = subprocess.Popen, []
+
+    def third_fails(*a: Any, **k: Any) -> Any:
+        if len(begun) == 2:
+            raise OSError("no more processes")
+        begun.append(popen(*a, **k))
+        return begun[-1]
+
+    monkeypatch.setattr(fuzz_backend.subprocess, "Popen", third_fails)
+    with pytest.raises(OSError, match="no more processes"):
+        fuzz_backend._run_state_pass(tmp_path / "home", 0)
+    assert len(begun) == 2 and all(p.returncode is not None for p in begun)
+
+
+def test_a_state_writer_left_alone_ends_by_itself(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("GREENLIGHT_HOME", str(tmp_path))
+    monkeypatch.setenv("PYTHONPATH", str(fuzz_backend.SCRIPTS_DIR))
+    code = "import fuzz_backend; fuzz_backend.STATE_TIMEOUT = 0.3; fuzz_backend._state_worker(0, 0)"
+    left = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=30)
+    assert left.returncode == 1 and "never reached step 0-0" in left.stderr
 
 
 def test_smoke_runs_the_fast_suites_on_each_seed(gl_home: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):

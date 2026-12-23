@@ -47,9 +47,10 @@ Counts = dict[str, int]
 
 
 def measure(args: tuple[str, ...]) -> Counts:
-    """One benchmark's operation counts; a benchmark that prints several rows has them summed."""
+    """One benchmark's operation counts; a benchmark that prints several rows has them summed. Its temp home is always in
+    /tmp: resolving a path stats every folder above it, so a deep TMPDIR (a Mac's) would count as extra work."""
     run = subprocess.run([sys.executable, str(ROOT / "tests" / args[0]), "--runs", "1", *args[1:]],
-                         capture_output=True, text=True, timeout=TIMEOUT)
+                         capture_output=True, text=True, timeout=TIMEOUT, env={**os.environ, "TMPDIR": "/tmp"})  # noqa: S108 - the benchmark makes its own private folder there
     if run.returncode:
         raise RuntimeError(f"exit {run.returncode}: {run.stderr.strip()[-1500:]}")
     total: Counts = {}

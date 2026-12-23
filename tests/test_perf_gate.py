@@ -34,6 +34,15 @@ def test_update_then_gate_catches_extra_work(tmp_path, monkeypatch, capsys):
     assert "PERF FAIL: one workspace's details: lines" in err and "--update" in err
 
 
+def test_counts_do_not_depend_on_how_deep_the_temp_folder_is(tmp_path, monkeypatch):
+    args = perf_gate.CASES["one workspace's details"]
+    here = perf_gate.measure(args)
+    deep = tmp_path / "a/b/c/d/e/f/g/h"
+    deep.mkdir(parents=True)
+    monkeypatch.setenv("TMPDIR", str(deep))
+    assert perf_gate.measure(args)["files"] == here["files"]
+
+
 def test_committed_baseline_covers_every_case():
     saved = json.loads(perf_gate.BASELINE.read_text())
     assert saved["cases"].keys() == perf_gate.CASES.keys()
