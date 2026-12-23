@@ -2711,8 +2711,8 @@ def _saved_scan():
     good = {k: v for k, v in raw.items() if k not in _SCAN_TYPES or isinstance(v, _SCAN_TYPES[k])}
     by_id: dict[str, Any] = {}
     for r in map(_unhide, good.get("rows") or []):
-        if _typed_row(r):
-            by_id.setdefault(r["id"], r)  # a second row with the same id may stand where another workspace's was
+        if _typed_row(r) and (r["id"] not in by_id or _showable(r) and not _showable(by_id[r["id"]])):
+            by_id[r["id"]] = r  # a second row with the same id may stand where another workspace's was: one stays, the file isn't whole
     good["rows"] = list(by_id.values())
     if not 0 <= good.get("ts", 0) < 1e11:  # a time no clock can show
         del good["ts"]

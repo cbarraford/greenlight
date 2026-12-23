@@ -327,6 +327,20 @@ def test_a_row_saved_twice_hides_no_workspace(home, fresh_secs):
 
 
 @pytest.mark.parametrize("home", ["2026-12"], indirect=True)
+def test_of_two_rows_with_one_id_the_whole_one_is_read(home, monkeypatch):
+    import greenlight
+    home.run("greenlight", "scan")
+    good = home.json("last.json")
+    monkeypatch.setattr(greenlight, "STATE", home.path)
+    row = good["rows"][0]
+    for twice in ([{"id": row["id"]}, row], [row, {"id": row["id"]}]):
+        (home.path / "last.json").write_text(json.dumps(good | {"rows": [*twice, *good["rows"][1:]]}))
+        saved, whole = greenlight._saved_scan()
+        assert (saved["rows"], whole) == (good["rows"], False)
+        assert set(greenlight._previous_scan()[1]) == {r["id"] for r in good["rows"]}
+
+
+@pytest.mark.parametrize("home", ["2026-12"], indirect=True)
 def test_a_patch_with_another_workspaces_row_hides_none(home):
     home.run("greenlight", "scan")
     good = home.json("last.json")
@@ -605,8 +619,7 @@ def test_an_empty_collection_is_damage_not_unset():
     import auto
     whole = {"schedule": "* * * * *", "prompt": "p"}
     for field in ("cwd", "precheck", "provider", "model", "effort", "timeout", "kind"):
-        unset = (None, "") if field == "kind" else (None, "", False, 0)
-        assert all(auto.runnable(whole | {field: v}) for v in unset), field
+        assert all(auto.runnable(whole | {field: v}) for v in (None, "", False, 0)), field
         assert all(auto.faults(whole | {field: odd}) == [field] for odd in ([], {})), field
 
 

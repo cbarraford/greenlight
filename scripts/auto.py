@@ -119,7 +119,7 @@ def faults(a):
     orch = a.get("kind") == "orchestrator"  # it has no prompt, and ignores the agent's fields
     return [k for k, ok in (
         ("schedule", valid_cron(a.get("schedule"))),
-        ("kind", a.get("kind") is None or isinstance(a["kind"], str)),
+        ("kind", a.get("kind") in (None, False) or isinstance(a["kind"], str)),
         ("prompt", orch or bool(a.get("prompt")) and _text(a["prompt"])),
         ("cwd", _unset_or_text(a.get("cwd"), "surrogateescape")),  # a folder's name may not be UTF-8
         ("precheck", _unset_or_text(a.get("precheck"))),
