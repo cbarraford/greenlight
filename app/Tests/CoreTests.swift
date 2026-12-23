@@ -109,7 +109,7 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     responder = { _, _, _ in ([], 255) }; mainC.testHost(); let h255 = mainC.hostCheck
     responder = { _, _, _ in ([], 1) }; mainC.testHost(); let hMiss = mainC.hostCheck
     check("core: testHost formats ok/nopy/oldpy/ssh/missing states",
-          hOk.contains("ready") && hNoPy.contains("no python3") && hOldPy.contains("older than 3.12") && h255.contains("BatchMode") && hMiss.contains("Clone"))
+          hOk.contains("ready") && hNoPy.contains("no python3") && hOldPy.contains("older than 3.12") && h255.contains("without asking anything") && hMiss.contains("Clone"))
 
     responder = { _, _, _ in ([#"{"schedule":"*/15 * * * *","enabled":true}"#], 0) }
     mainC.loadGreenlightEvery()
