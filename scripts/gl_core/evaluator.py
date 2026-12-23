@@ -369,7 +369,9 @@ def full_send_may_merge(ws: dict[str, Any], mr: dict[str, Any], proj: str, check
     main = gl.repo_main(proj)
     trust_mod = gl._mod("trust")
     snap, ok = trust_mod.trusted(main) if main else (None, False)
-    return not (snap and not ok and trust_mod.LIFECYCLE in (snap.get("files") or {}))
+    held = snap and not ok and ((snap.get("lifecycle") or trust_mod.LIFECYCLE) in (snap.get("files") or {})
+                                or (snap.get("config") or {}).get("lifecycle"))  # a custom lifecycle.doc, or the config's knobs
+    return not held
 
 
 def _check_custom_check(name: str, req: str, want: str, own: str, mr: dict[str, Any] | None) -> tuple[str, str, Any] | None:

@@ -36,7 +36,7 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _gl import apple_common, state_io  # noqa: E402
+from _gl import apple_common, repo_config, state_io  # noqa: E402
 import diag  # noqa: E402
 
 DEFAULT_DEVICE = "iPhone 16"
@@ -179,33 +179,16 @@ def _git_main_checkout(path: Path) -> Path | None:
 
 
 def _read_greenlight_json(root: Path) -> dict[str, Any]:
-    cfg_path = root / ".greenlight.json"
-    if not cfg_path.is_file() or cfg_path.is_symlink():
-        return {}
-    try:
-        if cfg_path.stat().st_size > 16384:
-            return {}
-        raw = json.loads(cfg_path.read_text())
-        return raw if isinstance(raw, dict) else {}
-    except (OSError, ValueError):
-        return {}
+    """The repo's own config files in root (.greenlight/config.json over the legacy .greenlight.json), {} for none:
+    _gl/repo_config.py. Detection reads this, never your global config, so a global ios section marks no repo."""
+    return repo_config.read_repo(root) or {}
 
 
 def load_ios_config(ws_path: str | Path) -> dict[str, Any]:
-    """Merge global config.json `ios`, main checkout `.greenlight.json` `ios`, and worktree `.greenlight.json` `ios`."""
+    """The `ios` section as it applies (_gl/repo_config.py section): the main checkout's files, the worktree's, your
+    config.json `ios` (only what you set), your per-repo override, then GREENLIGHT_IOS_HOST."""
     root = Path(ws_path).resolve()
-    merged: dict[str, Any] = {}
-    global_cfg = _load_json(gl_home() / "config.json", {})
-    if isinstance(global_cfg, dict) and isinstance(global_cfg.get("ios"), dict):
-        merged.update(global_cfg["ios"])
-    main = _git_main_checkout(root)
-    if main and main.resolve() != root:
-        main_ios = _read_greenlight_json(main).get("ios")
-        if isinstance(main_ios, dict):
-            merged.update(main_ios)
-    local_ios = _read_greenlight_json(root).get("ios")
-    if isinstance(local_ios, dict):
-        merged.update(local_ios)
+    merged = repo_config.section("ios", root, _git_main_checkout(root))
     if env_host := os.environ.get("GREENLIGHT_IOS_HOST", "").strip():
         merged["mac_host"] = env_host
     return merged
@@ -412,14 +395,7 @@ def inspect_project(ws_path: str | Path = ".", *, include_all_schemes: bool = Tr
     local_gl = _read_greenlight_json(root)
     main = _git_main_checkout(root)
     main_gl = _read_greenlight_json(main) if main and main.resolve() != root else {}
-    global_cfg = _load_json(gl_home() / "config.json", {})
-    cfg: dict[str, Any] = {}
-    if isinstance(global_cfg, dict) and isinstance(global_cfg.get("ios"), dict):
-        cfg.update(global_cfg["ios"])
-    if isinstance(main_gl.get("ios"), dict):
-        cfg.update(main_gl["ios"])
-    if isinstance(local_gl.get("ios"), dict):
-        cfg.update(local_gl["ios"])
+    cfg = repo_config.section("ios", root, main)
     if env_host := os.environ.get("GREENLIGHT_IOS_HOST", "").strip():
         cfg["mac_host"] = env_host
     found = _find_xcode_containers(root)

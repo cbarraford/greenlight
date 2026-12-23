@@ -406,7 +406,7 @@ def _repair_brief(r, card, handoff):
             f"Original goal: {r.get('goal') or mr.get('title') or ''}\n"
             f"{repair.get('source', 'Diff re-review')} evidence: {repair['summary']}\n{instruction}{push}\n"
             "Stop after this repair. Do not record a verification verdict or merge. Independent verification follows.\n"
-            f"Follow {_lifecycle_ref(doc)} and the repository rules.\n{doc.get('rules') or ''}\n"
+            f"Follow {_lifecycle_ref(doc)} and the repository rules.\n{doc.get('rules') or ''}{_repo_brief_note(r)}\n"
             f"{handoff}\n{ws_state.brief(card)}" + _lost_question(r))
 
 
@@ -428,6 +428,26 @@ def _lost_question(r, any_state=False):
     return ("\n\nThe last agent here stopped to ask the user this, and its session ended before an answer reached it:\n"
             f"> {q}\nIf the user's answer isn't in this brief, ask it again with the AskUserQuestion tool (agy: ask_question; in plain text, ending your last message on the question, if you have neither) and act on the answer; don't guess."
             + (LOST_STEP_QUESTION if member else ""))
+
+
+def _repo_brief_note(r):
+    """The repo's own words for every dispatched agent: your per-repo prompts.dispatch override, else the repo's
+    approved prompts.dispatch (or .greenlight/prompts/dispatch.md); "" for none."""
+    proj = r.get("project")
+    if not proj:
+        return ""
+    try:
+        greenlight.seed_row_main(r)
+        from _gl import repo_config  # noqa: PLC0415
+
+        own_prompts = repo_config.override_for(greenlight.repo_main(proj), proj).get("prompts")
+        if isinstance(own_prompts, dict) and isinstance(own_prompts.get("dispatch"), str):
+            note = own_prompts["dispatch"].strip() or None
+        else:
+            note = greenlight.repo_prompt(proj, "dispatch")
+    except Exception:  # noqa: BLE001 - a repo note never blocks a dispatch
+        note = None
+    return f"\n\nThe repo's notes for agents:\n{note}" if note else ""
 
 
 def brief(r, card, handoff=""):
@@ -467,7 +487,8 @@ def brief(r, card, handoff=""):
         body = BRIEF.format(goal=r.get("goal") or mr.get("title") or nxt["action"], name=r["name"], project=r.get("project"),
                             lifecycle=_lifecycle_ref(doc), custom_hint=_custom_hint(doc),
                             step=nxt["step"], action=nxt["action"], url=mr.get("web_url") or "(none yet)",
-                            extra=_pin_push(r, extra), rules=_pin_push(r, _brief_rules(doc, fullsend.is_member(r))), repo_rules=f"\n\nThe repo's standing rules:\n{doc['rules']}" if doc["rules"] else "")
+                            extra=_pin_push(r, extra), rules=_pin_push(r, _brief_rules(doc, fullsend.is_member(r))), repo_rules=(f"\n\nThe repo's standing rules:\n{doc['rules']}" if doc["rules"] else ""))
+    body += _repo_brief_note(r)
     if nxt["step"] == "ci_green" and (card.get("ci_receipts") or {}):
         receipts = card["ci_receipts"]
         if any((rec := receipts.get(ci_intel.job_ref(j)[1])) and rec.get("status") in ("reserved", "unknown")
@@ -521,7 +542,7 @@ def _fix_prompt(r, m):
     if m.get("own") and not member:
         return m.get("auto") or m["prompt"]
     import prompt_store  # noqa: PLC0415
-    gates = prompt_store.FULL_SEND_AUTO if member else prompt_store._effective_autorun().get(m.get("repo"), {})
+    gates = prompt_store.FULL_SEND_AUTO if member else prompt_store.autorun_for(prompt_store._effective_autorun(), m.get("repo"), r.get("project"))
     g = gates.get(m["kind"])
     g = g if isinstance(g, int) and 0 <= g < len(prompt_store.AUTO[m["kind"]][1]) else 1
     text = m.get("auto") or prompt_store.auto_prompt(m["kind"], g, m["prompt"])
@@ -604,7 +625,7 @@ def may_push(r):
                 and (r.get("next") or {}).get("owner") != "parked" and not (intents.get("is_held") or intents.get("is_parked"))
                 and not greenlight.publish_stop(r, mr))  # the gate's reading: a title with "(parked)" can't hide your own
     import prompt_store  # noqa: PLC0415
-    picked = prompt_store._effective_autorun().get((r.get("project") or "").rsplit("/", 1)[-1], {})
+    picked = prompt_store.autorun_for(prompt_store._effective_autorun(), (r.get("project") or "").rsplit("/", 1)[-1], r.get("project"))
     return not any(picked.get(k) == 0 for k in ("ci", "conflicts", "threads", "verify"))
 
 

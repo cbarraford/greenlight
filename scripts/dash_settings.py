@@ -70,7 +70,7 @@ def _handle_autorun(op: str, arg: str, stdin: str) -> dict[str, Any]:
     else:
         a = prompt_store.autorun()
     return {
-        "on": a.get(arg, {}),
+        "on": prompt_store.autorun_for(a, arg),
         "kinds": [{"kind": k, "when": w, "gates": [g for g, _ in gs]} for k, (w, gs) in prompt_store.AUTO.items()],
     }
 
@@ -119,8 +119,99 @@ def _handle_lifecycle(op: str, arg: str, stdin: str, *, lifecycle_key_fn, find_r
     return {
         **doc,
         "builtins": greenlight.BUILTIN,
-        "host_info": greenlight.resolve_repo_host(arg, path=find_repo_path_fn(arg), opts=doc["options"]),
+        "host_info": greenlight.resolve_repo_host(arg, path=find_repo_path_fn(arg)),
     }
+
+
+_CFG_KEY_RE = re.compile(r"[\w-]{1,64}(?:\.[\w-]{1,64}){0,3}")
+
+
+def _choose_override_stem(key: str, reset: bool, proj: str, main: str | None) -> tuple[str, tuple[str, ...]]:
+    """Pick (target_stem, fallback_stems) for repo-config-set: hooks and ambiguous paths go to by-host/<host_stem>,
+    regular keys go to <org>__<repo> (unless by-host/ already defines that key); reset searches all layers top-down, for
+    a hook only the ones it's read from (another repository's hook may be in the rest)."""
+    from _gl import repo_config  # noqa: PLC0415
+
+    all_stems = repo_config.hook_stems(main) if reset and key in repo_config.HOOKS else repo_config.stems(proj, main=main)
+    if not all_stems:
+        raise ValueError(f"{proj or 'repo'}: cannot resolve an unambiguous override file without a local git remote")
+    if reset:
+        return all_stems[0], tuple(all_stems[1:])
+    host_ref = all_stems[0] if all_stems[0].startswith(f"{repo_config.HOST_DIR}/") else ""
+    if key in repo_config.HOOKS:
+        if not host_ref:
+            raise ValueError(f"{key}: a setup/teardown override requires a git remote")
+        return host_ref, ()
+    if host_ref:
+        hf = repo_config.override_path(host_ref)
+        if hf.is_file():
+            hobj, _ = repo_config.read_file(hf)
+            if isinstance(hobj, dict) and repo_config.has_key(hobj, key):
+                return host_ref, ()
+    if q := repo_config.unambiguous_qualified_stem(proj):
+        return q, ()
+    return (host_ref or all_stems[0]), ()
+
+
+def _handle_repo_config(op: str, arg: str, stdin: str, *, lifecycle_key_fn, find_repo_path_fn) -> dict[str, Any]:
+    """Settings › Repositories › Config: each key of the repo's checked-in .greenlight/config.json (and .greenlight.json),
+    its effective value and where it came from; repo-config-set overrides one key for you, or resets it
+    ({"key", "value"} or {"key", "reset": true} on stdin), in $GREENLIGHT_HOME/repos/<org>__<repo>.json
+    (and $GREENLIGHT_HOME/repos/by-host/<host>__<org>__<repo>.json for hooks/host-specific overrides). Replies carry this
+    checkout's "identity"; repo-config-mirror is the same edit copied from a server, refused unless its "identity" matches."""
+    import trust  # noqa: PLC0415
+    from _gl import repo_config  # noqa: PLC0415
+
+    if not lifecycle_key_fn(arg):
+        return {"error": "bad repo"}
+    try:
+        main = find_repo_path_fn(arg)
+    except ValueError as e:
+        return {"error": str(e)[:300]}
+    proj = repo_config.canonical_project(main, None if "/" in arg else arg) or arg  # the checkout's own spelling of org/repo
+    warn: list[str] = []
+    identity = repo_config.mirror_identity(main)
+    if op in ("repo-config-set", "repo-config-mirror"):
+        try:
+            req = json.loads(stdin or "{}")
+        except ValueError:
+            req = None
+        if not isinstance(req, dict) or not isinstance(req.get("key"), str) or not _CFG_KEY_RE.fullmatch(req["key"]):
+            return {"error": "send {\"key\": \"section.name\", \"value\": …} or {\"key\": …, \"reset\": true}"}
+        if op == "repo-config-mirror" and (not identity or req.get("identity") != identity):
+            return {"error": "Cannot verify that this Mac has the same repository. No local changes made."}
+        reset = req.get("reset") is True
+        try:
+            stem, fb_stems = _choose_override_stem(req["key"], reset, proj, main)
+            _, warn = repo_config.set_override(stem, req["key"], req.get("value"), reset=reset, fallback_stems=fb_stems)
+        except ValueError as e:
+            return {"error": str(e)[:300]}
+    elif op != "repo-config-get":
+        return {"error": f"no op {op}"}
+    snap, ok = trust.trusted(main) if main else (None, False)
+    try:
+        doc = greenlight.lifecycle_doc(proj or arg)
+    except (OSError, ValueError):
+        doc = {"options": {}, "source": ""}
+    short = (proj or arg).rsplit("/", 1)[-1]
+    own_prompts = {
+        k: txt
+        for k in prompt_store.KINDS
+        if (pf := prompt_store.own_prompt(short, k)).is_file() and (txt := pf.read_text().strip())
+    }
+    prefix = f"{trust.PROMPTS}/"
+    repo_prompt_files = {
+        rel[len(prefix):-3]: text.strip()
+        for rel, text in ((snap or {}).get("files") or {}).items()
+        if rel.startswith(prefix) and rel.endswith(".md") and text.strip()
+    }
+    out = repo_config.explain(
+        main, proj, trusted=ok, opts=doc.get("options") or {}, opts_yours=doc.get("source") == "yours",
+        opts_whole=greenlight.own_options(doc),
+        prompt_kinds=(*prompt_store.KINDS, "dispatch"), autorun=prompt_store.autorun().get(Path(main).name if main and "/" in arg else arg),
+        own_prompts=own_prompts, repo_prompt_files=repo_prompt_files,
+    )
+    return {"repo": arg, "path": main or "", "identity": identity, **out, **({"set_warnings": warn} if warn else {})}
 
 
 def _handle_instructions(op: str, stdin: str) -> dict[str, Any]:
@@ -183,6 +274,8 @@ def settings(
         return _handle_autorun(op, arg, stdin)
     if op.startswith("lifecycle-"):
         return _handle_lifecycle(op, arg, stdin, lifecycle_key_fn=lifecycle_key_fn, find_repo_path_fn=find_repo_path_fn)
+    if op in ("repo-config-get", "repo-config-set", "repo-config-mirror"):
+        return _handle_repo_config(op, arg, stdin, lifecycle_key_fn=lifecycle_key_fn, find_repo_path_fn=find_repo_path_fn)
     if op in ("chat-allow-list", "chat-allow-rm"):
         import chief_perms  # noqa: PLC0415
         if op == "chat-allow-rm":

@@ -43,6 +43,7 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import diag  # noqa: E402
 import ios  # noqa: E402
+from _gl import repo_config  # noqa: E402
 import verify_grade  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
@@ -131,21 +132,11 @@ def drop_record(ws_path: str | Path) -> dict[str, Any] | None:
 
 
 def load_web_config(ws_path: str | Path) -> dict[str, Any]:
-    """Merge global config.json `web`, the main checkout's `.greenlight.json` `web`, then the worktree's."""
+    """The `web` section as it applies (_gl/repo_config.py section): the main checkout's files, the worktree's, your
+    config.json `web` (only what you set), then your per-repo override."""
     root = Path(ws_path).resolve()
-    merged: dict[str, Any] = {}
-    global_cfg = ios._load_json(ios.gl_home() / "config.json", {})
-    if isinstance(global_cfg, dict) and isinstance(global_cfg.get("web"), dict):
-        merged.update(global_cfg["web"])
     main = ios._git_main_checkout(root) if root.is_dir() else None
-    if main and main.resolve() != root:
-        mcfg = ios._read_greenlight_json(main)
-        if isinstance(mcfg.get("web"), dict):
-            merged.update(mcfg["web"])
-    lcfg = ios._read_greenlight_json(root)
-    if isinstance(lcfg.get("web"), dict):
-        merged.update(lcfg["web"])
-    return merged
+    return repo_config.section("web", root, main)
 
 
 def _read_package_json(root: Path) -> dict[str, Any]:

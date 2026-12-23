@@ -988,6 +988,7 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
         if r.contains("lifecycle-") { return ([#"{"stages":[{"key":"ci","req":"ci","done":"ci"}],"options":{},"rules":"","intro":"","source":"default","builtins":{"ci":"CI"}}"#], 0) }
         if r.contains("autorun-") { return ([#"{"on":{"ci":0},"kinds":[{"kind":"ci","when":"fail","gates":["a"]}]}"#], 0) }
         if r.contains("prompt-") { return ([#"{"kind":"review","text":"Mine","default":"Def","own":true,"vars":["mr"]}"#], 0) }
+        if r.contains("repo-config-") { return ([#"{"keys":[{"key":"name","value":"Widgets","source":"repo","kind":"text","repo":"Widgets"},{"key":"appearance.theme","value":"night","source":"repo","kind":"enum","choices":["forest","night","phosphor"],"repo":"night"}],"warnings":[],"files":[".greenlight/config.json"]}"#], 0) }
         return ([], 0)
     }
     let rs = RulesStore()
@@ -1005,6 +1006,145 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     let removedOk = removedNote == "" && !rs.repos.contains("widgets") && rs.repoPaths["widgets"] == nil
         && rs.repoCheckouts["widgets"] == nil && rs.repo.isEmpty
         && (removedStdin.last?.contains("/srv/widgets") ?? false) && (removedStdin.last?.contains("acme/widgets") ?? false)
+
+    // 11b. RepoConfigKey decoding/text (CFBoolean vs NSNumber int), RulesStore.gotConfig/setConfig, sequence guard, draft preservation & error/mirror status
+    let numKey = RepoConfigKey(["key": "k", "value": NSNumber(value: 1), "source": "repo", "kind": "text"])
+    let boolKey = RepoConfigKey(["key": "b", "value": NSNumber(value: true), "source": "repo", "kind": "bool"])
+    let nullKey = RepoConfigKey(["key": "n", "value": NSNull(), "source": "unset", "kind": "text"])
+    check("repo-config: RepoConfigKey.text distinguishes CFBoolean from NSNumber int and formats null",
+          numKey.value == "1" && boolKey.value == "true" && nullKey.value == "")
+
+    let lookKey = RepoConfigKey(["key": "look", "kind": "json", "source": "you", "value": ["dark": ["accent": "#c0ffee", "strip": "#112233"]],
+                                 "repo": ["dark": ["strip": "#112233"]], "yours": ["dark": ["accent": "#c0ffee"]]])
+    let repoLook = RepoConfigKey(["key": "look", "kind": "json", "source": "repo", "value": ["strip": "#112233"], "repo": ["strip": "#112233"]])
+    check("repo-config: a layered object shows what's in use, and its field edits only your part",
+          lookKey.editable == ##"{"dark":{"accent":"#c0ffee"}}"## && lookKey.value.contains("strip") && repoLook.editable.isEmpty && numKey.editable == "1")
+
+    var pendingCfgDone: ((RPCResult) -> Void)?
+    var deferReset = false
+    var pendingResetDone: ((RPCResult) -> Void)?
+    final class CfgExec: RemoteExecutor {
+        let onRun: (String, String, String, @escaping (RPCResult) -> Void) -> Void
+        init(_ onRun: @escaping (String, String, String, @escaping (RPCResult) -> Void) -> Void) { self.onRun = onRun }
+        @discardableResult
+        func run(_ remote: String, on h: String, stdin: String, mux: Bool, onFinish: @escaping (RPCResult) -> Void) -> Process {
+            onRun(remote, h, stdin, onFinish); return Process()
+        }
+        @discardableResult
+        func stream(_ remote: String, on h: String, stdin: String, mux: Bool, keepStdin: Bool,
+                    onReplace: ((Process) -> Void)?, onLine: @escaping (String) -> Void,
+                    onFinish: @escaping (RPCResult) -> Void) -> Process {
+            onFinish(RPCResult(stdout: "", exitCode: 0)); return Process()
+        }
+    }
+    var mirrorWrites = [[String: Any]]()
+    let cfgExec = CfgExec { cmd, h, stdin, done in
+        if cmd.contains("host-set") {
+            done(RPCResult(stdout: #"{"error":"host-set refused"}"#, exitCode: 0))
+            return
+        }
+        if cmd.contains("repo-config-get") {
+            pendingCfgDone = done
+            return
+        }
+        if cmd.contains("repo-config-mirror") && h == "local" {
+            mirrorWrites.append((try? JSONSerialization.jsonObject(with: Data(stdin.utf8))) as? [String: Any] ?? [:])
+            done(RPCResult(stdout: #"{"error":"disk full"}"#, exitCode: 0))
+            return
+        }
+        if cmd.contains("repo-config-set") {
+            if h == "local" {
+                mirrorWrites.append([:])
+                done(RPCResult(stdout: #"{"error":"unguarded local write"}"#, exitCode: 0))
+                return
+            }
+            if deferReset && stdin.contains("\"reset\":true") {
+                pendingResetDone = done
+                return
+            }
+            if stdin.contains("\"pink\"") {
+                done(RPCResult(stdout: #"{"error":"appearance.theme: expected one of forest, night, phosphor"}"#, exitCode: 0))
+                return
+            }
+            if stdin.contains("\"reset\":true") {
+                if stdin.contains("\"key\":\"host\"") {
+                    done(RPCResult(stdout: #"{"identity":"github.com/acme/widgets","keys":[{"key":"host","value":"","source":"unset","kind":"text"}],"warnings":[],"files":[".greenlight/config.json"]}"#, exitCode: 0))
+                    return
+                }
+                if stdin.contains("\"key\":\"shared\"") {
+                    done(RPCResult(stdout: #"{"identity":"","keys":[{"key":"shared","value":"s","source":"you","kind":"text","yours":"s"}],"warnings":[],"files":[".greenlight/config.json"]}"#, exitCode: 0))
+                    return
+                }
+                done(RPCResult(stdout: #"{"keys":[{"key":"name","value":"Widgets","source":"repo","kind":"text","repo":"Widgets"}],"warnings":[],"files":[".greenlight/config.json"]}"#, exitCode: 0))
+                return
+            }
+            done(RPCResult(stdout: #"{"identity":"github.com/acme/widgets","keys":[{"key":"name","value":"Mine","source":"you","kind":"text","repo":"Widgets","yours":"Mine"},{"key":"host","value":"devbox","source":"you","kind":"text","yours":"devbox"}],"warnings":[],"files":[".greenlight/config.json"]}"#, exitCode: 0))
+            return
+        }
+        done(RPCResult(stdout: "{}", exitCode: 0))
+    }
+    let rsCfg = RulesStore(executor: cfgExec)
+    rsCfg.targetHost = "devbox.example"
+    rsCfg.mirrorLocal = false
+    rsCfg.pick("widgets")
+    let staleGet = pendingCfgDone
+    rsCfg.cfgDraft["name"] = "Typed While Saving"
+    rsCfg.setConfig("name", "Mine", raw: true)
+    let keptNewerDraft = rsCfg.cfgDraft["name"] == "Typed While Saving" && rsCfg.cfgKeys.first(where: { $0.key == "name" })?.value == "Mine"
+    // Stale repo-config-get landing after setConfig must NOT clobber newer cfgKeys
+    staleGet?(RPCResult(stdout: #"{"keys":[{"key":"name","value":"Stale","source":"repo","kind":"text"}],"warnings":[],"files":[]}"#, exitCode: 0))
+    let seqGuarded = rsCfg.cfgKeys.first(where: { $0.key == "name" })?.value == "Mine"
+    rsCfg.setConfig("appearance.theme", "pink", raw: true)
+    let errShown = rsCfg.status.contains("expected one of")
+    rsCfg.setConfig("host", nil)
+    let dropMsg = rsCfg.status == "Dropped your host override."
+    rsCfg.setConfig("name", nil)
+    let resetMsg = rsCfg.status == "Reset name to the repo's."
+    rsCfg.setConfig("shared", nil)
+    let sharedMsg = rsCfg.status == "Dropped this repo's shared override; a shared override still applies."
+    // Typing a replacement while a reset RPC is in flight must not be wiped when the reset completes
+    deferReset = true
+    rsCfg.cfgDraft["name"] = "Old Draft"
+    rsCfg.setConfig("name", nil)
+    rsCfg.cfgDraft["name"] = "Replacement Typed During Reset"
+    pendingResetDone?(RPCResult(stdout: #"{"keys":[{"key":"name","value":"Widgets","source":"repo","kind":"text","repo":"Widgets"}],"warnings":[],"files":[".greenlight/config.json"]}"#, exitCode: 0))
+    let keptResetDraft = rsCfg.cfgDraft["name"] == "Replacement Typed During Reset"
+    deferReset = false
+    // Remote host local mirror failure surfaces in status
+    rsCfg.mirrorLocal = true
+    rsCfg.setConfig("name", "Mine", raw: true)
+    let mirrorWarn = rsCfg.status.contains("Local mirror failed: disk full")
+    check("repo-config: local copy includes server identity and edit", mirrorWrites.count == 1 &&
+          mirrorWrites[0]["identity"] as? String == "github.com/acme/widgets" && mirrorWrites[0]["value"] as? String == "Mine")
+    rsCfg.setConfig("host", nil)
+    check("repo-config: reset carries the same identity", mirrorWrites.count == 2 &&
+          mirrorWrites[1]["identity"] as? String == "github.com/acme/widgets" && mirrorWrites[1]["reset"] as? Bool == true)
+    rsCfg.setConfig("name", nil)
+    check("repo-config: missing server identity skips reset", mirrorWrites.count == 2 && rsCfg.status.contains("Local mirror skipped"))
+    rsCfg.setConfig("shared", nil)
+    check("repo-config: empty server identity skips reset", mirrorWrites.count == 2 && rsCfg.status.contains("shared override still applies. Local mirror skipped"))
+    // A repo this host can't show the config of: its reason belongs to the Config tab, not to the status every tab shows
+    rsCfg.pick("widgets")
+    pendingCfgDone?(RPCResult(stdout: #"{"error":"widgets: no checkout of it on this host"}"#, exitCode: 0))
+    let cfgErrKept = rsCfg.cfgError.contains("no checkout") && rsCfg.status == "" && rsCfg.cfgKeys.isEmpty
+    rsCfg.setHost("mac")  // fails: said beside the refusal, never instead of it or hidden by it
+    let bothShown = rsCfg.cfgStatus == "host-set refused" && rsCfg.cfgError.contains("no checkout")
+    rsCfg.status = rsCfg.cfgError  // the host is offline: every call gives the one reason
+    check("repo-config: a refusal and another setting's error both show, the same reason only once", bothShown && rsCfg.cfgStatus == "")
+    let olderCfgDone = pendingCfgDone  // answered already: its refusal again stands for one that lands late
+    rsCfg.pick("widgets")
+    pendingCfgDone?(RPCResult(stdout: #"{"keys":[{"key":"name","value":"Fresh","source":"repo","kind":"text"}],"warnings":[],"files":[]}"#, exitCode: 0))
+    olderCfgDone?(RPCResult(stdout: #"{"error":"widgets: late"}"#, exitCode: 0))
+    check("repo-config: a config the host can't show says why in its own tab only, never over a newer answer",
+          cfgErrKept && rsCfg.cfgError == "" && rsCfg.cfgKeys.first?.value == "Fresh")
+    rsCfg.pick("widgets")
+    let widgetsDone = pendingCfgDone
+    rsCfg.pick("gadgets")
+    widgetsDone?(RPCResult(stdout: #"{"error":"widgets: late"}"#, exitCode: 0))
+    check("repo-config: a late refusal never shows for another repo", rsCfg.cfgError == "")
+    rsCfg.pick("widgets")
+    check("repo-config: RulesStore setConfig guards order, preserves newer drafts, surfaces errors & mirror failures",
+          keptNewerDraft && seqGuarded && errShown && dropMsg && resetMsg && sharedMsg && keptResetDraft && mirrorWarn)
     _ = (mainC.localShown, mainC.hostPending, mainC.shortcut, mainC.pasteFiles())
     mainC.dockIcon = "Default"
     // Legacy gemini-4-neon migration on session 0 (uses isolated unittest UserDefaults)

@@ -962,6 +962,17 @@ def verify_repo_subviews(ui: uitest.UITestSession, left: float, shot_dir: Path |
             shot = shot_dir / f"settings-repo-prompts-{SETTINGS_MIN_W}.png"
             assert ui.screenshot(shot, window="settings")["width"] == SETTINGS_MIN_W, shot.name
             assert_png(shot)
+        # Config tab (.greenlight/config.json effective values & overrides)
+        assert ui.action("openSettings", path="widgets/config")["ok"]
+        deadline = time.time() + 10
+        while (r := ui.action("settingsFit"))["fields"] < 3 and time.time() < deadline:
+            time.sleep(0.3)
+        assert r["fields"] >= 3, (f"repo config tab did not load ({how})", r)
+        settings_fit(ui, left, f"Repositories › widgets config ({how})")
+        if shot_dir:
+            shot = shot_dir / f"settings-repo-config-{SETTINGS_MIN_W}.png"
+            assert ui.screenshot(shot, window="settings")["width"] == SETTINGS_MIN_W, shot.name
+            assert_png(shot)
         # Add repository form (Project picker + New project… button)
         assert ui.action("openSettings", path="+")["ok"]
         time.sleep(0.3)
@@ -1067,12 +1078,20 @@ def verify_settings_controls(ui: uitest.UITestSession, shot_dir: Path) -> None:
     assert ui.action("openSettings", tab="Projects")["ok"]
     wait_for_settings("empty Projects has no form", lambda s: s["tab"] == "Projects" and s["paneKeys"] == len(SETTINGS_PANES) and not s["formKeys"])
     assert ui.action("openSettings", path="widgets/stages")["ok"]
-    closed = wait_for_settings("built-in stages loaded", lambda s: s["tab"] == "Repositories" and s["formKeys"] >= 10 and s["switches"] >= 4)
+    # all 13: Save and the host picker are off until every call is back, and a click by index before that means another stage after it
+    closed = wait_for_settings("built-in stages loaded", lambda s: s["tab"] == "Repositories" and s["formKeys"] >= 13 and s["switches"] >= 4)
     click_form(2)  # a built-in lifecycle stage in the default fixture
     wait_for_settings("stage requirement and actions shown", lambda s: s["formHeight"] > closed["formHeight"] and s["buttons"] >= closed["buttons"] + 3)
     capture("stage-requirement")
     click_form(2)
     wait_for_settings("stage collapsed", lambda s: s["formHeight"] == closed["formHeight"] and s["buttons"] == closed["buttons"])
+    assert ui.action("openSettings", path="not-cloned/config")["ok"]  # no checkout of it here: the tab says so and offers nothing to edit
+    wait_for_settings("config refused", lambda s: "configRefused" in s["tags"] and s["fields"] == 1 and s["switches"] == 0)
+    for theme in ("light", "dark"):
+        assert ui.action("setAppearance", to=theme)["ok"]
+        time.sleep(0.3)
+        capture(f"repo-config-refused-{theme}")
+    assert ui.action("setAppearance", to="auto")["ok"]
 
     assert ui.action("openSettings", path="+")["ok"]
     wait_for_settings("first repository without a project", lambda s: s["fields"] == 2 and s["formKeys"] == 2)
@@ -1088,6 +1107,111 @@ def verify_settings_controls(ui: uitest.UITestSession, shot_dir: Path) -> None:
     assert len(projects) == 1 and projects[0]["name"] == "New project", projects
     assert ui.action("closeSettings")["ok"]
     print("ok  Settings launch and appearance choices, links, fonts, preview, reset, search, built-in stages and first project")
+
+
+def verify_repo_config_typing(ui: uitest.UITestSession, shot_dir: Path) -> None:
+    """Settings › Repositories › Config typed a key at a time (#785): Save, then Reset, appear beside the field without it losing
+    the keyboard or its text. 1000pt is the one width of the three where their room once decided the row's layout."""
+    assert ui.home and ui.root
+    main = ui.root / "repos" / "widgets" / ".greenlight"
+    main.mkdir(exist_ok=True)
+    (main / "config.json").write_text(json.dumps({"name": "Widgets"}))
+
+    def saved() -> list:
+        return [json.loads(f.read_text()).get("name") for f in (ui.home / "repos").glob("*.json")]
+
+    def focus_name(width: int) -> None:
+        press(ui, "find@settings")
+        time.sleep(0.5)  # Find moves the keyboard on a later turn: a Tab right behind it is lost
+        press(ui, "key:tab@settings")  # to the form's first text field, `name`, its text selected
+        time.sleep(0.5)
+        assert ui.action("composerText", window="settings", text="")["ok"], f"Tab reached no field at {width}pt"
+
+    def type_and_save(text: str, how: str) -> None:
+        for n, c in enumerate(text, 1):
+            press(ui, f"key:{c}@settings")
+            time.sleep(0.4)  # a SwiftUI pass between two keys, as between a person's
+            assert ui.action("composerText", window="settings", text="")["ok"], f"the field lost the keyboard after {text[:n]!r} ({how})"
+        assert ui.action("settingsFit")["paneKeys"] == len(SETTINGS_PANES), f"typed into the search field, not the form ({how})"
+        shot = shot_dir / f"settings-repo-config-typing-{how}.png"
+        assert ui.screenshot(shot, window="settings")["ok"]
+        assert_png(shot)
+        deadline = time.time() + 20
+        while saved() != [text] and time.time() < deadline:
+            press(ui, "key:return@settings")  # again if it was ignored: the store takes no save while another call is out
+            time.sleep(1.5)
+        assert saved() == [text], (how, saved())
+
+    try:
+        for width in (1000, SETTINGS_MIN_W, 1400):
+            assert ui.action("openSettings", tab="General")["ok"]  # leaving the pane, so each width loads the repo afresh
+            assert ui.action("resize", window="settings", width=width, height=720)["width"] == width
+            assert ui.action("openSettings", path="widgets/config")["ok"]
+            deadline = time.time() + 25
+            while (r := ui.action("settingsFit"))["switches"] < 4 and time.time() < deadline:
+                time.sleep(0.2)
+            assert r["switches"] >= 4, (f"repo config tab did not load at {width}pt", r)
+            rest = r["formHeight"]
+            focus_name(width)
+            type_and_save("Mine", f"{width}-first")
+            deadline = time.time() + 15  # the host's answer: the "Saved your name." note above the rows, and Reset in this one
+            while (r := ui.action("settingsFit"))["formHeight"] <= rest and time.time() < deadline:
+                time.sleep(0.2)
+            assert r["formHeight"] > rest, (f"the save was never reported at {width}pt", rest, r)
+            focus_name(width)
+            type_and_save("Ours", f"{width}-again")
+            for f in (ui.home / "repos").glob("*.json"):
+                f.unlink()
+    finally:
+        shutil.rmtree(main, ignore_errors=True)
+        shutil.rmtree(ui.home / "repos", ignore_errors=True)
+    assert ui.action("closeSettings")["ok"]
+    print("ok  Settings › Repositories › Config keeps the keyboard and the text while Save and Reset appear, at 1000, 820 and 1400pt")
+
+
+def verify_repo_config_layered_edit(ui: uitest.UITestSession, shot_dir: Path) -> None:
+    """Settings › Repositories › Config, `look` set in the repo and in your override: the field edits only your part (#785), so
+    typing into it and saving never writes the repo's colors into your override."""
+    assert ui.home and ui.root
+    main, own = ui.root / "repos" / "widgets" / ".greenlight", ui.home / "repos" / "acme__widgets.json"
+    main.mkdir(exist_ok=True)
+    own.parent.mkdir(exist_ok=True)
+    (main / "config.json").write_text(json.dumps({"name": "Widgets", "look": {"dark": {"strip": "#112233"}, "light": {"strip": "#fefefe"}}}))
+    own.write_text(json.dumps({"look": {"dark": {"accent": "#c0ffee"}}}))
+
+    def looks() -> list:
+        return [json.loads(f.read_text()).get("look") for f in own.parent.glob("*.json")]
+
+    try:
+        assert ui.action("openSettings", tab="General")["ok"]
+        assert ui.action("resize", window="settings", width=1000, height=720)["width"] == 1000
+        assert ui.action("openSettings", path="widgets/config")["ok"]
+        deadline = time.time() + 25
+        while (r := ui.action("settingsFit"))["switches"] < 4 and time.time() < deadline:
+            time.sleep(0.2)
+        assert r["switches"] >= 4, ("repo config tab did not load", r)
+        press(ui, "find@settings")
+        time.sleep(0.5)
+        for _ in ("name", "host", "setup", "teardown", "look"):  # the form's text fields, in order
+            press(ui, "key:tab@settings")
+            time.sleep(0.3)
+        press(ui, "key:right@settings", "key:left@settings", "key:left@settings")  # to the end of its text, then inside its last two braces
+        assert ui.action("composerText", window="settings", text=',"strip":"#223344"')["ok"]
+        time.sleep(0.5)
+        shot = shot_dir / "settings-repo-config-layered-look.png"
+        assert ui.screenshot(shot, window="settings")["ok"]
+        assert_png(shot)
+        want = [{"dark": {"accent": "#c0ffee", "strip": "#223344"}}]
+        deadline = time.time() + 20
+        while looks() != want and time.time() < deadline:
+            press(ui, "key:return@settings")
+            time.sleep(1.5)
+        assert looks() == want, looks()
+    finally:
+        shutil.rmtree(main, ignore_errors=True)
+        shutil.rmtree(own.parent, ignore_errors=True)
+    assert ui.action("closeSettings")["ok"]
+    print("ok  Settings › Repositories › Config edits only your part of a look the repo sets too")
 
 
 def verify_settings_fit(ui1: uitest.UITestSession, shot_dir: Path) -> None:
@@ -3654,6 +3778,8 @@ def main() -> None:
         # 4. Viewport resize (small/large) + rescan + Settings open/close
         verify_resize_rescan_and_settings(ui1, shot_dir)
         verify_gemini_settings(ui1, shot_dir)
+        verify_repo_config_typing(ui1, shot_dir)
+        verify_repo_config_layered_edit(ui1, shot_dir)
         # The two Settings passes use separate app instances and can overlap.
         primary_settings = executor.submit(verify_settings_fit, ui1, shot_dir)
 

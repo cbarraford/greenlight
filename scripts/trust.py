@@ -1,17 +1,18 @@
 """Trust-on-first-use for what a repo commits for Greenlight to run: direnv's `allow`, by SHA-256.
 
 A repo's main checkout may hold a playbook, `.greenlight/lifecycle.md` and `.greenlight/prompts/<step>.md`, and its
-`.greenlight.json` may name `setup` and `teardown` shell commands. All of them are code the repo's authors give this
-machine to run (a lifecycle's `Run:` commands, its `automerge` option, the hooks), so none is used until you approve
-the exact bytes:
+`.greenlight/config.json` (or the legacy `.greenlight.json` beneath it) may name `setup` and `teardown` shell commands
+and hold prompts, lifecycle knobs and Auto-run gates (its `lifecycle`, `prompts` and `automation` sections). All of
+them are code or instructions the repo's authors give this machine to run (a lifecycle's `Run:` commands, its
+`automerge` option, the hooks, the prompts agents get), so none is used until you approve the exact bytes:
 
   trust.py status [repo]     what the checkout holds, its digest, and whether you approved it (default: the current dir)
   trust.py allow <repo> [--sha HEX]   approve what it holds now (--sha: only if it still matches what you reviewed)
   trust.py revoke <repo>     forget the approval
   trust.py list              every approval
 
-The digest covers every playbook file and the two hook strings (not the rest of `.greenlight.json`: a name or a look
-changes nothing it runs). Any byte changed, added or removed is a new digest, and the old approval stops counting at
+The digest covers every playbook file, the two hook strings and the config's gated sections (not the rest of the
+config: a name or a look changes nothing it runs; a repo without gated sections keeps the digest it had). Any byte changed, added or removed is a new digest, and the old approval stops counting at
 once: the playbook isn't read and the hooks don't run until you allow it again. Files are read only from the main
 checkout (never a worktree's branch), never through a symlink out of it, and only under the size caps. Approvals live
 in $GREENLIGHT_HOME/trusted_playbooks.json, keyed by the main checkout's path. Stdlib only.
@@ -33,6 +34,7 @@ from pathlib import Path
 import ade_common
 import diag
 from _gl import paths as _paths
+from _gl import repo_config
 
 
 def _home() -> Path:
@@ -49,10 +51,11 @@ def __getattr__(name: str):
     if name == "STORE":
         return _paths.state_path("trusted_playbooks.json")
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-CFG = ".greenlight.json"  # dash.py's repo_cfg: {"name", "look", "host", "hosts", "setup", "teardown"}
-LIFECYCLE = ".greenlight/lifecycle.md"
+CFG = repo_config.LEGACY  # dash.py's repo_cfg: {"name", "look", "host", "hosts", "setup", "teardown"}
+CONFIG = repo_config.FILE  # .greenlight/config.json, over CFG key by key (_gl/repo_config.py)
+LIFECYCLE = repo_config.DEFAULT_DOC  # or the config's lifecycle.doc
 PROMPTS = ".greenlight/prompts"
-CFG_CAP = 8192  # as dash.py's repo_cfg
+CFG_CAP = repo_config.CAP  # as repo_config's readers
 FILE_CAP = 64 * 1024  # one playbook file
 MAX_PROMPTS = 64
 PROMPT_RE = re.compile(r"[\w-][\w.-]{0,99}\.md")
@@ -74,12 +77,12 @@ def main_of(path):
 
 def _read(main, rel, cap):
     """rel's bytes under main; None when missing. ValueError when it isn't safe: a symlink out of the checkout (or, for
-    .greenlight.json, any symlink, as repo_cfg), not a regular file, or over cap."""
+    the config files, any symlink, as repo_cfg), not a regular file, or over cap."""
     root = Path(main).resolve()
     f = root / rel
     if not os.path.lexists(f):
         return None
-    if rel == CFG and f.is_symlink():
+    if rel in (CFG, CONFIG) and f.is_symlink():
         raise ValueError("symlink")
     real = f.resolve()
     if real != root and root not in real.parents:
@@ -96,17 +99,37 @@ def _read(main, rel, cap):
     return data
 
 
-def _hooks(main, rejected):
-    """{setup, teardown} strings from .greenlight.json (only those that are strings)."""
-    try:
-        raw = _read(main, CFG, CFG_CAP)
-        cfg = json.loads(raw) if raw is not None else {}
-    except ValueError as e:  # json errors are ValueErrors too
-        rejected[CFG] = str(e) if str(e) in ("symlink", "escapes", "not a file", "too big") else "not json"
-        return {}
-    except OSError:
-        return {}
-    return {k: cfg[k] for k in HOOKS if isinstance(cfg, dict) and isinstance(cfg.get(k), str) and cfg[k].strip()}
+def _config(main, rejected):
+    """The config files (.greenlight.json, then .greenlight/config.json over it) as one valid object, read once here."""
+    merged: dict = {}
+    for rel in (CFG, CONFIG):
+        try:
+            raw = _read(main, rel, CFG_CAP)
+            cfg = json.loads(raw) if raw is not None else None
+        except RecursionError:
+            rejected[rel] = "too deep"
+            continue
+        except ValueError as e:  # json errors are ValueErrors too
+            rejected[rel] = str(e) if str(e) in ("symlink", "escapes", "not a file", "too big") else "not json"
+            continue
+        except OSError:
+            continue
+        if cfg is not None:
+            if repo_config.too_deep(cfg):
+                rejected[rel] = "too deep"
+                continue
+            merged = repo_config.merge(merged, repo_config.validate_repo_config(cfg)[0])
+    return merged
+
+
+def _hooks(cfg):
+    """{setup, teardown} strings from the config (only those that are strings)."""
+    return {k: cfg[k] for k in HOOKS if isinstance(cfg.get(k), str) and cfg[k].strip()}
+
+
+def _gated(cfg):
+    """The config's sections that steer or run agents ({} when none): hashed, and used only once approved."""
+    return {k: cfg[k] for k in repo_config.GATED if cfg.get(k)}
 
 
 def _prompt_names(main, rejected):
@@ -129,12 +152,16 @@ def _prompt_names(main, rejected):
 
 
 def snapshot(main):
-    """What main holds for Greenlight, read once: {repo, files: {rel: text}, hooks: {setup?, teardown?}, rejected: {rel: why},
-    sha}. sha is "" when it holds nothing. Callers use these texts, never a second read, so what runs is what was hashed."""
+    """What main holds for Greenlight, read once: {repo, files: {rel: text}, hooks: {setup?, teardown?}, config: {gated
+    sections}, lifecycle: the lifecycle document's rel, rejected: {rel: why}, sha}. sha is "" when it holds nothing.
+    Callers use these texts, never a second read, so what runs is what was hashed."""
     files: dict[str, str] = {}
     rejected: dict[str, str] = {}
     main = str(Path(main).resolve())
-    rels = [LIFECYCLE] + [f"{PROMPTS}/{n}" for n in _prompt_names(main, rejected)]
+    cfg = _config(main, rejected)
+    gated = _gated(cfg)
+    doc = (gated.get("lifecycle") or {}).get("doc") or LIFECYCLE
+    rels = [doc] + [f"{PROMPTS}/{n}" for n in _prompt_names(main, rejected)]
     for rel in rels:
         try:
             data = _read(main, rel, FILE_CAP)
@@ -146,16 +173,21 @@ def snapshot(main):
             rejected[rel] = str(e)
         except OSError:
             continue
-    hooks = _hooks(main, rejected)
-    return {"repo": main, "files": files, "hooks": hooks, "rejected": rejected, "sha": digest(files, hooks)}
+    hooks = _hooks(cfg)
+    return {"repo": main, "files": files, "hooks": hooks, "config": gated, "lifecycle": doc, "rejected": rejected,
+            "sha": digest(files, hooks, gated)}
 
 
-def digest(files, hooks):
-    """The canonical SHA-256 over every file's bytes (by path) and the hook strings; "" for nothing at all."""
-    if not files and not hooks:
+def digest(files, hooks, config=None):
+    """The canonical SHA-256 over every file's bytes (by path), the hook strings and the config's gated sections; "" for
+    nothing at all. The gated sections join the body only when there are some, so a digest approved before they existed
+    still matches."""
+    if not files and not hooks and not config:
         return ""
     body = {"files": {rel: hashlib.sha256(t.encode()).hexdigest() for rel, t in sorted(files.items())},
             "hooks": {k: hooks[k] for k in HOOKS if k in hooks}, "v": 1}
+    if config:
+        body["config"] = config
     return hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
@@ -200,13 +232,14 @@ def trusted(main):
 def allow(main, sha=None):
     snap = snapshot(main)
     if not snap["sha"]:
-        raise RuntimeError("nothing to trust: no .greenlight/ playbook and no setup/teardown in .greenlight.json")
+        raise RuntimeError("nothing to trust: no .greenlight/ playbook, and no setup/teardown, prompts, lifecycle or "
+                           "automation in .greenlight/config.json or .greenlight.json")
     if sha and sha != snap["sha"]:
         raise RuntimeError(f"it changed since you reviewed it: now {snap['sha'][:12]}, not {sha[:12]}")
     with ade_common.locked(_store()):
         repos = load()
         repos[snap["repo"]] = {"sha": snap["sha"], "at": int(time.time()), "files": sorted(snap["files"]),
-                               "hooks": sorted(snap["hooks"])}
+                               "hooks": sorted(snap["hooks"]), **({"config": sorted(snap["config"])} if snap["config"] else {})}
         _save(repos)
     diag.event("trust", op="allow", state="trusted", repo_h=diag.h(snap["repo"]))
     try:
@@ -286,6 +319,14 @@ def repo_hook(kind, path, main=None, timeout=None):
     """Run main's trusted `kind` hook (setup | teardown) in the worktree at path. Returns (ran, error): (False, None)
     when there's no hook, (False, "untrusted") when there's one you haven't approved (pinged), (True, err|None) else."""
     main = main or main_of(path)
+    has_own, own = repo_config.hook_override(main, kind) if main else (False, None)
+    if has_own:  # your own unambiguous override: empty disables the repo's hook; non-empty runs without approval
+        if not (isinstance(own, str) and own.strip()):
+            return False, None
+        with diag.span("hook", op=kind) as sp:
+            err = run_hook(own, path, timeout)
+            sp["outcome"] = "fail" if err else "pass"
+        return True, err
     snap, ok = trusted(main)
     if not snap or kind not in snap["hooks"]:
         return False, None
@@ -321,7 +362,7 @@ def status(main):
     snap = snapshot(main)
     rec = load().get(snap["repo"]) or {}
     return {"repo": snap["repo"], "state": state(snap), "sha": snap["sha"], "approved_sha": rec.get("sha", ""),
-            "files": sorted(snap["files"]), "hooks": snap["hooks"], "rejected": snap["rejected"]}
+            "files": sorted(snap["files"]), "hooks": snap["hooks"], "config": snap["config"], "rejected": snap["rejected"]}
 
 
 def main(argv=None):

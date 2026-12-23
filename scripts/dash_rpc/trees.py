@@ -24,7 +24,6 @@ from dash_rpc.page_design import suggestion_fields
 from dash_rpc.source import (
     DashDataSource,
     _clone_last_json,
-    _read_cached_json_file,
     _scanned_row_for,
     bind_source,
     resolve,
@@ -480,6 +479,7 @@ def _sidebar_tree(
 ) -> dict[str, Any]:
     import greenlight  # noqa: PLC0415
     import harness  # noqa: PLC0415
+    from _gl import repo_config  # noqa: PLC0415
 
     launch_agent, model, effort = choice
     flags = harness.interactive_flags(launch_agent, w["path"], model, effort)
@@ -505,6 +505,8 @@ def _sidebar_tree(
     }
     if item["main"] and (c := resolve("repo_cfg", repo_cfg, source=source)(w["path"])):
         item["cfg"] = c
+    if item["main"]:
+        item["cfg_file"] = repo_config.save_file(w["path"])
     return item
 
 
@@ -932,29 +934,93 @@ def tree_preview(path: str, payload_text: str = "") -> dict[str, Any]:
 
 
 def repo_cfg(path: str | None) -> dict[str, Any] | None:
-    if not path:
-        return None
-    return _read_cached_json_file(Path(path) / CFG, max_bytes=8192, no_symlink=True)
+    """The repo's checked-in defaults at its main checkout path (.greenlight/config.json over the legacy .greenlight.json),
+    your per-repo override on top, appearance resolved (cfg.appearance): _gl/repo_config.py's resolved()."""
+    from _gl import repo_config  # noqa: PLC0415
+
+    return repo_config.resolved(path) if path else None
+
+
+def _cfg_write_obj(sent: dict[str, Any], on_disk: dict[str, Any], shown: dict[str, Any]) -> dict[str, Any]:
+    """What Save to repo writes: merge only keys that changed from `shown` onto the raw `on_disk` object, preserving
+    unrelated/unknown/gated keys and never leaking synthetic `appearance.yours` or untouched override keys.
+    `look_edits` ({dark, light}) is the colors you set in the page: they go over the file's own look, whatever is shown.
+    `name` only fills in for a repo with none: the page's is its project's, maybe your override's, trimmed or cut."""
+    from _gl import repo_config  # noqa: PLC0415
+
+    out = dict(on_disk)
+    edits = sent.get("look_edits")
+    halves = {m: edits[m] for m in repo_config.MODES if edits.get(m)} if isinstance(edits, dict) else {}
+    if halves:
+        out["look"] = repo_config.merge(repo_config.look_pair(on_disk.get("look")), halves)
+    for k, v in sent.items():
+        if k == "look_edits":
+            continue
+        if k in shown and shown[k] == v or k == "name" and (k in shown or k in on_disk):  # on_disk: a file that fails validation shows none
+            continue
+        if k == "appearance" and isinstance(v, dict):
+            v = {ak: av for ak, av in v.items() if ak != "yours"}
+        out[k] = v
+    return out
+
+
+def _read_existing_cfg_for_write(f: Path, path: str, rel: str, cap: int) -> tuple[dict[str, Any] | None, int | None, str | None]:
+    """Safely read an existing repo config file for Save to repo: refuse symlinks/escapes/non-files/malformed/oversized.
+    Returns (parsed, existing_mode_or_None, err): None for a new file keeps atomic_write_text's private creation mode
+    (never bypassing umask 077); existing files preserve their exact mode."""
+    import stat as _stat  # noqa: PLC0415
+    from _gl import repo_config  # noqa: PLC0415
+
+    if err := repo_config.check_root_path(f, path):
+        return None, None, f"refusing to overwrite {rel}: {err}"
+    if not os.path.lexists(f):
+        return {}, None, None
+    st, data, err = repo_config.open_regular_bytes(f, cap)
+    if err:
+        return None, None, f"refusing to overwrite {rel}: {err}"
+    if st is None or data is None:
+        return {}, None, None
+    file_mode = _stat.S_IMODE(st.st_mode)
+    try:
+        parsed = json.loads(data)
+    except (ValueError, RecursionError):
+        return None, None, f"refusing to overwrite invalid JSON in {rel}"
+    if not isinstance(parsed, dict):
+        return None, None, f"refusing to overwrite non-object JSON in {rel}"
+    return parsed, file_mode, None
 
 
 def tree_cfg(path: str, text: str, *, source: DashDataSource | None = None) -> dict[str, Any]:
+    """Save to repo: write the main checkout's .greenlight/config.json when it has one, else the legacy .greenlight.json."""
+    from _gl import repo_config, state_io  # noqa: PLC0415
+
     _, w = resolve("tree", tree, source=source)(path)
     if not w.get("isMainWorktree"):
         return {"error": "only a repo's main checkout holds .greenlight.json"}
     try:
         o = json.loads(text)
-    except ValueError:
+    except (ValueError, RecursionError):
         o = None
     if not isinstance(o, dict):
         return {"error": "not a JSON object"}
-    f = Path(path) / CFG
-    if f.is_symlink():
-        return {"error": "refusing to overwrite symlink .greenlight.json"}
-    encoded = json.dumps(o, indent=2) + "\n"
-    if len(encoded.encode()) > 8192:
-        return {"error": ".greenlight.json must be 8 KB or less"}
-    f.write_text(encoded)
-    return {"ok": True, "cfg": o}
+    if "look_edits" not in o and isinstance(o.get("look"), dict) and any(m in o["look"] for m in repo_config.MODES):
+        # an older app's whole look: your private colors are in it, and in Light its dark half is the light one
+        return {"error": "this version of the app can't save colors without changing the repo's others: update Greenlight, then save again"}
+    gl_dir = Path(path) / ".greenlight"
+    if gl_dir.is_symlink():
+        return {"error": f"refusing to overwrite symlink {repo_config.FILE}"}
+    rel = repo_config.save_file(path)
+    cap = repo_config.CAP
+    f = Path(path) / rel
+    on_disk, file_mode, err = _read_existing_cfg_for_write(f, path, rel, cap)
+    if err or on_disk is None:
+        return {"error": err or f"refusing to overwrite {rel}"}
+    obj = _cfg_write_obj(o, on_disk, repo_cfg(path) or {})
+    encoded = json.dumps(obj, indent=2) + "\n"
+    if len(encoded.encode()) > cap:
+        return {"error": f"{rel} must be {cap // 1024} KB or less"}
+    state_io.atomic_write_text(f, encoded, mode=file_mode)
+    return {"ok": True, "cfg": repo_cfg(path) or {}, "file": rel}
 
 
 def main_of(path: str) -> str | None:

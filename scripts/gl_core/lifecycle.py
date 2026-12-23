@@ -37,6 +37,7 @@ BASE_RE = re.compile(r"^<!-- greenlight-base: ([^>\n]*) -->[ \t]*(?:\n|\Z)", re.
 BASE_PARTS: tuple[str, ...] = ("intro", "options", "stages", "rules", "checklist", "local_checks")
 REFUSE_STUB: dict[str, Any] = {"stages": [{"key": "merge"}], "options": {}}
 REFUSABLE: tuple[str, ...] = tuple(REFUSE_STUB)
+REPO_CFG_FILES: tuple[str, str] = (".greenlight.json", ".greenlight/config.json")  # _gl/repo_config.py LEGACY, FILE
 TIDY_ROUNDS = 20
 
 REPO_FAIL_TTL = 60
@@ -79,10 +80,25 @@ def repo_lifecycle(project: Any, *, gl: Any) -> tuple[Path, str] | None:
     if not ok:
         gl.UNTRUSTED[snap["repo"]] = snap
         return None
-    if trust_mod.LIFECYCLE not in snap["files"]:
+    rel = snap.get("lifecycle") or trust_mod.LIFECYCLE  # the config's lifecycle.doc, else .greenlight/lifecycle.md
+    if rel not in snap["files"]:
         return None
-    text = snap["files"][trust_mod.LIFECYCLE].replace("\r\n", "\n").replace("\r", "\n")
-    return Path(snap["repo"]) / trust_mod.LIFECYCLE, text
+    text = snap["files"][rel].replace("\r\n", "\n").replace("\r", "\n")
+    return Path(snap["repo"]) / rel, text
+
+
+def repo_config_gated(project: Any, *, gl: Any) -> dict[str, Any]:
+    """The repo config's lifecycle and automation sections when trust.py approved them, else {} (an unapproved one is
+    held back and pinged, as the playbook is)."""
+    trust_mod = gl._mod("trust")
+    main = gl.repo_main(project)
+    snap, ok = trust_mod.trusted(main) if main else (None, False)
+    cfg = (snap or {}).get("config") or {}
+    secs = {k: dict(cfg[k]) for k in ("lifecycle", "automation") if isinstance(cfg.get(k), dict) and cfg[k]}
+    if secs and not ok and snap:
+        gl.UNTRUSTED[snap["repo"]] = snap
+        return {}
+    return secs
 
 
 def own_lifecycle(project: Any, *, state: Path) -> Path | None:
@@ -119,12 +135,14 @@ def repo_prompt_entry(project: Any, kind: Any, *, gl: Any) -> str | None:
     main = gl.repo_main(project) if re.fullmatch(r"[\w-]{1,64}", str(kind or "")) else None
     snap, ok = trust_mod.trusted(main) if main else (None, False)
     rel = f"{trust_mod.PROMPTS}/{kind}.md"
-    if not snap or rel not in snap["files"]:
+    inline = ((snap or {}).get("config") or {}).get("prompts") or {}
+    if not snap or (rel not in snap["files"] and kind not in inline):
         return None
     if not ok:
         gl.UNTRUSTED[snap["repo"]] = snap
         return None
-    return snap["files"][rel].strip() or None
+    text = snap["files"][rel] if rel in snap["files"] else inline[kind]  # the prompt file wins over the config's prompts.<kind>
+    return text.strip() or None
 
 
 def warn_untrusted(*, gl: Any) -> None:
@@ -144,6 +162,9 @@ def clone_lifecycle_doc(doc: dict[str, Any]) -> dict[str, Any]:
             out[k] = list(doc[k])
     if isinstance(doc.get("base"), dict):
         out["base"] = dict(doc["base"])
+    for k in ("config_lifecycle", "config_autorun"):
+        if isinstance(doc.get(k), dict):
+            out[k] = dict(doc[k])
     if isinstance(doc.get("saved"), dict):
         saved = dict(doc["saved"])
         if isinstance(saved.get("stages"), list):
@@ -190,6 +211,16 @@ def is_repo_untrusted(main: Any, untrusted: dict[str, Any]) -> bool:
         return False
 
 
+def _custom_doc_path(main: Any, *, gl: Any) -> Path | None:
+    """Resolve a repo config's custom lifecycle.doc under .greenlight/, else None."""
+    if not main:
+        return None
+    cfg = gl._repo_config.read_repo(main) or {}
+    lc = cfg.get("lifecycle") if isinstance(cfg, dict) else None
+    doc = lc.get("doc") if isinstance(lc, dict) else None
+    return Path(main) / doc if isinstance(doc, str) and doc else None
+
+
 def lifecycle_cache_key(project: Any, *, gl: Any) -> tuple[Any, ...] | None:
     own = gl._own_lifecycle(project)
     names = lifecycle_names(project)
@@ -200,11 +231,14 @@ def lifecycle_cache_key(project: Any, *, gl: Any) -> tuple[Any, ...] | None:
     if is_repo_untrusted(main, gl.UNTRUSTED):
         return None
     repo_lc = Path(main) / trust_mod.LIFECYCLE if main else None
-    repo_cfg = Path(main) / ".greenlight.json" if main else None
+    custom_lc = _custom_doc_path(main, gl=gl)
+    repo_cfg = Path(main) / REPO_CFG_FILES[0] if main else None
+    repo_new = Path(main) / REPO_CFG_FILES[1] if main else None  # its lifecycle.doc and lifecycle section
     return (
         str(gl.STATE), str(gl.ROOT), str(project or ""),
         gl._file_stat_key(own), gl._file_stat_key(bundled), gl._file_stat_key(default_lc),
-        str(main or ""), gl._file_stat_key(repo_lc), gl._file_stat_key(repo_cfg),
+        str(main or ""), gl._file_stat_key(repo_lc), gl._file_stat_key(custom_lc),
+        gl._file_stat_key(repo_cfg), gl._file_stat_key(repo_new),
         gl._base_id(project, "repo") if main else None,
         gl._prompts_stat_key(main), gl._file_stat_key(trust_mod.STORE),
         id(trust_mod.trusted),
@@ -222,12 +256,17 @@ def lifecycle_doc(project: Any, *, gl: Any) -> dict[str, Any]:
     untrusted_before = len(gl.UNTRUSTED)
     f, text, source = gl.lifecycle_source(project)
     doc = parse_lifecycle(f, text, source, root=gl.ROOT)
+    gated = repo_config_gated(project, gl=gl)
+    if gated.get("lifecycle"):
+        doc["config_lifecycle"] = gated["lifecycle"]
+    if (gated.get("automation") or {}).get("autorun"):
+        doc["config_autorun"] = dict(gated["automation"]["autorun"])
     followed = None
     if source != "yours":
         doc |= {"tracks_base": list(BASE_PARTS), "tracks_src": source}
     else:
         st = stamp(text)
-        doc.update(tracks_base=[], tracks_src=st.get("src", ""))
+        doc.update(tracks_base=[], tracks_src=st.get("src", ""), host_only=host_only(doc["options"], st))
         if st:
             followed = gl._follow_base(project, doc, st)
     main = gl.repo_main(project)
@@ -237,6 +276,21 @@ def lifecycle_doc(project: Any, *, gl: Any) -> dict[str, Any]:
                 gl._LIFECYCLE_CACHE.clear()
             gl._LIFECYCLE_CACHE[ck] = (clone_lifecycle_doc(doc), [(x, gl._file_stat_key(x)) for x in (f, followed) if x])
     return doc
+
+
+def but_host(options: dict[str, Any]) -> str:
+    """Hash of the Options other than "Run agents on"."""
+    return part_hash({"options": {k: v for k, v in options.items() if k != "host"}}, "options")
+
+
+def host_only(options: dict[str, Any], st: dict[str, str]) -> bool:
+    """Whether a copy's Options differ from the base's by "Run agents on" at most: the stamp's `host_only` is their hash
+    when saved so (a hand edit since no longer matches). A copy stamped without one is compared with its base's hash."""
+    if st.get("host_only") == but_host(options):
+        return True
+    rest = {k: v for k, v in options.items() if k != "host"}
+    return st.get("options") in {
+        part_hash({"options": o}, "options") for o in (rest, *({**rest, "host": h} for m in HOST_MODES for h in (m, m.title(), m.upper())))}
 
 
 def stamp(text: str) -> dict[str, str]:
@@ -321,23 +375,28 @@ def follow_base(project: Any, doc: dict[str, Any], st: dict[str, str], *, gl: An
 
 def stamped_lifecycle_md(project: Any, doc: dict[str, Any], unsent: tuple[str, ...] = (), *, gl: Any) -> str:
     """Render `lifecycle_md` stamped with the base it overrides."""
-    cur = gl.lifecycle_doc(project) if unsent else {}
+    was = gl.lifecycle_doc(project)
+    cur = was if unsent else {}
     held = {k for k in unsent if k in cur.get("follows_base", ())}
     merged = {**doc, **{k: cur.get(k, "") for k in unsent}, **{k: cur["saved"][k] for k in held}}
     md = settled_md(project, merged, state=gl.STATE, root=gl.ROOT)
     prev = stamp(own.read_text()) if (own := gl._own_lifecycle(project)) else {}
     f, text, kind = gl._kind_base(project, prev.get("src"))
     bid = gl._base_id(project, kind, f)
+    same = {but_host(was["options"])} if was.get("host_only") else set()  # Options that leave the repo's knobs on
     if keeps_stamp(project, prev, kind, bid, gl=gl):
         st = {k: prev[k] for k in ("src", "id", *BASE_PARTS) if k in prev}
     else:
         base, refused = as_saved(project, f, text, kind, root=gl.ROOT)
+        same.add(but_host(base["options"]))
         kept = refused | held if (prev.get("src"), prev.get("id")) == (kind, bid) else set()
         st = {
             "src": kind,
             **({"id": bid} if bid else {}),
             **{k: prev[k] if k in kept and k in prev else part_hash(base, k) for k in BASE_PARTS},
         }
+    if (opts := but_host(parse_lifecycle(f, md, "yours", root=gl.ROOT)["options"])) in same:
+        st["host_only"] = opts
     title, _, rest = md.partition("\n")
     return f"{title}\n<!-- greenlight-base: {' '.join(f'{k}={v}' for k, v in st.items())} -->\n{rest}"
 
@@ -580,20 +639,26 @@ def scan_mac_tree(root: Path) -> str | None:
     return None
 
 
-def _mac_config_reason(root: Path) -> str | None:
-    cfg_file = root / ".greenlight.json"
-    if not (cfg_file.is_file() and not cfg_file.is_symlink()):
-        return None
-    try:
-        if cfg_file.stat().st_size <= 16384:
-            cfg_data = json.loads(cfg_file.read_text())
-            if isinstance(cfg_data, dict):
-                if isinstance(cfg_data.get("ios"), dict):
-                    return "iOS app"
-                if isinstance(cfg_data.get("macos"), dict):
-                    return "macOS app"
-    except (OSError, ValueError, AttributeError):
-        return None
+def _read_repo_cfg(root: Path) -> dict[str, Any]:
+    """The repo's own config files in root, newer over legacy (greenlight passes _gl/repo_config.py's read_repo instead)."""
+    out: dict[str, Any] = {}
+    for rel in REPO_CFG_FILES:
+        f = root / rel
+        try:
+            if f.is_file() and not f.is_symlink() and f.stat().st_size <= 16384:
+                raw = json.loads(f.read_text())
+                out.update(raw if isinstance(raw, dict) else {})
+        except (OSError, ValueError, RecursionError):
+            continue
+    return out
+
+
+def _mac_config_reason(root: Path, read_cfg: Any = None) -> str | None:
+    cfg_data = (read_cfg or _read_repo_cfg)(root) or {}  # the repo's own files only: your global ios section isn't a marker
+    if isinstance(cfg_data.get("ios"), dict):
+        return "iOS app"
+    if isinstance(cfg_data.get("macos"), dict):
+        return "macOS app"
     return None
 
 
@@ -612,9 +677,9 @@ def _mac_swift_imports_reason(root: Path) -> str | None:
     return None
 
 
-def scan_mac_sources(root: Path) -> str | None:
-    """Check Package.swift, app build scripts, .greenlight.json ios config, and Apple UI Swift imports."""
-    if hit := _mac_config_reason(root):
+def scan_mac_sources(root: Path, read_cfg: Any = None) -> str | None:
+    """Check Package.swift, app build scripts, the repo config's ios/macos sections, and Apple UI Swift imports."""
+    if hit := _mac_config_reason(root, read_cfg):
         return hit
     pkg = root / "Package.swift"
     if pkg.is_file() and _MAC_PKG_RE.search(read_head(pkg)):

@@ -402,7 +402,7 @@ extension SettingsView {
         let p = c.settingsRepo.split(separator: "/").map(String.init); if p.isEmpty { return }
         if p.count > 1 {
             if RulesStore.kinds.contains(where: { $0.0 == p[1] }) { rs.kind = p[1]; rs.rtab = "prompts" }
-            else if ["stages", "auto", "rules", "prompts"].contains(p[1]) { rs.rtab = p[1] }
+            else if ["stages", "auto", "rules", "prompts", "config"].contains(p[1]) { rs.rtab = p[1] }
         }
         rs.adding = false; rs.pick(p[0]); c.settingsRepo = ""
     }
@@ -499,16 +499,16 @@ extension SettingsView {
             let autoShort = rs.autoOn.isEmpty ? "Auto-run" : "Auto (\(rs.autoOn.count))"
             ViewThatFits(in: .horizontal) {
                 Picker("Repository settings", selection: $rs.rtab) {
-                    Text("Lifecycle").tag("stages"); Text(autoFull).tag("auto"); Text("Rules").tag("rules"); Text("Prompts").tag("prompts")
+                    Text("Lifecycle").tag("stages"); Text(autoFull).tag("auto"); Text("Rules").tag("rules"); Text("Prompts").tag("prompts"); Text("Config").tag("config")
                 }.pickerStyle(.segmented).labelsHidden().frame(maxWidth: .infinity)
                 Picker("Repository settings", selection: $rs.rtab) {
-                    Text("Lifecycle").tag("stages"); Text(autoShort).tag("auto"); Text("Rules").tag("rules"); Text("Prompts").tag("prompts")
+                    Text("Lifecycle").tag("stages"); Text(autoShort).tag("auto"); Text("Rules").tag("rules"); Text("Prompts").tag("prompts"); Text("Config").tag("config")
                 }.pickerStyle(.segmented).labelsHidden().frame(maxWidth: .infinity)
                 Picker("Repository settings", selection: $rs.rtab) {
-                    Text("Lifecycle").tag("stages"); Text(autoFull).tag("auto"); Text("Rules").tag("rules"); Text("Prompts").tag("prompts")
+                    Text("Lifecycle").tag("stages"); Text(autoFull).tag("auto"); Text("Rules").tag("rules"); Text("Prompts").tag("prompts"); Text("Config").tag("config")
                 }.labelsHidden().fixedSize()
             }
-            if !rs.source.isEmpty { HStack(alignment: .firstTextBaseline, spacing: DS.Space.s8) {
+            if !rs.source.isEmpty && rs.rtab != "config" { HStack(alignment: .firstTextBaseline, spacing: DS.Space.s8) {
                 Text(own ? "Your own lifecycle: \(greenlightHome)/lifecycles/\(rs.repo.replacingOccurrences(of: "/", with: "__")).md on \(hostLabel)." : "Using the \(rs.source) lifecycle. Saving makes it your own.")
                     .font(sys(size: DS.TypeRole.label.size)).foregroundColor(own ? accent : dim).fixedSize(horizontal: false, vertical: true)
                 if own { Button("Use default", action: rs.reset).buttonStyle(.link).font(sys(size: DS.TypeRole.label.size)).disabled(rs.busy) }
@@ -522,6 +522,7 @@ extension SettingsView {
                    placeholder: "- `app/*.html`: drive the changed dialogs with real clicks")
             saveRow("Save", rs.save)
         case "prompts": prompts
+        case "config": repoConfig
         default: lifecycle
         }
     }
@@ -719,6 +720,74 @@ extension SettingsView {
                 }
             }
             if rs.autoKinds.isEmpty { note(rs.busy ? "Loading…" : "No auto-run jobs from \(hostLabel).").padding(DS.Space.s16) }
+        }
+    }
+
+    /// Settings › Repositories › Config: what the repo checks in (.greenlight/config.json over .greenlight.json), key by
+    /// key, beside where each value comes from; an override is yours alone ($GREENLIGHT_HOME/repos/), never the repo's.
+    @ViewBuilder var repoConfig: some View {
+        if !rs.cfgError.isEmpty {
+            banner("alert", rs.cfgError, failed: true).background(UITestTag(id: "configRefused"))
+            if !rs.cfgStatus.isEmpty { note(rs.cfgStatus) }
+        } else {
+            let files = rs.cfgFiles.isEmpty ? "No .greenlight/config.json in \(rs.repo) yet: every value is Greenlight's or yours." : "From \(rs.cfgFiles.reversed().joined(separator: " over ")) in the main checkout."
+            banner("file-text", "\(files) Your settings win: an override is yours only, in \(greenlightHome)/repos/ on \(hostLabel). Prompts, lifecycle and Auto-run from the repo apply once you approve its playbook.")
+            if !rs.cfgWarnings.isEmpty { banner("alert", "Not used: " + rs.cfgWarnings.prefix(6).joined(separator: "; ") + (rs.cfgWarnings.count > 6 ? "; …" : "")) }
+            if !rs.status.isEmpty { note(rs.status) }
+            box {
+                ForEach(rs.cfgKeys) { k in cfgRow(k) }
+                if rs.cfgKeys.isEmpty { note(rs.busy ? "Loading…" : "Nothing from \(hostLabel).").padding(DS.Space.s16) }
+            }
+        }
+    }
+
+    static let cfgSources = ["built-in": "Greenlight's default", "repo": "from the repo",
+                             "global": "yours, all repos", "lifecycle": "the lifecycle", "you (lifecycle)": "your lifecycle", "you": "yours", "unset": "not set"]
+
+    func cfgHint(_ k: RepoConfigKey) -> String {
+        var parts = [Self.cfgSources[k.source] ?? k.source]
+        if let r = k.repo, k.source != "repo" { parts.append("repo: \(r.isEmpty ? "none" : Self.short(r))") }
+        if k.managed.isEmpty && k.editable != k.value { parts.append("in use: \(Self.short(k.value))") }  // the field holds only your part of it
+        if k.held { parts.append("waiting on your approval (trust.py)") }
+        if !k.managed.isEmpty { parts.append("change it in \(k.managed)") }
+        return parts.joined(separator: " · ")
+    }
+    static func short(_ s: String) -> String { s.count > 60 ? String(s.prefix(57)) + "…" : s }
+
+    @ViewBuilder func cfgRow(_ k: RepoConfigKey) -> some View {
+        let field = k.managed.isEmpty && k.kind != "bool" && k.kind != "enum"
+        row(k.key, cfgHint(k)) {
+            // A field and its buttons share one fixed width: `row` picks its layout by width, so a Save that widened the row
+            // mid-word would flip it to the stacked one, a new field without the keyboard or the text.
+            HStack(spacing: DS.Space.s8) {
+                if !k.managed.isEmpty {
+                    Text(Self.short(k.value.isEmpty ? "—" : k.value)).font(sys(size: DS.TypeRole.label.size, design: .monospaced)).foregroundColor(sub)
+                } else { cfgControl(k) }
+                if k.yours != nil && k.managed.isEmpty {
+                    Button("Reset") { rs.setConfig(k.key, nil) }.buttonStyle(.link).font(sys(size: DS.TypeRole.label.size)).disabled(rs.busy)
+                        .help(k.repo == nil ? "Drop your override" : "Use the repo's value")
+                }
+            }.frame(width: field ? 260 : nil)
+        }
+    }
+
+    @ViewBuilder func cfgControl(_ k: RepoConfigKey) -> some View {
+        switch k.kind {
+        case "bool":
+            Toggle(k.key, isOn: Binding(get: { k.value == "true" }, set: { rs.setConfig(k.key, $0 ? "true" : "false") })).labelsHidden().toggleStyle(.switch).disabled(rs.busy)
+        case "enum":
+            Picker(k.key, selection: Binding(get: { k.value }, set: { rs.setConfig(k.key, $0, raw: true) })) {
+                ForEach(k.choices, id: \.self) { Text($0).tag($0) }
+            }.labelsHidden().fixedSize().disabled(rs.busy)
+        default:
+            let draft = Binding(get: { rs.cfgDraft[k.key] ?? k.editable }, set: { rs.cfgDraft[k.key] = $0 })
+            TextField(k.kind == "json" ? "JSON" : "not set", text: draft).textFieldStyle(DSField())
+                .font(sys(size: DS.TypeRole.label.size, design: .monospaced))
+                .onSubmit { if !rs.busy { rs.setConfig(k.key, draft.wrappedValue, raw: k.kind == "text") } }
+                .accessibilityLabel(k.key)
+            if let d = rs.cfgDraft[k.key], d != k.editable {
+                Button("Save") { rs.setConfig(k.key, d, raw: k.kind == "text") }.disabled(rs.busy)
+            }
         }
     }
 

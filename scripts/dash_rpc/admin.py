@@ -135,6 +135,35 @@ def _find_repo_path(repo: str, *, source: DashDataSource | None = None) -> str |
     return paths.get(repo) or paths.get(str(repo or "").rsplit("/", 1)[-1])
 
 
+def _config_checkout(repo: str) -> str:
+    """The main checkout Settings › Repositories › Config acts on for repo. Overrides can hold commands (setup, teardown),
+    so this never guesses as _find_repo_path does: org/repo must be the checkout's own full project, a bare name the one
+    the app lists it by, and either must mean one repository on this host. Else ValueError, saying why."""
+    import greenlight  # noqa: PLC0415
+    from _gl import repo_config  # noqa: PLC0415
+
+    want, no = repo.strip("/"), "so its config can't be shown or changed"
+    try:
+        rows = [(r.get("displayName"), r["path"]) for r in greenlight.orca("repo", "list").get("repos") or [] if r.get("path")]
+    except Exception as e:
+        raise ValueError(f"{repo}: could not list this host's repositories, {no}") from e
+    if "/" in want:
+        remotes = [(p, forge, proj) for _, p in rows for forge, proj in [repo_config.remote_of(p)] if forge and proj]
+        exact = {forge for _, forge, proj in remotes if proj == want}  # these forges have it spelled so: no other case
+        hits = [p for p, forge, proj in remotes if (proj == want if forge in exact else
+                forge.partition(":")[0] in repo_config.CASELESS_HOSTS and proj.lower() == want.lower())]
+    else:
+        hits = [p for n, p in rows if n == want]
+    if not hits:
+        raise ValueError(f"{repo}: no checkout of it on this host, {no}. Clone it there first.")
+    if len(names := sorted({repo_config.checkout_identity(p) for p in hits})) > 1:
+        raise ValueError(f"{repo} means {len(names)} repositories on this host, {no}: {', '.join(names)}")
+    host, proj = repo_config.remote_of(hits[0])
+    if not (host and "/" in proj) and ("/" in proj or "__" in want):  # its override would be the file org/repo's own has
+        raise ValueError(f"{repo}: its remote names no org/repo on a forge, and its override could be another repository's, {no}")
+    return hits[0]
+
+
 def _bundled_lifecycle_opts(project: str) -> dict[str, str]:
     import greenlight  # noqa: PLC0415
 
@@ -184,8 +213,8 @@ def _set_repo_host(arg: str, mode: str, *, source: DashDataSource | None = None)
         return {"error": f"bad host {mode!r}: expected server, mac, or auto"}
     doc = greenlight.lifecycle_doc(arg)
     opts = dict(doc.get("options") or {})
-    bundled_has_host = "host" in _bundled_lifecycle_opts(arg)
-    if mode == "server" and not bundled_has_host:
+    base_has_host = "host" in _bundled_lifecycle_opts(arg) or "host" in (doc.get("config_lifecycle") or {})
+    if mode == "server" and not base_has_host:
         opts.pop("host", None)
     else:
         opts["host"] = mode
@@ -195,7 +224,7 @@ def _set_repo_host(arg: str, mode: str, *, source: DashDataSource | None = None)
     updated = greenlight.lifecycle_doc(arg)
     return {
         "repo": arg,
-        **greenlight.resolve_repo_host(arg, path=_find_repo_path(arg, source=source), opts=updated["options"]),
+        **greenlight.resolve_repo_host(arg, path=_find_repo_path(arg, source=source)),
         "options": updated["options"],
         "source": updated["source"],
     }
@@ -229,7 +258,62 @@ def import_op(verb: str, stdin: str) -> dict[str, Any]:
         return {"error": str(e)}
 
 
-def _purge_repo_config(arg: str, stem: str, forge_path: str | None, *, source: DashDataSource | None = None) -> list[str]:
+def _remote_matches_remove(rpath: str, arg: str, forge_path: str | None) -> bool:
+    """True when rpath belongs to the repository targeted by arg / forge_path."""
+    if not rpath:
+        return False
+    rp = rpath.strip("/").lower()
+    if forge_path and rp != forge_path.strip("/").lower():
+        return False
+    a = arg.strip("/").lower()
+    return rp == a if "/" in a else rp.rsplit("/", 1)[-1] == a
+
+
+def _purge_repo_overrides(arg: str, stems: set[str], forge_path: str | None, main: str | None) -> list[str]:
+    """Delete per-repo override JSON files in $GREENLIGHT_HOME/repos/ (and by-host/) for the removed repo,
+    verifying checkout identity and preserving any flat or host-qualified file still used by another registered clone."""
+    import ade_basement  # noqa: PLC0415
+    from _gl import repo_config  # noqa: PLC0415
+
+    main_real = os.path.realpath(main) if main else ""
+    remaining_stems: set[str] = set()
+    for p in ade_basement.saved():
+        if main_real and os.path.realpath(p) == main_real:
+            continue
+        remaining_stems.update(repo_config.stems(repo_config.canonical_project(p), main=p))
+    ov_stems = set(stems) - remaining_stems
+    if main:
+        host, rpath = repo_config.remote_of(main)
+        if _remote_matches_remove(rpath, arg, forge_path) and (hs := repo_config.host_stem(host, rpath)):
+            if hs not in remaining_stems:
+                ov_stems.add(hs)
+    elif forge_path and (expected := repo_config.unambiguous_qualified_stem(forge_path)):
+        by_host = repo_config.override_dir() / repo_config.HOST_DIR
+        if by_host.is_dir():
+            hits = [
+                f for f in by_host.glob(f"*__{expected}.json")
+                if (part := f.stem.partition("__"))[1] == "__"
+                and part[0] and not part[0].endswith("_") and part[2] == expected
+                and f"{repo_config.HOST_DIR}/{f.stem}" not in remaining_stems
+            ]
+            # a digest name (a port, an ambiguous path) doesn't say whose it is: with one left over, hits[0] may be another repo's
+            unknown = any(f"{repo_config.HOST_DIR}/{f.stem}" not in remaining_stems for f in by_host.glob("*___h_*.json"))
+            if len(hits) == 1 and not unknown:
+                ov_stems.add(f"{repo_config.HOST_DIR}/{hits[0].stem}")
+    removed = False
+    for s in ov_stems:
+        try:
+            of = repo_config.override_path(s)
+        except ValueError:
+            continue
+        if of.exists():
+            of.unlink(missing_ok=True)
+            removed = True
+    return ["config"] if removed else []
+
+
+def _purge_repo_config(arg: str, stem: str, forge_path: str | None, *, source: DashDataSource | None = None,
+                       main: str | None = None) -> list[str]:
     """Remove Greenlight's saved per-repo config (lifecycle, prompts, autorun) for ``arg``."""
     import greenlight  # noqa: PLC0415
     from prompt_store import KINDS, _agents_file, _atomic_write, autorun  # noqa: PLC0415
@@ -266,6 +350,8 @@ def _purge_repo_config(arg: str, stem: str, forge_path: str | None, *, source: D
             a.pop(k, None)
         _atomic_write(greenlight.STATE / "autorun.json", json.dumps(a, indent=1))
         removed.append("autorun")
+    removed.extend(_purge_repo_overrides(arg, {s for s in (stem, forge_stem) if s},
+                                         forge_path if same_short else None, main))
     return sorted(removed)
 
 
@@ -337,7 +423,12 @@ def _remove_repo(arg: str, stdin: str, *, source: DashDataSource | None = None) 
     if match:
         ade_basement.forget(match)
         unregistered.append(match)
-    removed_config = _purge_repo_config(arg, stem, forge_path or None, source=source)
+    purge_main = (
+        match
+        or (os.path.expanduser(checkout) if checkout else None)
+        or resolve("_repo_main_paths", _repo_main_paths, source=source)().get(forge_path or arg)
+    )
+    removed_config = _purge_repo_config(arg, stem, forge_path or None, source=source, main=purge_main)
     cur_ade = _ade_name()
     checkouts = unregistered or ([checkout] if checkout else [])
     still_in_ade = _repo_still_in_ade(arg, forge_path or None, checkouts)
@@ -382,7 +473,7 @@ def settings(op: str, arg: str, stdin: str, *, source: DashDataSource | None = N
         import_op_fn=import_op,
         lifecycle_key_fn=_lifecycle_key,
         set_repo_host_fn=lambda a, m: _set_repo_host(a, m, source=source),
-        find_repo_path_fn=lambda r: _find_repo_path(r, source=source),
+        find_repo_path_fn=_config_checkout if op.startswith("repo-config-") else lambda r: _find_repo_path(r, source=source),
         memory_dir=memory_dir,
     )
 
