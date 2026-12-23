@@ -311,7 +311,7 @@ final class AppSettings: ObservableObject {
     func testHost(executor: RemoteExecutor = defaultExecutor) {
         let h = runHost, code = runCode.isEmpty ? "~/.claude/skills/greenlight" : runCode
         hostCheck = "Checking \(h)…"
-        executor.run("command -v python3 >/dev/null || { echo nopy; exit 3; }; test -f \(shellPath(code))/scripts/greenlight.py && echo ok", on: h) { [weak self] result in
+        executor.run("\(pythonPath(on: h))command -v python3 >/dev/null || { echo nopy; exit 3; }; test -f \(shellPath(code))/scripts/greenlight.py && echo ok", on: h) { [weak self] result in
             let out = result.stdout.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: "\n").last.map(String.init) ?? ""
             let rc = result.exitCode
             self?.hostCheck = out == "ok" ? "✓ \(h) is ready: greenlight is at \(code)." : out == "nopy" ? "✗ \(h) has no python3."

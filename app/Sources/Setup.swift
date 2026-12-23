@@ -10,6 +10,7 @@ struct SetupFacts: Equatable {
     var oldPython = "", apt = false
     var code = ""  // what's at the skill's path: a "git" checkout, a "link", a "copy", or "other": something that isn't Greenlight
     var auth = [String]()  // gh and glab, when signed in
+    var slowAuth = [String]()  // gh or glab whose auth status timed out
 
     static let tag = "GLSETUP "
     static let agents = ["claude": "Claude Code", "codex": "Codex", "opencode": "OpenCode", "pi": "Pi", "gemini": "Gemini", "agy": "Antigravity"]
@@ -18,9 +19,10 @@ struct SetupFacts: Equatable {
                        "/nix/var/nix/profiles/default/bin", "~/bin"]
 
     /// A Mac without Apple's Command Line Tools has stand-ins at /usr/bin/python3 and /usr/bin/git that only ask you to install
-    /// them, so there they count as missing and are never run.
-    static func script(code: String, home: String = "~/.greenlight") -> String {
-        let folders = dirs.map(shellPath).joined(separator: " "), c = shellPath(code), h = shellPath(home)
+    /// them, so there they count as missing and are never run. Each `gh`/`glab auth status` runs last under a portable POSIX
+    /// watchdog so a slow or rate-limited forge never starves the Python check or blows the outer probe deadline.
+    static func script(code: String, home: String = "~/.greenlight", authTimeout: Int = 5) -> String {
+        let folders = dirs.map(shellPath).joined(separator: " "), c = shellPath(code), h = shellPath(home), lim = max(1, authTimeout)
         let sh = """
         exec 2>/dev/null </dev/null
         p() { printf '\(tag)%s %s\\n' "$1" "$2"; }
@@ -36,11 +38,30 @@ struct SetupFacts: Equatable {
         if [ "$os" = Darwin ]; then t=$(xcode-select -p) && [ -d "$t" ] || stub=1; fi
         real() { case $1 in /usr/bin/python3|/usr/bin/git) [ -z "$stub" ] || return 1;; /*) ;; *) return 1;; esac; [ -f "$1" ] && [ -x "$1" ]; }
         locate() { q=$(command -v "$1") && real "$q" && { printf '%s\\n' "$q"; return; }; for d in \(folders); do real "$d/$1" && { printf '%s\\n' "$d/$1"; return; }; done; return 1; }
-        for n in brew tmux git wt gh glab \(agents.keys.sorted().joined(separator: " ")); do
-          q=$(locate "$n") || continue
-          p "$n" "$q"
-          case $n in gh|glab) "$q" auth status >/dev/null && p auth "$n";; esac
-        done
+        run_lim() {
+          _lim=$1; shift
+          "$@" >/dev/null &
+          _cpid=$!
+          (
+            _spid=
+            trap '[ -n "$_spid" ] && kill "$_spid"; exit 0' TERM
+            sleep "$_lim" &
+            _spid=$!
+            wait "$_spid"
+            trap '[ -n "$_spid" ] && kill "$_spid"; exit 124' TERM
+            pkill -P "$_cpid"; kill "$_cpid"
+            sleep 1 &
+            _spid=$!
+            wait "$_spid"
+            pkill -9 -P "$_cpid"; kill -9 "$_cpid"
+            exit 124
+          ) >/dev/null &
+          _wpid=$!
+          wait "$_cpid"; _rc=$?
+          kill "$_wpid"; wait "$_wpid"; _wrc=$?
+          [ "$_wrc" -eq 124 ] && return 124
+          return "$_rc"
+        }
         q=$(command -v python3) || q=
         for x in "$q" \(dirs.map { shellPath($0 + "/python3") }.joined(separator: " ")) /usr/bin/python3; do
           real "$x" || continue
@@ -50,6 +71,15 @@ struct SetupFacts: Equatable {
           p oldpython "$x"
         done
         command -v apt-get >/dev/null && p apt yes
+        for n in brew tmux git wt gh glab \(agents.keys.sorted().joined(separator: " ")); do
+          q=$(locate "$n") || continue
+          p "$n" "$q"
+        done
+        for n in gh glab; do
+          q=$(locate "$n") || continue
+          run_lim \(lim) "$q" auth status; _rc=$?
+          if [ "$_rc" -eq 0 ]; then p auth "$n"; elif [ "$_rc" -eq 124 ]; then p slowauth "$n"; fi
+        done
         p end yes
         """
         return "/bin/sh -c " + shellQuote(sh)
@@ -71,6 +101,7 @@ struct SetupFacts: Equatable {
             case "oldpython": oldPython = p[1]
             case "apt": apt = p[1] == "yes"
             case "auth": auth.append(p[1])
+            case "slowauth": slowAuth.append(p[1])
             case "end": if p[1] == "yes" { ended = true }
             case "brew", "python3", "tmux", "git", "wt", "gh", "glab": at[p[0]] = p[1]
             case let a where Self.agents[a] != nil: at[a] = p[1]
@@ -86,6 +117,13 @@ struct SetupFacts: Equatable {
 
     var installed: Bool { !code.isEmpty && code != "other" }
     var checkout: Bool { code == "git" }
+    var allAuthTimedOut: Bool {
+        let foundForges = ["gh", "glab"].filter { at[$0] != nil }
+        return !foundForges.isEmpty && foundForges.allSatisfy { slowAuth.contains($0) }
+    }
+    var unknownManager: Bool {
+        os != "Darwin" && !apt && rows.contains { !$0.ok && ($0.id != "auth" || !allAuthTimedOut) }
+    }
     /// The folder every later `python3` has to come from; "" when the plain name finds the right one.
     var pythonDir: String { bare ? "" : at["python3"].map { ($0 as NSString).deletingLastPathComponent } ?? "" }
 
@@ -93,13 +131,16 @@ struct SetupFacts: Equatable {
     var rows: [Row] {
         let found = Self.agents.filter { at[$0.key] != nil }.values.sorted()
         let cli = at["gh"] ?? at["glab"]
+        let authDetail = !auth.isEmpty ? auth.joined(separator: " and ") + (auth.count > 1 ? " are signed in" : " is signed in")
+            : !slowAuth.isEmpty ? slowAuth.joined(separator: " and ") + " didn’t answer in time"
+            : cli ?? "Needs gh or glab, signed in"
+        let authLack = !slowAuth.isEmpty ? "Timed out" : cli == nil ? "Missing" : "Not signed in"
         return [
             Row(id: "python", title: "Python 3.12 or later", detail: at["python3"] ?? (oldPython.isEmpty ? "Runs Greenlight’s scripts" : "\(oldPython) is an older version"), ok: at["python3"] != nil),
             Row(id: "tmux", title: "tmux", detail: at["tmux"] ?? "Keeps agents running when Greenlight closes", ok: at["tmux"] != nil),
             Row(id: "git", title: "git", detail: at["git"] ?? "Reads and writes your repositories", ok: at["git"] != nil),
             Row(id: "wt", title: "Worktrunk", detail: at["wt"] ?? "Gives each branch its own folder", ok: at["wt"] != nil),
-            Row(id: "auth", title: "GitHub or GitLab", detail: !auth.isEmpty ? auth.joined(separator: " and ") + (auth.count > 1 ? " are signed in" : " is signed in")
-                : cli ?? "Needs gh or glab, signed in", ok: !auth.isEmpty, lack: cli == nil ? "Missing" : "Not signed in"),
+            Row(id: "auth", title: "GitHub or GitLab", detail: authDetail, ok: !auth.isEmpty, lack: authLack),
             Row(id: "agent", title: "A coding agent", detail: found.isEmpty ? "Claude Code, Codex, Gemini or another" : found.joined(separator: ", "), ok: !found.isEmpty),
         ]
     }
@@ -127,8 +168,9 @@ struct SetupFacts: Equatable {
             if missing("wt") { steps.append("curl -LsSf https://github.com/max-sixty/worktrunk/releases/latest/download/worktrunk-installer.sh | sh") }
         } else { return "" }
         if agent { steps.append("curl -fsSL https://claude.ai/install.sh | bash") }
-        if auth.isEmpty {  // last: it asks questions
-            let cli = at["gh"] ?? at["glab"] ?? (os == "Darwin" ? ((at["brew"] ?? defaultBrew) as NSString).deletingLastPathComponent + "/gh" : "gh")
+        if auth.isEmpty && !allAuthTimedOut {  // last: it asks questions; skip if every installed forge CLI only timed out
+            let cli = ["gh", "glab"].first { at[$0] != nil && !slowAuth.contains($0) }.flatMap { at[$0] } ?? at["gh"] ?? at["glab"]
+                ?? (os == "Darwin" ? ((at["brew"] ?? defaultBrew) as NSString).deletingLastPathComponent + "/gh" : "gh")
             steps.append("\(Self.safeToken(cli)) auth login")
         }
         return steps.map { $0.trimmingCharacters(in: .whitespaces) }.joined(separator: " &&\n")
@@ -393,7 +435,7 @@ struct SetupView: View {
                     banner("Something that isn’t Greenlight is at \(hostPaths(for: ui.on).code) on \(here). Setup leaves it alone: move it, then check again.", needs: true)
                 }
                 VStack(spacing: DS.Space.s4) { ForEach(f.rows, id: \.id) { row($0) } }
-                if !f.command.isEmpty { commandBox(f.command) } else if f.rows.contains(where: { !$0.ok }) {
+                if !f.command.isEmpty { commandBox(f.command) } else if f.unknownManager {
                     banner("Greenlight doesn’t know the package manager on \(here). Install what’s missing and sign in to gh or glab, then check again.")
                 }
             } else {

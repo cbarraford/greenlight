@@ -2250,7 +2250,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         let script = tmuxFormatEscape("\(shellPath(p.code))/scripts/pane_log.py")
         let home = tmuxFormatEscape(shellPath(p.home))
         let sock = tmuxFormatEscape(shellQuote(tmuxSocketName))
-        let pipeShell = "[ -f \(script) ] && GREENLIGHT_HOME=\(home) exec python3 \(script) record --pane #{pane_id} --socket \(sock)"
+        let pyPath = tmuxFormatEscape(pythonPath(on: targetHost))
+        let pipeShell = "[ -f \(script) ] && GREENLIGHT_HOME=\(home) \(pyPath)exec python3 \(script) record --pane #{pane_id} --socket \(sock)"
         let innerPipe = "pipe-pane -O " + tmuxQuote(pipeShell)
         let hookVal = "if -F \"#{||:#{pane_pipe},#{m:gl-warm-*,#{session_name}}}\" \"\" " + tmuxQuote(innerPipe)
         return [

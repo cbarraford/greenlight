@@ -5,21 +5,22 @@ import Foundation
 func checkSetup(check: (String, Bool) -> Void) {
     let fm = FileManager.default, dir = fm.temporaryDirectory.appendingPathComponent("greenlight-setuptest-\(getpid())").path
     let home = dir + "/home", skill = home + "/.claude/skills/greenlight"
-    let savedLocalDir = pythonDir(on: "local"), savedLocalPy = localPythonPath()
+    let savedLocalDir = pythonDir(on: "local"), savedLocalPy = localPythonPath(), savedHost = ud.object(forKey: "host")
     defer {
         try? fm.removeItem(atPath: dir)
         setPythonDir("", on: "box")
         setPythonDir(savedLocalDir, on: "local")
         setLocalPythonPath(savedLocalPy)
+        if let savedHost { ud.set(savedHost, forKey: "host") } else { ud.removeObject(forKey: "host") }
     }
     func tool(_ path: String, _ body: String) {
         try? fm.createDirectory(atPath: (path as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
         fm.createFile(atPath: path, contents: Data("#!/bin/sh\n\(body)\n".utf8), attributes: [.posixPermissions: 0o755])
     }
-    func probe() -> SetupFacts? {
+    func probe(authTimeout: Int = 5) -> SetupFacts? {
         let noise = "echo 'motd: welcome'; echo 'end of motd'; echo 'code git'; echo 'auth gh'; echo 'brew /fake/brew'; echo 'git tip'; "
         let r = Subprocess.runBounded(exe: "/usr/bin/env", args: ["-i", "HOME=\(home)", "PATH=\(dir)/first:/usr/bin:/bin", "/bin/sh", "-c",
-            noise + SetupFacts.script(code: "~/.claude/skills/greenlight", home: "~/.greenlight")], timeout: 30)
+            noise + SetupFacts.script(code: "~/.claude/skills/greenlight", home: "~/.greenlight", authTimeout: authTimeout)], timeout: 30)
         return r.exitCode == 0 ? SetupFacts(r.stdout) : nil
     }
     tool("\(dir)/first/python3", "exit 1"); tool("\(home)/.local/bin/python3", "exit 0")
@@ -29,7 +30,55 @@ func checkSetup(check: (String, Bool) -> Void) {
           a?.at["python3"] == "\(home)/.local/bin/python3" && a?.oldPython == "\(dir)/first/python3" && a?.pythonDir == "\(home)/.local/bin")
     check("setup: finds tools on the PATH and in those folders, ignores noisy MOTD lines, and checks sign-in",
           a?.at["wt"] == "\(home)/.local/bin/wt" && a?.at["claude"] == "\(dir)/first/claude" && a?.at["glab"] == "\(dir)/first/glab"
-          && a?.auth == ["gh"] && a?.code == "" && a?.at["brew"] != "/fake/brew" && !(a?.arch ?? "").isEmpty)
+          && a?.auth == ["gh"] && a?.slowAuth == [] && a?.code == "" && a?.at["brew"] != "/fake/brew" && !(a?.arch ?? "").isEmpty)
+    // A hanging glab (normal sleep) is cut off by authTimeout while gh and python3 still report cleanly, and its child sleep exits
+    let childPidFile = "\(dir)/glab-child.pid"
+    tool("\(dir)/first/glab", "sleep 30 & echo $! > \(shellQuote(childPidFile)); wait")
+    let tHang0 = Date()
+    let hangGlab = probe(authTimeout: 1)
+    let hangGlabSecs = Date().timeIntervalSince(tHang0)
+    let childPid = (try? String(contentsOfFile: childPidFile, encoding: .utf8)).flatMap { Int32($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+    let childGone = childPid.map { pid in
+        let end = Date().addingTimeInterval(1)
+        while kill(pid, 0) == 0 && Date() < end { RunLoop.current.run(until: Date().addingTimeInterval(0.05)) }
+        return kill(pid, 0) != 0
+    } ?? false
+    check("setup: a hanging glab is bounded, its child exits, and gh + python3 still report: \(String(describing: hangGlab)) (\(hangGlabSecs)s, childPid=\(String(describing: childPid)))",
+          hangGlabSecs < 8 && childGone && hangGlab?.at["python3"] == "\(home)/.local/bin/python3" && hangGlab?.at["glab"] == "\(dir)/first/glab"
+          && hangGlab?.auth == ["gh"] && hangGlab?.slowAuth == ["glab"]
+          && hangGlab?.rows.first(where: { $0.id == "auth" })?.ok == true)
+    // A hanging gh on the first loop iteration does not prevent glab from succeeding on the second
+    tool("\(home)/.local/bin/gh", "sleep 30")
+    tool("\(dir)/first/glab", "exit 0")
+    let tGh0 = Date()
+    let hangGh = probe(authTimeout: 1)
+    check("setup: a hanging gh is bounded while glab still signs in: \(String(describing: hangGh))",
+          Date().timeIntervalSince(tGh0) < 8 && hangGh?.auth == ["glab"] && hangGh?.slowAuth == ["gh"]
+          && hangGh?.rows.first(where: { $0.id == "auth" })?.ok == true)
+    // A SIGTERM-ignoring hanging glab with a deterministic failing gh stub (never falling through to host gh) still finishes via SIGKILL,
+    // reports python3, marks auth Timed out, and suggests auth login for the CLI that answered not-signed-in
+    tool("\(home)/.local/bin/gh", "exit 1")
+    tool("\(dir)/first/glab", "trap '' TERM; sleep 30")
+    let tKill0 = Date()
+    let hangOnly = probe(authTimeout: 1)
+    let hangOnlySecs = Date().timeIntervalSince(tKill0)
+    let authRow = hangOnly?.rows.first(where: { $0.id == "auth" })
+    check("setup: a SIGTERM-ignoring hanging glab is SIGKILLed and reports python3 with Timed out auth: \(String(describing: hangOnly)) (\(hangOnlySecs)s)",
+          hangOnlySecs < 8 && hangOnly?.at["python3"] == "\(home)/.local/bin/python3" && hangOnly?.at["glab"] == "\(dir)/first/glab"
+          && hangOnly?.auth == [] && hangOnly?.slowAuth == ["glab"]
+          && authRow?.ok == false && authRow?.lack == "Timed out" && (authRow?.detail.contains("glab") == true)
+          && (hangOnly?.command.contains("gh auth login") == true))
+    // When every installed forge CLI times out, command does not ask to log in again
+    tool("\(home)/.local/bin/gh", "sleep 30")
+    tool("\(dir)/first/glab", "sleep 30")
+    let tBoth0 = Date()
+    let hangAll = probe(authTimeout: 1)
+    let bothRow = hangAll?.rows.first(where: { $0.id == "auth" })
+    check("setup: when both gh and glab hang, both report Timed out and command omits auth login: \(String(describing: hangAll))",
+          Date().timeIntervalSince(tBoth0) < 10 && hangAll?.auth == [] && hangAll?.slowAuth == ["gh", "glab"]
+          && bothRow?.ok == false && bothRow?.lack == "Timed out" && (bothRow?.detail.contains("gh and glab didn’t answer in time") == true)
+          && !(hangAll?.command.contains("auth login") ?? true))
+    tool("\(home)/.local/bin/gh", "exit 0"); tool("\(dir)/first/glab", "exit 1")
     check("setup: truncated output with a noisy 'end' line is rejected", SetupFacts("end of motd\nos Darwin\n") == nil && SetupFacts("GLSETUP end yes\n") == nil)
     tool("\(dir)/first/python3", "exit 0")
     let bare = probe()
@@ -76,7 +125,18 @@ func checkSetup(check: (String, Bool) -> Void) {
     let strippedApt = facts("os Linux\napt yes\ngit /usr/bin/git\ntmux /usr/bin/tmux\ngh /usr/bin/gh\nauth gh\nclaude /x/claude\nwt /x/wt")
     check("setup: a stripped apt host with no initial Python still installs 3.13 via uv: \(strippedApt.command)",
           strippedApt.command.contains("~/.local/bin/uv python install 3.13 --default") && !strippedApt.command.contains("apt-get install -y curl xz-utils python3"))
-    check("setup: no commands for a package manager we don't know", facts("os Linux").command.isEmpty)
+    check("setup: no commands for a package manager we don't know", facts("os Linux").command.isEmpty && facts("os Linux").unknownManager)
+    let linuxSlow = facts("os Linux\n\(ready)\nslowauth gh")
+    let linuxNoTmux = facts("os Linux\npython3 /usr/bin/python3\ngit /usr/bin/git\nwt /usr/bin/wt\ngh /usr/bin/gh\nclaude /x/claude\nslowauth gh")
+    let linuxNoAuth = facts("os Linux\n\(ready)")
+    let macSlow = facts("os Darwin\n\(ready)\nslowauth gh")
+    let aptSlow = facts("os Linux\napt yes\n\(ready)\nslowauth gh")
+    check("setup: unknownManager banner hides when only auth timed out, and shows when a tool or sign-in is missing on non-apt Linux",
+          linuxSlow.command.isEmpty && !linuxSlow.unknownManager
+          && linuxNoTmux.command.isEmpty && linuxNoTmux.unknownManager
+          && linuxNoAuth.command.isEmpty && linuxNoAuth.unknownManager
+          && macSlow.command.isEmpty && !macSlow.unknownManager
+          && aptSlow.command.isEmpty && !aptSlow.unknownManager)
 
     setPythonDir("", on: "local"); setLocalPythonPath("")
     let run = "python3 \(shellPath(greenlightCode))/scripts/dash.py stream"
@@ -132,6 +192,38 @@ func checkSetup(check: (String, Bool) -> Void) {
     ui.activated(after: -1)
     check("setup: coming back asks a host that didn't answer again", ui.error.isEmpty && ui.facts != nil)
     check("setup: later commands there use the Python it found: \(pyCmd(on: "box"))", ui.canInstall && pyCmd(on: "box").contains(" PATH='/o p/bin':\"$PATH\" python3 ") && !pyCmd(on: "other").contains(" PATH="))
+    let boxBridge = TermBridgePool.launchSpec(for: "box")?.args.last ?? ""
+    let otherBridge = TermBridgePool.launchSpec(for: "other")?.args.last ?? ""
+    let boxHooks = App.paneRecorderHooks(for: "box")
+    let otherHooks = App.paneRecorderHooks(for: "other")
+    let boxHookToks = LocalTmux.splitTmuxCommands(boxHooks)
+    check("setup: remote TermBridgePool and paneRecorderHooks use the host's pythonPath",
+          boxBridge.contains(#"PATH='\''/o p/bin'\'':"$PATH" exec python3 "#) && !otherBridge.contains("/o p/bin")
+          && boxHookToks.filter { $0 == ";" }.count == boxHooks.count
+          && boxHookToks.filter { $0.contains(#"PATH='/o p/bin':\\\"\\\$PATH\\\" exec python3 "#) }.count == boxHooks.count
+          && otherHooks.allSatisfy { !$0.contains("/o p/bin") })
+    setPythonDir("/o'p #1/bin", on: "box")
+    let hashHooks = App.paneRecorderHooks(for: "box")
+    let hashHookToks = LocalTmux.splitTmuxCommands(hashHooks)
+    check("setup: paneRecorderHooks escapes # and quotes in pythonDir for tmux",
+          hashHooks.allSatisfy { $0.contains("##1/bin") }
+          && hashHookToks.filter { $0 == ";" }.count == hashHooks.count
+          && hashHookToks.filter { $0.contains(#"PATH='/o'\\\\''p ##1/bin':\\\"\\\$PATH\\\" exec python3 "#) }.count == hashHooks.count)
+    setPythonDir("/o p/bin", on: "box")
+    let st = AppSettings(); st.runHost = "box"; var testHostCmd = ""
+    st.testHost(executor: MockExecutor { cmd, _, _ in testHostCmd = cmd; return RPCResult(stdout: "ok\n", exitCode: 0) })
+    check("setup: AppSettings.testHost uses the host's pythonPath", testHostCmd.hasPrefix("PATH='/o p/bin':\"$PATH\" command -v python3"))
+    // Verify both `PATH=... exec python3` and `PATH=... command -v python3` select the discovered python3 over an older/missing one on PATH
+    let customPyDir = dir + "/custom bin", oldPyDir = dir + "/oldbin"
+    tool(oldPyDir + "/python3", "echo old")
+    tool(customPyDir + "/python3", "echo custom")
+    setPythonDir(customPyDir, on: "box")
+    let execRes = Subprocess.runBounded(exe: "/bin/sh", args: ["-c", "PATH=\(shellQuote(oldPyDir + ":/usr/bin:/bin")); \(pythonPath(on: "box"))exec python3"], timeout: 10)
+    let cmdvRes = Subprocess.runBounded(exe: "/bin/sh", args: ["-c", "PATH=/bin; \(pythonPath(on: "box"))command -v python3"], timeout: 10)
+    check("setup: pythonPath before exec python3 and command -v python3 resolves the discovered binary",
+          execRes.exitCode == 0 && execRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == "custom"
+          && cmdvRes.exitCode == 0 && cmdvRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == customPyDir + "/python3")
+    setPythonDir("/o p/bin", on: "box")
     // Missing archive reports a clear error instead of silently returning
     ui.archive = URL(fileURLWithPath: dir + "/missing.tar.gz")
     ex.reset(); ui.install()
@@ -157,7 +249,9 @@ func checkSetup(check: (String, Bool) -> Void) {
     // Completed negative probe clears stale pythonDir on remote host
     reply = RPCResult(stdout: "\(SetupFacts.tag)os Linux\n\(SetupFacts.tag)oldpython /usr/bin/python3\n\(SetupFacts.tag)end yes\n", exitCode: 0)
     ui.stage = .check; ui.check(on: "box")
-    check("setup: a negative probe clears stale pythonDir on remote host", !pyCmd(on: "box").contains(" PATH="))
+    check("setup: a negative probe clears stale pythonDir on remote host", !pyCmd(on: "box").contains(" PATH=")
+          && !(TermBridgePool.launchSpec(for: "box")?.args.last ?? "").contains("/o p/bin")
+          && App.paneRecorderHooks(for: "box").allSatisfy { !$0.contains("/o p/bin") })
     reply = RPCResult(stdout: "\(SetupFacts.tag)os Linux\n\(SetupFacts.tag)code git\n\(SetupFacts.tag)python3 /usr/bin/python3\n\(SetupFacts.tag)bare yes\n\(SetupFacts.tag)end yes\n", exitCode: 0)
     ui.stage = .check; ui.check(on: "box"); ex.reset(); ui.install()
     check("setup: a checkout is never installed over, and a good plain python3 clears the folder", !ui.canInstall && ex.calls.isEmpty && !pyCmd(on: "box").contains(" PATH="))
