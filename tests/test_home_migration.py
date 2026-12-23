@@ -307,7 +307,7 @@ def test_newer_facts_outlive_a_damaged_row(home):
         for odd, goal, state in (({"row_patches": [patch]}, "Newer", "opened"),
                                  (merged | {"dashboard_merges": [merge]}, "Merge !42", "merged"),
                                  *(({"row_patches": [patch | {"row": bad}]}, "Merge !42", "opened") for bad in (
-                                     {"id": row["id"]}, row | {"next": {"owner": "done"}}, *({k: v for k, v in row.items() if k != gone} for gone in ("name", "agent")))),
+                                     {"id": row["id"]}, row | {"next": {"owner": "done"}}, row | {"next": {"owner": "done", "step": "done", "hidden": True}}, *({k: v for k, v in row.items() if k != gone} for gone in ("name", "agent")))),
                                  (merged | {"dashboard_merges": [merge | {"row": {"next": {"owner": "done"}}}]}, "Merge !42", "merged"),
                                  (merged | {"dashboard_merges": [merge | {"row": {"next": 7}}, merge | {"row": 7}]}, "Merge !42", "opened")):
             (home.path / "last.json").write_text(json.dumps(good | {"rows": good["rows"] + broken} | odd))
@@ -320,6 +320,7 @@ def test_newer_facts_outlive_a_damaged_row(home):
             home.run("greenlight", "scan")  # and reads back what it saved
             got = {r["name"]: r for r in home.json("last.json")["rows"]}["fix-auth"]
             assert (got["goal"], got["mr"]["state"]) == (goal, state), (broken, odd)
+            assert state == "opened" or "ready for review" not in got["next"]["action"], "a merged MR asks for nothing"
 
 
 @pytest.mark.parametrize("home", ["2026-12"], indirect=True)

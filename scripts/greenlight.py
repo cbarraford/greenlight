@@ -2679,7 +2679,7 @@ def _showable(r):
     """A saved row with everything a scan's output needs, so it can stand in for a fresh one."""
     import conflict_radar  # noqa: PLC0415
     try:
-        return _whole_row(r) and bool(_report.render_report({"rows": [r]}, overlap_short_fn=conflict_radar.short))
+        return _whole_row(r) and isinstance(r["next"].get("action"), str) and bool(_report.render_report({"rows": [r]}, overlap_short_fn=conflict_radar.short))
     except (AttributeError, KeyError, TypeError, ValueError):
         return False
 
@@ -3474,7 +3474,7 @@ def keep(result, expected_backfill_revision=ANY_BACKFILL_REVISION):
                         merged["mr"] = mr | {"state": "merged"}
                         if "next" in patch["row"]:
                             said = {k: v for k, v in patch["row"]["next"].items() if v is not None}
-                            merged["next"] = {k: row["next"][k] for k in ("step", "action") if k in row["next"]} | said
+                            merged["next"] = {"step": "merged", "action": "merged"} | said
                         merged["life"] = _mod("lifestage").place(merged) if patch.get("request") else patch["row"].get("life", merged.get("life"))
                         rows[i] = merged
             if patches:
