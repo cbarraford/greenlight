@@ -131,15 +131,14 @@ final class TermBridgePool {
             let codeDir = (p.code as NSString).expandingTildeInPath
             let script = codeDir + "/scripts/term_bridge.py"
             guard FileManager.default.fileExists(atPath: script) else { return nil }
-            let pyBins = ["/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/usr/bin/python3"]
-            guard let pyBin = pyBins.first(where: { FileManager.default.fileExists(atPath: $0) }) else { return nil }
+            guard let pyBin = localPython() else { return nil }
             env["GREENLIGHT_HOME"] = (p.home as NSString).expandingTildeInPath
             env["GREENLIGHT_TMUX_SOCKET"] = tmuxSocketName
             return (pyBin, [script], env)
         }
         let script = "\(shellPath(p.code))/scripts/term_bridge.py"
         let remote = App.fastPathPrefix
-            + "[ -f \(script) ] && GREENLIGHT_HOME=\(shellPath(p.home)) GREENLIGHT_TMUX_SOCKET=\(shellQuote(tmuxSocketName)) exec python3 \(script)"
+            + "[ -f \(script) ] && GREENLIGHT_HOME=\(shellPath(p.home)) GREENLIGHT_TMUX_SOCKET=\(shellQuote(tmuxSocketName)) \(pythonPath(on: targetHost))exec python3 \(script)"
         let args = ["-T", "-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "BatchMode=yes",
                     "-o", "ClearAllForwardings=yes", "-o", "ConnectTimeout=10",
                     "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2"]

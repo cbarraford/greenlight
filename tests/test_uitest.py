@@ -1440,6 +1440,81 @@ def verify_prompt_picker(ui1: uitest.UITestSession) -> None:
     print("ok  Model picker: a repository prompt's saves with Save prompt, and closes when Settings goes to another repository")
 
 
+def verify_setup(ui1: uitest.UITestSession, shot_dir: Path) -> None:
+    """The first install's window, every state in light and dark, against a host that answers what the test says
+    (app/Tests/SetupTests.swift checks the probe, SshTests.swift installs for real)."""
+    archive = ui1.root / "backend.tar.gz"
+    archive.write_bytes(b"tar")
+    tools = "".join(f"{n} /opt/homebrew/bin/{n}\n" for n in ("brew", "tmux", "git", "wt", "gh", "claude"))
+    ready = f"os Darwin\npython3 /opt/homebrew/bin/python3\nbare yes\n{tools}auth gh\n"
+
+    def until(what: str, ok) -> dict:
+        deadline = time.time() + 20
+        while not ok(r := ui1.action("setup")):
+            assert time.time() < deadline, (what, r)
+            time.sleep(0.15)
+        return r
+
+    def glsetup_facts(facts: str) -> str:
+        return "".join(f"GLSETUP {ln}\n" for ln in facts.splitlines() if ln) + "GLSETUP end yes\n" if facts else ""
+
+    def found(facts: str, **more) -> dict:
+        ui1.action("setup", stage="check", open=True, archive=str(archive), facts=glsetup_facts(facts), **more)
+        return until("checked", lambda r: not r["busy"])
+
+    def click(tag: str) -> None:
+        until(tag, lambda r: tag in r["drawn"])
+        r = ui1.action("press", steps=[f"click:id:{tag}@setup"])
+        assert r["ok"], (tag, r)
+
+    def shot(name: str) -> None:
+        for theme in ("light", "dark"):
+            assert ui1.action("setAppearance", to=theme)["ok"]
+            time.sleep(0.4)
+            p = shot_dir / f"setup-{name}-{theme}.png"
+            assert ui1.screenshot(p, window="setup")["ok"], p.name
+            assert_png(p)
+
+    r = found("os Darwin\noldpython /usr/bin/python3\n")
+    assert r["missing"] == ["python", "tmux", "git", "wt", "auth", "agent"] and not r["canInstall"], r
+    shot("new-mac")
+    r = found(ready.replace("auth gh\n", ""))
+    assert r["missing"] == ["auth"] and r["canInstall"] and r["command"].endswith("gh auth login"), r
+    shot("almost")
+    assert found("os Linux\n")["command"] == ""
+    shot("other-linux")
+    r = found(ready + "code git\n")
+    assert r["code"] == "git" and not r["canInstall"], r
+    until("Done in Install's place", lambda r: "setup:close" in r["drawn"] and "setup:install" not in r["drawn"])
+    shot("checkout")
+    assert not found(ready + "code other\n")["canInstall"]
+    shot("in-the-way")
+    r = found("")
+    assert r["error"] and r["detail"] and not r["canInstall"], r
+    shot("no-answer")
+    ui1.action("setup", stage="check", open=True, facts=glsetup_facts(ready), secs=3)
+    until("checking", lambda r: r["busy"] and not r["error"])
+    shot("checking")
+    until("checked", lambda r: not r["busy"])
+    found(ready, installs='{"ok": false, "reason": "smoke_failed", "detail": "doctor gave no answer"}')
+    click("setup:install")
+    until("refused", lambda r: r["detail"] == "smoke_failed: doctor gave no answer")
+    shot("failed")
+    found(ready, installs='{"ok": true}', secs=3)
+    click("setup:install")
+    until("installing", lambda r: r["busy"] and not r["canInstall"])
+    shot("installing")
+    until("installed", lambda r: r["stage"] == "done" and "setup:reopen" in r["drawn"])
+    shot("done")
+    ui1.action("setup", stage="move")
+    until("move it", lambda r: "setup:quit" in r["drawn"])
+    shot("move")
+    click("setup:stay")
+    until("checks here instead", lambda r: r["stage"] == "check" and not r["busy"])
+    assert ui1.action("press", steps=["key:escape@setup"])["ok"]
+    until("closed", lambda r: not r["visible"])
+
+
 def verify_bug_report(ui1: uitest.UITestSession, shot_dir: Path) -> None:
     """Your own bug report in its window: real clicks through form, preview and filing, with a stub gh that can upload; what the host
     received; Escape and the close button ask before anything written is lost."""
@@ -3915,6 +3990,7 @@ def main() -> None:
         # 4. Viewport resize (small/large) + rescan + Settings open/close
         verify_resize_rescan_and_settings(ui1, shot_dir)
         verify_bug_report(ui1, shot_dir)
+        verify_setup(ui1, shot_dir)
         verify_gemini_settings(ui1, shot_dir)
         verify_repo_config_typing(ui1, shot_dir)
         verify_repo_config_layered_edit(ui1, shot_dir)

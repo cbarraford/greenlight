@@ -444,6 +444,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.scheduleSessionSave() }
         }
+        if !uitest && !selftest && !unittest { offerSetup() }  // after the windows above, or they cover it
         if uitest, let sock = uitestSocketPath {
             let srv = UITestServer(app: self, socketPath: sock)
             uitestServer = srv
@@ -493,6 +494,18 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         w.contentView = host; w.contentMinSize = NSSize(width: 560, height: 440)
         w.delegate = BugReportState.shared
         BugReportState.shared.close = { [weak w] in w?.performClose(nil) }
+        return w
+    }()
+    private var setupWindowLoaded = false
+    lazy var setupWindow: NSWindow = {
+        setupWindowLoaded = true
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 640, height: 640), styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                         backing: .buffered, defer: false)
+        w.title = "Set up Greenlight"; w.titlebarAppearsTransparent = true; w.isReleasedWhenClosed = false; w.collectionBehavior.insert(.fullScreenNone)
+        let host = NSHostingView(rootView: SetupView(settings: greenlight.settings)); host.sizingOptions = []
+        w.contentView = host; w.contentMinSize = NSSize(width: 560, height: 440)
+        SetupState.shared.close = { [weak w] in w?.performClose(nil) }
+        SetupState.shared.reopen = { [weak self] in self?.show(); self?.greenlight.settings.relaunch() }  // the session it saves opens on the dashboard
         return w
     }()
     func openModelPicker(_ request: ModelPickerRequest) {
@@ -905,7 +918,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             it.keyEquivalentModifierMask = [.command, .option]; it.target = self
             win?.insertItem(it, at: at + i)
         }
-        _ = menu("Help", [("Report a Bug…", "appReportBug", "")], target: self)
+        _ = menu("Help", (bundledBackend == nil ? [] : [("Set Up Greenlight…", "appSetup", "")]) + [("Report a Bug…", "appReportBug", "")], target: self)
         NSApp.mainMenu = bar
     }
     @objc func appNewWindow() { newWindow(in: NSApp.keyWindow) }
@@ -958,6 +971,28 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         }
         w.backgroundColor = NSColor(bg)
         presentWindow(w)
+    }
+    /// Help › Set Up Greenlight…, and a launch that finds something missing (Setup.swift).
+    @objc func appSetup() {
+        if SetupState.shared.stage == .check { SetupState.shared.check() }
+        showSetup()
+    }
+    func showSetup() {
+        let w = setupWindow
+        if !w.isVisible && !w.isMiniaturized { w.center() }
+        w.backgroundColor = NSColor(bg)
+        presentWindow(w)
+    }
+    /// A downloaded Greenlight at launch: does it have to move, and does its host have the scripts and a Python for them? One that
+    /// can't be reached is the dashboard's to report.
+    func offerSetup() {
+        guard bundledBackend != nil, devDir == nil else { return }
+        let app = Bundle.main.bundleURL
+        if misplaced(app.path, readOnly: (try? app.resourceValues(forKeys: [.volumeIsReadOnlyKey]))?.volumeIsReadOnly ?? false) {
+            SetupState.shared.stage = .move
+            return showSetup()
+        }
+        SetupState.shared.check { [weak self] f in if let f, !f.installed || f.at["python3"] == nil { self?.showSetup() } }
     }
     @objc func appToggleTerm() { toggleTerm(in: keyCenterWindow) }
     /// ⌘⇧T in window `k`: a second Center, its popped-out chat or its Basement switches that Center's floors (issue 450); anywhere
@@ -1989,8 +2024,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         let p = hostPaths(for: "local")
         let codeDir = (p.code as NSString).expandingTildeInPath
         let ensureScript = codeDir + "/scripts/tmux_server.py"
-        let pyBins = ["/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/usr/bin/python3"]
-        let pyBin = pyBins.first(where: { FileManager.default.fileExists(atPath: $0) })
+        if bundledBackend != nil, !FileManager.default.fileExists(atPath: ensureScript) { return }  // setup hasn't run (Setup.swift)
+        let pyBin = localPython()
         let homeDir = (p.home as NSString).expandingTildeInPath
         localTmux.warm(socket: tmuxSocketName, opts: App.tmuxOpts, hooks: App.paneRecorderHooks(for: "local"),
                        ensureScript: ensureScript, pyBin: pyBin, greenlightHome: homeDir)
@@ -2221,7 +2256,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     static let tmuxOpts = ["set -g status off", "set -g prefix None", "set -s escape-time 0", "set -g set-titles on",
         // the inner app's own title (Claude Code's "✳ name"); else the folder, not tmux's default (the hostname); "⌬ " for codex, "◈ " for agy
         "set -g set-titles-string '#{?#{m:*codex*,#{pane_current_command}},⌬ ,#{?#{m:*agy*,#{pane_current_command}},◈ ,}}#{?#{==:#{pane_title},#{host}},#{pane_current_path},#{pane_title}}'",
-        "set -g default-terminal tmux-256color", "set -s 'terminal-features[90]' 'xterm-256color:RGB'", "set -g allow-passthrough on",
+        "set -g default-terminal tmux-256color", "set -s 'terminal-features[90]' 'xterm-256color:RGB'",
+        "set -gq allow-passthrough on",  // -q: tmux < 3.3 (e.g. Ubuntu 22.04's 3.2a) rejects unknown options and aborts start-server/new-session
         "set -g history-limit 50000", "set -s 'terminal-overrides[90]' '*:smcup@:rmcup@'",  // no alternate screen: slow output also lands in the page's own scrollback
         // tmux draws screens, not lines: a fast burst reaches the page as its last screenful, so the history is tmux's. The page's
         // wheel sends SGR wheel events (after paneCmd's tmuxMark): copy-mode (-e: out again at the bottom), a line each; ⌃⌥⇧-wheel
@@ -2275,7 +2311,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         let script = tmuxFormatEscape("\(shellPath(p.code))/scripts/pane_log.py")
         let home = tmuxFormatEscape(shellPath(p.home))
         let sock = tmuxFormatEscape(shellQuote(tmuxSocketName))
-        let pipeShell = "[ -f \(script) ] && GREENLIGHT_HOME=\(home) exec python3 \(script) record --pane #{pane_id} --socket \(sock)"
+        let pyPath = tmuxFormatEscape(pythonPath(on: targetHost))
+        let pipeShell = "[ -f \(script) ] && GREENLIGHT_HOME=\(home) \(pyPath)exec python3 \(script) record --pane #{pane_id} --socket \(sock)"
         let innerPipe = "pipe-pane -O " + tmuxQuote(pipeShell)
         let hookVal = "if -F \"#{||:#{pane_pipe},#{m:gl-warm-*,#{session_name}}}\" \"\" " + tmuxQuote(innerPipe)
         return [
@@ -2305,7 +2342,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             // a Mac's server starts from launchd, outside this app's coalition (a Force Quit kills the coalition): tmux_server.py.
             // rc 3: a server holds the socket but doesn't answer, and start-server would put a second one on it, orphaning every
             // agent: a plain shell instead, before any mark (the page mustn't take it for tmux) or the run (never marked delivered)
-            + (isLocalHost(hooksHost ?? host) ? "\(pyCmd(on: "local"))/tmux_server.py ensure >/dev/null 2>&1 || [ $? != 3 ] || { "
+            // Before setup (waitsForSetup) there's no script to run, and maybe only Apple's stand-in python3
+            + (isLocalHost(hooksHost ?? host) && !waitsForSetup(pyCmd(on: "local")) ? "\(pyCmd(on: "local"))/tmux_server.py ensure >/dev/null 2>&1 || [ $? != 3 ] || { "
                 + "echo 'greenlight: the tmux server is not answering (out of open files?), so no second one was started: see diag.py doctor'; "
                 + "exec env \(envArgs) $SHELL -l; }; " : "")
             + (run.isEmpty ? "command -v tmux >/dev/null || exec env \(envArgs) $SHELL -l; "
@@ -2770,6 +2808,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         adjustTickCadence()
         dashStream.syncWebVisibility()
         if !unittest { warmTermMetadata() }
+        if bundledBackend != nil, setupWindowLoaded, setupWindow.isVisible { SetupState.shared.activated() }
         syncGlance(refreshPucks: false)
         emitCheckIn(checkIn.begin(via: "app", state: glance.desk.state))
         for c in allCenters where c.chatShown { c.core.missed = 0 }
@@ -3157,7 +3196,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         try? FileManager.default.removeItem(atPath: Diag.marker)  // a clean quit: no prev_crash next launch
     }  // port tunnels die with the app
     /// Opening the app again (Dock, Spotlight, Finder, `open`) shows the window.
-    func applicationShouldHandleReopen(_ s: NSApplication, hasVisibleWindows: Bool) -> Bool { upstairs ? show() : basement(); return false }
+    func applicationShouldHandleReopen(_ s: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        if bundledBackend != nil, setupWindowLoaded, setupWindow.isVisible { showSetup() } else { upstairs ? show() : basement() }  // back from the Terminal: setup, not a floor over it
+        return false
+    }
 
     var keysShown = 0  // how often show() handed Center the keys followUp left it (keysOnShow); --uitest's state reads it
     /// Greenlight Center, straight up (a page link, Settings, a notification): the Basement steps aside, no ride.

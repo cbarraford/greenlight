@@ -294,13 +294,20 @@ def _check_swap(ver: str) -> Path:
     return root
 
 
-def swap(ver: str, wait: float = 120.0) -> dict[str, Any]:
+def swap(ver: str, wait: float = 120.0, fresh: bool = False) -> dict[str, Any]:
     root = _check_swap(ver)
-    prev = active()
-    if prev == ver:
-        return {"ok": True, "current": ver, "changed": False}
-    with drained(wait):
-        _point(ver)
+    if fresh:
+        with drained(wait):
+            if managed() not in ("none", "versions") or active() is not None:
+                raise UpdateError("already_installed", active() or managed())
+            _point(ver)
+        prev = None
+    else:
+        prev = active()
+        if prev == ver:
+            return {"ok": True, "current": ver, "changed": False}
+        with drained(wait):
+            _point(ver)
     why = smoke(root)
     if why:
         if prev:
@@ -486,7 +493,7 @@ def run(a: argparse.Namespace) -> dict[str, Any]:
     if a.cmd == "install":
         return install(Path(a.src).expanduser(), a.version)
     if a.cmd == "swap":
-        return swap(a.ver, a.wait)
+        return swap(a.ver, a.wait, fresh=a.fresh)
     if a.cmd == "rollback":
         return rollback(a.wait)
     if a.cmd == "deploy":
@@ -506,6 +513,7 @@ def main(argv: list[str] | None = None) -> int:
         p = sub.add_parser(name)
         if name == "swap":
             p.add_argument("ver")
+            p.add_argument("--fresh", action="store_true", help="only install when no active backend is in place")
         p.add_argument("--wait", type=float, default=600.0 if name == "deploy" else 120.0, help="seconds to wait for a running tick")
     a = ap.parse_args(argv)
     t0 = time.monotonic()

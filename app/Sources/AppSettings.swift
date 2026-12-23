@@ -311,11 +311,11 @@ final class AppSettings: ObservableObject {
     func testHost(executor: RemoteExecutor = defaultExecutor) {
         let h = runHost, code = runCode.isEmpty ? "~/.claude/skills/greenlight" : runCode
         hostCheck = "Checking \(h)…"
-        executor.run("command -v python3 >/dev/null || { echo nopy; exit 3; }; test -f \(shellPath(code))/scripts/greenlight.py && echo ok", on: h) { [weak self] result in
+        executor.run("\(pythonPath(on: h))command -v python3 >/dev/null || { echo nopy; exit 3; }; test -f \(shellPath(code))/scripts/greenlight.py && echo ok", on: h) { [weak self] result in
             let out = result.stdout.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: "\n").last.map(String.init) ?? ""
             let rc = result.exitCode
             self?.hostCheck = out == "ok" ? "✓ \(h) is ready: greenlight is at \(code)." : out == "nopy" ? "✗ \(h) has no python3."
-                : rc == 255 || rc == -1 ? "✗ Can't reach \(h) over ssh (BatchMode: it needs key auth)." : "✗ \(h) has no \(code)/scripts/greenlight.py. Clone the repo there."
+                : rc == 255 || rc == -1 ? "✗ Can't reach \(h) over ssh (BatchMode: it needs key auth)." : "✗ \(h) has no \(code)/scripts/greenlight.py. \(bundledBackend == nil ? "Clone the repo there." : "Relaunch, and Greenlight offers to install it.")"
         }
     }
     func relaunch() {

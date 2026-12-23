@@ -2,6 +2,7 @@
 import base64
 import json
 import re
+import shutil
 import subprocess
 import tarfile
 from pathlib import Path
@@ -180,6 +181,23 @@ def test_this_repos_backend_installs_with_update_py(gl_home, tmp_path, monkeypat
     assert update.install(Path(tgz["path"])) == {"ok": True, "version": "main-9-feedbee", "installed": "new"}
     root = update.versions_dir() / "main-9-feedbee"
     assert (root / "scripts" / "update.py").is_file() and not (root / "tests").exists() and not (root / "app").exists()
+
+
+def test_backend_worktree_packs_without_git(repo, tmp_path):
+    with pytest.raises(release.ReleaseError, match="gitless"):
+        release.backend("main-2-deadbee", tmp_path / "nope", root=repo, worktree=True)
+    mirror = tmp_path / "mirror"
+    shutil.copytree(repo, mirror, ignore=shutil.ignore_patterns(".git"))
+    (mirror / "SKILL.md").write_text("# edited\n")
+    (mirror / "scripts" / "__pycache__").mkdir()
+    (mirror / "scripts" / "__pycache__" / "x.pyc").write_bytes(b"pyc")
+    out = release.backend("main-2-deadbee", tmp_path / "out", root=mirror, worktree=True)
+    with tarfile.open(out["path"]) as tf:
+        names = tf.getnames()
+        assert "greenlight-main-2-deadbee/scripts/update.py" in names
+        assert "greenlight-main-2-deadbee/VERSION" in names
+        assert not any("__pycache__" in n for n in names)
+        assert tf.extractfile("greenlight-main-2-deadbee/SKILL.md").read() == b"# edited\n"
 
 
 def test_notes_list_a_stable_tags_commits_or_a_main_builds_commit(repo):

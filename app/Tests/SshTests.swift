@@ -270,6 +270,36 @@ func sshTest() -> Never {
     check("chat: a turn whose connection drops goes on there, and its reply arrives once", running && reconnecting && new.filter { $0.contains("Loopback reply.") }.count == 1
           && !new.contains { $0.contains("Lost the connection") }, "running \(running) reconnecting \(reconnecting) \(new)")
 
+    // 8. Setup: this checkout's backend, packed as a release packs it, onto the machine without one
+    let link = "\(there)/.claude/skills/greenlight", fm = FileManager.default
+    let checkout = (try? fm.destinationOfSymbolicLink(atPath: link)) ?? ""
+    check("setup: loopback fixture starts with a skill symlink", !checkout.isEmpty, link)
+    if !checkout.isEmpty {
+        let out = NSTemporaryDirectory() + "greenlight-backend-\(getpid())"
+        defer {
+            _ = unlink(link)
+            try? fm.createSymbolicLink(atPath: link, withDestinationPath: checkout)
+            try? fm.removeItem(atPath: out)
+        }
+        var packArgs = ["python3", checkout + "/scripts/release.py", "backend", "--version", "main-1-abcdef0", "--out", out]
+        if !fm.fileExists(atPath: checkout + "/.git") { packArgs.append("--worktree") }
+        let packed = Subprocess.runBounded(exe: "/usr/bin/env", args: packArgs, timeout: 60)
+        check("setup: release.py packs the backend archive", packed.exitCode == 0, packed.stderrTail)
+        let ui = SetupState()
+        ui.archive = URL(fileURLWithPath: out + "/greenlight-backend-main-1-abcdef0.tar.gz")
+        ui.check(); spin(until: { ui.busy.isEmpty })
+        check("setup: a host with a checkout keeps it", ui.facts?.installed == true && !ui.canInstall, "\(packed.stderrTail) \(String(describing: ui.facts)) \(ui.error) \(ui.detail)")
+        _ = unlink(link)
+        ui.check(); spin(until: { ui.busy.isEmpty })
+        ui.install(); spin(90, until: { ui.busy.isEmpty })
+        let now = (try? fm.destinationOfSymbolicLink(atPath: link)) ?? ""
+        check("setup: a host with no Greenlight gets the app's own, over ssh", ui.stage == .done && now.hasSuffix("/.greenlight/code/current")
+              && fm.fileExists(atPath: link + "/scripts/greenlight.py") && fm.fileExists(atPath: "\(there)/.greenlight/last.json"), "\(ui.error) \(ui.detail) \(now)")
+        ui.check(); spin(until: { ui.busy.isEmpty })
+        let v = rpc("\(pyCmd(on: host))/update.py status")
+        check("setup: and runs it from then on", ui.facts?.installed == true && v.out.joined().contains("main-1-abcdef0"), said(v))
+    }
+
     c.modelFallbacks = keep
     pool.stopAll(); sshRpcMux = nil
     try? FileManager.default.removeItem(at: support)  // this process's own temp folder

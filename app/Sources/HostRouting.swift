@@ -56,7 +56,7 @@ func localBackendPrefix(server: String = host, serverCode: String = greenlightCo
 func pyCmd(on targetHost: String = host, env: String = "") -> String {
     let p = hostPaths(for: targetHost)
     let extra = env.isEmpty ? "" : "\(env) "
-    return "GREENLIGHT_HOME=\(shellPath(p.home)) GREENLIGHT_TMUX_SOCKET=\(shellQuote(tmuxSocketName)) \(extra)python3 \(shellPath(p.code))/scripts"
+    return "GREENLIGHT_HOME=\(shellPath(p.home)) GREENLIGHT_TMUX_SOCKET=\(shellQuote(tmuxSocketName)) \(extra)\(pythonPath(on: targetHost))python3 \(shellPath(p.code))/scripts"
 }
 
 func chatCmdFor(session: Int, on targetHost: String = host) -> String {

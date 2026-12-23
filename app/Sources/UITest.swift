@@ -266,6 +266,7 @@ final class UITestServer {
         case "settings": return app.settingsWindow
         case "modelPicker": return app.modelPickerWindow
         case "bugReport": return app.bugReportWindow.attachedSheet ?? app.bugReportWindow  // "Discard this report?" is in front
+        case "setup": return app.setupWindow
         case "chat": return app.chatWindow  // the chat popped out into its own window (popChat)
         case "orb": return app.termOrb  // the floating orb's own panel
         case "palette": return app.palettePanel  // the native Command Palette's panel, while it's up
@@ -730,6 +731,20 @@ final class UITestServer {
                 }
                 done(["ok": true, "visible": app.bugReportWindow.isVisible, "stage": stage, "busy": ui.busy, "error": ui.error, "titleError": ui.titleError, "wordsError": ui.wordsError,
                       "title": ui.title, "files": ui.files.map(\.name), "looked": ui.looked, "can": ui.can, "sheet": app.bugReportWindow.attachedSheet != nil, "drawn": drawn])
+            case "setup":  // --open true: Help › Set Up Greenlight…; --facts "os Darwin\n…": what the host answers (Setup.swift), "" for no answer;
+                // --installs JSON: what an install answers; --secs N: after how long; --stage move|check; --archive PATH. Always: where it is, and `drawn`
+                let ui = SetupState.shared
+                if let f = req["facts"] as? String { ui.executor = SetupStub(facts: f, installs: req["installs"] as? String ?? "", secs: (req["secs"] as? NSNumber)?.doubleValue ?? 0) }
+                if let a = req["archive"] as? String { ui.archive = URL(fileURLWithPath: a) }
+                if let s = req["stage"] as? String { ui.stage = s == "move" ? .move : .check }
+                if req["open"] as? Bool == true { app.appSetup() }
+                var drawn = [String]()
+                _ = UITestServer.firstView(in: app.setupWindow) { v in
+                    if v is UITestTag.TagView, let id = v.identifier?.rawValue { drawn.append(id) }
+                    return false
+                }
+                done(["ok": true, "visible": app.setupWindow.isVisible, "stage": "\(ui.stage)", "busy": ui.busy, "error": ui.error, "detail": ui.detail, "code": ui.facts?.code ?? "",
+                      "canInstall": ui.canInstall, "command": ui.facts?.command ?? "", "missing": ui.facts?.rows.filter { !$0.ok }.map(\.id) ?? [], "drawn": drawn])
             case "closeSettings":
                 app.greenlight.settingsOpen = false
                 app.settingsWindow.orderOut(nil)
@@ -1041,9 +1056,9 @@ final class UITestServer {
                 app.flushTermStates()
                 app.allCenters.forEach { $0.core.flushPersistence() }
                 done(["ok": true])
-            case "close":  // --window l1:<id>, view:<name>, modelPicker, bugReport, dashboard or terminal (the main ones hide): its close button
+            case "close":  // --window l1:<id>, view:<name>, modelPicker, bugReport, setup, dashboard or terminal (the main ones hide): its close button
                 let t = req["window"] as? String ?? ""
-                guard t.contains(":") || ["dashboard", "terminal", "modelPicker", "bugReport"].contains(t), let w = window(for: t, app: app) else { return done(["ok": false, "error": "no window"]) }
+                guard t.contains(":") || ["dashboard", "terminal", "modelPicker", "bugReport", "setup"].contains(t), let w = window(for: t, app: app) else { return done(["ok": false, "error": "no window"]) }
                 w.performClose(nil)
                 done(["ok": true, "l1": UITestServer.l1State(app)])
             case "activate":  // --window W: the app active with W key, as a click on W leaves it on a desktop (--uitest never is otherwise)
@@ -1669,4 +1684,20 @@ extension UITestServer {
 
 extension App {
     var rideNextName: String { rideNext.map { $0 ? "up" : "down" } ?? "" }
+}
+
+/// The `setup` action's host: it answers the probe with `facts` and an install (the one with something on stdin) with `installs`.
+private struct SetupStub: RemoteExecutor {
+    let facts: String, installs: String, secs: Double
+    func run(_ remote: String, on h: String, stdin: String, mux: Bool, onFinish: @escaping (RPCResult) -> Void) -> Process {
+        let out = stdin.isEmpty ? facts : installs
+        DispatchQueue.main.asyncAfter(deadline: .now() + secs) {
+            onFinish(RPCResult(stdout: out, stderrTail: out.isEmpty ? "ssh: connect to host box port 22: Operation timed out" : "", exitCode: out.isEmpty ? 255 : 0))
+        }
+        return Process()
+    }
+    func stream(_ remote: String, on h: String, stdin: String, mux: Bool, keepStdin: Bool, onReplace: ((Process) -> Void)?,
+                onLine: @escaping (String) -> Void, onFinish: @escaping (RPCResult) -> Void) -> Process {
+        run(remote, on: h, stdin: stdin, mux: mux, onFinish: onFinish)
+    }
 }

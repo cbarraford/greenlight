@@ -3,12 +3,17 @@
 tmux repaints only the last screen of a burst, so the page's own scrollback misses most output: the wheel has to reach
 tmux's history. Skipped where there's no tmux.
 """
+import base64
+import contextlib
 import fcntl
+import json
 import os
 import re
+import select
 import shutil
 import struct
 import subprocess
+import sys
 import termios
 import time
 from pathlib import Path
@@ -426,3 +431,148 @@ def test_server_opts_configured_once_apply_to_direct_new_session():
             client.close()
     finally:
         subprocess.run(["tmux", "-L", sock, "kill-server"], capture_output=True, timeout=10)
+
+
+def _tmux_version() -> tuple[int, int]:
+    out = subprocess.run(["tmux", "-V"], capture_output=True, text=True, timeout=5).stdout.strip()
+    m = re.search(r"(\d+)\.(\d+)", out)
+    return (int(m.group(1)), int(m.group(2))) if m else (0, 0)
+
+
+def _start_tmux(sock: str, opts: list[str], session: str) -> subprocess.CompletedProcess[str]:
+    cmd = f"tmux -L {sock} -f /dev/null start-server \\; " + " \\; ".join(opts) + f" \\; new-session -d -s {session} '/bin/sh'"
+    return subprocess.run(["/bin/sh", "-c", cmd], capture_output=True, text=True, timeout=10)
+
+
+def _kill_tmux(*socks: str) -> None:
+    for s in socks:
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            subprocess.run(["tmux", "-L", s, "kill-server"], capture_output=True, timeout=5)
+
+
+class _BridgeStream:
+    """Deadline-aware JSONL reader over a raw pipe fd so buffered lines are never missed by select()."""
+
+    def __init__(self, fd: int) -> None:
+        self.fd = fd
+        self.buf = b""
+
+    def read_event(self, timeout: float = 5.0) -> tuple[str, dict | None]:
+        end = time.monotonic() + timeout
+        while True:
+            if b"\n" in self.buf:
+                line, self.buf = self.buf.split(b"\n", 1)
+                return ("event", json.loads(line.decode("utf-8")))
+            rem = end - time.monotonic()
+            if rem <= 0:
+                return ("timeout", None)
+            if not select.select([self.fd], [], [], rem)[0]:
+                return ("timeout", None)
+            chunk = os.read(self.fd, 65536)
+            if not chunk:
+                return ("eof", None)
+            self.buf += chunk
+
+
+def _run_bridge_session(tmp_path: Path, sock: str, opts: list[str], session: str) -> None:
+    env = os.environ | {"GREENLIGHT_HOME": str(tmp_path), "GREENLIGHT_TMUX_SOCKET": sock, "SHELL": "/bin/sh"}
+    proc = subprocess.Popen(
+        [sys.executable, str(ROOT / "scripts/term_bridge.py")],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0, env=env,
+    )
+    try:
+        assert proc.stdin is not None and proc.stdout is not None
+        stream = _BridgeStream(proc.stdout.fileno())
+        kind, ready = stream.read_event(timeout=5.0)
+        assert kind == "event" and ready is not None and ready.get("e") == "ready" and ready.get("tmux") is True, (kind, ready)
+        for cmd in (
+            {"op": "config", "tmux_opts": opts, "hooks": []},
+            {"op": "open", "id": "0:1", "session": session, "cwd": str(tmp_path), "cols": 80, "rows": 24, "run": ""},
+        ):
+            proc.stdin.write((json.dumps(cmd) + "\n").encode("utf-8"))
+        proc.stdin.flush()
+
+        opened, sent, out_buf = False, False, b""
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline:
+            kind, ev = stream.read_event(timeout=max(0.05, deadline - time.monotonic()))
+            assert kind == "event" and ev is not None, f"bridge {kind} before shell output (opened={opened}, sent={sent})"
+            assert ev.get("e") != "exit", f"terminal exited immediately: {ev}"
+            if ev.get("e") == "opened":
+                opened = True
+            elif ev.get("e") == "out":
+                out_buf += base64.b64decode(ev["d"])
+                if opened and not sent:
+                    sent = True
+                    # Computed marker so PTY echo of the typed command cannot satisfy the check
+                    proc.stdin.write((json.dumps({"op": "in", "id": "0:1", "d": base64.b64encode(b"printf 'TMUX_COMPAT_%s\\n' OK\r").decode()}) + "\n").encode("utf-8"))
+                    proc.stdin.flush()
+                if b"TMUX_COMPAT_OK" in out_buf:
+                    break
+        assert opened and b"TMUX_COMPAT_OK" in out_buf, (opened, sent, out_buf[-200:])
+        ls = subprocess.run(["tmux", "-L", sock, "list-sessions", "-F", "#{session_name}"], capture_output=True, text=True, timeout=5)
+        assert session in ls.stdout.splitlines(), ls.stderr
+        ms = subprocess.run(["tmux", "-L", sock, "show-option", "-gv", "mode-style"], capture_output=True, text=True, timeout=5)
+        assert "reverse" in ms.stdout, ms.stderr
+    finally:
+        for pipe in (proc.stdin, proc.stdout):
+            if pipe is not None:
+                with contextlib.suppress(OSError):
+                    pipe.close()
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            proc.wait(timeout=3)
+        if proc.poll() is None:
+            with contextlib.suppress(OSError):
+                proc.kill()
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                proc.wait(timeout=2)
+
+
+def test_tmux_opts_survive_tmux_without_allow_passthrough():
+    """#815: Ubuntu 22.04 ships tmux 3.2a, which has no allow-passthrough option (added in 3.3).
+    `set -gq allow-passthrough on` must still enable it on tmux >= 3.3 and never abort startup when absent."""
+    opts = tmux_opts()
+    assert "set -gq allow-passthrough on" in opts
+
+    pid = os.getpid()
+    sock_on, sock_ctrl, sock_direct = f"gl-ap-on-{pid}", f"gl-ap-ctrl-{pid}", f"gl-ap-direct-{pid}"
+    absent_opts = [o.replace("allow-passthrough", "allow-passthrough-absent") for o in opts]
+    ctrl_opts = [o.replace("set -gq allow-passthrough on", "set -g allow-passthrough-absent on") for o in opts]
+    try:
+        # 1. Real App.tmuxOpts succeeds and enables allow-passthrough on tmux >= 3.3
+        r_on = _start_tmux(sock_on, opts, "mc-on")
+        assert r_on.returncode == 0, r_on.stderr
+        if _tmux_version() >= (3, 3):
+            ap = subprocess.run(["tmux", "-L", sock_on, "show-option", "-gv", "allow-passthrough"], capture_output=True, text=True, timeout=5)
+            assert ap.stdout.strip() == "on", ap.stderr
+
+        # 2. Control: without -q, an unknown option aborts start-server/new-session with exit 1
+        r_ctrl = _start_tmux(sock_ctrl, ctrl_opts, "mc-ctrl")
+        assert r_ctrl.returncode != 0 and "invalid option" in r_ctrl.stderr
+
+        # 3. Direct paneCmd path: with -q, an absent allow-passthrough succeeds and applies later opts
+        r_dir = _start_tmux(sock_direct, absent_opts, "mc-compat")
+        assert r_dir.returncode == 0, r_dir.stderr
+        ls = subprocess.run(["tmux", "-L", sock_direct, "list-sessions", "-F", "#{session_name}"], capture_output=True, text=True, timeout=5)
+        assert "mc-compat" in ls.stdout.splitlines(), ls.stderr
+        ms = subprocess.run(["tmux", "-L", sock_direct, "show-option", "-gv", "mode-style"], capture_output=True, text=True, timeout=5)
+        assert "reverse" in ms.stdout, ms.stderr
+    finally:
+        _kill_tmux(sock_on, sock_ctrl, sock_direct)
+
+
+def test_term_bridge_tmux_opts_with_and_without_allow_passthrough(tmp_path):
+    """#815: term_bridge.py opens a working shell with real App.tmuxOpts (setting allow-passthrough on tmux >= 3.3)
+    and also when allow-passthrough is absent (tmux < 3.3)."""
+    opts = tmux_opts()
+    absent_opts = [o.replace("allow-passthrough", "allow-passthrough-absent") for o in opts]
+    pid = os.getpid()
+    sock_on, sock_absent = f"gl-ap-bon-{pid}", f"gl-ap-babs-{pid}"
+    try:
+        _run_bridge_session(tmp_path / "on", sock_on, opts, "mc-bridge-on")
+        if _tmux_version() >= (3, 3):
+            ap = subprocess.run(["tmux", "-L", sock_on, "show-option", "-gv", "allow-passthrough"], capture_output=True, text=True, timeout=5)
+            assert ap.stdout.strip() == "on", ap.stderr
+        _run_bridge_session(tmp_path / "absent", sock_absent, absent_opts, "mc-bridge-compat")
+    finally:
+        _kill_tmux(sock_on, sock_absent)
