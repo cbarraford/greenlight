@@ -755,21 +755,25 @@ def unregister(ref, forge_path=None):
     return repo
 
 
-_CONVERSATION = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
 # agy's /swarm workers and subagents, under its data folder: worktrees/<conversation>/swarm-<name>-<hex>, and where older
 # versions put them. The conversation id must be there: a checkout you made in that folder under another name is yours
-_AGY_WORKER_RE = re.compile(rf"/(?:worktrees/{_CONVERSATION}|brain/{_CONVERSATION}/\.system_generated/worktrees)(?=/)")
+_CONVERSATION = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
+_AGY_WORKER = rf"/(?:worktrees/{_CONVERSATION}|brain/{_CONVERSATION}/\.system_generated/worktrees)/"
+_AGY_WORKER_RE = re.compile(_AGY_WORKER)
+_AGENT_WORKTREE_RE = re.compile(rf"/\.claude/worktrees/|/\.gemini/antigravity(?:-cli)?{_AGY_WORKER}")
 
 
 def agent_worktree(path):
     """A checkout a harness made for one of its own subagents or swarm workers (Claude Code's
     `<repo>/.claude/worktrees/agent-…`, agy's): not a workspace, so no listing has it (board, sidebar, scan, dispatch,
     cleanup). Removing it is the harness's job; the swarm's own workspace stays listed."""
-    if "/.claude/worktrees/" in path + "/":
+    path += "/"
+    if "/worktrees/" not in path:  # most checkouts: a listing asks about every one, so skip the folder lookup below
+        return False
+    if _AGENT_WORKTREE_RE.search(path):
         return True
-    folders = [path[:m.start()] for m in _AGY_WORKER_RE.finditer(path + "/")]  # all: the data folder may be inside such a path
-    return any(f.endswith(("/.gemini/antigravity-cli", "/.gemini/antigravity"))
-               or os.path.realpath(f) == os.path.realpath(harness.agy_home()) for f in folders)
+    home = harness.agy_home()  # AGY_HOME: git lists a checkout by its real path, however that spells the folder
+    return any(path.startswith(h + "/") and _AGY_WORKER_RE.match(path, len(h)) for h in (str(home), os.path.realpath(home)))
 
 
 class _WorktreePaths:
