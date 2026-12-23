@@ -33,7 +33,7 @@ wait_for() {  # wait_for SECS WHAT COMMAND…
 ready() { ui texts | grep -q "$1"; }
 no_dialog() { if pgrep -fl 'Install Command Line Developer Tools'; then fail "Apple's developer tools dialog is up $1"; fi; }
 
-# As a browser leaves it, in the wrong place first
+# From Downloads first (browser quarantine needs a signed, notarized build)
 no_dialog "before Greenlight starts"
 mkdir -p ~/Downloads
 ditto -x -k "$zip" ~/Downloads
@@ -70,7 +70,7 @@ wait_for 60 "Install after the commands" ui click "Install Greenlight"
 shot 3-installing
 wait_for 180 "installed" ready "Greenlight is installed"
 shot 4-installed
-[ "$(readlink ~/.claude/skills/greenlight)" ] && [ -f ~/.claude/skills/greenlight/scripts/greenlight.py ] || fail "no skill link"
+[ -L ~/.claude/skills/greenlight ] && [ -f ~/.claude/skills/greenlight/scripts/greenlight.py ] || fail "no skill link"
 [ -f ~/.greenlight/last.json ] || fail "no first scan"
 old=$(pgrep -x Greenlight)
 ui click "Reopen Greenlight"
@@ -81,6 +81,6 @@ sleep 10; shot 5-dashboard
 main=$(ui main) || true; [[ $main == "Greenlight · "* ]] || fail "it reopened on '$main', not the dashboard"
 if ready "Set up this Mac"; then fail "setup is back after the install"; fi
 cp ~/Library/Logs/Greenlight/app.jsonl "$shots/" 2>/dev/null || true
-py=$(command -v /opt/homebrew/bin/python3)
+py=/opt/homebrew/bin/python3
 "$py" ~/.claude/skills/greenlight/scripts/diag.py errors --since 1h > "$shots/errors.json"; head -60 "$shots/errors.json"
 "$py" ~/.claude/skills/greenlight/scripts/update.py status

@@ -35,7 +35,7 @@ Built in `app/Sources/Setup.swift`. Only an app that carries a backend does any 
 - **The probe isn't `diag.py doctor`**, which needs the Python it would be checking for. It never runs Apple's stand-ins at
   `/usr/bin/python3` and `/usr/bin/git`, which put up a dialog on a Mac without the Command Line Tools.
 - **What it asks for**: Python 3.12+, tmux, git, Worktrunk, `gh` or `glab` signed in, and one agent CLI. Only Python is needed to install.
-  It prints one block of commands for what's missing: Homebrew on a Mac, apt on Debian and Ubuntu, nothing for other systems.
+  It prints one block of commands for what's missing: Homebrew on a Mac, apt on Debian, Ubuntu, and other `apt-get` systems, nothing for other systems.
   `.github/workflows/clean-install.yml` runs the Mac's from nothing every week. The Linux ones were run by hand in clean Ubuntu 24.04
   and 22.04 containers.
 - **Installing** sends `Resources/backend.tar.gz` to that host, runs its own `update.py install` and `swap`, then a first scan. A checkout,

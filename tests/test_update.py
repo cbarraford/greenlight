@@ -176,6 +176,14 @@ def test_a_first_swap_that_fails_leaves_no_current(env):
     with pytest.raises(update.UpdateError):
         update.swap("1.0.0", wait=1)
     assert update.active() is None
+    # fresh=True recovers from a dangling interrupted first swap, then refuses to overwrite an active install
+    installed(env, "1.1.0")
+    assert update.swap("1.1.0", wait=1, fresh=True)["current"] == "1.1.0"
+    installed(env, "1.2.0")
+    with pytest.raises(update.UpdateError) as e:
+        update.swap("1.2.0", wait=1, fresh=True)
+    assert e.value.reason == "already_installed"
+    assert update.active() == "1.1.0"
 
 
 @pytest.mark.parametrize("kind", ["git", "copy"])

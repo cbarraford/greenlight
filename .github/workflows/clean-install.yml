@@ -4,7 +4,7 @@ name: clean-install
 # No secrets, publishes nothing. On PRs that touch setup, and weekly, since the installers it points at change without us.
 on:
   pull_request:
-    paths: [app/Sources/Setup.swift, .github/workflows/clean-install.yml, .github/clean_install.sh, .github/clean_install_ui.swift]
+    paths: [app/Sources/Setup.swift, scripts/update.py, scripts/release.py, app/release.sh, .github/workflows/clean-install.yml, .github/clean_install.sh, .github/clean_install_ui.swift]
   schedule:
     - cron: "15 8 * * 1"
   workflow_dispatch:

@@ -272,23 +272,44 @@ func sshTest() -> Never {
 
     // 8. Setup: this checkout's backend, packed as a release packs it, onto the machine without one
     let link = "\(there)/.claude/skills/greenlight", fm = FileManager.default
-    let checkout = (try? fm.destinationOfSymbolicLink(atPath: link)) ?? "", out = NSTemporaryDirectory() + "greenlight-backend-\(getpid())"
-    let packed = Subprocess.runBounded(exe: "/usr/bin/env", args: ["python3", checkout + "/scripts/release.py", "backend", "--version", "main-1-abcdef0", "--out", out], timeout: 60)
-    let ui = SetupState()
-    ui.archive = URL(fileURLWithPath: out + "/greenlight-backend-main-1-abcdef0.tar.gz")
-    ui.check(); spin(until: { ui.busy.isEmpty })
-    check("setup: a host with a checkout keeps it", ui.facts?.installed == true && !ui.canInstall, "\(packed.stderrTail) \(String(describing: ui.facts)) \(ui.error) \(ui.detail)")
-    try? fm.removeItem(atPath: link)
-    ui.check(); spin(until: { ui.busy.isEmpty })
-    ui.install(); spin(90, until: { ui.busy.isEmpty })
-    let now = (try? fm.destinationOfSymbolicLink(atPath: link)) ?? ""
-    check("setup: a host with no Greenlight gets the app's own, over ssh", ui.stage == .done && now.hasSuffix("/.greenlight/code/current")
-          && fm.fileExists(atPath: link + "/scripts/greenlight.py") && fm.fileExists(atPath: "\(there)/.greenlight/last.json"), "\(ui.error) \(ui.detail) \(now)")
-    ui.check(); spin(until: { ui.busy.isEmpty })
-    let v = rpc("\(pyCmd(on: host))/update.py status")
-    check("setup: and runs it from then on", ui.facts?.installed == true && v.out.joined().contains("main-1-abcdef0"), said(v))
-    try? fm.removeItem(atPath: link); try? fm.createSymbolicLink(atPath: link, withDestinationPath: checkout)
-    try? fm.removeItem(atPath: out)
+    let checkout = (try? fm.destinationOfSymbolicLink(atPath: link)) ?? ""
+    check("setup: loopback fixture starts with a skill symlink", !checkout.isEmpty, link)
+    if !checkout.isEmpty {
+        let out = NSTemporaryDirectory() + "greenlight-backend-\(getpid())"
+        defer {
+            _ = unlink(link)
+            try? fm.createSymbolicLink(atPath: link, withDestinationPath: checkout)
+            try? fm.removeItem(atPath: out)
+        }
+        let packPy = """
+        import io, os, sys, tarfile
+        root, ver, dest = sys.argv[1], sys.argv[2], sys.argv[3]
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        with tarfile.open(dest, "w:gz") as tf:
+            for item in ("scripts", "lifecycles", "prompts", "examples", "SKILL.md", "README.md", "LICENSE"):
+                p = os.path.join(root, item)
+                if os.path.exists(p):
+                    tf.add(p, arcname=f"greenlight-{ver}/{item}", filter=lambda ti: None if "__pycache__" in ti.name.split("/") or ti.issym() or ti.islnk() else ti)
+            v = (ver + "\\n").encode()
+            ti = tarfile.TarInfo(f"greenlight-{ver}/VERSION"); ti.size = len(v)
+            tf.addfile(ti, io.BytesIO(v))
+        """
+        let tgz = out + "/greenlight-backend-main-1-abcdef0.tar.gz"
+        let packed = Subprocess.runBounded(exe: "/usr/bin/env", args: ["python3", "-c", packPy, checkout, "main-1-abcdef0", tgz], timeout: 60)
+        let ui = SetupState()
+        ui.archive = URL(fileURLWithPath: tgz)
+        ui.check(); spin(until: { ui.busy.isEmpty })
+        check("setup: a host with a checkout keeps it", ui.facts?.installed == true && !ui.canInstall, "\(packed.stderrTail) \(String(describing: ui.facts)) \(ui.error) \(ui.detail)")
+        _ = unlink(link)
+        ui.check(); spin(until: { ui.busy.isEmpty })
+        ui.install(); spin(90, until: { ui.busy.isEmpty })
+        let now = (try? fm.destinationOfSymbolicLink(atPath: link)) ?? ""
+        check("setup: a host with no Greenlight gets the app's own, over ssh", ui.stage == .done && now.hasSuffix("/.greenlight/code/current")
+              && fm.fileExists(atPath: link + "/scripts/greenlight.py") && fm.fileExists(atPath: "\(there)/.greenlight/last.json"), "\(ui.error) \(ui.detail) \(now)")
+        ui.check(); spin(until: { ui.busy.isEmpty })
+        let v = rpc("\(pyCmd(on: host))/update.py status")
+        check("setup: and runs it from then on", ui.facts?.installed == true && v.out.joined().contains("main-1-abcdef0"), said(v))
+    }
 
     c.modelFallbacks = keep
     pool.stopAll(); sshRpcMux = nil

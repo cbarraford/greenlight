@@ -457,7 +457,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         BugReportState.shared.close = { [weak w] in w?.performClose(nil) }
         return w
     }()
+    private var setupWindowLoaded = false
     lazy var setupWindow: NSWindow = {
+        setupWindowLoaded = true
         let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 640, height: 640), styleMask: [.titled, .closable, .miniaturizable, .resizable],
                          backing: .buffered, defer: false)
         w.title = "Set up Greenlight"; w.titlebarAppearsTransparent = true; w.isReleasedWhenClosed = false; w.collectionBehavior.insert(.fullScreenNone)
@@ -2744,7 +2746,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         adjustTickCadence()
         flushDirtyWebs()
         if !unittest { warmTermMetadata() }
-        if bundledBackend != nil, setupWindow.isVisible { SetupState.shared.activated() }
+        if bundledBackend != nil, setupWindowLoaded, setupWindow.isVisible { SetupState.shared.activated() }
         syncGlance(refreshPucks: false)
         emitCheckIn(checkIn.begin(via: "app", state: glance.desk.state))
         for c in allCenters where c.chatShown { c.core.missed = 0 }
@@ -3097,7 +3099,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     }  // port tunnels die with the app
     /// Opening the app again (Dock, Spotlight, Finder, `open`) shows the window.
     func applicationShouldHandleReopen(_ s: NSApplication, hasVisibleWindows: Bool) -> Bool {
-        if bundledBackend != nil, setupWindow.isVisible { showSetup() } else { upstairs ? show() : basement() }  // back from the Terminal: setup, not a floor over it
+        if bundledBackend != nil, setupWindowLoaded, setupWindow.isVisible { showSetup() } else { upstairs ? show() : basement() }  // back from the Terminal: setup, not a floor over it
         return false
     }
 

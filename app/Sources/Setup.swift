@@ -5,12 +5,13 @@ import SwiftUI
 
 /// What the host has, read by `script` in plain sh: the backend's own checks can't run before there's a Python to run them.
 struct SetupFacts: Equatable {
-    var os = "", at = [String: String]()  // a tool → its path there
+    var os = "", arch = "", at = [String: String]()  // a tool → its path there
     var bare = false  // `python3` on its own is the one in `at`
     var oldPython = "", apt = false
     var code = ""  // what's at the skill's path: a "git" checkout, a "link", a "copy", or "other": something that isn't Greenlight
     var auth = [String]()  // gh and glab, when signed in
 
+    static let tag = "GLSETUP "
     static let agents = ["claude": "Claude Code", "codex": "Codex", "opencode": "OpenCode", "pi": "Pi", "gemini": "Gemini", "agy": "Antigravity"]
     /// bins.py's DIRS, in its order (tests/test_setup_app.py keeps them the same).
     static let dirs = ["~/.local/bin", "/opt/homebrew/bin", "/usr/local/bin", "~/.cargo/bin", "/opt/local/bin", "~/.nix-profile/bin",
@@ -18,55 +19,68 @@ struct SetupFacts: Equatable {
 
     /// A Mac without Apple's Command Line Tools has stand-ins at /usr/bin/python3 and /usr/bin/git that only ask you to install
     /// them, so there they count as missing and are never run.
-    static func script(code: String) -> String {
-        let folders = dirs.map(shellPath).joined(separator: " "), c = shellPath(code)
+    static func script(code: String, home: String = "~/.greenlight") -> String {
+        let folders = dirs.map(shellPath).joined(separator: " "), c = shellPath(code), h = shellPath(home)
         let sh = """
         exec 2>/dev/null </dev/null
-        os=$(uname -s); echo "os $os"
-        c=\(c)
+        p() { printf '\(tag)%s %s\\n' "$1" "$2"; }
+        os=$(uname -s); p os "$os"; p arch "$(uname -m)"
+        c=\(c); h=\(h); h=${h%/}
         if [ -f "$c/scripts/greenlight.py" ]; then
-          if [ -L "$c" ]; then echo "code link"; elif [ -e "$c/.git" ]; then echo "code git"; else echo "code copy"; fi
-        elif [ -L "$c" ]; then case $(readlink "$c") in */code/current) ;; *) echo "code other";; esac  # ours: an install that stopped halfway
-        elif [ -e "$c" ]; then echo "code other"; fi
+          if [ -L "$c" ]; then p code link; elif [ -e "$c/.git" ]; then p code git; else p code copy; fi
+        elif [ -L "$c" ]; then
+          case $(readlink "$c") in "$h/code/current"|"/private$h/code/current") ;; *) p code other;; esac
+        elif [ -e "$c" ]; then p code other; fi
         stub=
         if [ "$os" = Darwin ]; then t=$(xcode-select -p) && [ -d "$t" ] || stub=1; fi
         real() { case $1 in /usr/bin/python3|/usr/bin/git) [ -z "$stub" ] || return 1;; /*) ;; *) return 1;; esac; [ -f "$1" ] && [ -x "$1" ]; }
-        locate() { for p in "$(command -v "$1")" \(folders); do case $p in */"$1") ;; *) p=$p/$1;; esac; real "$p" && { echo "$p"; return; }; done; return 1; }
-        for n in brew tmux git wt gh glab \(agents.keys.sorted().joined(separator: " ")); do p=$(locate "$n") && echo "$n $p"; done
-        for p in "$(command -v python3)" \(dirs.map { shellPath($0 + "/python3") }.joined(separator: " ")) /usr/bin/python3; do
-          real "$p" || continue
-          if "$p" -c 'import sys; sys.exit(sys.version_info < (3, 12))'; then
-            echo "python3 $p"; [ "$p" != "$(command -v python3)" ] || echo "bare yes"; break
-          fi
-          echo "oldpython $p"
+        locate() { q=$(command -v "$1") && real "$q" && { printf '%s\\n' "$q"; return; }; for d in \(folders); do real "$d/$1" && { printf '%s\\n' "$d/$1"; return; }; done; return 1; }
+        for n in brew tmux git wt gh glab \(agents.keys.sorted().joined(separator: " ")); do
+          q=$(locate "$n") || continue
+          p "$n" "$q"
+          case $n in gh|glab) "$q" auth status >/dev/null && p auth "$n";; esac
         done
-        command -v apt-get >/dev/null && echo "apt yes"
-        for n in gh glab; do p=$(locate "$n") && "$p" auth status >/dev/null && echo "auth $n"; done
-        echo "end yes"
+        q=$(command -v python3) || q=
+        for x in "$q" \(dirs.map { shellPath($0 + "/python3") }.joined(separator: " ")) /usr/bin/python3; do
+          real "$x" || continue
+          if "$x" -c 'import sys; sys.exit(sys.version_info < (3, 12))'; then
+            p python3 "$x"; [ "$x" != "$q" ] || p bare yes; break
+          fi
+          p oldpython "$x"
+        done
+        command -v apt-get >/dev/null && p apt yes
+        p end yes
         """
         return "/bin/sh -c " + shellQuote(sh)
     }
 
-    /// nil: it didn't run to its end. A login shell can print lines of its own first: unknown words are skipped.
+    /// nil: it didn't run to its end. A login shell can print lines of its own first: only lines carrying `tag` are read.
     init?(_ out: String) {
         var ended = false
         for l in out.split(separator: "\n") {
-            let p = l.split(separator: " ", maxSplits: 1).map(String.init)
+            guard l.hasPrefix(Self.tag) else { continue }
+            let body = l.dropFirst(Self.tag.count)
+            let p = body.split(separator: " ", maxSplits: 1).map(String.init)
             guard p.count == 2 else { continue }
             switch p[0] {
             case "os": os = p[1]
+            case "arch": arch = p[1]
             case "code": code = p[1]
-            case "bare": bare = true
+            case "bare": bare = p[1] == "yes"
             case "oldpython": oldPython = p[1]
-            case "apt": apt = true
+            case "apt": apt = p[1] == "yes"
             case "auth": auth.append(p[1])
-            case "end": ended = true
+            case "end": if p[1] == "yes" { ended = true }
             case "brew", "python3", "tmux", "git", "wt", "gh", "glab": at[p[0]] = p[1]
             case let a where Self.agents[a] != nil: at[a] = p[1]
             default: break
             }
         }
-        if !ended { return nil }
+        if !ended || os.isEmpty { return nil }
+    }
+
+    private static func safeToken(_ s: String) -> String {
+        !s.isEmpty && s.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || "_./+-".contains($0)) } ? s : shellQuote(s)
     }
 
     var installed: Bool { !code.isEmpty && code != "other" }
@@ -95,23 +109,26 @@ struct SetupFacts: Equatable {
         var steps = [String]()
         let missing = { (n: String) in self.at[n] == nil }, forge = missing("gh") && missing("glab")
         let agent = !at.keys.contains { Self.agents[$0] != nil }
+        let defaultBrew = arch == "x86_64" ? "/usr/local/bin/brew" : "/opt/homebrew/bin/brew"
         if os == "Darwin" {
             let want = [("python3", "python"), ("tmux", "tmux"), ("git", "git"), ("wt", "worktrunk")].filter { missing($0.0) }.map(\.1) + (forge ? ["gh"] : [])
             if !want.isEmpty {
                 if missing("brew") { steps.append("/bin/bash -c \"$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)\"") }
-                steps.append("\(at["brew"] ?? "/opt/homebrew/bin/brew") install " + want.joined(separator: " "))
+                steps.append("\(Self.safeToken(at["brew"] ?? defaultBrew)) install " + want.joined(separator: " "))
             }
         } else if apt {
-            let want = [("python3", "python3"), ("tmux", "tmux"), ("git", "git")].filter { missing($0.0) && ($0.0 != "python3" || oldPython.isEmpty) }.map(\.1) + (forge ? ["gh"] : [])
-            let uv = missing("python3") && !oldPython.isEmpty
-            if !want.isEmpty || uv || missing("wt") || agent { steps += ["sudo apt-get update", "sudo apt-get install -y curl xz-utils " + want.joined(separator: " ")] }
+            let want = [("tmux", "tmux"), ("git", "git")].filter { missing($0.0) }.map(\.1) + (forge ? ["gh"] : [])
+            let uv = missing("python3")
+            if !want.isEmpty || uv || missing("wt") || agent {
+                steps += ["sudo apt-get update", "sudo apt-get install -y curl xz-utils" + (want.isEmpty ? "" : " " + want.joined(separator: " "))]
+            }
             if uv { steps += ["curl -LsSf https://astral.sh/uv/install.sh | sh", "~/.local/bin/uv python install 3.13 --default"] }
             if missing("wt") { steps.append("curl -LsSf https://github.com/max-sixty/worktrunk/releases/latest/download/worktrunk-installer.sh | sh") }
         } else { return "" }
         if agent { steps.append("curl -fsSL https://claude.ai/install.sh | bash") }
         if auth.isEmpty {  // last: it asks questions
-            let cli = at["gh"] ?? at["glab"] ?? (os == "Darwin" ? ((at["brew"] ?? "/opt/homebrew/bin/brew") as NSString).deletingLastPathComponent + "/gh" : "gh")
-            steps.append("\(cli) auth login")
+            let cli = at["gh"] ?? at["glab"] ?? (os == "Darwin" ? ((at["brew"] ?? defaultBrew) as NSString).deletingLastPathComponent + "/gh" : "gh")
+            steps.append("\(Self.safeToken(cli)) auth login")
         }
         return steps.map { $0.trimmingCharacters(in: .whitespaces) }.joined(separator: " &&\n")
     }
@@ -126,15 +143,26 @@ func setPythonDir(_ d: String, on h: String) {
     all[hostNorm(h)] = d.isEmpty ? nil : d
     all.isEmpty ? ud.removeObject(forKey: "pythonDirs") : ud.set(all, forKey: "pythonDirs")
 }
+/// The exact verified `python3` executable on this Mac (kept even when `bare == true` clears `pythonDir`, for shell-free launches).
+func localPythonPath() -> String { ud.string(forKey: "localPythonPath") ?? "" }
+func setLocalPythonPath(_ p: String) { p.isEmpty ? ud.removeObject(forKey: "localPythonPath") : ud.set(p, forKey: "localPythonPath") }
+/// True for a regular/symlinked executable file (never a directory or non-executable file).
+func isExecutableBinary(_ p: String) -> Bool {
+    var dir: ObjCBool = false
+    return FileManager.default.fileExists(atPath: p, isDirectory: &dir) && !dir.boolValue && FileManager.default.isExecutableFile(atPath: p)
+}
 /// Apple's developer tools are here, so /usr/bin/python3 is a Python and not the stand-in that asks to install them.
 func appleTools(_ exists: (String) -> Bool = FileManager.default.fileExists) -> Bool {
     exists("/Library/Developer/CommandLineTools/usr/bin/python3") || exists("/var/db/xcode_select_link")
 }
 /// This Mac's Python for what's started without a shell.
-func localPython(exists: (String) -> Bool = FileManager.default.fileExists) -> String? {
-    let d = pythonDir(on: "local")
-    return ((d.isEmpty ? [] : [d + "/python3"]) + ["/opt/homebrew/bin/python3", "/usr/local/bin/python3"] + (appleTools(exists) ? ["/usr/bin/python3"] : []))
-        .first(where: exists)
+func localPython(exists: ((String) -> Bool)? = nil) -> String? {
+    let binOk = exists ?? isExecutableBinary
+    let fileOk = exists ?? { FileManager.default.fileExists(atPath: $0) }
+    let saved = localPythonPath(), d = pythonDir(on: "local")
+    return ((saved.isEmpty ? [] : [saved]) + (d.isEmpty ? [] : [d + "/python3"]) + ["/opt/homebrew/bin/python3", "/usr/local/bin/python3"]
+            + (appleTools(fileOk) ? ["/usr/bin/python3"] : []))
+        .first(where: binOk)
 }
 
 let bundledBackend = Bundle.main.url(forResource: "backend.tar", withExtension: "gz")
@@ -142,12 +170,18 @@ let bundledBackend = Bundle.main.url(forResource: "backend.tar", withExtension: 
 /// A command for this Mac that can't run yet: before setup there are no scripts to run, and running Apple's stand-in
 /// for python3 puts up its "install the command line developer tools" dialog, once for every command.
 func waitsForSetup(_ remote: String, server: String = host, bundled: Bool = bundledBackend != nil, home: String = NSHomeDirectory(),
-                   exists: (String) -> Bool = FileManager.default.fileExists) -> Bool {
+                   exists: ((String) -> Bool)? = nil) -> Bool {
     let code = hostPaths(for: "local", defaultHost: server).code
     guard bundled, remote.contains("python3 \(shellPath(code))/scripts") else { return false }
     let full = { (p: String) in p.hasPrefix("~/") ? home + p.dropFirst(1) : p }
-    if isLocalHost(server), !exists(full(code) + "/scripts/greenlight.py") { return true }
-    return !appleTools(exists) && !(SetupFacts.dirs + [pythonDir(on: "local")]).contains { !$0.isEmpty && exists(full($0) + "/python3") }
+    let fileOk = exists ?? { FileManager.default.fileExists(atPath: $0) }
+    let binOk = exists ?? isExecutableBinary
+    if isLocalHost(server), !fileOk(full(code) + "/scripts/greenlight.py") { return true }
+    if appleTools(fileOk) { return false }
+    let saved = localPythonPath(), dir = pythonDir(on: "local")
+    if !saved.isEmpty && binOk(full(saved)) { return false }
+    if !dir.isEmpty && binOk(full(dir) + "/python3") { return false }
+    return !["/opt/homebrew/bin", "/usr/local/bin"].contains { binOk($0 + "/python3") }
 }
 
 /// Greenlight has to be somewhere it can stay: macOS runs a fresh download from a random read-only copy, and a disk image goes away.
@@ -166,31 +200,60 @@ final class SetupState: ObservableObject {
     @Published var detailOpen = false
     private(set) var on = host
     private var checkedAt = Date.distantPast, turn = 0
+    private var activeProcess: Process?, timeoutItem: DispatchWorkItem?
     // what leaves the app; the tests swap these
     var executor: RemoteExecutor = defaultExecutor
     var archive = bundledBackend
+    var checkDeadline: TimeInterval = 30
+    var installDeadline: TimeInterval = 180
     var close: () -> Void = {}
     var reopen: () -> Void = {}
+
+    deinit { clearPending() }
+
+    private func clearPending() {
+        timeoutItem?.cancel(); timeoutItem = nil
+        activeProcess = nil
+    }
+    private func armTimeout(_ secs: TimeInterval, turn t: Int, why: String, onTimeout: (() -> Void)? = nil) {
+        timeoutItem?.cancel()
+        guard secs > 0 else { timeoutItem = nil; return }
+        let item = DispatchWorkItem { [weak self] in
+            guard let self, t == self.turn, !self.busy.isEmpty else { return }
+            self.turn += 1
+            if let p = self.activeProcess, p.isRunning { p.terminate() }
+            self.clearPending()
+            self.busy = ""; self.checkedAt = Date()
+            self.fail(why, "Timed out after \(Int(ceil(secs)))s.")
+            onTimeout?()
+        }
+        timeoutItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + secs, execute: item)
+    }
 
     var canInstall: Bool { busy.isEmpty && archive != nil && facts.map { $0.code.isEmpty && $0.at["python3"] != nil } == true }
 
     /// `then` gets what was found, nil when the host didn't answer.
     func check(on h: String = host, then: ((SetupFacts?) -> Void)? = nil) {
         guard busy.isEmpty else { return }
-        turn += 1; let t = turn
+        turn += 1; let t = turn, p = hostPaths(for: h)
+        let why = isLocalHost(h) ? "Couldn’t check this Mac" : "Couldn’t reach \(h) over ssh"
         on = h; busy = "Checking \(hostDisplayName(h))…"; error = ""; checkedAt = Date()
-        executor.run(SetupFacts.script(code: hostPaths(for: h).code), on: h, stdin: "", mux: false) { [weak self] r in
+        armTimeout(checkDeadline, turn: t, why: why) { [weak self] in self?.facts = nil; then?(nil) }
+        let proc = executor.run(SetupFacts.script(code: p.code, home: p.home), on: h, stdin: "", mux: false) { [weak self] r in
             guard let self, t == self.turn else { return }
-            self.busy = ""; self.checkedAt = Date()
-            if let f = SetupFacts(r.stdout) {
+            self.clearPending(); self.busy = ""; self.checkedAt = Date()
+            if r.exitCode == 0, let f = SetupFacts(r.stdout) {
                 self.facts = f
-                if f.at["python3"] != nil { setPythonDir(f.pythonDir, on: h) }
+                setPythonDir(f.pythonDir, on: h)
+                if isLocalHost(h) { setLocalPythonPath(f.at["python3"] ?? "") }
             } else {
                 self.facts = nil
-                self.fail(isLocalHost(h) ? "Couldn’t check this Mac" : "Couldn’t reach \(h) over ssh", r.stderrTail)
+                self.fail(why, r.stderrTail)
             }
             then?(self.facts)
         }
+        if t == turn && !busy.isEmpty { activeProcess = proc }
     }
     /// Back from the Terminal: look again, unless it only just did or an install's error is still up to be read.
     func activated(after: TimeInterval = 2) { if stage == .check, busy.isEmpty, facts == nil || error.isEmpty, checkedAt.timeIntervalSinceNow < -after { check(on: on) } }
@@ -200,49 +263,75 @@ final class SetupState: ObservableObject {
         detail = more.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    /// Unpacks the archive on stdin and runs its own update.py: `install`, then `swap`, which refuses to touch a checkout or a copy.
-    /// The first scan is for the dashboard, which waits for one; it can fail without undoing an install.
+    /// Unpacks the archive on stdin and runs its own update.py: `install`, then `swap --fresh`, which refuses to touch a checkout,
+    /// a copy, or an already-active managed install. The first scan is for the dashboard; it can fail or time out without undoing an install.
     static let boot = """
-    import base64, glob, json, os, subprocess, sys, tarfile, tempfile
-    def run(script, *args):
-        p = subprocess.run([sys.executable, script, *args], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    import base64, binascii, glob, json, os, subprocess, sys, tarfile, tempfile
+    def run(script, *args, timeout=120):
+        try:
+            p = subprocess.run([sys.executable, script, *args], capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return {"ok": False, "reason": "timeout", "detail": f"{args[0] if args else os.path.basename(script)} timed out"}
         try:
             return json.loads(p.stdout)
         except ValueError:
             return {"ok": False, "reason": "crashed", "detail": p.stderr[-2000:]}
     def main(tmp):
         tar = os.path.join(tmp, "backend.tar.gz")
-        with open(tar, "wb") as f:
-            f.write(base64.b64decode(sys.stdin.read()))
-        with tarfile.open(tar) as t:
-            t.extractall(tmp, filter="data")
-        update = glob.glob(os.path.join(tmp, "greenlight-*", "scripts", "update.py"))[0]
-        kind = run(update, "status").get("managed")
-        if kind not in ("none", "versions"):  # versions: one that stopped halfway, or there'd be no Install button
-            return {"ok": False, "reason": "managed", "detail": str(kind)}
+        try:
+            with open(tar, "wb") as f:
+                f.write(base64.b64decode("".join(sys.stdin.read().split()), validate=True))
+            with tarfile.open(tar) as t:
+                t.extractall(tmp, filter="data")
+        except (OSError, ValueError, binascii.Error, tarfile.TarError) as e:
+            return {"ok": False, "reason": "bad_archive", "detail": str(e)}
+        found = glob.glob(os.path.join(tmp, "greenlight-*", "scripts", "update.py"))
+        if not found:
+            return {"ok": False, "reason": "bad_archive", "detail": "update.py missing from archive"}
+        update = found[0]
+        st = run(update, "status")
+        if st.get("ok") is False or "managed" not in st:
+            return st
+        kind = st["managed"]
+        if kind not in ("none", "versions") or (kind == "versions" and st.get("current")):
+            return {"ok": False, "reason": "already_installed" if kind == "versions" else "managed", "detail": str(st.get("current") or kind)}
         r = run(update, "install", tar)
         if r.get("ok"):
-            r = run(update, "swap", r["version"])
+            r = run(update, "swap", "--fresh", r["version"])
         if r.get("ok"):
-            subprocess.run([sys.executable, os.path.join(os.path.expanduser(os.environ["GREENLIGHT_SKILL"]), "scripts", "greenlight.py"), "scan"], capture_output=True, stdin=subprocess.DEVNULL)
+            try:
+                subprocess.run([sys.executable, os.path.join(os.path.expanduser(os.environ["GREENLIGHT_SKILL"]), "scripts", "greenlight.py"), "scan"],
+                               capture_output=True, stdin=subprocess.DEVNULL, timeout=45)
+            except (OSError, subprocess.SubprocessError):
+                pass
         return r
     with tempfile.TemporaryDirectory(prefix="greenlight-setup-") as tmp:
         print("\\n" + json.dumps(main(tmp)))
     """
 
     func install() {
-        guard canInstall, let archive, let data = try? Data(contentsOf: archive) else { return }
+        guard canInstall, let archive else { return }
+        let data: Data
+        do { data = try Data(contentsOf: archive) } catch {
+            fail("Couldn’t read Greenlight’s bundled backend", error.localizedDescription)
+            return
+        }
         turn += 1; let t = turn, h = on, p = hostPaths(for: h)
+        let why = "Couldn’t install on \(hostDisplayName(h))"
         busy = "Installing on \(hostDisplayName(h))…"; error = ""
         let cmd = "GREENLIGHT_HOME=\(shellPath(p.home)) GREENLIGHT_SKILL=\(shellPath(p.code)) \(pythonPath(on: h))python3 -I -c \(shellQuote(Self.boot))"
-        executor.run(cmd, on: h, stdin: data.base64EncodedString(), mux: false) { [weak self] r in
+        armTimeout(installDeadline, turn: t, why: why)
+        let proc = executor.run(cmd, on: h, stdin: data.base64EncodedString(), mux: false) { [weak self] r in
             guard let self, t == self.turn else { return }
-            self.busy = ""
+            self.clearPending(); self.busy = ""
             let last = r.stdout.split(separator: "\n").last.map(String.init) ?? ""
             let j = (try? JSONSerialization.jsonObject(with: Data(last.utf8))) as? [String: Any] ?? [:]
-            if j["ok"] as? Bool == true { self.stage = .done; return }
-            self.fail("Couldn’t install on \(hostDisplayName(h))", [j["reason"], j["detail"]].compactMap { $0 as? String }.joined(separator: ": ") + (j.isEmpty ? r.stderrTail : ""))
+            if r.exitCode == 0, j["ok"] as? Bool == true { self.stage = .done; return }
+            let msg = [j["reason"], j["detail"]].compactMap { $0 as? String }.filter { !$0.isEmpty }.joined(separator: ": ")
+            let fallback = r.stderrTail.isEmpty && r.exitCode != 0 ? "Exited with status \(r.exitCode)" : r.stderrTail
+            self.fail(why, msg.isEmpty ? fallback : msg)
         }
+        if t == turn && !busy.isEmpty { activeProcess = proc }
     }
 }
 

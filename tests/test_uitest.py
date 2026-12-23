@@ -1456,7 +1456,8 @@ def verify_setup(ui1: uitest.UITestSession, shot_dir: Path) -> None:
         return r
 
     def found(facts: str, **more) -> dict:
-        ui1.action("setup", stage="check", open=True, archive=str(archive), facts=facts and facts + "end yes\n", **more)
+        tagged = "".join(f"GLSETUP {ln}\n" for ln in facts.splitlines() if ln) + "GLSETUP end yes\n" if facts else ""
+        ui1.action("setup", stage="check", open=True, archive=str(archive), facts=tagged, **more)
         return until("checked", lambda r: not r["busy"])
 
     def click(tag: str) -> None:
@@ -1489,7 +1490,7 @@ def verify_setup(ui1: uitest.UITestSession, shot_dir: Path) -> None:
     r = found("")
     assert r["error"] and r["detail"] and not r["canInstall"], r
     shot("no-answer")
-    ui1.action("setup", stage="check", open=True, facts=ready + "end yes\n", secs=3)
+    ui1.action("setup", stage="check", open=True, facts="".join(f"GLSETUP {ln}\n" for ln in ready.splitlines() if ln) + "GLSETUP end yes\n", secs=3)
     until("checking", lambda r: r["busy"] and not r["error"])
     shot("checking")
     until("checked", lambda r: not r["busy"])
