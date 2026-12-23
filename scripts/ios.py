@@ -1268,7 +1268,8 @@ def test_app(
         sim = ensure_simulator(root, device=device, info=info)
         result_bundle = logs_dir() / f"{workspace_slug(root)}-{int(time.time())}.xcresult"
         result_bundle.parent.mkdir(parents=True, exist_ok=True)
-        argv = [*_xcodebuild_base_argv(info, chosen_scheme, sim["udid"]), "-resultBundlePath", str(result_bundle)]
+        argv = [*_xcodebuild_base_argv(info, chosen_scheme, sim["udid"]), "-resultBundlePath", str(result_bundle),
+                "-collect-test-diagnostics", "never"]  # after a failure it runs a sysdiagnose in the simulator, for minutes; the bundle has the failure
         if test_plan:
             argv.extend(["-testPlan", test_plan])
         if only:
