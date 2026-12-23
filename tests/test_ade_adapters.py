@@ -642,6 +642,87 @@ def test_basement_hides_claude_agent_worktrees(tmp_path):
     assert not ade_basement.agent_worktree("/r/.claude/worktreesX")
 
 
+AGY_CONVERSATION = "fc0c5a24-8263-4d90-be9b-937c0dbadf4f"
+
+
+@pytest.mark.parametrize("path, hidden", [
+    (f"/h/.gemini/antigravity-cli/worktrees/{AGY_CONVERSATION}/swarm-fixer-bf1c1c27", True),
+    (f"/h/.gemini/antigravity-cli/worktrees/{AGY_CONVERSATION}/subagent-Shell-Command-Runner-self-ce6796ce", True),
+    (f"/h/.gemini/antigravity/worktrees/{AGY_CONVERSATION}/swarm-fixer-bf1c1c27/scripts", True),
+    (f"/h/.gemini/antigravity-cli/brain/{AGY_CONVERSATION}/.system_generated/worktrees/fixer", True),
+    ("/h/.gemini/antigravity-cli/worktrees/my-feature", False),  # no conversation id: a checkout you made there
+    (f"/h/worktrees/{AGY_CONVERSATION}/swarm-fixer-bf1c1c27", False),  # not agy's folder
+    (f"/h/.gemini/antigravity-backup/worktrees/{AGY_CONVERSATION}/feature", False),
+    ("/projects/.system_generated/worktrees/release", False),
+    (f"/projects/brain/{AGY_CONVERSATION}/.system_generated/worktrees/release", False),
+    ("/h/.worktrees/widgets/swarm-fixer-bf1c1c27", False),  # a name alone never hides a workspace
+    ("/h/.worktrees/widgets/hide-swarm-workspaces", False),
+    ("/h/.codex/worktrees/a1b2/widgets", False),  # `codex --worktree`: a session you started
+])
+def test_agent_worktree_knows_each_harness_folder(path, hidden):
+    assert ade_basement.agent_worktree(path) is hidden
+
+
+def test_agent_worktree_follows_agy_home(tmp_path, monkeypatch):
+    home, link = tmp_path / "agy-data", tmp_path / "agy-link"
+    home.mkdir()
+    link.symlink_to(home)
+    worker = home / "worktrees" / AGY_CONVERSATION / "swarm-fixer-bf1c1c27"
+    monkeypatch.delenv("AGY_HOME", raising=False)
+    assert not ade_basement.agent_worktree(str(worker))
+    for value in (home, link):  # AGY_HOME may be the real folder or a link to it
+        monkeypatch.setenv("AGY_HOME", str(value))
+        assert ade_basement.agent_worktree(str(worker))
+        assert ade_basement.agent_worktree(str(link / worker.relative_to(home)))  # a stored path may keep the link
+        assert not ade_basement.agent_worktree(str(home / "worktrees/my-feature"))
+    nested = tmp_path / "worktrees" / AGY_CONVERSATION  # a data folder that itself sits where a worker could
+    for data in (nested, nested / "agy", tmp_path / "brain" / AGY_CONVERSATION / ".system_generated"):
+        monkeypatch.setenv("AGY_HOME", str(data))
+        assert ade_basement.agent_worktree(str(data / "worktrees" / AGY_CONVERSATION / "swarm-fixer-bf1c1c27"))
+        assert not ade_basement.agent_worktree(str(nested / "my-feature"))
+
+
+def test_swarm_checkouts_stay_hidden_and_their_parent_stays_tracked(gl_home, tmp_path, monkeypatch):
+    """Real git worktrees where agy's /swarm puts them (#772): no listing has them, and the workspace that started
+    the swarm is still listed with its agent, and can be removed without touching a worker's checkout."""
+    import session_reaper
+
+    def run(*args):
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t", *args], check=True, capture_output=True)
+
+    root = tmp_path.resolve()
+    repo, parent, own = root / "widgets", root / "feat-1", root / "swarm-dashboard"
+    workers = [root / ".gemini/antigravity-cli/worktrees" / AGY_CONVERSATION / f"swarm-{n}" for n in ("fixer-bf1c1c27", "author-354a4b2e")]
+    run("init", "-qb", "main", str(repo))
+    run("-C", str(repo), "commit", "-q", "--allow-empty", "-m", "init")
+    for path in (parent, own, *workers):
+        run("-C", str(repo), "worktree", "add", "-qb", path.name, str(path))
+    pane = {"handle": "%1", "session": "mc-0a1b2c3d", "cwd": str(parent), "title": "agy", "at": "1700001", "cmd": "agy", "pid": 1}
+    monkeypatch.setattr(ade_basement, "saved", lambda: [str(repo)])
+    monkeypatch.setattr(ade_basement, "revive", lambda: None)
+    monkeypatch.setattr(ade_basement, "panes", lambda: [dict(pane)])
+    monkeypatch.setattr(ade_basement, "_pane_agent_status", lambda *a: ("agy", "working", None, False, False))
+    monkeypatch.setattr(ade_basement, "_note_live", lambda *a: {})
+    monkeypatch.setattr(ade_basement, "_pane_kind", lambda *a: "agy")
+    monkeypatch.setattr(ade_basement.external, "by_worktree_safe", lambda paths: {})
+    monkeypatch.setattr(ade_basement, "outside", lambda *a, **k: None)
+    monkeypatch.setattr(ade_basement, "_close_panes", lambda *a: None)
+    monkeypatch.setattr(ade_basement.worktrunk, "run", mock.Mock(side_effect=ade_basement.worktrunk._WtMissing("no wt")))
+    shown = {str(repo), str(parent), str(own)}
+
+    scan = {w["path"]: w for w in ade_basement.worktrees()}  # the scan, dispatch and cleanup
+    board = {w["path"]: w for w in ade_basement.display_listing()["worktrees"]}  # the board and the sidebar
+    assert set(scan) == set(board) == set(session_reaper._workspace_paths([pane])) == shown
+    for rows in (scan, board):
+        assert [(a["agentType"], a["state"]) for a in rows[str(parent)]["agents"]] == [("agy", "working")]
+    assert [t["worktreeId"] for t in ade_basement.terminals()] == [str(parent)]
+    assert ade_basement.show(str(workers[0])) is None and ade_basement.show(str(parent))["agents"]
+
+    ade_basement.remove(str(parent))
+    assert not parent.exists() and all((w / ".git").exists() for w in workers)
+    assert {w["path"] for w in ade_basement.worktrees()} == shown - {str(parent)}
+
+
 def test_basement_tmux_no_server_vs_error():
     no_srv = subprocess.CompletedProcess(["tmux"], 1, stdout="", stderr="no server running on /tmp/tmux")
     with mock.patch.object(ade_basement.subprocess, "run", return_value=no_srv):

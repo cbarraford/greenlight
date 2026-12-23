@@ -37,6 +37,7 @@ import urllib.parse
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import ade_basement  # noqa: E402
 import blocking  # noqa: E402
 import diag  # noqa: E402
 import greenlight  # noqa: E402
@@ -319,7 +320,8 @@ def plan(rows=None, rows_ts=None, cap=CAP, now=None):
     # its tombstone and its seen entry until a run that can tell.
     dismissed = {k: v for k, v in load(_dismissed(), {}).items() if k in open_keys or not blocks_ok}
     for k, v in seen_before.items():
-        if k in open_keys and k not in cur and v["id"] not in ids and k not in dismissed:
+        # a swarm worker's checkout that held it is hidden now, not removed: its MR still needs a workspace
+        if k in open_keys and k not in cur and v["id"] not in ids and k not in dismissed and not ade_basement.agent_worktree(v["id"]):
             dismissed[k] = {"ts": int(now), "why": "cleanup" if removed_by_cleanup(v["name"]) else "manual"}
 
     for c in cands:

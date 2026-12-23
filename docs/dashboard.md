@@ -29,6 +29,27 @@ from a question held by the scan.
    change of label, type or content changes the preview identity. Only the
    identity contributes to the board revision.
 
+## Checkouts that aren't workspaces
+
+A harness that runs a swarm can give each worker its own Git worktree. These
+are temporary, belong to the harness and have no goal, so no listing includes
+them: not Center, the sidebar, the scan, dispatch or cleanup.
+`ade_basement.agent_worktree` recognizes them by the folder the harness uses:
+
+- Claude Code: `<repo>/.claude/worktrees/`
+- Antigravity (`agy`), for `/swarm` workers and subagents:
+  `worktrees/<conversation id>/` in its data folder (`AGY_HOME`, by default
+  `~/.gemini/antigravity-cli`), and in older versions
+  `brain/<conversation id>/.system_generated/worktrees/`
+
+A folder or branch name alone never hides a checkout. The workspace that
+started the swarm stays listed, and its agent's state covers the workers.
+There is no toggle: `git worktree list` in the repository shows the hidden
+ones. Removing them is the harness's job, so Greenlight's cleanup never does;
+`agy` keeps some until their conversation is deleted. If an open PR's branch
+is checked out in one, `adopt` says where when it can't make a workspace for
+that PR.
+
 ## Delivery and recovery
 
 Each host has its own stream. `dashboard_stream` sends an initial full snapshot,
