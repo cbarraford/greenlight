@@ -1595,12 +1595,27 @@ with mock.patch.object(audit, "refresh_stale_scan", return_value=_push_row), \
     import local_gates as _lg
     with mock.patch.object(_lg, "run", return_value={"ok": True, "complete": True, "untrusted": False, "checks": []}):
         assert audit._cmd_gate_push(wt, None, True, False) == 4
+# ... and the same for a copy that isn't in Full send here: a peer that takes the PR during the audit stops its push
+_plain_peer = mock.Mock(side_effect=["", "far already drives this PR"])
+with mock.patch.object(audit, "refresh_stale_scan", return_value=_push_row), \
+     mock.patch.object(fullsend, "generation", return_value=""), \
+     mock.patch.object(fullsend, "peer_hold", _plain_peer), \
+     mock.patch.object(audit, "_preflight_push_gate", return_value=(sha, True, (sha, "main", g("rev-parse", "main")))), \
+     mock.patch.object(audit, "_check_push_execute_refs", return_value=("origin", sha, "main", g("rev-parse", "main"))), \
+     mock.patch.object(audit, "_verify_post_audit_push_refs"), \
+     mock.patch.object(audit, "contracts", return_value={"ok": True, "failed": []}), \
+     mock.patch.object(audit, "scope_rejudge", side_effect=lambda st, r, res, *a, **kw: res), \
+     mock.patch.object(audit, "push_objection"), \
+     mock.patch.object(audit, "_execute_push_gate", return_value=0) as _plain_push, \
+     mock.patch.object(_lg, "run", return_value={"ok": True, "complete": True, "untrusted": False, "checks": []}):
+    assert audit._cmd_gate_push(wt, None, True, False) == 4 and _plain_peer.call_count == 2 and not _plain_push.called
+assert all(c.kwargs.get("refresh") is True for c in _plain_peer.call_args_list)  # a cached board could miss the takeover
 # A copy that isn't in Full send here doesn't push either while another host drives the PR, and nothing is audited for it
 with mock.patch.object(audit, "refresh_stale_scan", return_value=_push_row), \
      mock.patch.object(fullsend, "generation", return_value=""), \
      mock.patch.object(fullsend, "peer_hold", return_value="far already drives this PR"), \
-     mock.patch.object(audit, "_preflight_push_gate", side_effect=AssertionError("must stop before the audit")):
-    assert audit._cmd_gate_push(wt, None, True, False) == 4
+     mock.patch.object(audit, "_preflight_push_gate") as _plain_preflight:
+    assert audit._cmd_gate_push(wt, None, True, False) == 4 and not _plain_preflight.called
 # Handoff revocation during the post-audit peer refresh is still caught before push execution
 _live_gen = ["g1"]
 _peer_n = [0]
