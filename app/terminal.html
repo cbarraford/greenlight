@@ -3195,10 +3195,10 @@ function wsMenu(e, ws, w, into){
     open && m.conflicts && tag("r", G.rebase, "Conflicts"), open && !m.conflicts && m.rebase && tag("o", G.rebase, "Needs rebase"),
     open && CI[m.pipeline] && tag(CI[m.pipeline][0], CI[m.pipeline][1], CI[m.pipeline][2]),
     open && thN > 0 && tag("o", G.thread, `${thN} thread${thN > 1 ? "s" : ""}`)].filter(Boolean);
-  c.replaceChildren(
+  c.replaceChildren(...[
     h("div", {class: "hd"}, h("b", null, w.name), label ? h("span", {class: `pill k-${k}`}, g16(glyph), label, w.since ? " · " + dur(w.since) : "") : null),
     w.branch ? h("div", {class: "br", title: ws}, g16(G.branch), h("span", null, w.branch)) : null,
-    m.by ? h("div", {class: "by"}, "by ", h("i", null, face(m.by)), m.assignees?.length ? [" · assigned ", h("i", null, m.assignees.map(face))] : null) : null);
+    m.by ? h("div", {class: "by"}, "by ", h("i", null, face(m.by)), m.assignees?.length ? [" · assigned ", h("i", null, m.assignees.map(face))] : null) : null].filter(Boolean));  // replaceChildren writes a null out as "null"
   const curGoal = () => goalOf(ws, w);
   const goal = () => { const gv = curGoal(); return btn("goal" + (gv ? "" : " none"), h("span", null, h("em", {class: "lb"}, "Goal"), gv ? gv : ["What does done look like?", h("small", null, "Set the end state to work toward")]), editGoal) };
   function editGoal(){
@@ -3526,11 +3526,11 @@ const askLater = o => later(() => ask(o));
 function ask({icon, title, text, note, rows = [], check, ok = "Close", danger, cancel = "Cancel", safe}){
   const from = dlgFrom(), prev = dlgClose; dlgClose = null; prev?.();
   const d = $("dlg"), f = el("form"); f.setAttribute("role", "dialog"); f.setAttribute("aria-label", title);
-  f.replaceChildren(
+  f.replaceChildren(...[
     icon ? h("span", {class: `ic ${icon === "trash" ? "k-r" : "k-o"}`}, icon === "trash" ? IC.trash(17) : IC.warn()) : null,
     h("div", null, h("h3", null, title), text ? h("p", null, text) : null),
     note ? h("div", {class: "note k-g"}, g16(G.ok), note) : null,
-    rows.length ? h("ul", null, rows.map(([k, s, x]) => h("li", null, h("i", {class: `k-${k}`}), h("span", null, s), x ? h("em", {class: `k-${k === "r" ? "r" : "dim"}`}, x) : null))) : null);
+    rows.length ? h("ul", null, rows.map(([k, s, x]) => h("li", null, h("i", {class: `k-${k}`}), h("span", null, s), x ? h("em", {class: `k-${k === "r" ? "r" : "dim"}`}, x) : null))) : null].filter(Boolean));  // replaceChildren writes a null out as "null"
   const cb = check && Object.assign(el("input"), {type: "checkbox"});
   if (cb) { const l = el("label"); l.append(cb, check); f.append(l) }
   const no = Object.assign(el("button", safe ? "pri" : ""), {type: "button", textContent: cancel}); no.dataset.esc = "";  // esc: where keys that slipped out go back to
@@ -5611,11 +5611,11 @@ function palPv(it){
     else if (!text) { const gl = w && goalOf(w.path, w); [tt, prose] = w?.why ? ["Latest", w.why] : gl ? ["Goal", gl] : home ? ["Here", `↵ opens a shell ${hh === "local" ? "here" : "on " + hh}.\n⌘↵ opens it as its own set.`] : ["", ""] }  // prose, not a terminal box
   }
   const kindLabel = it.kind === "act" ? "Action · " + it.where.toLowerCase() : {tab: "Terminal", ws: "Workspace", host: hostOf(it.ws) === "local" ? "Host · this Mac" : "Host · ssh"}[it.kind];
-  pv.replaceChildren(
+  pv.replaceChildren(...[
     h("div", null, h("div", {class: "k"}, kindLabel)),
     rows.length ? h("dl", null, rows) : null,
     ...body,
-    text || prose ? h("div", {class: "tl"}, h("div", {class: "k"}, tt), h(text ? "pre" : "p", null, text || prose)) : null);
+    text || prose ? h("div", {class: "tl"}, h("div", {class: "k"}, tt), h(text ? "pre" : "p", null, text || prose)) : null].filter(Boolean));
 }
 $("pq").oninput = palRender;
 $("pq").onkeydown = e => {

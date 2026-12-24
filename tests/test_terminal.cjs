@@ -4,7 +4,7 @@
 //
 // The browser is $CHROME, else Playwright's own. No ptys: the app's side is a stub that records what the page posts.
 const fs = require("fs"), path = require("path"), os = require("os"), assert = require("assert");
-const { launchBrowser, shard, ENGINE } = require("./js_harness.cjs");
+const { launchBrowser, shard, ENGINE, strayNull } = require("./js_harness.cjs");
 
 // the page loads ghostty-web.js beside it, as the app bundle has it
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "term-"));
@@ -22,6 +22,7 @@ const TREES = {trees: [
 
 async function boot(browser, saved = null, query = "", trees = TREES, deviceScaleFactor = 1){  // window.__T: the trees it booted with
   const page = await browser.newPage({viewport: {width: 1200, height: 800}, colorScheme: "dark", deviceScaleFactor});
+  await page.addInitScript(strayNull);
   await page.addInitScript(() => {
     window.__posts = [];
     window.webkit = {messageHandlers: {term: {postMessage: m => window.__posts.push(JSON.parse(JSON.stringify(m)))}}};

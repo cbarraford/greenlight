@@ -5,7 +5,7 @@
 //
 // The browser is $CHROME, else the newest Playwright headless shell under ~/.cache/ms-playwright.
 const fs = require("fs"), path = require("path"), os = require("os"), assert = require("assert");
-const { launchBrowser, ENGINE, chromium, browserPath, shard } = require("./js_harness.cjs");
+const { launchBrowser, ENGINE, chromium, browserPath, shard, strayNull } = require("./js_harness.cjs");
 
 const PAGE = "file://" + path.join(__dirname, "../app/", "dashboard.html");
 // Playwright WebKit doesn't intercept file:// subresources via page.route(), so stage terminal.html + ghostty-web.js side by side.
@@ -24,6 +24,7 @@ const test = (name, fn) => tests.push({name, fn});
 
 async function boot(browser, store = {}){
   const page = await browser.newPage({viewport: {width: 1300, height: 900}});
+  await page.addInitScript(strayNull);
   await page.addInitScript(store => {
     for (const [k, v] of Object.entries(store)) localStorage.setItem(k, v);
     window.__posts = [];
