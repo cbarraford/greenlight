@@ -67,13 +67,13 @@ def _quoted(m: re.Match[str]) -> str:
     """A quoted stretch of a command, down to what the shell still expands in it."""
     if m[0][0] != '"':
         return "." if m[0][0] == "\\" else "''"
-    return '""$x' if re.search(r"(?<!\\)\$[\w{]", m[0]) else '""'
+    return '""$x' if re.search(r"(?<!\\)\$[\w{@*!#?$-]", m[0]) else '""'
 
 
 def _part_ok(argv: list[str], scripts_dir: str) -> bool:
     head, rest = argv[0], argv[1:]
     if head in PLAIN:
-        return True
+        return head != "printf" or bool(rest and re.match(r"[\w%/ ]", rest[0]))  # printf -v sets a variable, PATH too
     if head in FORGE and len(rest) > 1:
         return rest[1] in FORGE[head].get(rest[0], ()) and not any(MERGES.match(a) for a in rest[2:])
     if head == "git" and len(rest) > 2 and rest[0] == "-C":
@@ -95,8 +95,8 @@ def held_command(cmd: str) -> str | None:
         return WHY
     if any(argv[0] in FORGE and (piped or any(SLASH.search(a) for a in argv)) for argv, piped in parts):
         return WHY  # what a pipe brings can't be read here: printf can spell anything
-    if any(argv[0] in FORGE or _names(argv) & ORDERS for argv, _ in parts) and re.search(r"\$[\w{'\"]|\{", QUOTED.sub(_quoted, cmd)):
-        return WHY  # $'\x2fmerge', ${x:-/merge}, {,/merge}: the shell spells out what can't be read here
+    if any(argv[0] not in PLAIN for argv, _ in parts) and re.search(r"\$[\w{'\"@*!#?$-]|(?<!@)\{", QUOTED.sub(_quoted, cmd)):
+        return WHY  # $'\x2fmerge', ${x:---output=f}, {,/merge}: the shell spells out what can't be read here. HEAD@{1} is only a name
     if any(_names(argv) & ORDERS for argv, _ in parts) and asks.risky_say(" ".join(a for argv, _ in parts for a in argv), pattern=phone_answers.MAC_TOLD):
         return WHY
     return None

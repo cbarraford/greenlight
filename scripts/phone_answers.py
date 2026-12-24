@@ -32,11 +32,11 @@ MAC_SAY = re.compile(
     re.I,
 )
 # What "merge" is about when it's work on a branch: its conflicts, or bringing main in. Not "merge main PR 12" or "merge main-fix"
-_WORK = r"(?:conflicts?|markers?|base|(?:in\s+|from\s+)?(?:the\s+)?(?:latest\s+)?(?:origin/)?(?:main|master))\b(?![-/]\w|\s+(?:pr|mr|pull|request|[#!]?\d)|(?:\s+branch)?\s+(?:in)?to\s+(?:the\s+)?(?:prod|release|staging|live|stable))"
+_WORK = r"(?:conflicts?|markers?|base|(?:in\s+|from\s+)?(?:the\s+)?(?:latest\s+)?(?:origin/)?(?:main|master))\b(?![-/]\w|(?:\s+branch(?:['’]s)?)?\s+(?:pr|mr|pull|request|[#!]?\d|(?:in)?to\s+(?:the\s+)?(?:prod|release|staging|live|stable))|,?\s+(?:and|one,?)\s+(?:pr|mr)\b)"
 # An order to land something, in words typed on the phone: "merge PR 5", "land it", "push it to main". Not "merge main", "the merge", "merge conflicts" or a name like "merge-fix"
 MAC_TOLD = re.compile(
     MAC_SAY.pattern
-    + r"|(?<!\bthe )(?<!\ba )\bmerge\b(?!-(?!(?:when|if|after|and|now|it|this|that|the|pr|mr|train|\d+)\b)\w|\s*(?:commits?|queue|requests?)\b|\s*" + _WORK + ")"
+    + r"|(?<!\bthe )(?<!\ba )\bmerge\b(?!-(?!(?:when|once|if|after|until|as|on|upon|to|into|and|now|all|it|them|this|that|the|pr|mr|train|queue\s+(?:for|on)|\d+)\b)\w|\s*(?:commits?|queue(?!\s+(?:for|on)\b)|requests?)\b|\s*" + _WORK + ")"
     + r"|\b(?:land|ship|squash|approve)\s+(?:it|this|that|them|(?:the|these|those|your)\s+(?:pr|mr|branch|pull|changes?)|pr|mr|[#!]?\d+)\b"
     + r"|\bpush\b[^.;\n]*\b(?:main|master)\b",
     re.I,
@@ -49,10 +49,13 @@ MAC_ASK = re.compile(_MACS + r"|\balways\b", re.I)
 LANDS = re.compile(_MACS + r"|\balways\s+(?:\w+\s+)?(?:allow|accept|approve|let|permit|run|use|skip|say|do|apply|push)\b|\b(?:land|ship|squash|approve)\b|"
                    r"\bpush\b[^.\n]*\b(?:main|master)\b|\b(?:your|for) approval\b", re.I)
 NOT_LANDING = re.compile(r"\bmerg(?:e|ing)\s+" + _WORK, re.I)
-# A question that only means something with what was said before it: "Proceed?", "Should I go ahead?", "Is that OK with you?". Not "Should I start on the docs?"
-GO_ON = re.compile(r"^(?:\S+\s+){0,2}\S+\?$|\b(?:go ahead|go for it|proceed|continue|start|begin|do (?:it|that|this|so))(?:\s+(?:now|then|please|with (?:it|that|this)))?\s*\?$|"
-                   r"\b(?:is|are|sounds?|looks?)\s+(?:(?:it|that|this|you|everything|all)\s+){0,2}(?:ok|okay|good|fine|all ?right|happy|ready)"
-                   r"(?:\s+(?:with|by|for|to)\s+(?:you|it|that|this|go))*\s*\?$", re.I)
+# A question that only means something with what was said before it: "Proceed?", "Should I go ahead with it now?", "Can you confirm this?".
+# It is short, or ends with nothing but these words. Not "Should I start on the docs?"
+_BARE = (r"i|we|you|me|us|it|that|this|these|those|them|everything|all|so|now|then|please|just|to|for|with|by|on|your|want|like|have|get|give|be|is|are|"
+         r"go|going|go-ahead|ahead|forward|proceed|continue|start|begin|carry|move|do\s+(?:it|that|this|so)|confirm|agree|yes|ok|okay|good|fine|right|alright|a|any|from|objections?|concerns?|plan|"
+         r"happy|ready|sound|look|seem|work")
+GO_ON = re.compile(r"^(?:\S+\s+){0,2}\S+\?$|\b(?:should|shall|can|could|may|will|would|do|does|is|are|any|sounds?|looks?)(?:,?\s+(?:" + _BARE + r")\b(?!-))+\s*\?$|"
+                   r"\b(?:go ahead|go for it|proceed|continue|start|begin|do (?:it|that|this|so))\s*\?$", re.I)
 # A sentence that waits for a yes without a question mark: "Say go and I'll merge it"
 WAITS = re.compile(r"\?|\b(?:say|reply|type|tell me|let me know|confirm|want me|shall|should I|if you|once you|when you|ready (?:to|for)|I(?:['’]ll| will| can)|"
                    r"your (?:go|ok|okay|approval|call|yes|word)|go-ahead|waiting)\b", re.I)

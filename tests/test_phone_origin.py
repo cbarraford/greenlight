@@ -20,7 +20,7 @@ def phone(gl_home, monkeypatch):
     f"python3 {S}/dash.py run foo", f"python3 {S}/dash.py tree new a b", f"python3 {S}/greenlight.py ade worktree create --name x",
     f"echo 'fix it' | python3 {S}/dash.py run foo", f"python3 {S}/tasks.py add 'a thing'", "gh pr comment 5 --body 'about the merge'",
     "gh pr create --title x --body y", "gh run rerun 5 | head -3", "glab mr note 5 -m x", "echo PR#12", "gh pr list --search merge",
-    f"python3 {S}/dash.py run foo 'Fix the merge conflicts with main. Do not merge the PR.'", "git -C /w fetch origin main", "git -C /w log -3",
+    f"python3 {S}/dash.py run foo 'Fix the merge conflicts with main. Do not merge the PR.'", "git -C /w fetch origin main", "git -C /w log -3", "git -C /w show HEAD@{1}", "echo $HOME", "printf '%s\\n' done", "git -C /w log @{u}..",
     f"python3 {S}/dash.py run fix-merge-conflicts", f"python3 {S}/dash.py transcript 'merge it'", "git -C /w log -1 && gh pr list", "gh pr comment 5 --body 'see /etc/hosts'",
     f"python3 {S}/dash.py run merge-fix 'carry on'", "grep 'foo$' /tmp/x", f"python3 {S}/dash.py run merge-held 'carry on'", f"python3 {S}/dash.py run foo 'Merge the main branch in and fix the conflicts'",
     r"gh pr comment 5 --body $\ 'foo'", "gh pr view 5 --jq '{a: .b}'", r'gh pr comment 5 --body "costs \$5"', "gh pr comment 5 --body 'costs 5$'", 'gh pr comment 5 --body "it\'s 5$"',
@@ -56,7 +56,11 @@ def test_the_phone_may_approve(cmd):
                                                      "tasks.py close 1 --note", "tasks.py reopen 1 --note", "tasks.py drop 1 --note")),
     # files and git
     "gh pr view 5 > /tmp/x", "git -C /w push origin main", "git -C /w fetch origin main:main", "git -C /w fetch --upload-pa=x origin",
-    "git -C /w fetch ext::sh", "git -C /w diff --output=/tmp/x", "git -C /w -c core.sshCommand=x fetch", "rm -rf /w", "", "echo 'open",
+    "git -C /w fetch ext::sh", "git -C /w diff --output=/tmp/x", "git -C /w diff $'--output=/tmp/x'", 'git -C /w diff $"--output=/tmp/x"',
+    "git -C /w diff ${x:---output=/tmp/x}", 'git -C /w diff "${x:---output=/tmp/x}"', "git -C /w diff {--output=/tmp/x,HEAD}",
+    "printf -v x -- --output=/tmp/x; git -C /w diff $x", "printf -v PATH %s /w/evil; ls", "printf $'-v' PATH /w/evil; ls", "git -C /w diff $@--output=/tmp/x",
+    "git -C $x show push origin main", "git -C {/w,-c,alias.z=!id,z} show", 'gh pr comment 5 --body "$@/merge"', "glab mr note 5 -m $*/merge", "glab mr create $@--auto-merge",
+    f'python3 {S}/dash.py run foo "mer$@ge PR 7"', 'git -C /w diff "$x${y:---output=/tmp/x}"', "git -C /w -c core.sshCommand=x fetch", "rm -rf /w", "", "echo 'open",
 ])
 def test_the_phone_may_not_approve(cmd):
     assert phone_origin.held_command(cmd) == phone_origin.WHY
