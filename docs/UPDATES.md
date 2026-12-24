@@ -127,30 +127,16 @@ Built in step 5; `docs/RELEASING.md` has the setup and how to cut a release.
 5. **The new app reads `resume.json`**: it restores the windows, reattaches the terminals with their history, starts the helpers
    before the first frame (so the dashboard doesn't flash empty), and picks up the running Chief turns.
 
-## Chief turns survive the restart (new)
+## Chief turns survive the restart
 
-Today the app runs `ssh host chat.py send` and reads its stdout. If the app quits, ssh hangs up, and `chat.py`'s SIGHUP handler
-kills the turn. Instead:
+`chat.py send` runs the turn in a process of its own, which goes on when the app or ssh does not, and the next launch picks its reply up.
+On this Mac that holds while macOS lets Greenlight run in the background, its default. With that off in System Settings › General ›
+Login Items & Extensions, macOS probably ends a local turn when the app quits (not tried).
 
-- **`chat.py send` starts the turn as a separate process.** A runner (`start_new_session`, stdin from `/dev/null` once the message
-  is passed, SIGHUP ignored) writes each event as a line to `chat/turns/<id>.jsonl`, then a final `{"kind":"end"}`. The old pid file
-  and birth check stay as they are.
-- **The app follows the turn**: `chat.py follow <id> --from <offset>` streams lines from that file and exits at `end`. Today's
-  `send` becomes "start, then follow", so the app's event handling doesn't change.
-- **After a restart**, the app runs `follow` for each turn id in `resume.json`, from the offset it had already shown. A turn that
-  ended during the restart shows its reply as soon as the app is back.
-- **Old turn files** are deleted after 24 h. They hold message text, so they live under `chat/` (private, like the transcript) and
-  never go into a bundle.
-- `stop` and `new` still work, through the pid file.
+## Terminal history
 
-## Terminal history (new)
-
-- **Before reattaching** a pane, the app runs `tmux capture-pane -p -e -J -S - -E -1 -t =<session>` (the history above the
-  screen, with colors), writes it into ghostty-web's scrollback, and then attaches. Tmux redraws the screen itself, so nothing
-  shows twice.
-- **This helps any reattach**, not only after an update: a relaunch or a reloaded page also brings the scrollback back. It replaces
-  the "current screen only" ponytail at `App.swift:1793`.
-- **Tmux's `history-limit` of 50000 lines** caps how much comes back. Fetching it is one ssh round trip per pane, done in parallel.
+A reattached pane shows tmux's screen, and the wheel and ⌘F reach the rest of its history in tmux (`history-limit`, 50000 lines). Nothing
+is copied into the page, so nothing shows twice. `tests/test_uitest_relaunch.py` scrolls back to a line from before a crash.
 
 ## Backend swap (local and remote)
 
@@ -213,7 +199,7 @@ Events `update_check`, `update_download`, `update_apply` and `rollback`, with `c
 1. **Backend** (done in #139): `realpath` everywhere, the `auto.py` unit through `current`, the versioned install layout,
    `update.py` with a locked `swap`, `doctor --quick`, and `diag.py version`.
 2. **Chief turns survive** (built: `chat.py follow`): the separate turn runner, `chat.py follow`, and the app following turns and picking them up again.
-3. **Terminal history**: capture-pane on reattach.
+3. **Terminal history** (done: tmux keeps it).
 4. **Restart path**: `resume.json`, `restart.planned`, `update.sh`, crash-check rollback. Built and tested on the Mac mini.
 5. **CI release pipeline** (built; needs the owner's secrets, see `docs/RELEASING.md`): Developer ID signing, notarization,
    the Ed25519-signed feed, `stable` and `main` channels.
