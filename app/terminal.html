@@ -1581,7 +1581,7 @@ function newPane(tab, cmd, session = sid(), from){  // from: the pane whose live
     host.addEventListener("click", e => {
       if (e.button !== 0 || e.ctrlKey || t.hasSelection() || p.dragged || (!e.metaKey && appMouse(p))) return;
       const l = t.currentHoveredLink;  // a plain click opens web URLs; ⌘-click is ghostty-web's own
-      if (l && !e.metaKey) return post({cmd: "url", url: fullUrl(t, l)});
+      if (l && !e.metaKey) return post({cmd: "url", url: fullUrl(t, l), ws: p.tab.ws});  // ws: a localhost address is the pane's host's, not this Mac's
       if (e.metaKey && !l) {  // OSC 8 and file:line links require ⌘-click (or #lnkOpen) so plain focus clicks can't be hijacked
         const ext = cellLinkAt(p, e);
         if (ext) { e.preventDefault(); openResolvedLink(p, ext) }
@@ -1846,7 +1846,7 @@ function ghostKey(t, e){
   return "\x1b" + (!sh ? base : /[a-z]/.test(base) ? base.toUpperCase() : /\d/.test(base) ? ")!@#$%^&*("[+base] : US[c][1]);
 }
 // links: ghostty-web finds URLs (its OSC 8 lookup is a stub that returns null), so OSC 8 hyperlinks and file:line paths are tracked and resolved here too.
-window.open = u => { u = String(u); const f = $("lnk")._url; post({cmd: "url", url: f?.startsWith(u) ? f : u}); return null };  // a wrapped URL: the joined one
+window.open = u => { u = String(u); const b = $("lnk"), f = b._url?.startsWith(u); post({cmd: "url", url: f ? b._url : u, ws: (f && b._pane || cur?.focus)?.tab.ws}); return null };  // a wrapped URL: the joined one
 const FILE_LINK_RE = /(?:file:\/\/[^\s"'`<>()[\]]+|(?:\/|\.\/|[\w.-]+\/)[\w./@+-]+\.[A-Za-z][A-Za-z0-9]{0,11}(?::\d+(?::\d+)?)?)/g;
 function logicalLine(t, absRow){
   const buf = t.buffer.active, row = y => buf.getLine(y);
@@ -1902,7 +1902,7 @@ function cellLinkAt(p, e){
   return null;
 }
 function openResolvedLink(p, link){
-  if (link.kind === "url") return post({cmd: "url", url: link.url});
+  if (link.kind === "url") return post({cmd: "url", url: link.url, ws: p.tab.ws});
   if (link.kind === "file" && link.file) return post({cmd: "openFile", ws: p.tab.ws, cwd: p.cwd || "", path: link.file.path, ...(link.file.line ? {line: link.file.line} : {}), ...(link.file.col ? {col: link.file.col} : {})});
 }
 let lnkT;
@@ -1942,7 +1942,7 @@ function fullUrl(t, l){
 const host0 = p => p.box.querySelector("canvas");
 function lnkHide(){ clearTimeout(lnkT); lnkT = setTimeout(() => $("lnk").hidden = true, 400) }
 $("lnk").onmouseenter = () => clearTimeout(lnkT); $("lnk").onmouseleave = lnkHide;
-$("lnkOpen").onclick = () => { const b = $("lnk"); if (b._link && b._pane) openResolvedLink(b._pane, b._link); else post({cmd: "url", url: b._url}); b.hidden = true; cur?.focus.t.focus() };
+$("lnkOpen").onclick = () => { const b = $("lnk"); if (b._link && b._pane) openResolvedLink(b._pane, b._link); else post({cmd: "url", url: b._url, ws: b._pane?.tab.ws}); b.hidden = true; cur?.focus.t.focus() };
 $("lnkCopy").onclick = () => { post({cmd: "copy", text: $("lnk")._url}); $("lnkCopy").textContent = "Copied"; cur?.focus.t.focus() };
 // a pane whose ssh dropped (exit 255): the tmux session lives on remotely, so auto-reconnect with backoff or on any key / network recovery
 var RECONN_BASE = 2000, RECONN_MAX_TRIES = 5;

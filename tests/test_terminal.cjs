@@ -2860,6 +2860,8 @@ test("links: hovering one offers Open / Copy through the app; a click or ⌘-cli
   await page.mouse.move(r.x + 13 * cw, r.y + ch / 2); await page.waitForTimeout(80);
   await page.mouse.click(r.x + 13 * cw, r.y + ch / 2);  // a plain click, as the user expects
   assert.deepEqual((await posts(page, "url")).map(m => m.url), [url, url, url]);
+  const ws = await page.evaluate(() => cur.focus.tab.ws ?? "none");  // whose localhost a link means: the app tunnels to that host
+  assert.deepEqual((await posts(page, "url")).map(m => m.ws), [ws, ws, ws]);
   // longer than a row: it wraps, and Copy still gets all of it
   const long = "https://example.com/" + "abcdefghij".repeat(25) + "/end";
   await page.evaluate(([id, s]) => term.feed(id, btoa(s)), [id, `\x1b[2J\x1b[H${long}.\r\n`]);
