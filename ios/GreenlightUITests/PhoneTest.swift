@@ -163,8 +163,8 @@ struct Refused: Error, CustomStringConvertible { let description: String }
     /// For the screens that scroll under the tab bar. Apple's audit takes the bar's colours for the words', so what it says about
     /// contrast is measured again in the picture; words that are wholly under a bar are looked at once they're scrolled into view.
     func readable() -> (XCUIAccessibilityAuditIssue) -> Bool {
-        // a picture for each finding: the page can move during an audit, and an older one shows other words in that place
-        return { i in i.auditType == .contrast && i.element.map { !$0.isHittable || self.contrast(self.app.screenshot().image, $0.frame) >= 4.5 } ?? false }
+        let shot = app.screenshot().image
+        return { i in i.auditType == .contrast && i.element.map { !$0.isHittable || self.contrast(shot, $0.frame) >= 4.5 } ?? false }
     }
 
     /// The contrast between the commonest colour in this part of the picture and the one furthest from it, as WCAG counts it.
