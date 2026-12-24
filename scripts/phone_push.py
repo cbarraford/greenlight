@@ -13,7 +13,6 @@ import json
 import re
 import subprocess
 import time
-from pathlib import Path
 from typing import Any
 
 import away
@@ -21,6 +20,7 @@ import decisions
 import diag
 import greenlight
 import phone_answers
+import phone_live
 from _gl import config_store
 
 APPLE = {False: "https://api.push.apple.com", True: "https://api.sandbox.push.apple.com"}
@@ -47,12 +47,7 @@ def settings() -> dict[str, str] | None:
     out = {f: v for f in ("key", "key_id", "team_id") if isinstance(raw, dict) and isinstance(v := raw.get(f), str) and v}
     if len(out) != 3 or not all(re.fullmatch(r"[A-Z0-9]{10}", out[f]) for f in ("key_id", "team_id")):
         raise ValueError('config.json phone.push needs "key" (the .p8 file), "key_id" and "team_id" (10 characters each)')
-    key = Path(out["key"]).expanduser()
-    if not key.is_file():
-        raise ValueError(f"phone.push.key: there is no file at {out['key']}")
-    if key.stat().st_mode & 0o077:
-        raise ValueError(f"phone.push.key can be read by others. Run: chmod 600 {out['key']}")
-    return out | {"key": str(key)}
+    return out | {"key": str(phone_live.private_file("phone.push.key", out["key"]))}
 
 
 def _b64(raw: bytes) -> str:

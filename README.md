@@ -520,6 +520,7 @@ itself, at most three a day. Failures from the network, a sign-in or a timeout d
 | `scripts/phone_loft.py` | the phone's Loft: your goals and how each stands, what shipped, and what Chief decided |
 | `scripts/phone_center.py` | the phone's Center: the board, one workspace, its terminal to read, and what may be typed to its agent |
 | `scripts/phone_chief.py` | the phone's own conversation with Chief: messages, streamed replies, what you allow, and the answers Chief acts on |
+| `scripts/phone_live.py` | the phone's Live Chat: a tunnel to OpenAI's or Gemini's voice service that keeps the key on the host |
 | `scripts/phone_origin.py` | what Chief may not do when a phone asked: merges, sign-offs, promotions, verdicts, trust, and commands off its list |
 | `scripts/orchestrate.py` | a greenlight run with no LLM session: adopt, scan, `next.cmd`, goal backfill, templated dispatch with state cards, cleanup; `decide.py` only at ambiguous forks (`plan` shows what a tick would do) |
 | `scripts/guardrails.py` | the orchestrator's guardrails: config `routing` (agent and model per step and repo), `orchestrator.max_concurrent_agents` (fleet-wide live agents), `quota_throttle_pct` (background headroom per harness, from usage.py's cache) and `watchdog_minutes` / `watchdog_action` (a stalled tmux agent is escalated, by default after 90 min; killed only on opt-in) |

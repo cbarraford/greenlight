@@ -1,0 +1,256 @@
+import AVFoundation
+import Foundation
+import Observation
+
+// Live Chat's conversation: the voice provider listens, takes the turns and reads Chief's answers aloud; Chief does the thinking.
+// It's the Mac app's voice mode (Voice, in app/Sources/SpeechTurnEngine.swift) without its stage, on the same socket code (LiveVoice).
+// Swift 5 in a module of its own, because the files it shares with the Mac app are.
+
+/// What the Mac app keeps in its settings and helpers, for the files shared with it.
+extension String { var nilIfEmpty: String? { isEmpty ? nil : self } }
+extension LiveAPI { var voice: String { defaultVoice } }
+
+@MainActor @Observable public final class Call {
+    public enum Phase: Equatable, Sendable { case connecting, listening, thinking, speaking, ended(String?) }
+    /// One thing you asked for. Every one is new, even in the same words.
+    public struct Request: Equatable, Sendable { public let n: Int, words: String }
+
+    public private(set) var heard = ""  // what you're saying now
+    public private(set) var asked: Request?  // the last thing you asked for: whoever watches it sends it to Chief, then calls `answer`
+    public private(set) var muted = false
+    public let provider: String
+    public var phase: Phase { over ?? (!up ? .connecting : speaking ? .speaking : waiting ? .thinking : .listening) }
+
+    @ObservationIgnored private let live = LiveVoice()
+    @ObservationIgnored private let sound: Sound?
+    private var over: Phase?
+    private var up = false
+    private var speaking = false
+    private var waiting = false
+    @ObservationIgnored private var open = Set<String>()  // Gemini's calls: each needs an answer or an end
+    @ObservationIgnored private var current: String?      // the hand-off the next answer is read under
+    @ObservationIgnored private var takes = 0
+    @ObservationIgnored private var mutes = 0
+    @ObservationIgnored private var quiet = 0.0  // seconds of silence so far
+    @ObservationIgnored private var moving = false
+    @ObservationIgnored private var resumed = Date.distantPast
+    @ObservationIgnored var handOffDelay = 0.1  // your last words can come a little after the hand-off
+
+    /// nil when this app doesn't speak that provider's protocol. `at` is the host's /v1/live, `token` this phone's own; the provider's
+    /// key stays on the host. `silent`: no microphone or speaker, for tests.
+    public init?(kind: String, at url: URL, token: String, silent: Bool = false) {
+        guard var api = LiveAPI.of(kind == "openai" ? "live" : kind), let host = url.host() else { return nil }
+        let tls = url.scheme == "https", port = url.port ?? (tls ? 443 : 80)
+        (api.host, api.path, api.keyHeader) = (url.port == nil ? host : "\(host):\(port)", url.path(), "Authorization: Bearer ")
+        live.api = api
+        live.endpoint = (host, UInt16(clamping: port), tls)
+        provider = api.name
+        sound = silent ? nil : Sound()
+        self.token = token
+    }
+    @ObservationIgnored private let token: String
+
+    public func start() async {
+        if let sound {
+            guard await AVAudioApplication.requestRecordPermission() else { return end("Greenlight can't use the microphone. Allow it in Settings › Apps › Greenlight.") }
+            guard over == nil else { return }  // closed while iOS asked
+            let live = live
+            sound.gone = { [weak self] why in self?.end(why) }
+            sound.done = { [weak self] in self?.hushed() }
+            do { try sound.start(as: live.fmt) { live.mic($0) } } catch { return end("The microphone or speaker didn't start: \(error.localizedDescription)") }
+        }
+        live.open(token) { [weak self] e in MainActor.assumeIsolated { self?.on(e) } }  // LiveVoice calls back on the main queue
+    }
+
+    public func end(_ why: String? = nil) {
+        guard over == nil else { return }
+        over = .ended(why)
+        live.close()
+        sound?.stop()
+        (open, current, waiting, speaking) = ([], nil, false, false)
+    }
+
+    public func mute(_ on: Bool) {
+        muted = on
+        live.mute(on)
+        if on { mutes += 1; heard = "" }
+    }
+
+    /// Chief's answer to the last request, read aloud. With no hand-off open (Gemini, after a tapped answer) it's on the screen only.
+    /// ponytail: the whole reply at once, when it's done: sentence by sentence starts sooner, and needs the Mac's queue of cues
+    public func answer(_ text: String) {
+        waiting = false
+        guard over == nil, let id = current else { return }
+        let words = Call.speakable(text)
+        guard !words.isEmpty else { return finish(id) }
+        live.send(live.api.read(id, words, true))
+        if live.api.holdsCalls { open.remove(id); current = nil; moveIfIdle() }
+    }
+
+    /// Chief is at work on something you tapped or typed, not said.
+    public func wait() { waiting = true }
+
+    // ---- what the provider says
+
+    func on(_ e: LiveEvent) {
+        guard over == nil else { return }
+        switch e {
+        case .started: up = true
+        case .heard(let d): if !muted { heard = heard.isEmpty ? String(d.drop(while: \.isWhitespace)) : heard + d }
+        case .audio(let d): play(d)
+        case .delegated(let id): Task { await handOff(id) }
+        case .asked(let id, _): open.insert(id); Task { await handOff(id) }  // Gemini's own words for it can echo what it read out: only yours go to Chief
+        case .cancelled(let id):
+            if open.remove(id) != nil, open.isEmpty { heard = "" }
+            if current == id { current = nil }
+            moveIfIdle()
+        case .interrupted: sound?.hush(); hushed()
+        case .turnDone: if let sound, speaking { sound.mark() } else { hushed() }  // it's quiet once what it sent has played
+        case .goAway: moving = true; moveIfIdle()
+        case .failed(_, let m): if !up { end("\(provider) refused the session: \(m)") }
+        case .closed(let why):
+            if live.resumable, Date().timeIntervalSince(resumed) > 60 { return resume() }  // twice in a minute isn't a blip
+            end("\(provider) \(why)")
+        case .said, .resumable, .other: break
+        }
+    }
+
+    private func handOff(_ id: String) async {
+        let (m, had, t, holds) = (mutes, !heard.isEmpty, takes, live.api.holdsCalls)
+        for _ in 0..<3 {
+            try? await Task.sleep(for: .seconds(handOffDelay))
+            if had || !heard.isEmpty { break }
+        }
+        guard over == nil, !holds || open.contains(id) else { return }
+        let words = heard.trimmingCharacters(in: .whitespacesAndNewlines)
+        // said before a mute, a second call for words the first one took, or nothing: nobody will answer it
+        guard !muted, m == mutes, !(had && takes != t), !words.isEmpty else { return finish(id) }
+        if holds, let old = current { finish(old) }  // you asked for something else: the old answer goes unread
+        (heard, takes, current, waiting) = ("", takes + 1, id, true)
+        asked = Request(n: takes, words: words)
+    }
+
+    /// A hand-off nothing more will answer: Gemini's must be closed, with nothing said.
+    private func finish(_ id: String) {
+        if open.remove(id) != nil, let done = live.api.done { live.send(done(id)) }
+        if current == id, live.api.holdsCalls { current = nil }
+        moveIfIdle()
+    }
+
+    /// GPT-Live streams all the time, silence between turns; Gemini only while it speaks, and then says its turn is over.
+    private func play(_ d: Data) {
+        let loud = audible(d)
+        quiet = loud ? 0 : quiet + Double(d.count) / 48000
+        guard speaking || loud else { return }
+        speaking = true
+        sound?.play(d)
+        if quiet > 0.8, !live.api.holdsCalls { hushed() }
+    }
+
+    private func hushed() { speaking = false; moveIfIdle() }
+
+    /// Gemini's connections last about ten minutes. The next one goes on from here, once nothing is being said or answered.
+    private func moveIfIdle() { if moving, !speaking, open.isEmpty { resume() } }
+    private func resume() {
+        (moving, resumed, open, current, speaking) = (false, Date(), [], nil, false)
+        live.resume()
+    }
+
+    /// Chief's Markdown as words to say: no marks, links by their name, code left on the screen.
+    nonisolated static func speakable(_ md: String) -> String {
+        var out: [String] = [], code = false
+        for raw in md.components(separatedBy: "\n") {
+            var l = raw.trimmingCharacters(in: .whitespaces)
+            if l.hasPrefix("```") { code.toggle(); continue }
+            if code || l.isEmpty { continue }
+            l = l.replacingOccurrences(of: #"^(#{1,6}|[-*•]|\d{1,3}[.)])\s+"#, with: "", options: .regularExpression)
+            l = l.replacingOccurrences(of: #"\[([^\]]*)\]\([^)]*\)"#, with: "$1", options: .regularExpression)
+            l = l.replacingOccurrences(of: #"\*\*|__|`"#, with: "", options: .regularExpression)
+            if let c = l.last, !".!?:;,…".contains(c) { l += "." }  // a list is read as sentences
+            out.append(l)
+        }
+        return out.joined(separator: " ")
+    }
+}
+
+/// The microphone and the speaker, with the voice's own echo taken out. Used from the main thread; the mic comes on an audio thread.
+final class Sound {
+    private let engine = AVAudioEngine(), player = AVAudioPlayerNode()
+    private let fmt = AVAudioFormat(standardFormatWithSampleRate: 24000, channels: 1)!  // both voices speak it
+    private var watching: [NSObjectProtocol] = [], restart: (() throws -> Void)?
+    var gone: ((String) -> Void)?, done: (() -> Void)?
+    private var turn = 0
+
+    struct NoMic: LocalizedError { let errorDescription: String? = "there's no microphone" }
+
+    func start(as to: AVAudioFormat, _ mic: @escaping (AVAudioPCMBuffer) -> Void) throws {
+        let s = AVAudioSession.sharedInstance()
+        try s.setCategory(.playAndRecord, mode: .voiceChat, options: [.defaultToSpeaker, .allowBluetoothHFP])
+        try s.setActive(true)
+        try? engine.inputNode.setVoiceProcessingEnabled(true)  // takes the voice out of what the mic hears; the simulator may have none
+        engine.attach(player)
+        restart = { [unowned self] in
+            engine.inputNode.removeTap(onBus: 0)
+            try engine.connectNode(player, to: engine.mainMixerNode, format: fmt)
+            let from = engine.inputNode.outputFormat(forBus: 0)
+            guard from.sampleRate > 0, from.channelCount > 0, let c = AVAudioConverter(from: from, to: to) else { throw NoMic() }
+            if from.channelCount > 1 { c.channelMap = [0] }
+            try engine.inputNode.installAudioTap(onBus: 0, bufferSize: AVAudioFrameCount(from.sampleRate / 25), format: from) { b, _ in
+                if let out = Sound.convert(AVAudioPCMBuffer(copying: b), c, to) { mic(out) }
+            }
+            engine.prepare()
+            try engine.start()
+            try player.playAudio()
+        }
+        try restart?()
+        let n = NotificationCenter.default
+        // headphones came or went: the engine has stopped, and may have another format now
+        watching.append(n.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { [weak self] _ in
+            guard let self, self.restart != nil else { return }
+            do { try self.restart?() } catch { self.gone?("The microphone or speaker went away.") }
+        })
+        watching.append(n.addObserver(forName: AVAudioSession.didBecomeInactiveNotification, object: s, queue: .main) { [weak self] _ in
+            self?.gone?("Another call or app took the microphone.")
+        })
+    }
+
+    static func convert(_ b: AVAudioPCMBuffer, _ c: AVAudioConverter, _ to: AVAudioFormat) -> AVAudioPCMBuffer? {
+        guard let out = AVAudioPCMBuffer(pcmFormat: to, frameCapacity: AVAudioFrameCount(Double(b.frameLength) * to.sampleRate / b.format.sampleRate) + 32) else { return nil }
+        var fed = false, err: NSError?
+        c.convert(to: out, error: &err) { _, status in
+            if fed { status.pointee = .noDataNow; return nil }
+            fed = true; status.pointee = .haveData
+            return b
+        }
+        return err == nil && out.frameLength > 0 ? out : nil
+    }
+
+    func play(_ d: Data) {
+        turn += 1
+        guard engine.isRunning, let b = floatBuf24k(d, format: fmt) else { return }
+        player.scheduleBuffer(b)
+        if !player.isPlaying { try? player.playAudio() }
+    }
+
+    /// Calls `done` once everything sent so far has played, unless more came meanwhile.
+    func mark() {
+        let n = turn, b = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: 1)!
+        b.frameLength = 1
+        guard engine.isRunning else { done?(); return }
+        player.scheduleBuffer(b, completionCallbackType: .dataPlayedBack) { [weak self] _ in
+            DispatchQueue.main.async { if let self, self.turn == n { self.done?() } }
+        }
+    }
+
+    /// You cut in: what's queued isn't played.
+    func hush() { turn += 1; player.stop(); if engine.isRunning { try? player.playAudio() } }
+
+    func stop() {
+        restart = nil
+        watching.forEach(NotificationCenter.default.removeObserver)
+        watching = []
+        engine.inputNode.removeTap(onBus: 0)
+        player.stop(); engine.stop()
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    }
+}

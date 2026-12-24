@@ -138,6 +138,10 @@ class Control:
         self.phone_api = phone_api_mod
         self.handler_cls = _make_handler(phone_api_mod)
         self.srv, self.port, self.pushed, self.pucks, self.tail, self.typed = None, 0, [], "", WORKING, []
+        import phone_live  # noqa: PLC0415
+        import voice_standin  # noqa: PLC0415
+        self.voice = voice_standin.Voice()
+        phone_live.connect = self.voice.connect
         self.began = int(time.time() - 720) * 1000
         self.start()
 
@@ -171,7 +175,11 @@ class Control:
             if f.name == OWNED_MARKER:
                 continue
             shutil.rmtree(f) if f.is_dir() else f.unlink()
-        (self.home / "config.json").write_text(json.dumps({"phone": {"enabled": True}}), encoding="utf-8")
+        self.voice.reset()
+        key = self.home / "live.key"
+        key.touch(0o600)
+        key.write_text("not-a-real-key", encoding="utf-8")
+        (self.home / "config.json").write_text(json.dumps({"phone": {"enabled": True, "live": {"provider": "openai", "key": str(key)}}}), encoding="utf-8")
         (self.home / "last.json").write_text(json.dumps({"ts": int(time.time()), "rows": []}), encoding="utf-8")  # Chief checks its questions against a board
         self.start()
         return self.code()
@@ -190,6 +198,16 @@ class Control:
     def go(self, **_):
         """Let a reply told to "please wait" finish."""
         (self.claude / "go").touch()
+
+    def say(self, words, **_):
+        """Said in Live Chat, as the voice service hears it."""
+        self.voice.say(words)
+
+    def hangup(self, **_):
+        self.voice.hang_up()
+
+    def novoice(self, **_):
+        self.voice.refuse = True
 
     def code(self, **_):
         return {"url": f"http://127.0.0.1:{self.port}", "code": self.phone_api.new_code()}
@@ -275,7 +293,7 @@ class Control:
         """What the host recorded: each question's answer and whether a phone gave it, and the phones it knows, with how many take pushes."""
         f, heard = self.home / "phone.json", self.claude / "heard"
         phones = json.loads(f.read_text(encoding="utf-8"))["devices"] if f.exists() else []
-        return {"answers": [f"{r['answer']}, {'phone' if r.get('device') else 'mac'}" for r in self.decisions.load() if r.get("answer")], "phones": len(phones), "typed": self.typed,
+        return {"answers": [f"{r['answer']}, {'phone' if r.get('device') else 'mac'}" for r in self.decisions.load() if r.get("answer")], "phones": len(phones), "typed": self.typed, "read": self.voice.read,
                 "heard": len(heard.read_text(encoding="utf-8").splitlines()) if heard.exists() else 0,
                 "pushes": sum(1 for d in phones if d.get("push"))}
 
