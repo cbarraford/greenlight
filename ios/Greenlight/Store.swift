@@ -15,12 +15,22 @@ struct Draft: Equatable { let host: URL, text: String }
         var etag: String?
         var updated: Date?      // when the questions were last known to be right
         var trouble: Trouble?
+        var fresh = false       // it has answered since the app was opened: until then this is what it said last time
         var loftPage = Paged<LoftPage>()
         var boardPage = Paged<BoardPage>()
         var loft: LoftPage? { loftPage.page }
         var round = 0           // goes up on settle or revocation, so a list asked for before it is dropped
         var fetchSeq = 0        // goes up on each refresh start, so an older GET finishing last is dropped
         var id: URL { host.id }
+
+        /// As this phone last knew it.
+        init(host: Host, known: Known) {
+            self.host = host
+            known.prune(host)
+            if let was = known.last([Question].self, "questions", host) { (questions, updated) = was }
+            loftPage.page = known.last(LoftPage.self, "loft", host)?.page
+            boardPage.page = known.last(BoardPage.self, "board", host)?.page
+        }
     }
 
     /// A page as the host last sent it. `failed`: the host answers, but not with this.
@@ -64,12 +74,14 @@ struct Draft: Equatable { let host: URL, text: String }
     var floor = Floor.loft
     var draft: Draft?                                   // for the Chief tab to pick up
     var muted = false                                   // notifications are turned off for Greenlight in Settings
+    private(set) var held: [Held] = [] { didSet { known.held = held } }  // answers waiting for their host
     private(set) var away: Away?                        // as the hosts keep them; nil until one has said
     private let vault: any HostVault
+    let known: Known
     let every: Duration  // between refreshes
 
-    init(vault: any HostVault = Vault(), every: Duration = .seconds(4)) {
-        (self.vault, self.every) = (vault, every)
+    init(vault: any HostVault = Vault(), known: Known = Known(), every: Duration = .seconds(4)) {
+        (self.vault, self.known, self.every) = (vault, known, every)
         reloadVault()
     }
 
@@ -77,7 +89,7 @@ struct Draft: Equatable { let host: URL, text: String }
         switch vault.load() {
         case .success(let loaded):
             vaultError = nil
-            if hosts.isEmpty { hosts = loaded.map { HostState(host: $0) } }
+            if hosts.isEmpty { (hosts, held) = (loaded.map { HostState(host: $0, known: known) }, known.held) }  // locked until the first unlock too
             return true
         case .failure(let err):
             vaultError = err
@@ -89,7 +101,8 @@ struct Draft: Equatable { let host: URL, text: String }
     @discardableResult func resetVault() -> Bool {
         guard vault.clear() else { return false }
         vaultError = nil
-        hosts = []
+        (hosts, held) = ([], [])
+        known.clear()  // whose pages these were can't be read either
         hostNotices = [:]
         pruneQuestionState()
         return true
@@ -97,11 +110,20 @@ struct Draft: Equatable { let host: URL, text: String }
 
     func dismissHostNotice(_ url: URL) { hostNotices[url] = nil }
 
-    /// Every open question, the longest-waiting first.
-    var asked: [Asked] { hosts.flatMap { h in h.questions.map { Asked(host: h.host, q: $0) } }.sorted { $0.q.asked < $1.q.asked } }
-    var loading: Bool { hosts.contains { $0.updated == nil && $0.trouble == nil } }
+    /// Every open question you haven't answered, the longest-waiting first.
+    var asked: [Asked] {
+        let answered = Set(held.map(\.id))
+        return hosts.flatMap { h in h.questions.map { Asked(host: h.host, q: $0) } }.filter { !answered.contains($0.id) }.sorted { $0.q.asked < $1.q.asked }
+    }
+    var loading: Bool { hosts.contains { !$0.fresh && $0.trouble == nil } }
     func isStale(_ a: Asked) -> Bool { staleSeen[a.id] == a.q.seen }
     func hostState(forAskedID id: String) -> HostState? { hosts.first { id.hasPrefix(Asked.id($0.host, "")) } }
+
+    /// No host can be reached.
+    var offline: Bool { !hosts.isEmpty && hosts.allSatisfy { $0.trouble == .unreachable || $0.trouble == .notRunning } }
+
+    /// How old the oldest part of what's shown is, when that isn't simply now.
+    var asOf: Date? { hosts.filter { $0.trouble != nil || !$0.fresh }.compactMap(\.updated).min().flatMap { !offline && Date.now.timeIntervalSince($0) < 60 ? nil : $0 } }
 
     // ---- the Loft, across hosts
 
@@ -170,11 +192,12 @@ struct Draft: Equatable { let host: URL, text: String }
         defer { pairing = false }
         let host = try await API.pair(link, phone: phone)
         let replaced = hosts.filter { $0.id == host.id }.map(\.host)
-        let kept = hosts.filter { $0.id != host.id } + [HostState(host: host)]
+        let kept = hosts.filter { $0.id != host.id } + [HostState(host: host, known: known)]
         guard vault.save(kept.map(\.host)) else {
             try? await API.unpair(host)
             throw .refused("Your iPhone couldn't save the pairing. Restart it and pair again.")
         }
+        for old in hosts where old.id == host.id { known.forget(old.host) }
         hosts = kept
         hostNotices[host.id] = nil
         pruneQuestionState()
@@ -199,6 +222,7 @@ struct Draft: Equatable { let host: URL, text: String }
             return
         }
         hosts = remaining
+        forget(host)
         pruneQuestionState()
         if !told {
             hostNotices[host.id] = "\(host.name) couldn't be told, so it still lists this iPhone. Take it off there with phone_api.py revoke."
@@ -207,10 +231,16 @@ struct Draft: Equatable { let host: URL, text: String }
         }
     }
 
+    private func forget(_ h: Host) {
+        known.forget(h)
+        held.removeAll { $0.host == h.id }
+    }
+
     // ---- questions
 
     /// Keeps the list current while the app is open.
     func follow() async {
+        defer { for i in hosts.indices { hosts[i].fresh = false } }  // it's in the background now, and time passes
         while !Task.isCancelled {
             await refresh()
             try? await Task.sleep(for: every)
@@ -231,14 +261,15 @@ struct Draft: Equatable { let host: URL, text: String }
         _ = await (goals, board)
     }
 
-    private func refreshLoft(_ id: URL) async { await refresh(id, \.loftPage) { h, etag throws(Trouble) in try await API.loft(h, etag: etag) } }
-    private func refreshBoard(_ id: URL) async { await refresh(id, \.boardPage) { h, etag throws(Trouble) in try await API.board(h, etag: etag) } }
+    private func refreshLoft(_ id: URL) async { await refresh(id, "loft", \.loftPage) { h, etag throws(Trouble) in try await API.loft(h, etag: etag) } }
+    private func refreshBoard(_ id: URL) async { await refresh(id, "board", \.boardPage) { h, etag throws(Trouble) in try await API.board(h, etag: etag) } }
 
-    private func refresh<T: Sendable>(_ id: URL, _ at: WritableKeyPath<HostState, Paged<T>>, _ get: (Host, String?) async throws(Trouble) -> (T, etag: String?)?) async {
+    private func refresh<T: Codable & Sendable>(_ id: URL, _ name: String, _ at: WritableKeyPath<HostState, Paged<T>>, _ get: (Host, String?) async throws(Trouble) -> (T, etag: String?)?) async {
         guard let was = hosts.first(where: { $0.id == id }) else { return }
         let got: Result<(T, etag: String?)?, Trouble>
         do throws(Trouble) { got = .success(try await get(was.host, was[keyPath: at].etag)) } catch { got = .failure(error) }
         guard !Task.isCancelled, let i = hosts.firstIndex(where: { $0.host == was.host }) else { return }
+        if case .success(let new) = got { known.keep(new?.0, name, was.host) }
         switch got {
         case .success(let new?): hosts[i][keyPath: at] = Paged(page: new.0, etag: new.etag)
         case .success(nil): hosts[i][keyPath: at].failed = false
@@ -266,8 +297,8 @@ struct Draft: Equatable { let host: URL, text: String }
                 hosts[i].questions = new.questions.filter { seenIDs.insert($0.id).inserted }
                 hosts[i].etag = new.etag
             }
-            hosts[i].updated = .now
-            hosts[i].trouble = nil
+            known.keep(new.map { _ in hosts[i].questions }, "questions", was.host)
+            (hosts[i].updated, hosts[i].trouble, hosts[i].fresh) = (.now, nil, true)
             // Reconcile any stale questions on this host now that the server confirmed current state
             for q in hosts[i].questions {
                 let aid = Asked(host: hosts[i].host, q: q).id
@@ -278,6 +309,7 @@ struct Draft: Equatable { let host: URL, text: String }
                 }
             }
             pruneQuestionState()
+            await deliver(id)
         case .failure(let t):
             if t == .unpaired {
                 markUnpaired(was.host)
@@ -289,7 +321,25 @@ struct Draft: Equatable { let host: URL, text: String }
         return false
     }
 
-    /// Sends one answer. True once the question is settled, by this answer or another.
+    /// Sends the answers that waited for this host, each only if its question is still the one that was answered.
+    private func deliver(_ id: URL) async {
+        for h in held where h.host == id && sending[h.id] == nil && held.contains(h) {
+            guard let host = hosts.first(where: { $0.id == id }) else { return }
+            switch h.now(host.questions) {
+            case .same: await answer(Asked(host: host.host, q: h.q), h.answer)
+            case .changed:
+                takeBack(h)
+                notes[h.id] = "The question changed before your answer could be sent, so it wasn't. This is what it asks now."
+            case .closed:
+                takeBack(h)
+                done = Notice(words: "“\(h.q.question)” is settled. Your answer arrived, or another came first.")
+            }
+        }
+    }
+
+    func takeBack(_ h: Held) { held.removeAll { $0.id == h.id } }
+
+    /// Sends one answer, or holds it until its host can be reached. True once there's nothing left to do here: it's settled or held.
     @discardableResult func answer(_ a: Asked, _ text: String) async -> Bool {
         guard sending[a.id] == nil, !isStale(a), hosts.contains(where: { $0.host == a.host }) else { return false }
         let flight = InFlight(host: a.host, text: text)
@@ -299,19 +349,21 @@ struct Draft: Equatable { let host: URL, text: String }
         let outcome: Outcome
         do throws(Trouble) { outcome = try await API.answer(a.host, a.q, text) } catch {
             guard hosts.contains(where: { $0.host == a.host }) else { return false }
+            let rest = held.filter { $0.id != a.id }
             switch error {
             case .unpaired:
                 markUnpaired(a.host)
-            case .unreachable, .notRunning:
-                if asked.contains(where: { $0.id == a.id && $0.host == a.host }) {
-                    notes[a.id] = "Couldn't reach \(a.host.name), so your answer may not have arrived. Send it again: it counts once."
-                }
+            case .unreachable, .notRunning:  // it may have arrived all the same: the host counts the same answer once
+                held = rest + [Held(host: a.host.id, q: a.q, answer: text)]
+                return true
             case .refused(let why):
+                held = rest
                 if asked.contains(where: { $0.id == a.id && $0.host == a.host }) { notes[a.id] = why }
             }
             return false
         }
         guard hosts.contains(where: { $0.host == a.host }) else { return false }
+        held.removeAll { $0.id == a.id }
         switch outcome {
         case .recorded: settle(a, "Answered: \(text)")
         case .passed: settle(a, "Chief has your answer: \(text)")
@@ -348,8 +400,9 @@ struct Draft: Equatable { let host: URL, text: String }
             hosts[i].trouble = .unpaired
             hosts[i].questions = []
             hosts[i].etag = nil
-            (hosts[i].loftPage, hosts[i].boardPage) = (Paged(), Paged())
+            (hosts[i].loftPage, hosts[i].boardPage, hosts[i].updated) = (Paged(), Paged(), nil)
             hosts[i].round += 1
+            forget(host)
         }
         pruneQuestionState()
     }
@@ -359,6 +412,7 @@ struct Draft: Equatable { let host: URL, text: String }
         hosts[i].questions.removeAll { $0.id == a.q.id }
         hosts[i].etag = nil
         hosts[i].round += 1
+        known.keep(hosts[i].questions, "questions", a.host)
         pruneQuestionState()
         done = Notice(words: words)
     }

@@ -113,11 +113,14 @@ import XCTest
         title("One answer needed")
         try host("cut")
         app.buttons["Retry it"].tap()
-        wait(note: "may not have arrived")
+        see(app.staticTexts["Not sent yet"])
         XCTAssertEqual(try host.answers, ["Retry it, phone"])
         shot("unsent")
-        app.buttons["Retry it"].tap()
+        app.terminate()
+        launch()  // it finds the question closed, by this very answer
+        see(app.staticTexts.matching(NSPredicate(format: "label CONTAINS 'is settled. Your answer arrived'")).firstMatch)
         title("Nothing needs you")
+        XCTAssertFalse(app.staticTexts["Not sent yet"].exists)
         XCTAssertEqual(try host.answers, ["Retry it, phone"])
     }
 
@@ -164,12 +167,11 @@ import XCTest
         XCTAssertTrue(app.buttons["Retry it"].exists)
         shot("host-down")
         app.buttons["Retry it"].tap()
-        wait(note: "may not have arrived")
+        see(app.staticTexts["Not sent yet"])
         XCTAssertEqual(try host.answers, [])
-        try host("start")
-        XCTAssertTrue(app.staticTexts["Can't reach studio"].waitForNonExistence(timeout: 15))
-        app.buttons["Retry it"].tap()
+        try host("start")  // and it goes by itself
         title("Nothing needs you")
+        XCTAssertEqual(try host.answers, ["Retry it, phone"])
     }
 
     func testMultiHostOrderingCollisionAndIndependentFailure() throws {

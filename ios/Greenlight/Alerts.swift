@@ -64,10 +64,17 @@ enum Alerts {
     }
 
     /// An answer given on a notification that didn't count.
-    static func notSent(_ about: About, why: String) async {
+    static func notSent(_ about: About, why: String) async { await tell(about, "Your answer wasn't recorded", why) }
+
+    /// One that's held because its host can't be reached.
+    static func waiting(_ about: About, host: String) async {
+        await tell(about, "Your answer isn't sent yet", "Greenlight can't reach \(host). Open it when you're back, and the answer goes if the question is still open.")
+    }
+
+    private static func tell(_ about: About, _ title: String, _ body: String) async {
         let c = UNMutableNotificationContent()
         c.userInfo = ["host": about.device, "question": about.id ?? ""]
-        (c.title, c.body, c.sound) = ("Your answer wasn't recorded", why, .default)
+        (c.title, c.body, c.sound) = (title, body, .default)
         try? await center.add(UNNotificationRequest(identifier: "not sent \(about.device) \(about.id ?? "")", content: c, trigger: nil))
     }
 

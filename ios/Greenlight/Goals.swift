@@ -15,7 +15,7 @@ struct Goals: View {
         } else if goals.isEmpty && shipped.isEmpty && store.hosts.contains(where: { $0.loft != nil }) {
             Empty()
         } else if !goals.isEmpty {
-            section("Your goals") {
+            section(store.offline ? store.asOf.map { "Your goals, \(ago($0))" } ?? "Your goals" : "Your goals") {
                 rows(quiet ? loud + still : loud) { goal in
                     if let place = store.place(goal) {
                         Button { open(place) } label: { GoalRow(goal: goal).contentShape(.rect) }.buttonStyle(.plain)
@@ -77,6 +77,7 @@ private struct Empty: View {
 }
 
 private struct GoalRow: View {
+    @Environment(Store.self) private var store
     @Environment(\.dynamicTypeSize) private var size
     let goal: Goal
 
@@ -88,14 +89,18 @@ private struct GoalRow: View {
                 Text(goal.detail).type(DS.TypeRole.bodyCopy).foregroundStyle(Color.muted)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            Pill(look: goal.kind.look)
+            Pill(look: store.offline ? goal.kind.look.past : goal.kind.look)
         }
         .accessibilityElement(children: .combine)
     }
 }
 
 /// How a state is told: a glyph, a word and a colour, never the colour alone.
-struct Look { let icon: String, words: String, ink: Color, back: Color }
+struct Look {
+    let icon: String, words: String, ink: Color, back: Color
+    /// What was so when the host was last reached: nothing to act on now.
+    var past: Look { Look(icon: icon, words: words, ink: .muted, back: Color(DS.Palette.elementRest)) }
+}
 
 /// DESIGN.md §10.5's status pill. Only what wants you has colour.
 struct Pill: View {
