@@ -280,7 +280,9 @@ def test_native_registry_and_create_launches_agent(home, repo, monkeypatch):
     with mock.patch.object(ade_basement, "launch", side_effect=FileNotFoundError("tmux")):
         out = ade_basement.create(str(repo), "feat-z", None, "Ship Z", "claude", "go")  # no tmux: the workspace stays
     assert "didn't start" in out["error"] and "terminal" not in out
+    ade_basement.ade_common.set_goal(path.replace("feat-x", "feat-u"), "A deleted workspace's goal")
     bad = ade_basement.create(str(repo), "feat-u", None, "", "no-such-agent", "go")  # harness.py raises ValueError
+    assert bad["worktree"]["path"] not in ade_basement.ade_common.goals()  # a new workspace never starts on it
     assert "didn't start" in bad["error"]
     assert ade_basement.ade_common.goals()[out["worktree"]["path"]] == "Ship Z"
     gadgets = repo.parent / "gadgets"  # a git repo in the cwd, never registered: a bare name is still not it

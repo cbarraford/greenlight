@@ -2341,8 +2341,7 @@ def create(repo, name, base=None, comment="", agent=None, prompt="", hooks=True,
 
         if ios.is_ios_project(path):
             ios.bootstrap_worktree(path)
-    if comment:
-        ade_common.set_goal(path, comment)
+    ade_common.set_goal(path, comment)  # none too: a deleted workspace's goal may still be stored under this path
     out: dict = {"worktree": {"id": path, "path": path}}
     ran, err = trust.repo_hook("setup", path, main) if hooks else (False, None)
     if not ran and err == "untrusted":
