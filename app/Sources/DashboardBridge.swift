@@ -304,7 +304,7 @@ extension App {
                 from.dashboardJS.saved(ok: false, error: error.localizedDescription)
             }
 
-        case .ask(let name, let text, let write, let seq, let suggest, let rawHost):
+        case .ask(let name, let text, let write, let seq, let suggest, let rawHost, let path):
             // A waiting agent's question (ask), or Full send card's question (write: true -> mc.fsWrote).
             guard isValidWorkspaceName(name) else {
                 let err: [String: Any] = ["name": name, "error": badNameErr, "seq": seq]
@@ -313,7 +313,7 @@ extension App {
             }
             let h = resolvePageHost(rawHost) ?? workspaceHost(name: name, fallback: winHost), pyH = pyCmd(on: h)
             let designFbs = fallbackCLIArgs(greenlight.activeDesignFallbacks, explicit: greenlight.designFallbacks != nil)
-            let remote = "\(pyH)/dash.py ask \(shellQuote(name))\(suggest ? " --suggest" : "")\(write ? " --write" : "") --model \(shellQuote(greenlight.designModel)) --effort \(shellQuote(greenlight.designEffort))\(designFbs)"
+            let remote = "\(pyH)/dash.py ask \(shellQuote(name))\(suggest ? " --suggest" : "")\(write ? " --write" : "")\(path.map { " --path \(shellQuote($0))" } ?? "") --model \(shellQuote(greenlight.designModel)) --effort \(shellQuote(greenlight.designEffort))\(designFbs)"
             defaultExecutor.run(remote, on: h, stdin: text, onFinish: { result in
                 let out = result.stdout
                 let fb: [String: Any] = ["name": name, "error": noAnswer(host: h, result: result)]
@@ -328,13 +328,13 @@ extension App {
                 from.dashboardJS.asked(r)
             })
 
-        case .answer(let name, let text, let chat, let pick, let batch, let rawHost):
+        case .answer(let name, let text, let chat, let pick, let batch, let rawHost, let path, let seen):
             guard isValidWorkspaceName(name) else {
                 from.dashboardJS.answered(["name": name, "error": badNameErr, "seq": 0])
                 return
             }
             let h = resolvePageHost(rawHost) ?? workspaceHost(name: name, fallback: winHost), pyH = pyCmd(on: h)
-            let remote = "\(pyH)/dash.py answer \(shellQuote(name))\(chat ? " --chat" : "")\(pick ? " --pick" : "")\(batch ? " --batch" : "")"
+            let remote = "\(pyH)/dash.py answer \(shellQuote(name))\(chat ? " --chat" : "")\(pick ? " --pick" : "")\(batch ? " --batch" : "")\(path.map { " --path \(shellQuote($0))" } ?? "")\(seen.map { " --seen \(shellQuote($0))" } ?? "")"
             greenlight.log(.greenlight, name, .action, "\(chat ? "chatting with" : "answering") its agent: \(batch ? "\(text.count) characters of answers" : text)")
             defaultExecutor.run(remote, on: h, stdin: text, onFinish: { result in
                 chief.acted(name, "answer its agent", result.exitCode, result.stdout)

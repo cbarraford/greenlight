@@ -376,6 +376,58 @@ def test_a_stale_option_click_never_types_into_a_done_agent():
         assert orca.call_count == 0
 
 
+def _menu(q, *opts):
+    return [RULE, "☐ Choice", q, *(f"{'❯' if i == 1 else ' '} {i}. {o}" for i, o in enumerate(opts, 1)), "Enter to select · ↑/↓ to navigate · Esc to cancel"]
+
+
+def test_a_pick_never_answers_a_question_asked_since():
+    ag = {"state": "waiting", "agentType": "claude"}
+    bash = ["  Bash command", "    ls", "", "  Do you want to proceed?", "  ❯ 1. Yes", "    2. No", "", "  Esc to cancel"]
+    later = [
+        (_menu("Which colour?", "Blue", "Red"), _menu("Wipe production?", "Yes", "No")),
+        (_menu("Which colour?", "Blue", "Red"), _menu("Which colour?", "Red", "Blue")),
+        (bash, [x.replace("ls", "git push --force") for x in bash]),  # the same words over another command
+        (["❯ "], _menu("Wipe production?", "Yes", "No")),  # words typed for its prompt
+    ]
+    for was, now in later:
+        with mock.patch.object(dash, "waiting_term", side_effect=[({"path": ""}, ag, "%9", {"tail": x}) for x in (was, now, was)]), \
+                mock.patch.object(greenlight, "orca") as orca, mock.patch.object(dash, "_note_answer"):
+            seen = dash.ask_user("a")["seen"]
+            assert "something else" in dash.answer("a", "1", pick=True, seen=seen)["error"] and not orca.called, now
+            assert "something else" not in dash.answer("a", "1", seen=seen).get("error", ""), was
+    narrow = _menu("Which colour?", "Blue", "Red")
+    narrow[2:3] = ["Which", "colour?"]  # the same question after a resize
+    assert dash.seen_key(ag, narrow) == dash.seen_key(ag, _menu("Which colour?", "Blue", "Red"))
+    # a free-text prompt question that changed since the sheet read it is refused too
+    p1 = {**ag, "said": "Deploy to staging?"}
+    p2 = {**ag, "said": "Drop production database?"}
+    with mock.patch.object(dash, "waiting_term", side_effect=[({"path": ""}, p1, "%9", {"tail": ["❯ "]}), ({"path": ""}, p2, "%9", {"tail": ["❯ "]})]), \
+            mock.patch.object(greenlight, "orca") as orca, mock.patch.object(dash, "_note_answer"):
+        seen = dash.ask_user("a")["seen"]
+        res = dash.answer("a", "yes", seen=seen)
+        assert res.get("moved") is True and "something else" in res["error"] and not orca.called
+
+
+def test_two_workspaces_of_one_name_are_told_apart_by_path(tmp_path):
+    live = {p: ({"displayName": "fix", "path": f"/w/{p}/fix", "worktreeId": f"/w/{p}/fix"}, {"state": "waiting", "agentType": "claude"}) for p in ("api", "web")}
+    terms = {"terminals": [{"worktreeId": f"/w/{p}/fix", "agentIdentity": "claude", "handle": p} for p in ("api", "web")]}
+    read = {"terminal": {"tail": _menu("Which?", "A", "B")}}
+    for p in ("api", "web"):
+        with mock.patch.object(dash, "live_agents", return_value=live), mock.patch.object(greenlight, "STATE", tmp_path), \
+                mock.patch.object(greenlight, "orca", side_effect=lambda *a: terms if a[1] == "list" else read):
+            assert dash.waiting_term("fix", path=f"/w/{p}/fix")[2] == p
+    # parking.asking(name, path=...) matches only the workspace at that path
+    import parking
+
+    last = {"rows": [{"name": "fix", "id": f"/w/{p}/fix", "path": f"/w/{p}/fix"} for p in ("api", "web")]}
+    with mock.patch.object(parking.state_io, "read_json", return_value=last), \
+            mock.patch.object(parking, "records", return_value={"/w/api/fix": {"by": "user"}, "/w/web/fix": {"by": "user"}}), \
+            mock.patch.object(parking, "_live", return_value={}), \
+            mock.patch.object(parking, "back", return_value=True):
+        got = parking.asking("fix", path="/w/web/fix")
+        assert got is not None and got[0]["path"] == "/w/web/fix"
+
+
 def test_a_numbered_list_in_a_done_reply_is_no_picker():
     done = ["● 1. Ran the suite"] + [f"  {i}. another step of the reply" for i in range(2, 9)] + ["   detail row"] * 10 \
         + [RULE, "❯ ", RULE, "  ? for shortcuts"]  # the reply's list (Linux lead glyph ●) above its empty input box
@@ -387,7 +439,7 @@ def test_a_numbered_list_in_a_done_reply_is_no_picker():
 def test_ask_user_and_answer_reach_a_done_agent_with_its_reply():
     ag = {"state": "done", "agentType": "claude", "said": ENDS_ON_ASK}
     with mock.patch.object(dash, "waiting_term", return_value=({"path": "/w/a"}, ag, "%9", {"tail": ["❯ "]})):
-        assert dash.ask_user("a") == {"name": "a", "question": ENDS_ON_ASK, "kind": "prompt", "options": []}
+        assert dash.ask_user("a") == {"name": "a", "question": ENDS_ON_ASK, "kind": "prompt", "options": [], "seen": dash.seen_key(ag, ["❯ "])}
     with mock.patch.object(dash, "waiting_term", return_value="stop here") as wt:
         assert dash.answer("a", "record pass") == {"error": "stop here"}
     assert wt.call_args.kwargs == {"done_ok": True}  # an answer, not only a chat, reaches an agent at its prompt

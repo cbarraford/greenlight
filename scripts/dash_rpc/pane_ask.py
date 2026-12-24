@@ -65,7 +65,18 @@ def _shared_name(name: str) -> str:
     return f"more than one workspace here is named {name}; answer it in its workspace"
 
 
-def _waiting_term_fast_native(name: str, wid: str | None, *, source: DashDataSource | None = None) -> tuple[Any, Any, Any] | str | None:
+def _is_ws(w: dict[str, Any], name: str, path: str | None, key: str = "displayName") -> bool:
+    """The workspace meant: two repos can each have one of this name, so its path decides when the caller knows it."""
+    return bool(w.get(key) == name and (not path or w.get("path") == path))
+
+
+def _waiting_term_fast_native(
+    name: str,
+    wid: str | None,
+    path: str | None = None,
+    *,
+    source: DashDataSource | None = None,
+) -> tuple[Any, Any, Any] | str | None:
     """Single-workspace native lookup via last.json + ade_basement.scan_worktrees; an error string when two workspaces share the name."""
     import greenlight  # noqa: PLC0415
 
@@ -76,7 +87,7 @@ def _waiting_term_fast_native(name: str, wid: str | None, *, source: DashDataSou
         return None
     if not isinstance(rows, list):
         return None
-    hits = [r.get("path") for r in rows if isinstance(r, dict) and (r.get("id") == wid if wid else r.get("name") == name)]
+    hits = [r.get("path") for r in rows if isinstance(r, dict) and (r.get("id") == wid if wid else _is_ws(r, name, path, "name"))]
     paths = list(dict.fromkeys(p for p in hits if isinstance(p, str) and p and os.path.isdir(p)))
     if not paths:
         return None
@@ -99,13 +110,14 @@ def waiting_term(
     done_ok: bool = False,
     *,
     wid: str | None = None,
+    path: str | None = None,
     source: DashDataSource | None = None,
 ) -> str | tuple[dict[str, Any], dict[str, Any], str, dict[str, Any]]:
     """``(worktree, agent, terminal handle, terminal read)`` for the workspace's waiting agent, or an error string."""
     import greenlight  # noqa: PLC0415
     from dashboard_rows import live_state  # noqa: PLC0415
 
-    fast = _waiting_term_fast_native(name, wid, source=source)
+    fast = _waiting_term_fast_native(name, wid, path, source=source)
     if isinstance(fast, str):
         return fast
     if fast is not None:
@@ -115,7 +127,7 @@ def waiting_term(
         if wid:
             w, ag = live.get(wid) or (None, None)
         else:
-            named = [(w, ag) for w, ag in live.values() if w["displayName"] == name]
+            named = [(w, ag) for w, ag in live.values() if _is_ws(w, name, path)]
             if len(named) > 1:
                 return _shared_name(name)
             w, ag = named[0] if named else (None, None)
@@ -226,6 +238,24 @@ def _live_ask(ag: dict[str, Any], tail: list[Any]) -> dict[str, Any] | None:
     return ask
 
 
+MOVED_ON = {"error": "the agent is asking something else now; check it before you answer", "moved": True}  # moved: the page fetches what it asks now
+
+
+def seen_key(ag: dict[str, Any], tail: list[Any]) -> str:
+    """What the agent asks on its screen, as a token: the sheet gets it with the question and sends it back with the answer, so "1. Yes"
+    to one command never approves the next. "none" when nothing is shown. Spaces don't count: a resize rewraps the same words."""
+    if q := ade_common.agy_question(tail):
+        shown: Any = [q["index"], q["question"], q["options"]]
+    elif opts := [] if ag.get("state") == "done" else menu(tail):
+        ask = ade_common.prompt_ask(tail) or {}
+        shown = [ask.get("text"), ask.get("cmd"), picker(tail)[0], opts]
+    elif prompt_q := (ag.get("lastAssistantMessage") or ag.get("said") or "").strip():
+        shown = ["prompt", prompt_q[-4000:]]
+    else:
+        return "none"
+    return hashlib.sha1("".join(json.dumps(shown, ensure_ascii=False).split()).encode()).hexdigest()[:12]
+
+
 def _hooks_key(ask: dict[str, Any], digit: int, handle: str, started: Any, tail: list[Any]) -> str:
     identity = json.dumps([handle, started, tail, ask.get("text"), ask.get("count"), ask.get("options")], ensure_ascii=True)
     return f"hooks:{hashlib.sha1(identity.encode()).hexdigest()[:12]}:{digit}"
@@ -310,13 +340,28 @@ def ask_user(
     fallbacks: Any = None,
     suggest: bool = False,
     *,
+    path: str | None = None,
     source: DashDataSource | None = None,
 ) -> dict[str, Any]:
-    """The waiting agent's question for the answer sheet."""
+    """The waiting agent's question for the answer sheet, and `seen` to send back with the answer."""
     wt_fn = resolve("waiting_term", waiting_term, source=source)
-    t = wt_fn(name, done_ok=True)
+    t = wt_fn(name, done_ok=True, **({"path": path} if path else {}))
     if isinstance(t, str):
         return {"name": name, "error": t}
+    out = _ask_sheet(name, t, model, effort, fallbacks, suggest, source=source)
+    return out if out["kind"] == "trust" else {**out, "seen": seen_key(t[1], t[3].get("tail") or [])}
+
+
+def _ask_sheet(
+    name: str,
+    t: tuple[dict[str, Any], dict[str, Any], str, dict[str, Any]],
+    model: str | None,
+    effort: str,
+    fallbacks: Any,
+    suggest: bool,
+    *,
+    source: DashDataSource | None = None,
+) -> dict[str, Any]:
     w, ag, h, rd = t
     q = (ag.get("lastAssistantMessage") or ag.get("said") or "").strip()
     tail = rd.get("tail") or []
@@ -692,12 +737,12 @@ def _picker_closed(h: str, *, source: DashDataSource | None = None) -> bool:
     return False
 
 
-def _turn_ended(name: str, before: Any, secs: int = 90, *, source: DashDataSource | None = None) -> dict[str, Any] | str:
+def _turn_ended(name: str, before: Any, secs: int = 90, *, path: str | None = None, source: DashDataSource | None = None) -> dict[str, Any] | str:
     live_fn = resolve("live_agents", _default_live_agents, source=source)
     worked = False
     for _ in range(secs):
         time.sleep(1)
-        ag = next((ag or {} for w, ag in live_fn().values() if w["displayName"] == name), {})
+        ag = next((ag or {} for w, ag in live_fn().values() if _is_ws(w, name, path)), {})
         st, new = ag.get("state"), worked or (before and ag.get("stateStartedAt") not in (None, before))
         worked = worked or st == "working"
         if st in ("done", "waiting") and new:
@@ -747,6 +792,33 @@ def batch_text(answers: list[dict[str, Any]]) -> str:
         return f"{(a['header'] or a['question'] or 'Answer').rstrip('?:. ')}: {val.rstrip('.')}."
 
     return "Answers to your questions. " + " ".join(one(a) for a in answers)
+
+
+def _picker_tail(tail: list[Any]) -> list[Any]:
+    """The current picker block at the bottom of `tail`, never scrolled-up text from an earlier question."""
+    pq = picker(tail)[0]
+    if pq:
+        return [pq]
+    lines = [str(x) for x in tail][-30:]
+    cut = max((i + 1 for i, x in enumerate(lines) if TABS_RE.match(x) or x.lstrip().startswith("─")), default=0)
+    return lines[cut:]
+
+
+def _asks_now(a: dict[str, Any], tail: list[Any]) -> bool:
+    """Whether the current picker on screen shows the question `a` answers. One sent with only its header goes by the tab bar."""
+    if not menu(tail) and any(_pane_composer_line(ade_common.plain(str(x)).rstrip()) for x in tail[-3:]):
+        return False
+    bar = "".join((_tab_bar(tail) or "").split())
+    if bar and not a["question"]:
+        return bool(a["header"]) and "".join(a["header"].split()) in bar
+    return bool(_on_screen([a], _picker_tail(tail)))
+
+
+def _same_picker(answers: list[dict[str, Any]], tail: list[Any]) -> bool:
+    """Whether these answers are to the picker on screen: one of its questions shows, or its review tab with each one's header."""
+    bar = _tab_bar(tail)
+    review = bool(bar) and "☐" not in str(bar)
+    return any(_asks_now(a, tail) for a in answers) or (review and all(_asks_now({**a, "question": ""}, tail) for a in answers))
 
 
 def _press_picker(h: str, keys: list[str], *, source: DashDataSource | None = None) -> bool | None:
@@ -893,7 +965,7 @@ def _answer_batch_agy(
     import greenlight  # noqa: PLC0415
 
     if len(answers) > max(1, agy["total"] - agy["index"] + 1):
-        return {"error": "the agent is asking something else now; open it again to answer that"}
+        return dict(MOVED_ON)
     sent, err = _agy_press(h, answers, source=source)
     if sent:
         greenlight.remember_ask(w.get("worktreeId"), None, ag.get("createdAt"), finished=True)
@@ -909,16 +981,17 @@ def _answer_batch_text(
     answers: list[dict[str, Any]],
     shown: list[tuple[str, list[str]]],
     *,
+    path: str | None = None,
     source: DashDataSource | None = None,
 ) -> dict[str, Any]:
-    if not _on_screen(answers, tail):
-        return {"error": "the agent is asking something else now; open it again to answer that"}
+    if not _same_picker(answers, tail):
+        return dict(MOVED_ON)
     wt_fn = resolve("waiting_term", waiting_term, source=source)
-    fresh = wt_fn(name)
+    fresh = wt_fn(name, **({"path": path} if path else {}))
     if isinstance(fresh, str):
         return {"error": fresh}
-    if fresh[2] != h or not _on_screen(answers, fresh[3].get("tail") or []):
-        return {"error": "the agent is asking something else now; open it again to answer that"}
+    if fresh[2] != h or not _same_picker(answers, fresh[3].get("tail") or []):
+        return dict(MOVED_ON)
     ans_fn = resolve("answer", answer, source=source)
     r = ans_fn(name, batch_text(answers), batch_term=fresh)
     if r.get("ok"):
@@ -926,7 +999,7 @@ def _answer_batch_text(
     return {**r, "via": "text"} if r.get("ok") else r
 
 
-def answer_batch(name: str, answers: Any, *, source: DashDataSource | None = None) -> dict[str, Any]:
+def answer_batch(name: str, answers: Any, *, path: str | None = None, source: DashDataSource | None = None) -> dict[str, Any]:
     """Answer every question of one picker."""
     import greenlight  # noqa: PLC0415
 
@@ -934,7 +1007,7 @@ def answer_batch(name: str, answers: Any, *, source: DashDataSource | None = Non
     if not cleaned:
         return {"error": "no answers to send"}
     wt_fn = resolve("waiting_term", waiting_term, source=source)
-    t = wt_fn(name, done_ok=True)
+    t = wt_fn(name, done_ok=True, **({"path": path} if path else {}))
     if isinstance(t, str):
         return {"error": t}
     w, ag, h, rd = t
@@ -950,7 +1023,8 @@ def answer_batch(name: str, answers: Any, *, source: DashDataSource | None = Non
     if agy:
         return _answer_batch_agy(name, w, ag, h, agy, cleaned, shown, source=source)
     keys = [a["keys"][0] if len(a["keys"]) == 1 and not a["text"] and not a["multi"] else None for a in cleaned]
-    pressed = _press_picker(h, [k for k in keys if k is not None], source=source) if all(keys) and menu(tail) else None
+    first = all(keys) and menu(tail) and _asks_now(cleaned[0], tail)
+    pressed = _press_picker(h, [k for k in keys if k is not None], source=source) if first else None
     if pressed is not None:
         if not pressed:
             return {"error": "the agent's picker didn't take every answer; check it in its workspace"}
@@ -958,7 +1032,7 @@ def answer_batch(name: str, answers: Any, *, source: DashDataSource | None = Non
         resolve("_note_answer", _note_answer, source=source)(name, "answered the agent", batch_text(cleaned))
         _record_batch(name, cleaned, shown)
         return {"ok": True, "since": ag.get("stateStartedAt"), "via": "keys"}
-    return _answer_batch_text(name, h, tail, cleaned, shown, source=source)
+    return _answer_batch_text(name, h, tail, cleaned, shown, path=path, source=source)
 
 
 def _note_answer(name: str, what: str, text: str) -> None:
@@ -1093,6 +1167,7 @@ def _send_answer_input(
     chat: bool,
     key: str | None,
     *,
+    path: str | None = None,
     source: DashDataSource | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
     import greenlight  # noqa: PLC0415
@@ -1105,7 +1180,7 @@ def _send_answer_input(
         if not resolve("_picker_closed", _picker_closed, source=source)(h):
             return ag, {"error": "the agent's menu didn't close; answer it in its workspace"}
         if chat:
-            ended = _turn_ended(name, ag.get("stateStartedAt"), source=source)
+            ended = _turn_ended(name, ag.get("stateStartedAt"), path=path, source=source)
             if isinstance(ended, str):
                 msg = "the agent asked something again; answer that first" if ended == "asked" else "the agent is still busy; send it again in a moment"
                 return ag, {"error": msg}
@@ -1123,13 +1198,16 @@ def answer(
     pick: bool = False,
     batch_term: Any = None,
     *,
+    path: str | None = None,
+    seen: str | None = None,
     source: DashDataSource | None = None,
 ) -> dict[str, Any]:
-    """Answer the waiting agent. Never types over text the user left unsent in that terminal."""
+    """Answer the waiting agent. Never types over text the user left unsent in that terminal, nor (with `seen`, from ask_user) to
+    another question than the one the user read."""
     import greenlight  # noqa: PLC0415
 
     wt_fn = resolve("waiting_term", waiting_term, source=source)
-    t = batch_term or wt_fn(name, done_ok=True)
+    t = batch_term or wt_fn(name, done_ok=True, **({"path": path} if path else {}))
     if isinstance(t, str):
         return {"error": t}
     w, ag, h, rd = t
@@ -1137,10 +1215,11 @@ def answer(
         return {"error": "there's unsent text in that agent's input box; answer it in its workspace"}
     tail = rd.get("tail") or []
     asking = _live_ask(ag, tail)
-    handled = _special_answer(name, text, pick, ag, h, tail, asking, source=source) or _agy_answer(
-        name, w, ag, h, tail, text, pick, chat, source=source
-    )
-    if handled:
+    if handled := _special_answer(name, text, pick, ag, h, tail, asking, source=source):
+        return handled
+    if seen and seen != seen_key(ag, tail):
+        return dict(MOVED_ON)
+    if handled := _agy_answer(name, w, ag, h, tail, text, pick, chat, source=source):
         return handled
     question, opts = _answer_menu(w, ag, asking, tail, source=source)
     lines = [x.rstrip() for x in _strip_ctrl(text).strip().splitlines()]
@@ -1150,7 +1229,7 @@ def answer(
     key = chat_key(opts) if chat else None
     if chat and opts and not key:
         return {"error": "the agent is asking something else now; answer that first"}
-    ag, err = _send_answer_input(name, ag, h, opts, text, chat, key, source=source)
+    ag, err = _send_answer_input(name, ag, h, opts, text, chat, key, path=path, source=source)
     if err:
         return err
     if not chat and not batch_term:

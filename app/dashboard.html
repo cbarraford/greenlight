@@ -6328,7 +6328,7 @@ function chatLive(st){ return !!(st && st.chat && (st.chat.thread.length || st.c
 function chatOn(p){ return chatLive(ui.ask[p.name]) && ["working", "done"].includes(p.agent.state) }  // a chat goes on past "waiting": the agent replies, or ends its turn with its reply
 function asking(p){ return !!(p && p.agent && (p.agent.state === "waiting" || (p.agent.state === "done" && chatOn(p)))) }  // waits on you: a question, or a chat's reply
 function agentAsk(p){ const k = p.agent.asking; return String((k && k.text) || p.agent.last || "").trim() }  // what it asks: the prompt read off its screen (or its transcript), else its last words
-const askKey = ({agent: a, _runHost}) => JSON.stringify([a.state, a.since, a.last, a.asking?.kind, a.asking?.text, a.asking?.cmd, a.menu_h, _runHost]);
+const askKey = ({agent: a, _runHost, path}) => JSON.stringify([a.state, a.since, a.last, a.asking?.kind, a.asking?.text, a.asking?.cmd, a.menu_h, _runHost, path]);
 const trustSheet = p => { const st = ui.ask[p.name]; return trustAsking(p) || !!(st && st.key === askKey(p) && st.resp && st.resp.kind === "trust") };  // known from the puck, or from the ask reply to this same wait
 function trustAsking(p){ return !!(p && p.agent && p.agent.state === "waiting" && p.agent.asking && p.agent.asking.kind === "trust") }
 function askState(p){
@@ -6338,8 +6338,8 @@ function askState(p){
   const reply = a.state === "done" && chatOn(p) && (st.sent ? st.typed == null || since(a.since) > since(st.typed) : !!st.failed);  // its reply ends its turn: a "done" newer than your message (or its turn after one failed over a picker); never a turn you didn't start
   if ((a.state === "waiting" || reply) && (!st || (st.host !== p._runHost && !st.sending) || (st.key !== key && !st.loading && !st.sending) || (st.errAt && !st.loading && !st.sending && Date.now() - st.errAt > ASK_RETRY))) {  // a failed ask tries again: the terminal may just have been busy  // an ask in flight finishes first: its reply, if stale, refetches  // never mid-send: the reply keeps its place in the chat
     const chat = !chatLive(st) ? null : reply ? {...st.chat, at: Date.now()} : st.chat;  // a reply in time carries the chat on, with its own CHAT_KEEP to read and answer it
-    ui.ask[p.name] = {key, host: p._runHost, loading: true, resp: null, draft: st && st.host === p._runHost ? st.draft : "", chat};  // another copy asks: what you typed was for the first
-    post({cmd: "ask", name: p.name, ...onHost(p)});  // a reply too: the stream cuts the agent's message to 400 characters
+    ui.ask[p.name] = {key, host: p._runHost, path: p.path, loading: true, resp: null, draft: st && st.host === p._runHost && st.path === p.path ? st.draft : "", chat};  // another copy asks: what you typed was for the first
+    post({cmd: "ask", name: p.name, ...onHost(p), ...(p.path && {path: p.path})});  // path: another repo may have a workspace of this name  // a reply too: the stream cuts the agent's message to 400 characters
   }
   return ui.ask[p.name] || {};
 }
@@ -6364,7 +6364,7 @@ function sendAnswer(name, text, said, batch, shown, pick){  // said: in a chat, 
   if (said && st.chat) st.chat.tried = true;  // even if it fails, the picker may be gone: the chat stays to try again
   const p = ui.answering === name && !ui.page && puckOf(name);  // the answer sheet (from a hex's card, a row or an agent card): its hex or row leaves with it
   if (p && !said) act(p, "The answer didn't send");  // a chat keeps the sheet and its hex: the reply comes back here
-  post({cmd: "answer", name, ...onHost({_runHost: st.host}), text: batch ? JSON.stringify({answers: batch}) : text, ...(said && {chat: true}), ...(batch && {batch: true}), ...(pick && {pick: true})});  // pick: the host refuses it once the menu is gone
+  post({cmd: "answer", name, ...onHost({_runHost: st.host}), ...(st.path && {path: st.path}), ...(!said && !batch && st.resp?.seen && {seen: st.resp.seen}), text: batch ? JSON.stringify({answers: batch}) : text, ...(said && {chat: true}), ...(batch && {batch: true}), ...(pick && {pick: true})});  // pick: the host refuses it once the menu is gone; seen: it refuses an answer to a question it no longer asks
   if (p && !said) moveOn(name, batch ? nAns(batch.length) : `“${short(shown || text, 60)}”`);
   render();
   return true;
@@ -8069,7 +8069,7 @@ function syncToast(){
 }
 function kickSuggest(name){
   const st = name && ui.ask[name];
-  if (st && st.wantSug && !st.suggesting) { st.wantSug = false; st.suggesting = true; post({cmd: "ask", name, suggest: true, ...onHost({_runHost: st.host})}) }
+  if (st && st.wantSug && !st.suggesting) { st.wantSug = false; st.suggesting = true; post({cmd: "ask", name, suggest: true, ...onHost({_runHost: st.host}), ...(st.path && {path: st.path})}) }
 }
 function render(){
   if (!ui.answering) ui.answerNote = null;  // the sheet went (its workspace, a page, a menu command): its line goes with it
@@ -10047,6 +10047,7 @@ window.mc = {
       || (!!fp && asking(fp));  // the log draws its answer box, with the error in it, as fsPanel does
     if (r.error) { delete ui.dq.done["w:" + r.name]; dqUnanswer("w:" + r.name); dqFailed("w:" + r.name, r.error); if (!ui.acting[r.name] && !shownInline) note("The answer didn't send", String(r.error), true) }
     acted(r.name, r.error, null, shownInline);  // the sheet or page shows its own error
+    if (r.moved) { st.key = null; if (shownInline) note("Your answer wasn't sent", `${r.name} asks something else now. Check it before you answer.`) }  // the sheet fetches what it asks now
     if (r.error) { st.err = r.error; st.failed = !!st.pend && !!st.resp && st.resp.kind === "menu" }  // failed: a chat message over a picker, which may be gone now
     else if (st.pend) {  // a chat: the thread grows, and the sheet stays open for the agent's reply
       st.sent = true; st.draft = ""; st.typed = r.since;  // the agent's state start when the text went in

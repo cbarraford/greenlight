@@ -1291,7 +1291,7 @@ test("answer: Chat about this opens a chat in the answer box, keeps the sheet op
   await page.click("#achat");
   await page.fill("#areply", "Why not both?");
   await page.press("#areply", "Enter");
-  assert.deepEqual((await posts(page, "answer")).pop(), {cmd: "answer", name: "plan-a", text: "Why not both?", chat: true});
+  assert.deepEqual((await posts(page, "answer")).pop(), {cmd: "answer", name: "plan-a", path: "/w/plan-a", text: "Why not both?", chat: true});
   await page.evaluate(() => window.mc.answered({name: "plan-a", ok: true}));
   await page.waitForTimeout(2000);
   assert.ok(await page.$(".sheet .abox"), "a chat keeps the sheet open for the reply");
@@ -1310,7 +1310,7 @@ test("answer: Chat about this opens a chat in the answer box, keeps the sheet op
   assert.match(await page.textContent(".acard[data-name='plan-a'] button.open"), /Answer/, "its card offers the chat again");
   await page.fill("#areply", "And the tests?");
   await page.click("#asend");
-  assert.deepEqual((await posts(page, "answer")).pop(), {cmd: "answer", name: "plan-a", text: "And the tests?", chat: true}, "a chat message at its prompt (dash.py sends it as a plain message)");
+  assert.deepEqual((await posts(page, "answer")).pop(), {cmd: "answer", name: "plan-a", path: "/w/plan-a", text: "And the tests?", chat: true}, "a chat message at its prompt (dash.py sends it as a plain message)");
   await page.evaluate(() => window.mc.answered({name: "plan-a", ok: true}));
   assert.equal(await page.$$eval(".athread p", es => es.length), 4);
   assert.equal(await page.isDisabled("#areply"), true, "no second message before the agent picks up the first");
@@ -1323,7 +1323,7 @@ test("answer: Chat about this opens a chat in the answer box, keeps the sheet op
   assert.match(await page.textContent(".athread p:first-child"), /Tests stay as they are/, "its reply before the picker is in the thread");
   assert.ok(await page.$("#areply") && !(await page.isDisabled("#areply")), "you can keep chatting over the picker");
   await page.click(".aopts button:has-text('Port it')");
-  assert.deepEqual((await posts(page, "answer")).pop(), {cmd: "answer", name: "plan-a", text: "2", pick: true});
+  assert.deepEqual((await posts(page, "answer")).pop(), {cmd: "answer", name: "plan-a", path: "/w/plan-a", text: "2", pick: true});
   await page.evaluate(() => window.mc.answered({name: "plan-a", ok: true}));
   assert.equal(await page.evaluate(() => ui.ask["plan-a"].chat), null, "an option ends the chat");
   assert.deepEqual(page._errs, []);
@@ -4612,7 +4612,7 @@ test("full send: a click is a pick, typed words aren't; a failed send keeps its 
   await page.click(".fsrow[data-fs='plan-c'] .fsws");
   await page.evaluate(q => mc.asked({name: "plan-c", kind: "menu", question: q, options: [{key: "1", label: "Light"}, {key: "2", label: "Dark"}]}), q);
   await page.click(".fslog .fsans .aopts button:has-text('Dark')");
-  assert.deepEqual((await posts(page, "answer")).pop(), {cmd: "answer", name: "plan-c", text: "2", pick: true}, "an option's key goes as a pick");
+  assert.deepEqual((await posts(page, "answer")).pop(), {cmd: "answer", name: "plan-c", path: "/w/plan-c", text: "2", pick: true}, "an option's key goes as a pick");
   const asks = (await posts(page, "ask")).length;
   await page.evaluate(() => mc.answered({name: "plan-c", error: "its agent isn't showing that menu any more; answer it in words"}));
   await page.evaluate(() => mc.update(ui.raw));  // a later render
@@ -4621,7 +4621,7 @@ test("full send: a click is a pick, typed words aren't; a failed send keeps its 
   assert.equal((await posts(page, "ask")).length, asks, "a failed answer refetched the question (the user's picks gone with it)");
   await page.evaluate(() => mc.asked({name: "plan-c", kind: "prompt", question: "How many retries should I configure?", options: []}));  // it asks in words now
   await page.fill(".fslog .fsans #areply", "3"); await page.keyboard.press("Enter");
-  assert.deepEqual((await posts(page, "answer")).pop(), {cmd: "answer", name: "plan-c", text: "3"}, "typed words are no pick");
+  assert.deepEqual((await posts(page, "answer")).pop(), {cmd: "answer", name: "plan-c", path: "/w/plan-c", text: "3"}, "typed words are no pick");
   await page.click("#bar .seg button[data-view=list]");  // plan-a, a board workspace, asks too: its sheet opens from the list while plan-c stays selected
   await page.click('.lrow[data-name="plan-a"] .lbtn');
   await tabToFullSend(page);  // plan-c's log still open under the sheet
@@ -4632,7 +4632,22 @@ test("full send: a click is a pick, typed words aren't; a failed send keeps its 
   assert.equal(await page.locator(".toast").count(), 1, "a failed answer under another workspace's sheet showed nowhere");
   await page.evaluate(() => mc.asked({name: "plan-a", kind: "prompt", question: "Ship it now?", options: []}));
   await page.click("#areply"); await page.keyboard.type("yes"); await page.keyboard.press("Enter");
-  assert.deepEqual((await posts(page, "answer")).pop(), {cmd: "answer", name: "plan-a", text: "yes"}, "the sheet's typing reached another agent");
+  assert.deepEqual((await posts(page, "answer")).pop(), {cmd: "answer", name: "plan-a", path: "/w/plan-a", text: "yes"}, "the sheet's typing reached another agent");
+});
+test("full send: an answer names the question it read, and one refused because the agent moved on brings the new question", async page => {
+  const s = fsSnap();
+  Object.assign(s.pucks[2], {state: "needs", agent: {...s.pucks[2].agent, state: "waiting", last: "", asking: {agent: "claude", kind: "question", text: "Which theme?", cmd: ""}}});
+  await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, s);
+  await page.click(".fsrow[data-fs='plan-c'] .fsws");
+  await page.evaluate(() => mc.asked({name: "plan-c", kind: "menu", question: "Which theme?", seen: "q1", options: [{key: "1", label: "Light"}, {key: "2", label: "Dark"}]}));
+  await page.click(".fslog .fsans .aopts button:has-text('Dark')");
+  assert.deepEqual((await posts(page, "answer")).pop(), {cmd: "answer", name: "plan-c", path: "/w/plan-c", seen: "q1", text: "2", pick: true});
+  const asks = (await posts(page, "ask")).length;
+  await page.evaluate(() => mc.answered({name: "plan-c", error: "the agent is asking something else now; check it before you answer", moved: true}));
+  assert.equal((await posts(page, "ask")).length, asks + 1, "the old question stayed on offer");
+  assert.match(await page.textContent(".toast"), /asks something else now/);
+  await page.evaluate(() => mc.asked({name: "plan-c", kind: "menu", question: "Delete the old theme?", seen: "q2", options: [{key: "1", label: "Yes"}, {key: "2", label: "No"}]}));
+  assert.match(await page.textContent(".fslog .fsans .aq"), /Delete the old theme/);
 });
 test("full send: a failed answer from the log toasts when the log can't show it (folded, or its agent stopped asking)", async page => {
   const s = fsSnap();

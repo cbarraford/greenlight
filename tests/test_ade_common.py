@@ -1496,7 +1496,7 @@ def test_dash_trust_prompt_ask_user_answer_and_picker_safety():
     with (mock.patch.object(dash, "waiting_term", return_value=({"path": ""}, {"state": "waiting"}, "%7", {"tail": ["Waiting..."]})),
           mock.patch.object(dash, "ask", side_effect=AssertionError("empty q must not call LLM"))):
         empty_res = dash.ask_user("ws")
-    assert empty_res == {"name": "ws", "question": "", "kind": "prompt", "options": []}
+    assert empty_res == {"name": "ws", "question": "", "kind": "prompt", "options": [], "seen": "none"}
 
     # dash.answer() refuses ALL trust prompts (never sends --text ... --enter)
     for tail in (AGY_REAL_TRUST, CODEX_REAL_TRUST, CLAUDE_REAL_WT_TRUST, CODEX_REAL_WT_TRUST, GEMINI_REAL_WT_TRUST):

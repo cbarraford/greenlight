@@ -188,8 +188,8 @@ enum DashboardCommand {
     case bug(op: String, id: String, upto: Double, never: Bool, auto: Bool)
     case copyText(text: String)
     case saveText(text: String, filename: String)
-    case ask(name: String, text: String, write: Bool, seq: Int, suggest: Bool, host: String?)
-    case answer(name: String, text: String, chat: Bool, pick: Bool, batch: Bool, host: String?)
+    case ask(name: String, text: String, write: Bool, seq: Int, suggest: Bool, host: String?, path: String?)
+    case answer(name: String, text: String, chat: Bool, pick: Bool, batch: Bool, host: String?, path: String?, seen: String?)
     case park(name: String, on: Bool, host: String?)
     case goal(path: String, text: String)
     case steward(op: String, name: String)
@@ -344,11 +344,13 @@ enum DashboardCommand {
                 write: d.bool("write"),
                 seq: d.int("seq", default: 0),
                 suggest: d.bool("suggest"),
-                host: d.string("host")
+                host: d.string("host"),
+                path: d.posixPath("path")
             )
         case "answer":
             guard let name = d.string("name"), let text = d.string("text"), !text.isEmpty else { return nil }
-            return .answer(name: name, text: text, chat: d.bool("chat"), pick: d.bool("pick"), batch: d.bool("batch"), host: d.string("host"))
+            return .answer(name: name, text: text, chat: d.bool("chat"), pick: d.bool("pick"), batch: d.bool("batch"), host: d.string("host"),
+                           path: d.posixPath("path"), seen: d.string("seen", maxLength: 64))
         case "park":
             guard let name = d.string("name"), let on = d.optionalBool("on") else { return nil }
             return .park(name: name, on: on, host: d.string("host"))

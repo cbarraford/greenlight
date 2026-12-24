@@ -1099,9 +1099,9 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
        DashboardCommand.decode(["cmd": "floor", "at": "pipe"]) == nil, case .newGoal? = DashboardCommand.decode(["cmd": "newGoal"]) {
         check("Loft: the page reports only its own two floors", true)
     } else { check("Loft: the page reports only its own two floors", false) }
-    if case .answer(_, _, _, _, _, let h)? = DashboardCommand.decode(["cmd": "answer", "name": "ws", "text": "yes", "host": "local"]),
-       case .ask(_, _, _, _, _, let k)? = DashboardCommand.decode(["cmd": "ask", "name": "ws"]) {
-        check("bridge: an answer carries the copy's host, and a question asked of a one-host snapshot none", h == "local" && k == nil)
+    if case .answer(_, _, _, _, _, let h, let path, let seen)? = DashboardCommand.decode(["cmd": "answer", "name": "ws", "text": "yes", "host": "local", "path": "/w/ws", "seen": "a1"]),
+       case .ask(_, _, _, _, _, let k, nil)? = DashboardCommand.decode(["cmd": "ask", "name": "ws"]) {
+        check("bridge: an answer carries the copy's host, its workspace's path and what the user read; a question asked of a one-host snapshot none", h == "local" && k == nil && path == "/w/ws" && seen == "a1")
     } else { check("bridge: an answer and a question decode", false) }
     check("bridge: a park carries the copy's host, and none from a one-host snapshot",
           parkOf(["cmd": "park", "name": "ws", "on": true, "host": "local"]) == ["ws", "on", "local"]

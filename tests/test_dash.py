@@ -118,7 +118,7 @@ with mock.patch.object(dash, "waiting_term", return_value=({}, {"state": "done",
     assert dash.answer("ws", " Do both:\r\n- keep the cache  \n\n- log misses\n", chat=True)["ok"]
     assert o.call_args.args[-2] == "Do both:\n- keep the cache\n\n- log misses"  # at its prompt, a reply keeps its lines
 with mock.patch.object(dash, "waiting_term", return_value=({}, {"state": "done", "lastAssistantMessage": "x" * 5000}, "t1", {"tail": ["❯"]})):
-    assert dash.ask_user("ws") == {"name": "ws", "question": "x" * 4000, "kind": "prompt", "options": []}  # a chat's reply, in full and with no suggestions
+    assert dash.ask_user("ws") == {"name": "ws", "question": "x" * 4000, "kind": "prompt", "options": [], "seen": dash.seen_key({"state": "done", "lastAssistantMessage": "x" * 5000}, ["❯"])}  # a chat's reply, in full and with no suggestions
 # a chat's reply ends the agent's turn at its prompt ("done"): only a chat message may go to it, never a plain answer
 DONE = {"w1": ({"displayName": "ws", "worktreeId": "w1"}, {"state": "done"})}
 TERMS = {"terminals": [{"worktreeId": "w1", "agentIdentity": "claude", "handle": "t1"}]}
@@ -176,7 +176,7 @@ with mock.patch.object(dash, "waiting_term", return_value=({}, {}, "t1", {"draft
         mock.patch.object(dash, "answer") as an, mock.patch.object(dash.greenlight, "orca") as o:
     assert "didn't take" in dash.answer_batch("ws", two)["error"] and not an.called and len(o.call_args_list) == 1
 # the picker on screen has a different number of questions: nothing pressed, the text answer instead
-TAB3 = ["←  ☐ A  ☐ B  ☐ C  ✔ Submit  →", "│ Which?", "❯ 1. x", "  2. y"]
+TAB3 = ["←  ☐ Repo  ☐ Mechanism  ☐ C  ✔ Submit  →", "│ Which?", "❯ 1. x", "  2. y"]
 with mock.patch.object(dash, "waiting_term", return_value=({}, {}, "t1", {"draft": "", "tail": TAB3})), \
         mock.patch.object(dash, "_tail", return_value=TAB3), mock.patch.object(dash, "answer", return_value={"ok": True}) as an, \
         mock.patch.object(dash.greenlight, "orca") as o:
@@ -194,9 +194,29 @@ with mock.patch.object(dash, "waiting_term", return_value=({}, {"asking": {"kind
     assert "trust prompt" in dash.answer_batch("ws", two)["error"] and not an.called and not o.called
 assert dash._on_screen([{"question": "Which repo should it go in?"}], ["│ Which repo should it go in?", "❯ 1. a"])
 assert not dash._on_screen([{"question": "Which repo?"}], PERM) and not dash._on_screen([], TAB0) and dash._on_screen([{"question": "x"}], TAB0)
+# another picker has opened since: its tabs are there too, but not one of these questions (even when the old question is scrolled up above it, or the picker closed)
+for tail in (
+    ["←  ☐ Env  ☐ Data  ✔ Submit  →", "│ Which environment to wipe?", "❯ 1. Production", "  2. Staging"],
+    TAB0,
+    ["│ Which colour?", "←  ☐ Env  ☐ Data  ✔ Submit  →", "│ Which environment to wipe?", "❯ 1. Production", "  2. Staging"],
+    ["│ Which colour?", "────────────", "Do you want to proceed?", "❯ 1. Yes", "  2. No"],
+    ["│ Which colour?", "❯ "],
+):
+    asked = [{**a, "question": q} for a, q in zip(two, ("Which colour?", "How big?"), strict=True)]
+    with mock.patch.object(dash, "waiting_term", return_value=({}, {}, "t1", {"draft": "", "tail": tail})), \
+            mock.patch.object(dash, "_tail", return_value=tail), mock.patch.object(dash, "answer") as an, mock.patch.object(dash.greenlight, "orca") as o:
+        assert "something else" in dash.answer_batch("ws", asked)["error"] and not an.called and not o.called
+# half answered in its terminal: the first answer's key never goes to the second question
+HALF = ["←  ☐ Repo  ☐ Mechanism  ✔ Submit  →", "│ How should it start?", "❯ 1. Hook", "  2. Settings"]
+asked = [{**a, "question": q} for a, q in zip(two, ("Which repo?", "How should it start?"), strict=True)]
+with mock.patch.object(dash, "waiting_term", return_value=({}, {}, "t1", {"draft": "", "tail": HALF})), \
+        mock.patch.object(dash, "_tail", return_value=HALF), mock.patch.object(dash, "answer", return_value={"ok": True}) as an, \
+        mock.patch.object(dash.greenlight, "orca") as o:
+    assert dash.answer_batch("ws", asked)["via"] == "text" and an.called and not [c for c in o.call_args_list if "send" in c.args]
 # a multi-select answer: Esc, then every answer as one line
-with mock.patch.object(dash, "waiting_term", return_value=({}, {"stateStartedAt": 4}, "t1", {"draft": "", "tail": TAB0})), \
-        mock.patch.object(dash.time, "sleep"), mock.patch.object(dash, "_tail", return_value=TAB0), \
+MULTI = ["←  ☐ Backoff  ☐ Tests  ☐ Other  ✔ Submit  →", "│ How?", "❯ 1. Exponential", "  2. Fixed"]
+with mock.patch.object(dash, "waiting_term", return_value=({}, {"stateStartedAt": 4}, "t1", {"draft": "", "tail": MULTI})), \
+        mock.patch.object(dash.time, "sleep"), mock.patch.object(dash, "_tail", return_value=MULTI), \
         mock.patch.object(dash, "answer", return_value={"ok": True, "since": 4}) as an, mock.patch.object(dash.greenlight, "orca"):
     assert dash.answer_batch("ws", B)["via"] == "text" and "Tests: Unit, Integration." in an.call_args.args[1]
 with mock.patch.object(dash, "waiting_term", return_value=({}, {}, "t1", {"draft": "half", "tail": TAB0})):
@@ -2035,10 +2055,10 @@ with mock.patch.object(dash, "snapshot", return_value={"pucks": [{"name": "ws1",
 with mock.patch.object(dash, "waiting_term", return_value="no waiting agent"):
     assert dash.ask_user("ws1") == {"name": "ws1", "error": "no waiting agent"}
 with mock.patch.object(dash, "waiting_term", return_value=({"path": "/tmp"}, {"state": "done", "lastAssistantMessage": "All set!"}, None, {})):
-    assert dash.ask_user("ws1") == {"name": "ws1", "question": "All set!", "kind": "prompt", "options": []}
+    assert dash.ask_user("ws1") == {"name": "ws1", "question": "All set!", "kind": "prompt", "options": [], "seen": dash.seen_key({"state": "done", "lastAssistantMessage": "All set!"}, [])}
 with mock.patch.object(dash, "waiting_term", return_value=({"path": "/tmp"}, {"state": "waiting", "lastAssistantMessage": "Deploy now?"}, None, {"tail": []})), \
      mock.patch.object(dash, "ask", return_value='["Yes, deploy", "Hold off"]') as _m:
-    assert dash.ask_user("ws1") == {"name": "ws1", "question": "Deploy now?", "kind": "prompt", "options": [], "suggest": True} and not _m.called  # never waits on the model
+    assert dash.ask_user("ws1") == {"name": "ws1", "question": "Deploy now?", "kind": "prompt", "options": [], "suggest": True, "seen": dash.seen_key({"state": "waiting", "lastAssistantMessage": "Deploy now?"}, [])} and not _m.called  # never waits on the model
     _au = dash.ask_user("ws1", suggest=True)
     assert _au["kind"] == "prompt" and [o["label"] for o in _au["options"]] == ["Yes, deploy", "Hold off"]
 # a permission prompt names the command it asks to run, never the narration before it: Codex's (a menu) and Claude's boxed one

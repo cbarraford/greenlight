@@ -33,10 +33,10 @@
                                                     answers {paused, questions}; send answers {id: text}, or force: true to start anyway);
                                                     the diff (stdin: head | branch); feedback: the Diff's review notes (stdin) to the
                                                     agent's live pane, else a new agent; hold: a merge hold in the goal (stdin: on | off)
-    dash.py ask <ws> [--model M] [--effort E]       one JSON line: the waiting agent's question and the answers to offer
+    dash.py ask <ws> [--path P] [--model M] [--effort E]  one JSON line: the waiting agent's question and the answers to offer
                                                     (a "done" agent: its last message in full, for a chat's reply); --write: a Full
                                                     send workspace that needs you gets Greenlight's question written
-    dash.py answer <ws> [--chat] [--pick] < text    answer the waiting agent (a menu choice number, or a reply + Enter);
+    dash.py answer <ws> [--path P] [--seen S] [--chat] [--pick] < text  answer the waiting agent (a menu choice number, or a reply + Enter);
                                                     --chat: talk its question over ("Chat about this"), also once it replied ("done")
     dash.py park <ws> on|off                        add or drop "(parked)" on that workspace's goal (the left dock)
     dash.py fullsend on|off <ws>                    hand a workspace to Chief (full send) or give it back (scripts/fullsend.py)
@@ -253,6 +253,7 @@ _EXPORTS: dict[str, str] = {
     "_tab_bar": "dash_rpc.pane_ask",
     "_answered_tabs": "dash_rpc.pane_ask",
     "clean_batch": "dash_rpc.pane_ask",
+    "seen_key": "dash_rpc.pane_ask",
     "_batch_value": "dash_rpc.pane_ask",
     "batch_text": "dash_rpc.pane_ask",
     "_press_picker": "dash_rpc.pane_ask",
@@ -567,6 +568,9 @@ def _cli_ask_answer(a: list[str]) -> None:
     from dash_rpc.pane_ask import answer as _answer, answer_batch as _answer_batch, ask_user as _ask_user  # noqa: PLC0415
 
     opt = _model_opts(a)
+    # which workspace of that name, and which question the answer is to: an older page sends neither
+    ws = {k: a[a.index("--" + k, 2) + 1] for k in ("path", "seen") if "--" + k in a[2:-1]}
+    at = {"path": ws["path"]} if ws.get("path") else {}
     try:
         if a[0] == "ask":
             sug, write = "--suggest" in a[2:], "--write" in a[2:]
@@ -577,7 +581,7 @@ def _cli_ask_answer(a: list[str]) -> None:
                     with contextlib.redirect_stdout(sys.stderr):
                         r = asks.write_for(a[1]) or {"name": a[1], "error": "nothing of yours is waiting there"}
                 else:
-                    r = _resolve("ask_user", _ask_user)(a[1], suggest=sug, **opt)
+                    r = _resolve("ask_user", _ask_user)(a[1], suggest=sug, **opt, **at)
                     if r.get("error") and not sug:
                         import asks  # noqa: PLC0415
 
@@ -589,7 +593,7 @@ def _cli_ask_answer(a: list[str]) -> None:
         import parking  # noqa: PLC0415
 
         batch, chat, pick = "--batch" in a[2:], "--chat" in a[2:], "--pick" in a[2:]
-        back = None if chat else parking.asking(a[1])
+        back = None if chat else parking.asking(a[1], **at)
         text = sys.stdin.read().strip()
         with diag.span("answer", op="batch" if batch else "chat" if chat else "answer") as sp:
             if not text:
@@ -598,11 +602,11 @@ def _cli_ask_answer(a: list[str]) -> None:
                 r = {"error": "that reply is too long to send (over 200,000 characters): put it in a file and tell the agent where it is"}
             elif batch:
                 try:
-                    r = _resolve("answer_batch", _answer_batch)(a[1], (json.loads(text) or {}).get("answers"))
+                    r = _resolve("answer_batch", _answer_batch)(a[1], (json.loads(text) or {}).get("answers"), **at)
                 except (ValueError, AttributeError):
                     r = {"error": "no answers to send"}
             else:
-                r = _resolve("answer", _answer)(a[1], text, chat=chat, pick=pick)
+                r = _resolve("answer", _answer)(a[1], text, chat=chat, pick=pick, **(at if chat else ws))
             sp["result"] = "fail" if r.get("error") else r.get("via") or "pass"
             if not r.get("error"):
                 parking.answered(back)

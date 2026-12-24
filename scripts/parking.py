@@ -225,12 +225,12 @@ def _owe(wid: str, was: dict[str, Any] | None) -> dict[str, Any]:
     return rec
 
 
-def asking(name: str) -> tuple[dict[str, Any], dict[str, Any] | None] | None:
+def asking(name: str, path: str | None = None) -> tuple[dict[str, Any], dict[str, Any] | None] | None:
     """(the last scan's row, its record) of a parked workspace whose agent waits on you now with something you didn't park it with.
     Your answer unparks it: the tick that would have can come after the agent has moved on."""
     last = state_io.read_json(paths.home() / "last.json", {})
     for r in last.get("rows", []) if isinstance(last, dict) else []:
-        if r.get("name") == name:
+        if r.get("name") == name and (not path or r.get("path") == path):
             was = records().get(str(r["id"]))
             return (r, was) if back(_live(), r["id"], "waiting") else None
     return None
