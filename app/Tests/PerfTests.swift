@@ -392,12 +392,15 @@ func runPerfOfflineUnitTests(check: (String, Bool) -> Void) {
         try? "Host ignored\n".write(to: dir.appendingPathComponent("comment.conf"), atomically: true, encoding: .utf8)
         try? "Host spaced\n".write(to: spaced.appendingPathComponent("s.conf"), atomically: true, encoding: .utf8)
         try? "Host singled\n".write(to: single.appendingPathComponent("q.conf"), atomically: true, encoding: .utf8)
+        try? "Host apostrophe\n".write(to: dir.appendingPathComponent("it's.conf"), atomically: true, encoding: .utf8)
+        try? "Host bracketed\n".write(to: dir.appendingPathComponent("team[1].conf"), atomically: true, encoding: .utf8)
+        try? "Host wrongglob\n".write(to: dir.appendingPathComponent("team1.conf"), atomically: true, encoding: .utf8)
         try? "Host escaped\n".write(to: dir.appendingPathComponent("a b.conf"), atomically: true, encoding: .utf8)
         try? "Host hashed\nHost web#1\n".write(to: dir.appendingPathComponent("team#1.conf"), atomically: true, encoding: .utf8)  // web#1 must stay whole and be filtered out, never truncated to "web"
         try? "Host =eqhost\n".write(to: dir.appendingPathComponent("eq.conf"), atomically: true, encoding: .utf8)
         try? "Host teamA1\n".write(to: teamA.appendingPathComponent("one.conf"), atomically: true, encoding: .utf8)
         try? """
-            Include conf.d/*.conf "Work Hosts/*.conf" 'Single Hosts/*.conf' a\\ b.conf team#1.conf # comment.conf
+            Include conf.d/*.conf "Work Hosts/*.conf" 'Single Hosts/*.conf' 'it\\'s.conf' 'team\\[1\\].conf' a\\ b.conf team#1.conf # comment.conf
             Include =eq.conf
             Include teams/*/*.conf
             Host alpha
@@ -412,10 +415,10 @@ func runPerfOfflineUnitTests(check: (String, Bool) -> Void) {
         try? "Host teamB1\n".write(to: teamB.appendingPathComponent("one.conf"), atomically: true, encoding: .utf8)
         let afterNewSubdir = sshHosts(configPath: cfg.path)
         check("sshHosts follows Include (quotes, escapes, =, mid-token #, comments, skips FIFO) and invalidates across nested globs",
-              included == ["devbox", "spaced", "singled", "escaped", "hashed", "eqhost", "teamA1", "alpha"]
-              && afterFlat == ["devbox", "late", "spaced", "singled", "escaped", "hashed", "eqhost", "teamA1", "alpha"]
-              && afterSubfile == ["devbox", "late", "spaced", "singled", "escaped", "hashed", "eqhost", "teamA1", "teamA2", "alpha"]
-              && afterNewSubdir == ["devbox", "late", "spaced", "singled", "escaped", "hashed", "eqhost", "teamA1", "teamA2", "teamB1", "alpha"])
+              included == ["devbox", "spaced", "singled", "apostrophe", "bracketed", "escaped", "hashed", "eqhost", "teamA1", "alpha"]
+              && afterFlat == ["devbox", "late", "spaced", "singled", "apostrophe", "bracketed", "escaped", "hashed", "eqhost", "teamA1", "alpha"]
+              && afterSubfile == ["devbox", "late", "spaced", "singled", "apostrophe", "bracketed", "escaped", "hashed", "eqhost", "teamA1", "teamA2", "alpha"]
+              && afterNewSubdir == ["devbox", "late", "spaced", "singled", "apostrophe", "bracketed", "escaped", "hashed", "eqhost", "teamA1", "teamA2", "teamB1", "alpha"])
     }
 
     // 5. PaletteModel.reset() single-recompute + ASCII/Unicode fuzzy parity + single-pass group sorting

@@ -334,7 +334,10 @@ private func isDirectory(_ path: String) -> Bool {
 private func sshConfigTokens(_ line: Substring) -> [String] {
     var out = [String](), cur = "", inToken = false, quote: Character? = nil, escaped = false, sawEq = false
     for ch in line {
-        if escaped { cur.append(ch); inToken = true; escaped = false; continue }
+        if escaped {
+            if !(ch == "'" || ch == "\"" || ch == "\\" || (quote == nil && (ch == " " || ch == "\t"))) { cur.append("\\") }
+            cur.append(ch); inToken = true; escaped = false; continue
+        }
         if let q = quote {
             if ch == q { quote = nil } else if ch == "\\" { escaped = true } else { cur.append(ch) }
             continue
@@ -351,6 +354,7 @@ private func sshConfigTokens(_ line: Substring) -> [String] {
             cur.append(ch); inToken = true
         }
     }
+    if escaped { cur.append("\\"); inToken = true }
     if inToken { out.append(cur) }
     return out
 }
