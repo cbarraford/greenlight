@@ -179,12 +179,9 @@ deploy: ## pull main, pull GREENLIGHT_HOST's skill checkout, rebuild and restart
 	git pull --ff-only
 	@H=$${GREENLIGHT_HOST:-$$(defaults read dev.greenlight.app host 2>/dev/null || true)}; \
 	if [ -n "$$H" ] && [ "$$H" != local ]; then \
-	  if [ -n "$${GREENLIGHT_CODE:-}" ]; then \
-	    D=$$(printf '%s' "$$GREENLIGHT_CODE" | sed "s/'/'\\\\''/g"); \
-	    ssh "$$H" "git -C '$$D' pull --ff-only"; \
-	  else \
-	    ssh "$$H" 'git -C ~/.claude/skills/greenlight pull --ff-only'; \
-	  fi; \
+	  D=$${GREENLIGHT_CODE:-.claude/skills/greenlight}; \
+	  D=$$(printf '%s' "$${D#"~/"}" | sed "s/'/'\\\\''/g"); \
+	  ssh "$$H" "if [ -d '$$D' ] && ! git -C '$$D' rev-parse --git-dir >/dev/null 2>&1; then echo 'no git checkout there to pull: a copy is updated by the app, or by make sync' >&2; else git -C '$$D' pull --ff-only; fi"; \
 	fi
 	$(MAKE) build restart
 
