@@ -274,6 +274,10 @@ class Control:
         """The next message gets an error, and by then its agent asks something else."""
         self.handler_cls.fail = lambda: self.agent(asks)
 
+    def unreadable(self, on="yes", **_):
+        """Chief's conversation can't be read on the host, or can again."""
+        (self.home / "chat-phone/thread.json").chmod(0 if on == "yes" else 0o600)
+
     def delay(self, secs="1.5", path="", **_):
         self.handler_cls.delay_secs = float(secs)
         self.handler_cls.delay_path = path

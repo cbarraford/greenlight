@@ -80,6 +80,21 @@ import XCTest
         XCTAssertEqual(try host.typed, [])
     }
 
+    func testSendWaitsForAChoiceOnItsWay() throws {
+        try center()
+        hex("sign-in").tap()
+        see(text("Where should sessions be kept?"))
+        type("Keep it in memory")
+        XCTAssertTrue(app.buttons["Send"].isEnabled)
+        try host("delay", ["secs": "6", "path": "/tell"])
+        app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Memory'")).firstMatch.tap()
+        let send = app.buttons["Send"]
+        let off = XCTNSPredicateExpectation(predicate: NSPredicate(format: "isEnabled == false"), object: send)
+        XCTAssertEqual(XCTWaiter.wait(for: [off], timeout: 5), .completed)
+        let on = XCTNSPredicateExpectation(predicate: NSPredicate(format: "isEnabled == true"), object: send)
+        XCTAssertEqual(XCTWaiter.wait(for: [on], timeout: 20), .completed, "the words are still there to send")
+    }
+
     func testAChoiceTheHostFailedOnDoesntSayItArrived() throws {
         try center()
         hex("sign-in").tap()

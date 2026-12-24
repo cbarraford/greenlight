@@ -91,6 +91,18 @@ import XCTest
         XCTAssertEqual(try host.heard, 1)
     }
 
+    func testAConversationThatCantBeReadAnyMoreSaysSo() throws {
+        try chief()
+        write("Hello")
+        see(text("Looking at it."))
+        try host("unreadable")
+        see(text("Something went wrong on the host"))
+        see(text("Looking at it."))
+        try host("unreadable", ["on": "no"])
+        let gone = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: text("Something went wrong on the host"))
+        XCTAssertEqual(XCTWaiter.wait(for: [gone], timeout: 20), .completed)
+    }
+
     func testAnApprovalWhoseReplyIsLostRunsOnce() throws {
         try chief()
         write("Please add a task")
@@ -100,6 +112,7 @@ import XCTest
         see(text("You allowed echo hello-from-run"))
         see(text("Looking at it."))
         XCTAssertFalse(app.buttons["Allow once"].exists)
+        XCTAssertFalse(text("may not have arrived").exists)
         XCTAssertEqual(try host.heard, 2)
     }
 

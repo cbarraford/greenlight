@@ -56,9 +56,12 @@ def folder() -> Path:
 def _whole(doc: Any) -> bool:
     def strings(d: Any, *keys: str) -> bool:
         return isinstance(d, dict) and all(isinstance(d.get(k), str) for k in keys)
-    return isinstance(doc, dict) and all(isinstance(doc.get(k, []), list) for k in LISTS) and all(
-        strings(m, "id", "kind", "text") and isinstance(m.get("at"), (int, float))
-        and ("reply" not in m or strings(m["reply"], "turn", "state", "text") and isinstance(m["reply"].get("approvals"), list)) for m in doc.get("messages", []))
+
+    def reply(r: Any) -> bool:
+        return strings(r, "turn", "state", "text") and isinstance(r.get("took"), bool) and isinstance(r.get("approvals"), list) and all(
+            strings(i, "id", "what") and isinstance(i.get("held"), bool) for i in r["approvals"])
+    return isinstance(doc, dict) and all(isinstance(doc.get(k, []), list) for k in LISTS) and all(isinstance(d, str) for d in doc.get("denied", [])) and all(
+        strings(m, "id", "kind", "text") and type(m.get("at")) in (int, float) and ("reply" not in m or reply(m["reply"])) for m in doc.get("messages", []))
 
 
 def _load(f: Path) -> dict[str, Any]:
@@ -116,6 +119,10 @@ def _thread() -> Iterator[dict[str, Any]]:
 
 def _log(tid: str) -> Path:
     return folder() / "turns" / f"{tid}.jsonl"
+
+
+def _logs() -> set[Path]:
+    return set((folder() / "turns").glob("*.jsonl"))
 
 
 def _alive(tid: str) -> bool:
@@ -240,7 +247,7 @@ def _chat(*args: str) -> subprocess.Popen[str]:
 
 def _spawn(body: str, args: list[str]) -> str:
     """Start a turn; its id. Its runner is a process of its own, which outlives `chat.py send` and this server."""
-    had = set(_log("x").parent.glob("*.jsonl"))
+    had = _logs()
     p = _chat("send", *args)
     timed_out = threading.Event()
 
@@ -262,9 +269,9 @@ def _spawn(body: str, args: list[str]) -> str:
         if p.stdout:
             p.stdout.close()
     with contextlib.suppress(ValueError):
-        if (first := json.loads(line)).get("e") == "turn":
+        if isinstance(first := json.loads(line), dict) and first.get("e") == "turn" and first.get("id"):
             return str(first["id"])
-    if timed_out.is_set() or set(_log("x").parent.glob("*.jsonl")) - had:
+    if timed_out.is_set() or _logs() - had:
         raise TimeoutError("it didn't say whether it started")
     raise OSError("it gave no turn id")
 
@@ -363,10 +370,13 @@ def stop() -> dict[str, Any]:
 
 
 def clear() -> dict[str, Any]:
-    """Start over. What was sent stays known by its id."""
+    """Start over. What was sent stays known by its id, but for an answer no model took: relay still has that to hand over."""
     with _thread() as doc:
         if not _quick("new"):
             return {"did": "failed", "why": "The host couldn't start this over."}
+        for m in doc["messages"]:
+            if m["kind"] == "answer" and not m.get("stopped") and m.get("reply") and not m["reply"]["took"]:
+                _forget(doc, m["id"])
         doc["messages"], doc["denied"] = [], []
     return {"did": "cleared"}
 

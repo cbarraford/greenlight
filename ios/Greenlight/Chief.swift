@@ -57,10 +57,16 @@ private struct Talk: View {
     private struct Beat: Hashable { let phase: ScenePhase, beat: Int }
     private var running: Turn? { lines?.last?.reply.flatMap { $0.over ? nil : $0 } }
 
+    /// Said by the message field: the conversation above it is an old one, and scrolled to its end.
+    private var stale: String? {
+        guard lines != nil, host.trouble == nil, let trouble else { return nil }
+        return said(trouble, "this may be out of date.")
+    }
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: DS.Space.s24) {
-                if let t = host.trouble { TroubleRow(host: host, trouble: t, pair: pair) } else if let trouble { Problem(host: host, trouble: trouble, pair: pair) }
+                if let t = host.trouble { TroubleRow(host: host, trouble: t, pair: pair) } else if lines == nil, let trouble { Problem(host: host, trouble: trouble, pair: pair) }
                 if let lines {
                     if lines.isEmpty { empty }
                     ForEach(lines) { l in line(l, last: l.id == lines.last?.id) }
@@ -74,7 +80,7 @@ private struct Talk: View {
         .scrollDismissesKeyboard(.interactively)
         .safeAreaInset(edge: .bottom) {
             if host.trouble != .unpaired {
-                Composer(prompt: "Ask Chief", words: $words, note: note, going: going != nil, stop: running == nil ? nil : { act("stop", "Couldn't stop it. Try again.") }) {
+                Composer(prompt: "Ask Chief", words: $words, note: note ?? stale, going: going != nil, busy: deciding, stop: running == nil ? nil : { act("stop", "Couldn't stop it. Try again.") }) {
                     Task { await send(words) }
                 }
             }
@@ -282,6 +288,7 @@ private struct Talk: View {
                 note = said(error, "your answer may not have arrived. This shows it once it has.")
             }
             await refresh()
+            if undecided != nil, lines?.first(where: { $0.id == l.id })?.decided != nil { (undecided, note) = (nil, nil) }  // it did arrive
             deciding = false
             beat += 1
         }
