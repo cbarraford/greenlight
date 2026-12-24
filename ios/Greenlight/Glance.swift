@@ -32,14 +32,17 @@ struct Glance: Hashable {
     /// can't be read: that isn't having none, so what was known stands.
     static func ask(_ hosts: [Host]?, first: String? = nil, file: URL = .cachesDirectory.appending(path: "known.json")) async -> (glance: Glance, lists: [(host: Host, questions: [Question]?)], whole: Bool) {
         let was = (try? Data(contentsOf: file)).flatMap { try? JSONDecoder().decode([String: Known].self, from: $0) } ?? [:]
-        guard let hosts else {
-            var old = Glance(asOf: was.values.map(\.at).min())
-            old.add(was)
-            return (old, [], false)
-        }
+        guard let hosts else { return (unread(was: was), [], false) }
         let lists = await API.questions(hosts, first: first), (glance, known) = look(lists, was: was)
         try? JSONEncoder().encode(known).write(to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
         return (glance, lists, !hosts.isEmpty && known.count == hosts.count)  // whole: every host has said at some time, so the count is all of them
+    }
+
+    /// The pairings can't be read, as before the first unlock: that isn't having none. What was known, as of then.
+    static func unread(was: [String: Known]) -> Glance {
+        var glance = Glance(asOf: was.values.map(\.at).min())
+        glance.add(was)
+        return glance
     }
 
     private mutating func add(_ known: [String: Known]) {

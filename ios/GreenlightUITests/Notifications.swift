@@ -6,9 +6,9 @@ import XCTest
     private let phone = XCUIApplication(bundleIdentifier: "com.apple.springboard")
 
     /// Paired and allowed to notify. Each test calls it: a check that fails inside an async `setUp` hangs XCTest for good.
-    private func start() throws {
+    private func start(remind: Int = 3600) throws {
         vault = ""
-        launch("-fresh", "1", "-pushes", host.base.absoluteString)
+        launch("-fresh", "1", "-pushes", host.base.absoluteString, "-remind", "\(remind)")
         try pair()
         let allow = phone.alerts.buttons["Allow"]  // asked once for each install
         if allow.waitForExistence(timeout: 5) { allow.tap() }
@@ -69,6 +69,47 @@ import XCTest
         phone.buttons["Retry it"].tap()
         see(notification("Your answer wasn't recorded"), 30)
         XCTAssertEqual(try host.answers, [])
+    }
+
+    /// The app was asleep when both came, so the list it holds has neither.
+    func testAnsweringOneLeavesTheOther() throws {
+        try start()
+        lock()
+        try host.ask("long")
+        let other = notification("The import finished")
+        see(other, 30)
+        try host.ask("job")
+        let n = notification("The nightly job failed twice")
+        see(n, 30)
+        open(n)
+        phone.buttons["Retry it"].tap()
+        try until("the answer is on the host") { try host.answers == ["Retry it, phone"] }
+        RunLoop.current.run(until: .now + 4)
+        see(other)
+    }
+
+    func testAReminderComesBackAndOnlyForAnOpenQuestion() throws {
+        try start(remind: 12)
+        lock()
+        let id = try host.ask("job")
+        let n = notification("The nightly job failed twice")
+        see(n, 30)
+        for settled in [false, true] {
+            open(n)
+            phone.buttons["Remind me in an hour"].tap()
+            XCTAssertTrue(n.waitForNonExistence(timeout: 8))
+            if settled { try host("answer", ["id": id, "text": "Leave it"]) }
+            XCTAssertEqual(n.waitForExistence(timeout: 25), !settled)
+        }
+    }
+
+    func testAHostPairedAgainKnowsWhereToPush() throws {
+        try start()
+        try host("revoke")
+        see(app.staticTexts["studio no longer knows this iPhone"])
+        XCTAssertEqual(try host("state")["pushes"] as? Int, 0)
+        try pair()
+        try until("the host knows where to push again") { try host("state")["pushes"] as? Int == 1 }
     }
 
     func testATapOpensTheQuestionAndAMergeHasNoButton() throws {

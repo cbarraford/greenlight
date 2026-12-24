@@ -49,25 +49,32 @@ def clean(raw: Any) -> dict[str, Any]:
     return {"enabled": on, "start": raw["start"], "end": raw["end"], "tz": tz, "interrupt": sorted({s for k in kinds if (s := decisions.slug(k))}), "at": at}
 
 
-def load() -> dict[str, Any]:
+def _kept(section: Any) -> dict[str, Any]:
     with contextlib.suppress(ValueError):  # a hand edit that doesn't check out: the defaults, not a night of banners
-        return clean({**DEFAULT, **(config_store.get_section("away") or {})})
+        return clean({**DEFAULT, **section}) if isinstance(section, dict) else dict(DEFAULT)
     return dict(DEFAULT)
 
 
+def load() -> dict[str, Any]:
+    return _kept(config_store.get_section("away"))
+
+
 def save(new: Any, now: float | None = None) -> dict[str, Any]:
-    """Keep `new` if it's a later edit than what's here. Returns what stands. The outbox tells an open Mac app."""
+    """Keep `new` if it's a later edit than what's here. Returns what stands. The outbox tells an open Mac app of new hours; a later
+    `at` alone is kept quietly, or a Mac whose clock runs ahead would send its edit again at every echo."""
     hours = clean(new)
     hours["at"] = min(hours["at"], time.time() if now is None else now)  # a clock that runs ahead must not win for ever
-    kept = False
+    news = False
 
     def edit(cfg: dict[str, Any]) -> dict[str, Any]:
-        nonlocal kept
-        was = cfg.get("away")
-        kept = hours["at"] > (was.get("at") or 0 if isinstance(was, dict) else 0)
-        return cfg | {"away": hours} if kept else cfg
+        nonlocal news
+        was = _kept(cfg.get("away"))
+        if hours["at"] <= was["at"]:
+            return cfg
+        news = was["at"] == 0 or hours | {"at": 0} != was | {"at": 0}
+        return cfg | {"away": hours}
     config_store.update(edit)
-    if kept:
+    if news:
         greenlight.outbox({"away": hours})
     return load()
 

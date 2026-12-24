@@ -5,7 +5,7 @@ import Testing
 @testable import Greenlight
 
 /// Minimal real HTTP/1.1 listener on 127.0.0.1 for testing API and Store against real sockets.
-private final class LocalHTTP: @unchecked Sendable {
+final class LocalHTTP: @unchecked Sendable {
     struct Req: Sendable { let method: String, path: String, auth: String?, body: Data }
     struct Resp: Sendable {
         let status: Int, headers: [(String, String)], body: Data
@@ -111,9 +111,9 @@ private final class LocalHTTP: @unchecked Sendable {
 }
 
 /// A store that polls only when told, and remembers nothing from another test.
-@MainActor private func testStore(_ vault: any HostVault) -> Store { Store(vault: vault, known: Known(name: "test-" + UUID().uuidString), every: .seconds(600)) }
+@MainActor func testStore(_ vault: any HostVault, every: Duration = .seconds(600)) -> Store { Store(vault: vault, known: Known(name: "test-" + UUID().uuidString), every: every) }
 
-private final class StubVault: HostVault, @unchecked Sendable {
+final class StubVault: HostVault, @unchecked Sendable {
     private let lock = NSLock()
     var loadResult: Result<[Host], Vault.LoadError>
     var saveAllowed = true
@@ -142,9 +142,9 @@ private final class StubVault: HostVault, @unchecked Sendable {
     }
 }
 
-private struct GateTimeout: Error {}
+struct GateTimeout: Error {}
 
-private final class AsyncGate: @unchecked Sendable {
+final class AsyncGate: @unchecked Sendable {
     private let lock = NSLock()
     private var entered = 0
     private var waiters: [(id: UUID, cont: CheckedContinuation<Void, any Error>)] = []
@@ -244,13 +244,13 @@ private final class AsyncGate: @unchecked Sendable {
     }
 }
 
-private final class Counter: @unchecked Sendable {
+final class Counter: @unchecked Sendable {
     private let lock = NSLock()
     private var n = 0
     func next() -> Int { lock.withLock { n += 1; return n } }
 }
 
-private func questionJSON(id: String = "q-1", seen: String = "v1", text: String = "Run it?") -> String {
+func questionJSON(id: String = "q-1", seen: String = "v1", text: String = "Run it?") -> String {
     #"{"id":"\#(id)","seen":"\#(seen)","question":"\#(text)","asked":1700000000,"workspace":"fix","goal":"","options":[{"label":"Retry it","does":"Runs again","held":null}]}"#
 }
 

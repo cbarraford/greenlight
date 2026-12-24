@@ -173,7 +173,8 @@ phone, and after five minutes with nothing from the phone. With Gemini, the answ
 ## Away hours
 
 Away hours are the same everywhere: the Mac app, every host and the phone (the hosts button at the top right). The last change wins. A host
-you can't reach gets it the next time the app can.
+you can't reach gets it the next time the app can. When no host can be reached, the phone says so and tries again while Greenlight is open;
+closing the app before then loses the change.
 
 ## When a host can't be reached
 

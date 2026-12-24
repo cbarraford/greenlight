@@ -191,7 +191,7 @@ class Control:
         key = self.home / "live.key"
         key.touch(0o600)
         key.write_text("not-a-real-key", encoding="utf-8")
-        (self.home / "config.json").write_text(json.dumps({"phone": {"enabled": True, "live": {"provider": "openai", "key": str(key)}}}), encoding="utf-8")
+        (self.home / "config.json").write_text(json.dumps({"phone": {"enabled": True, "live": {"provider": "openai", "key": str(key)}}, "away": {"enabled": False}}), encoding="utf-8")
         (self.home / "last.json").write_text(json.dumps({"ts": int(time.time()), "rows": []}), encoding="utf-8")  # Chief checks its questions against a board
         self.start()
         return self.code()
