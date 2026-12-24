@@ -29,6 +29,8 @@ RATE_LIMIT_RE = re.compile(
     r"secondary rate limit|API rate limit|requested too many times|(?:^|\s):\s*429\b",
     re.I,
 )
+# GitHub's hourly allowance is used up ("already" is GraphQL's wording): it resets up to an hour later, so no retry helps
+HOURLY_LIMIT_RE = re.compile(r"API rate limit (?:already )?exceeded for ", re.I)
 URL_RE = re.compile(r"(?<![a-z0-9+.-])[a-z][a-z0-9+.-]*://\S+?(?=:?(?:\s|$))", re.I)
 FORGE_NAME_RE = re.compile(r"(?<![A-Za-z])'[^'\s]*'|\"[^\"\s]*\"|[!#]\d+\b")
 REPO_PATH_RE = re.compile(r"(?<![\w.-])[\w.-]+(?:/[\w.-]+)+")
@@ -319,8 +321,9 @@ def run_with_retries(
             limited += 1
             span_d["rate_limited_tries"] = limited
             wait = wait_fn(limited - 1, err, True)
-            if limited >= RATE_LIMIT_TRIES or not spend_backoff(wait):
-                span_d["backoff_spent"] = limited < RATE_LIMIT_TRIES or None
+            hourly = bool(HOURLY_LIMIT_RE.search(scrub(err)))
+            if hourly or limited >= RATE_LIMIT_TRIES or not spend_backoff(wait):
+                span_d["backoff_spent"] = (not hourly and limited < RATE_LIMIT_TRIES) or None
                 span_d["msg_class"] = failure._gl_class = "rate_limit"  # type: ignore[attr-defined]
                 raise failure
         else:

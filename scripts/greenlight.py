@@ -2628,7 +2628,7 @@ def _sync_forge_outage_pings(pairs, failed):
             if key not in open_pings:
                 cls = _outage_class(classes)
                 why = SCAN_WHY.get(cls, "unreachable")
-                fix = SCAN_FIX_AUTH.get(tool, "") if cls == "auth" else SCAN_FIX_CLASS.get(cls, "check your connection, then ↻")
+                fix = SCAN_FIX_AUTH.get(tool, "") if cls == "auth" else _class_fix(cls, tool) or "check your connection, then ↻"
                 text = f"{label} {why}: {fix}.\nOptions: Fixed it — rescan | Ignore for now"
                 with contextlib.suppress(Exception):
                     ping(text, key=key, kind="forge-outage", ask=True, dedupe=False)
@@ -4599,9 +4599,15 @@ SCAN_WHY = {"auth": "sign-in needed", "rate_limit": "rate limited", "timeout": "
             "busy": "calls queued too long on this machine", "missing": "CLI isn't installed (or not on PATH)",
             "transient": "server error", "permission": "permission denied"}
 SCAN_FIX_AUTH = {"glab": "run glab auth login --hostname gitlab.com, then ↻", "gh": "run gh auth login, then ↻"}
+SCAN_FIX_LIMIT = {"gh": "its hourly limit can take up to an hour to reset, then ↻"}
 SCAN_FIX_CLASS = {"rate_limit": "wait a few minutes, then ↻", "timeout": "try ↻ again", "busy": "try ↻ again",
                   "missing": "install it or put it on the scan's PATH, then ↻",
                   "transient": "try ↻ again", "network": "check your connection, then ↻"}
+
+
+def _class_fix(cls, tool):
+    """What to do about a failed scan of this class; GitHub's rate limit is hourly, GitLab's clears in minutes."""
+    return (SCAN_FIX_LIMIT.get(tool) if cls == "rate_limit" else None) or SCAN_FIX_CLASS.get(cls, "")
 
 
 def _scan_error_newer(f, started_ns):
@@ -4642,7 +4648,7 @@ def scan_failure(e):
     elif tool in ("orca", "orca-ide") and cls in ("network", "timeout", "not_found", "other"):
         fix = "check Orca is running, then ↻"
     else:
-        fix = SCAN_FIX_CLASS.get(cls, "")
+        fix = _class_fix(cls, tool)
     msg = f"{SCAN_TOOLS[tool]} {why}" if tool else why if why != "failed" else "crashed"
     return {"class": cls, "tool": tool, "msg": msg, "fix": fix}
 
