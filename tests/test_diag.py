@@ -1447,3 +1447,14 @@ def test_doctor_names_an_automations_file_nothing_can_read(diag_env):
         assert {"check": "automations_json", "ok": False, "state": "invalid"} in d["checks"] and "automations.json" in d["fixes"]["automations_json"]
     (diag_env / "automations.json").unlink()
     assert not [c for c in diag.doctor(quick=True)["checks"] if c["check"] == "automations_json"]
+    # oversized pid files and live-tick phase files never crash doctor or count as stale_pids
+    dead = subprocess.Popen(["true"])
+    dead.wait()
+    (diag_env / "auto").mkdir(exist_ok=True)
+    (diag_env / "auto" / "huge.pid").write_text(str(10**30))
+    (diag_env / f"orchestrator-phase-{os.getpid()}.pid").write_text(json.dumps({"phase": dead.pid}))
+    assert diag.dead_pid_files() == []
+    assert {"check": "stale_pids", "ok": True, "n": 0} in diag.doctor(quick=True)["checks"]
+    # self_update needs the timer even with no enabled automations
+    (diag_env / "config.json").write_text(json.dumps({"self_update": {"source": "/src"}}))
+    assert {"check": "auto_timer", "ok": False, "state": "missing"} in diag.doctor(quick=True)["checks"]

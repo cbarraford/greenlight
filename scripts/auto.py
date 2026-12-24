@@ -215,7 +215,7 @@ def alive(name):
             return False
         os.kill(pid, 0)
         return True
-    except (OSError, ValueError):
+    except (OSError, ValueError, OverflowError):
         return False
 
 
@@ -513,11 +513,15 @@ def _minutes(last, now):
 
 
 def sweep_pids():
-    """A killed run leaves its pid file. One of a tick that's still alive stays: its next phase writes to it."""
+    """A killed run leaves its pid file. Hold an automation's lock so a concurrent run's fresh pid file isn't removed."""
     for f in diag.dead_pid_files():
-        root = f.stem.removeprefix("orchestrator-phase-")
-        if root == f.stem or not state_io.pid_alive(int(root) if root.isdigit() else 0):
+        if f.name.startswith("orchestrator-phase-"):
             with contextlib.suppress(OSError):
+                f.unlink()
+            continue
+        with contextlib.suppress(OSError), f.with_suffix(".lock").open("a") as lf:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if not alive(f.stem):
                 f.unlink()
 
 

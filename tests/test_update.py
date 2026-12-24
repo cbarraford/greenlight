@@ -487,5 +487,7 @@ def test_doctor_says_when_the_checkout_cannot_update_itself(git_skill):
     assert check() == (False, "diverged")
     _git_at(skill, "checkout", "-q", "-b", "side")
     assert check() == (False, "branch")
+    (diag.home() / "config.json").write_text(json.dumps({"self_update": {"source": str(_origin)}}))
+    assert check() == (False, "other_checkout")
     (diag.home() / "config.json").unlink()
     assert check() is None  # self_update is off

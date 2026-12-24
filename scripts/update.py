@@ -461,8 +461,10 @@ def self_update_blocked() -> str | None:
     src, ref, how = Path(conf["source"]).expanduser(), str(conf.get("ref") or "origin/main"), managed()
     branch = ref.partition("/")[2]
     try:
-        if how == "git" and src.resolve() == skill_path().resolve():
-            return _git_blocked(src, branch or ref, f"refs/remotes/{ref}" if branch else ref) or "ok"
+        if how == "git":
+            if src.resolve() == skill_path().resolve():
+                return _git_blocked(src, branch or ref, f"refs/remotes/{ref}" if branch else ref) or "ok"
+            return "other_checkout"
         if how == "copy":
             _git(src, "rev-parse", f"{ref}^{{commit}}")
             return "ok"
