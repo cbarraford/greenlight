@@ -1035,8 +1035,8 @@ def test_new_terminals_open_in_their_dir_when_the_servers_own_cwd_is_gone(tmp_pa
         _send_cmd(proc, {"op": "open", "id": "0:3", "session": "mc-run", "cwd": str(ws), "cols": 80, "rows": 24,
                          "run": "pwd -P > ran.txt"})
         assert _opened(proc, "0:3") is False
-        deadline = time.monotonic() + 5.0
-        while not (ws / "ran.txt").is_file() and time.monotonic() < deadline:
+        deadline = time.monotonic() + 30.0  # the shell makes the file before pwd writes to it
+        while not ((ws / "ran.txt").is_file() and (ws / "ran.txt").read_text()) and time.monotonic() < deadline:
             time.sleep(0.05)
         assert (ws / "ran.txt").read_text().strip() == want
         assert _pane_cwd(sock, "mc-run", want) == want

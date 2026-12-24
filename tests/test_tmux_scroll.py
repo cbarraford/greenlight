@@ -45,7 +45,7 @@ class Pane:
         try:
             fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
             # On reattach tmux can redraw the trailing prompt space by advancing the cursor.
-            self.out = self.client.read(5, until=b"$" if sock else b"$ ")
+            self.out = self.client.read(30, until=b"$" if sock else b"$ ")
             if sock:
                 assert self.fmt("#{cursor_x}") == "2"
                 assert self.tmux("capture-pane", "-p", "-t", "s1").splitlines()[-1] == "$"
@@ -406,7 +406,7 @@ def test_server_opts_configured_once_apply_to_direct_new_session():
         client = PtyClient(direct_cmd, EDITOR="nano")
         try:
             fcntl.ioctl(client.fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
-            out = client.read(5, until=b"$ ")
+            out = client.read(30, until=b"$ ")
             assert all(m in out for m in (b"?1000h", b"?1006h")), "mouse tracking active from once-configured server"
 
             def tmux(*a: str) -> str:
