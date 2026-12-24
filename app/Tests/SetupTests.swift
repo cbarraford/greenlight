@@ -347,7 +347,7 @@ private func checkFit(_ ui: SetupState, _ ex: MockExecutor, answer: (RPCResult) 
     let was = appProtocol
     defer { appProtocol = was }
     func found(_ code: String, _ speaks: String) -> RPCResult {
-        RPCResult(stdout: ["os Linux", "code \(code)", "python3 /usr/bin/python3", "bare yes", "speaks \(speaks)", "end yes"].map { SetupFacts.tag + $0 }.joined(separator: "\n"), exitCode: 0)
+        RPCResult(stdout: probed("os Linux", "code \(code)", "python3 /usr/bin/python3", "bare yes", "speaks \(speaks)", "end yes"), exitCode: 0)
     }
     func fit(_ app: Int, _ speaks: String) -> SetupFacts.Fit? { appProtocol = app; return SetupFacts(found("versions", speaks).stdout)?.fit }
     let both = "{\"protocol\": 3, \"serves\": [2, 3], \"compat\": [1, 2], \"state\": 2}"

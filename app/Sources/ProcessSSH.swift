@@ -300,7 +300,9 @@ final class SSHExecutor: RemoteExecutor {
                 return p
             }
         }
-        let verb = Diag.verb(remote), op = "rpc:" + verb  // op: the handler token while its onLine/onExit run on main (a hang's op)
+        let verb = Diag.verb(remote), counts = LiveActions.counts(verb, streams: !captureStdout) ? 1 : 0
+        LiveActions.shared.add(counts)
+        let op = "rpc:" + verb  // op: the handler token while its onLine/onExit run on main (a hang's op)
         let rpcSlot: SshMux.Slot? = (mux && Thread.isMainThread && !isLocalHost(h)) ? sshRpcMux?.acquire(host: h) : nil
         let p = Process()
         let (exe, args) = remoteArgv(remote, on: h, muxSocket: rpcSlot?.sockPath)
@@ -359,6 +361,7 @@ final class SSHExecutor: RemoteExecutor {
             let terminatedBySignal = p.terminationReason == .uncaughtSignal
             DispatchQueue.main.async {
                 Diag.enter(op); defer { Diag.leave() }
+                LiveActions.shared.add(-counts)
                 if let rpcSlot {
                     sshRpcMux?.release(rpcSlot)
                     if rc == 255 && noOutput && !terminatedBySignal && elapsed < 3.0 {
@@ -377,6 +380,7 @@ final class SSHExecutor: RemoteExecutor {
             }
         }
         do { try p.run() } catch {
+            LiveActions.shared.add(-counts)
             outReader.cancel(); errReader.cancel()
             p.terminationHandler = nil
             try? inPipe.fileHandleForWriting.close()

@@ -68,9 +68,9 @@ KEYS = {
     "kind", "comp", "v", "run", "tool", "sub", "sub_h", "err", "msg_class", "op", "name", "gate",
     "verdict", "provider", "harness", "model", "status", "engine", "did", "reason", "cmd", "page",
     "to", "forge", "ade", "step", "owner", "state", "on", "verb", "host_kind", "macos", "phase",
-    "ping_kind", "role", "check", "outcome", "draw", "by", "card", "source", "tier", "runner",
-    "guard", "result", "why", "via", "last", "last2", "last3", "turn_kind", "changed", "delivery",
-    "version",
+    "ping_kind", "role", "check", "outcome", "channel", "draw", "by", "card", "source", "tier",
+    "runner", "guard", "result", "why", "via", "last", "last2", "last3", "turn_kind", "changed",
+    "delivery", "version",
 }
 # Built-in lifecycle / orchestrator step tokens allowed verbatim under `step`; custom stage names go hashed in `step_h`.
 STEPS = frozenset({

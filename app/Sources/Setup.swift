@@ -11,7 +11,7 @@ struct SetupFacts: Equatable {
     var code = ""  // what's at the skill's path: "versions" (Setup's own), a "git" checkout, a "link", a "copy", or "other": something that isn't Greenlight
     var auth = [String]()  // gh and glab, when signed in
     var slowAuth = [String]()  // gh or glab whose auth status timed out
-    var serves = [1], reads = [1, 1], state = 1  // `diag.py version`; one from before it said so has the first of each
+    var serves = [1], reads = [1, 1], state = 1, version = ""  // `diag.py version`; one from before it said so has the first of each
 
     static let tag = "GLSETUP "
     static let agents = ["claude": "Claude Code", "codex": "Codex", "opencode": "OpenCode", "pi": "Pi", "gemini": "Gemini", "agy": "Antigravity"]
@@ -110,6 +110,7 @@ struct SetupFacts: Equatable {
                 if let s = j["serves"] as? [Int] ?? (j["protocol"] as? Int).map({ [$0] }), !s.isEmpty { serves = s }
                 if let r = j["compat"] as? [Int], r.count == 2 { reads = r }
                 state = j["state"] as? Int ?? state
+                version = j["version"] as? String ?? version
             case "end": if p[1] == "yes" { ended = true }
             case "brew", "python3", "tmux", "git", "wt", "gh", "glab": at[p[0]] = p[1]
             case let a where Self.agents[a] != nil: at[a] = p[1]
@@ -399,6 +400,16 @@ final class SetupState: ObservableObject {
         print("\\n" + json.dumps(main(tmp)))
     """
 
+    /// `boot` on host `h`, with an archive in base64 on stdin.
+    static func command(on h: String, args: String = "") -> String {
+        let p = hostPaths(for: h)
+        return "GREENLIGHT_HOME=\(shellPath(p.home)) GREENLIGHT_SKILL=\(shellPath(p.code)) \(pythonPath(on: h))python3 -I -c \(shellQuote(boot))\(args)"
+    }
+    /// What it said: the last line, after whatever a login shell printed.
+    static func answer(_ r: RPCResult) -> [String: Any] {
+        (try? JSONSerialization.jsonObject(with: Data((r.stdout.split(separator: "\n").last ?? "").utf8))) as? [String: Any] ?? [:]
+    }
+
     func install() {
         guard canInstall, let archive else { return }
         let data: Data
@@ -406,17 +417,15 @@ final class SetupState: ObservableObject {
             fail("Couldn’t read Greenlight’s bundled backend", error.localizedDescription)
             return
         }
-        turn += 1; let t = turn, h = on, p = hostPaths(for: h)
+        turn += 1; let t = turn, h = on
         updating = facts?.installed == true
         let why = "Couldn’t \(updating ? "update Greenlight" : "install") on \(hostDisplayName(h))"
         busy = "\(updating ? "Updating Greenlight" : "Installing") on \(hostDisplayName(h))…"; error = ""
-        let cmd = "GREENLIGHT_HOME=\(shellPath(p.home)) GREENLIGHT_SKILL=\(shellPath(p.code)) \(pythonPath(on: h))python3 -I -c \(shellQuote(Self.boot))\(updating ? " update" : "")"
         armTimeout(updating ? updateDeadline : installDeadline, turn: t, why: why)
-        let proc = executor.run(cmd, on: h, stdin: data.base64EncodedString(), mux: false) { [weak self] r in
+        let proc = executor.run(Self.command(on: h, args: updating ? " update" : ""), on: h, stdin: data.base64EncodedString(), mux: false) { [weak self] r in
             guard let self, t == self.turn else { return }
             self.clearPending(); self.busy = ""
-            let last = r.stdout.split(separator: "\n").last.map(String.init) ?? ""
-            let j = (try? JSONSerialization.jsonObject(with: Data(last.utf8))) as? [String: Any] ?? [:]
+            let j = Self.answer(r)
             if r.exitCode == 0, j["ok"] as? Bool == true { self.stage = .done; return }
             let msg = [j["reason"], j["detail"]].compactMap { $0 as? String }.filter { !$0.isEmpty }.joined(separator: ": ")
             let fallback = r.stderrTail.isEmpty && r.exitCode != 0 ? "Exited with status \(r.exitCode)" : r.stderrTail
