@@ -3,6 +3,7 @@ import SwiftUI
 /// The Loft under its questions: your goals, what shipped lately and what Chief decided. An empty section isn't drawn (DESIGN.md §10.19a).
 struct Goals: View {
     @Environment(Store.self) private var store
+    let open: (Place) -> Void
     @State private var quiet = false
     @State private var all = false
 
@@ -15,7 +16,11 @@ struct Goals: View {
             Empty()
         } else if !goals.isEmpty {
             section("Your goals") {
-                rows(quiet ? loud + still : loud) { GoalRow(goal: $0) }
+                rows(quiet ? loud + still : loud) { goal in
+                    if let place = store.place(goal) {
+                        Button { open(place) } label: { GoalRow(goal: goal).contentShape(.rect) }.buttonStyle(.plain)
+                    } else { GoalRow(goal: goal) }
+                }
                 if !still.isEmpty {
                     Button { quiet.toggle() } label: {
                         HStack(spacing: DS.Space.s4) {
@@ -27,7 +32,7 @@ struct Goals: View {
                 }
             }
         }
-        ForEach(store.hosts.filter { $0.loftFailed && $0.trouble == nil }) { h in
+        ForEach(store.hosts.filter { $0.loftPage.failed && $0.trouble == nil }) { h in
             Text("The goals on \(h.host.name) didn't load. Greenlight keeps trying.").type(DS.TypeRole.bodyCopy).foregroundStyle(Color.muted)
         }
         if !shipped.isEmpty {
@@ -52,7 +57,7 @@ struct Goals: View {
         .padding(.top, DS.Space.s12)
     }
 
-    private func rows<T: Identifiable>(_ all: [T], _ row: @escaping (T) -> some View) -> some View {
+    private func rows<T: Identifiable>(_ all: [T], @ViewBuilder _ row: @escaping (T) -> some View) -> some View {
         ForEach(all) { one in
             row(one).padding(.vertical, DS.Space.s12)
             if one.id != all.last?.id { Rectangle().fill(Color.hairline).frame(height: 1) }
@@ -83,17 +88,19 @@ private struct GoalRow: View {
                 Text(goal.detail).type(DS.TypeRole.bodyCopy).foregroundStyle(Color.muted)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            Pill(kind: goal.kind)
+            Pill(look: goal.kind.look)
         }
         .accessibilityElement(children: .combine)
     }
 }
 
+/// How a state is told: a glyph, a word and a colour, never the colour alone.
+struct Look { let icon: String, words: String, ink: Color, back: Color }
+
 /// DESIGN.md §10.5's status pill. Only what wants you has colour.
 struct Pill: View {
-    let kind: Goal.Kind
+    let look: Look
     var body: some View {
-        let look = kind.look
         HStack(spacing: DS.Space.s4) {
             Icon(look.icon, 12)
             Text(look.words).type(DS.TypeRole.labelSm).fixedSize()
@@ -106,13 +113,13 @@ struct Pill: View {
 }
 
 private extension Goal.Kind {
-    var look: (icon: String, words: String, ink: Color, back: Color) {
+    var look: Look {
         switch self {
-        case .needs: ("needs-fill", "Needs you", Color(DS.Palette.statusNeedsOnSolid), Color(DS.Palette.statusNeedsSolid))
-        case .off: ("crashed", "Off track", .crashed, Color(DS.Palette.statusCrashedBg))
-        case .move: ("your-move", "Your move", Color(DS.Palette.statusYourMoveFg), Color(DS.Palette.statusYourMoveBg))
-        case .track: ("working", "On track", .muted, Color(DS.Palette.elementRest))
-        case .quiet: ("waiting", "Quiet", .muted, Color(DS.Palette.elementRest))
+        case .needs: Look(icon: "needs-fill", words: "Needs you", ink: Color(DS.Palette.statusNeedsOnSolid), back: Color(DS.Palette.statusNeedsSolid))
+        case .off: Look(icon: "crashed", words: "Off track", ink: .crashed, back: Color(DS.Palette.statusCrashedBg))
+        case .move: Look(icon: "your-move", words: "Your move", ink: Color(DS.Palette.statusYourMoveFg), back: Color(DS.Palette.statusYourMoveBg))
+        case .track: Look(icon: "working", words: "On track", ink: .muted, back: Color(DS.Palette.elementRest))
+        case .quiet: Look(icon: "waiting", words: "Quiet", ink: .muted, back: Color(DS.Palette.elementRest))
         }
     }
 }

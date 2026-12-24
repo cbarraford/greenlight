@@ -42,6 +42,7 @@ import away
 import bins
 import diag
 import phone_answers
+import phone_center
 import phone_loft
 import phone_push
 import update
@@ -62,7 +63,8 @@ PUSH_SECS = 5
 UPDATED = 75  # the service's exit code for "start me again on the new code"; 0 is "turned off"
 UNIT = "greenlight-phone"
 ANSWER_PATH = re.compile(r"/v1/questions/([0-9a-f]{1,32}-[0-9a-f]{1,16})/answer")
-STATUS = {"tick": 200, "held": 403, "stale": 409, "changed": 409, "gone": 409}
+CENTER_PATH = re.compile(r"/v1/center/([0-9a-f]{16})(/terminal|/tell)?")
+STATUS = {"tick": 200, "sent": 200, "held": 403, "stale": 409, "changed": 409, "gone": 409, "busy": 409}
 
 
 def _is_enabled() -> bool:
@@ -277,11 +279,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._reply(200, {"api": API, "name": host_name(), "version": diag.version()})
         if path == "/v1/away":
             return self._reply(200, away.load())
-        if path in ("/v1/questions", "/v1/loft"):
-            doc = {"questions": phone_answers.questions()} if path == "/v1/questions" else phone_loft.current()
+        if (doc := self._page(path)) is not None:
             etag = f'"{hashlib.sha256(json.dumps(doc, sort_keys=True).encode()).hexdigest()[:32]}"'
             return self._reply(304 if self.headers.get("If-None-Match") == etag else 200, doc, etag)
         return self._refuse(404, "not_found", "No such page.")
+
+    def _page(self, path: str) -> dict[str, Any] | None:
+        """What a screen shows, or None when there's no such page (or no longer)."""
+        if path == "/v1/questions":
+            return {"questions": phone_answers.questions()}
+        if path == "/v1/loft":
+            return phone_loft.current()
+        if path == "/v1/center":
+            return phone_center.board()
+        m = CENTER_PATH.fullmatch(path)
+        return None if not m or m[2] == "/tell" else (phone_center.terminal if m[2] else phone_center.workspace)(m[1])
 
     def _post(self, path: str) -> None:
         if path == "/v1/pair":
@@ -289,6 +301,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         device = self._device()
         if not device:
             return None
+        if (m := CENTER_PATH.fullmatch(path)) and m[2] == "/tell":
+            return self._tell(m[1], device)
         m = ANSWER_PATH.fullmatch(path)
         if not m and path not in ("/v1/away", "/v1/device/push"):
             return self._refuse(404, "not_found", "No such page.")
@@ -301,6 +315,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._refuse(400, "bad_request", "An answer needs the question it's for and up to 4,000 characters.")
         with diag.span("phone", op="answer", name_h=diag.h(device)) as sp:
             res = phone_answers.answer(m[1], shown, answer.strip(), device)
+            sp["did"] = res["did"]
+        return self._reply(STATUS.get(res["did"], 500), res)
+
+    def _tell(self, ws: str, device: str) -> None:
+        if (doc := self._body()) is None:
+            return None
+        text, key = doc.get("text"), doc.get("key")
+        words = isinstance(text, str) and 0 < len(text.strip()) <= phone_center.MAX_TEXT
+        if not re.fullmatch(r"[\w-]{8,64}", str(doc.get("id") or "")) or not isinstance(doc.get("seen"), str | None) \
+                or (not words if key is None else not isinstance(key, str)):
+            return self._refuse(400, "bad_request", "A message needs its id and up to 4,000 characters, or one of the choices shown.")
+        with diag.span("phone", op="tell", name_h=diag.h(device)) as sp:
+            res = phone_center.tell(ws, {"id": f"{device}:{doc['id']}", "seen": doc.get("seen"), "key": key, "text": text.strip() if isinstance(text, str) else ""})
             sp["did"] = res["did"]
         return self._reply(STATUS.get(res["did"], 500), res)
 

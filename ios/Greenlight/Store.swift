@@ -1,6 +1,9 @@
 import Foundation
 import Observation
 
+/// Where a workspace is: its host's id there, and its own.
+struct Place: Hashable, Sendable { let host: URL, id: String }
+
 /// Everything the screens show: each paired host, its open questions, and the answers on their way.
 @Observable @MainActor final class Store {
     struct HostState: Identifiable {
@@ -9,12 +12,22 @@ import Observation
         var etag: String?
         var updated: Date?      // when the questions were last known to be right
         var trouble: Trouble?
-        var loft: LoftPage?
-        var loftEtag: String?
-        var loftFailed = false  // the host answers, but not with its goals
+        var loftPage = Paged<LoftPage>()
+        var boardPage = Paged<BoardPage>()
+        var loft: LoftPage? { loftPage.page }
         var round = 0           // goes up on settle or revocation, so a list asked for before it is dropped
         var fetchSeq = 0        // goes up on each refresh start, so an older GET finishing last is dropped
         var id: URL { host.id }
+    }
+
+    /// A page as the host last sent it. `failed`: the host answers, but not with this.
+    struct Paged<T> { var page: T?, etag: String?, failed = false }
+
+    /// A workspace and the host it's on.
+    struct Spot: Identifiable, Hashable {
+        let host: Host, space: Space
+        var place: Place { Place(host: host.id, id: space.id) }
+        var id: Place { place }
     }
 
     /// A question and the host asking it: ids repeat across hosts.
@@ -47,7 +60,8 @@ import Observation
     var opened: String?                                 // the Asked.id of a notification that was tapped
     var muted = false                                   // notifications are turned off for Greenlight in Settings
     private(set) var away: Away?                        // as the hosts keep them; nil until one has said
-    private let vault: any HostVault, every: Duration
+    private let vault: any HostVault
+    let every: Duration  // between refreshes
 
     init(vault: any HostVault = Vault(), every: Duration = .seconds(4)) {
         (self.vault, self.every) = (vault, every)
@@ -86,7 +100,7 @@ import Observation
 
     // ---- the Loft, across hosts
 
-    var loadingGoals: Bool { hosts.contains { $0.loft == nil && !$0.loftFailed && $0.trouble == nil } }
+    var loadingGoals: Bool { hosts.contains { $0.loft == nil && !$0.loftPage.failed && $0.trouble == nil } }
 
     /// One goal per id. The same PR open on two hosts is one goal: the copy Chief drives, else the more urgent.
     var goals: [Goal] {
@@ -108,6 +122,29 @@ import Observation
     /// "Holds up <goal>": the goal's name on the Loft, else what the question says it's about.
     func headline(_ a: Asked) -> String {
         hosts.first { $0.id == a.host.id }?.loft?.goals.first { $0.asks.contains(a.q.id) }.map { "Holds up \($0.title)" } ?? a.q.headline
+    }
+
+    /// The workspace a goal's row opens: its most urgent one, on the host this copy came from.
+    func place(_ g: Goal) -> Place? {
+        guard let id = g.workspaces?.first, let h = hosts.first(where: { $0.loft?.goals.contains(g) == true }) else { return nil }
+        return Place(host: h.id, id: id)
+    }
+
+    // ---- the Center, across hosts
+
+    var loadingBoard: Bool { hosts.contains { $0.boardPage.page == nil && !$0.boardPage.failed && $0.trouble == nil } }
+
+    /// Every workspace, the most urgent first. The same PR open on two hosts is one: the more urgent copy.
+    var spots: [Spot] {
+        var best: [String: Spot] = [:]
+        for h in hosts {
+            for s in h.boardPage.page?.workspaces ?? [] {
+                let key = s.project + (s.ref.isEmpty ? "/" + s.name : s.ref)
+                if let b = best[key], b.space.state.rank <= s.state.rank { continue }
+                best[key] = Spot(host: h.host, space: s)
+            }
+        }
+        return best.values.sorted { ($0.space.state.rank, $0.space.name, $0.host.name) < ($1.space.state.rank, $1.space.name, $1.host.name) }
     }
 
     // ---- hosts
@@ -177,21 +214,24 @@ import Observation
 
     private func refresh(_ id: URL, expecting host: Host? = nil) async {
         async let goals: Void = refreshLoft(id)
+        async let board: Void = refreshBoard(id)
         await refreshHost(id, expecting: host)
-        await goals
+        _ = await (goals, board)
     }
 
-    private func refreshLoft(_ id: URL) async {
+    private func refreshLoft(_ id: URL) async { await refresh(id, \.loftPage) { h, etag throws(Trouble) in try await API.loft(h, etag: etag) } }
+    private func refreshBoard(_ id: URL) async { await refresh(id, \.boardPage) { h, etag throws(Trouble) in try await API.board(h, etag: etag) } }
+
+    private func refresh<T: Sendable>(_ id: URL, _ at: WritableKeyPath<HostState, Paged<T>>, _ get: (Host, String?) async throws(Trouble) -> (T, etag: String?)?) async {
         guard let was = hosts.first(where: { $0.id == id }) else { return }
-        let got: Result<(LoftPage, etag: String?)?, Trouble>
-        do throws(Trouble) { got = .success(try await API.loft(was.host, etag: was.loftEtag)) } catch { got = .failure(error) }
+        let got: Result<(T, etag: String?)?, Trouble>
+        do throws(Trouble) { got = .success(try await get(was.host, was[keyPath: at].etag)) } catch { got = .failure(error) }
         guard !Task.isCancelled, let i = hosts.firstIndex(where: { $0.host == was.host }) else { return }
         switch got {
-        case .success(let new):
-            if let new { (hosts[i].loft, hosts[i].loftEtag) = (new.0, new.etag) }
-            hosts[i].loftFailed = false
+        case .success(let new?): hosts[i][keyPath: at] = Paged(page: new.0, etag: new.etag)
+        case .success(nil): hosts[i][keyPath: at].failed = false
         case .failure(.unpaired): markUnpaired(was.host)
-        case .failure: hosts[i].loftFailed = true
+        case .failure: hosts[i][keyPath: at].failed = true
         }
     }
 
@@ -295,7 +335,7 @@ import Observation
             hosts[i].trouble = .unpaired
             hosts[i].questions = []
             hosts[i].etag = nil
-            (hosts[i].loft, hosts[i].loftEtag) = (nil, nil)
+            (hosts[i].loftPage, hosts[i].boardPage) = (Paged(), Paged())
             hosts[i].round += 1
         }
         pruneQuestionState()

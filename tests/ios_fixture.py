@@ -34,17 +34,32 @@ ASKS = {
 
 def pucks(now):
     """Workspaces as the board has them: one of each kind of goal, one merged, and one decision of Chief's."""
-    def puck(name, goal, state="waiting", step="reviewed", at=3, agent="working", drive=True, **more):
-        return {"name": name, "project": "shop", "goal": goal, "state": state, "step": step, "steps": ["s"] * 9, "step_index": at, "full_send": drive,
-                "agent": {"state": agent}, "activity": [{"ts": now - 600 * at, "kind": "note"}], "mr": {}, **more}
+    def puck(name, goal, state="working", step="reviewed", at=3, agent="working", drive=True, do="Your agent is working on it now.", by="your agent", **more):
+        return {"name": name, "path": f"/work/{name}", "owner": "working", "project": "shop", "goal": goal, "state": state, "step": step, "steps": ["s"] * 9, "step_index": at, "full_send": drive,
+                "agent": {"state": agent}, "activity": [{"ts": now - 600 * at, "kind": "note"}],
+                "mr": {"ref": f"#{20 + at}", "web_url": f"https://example.com/{20 + at}", "state": "opened"} if at > 2 else {},
+                "life": {"stage": "build" if at < 3 else "review", "sub_name": "Implement" if at < 3 else "First review", "do": do, "holder": by}, **more}
     chose = {"ts": now - 7200, "kind": "decided", "ok": True, "summary": "Chief kept the old address book format", "detail": "Two other apps still read it, and changing it later is easy."}
-    return [puck("sign-in", "Make sign-in faster", state="needs", activity=[chose]),
+    return [puck("sign-in", "Make sign-in faster", state="needs", agent="waiting", action="Answer its agent", activity=[chose]),
             puck("search", "Search finds words with typos in them, in every language the shop sells in", step="ci_green", at=5),
-            puck("receipts", "Print receipts on the new paper", state="crashed", at=2),
-            puck("import", "Import last year's orders", state="raised", at=8, action="Read the result and approve it"),
-            puck("notes", "Tidy the release notes", agent="idle", drive=False, step="threads", at=1),
+            puck("receipts", "Print receipts on the new paper", state="crashed", at=2, do="Its agent stopped. Greenlight starts it again.", by="Greenlight"),
+            puck("import", "Import last year's orders", state="raised", at=8, action="Read the result and approve it", do="It is built and checked. Read the result, then approve it on your Mac.", by="you"),
+            puck("notes", "Tidy the release notes", state="quiet", agent="idle", drive=False, step="threads", at=1, do="Two comments are waiting for a reply.", by="reviewers"),
             puck("docs", "Explain refunds in the help pages", state="done", mr={"state": "merged", "ref": "#7"},
                  activity=[{"ts": now - 60, "kind": "merge", "ok": True}])]
+
+
+RULE = "─" * 60
+
+
+def picker(question):
+    return [RULE, " ☐ Storage", "", question, "", "❯ 1. The database", "     Slower, never out of date", "  2. Memory", "     Fast, empty after a restart",
+            "  3. Type something.", RULE, "  4. Chat about this", "", "Enter to select · ↑/↓ to navigate · Esc to cancel"]
+
+
+PERMISSION = [RULE, " Bash command", "", "   npm test", "   Runs the tests", "", " Do you want to proceed?", " ❯ 1. Yes", "   2. Yes, and don't ask again for this command",
+              "   3. No, and tell Claude what to do differently (esc)", ""]
+WORKING = ["⏺ Ran 214 tests", "  ⎿  214 passed", "", "✻ Building… (esc to interrupt)"]
 
 
 def _make_owned_home(root: Path, name: str) -> Path:
@@ -105,7 +120,7 @@ def _make_handler(phone_api):
             super().do_GET()
 
         def _reply(self, code, obj, etag=""):
-            if Handler.cut and self.command == "POST" and self.path.endswith("/answer"):
+            if Handler.cut and self.command == "POST" and self.path.endswith(("/answer", "/tell")):
                 Handler.cut = False
                 raise ConnectionResetError
             super()._reply(code, obj, etag)
@@ -121,7 +136,8 @@ class Control:
         self.decisions = decisions_mod
         self.phone_api = phone_api_mod
         self.handler_cls = _make_handler(phone_api_mod)
-        self.srv, self.port, self.pushed, self.pucks = None, 0, [], ""
+        self.srv, self.port, self.pushed, self.pucks, self.tail, self.typed = None, 0, [], "", WORKING, []
+        self.began = int(time.time() - 720) * 1000
         self.start()
 
     def start(self, **_):
@@ -143,7 +159,7 @@ class Control:
         """An empty host with no phones, and a pairing code."""
         _assert_owned(self.home)
         self.stop()
-        self.pushed, self.pucks = [], ""
+        self.pushed, self.pucks, self.tail, self.typed = [], "", WORKING, []
         self.handler_cls.cut = False
         self.handler_cls.delay_secs = 0.0
         self.handler_cls.delay_path = ""
@@ -167,6 +183,24 @@ class Control:
         if self.pucks == "broken":
             raise OSError("the board can't be read")
         return {"pucks": pucks(self.set_at) if self.pucks == "busy" else [p for p in pucks(self.set_at) if p["name"] in ("notes", "docs")] if self.pucks else [], "scanned": 1}
+
+    def agent(self, asks="", **_):
+        """What the sign-in workspace's agent is stopped on: "picker", "changed" (the same picker, now asking something else), "permission", or nothing."""
+        self.tail = {"picker": picker("Where should sessions be kept?"), "changed": picker("Where should carts be kept?"), "permission": PERMISSION}.get(asks, WORKING)
+
+    def orca(self, *args):
+        """greenlight.orca, for the one terminal every workspace here has."""
+        if args[:2] == ("terminal", "send"):
+            self.typed.append(args[args.index("--text") + 1])
+            self.tail = WORKING
+        return {"terminal": {"tail": self.tail, "draft": ""}}
+
+    def term(self, name, *_, wid=None, **__):
+        if name == "import":
+            return "no agent there"
+        state = "waiting" if name == "sign-in" and self.tail is not WORKING else "working"
+        return {"worktreeId": wid, "path": wid}, {"state": state, "agentType": "claude", "paneKey": "t:1", "stateStartedAt": self.began,
+                                                  "lastAssistantMessage": ""}, "%1", self.orca("terminal", "read")["terminal"]
 
     def ask(self, name, mins="12", id="", workspace="", **_):  # noqa: A002
         kind, question, acts = ASKS[name]
@@ -222,7 +256,7 @@ class Control:
         """What the host recorded: each question's answer and whether a phone gave it, and the phones it knows, with how many take pushes."""
         f = self.home / "phone.json"
         phones = json.loads(f.read_text(encoding="utf-8"))["devices"] if f.exists() else []
-        return {"answers": [f"{r['answer']}, {'phone' if r.get('device') else 'mac'}" for r in self.decisions.load() if r.get("answer")], "phones": len(phones),
+        return {"answers": [f"{r['answer']}, {'phone' if r.get('device') else 'mac'}" for r in self.decisions.load() if r.get("answer")], "phones": len(phones), "typed": self.typed,
                 "pushes": sum(1 for d in phones if d.get("push"))}
 
 
@@ -256,10 +290,17 @@ def _run_host_worker(host_label: str, home: Path) -> int:
     """Serve one isolated phone host + control server in its own process until stdin closes."""
     decisions_mod, phone_api_mod = _load_backend(home, host_label)
     ctrl = Control(home, decisions_mod, phone_api_mod)
+    import greenlight  # noqa: PLC0415
+    import phone_center  # noqa: PLC0415
     import phone_loft  # noqa: PLC0415
     import phone_push  # noqa: PLC0415
+    from dash_rpc import pane_ask  # noqa: PLC0415
     phone_api_mod.PUSH_SECS, phone_push.settings, phone_push.send = 0.5, dict, ctrl.push
     phone_loft.snapshot, phone_loft.FRESH_SECS = ctrl.snapshot, 0
+    greenlight.orca, pane_ask.waiting_term = ctrl.orca, ctrl.term  # no Orca and no tmux: the agents here are lists of lines
+    greenlight.remember_ask = pane_ask._note_answer = pane_ask.pending_questions = lambda *_, **__: None
+    pane_ask._picker_closed = lambda *_, **__: True
+    phone_center.last_said = lambda _path: "The slow part is reading the session on every page. I can keep it in memory or in the database."
     print(control_server(ctrl), flush=True)
     with contextlib.suppress(KeyboardInterrupt):
         sys.stdin.read()

@@ -42,7 +42,7 @@ struct Loft: View {
             ForEach(0..<2, id: \.self) { _ in Skeleton() }
         }
         ForEach(asked) { a in QuestionCard(asked: a) { path.append(.answer(a.id)) } }
-        Goals()
+        Goals { path.append(.space($0)) }
     }
 
     private func heading(_ n: Int) -> some View {

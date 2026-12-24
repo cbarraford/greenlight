@@ -1,0 +1,185 @@
+"""What the phone's Center shows and may do: the board, one workspace, its agent's question, last words and terminal, and a message to it.
+
+The Mac's own readers and typists do the work (dash_rpc.snapshot, dash_rpc.pane_ask). This adds the phone's rules: an answer goes only to
+the question it showed, a message is typed once, and what is decided on the Mac (`_held`) can't be said from here."""
+from __future__ import annotations
+
+import collections
+import contextlib
+import hashlib
+import json
+import re
+import threading
+from typing import Any
+
+import ade_common
+import asks
+import greenlight
+import phone_answers
+import phone_loft
+from dash_rpc import pane_ask
+from dash_rpc.source import DashDataSource
+from dash_rpc.transcripts import last_said
+
+LIVE_CI = frozenset({"running", "pending", "created", "preparing", "waiting_for_resource", "scheduled"})
+STAGES = ("Define", "Build", "Verify", "Review", "Land")
+TERMINAL_LINES = 300
+MAX_TEXT = phone_answers.MAX_TEXT
+# What an agent may ask that is decided on the Mac: a merge, a sign-off, a promotion, trust, money, or a yes that outlives this one question
+MAC_ASK = re.compile(r"\bmerg(?:e|es|ing)\b|\bsign(?:s|ing)?[ -]?off\b|\bpromot\w*|\btrust\w*|\b(?:don['’]t|do not|never) ask|\balways\b|"
+                     r"\ballow all\b|\ball edits\b|\bbypass\b|\b(?:billing|credits|extra usage|upgrade)\b", re.I)
+# The commands that do it, looked for in the prompt's whole block with the spaces out: a terminal wraps a command anywhere
+MAC_RUN = re.compile(r"[pm]rmerge(?!d)|checked-merge|mergepullrequest|(?:merge_requests|pulls)/\d+/merge|tree(?:auto-)?merge|treesignoff", re.I)
+ON_MAC = phone_answers.ON_MAC
+COMMANDS = "Commands are typed on your Mac. Say what you want in words."
+
+_typing = threading.Lock()  # one phone at a time: two answers typed together would be one garbled line
+_typed: collections.OrderedDict[str, dict[str, Any]] = collections.OrderedDict()  # ponytail: in memory, so a restart between a message and its retry forgets it
+
+
+def _agent(p: dict[str, Any]) -> dict[str, Any]:
+    return p.get("agent") or {}
+
+
+def _state(p: dict[str, Any]) -> str:
+    """The state its hex shows: faceOf and boardState in app/dashboard.html."""
+    agent, state = _agent(p).get("state"), str(p["state"])
+    if state in ("quiet", "done") and agent in ("working", "waiting"):
+        return "needs" if agent == "waiting" else "working"
+    alone = state == "queued" or state == "quiet" and p.get("hidden") or state == "working" and p.get("owner") != "working"
+    return "ci" if alone and agent not in ("working", "waiting") and (p.get("mr") or {}).get("pipeline") in LIVE_CI else state
+
+
+def _row(p: dict[str, Any]) -> dict[str, Any]:
+    mr = p.get("mr") or {}
+    return {"id": phone_loft.ws_id(p), "name": p["name"], "title": phone_loft.title(p, campaign=False), "project": p.get("project") or p.get("repo") or "",
+            "ref": str(mr.get("ref") or ""), "url": str(mr.get("web_url") or ""), "state": _state(p), "agent": str(_agent(p).get("state") or "none"),
+            "next": str(p.get("action") or p.get("why") or "")[:300]}
+
+
+def board() -> dict[str, Any]:
+    snap = phone_loft.board()
+    return {"workspaces": [_row(p) for p in snap["pucks"] if p.get("full_send") or not p.get("hidden")], "scanned": snap.get("scanned") or None}
+
+
+def _find(ws: str) -> dict[str, Any] | None:
+    return next((p for p in phone_loft.board()["pucks"] if phone_loft.ws_id(p) == ws), None)
+
+
+def _term(p: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], str, dict[str, Any]] | None:
+    """(worktree, agent, terminal, what's on it) read now, whatever the agent is doing. By path: two repos can have a workspace of one name."""
+    rows: list[dict[str, Any]] = []
+    with contextlib.suppress(OSError, ValueError):  # no scan saved yet
+        rows = (pane_ask._load_last_json(copy_data=False) or {}).get("rows") or []
+    wid = next((str(r.get("id")) for r in rows if r.get("path") == p["path"]), str(p["path"]))
+    t = pane_ask.waiting_term(p["name"], wid=wid, any_state=True)
+    return None if isinstance(t, str) else t
+
+
+def _held(question: str, label: str, screen: str) -> str | None:
+    """Why this choice in an agent's menu is the Mac's to make, or None."""
+    return ON_MAC if MAC_ASK.search(f"{question}\n{label}") or MAC_RUN.search(screen) else None
+
+
+def _typed_held(question: str) -> str | None:
+    """Why this question can't be answered in words from the phone: only its last questions count, not all it reported."""
+    asked = " ".join(re.findall(r"[^.!?\n]*\?", question)[-3:])
+    return ON_MAC if MAC_ASK.search(asked) else None
+
+
+def _ask(p: dict[str, Any], t: Any) -> dict[str, Any] | None:
+    """What its agent is stopped on, as the phone shows it, bound by `seen` to what was on the screen. None when it asks nothing."""
+    w, ag, _, rd = t
+    tail = rd.get("tail") or []
+    busy = any(ade_common.BUSY_RE.search(ade_common.plain(str(x))) for x in [x for x in tail if str(x).strip()][-8:])
+    if ag.get("state") == "working" and not ade_common.prompt_ask(tail) and (busy or not pane_ask.menu(tail)):
+        return None  # a list in its output can look like a menu. With no sign of work under it, it is one: the last scan is behind
+    raw = pane_ask.ask_user(p["name"], source=_reading(t))
+    if raw.get("error") or ag.get("state") != "waiting" and raw["kind"] == "prompt" and not raw.get("questions"):
+        return None  # a finished turn's last message is `said`, not a question
+    question, options = str(raw["question"]), raw["options"]
+    screen = re.sub(r"[\s│|]+", "", "".join(ade_common.plain(str(x)) for x in tail[-40:]))
+    mac = raw["kind"] == "trust" or any(o["key"].startswith("hooks:") for o in options)
+    several = raw.get("questions") or []
+    if len(several) > 1 or any(q.get("multiSelect") for q in several):
+        options = []  # ponytail: several questions, or several picks, are answered in words; pane_ask.answer_batch can press them when that isn't enough
+        question = "\n\n".join("\n".join([str(q["question"]), *(f"• {o.get('label') if isinstance(o, dict) else o}" for o in q.get("options") or [])]) for q in several)
+    held = ON_MAC if mac or raw["kind"] == "menu" and MAC_RUN.search(screen) else _typed_held(question)
+    key = [w.get("worktreeId"), ag.get("paneKey"), ag.get("stateStartedAt"), question, options]
+    return {"seen": hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()[:32], "question": question, "typed_held": held,
+            "options": [{"key": o["key"], "label": o["label"].removesuffix(" (esc)"), "does": o.get("detail") or "", "held": ON_MAC if mac else _held(question, o["label"], screen)}
+                        for o in options]}
+
+
+def _reading(t: Any) -> DashDataSource:
+    """pane_ask on the terminal just read, so what is checked is what is answered."""
+    return DashDataSource(waiting_term=lambda *_a, **_k: t)
+
+
+def workspace(ws: str) -> dict[str, Any] | None:
+    """One workspace's page; None when it's gone from the board."""
+    if (p := _find(ws)) is None:
+        return None
+    t, ag = _term(p), _agent(p)
+    ask = _ask(p, t) if t else None
+    life = p.get("life") or {}
+    said = "" if ask and not ask["options"] else last_said(p["path"])  # an open question is its last message
+    return {**_row(p), "goal_text": str(p.get("goal") or "")[:MAX_TEXT], "stages": list(STAGES), "stage": life.get("stage"), "at": str(life.get("sub_name") or ""),
+            "do": str(life.get("do") or p.get("action") or "")[:600], "by": str(life.get("holder") or ""), "said": said, "ask": ask,
+            "agent": {"state": (t[1].get("state") if t else None) or ag.get("state") or "none", "type": str((t[1].get("agentType") if t else None) or ag.get("type") or ""),
+                      "since": _secs(t[1].get("stateStartedAt")) if t else None}, "terminal": t is not None}
+
+
+def _secs(at: Any) -> int | None:
+    return int(at / 1000 if at > 1e11 else at) if isinstance(at, int | float) else None
+
+
+def terminal(ws: str) -> dict[str, Any] | None:
+    """The end of its agent's terminal, to read. Nothing here can type into it."""
+    p = _find(ws)
+    t = _term(p) if p else None
+    if not t:
+        return None
+    tail = greenlight.orca("terminal", "read", "--terminal", t[2], "--limit", str(TERMINAL_LINES))["terminal"].get("tail") or []
+    return {"lines": [ade_common.plain(str(x)).rstrip() for x in tail]}
+
+
+def tell(ws: str, doc: dict[str, Any]) -> dict[str, Any]:
+    """Type to its agent. doc: {id: this message's own, seen: the question it answers or null, key: a menu choice, or text: your words}.
+    {"did": "sent"}; "changed": it asks something else now, or nothing; "held": the Mac's to say; "busy" / "gone": it couldn't be typed.
+    The same id again gets the first try's answer, so a reply lost on the way isn't typed twice."""
+    with _typing:
+        if doc["id"] in _typed:
+            return _typed[doc["id"]]
+        res = _tell(ws, doc)
+        if res["did"] == "sent":
+            _typed[doc["id"]] = res
+            while len(_typed) > 256:
+                _typed.popitem(last=False)
+        return res
+
+
+def _tell(ws: str, doc: dict[str, Any]) -> dict[str, Any]:
+    p = _find(ws)
+    t = _term(p) if p else None
+    if not p or not t:
+        return {"did": "gone", "why": "No agent is open in this workspace." if p else "That workspace is no longer on the board."}
+    ask, text, key = _ask(p, t), doc.get("text") or "", doc.get("key")
+    if (ask or {}).get("seen") != doc.get("seen"):
+        return {"did": "changed", "why": "Its question changed since you saw it." if ask else "It isn't asking that any more."}
+    if key is not None:
+        pick = next((o for o in (ask or {}).get("options") or [] if o["key"] == key), None)
+        if not pick or pick["held"]:
+            return {"did": "held", "why": pick["held"]} if pick else {"did": "changed", "why": "That choice is no longer there."}
+    elif text[:1] in "!/":
+        return {"did": "held", "why": COMMANDS}
+    elif asks.risky_say(text, pattern=phone_answers.MAC_SAY) or ask and ask["typed_held"]:
+        return {"did": "held", "why": ON_MAC}
+    if (t[3].get("draft") or "").strip():
+        return {"did": "busy", "why": "There's unsent text in that agent's input box. Send or clear it on your Mac."}
+    if t[1].get("state") == "working" and not ask:  # it reads this when its turn allows; pane_ask.answer would take a list in its output for a menu
+        greenlight.orca("terminal", "send", "--terminal", t[2], "--text", " ".join(pane_ask._strip_ctrl(text).split()), "--enter")
+        pane_ask._note_answer(p["name"], "told the agent", text)
+        return {"did": "sent"}
+    res = pane_ask.answer(p["name"], key if key is not None else text, pick=key is not None, source=_reading(t))
+    return {"did": "sent"} if res.get("ok") else {"did": "busy", "why": str(res.get("error") or "Its agent didn't take that.")[:300]}
