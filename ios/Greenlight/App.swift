@@ -4,6 +4,11 @@ import SwiftUI
     static let store = makeStore()  // a push can start the app with no screen to own one
     @UIApplicationDelegateAdaptor private var push: Push
 
+    init() {  // the count on Loft is of things that need you, so it isn't the system's red
+        UITabBarItem.appearance().badgeColor = UIColor(Color(DS.Palette.statusNeedsSolid))
+        UITabBarItem.appearance().setBadgeTextAttributes([.foregroundColor: UIColor(Color(DS.Palette.statusNeedsOnSolid))], for: .normal)
+    }
+
     var body: some Scene {
         WindowGroup { Root(push: push).environment(GreenlightApp.store).preferredColorScheme(GreenlightApp.look) }
     }
@@ -33,7 +38,10 @@ enum Screen: Hashable {
     case answer(String)  // Store.Asked.id
     case goal(String)    // Goal.id
     case hosts
+    case space(Place), terminal(Place)
 }
+
+enum Floor: Hashable { case loft, center }
 
 /// A pairing to confirm: from a link, or empty to type one in.
 struct PairRequest: Identifiable {
@@ -45,19 +53,16 @@ struct Root: View {
     @Environment(Store.self) private var store
     @Environment(\.scenePhase) private var phase
     let push: Push
-    @State private var path: [Screen] = []
+    @State private var floor = Floor.loft
+    @State private var loft: [Screen] = []
+    @State private var center: [Screen] = []
     @State private var pairing: PairRequest?
 
     var body: some View {
-        NavigationStack(path: $path) {
-            Loft(path: $path) { pairing = PairRequest() }
-                .navigationDestination(for: Screen.self) { screen in
-                    switch screen {
-                    case .answer(let id): Answer(id: id)
-                    case .goal(let id): GoalPage(id: id, path: $path)
-                    case .hosts: Hosts { pairing = PairRequest() }
-                    }
-                }
+        TabView(selection: $floor) {
+            Tab(value: Floor.loft) { stack($loft) { Loft(path: $loft) { pairing = PairRequest() } } } label: { name("Loft", "bolt") }
+                .badge(store.asked.count)
+            Tab(value: Floor.center) { stack($center) { Center(path: $center) { pairing = PairRequest() } } } label: { name("Center", "hex") }
         }
         .tint(.goInk)
         .sheet(item: $pairing) { Pair(link: $0.link) }
@@ -70,8 +75,24 @@ struct Root: View {
         .onChange(of: store.asked.map(\.id) + (store.loading ? ["loading"] : [])) { Task { await push.tidy() } }
         .onChange(of: store.opened, initial: true) {
             guard let id = store.opened else { return }
-            (path, store.opened) = ([.answer(id)], nil)
+            (floor, loft, store.opened) = (.loft, [.answer(id)], nil)
         }
         .onOpenURL { url in if !store.pairing, let link = PairLink(url) { pairing = PairRequest(link: link) } }  // never pairs by itself: any web page can open a link
+    }
+
+    private func name(_ words: String, _ icon: String) -> some View { Label { Text(words) } icon: { Image(ds: icon, size: 24) } }
+
+    private func stack(_ path: Binding<[Screen]>, @ViewBuilder _ home: () -> some View) -> some View {
+        NavigationStack(path: path) {
+            home().navigationDestination(for: Screen.self) { screen in
+                switch screen {
+                case .answer(let id): Answer(id: id)
+                case .goal(let id): GoalPage(id: id, path: path)
+                case .hosts: Hosts { pairing = PairRequest() }
+                case .space(let place): Workspace(place: place, path: path) { pairing = PairRequest() }
+                case .terminal(let place): Terminal(place: place)
+                }
+            }
+        }
     }
 }

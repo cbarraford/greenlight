@@ -78,9 +78,21 @@ def test_a_goal_lists_its_parts_the_most_urgent_first():
     camp = {"id": "c1", "title": "Faster sign-in", "members": 3, "merged": 1}
     [g] = loft(puck("a", "done", campaign=camp), puck("bb", full_send=True, campaign=camp), puck("ccc", "crashed", campaign=camp))["goals"]
     assert g["title"] == "Faster sign-in" and g["parts"] == [
-        {"id": "acme/shop ccc", "name": "ccc", "title": "Do ccc", "kind": "off", "say": "Its agent stopped unexpectedly"},
-        {"id": "acme/shop bb", "name": "bb", "title": "Do bb", "kind": "track", "say": "Being tested"},
-        {"id": "acme/shop a", "name": "a", "title": "Do a", "kind": "done", "say": "Done"}]
+        {"id": "acme/shop ccc", "name": "ccc", "title": "Do ccc", "kind": "off", "say": "Its agent stopped unexpectedly", "workspace": phone_loft.ws_id({"name": "ccc"})},
+        {"id": "acme/shop bb", "name": "bb", "title": "Do bb", "kind": "track", "say": "Being tested", "workspace": phone_loft.ws_id({"name": "bb"})},
+        {"id": "acme/shop a", "name": "a", "title": "Do a", "kind": "done", "say": "Done", "workspace": phone_loft.ws_id({"name": "a"})}]
+
+
+def test_a_part_opens_the_workspace_its_state_came_from():
+    same = {"ref": "#7", "target_branch": "main"}
+    ps = [puck("copy", mr=same), puck("chiefs", mr=same, full_send=True)]
+    copy, chiefs = map(phone_loft.ws_id, ps)
+
+    def opens(*ps, **more):
+        return [p["workspace"] for p in loft(*ps, **more)["goals"][0]["parts"]]
+    assert opens(*ps) == [chiefs]
+    assert opens(*ps, questions=[{"id": "q1", "workspace": "copy", "repo": "acme/shop"}]) == [copy]
+    assert opens(*ps, questions=[{"id": "q1", "workspaces": [{"workspace": w, "repo": "acme/shop"} for w in ("copy", "chiefs")]}]) == [chiefs]
 
 
 def test_what_isnt_a_goal_of_yours_stays_out():

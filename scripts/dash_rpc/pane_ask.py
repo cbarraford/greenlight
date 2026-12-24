@@ -92,9 +92,10 @@ def waiting_term(
     done_ok: bool = False,
     *,
     wid: str | None = None,
+    any_state: bool = False,
     source: DashDataSource | None = None,
 ) -> str | tuple[dict[str, Any], dict[str, Any], str, dict[str, Any]]:
-    """``(worktree, agent, terminal handle, terminal read)`` for the workspace's waiting agent, or an error string."""
+    """``(worktree, agent, terminal handle, terminal read)`` for the workspace's waiting agent (any_state: whatever it's doing), or an error string."""
     import greenlight  # noqa: PLC0415
     from dashboard_rows import live_state  # noqa: PLC0415
 
@@ -114,7 +115,7 @@ def waiting_term(
     if ag and state == "working" and ag.get("shells"):
         row = resolve("_scan_of", _default_scan_of, source=source)(w["worktreeId"])
         state = live_state(row.get("agent") if isinstance(row.get("agent"), dict) else {}, ag, w)
-    if state != "waiting" and not (done_ok and state == "done"):
+    if not any_state and state != "waiting" and not (done_ok and state == "done"):
         return "its agent isn't waiting on you any more"
     pane = (ag or {}).get("paneKey")
     term_list = all_terms if all_terms is not None else greenlight.orca("terminal", "list", "--limit", "10000")["terminals"]

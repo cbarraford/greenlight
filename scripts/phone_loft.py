@@ -6,6 +6,7 @@ move them into Python if the phone and the Mac disagree often enough to notice."
 from __future__ import annotations
 
 import datetime
+import hashlib
 import re
 import threading
 import time
@@ -47,6 +48,11 @@ def title(p: dict[str, Any], campaign: bool = True) -> str:
 
 def _gone(p: dict[str, Any]) -> bool:
     return p["state"] == "done" or (p.get("mr") or {}).get("state") in ("merged", "closed")
+
+
+def ws_id(p: dict[str, Any]) -> str:
+    """A workspace's name in this server's addresses. Its path stays on the host."""
+    return hashlib.sha256(str(p.get("path") or p["name"]).encode()).hexdigest()[:16]
 
 
 def _key(p: dict[str, Any]) -> str:
@@ -118,12 +124,13 @@ def _progress(ps: list[dict[str, Any]]) -> dict[str, Any]:
     return {"done": steps if ps[0]["state"] == "done" else min(int(ps[0].get("step_index") or 0), max(steps - 1, 0)), "of": steps, "unit": "steps"}
 
 
-def _stand(copies: list[dict[str, Any]], asked: set[int]) -> tuple[dict[str, Any], tuple[str, str]]:
-    """One PR open in several workspaces is one part: (the copy that stands for it, its (kind, say)). Chief's copy does, and then another
-    one counts only when it needs you."""
+def _stand(copies: list[dict[str, Any]], asked: set[int]) -> tuple[dict[str, Any], dict[str, Any], tuple[str, str]]:
+    """One PR open in several workspaces is one part: (the copy that stands for it, the one to open, its (kind, say)). Chief's
+    copy stands for it, and then another one counts only when it needs you."""
     p = next((c for c in copies if c.get("full_send")), None) or next((c for c in copies if not _gone(c)), copies[0])
     says = [(c, _part(c, id(c) in asked)) for c in copies]
-    return p, min((s for c, s in says if c is p or not p.get("full_send") or s[0] == "needs"), key=lambda s: KINDS.index(s[0]))
+    opens, say = min((x for x in says if x[0] is p or not p.get("full_send") or x[1][0] == "needs"), key=lambda x: (KINDS.index(x[1][0]), x[0] is not p))
+    return p, opens, say
 
 
 def _goal(every: list[dict[str, Any]], questions: list[dict[str, Any]]) -> dict[str, Any]:
@@ -132,14 +139,14 @@ def _goal(every: list[dict[str, Any]], questions: list[dict[str, Any]]) -> dict[
     for p in every:
         copies.setdefault(_key(p), []).append(p)
     stand = [_stand(cs, {i for i, qs in asks.items() if qs}) for cs in copies.values()]
-    ps, parts = [p for p, _ in stand], sorted(stand, key=lambda x: KINDS.index(x[1][0]))
-    kind, say = parts[0][1]
+    ps, parts = [p for p, _, _ in stand], sorted(stand, key=lambda x: KINDS.index(x[2][0]))
+    kind, say = parts[0][2]
     lead = next((p for p in ps if TRUNK.fullmatch((p.get("mr") or {}).get("target_branch") or "")), ps[0])
     live = [p for p in ps if not _gone(p)]
     return {"id": _key(lead), "title": title(next((p for p in ps if p.get("campaign")), lead)), "kind": kind, "say": say, "progress": _progress(ps),
             "driven": sum(bool(p.get("full_send")) for p in live), "live": len(live), "moved": int(max(map(_moved, every))),
             "asks": list(dict.fromkeys(q["id"] for p in every for q in asks[id(p)])),
-            "parts": [{"id": _key(p), "name": p["name"], "title": title(p, campaign=False), "kind": k, "say": s} for p, (k, s) in parts]}
+            "parts": [{"id": _key(p), "name": p["name"], "title": title(p, campaign=False), "kind": k, "say": s, "workspace": ws_id(c)} for p, c, (k, s) in parts]}
 
 
 def loft(snap: dict[str, Any], questions: list[dict[str, Any]], now: float | None = None) -> dict[str, Any]:

@@ -91,7 +91,7 @@ private final class LocalHTTP: @unchecked Sendable {
         }
         let req = Req(method: String(parts[0]), path: String(parts[1]), auth: auth, body: body)
         lock.withLock { _requests.append(req) }
-        let resp = req.path.hasPrefix("/v1/loft") ? loft(req) : handler(req)
+        let resp = req.path.hasPrefix("/v1/loft") ? loft(req) : req.path == "/v1/center" ? .json(404, "{}") : handler(req)
         var head = "HTTP/1.1 \(resp.status) OK\r\nContent-Length: \(resp.body.count)\r\nConnection: close\r\n"
         for (k, v) in resp.headers { head += "\(k): \(v)\r\n" }
         head += "\r\n"
@@ -324,6 +324,45 @@ private func questionJSON(id: String = "q-1", seen: String = "v1", text: String 
         #expect(store.parts("g").map(\.id) == ["a", "b"] && store.parts("g").map(\.kind) == [.off, .done])
         #expect(store.asked(about: "g").map(\.id) == [one.url.absoluteString + "#q-1"])
         #expect(store.parts("other").isEmpty && store.asked(about: "other").isEmpty)  // an older host sends no parts
+    }
+
+    @Test @MainActor func aGoalsWorkspaceOpensOnTheHostItCameFrom() async throws {
+        @Sendable func part(_ id: String, _ kind: String, _ more: String = #","workspace":"w""#) -> String { #"{"id":"\#(id)","name":"n","title":"T","kind":"\#(kind)","say":"S"\#(more)}"# }
+        let one = try LocalHTTP(loft: { _ in loftJSON([goalJSON("other", "track", parts: [part("a", "off")]), goalJSON("g", "track", parts: [part("a", "track"), part("old", "done", "")])]) }) { _ in .json(200, #"{"questions":[]}"#) }
+        let two = try LocalHTTP(loft: { _ in loftJSON([goalJSON("g", "off", parts: [part("a", "off")])]) }) { _ in .json(200, #"{"questions":[]}"#) }
+        defer { one.stop(); two.stop() }
+        let store = Store(vault: StubVault(.success([one, two].map { Host(url: $0.url, name: "h", token: "t", device: "d") })), every: .seconds(600))
+        await store.refresh()
+        let parts = store.parts("g")
+        #expect(parts.map(\.id) == ["a", "old"])
+        #expect(store.place(parts[0], of: "g") == Place(host: two.url, id: "w"), "both hosts call it w, and the other goal has the same part")
+        #expect(store.place(parts[1], of: "g") == nil, "an older host says no workspace")
+    }
+
+    @Test func centerReadsWhatTheHostSends() throws {
+        let hex = #"{"id":"x","name":"x","title":"X","project":"shop","ref":"","url":"","state":"%","agent":"idle","next":""}"#
+        let board = try JSONDecoder().decode(BoardPage.self, from: Data(#"{"scanned":1,"workspaces":[\#(["done", "a later word", "needs"].map { hex.replacing("%", with: $0) }.joined(separator: ","))]}"#.utf8))
+        #expect(board.workspaces.map(\.state) == [.done, .quiet, .needs])
+        #expect(board.workspaces.map(\.state.rank).sorted() == [Space.State.needs, .quiet, .done].map(\.rank))
+
+        func page(_ url: String) throws -> SpacePage {
+            try JSONDecoder().decode(SpacePage.self, from: Data("""
+                {"id":"x","name":"x","title":"X","project":"shop","ref":"#1","url":"\(url)","state":"needs","next":"","goal_text":"G","stages":["Define","Build"],"stage":null,"at":"","do":"D","by":"you","said":"",
+                 "ask":{"seen":"f","question":"Q?","typed_held":null,"options":[{"key":"1","label":"Yes","does":"","held":null},{"key":"2","label":"Always","does":"","held":"On the Mac."}]},
+                 "agent":{"state":"waiting","type":"claude","since":null},"terminal":true}
+                """.utf8))
+        }
+        let p = try page("https://example.com/pull/1")
+        #expect(p.ask?.options.map(\.held) == [nil, "On the Mac."])
+        #expect(p.link != nil)
+        #expect(try page("javascript:alert(1)").link == nil && page("tel:1").link == nil, "a host can only link to a web page")
+    }
+
+    /// The host types an id once: the same words sent again must keep it, other words must not.
+    @Test func aMessageIsTheSameOnlyWhenItSaysTheSame() {
+        let m = Message(seen: "f", key: nil, text: "go")
+        #expect(m.same(Message(seen: "f", key: nil, text: "go")))
+        for other in [Message(seen: "g", key: nil, text: "go"), Message(seen: "f", key: "1", text: nil), Message(seen: "f", key: nil, text: "stop")] { #expect(!m.same(other)) }
     }
 
     @Test func aSuggestionSaysHowOftenYouPickedIt() {
