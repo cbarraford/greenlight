@@ -2012,15 +2012,16 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     check("pane: a plain shell cds itself into the folder, as tmux skips -c once its server's own cwd is gone",
           attach.hasSuffix(" " + shellQuote("cd '") + "\"$q\"" + shellQuote("' || cd; ") + shellQuote("exec $SHELL -l"))
           && attach.contains(#"q=$(printf %s "$PWD" | sed "s/'/'\\\\''/g" && printf x); q=${q%x}; h=$(printf %s "$f" | sed "s/'/'\\\\''/g" && printf x); h=${h%x}; "#))
-    do {  // a login shell that isn't POSIX still runs the pane's command (no tmux on this PATH: the plain-shell branch)
-        let p = Process(), out = Pipe()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-        p.arguments = ["-i", "SHELL=/bin/tcsh", "PATH=/usr/bin:/bin", "HOME=\(NSTemporaryDirectory())", "TMPDIR=\(NSTemporaryDirectory())", "/bin/sh", "-c",
-                       App.goCmd("$1") + shellQuote("X='a b'; echo \"got $X\" 2>/dev/null")]
-        p.standardOutput = out; p.standardError = out; p.standardInput = FileHandle.nullDevice
-        try? p.run()
-        let said = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self); p.waitUntilExit()
-        check("pane: a tcsh or fish user's pane runs its agent's command", said.contains("got a b"))
+    do {  // a login shell that isn't POSIX (or is unset) still runs paneCmd's plain-shell command (goNoTmux)
+        let runNoTmux = delegate.paneCmd(session: "mc-odd", cwd: NSTemporaryDirectory(), on: "local", run: "X='a b'; echo \"got $X $GREENLIGHT_SESSION\" 2>/dev/null")
+            .replacingOccurrences(of: App.fastPathPrefix, with: "")
+            .replacingOccurrences(of: "command -v tmux", with: "false")
+        let tcshPane = Subprocess.runBounded(exe: "/usr/bin/env",
+            args: ["-i", "SHELL=/bin/tcsh", "PATH=/usr/bin:/bin", "HOME=\(NSTemporaryDirectory())", "TMPDIR=\(NSTemporaryDirectory())", "/bin/sh", "-c", runNoTmux], timeout: 10)
+        let unsetPane = Subprocess.runBounded(exe: "/usr/bin/env",
+            args: ["-i", "PATH=/usr/bin:/bin", "HOME=\(NSTemporaryDirectory())", "TMPDIR=\(NSTemporaryDirectory())", "/bin/sh", "-c", runNoTmux], timeout: 10)
+        check("pane: a tcsh/fish or unset-SHELL pane runs paneCmd's agent command via goNoTmux",
+              tcshPane.stdout.contains("got a b mc-odd") && unsetPane.stdout.contains("got a b mc-odd"))
     }
     let beside = delegate.paneCmd(session: "mc-new", cwd: "/w/agent", on: "local", from: "mc-src")
     let ask = beside.range(of: "d=$(\(App.tmux) display-message -p -t '=mc-src:' '#{pane_current_path}' 2>/dev/null && printf x)")
@@ -2411,19 +2412,18 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
         check("paneLaunch: remote muxed pane runs /usr/bin/ssh directly over muxSocket with sh -c (no $SHELL -lc)",
               mux.exe == "/usr/bin/ssh" && mux.args.contains("-S") && mux.args.contains(s1)
               && mux.args.contains("ControlMaster=no") && mux.args.contains("ControlPersist=no")
-              && (mux.args.last ?? "").hasPrefix("exec sh -c ") && !(mux.args.last ?? "").contains("$SHELL -lc"))
+              && (mux.args.last ?? "").hasPrefix("exec /bin/sh -c ") && !(mux.args.last ?? "").contains("$SHELL -lc"))
 
-        // A host's login shell reads the whole line first, and fish reads `\\\\` and `\\'` inside single quotes as escapes
+        // A host's login shell reads the whole line first: remoteShWrap keeps quotes, backslashes, ! and newlines out of it
         let odd = "a=1; printf '%s|' \"$a\" $((a+1)) 'it'\\''s' 'a\\\\b' 'x\\'", shells = ["/bin/sh", "/bin/zsh", "/bin/tcsh", "/opt/homebrew/bin/fish"].filter { FileManager.default.isExecutableFile(atPath: $0) }
-        check("shLine: sh runs the command whatever the login shell (\(shells.count) here), and no quoted part holds a backslash",
-              shells.allSatisfy { Subprocess.runBounded(exe: $0, args: ["-c", shLine(odd)], timeout: 10).stdout == "1|2|it's|a\\\\b|x\\|" }
-              && shLine("a\\'b") == "exec sh -c 'a'\\\\''\\''b'"
-              && [mux.args.last ?? "", remoteArgv("printf 'a\\n'", on: "box").1.last ?? ""].allSatisfy { $0.hasPrefix("exec sh -c '") && !$0.contains("\\n") })
+        check("remoteShWrap: sh runs the command whatever the login shell (\(shells.count) here), and no backslash or newline reaches it",
+              shells.allSatisfy { Subprocess.runBounded(exe: $0, args: ["-c", remoteShWrap(odd)], timeout: 10).stdout == "1|2|it's|a\\\\b|x\\|" }
+              && [mux.args.last ?? "", remoteArgv("printf 'a\\n'", on: "box").1.last ?? ""].allSatisfy { $0.hasPrefix("exec /bin/sh -c '") && !$0.contains("\\") && !$0.contains("\n") })
 
         let dirLaunch = delegate.paneLaunch(session: "mc-fast3", cwd: "/w/a", on: "box", muxSocket: nil)
-        check("paneLaunch: remote direct fallback uses ControlPath=none and exec sh -c",
+        check("paneLaunch: remote direct fallback uses ControlPath=none and exec /bin/sh -c",
               dirLaunch.exe == "/usr/bin/ssh" && dirLaunch.args.contains("ControlPath=none")
-              && dirLaunch.args.contains("ControlMaster=no") && (dirLaunch.args.last ?? "").hasPrefix("exec sh -c "))
+              && dirLaunch.args.contains("ControlMaster=no") && (dirLaunch.args.last ?? "").hasPrefix("exec /bin/sh -c "))
 
         let dArgs = SshMux.directArgs(host: "box", devArgs: ["-o", "ProxyCommand=nc -U x"], remoteCmd: "exec sh -c true")
         let ctIdx = dArgs.firstIndex(of: "ConnectTimeout=10")
@@ -2484,7 +2484,7 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
               spec?.exe == "/usr/bin/ssh" && (spec?.args.contains("-T") ?? false)
               && (spec?.args.contains("BatchMode=yes") ?? false) && (spec?.args.contains("ClearAllForwardings=yes") ?? false)
               && (spec?.args.contains("ServerAliveInterval=5") ?? false)
-              && (spec?.args.last ?? "").contains("term_bridge.py"))
+              && (remoteShUnwrap(spec?.args.last ?? "") ?? "").contains("term_bridge.py"))
     }
 
     // 15. Host resource metrics merge, parsing, Core sync, and level classification (#5)

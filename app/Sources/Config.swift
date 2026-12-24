@@ -255,7 +255,7 @@ extension WKWebView {
 /// The process that runs a command where greenlight lives: a login shell here (so PATH and the user's exported tokens reach
 /// glab/gh/orca and the agents), or ssh (via ControlMaster when `muxSocket` is ready).
 /// Under --uitest/--selftest/--attachtest on local host, use plain `/bin/sh -c` so profile path_helper cannot reorder stub or Homebrew binaries on PATH.
-private let nonPosixShells: Set<String> = ["fish", "csh", "tcsh", "nu", "xonsh"]
+let nonPosixShells: [String] = ["fish", "csh", "tcsh", "nu", "xonsh"]
 
 func posixLoginShell() -> String {
     let sh = ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh"
@@ -288,13 +288,29 @@ func findPython(_ remote: String, dirs: [String] = SetupFacts.dirs, apple: Strin
         + "if [ -x \"$gl_p/python3\" ]; then PATH=\"$gl_p:$PATH\"; export PATH; break; fi; done;; esac; "
 }
 
+private let remoteShBootstrap = #"exec /bin/sh -c '_gl=$(printf %s "$1" | base64 -d 2>/dev/null || printf %s "$1" | base64 -D) && { shift; eval "$_gl"; }' gl '"#
+
+/// Wraps a POSIX sh command for `ssh` so any remote login shell (sh, bash, zsh, fish, csh, tcsh, nu, xonsh) runs it intact:
+/// only single-quoted ASCII with no `'`, `\`, `!`, or newlines reaches the login shell, and stdin stays untouched.
+func remoteShWrap(_ cmd: String) -> String {
+    remoteShBootstrap + Data(cmd.utf8).base64EncodedString() + "'"
+}
+
+/// Decodes a `remoteShWrap` command back to its original POSIX sh text (used by tests).
+func remoteShUnwrap(_ wrapped: String) -> String? {
+    guard wrapped.hasPrefix(remoteShBootstrap), wrapped.hasSuffix("'") else { return nil }
+    let b64 = String(wrapped.dropFirst(remoteShBootstrap.count).dropLast())
+    guard let data = Data(base64Encoded: b64) else { return nil }
+    return String(data: data, encoding: .utf8)
+}
+
 func remoteArgv(_ remote: String, on host: String = host, muxSocket: String? = nil) -> (String, [String]) {
     if host.isEmpty || host == "local" {
         if uitest || selftest { return ("/bin/sh", ["-c", remote]) }
         if waitsForSetup(remote) { return ("/bin/sh", ["-c", "echo \"greenlight: this Mac isn't set up yet: Help > Set Up Greenlight\" >&2; exit 1"]) }
         return (posixLoginShell(), ["-lc", localBackendPrefix() + findPython(remote) + protocolGate(remote, on: host) + remote])
     }
-    let remote = "exec sh -c " + shellQuote(protocolGate(remote, on: host) + remote)  // sshd hands it to the login shell there: fish and tcsh can't read `VAR=x cmd`
+    let remote = remoteShWrap(protocolGate(remote, on: host) + remote)
     if let muxSocket {
         return (sshBin, SshMux.rpcArgs(host: host, sockPath: muxSocket, devArgs: devSsh(host), remoteCmd: remote))
     }

@@ -1,4 +1,5 @@
 """Unit tests for scripts/uitest.py (cross-platform: RPC framing, session lifecycle, CLI, fixtures)."""
+import base64
 import contextlib
 import json
 import os
@@ -695,6 +696,18 @@ def test_dual_host_ssh_shim_toggles_and_host_allowlist(tmp_path):
     assert ok_r.returncode == 0 and ok_r.stdout == remote_home
     ok_l = subprocess.run([ssh_bin, "@local", "printf '%s' \"$GREENLIGHT_HOME\""], capture_output=True, text=True)
     assert ok_l.returncode == 0 and ok_l.stdout == str(home)
+
+    # Wrapped remoteShWrap (base64) and legacy `exec sh -c` forms unwrap and rewrite local GREENLIGHT_HOME; malformed wrapper doesn't crash shim
+    inner_cmd = f"GREENLIGHT_HOME={uitest.shlex.quote(str(home))} printf '%s' \"$GREENLIGHT_HOME\""
+    b64_payload = base64.b64encode(inner_cmd.encode()).decode()
+    wrapped_b64 = f"exec /bin/sh -c '_gl=$(printf %s \"$1\" | base64 -d 2>/dev/null || printf %s \"$1\" | base64 -D) && {{ shift; eval \"$_gl\"; }}' gl '{b64_payload}'"
+    ok_b64 = subprocess.run([ssh_bin, uitest.DUAL_HOST_REMOTE, wrapped_b64], capture_output=True, text=True)
+    assert ok_b64.returncode == 0 and ok_b64.stdout == remote_home, (ok_b64.stdout, ok_b64.stderr)
+    wrapped_plain = f"exec sh -c {uitest.shlex.quote(inner_cmd)}"
+    ok_plain = subprocess.run([ssh_bin, uitest.DUAL_HOST_REMOTE, wrapped_plain], capture_output=True, text=True)
+    assert ok_plain.returncode == 0 and ok_plain.stdout == remote_home, (ok_plain.stdout, ok_plain.stderr)
+    bad_wrap = subprocess.run([ssh_bin, uitest.DUAL_HOST_REMOTE, "exec sh -c 'oops"], capture_output=True, text=True)
+    assert bad_wrap.returncode != 0 and "Traceback" not in bad_wrap.stderr
 
     # Non-fixture host is refused offline (never touches real SSH or network)
     denied = subprocess.run([ssh_bin, "prod.example.invalid", "echo hi"], capture_output=True, text=True)

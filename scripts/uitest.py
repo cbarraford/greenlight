@@ -496,7 +496,7 @@ print("[]")
 """
 
 _SSH_SHIM_SRC = """#!/usr/bin/env python3
-import os, re, shlex, signal, subprocess, sys, time
+import base64, os, re, shlex, signal, subprocess, sys, time
 from pathlib import Path
 
 LOCAL_HOME = __LOCAL_HOME__
@@ -540,9 +540,17 @@ def _mode() -> str:
 
 
 def _rewrite_remote(cmd: str, target_home: str, target_tmux: str) -> str:
-    words = shlex.split(cmd) if cmd.startswith("exec sh -c ") else []
-    if len(words) == 4:  # remoteArgv's wrap, for hosts whose login shell is fish or tcsh
+    try:
+        words = shlex.split(cmd) if cmd.startswith(("exec sh -c ", "exec /bin/sh -c ")) else []
+    except ValueError:
+        words = []
+    if len(words) == 4:
         cmd = words[3]
+    elif len(words) == 6 and words[4] == "gl" and "base64" in words[3]:
+        try:
+            cmd = base64.b64decode(words[5], validate=True).decode("utf-8")
+        except (ValueError, UnicodeDecodeError):
+            pass
     # at the start, or after the app's version check (protocolGate), which goes before them
     pat = r"(^|; )(?:\\s*(?:GREENLIGHT_HOME|GREENLIGHT_TMUX_SOCKET)=(?:'[^']*'|\\"[^\\"]*\\"|\\S+))+"
     body = re.sub(pat, r"\\1", cmd).lstrip()

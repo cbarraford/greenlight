@@ -2385,13 +2385,15 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     static let freshMark = "\\033]6973;greenlight-fresh\\007"
     /// Runs `arg` (which reads $1, the text that follows) in the user's login shell, then leaves them in it. fish has no $1 and
     /// tcsh no `trap : INT`: sh runs it there (as term_bridge._run_shell_cmd).
-    static func goCmd(_ arg: String) -> String {
-        let body = "trap : INT; eval \"\(arg)\"; exec $SHELL -l"
-        return "exec /bin/sh -c " + shellQuote("case \"${SHELL##*/}\" in fish|csh|tcsh|nu|xonsh) \(body);; *) exec $SHELL -lic \(shellQuote(body)) greenlight \"$1\";; esac") + " greenlight "
+    static func goCmd(_ arg: String, env: String = "") -> String {
+        let sh = #""${SHELL:-/bin/sh}""#, body = "trap : INT; eval \"\(arg)\"; exec \(sh) -l"
+        let odd = (nonPosixShells + [#""""#]).joined(separator: "|")
+        let prefix = env.isEmpty ? "exec " : "exec env \(env) "
+        return "\(prefix)/bin/sh -c " + shellQuote("case \"${SHELL##*/}\" in \(odd)) \(body);; *) exec \(sh) -lic \(shellQuote(body)) greenlight \"$1\";; esac") + " greenlight "
     }
     func paneCmd(session: String, cwd: String, on host: String, run: String = "", from: String = "", hooksHost: String? = nil) -> String {
         let envArgs = "GREENLIGHT_SESSION=\(shellQuote(session)) GREENLIGHT_TMUX_SOCKET=\(shellQuote(tmuxSocketName))"
-        let go = App.goCmd, goNoTmux = { (arg: String) in "exec env \(envArgs) " + App.goCmd(arg).dropFirst("exec ".count) }
+        let go = { App.goCmd($0) }, goNoTmux = { App.goCmd($0, env: envArgs) }
         let inner = App.fastPathPrefix + (cwd.isEmpty ? "cd; " : "cd \(shellQuote(cwd)) 2>/dev/null || cd; ")
             // a Mac's server starts from launchd, outside this app's coalition (a Force Quit kills the coalition): tmux_server.py.
             // rc 3: a server holds the socket but doesn't answer, and start-server would put a second one on it, orphaning every
@@ -2420,14 +2422,14 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             + " " + shellQuote("cd '") + "\"$q\"" + shellQuote("' || cd; ")
             + (run.isEmpty ? shellQuote("exec $SHELL -l") : shellQuote(go("$(command cat \"$1\" 2>/dev/null && command rm -f \"$1\")") + "'") + "\"$h\"" + shellQuote("'"))
         if host.isEmpty || host == "local" { return inner }
-        return "exec ssh -qt -o ControlMaster=no -o ControlPath=none -o ServerAliveInterval=15 \((devSsh(host) + ["--", host]).map(shellQuote).joined(separator: " ")) \(shellQuote(shLine(inner)))"
+        return "exec ssh -qt -o ControlMaster=no -o ControlPath=none -o ServerAliveInterval=15 \((devSsh(host) + ["--", host]).map(shellQuote).joined(separator: " ")) \(shellQuote(remoteShWrap(inner)))"
     }
     /// Direct binary + argv for `Pty.start(exe:args:)`: skips both local and remote outer login shells,
     /// and routes remote panes over `muxSocket` when `SshMux` has a warm ControlMaster ready.
     func paneLaunch(session: String, cwd: String, on host: String, run: String = "", from: String = "", muxSocket: String? = nil) -> (exe: String, args: [String]) {
         let inner = paneCmd(session: session, cwd: cwd, on: "local", run: run, from: from, hooksHost: host)
         if host.isEmpty || host == "local" { return ("/bin/sh", ["-c", inner]) }
-        let remote = shLine(inner)
+        let remote = remoteShWrap(inner)
         if let muxSocket { return (sshBin, SshMux.slaveArgs(host: host, sockPath: muxSocket, devArgs: devSsh(host), remoteCmd: remote)) }
         return (sshBin, SshMux.directArgs(host: host, devArgs: devSsh(host), remoteCmd: remote))
     }

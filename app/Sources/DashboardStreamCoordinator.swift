@@ -281,10 +281,11 @@ final class DashboardStreamCoordinator {
 
     /// Why `h`'s stream couldn't start, from its exit code. nil: it ran and then ended (a drop, a restart).
     static func streamFailure(_ h: String, _ rc: Int32, bundled: Bool = bundledBackend != nil) -> String? {
-        let name = hostDisplayName(h), code = hostPaths(for: h).code, cloned = bundled ? nil : "git -C \(code) pull"
+        let name = hostDisplayName(h), code = hostPaths(for: h).code
+        let safeCode = !code.isEmpty && code.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || "~_./+-".contains($0)) } ? code : shellPath(code)
         switch rc {
         case 255 where !isLocalHost(h): return "Can’t reach \(name) over ssh. Check that it’s on, and that ssh connects in a terminal without asking anything."
-        case misfit: return "This app and the Greenlight on \(name) are different versions. " + (cloned.map { "Update both: “\($0)” there, and a new app/build.sh on this Mac." } ?? "Help › Set Up Greenlight says which one to update.")
+        case misfit: return "This app and the Greenlight on \(name) are different versions. " + (bundled ? "Help › Set Up Greenlight says which one to update." : "Update both: “git -C \(safeCode) pull” there, and a new app/build.sh on this Mac.")
         case 2: return "Greenlight isn’t in \(code) on \(name). " + (bundled ? "Help › Set Up Greenlight installs it." : "Clone it there, as the README’s Quick start does.")
         case 127: return "There’s no python3 on \(name). Install Python 3.12 or newer there."
         default: return nil
