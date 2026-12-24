@@ -205,6 +205,23 @@ func runPaletteOfflineUnitTests(check: (String, Bool) -> Void) {
               .openWorkspace(path: "/w/acme/fix-login", newSet: false, split: true),
           ])
 
+    do {  // an input method is composing (Japanese, Chinese…): ↵, ↑↓ and Esc pick and close its candidates, not the palette's rows
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 100, height: 40), styleMask: [.titled], backing: .buffered, defer: false)
+        w.isReleasedWhenClosed = false
+        let tv = NSTextView(frame: NSRect(x: 0, y: 0, width: 100, height: 40))
+        w.contentView = tv; w.makeFirstResponder(tv)
+        model.reset(items: items, actionsMode: false)
+        let ret = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: w.windowNumber,
+                                   context: nil, characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: UInt16(kVK_Return))
+        executed.removeAll()
+        tv.setMarkedText("にほん", selectedRange: NSRange(location: 3, length: 0), replacementRange: NSRange(location: NSNotFound, length: 0))
+        let composing = ret.map { $0.window === w && !model.handleKey($0) } ?? false, nothingRan = executed.isEmpty
+        tv.unmarkText()
+        let after = ret.map { model.handleKey($0) } ?? false
+        w.close()
+        check("palette leaves the keys to an input method while it composes", composing && nothingRan && after && executed.count == 1)
+    }
+
     // 9. Panel geometry matches DESIGN.md §10.15 (880pt with preview, drops to 640pt when narrow, 20% from top).
     let wideHost = NSRect(x: 100, y: 100, width: 1200, height: 800)
     let screen = NSRect(x: 0, y: 0, width: 1440, height: 900)
@@ -522,6 +539,21 @@ func runPaletteOfflineUnitTests(check: (String, Bool) -> Void) {
     check("palette transcripts: model triggers async search, clears stale hits/selection on change, merges in All, isolates in Transcripts, and disables DWIM",
           triggeredAllSearch && promotedInAll && cmdEnterResumed && localWinsTopHit
           && staleClearedOnQueryChange && recentTriggered && noDwimInTranscriptScope)
+
+    trModel.transcriptFailed = ["devbox"]
+    let saysWhere = trModel.transcriptFailure == "Couldn't search transcripts on devbox."
+    trModel.query = "another-phrase"
+    check("palette transcripts: a host that couldn't be searched is named until the next search", saysWhere && trModel.transcriptFailure.isEmpty)
+
+    // Two repositories can each have a workspace of the same name: both are listed
+    let twins = PaletteBuilder.buildItems(
+        pucks: [["name": "main", "path": "/w/a/main", "repo": "acme/a", "branch": "main", "state": "working", "host": "devbox"]],
+        treesObj: ["trees": [["name": "main", "path": "/w/a/main", "project": "acme/a", "branch": "main", "host": "devbox"],
+                             ["name": "main", "path": "/w/b/main", "project": "acme/b", "branch": "main", "host": "devbox"]]],
+        termSnap: nil, sshHosts: [], primaryHost: "devbox", localHostLabel: "this Mac", savedProjects: [], forwardedPorts: [], currentFloor: "center",
+        settingsMac: [], settingsGl: []
+    ).filter { $0.kind == .ws }
+    check("palette lists both of two workspaces that share a name", Set(twins.compactMap(\.wsPath)) == ["/w/a/main", "/w/b/main"])
 
     // Dual-host path collision + production `_runHost` matching:
     // - Production pucks carry a machine display name in `"host"` (e.g. "MacBook-Pro.local") and routing host in `"_runHost"`

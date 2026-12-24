@@ -177,6 +177,9 @@ struct PaletteTranscriptHit: Equatable, Sendable {
 }
 
 struct PaletteItem: Identifiable, Equatable, Sendable {
+    /// The row in words, for VoiceOver.
+    var spoken: String { [title, subtitle, statusLabel ?? "", sideNote].filter { !$0.isEmpty }.joined(separator: ", ") }
+
     let id: String
     let kind: PaletteKind
     let group: String
@@ -886,8 +889,8 @@ enum PaletteBuilder {
             let path = p["path"] as? String ?? ""
             let name = p["name"] as? String ?? ""
             if !path.isEmpty { seenWsPaths.insert(path) }
-            if !name.isEmpty { seenWsNames.insert(name) }
-            wsRecords.append((p, (!path.isEmpty ? treeByPath[path] : nil) ?? (!name.isEmpty ? treeByName[name] : nil)))
+            if path.isEmpty && !name.isEmpty { seenWsNames.insert(name) }  // two repositories can each have a "main": the name only stands in for a missing path
+            wsRecords.append((p, !path.isEmpty ? treeByPath[path] : treeByName[name]))
         }
         for t in visibleTrees {
             let path = t["path"] as? String ?? ""
