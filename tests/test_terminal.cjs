@@ -5660,6 +5660,11 @@ test("auto-reconnect: exit 255 backoff is not reset by ssh stderr, resets on TMU
   await page.evaluate(id => term.exited(id, 255), o.id);
   await page.evaluate(() => term.networkUp());
   assert.equal((await posts(page, "open")).filter(m => m.session === o.session).length, 3, "networkUp reconnects dead panes immediately");
+  await page.evaluate(id => { panes.get(id).reconnN = RECONN_MAX_TRIES; term.exited(id, 255) }, o.id);
+  await page.clock.runFor(120000);
+  assert.equal((await posts(page, "open")).filter(m => m.session === o.session).length, 3, "out of tries: it waits for a key, or for the host");
+  await page.evaluate(() => term.networkUp());
+  assert.equal((await posts(page, "open")).filter(m => m.session === o.session).length, 4, "the host is back (App.onHostBack): a pane out of tries reconnects too");
   await page.clock.resume();
 });
 
