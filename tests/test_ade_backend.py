@@ -104,13 +104,15 @@ def test_dispatch_maps_orca_flags_to_the_contract(home):
     ade.dispatch(b, "worktree", "set", "--worktree", "id:/w", "--comment", "Ship it")
     ade.dispatch(b, "worktree", "set", "--worktree", "id:/w", "--display-name", "x")  # no comment: no goal change
     assert ade.dispatch(b, "worktree", "rm", "--worktree", "id:/w", "--force") == {"removed": "/w"}
+    assert ade.dispatch(b, "worktree", "remove", "--worktree", "id:/w") == {"removed": "/w"}
     ade.dispatch(b, "worktree", "create", "--repo", "id:/r", "--name", "feat", "--base-branch", "main",
                  "--comment", "Goal", "--agent", "claude", "--prompt", "brief")
     ade.dispatch(b, "worktree", "create", "--repo", "/r", "--name", "bare")
     ade.dispatch(b, "repo", "list")
     assert calls == [
         ("worktrees", (), {}), ("terminals", (), {}), ("read", ("%1", "30"), {}), ("send", ("%1", "--weird", True), {}),
-        ("launch", ("/w", "codex", "go"), {}), ("set_goal", ("/w", "Ship it"), {}), ("remove", ("/w",), {"force": True}),
+        ("launch", ("/w", "codex", "go"), {}), ("set_goal", ("/w", "Ship it"), {}),
+        ("remove", ("/w",), {"force": True}), ("remove", ("/w",), {"force": False}),
         ("create", ("/r", "feat", "main", "Goal", "claude", "brief"), {}), ("create", ("/r", "bare", None, "", None, ""), {}),
         ("repos", (), {})]
     with pytest.raises(RuntimeError, match="no fake equivalent"):

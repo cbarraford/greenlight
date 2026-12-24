@@ -188,8 +188,10 @@ def _read_cli_caps() -> dict[str, bool]:
 def _takes_flag(b, flag, sub=""):
     """Whether the CLI at `b` (or its subcommand `sub`) lists `flag` in its --help (cached on disk by binary mtime+size)."""
     key = _cli_cap_key(b, f"{sub} {flag}" if sub else flag)
-    caps = _read_cli_caps() if key else {}
-    if key and isinstance(caps.get(key), bool):
+    if not key:
+        return False
+    caps = _read_cli_caps()
+    if isinstance(caps.get(key), bool):
         return caps[key]
     try:
         res = subprocess.run([b, *([sub] if sub else []), "--help"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15, check=False)

@@ -311,35 +311,85 @@ func invalidateSshHostsCache() {
     sshHostsLock.lock(); sshHostsCache = SshHostsCache(); sshHostsLock.unlock()
 }
 
+private func isRegularFile(_ path: String) -> Bool {
+    var st = stat()
+    return stat(path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFREG
+}
+
+private func isDirectory(_ path: String) -> Bool {
+    var st = stat()
+    return stat(path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR
+}
+
+private func sshConfigTokens(_ line: Substring) -> [String] {
+    var out = [String](), cur = "", inToken = false, inQuote = false, escaped = false
+    for ch in line {
+        if escaped { cur.append(ch); inToken = true; escaped = false; continue }
+        if inQuote {
+            if ch == "\"" { inQuote = false } else if ch == "\\" { escaped = true } else { cur.append(ch) }
+            continue
+        }
+        if ch == "#" { break }
+        if ch == "\"" { inQuote = true; inToken = true; continue }
+        if ch == "\\" { escaped = true; continue }
+        if ch == " " || ch == "\t" || (out.isEmpty && ch == "=") {
+            if inToken { out.append(cur); cur = ""; inToken = false }
+        } else {
+            cur.append(ch); inToken = true
+        }
+    }
+    if inToken { out.append(cur) }
+    return out
+}
+
 /// The terminal sidebar's Hosts: ~/.ssh/config's Host names, minus wildcards, git hosts and the -ts (Tailscale) twin of a listed host.
 /// Follows `Include`. Cached in memory keyed on each file's `(ino, mtime_ns, size)` to avoid repeated synchronous disk reads on MainActor.
 func sshHosts(configPath: String = NSHomeDirectory() + "/.ssh/config") -> [String] {
     func stamp(_ p: String) -> String { fileStatKey(p).map { "\($0)" } ?? "" }
-    sshHostsLock.lock()
-    if sshHostsCache.loaded && sshHostsCache.path == configPath && sshHostsCache.keys.allSatisfy({ stamp($0.key) == $0.value }) {
-        let hit = sshHostsCache.hosts
-        sshHostsLock.unlock()
-        return hit
+    func globMatches(_ pattern: String) -> [String] {
+        var g = glob_t()
+        defer { globfree(&g) }
+        guard glob(pattern, 0, nil, &g) == 0, let paths = g.gl_pathv else { return [] }
+        return (0..<Int(g.gl_pathc)).compactMap { paths[$0].map { String(cString: $0) } }
     }
+    sshHostsLock.lock()
+    let cached = (sshHostsCache.loaded && sshHostsCache.path == configPath)
+        ? (keys: sshHostsCache.keys, hosts: sshHostsCache.hosts) : nil
     sshHostsLock.unlock()
+    if let cached, cached.keys.allSatisfy({ stamp($0.key) == $0.value }) {
+        return cached.hosts
+    }
     var names = [String](), keys = [String: String]()
+    let baseDir = (configPath as NSString).deletingLastPathComponent
+    func trackGlobDirs(_ pattern: String) {
+        var dir = (pattern as NSString).deletingLastPathComponent
+        while dir.contains("*") || dir.contains("?") || dir.contains("[") {
+            for m in globMatches(dir) where isDirectory(m) { keys[m] = stamp(m) }
+            let up = (dir as NSString).deletingLastPathComponent
+            if up == dir { break }
+            dir = up
+        }
+        keys[dir] = stamp(dir)  // a file or folder added here later
+    }
     func read(_ path: String, depth: Int) {
         keys[path] = stamp(path)
+        guard isRegularFile(path) else { return }
         for l in ((try? String(contentsOfFile: path, encoding: .utf8)) ?? "").split(whereSeparator: \.isNewline) {
-            let w = l.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
-            if w.first?.lowercased() == "include", depth < 16 {  // ssh's own limit; a relative path is from ~/.ssh
-                for raw in w.dropFirst() {
-                    let q = (raw.trimmingCharacters(in: CharacterSet(charactersIn: "\"")) as NSString).expandingTildeInPath
-                    let p = q.hasPrefix("/") ? q : (configPath as NSString).deletingLastPathComponent + "/" + q
-                    let folder = (p as NSString).deletingLastPathComponent
-                    keys[folder] = stamp(folder)  // a file added to it later
-                    var g = glob_t()
-                    defer { globfree(&g) }
-                    guard glob(p, 0, nil, &g) == 0 else { continue }
-                    for i in 0..<Int(g.gl_pathc) { if let c = g.gl_pathv[i], case let f = String(cString: c), keys[f] == nil { read(f, depth: depth + 1) } }
+            let w = sshConfigTokens(l)
+            guard let kw = w.first?.lowercased() else { continue }
+            if kw == "include", depth < 16 {  // ssh's own limit; a relative path is from ~/.ssh
+                for raw in w.dropFirst() where !raw.isEmpty {
+                    let q = (raw as NSString).expandingTildeInPath
+                    let p = q.hasPrefix("/") ? q : baseDir + "/" + q
+                    trackGlobDirs(p)
+                    for f in globMatches(p) where keys[f] == nil {
+                        keys[(f as NSString).deletingLastPathComponent] = stamp((f as NSString).deletingLastPathComponent)
+                        read(f, depth: depth + 1)
+                    }
                 }
+                continue
             }
-            guard w.first?.lowercased() == "host" else { continue }
+            guard kw == "host" else { continue }
             for n in w.dropFirst() where !names.contains(n) && !n.hasPrefix("git") && n.range(of: #"^\w[\w.-]{0,63}$"#, options: .regularExpression) != nil { names.append(n) }
         }
     }
