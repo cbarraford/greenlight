@@ -547,3 +547,45 @@ def test_doctor_self_update_records_unexpected_errors(monkeypatch):
     got = []
     diag._doctor_self_update(lambda name, ok, **kw: got.append({"check": name, "ok": ok, **kw}))
     assert got == [{"check": "self_update", "ok": None, "err": "RuntimeError"}]
+
+
+def test_doctor_reports_a_deploy_that_failed_until_one_works(git_skill):
+    origin, skill = git_skill
+    _commit(origin, "theirs\n", "incoming")
+    (skill / "incoming").write_text("mine\n")  # untracked, so only the merge itself can tell
+    with pytest.raises(update.UpdateError):
+        update.deploy(wait=1)
+    assert update.self_update_status() == "deploy_failed" and (skill / "incoming").read_text() == "mine\n"
+    (skill / "incoming").unlink()
+    assert update.deploy(wait=1)["did"] == "deployed" and update.self_update_status() == "ok"
+    _git_at(skill, "remote", "set-url", "origin", str(origin) + "-gone")
+    with pytest.raises(update.UpdateError):
+        update.deploy(wait=1)
+    assert update.self_update_status() == "deploy_failed"
+    # a failure under another setting says nothing about this one
+    (diag.home() / "deploy.json").write_text(json.dumps({"source": "/elsewhere", "ref": "origin/main", "failed": "git"}))
+    assert update.self_update_status() == "ok"
+    (diag.home() / "deploy.json").write_text("[")
+    assert update.self_update_status() == "ok"
+
+
+def test_a_busy_tick_keeps_the_last_deploy_outcome(git_skill, monkeypatch):
+    def fails(reason):
+        def _deploy(*_a):
+            raise update.UpdateError(reason)
+        monkeypatch.setattr(update, "_deploy", _deploy)
+        with pytest.raises(update.UpdateError):
+            update.deploy(wait=1)
+        return update.self_update_status()
+
+    assert fails("busy") == "ok"
+    assert fails("smoke") == "deploy_failed"
+    assert fails("busy") == "deploy_failed"
+
+
+def test_doctor_names_a_ref_with_no_remote_and_a_source_it_cannot_resolve(git_skill):
+    _origin, skill = git_skill
+    for source, ref, state in ((str(skill), "main", "no_remote"), ("~no-such-user-here/skill", "origin/main", "git"),
+                               ("a\0b", "origin/main", "git")):
+        (diag.home() / "config.json").write_text(json.dumps({"self_update": {"source": source, "ref": ref}}))
+        assert update.self_update_status() == state, source

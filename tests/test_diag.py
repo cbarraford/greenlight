@@ -1507,6 +1507,36 @@ def test_doctor_names_an_automations_file_nothing_can_read(diag_env):
     assert {"check": "auto_timer", "ok": False, "state": "missing"} in diag.doctor(quick=True)["checks"]
 
 
+def test_doctor_survives_an_automations_file_it_may_not_open(diag_env, monkeypatch):
+    real = Path.read_text
+
+    def read_text(self, *a, **k):
+        if self.name == "automations.json":
+            raise PermissionError(13, "Permission denied")
+        return real(self, *a, **k)
+
+    def stat(self, *a, _real=Path.stat, **k):
+        if self.name == "automations.json":
+            raise PermissionError(13, "Permission denied")
+        return _real(self, *a, **k)
+
+    monkeypatch.setattr(Path, "read_text", read_text)
+    monkeypatch.setattr(Path, "stat", stat)
+    assert {"check": "automations_json", "ok": False, "state": "invalid"} in diag.doctor(quick=True)["checks"]
+
+
+def test_doctor_checks_the_timer_when_only_self_update_needs_it(diag_env):
+    def timer():
+        return next((c for c in diag.doctor(quick=True)["checks"] if c["check"] == "auto_timer"), None)
+
+    assert timer() is None  # nothing on a schedule
+    (diag_env / "config.json").write_text(json.dumps({"self_update": {"source": "/x"}}))
+    assert timer() == {"check": "auto_timer", "ok": False, "state": "missing"}
+    (diag_env / "auto").mkdir(exist_ok=True)
+    (diag_env / "auto" / "last_tick").touch()
+    assert timer()["ok"] is True
+
+
 def test_doctor_with_fixes_covers_scheduler_and_self_update_states():
     checks = [
         {"check": "tick_driver", "ok": False, "state": "none"},
@@ -1520,7 +1550,9 @@ def test_doctor_with_fixes_covers_scheduler_and_self_update_states():
     for state, needle in (
         ("dirty", "stash"),
         ("diverged", "save any local commits"),
-        ("branch", "correct self_update.ref"),
+        ("branch", "origin/<your branch>"),
+        ("no_remote", "origin/<branch>"),
+        ("deploy_failed", "update.py deploy"),
         ("other_checkout", "self_update.source"),
         ("git", "self_update.ref"),
         ("versions", "managed by the app"),

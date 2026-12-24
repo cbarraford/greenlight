@@ -721,7 +721,7 @@ _FIX = {  # what to run or do about a failed setup check; fixed text only, never
     "disk": "free up some disk space",
     "home_writable": "make ~/.greenlight (or $GREENLIGHT_HOME) writable by you",
     "auto_timer": "python3 scripts/auto.py install (on Linux also loginctl enable-linger, or the timer stops when you log out)",
-    "automations_json": "fix the JSON in ~/.greenlight/automations.json, or move the file aside: no automation runs until you do",
+    "automations_json": "fix automations.json in ~/.greenlight (or $GREENLIGHT_HOME), or move it aside and add your automations again: none run until then",
     "tick_driver": "run python3 scripts/microtick.py watch; or turn on (or add) an automation and run python3 scripts/auto.py install",
     "microticks_overdue": "python3 scripts/auto.py install, so the timer runs them; python3 scripts/microtick.py drain runs them now",
     "stray_uitest_apps": "quit the test copies of Greenlight that an earlier test run left open",
@@ -768,11 +768,13 @@ def _agent_fix(name, state, checks):
 
 
 _SELF_UPDATE_FIX = {  # fixed text per self_update state; never anything read from this machine
-    "dirty": "stash, move to a branch, or discard your local edits in the skill's checkout (committing on the tracked branch leaves it diverged)",
+    "dirty": "in the skill's checkout, stash or discard your local edits, or commit them on another branch and switch back (committing on the tracked branch leaves it diverged)",
     "diverged": "fetch and inspect the skill's checkout, save any local commits on a branch, then realign the tracked branch so it can fast-forward to self_update.ref",
-    "branch": "switch the skill's checkout back to the branch named in self_update.ref (default: main), or correct self_update.ref in ~/.greenlight/config.json",
+    "branch": "switch the skill's checkout back to the branch named in self_update.ref (default: main), or set self_update.ref in ~/.greenlight/config.json to origin/<your branch>",
+    "no_remote": "set self_update.ref in ~/.greenlight/config.json to origin/<branch>: a ref with no remote is never fetched, so the checkout never moves",
+    "deploy_failed": "run python3 scripts/update.py deploy to see why the last update failed (the network, git access, an untracked file in the way, or a version that doesn't start); once it works, this clears",
     "other_checkout": "point self_update.source in ~/.greenlight/config.json at the skill checkout itself, or remove self_update",
-    "git": "check self_update.source and self_update.ref in ~/.greenlight/config.json (missing repo or unknown ref)",
+    "git": "check self_update.source and self_update.ref in ~/.greenlight/config.json (missing repo or unknown ref); if they are right, run python3 scripts/update.py deploy to see git's error",
     "versions": "remove self_update from ~/.greenlight/config.json (this install is managed by the app)",
     "link": "remove self_update from ~/.greenlight/config.json (a symlinked install is not updated by self_update)",
     "none": "reinstall the skill or fix self_update in ~/.greenlight/config.json",
@@ -934,19 +936,22 @@ def dead_pid_files():
     return dead
 
 
-def _doctor_timer(add, self_update_on=False):
-    """The automations, and whether the timer that runs them still ticks."""
-    f = home() / "automations.json"
-    autos: object = {}
-    if f.exists():
-        try:
-            autos = json.loads(f.read_text())
-        except (OSError, ValueError):
-            autos = None
+def _doctor_timer(add):
+    """The automations, and whether the timer that runs them (and self_update) still ticks."""
+    self_update = None
+    with contextlib.suppress(ImportError):  # diag.py runs alone too (update.py's smoke test)
+        import update
+        self_update = update.self_update_config()
+    try:
+        autos = json.loads((home() / "automations.json").read_text())
+    except FileNotFoundError:
+        autos = {}
+    except (OSError, ValueError):
+        autos = None
     if not isinstance(autos, dict):  # the tick can't read it either: nothing on a schedule runs
         add("automations_json", False, state="invalid")
         autos = {}
-    if self_update_on or any(automation_on(a) for a in autos.values()):
+    if any(automation_on(a) for a in autos.values()) or self_update:
         tick = home() / "auto" / "last_tick"
         age = time.time() - tick.stat().st_mtime if tick.exists() else None
         add("auto_timer", age is not None and age < 600, state="missing" if age is None else "stale" if age >= 600 else "fresh",
@@ -1012,9 +1017,7 @@ def doctor(quick=False):
         free = shutil.disk_usage(home() if home().exists() else Path.home()).free / 1e9
         add("disk", free > 1, free_gb=round(free, 1))
     add("home_writable", os.access(home(), os.W_OK) if home().exists() else os.access(home().parent, os.W_OK))
-    su = cfg_raw.get("self_update")
-    su_on = isinstance(su, dict) and isinstance(su.get("source"), str) and bool(su["source"].strip())
-    autos = _doctor_timer(add, self_update_on=su_on)
+    autos = _doctor_timer(add)
     if not quick:
         _doctor_self_update(add)
     dead = len(dead_pid_files())

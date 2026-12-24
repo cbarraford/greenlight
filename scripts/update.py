@@ -413,12 +413,13 @@ def _git(src: Path, *args: str, out: bool = True) -> str:
     return p.stdout.strip() if out else ""
 
 
-def _self_update_config() -> tuple[Path, str] | None:
+def self_update_config() -> tuple[Path, str] | None:
+    """config.json's self_update as (source, ref), source with its ~ as written; None when it's off."""
     conf = read_json(diag.home() / "config.json", {})
     conf = conf.get("self_update") if isinstance(conf, dict) else None
     if not (isinstance(conf, dict) and isinstance(conf.get("source"), str) and conf["source"].strip()):
         return None
-    return Path(conf["source"]).expanduser(), str(conf.get("ref") or "origin/main")
+    return Path(conf["source"]), str(conf.get("ref") or "origin/main")
 
 
 def _git_ref_target(ref: str) -> tuple[str, str, str]:
@@ -428,16 +429,39 @@ def _git_ref_target(ref: str) -> tuple[str, str, str]:
     return (remote if branch else ""), (branch or ref), (f"refs/remotes/{ref}" if branch else ref)
 
 
+def _last_deploy() -> Path:
+    return diag.home() / "deploy.json"
+
+
+def _record_deploy(cfg: tuple[Path, str], failed: str | None) -> None:
+    """What the last deploy came to, for self_update_status(): the timer runs it with nobody reading its output."""
+    with contextlib.suppress(OSError):  # a full disk never fails the deploy itself
+        write_json(_last_deploy(), {"source": str(cfg[0]), "ref": cfg[1], "failed": failed})
+
+
 def deploy(wait: float = 600.0) -> dict[str, Any]:
-    """A copied install (managed() == "copy") brought up to config.json "self_update": {"source": "<a git checkout>",
-    "ref": "origin/main"}: fetch, and when the ref isn't the copy's VERSION, smoke-test that tree and copy it over under the
-    tick lock. Files only the copy has (local worktrees, design files) stay, as scripts/sync.sh leaves them. Off without
-    the setting; never for a versioned install (it updates itself). A git checkout whose "source" is the checkout itself
-    fast-forwards instead (_deploy_git)."""
-    cfg = _self_update_config()
+    """_deploy(), with its outcome kept for doctor. A busy tick says nothing about the checkout: the last outcome stands."""
+    cfg = self_update_config()
     if cfg is None:
         return {"ok": True, "did": "off"}
-    src, ref = cfg
+    try:
+        out = _deploy(cfg, wait)
+    except Exception as e:
+        reason = e.reason if isinstance(e, UpdateError) else "error"
+        if reason != "busy":
+            _record_deploy(cfg, reason)
+        raise
+    _record_deploy(cfg, None)
+    return out
+
+
+def _deploy(cfg: tuple[Path, str], wait: float) -> dict[str, Any]:
+    """A copied install (managed() == "copy") brought up to config.json "self_update": {"source": "<a git checkout>",
+    "ref": "origin/main"}: fetch, and when the ref isn't the copy's VERSION, smoke-test that tree and copy it over under the
+    tick lock. Files only the copy has (local worktrees, design files) stay, as scripts/sync.sh leaves them. Never for
+    a versioned install (it updates itself). A git checkout whose "source" is the checkout itself fast-forwards instead
+    (_deploy_git)."""
+    src, ref = cfg[0].expanduser(), cfg[1]
     if managed() == "git" and src.resolve() == skill_path().resolve():
         return _deploy_git(src, ref, wait)
     if managed() != "copy":
@@ -468,23 +492,30 @@ def deploy(wait: float = 600.0) -> dict[str, Any]:
 
 def self_update_status() -> str | None:
     """For diag.py doctor: None when self_update is off, "ok", or why deploy() leaves this install as it is."""
-    cfg = _self_update_config()
+    cfg = self_update_config()
     if cfg is None:
         return None
-    src, ref = cfg
     how = managed()
     try:
+        src, ref = cfg[0].expanduser(), cfg[1]
         if how == "git":
             if src.resolve() != skill_path().resolve():
                 return "other_checkout"
-            _, branch, target = _git_ref_target(ref)
-            return _git_blocked(src, branch, target) or "ok"
-        if how == "copy":
+            remote, branch, target = _git_ref_target(ref)
+            if not remote:
+                return "no_remote"
+            if why := _git_blocked(src, branch, target):
+                return why
+        elif how == "copy":
             _git(src, "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}")
-            return "ok"
-    except (UpdateError, OSError, subprocess.SubprocessError):
+        else:
+            return how
+    except (UpdateError, OSError, RuntimeError, ValueError):  # RuntimeError: ~nobody; ValueError: a NUL in the path
         return "git"
-    return how
+    last = read_json(_last_deploy(), {})  # what only trying shows: a failed fetch, an untracked file in the way, a bad version
+    if isinstance(last, dict) and last.get("failed") and (last.get("source"), last.get("ref")) == (str(cfg[0]), cfg[1]):
+        return "deploy_failed"
+    return "ok"
 
 
 def _git_blocked(src: Path, branch: str, rev: str) -> str | None:
