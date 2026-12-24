@@ -514,16 +514,18 @@ def test_roles_setting(gl_home, monkeypatch):
         (["reviewer", "author"], ["author", "reviewer"]),
         (True, []),
         (1, []),
+        ({}, []),
+        ({"author": False}, []),
     ):
         monkeypatch.setitem(greenlight.CONFIG, "adopt", {"roles": value})
         assert adopt._roles() == want, value
     monkeypatch.setitem(greenlight.CONFIG, "adopt", {})
     assert adopt._roles() == ["author", "reviewer"]
 
-    # Misspelled or invalid adopt.roles warns and marks scan incomplete so seen/dismissed history is preserved
+    # Misspelled or invalid adopt.roles (including dicts) warns and marks scan incomplete so seen/dismissed history is preserved
     adopt.save(adopt.STATE_FILE, {"seen": {"acme/widgets!5": {"id": "w5", "name": "ws5"}}})
     adopt.save(adopt.DISMISSED, {"acme/widgets!9": {"ts": NOW, "why": "manual"}})
-    for bad_roles in ("review", ["typo"], True):
+    for bad_roles in ("review", ["typo"], True, {}, {"author": False}):
         monkeypatch.setitem(greenlight.CONFIG, "adopt", {"roles": bad_roles})
         p, _ = _run_plan([], [])
         assert "acme/widgets!5" in p["seen"] and "acme/widgets!9" in p["dismissed"], bad_roles
@@ -541,7 +543,11 @@ def test_self_hosted_server(gl_home, monkeypatch):
     monkeypatch.setattr(adopt.os.path, "isdir", lambda _p: True)
     monkeypatch.setattr(adopt, "checked_out", lambda _p: {})
     blocking_called = []
-    monkeypatch.setattr(adopt.blocking, "blocks", lambda: (blocking_called.append(1), {"team/svc!4": {"reason": "approval"}})[1])
+    # !1 is both mixed-case (Team/Svc) in discovery and lowercase (team/svc) in blocking: must dedupe to one create with block
+    monkeypatch.setattr(adopt.blocking, "blocks", lambda: (
+        blocking_called.append(1),
+        {"team/svc!1": {"reason": "pipeline"}, "team/svc!4": {"reason": "approval"}},
+    )[1])
     adopt.gl_login.cache_clear()
     calls = []
 
@@ -578,31 +584,38 @@ def test_self_hosted_server(gl_home, monkeypatch):
             "3": ("create", "review MR with no workspace"),
             "4": ("create", "review MR with no workspace"),
         }
+        assert len(p["create"]) == 4 and next(c for c in p["create"] if c["iid"] == 1)["block"] == "pipeline"
         assert blocking_called == [1]
         assert calls and all(c[:4] == ["glab", "api", "--hostname", host] for c in calls), calls
         assert any("/merge_requests/2/approvals" in c[-1] for c in calls), calls
         assert any("/merge_requests/3/reviewers" in c[-1] for c in calls), calls
         assert p["dismissed"] == {}
 
-        # Partial failure: discovery answers, then /approvals fails on self-hosted host -> candidate skipped, tombstones kept
+        # Partial failure: /reviewers re-requests a dismissed MR, then /approvals fails -> dismissal MUST NOT be cleared!
         adopt.gl_login.cache_clear()
-        adopt.save(adopt.DISMISSED, {"team/svc!9": {"ts": NOW, "why": "manual"}})
+        adopt.save(adopt.DISMISSED, {
+            "team/svc!2": {"ts": NOW - 3600, "why": "manual"},
+            "team/svc!9": {"ts": NOW, "why": "manual"},
+        })
 
         def fail_approvals(cmd, **_kw):
             url = cmd[-1]
             if url == "user":
                 return json.dumps({"username": corp_me})
+            if "/reviewers" in url:
+                return json.dumps([{"user": {"username": corp_me}, "state": "unreviewed"}])
             if "/approvals" in url:
                 raise RuntimeError("503 service unavailable")
-            return json.dumps([_mr(2, author="ann", proj="team/svc")] if "reviewer_username" in url else [])
+            return json.dumps([_mr(2, author="ann", proj="team/svc", updated="2033-05-18T04:00:00Z")] if "reviewer_username" in url else [])
 
         monkeypatch.setattr(greenlight, "run", fail_approvals)
         monkeypatch.setattr(adopt.blocking, "blocks", dict)
         p = adopt.plan([], NOW - 60, now=NOW)
         assert _verdicts(p) == {"2": ("skip", f"{host} didn't answer")}
-        assert "team/svc!9" in p["dismissed"]
+        assert not p["items"][0].get("cleared")
+        assert "team/svc!2" in p["dismissed"] and "team/svc!9" in p["dismissed"]
 
-        # Down server: queried once (not once per role), keeps tombstones, doesn't crash plan
+        # Down server: queried once (not once per role, and cached blocks on down host are skipped too)
         adopt.gl_login.cache_clear()
         fail_calls = []
 
@@ -611,7 +624,7 @@ def test_self_hosted_server(gl_home, monkeypatch):
             raise RuntimeError("no route to host")
 
         monkeypatch.setattr(greenlight, "run", fail_run)
-        monkeypatch.setattr(adopt.blocking, "blocks", dict)
+        monkeypatch.setattr(adopt.blocking, "blocks", lambda: {"team/svc!4": {"reason": "approval"}})
         p = adopt.plan([], NOW - 60, now=NOW)
         assert p["items"] == [] and "team/svc!9" in p["dismissed"]
         assert len(fail_calls) == 1, fail_calls
@@ -696,15 +709,45 @@ def test_self_hosted_github_enterprise_and_cross_host_isolation(gl_home, monkeyp
     assert got == {f"{host}/team/ghe-new": "team/app"}
     m_gh.assert_called_once_with("api", "--hostname", host, "repos/team/app")
 
+    # Case-ambiguous GitHub clones (Org/App and org/app -> ORG/APP) must stay ambiguous in either dict order
+    adopt.save(adopt._renamed_cache_file(), {})
+    for order in (
+        {"Org/App": {"forge": "github"}, "org/app": {"forge": "github"}},
+        {"org/app": {"forge": "github"}, "Org/App": {"forge": "github"}},
+    ):
+        with mock.patch.object(greenlight, "gh", return_value={"full_name": "ORG/APP"}):
+            assert adopt.gh_renamed(order, now=NOW) == {}, order
+
+    # Host-specific gh_login fallback when viewer.login is absent: uses --hostname, caches per host, retries after failure
+    adopt.gh_login.cache_clear()
+    login_calls = []
+
+    def fake_user(*a):
+        login_calls.append(a)
+        if len(login_calls) == 1:
+            raise RuntimeError("transient")
+        return {"login": "corp-fallback" if host in a else "pub-fallback"}
+
+    monkeypatch.setattr(greenlight, "gh", fake_user)
+    with pytest.raises(RuntimeError):
+        adopt.gh_login(host)
+    assert adopt.gh_login(host) == "corp-fallback"
+    assert adopt.gh_login(host) == "corp-fallback"  # cached
+    assert adopt.gh_login("") == "pub-fallback"
+    assert login_calls == [("api", "--hostname", host, "user"), ("api", "--hostname", host, "user"), ("api", "user")]
+    adopt.gh_login.cache_clear()
+
 
 def test_repo_map_ssh_alias_fallback_and_cross_host_ambiguity(gl_home, monkeypatch):
-    """repo_map resolves SSH aliases when gitRemoteIdentity is absent, and marks cross-host duplicate paths ambiguous."""
+    """repo_map resolves SSH aliases when gitRemoteIdentity is absent, marks cross-host duplicate paths ambiguous,
+    preserves history for ambiguous projects, and skips cross-host GitLab collisions without harmful pings."""
     from types import SimpleNamespace
 
     import ade_common
 
     host = "ghe.corp.example"
-    monkeypatch.setitem(greenlight.CONFIG, "forges", {host: "github"})
+    gl_host = "git.corp.example"
+    monkeypatch.setitem(greenlight.CONFIG, "forges", {host: "github", gl_host: "gitlab"})
     monkeypatch.setattr(greenlight, "PROJECT_HOST", {})
     monkeypatch.setattr(adopt.os.path, "isdir", lambda _p: True)
     monkeypatch.setattr(ade_common.ssh_util.subprocess, "run", lambda cmd, **_kw: SimpleNamespace(
@@ -713,6 +756,7 @@ def test_repo_map_ssh_alias_fallback_and_cross_host_ambiguity(gl_home, monkeypat
     try:
         repos = {"repos": [
             {"id": "r-alias", "path": "/w/alias"},
+            {"id": "r-gl-pub", "path": "/w/gl-pub", "gitRemoteIdentity": {"canonicalKey": "gitlab.com/team/app"}},
             {"id": "r-dup-pub", "path": "/w/dup-pub", "gitRemoteIdentity": {"canonicalKey": "github.com/org/dup"}},
             {"id": "r-dup-ghe", "path": "/w/dup-ghe", "gitRemoteIdentity": {"canonicalKey": f"{host}/org/dup"}},
         ]}
@@ -723,14 +767,22 @@ def test_repo_map_ssh_alias_fallback_and_cross_host_ambiguity(gl_home, monkeypat
         assert rm["org/dup"]["ambiguous"] is True
         assert "org/dup" not in greenlight.PROJECT_HOST
 
-        # plan() skips candidates for ambiguous cross-host repos instead of picking the wrong checkout
-        amb_cand = {"key": "org/dup!7", "project": "org/dup", "project_id": None, "iid": 7, "forge": "github",
+        # plan() skips ambiguous (including case variants) and cross-host GitLab collisions without @no-repo pings,
+        # and preserves seen + dismissed history for ambiguous projects
+        adopt.save(adopt.STATE_FILE, {"seen": {"org/dup!8": {"id": "w8", "name": "ws8"}}})
+        adopt.save(adopt.DISMISSED, {"org/dup!7": {"ts": NOW, "why": "manual"}})
+        amb_cand = {"key": "Org/Dup!7", "project": "Org/Dup", "project_id": 1, "iid": 7, "forge": "gitlab",
                     "title": "t", "source_branch": "b7", "draft": False, "role": "author", "author": "me",
                     "fork": False, "updated_at": "2033-05-18T03:00:00Z", "sha": "s7", "web_url": "https://example.com/7"}
-        monkeypatch.setattr(adopt, "candidates", lambda *_a: ([amb_cand], True))
+        cross_gl = {"key": "team/app!5", "project": "team/app", "project_id": 2, "iid": 5, "forge": "gitlab", "host": gl_host,
+                    "title": "t5", "source_branch": "b5", "draft": False, "role": "author", "author": "me",
+                    "fork": False, "updated_at": "2033-05-18T03:00:00Z", "sha": "s5", "web_url": f"https://{gl_host}/team/app/-/merge_requests/5"}
+        monkeypatch.setattr(adopt, "candidates", lambda *_a: ([amb_cand, cross_gl], True))
         monkeypatch.setattr(adopt, "checked_out", dict)
         p = adopt.plan([], NOW - 60, now=NOW)
-        assert p["create"] == [] and p["items"][0]["verdict"] == "skip" and "ambiguous" in p["items"][0]["reason"]
+        assert p["create"] == [] and p["pings"] == []
+        assert all(i["verdict"] == "skip" and "ambiguous" in i["reason"] for i in p["items"]), p["items"]
+        assert "org/dup!8" in p["seen"] and "org/dup!7" in p["dismissed"]
     finally:
         ade_common.ssh_util.ssh_hostname.cache_clear()
 
