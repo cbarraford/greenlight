@@ -104,6 +104,25 @@ test("floor handoff: mc.focus carries the ringed workspace's path; mc.ringPath r
   assert.equal(await page.evaluate(() => ui.page.name), "billing");
 });
 
+test("a refresh keeps the control Tab reached, in the board's views and on a workspace's page, even while the page reads as unfocused", async page => {
+  await page.evaluate(() => { document.hasFocus = () => false });  // Center's window isn't key, yet the page has the keys (behind a ride, a background --uitest: #846)
+  let ts = 2;
+  const kept = async sel => { await page.focus(sel); await page.evaluate(u => mc.update(u), moved(SNAP, ts++));
+    assert.equal(await page.evaluate(s => document.activeElement === document.querySelector(s), sel), true, `a refresh dropped the focus from ${sel}`) };
+  await page.click("#bar .seg button:has-text('List')");
+  for (const sel of ["#lc-needs", "#lg-project"]) await kept(sel);
+  const SNAP_FS = {...SNAP, pucks: SNAP.pucks.map((p, i) => i ? p : {...p, full_send: true, full_send_since: 1700000000})};
+  await page.evaluate(u => mc.update(u), SNAP_FS); await page.click("#fsbox");
+  await page.focus("#fs-logtog"); await page.evaluate(u => mc.update(u), moved(SNAP_FS, ts++));
+  assert.equal((await active(page)).id, "fs-logtog", "a refresh dropped the focus from Full send's log toggle");
+  await page.evaluate(() => mc.openPage("auth-login"));
+  for (const sel of ["#pg-back", "#pg-basement", "#wa-commits"]) await kept(sel);
+  await page.focus("#pg-back"); await page.evaluate(u => { keysLeft(); mc.update(u) }, moved(SNAP, ts++));  // never taken back from the chat composer ...
+  assert.equal(await page.evaluate(() => document.activeElement === document.body), true, "a refresh focus()ed the page's bar with the keys in the composer");
+  await page.evaluate(() => dispatchEvent(new Event("focus")));  // ... but there again with the keys
+  assert.equal((await active(page)).id, "pg-back");
+});
+
 test("the Decision Queue and an answer sheet never refocus themselves on a refresh while the keys are in the composer; they get them back with the keys", async page => {
   const inQ = () => page.evaluate(() => !!document.activeElement.closest("#dq"));
   await page.evaluate(() => mc.queue()); assert.ok(await inQ(), "the queue didn't take the focus");

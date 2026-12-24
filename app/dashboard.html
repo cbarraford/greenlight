@@ -3106,18 +3106,20 @@ function topBar(fsAll){
   bar.style.display = !ui.page && !shows("hex") ? "none" : "";
   if (ui.page) {
     bar._mode = "page"; bar._board = null;
+    const had = bar.contains(document.activeElement) && document.activeElement.id;
     bar.replaceChildren();
     const p = pagePuck(), mr = p && p.mr || {};
-    bar.append(h("button", {class:"btn back", onclick: closePage}, icon("chevron-left"), ui.view !== "loft" ? "Workspaces" : ui.goal ? "Goal" : "Goals"),
+    bar.append(h("button", {class:"btn back", id:"pg-back", onclick: closePage}, icon("chevron-left"), ui.view !== "loft" ? "Workspaces" : ui.goal ? "Goal" : "Goals"),
       h("span", {class:"muted", "aria-hidden":"true"}, "›"), h("span", {class:"mono bcrumb", title: ui.page.name}, ui.page.name),
       h("span", {style:"flex-grow:1"}));
     const busy = agentBusy(p) || (p && ui.acting[p.name] ? "Greenlight is on it" : null);
     if (p && mr.iid) for (const y of currentMoves(p).filter(y => Object.hasOwn(MOVE, y.kind) && y.kind !== "review")) {  // the MR's fixes, as on the hover card: threads, CI, conflicts
       const [l, sub, short] = MOVE[y.kind](mr, y);
-      bar.append(h("button", {class:"btn", disabled: !!busy, title: busy || `${l}\n${sub}`, onclick: () => { if (!busy) act(p, "The agent didn't start", moveRequest(p, y)) }}, h("i", {class:"mdot", style:"background:" + DOT[y.kind]}), y.kind === "threads" ? l : short));
+      bar.append(h("button", {class:"btn", id:"pg-mv-" + y.kind, disabled: !!busy, title: busy || `${l}\n${sub}`, onclick: () => { if (!busy) act(p, "The agent didn't start", moveRequest(p, y)) }}, h("i", {class:"mdot", style:"background:" + DOT[y.kind]}), y.kind === "threads" ? l : short));
     }
-    if (p) bar.append(h("button", {class:"btn", title: basementTip(p), onclick: () => toBasement(p.name)}, h("span", {class:"mono muted"}, "›_"), "Basement"));
-    if (safeHttpUrl(mr.web_url)) bar.append(h("a", {class:"btn pri", href: mr.web_url}, `Open ${mrRef(mr)} in ${forgeName(mr)}`));
+    if (p) bar.append(h("button", {class:"btn", id:"pg-basement", title: basementTip(p), onclick: () => toBasement(p.name)}, h("span", {class:"mono muted"}, "›_"), "Basement"));
+    if (safeHttpUrl(mr.web_url)) bar.append(h("a", {class:"btn pri", id:"pg-open", href: mr.web_url}, `Open ${mrRef(mr)} in ${forgeName(mr)}`));
+    if (had) keysHere(() => document.getElementById(had)?.focus({preventScroll: true}));  // as renderMain keeps #main's
     return;
   }
   const n = ui.snap ? counts() : {}, live = !!ui.snap && ui.snap.pucks.length > 0;  // not live: nothing to switch or search; Chief starts the first task
@@ -4156,13 +4158,13 @@ function listRowSig(p){
 function listSummary(all, by, count){
   const n = counts(all), summary = h("div", {class:"lsum"});
   summary.append(
-    h("div", {class:"lchips"}, (g => g ? [h("button", {class:"lchip", "aria-pressed":"true", title:"Show every workspace",
+    h("div", {class:"lchips"}, (g => g ? [h("button", {class:"lchip", id:"lc-glance", "aria-pressed":"true", title:"Show every workspace",
         onclick: () => { ui.listOnly = null; renderMain() }}, icon(g.glyph, 12, ""), g.label, h("b", {}, all.filter(g.keep).length))] : [])(LIST_GLANCE[ui.listOnly]),
-      ORDER.filter(k => n[k] || ui.listOnly === k).map(k => h("button", {class:"lchip", "aria-pressed": String(ui.listOnly === k),
+      ORDER.filter(k => n[k] || ui.listOnly === k).map(k => h("button", {class:"lchip", id:"lc-" + k, "aria-pressed": String(ui.listOnly === k),
         onclick: () => { ui.listOnly = ui.listOnly === k ? null : k; renderMain() }}, stateGlyph(STATE[k]), STATE[k].label, h("b", {}, n[k] || 0)))),
     h("div", {class:"lgrp"}, "Group by",
       h("div", {class:"seg", role:"group", "aria-label":"Group by"}, [["state", "State"], ["project", "Project"], ["step", "Step"]].map(([k, t]) =>
-        h("button", {"aria-pressed": String(by === k), onclick: () => { ui.listBy = k; localSet("listBy", k); renderMain() }}, t))),
+        h("button", {id:"lg-" + k, "aria-pressed": String(by === k), onclick: () => { ui.listBy = k; localSet("listBy", k); renderMain() }}, t))),
       h("span", {id:"lshow"})));
   const label = summary.querySelector("#lshow");
   if (searching()) {
@@ -5470,7 +5472,7 @@ function fsFleet(all){  // no workspace picked (issue 616): who waits on you, th
   const list = rows.flatMap((r, i) => { const g = grp(r), [nowT, nowC] = fsNowText(r.p, r.sp, now, r.wait), [gl, gc, gn] = fsGlyph(r.p);
     return [i && grp(rows[i - 1]) === g ? null : h("h4", {class: "fsfh"}, heads[g]),
       h("div", {class: "fsfl", "data-fs": r.p.name, onclick: e => e.target.closest("button") || fsSelect(fsId(r.p))},
-        h("button", {type: "button", class: "fsfn", title: `Show ${r.p.name}'s log`, onclick: () => fsSelect(fsId(r.p))}, h("span", {class: "fsgl s-" + gc, role: "img", "aria-label": gn, title: gn}, icon(gl, 16, "")), h("span", {}, h("b", {}, r.p.name),
+        h("button", {type: "button", class: "fsfn", id: "fsfn-" + cssId(fsId(r.p)), title: `Show ${r.p.name}'s log`, onclick: () => fsSelect(fsId(r.p))}, h("span", {class: "fsgl s-" + gc, role: "img", "aria-label": gn, title: gn}, icon(gl, 16, "")), h("span", {}, h("b", {}, r.p.name),
           h("small", {}, [r.p.mr?.ref, fsStepNow(r.p)].filter(Boolean).join(" · ")))),
         fsTrack(r.p.name, lane(r)), h("span", {class: "fsfnow" + (nowC ? " " + nowC : "")}, nowT))] });
   return [
@@ -5892,7 +5894,7 @@ function agentPanel(p){
   return h("section", {class:"panel"},
     h("div", {class:"shd"}, agentAv(agType, 12, "av sm"),
       h("h2", {style:"flex-grow:1"}, `${who} ${verb}`), h("span", {class:"el", "data-since": t0}, clock(t0)),
-      h("button", {type:"button", class:"btn sm", onclick: () => openOut(p.name)}, icon("file-text", 12), "View log")),
+      h("button", {type:"button", class:"btn sm", id:"wp-viewlog", onclick: () => openOut(p.name)}, icon("file-text", 12), "View log")),
     a.state === "working" && a.tool ? h("div", {class:"aline"}, h("span", {class:"mono"}, `${a.tool}${a.input ? ": " + a.input : ""}`)) : null,
     tail && tail.length <= 900 && a.state !== "waiting" ? h("p", {class:"amsg"}, tail) : null,  // a waiting agent's question is in the answer box  // the message once, as prose; the raw log stays folded
     paras.length > 1 || tail.length > 900 ? h("details", {open: !!ui.msgOpen, ontoggle: e => { ui.msgOpen = e.target.open }}, h("summary", {}, "Last message"), W.log({lines: last.split("\n")})) : null,
@@ -5980,7 +5982,7 @@ function mrFacts(p, ml){
     ["Threads", h("span", {style: un ? `color:${ink("--orange")}` : null}, `${un} unresolved` + (mr.threads_total ? ` of ${mr.threads_total}` : ""))],
     ["Approvals", appr.length ? h("span", {}, h("span", {style: need ? `color:${ink(appr.length >= need ? "--green" : "--orange")}` : null}, need ? `${appr.length} of ${need}` + (appr.length < need ? ` · ${need - appr.length} needed` : "") : `${appr.length}`), ` · ${appr.join(", ")}`) : need ? `0 of ${need} · nobody yet` : "nobody yet"],
     ["Milestone", ml.milestone || "none"], ["Labels", arr(ml.labels).join(", ") || "none"],
-    ["MR", safeHttpUrl(mr.web_url) ? h("a", {href: mr.web_url}, mrRef(mr), mr.author ? h("span", {class:"muted"}, ` by ${mr.author}`) : null) : h("span", {}, mrRef(mr), mr.author ? h("span", {class:"muted"}, ` by ${mr.author}`) : null)]];
+    ["MR", safeHttpUrl(mr.web_url) ? h("a", {id:"wp-mr", href: mr.web_url}, mrRef(mr), mr.author ? h("span", {class:"muted"}, ` by ${mr.author}`) : null) : h("span", {}, mrRef(mr), mr.author ? h("span", {class:"muted"}, ` by ${mr.author}`) : null)]];
   if (p.host) rows.push(["Host", hostFact(p)]);
   const v = (ui.page && ui.page.resp && ui.page.resp.facts && ui.page.resp.facts.verify) || mr.verify;  // the page's live receipt, else the scan's
   if (v) rows.push(["Verification", verifyFact(v)]);
@@ -6015,7 +6017,7 @@ function activity(r){
   return h("section", {class:"panel"},
     h("div", {class:"shd"}, h("h2", {class:"sect", style:"flex-grow:1"}, "Activity"),
       h("div", {class:"seg", role:"group", "aria-label":"Filter activity"}, [["all", "All"], ["greenlight", "Greenlight"], ["commits", "Commits"]].map(([k, t]) =>
-        h("button", {"aria-pressed": String(f === k), onclick: () => { ui.actF = k; renderMain() }}, t)))),
+        h("button", {id:"wa-" + k, "aria-pressed": String(f === k), onclick: () => { ui.actF = k; renderMain() }}, t)))),
     rows.length ? h("ol", {class:"act"}, rows) : h("span", {class:"muted", style:"font-size:var(--fs-2)"}, r ? "Nothing yet. State changes are recorded from now on." : "Loading…"));
 }
 function renderPage(main){
@@ -6044,7 +6046,7 @@ function renderPage(main){
         h("div", {class:"meta"}, [mr.iid && h("span", {class:"mono"}, mrRef(mr)), m && h("span", {class:"mono"}, m[1]), p.project, mr.author, mr.draft && "draft"].filter(Boolean)
 .flatMap((x, k) => k ? [h("span", {}, "·"), typeof x === "string" ? h("span", {}, x) : x] : [typeof x === "string" ? h("span", {}, x) : x])))),
     box ? null : h("div", {class:"panel now" + (st === "raised" ? " yellow" : "")}, h("div", {class:"tx"}, h("b", {}, brief), fl ? h("span", {class:"why"}, fl) : null),
-      safeHttpUrl(mr.web_url) ? h("a", {class:"btn nact" + (st === "raised" ? " yellow" : ""), href: mr.web_url}, `${you ? "Review" : "Open"} in ${forgeName(mr)}`, icon("external", 13)) : null),
+      safeHttpUrl(mr.web_url) ? h("a", {id:"wp-open", class:"btn nact" + (st === "raised" ? " yellow" : ""), href: mr.web_url}, `${you ? "Review" : "Open"} in ${forgeName(mr)}`, icon("external", 13)) : null),
     p.cleanup_skip ? cleanupSkipBox(p) : null,
     p.asked || p.answering?.state === "sending" ? h("section", {class:"needs"}, pingBox(p.asked || ansQ(p.answering, p.name), p.name)) : null,  // where you answered: held, unclickable, until the host has it
     box ? h("section", {class:"needs"}, answerBox(p, true)) : null,
@@ -7767,7 +7769,7 @@ function renderMain(hasFullSend = fsPucks().length > 0){
   const keep = main.scrollTop, acardsEl = main.querySelector(".acards"), keepAgents = acardsEl ? acardsEl.scrollTop : 0, inner = [...main.querySelectorAll(".w-log")].map(e => e.scrollTop);  // a refresh rebuilds them at the top; keepAgents is the detached window's own scroll (the docked strip never scrolls)
   let top = keep;
   if (ui.view !== "loft" && ui.goalAway) ui.goal = ui.goalAway = null;
-  const wasLoft = main.classList.contains("lftmode"), fe = document.activeElement, fid = document.hasFocus() && fe && main.contains(fe) && fe.id, fsel = fid && [fe.selectionStart, fe.selectionEnd];
+  const wasLoft = main.classList.contains("lftmode"), fe = document.activeElement, fid = fe && main.contains(fe) && fe.id, fsel = fid && [fe.selectionStart, fe.selectionEnd];
   const fsName = fid && fe.closest(".fsrow")?._fsKey;  // a Full send row (or its button) whose group a refresh folds away: the keys go to that group's header
   const fname = !fid && fe && fe.matches && fe.matches(`#main :is(${NAV})`) && fe.dataset.name;  // j/k's ring: the same workspace after a refresh, focused or not (followUp rings it before Center is up)
   const fsv = main.querySelector(".fsv"), prevFsK = fsv?.dataset.k, fsKeep = fsv && {tw: fsv.querySelector(".fstw")?.scrollTop || 0}, fsPb = fsv?.querySelector(".fspb:not([hidden])");  // Full send: its table and log, as .w-log
