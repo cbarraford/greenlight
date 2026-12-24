@@ -1018,8 +1018,9 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     mainC.msgs.append(reworded)
     let matchedFallback = mainC.question(for: reworded)?.text == "Original wording"
     // tailOutbox + DWIM with voice.on = true
+    var tailCmd = ""
     responder = { r, _, _ in
-        if r.contains("outbox.jsonl") { return (["#start 5", #"{"text":"Tailed ping?","key":"kt"}"#], 0) }
+        if r.contains("outbox.jsonl") { tailCmd = r; return (["#start 5", #"{"text":"Tailed ping?","key":"kt"}"#], 0) }
         if r.contains("dwim.py plan") { return ([#"{"route":"direct","verb":"park","toast":"Parked v","say":"Parked v","actions":[{"verb":"park","ws":"v"}]}"#], 0) }
         if r.contains("dwim.py apply") { return ([#"{"done":["v"],"errors":[],"unchanged":[],"undo":"uv1","ms":4}"#], 0) }
         if r.contains("dwim.py undo") { return ([#"{"ok":true,"undone":["v"],"kept":[]}"#], 0) }
@@ -1036,6 +1037,21 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     mainC.checkIn()
     check("core: error notes, inbox R/1/Up, question fallback, tailOutbox, and voice-on DWIM paths",
           autErr && s1WriteErr && openedReply && pickedDigit && matchedFallback && mainC.waiting.contains { $0.key == "kt" })
+    // its command, on an empty outbox: quitting ends the shell, and in bash too that must be tail itself, not tail's parent
+    let quiet = FileManager.default.temporaryDirectory.appendingPathComponent("gl-outbox-\(UUID().uuidString)")
+    let tailSh = Process(), tailName = Pipe(), tailPs = Process()
+    tailSh.executableURL = URL(fileURLWithPath: "/bin/bash")
+    tailSh.arguments = ["-c", "f=\(shellQuote(quiet.path)); " + (tailCmd.range(of: "outbox.jsonl; ").map { String(tailCmd[$0.upperBound...]) } ?? "")]
+    let tailOut = Pipe(); tailSh.standardOutput = tailOut
+    try? tailSh.run()
+    _ = tailOut.fileHandleForReading.availableData  // "#start": tail comes next
+    Thread.sleep(forTimeInterval: 0.5)
+    tailPs.executableURL = URL(fileURLWithPath: "/bin/ps")
+    tailPs.arguments = ["-o", "comm=", "-p", "\(tailSh.processIdentifier)"]; tailPs.standardOutput = tailName
+    try? tailPs.run()
+    let tailComm = String(decoding: tailName.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+    tailSh.terminate(); try? FileManager.default.removeItem(at: quiet)
+    check("core: quitting ends the outbox's tail under a bash login shell too", tailComm.contains("tail"))
     // an open chat question asked since the last action holds the check-in; a ping, another host's, an answered one or an older one doesn't.
     // checkInHeld is both of checkIn()'s guards (checkIn() itself also needs real HID input in the last 2 minutes, so it can't be driven here)
     mainC.questions = []; mainC.lastActive = Date(timeIntervalSinceNow: -120)
