@@ -20,7 +20,7 @@ def phone(gl_home, monkeypatch):
     f"python3 {S}/dash.py run foo", f"python3 {S}/dash.py tree new a b", f"python3 {S}/greenlight.py ade worktree create --name x",
     f"echo 'fix it' | python3 {S}/dash.py run foo", f"python3 {S}/tasks.py add 'a thing'", "gh pr comment 5 --body 'about the merge'",
     f"python3 {S}/dash.py park foo on", "git -C /w log --oneline -3", "gh pr comment 5 --body \"it's #5; done & dusted\"", "gh pr list --search 'a|b'",
-    "gh pr create --title x --body y", "gh run rerun 5 | head -3", "glab issue note 5 -m x", "git -C /w fetch origin main", "git -C /w log -3",
+    "gh pr create --title x --body y", "gh pr create --title=x --body '- one thing' --draft", "glab mr create -t x -d y --yes", "gh run rerun 5 | head -3", "glab issue note 5 -m x", "git -C /w fetch origin main", "git -C /w log -3",
 ])
 def test_the_phone_may_approve(cmd):
     assert phone_origin.held_command(cmd) is None
@@ -50,6 +50,8 @@ def test_the_phone_may_approve(cmd):
     # words a forge or its bots act on, and text the phone doesn't show
     "glab mr note 5 -m /merge", "glab mr note 5 -m x", "glab mr create -d /merge", "gh pr comment 5 --body '@dependabot merge'",
     "gh pr comment 5 --body '@dependabot squash and merge'", "gh pr comment 5 --body-file /tmp/x", "gh pr comment 5 -F /tmp/x", "echo /merge | gh pr comment 5 -F -",
+    "glab mr create --template release --yes", "glab mr create --fill --yes", "glab mr create -yf", "glab mr create --recover", "glab mr create -d -", "glab mr create --push",
+    "gh pr create -T x.md", "gh pr create --fill-verbose", "gh pr create -e", "gh pr create --recover=x", "gh issue comment 5 --attach x", "gh issue edit 5 -w", "glab issue update 5 -d -",
     f"python3 {S}/dash.py park foo off", f"python3 {S}/dash.py park foo", f"python3 {S}/dash.py park foo off on", f"python3 {S}/dash.py steward on x",
     # files and git
     "gh pr view 5 > /tmp/x", "git -C /w push origin main", "git -C /w fetch origin main:main", "git -C /w fetch --upload-pa=x origin",

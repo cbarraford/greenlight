@@ -45,7 +45,10 @@ PLAIN = frozenset({"cat", "cut", "column", "df", "du", "echo", "egrep", "fgrep",
                    "stat", "tail", "tr", "uname", "wc", "whoami"})
 MERGES = re.compile(r"--?[\w-]*(?:merge|approve|admin|auto\b)", re.I)  # a forge flag that merges or approves
 BOT = re.compile(r"(?:/|@[\w\[\]-]+\s.*?)\b(?:merge|approve|squash)\b", re.I)  # words a forge or its bots act on: "/merge", "@dependabot merge"
-UNSEEN = re.compile(r"--(?:body|description)-file\b|-[A-Za-z]*F")  # text from a file, which the phone doesn't show
+# The only flags for the verbs that write: others take words from a file, a template, a commit or an editor, which the phone doesn't show
+WRITES = frozenset({"comment", "create", "edit", "note", "update"})
+FLAGS = frozenset({"-a", "-B", "-b", "-d", "-H", "-l", "-m", "-R", "-r", "-s", "-t", "-y", "--add-label", "--assignee", "--base", "--body", "--description", "--draft",
+                   "--head", "--label", "--message", "--milestone", "--remove-label", "--repo", "--reviewer", "--source-branch", "--target-branch", "--title", "--yes"})
 # A command bash reads just as chief_perms._segments does: outside quotes nothing it would expand, escape or take for a comment, no
 # expansion in double quotes, and no quoted text that is only an operator. Without this, what is checked isn't what runs.
 LITERAL = re.compile(r"""(?:[^\s'"\\$`#{}*?\[\]~\x00-\x1f\x7f]|[ \t]|'(?![();<>&|]+')[^']*'|"(?![();<>&|]+")(?:[^"\\$`]|\\["\\])*")*""")
@@ -66,7 +69,9 @@ def _part_ok(argv: list[str], scripts_dir: str) -> bool:
     if head in PLAIN:
         return True
     if head in FORGE and len(rest) > 1:
-        return rest[1] in FORGE[head].get(rest[0], ()) and not any(MERGES.match(a) or BOT.search(a) or UNSEEN.match(a) for a in rest[2:])
+        if rest[1] in WRITES and any(a == "-" or re.match(r"-[^\s]", a) and a.split("=")[0] not in FLAGS for a in rest[2:]):
+            return False
+        return rest[1] in FORGE[head].get(rest[0], ()) and not any(MERGES.match(a) or BOT.search(a) for a in rest[2:])
     if head == "git" and len(rest) > 2 and rest[0] == "-C":
         if rest[2] == "fetch":  # a remote and branches; no refspec, transport or --upload-pack
             return all(re.fullmatch(r"[\w./-]+", a) and (not a.startswith("-") or a in ("--prune", "--all", "--tags")) for a in rest[3:])

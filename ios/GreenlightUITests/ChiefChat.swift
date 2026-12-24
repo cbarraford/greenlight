@@ -91,6 +91,18 @@ import XCTest
         XCTAssertEqual(try host.heard, 1)
     }
 
+    func testAnApprovalWhoseReplyIsLostRunsOnce() throws {
+        try chief()
+        write("Please add a task")
+        see(app.buttons["Allow once"])
+        try host("cut")
+        app.buttons["Allow once"].tap()
+        see(text("You allowed echo hello-from-run"))
+        see(text("Looking at it."))
+        XCTAssertFalse(app.buttons["Allow once"].exists)
+        XCTAssertEqual(try host.heard, 2)
+    }
+
     func testAnApprovalThatCameToNothingIsAskedAgain() throws {
         try chief()
         write("Please add a task")

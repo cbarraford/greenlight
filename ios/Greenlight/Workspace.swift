@@ -22,7 +22,7 @@ struct Workspace: View {
         ScrollView {
             VStack(alignment: .leading, spacing: DS.Space.s16) {
                 if let host {
-                    if let trouble { problem(trouble, host) }
+                    if let trouble { Problem(host: host, trouble: trouble, pair: pair) }
                     if let p = page { content(p) } else if trouble == nil { Skeleton(); Skeleton() }
                 } else {
                     Note(words: "This host is no longer paired.")
@@ -66,15 +66,6 @@ struct Workspace: View {
             trouble = nil
         } catch {
             if !Task.isCancelled, mine == fetch { trouble = error }
-        }
-    }
-
-    /// A host that's away says so on every screen. One that answers without this workspace no longer has it.
-    @ViewBuilder private func problem(_ t: Trouble, _ h: Store.HostState) -> some View {
-        if case .refused(let why) = t {
-            Note(words: why)
-        } else {
-            TroubleRow(host: h, trouble: t, pair: pair)
         }
     }
 
@@ -176,7 +167,7 @@ struct Workspace: View {
     private func line(_ p: SpacePage) -> some View {
         let held = p.ask?.typed_held != nil
         let prompt = held ? "Answered on your Mac" : p.ask == nil ? "Tell this agent something" : "Answer in your own words"
-        return Composer(prompt: prompt, words: $words, note: note, going: going?.text != nil, held: held) {
+        return Composer(prompt: prompt, words: $words, note: note, going: going?.text != nil, held: held, busy: going != nil) {
             Task { await send(Message(seen: about, key: nil, text: words), said: nil) }
         }
     }

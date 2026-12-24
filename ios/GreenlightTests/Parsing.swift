@@ -260,6 +260,35 @@ private func questionJSON(id: String = "q-1", seen: String = "v1", text: String 
         #expect(pick.same(Message(seen: "f", key: "1", text: nil)) && !pick.same(Message(seen: "g", key: "1", text: nil)), "1 is another choice on another question")
     }
 
+    private func lostLine(_ text: String, about: String = "") -> ChatLine {
+        ChatLine(id: "phone:m-1", kind: about.isEmpty ? "you" : "answer", text: text, at: 1, about: about, lost: "unsure", decided: nil)
+    }
+
+    @Test func aMessageWithNoWordBackKeepsItsIdUntilYouAskAnew() {
+        let sent = Saying(id: "m-1", text: "Hi")
+        #expect(Saying.next("Hi", after: sent).id == "m-1")
+        #expect(Saying.next("Hello", after: sent).id != "m-1" && Saying.next("Hi", after: nil).id != "m-1")
+        #expect(Saying.next("Hi", after: sent, lost: "phone:m-1").id != "m-1", "the host lists that very one as lost, and would take its id for sent")
+        #expect(Saying.next("Hi", after: sent, lost: "phone:m-0").id == "m-1", "Send again was itself sent, with no word back")
+    }
+
+    @Test func sendingAnAnswerAgainNamesItsQuestionAsFarAsItFits() {
+        #expect(Saying.again(lostLine("Hi")) == "Hi")
+        #expect(Saying.again(lostLine("Lint only", about: "Run it?")) == "My answer to “Run it?”: Lint only")
+        let long = Saying.again(lostLine(String(repeating: "a", count: 3900), about: String(repeating: "é👍🏽", count: 200)))
+        #expect(long.unicodeScalars.count <= 4000 && long.contains("…”: aaa"))
+        #expect(Saying.again(lostLine(String(repeating: "a", count: 4000), about: "Run it?")).count == 4000)
+    }
+
+    @Test func aDecisionWithNoWordBackKeepsItsId() {
+        let sent = Decision(asked: "a", ids: ["1", "2"], allow: true)
+        #expect(Decision(asked: "a", ids: ["1", "2"], allow: true).after(sent).id == sent.id)
+        for other in [Decision(asked: "b", ids: ["1", "2"], allow: true), Decision(asked: "a", ids: ["1"], allow: true), Decision(asked: "a", ids: ["1", "2"], allow: false)] {
+            #expect(other.after(sent).id == other.id)
+        }
+        #expect(sent.after(nil).id == sent.id)
+    }
+
     private nonisolated func board(_ spaces: [(id: String, name: String, ref: String, state: String)]) -> String {
         #"{"workspaces":[\#(spaces.map { #"{"id":"\#($0.id)","name":"\#($0.name)","title":"T","project":"shop","ref":"\#($0.ref)","url":"","state":"\#($0.state)","agent":"idle","next":""}"# }.joined(separator: ","))]}"#
     }

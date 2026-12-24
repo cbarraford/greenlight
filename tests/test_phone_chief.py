@@ -147,7 +147,10 @@ def test_a_start_that_never_answers_is_unsure_and_not_sent_twice(srv, chief, mon
     assert [m["lost"] for m in messages(srv, token)] == ["unsure"]
 
 
-@pytest.mark.parametrize("raw", ["", '{"messages": [', "[]", '{"messages": 3}', '{"messages": null}', '{"messages": [{"id": "x"}]}', '{"ids": {}}'])
+@pytest.mark.parametrize("raw", ["", '{"messages": [', "[]", '{"messages": 3}', '{"messages": null}', '{"messages": [{"id": "x"}]}', '{"messages": [{"id": "x", "kind": "you", "text": "Hi", "at": "1"}]}',
+                                 '{"messages": [{"id": "x", "kind": "you", "text": "Hi", "at": 1, "reply": "broken"}]}',
+                                 '{"messages": [{"id": "x", "kind": "allowed", "text": "Hi", "at": 1, "reply": {"turn": "t", "state": "done"}}]}',
+                                 '{"ids": {}}'])
 def test_a_broken_conversation_file_starts_over(srv, chief, raw):  # noqa: F811
     token = paired(srv)
     phone_chief.folder().mkdir(parents=True, exist_ok=True)
@@ -155,6 +158,43 @@ def test_a_broken_conversation_file_starts_over(srv, chief, raw):  # noqa: F811
     assert messages(srv, token) == messages(srv, token) == []
     assert len(list(phone_chief.folder().glob("thread.json.unreadable-*"))) == (raw not in ("", "[]"))  # what was there is kept, once
     assert say(srv, token, "Hi", "message-1").code == 200 and settled(srv, token)["text"] == "Hi"
+
+
+def test_a_start_whose_id_got_lost_is_unsure(srv, chief, monkeypatch):  # noqa: F811
+    """Its runner is going by the time chat.py fails to say so."""
+    token, odd = paired(srv), chief / "odd.py"
+    odd.write_text("import os, pathlib; d = pathlib.Path(os.environ['CHAT_DIR'], 'turns'); d.mkdir(exist_ok=True); (d / ('a' * 32 + '.jsonl')).touch()")
+    monkeypatch.setattr(phone_chief, "CHAT", odd)
+    assert say(srv, token, "Hi", "message-1").code == 200 and messages(srv, token)[0]["lost"] == "unsure"
+
+
+def test_a_turn_nobody_read_yet_is_still_running(srv, chief):  # noqa: F811
+    """A runner can end between _thread's look and the next: what its reply asks for isn't known, so nothing starts on top of it."""
+    token = paired(srv)
+    say(srv, token, "Hi", "message-1")
+    settled(srv, token)
+    with phone_chief._thread() as doc:
+        assert not phone_chief._running(doc)
+        kept = doc["messages"][-1].pop("reply")
+        assert phone_chief._running(doc)
+        doc["messages"][-1]["reply"] = kept
+
+
+START, FAILED = {"e": "start", "engine": "claude"}, {"e": "done", "ok": False, "text": "It failed"}
+
+
+@pytest.mark.parametrize(("events", "took"), [
+    ([FAILED], False), ([START, FAILED], False), ([START, {"e": "fallback"}, START, FAILED], False), ([START, {"e": "text_reset"}, FAILED], False),
+    ([START, {"e": "text", "delta": "I"}, {"e": "text_reset"}, FAILED], True), ([START, {"e": "step", "id": "1"}, FAILED], True),
+    ([START, {"e": "done", "ok": True, "text": "Done"}], True), ([{"e": "done", "ok": True, "text": "Queued"}], True),
+    ([START], True), ([], False),  # its runner died: once launched, a model may go on without it
+])
+def test_whether_a_model_took_a_message(home, events, took):  # noqa: F811
+    log = phone_chief._log("b" * 32)
+    log.parent.mkdir(parents=True)
+    log.write_text("".join(json.dumps(e) + "\n" for e in events))
+    os.utime(log, (1, 1))
+    assert phone_chief.read_turn("b" * 32)["took"] is took
 
 
 def test_stop_ends_the_reply(srv, chief):  # noqa: F811
@@ -175,6 +215,8 @@ def test_stop_and_clear_say_when_they_failed(srv, chief, monkeypatch):  # noqa: 
         r = call(srv, "POST", f"/v1/chief/{op}", {}, token)
         assert (r.code, r.doc["did"]) == (503, "failed")
     assert len(messages(srv, token)) == 1  # Chief still remembers it, so the phone shows it
+    with phone_chief._thread() as doc:
+        assert "stopped" not in doc["messages"][-1]
 
 
 def test_a_wait_ends_with_its_turn(srv, chief):  # noqa: F811
@@ -365,6 +407,58 @@ def test_an_answer_no_model_could_take_is_tried_again(srv, chief, monkeypatch): 
     monkeypatch.setattr(phone_chief, "ANSWER_RETRY", 0)
     relayed(q)
     assert settled(srv, token)["kind"] == "answer" and len(messages(srv, token)) == len(heard(chief)) == 1
+
+
+def test_an_answer_its_model_refused_is_tried_again_with_what_you_denied(srv, chief, monkeypatch):  # noqa: F811
+    """The usage limit nobody knew about: the CLI starts, and says so."""
+    q, token = ask(), paired(srv)
+    say(srv, token, "add a task", "message-1")
+    m = settled(srv, token)
+    decide(srv, token, "denial-1", m["id"], [m["reply"]["approvals"][0]["id"]], False)
+    send(srv, token, listed(srv, token)[0], "Only the lint job")
+    (chief / "limit").touch()
+    phone_chief.relay()
+    settled(srv, token, "failed")
+    phone_chief.relay()
+    assert rec_of(q["id"])["chief"] == {"state": "waiting"} and len(messages(srv, token)) == 2
+    (chief / "limit").unlink()
+    (phone_chief.folder().parent / "provider-limits.json").unlink(missing_ok=True)
+    monkeypatch.setattr(phone_chief, "ANSWER_RETRY", 0)
+    relayed(q)
+    assert settled(srv, token)["kind"] == "answer" and "Denied: echo hello-from-run" in heard(chief)[-1][0]
+
+
+def test_a_stop_that_comes_too_late_leaves_the_next_answer_alone(srv, chief, monkeypatch):  # noqa: F811
+    """The reply it was for is over, and an answer that no model took is the last message by now."""
+    q, token = ask(), paired(srv)
+    send(srv, token, listed(srv, token)[0], "Only the lint job")
+    (chief / "limit").touch()
+    phone_chief.relay()
+    settled(srv, token, "failed")
+    assert phone_chief.stop() == {"did": "stopped"}
+    phone_chief.relay()
+    assert rec_of(q["id"])["chief"] == {"state": "waiting"}
+
+
+def test_an_answer_a_model_began_on_is_not_said_twice(srv, chief, monkeypatch):  # noqa: F811
+    q, token = ask(), paired(srv)
+    monkeypatch.setattr(phone_chief, "ANSWER_RETRY", 0)
+    (chief / "break").touch()
+    send(srv, token, listed(srv, token)[0], "Only the lint job")
+    relayed(q)
+    settled(srv, token, "failed")
+    assert len(messages(srv, token)) == 1
+
+
+def test_each_try_waits_longer(srv, chief, monkeypatch):  # noqa: F811
+    m = {"id": "answer-x", "kind": "answer", "text": "Hi", "about": "It?", "turn": "c" * 32,
+         "reply": {"turn": "c" * 32, "state": "failed", "text": "", "approvals": [], "took": False}}
+    monkeypatch.setattr(phone_chief, "_tries", {})
+    for tries, wait in enumerate((30, 60, 120)):
+        for secs, now in ((wait - 5, None), (wait + 5, False)):
+            with phone_chief._thread() as doc:
+                doc["messages"], doc["ids"] = [m | {"at": time.time() - secs}], ["answer-x"]
+            assert phone_chief._heard("answer-x") is now, (tries, secs)
 
 
 def test_an_answer_you_stopped_is_not_tried_again(srv, chief):  # noqa: F811
