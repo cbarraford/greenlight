@@ -445,7 +445,7 @@ enum TerminalCommand {
     case palette(actionsMode: Bool)
     case dwim(text: String)
     case dwimUndo(id: UUID?)
-    case url(url: String)
+    case url(url: String, ws: String?)
     case openFile(ws: String, rawPath: String, cwd: String?, line: Int?, col: Int?)
     case settings(repo: String?, kind: String, tab: String?)
     case up
@@ -559,7 +559,7 @@ enum TerminalCommand {
         case "dwimUndo":
             return .dwimUndo(id: d.uuid("id"))
         case "url":
-            return .url(url: d.string("url") ?? "")
+            return .url(url: d.string("url") ?? "", ws: d.string("ws"))
         case "openFile":
             return .openFile(
                 ws: d.string("ws") ?? "",

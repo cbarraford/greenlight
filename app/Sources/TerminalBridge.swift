@@ -231,8 +231,9 @@ extension App {
         case .dwimUndo(let id):
             greenlight.undoToast(id)
 
-        case .url(let urlString):  // a link in a terminal: web links only, the output isn't ours to trust
-            if let u = URL(string: urlString), ["http", "https"].contains(u.scheme?.lowercased() ?? "") { NSWorkspace.shared.open(u) }
+        case .url(let urlString, let ws):  // a link in a terminal: web links only, the output isn't ours to trust. `ws`: the pane's ("": a shell on the main host), absent for a PR's
+            guard let u = URL(string: urlString), ["http", "https"].contains(u.scheme?.lowercased() ?? "") else { return }
+            if let ws, let own = loopbackLink(u) { openPort(own.port, ws: ws, url: own.url, link: true, from: web) } else { NSWorkspace.shared.open(u) }
 
         case .openFile(let ws, let initialPath, let cwd, let line, let col):  // OSC 8 file:// hyperlink or file:line reference: open in Zed/Cursor/VS Code on that host
             guard let at = paneTarget(ws) else { return }
@@ -308,27 +309,9 @@ extension App {
                 }
             }
 
-        case .port(let port, let ws):  // a dev-server port chip: localhost here, else through an ssh tunnel to the pane's host first; its state goes back to every window
-            guard let at = paneTarget(ws), let u = URL(string: "http://localhost:\(port)") else { return }
-            if at.host.isEmpty || at.host == "local" { NSWorkspace.shared.open(u); return }
-            let key = "\(at.host):\(port)"
-            if tunnels[key]?.isRunning == true {  // still opening: it opens the page itself once it's up
-                if localPortAccepts(port) { NSWorkspace.shared.open(u); tunnelState(key, "open") }
-                return
-            }
-            if localPortAccepts(port) { return tunnelState(key, "failed") }  // something here has the port: ssh couldn't take it, and the wait below would take that for the tunnel
-            let p = Process(); p.executableURL = URL(fileURLWithPath: sshBin)
-            p.arguments = ["-N", "-o", "BatchMode=yes", "-o", "ControlPath=none", "-o", "ExitOnForwardFailure=yes",
-                           "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", "-L", "\(port):localhost:\(port)"] + devSsh(at.host) + ["--", at.host]
-            p.standardError = FileHandle.nullDevice
-            // ControlPath=none: through a ControlMaster the forward lands on the shared master and this ssh exits at once, so it would outlive the app
-            p.terminationHandler = { [weak self] q in DispatchQueue.main.async { if self?.tunnels[key] === q { self?.tunnels[key] = nil; self?.tunnelState(key, q.terminationStatus == 0 ? "closed" : "failed") } } }  // ssh exiting on its own (port taken, host down, dropped): failed; Cancel removes it first
-            guard (try? p.run()) != nil else { return tunnelState(key, "failed") }
-            tunnels[key] = p; tunnelState(key, "opening")
-            waitForPort(port, while: { p.isRunning }) { [weak self] up in
-                guard self?.tunnels[key] === p else { return }
-                if up { NSWorkspace.shared.open(u); self?.tunnelState(key, "open") } else { p.terminate() }  // its terminationHandler says "failed"
-            }
+        case .port(let port, let ws):  // a dev-server port chip
+            guard let u = URL(string: "http://localhost:\(port)") else { return }
+            openPort(port, ws: ws, url: u, link: false, from: web)
 
         case .untunnel(let port, let ws):  // Cancel / Close on a port row: ends that tunnel
             guard let at = paneTarget(ws) else { return }
@@ -349,6 +332,53 @@ extension App {
             NSLog("greenlight terminal error: %@", text)
             Diag.event("js_error", ["page": "terminal", "name": name, "line": line, "col": col])
         }
+    }
+    /// Opens `url`, a page served on `port` where the pane runs: here when that's this Mac, else through an ssh tunnel to its host first.
+    /// The tunnel's state goes back to every window. `link`: clicked in a terminal, so there's no port row to show it: toasts say it.
+    func openPort(_ port: Int, ws: String, url u: URL, link: Bool, from web: WKWebView?) {
+        guard let at = paneTarget(ws) else { if link { NSWorkspace.shared.open(u) }; return }
+        if at.host.isEmpty || isLocalHost(at.host) { NSWorkspace.shared.open(u); return }
+        let key = "\(at.host):\(port)"
+        if tunnels[key]?.isRunning == true {  // still opening: it opens the page itself once it's up
+            if localPortAccepts(port) { NSWorkspace.shared.open(u); tunnelState(key, "open") }
+            return
+        }
+        if localPortAccepts(port) {  // something here has the port: ssh couldn't take it, and the wait below would take that for the tunnel
+            if link { NSWorkspace.shared.open(u) } else { tunnelState(key, "failed") }  // a link: most likely the user's own forward
+            return
+        }
+        let failed: () -> Void = { [weak self, weak web] in
+            self?.tunnelState(key, "failed")
+            if link { self?.toastTerm(web, "Couldn't open port \(port) on \(at.host)") }
+        }
+        let p = Process(); p.executableURL = URL(fileURLWithPath: sshBin)
+        p.arguments = ["-N", "-o", "BatchMode=yes", "-o", "ControlPath=none", "-o", "ExitOnForwardFailure=yes",
+                       "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", "-L", "\(port):localhost:\(port)"] + devSsh(at.host) + ["--", at.host]
+        p.standardError = FileHandle.nullDevice
+        // ControlPath=none: through a ControlMaster the forward lands on the shared master and this ssh exits at once, so it would outlive the app
+        p.terminationHandler = { [weak self] q in DispatchQueue.main.async {  // ssh exit
+            guard self?.tunnels[key] === q else { return }
+            self?.tunnels[key] = nil
+            if q.terminationStatus == 0 { self?.tunnelState(key, "closed") } else { failed() }
+        } }
+        guard (try? p.run()) != nil else { return failed() }
+        tunnels[key] = p; tunnelState(key, "opening")
+        if link { toastTerm(web, "Opening port \(port) on \(at.host)…") }
+        waitForPort(port, while: { p.isRunning }) { [weak self] up in
+            guard self?.tunnels[key] === p else { return }
+            if up { NSWorkspace.shared.open(u); self?.tunnelState(key, "open") } else { p.terminate() }  // its terminationHandler says "failed"
+        }
+    }
+}
+
+/// The port and address to open for a link to the machine it was printed on (`http://localhost:5173/x`, `0.0.0.0`, `[::1]`); nil for any other,
+/// and below 1024, which this Mac won't let ssh listen on.
+func loopbackLink(_ u: URL) -> (port: Int, url: URL)? {
+    guard let port = u.port, (1024...65535).contains(port), var c = URLComponents(url: u, resolvingAgainstBaseURL: false) else { return nil }
+    switch (u.host ?? "").lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "[]")) {
+    case "localhost", "127.0.0.1", "::1": return (port, u)
+    case "0.0.0.0", "::": c.host = "localhost"; return c.url.map { (port, $0) }  // "every address": a server's way to say it, not one to open
+    default: return nil
     }
 }
 

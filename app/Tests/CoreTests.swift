@@ -2183,6 +2183,13 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
             spin(until: { got["late"] != nil }, secs: 3)
             check("port tunnel: up only once the port answers; false when ssh ended or it never does",
                   before == ["never": false, "dead": false] && got["late"] == true)
+            let own = { (s: String) -> String? in URL(string: s).flatMap(loopbackLink).map { "\($0.port) \($0.url.absoluteString)" } }
+            check("loopbackLink: a link to the machine it was printed on, with its page kept; no other host, and no port this Mac won't forward",
+                  own("http://localhost:5173/a?b=1#c") == "5173 http://localhost:5173/a?b=1#c"
+                  && own("http://127.0.0.1:8000/") == "8000 http://127.0.0.1:8000/" && own("http://[::1]:3000/") == "3000 http://[::1]:3000/"
+                  && own("https://0.0.0.0:8443/x") == "8443 https://localhost:8443/x" && own("http://[::]:4321/") == "4321 http://localhost:4321/"
+                  && own("http://localhost/") == nil && own("http://localhost:80/") == nil
+                  && own("http://localhost.example.com:5173/") == nil && own("https://example.com:5173/") == nil)
         }
         let sArgs = SshMux.slaveArgs(host: "box", sockPath: s1, devArgs: ["-o", "ProxyCommand=nc -U x"], remoteCmd: "exec sh -c true")
         check("sshMux: slaveArgs keeps devArgs and ServerAlive keepalives for direct-fallback safety",
