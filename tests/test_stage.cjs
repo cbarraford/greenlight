@@ -944,5 +944,40 @@ const { launchBrowser, ENGINE } = require("./js_harness.cjs");
     }
     await pv.close();
   }
+  // a card enters once, and moving in never overflows the stage: with always-on scrollbars that flashed one and moved the
+  // card's links under a click. Measured at each entrance's first frame, where it's furthest out
+  {
+    const q = await b.newPage({ viewport: { width: 391, height: 600 } });
+    await q.goto("file://" + require("path").join(__dirname, "../app/stage.html"));
+    // long entrances, each finished once it's measured: a slow frame can't outlast one before its start is seen
+    await q.evaluate(() => { for (const d of ["fast", "base"]) document.documentElement.style.setProperty("--ds-duration-" + d, "20s");
+      document.addEventListener("animationstart", e => { if (e.target.id !== "s") return;
+        const a = e.target.getAnimations().find(x => x.animationName === e.animationName), d = document.scrollingElement;
+        a.currentTime = 0;
+        window.entries.push([e.animationName, d.scrollWidth - d.clientWidth, d.scrollHeight - d.clientHeight]);
+        a.finish(); }, true); });
+    const card = t => stage.spec({ title: t, kind: "list", items: [{ label: "a" }] });
+    const enters = async (what, want, fn, arg) => {
+      await q.evaluate(() => { window.entries = []; }); await q.evaluate(fn, arg);
+      await q.waitForFunction(() => window.entries.length);
+      await q.waitForTimeout(250);  // past a second entrance, if there were one
+      assert.deepEqual(await q.evaluate(() => window.entries), [[want, 0, 0]], what);
+    };
+    await enters("a card", "fade", card, "one");
+    await enters("a card over a card", "fade", card, "two");
+    await enters("back", "slideBack", () => stage.back());
+    await enters("forward", "slideFwd", () => stage.forward());
+    await enters("a stream, drawn cold", "in", () => stage.text({ md: "Hello there.", live: true }));
+    await q.evaluate(() => { window.entries = []; stage.text({ md: "Hello there. Done." }); });
+    await q.waitForTimeout(500);
+    assert.deepEqual(await q.evaluate(() => window.entries), [], "a stream's end doesn't bring its card in again");
+    // text too wide for the stage can still be scrolled to, and a tall card to its end
+    await q.evaluate(card, "wide"); await q.evaluate(() => stage.options(["o".repeat(150)]));
+    assert.ok(await q.evaluate(() => { scrollTo(9999, 0); return scrollX > 300; }), "wide text is reachable");
+    await q.evaluate(() => stage.text({ md: "line\n\n".repeat(80) }));
+    await q.evaluate(() => document.getElementById("s").getAnimations({ subtree: true }).forEach(x => x.finish()));
+    assert.ok(await q.evaluate(() => { scrollTo(0, 99999); return scrollY > 300 && document.getElementById("s").getBoundingClientRect().bottom <= innerHeight + 1; }), "a tall card scrolls to its end");
+    await q.close();
+  }
   console.log("stage ok"); await b.close();
 })().catch(e => { console.error(e); process.exit(1); });
