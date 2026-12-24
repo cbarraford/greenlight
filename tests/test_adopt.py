@@ -635,6 +635,23 @@ def test_self_hosted_server(gl_home, monkeypatch):
         monkeypatch.setitem(greenlight.CONFIG, "adopt", {"roles": None})
         p = adopt.plan([], NOW - 60, now=NOW)
         assert p["items"] == [] and "team/svc!9" in p["dismissed"] and "team/svc!8" in p["seen"]
+
+        # Partial discovery failure: author succeeds, reviewer fails (marking host down) -> block reason still attaches to seen MR
+        adopt.gl_login.cache_clear()
+        monkeypatch.setitem(greenlight.CONFIG, "adopt", {})
+
+        def author_ok_reviewer_down(cmd, **_kw):
+            url = cmd[-1]
+            if url == "user":
+                return json.dumps({"username": corp_me})
+            if f"author_username={corp_me}" in url:
+                return json.dumps([_mr(1, author=corp_me, proj="team/svc")])
+            raise RuntimeError("no route to host")
+
+        monkeypatch.setattr(greenlight, "run", author_ok_reviewer_down)
+        monkeypatch.setattr(adopt.blocking, "blocks", lambda: {"team/svc!1": {"reason": "pipeline"}, "team/svc!4": {"reason": "approval"}})
+        p = adopt.plan([], NOW - 60, now=NOW)
+        assert [c["key"] for c in p["create"]] == ["team/svc!1"] and p["create"][0]["block"] == "pipeline"
     finally:
         adopt.gl_login.cache_clear()
 
@@ -716,7 +733,8 @@ def test_self_hosted_github_enterprise_and_cross_host_isolation(gl_home, monkeyp
     assert got == {f"{host}/team/ghe-new": "team/app"}
     m_gh.assert_called_once_with("api", "--hostname", host, "repos/team/app")
 
-    # Case-ambiguous GitHub clones (Org/App and org/app -> ORG/APP) stay ambiguous in either dict order AND keep history
+    # Case-ambiguous GitHub clones (Org/App and org/app -> ORG/APP) stay ambiguous in either dict order AND keep history;
+    # exact-match PR on Org/App that is cleared & deferred must NOT keep stale seen entry (no zombie re-tombstone)
     adopt.save(adopt._renamed_cache_file(), {})
     for order in (
         {"Org/App": {"id": "r1", "path": "/w/1", "forge": "github"}, "org/app": {"id": "r2", "path": "/w/2", "forge": "github"}},
@@ -733,10 +751,71 @@ def test_self_hosted_github_enterprise_and_cross_host_isolation(gl_home, monkeyp
                  "source_branch": "b7", "draft": False, "role": "author", "author": "me", "fork": False,
                  "updated_at": "2033-05-18T03:00:00Z", "sha": "s7", "web_url": "https://github.com/ORG/APP/pull/7"},
             ], True)),
-            mock.patch.object(greenlight, "gh", return_value={"full_name": "ORG/APP"}),
         ):
             p_amb = adopt.plan([], NOW - 60, now=NOW)
         assert p_amb["create"] == [] and "org/app!7" in p_amb["dismissed"] and "Org/App!8" in p_amb["seen"], order
+
+    # Exact-match PR on a case-ambiguous clone: cleared & deferred does not retain stale seen entry or re-tombstone next tick
+    case_repos = {"Org/App": {"id": "r1", "path": "/w/1", "forge": "github"}, "org/app": {"id": "r2", "path": "/w/2", "forge": "github"}}
+    exact_pr = {"key": "Org/App!7", "project": "Org/App", "project_id": None, "iid": 7, "forge": "github", "title": "t",
+                "source_branch": "b7", "draft": False, "role": "review", "author": "other", "fork": False,
+                "updated_at": "2033-05-18T04:00:00Z", "sha": "s7", "web_url": "https://github.com/Org/App/pull/7",
+                "_gh_login": "me", "_latest_reviews": [], "_review_requests": [{"login": "me"}]}
+    adopt.save(adopt.STATE_FILE, {"seen": {"Org/App!7": {"id": "w7", "name": "ws7"}}})
+    adopt.save(adopt.DISMISSED, {"Org/App!7": {"ts": NOW - 3600, "why": "manual"}})
+    with (
+        mock.patch.object(adopt, "repo_map", return_value=case_repos),
+        mock.patch.object(adopt, "candidates", return_value=([dict(exact_pr)], True)),
+        mock.patch.object(adopt, "checked_out", return_value={}),
+    ):
+        p1 = adopt.plan([], NOW - 60, cap=0, now=NOW)
+    assert p1["items"][0]["verdict"] == "deferred" and "Org/App!7" not in p1["dismissed"] and "Org/App!7" not in p1["seen"]
+    adopt.save(adopt.STATE_FILE, {"seen": p1["seen"]})
+    adopt.save(adopt.DISMISSED, p1["dismissed"])
+    with (
+        mock.patch.object(adopt, "repo_map", return_value=case_repos),
+        mock.patch.object(adopt, "candidates", return_value=([dict(exact_pr)], True)),
+        mock.patch.object(adopt, "checked_out", return_value={}),
+    ):
+        p2 = adopt.plan([], NOW - 60, cap=10, now=NOW + 60)
+    assert [c["key"] for c in p2["create"]] == ["Org/App!7"] and p2["dismissed"] == {}
+
+    # Distinct old GitHub clones redirecting to one current name (old1/r & old2/r -> new/r): ambiguous_out preserves both histories
+    adopt.save(adopt._renamed_cache_file(), {})
+    ren_amb = {"old1/r": {"id": "r1", "path": "/w/1", "forge": "github"}, "old2/r": {"id": "r2", "path": "/w/2", "forge": "github"}}
+    adopt.save(adopt.STATE_FILE, {"seen": {"old1/r!5": {"id": "w5", "name": "ws5"}}})
+    adopt.save(adopt.DISMISSED, {"old2/r!6": {"ts": NOW, "why": "manual"}})
+    with (
+        mock.patch.object(adopt, "repo_map", return_value=ren_amb),
+        mock.patch.object(adopt, "candidates", return_value=([
+            {"key": "new/r!5", "project": "new/r", "project_id": None, "iid": 5, "forge": "github", "title": "t",
+             "source_branch": "b5", "draft": False, "role": "author", "author": "me", "fork": False,
+             "updated_at": "2033-05-18T03:00:00Z", "sha": "s5", "web_url": "https://github.com/new/r/pull/5"},
+        ], True)),
+        mock.patch.object(greenlight, "gh", return_value={"full_name": "new/r"}),
+    ):
+        p_ren_amb = adopt.plan([], NOW - 60, now=NOW)
+    assert p_ren_amb["create"] == [] and "old1/r!5" in p_ren_amb["seen"] and "old2/r!6" in p_ren_amb["dismissed"]
+
+    # Case ambiguity on GitHub (Org/App + org/app) must NOT suppress case-matching or drop history on GitLab (Org/app <- ORG/APP)
+    cross_case = {
+        "Org/App": {"id": "r1", "path": "/w/1", "forge": "github"},
+        "org/app": {"id": "r2", "path": "/w/2", "forge": "github"},
+        "Org/app": {"id": "r3", "path": "/w/3", "forge": "gitlab"},
+    }
+    adopt.save(adopt.STATE_FILE, {"seen": {"Org/app!5": {"id": "w5", "name": "ws5"}}})
+    adopt.save(adopt.DISMISSED, {"Org/app!5": {"ts": NOW, "why": "manual"}})
+    with (
+        mock.patch.object(adopt, "repo_map", return_value=cross_case),
+        mock.patch.object(adopt, "candidates", return_value=([
+            {"key": "ORG/APP!5", "project": "ORG/APP", "project_id": 9, "iid": 5, "forge": "gitlab", "title": "t",
+             "source_branch": "b5", "draft": False, "role": "author", "author": "me", "fork": False,
+             "updated_at": "2033-05-18T03:00:00Z", "sha": "s5", "web_url": "https://gitlab.com/ORG/APP/-/merge_requests/5"},
+        ], True)),
+    ):
+        p_gl = adopt.plan([], NOW - 60, now=NOW)
+    assert p_gl["items"][0]["key"] == "Org/app!5" and "tombstoned" in p_gl["items"][0]["reason"]
+    assert "Org/app!5" in p_gl["dismissed"]
 
     # When both old/r and new/r are cloned, an exact-match PR on new/r is NOT rewritten to old/r
     adopt.save(adopt._renamed_cache_file(), {})

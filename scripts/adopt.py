@@ -268,7 +268,7 @@ def gh_renamed(repos, *, now=None, ambiguous_out=None):
     raw = load(cache_f, {})
     cache = raw if isinstance(raw, dict) else {}
     dirty = False
-    out: dict[str, str | None] = {}
+    groups: dict[str, list[str]] = {}
     for proj, r in repos.items():
         if r["forge"] != "github" or r.get("ambiguous"):
             continue
@@ -285,21 +285,19 @@ def gh_renamed(repos, *, now=None, ambiguous_out=None):
             cache[ck] = {"full_name": name, "at": now}
             dirty = True
         if name != proj:  # another letter case too: GitHub ignores it, but the rows are matched by exact name
-            new_key = f"{host}/{name}" if host else name
-            if new_key in out:
-                if ambiguous_out is not None:
-                    if prev := out[new_key]:
-                        ambiguous_out.add(prev)
-                    ambiguous_out.add(proj)
-                if out[new_key] is not None:
-                    print(f"adopt: ignoring ambiguous GitHub rename target {new_key}", file=sys.stderr)
-                out[new_key] = None
-            else:
-                out[new_key] = proj
+            groups.setdefault(f"{host}/{name}" if host else name, []).append(proj)
     if dirty and ttl > 0:
         with contextlib.suppress(OSError):
             save(cache_f, cache)
-    return {k: v for k, v in out.items() if v is not None}
+    out: dict[str, str] = {}
+    for new_key, projs in groups.items():
+        if len(projs) == 1:
+            out[new_key] = projs[0]
+        else:
+            if ambiguous_out is not None:
+                ambiguous_out.update(projs)
+            print(f"adopt: ignoring ambiguous GitHub rename target {new_key}", file=sys.stderr)
+    return out
 
 
 def _parse_roles():
@@ -311,7 +309,7 @@ def _parse_roles():
     if isinstance(want, str):
         items: list = [want]
     elif isinstance(want, list):
-        items = list(want)
+        items = want
     else:
         print(f"adopt: ignoring invalid adopt.roles ({type(want).__name__})", file=sys.stderr)
         return [], False
@@ -491,37 +489,41 @@ def _repo_for(repos, c):
     return r
 
 
-def _ambiguous(repos, c, ambig_low):
-    return not _repo_for(repos, c) and c["project"].lower() in ambig_low
+def _is_ambig(c, ambig_low, case_ambig):
+    low = c["project"].lower()
+    return low in ambig_low or (c["forge"], c.get("host") or "", low) in case_ambig
 
 
 def _reconcile_projects(cands, repos, now, ambig_low, preserve_projs):
-    """Rewrite candidate project names back to the ADE's spelling (case differences on any forge, and GitHub renames)."""
-    by_low: dict[tuple[str, str, str], str | None] = {}
+    """Rewrite candidate project names back to the ADE's spelling (case differences on any forge, and GitHub renames).
+    Returns `case_ambig`: `(forge, host, project.lower())` keys with case-colliding clones on the same forge/host."""
+    groups: dict[tuple[str, str, str], list[str]] = {}
     for proj, r in repos.items():
-        if r.get("ambiguous"):
-            continue
-        lk = (r["forge"], r.get("host") or "", proj.lower())
-        if lk in by_low:
-            if prev := by_low[lk]:
-                preserve_projs.add(prev)
-                print(f"adopt: ignoring case-ambiguous clones of {proj}", file=sys.stderr)
-            preserve_projs.add(proj)
-            ambig_low.add(proj.lower())
-            by_low[lk] = None
+        if not r.get("ambiguous"):
+            groups.setdefault((r["forge"], r.get("host") or "", proj.lower()), []).append(proj)
+    by_low: dict[tuple[str, str, str], str] = {}
+    case_ambig: set[tuple[str, str, str]] = set()
+    for lk, projs in groups.items():
+        if len(projs) == 1:
+            by_low[lk] = projs[0]
         else:
-            by_low[lk] = proj
+            case_ambig.add(lk)
+            preserve_projs.update(projs)
+            print(f"adopt: ignoring case-ambiguous clones of {projs[0]}", file=sys.stderr)
+    unmatched_gh = []
     for c in cands:
-        if _repo_for(repos, c) or _ambiguous(repos, c, ambig_low):
+        if _repo_for(repos, c) or _is_ambig(c, ambig_low, case_ambig):
             continue
         if matched := by_low.get((c["forge"], c.get("host") or "", c["project"].lower())):
             c.update(project=matched, key=f"{matched}!{c['iid']}")
-    unmatched_gh = [c for c in cands if c["forge"] == "github" and not _repo_for(repos, c) and not _ambiguous(repos, c, ambig_low)]
+        elif c["forge"] == "github":
+            unmatched_gh.append(c)
     if renamed := (gh_renamed(repos, now=now, ambiguous_out=preserve_projs) if unmatched_gh else {}):
         for c in unmatched_gh:
             rk = f"{c['host']}/{c['project']}" if c.get("host") else c["project"]
             if rk in renamed:
                 c.update(project=renamed[rk], key=f"{renamed[rk]}!{c['iid']}")
+    return case_ambig
 
 
 def _hosted_call(c, fn, *args):
@@ -576,12 +578,12 @@ def _check_tombstone_and_review(c, dismissed):
     return done, True
 
 
-def _evaluate_candidate(c, repos, ambig_low, cur, covered_branch, created, rows_ts, dismissed, busy_cache, create, cap):
+def _evaluate_candidate(c, repos, ambig_low, case_ambig, cur, covered_branch, created, rows_ts, dismissed, busy_cache, create, cap):
     """Return `(verdict, reason, ok)` for one candidate `c`, appending to `create` when adopted."""
     k = c["key"]
     r_any, repo = repos.get(c["project"]), _repo_for(repos, c)
-    if _ambiguous(repos, c, ambig_low):
-        return "skip", "ambiguous: same project path on multiple hosts", True
+    if not repo and _is_ambig(c, ambig_low, case_ambig):
+        return "skip", "ambiguous: several clones match this project path", True
     if r_any and not repo:
         return "skip", f"ambiguous: {c['project']} in the ADE belongs to another host/forge ({c.get('host') or c['forge']} skipped)", True
     if k in cur or (c["project"], c["source_branch"]) in covered_branch:
@@ -620,10 +622,10 @@ def plan(rows=None, rows_ts=None, cap=CAP, now=None):
     forges = {r["forge"] for r in repos.values() if not r.get("host") and not r.get("ambiguous")}
     hosts = sorted({(r["forge"], r["host"]) for r in repos.values() if r.get("host") and not r.get("ambiguous")})
     cands, blocks_ok = candidates(forges, hosts) if hosts else candidates(forges)
-    _reconcile_projects(cands, repos, now, ambig_low, preserve_projs)
+    case_ambig = _reconcile_projects(cands, repos, now, ambig_low, preserve_projs)
     # ponytail: GitHub PRs only in repos the ADE has. Old PRs on forks scatter across GitHub, and a no-repo ping each is noise
-    cands = [c for c in cands if c["forge"] != "github" or _repo_for(repos, c) or _ambiguous(repos, c, ambig_low)]
-    open_keys = {c["key"] for c in cands if not _ambiguous(repos, c, ambig_low) and (_repo_for(repos, c) or c["project"] not in repos)}
+    cands = [c for c in cands if c["forge"] != "github" or _repo_for(repos, c) or _is_ambig(c, ambig_low, case_ambig)]
+    open_keys = {c["key"] for c in cands if _repo_for(repos, c) or (not _is_ambig(c, ambig_low, case_ambig) and c["project"] not in repos)}
 
     # Tombstones: drop ones whose MR closed; add workspaces that vanished while their MR stayed open.
     # Without the blocking scan, an MR missing from open_keys may be a blocked-only one that's still open: keep
@@ -636,7 +638,7 @@ def plan(rows=None, rows_ts=None, cap=CAP, now=None):
 
     for c in cands:
         verdict, reason, ok = _evaluate_candidate(
-            c, repos, ambig_low, cur, covered_branch, created, rows_ts, dismissed, busy_cache, create, cap)
+            c, repos, ambig_low, case_ambig, cur, covered_branch, created, rows_ts, dismissed, busy_cache, create, cap)
         blocks_ok = blocks_ok and ok
         c.update(verdict=verdict, reason=reason)
         items.append(c)
@@ -661,7 +663,7 @@ def plan(rows=None, rows_ts=None, cap=CAP, now=None):
         return k.split("!", 1)[0] in preserve_projs
 
     dismissed = {k: v for k, v in dismissed.items() if (k in open_keys or not blocks_ok or _keep_ambig(k)) and k not in cleared}
-    kept_seen = {k: v for k, v in seen_before.items() if (not blocks_ok and k not in open_keys) or _keep_ambig(k)}
+    kept_seen = {k: v for k, v in seen_before.items() if k not in open_keys and (not blocks_ok or _keep_ambig(k))}
     seen = {**kept_seen, **cur}
     return {"items": items, "create": create, "dismissed": dismissed, "seen": seen, "pings": pings}
 
