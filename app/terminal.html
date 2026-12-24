@@ -191,7 +191,7 @@ body.gl-hidden *,body.paused *,.ws[data-offscreen] svg[data-icon="working"]{anim
 .ib{display:flex;align-items:center;justify-content:center;width:28px;height:28px;flex-shrink:0;border:0;padding:0;border-radius:var(--r-sm);background:none;color:var(--dim)} .ib:hover{background:var(--fill);color:var(--fg)} .ib:active{background:var(--fill-h)}
 .tab .x{width:20px;height:20px;border-radius:var(--r-xs);visibility:hidden} .tab.on .x,.tab:hover .x,.tab:focus-within .x,.tab:focus .x{visibility:visible}
 .tab .x:hover{background:var(--fill-h)}
-#newtab{flex:0 0 28px;height:28px;display:flex;align-items:center;justify-content:center;border:0;border-radius:var(--r-sm);background:none;color:var(--dim)} #newtab:hover{color:var(--fg);background:var(--fill)}
+#newtab{position:sticky;right:0;z-index:1;flex:0 0 28px;height:28px;display:flex;align-items:center;justify-content:center;border:0;border-radius:var(--r-sm);background:var(--strip);color:var(--dim)} #newtab:hover{color:var(--fg);background:linear-gradient(var(--fill),var(--fill)),var(--strip)}  /* sticks to the strip's end when the tabs scroll */
 .tools{display:flex;align-items:center;padding:0 8px}
 .tools button{display:flex;align-items:center;justify-content:center;width:28px;height:28px;border:0;border-radius:var(--r-sm);background:none;color:var(--dim)} .tools button:hover{background:var(--fill);color:var(--fg)}
 .tab .dot{width:12px;height:12px}
@@ -488,7 +488,7 @@ button:focus-visible,.tab:focus-visible,select:focus-visible,summary:focus-visib
 #dlg .big>.dh{display:flex;align-items:center;gap:12px;min-width:0;padding:12px 12px 12px 16px;box-shadow:inset 0 -1px 0 var(--hair)} #dlg .nw>.dh{box-shadow:none}
 #dlg .dh h3{margin:0;font:600 var(--fs-t)/22px var(--font);white-space:nowrap} #dlg .dh .sub{min-width:0;overflow:hidden;color:var(--dim);font:400 var(--fs-lbl)/16px var(--font);text-overflow:ellipsis;white-space:nowrap}
 #dlg .big>.btns{align-items:center;gap:8px;padding:12px 16px;box-shadow:inset 0 1px 0 var(--hair)}
-#dlg .big>.btns .err,#dlg .big>.btns .note2{display:flex;align-items:center;gap:8px;margin:0;font-size:var(--fs-cap)} #dlg .note2,#dlg .tot{color:var(--dim);font:400 var(--fs-cap)/14px var(--font);font-variant-numeric:tabular-nums} #dlg .big>.btns .err:empty{display:none} #dlg .nws details input{font:400 var(--fs-lbl)/16px var(--mono)} #dlg .nw>.btns .note2{display:block;flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#dlg .big>.btns .err,#dlg .big>.btns .note2{display:flex;align-items:center;gap:8px;margin:0;font-size:var(--fs-cap)} #dlg .note2,#dlg .tot{color:var(--dim);font:400 var(--fs-cap)/14px var(--font);font-variant-numeric:tabular-nums} #dlg .big>.btns .err:empty{display:none} #dlg .nws details input{font:400 var(--fs-lbl)/16px var(--mono)} #dlg .nw>.btns .note2{display:block;flex:1;min-width:0;overflow-wrap:anywhere}
 #dlg .big button.pri,#dlg .big button.go{display:flex;align-items:center;gap:4px}
 #dlg .big button.go{background:var(--fill);color:var(--fg)}  /* Done: the dialog's own submit is the primary */
 #dlg .big button.x{display:flex;align-items:center;justify-content:center;width:28px;height:28px;padding:0;background:none;color:var(--dim)} #dlg .big button.x:hover{background:var(--fill);color:var(--fg)}
@@ -550,7 +550,6 @@ button:focus-visible,.tab:focus-visible,select:focus-visible,summary:focus-visib
 #dlg .nws .tile code{display:block;margin:4px 0;padding:2px 6px;border-radius:var(--r-xs);background:var(--sunken);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #dlg .nws .tile.none code{display:inline;margin:0;padding:0 4px} #dlg .tile.none{display:flex;gap:12px;padding:12px;border-radius:var(--r-md);box-shadow:inset 0 0 0 1px var(--hair);color:var(--dim)} #dlg .tile.none[hidden],#dlg .nws [hidden]{display:none} #dlg .dh .stk .sub{white-space:normal} #dlg .tile.none b{color:var(--fg)}
 #dlg .nws summary{display:flex;align-items:center;gap:8px;color:var(--fg);font:500 var(--fs-lbl)/16px var(--font)} #dlg .nws summary code{font-weight:400;color:var(--dim)} #dlg .nws details .fld{padding:0 12px 12px}
-#dlg .nws .where{padding:0 12px 12px;color:var(--dim);font:400 var(--fs-cap)/14px var(--mono)}
 /* Delete: what goes with it */
 #dlg .lost li{align-items:flex-start} #dlg .lost li>span{display:grid;gap:2px} #dlg .lost small{color:var(--dim);font:400 var(--fs-cap)/14px var(--mono);white-space:pre-line}
 #dlg .warn{display:flex;gap:8px;padding:12px;border-radius:var(--r-md);background:var(--ds-status-needs-bg);color:var(--fg);font:400 var(--fs-body)/19px var(--font)} #dlg .warn svg{flex:0 0 auto;color:var(--o)}
@@ -6047,16 +6046,15 @@ function newWsDialog(){
   const sc = el("code"), [su, sl] = tile("Run the repo's setup", sc, el("small", "k-g", "From .greenlight.json; rechecked before it runs"));
   const none = h("div", {class: "tile none"}, g16("info", "", "", 16), h("span", null, h("b", null, "No setup step"), h("small", null, "Add ", h("code", null, '"setup"'), " to the repo's .greenlight.json to run one here")));
   tiles.append(none);
-  // the branch is the goal's slug unless you name one, under Advanced (with where a Basement worktree goes)
+  // the branch is the goal's slug unless you name one, under Advanced
   const adv = el("details"), sum = h("summary", null, "Advanced", h("span", {style: "flex:1"})), sb = el("code"); sum.append(sb); adv.append(sum);
-  const name = fld("Branch", Object.assign(el("input"), {type: "text", maxLength: 100}), adv), where = el("div", "where"); adv.append(where);
+  const name = fld("Branch", Object.assign(el("input"), {type: "text", maxLength: 100}), adv);
   const err = el("p", "err"), foot = el("span", "note2"); body.append(adv, err);
   const repo = () => trees.find(w => w.path === sel.value), br = () => name.value.trim() || slug(goal.value);
   const sync = () => {
     const w = repo(), c = w?.cfg?.setup, b = br();
     sl.hidden = typeof c !== "string" || !c; none.hidden = !sl.hidden; sc.textContent = c || "";
     name.placeholder = slug(goal.value) || "feat/short-name"; sb.textContent = b;
-    where.hidden = !["native", "basement"].includes(w?.ade) || !b; where.textContent = `${tilde(sel.value)}-${b.replace(/\//g, "-")}, beside the repo`;  // dash.py tree_new's spot
     if (b) foot.replaceChildren("Creates ", h("code", null, b), " in ", h("b", null, w?.project || "the repo"), ` from ${base.value.trim() || "the default branch"}`);
     else foot.textContent = "Write a goal, or name the branch";
   };
