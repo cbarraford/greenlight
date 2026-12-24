@@ -515,7 +515,7 @@ def _minutes(last, now):
 def sweep_pids():
     """A killed run leaves its pid file. Hold an automation's lock so a concurrent run's fresh pid file isn't removed."""
     for f in diag.dead_pid_files():
-        if f.name.startswith("orchestrator-phase-"):
+        if f.parent == diag.home():
             with contextlib.suppress(OSError):
                 f.unlink()
             continue

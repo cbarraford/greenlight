@@ -775,6 +775,8 @@ def with_fixes(d):
             fix = f"run {name.removesuffix('_auth')} auth status to see what's wrong"
         elif name == "agent_cli" or (name.startswith("agent_") and name.removeprefix("agent_") in _AGENT_CLIS):
             fix = _agent_fix(name, state, d["checks"])
+        elif name == "self_update" and state == "other_checkout":
+            fix = "point self_update.source in ~/.greenlight/config.json at the installed skill checkout, or remove self_update"
         else:
             fix = _FIX.get(name)
         if fix:
@@ -875,15 +877,16 @@ def dead_pid_files():
     dead = []
     for f in [*(home() / "auto").glob("*.pid"), *home().glob("orchestrator-phase-*.pid")]:
         with contextlib.suppress(OSError, ValueError, TypeError, AttributeError, OverflowError):
-            root = f.stem.removeprefix("orchestrator-phase-")
-            if root != f.stem and root.isdigit() and int(root) > 0:
-                try:
-                    os.kill(int(root), 0)
-                    continue
-                except PermissionError:
-                    continue
-                except ProcessLookupError:
-                    pass
+            if f.parent == home():
+                root = f.stem.removeprefix("orchestrator-phase-")
+                if root != f.stem and root.isdigit() and int(root) > 0:
+                    try:
+                        os.kill(int(root), 0)
+                        continue
+                    except PermissionError:
+                        continue
+                    except ProcessLookupError:
+                        pass
             t = f.read_text()
             pid = int(json.loads(t).get("phase") if t.lstrip().startswith("{") else t)
             if pid <= 0:

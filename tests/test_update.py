@@ -489,5 +489,6 @@ def test_doctor_says_when_the_checkout_cannot_update_itself(git_skill):
     assert check() == (False, "branch")
     (diag.home() / "config.json").write_text(json.dumps({"self_update": {"source": str(_origin)}}))
     assert check() == (False, "other_checkout")
+    assert "self_update.source" in diag.with_fixes({"ok": False, "checks": [{"check": "self_update", "ok": False, "state": "other_checkout"}]})["fixes"]["self_update"]
     (diag.home() / "config.json").unlink()
     assert check() is None  # self_update is off
