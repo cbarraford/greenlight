@@ -514,7 +514,8 @@ final class Core: ObservableObject {
         let body = "(Greenlight, not typed by the user: after your [console: …] they typed in \(p.name)'s terminal, and its agent is now "
             + "\(st), no longer waiting on them.) Read its screen and confirm in a line that it moved on (if it's asking again, say what"
             + (st == "done" ? "; if it was interrupted and asks what to do instead, or has an unsent draft, they're still on it: say so" : "") + "). "
-            + "Then carry on to the next workspace blocked on the user, as you were; if none is left, say so."
+            + "Then carry on to the next workspace blocked on the user, as you were, opening its terminal; if none is left, say so and "
+            + "take them back up with [console: \(centerMark)]."
         let onChat = sameHost(p.host, chatHost), r = Run("Carry on: \(p.name) resumed", on: p.host)  // the Chief that pointed: it has the walk-through
         if !onChat { r.meterStale = true }
         r.carry = p
@@ -2202,8 +2203,9 @@ final class Core: ObservableObject {
         tps = 0
         if ok && !r.stopping && !r.watch && !r.checkIn {
             if let w = st.console {
-                if let c = r.carry, keyAt > c.typed ?? .distantPast || c.moved == "done" {
-                    msgs.append(Msg(.note, "Next: \(w), not opened: you may still be typing in \(c.name)'s terminal."))
+                let up = w == centerMark  // up leaves a draft where it is, so only keys since hold it
+                if let c = r.carry, keyAt > c.typed ?? .distantPast || (c.moved == "done" && !up) {
+                    msgs.append(Msg(.note, "Next: \(up ? "the Center view" : w), not opened: you may still be typing in \(c.name)'s terminal."))
                 } else { openConsole(w) }
                 if !r.superseded { point(w, on: r.runHost) }
             }

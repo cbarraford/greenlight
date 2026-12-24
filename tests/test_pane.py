@@ -119,6 +119,19 @@ def test_split_send_capture_and_wait():
             assert sres["ok"] is True
             send_mock.assert_called_once_with("%1", "hello", True)
 
+            pane.key_pane("mc-cur", ["Down", "C-c", "Enter"])
+            assert tmux_calls[-1] == ("send-keys", "-t", "%1", "--", "Down", "C-c", "Enter")
+            n = len(tmux_calls)
+            for bad in (lambda: pane.key_pane("mc-cur", ["Down", "rm -rf"]), lambda: pane.send_pane("mc-cur", "ls\n")):
+                try:
+                    bad()
+                    raise AssertionError("expected ValueError")
+                except ValueError:
+                    pass
+            assert len(tmux_calls) == n and send_mock.call_count == 1  # neither reached the pane
+            rc, out = _capture_main(["key", "mc-cur", "Up", "--json"])
+            assert rc == 0 and json.loads(out)["ok"] is True
+
             cap = pane.capture_pane("mc-cur", lines=50, unwrap=True, ansi=True)
             assert cap["lines"] == 2 and "listening on :3000" in cap["text"]
             assert "-J" in tmux_calls[-1] and "-e" in tmux_calls[-1]

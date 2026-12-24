@@ -36,6 +36,9 @@ MAX_EVENTS_BYTES = 1 << 20
 SKILL_SOURCE = Path(__file__).resolve().parent.parent / "prompts" / "pane-skill.md"
 
 
+KEY_RE = re.compile(r"(?:[CMS]-)*(?:[!-~]|Up|Down|Left|Right|Enter|Escape|Tab|BTab|BSpace|Space|Home|End|PageUp|PageDown|DC|IC|F[1-9]|F1[0-2])")
+
+
 def _home(home: Path | str | None = None) -> Path:
     return Path(home) if home is not None else Path(os.environ.get("GREENLIGHT_HOME") or Path.home() / ".greenlight")
 
@@ -347,9 +350,21 @@ def split_pane(
 
 
 def send_pane(target: str, text: str, *, enter: bool = False) -> dict[str, Any]:
-    """Send text into a target Basement pane."""
+    """Type text into a target Basement pane; without `enter` it's left at the prompt."""
+    if not enter and re.search(r"[\r\n]", text):
+        raise ValueError("a line break acts as Enter: pass --enter, or send one line")
     handle, info = _resolve_target(target)
     ade_basement.send(handle, text, enter)
+    return {"ok": True, "pane_id": handle, "session": info["session"] if info else ""}
+
+
+def key_pane(target: str, keys: list[str]) -> dict[str, Any]:
+    """Press named keys (tmux's names) in a target Basement pane, in order."""
+    bad = [k for k in keys if not KEY_RE.fullmatch(k)]
+    if bad or not keys:  # tmux would type an unknown name out as text
+        raise ValueError(f"unknown key: {' '.join(bad) or '(none)'}; use Up, Down, Enter, Escape, Tab, BSpace, C-c, …")
+    handle, info = _resolve_target(target)
+    ade_basement.send_keys(handle, keys)
     return {"ok": True, "pane_id": handle, "session": info["session"] if info else ""}
 
 
@@ -497,6 +512,11 @@ def _build_parser() -> argparse.ArgumentParser:
     send_p.add_argument("--enter", action="store_true")
     send_p.add_argument("--json", action="store_true")
 
+    key_p = sub.add_parser("key", help="Press keys in a pane, by tmux name (Up, Down, Enter, Escape, C-c)")
+    key_p.add_argument("target")
+    key_p.add_argument("keys", nargs="+")
+    key_p.add_argument("--json", action="store_true")
+
     cap_p = sub.add_parser("capture", help="Capture pane screen and scrollback")
     cap_p.add_argument("target", nargs="?", default="")
     cap_p.add_argument("--lines", type=int, default=200)
@@ -572,6 +592,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if not res.get("timed_out") and not res.get("exited") and res.get("exit_code") in (None, 0) else 1
     if args.sub == "send":
         _emit(send_pane(args.target, args.text, enter=args.enter), args.json)
+        return 0
+    if args.sub == "key":
+        _emit(key_pane(args.target, args.keys), args.json)
         return 0
     if args.sub == "capture":
         _emit(capture_pane(args.target, lines=args.lines, unwrap=args.unwrap, ansi=args.ansi), args.json)
