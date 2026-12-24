@@ -464,6 +464,40 @@ def test_the_service_stops_when_turned_off_and_restarts_on_new_code(home, monkey
         assert out.result(timeout=5) == code
 
 
+@pytest.mark.parametrize("broken", ["", '{"phone": {"ena', None])
+def test_a_config_caught_half_written_is_not_turning_it_off(home, monkeypatch, broken):
+    f = home / "config.json"
+    on = json.dumps({"phone": {"enabled": True, "port": free_port()}})
+
+    def damage():
+        f.unlink(missing_ok=True) if broken is None else f.write_text(broken)
+    monkeypatch.setattr(phone_api, "WATCH_SECS", 0.05)
+    monkeypatch.setattr(phone_api, "_code_stamp", lambda: ("a", 1))
+    damage()
+    with ThreadPoolExecutor(1) as pool:
+        out = pool.submit(phone_api.serve, True)  # it starts while the file is broken, and waits
+        time.sleep(0.2)
+        assert not out.done()
+        f.write_text(on)
+        time.sleep(0.3)
+        damage()
+        time.sleep(0.3)
+        assert not out.done()
+        f.write_text('{"phone": {"enabled": false}}')
+        assert out.result(timeout=5) == 0
+
+
+def test_installing_warns_about_what_would_break_later(tmp_path, monkeypatch):
+    script = tmp_path / "scripts" / "phone_api.py"
+    (tmp_path / ".git").mkdir()
+    monkeypatch.setattr(phone_api.shutil, "which", lambda name: "/bin/claude" if name == "claude" else None)
+    assert phone_api._install_warnings(script) == []
+    (tmp_path / ".git").rmdir()
+    (tmp_path / ".git").write_text("gitdir: x")
+    monkeypatch.setattr(phone_api.shutil, "which", lambda name: None)
+    assert len(phone_api._install_warnings(script)) == 2
+
+
 def test_foreground_serve_ignores_code_updates_and_code_stamp_tracks_nested_scripts(home, tmp_path, monkeypatch):
     # real _code_stamp tracks nested scripts/_gl/*.py and ignores __pycache__
     scripts_dir = tmp_path / "scripts"
@@ -562,7 +596,9 @@ def test_away_hours_and_push_tokens_through_the_server(srv, home):
     assert json.loads((home / "phone.json").read_text())["devices"][0]["push"] == push | {"told": []}
 
 
-def test_the_loft_needs_a_paired_phone_and_answers_unchanged(srv, monkeypatch):
+def test_the_loft_needs_a_paired_phone_and_answers_unchanged(srv, monkeypatch, tmp_path):
+    (tmp_path / "last.json").write_text("{}")
+    monkeypatch.setattr(phone_api.phone_loft.greenlight, "STATE", tmp_path)
     monkeypatch.setattr(phone_api.phone_loft, "_last", (0, {}))
     monkeypatch.setattr(phone_api.phone_loft, "snapshot", lambda: {"pucks": [], "scanned": 5})
     assert call(srv, "GET", "/v1/loft").code == 401

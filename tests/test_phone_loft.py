@@ -5,10 +5,12 @@ import json
 import re
 import shutil
 import subprocess
+import threading
 from pathlib import Path
 
 import pytest
 
+import greenlight
 import phone_loft
 
 NOW = 1_800_000_000
@@ -65,14 +67,45 @@ def test_shipped_and_decided_hold_only_whats_recent():
     assert [(d["what"], d["why"], d["goal"]) for d in out["decided"]] == [("Chose: Use the database", "Two agents need it.", "Do live")]
 
 
-def test_the_board_is_read_once_for_requests_close_together(monkeypatch):
+def test_the_board_is_read_once_for_requests_close_together(monkeypatch, tmp_path):
     reads = []
+    monkeypatch.setattr(greenlight, "STATE", tmp_path)
+    (tmp_path / "last.json").write_text("{}")
     monkeypatch.setattr(phone_loft, "_last", (0, {}))
     monkeypatch.setattr(phone_loft, "snapshot", lambda: reads.append(1) or {"pucks": []})
     assert phone_loft.board() is phone_loft.board() and len(reads) == 1
     monkeypatch.setattr(phone_loft, "FRESH_SECS", -1)
     phone_loft.board()
     assert len(reads) == 2
+
+
+def test_a_slow_read_of_the_board_holds_up_only_the_first(tmp_path, monkeypatch):
+    (tmp_path / "last.json").write_text("{}")
+    monkeypatch.setattr(phone_loft.greenlight, "STATE", tmp_path)
+    old, go, began = {"pucks": [], "scanned": 1}, threading.Event(), threading.Event()
+    monkeypatch.setattr(phone_loft, "_last", (0, old))
+
+    def slow():
+        began.set()
+        assert go.wait(10)
+        return {"pucks": [], "scanned": 2}
+    monkeypatch.setattr(phone_loft, "snapshot", slow)
+    t = threading.Thread(target=phone_loft.board)
+    t.start()
+    assert began.wait(10) and phone_loft.board() == old
+    go.set()
+    t.join()
+    assert phone_loft.board()["scanned"] == 2
+
+
+def test_a_host_that_never_scanned_has_an_empty_board(monkeypatch, tmp_path):
+    monkeypatch.setattr(greenlight, "STATE", tmp_path)
+    monkeypatch.setattr(phone_loft, "_last", (0, {}))
+    page = phone_loft.loft(phone_loft.board(), [], NOW)
+    assert page["goals"] == [] and page["scanned"] is None
+    (tmp_path / "last.json").write_text("{}")
+    monkeypatch.setattr(phone_loft, "snapshot", lambda: {"pucks": [puck("a")]})
+    assert len(phone_loft.board()["pucks"]) == 1  # the first scan shows at once
 
 
 @pytest.mark.skipif(not shutil.which("node"), reason="needs node")

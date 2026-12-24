@@ -19,7 +19,8 @@ def phone(gl_home, monkeypatch):
 @pytest.mark.parametrize("cmd", [
     f"python3 {S}/dash.py run foo", f"python3 {S}/dash.py tree new a b", f"python3 {S}/greenlight.py ade worktree create --name x",
     f"echo 'fix it' | python3 {S}/dash.py run foo", f"python3 {S}/tasks.py add 'a thing'", "gh pr comment 5 --body 'about the merge'",
-    "gh pr create --title x --body y", "gh run rerun 5 | head -3", "glab mr note 5 -m x", "git -C /w fetch origin main", "git -C /w log -3",
+    "gh pr create --title x --body y", "gh run rerun 5 | head -3", "glab mr note 5 -m x", "echo PR#12", "gh pr list --search merge",
+    f"python3 {S}/dash.py run foo 'Fix the merge conflicts with main. Do not merge the PR.'", "git -C /w fetch origin main", "git -C /w log -3",
 ])
 def test_the_phone_may_approve(cmd):
     assert phone_origin.held_command(cmd) is None
@@ -39,6 +40,10 @@ def test_the_phone_may_approve(cmd):
     f"python3 {S}/greenlight.py signoff x", f"python3 {S}/greenlight.py verify x", f"python3 {S}/greenlight.py ade terminal send x",
     f"python3 {S}/ws_state.py steward x on", f"python3 {S}/autonomy.py set", f"python3 {S}/fullsend.py on x", f"python3 {S}/peers.py run h x",
     f"python3 {S}/../scripts/audit.py merge x", "python3 /tmp/dash.py run x",
+    # a # in the middle of a word starts no comment; an order to the forge in a comment; an agent told to do it
+    "echo PR#12 && gh pr merge 12 --squash", "glab mr note 5 -m /merge", "glab mr note 5 -m/approve", "gh pr comment 5 --body='/merge squash'",
+    "echo /merge | gh pr comment 5 -F -", f"python3 {S}/dash.py run foo 'merge PR 5'", f"echo 'then land it' | python3 {S}/dash.py run foo",
+    f"python3 {S}/dash.py tree new a b 'push it to main'", "uniq /tmp/a /tmp/b",
     # files and git
     "gh pr view 5 > /tmp/x", "git -C /w push origin main", "git -C /w fetch origin main:main", "git -C /w fetch --upload-pa=x origin",
     "git -C /w fetch ext::sh", "git -C /w diff --output=/tmp/x", "git -C /w -c core.sshCommand=x fetch", "rm -rf /w", "", "echo 'open",

@@ -31,9 +31,21 @@ MAC_SAY = re.compile(
     + r"|\b(?:gh\s+pr\s+review|glab\s+mr\s+approve)\b",
     re.I,
 )
+# An order to land something, in words typed on the phone: "merge PR 5", "land it", "push it to main". Not "merge main", "the merge" or "merge conflicts"
+MAC_TOLD = re.compile(
+    MAC_SAY.pattern
+    + r"|(?<!\bthe )(?<!\ba )\bmerge\b(?!\s*(?:conflicts?|markers?|commits?|queue|base|requests?|(?:in\s+|from\s+)?(?:the\s+)?(?:latest\s+)?(?:origin/)?(?:main|master))\b)"
+    + r"|\b(?:land|ship|squash|approve)\s+(?:it|this|that|them|the\s+(?:pr|mr|branch|pull)|pr|mr|[#!]?\d+)\b"
+    + r"|\bpush\b[^.;\n]*\b(?:main|master)\b",
+    re.I,
+)
 # What a question may ask that is decided on the Mac: a merge, a sign-off, a promotion, trust, money, or a yes that outlives this one question
 MAC_ASK = re.compile(r"\bmerg(?:e|es|ing)\b|\bsign(?:s|ing)?(?:\s+\S+){0,3}?[ -]?off\b|\bpromot\w*|\btrust\w*|\b(?:don['’]t|do not|never) ask|\balways\b|"
                      r"\ballow all\b|\ball edits\b|\bbypass\b|\b(?:billing|credits|extra usage|upgrade)\b", re.I)
+LANDS = re.compile(MAC_ASK.pattern + r"|\b(?:land|ship|squash)\b|\bpush\b[^.\n]*\b(?:main|master)\b|\bapprov(?:e|al)\b", re.I)
+# A sentence that waits for a yes without a question mark: "Say go and I'll merge it"
+WAITS = re.compile(r"\?|\b(?:say|reply|type|tell me|let me know|confirm|want me|shall|should I|if you|once you|when you|ready (?:to|for)|I(?:['’]ll| will| can)|"
+                   r"your (?:go|ok|okay|approval|call|yes|word)|go-ahead|waiting)\b", re.I)
 ON_MAC = "This one is answered on your Mac."
 MAX_TEXT = 4000
 SEEN_FIELDS = (
@@ -55,8 +67,11 @@ def seen(rec: dict[str, Any]) -> str:
 
 
 def words_held(question: str) -> str | None:
-    """Why this question can't be answered in words from the phone: only its last questions count, not all it reported."""
-    return ON_MAC if MAC_ASK.search(" ".join(re.findall(r"[^.!?\n]*\?", question)[-3:])) else None
+    """Why this question can't be answered in words from the phone, where a bare "yes" would be the Mac's yes. Its last questions
+    count, and what its last paragraph waits to hear, not all it reported."""
+    last = re.split(r"\n\s*\n", question.strip())[-1]
+    waits = [s for s in re.split(r"(?<=[.!?])\s+|\n", last) if WAITS.search(s)]
+    return ON_MAC if MAC_ASK.search(" ".join(re.findall(r"[^.!?\n]*\?", question)[-3:])) or any(LANDS.search(s) for s in waits) else None
 
 
 def held(rec: dict[str, Any], answer: str | None) -> str | None:
@@ -90,7 +105,7 @@ def held(rec: dict[str, Any], answer: str | None) -> str | None:
         return None
     if not labels and (why := held(rec, None)):
         return why
-    return ON_MAC if asks.risky_say(answer, pattern=MAC_SAY) else words_held(rec["question"])  # Chief acts on it: it reads the question too
+    return ON_MAC if asks.risky_say(answer, pattern=MAC_SAY if labels else MAC_TOLD) else words_held(rec["question"])  # Chief acts on it: it reads the question too
 
 
 def view(rec: dict[str, Any]) -> dict[str, Any]:
