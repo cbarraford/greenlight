@@ -2147,9 +2147,10 @@ final class Core: ObservableObject {
 
     var outboxProc: Process?, localOutboxProc: Process?
     /// Tails `h`'s outbox.jsonl: the configured host's, and (macSide) this Mac's too, whose scan asks about its own workspaces.
+    /// `exec`: bash would keep tail as a child, and ending the shell (a quit) left it running until the next line.
     func tailOutbox(on h: String = host) {
         let n = seen(h), from = n < 0 ? "$(wc -l < \"$f\" | tr -d ' ')" : "\(n)", main = sameHost(h, host)
-        let p = executor.stream("f=\(shellPath(hostPaths(for: h).home))/outbox.jsonl; touch \"$f\"; n=\(from); echo \"#start $n $(wc -l < \"$f\" | tr -d ' ')\"; tail -n +$((n+1)) -F \"$f\" 2>/dev/null",
+        let p = executor.stream("f=\(shellPath(hostPaths(for: h).home))/outbox.jsonl; touch \"$f\"; n=\(from); echo \"#start $n $(wc -l < \"$f\" | tr -d ' ')\"; exec tail -n +$((n+1)) -F \"$f\" 2>/dev/null",
             on: h, mux: false,
             onLine: { [weak self] l in self?.ping(l, from: h) },
             onFinish: { [weak self] _ in  // network drop, sleep, host reboot: reconnect
