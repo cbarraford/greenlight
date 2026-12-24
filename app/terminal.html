@@ -2416,7 +2416,7 @@ function sniff(p, s, deferRender = false){
 }
 // Claude works while its spinner line ("✶ Skedaddling… (3s · …)") sits above its ❯ input box (never its footer below); Codex and agy show a timer or interrupt hint
 const BUSY_CLAUDE = /^[^\w\s❯>] ?\S[^(]*…(?: \(\d+[smh]\b|$)/;
-const BUSY_OTHER = /^(?:[•·⠋-⣿◈⌬]\s*)?(?:Working\s*\(\d+s\b|.*(?:esc to interrupt|\(esc to cancel\b|ctrl\+c to (?:interrupt|stop|cancel)))/i;
+const BUSY_OTHER = /^(?:[•·⠁-⣿◈⌬]\s*)?(?:Working\s*\((?:\d+[hms]\s+)*\d+[hms]\b|.*(?:esc to interrupt|\((?:[^()]*\s)?esc to cancel\b|ctrl\+c to (?:interrupt|stop|cancel)))/i;
 const CLAUDE_BOX_RULE = /^[─━═╭╮╰╯]{3,}$/;
 const CLAUDE_FOOTER_MAX = 10, CLAUDE_SCAN_TAIL = 60, CLAUDE_SPIN_WIN = 15;
 const CLAUDE_INTERRUPT = /esc to interrupt|esc interrupt|\(esc to cancel\b|ctrl\+c to (?:interrupt|stop|cancel)/i;
@@ -2486,6 +2486,42 @@ function claudeSpinLines(rawLines){
     : rawLines.slice(-CLAUDE_SPIN_WIN);
   return above.map(r => r.trim()).filter(s => !isKnownClaudeFooter(s));
 }
+// agy draws a bare braille spinner row above its `>` box, and its background tasks and subagents under the box after its turn ended.
+// Mirrors ade_common.spinner_above() and agy_bg_tasks(): out of step, the tab flashes between this scan and the trees polls.
+const AGY_TRAY = /^[●◯]\s+(?:\[\d{2}:\d{2}:\d{2}\]|Agent\s*\(|\d+\s+(?:background\s+)?(?:tasks?|subagents?|agents?)\b)/;
+const AGY_DONE = /\b(?:done|completed|finished|failed|error|exited|cancell?ed|stopped)\b/i;
+const AGY_ACTIVE = /\b(?:running|working|generating|thinking|waiting|starting|pending|queued|active|spawning)\b/i;
+const AGY_TASKS_MAX = 2 * 3600e3;  // ade_common.BG_SHELLS_MAX_H: a server left running isn't work forever
+function agyBox(rows){  // the `>` input box's rules, [top, bottom]: a third one can close the task strip under it
+  const rules = rows.flatMap((r, i) => isBoxRule(r) ? [i] : []);
+  for (let k = rules.length - 1; k > 0 && rows.length - rules[k] <= 12; k--)
+    if (/^\s*>(?:\s|$)/.test(rows[rules[k - 1] + 1])) return [rules[k - 1], rules[k]];
+  return null;
+}
+function agySpins(rows){
+  for (const r of rows.toReversed()) {
+    if (/^\s*[>❯]\s*\d\.\s/.test(r)) return false;  // a menu waits for you, whatever spins above it
+    if (/^\s*[⠁-⣿]\s+\S/.test(r)) return true;
+    if (/^\s/.test(r) || AGY_TRAY.test(r)) continue;  // a reply's prose, a tip or queued text
+    if (/^[⏺●]/.test(r)) return false;  // its last output, whatever it or older rows quote
+    if (BUSY_OTHER.test(r)) return true;
+  }
+  return false;
+}
+function agyTasks(rows, [top, bottom]){
+  if (rows.slice(top + 1, bottom).some(r => !/^\s*(?:>\s*)?$/.test(r))) return false;  // a draft
+  const tasks = [], width = rows[bottom].trim().length;
+  for (const r of rows.slice(bottom + 1).map(r => r.trim())) {
+    if (isBoxRule(r) || CLAUDE_STATUS_BAR.test(r)) break;
+    if (AGY_TRAY.test(r)) tasks.push(r); else if (tasks.length) tasks[tasks.length - 1] += " " + r;  // a narrow pane wraps them
+  }
+  return tasks.some(t => !AGY_DONE.test(t) && (AGY_ACTIVE.test(t) || /(?:…|\.\.\.)$/.test(t) || t.length >= Math.max(16, width - 4)));
+}
+function agyWorks(p, rows){
+  const box = agyBox(rows), spins = agySpins(box ? rows.slice(0, box[0]) : rows);
+  if (spins || !box || !agyTasks(rows, box)) { p.tasksAt = 0; return spins }
+  return Date.now() - (p.tasksAt ||= Date.now()) < AGY_TASKS_MAX;
+}
 // Brief working blips (stale trees polls, sub-second title spinners, mid-redraw frames) must stay "work" for WORK_DWELL before
 // mounting the sidebar's Working section, so the workspace list doesn't jump down and back up in a split second.
 var WORK_DWELL = 1500;
@@ -2500,13 +2536,13 @@ function working(p){
   if (!panes.has(p.id)) return;
   const b = p.t.buffer.active, was = p.st, claude = isClaude(p); let spin = /^[⠀-⣿]/.test(p.title || "");
   if (!spin) {
-    if (claude) {
+    if (claude || isAgy(p)) {
       const raw = [];
       for (let y = b.length - 1; y >= Math.max(0, b.length - 120) && raw.length < CLAUDE_SCAN_TAIL; y--) {
         const l = b.getLine(y)?.translateToString(true); if (l && l.trim()) raw.push(l);
       }
       raw.reverse();
-      spin = claudeSpinLines(raw).some(l => BUSY_CLAUDE.test(l));
+      spin = claude ? claudeSpinLines(raw).some(l => BUSY_CLAUDE.test(l)) : agyWorks(p, raw);
     } else {
       for (let y = b.length - 1, n = 0; y >= Math.max(0, b.length - 80) && n < 15 && !spin; y--) {  // the last 15 lines with text
         const l = b.getLine(y)?.translateToString(true).trim(); if (l) { n++; spin = BUSY_OTHER.test(l) } }

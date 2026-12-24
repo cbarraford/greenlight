@@ -3537,7 +3537,9 @@ def verify_trees_and_ride_queues(ui1: uitest.UITestSession) -> None:
         t = settle("a held fetch in flight", lambda x: x["inFlight"])
         assert ui1.action("ageTrees", secs=61, stream=False)["ok"]
         assert ui1.action("frame", server=True)["ok"]
-        settle("a fresh frame doesn't keep a hung fetch alive", lambda x: x["ends"] > t["ends"] and not x["inFlight"])
+        settle("a fresh frame doesn't keep a hung fetch alive", lambda x: x["ends"] > t["ends"])
+        # one asked for meanwhile runs next and is held too (#854): let it go, whenever it starts
+        settle("no fetch in flight", lambda x: not x["inFlight"] or ui1.action("treesEnd") is None)
         print("ok  one feed: a fetch hung over 60 s is still killed while frames come")
 
         assert ui1.action("frame", server=True)["ok"]

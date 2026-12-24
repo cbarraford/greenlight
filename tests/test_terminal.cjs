@@ -3910,6 +3910,34 @@ test("agent status scans read the viewport once, then pick up writes and resizes
   assert.deepEqual(result, [1, 3, "first", "second", "second"]);
 });
 
+test("an agy tab works while its spinner or background tasks show, and only then (#835)", async page => {
+  const {id} = await selPane(page);
+  const rule = "─".repeat(50), bar = "[Gemini 4 Neon ⚡high] █░░░░░░░░░ 10% | 🖥 devbox | 📁 widgets (main)", box = [rule, ">", rule];
+  const st = rows => page.evaluate(([id, rows]) => {
+    const p = panes.get(id); p.title = "◈ agy";
+    p.t.wasmTerm.write("\x1b[2J\x1b[H" + rows.join("\r\n")); working(p); return p.st;
+  }, [id, rows]);
+  for (const rows of [
+    ["● Edit(a.py)", "⣽ Running command...", ...box, bar], ["  ⠇ Thinking...", ...box, bar], ["⠙ Generating...", rule, "> next, do this", rule, bar],
+    ["Working (59s · esc to cancel)", ...box, bar], ["Working (1m 5s · esc to cancel)", ...box, bar], ["Working (1h 2m 5s)", ...box, bar],
+    ["Started.", ...box, "● [00:01:23] pytest -q  running", bar], ["Started.", ...box, "  ● Agent(Researcher)  Generating · 15m22s", rule, bar],
+    ["Two jobs.", ...box, "● [00:02:10] make lint  done", "● [00:00:45] make test-py", "  running", bar],
+    ["⣽ Working..."],  // no box on screen
+  ]) assert.equal(await st(rows), "work", rows.join("\n"));
+  for (const rows of [
+    ["All done.", ...box, bar], ["⠋ Thinking...", "● The spinner row is above, this reply came after it", ...box, bar],
+    ["● It says:", "  press (esc to cancel) to stop", ...box, bar], ["Finished.", ...box, "● [00:01:23] check running jobs  exited (0)", bar],
+    ["Observed: ● Agent(Researcher) · Generating", "● [00:02:00] make test-py  running", ...box, bar],
+    ["⣽ Running command...", "Requesting permission for:", "  make test", "> 1. Yes", "  2. No", "Enter to select · Esc to cancel"],
+  ]) assert.equal(await st(rows), "idle", rows.join("\n"));
+  const tasks = ["Started.", ...box, "● [00:01:23] serve  running", bar];
+  assert.equal(await st(tasks), "work");
+  await page.evaluate(id => { panes.get(id).tasksAt -= 2 * 3600e3 }, id);
+  assert.equal(await st(tasks), "idle", "a server left running isn't work forever");
+  // Codex and the rest: a timer past a minute is still a timer
+  assert.deepEqual(await page.evaluate(() => ["• Working (1m 05s • esc to interrupt)", "Working (2h 1m 5s", "Esc to cancel"].map(l => BUSY_OTHER.test(l))), [true, true, false]);
+});
+
 test("a full terminal repaint reads the viewport once and skips undecorated spaces", async page => {
   const {id} = await selPane(page);
   const result = await page.evaluate(id => {
