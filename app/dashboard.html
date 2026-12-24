@@ -3105,9 +3105,9 @@ function topBar(fsAll){
   const bar = document.getElementById("bar");
   bar.style.display = !ui.page && !shows("hex") ? "none" : "";
   if (ui.page) {
-    const pageKey = `${ui.page.name}\0${ui.page.host || ""}`;
-    const had = bar._mode === "page" && bar._page === pageKey && bar.contains(document.activeElement) && document.activeElement.id;
-    bar._mode = "page"; bar._page = pageKey; bar._board = null;
+    const page = ui.page;
+    const had = bar._mode === "page" && bar._page === page && bar.contains(document.activeElement) && document.activeElement.id;
+    bar._mode = "page"; bar._page = page; bar._board = null;
     bar.replaceChildren();
     const p = pagePuck(), mr = p && p.mr || {};
     bar.append(h("button", {class:"btn back", id:"pb-back", onclick: closePage}, icon("chevron-left"), ui.view !== "loft" ? "Workspaces" : ui.goal ? "Goal" : "Goals"),
@@ -3121,7 +3121,7 @@ function topBar(fsAll){
     if (p) bar.append(h("button", {class:"btn", id:"pb-basement", title: basementTip(p), onclick: () => toBasement(p.name)}, h("span", {class:"mono muted"}, "›_"), "Basement"));
     if (safeHttpUrl(mr.web_url)) bar.append(h("a", {class:"btn pri", id:"pb-open", href: mr.web_url}, `Open ${mrRef(mr)} in ${forgeName(mr)}`));
     if (had) keysHere(() => {
-      if (!ui.page || `${ui.page.name}\0${ui.page.host || ""}` !== pageKey) return;
+      if (ui.page !== page) return;
       const el = document.getElementById(had);
       const dst = el && !el.disabled && bar.contains(el) ? el
         : document.getElementById("pb-basement") || document.getElementById("pb-open") || document.getElementById("pb-back");
@@ -3152,7 +3152,7 @@ function topBar(fsAll){
     const qWrap = h("span", {class:"qwrap"}, icon("search"), qInp);
     const tailEl = h("span", {class:"bartail", style:"display:contents"});
     bar.append(titleEl, deskEl, segEl, h("button", {type:"button", class:"btn lftnew", id:"lft-new", onclick: newGoal}, icon("plus", 14), "New goal…"), qWrap, tailEl);
-    bar._mode = "board";
+    bar._mode = "board"; bar._page = null;
     bar._board = {titleEl, deskEl, segEl, segBtns, qWrap, qInp, tailEl, tailSig: "", attSig: "", deskSig: ""};
   }
   const B = bar._board;

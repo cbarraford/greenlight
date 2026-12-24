@@ -145,8 +145,16 @@ test("a refresh or activation keeps the control Tab reached, in the board's view
   assert.equal(await page.evaluate(() => document.activeElement === document.body), true, "a refresh focus()ed the page's bar with the keys in the composer");
   await page.evaluate(() => dispatchEvent(new Event("focus")));  // ... but there again with the keys
   assert.equal((await active(page)).id, "pb-back");
+  // page -> page (synchronous and deferred) never carries toolbar focus to another open page, including a same-named workspace on another host
+  await page.focus("#pb-back"); await page.evaluate(() => mc.openPage("auth-login"));
+  assert.equal(await page.evaluate(() => document.activeElement === document.body), true, "synchronous page -> page carried toolbar focus");
+  await page.focus("#pb-back"); await page.evaluate(u => { keysLeft(); mc.update(u); mc.openPage("billing"); dispatchEvent(new Event("focus")) }, moved(SNAP_PG_NO_MV, ts++));
+  assert.equal(await page.evaluate(() => document.activeElement === document.body), true, "deferred page -> page inherited toolbar focus");
+  const SNAP_PG_REMOTE = {...SNAP_PG_NO_MV, pucks: SNAP_PG_NO_MV.pucks.map(p => p.name === "billing" ? {...p, host: "remote", _runHost: "remote"} : p)};
+  await page.focus("#pb-back"); await page.evaluate(([u1, u2]) => { keysLeft(); mc.update(u1); mc.update(u2); mc.openPage("billing"); dispatchEvent(new Event("focus")) }, [moved(SNAP_PG_NO_MV, ts++), moved(SNAP_PG_REMOTE, ts++)]);
+  assert.equal(await page.evaluate(() => document.activeElement === document.body), true, "deferred reopen of same-named workspace on another host inherited toolbar focus");
   // page -> board while focusLater is armed never steals focus onto a board control (including a workspace named "back" with #pg-back)
-  await page.focus("#pb-back"); await page.evaluate(u => { keysLeft(); mc.update(u); closePage(); dispatchEvent(new Event("focus")) }, moved(SNAP_PG_NO_MV, ts++));
+  await page.focus("#pb-back"); await page.evaluate(u => { keysLeft(); mc.update(u); closePage(); dispatchEvent(new Event("focus")) }, moved(SNAP_PG_REMOTE, ts++));
   assert.equal(await page.evaluate(() => document.activeElement === document.body), true, "closing a page left a stale bar focusLater armed");
   // board -> page while keysAway is true never captures board-bar #q into focusLater
   await page.focus("#q"); await page.evaluate(() => { keysLeft(); mc.openPage("billing"); closePage(); dispatchEvent(new Event("focus")) });
