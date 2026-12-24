@@ -924,9 +924,19 @@ with mock.patch.object(audit, "forge_refs", return_value=("abc", "main", "base1"
         contextlib.redirect_stdout(io.StringIO()):
     assert audit.checked_merge("gitlab", "a/b", "5", "main", "abc", "base1", ["glab", "mr", "merge", "5", "-R", "a/b", "--yes"]) == 1
 
-with mock.patch.object(audit.subprocess, "run") as ran:
+with mock.patch.object(audit.subprocess, "run", return_value=proc(0, "", "note: fine")) as ran, contextlib.redirect_stdout(io.StringIO()) as out:
     audit.rescan(WTS[0]["path"])
+assert out.getvalue() == ""
 assert ran.call_args.args[0][-3:] == ["scan", "--workspace", os.path.realpath(WTS[0]["path"])], "the gate refreshes one row"
+# a rescan that fails says so: the gate's refusal after it ("no principal goal") only speaks for the older scan
+with mock.patch.object(audit.subprocess, "run", return_value=proc(1, "", "note\nscan failed (GitHub rate limited): GraphQL: limit\n")), \
+        contextlib.redirect_stdout(io.StringIO()) as out:
+    audit.rescan(WTS[0]["path"])
+assert out.getvalue() == "audit: the rescan failed, so the older scan still stands: scan failed (GitHub rate limited): GraphQL: limit\n"
+with mock.patch.object(audit.subprocess, "run", side_effect=subprocess.TimeoutExpired("scan", 600)), \
+        contextlib.redirect_stdout(io.StringIO()) as out:
+    audit.rescan()
+assert out.getvalue() == "audit: the rescan failed, so the older scan still stands: TimeoutExpired\n"
 
 with mock.patch.object(greenlight, "run", return_value="ok") as routed:
     orchestrate.TICK_LOCK_FD = 55
