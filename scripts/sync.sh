@@ -12,6 +12,7 @@ D=${D#"~/"}  # ssh and rsync both start in the home folder
 kind=$(ssh "$H" sh -s -- "$(printf %q "$D")" <<'REMOTE'
 if [ -e "$1/.git" ]; then echo git
 elif [ -L "$1" ]; then echo link
+elif ! command -v rsync >/dev/null; then echo norsync
 else mkdir -p "$1" && echo copy; fi
 REMOTE
 )
@@ -19,6 +20,7 @@ case $kind in
   copy) ;;
   git) echo "$H has a git checkout at $D: run git pull there instead (from here: make deploy)" >&2; exit 1 ;;
   link) echo "$D on $H is a link, to a version the app installed or to a checkout elsewhere: update that instead" >&2; exit 1 ;;
+  norsync) echo "$H has no rsync, which copies the files: install it there first (Ubuntu or Debian: sudo apt install rsync)" >&2; exit 1 ;;
   *) echo "couldn't tell what $H has at $D" >&2; exit 1 ;;
 esac
 [ -d memory ] && { rsync -au "$H":"$D"/memory/ memory/ 2>/dev/null || true; }  # pull notes the host's runs wrote
