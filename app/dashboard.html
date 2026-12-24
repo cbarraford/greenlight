@@ -1123,7 +1123,7 @@ body.gl-hidden *,body.gl-hidden *::before,body.gl-hidden *::after,body.paused *,
 .btn.nact{flex:none;flex-direction:row;height:28px;gap:6px;text-decoration:none}.btn.nact.yellow{background:var(--accent-solid);color:var(--on-accent);font-weight:600}
 .btn.nact.yellow:hover:not(:disabled){background:var(--accent-hover)}
 .rail{overflow-x:auto}
-.rail ol{margin:0;padding:0;list-style:none;display:grid;grid-template-columns:repeat(var(--n),minmax(0,1fr))}
+.rail ol{margin:0;padding:0;list-style:none;display:grid;grid-template-columns:repeat(auto-fit,minmax(76px,1fr));row-gap:var(--sp-3);overflow:hidden}  /* a narrow page wraps the steps, never a word */
 .rail li{position:relative;display:flex;flex-direction:column;align-items:center;gap:2px;min-width:0;text-align:center}
 .rail li+li::before{content:"";position:absolute;top:9px;left:calc(-50% + 12px);right:calc(50% + 12px);height:1.5px;border-radius:var(--r-full);background:var(--lc,var(--track))}
 .rail .rb{width:20px;height:20px;margin-bottom:var(--sp-1);border-radius:var(--r-full);border:1.5px solid var(--track);display:grid;place-items:center}
@@ -5854,7 +5854,7 @@ function stepNote(k, i, cur, p, ml){
 }
 function lifecycle(p, ml){
   const steps = p.steps || [], cur = p.step_index != null ? p.step_index : steps.length, wait = p.state === "needs";
-  return h("section", {class:"panel rail", "aria-label":"Lifecycle"}, h("ol", {style:`--n:${steps.length}`}, steps.map((k, i) => {
+  return h("section", {class:"panel rail", "aria-label":"Lifecycle"}, h("ol", {}, steps.map((k, i) => {
     const [note, t] = stepNote(k, i, cur, p, ml), now = i === cur && p.state !== "done", run = k === "ci_green" ? ciRun(p) : {tone: "--blue", glyph: "working"};  // a conflict check runs too, and isn't CI
     const tok = now && t !== "run" && t !== "bad" ? (wait ? "--orange" : p.state === "raised" ? "--yellow" : "--blue") : {ok:"--green", bad:"--red", warn:"--orange", run:run.tone}[t];
     const mark = t === "ok" && !now ? icon("check", 12) : t === "bad" ? icon("close", 12) : t === "run" ? icon(run.glyph, 12) : null;
