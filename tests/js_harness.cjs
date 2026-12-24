@@ -97,6 +97,7 @@ function shard(tests) {
   const m = /^(\d+)\/(\d+)$/.exec(process.env.SHARD || "");
   if (!m) return tests;
   const [k, n] = [+m[1], +m[2]], size = Math.ceil(tests.length / n);
+  if (k >= n) throw new Error(`SHARD=${k}/${n}: slices count from 0, so the last is ${n - 1}/${n}`);  // it would run nothing and pass
   return tests.slice(k * size, (k + 1) * size);
 }
 

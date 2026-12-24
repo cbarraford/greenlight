@@ -2105,8 +2105,10 @@ const fsBox = async page => {  // what the Full send box says on the Overview, f
   return t;
 };
 const fsDrag = async (page, from) => {  // a pointer drag from an element onto the Full send box
-  const b = await page.locator(from).first().boundingBox();
-  await page.mouse.move(b.x + b.width / 2, b.y + b.height / 2); await page.mouse.down();
+  const el = page.locator(from).first();
+  await el.hover();  // waits until it's still and on top: a board that's still moving puts its neighbour under the pointer
+  const b = await el.boundingBox();
+  await page.mouse.down();
   await page.mouse.move(b.x + b.width / 2 + 30, b.y + b.height / 2 + 30, {steps: 3});
   assert.ok(await page.isVisible("#fsbox"), "Full send is a visible drop target during the drag");
   const t = await page.locator("#fsbox").boundingBox();
@@ -2389,6 +2391,8 @@ test("full send twins: a hand-over goes to the copy working on the PR, never a p
     ["click", parkedFirst, ["devbox"]], ["drop", parkedFirst, ["devbox"]]]) {
     await page.evaluate(s => { ui.fsing = {}; ui.fsTwinOf = {}; ui.toast.done = null; window.__posts = []; ui.showParked = true; mc.update(s); render() }, {...twins(false, false, "", {mr: {iid: 441, ref: "#441", title: "Gamma"}, ...mac}), scanned: ++scans});
     assert.deepEqual(await page.evaluate(() => dkAt(document.querySelector("#main .fan .hub")).members.map(p => p._runHost)), mac.state === "needs" ? ["local", "devbox"] : ["devbox", "local"], "the stack's order isn't the case's");
+    await page.mouse.move(0, 0);  // off the last pass's hex: its hover card can cover the stack
+    await page.hover("#main .fan .hub"); await page.waitForSelector("#main .fan.open");  // it opens under the pointer and its hub moves: only then press
     if (how === "click") await page.click("#main .fan .hub", {modifiers: ["Meta"]}); else { await fsDrag(page, "#main .fan .hub"); await page.mouse.up() }
     const went = (await posts(page, "fullsend")).map(m => m.host).sort();
     assert.deepEqual(went, want, `a ${how} on the twins' stack (${mac.hidden ? `one parked, ${mac.state}` : "both working"}) went to ${JSON.stringify(went)}, not ${JSON.stringify(want)}`);
