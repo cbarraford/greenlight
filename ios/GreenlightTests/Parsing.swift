@@ -90,7 +90,7 @@ private final class LocalHTTP: @unchecked Sendable {
         }
         let req = Req(method: String(parts[0]), path: String(parts[1]), auth: auth, body: body)
         lock.withLock { _requests.append(req) }
-        let resp = handler(req)
+        let resp = req.path.hasPrefix("/v1/loft") ? .json(404, "{}") : handler(req)  // these hosts only have questions
         var head = "HTTP/1.1 \(resp.status) OK\r\nContent-Length: \(resp.body.count)\r\nConnection: close\r\n"
         for (k, v) in resp.headers { head += "\(k): \(v)\r\n" }
         head += "\r\n"
@@ -199,6 +199,29 @@ private func questionJSON(id: String = "q-1", seen: String = "v1", text: String 
             """.utf8))
         #expect(q.about == "fix")
         #expect(q.options.map(\.held) == [nil, "On the Mac."])
+    }
+
+    @Test func theLoftReadsWhatTheHostSends() throws {
+        let page = try JSONDecoder().decode(LoftPage.self, from: Data("""
+            {"goals":[{"id":"shop #1","title":"Make it fast","kind":"needs","say":"Waiting on your answer","progress":{"done":2,"of":5,"unit":"parts"},"driven":1,"live":3,"moved":5,"asks":["a-1"]},
+                      {"id":"shop x","title":"X","kind":"a later word","say":"Nobody is on it","progress":{"done":0,"of":0,"unit":"steps"},"driven":0,"live":1,"moved":0,"asks":[]}],
+             "shipped":[{"id":"shop #2","title":"Docs","at":1700000000}],"decided":[{"what":"W","why":"","goal":"X","workspace":"x","at":1700000000}],"confidence":"bold","scanned":null}
+            """.utf8))
+        #expect(page.goals.map(\.kind) == [.needs, .quiet])
+        #expect(page.goals.map(\.detail) == ["Waiting on your answer. 2 of 5 parts done", "Nobody is on it"])
+    }
+
+    @Test func aSuggestionSaysHowOftenYouPickedIt() {
+        #expect(Question.Suggestion(choice: "Retry it", agree: 8, count: 9).words == "Chief suggests “Retry it”. You chose this 8 of 9 times.")
+        #expect(Question.Suggestion(choice: "Retry it", agree: nil, count: nil).words == "Chief suggests “Retry it”.")
+    }
+
+    @Test func aDayIsTodayYesterdayOrItsName() throws {
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = .gmt
+        utc.locale = Locale(identifier: "en_US")
+        let noon = 1_798_027_200.0  // Wednesday 2026-12-23, 12:00 UTC
+        #expect([0, 11, 13, 72].map { day(noon - $0 * 3600, now: Date(timeIntervalSince1970: noon), in: utc) } == ["Today", "Today", "Yesterday", "Sunday"])
     }
 
     @Test func timesReadLikeTheMacAppAndSurviveExtremeTimestamps() {

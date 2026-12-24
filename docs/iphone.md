@@ -130,6 +130,7 @@ To turn the whole thing off, set `"enabled": false`; the server stops within a m
 ## What a phone may do
 
 - **See** the open questions on that host, and what each answer does.
+- **See** your goals there and how each stands, what shipped lately, and what Chief decided in the last day.
 - **Answer** one. An answer carries a fingerprint of the question the phone showed. If the question changed since (its words, its
   answers, or the commit it's about), the answer is refused and nothing is recorded. Sending the same answer again is safe: it runs once.
 - An answer on any device closes the question on the others. The first one wins.
