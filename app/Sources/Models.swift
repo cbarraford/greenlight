@@ -533,7 +533,7 @@ func treeRepoMap(_ trees: [[String: Any]], pingHost: String? = nil, defaultHost:
 func resolvePingWorkspaces(ws: [String]?, pingHost: String? = nil, pucks: [[String: Any]], trees: [[String: Any]] = [],
                            defaultHost: String = host) -> [(path: String?, repo: String?)] {
     guard let ws, !ws.isEmpty else { return [] }
-    let treeRepoByPath = treeRepoMap(trees, pingHost: pingHost, defaultHost: defaultHost)
+    lazy var treeRepoByPath = treeRepoMap(trees, pingHost: pingHost, defaultHost: defaultHost)  // only for a row with no repo of its own: this runs per question, on main
     var out = [(path: String?, repo: String?)]()
     for raw in ws {
         let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
