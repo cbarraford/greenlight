@@ -104,13 +104,15 @@ def test_dispatch_maps_orca_flags_to_the_contract(home):
     ade.dispatch(b, "worktree", "set", "--worktree", "id:/w", "--comment", "Ship it")
     ade.dispatch(b, "worktree", "set", "--worktree", "id:/w", "--display-name", "x")  # no comment: no goal change
     assert ade.dispatch(b, "worktree", "rm", "--worktree", "id:/w", "--force") == {"removed": "/w"}
+    assert ade.dispatch(b, "worktree", "remove", "--worktree", "id:/w") == {"removed": "/w"}
     ade.dispatch(b, "worktree", "create", "--repo", "id:/r", "--name", "feat", "--base-branch", "main",
                  "--comment", "Goal", "--agent", "claude", "--prompt", "brief")
     ade.dispatch(b, "worktree", "create", "--repo", "/r", "--name", "bare")
     ade.dispatch(b, "repo", "list")
     assert calls == [
         ("worktrees", (), {}), ("terminals", (), {}), ("read", ("%1", "30"), {}), ("send", ("%1", "--weird", True), {}),
-        ("launch", ("/w", "codex", "go"), {}), ("set_goal", ("/w", "Ship it"), {}), ("remove", ("/w",), {"force": True}),
+        ("launch", ("/w", "codex", "go"), {}), ("set_goal", ("/w", "Ship it"), {}),
+        ("remove", ("/w",), {"force": True}), ("remove", ("/w",), {"force": False}),
         ("create", ("/r", "feat", "main", "Goal", "claude", "brief"), {}), ("create", ("/r", "bare", None, "", None, ""), {}),
         ("repos", (), {})]
     with pytest.raises(RuntimeError, match="no fake equivalent"):
@@ -362,7 +364,7 @@ def test_ade_missing_flag_is_a_usage_error(home, monkeypatch, capsys):
                        (("terminal", "read"), "--terminal"), (("terminal", "send", "--text", "hi"), "--terminal"),
                        (("terminal", "read", "--terminal="), "--terminal"), (("terminal", "send", "--terminal", ""), "--terminal"),
                        (("worktree", "create", "--repo", "", "--name", "n"), "--repo"), (("worktree", "set", "--comment", "x"), "--worktree"),
-                       (("worktree", "rm"), "--worktree"), (("agent", "launch"), "--worktree"), ((), "worktree ps"), (("worktree",), "terminal list")):  # empty: tmux reads "" as its current pane
+                       (("worktree", "rm"), "--worktree"), (("worktree", "remove"), "--worktree"), (("agent", "launch"), "--worktree"), ((), "worktree ps"), (("worktree",), "terminal list")):  # empty: tmux reads "" as its current pane
         with pytest.raises(ade.Usage, match=need):
             ade.dispatch(object(), *args)  # a bare object: any backend call would fail with AttributeError instead
     monkeypatch.setattr(greenlight.sys, "argv", ["greenlight.py", "ade", "worktree", "create", "--repo", "r", "--change", "test"])

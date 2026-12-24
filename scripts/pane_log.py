@@ -348,6 +348,7 @@ def _rotate_session_log(fh: Any, cur: Path, prev: Path, session: str, cwd: str, 
     with contextlib.suppress(FileNotFoundError):
         os.replace(cur, prev)
     new_gen = gen + 1
+    _ensure_dir(cur.parent)  # the folder may have been deleted while this pane was recording
     new_fh = _open_append(cur)
     header = _header_record(session, cwd, new_gen, agent=agent)
     new_fh.write(header)

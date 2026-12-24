@@ -9,6 +9,7 @@ import pwd
 import re
 import secrets
 import socket
+import stat
 import time
 from pathlib import Path
 from typing import Any
@@ -17,11 +18,23 @@ import diag
 
 EVENTS = frozenset({"permission", "question", "stop", "start", "submit", "interrupt", "edit", "artifact"})
 SESSION = re.compile(r"mc-[a-z0-9]{1,16}\Z")
+FALLBACK_DIR = re.compile(r"gl-relay-[0-9a-f]{16}\Z")
 MAX_PACKET = 2048
 
 
 def home() -> Path:
     return Path(os.environ.get("GREENLIGHT_HOME") or Path.home() / ".greenlight")
+
+
+def _fallback_parent() -> Path | None:
+    try:
+        parent = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
+        info = parent.stat()
+        if parent.is_dir() and info.st_uid == os.getuid() and not info.st_mode & 0o022:
+            return parent
+    except (OSError, KeyError):
+        pass
+    return None
 
 
 def directory() -> Path:
@@ -30,15 +43,10 @@ def directory() -> Path:
     # can be longer; keep the socket short while config remains in its real home.
     if len(os.fsencode(str(root / "s-999999-ffffff"))) >= 100:
         digest = hashlib.sha256(os.fsencode(os.path.realpath(home()))).hexdigest()[:16]
-        try:
-            parent = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
-            info = parent.stat()
-            if parent.is_dir() and info.st_uid == os.getuid() and not info.st_mode & 0o022:
-                short = parent / f"gl-relay-{digest}"
-                if len(os.fsencode(str(short / "s-999999-ffffff"))) < 100:
-                    return short
-        except (OSError, KeyError):
-            pass
+        if parent := _fallback_parent():
+            short = parent / f"gl-relay-{digest}"
+            if len(os.fsencode(str(short / "s-999999-ffffff"))) < 100:
+                return short
     return root
 
 
@@ -51,20 +59,56 @@ def enabled() -> bool:
         return False
 
 
+def _sweep(root: Path) -> None:
+    """Remove the sockets killed streams left in `root`, and in the short fallback folders (one per long home, so
+    a test run leaves many). A folder goes once it's empty and a minute old: a younger one may be about to get its socket."""
+    parent = root.parent if FALLBACK_DIR.fullmatch(root.name) else _fallback_parent()
+    siblings = [d for d in parent.glob("gl-relay-*") if d != root and FALLBACK_DIR.fullmatch(d.name)] if parent else []
+    for d in (root, *siblings):
+        with contextlib.suppress(OSError):
+            st = d.lstat()
+            if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+                continue
+            old = time.time() - st.st_mtime > 60
+            for path in d.glob("s-*"):
+                with contextlib.suppress(OSError):
+                    if not stat.S_ISSOCK(path.lstat().st_mode):
+                        continue
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as probe:
+                        try:
+                            probe.connect(str(path))
+                        except ConnectionRefusedError:  # nobody has it open
+                            path.unlink(missing_ok=True)
+            if d != root and old:
+                d.rmdir()
+
+
 def listen() -> socket.socket | None:
     """Give each stream its own socket; another stream on this host receives the same wakeup."""
     root = directory()
     sock = None
     try:
-        root.mkdir(mode=0o700, parents=True, exist_ok=True)
-        if root.is_symlink() or root.stat().st_uid != os.getuid():
-            return None
-        os.chmod(root, 0o700)
-        path = root / f"s-{os.getpid()}-{secrets.token_hex(3)}"
-        sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
-        sock.bind(str(path))
+        for attempt in range(2):
+            try:
+                root.mkdir(mode=0o700, parents=True, exist_ok=True)
+                st = root.lstat()
+                if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+                    return None
+                os.chmod(root, 0o700)
+                path = root / f"s-{os.getpid()}-{secrets.token_hex(3)}"
+                sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+                sock.bind(str(path))
+                break
+            except (FileNotFoundError, FileExistsError):
+                if sock is not None:
+                    sock.close()
+                    sock = None
+                if attempt:
+                    raise
+        assert sock is not None
         os.chmod(path, 0o600)
         sock.setblocking(False)
+        _sweep(root)
         return sock
     except OSError:
         if sock is not None:

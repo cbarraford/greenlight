@@ -304,7 +304,7 @@ func remoteArgv(_ remote: String, on host: String = host, muxSocket: String? = n
 private let sshHostsLock = NSLock()
 private struct SshHostsCache {
     var path = ""
-    var key: (ino: UInt64, mtimeSec: Int, mtimeNsec: Int, size: Int64)?
+    var keys: [String: String] = [:]  // the config, what it includes and those files' folders: each one's stat
     var hosts: [String] = []
     var loaded = false
 }
@@ -320,27 +320,109 @@ func invalidateSshHostsCache() {
     sshHostsLock.lock(); sshHostsCache = SshHostsCache(); sshHostsLock.unlock()
 }
 
+private func readRegularFile(_ path: String) -> String? {
+    let fd = open(path, O_RDONLY | O_NONBLOCK)
+    guard fd >= 0 else { return nil }
+    defer { Darwin.close(fd) }
+    var st = stat()
+    guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { return nil }
+    var data = Data()
+    var buf = [UInt8](repeating: 0, count: 4096)
+    while true {
+        let n = Darwin.read(fd, &buf, buf.count)
+        if n > 0 { data.append(buf, count: n) } else if n == 0 { break } else if errno != EINTR { return nil }
+    }
+    return String(data: data, encoding: .utf8)
+}
+
+private func isDirectory(_ path: String) -> Bool {
+    var st = stat()
+    return stat(path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR
+}
+
+private func sshConfigTokens(_ line: Substring) -> [String] {
+    var out = [String](), cur = "", inToken = false, quote: Character? = nil, escaped = false, sawEq = false
+    for ch in line {
+        if escaped {
+            if !(ch == "'" || ch == "\"" || ch == "\\" || (quote == nil && (ch == " " || ch == "\t"))) { cur.append("\\") }
+            cur.append(ch); inToken = true; escaped = false; continue
+        }
+        if let q = quote {
+            if ch == q { quote = nil } else if ch == "\\" { escaped = true } else { cur.append(ch) }
+            continue
+        }
+        if ch == "#" && !inToken { break }
+        if ch == "\"" || ch == "'" { quote = ch; inToken = true; continue }
+        if ch == "\\" { escaped = true; continue }
+        if ch == " " || ch == "\t" {
+            if inToken { out.append(cur); cur = ""; inToken = false }
+        } else if ch == "=" && !sawEq && (out.isEmpty || (out.count == 1 && !inToken)) {
+            if inToken { out.append(cur); cur = ""; inToken = false }
+            sawEq = true
+        } else {
+            cur.append(ch); inToken = true
+        }
+    }
+    if escaped { cur.append("\\"); inToken = true }
+    if inToken { out.append(cur) }
+    return out
+}
+
 /// The terminal sidebar's Hosts: ~/.ssh/config's Host names, minus wildcards, git hosts and the -ts (Tailscale) twin of a listed host.
-/// Cached in memory keyed on `(path, ino, mtime_ns, size)` to avoid repeated synchronous disk reads on MainActor.
+/// Follows `Include`. Cached in memory keyed on each file's `(ino, mtime_ns, size)` to avoid repeated synchronous disk reads on MainActor.
 func sshHosts(configPath: String = NSHomeDirectory() + "/.ssh/config") -> [String] {
-    let curKey = fileStatKey(configPath)
+    func stamp(_ p: String) -> String { fileStatKey(p).map { "\($0)" } ?? "" }
+    func globMatches(_ pattern: String) -> [String] {
+        var g = glob_t()
+        defer { globfree(&g) }
+        guard glob(pattern, 0, nil, &g) == 0, let paths = g.gl_pathv else { return [] }
+        return (0..<Int(g.gl_pathc)).compactMap { paths[$0].map { String(cString: $0) } }
+    }
     sshHostsLock.lock()
-    if sshHostsCache.loaded && sshHostsCache.path == configPath && sshHostsCache.key.map({ k in curKey.map { $0 == k } ?? false }) ?? (curKey == nil) {
-        let hit = sshHostsCache.hosts
-        sshHostsLock.unlock()
-        return hit
-    }
+    let cached = (sshHostsCache.loaded && sshHostsCache.path == configPath)
+        ? (keys: sshHostsCache.keys, hosts: sshHostsCache.hosts) : nil
     sshHostsLock.unlock()
-    let cfg = (try? String(contentsOfFile: configPath, encoding: .utf8)) ?? ""  // ponytail: Include files aren't followed
-    var names = [String]()
-    for l in cfg.split(separator: "\n") {
-        let w = l.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
-        guard w.first?.lowercased() == "host" else { continue }
-        for n in w.dropFirst() where !names.contains(n) && !n.hasPrefix("git") && n.range(of: #"^\w[\w.-]{0,63}$"#, options: .regularExpression) != nil { names.append(n) }
+    if let cached, cached.keys.allSatisfy({ stamp($0.key) == $0.value }) {
+        return cached.hosts
     }
+    var names = [String](), keys = [String: String]()
+    let baseDir = (configPath as NSString).deletingLastPathComponent
+    func trackGlobDirs(_ pattern: String) {
+        var dir = (pattern as NSString).deletingLastPathComponent, chain = [String]()
+        while dir.contains("*") || dir.contains("?") || dir.contains("[") {
+            chain.append(dir)
+            let up = (dir as NSString).deletingLastPathComponent
+            if up == dir { break }
+            dir = up
+        }
+        if keys[dir] == nil { keys[dir] = stamp(dir) }  // stamp ancestor before enumerating children, keeping earliest stamp
+        for pat in chain.reversed() {
+            for m in globMatches(pat) where keys[m] == nil && isDirectory(m) { keys[m] = stamp(m) }
+        }
+    }
+    func read(_ path: String, depth: Int) {
+        keys[path] = stamp(path)
+        guard let text = readRegularFile(path) else { return }
+        for l in text.split(whereSeparator: \.isNewline) {
+            let w = sshConfigTokens(l)
+            guard let kw = w.first?.lowercased() else { continue }
+            if kw == "include", depth < 16 {  // ssh's own limit; a relative path is from ~/.ssh
+                for raw in w.dropFirst() where !raw.isEmpty {
+                    let q = (raw as NSString).expandingTildeInPath
+                    let p = q.hasPrefix("/") ? q : baseDir + "/" + q
+                    trackGlobDirs(p)
+                    for f in globMatches(p) where keys[f] == nil { read(f, depth: depth + 1) }
+                }
+                continue
+            }
+            guard kw == "host" else { continue }
+            for n in w.dropFirst() where !names.contains(n) && !n.hasPrefix("git") && n.range(of: #"^\w[\w.-]{0,63}$"#, options: .regularExpression) != nil { names.append(n) }
+        }
+    }
+    read(configPath, depth: 0)
     let result = names.filter { !($0.hasSuffix("-ts") && names.contains(String($0.dropLast(3)))) }
     sshHostsLock.lock()
-    sshHostsCache = SshHostsCache(path: configPath, key: curKey, hosts: result, loaded: true)
+    sshHostsCache = SshHostsCache(path: configPath, keys: keys, hosts: result, loaded: true)
     sshHostsLock.unlock()
     return result
 }

@@ -5048,7 +5048,24 @@ def _ade_launch_busy(cleaned):
     return ""
 
 
+def _ade_wants_help(raw_args):
+    if not raw_args or raw_args[0] == "help":
+        return True
+    args = iter(raw_args)
+    for a in args:
+        if a == "--":
+            return False
+        if a in ("--help", "-h"):
+            return True
+        if a.startswith("--") and "=" not in a and (a[2:] in ade_common.VALUE_FLAGS or a == "--change"):  # --change: stripped by without_change
+            next(args, None)
+    return False
+
+
 def _run_ade_cli(raw_args):
+    if _ade_wants_help(raw_args):
+        print(ade.HELP)
+        return
     if why := create_refused(raw_args):
         print(why, file=sys.stderr)
         sys.exit(3)

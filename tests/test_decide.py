@@ -938,6 +938,7 @@ def test_audit_keeps_working_across_api_and_subscription_limits(decide_env, monk
     monkeypatch.setitem(harness.CONFIG, "agents", ["claude", "agy", "codex"])
     monkeypatch.setattr(harness, "installed", lambda _: True)
     monkeypatch.setattr(harness, "binary", lambda h: h)
+    monkeypatch.setattr(harness, "_takes_flag", lambda *a, **kw: False)
     calls = []
 
     def cli(cmd, *, input, **kw):  # noqa: A002 - subprocess.run's named stdin argument

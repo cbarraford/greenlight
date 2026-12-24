@@ -16,7 +16,7 @@ from chat import Norm
 @pytest.fixture()
 def harness_env(gl_home, monkeypatch):
     monkeypatch.setattr(harness, "binary", lambda n: n)
-    monkeypatch.setattr(harness, "_takes_flag", lambda b, flag: True)  # the installed CLI's --help: see test_claude_snapshot_probe
+    monkeypatch.setattr(harness, "_takes_flag", lambda b, flag, sub="": not sub)  # the installed CLI's --help: see test_claude_snapshot_probe
     monkeypatch.setattr(harness.diag, "version", lambda: "deadbeef")
     monkeypatch.setenv("CODEX_HOME", str(gl_home / "codex"))  # no models cache: an effort passes as asked
     return harness.CONFIG.setdefault("harnesses", {})
@@ -1509,3 +1509,31 @@ def test_default_agy_model_and_bughunt_slot(harness_env, gl_home, monkeypatch):
     harness_env["agy"] = {"bypass": True, "model": "gemini-4-neon-high", "effort": "high"}
     assert harness.default_agy_model() == "gemini-4-neon-high"
     assert harness.default_model_for("agy", "bughunt") == ("gemini-4-neon-high", "high")
+
+
+@pytest.mark.parametrize("supported", [True, False])
+def test_codex_effort_uses_the_flag_its_cli_has(gl_home, monkeypatch, supported):
+    # Real _takes_flag subcommand probe + cli-caps.json cache: top-level `codex --help` has no --effort; `exec --help` may.
+    harness._takes_flag.cache_clear()
+    fake = gl_home / ("codex-new" if supported else "codex-old")
+    exec_help = "  --effort <EFFORT>  Reasoning effort" if supported else "  -c <key=value>"
+    fake.write_text(f"#!/bin/sh\nif [ \"$1\" = \"exec\" ]; then\n  printf '%s\\n' '{exec_help}'\nelse\n  printf '%s\\n' '  -c <key=value>'\nfi\n")
+    fake.chmod(0o700)
+    monkeypatch.setattr(harness, "binary", lambda n: str(fake))
+    monkeypatch.setenv("CODEX_HOME", str(gl_home / "codex"))
+    cmd = harness.argv("codex", "x", model="m", effort="low", sid="t1")[0]
+    if supported:
+        assert cmd[cmd.index("--effort") + 1] == "low" and not any("model_reasoning_effort" in a for a in cmd)
+    else:
+        assert "--effort" not in cmd and "model_reasoning_effort=low" in cmd
+    assert "-c" in harness.model_args("codex", "m", "low")  # the interactive CLI has no --effort
+    assert harness._takes_flag(str(fake), "--effort <") is False
+    assert harness._takes_flag(str(fake), "--effort <", "exec") is supported
+    # Subcommand and top-level capabilities cache under distinct keys in cli-caps.json
+    caps = json.loads((gl_home / "cli-caps.json").read_text())
+    assert any(k.endswith(":exec --effort <") and v is supported for k, v in caps.items())
+    assert any(k.endswith(":--effort <") and v is False for k, v in caps.items())
+    harness._takes_flag.cache_clear()
+    monkeypatch.setattr(harness.subprocess, "run", lambda *a, **kw: pytest.fail("should not spawn"))
+    assert harness._takes_flag(str(fake), "--effort <", "exec") is supported
+    assert harness._takes_flag(str(gl_home / "missing-codex"), "--effort <", "exec") is False
