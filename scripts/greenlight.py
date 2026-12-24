@@ -4874,6 +4874,15 @@ def precheck_cli(res):
     sys.exit(0 if n else 1)
 
 
+def _unknown_server(path):
+    """What to add to config.json when a repo's remote is on a server greenlight doesn't know, else None: its MRs never show."""
+    host, _ = ade_common.parse_remote_url(ade_common._primary_remote_url(path))
+    if not host or forge_for_host(host):
+        return None
+    return (f"  {host} isn't a server Greenlight knows, so its pull or merge requests won't show. If it's your own GitLab or "
+            f'GitHub, add "forges": {{"{host}": "gitlab"}} (or "github") to {STATE / "config.json"}')
+
+
 def repos_cli(argv):
     """The native engine's repo registry (repos.json): list it, add by path, or rm by path or registered name. Exit code."""
     import ade_basement
@@ -4888,7 +4897,9 @@ def repos_cli(argv):
     for p in paths:
         try:
             if op == "add":
-                print(f"added {ade_basement.register(p)}")
+                print(f"added {(repo := ade_basement.register(p))}")
+                if hint := _unknown_server(repo):
+                    print(hint)
             else:
                 print(f"removed {ade_basement.unregister(p)}")
         except RuntimeError as e:

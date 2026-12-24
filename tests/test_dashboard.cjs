@@ -5,7 +5,7 @@
 //
 // The browser is $CHROME, else the newest Playwright headless shell under ~/.cache/ms-playwright.
 const fs = require("fs"), path = require("path"), os = require("os"), assert = require("assert");
-const { launchBrowser, ENGINE, chromium, browserPath, shard } = require("./js_harness.cjs");
+const { launchBrowser, ENGINE, chromium, browserPath, shard, strayNull } = require("./js_harness.cjs");
 
 const PAGE = "file://" + path.join(__dirname, "../app/", "dashboard.html");
 // Playwright WebKit doesn't intercept file:// subresources via page.route(), so stage terminal.html + ghostty-web.js side by side.
@@ -24,6 +24,7 @@ const test = (name, fn) => tests.push({name, fn});
 
 async function boot(browser, store = {}){
   const page = await browser.newPage({viewport: {width: 1300, height: 900}});
+  await page.addInitScript(strayNull);
   await page.addInitScript(store => {
     for (const [k, v] of Object.entries(store)) localStorage.setItem(k, v);
     window.__posts = [];
@@ -800,6 +801,8 @@ test("footer: a scan that died says why and how to fix it until a newer scan lan
   await page.evaluate(s => window.mc.update(s), {...snap, scanned: 0, pucks: [], scan_error: seFresh});
   assert.equal(await page.textContent("#foot .scan"), "Not scanned yet");
   assert.match(await page.getAttribute("#foot .scanerr", "title"), /^The scan stopped just now, so no workspaces have been scanned yet\./);
+  assert.equal(await page.textContent("#main .empty h2"), "Couldn’t check your workspaces");  // a failed scan doesn't pass for "No workspaces yet"
+  assert.equal(await page.textContent("#main .empty .ep"), `The last scan failed: ${seFresh.msg} · ${seFresh.fix}`);
   // the selected host never sent a board (the app's merge says why): the Mac's empty one doesn't pass for "No workspaces yet"
   await page.evaluate(s => window.mc.update(s), {...snap, scanned: now, pucks: [], scan_error: {msg: "devbox couldn’t load its workspaces", why: "Greenlight needs Python 3.12", ts: now}});
   assert.equal(await page.textContent("#main .empty h2"), "Couldn’t load your workspaces");
@@ -1230,6 +1233,17 @@ test("answer: sending moves the sheet on to the next agent that needs you; its t
   assert.equal(await page.textContent(".sheet h2"), "Alpha", "J: the next agent that needs you");
   await page.evaluate(() => { closeAnswer(); openAnswer("plan-b") });
   assert.equal(await page.$(".anote"), null, "a sheet opened afresh carries no old line");
+});
+test("answer sheet: the agent's next question keeps it open past the last answer's close", async page => {
+  await page.evaluate(() => { openAnswer("plan-a"); window.mc.asked({name: "plan-a", kind: "prompt", question: "Run the tests?", options: []}) });
+  await page.fill("#areply", "yes"); await page.keyboard.press("Enter");
+  await page.evaluate(() => window.mc.answered({name: "plan-a", ok: true}));
+  await page.evaluate(() => { const s = JSON.parse(JSON.stringify(ui.snap)), p = s.pucks.find(x => x.name === "plan-a"); s.ts += 1; p.sig += "n"; p.agent.since += 60000; p.agent.last = "Lint too?"; window.mc.update(s);
+    window.mc.asked({name: "plan-a", kind: "prompt", question: "Lint too?", options: []}) });
+  await page.click("#areply"); await page.keyboard.type("only the ");
+  await page.waitForTimeout(2000);
+  await page.keyboard.type("big ones");
+  assert.equal(await page.inputValue("#areply"), "only the big ones");
 });
 
 test("answer: Retry is gone once the agent has moved on to another question; one multi-select question says 1 answer", async page => {
@@ -2348,6 +2362,34 @@ test("full send: a workspace on both hosts is one row; returning it gives back e
   assert.deepEqual(await page.evaluate(() => ui.fsing), {}, "another repo's same-named workspace held the flag");
   assert.deepEqual(page._errs, []);
 });
+test("full send: two repos' workspaces of one name are two rows: each has its own log, Return, Answer and focus", async page => {
+  const same = asks => { const s = fsSnap(), c = s.pucks.pop();
+    s.pucks.push({...c, _runHost: "devbox", project: "acme/api", path: "/w/api/plan-c"},
+      {...c, _runHost: "local", project: "acme/web", path: "/w/web/plan-c", ...(asks && {state: "needs", agent: {...c.agent, state: "waiting", last: "Drop the table?"}})});
+    return s };
+  const row = repo => page.locator(".fsrow", {hasText: repo}), lit = () => page.locator(".fsrow.sel").evaluateAll(rs => rs.map(r => r._p.project));
+  await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, same(false));
+  for (const repo of ["api", "web"]) {
+    await row(repo).click();
+    assert.deepEqual(await lit(), ["acme/" + repo], "a click lit another repo's row");
+    assert.match(await page.innerText(".fslog"), new RegExp(`\\b${repo}\\b`), "the log is another repo's");
+  }
+  assert.equal(await page.evaluate(() => new Set([...document.querySelectorAll(".fsrow, .fsrow [id]")].map(e => e.id)).size === document.querySelectorAll(".fsrow, .fsrow [id]").length), true, "two rows share an id");
+  await row("web").focus();
+  await page.evaluate(s => mc.update({...s, ts: 2, scanned: 2}), same(true));  // it moves to Needs you, redrawn
+  assert.equal(await page.evaluate(() => document.activeElement.closest(".fsrow")?._p.project), "acme/web", "a refresh moved the keys to the other repo's row");
+  assert.deepEqual(await lit(), ["acme/web"], "a refresh lost the open row");
+  assert.equal(await page.locator(".fslog textarea").count(), 0, "the log offers a reply box, which goes by name alone");
+  await row("web").locator("[id^=fsans-]").click();
+  assert.deepEqual((await posts(page, "basement")).map(m => m.path), ["/w/web/plan-c"], "Answer opened another repo's workspace");
+  await page.click("#fs-pret");
+  assert.deepEqual(await posts(page, "fullsend"), [{cmd: "fullsend", op: "off", name: "plan-c", host: "local"}], "Return gave back another repo's workspace");
+  assert.deepEqual(await page.locator(".fsrow").evaluateAll(rs => rs.map(r => r._p.project)), ["acme/api"]);
+  await page.evaluate(s => { s.pucks.pop(); mc.update({...s, ts: 3, scanned: 3}) }, same(false));  // the name is one repo's again
+  await row("api").click();
+  assert.equal(await page.evaluate(() => ui.fsSel), "plan-c");
+  assert.deepEqual(page._errs, []);
+});
 test("full send twins: a board redraw whose only twin moved hosts redraws its hex, so a ⌘-click names the new host", async page => {
   // the board reuses a hex whose content didn't change (cellSig, keyed by name); twins share a name, so the host must be in it
   const one = hide => { const s = twins(false, false); s.pucks.find(p => p._runHost === "devbox").mr = s.pucks.find(p => p._runHost === "local").mr;
@@ -2645,6 +2687,21 @@ test("full send: a selected row shows its log, with times, models and how sure C
   assert.equal(await page.textContent(".fslog h3"), "plan-c", "Enter didn't open the log");
   await page.click("#fs-pret");
   assert.deepEqual((await posts(page, "fullsend")).map(m => [m.op, m.name]), [["off", "plan-c"]]);
+});
+test("a narrow page wraps the lifecycle's steps and keeps every word whole", async page => {
+  const snap = failedSnapshot(), p = snap.pucks[0];
+  Object.assign(p, {step: "threads", steps: ["mr_open", "ci_green", "no_conflicts", "ready", "threads", "approved", "merge"], step_index: 4});
+  await page.evaluate(s => mc.update(s), snap);
+  await page.click(".cell[data-name='plan-a']");
+  await page.waitForSelector(".rail li");
+  for (const [width, rows] of [[480, 2], [1200, 1]]) {
+    await page.setViewportSize({width, height: 800});
+    const r = await page.$$eval(".rail li", ls => ({tops: new Set(ls.map(l => Math.round(l.getBoundingClientRect().top))).size,
+      cut: ls.flatMap(l => { const b = l.querySelector("b"), s = b.cloneNode(true); s.style.cssText = "position:absolute;max-width:none;width:min-content;overflow-wrap:normal"; l.append(s);
+        const need = s.getBoundingClientRect().width; s.remove(); return need > l.getBoundingClientRect().width + .5 ? [b.textContent] : [] })}));
+    assert.deepEqual(r.cut, [], `at ${width}px these step names break inside a word`);
+    assert.equal(r.tops, rows, `at ${width}px`);
+  }
 });
 test("conflict details show a pending check until live facts confirm a clean head", async page => {
   const snap = failedSnapshot(), p = snap.pucks[0];
@@ -6135,6 +6192,23 @@ test("workspace page: Branch row shows p.branch (not p.name) and long h1 wraps i
   assert.ok(box.h1Right <= box.htRight + 2, `long h1 overflowed container: ${JSON.stringify(box)}`);
 });
 
+test("workspace page: two repos' workspaces of one name on one host each open their own page", async page => {
+  const s = {...SNAP, pucks: ["api", "web"].map(r => ({...puck("fix-login", "Fix it in " + r, "needs"), project: "acme/" + r, path: `/w/${r}/fix-login`}))};
+  await page.evaluate(s => mc.update(s), s);
+  const asked = async () => (await posts(page, "page")).map(m => m.path);
+  const title = () => page.evaluate(() => pagePuck().project);
+  for (const repo of ["api", "web"]) {
+    await page.evaluate(() => { if (ui.page) closePage(); ui.view = "overview"; render() });
+    await page.evaluate(r => document.querySelectorAll(".cell, .hex, [data-name='fix-login']").forEach(e => e._p?.project === "acme/" + r && e.click()), repo);
+    assert.equal(await title(), "acme/" + repo, "the overview opened the other repo's page");
+    assert.equal((await asked()).at(-1), `/w/${repo}/fix-login`);
+    await page.evaluate(() => { closePage(); ui.view = "list"; render() });
+    await page.locator(`article.lrow[data-path="/w/${repo}/fix-login"]`).click();
+    assert.equal(await title(), "acme/" + repo, "the list opened the other repo's page");
+    assert.equal((await asked()).at(-1), `/w/${repo}/fix-login`);
+  }
+  assert.deepEqual(page._errs, []);
+});
 test("workspace page: Host row says where its agent runs, in needs-you ink when it isn't where Chief runs; none when unknown", async page => {
   const here = {...puck("ws-here", "Here", "idle"), mr: null, host: "devbox", away: false};
   const away = {...puck("ws-away", "Away", "idle"), mr: {iid: 4, ref: "!4", title: "x", web_url: "https://x/4"}, host: "laptop", away: true};
@@ -6352,6 +6426,21 @@ test("agent avatars, hover cards, and All output support Claude, Codex, and Anti
   ], recent: []}));
   assert.deepEqual(await page.$$eval("#aout-list .aow", es => es.map(e => e.textContent)), ["Antigravity", "Codex"]);
   assert.match(await page.textContent("#aout-sub"), /Antigravity is working/);
+});
+
+test("list rows: a workspace with no MR never offers to review one, a GitHub one says PR, and a narrow row keeps its name", async page => {
+  const mr = {iid: 7, ref: "#7", state: "opened", role: "author", title: "A long enough title to fill the row", author: "a-rather-long-author-name", pipeline: "success"};
+  const row = (name, more) => ({...puck(name, "Goal", "raised"), state: "raised", project: "some-group/some-project", ...more});
+  await page.evaluate(s => window.mc.update(s), {...SNAP, pucks: [
+    row("nothing-open", {step: "goal", mr: {}}), row("on-github", {step: "ready", mr: {...mr, forge: "github"}}), row("on-gitlab", {step: "ready", mr: {...mr, ref: "!7", forge: "gitlab"}})]});
+  await page.setViewportSize({width: 460, height: 600});
+  await page.evaluate(() => { ui.view = "list"; render() });
+  const label = n => page.textContent(`article.lrow[data-name="${n}"] .lbtn`);
+  assert.equal(await label("nothing-open"), "Open workspace");
+  assert.equal(await label("on-github"), "Review PR");
+  assert.equal(await label("on-gitlab"), "Review MR");
+  assert.equal(await page.textContent('article.lrow[data-name="nothing-open"] .ltag'), "Goal");
+  assert.ok(await page.$eval('article.lrow[data-name="on-github"] .lmeta .mono', e => e.getBoundingClientRect().width) > 40, "the name still shows");
 });
 
 test("Agent log view phase 1: status strip, per-line relative-time gutter, and 'Since you last looked' divider", async page => {
@@ -7181,6 +7270,23 @@ test("log view: parametrized tests aren't a loop; Previous jumps skip folded row
 const EXTRAS = {name: "plan-b", usage: {in_tokens: 1820400, out_tokens: 41200, cache_read: 1700000, sessions: 2, cost_cents: 142.3, models: ["claude-opus-5-5"], estimated: true},
   files: {mode: "branch", base: "main", files: [["scripts/queue.py", "3", "1"], ["tests/{old_test.py => new_test.py}", "2", "0"], ["logo.png", "-", "-"]], status: ["M", "R", "A"], cut: false,
     patch: "diff --git a/scripts/queue.py b/scripts/queue.py\nindex 1..2\n--- a/scripts/queue.py\n+++ b/scripts/queue.py\n@@ -1,3 +1,5 @@\n keep\n-old\n+new\n+newer\n+newest\ndiff --git a/tests/new_test.py b/tests/new_test.py\nnew file\n@@ -0,0 +1,2 @@\n+a\n+b\n"}};
+
+test("footer: a new scan time keeps the focus on Refresh and Stats; an Enter that ends an IME word doesn't send the answer or the goal", async page => {
+  for (const id of ["rescan-btn", "stats-btn"]) {
+    await page.focus("#" + id);
+    await page.evaluate(s => mc.update(s), {...SNAP, ts: Date.now() / 1000, scanned: Date.now() / 1000 - (id === "stats-btn" ? 300 : 120)});
+    assert.equal(await page.evaluate(() => document.activeElement.id), id);
+  }
+  const ime = sel => page.$eval(sel, e => { e.focus(); const k = new KeyboardEvent("keydown", {key: "Enter", bubbles: true, cancelable: true}); Object.defineProperty(k, "keyCode", {get: () => 229}); e.dispatchEvent(k) });
+  await page.evaluate(() => openAnswer("plan-a"));
+  await page.fill("#areply", "にほ");
+  await page.evaluate(() => { window.__posts.length = 0 }); await ime("#areply");
+  assert.equal(await page.inputValue("#areply"), "にほ");
+  await page.evaluate(() => goalSheet("plan-b"));
+  await page.fill("#kgoal", "にほ"); await ime("#kgoal");
+  assert.equal(await page.inputValue("#kgoal"), "にほ", "the sheet stays open");
+  assert.deepEqual((await page.evaluate(() => window.__posts)).filter(m => ["goal", "answer", "send", "reply"].includes(m.cmd)), []);
+});
 
 test("All output labels unavailable and partial totals", async page => {
   await page.click(".acard[data-name=plan-b] button.aline");

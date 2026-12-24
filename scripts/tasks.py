@@ -114,6 +114,17 @@ def parse_iso(value: str) -> tuple[str, int]:
     return raw, int(dt.timestamp())
 
 
+def _date_at(value: str, clock: str) -> tuple[str, int]:
+    """parse_iso, with a bare date taken as `clock` that day on this machine: midnight is a whole day early."""
+    raw, at = parse_iso(value)
+    return raw, parse_iso(f"{raw}T{clock}")[1] if len(raw) == 10 else at
+
+
+def due_time(value: str) -> int:
+    """Epoch seconds from which a due date is overdue: a bare date lasts to the end of that day."""
+    return _date_at(value, "23:59:59")[1]
+
+
 def parse_when(value: str | int | float | None) -> int | None:
     """Parse an epoch timestamp or ISO-8601 string into epoch seconds."""
     if value is None:
@@ -153,9 +164,9 @@ def validate_done_when(value: str | None) -> str:
 
 
 def done_when_time(done_when: str) -> tuple[str, int] | None:
-    """Return (iso, epoch) when done_when is time:<iso>, else None."""
+    """Return (iso, epoch) when done_when is time:<iso>, else None. A bare date reminds at 9 in the morning."""
     if isinstance(done_when, str) and done_when.lower().startswith("time:"):
-        return parse_iso(done_when.split(":", 1)[1].strip())
+        return _date_at(done_when.split(":", 1)[1].strip(), "09:00")
     return None
 
 
@@ -471,8 +482,11 @@ def _load_strict(*, copy_data: bool = True) -> list[dict[str, Any]]:
         if not copy_data:
             return _TASKS_CACHE[3]
         return _usable(json.loads(_TASKS_CACHE[2])["tasks"])
-    text = f.read_text()
-    raw = json.loads(text)
+    try:
+        text = f.read_text()
+        raw = json.loads(text)
+    except ValueError as exc:
+        raise ValueError(f"{f} is damaged ({exc}): repair it, or move it away to start a new list") from exc
     items = raw.get("tasks") if isinstance(raw, dict) else None
     if not isinstance(items, list):
         raise ValueError(f"corrupt task ledger: {f.name} must contain a JSON object with a 'tasks' list")
@@ -1792,7 +1806,7 @@ def _stall_why(task: dict[str, Any], w: dict[str, Any], now: int) -> tuple[str, 
     """(why, which) when the task is stalled, at most one ping per stall: 'due' once per due date, else 'idle'."""
     due = task.get("due")
     with contextlib.suppress(ValueError):
-        if due and not w.get("stalled_at") and w.get("due_pinged") != due and parse_iso(str(due))[1] < now:
+        if due and not w.get("stalled_at") and w.get("due_pinged") != due and due_time(str(due)) < now:
             return f"It was due {due}", "due"
     after = task.get("stall_after")
     limit = int(after) if isinstance(after, int | float) and not isinstance(after, bool) and after > 0 else STALL_AFTER
@@ -2043,7 +2057,7 @@ def due_epoch(task: dict[str, Any]) -> int | None:
     due = task.get("due")
     if isinstance(due, str) and due.strip():
         with contextlib.suppress(ValueError):
-            return parse_iso(due)[1]
+            return due_time(due)
     with contextlib.suppress(ValueError):
         if dw := done_when_time(str(task.get("done_when") or "")):
             return dw[1]

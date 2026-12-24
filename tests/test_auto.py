@@ -430,3 +430,170 @@ def test_install_keeps_greenlight_home_and_ignores_a_broken_automations_file(pla
     else:
         assert f'"GREENLIGHT_HOME={state}"' in (tmp_path / "user/.config/systemd/user/greenlight-auto.service").read_text()
         assert "loginctl enable-linger" in capsys.readouterr().out
+
+
+def test_install_if_missing_and_custom_home(tmp_path, monkeypatch, capsys):
+    monkeypatch.delenv("GREENLIGHT_HOME", raising=False)
+    fake_home = tmp_path / "user"
+    fake_home.mkdir()
+    default_gl = fake_home / ".greenlight"
+    custom_gl = tmp_path / "custom-gl"
+    default_gl.mkdir()
+    custom_gl.mkdir()
+    ok_cp = auto.subprocess.CompletedProcess([], 0)
+    inactive_cp = auto.subprocess.CompletedProcess([], 3)
+
+    def run_for(state_dir, *argv):
+        monkeypatch.setattr(auto, "STATE", state_dir)
+        monkeypatch.setattr(auto, "FILE", state_dir / "automations.json")
+        monkeypatch.setattr(auto, "DIR", state_dir / "auto")
+        with mock.patch.object(auto.sys, "argv", ["auto.py", *argv]):
+            auto.main()
+        return capsys.readouterr().out
+
+    # macOS: rollback on failed load, loaded vs unloaded existing plist, binary/corrupt plist, explicit default home, uninstall clears last_tick
+    with (
+        mock.patch.object(auto.Path, "home", return_value=fake_home),
+        mock.patch.object(auto.subprocess, "run", return_value=ok_cp) as m_run,
+        mock.patch.object(auto.sys, "platform", "darwin"),
+    ):
+        plist_path = fake_home / "Library/LaunchAgents/greenlight-auto.plist"
+        # Failed launchctl load rolls back the newly written plist so Retry really installs and loads it
+        m_run.side_effect = [ok_cp, auto.subprocess.CalledProcessError(1, "launchctl")]
+        with pytest.raises(SystemExit, match="Couldn't load"):
+            run_for(default_gl, "install", "--if-missing")
+        assert not plist_path.exists()
+        m_run.side_effect = None
+        m_run.reset_mock()
+        assert "launch agent loaded" in run_for(default_gl, "install", "--if-missing")
+        pl = plistlib.loads(plist_path.read_bytes())
+        assert "GREENLIGHT_HOME" not in pl["EnvironmentVariables"]
+        assert m_run.call_count == 2
+        # Existing loaded plist is preserved without calling load again
+        orig = plist_path.read_text() + "<!-- custom -->\n"
+        plist_path.write_text(orig)
+        m_run.reset_mock()
+        assert "already installed" in run_for(default_gl, "install", "--if-missing")
+        assert plist_path.read_text() == orig and [c.args[0] for c in m_run.call_args_list] == [["launchctl", "list", "greenlight-auto"]]
+        # Existing unloaded plist is preserved and loaded (not overwritten)
+        m_run.reset_mock()
+        m_run.side_effect = [inactive_cp, ok_cp]
+        assert "launch agent loaded" in run_for(default_gl, "install", "--if-missing")
+        assert plist_path.read_text() == orig
+        assert [c.args[0] for c in m_run.call_args_list] == [["launchctl", "list", "greenlight-auto"], ["launchctl", "load", "-w", str(plist_path)]]
+        m_run.side_effect = None
+        # Different state folder refuses to overwrite the existing default timer
+        m_run.reset_mock()
+        with pytest.raises(SystemExit, match="another state folder"):
+            run_for(custom_gl, "install", "--if-missing")
+        assert plist_path.read_text() == orig and m_run.call_count == 0
+        # Binary plist with custom home is detected (conflict for default home); explicit default home matches default; corrupt plist fails closed
+        plist_path.write_bytes(plistlib.dumps({"Label": "greenlight-auto", "EnvironmentVariables": {"GREENLIGHT_HOME": str(custom_gl)}}, fmt=plistlib.FMT_BINARY))
+        with pytest.raises(SystemExit, match="another state folder"):
+            run_for(default_gl, "install", "--if-missing")
+        plist_path.write_bytes(plistlib.dumps({"Label": "greenlight-auto", "EnvironmentVariables": {"GREENLIGHT_HOME": str(default_gl)}}))
+        assert "already installed" in run_for(default_gl, "install", "--if-missing")
+        plist_path.write_bytes(b"not a plist")
+        with pytest.raises(SystemExit, match="another state folder"):
+            run_for(default_gl, "install", "--if-missing")
+        # Plain reinstall failure after unload restores the old plist and reloads it
+        old_plist = plistlib.dumps({"Label": "greenlight-auto", "EnvironmentVariables": {"GREENLIGHT_HOME": str(custom_gl)}})
+        plist_path.write_bytes(old_plist)
+        m_run.reset_mock()
+        m_run.side_effect = [ok_cp, auto.subprocess.CalledProcessError(1, "launchctl"), ok_cp]
+        with pytest.raises(SystemExit, match="Couldn't load"):
+            run_for(default_gl, "install")
+        assert plist_path.read_bytes() == old_plist
+        assert [c.args[0] for c in m_run.call_args_list] == [
+            ["launchctl", "unload", str(plist_path)],
+            ["launchctl", "load", "-w", str(plist_path)],
+            ["launchctl", "load", "-w", str(plist_path)],
+        ]
+        m_run.side_effect = None
+        # Cross-home uninstall clears the removed unit's last_tick without touching the invoking home's
+        (default_gl / "auto").mkdir(exist_ok=True)
+        (custom_gl / "auto").mkdir(exist_ok=True)
+        (default_gl / "auto/last_tick").write_text("1")
+        (custom_gl / "auto/last_tick").write_text("1")
+        assert "removed" in run_for(default_gl, "uninstall")
+        assert not (custom_gl / "auto/last_tick").exists()
+        assert (default_gl / "auto/last_tick").exists()
+        (default_gl / "auto/last_tick").unlink()
+        # Fresh install with a custom state folder writes GREENLIGHT_HOME into the plist
+        assert "launch agent loaded" in run_for(custom_gl, "install", "--if-missing")
+        pl2 = plistlib.loads(plist_path.read_bytes())
+        assert pl2["EnvironmentVariables"]["GREENLIGHT_HOME"] == str(custom_gl.absolute())
+        assert "already installed" in run_for(custom_gl, "install", "--if-missing")
+
+    # Linux: custom GREENLIGHT_HOME, inactive timer re-enable, partial unit preservation, unquoted/multi-var/EnvironmentFile parsing, uninstall & cron
+    with (
+        mock.patch.object(auto.Path, "home", return_value=fake_home),
+        mock.patch.object(auto.subprocess, "run", return_value=ok_cp) as m_run,
+        mock.patch.object(auto.sys, "platform", "linux"),
+    ):
+        unit_dir = fake_home / ".config/systemd/user"
+        svc, tmr = unit_dir / "greenlight-auto.service", unit_dir / "greenlight-auto.timer"
+        assert "greenlight-auto.timer enabled" in run_for(custom_gl, "install", "--if-missing")
+        assert f'"GREENLIGHT_HOME={custom_gl.absolute()}"' in svc.read_text()
+        m_run.reset_mock()
+        assert "already installed" in run_for(custom_gl, "install", "--if-missing")
+        assert [c.args[0] for c in m_run.call_args_list] == [["systemctl", "--user", "is-active", "--quiet", "greenlight-auto.timer"]]
+        # Disabled/inactive timer with matching units is re-enabled without overwriting unit files
+        custom_svc = svc.read_text() + "# keep-svc\n"
+        custom_tmr = tmr.read_text() + "# keep-tmr\n"
+        svc.write_text(custom_svc)
+        tmr.write_text(custom_tmr)
+        m_run.reset_mock()
+        m_run.side_effect = [inactive_cp, ok_cp, ok_cp]
+        assert "greenlight-auto.timer enabled" in run_for(custom_gl, "install", "--if-missing")
+        assert svc.read_text() == custom_svc and tmr.read_text() == custom_tmr
+        m_run.side_effect = None
+        # Partial install: existing conflicting svc without timer is rejected and preserved
+        tmr.unlink()
+        with pytest.raises(SystemExit, match="another state folder"):
+            run_for(default_gl, "install", "--if-missing")
+        assert svc.read_text() == custom_svc and not tmr.exists()
+        # Partial install rollback does not write a preserved read-only svc and cleanly unlinks newly created timer
+        svc.chmod(0o444)
+        try:
+            m_run.side_effect = auto.subprocess.CalledProcessError(1, "systemctl")
+            with pytest.raises(SystemExit, match="needs systemd"):
+                run_for(custom_gl, "install", "--if-missing")
+            assert svc.read_text() == custom_svc and not tmr.exists()
+        finally:
+            svc.chmod(0o644)
+            m_run.side_effect = None
+        # Partial install: matching svc without timer preserves svc and writes only timer
+        assert "greenlight-auto.timer enabled" in run_for(custom_gl, "install", "--if-missing")
+        assert svc.read_text() == custom_svc and tmr.is_file()
+        # Partial install: existing timer without svc preserves timer and writes only svc
+        svc.unlink()
+        tmr.write_text(custom_tmr)
+        assert "greenlight-auto.timer enabled" in run_for(custom_gl, "install", "--if-missing")
+        assert tmr.read_text() == custom_tmr and svc.is_file()
+        # Unquoted, multi-var, explicit-default, non-UTF-8, and EnvironmentFile systemd parsing
+        svc.write_text(f"[Service]\nEnvironment=GREENLIGHT_HOME={custom_gl}\nExecStart=/bin/true\n")
+        with pytest.raises(SystemExit, match="another state folder"):
+            run_for(default_gl, "install", "--if-missing")
+        svc.write_text(f'[Service]\nEnvironment="PATH=/bin" "GREENLIGHT_HOME={custom_gl}"\nExecStart=/bin/true\n')
+        with pytest.raises(SystemExit, match="another state folder"):
+            run_for(default_gl, "install", "--if-missing")
+        svc.write_text(f"[Service]\nEnvironment=GREENLIGHT_HOME={default_gl}\nExecStart=/bin/true\n")
+        assert "already installed" in run_for(default_gl, "install", "--if-missing")
+        svc.write_bytes(b"\xff\xfe")
+        with pytest.raises(SystemExit, match="another state folder"):
+            run_for(default_gl, "install", "--if-missing")
+        svc.write_text("[Service]\nEnvironmentFile=/etc/default/greenlight\nExecStart=/bin/true\n")
+        with pytest.raises(SystemExit, match="another state folder"):
+            run_for(default_gl, "install", "--if-missing")
+        # Cross-home uninstall clears the removed unit's last_tick; a fresh cron last_tick satisfies --if-missing without systemd
+        svc.write_text(f"[Service]\nEnvironment=GREENLIGHT_HOME={custom_gl}\nExecStart=/bin/true\n")
+        (default_gl / "auto").mkdir(exist_ok=True)
+        (custom_gl / "auto").mkdir(exist_ok=True)
+        (default_gl / "auto/last_tick").write_text("1")
+        (custom_gl / "auto/last_tick").write_text("1")
+        assert "removed" in run_for(default_gl, "uninstall")
+        assert not (custom_gl / "auto/last_tick").exists()
+        assert (default_gl / "auto/last_tick").exists()
+        m_run.side_effect = FileNotFoundError("systemctl")
+        assert "already ticking" in run_for(default_gl, "install", "--if-missing")

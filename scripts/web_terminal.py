@@ -136,6 +136,18 @@ def load_config() -> dict[str, Any]:
     return wt if isinstance(wt, dict) else {}
 
 
+def _config_problem() -> str:
+    """Why config.json can't be read, or "": a typo in it must not look like web_terminal being off."""
+    path = gl_home() / "config.json"
+    try:
+        json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError) as exc:
+        return f"can't read {path}: {exc}"
+    return ""
+
+
 def _normalize_ip(raw: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
     s = raw.strip()
     if s.startswith("[") and s.endswith("]"):
@@ -879,8 +891,11 @@ class WebTerminalHandler(http.server.BaseHTTPRequestHandler):
                 break
             snap = capture_session(self.server.socket_name, sess, self.server.scrollback)
             if snap is None:
-                self._write_sse("exited", {"session": sess, "reason": "gone"})
-                break
+                # a busy tmux that doesn't answer in time has not lost the session
+                if _run_tmux_ro(self.server.socket_name, ["list-panes", "-t", f"={sess}:"])[2] != "TimeoutExpired":
+                    self._write_sse("exited", {"session": sess, "reason": "gone"})
+                    break
+                snap = {"hash": last_hash}
             now = time.monotonic()
             if snap["hash"] != last_hash:
                 last_hash = snap["hash"]
@@ -1050,7 +1065,7 @@ class WebTerminalHandler(http.server.BaseHTTPRequestHandler):
             form = urllib.parse.parse_qs(body.decode("utf-8", errors="replace"), keep_blank_values=True)
             cand = (form.get("token") or [""])[0].strip()
         tok = self.server.token
-        if not tok or not cand or not hmac.compare_digest(cand.encode(), tok):
+        if not tok or not cand or not hmac.compare_digest(cand.encode(errors="replace"), tok):
             self.server.rate_limiter.record_failure(peer)
             diag.event("web_terminal", op="login", outcome="rejected", status="401")
             if want_json:
@@ -1258,6 +1273,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"{action} 0600 token at {path} (read it directly; never logged)")
         return 0
     cfg = load_config()
+    if problem := _config_problem():
+        print(f"error: {problem}", file=sys.stderr)
+        return 2
     if args.cmd == "check":
         st = check_status(cfg)
         if args.json:
@@ -1290,18 +1308,22 @@ def main(argv: list[str] | None = None) -> int:
         except ValueError as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 2
-        srv = WebTerminalServer(
-            opts["bind"],
-            opts["port"],
-            socket_name=opts["socket"],
-            token=opts["token"],
-            require_auth=opts["require_auth"],
-            allow_private_lan=opts["allow_private_lan"],
-            allowed_hosts=opts["allowed_hosts"],
-            session_ttl=opts["session_ttl"],
-            poll_ms=opts["poll_ms"],
-            scrollback=opts["scrollback"],
-        )
+        try:
+            srv = WebTerminalServer(
+                opts["bind"],
+                opts["port"],
+                socket_name=opts["socket"],
+                token=opts["token"],
+                require_auth=opts["require_auth"],
+                allow_private_lan=opts["allow_private_lan"],
+                allowed_hosts=opts["allowed_hosts"],
+                session_ttl=opts["session_ttl"],
+                poll_ms=opts["poll_ms"],
+                scrollback=opts["scrollback"],
+            )
+        except OSError as exc:
+            print(f"error: can't listen on {opts['bind']} port {opts['port']}: {exc.strerror or exc}", file=sys.stderr)
+            return 2
         host_disp = f"[{opts['bind']}]" if ":" in opts["bind"] else opts["bind"]
         actual_port = srv.server_address[1]
         diag.event("web_terminal", op="serve", outcome="listening", state=opts["zone"], status="200")

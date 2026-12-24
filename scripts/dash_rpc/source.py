@@ -173,12 +173,16 @@ def _load_last_json(*, copy_data: bool = True) -> dict[str, Any]:
         hit = _LAST_JSON_CACHE.get(pk)
         if hit and hit[0] == skey:
             return _clone_last_json(hit[1]) if copy_data else hit[1]
-    data = json.loads(p.read_text())
-    if isinstance(data, dict):
-        with _CACHE_LOCK:
-            if len(_LAST_JSON_CACHE) >= 8:
-                _LAST_JSON_CACHE.clear()
-            _LAST_JSON_CACHE[pk] = (skey, data)
+    try:
+        data = json.loads(p.read_text())
+    except ValueError:
+        data = None
+    if not isinstance(data, dict) or not isinstance(data.get("rows"), list):
+        raise FileNotFoundError(f"{p} is damaged; the next scan writes it again")  # as if no scan had run yet
+    with _CACHE_LOCK:
+        if len(_LAST_JSON_CACHE) >= 8:
+            _LAST_JSON_CACHE.clear()
+        _LAST_JSON_CACHE[pk] = (skey, data)
     return _clone_last_json(data) if copy_data else data
 
 

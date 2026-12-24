@@ -180,7 +180,7 @@ enum DashboardCommand {
     case context(items: [[String: Any]])
     case rescan
     case usageReset(raw: [String: Any])
-    case page(name: String, req: Int?, fresh: Bool, quick: Bool, host: String?)
+    case page(name: String, path: String?, req: Int?, fresh: Bool, quick: Bool, host: String?)
     case transcript(name: String, before: String)
     case logextras(name: String, text: String, req: Int)
     case logshare(name: String, text: String, req: Int)
@@ -311,7 +311,7 @@ enum DashboardCommand {
             return .usageReset(raw: body)
         case "page":
             guard let name = d.string("name") else { return nil }
-            return .page(name: name, req: d.int("req"), fresh: d.bool("fresh"), quick: d.bool("quick"), host: d.string("host"))
+            return .page(name: name, path: d.string("path"), req: d.int("req"), fresh: d.bool("fresh"), quick: d.bool("quick"), host: d.string("host"))
         case "transcript":
             guard let name = d.string("name") else { return nil }
             return .transcript(name: name, before: d.string("before") ?? "")
@@ -445,7 +445,7 @@ enum TerminalCommand {
     case palette(actionsMode: Bool)
     case dwim(text: String)
     case dwimUndo(id: UUID?)
-    case url(url: String)
+    case url(url: String, ws: String?)
     case openFile(ws: String, rawPath: String, cwd: String?, line: Int?, col: Int?)
     case settings(repo: String?, kind: String, tab: String?)
     case up
@@ -559,7 +559,7 @@ enum TerminalCommand {
         case "dwimUndo":
             return .dwimUndo(id: d.uuid("id"))
         case "url":
-            return .url(url: d.string("url") ?? "")
+            return .url(url: d.string("url") ?? "", ws: d.string("ws"))
         case "openFile":
             return .openFile(
                 ws: d.string("ws") ?? "",
@@ -716,6 +716,8 @@ struct TerminalJS {
     func runPaletteActionIfRestored(_ args: [Any], done: @escaping (Any?, Error?) -> Void) {
         web.callJS("(...a) => window.term?.isRestored?.() ? (term.runPaletteAction(...a), 1) : 0", args, done: done)
     }
+    func chiefTabs(done: @escaping (Any?, Error?) -> Void) { web.callJS("window.term && term.chiefTabs", [], done: done) }
+    func chiefAct(_ args: [String], done: @escaping (Any?, Error?) -> Void) { web.callJS("window.term && term.chiefAct", args, done: done) }
     func isRestored(done: @escaping (Any?, Error?) -> Void) {
         web.callJS("() => window.term?.isRestored?.() ? 1 : 0", done: done)
     }

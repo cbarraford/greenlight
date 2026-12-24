@@ -117,6 +117,11 @@ def test_threshold_classification_and_config_overrides(tmp_path: Path) -> None:
     assert host_metrics.classify_swap(50.0, 8.0, t) == "warn"
     assert host_metrics.classify_swap(80.0, 8.0, t) == "critical"
 
+    # macOS: a full swap file alone is no alarm, its own memory pressure decides how bad it can be
+    assert [host_metrics.cap_macos_swap("critical", p) for p in ("1\n", "2\n", "4\n", None)] == ["ok", "warn", "critical", "critical"]
+    assert host_metrics.cap_macos_swap("ok", "2") == "ok"
+    assert host_metrics.cap_macos_swap("warn", "4") == "warn"
+
     # Config file overrides (flat + nested + invalid ignored)
     cfg = {
         "host_metrics": {
@@ -167,6 +172,18 @@ def test_linux_cpu_delta_file_mode_and_edge_cases(tmp_path: Path, monkeypatch: p
         lambda file, *a, **kw: __import__("io").StringIO(next(stat_samples2)) if str(file) == "/proc/stat" else real_open(file, *a, **kw),
     )
     assert host_metrics._linux_cpu_pct(2000.0) is None
+
+
+def test_a_macs_full_swap_is_no_alarm_without_memory_pressure(monkeypatch: pytest.MonkeyPatch) -> None:
+    pressure = ["1\n"]
+    cmds = {"vm.swapusage": lambda: "total = 9216.00M  used = 7929.69M  free = 1286.31M", "kern.memorystatus_vm_pressure_level": lambda: pressure[0]}
+    monkeypatch.setattr(host_metrics, "_run_cmd", lambda argv, timeout=1.0: cmds.get(argv[-1], lambda: None)())
+    t = host_metrics.load_thresholds()
+    swap = host_metrics._collect_mem_swap("Darwin", t)[1]
+    assert swap and swap["pct"] == 86.0 and swap["level"] == "ok"
+    pressure[0] = "4\n"
+    swap = host_metrics._collect_mem_swap("Darwin", t)[1]
+    assert swap and swap["level"] == "critical"
 
 
 def test_collect_cache_and_darwin_path(monkeypatch: pytest.MonkeyPatch) -> None:

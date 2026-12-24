@@ -54,7 +54,7 @@ Compare [Claude Code, Antigravity and Codex](docs/harness-parity.md) before swit
 ## Requirements
 
 - Python 3.12+ (stdlib only). macOS's own `python3` is 3.9 and Ubuntu 22.04's is 3.10: install a newer one first (`python3 --version` checks).
-- `glab` (GitLab) and/or `gh` (GitHub), authenticated: `glab auth login`, `gh auth login`.
+- `glab` 1.37 or newer (GitLab) and/or `gh` 2.48 or newer (GitHub; Ubuntu 24.04's own package is older), authenticated: `glab auth login`, `gh auth login`.
 - At least one coding agent CLI, signed in (run it once and answer its first questions; `diag.py doctor` checks the sign-in of the ones that can say): `claude`, `codex`, `agy` (Antigravity), `opencode`, `pi` or `gemini` (Gemini CLI).
 - Install [Worktrunk](https://worktrunk.dev/) (`wt`), `git`, and `tmux`; `diag.py doctor` checks all three. Orca and other ADEs are not required to run Greenlight. Greenlight creates and removes workspaces through Worktrunk with Worktrunk hooks disabled, since Greenlight runs its own repo setup and teardown. It lists the resulting Git worktrees, stores registered repos in `~/.greenlight/repos.json` (`greenlight.py repos add <path>`, `greenlight.py repos rm <path|name>`, or Settings → Repositories), runs agents in `tmux -L greenlight` (`tmux -L greenlight attach`; on a Mac that server starts from the LaunchAgent `dev.greenlight.tmux` (`scripts/tmux_server.py`), so a Force Quit of a Greenlight app, which ends everything in its process coalition, doesn't take the agents with it; `diag.py doctor` flags a server still in an app's coalition), and stores goals in `~/.greenlight/goals.json`. `GREENLIGHT_ADE`, if set, must be `native` (setting `GREENLIGHT_ADE=orca` or another legacy name raises an error), while existing `config.json` `"ade"` settings auto-migrate to `native` on the next run; the first native listing imports their repos and goals when those sources are available. `wt remove` keeps branches when Greenlight cleans up a workspace.
 - Coming from another ADE: `greenlight.py import` to preview, `greenlight.py import apply` to do it (or Settings → Import, offered on first launch) copies Orca's, T3 Code's, cmux's or herdr's repos and workspace goals in, read-only on their side; `--path DIR` adds the git repos under a folder (Rex, plain terminals). The first native listing runs it once by itself (not when `repos.json` already exists; a source that wasn't up is tried again later). While another app runs an agent in a worktree, Greenlight sees it (`scripts/external.py`) and keeps off that worktree: no dispatch, merge or delete under that agent.
@@ -79,7 +79,7 @@ python3 scripts/greenlight.py repos add /path/to/your/repo   # register your fir
 python3 scripts/decide.py config --provider haiku            # enable model-backed semantic audit (or set audit.require_model=false)
 python3 scripts/greenlight.py report   # first scan: writes ~/.greenlight/report.html
 python3 scripts/auto.py install        # the scheduler (systemd user timer, or launchd on macOS; remove with `auto.py uninstall`)
-app/build.sh                           # optional: ~/Applications/Greenlight.app (set GREENLIGHT_SIGN=adhoc to skip keychain setup)
+app/build.sh                           # optional: ~/Applications/Greenlight.app, a few minutes to compile (set GREENLIGHT_SIGN=adhoc to skip keychain setup)
 ```
 
 **Update** a checkout with `git pull`, on each host Greenlight runs on (and `app/build.sh` again for the app). **Uninstall**: `auto.py uninstall`, quit the app and delete it, then
@@ -185,6 +185,7 @@ State and config live in `$GREENLIGHT_HOME` (default `~/.greenlight`). Start fro
 | `bins` | `{}` | paths for CLIs the backend can't find on its PATH, e.g. `{"wt": "~/tools/wt"}`; it already looks in `~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin`, `~/.cargo/bin`, `/opt/local/bin`, Nix profiles, `~/bin`, and where npm puts an agent under nvm, fnm, Volta, Bun or `~/.npm-global` |
 | `harnesses` | `{}` | per agent: `{"bypass": true}` for full access, `{"bin": "/path"}`, or `subscriptions` for separate Claude/Codex logins |
 | `llm_harness` | `"claude"` | runs the dashboard's own LLM calls (page design, suggestions) |
+| `forges` | `{}` | your own GitLab or GitHub servers, e.g. `{"git.example.com": "gitlab"}`; without it Greenlight knows only github.com and gitlab.com. Sign in with `glab auth login --hostname git.example.com` (or `gh`) |
 | `merge_method` | `"merge"` | `merge`, `squash` or `rebase` |
 | `auto_ready` | `false` | automatically mark draft MRs/PRs ready once CI & conflicts are green (`false` asks you first; per-repo `Options: auto_ready` or `automerge` opts in) |
 | `auto_merge` | `false` | automatically merge approved MRs/PRs after semantic audit (`false` asks you first; per-repo `Options: auto_merge` or `automerge` opts in) |

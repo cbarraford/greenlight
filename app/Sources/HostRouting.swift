@@ -360,7 +360,7 @@ func mergeTreesPayload(_ primary: [String: Any]?, _ secondary: [String: Any]?, p
     if let hm = hostMetricsOf(primary, secondary, primaryHost: primaryHost, secondaryHost: secondaryHost) {
         out["hostMetrics"] = hm
     }
-    let scan = primary?["scanned"] != nil ? primary : secondary  // the Basement footer's scan facts, all from one host: greenlight's, else the Mac's
+    let scan = primary?["scanned"] != nil || primary?["scan_error"] != nil ? primary : secondary  // the Basement footer's scan facts, all from one host: greenlight's, else the Mac's
     for k in ["ts", "scanned", "scan_error"] { out[k] = scan?[k] }
     // whether each host's listing was complete (dash.py trees: tmux and every ADE answered): unknown on either is unknown, as a
     // pane's worktree and session may be on either;
@@ -489,11 +489,16 @@ func parsedTrees(_ out: String) -> [String: Any]? {
 /// A host's trees payload after its fetch answered `got`: the newer listing of the two (newerTrees: the current one keeps the
 /// fetch's splits; frameNewer, a frame landed after the fetch started: an older fetch loses however old, as one held across a
 /// sleep or a slow Mac fetch). A failed fetch (nil) marks the current one stale (listOk false), unless frameNewer: that frame is
-/// newer than anything the fetch knew.
-func afterFetch(_ cur: [String: Any]?, got: [String: Any]?, frameNewer: Bool) -> [String: Any]? {
-    if let got { return newerTrees(got, over: cur, unbounded: frameNewer) }
+/// newer than anything the fetch knew. An answer that's only the scripts' reason (`{"error": …}`: a Python too old to run them) is a
+/// failed fetch too, never an empty listing, and its reason is what the sidebar shows, with no workspaces listed yet as well.
+func afterFetch(_ cur: [String: Any]?, got: [String: Any]?, frameNewer: Bool, now: Date = Date()) -> [String: Any]? {
+    let why = got?["trees"] == nil ? got?["error"] as? String : nil
+    if let got, why == nil { return newerTrees(got, over: cur, unbounded: frameNewer) }
     var c = cur
-    if !frameNewer { c?["listOk"] = false; c?["_stale"] = true }
+    if !frameNewer {
+        if let why { c = c ?? ["trees": [Any]()]; c?["scan_error"] = ["msg": why, "ts": Int(now.timeIntervalSince1970)] }
+        c?["listOk"] = false; c?["_stale"] = true
+    }
     return c
 }
 /// The listing a stream frame re-delivers after a one-off `dash.py trees` fetch (`fetched`) replaced or staled the host's payload:

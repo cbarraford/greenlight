@@ -684,6 +684,25 @@ def test_claude_keychain_fallback_even_with_other_credentials_json(provider_home
         assert kd["state"] == "failed" and kd["wait"] == usage.KEYCHAIN_WAIT and kd["next"] - kd["tried"] == usage.KEYCHAIN_WAIT
 
 
+def test_claude_keychain_wins_over_an_expired_file(provider_home, monkeypatch):
+    def login(token, expires):
+        return {"claudeAiOauth": {"accessToken": token, "expiresAt": expires, "subscriptionType": "max"}}
+
+    (provider_home / ".claude" / ".credentials.json").write_text(json.dumps(login("tok-old", 1000)))
+    get, calls = _answers({usage.CLAUDE_URL: CLAUDE_REC})
+    monkeypatch.setattr(usage, "_get", get)
+    monkeypatch.setattr(usage, "_keychain", lambda service=usage.CLAUDE_ITEM: login("tok-kc", int((time.time() + 3600) * 1000)))
+    assert usage.fetch("claude")["state"] == "ok" and calls[-1][1]["Authorization"] == "Bearer tok-kc"
+    monkeypatch.setattr(usage, "_keychain", lambda service=usage.CLAUDE_ITEM: None)
+    assert "token expired" in usage.fetch("claude")["note"]  # no Keychain login: the file's own state
+
+
+def test_codex_api_key_has_no_quota_but_is_signed_in(provider_home):
+    (provider_home / ".codex" / "auth.json").write_text(json.dumps({"auth_mode": "apikey", "OPENAI_API_KEY": "x", "tokens": None}))
+    r = usage.fetch("codex")
+    assert r["state"] == "na" and "API key" in r["note"], r
+
+
 def test_codex_rollout_fallback_and_merge_does_not_regress(provider_home, monkeypatch):
     (provider_home / ".codex" / "auth.json").write_text(
         json.dumps({"auth_mode": "chatgpt", "tokens": {"access_token": "tok-x", "account_id": "acct-1"}})

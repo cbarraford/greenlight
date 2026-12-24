@@ -6,6 +6,7 @@ import json
 import os
 import stat
 import subprocess
+import sys
 from pathlib import Path
 from unittest import mock
 
@@ -273,6 +274,25 @@ def test_config_store_validate_config() -> None:
     assert any("mr_cache_full_every" in w for w in warns)
     assert any("auto_merge" in w for w in warns)
     assert any("non-string" in w for w in warns)
+
+    assert config_store.validate_config({"agents": ["codex", "claude-code"], "harnesses": {"codex": {"model": "x"}}}) == []
+    warns = config_store.validate_config({"agents": ["codx"], "harnesses": {"codex": True}})
+    assert len(warns) == 2 and "'codx'" in warns[0] and "'codex' must hold an object" in warns[1]
+
+
+def test_doctor_names_the_misspelled_setting_on_stderr_only(gl_home: Path) -> None:
+    (gl_home / "config.json").write_text(json.dumps({"auto_merg": True}), encoding="utf-8")
+    p = subprocess.run([sys.executable, str(Path(config_store.__file__).parents[1] / "diag.py"), "doctor", "--quick"],
+                       env={**os.environ, "GREENLIGHT_HOME": str(gl_home)}, capture_output=True, text=True, check=False)
+    assert "config.json: unknown key 'auto_merg'" in p.stderr
+    assert "auto_merg" not in p.stdout and '"config_schema"' in p.stdout
+
+
+def test_a_harness_entry_that_is_no_object_is_ignored(monkeypatch: pytest.MonkeyPatch) -> None:
+    import harness
+
+    monkeypatch.setitem(harness.CONFIG, "harnesses", {"codex": True})
+    assert harness.conf("codex") == {} and harness.binary("codex")
 
 
 def test_diag_doctor_config_schema_check(gl_home: Path, monkeypatch: pytest.MonkeyPatch) -> None:

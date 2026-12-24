@@ -61,6 +61,17 @@ const { launchBrowser, ENGINE } = require("./js_harness.cjs");
   }
   assert.ok((await p.locator("svg.chart title").allTextContents()).includes("a-long-workspace-name"));  // a cut name is whole on hover
   await p.setViewportSize({ width: 1280, height: 720 });
+  // below zero: the number is the real one, and it's drawn on the other side of the zero line
+  await p.evaluate(() => stage.chart({ chart: "bar", title: "net lines", labels: ["mon", "tue"], series: [{ name: "n", values: [3, -6] }] }));
+  assert.deepEqual(await p.$$eval(".bars .bar b", bs => bs.map(b => b.textContent)), ["3", "-6"]);
+  assert.match(await p.textContent(".foot"), /total -3 · avg -1\.5 · peak mon/);
+  for (const chart of ["line", "bar"]) {
+    await p.evaluate(chart => stage.chart({ chart, stacked: true, labels: ["a", "b", "c"], series: [{ name: "x", values: [4, -4, 2] }, { name: "y", values: [1, 1, 1] }] }), chart);
+    const ys = await p.$$eval(chart === "line" ? "svg.chart circle" : "svg.chart rect", es => es.map(e => +(e.getAttribute("cy") ?? e.getAttribute("y")))), zero = await p.$eval("svg.chart line.axis:not([stroke-dasharray])", l => +l.getAttribute("y1"));
+    assert.ok(ys.every(y => y >= 0 && y <= 640), chart + " stays inside: " + ys);
+    if (chart === "line") assert.ok(ys[0] < zero && ys[1] > zero, "a point below zero sits below the line: " + [ys, zero]);
+    else { assert.equal(ys.length, 6); assert.ok(ys[0] < zero && Math.abs(ys[2] - zero) < .01, "a bar below zero hangs from the line: " + [ys, zero]); }
+  }
   await p.evaluate(() => stage.chart({ chart: "pie", labels: ["a", "b"], series: [{ values: [3, 1] }] }));
   assert.equal(await p.locator("svg.chart path").count(), 2);
   // the native templates: facts in, text only out, in every look

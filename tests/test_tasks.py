@@ -594,3 +594,10 @@ def test_review_regressions_dedupe_markdown_links_proactive_and_transitions(gl_h
     monkeypatch.setattr(tasks, "add", lambda *a, **kw: (_ for _ in ()).throw(PermissionError("read-only")))
     assert tasks.main(["add", "Blocked write"]) == 1
     assert "read-only" in capsys.readouterr().err
+
+
+def test_a_damaged_ledger_is_named(gl_home, capsys):
+    (gl_home / "tasks.json").write_text('{"tasks": [}')
+    assert tasks.main(["add", "x"]) == 1
+    err = capsys.readouterr().err
+    assert f"{gl_home / 'tasks.json'} is damaged" in err and "line 1" in err

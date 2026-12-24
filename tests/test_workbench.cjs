@@ -191,6 +191,12 @@ test("lifecycle bar: Merge arms then merges (Cancel and 5s disarm); Mark ready a
   assert.equal((await posts(page, "merge")).length, 0, "the first click only arms it");
   await page.click("#wp-mergeno");
   assert.equal(await page.$eval("#wp-merge", b => b.textContent), "Merge !7");
+  await page.locator("#wp-merge").dblclick();
+  await page.click("#wp-mergeno"); await page.focus("#wp-merge");
+  for (let i = 0; i < 3; i++) await page.keyboard.down("Enter");
+  await page.keyboard.up("Enter");
+  assert.equal((await posts(page, "merge")).length, 0, "a double-click or a held Enter only arms it");
+  await page.click("#wp-mergeno");
   await page.click("#wp-merge"); await page.click("#wp-merge");
   assert.deepEqual(await lastPost(page, "merge"), {cmd: "merge", path: "/w/feat-x"});
   assert.equal(await page.$eval("#wp-merge", b => b.disabled), true, "busy while it merges");
@@ -228,6 +234,14 @@ test("Edit goal: inline, Save sends tree goal, Esc cancels without leaving the p
   await page.click("#wp-goal"); await page.focus("#wp-goaltext"); await page.keyboard.press("Escape");
   assert.equal(await page.$("#wp-goaltext"), null, "Esc cancels the edit");
   assert.ok(await page.$("#wp-goal"), "and the page stays");
+  // a half-written goal is there again after a look at another workspace; one that saves meanwhile isn't
+  await page.click("#wp-goal"); await page.fill("#wp-goaltext", "Half a thought");
+  await page.evaluate(() => { openPage("deploy-z"); openPage("feat-x") });
+  assert.equal(await page.$eval("#wp-goaltext", t => t.value), "Half a thought");
+  await page.click("#wp-goalsave");
+  await page.evaluate(() => { openPage("deploy-z"); window.mc.tree({op: "goal", path: "/w/feat-x", ok: true}); openPage("feat-x") });
+  assert.equal(await page.$("#wp-goaltext"), null);
+  await page.click("#wp-goal"); assert.equal(await page.$eval("#wp-goaltext", t => t.value), "Half a thought", "saved from another page: the new goal"); await page.keyboard.press("Escape");
 });
 
 test("Steward, Park and Hold toggle with their state; Hold goes through tree hold and shows from the goal", async page => {

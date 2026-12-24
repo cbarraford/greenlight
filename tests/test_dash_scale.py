@@ -1,10 +1,12 @@
 """Operation budgets for dashboard refreshes. See bench_dashboard.py for timings."""
+import functools
 import json
 import subprocess
 from unittest.mock import patch
 
 import dash
 import prompt_store
+import pytest
 import trust
 from bench_dashboard import seed
 
@@ -197,6 +199,33 @@ def test_frame_missing_page_and_suggestion_directories_are_not_sticky(gl_home, m
     assert frame["pucks"][0]["suggestion"]["label"] == "Check"
     (dash.DASH / "suggest" / f"{name}.json").unlink()
     assert refresh()["pucks"][0]["suggestion"] is None
+
+
+def test_two_repos_workspaces_of_one_name_have_a_page_each(gl_home, monkeypatch):
+    live = seed(dash, 3, False)
+    root = dash.greenlight.STATE
+    doc = json.loads((root / "last.json").read_text())
+    for i in (0, 1):
+        doc["rows"][i]["name"] = live[f"ws-{i}"][0]["displayName"] = "fix-login"
+    (root / "last.json").write_text(json.dumps(doc))
+    monkeypatch.setattr(dash, "snapshot", functools.partial(dash.snapshot, live=live))
+    monkeypatch.setattr(dash, "mr_facts", lambda *a: {})
+    monkeypatch.setattr(dash, "git_facts", lambda path: {"at": path})
+    paths = [doc["rows"][i]["path"] for i in range(3)]
+    layouts = [{"puck": {"widget": "text", "props": {"text": p}}, "tiles": [], "wide": None} for p in paths]
+    for path, layout in zip(paths[:2], layouts, strict=False):
+        with patch.object(dash, "design", return_value=layout) as design:
+            got = dash.page("fix-login", path=path)
+        assert design.call_count == 1 and got["layout"] == layout
+        assert got["facts"]["puck"]["path"] == got["facts"]["git"]["at"] == path
+    with patch.object(dash, "design", side_effect=AssertionError("the twin's page threw this one's layout away")):
+        assert [dash.page("fix-login", path=p)["layout"] for p in paths[:2]] == layouts[:2]
+        assert [p["puck"] for p in dash.snapshot()["pucks"]] == [layouts[0]["puck"], layouts[1]["puck"], None]
+    with pytest.raises(SystemExit):  # its worktree went: not the other one's page
+        dash.page("fix-login", path="/gone")
+    with patch.object(dash, "design", return_value=layouts[2]):
+        dash.page("ws-2", path=paths[2])
+    assert (dash.DASH / "pages" / "ws-2.json").exists()  # a name of its own keeps the file it had
 
 
 def test_temporary_tmux_outage_does_not_poison_next_frame(gl_home, monkeypatch):

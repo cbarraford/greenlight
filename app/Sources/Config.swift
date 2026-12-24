@@ -279,11 +279,20 @@ func protocolGate(_ remote: String, on h: String, code: String? = nil) -> String
     return "[ ! -f \(code)/\(appProtocol == 1 ? "PROTOCOLS" : "scripts/greenlight.py") ] || grep -qsx \(appProtocol) \(code)/PROTOCOLS || sh -c \(says) || exit \(misfit); "
 }
 
+/// What goes before a command that runs python3 on this Mac. A login shell reads .zprofile and not .zshrc, so a PATH set only there
+/// leaves Apple's Python 3.9, too old for the scripts, while a newer one sits in a usual folder: that folder goes first then, which
+/// brings the gh, tmux and agents beside it too. Nothing is run to find out.
+func findPython(_ remote: String, dirs: [String] = SetupFacts.dirs, apple: String = "/usr/bin/python3") -> String {
+    guard remote.contains("python3 ") else { return "" }
+    return "case \"$(command -v python3)\" in ''|\(apple)) for gl_p in \(dirs.map(shellPath).joined(separator: " ")); do "
+        + "if [ -x \"$gl_p/python3\" ]; then PATH=\"$gl_p:$PATH\"; export PATH; break; fi; done;; esac; "
+}
+
 func remoteArgv(_ remote: String, on host: String = host, muxSocket: String? = nil) -> (String, [String]) {
     if host.isEmpty || host == "local" {
         if uitest || selftest { return ("/bin/sh", ["-c", remote]) }
         if waitsForSetup(remote) { return ("/bin/sh", ["-c", "echo \"greenlight: this Mac isn't set up yet: Help > Set Up Greenlight\" >&2; exit 1"]) }
-        return (posixLoginShell(), ["-lc", localBackendPrefix() + protocolGate(remote, on: host) + remote])
+        return (posixLoginShell(), ["-lc", localBackendPrefix() + findPython(remote) + protocolGate(remote, on: host) + remote])
     }
     let remote = shLine(protocolGate(remote, on: host) + remote)
     if let muxSocket {
@@ -429,6 +438,22 @@ func warmSshHostsAsync(configPath: String = NSHomeDirectory() + "/.ssh/config", 
         if let onChange, prev != cur { onChange(cur) }
     }
 }
+
+/// ~/.ssh/config's path, made first (empty, for this user only, as ssh wants it) on a Mac that has none: `open` can't open a missing file.
+func ensureSshConfig(home: String = NSHomeDirectory()) -> String {
+    let dir = home + "/.ssh", f = dir + "/config", fm = FileManager.default
+    if !fm.fileExists(atPath: dir) { try? fm.createDirectory(atPath: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700]) }
+    let fd = open(f, O_CREAT | O_EXCL | O_WRONLY, 0o600)
+    if fd >= 0 {
+        fchmod(fd, 0o600)
+        close(fd)
+    }
+    return f
+}
+
+/// Greenlight's page in System Settings › Notifications.
+let notificationSettingsURL = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension?id=\(Bundle.main.bundleIdentifier ?? "")")!
+
 /// Whether a Basement tab's home runs greenlight's scripts (dash.py turn can read its pane there): a workspace or the home on
 /// the scripts' host (also as @<host>, a tab saved before GREENLIGHT_HOST moved there), and @local (this Mac). Another @host has none. terminal.html's scriptsOn is the same rule.
 func runsScripts(_ ws: String) -> Bool { !ws.hasPrefix("@") || ws == "@local" || ws == "@" + host }

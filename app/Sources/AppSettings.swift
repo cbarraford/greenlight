@@ -327,6 +327,11 @@ final class AppSettings: ObservableObject {
                 : rc == 255 || rc == -1 ? "✗ Can't reach \(h). Run “ssh \(h)” in a terminal: it has to connect without asking anything, a password or a yes." : "✗ \(h) has no \(code)/scripts/greenlight.py. \(bundledBackend == nil ? "Clone the repo there." : "Relaunch, and Greenlight offers to install it.")"
         }
     }
+    /// Opens the app once `pid` has gone: `open` on an app that's still quitting starts nothing, and `-n`
+    /// avoids LaunchServices `-600` while this shell or SSH/tmux subordinates are still exiting. Stops waiting after 30 s.
+    static func relaunchArgs(pid: Int32, app: String, maxPolls: Int = 150) -> [String] {
+        ["-c", "i=0; while kill -0 \"$1\" 2>/dev/null && [ $i -lt \(max(0, maxPolls)) ]; do sleep 0.2; i=$((i+1)); done; kill -0 \"$1\" 2>/dev/null || open -n \"$0\"", app, "\(pid)"]
+    }
     private(set) var reopens = false
     func relaunch() {
         reopens = true
@@ -338,7 +343,7 @@ final class AppSettings: ObservableObject {
         guard reopens else { return }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/sh")
-        p.arguments = ["-c", "sleep 1; open \"$0\"", Bundle.main.bundlePath]
+        p.arguments = Self.relaunchArgs(pid: ProcessInfo.processInfo.processIdentifier, app: Bundle.main.bundlePath)
         try? p.run()
     }
 

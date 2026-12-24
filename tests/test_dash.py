@@ -18,6 +18,10 @@ assert dash.state_of(row(owner="me", step="ready"))[0] == "raised"
 assert dash.state_of(row(owner="greenlight", step="review_bot"))[0] == "queued"
 assert dash.state_of(row(owner="done", step="done"))[0] == "done"
 assert dash.state_of(row())[0] == "quiet"
+# nobody is called "parked" or "dependency": those rows say what the step says
+assert dash.state_of(row(owner="parked", action="no lifecycle: goal only")) == ("quiet", "no lifecycle: goal only")
+assert dash.state_of(row(owner="dependency", action="waiting on !12 to merge first")) == ("quiet", "waiting on !12 to merge first")
+assert dash.state_of(row(owner="reviewers", action="waiting on approvals")) == ("quiet", "waiting on reviewers")
 # an open MR I'm blocking (blocking.py's scan) needs me, after a waiting agent and a crash; a merged one doesn't
 BLK = {"acme/widgets!7": {"reason": "discussion", "why": "2 threads are waiting on you"}}
 blk_row = lambda state="opened", **k: row(**k) | {"project": "acme/widgets", "mr": {"iid": 7, "state": state}}

@@ -155,7 +155,8 @@ def route(model, default="claude"):
 
 
 def conf(name):
-    return (CONFIG.get("harnesses") or {}).get(name) or {}
+    c = (CONFIG.get("harnesses") or {}).get(name)
+    return c if isinstance(c, dict) else {}  # a hand-edited "codex": true mustn't take the board down
 
 
 def binary(name):
@@ -902,6 +903,20 @@ def subscription_eligible(
     expanded = [(subscriptions.key(h, sub["id"]), model, effort)
                 for h, model, effort in chain for sub in subscriptions.for_harness(h)]
     return eligible(expanded, record=record, local=local)
+
+
+def none_ready(skips: Sequence[str]) -> str:
+    """eligible()'s reasons, when nothing is left to launch, as a sentence for a person: who to sign in, on this machine."""
+    why: dict[str, list[str]] = {}
+    for skip in skips:
+        who, _, reason = skip.rstrip(")").rpartition(" (")
+        name = subscriptions.label(who.partition(":")[0])
+        if name not in why.setdefault(reason, []):
+            why[reason].append(name)
+    missing = why.pop("missing", [])  # left out while another agent is a sign-in or a reset away
+    words = {"auth": "not signed in (run it once in a terminal on that machine)", "cooldown": "out of quota", "usage_cap": "out of quota"}
+    said = [f"{', '.join(names)}: {words.get(reason, reason)}" for reason, names in why.items()]
+    return "No agent can start. " + "; ".join(said or [f"{', '.join(missing) or 'none'}: not installed"])
 
 
 def available_fallbacks(chain: Sequence[Candidate]) -> list[Candidate]:

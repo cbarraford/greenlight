@@ -43,4 +43,4 @@
 .urow .uconfirm-acts{display:flex;align-items:center;justify-content:flex-end;gap:var(--ds-space-8)}
 .urow .uconfirm .ubtn:not(.danger){background:var(--ds-bg-raised);border:1px solid var(--ds-border-subtle)}
 .urow .uconfirm .ubtn:not(.danger):hover:not(:disabled){background:var(--ds-element-hover)}
-.umpop .ufoot{color:var(--ds-fg-faint);font:var(--ds-type-caption)}
+.umpop .ufoot{color:var(--ds-fg-muted);font:var(--ds-type-caption)}

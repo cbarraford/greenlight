@@ -2113,7 +2113,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     }
     /// Chief's [console: …]: a tmux session (mc-…), a worktree path or the end of one, or a tab's name; terminal.html's term.ws finds the tab.
     /// ponytail: the key window's tabs only; a tab in another Basement window isn't found
-    func toConsole(_ w: String) { toWorkspace(w, from: window) }  // the main Center's Chief (a second one's has its own)
+    /// `[console: @center]` goes back up. `c`: the Center whose Chief said it (the main one's, or a second one's, with its own floors).
+    func toConsole(_ w: String) { toConsole(w, from: window) }
+    func toConsole(_ w: String, from c: NSWindow?) { w == centerMark ? goUp(in: c) : toWorkspace(w, from: c) }
     var wantWs: String?, wantResume: [String: String] = [:]  // the worktree a dashboard Basement button asked for, if the terminal page wasn't loaded yet
     /// A puck's `resume` (dash.py add_resume / connectSession) as the page may get it: a harness greenlight knows, a tmux session's name, an agent session ID, and plain absolute binary and login-directory paths, nothing else.
     func resumeOf(_ o: Any?) -> [String: String] {
@@ -2193,9 +2195,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     func toPane(wid: Int, windowNumber: Int, pane: Int, ws: String, session: String) {
         guard let w = termWins[wid], w.windowNumber == windowNumber, let web = w.contentView as? WKWebView else { return show() }
         web.terminalJS.showPaneOrFollow(pane: pane, ws: ws, session: session)
+        bringTerm(wid, from: nil)
+    }
+    /// Terminal window `wid` in front. `c`: the Center it was asked from, for the main Basement (down).
+    func bringTerm(_ wid: Int, from c: NSWindow?) {
         if let l = basementOwner(wid) { return l1Down(l, to: nil, follow: false) }  // a second Center's Basement: in that Center's place
-        if wid != 0 { return presentWindow(w) }
-        down(from: nil)
+        if wid != 0, let w = termWins[wid] { return presentWindow(w) }
+        down(from: c)
     }
     /// The Basement in front. `from`: the window it replaces (default: Center when it's up), whose frame it takes.
     func basement(from: NSWindow? = nil) {

@@ -454,21 +454,23 @@ def _verdict(src, iss, ctx):
         return "skip", f"linked: {ctx['links'][k].get('status', 'active')}"
     if not valid_id(src["kind"], iss["id"]):
         return "skip", "unexpected issue id"
-    repo = ctx["repos"].get(src["repo"])
+    # GitHub and GitLab ignore case in a repo's name; the remote's spelling is the one workspaces carry
+    proj = next((p for p in ctx["repos"] if p.lower() == src["repo"].lower()), "")
+    repo = ctx["repos"].get(proj)
     if not repo:
         return "no-repo", f"no repo in the ADE for {src['repo']}"
     name = branch_name(iss["id"], iss.get("title"))
     if not adopt._valid_branch(name):
         return "skip", "no valid branch name"
     stem = f"issue-{slug(iss['id'], 24)}"  # any workspace on this issue's branch, whatever the title says now
-    if any(p == src["repo"] and isinstance(b, str) and (b == stem or b.startswith(f"{stem}-")) for p, b in ctx["covered"]):
+    if any(p == proj and isinstance(b, str) and (b == stem or b.startswith(f"{stem}-")) for p, b in ctx["covered"]):
         return "skip", "covered: a workspace already has its branch"
     ok, why = allowed(src, iss)
     if not ok:
         return "skip", why
     if len(ctx["create"]) >= ctx["room"]:
         return "deferred", ctx["room_why"]
-    iss.update(key=k, kind=src["kind"], source=sid(src), repo=src["repo"], ade=repo, name=name, goal=goal(iss["id"], iss.get("title")))
+    iss.update(key=k, kind=src["kind"], source=sid(src), repo=proj, ade=repo, name=name, goal=goal(iss["id"], iss.get("title")))
     return "create", why
 
 
@@ -533,7 +535,7 @@ def plan(rows=None, cap=None):
             iss.update(verdict=verdict, reason=reason, source=sid(src))
             if verdict == "create":
                 ctx["create"].append(iss)
-                ctx["covered"].add((src["repo"], iss["name"]))
+                ctx["covered"].add((iss["repo"], iss["name"]))
             items.append(iss)
     return {"enabled": True, "held": held, "land_queue": [str(r.get("name") or "") for r in queued],
             "items": items, "create": ctx["create"], "errors": errors}
@@ -706,13 +708,25 @@ def _resolve(link, rows, rows_ts):
     return None, "gone" if scanned else "unscanned"
 
 
+def _end_removed(link, rows, rows_ts):
+    """A link whose source left the config has no ticket to update: it ends with its workspace, or it would count
+    toward max_active for good."""
+    row = row_for(link, rows)
+    if row is None and rows_ts and rows_ts > link.get("created", 0) + 60:
+        link["status"] = "gone"
+    elif row is not None and (state := (row.get("mr") or {}).get("state")) in ("merged", "closed"):
+        link["status"] = "done" if state == "merged" else "closed"
+
+
 def sync(rows=None, rows_ts=None, dry_run=False):
     """Post each active link's new MR state to its ticket, once per (state, MR url). -> [{key, did, step}]."""
     if not enabled():
         return []
     if rows is None:
         rows, rows_ts = adopt.current_rows()
-    srcs = {sid(s): s for s in settings().get("sources") or [] if not source_problem(s)}
+    sources = settings().get("sources") or []
+    srcs = {sid(s): s for s in sources if not source_problem(s)}
+    known = {sid(s) for s in sources if isinstance(s, dict)}  # misconfigured ones too: those come back once fixed
     out = []
     with locked():
         st = load_state()
@@ -720,6 +734,9 @@ def sync(rows=None, rows_ts=None, dry_run=False):
             if link.get("status", "active") != "active":
                 continue
             if (src := srcs.get(link.get("source"))) is None:
+                if link.get("source") not in known and not dry_run:
+                    _end_removed(link, rows, rows_ts)
+                    save_state(st)
                 out.append({"key": k, "did": "no_source", "step": None})
                 continue
             try:

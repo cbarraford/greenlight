@@ -294,6 +294,9 @@ def test_native_registry_and_create_launches_agent(home, repo, monkeypatch):
     assert not (repo.parent / "gadgets.feat-q").exists() and str(gadgets.resolve()) not in ade_basement.saved()
     with pytest.raises(RuntimeError, match="not a git checkout"):
         ade_basement.create(str(home / "nowhere"), "feat-q")
+    git("branch", "kept", cwd=repo)
+    with pytest.raises(RuntimeError, match="^widgets already has a branch named kept: pick another name$"):
+        ade_basement.create(str(repo), "kept")
     other = home / "b" / "widgets"
     other.mkdir(parents=True)
     git("init", "-q", "-b", "main", cwd=other)
@@ -314,6 +317,19 @@ def test_repos_cli(home, repo, monkeypatch, capsys):
     assert greenlight.repos_cli(["rm", str(repo)]) == 0
     assert greenlight.repos_cli(["rm", str(repo)]) == 1  # not registered any more
     assert greenlight.repos_cli(["frob"]) == 2 and greenlight.repos_cli(["add"]) == 2
+
+
+def test_repos_add_names_a_server_greenlight_does_not_know(home, repo, monkeypatch, capsys):
+    monkeypatch.setitem(greenlight.CONFIG, "forges", {})
+    for url, hint in (("https://git.example.com/a/b.git", True), ("https://gitlab.com/a/b.git", False), ("/srv/b.git", False)):
+        subprocess.run(["git", "-C", str(repo), "remote", "remove", "origin"], capture_output=True)
+        subprocess.run(["git", "-C", str(repo), "remote", "add", "origin", url], check=True)
+        assert greenlight.repos_cli(["add", str(repo)]) == 0
+        assert ('"forges": {"git.example.com": "gitlab"}' in capsys.readouterr().out) is hint, url
+    subprocess.run(["git", "-C", str(repo), "remote", "set-url", "origin", "https://git.example.com/a/b.git"], check=True)
+    monkeypatch.setitem(greenlight.CONFIG, "forges", {"git.example.com": "gitlab"})
+    greenlight.repos_cli(["add", str(repo)])
+    assert "forges" not in capsys.readouterr().out
 
 
 def test_cli_ade_native_end_to_end(home, repo):

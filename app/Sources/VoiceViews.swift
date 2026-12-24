@@ -23,10 +23,7 @@ let engines = [("apple", appleOnDevice ? "Apple (on-device)" : "Apple (Apple ser
 var recognizer: SFSpeechRecognizer?  // must outlive its task
 func whisperBin() -> String {
     if let configured = ud.string(forKey: "whisperBin"), !configured.isEmpty { return configured }
-    for path in ["/opt/homebrew/bin/whisper-cli", "/usr/local/bin/whisper-cli"] where FileManager.default.isExecutableFile(atPath: path) {
-        return path
-    }
-    return "/opt/homebrew/bin/whisper-cli"
+    return toolPath("whisper-cli") ?? "/opt/homebrew/bin/whisper-cli"
 }
 func whisperModel() -> String { ud.string(forKey: "whisperModel") ?? support.deletingLastPathComponent().appendingPathComponent("Greenlight/ggml-large-v3-turbo-q5_0.bin").path }  // one model, copies included
 
@@ -59,6 +56,9 @@ func transcribe(_ url: URL, engine: String, done: @escaping (String?, String?) -
         guard FileManager.default.isExecutableFile(atPath: whisperBin()) else {
             return finish(nil, "whisper-cli not found at \(whisperBin()): `brew install whisper-cpp`, or pick another engine")
         }
+        guard FileManager.default.fileExists(atPath: whisperModel()) else {
+            return finish(nil, "no Whisper model at \(whisperModel()): Settings → Chat & voice → Choose model…")
+        }
         DispatchQueue.global().async {
             let p = Process(), out = Pipe()
             p.executableURL = URL(fileURLWithPath: whisperBin())
@@ -72,7 +72,7 @@ func transcribe(_ url: URL, engine: String, done: @escaping (String?, String?) -
         }
     case "openai":
         DispatchQueue.global(qos: .userInitiated).async {
-            guard let key = openAIKey() else { return finish(nil, "no OpenAI key: right-click the star → Voice → Set OpenAI key…, or export OPENAI_API_KEY and relaunch") }
+            guard let key = openAIKey() else { return finish(nil, "no OpenAI key: Settings → Chat & voice → OpenAI key → Set key…, or export OPENAI_API_KEY and relaunch") }
             let b = UUID().uuidString
             var req = URLRequest(url: URL(string: "https://api.openai.com/v1/audio/transcriptions")!)
             req.httpMethod = "POST"
@@ -116,7 +116,7 @@ func transcribe(_ url: URL, engine: String, done: @escaping (String?, String?) -
 /// Why Apple's dictation can't start, or nil. Only a refused permission is fixed in Privacy & Security.
 func appleSpeechProblem(_ status: SFSpeechRecognizerAuthorizationStatus, made: Bool, available: Bool) -> String? {
     guard status == .authorized else { return "speech recognition is off: System Settings → Privacy & Security → Speech Recognition" }
-    guard made else { return "Apple's dictation doesn't know this Mac's language: pick Whisper or OpenAI in Settings → Voice" }
+    guard made else { return "Apple's dictation doesn't know this Mac's language: pick Whisper or OpenAI in Settings → Chat & voice" }
     return available ? nil : "Apple's dictation isn't available right now: check that you're online, or try again in a moment"
 }
 

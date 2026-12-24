@@ -117,6 +117,8 @@ def state_of(r, blk=None):
         return "queued", "greenlight dispatches next"
     if nxt["owner"] == "done":
         return "done", "goal reached"
+    if nxt["owner"] in ("parked", "dependency") and nxt.get("action"):
+        return "quiet", nxt["action"]  # the step says it in words; "waiting on parked" says nothing
     return "quiet", f"waiting on {nxt['owner']}"
 
 
