@@ -16,6 +16,8 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
+import pytest
+
 TMP = tempfile.mkdtemp(prefix="gl-pane-test-")
 atexit.register(lambda: shutil.rmtree(TMP, ignore_errors=True))
 os.environ["GREENLIGHT_HOME"] = TMP
@@ -244,6 +246,120 @@ def test_a_pane_outlives_its_command_in_a_plain_shell(tmp_path):
                     assert "why it failed" in pane.capture_pane(asked[0]["pane_id"])["text"]
         finally:
             subprocess.run(["tmux", "-L", sock, "kill-server"], capture_output=True)
+
+
+def _launch_env(tmp_path, monkeypatch, sock, sh):
+    """A real tmux server of its own, an empty shell setup, and an "agent" that says it ran, then ends."""
+    monkeypatch.setattr(ade_basement, "TMUX_SOCKET", sock)
+    monkeypatch.setattr(ade_basement, "outside", lambda _path: None)
+    monkeypatch.setattr(ade_basement, "_wait_trust_prompt", lambda *_a, **_kw: None)
+    monkeypatch.setattr(ade_basement.last_agent, "note", lambda *_a, **_kw: None)
+    monkeypatch.setattr(ade_basement.harness, "interactive", lambda *_a, **_kw: ["/bin/sh", "-c", "echo ran > ran; sleep 0.5; echo last words"])
+    for k, v in {"HOME": str(tmp_path), "ZDOTDIR": str(tmp_path), "SHELL": sh}.items():
+        monkeypatch.setenv(k, v)
+    (tmp_path / ".zshrc").touch()
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    return ws
+
+
+def _tmux_out(sock, *args):
+    return subprocess.run(["tmux", "-L", sock, *args], capture_output=True, text=True).stdout
+
+
+@pytest.mark.parametrize("sh", ["/bin/zsh", "/bin/bash"])
+def test_a_launched_agent_runs_and_its_tab_outlives_it(tmp_path, monkeypatch, sh):
+    """Under `zsh -c`, set -m left the agent's shell stopped before the agent ran, in a tab that looked alive (issue 958)."""
+    if not (shutil.which("tmux") and Path(sh).exists()):
+        pytest.skip(f"needs tmux and {sh}")
+    sock = f"gl-launch-{os.getpid()}"
+    ws = _launch_env(tmp_path, monkeypatch, sock, sh)
+    try:
+        t = ade_basement.launch(str(ws), "claude", "go")["terminal"]
+        deadline = time.monotonic() + 20
+        while "last words" not in (text := _tmux_out(sock, "capture-pane", "-p", "-t", t["handle"])) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        assert (ws / "ran").exists() and "last words" in text
+        while ade_basement._session_launched(t["session"]) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        time.sleep(1)  # the shell after the agent has started, or died
+        assert t["session"] in _tmux_out(sock, "list-sessions", "-F", "#{session_name}").split()
+        assert not ade_basement._session_launched(t["session"]), "the tab is back at a shell of its own"
+        assert "no job control" not in _tmux_out(sock, "capture-pane", "-p", "-t", t["handle"])
+    finally:
+        _tmux_out(sock, "kill-server")
+
+
+@pytest.mark.parametrize("cmd", ["exec sleep 60", "exec /bin/zsh -c 'set -m; /bin/zsh -lic \"sleep 60\"; true'"], ids=["never-ran", "stopped"])
+def test_a_launch_whose_shell_never_gets_going_fails_and_closes_its_tab(tmp_path, monkeypatch, cmd):
+    if not shutil.which("tmux") or ("zsh" in cmd and not Path("/bin/zsh").exists()):
+        pytest.skip("needs tmux, and zsh for a shell that stops")
+    sock = f"gl-stuck-{os.getpid()}"
+    ws = _launch_env(tmp_path, monkeypatch, sock, "/bin/bash")
+    monkeypatch.setattr(ade_basement, "_START_SECS", 1.5)
+    noted = []
+    monkeypatch.setattr(ade_basement.last_agent, "note", lambda *a, **_kw: noted.append(a))
+    monkeypatch.setattr(ade_basement, "_spawn", lambda s, path, *_a, **_kw: ade_basement.tmux(
+        "new-session", "-d", "-s", s, "-c", path, "-e", "GREENLIGHT_LAUNCH=1", "/bin/sh", "-c", cmd))
+    try:
+        _tmux_out(sock, "-f", "/dev/null", "new-session", "-d", "-s", "other", "sleep 60")
+        with pytest.raises(RuntimeError, match="claude didn't start"):
+            ade_basement.launch(str(ws), "claude", "go")
+        assert _tmux_out(sock, "list-sessions", "-F", "#{session_name}").split() == ["other"], "only its own tab is closed"
+        assert not noted, "a dead tab is nobody's last agent"
+    finally:
+        _tmux_out(sock, "kill-server")
+
+
+def test_an_agent_that_ends_at_once_was_launched(tmp_path, monkeypatch):
+    if not shutil.which("tmux"):
+        pytest.skip("needs tmux")
+    sock = f"gl-quick-{os.getpid()}"
+    ws = _launch_env(tmp_path, monkeypatch, sock, "/bin/bash")
+    monkeypatch.setattr(ade_basement.harness, "interactive", lambda *_a, **_kw: ["/bin/false"])
+    took = ade_basement._took_terminal
+    looks = []
+
+    def after_it_ended(handle):  # the first look comes once the tab is back at its own shell
+        while not looks and ade_basement._session_launched(session()):
+            time.sleep(0.05)
+        looks.append(took(handle))
+        return False  # as seen between two commands of that shell
+
+    def session():
+        return _tmux_out(sock, "list-sessions", "-F", "#{session_name}").strip()
+
+    monkeypatch.setattr(ade_basement, "_took_terminal", after_it_ended)
+    try:
+        assert ade_basement.launch(str(ws), "claude", "go")["terminal"]["session"] == session() != ""
+        assert len(looks) == 1, "no wait for an agent that has come and gone"
+    finally:
+        _tmux_out(sock, "kill-server")
+
+
+def test_only_a_late_look_calls_a_launch_stuck(monkeypatch):
+    """A tmux that answers slowly must not condemn an agent last seen at its very start, nor may a look that can't tell."""
+    clock = [0.0]
+    looks = iter([False, True])
+    monkeypatch.setattr(ade_basement.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(ade_basement.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(ade_basement, "_took_terminal", lambda _h: next(looks))
+
+    def slow(_session):
+        clock[0] += 60
+        return True
+
+    monkeypatch.setattr(ade_basement, "_session_launched", slow)
+    assert ade_basement._launch_stuck("mc-1", "%1") is False
+    assert next(looks, None) is None, "it looked again"
+
+
+@pytest.mark.parametrize("ps", [OSError("no ps"), subprocess.CompletedProcess([], 1, "", "")], ids=["no-ps", "no-rows"])
+def test_a_look_that_cannot_tell_leaves_the_launch_alone(monkeypatch, ps):
+    monkeypatch.setattr(ade_basement, "tmux", lambda *_a: "/dev/pts/9 123\n")
+    monkeypatch.setattr(ade_basement.subprocess, "run", mock.Mock(side_effect=[ps]))
+    monkeypatch.setattr(ade_basement, "_session_launched", lambda _s: True)
+    assert ade_basement._launch_stuck("mc-1", "%1") is False
 
 
 def test_vanished_pane_mid_read():
