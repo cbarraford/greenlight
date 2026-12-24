@@ -63,6 +63,12 @@ test("parse and pairs: files in numstat order, hunks with old and new numbers, a
     {mode: "head"})), "Notes on the diff (uncommitted changes):\n- a:2: x\n- b:4-6: y\n- c:9 (removed): z");
 });
 
+test("parse: a removed line that starts with \"-- \" is a line, not a file header", async page => {
+  const ls = await page.evaluate(() => GLDiff.parse({files: [["a.sql", "1", "2"]], status: ["M"],
+    patch: "diff --git a/a.sql b/a.sql\nindex 1..2 100644\n--- a/a.sql\n+++ b/a.sql\n@@ -1,3 +1,2 @@\n select 1;\n--- drop old rows\n-delete from t;\n+++ x\n"})[0].hunks[0].lines.map(l => l.k + l.t));
+  assert.deepEqual(ls, [" select 1;", "--- drop old rows", "-delete from t;", "+++ x"]);
+});
+
 /* ---------- the Diff tab on Center's workspace page ---------- */
 test("Diff tab: unified by default, patch text stays text, +/− glyphs kept; Split pairs the sides and the choice is kept", async page => {
   await openDiff(page);

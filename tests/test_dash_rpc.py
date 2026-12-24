@@ -911,3 +911,15 @@ def test_a_failed_usage_read_keeps_the_last_meters(monkeypatch):
 
     monkeypatch.setattr(usage, "current", broken)
     assert snap_mod.usage_now(source=src) == [{"id": "claude"}]
+
+
+def test_tree_diff_names_non_ascii_files_as_they_are(tmp_path):
+    from dash_rpc import trees as trees_mod
+
+    git = lambda *a: subprocess.run(["git", "-C", str(tmp_path), *a], capture_output=True, check=True)
+    git("init", "-q")
+    git("-c", "user.name=a", "-c", "user.email=a", "commit", "-q", "--allow-empty", "-m", "x")
+    (tmp_path / "café.txt").write_text("hi\n")
+    git("add", ".")
+    d = trees_mod.tree_diff(str(tmp_path), "head")
+    assert d["files"] == [["café.txt", "1", "0"]] and "b/café.txt" in d["patch"]
