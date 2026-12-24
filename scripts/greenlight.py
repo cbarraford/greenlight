@@ -5040,21 +5040,14 @@ def _ade_launch_busy(cleaned):
 def _ade_wants_help(raw_args):
     if not raw_args or raw_args[0] == "help":
         return True
-    i = 0
-    while i < len(raw_args):
-        a = raw_args[i]
+    args = iter(raw_args)
+    for a in args:
         if a == "--":
             return False
         if a in ("--help", "-h"):
             return True
-        if a.startswith("--") and "=" not in a:
-            k = a[2:]
-            if i + 1 < len(raw_args) and (
-                k in ade_common.VALUE_FLAGS or k == "change" or (not raw_args[i + 1].startswith("-") and k not in ("force", "enter", "json"))
-            ):
-                i += 2
-                continue
-        i += 1
+        if a.startswith("--") and "=" not in a and (a[2:] in ade_common.VALUE_FLAGS or a == "--change"):  # --change: stripped by without_change
+            next(args, None)
     return False
 
 

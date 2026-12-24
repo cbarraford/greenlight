@@ -115,3 +115,13 @@ def test_reading_a_pane_and_the_usage_need_no_approval(home, monkeypatch, tmp_pa
     monkeypatch.setattr(cp, "window_only", lambda: {"repos": ["x"]})  # a scoped window can't read the others' panes
     scoped = cp.profile([])["permissions"]["allow"]
     assert not any("ade terminal" in r or "ade worktree" in r for r in scoped) and any("ade --help" in r for r in scoped)
+    # An unsafe real SCRIPTS dir suppresses every spelling, even when ~/.claude/skills/... is a clean symlink to it
+    unsafe = tmp_path / "bad (dir)"
+    unsafe.mkdir()
+    link_home = tmp_path / "home2"
+    (link_home / ".claude/skills/greenlight").mkdir(parents=True)
+    (link_home / ".claude/skills/greenlight/scripts").symlink_to(unsafe)
+    monkeypatch.setenv("HOME", str(link_home))
+    monkeypatch.setattr(cp, "SCRIPTS", os.path.realpath(unsafe))
+    monkeypatch.setattr(cp, "window_only", lambda: None)
+    assert not any("greenlight.py" in r for r in cp.profile([])["permissions"]["allow"])

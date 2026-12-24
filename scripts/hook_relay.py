@@ -18,6 +18,7 @@ import diag
 
 EVENTS = frozenset({"permission", "question", "stop", "start", "submit", "interrupt", "edit", "artifact"})
 SESSION = re.compile(r"mc-[a-z0-9]{1,16}\Z")
+FALLBACK_DIR = re.compile(r"gl-relay-[0-9a-f]{16}\Z")
 MAX_PACKET = 2048
 
 
@@ -61,18 +62,13 @@ def enabled() -> bool:
 def _sweep(root: Path) -> None:
     """Remove the sockets killed streams left in `root`, and in the short fallback folders (one per long home, so
     a test run leaves many). A folder goes once it's empty and a minute old: a younger one may be about to get its socket."""
-    try:
-        root_st = root.lstat()
-    except OSError:
-        return
-    parent = root.parent if root.name.startswith("gl-relay-") else _fallback_parent()
-    siblings = [d for d in parent.glob("gl-relay-*") if d != root] if parent else []
+    parent = root.parent if FALLBACK_DIR.fullmatch(root.name) else _fallback_parent()
+    siblings = [d for d in parent.glob("gl-relay-*") if d != root and FALLBACK_DIR.fullmatch(d.name)] if parent else []
     for d in (root, *siblings):
         with contextlib.suppress(OSError):
             st = d.lstat()
             if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
                 continue
-            is_root = os.path.samestat(st, root_st)
             old = time.time() - st.st_mtime > 60
             for path in d.glob("s-*"):
                 with contextlib.suppress(OSError):
@@ -83,7 +79,7 @@ def _sweep(root: Path) -> None:
                             probe.connect(str(path))
                         except ConnectionRefusedError:  # nobody has it open
                             path.unlink(missing_ok=True)
-            if not is_root and old:
+            if d != root and old:
                 d.rmdir()
 
 
@@ -93,19 +89,20 @@ def listen() -> socket.socket | None:
     sock = None
     try:
         for attempt in range(2):
-            root.mkdir(mode=0o700, parents=True, exist_ok=True)
-            st = root.lstat()
-            if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
-                return None
-            os.chmod(root, 0o700)
-            path = root / f"s-{os.getpid()}-{secrets.token_hex(3)}"
-            sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
             try:
+                root.mkdir(mode=0o700, parents=True, exist_ok=True)
+                st = root.lstat()
+                if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+                    return None
+                os.chmod(root, 0o700)
+                path = root / f"s-{os.getpid()}-{secrets.token_hex(3)}"
+                sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
                 sock.bind(str(path))
                 break
-            except FileNotFoundError:
-                sock.close()
-                sock = None
+            except (FileNotFoundError, FileExistsError):
+                if sock is not None:
+                    sock.close()
+                    sock = None
                 if attempt:
                     raise
         assert sock is not None

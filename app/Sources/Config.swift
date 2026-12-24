@@ -311,9 +311,19 @@ func invalidateSshHostsCache() {
     sshHostsLock.lock(); sshHostsCache = SshHostsCache(); sshHostsLock.unlock()
 }
 
-private func isRegularFile(_ path: String) -> Bool {
+private func readRegularFile(_ path: String) -> String? {
+    let fd = open(path, O_RDONLY | O_NONBLOCK)
+    guard fd >= 0 else { return nil }
+    defer { Darwin.close(fd) }
     var st = stat()
-    return stat(path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFREG
+    guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { return nil }
+    var data = Data()
+    var buf = [UInt8](repeating: 0, count: 4096)
+    while true {
+        let n = Darwin.read(fd, &buf, buf.count)
+        if n > 0 { data.append(buf, count: n) } else if n == 0 { break } else if errno != EINTR { return nil }
+    }
+    return String(data: data, encoding: .utf8)
 }
 
 private func isDirectory(_ path: String) -> Bool {
@@ -322,18 +332,21 @@ private func isDirectory(_ path: String) -> Bool {
 }
 
 private func sshConfigTokens(_ line: Substring) -> [String] {
-    var out = [String](), cur = "", inToken = false, inQuote = false, escaped = false
+    var out = [String](), cur = "", inToken = false, quote: Character? = nil, escaped = false, sawEq = false
     for ch in line {
         if escaped { cur.append(ch); inToken = true; escaped = false; continue }
-        if inQuote {
-            if ch == "\"" { inQuote = false } else if ch == "\\" { escaped = true } else { cur.append(ch) }
+        if let q = quote {
+            if ch == q { quote = nil } else if q == "\"" && ch == "\\" { escaped = true } else { cur.append(ch) }
             continue
         }
-        if ch == "#" { break }
-        if ch == "\"" { inQuote = true; inToken = true; continue }
+        if ch == "#" && !inToken { break }
+        if ch == "\"" || ch == "'" { quote = ch; inToken = true; continue }
         if ch == "\\" { escaped = true; continue }
-        if ch == " " || ch == "\t" || (out.isEmpty && ch == "=") {
+        if ch == " " || ch == "\t" {
             if inToken { out.append(cur); cur = ""; inToken = false }
+        } else if ch == "=" && !sawEq && (out.isEmpty || (out.count == 1 && !inToken)) {
+            if inToken { out.append(cur); cur = ""; inToken = false }
+            sawEq = true
         } else {
             cur.append(ch); inToken = true
         }
@@ -362,19 +375,22 @@ func sshHosts(configPath: String = NSHomeDirectory() + "/.ssh/config") -> [Strin
     var names = [String](), keys = [String: String]()
     let baseDir = (configPath as NSString).deletingLastPathComponent
     func trackGlobDirs(_ pattern: String) {
-        var dir = (pattern as NSString).deletingLastPathComponent
+        var dir = (pattern as NSString).deletingLastPathComponent, chain = [String]()
         while dir.contains("*") || dir.contains("?") || dir.contains("[") {
-            for m in globMatches(dir) where isDirectory(m) { keys[m] = stamp(m) }
+            chain.append(dir)
             let up = (dir as NSString).deletingLastPathComponent
             if up == dir { break }
             dir = up
         }
-        keys[dir] = stamp(dir)  // a file or folder added here later
+        keys[dir] = stamp(dir)  // stamp ancestor before enumerating children
+        for pat in chain.reversed() {
+            for m in globMatches(pat) where isDirectory(m) { keys[m] = stamp(m) }
+        }
     }
     func read(_ path: String, depth: Int) {
         keys[path] = stamp(path)
-        guard isRegularFile(path) else { return }
-        for l in ((try? String(contentsOfFile: path, encoding: .utf8)) ?? "").split(whereSeparator: \.isNewline) {
+        guard let text = readRegularFile(path) else { return }
+        for l in text.split(whereSeparator: \.isNewline) {
             let w = sshConfigTokens(l)
             guard let kw = w.first?.lowercased() else { continue }
             if kw == "include", depth < 16 {  // ssh's own limit; a relative path is from ~/.ssh
@@ -382,10 +398,7 @@ func sshHosts(configPath: String = NSHomeDirectory() + "/.ssh/config") -> [Strin
                     let q = (raw as NSString).expandingTildeInPath
                     let p = q.hasPrefix("/") ? q : baseDir + "/" + q
                     trackGlobDirs(p)
-                    for f in globMatches(p) where keys[f] == nil {
-                        keys[(f as NSString).deletingLastPathComponent] = stamp((f as NSString).deletingLastPathComponent)
-                        read(f, depth: depth + 1)
-                    }
+                    for f in globMatches(p) where keys[f] == nil { read(f, depth: depth + 1) }
                 }
                 continue
             }

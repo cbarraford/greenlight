@@ -104,11 +104,14 @@ def _read_rules(wts):
     allow = [f"Bash({cli} {grp} {verb}:*)" for cli, grp, verbs in FORGE_READS for verb in verbs]
     allow += [f"Bash(git -C {wt} {verb}:*)" for wt in wts for verb in GIT_READS]
     # claude matches a rule on the command as typed: SKILL.md writes these paths with ~, and SCRIPTS is what they resolve to
-    skill_tilde = "~/.claude/skills/greenlight/scripts"
-    skill_exp = os.path.expanduser(skill_tilde)
-    spelled = ([d for d in (skill_tilde, skill_exp) if not PATH_UNSAFE.search(d)]
-               if _safe_dir(SCRIPTS) and os.path.realpath(skill_exp) == SCRIPTS else [])
-    allow += [f"Bash(python3 {d}/{s}:*)" for d in dict.fromkeys([*([SCRIPTS] if _safe_dir(SCRIPTS) else []), *spelled])
+    dirs = []
+    if _safe_dir(SCRIPTS):
+        dirs = [SCRIPTS]
+        skill_tilde = "~/.claude/skills/greenlight/scripts"
+        skill_exp = os.path.expanduser(skill_tilde)
+        if os.path.realpath(skill_exp) == SCRIPTS:
+            dirs += [d for d in (skill_tilde, skill_exp) if not PATH_UNSAFE.search(d)]
+    allow += [f"Bash(python3 {d}/{s}:*)" for d in dict.fromkeys(dirs)
               for s in (*SCRIPT_READS, *(HOST_READS if window_only() is None else ()))]
     return allow
 

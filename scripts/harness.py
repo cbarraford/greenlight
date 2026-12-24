@@ -198,7 +198,7 @@ def _takes_flag(b, flag, sub=""):
     except (OSError, subprocess.SubprocessError):
         return False
     supported = flag in (res.stdout or "")
-    if key and (res.returncode == 0 or supported):
+    if res.returncode == 0 or supported:
         caps[key] = supported
         if len(caps) > 64:
             caps = dict(list(caps.items())[-32:])

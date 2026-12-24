@@ -6,6 +6,8 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+
+import pytest
 from types import SimpleNamespace
 
 import agent_hook
@@ -248,22 +250,23 @@ def test_poke_wakes_stream_even_when_hook_relay_disabled(tmp_path, monkeypatch):
 def test_listen_sweeps_dead_sockets_and_old_test_folders(monkeypatch):
     with tempfile.TemporaryDirectory(prefix="gl-", dir="/tmp") as top:
         top_p = Path(top).resolve()
-        root = top_p / "gl-relay-mine"
-        other, young = top_p / "gl-relay-other", top_p / "gl-relay-young"
-        kept, s_file = top_p / "gl-relay-kept", top_p / "gl-relay-sfile"
-        for d in (root, other, young, kept, s_file):
+        root = top_p / "gl-relay-0000000000000001"
+        other, young = top_p / "gl-relay-0000000000000002", top_p / "gl-relay-0000000000000003"
+        kept, s_file = top_p / "gl-relay-0000000000000004", top_p / "gl-relay-0000000000000005"
+        unrelated = top_p / "gl-relay-backups"
+        for d in (root, other, young, kept, s_file, unrelated):
             d.mkdir(mode=0o700)
         (kept / "notes.txt").write_text("not ours")
         (s_file / "s-notes.txt").write_text("regular file matching s-*")
         (s_file / "s-link").symlink_to(s_file / "s-notes.txt")
         (root / "s-keep.txt").write_text("regular file in root")
-        for d in (root, other):
+        for d in (root, other, unrelated):
             dead = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
             dead.bind(str(d / "s-1-dead"))
             dead.close()
         live = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
         live.bind(str(root / "s-2-live"))
-        for d in (other, kept, s_file):
+        for d in (other, kept, s_file, unrelated):
             os.utime(d, (1, 1))
         monkeypatch.setattr(hook_relay, "directory", lambda: root)
         sock = hook_relay.listen()
@@ -272,6 +275,7 @@ def test_listen_sweeps_dead_sockets_and_old_test_folders(monkeypatch):
             assert sorted(p.name for p in root.iterdir()) == sorted(["s-2-live", "s-keep.txt", Path(sock.getsockname()).name])
             assert not other.exists() and young.exists() and (kept / "notes.txt").exists()
             assert (s_file / "s-notes.txt").exists() and (s_file / "s-link").is_symlink()
+            assert unrelated.exists() and (unrelated / "s-1-dead").exists()
         finally:
             hook_relay.close(sock)
             live.close()
@@ -283,8 +287,11 @@ def test_listen_from_normal_relay_dir_sweeps_home_fallback_folders(monkeypatch):
         root = top_p / "gl-home" / "relay"
         fb_home = top_p / "fake-home"
         fb_home.mkdir(mode=0o700)
-        stale = fb_home / "gl-relay-deadbeef"
-        stale.mkdir(mode=0o700)
+        stale = fb_home / "gl-relay-deadbeef01234567"
+        unrelated = fb_home / "gl-relay-backups"
+        for d in (stale, unrelated):
+            d.mkdir(mode=0o700)
+            os.utime(d, (1, 1))
         dead = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
         dead.bind(str(stale / "s-1-dead"))
         dead.close()
@@ -294,27 +301,40 @@ def test_listen_from_normal_relay_dir_sweeps_home_fallback_folders(monkeypatch):
         sock = hook_relay.listen()
         try:
             assert sock is not None
-            assert not stale.exists()
+            assert not stale.exists() and unrelated.exists()
         finally:
             hook_relay.close(sock)
 
 
-def test_listen_recovers_if_dir_removed_before_bind(monkeypatch):
+@pytest.mark.parametrize("when", ["before_lstat", "before_chmod", "before_bind"])
+def test_listen_recovers_if_dir_removed_during_setup(monkeypatch, when):
     with tempfile.TemporaryDirectory(prefix="gl-", dir="/tmp") as top:
-        root = Path(top).resolve() / "gl-relay-raced"
+        root = Path(top).resolve() / "gl-relay-0123456789abcdef"
         root.mkdir(mode=0o700)
         monkeypatch.setattr(hook_relay, "directory", lambda: root)
-        real_chmod = os.chmod
+        real_mkdir, real_chmod = Path.mkdir, os.chmod
         removed = False
 
-        def race_chmod(path, mode, *a, **kw):
-            nonlocal removed
-            real_chmod(path, mode, *a, **kw)
-            if not removed and Path(path) == root:
-                removed = True
-                root.rmdir()
+        if when == "before_lstat":
+            def race_mkdir(self, *a, **kw):
+                nonlocal removed
+                real_mkdir(self, *a, **kw)
+                if not removed and self == root:
+                    removed = True
+                    root.rmdir()
+            monkeypatch.setattr(Path, "mkdir", race_mkdir)
+        else:
+            def race_chmod(path, mode, *a, **kw):
+                nonlocal removed
+                if not removed and when == "before_chmod" and Path(path) == root:
+                    removed = True
+                    root.rmdir()
+                real_chmod(path, mode, *a, **kw)
+                if not removed and when == "before_bind" and Path(path) == root:
+                    removed = True
+                    root.rmdir()
+            monkeypatch.setattr(os, "chmod", race_chmod)
 
-        monkeypatch.setattr(os, "chmod", race_chmod)
         sock = hook_relay.listen()
         try:
             assert removed and sock is not None and Path(sock.getsockname()).exists()

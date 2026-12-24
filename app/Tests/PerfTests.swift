@@ -379,21 +379,26 @@ func runPerfOfflineUnitTests(check: (String, Bool) -> Void) {
         let third = sshHosts(configPath: cfg.path)
         check("perf: sshHosts caches by file stat key and invalidates immediately on config change",
               first == ["alpha", "beta"] && second == ["alpha", "beta"] && third == ["alpha", "beta", "gamma"])
-        // Include: a relative glob, a file that includes itself, quoted/escaped spaces, comments, FIFO, multi-level globs
+        // Include: a relative glob, a file that includes itself, quoted/escaped spaces, = syntax, mid-token #, comments, FIFO, multi-level globs
         let more = dir.appendingPathComponent("conf.d")
         let spaced = dir.appendingPathComponent("Work Hosts")
+        let single = dir.appendingPathComponent("Single Hosts")
         let teamA = dir.appendingPathComponent("teams/a")
         let teamB = dir.appendingPathComponent("teams/b")
-        for sub in [more, spaced, teamA] {
+        for sub in [more, spaced, single, teamA] {
             try? FileManager.default.createDirectory(at: sub, withIntermediateDirectories: true)
         }
         _ = mkfifo(more.appendingPathComponent("pipe.conf").path, 0o600)
         try? "Host ignored\n".write(to: dir.appendingPathComponent("comment.conf"), atomically: true, encoding: .utf8)
         try? "Host spaced\n".write(to: spaced.appendingPathComponent("s.conf"), atomically: true, encoding: .utf8)
+        try? "Host singled\n".write(to: single.appendingPathComponent("q.conf"), atomically: true, encoding: .utf8)
         try? "Host escaped\n".write(to: dir.appendingPathComponent("a b.conf"), atomically: true, encoding: .utf8)
+        try? "Host hashed\nHost web#1\n".write(to: dir.appendingPathComponent("team#1.conf"), atomically: true, encoding: .utf8)
+        try? "Host =eqhost\n".write(to: dir.appendingPathComponent("eq.conf"), atomically: true, encoding: .utf8)
         try? "Host teamA1\n".write(to: teamA.appendingPathComponent("one.conf"), atomically: true, encoding: .utf8)
         try? """
-            Include conf.d/*.conf "Work Hosts/*.conf" a\\ b.conf # comment.conf
+            Include conf.d/*.conf "Work Hosts/*.conf" 'Single Hosts/*.conf' a\\ b.conf team#1.conf # comment.conf
+            Include =eq.conf
             Include teams/*/*.conf
             Host alpha
             """.write(to: cfg, atomically: true, encoding: .utf8)
@@ -406,11 +411,11 @@ func runPerfOfflineUnitTests(check: (String, Bool) -> Void) {
         try? FileManager.default.createDirectory(at: teamB, withIntermediateDirectories: true)
         try? "Host teamB1\n".write(to: teamB.appendingPathComponent("one.conf"), atomically: true, encoding: .utf8)
         let afterNewSubdir = sshHosts(configPath: cfg.path)
-        check("sshHosts follows Include (quotes, escapes, comments, skips FIFO) and invalidates across nested globs",
-              included == ["devbox", "spaced", "escaped", "teamA1", "alpha"]
-              && afterFlat == ["devbox", "late", "spaced", "escaped", "teamA1", "alpha"]
-              && afterSubfile == ["devbox", "late", "spaced", "escaped", "teamA1", "teamA2", "alpha"]
-              && afterNewSubdir == ["devbox", "late", "spaced", "escaped", "teamA1", "teamA2", "teamB1", "alpha"])
+        check("sshHosts follows Include (quotes, escapes, =, mid-token #, comments, skips FIFO) and invalidates across nested globs",
+              included == ["devbox", "spaced", "singled", "escaped", "hashed", "eqhost", "teamA1", "alpha"]
+              && afterFlat == ["devbox", "late", "spaced", "singled", "escaped", "hashed", "eqhost", "teamA1", "alpha"]
+              && afterSubfile == ["devbox", "late", "spaced", "singled", "escaped", "hashed", "eqhost", "teamA1", "teamA2", "alpha"]
+              && afterNewSubdir == ["devbox", "late", "spaced", "singled", "escaped", "hashed", "eqhost", "teamA1", "teamA2", "teamB1", "alpha"])
     }
 
     // 5. PaletteModel.reset() single-recompute + ASCII/Unicode fuzzy parity + single-pass group sorting

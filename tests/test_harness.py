@@ -1521,6 +1521,8 @@ def test_codex_effort_uses_the_flag_its_cli_has(gl_home, monkeypatch, supported)
     # Subcommand and top-level capabilities cache under distinct keys in cli-caps.json
     caps = json.loads((gl_home / "cli-caps.json").read_text())
     assert any(k.endswith(":exec --effort <") and v is supported for k, v in caps.items())
-    assert any(k.endswith(":--effort <") and not k.endswith(":exec --effort <") and v is False for k, v in caps.items())
+    assert any(k.endswith(":--effort <") and v is False for k, v in caps.items())
     harness._takes_flag.cache_clear()
+    monkeypatch.setattr(harness.subprocess, "run", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should not spawn")))
     assert harness._takes_flag(str(fake), "--effort <", "exec") is supported
+    assert harness._takes_flag(str(gl_home / "missing-codex"), "--effort <", "exec") is False
