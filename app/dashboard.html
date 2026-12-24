@@ -4732,9 +4732,11 @@ const fsAsc = acts => acts.slice().reverse().sort((a, b) => num(a.ts) - num(b.ts
 const fsClock = t => new Date(t * 1000).toLocaleTimeString([], {hour: "numeric", minute: "2-digit"});
 const fsPinAt = pct => `left:clamp(var(--sp-2),${pct}%,calc(100% - var(--sp-2)))`;  // keep both halves inside the lane at its ends
 const fsStageLabel = s => [s.at && h("span", {class: "fsordinal"}, s.at + " "), fsStepName(s.step)];
-const fsDayClock = t => {  // with the day when it isn't today
-  const d = new Date(t * 1000), days = (Date.now() / 1000 - t) / 86400;
-  return d.toDateString() === new Date().toDateString() ? fsClock(t) : `${d.toLocaleDateString([], days < 6 ? {weekday: "short"} : {month: "short", day: "numeric"})} ${fsClock(t)}`;
+const fsDayClock = (t, now) => {  // with the day when it isn't today
+  const d = new Date(t * 1000), n = now == null ? new Date() : new Date(now * 1000);
+  if (d.toDateString() === n.toDateString()) return fsClock(t);
+  const days = Math.round((Date.UTC(n.getFullYear(), n.getMonth(), n.getDate()) - Date.UTC(d.getFullYear(), d.getMonth(), d.getDate())) / 86400000);
+  return `${d.toLocaleDateString([], days > 0 && days < 7 ? {weekday: "short"} : {month: "short", day: "numeric"})} ${fsClock(t)}`;
 };
 const fsWaiting = s => FS_WAIT_OWN.has(s.own) || s.step === "no_conflicts" && s.own === "ci";
 const fsN = (n, w) => `${n} ${w}${n === 1 ? "" : "s"}`;

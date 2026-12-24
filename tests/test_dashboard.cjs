@@ -7413,18 +7413,51 @@ test("full send: a timeline that starts on another day says which, and time in f
   s.ts = s.scanned = now;
   p.full_send_since = now - 3600;
   p.activity = [{kind: "stage", ts: now - 600, summary: "(new) → building"}, {kind: "agent_done", ts: now - 30 * 3600, secs: 600, summary: "first draft"}];
-  const day = await page.evaluate(() => [fsDayClock(Date.now() / 1000 - 30 * 3600), fsDayClock(Date.now() / 1000 - 20 * 86400), fsDayClock(Date.now() / 1000), fsClock(Date.now() / 1000)]);
-  assert.match(day[0], /^\p{L}+\.? \d/u); assert.match(day[1], /\d+ \d/); assert.equal(day[2], day[3], "today: the time alone");
-  await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, s);
-  await page.evaluate(() => fsSelect("plan-c"));
+  const day = await page.evaluate(n => {
+    const t30 = n - 30 * 3600, t24 = n - 24 * 3600, t20d = n - 20 * 86400, tFwd = n + 10 * 86400;
+    const fmt = (t, opt) => `${new Date(t * 1000).toLocaleDateString([], opt)} ${fsClock(t)}`;
+    const wk = t => new Date(t * 1000).toLocaleDateString([], {weekday: "short"});
+    return {
+      got30: fsDayClock(t30, n), exp30: fmt(t30, {weekday: "short"}), wk30: wk(t30), wk24: wk(t24),
+      got20d: fsDayClock(t20d, n), exp20d: fmt(t20d, {month: "short", day: "numeric"}),
+      gotToday: fsDayClock(n, n), expToday: fsClock(n),
+      gotFwd: fsDayClock(tFwd, n), expFwd: fmt(tFwd, {month: "short", day: "numeric"}),
+    };
+  }, now);
+  assert.equal(day.got30, day.exp30, "within a week: short weekday + clock");
+  assert.equal(day.got20d, day.exp20d, "older than a week: short month/day + clock");
+  assert.equal(day.gotToday, day.expToday, "today: the time alone");
+  assert.equal(day.gotFwd, day.expFwd, "future date uses month/day, not weekday");
+  // 7 local calendar days across a spring-forward DST jump (143.5h < 6*24h) must use month/day, not today's weekday
+  const ny = await page.context().browser().newContext({timezoneId: "America/New_York"});
+  try {
+    const np = await ny.newPage();
+    await np.goto(PAGE);
+    const dst = await np.evaluate(() => {
+      const old = new Date(2026, 2, 4, 23, 45).getTime() / 1000, cur = new Date(2026, 2, 11, 0, 15).getTime() / 1000;
+      return [fsDayClock(old, cur), `${new Date(old * 1000).toLocaleDateString([], {month: "short", day: "numeric"})} ${fsClock(old)}`];
+    });
+    assert.equal(dst[0], dst[1], "7 calendar days across spring-forward DST uses month/day");
+  } finally {
+    await ny.close();
+  }
+  await page.evaluate(s => mc.update(s), s);
+  await page.click("#fsbox");
+  await page.click(".fsrow[data-fs='plan-c']");
   await page.waitForSelector(".fswh");
   assert.match(await page.textContent(".fswh"), /1h in full send/);
-  await page.evaluate(() => [...document.querySelectorAll("button")].find(b => b.textContent === "All")?.click());
-  assert.ok((await page.textContent("#main")).includes(`${day[0].split(" ")[0]} `), "the range names the day");
+  await page.click("#fsw-all");
+  assert.equal(await page.getAttribute("#fsw-all", "aria-pressed"), "true");
+  assert.equal(await page.textContent("#fs-wrange"), `${day.exp30} to now`, "the range heading names the start day");
+  const ticks = await page.locator(".fsl.ax .fsax").allTextContents();
+  assert.ok(ticks.length > 0 && [day.wk30, day.wk24].some(w => ticks[0].startsWith(w + " ")), `axis ticks name the prior day: ${JSON.stringify(ticks)}`);
 });
 
 test("counts change unit after rounding, up to billions", async page => {
-  assert.deepEqual(await page.evaluate(() => [999, 4200, 9960, 999600, 1.86e6, 45e6, 2.5e9].map(fmtTokens)), ["999", "4.2k", "10k", "1.00M", "1.86M", "45.0M", "2.50B"]);
+  assert.deepEqual(
+    await page.evaluate(() => [999, 4200, 9960, 999600, 1.86e6, 9996000, 45e6, 999960000, 2.5e9].map(fmtTokens)),
+    ["999", "4.2k", "10k", "1.00M", "1.86M", "10.0M", "45.0M", "1.00B", "2.50B"],
+  );
   assert.deepEqual(await page.evaluate(() => [59.4, 59.7].map(fmtSecs)), ["59s", "1m"]);
 });
 
