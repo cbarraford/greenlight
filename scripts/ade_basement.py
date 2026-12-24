@@ -1221,9 +1221,14 @@ def _leave_copy_mode(handle):
         tmux("if", "-F", "-t", pid, "#{||:#{==:#{pane_mode},copy-mode},#{==:#{pane_mode},view-mode}}", f"send -X -t {pid} cancel")
 
 
+def _typed(text):
+    """`text` as a tmux argument: a `;` at an argument's end separates commands, so tmux drops it and runs what follows."""
+    return text[:-1] + "\\;" if text.endswith(";") else text
+
+
 def send_keys(handle, keys):
     _leave_copy_mode(handle)
-    tmux("send-keys", "-t", handle, "--", *keys)
+    tmux("send-keys", "-t", handle, "--", *map(_typed, keys))
 
 
 def send(handle, text, enter):
@@ -1248,7 +1253,7 @@ def send(handle, text, enter):
         time.sleep(0.2)
         tmux("send-keys", "-t", handle, "Enter")
     else:  # a menu pick
-        tmux("send-keys", "-t", handle, "-l", "--", text)
+        tmux("send-keys", "-t", handle, "-l", "--", _typed(text))
 
 
 def _load_recs():

@@ -470,6 +470,26 @@ def test_a_look_that_cannot_tell_leaves_the_launch_alone(monkeypatch, ps):
     assert ade_basement._launch_stuck("mc-1", "%1") is False
 
 
+def test_a_typed_semicolon_reaches_the_pane():
+    """tmux takes a `;` at the end of an argument for the end of its own command: it never arrived, and what came after it ran as a tmux command."""
+    if not shutil.which("tmux"):
+        return
+    sock = f"gl-semi-{os.getpid()}"
+    with mock.patch.object(ade_basement, "TMUX_SOCKET", sock):
+        try:
+            subprocess.run(["tmux", "-L", sock, "-f", "/dev/null", "new-session", "-d", "-s", "mc-semi", "-x", "80", "-y", "10", "/bin/cat"], check=True)
+            for text in ("cd /srv;", "find . -exec ls {} \\;"):
+                pane.send_pane("mc-semi", text)
+                pane.key_pane("mc-semi", ["Enter"])
+            pane.key_pane("mc-semi", ["a", ";", "b", "Enter"])
+            deadline = time.monotonic() + 10
+            while (seen := pane.capture_pane("mc-semi")["text"].split("\n")).count("a;b") < 2 and time.monotonic() < deadline:
+                time.sleep(0.1)
+            assert {"cd /srv;", "find . -exec ls {} \\;", "a;b"} <= set(seen), seen
+        finally:
+            subprocess.run(["tmux", "-L", sock, "kill-server"], capture_output=True)
+
+
 def test_vanished_pane_mid_read():
     """A pane that closes between panes() and capture-pane is skipped in list_panes() and reported missing in wait_pane()."""
     with tempfile.TemporaryDirectory(prefix="gl-pane-gone-") as td:
