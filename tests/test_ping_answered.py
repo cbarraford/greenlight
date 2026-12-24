@@ -585,3 +585,18 @@ def test_an_answered_turn_that_already_read_a_large_file_still_counts(rig):
     rig.transcript(_claude("assistant", ASK), _claude("user", "yes, look at the screenshot"), big)
     rig.ag.update(state="working", said="")
     assert not rig.sweep()
+
+
+def test_no_scan_yet_is_not_a_failure(gl_home, monkeypatch):
+    """Every stream frame of a new install sweeps before its first scan: thousands of these filled the trail in one night."""
+    import diag
+
+    class Frame:
+        @property
+        def scan(self):
+            raise FileNotFoundError("last.json")
+
+    logged = []
+    monkeypatch.setattr(diag, "event", lambda kind, **kw: logged.append(kind))
+    ping_answered.sweep(Frame(), {})
+    assert not logged

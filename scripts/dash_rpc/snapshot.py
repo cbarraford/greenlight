@@ -724,20 +724,8 @@ def snapshot(
     frame = frame or DisplayFrame(source=source)
     try:
         snap = _clone_last_json(frame.scan)
-    except FileNotFoundError:
-        if err := resolve("scan_error", scan_error, source=source)(0):
-            hm = resolve("host_metrics_now", host_metrics_now, source=source)()
-            return {
-                "ts": int(time.time()),
-                "scanned": 0,
-                "scan_started": None,
-                "pucks": [],
-                "trees": [],
-                "usage": resolve("usage_now", usage_now, source=source)(),
-                **({"hostMetrics": hm} if hm else {}),
-                "scan_error": err,
-            }
-        raise
+    except FileNotFoundError:  # a new install, its first scan still running: the live workspaces alone
+        snap = {"ts": 0, "rows": []}
     live_fn = resolve("live_agents", live_agents, source=source)
     live = live_fn(frame=frame) if live is None else live
     now = time.time() * 1000
