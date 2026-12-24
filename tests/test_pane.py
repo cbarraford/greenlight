@@ -415,10 +415,12 @@ def test_a_hash_in_a_folder_name_is_never_a_tmux_format(tmp_path, monkeypatch):
         ran = pane._spawn_session(str(ws), ["sleep", "60"])["session"]
         pool.warm(str(ws))
         pool.warm_proc.wait(timeout=20)
-        starts = dict(ln.split("\t") for ln in _tmux_out(sock, "-u", "list-panes", "-a", "-F", "#{session_name}\t#{pane_start_path}").splitlines())
+        # tmux 3.4 opens the right folder but prints its $ as \$
+        starts = dict(ln.replace("\\$", "$").split("\t")
+                      for ln in _tmux_out(sock, "-u", "list-panes", "-a", "-F", "#{session_name}\t#{pane_start_path}").splitlines())
         assert {starts[s] for s in ("mc-agent", ran, pool.warm_name)} == {str(ws)}
         ade_basement._spawn("mc-agent", str(ws), "claude", ["sleep", "60"], respawn=True)
-        assert _tmux_out(sock, "display-message", "-p", "-t", "=mc-agent:", "#{pane_start_path}").strip() == str(ws)
+        assert _tmux_out(sock, "display-message", "-p", "-t", "=mc-agent:", "#{pane_start_path}").strip().replace("\\$", "$") == str(ws)
         time.sleep(0.5)
         assert not (tmp_path / "job-ran").exists(), "tmux ran a command from the folder's name"
     finally:
