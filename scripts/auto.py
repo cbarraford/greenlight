@@ -27,6 +27,7 @@ An --orchestrator automation ("kind": "orchestrator") runs orchestrate.py tick i
 """
 import contextlib
 import fcntl
+import getpass
 import json
 import os
 import re
@@ -588,7 +589,7 @@ PLIST = """<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
   <key>Label</key><string>greenlight-auto</string>
   <key>ProgramArguments</key><array><string>{exe}</string><string>{path}</string><string>tick</string></array>
-  <key>EnvironmentVariables</key><dict><key>PATH</key><string>{env_path}</string></dict>
+  <key>EnvironmentVariables</key><dict><key>PATH</key><string>{env_path}</string>{home}</dict>
   <key>StartInterval</key><integer>60</integer>
 </dict></plist>
 """
@@ -604,9 +605,10 @@ def main():
         sys.exit(f"usage: auto.py {cmd} <name>{' --schedule ...' if cmd == 'add' else ''} (see `auto.py --help`)")
     opt = lambda k: args[i + 1] if f"--{k}" in args and (i := args.index(f"--{k}")) + 1 < len(args) else None
     try:
-        autos = load() if cmd != "tick" else {}  # tick reads it itself, and goes on without it
+        autos = load() if cmd not in ("tick", "install", "uninstall") else {}  # tick reads it itself, and goes on without it
     except ValueError as e:
         sys.exit(str(e))
+    own_home = str(_paths.home().absolute()) if os.environ.get("GREENLIGHT_HOME") else ""  # the timer starts without this shell's
     if cmd == "list":
         if not autos:
             print("no automations yet: `auto.py add` makes one (see `auto.py --help`)")
@@ -682,7 +684,8 @@ def main():
         f.parent.mkdir(parents=True, exist_ok=True)
         # launchd starts with a bare PATH: keep this shell's, so glab/gh/orca and the agents are found
         f.write_text(PLIST.format(exe=xml_escape(sys.executable), path=xml_escape(str(update.stable_script("auto.py", __file__))),
-                                  env_path=xml_escape(os.environ.get("PATH", ""))))
+                                  env_path=xml_escape(os.environ.get("PATH", "")),
+                                  home=f"<key>GREENLIGHT_HOME</key><string>{xml_escape(own_home)}</string>" if own_home else ""))
         subprocess.run(["launchctl", "unload", str(f)], capture_output=True)
         subprocess.run(["launchctl", "load", "-w", str(f)], check=True)
         print(f"greenlight-auto launch agent loaded ({f})")
@@ -698,7 +701,7 @@ def main():
         prev = {u: (d / u).read_text() if (d / u).exists() else None for u in units}
         (d / "greenlight-auto.service").write_text(
             UNIT.format(exe=_sd_quote(sys.executable), path=_sd_quote(update.stable_script("auto.py", __file__)),
-                        env_path=_sd_quote(f"PATH={os.environ.get('PATH', '')}"))
+                        env_path=" ".join(_sd_quote(v) for v in (f"PATH={os.environ.get('PATH', '')}", own_home and f"GREENLIGHT_HOME={own_home}") if v))
         )
         (d / "greenlight-auto.timer").write_text(TIMER)
         reloaded = False
@@ -718,6 +721,8 @@ def main():
             sys.exit("The timer needs systemd's user services, and `systemctl --user` doesn't work here. Turn systemd on (WSL: "
                      "systemd=true under [boot] in /etc/wsl.conf), or have cron run `auto.py tick` every minute.")
         print("greenlight-auto.timer enabled")
+        if not Path("/var/lib/systemd/linger", getpass.getuser()).exists():
+            print("It stops when you log out of this machine. To keep it running: loginctl enable-linger")
     elif cmd == "uninstall" and sys.platform == "darwin":
         f = Path.home() / "Library/LaunchAgents/greenlight-auto.plist"
         if f.exists():
