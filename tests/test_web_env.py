@@ -21,6 +21,7 @@ import ios
 import pane
 import verify_grade
 import web_env
+from _gl.quick_http import QuickHTTPServer
 
 
 def _mk(tmp_path: Path, name: str, files: dict[str, str]) -> Path:
@@ -81,7 +82,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
 
 @pytest.fixture()
 def server():
-    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    srv = QuickHTTPServer(("127.0.0.1", 0), _Handler)
     t = threading.Thread(target=srv.serve_forever, daemon=True)
     t.start()
     yield f"http://127.0.0.1:{srv.server_address[1]}"

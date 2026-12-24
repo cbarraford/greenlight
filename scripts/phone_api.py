@@ -44,6 +44,7 @@ import update
 import _gl.paths as paths
 import _gl.state_io as state_io
 from _gl.config_store import get_section
+from _gl.quick_http import QuickHTTPServer
 from web_terminal import LoginRateLimiter, is_allowed_host
 
 API = 1
@@ -151,7 +152,7 @@ def revoke(device: str) -> bool:
 
 # ---- the server
 
-class Server(http.server.ThreadingHTTPServer):
+class Server(QuickHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 

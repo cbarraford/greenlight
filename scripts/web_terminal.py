@@ -62,6 +62,7 @@ if str(HERE) not in sys.path:
 import ade_basement  # noqa: E402
 import bins  # noqa: E402
 import diag  # noqa: E402
+from _gl.quick_http import QuickHTTPServer  # noqa: E402
 
 DEFAULT_BIND = "127.0.0.1"
 DEFAULT_PORT = 8788
@@ -664,7 +665,7 @@ button:hover{{background:var(--acc-h)}}
     return doc.encode("utf-8")
 
 
-class WebTerminalServer(http.server.ThreadingHTTPServer):
+class WebTerminalServer(QuickHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 

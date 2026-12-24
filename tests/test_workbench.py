@@ -8,6 +8,8 @@ from pathlib import Path
 
 import pytest
 
+from conftest import SERVE_FOLDER
+
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 
 
@@ -128,7 +130,7 @@ def test_profile_server(repo, monkeypatch):
     (folder / "ready").write_text("yes")
     (folder / ".greenlight.json").write_text('{"web":{"start":["false"]}}')
     (home / "run-profiles.json").write_text(json.dumps({str(repo.parent / "sample"): {"server": {
-        "folder": "apps/web", "start": [sys.executable, "-m", "http.server", "{port}", "--bind", "127.0.0.1"],
+        "folder": "apps/web", "start": SERVE_FOLDER,
         "health_url": "http://127.0.0.1:{port}/ready"}}}))
     try:
         started = json.loads(cli(repo, "workbench", "start", "server"))
