@@ -866,8 +866,9 @@ def test_reopen_refusals_match_the_apps_wording(isolated_home: Path) -> None:
         assert f'case "{why}":' in swift, why
 
 
-def test_questions_about_two_repos_workspaces_of_one_name_name_the_repo(isolated_home: Path) -> None:
-    import orchestrate
+def test_questions_about_two_repos_workspaces_of_one_name_name_the_repo(isolated_home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import asks
+    import autonomy
 
     def row(repo: str, name: str = "dark-mode") -> dict:
         return {"id": f"{repo}-id", "name": name, "path": f"/w/{repo}", "project": f"acme/{repo}", "goal": "",
@@ -883,9 +884,75 @@ def test_questions_about_two_repos_workspaces_of_one_name_name_the_repo(isolated
     # the older one's answer is its own, and the next tick still knows its question is asked
     decisions.deliver(f'(Replying to your question: "{widgets["question"]}")\na')
     assert [r["answer"] for r in decisions.load()] == ["a", None, None]
-    assert orchestrate._open_question_matches(rows[1], "dark-mode: what's it for?", isolated_home / "none", decisions.load())
+    gen_file = isolated_home / "generated.txt"
+    gen_file.write_text("dark-mode: what's it for?")
+    assert orchestrate._open_question_matches(rows[1], "dark-mode: what's it for?", gen_file, decisions.load())
+    # changing the generated wording must supersede the old question (proves `(gadgets)` was stripped)
+    assert not orchestrate._open_question_matches(rows[1], "dark-mode: different question?", gen_file, decisions.load())
+
+    # unanchored body mention of `name (repo)` must not be stripped by without_repo
+    assert greenlight.without_repo("dark-mode: inspect dark-mode (gadgets)", "dark-mode", "acme/gadgets") == "dark-mode: inspect dark-mode (gadgets)"
+    assert greenlight.without_repo("dark-mode (acme/gadgets): inspect dark-mode (gadgets)", "dark-mode", "acme/gadgets") == "dark-mode: inspect dark-mode (gadgets)"
+    assert greenlight.without_repo("dark-mode (): x", "dark-mode", "") == "dark-mode (): x"
 
     named = greenlight.with_repo
     assert named("dark-mode (widgets): x", "dark-mode", "acme/widgets", ["acme/gadgets"]) == "dark-mode (widgets): x"  # asked again
     assert named("dark-mode-2: x", "dark-mode", "acme/widgets", ["acme/gadgets"]) == "dark-mode-2: x"
     assert named("dark-mode: x", "dark-mode", "acme/app", ["other/app"]) == "dark-mode (acme/app): x"
+    assert named("dark-mode: x", "dark-mode", "", ["acme/gadgets"]) == "dark-mode: x"
+    assert named("dark-mode: x", "dark-mode", "acme/widgets", [123]) == "dark-mode (widgets): x"
+
+    # a corrupted sibling project in last.json must not crash ping()
+    bad_rows = [row("widgets"), {**row("gadgets"), "project": 123}]
+    (isolated_home / "last.json").write_text(json.dumps({"rows": bad_rows}))
+    res = greenlight.ping("dark-mode: another check?\nOptions: y | n", "widgets-id", ["widgets-id"], "threads", dedupe=False)
+    assert res and res.get("asked")
+    assert decisions.load()[-1]["question"].startswith("dark-mode (widgets):")
+
+    # Full send composed ping (`if q: q["text"] = named(q["text"])`) also keeps the repo qualifier
+    (isolated_home / "last.json").write_text(json.dumps({"rows": rows}))
+    (isolated_home / "fullsend.json").write_text(json.dumps({"members": {"widgets-id": {"name": "dark-mode", "card": "widgets-id", "since": 1}}}))
+    monkeypatch.setattr(asks, "_ask_model", lambda *_a, **_kw: None)
+    composed = greenlight.ping("dark-mode: stuck on review?\nOptions: Dispatch again | Leave it", "widgets-id", ["widgets-id"], "agent-stuck", dedupe=False)
+    assert composed and composed.get("asked")
+    composed_rec = decisions.load()[-1]
+    assert composed_rec.get("acts") and composed_rec["question"].startswith("dark-mode (widgets):")
+
+    # Loop-breaker diagnostic ask also names the repo
+    loop_info = {"step": "ci_green", "count": 3, "limit": 2, "window_h": 24, "signature": "ci_green@deadbeef"}
+    monkeypatch.setattr(autonomy, "loop_state", lambda *_a, **_kw: loop_info)
+    monkeypatch.setattr(asks, "diagnostic_ask", lambda raw="", loop=None, ws=(), **_kw: {
+        "text": "dark-mode: Stuck in a loop on ci_green\nOptions: Park it | Leave it",
+        "options": ["Park it", "Leave it"], "shown": ["Park it", "Leave it"],
+        "acts": [{"id": "park", "label": "Park it"}, {"id": "leave", "label": "Leave it"}],
+        "raw": raw, "auto": None, "written": False, "loop": loop, "defer": False,
+    })
+    looped = greenlight.ping("dark-mode: agent stuck\nOptions: Dispatch again | Leave it", "@stuck:widgets:1", ["widgets-id"], "agent-stuck", dedupe=False)
+    assert looped and looped.get("asked")
+    looped_rec = decisions.load()[-1]
+    assert looped_rec.get("loop_breaker") and looped_rec["question"].startswith("dark-mode (widgets): Stuck in a loop")
+
+
+def test_auto_recovery_and_asked_lately_survive_repo_qualifier_flip(isolated_home: Path) -> None:
+    import autonomy
+
+    def row(repo: str, name: str = "dark-mode") -> dict:
+        return {"id": f"{repo}-id", "name": name, "path": f"/w/{repo}", "project": f"acme/{repo}", "goal": "",
+                "next": {"owner": "me", "step": "goal", "action": "what's this workspace for?"}}
+
+    widgets_row, gadgets_row = row("widgets"), row("gadgets")
+    q_text = "dark-mode: merge it?\nOptions: Yes | No"
+    # Auto-answered while widgets was alone (no repo qualifier in decisions/audit; outbox append missed)
+    (isolated_home / "last.json").write_text(json.dumps({"rows": [widgets_row]}))
+    rid = decisions.asked(q_text, "ping", "widgets-id", ["widgets-id"], "merge")
+    a = autonomy.act(rid, {"choice": "Yes", "kind": "merge", "prob": 0.99, "provider": "haiku", "count": 10, "agree": 10}, q_text, "widgets-id", ["dark-mode"])
+
+    # Before retry, a second repo adds a workspace of the same name -> named(q_text) adds `(widgets)`
+    (isolated_home / "last.json").write_text(json.dumps({"rows": [widgets_row, gadgets_row]}))
+    recovered = greenlight.ping(q_text, "widgets-id", ["widgets-id"], "merge")
+    assert recovered == {"auto": "Yes", "id": a["id"]}, recovered
+
+    # Now outbox holds the auto-answer: repeating both while qualified AND after sibling disappears is skipped by _asked_lately
+    assert greenlight.ping(q_text, "widgets-id", ["widgets-id"], "merge") is None
+    (isolated_home / "last.json").write_text(json.dumps({"rows": [widgets_row]}))
+    assert greenlight.ping(q_text, "widgets-id", ["widgets-id"], "merge") is None

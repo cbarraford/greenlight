@@ -3810,21 +3810,42 @@ def _publication_changed(key, binding, reuse, started):
 def with_repo(text, name, project, others):
     """A question that starts with its workspace's name, with the repo after the name when other repos (`others`) have a workspace
     of that name too: the app's answer quotes the question, so two alike would both be answered as the newest."""
-    if not others or not re.match(rf"{re.escape(name)}(?![\w/.-]| \()", text):
+    if not isinstance(text, str) or not isinstance(name, str) or not name or not isinstance(project, str) or not project:
+        return text
+    other_projects = [o if isinstance(o, str) else "" for o in (others or ())]
+    if not other_projects or not re.match(rf"{re.escape(name)}(?![\w/.-]| \()", text):
         return text
     short = project.rpartition("/")[2]
-    return f"{name} ({project if short in [o.rpartition('/')[2] for o in others] else short}){text[len(name):]}"
+    return f"{name} ({project if short in [o.rpartition('/')[2] for o in other_projects] else short}){text[len(name):]}"
+
+
+def without_repo(text, name, project):
+    """Inverse of with_repo(): strip a leading ` (repo)` qualifier added after `name`, if present."""
+    if not isinstance(text, str) or not isinstance(name, str) or not name or not isinstance(project, str) or not project:
+        return text
+    for repo in dict.fromkeys((project, project.rpartition("/")[2])):
+        if repo and text.startswith(prefix := f"{name} ({repo})"):
+            tail = text[len(prefix):]
+            if not tail or not re.match(r"[\w/.-]", tail):
+                return name + tail
+    return text
 
 
 def _which_repo(key, ws):
-    """with_repo() for the one scanned workspace a ping is about; any other ping's text stays as it is."""
+    """(with_repo, without_repo) for the one scanned workspace a ping is about; any other ping's text stays as it is."""
+    def noop(text):
+        return text
     try:
         rows = json.loads((STATE / "last.json").read_text()).get("rows") or []
-        r, = [r for r in rows if r["id"] in {key, *ws}]
-        others = [o.get("project") or "" for o in rows if o["name"] == r["name"] and o["id"] != r["id"]]
-        return lambda text: with_repo(text, r["name"], r.get("project") or "", others) if r.get("project") else text
+        r, = [r for r in rows if isinstance(r, dict) and r.get("id") in {key, *ws}]
+        name, project = r.get("name"), r.get("project")
+        if not isinstance(name, str) or not name or not isinstance(project, str) or not project:
+            return noop, noop
+        others = [o.get("project") if isinstance(o.get("project"), str) else ""
+                  for o in rows if isinstance(o, dict) and o.get("name") == name and o.get("id") != r["id"]]
+        return (lambda text: with_repo(text, name, project, others)), (lambda text: without_repo(text, name, project))
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        return lambda text: text
+        return noop, noop
 
 
 def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, *, auto_ok=False, reuse=None, never_auto=False, verbatim=False, dedupe=True, publication=None, extra=None, meta=None, infer_ws=True):
@@ -3838,7 +3859,7 @@ def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, *, auto_o
     dedupe = False if (key or "").startswith("@undo:") else dedupe
     started = int(time.time())
     _ensure_state_dir()
-    named = _which_repo(key, ws)
+    named, unname = _which_repo(key, ws)
     text = named(text)
     q = None
     if reuse and reuse.get("acts"):
@@ -3874,7 +3895,7 @@ def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, *, auto_o
             return {"superseded": True}
         if publication and q:
             q["binding"] = publication
-        return _ping(text, key, ws, kind, proactive, ask, q, publication=publication, extra=extra, reuse=bool(reuse), never_auto=never_auto or verbatim, dedupe=dedupe, meta=meta, infer_ws=infer_ws)
+        return _ping(text, key, ws, kind, proactive, ask, q, publication=publication, extra=extra, reuse=bool(reuse), never_auto=never_auto or verbatim, dedupe=dedupe, meta=meta, infer_ws=infer_ws, named=named, unname=unname)
 
 
 def _full_send_of(keys, *, generation=False):
@@ -4033,15 +4054,17 @@ def _outcome_held(rid, decisions_mod):
         return True
 
 
-def _recover_auto(text, key, decisions_mod, autonomy_mod):
+def _recover_auto(text, key, decisions_mod, autonomy_mod, unname=None):
     """Recover a committed auto answer whose outbox append failed, without making another decision."""
+    norm = unname or (lambda s: s)
+    canon = norm(text)
     records = {r["id"]: r for r in decisions_mod.load()}
     for a in reversed(autonomy_mod.audit_log()):
         r = records.get(a.get("record"))
         if (a.get("act") == "auto" and not a.get("undone") and not a.get("cancelled") and a.get("key") == key
                 # a composed question's audit holds the text asks.py wrote, and the caller's text that earned the answer (a re-asked
                 # record keeps its first caller's raw)
-                and text in (a.get("text"), a["raw"] if "raw" in a else r and r.get("raw"))
+                and canon in {norm(c) for c in (a.get("text"), a["raw"] if "raw" in a else r and r.get("raw")) if isinstance(c, str)}
                 and a.get("ts", 0) > time.time() - FLAP and r and r.get("answer_via") == "auto"):
             if any(e.get("auto", {}).get("id") == a["id"] for e in outbox_events()):
                 return None
@@ -4062,10 +4085,12 @@ def _recover_auto(text, key, decisions_mod, autonomy_mod):
     return None
 
 
-def _asked_lately(text, key):
+def _asked_lately(text, key, unname=None):
     """Why a keyed question isn't sent again now, or ""."""
     # A scan may ask the same workspace question again; don't repeatedly answer it for the user.
-    if any(e.get("key") == key and e.get("raw", e.get("text")) == text and e.get("auto") and e.get("ts", 0) > time.time() - FLAP
+    norm = unname or (lambda s: s)
+    canon = norm(text)
+    if any(e.get("key") == key and norm(e.get("raw", e.get("text"))) == canon and e.get("auto") and e.get("ts", 0) > time.time() - FLAP
            for e in outbox_events()):
         return f"{key} was answered for you in the last {FLAP // 3600}h"
     return ""
@@ -4121,7 +4146,7 @@ def _deliver(ev, decision_ws, kind, prop, ask, *, meta=None, infer_ws=True):
     return {"asked": rid} if rid or ask else None
 
 
-def _send_loop_hold(loop, q, text, key, display_ws, decision_ws, slug, kind, autonomy_mod, delivery_meta):
+def _send_loop_hold(loop, q, text, key, display_ws, decision_ws, slug, kind, autonomy_mod, delivery_meta, named=None):
     """Log the loop-breaker hold once and deliver the diagnostic ask with its actions (never auto-answered)."""
     if q and q.get("loop") and q["loop"] != autonomy_mod.loop_state(slug, ws=decision_ws, text=text):
         return None  # the loop changed while waiting for ping.lock, let the next tick ask from current state
@@ -4129,6 +4154,8 @@ def _send_loop_hold(loop, q, text, key, display_ws, decision_ws, slug, kind, aut
     diag_q = _mod("asks").diagnostic_ask(raw=text, loop=loop, ws=decision_ws)
     if diag_q["defer"]:
         return None
+    if named:
+        diag_q = diag_q | {"text": named(diag_q["text"])}
     return _send_composed(diag_q, key, display_ws, decision_ws, kind, delivery_meta)
 
 
@@ -4266,7 +4293,7 @@ def _ping_dedupe_and_send(ev, q, prop, auto_failed, dedupe, text, key, display_w
     return res
 
 
-def _ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, q=None, *, publication=None, extra=None, reuse=False, never_auto=False, dedupe=True, meta=None, infer_ws=True):
+def _ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, q=None, *, publication=None, extra=None, reuse=False, never_auto=False, dedupe=True, meta=None, infer_ws=True, named=None, unname=None):
     """ws: the workspaces (names) it's about; a workspace key counts as one. The app lifts their hexes until it's answered.
     kind: the sort of question, for the decision record (decisions.py); guessed from the key or the lifecycle step when not given.
     A kind autonomy.py knows gets its proposal (tier 1: answered for you and returned as {"auto": option, "id": audit id};
@@ -4274,10 +4301,10 @@ def _ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, q=None, 
     ask: always ask, no proposal (an undo asking again)."""
     decisions_mod, autonomy_mod = _mod("decisions"), _mod("autonomy")
     if key and not ask:
-        if back := _recover_auto(text, key, decisions_mod, autonomy_mod):
+        if back := _recover_auto(text, key, decisions_mod, autonomy_mod, unname=unname):
             diag.event("ping", ping_kind=_trail_kind(kind, decisions_mod), ws_n=len(ws or ()), proactive=proactive, ask=ask, outcome="recovered")
             return back
-        if why := _asked_lately(text, key):
+        if why := _asked_lately(text, key, unname=unname):
             diag.event("ping", ping_kind=_trail_kind(kind, decisions_mod), ws_n=len(ws or ()), proactive=proactive, ask=ask, outcome="skipped")
             print(f"skipped: {why}")
             return None
@@ -4300,7 +4327,7 @@ def _ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, q=None, 
     loop, fs, prop, q = _ping_proposal(q, slug, eff_kind, key, decision_ws, text, reuse, never_auto, autonomy_mod, ask)
     if loop:
         diag.event("ping", **trail)
-        return _send_loop_hold(loop, q, text, key, display_ws, decision_ws, slug, kind, autonomy_mod, delivery_meta)
+        return _send_loop_hold(loop, q, text, key, display_ws, decision_ws, slug, kind, autonomy_mod, delivery_meta, named=named)
     auto_failed = False
     if prop and prop["tier"] == 1:
         if done := _answer_for_you(ev, prop, fs, slug, kind, decision_ws):
