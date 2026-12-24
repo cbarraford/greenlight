@@ -2361,6 +2361,34 @@ test("full send: a workspace on both hosts is one row; returning it gives back e
   assert.deepEqual(await page.evaluate(() => ui.fsing), {}, "another repo's same-named workspace held the flag");
   assert.deepEqual(page._errs, []);
 });
+test("full send: two repos' workspaces of one name are two rows: each has its own log, Return, Answer and focus", async page => {
+  const same = asks => { const s = fsSnap(), c = s.pucks.pop();
+    s.pucks.push({...c, _runHost: "devbox", project: "acme/api", path: "/w/api/plan-c"},
+      {...c, _runHost: "local", project: "acme/web", path: "/w/web/plan-c", ...(asks && {state: "needs", agent: {...c.agent, state: "waiting", last: "Drop the table?"}})});
+    return s };
+  const row = repo => page.locator(".fsrow", {hasText: repo}), lit = () => page.locator(".fsrow.sel").evaluateAll(rs => rs.map(r => r._p.project));
+  await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, same(false));
+  for (const repo of ["api", "web"]) {
+    await row(repo).click();
+    assert.deepEqual(await lit(), ["acme/" + repo], "a click lit another repo's row");
+    assert.match(await page.innerText(".fslog"), new RegExp(`\\b${repo}\\b`), "the log is another repo's");
+  }
+  assert.equal(await page.evaluate(() => new Set([...document.querySelectorAll(".fsrow, .fsrow [id]")].map(e => e.id)).size === document.querySelectorAll(".fsrow, .fsrow [id]").length), true, "two rows share an id");
+  await row("web").focus();
+  await page.evaluate(s => mc.update({...s, ts: 2, scanned: 2}), same(true));  // it moves to Needs you, redrawn
+  assert.equal(await page.evaluate(() => document.activeElement.closest(".fsrow")?._p.project), "acme/web", "a refresh moved the keys to the other repo's row");
+  assert.deepEqual(await lit(), ["acme/web"], "a refresh lost the open row");
+  assert.equal(await page.locator(".fslog textarea").count(), 0, "the log offers a reply box, which goes by name alone");
+  await row("web").locator("[id^=fsans-]").click();
+  assert.deepEqual((await posts(page, "basement")).map(m => m.path), ["/w/web/plan-c"], "Answer opened another repo's workspace");
+  await page.click("#fs-pret");
+  assert.deepEqual(await posts(page, "fullsend"), [{cmd: "fullsend", op: "off", name: "plan-c", host: "local"}], "Return gave back another repo's workspace");
+  assert.deepEqual(await page.locator(".fsrow").evaluateAll(rs => rs.map(r => r._p.project)), ["acme/api"]);
+  await page.evaluate(s => { s.pucks.pop(); mc.update({...s, ts: 3, scanned: 3}) }, same(false));  // the name is one repo's again
+  await row("api").click();
+  assert.equal(await page.evaluate(() => ui.fsSel), "plan-c");
+  assert.deepEqual(page._errs, []);
+});
 test("full send twins: a board redraw whose only twin moved hosts redraws its hex, so a ⌘-click names the new host", async page => {
   // the board reuses a hex whose content didn't change (cellSig, keyed by name); twins share a name, so the host must be in it
   const one = hide => { const s = twins(false, false); s.pucks.find(p => p._runHost === "devbox").mr = s.pucks.find(p => p._runHost === "local").mr;
