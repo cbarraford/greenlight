@@ -132,7 +132,7 @@ button:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-vis
 .seg button:hover:not(:disabled){color:var(--text)}
 .seg button:disabled{color:var(--ds-fg-faint);cursor:default}
 .seg button[aria-pressed=true],.seg button[aria-checked=true]{background:light-dark(var(--sheet),var(--ds-element-active));color:var(--text);box-shadow:var(--shadow-sm)}
-.seg button:focus-visible{box-shadow:var(--ring)}  /* after the pressed one's shadow, which hid it */
+.seg button:focus-visible{position:relative;z-index:1;box-shadow:var(--ring)}  /* over its neighbour, and after the pressed one's shadow: both hid it */
 .search{height:28px;width:180px;border-radius:var(--r-1);border:1px solid var(--line);background:light-dark(var(--ds-bg-surface),var(--ds-element-rest));color:var(--text);padding:0 var(--sp-2);font:inherit;font-size:var(--fs-3)}
 .search:hover{border-color:var(--line-hover)} .search:focus{border-color:var(--accent)} .search::placeholder{color:var(--faint)}
 .qwrap{position:relative;display:flex;flex:0 4 200px;min-width:110px}.qwrap .search{width:100%;min-width:0}.qwrap .ic{position:absolute;left:var(--sp-2);top:6px;color:var(--faint);pointer-events:none}.qwrap .search{padding-left:28px}
@@ -4036,7 +4036,7 @@ function listSignals(p){
   return h("div", {class:"lsig"},
     sig(tn === "run" ? run.glyph : ic, tn === "ok" ? "CI passed" : tn === "bad" ? "CI failed" : "CI " + ci, {ok:"--green", bad:"--red", run:run.tone}[tn]),
     sig("conflict", mr.conflicts === null ? "Checking conflicts" : mr.conflicts ? "Conflicts" : "No conflicts", mr.conflicts ? "--orange" : null),
-    sig("threads", mr.threads ? `${mr.threads} thread${mr.threads === 1 ? "" : "s"}` : "No threads", mr.threads ? "--orange" : null),
+    sig("threads", mr.threads ? `${mr.threads} unresolved thread${mr.threads === 1 ? "" : "s"}` : "No open threads", mr.threads ? "--orange" : null),
     p.step === "milestone" ? sig("flag", "No milestone") : null,
     need ? sig("pips", [pips(appr, need), `${appr}/${need} approvals`], appr >= need ? "--green" : null) : null);
 }
