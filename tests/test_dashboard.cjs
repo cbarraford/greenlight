@@ -2648,6 +2648,21 @@ test("full send: a selected row shows its log, with times, models and how sure C
   await page.click("#fs-pret");
   assert.deepEqual((await posts(page, "fullsend")).map(m => [m.op, m.name]), [["off", "plan-c"]]);
 });
+test("a narrow page wraps the lifecycle's steps and keeps every word whole", async page => {
+  const snap = failedSnapshot(), p = snap.pucks[0];
+  Object.assign(p, {step: "threads", steps: ["mr_open", "ci_green", "no_conflicts", "ready", "threads", "approved", "merge"], step_index: 4});
+  await page.evaluate(s => mc.update(s), snap);
+  await page.click(".cell[data-name='plan-a']");
+  await page.waitForSelector(".rail li");
+  for (const [width, rows] of [[480, 2], [1200, 1]]) {
+    await page.setViewportSize({width, height: 800});
+    const r = await page.$$eval(".rail li", ls => ({tops: new Set(ls.map(l => Math.round(l.getBoundingClientRect().top))).size,
+      cut: ls.flatMap(l => { const b = l.querySelector("b"), s = b.cloneNode(true); s.style.cssText = "position:absolute;max-width:none;width:min-content;overflow-wrap:normal"; l.append(s);
+        const need = s.getBoundingClientRect().width; s.remove(); return need > l.getBoundingClientRect().width + .5 ? [b.textContent] : [] })}));
+    assert.deepEqual(r.cut, [], `at ${width}px these step names break inside a word`);
+    assert.equal(r.tops, rows, `at ${width}px`);
+  }
+});
 test("conflict details show a pending check until live facts confirm a clean head", async page => {
   const snap = failedSnapshot(), p = snap.pucks[0];
   Object.assign(p, {step: "no_conflicts", steps: ["no_conflicts"], owner: "ci", state: "working"});

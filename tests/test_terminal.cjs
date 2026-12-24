@@ -3334,6 +3334,19 @@ test("new workspace: the branch is the goal's slug; a taken branch opens Advance
   const p = (await posts(page, "tree")).pop(); assert.equal(p.op, "new"); assert.equal(p.path, "/w/widgets");
   assert.deepEqual(JSON.parse(p.text), {name: "login-keeps-the-page-you", base: "", goal: "Login keeps the page you were on!", agent: true, setup: ""});
 });
+test("a narrow window keeps the strip's + in view, and New workspace's footer whole", async page => {
+  await page.setViewportSize({width: 480, height: 640});
+  await page.evaluate(() => { for (let i = 0; i < 4; i++) newTab() });
+  const at = await page.evaluate(() => { const b = $("newtab").getBoundingClientRect(), s = $("tabs").getBoundingClientRect();
+    return {over: $("tabs").scrollWidth > $("tabs").clientWidth, inside: b.left >= s.left && b.right <= s.right + 1, hit: document.elementFromPoint(b.left + 14, b.top + 14)?.closest("#newtab") != null} });
+  assert.deepEqual(at, {over: true, inside: true, hit: true}, "the tabs scroll under the +");
+  await page.evaluate(() => newWsDialog()); await page.waitForSelector("#dlg:not([hidden]) textarea:focus");
+  const whole = () => page.$eval("#dlg .btns .note2", d => d.scrollWidth <= d.clientWidth && d.scrollHeight <= d.clientHeight && getComputedStyle(d).whiteSpace === "normal");
+  assert.equal(await whole(), true, "the hint");
+  await page.keyboard.type("Fix the login page so it keeps the page you were on");
+  assert.equal(await whole(), true, "the sentence with the branch in it");
+  assert.doesNotMatch(await page.$eval("#dlg", d => d.textContent), /beside the repo/, "Worktrunk's config picks the folder: the page doesn't guess it");
+});
 test("new workspace: its row shows at once, and its section and project open if they were shut", async page => {
   const row = () => page.$$eval("#tree .ws", r => r.filter(x => x.querySelector(".wn").textContent === "new-one").map(x => x.querySelector(".br")?.textContent || "bare"));
   await page.click("#tree .grp.prj:has-text('acme/widgets')"); await page.click("#tree .grp.sec:has-text('Workspaces')");
