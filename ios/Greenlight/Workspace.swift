@@ -11,6 +11,7 @@ struct Workspace: View {
     @State private var trouble: Trouble?
     @State private var updated: Date?
     @State private var words = ""
+    @State private var typedFor: String?       // what its agent was asking when you started typing: "" for nothing
     @State private var note: String?           // why the last message didn't go, or that it did
     @State private var going: Message?         // on its way
     @State private var unsure: Message?        // sent, with no word back: the same again keeps its id
@@ -96,7 +97,7 @@ struct Workspace: View {
             }
             .card()
             .accessibilityElement(children: .contain)
-        } else if let q = store.asked.first(where: { $0.host.id == place.host && $0.q.workspace == p.name }) {
+        } else if let q = store.asked.first(where: { $0.host.id == place.host && (p.asks?.contains($0.q.id) ?? ($0.q.workspace == p.name)) }) {
             VStack(alignment: .leading, spacing: DS.Space.s12) {
                 Text("Next: answer one question").type(DS.TypeRole.titleSm).foregroundStyle(Color.ink)
                 Text(q.q.question).type(DS.TypeRole.titleSm, 400).foregroundStyle(Color.muted)
@@ -164,11 +165,24 @@ struct Workspace: View {
         .card()
     }
 
+    private var asking: String { page?.ask?.seen ?? "" }
+
     private func line(_ p: SpacePage) -> some View {
         let held = p.ask?.typed_held != nil
         let prompt = held ? "Answered on your Mac" : p.ask == nil ? "Tell this agent something" : "Answer in your own words"
-        return Composer(prompt: prompt, words: $words, note: note, going: going?.text != nil, held: held || going != nil) {
-            Task { await send(Message(seen: p.ask?.seen, key: nil, text: words), said: nil) }
+        let moved = !words.isEmpty && typedFor != nil && typedFor != asking && unsure?.text != words && going == nil
+        return VStack(alignment: .leading, spacing: 0) {
+            if moved && !held {
+                Moved(words: p.ask == nil ? "Its agent no longer asks what it did when you started typing." : "Its agent asks something else than when you started typing.") { typedFor = asking }
+                    .padding([.horizontal, .top], DS.Space.s16)
+            }
+            Composer(prompt: prompt, words: $words, note: moved ? nil : note, going: going?.text != nil, held: held || going != nil, wait: moved) {
+                Task { await send(Message(seen: p.ask?.seen, key: nil, text: words), said: nil) }
+            }
+        }
+        .background(Color.canvas)
+        .onChange(of: words) { was, now in
+            if now.isEmpty { typedFor = nil } else if was.isEmpty || typedFor == nil { typedFor = asking }
         }
     }
 

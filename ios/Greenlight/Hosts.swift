@@ -99,6 +99,10 @@ private struct AwayHours: View {
             if !saved { base = last }  // still an edit: a late reply to an earlier save must not undo it
             else if hours == new, let now = store.away { (hours, base) = (now, now) }
         }
+        .onDisappear {  // left before the picker had been still for long enough
+            guard hours != base else { return }
+            Task { [hours, store] in await store.setAway(hours) }
+        }
     }
 
     private func time(_ name: String, _ minutes: Binding<Int>) -> some View {

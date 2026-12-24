@@ -71,6 +71,23 @@ import XCTest
         XCTAssertEqual(try host.typed, [])
     }
 
+    func testWordsForAnAgentThatAsksSomethingElseWaitForYou() throws {
+        try center()
+        hex("sign-in").tap()
+        see(text("Where should sessions be kept?"))
+        let field = app.textViews.firstMatch.exists ? app.textViews.firstMatch : app.textFields.firstMatch
+        field.tap()
+        field.typeText("In the database")
+        try host("agent", ["asks": "changed"])
+        see(text("Its agent asks something else than when you started typing"))
+        XCTAssertFalse(app.buttons["Send"].isEnabled)
+        shot("workspace-moved")
+        app.buttons["My words still fit"].tap()
+        app.buttons["Send"].tap()
+        see(text("Sent to its agent"))
+        XCTAssertEqual(try host.typed, ["In the database"])
+    }
+
     func testAMessageWhoseReplyIsLostIsTypedOnce() throws {
         try center("")
         hex("sign-in").tap()

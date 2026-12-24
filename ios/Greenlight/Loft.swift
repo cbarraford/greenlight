@@ -179,7 +179,10 @@ struct NotSent: View {
             .foregroundStyle(Color.muted)
             Text(held.q.question).type(DS.TypeRole.title).foregroundStyle(Color.ink)
             Text("Your answer: \(held.answer). It sends when you're back, if the question is still open.").type(DS.TypeRole.bodyCopy).foregroundStyle(Color.muted)
-            Button("Take it back") { store.takeBack(held) }.buttonStyle(.ds(.quiet)).padding(.leading, -DS.Space.s12).disabled(going)
+            Button("Take it back") {
+                store.takeBack(held)
+                store.done = .init(words: "Taken back. If it had reached your host after all, it still counts.")
+            }.buttonStyle(.ds(.quiet)).padding(.leading, -DS.Space.s12).disabled(going)
                 .accessibilityLabel("Take back your answer to \(held.q.question)")
         }
         .card()

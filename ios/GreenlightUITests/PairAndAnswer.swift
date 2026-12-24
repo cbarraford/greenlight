@@ -90,6 +90,46 @@ import XCTest
         XCTAssertEqual(try host.answers, ["Throw it away and start again, phone"])
     }
 
+    func testTwoQuestionsOneAfterTheOther() throws {
+        try host.ask("job", mins: 20)
+        try host.ask("long", mins: 5)
+        launch()
+        try pair()
+        title("Two answers needed")
+        app.buttons["Details for The nightly job failed twice. Run it again?"].tap()
+        see(app.staticTexts["1 of 2"])
+        app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Retry it'")).firstMatch.tap()
+        shot("answer-first")
+        app.buttons["Later"].tap()
+        see(app.staticTexts["2 of 2"])
+        XCTAssertFalse(app.buttons["send"].isEnabled, "the next question starts with nothing chosen")
+        app.buttons["Later"].tap()
+        title("Two answers needed")
+        XCTAssertEqual(try host.answers, [])
+    }
+
+    func testWordsForAQuestionThatChangedWaitForYou() throws {
+        let id = try host.ask("job")
+        launch()
+        try pair()
+        title("One answer needed")
+        app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Details for'")).firstMatch.tap()
+        see(app.buttons["send"])
+        XCTAssertFalse(app.buttons["Later"].exists, "there's no other question")
+        let field = app.descendants(matching: .any).matching(NSPredicate(format: "label == 'Or answer in your own words' AND elementType IN {49, 52}")).firstMatch
+        field.tap()
+        field.typeText("Only the lint job")
+        XCTAssertTrue(app.buttons["send"].isEnabled)
+        try host("change", ["id": id])
+        wait(note: "The question changed after you started typing")
+        XCTAssertFalse(app.buttons["send"].isEnabled)
+        shot("answer-moved")
+        app.buttons["My words still fit"].tap()
+        app.buttons["send"].tap()
+        title("Nothing needs you")
+        XCTAssertEqual(try host.answers, ["Only the lint job, phone"])
+    }
+
     func testAChangedQuestionTakesNoAnswer() throws {
         let id = try host.ask("job")
         launch(poll: 600)
