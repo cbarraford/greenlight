@@ -123,6 +123,8 @@ final class Core: ObservableObject {
     var light: ([String], Bool) -> Void = { delegate.pick($0, open: $1) }  // the hexes a reply is about, lit in this chat's dashboard; true: open the lone one's card
     var browse: (URL) -> Void = { NSWorkspace.shared.open($0) }  // Chief's [open: URL]: a forge page in the default browser
     var openConsole: (String) -> Void = { delegate.toConsole($0) }  // Chief's [console: …]: that terminal tab, in front
+    /// Chief's `pane.py app …` / `on HOST …`, done now, mid-reply; the answer goes back to it.
+    var basementUI: (ChiefAsk, @escaping ([String: Any]) -> Void) -> Void = { delegate.chiefUI($0, from: delegate.window, done: $1) }
     var subs = Set<AnyCancellable>()
     lazy var voice: Voice = { let v = Voice(); v.core = self; return v }()
     lazy var canvas: Canvas = { let c = Canvas(); c.core = self; return c }()  // typed chat's canvas (#208)
@@ -2008,6 +2010,22 @@ final class Core: ObservableObject {
         return "Lost the connection to \(hostDisplayName(h)) (exit \(code))."
     }
 
+    /// Chief asks for something on the user's screen (scripts/app_ui.py) and waits for the answer. The claim is on the host, so a
+    /// reply followed again from its first event (a relaunch, a dropped connection) never does it twice.
+    private func answerUI(_ id: String, _ r: Run) {
+        let cmd = "\(pyCmd(on: r.runHost))/pane.py _ui", ex = executor
+        ex.run("\(cmd) claim \(id)", on: r.runHost) { [weak self] res in
+            guard res.exitCode == 0, let q = res.stdout.data(using: .utf8).flatMap({ try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }) else { return }
+            let answer: ([String: Any]) -> Void = { a in
+                guard let d = try? JSONSerialization.data(withJSONObject: a) else { return }
+                ex.run("\(cmd) reply \(id)", on: r.runHost, stdin: String(decoding: d, as: UTF8.self))
+            }
+            guard let self, self.run === r, !r.stopping else { return answer(["ok": false, "error": "the user stopped this reply, so nothing was done"]) }
+            let typing = r.carry.map { self.keyAt > $0.typed ?? .distantPast } ?? false  // as the reply's own [console: …]
+            self.basementUI(ChiefAsk(q, id: id, looksOnly: r.watch || r.checkIn, stay: typing), answer)
+        }
+    }
+
     private func event(_ l: String, _ r: Run) {
         guard run === r, let j = Core.turnLine(l) else { return }
         if j["e"] as? String != "turn" { r.applied += 1 }  // the turn's own lines, as `follow` sends them again (seen)
@@ -2020,6 +2038,8 @@ final class Core: ObservableObject {
             if r.turnMs == nil { r.turnMs = Int(((ProcessInfo.processInfo.systemUptime - r.startUptime) * 1000).rounded()) }
             r.turnId = id
             savePending(r, id)
+        case "ui":
+            if let id = j["id"] as? String, id.range(of: #"^[0-9a-f]{32}\z"#, options: .regularExpression) != nil { answerUI(id, r) }
         case "fallback":
             let fromH = j["from"] as? String ?? ""
             let engine = j["engine"] as? String ?? "claude"

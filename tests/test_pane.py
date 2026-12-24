@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -24,6 +25,7 @@ os.environ["GREENLIGHT_HOME"] = TMP
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
 import ade_basement  # noqa: E402
+import app_ui  # noqa: E402
 import osc  # noqa: E402
 import pane  # noqa: E402
 
@@ -33,6 +35,99 @@ def _capture_main(argv: list[str]) -> tuple[int, str]:
     with redirect_stdout(buf):
         rc = pane.main(argv)
     return rc, buf.getvalue()
+
+
+def _chief_turn(td: str, tid: str = "ab" * 16) -> Path:
+    """A chat folder with a reply running, as chat.py leaves it: its log, and which turn is live."""
+    log = Path(td) / "turns" / f"{tid}.jsonl"
+    log.parent.mkdir()
+    log.write_text('{"e": "start"}\n')
+    (Path(td) / "turn.active").write_text(json.dumps({"id": "x", "pid": 1, "turn": tid}))
+    return log
+
+
+def _fake_app(log: Path, answer: dict | None, seen: list) -> threading.Thread:
+    """The Mac app: sees the ui line in the reply's log, claims the request, answers it (None: takes it and says nothing)."""
+    def go() -> None:
+        end = time.time() + 5
+        while time.time() < end:
+            last = json.loads(log.read_text().splitlines()[-1])
+            if last["e"] == "ui":
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    seen.append(app_ui._app_side("claim", last["id"]))
+                seen.append(json.loads(buf.getvalue()))
+                seen.append(app_ui._app_side("claim", last["id"]))  # the same line read again after a relaunch
+                if answer is not None:
+                    app_ui._write(app_ui._dir() / f"{last['id']}.reply", json.dumps(answer))
+                return
+            time.sleep(0.01)
+    t = threading.Thread(target=go)
+    t.start()
+    return t
+
+
+def test_app_asks_through_the_reply_and_gets_the_answer():
+    with tempfile.TemporaryDirectory(prefix="gl-ui-") as td, mock.patch.dict(os.environ, {"GREENLIGHT_CHAT_DIR": td}):
+        log, seen = _chief_turn(td), []
+        t = _fake_app(log, {"ok": True, "now": {"tab": "0:3"}}, seen)
+        res = app_ui.ask({"op": "rename", "arg": "0:3", "opt": "secret name"}, timeout=5)
+        t.join()
+        assert res == {"ok": True, "now": {"tab": "0:3"}}
+        assert seen[0] == 0 and seen[1]["opt"] == "secret name" and seen[2] == 3  # claimed once, never twice
+        assert "secret name" not in log.read_text() and len(log.read_text().splitlines()) == 2
+        assert list(app_ui._dir().iterdir()) == []
+
+
+def test_app_unanswered_says_whether_anything_was_done():
+    with tempfile.TemporaryDirectory(prefix="gl-ui-") as td, mock.patch.dict(os.environ, {"GREENLIGHT_CHAT_DIR": td}):
+        log = _chief_turn(td)
+        res = app_ui.ask({"op": "ls"}, timeout=0.1)
+        assert not res["ok"] and "nothing was done" in res["error"]
+        rid = json.loads(log.read_text().splitlines()[-1])["id"]
+        assert app_ui._app_side("claim", rid) == 3 and app_ui._app_side("reply", rid) == 3  # too late: it can't act on it now
+        log.write_text('{"e": "start"}\n')  # past the first request's line
+        t = _fake_app(log, None, [])
+        res = app_ui.ask({"op": "ls"}, timeout=0.5)
+        t.join()
+        assert not res["ok"] and "look" in res["error"]
+
+
+def test_app_only_from_a_chief_reply():
+    with tempfile.TemporaryDirectory(prefix="gl-ui-") as td:
+        for env, active in (({}, None), ({"GREENLIGHT_CHAT_DIR": td}, None), ({"GREENLIGHT_CHAT_DIR": td}, {"id": "x"}),
+                            ({"GREENLIGHT_CHAT_DIR": td}, {"turn": "../../etc/passwd"})):
+            if active:
+                (Path(td) / "turn.active").write_text(json.dumps(active))
+            with mock.patch.dict(os.environ, env):
+                if not env:
+                    os.environ.pop("GREENLIGHT_CHAT_DIR", None)
+                try:
+                    pane.main(["app", "ls"])
+                except RuntimeError as e:
+                    assert "only Chief" in str(e)
+                else:
+                    raise AssertionError("asked without a reply running")
+    assert app_ui._app_side("claim", "../x") == 2
+
+
+def test_app_and_on_requests():
+    asked: list = []
+    def ask(req):
+        asked.append(req)
+        return {"ok": True, "out": "screen\n", "windows": []} if req["op"] in ("on", "ls") else {"ok": False, "error": "no tab"}
+    with mock.patch.object(app_ui, "ask", ask):
+        assert _capture_main(["on", "local", "send", "mc-1", "--text", "hi"]) == (0, "screen\n")
+        rc, out = _capture_main(["app", "ls"])
+        assert rc == 0 and json.loads(out)["windows"] == []
+        try:
+            _capture_main(["app", "split", "mc-1", "--down"])
+        except RuntimeError as e:
+            assert str(e) == "no tab"
+        else:
+            raise AssertionError("a failed request must fail the command")
+    assert asked[0] == {"op": "on", "host": "local", "argv": ["send", "mc-1", "--text", "hi"]}
+    assert asked[2] == {"op": "split", "arg": "mc-1", "opt": "down"}
 
 
 def test_events_enqueue_and_drain():

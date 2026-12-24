@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any
 
 import ade_basement
+import app_ui
 import diag
 import osc
 
@@ -474,7 +475,8 @@ def install_skill(target: str = "all", *, home_dir: Path | None = None) -> dict[
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="pane", description="Control Basement terminal panes from scripts and coding agents.")
+    p = argparse.ArgumentParser(prog="pane", description="Control Basement terminal panes from scripts and coding agents.",
+                                epilog="Chief only: `app ...` drives the Basement on the user's screen; `on HOST ls|capture|send|key ...` works in another host's terminals.")
     sub = p.add_subparsers(dest="sub", required=True)
 
     ls_p = sub.add_parser("ls", help="List Basement panes")
@@ -563,6 +565,13 @@ def _emit(data: Any, as_json: bool) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] in ("app", "on", "_ui"):  # Chief, to the Mac app and the hosts it reaches
+        return app_ui.main(argv)
+    return _pane_main(argv)
+
+
+def _pane_main(argv: list[str]) -> int:
     args = _build_parser().parse_args(argv)
     if args.sub == "status":
         sys.stdout.write(osc.format_status(args.state, kind=args.kind, app=args.app, msg=args.msg))

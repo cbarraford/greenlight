@@ -5462,6 +5462,63 @@ function runPaletteAction(id, arg){
     default: return false;
   }
 }
+// Chief's `pane.py app …` (ChiefUI.swift). chiefTabs: what's open here. chiefAct: one request, asked again by its id until this page
+// shows that it happened: null, not yet. It acts on the first ask only.
+const chiefTab = x => ({tab: String(x.key), name: shown(tabName(x)), ws: x.ws || "", place: wsName(x.ws), set: Math.max(0, [...new Set(wsTabs(x.ws).map(y => y.set))].indexOf(x.set)) + 1,
+  current: x === cur, state: paneOf(x).some(p => p.st === "wait" || p.bell) ? "needs you" : paneOf(x).some(p => p.st === "work") ? "working" : "",
+  panes: paneOf(x).map(p => ({session: p.session || "", agent: agentOf(p) || "", title: paneTitle(p), focused: p === x.focus}))});
+const CHIEF_ACTS = {zoom: "zoomPane", balance: "balancePanes", clear: "clear", back: "histBack", forward: "histForward", sidebar: "toggleSide", diff: "diff"};
+const chiefReqs = new Map();  // the last few, by id: Chief can ask for two things at once
+function chiefAct(id, op, arg = "", opt = ""){
+  if (!restored) return null;
+  if (!chiefReqs.has(id)) {
+    if (chiefReqs.size > 31) chiefReqs.delete(chiefReqs.keys().next().value);
+    chiefReqs.set(id, {no: "the terminal page couldn't do that"});  // stands if chiefStart throws: never a second try
+    const r = chiefStart(op, String(arg), String(opt));
+    chiefReqs.set(id, typeof r === "string" ? {no: r} : {done: r});
+  }
+  const q = chiefReqs.get(id);
+  if (q.no) return {ok: false, error: q.no};
+  return q.done() ? {ok: true, now: cur ? chiefTab(cur) : null} : null;
+}
+function chiefStart(op, arg, opt){  // why not, or a check that it happened
+  const tab = tabs.find(t => String(t.key) === arg), pane = arg && [...panes.values()].find(p => p.session === arg);
+  switch (op) {
+    case "ready": return () => !!cur;
+    case "show": if (!tab) return "no tab has that id: `app ls` lists them"; show(tab); return () => cur === tab;
+    case "open": {
+      if (tab) { show(tab); return () => cur === tab }
+      if (pane) { focusPane(pane); return () => cur?.focus === pane }
+      openWs(arg, {}, true);
+      return () => !pendingWs && !!cur && (SESSION_OK(arg) ? paneOf(cur).some(p => p.session === arg)
+        : cur.ws === arg || cur.ws.endsWith("/" + arg) || shown(tabName(cur)).toLowerCase().includes(arg.toLowerCase()));
+    }
+    case "new": {
+      const low = arg.toLowerCase(), at = !arg ? [curWs] : wsInfo(arg) ? [arg]
+        : [...homes().filter(h => wsName(h).toLowerCase() === low), ...trees.filter(w => w.name === arg || w.path.endsWith("/" + arg)).map(w => w.path)];
+      if (new Set(at).size !== 1) return at.length ? "more than one place has that name: use its full path" : "no workspace or host has that name";
+      const had = new Set(tabs);
+      newTab(at[0], undefined, opt === "set");
+      return () => !!cur && !had.has(cur);
+    }
+    case "split": {
+      const from = arg ? pane : cur?.focus;
+      if (!from) return "that terminal isn't open in the app";
+      if (from.tab !== cur) show(from.tab);
+      const n = split(from, opt === "down");
+      return () => panes.has(n.id) && cur?.focus === n;
+    }
+    case "close":
+      if (tab) { closeTab(tab); return () => !tabs.includes(tab) }
+      if (pane) { closePane(pane); return () => !panes.has(pane.id) }
+      return "no open tab or terminal has that id";
+    case "rename":
+      if (!tab) return "no tab has that id: `app ls` lists them";
+      Object.assign(tab, {name: opt.trim().slice(0, 60), manual: !!opt.trim(), naming: false}); render(); save();
+      return () => tabs.includes(tab);
+    default: return Object.hasOwn(CHIEF_ACTS, op) && runPaletteAction(CHIEF_ACTS[op]) ? () => true : "that can't be done here now";
+  }
+}
 function palette(open = $("pal").hidden){
   $("pal").hidden = !open;
   if (!open) return cur && cur.focus.t.focus();
@@ -6747,6 +6804,8 @@ window.term = {
   palette: open => restored && palette(open),
   paletteSnapshot: () => restored ? paletteSnapshot() : null,
   runPaletteAction: (id, arg) => restored ? runPaletteAction(id, arg) : false,
+  chiefTabs: () => restored ? tabs.map(chiefTab) : null,
+  chiefAct,
   isRestored: () => restored,  // the app holds a palette action for a page that isn't yet (App.paletteRun)
 };
 // Auto-run (Settings › Repositories › Auto-run): dash.py marks a move `auto` (its prompt plus what the run may do; merge: true).
