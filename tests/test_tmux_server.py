@@ -429,6 +429,7 @@ def test_uninstall_real_tmux_idle_and_busy_and_pid_mismatch(monkeypatch, tmp_pat
     subprocess.CompletedProcess([], 5, "", "input/output error"),
     subprocess.CompletedProcess([], 0, "state = running\n", ""),
     subprocess.CompletedProcess([], 0, "unexpected format\n", ""),
+    subprocess.CompletedProcess([], 0),
 ])
 def test_uninstall_fails_closed_when_launchctl_print_is_ambiguous(monkeypatch, tmp_path, had, print_res):
     f = tmp_path / f"{ts.LABEL}.plist"
@@ -442,6 +443,7 @@ def test_uninstall_fails_closed_when_launchctl_print_is_ambiguous(monkeypatch, t
 
 @pytest.mark.parametrize("tmux_err", [
     subprocess.CompletedProcess([], 1, "", "error"),
+    subprocess.CompletedProcess([], 0),
     subprocess.TimeoutExpired("tmux", 5),
     OSError("no tmux"),
 ])

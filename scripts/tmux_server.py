@@ -212,9 +212,10 @@ def _launchd_job():
     except (OSError, subprocess.TimeoutExpired):
         return "unknown", None
     if p.returncode == 0:
-        if m := re.search(r"^\s*pid = (\d+)", p.stdout, re.M):
+        out = p.stdout or ""
+        if m := re.search(r"^\s*pid = (\d+)", out, re.M):
             return "loaded", int(m.group(1))
-        if re.search(r"^\s*state = not running\b", p.stdout, re.M):
+        if re.search(r"^\s*state = not running\b", out, re.M):
             return "loaded", None
         return "unknown", None
     return ("absent", None) if p.returncode in _NOT_LOADED else ("unknown", None)
@@ -234,7 +235,7 @@ def _is_idle(pid, socket):
         p = _run(tmux, "-L", socket, "list-sessions", "-F", "#{session_id}", timeout=ANSWER_SECS)
     except (OSError, subprocess.TimeoutExpired):
         return False
-    return p.returncode == 0 and not p.stdout.strip()
+    return p.returncode == 0 and p.stdout is not None and not p.stdout.strip()
 
 
 def _bootout():
