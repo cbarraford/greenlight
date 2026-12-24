@@ -780,35 +780,45 @@ final class Core: ObservableObject {
     // The greenlight automation's interval in minutes (0 = off, -1 = a schedule that isn't "every N minutes"). It lives in greenlightHome/automations.json; this is the last value read.
     @Published var greenlightEvery = ud.object(forKey: "greenlightEvery") as? Int ?? 30
     @Published var greenlightEveryNote = ""
+    private var everyGen = 0
+    private var everySaving = false
+    private var everyPending: Int?
+    private var everyConfirmed: Int?
 
-    @Published var bannersOff = false  // macOS shows none of our banners: Settings › Autonomy says so
-    func readBannersOff() {
-        guard !uitest && !unittest && !selftest else { return }
-        UNUserNotificationCenter.current().getNotificationSettings { [weak self] s in
-            let off = bannersBlocked(s.authorizationStatus, s.alertStyle)
-            DispatchQueue.main.async { self?.bannersOff = off }
-        }
-    }
-
-    /// "*/15 * * * *" → 15; any other schedule → nil
+    /// "*/15 * * * *" → 15, "0 * * * *" → 60; any non-uniform or other schedule → nil
     static func everyMinutes(_ cron: String) -> Int? {
-        guard let r = cron.range(of: #"^\*/\d+(?=( \*){4}$)"#, options: .regularExpression) else { return nil }
-        return Int(cron[r].dropFirst(2))
+        let fields = cron.split(whereSeparator: \.isWhitespace)
+        guard fields.count == 5, fields[1...].allSatisfy({ $0 == "*" }) else { return nil }
+        let m = fields[0]
+        if m == "0" { return 60 }
+        guard m.hasPrefix("*/") else { return nil }
+        let s = m.dropFirst(2)
+        guard !s.isEmpty, s.allSatisfy(\.isASCII), s.allSatisfy(\.isNumber),
+              let n = Int(s), n >= 1, n <= 60, 60 % n == 0 else { return nil }
+        return n
     }
     /// auto.py on a host where the scan was never scheduled: a fresh setup, not a failure
     private static func noAutomation(_ r: RPCResult) -> Bool { !r.succeeded && r.stderrTail.contains("no such automation") }
 
     func loadGreenlightEvery() {
+        guard !everySaving && everyPending == nil else { return }
         greenlightEveryLoading = true
+        let gen = everyGen
         executor.run("\(py)/auto.py show greenlight") { [weak self] result in
             let a = result.jsonObject()
             let m = (a?["schedule"] as? String).flatMap(Self.everyMinutes)
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.greenlightEveryLoading = false
-                if Self.noAutomation(result) { self.greenlightEvery = 0; self.greenlightEveryNote = ""; return }  // nothing scheduled yet
-                guard result.succeeded, let a else { self.greenlightEveryNote = "Couldn't read the schedule from \(host)."; return }
-                self.greenlightEvery = (a["enabled"] as? Bool ?? true) ? m ?? -1 : 0
+                guard gen == self.everyGen, !self.everySaving, self.everyPending == nil else { return }
+                if Self.noAutomation(result) {
+                    self.greenlightEvery = 0
+                } else if result.succeeded, let a {
+                    self.greenlightEvery = (a["enabled"] as? Bool ?? true) ? m ?? -1 : 0
+                } else {
+                    self.greenlightEveryNote = "Couldn't read the schedule from \(host)."; return
+                }
+                self.everyConfirmed = self.greenlightEvery
                 self.greenlightEveryNote = ""
                 ud.set(self.greenlightEvery, forKey: "greenlightEvery")
             }
@@ -816,6 +826,23 @@ final class Core: ObservableObject {
     }
 
     // Settings › Autonomy: autonomy.py on the host owns it (autonomy.json); this is the last report read
+    /// The user turned Greenlight's notifications off, or set them to show no banner. Not asked yet isn't off.
+    static func bannersBlocked(_ status: UNAuthorizationStatus, _ style: UNAlertStyle) -> Bool {
+        status == .denied || (status == .authorized && style == .none)
+    }
+    @Published var bannersOff = false  // macOS shows none of our banners: Settings › Autonomy says so
+    var readBannerBlocked: ((@escaping @Sendable (Bool) -> Void) -> Void)?  // tests swap in a probe; nil reads UNUserNotificationCenter
+    func readBannersOff() {
+        if let read = readBannerBlocked {
+            read { [weak self] off in DispatchQueue.main.async { self?.bannersOff = off } }
+            return
+        }
+        guard !uitest && !unittest && !selftest else { return }
+        UNUserNotificationCenter.current().getNotificationSettings { [weak self] s in
+            let off = Self.bannersBlocked(s.authorizationStatus, s.alertStyle)
+            DispatchQueue.main.async { self?.bannersOff = off }
+        }
+    }
     @Published var autonomy: AutonomyReport?
     @Published var autonomyNote = ""
     @Published var barHelpOpen = false  // Settings › Autonomy › Full send answers: the (?) popover
@@ -875,15 +902,43 @@ final class Core: ObservableObject {
     }
 
     func setGreenlightEvery(_ m: Int) {
+        guard m >= 0 else { return }  // -1 is "Custom", read-only
+        everyGen &+= 1
         greenlightEvery = m
-        ud.set(m, forKey: "greenlightEvery")
-        let note = { [weak self] (ok: Bool) in
-            DispatchQueue.main.async { self?.greenlightEveryNote = ok ? "" : "Couldn't save the schedule on \(host)." }
+        if everySaving { everyPending = m; return }
+        everySaving = true
+        saveGreenlightEvery(m)
+    }
+
+    private func saveGreenlightEvery(_ m: Int) {
+        let done = { [weak self] (saved: Bool, note: String) in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if saved {
+                    self.everyConfirmed = m
+                    ud.set(m, forKey: "greenlightEvery")
+                }
+                if let next = self.everyPending {
+                    self.everyPending = nil
+                    self.saveGreenlightEvery(next)
+                    return
+                }
+                self.everySaving = false
+                self.greenlightEveryNote = note
+                if !saved, let prev = self.everyConfirmed { self.greenlightEvery = prev }
+            }
         }
+        let failNote = "Couldn't save the schedule on \(host)."
         executor.run("\(py)/auto.py edit greenlight " + (m == 0 ? "--disabled" : "--enabled --schedule '*/\(m) * * * *'")) { [weak self] result in
-            guard Self.noAutomation(result) else { note(result.succeeded); return }
-            if m == 0 { note(true); return }
-            self?.executor.run("\(py)/auto.py add greenlight --orchestrator --schedule '*/\(m) * * * *'") { note($0.succeeded) }
+            guard Self.noAutomation(result) else { done(result.succeeded, result.succeeded ? "" : failNote); return }
+            if m == 0 { done(true, ""); return }
+            self?.executor.run("\(py)/auto.py add greenlight --orchestrator --schedule '*/\(m) * * * *'") { [weak self] added in
+                guard added.succeeded else { done(false, failNote); return }
+                guard !uitest else { done(true, ""); return }  // uitest runs in a sandboxed GREENLIGHT_HOME; never touch the Mac's real LaunchAgent
+                self?.executor.run("\(py)/auto.py install") { installed in
+                    done(true, installed.succeeded ? "" : "Saved the schedule, but couldn't start the timer on \(host).")
+                }
+            }
         }
     }
 

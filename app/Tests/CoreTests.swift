@@ -1168,38 +1168,124 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
         }
         done(RPCResult(stdout: "{}", exitCode: 0))
     }
-    // 11b. A host where the scan was never scheduled: Off, and picking an interval schedules it
-    var autoCmds = [String](), scheduled = false
+    // 11b. A host where the scan was never scheduled: Off, and picking an interval schedules it (and installs the timer)
+    var autoCmds = [String](), scheduled = false, addFails = false, installFails = false
+    var holdFirstEdit = false, heldEditDone: ((RPCResult) -> Void)?
     let noSuch = RPCResult(stderrTail: "greenlight: no such automation", exitCode: 1)
     let everyC = Core(session: -9012)
     everyC.executor = CfgExec { cmd, _, _, done in
         autoCmds.append(cmd)
-        if cmd.contains("auto.py add") { scheduled = true }
-        done(scheduled || cmd.contains("auto.py add") ? RPCResult(stdout: #"{"schedule":"0 3 * * *","enabled":true}"#, exitCode: 0) : noSuch)
+        if holdFirstEdit && cmd.contains("auto.py edit") {
+            holdFirstEdit = false; heldEditDone = done; return
+        }
+        if cmd.contains("auto.py add") {
+            if addFails { done(RPCResult(stderrTail: "disk full", exitCode: 1)); return }
+            scheduled = true; done(RPCResult(stdout: "{}", exitCode: 0)); return
+        }
+        if cmd.contains("auto.py install") {
+            done(installFails ? RPCResult(stderrTail: "no systemd", exitCode: 1) : RPCResult(stdout: "ok", exitCode: 0)); return
+        }
+        done(scheduled ? RPCResult(stdout: #"{"schedule":"0 3 * * *","enabled":true}"#, exitCode: 0) : noSuch)
     }
-    everyC.greenlightEvery = 30
+    everyC.greenlightEvery = 30; ud.set(30, forKey: "greenlightEvery")
     everyC.loadGreenlightEvery()
     let freshOff = spin(until: { !everyC.greenlightEveryLoading }) && everyC.greenlightEvery == 0 && everyC.greenlightEveryNote.isEmpty
+        && (ud.object(forKey: "greenlightEvery") as? Int) == 0
     autoCmds = []; everyC.setGreenlightEvery(0)
-    let offAdds = autoCmds.contains { $0.contains("auto.py add") }
-    autoCmds = []; everyC.setGreenlightEvery(15)
-    let added = autoCmds.last?.hasSuffix("auto.py add greenlight --orchestrator --schedule '*/15 * * * *'") == true
+    var offDrained = false; DispatchQueue.main.async { offDrained = true }
+    let offAdds = spin(until: { offDrained }) && autoCmds.contains { $0.contains("auto.py add") || $0.contains("auto.py install") }
+    autoCmds = []; everyC.setGreenlightEvery(-1)
+    let customNoop = autoCmds.isEmpty && everyC.greenlightEveryNote.isEmpty
+    // Failed add reverts greenlightEvery and keeps ud at 0
+    addFails = true; autoCmds = []; everyC.setGreenlightEvery(15)
+    let addFailReverts = spin(until: { everyC.greenlightEveryNote.hasPrefix("Couldn't save") })
+        && everyC.greenlightEvery == 0 && (ud.object(forKey: "greenlightEvery") as? Int) == 0
+    addFails = false
+    // Rapid 15 -> Off on a fresh host serializes so Off disables the newly added automation
+    holdFirstEdit = true; autoCmds = []; everyC.setGreenlightEvery(15); everyC.setGreenlightEvery(0)
+    heldEditDone?(noSuch); heldEditDone = nil
+    let raceOff = spin(until: {
+        autoCmds.last?.hasSuffix("auto.py edit greenlight --disabled") == true
+            && (ud.object(forKey: "greenlightEvery") as? Int) == 0
+            && everyC.greenlightEveryNote.isEmpty
+    }) && everyC.greenlightEvery == 0
+        && autoCmds.contains { $0.hasSuffix("auto.py add greenlight --orchestrator --schedule '*/15 * * * *'") }
+        && autoCmds.contains { $0.hasSuffix("auto.py install") }
+    // Install failure after add keeps the saved interval and surfaces the timer error
+    scheduled = false; installFails = true; autoCmds = []; everyC.setGreenlightEvery(15)
+    let installWarn = spin(until: { everyC.greenlightEveryNote.contains("couldn't start the timer") })
+        && everyC.greenlightEvery == 15 && (ud.object(forKey: "greenlightEvery") as? Int) == 15
+    installFails = false
     everyC.loadGreenlightEvery()
     let custom = spin(until: { !everyC.greenlightEveryLoading }) && everyC.greenlightEvery == -1
-    check("core: with no scan scheduled the picker says Off, an interval adds one, and another kind of schedule isn't shown as an interval",
-          freshOff && !offAdds && added && custom && everyC.greenlightEveryNote.isEmpty
-          && Core.everyMinutes("*/5 * * * *") == 5 && Core.everyMinutes("*/5 3 * * *") == nil && Core.everyMinutes("*/5-9 * * * *") == nil)
-    try? FileManager.default.removeItem(at: everyC.transcriptFile); try? FileManager.default.removeItem(at: everyC.questionsURL)
+    let cronOk = Core.everyMinutes("*/5 * * * *") == 5 && Core.everyMinutes(" */15  * * * * ") == 15
+        && Core.everyMinutes("*/60 * * * *") == 60 && Core.everyMinutes("0 * * * *") == 60
+        && Core.everyMinutes("*/0 * * * *") == nil && Core.everyMinutes("*/45 * * * *") == nil
+        && Core.everyMinutes("*/90 * * * *") == nil && Core.everyMinutes("*/5 3 * * *") == nil
+        && Core.everyMinutes("*/5-9 * * * *") == nil && Core.everyMinutes("0 3 * * *") == nil
+    check("core: with no scan scheduled the picker says Off, caches 0, serializes add+install, guards Custom, and parses only uniform intervals",
+          freshOff && !offAdds && customNoop && addFailReverts && raceOff && installWarn && custom && everyC.greenlightEveryNote.isEmpty && cronOk)
     let sshHome = FileManager.default.temporaryDirectory.appendingPathComponent("ssh-\(UUID().uuidString)")
     let made = ensureSshConfig(home: sshHome.path)
     let modeOf = { (p: String) in (try? FileManager.default.attributesOfItem(atPath: p))?[.posixPermissions] as? Int }
+    let createdBeforeWrite = FileManager.default.fileExists(atPath: made)
+        && modeOf(made) == 0o600 && modeOf(sshHome.appendingPathComponent(".ssh").path) == 0o700
     try? "Host box\n".write(toFile: made, atomically: false, encoding: .utf8)
-    check("hosts: Edit ~/.ssh/config makes a missing file for this user only, and leaves one that's there",
-          modeOf(made) == 0o600 && modeOf(sshHome.appendingPathComponent(".ssh").path) == 0o700
-          && ensureSshConfig(home: sshHome.path) == made && (try? String(contentsOfFile: made, encoding: .utf8)) == "Host box\n")
+    let preserved = ensureSshConfig(home: sshHome.path) == made && (try? String(contentsOfFile: made, encoding: .utf8)) == "Host box\n"
     try? FileManager.default.removeItem(at: sshHome)
-    check("notifications: Settings says banners are off when they're denied or set to None, not before macOS has asked",
-          bannersBlocked(.denied, .banner) && bannersBlocked(.authorized, .none) && !bannersBlocked(.authorized, .banner) && !bannersBlocked(.notDetermined, .none))
+    let linkHome = FileManager.default.temporaryDirectory.appendingPathComponent("ssh-link-\(UUID().uuidString)")
+    let linkDir = linkHome.appendingPathComponent(".ssh")
+    let linkTarget = linkHome.appendingPathComponent("missing-target")
+    try? FileManager.default.createDirectory(at: linkDir, withIntermediateDirectories: true)
+    try? FileManager.default.createSymbolicLink(atPath: linkDir.appendingPathComponent("config").path, withDestinationPath: linkTarget.path)
+    _ = ensureSshConfig(home: linkHome.path)
+    let danglingUntouched = !FileManager.default.fileExists(atPath: linkTarget.path)
+        && (try? FileManager.default.destinationOfSymbolicLink(atPath: linkDir.appendingPathComponent("config").path)) == linkTarget.path
+    try? FileManager.default.removeItem(at: linkHome)
+    check("hosts: Edit ~/.ssh/config creates a missing file atomically (0600/0700), leaves existing files, and never follows dangling symlinks",
+          createdBeforeWrite && preserved && danglingUntouched)
+    // Notifications: helper + real Settings › Autonomy SwiftUI view (.onAppear & didBecomeActiveNotification)
+    struct AutonomyHost: View {
+        @ObservedObject var c: Core
+        var body: some View { VStack(alignment: .leading) { SettingsView(c: c).autonomyPane }.frame(width: 640) }
+    }
+    NSApp.finishLaunching()
+    let autAx = AXUIElementCreateApplication(getpid())
+    let autEnh = "AXEnhancedUserInterface" as CFString
+    AXUIElementSetAttributeValue(autAx, autEnh, kCFBooleanTrue)
+    defer { AXUIElementSetAttributeValue(autAx, autEnh, kCFBooleanFalse) }
+    var blockedNow = true, bannerReads = 0
+    everyC.bannersOff = false
+    everyC.readBannerBlocked = { done in bannerReads += 1; done(blockedNow) }
+    func hasBannerButton(_ node: AnyObject) -> Bool {
+        if let b = node as? NSButton, b.title == "Open System Settings" { return true }
+        if node.accessibilityRole?() == .button,
+           node.accessibilityTitle?() == "Open System Settings" || node.accessibilityLabel?() == "Open System Settings" { return true }
+        if let v = node as? NSView, v.subviews.contains(where: { hasBannerButton($0) }) { return true }
+        return ((node.accessibilityChildren?() as? [AnyObject]) ?? []).contains(where: { hasBannerButton($0) })
+    }
+    let autHost = NSHostingView(rootView: AutonomyHost(c: everyC))
+    let autWin = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 680, height: 640), styleMask: [.titled], backing: .buffered, defer: false)
+    autWin.contentView = autHost
+    autWin.orderBack(nil)
+    defer { autWin.orderOut(nil) }
+    autHost.layoutSubtreeIfNeeded()
+    let shownOnAppear = spin(until: {
+        autHost.layoutSubtreeIfNeeded()
+        return bannerReads >= 1 && everyC.bannersOff && hasBannerButton(autHost)
+    })
+    blockedNow = false
+    let beforeActive = bannerReads
+    NotificationCenter.default.post(name: NSApplication.didBecomeActiveNotification, object: NSApp)
+    let clearedOnActive = spin(until: {
+        autHost.layoutSubtreeIfNeeded()
+        return bannerReads > beforeActive && !everyC.bannersOff && !hasBannerButton(autHost)
+    })
+    try? FileManager.default.removeItem(at: everyC.transcriptFile); try? FileManager.default.removeItem(at: everyC.questionsURL)
+    check("notifications: Settings › Autonomy reads banner status on appear and activation, and shows the System Settings button when blocked",
+          Core.bannersBlocked(.denied, .banner) && Core.bannersBlocked(.authorized, .none)
+          && !Core.bannersBlocked(.authorized, .banner) && !Core.bannersBlocked(.notDetermined, .none)
+          && shownOnAppear && clearedOnActive)
 
     let rsCfg = RulesStore(executor: cfgExec)
     rsCfg.targetHost = "devbox.example"
