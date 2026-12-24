@@ -208,10 +208,10 @@ private func questionJSON(id: String = "q-1", seen: String = "v1", text: String 
             {"messages":[{"id":"d:1","kind":"you","text":"Hi","at":1700000000,"about":"","lost":null,"decided":null,"reply":
               {"turn":"0a","rev":4,"state":"running","text":"Looking","status":"Reading","steps":[{"title":"Read the board","ok":null}],"options":["Yes"],
                "approvals":[{"id":"b1","tool":"Bash","what":"ls","held":false}]}},
-             {"id":"d:2","kind":"you","text":"Hi","at":1700000001,"about":"","lost":"unsure","decided":null,"reply":null}]}
+             {"id":"d:2","kind":"you","text":"Hi","at":1700000001,"about":"","lost":"unsure","decided":null,"why":"Nothing ran.","reply":null}]}
             """.utf8))
         #expect(page.messages[0].reply?.over == false && page.messages[0].reply?.approvals.first?.what == "ls")
-        #expect(page.messages[1].lost == "unsure" && page.messages[1].reply == nil)
+        #expect(page.messages[1].lost == "unsure" && page.messages[1].why == "Nothing ran." && page.messages[0].why == nil && page.messages[1].reply == nil)
     }
 
     @Test func chiefsWordsKeepTheirShape() {

@@ -203,6 +203,18 @@ class Control:
         """Let a reply told to "please wait" finish."""
         (self.claude / "go").touch()
 
+    def unsure(self, text, **_):
+        """A message the host went down on as it started Chief."""
+        import phone_chief  # noqa: PLC0415
+        with phone_chief._thread() as doc:
+            doc["messages"].append({"id": "x:unsure-1", "kind": "you", "text": text, "at": time.time(), "starting": True})
+
+    def limit(self, **_):
+        """Chief turns down what's approved next: its approvals are gone."""
+        import phone_chief  # noqa: PLC0415
+        for f in phone_chief.folder().glob("approvals*.json"):
+            f.write_text("{}", encoding="utf-8")
+
     def code(self, **_):
         return {"url": f"http://127.0.0.1:{self.port}", "code": self.phone_api.new_code()}
 

@@ -5,18 +5,20 @@ struct Chief: View {
     @Environment(Store.self) private var store
     let pair: () -> Void
     @AppStorage("chief-host") private var chosen = ""
-    @State private var words = ""
+    @State private var words: [URL: String] = [:]   // what you're writing, to each host's Chief
+    @State private var unsure: [URL: Saying] = [:]  // sent, with no word back: the same again keeps its id
 
     var body: some View {
         let host = store.hosts.first { $0.id.absoluteString == chosen } ?? store.hosts.first
         Group {
-            if let host { Talk(host: host, words: $words, chosen: $chosen, pair: pair).id(host.id) } else { none }
+            if let host { Talk(host: host, words: Binding { words[host.id] ?? "" } set: { words[host.id] = $0 }, unsure: $unsure[host.id], chosen: $chosen, pair: pair).id(host.host) } else { none }
         }
         .background(Color.canvas)
         .toolbarTitleDisplayMode(.inline)
         .onChange(of: store.draft, initial: true) {
             guard let d = store.draft else { return }
-            (chosen, words, store.draft) = (d.host.absoluteString, words.isEmpty ? d.text : words + "\n\n" + d.text, nil)
+            let mine = words[d.host] ?? ""
+            (chosen, words[d.host], store.draft) = (d.host.absoluteString, mine.isEmpty ? d.text : mine + "\n\n" + d.text, nil)
         }
     }
 
@@ -37,14 +39,16 @@ private struct Talk: View {
     @Environment(\.scenePhase) private var phase
     let host: Store.HostState
     @Binding var words: String
+    @Binding var unsure: Saying?
     @Binding var chosen: String
     let pair: () -> Void
     @State private var lines: [ChatLine]?
     @State private var etag: String?
     @State private var note: String?
     @State private var going: Saying?       // on its way
-    @State private var unsure: Saying?      // sent, with no word back: the same again keeps its id
+    @State private var trouble: Trouble?    // why the conversation couldn't be read
     @State private var deciding = false
+    @State private var undecided: Decision? // sent, with no word back
     @State private var clearing = false
     @State private var beat = 0             // goes up to look at once, not at the next refresh
 
@@ -55,11 +59,11 @@ private struct Talk: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: DS.Space.s24) {
-                if let t = host.trouble { TroubleRow(host: host, trouble: t, pair: pair) }
+                if let t = host.trouble { TroubleRow(host: host, trouble: t, pair: pair) } else if lines == nil, let trouble { problem(trouble) }
                 if let lines {
                     if lines.isEmpty { empty }
                     ForEach(lines) { l in line(l, last: l.id == lines.last?.id) }
-                } else if host.trouble == nil { Skeleton() }
+                } else if host.trouble == nil, trouble == nil { Skeleton() }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(DS.Space.s16)
@@ -69,7 +73,7 @@ private struct Talk: View {
         .scrollDismissesKeyboard(.interactively)
         .safeAreaInset(edge: .bottom) {
             if host.trouble != .unpaired {
-                Composer(prompt: "Ask Chief", words: $words, note: note, going: going != nil, stop: running == nil ? nil : { act("Couldn't stop it. Try again.") { h throws(Trouble) in try await API.chief(h, "stop") } }) {
+                Composer(prompt: "Ask Chief", words: $words, note: note, going: going != nil, stop: running == nil ? nil : { act("stop", "Couldn't stop it. Try again.") }) {
                     Task { await send(words) }
                 }
             }
@@ -77,7 +81,7 @@ private struct Talk: View {
         .safeAreaInset(edge: .top) { head }
         .toolbar(.hidden, for: .navigationBar)
         .confirmationDialog("Start over with Chief?", isPresented: $clearing, titleVisibility: .visible) {
-            Button("Start over", role: .destructive) { act("Couldn't start over. Try again.") { h throws(Trouble) in try await API.chief(h, "clear") } }
+            Button("Start over", role: .destructive) { act("clear", "Couldn't start over. Try again.") }
         } message: { Text("This conversation is forgotten on \(host.host.name). Your goals and workspaces stay as they are.") }
         .task(id: Beat(phase: phase, beat: beat)) {
             guard phase == .active else { return }
@@ -89,6 +93,10 @@ private struct Talk: View {
         .onChange(of: running == nil) { was, over in
             if !was, over, let said = lines?.last?.reply?.text { AccessibilityNotification.Announcement("Chief: \(said)").post() }
         }
+    }
+
+    @ViewBuilder private func problem(_ t: Trouble) -> some View {
+        if case .refused(let why) = t { Note(words: why) } else { TroubleRow(host: host, trouble: t, pair: pair) }
     }
 
     private var head: some View {
@@ -154,15 +162,17 @@ private struct Talk: View {
                 .accessibilityElement(children: .combine)
                 .accessibilityLabel("You: \(l.text)")
             }
-            if let lost = l.lost { missing(l, sure: lost == "failed", last: last) }
+            if l.lost != nil { missing(l, last: last) }
             if let r = l.reply { reply(r, l, last: last) }
         }
     }
 
-    private func missing(_ l: ChatLine, sure: Bool, last: Bool) -> some View {
+    private func missing(_ l: ChatLine, last: Bool) -> some View {
         VStack(alignment: .leading, spacing: DS.Space.s8) {
-            Fact(icon: "alert", words: sure ? "Chief couldn't be started for this." : "\(host.host.name) restarted before Chief got this, so it may not have.")
-            if last, l.kind == "you" { Button("Send again") { Task { await send(l.text) } }.buttonStyle(.ds(.secondary)).disabled(going != nil) }
+            Fact(icon: "alert", words: "\(host.host.name) stopped before Chief confirmed this, so it may not have arrived.")
+            if last, l.kind != "allowed" {  // you ask for it twice here, so it's a message of its own
+                Button("Send again") { Task { await send(l.about.isEmpty ? l.text : "My answer to “\(l.about)”: \(l.text)", again: true) } }.buttonStyle(.ds(.secondary)).disabled(going != nil)
+            }
         }
     }
 
@@ -190,18 +200,20 @@ private struct Talk: View {
         }
     }
 
-    /// What Chief was refused. Allowing covers exactly what's shown, once.
+    /// What Chief was refused. Allowing runs a command once, and covers a read or a site for that one reply.
     @ViewBuilder private func approvals(_ all: [Turn.Approval], _ l: ChatLine, last: Bool) -> some View {
         let open = all.filter { !$0.held }
         VStack(alignment: .leading, spacing: DS.Space.s12) {
             Text(open.isEmpty ? "Chief can't do this from your phone" : "Chief needs your OK").type(DS.TypeRole.titleSm).foregroundStyle(Color.ink)
             ForEach(all, id: \.id) { a in
                 VStack(alignment: .leading, spacing: DS.Space.s4) {
+                    Text(a.tool == "Bash" ? "Run a command" : a.tool).type(DS.TypeRole.bodyCopy).foregroundStyle(Color.muted)
                     Text(a.what).type(DS.TypeRole.code).monospaced().foregroundStyle(Color.ink).textSelection(.enabled)
                         .padding(DS.Space.s8).frame(maxWidth: .infinity, alignment: .leading).background(Color.sunken, in: .rect(cornerRadius: DS.Radius.sm))
                     if a.held { Text("This stays on your Mac: ask Chief there.").type(DS.TypeRole.bodyCopy).foregroundStyle(Color.muted) }
                 }
             }
+            if let why = l.why { Note(words: why) }
             if let d = l.decided {
                 Fact(icon: d == "allowed" ? "check" : "close", words: d == "allowed" ? "Allowed once" : "Denied")
             } else if last, !open.isEmpty {
@@ -220,8 +232,14 @@ private struct Talk: View {
     // ---- talking to the host
 
     private func refresh() async {
-        guard let new = try? await API.chief(host.host, etag: etag), !Task.isCancelled else { return }
-        (lines, etag) = (new.0.messages, new.etag)
+        do throws(Trouble) {
+            let new = try await API.chief(host.host, etag: etag)
+            guard !Task.isCancelled else { return }
+            if let new { (lines, etag) = (new.0.messages, new.etag) }
+            trouble = nil
+        } catch {
+            if !Task.isCancelled { trouble = error }
+        }
     }
 
     /// The reply as it's written: the host answers each time there's more.
@@ -238,10 +256,10 @@ private struct Talk: View {
         }
     }
 
-    private func send(_ text: String) async {
+    private func send(_ text: String, again: Bool = false) async {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard going == nil, !text.isEmpty else { return }
-        let m = unsure.flatMap { $0.text == text ? $0 : nil } ?? Saying(text: text)
+        let m = again ? Saying(text: text) : unsure.flatMap { $0.text == text ? $0 : nil } ?? Saying(text: text)
         (going, note) = (m, nil)
         defer { going = nil }
         do throws(Trouble) {
@@ -256,9 +274,15 @@ private struct Talk: View {
     }
 
     private func decide(_ l: ChatLine, _ open: [Turn.Approval], _ yes: Bool) {
+        let new = Decision(asked: l.id, ids: open.map(\.id), allow: yes)
+        let d = undecided.flatMap { $0.same(new) ? $0 : nil } ?? new
         deciding = true
         Task {
-            do throws(Trouble) { note = try await API.chief(host.host, "decide", Decision(asked: l.id, ids: open.map(\.id), allow: yes)) } catch {
+            do throws(Trouble) {
+                note = try await API.chief(host.host, "decide", d)
+                undecided = nil
+            } catch {
+                undecided = d
                 note = said(error, "your answer may not have arrived. This shows it once it has.")
             }
             await refresh()
@@ -267,9 +291,10 @@ private struct Talk: View {
         }
     }
 
-    private func act(_ otherwise: String, _ what: @escaping (Host) async throws(Trouble) -> String?) {
+    /// "stop" or "clear".
+    private func act(_ op: String, _ otherwise: String) {
         Task {
-            do throws(Trouble) { note = try await what(host.host) } catch { note = otherwise }
+            do throws(Trouble) { note = try await API.chief(host.host, op) } catch { note = otherwise }
             etag = nil
             beat += 1
         }

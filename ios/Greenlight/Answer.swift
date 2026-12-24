@@ -8,6 +8,7 @@ struct Answer: View {
     @State private var chosen: String?
     @State private var visible = false
     @State private var words = ""
+    @State private var moved = false    // the question changed under your own words: you say once more that they still fit
 
     var body: some View {
         let asked = store.asked.first { $0.id == id }
@@ -26,7 +27,7 @@ struct Answer: View {
         .onAppear { visible = true }
         .onDisappear { visible = false }
         .onChange(of: asked?.q.seen) { was, now in
-            if was != nil, now != nil { chosen = nil }  // its answers may mean something else now
+            if was != nil, now != nil { (chosen, moved) = (nil, !words.isEmpty) }  // its answers may mean something else now
         }
         .onChange(of: stale) { _, now in
             if now { chosen = nil }
@@ -84,7 +85,7 @@ struct Answer: View {
         WordsField(prompt: "Or answer in your own words", words: $words)
             .background(Color.surface, in: .rect(cornerRadius: DS.Radius.lg))
             .overlay(RoundedRectangle(cornerRadius: DS.Radius.lg).strokeBorder(Color.edge))
-            .onChange(of: words) { if !words.isEmpty { chosen = nil } }
+            .onChange(of: words) { if !words.isEmpty { chosen = nil } else { moved = false } }
     }
 
     @ViewBuilder private func choice(_ o: Question.Option, disabled: Bool) -> some View {
@@ -117,14 +118,16 @@ struct Answer: View {
     }
 
     private func send(_ a: Store.Asked, stale: Bool) -> some View {
-        let going = store.sending[a.id]?.text, typed = words.trimmingCharacters(in: .whitespacesAndNewlines), text = chosen ?? (typed.isEmpty ? nil : typed)
+        let going = store.sending[a.id]?.text, typed = a.q.typed_held == nil ? words.trimmingCharacters(in: .whitespacesAndNewlines) : ""
+        let text = chosen ?? (typed.isEmpty ? nil : typed), ask = moved && chosen == nil && text != nil
         return Button {
             guard let text else { return }
+            if ask { return moved = false }
             Task { if await store.answer(a, text), visible { dismiss() } }
         } label: {
             HStack(spacing: DS.Space.s8) {
                 if going != nil { ProgressView() }
-                Text(going ?? chosen ?? (text == nil ? "Choose an answer" : "Send your answer")).lineLimit(2)
+                Text(going ?? chosen ?? (text == nil ? "Choose an answer" : ask ? "The question changed. Keep my answer" : "Send your answer")).lineLimit(2)
             }
         }
         .buttonStyle(.ds(.primary))

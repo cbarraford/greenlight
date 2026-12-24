@@ -119,8 +119,9 @@ struct Message: Encodable, Sendable {
 /// One of your messages to Chief and its reply (scripts/phone_chief.py). kind: "you", "answer" (to a question) or "allowed".
 struct ChatLine: Codable, Identifiable, Hashable, Sendable {
     let id: String, kind: String, text: String, at: Double, about: String
-    let lost: String?       // "unsure" or "failed": it may not, or didn't, reach Chief
+    let lost: String?       // "unsure": it may not have reached Chief
     let decided: String?    // "allowed" or "denied": what its reply asked for
+    var why: String?        // why nothing came of allowing it: it can be allowed again
     var reply: Turn?
 }
 
@@ -135,7 +136,11 @@ struct Turn: Codable, Hashable, Sendable {
 
 /// The host takes an `id` once, so sending one again after a lost reply is safe.
 struct Saying: Encodable, Sendable { var id = UUID().uuidString; let text: String }
-struct Decision: Encodable, Sendable { var id = UUID().uuidString; let asked: String, ids: [String], allow: Bool }
+struct Decision: Encodable, Sendable {
+    var id = UUID().uuidString
+    let asked: String, ids: [String], allow: Bool
+    func same(_ o: Decision) -> Bool { (asked, ids, allow) == (o.asked, o.ids, o.allow) }
+}
 
 /// When Greenlight holds what would interrupt you, as every host keeps it (scripts/away.py). The newest edit, by `at`, wins.
 struct Away: Codable, Equatable, Sendable {

@@ -129,9 +129,60 @@ def test_a_dead_runner_is_said_so(srv, chief):  # noqa: F811
 
 def test_chief_not_starting_is_said_so(srv, chief, monkeypatch):  # noqa: F811
     token = paired(srv)
+    with monkeypatch.context() as m:
+        m.setattr(phone_chief, "CHAT", chief / "missing.py")
+        r = say(srv, token, "Hi", "message-1")
+    assert (r.code, r.doc["did"], messages(srv, token)) == (503, "failed", [])
+    assert say(srv, token, "Hi", "message-1").doc["did"] == "sent"  # the phone never heard it failed, and sends the same again
+    assert settled(srv, token)["text"] == "Hi" and len(heard(chief)) == 1
+
+
+def test_a_start_that_never_answers_is_unsure_and_not_sent_twice(srv, chief, monkeypatch):  # noqa: F811
+    token, slow = paired(srv), chief / "slow.py"
+    slow.write_text("import time; time.sleep(30)")
+    monkeypatch.setattr(phone_chief, "CHAT", slow)
+    monkeypatch.setattr(phone_chief, "START_SECS", 0.5)
+    for _ in range(2):
+        assert say(srv, token, "Hi", "message-1").code == 200
+    assert [m["lost"] for m in messages(srv, token)] == ["unsure"]
+
+
+@pytest.mark.parametrize("raw", ["", '{"messages": [', "[]", '{"messages": 3}', '{"messages": null}', '{"messages": [{"id": "x"}]}', '{"ids": {}}'])
+def test_a_broken_conversation_file_starts_over(srv, chief, raw):  # noqa: F811
+    token = paired(srv)
+    phone_chief.folder().mkdir(parents=True, exist_ok=True)
+    (phone_chief.folder() / "thread.json").write_text(raw)
+    assert messages(srv, token) == messages(srv, token) == []
+    assert len(list(phone_chief.folder().glob("thread.json.unreadable-*"))) == (raw not in ("", "[]"))  # what was there is kept, once
+    assert say(srv, token, "Hi", "message-1").code == 200 and settled(srv, token)["text"] == "Hi"
+
+
+def test_stop_ends_the_reply(srv, chief):  # noqa: F811
+    token = paired(srv)
+    say(srv, token, "please wait", "message-1")
+    while not settled(srv, token, "running")["reply"]["text"]:
+        time.sleep(0.02)
+    assert call(srv, "POST", "/v1/chief/stop", {}, token).doc == {"did": "stopped"}
+    assert settled(srv, token, "failed")["reply"]["text"] == "Stopped"
+
+
+def test_stop_and_clear_say_when_they_failed(srv, chief, monkeypatch):  # noqa: F811
+    token = paired(srv)
+    say(srv, token, "Hi", "message-1")
+    settled(srv, token)
     monkeypatch.setattr(phone_chief, "CHAT", chief / "missing.py")
-    r = say(srv, token, "Hi", "message-1")
-    assert (r.code, r.doc["did"], messages(srv, token)[0]["lost"]) == (503, "failed", "failed")
+    for op in ("stop", "clear"):
+        r = call(srv, "POST", f"/v1/chief/{op}", {}, token)
+        assert (r.code, r.doc["did"]) == (503, "failed")
+    assert len(messages(srv, token)) == 1  # Chief still remembers it, so the phone shows it
+
+
+def test_a_wait_ends_with_its_turn(srv, chief):  # noqa: F811
+    token = paired(srv)
+    say(srv, token, "Hi", "message-1")
+    r, t0 = settled(srv, token)["reply"], time.monotonic()
+    assert call(srv, "GET", f"/v1/chief/turns/{r['turn']}?after={r['rev']}", token=token).doc["state"] == "done"
+    assert time.monotonic() - t0 < 10  # not the whole 20 seconds
 
 
 def decide(srv, token, mid, asked, ids, allow):  # noqa: F811
@@ -153,7 +204,43 @@ def test_an_approval_runs_what_was_shown_once(srv, chief):  # noqa: F811
     assert "hello-from-run" in heard(chief)[1][0].split("its output below")[1]  # it ran, and Chief was told what it printed
     assert decide(srv, token, "approve-1", m["id"], [item["id"]], True).code == 200 and len(heard(chief)) == 2  # a retry
     assert decide(srv, token, "approve-2", m["id"], [item["id"]], True).code == 409  # the other phone, too late
-    assert not (phone_chief.folder().parent / "chief-allow.json").exists()  # `always` is not the phone's to say
+    assert not (phone_chief.folder().parent / "chat-allow.json").exists()  # `always` is not the phone's to say
+
+
+def test_an_approval_that_could_not_start_can_be_given_again(srv, chief, monkeypatch):  # noqa: F811
+    token = paired(srv)
+    say(srv, token, "add a task", "message-1")
+    m = settled(srv, token)
+    ids = [m["reply"]["approvals"][0]["id"]]
+    with monkeypatch.context() as c:
+        c.setattr(phone_chief, "CHAT", chief / "missing.py")
+        assert decide(srv, token, "approve-1", m["id"], ids, True).doc["did"] == "failed"
+    assert [x["decided"] for x in messages(srv, token)] == [None]
+    with monkeypatch.context() as c:
+        c.setattr(phone_chief, "_running", lambda doc: True)
+        assert decide(srv, token, "approve-1", m["id"], ids, True).doc["did"] == "busy"
+    assert decide(srv, token, "approve-1", m["id"], ids, True).code == 200
+    assert settled(srv, token)["kind"] == "allowed" and len(heard(chief)) == 2
+
+
+def test_an_approval_chief_turned_down_is_asked_again_with_why(srv, chief):  # noqa: F811
+    token = paired(srv)
+    say(srv, token, "add a task", "message-1")
+    m = settled(srv, token)
+    ids = [m["reply"]["approvals"][0]["id"]]
+    store = next(phone_chief.folder().glob("approvals*.json"))
+    kept = store.read_text()
+    store.write_text("{}")  # chat.py knows no such approval: it runs nothing
+    assert decide(srv, token, "approve-1", m["id"], ids, True).code == 200
+    end = time.monotonic() + 20
+    while time.monotonic() < end and not (last := messages(srv, token)[-1])["why"]:
+        time.sleep(0.05)
+    assert last["id"] == m["id"] and last["decided"] is None and "expired" in last["why"] and len(heard(chief)) == 1
+    store.write_text(kept)
+    while phone_chief._running(phone_chief._load(phone_chief.folder() / "thread.json")):
+        time.sleep(0.05)
+    assert decide(srv, token, "approve-1", m["id"], ids, True).code == 200
+    assert settled(srv, token)["kind"] == "allowed" and messages(srv, token)[0]["why"] is None
 
 
 def test_a_denial_reaches_chief_with_the_next_message(srv, chief):  # noqa: F811
@@ -208,6 +295,15 @@ def test_marks_for_the_mac_are_left_out(raw, live, words, options):
 
 # ---- answers Chief acts on
 
+def relayed(q, secs=20):
+    """Run the relay, as the server does, until a model has the answer."""
+    end = time.monotonic() + secs
+    while rec_of(q["id"])["chief"] != {"state": "sent"}:
+        assert time.monotonic() < end, "never handed over"
+        phone_chief.relay()
+        time.sleep(0.05)
+
+
 def test_your_own_words_go_to_chief_once(srv, chief):  # noqa: F811
     q, token, other = ask(), paired(srv), paired(srv, "Other")
     shown = listed(srv, token)[0]
@@ -216,13 +312,14 @@ def test_your_own_words_go_to_chief_once(srv, chief):  # noqa: F811
     assert (r.code, r.doc["did"]) == (200, "chief") and send(srv, token, shown, "Only the lint job").doc == r.doc
     assert send(srv, other, shown, "Something else").code == 409 and listed(srv, token) == []
     assert rec_of(q["id"])["chief"] == {"state": "waiting"}
-    assert phone_chief.relay() and rec_of(q["id"])["chief"] == {"state": "sent"}
+    relayed(q)
     m = settled(srv, token)
     assert (m["kind"], m["text"], m["about"]) == ("answer", "Only the lint job", q["question"])
     assert q["question"] in heard(chief)[0][0] and "Only the lint job" in heard(chief)[0][0]
     with decisions.book() as recs:  # the server died between Chief's turn and this mark
         recs[0]["chief"] = {"state": "waiting"}
-    assert phone_chief.relay() and len(messages(srv, token)) == 1
+    relayed(q)
+    assert len(messages(srv, token)) == 1 and len(heard(chief)) == 1
 
 
 def test_an_answer_waits_for_chief_to_be_free(srv, chief):  # noqa: F811
@@ -230,10 +327,64 @@ def test_an_answer_waits_for_chief_to_be_free(srv, chief):  # noqa: F811
     say(srv, token, "please wait", "message-1")
     settled(srv, token, "running")
     send(srv, token, listed(srv, token)[0], "Only the lint job")
-    assert not phone_chief.relay() and rec_of(q["id"])["chief"] == {"state": "waiting"}
+    phone_chief.relay()
+    assert rec_of(q["id"])["chief"] == {"state": "waiting"} and len(messages(srv, token)) == 1
     (chief / "go").touch()
     settled(srv, token)
-    assert phone_chief.relay() and rec_of(q["id"])["chief"] == {"state": "sent"}
+    relayed(q)
+
+
+def test_an_answer_waits_for_an_open_approval(srv, chief, monkeypatch):  # noqa: F811
+    """Starting on the answer would take away the OK Chief waits for."""
+    q, token = ask(), paired(srv)
+    say(srv, token, "add a task", "message-1")
+    m = settled(srv, token)
+    send(srv, token, listed(srv, token)[0], "Only the lint job")
+    phone_chief.relay()
+    assert len(messages(srv, token)) == 1 and rec_of(q["id"])["chief"] == {"state": "waiting"}
+    with monkeypatch.context() as c:  # one nobody gave for an hour can't be given any more
+        c.setattr(phone_chief, "APPROVAL_TTL", 0)
+        with phone_chief._thread() as doc:
+            assert not phone_chief._asking(doc)
+    assert decide(srv, token, "denial-1", m["id"], [m["reply"]["approvals"][0]["id"]], False).code == 200
+    relayed(q)
+    assert settled(srv, token)["kind"] == "answer"
+
+
+def test_an_answer_no_model_could_take_is_tried_again(srv, chief, monkeypatch):  # noqa: F811
+    q, token = ask(), paired(srv)
+    send(srv, token, listed(srv, token)[0], "Only the lint job")
+    limits = phone_chief.folder().parent / "provider-limits.json"
+    until = time.time() + 3600
+    limits.write_text(json.dumps({h: {"until": until, "at": time.time()} for h in ("claude", "codex", "agy", "opencode", "pi", "gemini")}))
+    phone_chief.relay()
+    assert "usage limits" in settled(srv, token, "failed")["reply"]["text"]
+    phone_chief.relay()  # not at once
+    assert rec_of(q["id"])["chief"] == {"state": "waiting"} and len(messages(srv, token)) == 1 and heard(chief) == []
+    limits.unlink()
+    monkeypatch.setattr(phone_chief, "ANSWER_RETRY", 0)
+    relayed(q)
+    assert settled(srv, token)["kind"] == "answer" and len(messages(srv, token)) == len(heard(chief)) == 1
+
+
+def test_an_answer_you_stopped_is_not_tried_again(srv, chief):  # noqa: F811
+    q, token = ask(), paired(srv)
+    send(srv, token, listed(srv, token)[0], "Only the lint job")
+    phone_chief.relay()
+    phone_chief.stop()
+    relayed(q)
+    assert len(messages(srv, token)) == 1
+
+
+def test_an_answer_cut_off_as_it_started_is_not_said_twice(srv, chief):  # noqa: F811
+    q, token = ask(), paired(srv)
+    send(srv, token, listed(srv, token)[0], "Only the lint job")
+    mid = f"answer-{q['id']}-{rec_of(q['id'])['answered_ns']}"
+    with phone_chief._thread() as doc:
+        doc["ids"].append(mid)
+        doc["messages"].append({"id": mid, "kind": "answer", "text": "Only the lint job", "about": "It?", "at": 1, "starting": True})
+    relayed(q)
+    assert [m["lost"] for m in messages(srv, token)] == ["unsure"] and heard(chief) == []
 
 
 def test_an_answer_that_could_not_reach_chief_is_tried_again(srv, chief, monkeypatch):  # noqa: F811
@@ -244,7 +395,8 @@ def test_an_answer_that_could_not_reach_chief_is_tried_again(srv, chief, monkeyp
         with pytest.raises(OSError):
             phone_chief.relay()
     assert messages(srv, token) == [] and rec_of(q["id"])["chief"] == {"state": "waiting"}
-    assert phone_chief.relay() and settled(srv, token)["kind"] == "answer"
+    relayed(q)
+    assert settled(srv, token)["kind"] == "answer"
 
 
 def test_an_answer_no_tick_carries_out_goes_to_chief(srv, monkeypatch):  # noqa: F811
@@ -261,6 +413,8 @@ def test_an_answer_no_tick_carries_out_goes_to_chief(srv, monkeypatch):  # noqa:
 @pytest.mark.parametrize(("question", "options", "text"), [
     ("Merge it now?", ["Yes", "Leave it"], "Yes"),  # a plain yes to a merge
     ("Merge it now?", ["Yes", "Leave it"], "go ahead"),
+    ("Confirm merge of PR 42.", ["Yes", "Leave it"], "Yes"),  # it asks without a question mark
+    ("Sign off deploy to prod", ["Yes", "Leave it"], "Yes"),
     ("What next?", ["Sign it off", "Wait"], "the first one"),  # in words, what its button may not say
     ("What next?", ["Sign it off", "Wait"], "Sign it off"),
     ("What next?", ["Look again", "Wait"], "run gh pr merge 5"),

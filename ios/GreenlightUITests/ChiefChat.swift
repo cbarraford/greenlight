@@ -81,6 +81,77 @@ import XCTest
         XCTAssertEqual(try host.heard, 1)
     }
 
+    func testAMessageThatMayNotHaveArrivedCanBeSentAgain() throws {
+        try chief()
+        try host("unsure", ["text": "Is it green?"])
+        see(text("it may not have arrived"))
+        shot("chief-unsure")
+        app.buttons["Send again"].tap()
+        see(app.buttons["Yes"])
+        XCTAssertEqual(try host.heard, 1)
+    }
+
+    func testAnApprovalThatCameToNothingIsAskedAgain() throws {
+        try chief()
+        write("Please add a task")
+        see(app.buttons["Allow once"])
+        try host("limit")
+        app.buttons["Allow once"].tap()
+        see(text("That approval expired"))
+        see(app.buttons["Allow once"])
+        shot("chief-approval-again")
+        XCTAssertEqual(try host.heard, 1)
+    }
+
+    func testPairingAgainPicksUpTheConversation() throws {
+        try chief()
+        write("Is it green?")
+        see(app.buttons["Yes"])
+        try host("revoke")
+        see(text("no longer knows this iPhone"))
+        try pair()
+        see(app.textFields["Ask Chief"].exists ? app.textFields["Ask Chief"] : app.textViews["Ask Chief"])
+        write("And now?")
+        see(text("You: And now?"))
+        try until("Chief heard it") { try host.heard == 2 }
+    }
+
+    func testAnswerIsHeldWhenItsQuestionChanges() throws {
+        let id = try host.ask("job")
+        launch()
+        try pair()
+        app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Details for'")).firstMatch.tap()
+        let field = app.textViews.firstMatch.exists ? app.textViews.firstMatch : app.textFields.firstMatch
+        see(field)
+        field.tap()
+        field.typeText("Only the lint job")
+        see(app.buttons["Send your answer"])
+        try host("change", ["id": id])
+        let keep = app.buttons["The question changed. Keep my answer"]
+        see(keep)
+        shot("answer-changed")
+        keep.tap()
+        XCTAssertEqual(try host.answers, [], "saying it still fits sends nothing")
+        app.buttons["Send your answer"].tap()
+        title("Nothing needs you")
+        XCTAssertEqual(try host.answers, ["Only the lint job, phone"])
+    }
+
+    func testWhatYouWriteStaysWithItsHost() throws {
+        try chief()
+        try pair(host2)
+        app.tabBars.buttons["Chief"].tap()
+        func field() -> XCUIElement { app.textViews.firstMatch.exists ? app.textViews.firstMatch : app.textFields.firstMatch }
+        func turn(_ from: String, to: String) { app.buttons["Host: \(from)"].tap(); app.buttons[to].tap(); see(app.buttons["Host: \(to)"]) }
+        see(app.buttons["Host: studio"])
+        field().tap()
+        field().typeText("Only for studio")
+        turn("studio", to: "mini")
+        XCTAssertFalse((field().value as? String ?? "").contains("Only for studio"))
+        turn("mini", to: "studio")
+        XCTAssertTrue((field().value as? String ?? "").contains("Only for studio"))
+    }
+
     func testAnAnswerInYourOwnWordsGoesToChief() throws {
         try host.ask("job")
         launch()

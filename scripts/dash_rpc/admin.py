@@ -484,6 +484,8 @@ def steward_op(op: str, arg: str) -> dict[str, Any]:
     import greenlight  # noqa: PLC0415
     import ws_state  # noqa: PLC0415
 
+    if op in ("on", "confirm") and phone_origin.here():
+        return {"error": phone_origin.WHY}
     key, row = ws_state.resolve_card_key(arg)
     ping_key = None
     if op in ("on", "off"):
