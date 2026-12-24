@@ -242,6 +242,10 @@ final class AppSettings: ObservableObject {
     @Published var menuClick: String = ud.string(forKey: "menuClick") ?? "glance" {
         didSet { ud.set(menuClick, forKey: "menuClick") }
     }
+    /// The bundle id of the editor file links and Open in… use; "": Automatic (TermMetadataCache.pickEditor).
+    @Published var editor: String = ud.string(forKey: "editor") ?? "" {
+        didSet { ud.set(editor, forKey: "editor") }
+    }
     @Published var termOpens: String = ud.string(forKey: "termOpens") ?? "pipe" {
         didSet { ud.set(termOpens, forKey: "termOpens") }
     }

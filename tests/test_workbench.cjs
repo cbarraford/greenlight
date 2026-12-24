@@ -157,7 +157,7 @@ test("an idle agent: the hint says one starts with the notes; a waiting agent bl
   assert.match(await page.$eval("#wp-dhint", e => e.textContent), /waiting on a question/);
 });
 
-test("compare mode, errors and big diffs: Uncommitted re-asks; an error offers Retry; a cut diff offers Open in editor", async page => {
+test("compare mode, errors and big diffs: Uncommitted re-asks; an error offers Retry; a cut diff offers Open in the picked editor", async page => {
   await openDiff(page);
   await page.click("#main .wdiff .seg button:has-text('Uncommitted')");
   assert.deepEqual(await lastPost(page, "tree"), {cmd: "tree", op: "diff", req: (await lastPost(page, "tree")).req, host: "", path: "/w/feat-x", text: "head"});
@@ -168,9 +168,10 @@ test("compare mode, errors and big diffs: Uncommitted re-asks; an error offers R
   assert.match(await page.textContent("#main .wdload.err"), /not a git checkout/);
   await page.click("#main .wdload.err button:has-text('Retry')");
   assert.deepEqual(await lastPost(page, "tree"), {cmd: "tree", op: "diff", req: (await lastPost(page, "tree")).req, host: "", path: "/w/feat-x", text: "head"});
+  await page.evaluate(() => mc.editor("Zed"));  // Settings › Editor, as the app sends it
   await reply(page, {...DIFF, mode: "head", cut: true, files: [], status: [], patch: ""});
   assert.match(await page.textContent("#main .dcut.big"), /The rest is cut \(over 300 KB\)/);
-  await page.click("#main .dcut.big button:has-text('Open in editor')");
+  await page.click("#main .dcut.big button:has-text('Open in Zed')");
   assert.deepEqual(await lastPost(page, "edit"), {cmd: "edit", path: "/w/feat-x"});
   await page.evaluate(() => window.mc.tree({op: "edit", path: "/w/feat-x", error: "No Zed, Cursor or VS Code installed"}));
   assert.match(await page.textContent(".toast"), /Didn't open the editor/);

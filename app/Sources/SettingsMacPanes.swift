@@ -30,6 +30,16 @@ extension SettingsView {
                 HStack(spacing: DS.Space.s16) { ForEach(["Default", "Debug"], id: \.self) { dockTile($0) } }
             }
         }
+        box("Editor") {
+            let editors = actions.editors()
+            row("Open files and workspaces in", editors.isEmpty ? "Install Zed, Cursor or VS Code to open files and workspaces from Greenlight."
+                                          : "For file links and every Open in… button, on remote hosts too. Automatic uses the first installed of Zed, Cursor and VS Code.") {
+                Picker("Editor", selection: Binding(get: { editors.contains { $0.bid == c.editor } ? c.editor : "" }, set: { c.editor = $0; actions.tick() })) {
+                    Text("Automatic").tag("")
+                    ForEach(editors, id: \.bid) { Text($0.name).tag($0.bid) }
+                }.labelsHidden().fixedSize().disabled(editors.isEmpty)
+            }
+        }
         box("Chat") {
             row("Assistant name", "The name shown in chat and voice mode.") {
                 TextField("Greenlight", text: $c.name).textFieldStyle(DSField()).frame(width: 208).accessibilityLabel("Assistant name")

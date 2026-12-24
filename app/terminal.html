@@ -3489,7 +3489,7 @@ function drawNext(nx = $("card").querySelector(".nx")){
 const infoPending = new Map();
 const facts = new Map();  // path → dash.py tree info, so the next open starts from the last answer
 const dfn = o => o && (o.added || o.removed) ? `+${o.added | 0} −${o.removed | 0}` : "";  // the card's Diff button: branch plus uncommitted, in lines
-let EDITOR = q.get("editor") || "Editor";  // the app's pick: Zed, Cursor or VS Code
+let EDITOR = q.get("editor") || "Editor";  // the app's pick (Settings › Editor): Zed, Cursor or VS Code
 const DLG_KEYS = "button:not(:disabled), textarea:not(:disabled), input:not(:disabled), select:not(:disabled), summary";  // what Tab reaches in a dialog
 let dlgClose = null, dlgAt = null;  // closes/resolves the active #dlg modal before another replaces it; dlgAt: the control in it that last had focus
 $("dlg").addEventListener("focusin", e => dlgAt = e.target);
@@ -5374,7 +5374,7 @@ function paletteSnapshot(){
   if (wsRec?.ade) {
     termActions.push(
       {id: "diff", group: "This tab", title: "Diff…", icon: "diff", shortcut: "", desc: `What ${wsName(curWs)} changes; click a line to leave Claude a note.`},
-      {id: "openEditor", group: "This tab", title: `Open in ${EDITOR}`, icon: "edit", shortcut: "", desc: "Zed, Cursor or VS Code, whichever you have; over ssh for a remote host."}
+      {id: "openEditor", group: "This tab", title: `Open in ${EDITOR}`, icon: "edit", shortcut: "", desc: "The editor picked in Settings › General; over ssh for a remote host."}
     );
   }
   const sideHidden = document.body.classList.contains("noside");
@@ -5481,7 +5481,7 @@ function palActs(){
     cur && (cur.focus.restoredResume || cur.focus.resume) && ["This tab", `Resume ${(cur.focus.restoredResume || cur.focus.resume).exe}`, ico("play", 16), "", "Runs the saved OSC 7577 resume command in this pane.", () => runPaneResume(cur.focus)],
     cur && ["This tab", "Clear", ico("clear", 16), "⌘K", "Clears the screen and scrollback; the shell draws its prompt again.", () => clearPane(cur.focus)],
     wsInfo(curWs)?.ade && ["This tab", "Diff…", ico("diff", 16), "", `What ${wsName(curWs)} changes; click a line to leave Claude a note.`, () => diffOpen(curWs)],
-    wsInfo(curWs)?.ade && ["This tab", `Open in ${EDITOR}`, I.edit(16), "", "Zed, Cursor or VS Code, whichever you have; over ssh for a remote host.", () => post({cmd: "edit", ws: curWs})],
+    wsInfo(curWs)?.ade && ["This tab", `Open in ${EDITOR}`, I.edit(16), "", "The editor picked in Settings › General; over ssh for a remote host.", () => post({cmd: "edit", ws: curWs})],
     ...(curWs && tabInView({ws: curWs}) ? cmdsOf(curWs) : []).map(c => ["Commands", c.name, c.agent ? agentIcon(defAgent, 16) : I.shell(16), "", c.agent ? `Pastes into ${wsName(curWs)}'s ${agentLabel(defAgent)} for you to send.` : "Runs in a new tab.",
       () => c.agent ? toAgent(curWs, c.run) : newTab(curWs, c.run), {sub: c.run, side: c.agent ? `Paste into ${agentLabel(defAgent)}` : "Run in new tab", cmd: c}]),  // .greenlight.json "commands": [{name, run, agent?}]
     ["Basement", "New workspace…", I.plus(16), "", `A git worktree on a new branch: its repo's setup runs, then ${agentLabel(defAgent)} starts on the goal.`, newWsDialog],
@@ -6520,6 +6520,7 @@ window.term = {
       ts: Math.floor(Date.now() / 1000 - scanFoot.skew), prevScanned: scanFoot.scanned} : null;
     foot() },
   localName: v => { LOCALNAME = v || "Local"; render() },
+  editor: v => { EDITOR = v || "Editor" },  // Settings › Editor, live
   opens: (v, cut) => { if ((v === "basement") === document.body.classList.contains("noside")) toggleSide(cut === true || !onScreen) },  // Settings → Terminal → App opens to; a cut before the window shows (cut: the app has it out of sight)
   ws: (path, r) => { if (typeof path !== "string") return; openWs(path, r, true) },  // Greenlight's Basement button: its last agent (resumeWs), else that worktree's latest tab, or a new shell in it
   font: f => { if (typeof f !== "string" || !/^[\w .+-]{1,60}$/.test(f) || f === FONT) return; FONT = f; footFitW = -1; panes.forEach(p => { p.t.options.fontFamily = fontStack(); fitFont(p) }) },  // Settings › Code font, live

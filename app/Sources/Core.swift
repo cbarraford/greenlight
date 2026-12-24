@@ -719,6 +719,7 @@ final class Core: ObservableObject {
 
     var bugReports: String { get { settings.bugReports } set { settings.bugReports = newValue } }
     var menuClick: String { get { settings.menuClick } set { settings.menuClick = newValue } }
+    var editor: String { get { settings.editor } set { settings.editor = newValue } }
     var termOpens: String { get { settings.termOpens } set { settings.termOpens = newValue } }
     var rideTime: Double { get { settings.rideTime } set { settings.rideTime = newValue } }
     var localName: String { get { settings.localName } set { settings.localName = newValue } }

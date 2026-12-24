@@ -2041,7 +2041,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     func ghosttyLook() -> [String: String] {
         termMetadata.cachedGhosttyLook(home: ghosttyHome())
     }
-    /// Refreshes Ghostty config/theme, installed editor app, and ~/.ssh/config hosts off the main thread.
+    /// Refreshes Ghostty config/theme, installed editors, and ~/.ssh/config hosts off the main thread.
     func warmTermMetadata() {
         let gHome = ghosttyHome()
         termMetadata.refreshGhosttyLookAsync(home: gHome) { [weak self] _ in
@@ -2050,7 +2050,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                 self.termWebs.forEach(self.termTheme)
             }
         }
-        termMetadata.refreshEditorAppAsync()
+        termMetadata.refreshEditorsAsync()
         warmSshHostsAsync()
     }
     var localTmuxOptsSig: String {
@@ -2748,9 +2748,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: work)
     }
     var termLoaded = false, termBadges: [Int: Int] = [:], tunnels: [String: Process] = [:]
-    /// Open in editor's app: Zed, Cursor or VS Code, whichever is installed first (cached off MainActor in `termMetadata` with 60s TTL).
+    /// Open in editor's app: Settings › General › Editor's pick, else the first installed (the list is cached off MainActor in `termMetadata` with 60s TTL).
     func editorApp() -> (bid: String, url: URL, name: String)? {
-        termMetadata.cachedEditorApp().map { ($0.bid, $0.url, $0.name) }
+        TermMetadataCache.pickEditor(termMetadata.cachedEditors(), greenlight.editor).map { ($0.bid, $0.url, $0.name) }
     }
     func tunnelState(_ key: String, _ st: String) {  // a port row's tunnel: opening, open, failed, closed
         termWebs.forEach { $0.terminalJS.tunnel(key: key, state: st) }
@@ -2991,6 +2991,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         }
         if termSync.localName != greenlight.localShown { termSync.localName = greenlight.localShown
             termWebs.forEach { $0.terminalJS.localName(termSync.localName) } }
+        let editor = editorApp()?.name ?? ""
+        if termSync.editor != editor { termSync.editor = editor; termWebs.forEach { $0.terminalJS.editor(editor) } }
+        if dashSync.editor != editor { dashSync.editor = editor; webs.forEach { $0.dashboardJS.editor(editor) } }
         if termSync.sidebarSlide != greenlight.sidebarSlide { termSync.sidebarSlide = greenlight.sidebarSlide; termWebs.forEach { $0.terminalJS.slide(greenlight.sidebarSlide) } }
         if pushedMotion != greenlight.rideTime { pushedMotion = greenlight.rideTime
             (Array(termWins.values) + [window]).forEach { $0.animationBehavior = greenlight.rideTime > 0 ? .default : .none } }  // Animations off: no zoom in or out as a level comes or goes

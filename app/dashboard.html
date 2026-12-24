@@ -6227,7 +6227,7 @@ function diffShown(o){
   d.comparison = JSON.stringify([d.mode, o.head, o.base, o.comparison || d.req]);
   const position = pg.tab === "diff" && (d.target || (review.comparison === d.comparison && review.position));
   d.inst = GLDiff.mount(o, {ws: pg.key, notes, position, comparison: d.comparison, page: true,
-    who: () => agentMeta((p.agent || {}).type).name, editor: "editor",
+    who: () => agentMeta((p.agent || {}).type).name, editor: EDITOR,
     onEditor: () => post({cmd: "edit", path: o.path, ...(reviewHost(p) && {host: reviewHost(p)})}),
     onScroll: () => scheduleDashSave(),
     onChange: (n, stale) => {
@@ -9734,7 +9734,9 @@ window.glSetPaused = paused => {
     else { tickClocks(); footer(); if (ui.dq.open) dqTickDeadlines() }
   }
 };
+let EDITOR = "editor";  // Settings › Editor's name, from the app
 window.mc = {
+  editor(name){ EDITOR = name || "editor" },
   restoreState(st){ restoreDashState(st) },
   flushState(){ flushDashSave() },
   paletteAction(id, arg){

@@ -687,6 +687,7 @@ struct DashboardJS {
     func ran(_ payload: [String: Any]) { web.callJS("window.mc && mc.ran", [payload]) }
     func ran(_ payload: ValidatedJSON) { web.callJSRawJSON("window.mc && mc.ran", payload) }
     func keysLeft(done: ((Any?, Error?) -> Void)? = nil) { web.callJS("window.keysLeft", done: done) }
+    func editor(_ name: String) { web.callJS("window.mc && mc.editor", [name]) }
     func setOrbWidth(_ width: String) {
         web.callJS("((v) => { document.documentElement.style.setProperty('--orb-w', v); window.render && render(); })", [width])
     }
@@ -754,6 +755,7 @@ struct TerminalJS {
     func mode(mode: Any, lightBg: Any, lightFg: Any) { web.callJS("window.term && term.mode", [mode, lightBg, lightFg]) }
     func asked(_ workspaces: [String]) { web.callJS("window.term && term.asked", [workspaces]) }
     func localName(_ name: String) { web.callJS("window.term && term.localName", [name]) }
+    func editor(_ name: String) { web.callJS("window.term && term.editor", [name]) }
     func slide(_ value: Double) { web.callJS("window.term && term.slide", [value]) }
     func newWindowIfFree() { web.callJS("window.newWindowIfFree") }
 }
@@ -791,6 +793,7 @@ struct DashboardSyncState: Equatable {
     var decisionsSig = ""
     var chat = ""
     var orb = ""
+    var editor = ""
 
     /// Resets all cached keys (e.g. when an L1 dashboard page reloads).
     mutating func reset() {
@@ -802,6 +805,7 @@ struct DashboardSyncState: Equatable {
         decisionsSig = ""
         chat = ""
         orb = ""
+        editor = ""
     }
 
     /// Resets per-surface keys pushed on the next tick after main dashboard `ready` (preserving `repos`).
@@ -811,6 +815,7 @@ struct DashboardSyncState: Equatable {
         decisions = ""
         chat = ""
         orb = ""
+        editor = ""
     }
 
     /// Forces bell and decisions to re-push on the next tick when scoped state changes.
@@ -832,10 +837,12 @@ struct TerminalSyncState: Equatable {
     var themeName = ""
     var localName = localDefault
     var sidebarSlide = 0.25
+    var editor = ""
 
     mutating func reset() {
         themeName = ""
         localName = localDefault
         sidebarSlide = 0.25
+        editor = ""
     }
 }
