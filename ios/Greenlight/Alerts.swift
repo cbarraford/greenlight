@@ -4,7 +4,7 @@ import Foundation
 /// Notifications about questions. A push only names its question (scripts/phone_push.py): the Notify extension fetches the words from
 /// the host and adds a button for each answer, and the app does what a button says.
 enum Alerts {
-    static let remind = "remind", answer = "answer:"
+    static let remind = "remind", reply = "reply", answer = "answer:"
     private static var center: UNUserNotificationCenter { .current() }
 
     /// What a notification is about: the host that sent it, by this phone's id there, and the question as it was shown.
@@ -38,9 +38,10 @@ enum Alerts {
         (c.title, c.body) = (q.headline, q.question)
         c.userInfo["ask"] = (try? JSONEncoder().encode(q)).map { String(decoding: $0, as: UTF8.self) }
         let open = q.options.filter { $0.held == nil }
-        if open.isEmpty { c.body += "\n\(q.options.first?.held ?? "Answer it on your Mac.")" }
+        if open.isEmpty, q.typed_held != nil { c.body += "\n\(q.options.first?.held ?? "Answer it on your Mac.")" }
         // the phone must be unlocked to answer, not to be reminded
         let actions = open.prefix(2).map { UNNotificationAction(identifier: answer + $0.label, title: $0.label, options: .authenticationRequired) }
+            + (q.typed_held == nil ? [UNTextInputNotificationAction(identifier: reply, title: "Reply…", options: .authenticationRequired, textInputButtonTitle: "Send", textInputPlaceholder: "Your answer")] : [])
             + [UNNotificationAction(identifier: remind, title: "Remind me in an hour")]
         let id = "question " + q.seen
         // ponytail: two pushes handled at the same moment can drop one's buttons; its notification still opens the question

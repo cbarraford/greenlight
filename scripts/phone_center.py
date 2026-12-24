@@ -25,9 +25,7 @@ LIVE_CI = frozenset({"running", "pending", "created", "preparing", "waiting_for_
 STAGES = ("Define", "Build", "Verify", "Review", "Land")
 TERMINAL_LINES = 300
 MAX_TEXT = phone_answers.MAX_TEXT
-# What an agent may ask that is decided on the Mac: a merge, a sign-off, a promotion, trust, money, or a yes that outlives this one question
-MAC_ASK = re.compile(r"\bmerg(?:e|es|ing)\b|\bsign(?:s|ing)?[ -]?off\b|\bpromot\w*|\btrust\w*|\b(?:don['’]t|do not|never) ask|\balways\b|"
-                     r"\ballow all\b|\ball edits\b|\bbypass\b|\b(?:billing|credits|extra usage|upgrade)\b", re.I)
+MAC_ASK = phone_answers.MAC_ASK
 # The commands that do it, looked for in the prompt's whole block with the spaces out: a terminal wraps a command anywhere
 MAC_RUN = re.compile(r"[pm]rmerge(?!d)|checked-merge|mergepullrequest|(?:merge_requests|pulls)/\d+/merge|tree(?:auto-)?merge|treesignoff", re.I)
 ON_MAC = phone_answers.ON_MAC
@@ -81,12 +79,6 @@ def _held(question: str, label: str, screen: str) -> str | None:
     return ON_MAC if MAC_ASK.search(f"{question}\n{label}") or MAC_RUN.search(screen) else None
 
 
-def _typed_held(question: str) -> str | None:
-    """Why this question can't be answered in words from the phone: only its last questions count, not all it reported."""
-    asked = " ".join(re.findall(r"[^.!?\n]*\?", question)[-3:])
-    return ON_MAC if MAC_ASK.search(asked) else None
-
-
 def _ask(p: dict[str, Any], t: Any) -> dict[str, Any] | None:
     """What its agent is stopped on, as the phone shows it, bound by `seen` to what was on the screen. None when it asks nothing."""
     w, ag, _, rd = t
@@ -104,7 +96,7 @@ def _ask(p: dict[str, Any], t: Any) -> dict[str, Any] | None:
     if len(several) > 1 or any(q.get("multiSelect") for q in several):
         options = []  # ponytail: several questions, or several picks, are answered in words; pane_ask.answer_batch can press them when that isn't enough
         question = "\n\n".join("\n".join([str(q["question"]), *(f"• {o.get('label') if isinstance(o, dict) else o}" for o in q.get("options") or [])]) for q in several)
-    held = ON_MAC if mac or raw["kind"] == "menu" and MAC_RUN.search(screen) else _typed_held(question)
+    held = ON_MAC if mac or raw["kind"] == "menu" and MAC_RUN.search(screen) else phone_answers.words_held(question)
     key = [w.get("worktreeId"), ag.get("paneKey"), ag.get("stateStartedAt"), question, options]
     return {"seen": hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()[:32], "question": question, "typed_held": held,
             "options": [{"key": o["key"], "label": o["label"].removesuffix(" (esc)"), "does": o.get("detail") or "", "held": ON_MAC if mac else _held(question, o["label"], screen)}

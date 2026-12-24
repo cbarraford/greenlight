@@ -57,6 +57,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import decisions  # noqa: E402
 import diag  # noqa: E402
+import phone_origin  # noqa: E402
 from _gl import state_io  # noqa: E402
 import _gl.telemetry_gen as telemetry_gen  # noqa: E402
 
@@ -1485,6 +1486,8 @@ def _matches_promo_entry(e, slug, repo_l):
 
 def approve_promotion(kind, repo, risk_, now=None, record_id=None):
     """Persist an approved (kind, repo, risk) promotion to autonomy.json under settings_lock, preserving untouched entries."""
+    if phone_origin.here():
+        raise ValueError(phone_origin.WHY)
     slug = decisions.slug(kind or "")
     if slug not in KINDS or slug in GATES:
         raise ValueError(f"promotion kind {kind!r} is not eligible")
@@ -1511,6 +1514,8 @@ def approve_promotion(kind, repo, risk_, now=None, record_id=None):
 
 def never_promote(kind, repo=None, record_id=None, now=None):
     """Remember 'never for this kind' in autonomy.json['never_promote'] under settings_lock, preserving untouched entries."""
+    if phone_origin.here():
+        raise ValueError(phone_origin.WHY)
     slug = decisions.slug(kind or "")
     if slug not in KINDS or slug in GATES:
         raise ValueError(f"promotion kind {kind!r} is not eligible")
@@ -1863,6 +1868,7 @@ def _apply_settings_updates(auto_updates, deadline_updates, times_val, tz_val, g
 
 
 def _cmd_set(opt):
+    phone_origin.refuse()
     auto_updates = opt("--auto") or []
     deadline_updates = _parse_deadline_updates(opt("--deadline") or [])
     times_val, tz_val = _parse_round_opts(opt("--round-times"), opt("--tz"))

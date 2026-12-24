@@ -47,6 +47,7 @@ import bins
 import diag
 import harness_limits
 import harness_models
+import phone_origin
 import subscriptions
 import update
 import worktree_trust
@@ -269,11 +270,13 @@ def argv(name, text, model=None, effort=None, sid=None, system=None, stream=Fals
         tools = False
         perms = _restricted_controls(name, review, sid, images, model, effort)
     else:
-        perms = permissions(name)
+        perms = h["safe"] if settings else permissions(name)  # settings: a profile to run under, whatever harnesses.<name>.bypass says
         if perms is None:
             raise ValueError(f"{name} has no permission sandbox: set harnesses.{name}.bypass true in config.json to use it")
     if tools and settings and name == "claude" and perms == h["safe"]:
         perms = ["--permission-mode", "default"]
+        if phone_origin.here():  # the user's own allow rules and MCP servers would let through what the phone may not do
+            perms += ["--setting-sources", "", "--strict-mcp-config"]
     if tools and settings and name in ("codex", "agy") and perms == h["safe"]:
         import chief_perms  # noqa: PLC0415
         perms = chief_perms.chief_args(name, settings)

@@ -107,24 +107,25 @@ import WidgetKit
     }
 
     nonisolated func userNotificationCenter(_: UNUserNotificationCenter, didReceive r: UNNotificationResponse, withCompletionHandler done: @escaping () -> Void) {
-        let about = Alerts.About(r.notification.request.content.userInfo), action = r.actionIdentifier
+        let about = Alerts.About(r.notification.request.content.userInfo), action = r.actionIdentifier, typed = (r as? UNTextInputNotificationResponse)?.userText
         nonisolated(unsafe) let done = done
         Task { @MainActor in
-            await act(action, about)
+            await act(action, typed, about)
             done()
         }
     }
 
-    private func act(_ action: String, _ about: Alerts.About) async {
+    private func act(_ action: String, _ typed: String?, _ about: Alerts.About) async {
         guard let host = store.hosts.first(where: { $0.host.device == about.device })?.host else { return }
         if action == Alerts.remind { return await Alerts.remindLater(about) }
-        guard action.hasPrefix(Alerts.answer), let q = about.question else {
+        let words = action == Alerts.reply ? (typed ?? "").trimmingCharacters(in: .whitespacesAndNewlines) : action.hasPrefix(Alerts.answer) ? String(action.dropFirst(Alerts.answer.count)) : ""
+        guard !words.isEmpty, let q = about.question else {
             await store.refresh()
             store.opened = about.id.map { Store.Asked.id(host, $0) }
             return
         }
         let a = Store.Asked(host: host, q: q)
-        let settled = await store.answer(a, String(action.dropFirst(Alerts.answer.count)))
+        let settled = await store.answer(a, words)
         if !settled { await Alerts.notSent(about, why: store.notes[a.id] ?? "Open Greenlight and answer it there.") }
         await tidy()
     }

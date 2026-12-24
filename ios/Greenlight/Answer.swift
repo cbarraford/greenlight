@@ -7,6 +7,7 @@ struct Answer: View {
     let id: String
     @State private var chosen: String?
     @State private var visible = false
+    @State private var words = ""
 
     var body: some View {
         let asked = store.asked.first { $0.id == id }
@@ -68,12 +69,22 @@ struct Answer: View {
                     Button("Try again") { Task { await store.refresh() } }.buttonStyle(.ds(.secondary))
                 }
                 ForEach(a.q.options, id: \.self) { o in choice(o, disabled: busy || stale) }
+                if a.q.typed_held == nil { own.disabled(busy || stale) }
+                Button("Ask Chief about this…") { store.askChief(a.host.id, "About “\(a.q.question)”: ") }.buttonStyle(.ds(.quiet)).padding(.leading, -DS.Space.s12)
             }
             .padding(DS.Space.s16)
         }
+        .scrollDismissesKeyboard(.interactively)
         .safeAreaInset(edge: .bottom) {
-            if a.q.options.contains(where: { $0.held == nil }) { send(a, stale: stale) }
+            if a.q.typed_held == nil || a.q.options.contains(where: { $0.held == nil }) { send(a, stale: stale) }
         }
+    }
+
+    private var own: some View {
+        WordsField(prompt: "Or answer in your own words", words: $words)
+            .background(Color.surface, in: .rect(cornerRadius: DS.Radius.lg))
+            .overlay(RoundedRectangle(cornerRadius: DS.Radius.lg).strokeBorder(Color.edge))
+            .onChange(of: words) { if !words.isEmpty { chosen = nil } }
     }
 
     @ViewBuilder private func choice(_ o: Question.Option, disabled: Bool) -> some View {
@@ -106,18 +117,18 @@ struct Answer: View {
     }
 
     private func send(_ a: Store.Asked, stale: Bool) -> some View {
-        let going = store.sending[a.id]?.text
+        let going = store.sending[a.id]?.text, typed = words.trimmingCharacters(in: .whitespacesAndNewlines), text = chosen ?? (typed.isEmpty ? nil : typed)
         return Button {
-            guard let chosen else { return }
-            Task { if await store.answer(a, chosen), visible { dismiss() } }
+            guard let text else { return }
+            Task { if await store.answer(a, text), visible { dismiss() } }
         } label: {
             HStack(spacing: DS.Space.s8) {
                 if going != nil { ProgressView() }
-                Text(going ?? chosen ?? "Choose an answer").lineLimit(2)
+                Text(going ?? chosen ?? (text == nil ? "Choose an answer" : "Send your answer")).lineLimit(2)
             }
         }
         .buttonStyle(.ds(.primary))
-        .disabled(chosen == nil || going != nil || stale)
+        .disabled(text == nil || going != nil || stale)
         .accessibilityIdentifier("send")
         .padding(DS.Space.s16)
         .background(Color.canvas)

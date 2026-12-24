@@ -20,6 +20,7 @@ struct Question: Codable, Identifiable, Hashable, Sendable {
     let workspace: String?, goal: String?
     let options: [Option]
     var suggest: Suggestion?
+    var typed_held: String?  // why it can't be answered in your own words
 
     /// What Chief would pick, and how often you picked the same: `agree` of the last `count` like it.
     struct Suggestion: Codable, Hashable, Sendable {
@@ -113,6 +114,27 @@ struct Message: Encodable, Sendable {
     func same(_ o: Message) -> Bool { (seen, key, text) == (o.seen, o.key, o.text) }
 }
 
+/// One of your messages to Chief and its reply (scripts/phone_chief.py). kind: "you", "answer" (to a question) or "allowed".
+struct ChatLine: Codable, Identifiable, Hashable, Sendable {
+    let id: String, kind: String, text: String, at: Double, about: String
+    let lost: String?       // "unsure" or "failed": it may not, or didn't, reach Chief
+    let decided: String?    // "allowed" or "denied": what its reply asked for
+    var reply: Turn?
+}
+
+/// Chief's reply so far. `rev` grows with it.
+struct Turn: Codable, Hashable, Sendable {
+    struct Step: Codable, Hashable, Sendable { let title: String, ok: Bool? }
+    struct Approval: Codable, Hashable, Sendable { let id: String, tool: String, what: String, held: Bool }
+    let turn: String, rev: Int, state: String, text: String, status: String
+    let steps: [Step], options: [String], approvals: [Approval]
+    var over: Bool { state != "running" }
+}
+
+/// The host takes an `id` once, so sending one again after a lost reply is safe.
+struct Saying: Encodable, Sendable { var id = UUID().uuidString; let text: String }
+struct Decision: Encodable, Sendable { var id = UUID().uuidString; let asked: String, ids: [String], allow: Bool }
+
 /// When Greenlight holds what would interrupt you, as every host keeps it (scripts/away.py). The newest edit, by `at`, wins.
 struct Away: Codable, Equatable, Sendable {
     var enabled: Bool, start: Int, end: Int  // minutes after midnight
@@ -130,6 +152,7 @@ enum Trouble: Error, Equatable {
 /// What the host did with an answer.
 enum Outcome: Equatable {
     case recorded
+    case passed             // to Chief, who carries it out
     case closed             // answered or closed already
     case changed            // not the question this phone showed: nothing was recorded
     case held(String)
@@ -201,8 +224,8 @@ enum API {
 
     private struct Fault: Decodable { let why: String?, did: String? }
 
-    private static func call(_ method: String, _ url: URL, token: String? = nil, etag: String? = nil, body: (any Encodable & Sendable)? = nil) async throws(Trouble) -> (Int, Data, String?) {
-        var r = URLRequest(url: url)
+    private static func call(_ method: String, _ url: URL, token: String? = nil, etag: String? = nil, body: (any Encodable & Sendable)? = nil, secs: TimeInterval = 10) async throws(Trouble) -> (Int, Data, String?) {
+        var r = URLRequest(url: url, timeoutInterval: secs)
         r.httpMethod = method
         if let token { r.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
         if let etag { r.setValue(etag, forHTTPHeaderField: "If-None-Match") }
@@ -258,6 +281,25 @@ enum API {
         return did == "sent" ? nil : f?.why ?? "Its agent didn't take that."
     }
 
+    struct Chat: Decodable, Sendable { let messages: [ChatLine] }
+    static func chief(_ h: Host, etag: String?) async throws(Trouble) -> (Chat, etag: String?)? { try await page(Chat.self, h, "v1/chief", etag) }
+
+    /// The reply once there's more of it than `after`, which can take the host 20 seconds. nil: it's no longer there.
+    static func turn(_ h: Host, _ id: String, after: Int) async throws(Trouble) -> Turn? {
+        let (code, data, _) = try await call("GET", h.url.appending(path: "v1/chief/turns/\(id)").appending(queryItems: [.init(name: "after", value: "\(after)")]), token: h.token, secs: 40)
+        if code == 404 { return nil }
+        guard code == 200 else { throw fault(code, data) }
+        return try decode(Turn.self, data)
+    }
+
+    /// "send", "decide", "stop" or "clear". nil once it's done, else why not. Starting Chief can take the host a while.
+    static func chief(_ h: Host, _ op: String, _ body: any Encodable & Sendable = [String: String]()) async throws(Trouble) -> String? {
+        let (code, data, _) = try await call("POST", h.url.appending(path: "v1/chief/\(op)"), token: h.token, body: body, secs: 30)
+        if code == 200 { return nil }
+        guard let f = try? JSONDecoder().decode(Fault.self, from: data), f.did != nil else { throw fault(code, data) }
+        return f.why ?? "Chief didn't take that."
+    }
+
     private static func page<T: Decodable>(_: T.Type, _ h: Host, _ path: String, _ etag: String?) async throws(Trouble) -> (T, etag: String?)? {
         let (code, data, tag) = try await call("GET", h.url.appending(path: path), token: h.token, etag: etag)
         if code == 304 { return nil }
@@ -274,6 +316,7 @@ enum API {
         case "held": return .held(f?.why ?? "This one is answered on your Mac.")
         case "stale", "gone": return .closed
         case "tick" where code == 200: return .recorded
+        case "chief" where code == 200: return .passed
         default: throw fault(code, data)
         }
     }
