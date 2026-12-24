@@ -711,3 +711,107 @@ def test_last_handoff_window_used_for_next_morning():
         res = brief.generate("morning", state=home, now=NOW, use_model=False, tz=UTC)
         assert res["facts"]["overnight"]["merged_count"] == 1
         assert res["facts"]["overnight"]["merged_highlights"][0]["ws"] == "ws-after"
+
+
+def _home(files: dict[str, object]) -> Path:
+    home = Path(tempfile.mkdtemp(prefix="gl-brief-truths-"))
+    for name, obj in files.items():
+        if name.endswith(".jsonl"):
+            _write_jsonl(home / name, obj)  # type: ignore[arg-type]
+        else:
+            _write_json(home / name, obj)
+    return home
+
+
+def _handoff(files: dict[str, object], now: int = NOW, tz: object = UTC) -> dict:
+    return brief.collect_handoff_facts(state=_home(files), now=now, tz=tz)
+
+
+def _morning(files: dict[str, object]) -> dict:
+    return brief.collect_morning_facts(state=_home(files), now=NOW, since=NOW - 16 * 3600, tz=UTC)
+
+
+def test_handoff_names_everything_greenlight_may_decide():
+    member = {"/w/a": {"name": "a"}}
+    out = brief._render_handoff_template(_handoff({
+        "autonomy.json": {"auto": [], "deadline": ["agent-waiting"]}, "fullsend.json": {"members": member}}))
+    assert "First option taken when the deadline passes: agent-waiting." in out["markdown"]
+    assert "Full send: questions about its 1 workspace," in out["markdown"]
+    assert "will not decide anything alone" not in out["spoken"]
+    # at "always ask" Full send answers nothing, so the handoff doesn't say it might
+    asks = _handoff({"config.json": {"orchestrator": {"min_confidence": 1.0}}, "fullsend.json": {"members": member}})
+    assert asks["will_decide"]["full_send_workspaces"] == 0
+
+
+def test_morning_lists_answers_given_at_a_deadline():
+    facts = _morning({
+        "autonomy.jsonl": [{"id": "a1", "ts": NOW - 7200, "act": "deadline", "record": "d1", "kind": "agent-waiting",
+                            "choice": "Restart the agent"}],
+        "decisions.jsonl": [
+            {"id": "d1", "ts": NOW - 20000, "kind": "agent-waiting", "workspace": "ws-a", "question": "Stuck?",
+             "answer": "Restart the agent", "answered": NOW - 7200, "answer_via": "deadline"},
+            {"id": "d2", "ts": NOW - 20000, "kind": "agent-waiting", "workspace": "ws-b", "question": "Stuck?",
+             "answer": "Leave it", "answered": NOW - 7200, "answer_via": "deadline"}]})
+    assert sorted(a["choice"] for a in facts["auto_decided"]["items"]) == ["Leave it", "Restart the agent"]
+
+
+def test_same_named_workspaces_of_two_repos_stay_apart():
+    def row(repo: str, **kw: object) -> dict:
+        return {"name": "fix-login", "project": repo, "forge": "github", **kw}
+
+    yours = {"next": {"owner": "me", "step": "approved", "action": "Approve"}, "life": {"pile": "yours"}}
+    waiting = _morning({
+        "last.json": {"rows": [row("acme/api", **yours), row("acme/web", **yours)]},
+        "decisions.jsonl": [{"id": "d1", "ts": NOW - 60, "kind": "merge-held", "workspace": "fix-login", "repo": "acme/api",
+                             "question": "Merge it?"}]})["waiting"]
+    assert waiting["total"] == 2, waiting  # the question about api, and web's own turn
+
+    def merged(iid: int) -> dict:
+        return {"mr": {"iid": iid, "ref": f"#{iid}", "state": "merged", "merged_at": _iso(NOW - 3600)}}
+
+    both = _morning({"last.json": {"rows": [row("acme/api", **merged(1)), row("acme/web", **merged(1))]}})
+    assert both["overnight"]["merged_count"] == 2, both["overnight"]
+
+
+def test_each_task_once_and_the_rest_counted():
+    late = _iso(NOW - 48 * 3600)[:10]
+    old = {"ts": NOW - 9 * 86400, "status": "open", "due": late, "watch": {"moved_at": NOW - 9 * 86400}, "history": []}
+    facts = _morning({"tasks.json": {"tasks": [{"id": f"t{i}", "text": f"Task {i}", **old} for i in range(8)]}})
+    assert (facts["tasks"]["due_today_total"], facts["tasks"]["stalled_total"]) == (8, 0)
+    assert "+3 more due." in brief._render_morning_template(facts)["markdown"]
+
+
+def test_handoff_lists_only_automations_that_run_overnight():
+    def job(schedule: str) -> dict:
+        return {"schedule": schedule, "kind": "agentic", "enabled": True}
+
+    local = datetime.fromtimestamp(NOW)  # the scheduler reads cron in the machine's own time
+    soon, later = (local.hour + 2) % 24, (local.isoweekday() + 3) % 7
+    facts = _handoff({"automations.json": {"nightly": job(f"0 {soon} * * *"), "weekly": job(f"0 12 * * {later}"), "bad": job("nope")}})
+    assert [a["name"] for a in facts["will_run"]["automations"]] == ["nightly"]
+    assert "1 automation will run overnight." in brief._render_handoff_template(facts)["spoken"]
+
+
+def test_handoff_after_midnight_holds_this_mornings_tasks():
+    tokyo = ZoneInfo("Asia/Tokyo")
+    now = int(datetime(2026, 12, 17, 0, 30, tzinfo=tokyo).timestamp())
+    tasks = {"tasks": [{"id": d, "ts": now - 60, "status": "open", "text": d, "due": d, "history": []}
+                       for d in ("2026-12-17", "2026-12-18")]}
+    assert [t["due"] for t in _handoff({"tasks.json": tasks}, now, tokyo)["held_for_morning"]["tasks"]] == ["2026-12-17"]
+
+
+def test_brief_uses_the_timezone_the_app_saved():
+    home = _home({"autonomy.json": {"round_tz": "Asia/Tokyo"}})
+    seen = []
+    real = brief.collect_morning_facts
+
+    def spy(**kw: object) -> dict:
+        seen.append(kw["tz"])
+        return real(**kw)  # type: ignore[arg-type]
+
+    brief.collect_morning_facts = spy
+    try:
+        brief.generate("morning", state=home, now=NOW, use_model=False)
+    finally:
+        brief.collect_morning_facts = real
+    assert seen == [ZoneInfo("Asia/Tokyo")]
