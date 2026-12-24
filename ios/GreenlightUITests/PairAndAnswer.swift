@@ -227,11 +227,7 @@ import XCTest
 
         // Pair Cancel is disabled while a delayed pair request is in flight
         try host("delay", ["secs": "2.0", "path": "/v1/pair"])
-        let c = try host("code")
-        var link = URLComponents(string: "greenlight://pair")!
-        link.queryItems = [.init(name: "url", value: c["url"] as? String), .init(name: "code", value: c["code"] as? String)]
-        app.open(link.url!)
-        see(app.staticTexts["Pair a host"])
+        try openPairLink()
         app.buttons["pair"].tap()
         let cancel = app.buttons["Cancel"]
         XCTAssertTrue(cancel.exists)
@@ -263,9 +259,48 @@ import XCTest
         see(app.buttons["Hosts"])
         app.buttons["Hosts"].tap()
         see(app.staticTexts["studio"])
-        // Wait past the 2s delayed answer completion and verify we are still on Hosts
+        // Wait past the 2s delayed answer completion, verify Hosts stayed up AND the answer reached the host
         Thread.sleep(forTimeInterval: 3.0)
         XCTAssertTrue(app.staticTexts["Hosts"].exists, "completing a prior Answer must not pop an unrelated screen")
+        XCTAssertEqual(try host.answers, ["Leave it, mac", "Throw it away and start again, phone"])
+    }
+
+    func testCorruptVaultResetAndStaleAnswerRecoveryAndRevokedAnswerView() throws {
+        // Corrupt Keychain item shows recovery screen with confirmed reset, then allows pairing
+        let q1 = try host.ask("job")
+        launch(poll: 600, "-corrupt", "1")
+        see(app.staticTexts["Couldn't read saved hosts"])
+        app.buttons["Reset saved pairings…"].tap()
+        app.buttons["Reset"].firstMatch.tap()
+        see(app.staticTexts["Pair your first host"])
+        // Drop the one-shot -corrupt seed so relaunch/openURL doesn't re-corrupt the test Keychain item
+        app.terminate()
+        launch(poll: 600)
+        see(app.staticTexts["Pair your first host"])
+        try pair()
+        title("One answer needed")
+
+        // Stale .changed with failed refresh shows Try again button and disables Send until refreshed
+        app.buttons["Details for The nightly job failed twice. Run it again?"].tap()
+        see(app.buttons["send"])
+        app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Retry it'")).firstMatch.tap()
+        try host("change", ["id": q1])
+        try host("fail", ["path": "/v1/questions"])
+        app.buttons["send"].tap()
+        wait(note: "Couldn't load the updated question yet")
+        XCTAssertFalse(app.buttons["send"].isEnabled, "stale question must disable Send")
+        see(app.buttons["Try again"])
+        app.buttons["Try again"].tap()
+        see(app.staticTexts["The nightly job failed three times. Run it again?"])
+        wait(note: "This is what it asks now")
+
+        // Revoking the phone while viewing Answer switches to the unpaired view cleanly
+        try host("revoke")
+        app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Retry it'")).firstMatch.tap()
+        app.buttons["send"].tap()
+        see(app.staticTexts["This host no longer knows this iPhone"])
+        app.buttons["Back to Loft"].tap()
+        see(app.staticTexts["studio no longer knows this iPhone"])
     }
 
     // ---- looks

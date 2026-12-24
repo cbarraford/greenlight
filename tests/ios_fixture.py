@@ -64,35 +64,30 @@ def _load_backend(home: Path, host_label: str):
 
 def _make_handler(phone_api):
     class Handler(phone_api.Handler):
-        """The real one, except that `cut` drops the connection after an answer is recorded and `delay` slows one request."""
+        """The real one, except `cut` drops an answer reply, `delay` slows one request, and `fail` returns one 503."""
         cut = False
         delay_path = ""
         delay_secs = 0.0
+        fail_path = ""
 
         def parse_request(self):
             """A host that is down answers nothing, on a connection it already had either."""
             up = self.server.fileno() != -1
             if not up:
                 self.close_connection = True
-            return up and super().parse_request()
-
-        def _maybe_delay(self):
-            if Handler.delay_secs > 0 and (not Handler.delay_path or Handler.delay_path in self.path):
+            ok = up and super().parse_request()
+            if ok and Handler.delay_secs > 0 and (not Handler.delay_path or Handler.delay_path in self.path):
                 wait = Handler.delay_secs
                 Handler.delay_secs, Handler.delay_path = 0.0, ""
                 time.sleep(wait)
+            return ok
 
         def do_GET(self):  # noqa: N802
-            self._maybe_delay()
+            if Handler.fail_path and Handler.fail_path in self.path:
+                Handler.fail_path = ""
+                self._reply(503, {"error": "down"})
+                return
             super().do_GET()
-
-        def do_POST(self):  # noqa: N802
-            self._maybe_delay()
-            super().do_POST()
-
-        def do_DELETE(self):  # noqa: N802
-            self._maybe_delay()
-            super().do_DELETE()
 
         def _reply(self, code, obj, etag=""):
             if Handler.cut and self.command == "POST" and self.path.endswith("/answer"):
@@ -134,6 +129,7 @@ class Control:
         self.handler_cls.cut = False
         self.handler_cls.delay_secs = 0.0
         self.handler_cls.delay_path = ""
+        self.handler_cls.fail_path = ""
         for f in self.home.iterdir():
             if f.name == OWNED_MARKER:
                 continue
@@ -171,6 +167,9 @@ class Control:
     def delay(self, secs="1.5", path="", **_):
         self.handler_cls.delay_secs = float(secs)
         self.handler_cls.delay_path = path
+
+    def fail(self, path="/v1/questions", **_):
+        self.handler_cls.fail_path = path
 
     def revoke(self, **_):
         for d in json.loads((self.home / "phone.json").read_text(encoding="utf-8"))["devices"]:
@@ -218,6 +217,20 @@ def _run_host_worker(host_label: str, home: Path) -> int:
         sys.stdin.read()
     ctrl.stop()
     return 0
+
+
+def _stop_workers(workers: list[subprocess.Popen[str]], timeout: float = 3.0) -> None:
+    """Gracefully stop host workers, killing and reaping any that ignore stdin EOF."""
+    for w in workers:
+        with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+            if w.stdin:
+                w.stdin.close()
+            w.wait(timeout=timeout)
+        if w.poll() is None:
+            with contextlib.suppress(OSError):
+                w.kill()
+            with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                w.wait(timeout=timeout)
 
 
 def _spawn_host_worker(host_label: str, home: Path) -> tuple[subprocess.Popen[str], str]:
@@ -283,16 +296,14 @@ def main(argv: list[str] | None = None) -> int:
         if a.shots and r.get("result_bundle"):
             export_shots(r["result_bundle"], a.shots)
     finally:
-        for w in workers:
-            with contextlib.suppress(OSError):
-                if w.stdin:
-                    w.stdin.close()
-                w.wait(timeout=3)
-            if w.poll() is None:
-                w.kill()
-        if not a.keep:
-            ios(real_env, "cleanup", project)
-        shutil.rmtree(owned_root, ignore_errors=True)
+        try:
+            _stop_workers(workers)
+        finally:
+            try:
+                if not a.keep:
+                    ios(real_env, "cleanup", project)
+            finally:
+                shutil.rmtree(owned_root, ignore_errors=True)
     if r.get("ok") and r.get("result_bundle"):
         with contextlib.suppress(OSError):
             shutil.rmtree(r["result_bundle"])  # a passing run's is only disk

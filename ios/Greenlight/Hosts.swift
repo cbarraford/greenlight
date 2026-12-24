@@ -10,7 +10,13 @@ struct Hosts: View {
         ScrollView {
             VStack(alignment: .leading, spacing: DS.Space.s12) {
                 Text("Hosts").type(DS.TypeRole.titleLg).foregroundStyle(Color.ink).accessibilityAddTraits(.isHeader)
-                if let notice = store.hostNotice { Note(words: notice) }
+                ForEach(store.hostNotices.sorted(by: { $0.key.absoluteString < $1.key.absoluteString }), id: \.key) { url, notice in
+                    VStack(alignment: .leading, spacing: DS.Space.s8) {
+                        Note(words: notice)
+                        Button("Dismiss") { store.dismissHostNotice(url) }
+                            .buttonStyle(.ds(.quiet)).padding(.leading, -DS.Space.s12).padding(.vertical, -DS.Space.s8)
+                    }
+                }
                 ForEach(store.hosts) { row($0) }
                 Button("Pair another host…", action: pair).buttonStyle(.ds(.secondary))
             }

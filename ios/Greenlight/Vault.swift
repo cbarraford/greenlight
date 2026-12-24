@@ -5,6 +5,7 @@ import Security
 protocol HostVault: Sendable {
     func load() -> Result<[Host], Vault.LoadError>
     func save(_ hosts: [Host]) -> Bool
+    func clear() -> Bool
 }
 
 /// The paired hosts and their tokens: one Keychain item, on this phone only, never in a backup or iCloud.
@@ -12,6 +13,13 @@ struct Vault: HostVault {
     enum LoadError: Error, Equatable, Sendable {
         case unavailable  // Keychain couldn't be read right now (e.g., locked before first unlock)
         case corrupt      // stored bytes aren't a valid host list
+
+        var message: String {
+            switch self {
+            case .corrupt: "Your iPhone's saved pairings couldn't be read, so nothing was overwritten. Reset them to pair again."
+            case .unavailable: "Your iPhone couldn't read its saved pairings right now. Unlock it and try again."
+            }
+        }
     }
 
     var account = "hosts"
@@ -33,5 +41,11 @@ struct Vault: HostVault {
         let new: [CFString: Any] = [kSecValueData: data, kSecAttrAccessible: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly]
         let code = SecItemUpdate(item as CFDictionary, new as CFDictionary)
         return code == errSecSuccess || code == errSecItemNotFound && SecItemAdd(item.merging(new) { $1 } as CFDictionary, nil) == errSecSuccess
+    }
+
+    /// Removes the Keychain item so a corrupt item can be explicitly cleared.
+    func clear() -> Bool {
+        let code = SecItemDelete(item as CFDictionary)
+        return code == errSecSuccess || code == errSecItemNotFound
     }
 }

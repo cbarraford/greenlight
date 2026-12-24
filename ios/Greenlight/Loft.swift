@@ -77,20 +77,29 @@ private struct Welcome: View {
 private struct VaultTrouble: View {
     @Environment(Store.self) private var store
     let error: Vault.LoadError
+    @State private var confirmingReset = false
+    @State private var resetFailed = false
+
     var body: some View {
         VStack(alignment: .leading, spacing: DS.Space.s12) {
             Text("Couldn't read saved hosts").type(DS.TypeRole.titleLg).foregroundStyle(Color.ink).accessibilityAddTraits(.isHeader)
-            Text(error == .corrupt
-                 ? "Your iPhone's saved pairings couldn't be read, so nothing was overwritten. Restart or reinstall the app to reset."
-                 : "Your iPhone couldn't read its saved pairings right now. Unlock it and try again.")
-                .type(DS.TypeRole.titleSm, 400).foregroundStyle(Color.muted)
+            Text(error.message).type(DS.TypeRole.titleSm, 400).foregroundStyle(Color.muted)
+            if resetFailed {
+                Note(words: "Your iPhone couldn't clear the saved pairings. Try again.")
+            }
             if error == .unavailable {
                 Button("Try again") {
                     if store.reloadVault() { Task { await store.refresh() } }
                 }.buttonStyle(.ds(.primary)).padding(.top, DS.Space.s8)
+            } else {
+                Button("Reset saved pairings…") { confirmingReset = true }
+                    .buttonStyle(.ds(.danger)).padding(.top, DS.Space.s8)
             }
         }
         .padding(.top, DS.Space.s48)
+        .confirmationDialog("Reset saved pairings?", isPresented: $confirmingReset, titleVisibility: .visible) {
+            Button("Reset", role: .destructive) { resetFailed = !store.resetVault() }
+        } message: { Text("This clears the unreadable pairing data on this iPhone so you can pair your hosts again.") }
     }
 }
 
