@@ -20,7 +20,6 @@ import FoundationModels
 /// Speech-to-text engines; the right-click menu's Voice submenu picks one.
 let appleOnDevice = SFSpeechRecognizer()?.supportsOnDeviceRecognition ?? false  // transcribe() asks for on-device only when this holds
 let engines = [("apple", appleOnDevice ? "Apple (on-device)" : "Apple (Apple servers)"), ("whisper", "Whisper (local whisper.cpp)"), ("openai", "OpenAI Whisper API")]
-let voiceFile = FileManager.default.temporaryDirectory.appendingPathComponent("greenlight-voice.wav")
 var recognizer: SFSpeechRecognizer?  // must outlive its task
 func whisperBin() -> String {
     if let configured = ud.string(forKey: "whisperBin"), !configured.isEmpty { return configured }

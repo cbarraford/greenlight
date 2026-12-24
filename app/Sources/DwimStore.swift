@@ -78,7 +78,7 @@ final class DwimStore: ObservableObject {
         c.msgs.append(Msg(.note, notice))
         c.log(.greenlight, "dwim", .status, "\(o["verb"] as? String ?? "") planned in \(ms) ms: \(notice)")
         if c.voice.on {
-            c.voice.say(notice)
+            c.voice.say(notice, own: true)
             if acts.isEmpty && c.run == nil { c.voice.show(["kind": "list", "eyebrow": "nothing to do", "title": line, "stat": "", "items": []]) }
         }
         if acts.isEmpty { return show(DwimToast(text: line, runHost: targetHost), for: Self.toastFor, onToast: onToast) }
@@ -116,17 +116,17 @@ final class DwimStore: ObservableObject {
                 if !done.isEmpty {
                     c.msgs.append(Msg(.note, line))
                     if c.voice.on {
-                        c.voice.say(line)
+                        c.voice.say(line, own: true)
                         if c.run == nil {
                             c.voice.show(["kind": "list", "eyebrow": "done", "title": line, "stat": "",
                                           "items": done.map { ["label": $0, "detail": ""] }])
                         }
                     }
                 }
-                if done.isEmpty && errs.isEmpty { c.msgs.append(Msg(.note, line)); if c.voice.on { c.voice.say(line) } }
+                if done.isEmpty && errs.isEmpty { c.msgs.append(Msg(.note, line)); if c.voice.on { c.voice.say(line, own: true) } }
                 if !errs.isEmpty {
                     c.msgs.append(Msg(.note, "Didn't finish: " + errs.joined(separator: "; ")))
-                    if c.voice.on { c.voice.say("That didn't all work: \(errs.count == 1 ? errs[0] : "\(errs.count) failed").") }
+                    if c.voice.on { c.voice.say("That didn't all work: \(errs.count == 1 ? errs[0] : "\(errs.count) failed").", own: true) }
                 }
             }
             c.log(.greenlight, "dwim", errs.isEmpty ? .action : .failed, "applied in \(r["ms"] ?? "?") ms" + (errs.isEmpty ? "" : ": " + errs.joined(separator: "; ")))
@@ -162,7 +162,7 @@ final class DwimStore: ObservableObject {
         if t.pending {
             launchWorks.removeValue(forKey: t.id)?.cancel()
             c.msgs.append(Msg(.note, "Cancelled: \(t.text)"))
-            if c.voice.on { c.voice.say("Cancelled.") }
+            if c.voice.on { c.voice.say("Cancelled.", own: true) }
             removeToast(t.id)
             return show(DwimToast(text: "Cancelled", runHost: t.runHost), for: 3)
         }
@@ -177,7 +177,7 @@ final class DwimStore: ObservableObject {
                 self.show(retry, for: nil)
                 if sameChat {
                     c.msgs.append(Msg(.note, "Undo didn't finish. Try Undo again."))
-                    if c.voice.on { c.voice.say("Undo didn't finish. Try again.") }
+                    if c.voice.on { c.voice.say("Undo didn't finish. Try again.", own: true) }
                 }
                 c.log(.greenlight, "dwim", .failed, "undo failed (exit \(result.exitCode))")
                 return
@@ -187,7 +187,7 @@ final class DwimStore: ObservableObject {
                 + (kept.isEmpty ? "" : ". Left \(kept.joined(separator: ", ")): edited since")
             if sameChat {
                 c.msgs.append(Msg(.note, said))
-                if c.voice.on { c.voice.say(back.isEmpty ? said : "Undone.") }
+                if c.voice.on { c.voice.say(back.isEmpty ? said : "Undone.", own: true) }
             }
             c.log(.greenlight, "dwim", r["error"] == nil ? .action : .failed, said)
             if !kept.isEmpty {
