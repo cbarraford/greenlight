@@ -886,6 +886,7 @@ def _run_chat_cli(env: dict[str, str], *args: str, stdin_text: str | None = None
 def test_warm_pool_idle_unsolicited_turn_does_not_shift_replies(tmp_path):
     """Unsolicited stdout between turns (e.g. a background task finishing) must never shift later replies."""
     fake = tmp_path / "fake-claude-bg"
+    late = tmp_path / "late"
     fake.write_text(
         f"#!{sys.executable}\n"
         "import json, os, sys, threading, time\n"
@@ -907,6 +908,7 @@ def test_warm_pool_idle_unsolicited_turn_does_not_shift_replies(tmp_path):
         "                print(json.dumps({'type': 'result', 'result': 'LATE_UNSOLICITED', 'is_error': False, 'session_id': sid}), flush=True)\n"
         "            except OSError:\n"
         "                pass\n"
+        f"            open({str(late)!r}, 'w').close()\n"
         "        threading.Thread(target=late, daemon=True).start()\n"
         "    elif 'TRAILING_TRIGGER' in raw:\n"
         "        out = (\n"
@@ -930,7 +932,11 @@ def test_warm_pool_idle_unsolicited_turn_does_not_shift_replies(tmp_path):
         assert done2["ok"] and done2["text"].startswith("BRAVO:")
 
         # Wait past the unsolicited background completion written while idle.
-        time.sleep(0.45)
+        deadline = time.monotonic() + 30
+        while not late.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert late.exists(), "the fake never wrote its late line"
+        time.sleep(0.1)
 
         ev3 = _run_chat_cli(env, "send", "--model", "haiku", "--no-fallback", stdin_text="CHARLIE")
         done3 = next(e for e in ev3 if e.get("e") == "done")
