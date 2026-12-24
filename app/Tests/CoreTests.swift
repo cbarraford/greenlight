@@ -2018,7 +2018,7 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     // pane's interactive zsh reads an empty ZDOTDIR (a $SHELL that isn't zsh still reads its own rc), not the runner's dotfiles: on the CI Mac oh-my-zsh's due update
     // (prompt mode) took its lock and waited on "update? [Y/n]" in the pane's silent tty, so the run never ran (2026-12-10).
     do {
-        let dir = NSTemporaryDirectory() + "gl-unit-run-\(getpid())-it's", out = dir + "/got", tmp = dir + "/tmp", zdot = dir + "/zdot"  // the pane's own cd must escape the quote
+        let dir = NSTemporaryDirectory() + "gl-unit-run-\(getpid())-it's-#H", out = dir + "/got", tmp = dir + "/tmp", zdot = dir + "/zdot"  // the pane's own cd must escape the quote, and tmux's -c the #
         let sock = "tmux -L \(shellQuote("gl-unit-run-\(getpid())")) -f /dev/null"
         let login = { (cmd: String) -> Int32 in
             let p = Process(); p.executableURL = URL(fileURLWithPath: ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh")
@@ -2060,22 +2060,25 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
             let again = launch { $0.contains(tmuxMark) }  // tmux, not this shell, has it: a broken live branch would exec the brief here
             check("pane: a run onto its live session (a reconnect that raced the mark) is marked, not run again, and saves no file",
                   again.contains(mark) && again.contains(tmuxMark) && !FileManager.default.fileExists(atPath: out) && leftovers() == 0)
+            _ = login("\(sock) display-message -p -t '=gl-unit-run:' '#{pane_start_path}' > \(shellQuote(dir + "/start"))")
+            let start = (try? String(contentsOfFile: dir + "/start", encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            check("pane: tmux takes a # in the folder's name as it is, never as a format to expand (got \((start as NSString).lastPathComponent))", start.hasSuffix("-it's-#H"))
             // the server this pane started has tmux_server.NOFILE open files, not the app's 256 (it never lowers a higher one)
             _ = login("\(sock) run-shell 'ulimit -n' > \(shellQuote(dir + "/lim"))")
             let lim = (try? String(contentsOfFile: dir + "/lim", encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             check("pane: the tmux server a pane starts gets at least 8192 open files (got \(lim))", lim == "unlimited" || (Int(lim) ?? 0) >= 8192)
             // ⌘T / ⌘D beside a pane that cd'd away: the new shell starts in that pane's live folder; an unknown session, the workspace's
             let deep = dir + "/deep"; try? FileManager.default.createDirectory(atPath: deep, withIntermediateDirectories: true)
-            _ = login("\(sock) new-session -d -s mc-unit-src -c \(shellQuote(deep))")
+            _ = login("\(sock) new-session -d -s mc-unit-src -c \(shellQuote(App.tmuxFormatEscape(deep)))")
             let at = { (from: String) -> String in
                 _ = login("cd \(shellQuote(dir)); " + App.inheritCd(from: from).replacingOccurrences(of: App.tmux, with: sock) + "pwd > \(shellQuote(dir + "/at"))")
                 return (try? String(contentsOfFile: dir + "/at", encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             }
             let inherited = at("mc-unit-src"), fallback = at("mc-unit-gone")
             check("pane: beside a pane in another folder the new shell starts there (\(inherited)); beside a session this host lacks, in the workspace's (\(fallback))",
-                  inherited.hasSuffix("/gl-unit-run-\(getpid())-it's/deep") && fallback.hasSuffix("/gl-unit-run-\(getpid())-it's"))
+                  inherited.hasSuffix("/gl-unit-run-\(getpid())-it's-#H/deep") && fallback.hasSuffix("/gl-unit-run-\(getpid())-it's-#H"))
             let lineDir = dir + "/line\n"; try? FileManager.default.createDirectory(atPath: lineDir, withIntermediateDirectories: true)
-            _ = login("\(sock) new-session -d -s mc-unit-line -c \(shellQuote(lineDir))")
+            _ = login("\(sock) new-session -d -s mc-unit-line -c \(shellQuote(App.tmuxFormatEscape(lineDir)))")
             _ = login("cd \(shellQuote(dir)); " + App.inheritCd(from: "mc-unit-line").replacingOccurrences(of: App.tmux, with: sock) + "pwd > \(shellQuote(dir + "/at"))")
             let rawAt = (try? String(contentsOfFile: dir + "/at", encoding: .utf8)) ?? ""
             check("pane: inherited live folder preserves a trailing newline", rawAt.hasSuffix("/line\n\n"))

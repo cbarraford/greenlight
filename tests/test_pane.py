@@ -28,6 +28,7 @@ import ade_basement  # noqa: E402
 import app_ui  # noqa: E402
 import osc  # noqa: E402
 import pane  # noqa: E402
+import term_bridge  # noqa: E402
 
 
 def _capture_main(argv: list[str]) -> tuple[int, str]:
@@ -396,6 +397,37 @@ def test_a_launched_agent_runs_and_its_tab_outlives_it(tmp_path, monkeypatch, sh
         assert "no job control" not in _tmux_out(sock, "capture-pane", "-p", "-t", t["handle"])
     finally:
         _tmux_out(sock, "kill-server")
+
+
+def test_a_hash_in_a_folder_name_is_never_a_tmux_format(tmp_path, monkeypatch):
+    """A branch can be called x#(cmd) and Worktrunk names the folder after it: tmux ran the cmd, and #H opened the home folder."""
+    if not shutil.which("tmux"):
+        pytest.skip("needs tmux")
+    sock = f"gl-hash-{os.getpid()}"
+    _launch_env(tmp_path, monkeypatch, sock, "/bin/sh")
+    monkeypatch.setenv("GL_RAN", str(tmp_path / "job-ran"))
+    ws = tmp_path / "fix-#H-#(date>$GL_RAN)"
+    ws.mkdir()
+    pool = term_bridge.StandbyPool(shutil.which("tmux"), sock, dict(os.environ))
+    try:
+        subprocess.run(["tmux", "-L", sock, "-f", "/dev/null", "new-session", "-d", "-s", "first", "sleep 60"], check=True, timeout=10)
+        ade_basement._spawn("mc-agent", str(ws), "claude", ["sleep", "60"])
+        ran = pane._spawn_session(str(ws), ["sleep", "60"])["session"]
+        pool.warm(str(ws))
+        pool.warm_proc.wait(timeout=20)
+        # tmux 3.4 opens the right folder but prints its $ as \$
+        starts = dict(ln.replace("\\$", "$").split("\t")
+                      for ln in _tmux_out(sock, "-u", "list-panes", "-a", "-F", "#{session_name}\t#{pane_start_path}").splitlines())
+        assert {starts[s] for s in ("mc-agent", ran, pool.warm_name)} == {str(ws)}
+        ade_basement._spawn("mc-agent", str(ws), "claude", ["sleep", "60"], respawn=True)
+        assert _tmux_out(sock, "display-message", "-p", "-t", "=mc-agent:", "#{pane_start_path}").strip().replace("\\$", "$") == str(ws)
+        time.sleep(0.5)
+        assert not (tmp_path / "job-ran").exists(), "tmux ran a command from the folder's name"
+    finally:
+        _tmux_out(sock, "kill-server")
+    bridge = term_bridge.TermBridge(socket=sock, in_fd=0, out_fd=1)
+    argv = bridge._build_launch_argv("mc-new", str(ws), "")[0]
+    assert argv[argv.index("-c") + 1] == str(ws).replace("#", "##")
 
 
 @pytest.mark.parametrize("cmd", ["exec sleep 60", "exec /bin/zsh -c 'set -m; /bin/zsh -lic \"sleep 60\"; true'"], ids=["never-ran", "stopped"])
