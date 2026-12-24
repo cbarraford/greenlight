@@ -7,6 +7,7 @@ import re
 import stat
 from pathlib import Path
 
+import harness
 from orch import briefs, context, executor, guards, phases, planner
 from orch.context import TickContext
 
@@ -419,6 +420,7 @@ def test_executor_helpers():
         label_fn=lambda p: p[0],
         sub_label_fn=lambda a: a,
         until_text_fn=lambda u: str(u),
+        none_ready_fn=harness.none_ready,
     )
     assert cands == [("claude", None)] and err == ""
     assert executor.dispatch_candidates(
@@ -427,7 +429,16 @@ def test_executor_helpers():
         split_capped_fn=lambda o: (o, []), emit_quota_fn=lambda *_: None,
         eligible_fn=lambda o, **_: (o, []), split_throttled_fn=lambda o, *_: (o, []),
         label_fn=lambda p: p[0], sub_label_fn=lambda a: a, until_text_fn=lambda u: str(u),
+        none_ready_fn=harness.none_ready,
     )[1].startswith("rejected:")
+    assert executor.dispatch_candidates(
+        {"next": {"step": "ci_green"}}, [("claude", None)],
+        is_local=True, quota_throttle_pct=None,
+        split_capped_fn=lambda o: (o, []), emit_quota_fn=lambda *_: None,
+        eligible_fn=lambda o, **_: ([], ["claude (auth)", "agy (missing)"]), split_throttled_fn=lambda o, *_: (o, []),
+        label_fn=lambda p: p[0], sub_label_fn=lambda a: a, until_text_fn=lambda u: str(u),
+        none_ready_fn=harness.none_ready,
+    )[1].startswith("rejected: No agent can start. claude: not signed in")
 
     order = [("claude", None), ("codex", None)]
     card, msg = executor.handoff_after_failure(

@@ -3769,6 +3769,26 @@ def _publication_changed(key, binding, reuse, started):
     return bool(stuck_moot(key, {"ts": started} | binding, row, {}))
 
 
+def with_repo(text, name, project, others):
+    """A question that starts with its workspace's name, with the repo after the name when other repos (`others`) have a workspace
+    of that name too: the app's answer quotes the question, so two alike would both be answered as the newest."""
+    if not others or not re.match(rf"{re.escape(name)}(?![\w/.-]| \()", text):
+        return text
+    short = project.rpartition("/")[2]
+    return f"{name} ({project if short in [o.rpartition('/')[2] for o in others] else short}){text[len(name):]}"
+
+
+def _which_repo(key, ws):
+    """with_repo() for the one scanned workspace a ping is about; any other ping's text stays as it is."""
+    try:
+        rows = json.loads((STATE / "last.json").read_text()).get("rows") or []
+        r, = [r for r in rows if r["id"] in {key, *ws}]
+        others = [o.get("project") or "" for o in rows if o["name"] == r["name"] and o["id"] != r["id"]]
+        return lambda text: with_repo(text, r["name"], r.get("project") or "", others) if r.get("project") else text
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return lambda text: text
+
+
 def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, *, auto_ok=False, reuse=None, never_auto=False, verbatim=False, dedupe=True, publication=None, extra=None, meta=None, infer_ws=True):
     """Serialize the decision, audit and outbox path across concurrent scans. A question about a Full send workspace goes out as
     asks.compose writes it. auto_ok: its first option may be given for you though it's an `ask`. reuse: a record whose answers this repeats.
@@ -3780,6 +3800,8 @@ def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, *, auto_o
     dedupe = False if (key or "").startswith("@undo:") else dedupe
     started = int(time.time())
     _ensure_state_dir()
+    named = _which_repo(key, ws)
+    text = named(text)
     q = None
     if reuse and reuse.get("acts"):
         q = ({f: reuse[f] for f in ("options", "shown", "acts")}
@@ -3800,6 +3822,8 @@ def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, *, auto_o
         except Exception as e:  # noqa: BLE001 - the caller's own question still goes out
             diag.event("ping", ping_kind=kind, op="compose", err=type(e).__name__)
             meta = {**(meta or {}), "asked_why": {"reason": "compose_error", "bar": None, "tree": ""}}
+    if q:
+        q["text"] = named(q["text"])
     if q and never_auto:
         raw_why = q.get("asked_why")
         why = dict(raw_why) if isinstance(raw_why, dict) else {"reason": "", "bar": None, "tree": ""}
